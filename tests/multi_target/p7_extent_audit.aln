@@ -274,7 +274,7 @@
     (cond
       ((or (null g) (null f)) "empty range")
       ((not (equal (nth 2 (car g)) "adrp")) "G does not start with adrp")
-      ((not (and (fx= (p7x-count g '("ldar") 0) 2) (fx= (p7x-count g '("ldarb") 0) 1))) "G lifecycle loads")
+      ((not (and (fx= (p7x-count g '("ldar") 0) 1) (fx= (p7x-count g '("ldarb") 0) 0))) "G lifecycle loads")
       ((fx> (p7x-count f '("ldar" "ldarb") 0) 0) "lifecycle load in F")
       ((fx> (p7x-count g '("ret") 0) 0) "ret in G")
       ((fx= (p7x-count f '("ret") 0) 0) "no ret in F")
@@ -422,10 +422,10 @@
   (def p7x-x-synth (frows win64)
     (let ((g (p7x-tile (p7x-parse-rows (p7x-xg) nil) 16 29 4096)) (f (p7x-tile (p7x-parse-rows frows nil) 32 40 4096)))
       (cond ((stringp g) g) ((stringp f) f) (t (p7x-audit-x64 g f win64)))))
-  (def p7x-ag () (list (p7x-arow 0 "adrp" "x9, 0x0") (p7x-arow 4 "ldar" "x9, [x9]") (p7x-arow 8 "ldar" "x10, [x9]") (p7x-arow 12 "ldarb" "w11, [x9]") (p7x-arow 16 "b.ne" "0x80 <slow>")))
+  (def p7x-ag () (list (p7x-arow 0 "adrp" "x9, 0x0") (p7x-arow 4 "ldar" "x9, [x9]") (p7x-arow 8 "b.ne" "0x80 <slow>")))
   (def p7x-af (arm) (append (list (p7x-arow 32 "cbz" "x0, 0x28 <f+0x8>") (p7x-arow 36 "ret" "")) (append arm (list (p7x-arow 44 "ret" "")))))
   (def p7x-a-synth (frows)
-    (let ((g (p7x-tile (p7x-parse-rows (p7x-ag) nil) 0 20 4096)) (f (p7x-tile (p7x-parse-rows frows nil) 32 48 4096)))
+    (let ((g (p7x-tile (p7x-parse-rows (p7x-ag) nil) 0 12 4096)) (f (p7x-tile (p7x-parse-rows frows nil) 32 48 4096)))
       (cond ((stringp g) g) ((stringp f) f) (t (p7x-audit-a64 g f)))))
 
   ;; Synthetic Win64 framed `leaf_f64_sum8` body helper for Test #15a Wave 4A-3 control & negative checks.

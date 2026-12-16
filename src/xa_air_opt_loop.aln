@@ -61,12 +61,16 @@
 
 ;; Instruction defining SSA value `vn` (validated against the blocks), or nil for parameters and unknown names.
 (def xa-air-opt-loop-def (vn fx)
-  (let ((site (xa-air-opt-licm-site vn (vec-ref fx 2) (vec-ref fx 0))))
-    (if (null site) nil (nth 1 site))))
+  (let* ((vt (vec-ref fx 2)) (e (if (null vt) nil (get vt vn))))
+    (if (and (pairp e) (numberp (nth 4 e)) (fx>= (nth 4 e) 0))
+      (let ((site (xa-air-opt-licm-site vn vt (vec-ref fx 0)))) (if (null site) nil (nth 1 site)))
+      nil)))
 
-;; Defining block id of SSA value `vn`, or nil.
+;; Defining block id of SSA value `vn`, or nil (O(1) parameter lookup via fx slot 8 when present).
 (def xa-air-opt-loop-dblk (vn fx)
-  (let ((site (xa-air-opt-licm-site vn (vec-ref fx 2) (vec-ref fx 0))))
+  (let ((site (if (fx> (vec-len fx) 8)
+                (xa-air-opt-loop-lsr-site vn (vec-ref fx 2) (vec-ref fx 0) (vec-ref fx 8))
+                (xa-air-opt-licm-site vn (vec-ref fx 2) (vec-ref fx 0)))))
     (if (null site) nil (nth 0 site))))
 
 ;; Opcode string of the instruction defining operand `a`, or nil.
@@ -213,7 +217,7 @@
 ;;; 2. Function Context & Canonical Loops
 ;;; ============================================================================
 
-;; Function context #(blocks blkidx valtbl preds-m rpo idom hm rn), or nil when the function has no natural loop.
+;; Function context #(blocks blkidx valtbl preds-m rpo idom hm rn pidx), or nil when the function has no natural loop.
 (def xa-air-opt-loop-fcx (fn)
   (let* ((blocks (xa-air-fn-blocks fn))
          (blkidx (xa-air-fn-blkidx fn))
@@ -223,7 +227,8 @@
          (hm (xa-air-opt-licm-backedges rpo blocks blkidx idom (map))))
     (if (fx= (map-len hm) 0)
       nil
-      (vec blocks blkidx (xa-air-fn-valtbl fn) (nth 0 pri) rpo idom hm (xa-air-opt-build-rpo-num rpo 0 (map))))))
+      (vec blocks blkidx (xa-air-fn-valtbl fn) (nth 0 pri) rpo idom hm (xa-air-opt-build-rpo-num rpo 0 (map))
+        (xa-air-opt-loop-lsr-pidx blocks 0 (vec-len blocks) (map))))))
 
 ;; True when a non-header block of `bids` is itself a loop header (the loop is not innermost).
 (def xa-air-opt-loop-nested-p (bids h hm)
@@ -2813,39 +2818,43 @@
 ;; serve those loops better, rewrote nothing), strength-reduction and unrolling phases: returns (fn count). Phases share
 ;; one function context while none of them rewrites the function (xa-air-opt-loop-fcx-c).
 (def xa-air-opt-loop-phases (fn)
-  (let* ((fx0 (xa-air-opt-loop-fcx fn))
-         (f0 (if (null fx0) fn (xa-air-opt-loop-prop-facts-fx fn fx0)))
-         (p1 (xa-air-opt-loop-phase-c 'bce f0 (map) 0 6 (if (eq f0 fn) (cons fn fx0) nil)))
-         (f1a (if (fx> (nth 2 p1) 0) (xa-air-opt-l-fn-core (nth 0 p1)) (nth 0 p1)))
-         (f1b (if (fx> (nth 2 p1) 0) (xa-word-l-bce-sar-fn f1a) f1a))
-         (f1 (if (eq f1b f1a) f1a (xa-air-opt-l-fn-core f1b)))
-         (no-vec (or (xa-air-opt-licm-tag-p (xa-air-fn-attrs f1) "no-loop-vec") (xa-air-opt-licm-tag-p (xa-air-fn-attrs f1) "opt-size")))
-         (pv (if no-vec (list f1 (nth 1 p1) (nth 2 p1)) (xa-air-opt-loop-vec-phase-all f1 (nth 1 p1) (nth 2 p1) 4)))
-         (vd (fx> (nth 2 pv) (nth 2 p1)))
-         (f2 (if vd (xa-air-opt-l-fn-core (nth 0 pv)) (nth 0 pv)))
-         (pm (if vd (list f2 (nth 1 pv) (nth 2 pv) nil) (xa-air-opt-loop-phase-c 'mbce f2 (nth 1 pv) (nth 2 pv) 6 (nth 3 p1))))
-         (f3 (if (fx> (nth 2 pm) (nth 2 pv)) (xa-air-opt-l-fn-core (nth 0 pm)) (nth 0 pm)))
-         (b3 (xa-air-fn-blocks f3))
-         (pw (if (and (vecp b3) (xa-air-pwf-any-probe-p b3 0 (vec-len b3))
-                      (not (xa-air-opt-loop-wbce-skip-ptw-p f3)))
-               (xa-air-opt-loop-phase-c 'wbce f3 (nth 1 pm) (nth 2 pm) 6 (if (eq f3 (nth 0 pm)) (nth 3 pm) nil))
-               (list f3 (nth 1 pm) (nth 2 pm) (if (eq f3 (nth 0 pm)) (nth 3 pm) nil))))
-         (f4 (if (fx> (nth 2 pw) (nth 2 pm)) (xa-air-opt-l-fn-core (nth 0 pw)) (nth 0 pw)))
-         (p2 (xa-air-opt-loop-phase-c 'lsr f4 (nth 1 pw) (nth 2 pw) 6 (if (eq f4 (nth 0 pw)) (nth 3 pw) nil)))
-         (f5 (nth 0 p2))
-         (no-unroll (or (xa-air-opt-licm-tag-p (xa-air-fn-attrs f5) "opt-size")
-                        (xa-air-opt-licm-tag-p (xa-air-fn-attrs f5) "wasm-compact")))
-         (p3 (if no-unroll p2 (xa-air-opt-loop-phase-c 'unroll f5 (nth 1 p2) (nth 2 p2) 6 (nth 3 p2)))))
-    (list (nth 0 p3) (nth 2 p3))))
+  (let* ((sz-p (xa-air-opt-licm-tag-p (xa-air-fn-attrs fn) "opt-size"))
+         (fx0 (xa-air-opt-loop-fcx fn)))
+    (if sz-p
+      (if (null fx0) (list fn 0)
+        (let ((p2 (xa-air-opt-loop-phase-c 'lsr fn (map) 0 3 (cons fn fx0)))) (list (nth 0 p2) (nth 2 p2))))
+      (let* ((f0 (if (null fx0) fn (xa-air-opt-loop-prop-facts-fx fn fx0)))
+             (p1 (xa-air-opt-loop-phase-c 'bce f0 (map) 0 6 (if (eq f0 fn) (cons fn fx0) nil)))
+             (f1a (if (fx> (nth 2 p1) 0) (xa-air-opt-l-fn-core (nth 0 p1)) (nth 0 p1)))
+             (f1b (if (fx> (nth 2 p1) 0) (xa-word-l-bce-sar-fn f1a) f1a))
+             (f1 (if (eq f1b f1a) f1a (xa-air-opt-l-fn-core f1b)))
+             (no-vec (xa-air-opt-licm-tag-p (xa-air-fn-attrs f1) "no-loop-vec"))
+             (pv (if no-vec (list f1 (nth 1 p1) (nth 2 p1)) (xa-air-opt-loop-vec-phase-all f1 (nth 1 p1) (nth 2 p1) 4)))
+             (vd (fx> (nth 2 pv) (nth 2 p1)))
+             (f2 (if vd (xa-air-opt-l-fn-core (nth 0 pv)) (nth 0 pv)))
+             (pm (if vd (list f2 (nth 1 pv) (nth 2 pv) nil) (xa-air-opt-loop-phase-c 'mbce f2 (nth 1 pv) (nth 2 pv) 6 (nth 3 p1))))
+             (f3 (if (fx> (nth 2 pm) (nth 2 pv)) (xa-air-opt-l-fn-core (nth 0 pm)) (nth 0 pm)))
+             (b3 (xa-air-fn-blocks f3))
+             (pw (if (and (vecp b3) (xa-air-pwf-any-probe-p b3 0 (vec-len b3))
+                          (not (xa-air-opt-loop-wbce-skip-ptw-p f3)))
+                   (xa-air-opt-loop-phase-c 'wbce f3 (nth 1 pm) (nth 2 pm) 6 (if (eq f3 (nth 0 pm)) (nth 3 pm) nil))
+                   (list f3 (nth 1 pm) (nth 2 pm) (if (eq f3 (nth 0 pm)) (nth 3 pm) nil))))
+             (f4 (if (fx> (nth 2 pw) (nth 2 pm)) (xa-air-opt-l-fn-core (nth 0 pw)) (nth 0 pw)))
+             (p2 (xa-air-opt-loop-phase-c 'lsr f4 (nth 1 pw) (nth 2 pw) 6 (if (eq f4 (nth 0 pw)) (nth 3 pw) nil)))
+             (f5 (nth 0 p2))
+             (no-unroll (xa-air-opt-licm-tag-p (xa-air-fn-attrs f5) "wasm-compact"))
+             (p3 (if no-unroll p2 (xa-air-opt-loop-phase-c 'unroll f5 (nth 1 p2) (nth 2 p2) 6 (nth 3 p2)))))
+        (list (nth 0 p3) (nth 2 p3))))))
 
 ;; Public AIR-L loop pass: loop BCE versioning, IV strength reduction and selective unrolling on `loop-opt`
 ;; functions, followed by the AIR-L core cleanup and LICM. Returns the input function unchanged when nothing applies.
 (def xa-air-opt-loop-fn (fn)
   (let* ((blocks (xa-air-fn-blocks fn))
          (nb (if (vecp blocks) (vec-len blocks) 0))
-         (blkidx (xa-air-fn-blkidx fn)))
+         (blkidx (xa-air-fn-blkidx fn))
+         (sz-p (xa-air-opt-licm-tag-p (xa-air-fn-attrs fn) "opt-size")))
     (cond
-      ((or (fx<= nb 1) (fx> nb 1024) (null blkidx)) fn)
+      ((or (fx<= nb 1) (fx> nb (if sz-p 80 1024)) (null blkidx)) fn)
       ((not (xa-air-opt-loop-enabled-p fn)) fn)
       ((not (xa-air-opt-licm-has-retreat-p blocks 0 nb blkidx)) fn)
       ((xa-air-opt-has-handler-p blocks 0 nb) fn)
@@ -2853,7 +2862,7 @@
       (t
        (let* ((r (if (fx> nb 600) (list fn 0) (xa-air-opt-loop-phases fn)))
               (f1 (if (fx= (nth 1 r) 0) fn (xa-word-loop-post-opt (nth 0 r))))
-              (f2 (xa-air-opt-r3-ml-loop-fn f1)))
+              (f2 (if sz-p f1 (xa-air-opt-r3-ml-loop-fn f1))))
          (if (eq f2 f1) f1 (xa-word-loop-post-opt f2)))))))
 
 ;; Unwrap loop-invariant header params and single-predecessor block params to their canonical incoming operand (depth <= 8).

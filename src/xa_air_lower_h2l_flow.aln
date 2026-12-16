@@ -2892,10 +2892,13 @@
          (sz-p (or (xa-air-v-has-attr-p fattrs "opt-size") (xa-air-v-has-attr-p fattrs "wasm-compact")))
          (wasm-p (xa-air-v-has-attr-p fattrs "tgt-wasm"))
          (o2-p (cond ((and sz-p wasm-p) 'size-wasm)
+                     ((and sz-p (or (xa-air-v-has-attr-p fattrs "ffi-export") (xa-air-v-has-attr-p fattrs "leaf-exp"))
+                           (fx<= nb 3) (fx<= (xa-air-opt-h-inline-count-insts-blks blocks 0 nb 0) 12)) 'size-exp)
+                     ((and sz-p (fx<= nb 14) (fx<= (xa-air-opt-h-inline-count-insts-blks blocks 0 nb 0) 80)
+                           (not (xa-air-opt-h-inline-acyclic-p blocks blkidx))) 'size-loop)
                      (sz-p 'size)
                      ((and wasm-p (xa-air-v-has-attr-p fattrs "loop-opt")) 'o2-wasm)
-                     ((xa-air-v-has-attr-p fattrs "loop-opt") t)
-                     (t nil)))
+                     ((xa-air-v-has-attr-p fattrs "loop-opt") t) (t nil)))
          (uvals0 (if (nth 6 sr) (xa-air-h2l-reserve-params fparams valtbl) nil))
          (st0a (xa-air-h2l-st-set-o2
                  (xa-air-h2l-st-set-elidebox

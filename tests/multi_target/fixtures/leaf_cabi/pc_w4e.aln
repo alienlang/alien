@@ -201,6 +201,11 @@
 (def w4e-u64-rd-neg ((p int) (k int)) -> int (!ffi) (if (> p 0) (ffi-read-i64 p 0) k))
 (export-c "w4e_u64_rd_neg" w4e-u64-rd-neg ((p c-ptr) (k u64)) -> u64)
 
+;; 13a. Negative pin for `-> c-ptr`: a signed `ffi-read-i64` returned as C `c-ptr` must reject negative values with
+;; `:on-error 0` (NULL) + `alien_last_error()` (stays Tier 0; kills any `xa-be-leaf-rw-r6-raw` `c-ptr` skip mutant).
+(def w4e-cptr-rd-neg ((p int)) -> int (!ffi) (if (> p 0) (ffi-read-i64 p 0) 0))
+(export-c "w4e_cptr_rd_neg" w4e-cptr-rd-neg ((p c-ptr)) -> c-ptr :on-error 0)
+
 ;; 13b. Negative pin: `u64->i64` turns the low 64 bits back into the signed value (an `rt_w1d_i64_to_val` box), so the
 ;; C `u64` return again errors on a negative read and the export stays Tier 0.
 (def w4e-u64-rd-s ((p int)) -> int (!ffi) (if (= p 0) 0 (u64->i64 (u64 (ffi-read-i64 p 0)))))

@@ -1350,7 +1350,7 @@
 ;; Unified x86-64 signature gate (Sections 3.1, 3.8): admits register-only signatures AND framed C-stack
 ;; signatures up to 16 total parameters via `xa-ffi-classify-args`.
 (def xa-be-x64-leaf-u-sig-p (params ret-ty win64-p)
-  (and (or (equal ret-ty "i64") (equal ret-ty "int") (equal ret-ty "u64") (equal ret-ty "i32") (equal ret-ty "u32") (equal ret-ty "bool") (equal ret-ty "void") (equal ret-ty "f64"))
+  (and (or (equal ret-ty "i64") (equal ret-ty "int") (equal ret-ty "u64") (equal ret-ty "c-ptr") (equal ret-ty "i32") (equal ret-ty "u32") (equal ret-ty "bool") (equal ret-ty "void") (equal ret-ty "f64"))
        (xa-be-leaf-c-params-ok-p params)
        (or (xa-be-x64-leaf-sig-ok-td-p params "i64" win64-p 0 0)
            (fx<= (xa-list-len params) 16))))
@@ -1820,13 +1820,13 @@
              (not (and (equal op 7) (equal l slow))))
            (xa-be-x64-leaf-final-scan code (fx+ i 1) lbls d epi-n bail slow)))))
 
-;; Assemble the three-symbol x86-64 leaf of export c-sym (Section 3.6): `c-sym` (frameless guard: the RIP-relative
-;; `rt_lib_init_state` load first, then each per-tag entry check ending in its own flag-setting op and `jne
-;; xa_lf_slow_<c-sym>`, so an argument that fails its entry check leaves after that check alone (the Section 6.3
-;; forced-slow no-regression rule), then `init_state ^ 1`, `rt_lib_err_active`, and the `rt_lib_init_errbuf` byte OR-ed
-;; into r11 with the final `jne`; the checks use r11/r10/rax/r9 (r9 only on SysV) and never touch an argument register;
-;; Tier 1 then packs the arguments), `xa_lf_fast_<c-sym>` (the clone record's fast body), and `xa_lf_slow_<c-sym>` (the
-;; general trampoline), contiguous and in that order.
+;; Assemble the three-symbol x86-64 leaf of export c-sym (Section 3.6): `c-sym` (frameless guard: single RIP-relative
+;; `rt_lib_leaf_gate` load first [1 iff `init_state==1 && err_active==0 && init_errbuf[0]==0`], then each per-tag entry
+;; check ending in its own flag-setting op and `jne xa_lf_slow_<c-sym>`, so an argument that fails its entry check
+;; leaves after that check alone [the Section 6.3 forced-slow no-regression rule], then `cmpq $1, %r11; jne`; the
+;; checks use r11/r10/rax/r9 [r9 only on SysV] and never touch an argument register; Tier 1 then packs the arguments),
+;; `xa_lf_fast_<c-sym>` (the clone record's fast body), and `xa_lf_slow_<c-sym>` (the general trampoline), contiguous
+;; and in that order.
 (def xa-be-x64-leaf-emit-tramp3 (c-sym alien-fn params ret-ty on-err cl td tags)
   (let* ((eps (xa-be-leaf-entry-params params tags))
          (win64-p (and (not (null td)) (xa-tgt-win64-abi-p td)))
@@ -1838,16 +1838,12 @@
                   (xa-be-x64-emit-export-c-tramp-win64-err c-sym alien-fn params ret-ty on-err)
                   (xa-be-x64-emit-export-c-tramp-sysv-v2-opt c-sym alien-fn params ret-ty tc-r15-p on-err t)))
          (g0 (->> (list (list 0 c-sym) (list 51))
-               (cons (list 16 11 "rt_lib_init_state"))))
+               (cons (list 16 11 "rt_lib_leaf_gate"))))
          (ga (if (not (null stk-cls))
                (xa-be-x64-leaf-chk-cls stk-cls tags win64-p l-slow g0)
                (xa-append-fast (xa-be-x64-leaf-g-early (xa-be-x64-leaf-chk-args-td eps win64-p nil) l-slow nil) g0)))
          (g1 (->> ga
-               (cons (list 33 11 1))
-               (cons (list 16 0 "rt_lib_err_active"))
-               (cons (list 25 11 0))
-               (cons (list 16 10 "rt_lib_init_errbuf"))
-               (cons (list 25 11 10))
+               (cons (list 10 11 1))
                (cons (list 5 "ne" l-slow))))
          (g2 (cond
                (raw-p g1)
@@ -2093,8 +2089,7 @@
       (let* ((c-sym (xa-ffi-exp-c-sym d)) (l-slow (xa-be-leaf-slow-lbl c-sym))
              (slow0 (xa-be-x64-emit-export-c-tramp-sysv-v2-err c-sym flbl (xa-ffi-exp-params d)
                       (str (xa-ffi-exp-ret d)) (xa-tgt-tc-r15-p td0) (xa-ffi-exp-on-error d)))
-             (g1 (list (list 5 "ne" l-slow) '(25 11 10) '(16 10 "rt_lib_init_errbuf")
-                       '(25 11 0) '(16 0 "rt_lib_err_active") '(33 11 1) '(16 11 "rt_lib_init_state") '(51) (list 0 c-sym)))
+             (g1 (list (list 5 "ne" l-slow) '(10 11 1) '(16 11 "rt_lib_leaf_gate") '(51) (list 0 c-sym)))
              (fast (xa-be-x64-leaf-zc-fast-body c-sym (car m) (cdr m))))
         (if (equal (car slow0) (list 0 c-sym))
           (xa-rev-prepend g1 (xa-append-fast fast (cons '(51) (cons (list 0 l-slow) (cdr slow0)))))

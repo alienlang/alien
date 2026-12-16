@@ -2776,7 +2776,7 @@
        (xa-air-h2l-emit-fix-vs-bi-cmp lcmp rt-lbl a-op a-fix a-op b-op b-bi t dst st))
       ((and (not (null a-bi)) b-fix)
        (xa-air-h2l-emit-fix-vs-bi-cmp lcmp rt-lbl b-op b-fix a-op b-op a-bi nil dst st))
-      ((and (xa-air-h2l-st-sz-p st) (not (xa-air-h2l-st-sz-wasm-p st)) (not (and a-fix b-fix)))
+      ((and (xa-air-h2l-st-sz-p st) (not (xa-air-h2l-st-sz-wasm-p st)) (not (xa-air-h2l-st-sz-exp-p st)) (not (and a-fix b-fix)))
        (xa-air-h2l-emit-gen-cmp-rt rt-lbl a-op b-op dst st))
       ((not (null b-bi))
        (xa-air-h2l-emit-fix-vs-bi-cmp lcmp rt-lbl a-op a-fix a-op b-op b-bi t dst st))
