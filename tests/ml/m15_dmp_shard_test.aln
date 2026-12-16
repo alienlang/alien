@@ -589,11 +589,74 @@
     (chk! (cat "near-tie: table D on rank 0, got " (str (rank-of-table sh 0 (len sh) 3)))
           (fx= (rank-of-table sh 0 (len sh) 3) 0))))
 
+;; Checks rank-by-rank equality between two DmpPlan shard vectors.
+(def- shards-ranks-eq ((a (vec dmp/EmbShard)) (b (vec dmp/EmbShard)) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((and (fx= (dmp/embshard-table-idx (at a i)) (dmp/embshard-table-idx (at b i)))
+          (fx= (dmp/embshard-rank (at a i)) (dmp/embshard-rank (at b i))))
+     (shards-ranks-eq a b (fx+ i 1) n))
+    (t nil)))
+
+;; Asserts exact rank-by-rank parity between bud=0 (heap path) and non-binding bud (linear scan oracle).
+(def- chk-heap-lin-parity! ((label str) (tabs (vec dmp/EmbTableSpec)) (w i64) (hw f64) (cw f64)) -> bool
+  (let* ((cfg-h (dmp/dmp-plan-cfg w 0 1000.0 hw cw 1.0 16 1))
+         (cfg-l (dmp/dmp-plan-cfg w 1000000000 1000.0 hw cw 1.0 16 1))
+         (ph (must-ok (cat label " heap plan") (dmp/plan-dmp-sharding tabs cfg-h)))
+         (pl (must-ok (cat label " linear plan") (dmp/plan-dmp-sharding tabs cfg-l)))
+         (_ (must-ok (cat label " heap verify") (dmp/verify-dmp-plan tabs cfg-h ph)))
+         (sh (dmp/dmpplan-shards ph))
+         (sl (dmp/dmpplan-shards pl)))
+    (chk! (cat label ": heap matches linear rank assignment")
+          (and (fx= (len sh) (len sl)) (shards-ranks-eq sh sl 0 (len sh))))))
+
+;; Builds n deterministic varied table-wise specs (including zero-compute entries when zero-pf is true).
+(def- mk-parity-tabs ((i i64) (n i64) (zero-pf bool) (acc (list dmp/EmbTableSpec))) -> (vec dmp/EmbTableSpec)
+  (if (fx>= i n)
+    (apply vec (reverse acc))
+    (let ((rows (fx+ 50 (fxmod (fx* (fx+ i 7) 137) 900)))
+          (pf (if (and zero-pf (fx= (fxmod i 5) 0)) 0.0 (f64 (fx+ 1 (fxmod (fx* (fx+ i 3) 29) 120))))))
+      (mk-parity-tabs (fx+ i 1) n zero-pf
+                      (cons (dmp/emb-table-spec (cat "pt" (str i)) rows 16 4 pf 1 nil 0) acc)))))
+
+;; Pins exact heap-vs-linear parity across subnormal weight scales (where 1e-13*(hw+cw) underflows to 0.0),
+;; the 1e-290 threshold boundary, zero-compute shards (min-placed == 0.0), and W=32 initial empty-rank fill.
+(def- test-heap-subnormal-weights-parity! () -> bool
+  (let* ((tabs4 (vec (dmp/emb-table-spec "A" 100 16 4 38.0 1 nil 0)
+                     (dmp/emb-table-spec "B" 100 16 4 37.0 1 nil 0)
+                     (dmp/emb-table-spec "C" 100 16 4 24.0 1 nil 0)
+                     (dmp/emb-table-spec "D" 100 16 4 1.0 1 nil 0)))
+         (cfg4 (dmp/dmp-plan-cfg 2 0 1000.0 0.0 1.0e-322 1.0 16 1))
+         (p4 (must-ok "subnormal cw=1e-322 plan" (dmp/plan-dmp-sharding tabs4 cfg4)))
+         (_ (must-ok "subnormal cw=1e-322 verify" (dmp/verify-dmp-plan tabs4 cfg4 p4)))
+         (sh4 (dmp/dmpplan-shards p4))
+         (_ (chk! (cat "subnormal cw=1e-322: table C on rank 0, got " (str (rank-of-table sh4 0 (len sh4) 2)))
+                  (fx= (rank-of-table sh4 0 (len sh4) 2) 0)))
+         (tabs3 (vec (dmp/emb-table-spec "A" 100 16 4 1.0 1 nil 0)
+                     (dmp/emb-table-spec "B" 100 16 4 0.0 1 nil 0)
+                     (dmp/emb-table-spec "C" 100 16 4 0.0 1 nil 0)))
+         (cfg3 (dmp/dmp-plan-cfg 3 0 1000.0 5.0e-324 1.0 1.0 16 1))
+         (p3 (must-ok "min-placed hw=5e-324 cw=1 plan" (dmp/plan-dmp-sharding tabs3 cfg3)))
+         (_ (must-ok "min-placed hw=5e-324 cw=1 verify" (dmp/verify-dmp-plan tabs3 cfg3 p3)))
+         (sh3 (dmp/dmpplan-shards p3))
+         (_ (chk! (cat "min-placed hw=5e-324 cw=1: table C on rank 2, got " (str (rank-of-table sh3 0 (len sh3) 2)))
+                  (fx= (rank-of-table sh3 0 (len sh3) 2) 2)))
+         (_ (chk-heap-lin-parity! "min-placed hw=5e-324 cw=1" tabs3 3 5.0e-324 1.0))
+         (tabs16 (mk-parity-tabs 0 16 nil '()))
+         (_ (chk-heap-lin-parity! "subnormal dual 5e-322" tabs16 4 5.0e-322 5.0e-322))
+         (_ (chk-heap-lin-parity! "subnormal dual 1e-315" tabs16 5 1.0e-315 1.0e-315))
+         (_ (chk-heap-lin-parity! "below-threshold 1e-291" tabs16 4 1.0e-291 0.0))
+         (_ (chk-heap-lin-parity! "at-threshold 1e-290" tabs16 4 1.0e-290 0.0))
+         (tabs64 (mk-parity-tabs 0 64 t '()))
+         (_ (chk-heap-lin-parity! "w32 zero-pf hw=0" tabs64 32 0.0 1.0))
+         (_ (chk-heap-lin-parity! "w32 mixed normal" tabs64 32 0.6 0.4)))
+    t))
 
 ;; Pure --caps none entrypoint returning M15_DMP_SHARD_OK when all checks pass.
 (def main () -> str
   (test-cost-helpers!)
   (test-heap-near-tie-parity!)
+  (test-heap-subnormal-weights-parity!)
   (test-balanced-table-wise!)
   (test-column-wise-sharding!)
   (test-single-rank-and-zero-compute!)
