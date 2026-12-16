@@ -19,113 +19,41 @@ fun xaAirRtW2sConcat(parts: Any?): Any? {
 // Public export returning Wave 2 Sandbox static (data ...) forms: fuel/mem/stack/capability traps,
 // isolated-sandbox diagnostics, worker exec flags, and ok/err result tags.
 fun xaAirRtW2sData(): Any? {
-    return listOf(
+    val a0 = xaRevPrepend(
         listOf(
-            "data",
-            "rt_vdso_clock_clo",
-            "raw",
             listOf(
-                32L, 32L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 2L, 0L,
-                0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L
-            )
+                "data",
+                "rt_vdso_clock_clo",
+                "raw",
+                listOf(
+                    32L, 32L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 2L, 0L,
+                    0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L
+                )
+            ),
+            listOf("data", "rt_d_vdso_clock_x64", "raw", "__vdso_clock_gettime"),
+            listOf("data", "rt_d_vdso_clock_a64", "raw", "__kernel_clock_gettime")
         ),
-        listOf("data", "rt_d_vdso_clock_x64", "raw", "__vdso_clock_gettime"),
-        listOf("data", "rt_d_vdso_clock_a64", "raw", "__kernel_clock_gettime"),
-        listOf("data", "rt_d_w2s_ok", "string", "ok"),
-        listOf("data", "rt_d_w2s_err", "string", "err"),
-        listOf("data", "rt_d_w2s_jit_comp", "string", "xa-jit-compile"),
-        listOf("data", "rt_d_w2s_jit_dem", "string", "xa-jit-compile-demand"),
-        listOf("data", "rt_d_w2s_jit_sb", "string", "xa-jit-compile-sandbox"),
-        listOf("data", "rt_d_w2s_msg_sb_fuel", "string", "Sandbox fuel limit exceeded"),
-        listOf("data", "rt_d_w2s_msg_sb_mem", "string", "Sandbox memory limit exceeded"),
-        listOf("data", "rt_d_w2s_msg_sb_stack", "string", "Sandbox stack limit exceeded"),
-        listOf("data", "rt_d_w2s_msg_sb_cap", "string", "Capability violation"),
-        listOf("data", "rt_d_w2s_msg_sb_lim", "string", "Sandbox invalid limits"),
-        listOf("data", "rt_d_w2s_msg_sb_arity", "string", "xa-jit-sandbox expects 6 arguments"),
-        listOf("data", "rt_d_w2s_msg_sb_err", "string", "Sandbox runtime error"),
-        listOf(
-            "data",
-            "rt_d_w2s_msg_sb_jitcall",
-            "string",
-            "xa-jit-call is not allowed inside a sandbox"
-        ),
-        listOf(
-            "data",
-            "rt_d_w2s_msg_sb_nested",
-            "string",
-            "xa-jit-sandbox cannot be nested inside a sandbox or xa-try"
-        ),
-        listOf("data", "rt_d_w2s_msg_sb_try", "string", "xa-try is not available inside a sandbox"),
-        listOf("data", "rt_d_w2s_msg_jit_oom", "string", "JIT compilation or mmap failed"),
-        listOf("data", "rt_d_w2s_msg_notfound", "string", "Function not found"),
-        listOf(
-            "data",
-            "rt_d_w2s_msg_nojit",
-            "string",
-            "JIT compiler is not available in this binary (JIT needs the embedded compiler)"
-        ),
-        listOf("data", "rt_d_w2s_msg_clo_jit", "string", "JIT function cannot return closure"),
-        listOf("data", "rt_d_w2s_msg_depth", "string", "Maximum recursion depth exceeded\n"),
-        listOf("data", "rt_d_w2s_iso_self_exe", "string", "/proc/self/exe"),
-        listOf("data", "rt_d_w2s_iso_worker_flag", "string", "--sandbox-worker"),
-        listOf("data", "rt_d_w2s_iso_notc_flag", "string", "--no-typecheck"),
-        listOf("data", "rt_d_w2s_iso_strict_flag", "string", "--strict-types"),
-        listOf("data", "rt_d_w2s_iso_dashdash", "string", "--"),
-        listOf("data", "rt_d_w2s_iso_f_call", "string", "--call"),
-        listOf("data", "rt_d_w2s_iso_f_args", "string", "--args"),
-        listOf("data", "rt_d_w2s_iso_f_arg", "string", "--arg"),
-        listOf("data", "rt_d_w2s_iso_f_intarg", "string", "--int-arg"),
-        listOf("data", "rt_d_w2s_iso_f_farg", "string", "--file-arg"),
-        listOf("data", "rt_d_w2s_iso_f_farg2", "string", "--file-arg2"),
-        listOf("data", "rt_d_w2s_iso_f_larg", "string", "--aln-file-arg"),
-        listOf("data", "rt_d_w2s_iso_f_lman", "string", "--aln-manifest"),
-        listOf("data", "rt_d_w2s_iso_f_out", "string", "--out"),
-        listOf("data", "rt_d_w2s_iso_f_oelf", "string", "--out-elf"),
-        listOf("data", "rt_d_w2s_iso_f_ohex", "string", "--out-elf-hex"),
-        listOf("data", "rt_d_w2s_iso_f_jit", "string", "--jit-aln"),
-        listOf("data", "rt_d_w2s_iso_f_gcsz", "string", "--gc-size"),
-        listOf("data", "rt_d_w2s_iso_f_gcth", "string", "--gc-thresh"),
-        listOf("data", "rt_d_w2s_iso_f_bench", "string", "--bench"),
-        listOf("data", "rt_d_w2s_iso_f_rinit", "string", "--repl-init"),
-        listOf("data", "rt_d_w2s_iso_f_rstep", "string", "--repl-step"),
-        listOf("data", "rt_d_w2s_iso_f_rrep", "string", "--repl-reply"),
-        listOf("data", "rt_d_w2s_iso_f_tsep", "string", "--turn-sep"),
-        listOf("data", "rt_d_w2s_iso_f_sfile", "string", "--script-file"),
-        listOf("data", "rt_d_w2s_iso_f_s", "string", "-s"),
-        listOf("data", "rt_d_w2s_iso_none", "string", "none"),
-        listOf(
-            "data",
-            "rt_d_w2s_iso_arity",
-            "string",
-            "xa-jit-sandbox-isolated expects 6 or 7 arguments"
-        ),
-        listOf("data", "rt_d_w2s_iso_fn", "string", "Isolated sandbox invalid fn-name"),
-        listOf("data", "rt_d_w2s_iso_args", "string", "Isolated sandbox invalid args"),
-        listOf("data", "rt_d_w2s_iso_caps", "string", "Isolated sandbox requires caps=none"),
-        listOf("data", "rt_d_w2s_iso_limits", "string", "Isolated sandbox invalid limits"),
-        listOf("data", "rt_d_w2s_iso_enc", "string", "Isolated sandbox request encode failed"),
-        listOf("data", "rt_d_w2s_iso_pipe", "string", "Isolated sandbox pipe failed"),
-        listOf("data", "rt_d_w2s_iso_fork", "string", "Isolated sandbox fork failed"),
-        listOf("data", "rt_d_w2s_iso_timeout", "string", "Isolated sandbox timeout"),
-        listOf("data", "rt_d_w2s_iso_seccomp", "string", "Isolated sandbox seccomp violation"),
-        listOf("data", "rt_d_w2s_iso_xcpu", "string", "Isolated sandbox CPU limit exceeded"),
-        listOf("data", "rt_d_w2s_iso_segv", "string", "Isolated sandbox memory/stack fault"),
-        listOf("data", "rt_d_w2s_iso_term", "string", "Isolated sandbox terminated"),
-        listOf("data", "rt_d_w2s_iso_inv_rep", "string", "Isolated sandbox invalid reply"),
-        listOf("data", "rt_d_w2s_iso_mal_rep", "string", "Isolated sandbox malformed reply"),
-        listOf("data", "rt_d_w2s_iso_rep_big", "string", "Isolated sandbox reply too large"),
-        listOf("data", "rt_d_w2s_iso_forms", "string", "Isolated sandbox invalid forms"),
-        listOf(
-            "data",
-            "rt_d_w2s_jit_cache",
-            "bytes",
-            listOf(
-                0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L,
-                0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L,
-                0L, 0L
-            )
-        )
+        null
     )
+    val s1 = "rt_d_w2s_ok\tok|rt_d_w2s_err\terr|rt_d_w2s_jit_comp\txa-jit-compile|rt_d_w2s_jit_dem\txa-jit-compile-demand|rt_d_w2s_jit_sb\txa-jit-compile-sandbox|rt_d_w2s_msg_sb_fuel\tSandbox fuel limit exceeded|rt_d_w2s_msg_sb_mem\tSandbox memory limit exceeded|rt_d_w2s_msg_sb_stack\tSandbox stack limit exceeded|rt_d_w2s_msg_sb_cap\tCapability violation|rt_d_w2s_msg_sb_lim\tSandbox invalid limits|rt_d_w2s_msg_sb_arity\txa-jit-sandbox expects 6 arguments|rt_d_w2s_msg_sb_err\tSandbox runtime error|rt_d_w2s_msg_sb_jitcall\txa-jit-call is not allowed inside a sandbox|rt_d_w2s_msg_sb_nested\txa-jit-sandbox cannot be nested inside a sandbox or xa-try|rt_d_w2s_msg_sb_try\txa-try is not available inside a sandbox|rt_d_w2s_msg_jit_oom\tJIT compilation or mmap failed|rt_d_w2s_msg_notfound\tFunction not found|rt_d_w2s_msg_nojit\tJIT compiler is not available in this binary (JIT needs the embedded compiler)|rt_d_w2s_msg_clo_jit\tJIT function cannot return closure|rt_d_w2s_msg_depth\tMaximum recursion depth exceeded\n|rt_d_w2s_iso_self_exe\t/proc/self/exe|rt_d_w2s_iso_worker_flag\t--sandbox-worker|rt_d_w2s_iso_notc_flag\t--no-typecheck|rt_d_w2s_iso_strict_flag\t--strict-types|rt_d_w2s_iso_dashdash\t--|rt_d_w2s_iso_f_call\t--call|rt_d_w2s_iso_f_args\t--args|rt_d_w2s_iso_f_arg\t--arg|rt_d_w2s_iso_f_intarg\t--int-arg|rt_d_w2s_iso_f_farg\t--file-arg|rt_d_w2s_iso_f_farg2\t--file-arg2|rt_d_w2s_iso_f_larg\t--aln-file-arg|rt_d_w2s_iso_f_lman\t--aln-manifest|rt_d_w2s_iso_f_out\t--out|rt_d_w2s_iso_f_oelf\t--out-elf|rt_d_w2s_iso_f_ohex\t--out-elf-hex|rt_d_w2s_iso_f_jit\t--jit-aln|rt_d_w2s_iso_f_gcsz\t--gc-size|rt_d_w2s_iso_f_gcth\t--gc-thresh|rt_d_w2s_iso_f_bench\t--bench|rt_d_w2s_iso_f_rinit\t--repl-init|rt_d_w2s_iso_f_rstep\t--repl-step|rt_d_w2s_iso_f_rrep\t--repl-reply|rt_d_w2s_iso_f_tsep\t--turn-sep|rt_d_w2s_iso_f_sfile\t--script-file|rt_d_w2s_iso_f_s\t-s|rt_d_w2s_iso_none\tnone|rt_d_w2s_iso_arity\txa-jit-sandbox-isolated expects 6 or 7 arguments|rt_d_w2s_iso_fn\tIsolated sandbox invalid fn-name|rt_d_w2s_iso_args\tIsolated sandbox invalid args|rt_d_w2s_iso_caps\tIsolated sandbox requires caps=none|rt_d_w2s_iso_limits\tIsolated sandbox invalid limits|rt_d_w2s_iso_enc\tIsolated sandbox request encode failed|rt_d_w2s_iso_pipe\tIsolated sandbox pipe failed|rt_d_w2s_iso_fork\tIsolated sandbox fork failed|rt_d_w2s_iso_timeout\tIsolated sandbox timeout|rt_d_w2s_iso_seccomp\tIsolated sandbox seccomp violation|rt_d_w2s_iso_xcpu\tIsolated sandbox CPU limit exceeded|rt_d_w2s_iso_segv\tIsolated sandbox memory/stack fault|rt_d_w2s_iso_term\tIsolated sandbox terminated|rt_d_w2s_iso_inv_rep\tIsolated sandbox invalid reply|rt_d_w2s_iso_mal_rep\tIsolated sandbox malformed reply|rt_d_w2s_iso_rep_big\tIsolated sandbox reply too large|rt_d_w2s_iso_forms\tIsolated sandbox invalid forms|"
+    val __th_1 = a0
+    val __th_2 = xaAirRtParseStrDataRev(s1, 0L, s1.length, __th_1)
+    val __th_3 = xaRevPrepend(
+        listOf(
+            listOf(
+                "data",
+                "rt_d_w2s_jit_cache",
+                "bytes",
+                listOf(
+                    0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L,
+                    0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L,
+                    0L, 0L
+                )
+            )
+        ),
+        __th_2
+    )
+    return reverse(__th_3)
 }
 
 // Compact Wave 2 isolate codec routines (part 1).
