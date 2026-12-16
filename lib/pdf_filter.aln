@@ -177,13 +177,58 @@
   (def- u8-to-str ((v u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n) (strbuf-to-str sb) (u8-to-str v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
 
-  ;; Reverses TIFF predictor 2 byte-wise with pypdf's row geometry (exact for 8-bit components).
+  ;; 16-bit big-endian TIFF predictor 2 loop (sample-width addition mod 2^16 with carry across bytes).
+  (def- tiff16-loop ((v !u8-vec) (i i64) (n i64) (rb i64) (bpp i64)) -> !u8-vec
+    (cond
+      ((fx>= (fx+ i 1) n) v)
+      ((fx>= (fxmod i rb) bpp)
+       (let* ((cur (fxor (fxshl (u8-vec-ref v i) 8) (u8-vec-ref v (fx+ i 1))))
+              (prv (fxor (fxshl (u8-vec-ref v (fx- i bpp)) 8) (u8-vec-ref v (fx+ (fx- i bpp) 1))))
+              (s (fxand (fx+ cur prv) 65535)))
+         (tiff16-loop (u8-vec-set (u8-vec-set v i (fxshr s 8)) (fx+ i 1) (fxand s 255)) (fx+ i 2) n rb bpp)))
+      (t (tiff16-loop v (fx+ i 2) n rb bpp))))
+
+  ;; Sub-byte (1, 2, or 4 bpc) TIFF predictor 2 loop over rows and packed MSB-first component samples.
+  (def- tiff-sub-loop ((v !u8-vec) (row i64) (rows i64) (rb i64) (n i64) (cols i64) (colors i64)
+                       (bpc i64) (mask i64) (k i64)) -> !u8-vec
+    (let ((ns (fx* cols colors)))
+      (cond
+        ((fx>= row rows) v)
+        ((fx>= k ns) (tiff-sub-loop v (fx+ row 1) rows rb n cols colors bpc mask colors))
+        (t (let* ((r0 (fx* row rb))
+                  (bit (fx* k bpc))
+                  (bi (fx+ r0 (fxshr bit 3)))
+                  (pbit (fx* (fx- k colors) bpc))
+                  (pbi (fx+ r0 (fxshr pbit 3))))
+             (if (fx>= bi n)
+               (tiff-sub-loop v (fx+ row 1) rows rb n cols colors bpc mask colors)
+               (let* ((sh (fx- (fx- 8 bpc) (fxand bit 7)))
+                      (psh (fx- (fx- 8 bpc) (fxand pbit 7)))
+                      (cur (fxand (fxshr (u8-vec-ref v bi) sh) mask))
+                      (prv (fxand (fxshr (u8-vec-ref v pbi) psh) mask))
+                      (s (fxand (fx+ cur prv) mask))
+                      (b1 (fxor (fxand (u8-vec-ref v bi) (fxxor (fxshl mask sh) 255)) (fxshl s sh))))
+                 (tiff-sub-loop (u8-vec-set v bi b1) row rows rb n cols colors bpc mask (fx+ k 1)))))))))
+
+  ;; Reverses TIFF predictor 2 per ISO 32000-1 7.4.4.4 (exact component-width addition for 1, 2, 4, 8 and 16 bpc).
   (def tiff-unpredict ((data str) (cols i64) (colors i64) (bpc i64)) -> str
-    (let* ((ok (predictor-parms-ok? cols colors bpc)) (rb (if ok (fxshr (fx+ (fx* (fx* cols colors) bpc) 7) 3) 0)) (bpp (if ok (fx/ rb cols) 0))
+    (let* ((ok (predictor-parms-ok? cols colors bpc))
+           (rb (if ok (fxshr (fx+ (fx* (fx* cols colors) bpc) 7) 3) 0))
            (n (len data)))
-      (if (or (not ok) (fx< rb 1) (fx< bpp 1)) data
-        (let ((v (tiff-loop (u8-vec-copy-str (u8-vec-make n 0) 0 data) 0 n rb bpp)))
-          (u8-to-str v 0 n (strbuf-new n))))))
+      (cond
+        ((or (not ok) (fx< rb 1) (fx= n 0)) data)
+        ((fx= bpc 8)
+         (let ((v (tiff-loop (u8-vec-copy-str (u8-vec-make n 0) 0 data) 0 n rb colors)))
+           (u8-to-str v 0 n (strbuf-new n))))
+        ((fx= bpc 16)
+         (let ((v (tiff16-loop (u8-vec-copy-str (u8-vec-make n 0) 0 data) 0 n rb (fxshl colors 1))))
+           (u8-to-str v 0 n (strbuf-new n))))
+        ((or (fx= bpc 1) (fx= bpc 2) (fx= bpc 4))
+         (let* ((rows (fx/ (fx+ n (fx- rb 1)) rb))
+                (v (tiff-sub-loop (u8-vec-copy-str (u8-vec-make n 0) 0 data) 0 rows rb n cols colors
+                                  bpc (fx- (fxshl 1 bpc) 1) colors)))
+           (u8-to-str v 0 n (strbuf-new n))))
+        (t data))))
 
   ;; ---------------------------------------------------------------------------
   ;; ASCIIHex, ASCII85, RunLength
