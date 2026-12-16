@@ -490,43 +490,227 @@
   ;; 2. General 5-Kind Row HashJoin (Inner, Left, Semi, Anti, NullAwareAnti + residual_on)
   ;; ---------------------------------------------------------------------------
 
-  ;; Canonical hash key for a non-NULL float aligned with dw-val-eq (integral fixnum floats share "I<n>" with ints).
-  (def- join-f64-key ((x f64)) -> str
-    (if (and (s/dw-f64-finite-p x)
-             (not (f64< x -1152921504606846976.0))
-             (f64< x 1152921504606846976.0)
-             (f64= x (f64 (f64->int x))))
-      (cat "I" (str (f64->int x)))
-      (let ((pr (s/dw-f64-canon-bits x)))
-        (cat "F" (str (car pr)) ":" (str (cdr pr))))))
-
-  ;; Canonical hash key for DwValDec64 aligned with dw-val-eq across all scales (strip trailing zeros; exact int -> "I<n>").
-  (def- join-dec64-key ((x i64) (sc i64)) -> str
+  ;; Append canonical IEEE-754 f64 bytes of x (-0.0 -> +0.0, NaN -> canonical 0x7FF8000000000000) to sb.
+  (def- push-canon-f64 ((sb !strbuf) (x f64)) -> !strbuf
     (cond
-      ((fx= x 0) "I0")
-      ((and (fx> sc 0) (fx= (fxmod x 10) 0)) (join-dec64-key (fx/ x 10) (fx- sc 1)))
-      ((fx= sc 0) (cat "I" (str x)))
-      ((fx> sc 0) (cat "D" (str sc) ":" (str x)))
-      (t (cat "C" (str sc) ":" (str x)))))
+      ((not (f64= x x)) (strbuf-push-u32! (strbuf-push-u32! sb 0) 2146959360))
+      ((f64= x 0.0) (strbuf-push-f64! sb 0.0))
+      (t (strbuf-push-f64! sb x))))
 
-  ;; Encode non-NULL join key columns of row into canonical key string, or nil if ANY key col is NULL!
-  (def- join-key-str-loop ((row (pvec s/DwVal)) (kcols (pvec i64)) (i i64) (n i64) (acc (list str))) -> (? str)
-    (if (fx>= i n)
-      (bytes-concat (reverse acc))
+  ;; Append canonical exact prefix-free encoding of non-NULL DwVal v to sb.
+  ;; Integers and whole Dec64 values share tag 'I' + u64; floats use tag 'N' + canonical IEEE-754 f64.
+  (def- push-exact-val ((sb !strbuf) (v s/DwVal)) -> !strbuf
+    (match v
+      ((s/DwValI64 x) (strbuf-push-u64! (strbuf-push-byte! sb 73) x))
+      ((s/DwValI32 x) (strbuf-push-u64! (strbuf-push-byte! sb 73) x))
+      ((s/DwValF64 x) (push-canon-f64 (strbuf-push-byte! sb 78) x))
+      ((s/DwValF32 x) (push-canon-f64 (strbuf-push-byte! sb 78) x))
+      ((s/DwValDec64 x0 sc0)
+       (let* ((pr (s/dw-dec-strip-zeros x0 sc0))
+              (x (car pr))
+              (sc (cdr pr)))
+         (if (fx= sc 0)
+           (strbuf-push-u64! (strbuf-push-byte! sb 73) x)
+           (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-byte! sb 68) sc) x))))
+      ((s/DwValBool b) (strbuf-push-byte! sb (if b 66 65)))
+      ((s/DwValStr st) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! sb 83) (len st)) st))
+      ((s/DwValBytes st) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! sb 88) (len st)) st))
+      (s/DwValNull sb)))
+
+  ;; Numeric kind bit for v: 1 for I64/I32/Dec64, 2 for F64/F32, 0 otherwise.
+  (def- val-num-bit ((v s/DwVal)) -> i64
+    (match v
+      ((s/DwValI64 _) 1)
+      ((s/DwValI32 _) 1)
+      ((s/DwValDec64 _ _) 1)
+      ((s/DwValF64 _) 2)
+      ((s/DwValF32 _) 2)
+      (_ 0)))
+
+  ;; Fast single-key encoder: returns (values key km1 row-eq), with km1 == -1 iff col 0 mixes float with int/Dec64,
+  ;; and key == nil with km1 >= 0 on NULL.
+  (def- encode-fast-1 ((v s/DwVal) (km i64)) -> (values (? str) i64 bool)
+    (match v
+      (s/DwValNull (values nil km nil))
+      ((s/DwValI64 x)
+       (let ((km1 (fxor km 1)))
+         (if (fx= km1 3)
+           (values nil -1 nil)
+           (values (strbuf-to-str (strbuf-push-u64! (strbuf-push-byte! (strbuf-new 9) 73) x)) km1 nil))))
+      ((s/DwValI32 x)
+       (let ((km1 (fxor km 1)))
+         (if (fx= km1 3)
+           (values nil -1 nil)
+           (values (strbuf-to-str (strbuf-push-u64! (strbuf-push-byte! (strbuf-new 9) 73) x)) km1 nil))))
+      ((s/DwValF64 x)
+       (let ((km1 (fxor km 2)))
+         (if (fx= km1 3)
+           (values nil -1 nil)
+           (values (strbuf-to-str (push-canon-f64 (strbuf-push-byte! (strbuf-new 9) 78) x)) km1 nil))))
+      ((s/DwValF32 x)
+       (let ((km1 (fxor km 2)))
+         (if (fx= km1 3)
+           (values nil -1 nil)
+           (values (strbuf-to-str (push-canon-f64 (strbuf-push-byte! (strbuf-new 9) 78) x)) km1 nil))))
+      ((s/DwValDec64 x0 sc0)
+       (let ((km1 (fxor km 1)))
+         (if (fx= km1 3)
+           (values nil -1 nil)
+           (let* ((pr (s/dw-dec-strip-zeros x0 sc0))
+                  (x (car pr))
+                  (sc (cdr pr)))
+             (values (if (fx= sc 0)
+                       (strbuf-to-str (strbuf-push-u64! (strbuf-push-byte! (strbuf-new 9) 73) x))
+                       (strbuf-to-str (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-byte! (strbuf-new 17) 68) sc) x)))
+                     km1 nil)))))
+      ((s/DwValBool b) (values (if b "B" "A") km nil))
+      ((s/DwValStr st) (values (cat "S" st) km nil))
+      ((s/DwValBytes st) (values (cat "X" st) km nil))))
+
+  ;; Single-key canonical-f64 encoder for mixed col 0: returns (values key km1 row-eq).
+  (def- encode-f64-1 ((v s/DwVal) (req-mask i64) (km i64)) -> (values (? str) i64 bool)
+    (match v
+      (s/DwValNull (values nil km nil))
+      ((s/DwValF64 x) (values (strbuf-to-str (push-canon-f64 (strbuf-push-byte! (strbuf-new 9) 78) x)) (fxor km 2) nil))
+      ((s/DwValF32 x) (values (strbuf-to-str (push-canon-f64 (strbuf-push-byte! (strbuf-new 9) 78) x)) (fxor km 2) nil))
+      ((s/DwValI64 x)
+       (values (strbuf-to-str (push-canon-f64 (strbuf-push-byte! (strbuf-new 9) 78) (f64 x)))
+               (fxor km 1) (not (fx= req-mask 0))))
+      ((s/DwValI32 x)
+       (values (strbuf-to-str (push-canon-f64 (strbuf-push-byte! (strbuf-new 9) 78) (f64 x)))
+               (fxor km 1) (not (fx= req-mask 0))))
+      ((s/DwValDec64 _ _)
+       (values (strbuf-to-str (push-canon-f64 (strbuf-push-byte! (strbuf-new 9) 78) (s/dw-val-num-f64 v)))
+               (fxor km 1) (not (fx= req-mask 0))))
+      ((s/DwValBool b) (values (if b "B" "A") km nil))
+      ((s/DwValStr st) (values (cat "S" st) km nil))
+      ((s/DwValBytes st) (values (cat "X" st) km nil))))
+
+  ;; Encode multi-column row [i..nk) into one !strbuf using canonical-f64 bucketing for fmask cols and exact encoding
+  ;; elsewhere; returns (values nil km-orig nil) on NULL, or (values nil -1 nil) on unexpected non-fmask column mix.
+  (def- encode-fast-loop ((row (pvec s/DwVal)) (kcols (pvec i64)) (i i64) (nk i64)
+                          (fmask i64) (req-mask i64) (km-orig i64) (km i64) (need-eq bool) (sb !strbuf))
+                          -> (values (? str) i64 bool)
+    (if (fx>= i nk)
+      (values (strbuf-to-str sb) km need-eq)
+      (let ((v (pvec-ref row (pvec-ref kcols i))))
+        (if (s/dw-val-null-p v)
+          (values nil km-orig nil)
+          (let* ((sh (fxshl i 1))
+                 (b (val-num-bit v))
+                 (km1 (fxor km (fxshl b sh)))
+                 (bit0 (fxshl 1 sh)))
+            (if (fx= (fxand fmask bit0) 0)
+              (let ((both (fxshl 3 sh)))
+                (if (fx= (fxand km1 both) both)
+                  (values nil -1 nil)
+                  (encode-fast-loop row kcols (fx+ i 1) nk fmask req-mask km-orig km1 need-eq (push-exact-val sb v))))
+              (let ((neq1 (or need-eq (and (fx= b 1) (not (fx= (fxand req-mask bit0) 0)))))
+                    ((sb1 !strbuf) (if (fx> b 0)
+                                     (push-canon-f64 (strbuf-push-byte! sb 78) (s/dw-val-num-f64 v))
+                                     (push-exact-val sb v))))
+                (encode-fast-loop row kcols (fx+ i 1) nk fmask req-mask km-orig km1 neq1 sb1))))))))
+
+  ;; Single-pass key encoder for 0 <= nk <= 28: handles homogeneous exact/float and pre-detected mixed columns.
+  (def- encode-fast-key ((row (pvec s/DwVal)) (kcols (pvec i64)) (nk i64)
+                         (fmask i64) (req-mask i64) (km i64)) -> (values (? str) i64 bool)
+    (cond
+      ((fx= nk 1)
+       (let ((v (pvec-ref row (pvec-ref kcols 0))))
+         (if (fx= fmask 0) (encode-fast-1 v km) (encode-f64-1 v req-mask km))))
+      ((fx= nk 0) (values "" km nil))
+      (t (encode-fast-loop row kcols 0 nk fmask req-mask km km nil (strbuf-new (fx* nk 10))))))
+
+  ;; Compute 2-bit numeric kind bitmask for one row across nk <= 28 key columns, or -1 if any key col is NULL.
+  (def- peek-row-kinds ((row (pvec s/DwVal)) (ks (pvec i64)) (i i64) (nk i64) (km i64)) -> i64
+    (if (fx>= i nk)
+      km
+      (let ((v (pvec-ref row (pvec-ref ks i))))
+        (if (s/dw-val-null-p v)
+          -1
+          (peek-row-kinds row ks (fx+ i 1) nk (fxor km (fxshl (val-num-bit v) (fxshl i 1))))))))
+
+  ;; Peek the first row with all non-NULL keys (within up to rem rows) for initial 2-bit numeric kind bitmask.
+  (def- peek-first-kinds ((rows (list (pvec s/DwVal))) (ks (pvec i64)) (nk i64) (rem i64)) -> i64
+    (if (or (null rows) (fx<= rem 0))
+      0
+      (let ((km (peek-row-kinds (car rows) ks 0 nk 0)))
+        (if (fx>= km 0) km (peek-first-kinds (cdr rows) ks nk (fx- rem 1))))))
+
+  ;; Extract bitmask of columns (bit 2*i) whose combined 2-bit kind mask equals 3 (mixed float + int/Dec64).
+  (def- fmask-from-kinds ((km i64)) -> i64
+    (fxand (fxand km (fxshr km 1)) 24019198012642645))
+
+  ;; Update per-column 2-bit numeric kind masks for one row (bit 0 = int/Dec64, bit 1 = float).
+  (def- mark-row-kinds ((row (pvec s/DwVal)) (ks (pvec i64)) (i i64) (nk i64) (km !u8-vec)) -> !u8-vec
+    (if (fx>= i nk)
+      km
+      (let ((b (val-num-bit (pvec-ref row (pvec-ref ks i)))))
+        (if (fx= b 0)
+          (mark-row-kinds row ks (fx+ i 1) nk km)
+          (mark-row-kinds row ks (fx+ i 1) nk (u8-vec-set km i (fxor (u8-vec-ref km i) b)))))))
+
+  ;; Scan rows accumulating per-column 2-bit numeric kind masks into km.
+  (def- scan-row-kinds ((rows (list (pvec s/DwVal))) (ks (pvec i64)) (nk i64) (km !u8-vec)) -> !u8-vec
+    (if (null rows)
+      km
+      (scan-row-kinds (cdr rows) ks nk (mark-row-kinds (car rows) ks 0 nk km))))
+
+  ;; Combine per-side 2-bit kind masks into kmodes[i] = l|r and report whether any mixed col has exact on both sides.
+  (def- merge-side-modes ((lm u8-vec) (rm u8-vec) (i i64) (nk i64) (km !u8-vec) (both-ex bool)) -> (pair u8-vec bool)
+    (if (fx>= i nk)
+      (cons km both-ex)
+      (let* ((l (u8-vec-ref lm i))
+             (r (u8-vec-ref rm i))
+             (u (fxor l r))
+             (be (or both-ex (and (fx= u 3) (fx= (fxand (fxand l r) 1) 1)))))
+        (merge-side-modes lm rm (fx+ i 1) nk (u8-vec-set km i u) be))))
+
+  ;; Per-column 2-bit numeric kind masks across both sides, plus whether any mixed column has exact values on both sides.
+  (def- join-mixed-modes ((lrows (list (pvec s/DwVal))) (rrows (list (pvec s/DwVal)))
+                          (lks (pvec i64)) (rks (pvec i64)) (nk i64)) -> (pair u8-vec bool)
+    (let ((lm (scan-row-kinds lrows lks nk (u8-vec-make nk 0)))
+          (rm (scan-row-kinds rrows rks nk (u8-vec-make nk 0))))
+      (merge-side-modes lm rm 0 nk (u8-vec-make nk 0) nil)))
+
+  ;; Encode non-NULL join key columns of row into sb using per-column kind masks kmodes (nil if any key col is NULL).
+  ;; Columns with kmodes[i] == 3 bucket all numerics by canonical f64; all other columns use exact encoding.
+  (def- join-key-buf-loop ((row (pvec s/DwVal)) (kcols (pvec i64)) (kmodes u8-vec)
+                           (i i64) (nk i64) (sb !strbuf)) -> (? str)
+    (if (fx>= i nk)
+      (strbuf-to-str sb)
       (let ((v (pvec-ref row (pvec-ref kcols i))))
         (if (s/dw-val-null-p v)
           nil
-          (let ((vs (match v
-                      ((s/DwValI64 x) (cat "I" (str x)))
-                      ((s/DwValI32 x) (cat "I" (str x)))
-                      ((s/DwValF64 x) (join-f64-key x))
-                      ((s/DwValF32 x) (join-f64-key x))
-                      ((s/DwValBool b) (if b "T" "F"))
-                      ((s/DwValDec64 x sc) (join-dec64-key x sc))
-                      ((s/DwValStr st) (cat "S" (str (len st)) ":" st))
-                      ((s/DwValBytes st) (cat "B" (str (len st)) ":" st))
-                      (s/DwValNull ""))))
-            (join-key-str-loop row kcols (fx+ i 1) n (cons (cat (bytes-u32 (len vs)) vs) acc)))))))
+          (let (((sb1 !strbuf) (if (and (fx= (u8-vec-ref kmodes i) 3) (fx> (val-num-bit v) 0))
+                                 (push-canon-f64 (strbuf-push-byte! sb 78) (s/dw-val-num-f64 v))
+                                 (push-exact-val sb v))))
+            (join-key-buf-loop row kcols kmodes (fx+ i 1) nk sb1))))))
+
+  ;; Encode non-NULL join key columns of row using kmodes, or nil if any key col is NULL.
+  (def- join-key-str ((row (pvec s/DwVal)) (kcols (pvec i64)) (kmodes u8-vec) (nk i64)) -> (? str)
+    (if (fx= nk 0)
+      ""
+      (join-key-buf-loop row kcols kmodes 0 nk (strbuf-new (fx* nk 10)))))
+
+  ;; Exact key-column equality check via s/dw-val-eq so bucket collisions (e.g. 2^53 vs 2^53+1) never falsely match.
+  (def- join-keys-eq-p ((lr (pvec s/DwVal)) (rr (pvec s/DwVal))
+                        (lks (pvec i64)) (rks (pvec i64)) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((s/dw-val-eq (pvec-ref lr (pvec-ref lks i)) (pvec-ref rr (pvec-ref rks i)))
+       (join-keys-eq-p lr rr lks rks (fx+ i 1) n))
+      (t nil)))
+
+  ;; Test whether any right row in bucket run matches lr on exact join keys, metering steps.
+  (def- run-has-key-match-p ((lr (pvec s/DwVal)) (run (list (pvec s/DwVal)))
+                             (lks (pvec i64)) (rks (pvec i64)) (nk i64)
+                             (steps i64) (max-steps i64)) -> (res/Result (pair bool i64) s/DwErr)
+    (cond
+      ((null run) (res/Ok (cons nil steps)))
+      ((fx>= steps max-steps) (res/Err (s/DwErrStepLimit "HashJoin candidate-pair step limit exceeded")))
+      ((join-keys-eq-p lr (car run) lks rks 0 nk) (res/Ok (cons t (fx+ steps 1))))
+      (t (run-has-key-match-p lr (cdr run) lks rks nk (fx+ steps 1) max-steps))))
 
   ;; Concatenate left row and right row into one combined row pvec.
   (def- concat-rows-loop ((r (pvec s/DwVal)) (i i64) (n i64) (acc (pvec s/DwVal))) -> (pvec s/DwVal)
@@ -536,37 +720,56 @@
   (def- null-row-loop ((rem i64) (acc (pvec s/DwVal))) -> (pvec s/DwVal)
     (if (fx<= rem 0) acc (null-row-loop (fx- rem 1) (pvec-push acc (s/DwValNull)))))
 
-  ;; Build distinct-key -> row-run map over right rows, also tracking rhs-has-null-key & rhs-empty.
-  (def- build-right-map ((rrows (list (pvec s/DwVal))) (rks (pvec i64))
+  ;; Build right-side hash map in one pass using fmask while tracking per-column 2-bit kind mask km (0 <= nk <= 28).
+  ;; Returns (values rmap saw-null km1), with km1 == -1 immediately if any non-fmask col mixes float with int/Dec64.
+  (def- build-right-map-fast ((rrows (list (pvec s/DwVal))) (rks (pvec i64)) (nk i64) (fmask i64) (km i64)
+                              (rmap (map str (list (pvec s/DwVal)))) (saw-null bool))
+                              -> (values (map str (list (pvec s/DwVal))) bool i64)
+    (if (null rrows)
+      (values rmap saw-null km)
+      (let ((rr (car rrows)))
+        (bind ((ks (? str)) (km1 i64) (_eq bool)) (encode-fast-key rr rks nk fmask 0 km)
+          (cond
+            ((fx< km1 0) (values rmap saw-null -1))
+            ((null ks) (build-right-map-fast (cdr rrows) rks nk fmask km1 rmap t))
+            (t (let ((prev (map-get-or rmap ks nil)))
+                 (build-right-map-fast (cdr rrows) rks nk fmask km1 (map-put rmap ks (cons rr prev)) saw-null))))))))
+
+  ;; Build distinct-key -> row-run map over right rows (mixed-mode fallback), also tracking rhs-has-null-key.
+  (def- build-right-map ((rrows (list (pvec s/DwVal))) (rks (pvec i64)) (kmodes u8-vec) (nk i64)
                          (rmap (map str (list (pvec s/DwVal)))) (saw-null bool))
                          -> (pair (map str (list (pvec s/DwVal))) bool)
     (if (null rrows)
       (cons rmap saw-null)
       (let* ((rr (car rrows))
-             (ks (join-key-str-loop rr rks 0 (pvec-len rks) nil)))
+             (ks (join-key-str rr rks kmodes nk)))
         (if (null ks)
-          (build-right-map (cdr rrows) rks rmap t)
+          (build-right-map (cdr rrows) rks kmodes nk rmap t)
           (let ((prev (map-get-or rmap ks nil)))
-            (build-right-map (cdr rrows) rks (map-put rmap ks (cons rr prev)) saw-null))))))
+            (build-right-map (cdr rrows) rks kmodes nk (map-put rmap ks (cons rr prev)) saw-null))))))
 
-  ;; Probe candidate right-row run against one left row lr, evaluating residual_on & metering steps!
-  (def- probe-run-loop ((lr (pvec s/DwVal)) (run (list (pvec s/DwVal))) (resid (? p/DwPred))
+  ;; Probe candidate right-row run against one left row lr, verifying exact dw-val-eq keys when check-eq is true,
+  ;; evaluating residual_on & metering steps!
+  (def- probe-run-loop ((lr (pvec s/DwVal)) (run (list (pvec s/DwVal)))
+                        (lks (pvec i64)) (rks (pvec i64)) (nk i64) (check-eq bool) (resid (? p/DwPred))
                         (steps i64) (max-steps i64) (matched bool) (out (list (pvec s/DwVal))))
                         -> (res/Result (tuple (list (pvec s/DwVal)) bool i64) s/DwErr)
     (cond
       ((null run) (res/Ok (vec out matched steps)))
       ((fx>= steps max-steps) (res/Err (s/DwErrStepLimit "HashJoin candidate-pair step limit exceeded")))
       (t
-       (let* ((rr (car run))
-              (comb (concat-rows-loop rr 0 (pvec-len rr) lr)))
-         (if (null resid)
-           (probe-run-loop lr (cdr run) resid (fx+ steps 1) max-steps t (cons comb out))
-           (match (es/dw-eval-pred-row resid comb)
-             ((res/Err e) (res/Err e))
-             ((res/Ok t3)
-              (if (es/dw-tri-true-p t3)
-                (probe-run-loop lr (cdr run) resid (fx+ steps 1) max-steps t (cons comb out))
-                (probe-run-loop lr (cdr run) resid (fx+ steps 1) max-steps matched out)))))))))
+       (let ((rr (car run)))
+         (if (and check-eq (not (join-keys-eq-p lr rr lks rks 0 nk)))
+           (probe-run-loop lr (cdr run) lks rks nk check-eq resid (fx+ steps 1) max-steps matched out)
+           (let ((comb (concat-rows-loop rr 0 (pvec-len rr) lr)))
+             (if (null resid)
+               (probe-run-loop lr (cdr run) lks rks nk check-eq resid (fx+ steps 1) max-steps t (cons comb out))
+               (match (es/dw-eval-pred-row resid comb)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok t3)
+                  (if (es/dw-tri-true-p t3)
+                    (probe-run-loop lr (cdr run) lks rks nk check-eq resid (fx+ steps 1) max-steps t (cons comb out))
+                    (probe-run-loop lr (cdr run) lks rks nk check-eq resid (fx+ steps 1) max-steps matched out)))))))))))
 
   ;; Row-wise 3VL composite key comparison for SQL NOT IN (returns nil ONLY if definitely FALSE:
   ;; at least one key column has two non-NULL unequal values; returns t if match OR unknown!).
@@ -594,81 +797,126 @@
        (res/Ok (cons t (fx+ steps 1))))
       (t (composite-notin-blocked-p lr (cdr rrows) lks rks (fx+ steps 1) max-steps))))
 
-  ;; Probe all left rows for general 5-kind HashJoin (with exact row-wise 3VL composite NOT IN!).
-  (def- probe-left-loop ((kind p/DwJoinKind) (lrows (list (pvec s/DwVal))) (rrows (list (pvec s/DwVal)))
-                         (lks (pvec i64)) (rks (pvec i64))
-                         (rmap (map str (list (pvec s/DwVal)))) (rhs-empty bool) (rhs-has-null bool)
-                         (r-ncols i64) (resid (? p/DwPred)) (steps i64) (max-steps i64)
-                         (acc (list (pvec s/DwVal)))) -> (res/Result (list (pvec s/DwVal)) s/DwErr)
+  ;; Composite 3VL SQL NOT IN loop (nk > 1): scans right rows with exact row-wise 3VL without building a hash map.
+  (def- probe-composite-notin ((lrows (list (pvec s/DwVal))) (rrows (list (pvec s/DwVal)))
+                               (lks (pvec i64)) (rks (pvec i64)) (steps i64) (max-steps i64)
+                               (acc (list (pvec s/DwVal)))) -> (res/Result (list (pvec s/DwVal)) s/DwErr)
     (if (null lrows)
       (res/Ok (reverse acc))
-      (let* ((lr (car lrows))
-             (ks (join-key-str-loop lr lks 0 (pvec-len lks) nil))
-             (raw-run (if (null ks) nil (map-get-or rmap ks nil))))
-        (match kind
-          (p/JoinInner
-           (if (null raw-run)
-             (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid (fx+ steps 1) max-steps acc)
-             (match (probe-run-loop lr (reverse raw-run) resid steps max-steps nil acc)
-               ((res/Err e) (res/Err e))
-               ((res/Ok pr) (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid
-                                             (vec-ref pr 2) max-steps (vec-ref pr 0))))))
-          (p/JoinLeft
-           (match (probe-run-loop lr (if (null raw-run) nil (reverse raw-run)) resid steps max-steps nil acc)
-             ((res/Err e) (res/Err e))
-             ((res/Ok pr)
-              (let ((acc2 (if (vec-ref pr 1)
-                            (vec-ref pr 0)
-                            (cons (concat-rows-loop (null-row-loop r-ncols (pvec-empty)) 0 r-ncols lr) (vec-ref pr 0)))))
-                (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid
-                                 (vec-ref pr 2) max-steps acc2)))))
-          (p/JoinSemi
-           (if (null resid)
-             (cond
-               ((null raw-run) (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid steps max-steps acc))
-               ((fx>= steps max-steps) (res/Err (s/DwErrStepLimit "HashJoin candidate-pair step limit exceeded")))
-               (t (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid (fx+ steps 1) max-steps (cons lr acc))))
-             (match (probe-run-loop lr (if (null raw-run) nil (reverse raw-run)) resid steps max-steps nil nil)
-               ((res/Err e) (res/Err e))
-               ((res/Ok pr)
-                (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid
-                                 (vec-ref pr 2) max-steps (if (vec-ref pr 1) (cons lr acc) acc))))))
-          (p/JoinAnti
-           (if (null resid)
-             (cond
-               ((null raw-run) (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid steps max-steps (cons lr acc)))
-               ((fx>= steps max-steps) (res/Err (s/DwErrStepLimit "HashJoin candidate-pair step limit exceeded")))
-               (t (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid (fx+ steps 1) max-steps acc)))
-             (match (probe-run-loop lr (if (null raw-run) nil (reverse raw-run)) resid steps max-steps nil nil)
-               ((res/Err e) (res/Err e))
-               ((res/Ok pr)
-                (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid
-                                 (vec-ref pr 2) max-steps (if (vec-ref pr 1) acc (cons lr acc)))))))
-          (p/JoinNullAwareAnti
-           ;; Exact 3VL SQL NOT IN: empty RHS -> keep; scalar fast path for 1 key; row-wise 3VL for composite keys!
-           (cond
-             (rhs-empty (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid
-                                         (fx+ steps 1) max-steps (cons lr acc)))
-             ((fx> (pvec-len lks) 1)
-              (match (composite-notin-blocked-p lr rrows lks rks steps max-steps)
-                ((res/Err e) (res/Err e))
-                ((res/Ok bpr)
-                 (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid
-                                  (cdr bpr) max-steps (if (car bpr) acc (cons lr acc))))))
-             ((or (null ks) rhs-has-null)
-              (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid
-                               (fx+ steps 1) max-steps acc))
-             ((null resid)
-              (cond
-                ((null raw-run) (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid steps max-steps (cons lr acc)))
-                ((fx>= steps max-steps) (res/Err (s/DwErrStepLimit "HashJoin candidate-pair step limit exceeded")))
-                (t (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid (fx+ steps 1) max-steps acc))))
-             (t
-              (match (probe-run-loop lr (if (null raw-run) nil (reverse raw-run)) resid steps max-steps nil nil)
-                ((res/Err e) (res/Err e))
-                ((res/Ok pr)
-                 (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid
-                                  (vec-ref pr 2) max-steps (if (vec-ref pr 1) acc (cons lr acc))))))))))))
+      (let ((lr (car lrows)))
+        (match (composite-notin-blocked-p lr rrows lks rks steps max-steps)
+          ((res/Err e) (res/Err e))
+          ((res/Ok bpr)
+           (probe-composite-notin (cdr lrows) rrows lks rks (cdr bpr) max-steps
+                                  (if (car bpr) acc (cons lr acc))))))))
+
+  ;; Probe all left rows for general 5-kind HashJoin (single-pass exact/fmask fast path when kmodes is nil;
+  ;; returns nil iff a non-fmask key column mixes float with int/Dec64 so caller can run mixed-column fallback).
+  (def- probe-left-loop ((kind p/DwJoinKind) (lrows (list (pvec s/DwVal)))
+                         (lks (pvec i64)) (rks (pvec i64)) (nk i64) (fmask i64) (req-mask i64) (km i64)
+                         (kmodes (? u8-vec)) (check-eq bool)
+                         (rmap (map str (list (pvec s/DwVal)))) (rhs-empty bool) (rhs-has-null bool)
+                         (r-ncols i64) (resid (? p/DwPred)) (steps i64) (max-steps i64)
+                         (acc (list (pvec s/DwVal)))) -> (? (res/Result (list (pvec s/DwVal)) s/DwErr))
+    (if (null lrows)
+      (res/Ok (reverse acc))
+      (let ((lr (car lrows)))
+        (bind ((ks (? str)) (km1 i64) (row-eq bool))
+              (if (null kmodes)
+                (encode-fast-key lr lks nk fmask req-mask km)
+                (values (join-key-str lr lks kmodes nk) 0 check-eq))
+          (if (fx< km1 0)
+            nil
+            (let ((raw-run (if (null ks) nil (map-get-or rmap ks nil))))
+              (match kind
+                (p/JoinInner
+                 (if (null raw-run)
+                   (probe-left-loop kind (cdr lrows) lks rks nk fmask req-mask km1 kmodes check-eq rmap rhs-empty rhs-has-null r-ncols resid (fx+ steps 1) max-steps acc)
+                   (match (probe-run-loop lr (reverse raw-run) lks rks nk row-eq resid steps max-steps nil acc)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok pr) (probe-left-loop kind (cdr lrows) lks rks nk fmask req-mask km1 kmodes check-eq rmap rhs-empty rhs-has-null r-ncols resid
+                                                   (vec-ref pr 2) max-steps (vec-ref pr 0))))))
+                (p/JoinLeft
+                 (match (probe-run-loop lr (if (null raw-run) nil (reverse raw-run)) lks rks nk row-eq resid steps max-steps nil acc)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok pr)
+                    (let ((acc2 (if (vec-ref pr 1)
+                                  (vec-ref pr 0)
+                                  (cons (concat-rows-loop (null-row-loop r-ncols (pvec-empty)) 0 r-ncols lr) (vec-ref pr 0)))))
+                      (probe-left-loop kind (cdr lrows) lks rks nk fmask req-mask km1 kmodes check-eq rmap rhs-empty rhs-has-null r-ncols resid
+                                       (vec-ref pr 2) max-steps acc2)))))
+                (p/JoinSemi
+                  (if (null resid)
+                    (cond
+                      (row-eq
+                       (match (run-has-key-match-p lr raw-run lks rks nk steps max-steps)
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok mpr)
+                          (probe-left-loop kind (cdr lrows) lks rks nk fmask req-mask km1 kmodes check-eq rmap rhs-empty rhs-has-null r-ncols resid
+                                           (cdr mpr) max-steps (if (car mpr) (cons lr acc) acc)))))
+                      ((null raw-run) (probe-left-loop kind (cdr lrows) lks rks nk fmask req-mask km1 kmodes check-eq rmap rhs-empty rhs-has-null r-ncols resid steps max-steps acc))
+                      ((fx>= steps max-steps) (res/Err (s/DwErrStepLimit "HashJoin candidate-pair step limit exceeded")))
+                      (t (probe-left-loop kind (cdr lrows) lks rks nk fmask req-mask km1 kmodes check-eq rmap rhs-empty rhs-has-null r-ncols resid (fx+ steps 1) max-steps (cons lr acc))))
+                    (match (probe-run-loop lr (if (null raw-run) nil (reverse raw-run)) lks rks nk row-eq resid steps max-steps nil nil)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok pr)
+                       (probe-left-loop kind (cdr lrows) lks rks nk fmask req-mask km1 kmodes check-eq rmap rhs-empty rhs-has-null r-ncols resid
+                                        (vec-ref pr 2) max-steps (if (vec-ref pr 1) (cons lr acc) acc))))))
+                (p/JoinAnti
+                  (if (null resid)
+                    (cond
+                      (row-eq
+                       (match (run-has-key-match-p lr raw-run lks rks nk steps max-steps)
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok mpr)
+                          (probe-left-loop kind (cdr lrows) lks rks nk fmask req-mask km1 kmodes check-eq rmap rhs-empty rhs-has-null r-ncols resid
+                                           (cdr mpr) max-steps (if (car mpr) acc (cons lr acc))))))
+                      ((null raw-run) (probe-left-loop kind (cdr lrows) lks rks nk fmask req-mask km1 kmodes check-eq rmap rhs-empty rhs-has-null r-ncols resid steps max-steps (cons lr acc)))
+                      ((fx>= steps max-steps) (res/Err (s/DwErrStepLimit "HashJoin candidate-pair step limit exceeded")))
+                      (t (probe-left-loop kind (cdr lrows) lks rks nk fmask req-mask km1 kmodes check-eq rmap rhs-empty rhs-has-null r-ncols resid (fx+ steps 1) max-steps acc)))
+                    (match (probe-run-loop lr (if (null raw-run) nil (reverse raw-run)) lks rks nk row-eq resid steps max-steps nil nil)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok pr)
+                       (probe-left-loop kind (cdr lrows) lks rks nk fmask req-mask km1 kmodes check-eq rmap rhs-empty rhs-has-null r-ncols resid
+                                        (vec-ref pr 2) max-steps (if (vec-ref pr 1) acc (cons lr acc)))))))
+                (p/JoinNullAwareAnti
+                  ;; Exact 3VL SQL NOT IN for nk <= 1 (composite nk > 1 handled directly via probe-composite-notin).
+                  (cond
+                    (rhs-empty (probe-left-loop kind (cdr lrows) lks rks nk fmask req-mask km1 kmodes check-eq rmap rhs-empty rhs-has-null r-ncols resid
+                                                (fx+ steps 1) max-steps (cons lr acc)))
+                    ((or (null ks) rhs-has-null)
+                     (probe-left-loop kind (cdr lrows) lks rks nk fmask req-mask km1 kmodes check-eq rmap rhs-empty rhs-has-null r-ncols resid
+                                      (fx+ steps 1) max-steps acc))
+                    ((null resid)
+                     (cond
+                       (row-eq
+                        (match (run-has-key-match-p lr raw-run lks rks nk steps max-steps)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok mpr)
+                           (probe-left-loop kind (cdr lrows) lks rks nk fmask req-mask km1 kmodes check-eq rmap rhs-empty rhs-has-null r-ncols resid
+                                            (cdr mpr) max-steps (if (car mpr) acc (cons lr acc))))))
+                       ((null raw-run) (probe-left-loop kind (cdr lrows) lks rks nk fmask req-mask km1 kmodes check-eq rmap rhs-empty rhs-has-null r-ncols resid steps max-steps (cons lr acc)))
+                       ((fx>= steps max-steps) (res/Err (s/DwErrStepLimit "HashJoin candidate-pair step limit exceeded")))
+                       (t (probe-left-loop kind (cdr lrows) lks rks nk fmask req-mask km1 kmodes check-eq rmap rhs-empty rhs-has-null r-ncols resid (fx+ steps 1) max-steps acc))))
+                    (t
+                     (match (probe-run-loop lr (if (null raw-run) nil (reverse raw-run)) lks rks nk row-eq resid steps max-steps nil nil)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok pr)
+                        (probe-left-loop kind (cdr lrows) lks rks nk fmask req-mask km1 kmodes check-eq rmap rhs-empty rhs-has-null r-ncols resid
+                                         (vec-ref pr 2) max-steps (if (vec-ref pr 1) acc (cons lr acc)))))))))))))))
+
+  ;; Execute HashJoin using per-column mixed-kind modes (only verifying exact dw-val-eq when a mixed col has exact on both sides).
+  (def- exec-hash-join-mixed ((kind p/DwJoinKind) (lrows (list (pvec s/DwVal))) (rrows (list (pvec s/DwVal)))
+                              (r-ncols i64) (lks (pvec i64)) (rks (pvec i64)) (nk i64)
+                              (rhs-empty bool) (resid (? p/DwPred)) (max-steps i64))
+                              -> (res/Result (list (pvec s/DwVal)) s/DwErr)
+    (let* ((mpr (join-mixed-modes lrows rrows lks rks nk))
+           (kmodes (car mpr))
+           (need-eq (cdr mpr))
+           (built (build-right-map rrows rks kmodes nk (make-map) nil))
+           (res-fl (probe-left-loop kind lrows lks rks nk 0 0 0 kmodes need-eq (car built) rhs-empty (cdr built)
+                                    r-ncols resid 0 max-steps nil)))
+      (if (null res-fl) (res/Ok nil) res-fl)))
 
   ;; Verify every key column index in ks[i..n) is within [0, row-len) for row.
   (def- keys-in-bounds-p ((ks (pvec i64)) (i i64) (n i64) (rlen i64)) -> bool
@@ -699,11 +947,32 @@
          (res/Err (s/DwErrInvalidArg "hash join key column index out of bounds")))
         ((and (not (null resid)) (match kind (p/JoinNullAwareAnti t) (_ nil)))
          (res/Err (s/DwErrUnsupported "residual_on on JoinNullAwareAnti not supported")))
+        ((and (fx> nlk 1) (match kind (p/JoinNullAwareAnti t) (_ nil)))
+         (if (null rrows)
+           (res/Ok lrows)
+           (probe-composite-notin lrows rrows lks rks 0 (s/dwexecconfig-max-steps cfg) nil)))
+        ((null lrows) (res/Ok nil))
         (t
          (let* ((rhs-empty (null rrows))
-                (built (build-right-map rrows rks (make-map) nil)))
-           (probe-left-loop kind lrows rrows lks rks (car built) rhs-empty (cdr built) r-ncols resid
-                            0 (s/dwexecconfig-max-steps cfg) nil))))))
+                (max-steps (s/dwexecconfig-max-steps cfg)))
+           (if (fx<= nlk 28)
+             (let* ((km-l0 (peek-first-kinds lrows lks nlk 4))
+                    (km-r0 (peek-first-kinds rrows rks nrk 4))
+                    (fmask (fmask-from-kinds (fxor km-l0 km-r0)))
+                    (keep-non-f (fxxor 72057594037927935 (fxor fmask (fxshl fmask 1))))
+                    (km-r-init (fxand km-l0 keep-non-f)))
+               (bind ((rmap (map str (list (pvec s/DwVal)))) (saw-null bool) (km-r i64))
+                     (build-right-map-fast rrows rks nlk fmask km-r-init (make-map) nil)
+                 (if (fx>= km-r 0)
+                   (let* ((req-mask (fxand fmask km-r))
+                          (km-l-init (fxand km-r keep-non-f))
+                          (res-ex (probe-left-loop kind lrows lks rks nlk fmask req-mask km-l-init nil nil
+                                                   rmap rhs-empty saw-null r-ncols resid 0 max-steps nil)))
+                     (if (not (null res-ex))
+                       res-ex
+                       (exec-hash-join-mixed kind lrows rrows r-ncols lks rks nlk rhs-empty resid max-steps)))
+                   (exec-hash-join-mixed kind lrows rrows r-ncols lks rks nlk rhs-empty resid max-steps))))
+             (exec-hash-join-mixed kind lrows rrows r-ncols lks rks nlk rhs-empty resid max-steps)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Complete ASOF JOIN (Pure Balanced AVL Tree for Per-Cutoff Availability Sweep)
@@ -877,36 +1146,76 @@
       ((s/DwValI32 x) x)
       (_ nil)))
 
-  ;; Partition right rows into map eq_key -> list of AsofItem (dropping NULL eq_key, ts, or avail_ts!).
-  (def- group-right-asof ((rrows (list (pvec s/DwVal))) (req (pvec i64)) (rts i64) (avail-c i64)
+  ;; Partition right rows into map eq_key -> list of AsofItem in one pass using fmask while tracking kind mask km.
+  ;; Returns (values rmap km1), with km1 == -1 immediately if any live non-fmask key col mixes float with int/Dec64.
+  (def- group-right-asof-fast ((rrows (list (pvec s/DwVal))) (req (pvec i64)) (nk i64) (rts i64) (avail-c i64)
+                               (seq i64) (fmask i64) (km i64) (rmap (map str (list AsofItem))))
+                               -> (values (map str (list AsofItem)) i64)
+    (if (null rrows)
+      (values rmap km)
+      (let* ((rr (car rrows))
+             (tv (val-as-ts (pvec-ref rr rts)))
+             (av (if (fx>= avail-c 0) (val-as-ts (pvec-ref rr avail-c)) 0)))
+        (if (or (null tv) (null av))
+          (group-right-asof-fast (cdr rrows) req nk rts avail-c (fx+ seq 1) fmask km rmap)
+          (bind ((ks (? str)) (km1 i64) (_eq bool)) (encode-fast-key rr req nk fmask 0 km)
+            (cond
+              ((fx< km1 0) (values rmap -1))
+              ((null ks) (group-right-asof-fast (cdr rrows) req nk rts avail-c (fx+ seq 1) fmask km1 rmap))
+              (t (let ((item (make-asofitem av tv seq rr)))
+                   (group-right-asof-fast (cdr rrows) req nk rts avail-c (fx+ seq 1) fmask km1
+                                          (map-put rmap ks (cons item (map-get-or rmap ks nil))))))))))))
+
+  ;; Partition left rows into map eq_key -> list of AsofItem in one pass using fmask while tracking kind mask km.
+  ;; Returns (values lmap unmatch km1), with km1 == -1 immediately if any live non-fmask key col mixes float with int/Dec64.
+  (def- group-left-asof-fast ((lrows (list (pvec s/DwVal))) (leq (pvec i64)) (nk i64) (lts i64) (cut-c i64)
+                              (seq i64) (fmask i64) (km i64) (lmap (map str (list AsofItem))) (unmatch (list (pvec s/DwVal))))
+                              -> (values (map str (list AsofItem)) (list (pvec s/DwVal)) i64)
+    (if (null lrows)
+      (values lmap (reverse unmatch) km)
+      (let* ((lr (car lrows))
+             (tv (val-as-ts (pvec-ref lr lts)))
+             (cv (if (fx>= cut-c 0) (val-as-ts (pvec-ref lr cut-c)) 0)))
+        (if (or (null tv) (null cv))
+          (group-left-asof-fast (cdr lrows) leq nk lts cut-c (fx+ seq 1) fmask km lmap (cons lr unmatch))
+          (bind ((ks (? str)) (km1 i64) (_eq bool)) (encode-fast-key lr leq nk fmask 0 km)
+            (cond
+              ((fx< km1 0) (values lmap unmatch -1))
+              ((null ks) (group-left-asof-fast (cdr lrows) leq nk lts cut-c (fx+ seq 1) fmask km1 lmap (cons lr unmatch)))
+              (t (let ((item (make-asofitem cv tv seq lr)))
+                   (group-left-asof-fast (cdr lrows) leq nk lts cut-c (fx+ seq 1) fmask km1
+                                         (map-put lmap ks (cons item (map-get-or lmap ks nil))) unmatch)))))))))
+
+  ;; Partition right rows into map eq_key -> list of AsofItem (mixed-mode fallback, dropping NULL eq_key, ts, or avail_ts!).
+  (def- group-right-asof ((rrows (list (pvec s/DwVal))) (req (pvec i64)) (kmodes u8-vec) (nk i64) (rts i64) (avail-c i64)
                           (seq i64) (rmap (map str (list AsofItem)))) -> (map str (list AsofItem))
     (if (null rrows)
       rmap
       (let* ((rr (car rrows))
-             (ks (join-key-str-loop rr req 0 (pvec-len req) nil))
+             (ks (join-key-str rr req kmodes nk))
              (tv (val-as-ts (pvec-ref rr rts)))
              (av (if (fx>= avail-c 0) (val-as-ts (pvec-ref rr avail-c)) 0)))
         (if (or (null ks) (null tv) (null av))
           ;; NULL eq_key, NULL ts, or NULL right.avail_ts is NEVER inserted into the sweep tree!
-          (group-right-asof (cdr rrows) req rts avail-c (fx+ seq 1) rmap)
+          (group-right-asof (cdr rrows) req kmodes nk rts avail-c (fx+ seq 1) rmap)
           (let ((item (make-asofitem av tv seq rr)))
-            (group-right-asof (cdr rrows) req rts avail-c (fx+ seq 1)
+            (group-right-asof (cdr rrows) req kmodes nk rts avail-c (fx+ seq 1)
                               (map-put rmap ks (cons item (map-get-or rmap ks nil)))))))))
 
   ;; Partition left rows into map eq_key -> list of AsofItem (plus separate list of unmatchable NULL left rows).
-  (def- group-left-asof ((lrows (list (pvec s/DwVal))) (leq (pvec i64)) (lts i64) (cut-c i64)
+  (def- group-left-asof ((lrows (list (pvec s/DwVal))) (leq (pvec i64)) (kmodes u8-vec) (nk i64) (lts i64) (cut-c i64)
                          (seq i64) (lmap (map str (list AsofItem))) (unmatch (list (pvec s/DwVal))))
                          -> (pair (map str (list AsofItem)) (list (pvec s/DwVal)))
     (if (null lrows)
       (cons lmap (reverse unmatch))
       (let* ((lr (car lrows))
-             (ks (join-key-str-loop lr leq 0 (pvec-len leq) nil))
+             (ks (join-key-str lr leq kmodes nk))
              (tv (val-as-ts (pvec-ref lr lts)))
              (cv (if (fx>= cut-c 0) (val-as-ts (pvec-ref lr cut-c)) 0)))
         (if (or (null ks) (null tv) (null cv))
-          (group-left-asof (cdr lrows) leq lts cut-c (fx+ seq 1) lmap (cons lr unmatch))
+          (group-left-asof (cdr lrows) leq kmodes nk lts cut-c (fx+ seq 1) lmap (cons lr unmatch))
           (let ((item (make-asofitem cv tv seq lr)))
-            (group-left-asof (cdr lrows) leq lts cut-c (fx+ seq 1)
+            (group-left-asof (cdr lrows) leq kmodes nk lts cut-c (fx+ seq 1)
                              (map-put lmap ks (cons item (map-get-or lmap ks nil))) unmatch))))))
 
   ;; Advance availability pointer inserting all right items with avail_ts <= cutoff_ts into AVL tree.
@@ -945,19 +1254,59 @@
       (let ((it (car rs)))
         (build-full-avl (cdr rs) (avl-insert tree (asofitem-ts-v it) (asofitem-seq it) (asofitem-row it))))))
 
-  ;; Process all left eq_key groups.
+  ;; Filter right ASOF items in a float-mode bucket to those exact-equal to left row lr on (leq, req).
+  (def- filter-asof-right-eq ((lr (pvec s/DwVal)) (rs (list AsofItem)) (leq (pvec i64)) (req (pvec i64))
+                              (nk i64) (acc (list AsofItem))) -> (list AsofItem)
+    (if (null rs)
+      (reverse acc)
+      (let ((it (car rs)))
+        (filter-asof-right-eq lr (cdr rs) leq req nk
+          (if (join-keys-eq-p lr (asofitem-row it) leq req 0 nk) (cons it acc) acc)))))
+
+  ;; Partition left items in one mixed-mode bucket by exact key string so >2^53 ints never share a right AVL tree.
+  (def- split-asof-left-exact ((ls (list AsofItem)) (leq (pvec i64)) (zmodes u8-vec) (nk i64)
+                               (m (map str (list AsofItem)))) -> (map str (list AsofItem))
+    (if (null ls)
+      m
+      (let* ((it (car ls))
+             (ek (join-key-str (asofitem-row it) leq zmodes nk))
+             (k (if (null ek) "" ek)))
+        (split-asof-left-exact (cdr ls) leq zmodes nk (map-put m k (cons it (map-get-or m k nil)))))))
+
+  ;; Sweep one float-mode bucket sub-partitioned by exact left key to preserve exact dw-val-eq semantics.
+  (def- asof-exact-sub-loop ((ekeys (list str)) (sub-lmap (map str (list AsofItem))) (rs-raw (list AsofItem))
+                             (leq (pvec i64)) (req (pvec i64)) (nk i64)
+                             (is-left bool) (op p/DwAsofOp) (tol i64) (tie p/DwAsofTie)
+                             (r-ncols i64) (has-avail bool) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
+    (if (null ekeys)
+      acc
+      (let* ((sub-ls (sort-asof-items (map-get-or sub-lmap (car ekeys) nil)))
+             (sub-rs-raw (if (null sub-ls) nil
+                           (filter-asof-right-eq (asofitem-row (car sub-ls)) rs-raw leq req nk nil)))
+             (sub-rs (if has-avail (sort-asof-items sub-rs-raw) nil))
+             (tree0 (if has-avail (AvlEmpty) (build-full-avl sub-rs-raw (AvlEmpty))))
+             (acc2 (sweep-group-loop sub-ls sub-rs tree0 is-left op tol tie r-ncols has-avail acc)))
+        (asof-exact-sub-loop (cdr ekeys) sub-lmap rs-raw leq req nk is-left op tol tie r-ncols has-avail acc2))))
+
+  ;; Process all left eq_key groups (using exact sub-partitioning only when a key column is in float mode).
   (def- asof-groups-loop ((lkeys (list str)) (lmap (map str (list AsofItem))) (rmap (map str (list AsofItem)))
+                          (leq (pvec i64)) (req (pvec i64)) (zmodes u8-vec) (nk i64) (any-float bool)
                           (is-left bool) (op p/DwAsofOp) (tol i64) (tie p/DwAsofTie)
                           (r-ncols i64) (has-avail bool) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
     (if (null lkeys)
       acc
       (let* ((k (car lkeys))
-             (ls (sort-asof-items (map-get-or lmap k nil)))
+             (ls-raw (map-get-or lmap k nil))
              (rs-raw (map-get-or rmap k nil))
-             (rs (if has-avail (sort-asof-items rs-raw) nil))
-             (tree0 (if has-avail (AvlEmpty) (build-full-avl rs-raw (AvlEmpty))))
-             (acc2 (sweep-group-loop ls rs tree0 is-left op tol tie r-ncols has-avail acc)))
-        (asof-groups-loop (cdr lkeys) lmap rmap is-left op tol tie r-ncols has-avail acc2))))
+             (acc2 (if any-float
+                     (let ((sub-lmap (split-asof-left-exact ls-raw leq zmodes nk (make-map))))
+                       (asof-exact-sub-loop (map-keys sub-lmap) sub-lmap rs-raw leq req nk
+                                            is-left op tol tie r-ncols has-avail acc))
+                     (let* ((ls (sort-asof-items ls-raw))
+                            (rs (if has-avail (sort-asof-items rs-raw) nil))
+                            (tree0 (if has-avail (AvlEmpty) (build-full-avl rs-raw (AvlEmpty)))))
+                       (sweep-group-loop ls rs tree0 is-left op tol tie r-ncols has-avail acc)))))
+        (asof-groups-loop (cdr lkeys) lmap rmap leq req zmodes nk any-float is-left op tol tie r-ncols has-avail acc2))))
 
   ;; Emit NULL-extended rows for unmatchable (NULL key/ts/cutoff) left rows in Left ASOF mode.
   (def- emit-unmatched-left ((us (list (pvec s/DwVal))) (r-ncols i64) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
@@ -972,6 +1321,25 @@
       ((null rows) t)
       ((and (fx>= c 0) (fx< c (pvec-len (car rows)))) (rows-col-ok-p (cdr rows) c))
       (t nil)))
+
+  ;; Execute ASOF JOIN using per-column mixed-kind modes (only sub-partitioning buckets when a mixed col has exact on both sides).
+  (def- exec-asof-mixed ((is-left bool) (lrows (list (pvec s/DwVal))) (rrows (list (pvec s/DwVal)))
+                         (r-ncols i64) (leq (pvec i64)) (req (pvec i64)) (nk i64)
+                         (lts i64) (rts i64) (op p/DwAsofOp) (eff-tol i64)
+                         (avail-c i64) (cut-c i64) (tie p/DwAsofTie) (has-avail bool))
+                         -> (res/Result (list (pvec s/DwVal)) s/DwErr)
+    (let* ((mpr (join-mixed-modes lrows rrows leq req nk))
+           (kmodes (car mpr))
+           (need-sub (cdr mpr))
+           (zmodes (if need-sub (u8-vec-make nk 0) (u8-vec-make 0 0)))
+           (rmap (group-right-asof rrows req kmodes nk rts avail-c 0 (make-map)))
+           (lpr (group-left-asof lrows leq kmodes nk lts cut-c 0 (make-map) nil))
+           (lmap (car lpr))
+           (unmatch (cdr lpr))
+           (matched (asof-groups-loop (map-keys lmap) lmap rmap leq req zmodes nk need-sub
+                                      is-left op eff-tol tie r-ncols has-avail nil))
+           (all-out (if is-left (emit-unmatched-left unmatch r-ncols matched) matched)))
+      (res/Ok (reverse all-out))))
 
   ;; Execute complete ASOF JOIN (pass tol = -1 for no tolerance; tol < -1 rejected fail-closed!).
   ;; Pass has-tol = t to validate tol >= 0 strictly (rejecting negative tolerance with DwErrInvalidArg).
@@ -996,16 +1364,32 @@
              (and (fx>= cut-c 0) (not (rows-col-ok-p lrows cut-c)))
              (and (fx>= avail-c 0) (not (rows-col-ok-p rrows avail-c))))
          (res/Err (s/DwErrInvalidArg "ASOF join column index out of bounds")))
+        ((null lrows) (res/Ok nil))
         (t
          (let* ((eff-tol (if has-tol tol -1))
-                (has-avail (and (fx>= avail-c 0) (fx>= cut-c 0)))
-                (rmap (group-right-asof rrows req rts avail-c 0 (make-map)))
-                (lpr (group-left-asof lrows leq lts cut-c 0 (make-map) nil))
-                (lmap (car lpr))
-                (unmatch (cdr lpr))
-                (matched (asof-groups-loop (map-keys lmap) lmap rmap is-left op eff-tol tie r-ncols has-avail nil))
-                (all-out (if is-left (emit-unmatched-left unmatch r-ncols matched) matched)))
-           (res/Ok (reverse all-out)))))))
+                (has-avail (and (fx>= avail-c 0) (fx>= cut-c 0))))
+           (if (fx<= nleq 28)
+             (let* ((km-l0 (peek-first-kinds lrows leq nleq 4))
+                    (km-r0 (peek-first-kinds rrows req nreq 4))
+                    (fmask (fmask-from-kinds (fxor km-l0 km-r0)))
+                    (keep-non-f (fxxor 72057594037927935 (fxor fmask (fxshl fmask 1))))
+                    (km-r-init (fxand km-l0 keep-non-f)))
+               (bind ((rmap-ex (map str (list AsofItem))) (km-r i64))
+                     (group-right-asof-fast rrows req nreq rts avail-c 0 fmask km-r-init (make-map))
+                 (if (fx>= km-r 0)
+                   (let ((km-l-init (fxand km-r keep-non-f)))
+                     (bind ((lmap-ex (map str (list AsofItem))) (unm-ex (list (pvec s/DwVal))) (km-l i64))
+                           (group-left-asof-fast lrows leq nleq lts cut-c 0 fmask km-l-init (make-map) nil)
+                       (if (fx>= km-l 0)
+                         (let* ((need-sub (not (fx= (fxand (fxand fmask km-r) km-l) 0)))
+                                (zmodes (if need-sub (u8-vec-make nleq 0) (u8-vec-make 0 0)))
+                                (matched (asof-groups-loop (map-keys lmap-ex) lmap-ex rmap-ex leq req zmodes
+                                                           nleq need-sub is-left op eff-tol tie r-ncols has-avail nil))
+                                (all-out (if is-left (emit-unmatched-left unm-ex r-ncols matched) matched)))
+                           (res/Ok (reverse all-out)))
+                         (exec-asof-mixed is-left lrows rrows r-ncols leq req nleq lts rts op eff-tol avail-c cut-c tie has-avail))))
+                   (exec-asof-mixed is-left lrows rrows r-ncols leq req nleq lts rts op eff-tol avail-c cut-c tie has-avail))))
+             (exec-asof-mixed is-left lrows rrows r-ncols leq req nleq lts rts op eff-tol avail-c cut-c tie has-avail)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Fast Columnar Q6 ASOF JOIN + [N, 4] f32 Feature Extraction (O(N+M) Packed!)
