@@ -292,7 +292,7 @@
            (rss (pgc/member-str id (pgc/rss-compiles))))
       (compile-tasks cfg (cdr cs) rep
                      (cons (make-task cfg (est-cost (get cfg "prof") (cat "compile." id) ".wall_us")
-                                      tid argv (pgm/cold-env) (get cfg "root") t t rss)
+                                      tid argv (pgm/single-compile-env) (get cfg "root") t t rss)
                            acc)))))
 
 ;; Stage-2 self-compile task for repetition rep (cost forced huge so it always starts at t=0 on worker 0).
@@ -300,7 +300,7 @@
   (make-task cfg 999999999 (cat "c:stage2_self:" (str rep))
              (list (get cfg "compiler") "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" "src/xa_compiler_all.aln"
                    "--out-elf" (compile-out cfg "stage2_self" rep))
-             (pgm/cold-env) (get cfg "root") t t t))
+             (pgm/single-compile-env) (get cfg "root") t t t))
 
 ;; Unmeasured runtime build tasks (unpinned in quick/non-heavy so builds finish in parallel; pinned when hidden under stage2).
 (def- build-tasks ((cfg any) (bs (list any)) (pinned any) (acc (list any))) -> (list any)
@@ -310,7 +310,9 @@
            (out (pgf/out-path (get cfg "work") (cat "rt_" (at b 0)) (at b 3) "x86-64-linux"))
            (argv (compile-argv (get cfg "alien") (at b 1) (pgc/build-opt b) "x86-64-linux" (at b 3) (at b 2) out)))
       (build-tasks cfg (cdr bs) pinned
-                   (cons (make-task cfg 2000000 (cat "b:" (at b 0)) argv (pgm/cold-env) (get cfg "root") nil pinned nil)
+                   (cons (make-task cfg 2000000 (cat "b:" (at b 0)) argv
+                                    (if pinned (pgm/single-compile-env) (pgm/cold-env))
+                                    (get cfg "root") nil pinned nil)
                          acc)))))
 
 ;; True when build entry b reuses a repetition-1 compile output.
