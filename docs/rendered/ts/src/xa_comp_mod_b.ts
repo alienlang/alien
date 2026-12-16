@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 122 fns, 0 structs | 11 effectful]
+// [Alien pure view (ts) | 123 fns, 0 structs | 11 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -1911,32 +1911,44 @@ function xaFevSafeNth(i: unknown, xs: unknown, fuel: unknown, mem: unknown): unk
 }
 
 /**
- * Tail-recursive safe `append` charging fuel and allocation bytes per copied element and requiring EVERY argument
- * (including the last) to be a proper list; returns `(list t val rem-fuel rem-mem)` or `nil`.
+ * Untyped tail-recursive reverse-list concatenation for `xa-fev-safe-append-loop` so non-list final `acc` values
+ * (e.g. `(append '(1) 2)` -> `(1 . 2)`) match `rt_variadic_append` without hitting `xa-append-fast`'s `(ys list)` guard.
+ */
+// local
+function xaFevConcatRev(rparts: unknown, acc: unknown): unknown {
+  if ((rparts === null)) {
+    return acc;
+  } else {
+    return xaFevConcatRev(tail(rparts), append(head(rparts), acc));
+  }
+}
+
+/**
+ * Tail-recursive safe `append` charging fuel and allocation bytes per copied element of proper prefix lists (falling
+ * back to sandbox JIT on dotted/non-list prefixes) and attaching the final argument in O(1) without scanning it
+ * (matching `rt_variadic_append` in `src/xa_air_rt_core.aln`); returns `(list t val rem-fuel rem-mem)` or `nil`.
  */
 // local
 function xaFevSafeAppendLoop(args: unknown, revLists: unknown, fuel: unknown, mem: unknown): unknown {
   if ((args === null)) {
-    return [true, xaAirRtW1dConcatRev(revLists, null), fuel, mem];
+    return [true, xaFevConcatRev(revLists, null), fuel, mem];
+  } else if ((tail(args) === null)) {
+    if ((fuel <= 1n)) {
+      return null;
+    } else {
+      return [true, xaFevConcatRev(revLists, head(args)), al_wrap((fuel - 1n)), mem];
+    }
   } else {
     const pl = xaFevPlenLim(head(args), 0n, fuel);
     if ((pl < 0n)) {
       return null;
     } else {
       const f1 = al_wrap((fuel - al_wrap((pl + 1n))));
-      if ((tail(args) === null)) {
-        if ((f1 <= 0n)) {
-          return null;
-        } else {
-          return [true, xaAirRtW1dConcatRev(revLists, head(args)), f1, mem];
-        }
+      const m1 = al_wrap((mem - al_wrap((pl * 32n))));
+      if (((f1 <= 0n) || (m1 <= 0n))) {
+        return null;
       } else {
-        const m1 = al_wrap((mem - al_wrap((pl * 32n))));
-        if (((f1 <= 0n) || (m1 <= 0n))) {
-          return null;
-        } else {
-          return xaFevSafeAppendLoop(tail(args), cons(head(args), revLists), f1, m1);
-        }
+        return xaFevSafeAppendLoop(tail(args), ((pl > 0n) ? cons(head(args), revLists) : revLists), f1, m1);
       }
     }
   }
@@ -2430,7 +2442,7 @@ function xaFevBiStr(hn: unknown, args: unknown, n: unknown, fuel: unknown, mem: 
 export function xaFevApplyBiSym(hd: unknown, args: unknown, fuel: unknown, mem: unknown): unknown {
   if (((fuel <= 1n) || (mem <= 0n))) {
     return null;
-  } else if (al_eq(hd, sym("cons"))) {
+  } else if ((al_eq(hd, sym("cons")) || al_eq(hd, sym("__xa_b_cons")))) {
     if ((pairp(args) && pairp(tail(args)) && (tail(tail(args)) === null) && (mem > 32n))) {
       return [true, cons(head(args), head(tail(args))), al_wrap((fuel - 3n)), al_wrap((mem - 32n))];
     } else {
@@ -2560,7 +2572,12 @@ export function xaFevApplyBiSym(hd: unknown, args: unknown, fuel: unknown, mem: 
  * Apply a pure builtin `hn` to evaluated argument list `args` charging fuel & allocation bytes; returns
  * `(list t val rem-fuel rem-mem)` or `nil` to fall back cleanly to the sandbox JIT.
  */
-export function xaFevApplyBi(hn: unknown, args: unknown, fuel: unknown, mem: unknown): unknown {
+export function xaFevApplyBi(hn0: unknown, args: unknown, fuel: unknown, mem: unknown): unknown {
+  const hn = (
+    ((al_len(hn0) > 7n) && al_truthy(stringEqAt(hn0, 0n, "__xa_b_")))
+      ? al_sub(hn0, 7n, al_len(hn0))
+      : hn0
+  );
   const n = xaFevPlenLim(args, 0n, fuel);
   if ((n < 0n)) {
     return null;

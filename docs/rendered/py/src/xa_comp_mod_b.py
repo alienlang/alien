@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 122 fns, 0 structs | 11 effectful]
+# [Alien pure view (python) | 123 fns, 0 structs | 11 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1552,29 +1552,38 @@ def xa_fev_safe_nth(i, xs, fuel, mem):
     else:
         return xa_fev_safe_nth(al_wrap((i - 1)), tail(xs), al_wrap((fuel - 1)), mem)
 
-# Tail-recursive safe `append` charging fuel and allocation bytes per copied element and requiring EVERY argument
-# (including the last) to be a proper list; returns `(list t val rem-fuel rem-mem)` or `nil`.
+# Untyped tail-recursive reverse-list concatenation for `xa-fev-safe-append-loop` so non-list final `acc` values
+# (e.g. `(append '(1) 2)` -> `(1 . 2)`) match `rt_variadic_append` without hitting `xa-append-fast`'s `(ys list)` guard.
+# local
+def xa_fev_concat_rev(rparts, acc):
+    if (rparts is None):
+        return acc
+    else:
+        return xa_fev_concat_rev(tail(rparts), append(head(rparts), acc))
+
+# Tail-recursive safe `append` charging fuel and allocation bytes per copied element of proper prefix lists (falling
+# back to sandbox JIT on dotted/non-list prefixes) and attaching the final argument in O(1) without scanning it
+# (matching `rt_variadic_append` in `src/xa_air_rt_core.aln`); returns `(list t val rem-fuel rem-mem)` or `nil`.
 # local
 def xa_fev_safe_append_loop(args, rev_lists, fuel, mem):
     if (args is None):
-        return [True, xa_air_rt_w1d_concat_rev(rev_lists, None), fuel, mem]
+        return [True, xa_fev_concat_rev(rev_lists, None), fuel, mem]
+    elif (tail(args) is None):
+        if (fuel <= 1):
+            return None
+        else:
+            return [True, xa_fev_concat_rev(rev_lists, head(args)), al_wrap((fuel - 1)), mem]
     else:
         pl = xa_fev_plen_lim(head(args), 0, fuel)
         if (pl < 0):
             return None
         else:
             f1 = al_wrap((fuel - al_wrap((pl + 1))))
-            if (tail(args) is None):
-                if (f1 <= 0):
-                    return None
-                else:
-                    return [True, xa_air_rt_w1d_concat_rev(rev_lists, head(args)), f1, mem]
+            m1 = al_wrap((mem - al_wrap((pl * 32))))
+            if ((f1 <= 0) or (m1 <= 0)):
+                return None
             else:
-                m1 = al_wrap((mem - al_wrap((pl * 32))))
-                if ((f1 <= 0) or (m1 <= 0)):
-                    return None
-                else:
-                    return xa_fev_safe_append_loop(tail(args), cons(head(args), rev_lists), f1, m1)
+                return xa_fev_safe_append_loop(tail(args), (cons(head(args), rev_lists) if (pl > 0) else rev_lists), f1, m1)
 
 # Safe `cat`/`string-append` over string arguments capped at 262,144 bytes and charged against both `fuel` and `mem`.
 # local
@@ -1995,7 +2004,7 @@ def xa_fev_bi_str(hn, args, n, fuel, mem):
 def xa_fev_apply_bi_sym(hd, args, fuel, mem):
     if ((fuel <= 1) or (mem <= 0)):
         return None
-    elif al_eq(hd, sym("cons")):
+    elif (al_eq(hd, sym("cons")) or al_eq(hd, sym("__xa_b_cons"))):
         if (pairp(args) and pairp(tail(args)) and (tail(tail(args)) is None) and (mem > 32)):
             return [True, cons(head(args), head(tail(args))), al_wrap((fuel - 3)), al_wrap((mem - 32))]
         else:
@@ -2106,7 +2115,12 @@ def xa_fev_apply_bi_sym(hd, args, fuel, mem):
 
 # Apply a pure builtin `hn` to evaluated argument list `args` charging fuel & allocation bytes; returns
 # `(list t val rem-fuel rem-mem)` or `nil` to fall back cleanly to the sandbox JIT.
-def xa_fev_apply_bi(hn, args, fuel, mem):
+def xa_fev_apply_bi(hn0, args, fuel, mem):
+    hn = (
+        al_sub(hn0, 7, al_len(hn0))
+        if ((al_len(hn0) > 7) and al_truthy(string_eq_at(hn0, 0, "__xa_b_")))
+        else hn0
+    )
     n = xa_fev_plen_lim(args, 0, fuel)
     if (n < 0):
         return None
