@@ -1091,21 +1091,28 @@
     ((fx= i 0) (list t (car xs) (fx- fuel 1) mem))
     (t (xa-fev-safe-nth (fx- i 1) (cdr xs) (fx- fuel 1) mem))))
 
-;; Tail-recursive safe `append` charging fuel and allocation bytes per copied element and requiring EVERY argument
-;; (including the last) to be a proper list; returns `(list t val rem-fuel rem-mem)` or `nil`.
+;; Untyped tail-recursive reverse-list concatenation for `xa-fev-safe-append-loop` so non-list final `acc` values
+;; (e.g. `(append '(1) 2)` -> `(1 . 2)`) match `rt_variadic_append` without hitting `xa-append-fast`'s `(ys list)` guard.
+(def- xa-fev-concat-rev (rparts acc)
+  (if (null rparts) acc (xa-fev-concat-rev (cdr rparts) (append (car rparts) acc))))
+
+;; Tail-recursive safe `append` charging fuel and allocation bytes per copied element of proper prefix lists (falling
+;; back to sandbox JIT on dotted/non-list prefixes) and attaching the final argument in O(1) without scanning it
+;; (matching `rt_variadic_append` in `src/xa_air_rt_core.aln`); returns `(list t val rem-fuel rem-mem)` or `nil`.
 (def- xa-fev-safe-append-loop (args rev-lists fuel mem)
-  (if (null args)
-    (list t (xa-air-rt-w1d-concat-rev rev-lists nil) fuel mem)
-    (let ((pl (xa-fev-plen-lim (car args) 0 fuel)))
-      (if (fx< pl 0)
-        nil
-        (let ((f1 (fx- fuel (fx+ pl 1))))
-          (if (null (cdr args))
-            (if (fx<= f1 0) nil (list t (xa-air-rt-w1d-concat-rev rev-lists (car args)) f1 mem))
-            (let ((m1 (fx- mem (fx* pl 32))))
-              (if (or (fx<= f1 0) (fx<= m1 0))
-                nil
-                (xa-fev-safe-append-loop (cdr args) (cons (car args) rev-lists) f1 m1)))))))))
+  (cond
+    ((null args) (list t (xa-fev-concat-rev rev-lists nil) fuel mem))
+    ((null (cdr args))
+     (if (fx<= fuel 1) nil (list t (xa-fev-concat-rev rev-lists (car args)) (fx- fuel 1) mem)))
+    (t
+     (let ((pl (xa-fev-plen-lim (car args) 0 fuel)))
+       (if (fx< pl 0)
+         nil
+         (let ((f1 (fx- fuel (fx+ pl 1)))
+               (m1 (fx- mem (fx* pl 32))))
+           (if (or (fx<= f1 0) (fx<= m1 0))
+             nil
+             (xa-fev-safe-append-loop (cdr args) (if (fx> pl 0) (cons (car args) rev-lists) rev-lists) f1 m1))))))))
 
 ;; Safe `cat`/`string-append` over string arguments capped at 262,144 bytes and charged against both `fuel` and `mem`.
 (def- xa-fev-safe-cat (args tot rev-acc fuel mem)
@@ -1342,7 +1349,7 @@
 (def xa-fev-apply-bi-sym (hd args fuel mem)
   (cond
     ((or (fx<= fuel 1) (fx<= mem 0)) nil)
-    ((eq hd 'cons)
+    ((or (eq hd 'cons) (eq hd '__xa_b_cons))
      (if (and (pairp args) (pairp (cdr args)) (null (cdr (cdr args))) (fx> mem 32))
        (list t (cons (car args) (car (cdr args))) (fx- fuel 3) (fx- mem 32))
        nil))
@@ -1405,8 +1412,9 @@
 
 ;; Apply a pure builtin `hn` to evaluated argument list `args` charging fuel & allocation bytes; returns
 ;; `(list t val rem-fuel rem-mem)` or `nil` to fall back cleanly to the sandbox JIT.
-(def xa-fev-apply-bi (hn args fuel mem)
-  (let ((n (xa-fev-plen-lim args 0 fuel)))
+(def xa-fev-apply-bi (hn0 args fuel mem)
+  (let ((hn (if (and (fx> (len hn0) 7) (string-eq-at hn0 0 "__xa_b_")) (sub hn0 7 (len hn0)) hn0))
+        (n (xa-fev-plen-lim args 0 fuel)))
     (if (fx< n 0)
       nil
       (let ((f1 (fx- fuel (fx+ n 1))))

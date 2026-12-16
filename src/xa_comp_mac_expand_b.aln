@@ -837,7 +837,7 @@
 
 ;; True when `hn` is a supported direct-host builtin and `argc` matches its exact arity.
 (def- xa-fev-bi-arity-ok-p (hn argc)
-  (case (xa-kv-code hn " list:* append:* cat:* string-append:* car:1 cdr:1 caar:1 cadr:1 cdar:1 cddr:1 reverse:1 null:1 not:1 pairp:1 symbolp:1 stringp:1 numberp:1 f64p:1 vecp:1 str:1 symbol-to-string:1 sym:1 string-to-symbol:1 string-downcase:1 len:1 length:1 string-length:1 bytes-concat:1 bytes-byte:1 bytes-u32:1 format-sexp:1 error:1 __xam_spl:1 xa-std-proper-list-p:1 cons:2 nth:2 eq:2 equal:2 member:2 assoc:2 char-code-at:2 at:2 byte:2 fx+:2 fx-:2 fx*:2 fx/:2 fxmod:2 fx=:2 fx<:2 fx>:2 fx<=:2 fx>=:2 -:2 /:2 mod:2 =:2 <:2 >:2 <=:2 >=:2 __xam_mg:2 __xam_len:2 __xam_drop:2 +:+ *:+ sub:3 substring:3 string-find:3 string-eq-at:3 ")
+  (case (xa-kv-code hn " list:* __xa_b_list:* append:* __xa_b_append:* cat:* __xa_b_cat:* string-append:* car:1 cdr:1 caar:1 cadr:1 cdar:1 cddr:1 reverse:1 null:1 not:1 pairp:1 symbolp:1 stringp:1 numberp:1 f64p:1 vecp:1 str:1 symbol-to-string:1 sym:1 string-to-symbol:1 string-downcase:1 len:1 length:1 string-length:1 bytes-concat:1 bytes-byte:1 bytes-u32:1 format-sexp:1 __xa_b_format-sexp:1 error:1 __xa_b_error:1 __xam_spl:1 xa-std-proper-list-p:1 cons:2 __xa_b_cons:2 nth:2 eq:2 equal:2 member:2 assoc:2 char-code-at:2 at:2 byte:2 fx+:2 fx-:2 fx*:2 fx/:2 fxmod:2 fx=:2 fx<:2 fx>:2 fx<=:2 fx>=:2 -:2 /:2 mod:2 =:2 <:2 >:2 <=:2 >=:2 __xam_mg:2 __xam_len:2 __xam_drop:2 +:+ *:+ sub:3 substring:3 string-find:3 string-eq-at:3 ")
     (42 t)
     (49 (fx= argc 1))
     (50 (fx= argc 2))
@@ -954,6 +954,8 @@
                        (b0 (if (null (cdr body)) (car body) (cons 'progn body))))
                   (xa-fev-prep-ev b0 (xa-fev-shadow-names pnames lex) harity (cons (list 7 hd pnames) kstk)))))
             nil))
+         ((and (fx> (len hn) 7) (string-eq-at hn 0 "__xa_b_") (xa-fev-bi-arity-ok-p hn (xa-fev-plen args 0)))
+          (xa-fev-prep-list args lex harity (cons (list 1 hd) kstk)))
          ((has lex hn)
           (xa-fev-prep-list args lex harity (cons (list 1 hd) kstk)))
          ((has harity hn)
@@ -1213,9 +1215,10 @@
     ((or (equal ty "any") (equal ty "list") (equal ty "pair") (equal ty "nil") (equal ty "bot")) "any")
     (t nil)))
 
-;; Static type check + result type for builtin `hn` applied to `atys`; returns type string or `nil` on mismatch.
-(def- xa-fev-bi-tchk (hn atys)
-  (cond
+;; Static type check + result type for builtin `hn0` applied to `atys`; strips `__xa_b_` prefix emitted by `xa-qq-expand-args`.
+(def- xa-fev-bi-tchk (hn0 atys)
+  (let ((hn (if (and (fx> (len hn0) 7) (string-eq-at hn0 0 "__xa_b_")) (sub hn0 7 (len hn0)) hn0)))
+    (cond
     ((equal hn "error") "bot")
     ((xa-str-in hn "cat" "string-append" "string-downcase") (if (xa-fev-tchk-all-p atys "str") "str" nil))
     ((xa-str-in hn "sub" "substring") (if (xa-fev-tchk-args-p atys (list "str" "i64" "i64")) "str" nil))
@@ -1255,7 +1258,7 @@
     ((equal hn "reverse") (let ((a0 (car atys))) (if (and (pairp a0) (eq (car a0) 'list-of)) a0 "list")))
     ((equal hn "list") "list")
     ((equal hn "cons") "pair")
-    (t "any")))
+    (t "any"))))
 
 ;; Tail-recursive conservative static type checker over pre-passed expressions (invoked only when typed helpers exist
 ;; so dead-branch call/return mismatches fall back cleanly to the sandbox compiler).
@@ -1638,7 +1641,10 @@
 
 ;; Apply evaluated call `(hd . vals)` to a lexical closure, helper in `fn-map`, or pure builtin with tail-call frame reuse.
 (def- xa-fev-apply-call (hd vals env fn-map fuel mem depth kstk)
-  (let ((ehit (xa-fev-env-find hd env)))
+  (let ((ehit (if (or (eq hd '__xa_b_list) (eq hd '__xa_b_append) (eq hd '__xa_b_cons)
+                      (eq hd '__xa_b_cat) (eq hd '__xa_b_format-sexp) (eq hd '__xa_b_error))
+                nil
+                (xa-fev-env-find hd env))))
     (cond
       ((not (null ehit))
        (let ((clo (cdr ehit)))
