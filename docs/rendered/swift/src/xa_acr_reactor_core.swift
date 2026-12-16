@@ -3,44 +3,42 @@
 
 /// Emit the monotonic clock, shard and per-fd record lookups, home locking and re-homing.
 private func xaAcrReactorCoreShardRoutines() -> Any? {
-    return [[
-        "routine",
-        "rt_acr_monotonic_ns",
-        [["unused", "val"]],
-        "->",
-        ["val"],
-        ["call-void", "rt_w1s_chk_cap", 1],
+    return [
         [
-            "let",
-            [["now", "i64", ["call", "rt_acr_now_ns"]]],
+            "routine",
+            "rt_acr_monotonic_ns",
+            [["unused", "val"]],
+            "->",
+            ["val"],
+            ["call-void", "rt_w1s_chk_cap", 1],
             [
-                "if",
-                ["and", [">=", "now", 0], ["==", ["sar", ["shl", "now", 3], 3], "now"]],
-                ["ret", ["fix-word", ["shl", "now", 3]]]
-            ],
-            ["ret", ["call-rt", "rt_u64_to_val", ["if", ["<", "now", 0], 0, "now"]]]
-        ]
-    ], [
-        "routine",
-        "rt_acr_reactor_shard_ptr",
-        [["fd", "i64"]],
-        "->",
-        ["i64"],
-        ["attrs", "noguard"],
-        [
-            "let",
-            [["hp", "i64", ["call", "rt_acr_reactor_fdsh_ptr", "fd"]]],
-            [
-                "if",
-                ["!=", "hp", 0],
+                "let",
+                [["now", "i64", ["call", "rt_acr_now_ns"]]],
                 [
-                    "let",
-                    [["h", "i64", ["and", ["load-acq", "i64", ["i64->ptr", "hp"], 0], 65535]]],
+                    "if",
+                    ["and", [">=", "now", 0], ["==", ["sar", ["shl", "now", 3], 3], "now"]],
+                    ["ret", ["fix-word", ["shl", "now", 3]]]
+                ],
+                ["ret", ["call-rt", "rt_u64_to_val", ["if", ["<", "now", 0], 0, "now"]]]
+            ]
+        ],
+        [
+            "routine",
+            "rt_acr_reactor_shard_ptr",
+            [["fd", "i64"]],
+            "i64",
+            [
+                "$x9",
+                ["hp", ["call", "rt_acr_reactor_fdsh_ptr", "fd"]],
+                [
+                    "$x12",
+                    "hp",
                     [
-                        "if",
-                        [">", "h", 0],
+                        "$x9",
+                        ["h", ["and", ["load-acq", "i64", ["i64->ptr", "hp"], 0], 65535]],
                         [
-                            "ret",
+                            "$x14",
+                            [">", "h", 0],
                             [
                                 "+",
                                 ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_wshards"]], 0],
@@ -49,419 +47,368 @@ private func xaAcrReactorCoreShardRoutines() -> Any? {
                         ]
                     ]
                 ]
-            ]
-        ],
-        ["tailcall", "rt_acr_reactor_default_shard", "fd"]
-    ], [
-        "routine",
-        "rt_acr_reactor_default_shard",
-        [["fd", "i64"]],
-        "->",
-        ["i64"],
-        ["attrs", "noguard"],
-        [
-            "let*",
-            [
-                ["ns", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_nshards"]], 0]],
-                ["base", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_shard_base"]], 0]]
             ],
-            ["if", ["or", ["<=", "ns", 0], ["==", "base", 0]], ["ret", 0]],
+            ["tailcall", "rt_acr_reactor_default_shard", "fd"]
+        ],
+        [
+            "routine",
+            "rt_acr_reactor_default_shard",
+            [["fd", "i64"]],
+            "i64",
             [
-                "let*",
+                "$x8",
                 [
-                    ["mask", "i64", ["-", "ns", 1]],
-                    ["nfd", "i64", ["if", ["<", "fd", 0], 0, "fd"]],
+                    "ns",
+                    ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_nshards"]], 0],
+                    "base",
+                    ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_shard_base"]], 0]
+                ],
+                ["if", ["or", ["<=", "ns", 0], ["==", "base", 0]], ["ret", 0]],
+                [
+                    "$x8",
                     [
+                        "mask",
+                        ["-", "ns", 1],
+                        "nfd",
+                        ["if", ["<", "fd", 0], 0, "fd"],
                         "idx",
-                        "i64",
-                        ["if", ["==", ["and", "ns", "mask"], 0], ["and", "nfd", "mask"], ["urem", "nfd", "ns"]]
-                    ]
-                ],
-                ["ret", ["+", "base", ["shl", "idx", 7]]]
-            ]
-        ]
-    ], [
-        "routine",
-        "rt_acr_reactor_fdsh_ptr",
-        [["fd", "i64"]],
-        "->",
-        ["i64"],
-        ["attrs", "noguard"],
-        ["if", ["or", ["<", "fd", 0], [">=", "fd", 1048576]], ["ret", 0]],
-        [
-            "let",
-            [["tbl", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_fdst"]], 0]]],
-            ["if", ["==", "tbl", 0], ["ret", 0]],
-            ["ret", ["+", ["+", "tbl", 16], ["shl", "fd", 6]]]
-        ]
-    ], [
-        "routine",
-        "rt_acr_reactor_lock_home",
-        [["fd", "i64"]],
-        "->",
-        ["i64"],
-        ["attrs", "noguard"],
-        [
-            "let",
-            [["hp", "i64", ["call", "rt_acr_reactor_fdsh_ptr", "fd"]]],
-            [
-                "while",
-                ["==", 1, 1],
-                [
-                    "let",
-                    [["sp", "i64", ["call", "rt_acr_reactor_shard_ptr", "fd"]]],
-                    ["call-void", "rt_spin_lock", "sp"],
-                    [
-                        "if",
-                        [
-                            "and",
-                            ["==", ["call", "rt_acr_reactor_shard_ptr", "fd"], "sp"],
-                            [
-                                "or",
-                                ["!=", ["load", "i64", ["i64->ptr", "sp"], 64], 0],
-                                ["!=", ["call", "rt_acr_reactor_claim_fallback", "hp"], 0]
-                            ]
-                        ],
-                        ["ret", "sp"]
+                        ["$x13", ["and", "ns", "mask"], ["and", "nfd", "mask"], ["urem", "nfd", "ns"]]
                     ],
-                    ["call-void", "rt_spin_unlock", "sp"]
+                    ["ret", ["+", "base", ["shl", "idx", 7]]]
                 ]
             ]
         ],
-        ["ret", 0]
-    ], [
-        "routine",
-        "rt_acr_reactor_claim_fallback",
-        [["hp", "i64"]],
-        "->",
-        ["i64"],
-        ["attrs", "noguard"],
-        ["if", ["==", "hp", 0], ["ret", 1]],
         [
-            "let",
-            [["cell", "i64", ["load-acq", "i64", ["i64->ptr", "hp"], 0]]],
-            ["if", ["!=", "cell", 0], ["ret", ["if", ["==", ["and", "cell", 65535], 0], 1, 0]]]
-        ],
-        [
-            "let-mv",
-            [["_seen", "i64"], ["ok", "b1"]],
-            ["cas", "i64", ["i64->ptr", "hp"], 0, 0, 16777216],
-            ["ret", ["if", "ok", 1, 0]]
-        ]
-    ], ["routine", "rt_acr_reactor_rehome", [
-        ["sp", "i64"],
-        ["fd", "i64"],
-        ["hp", "i64"],
-        ["cell", "i64"],
-        ["want", "i64"],
-        ["local_p", "i64"]
-    ], "->", ["i64"], ["attrs", "noguard"], [
-        "let",
-        [["base", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_wshards"]], 0]]],
-        [
-            "if",
+            "routine",
+            "rt_acr_reactor_fdsh_ptr",
+            [["fd", "i64"]],
+            "i64",
+            ["if", ["or", ["<", "fd", 0], [">=", "fd", 1048576]], ["ret", 0]],
             [
-                "or",
-                ["==", "base", 0],
-                [">", "want", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_nwshards"]], 0]]
-            ],
-            ["ret", 0]
+                "$x9",
+                ["tbl", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_fdst"]], 0]],
+                ["if", ["==", "tbl", 0], ["ret", 0]],
+                ["ret", ["$x40", "tbl", 16, ["shl", "fd", 6]]]
+            ]
         ],
         [
-            "if",
+            "routine",
+            "rt_acr_reactor_lock_home",
+            [["fd", "i64"]],
+            "i64",
             [
-                "and",
-                ["==", ["load", "i64", ["i64->ptr", "sp"], 64], 0],
-                ["!=", ["load", "i64", ["i64->ptr", "sp"], 40], 0]
-            ],
-            ["ret", 0]
-        ],
-        [
-            "if",
-            ["!=", ["load", "i64", ["i64->ptr", ["call", "rt_acr_reactor_fdwt_ptr", "fd"]], 0], 0],
-            ["ret", 0]
-        ],
-        ["if", ["!=", ["call", "rt_acr_uring_handoff_locked", "sp"], 0], ["ret", 0]],
-        ["if", ["!=", ["call", "rt_acr_upb_pinned", "sp", "fd"], 0], ["ret", 0]],
-        [
-            "let*",
-            [
-                ["stp", "i64", ["call", "rt_acr_reactor_fdst_ptr", "fd"]],
-                ["wt", "i64", ["load", "i64", ["i64->ptr", "stp"], 24]],
-                ["st", "i64", ["zext", "i64", ["load", "i32", ["i64->ptr", "stp"], 0]]],
+                "$x9",
+                ["hp", ["call", "rt_acr_reactor_fdsh_ptr", "fd"]],
                 [
-                    "r",
-                    "i64",
+                    "while",
+                    ["==", 1, 1],
                     [
-                        "if",
-                        ["==", ["load", "i64", ["i64->ptr", "sp"], 64], 0],
-                        0,
-                        ["load", "i64", ["i64->ptr", "sp"], 48]
-                    ]
-                ],
-                [
-                    "nsb",
-                    "i64",
-                    [
-                        "if",
-                        ["==", "want", 0],
-                        ["call", "rt_acr_reactor_default_shard", "fd"],
-                        ["+", "base", ["shl", ["-", "want", 1], 7]]
-                    ]
-                ]
-            ],
-            [
-                "if",
-                ["and", ["!=", "wt", 0], ["!=", "want", 0]],
-                [
-                    "progn",
-                    [
-                        "if",
-                        ["==", ["and", "cell", 16711680], 0],
-                        ["progn", ["store-rel", "i64", ["i64->ptr", "hp"], 0, ["+", "cell", 65536]], ["ret", 0]]
-                    ],
-                    [
-                        "if",
+                        "$x9",
+                        ["sp", ["call", "rt_acr_reactor_shard_ptr", "fd"]],
+                        ["call-void", "rt_spin_lock", "sp"],
                         [
-                            "and",
-                            ["!=", ["load", "i64", ["i64->ptr", "sp"], 64], 0],
+                            "$x14",
                             [
-                                ">",
-                                ["load-acq", "i64", ["i64->ptr", "nsb"], 32],
-                                ["+", ["load", "i64", ["i64->ptr", "sp"], 32], 1]
-                            ]
+                                "and",
+                                ["==", ["call", "rt_acr_reactor_shard_ptr", "fd"], "sp"],
+                                ["or", ["!=", ["$x6", "sp", 64], 0], ["!=", ["call", "rt_acr_reactor_claim_fallback", "hp"], 0]]
+                            ],
+                            "sp"
                         ],
-                        ["ret", 0]
+                        ["call-void", "rt_spin_unlock", "sp"]
                     ]
                 ]
             ],
+            ["ret", 0]
+        ],
+        [
+            "routine",
+            "rt_acr_reactor_claim_fallback",
+            [["hp", "i64"]],
+            "i64",
+            ["$x13", "hp", ["ret", 1]],
             [
-                "if",
-                ["and", ["!=", "wt", 0], ["!=", ["call", "rt_acr_uring_forget_locked", "sp", "fd"], 0]],
-                ["ret", 3]
+                "$x9",
+                ["cell", ["load-acq", "i64", ["i64->ptr", "hp"], 0]],
+                ["$x12", "cell", ["ret", ["$x13", ["and", "cell", 65535], 1, 0]]]
             ],
             [
-                "if",
-                ["or", ["!=", "wt", 0], ["and", ["!=", "r", 0], ["==", ["and", "st", 128], 0]]],
+                "let-mv",
+                [["_seen", "i64"], ["ok", "b1"]],
+                ["cas", "i64", ["i64->ptr", "hp"], 0, 0, 16777216],
+                ["ret", ["if", "ok", 1, 0]]
+            ]
+        ],
+        [
+            "routine",
+            "rt_acr_reactor_rehome",
+            [["$x7", "sp", "fd", "hp", "cell", "want", "local_p"]],
+            "i64",
+            [
+                "$x9",
+                ["base", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_wshards"]], 0]],
                 [
-                    "progn",
+                    "if",
                     [
-                        "store",
-                        "i32",
-                        ["i64->ptr", "stp"],
-                        0,
+                        "or",
+                        ["==", "base", 0],
+                        [">", "want", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_nwshards"]], 0]]
+                    ],
+                    ["ret", 0]
+                ],
+                ["$x14", ["and", ["==", ["$x6", "sp", 64], 0], ["!=", ["$x6", "sp", 40], 0]], 0],
+                ["$x12", ["$x6", ["call", "rt_acr_reactor_fdwt_ptr", "fd"], 0], ["ret", 0]],
+                ["$x12", ["call", "rt_acr_uring_handoff_locked", "sp"], ["ret", 0]],
+                ["$x12", ["call", "rt_acr_upb_pinned", "sp", "fd"], ["ret", 0]],
+                [
+                    "$x8",
+                    [
+                        "stp",
+                        ["call", "rt_acr_reactor_fdst_ptr", "fd"],
+                        "wt",
+                        ["$x6", "stp", 24],
+                        "st",
+                        ["$x29", ["i64->ptr", "stp"], 0],
+                        "r",
+                        ["$x13", ["$x6", "sp", 64], 0, ["$x6", "sp", 48]],
+                        "nsb",
                         [
-                            "trunc",
-                            "i32",
-                            [
-                                "or",
-                                ["and", "st", -224],
-                                [
-                                    "if",
-                                    [
-                                        "and",
-                                        ["!=", "r", 0],
-                                        ["!=", ["load", "i64", ["i64->ptr", "r"], 296], ["load", "i64", ["i64->ptr", "r"], 288]]
-                                    ],
-                                    32,
-                                    0
-                                ]
-                            ]
+                            "if",
+                            ["==", "want", 0],
+                            ["call", "rt_acr_reactor_default_shard", "fd"],
+                            ["+", "base", ["shl", ["-", "want", 1], 7]]
                         ]
                     ],
                     [
-                        "store-rel",
-                        "i32",
-                        ["i64->ptr", "stp"],
-                        4,
-                        ["trunc", "i32", ["+", ["zext", "i64", ["load", "i32", ["i64->ptr", "stp"], 4]], 1]]
-                    ]
-                ]
-            ],
-            [
-                "if",
-                ["!=", "wt", 0],
-                [
-                    "progn",
-                    ["store-rel", "i64", ["i64->ptr", "hp"], 0, ["if", ["==", "want", 0], 16777216, "want"]],
-                    ["ret", 1]
-                ]
-            ],
-            [
-                "if",
-                ["==", ["and", "st", 128], 0],
-                [
-                    "let",
-                    [["nws", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_nwshards"]], 0]]],
+                        "$x11",
+                        ["and", ["!=", "wt", 0], ["!=", "want", 0]],
+                        [
+                            "$x13",
+                            ["and", "cell", 16711680],
+                            ["progn", ["store-rel", "i64", ["i64->ptr", "hp"], 0, ["+", "cell", 65536]], ["ret", 0]]
+                        ],
+                        [
+                            "$x14",
+                            [
+                                "and",
+                                ["!=", ["$x6", "sp", 64], 0],
+                                [
+                                    ">",
+                                    ["load-acq", "i64", ["i64->ptr", "nsb"], 32],
+                                    ["+", ["load", "i64", ["i64->ptr", "sp"], 32], 1]
+                                ]
+                            ],
+                            0
+                        ]
+                    ],
                     [
                         "if",
-                        ["or", ["==", "want", 0], ["<=", "nws", 1], ["!=", "local_p", 0]],
+                        ["and", ["!=", "wt", 0], ["!=", ["call", "rt_acr_uring_forget_locked", "sp", "fd"], 0]],
+                        ["ret", 3]
+                    ],
+                    [
+                        "$x11",
+                        ["or", ["!=", "wt", 0], ["and", ["!=", "r", 0], ["==", ["and", "st", 128], 0]]],
+                        [
+                            "store",
+                            "i32",
+                            ["i64->ptr", "stp"],
+                            0,
+                            [
+                                "trunc",
+                                "i32",
+                                [
+                                    "or",
+                                    ["and", "st", -224],
+                                    ["if", ["and", ["!=", "r", 0], ["!=", ["$x6", "r", 296], ["$x6", "r", 288]]], 32, 0]
+                                ]
+                            ]
+                        ],
+                        [
+                            "store-rel",
+                            "i32",
+                            ["i64->ptr", "stp"],
+                            4,
+                            ["trunc", "i32", ["+", ["$x29", ["i64->ptr", "stp"], 4], 1]]
+                        ]
+                    ],
+                    [
+                        "$x12",
+                        "wt",
                         [
                             "progn",
                             ["store-rel", "i64", ["i64->ptr", "hp"], 0, ["if", ["==", "want", 0], 16777216, "want"]],
                             ["ret", 1]
                         ]
                     ],
-                    ["if", ["!=", ["load", "i64", ["i64->ptr", "sp"], 64], 0], ["ret", 0]],
                     [
-                        "store-rel",
-                        "i64",
-                        ["i64->ptr", "hp"],
-                        0,
+                        "$x13",
+                        ["and", "st", 128],
                         [
-                            "+",
-                            ["urem", ["xadd", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_home_rr"]], 0, 1], "nws"],
-                            1
+                            "$x9",
+                            ["nws", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_nwshards"]], 0]],
+                            [
+                                "$x11",
+                                ["or", ["==", "want", 0], ["<=", "nws", 1], ["!=", "local_p", 0]],
+                                ["store-rel", "i64", ["i64->ptr", "hp"], 0, ["if", ["==", "want", 0], 16777216, "want"]],
+                                ["ret", 1]
+                            ],
+                            ["$x12", ["$x6", "sp", 64], ["ret", 0]],
+                            [
+                                "store-rel",
+                                "i64",
+                                ["i64->ptr", "hp"],
+                                0,
+                                [
+                                    "+",
+                                    ["urem", ["xadd", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_home_rr"]], 0, 1], "nws"],
+                                    1
+                                ]
+                            ],
+                            ["ret", 2]
                         ]
                     ],
-                    ["ret", 2]
-                ]
-            ],
-            [
-                "if",
-                ["!=", "want", 0],
-                [
-                    "progn",
                     [
-                        "if",
-                        ["<", ["and", "cell", 16711680], 196608],
-                        ["progn", ["store-rel", "i64", ["i64->ptr", "hp"], 0, ["+", "cell", 65536]], ["ret", 0]]
-                    ],
-                    [
-                        "if",
+                        "$x12",
+                        "want",
                         [
-                            "and",
-                            ["!=", ["load", "i64", ["i64->ptr", "sp"], 64], 0],
+                            "progn",
                             [
-                                ">",
-                                ["load-acq", "i64", ["i64->ptr", "nsb"], 32],
-                                ["+", ["load", "i64", ["i64->ptr", "sp"], 32], 1]
+                                "$x11",
+                                ["<", ["and", "cell", 16711680], 196608],
+                                ["store-rel", "i64", ["i64->ptr", "hp"], 0, ["+", "cell", 65536]],
+                                ["ret", 0]
+                            ],
+                            [
+                                "$x14",
+                                [
+                                    "and",
+                                    ["!=", ["$x6", "sp", 64], 0],
+                                    [
+                                        ">",
+                                        ["load-acq", "i64", ["i64->ptr", "nsb"], 32],
+                                        ["+", ["load", "i64", ["i64->ptr", "sp"], 32], 1]
+                                    ]
+                                ],
+                                0
                             ]
-                        ],
-                        ["ret", 0]
-                    ]
-                ]
-            ],
-            [
-                "let",
-                [["held", "i64", 0]],
-                [
-                    "if",
-                    ["==", "want", 0],
-                    ["progn", ["call-void", "rt_spin_lock", "nsb"], ["set!", "held", 1]],
-                    [
-                        "let-mv",
-                        [["_seen", "i64"], ["ok", "b1"]],
-                        ["cas", "i64", ["i64->ptr", "nsb"], 0, 0, 1],
-                        ["if", "ok", ["set!", "held", 1]]
-                    ]
-                ],
-                ["if", ["==", "held", 0], ["ret", 0]],
-                [
-                    "let*",
-                    [
-                        ["ev", "i64", ["ptr->i64", ["alloca", 16]]],
-                        ["g1", "i64", ["and", ["+", ["shr", "st", 8], 1], 16777215]],
-                        ["gen", "i64", ["if", ["==", "g1", 0], 1, "g1"]],
-                        ["epfd", "i64", ["load", "i64", ["i64->ptr", "nsb"], 8]]
+                        ]
                     ],
                     [
-                        "call-void",
-                        "rt_acr_reactor_pack_ev",
-                        "ev",
-                        2147491847,
-                        ["or", ["shl", "gen", 32], ["+", "fd", 1]]
-                    ],
-                    [
-                        "let",
-                        [["rc", "i64", ["call", "rt_acr_sys_epoll_ctl", "epfd", 1, "fd", "ev"]]],
+                        "$x9",
+                        ["held", 0],
                         [
                             "if",
-                            ["==", "rc", -17],
-                            ["set!", "rc", ["call", "rt_acr_sys_epoll_ctl", "epfd", 3, "fd", "ev"]]
+                            ["==", "want", 0],
+                            ["progn", ["call-void", "rt_spin_lock", "nsb"], ["set!", "held", 1]],
+                            [
+                                "let-mv",
+                                [["_seen", "i64"], ["ok", "b1"]],
+                                ["cas", "i64", ["i64->ptr", "nsb"], 0, 0, 1],
+                                ["$x15", "ok", "held", 1]
+                            ]
                         ],
-                        ["if", ["<", "rc", 0], ["progn", ["call-void", "rt_spin_unlock", "nsb"], ["ret", 0]]]
-                    ],
-                    ["call", "rt_acr_sys_epoll_ctl", ["load", "i64", ["i64->ptr", "sp"], 8], 2, "fd", 0],
-                    [
-                        "store",
-                        "i32",
-                        ["i64->ptr", "stp"],
-                        0,
-                        ["trunc", "i32", ["or", ["shl", "gen", 8], ["and", "st", 255]]]
+                        ["$x13", "held", ["ret", 0]],
+                        [
+                            "$x8",
+                            [
+                                "ev",
+                                ["ptr->i64", ["alloca", 16]],
+                                "g1",
+                                ["and", ["+", ["shr", "st", 8], 1], 16777215],
+                                "gen",
+                                ["if", ["==", "g1", 0], 1, "g1"],
+                                "epfd",
+                                ["$x6", "nsb", 8]
+                            ],
+                            ["call-void", "rt_acr_reactor_pack_ev", "ev", 2147491847, ["$x28", "gen", 32, ["+", "fd", 1]]],
+                            [
+                                "$x9",
+                                ["rc", ["call", "rt_acr_sys_epoll_ctl", "epfd", 1, "fd", "ev"]],
+                                ["$x15", ["==", "rc", -17], "rc", ["call", "rt_acr_sys_epoll_ctl", "epfd", 3, "fd", "ev"]],
+                                ["$x11", ["<", "rc", 0], ["call-void", "rt_spin_unlock", "nsb"], ["ret", 0]]
+                            ],
+                            ["call", "rt_acr_sys_epoll_ctl", ["load", "i64", ["i64->ptr", "sp"], 8], 2, "fd", 0],
+                            [
+                                "store",
+                                "i32",
+                                ["i64->ptr", "stp"],
+                                0,
+                                ["trunc", "i32", ["or", ["shl", "gen", 8], ["and", "st", 255]]]
+                            ]
+                        ],
+                        ["store-rel", "i64", ["i64->ptr", "hp"], 0, ["if", ["==", "want", 0], 16777216, "want"]],
+                        ["call-void", "rt_spin_unlock", "nsb"],
+                        ["ret", 1]
                     ]
-                ],
-                ["store-rel", "i64", ["i64->ptr", "hp"], 0, ["if", ["==", "want", 0], 16777216, "want"]],
-                ["call-void", "rt_spin_unlock", "nsb"],
-                ["ret", 1]
+                ]
             ]
         ]
-    ]]]
+    ]
 }
 
 /// Emit route locking for shard selection and re-homing.
 private func xaAcrReactorCoreRouteRoutines() -> Any? {
-    return [["routine", "rt_acr_reactor_lock_route", [["fd", "i64"], ["persist", "i64"]], "->", ["i64"], ["attrs", "noguard"], [
-        "let*",
+    return [[
+        "routine",
+        "rt_acr_reactor_lock_route",
+        [["$x7", "fd", "persist"]],
+        "i64",
         [
+            "$x8",
             [
                 "fdst",
-                "i64",
                 [
                     "if",
                     ["u<", "fd", 1048576],
                     ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_fdst"]], 0],
                     0
-                ]
-            ],
-            ["hp", "i64", ["if", ["!=", "fdst", 0], ["+", ["+", "fdst", 16], ["shl", "fd", 6]], 0]],
-            [
+                ],
+                "hp",
+                ["$x12", "fdst", ["$x40", "fdst", 16, ["shl", "fd", 6]], 0],
                 "cw",
-                "i64",
                 [
                     "if",
                     ["!=", "persist", 0],
                     ["load", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 122896]], 0],
                     0
-                ]
+                ],
+                "moves",
+                0
             ],
-            ["moves", "i64", 0]
-        ],
-        [
-            "if",
-            ["and", ["!=", "cw", 0], ["!=", "hp", 0]],
             [
-                "let*",
+                "if",
+                ["and", ["!=", "cw", 0], ["!=", "hp", 0]],
                 [
-                    ["cell0", "i64", ["load-acq", "i64", ["i64->ptr", "hp"], 0]],
-                    ["want0", "i64", ["+", ["load", "i64", ["i64->ptr", "cw"], 72], 1]],
-                    ["shs0", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_wshards"]], 0]]
-                ],
-                [
-                    "if",
-                    ["and", ["==", "cell0", "want0"], ["!=", "shs0", 0]],
+                    "$x8",
                     [
-                        "let",
-                        [["sp0", "i64", ["+", "shs0", ["shl", ["-", "want0", 1], 7]]]],
-                        [
-                            "if",
-                            ["!=", ["xchg", "i64", ["i64->ptr", "sp0"], 0, 1], 0],
-                            ["call-void", "rt_spin_lock", "sp0"]
-                        ],
-                        ["if", ["==", ["load-acq", "i64", ["i64->ptr", "hp"], 0], "want0"], ["ret", "sp0"]],
-                        ["store-rel", "i64", ["i64->ptr", "sp0"], 0, 0]
-                    ]
-                ],
-                [
-                    "if",
-                    ["==", "cell0", 0],
+                        "cell0",
+                        ["load-acq", "i64", ["i64->ptr", "hp"], 0],
+                        "want0",
+                        ["+", ["load", "i64", ["i64->ptr", "cw"], 72], 1],
+                        "shs0",
+                        ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_wshards"]], 0]
+                    ],
                     [
-                        "let*",
+                        "if",
+                        ["and", ["==", "cell0", "want0"], ["!=", "shs0", 0]],
                         [
-                            ["nws", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_nwshards"]], 0]],
+                            "$x9",
+                            ["sp0", ["+", "shs0", ["shl", ["-", "want0", 1], 7]]],
+                            ["$x12", ["xchg", "i64", ["i64->ptr", "sp0"], 0, 1], ["call-void", "rt_spin_lock", "sp0"]],
+                            ["$x14", ["==", ["load-acq", "i64", ["i64->ptr", "hp"], 0], "want0"], "sp0"],
+                            ["store-rel", "i64", ["i64->ptr", "sp0"], 0, 0]
+                        ]
+                    ],
+                    [
+                        "$x13",
+                        "cell0",
+                        [
+                            "$x8",
                             [
+                                "nws",
+                                ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_nwshards"]], 0],
                                 "want",
-                                "i64",
                                 [
                                     "if",
                                     ["and", [">", "nws", 1], ["!=", "persist", 2]],
@@ -472,93 +419,70 @@ private func xaAcrReactorCoreRouteRoutines() -> Any? {
                                     ],
                                     "want0"
                                 ]
-                            ]
-                        ],
-                        [
-                            "if",
-                            ["and", ["!=", "shs0", 0], ["<=", "want", "nws"]],
+                            ],
                             [
-                                "let",
-                                [["sp", "i64", ["+", "shs0", ["shl", ["-", "want", 1], 7]]]],
+                                "if",
+                                ["and", ["!=", "shs0", 0], ["<=", "want", "nws"]],
                                 [
-                                    "if",
-                                    ["!=", ["xchg", "i64", ["i64->ptr", "sp"], 0, 1], 0],
-                                    ["call-void", "rt_spin_lock", "sp"]
-                                ],
-                                [
-                                    "let-mv",
-                                    [["_seen", "i64"], ["ok", "b1"]],
-                                    ["cas", "i64", ["i64->ptr", "hp"], 0, 0, "want"],
-                                    ["if", "ok", ["ret", "sp"]]
-                                ],
-                                ["store-rel", "i64", ["i64->ptr", "sp"], 0, 0]
+                                    "$x9",
+                                    ["sp", ["+", "shs0", ["shl", ["-", "want", 1], 7]]],
+                                    ["$x12", ["xchg", "i64", ["i64->ptr", "sp"], 0, 1], ["call-void", "rt_spin_lock", "sp"]],
+                                    [
+                                        "let-mv",
+                                        [["_seen", "i64"], ["ok", "b1"]],
+                                        ["cas", "i64", ["i64->ptr", "hp"], 0, 0, "want"],
+                                        ["if", "ok", ["ret", "sp"]]
+                                    ],
+                                    ["store-rel", "i64", ["i64->ptr", "sp"], 0, 0]
+                                ]
                             ]
                         ]
                     ]
                 ]
-            ]
-        ],
-        [
-            "while",
-            ["==", 1, 1],
+            ],
             [
-                "let*",
+                "while",
+                ["==", 1, 1],
                 [
+                    "$x8",
                     [
                         "tag",
-                        "i64",
-                        ["if", ["==", "hp", 0], 0, ["and", ["load-acq", "i64", ["i64->ptr", "hp"], 0], 65535]]
-                    ],
-                    [
+                        ["$x13", "hp", 0, ["and", ["load-acq", "i64", ["i64->ptr", "hp"], 0], 65535]],
                         "shs",
-                        "i64",
                         [
                             "if",
                             ["==", "tag", 0],
                             0,
                             ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_wshards"]], 0]
-                        ]
-                    ],
-                    [
+                        ],
                         "sp",
-                        "i64",
                         [
                             "if",
                             ["==", "tag", 0],
                             ["call", "rt_acr_reactor_default_shard", "fd"],
                             ["+", "shs", ["shl", ["-", "tag", 1], 7]]
                         ]
-                    ]
-                ],
-                [
-                    "if",
-                    ["!=", ["xchg", "i64", ["i64->ptr", "sp"], 0, 1], 0],
-                    ["call-void", "rt_spin_lock", "sp"]
-                ],
-                [
-                    "if",
-                    ["and", ["==", "tag", 0], ["==", ["call", "rt_acr_reactor_claim_fallback", "hp"], 0]],
-                    ["progn", ["call-void", "rt_spin_unlock", "sp"], ["continue"]]
-                ],
-                [
-                    "let",
-                    [["cell", "i64", ["if", ["==", "hp", 0], 0, ["load-acq", "i64", ["i64->ptr", "hp"], 0]]]],
+                    ],
+                    ["$x12", ["xchg", "i64", ["i64->ptr", "sp"], 0, 1], ["call-void", "rt_spin_lock", "sp"]],
                     [
-                        "if",
+                        "$x11",
+                        ["and", ["==", "tag", 0], ["==", ["call", "rt_acr_reactor_claim_fallback", "hp"], 0]],
+                        ["call-void", "rt_spin_unlock", "sp"],
+                        ["continue"]
+                    ],
+                    [
+                        "$x9",
+                        ["cell", ["$x13", "hp", 0, ["load-acq", "i64", ["i64->ptr", "hp"], 0]]],
                         [
-                            "and",
-                            ["==", ["and", "cell", 65535], "tag"],
-                            ["==", ["load", "i64", ["i64->ptr", "sp"], 64], "tag"]
-                        ],
-                        [
-                            "progn",
+                            "$x11",
+                            ["and", ["==", ["and", "cell", 65535], "tag"], ["==", ["$x6", "sp", 64], "tag"]],
                             ["if", ["or", ["==", "hp", 0], [">=", "moves", 2], ["==", "persist", 0]], ["ret", "sp"]],
                             [
-                                "if",
-                                ["==", "cw", 0],
+                                "$x13",
+                                "cw",
                                 [
-                                    "let",
-                                    [["workers", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_workers_ptr"]], 0]]],
+                                    "$x9",
+                                    ["workers", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_workers_ptr"]], 0]],
                                     [
                                         "if",
                                         [
@@ -569,20 +493,15 @@ private func xaAcrReactorCoreRouteRoutines() -> Any? {
                                             ["==", ["load-acq", "i64", ["i64->ptr", "workers"], 176], 0]
                                         ],
                                         [
-                                            "let",
-                                            [["rh", "i64", ["call", "rt_acr_reactor_rehome", "sp", "fd", "hp", "cell", 0, 0]]],
+                                            "$x9",
+                                            ["rh", ["call", "rt_acr_reactor_rehome", "sp", "fd", "hp", "cell", 0, 0]],
                                             [
-                                                "if",
-                                                ["!=", "rh", 0],
+                                                "$x12",
+                                                "rh",
                                                 [
                                                     "progn",
                                                     ["call-void", "rt_spin_unlock", "sp"],
-                                                    [
-                                                        "if",
-                                                        ["==", "rh", 3],
-                                                        ["call-void", "rt_acr_uring_retire", "sp"],
-                                                        ["set!", "moves", ["+", "moves", 1]]
-                                                    ],
+                                                    ["if", ["==", "rh", 3], ["call-void", "rt_acr_uring_retire", "sp"], ["$x23", "moves", 1]],
                                                     ["continue"]
                                                 ]
                                             ]
@@ -592,56 +511,48 @@ private func xaAcrReactorCoreRouteRoutines() -> Any? {
                                 ]
                             ],
                             [
-                                "let",
-                                [["want", "i64", ["+", ["load", "i64", ["i64->ptr", "cw"], 72], 1]]],
+                                "$x9",
+                                ["want", ["+", ["load", "i64", ["i64->ptr", "cw"], 72], 1]],
                                 [
-                                    "if",
+                                    "$x11",
                                     ["==", "want", "tag"],
-                                    [
-                                        "progn",
-                                        ["if", ["!=", "cell", "tag"], ["store-rel", "i64", ["i64->ptr", "hp"], 0, "tag"]],
-                                        ["ret", "sp"]
-                                    ]
+                                    ["if", ["!=", "cell", "tag"], ["store-rel", "i64", ["i64->ptr", "hp"], 0, "tag"]],
+                                    ["ret", "sp"]
                                 ],
                                 [
-                                    "let",
+                                    "$x9",
                                     [
+                                        "rh",
                                         [
-                                            "rh",
-                                            "i64",
-                                            [
-                                                "call",
-                                                "rt_acr_reactor_rehome",
-                                                "sp",
-                                                "fd",
-                                                "hp",
-                                                "cell",
-                                                "want",
-                                                ["if", ["==", "persist", 2], 1, 0]
-                                            ]
+                                            "call",
+                                            "rt_acr_reactor_rehome",
+                                            "sp",
+                                            "fd",
+                                            "hp",
+                                            "cell",
+                                            "want",
+                                            ["if", ["==", "persist", 2], 1, 0]
                                         ]
                                     ],
                                     ["if", ["==", "rh", 0], ["ret", "sp"]],
                                     [
-                                        "if",
+                                        "$x11",
                                         ["==", "rh", 3],
-                                        [
-                                            "progn",
-                                            ["call-void", "rt_spin_unlock", "sp"],
-                                            ["call-void", "rt_acr_uring_retire", "sp"],
-                                            ["continue"]
-                                        ]
+                                        ["call-void", "rt_spin_unlock", "sp"],
+                                        ["call-void", "rt_acr_uring_retire", "sp"],
+                                        ["continue"]
                                     ],
                                     ["set!", "moves", ["if", ["==", "rh", 2], 2, ["+", "moves", 1]]]
                                 ]
                             ]
                         ]
-                    ]
-                ],
-                ["call-void", "rt_spin_unlock", "sp"]
+                    ],
+                    ["call-void", "rt_spin_unlock", "sp"]
+                ]
             ]
-        ]
-    ], ["ret", 0]]]
+        ],
+        ["ret", 0]
+    ]]
 }
 
 /// Emit epoll event packing and the indexed deadline min-heap.
@@ -650,7 +561,7 @@ private func xaAcrReactorCoreHeapRoutines() -> Any? {
         [
             "routine",
             "rt_acr_reactor_pack_ev",
-            [["ev_ptr", "i64"], ["ev_mask", "i64"], ["data_val", "i64"]],
+            [["$x7", "ev_ptr", "ev_mask", "data_val"]],
             "->",
             nil,
             ["attrs", "noguard"],
@@ -670,36 +581,33 @@ private func xaAcrReactorCoreHeapRoutines() -> Any? {
             "routine",
             "rt_acr_reactor_fdwt_ptr",
             [["fd", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
+            "i64",
             ["if", ["or", ["<", "fd", 0], [">=", "fd", 1048576]], ["ret", 0]],
             [
-                "let",
-                [["tbl", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_fdst"]], 0]]],
+                "$x9",
+                ["tbl", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_fdst"]], 0]],
                 ["if", ["==", "tbl", 0], ["ret", 0]],
-                ["ret", ["+", ["+", "tbl", 8], ["shl", "fd", 6]]]
+                ["ret", ["$x40", "tbl", 8, ["shl", "fd", 6]]]
             ]
         ],
         [
             "routine",
             "rt_acr_reactor_heap_place",
-            [["hp", "i64"], ["i", "i64"], ["dl", "i64"], ["w", "i64"]],
+            [["$x7", "hp", "i", "dl", "w"]],
             "->",
             nil,
             ["attrs", "noguard"],
             [
-                "let",
-                [["e", "i64", ["+", "hp", ["shl", "i", 4]]]],
-                ["store", "i64", ["i64->ptr", "e"], 0, "dl"],
-                ["store", "i64", ["i64->ptr", "e"], 8, "w"],
+                "$x9",
+                ["e", ["+", "hp", ["shl", "i", 4]]],
+                ["$x3", ["i64->ptr", "e"], 0, "dl", 8, "w"],
                 ["store", "i64", ["i64->ptr", "w"], 88, ["+", "i", 1]]
             ]
         ],
         [
             "routine",
             "rt_acr_reactor_heap_up",
-            [["hp", "i64"], ["i0", "i64"], ["dl", "i64"], ["w", "i64"]],
+            [["$x7", "hp", "i0", "dl", "w"]],
             "->",
             nil,
             ["attrs", "noguard"],
@@ -710,11 +618,14 @@ private func xaAcrReactorCoreHeapRoutines() -> Any? {
                     "while",
                     [">", "i", 0],
                     [
-                        "let*",
+                        "$x8",
                         [
-                            ["p", "i64", ["shr", ["-", "i", 1], 1]],
-                            ["pe", "i64", ["+", "hp", ["shl", "p", 4]]],
-                            ["pdl", "i64", ["load", "i64", ["i64->ptr", "pe"], 0]]
+                            "p",
+                            ["shr", ["-", "i", 1], 1],
+                            "pe",
+                            ["+", "hp", ["shl", "p", 4]],
+                            "pdl",
+                            ["load", "i64", ["i64->ptr", "pe"], 0]
                         ],
                         ["if", ["<=", "pdl", "dl"], ["break"]],
                         [
@@ -734,7 +645,7 @@ private func xaAcrReactorCoreHeapRoutines() -> Any? {
         [
             "routine",
             "rt_acr_reactor_heap_down",
-            [["hp", "i64"], ["n", "i64"], ["i0", "i64"], ["dl", "i64"], ["w", "i64"]],
+            [["$x7", "hp", "n", "i0", "dl", "w"]],
             "->",
             nil,
             ["attrs", "noguard"],
@@ -745,19 +656,19 @@ private func xaAcrReactorCoreHeapRoutines() -> Any? {
                     "while",
                     ["==", 1, 1],
                     [
-                        "let",
-                        [["c", "i64", ["+", ["shl", "i", 1], 1]]],
+                        "$x9",
+                        ["c", ["+", ["shl", "i", 1], 1]],
                         ["if", [">=", "c", "n"], ["break"]],
                         [
-                            "let",
-                            [["cdl", "i64", ["load", "i64", ["i64->ptr", ["+", "hp", ["shl", "c", 4]]], 0]]],
+                            "$x9",
+                            ["cdl", ["$x6", ["+", "hp", ["shl", "c", 4]], 0]],
                             [
                                 "if",
                                 ["<", ["+", "c", 1], "n"],
                                 [
-                                    "let",
-                                    [["rdl", "i64", ["load", "i64", ["i64->ptr", ["+", "hp", ["shl", ["+", "c", 1], 4]]], 0]]],
-                                    ["if", ["<", "rdl", "cdl"], ["progn", ["set!", "c", ["+", "c", 1]], ["set!", "cdl", "rdl"]]]
+                                    "$x9",
+                                    ["rdl", ["$x6", ["+", "hp", ["shl", ["+", "c", 1], 4]], 0]],
+                                    ["$x11", ["<", "rdl", "cdl"], ["set!", "c", ["+", "c", 1]], ["set!", "cdl", "rdl"]]
                                 ]
                             ],
                             ["if", ["<=", "dl", "cdl"], ["break"]],
@@ -767,7 +678,7 @@ private func xaAcrReactorCoreHeapRoutines() -> Any? {
                                 "hp",
                                 "i",
                                 "cdl",
-                                ["load", "i64", ["i64->ptr", ["+", "hp", ["shl", "c", 4]]], 8]
+                                ["$x6", ["+", "hp", ["shl", "c", 4]], 8]
                             ],
                             ["set!", "i", "c"]
                         ]
@@ -779,32 +690,32 @@ private func xaAcrReactorCoreHeapRoutines() -> Any? {
         [
             "routine",
             "rt_acr_reactor_heap_push",
-            [["sb", "i64"], ["w", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
+            [["$x7", "sb", "w"]],
+            "i64",
             [
-                "let",
+                "$x9",
                 [
-                    ["n", "i64", ["load", "i64", ["i64->ptr", "sb"], 104]],
-                    ["cap", "i64", ["load", "i64", ["i64->ptr", "sb"], 112]],
-                    ["hp", "i64", ["load", "i64", ["i64->ptr", "sb"], 96]]
+                    "n",
+                    ["$x6", "sb", 104],
+                    "cap",
+                    ["load", "i64", ["i64->ptr", "sb"], 112],
+                    "hp",
+                    ["load", "i64", ["i64->ptr", "sb"], 96]
                 ],
                 [
                     "if",
                     [">=", "n", "cap"],
                     [
-                        "let",
-                        [["ncap", "i64", ["if", ["==", "cap", 0], 256, ["shl", "cap", 1]]]],
+                        "$x9",
+                        ["ncap", ["if", ["==", "cap", 0], 256, ["shl", "cap", 1]]],
                         ["if", [">", "ncap", 268435456], ["ret", -12]],
                         [
-                            "let",
-                            [["nb", "i64", ["sys", "mmap", 0, ["shl", "ncap", 4], 3, 34, -1, 0]]],
+                            "$x9",
+                            ["nb", ["sys", "mmap", 0, ["shl", "ncap", 4], 3, 34, -1, 0]],
                             ["if", ["or", ["<=", "nb", 0], ["u>", "nb", -4096]], ["ret", -12]],
                             ["if", [">", "n", 0], ["memcpy", ["i64->ptr", "nb"], ["i64->ptr", "hp"], ["shl", "n", 4]]],
                             ["if", ["!=", "hp", 0], ["sys-void", "munmap", "hp", ["shl", "cap", 4]]],
-                            ["store", "i64", ["i64->ptr", "sb"], 96, "nb"],
-                            ["store", "i64", ["i64->ptr", "sb"], 112, "ncap"],
+                            ["$x3", ["i64->ptr", "sb"], 96, "nb", 112, "ncap"],
                             ["set!", "hp", "nb"]
                         ]
                     ]
@@ -823,55 +734,46 @@ private func xaAcrReactorCoreLinkRoutines() -> Any? {
         [
             "routine",
             "rt_acr_reactor_heap_remove",
-            [["sb", "i64"], ["w", "i64"]],
+            [["$x7", "sb", "w"]],
             "->",
             nil,
             ["attrs", "noguard"],
             [
-                "let",
+                "$x9",
                 [
-                    ["hi", "i64", ["load", "i64", ["i64->ptr", "w"], 88]],
-                    ["cnt", "i64", ["load", "i64", ["i64->ptr", "sb"], 104]],
-                    ["hp", "i64", ["load", "i64", ["i64->ptr", "sb"], 96]]
+                    "hi",
+                    ["$x6", "w", 88],
+                    "cnt",
+                    ["$x6", "sb", 104],
+                    "hp",
+                    ["load", "i64", ["i64->ptr", "sb"], 96]
                 ],
                 ["store", "i64", ["i64->ptr", "w"], 88, 0],
                 ["if", ["or", ["<=", "hi", 0], [">", "hi", "cnt"]], ["ret"]],
+                ["if", ["!=", ["$x6", ["+", "hp", ["shl", ["-", "hi", 1], 4]], 8], "w"], ["ret"]],
                 [
-                    "if",
-                    ["!=", ["load", "i64", ["i64->ptr", ["+", "hp", ["shl", ["-", "hi", 1], 4]]], 8], "w"],
-                    ["ret"]
-                ],
-                [
-                    "let",
-                    [["i", "i64", ["-", "hi", 1]], ["n", "i64", ["-", "cnt", 1]]],
+                    "$x9",
+                    ["i", ["-", "hi", 1], "n", ["-", "cnt", 1]],
                     ["store", "i64", ["i64->ptr", "sb"], 104, "n"],
                     [
-                        "if",
-                        ["==", "n", 0],
+                        "$x13",
+                        "n",
                         [
-                            "let",
-                            [["hint", "i64", ["if", ["==", ["load", "i64", ["i64->ptr", "sb"], 64], 0], 32, 40]]],
+                            "$x9",
+                            ["hint", ["if", ["==", ["load", "i64", ["i64->ptr", "sb"], 64], 0], 32, 40]],
                             ["store-rel", "i64", ["i64->ptr", ["+", "sb", "hint"]], 0, 0]
                         ]
                     ],
                     ["if", ["==", "i", "n"], ["ret"]],
                     [
-                        "let*",
-                        [
-                            ["le", "i64", ["+", "hp", ["shl", "n", 4]]],
-                            ["ldl", "i64", ["load", "i64", ["i64->ptr", "le"], 0]],
-                            ["lw", "i64", ["load", "i64", ["i64->ptr", "le"], 8]]
-                        ],
+                        "$x8",
+                        ["le", ["+", "hp", ["shl", "n", 4]], "ldl", ["$x6", "le", 0], "lw", ["$x6", "le", 8]],
                         [
                             "if",
                             [
                                 "and",
                                 [">", "i", 0],
-                                [
-                                    "<",
-                                    "ldl",
-                                    ["load", "i64", ["i64->ptr", ["+", "hp", ["shl", ["shr", ["-", "i", 1], 1], 4]]], 0]
-                                ]
+                                ["<", "ldl", ["$x6", ["+", "hp", ["shl", ["shr", ["-", "i", 1], 1], 4]], 0]]
                             ],
                             ["call-void", "rt_acr_reactor_heap_up", "hp", "i", "ldl", "lw"],
                             ["call-void", "rt_acr_reactor_heap_down", "hp", "n", "i", "ldl", "lw"]
@@ -883,41 +785,38 @@ private func xaAcrReactorCoreLinkRoutines() -> Any? {
         [
             "routine",
             "rt_acr_reactor_link_locked",
-            [["whd", "i64"], ["w", "i64"]],
+            [["$x7", "whd", "w"]],
             "->",
             nil,
             ["attrs", "noguard"],
             [
-                "let",
-                [["old_hd", "i64", ["load", "i64", ["i64->ptr", "whd"], 0]]],
-                ["store", "i64", ["i64->ptr", "w"], 0, "old_hd"],
-                ["store", "i64", ["i64->ptr", "w"], 8, 0],
+                "$x9",
+                ["old_hd", ["$x6", "whd", 0]],
+                ["$x3", ["i64->ptr", "w"], 0, "old_hd", 8, 0],
                 ["if", ["!=", "old_hd", 0], ["store", "i64", ["i64->ptr", "old_hd"], 8, "w"]],
                 ["store", "i64", ["i64->ptr", "whd"], 0, "w"],
-                ["store", "i64", ["i64->ptr", "w"], 120, 0],
-                ["store", "i64", ["i64->ptr", "w"], 128, 0],
+                ["$x3", ["i64->ptr", "w"], 120, 0, 128, 0],
                 [
-                    "let*",
+                    "$x8",
                     [
-                        ["wfd", "i64", ["load", "i64", ["i64->ptr", "w"], 16]],
+                        "wfd",
+                        ["load", "i64", ["i64->ptr", "w"], 16],
+                        "fdst",
                         [
-                            "fdst",
-                            "i64",
-                            [
-                                "if",
-                                ["u<", "wfd", 1048576],
-                                ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_fdst"]], 0],
-                                0
-                            ]
+                            "if",
+                            ["u<", "wfd", 1048576],
+                            ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_fdst"]], 0],
+                            0
                         ],
-                        ["wp", "i64", ["if", ["!=", "fdst", 0], ["+", ["+", "fdst", 8], ["shl", "wfd", 6]], 0]]
+                        "wp",
+                        ["$x12", "fdst", ["$x40", "fdst", 8, ["shl", "wfd", 6]], 0]
                     ],
                     [
-                        "if",
-                        ["!=", "wp", 0],
+                        "$x12",
+                        "wp",
                         [
-                            "let",
-                            [["fh", "i64", ["load", "i64", ["i64->ptr", "wp"], 0]]],
+                            "$x9",
+                            ["fh", ["load", "i64", ["i64->ptr", "wp"], 0]],
                             ["store", "i64", ["i64->ptr", "w"], 120, "fh"],
                             ["if", ["!=", "fh", 0], ["store", "i64", ["i64->ptr", "fh"], 128, "w"]],
                             ["store", "i64", ["i64->ptr", "wp"], 0, "w"]
@@ -926,11 +825,11 @@ private func xaAcrReactorCoreLinkRoutines() -> Any? {
                 ]
             ],
             [
-                "let*",
-                [["sb", "i64", ["-", "whd", 24]], ["owner", "i64", ["load", "i64", ["i64->ptr", "sb"], 64]]],
+                "$x8",
+                ["sb", ["-", "whd", 24], "owner", ["load", "i64", ["i64->ptr", "sb"], 64]],
                 [
-                    "if",
-                    ["!=", "owner", 0],
+                    "$x12",
+                    "owner",
                     [
                         "let",
                         [["cw", "i64", ["load", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 122896]], 0]]],
@@ -947,49 +846,43 @@ private func xaAcrReactorCoreLinkRoutines() -> Any? {
         [
             "routine",
             "rt_acr_reactor_unlink_locked",
-            [["whd", "i64"], ["w", "i64"]],
+            [["$x7", "whd", "w"]],
             "->",
             nil,
             ["attrs", "noguard"],
+            ["$x12", ["$x6", "w", 88], ["call-void", "rt_acr_reactor_heap_remove", ["-", "whd", 24], "w"]],
             [
-                "if",
-                ["!=", ["load", "i64", ["i64->ptr", "w"], 88], 0],
-                ["call-void", "rt_acr_reactor_heap_remove", ["-", "whd", 24], "w"]
-            ],
-            [
-                "let*",
+                "$x8",
                 [
-                    ["nxt", "i64", ["load", "i64", ["i64->ptr", "w"], 0]],
-                    ["prv", "i64", ["load", "i64", ["i64->ptr", "w"], 8]],
-                    ["wfd", "i64", ["load", "i64", ["i64->ptr", "w"], 16]],
+                    "nxt",
+                    ["$x6", "w", 0],
+                    "prv",
+                    ["load", "i64", ["i64->ptr", "w"], 8],
+                    "wfd",
+                    ["load", "i64", ["i64->ptr", "w"], 16],
+                    "fdst",
                     [
-                        "fdst",
-                        "i64",
-                        [
-                            "if",
-                            ["u<", "wfd", 1048576],
-                            ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_fdst"]], 0],
-                            0
-                        ]
+                        "if",
+                        ["u<", "wfd", 1048576],
+                        ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_fdst"]], 0],
+                        0
                     ],
-                    ["wp", "i64", ["if", ["!=", "fdst", 0], ["+", ["+", "fdst", 8], ["shl", "wfd", 6]], 0]]
+                    "wp",
+                    ["$x12", "fdst", ["$x40", "fdst", 8, ["shl", "wfd", 6]], 0]
                 ],
                 [
-                    "if",
-                    ["!=", "prv", 0],
+                    "$x12",
+                    "prv",
                     ["store", "i64", ["i64->ptr", "prv"], 0, "nxt"],
                     ["store", "i64", ["i64->ptr", "whd"], 0, "nxt"]
                 ],
-                ["if", ["!=", "nxt", 0], ["store", "i64", ["i64->ptr", "nxt"], 8, "prv"]],
+                ["$x12", "nxt", ["store", "i64", ["i64->ptr", "nxt"], 8, "prv"]],
                 [
-                    "if",
-                    ["!=", "wp", 0],
+                    "$x12",
+                    "wp",
                     [
-                        "let",
-                        [
-                            ["fn", "i64", ["load", "i64", ["i64->ptr", "w"], 120]],
-                            ["fp", "i64", ["load", "i64", ["i64->ptr", "w"], 128]]
-                        ],
+                        "$x9",
+                        ["fn", ["load", "i64", ["i64->ptr", "w"], 120], "fp", ["$x6", "w", 128]],
                         [
                             "if",
                             ["!=", "fp", 0],
@@ -1003,42 +896,33 @@ private func xaAcrReactorCoreLinkRoutines() -> Any? {
                         ["if", ["!=", "fn", 0], ["store", "i64", ["i64->ptr", "fn"], 128, "fp"]]
                     ]
                 ],
-                ["store", "i64", ["i64->ptr", "w"], 0, 0],
-                ["store", "i64", ["i64->ptr", "w"], 8, 0],
-                ["store", "i64", ["i64->ptr", "w"], 120, 0],
-                ["store", "i64", ["i64->ptr", "w"], 128, 0],
+                ["$x3", ["i64->ptr", "w"], 0, 0, 8, 0, 120, 0, 128, 0],
                 [
-                    "let",
-                    [["sb", "i64", ["-", "whd", 24]]],
+                    "$x9",
+                    ["sb", ["-", "whd", 24]],
                     [
-                        "if",
-                        ["!=", ["load", "i64", ["i64->ptr", "sb"], 64], 0],
+                        "$x12",
+                        ["load", "i64", ["i64->ptr", "sb"], 64],
                         [
-                            "let",
+                            "$x9",
                             [
-                                ["ring", "i64", ["load", "i64", ["i64->ptr", "sb"], 48]],
-                                ["remaining", "i64", ["-", ["load", "i64", ["i64->ptr", "sb"], 32], 1]]
+                                "ring",
+                                ["load", "i64", ["i64->ptr", "sb"], 48],
+                                "remaining",
+                                ["-", ["load", "i64", ["i64->ptr", "sb"], 32], 1]
                             ],
                             [
-                                "if",
-                                ["!=", "ring", 0],
+                                "$x12",
+                                "ring",
                                 [
                                     "progn",
-                                    [
-                                        "if",
-                                        ["==", ["load", "i64", ["i64->ptr", "ring"], 280], "w"],
-                                        ["store", "i64", ["i64->ptr", "ring"], 280, "nxt"]
-                                    ],
-                                    [
-                                        "if",
-                                        ["==", ["load", "i64", ["i64->ptr", "w"], 112], 6],
-                                        ["store-rel", "i64", ["i64->ptr", "ring"], 4200, 1]
-                                    ]
+                                    ["if", ["==", ["$x6", "ring", 280], "w"], ["store", "i64", ["i64->ptr", "ring"], 280, "nxt"]],
+                                    ["if", ["==", ["$x6", "w", 112], 6], ["store-rel", "i64", ["i64->ptr", "ring"], 4200, 1]]
                                 ]
                             ],
                             [
-                                "if",
-                                ["==", "remaining", 0],
+                                "$x13",
+                                "remaining",
                                 [
                                     "progn",
                                     ["store-rel", "i64", ["i64->ptr", "sb"], 80, 0],
@@ -1054,21 +938,21 @@ private func xaAcrReactorCoreLinkRoutines() -> Any? {
         [
             "routine",
             "rt_acr_reactor_fd_iter",
-            [["whd", "i64"], ["fd", "i64"]],
+            [["$x7", "whd", "fd"]],
             "->",
             ["i64", "i64"],
             ["attrs", "noguard"],
             [
-                "let",
-                [["wp", "i64", ["call", "rt_acr_reactor_fdwt_ptr", "fd"]]],
-                ["if", ["==", "wp", 0], ["ret", ["load", "i64", ["i64->ptr", "whd"], 0], 0]],
+                "$x9",
+                ["wp", ["call", "rt_acr_reactor_fdwt_ptr", "fd"]],
+                ["$x13", "wp", ["ret", ["$x6", "whd", 0], 0]],
                 ["ret", ["load", "i64", ["i64->ptr", "wp"], 0], 120]
             ]
         ],
         [
             "routine",
             "rt_acr_reactor_rearm_or_del_locked",
-            [["whd", "i64"], ["epfd", "i64"], ["fd", "i64"]],
+            [["$x7", "whd", "epfd", "fd"]],
             "->",
             nil,
             ["attrs", "noguard"],
@@ -1078,43 +962,36 @@ private func xaAcrReactorCoreLinkRoutines() -> Any? {
                 [["c0", "i64"], ["noff", "i64"]],
                 ["call", "rt_acr_reactor_fd_iter", "whd", "fd"],
                 [
-                    "let",
-                    [["cur", "i64", "c0"], ["mask", "i64", 0], ["rep", "i64", 0]],
+                    "$x9",
+                    ["cur", "c0", "mask", 0, "rep", 0],
                     [
                         "while",
                         ["!=", "cur", 0],
                         [
-                            "if",
-                            [
-                                "and",
-                                ["==", ["load", "i64", ["i64->ptr", "cur"], 16], "fd"],
-                                ["==", ["load", "i64", ["i64->ptr", "cur"], 112], 0]
-                            ],
-                            [
-                                "progn",
-                                ["set!", "mask", ["or", "mask", ["load", "i64", ["i64->ptr", "cur"], 24]]],
-                                ["if", ["==", "rep", 0], ["set!", "rep", "cur"]]
-                            ]
+                            "$x11",
+                            ["and", ["==", ["load", "i64", ["i64->ptr", "cur"], 16], "fd"], ["==", ["$x6", "cur", 112], 0]],
+                            ["set!", "mask", ["or", "mask", ["load", "i64", ["i64->ptr", "cur"], 24]]],
+                            ["$x13", "rep", ["set!", "rep", "cur"]]
                         ],
-                        ["set!", "cur", ["load", "i64", ["i64->ptr", ["+", "cur", "noff"]], 0]]
+                        ["set!", "cur", ["$x6", ["+", "cur", "noff"], 0]]
                     ],
                     [
-                        "if",
-                        ["==", "rep", 0],
+                        "$x13",
+                        "rep",
                         ["call", "rt_acr_sys_epoll_ctl", "epfd", 2, "fd", 0],
                         [
-                            "let",
-                            [["ev_i", "i64", ["ptr->i64", ["alloca", 16]]]],
+                            "$x9",
+                            ["ev_i", ["ptr->i64", ["alloca", 16]]],
                             [
                                 "call-void",
                                 "rt_acr_reactor_pack_ev",
                                 "ev_i",
                                 ["or", "mask", 1073741824],
-                                ["or", ["shl", ["load", "i64", ["i64->ptr", "rep"], 136], 32], ["+", "fd", 1]]
+                                ["$x28", ["$x6", "rep", 136], 32, ["+", "fd", 1]]
                             ],
                             [
-                                "let",
-                                [["rc", "i64", ["call", "rt_acr_sys_epoll_ctl", "epfd", 3, "fd", "ev_i"]]],
+                                "$x9",
+                                ["rc", ["call", "rt_acr_sys_epoll_ctl", "epfd", 3, "fd", "ev_i"]],
                                 ["if", ["==", "rc", -2], ["call", "rt_acr_sys_epoll_ctl", "epfd", 1, "fd", "ev_i"]]
                             ]
                         ]
@@ -1132,13 +1009,11 @@ private func xaAcrReactorCoreFdstRoutines() -> Any? {
             "routine",
             "rt_acr_reactor_fdst_ptr",
             [["fd", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
+            "i64",
             ["if", ["or", ["<", "fd", 0], [">=", "fd", 1048576]], ["ret", 0]],
             [
-                "let",
-                [["tbl", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_fdst"]], 0]]],
+                "$x9",
+                ["tbl", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_fdst"]], 0]],
                 ["if", ["==", "tbl", 0], ["ret", 0]],
                 ["ret", ["+", "tbl", ["shl", "fd", 6]]]
             ]
@@ -1147,32 +1022,25 @@ private func xaAcrReactorCoreFdstRoutines() -> Any? {
             "routine",
             "rt_acr_reactor_fdep_ptr",
             [["fd", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
+            "i64",
             ["if", ["or", ["<", "fd", 0], [">=", "fd", 1048576]], ["ret", 0]],
             [
-                "let",
-                [["tbl", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_fdst"]], 0]]],
+                "$x9",
+                ["tbl", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_fdst"]], 0]],
                 ["if", ["==", "tbl", 0], ["ret", 0]],
-                ["ret", ["+", ["+", "tbl", 4], ["shl", "fd", 6]]]
+                ["ret", ["$x40", "tbl", 4, ["shl", "fd", 6]]]
             ]
         ],
         [
             "routine",
             "rt_acr_reactor_fd_et_locked",
             [["fd", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
+            "i64",
             [
-                "let",
-                [["sp", "i64", ["call", "rt_acr_reactor_fdst_ptr", "fd"]]],
+                "$x9",
+                ["sp", ["call", "rt_acr_reactor_fdst_ptr", "fd"]],
                 ["if", ["==", "sp", 0], ["ret", 0]],
-                [
-                    "ret",
-                    ["if", ["!=", ["and", ["zext", "i64", ["load", "i32", ["i64->ptr", "sp"], 0]], 128], 0], 1, 0]
-                ]
+                ["ret", ["$x12", ["and", ["zext", "i64", ["load", "i32", ["i64->ptr", "sp"], 0]], 128], 1, 0]]
             ]
         ],
         [
@@ -1183,16 +1051,18 @@ private func xaAcrReactorCoreFdstRoutines() -> Any? {
             nil,
             ["attrs", "noguard"],
             [
-                "let",
-                [["cur", "i64", "wake_head"]],
+                "$x9",
+                ["cur", "wake_head"],
                 [
                     "while",
                     ["!=", "cur", 0],
                     [
-                        "let",
+                        "$x9",
                         [
-                            ["nxt", "i64", ["load", "i64", ["i64->ptr", "cur"], 0]],
-                            ["act", "i64", ["load", "i64", ["i64->ptr", "cur"], 40]]
+                            "nxt",
+                            ["load", "i64", ["i64->ptr", "cur"], 0],
+                            "act",
+                            ["load", "i64", ["i64->ptr", "cur"], 40]
                         ],
                         ["xadd", "i64", ["i64->ptr", "act"], 208, 1],
                         ["store-rel", "i64", ["i64->ptr", "cur"], 56, 1],
@@ -1206,30 +1076,22 @@ private func xaAcrReactorCoreFdstRoutines() -> Any? {
         [
             "routine",
             "rt_acr_reactor_timeout_ns",
-            [["dl", "i64"], ["now", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
+            [["$x7", "dl", "now"]],
+            "i64",
             ["if", ["==", "dl", 0], ["ret", -1]],
             ["if", ["or", ["<", "now", 0], ["<=", "dl", "now"]], ["ret", 0]],
-            [
-                "let",
-                [["d", "i64", ["-", "dl", "now"]]],
-                ["ret", ["if", [">=", "d", 1000000000], 1000000000, "d"]]
-            ]
+            ["$x9", ["d", ["-", "dl", "now"]], ["ret", ["if", [">=", "d", 1000000000], 1000000000, "d"]]]
         ],
         [
             "routine",
             "rt_acr_reactor_epoll_wait",
-            [["epfd", "i64"], ["buf", "i64"], ["ns", "i64"], ["ts", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
+            [["$x7", "epfd", "buf", "ns", "ts"]],
+            "i64",
             [
                 "impl",
                 [
                     "android",
-                    ["if", ["<=", "ns", 0], ["tailcall", "rt_acr_sys_epoll_pwait", "epfd", "buf", 64, "ns", 0, 8]],
+                    ["$x16", ["<=", "ns", 0], "rt_acr_sys_epoll_pwait", "epfd", "buf", 64, "ns", 0, 8],
                     [
                         "tailcall",
                         "rt_acr_sys_epoll_pwait",
@@ -1243,35 +1105,31 @@ private func xaAcrReactorCoreFdstRoutines() -> Any? {
                 ],
                 [
                     "portable",
-                    ["if", ["<=", "ns", 0], ["tailcall", "rt_acr_sys_epoll_pwait", "epfd", "buf", 64, "ns", 0, 8]],
+                    ["$x16", ["<=", "ns", 0], "rt_acr_sys_epoll_pwait", "epfd", "buf", 64, "ns", 0, 8],
                     [
-                        "if",
+                        "$x16",
                         [">=", "ns", 10000000],
-                        [
-                            "tailcall",
-                            "rt_acr_sys_epoll_pwait",
-                            "epfd",
-                            "buf",
-                            64,
-                            ["sdiv", ["+", "ns", 999999], 1000000],
-                            0,
-                            8
-                        ]
+                        "rt_acr_sys_epoll_pwait",
+                        "epfd",
+                        "buf",
+                        64,
+                        ["sdiv", ["+", "ns", 999999], 1000000],
+                        0,
+                        8
                     ],
                     [
-                        "let",
-                        [["disabled", "i64", ["sym-addr", "acr_reactor_no_pwait2"]]],
+                        "$x9",
+                        ["disabled", ["sym-addr", "acr_reactor_no_pwait2"]],
                         [
-                            "if",
-                            ["==", ["load-acq", "i64", ["i64->ptr", "disabled"], 0], 0],
+                            "$x13",
+                            ["load-acq", "i64", ["i64->ptr", "disabled"], 0],
                             [
-                                "let",
-                                [["sec", "i64", ["if", [">=", "ns", 1000000000], 1, 0]]],
-                                ["store", "i64", ["i64->ptr", "ts"], 0, "sec"],
-                                ["store", "i64", ["i64->ptr", "ts"], 8, ["-", "ns", ["*", "sec", 1000000000]]],
+                                "$x9",
+                                ["sec", ["if", [">=", "ns", 1000000000], 1, 0]],
+                                ["$x3", ["i64->ptr", "ts"], 0, "sec", 8, ["-", "ns", ["*", "sec", 1000000000]]],
                                 [
-                                    "let",
-                                    [["rc", "i64", ["call", "rt_acr_sys_epoll_pwait2", "epfd", "buf", 64, "ts", 0, 8]]],
+                                    "$x9",
+                                    ["rc", ["call", "rt_acr_sys_epoll_pwait2", "epfd", "buf", 64, "ts", 0, 8]],
                                     ["if", ["and", ["!=", "rc", -38], ["!=", "rc", -1], ["!=", "rc", -13]], ["ret", "rc"]],
                                     ["store-rel", "i64", ["i64->ptr", "disabled"], 0, 1]
                                 ]
@@ -1300,24 +1158,19 @@ private func xaAcrReactorCoreRepollRoutines() -> Any? {
         [
             "routine",
             "rt_acr_reactor_epoll_repoll",
-            [["w", "i64"], ["epfd", "i64"], ["ev_buf", "i64"], ["self_act", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
+            [["$x7", "w", "epfd", "ev_buf", "self_act"]],
+            "i64",
             [
-                "let*",
-                [
-                    ["stc", "i64", ["load", "i64", ["i64->ptr", "w"], 48]],
-                    ["bud", "i64", ["load", "i64", ["i64->ptr", ["+", "stc", 128088]], 0]]
-                ],
+                "$x8",
+                ["stc", ["load", "i64", ["i64->ptr", "w"], 48], "bud", ["$x6", ["+", "stc", 128088], 0]],
                 [
                     "if",
                     ["<=", "bud", 0],
                     [
-                        "let",
-                        [["pc", "i64", ["+", ["load", "i64", ["i64->ptr", ["+", "stc", 128096]], 0], 1]]],
+                        "$x9",
+                        ["pc", ["+", ["$x6", ["+", "stc", 128096], 0], 1]],
                         ["store", "i64", ["i64->ptr", ["+", "stc", 128096]], 0, "pc"],
-                        ["if", ["!=", ["and", "pc", 15], 0], ["ret", 0]],
+                        ["$x12", ["and", "pc", 15], ["ret", 0]],
                         ["set!", "bud", 1]
                     ]
                 ],
@@ -1360,26 +1213,23 @@ private func xaAcrReactorCoreRepollRoutines() -> Any? {
                                 ["spin-hint"],
                                 ["spin-hint"],
                                 ["spin-hint"],
-                                ["set!", "s", ["+", "s", 4]]
+                                ["$x23", "s", 4]
                             ]
                         ],
                         [
-                            "let",
-                            [["n", "i64", ["call", "rt_acr_sys_epoll_pwait", "epfd", "ev_buf", 64, 0, 0, 8]]],
+                            "$x9",
+                            ["n", ["call", "rt_acr_sys_epoll_pwait", "epfd", "ev_buf", 64, 0, 0, 8]],
                             [
-                                "if",
+                                "$x11",
                                 [">", "n", 0],
                                 [
-                                    "progn",
-                                    [
-                                        "store",
-                                        "i64",
-                                        ["i64->ptr", ["+", "stc", 128088]],
-                                        0,
-                                        ["if", ["<", "bud", 3], ["+", "bud", 1], 3]
-                                    ],
-                                    ["ret", "n"]
-                                ]
+                                    "store",
+                                    "i64",
+                                    ["i64->ptr", ["+", "stc", 128088]],
+                                    0,
+                                    ["if", ["<", "bud", 3], ["+", "bud", 1], 3]
+                                ],
+                                ["ret", "n"]
                             ],
                             ["if", ["<", "n", 0], ["ret", "n"]]
                         ],
@@ -1393,10 +1243,8 @@ private func xaAcrReactorCoreRepollRoutines() -> Any? {
         [
             "routine",
             "rt_acr_reactor_arm_rel_idle",
-            [["w", "i64"], ["sh", "i64"], ["stc", "i64"], ["is_own", "i64"], ["take_first", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
+            [["$x7", "w", "sh", "stc", "is_own", "take_first"]],
+            "i64",
             [
                 "let",
                 [["now2", "i64", ["call", "rt_acr_now_ns"]]],
@@ -1422,12 +1270,8 @@ private func xaAcrReactorCoreRepollRoutines() -> Any? {
                         0
                     ],
                     ["call-void", "rt_spin_unlock", "sh"],
-                    ["if", ["!=", "is_own", 0], ["store", "i64", ["i64->ptr", ["+", "stc", 127512]], 0, 0]],
-                    [
-                        "if",
-                        ["!=", "wake", 0],
-                        ["ret", ["call", "rt_acr_wake_batch_on_worker", "w", "wake", "take_first"]]
-                    ],
+                    ["$x12", "is_own", ["store", "i64", ["i64->ptr", ["+", "stc", 127512]], 0, 0]],
+                    ["$x12", "wake", ["ret", ["call", "rt_acr_wake_batch_on_worker", "w", "wake", "take_first"]]],
                     ["ret", 0]
                 ]
             ]
@@ -1437,14 +1281,7 @@ private func xaAcrReactorCoreRepollRoutines() -> Any? {
 
 /// Emit shard polling and the stalled-peer probe.
 private func xaAcrReactorCorePollRoutines() -> Any? {
-    return [["routine", "rt_acr_reactor_poll_shard_ex", [
-        ["w", "i64"],
-        ["sid", "i64"],
-        ["blocking", "i64"],
-        ["timer_dl", "i64"],
-        ["take_first", "i64"],
-        ["out_act", "i64"]
-    ], "->", nil, ["attrs", "noguard"], ["let", [["shs", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_wshards"]], 0]]], ["if", ["==", "shs", 0], ["ret"]], ["let", [["nsh", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_nwshards"]], 0]]], ["if", ["or", ["<", "sid", 0], [">=", "sid", "nsh"]], ["ret"]], ["let", [["sh", "i64", ["+", "shs", ["shl", "sid", 7]]]], [
+    return [["routine", "rt_acr_reactor_poll_shard_ex", [["$x7", "w", "sid", "blocking", "timer_dl", "take_first", "out_act"]], "->", nil, ["attrs", "noguard"], ["let", [["shs", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_wshards"]], 0]]], ["if", ["==", "shs", 0], ["ret"]], ["let", [["nsh", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_nwshards"]], 0]]], ["if", ["or", ["<", "sid", 0], [">=", "sid", "nsh"]], ["ret"]], ["$x9", ["sh", ["+", "shs", ["shl", "sid", 7]]], [
         "if",
         [
             "and",
@@ -1453,8 +1290,8 @@ private func xaAcrReactorCorePollRoutines() -> Any? {
         ],
         ["ret"]
     ], [
-        "let",
-        [["held", "i64", 0]],
+        "$x9",
+        ["held", 0],
         [
             "while",
             ["==", "held", 0],
@@ -1462,63 +1299,66 @@ private func xaAcrReactorCorePollRoutines() -> Any? {
                 "let-mv",
                 [["_old", "i64"], ["ok", "b1"]],
                 ["cas", "i64", ["i64->ptr", "sh"], 88, 0, 1],
-                ["if", "ok", ["set!", "held", 1], ["if", ["==", "blocking", 0], ["ret"], ["spin-hint"]]]
+                ["if", "ok", ["set!", "held", 1], ["$x13", "blocking", ["ret"], ["spin-hint"]]]
             ]
         ]
     ], [
-        "let*",
+        "$x8",
         [
-            ["first_act", "i64", 0],
-            ["ndl", "i64", ["load-acq", "i64", ["i64->ptr", "sh"], 40]],
-            ["is_own", "i64", ["if", ["==", "sid", ["load", "i64", ["i64->ptr", "w"], 72]], 1, 0]],
-            ["stc", "i64", ["load", "i64", ["i64->ptr", "w"], 48]],
+            "first_act",
+            0,
+            "ndl",
+            ["load-acq", "i64", ["i64->ptr", "sh"], 40],
+            "is_own",
+            ["if", ["==", "sid", ["load", "i64", ["i64->ptr", "w"], 72]], 1, 0],
+            "stc",
+            ["load", "i64", ["i64->ptr", "w"], 48],
+            "def_rel",
+            ["$x12", ["and", ["load-acq", "i64", ["i64->ptr", "sh"], 80], 2], 1, 0],
+            "need_clk",
             [
-                "def_rel",
-                "i64",
-                ["if", ["!=", ["and", ["load-acq", "i64", ["i64->ptr", "sh"], 80], 2], 0], 1, 0]
-            ],
-            [
-                "need_clk",
-                "i64",
+                "if",
                 [
-                    "if",
-                    [
-                        "or",
-                        ["!=", "ndl", 0],
-                        ["and", ["!=", "blocking", 0], ["or", [">", "timer_dl", 0], ["!=", "def_rel", 0]]],
-                        ["and", ["!=", "def_rel", 0], ["==", "is_own", 0]]
-                    ],
-                    1,
-                    0
-                ]
+                    "or",
+                    ["!=", "ndl", 0],
+                    ["and", ["!=", "blocking", 0], ["or", [">", "timer_dl", 0], ["!=", "def_rel", 0]]],
+                    ["and", ["!=", "def_rel", 0], ["==", "is_own", 0]]
+                ],
+                1,
+                0
             ],
-            ["now", "i64", 0],
-            ["arm_now", "i64", 0],
-            ["ns", "i64", 0],
-            ["do_wait", "i64", 1]
+            "now",
+            0,
+            "arm_now",
+            0,
+            "ns",
+            0,
+            "do_wait",
+            1
         ],
         [
             "if",
             ["and", ["==", "need_clk", 0], ["!=", "def_rel", 0], ["!=", "is_own", 0]],
             [
-                "let",
-                [["pc_d", "i64", ["+", ["load", "i64", ["i64->ptr", ["+", "stc", 128104]], 0], 1]]],
+                "$x9",
+                ["pc_d", ["+", ["$x6", ["+", "stc", 128104], 0], 1]],
                 ["store", "i64", ["i64->ptr", ["+", "stc", 128104]], 0, "pc_d"],
                 [
-                    "if",
+                    "$x15",
                     [
                         "or",
                         ["==", ["and", "pc_d", 3], 0],
                         ["<=", ["load", "i64", ["i64->ptr", ["+", "stc", 127512]], 0], 1]
                     ],
-                    ["set!", "need_clk", 1]
+                    "need_clk",
+                    1
                 ]
             ]
         ],
-        ["if", ["!=", "need_clk", 0], ["set!", "now", ["call", "rt_acr_now_ns"]]],
+        ["$x12", "need_clk", ["set!", "now", ["call", "rt_acr_now_ns"]]],
         [
-            "if",
-            ["!=", "is_own", 0],
+            "$x12",
+            "is_own",
             [
                 "progn",
                 [
@@ -1527,26 +1367,26 @@ private func xaAcrReactorCorePollRoutines() -> Any? {
                     ["store", "i64", ["i64->ptr", ["+", "stc", 126464]], 0, "now"]
                 ],
                 [
-                    "if",
-                    ["==", "def_rel", 0],
+                    "$x13",
+                    "def_rel",
                     ["store", "i64", ["i64->ptr", ["+", "stc", 127512]], 0, 0],
                     [
-                        "if",
-                        ["!=", "need_clk", 0],
+                        "$x12",
+                        "need_clk",
                         [
-                            "let",
-                            [["t0", "i64", ["load", "i64", ["i64->ptr", ["+", "stc", 127512]], 0]]],
+                            "$x9",
+                            ["t0", ["load", "i64", ["i64->ptr", ["+", "stc", 127512]], 0]],
                             [
                                 "if",
                                 ["<=", "t0", 1],
                                 ["if", [">", "now", 0], ["store", "i64", ["i64->ptr", ["+", "stc", 127512]], 0, "now"]],
-                                ["if", ["or", ["<", "now", "t0"], [">=", ["-", "now", "t0"], 12000000]], ["set!", "arm_now", 1]]
+                                ["$x15", ["or", ["<", "now", "t0"], [">=", ["-", "now", "t0"], 12000000]], "arm_now", 1]
                             ]
                         ]
                     ]
                 ]
             ],
-            ["if", ["and", ["!=", "def_rel", 0], ["==", "blocking", 0]], ["set!", "arm_now", 1]]
+            ["$x15", ["and", ["!=", "def_rel", 0], ["==", "blocking", 0]], "arm_now", 1]
         ],
         [
             "while",
@@ -1568,28 +1408,24 @@ private func xaAcrReactorCorePollRoutines() -> Any? {
                     0
                 ],
                 ["call-void", "rt_spin_unlock", "sh"],
-                ["set!", "ndl", "next"],
-                ["set!", "def_rel", 0],
-                ["if", ["!=", "is_own", 0], ["store", "i64", ["i64->ptr", ["+", "stc", 127512]], 0, 0]],
+                ["$x10", "ndl", "next", "def_rel", 0],
+                ["$x12", "is_own", ["store", "i64", ["i64->ptr", ["+", "stc", 127512]], 0, 0]],
                 [
-                    "if",
-                    ["!=", "wake", 0],
+                    "$x12",
+                    "wake",
                     [
-                        "let",
+                        "$x9",
                         [
+                            "first",
                             [
-                                "first",
-                                "i64",
-                                [
-                                    "call",
-                                    "rt_acr_wake_batch_on_worker",
-                                    "w",
-                                    "wake",
-                                    ["if", ["==", "first_act", 0], "take_first", 0]
-                                ]
+                                "call",
+                                "rt_acr_wake_batch_on_worker",
+                                "w",
+                                "wake",
+                                ["if", ["==", "first_act", 0], "take_first", 0]
                             ]
                         ],
-                        ["if", ["!=", "first", 0], ["set!", "first_act", "first"]]
+                        ["$x15", ["!=", "first", 0], "first_act", "first"]
                     ]
                 ]
             ]
@@ -1598,32 +1434,23 @@ private func xaAcrReactorCorePollRoutines() -> Any? {
             "if",
             ["and", ["==", "first_act", 0], ["!=", "do_wait", 0], ["!=", "blocking", 0]],
             [
-                "let*",
+                "$x8",
                 [
+                    "cap_rel",
+                    ["if", ["and", ["!=", "def_rel", 0], [">", "now", 0]], ["+", "now", 2000000], 0],
+                    "eff_ndl",
                     [
+                        "if",
+                        ["and", ["!=", "cap_rel", 0], ["or", ["==", "ndl", 0], ["<", "cap_rel", "ndl"]]],
                         "cap_rel",
-                        "i64",
-                        ["if", ["and", ["!=", "def_rel", 0], [">", "now", 0]], ["+", "now", 2000000], 0]
+                        "ndl"
                     ],
+                    "early",
                     [
-                        "eff_ndl",
-                        "i64",
-                        [
-                            "if",
-                            ["and", ["!=", "cap_rel", 0], ["or", ["==", "ndl", 0], ["<", "cap_rel", "ndl"]]],
-                            "cap_rel",
-                            "ndl"
-                        ]
-                    ],
-                    [
-                        "early",
-                        "i64",
-                        [
-                            "if",
-                            ["and", [">", "timer_dl", 0], ["or", ["==", "eff_ndl", 0], ["<", "timer_dl", "eff_ndl"]]],
-                            "timer_dl",
-                            "eff_ndl"
-                        ]
+                        "if",
+                        ["and", [">", "timer_dl", 0], ["or", ["==", "eff_ndl", 0], ["<", "timer_dl", "eff_ndl"]]],
+                        "timer_dl",
+                        "eff_ndl"
                     ]
                 ],
                 ["set!", "ns", ["call", "rt_acr_reactor_timeout_ns", "early", "now"]],
@@ -1635,39 +1462,38 @@ private func xaAcrReactorCorePollRoutines() -> Any? {
                     ["if", ["<", "ns", 0], 0, ["+", "now", ["*", ["sdiv", ["+", "ns", 999999], 1000000], 1000000]]]
                 ],
                 [
-                    "let",
-                    [["ndl2", "i64", ["load-acq", "i64", ["i64->ptr", "sh"], 40]]],
+                    "$x9",
+                    ["ndl2", ["load-acq", "i64", ["i64->ptr", "sh"], 40]],
                     [
-                        "if",
+                        "$x11",
                         ["and", ["!=", "ndl2", 0], ["or", ["==", "early", 0], ["<", "ndl2", "early"]]],
+                        ["if", ["==", "now", 0], ["set!", "now", ["call", "rt_acr_now_ns"]]],
+                        ["set!", "ns", ["call", "rt_acr_reactor_timeout_ns", "ndl2", "now"]],
                         [
-                            "progn",
-                            ["if", ["==", "now", 0], ["set!", "now", ["call", "rt_acr_now_ns"]]],
-                            ["set!", "ns", ["call", "rt_acr_reactor_timeout_ns", "ndl2", "now"]],
-                            [
-                                "xchg",
-                                "i64",
-                                ["i64->ptr", "sh"],
-                                72,
-                                ["+", "now", ["*", ["sdiv", ["+", "ns", 999999], 1000000], 1000000]]
-                            ]
+                            "xchg",
+                            "i64",
+                            ["i64->ptr", "sh"],
+                            72,
+                            ["+", "now", ["*", ["sdiv", ["+", "ns", 999999], 1000000], 1000000]]
                         ]
                     ]
                 ],
-                ["if", ["!=", ["load-acq", "i64", ["i64->ptr", "w"], 176], 2], ["set!", "do_wait", 0]]
+                ["$x15", ["!=", ["load-acq", "i64", ["i64->ptr", "w"], 176], 2], "do_wait", 0]
             ]
         ],
         [
-            "let",
-            [["ring", "i64", ["load", "i64", ["i64->ptr", "sh"], 48]]],
+            "$x9",
+            ["ring", ["load", "i64", ["i64->ptr", "sh"], 48]],
             [
                 "if",
                 ["and", ["!=", "ring", 0], ["==", "first_act", 0], ["!=", "do_wait", 0]],
                 [
-                    "let*",
+                    "$x8",
                     [
-                        ["own", "i64", ["if", ["==", "sid", ["load", "i64", ["i64->ptr", "w"], 72]], 1, 0]],
-                        ["wake", "i64", ["call", "rt_acr_uring_inline_poll", "sh", "ring", "ns", "own"]]
+                        "own",
+                        ["if", ["==", "sid", ["load", "i64", ["i64->ptr", "w"], 72]], 1, 0],
+                        "wake",
+                        ["call", "rt_acr_uring_inline_poll", "sh", "ring", "ns", "own"]
                     ],
                     [
                         "if",
@@ -1681,44 +1507,37 @@ private func xaAcrReactorCorePollRoutines() -> Any? {
                             ["or", ["==", "ndl", 0], [">", ["-", "ndl", "now"], 1000000]],
                             ["!=", ["load-acq", "i64", ["i64->ptr", "ring"], 232], 0],
                             ["==", ["load-acq", "i64", ["i64->ptr", "ring"], 216], 0],
-                            ["==", ["load", "i64", ["i64->ptr", "ring"], 176], 1],
+                            ["==", ["$x6", "ring", 176], 1],
                             ["==", ["load-acq", "i64", ["i64->ptr", "ring"], 392], 0]
                         ],
                         [
-                            "let",
-                            [["sa", "i64", ["load", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 122888]], 0]]],
+                            "$x9",
+                            ["sa", ["load", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 122888]], 0]],
                             [
-                                "if",
+                                "$x15",
                                 ["and", ["!=", "sa", 0], ["!=", ["call", "rt_acr_uring_repoll", "w", "ring", "sa"], 0]],
-                                ["set!", "wake", ["call", "rt_acr_uring_inline_poll", "sh", "ring", 0, "own"]]
+                                "wake",
+                                ["call", "rt_acr_uring_inline_poll", "sh", "ring", 0, "own"]
                             ]
                         ]
                     ],
                     [
-                        "if",
-                        ["!=", "wake", 0],
+                        "$x12",
+                        "wake",
                         [
                             "progn",
                             [
                                 "if",
-                                [
-                                    "and",
-                                    ["!=", "blocking", 0],
-                                    ["!=", "own", 0],
-                                    ["==", ["load", "i64", ["i64->ptr", ["+", "stc", 128088]], 0], 0]
-                                ],
+                                ["and", ["!=", "blocking", 0], ["!=", "own", 0], ["==", ["$x6", ["+", "stc", 128088], 0], 0]],
                                 ["store", "i64", ["i64->ptr", ["+", "stc", 128088]], 0, 2]
                             ],
                             ["set!", "first_act", ["call", "rt_acr_wake_batch_on_worker", "w", "wake", "take_first"]]
                         ],
                         [
-                            "if",
+                            "$x15",
                             ["and", ["!=", "blocking", 0], ["!=", "def_rel", 0]],
-                            [
-                                "set!",
-                                "first_act",
-                                ["call", "rt_acr_reactor_arm_rel_idle", "w", "sh", "stc", "is_own", "take_first"]
-                            ]
+                            "first_act",
+                            ["call", "rt_acr_reactor_arm_rel_idle", "w", "sh", "stc", "is_own", "take_first"]
                         ]
                     ],
                     ["set!", "do_wait", 0]
@@ -1729,20 +1548,20 @@ private func xaAcrReactorCorePollRoutines() -> Any? {
             "if",
             ["and", ["==", "first_act", 0], ["!=", "do_wait", 0]],
             [
-                "let*",
+                "$x8",
                 [
-                    ["epfd_w", "i64", ["load", "i64", ["i64->ptr", "sh"], 8]],
-                    ["ev_buf", "i64", ["ptr->i64", ["alloca", 1024]]],
-                    ["ts", "i64", ["ptr->i64", ["alloca", 16]]],
+                    "epfd_w",
+                    ["$x6", "sh", 8],
+                    "ev_buf",
+                    ["ptr->i64", ["alloca", 1024]],
+                    "ts",
+                    ["ptr->i64", ["alloca", 16]],
+                    "n",
                     [
-                        "n",
-                        "i64",
-                        [
-                            "if",
-                            ["==", "blocking", 0],
-                            ["call", "rt_acr_sys_epoll_pwait", "epfd_w", "ev_buf", 64, 0, 0, 8],
-                            ["call", "rt_acr_reactor_epoll_wait", "epfd_w", "ev_buf", "ns", "ts"]
-                        ]
+                        "$x13",
+                        "blocking",
+                        ["call", "rt_acr_sys_epoll_pwait", "epfd_w", "ev_buf", 64, 0, 0, 8],
+                        ["call", "rt_acr_reactor_epoll_wait", "epfd_w", "ev_buf", "ns", "ts"]
                     ]
                 ],
                 [
@@ -1756,12 +1575,13 @@ private func xaAcrReactorCorePollRoutines() -> Any? {
                         ["or", ["==", "ndl", 0], [">", ["-", "ndl", "now"], 1000000]]
                     ],
                     [
-                        "let",
-                        [["sa", "i64", ["load", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 122888]], 0]]],
+                        "$x9",
+                        ["sa", ["load", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 122888]], 0]],
                         [
-                            "if",
+                            "$x15",
                             ["!=", "sa", 0],
-                            ["set!", "n", ["call", "rt_acr_reactor_epoll_repoll", "w", "epfd_w", "ev_buf", "sa"]]
+                            "n",
+                            ["call", "rt_acr_reactor_epoll_repoll", "w", "epfd_w", "ev_buf", "sa"]
                         ]
                     ]
                 ],
@@ -1791,42 +1611,33 @@ private func xaAcrReactorCorePollRoutines() -> Any? {
                                 ["call-void", "rt_acr_reactor_evfd_drain", "sh"]
                             ],
                             [
-                                "if",
-                                ["!=", "wake", 0],
+                                "$x12",
+                                "wake",
                                 ["set!", "first_act", ["call", "rt_acr_wake_batch_on_worker", "w", "wake", "take_first"]]
                             ]
                         ]
                     ],
                     [
-                        "if",
+                        "$x15",
                         ["and", ["==", "n", 0], ["!=", "blocking", 0], ["!=", "def_rel", 0]],
-                        [
-                            "set!",
-                            "first_act",
-                            ["call", "rt_acr_reactor_arm_rel_idle", "w", "sh", "stc", "is_own", "take_first"]
-                        ]
+                        "first_act",
+                        ["call", "rt_acr_reactor_arm_rel_idle", "w", "sh", "stc", "is_own", "take_first"]
                     ]
                 ]
             ]
         ],
-        ["if", ["!=", "blocking", 0], ["store-rel", "i64", ["i64->ptr", "sh"], 72, 0]],
+        ["$x12", "blocking", ["store-rel", "i64", ["i64->ptr", "sh"], 72, 0]],
         ["store-rel", "i64", ["i64->ptr", "sh"], 88, 0],
         [
-            "if",
-            ["!=", ["load-acq", "i64", ["i64->ptr", "sh"], 56], 0],
+            "$x12",
+            ["load-acq", "i64", ["i64->ptr", "sh"], 56],
             ["call-void", "rt_acr_upb_accept_release", "sh"]
         ],
-        ["if", ["!=", "out_act", 0], ["store", "i64", ["i64->ptr", "out_act"], 0, "first_act"]]
+        ["$x12", "out_act", ["store", "i64", ["i64->ptr", "out_act"], 0, "first_act"]]
     ]]]]], [
         "routine",
         "rt_acr_reactor_poll_shard",
-        [
-            ["w", "i64"],
-            ["blocking", "i64"],
-            ["timer_dl", "i64"],
-            ["take_first", "i64"],
-            ["out_act", "i64"]
-        ],
+        [["$x7", "w", "blocking", "timer_dl", "take_first", "out_act"]],
         "->",
         nil,
         ["attrs", "noguard"],
@@ -1849,52 +1660,34 @@ private func xaAcrReactorCoreStalledRoutines() -> Any? {
         [
             "routine",
             "rt_acr_reactor_peer_stalled",
-            [["w", "i64"], ["sid", "i64"], ["own", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
+            [["$x7", "w", "sid", "own"]],
+            "i64",
             [
-                "let*",
+                "$x8",
                 [
+                    "snap",
+                    ["$x40", ["load", "i64", ["i64->ptr", "w"], 48], 118784, ["shl", ["and", "sid", 255], 4]],
+                    "tk",
                     [
-                        "snap",
-                        "i64",
-                        ["+", ["+", ["load", "i64", ["i64->ptr", "w"], 48], 118784], ["shl", ["and", "sid", 255], 4]]
-                    ],
-                    [
-                        "tk",
-                        "i64",
-                        [
-                            "+",
-                            ["shl", ["load-acq", "i64", ["i64->ptr", "own"], 144], 7],
-                            ["load-acq", "i64", ["i64->ptr", "own"], 120]
-                        ]
+                        "+",
+                        ["shl", ["load-acq", "i64", ["i64->ptr", "own"], 144], 7],
+                        ["load-acq", "i64", ["i64->ptr", "own"], 120]
                     ]
                 ],
                 [
-                    "if",
+                    "$x11",
                     ["!=", "tk", ["load", "i64", ["i64->ptr", "snap"], 0]],
-                    [
-                        "progn",
-                        ["store", "i64", ["i64->ptr", "snap"], 0, "tk"],
-                        ["store", "i64", ["i64->ptr", "snap"], 8, 0],
-                        ["ret", 0]
-                    ]
+                    ["$x3", ["i64->ptr", "snap"], 0, "tk", 8, 0],
+                    ["ret", 0]
                 ],
                 [
-                    "let",
+                    "$x9",
+                    ["now", ["call", "rt_acr_now_ns"], "t0", ["load", "i64", ["i64->ptr", "snap"], 8]],
                     [
-                        ["now", "i64", ["call", "rt_acr_now_ns"]],
-                        ["t0", "i64", ["load", "i64", ["i64->ptr", "snap"], 8]]
-                    ],
-                    [
-                        "if",
+                        "$x11",
                         ["==", "t0", 0],
-                        [
-                            "progn",
-                            ["store", "i64", ["i64->ptr", "snap"], 8, ["if", ["<=", "now", 0], 1, "now"]],
-                            ["ret", 0]
-                        ]
+                        ["store", "i64", ["i64->ptr", "snap"], 8, ["if", ["<=", "now", 0], 1, "now"]],
+                        ["ret", 0]
                     ],
                     ["ret", ["if", ["or", ["<", "now", "t0"], [">=", ["-", "now", "t0"], 200000]], 1, 0]]
                 ]
@@ -1909,26 +1702,34 @@ private func xaAcrReactorCoreStealRoutines() -> Any? {
         [
             "routine",
             "rt_acr_reactor_steal_poll_peers",
-            [["w", "i64"], ["take_first", "i64"], ["out_act", "i64"], ["out_dl", "i64"]],
+            [["$x7", "w", "take_first", "out_act", "out_dl"]],
             "->",
             nil,
             ["attrs", "noguard"],
             [
-                "let",
+                "$x9",
                 [
-                    ["shs", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_wshards"]], 0]],
-                    ["nsh", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_nwshards"]], 0]],
-                    ["warr", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_workers_ptr"]], 0]],
-                    ["nw", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_nworkers"]], 0]]
+                    "shs",
+                    ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_wshards"]], 0],
+                    "nsh",
+                    ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_nwshards"]], 0],
+                    "warr",
+                    ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_workers_ptr"]], 0],
+                    "nw",
+                    ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_nworkers"]], 0]
                 ],
                 ["if", ["or", ["==", "shs", 0], ["<=", "nsh", 1], ["==", "warr", 0], ["<=", "nw", 1]], ["ret"]],
                 [
-                    "let",
+                    "$x9",
                     [
-                        ["wid", "i64", ["load", "i64", ["i64->ptr", "w"], 72]],
-                        ["lim", "i64", ["if", ["<", "nsh", "nw"], "nsh", "nw"]],
-                        ["now_p", "i64", 0],
-                        ["sid", "i64", 0]
+                        "wid",
+                        ["load", "i64", ["i64->ptr", "w"], 72],
+                        "lim",
+                        ["if", ["<", "nsh", "nw"], "nsh", "nw"],
+                        "now_p",
+                        0,
+                        "sid",
+                        0
                     ],
                     [
                         "while",
@@ -1937,88 +1738,82 @@ private func xaAcrReactorCoreStealRoutines() -> Any? {
                             "if",
                             ["!=", "sid", "wid"],
                             [
-                                "let",
+                                "$x9",
+                                ["sh", ["+", "shs", ["shl", "sid", 7]], "own", ["+", "warr", ["*", "sid", 192]]],
                                 [
-                                    ["sh", "i64", ["+", "shs", ["shl", "sid", 7]]],
-                                    ["own", "i64", ["+", "warr", ["*", "sid", 192]]]
-                                ],
-                                [
-                                    "let",
+                                    "$x9",
                                     [
-                                        ["omode", "i64", ["load-acq", "i64", ["i64->ptr", "own"], 176]],
-                                        ["fw", "i64", ["and", ["load-acq", "i64", ["i64->ptr", "sh"], 80], 1]],
-                                        ["stalled", "i64", 0]
+                                        "omode",
+                                        ["load-acq", "i64", ["i64->ptr", "own"], 176],
+                                        "fw",
+                                        ["and", ["load-acq", "i64", ["i64->ptr", "sh"], 80], 1],
+                                        "stalled",
+                                        0
                                     ],
                                     [
-                                        "if",
+                                        "$x11",
                                         ["or", ["==", "omode", 0], ["!=", "fw", 0]],
                                         [
-                                            "progn",
+                                            "$x11",
+                                            [
+                                                "and",
+                                                ["!=", "omode", 2],
+                                                ["!=", ["call", "rt_acr_reactor_peer_stalled", "w", "sid", "own"], 0]
+                                            ],
+                                            ["set!", "stalled", 1],
+                                            [
+                                                "$x11",
+                                                [">", ["load-acq", "i64", ["i64->ptr", "sh"], 32], 0],
+                                                ["call-void", "rt_acr_reactor_poll_shard_ex", "w", "sid", 0, 0, "take_first", "out_act"],
+                                                ["if", ["and", ["!=", "out_act", 0], ["!=", ["$x6", "out_act", 0], 0]], ["ret"]]
+                                            ]
+                                        ],
+                                        [
+                                            "$x12",
+                                            "out_dl",
                                             [
                                                 "if",
+                                                ["or", ["!=", "stalled", 0], ["!=", "fw", 0]],
                                                 [
-                                                    "and",
-                                                    ["!=", "omode", 2],
-                                                    ["!=", ["call", "rt_acr_reactor_peer_stalled", "w", "sid", "own"], 0]
-                                                ],
-                                                [
-                                                    "progn",
-                                                    ["set!", "stalled", 1],
+                                                    "$x11",
+                                                    [">", ["load-acq", "i64", ["i64->ptr", "sh"], 32], 0],
+                                                    ["$x13", "now_p", ["set!", "now_p", ["call", "rt_acr_now_ns"]]],
                                                     [
                                                         "if",
-                                                        [">", ["load-acq", "i64", ["i64->ptr", "sh"], 32], 0],
+                                                        [">", "now_p", 0],
                                                         [
-                                                            "progn",
-                                                            ["call-void", "rt_acr_reactor_poll_shard_ex", "w", "sid", 0, 0, "take_first", "out_act"],
+                                                            "$x8",
+                                                            [
+                                                                "sdl",
+                                                                ["load-acq", "i64", ["i64->ptr", "sh"], 40],
+                                                                "cap_dl",
+                                                                ["+", "now_p", 2000000],
+                                                                "want",
+                                                                ["if", ["and", [">", "sdl", "now_p"], ["<", "sdl", "cap_dl"]], "sdl", "cap_dl"],
+                                                                "cur_d",
+                                                                ["$x6", "out_dl", 0]
+                                                            ],
                                                             [
                                                                 "if",
-                                                                ["and", ["!=", "out_act", 0], ["!=", ["load", "i64", ["i64->ptr", "out_act"], 0], 0]],
-                                                                ["ret"]
+                                                                ["or", ["==", "cur_d", 0], ["<", "want", "cur_d"]],
+                                                                ["store", "i64", ["i64->ptr", "out_dl"], 0, "want"]
                                                             ]
                                                         ]
                                                     ]
-                                                ]
-                                            ],
-                                            [
-                                                "if",
-                                                ["!=", "out_dl", 0],
+                                                ],
                                                 [
-                                                    "if",
-                                                    ["or", ["!=", "stalled", 0], ["!=", "fw", 0]],
+                                                    "progn",
+                                                    ["$x13", "now_p", ["set!", "now_p", ["call", "rt_acr_now_ns"]]],
                                                     [
                                                         "if",
-                                                        [">", ["load-acq", "i64", ["i64->ptr", "sh"], 32], 0],
+                                                        [">", "now_p", 0],
                                                         [
-                                                            "progn",
-                                                            ["if", ["==", "now_p", 0], ["set!", "now_p", ["call", "rt_acr_now_ns"]]],
+                                                            "$x9",
+                                                            ["want", ["+", "now_p", 2000000], "cur_d", ["$x6", "out_dl", 0]],
                                                             [
                                                                 "if",
-                                                                [">", "now_p", 0],
-                                                                [
-                                                                    "let*",
-                                                                    [["sdl", "i64", ["load-acq", "i64", ["i64->ptr", "sh"], 40]], ["cap_dl", "i64", ["+", "now_p", 2000000]], ["want", "i64", ["if", ["and", [">", "sdl", "now_p"], ["<", "sdl", "cap_dl"]], "sdl", "cap_dl"]], ["cur_d", "i64", ["load", "i64", ["i64->ptr", "out_dl"], 0]]],
-                                                                    ["if", ["or", ["==", "cur_d", 0], ["<", "want", "cur_d"]], ["store", "i64", ["i64->ptr", "out_dl"], 0, "want"]]
-                                                                ]
-                                                            ]
-                                                        ]
-                                                    ],
-                                                    [
-                                                        "progn",
-                                                        ["if", ["==", "now_p", 0], ["set!", "now_p", ["call", "rt_acr_now_ns"]]],
-                                                        [
-                                                            "if",
-                                                            [">", "now_p", 0],
-                                                            [
-                                                                "let",
-                                                                [
-                                                                    ["want", "i64", ["+", "now_p", 2000000]],
-                                                                    ["cur_d", "i64", ["load", "i64", ["i64->ptr", "out_dl"], 0]]
-                                                                ],
-                                                                [
-                                                                    "if",
-                                                                    ["or", ["==", "cur_d", 0], ["<", "want", "cur_d"]],
-                                                                    ["store", "i64", ["i64->ptr", "out_dl"], 0, "want"]
-                                                                ]
+                                                                ["or", ["==", "cur_d", 0], ["<", "want", "cur_d"]],
+                                                                ["store", "i64", ["i64->ptr", "out_dl"], 0, "want"]
                                                             ]
                                                         ]
                                                     ]
@@ -2029,7 +1824,7 @@ private func xaAcrReactorCoreStealRoutines() -> Any? {
                                 ]
                             ]
                         ],
-                        ["set!", "sid", ["+", "sid", 1]]
+                        ["$x23", "sid", 1]
                     ]
                 ]
             ]
@@ -2038,16 +1833,14 @@ private func xaAcrReactorCoreStealRoutines() -> Any? {
             "routine",
             "rt_acr_reactor_lock_delete",
             [["fd", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
+            "i64",
             [
                 "while",
                 ["==", 1, 1],
                 [
-                    "let",
-                    [["sb", "i64", ["call", "rt_acr_reactor_lock_home", "fd"]]],
-                    ["if", ["==", ["call", "rt_acr_uring_handoff_locked", "sb"], 0], ["ret", "sb"]],
+                    "$x9",
+                    ["sb", ["call", "rt_acr_reactor_lock_home", "fd"]],
+                    ["$x13", ["call", "rt_acr_uring_handoff_locked", "sb"], ["ret", "sb"]],
                     ["call-void", "rt_acr_uring_kick", "sb"],
                     ["call-void", "rt_spin_unlock", "sb"],
                     ["while", ["!=", ["load-acq", "i64", ["i64->ptr", "sb"], 88], 0], ["spin-hint"]]
@@ -2058,7 +1851,7 @@ private func xaAcrReactorCoreStealRoutines() -> Any? {
         [
             "routine",
             "rt_acr_reactor_del_fd",
-            [["fd", "i64"], ["sync", "i64"]],
+            [["$x7", "fd", "sync"]],
             "->",
             nil,
             ["attrs", "noguard"],
@@ -2068,40 +1861,30 @@ private func xaAcrReactorCoreStealRoutines() -> Any? {
                 ["ret"]
             ],
             [
-                "let*",
+                "$x8",
                 [
-                    ["sp", "i64", ["call", "rt_acr_reactor_lock_delete", "fd"]],
-                    ["epfd", "i64", ["load-acq", "i64", ["i64->ptr", "sp"], 8]]
+                    "sp",
+                    ["call", "rt_acr_reactor_lock_delete", "fd"],
+                    "epfd",
+                    ["load-acq", "i64", ["i64->ptr", "sp"], 8]
                 ],
                 [
-                    "let",
+                    "$x9",
                     [
-                        ["whd", "i64", ["+", "sp", 24]],
-                        ["wake_head", "i64", 0],
-                        ["moved", "i64", 0],
+                        "whd",
+                        ["+", "sp", 24],
+                        "wake_head",
+                        0,
+                        "moved",
+                        0,
+                        "ring",
+                        ["$x13", ["$x6", "sp", 64], 0, ["$x6", "sp", 48]],
+                        "retire",
                         [
-                            "ring",
-                            "i64",
-                            [
-                                "if",
-                                ["==", ["load", "i64", ["i64->ptr", "sp"], 64], 0],
-                                0,
-                                ["load", "i64", ["i64->ptr", "sp"], 48]
-                            ]
-                        ],
-                        [
-                            "retire",
-                            "i64",
-                            [
-                                "if",
-                                [
-                                    "and",
-                                    ["!=", ["load", "i64", ["i64->ptr", "sp"], 64], 0],
-                                    ["!=", ["load", "i64", ["i64->ptr", "sp"], 48], 0]
-                                ],
-                                ["call", "rt_acr_uring_forget_locked", "sp", "fd"],
-                                0
-                            ]
+                            "if",
+                            ["and", ["!=", ["$x6", "sp", 64], 0], ["!=", ["$x6", "sp", 48], 0]],
+                            ["call", "rt_acr_uring_forget_locked", "sp", "fd"],
+                            0
                         ]
                     ],
                     [
@@ -2114,56 +1897,42 @@ private func xaAcrReactorCoreStealRoutines() -> Any? {
                             ["!=", ["load", "i64", ["i64->ptr", "ring"], 232], 0],
                             ["!=", ["call", "rt_acr_uring_local_p", "sp"], 0]
                         ],
-                        ["if", ["==", ["call", "rt_acr_uring_submit_locked", "sp", "ring"], 0], ["set!", "retire", 1]]
+                        ["$x13", ["call", "rt_acr_uring_submit_locked", "sp", "ring"], ["set!", "retire", 1]]
                     ],
                     ["call", "rt_acr_sys_epoll_ctl", "epfd", 2, "fd", 0],
                     [
-                        "let*",
+                        "$x8",
                         [
-                            ["stp", "i64", ["call", "rt_acr_reactor_fdst_ptr", "fd"]],
-                            [
-                                "st",
-                                "i64",
-                                ["if", ["==", "stp", 0], 0, ["zext", "i64", ["load", "i32", ["i64->ptr", "stp"], 0]]]
-                            ]
+                            "stp",
+                            ["call", "rt_acr_reactor_fdst_ptr", "fd"],
+                            "st",
+                            ["$x13", "stp", 0, ["$x29", ["i64->ptr", "stp"], 0]]
                         ],
                         ["set!", "moved", ["and", "st", 32]],
-                        [
-                            "if",
-                            ["!=", "stp", 0],
-                            ["store", "i32", ["i64->ptr", "stp"], 0, ["trunc", "i32", ["and", "st", -256]]]
-                        ]
+                        ["$x12", "stp", ["store", "i32", ["i64->ptr", "stp"], 0, ["trunc", "i32", ["and", "st", -256]]]]
                     ],
                     [
                         "let-mv",
                         [["c0", "i64"], ["noff", "i64"]],
                         ["call", "rt_acr_reactor_fd_iter", "whd", "fd"],
                         [
-                            "let",
-                            [["cur", "i64", "c0"]],
+                            "$x9",
+                            ["cur", "c0"],
                             [
                                 "while",
                                 ["!=", "cur", 0],
                                 [
-                                    "let",
-                                    [["nxt", "i64", ["load", "i64", ["i64->ptr", ["+", "cur", "noff"]], 0]]],
+                                    "$x9",
+                                    ["nxt", ["$x6", ["+", "cur", "noff"], 0]],
                                     [
-                                        "if",
+                                        "$x11",
                                         ["==", ["load", "i64", ["i64->ptr", "cur"], 16], "fd"],
+                                        ["call-void", "rt_acr_reactor_unlink_locked", "whd", "cur"],
                                         [
-                                            "progn",
-                                            ["call-void", "rt_acr_reactor_unlink_locked", "whd", "cur"],
-                                            [
-                                                "if",
-                                                ["!=", ["and", ["load", "i64", ["i64->ptr", "cur"], 112], 1], 0],
-                                                ["call-void", "rt_acr_uring_cancel_locked", "sp", "cur", -9],
-                                                [
-                                                    "progn",
-                                                    ["store", "i64", ["i64->ptr", "cur"], 48, -9],
-                                                    ["store", "i64", ["i64->ptr", "cur"], 0, "wake_head"],
-                                                    ["set!", "wake_head", "cur"]
-                                                ]
-                                            ]
+                                            "$x12",
+                                            ["and", ["$x6", "cur", 112], 1],
+                                            ["call-void", "rt_acr_uring_cancel_locked", "sp", "cur", -9],
+                                            ["progn", ["$x3", ["i64->ptr", "cur"], 48, -9, 0, "wake_head"], ["set!", "wake_head", "cur"]]
                                         ]
                                     ],
                                     ["set!", "cur", "nxt"]
@@ -2172,13 +1941,13 @@ private func xaAcrReactorCoreStealRoutines() -> Any? {
                         ]
                     ],
                     [
-                        "let",
-                        [["hp", "i64", ["call", "rt_acr_reactor_fdsh_ptr", "fd"]]],
+                        "$x9",
+                        ["hp", ["call", "rt_acr_reactor_fdsh_ptr", "fd"]],
                         ["if", ["!=", "hp", 0], ["store-rel", "i64", ["i64->ptr", "hp"], 0, 0]]
                     ],
                     ["call-void", "rt_spin_unlock", "sp"],
-                    ["if", ["!=", "retire", 0], ["call-void", "rt_acr_uring_retire", "sp"]],
-                    ["if", ["!=", "wake_head", 0], ["call-void", "rt_acr_reactor_wake_list", "wake_head"]],
+                    ["$x12", "retire", ["call-void", "rt_acr_uring_retire", "sp"]],
+                    ["$x12", "wake_head", ["call-void", "rt_acr_reactor_wake_list", "wake_head"]],
                     [
                         "if",
                         ["and", ["!=", "sync", 0], ["or", ["!=", "ring", 0], ["!=", "moved", 0]]],
@@ -2195,7 +1964,7 @@ private func xaAcrReactorCoreCancelRoutines() -> Any? {
     return [[
         "routine",
         "rt_acr_reactor_cancel_where",
-        [["off", "i64"], ["key", "i64"], ["res", "i64"]],
+        [["$x7", "off", "key", "res"]],
         "->",
         nil,
         ["attrs", "noguard"],
@@ -2205,11 +1974,14 @@ private func xaAcrReactorCoreCancelRoutines() -> Any? {
             ["ret"]
         ],
         [
-            "let",
+            "$x9",
             [
-                ["ns", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_nshards"]], 0]],
-                ["base", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_shard_base"]], 0]],
-                ["si", "i64", 0]
+                "ns",
+                ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_nshards"]], 0],
+                "base",
+                ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_shard_base"]], 0],
+                "si",
+                0
             ],
             [
                 "if",
@@ -2218,18 +1990,23 @@ private func xaAcrReactorCoreCancelRoutines() -> Any? {
                     "while",
                     ["<", "si", "ns"],
                     [
-                        "let*",
+                        "$x8",
                         [
-                            ["sb", "i64", ["+", "base", ["shl", "si", 7]]],
-                            ["rlk", "i64", "sb"],
-                            ["epfd", "i64", ["load-acq", "i64", ["i64->ptr", "sb"], 8]],
-                            ["whd", "i64", ["+", "sb", 24]],
-                            ["wake_head", "i64", 0]
+                            "sb",
+                            ["+", "base", ["shl", "si", 7]],
+                            "rlk",
+                            "sb",
+                            "epfd",
+                            ["load-acq", "i64", ["i64->ptr", "sb"], 8],
+                            "whd",
+                            ["+", "sb", 24],
+                            "wake_head",
+                            0
                         ],
                         ["call-void", "rt_spin_lock", "rlk"],
                         [
-                            "let",
-                            [["cur", "i64", ["load", "i64", ["i64->ptr", "whd"], 0]]],
+                            "$x9",
+                            ["cur", ["$x6", "whd", 0]],
                             [
                                 "while",
                                 ["!=", "cur", 0],
@@ -2240,26 +2017,25 @@ private func xaAcrReactorCoreCancelRoutines() -> Any? {
                                         "if",
                                         [
                                             "or",
-                                            ["==", ["load", "i64", ["i64->ptr", ["+", "cur", "off"]], 0], "key"],
-                                            ["and", ["==", "off", 64], ["==", ["load", "i64", ["i64->ptr", "cur"], 80], "key"]]
+                                            ["==", ["$x6", ["+", "cur", "off"], 0], "key"],
+                                            ["and", ["==", "off", 64], ["==", ["$x6", "cur", 80], "key"]]
                                         ],
                                         [
-                                            "let",
-                                            [["wfd", "i64", ["load", "i64", ["i64->ptr", "cur"], 16]]],
+                                            "$x9",
+                                            ["wfd", ["load", "i64", ["i64->ptr", "cur"], 16]],
                                             ["call-void", "rt_acr_reactor_unlink_locked", "whd", "cur"],
                                             [
-                                                "if",
-                                                ["!=", ["load", "i64", ["i64->ptr", "cur"], 112], 0],
+                                                "$x12",
+                                                ["$x6", "cur", 112],
                                                 ["call-void", "rt_acr_uring_cancel_locked", "sb", "cur", "res"],
                                                 [
                                                     "progn",
                                                     [
-                                                        "if",
-                                                        ["==", ["call", "rt_acr_reactor_fd_et_locked", "wfd"], 0],
+                                                        "$x13",
+                                                        ["call", "rt_acr_reactor_fd_et_locked", "wfd"],
                                                         ["call-void", "rt_acr_reactor_rearm_or_del_locked", "whd", "epfd", "wfd"]
                                                     ],
-                                                    ["store", "i64", ["i64->ptr", "cur"], 48, "res"],
-                                                    ["store", "i64", ["i64->ptr", "cur"], 0, "wake_head"],
+                                                    ["$x3", ["i64->ptr", "cur"], 48, "res", 0, "wake_head"],
                                                     ["set!", "wake_head", "cur"]
                                                 ]
                                             ]
@@ -2270,34 +2046,36 @@ private func xaAcrReactorCoreCancelRoutines() -> Any? {
                             ]
                         ],
                         ["call-void", "rt_spin_unlock", "rlk"],
-                        ["if", ["!=", "wake_head", 0], ["call-void", "rt_acr_reactor_wake_list", "wake_head"]]
+                        ["$x12", "wake_head", ["call-void", "rt_acr_reactor_wake_list", "wake_head"]]
                     ],
                     ["set!", "si", ["+", "si", 1]]
                 ]
             ]
         ],
         [
-            "let",
+            "$x9",
             [
-                ["wshs", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_wshards"]], 0]],
-                ["nwsh", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_nwshards"]], 0]]
+                "wshs",
+                ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_wshards"]], 0],
+                "nwsh",
+                ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_nwshards"]], 0]
             ],
             [
                 "if",
                 ["and", ["!=", "wshs", 0], [">", "nwsh", 0]],
                 [
-                    "let",
-                    [["ws", "i64", 0]],
+                    "$x9",
+                    ["ws", 0],
                     [
                         "while",
                         ["<", "ws", "nwsh"],
                         [
-                            "let",
-                            [["sh", "i64", ["+", "wshs", ["shl", "ws", 7]]], ["wh2", "i64", 0], ["retire", "i64", 0]],
+                            "$x9",
+                            ["sh", ["+", "wshs", ["shl", "ws", 7]], "wh2", 0, "retire", 0],
                             ["call-void", "rt_spin_lock", "sh"],
                             [
-                                "let*",
-                                [["swhd", "i64", ["+", "sh", 24]], ["cur", "i64", ["load", "i64", ["i64->ptr", "swhd"], 0]]],
+                                "$x8",
+                                ["swhd", ["+", "sh", 24], "cur", ["$x6", "swhd", 0]],
                                 [
                                     "while",
                                     ["!=", "cur", 0],
@@ -2305,53 +2083,47 @@ private func xaAcrReactorCoreCancelRoutines() -> Any? {
                                         "let",
                                         [["nxt", "i64", ["load", "i64", ["i64->ptr", "cur"], 0]]],
                                         [
-                                            "if",
+                                            "$x11",
                                             [
                                                 "or",
-                                                ["==", ["load", "i64", ["i64->ptr", ["+", "cur", "off"]], 0], "key"],
-                                                ["and", ["==", "off", 64], ["==", ["load", "i64", ["i64->ptr", "cur"], 80], "key"]]
+                                                ["==", ["$x6", ["+", "cur", "off"], 0], "key"],
+                                                ["and", ["==", "off", 64], ["==", ["$x6", "cur", 80], "key"]]
                                             ],
+                                            ["call-void", "rt_acr_reactor_unlink_locked", "swhd", "cur"],
                                             [
-                                                "progn",
-                                                ["call-void", "rt_acr_reactor_unlink_locked", "swhd", "cur"],
+                                                "if",
+                                                ["==", ["$x6", "cur", 112], 2],
                                                 [
-                                                    "if",
-                                                    ["==", ["load", "i64", ["i64->ptr", "cur"], 112], 2],
+                                                    "$x8",
                                                     [
-                                                        "let*",
+                                                        "fd",
+                                                        ["load", "i64", ["i64->ptr", "cur"], 16],
+                                                        "sp",
+                                                        ["call", "rt_acr_reactor_fdst_ptr", "fd"]
+                                                    ],
+                                                    [
+                                                        "if",
                                                         [
-                                                            ["fd", "i64", ["load", "i64", ["i64->ptr", "cur"], 16]],
-                                                            ["sp", "i64", ["call", "rt_acr_reactor_fdst_ptr", "fd"]]
+                                                            "and",
+                                                            ["==", "off", 40],
+                                                            ["==", ["load", "i64", ["i64->ptr", "sp"], 8], 0],
+                                                            ["==", ["call", "rt_acr_upb_pinned", "sh", "fd"], 0]
                                                         ],
-                                                        [
-                                                            "if",
-                                                            [
-                                                                "and",
-                                                                ["==", "off", 40],
-                                                                ["==", ["load", "i64", ["i64->ptr", "sp"], 8], 0],
-                                                                ["==", ["call", "rt_acr_upb_pinned", "sh", "fd"], 0]
-                                                            ],
-                                                            ["set!", "retire", ["or", "retire", ["call", "rt_acr_uring_forget_locked", "sh", "fd"]]],
-                                                            ["call-void", "rt_acr_uring_writer_left_locked", "sh", "cur"]
-                                                        ]
-                                                    ]
-                                                ],
-                                                [
-                                                    "if",
-                                                    ["==", ["load", "i64", ["i64->ptr", "cur"], 112], 8],
-                                                    ["call-void", "rt_acr_udp_wait_cancelled", "sh", ["load", "i64", ["i64->ptr", "cur"], 16]]
-                                                ],
-                                                [
-                                                    "if",
-                                                    ["==", ["load", "i64", ["i64->ptr", "cur"], 112], 3],
-                                                    ["call-void", "rt_acr_upb_cancel_locked", "sh", "cur", "res"],
-                                                    [
-                                                        "progn",
-                                                        ["store", "i64", ["i64->ptr", "cur"], 48, "res"],
-                                                        ["store", "i64", ["i64->ptr", "cur"], 0, "wh2"],
-                                                        ["set!", "wh2", "cur"]
+                                                        ["set!", "retire", ["or", "retire", ["call", "rt_acr_uring_forget_locked", "sh", "fd"]]],
+                                                        ["call-void", "rt_acr_uring_writer_left_locked", "sh", "cur"]
                                                     ]
                                                 ]
+                                            ],
+                                            [
+                                                "if",
+                                                ["==", ["$x6", "cur", 112], 8],
+                                                ["call-void", "rt_acr_udp_wait_cancelled", "sh", ["load", "i64", ["i64->ptr", "cur"], 16]]
+                                            ],
+                                            [
+                                                "if",
+                                                ["==", ["$x6", "cur", 112], 3],
+                                                ["call-void", "rt_acr_upb_cancel_locked", "sh", "cur", "res"],
+                                                ["progn", ["$x3", ["i64->ptr", "cur"], 48, "res", 0, "wh2"], ["set!", "wh2", "cur"]]
                                             ]
                                         ],
                                         ["set!", "cur", "nxt"]
@@ -2359,10 +2131,10 @@ private func xaAcrReactorCoreCancelRoutines() -> Any? {
                                 ]
                             ],
                             ["call-void", "rt_spin_unlock", "sh"],
-                            ["if", ["!=", "retire", 0], ["call-void", "rt_acr_uring_retire", "sh"]],
-                            ["if", ["!=", "wh2", 0], ["call-void", "rt_acr_reactor_wake_list", "wh2"]]
+                            ["$x12", "retire", ["call-void", "rt_acr_uring_retire", "sh"]],
+                            ["$x12", "wh2", ["call-void", "rt_acr_reactor_wake_list", "wh2"]]
                         ],
-                        ["set!", "ws", ["+", "ws", 1]]
+                        ["$x23", "ws", 1]
                     ]
                 ]
             ]
@@ -2374,76 +2146,71 @@ private func xaAcrReactorCoreCancelRoutines() -> Any? {
         "->",
         nil,
         ["attrs", "noguard"],
-        [
-            "if",
-            ["!=", "close_key", 0],
-            ["call-void", "rt_acr_reactor_cancel_where", 64, "close_key", -9]
-        ]
+        ["$x12", "close_key", ["call-void", "rt_acr_reactor_cancel_where", 64, "close_key", -9]]
     ], [
         "routine",
         "rt_acr_reactor_cancel_key_fd",
-        [["close_key", "i64"], ["fd", "i64"]],
+        [["$x7", "close_key", "fd"]],
         "->",
         nil,
         ["attrs", "noguard"],
-        ["if", ["==", "close_key", 0], ["ret"]],
+        ["$x13", "close_key", ["ret"]],
         [
             "if",
             ["==", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_inited"]], 0], 0],
             ["ret"]
         ],
         [
-            "let",
-            [["wp", "i64", ["call", "rt_acr_reactor_fdwt_ptr", "fd"]]],
+            "$x9",
+            ["wp", ["call", "rt_acr_reactor_fdwt_ptr", "fd"]],
             [
-                "if",
-                ["==", "wp", 0],
+                "$x13",
+                "wp",
                 ["progn", ["call-void", "rt_acr_reactor_cancel_where", 64, "close_key", -9], ["ret"]]
             ],
             [
-                "let*",
+                "$x8",
                 [
-                    ["sp", "i64", ["call", "rt_acr_reactor_lock_home", "fd"]],
-                    ["rlk", "i64", "sp"],
-                    ["epfd", "i64", ["load-acq", "i64", ["i64->ptr", "sp"], 8]],
-                    ["whd", "i64", ["+", "sp", 24]],
-                    ["wake_head", "i64", 0],
-                    ["hit", "i64", 0],
-                    ["cur", "i64", 0]
+                    "sp",
+                    ["call", "rt_acr_reactor_lock_home", "fd"],
+                    "rlk",
+                    "sp",
+                    "epfd",
+                    ["load-acq", "i64", ["i64->ptr", "sp"], 8],
+                    "whd",
+                    ["+", "sp", 24],
+                    "wake_head",
+                    0,
+                    "hit",
+                    0,
+                    "cur",
+                    0
                 ],
                 ["set!", "cur", ["load", "i64", ["i64->ptr", "wp"], 0]],
                 [
                     "while",
                     ["!=", "cur", 0],
                     [
-                        "let",
-                        [["nxt", "i64", ["load", "i64", ["i64->ptr", "cur"], 120]]],
+                        "$x9",
+                        ["nxt", ["$x6", "cur", 120]],
                         [
-                            "if",
+                            "$x11",
+                            ["or", ["==", ["$x6", "cur", 64], "close_key"], ["==", ["$x6", "cur", 80], "close_key"]],
+                            ["call-void", "rt_acr_reactor_unlink_locked", "whd", "cur"],
                             [
-                                "or",
-                                ["==", ["load", "i64", ["i64->ptr", "cur"], 64], "close_key"],
-                                ["==", ["load", "i64", ["i64->ptr", "cur"], 80], "close_key"]
+                                "if",
+                                ["==", ["$x6", "cur", 112], 2],
+                                ["call-void", "rt_acr_uring_writer_left_locked", "sp", "cur"]
                             ],
                             [
-                                "progn",
-                                ["call-void", "rt_acr_reactor_unlink_locked", "whd", "cur"],
+                                "$x12",
+                                ["and", ["$x6", "cur", 112], 1],
+                                ["call-void", "rt_acr_uring_cancel_locked", "sp", "cur", -9],
                                 [
-                                    "if",
-                                    ["==", ["load", "i64", ["i64->ptr", "cur"], 112], 2],
-                                    ["call-void", "rt_acr_uring_writer_left_locked", "sp", "cur"]
-                                ],
-                                [
-                                    "if",
-                                    ["!=", ["and", ["load", "i64", ["i64->ptr", "cur"], 112], 1], 0],
-                                    ["call-void", "rt_acr_uring_cancel_locked", "sp", "cur", -9],
-                                    [
-                                        "progn",
-                                        ["store", "i64", ["i64->ptr", "cur"], 48, -9],
-                                        ["store", "i64", ["i64->ptr", "cur"], 0, "wake_head"],
-                                        ["set!", "wake_head", "cur"],
-                                        ["if", ["==", ["load", "i64", ["i64->ptr", "cur"], 112], 0], ["set!", "hit", 1]]
-                                    ]
+                                    "progn",
+                                    ["$x3", ["i64->ptr", "cur"], 48, -9, 0, "wake_head"],
+                                    ["set!", "wake_head", "cur"],
+                                    ["$x13", ["$x6", "cur", 112], ["set!", "hit", 1]]
                                 ]
                             ]
                         ],
@@ -2456,11 +2223,11 @@ private func xaAcrReactorCoreCancelRoutines() -> Any? {
                     ["call-void", "rt_acr_reactor_rearm_or_del_locked", "whd", "epfd", "fd"]
                 ],
                 ["call-void", "rt_spin_unlock", "rlk"],
-                ["if", ["!=", "wake_head", 0], ["call-void", "rt_acr_reactor_wake_list", "wake_head"]],
+                ["$x12", "wake_head", ["call-void", "rt_acr_reactor_wake_list", "wake_head"]],
                 ["fence"],
                 [
-                    "if",
-                    ["!=", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_k2n"]], 0], 0],
+                    "$x12",
+                    ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_k2n"]], 0],
                     ["call-void", "rt_acr_reactor_cancel_where", 64, "close_key", -9]
                 ]
             ]
@@ -2481,10 +2248,8 @@ private func xaAcrReactorCoreDispatchRoutines() -> Any? {
     ], [
         "routine",
         "rt_acr_reactor_expire",
-        [["sb", "i64"], ["now", "i64"]],
-        "->",
-        ["i64"],
-        ["attrs", "noguard"],
+        [["$x7", "sb", "now"]],
+        "i64",
         [
             "while",
             ["==", 1, 1],
@@ -2494,7 +2259,7 @@ private func xaAcrReactorCoreDispatchRoutines() -> Any? {
                 [["next", "i64"], ["wake", "i64"]],
                 ["call", "rt_acr_reactor_expire_locked", "sb", "now", 0],
                 ["call-void", "rt_spin_unlock", "sb"],
-                ["if", ["!=", "wake", 0], ["call-void", "rt_acr_reactor_wake_list", "wake"]],
+                ["$x12", "wake", ["call-void", "rt_acr_reactor_wake_list", "wake"]],
                 ["if", ["or", ["==", "next", 0], [">", "next", "now"]], ["ret", "next"]]
             ]
         ],
@@ -2502,16 +2267,16 @@ private func xaAcrReactorCoreDispatchRoutines() -> Any? {
     ], [
         "routine",
         "rt_acr_reactor_cache_edge_locked",
-        [["sp", "i64"], ["rev", "i64"], ["taken", "i64"]],
+        [["$x7", "sp", "rev", "taken"]],
         "->",
         nil,
         ["attrs", "noguard"],
         [
-            "if",
-            ["!=", ["and", "rev", 8219], 0],
+            "$x12",
+            ["and", "rev", 8219],
             [
-                "let",
-                [["e1", "i64", ["zext", "i64", ["load", "i32", ["i64->ptr", "sp"], 4]]]],
+                "$x9",
+                ["e1", ["$x29", ["i64->ptr", "sp"], 4]],
                 [
                     "store-rel",
                     "i32",
@@ -2523,7 +2288,7 @@ private func xaAcrReactorCoreDispatchRoutines() -> Any? {
                         [
                             "or",
                             ["or", ["and", ["+", "e1", 1], 2147483647], ["and", "e1", 2147483648]],
-                            ["if", ["!=", ["and", "rev", 8218], 0], 2147483648, 0]
+                            ["$x12", ["and", "rev", 8218], 2147483648, 0]
                         ]
                     ]
                 ]
@@ -2542,136 +2307,137 @@ private func xaAcrReactorCoreDispatchRoutines() -> Any? {
                     [
                         "or",
                         ["zext", "i64", ["load", "i32", ["i64->ptr", "sp"], 0]],
-                        ["if", ["==", "taken", 0], ["and", "rev", 24], 0]
+                        ["$x13", "taken", ["and", "rev", 24], 0]
                     ],
                     ["and", ["and", "rev", 5], ["xor", "taken", -1]]
                 ]
             ]
         ]
-    ], ["routine", "rt_acr_reactor_dispatch_locked", [["sb", "i64"], ["ev_buf", "i64"], ["n", "i64"], ["wake0", "i64"]], "->", ["i64", "i64"], ["attrs", "noguard"], ["let*", [
-        ["epfd", "i64", ["load", "i64", ["i64->ptr", "sb"], 8]],
-        ["whd", "i64", ["+", "sb", 24]],
-        ["tbl", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_fdst"]], 0]],
-        ["owner", "i64", ["load", "i64", ["i64->ptr", "sb"], 64]],
-        [
-            "fast_sh",
-            "i64",
-            ["if", ["and", ["!=", "owner", 0], ["==", ["load", "i64", ["i64->ptr", "sb"], 48], 0]], 1, 0]
-        ]
     ], [
-        "let",
-        [["w_ready", "i64", "wake0"], ["drain", "i64", 0], ["ep", "i64", "ev_buf"], ["i", "i64", 0]],
+        "routine",
+        "rt_acr_reactor_dispatch_locked",
+        [["$x7", "sb", "ev_buf", "n", "wake0"]],
+        "->",
+        ["i64", "i64"],
+        ["attrs", "noguard"],
         [
-            "while",
-            ["<", "i", "n"],
+            "$x8",
             [
-                "let*",
+                "epfd",
+                ["load", "i64", ["i64->ptr", "sb"], 8],
+                "whd",
+                ["+", "sb", 24],
+                "tbl",
+                ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_fdst"]], 0],
+                "owner",
+                ["load", "i64", ["i64->ptr", "sb"], 64],
+                "fast_sh",
+                ["if", ["and", ["!=", "owner", 0], ["==", ["load", "i64", ["i64->ptr", "sb"], 48], 0]], 1, 0]
+            ],
+            [
+                "$x9",
+                ["w_ready", "wake0", "drain", 0, "ep", "ev_buf", "i", 0],
                 [
-                    ["rev", "i64", ["and", ["zext", "i64", ["load", "i32", ["i64->ptr", "ep"], 0]], 4294967295]],
-                    ["dat", "i64", ["load", "i64", ["i64->ptr", "ep"], ["if", ["==", ["arch-id"], 0], 4, 8]]]
-                ],
-                [
-                    "if",
-                    ["==", "dat", 0],
-                    ["set!", "drain", 1],
+                    "while",
+                    ["<", "i", "n"],
                     [
-                        "let*",
+                        "$x8",
                         [
-                            ["wfd", "i64", ["-", ["and", "dat", 4294967295], 1]],
-                            ["slot", "i64", ["if", ["u<", "wfd", 1048576], ["+", "tbl", ["shl", "wfd", 6]], 0]],
-                            [
-                                "tag",
-                                "i64",
-                                ["if", ["==", "slot", 0], 0, ["and", ["load-acq", "i64", ["i64->ptr", "slot"], 16], 65535]]
-                            ]
+                            "rev",
+                            ["and", ["zext", "i64", ["load", "i32", ["i64->ptr", "ep"], 0]], 4294967295],
+                            "dat",
+                            ["$x6", "ep", ["if", ["==", ["arch-id"], 0], 4, 8]]
                         ],
                         [
-                            "if",
-                            ["and", [">", "dat", 0], [">=", "wfd", 0], ["==", "tag", "owner"]],
+                            "$x13",
+                            "dat",
+                            ["set!", "drain", 1],
                             [
-                                "let*",
+                                "$x8",
                                 [
-                                    ["egen", "i64", ["shr", "dat", 32]],
-                                    ["sp", "i64", "slot"],
-                                    [
-                                        "st",
-                                        "i64",
-                                        ["if", ["==", "sp", 0], 0, ["zext", "i64", ["load", "i32", ["i64->ptr", "sp"], 0]]]
-                                    ],
-                                    ["et", "i64", ["and", "st", 128]],
-                                    ["taken", "i64", 0]
+                                    "wfd",
+                                    ["-", ["and", "dat", 4294967295], 1],
+                                    "slot",
+                                    ["if", ["u<", "wfd", 1048576], ["+", "tbl", ["shl", "wfd", 6]], 0],
+                                    "tag",
+                                    ["$x13", "slot", 0, ["and", ["load-acq", "i64", ["i64->ptr", "slot"], 16], 65535]]
                                 ],
                                 [
                                     "if",
-                                    ["if", ["!=", "et", 0], ["==", "egen", ["shr", "st", 8]], [">=", "egen", 1073741824]],
+                                    ["and", [">", "dat", 0], [">=", "wfd", 0], ["==", "tag", "owner"]],
                                     [
-                                        "let",
+                                        "$x8",
                                         [
-                                            [
-                                                "c2",
-                                                "i64",
-                                                [
-                                                    "if",
-                                                    ["==", "slot", 0],
-                                                    ["load", "i64", ["i64->ptr", "whd"], 0],
-                                                    ["load", "i64", ["i64->ptr", "slot"], 8]
-                                                ]
-                                            ],
-                                            ["noff", "i64", ["if", ["==", "slot", 0], 0, 120]]
+                                            "egen",
+                                            ["shr", "dat", 32],
+                                            "sp",
+                                            "slot",
+                                            "st",
+                                            ["if", ["==", "sp", 0], 0, ["zext", "i64", ["load", "i32", ["i64->ptr", "sp"], 0]]],
+                                            "et",
+                                            ["and", "st", 128],
+                                            "taken",
+                                            0
                                         ],
                                         [
-                                            "let",
-                                            [["matched", "i64", 0]],
+                                            "if",
+                                            ["$x12", "et", ["==", "egen", ["shr", "st", 8]], [">=", "egen", 1073741824]],
                                             [
-                                                "while",
-                                                ["!=", "c2", 0],
+                                                "$x9",
                                                 [
-                                                    "let",
-                                                    [["n2", "i64", ["load", "i64", ["i64->ptr", ["+", "c2", "noff"]], 0]]],
-                                                    [
-                                                        "if",
-                                                        ["and", ["==", ["load", "i64", ["i64->ptr", "c2"], 16], "wfd"], ["==", ["load", "i64", ["i64->ptr", "c2"], 112], 0], ["or", ["!=", "et", 0], ["==", ["load", "i64", ["i64->ptr", "c2"], 136], "egen"]]],
-                                                        ["let", [["em", "i64", ["load", "i64", ["i64->ptr", "c2"], 24]]], ["set!", "matched", 1], ["if", ["or", ["!=", ["and", "em", "rev"], 0], ["!=", ["and", "rev", 24], 0], ["and", ["!=", ["and", "em", 1], 0], ["!=", ["and", "rev", 8192], 0]]], ["progn", ["set!", "taken", ["or", "taken", "em"]], ["if", ["and", ["!=", "slot", 0], ["!=", "et", 0], ["!=", "fast_sh", 0], ["==", ["load", "i64", ["i64->ptr", "c2"], 88], 0]], ["let*", [["nxt", "i64", ["load", "i64", ["i64->ptr", "c2"], 0]], ["prv", "i64", ["load", "i64", ["i64->ptr", "c2"], 8]], ["fn", "i64", ["load", "i64", ["i64->ptr", "c2"], 120]], ["fp", "i64", ["load", "i64", ["i64->ptr", "c2"], 128]], ["rem", "i64", ["-", ["load", "i64", ["i64->ptr", "sb"], 32], 1]]], ["if", ["!=", "prv", 0], ["store", "i64", ["i64->ptr", "prv"], 0, "nxt"], ["store", "i64", ["i64->ptr", "whd"], 0, "nxt"]], ["if", ["!=", "nxt", 0], ["store", "i64", ["i64->ptr", "nxt"], 8, "prv"]], ["if", ["!=", "fp", 0], ["store", "i64", ["i64->ptr", "fp"], 120, "fn"], ["if", ["==", ["load", "i64", ["i64->ptr", "slot"], 8], "c2"], ["store", "i64", ["i64->ptr", "slot"], 8, "fn"]]], ["if", ["!=", "fn", 0], ["store", "i64", ["i64->ptr", "fn"], 128, "fp"]], ["store", "i64", ["i64->ptr", "c2"], 8, 0], ["store", "i64", ["i64->ptr", "c2"], 120, 0], ["store", "i64", ["i64->ptr", "c2"], 128, 0], ["if", ["==", "rem", 0], ["progn", ["store-rel", "i64", ["i64->ptr", "sb"], 80, 0], ["store-rel", "i64", ["i64->ptr", "sb"], 40, 0]]], ["store-rel", "i64", ["i64->ptr", "sb"], 32, "rem"]], ["call-void", "rt_acr_reactor_unlink_locked", "whd", "c2"]], ["store", "i64", ["i64->ptr", "c2"], 48, "rev"], ["store", "i64", ["i64->ptr", "c2"], 0, "w_ready"], ["set!", "w_ready", "c2"]]]]
-                                                    ],
-                                                    ["set!", "c2", "n2"]
-                                                ]
-                                            ],
-                                            [
-                                                "if",
-                                                ["and", ["!=", "et", 0], ["!=", ["and", "rev", 8219], 0]],
-                                                [
-                                                    "let*",
-                                                    [
-                                                        ["epp", "i64", ["+", "slot", 4]],
-                                                        ["e1", "i64", ["zext", "i64", ["load", "i32", ["i64->ptr", "epp"], 0]]]
-                                                    ],
-                                                    [
-                                                        "store-rel",
-                                                        "i32",
-                                                        ["i64->ptr", "epp"],
-                                                        0,
-                                                        ["trunc", "i32", ["or", ["or", ["and", ["+", "e1", 1], 2147483647], ["and", "e1", 2147483648]], ["if", ["!=", ["and", "rev", 8218], 0], 2147483648, 0]]]
-                                                    ]
-                                                ]
-                                            ],
-                                            [
-                                                "if",
-                                                ["!=", "et", 0],
-                                                [
-                                                    "store",
-                                                    "i32",
-                                                    ["i64->ptr", "sp"],
-                                                    0,
-                                                    [
-                                                        "trunc",
-                                                        "i32",
-                                                        ["or", ["or", "st", ["if", ["==", "taken", 0], ["and", "rev", 24], 0]], ["and", ["and", "rev", 5], ["xor", "taken", -1]]]
-                                                    ]
+                                                    "c2",
+                                                    ["$x13", "slot", ["$x6", "whd", 0], ["load", "i64", ["i64->ptr", "slot"], 8]],
+                                                    "noff",
+                                                    ["$x13", "slot", 0, 120]
                                                 ],
                                                 [
-                                                    "if",
-                                                    ["!=", "matched", 0],
-                                                    ["call-void", "rt_acr_reactor_rearm_or_del_locked", "whd", "epfd", "wfd"]
+                                                    "$x9",
+                                                    ["matched", 0],
+                                                    [
+                                                        "while",
+                                                        ["!=", "c2", 0],
+                                                        [
+                                                            "$x9",
+                                                            ["n2", ["$x6", ["+", "c2", "noff"], 0]],
+                                                            [
+                                                                "if",
+                                                                ["and", ["==", ["$x6", "c2", 16], "wfd"], ["==", ["$x6", "c2", 112], 0], ["or", ["!=", "et", 0], ["==", ["$x6", "c2", 136], "egen"]]],
+                                                                ["$x9", ["em", ["$x6", "c2", 24]], ["set!", "matched", 1], ["$x11", ["or", ["!=", ["and", "em", "rev"], 0], ["!=", ["and", "rev", 24], 0], ["and", ["!=", ["and", "em", 1], 0], ["!=", ["and", "rev", 8192], 0]]], ["set!", "taken", ["or", "taken", "em"]], ["if", ["and", ["!=", "slot", 0], ["!=", "et", 0], ["!=", "fast_sh", 0], ["==", ["$x6", "c2", 88], 0]], ["$x8", ["nxt", ["$x6", "c2", 0], "prv", ["$x6", "c2", 8], "fn", ["$x6", "c2", 120], "fp", ["$x6", "c2", 128], "rem", ["-", ["load", "i64", ["i64->ptr", "sb"], 32], 1]], ["$x12", "prv", ["store", "i64", ["i64->ptr", "prv"], 0, "nxt"], ["store", "i64", ["i64->ptr", "whd"], 0, "nxt"]], ["$x12", "nxt", ["store", "i64", ["i64->ptr", "nxt"], 8, "prv"]], ["if", ["!=", "fp", 0], ["store", "i64", ["i64->ptr", "fp"], 120, "fn"], ["if", ["==", ["load", "i64", ["i64->ptr", "slot"], 8], "c2"], ["store", "i64", ["i64->ptr", "slot"], 8, "fn"]]], ["if", ["!=", "fn", 0], ["store", "i64", ["i64->ptr", "fn"], 128, "fp"]], ["$x3", ["i64->ptr", "c2"], 8, 0, 120, 0, 128, 0], ["if", ["==", "rem", 0], ["progn", ["store-rel", "i64", ["i64->ptr", "sb"], 80, 0], ["store-rel", "i64", ["i64->ptr", "sb"], 40, 0]]], ["store-rel", "i64", ["i64->ptr", "sb"], 32, "rem"]], ["call-void", "rt_acr_reactor_unlink_locked", "whd", "c2"]], ["$x3", ["i64->ptr", "c2"], 48, "rev", 0, "w_ready"], ["set!", "w_ready", "c2"]]]
+                                                            ],
+                                                            ["set!", "c2", "n2"]
+                                                        ]
+                                                    ],
+                                                    [
+                                                        "if",
+                                                        ["and", ["!=", "et", 0], ["!=", ["and", "rev", 8219], 0]],
+                                                        [
+                                                            "$x8",
+                                                            ["epp", ["+", "slot", 4], "e1", ["$x29", ["i64->ptr", "epp"], 0]],
+                                                            [
+                                                                "store-rel",
+                                                                "i32",
+                                                                ["i64->ptr", "epp"],
+                                                                0,
+                                                                ["trunc", "i32", ["or", ["or", ["and", ["+", "e1", 1], 2147483647], ["and", "e1", 2147483648]], ["$x12", ["and", "rev", 8218], 2147483648, 0]]]
+                                                            ]
+                                                        ]
+                                                    ],
+                                                    [
+                                                        "$x12",
+                                                        "et",
+                                                        [
+                                                            "store",
+                                                            "i32",
+                                                            ["i64->ptr", "sp"],
+                                                            0,
+                                                            [
+                                                                "trunc",
+                                                                "i32",
+                                                                ["or", ["or", "st", ["$x13", "taken", ["and", "rev", 24], 0]], ["and", ["and", "rev", 5], ["xor", "taken", -1]]]
+                                                            ]
+                                                        ],
+                                                        ["$x12", "matched", ["call-void", "rt_acr_reactor_rearm_or_del_locked", "whd", "epfd", "wfd"]]
+                                                    ]
                                                 ]
                                             ]
                                         ]
@@ -2679,27 +2445,25 @@ private func xaAcrReactorCoreDispatchRoutines() -> Any? {
                                 ]
                             ]
                         ]
-                    ]
-                ]
-            ],
-            ["set!", "ep", ["+", "ep", ["if", ["==", ["arch-id"], 0], 12, 16]]],
-            ["set!", "i", ["+", "i", 1]]
-        ],
-        ["ret", "w_ready", "drain"]
-    ]]], [
+                    ],
+                    ["$x23", "ep", ["if", ["==", ["arch-id"], 0], 12, 16]],
+                    ["set!", "i", ["+", "i", 1]]
+                ],
+                ["ret", "w_ready", "drain"]
+            ]
+        ]
+    ], [
         "routine",
         "rt_acr_reactor_dispatch",
-        [["sb", "i64"], ["ev_buf", "i64"], ["n", "i64"]],
-        "->",
-        ["i64"],
-        ["attrs", "noguard"],
+        [["$x7", "sb", "ev_buf", "n"]],
+        "i64",
         ["call-void", "rt_spin_lock", "sb"],
         [
             "let-mv",
             [["wake", "i64"], ["info", "i64"]],
             ["call", "rt_acr_reactor_dispatch_locked", "sb", "ev_buf", "n", 0],
             ["call-void", "rt_spin_unlock", "sb"],
-            ["if", ["!=", "wake", 0], ["call-void", "rt_acr_reactor_wake_list", "wake"]],
+            ["$x12", "wake", ["call-void", "rt_acr_reactor_wake_list", "wake"]],
             ["ret", "info"]
         ]
     ]]
@@ -3320,14 +3084,12 @@ private func xaAcrReactorCoreWaitFdRoutines() -> Any? {
             "routine",
             "rt_acr_uring_test_stat",
             [["which", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["if", ["==", "which", 5], ["tailcall", "rt_acr_uring_probe_multi"]],
+            "i64",
+            ["$x16", ["==", "which", 5], "rt_acr_uring_probe_multi"],
             [
-                "if",
+                "$x14",
                 ["==", "which", 8],
-                ["ret", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_uring_eexist"]], 0]]
+                ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_uring_eexist"]], 0]
             ],
             [
                 "if",
@@ -3339,26 +3101,30 @@ private func xaAcrReactorCoreWaitFdRoutines() -> Any? {
                 ["ret", 0]
             ],
             [
-                "let",
+                "$x9",
                 [
-                    ["ws", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_wshards"]], 0]],
-                    ["nw", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_nwshards"]], 0]],
-                    ["i", "i64", 0],
-                    ["n", "i64", 0]
+                    "ws",
+                    ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_wshards"]], 0],
+                    "nw",
+                    ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_nwshards"]], 0],
+                    "i",
+                    0,
+                    "n",
+                    0
                 ],
                 [
                     "while",
                     ["and", ["!=", "ws", 0], ["<", "i", "nw"]],
                     [
-                        "let",
-                        [["sb", "i64", ["+", "ws", ["shl", "i", 7]]]],
+                        "$x9",
+                        ["sb", ["+", "ws", ["shl", "i", 7]]],
                         ["call-void", "rt_spin_lock", "sb"],
                         [
                             "let",
                             [["r", "i64", ["load", "i64", ["i64->ptr", "sb"], 48]]],
                             [
-                                "if",
-                                ["!=", "r", 0],
+                                "$x12",
+                                "r",
                                 [
                                     "if",
                                     ["or", ["==", "which", 7], ["==", "which", 11]],
@@ -3375,21 +3141,16 @@ private func xaAcrReactorCoreWaitFdRoutines() -> Any? {
                                         "if",
                                         [">=", "which", 9],
                                         [
-                                            "set!",
+                                            "$x23",
                                             "n",
                                             [
-                                                "+",
-                                                "n",
+                                                "$x6",
+                                                "r",
                                                 [
-                                                    "load",
-                                                    "i64",
-                                                    ["i64->ptr", "r"],
-                                                    [
-                                                        "if",
-                                                        ["==", "which", 12],
-                                                        264,
-                                                        ["if", ["==", "which", 13], 312, ["+", 248, ["shl", ["-", "which", 9], 3]]]
-                                                    ]
+                                                    "if",
+                                                    ["==", "which", 12],
+                                                    264,
+                                                    ["if", ["==", "which", 13], 312, ["+", 248, ["shl", ["-", "which", 9], 3]]]
                                                 ]
                                             ]
                                         ],
@@ -3397,33 +3158,16 @@ private func xaAcrReactorCoreWaitFdRoutines() -> Any? {
                                             "if",
                                             [">=", "which", 4],
                                             [
-                                                "let",
-                                                [["sp", "i64", ["load", "i64", ["i64->ptr", "r"], 184]]],
+                                                "$x9",
+                                                ["sp", ["$x6", "r", 184]],
                                                 [
                                                     "while",
                                                     ["!=", "sp", 0],
-                                                    [
-                                                        "if",
-                                                        ["or", ["==", "which", 4], ["!=", ["load", "i64", ["i64->ptr", "sp"], 56], 0]],
-                                                        ["set!", "n", ["+", "n", 1]]
-                                                    ],
-                                                    ["set!", "sp", ["load", "i64", ["i64->ptr", "sp"], 40]]
+                                                    ["$x15", ["or", ["==", "which", 4], ["!=", ["$x6", "sp", 56], 0]], "n", ["+", "n", 1]],
+                                                    ["set!", "sp", ["$x6", "sp", 40]]
                                                 ]
                                             ],
-                                            [
-                                                "set!",
-                                                "n",
-                                                [
-                                                    "+",
-                                                    "n",
-                                                    [
-                                                        "if",
-                                                        ["==", "which", 0],
-                                                        1,
-                                                        ["load", "i64", ["i64->ptr", "r"], ["+", 184, ["shl", "which", 3]]]
-                                                    ]
-                                                ]
-                                            ]
+                                            ["$x23", "n", ["$x13", "which", 1, ["$x6", "r", ["+", 184, ["shl", "which", 3]]]]]
                                         ]
                                     ]
                                 ]
@@ -3440,45 +3184,49 @@ private func xaAcrReactorCoreWaitFdRoutines() -> Any? {
             "routine",
             "rt_acr_uring_shards",
             nil,
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
+            "i64",
             [
                 "if",
                 ["==", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_inited"]], 0], 0],
                 ["ret", 0]
             ],
             [
-                "let",
+                "$x9",
                 [
-                    ["base", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_shard_base"]], 0]],
-                    ["ns", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_nshards"]], 0]],
-                    ["i", "i64", 0],
-                    ["n", "i64", 0]
+                    "base",
+                    ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_shard_base"]], 0],
+                    "ns",
+                    ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_nshards"]], 0],
+                    "i",
+                    0,
+                    "n",
+                    0
                 ],
                 [
                     "while",
                     ["<", "i", "ns"],
                     [
-                        "if",
-                        ["!=", ["load-acq", "i64", ["i64->ptr", ["+", "base", ["shl", "i", 7]]], 40], 0],
+                        "$x12",
+                        ["load-acq", "i64", ["i64->ptr", ["+", "base", ["shl", "i", 7]]], 40],
                         ["set!", "n", ["+", "n", 1]]
                     ],
                     ["set!", "i", ["+", "i", 1]]
                 ],
                 [
-                    "let",
+                    "$x9",
                     [
-                        ["ws", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_wshards"]], 0]],
-                        ["nw", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_nwshards"]], 0]]
+                        "ws",
+                        ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_wshards"]], 0],
+                        "nw",
+                        ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_nwshards"]], 0]
                     ],
                     ["set!", "i", 0],
                     [
                         "while",
                         ["and", ["!=", "ws", 0], ["<", "i", "nw"]],
                         [
-                            "if",
-                            ["!=", ["load-acq", "i64", ["i64->ptr", ["+", "ws", ["shl", "i", 7]]], 48], 0],
+                            "$x12",
+                            ["load-acq", "i64", ["i64->ptr", ["+", "ws", ["shl", "i", 7]]], 48],
                             ["set!", "n", ["+", "n", 1]]
                         ],
                         ["set!", "i", ["+", "i", 1]]
@@ -3490,22 +3238,19 @@ private func xaAcrReactorCoreWaitFdRoutines() -> Any? {
         [
             "routine",
             "rt_acr_reactor_wait_fd_key",
-            [["fd", "i64"], ["events_mask", "i64"], ["timeout_ms", "i64"], ["close_key", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
+            [["$x7", "fd", "events_mask", "timeout_ms", "close_key"]],
+            "i64",
             ["if", ["<", "fd", 0], ["ret", -9]],
             [
-                "if",
-                ["==", "timeout_ms", 0],
+                "$x13",
+                "timeout_ms",
                 [
                     "let",
                     [["pfd", "ptr", ["alloca", 8]], ["ts", "ptr", ["alloca", 16]]],
                     ["store", "i32", "pfd", 0, ["trunc", "i32", "fd"]],
                     ["store", "i16", "pfd", 4, ["trunc", "i16", "events_mask"]],
                     ["store", "i16", "pfd", 6, ["trunc", "i16", 0]],
-                    ["store", "i64", "ts", 0, 0],
-                    ["store", "i64", "ts", 8, 0],
+                    ["$x3", "ts", 0, 0, 8, 0],
                     [
                         "let",
                         [["prc", "i64", ["sys", "ppoll", ["ptr->i64", "pfd"], 1, ["ptr->i64", "ts"], 0, 8]]],
@@ -3529,8 +3274,8 @@ private func xaAcrReactorCoreWaitFdRoutines() -> Any? {
                         [["now", "i64", ["call", "rt_acr_now_ns"]]],
                         ["if", ["<", "now", 0], ["ret", "now"]],
                         [
-                            "let",
-                            [["tc", "i64", ["if", [">", "timeout_ms", 86400000], 86400000, "timeout_ms"]]],
+                            "$x9",
+                            ["tc", ["if", [">", "timeout_ms", 86400000], 86400000, "timeout_ms"]],
                             ["set!", "dl", ["+", "now", ["*", "tc", 1000000]]]
                         ]
                     ]
@@ -3541,10 +3286,8 @@ private func xaAcrReactorCoreWaitFdRoutines() -> Any? {
         [
             "routine",
             "rt_acr_reactor_wait_fd_dl",
-            [["fd", "i64"], ["events_mask", "i64"], ["dl_ns", "i64"], ["close_key", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
+            [["$x7", "fd", "events_mask", "dl_ns", "close_key"]],
+            "i64",
             ["if", ["<", "fd", 0], ["ret", -9]],
             [
                 "tailcall",
@@ -3560,10 +3303,8 @@ private func xaAcrReactorCoreWaitFdRoutines() -> Any? {
         [
             "routine",
             "rt_acr_reactor_wait_fd_tok",
-            [["fd", "i64"], ["events_mask", "i64"], ["dl_ns", "i64"], ["close_key", "i64"], ["dtok", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
+            [["$x7", "fd", "events_mask", "dl_ns", "close_key", "dtok"]],
+            "i64",
             ["if", ["<", "fd", 0], ["ret", -9]],
             [
                 "tailcall",
@@ -3573,16 +3314,14 @@ private func xaAcrReactorCoreWaitFdRoutines() -> Any? {
                 ["if", ["<", "dl_ns", 0], 0, "dl_ns"],
                 "close_key",
                 0,
-                ["or", 1, ["shl", "dtok", 1]]
+                ["$x20", 1, "dtok", 1]
             ]
         ],
         [
             "routine",
             "rt_acr_reactor_wait_fd_rel",
-            [["fd", "i64"], ["events_mask", "i64"], ["rel_p", "i64"], ["close_key", "i64"], ["dtok", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
+            [["$x7", "fd", "events_mask", "rel_p", "close_key", "dtok"]],
+            "i64",
             ["if", ["<", "fd", 0], ["ret", -9]],
             [
                 "tailcall",
@@ -3592,20 +3331,13 @@ private func xaAcrReactorCoreWaitFdRoutines() -> Any? {
                 ["-", 0, "rel_p"],
                 "close_key",
                 0,
-                ["or", 1, ["shl", "dtok", 1]]
+                ["$x20", 1, "dtok", 1]
             ]
         ],
         [
             "routine",
             "rt_acr_reactor_wait_op",
-            [
-                ["fd", "i64"],
-                ["events_mask", "i64"],
-                ["deadline", "i64"],
-                ["tmo_ms", "i64"],
-                ["close_key", "i64"],
-                ["key2", "i64"]
-            ],
+            [["$x7", "fd", "events_mask", "deadline", "tmo_ms", "close_key", "key2"]],
             "->",
             ["i64", "i64"],
             ["attrs", "noguard"],
@@ -3614,14 +3346,8 @@ private func xaAcrReactorCoreWaitFdRoutines() -> Any? {
                 "if",
                 ["<", "tmo_ms", 0],
                 [
-                    "let",
-                    [
-                        [
-                            "r0",
-                            "i64",
-                            ["call", "rt_acr_reactor_wait_impl", "fd", "events_mask", 0, "close_key", "key2", 1]
-                        ]
-                    ],
+                    "$x9",
+                    ["r0", ["call", "rt_acr_reactor_wait_impl", "fd", "events_mask", 0, "close_key", "key2", 1]],
                     ["ret", "r0", "deadline"]
                 ]
             ],
@@ -3631,14 +3357,8 @@ private func xaAcrReactorCoreWaitFdRoutines() -> Any? {
                 ["call", "rt_acr_net_wait_dl", "deadline", "tmo_ms"],
                 ["if", ["<", "w2", 0], ["ret", 0, "deadline"]],
                 [
-                    "let",
-                    [
-                        [
-                            "r2",
-                            "i64",
-                            ["call", "rt_acr_reactor_wait_impl", "fd", "events_mask", "w2", "close_key", "key2", 1]
-                        ]
-                    ],
+                    "$x9",
+                    ["r2", ["call", "rt_acr_reactor_wait_impl", "fd", "events_mask", "w2", "close_key", "key2", 1]],
                     ["ret", "r2", "d2"]
                 ]
             ]
@@ -3648,289 +3368,229 @@ private func xaAcrReactorCoreWaitFdRoutines() -> Any? {
 
 /// Emit epoll waiter linking, the wait core and waiter publication.
 private func xaAcrReactorCorePublishRoutines() -> Any? {
-    return [[
-        "routine",
-        "rt_acr_reactor_epoll_link_locked",
-        [["sb", "i64"], ["w", "i64"], ["persist", "i64"]],
-        "->",
-        ["i64"],
-        ["attrs", "noguard"],
+    return [
         [
-            "if",
-            ["<", ["load", "i64", ["i64->ptr", "w"], 16], 0],
-            ["progn", ["call-void", "rt_acr_reactor_link_locked", ["+", "sb", 24], "w"], ["ret", 0]]
-        ],
-        [
-            "let*",
+            "routine",
+            "rt_acr_reactor_epoll_link_locked",
+            [["$x7", "sb", "w", "persist"]],
+            "i64",
             [
-                ["epfd", "i64", ["load", "i64", ["i64->ptr", "sb"], 8]],
-                ["whd", "i64", ["+", "sb", 24]],
-                ["fd", "i64", ["load", "i64", ["i64->ptr", "w"], 16]],
-                ["events", "i64", ["load", "i64", ["i64->ptr", "w"], 24]],
-                ["ev", "i64", ["ptr->i64", ["alloca", 16]]]
+                "$x11",
+                ["<", ["load", "i64", ["i64->ptr", "w"], 16], 0],
+                ["call-void", "rt_acr_reactor_link_locked", ["+", "sb", 24], "w"],
+                ["ret", 0]
             ],
             [
-                "if",
-                ["or", ["!=", "persist", 0], ["!=", ["call", "rt_acr_reactor_fd_et_locked", "fd"], 0]],
+                "$x8",
                 [
-                    "let*",
+                    "epfd",
+                    ["load", "i64", ["i64->ptr", "sb"], 8],
+                    "whd",
+                    ["+", "sb", 24],
+                    "fd",
+                    ["load", "i64", ["i64->ptr", "w"], 16],
+                    "events",
+                    ["load", "i64", ["i64->ptr", "w"], 24],
+                    "ev",
+                    ["ptr->i64", ["alloca", 16]]
+                ],
+                [
+                    "if",
+                    ["or", ["!=", "persist", 0], ["!=", ["call", "rt_acr_reactor_fd_et_locked", "fd"], 0]],
                     [
+                        "$x8",
                         [
                             "fdst",
-                            "i64",
                             [
                                 "if",
                                 ["u<", "fd", 1048576],
                                 ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_fdst"]], 0],
                                 0
+                            ],
+                            "sp",
+                            ["if", ["!=", "fdst", 0], ["+", "fdst", ["shl", "fd", 6]], 0],
+                            "st",
+                            ["if", ["==", "sp", 0], 0, ["zext", "i64", ["load", "i32", ["i64->ptr", "sp"], 0]]]
+                        ],
+                        ["if", ["==", "sp", 0], ["ret", -9]],
+                        [
+                            "$x13",
+                            ["and", "st", 128],
+                            [
+                                "$x8",
+                                ["g1", ["and", ["+", ["shr", "st", 8], 1], 16777215], "gen", ["if", ["==", "g1", 0], 1, "g1"]],
+                                ["call-void", "rt_acr_reactor_pack_ev", "ev", 2147491847, ["$x28", "gen", 32, ["+", "fd", 1]]],
+                                [
+                                    "$x9",
+                                    ["rc", ["call", "rt_acr_sys_epoll_ctl", "epfd", 1, "fd", "ev"]],
+                                    ["$x15", ["==", "rc", -17], "rc", ["call", "rt_acr_sys_epoll_ctl", "epfd", 3, "fd", "ev"]],
+                                    ["if", ["<", "rc", 0], ["ret", "rc"]]
+                                ],
+                                [
+                                    "store-rel",
+                                    "i32",
+                                    ["i64->ptr", "sp"],
+                                    4,
+                                    ["trunc", "i32", ["and", ["+", ["$x29", ["i64->ptr", "sp"], 4], 1], 2147483647]]
+                                ],
+                                ["set!", "st", ["or", ["shl", "gen", 8], ["or", 128, ["and", "st", 32]]]],
+                                ["store", "i32", ["i64->ptr", "sp"], 0, ["trunc", "i32", "st"]]
                             ]
                         ],
-                        ["sp", "i64", ["if", ["!=", "fdst", 0], ["+", "fdst", ["shl", "fd", 6]], 0]],
                         [
-                            "st",
-                            "i64",
-                            ["if", ["==", "sp", 0], 0, ["zext", "i64", ["load", "i32", ["i64->ptr", "sp"], 0]]]
-                        ]
-                    ],
-                    ["if", ["==", "sp", 0], ["ret", -9]],
-                    [
-                        "if",
-                        ["==", ["and", "st", 128], 0],
-                        [
-                            "let*",
+                            "$x8",
+                            ["mask", ["or", ["and", "events", 5], 24], "ready", ["and", "st", "mask"]],
                             [
-                                ["g1", "i64", ["and", ["+", ["shr", "st", 8], 1], 16777215]],
-                                ["gen", "i64", ["if", ["==", "g1", 0], 1, "g1"]]
-                            ],
-                            [
-                                "call-void",
-                                "rt_acr_reactor_pack_ev",
-                                "ev",
-                                2147491847,
-                                ["or", ["shl", "gen", 32], ["+", "fd", 1]]
-                            ],
-                            [
-                                "let",
-                                [["rc", "i64", ["call", "rt_acr_sys_epoll_ctl", "epfd", 1, "fd", "ev"]]],
-                                [
-                                    "if",
-                                    ["==", "rc", -17],
-                                    ["set!", "rc", ["call", "rt_acr_sys_epoll_ctl", "epfd", 3, "fd", "ev"]]
-                                ],
-                                ["if", ["<", "rc", 0], ["ret", "rc"]]
-                            ],
-                            [
-                                "store-rel",
-                                "i32",
-                                ["i64->ptr", "sp"],
-                                4,
-                                [
-                                    "trunc",
-                                    "i32",
-                                    ["and", ["+", ["zext", "i64", ["load", "i32", ["i64->ptr", "sp"], 4]], 1], 2147483647]
-                                ]
-                            ],
-                            ["set!", "st", ["or", ["shl", "gen", 8], ["or", 128, ["and", "st", 32]]]],
-                            ["store", "i32", ["i64->ptr", "sp"], 0, ["trunc", "i32", "st"]]
-                        ]
-                    ],
-                    [
-                        "let*",
-                        [["mask", "i64", ["or", ["and", "events", 5], 24]], ["ready", "i64", ["and", "st", "mask"]]],
-                        [
-                            "if",
-                            ["!=", "ready", 0],
-                            [
-                                "progn",
+                                "$x11",
+                                ["!=", "ready", 0],
                                 ["store", "i32", ["i64->ptr", "sp"], 0, ["trunc", "i32", ["and", "st", ["xor", "mask", -1]]]],
                                 ["ret", "ready"]
                             ]
-                        ]
-                    ],
-                    [
-                        "let",
-                        [
-                            ["old_hd", "i64", ["load", "i64", ["i64->ptr", "whd"], 0]],
-                            ["fh", "i64", ["load", "i64", ["i64->ptr", "sp"], 8]],
-                            ["owner", "i64", ["load", "i64", ["i64->ptr", "sb"], 64]]
                         ],
-                        ["store", "i64", ["i64->ptr", "w"], 0, "old_hd"],
-                        ["store", "i64", ["i64->ptr", "w"], 8, 0],
-                        ["if", ["!=", "old_hd", 0], ["store", "i64", ["i64->ptr", "old_hd"], 8, "w"]],
-                        ["store", "i64", ["i64->ptr", "whd"], 0, "w"],
-                        ["store", "i64", ["i64->ptr", "w"], 120, "fh"],
-                        ["store", "i64", ["i64->ptr", "w"], 128, 0],
-                        ["if", ["!=", "fh", 0], ["store", "i64", ["i64->ptr", "fh"], 128, "w"]],
-                        ["store", "i64", ["i64->ptr", "sp"], 8, "w"],
                         [
-                            "if",
-                            ["!=", "owner", 0],
+                            "$x9",
                             [
-                                "let",
-                                [["cw", "i64", ["load", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 122896]], 0]]],
+                                "old_hd",
+                                ["$x6", "whd", 0],
+                                "fh",
+                                ["load", "i64", ["i64->ptr", "sp"], 8],
+                                "owner",
+                                ["load", "i64", ["i64->ptr", "sb"], 64]
+                            ],
+                            ["$x3", ["i64->ptr", "w"], 0, "old_hd", 8, 0],
+                            ["if", ["!=", "old_hd", 0], ["store", "i64", ["i64->ptr", "old_hd"], 8, "w"]],
+                            ["store", "i64", ["i64->ptr", "whd"], 0, "w"],
+                            ["$x3", ["i64->ptr", "w"], 120, "fh", 128, 0],
+                            ["if", ["!=", "fh", 0], ["store", "i64", ["i64->ptr", "fh"], 128, "w"]],
+                            ["store", "i64", ["i64->ptr", "sp"], 8, "w"],
+                            [
+                                "$x12",
+                                "owner",
                                 [
-                                    "if",
-                                    ["and", ["!=", "cw", 0], ["==", ["+", ["load", "i64", ["i64->ptr", "cw"], 72], 1], "owner"]],
-                                    ["store-rel", "i64", ["i64->ptr", "sb"], 32, ["+", ["load", "i64", ["i64->ptr", "sb"], 32], 1]],
-                                    ["xadd", "i64", ["i64->ptr", "sb"], 32, 1]
+                                    "let",
+                                    [["cw", "i64", ["load", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 122896]], 0]]],
+                                    [
+                                        "if",
+                                        ["and", ["!=", "cw", 0], ["==", ["+", ["load", "i64", ["i64->ptr", "cw"], 72], 1], "owner"]],
+                                        ["store-rel", "i64", ["i64->ptr", "sb"], 32, ["+", ["load", "i64", ["i64->ptr", "sb"], 32], 1]],
+                                        ["xadd", "i64", ["i64->ptr", "sb"], 32, 1]
+                                    ]
                                 ]
                             ]
                         ]
+                    ],
+                    [
+                        "$x9",
+                        ["comb", "events", "gen", 0],
+                        [
+                            "let-mv",
+                            [["s0", "i64"], ["noff", "i64"]],
+                            ["call", "rt_acr_reactor_fd_iter", "whd", "fd"],
+                            [
+                                "$x9",
+                                ["scan", "s0"],
+                                [
+                                    "while",
+                                    ["!=", "scan", 0],
+                                    [
+                                        "$x11",
+                                        [
+                                            "and",
+                                            ["==", ["load", "i64", ["i64->ptr", "scan"], 16], "fd"],
+                                            ["==", ["$x6", "scan", 112], 0]
+                                        ],
+                                        ["$x10", "comb", ["or", "comb", ["$x6", "scan", 24]], "gen", ["$x6", "scan", 136]]
+                                    ],
+                                    ["set!", "scan", ["$x6", ["+", "scan", "noff"], 0]]
+                                ]
+                            ]
+                        ],
+                        [
+                            "$x13",
+                            "gen",
+                            [
+                                "progn",
+                                ["set!", "gen", ["or", ["and", ["+", ["$x6", "sb", 120], 1], 1073741823], 1073741824]],
+                                ["store", "i64", ["i64->ptr", "sb"], 120, "gen"]
+                            ]
+                        ],
+                        ["store", "i64", ["i64->ptr", "w"], 136, "gen"],
+                        [
+                            "call-void",
+                            "rt_acr_reactor_pack_ev",
+                            "ev",
+                            ["or", "comb", 1073741824],
+                            ["$x28", "gen", 32, ["+", "fd", 1]]
+                        ],
+                        [
+                            "$x9",
+                            ["rc", ["call", "rt_acr_sys_epoll_ctl", "epfd", 1, "fd", "ev"]],
+                            ["$x15", ["==", "rc", -17], "rc", ["call", "rt_acr_sys_epoll_ctl", "epfd", 3, "fd", "ev"]],
+                            ["if", ["<", "rc", 0], ["ret", "rc"]]
+                        ],
+                        ["call-void", "rt_acr_reactor_link_locked", "whd", "w"]
                     ]
                 ],
-                [
-                    "let",
-                    [["comb", "i64", "events"], ["gen", "i64", 0]],
-                    [
-                        "let-mv",
-                        [["s0", "i64"], ["noff", "i64"]],
-                        ["call", "rt_acr_reactor_fd_iter", "whd", "fd"],
-                        [
-                            "let",
-                            [["scan", "i64", "s0"]],
-                            [
-                                "while",
-                                ["!=", "scan", 0],
-                                [
-                                    "if",
-                                    [
-                                        "and",
-                                        ["==", ["load", "i64", ["i64->ptr", "scan"], 16], "fd"],
-                                        ["==", ["load", "i64", ["i64->ptr", "scan"], 112], 0]
-                                    ],
-                                    [
-                                        "progn",
-                                        ["set!", "comb", ["or", "comb", ["load", "i64", ["i64->ptr", "scan"], 24]]],
-                                        ["set!", "gen", ["load", "i64", ["i64->ptr", "scan"], 136]]
-                                    ]
-                                ],
-                                ["set!", "scan", ["load", "i64", ["i64->ptr", ["+", "scan", "noff"]], 0]]
-                            ]
-                        ]
-                    ],
-                    [
-                        "if",
-                        ["==", "gen", 0],
-                        [
-                            "progn",
-                            [
-                                "set!",
-                                "gen",
-                                ["or", ["and", ["+", ["load", "i64", ["i64->ptr", "sb"], 120], 1], 1073741823], 1073741824]
-                            ],
-                            ["store", "i64", ["i64->ptr", "sb"], 120, "gen"]
-                        ]
-                    ],
-                    ["store", "i64", ["i64->ptr", "w"], 136, "gen"],
-                    [
-                        "call-void",
-                        "rt_acr_reactor_pack_ev",
-                        "ev",
-                        ["or", "comb", 1073741824],
-                        ["or", ["shl", "gen", 32], ["+", "fd", 1]]
-                    ],
-                    [
-                        "let",
-                        [["rc", "i64", ["call", "rt_acr_sys_epoll_ctl", "epfd", 1, "fd", "ev"]]],
-                        [
-                            "if",
-                            ["==", "rc", -17],
-                            ["set!", "rc", ["call", "rt_acr_sys_epoll_ctl", "epfd", 3, "fd", "ev"]]
-                        ],
-                        ["if", ["<", "rc", 0], ["ret", "rc"]]
-                    ],
-                    ["call-void", "rt_acr_reactor_link_locked", "whd", "w"]
-                ]
-            ],
-            ["ret", 0]
-        ]
-    ], [
-        "routine",
-        "rt_acr_reactor_wait_impl",
-        [
-            ["fd", "i64"],
-            ["events_mask", "i64"],
-            ["dl0", "i64"],
-            ["close_key", "i64"],
-            ["key2", "i64"],
-            ["persist", "i64"]
+                ["ret", 0]
+            ]
         ],
-        "->",
-        ["i64"],
-        ["attrs", "noguard"],
         [
-            "if",
-            ["==", "key2", 0],
-            ["tailcall", "rt_acr_reactor_wait_park", "fd", "events_mask", "dl0", "close_key", 0, "persist"]
-        ],
-        ["xadd", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_k2n"]], 0, 1],
-        ["fence"],
-        [
-            "let",
+            "routine",
+            "rt_acr_reactor_wait_impl",
+            [["$x7", "fd", "events_mask", "dl0", "close_key", "key2", "persist"]],
+            "i64",
             [
+                "$x13",
+                "key2",
+                ["tailcall", "rt_acr_reactor_wait_park", "fd", "events_mask", "dl0", "close_key", 0, "persist"]
+            ],
+            ["xadd", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_k2n"]], 0, 1],
+            ["fence"],
+            [
+                "$x9",
                 [
                     "r",
-                    "i64",
                     ["call", "rt_acr_reactor_wait_park", "fd", "events_mask", "dl0", "close_key", "key2", "persist"]
-                ]
-            ],
-            ["xadd", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_k2n"]], 0, -1],
-            ["ret", "r"]
-        ]
-    ], [
-        "routine",
-        "rt_acr_reactor_publish_wait",
-        [["sb", "i64"], ["owner", "i64"], ["dl", "i64"], ["on_ring", "i64"]],
-        "->",
-        nil,
-        ["attrs", "noguard"],
+                ],
+                ["xadd", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_k2n"]], 0, -1],
+                ["ret", "r"]
+            ]
+        ],
         [
-            "let",
+            "routine",
+            "rt_acr_reactor_publish_wait",
+            [["$x7", "sb", "owner", "dl", "on_ring"]],
+            "->",
+            nil,
+            ["attrs", "noguard"],
             [
-                ["earlier", "i64", 0],
-                ["kick", "i64", 0],
-                ["target", "i64", 0],
-                ["mode", "i64", 0],
-                ["wake_peer", "i64", 0]
-            ],
-            [
-                "let*",
+                "$x9",
+                ["earlier", 0, "kick", 0, "target", 0, "mode", 0, "wake_peer", 0],
                 [
+                    "$x8",
                     [
                         "cw",
-                        "i64",
-                        [
-                            "if",
-                            ["==", "owner", 0],
-                            0,
-                            ["load", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 122896]], 0]
-                        ]
-                    ],
-                    [
+                        ["$x13", "owner", 0, ["load", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 122896]], 0]],
                         "local",
-                        "i64",
                         [
                             "if",
                             ["and", ["!=", "cw", 0], ["==", ["+", ["load", "i64", ["i64->ptr", "cw"], 72], 1], "owner"]],
                             1,
                             0
                         ]
-                    ]
-                ],
-                [
-                    "if",
-                    ["!=", "dl", 0],
+                    ],
                     [
-                        "let*",
+                        "$x12",
+                        "dl",
                         [
-                            ["hint", "ptr", ["i64->ptr", ["+", "sb", ["if", ["==", "owner", 0], 32, 40]]]],
-                            ["old", "i64", ["load", "i64", "hint", 0]]
-                        ],
-                        [
-                            "if",
-                            ["or", ["==", "old", 0], ["<", "dl", "old"]],
+                            "let*",
                             [
-                                "progn",
+                                ["hint", "ptr", ["i64->ptr", ["+", "sb", ["$x13", "owner", 32, 40]]]],
+                                ["old", "i64", ["load", "i64", "hint", 0]]
+                            ],
+                            [
+                                "$x11",
+                                ["or", ["==", "old", 0], ["<", "dl", "old"]],
                                 ["set!", "earlier", 1],
                                 [
                                     "if",
@@ -3940,37 +3600,33 @@ private func xaAcrReactorCorePublishRoutines() -> Any? {
                                 ]
                             ]
                         ]
-                    ]
-                ],
-                [
-                    "if",
-                    ["==", "owner", 0],
-                    ["set!", "kick", ["if", ["==", "on_ring", 0], "earlier", 0]],
+                    ],
                     [
-                        "if",
-                        ["==", "local", 0],
+                        "$x13",
+                        "owner",
+                        ["set!", "kick", ["$x13", "on_ring", "earlier", 0]],
                         [
-                            "let",
-                            [["warr", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_workers_ptr"]], 0]]],
+                            "$x13",
+                            "local",
                             [
-                                "if",
-                                ["!=", "warr", 0],
+                                "let",
+                                [["warr", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_workers_ptr"]], 0]]],
                                 [
-                                    "progn",
-                                    ["set!", "target", ["+", "warr", ["*", ["-", "owner", 1], 192]]],
-                                    ["store-rel", "i64", ["i64->ptr", "sb"], 80, ["or", ["load", "i64", ["i64->ptr", "sb"], 80], 1]],
-                                    ["set!", "wake_peer", 1],
+                                    "$x12",
+                                    "warr",
                                     [
-                                        "let",
-                                        [["sleep_mode", "i64", ["load-acq", "i64", ["i64->ptr", "target"], 176]]],
+                                        "progn",
+                                        ["set!", "target", ["+", "warr", ["*", ["-", "owner", 1], 192]]],
+                                        ["store-rel", "i64", ["i64->ptr", "sb"], 80, ["or", ["load", "i64", ["i64->ptr", "sb"], 80], 1]],
+                                        ["set!", "wake_peer", 1],
                                         [
-                                            "if",
-                                            ["==", "sleep_mode", 1],
-                                            ["set!", "mode", ["call", "rt_acr_claim_worker_wake_ex", "target"]],
+                                            "$x9",
+                                            ["sleep_mode", ["load-acq", "i64", ["i64->ptr", "target"], 176]],
                                             [
                                                 "if",
-                                                ["==", "sleep_mode", 2],
-                                                ["set!", "kick", ["or", "earlier", ["if", ["==", "on_ring", 3], 1, 0]]]
+                                                ["==", "sleep_mode", 1],
+                                                ["set!", "mode", ["call", "rt_acr_claim_worker_wake_ex", "target"]],
+                                                ["$x15", ["==", "sleep_mode", 2], "kick", ["or", "earlier", ["if", ["==", "on_ring", 3], 1, 0]]]
                                             ]
                                         ]
                                     ]
@@ -3978,15 +3634,12 @@ private func xaAcrReactorCorePublishRoutines() -> Any? {
                             ]
                         ]
                     ]
-                ]
-            ],
-            ["call-void", "rt_spin_unlock", "sb"],
-            ["if", ["!=", "mode", 0], ["call-void", "rt_acr_signal_worker", "target", "mode"]],
-            [
-                "if",
-                ["!=", "wake_peer", 0],
+                ],
+                ["call-void", "rt_spin_unlock", "sb"],
+                ["if", ["!=", "mode", 0], ["call-void", "rt_acr_signal_worker", "target", "mode"]],
                 [
-                    "progn",
+                    "$x11",
+                    ["!=", "wake_peer", 0],
                     ["fence"],
                     [
                         "if",
@@ -3997,125 +3650,127 @@ private func xaAcrReactorCorePublishRoutines() -> Any? {
                         ],
                         ["call-void", "rt_acr_signal_sleeping_peer", "target"]
                     ]
-                ]
-            ],
-            [
-                "impl",
-                [
-                    "apple",
-                    [
-                        "if",
-                        ["!=", "kick", 0],
-                        ["call-void", "rt_acr_kqueue_wake", ["load", "i64", ["i64->ptr", "sb"], 8]]
-                    ]
                 ],
-                ["portable", ["if", ["!=", "kick", 0], ["call-void", "rt_acr_uring_kick", "sb"]]]
+                [
+                    "impl",
+                    [
+                        "apple",
+                        ["$x12", "kick", ["call-void", "rt_acr_kqueue_wake", ["load", "i64", ["i64->ptr", "sb"], 8]]]
+                    ],
+                    ["portable", ["$x12", "kick", ["call-void", "rt_acr_uring_kick", "sb"]]]
+                ]
             ]
         ]
-    ]]
+    ]
 }
 
 /// Return Alien-S v2 routines shared by the sharded reactor threads.
 func xaAcrReactorCoreRoutines() -> Any? {
-    return xaAcrReactorConcat(
-        [
-            xaAcrReactorCoreShardRoutines(),
-            xaAcrReactorCoreRouteRoutines(),
-            xaAcrReactorCoreHeapRoutines(),
-            xaAcrReactorCoreLinkRoutines(),
-            xaAcrReactorCoreFdstRoutines(),
-            xaAcrReactorCoreRepollRoutines(),
-            xaAcrReactorCorePollRoutines(),
-            xaAcrReactorCoreStalledRoutines(),
-            xaAcrReactorCoreStealRoutines(),
-            xaAcrReactorCoreCancelRoutines(),
-            xaAcrReactorCoreDispatchRoutines(),
-            xaAcrReactorCoreEnsureRoutines(),
-            xaAcrReactorCoreWaitFdRoutines(),
-            xaAcrReactorCorePublishRoutines()
-        ]
+    return xaAirRtW1nExpandList(
+        xaAcrReactorConcat(
+            [
+                xaAcrReactorCoreShardRoutines(),
+                xaAcrReactorCoreRouteRoutines(),
+                xaAcrReactorCoreHeapRoutines(),
+                xaAcrReactorCoreLinkRoutines(),
+                xaAcrReactorCoreFdstRoutines(),
+                xaAcrReactorCoreRepollRoutines(),
+                xaAcrReactorCorePollRoutines(),
+                xaAcrReactorCoreStalledRoutines(),
+                xaAcrReactorCoreStealRoutines(),
+                xaAcrReactorCoreCancelRoutines(),
+                xaAcrReactorCoreDispatchRoutines(),
+                xaAcrReactorCoreEnsureRoutines(),
+                xaAcrReactorCoreWaitFdRoutines(),
+                xaAcrReactorCorePublishRoutines()
+            ]
+        ),
+        nil,
+        xaAirRtW1nStmpl(),
+        nil
     )
 }
 
 /// Return the stack-pinned reactor wait_park routine (kept under the 150 LOC function cap).
 private func xaAcrReactorWaitParkRoutines() -> Any? {
-    return [["routine", "rt_acr_reactor_wait_park", [
-        ["fd", "i64"],
-        ["events_mask", "i64"],
-        ["dl0", "i64"],
-        ["close_key", "i64"],
-        ["key2", "i64"],
-        ["persist0", "i64"]
-    ], "->", ["i64"], ["attrs", "noguard"], [
+    return [["routine", "rt_acr_reactor_wait_park", [["$x7", "fd", "events_mask", "dl0", "close_key", "key2", "persist0"]], "i64", [
         "if",
         ["==", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_inited"]], 0], 0],
         ["call-void", "rt_acr_reactor_ensure"]
-    ], ["let*", [
-        ["persist", "i64", ["and", "persist0", 1]],
-        ["dtok", "i64", ["shr", "persist0", 1]],
-        ["rel_p", "i64", ["if", ["<", "dl0", 0], ["-", 0, "dl0"], 0]],
-        ["tns", "i64", ["if", ["!=", "rel_p", 0], ["load", "i64", ["i64->ptr", "rel_p"], 0], 0]],
-        ["act0", "i64", ["load", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 122888]], 0]],
-        ["act", "i64", ["if", ["!=", "act0", 0], "act0", ["call", "rt_acr_current_actor"]]],
-        ["dl", "i64", ["if", ["<=", "dl0", 0], 0, "dl0"]],
-        ["sb", "i64", ["call", "rt_acr_reactor_lock_route", "fd", "persist"]],
-        ["owner", "i64", ["load", "i64", ["i64->ptr", "sb"], 64]],
-        ["whd", "i64", ["+", "sb", 24]],
-        ["w", "i64", ["ptr->i64", ["alloca", 152]]]
-    ], ["if", ["!=", "rel_p", 0], ["store", "i64", ["i64->ptr", "rel_p"], 0, 0]], [
-        "if",
-        ["==", ["load-acq", "i64", ["i64->ptr", "act"], 192], 2],
+    ], [
+        "$x8",
         [
-            "progn",
+            "persist",
+            ["and", "persist0", 1],
+            "dtok",
+            ["shr", "persist0", 1],
+            "rel_p",
+            ["if", ["<", "dl0", 0], ["-", 0, "dl0"], 0],
+            "tns",
+            ["$x12", "rel_p", ["$x6", "rel_p", 0], 0],
+            "act0",
+            ["load", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 122888]], 0],
+            "act",
+            ["if", ["!=", "act0", 0], "act0", ["call", "rt_acr_current_actor"]],
+            "dl",
+            ["if", ["<=", "dl0", 0], 0, "dl0"],
+            "sb",
+            ["call", "rt_acr_reactor_lock_route", "fd", "persist"],
+            "owner",
+            ["load", "i64", ["i64->ptr", "sb"], 64],
+            "whd",
+            ["+", "sb", 24],
+            "w",
+            ["ptr->i64", ["alloca", 152]]
+        ],
+        ["$x12", "rel_p", ["store", "i64", ["i64->ptr", "rel_p"], 0, 0]],
+        [
+            "$x11",
+            ["==", ["load-acq", "i64", ["i64->ptr", "act"], 192], 2],
             ["call-void", "rt_spin_unlock", "sb"],
             ["call-void", "rt_acr_tcp_fd_unpin_cur"],
             ["ret", -4]
-        ]
-    ], [
-        "if",
-        ["!=", "close_key", 0],
+        ],
         [
-            "let",
-            [["ux_bit", "i64", ["shl", 1, 62]]],
+            "$x12",
+            "close_key",
             [
-                "if",
-                ["==", ["and", "close_key", "ux_bit"], 0],
+                "$x9",
+                ["ux_bit", ["shl", 1, 62]],
                 [
-                    "if",
+                    "$x13",
+                    ["and", "close_key", "ux_bit"],
                     [
-                        "or",
-                        ["<", "close_key", 1048577],
-                        ["u>", "close_key", 1152921504606846976],
-                        ["==", ["call", "rt_acr_tcp_fd_live_p", ["-", "close_key", 1]], 0]
-                    ],
-                    [
-                        "progn",
+                        "$x11",
+                        [
+                            "or",
+                            ["<", "close_key", 1048577],
+                            ["u>", "close_key", 1152921504606846976],
+                            ["==", ["call", "rt_acr_tcp_fd_live_p", ["-", "close_key", 1]], 0]
+                        ],
                         ["call-void", "rt_spin_unlock", "sb"],
                         ["call-void", "rt_acr_tcp_fd_unpin_cur"],
                         ["ret", -9]
-                    ]
-                ],
-                [
-                    "let",
-                    [["uh", "i64", ["-", ["and", "close_key", ["-", "ux_bit", 1]], 1]]],
+                    ],
                     [
-                        "if",
+                        "$x9",
+                        ["uh", ["-", ["and", "close_key", ["-", "ux_bit", 1]], 1]],
                         [
-                            "or",
-                            ["<", "uh", 4096],
+                            "$x11",
                             [
-                                "!=",
+                                "or",
+                                ["<", "uh", 4096],
                                 [
-                                    "load-acq",
-                                    "i64",
-                                    ["i64->ptr", ["+", ["sym-addr", "rt_unix_fd_tab"], ["shl", ["and", "uh", 4095], 3]]],
-                                    0
-                                ],
-                                "uh"
-                            ]
-                        ],
-                        [
-                            "progn",
+                                    "!=",
+                                    [
+                                        "load-acq",
+                                        "i64",
+                                        ["i64->ptr", ["+", ["sym-addr", "rt_unix_fd_tab"], ["shl", ["and", "uh", 4095], 3]]],
+                                        0
+                                    ],
+                                    "uh"
+                                ]
+                            ],
                             ["call-void", "rt_spin_unlock", "sb"],
                             ["call-void", "rt_acr_tcp_fd_unpin_cur"],
                             ["ret", -9]
@@ -4123,322 +3778,293 @@ private func xaAcrReactorWaitParkRoutines() -> Any? {
                     ]
                 ]
             ]
-        ]
-    ], [
-        "if",
-        [
-            "and",
-            ["!=", "key2", 0],
-            [
-                "or",
-                ["<", "key2", 1048577],
-                ["u>", "key2", 1152921504606846976],
-                ["==", ["call", "rt_acr_tcp_fd_live_p", ["-", "key2", 1]], 0]
-            ]
         ],
         [
-            "progn",
+            "$x11",
+            [
+                "and",
+                ["!=", "key2", 0],
+                [
+                    "or",
+                    ["<", "key2", 1048577],
+                    ["u>", "key2", 1152921504606846976],
+                    ["==", ["call", "rt_acr_tcp_fd_live_p", ["-", "key2", 1]], 0]
+                ]
+            ],
             ["call-void", "rt_spin_unlock", "sb"],
             ["call-void", "rt_acr_tcp_fd_unpin_cur"],
             ["ret", -9]
-        ]
-    ], [
-        "if",
-        ["!=", "dtok", 0],
+        ],
         [
-            "let*",
+            "$x12",
+            "dtok",
             [
+                "$x8",
                 [
                     "fdst_d",
-                    "i64",
                     [
                         "if",
                         ["u<", "fd", 1048576],
                         ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_fdst"]], 0],
                         0
-                    ]
-                ],
-                ["epp", "i64", ["if", ["!=", "fdst_d", 0], ["+", ["+", "fdst_d", 4], ["shl", "fd", 6]], 0]]
-            ],
-            [
-                "if",
-                [
-                    "or",
-                    ["==", "epp", 0],
-                    ["!=", ["zext", "i64", ["load", "i32", ["i64->ptr", "epp"], 0]], ["-", "dtok", 1]]
+                    ],
+                    "epp",
+                    ["$x12", "fdst_d", ["$x40", "fdst_d", 4, ["shl", "fd", 6]], 0]
                 ],
                 [
-                    "progn",
+                    "$x11",
+                    ["or", ["==", "epp", 0], ["!=", ["$x29", ["i64->ptr", "epp"], 0], ["-", "dtok", 1]]],
                     ["call-void", "rt_spin_unlock", "sb"],
                     ["call-void", "rt_acr_tcp_fd_unpin_cur"],
                     ["ret", 1]
                 ]
             ]
-        ]
-    ], ["store", "i64", ["i64->ptr", "w"], 144, 0], [
-        "let",
-        [["defer_rel", "i64", 0]],
+        ],
+        ["store", "i64", ["i64->ptr", "w"], 144, 0],
         [
-            "if",
-            ["!=", "rel_p", 0],
+            "$x9",
+            ["defer_rel", 0],
             [
-                "let",
-                [["cw", "i64", ["load", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 122896]], 0]]],
+                "$x12",
+                "rel_p",
                 [
-                    "if",
+                    "let",
+                    [["cw", "i64", ["load", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 122896]], 0]]],
                     [
-                        "and",
-                        ["!=", "owner", 0],
-                        ["!=", "cw", 0],
-                        ["==", ["+", ["load", "i64", ["i64->ptr", "cw"], 72], 1], "owner"]
-                    ],
-                    [
-                        "progn",
-                        ["set!", "dl", 1],
-                        ["store", "i64", ["i64->ptr", "w"], 144, "tns"],
+                        "if",
                         [
-                            "if",
+                            "and",
+                            ["!=", "owner", 0],
+                            ["!=", "cw", 0],
+                            ["==", ["+", ["load", "i64", ["i64->ptr", "cw"], 72], 1], "owner"]
+                        ],
+                        [
+                            "progn",
+                            ["set!", "dl", 1],
+                            ["store", "i64", ["i64->ptr", "w"], 144, "tns"],
                             [
-                                "and",
-                                ["or", ["==", ["load", "i64", ["i64->ptr", "sb"], 48], 0], ["==", "events_mask", 1]],
-                                [">=", "tns", 50000000]
-                            ],
-                            [
-                                "let",
-                                [["stc", "i64", ["load", "i64", ["i64->ptr", "cw"], 48]]],
-                                ["set!", "defer_rel", 1],
+                                "if",
                                 [
-                                    "if",
-                                    ["==", ["load", "i64", ["i64->ptr", ["+", "stc", 127512]], 0], 0],
+                                    "and",
+                                    ["or", ["==", ["load", "i64", ["i64->ptr", "sb"], 48], 0], ["==", "events_mask", 1]],
+                                    [">=", "tns", 50000000]
+                                ],
+                                [
+                                    "let",
+                                    [["stc", "i64", ["load", "i64", ["i64->ptr", "cw"], 48]]],
+                                    ["set!", "defer_rel", 1],
                                     [
-                                        "let",
-                                        [["ln", "i64", ["load", "i64", ["i64->ptr", ["+", "stc", 126464]], 0]]],
-                                        ["store", "i64", ["i64->ptr", ["+", "stc", 127512]], 0, ["if", [">", "ln", 0], "ln", 1]]
+                                        "if",
+                                        ["==", ["load", "i64", ["i64->ptr", ["+", "stc", 127512]], 0], 0],
+                                        [
+                                            "let",
+                                            [["ln", "i64", ["load", "i64", ["i64->ptr", ["+", "stc", 126464]], 0]]],
+                                            ["store", "i64", ["i64->ptr", ["+", "stc", 127512]], 0, ["if", [">", "ln", 0], "ln", 1]]
+                                        ]
                                     ]
                                 ]
                             ]
-                        ]
-                    ],
-                    [
-                        "let",
-                        [["now", "i64", ["call", "rt_acr_now_ns"]]],
+                        ],
                         [
-                            "if",
-                            ["<", "now", 0],
+                            "let",
+                            [["now", "i64", ["call", "rt_acr_now_ns"]]],
                             [
-                                "progn",
+                                "$x11",
+                                ["<", "now", 0],
                                 ["call-void", "rt_spin_unlock", "sb"],
                                 ["call-void", "rt_acr_tcp_fd_unpin_cur"],
                                 ["ret", 0]
-                            ]
-                        ],
-                        ["set!", "dl", ["+", "now", "tns"]]
+                            ],
+                            ["set!", "dl", ["+", "now", "tns"]]
+                        ]
                     ]
                 ]
-            ]
-        ],
-        ["store", "i64", ["i64->ptr", "w"], 16, "fd"],
-        ["store", "i64", ["i64->ptr", "w"], 24, "events_mask"],
-        ["store", "i64", ["i64->ptr", "w"], 32, ["if", ["!=", "defer_rel", 0], 0, "dl"]],
-        ["store", "i64", ["i64->ptr", "w"], 40, "act"],
-        ["store", "i64", ["i64->ptr", "w"], 48, 0],
-        ["store", "i64", ["i64->ptr", "w"], 56, 0],
-        ["store", "i64", ["i64->ptr", "w"], 64, "close_key"],
-        ["store", "i64", ["i64->ptr", "w"], 72, 0],
-        ["store", "i64", ["i64->ptr", "w"], 80, "key2"],
-        ["store", "i64", ["i64->ptr", "w"], 88, 0],
-        ["store", "i64", ["i64->ptr", "w"], 104, 0],
-        ["store-rel", "i64", ["i64->ptr", "act"], 216, 0],
-        [
-            "if",
-            [
-                "and",
-                ["!=", "dl", 0],
-                ["==", "defer_rel", 0],
-                ["<", ["call", "rt_acr_reactor_heap_push", "sb", "w"], 0]
             ],
             [
-                "progn",
+                "$x3",
+                ["i64->ptr", "w"],
+                16,
+                "fd",
+                24,
+                "events_mask",
+                32,
+                ["$x12", "defer_rel", 0, "dl"],
+                40,
+                "act",
+                48,
+                0,
+                56,
+                0,
+                64,
+                "close_key",
+                72,
+                0,
+                80,
+                "key2",
+                88,
+                0,
+                104,
+                0
+            ],
+            ["store-rel", "i64", ["i64->ptr", "act"], 216, 0],
+            [
+                "$x11",
+                [
+                    "and",
+                    ["!=", "dl", 0],
+                    ["==", "defer_rel", 0],
+                    ["<", ["call", "rt_acr_reactor_heap_push", "sb", "w"], 0]
+                ],
                 ["call-void", "rt_spin_unlock", "sb"],
                 ["call-void", "rt_acr_tcp_fd_unpin_cur"],
                 ["ret", -12]
-            ]
-        ],
-        [
-            "let*",
+            ],
             [
+                "$x8",
                 [
                     "ring",
-                    "i64",
                     [
                         "if",
                         ["and", ["!=", "owner", 0], ["!=", "persist", 0]],
                         ["load", "i64", ["i64->ptr", "sb"], 48],
                         0
-                    ]
-                ],
-                [
+                    ],
                     "sp",
-                    "i64",
                     [
                         "if",
                         ["and", ["!=", "ring", 0], ["u<", "fd", 65536]],
                         ["call", "rt_acr_reactor_fdst_ptr", "fd"],
                         0
-                    ]
+                    ],
+                    "on_ring",
+                    ["if", ["and", ["==", "owner", 0], ["!=", "persist", 0], ["!=", ["$x6", "sb", 40], 0]], 1, 0]
                 ],
                 [
-                    "on_ring",
-                    "i64",
+                    "$x12",
+                    "sp",
                     [
-                        "if",
+                        "$x8",
                         [
-                            "and",
-                            ["==", "owner", 0],
-                            ["!=", "persist", 0],
-                            ["!=", ["load", "i64", ["i64->ptr", "sb"], 40], 0]
+                            "st",
+                            ["zext", "i64", ["load", "i32", ["i64->ptr", "sp"], 0]],
+                            "mask",
+                            ["or", ["and", "events_mask", 5], 24],
+                            "ready",
+                            ["and", "st", "mask"]
                         ],
-                        1,
-                        0
-                    ]
-                ]
-            ],
-            [
-                "if",
-                ["!=", "sp", 0],
-                [
-                    "let*",
-                    [
-                        ["st", "i64", ["zext", "i64", ["load", "i32", ["i64->ptr", "sp"], 0]]],
-                        ["mask", "i64", ["or", ["and", "events_mask", 5], 24]],
-                        ["ready", "i64", ["and", "st", "mask"]]
-                    ],
-                    [
-                        "if",
-                        ["==", ["and", "st", 128], 0],
                         [
-                            "progn",
+                            "$x13",
+                            ["and", "st", 128],
                             [
-                                "if",
-                                ["!=", "ready", 0],
+                                "progn",
                                 [
-                                    "progn",
+                                    "$x11",
+                                    ["!=", "ready", 0],
                                     ["store", "i32", ["i64->ptr", "sp"], 0, ["trunc", "i32", ["and", "st", ["xor", "mask", -1]]]],
                                     ["call-void", "rt_acr_reactor_heap_remove", "sb", "w"],
                                     ["call-void", "rt_spin_unlock", "sb"],
                                     ["call-void", "rt_acr_tcp_fd_unpin_cur"],
                                     ["ret", "ready"]
-                                ]
-                            ],
-                            [
-                                "let",
-                                [["out", "i64", ["and", "events_mask", 4]]],
+                                ],
                                 [
-                                    "if",
+                                    "$x9",
+                                    ["out", ["and", "events_mask", 4]],
                                     [
-                                        "and",
-                                        ["!=", ["load", "i64", ["i64->ptr", "sp"], 24], 0],
-                                        ["or", ["==", "out", 0], ["!=", ["load", "i64", ["i64->ptr", "sp"], 56], 0]]
-                                    ],
-                                    ["set!", "on_ring", 2],
-                                    [
-                                        "progn",
-                                        ["call", "rt_acr_uring_watch_locked", "ring", "sp", "fd", "out"],
-                                        ["set!", "on_ring", 3]
+                                        "if",
+                                        [
+                                            "and",
+                                            ["!=", ["load", "i64", ["i64->ptr", "sp"], 24], 0],
+                                            ["or", ["==", "out", 0], ["!=", ["$x6", "sp", 56], 0]]
+                                        ],
+                                        ["set!", "on_ring", 2],
+                                        [
+                                            "progn",
+                                            ["call", "rt_acr_uring_watch_locked", "ring", "sp", "fd", "out"],
+                                            ["set!", "on_ring", 3]
+                                        ]
                                     ]
                                 ]
                             ]
                         ]
                     ]
-                ]
-            ],
-            ["store", "i64", ["i64->ptr", "w"], 112, ["if", ["==", "on_ring", 3], 2, "on_ring"]],
-            [
-                "if",
-                ["!=", "on_ring", 0],
-                [
-                    "progn",
-                    ["call-void", "rt_acr_reactor_link_locked", "whd", "w"],
-                    ["if", ["==", "on_ring", 1], ["call-void", "rt_acr_uring_queue_locked", "sb", "w"]]
                 ],
+                ["store", "i64", ["i64->ptr", "w"], 112, ["if", ["==", "on_ring", 3], 2, "on_ring"]],
                 [
-                    "let",
-                    [["rc", "i64", ["call", "rt_acr_reactor_epoll_link_locked", "sb", "w", "persist"]]],
+                    "$x12",
+                    "on_ring",
                     [
-                        "if",
-                        ["!=", "rc", 0],
-                        [
-                            "progn",
-                            ["if", ["==", "defer_rel", 0], ["call-void", "rt_acr_reactor_heap_remove", "sb", "w"]],
-                            ["call-void", "rt_spin_unlock", "sb"],
-                            ["call-void", "rt_acr_tcp_fd_unpin_cur"],
-                            ["ret", "rc"]
-                        ]
-                    ]
-                ]
-            ],
-            [
-                "if",
-                ["!=", "defer_rel", 0],
-                [
-                    "progn",
-                    [
-                        "if",
-                        ["==", ["and", ["load", "i64", ["i64->ptr", "sb"], 80], 2], 0],
-                        ["store-rel", "i64", ["i64->ptr", "sb"], 80, ["or", ["load", "i64", ["i64->ptr", "sb"], 80], 2]]
+                        "progn",
+                        ["call-void", "rt_acr_reactor_link_locked", "whd", "w"],
+                        ["if", ["==", "on_ring", 1], ["call-void", "rt_acr_uring_queue_locked", "sb", "w"]]
                     ],
-                    ["store-rel", "i64", ["i64->ptr", "sb"], 0, 0]
-                ],
-                ["call-void", "rt_acr_reactor_publish_wait", "sb", "owner", "dl", "on_ring"]
-            ]
-        ],
-        [
-            "let",
-            [["pins_u", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_pins_raw"]], 0]]],
-            [
-                "if",
-                ["!=", "pins_u", 0],
-                [
-                    "let",
-                    [["cw_u", "i64", ["load", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 122896]], 0]]],
                     [
-                        "if",
-                        ["!=", "cw_u", 0],
+                        "$x9",
+                        ["rc", ["call", "rt_acr_reactor_epoll_link_locked", "sb", "w", "persist"]],
                         [
-                            "store-rel",
-                            "i64",
-                            ["i64->ptr", ["+", "pins_u", ["shl", ["load", "i64", ["i64->ptr", "cw_u"], 72], 6]]],
-                            0,
-                            0
+                            "$x12",
+                            "rc",
+                            [
+                                "progn",
+                                ["$x13", "defer_rel", ["call-void", "rt_acr_reactor_heap_remove", "sb", "w"]],
+                                ["call-void", "rt_spin_unlock", "sb"],
+                                ["call-void", "rt_acr_tcp_fd_unpin_cur"],
+                                ["ret", "rc"]
+                            ]
+                        ]
+                    ]
+                ],
+                [
+                    "$x12",
+                    "defer_rel",
+                    [
+                        "progn",
+                        [
+                            "$x13",
+                            ["and", ["load", "i64", ["i64->ptr", "sb"], 80], 2],
+                            ["store-rel", "i64", ["i64->ptr", "sb"], 80, ["or", ["load", "i64", ["i64->ptr", "sb"], 80], 2]]
+                        ],
+                        ["store-rel", "i64", ["i64->ptr", "sb"], 0, 0]
+                    ],
+                    ["call-void", "rt_acr_reactor_publish_wait", "sb", "owner", "dl", "on_ring"]
+                ]
+            ],
+            [
+                "$x9",
+                ["pins_u", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_pins_raw"]], 0]],
+                [
+                    "$x12",
+                    "pins_u",
+                    [
+                        "$x9",
+                        ["cw_u", ["load", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 122896]], 0]],
+                        [
+                            "$x12",
+                            "cw_u",
+                            ["store-rel", "i64", ["i64->ptr", ["+", "pins_u", ["shl", ["$x6", "cw_u", 72], 6]]], 0, 0]
                         ]
                     ]
                 ]
-            ]
-        ],
-        ["call-void", "rt_acr_park_wait_io", "act"],
-        [
-            "while",
-            ["==", ["load-acq", "i64", ["i64->ptr", "w"], 56], 0],
-            ["call-void", "rt_acr_park_wait_io", "act"]
-        ],
-        [
-            "if",
-            ["!=", "rel_p", 0],
+            ],
+            ["call-void", "rt_acr_park_wait_io", "act"],
             [
-                "store",
-                "i64",
-                ["i64->ptr", "rel_p"],
-                0,
+                "while",
+                ["==", ["load-acq", "i64", ["i64->ptr", "w"], 56], 0],
+                ["call-void", "rt_acr_park_wait_io", "act"]
+            ],
+            [
+                "$x12",
+                "rel_p",
                 [
-                    "if",
-                    ["==", ["load", "i64", ["i64->ptr", "w"], 144], 0],
-                    ["load", "i64", ["i64->ptr", "w"], 32],
-                    0
+                    "store",
+                    "i64",
+                    ["i64->ptr", "rel_p"],
+                    0,
+                    ["$x13", ["load", "i64", ["i64->ptr", "w"], 144], ["load", "i64", ["i64->ptr", "w"], 32], 0]
                 ]
-            ]
-        ],
-        ["ret", ["load", "i64", ["i64->ptr", "w"], 48]]
-    ]]]]
+            ],
+            ["ret", ["load", "i64", ["i64->ptr", "w"], 48]]
+        ]
+    ]]]
 }
 
 /// Return the dedicated worker-local ET deferred EPOLLIN fast path for rt_acr_tcp_read_pinned.
@@ -4673,19 +4299,15 @@ private func xaAcrReactorWaitEntryRoutines() -> Any? {
         [
             "routine",
             "rt_acr_reactor_wait_fd",
-            [["fd", "i64"], ["events_mask", "i64"], ["timeout_ms", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
+            [["$x7", "fd", "events_mask", "timeout_ms"]],
+            "i64",
             ["tailcall", "rt_acr_reactor_wait_fd_key", "fd", "events_mask", "timeout_ms", 0]
         ],
         [
             "routine",
             "rt_acr_epoll_wait_fd",
-            [["fd", "i64"], ["events", "i64"], ["timeout_ms", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
+            [["$x7", "fd", "events", "timeout_ms"]],
+            "i64",
             ["tailcall", "rt_acr_reactor_wait_fd", "fd", "events", "timeout_ms"]
         ]
     ]
@@ -4693,12 +4315,17 @@ private func xaAcrReactorWaitEntryRoutines() -> Any? {
 
 /// Return the reactor park and wait-fd routines in exact signature order.
 func xaAcrReactorWaitRoutines() -> Any? {
-    return xaAcrReactorConcat(
-        [
-            xaAcrReactorWaitParkRoutines(),
-            xaAcrReactorWaitParkFastRoutines(),
-            xaAcrReactorWaitEntryRoutines()
-        ]
+    return xaAirRtW1nExpandList(
+        xaAcrReactorConcat(
+            [
+                xaAcrReactorWaitParkRoutines(),
+                xaAcrReactorWaitParkFastRoutines(),
+                xaAcrReactorWaitEntryRoutines()
+            ]
+        ),
+        nil,
+        xaAirRtW1nStmpl(),
+        nil
     )
 }
 
