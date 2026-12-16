@@ -2606,6 +2606,7 @@ xav_fp_rtsv_p(Nm) ->
         (Nm =:= "rt_b_string_append") orelse
         (Nm =:= "rt_b_string_length") orelse
         (Nm =:= "rt_b_cons") orelse
+        (Nm =:= "rt_b_vec2") orelse
         (Nm =:= "rt_b_vec") orelse
         (Nm =:= "rt_b_number_to_string")).
 

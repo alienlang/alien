@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 226 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 229 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4566,7 +4566,7 @@ pub fn xa_air_h2l_fn_core(fn_: Val, fn_base: Val, data_map: Val) -> Val {
     };
     let fattrs = xa_air_fn_attrs(fn_);
     let sz_p = al_or(xa_air_v_has_attr_p(fattrs, "opt-size"), || xa_air_v_has_attr_p(fattrs, "wasm-compact"));
-    let o2_p = (if al_truthy(&(sz_p)) { sym("size") } else { (if al_truthy(&(xa_air_v_has_attr_p(fattrs, "loop-opt"))) { true } else { None }) });
+    let o2_p = (if (al_truthy(&(sz_p)) && al_truthy(&(xa_air_v_has_attr_p(fattrs, "tgt-wasm")))) { sym("size-wasm") } else { (if al_truthy(&(sz_p)) { sym("size") } else { (if al_truthy(&(xa_air_v_has_attr_p(fattrs, "loop-opt"))) { true } else { None }) }) });
     let uvals0 = (if al_truthy(&(nth(6, sr))) { xa_air_h2l_reserve_params(fparams, valtbl) } else { None });
     let st0a = xa_air_h2l_st_set_o2(
         xa_air_h2l_st_set_elidebox(
@@ -4647,6 +4647,54 @@ pub fn xa_air_h2l_mod(hmod: Val) -> Val {
     let priv_p = xa_air_v_has_attr_p(xa_air_mod_attrs(hmod), "privileged");
     let fns = xa_air_l_fix_effects_opts(fns1, priv_p);
     xa_air_ok(xa_air_mk_mod(xa_air_mod_name(hmod), xa_air_mod_data(hmod), fns, xa_air_mod_attrs(hmod)))
+}
+
+/// True when H->L lowering is in Wasm32 `--wasm-compact` size mode (slot 14 = `'size-wasm`).
+pub fn xa_air_h2l_st_sz_wasm_p(st: Val) -> Val {
+    al_eq(st[5][14], sym("size-wasm"))
+}
+
+/// Check vec/struct family subtags `(104 120 152)` in two steps: `(hdr & 232) == 104` covers both 104 and 120,
+/// followed by `(hdr & 248) == 152`, eliminating one basic block and branch on every `(h.is (kind vec) x)`.
+pub fn xa_air_h2l_emit_subtag_vec(hdrv: Val, jblk: Val, src: Val, st: Val) -> Val {
+    let m1r = xa_air_h2l_emit_fresh("i64", "l.and", vec![vec![sym("var"), hdrv], vec![sym("imm-i"), 232]], st);
+    let c1r = xa_air_h2l_emit_fresh(
+        "b1",
+        "l.eq",
+        vec![vec![sym("var"), head(m1r)], vec![sym("imm-i"), 104]],
+        tail(m1r)
+    );
+    let brn = xa_air_h2l_fresh_blk(tail(c1r));
+    let st1 = {
+        let __th_1 = tail(brn);
+        let __th_2 = xa_air_h2l_close_blk(
+            xa_air_h2l_br_term(head(c1r), jblk, vec![head(c1r)], head(brn), None, src),
+            __th_1
+        );
+        xa_air_h2l_open_blk(head(brn), None, None, __th_2)
+    };
+    let m2r = xa_air_h2l_emit_fresh("i64", "l.and", vec![vec![sym("var"), hdrv], vec![sym("imm-i"), 248]], st1);
+    let c2r = xa_air_h2l_emit_fresh(
+        "b1",
+        "l.eq",
+        vec![vec![sym("var"), head(m2r)], vec![sym("imm-i"), 152]],
+        tail(m2r)
+    );
+    xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(c2r)], src), tail(c2r))
+}
+
+/// Size-compact direct `call.rt` lowering for unproven generic numeric comparisons (`rt_b_lt`/`le`/`gt`/`ge`/`num_eq`).
+pub fn xa_air_h2l_emit_gen_cmp_rt(rt_lbl: Val, a_op: Val, b_op: Val, dst: Val, st: Val) -> Val {
+    let srr = xa_air_h2l_emit_fresh("val", "call.rt", vec![vec![sym("imm-sym"), rt_lbl], a_op, b_op], st);
+    let swr = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![vec![sym("var"), head(srr)]], tail(srr));
+    xa_air_h2l_emit_dst(
+        dst,
+        "b1",
+        "l.ne",
+        vec![vec![sym("var"), head(swr)], vec![sym("imm-i"), 7]],
+        None,
+        tail(swr)
+    )
 }
 
 /// Public API: lower module forms to AIR-H, verify, legalize to AIR-L, and verify the resulting AIR-L module.

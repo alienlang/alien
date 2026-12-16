@@ -1404,7 +1404,7 @@ pub fn xa_be_a64_build_elf_from_cmod_tgt(cmod0: Val, prof: Val) -> Val {
             xa_cmod_xcmdata(cmod0)
         );
         let cmod0b = xa_be_a64_cmod_set_data(cmod0, lam_dacc);
-        let cmod0p = xa_air_preintern_data_loop(mod_data, cmod0b);
+        let cmod0p = xa_air_preintern_data_loop(xa_air_mod_data(lmod), cmod0b);
         let lfuncs = if prof_real.is_none() {
             lfuncs0
         } else {

@@ -2902,7 +2902,7 @@ func xaObjPrepLmodFpc(_ forms: Any?, _ td: Any?, _ libP: Any?, _ pfx: Any?, _ mi
     let fnLblMap = xaAirRegLiftedLamsLoop(lfuncs, fnLblMap0, 0)
     let lamDacc = xaAirEmitLamClosLoop(lfuncs, fnLblMap, topFn, xaCmodXcmfuns(cmod0), xaCmodXcmdata(cmod0))
     let cmod0b = xaCmodUpd(cmod0, _data, lamDacc)
-    let cmod0p = xaAirPreinternDataLoop(modData, cmod0b)
+    let cmod0p = xaAirPreinternDataLoop(xaAirModData(lmod), cmod0b)
     return [cmod0p, lmod, topFn, fnLblMap, dataMap, exps, exts]
 }
 

@@ -1471,7 +1471,7 @@ fun xaBeA64BuildElfFromCmodTgt(cmod0: Any?, prof: Any?): Any? {
         val fnLblMap = xaAirRegLiftedLamsLoop(lfuncs0, fnLblMap0, 0L)
         val lamDacc = xaAirEmitLamClosLoop(lfuncs0, fnLblMap, topFn, xaCmodXcmfuns(cmod0), xaCmodXcmdata(cmod0))
         val cmod0b = xaBeA64CmodSetData(cmod0, lamDacc)
-        val cmod0p = xaAirPreinternDataLoop(modData, cmod0b)
+        val cmod0p = xaAirPreinternDataLoop(xaAirModData(lmod), cmod0b)
         val lfuncs = if (profReal == null) lfuncs0 else xaAirAttachProfFidsLoop(lfuncs0, xaCmodXcmfuns(cmod0p), topFn, null)
         val fSp = xaAirSplitTopFn(lfuncs, topFn, xaCmodXcmfuns(cmod0p), null, null)
         val uNhr = xaBeA64UserNhrFns(fSp.first, cmod0p)

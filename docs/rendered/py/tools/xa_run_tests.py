@@ -2785,6 +2785,13 @@ def xrt_wave1_core_jobs(repo, need_cd, wd, self_exe, script_path, env_s, env_m5b
             env_s
         ]),
         xrt_mk_job(sym("temp-cmd"), "os-size-opt", "", [repo, need_cd, "ossize", xrt_aln_script(repo, "tests/compiler/os_size_opt_test.aln", None), env_s]),
+        xrt_mk_job(sym("temp-cmd"), "wave-s6-size-opt", "", [
+            repo,
+            need_cd,
+            "waves6",
+            xrt_aln_script(repo, "tests/compiler/wave_s6_size_opt_test.aln", None),
+            env_s
+        ]),
         xrt_mk_job(sym("temp-cmd"), "p3-a64-static-quote", "", [
             repo,
             need_cd,

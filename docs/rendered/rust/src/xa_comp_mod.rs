@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 166 fns, 0 structs | 5 effectful]
+// [Alien pure view (rust) | 173 fns, 0 structs | 5 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -16,6 +16,7 @@ macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t {
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
+fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
@@ -2866,6 +2867,125 @@ pub fn xa_air_m4b_build_mv_excl_map(defs: Val, top_defs: Val) -> Val {
         } else {
             cons(closed, rt_m)
         }
+    }
+}
+
+/// Add relocation target label names from a worker chunk's `rels` list into map `m`.
+// local
+fn xa_m4b_lit_rels(rels: Val, m: Val) -> Val {
+    if rels.is_none() {
+        m
+    } else {
+        let lbl = head(tail(head(rels)));
+        xa_m4b_lit_rels(tail(rels), (if stringp(lbl) { xa_sb_put(lbl, true, m) } else { m }))
+    }
+}
+
+/// Push elements `i..n-1` of vector `v` onto worklist `wl`.
+// local
+fn xa_m4b_qval_push_vec(v: Val, i: i64, n: i64, wl: Val) -> Val {
+    if (i >= n) {
+        wl
+    } else {
+        xa_m4b_qval_push_vec(v, al_wrap((i + 1)), n, cons(al_vec_ref(v, i), wl))
+    }
+}
+
+/// Tail-recursively collect symbol/string/bigint literals referenced inside quote values `wl` into `(list qsym qstr qbig)`,
+/// returning `'bail` if an unknown compound value type appears.
+// local
+fn xa_m4b_scan_qvals(wl: Val, qsym: Val, qstr: Val, qbig: Val) -> Val {
+    if wl.is_none() {
+        vec![qsym, qstr, qbig]
+    } else {
+        let v = head(wl);
+        let rem = tail(wl);
+        if (v.is_none() || al_eq(v, true) || f64p(v)) {
+            xa_m4b_scan_qvals(rem, qsym, qstr, qbig)
+        } else if numberp(v) {
+            if ((v >= -1152921504606846976) && (v <= 1152921504606846975)) {
+                xa_m4b_scan_qvals(rem, qsym, qstr, qbig)
+            } else {
+                xa_m4b_scan_qvals(rem, qsym, qstr, xa_sb_put(number_to_string(v), true, qbig))
+            }
+        } else if symbolp(v) {
+            let low = string_downcase(symbol_to_string(v));
+            xa_m4b_scan_qvals(rem, (if (low == "t") { qsym } else { xa_sb_put(low, true, qsym) }), qstr, qbig)
+        } else if stringp(v) {
+            xa_m4b_scan_qvals(rem, qsym, (if (v.len() > 0) { xa_sb_put(v, true, qstr) } else { qstr }), qbig)
+        } else if pairp(v) {
+            xa_m4b_scan_qvals(cons(head(v), cons(tail(v), rem)), qsym, qstr, qbig)
+        } else if vecp(v) {
+            xa_m4b_scan_qvals(xa_m4b_qval_push_vec(v, 0, v.len(), rem), qsym, qstr, qbig)
+        } else {
+            sym("bail")
+        }
+    }
+}
+
+/// Filter `xcmquos` keeping only `(qid . qval)` whose `xq_<qid>` label appears in `live-m` (preserving order).
+// local
+fn xa_m4b_filter_quos(quos: Val, cmod: Val, live_m: Val, acc: Val) -> Val {
+    if quos.is_none() {
+        reverse(acc)
+    } else {
+        let q = head(quos);
+        xa_m4b_filter_quos(tail(quos), cmod, live_m, if al_truthy(&(xa_sb_has_p(xa_obj_sym("xq_", head(q), cmod), live_m))) {
+            cons(q, acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Collect quote payload values from `quos` into a worklist.
+// local
+fn xa_m4b_quos_vals(quos: Val, acc: Val) -> Val {
+    if quos.is_none() {
+        acc
+    } else {
+        xa_m4b_quos_vals(tail(quos), cons(tail(head(quos)), acc))
+    }
+}
+
+/// Filter `(id . payload)` intern-order list keeping entries referenced by `pfx` in `live-m` or payload in `q-m`.
+// local
+fn xa_m4b_filter_ord(ord: Val, pfx: Val, cmod: Val, live_m: Val, q_m: Val, acc: Val) -> Val {
+    if ord.is_none() {
+        reverse(acc)
+    } else {
+        let e = head(ord);
+        xa_m4b_filter_ord(tail(ord), pfx, cmod, live_m, q_m, if (al_truthy(&(xa_sb_has_p(xa_obj_sym(pfx, head(e), cmod), live_m))) ||
+                al_truthy(&(xa_sb_has_p(tail(e), q_m)))) {
+            cons(e, acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Shake unreferenced pre-interned `xq_*` quotes (and dead `xsym_*`/`xstr_*`/`xbig_*` literals not referenced by
+/// compiled code, data tables, or surviving quotes) from `cmod` before compiling `xa_init_program`.
+pub fn xa_air_m4b_shake_cmod_lits(cmod: Val, sst: Val, top_cres: Val) -> Val {
+    let m0 = xa_air_m4b_collect_udata_lbls(
+        xa_cmod_xcmdata(cmod),
+        xa_air_m4b_collect_codeacc_lbls(nth(2, sst), HashMap::new())
+    );
+    let live_m = (if top_cres.is_none() { m0 } else { xa_m4b_lit_rels(nth(3, top_cres), m0) });
+    let quos0 = xa_cmod_xcmquos(cmod);
+    let quos1 = xa_m4b_filter_quos(quos0, cmod, live_m, None);
+    let qs = xa_m4b_scan_qvals(xa_m4b_quos_vals(quos1, None), HashMap::new(), HashMap::new(), HashMap::new());
+    if al_eq(qs, sym("bail")) {
+        if (xa_list_len(quos1) == xa_list_len(quos0)) {
+            cmod
+        } else {
+            xa_cmod_upd(cmod, _quos, quos1)
+        }
+    } else {
+        let syms1 = xa_m4b_filter_ord(xa_cmod_xcmsymord(cmod), "xsym_", cmod, live_m, nth(0, qs), None);
+        let strs1 = xa_m4b_filter_ord(xa_cmod_xcmstrord(cmod), "xstr_", cmod, live_m, nth(1, qs), None);
+        let bigs1 = xa_m4b_filter_ord(xa_cmod_xcmbigord(cmod), "xbig_", cmod, live_m, nth(2, qs), None);
+        xa_cmod_upd(cmod, _quos, quos1, _symord, syms1, _strord, strs1, _bigord, bigs1)
     }
 }
 

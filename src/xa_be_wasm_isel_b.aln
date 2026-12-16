@@ -1238,6 +1238,13 @@
        (xa-obj-wasm-local-get 0) (xa-obj-wasm-local-get 1)
        (xa-be-wasm-rcall (xa-be-wasm-fidx "rt_cons_slow" mc) mc)
        (xa-obj-wasm-end)))
+    ((equal nm "rt_b_vec2")
+     (->> acc
+       (xa-obj-wasm-global-get (xa-be-wasm-g-gc-stress))
+       (xa-obj-wasm-if 64)
+       (xa-obj-wasm-local-get 0) (xa-obj-wasm-local-get 1)
+       (xa-be-wasm-rcall (xa-be-wasm-fidx "rt_vec2_slow" mc) mc)
+       (xa-obj-wasm-end)))
     ((equal nm "rt_alloc_slow")
      (->> acc
        (xa-obj-wasm-global-get (xa-be-wasm-g-gc-stress))

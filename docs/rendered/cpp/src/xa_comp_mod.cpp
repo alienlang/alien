@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 166 fns, 0 structs | 5 effectful]
+// [Alien pure view (cpp) | 173 fns, 0 structs | 5 effectful]
 
 #include <any>
 #include <cstddef>
@@ -324,6 +324,12 @@ template <typename T> inline bool al_is_pair(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_pair(*x);
   else { (void)x; return false; }
 }
+template <typename T> inline bool al_is_vec(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (requires { x.size(); x.data(); } && !std::is_same_v<D, std::string>) { (void)x; return true; }
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_vec(*x);
+  else { (void)x; return false; }
+}
 template <typename T> inline bool al_is_sym(const T& x) {
   if constexpr (requires { x.is_sym(); }) return x.is_sym();
   else if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) { (void)x; return true; }
@@ -404,6 +410,7 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
   } else { return al_at(c, static_cast<int64_t>(I)); }
 }
 template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
+template <typename C, typename I> inline auto al_vec_ref(const C& c, const I& i) { return al_at(c, i); }
 template <typename C, typename I, typename V> inline C al_vec_set(C c, const I& idx, const V& v) {
   if constexpr (requires { c.size(); c[std::size_t{0}]; typename C::value_type; }) {
     using E = typename C::value_type;
@@ -3904,6 +3911,179 @@ using XaCompPred = std::function<bool(A)>;
     } else {
       return al_cons(closed, rt_m);
     }
+  }
+}
+
+/// Add relocation target label names from a worker chunk's `rels` list into map `m`.
+// local
+[[nodiscard]] AlVal xa_m4b_lit_rels(auto rels, auto m) {
+  if (al_is_null(rels)) {
+    return m;
+  } else {
+    const auto lbl = al_head(al_tail(al_head(rels)));
+    return xa_m4b_lit_rels(
+      al_tail(rels),
+      al_if(al_is_str(lbl), [&]() { return xa_sb_put(lbl, true, m); }, [&]() { return m; })
+    );
+  }
+}
+
+/// Push elements `i..n-1` of vector `v` onto worklist `wl`.
+// local
+[[nodiscard]] AlVal xa_m4b_qval_push_vec(auto v, int64_t i, int64_t n, auto wl) {
+  if (i >= n) {
+    return wl;
+  } else {
+    return xa_m4b_qval_push_vec(v, al_fx_add(i, int64_t{1}), n, al_cons(al_vec_ref(v, i), wl));
+  }
+}
+
+/// Tail-recursively collect symbol/string/bigint literals referenced inside quote values `wl` into `(list qsym qstr qbig)`,
+/// returning `'bail` if an unknown compound value type appears.
+// local
+[[nodiscard]] AlVal xa_m4b_scan_qvals(auto wl, auto qsym, auto qstr, auto qbig) {
+  if (al_is_null(wl)) {
+    return al_list(qsym, qstr, qbig);
+  } else {
+    const auto v = al_head(wl);
+    const auto rem = al_tail(wl);
+    if (al_is_null(v) || al_eq(v, true) || al_is_f64(v)) {
+      return xa_m4b_scan_qvals(rem, qsym, qstr, qbig);
+    } else if (al_is_int(v)) {
+      if ((v >= int64_t{-1152921504606846976LL}) && (v <= int64_t{1152921504606846975LL})) {
+        return xa_m4b_scan_qvals(rem, qsym, qstr, qbig);
+      } else {
+        return xa_m4b_scan_qvals(rem, qsym, qstr, xa_sb_put(al_str(v), true, qbig));
+      }
+    } else if (al_is_sym(v)) {
+      const auto low = al_string_downcase(al_str(v));
+      return xa_m4b_scan_qvals(
+        rem,
+        al_if(al_equal(low, "t"), [&]() { return qsym; }, [&]() { return xa_sb_put(low, true, qsym); }),
+        qstr,
+        qbig
+      );
+    } else if (al_is_str(v)) {
+      return xa_m4b_scan_qvals(
+        rem,
+        qsym,
+        al_if((al_len(v) > int64_t{0}), [&]() { return xa_sb_put(v, true, qstr); }, [&]() { return qstr; }),
+        qbig
+      );
+    } else if (al_is_pair(v)) {
+      return xa_m4b_scan_qvals(al_cons(al_head(v), al_cons(al_tail(v), rem)), qsym, qstr, qbig);
+    } else if (al_is_vec(v)) {
+      return xa_m4b_scan_qvals(xa_m4b_qval_push_vec(v, int64_t{0}, al_len(v), rem), qsym, qstr, qbig);
+    } else {
+      return al_sym("bail");
+    }
+  }
+}
+
+/// Filter `xcmquos` keeping only `(qid . qval)` whose `xq_<qid>` label appears in `live-m` (preserving order).
+// local
+[[nodiscard]] AlVal xa_m4b_filter_quos(auto quos, auto cmod, auto live_m, auto acc) {
+  if (al_is_null(quos)) {
+    return al_reverse(acc);
+  } else {
+    const auto q = al_head(quos);
+    return xa_m4b_filter_quos(
+      al_tail(quos),
+      cmod,
+      live_m,
+      al_if(al_truthy(xa_sb_has_p(xa_obj_sym("xq_", al_head(q), cmod), live_m)), [&]() { return al_cons(q, acc); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Collect quote payload values from `quos` into a worklist.
+// local
+[[nodiscard]] AlVal xa_m4b_quos_vals(auto quos, auto acc) {
+  if (al_is_null(quos)) {
+    return acc;
+  } else {
+    return xa_m4b_quos_vals(al_tail(quos), al_cons(al_tail(al_head(quos)), acc));
+  }
+}
+
+/// Filter `(id . payload)` intern-order list keeping entries referenced by `pfx` in `live-m` or payload in `q-m`.
+// local
+[[nodiscard]] AlVal xa_m4b_filter_ord(auto ord, auto pfx, auto cmod, auto live_m, auto q_m, auto acc) {
+  if (al_is_null(ord)) {
+    return al_reverse(acc);
+  } else {
+    const auto e = al_head(ord);
+    return xa_m4b_filter_ord(
+      al_tail(ord),
+      pfx,
+      cmod,
+      live_m,
+      q_m,
+      [&]() -> AlVal {
+        if (al_truthy(xa_sb_has_p(xa_obj_sym(pfx, al_head(e), cmod), live_m)) ||
+          al_truthy(xa_sb_has_p(al_tail(e), q_m))) {
+          return al_cons(e, acc);
+        } else {
+          return acc;
+        }
+      }()
+    );
+  }
+}
+
+/// Shake unreferenced pre-interned `xq_*` quotes (and dead `xsym_*`/`xstr_*`/`xbig_*` literals not referenced by
+/// compiled code, data tables, or surviving quotes) from `cmod` before compiling `xa_init_program`.
+[[nodiscard]] AlVal xa_air_m4b_shake_cmod_lits(auto cmod, auto sst, auto top_cres) {
+  const auto m0 = xa_air_m4b_collect_udata_lbls(
+    xa_cmod_xcmdata(cmod),
+    xa_air_m4b_collect_codeacc_lbls(al_nth(int64_t{2}, sst), AlMap{})
+  );
+  const auto live_m = al_if(al_is_null(top_cres), [&]() { return m0; }, [&]() { return xa_m4b_lit_rels(al_nth(int64_t{3}, top_cres), m0); });
+  const auto quos0 = xa_cmod_xcmquos(cmod);
+  const auto quos1 = xa_m4b_filter_quos(quos0, cmod, live_m, nullptr);
+  const auto qs = xa_m4b_scan_qvals(xa_m4b_quos_vals(quos1, nullptr), AlMap{}, AlMap{}, AlMap{});
+  if (al_eq(qs, al_sym("bail"))) {
+    if (xa_list_len(quos1) == xa_list_len(quos0)) {
+      return cmod;
+    } else {
+      return xa_cmod_upd(cmod, al_sym(":quos"), quos1);
+    }
+  } else {
+    const auto syms1 = xa_m4b_filter_ord(
+      xa_cmod_xcmsymord(cmod),
+      "xsym_",
+      cmod,
+      live_m,
+      al_nth(int64_t{0}, qs),
+      nullptr
+    );
+    const auto strs1 = xa_m4b_filter_ord(
+      xa_cmod_xcmstrord(cmod),
+      "xstr_",
+      cmod,
+      live_m,
+      al_nth(int64_t{1}, qs),
+      nullptr
+    );
+    const auto bigs1 = xa_m4b_filter_ord(
+      xa_cmod_xcmbigord(cmod),
+      "xbig_",
+      cmod,
+      live_m,
+      al_nth(int64_t{2}, qs),
+      nullptr
+    );
+    return xa_cmod_upd(
+      cmod,
+      al_sym(":quos"),
+      quos1,
+      al_sym(":symord"),
+      syms1,
+      al_sym(":strord"),
+      strs1,
+      al_sym(":bigord"),
+      bigs1
+    );
   }
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 197 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 198 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1414,7 +1414,10 @@ func xaBeX64SteadyPeep(ir any, fr any, hasFpGetP any, callArityM any, safeMin an
 // stay calls so runtime backtraces preserve the calling frame.
 func xaBeX64TcoRtOkP(lbl any) any {
 	return (stringp(lbl) &&
-		(alEqual(lbl, "rt_alloc") || alEqual(lbl, "rt_alloc_slow") || alEqual(lbl, "rt_b_cons")))
+		(alEqual(lbl, "rt_alloc") ||
+			alEqual(lbl, "rt_alloc_slow") ||
+			alEqual(lbl, "rt_b_cons") ||
+			alEqual(lbl, "rt_b_vec2")))
 }
 
 // True when `xa-be-x64-rt-tailcall` would rewrite some call of `xs` (its first rewrite site is the first position
@@ -2654,6 +2657,7 @@ func xaBeX64EmitFnBodySvTd(airLFn any, raRes any, locMap any, vmap any, fr any, 
 	gcdColdM := func() any { if (pairp(coldFirst) && (alHead(coldFirst) == 0)) { return alPut(func() any { if (coldSet0 == nil) { return map[any]any{} }; return coldSet0 }(), nth(1, coldFirst), true) }; return coldSet0 }()
 	callArM := func() any { if ((func() any { if (fscanFl == nil) { return 17 }; return fscanFl }() & 17) == 0) { return nil }; return xaBeX64CollectFnArities(blks, 0, xaAirVNblks(blks), fnLblMap, map[any]any{}) }()
 	isrP := xaAirVHasAttrP(xaAirFnAttrs(airLFn), "isr")
+	szP := xaAirVHasAttrP(xaAirFnAttrs(airLFn), "opt-size")
 	leafCabiP := (!(xaBeLeafCtxOf(dataMap) == nil))
 	mvRetP := (xaBeX64RetGprCount(xaAirFnRets(airLFn), 0) >= 2)
 	irPeep := func() any {
@@ -2675,7 +2679,8 @@ func xaBeX64EmitFnBodySvTd(airLFn any, raRes any, locMap any, vmap any, fr any, 
 		}
 	}()
 	irRcs := func() any { if (alTruthy(isrP) || alTruthy(leafCabiP)) { return irPeep }; return xaBeX64RemapCalleeSavedEx(irPeep, fr, cloSelfVids, hasFpGet, callArM, mvRetP) }()
-	irGcd := func() any { if alTruthy(isrP) { return xaBeX64TrimFrame(irRcs, fr) }; return xaBeX64Gcd(xaBeX64TrimFrame(irRcs, fr), fr, cmod1, nth(2, st3), gcdColdM) }()
+	irDts := func() any { if (alTruthy(isrP) || alTruthy(leafCabiP) || alTruthy(xaAirDtUnsafeP(blks, 0, xaAirVNblks(blks)))) { return xaBeX64TrimFrame(irRcs, fr) }; return xaBeX64DedupTrapStubs(xaBeX64TrimFrame(irRcs, fr)) }()
+	irGcd := func() any { if alTruthy(isrP) { return irDts }; return xaBeX64GcdOpts(irDts, fr, cmod1, nth(2, st3), gcdColdM, szP) }()
 	ccwRes := func() any {
 		if (alTruthy(isrP) || alTruthy(leafCabiP)) {
 			return alCons(irGcd, nth(2, st3))
@@ -2756,7 +2761,14 @@ func xaBeX64EmitFnBodySvTd(airLFn any, raRes any, locMap any, vmap any, fr any, 
 		}
 	}()
 	return xaDwsX64FinishFn(
-		xaBeX64GuardSink(irClean, alTail(fxRes)),
+		func() any {
+			irFin := xaBeX64GuardSink(irClean, alTail(fxRes))
+			if (alTruthy(isrP) || alTruthy(leafCabiP)) {
+				return irFin
+			} else {
+				return xaBeX64PackNilRuns(irFin)
+			}
+		}(),
 		dbgM,
 		fnLbl,
 		airLFn,
@@ -3154,10 +3166,10 @@ func xaBeX64GcdFilterPlan(plan any, fl2 any, clearM any, acc any) any {
 	}
 }
 
-// Running GC slot counts for a counted -O2 frame (see xa-gcd-run): the prologue pushes the saved-root count instead
+// Running GC slot counts for a counted -O2/-Os frame (see xa-gcd-run): the prologue pushes the saved-root count instead
 // of n-tot and reserves the remaining GC slots without nil-filling them; count stores and nil fills precede the
-// safepoints that need them. Returns IR unchanged when the prologue has another shape or the pass declines.
-func xaBeX64Gcd(ir any, fr any, cmodIn any, cmodOut any, coldFirst any) any {
+// safepoints that need them. Declines under `-Os` (`sz-p`) whenever keeping 2-byte `push $7` is smaller or equal.
+func xaBeX64GcdOpts(ir any, fr any, cmodIn any, cmodOut any, coldFirst any, szP any) any {
 	if ((!alTruthy(xaBeX64FrCountedP(fr))) ||
 		alTruthy(xaBeX64FrFramelessP(fr)) ||
 		(!alTruthy(xaCmodO2P(cmodOut)))) {
@@ -3209,10 +3221,20 @@ func xaBeX64Gcd(ir any, fr any, cmodIn any, cmodOut any, coldFirst any) any {
 				sub := alWrap((alWrap((8 * alWrap((nTot - k)))) + nth(1, sp)))
 				pre := xaBeX64GcdSetCount(nth(0, sp), k, fl, nil)
 				acc := func() any { if (sub > 0) { return alCons([]any{12, 4, sub}, pre) }; return pre }()
-				return reverse(xaGcdRewrite(nth(2, sp), nil, 0, plan, xaGcdEmitFills(initm, 0, acc)))
+				cand := reverse(xaGcdRewrite(nth(2, sp), nil, 0, plan, xaGcdEmitFills(initm, 0, acc)))
+				if (alTruthy(szP) && (!(alTruthy(xaBeX64GcdCandSmallerP(ir, cand))))) {
+					return ir
+				} else {
+					return cand
+				}
 			}
 		}
 	}
+}
+
+// Default `-O2` entry point for `xa-be-x64-gcd-opts` (speed mode, `sz-p = nil`).
+func xaBeX64Gcd(ir any, fr any, cmodIn any, cmodOut any, coldFirst any) any {
+	return xaBeX64GcdOpts(ir, fr, cmodIn, cmodOut, coldFirst, nil)
 }
 
 // Index in XS of the first label instruction matching COLD-SPEC (a single `(0 lbl)` instruction or a map of cold

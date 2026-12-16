@@ -2035,6 +2035,7 @@ private func xavFpRtsvP(_ nm: String) -> Bool {
         nm == "rt_b_string_append" ||
         nm == "rt_b_string_length" ||
         nm == "rt_b_cons" ||
+        nm == "rt_b_vec2" ||
         nm == "rt_b_vec" ||
         nm == "rt_b_number_to_string")
 }

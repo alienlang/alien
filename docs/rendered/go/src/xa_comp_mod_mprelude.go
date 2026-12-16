@@ -3771,7 +3771,7 @@ func xaAirOptCompileHmodOpts(fastP any, hmod any, noInlineP any) any {
 		dataKinds := xaAirH2lBuildDataKinds(xaAirModData(hmod1), map[any]any{})
 		privP := xaAirVHasAttrP(xaAirModAttrs(hmod1), "privileged")
 		lfns := xaAirLFixEffectsOpts(xaAirOptHlFns(xaAirModFuncs(hmod1), dataKinds, xaAirModData(hmod1)), privP)
-		return xaAirMkMod(xaAirModName(hmod1), xaAirModData(hmod1), lfns, xaAirModAttrs(hmod1))
+		return xaAirShakeModData(xaAirMkMod(xaAirModName(hmod1), xaAirModData(hmod1), lfns, xaAirModAttrs(hmod1)))
 	}
 }
 

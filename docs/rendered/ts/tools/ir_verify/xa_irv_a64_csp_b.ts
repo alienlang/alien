@@ -4497,6 +4497,7 @@ function xavA64CspFvCallArity(tgt: string, par: ReadonlyMap<unknown, unknown>): 
     tgt,
     [
       "rt_b_cons",
+      "rt_b_vec2",
       "rt_b_eq",
       "rt_b_equal",
       "rt_b_f64_add",

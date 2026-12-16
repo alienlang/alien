@@ -1578,10 +1578,20 @@ function xaBeWasmLd64OffStub(k) {
     return "__wasm_ld64_16";
   } else if ((k === 19n)) {
     return "__wasm_ld64_19";
+  } else if ((k === 22n)) {
+    return "__wasm_ld64_22";
   } else if ((k === 24n)) {
     return "__wasm_ld64_24";
   } else if ((k === 27n)) {
     return "__wasm_ld64_27";
+  } else if ((k === 35n)) {
+    return "__wasm_ld64_35";
+  } else if ((k === 43n)) {
+    return "__wasm_ld64_43";
+  } else if ((k === 51n)) {
+    return "__wasm_ld64_51";
+  } else if ((k === 59n)) {
+    return "__wasm_ld64_59";
   } else {
     return null;
   }

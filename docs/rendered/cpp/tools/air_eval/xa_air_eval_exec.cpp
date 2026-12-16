@@ -724,6 +724,18 @@ inline double al_f64_trunc(double x) { return std::trunc(x); }
         vals,
         al_values(true, al_list(xaire_wrap_arena(al_cons(al_nth(int64_t{0}, vals), al_nth(int64_t{1}, vals)), astk)))
       );
+    } else if (al_equal(xar_case_k, "rt_vec2_slow") || al_equal(xar_case_k, "rt_b_vec2")) {
+      return xaire_req_arity(
+        int64_t{2},
+        rname,
+        vals,
+        al_values(true, al_list(
+          xaire_wrap_arena(
+            std::vector<AlVal>{al_nth(int64_t{0}, vals), al_nth(int64_t{1}, vals)},
+            astk
+          )
+        ))
+      );
     } else if (al_equal(xar_case_k, "rt_f64_box")) {
       return xaire_req_arity(
         int64_t{1},

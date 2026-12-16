@@ -2109,6 +2109,14 @@ function xaBeWasmAllocPro(nm, mc, acc) {
     const __th_5 = xaObjWasmLocalGet(1n, __th_4);
     const __th_6 = xaBeWasmRcall(xaBeWasmFidx("rt_cons_slow", mc), mc, __th_5);
     return xaObjWasmEnd(__th_6);
+  } else if (al_equal(nm, "rt_b_vec2")) {
+    const __th_1 = acc;
+    const __th_2 = xaObjWasmGlobalGet(xaBeWasmGGcStress(), __th_1);
+    const __th_3 = xaObjWasmIf(64n, __th_2);
+    const __th_4 = xaObjWasmLocalGet(0n, __th_3);
+    const __th_5 = xaObjWasmLocalGet(1n, __th_4);
+    const __th_6 = xaBeWasmRcall(xaBeWasmFidx("rt_vec2_slow", mc), mc, __th_5);
+    return xaObjWasmEnd(__th_6);
   } else if (al_equal(nm, "rt_alloc_slow")) {
     const __th_1 = acc;
     const __th_2 = xaObjWasmGlobalGet(xaBeWasmGGcStress(), __th_1);

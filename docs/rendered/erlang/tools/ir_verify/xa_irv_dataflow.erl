@@ -1850,6 +1850,7 @@ xav_rrip_nonfx_lbl_p(Lbl) ->
 xav_rt_nonfx_ret_p(Tgt) ->
     (is_list(Tgt) andalso
         ((Tgt =:= "rt_b_cons") orelse
+            (Tgt =:= "rt_b_vec2") orelse
             (Tgt =:= "rt_alloc_clo") orelse
             (Tgt =:= "rt_make_clo") orelse
             (Tgt =:= "rt_b_vec") orelse

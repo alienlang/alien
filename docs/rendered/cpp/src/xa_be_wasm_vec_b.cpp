@@ -3986,7 +3986,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }
     }();
     if (al_is_null(rnm) ||
-      ((!(al_equal(rnm, "rt_b_cons"))) && (!(al_string_eq_at(rnm, int64_t{0}, "rt_alloc_vec"))))) {
+      ((!(al_equal(rnm, "rt_b_cons"))) &&
+        (!(al_equal(rnm, "rt_b_vec2"))) &&
+        (!(al_string_eq_at(rnm, int64_t{0}, "rt_alloc_vec"))))) {
       return nullptr;
     } else {
       const auto ak = xa_be_wasm_gd_join_const_args(al_tail(la), cm, "");

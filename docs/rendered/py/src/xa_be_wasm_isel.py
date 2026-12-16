@@ -1473,10 +1473,20 @@ def xa_be_wasm_ld64_off_stub(k):
         return "__wasm_ld64_16"
     elif al_num_eq(k, 19):
         return "__wasm_ld64_19"
+    elif al_num_eq(k, 22):
+        return "__wasm_ld64_22"
     elif al_num_eq(k, 24):
         return "__wasm_ld64_24"
     elif al_num_eq(k, 27):
         return "__wasm_ld64_27"
+    elif al_num_eq(k, 35):
+        return "__wasm_ld64_35"
+    elif al_num_eq(k, 43):
+        return "__wasm_ld64_43"
+    elif al_num_eq(k, 51):
+        return "__wasm_ld64_51"
+    elif al_num_eq(k, 59):
+        return "__wasm_ld64_59"
     else:
         return None
 

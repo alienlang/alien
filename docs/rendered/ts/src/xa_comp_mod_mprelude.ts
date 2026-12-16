@@ -3254,7 +3254,7 @@ export function xaAirOptCompileHmodOpts(fastP: unknown, hmod: unknown, noInlineP
     const dataKinds = xaAirH2lBuildDataKinds(xaAirModData(hmod1), new Map());
     const privP = xaAirVHasAttrP(xaAirModAttrs(hmod1), "privileged");
     const lfns = xaAirLFixEffectsOpts(xaAirOptHlFns(xaAirModFuncs(hmod1), dataKinds, xaAirModData(hmod1)), privP);
-    return xaAirMkMod(xaAirModName(hmod1), xaAirModData(hmod1), lfns, xaAirModAttrs(hmod1));
+    return xaAirShakeModData(xaAirMkMod(xaAirModName(hmod1), xaAirModData(hmod1), lfns, xaAirModAttrs(hmod1)));
   }
 }
 

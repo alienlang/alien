@@ -158,37 +158,48 @@ pub fn xa_air_h2l_rt_op_name(op: Val, args: Val) -> Val {
 }
 
 /// Pair alloc / car / cdr
-/// Lower `h.cons` into a 24-byte `l.alloc` (header 6152), car/cdr stores at offsets 8 and 16, and tag-1
-/// pointer tagging.
+/// Lower `h.cons` into a compact `call.rt rt_b_cons` under native `-Os`, or inline 24-byte `l.alloc` (header 6152),
+/// car/cdr stores at offsets 8 and 16, and tag-1 pointer tagging (Wasm32 outlines inline cons after AIR-L opt/verify).
 pub fn xa_air_h2l_emit_cons(a_op: Val, b_op: Val, dst: Val, facts: Val, attrs: Val, st: Val) -> Val {
-    let pr = xa_air_h2l_emit_fresh("ptr", "l.alloc", vec![vec![sym("imm-i"), 24], vec![sym("imm-i"), 6152]], st);
-    let p = head(pr);
-    let __th_1 = xa_air_h2l_emit(
-        None,
-        "l.store",
-        vec![vec![sym("imm-type"), "val"], vec![sym("var"), p], vec![sym("imm-i"), 8], a_op],
-        None,
-        tail(pr)
-    );
-    let __th_2 = xa_air_h2l_emit(
-        None,
-        "l.store",
-        vec![vec![sym("imm-type"), "val"], vec![sym("var"), p], vec![sym("imm-i"), 16], b_op],
-        None,
-        __th_1
-    );
-    xa_air_h2l_emit_facts(
-        vec![vec![dst, "val"]],
-        "l.tag",
-        vec![vec![sym("var"), p], vec![sym("imm-i"), 1]],
-        facts,
-        attrs,
-        __th_2
-    )
+    if (al_truthy(&(xa_air_h2l_st_sz_p(st))) && (!al_truthy(&(xa_air_h2l_st_sz_wasm_p(st))))) {
+        xa_air_h2l_emit_facts(
+            vec![vec![dst, "val"]],
+            "call.rt",
+            vec![vec![sym("imm-sym"), "rt_b_cons"], a_op, b_op],
+            facts,
+            attrs,
+            st
+        )
+    } else {
+        let pr = xa_air_h2l_emit_fresh("ptr", "l.alloc", vec![vec![sym("imm-i"), 24], vec![sym("imm-i"), 6152]], st);
+        let p = head(pr);
+        let __th_1 = xa_air_h2l_emit(
+            None,
+            "l.store",
+            vec![vec![sym("imm-type"), "val"], vec![sym("var"), p], vec![sym("imm-i"), 8], a_op],
+            None,
+            tail(pr)
+        );
+        let __th_2 = xa_air_h2l_emit(
+            None,
+            "l.store",
+            vec![vec![sym("imm-type"), "val"], vec![sym("var"), p], vec![sym("imm-i"), 16], b_op],
+            None,
+            __th_1
+        );
+        xa_air_h2l_emit_facts(
+            vec![vec![dst, "val"]],
+            "l.tag",
+            vec![vec![sym("var"), p], vec![sym("imm-i"), 1]],
+            facts,
+            attrs,
+            __th_2
+        )
+    }
 }
 
-/// Lower `h.car`/`h.cdr` into a direct `l.load` when known-pair, a tag-1 trap-pair check when proven
-/// non-nil, otherwise check tag 1, return `nil` on `nil` (word 7), or trap `pair`.
+/// Lower `h.car`/`h.cdr` into a direct `l.load` when known-pair, a compact `rt_b_car`/`rt_b_cdr` call under `sz-p`,
+/// or inline tag-1 / nil-7 check with `pair` trap.
 pub fn xa_air_h2l_emit_car_cdr(off: Val, x_op: Val, dst: Val, known_pair: Val, non_nil_p: Val, st: Val) -> Val {
     if al_truthy(&(known_pair)) {
         xa_air_h2l_emit_dst(
@@ -196,6 +207,15 @@ pub fn xa_air_h2l_emit_car_cdr(off: Val, x_op: Val, dst: Val, known_pair: Val, n
             "val",
             "l.load",
             vec![vec![sym("imm-type"), "val"], x_op, vec![sym("imm-i"), off]],
+            None,
+            st
+        )
+    } else if (al_truthy(&(xa_air_h2l_st_sz_p(st))) && (!al_truthy(&(xa_air_h2l_st_sz_wasm_p(st))))) {
+        xa_air_h2l_emit_dst(
+            dst,
+            "val",
+            "call.rt",
+            vec![vec![sym("imm-sym"), (if (off == 7) { "rt_b_car" } else { "rt_b_cdr" })], x_op],
             None,
             st
         )
@@ -1192,31 +1212,44 @@ pub fn xa_air_h2l_store_vec_elems(p: Val, elems: Val, idx: Val, st: Val) -> Val 
 /// element stores, and tag 5.
 pub fn xa_air_h2l_emit_vec_new(args: Val, dst: Val, facts: Val, attrs: Val, st: Val) -> Val {
     let n = xa_list_len(args);
-    let totb = al_wrap((16 + al_wrap((n * 8))));
-    let hdr = al_wrap((al_wrap((totb * 256)) + 104));
-    let pr = xa_air_h2l_emit_fresh("ptr", "l.alloc", vec![vec![sym("imm-i"), totb], vec![sym("imm-i"), hdr]], st);
-    let p = head(pr);
-    let __th_1 = xa_air_h2l_emit(
-        None,
-        "l.store",
-        vec![
-            vec![sym("imm-type"), "i64"],
-            vec![sym("var"), p],
-            vec![sym("imm-i"), 8],
-            vec![sym("imm-i"), n]
-        ],
-        None,
-        tail(pr)
-    );
-    let __th_2 = xa_air_h2l_store_vec_elems(p, args, 0, __th_1);
-    xa_air_h2l_emit_facts(
-        vec![vec![dst, "val"]],
-        "l.tag",
-        vec![vec![sym("var"), p], vec![sym("imm-i"), 5]],
-        facts,
-        attrs,
-        __th_2
-    )
+    if ((n == 2) &&
+        al_truthy(&(xa_air_h2l_st_sz_p(st))) &&
+        (!al_truthy(&(xa_air_h2l_st_sz_wasm_p(st))))) {
+        xa_air_h2l_emit_facts(
+            vec![vec![dst, "val"]],
+            "call.rt",
+            vec![vec![sym("imm-sym"), "rt_b_vec2"], nth(0, args), nth(1, args)],
+            facts,
+            attrs,
+            st
+        )
+    } else {
+        let totb = al_wrap((16 + al_wrap((n * 8))));
+        let hdr = al_wrap((al_wrap((totb * 256)) + 104));
+        let pr = xa_air_h2l_emit_fresh("ptr", "l.alloc", vec![vec![sym("imm-i"), totb], vec![sym("imm-i"), hdr]], st);
+        let p = head(pr);
+        let __th_1 = xa_air_h2l_emit(
+            None,
+            "l.store",
+            vec![
+                vec![sym("imm-type"), "i64"],
+                vec![sym("var"), p],
+                vec![sym("imm-i"), 8],
+                vec![sym("imm-i"), n]
+            ],
+            None,
+            tail(pr)
+        );
+        let __th_2 = xa_air_h2l_store_vec_elems(p, args, 0, __th_1);
+        xa_air_h2l_emit_facts(
+            vec![vec![dst, "val"]],
+            "l.tag",
+            vec![vec![sym("var"), p], vec![sym("imm-i"), 5]],
+            facts,
+            attrs,
+            __th_2
+        )
+    }
 }
 
 /// Lower `rt_b_numberp` inline as `(tag == 0 || tag == 6)` (fixnum or bigint, excluding f64) into a
@@ -1282,6 +1315,15 @@ pub fn xa_air_h2l_emit_vec_len(v_op: Val, dst: Val, known_vec_new: Val, known_ve
             vec![vec![sym("var"), head(shr)]],
             vec![vec!["tag0", true]],
             tail(shr)
+        )
+    } else if (al_truthy(&(xa_air_h2l_st_sz_p(st))) && (!al_truthy(&(xa_air_h2l_st_sz_wasm_p(st))))) {
+        xa_air_h2l_emit_dst(
+            dst,
+            "val",
+            "call.rt",
+            vec![vec![sym("imm-sym"), "rt_b_vec_len"], v_op],
+            None,
+            st
         )
     } else if al_truthy(&(known_vec)) {
         let src = xa_air_h2l_st_src(st);
@@ -1631,7 +1673,10 @@ pub fn xa_air_h2l_emit_vec_ref(v_op: Val, idx_op: Val, is_i64_idx: Val, known_fi
     } else if (al_truthy(&(xa_air_h2l_st_sz_p(st))) &&
         (!al_truthy(&(known_vec_new))) &&
         (!al_truthy(&(is_i64_idx))) &&
-        (!(al_truthy(&(known_vec)) && (!const_k.is_none()) && (const_k == 0)))) {
+        (!(al_truthy(&(xa_air_h2l_st_sz_wasm_p(st))) &&
+            al_truthy(&(known_vec)) &&
+            (!const_k.is_none()) &&
+            (const_k == 0)))) {
         xa_air_h2l_emit_dst(
             dst,
             "val",
@@ -1988,20 +2033,33 @@ pub fn xa_air_h2l_emit_str_len(s_op: Val, dst: Val, known_str: Val, st: Val) -> 
     }
 }
 
-/// Inline a checked byte read, preserving char-code-at as the cold fallback.
+/// Inline a checked byte read, preserving char-code-at as the cold fallback (direct `call.rt` on unproven str under `sz-p`).
 pub fn xa_air_h2l_emit_str_byte(s_op: Val, idx_op: Val, is_i64_idx: Val, known_str: Val, known_fix_idx: Val, const_k: Val, dst: Val, st: Val) -> Val {
-    xa_air_h2l_emit_str_word(
-        s_op,
-        idx_op,
-        is_i64_idx,
-        known_str,
-        known_fix_idx,
-        const_k,
-        "i8",
-        "rt_b_char_code_at",
-        dst,
-        st
-    )
+    if (al_truthy(&(xa_air_h2l_st_sz_p(st))) &&
+        (!al_truthy(&(known_str))) &&
+        (!al_truthy(&(is_i64_idx)))) {
+        xa_air_h2l_emit_dst(
+            dst,
+            "val",
+            "call.rt",
+            vec![vec![sym("imm-sym"), "rt_b_char_code_at"], s_op, idx_op],
+            None,
+            st
+        )
+    } else {
+        xa_air_h2l_emit_str_word(
+            s_op,
+            idx_op,
+            is_i64_idx,
+            known_str,
+            known_fix_idx,
+            const_k,
+            "i8",
+            "rt_b_char_code_at",
+            dst,
+            st
+        )
+    }
 }
 
 /// Tagged bits of an `h.const` fixnum or nil operand, or nil: `equal` against such a value is word identity, since
@@ -5217,7 +5275,7 @@ fn xa_air_h2l_lower_rt_tvec_ref(orig_args: Val, args: Val, facts: Val, attrs: Va
     };
     let vinb = xa_air_h2l_vs_inb_p(dst, st0);
     let inb = (if (!ck.is_none()) { vinb } else { (if al_truthy(&(vinb)) { sym("var") } else { None }) });
-    if al_truthy(&(xa_air_h2l_tvec_ref_sz_p(tvk, cname, known, attrs, dst, st0))) {
+    if al_truthy(&(xa_air_h2l_tvec_ref_sz_p(tvk, cname, known, inb, attrs, dst, st0))) {
         xa_air_h2l_emit_facts(
             vec![vec![dst, "val"]],
             "call.rt",

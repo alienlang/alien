@@ -3690,7 +3690,7 @@ xa_obj_prep_lmod_fpc(Forms, Td, LibP, Pfx, Minos, Sdk, CapsStr, Shk, O2, Contrac
     FnLblMap = xa_air_reg_lifted_lams_loop(Lfuncs, FnLblMap0, 0),
     LamDacc = xa_air_emit_lam_clos_loop(Lfuncs, FnLblMap, TopFn, xa_cmod_xcmfuns(Cmod0), xa_cmod_xcmdata(Cmod0)),
     Cmod0b = xa_cmod_upd(Cmod0, ':data', LamDacc),
-    Cmod0p = xa_air_preintern_data_loop(ModData, Cmod0b),
+    Cmod0p = xa_air_preintern_data_loop(xa_air_mod_data(Lmod), Cmod0b),
     [Cmod0p, Lmod, TopFn, FnLblMap, DataMap, Exps, Exts].
 
 %% Rewrite `rt_b_print_str` / `rt_b_print_err_str` calls back to `rt_b_print` / `rt_b_print_err` for wasm32

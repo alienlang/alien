@@ -4995,6 +4995,65 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
     ),
     sexp(
       al_sym("routine"),
+      "rt_vec2_slow",
+      sexp(sexp(al_sym("a"), al_sym("val")), sexp(al_sym("b"), al_sym("val"))),
+      al_sym("->"),
+      sexp(al_sym("val")),
+      sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(
+        al_sym("let*"),
+        sexp(
+          sexp(al_sym("p"), al_sym("i64"), sexp(al_sym("call"), "rt_alloc", int64_t{32})),
+          sexp(al_sym("pp"), al_sym("ptr"), sexp(al_sym("i64->ptr"), al_sym("p")))
+        ),
+        sexp(al_sym("store"), al_sym("i64"), al_sym("pp"), int64_t{0}, int64_t{8296}),
+        sexp(al_sym("store"), al_sym("i64"), al_sym("pp"), int64_t{8}, int64_t{2}),
+        sexp(al_sym("store"), al_sym("val"), al_sym("pp"), int64_t{16}, al_sym("a")),
+        sexp(al_sym("store"), al_sym("val"), al_sym("pp"), int64_t{24}, al_sym("b")),
+        sexp(
+          al_sym("ret"),
+          sexp(al_sym("i64->val"), sexp(al_sym("or"), al_sym("p"), int64_t{5}))
+        )
+      )
+    ),
+    sexp(
+      al_sym("routine"),
+      "rt_b_vec2",
+      sexp(sexp(al_sym("a"), al_sym("val")), sexp(al_sym("b"), al_sym("val"))),
+      al_sym("->"),
+      sexp(al_sym("val")),
+      sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(
+        al_sym("let*"),
+        sexp(
+          sexp(al_sym("cur"), al_sym("i64"), sexp(al_sym("hp-get"))),
+          sexp(al_sym("nxt"), al_sym("i64"), sexp(al_sym("+"), al_sym("cur"), int64_t{32}))
+        ),
+        sexp(
+          al_sym("if"),
+          sexp(al_sym("u<="), al_sym("nxt"), sexp(al_sym("hl-get"))),
+          sexp(
+            al_sym("progn"),
+            sexp(al_sym("hp-set"), al_sym("nxt")),
+            sexp(
+              al_sym("let"),
+              sexp(sexp(al_sym("pp"), al_sym("ptr"), sexp(al_sym("i64->ptr"), al_sym("cur")))),
+              sexp(al_sym("store"), al_sym("i64"), al_sym("pp"), int64_t{0}, int64_t{8296}),
+              sexp(al_sym("store"), al_sym("i64"), al_sym("pp"), int64_t{8}, int64_t{2}),
+              sexp(al_sym("store"), al_sym("val"), al_sym("pp"), int64_t{16}, al_sym("a")),
+              sexp(al_sym("store"), al_sym("val"), al_sym("pp"), int64_t{24}, al_sym("b")),
+              sexp(
+                al_sym("ret"),
+                sexp(al_sym("i64->val"), sexp(al_sym("or"), al_sym("cur"), int64_t{5}))
+              )
+            )
+          ),
+          sexp(al_sym("tailcall"), "rt_vec2_slow", al_sym("a"), al_sym("b"))
+        )
+      )
+    ),
+    sexp(
+      al_sym("routine"),
       "rt_b_vec_len",
       sexp(sexp(al_sym("v"), al_sym("val"))),
       al_sym("->"),

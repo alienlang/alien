@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 197 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 198 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1142,7 +1142,13 @@ pub fn xa_be_x64_steady_peep(ir: Val, fr: Val, has_fp_get_p: Val, call_arity_m: 
 /// memory, is a fatal exit (shared with AArch64 TCO). Raising helpers (`rt_b_vec_ref`, `rt_add2`, ...)
 /// stay calls so runtime backtraces preserve the calling frame.
 pub fn xa_be_x64_tco_rt_ok_p(lbl: Val) -> Val {
-    (stringp(lbl) && ((lbl == "rt_alloc") || ((lbl == "rt_alloc_slow") || (lbl == "rt_b_cons"))))
+    (
+        stringp(lbl) &&
+        (
+            (lbl == "rt_alloc") ||
+            ((lbl == "rt_alloc_slow") || ((lbl == "rt_b_cons") || (lbl == "rt_b_vec2")))
+        )
+    )
 }
 
 /// True when `xa-be-x64-rt-tailcall` would rewrite some call of `xs` (its first rewrite site is the first position
@@ -2339,6 +2345,7 @@ pub fn xa_be_x64_emit_fn_body_sv_td(air_l_fn: Val, ra_res: Val, loc_map: Val, vm
         xa_be_x64_collect_fn_arities(blks, 0, xa_air_v_nblks(blks), fn_lbl_map, HashMap::new())
     };
     let isr_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn), "isr");
+    let sz_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn), "opt-size");
     let leaf_cabi_p = (!xa_be_leaf_ctx_of(data_map).is_none());
     let mv_ret_p = (xa_be_x64_ret_gpr_count(xa_air_fn_rets(air_l_fn), 0) >= 2);
     let ir_peep = if al_truthy(&(isr_p)) {
@@ -2362,10 +2369,17 @@ pub fn xa_be_x64_emit_fn_body_sv_td(air_l_fn: Val, ra_res: Val, loc_map: Val, vm
     } else {
         xa_be_x64_remap_callee_saved_ex(ir_peep, fr, clo_self_vids, has_fp_get, call_ar_m, mv_ret_p)
     };
-    let ir_gcd = if al_truthy(&(isr_p)) {
+    let ir_dts = if (al_truthy(&(isr_p)) ||
+            al_truthy(&(leaf_cabi_p)) ||
+            al_truthy(&(xa_air_dt_unsafe_p(blks, 0, xa_air_v_nblks(blks))))) {
         xa_be_x64_trim_frame(ir_rcs, fr)
     } else {
-        xa_be_x64_gcd(xa_be_x64_trim_frame(ir_rcs, fr), fr, cmod1, nth(2, st3), gcd_cold_m)
+        xa_be_x64_dedup_trap_stubs(xa_be_x64_trim_frame(ir_rcs, fr))
+    };
+    let ir_gcd = if al_truthy(&(isr_p)) {
+        ir_dts
+    } else {
+        xa_be_x64_gcd_opts(ir_dts, fr, cmod1, nth(2, st3), gcd_cold_m, sz_p)
     };
     let ccw_res = if (al_truthy(&(isr_p)) || al_truthy(&(leaf_cabi_p))) {
         cons(ir_gcd, nth(2, st3))
@@ -2468,7 +2482,14 @@ pub fn xa_be_x64_emit_fn_body_sv_td(air_l_fn: Val, ra_res: Val, loc_map: Val, vm
         }
     };
     xa_dws_x64_finish_fn(
-        xa_be_x64_guard_sink(ir_clean, tail(fx_res)),
+        {
+            let ir_fin = xa_be_x64_guard_sink(ir_clean, tail(fx_res));
+            if (al_truthy(&(isr_p)) || al_truthy(&(leaf_cabi_p))) {
+                ir_fin
+            } else {
+                xa_be_x64_pack_nil_runs(ir_fin)
+            }
+        },
         dbg_m,
         fn_lbl,
         air_l_fn,
@@ -2790,10 +2811,10 @@ pub fn xa_be_x64_gcd_filter_plan(plan: Val, fl2: Val, clear_m: Val, acc: Val) ->
     }
 }
 
-/// Running GC slot counts for a counted -O2 frame (see xa-gcd-run): the prologue pushes the saved-root count instead
+/// Running GC slot counts for a counted -O2/-Os frame (see xa-gcd-run): the prologue pushes the saved-root count instead
 /// of n-tot and reserves the remaining GC slots without nil-filling them; count stores and nil fills precede the
-/// safepoints that need them. Returns IR unchanged when the prologue has another shape or the pass declines.
-pub fn xa_be_x64_gcd(ir: Val, fr: Val, cmod_in: Val, cmod_out: Val, cold_first: Val) -> Val {
+/// safepoints that need them. Declines under `-Os` (`sz-p`) whenever keeping 2-byte `push $7` is smaller or equal.
+pub fn xa_be_x64_gcd_opts(ir: Val, fr: Val, cmod_in: Val, cmod_out: Val, cold_first: Val, sz_p: Val) -> Val {
     if ((!al_truthy(&(xa_be_x64_fr_counted_p(fr)))) ||
         al_truthy(&(xa_be_x64_fr_frameless_p(fr))) ||
         (!al_truthy(&(xa_cmod_o2_p(cmod_out))))) {
@@ -2839,10 +2860,20 @@ pub fn xa_be_x64_gcd(ir: Val, fr: Val, cmod_in: Val, cmod_out: Val, cold_first: 
                 let sub = al_wrap((al_wrap((8 * al_wrap((n_tot - k)))) + nth(1, sp)));
                 let pre = xa_be_x64_gcd_set_count(nth(0, sp), k, fl, None);
                 let acc = (if (sub > 0) { cons(vec![12, 4, sub], pre) } else { pre });
-                reverse(xa_gcd_rewrite(nth(2, sp), None, 0, plan, xa_gcd_emit_fills(initm, 0, acc)))
+                let cand = reverse(xa_gcd_rewrite(nth(2, sp), None, 0, plan, xa_gcd_emit_fills(initm, 0, acc)));
+                if (al_truthy(&(sz_p)) && (!(al_truthy(&(xa_be_x64_gcd_cand_smaller_p(ir, cand)))))) {
+                    ir
+                } else {
+                    cand
+                }
             }
         }
     }
+}
+
+/// Default `-O2` entry point for `xa-be-x64-gcd-opts` (speed mode, `sz-p = nil`).
+pub fn xa_be_x64_gcd(ir: Val, fr: Val, cmod_in: Val, cmod_out: Val, cold_first: Val) -> Val {
+    xa_be_x64_gcd_opts(ir, fr, cmod_in, cmod_out, cold_first, None)
 }
 
 /// Index in XS of the first label instruction matching COLD-SPEC (a single `(0 lbl)` instruction or a map of cold

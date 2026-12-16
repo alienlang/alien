@@ -5526,6 +5526,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return int64_t{1};
   } else if (al_truthy(al_member(tgt, sexp(
     "rt_b_cons",
+    "rt_b_vec2",
     "rt_b_eq",
     "rt_b_equal",
     "rt_b_f64_add",

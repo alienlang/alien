@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 142 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 148 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1831,6 +1831,37 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           fit61_m,
           alloc_m,
           fstore1
+        );
+      } else if ((c0 == int64_t{99}) &&
+        al_equal(opstr, "call.rt") &&
+        al_is_pair(args) &&
+        al_eq(xa_air_v_op_tag(al_head(args)), al_sym("imm-sym"))) {
+        const auto cn = al_str(xa_air_v_op_arg1(al_head(args)));
+        const auto rtg = [&]() -> AlVal {
+          if (al_equal(cn, "rt_b_cons")) {
+            return int64_t{1};
+          } else if (al_equal(cn, "rt_b_vec2")) {
+            return int64_t{5};
+          } else {
+            return int64_t{-1};
+          }
+        }();
+        return xa_air_opt_l_sr_insts(
+          insts,
+          al_fx_add(i, int64_t{1}),
+          n,
+          valtbl,
+          blocks,
+          tag0_m,
+          ci64_m,
+          cb1_m,
+          not_b1_m,
+          al_if((rtg >= int64_t{0}), [&]() { return al_put(def_m, d0, al_list(al_sym("tag"), nullptr, rtg)); }, [&]() { return def_m; }),
+          subst,
+          ext1,
+          tmp_id,
+          acc_keep,
+          nchg_keep
         );
       } else if (!(c0 == int64_t{108})) {
         return xa_air_opt_l_sr_insts(
@@ -7584,6 +7615,113 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }
     } else {
       return nullptr;
+    }
+  }
+}
+
+/// Record all `(imm-data lbl)` and `(imm-sym lbl)` labels referenced in operand list `ops` into map `m` (tail-recursive).
+// local
+[[nodiscard]] AlVal xa_air_shake_ops_data(auto ops, auto m) {
+  if (al_is_null(ops)) {
+    return m;
+  } else {
+    const auto o = al_head(ops);
+    const auto tg = al_if(al_is_pair(o), [&]() { return al_head(o); }, [&]() { return nullptr; });
+    if (al_eq(tg, al_sym("imm-data")) || al_eq(tg, al_sym("imm-sym"))) {
+      return xa_air_shake_ops_data(al_tail(ops), al_put(m, al_str(al_nth(int64_t{1}, o)), true));
+    } else if (al_eq(tg, al_sym("blk-ref"))) {
+      return xa_air_shake_ops_data(xa_append_fast(al_nth(int64_t{2}, o), al_tail(ops)), m);
+    } else if (al_eq(tg, al_sym("sw-arm"))) {
+      return xa_air_shake_ops_data(
+        xa_append_fast(al_nth(int64_t{2}, al_nth(int64_t{2}, o)), al_tail(ops)),
+        m
+      );
+    } else {
+      return xa_air_shake_ops_data(al_tail(ops), m);
+    }
+  }
+}
+
+/// Scan instruction vector `insts[i..n)` collecting referenced `imm-data` labels into `m`.
+// local
+[[nodiscard]] AlVal xa_air_shake_insts_data(auto insts, int64_t i, int64_t n, auto m) {
+  if (i >= n) {
+    return m;
+  } else {
+    return xa_air_shake_insts_data(
+      insts,
+      al_fx_add(i, int64_t{1}),
+      n,
+      xa_air_shake_ops_data(xa_air_inst_args(al_vec_ref(insts, i)), m)
+    );
+  }
+}
+
+/// Scan function block vector `blks[bi..nb)` collecting referenced `imm-data` labels into `m`.
+// local
+[[nodiscard]] AlVal xa_air_shake_blks_data(auto blks, int64_t bi, int64_t nb, auto m) {
+  if (bi >= nb) {
+    return m;
+  } else {
+    const auto b = al_vec_ref(blks, bi);
+    const auto is = xa_air_blk_insts(b);
+    const auto m1 = xa_air_shake_insts_data(is, int64_t{0}, (al_is_vec(is) ? al_len(is) : int64_t{0}), m);
+    const auto tm = xa_air_blk_term(b);
+    return xa_air_shake_blks_data(
+      blks,
+      al_fx_add(bi, int64_t{1}),
+      nb,
+      al_if(al_is_null(tm), [&]() { return m1; }, [&]() { return xa_air_shake_ops_data(xa_air_term_args(tm), m1); })
+    );
+  }
+}
+
+/// Scan AIR-L function list `fns` collecting all live `imm-data` labels into `m`.
+// local
+[[nodiscard]] AlVal xa_air_shake_fns_data(auto fns, auto m) {
+  if (al_is_null(fns)) {
+    return m;
+  } else {
+    const auto bs = xa_air_fn_blocks(al_head(fns));
+    return xa_air_shake_fns_data(
+      al_tail(fns),
+      al_if(al_is_vec(bs), [&]() { return xa_air_shake_blks_data(bs, int64_t{0}, al_len(bs), m); }, [&]() { return m; })
+    );
+  }
+}
+
+/// Keep only `(lbl kind payload)` items in `items` whose label appears in `live-m` (preserving order).
+// local
+[[nodiscard]] AlVal xa_air_shake_filter_data(auto items, auto live_m, auto acc) {
+  if (al_is_null(items)) {
+    return al_reverse(acc);
+  } else {
+    const auto it = al_head(items);
+    return xa_air_shake_filter_data(
+      al_tail(items),
+      live_m,
+      al_if(al_has(live_m, al_str(al_nth(int64_t{0}, it))), [&]() { return al_cons(it, acc); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Shake unreferenced `(data ...)` entries (such as unboxed `f64` constants and folded strings) from AIR-L module `lmod`.
+[[nodiscard]] AlVal xa_air_shake_mod_data(auto lmod) {
+  const auto ds = xa_air_mod_data(lmod);
+  if (al_is_null(ds)) {
+    return lmod;
+  } else {
+    const auto live_m = xa_air_shake_fns_data(xa_air_mod_funcs(lmod), AlMap{});
+    const auto kept = xa_air_shake_filter_data(ds, live_m, nullptr);
+    if (xa_list_len(kept) == xa_list_len(ds)) {
+      return lmod;
+    } else {
+      return xa_air_mk_mod(
+        xa_air_mod_name(lmod),
+        kept,
+        xa_air_mod_funcs(lmod),
+        xa_air_mod_attrs(lmod)
+      );
     }
   }
 }

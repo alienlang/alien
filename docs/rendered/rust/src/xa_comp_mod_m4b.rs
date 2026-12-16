@@ -5061,10 +5061,13 @@ pub fn xa_air_m4b_opt_l_fn_post_ro(fn_: Val, ro_fns: Val) -> Val {
         };
         if (!al_truthy(&(loop_p))) {
             let q5 = xa_air_opt_br_select_fn(xa_air_opt_sb_batch_fn(q1));
-            if xa_air_wproof_calls_of(q5).is_none() {
-                q5
+            let q5b = (if xa_air_wproof_calls_of(q5).is_none() { q5 } else { xa_air_wproof_l_check(q5) });
+            let fa = xa_air_fn_attrs(q5b);
+            if (al_truthy(&(xa_air_v_has_attr_p(fa, "opt-size"))) ||
+                al_truthy(&(xa_air_v_has_attr_p(fa, "tgt-wasm")))) {
+                xa_air_opt_dedup_traps_fn(q5b)
             } else {
-                xa_air_wproof_l_check(q5)
+                q5b
             }
         } else {
             let q6 = xa_air_opt_r1_dedup_phi_fn(xa_air_opt_br_select_fn(xa_air_opt_sb_batch_fn(xa_air_opt_lv_id_tramp_fn(q1))));
@@ -5104,7 +5107,14 @@ pub fn xa_air_m4b_opt_l_fn_post_ro(fn_: Val, ro_fns: Val) -> Val {
                 }
             };
             let q18 = xa_air_opt_r1_sink_cold_fn(q17b);
-            xa_be_wasm_spec_str_fn((if xa_air_wproof_calls_of(q18).is_none() { q18 } else { xa_air_wproof_l_check(q18) }))
+            let q19 = xa_be_wasm_spec_str_fn((if xa_air_wproof_calls_of(q18).is_none() { q18 } else { xa_air_wproof_l_check(q18) }));
+            let fa19 = xa_air_fn_attrs(q19);
+            if (al_truthy(&(xa_air_v_has_attr_p(fa19, "opt-size"))) ||
+                al_truthy(&(xa_air_v_has_attr_p(fa19, "tgt-wasm")))) {
+                xa_air_opt_dedup_traps_fn(q19)
+            } else {
+                q19
+            }
         }
     }
 }

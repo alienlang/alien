@@ -6587,7 +6587,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Post-PTW AIR-L cleanup, R1/R2 loop-tail polish, witness re-check, and proven `rt_b_str`/`rt_b_equal` specialization.
 [[nodiscard]] AlVal xa_air_opt_l_fn_post_ro(auto fn, auto ro_fns) {
   const auto f0 = xa_air_opt_br_select_fn(xa_air_opt_sb_batch_fn(xa_air_opt_lv_id_tramp_fn(xa_air_opt_l_pwf_reopt(xa_air_opt_pwf_fn_ro(fn, ro_fns)))));
-  return xa_be_wasm_spec_str_fn(
+  const auto f8 = xa_be_wasm_spec_str_fn(
     [&]() -> AlVal {
       if ((!al_truthy(xa_air_opt_loop_enabled_p(f0))) || xa_air_ptw_cold_wrap_p(f0)) {
         return xa_air_wproof_l_check(f0);
@@ -6613,6 +6613,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       }
     }()
   );
+  const auto fa8 = xa_air_fn_attrs(f8);
+  if (al_truthy(xa_air_v_has_attr_p(fa8, "opt-size")) ||
+    al_truthy(xa_air_v_has_attr_p(fa8, "tgt-wasm"))) {
+    return xa_air_opt_dedup_traps_fn(f8);
+  } else {
+    return f8;
+  }
 }
 
 [[nodiscard]] AlVal xa_air_opt_l_fn_post(auto fn) {

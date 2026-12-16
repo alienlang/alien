@@ -4976,10 +4976,12 @@ func xaAirM4bOptLFnPostRo(_ fn: Any?, _ roFns: Any?) -> Any? {
         let q1 = ((!(loopP != nil) || q1a == q0) ? q1a : xaAirOptLDemandedMaskFn(xaAirOptLIdxDispFn(xaAirOptLOvfCseFn(q1a))))
         if !(loopP != nil) {
             let q5 = xaAirOptBrSelectFn(xaAirOptSbBatchFn(q1))
-            if xaAirWproofCallsOf(q5) == nil {
-                return q5
+            let q5b = (xaAirWproofCallsOf(q5) == nil ? q5 : xaAirWproofLCheck(q5))
+            let fa = xaAirFnAttrs(q5b)
+            if ((xaAirVHasAttrP(fa, "opt-size")) != nil || (xaAirVHasAttrP(fa, "tgt-wasm")) != nil) {
+                return xaAirOptDedupTrapsFn(q5b)
             } else {
-                return xaAirWproofLCheck(q5)
+                return q5b
             }
         } else {
             let q6 = xaAirOptR1DedupPhiFn(xaAirOptBrSelectFn(xaAirOptSbBatchFn(xaAirOptLvIdTrampFn(q1))))
@@ -5011,7 +5013,13 @@ func xaAirM4bOptLFnPostRo(_ fn: Any?, _ roFns: Any?) -> Any? {
                 }
             }())
             let q18 = xaAirOptR1SinkColdFn(q17b)
-            return xaBeWasmSpecStrFn((xaAirWproofCallsOf(q18) == nil ? q18 : xaAirWproofLCheck(q18)))
+            let q19 = xaBeWasmSpecStrFn((xaAirWproofCallsOf(q18) == nil ? q18 : xaAirWproofLCheck(q18)))
+            let fa19 = xaAirFnAttrs(q19)
+            if ((xaAirVHasAttrP(fa19, "opt-size")) != nil || (xaAirVHasAttrP(fa19, "tgt-wasm")) != nil) {
+                return xaAirOptDedupTrapsFn(q19)
+            } else {
+                return q19
+            }
         }
     }
 }

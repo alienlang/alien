@@ -1811,7 +1811,8 @@ xav_amir_rt_arity_b_hi(Nm, C5) ->
                 end
             end
         end;
-        118 -> case ((Nm =:= "rt_b_vec_ref") orelse
+        118 -> case ((Nm =:= "rt_b_vec2") orelse
+            (Nm =:= "rt_b_vec_ref") orelse
             (Nm =:= "rt_b_vec_make") orelse
             (Nm =:= "rt_b_vecx_append") orelse
             (Nm =:= "rt_b_vecx_push") orelse
@@ -2708,7 +2709,7 @@ xav_amir_rt_val_arg_n(Tgt) ->
                         end;
                         118 -> case ((Tgt =:= "rt_b_vecp") orelse (Tgt =:= "rt_b_vec_len")) of
                             true -> 1;
-                            false -> case ((Tgt =:= "rt_b_vec_ref") orelse (Tgt =:= "rt_b_vec_make")) of
+                            false -> case ((Tgt =:= "rt_b_vec2") orelse (Tgt =:= "rt_b_vec_ref") orelse (Tgt =:= "rt_b_vec_make")) of
                                 true -> 2;
                                 false -> case (Tgt =:= "rt_b_vec_set") of
                                     true -> 3;

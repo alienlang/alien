@@ -2230,10 +2230,20 @@ inline std::string al_string_downcase(std::string s) {
     return "__wasm_ld64_16";
   } else if (k == int64_t{19}) {
     return "__wasm_ld64_19";
+  } else if (k == int64_t{22}) {
+    return "__wasm_ld64_22";
   } else if (k == int64_t{24}) {
     return "__wasm_ld64_24";
   } else if (k == int64_t{27}) {
     return "__wasm_ld64_27";
+  } else if (k == int64_t{35}) {
+    return "__wasm_ld64_35";
+  } else if (k == int64_t{43}) {
+    return "__wasm_ld64_43";
+  } else if (k == int64_t{51}) {
+    return "__wasm_ld64_51";
+  } else if (k == int64_t{59}) {
+    return "__wasm_ld64_59";
   } else {
     return nullptr;
   }

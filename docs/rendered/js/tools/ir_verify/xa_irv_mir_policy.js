@@ -2260,7 +2260,8 @@ function xavAmirRtArityBHi(nm, c5) {
     }
     case 118n:
     {
-      if ((al_equal(nm, "rt_b_vec_ref") ||
+      if ((al_equal(nm, "rt_b_vec2") ||
+        al_equal(nm, "rt_b_vec_ref") ||
         al_equal(nm, "rt_b_vec_make") ||
         al_equal(nm, "rt_b_vecx_append") ||
         al_equal(nm, "rt_b_vecx_push") ||
@@ -3259,7 +3260,7 @@ function xavAmirRtValArgN(tgt) {
       {
         if ((al_equal(tgt, "rt_b_vecp") || al_equal(tgt, "rt_b_vec_len"))) {
           return 1n;
-        } else if ((al_equal(tgt, "rt_b_vec_ref") || al_equal(tgt, "rt_b_vec_make"))) {
+        } else if ((al_equal(tgt, "rt_b_vec2") || al_equal(tgt, "rt_b_vec_ref") || al_equal(tgt, "rt_b_vec_make"))) {
           return 2n;
         } else if (al_equal(tgt, "rt_b_vec_set")) {
           return 3n;

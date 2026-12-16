@@ -588,52 +588,63 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Pair alloc / car / cdr
-/// Lower `h.cons` into a 24-byte `l.alloc` (header 6152), car/cdr stores at offsets 8 and 16, and tag-1
-/// pointer tagging.
+/// Lower `h.cons` into a compact `call.rt rt_b_cons` under native `-Os`, or inline 24-byte `l.alloc` (header 6152),
+/// car/cdr stores at offsets 8 and 16, and tag-1 pointer tagging (Wasm32 outlines inline cons after AIR-L opt/verify).
 [[nodiscard]] AlVal xa_air_h2l_emit_cons(auto a_op, auto b_op, auto dst, auto facts, auto attrs, auto st) {
-  const auto pr = xa_air_h2l_emit_fresh(
-    "ptr",
-    "l.alloc",
-    al_list(al_list(al_sym("imm-i"), int64_t{24}), al_list(al_sym("imm-i"), int64_t{6152})),
-    st
-  );
-  const auto p = al_head(pr);
-  [[maybe_unused]] const auto _x_th_1 = xa_air_h2l_emit(
-    nullptr,
-    "l.store",
-    al_list(
-      al_list(al_sym("imm-type"), "val"),
-      al_list(al_sym("var"), p),
-      al_list(al_sym("imm-i"), int64_t{8}),
-      a_op
-    ),
-    nullptr,
-    al_tail(pr)
-  );
-  [[maybe_unused]] const auto _x_th_2 = xa_air_h2l_emit(
-    nullptr,
-    "l.store",
-    al_list(
-      al_list(al_sym("imm-type"), "val"),
-      al_list(al_sym("var"), p),
-      al_list(al_sym("imm-i"), int64_t{16}),
-      b_op
-    ),
-    nullptr,
-    _x_th_1
-  );
-  return xa_air_h2l_emit_facts(
-    al_list(al_list(dst, "val")),
-    "l.tag",
-    al_list(al_list(al_sym("var"), p), al_list(al_sym("imm-i"), int64_t{1})),
-    facts,
-    attrs,
-    _x_th_2
-  );
+  if (al_truthy(xa_air_h2l_st_sz_p(st)) && (!al_truthy(xa_air_h2l_st_sz_wasm_p(st)))) {
+    return xa_air_h2l_emit_facts(
+      al_list(al_list(dst, "val")),
+      "call.rt",
+      al_list(al_list(al_sym("imm-sym"), "rt_b_cons"), a_op, b_op),
+      facts,
+      attrs,
+      st
+    );
+  } else {
+    const auto pr = xa_air_h2l_emit_fresh(
+      "ptr",
+      "l.alloc",
+      al_list(al_list(al_sym("imm-i"), int64_t{24}), al_list(al_sym("imm-i"), int64_t{6152})),
+      st
+    );
+    const auto p = al_head(pr);
+    [[maybe_unused]] const auto _x_th_1 = xa_air_h2l_emit(
+      nullptr,
+      "l.store",
+      al_list(
+        al_list(al_sym("imm-type"), "val"),
+        al_list(al_sym("var"), p),
+        al_list(al_sym("imm-i"), int64_t{8}),
+        a_op
+      ),
+      nullptr,
+      al_tail(pr)
+    );
+    [[maybe_unused]] const auto _x_th_2 = xa_air_h2l_emit(
+      nullptr,
+      "l.store",
+      al_list(
+        al_list(al_sym("imm-type"), "val"),
+        al_list(al_sym("var"), p),
+        al_list(al_sym("imm-i"), int64_t{16}),
+        b_op
+      ),
+      nullptr,
+      _x_th_1
+    );
+    return xa_air_h2l_emit_facts(
+      al_list(al_list(dst, "val")),
+      "l.tag",
+      al_list(al_list(al_sym("var"), p), al_list(al_sym("imm-i"), int64_t{1})),
+      facts,
+      attrs,
+      _x_th_2
+    );
+  }
 }
 
-/// Lower `h.car`/`h.cdr` into a direct `l.load` when known-pair, a tag-1 trap-pair check when proven
-/// non-nil, otherwise check tag 1, return `nil` on `nil` (word 7), or trap `pair`.
+/// Lower `h.car`/`h.cdr` into a direct `l.load` when known-pair, a compact `rt_b_car`/`rt_b_cdr` call under `sz-p`,
+/// or inline tag-1 / nil-7 check with `pair` trap.
 [[nodiscard]] AlVal xa_air_h2l_emit_car_cdr(auto off, auto x_op, auto dst, auto known_pair, auto non_nil_p, auto st) {
   if (al_truthy(known_pair)) {
     return xa_air_h2l_emit_dst(
@@ -641,6 +652,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       "val",
       "l.load",
       al_list(al_list(al_sym("imm-type"), "val"), x_op, al_list(al_sym("imm-i"), off)),
+      nullptr,
+      st
+    );
+  } else if (al_truthy(xa_air_h2l_st_sz_p(st)) && (!al_truthy(xa_air_h2l_st_sz_wasm_p(st)))) {
+    return xa_air_h2l_emit_dst(
+      dst,
+      "val",
+      "call.rt",
+      al_list(
+        al_list(al_sym("imm-sym"), ((off == int64_t{7}) ? "rt_b_car" : "rt_b_cdr")),
+        x_op
+      ),
       nullptr,
       st
     );
@@ -1926,36 +1949,53 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// element stores, and tag 5.
 [[nodiscard]] AlVal xa_air_h2l_emit_vec_new(auto args, auto dst, auto facts, auto attrs, auto st) {
   const auto n = xa_list_len(args);
-  const auto totb = al_fx_add(int64_t{16}, al_fx_mul(n, int64_t{8}));
-  const auto hdr = al_fx_add(al_fx_mul(totb, int64_t{256}), int64_t{104});
-  const auto pr = xa_air_h2l_emit_fresh(
-    "ptr",
-    "l.alloc",
-    al_list(al_list(al_sym("imm-i"), totb), al_list(al_sym("imm-i"), hdr)),
-    st
-  );
-  const auto p = al_head(pr);
-  [[maybe_unused]] const auto _x_th_1 = xa_air_h2l_emit(
-    nullptr,
-    "l.store",
-    al_list(
-      al_list(al_sym("imm-type"), "i64"),
-      al_list(al_sym("var"), p),
-      al_list(al_sym("imm-i"), int64_t{8}),
-      al_list(al_sym("imm-i"), n)
-    ),
-    nullptr,
-    al_tail(pr)
-  );
-  [[maybe_unused]] const auto _x_th_2 = xa_air_h2l_store_vec_elems(p, args, int64_t{0}, _x_th_1);
-  return xa_air_h2l_emit_facts(
-    al_list(al_list(dst, "val")),
-    "l.tag",
-    al_list(al_list(al_sym("var"), p), al_list(al_sym("imm-i"), int64_t{5})),
-    facts,
-    attrs,
-    _x_th_2
-  );
+  if ((n == int64_t{2}) &&
+    al_truthy(xa_air_h2l_st_sz_p(st)) &&
+    (!al_truthy(xa_air_h2l_st_sz_wasm_p(st)))) {
+    return xa_air_h2l_emit_facts(
+      al_list(al_list(dst, "val")),
+      "call.rt",
+      al_list(
+        al_list(al_sym("imm-sym"), "rt_b_vec2"),
+        al_nth(int64_t{0}, args),
+        al_nth(int64_t{1}, args)
+      ),
+      facts,
+      attrs,
+      st
+    );
+  } else {
+    const auto totb = al_fx_add(int64_t{16}, al_fx_mul(n, int64_t{8}));
+    const auto hdr = al_fx_add(al_fx_mul(totb, int64_t{256}), int64_t{104});
+    const auto pr = xa_air_h2l_emit_fresh(
+      "ptr",
+      "l.alloc",
+      al_list(al_list(al_sym("imm-i"), totb), al_list(al_sym("imm-i"), hdr)),
+      st
+    );
+    const auto p = al_head(pr);
+    [[maybe_unused]] const auto _x_th_1 = xa_air_h2l_emit(
+      nullptr,
+      "l.store",
+      al_list(
+        al_list(al_sym("imm-type"), "i64"),
+        al_list(al_sym("var"), p),
+        al_list(al_sym("imm-i"), int64_t{8}),
+        al_list(al_sym("imm-i"), n)
+      ),
+      nullptr,
+      al_tail(pr)
+    );
+    [[maybe_unused]] const auto _x_th_2 = xa_air_h2l_store_vec_elems(p, args, int64_t{0}, _x_th_1);
+    return xa_air_h2l_emit_facts(
+      al_list(al_list(dst, "val")),
+      "l.tag",
+      al_list(al_list(al_sym("var"), p), al_list(al_sym("imm-i"), int64_t{5})),
+      facts,
+      attrs,
+      _x_th_2
+    );
+  }
 }
 
 /// Lower `rt_b_numberp` inline as `(tag == 0 || tag == 6)` (fixnum or bigint, excluding f64) into a
@@ -2046,6 +2086,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_list(al_list(al_sym("var"), al_head(shr))),
       al_list(al_list("tag0", true)),
       al_tail(shr)
+    );
+  } else if (al_truthy(xa_air_h2l_st_sz_p(st)) && (!al_truthy(xa_air_h2l_st_sz_wasm_p(st)))) {
+    return xa_air_h2l_emit_dst(
+      dst,
+      "val",
+      "call.rt",
+      al_list(al_list(al_sym("imm-sym"), "rt_b_vec_len"), v_op),
+      nullptr,
+      st
     );
   } else if (al_truthy(known_vec)) {
     const auto src = xa_air_h2l_st_src(st);
@@ -2450,7 +2499,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else if (al_truthy(xa_air_h2l_st_sz_p(st)) &&
     (!al_truthy(known_vec_new)) &&
     (!al_truthy(is_i64_idx)) &&
-    (!(al_truthy(known_vec) && (!al_is_null(const_k)) && (const_k == int64_t{0})))) {
+    (!(al_truthy(xa_air_h2l_st_sz_wasm_p(st)) &&
+      al_truthy(known_vec) &&
+      (!al_is_null(const_k)) &&
+      (const_k == int64_t{0})))) {
     return xa_air_h2l_emit_dst(
       dst,
       "val",
@@ -2902,20 +2954,31 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Inline a checked byte read, preserving char-code-at as the cold fallback.
+/// Inline a checked byte read, preserving char-code-at as the cold fallback (direct `call.rt` on unproven str under `sz-p`).
 [[nodiscard]] AlVal xa_air_h2l_emit_str_byte(auto s_op, auto idx_op, auto is_i64_idx, auto known_str, auto known_fix_idx, auto const_k, auto dst, auto st) {
-  return xa_air_h2l_emit_str_word(
-    s_op,
-    idx_op,
-    is_i64_idx,
-    known_str,
-    known_fix_idx,
-    const_k,
-    "i8",
-    "rt_b_char_code_at",
-    dst,
-    st
-  );
+  if (al_truthy(xa_air_h2l_st_sz_p(st)) && (!al_truthy(known_str)) && (!al_truthy(is_i64_idx))) {
+    return xa_air_h2l_emit_dst(
+      dst,
+      "val",
+      "call.rt",
+      al_list(al_list(al_sym("imm-sym"), "rt_b_char_code_at"), s_op, idx_op),
+      nullptr,
+      st
+    );
+  } else {
+    return xa_air_h2l_emit_str_word(
+      s_op,
+      idx_op,
+      is_i64_idx,
+      known_str,
+      known_fix_idx,
+      const_k,
+      "i8",
+      "rt_b_char_code_at",
+      dst,
+      st
+    );
+  }
 }
 
 /// Tagged bits of an `h.const` fixnum or nil operand, or nil: `equal` against such a value is word identity, since
@@ -7403,7 +7466,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return nullptr;
     }
   }();
-  if (al_truthy(xa_air_h2l_tvec_ref_sz_p(tvk, cname, known, attrs, dst, st0))) {
+  if (al_truthy(xa_air_h2l_tvec_ref_sz_p(tvk, cname, known, inb, attrs, dst, st0))) {
     return xa_air_h2l_emit_facts(
       al_list(al_list(dst, "val")),
       "call.rt",

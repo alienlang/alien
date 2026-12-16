@@ -1111,7 +1111,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       const auto lfuncs = xa_air_mod_funcs(lmod);
       const auto fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs, fn_lbl_map0, int64_t{0});
       const auto cmod0b = xa_air_preintern_data_loop(
-        mod_data,
+        xa_air_mod_data(lmod),
         xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0)
       );
       return al_list(fn_lbl_map, cmod0b, data_map, lmod);
@@ -2169,10 +2169,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto top_cres = al_if(al_truthy(has_top), [&]() { return al_at(res_vec, k_user); }, [&]() { return nullptr; });
   const auto cmod1a = xa_cmod_upd(al_head(fpr), al_sym(":code"), nullptr);
   const auto cmod1b = al_if(al_is_null(top_cres), [&]() { return cmod1a; }, [&]() { return xa_air_merge_chunk_cmod(top_cres, cmod1a); });
-  const auto cmod1 = xa_cmod_upd(
-    cmod1b,
-    al_sym(":id"),
-    (id_base + ((rt_off + int64_t{5}) * int64_t{10000000}))
+  const auto cmod1 = xa_air_m4b_shake_cmod_lits(
+    xa_cmod_upd(
+      cmod1b,
+      al_sym(":id"),
+      (id_base + ((rt_off + int64_t{5}) * int64_t{10000000}))
+    ),
+    al_tail(fpr),
+    top_cres
   );
   const auto sst3 = al_tail(fpr);
   const auto iq = xa_air_m4b_compile_init_program_qs(cmod1, top_fn, sst3);
@@ -2489,8 +2493,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         true
       );
       const auto cmod1a = xa_cmod_upd(al_head(fpr), al_sym(":code"), nullptr);
-      const auto cmod1 = al_if(al_is_null(top_cres), [&]() { return cmod1a; }, [&]() { return xa_air_merge_chunk_cmod(top_cres, cmod1a); });
+      const auto cmod1b = al_if(al_is_null(top_cres), [&]() { return cmod1a; }, [&]() { return xa_air_merge_chunk_cmod(top_cres, cmod1a); });
       const auto sst3 = al_tail(fpr);
+      const auto cmod1 = xa_air_m4b_shake_cmod_lits(cmod1b, sst3, top_cres);
       const auto iq = xa_air_m4b_compile_init_program_qs(cmod1, top_fn, sst3);
       const auto ipr = al_head(iq);
       const auto modf = al_head(ipr);
@@ -3488,8 +3493,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           true
         );
         const auto cmod1a = xa_cmod_upd(al_head(fpr), al_sym(":code"), nullptr);
-        const auto cmod1 = al_if(al_is_null(top_cres), [&]() { return cmod1a; }, [&]() { return xa_air_merge_chunk_cmod(top_cres, cmod1a); });
+        const auto cmod1b = al_if(al_is_null(top_cres), [&]() { return cmod1a; }, [&]() { return xa_air_merge_chunk_cmod(top_cres, cmod1a); });
         const auto sst3 = al_tail(fpr);
+        const auto cmod1 = xa_air_m4b_shake_cmod_lits(cmod1b, sst3, top_cres);
         const auto iq = xa_air_m4b_compile_init_program_qs(cmod1, top_fn, sst3);
         const auto ipr = al_head(iq);
         const auto modf = al_head(ipr);
@@ -3591,7 +3597,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto lfuncs0 = xa_air_mod_funcs(lmod0);
   const auto fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs0, fn_lbl_map0, int64_t{0});
   const auto cmod0b = xa_air_preintern_data_loop(
-    mod_data,
+    xa_air_mod_data(lmod0),
     xa_air_emit_lam_clos(lfuncs0, fn_lbl_map, top_fn, cmod0)
   );
   const auto lmod0b = [&]() -> AlVal {
@@ -4014,7 +4020,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto lfuncs = xa_air_mod_funcs(lmod);
   const auto fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs, fn_lbl_map0, int64_t{0});
   const auto cmod0b = xa_air_preintern_data_loop(
-    mod_data,
+    xa_air_mod_data(lmod),
     xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0)
   );
   [[maybe_unused]] const auto _verify = xa_air_m4b_verify_user(lmod);
