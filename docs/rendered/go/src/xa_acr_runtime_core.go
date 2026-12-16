@@ -6425,6 +6425,13 @@ func xaAcrRtCoreIoWake() any {
 						[]any{
 							alSym("$x11"),
 							alSym("claimed"),
+							[]any{
+								alSym("xadd"),
+								alSym("i64"),
+								[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_w_asleep"}},
+								0,
+								-1,
+							},
 							[]any{alSym("xadd"), alSym("i64"), alSym("wp"), 32, 1},
 							[]any{alSym("ret"), 1},
 						},
@@ -6445,6 +6452,13 @@ func xaAcrRtCoreIoWake() any {
 								[]any{
 									alSym("$x11"),
 									alSym("claimed2"),
+									[]any{
+										alSym("xadd"),
+										alSym("i64"),
+										[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_w_asleep"}},
+										0,
+										-1,
+									},
 									[]any{alSym("xadd"), alSym("i64"), alSym("wp"), 32, 1},
 									[]any{alSym("ret"), 2},
 								},
@@ -8209,7 +8223,7 @@ func xaAcrRtCoreOldPool() any {
 									[]any{alSym("+"), 127792, []any{alSym("shl"), alSym("b"), 4}},
 								},
 								alSym("wcap"),
-								[]any{alSym("if"), []any{alSym(">"), alSym("b"), 3}, 1, []any{alSym("shr"), 8, alSym("b")}},
+								[]any{alSym("if"), []any{alSym("=="), alSym("b"), 0}, 2, 1},
 							},
 							[]any{
 								alSym("$x12"),

@@ -822,7 +822,8 @@
       (if (!= cand 0)
         (progn
           (xadd i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0 -1)
-          (@s lg_p 0 4))) (@sr w 176 0)
+          (@s lg_p 0 4)))
+      (if (!= (xchg i64 (i64->ptr w) 176 0) 0) (xadd i64 (i64->ptr (sym-addr "acr_w_asleep")) 0 -1))
       (call-void "rt_acr_sleep_bit" (@l w 72) 0) (set! act (@l oa_i 0))
       (if (== act 0) (continue)))) (progn
       (if (> min_dl 0)
@@ -835,7 +836,8 @@
       (if (!= cand 0)
         (progn
           (xadd i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0 -1)
-          (@s lg_p 0 4))) (@sr w 176 0)
+          (@s lg_p 0 4)))
+      (if (!= (xchg i64 (i64->ptr w) 176 0) 0) (xadd i64 (i64->ptr (sym-addr "acr_w_asleep")) 0 -1))
       (call-void "rt_acr_sleep_bit" (@l w 72) 0) (continue))))
 
 ;; Build the idle recheck and sleep path.
@@ -861,6 +863,7 @@
             (xadd i64 (i64->ptr (sym-addr "acr_tc_attached")) 0 td))))
       (call-void "rt_acr_sleep_bit" (@l w 72) 1)
       (let-mv ((_sf_old i64) (_sf_ok b1)) (cas i64 (i64->ptr w) 176 0 smode)
+        (if _sf_ok (xadd i64 (i64->ptr (sym-addr "acr_w_asleep")) 0 1))
         (call-void "rt_spin_lock" w)
         ,(xa-acr-cl-flush-load-locked-form 'w 'tc)
         (let* ((local_head i64 (@l w 8))
@@ -879,7 +882,7 @@
                    (or (== sim 0)
                        (!= (@gla "acr_sim_started") 0)))
             (progn
-              (@sr w 176 0)
+              (if (!= (xchg i64 (i64->ptr w) 176 0) 0) (xadd i64 (i64->ptr (sym-addr "acr_w_asleep")) 0 -1))
               (call-void "rt_acr_sleep_bit" (@l w 72) 0)
               (continue))))
         ;; Dekker recheck for futex mode: if an epoll waiter arrived on our shard before cas(w+176, 0, 1),
@@ -887,7 +890,7 @@
         (impl (acr-no-reactor (progn)) (portable
           (if (and (== smode 1) (== sim 0) (!= (call "rt_acr_reactor_shard_has_waiters" w) 0))
             (progn
-              (@sr w 176 0)
+              (if (!= (xchg i64 (i64->ptr w) 176 0) 0) (xadd i64 (i64->ptr (sym-addr "acr_w_asleep")) 0 -1))
               (call-void "rt_acr_sleep_bit" (@l w 72) 0)
               (continue)))))
         (let* ((lg_p i64 (+ (@l w 48) 124080))
@@ -909,7 +912,7 @@
           (if (!= act 0)
             (progn
               (if (!= cand 0) (xadd i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0 -1))
-              (@sr w 176 0)
+              (if (!= (xchg i64 (i64->ptr w) 176 0) 0) (xadd i64 (i64->ptr (sym-addr "acr_w_asleep")) 0 -1))
               (call-void "rt_acr_sleep_bit" (@l w 72) 0))
             (let* ((seen i64 (@l w 168))
                    ;; A thief tracking a peer backlog or a stalled runnext actor (w+168 bit 1, set by
@@ -1481,7 +1484,10 @@
         (let ((tfd i64 (sys fcntl 0 1030 512)))
           (if (>= tfd 0) (sys-void close tfd)))
         (let* ((ncpu i64 (call "rt_w2p_count_online_cpus"))
-               (def_w i64 (if (<= ncpu 0) 1 (if (> ncpu 4) 4 ncpu)))
+               (ncpu_al i64 (call "rt_w2p_count_allowed_cpus"))
+               ;; Leave 0 (unknown) when /proc/thread-self/status is unavailable (e.g. Apple); otherwise min(allowed, online).
+               (ncpu_eff i64 (if (<= ncpu_al 0) 0 (if (and (> ncpu 0) (< ncpu ncpu_al)) ncpu ncpu_al)))
+               (def_w i64 (if (> ncpu_eff 0) (if (> ncpu_eff 4) 4 ncpu_eff) (if (<= ncpu 0) 1 (if (> ncpu 4) 4 ncpu))))
                (sim_seed i64 (call "rt_acr_parse_sim_seed"))
                (nw_env i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_workers")) 18 def_w 1 256))
                (nw i64 (if (!= sim_seed 0) 1 nw_env))
@@ -1558,6 +1564,8 @@
           (@gsr "acr_pool_cap" pool_cap)
           (@gsr "acr_steal_enabled" steal_en)
           (@gsr "acr_nworkers" nw)
+          (@gsr "acr_allowed_cpus" ncpu_eff)
+          (@gsr "acr_w_asleep" 0)
           (@gsr "acr_nur_budget" nur_budget)
           (@gsr "acr_slice_budget" budget)
           (@gsr "acr_stack_bytes" stk_bytes)

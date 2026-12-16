@@ -487696,7 +487696,7 @@ wI A34 ^ &27:tE &28:tE &29:tE &30:tE &31:tE !wI0 .A .LxI .QiIiIiIiIiIiIiIiIiIiIi
         (b (call "rt_acr_nur_bucket" sz) cap (if (>= b 0) (call "rt_acr_nur_pool_cap") 0))
         (if (and (>= b 0) (> cap 0))
           ($x9
-            (mslot (call "rt_acr_mag_slot" (+ 130176 (shl b 4))) wcap (shr 8 b))
+            (mslot (call "rt_acr_mag_slot" (+ 130176 (shl b 4))) wcap (if (== b 0) 2 1))
             (if (!= mslot 0)
               (let
                 ((cnt i64 (load i64 (i64->ptr mslot) 8)))
@@ -487714,6 +487714,10 @@ wI A34 ^ &27:tE &28:tE &29:tE &30:tE &31:tE !wI0 .A .LxI .QiIiIiIiIiIiIiIiIiIiIi
                   (+ (sym-addr "acr_nur_pool_free") (shl b 3))
                   cp
                   (+ (sym-addr "acr_nur_pool_cnt") (shl b 3)))
+                (if (u> (load-acq i64 (i64->ptr (sym-addr "acr_nur_pool_bytes")) 0) 1048576)
+                  (let ((pg i64 (call "rt_acr_pagesz")))
+                    (if (and (>= pg 4096) (u< pg sz))
+                      (call-void "rt_acr_madvise_inward" (+ p pg) (+ p sz)))))
                 (if (!= (xchg i64 (i64->ptr lk) 0 1) 0) (call-void "rt_spin_lock" lk))
                 ($x45 p 0 (load i64 (i64->ptr fp) 0))
                 ($x45 fp 0 p)
@@ -488283,6 +488287,18 @@ wI A34 ^ &27:tE &28:tE &29:tE &30:tE &31:tE !wI0 .A .LxI .QiIiIiIiIiIiIiIiIiIiIi
          (if (or (!= (call "rt_acr_reactor_shard_has_waiters" w) 0)
                  (!= (load i64 (i64->ptr pdl_i) 0) 0))
            (set! spin_ok 0))))
+       ;; Under real CPU oversubscription (awake workers >= allowed CPUs AND native main is awake or has pending mail),
+       ;; skip post-run worker spinning so an idle worker hands a CPU core straight to native main or active peers.
+       (let* ((ac i64 (load-acq i64 (i64->ptr (sym-addr "acr_allowed_cpus")) 0))
+              (nw_a i64 (load-acq i64 (i64->ptr (sym-addr "acr_nworkers")) 0)))
+         (if (and (> ac 0) (>= nw_a ac)
+                  (>= (- nw_a (load-acq i64 (i64->ptr (sym-addr "acr_w_asleep")) 0)) ac))
+           (let ((ma i64 (load-acq i64 (i64->ptr (sym-addr "acr_main_act")) 0)))
+             (if (and (!= ma 0)
+                      (or (== (load-acq i64 (i64->ptr ma) 120) 0)
+                          (!= (load-acq i64 (i64->ptr ma) 168) 0)
+                          (!= (load-acq i64 (i64->ptr (sym-addr "acr_mlane_head")) 0) 0)))
+               (set! spin_ok 0)))))
        (if (!= spin_ok 0)
          (let ((sp i64 0)
                (nw_sp i64 (load-acq i64 (i64->ptr (sym-addr "acr_nworkers")) 0))
@@ -488483,6 +488499,8 @@ wI A34 ^ &27:tE &28:tE &29:tE &30:tE &31:tE !wI0 .A .LxI .QiIiIiIiIiIiIiIiIiIiIi
     (quad-data 0)
     (label "acr_nworkers")
     (quad-data 0)
+    (label "acr_allowed_cpus")
+    (quad-data 0)
     (label "acr_slice_budget")
     (quad-data 2000)
     (label "acr_stack_bytes")
@@ -488678,6 +488696,9 @@ wI A34 ^ &27:tE &28:tE &29:tE &30:tE &31:tE !wI0 .A .LxI .QiIiIiIiIiIiIiIiIiIiIi
     (label "acr_live_actors")
     (quad-data 0)
     (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+    (label "acr_w_asleep")
+    (quad-data 0)
+    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
     ;; Idle-reclaimed slab slot base addresses (4 KiB pages of 510 MADV_DONTNEED'd slot bases under acr_slab_lock).
     (label "acr_slab_cold_pages") (quad-data 0)
     ;; Count both spilled batches and singles under acr_slab_lock; idle checks the hint without locking.
@@ -488782,7 +488803,7 @@ wI A34 ^ &27:tE &28:tE &29:tE &30:tE &31:tE !wI0 .A .LxI .QiIiIiIiIiIiIiIiIiIiIi
 ;; Return the exact list of static .data labels defined by xa-acr-rt-data-ir.
 (def xa-acr-rt-data-labels ()
   (xa-append-fast (xa-acr-links-data-labels)
-    (list "acr_inited" "acr_sched_lock" "acr_nworkers" "acr_slice_budget"
+    (list "acr_inited" "acr_sched_lock" "acr_nworkers" "acr_allowed_cpus" "acr_w_asleep" "acr_slice_budget"
     "acr_stack_bytes" "acr_max_frame" "acr_guard_bytes" "acr_max_live" "acr_max_mbox"
     "acr_workers_ptr" "acr_tbl_lock"
     "acr_tbl_ptr" "acr_desc_lock" "acr_desc_ptr" "acr_desc_end" "acr_desc_free"
@@ -489090,7 +489111,7 @@ wI A34 ^ &27:tE &28:tE &29:tE &30:tE &31:tE !wI0 .A .LxI .QiIiIiIiIiIiIiIiIiIiIi
     (routine "rt_acr_nursery_auto" (($x7 target held surv size))
       i64
       ($x14 (u<= (* (load-acq i64 (i64->ptr (sym-addr "acr_live_actors")) 0) target) 4194304) target)
-      (if (u< (shl surv 4) size) (ret 65536))
+      (if (u< (+ (shl surv 2) (shl surv 1)) size) (ret 65536))
       ($x9
         (need (+ (- (load-acq i64 (i64->ptr (sym-addr "acr_nur_grown")) 0) held) target))
         (ret (if (<= need (load-acq i64 (i64->ptr (sym-addr "acr_nur_budget")) 0)) target 65536))))
@@ -489225,11 +489246,11 @@ wI A34 ^ &27:tE &28:tE &29:tE &30:tE &31:tE !wI0 .A .LxI .QiIiIiIiIiIiIiIiIiIiIi
                        10000000 250000000))
                1 0))))
 
-    ;; Warm budget of the old-gen pool: 8 MiB per worker, 32 MiB floor to 512 MiB ceiling (matches default pool cap).
+    ;; Warm budget of the old-gen pool: 256 KiB per worker, 1 MiB floor to 32 MiB ceiling (excess slabs use MADV_DONTNEED).
     (routine "rt_acr_old_warm_cap" () -> (i64)
       (attrs noguard)
       (let ((nw i64 (load-acq i64 (i64->ptr (sym-addr "acr_nworkers")) 0)))
-        (ret (if (< nw 4) 33554432 (if (> nw 64) 536870912 (shl nw 23))))))
+        (ret (if (< nw 4) 1048576 (if (> nw 128) 33554432 (shl nw 18))))))
 
     ;; Absolute CLOCK_MONOTONIC time the next deferred bucket trim becomes due (the oldest stamp of a bucket holding
     ;; global slabs + 11 ms while over rt_acr_old_warm_cap or + 251 ms otherwise), or 0 when the pool trims
@@ -489616,18 +489637,23 @@ wI A34 ^ &27:tE &28:tE &29:tE &30:tE &31:tE !wI0 .A .LxI .QiIiIiIiIiIiIiIiIiIiIi
             ;; The deterministic simulator batches initial main-thread spawns. Its first blocking
             ;; wait releases the sole scheduler worker after the whole ready set exists.
             (call-void "rt_acr_sim_release")
-            ;; Native main first spins for mail (pausing per probe, as long as a worker's post-run spin), so a
-            ;; reply served by a chain of actor hops is taken without a futex sleep/wake pair. Only then does it
-            ;; publish its sleeping flag (act+120, which only green park paths otherwise touch) with a full barrier;
-            ;; rt_acr_deliver_msg bumps the wake sequence with xadd and issues FUTEX_WAKE only when the
-            ;; flag is set, so a busy main never costs its senders a syscall.
-            (let ((sp i64 0))
-              (while (and (< sp 4096) (== (load-acq i64 (i64->ptr act) 168) 0)
+            ;; Native main spins up to 4096 probes when spare CPUs exist (nw < allowed CPUs, or unknown/non-Linux).
+            ;; When nw >= allowed CPUs: park immediately (0) while awake workers already fill all allowed CPUs
+            ;; (avoiding wake-affine starvation on main's core), or spin briefly (128 probes, ~3-5 us) while
+            ;; some workers are asleep so main<->actor RPC stays lock-free without long stalls.
+            (let* ((sp i64 0)
+                   (acpu i64 (load-acq i64 (i64->ptr (sym-addr "acr_allowed_cpus")) 0))
+                   (nw_m i64 (load-acq i64 (i64->ptr (sym-addr "acr_nworkers")) 0))
+                   (awk i64 (if (and (> acpu 0) (>= nw_m acpu))
+                              (- nw_m (load-acq i64 (i64->ptr (sym-addr "acr_w_asleep")) 0))
+                              0))
+                   (spin_lim i64 (if (or (<= acpu 0) (< nw_m acpu)) 4096 (if (>= awk acpu) 0 128))))
+              (while (and (< sp spin_lim) (== (load-acq i64 (i64->ptr act) 168) 0)
                           (== (load-acq i64 (i64->ptr (sym-addr "acr_mlane_head")) 0) 0)
                           (== (load-acq i64 (i64->ptr (sym-addr "acr_mlane_ovf")) 0) 0))
                 (spin-hint)
                 (set! sp (+ sp 1)))
-              (if (>= sp 4096)
+              (if (>= sp spin_lim)
                 (progn
                   (if (or (< dl_ns 0) (>= (- dl_ns now) 50000000))
                     (progn
@@ -490347,7 +490373,10 @@ wI A34 ^ &27:tE &28:tE &29:tE &30:tE &31:tE !wI0 .A .LxI .QiIiIiIiIiIiIiIiIiIiIi
                       (progn
                         ($x15 (and (== imm 1) (!= cur_act 0)) dres (call "rt_acr_mlane_push" act enc))
                         ($x13 dres (set! dres (call "rt_acr_deliver_msg" act enc imm))))
-                      (set! dres (call "rt_acr_deliver_msg" act enc imm)))
+                      (set! dres
+                        (if (and (== imm 1) (!= cur_w 0))
+                          (call "rt_acr_deliver_imm_fast" act enc cur_w)
+                          (call "rt_acr_deliver_msg" act enc imm))))
                     (if (and (not is_main) (not cache_hit))
                       (if
                         (and (!= cur_w 0)
@@ -493220,11 +493249,13 @@ wI A34 ^ &27:tE &28:tE &29:tE &30:tE &31:tE !wI0 .A .LxI .QiIiIiIiIiIiIiIiIiIiIi
         ((wp ptr (i64->ptr w)) (sf i64 (load-acq i64 wp 176)))
         ($x13 sf (ret 0))
         (if (== sf 1)
-          (let-mv ((_old i64) (claimed b1)) (cas i64 wp 176 1 0) ($x11 claimed (xadd i64 wp 32 1) (ret 1))))
+          (let-mv ((_old i64) (claimed b1)) (cas i64 wp 176 1 0)
+            ($x11 claimed (xadd i64 (i64->ptr (sym-addr "acr_w_asleep")) 0 -1) (xadd i64 wp 32 1) (ret 1))))
         (impl (acr-no-reactor (progn))
           (portable
             (if (== sf 2)
-              (let-mv ((_old2 i64) (claimed2 b1)) (cas i64 wp 176 2 0) ($x11 claimed2 (xadd i64 wp 32 1) (ret 2)))))))
+              (let-mv ((_old2 i64) (claimed2 b1)) (cas i64 wp 176 2 0)
+                ($x11 claimed2 (xadd i64 (i64->ptr (sym-addr "acr_w_asleep")) 0 -1) (xadd i64 wp 32 1) (ret 2)))))))
       (ret 0))
     (routine "rt_acr_claim_worker_wake" ((w i64))
       i64
@@ -493775,7 +493806,7 @@ wI A34 ^ &27:tE &28:tE &29:tE &30:tE &31:tE !wI0 .A .LxI .QiIiIiIiIiIiIiIiIiIiIi
                 mslot
                 (call "rt_acr_mag_slot" (+ 127792 (shl b 4)))
                 wcap
-                (if (> b 3) 1 (shr 8 b)))
+                (if (== b 0) 2 1))
               ($x12 mslot
                 (let
                   ((cnt i64 (load i64 (i64->ptr mslot) 8)))
@@ -494722,7 +494753,8 @@ wI A34 ^ &27:tE &28:tE &29:tE &30:tE &31:tE !wI0 .A .LxI .QiIiIiIiIiIiIiIiIiIiIi
       (if (!= cand 0)
         (progn
           (xadd i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0 -1)
-          (@s lg_p 0 4))) (@sr w 176 0)
+          (@s lg_p 0 4)))
+      (if (!= (xchg i64 (i64->ptr w) 176 0) 0) (xadd i64 (i64->ptr (sym-addr "acr_w_asleep")) 0 -1))
       (call-void "rt_acr_sleep_bit" (@l w 72) 0) (set! act (@l oa_i 0))
       (if (== act 0) (continue)))) (progn
       (if (> min_dl 0)
@@ -494735,7 +494767,8 @@ wI A34 ^ &27:tE &28:tE &29:tE &30:tE &31:tE !wI0 .A .LxI .QiIiIiIiIiIiIiIiIiIiIi
       (if (!= cand 0)
         (progn
           (xadd i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0 -1)
-          (@s lg_p 0 4))) (@sr w 176 0)
+          (@s lg_p 0 4)))
+      (if (!= (xchg i64 (i64->ptr w) 176 0) 0) (xadd i64 (i64->ptr (sym-addr "acr_w_asleep")) 0 -1))
       (call-void "rt_acr_sleep_bit" (@l w 72) 0) (continue))))
 
 ;; Build the idle recheck and sleep path.
@@ -494761,6 +494794,7 @@ wI A34 ^ &27:tE &28:tE &29:tE &30:tE &31:tE !wI0 .A .LxI .QiIiIiIiIiIiIiIiIiIiIi
             (xadd i64 (i64->ptr (sym-addr "acr_tc_attached")) 0 td))))
       (call-void "rt_acr_sleep_bit" (@l w 72) 1)
       (let-mv ((_sf_old i64) (_sf_ok b1)) (cas i64 (i64->ptr w) 176 0 smode)
+        (if _sf_ok (xadd i64 (i64->ptr (sym-addr "acr_w_asleep")) 0 1))
         (call-void "rt_spin_lock" w)
         ,(xa-acr-cl-flush-load-locked-form 'w 'tc)
         (let* ((local_head i64 (@l w 8))
@@ -494779,7 +494813,7 @@ wI A34 ^ &27:tE &28:tE &29:tE &30:tE &31:tE !wI0 .A .LxI .QiIiIiIiIiIiIiIiIiIiIi
                    (or (== sim 0)
                        (!= (@gla "acr_sim_started") 0)))
             (progn
-              (@sr w 176 0)
+              (if (!= (xchg i64 (i64->ptr w) 176 0) 0) (xadd i64 (i64->ptr (sym-addr "acr_w_asleep")) 0 -1))
               (call-void "rt_acr_sleep_bit" (@l w 72) 0)
               (continue))))
         ;; Dekker recheck for futex mode: if an epoll waiter arrived on our shard before cas(w+176, 0, 1),
@@ -494787,7 +494821,7 @@ wI A34 ^ &27:tE &28:tE &29:tE &30:tE &31:tE !wI0 .A .LxI .QiIiIiIiIiIiIiIiIiIiIi
         (impl (acr-no-reactor (progn)) (portable
           (if (and (== smode 1) (== sim 0) (!= (call "rt_acr_reactor_shard_has_waiters" w) 0))
             (progn
-              (@sr w 176 0)
+              (if (!= (xchg i64 (i64->ptr w) 176 0) 0) (xadd i64 (i64->ptr (sym-addr "acr_w_asleep")) 0 -1))
               (call-void "rt_acr_sleep_bit" (@l w 72) 0)
               (continue)))))
         (let* ((lg_p i64 (+ (@l w 48) 124080))
@@ -494809,7 +494843,7 @@ wI A34 ^ &27:tE &28:tE &29:tE &30:tE &31:tE !wI0 .A .LxI .QiIiIiIiIiIiIiIiIiIiIi
           (if (!= act 0)
             (progn
               (if (!= cand 0) (xadd i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0 -1))
-              (@sr w 176 0)
+              (if (!= (xchg i64 (i64->ptr w) 176 0) 0) (xadd i64 (i64->ptr (sym-addr "acr_w_asleep")) 0 -1))
               (call-void "rt_acr_sleep_bit" (@l w 72) 0))
             (let* ((seen i64 (@l w 168))
                    ;; A thief tracking a peer backlog or a stalled runnext actor (w+168 bit 1, set by
@@ -495381,7 +495415,10 @@ wI A34 ^ &27:tE &28:tE &29:tE &30:tE &31:tE !wI0 .A .LxI .QiIiIiIiIiIiIiIiIiIiIi
         (let ((tfd i64 (sys fcntl 0 1030 512)))
           (if (>= tfd 0) (sys-void close tfd)))
         (let* ((ncpu i64 (call "rt_w2p_count_online_cpus"))
-               (def_w i64 (if (<= ncpu 0) 1 (if (> ncpu 4) 4 ncpu)))
+               (ncpu_al i64 (call "rt_w2p_count_allowed_cpus"))
+               ;; Leave 0 (unknown) when /proc/thread-self/status is unavailable (e.g. Apple); otherwise min(allowed, online).
+               (ncpu_eff i64 (if (<= ncpu_al 0) 0 (if (and (> ncpu 0) (< ncpu ncpu_al)) ncpu ncpu_al)))
+               (def_w i64 (if (> ncpu_eff 0) (if (> ncpu_eff 4) 4 ncpu_eff) (if (<= ncpu 0) 1 (if (> ncpu 4) 4 ncpu))))
                (sim_seed i64 (call "rt_acr_parse_sim_seed"))
                (nw_env i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_workers")) 18 def_w 1 256))
                (nw i64 (if (!= sim_seed 0) 1 nw_env))
@@ -495458,6 +495495,8 @@ wI A34 ^ &27:tE &28:tE &29:tE &30:tE &31:tE !wI0 .A .LxI .QiIiIiIiIiIiIiIiIiIiIi
           (@gsr "acr_pool_cap" pool_cap)
           (@gsr "acr_steal_enabled" steal_en)
           (@gsr "acr_nworkers" nw)
+          (@gsr "acr_allowed_cpus" ncpu_eff)
+          (@gsr "acr_w_asleep" 0)
           (@gsr "acr_nur_budget" nur_budget)
           (@gsr "acr_slice_budget" budget)
           (@gsr "acr_stack_bytes" stk_bytes)
@@ -513828,6 +513867,8 @@ wI A34 ^ &27:tE &28:tE &29:tE &30:tE &31:tE !wI0 .A .LxI .QiIiIiIiIiIiIiIiIiIiIi
       ($x48 (sym-addr "acr_lib_map_tab") 0 0)
       ($x48 (sym-addr "acr_workers_ptr") 0 0)
       ($x48 (sym-addr "acr_nworkers") 0 0)
+      ($x48 (sym-addr "acr_allowed_cpus") 0 0)
+      ($x48 (sym-addr "acr_w_asleep") 0 0)
       ($x48 (sym-addr "acr_tbl_ptr") 0 0)
       ($x48 (sym-addr "acr_desc_ptr") 0 0)
       ($x48 (sym-addr "acr_desc_end") 0 0)

@@ -17,6 +17,8 @@ private fun xaAcrRtDataConfigIr(acc: Any?): Any? {
         quadData(0L),
         label("acr_nworkers"),
         quadData(0L),
+        label("acr_allowed_cpus"),
+        quadData(0L),
         label("acr_slice_budget"),
         quadData(2000L),
         label("acr_stack_bytes"),
@@ -274,6 +276,15 @@ private fun xaAcrRtDataSharedIr(acc: Any?): Any? {
         quadData(0L),
         quadData(0L),
         quadData(0L),
+        label("acr_w_asleep"),
+        quadData(0L),
+        quadData(0L),
+        quadData(0L),
+        quadData(0L),
+        quadData(0L),
+        quadData(0L),
+        quadData(0L),
+        quadData(0L),
         label("acr_slab_cold_pages"),
         quadData(0L),
         label("acr_slab_warm_count"),
@@ -523,6 +534,8 @@ fun xaAcrRtDataLabels(): Any? {
             "acr_inited",
             "acr_sched_lock",
             "acr_nworkers",
+            "acr_allowed_cpus",
+            "acr_w_asleep",
             "acr_slice_budget",
             "acr_stack_bytes",
             "acr_max_frame",
@@ -1174,7 +1187,11 @@ private fun xaAcrRtNurseryRoutines(): Any? {
                 ),
                 "target"
             ),
-            listOf("if", listOf("u<", listOf("shl", "surv", 4L), "size"), listOf("ret", 65536L)),
+            listOf(
+                "if",
+                listOf("u<", listOf("+", listOf("shl", "surv", 2L), listOf("shl", "surv", 1L)), "size"),
+                listOf("ret", 65536L)
+            ),
             listOf(
                 "\$x9",
                 listOf(
@@ -1565,8 +1582,8 @@ fun xaAcrRtOldPoolMaint(): Any? {
                 listOf(
                     "if",
                     listOf("<", "nw", 4L),
-                    33554432L,
-                    listOf("if", listOf(">", "nw", 64L), 536870912L, listOf("shl", "nw", 23L))
+                    1048576L,
+                    listOf("if", listOf(">", "nw", 128L), 33554432L, listOf("shl", "nw", 18L))
                 )
             )
         )
@@ -2668,13 +2685,49 @@ private fun xaAcrRtAbiMailboxEmpty(): Any? {
                 "progn",
                 listOf("call-void", "rt_acr_sim_release"),
                 listOf(
-                    "let",
-                    listOf(listOf("sp", "i64", 0L)),
+                    "let*",
+                    listOf(
+                        listOf("sp", "i64", 0L),
+                        listOf(
+                            "acpu",
+                            "i64",
+                            listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_allowed_cpus")), 0L)
+                        ),
+                        listOf(
+                            "nw_m",
+                            "i64",
+                            listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_nworkers")), 0L)
+                        ),
+                        listOf(
+                            "awk",
+                            "i64",
+                            listOf(
+                                "if",
+                                listOf("and", listOf(">", "acpu", 0L), listOf(">=", "nw_m", "acpu")),
+                                listOf(
+                                    "-",
+                                    "nw_m",
+                                    listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_w_asleep")), 0L)
+                                ),
+                                0L
+                            )
+                        ),
+                        listOf(
+                            "spin_lim",
+                            "i64",
+                            listOf(
+                                "if",
+                                listOf("or", listOf("<=", "acpu", 0L), listOf("<", "nw_m", "acpu")),
+                                4096L,
+                                listOf("if", listOf(">=", "awk", "acpu"), 0L, 128L)
+                            )
+                        )
+                    ),
                     listOf(
                         "while",
                         listOf(
                             "and",
-                            listOf("<", "sp", 4096L),
+                            listOf("<", "sp", "spin_lim"),
                             listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", "act"), 168L), 0L),
                             listOf(
                                 "==",
@@ -2692,7 +2745,7 @@ private fun xaAcrRtAbiMailboxEmpty(): Any? {
                     ),
                     listOf(
                         "if",
-                        listOf(">=", "sp", 4096L),
+                        listOf(">=", "sp", "spin_lim"),
                         listOf(
                             "progn",
                             listOf(
@@ -4705,7 +4758,16 @@ private fun xaAcrRtAbiSend(): Any? {
                                 listOf("set!", "dres", listOf("call", "rt_acr_deliver_msg", "act", "enc", "imm"))
                             )
                         ),
-                        listOf("set!", "dres", listOf("call", "rt_acr_deliver_msg", "act", "enc", "imm"))
+                        listOf(
+                            "set!",
+                            "dres",
+                            listOf(
+                                "if",
+                                listOf("and", listOf("==", "imm", 1L), listOf("!=", "cur_w", 0L)),
+                                listOf("call", "rt_acr_deliver_imm_fast", "act", "enc", "cur_w"),
+                                listOf("call", "rt_acr_deliver_msg", "act", "enc", "imm")
+                            )
+                        )
                     ),
                     listOf(
                         "if",

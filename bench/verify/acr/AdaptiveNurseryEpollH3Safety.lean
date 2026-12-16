@@ -83,7 +83,7 @@
      copy bytes, and OS `madvise` reclamation are abstracted. The live budget retention gate of
      `rt_acr_park_evac` (a grown nursery kept warm, with no unspill, while `acr_nur_grown <=
      acr_nur_budget`) and the automatic growth policy past 64 KiB (`rt_acr_nursery_auto`: live
-     actors x target <= 4 MiB, or survivors >= 1/16 of the nursery within that budget) are not
+     actors x target <= 4 MiB, or survivors >= 1/6 of the nursery within that budget) are not
      separate choices here: retention parks with an external nursery and no compact detach,
      the state `parkEvacStep` reaches when unspill cannot empty the nursery, and the policy
      only picks a size `growNextSize` already bounds, so the VMA, unmap and teardown

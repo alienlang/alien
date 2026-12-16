@@ -1946,7 +1946,11 @@ private func xaAcrRtSchedWorkerSleep() -> Any? {
                         ["@s", "lg_p", 0, 4]
                     ]
                 ],
-                ["@sr", "w", 176, 0],
+                [
+                    "if",
+                    ["!=", ["xchg", "i64", ["i64->ptr", "w"], 176, 0], 0],
+                    ["xadd", "i64", ["i64->ptr", ["sym-addr", "acr_w_asleep"]], 0, -1]
+                ],
                 ["call-void", "rt_acr_sleep_bit", ["@l", "w", 72], 0],
                 ["set!", "act", ["@l", "oa_i", 0]],
                 ["if", ["==", "act", 0], ["continue"]]
@@ -1979,7 +1983,11 @@ private func xaAcrRtSchedWorkerSleep() -> Any? {
                     ["@s", "lg_p", 0, 4]
                 ]
             ],
-            ["@sr", "w", 176, 0],
+            [
+                "if",
+                ["!=", ["xchg", "i64", ["i64->ptr", "w"], 176, 0], 0],
+                ["xadd", "i64", ["i64->ptr", ["sym-addr", "acr_w_asleep"]], 0, -1]
+            ],
             ["call-void", "rt_acr_sleep_bit", ["@l", "w", 72], 0],
             ["continue"]
         ]
@@ -2018,6 +2026,7 @@ private func xaAcrRtSchedWorkerIdle() -> Any? {
         "let-mv",
         [["_sf_old", "i64"], ["_sf_ok", "b1"]],
         ["cas", "i64", ["i64->ptr", "w"], 176, 0, "smode"],
+        ["if", "_sf_ok", ["xadd", "i64", ["i64->ptr", ["sym-addr", "acr_w_asleep"]], 0, 1]],
         ["call-void", "rt_spin_lock", "w"],
         xaAcrClFlushLoadLockedForm("w", "tc"),
         [
@@ -2069,7 +2078,11 @@ private func xaAcrRtSchedWorkerIdle() -> Any? {
                 ],
                 [
                     "progn",
-                    ["@sr", "w", 176, 0],
+                    [
+                        "if",
+                        ["!=", ["xchg", "i64", ["i64->ptr", "w"], 176, 0], 0],
+                        ["xadd", "i64", ["i64->ptr", ["sym-addr", "acr_w_asleep"]], 0, -1]
+                    ],
                     ["call-void", "rt_acr_sleep_bit", ["@l", "w", 72], 0],
                     ["continue"]
                 ]
@@ -2090,7 +2103,11 @@ private func xaAcrRtSchedWorkerIdle() -> Any? {
                     ],
                     [
                         "progn",
-                        ["@sr", "w", 176, 0],
+                        [
+                            "if",
+                            ["!=", ["xchg", "i64", ["i64->ptr", "w"], 176, 0], 0],
+                            ["xadd", "i64", ["i64->ptr", ["sym-addr", "acr_w_asleep"]], 0, -1]
+                        ],
                         ["call-void", "rt_acr_sleep_bit", ["@l", "w", 72], 0],
                         ["continue"]
                     ]
@@ -2147,7 +2164,11 @@ private func xaAcrRtSchedWorkerIdle() -> Any? {
                         ["!=", "cand", 0],
                         ["xadd", "i64", ["i64->ptr", ["sym-addr", "acr_idle_sleepers"]], 0, -1]
                     ],
-                    ["@sr", "w", 176, 0],
+                    [
+                        "if",
+                        ["!=", ["xchg", "i64", ["i64->ptr", "w"], 176, 0], 0],
+                        ["xadd", "i64", ["i64->ptr", ["sym-addr", "acr_w_asleep"]], 0, -1]
+                    ],
                     ["call-void", "rt_acr_sleep_bit", ["@l", "w", 72], 0]
                 ],
                 [
@@ -3416,7 +3437,27 @@ private func xaAcrRtSchedStartup() -> Any? {
         "let*",
         [
             ["ncpu", "i64", ["call", "rt_w2p_count_online_cpus"]],
-            ["def_w", "i64", ["if", ["<=", "ncpu", 0], 1, ["if", [">", "ncpu", 4], 4, "ncpu"]]],
+            ["ncpu_al", "i64", ["call", "rt_w2p_count_allowed_cpus"]],
+            [
+                "ncpu_eff",
+                "i64",
+                [
+                    "if",
+                    ["<=", "ncpu_al", 0],
+                    0,
+                    ["if", ["and", [">", "ncpu", 0], ["<", "ncpu", "ncpu_al"]], "ncpu", "ncpu_al"]
+                ]
+            ],
+            [
+                "def_w",
+                "i64",
+                [
+                    "if",
+                    [">", "ncpu_eff", 0],
+                    ["if", [">", "ncpu_eff", 4], 4, "ncpu_eff"],
+                    ["if", ["<=", "ncpu", 0], 1, ["if", [">", "ncpu", 4], 4, "ncpu"]]
+                ]
+            ],
             ["sim_seed", "i64", ["call", "rt_acr_parse_sim_seed"]],
             [
                 "nw_env",
@@ -3698,6 +3739,8 @@ private func xaAcrRtSchedStartup() -> Any? {
         ["@gsr", "acr_pool_cap", "pool_cap"],
         ["@gsr", "acr_steal_enabled", "steal_en"],
         ["@gsr", "acr_nworkers", "nw"],
+        ["@gsr", "acr_allowed_cpus", "ncpu_eff"],
+        ["@gsr", "acr_w_asleep", 0],
         ["@gsr", "acr_nur_budget", "nur_budget"],
         ["@gsr", "acr_slice_budget", "budget"],
         ["@gsr", "acr_stack_bytes", "stk_bytes"],

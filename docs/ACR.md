@@ -102,7 +102,7 @@ Stock Alien maps a 131,072-byte (128 KiB) Thread Context (TC) and uses offsets u
   - `ALIEN_ACR_GUARD_PAGES=1` or `ALIEN_ACR_SLAB=0` maps a 4 KiB `PROT_NONE` guard page with 256 KiB runtime headroom plus `acr_max_frame` across `spawn` (`src/xa_acr_runtime.aln`) and `future`/`pmap` (`src/xa_acr_par.aln`).
   - `rt_w1d_eq_rec` enforces a stack floor 16 KiB above the guard page, and `recv-match` compiles clause and `:after` bodies in tail position (`t27_recv_match_tco`), containing deep recursion or `equal` faults to the offending actor (`t15_small_stack_deep_equal`, `t16_guard_headroom`).
 - **M:N scheduler, direct handoff & work-stealing:**
-  - `AcrWorker` OS threads (`ALIEN_ACR_WORKERS`, default `max(1, min(online CPUs, 4))`, range `1..256`) use locality / power-of-two-choices placement, `runnext` LIFO (`+80`), direct recv handoff (`rt_acr_try_recv_handoff`/`rt_acr_finish_handoff`, bypassed above `ALIEN_ACR_TC_CACHE`), a 4x64-bit cache-line-separated sleeping-worker bitset (`acr_sleep_bits` + hardware `ctz`), and destination caching (`+104`/`+112`).
+  - `AcrWorker` OS threads (`ALIEN_ACR_WORKERS`, default `max(1, min(allowed CPUs, online CPUs, 4))`, range `1..256`) use locality / power-of-two-choices placement, `runnext` LIFO (`+80`), direct recv handoff (`rt_acr_try_recv_handoff`/`rt_acr_finish_handoff`, bypassed above `ALIEN_ACR_TC_CACHE`), a 4x64-bit cache-line-separated sleeping-worker bitset (`acr_sleep_bits` + hardware `ctz`), and destination caching (`+104`/`+112`).
   - Acyclic locking (`actor.mbox_lock -> worker.lock`), intrusive timer compaction, non-blocking `cmpxchg` batch stealing with StoreLoad-fenced idle wakeups (`ALIEN_ACR_WORK_STEAL=1`), adaptive spinning, and a 2 ms idle prober that rescues `runnext` actors stranded for 200 us prevent starvation and deadlock.
   - `ALIEN_ACR_SIM_SEED=<n>` enables single-worker deterministic seeded scheduling for a fixed actor batch.
 - **Zero-syscall actor resource pooling:** Default slab mode exchanges 32-node batches of slots, pooled TCs, descriptors, and spawn args through global stacks, scrubbing only nonzero live TC slots on detach. Legacy mode recycles coalesced mappings via a per-worker freelist (`ALIEN_ACR_POOL_CAP`, default 256).
@@ -197,11 +197,11 @@ build/alien-run --lib-dir lib tests/acr/run-acr-a64-tests.aln --qemu "$(command 
 
 ### `ALIEN_ACR_*` runtime environment variables
 
-Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime_sched.aln#L1462). The dirty pool reads its own setting when the pool starts.
+Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime_sched.aln#L1465). The dirty pool reads its own setting when the pool starts.
 
 - **`ALIEN_ACR_WORKERS`:**
   - **Range:** `1..256`
-  - **Default:** `max(1, min(online CPUs, 4))`
+  - **Default:** `max(1, min(allowed CPUs, online CPUs, 4))`
   - **Purpose:** Scheduler OS worker threads
 - **`ALIEN_ACR_BUDGET`:**
   - **Range:** `1..100000000`
@@ -255,7 +255,7 @@ Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/
   - **Range:** `0..1073741824`
   - **Default:** `67108864` (64 MiB at `<= 8` workers; `8 MiB * nw` up to `512 MiB` at `64..256` workers)
   - **Purpose:** Byte cap for the power-of-2 old-gen slab pool (`64K`/`128K`/`256K`/`512K`/`1M`/`2M`; `0` disables pooling; `--acr --lib` uses the 64 MiB default and drains on shutdown).
-  - **Trimming & warm budget:** Per-worker magazines cache up to 512 KiB of each small bucket plus one 1 MiB and one 2 MiB slab. Idle buckets trim to a 4 MiB warm floor after 250 ms unused (10 ms above the 8 MiB/worker budget, where `rt_acr_old_zero` drops freed pages via `MADV_DONTNEED` or zeroes manually); minor GCs cap promotion at `rt_acr_old_soft_end`.
+  - **Trimming & warm budget:** Per-worker magazines cache up to two 64 KiB slabs plus one slab of each larger bucket (`128K`/`256K`/`512K`/`1M`/`2M`). Idle buckets trim to a 4 MiB warm floor after 250 ms unused (10 ms above the 256 KiB/worker warm budget, 1 MiB floor to 32 MiB ceiling, where `rt_acr_old_zero` drops freed pages via `MADV_DONTNEED` or zeroes manually); minor GCs cap promotion at `rt_acr_old_soft_end`.
 - **`ALIEN_ACR_SIM_SEED`:**
   - **Range:** `0..2^60`
   - **Default:** `0` (off)
@@ -341,7 +341,8 @@ Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/
 
 - Slab actors start at `ALIEN_ACR_NURSERY_KB` (default 16 KiB). Under pressure, minor GC doubles the empty nursery.
 - When a medium allocation (`<= 128 KiB`) exceeds half the nursery on an unsandboxed green actor (modes `0`/`3`; Tier-1 sandboxes never grow external nurseries), `rt_alloc_slow` jumps to the smallest power-of-two `>= 2 * sz` within the active cap and `acr_nur_grown` budget.
-- Automatic growth scales up to 64 KiB for small-object churn and up to 256 KiB when medium requests, live-actor estimates (`4 MiB`), or `>= 1/16` promotion rates fit the `acr_nur_grown` budget (32 MiB, or 4 MiB/worker from 8 workers up). An explicit `ALIEN_ACR_NURSERY_MAX` replaces this policy (honoring smaller `--gc-size`, rounded to 16 KiB).
+- Automatic growth scales up to 64 KiB for small-object churn and up to 256 KiB when medium requests, live-actor estimates (`4 MiB`), or `>= 1/6` promotion rates fit the `acr_nur_grown` budget (32 MiB, or 4 MiB/worker from 8 workers up). An explicit `ALIEN_ACR_NURSERY_MAX` replaces this policy (honoring smaller `--gc-size`, rounded to 16 KiB). Freed grown nurseries beyond per-worker magazines (two 32 KiB slabs plus one per larger bucket) and a 1 MiB global warm floor drop their tail pages (`[p + pg, p + sz)`) via `MADV_DONTNEED` while keeping page 0 mapped for the freelist link.
+- Oversubscription-aware spin: on Linux, `rt_acr_ensure_sched` records `min(allowed, online)` CPUs from `/proc/thread-self/status` (`0` when unavailable). While awake workers (`nw - acr_w_asleep`) saturate all allowed CPUs, native main parks immediately on `futex` (and caps spin at 128 probes when `nw >= allowed` with sleeping workers to bound spin latency while workers wake), and idle workers skip post-run spinning whenever native main is awake or has pending mail.
 - Detaching `recv` parks keep grown nurseries warm while within budget and shrink back to slab size past budget so 10k..100k idle actors still compact. Actor exit releases any external nursery.
 - Global slab reclamation retains up to 64 warm spilled slots at pool caps `> 16` (none at `<= 16`), discarding idle pages while keeping slab addresses reusable.
 - Linux epoll blocking TCP accept samples a listener's readiness epoch before nonblocking `accept4`, retrying if another acceptor consumed the edge without adding syscalls to uncontended accepts.
