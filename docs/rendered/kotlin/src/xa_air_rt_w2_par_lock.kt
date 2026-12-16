@@ -123,20 +123,20 @@ private fun xaAirRtW2pLockG1(): Any? {
                             listOf("u>", listOf("+", "p", 32768L), "pend"),
                             listOf(
                                 "let",
-                                listOf(listOf("slab_sz", "i64", 8388608L)),
+                                listOf(listOf("hp_i", "i64", 0L), listOf("slab_sz", "i64", 8388608L)),
                                 listOf(
                                     "impl",
                                     listOf("static", listOf("progn")),
                                     listOf(
                                         "portable",
                                         listOf(
-                                            "if",
+                                            "progn",
+                                            listOf("set!", "hp_i", listOf("sym-addr", "rt_perm_chunk_head")),
                                             listOf(
-                                                "==",
-                                                listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_perm_chunk_head")), 0L),
-                                                0L
-                                            ),
-                                            listOf("set!", "slab_sz", 65536L)
+                                                "if",
+                                                listOf("==", listOf("load", "i64", listOf("i64->ptr", "hp_i"), 0L), 0L),
+                                                listOf("set!", "slab_sz", 65536L)
+                                            )
                                         )
                                     )
                                 ),
@@ -161,7 +161,7 @@ private fun xaAirRtW2pLockG1(): Any? {
                                             "portable",
                                             listOf(
                                                 "let",
-                                                listOf(listOf("hp_addr", "ptr", listOf("i64->ptr", listOf("sym-addr", "rt_perm_chunk_head")))),
+                                                listOf(listOf("hp_addr", "ptr", listOf("i64->ptr", "hp_i"))),
                                                 listOf("\$x3", listOf("i64->ptr", "m"), 0L, listOf("load", "i64", "hp_addr", 0L), 8L, "slab_sz"),
                                                 listOf("store", "i64", "hp_addr", 0L, "m")
                                             ),

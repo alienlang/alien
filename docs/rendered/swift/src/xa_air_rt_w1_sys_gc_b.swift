@@ -316,7 +316,7 @@ private func xaAirRtW1sRtGcRunInitOldStmt(_ acrPoolP: Any?) -> Any? {
                         [
                             "if",
                             ["and", ["!=", ["tc-load", "sandbox"], 2], ["u>=", "nsz", 1048576]],
-                            ["shl", "nsz", 1],
+                            ["if", ["u>", "nsz", 4194304], 8388608, ["shl", "nsz", 1]],
                             ["if", ["u<", "nsz", 65536], 65536, "nsz"]
                         ]
                     ],
@@ -4063,7 +4063,7 @@ private func xaAirRtW1sGcArenaRoutinesBPart09() -> Any? {
                     [
                         "cur_sz",
                         "i64",
-                        ["if", ["and", ["!=", "cur_s", 0], ["u>", "cur_e", "cur_s"]], ["-", "cur_e", "cur_s"], 65536]
+                        ["if", ["and", ["!=", "cur_s", 0], ["u>", "cur_e", "cur_s"]], ["-", "cur_e", "cur_s"], 4194304]
                     ],
                     ["mcap", "i64", ["call", "rt_w1s_max_heap_cap"]],
                     ["new_sz", "i64", ["if", ["u<", "cur_sz", 65536], 65536, "cur_sz"]]
@@ -4116,10 +4116,11 @@ private func xaAirRtW1sGcArenaRoutinesBPart09() -> Any? {
                         ["==", "cur_s", 0],
                         [
                             "progn",
+                            ["impl", ["linux-kernel", ["sys-void", "madvise", "m", "new_sz", 15]], ["portable", ["progn"]]],
                             ["tc-store", "nursery-start", "m"],
                             ["tc-store", "nursery-end", ["+", "m", "new_sz"]],
                             ["tc-store", "nursery-size", "new_sz"],
-                            ["if", ["==", ["tc-load", "semi-size"], 0], ["tc-store", "semi-size", "new_sz"]],
+                            ["if", ["==", ["tc-load", "semi-size"], 0], ["tc-store", "semi-size", 4194304]],
                             ["hp-set", "m"],
                             ["hl-set", ["+", "m", "new_sz"]],
                             [
@@ -4194,64 +4195,13 @@ private func xaAirRtW1sGcArenaRoutinesBPart10() -> Any? {
                         "if",
                         ["u>", ["+", "p", "sz"], "pend"],
                         [
-                            "let*",
-                            [["need", "i64", ["+", "sz", 16]], ["min_slab", "i64", 8388608]],
-                            [
-                                "impl",
-                                ["static", ["progn"]],
-                                [
-                                    "portable",
-                                    [
-                                        "if",
-                                        ["==", ["load", "i64", ["i64->ptr", ["sym-addr", "rt_perm_chunk_head"]], 0], 0],
-                                        ["set!", "min_slab", 65536]
-                                    ]
-                                ]
-                            ],
-                            [
-                                "let*",
-                                [
-                                    [
-                                        "chunk",
-                                        "i64",
-                                        ["if", ["u<", "need", "min_slab"], "min_slab", ["and", ["+", "need", 4095], -4096]]
-                                    ],
-                                    ["m", "i64", ["sys", "mmap", 0, "chunk", 3, 34, -1, 0]]
-                                ],
-                                [
-                                    "if",
-                                    ["or", ["<=", "m", 0], ["u>", "m", -4096]],
-                                    [
-                                        "progn",
-                                        ["store", "i64", "lkp", 0, ["and", ["load", "i64", "lkp", 0], -2]],
-                                        ["store-rel", "i64", "lp", 0, 0],
-                                        ["call-void", "rt_gc_oom"],
-                                        ["ret", 0]
-                                    ]
-                                ],
-                                [
-                                    "impl",
-                                    [
-                                        "static",
-                                        ["set!", "p", "m"],
-                                        ["set!", "pend", ["+", "m", "chunk"]],
-                                        ["store", "i64", "pe_addr", 0, "pend"]
-                                    ],
-                                    [
-                                        "portable",
-                                        [
-                                            "let",
-                                            [["hp_addr", "ptr", ["i64->ptr", ["sym-addr", "rt_perm_chunk_head"]]]],
-                                            ["store", "i64", ["i64->ptr", "m"], 0, ["load", "i64", "hp_addr", 0]],
-                                            ["store", "i64", ["i64->ptr", "m"], 8, "chunk"],
-                                            ["store", "i64", "hp_addr", 0, "m"]
-                                        ],
-                                        ["set!", "p", ["+", "m", 16]],
-                                        ["set!", "pend", ["+", "m", "chunk"]],
-                                        ["store", "i64", "pe_addr", 0, "pend"]
-                                    ]
-                                ]
-                            ]
+                            "let-mv",
+                            [["m_p", "i64"], ["err", "i64"]],
+                            ["call", "rt_w1s_perm_alloc_grow_try_nolock", "sz"],
+                            ["store", "i64", "lkp", 0, ["and", ["load", "i64", "lkp", 0], -2]],
+                            ["store-rel", "i64", "lp", 0, 0],
+                            ["if", ["!=", "err", 0], ["progn", ["call-void", "rt_gc_oom"], ["ret", 0]]],
+                            ["ret", "m_p"]
                         ]
                     ],
                     ["store", "i64", "pp_addr", 0, ["+", "p", "sz"]],
@@ -4274,6 +4224,7 @@ private func xaAirRtW1sGcArenaRoutinesBPart10() -> Any? {
                 [
                     ["sz", "i64", ["if", ["<=", "nbytes", 0], 8, ["and", ["+", "nbytes", 7], -8]]],
                     ["need", "i64", ["+", "sz", 16]],
+                    ["hp_i", "i64", 0],
                     ["min_slab", "i64", 8388608]
                 ],
                 [
@@ -4282,9 +4233,9 @@ private func xaAirRtW1sGcArenaRoutinesBPart10() -> Any? {
                     [
                         "portable",
                         [
-                            "if",
-                            ["==", ["load", "i64", ["i64->ptr", ["sym-addr", "rt_perm_chunk_head"]], 0], 0],
-                            ["set!", "min_slab", 65536]
+                            "progn",
+                            ["set!", "hp_i", ["sym-addr", "rt_perm_chunk_head"]],
+                            ["if", ["==", ["load", "i64", ["i64->ptr", "hp_i"], 0], 0], ["set!", "min_slab", 65536]]
                         ]
                     ]
                 ],
@@ -4311,7 +4262,7 @@ private func xaAirRtW1sGcArenaRoutinesBPart10() -> Any? {
                             "portable",
                             [
                                 "let",
-                                [["hp_addr", "ptr", ["i64->ptr", ["sym-addr", "rt_perm_chunk_head"]]]],
+                                [["hp_addr", "ptr", ["i64->ptr", "hp_i"]]],
                                 ["store", "i64", ["i64->ptr", "m"], 0, ["load", "i64", "hp_addr", 0]],
                                 ["store", "i64", ["i64->ptr", "m"], 8, "chunk"],
                                 ["store", "i64", "hp_addr", 0, "m"]
