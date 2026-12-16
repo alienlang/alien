@@ -103,7 +103,16 @@
          (rb (l3t/l3tok-utf8-push (l3t/l3tok-utf8-new) (cat "x" (bytes-byte 128) "y")))
          ;; Truncated sequence at EOF must flush U+FFFD
          (rt1 (l3t/l3tok-utf8-push (l3t/l3tok-utf8-new) (bytes-byte 240)))
-         (rtf (l3t/l3tok-utf8-flush (cdr rt1))))
+         (rtf (l3t/l3tok-utf8-flush (cdr rt1)))
+         ;; WHATWG maximal-subpart replacement: truncated 3-byte & 4-byte prefixes before ASCII/UTF-8 emit 1 U+FFFD
+         (fffd (cat (bytes-byte 239) (bytes-byte 191) (bytes-byte 189)))
+         (r3t (l3t/l3tok-utf8-push (l3t/l3tok-utf8-new) (cat (bytes-byte 226) (bytes-byte 130) "A")))
+         (r4a (l3t/l3tok-utf8-push (l3t/l3tok-utf8-new) (cat (bytes-byte 240) (bytes-byte 159) "A")))
+         (r4b (l3t/l3tok-utf8-push (l3t/l3tok-utf8-new) (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) "A")))
+         (rs1 (l3t/l3tok-utf8-push (l3t/l3tok-utf8-new) (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152))))
+         (rs2 (l3t/l3tok-utf8-push (cdr rs1) "Z"))
+         (r3m (l3t/l3tok-utf8-push (l3t/l3tok-utf8-new) (cat (bytes-byte 226) (bytes-byte 130) (bytes-byte 195) (bytes-byte 169))))
+         (rov (l3t/l3tok-utf8-push (l3t/l3tok-utf8-new) (cat (bytes-byte 224) (bytes-byte 128) "A"))))
     (check! "utf8: split 4-byte + 3-byte buffered cleanly without splitting codepoints"
             (and (equal (car r1) "A")
                  (fx= (len (cdr r1)) 1)
@@ -116,7 +125,14 @@
     (check! "utf8: stray invalid byte & EOF truncation emit U+FFFD and encode strictly as JSON"
             (and (fx= (len (car rb)) 5)
                  (fx= (len rtf) 3)
-                 (stringp (j/encode (car rb)))))))
+                 (stringp (j/encode (car rb)))))
+    (check! "utf8: WHATWG maximal-subpart replacement on truncated 3-byte/4-byte sequences"
+            (and (equal (car r3t) (cat fffd "A")) (equal (cdr r3t) "")
+                 (equal (car r4a) (cat fffd "A")) (equal (cdr r4a) "")
+                 (equal (car r4b) (cat fffd "A")) (equal (cdr r4b) "")
+                 (equal (car rs1) "") (equal (car rs2) (cat fffd "Z")) (equal (cdr rs2) "")
+                 (equal (car r3m) (cat fffd (bytes-byte 195) (bytes-byte 169))) (equal (cdr r3m) "")
+                 (equal (car rov) (cat fffd fffd "A")) (equal (cdr rov) "")))))
 
 ;; Tests strict OpenAI request JSON validator boundaries and scheduler hardening guards.
 (def test-validator () -> bool (!io !fs !fs-ro !try)
