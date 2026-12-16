@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 187 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 176 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1142,44 +1142,19 @@ fn xav_a64_csp_edge_mov_sync(st: Vec<Val>, v: Vec<Val>, cfg: Vec<Val>, p: i64, g
     }
 }
 
-/// Refine GPR `r` in `st` to a proven tag-000 word: named tokens upgrade losslessly to `(f0 . ns)` across every GPR
-/// and stack slot holding the exact same token, unnamed non-frame non-clob/stale tokens become `tag0`.
+/// Refine GPR `r` (and ONLY its MIR-verified copies sharing `tmap[300+r]`) in `st` to a proven tag-000 word;
+/// never broadcasts to unrelated registers or stack slots by SSA name.
 // local
 fn xav_a64_csp_refine_tag0(st: Vec<Val>, r: i64, gcs: HashMap<Val, Val>) -> Vec<Val> {
     if ((r < 0) || (r >= 31)) {
         st
     } else {
-        let cur = al_at(st, r);
-        if (al_truthy(&(xav_a64_csp_frame_tok_p(cur))) ||
-            al_eq(cur, sym("clob")) ||
-            al_eq(cur, sym("stale"))) {
-            st
-        } else if pairp(xav_a64_csp_tnames(cur)) {
-            let nw = cons(sym("f0"), tail(cur));
-            let s1 = xav_a64_csp_st_map_regs(
-                st,
-                0,
-                (|x| -> Val {
-                    if (x == cur) {
-                        nw
-                    } else {
-                        x
-                    }
-                })
-            );
-            let sm = al_at(s1, 64);
-            let sm1 = al_map_fold((|m: HashMap<Val, Val>, k: i64, v| -> HashMap<Val, Val> {
-                if (v == cur) {
-                    map_put(m, k, nw)
-                } else {
-                    m
-                }
-            }), sm, sm);
-            map_put(s1, 64, sm1)
-        } else if al_truthy(&(xav_a64_csp_tag0_p(cur, gcs))) {
-            st
+        let s1 = xav_a64_csp_refine_reg_one(st, r, gcs);
+        let vid = al_map_get_or(al_at(st, 67), al_wrap((300 + r)), -1);
+        if (vid >= 0) {
+            xav_a64_csp_refine_vid(s1, vid, gcs)
         } else {
-            map_put(st, r, sym("tag0"))
+            s1
         }
     }
 }
@@ -1952,7 +1927,12 @@ fn xav_a64_csp_edge_refine(st: Vec<Val>, v: Vec<Val>, cfg: Vec<Val>, p: i64, b: 
         al_truthy(&(fixnump(xav_i1(li))))) {
         let r = xav_i1(li);
         let s1 = xav_a64_csp_refine_const(st, r, 0, ax, bid2, xav_a64_csp_edge_blk_p(v, cfg, b));
-        xav_a64_csp_refine_and_bm_zero(s1, v, ps, al_wrap((pe - 2)), r, 0, gcs)
+        let s2 = xav_a64_csp_refine_tag0(s1, r, gcs);
+        xav_a64_csp_refine_tmap_zero(
+            xav_a64_csp_refine_and_bm_zero(s2, v, ps, al_wrap((pe - 2)), r, 0, gcs),
+            r,
+            gcs
+        )
     } else if (al_eq(op, sym("bcond")) && (al_wrap((pe - 1)) > ps)) {
         let prev = al_at(v, al_wrap((pe - 2)));
         let cc = xav_i1(li);
@@ -1964,7 +1944,19 @@ fn xav_a64_csp_edge_refine(st: Vec<Val>, v: Vec<Val>, cfg: Vec<Val>, p: i64, b: 
             let k = xav_i2(prev);
             let s1 = xav_a64_csp_refine_const(st, r, k, ax, bid2, xav_a64_csp_edge_blk_p(v, cfg, b));
             if (k == 0) {
-                xav_a64_csp_refine_and_bm_zero(s1, v, ps, al_wrap((pe - 3)), r, 0, gcs)
+                xav_a64_csp_refine_tmap_zero(
+                    xav_a64_csp_refine_and_bm_zero(
+                        xav_a64_csp_refine_tag0(s1, r, gcs),
+                        v,
+                        ps,
+                        al_wrap((pe - 3)),
+                        r,
+                        0,
+                        gcs
+                    ),
+                    r,
+                    gcs
+                )
             } else {
                 s1
             }
@@ -1973,102 +1965,61 @@ fn xav_a64_csp_edge_refine(st: Vec<Val>, v: Vec<Val>, cfg: Vec<Val>, p: i64, b: 
             (xav_i2(prev) == 0) &&
             (xav_i3(prev) == 2) &&
             ((al_truthy(&(taken)) && (cc == "eq")) || (al_truthy(&(fall)) && (cc == "ne")))) {
-            xav_a64_csp_refine_tag0_pair(st, v, ps, al_wrap((pe - 2)), xav_i1(prev), gcs)
+            xav_a64_csp_refine_tmap_zero(
+                xav_a64_csp_refine_tag0_pair(st, v, ps, al_wrap((pe - 2)), xav_i1(prev), gcs),
+                xav_i1(prev),
+                gcs
+            )
+        } else if (al_eq(head(prev), sym("ccmp-i")) &&
+            al_truthy(&(fixnump(xav_i1(prev)))) &&
+            (xav_i2(prev) == 0) &&
+            al_truthy(&(fixnump(xav_i3(prev)))) &&
+            ((xav_i3(prev) & 4) == 0) &&
+            ((al_truthy(&(taken)) && (cc == "eq")) || (al_truthy(&(fall)) && (cc == "ne")))) {
+            xav_a64_csp_refine_tmap_zero(xav_a64_csp_refine_tag0(st, xav_i1(prev), gcs), xav_i1(prev), gcs)
+        } else if (al_eq(head(prev), sym("ccmp-i")) &&
+            (xav_i4(prev) == "eq") &&
+            al_truthy(&(fixnump(xav_i3(prev)))) &&
+            (al_wrap((pe - 2)) > ps)) {
+            let p2 = al_at(v, al_wrap((pe - 3)));
+            let ev = xav_a64_nzcv_cc_eval(cc, xav_i3(prev));
+            let ok_e = al_or(
+                (if al_truthy(&(fall)) { (ev == 1) } else { None }),
+                || (if al_truthy(&(taken)) { (ev == 0) } else { None })
+            );
+            if (!al_truthy(&(ok_e))) {
+                st
+            } else if (al_eq(head(p2), sym("tst-bm")) &&
+                al_truthy(&(fixnump(xav_i1(p2)))) &&
+                (xav_i2(p2) == 0) &&
+                (xav_i3(p2) == 2)) {
+                xav_a64_csp_refine_tmap_zero(
+                    xav_a64_csp_refine_tag0_pair(st, v, ps, al_wrap((pe - 3)), xav_i1(p2), gcs),
+                    xav_i1(p2),
+                    gcs
+                )
+            } else if (al_eq(head(p2), sym("cmp-i")) && al_truthy(&(fixnump(xav_i1(p2)))) && (xav_i2(p2) == 0)) {
+                xav_a64_csp_refine_tmap_zero(
+                    xav_a64_csp_refine_and_bm_zero(
+                        xav_a64_csp_refine_tag0(st, xav_i1(p2), gcs),
+                        v,
+                        ps,
+                        al_wrap((pe - 4)),
+                        xav_i1(p2),
+                        0,
+                        gcs
+                    ),
+                    xav_i1(p2),
+                    gcs
+                )
+            } else {
+                st
+            }
         } else {
             st
         }
     } else {
         st
-    }
-}
-
-/// True when AIR block `bid` is a pure trap block (terminator is `trap`).
-// local
-fn xav_a64_csp_trap_blk_p(af: Vec<Val>, bid: i64) -> bool {
-    let b = al_at(al_at(af, 10), bid);
-    let term = al_at(b, 4);
-    (pairp(term) && (nth(1, term) == "trap"))
-}
-
-/// Find the single source variable of `(l.eq (l.and (l.val.bits X) (i 7)) (i 0))` defining `cond-nm` in block `b`, or nil.
-// local
-fn xav_a64_csp_fix_guard_var(b: Vec<Val>, cond_nm: String, want_op: String) -> Val {
-    let defs = xav_list_fold(
-        (|m: HashMap<Val, Val>, pi: Vec<Val>| -> HashMap<Val, Val> {
-            if (pairp(nth(0, pi)) && pairp(head(nth(0, pi)))) {
-                map_put(m, head(head(nth(0, pi))), pi)
-            } else {
-                m
-            }
-        }),
-        HashMap::new(),
-        al_at(b, 3)
-    );
-    let p1 = al_map_get_or(defs, cond_nm, None);
-    if (pairp(p1) &&
-        (nth(1, p1) == want_op) &&
-        (xav_list_len(nth(2, p1)) == 2) &&
-        symbolp(nth(0, nth(2, p1))) &&
-        (nth(1, nth(2, p1)) == vec![sym("i"), 0])) {
-        let p2 = al_map_get_or(defs, (nth(0, nth(2, p1))).to_string(), None);
-        if (pairp(p2) &&
-            (nth(1, p2) == "l.and") &&
-            (xav_list_len(nth(2, p2)) == 2) &&
-            symbolp(nth(0, nth(2, p2))) &&
-            (nth(1, nth(2, p2)) == vec![sym("i"), 7])) {
-            let p3 = al_map_get_or(defs, (nth(0, nth(2, p2))).to_string(), None);
-            if (pairp(p3) &&
-                (nth(1, p3) == "l.val.bits") &&
-                (xav_list_len(nth(2, p3)) == 1) &&
-                symbolp(nth(0, nth(2, p3)))) {
-                (nth(0, nth(2, p3))).to_string()
-            } else {
-                (nth(0, nth(2, p2))).to_string()
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    }
-}
-
-/// Walk the straight-line dominator guard chain from block `bid` (at most `fuel` steps) and mark every value proven
-/// `(X & 7) == 0` by a trap guard as `b1` (pointer-free fixnum) in `m`.
-// local
-fn xav_a64_csp_entry_fix_names(af: Vec<Val>, eqv: HashMap<Val, Val>, bid: i64, fuel: i64, m: HashMap<Val, Val>) -> HashMap<Val, Val> {
-    if ((fuel <= 0) || (bid < 0) || (bid >= al_at(af, 6))) {
-        m
-    } else {
-        let b = al_at(al_at(af, 10), bid);
-        let term = al_at(b, 4);
-        let es = al_at(al_at(af, 7), bid);
-        if (pairp(term) &&
-            (nth(1, term) == "br") &&
-            (xav_list_len(es) == 2) &&
-            pairp(nth(2, term)) &&
-            symbolp(nth(0, nth(2, term)))) {
-            let t0 = head(nth(0, es));
-            let t1 = head(nth(1, es));
-            let cn = (nth(0, nth(2, term))).to_string();
-            if (al_truthy(&(xav_a64_csp_trap_blk_p(af, t1))) &&
-                (!(al_truthy(&(xav_a64_csp_trap_blk_p(af, t0)))))) {
-                let v = xav_a64_csp_fix_guard_var(b, cn, "l.eq");
-                xav_a64_csp_entry_fix_names(af, eqv, t0, al_wrap((fuel - 1)), (if stringp(v) { map_put(m, xav_a64_csp_root(eqv, v, 16), sym("tag0")) } else { m }))
-            } else if (al_truthy(&(xav_a64_csp_trap_blk_p(af, t0))) &&
-                (!(al_truthy(&(xav_a64_csp_trap_blk_p(af, t1)))))) {
-                let v = xav_a64_csp_fix_guard_var(b, cn, "l.ne");
-                xav_a64_csp_entry_fix_names(af, eqv, t1, al_wrap((fuel - 1)), (if stringp(v) { map_put(m, xav_a64_csp_root(eqv, v, 16), sym("tag0")) } else { m }))
-            } else {
-                if (bid == 0) {
-                    xav_a64_csp_entry_fix_ptw(af, eqv, m)
-                } else {
-                    m
-                }
-            }
-        } else {
-            m
-        }
     }
 }
 
@@ -2954,196 +2905,6 @@ fn xav_a64_csp_const_word(pi: Vec<Val>) -> Val {
     }
 }
 
-/// True when AIR instruction `pi` produces a tag-000 word (`(l.shl _ (i k))` with `k >= 3`, or `(l.and _ (i -8))`).
-// local
-fn xav_a64_csp_air_tag0_p(pi: Vec<Val>) -> bool {
-    let op = nth(1, pi);
-    let args = nth(2, pi);
-    if pairp(args) {
-        if (xav_list_len(args) == 2) {
-            if pairp(nth(1, args)) {
-                if (xav_a64_csp_head(nth(1, args)) == "i") {
-                    if al_truthy(&(fixnump(nth(1, nth(1, args))))) {
-                        (
-                            ((op == "l.shl") && (nth(1, nth(1, args)) >= 3)) ||
-                            ((op == "l.and") && ((nth(1, nth(1, args)) & 7) == 0))
-                        )
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    }
-}
-
-/// Propagate tag-000 (`b1`) through pure integer arithmetic and block parameters (phis whose non-self incoming args are
-/// all tag-000) in `af`, `rounds` sweeps.
-// local
-fn xav_a64_csp_tag0_prop(af: Vec<Val>, eqv: HashMap<Val, Val>, m: HashMap<Val, Val>, rounds: i64) -> HashMap<Val, Val> {
-    let pm = xav_a64_csp_in_edges_map(al_at(af, 7), 0, al_at(af, 6), HashMap::new());
-    xav_a64_csp_tag0_prop_loop(af, eqv, pm, m, rounds)
-}
-
-/// Build map `target-bid -> list of incoming edge-arg lists` in O(nb + E).
-// local
-fn xav_a64_csp_in_edges_map(succs: Vec<Val>, u: i64, nb: i64, pm: HashMap<Val, Val>) -> HashMap<Val, Val> {
-    if (u >= nb) {
-        pm
-    } else {
-        xav_a64_csp_in_edges_map(succs, al_wrap((u + 1)), nb, xav_list_fold(
-            (|m: HashMap<Val, Val>, e| -> HashMap<Val, Val> {
-                map_put(m, head(e), cons(tail(e), al_map_get_or(m, head(e), None)))
-            }),
-            pm,
-            al_at(succs, u)
-        ))
-    }
-}
-
-/// Sweep loop of xav-a64-csp-tag0-prop with prebuilt incoming-edge map `pm`.
-// local
-fn xav_a64_csp_tag0_prop_loop(af: Vec<Val>, eqv: HashMap<Val, Val>, pm: HashMap<Val, Val>, m: HashMap<Val, Val>, rounds: i64) -> HashMap<Val, Val> {
-    if (rounds <= 0) {
-        m
-    } else {
-        let m1 = xav_list_fold(
-            (|acc: HashMap<Val, Val>, b| -> HashMap<Val, Val> {
-                xav_list_fold(
-                    (|m2: HashMap<Val, Val>, pi: Vec<Val>| -> HashMap<Val, Val> {
-                        if (pairp(nth(0, pi)) &&
-                            pairp(head(nth(0, pi))) &&
-                            al_truthy(&(xav_a64_csp_air_tag0_op_p(pi, eqv, m2)))) {
-                            map_put(m2, xav_a64_csp_root(eqv, head(head(nth(0, pi))), 16), sym("tag0"))
-                        } else {
-                            m2
-                        }
-                    }),
-                    acc,
-                    al_at(b, 3)
-                )
-            }),
-            m,
-            al_at(af, 1)
-        );
-        let m2 = xav_a64_csp_tag0_phis(af, eqv, pm, m1, 1, al_at(af, 6));
-        xav_a64_csp_tag0_prop_loop(af, eqv, pm, m2, al_wrap((rounds - 1)))
-    }
-}
-
-/// Mark every non-entry block parameter of blocks `[bi, nb)` in `af` (`bi >= 1`: block 0 parameters arrive from the
-/// caller) whose incoming edge arguments include at least one non-self edge and are all proven tag-000 under `eqv` and
-/// `m` as `tag0`.
-// local
-fn xav_a64_csp_tag0_phis(af: Vec<Val>, eqv: HashMap<Val, Val>, pm: HashMap<Val, Val>, m: HashMap<Val, Val>, bi: i64, nb: i64) -> HashMap<Val, Val> {
-    if (bi >= nb) {
-        m
-    } else {
-        let ps = al_at(al_at(al_at(af, 10), bi), 2);
-        let ies = al_map_get_or(pm, bi, None);
-        xav_a64_csp_tag0_phis(af, eqv, pm, if (ps.is_none() || ies.is_none()) {
-            m
-        } else {
-            xav_a64_csp_tag0_blk_phis(eqv, ies, m, ps, 0)
-        }, al_wrap((bi + 1)), nb)
-    }
-}
-
-/// Check each block parameter at index `pi` against incoming edge-arg lists `ies` and mark its canonical root as `tag0`
-/// when at least one non-self incoming arg exists and all non-self incoming args are tag-000.
-// local
-fn xav_a64_csp_tag0_blk_phis(eqv: HashMap<Val, Val>, ies: Vec<Val>, m: HashMap<Val, Val>, ps: Vec<Val>, pi: i64) -> HashMap<Val, Val> {
-    if ps.is_none() {
-        m
-    } else {
-        let pnm = xav_a64_csp_root(eqv, head(head(ps)), 16);
-        let m1 = if al_eq(al_map_get_or(m, pnm, None), sym("tag0")) {
-            m
-        } else {
-            {
-                let st = xav_list_fold(
-                    (|acc, as_| -> Val {
-                        if (!al_truthy(&(head(acc)))) {
-                            acc
-                        } else {
-                            let a = (if (pairp(as_) && (pi < xav_list_len(as_))) { nth(pi, as_) } else { None });
-                            let ar = (if symbolp(a) { xav_a64_csp_root(eqv, a.to_string(), 16) } else { "" });
-                            if (symbolp(a) && (ar == pnm)) {
-                                acc
-                            } else if al_truthy(&(xav_a64_csp_arg_tag0_p(a, eqv, m))) {
-                                cons(true, true)
-                            } else {
-                                cons(None, None)
-                            }
-                        }
-                    }),
-                    cons(true, None),
-                    ies
-                );
-                if (al_truthy(&(head(st))) && al_truthy(&(tail(st)))) {
-                    map_put(m, pnm, sym("tag0"))
-                } else {
-                    m
-                }
-            }
-        };
-        xav_a64_csp_tag0_blk_phis(eqv, ies, m1, tail(ps), al_wrap((pi + 1)))
-    }
-}
-
-/// True when AIR operand `a` is proven tag-000 under `eqv` and `m` (an `(i k)` multiple of 8, or a `tag0`-marked var).
-// local
-fn xav_a64_csp_arg_tag0_p(a: Val, eqv: HashMap<Val, Val>, m: HashMap<Val, Val>) -> bool {
-    if (pairp(a) && (xav_a64_csp_head(a) == "i") && al_truthy(&(fixnump(nth(1, a))))) {
-        ((nth(1, a) & 7) == 0)
-    } else if symbolp(a) {
-        al_eq(al_map_get_or(m, xav_a64_csp_root(eqv, a.to_string(), 16), None), sym("tag0"))
-    } else {
-        None
-    }
-}
-
-/// True when AIR instruction `pi` produces a tag-000 word given known tag-000 map `m`.
-// local
-fn xav_a64_csp_air_tag0_op_p(pi: Vec<Val>, eqv: HashMap<Val, Val>, m: HashMap<Val, Val>) -> bool {
-    let op = nth(1, pi);
-    let args = nth(2, pi);
-    if al_truthy(&(xav_a64_csp_air_tag0_p(pi))) {
-        true
-    } else if ((op == "l.select") && pairp(args) && (xav_list_len(args) == 3)) {
-        if al_truthy(&(xav_a64_csp_arg_tag0_p(nth(1, args), eqv, m))) {
-            xav_a64_csp_arg_tag0_p(nth(2, args), eqv, m)
-        } else {
-            None
-        }
-    } else if (!(pairp(args) && (xav_list_len(args) == 2))) {
-        None
-    } else if al_truthy(&(member(op, vec!["l.add", "l.sub", "l.add.ovf", "l.sub.ovf", "l.or", "l.xor"]))) {
-        if al_truthy(&(xav_a64_csp_arg_tag0_p(nth(0, args), eqv, m))) {
-            xav_a64_csp_arg_tag0_p(nth(1, args), eqv, m)
-        } else {
-            None
-        }
-    } else if al_truthy(&(member(op, vec!["l.mul", "l.and"]))) {
-        al_or(
-            xav_a64_csp_arg_tag0_p(nth(0, args), eqv, m),
-            || xav_a64_csp_arg_tag0_p(nth(1, args), eqv, m)
-        )
-    } else if (op == "l.shl") {
-        xav_a64_csp_arg_tag0_p(nth(0, args), eqv, m)
-    } else {
-        None
-    }
-}
-
 /// If block `b` has a single AIR predecessor `p` (from `af[7]`) that has a direct edge to `bid`, return `p -> bid`'s
 /// rename chain, else nil (handles a peephole hoisting an instruction from `b` ahead of `p`'s branch to `bid`).
 // local
@@ -3494,7 +3255,15 @@ fn xav_a64_csp_step_mem(st: Vec<Val>, ins: Vec<Val>, j: i64, cx: Vec<Val>) -> Ve
     } else if (pairp(ls) && al_eq(bt, sym("tcu"))) {
         xav_a64_csp_step_tcu_load(st, ins, j)
     } else if al_truthy(&(xav_a64_csp_clo_env_load_p(st, ins))) {
-        xav_a64_csp_gset(st, xav_i1(ins), sym("gcok"))
+        let off = xav_a64_load_off(ins);
+        let cm = (if (cx.len() > 9) { al_at(cx, 9) } else { 0 });
+        let ck = if (al_truthy(&(fixnump(off))) && (off >= 36) && ((al_wrap((off - 36)) & 7) == 0)) {
+            (al_wrap((off - 36)) >> 3)
+        } else {
+            -1
+        };
+        let pf = ((ck >= 0) && ((ck < 52) && (!((cm & xav_bit(ck)) == 0))));
+        xav_a64_csp_gset(st, xav_i1(ins), (if al_truthy(&(pf)) { sym("tag0") } else { sym("gcok") }))
     } else {
         let src = xav_a64_gpr_val_read_mask(ins);
         let fsrc = xav_a64_fp_src_mask(ins);

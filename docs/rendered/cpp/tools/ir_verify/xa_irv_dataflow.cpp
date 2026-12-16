@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 185 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 184 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1787,90 +1787,74 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Update left-side keys of `a` against `b` for CFG `fpm` join, returning `a` pointer-identical when unchanged.
 // local
-[[nodiscard]] XaiFpMap xav_fpm_merge_left(XaiIntList ks, XaiFpMap a, XaiFpMap b) {
-  if (al_is_null(ks)) {
-    return a;
-  } else {
-    const auto k = al_head(ks);
-    const auto va = al_get(a, k);
-    const auto a1 = [&]() -> AlVal {
-      if ((k == int64_t{36}) || (k == int64_t{37}) || (k == int64_t{39})) {
-        const auto m = (va | al_map_get_or(b, k, int64_t{0}));
-        if (m == va) {
-          return a;
-        } else if (m == int64_t{0}) {
-          return al_del(a, k);
-        } else {
-          return al_put(a, k, m);
-        }
-      } else if (k == int64_t{40}) {
-        const auto m = xav_us_union(va, al_map_get_or(b, k, nullptr));
-        if (al_equal(m, va)) {
-          return a;
-        } else {
-          return al_put(a, k, m);
-        }
-      } else if (k == int64_t{41}) {
-        const auto m = xav_hp_join(va, al_map_get_or(b, k, nullptr));
-        if (al_is_null(m)) {
-          return al_del(a, k);
-        } else if (al_equal(m, va)) {
-          return a;
-        } else {
-          return al_put(a, k, m);
-        }
-      } else if (k == int64_t{42}) {
-        const auto m = (va & al_map_get_or(b, int64_t{42}, int64_t{0}));
-        if (m == va) {
-          return a;
-        } else if (m == int64_t{0}) {
-          return al_del(a, int64_t{42});
-        } else {
-          return al_put(a, int64_t{42}, m);
-        }
-      } else if (al_has(b, k) && al_equal(va, al_get(b, k))) {
+[[nodiscard]] XaiFpMap xav_fpm_merge_left(XaiFpMap a0, XaiFpMap b) {
+  return al_map_fold([=](XaiFpMap a, int64_t k, auto va) -> XaiFpMap {
+    if ((k == int64_t{36}) || (k == int64_t{37}) || (k == int64_t{39})) {
+      const auto m = (va | al_map_get_or(b, k, int64_t{0}));
+      if (m == va) {
         return a;
-      } else if (k >= int64_t{32}) {
+      } else if (m == int64_t{0}) {
         return al_del(a, k);
-      } else if (al_eq(va, al_sym("raw"))) {
+      } else {
+        return al_put(a, k, m);
+      }
+    } else if (k == int64_t{40}) {
+      const auto m = xav_us_union(va, al_map_get_or(b, k, nullptr));
+      if (al_equal(m, va)) {
         return a;
       } else {
-        return al_put(a, k, al_sym("raw"));
+        return al_put(a, k, m);
       }
-    }();
-    return xav_fpm_merge_left(al_tail(ks), a1, b);
-  }
+    } else if (k == int64_t{41}) {
+      const auto m = xav_hp_join(va, al_map_get_or(b, k, nullptr));
+      if (al_is_null(m)) {
+        return al_del(a, k);
+      } else if (al_equal(m, va)) {
+        return a;
+      } else {
+        return al_put(a, k, m);
+      }
+    } else if (k == int64_t{42}) {
+      const auto m = (va & al_map_get_or(b, int64_t{42}, int64_t{0}));
+      if (m == va) {
+        return a;
+      } else if (m == int64_t{0}) {
+        return al_del(a, int64_t{42});
+      } else {
+        return al_put(a, int64_t{42}, m);
+      }
+    } else if (al_has(b, k) && al_equal(va, al_get(b, k))) {
+      return a;
+    } else if (k >= int64_t{32}) {
+      return al_del(a, k);
+    } else if (al_eq(va, al_sym("raw"))) {
+      return a;
+    } else {
+      return al_put(a, k, al_sym("raw"));
+    }
+  }, a0, a0);
 }
 
-/// Add right-only keys of `b` (absent from original `orig-a`) into `acc` for CFG `fpm` join.
+/// Add right-only keys of `b` (absent from original `orig-a`) into `acc0` for CFG `fpm` join.
 // local
-[[nodiscard]] XaiFpMap xav_fpm_merge_right(XaiIntList ks, XaiFpMap orig_a, XaiFpMap b, XaiFpMap acc) {
-  if (al_is_null(ks)) {
-    return acc;
-  } else {
-    const auto k = al_head(ks);
+[[nodiscard]] XaiFpMap xav_fpm_merge_right(XaiFpMap orig_a, XaiFpMap b, XaiFpMap acc0) {
+  return al_map_fold([=](XaiFpMap acc, int64_t k, auto vb) -> XaiFpMap {
     if (al_has(orig_a, k)) {
-      return xav_fpm_merge_right(al_tail(ks), orig_a, b, acc);
+      return acc;
+    } else if ((k == int64_t{36}) || (k == int64_t{37}) || (k == int64_t{39})) {
+      if (vb == int64_t{0}) {
+        return acc;
+      } else {
+        return al_put(acc, k, vb);
+      }
+    } else if (k == int64_t{40}) {
+      return al_put(acc, k, vb);
+    } else if (k >= int64_t{32}) {
+      return acc;
     } else {
-      const auto acc1 = [&]() -> AlVal {
-        if ((k == int64_t{36}) || (k == int64_t{37}) || (k == int64_t{39})) {
-          const auto vb = al_get(b, k);
-          if (vb == int64_t{0}) {
-            return acc;
-          } else {
-            return al_put(acc, k, vb);
-          }
-        } else if (k == int64_t{40}) {
-          return al_put(acc, k, al_get(b, k));
-        } else if (k >= int64_t{32}) {
-          return acc;
-        } else {
-          return al_put(acc, k, al_sym("raw"));
-        }
-      }();
-      return xav_fpm_merge_right(al_tail(ks), orig_a, b, acc1);
+      return al_put(acc, k, al_sym("raw"));
     }
-  }
+  }, acc0, b);
 }
 
 /// Merge two `fp-map` instances monotonically across a CFG join, returning `a` pointer-identical when `a` subsumes `b`.
@@ -1880,39 +1864,15 @@ template <typename C> inline auto al_reverse(const C& xs) {
   } else if ((al_len(a) == int64_t{0}) && (al_len(b) == int64_t{0})) {
     return a;
   } else if (al_len(a) == int64_t{0}) {
-    return xav_fpm_merge_right(al_map_keys(b), a, b, a);
+    return xav_fpm_merge_right(a, b, a);
   } else if (al_len(b) == int64_t{0}) {
-    return xav_fpm_merge_left(al_map_keys(a), a, b);
+    return xav_fpm_merge_left(a, b);
   } else {
-    return xav_fpm_merge_right(al_map_keys(b), a, b, xav_fpm_merge_left(al_map_keys(a), a, b));
+    return xav_fpm_merge_right(a, b, xav_fpm_merge_left(a, b));
   }
 }
 
-/// Compare two `fp-map` instances entry-by-entry without generic HAMT NaN scans.
-// local
-[[nodiscard]] bool xav_fpm_eq_loop(XaiIntList ks, XaiFpMap a, XaiFpMap b) {
-  if (al_is_null(ks)) {
-    return true;
-  } else if (al_truthy([&]() -> AlVal {
-    const auto k = al_head(ks);
-    return al_and(
-      al_has(b, k),
-      [&]() -> AlVal {
-        return [&]() -> AlVal {
-          const auto va = al_get(a, k);
-          const auto vb = al_get(b, k);
-          return (al_eq(va, vb) || al_equal(va, vb));
-        }();
-      }
-    );
-  }())) {
-    return xav_fpm_eq_loop(al_tail(ks), a, b);
-  } else {
-    return false;
-  }
-}
-
-/// Fast pointer-first equality for `fp-map` instances.
+/// Fast pointer-first equality for `fp-map` instances without `map-keys` allocation/sorting.
 [[nodiscard]] bool xav_fpm_eq_p(XaiFpMap a, XaiFpMap b) {
   if (al_eq(a, b)) {
     return true;
@@ -1921,7 +1881,14 @@ template <typename C> inline auto al_reverse(const C& xs) {
   } else if (al_len(a) == int64_t{0}) {
     return true;
   } else {
-    return xav_fpm_eq_loop(al_map_keys(a), a, b);
+    return al_truthy(al_map_fold([=](bool ok, int64_t k, auto va) -> bool {
+      return (ok &&
+        al_has(b, k) &&
+        al_truthy([&]() -> AlVal {
+          const auto vb = al_get(b, k);
+          return (al_eq(va, vb) || al_equal(va, vb));
+        }()));
+    }, true, a));
   }
 }
 

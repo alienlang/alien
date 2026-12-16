@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 22 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 23 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -971,14 +971,18 @@ pub fn xcl_errs_has(errs: Val, needle: String) -> bool {
     }
 }
 
-/// Run the units: (pair ok-p "<passed>/<total>" or the failing unit).
-pub fn xcl_selftest_loop(cases: Val, n: i64) -> Val {
+/// Run the units using precomputed single-source `(emap, smap)`: (pair ok-p "<passed>/<total>" or the failing unit).
+pub fn xcl_selftest_loop(cases: Val, n: i64, emap: Val, smap: Val) -> Val {
     if cases.is_none() {
         cons(true, concat(n.to_string(), "/", n.to_string()))
     } else {
         let c = head(cases);
         let code = xcl_unhex(nth(1, c), 0, None);
-        let pol = (if (xav_list_len(c) > 4) { xcl_policy(nth(0, c), nth(4, c)) } else { vec![2, 0] });
+        let pol = if (xav_list_len(c) > 4) {
+            xcl_policy_with(nth(0, c), nth(4, c), emap, smap)
+        } else {
+            vec![2, 0]
+        };
         let r = xcl_audit(code, 0, code.len(), 4194304, nth(0, c), "unit", pol);
         let ok = if al_truthy(&(nth(2, c))) {
             al_at(r, 0)
@@ -986,10 +990,231 @@ pub fn xcl_selftest_loop(cases: Val, n: i64) -> Val {
             (if (!(al_truthy(&(al_at(r, 0))))) { xcl_errs_has(al_at(r, 1), nth(3, c)) } else { None })
         };
         if al_truthy(&(ok)) {
-            xcl_selftest_loop(tail(cases), al_wrap((n + 1)))
+            xcl_selftest_loop(tail(cases), al_wrap((n + 1)), emap, smap)
         } else {
             cons(None, concat(nth(0, c), " ", nth(1, c)))
         }
+    }
+}
+
+/// Unit regression checks for `xcl-find-ins-at-off` binary search (exact, interior, boundary, and out-of-range offsets)
+/// and single-source map coverage for `xcl-shim-ops` and `xcl-x64-ecc-leaves`.
+// local
+fn xcl_bsearch_and_maps_ok_p(emap: Val, smap: Val) -> bool {
+    let i0 = vec_set(xcl_ins(4, 0, None, None, None, 0, "a"), 11, 0);
+    let i1 = vec_set(xcl_ins(6, 0, None, None, None, 0, "b"), 11, 4);
+    let i2 = vec_set(xcl_ins(5, 0, None, None, None, 0, "c"), 11, 10);
+    let im = map_put(map_put(map_put(HashMap::new(), 0, i0), 1, i1), 2, i2);
+    let om = map_put(map_put(map_put(HashMap::new(), 0, 0), 4, 1), 10, 2);
+    let bs_ok = (
+        (xcl_find_ins_at_off(im, om, 3, 0) == 0) &&
+        (
+            (xcl_find_ins_at_off(im, om, 3, 3) == 0) &&
+            (
+                (xcl_find_ins_at_off(im, om, 3, 4) == 1) &&
+                (
+                    (xcl_find_ins_at_off(im, om, 3, 7) == 1) &&
+                    (
+                        (xcl_find_ins_at_off(im, om, 3, 9) == 1) &&
+                        (
+                            (xcl_find_ins_at_off(im, om, 3, 10) == 2) &&
+                            (
+                                (xcl_find_ins_at_off(im, om, 3, 14) == 2) &&
+                                (
+                                    (xcl_find_ins_at_off(im, om, 3, -1) == -1) &&
+                                    (
+                                        (xcl_find_ins_at_off(im, om, 3, 15) == -1) &&
+                                        (xcl_find_ins_at_off(HashMap::new(), HashMap::new(), 0, 0) == -1)
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    );
+    let e_ok = if (emap.len() == xav_list_len(xcl_x64_ecc_leaves())) {
+        xav_list_fold(
+            (|ok: bool, s: String| -> bool {
+                (if al_truthy(&(ok)) { (xcl_policy_with("x86-64", s, emap, smap) == vec![3, 0]) } else { None })
+            }),
+            true,
+            xcl_x64_ecc_leaves()
+        )
+    } else {
+        None
+    };
+    let s_ok = if (smap.len() == xav_list_len(xcl_shim_ops())) {
+        xav_list_fold(
+            (|ok: bool, row| -> bool {
+                if al_truthy(&(ok)) {
+                    (xcl_shim_policy_with("x86-64", head(row), smap) == vec![4, 0, row])
+                } else {
+                    None
+                }
+            }),
+            true,
+            xcl_shim_ops()
+        )
+    } else {
+        None
+    };
+    let iv = cons(16, 24);
+    let po_ok = (
+        (xct_po_join(xct_po_join(0, 8), iv) == cons(0, 24)) &&
+        (
+            (xct_po_join(0, xct_po_join(8, iv)) == cons(0, 24)) &&
+            (
+                (xct_po_join(iv, xct_po_join(0, 8)) == cons(0, 24)) &&
+                (
+                    (xct_po_join(xct_po_join(iv, 8), 0) == cons(0, 24)) &&
+                    (
+                        (xct_po_join(8, xct_po_join(iv, 0)) == cons(0, 24)) &&
+                        (
+                            (xct_po_join(xct_po_join(0, iv), 8) == cons(0, 24)) &&
+                            (
+                                (xct_po_join(xct_po_join(9, 10), vec![12]) == vec![9]) &&
+                                (
+                                    (xct_po_join(9, xct_po_join(10, vec![12])) == vec![9]) &&
+                                    (
+                                        (xct_po_join(xct_po_join(0, 5000), 10) == vec![0]) &&
+                                        (
+                                            (xct_po_join(0, xct_po_join(5000, 10)) == vec![0]) &&
+                                            (
+                                                (xct_po_widen(cons(0, 5), cons(0, 6)) == cons(0, 8)) &&
+                                                (
+                                                    (xct_po_widen(cons(0, 8), cons(0, 9)) == cons(0, 16)) &&
+                                                    (
+                                                        (xct_po_widen(cons(0, 4096), cons(0, 4097)) == vec![0]) &&
+                                                        (xct_po_widen(cons(16, 4096), cons(15, 4096)) == cons(8, 4096))
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    );
+    let rs1 = map_put(HashMap::new(), "r1", true);
+    let av5 = xct_with_po(xct_mk(None, 0, 0, None, None, rs1, None), cons(0, 5));
+    let av6 = xct_with_po(xct_mk(None, 0, 0, None, None, rs1, None), 6);
+    let ca5 = xct_def(
+        map_put(map_put(HashMap::new(), "vals", map_put(HashMap::new(), "p", av5)), "pass", 5),
+        "p",
+        av6
+    );
+    let ca6 = xct_def(
+        map_put(map_put(HashMap::new(), "vals", map_put(HashMap::new(), "p", av5)), "pass", 6),
+        "p",
+        av6
+    );
+    let va5 = ca5.get("vals").get("p");
+    let va6 = ca6.get("vals").get("p");
+    let sb5 = vec![map_put(HashMap::new(), 7, av5), vec![None, None, None], HashMap::new(), HashMap::new()];
+    let sb6 = vec![map_put(HashMap::new(), 7, av6), vec![None, None, None], HashMap::new(), HashMap::new()];
+    let cb0 = map_put(map_put(map_put(map_put(map_put(map_put(HashMap::new(), "arch", "x64"), "spreg", 4), "states", map_put(HashMap::new(), 1, sb5)), "leq", map_put(HashMap::new(), 1, HashMap::new())), "work", None), "lcnt", map_put(HashMap::new(), 1, 5));
+    let cb5 = xcb_propagate(cb0, 1, sb6);
+    let cb6 = xcb_propagate(map_put(cb0, "lcnt", map_put(HashMap::new(), 1, 6)), 1, sb6);
+    let vb5 = (al_at(cb5.get("states").get(1), 0)).get(7);
+    let vb6 = (al_at(cb6.get("states").get(1), 0)).get(7);
+    let wd_ok = (
+        (xct_po(va5) == cons(0, 6)) &&
+        (
+            (xct_rs(va5) == rs1) &&
+            (
+                (xct_po(va6) == cons(0, 8)) &&
+                (
+                    (xct_rs(va6) == rs1) &&
+                    (
+                        (xct_po(vb5) == cons(0, 6)) &&
+                        ((xct_rs(vb5) == rs1) && ((xct_po(vb6) == cons(0, 8)) && (xct_rs(vb6) == rs1)))
+                    )
+                )
+            )
+        )
+    );
+    let eg_sw = xct_entry_guards(
+        vec![
+            sym("func"),
+            sym("g_sw_entry"),
+            vec![vec![sym("a"), sym("val")], vec![sym("b"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![
+                sym("block"),
+                sym("entry"),
+                vec![vec![sym("b"), sym("val")], vec![sym("a"), sym("val")]],
+                vec![sym("="), vec![sym("b0"), sym("i64")], vec![sym("l.val.bits"), sym("b")]],
+                vec![sym("="), vec![sym("t0"), sym("i64")], vec![sym("l.and"), sym("b0"), vec![sym("i"), 7]]],
+                vec![sym("="), vec![sym("c0"), sym("b1")], vec![sym("l.ne"), sym("t0"), vec![sym("i"), 2]]],
+                vec![sym("br"), sym("c0"), vec![sym("bad")], vec![sym("ok")]]
+            ],
+            vec![sym("block"), sym("bad"), None, vec![sym("trap"), vec![sym("sym"), sym("type")]]],
+            vec![
+                sym("block"),
+                sym("ok"),
+                None,
+                vec![sym("="), vec![sym("z"), sym("val")], vec![sym("h.const"), vec![sym("i"), 0]]],
+                vec![sym("ret"), sym("z")]
+            ]
+        ]
+    );
+    let eg_bare = xct_entry_guards(
+        vec![
+            sym("func"),
+            sym("g_bare"),
+            vec![sym("a"), sym("b")],
+            sym("->"),
+            vec![sym("val")],
+            vec![
+                sym("block"),
+                sym("entry"),
+                vec![sym("b"), sym("a")],
+                vec![sym("="), vec![sym("b0"), sym("i64")], vec![sym("l.val.bits"), sym("b")]],
+                vec![sym("="), vec![sym("t0"), sym("i64")], vec![sym("l.and"), sym("b0"), vec![sym("i"), 7]]],
+                vec![sym("="), vec![sym("c0"), sym("b1")], vec![sym("l.ne"), sym("t0"), vec![sym("i"), 2]]],
+                vec![sym("br"), sym("c0"), vec![sym("bad")], vec![sym("ok")]]
+            ],
+            vec![sym("block"), sym("bad"), None, vec![sym("trap"), vec![sym("sym"), sym("type")]]],
+            vec![
+                sym("block"),
+                sym("ok"),
+                None,
+                vec![sym("="), vec![sym("z"), sym("val")], vec![sym("h.const"), vec![sym("i"), 0]]],
+                vec![sym("ret"), sym("z")]
+            ]
+        ]
+    );
+    let p0 = map_put(map_put(HashMap::new(), "a", "pa"), "b", "pb");
+    let p_par = xct_guard_bind_jargs(vec!["a", "b"], vec![sym("b"), sym("a")], p0, p0);
+    let eg_ok = (
+        (eg_sw.get("a") == cons(2, -1)) &&
+        (
+            (!eg_sw.contains_key("b")) &&
+            (
+                (eg_bare.get("a") == cons(2, -1)) &&
+                ((!eg_bare.contains_key("b")) && ((p_par.get("a") == "pb") && (p_par.get("b") == "pa")))
+            )
+        )
+    );
+    if al_truthy(&(bs_ok)) {
+        if al_truthy(&(e_ok)) {
+            if al_truthy(&(s_ok)) {
+                (if al_truthy(&(po_ok)) { (if al_truthy(&(wd_ok)) { eg_ok } else { None }) } else { None })
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
     }
 }
 
@@ -1035,6 +1260,8 @@ fn xcl_shim_r3_selftest_ok_p() -> bool {
 
 /// Leaf auditor and CT jump-table overflow regression self-test entry used by `alien-ir-verify --self-test`.
 pub fn xcl_selftest() -> Val {
+    let emap = xcl_x64_ecc_map();
+    let smap = xcl_shim_ops_map();
     let jtbl_ok = (
         (xcb_digits("1152921504606846975", 0, 0) == 1152921504606846975) &&
         (
@@ -1051,8 +1278,10 @@ pub fn xcl_selftest() -> Val {
         cons(None, "xcb 61-bit checked stack-coordinate regression")
     } else if (!al_truthy(&(xcl_shim_r3_selftest_ok_p()))) {
         cons(None, "xcl shim R3 tc-save token / CATCH_REC offset regression")
+    } else if (!(al_truthy(&(xcl_bsearch_and_maps_ok_p(emap, smap))))) {
+        cons(None, "xcl bsearch / single-source map coverage regression")
     } else {
-        xcl_selftest_loop(xcl_unit_cases(), 0)
+        xcl_selftest_loop(xcl_unit_cases(), 0, emap, smap)
     }
 }
 

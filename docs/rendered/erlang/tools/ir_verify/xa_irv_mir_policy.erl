@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 147 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 146 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xav_rt_strict_unpriv_p/1, xav_make_rt_tables_opts/1, xav_make_rt_tables_image/0, xav_rt_image_fpx_p/1, xav_rt_allow_priv_isa_p/1, xav_rt_with_allow_priv_isa/1, xav_amir_build_jspan_map/2, xav_ubnd_del_reg/3, xav_ubnd_del_mask/3, xav_ubnd_tighten/4, xav_ubnd_eq_p/4, xav_ubnd_merge/4, xav_ubnd_step_inst/3, xav_ubnd_branch_edge/5, xav_ubnd_mark_edges/5, xav_amir_jtbl_load_site/5, xav_amir_jtbl_bounds_err/6, xav_rt_ffi_zc_public_p/1, xav_amir_rt_callable_p/1, xav_amir_rt_strict_unpriv_p/1, xav_amir_clo_strict_unpriv_p/1, xav_amir_strict_cross_unit_lbl_p/2, xav_amir_check_mask_regs/10, xav_amir_vec_scratch_size/1, xav_amir_vec_scratch_err/5, xav_amir_call_prov_err/6, xav_amir_ret_prov_err/3, xav_amir_mv_need_mask/1, xav_amir_bsx_nz_p/2, xav_amir_nz_step/6, xav_amir_nz_step_call/3, xav_nz_guard_edge/6, xav_amir_mark_nz_edges/4, xav_amir_clob_spill_p/5, xav_amir_clob_dead_step/11, xav_amir_clob_slot_err/9, xav_amir_clob_dead_err/7, xav_amir_tg_clob_err/5, xav_amir_isr_epi_tail_p/3, xav_amir_cs_pro_saves_p/4, xav_amir_cs_pro_hdr/4, xav_amir_cs_no_other_hdr_p/4, xav_amir_cs_rbp_disjoint_p/2, xav_amir_transfer_adr_err/8, xav_cfi_has_p/3, xav_cfa_put/5, xav_cfb_put/6, xav_cfm_get/2, xav_cfm_put/3, xav_cfm_merge/2, xav_cfm_eq_p/2, xav_amir_st_cfie/5, xav_amir_st_cfi/4, xav_cfe_en_p/1, xav_amir_st_cfi_of/2, xav_amir_cfi_join/2, xav_amir_cfi_elig_p/2, xav_amir_cfi_mem_key/3, xav_amir_cfi_load_bits/3, xav_amir_cfi_store_map/3, xav_amir_cfi_regs/9, xav_amir_cfi_call/2, xav_amir_cfi_words/8, xav_amir_cfi_env_step/4, xav_amir_cfi_rt_kind/1, xav_amir_cfi_sink_err/3, xav_amir_clo_guard_info/7, xav_amir_mark_clo_edges/3, xav_amir_cfi_env_err/6, xav_amir_arity_need/1, xav_amir_fuel_tick_err/3, xav_amir_entry_edges_err/1]).
 
@@ -3995,10 +3995,10 @@ xav_cfm_merge(A, B) ->
         false -> case ((A =:= all) orelse (B =:= all)) of
             true -> all;
             false -> case (B =:= nil orelse B =:= []) of
-                true -> xav_cfm_drop_g(A, maps:keys(A), A);
+                true -> xav_cfm_drop_g(A);
                 false -> case (A =:= nil orelse A =:= []) of
-                    true -> xav_cfm_drop_g(B, maps:keys(B), B);
-                    false -> Res = xav_cfm_merge_loop(maps:keys(A), A, B, xav_cfm_merge_loop(maps:keys(B), B, A, A)),
+                    true -> xav_cfm_drop_g(B);
+                    false -> Res = xav_cfm_merge_fold(A, B, xav_cfm_merge_fold(B, A, A)),
                     case (al_len(Res) =:= 0) of
                         true -> nil;
                         false -> Res
@@ -4008,59 +4008,36 @@ xav_cfm_merge(A, B) ->
         end
     end.
 
-%% Fold the words of keys `ks` of map `b` into `acc` (xav-cfm-merge against the other side `o`): F/S bits unite and
+%% Fold the words of map `b` into `acc0` (xav-cfm-merge against the other side `o`): F/S bits unite and
 %% the guarded-closure bit 4 survives only where both sides carry it.
 % local
-% -spec xav_cfm_merge_loop(list(), any(), any(), any()) -> any().
-xav_cfm_merge_loop(Ks, B, O, Acc) ->
-    case (Ks =:= nil orelse Ks =:= []) of
+xav_cfm_merge_fold(B, O, Acc0) ->
+    al_map_fold(fun(Acc, K, Vb) -> Old = al_map_get_or(Acc, K, 0),
+    V = (((Old bor Vb) band 3) bor ((Vb band al_map_get_or(O, K, 0)) band 4)),
+    case (V =:= Old) of
         true -> Acc;
-        false ->
-            K = al_car(Ks),
-            Old = al_map_get_or(Acc, K, 0),
-            Vb = maps:get(K, B, nil),
-            V = (((Old bor Vb) band 3) bor ((Vb band al_map_get_or(O, K, 0)) band 4)),
-            xav_cfm_merge_loop(
-                al_cdr(Ks),
-                B,
-                O,
-                case (V =:= Old) of
-                    true -> Acc;
-                    false -> case (V =:= 0) of
-                        true -> maps:remove(K, Acc);
-                        false -> al_put(Acc, K, V)
-                    end
-                end
-            )
-    end.
+        false -> case (V =:= 0) of
+            true -> maps:remove(K, Acc);
+            false -> al_put(Acc, K, V)
+        end
+    end end, Acc0, B).
 
-%% Map `m` without the guarded-closure bit 4 on keys `ks` (a merge with a side that marks nothing), `m0` itself when
-%% none carried it.
+%% Map `m` without the guarded-closure bit 4 (a merge with a side that marks nothing), `m` itself when none carried it.
 % local
-% -spec xav_cfm_drop_g(any(), list(), any()) -> any().
-xav_cfm_drop_g(M0, Ks, M) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true ->
-            case (al_len(M) =:= 0) of
-                true -> nil;
-                false -> M
-            end;
-        false ->
-            V = maps:get(al_car(Ks), M, nil),
-            xav_cfm_drop_g(
-                M0,
-                al_cdr(Ks),
-                case ((V band 4) =:= 0) of
-                    true -> M;
-                    false -> case (V =:= 4) of
-                        true -> maps:remove(al_car(Ks), M);
-                        false -> al_put(M, al_car(Ks), (V band 3))
-                    end
-                end
-            )
+xav_cfm_drop_g(M) ->
+    Res = al_map_fold(fun(Acc, K, V) -> case ((V band 4) =:= 0) of
+        true -> Acc;
+        false -> case (V =:= 4) of
+            true -> maps:remove(K, Acc);
+            false -> al_put(Acc, K, (V band 3))
+        end
+    end end, M, M),
+    case (al_len(Res) =:= 0) of
+        true -> nil;
+        false -> Res
     end.
 
-%% True when the memory maps `a` and `b` mark the same words with the same bits.
+%% True when the memory maps `a` and `b` mark the same words with the same bits (zero `map-keys` sort).
 % -spec xav_cfm_eq_p(any(), any()) -> boolean().
 xav_cfm_eq_p(A, B) ->
     case (A =:= B) of
@@ -4072,20 +4049,12 @@ xav_cfm_eq_p(A, B) ->
             true -> nil;
             false -> case (not (al_len(A) =:= al_len(B))) of
                 true -> nil;
-                false -> xav_cfm_eq_loop(maps:keys(A), A, B)
+                false -> al_map_fold(fun(Ok, K, Va) -> case al_truthy(Ok) of
+        true ->
+            (maps:is_key(K, B) andalso (Va =:= maps:get(K, B, nil)));
+        false -> nil
+    end end, true, A)
             end
-        end
-    end.
-
-%% True when every key of `ks` maps to the same bits in `a` and `b`.
-% local
-% -spec xav_cfm_eq_loop(list(), any(), any()) -> boolean().
-xav_cfm_eq_loop(Ks, A, B) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> true;
-        false -> case (not (maps:get(al_car(Ks), A, nil) =:= al_map_get_or(B, al_car(Ks), -1))) of
-            true -> nil;
-            false -> xav_cfm_eq_loop(al_cdr(Ks), A, B)
         end
     end.
 
@@ -4609,7 +4578,7 @@ xav_cfm_call_drop_g(M, Framed, Nslots) ->
     case ((M =:= nil orelse M =:= []) orelse (M =:= all)) of
         true -> M;
         false -> case ((not al_truthy(Framed)) orelse (Nslots =< 0)) of
-            true -> xav_cfm_drop_g(M, maps:keys(M), M);
+            true -> xav_cfm_drop_g(M);
             false -> Lo = al_wrap((-8 * al_wrap((Nslots + 2)))),
             Res = al_map_fold(fun(Acc, K, V) -> case (((V band 4) =:= 0) orelse ((K >= Lo) andalso (K =< -24))) of
         true -> Acc;

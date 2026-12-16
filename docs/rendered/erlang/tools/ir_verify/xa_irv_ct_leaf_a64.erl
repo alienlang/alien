@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 22 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 23 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xcl_ab/3, xcl_asx/2, xcl_az/1, xcl_avk/1, xcl_a4/3, xcl_a64_dec/4, xcl_a64_br/2, xcl_a64_dpi/1, xcl_a64_dpr/1, xcl_a64_dpr2/4, xcl_als/5, xcl_als_wl/3, xcl_a64_ls/1, xcl_a64_simd/1, xcl_a64_3same/4, xcl_a64_copy/3, xcl_a64_modimm/2, xcl_unit_cases/0, xcl_errs_has/2, xcl_selftest_loop/2, xcl_selftest/0]).
+-export([xcl_ab/3, xcl_asx/2, xcl_az/1, xcl_avk/1, xcl_a4/3, xcl_a64_dec/4, xcl_a64_br/2, xcl_a64_dpi/1, xcl_a64_dpr/1, xcl_a64_dpr2/4, xcl_als/5, xcl_als_wl/3, xcl_a64_ls/1, xcl_a64_simd/1, xcl_a64_3same/4, xcl_a64_copy/3, xcl_a64_modimm/2, xcl_unit_cases/0, xcl_errs_has/2, xcl_selftest_loop/4, xcl_selftest/0]).
 
 %% Unsigned bit field w[lo, lo + n).
 % -spec xcl_ab(integer(), integer(), integer()) -> integer().
@@ -1227,16 +1227,16 @@ xcl_errs_has(Errs, Needle) ->
         end
     end.
 
-%% Run the units: (pair ok-p "<passed>/<total>" or the failing unit).
-% -spec xcl_selftest_loop(any(), integer()) -> any().
-xcl_selftest_loop(Cases, N) ->
+%% Run the units using precomputed single-source `(emap, smap)`: (pair ok-p "<passed>/<total>" or the failing unit).
+% -spec xcl_selftest_loop(any(), integer(), any(), any()) -> any().
+xcl_selftest_loop(Cases, N, Emap, Smap) ->
     case (Cases =:= nil orelse Cases =:= []) of
         true -> al_cons(true, (al_str(N) ++ "/" ++ al_str(N)));
         false ->
             C = al_car(Cases),
             Code = xcl_unhex(al_nth(1, C), 0, nil),
             Pol = case (xav_list_len(C) > 4) of
-                true -> xcl_policy(al_nth(0, C), al_nth(4, C));
+                true -> xcl_policy_with(al_nth(0, C), al_nth(4, C), Emap, Smap);
                 false -> al_vec([2, 0])
             end,
             R = xcl_audit(Code, 0, al_len(Code), 4194304, al_nth(0, C), "unit", Pol),
@@ -1250,9 +1250,158 @@ xcl_selftest_loop(Cases, N) ->
                     end
             end,
             case al_truthy(Ok) of
-                true -> xcl_selftest_loop(al_cdr(Cases), al_wrap((N + 1)));
+                true -> xcl_selftest_loop(al_cdr(Cases), al_wrap((N + 1)), Emap, Smap);
                 false -> al_cons(nil, (al_nth(0, C) ++ " " ++ al_nth(1, C)))
             end
+    end.
+
+%% Unit regression checks for `xcl-find-ins-at-off` binary search (exact, interior, boundary, and out-of-range offsets)
+%% and single-source map coverage for `xcl-shim-ops` and `xcl-x64-ecc-leaves`.
+% local
+% -spec xcl_bsearch_and_maps_ok_p(any(), any()) -> boolean().
+xcl_bsearch_and_maps_ok_p(Emap, Smap) ->
+    I0 = vec_set(xcl_ins(4, 0, nil, nil, nil, 0, "a"), 11, 0),
+    I1 = vec_set(xcl_ins(6, 0, nil, nil, nil, 0, "b"), 11, 4),
+    I2 = vec_set(xcl_ins(5, 0, nil, nil, nil, 0, "c"), 11, 10),
+    Im = al_put(al_put(al_put(#{}, 0, I0), 1, I1), 2, I2),
+    Om = al_put(al_put(al_put(#{}, 0, 0), 4, 1), 10, 2),
+    BsOk = ((xcl_find_ins_at_off(Im, Om, 3, 0) =:= 0) andalso
+        (xcl_find_ins_at_off(Im, Om, 3, 3) =:= 0) andalso
+        (xcl_find_ins_at_off(Im, Om, 3, 4) =:= 1) andalso
+        (xcl_find_ins_at_off(Im, Om, 3, 7) =:= 1) andalso
+        (xcl_find_ins_at_off(Im, Om, 3, 9) =:= 1) andalso
+        (xcl_find_ins_at_off(Im, Om, 3, 10) =:= 2) andalso
+        (xcl_find_ins_at_off(Im, Om, 3, 14) =:= 2) andalso
+        (xcl_find_ins_at_off(Im, Om, 3, -1) =:= -1) andalso
+        (xcl_find_ins_at_off(Im, Om, 3, 15) =:= -1) andalso
+        (xcl_find_ins_at_off(#{}, #{}, 0, 0) =:= -1)),
+    EOk = case (al_len(Emap) =:= xav_list_len(xcl_x64_ecc_leaves())) of
+        true ->
+            xav_list_fold(
+                fun(Ok, S) -> case al_truthy(Ok) of
+                        true ->
+                            (xcl_policy_with("x86-64", S, Emap, Smap) =:= al_vec([3, 0]));
+                        false -> nil
+                    end end,
+                true,
+                xcl_x64_ecc_leaves()
+            );
+        false -> nil
+    end,
+    SOk = case (al_len(Smap) =:= xav_list_len(xcl_shim_ops())) of
+        true ->
+            xav_list_fold(
+                fun(Ok_1, Row) -> case al_truthy(Ok_1) of
+                        true ->
+                            (xcl_shim_policy_with("x86-64", al_car(Row), Smap) =:= al_vec([4, 0, Row]));
+                        false -> nil
+                    end end,
+                true,
+                xcl_shim_ops()
+            );
+        false -> nil
+    end,
+    Iv = al_cons(16, 24),
+    PoOk = ((xct_po_join(xct_po_join(0, 8), Iv) =:= al_cons(0, 24)) andalso
+        (xct_po_join(0, xct_po_join(8, Iv)) =:= al_cons(0, 24)) andalso
+        (xct_po_join(Iv, xct_po_join(0, 8)) =:= al_cons(0, 24)) andalso
+        (xct_po_join(xct_po_join(Iv, 8), 0) =:= al_cons(0, 24)) andalso
+        (xct_po_join(8, xct_po_join(Iv, 0)) =:= al_cons(0, 24)) andalso
+        (xct_po_join(xct_po_join(0, Iv), 8) =:= al_cons(0, 24)) andalso
+        (xct_po_join(xct_po_join(9, 10), [12]) =:= [9]) andalso
+        (xct_po_join(9, xct_po_join(10, [12])) =:= [9]) andalso
+        (xct_po_join(xct_po_join(0, 5000), 10) =:= [0]) andalso
+        (xct_po_join(0, xct_po_join(5000, 10)) =:= [0]) andalso
+        (xct_po_widen(al_cons(0, 5), al_cons(0, 6)) =:= al_cons(0, 8)) andalso
+        (xct_po_widen(al_cons(0, 8), al_cons(0, 9)) =:= al_cons(0, 16)) andalso
+        (xct_po_widen(al_cons(0, 4096), al_cons(0, 4097)) =:= [0]) andalso
+        (xct_po_widen(al_cons(16, 4096), al_cons(15, 4096)) =:= al_cons(8, 4096))),
+    Rs1 = al_put(#{}, "r1", true),
+    Av5 = xct_with_po(xct_mk(nil, 0, 0, nil, nil, Rs1, nil), al_cons(0, 5)),
+    Av6 = xct_with_po(xct_mk(nil, 0, 0, nil, nil, Rs1, nil), 6),
+    Ca5 = xct_def(al_put(al_put(#{}, "vals", al_put(#{}, "p", Av5)), "pass", 5), "p", Av6),
+    Ca6 = xct_def(al_put(al_put(#{}, "vals", al_put(#{}, "p", Av5)), "pass", 6), "p", Av6),
+    Va5 = maps:get("p", maps:get("vals", Ca5, nil), nil),
+    Va6 = maps:get("p", maps:get("vals", Ca6, nil), nil),
+    Sb5 = al_vec([al_put(#{}, 7, Av5), al_vec([nil, nil, nil]), #{}, #{}]),
+    Sb6 = al_vec([al_put(#{}, 7, Av6), al_vec([nil, nil, nil]), #{}, #{}]),
+    Cb0 = al_put(al_put(al_put(al_put(al_put(al_put(#{}, "arch", "x64"), "spreg", 4), "states", al_put(#{}, 1, Sb5)), "leq", al_put(#{}, 1, #{})), "work", nil), "lcnt", al_put(#{}, 1, 5)),
+    Cb5 = xcb_propagate(Cb0, 1, Sb6),
+    Cb6 = xcb_propagate(al_put(Cb0, "lcnt", al_put(#{}, 1, 6)), 1, Sb6),
+    Vb5 = maps:get(7, al_at(maps:get(1, maps:get("states", Cb5, nil), nil), 0), nil),
+    Vb6 = maps:get(7, al_at(maps:get(1, maps:get("states", Cb6, nil), nil), 0), nil),
+    WdOk = ((xct_po(Va5) =:= al_cons(0, 6)) andalso
+        (xct_rs(Va5) =:= Rs1) andalso
+        (xct_po(Va6) =:= al_cons(0, 8)) andalso
+        (xct_rs(Va6) =:= Rs1) andalso
+        (xct_po(Vb5) =:= al_cons(0, 6)) andalso
+        (xct_rs(Vb5) =:= Rs1) andalso
+        (xct_po(Vb6) =:= al_cons(0, 8)) andalso
+        (xct_rs(Vb6) =:= Rs1)),
+    EgSw = xct_entry_guards(
+        [
+            func,
+            g_sw_entry,
+            [[a, val], [b, val]],
+            '->',
+            [val],
+            [
+                block,
+                entry,
+                [[b, val], [a, val]],
+                ['=', [b0, i64], ['l.val.bits', b]],
+                ['=', [t0, i64], ['l.and', b0, [i, 7]]],
+                ['=', [c0, b1], ['l.ne', t0, [i, 2]]],
+                [br, c0, [bad], [ok]]
+            ],
+            [block, bad, nil, [trap, [sym, type]]],
+            [block, ok, nil, ['=', [z, val], ['h.const', [i, 0]]], [ret, z]]
+        ]
+    ),
+    EgBare = xct_entry_guards(
+        [
+            func,
+            g_bare,
+            [a, b],
+            '->',
+            [val],
+            [
+                block,
+                entry,
+                [b, a],
+                ['=', [b0, i64], ['l.val.bits', b]],
+                ['=', [t0, i64], ['l.and', b0, [i, 7]]],
+                ['=', [c0, b1], ['l.ne', t0, [i, 2]]],
+                [br, c0, [bad], [ok]]
+            ],
+            [block, bad, nil, [trap, [sym, type]]],
+            [block, ok, nil, ['=', [z, val], ['h.const', [i, 0]]], [ret, z]]
+        ]
+    ),
+    P0 = al_put(al_put(#{}, "a", "pa"), "b", "pb"),
+    PPar = xct_guard_bind_jargs(["a", "b"], [b, a], P0, P0),
+    EgOk = ((maps:get("a", EgSw, nil) =:= al_cons(2, -1)) andalso
+        (not maps:is_key("b", EgSw)) andalso
+        (maps:get("a", EgBare, nil) =:= al_cons(2, -1)) andalso
+        (not maps:is_key("b", EgBare)) andalso
+        (maps:get("a", PPar, nil) =:= "pb") andalso
+        (maps:get("b", PPar, nil) =:= "pa")),
+    case al_truthy(BsOk) of
+        true ->
+            case al_truthy(EOk) of
+                true ->
+                    case al_truthy(SOk) of
+                        true ->
+                            case al_truthy(PoOk) of
+                                true ->
+                                    case al_truthy(WdOk) of true -> EgOk; false -> nil end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
     end.
 
 %% Pure regression checks for `'tc-save` token invalidation (LOW 1) and exact `CATCH_REC` offsets (LOW 2).
@@ -1284,6 +1433,8 @@ xcl_shim_r3_selftest_ok_p() ->
 
 %% Leaf auditor and CT jump-table overflow regression self-test entry used by `alien-ir-verify --self-test`.
 xcl_selftest() ->
+    Emap = xcl_x64_ecc_map(),
+    Smap = xcl_shim_ops_map(),
     JtblOk = ((xcb_digits("1152921504606846975", 0, 0) =:= 1152921504606846975) andalso
         al_null(xcb_digits("1152921504606846976", 0, 0)) andalso
         al_null(xcb_digits("2305843009213693953", 0, 0)) andalso
@@ -1294,7 +1445,10 @@ xcl_selftest() ->
             true -> al_cons(nil, "xcb 61-bit checked stack-coordinate regression");
             false -> case (not al_truthy(xcl_shim_r3_selftest_ok_p())) of
                 true -> al_cons(nil, "xcl shim R3 tc-save token / CATCH_REC offset regression");
-                false -> xcl_selftest_loop(xcl_unit_cases(), 0)
+                false -> case (not al_truthy(xcl_bsearch_and_maps_ok_p(Emap, Smap))) of
+                    true -> al_cons(nil, "xcl bsearch / single-source map coverage regression");
+                    false -> xcl_selftest_loop(xcl_unit_cases(), 0, Emap, Smap)
+                end
             end
         end
     end.

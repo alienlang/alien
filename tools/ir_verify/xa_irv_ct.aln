@@ -172,17 +172,21 @@
 
 ;; Drop every stack slot and block-local slot VN outside the active private frame [sp, 0) (all of them when sp is nil).
 (def xcb-kill-below-sp (st sp)
-  (let* ((slots (if (null sp)
-                  (map)
-                  (xav-list-fold (lambda ((acc xct-amap) k) -> xct-amap
-                                   (if (and (numberp k) (xcb-active-slot-p sp k)) acc (del acc k)))
-                                 (at st 2) (map-keys (at st 2)))))
-         (loc (xav-list-fold (lambda ((acc xct-amap) k) -> xct-amap
-                               (if (and (stringp k) (xav-str-starts-with-p k "sv"))
-                                 (let ((e (get acc k)))
-                                   (if (and (pairp e) (numberp (car e)) (xcb-active-slot-p sp (car e))) acc (del acc k)))
-                                 acc))
-                             (at st 3) (map-keys (at st 3))))
+  (let* ((s2 (at st 2))
+         (slots (cond
+                  ((null sp) (map))
+                  ((fx= (map-len s2) 0) s2)
+                  (t (map-fold (lambda ((acc xct-amap) k _v) -> xct-amap
+                                 (if (and (numberp k) (xcb-active-slot-p sp k)) acc (del acc k)))
+                       s2 s2))))
+         (s3 (at st 3))
+         (loc (if (fx= (map-len s3) 0)
+                s3
+                (map-fold (lambda ((acc xct-amap) k e) -> xct-amap
+                            (if (and (stringp k) (xav-str-starts-with-p k "sv"))
+                              (if (and (pairp e) (numberp (car e)) (xcb-active-slot-p sp (car e))) acc (del acc k))
+                              acc))
+                  s3 s3)))
          (rm (if (or (null sp) (fx> sp -8)) (del (at st 0) "lr-slot") (at st 0))))
     (vec rm (at st 1) slots loc)))
 
@@ -200,29 +204,38 @@
 
 ;; Drop every block-local stack-slot value number (used across runtime calls, unattributed writes, and fail-closed stores).
 (def xcb-drop-sv (st)
-  (vec (at st 0) (at st 1) (at st 2)
-       (xav-list-fold (lambda ((acc xct-amap) k) -> xct-amap
-                        (if (and (stringp k) (xav-str-starts-with-p k "sv")) (del acc k) acc))
-                      (at st 3) (map-keys (at st 3)))))
+  (let ((s3 (at st 3)))
+    (vec (at st 0) (at st 1) (at st 2)
+         (if (fx= (map-len s3) 0)
+           s3
+           (map-fold (lambda ((acc xct-amap) k _v) -> xct-amap
+                       (if (and (stringp k) (xav-str-starts-with-p k "sv")) (del acc k) acc))
+             s3 s3)))))
 
 ;; Set rsp to offset off.
 (def xcb-set-sp (st off)
   (xcb-set st 4 (xct-mk nil 0 0 nil nil nil off)))
 
-;; Join two register/slot maps pointwise; `"di"` and `"diz"` definite-init sets intersect across paths (with `'bot` for r0!=0).
+;; Join two register/slot maps pointwise via two-pass `map-fold` (zero `map-keys` sorts, zero temporary keysets).
 (def xcb-join-map ((a xct-amap) (b xct-amap)) -> xct-amap
-  (let ((ks (map-keys (xav-map-union (xcb-keyset a) (xcb-keyset b)))))
-    (xav-list-fold (lambda ((acc xct-amap) k) -> xct-amap
-                     (let ((x (get a k)) (y (get b k)))
-                       (cond
-                         ((equal k "di") (put acc k (if (and (mapp x) (mapp y)) (xct-di-inter x y) (map))))
-                         ((equal k "diz") (put acc k (xcb-join-diz a b)))
-                         (t (put acc k (if (or (null x) (null y)) (xct-top) (xct-join x y)))))))
-                   (map) ks)))
-
-;; The key set of a map as a set map.
-(def xcb-keyset ((m xct-amap)) -> xct-amap
-  (xav-build-set-loop (map-keys m) (map)))
+  (if (eq a b)
+    a
+    (let ((m1 (map-fold
+                (lambda ((acc xct-amap) k x) -> xct-amap
+                  (cond
+                    ((equal k "di") (let ((y (get b k))) (put acc k (if (and (mapp x) (mapp y)) (xct-di-inter x y) (map)))))
+                    ((equal k "diz") (put acc k (xcb-join-diz a b)))
+                    ((has b k) (let ((y (get b k))) (put acc k (if (or (null x) (null y)) (xct-top) (xct-join x y)))))
+                    (t (put acc k (xct-top)))))
+                (map) a)))
+      (map-fold
+        (lambda ((acc xct-amap) k _y) -> xct-amap
+          (cond
+            ((has a k) acc)
+            ((equal k "di") (put acc k (map)))
+            ((equal k "diz") (put acc k (xcb-join-diz a b)))
+            (t (put acc k (xct-top)))))
+        m1 b))))
 
 ;; Join two machine states (nil = unreached), dropping tracked stack slots whenever the joined stack pointer is untracked.
 (def xcb-join (a b (spk i64))
@@ -238,11 +251,19 @@
               (if (null sp) (map) (xcb-join-map (at a 2) (at b 2)))
               (map))))))
 
-;; Canonical string of a register map (for change detection and call keys).
+;; Push ` k=val` entries of sorted keys `ks` from `m` into `!strbuf` `sb` in O(N).
+(def- xcb-ser-map-push ((ks list) (m xct-amap) (sb !strbuf)) -> str
+  (if (null ks)
+    (strbuf-to-str sb)
+    (let* ((k (car ks))
+           (v (get m k))
+           (sv (if (or (equal k "di") (equal k "diz")) (xct-di-ser v) (xct-ser v))))
+      (xcb-ser-map-push (cdr ks) m
+        (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! sb 32) (str k)) 61) sv)))))
+
+;; Canonical string of a register map (for call-context memo keys, O(N) via `!strbuf`).
 (def xcb-ser-map ((m xct-amap)) -> str
-  (xav-list-fold (lambda ((acc str) k) -> str
-                   (cat acc " " (str k) "=" (if (or (equal k "di") (equal k "diz")) (xct-di-ser (get m k)) (xct-ser (get m k)))))
-                 "" (map-keys m)))
+  (if (fx= (map-len m) 0) "" (xcb-ser-map-push (map-keys m) m (strbuf-new (fx* 24 (map-len m))))))
 
 ;; Canonical string of a state.
 (def xcb-ser (st) -> str
@@ -497,7 +518,7 @@
 ;; True when every region base may point into holds raw bytes/integers (strings, i64 vectors, string buffers).
 (def xcb-raw-regions-p ((c xai-cfg-map) base) -> bool
   (and (not (null (xct-rs base)))
-       (xav-list-all-p (lambda ((id str)) -> bool (xct-meta-kind-p (at (xct-rg-get c id) 3))) (map-keys (xct-rs base)))))
+       (map-fold (lambda ((ok bool) (id str) _v) -> bool (and ok (xct-meta-kind-p (at (xct-rg-get c id) 3)))) t (xct-rs base))))
 
 ;; True when index register ix holds a value proven non-negative (by value or a dominating unsigned bounds check).
 (def xcb-idx-nn-p (st (ix i64)) -> bool
@@ -586,7 +607,7 @@
 
 ;; Join d into every tracked active stack slot of st.
 (def xcb-taint-slots (st sp d)
-  (xav-list-fold (lambda (acc (a i64)) (xcb-set-slot acc sp a (xct-join (xcb-slot acc sp a) d))) st (map-keys (at st 2))))
+  (map-fold (lambda (acc (a i64) _v) (xcb-set-slot acc sp a (xct-join (xcb-slot acc sp a) d))) st (at st 2)))
 
 ;; Store w bytes of v at frame offset off into every overlapped active slot without a block-local value number.
 (def xcb-stack-store (st sp off (w i64) v)
@@ -1384,9 +1405,9 @@
 ;; Forget every path-tracked thread-context word, and the self-pointer flag "tcself" with them: the store that calls it
 ;; (through an unattributed pointer or a TCB pointer of unknown offset) may rewrite any of them, gs:[0] included.
 (def xcb-drop-tc (st)
-  (vec (xav-list-fold (lambda ((acc xct-amap) k) -> xct-amap (if (and (stringp k) (xav-str-starts-with-p k "tc")) (del acc k) acc))
-                      (at st 0) (map-keys (at st 0)))
-       (at st 1) (at st 2) (at st 3)))
+  (let ((r0 (at st 0)))
+    (vec (map-fold (lambda ((acc xct-amap) k _v) -> xct-amap (if (and (stringp k) (xav-str-starts-with-p k "tc")) (del acc k) acc)) r0 r0)
+         (at st 1) (at st 2) (at st 3))))
 
 ;; Forget every path-tracked thread-context word but "tcself": a runtime helper (or a TCB store at a known offset
 ;; outside [0, 8)) may rewrite any word except the self-pointer word gs:[0].
@@ -1708,25 +1729,24 @@
 (def xcb-dangle-fld ((c xai-cfg-map) (ids xai-str-list)) -> xai-cfg-map
   (if (null ids)
     c
-    (xav-list-fold (lambda ((acc xai-cfg-map) (id str)) -> xai-cfg-map
-                     (if (not (xct-fld-live-p acc id))
-                       acc
-                       (let* ((m (get (get acc "fld") id))
-                              (m2 (xcb-dangle-map m ids)))
-                         (if (equal (xcb-ser-map m) (xcb-ser-map m2))
-                           acc
-                           (put (put acc "fld" (put (get acc "fld") id m2)) "sver" (fx+ (get-or acc "sver" 0) 1))))))
-                   c (map-keys (get c "fld")))))
+    (map-fold (lambda ((acc xai-cfg-map) (id str) _v) -> xai-cfg-map
+                (if (not (xct-fld-live-p acc id))
+                  acc
+                  (let* ((m (get (get acc "fld") id))
+                         (m2 (xcb-dangle-map m ids)))
+                    (if (xcb-map-eq-p m m2)
+                      acc
+                      (put (put acc "fld" (put (get acc "fld") id m2)) "sver" (fx+ (get-or acc "sver" 0) 1))))))
+              c (get c "fld"))))
 
 ;; xcb-dangle over one register or slot map ("sbfree", "di", and "diz" themselves are kept); "unk" among ids matches every pointer.
 (def xcb-dangle-map ((m xct-amap) (ids xai-str-list)) -> xct-amap
-  (xav-list-fold (lambda ((acc xct-amap) k) -> xct-amap
-                   (let ((v (get m k)))
-                     (if (and (not (equal k "sbfree")) (not (equal k "di")) (not (equal k "diz")) (not (null (xct-rs v)))
-                              (xav-list-any-p (lambda ((id str)) -> bool (or (equal id "unk") (has (xct-rs v) id))) ids))
-                       (put acc k (xct-with-rs v (xct-rs-add-unk (xct-rs v)) (xct-so v)))
-                       acc)))
-                 m (map-keys m)))
+  (map-fold (lambda ((acc xct-amap) k v) -> xct-amap
+              (if (and (not (equal k "sbfree")) (not (equal k "di")) (not (equal k "diz")) (not (null (xct-rs v)))
+                       (xav-list-any-p (lambda ((id str)) -> bool (or (equal id "unk") (has (xct-rs v) id))) ids))
+                (put acc k (xct-with-rs v (xct-rs-add-unk (xct-rs v)) (xct-so v)))
+                acc))
+            m m))
 
 ;; Empty "sbfree" set (regions whose blocks this activation consumed): the dummy region "-" keeps it a pointer-like
 ;; region set, so a join is the union.
@@ -1735,7 +1755,7 @@
 ;; The regions of st's "sbfree" set, "-" excluded.
 (def xcb-sbfree-ids (st) -> xai-str-list
   (let ((v (get (at st 0) "sbfree")))
-    (if (null v) nil (xav-list-fold (lambda ((acc list) (id str)) -> list (if (equal id "-") acc (cons id acc))) nil (map-keys (xct-rs v))))))
+    (if (null v) nil (map-fold (lambda ((acc list) (id str) _x) -> list (if (equal id "-") acc (cons id acc))) nil (xct-rs v)))))
 
 ;; Add regions ids to st's "sbfree" set.
 (def xcb-sbfree-add (st (ids xai-str-list))
@@ -1825,8 +1845,8 @@
            (sdz (xcb-diz st))
            (old-dz (get c "exit-diz"))
            (ndz (if (and (fx= (xct-ko r0) 0) (mapp sdz)) (xct-di-inter old-dz sdz) old-dz))
-           (chg (or (null old) (not (equal (xcb-ser old) (xcb-ser nv)))
-                    (not (equal (xct-di-ser old-dz) (xct-di-ser ndz))))))
+           (chg (or (null old) (not (xcb-st-eq-p old nv))
+                    (not (xct-set-eq-p old-dz ndz)))))
       (if (not chg) c (put (put (put c "exit" nv) "exit-diz" ndz) "chg" t)))))
 
 ;; True when a branch stays inside the current function, not when it targets a module function entry.
@@ -2185,10 +2205,6 @@
         (xcb-eq-inter-loop a b (fx+ r 1) n seen (put out r (get seen k)))
         (xcb-eq-inter-loop a b (fx+ r 1) n (put seen k r) out)))))
 
-;; Canonical string of a GPR equality map (for fixpoint change detection).
-(def xcb-ser-eq ((eq xct-amap)) -> str
-  (xav-list-fold (lambda ((acc str) k) -> str (cat acc " " (str k) "=" (str (get eq k)))) "" (map-keys eq)))
-
 ;; Join state st into the entry state of the label at instruction index j, queueing it when it changed.
 (def xcb-propagate ((c xai-cfg-map) (j i64) st) -> xai-cfg-map
   (let* ((old (get (get c "states") j))
@@ -2197,10 +2213,14 @@
          (eq-in (xcb-loc-eq (at st 3) ngpr (if a64-p 31 4) (if a64-p 27 12)))
          (old-eq (get-or (get c "leq") j (map)))
          (neq (if (null old) eq-in (xcb-eq-inter old-eq eq-in ngpr)))
-         (nst (xcb-join old (vec (at st 0) (at st 1) (at st 2) (map)) (get-or c "spreg" 4))))
-    (if (and (not (null old)) (equal (xcb-ser old) (xcb-ser nst)) (equal (xcb-ser-eq old-eq) (xcb-ser-eq neq)))
+         (lc (get-or c "lcnt" (map)))
+         (cnt (get-or lc j 0))
+         (nst0 (xcb-join old (vec (at st 0) (at st 1) (at st 2) (map)) (get-or c "spreg" 4)))
+         (nst (if (and (not (null old)) (fx>= cnt 6)) (xcb-widen-po-st old nst0) nst0)))
+    (if (and (not (null old)) (xcb-st-eq-p old nst) (xcb-eq-map-eq-p old-eq neq))
       c
-      (put (put (put (put c "states" (put (get c "states") j nst)) "leq" (put (get c "leq") j neq))
+      (put (put (put (put (put c "states" (put (get c "states") j nst)) "leq" (put (get c "leq") j neq))
+                     "lcnt" (put lc j (fx+ cnt 1)))
                 "work" (cons j (get c "work")))
            "chg" t))))
 
@@ -2210,7 +2230,7 @@
     (cond
       ((fx>= i (len iv)) (xct-viol c (cat "[B] " (get c "fnname") ": control falls off the end of the function")))
       ((and (fx> i start) (xcb-lbl-p (at iv i))) (xcb-propagate c i st))
-      ((and (fx= i start) (fx= (xav-list-len (map-keys (at st 3))) 0))
+      ((and (fx= i start) (fx= (map-len (at st 3)) 0))
        (xcb-walk c (vec (at st 0) (at st 1) (at st 2)
                         (xcb-entry-vns start 0 (get-or c "nregs" 32) (get-or (get c "leq") start (map)) (map)))
                  i start))
@@ -2258,7 +2278,7 @@
 
 ;; Keys of the per-function Level B frame saved around nested calls.
 (def xcb-frame-keys () -> xai-str-list
-  (list "fn" "fnname" "iv" "lmap" "jtbls" "states" "leq" "work" "exit" "exit-diz" "chg" "check" "spmod" "almap" "altop"))
+  (list "fn" "fnname" "iv" "lmap" "jtbls" "states" "leq" "lcnt" "work" "exit" "exit-diz" "chg" "check" "spmod" "almap" "altop"))
 
 ;; Analyze MIR function lbl from entry state st and entry rsp mod 16 spmod (nil on AArch64 or unknown): (values c exit-state exit-diz).
 (def xcb-run-fn ((c xai-cfg-map) (lbl str) st spmod)
@@ -2276,9 +2296,10 @@
              (rm-in0 (xcb-regs-drop-di-pfx (del (at st 0) "lr-slot") lpfx))
              (rm-in (if (equal (get c "arch") "a64") (put rm-in0 "lr-reg" (xct-const 1)) rm-in0))
              (st-in (vec rm-in (at st 1) (at st 2) (at st 3)))
-             (c2 (put (put (put (put (put (put (put c1 "jtbls" (if (fx> (xav-list-len ent) 5) (nth 5 ent) nil))
-                                               "states" (put (map) 0 st-in))
-                                          "leq" (map))
+             (c2 (put (put (put (put (put (put (put (put c1 "jtbls" (if (fx> (xav-list-len ent) 5) (nth 5 ent) nil))
+                                                    "states" (put (map) 0 st-in))
+                                               "leq" (map))
+                                          "lcnt" (map))
                                      "work" (list 0))
                                 "exit" nil)
                            "exit-diz" nil)
@@ -2294,9 +2315,9 @@
 
 ;; Widen a register map for call contexts once a function has many contexts (preserving `"di"` and `"diz"` sets).
 (def xcb-widen-map ((m xct-amap)) -> xct-amap
-  (xav-list-fold (lambda ((acc xct-amap) k) -> xct-amap
-                   (put acc k (if (or (equal k "di") (equal k "diz")) (get m k) (xct-widen (get m k)))))
-                 (map) (map-keys m)))
+  (map-fold (lambda ((acc xct-amap) k v) -> xct-amap
+              (put acc k (if (or (equal k "di") (equal k "diz")) v (xct-widen v))))
+            (map) m))
 
 ;; Per-round memo/replay key for MIR function lbl, entry alignment spmod, and entry register map regs.
 (def xcb-call-key ((lbl str) spmod (regs xct-amap)) -> str
@@ -2320,8 +2341,8 @@
                                                "act-stack" (cons lbl ostk)) lbl st spmod)
               (let* ((old (get (get c2 "memo") key))
                      (old-dz (get (get-or c2 "memo-diz" (map)) key))
-                     (same (and (has (get c2 "memo") key) (equal (xcb-ser old) (xcb-ser ex))
-                                (equal (xct-di-ser old-dz) (xct-di-ser edz))))
+                     (same (and (has (get c2 "memo") key) (xcb-st-eq-p old ex)
+                                (xct-set-eq-p old-dz edz)))
                      (c3 (if same c2 (put c2 "mchg" t))))
                 (values (put (put (put (put (put c3 "memo" (put (get c3 "memo") key ex))
                                             "memo-diz" (put (get-or c3 "memo-diz" (map)) key edz))
@@ -2503,11 +2524,11 @@
 ;; Run Level B rounds until the region store, TCB map and call summaries are stable (bounded).
 (def xcb-rounds ((c xai-cfg-map) (lbl str) st (n i64)) -> xai-cfg-map
   (let* ((sv (get-or c "sver" 0))
-         (gs0 (xcb-ser-map (get c "gs")))
+         (gs0 (get c "gs"))
          (c1 (put (put (put (put (put (put (put c "viol" nil) "vseen" (map)) "rdone" (map)) "mchg" nil) "inprog" (map)) "nctx" (map)) "act-stack" nil)))
     (bind (c2 ex _edz) (xcb-call-fn c1 lbl st (get c1 "spmod"))
       (cond
-        ((and (not (get c2 "mchg")) (fx= sv (get-or c2 "sver" 0)) (equal gs0 (xcb-ser-map (get c2 "gs")))) (xct-noret-check c2 (cat "[B] " lbl) ex))
+        ((and (not (get c2 "mchg")) (fx= sv (get-or c2 "sver" 0)) (xcb-map-eq-p gs0 (get c2 "gs"))) (xct-noret-check c2 (cat "[B] " lbl) ex))
         ((fx> n 40) (put c2 "viol" (cons (cat "[B] " lbl ": interprocedural taint rounds did not converge (fail closed)") (get c2 "viol"))))
         (t (xcb-rounds c2 lbl st (fx+ n 1)))))))
 
@@ -2582,32 +2603,34 @@
 ;; Returns (values ok-p err owners mlbls).
 (def- xcb-admit-inst-lbls (insts (idx i64) (entry-idx i64) (fn str) (arch str)
                            (fn-seen xai-str-set) (owners xai-str-str-map) (mlbls xai-str-set))
-  (if (null insts)
-    (values t nil owners mlbls)
-    (let* ((ins (car insts))
-           (x64-lbl (and (pairp ins) (numberp (car ins)) (fx= (car ins) 0)))
-           (a64-lbl (and (pairp ins) (eq (car ins) 'lbl))))
-      (cond
-        ((not (or x64-lbl a64-lbl))
-         (xcb-admit-inst-lbls (cdr insts) (fx+ idx 1) entry-idx fn arch fn-seen owners mlbls))
-        ((if (equal arch "a64") x64-lbl a64-lbl)
-         (values nil (cat fn "@" (str idx) ": mismatched MIR label opcode for " arch) owners mlbls))
-        ((not (and (fx= (xav-list-len ins) 2) (xav-lbl-operand-ok-p (nth 1 ins))))
-         (values nil (cat fn "@" (str idx) ": malformed MIR label definition") owners mlbls))
-        (t
-         (let* ((l (nth 1 ins))
-                (k (xav-lbl-key l)))
-           (if (fx= idx entry-idx)
-             (xcb-admit-inst-lbls (cdr insts) (fx+ idx 1) entry-idx fn arch (put fn-seen k t) owners mlbls)
-             (let ((se (xcb-admit-sec-lbl-err fn idx l arch)))
-               (cond
-                 ((not (null se)) (values nil se owners mlbls))
-                 ((has fn-seen k) (values nil (cat fn "@" (str idx) ": duplicate label definition " (str l)) owners mlbls))
-                 ((has owners k)
-                  (values nil (cat fn "@" (str idx) ": duplicate MIR label definition " (str l)
-                                   " (already defined by " (get owners k) ")") owners mlbls))
-                 (t (xcb-admit-inst-lbls (cdr insts) (fx+ idx 1) entry-idx fn arch (put fn-seen k t)
-                                         (put owners k fn) (if (stringp l) (put mlbls l t) mlbls))))))))))))
+  (cond
+    ((null insts) (values t nil owners mlbls))
+    ((not (pairp insts)) (values nil "malformed MIR function entry" owners mlbls))
+    (t
+     (let* ((ins (car insts))
+            (x64-lbl (and (pairp ins) (numberp (car ins)) (fx= (car ins) 0)))
+            (a64-lbl (and (pairp ins) (eq (car ins) 'lbl))))
+       (cond
+         ((not (or x64-lbl a64-lbl))
+          (xcb-admit-inst-lbls (cdr insts) (fx+ idx 1) entry-idx fn arch fn-seen owners mlbls))
+         ((if (equal arch "a64") x64-lbl a64-lbl)
+          (values nil (cat fn "@" (str idx) ": mismatched MIR label opcode for " arch) owners mlbls))
+         ((not (and (fx= (xav-list-len ins) 2) (xav-lbl-operand-ok-p (nth 1 ins))))
+          (values nil (cat fn "@" (str idx) ": malformed MIR label definition") owners mlbls))
+         (t
+          (let* ((l (nth 1 ins))
+                 (k (xav-lbl-key l)))
+            (if (fx= idx entry-idx)
+              (xcb-admit-inst-lbls (cdr insts) (fx+ idx 1) entry-idx fn arch (put fn-seen k t) owners mlbls)
+              (let ((se (xcb-admit-sec-lbl-err fn idx l arch)))
+                (cond
+                  ((not (null se)) (values nil se owners mlbls))
+                  ((has fn-seen k) (values nil (cat fn "@" (str idx) ": duplicate label definition " (str l)) owners mlbls))
+                  ((has owners k)
+                   (values nil (cat fn "@" (str idx) ": duplicate MIR label definition " (str l)
+                                    " (already defined by " (get owners k) ")") owners mlbls))
+                  (t (xcb-admit-inst-lbls (cdr insts) (fx+ idx 1) entry-idx fn arch (put fn-seen k t)
+                                          (put owners k fn) (if (stringp l) (put mlbls l t) mlbls)))))))))))))
 
 ;; Validate optional jump-table metadata labels in a MIR function entry (must be unique xjtbl_* names, never rt_*).
 (def- xcb-admit-jtbls (jtbls (fn str) (owners xai-str-str-map) (mlbls xai-str-set))
@@ -2634,7 +2657,7 @@
     (values t nil mlbls)
     (let ((e (car mir)))
       (if (not (and (pairp e) (fx>= (xav-list-len e) 5) (stringp (nth 0 e)) (fx> (len (nth 0 e)) 0)
-                    (pairp (nth 4 e)) (fx> (xav-list-len (nth 4 e)) 0)))
+                    (pairp (nth 4 e))))
         (values nil "malformed MIR function entry" mlbls)
         (let* ((fn (nth 0 e))
                (insts (nth 4 e))
@@ -2678,53 +2701,67 @@
 (def xcb-admit-mir-labels (mir (arch str))
   (xcb-admit-mir-labels-opts mir arch nil))
 
+;; Level B entry point using pre-indexed module tables from `xcb-prep-dump` (O(1) per spec name/label binding).
+(def xcb-check-mir-pre ((okf bool) (fns xai-cfg-map) (lnames list) (mlbls xai-str-set) (mfns xai-cfg-map) (mnames xai-cfg-map)
+                        (labels list) (exact-ok bool) (rec-fns xct-amap) aidx midx (n-ln i64) (n-lbl i64)
+                        want0 (idxs list) (ovr xct-amap) (declass list) (rt-tbls list) (arch str) (rt-mode bool))
+  (let ((exact-p (pairp want0))
+        (want (if (pairp want0) (cdr want0) want0)))
+    (bind (by-air rerr) (if (and okf (not (null lnames))) (xct-resolve-name-idx fns lnames aidx want exact-p) (values nil nil))
+    (bind (lbl berr) (xcb-pick-mir-lbl (if okf fns (map)) mfns mnames labels midx by-air want exact-p exact-ok)
+    (bind (f ferr) (if (and okf (not (null lnames)) (not (null lbl))) (xcb-mir-air-fn fns mnames by-air (get mfns lbl) lbl) (values nil nil))
+    (let* ((kinds (if (null f) (xcb-raw-kinds idxs) (reverse (xav-list-fold (lambda ((acc list) p) -> list (cons (xct-param-kind p) acc)) nil (nth 2 f)))))
+           (arity (xav-list-len kinds))
+           (oob (xav-list-any-p (lambda (i) -> bool (or (fx< i 0) (fx>= i arity))) idxs))
+           (serr (xct-span-bind-err want kinds idxs ovr))
+           (kerr (if (or (null f) oob (not (null serr))) nil (xct-spec-compat-err want f ovr))))
+      (cond
+        ((not (null berr)) (values nil berr nil))
+        ((not (null ferr)) (values nil ferr nil))
+        ((null lbl) (values nil (if (null rerr) (cat "MIR function not found: " want) rerr) nil))
+        ((and (not (null by-air)) (fx= (xcb-mir-bind-prio mfns mnames lbl by-air exact-ok) 1)
+              (not (fx= n-lbl n-ln)))
+         (values nil (cat "AIR-L/MIR function count mismatch (" (str n-ln) " vs " (str n-lbl)
+                          "): cannot map " want " to its MIR label") nil))
+        ((and okf (not (null lnames)) (null f))
+         (values nil (cat want ": cannot bind MIR label " lbl " to a validated AIR-L signature") nil))
+        ((and (not (null f)) (xcb-mixed-overflow-p (nth 2 f) (xcb-nreg arch) 0 0))
+         (values nil (cat want ": mixed FP/GPR signature overflows register arguments (not modeled at Level B)") nil))
+        ((and (null f) (xav-list-any-p (lambda (i) -> bool (fx>= i (xcb-nreg arch))) idxs))
+         (values nil (cat want ": secret parameter index >= " (str (xcb-nreg arch))
+                          " without integer-only AIR-L parameters (stack-passed arguments are not modeled at Level B)") nil))
+        (oob
+         (values nil (cat want ": secret parameter index out of range (arity " (str arity) ")") nil))
+        ((not (null serr)) (values nil serr nil))
+        ((not (null kerr)) (values nil kerr nil))
+        (t
+         (let ((c0 (xct-hp-init (xcb-arch-ctx (put (put (put (put (put (put (put (put (xct-new-ctx declass) "rt-mode" rt-mode) "afns" (if okf fns (map)))
+                                                                                "mfns" mfns) "mnames" mnames) "mlbls" mlbls) "rt" rt-tbls) "gs" (map))
+                                                   "rec-fns" rec-fns) arch)))
+               (ps (if (null f) nil (nth 2 f))))
+           (bind (c1a avs) (xct-entry-args-loop c0 kinds 0 idxs ovr nil)
+             (let* ((gpr-ovf (and (not (null f)) (xcb-gpr-params-p ps)))
+                    (c1 (if gpr-ovf (xcb-seed-extra-args c1a avs 0 (xcb-nreg arch)) c1a))
+                    (est0 (if (equal arch "a64") (xca-entry-state avs ps) (xcb-entry-state avs ps)))
+                    (est (if gpr-ovf (xcb-seed-tc-args est0 avs 0 (xcb-nreg arch)) est0))
+                    (viols (reverse (get (xcb-rounds c1 lbl est 0) "viol"))))
+               (values (null viols) (if (null viols) "OK" (car viols)) viols))))))))))))
+
 ;; Level B entry point over a dump's MIR list with explicit `rt-mode`: (values ok-p message violations).
 ;; lmod (may be nil) supplies AIR-L function names and parameter facts; want0 is `str` or `(exact . str)`.
 (def xcb-check-mir-opts (lmod (mir list) want0 (idxs list) (ovr xct-amap) (declass list) (rt-tbls list) (arch str) (rt-mode bool))
-  (let ((exact-p (pairp want0))
-        (want (if (pairp want0) (cdr want0) want0)))
-    (bind (okl lerr mlbls) (xcb-admit-mir-labels-opts mir arch rt-mode)
-      (if (null okl)
-        (values nil lerr nil)
-        (bind (okf fns lnames errf) (xct-index-funcs (if (pairp lmod) (cdr lmod) nil) (map) nil)
-          (let* ((pos-ln (if (and okf (xcb-mir-pos-order-ok-p mir lnames fns)) lnames nil))
-                 (exact-ok (if (not (null pos-ln)) (xcb-mir-all-untagged-in-fns-p mir fns) (not (xcb-mir-has-untagged-gen-p mir)))))
+  (bind (okl lerr mlbls) (xcb-admit-mir-labels-opts mir arch rt-mode)
+    (if (null okl)
+      (values nil lerr nil)
+      (bind (okf fns lnames _errf) (xct-index-funcs (if (pairp lmod) (cdr lmod) nil) (map) nil)
+        (let* ((pos-ln (if (and okf (xcb-mir-pos-order-ok-p mir lnames fns)) lnames nil))
+               (exact-ok (if (not (null pos-ln)) (xcb-mir-all-untagged-in-fns-p mir fns) (not (xcb-mir-has-untagged-gen-p mir)))))
           (bind (mfns mnames labels) (xcb-index-mir mir (if okf fns (map)) pos-ln exact-ok (map) (map) nil)
-            (bind (by-air rerr) (if (and okf (not (null lnames))) (xct-resolve-name-ex lnames want exact-p) (values nil nil))
-            (bind (lbl berr) (xcb-pick-mir-lbl (if okf fns (map)) mfns mnames labels by-air want exact-p exact-ok)
-            (bind (f ferr) (if (and okf (not (null lnames)) (not (null lbl))) (xcb-mir-air-fn fns mnames by-air (get mfns lbl) lbl) (values nil nil))
-            (let* ((kinds (if (null f) (xcb-raw-kinds idxs) (reverse (xav-list-fold (lambda ((acc list) p) -> list (cons (xct-param-kind p) acc)) nil (nth 2 f)))))
-                   (serr (xct-span-bind-err want kinds idxs ovr)))
-              (cond
-                ((not (null berr)) (values nil berr nil))
-                ((not (null ferr)) (values nil ferr nil))
-                ((null lbl) (values nil (if (null rerr) (cat "MIR function not found: " want) rerr) nil))
-                ((and (not (null by-air)) (fx= (xcb-mir-bind-prio mfns mnames lbl by-air exact-ok) 1)
-                      (not (fx= (xav-list-len labels) (xav-list-len lnames))))
-                 (values nil (cat "AIR-L/MIR function count mismatch (" (str (xav-list-len lnames)) " vs " (str (xav-list-len labels))
-                                  "): cannot map " want " to its MIR label") nil))
-                ((and okf (not (null lnames)) (null f))
-                 (values nil (cat want ": cannot bind MIR label " lbl " to a validated AIR-L signature") nil))
-                ((and (not (null f)) (xcb-mixed-overflow-p (nth 2 f) (xcb-nreg arch) 0 0))
-                 (values nil (cat want ": mixed FP/GPR signature overflows register arguments (not modeled at Level B)") nil))
-                ((and (null f) (xav-list-any-p (lambda (i) -> bool (fx>= i (xcb-nreg arch))) idxs))
-                 (values nil (cat want ": secret parameter index >= " (str (xcb-nreg arch))
-                                  " without integer-only AIR-L parameters (stack-passed arguments are not modeled at Level B)") nil))
-                ((xav-list-any-p (lambda (i) -> bool (fx>= i (xav-list-len kinds))) idxs)
-                 (values nil (cat want ": secret parameter index out of range") nil))
-                ((not (null serr)) (values nil serr nil))
-                (t
-                 (let ((c0 (xct-hp-init (xcb-arch-ctx (put (put (put (put (put (put (put (put (xct-new-ctx declass) "rt-mode" rt-mode) "afns" (if okf fns (map)))
-                                                                                        "mfns" mfns) "mnames" mnames) "mlbls" mlbls) "rt" rt-tbls) "gs" (map))
-                                                           "rec-fns" (xcb-precompute-rec-fns mfns (equal arch "a64"))) arch)))
-                       (ps (if (null f) nil (nth 2 f))))
-                   (bind (c1a avs) (xct-entry-args-loop c0 kinds 0 idxs ovr nil)
-                     (let* ((gpr-ovf (and (not (null f)) (xcb-gpr-params-p ps)))
-                            (c1 (if gpr-ovf (xcb-seed-extra-args c1a avs 0 (xcb-nreg arch)) c1a))
-                            (est0 (if (equal arch "a64") (xca-entry-state avs ps) (xcb-entry-state avs ps)))
-                            (est (if gpr-ovf (xcb-seed-tc-args est0 avs 0 (xcb-nreg arch)) est0))
-                            (viols (reverse (get (xcb-rounds c1 lbl est 0) "viol"))))
-                       (values (null viols) (if (null viols) "OK" (car viols)) viols)))))))))))))))))
+            (xcb-check-mir-pre okf fns lnames mlbls mfns mnames labels exact-ok
+              (xcb-precompute-rec-fns mfns (equal arch "a64"))
+              (if okf (xct-build-air-idx lnames) nil) (xcb-build-mir-idx mfns mnames labels exact-ok)
+              (if okf (xav-list-len lnames) 0) (xav-list-len labels)
+              want0 idxs ovr declass rt-tbls arch rt-mode)))))))
 
 ;; Level B entry point over a dump's MIR list: (values ok-p message violations).
 (def xcb-check-mir (lmod (mir list) want0 (idxs list) (ovr xct-amap) (declass list) (rt-tbls list) (arch str))
@@ -2807,62 +2844,51 @@
            (values nil nil nil ee (nth 0 ri)))))
       (t (values nil nil nil "unknown dump head (expected xa-air-mir-dump, xa-air-a64-mir-dump or air-module)" "x64")))))
 
-;; Check one spec against one parsed dump at the requested levels: (values ok-p report-lines). Runs structural AIR
-;; type/dominance verification first whenever an AIR-L module is present (unless already verified by xcb-run-dump).
+;; Check one spec against one parsed dump at the requested levels: (values ok-p report-lines).
 (def xcb-check-form (form spec (tag str) (level str) (declass list) (rt-tbls list))
-  (xcb-check-form-pre form spec tag level declass rt-tbls nil nil nil))
+  (xcb-check-pre (xcb-prep-dump form level nil) spec tag level declass rt-tbls nil))
 
-;; Core implementation of xcb-check-form; air-verified-p/air-err reuse one xav-air-verify-mod-ex run across specs of one dump.
-(def xcb-check-form-pre (form spec0 (tag str) (level str) (declass list) (rt-tbls list) (air-verified-p bool) air-err (rt-mode bool))
+;; Check one spec against a pre-indexed dump vector `pre` from `xcb-prep-dump`.
+(def xcb-check-pre ((pre vec) spec0 (tag str) (level str) (declass list) (rt-tbls list) (rt-mode bool))
   (let ((exact-p (pairp spec0))
         (spec (if (pairp spec0) (cdr spec0) spec0)))
     (bind (oks fname idxs ovr serr) (xct-parse-spec spec)
-      (let ((want (if exact-p (cons 'exact fname) fname)))
-        (bind (okd lmod mir derr arch) (xcb-split-dump form)
-          (bind (okv verr _nfv)
-            (cond
-              (air-verified-p (values (null air-err) (if (null air-err) "OK" air-err) 0))
-              ((and okd (not (null lmod))) (xav-air-verify-mod-ex lmod nil rt-mode))
-              (t (values t "OK" 0)))
-            (cond
-              ((null oks) (values nil (list (cat "CT-CHECK FAIL [" tag "] " spec " error: " serr))))
-              ((null okd) (values nil (list (cat "CT-CHECK FAIL [" tag "] " spec " error: " derr))))
-              ((null okv) (values nil (list (cat "CT-CHECK FAIL [" tag "] " spec " error: IR-VERIFY failed: " verr))))
-              ((xcb-level-missing level lmod mir)
-               (values nil (list (cat "CT-CHECK FAIL [" tag "] " spec " " (xcb-level-missing level lmod mir)))))
-              (t
-               (bind (oka msga va namea)
-                 (if (and (not (equal level "b")) (not (null lmod))) (xct-check-air-opts lmod want idxs ovr declass rt-mode) (values t "skipped" nil fname))
-                 (bind (okb msgb vb)
-                   (if (and (not (equal level "a")) (not (null mir))) (xcb-check-mir-opts lmod mir want idxs ovr declass rt-tbls arch rt-mode) (values t "skipped" nil))
+      (let ((want (if exact-p (cons 'exact fname) fname))
+            (okd (at pre 0)) (lmod (at pre 1)) (mir (at pre 2)) (derr (at pre 3)) (arch (at pre 4))
+            (okv (at pre 5)) (verr (at pre 6)))
+        (cond
+          ((null oks) (values nil (list (cat "CT-CHECK FAIL [" tag "] " spec " error: " serr))))
+          ((null okd) (values nil (list (cat "CT-CHECK FAIL [" tag "] " spec " error: " derr))))
+          ((null okv) (values nil (list (cat "CT-CHECK FAIL [" tag "] " spec " error: IR-VERIFY failed: " verr))))
+          ((xcb-level-missing level lmod mir)
+           (values nil (list (cat "CT-CHECK FAIL [" tag "] " spec " " (xcb-level-missing level lmod mir)))))
+          (t
+           (bind (oka msga va namea)
+             (cond
+               ((or (equal level "b") (null lmod)) (values t "skipped" nil fname))
+               ((not (at pre 7)) (values nil (at pre 10) nil nil))
+               (t (xct-check-air-pre (at pre 8) (at pre 9) (at pre 20) (at pre 11) want idxs ovr declass rt-mode)))
+             (bind (okb msgb vb)
+               (cond
+                 ((or (equal level "a") (null mir)) (values t "skipped" nil))
+                 ((not (at pre 12)) (values nil (at pre 13) nil))
+                 (t (xcb-check-mir-pre (at pre 7) (at pre 8) (at pre 9) (at pre 14) (at pre 15) (at pre 16)
+                                       (at pre 17) (at pre 18) (at pre 19) (at pre 20) (at pre 21) (at pre 22) (at pre 23)
+                                       want idxs ovr declass rt-tbls arch rt-mode)))
                (let* ((ok (and oka okb))
                       (head
-                        (cat "CT-CHECK "
-                          (if ok "PASS" "FAIL")
-                          " ["
-                          tag
-                          "] "
-                          spec
-                          " levelA="
-                          (cond ((not (equal msga "skipped")) (if oka "pass" "fail")) (t "skipped"))
-                          " levelB="
-                          (cond ((not (equal msgb "skipped")) (if okb "pass" "fail")) (t "skipped"))
-                          " isa="
-                          (cond
-                            ((null mir) "none")
-                            ((equal arch "a64") "aarch64")
-                            (t "x86-64"))
-                          " opt="
-                          (xcb-opt-of tag)
-                          " fn="
-                          (if (stringp namea) namea fname)
-                          " secret="
-                          (xcb-secret-desc idxs ovr))))
+                        (cat "CT-CHECK " (if ok "PASS" "FAIL") " [" tag "] " spec
+                             " levelA=" (cond ((not (equal msga "skipped")) (if oka "pass" "fail")) (t "skipped"))
+                             " levelB=" (cond ((not (equal msgb "skipped")) (if okb "pass" "fail")) (t "skipped"))
+                             " isa=" (cond ((null mir) "none") ((equal arch "a64") "aarch64") (t "x86-64"))
+                             " opt=" (xcb-opt-of tag)
+                             " fn=" (if (stringp namea) namea fname)
+                             " secret=" (xcb-secret-desc idxs ovr))))
                  (values ok (cons head (xav-append-fast
                                         (xav-append-fast
                                           (if (and (null oka) (null va)) (list (cat "  error: " msga)) (xcb-viol-lines va))
                                           (if (and (null okb) (null vb)) (list (cat "  error: " msgb)) (xcb-viol-lines vb)))
-                                        (if ok nil (xcb-kind-note idxs ovr))))))))))))))))
+                                        (if ok nil (xcb-kind-note idxs ovr))))))))))))))
 
 ;; Optimization level named by a report tag: "O1" / "a64-O2" -> "-O1" / "-O2", anything else verbatim.
 (def xcb-opt-of ((tag str)) -> str
@@ -2937,14 +2963,12 @@
   (bind (ok form err) (xcb-read-dump path)
     (if (null ok)
       (progn (print (cat "CT-CHECK FAIL [" tag "] " err)) (cons 0 1))
-      (bind (okd lmod _mir _derr _arch) (xcb-split-dump form)
-        (bind (okv verr _nfv) (if (and okd (not (null lmod))) (xav-air-verify-mod-ex lmod nil rt-mode) (values t "OK" 0))
-          (let ((aerr (if okv nil verr)))
-            (xav-list-fold (lambda (acc spec)
-                             (bind (okc lines) (xcb-check-form-pre form spec tag level declass rt-tbls t aerr rt-mode)
-                               (progn (xav-list-fold (lambda (a l) (progn (print l) a)) nil lines)
-                                      (if okc (cons (fx+ (car acc) 1) (cdr acc)) (cons (car acc) (fx+ (cdr acc) 1))))))
-                           (cons 0 0) specs)))))))
+      (let ((pre (xcb-prep-dump form level rt-mode)))
+        (xav-list-fold (lambda (acc spec)
+                         (bind (okc lines) (xcb-check-pre pre spec tag level declass rt-tbls rt-mode)
+                           (progn (xav-list-fold (lambda (a l) (progn (print l) a)) nil lines)
+                                  (if okc (cons (fx+ (car acc) 1) (cdr acc)) (cons (car acc) (fx+ (cdr acc) 1))))))
+                       (cons 0 0) specs)))))
 
 ;; Run every spec against one unprivileged dump file; returns (pair passed failed) report counts.
 (def xcb-run-dump ((path str) (specs list) (tag str) (level str) (declass list) (rt-tbls list)) (!io !fs-ro !try)

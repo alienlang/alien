@@ -500,56 +500,46 @@
            (cur (get-or preds-m sb nil)))
       (xav-air-add-preds (cdr sids) from-b (put preds-m sb (cons from-b cur))))))
 
-;; `small` minus the keys absent from the other dominator set `big`, reusing unchanged trie nodes: an unordered
-;; zero-allocation traversal (map-fold), since a set intersection does not depend on the visiting order.
-(def- xav-air-inter-set ((small xai-int-set) (big xai-int-set)) -> xai-int-set
-  (map-fold (lambda ((acc xai-int-set) (k i64) _v) -> xai-int-set (if (has big k) acc (del acc k))) small small))
+;; Populate `rnum[b] = idx` in place on `!i64-vec` for each reachable block in `rpo` (unreachable blocks stay `-1`).
+(def- xav-air-rpo-num-fill ((rpo xai-int-list) (idx i64) (rnum !i64-vec)) -> i64-vec
+  (if (null rpo)
+    rnum
+    (xav-air-rpo-num-fill (cdr rpo) (fx+ idx 1) (i64-vec-set rnum (car rpo) idx))))
 
-;; Intersect the smaller dominator set with the larger one without rebuilding it.
-(def xav-air-map-inter ((a xai-int-set) (b xai-int-set)) -> xai-int-set
+;; Cooper-Harvey-Kennedy immediate-dominator intersection of two processed reachable blocks `b1` and `b2`.
+;; Borrows `idom` read-only (`&i64-vec`); terminates because `rnum[idom[x]] < rnum[x]` for every non-entry block `x`.
+(def- xav-air-chk-inter ((b1 i64) (b2 i64) (idom &i64-vec) (rnum i64-vec)) -> i64
   (cond
-    ((eq a b) a)
-    ((fx<= (map-len a) (map-len b)) (xav-air-inter-set a b))
-    (t (xav-air-inter-set b a))))
+    ((fx= b1 b2) b1)
+    ((fx> (i64-vec-ref rnum b1) (i64-vec-ref rnum b2))
+     (xav-air-chk-inter (i64-vec-ref idom b1) b2 idom rnum))
+    (t (xav-air-chk-inter b1 (i64-vec-ref idom b2) idom rnum))))
 
-;; Initialize dominator sets for iterative dataflow: `{0}` for the entry block and the full reachable block set for all other blocks.
-(def xav-air-init-dom-loop ((rblks xai-int-list) (all-reach xai-int-set) (dom-m xai-dom-map)) -> xai-dom-map
-  (if (null rblks)
-    dom-m
-    (let ((b (car rblks)))
-      (xav-air-init-dom-loop (cdr rblks) all-reach
-        (put dom-m b (if (fx= b 0) (put (map) 0 t) all-reach))))))
-
-;; Intersect the current dominator sets of all reachable predecessors of a block during dominator analysis.
-(def xav-air-inter-preds ((preds xai-int-list) (reach xai-int-set) (dom-m xai-dom-map) acc)
+;; Compute the new immediate dominator of a reachable non-entry block across its already-processed predecessors.
+(def- xav-air-chk-preds ((preds xai-int-list) (idom &i64-vec) (rnum i64-vec) (acc i64)) -> i64
   (if (null preds)
     acc
     (let ((p (car preds)))
-      (if (not (has reach p))
-        (xav-air-inter-preds (cdr preds) reach dom-m acc)
-        (let ((dp (get dom-m p)))
-          (xav-air-inter-preds (cdr preds) reach dom-m
-            (if (null acc) dp (xav-air-map-inter acc dp))))))))
+      (if (fx< (i64-vec-ref idom p) 0)
+        (xav-air-chk-preds (cdr preds) idom rnum acc)
+        (xav-air-chk-preds (cdr preds) idom rnum
+          (if (fx< acc 0) p (xav-air-chk-inter p acc idom rnum)))))))
 
-;; Run one iterative dominator update pass over reachable blocks in RPO order and report whether any block's dominator set shrank.
-(def xav-air-dom-pass ((rblks xai-int-list) (reach xai-int-set) (preds-m xai-int-list-map) (dom-m xai-dom-map) (changed bool))
+;; Run one Cooper-Harvey-Kennedy pass in place on `!i64-vec` `idom` (slot `nb` stores the changed flag `0`/`1`).
+(def- xav-air-chk-pass ((rblks xai-int-list) (preds-m xai-int-list-map) (idom !i64-vec) (rnum i64-vec) (nb i64)) -> !i64-vec
   (if (null rblks)
-    (values dom-m changed)
-    (let ((b (car rblks)))
-      (if (fx= b 0)
-        (xav-air-dom-pass (cdr rblks) reach preds-m dom-m changed)
-        (let* ((inter (xav-air-inter-preds (get-or preds-m b nil) reach dom-m nil))
-               (nd (put (if (null inter) (map) inter) b t))
-               (od (get dom-m b)))
-          (if (xav-set-eq-p od nd)
-            (xav-air-dom-pass (cdr rblks) reach preds-m dom-m changed)
-            (xav-air-dom-pass (cdr rblks) reach preds-m (put dom-m b nd) t)))))))
+    idom
+    (let* ((b (car rblks))
+           (nid (xav-air-chk-preds (get-or preds-m b nil) idom rnum -1))
+           (old (i64-vec-ref idom b)))
+      (if (or (fx< nid 0) (fx= nid old))
+        (xav-air-chk-pass (cdr rblks) preds-m idom rnum nb)
+        (xav-air-chk-pass (cdr rblks) preds-m (i64-vec-set (i64-vec-set idom b nid) nb 1) rnum nb)))))
 
 ;; Iterative DFS to compute Reverse Postorder (RPO) over reachable blocks from entry 0.
-;; Stack frame: (cons bid succs-rem). Returns (values rpo-list reach-map).
-(def xav-air-rpo-loop ((stk (list xai-rpo-frame)) (succs-m xai-int-list-map) (vis xai-int-set) (po xai-int-list))
+(def xav-air-rpo-loop ((stk (list xai-rpo-frame)) (succs-m xai-int-list-map) (vis xai-int-set) (po xai-int-list)) -> xai-int-list
   (if (null stk)
-    (values po vis)
+    po
     (let* ((top (car stk))
            (b (car top))
            (srem (cdr top)))
@@ -562,14 +552,42 @@
             (xav-air-rpo-loop (cons (cons s (get-or succs-m s nil)) stk1)
               succs-m (put vis s t) po)))))))
 
-;; Iterate `xav-air-dom-pass` until the AIR CFG dominator sets converge or fail closed if the iteration bound is exhausted.
-(def xav-air-dom-fixpt ((rpo xai-int-list) (reach xai-int-set) (preds-m xai-int-list-map) (dom-m xai-dom-map) (iters i64) (fn-name str))
+;; Build dominator-tree child lists `ch[idom[b]]` in place on `(!vec any)` for every non-entry reachable block `b`.
+(def- xav-air-dom-children ((rblks xai-int-list) (idom &i64-vec) (ch (!vec any))) -> vec
+  (if (null rblks)
+    ch
+    (let* ((b (car rblks)) (p (i64-vec-ref idom b)))
+      (xav-air-dom-children (cdr rblks) idom (if (fx>= p 0) (put ch p (cons b (at ch p))) ch)))))
+
+;; Iterative Euler-tour DFS over the dominator tree rooted at 0, filling `!i64-vec` `(tin, tout)` in place for O(1) dominance queries.
+(def- xav-air-dom-euler ((ch vec) (stk list) (tin !i64-vec) (tout !i64-vec) (timer i64)) -> (values i64-vec i64-vec)
+  (if (null stk)
+    (values tin tout)
+    (let* ((top (car stk)) (u (car top)) (rem (cdr top)))
+      (if (null rem)
+        (xav-air-dom-euler ch (cdr stk) tin (i64-vec-set tout u timer) (fx+ timer 1))
+        (let ((c (car rem)))
+          (xav-air-dom-euler ch (cons (cons c (at ch c)) (cons (cons u (cdr rem)) (cdr stk)))
+            (i64-vec-set tin c timer) tout (fx+ timer 1)))))))
+
+;; Iterate Cooper-Harvey-Kennedy immediate-dominator passes to convergence and build Euler-tour `(tin, tout)` vectors.
+(def xav-air-dom-fixpt ((rpo xai-int-list) (nb i64) (preds-m xai-int-list-map) (iters i64) (fn-name str))
+  (let* ((rnum (xav-air-rpo-num-fill rpo 0 (i64-vec-make nb -1)))
+         ((idom0 !i64-vec) (i64-vec-set (i64-vec-make (fx+ nb 1) -1) 0 0))
+         (rest (if (pairp rpo) (cdr rpo) nil)))
+    (xav-air-chk-fixpt-loop rest nb preds-m idom0 rnum iters fn-name)))
+
+;; Tail loop driving in-place Cooper-Harvey-Kennedy passes until `idom` stabilizes, then emitting `(values ok tin tout err)`.
+(def- xav-air-chk-fixpt-loop ((rest xai-int-list) (nb i64) (preds-m xai-int-list-map) (idom !i64-vec) (rnum i64-vec) (iters i64) (fn-name str))
   (if (fx<= iters 0)
-    (values nil dom-m (cat fn-name ": AIR dominator fixed-point did not converge"))
-    (bind (dm2 ch) (xav-air-dom-pass rpo reach preds-m dom-m nil)
-      (if (null ch)
-        (values t dm2 nil)
-        (xav-air-dom-fixpt rpo reach preds-m dm2 (fx- iters 1) fn-name)))))
+    (values nil nil nil (cat fn-name ": AIR dominator fixed-point did not converge"))
+    (let (((idom2 !i64-vec) (xav-air-chk-pass rest preds-m (i64-vec-set idom nb 0) rnum nb)))
+      (if (fx= (i64-vec-ref idom2 nb) 0)
+        (let ((ch (xav-air-dom-children rest idom2 (vec-make nb nil))))
+          (bind (tin tout) (xav-air-dom-euler ch (list (cons 0 (at ch 0)))
+                             (i64-vec-set (i64-vec-make nb -1) 0 0) (i64-vec-make nb -1) 1)
+            (values t tin tout nil)))
+        (xav-air-chk-fixpt-loop rest nb preds-m idom2 rnum (fx- iters 1) fn-name)))))
 
 ;; Collect SSA defs across the function & reject duplicate defs.
 ;; Entry block params may mirror function params (exact same names).
@@ -612,8 +630,9 @@
               (values nil db2 dp2 vt2 e2)
               (xav-air-collect-all-defs (cdr blks) fn-params-m db2 dp2 vt2 fn-name))))))))
 
-;; Check strict dominance of every SSA variable use in reachable blocks
-(def xav-air-check-uses-list ((vars xai-str-list) (bid i64) (pos i64) (dom-b xai-int-set) (def-blk xai-str-int-map) (def-pos xai-str-int-map) (fn-name str) (bname str))
+;; Check strict dominance of every SSA variable use in reachable blocks via O(1) Euler-tour `(tin, tout)` intervals.
+(def xav-air-check-uses-list ((vars xai-str-list) (bid i64) (pos i64) (tb i64) (ob i64) (tin i64-vec) (tout i64-vec)
+                              (def-blk xai-str-int-map) (def-pos xai-str-int-map) (fn-name str) (bname str))
   (if (null vars)
     nil
     (let ((v (car vars)))
@@ -623,44 +642,48 @@
               (dp (get def-pos v)))
           (cond
             ((and (fx= db bid) (fx< dp pos))
-             (xav-air-check-uses-list (cdr vars) bid pos dom-b def-blk def-pos fn-name bname))
-            ((and (not (fx= db bid)) (has dom-b db))
-             (xav-air-check-uses-list (cdr vars) bid pos dom-b def-blk def-pos fn-name bname))
+             (xav-air-check-uses-list (cdr vars) bid pos tb ob tin tout def-blk def-pos fn-name bname))
+            ((and (not (fx= db bid))
+                  (let ((td (i64-vec-ref tin db)))
+                    (and (fx>= td 0) (fx<= td tb) (fx<= ob (i64-vec-ref tout db)))))
+             (xav-air-check-uses-list (cdr vars) bid pos tb ob tin tout def-blk def-pos fn-name bname))
             (t
              (cat fn-name "/" bname ": non-dominating SSA use of '" v "' (defined in blk#" (str db) ")"))))))))
 
 ;; Verify that every SSA variable used by each instruction in a block is strictly dominated by its definition.
-(def xav-air-check-blk-dom-insts ((insts list) (bid i64) (idx i64) (dom-b xai-int-set) (def-blk xai-str-int-map) (def-pos xai-str-int-map) (fn-name str) (bname str))
+(def xav-air-check-blk-dom-insts ((insts list) (bid i64) (idx i64) (tb i64) (ob i64) (tin i64-vec) (tout i64-vec)
+                                  (def-blk xai-str-int-map) (def-pos xai-str-int-map) (fn-name str) (bname str))
   (if (null insts)
     nil
     (let* ((ins (car insts))
            ;; Positional l.fence arguments name an ordering, never an SSA value.
            (uvs (if (equal (nth 1 ins) "l.fence") nil (xav-air-opnds-vars-loop (nth 2 ins) nil)))
-           (e1 (xav-air-check-uses-list uvs bid idx dom-b def-blk def-pos fn-name bname)))
+           (e1 (xav-air-check-uses-list uvs bid idx tb ob tin tout def-blk def-pos fn-name bname)))
       (if (not (null e1))
         e1
-        (xav-air-check-blk-dom-insts (cdr insts) bid (fx+ idx 1) dom-b def-blk def-pos fn-name bname)))))
+        (xav-air-check-blk-dom-insts (cdr insts) bid (fx+ idx 1) tb ob tin tout def-blk def-pos fn-name bname)))))
 
 ;; Verify strict SSA dominance for all instruction and terminator uses across every reachable block in an AIR function.
-(def xav-air-check-all-dom ((blks list) (reach xai-int-set) (dom-m xai-dom-map) (def-blk xai-str-int-map) (def-pos xai-str-int-map) (fn-name str))
+(def xav-air-check-all-dom ((blks list) (tin i64-vec) (tout i64-vec) (def-blk xai-str-int-map) (def-pos xai-str-int-map) (fn-name str))
   (if (null blks)
     nil
     (let* ((blk (car blks))
            (bid (nth 0 blk))
-           (bname (nth 1 blk))
-           (insts (nth 3 blk))
-           (term (nth 4 blk)))
-      (if (not (has reach bid))
-        (xav-air-check-all-dom (cdr blks) reach dom-m def-blk def-pos fn-name)
-        (let* ((dom-b (get dom-m bid))
-               (e1 (xav-air-check-blk-dom-insts insts bid 0 dom-b def-blk def-pos fn-name bname)))
+           (tb (i64-vec-ref tin bid)))
+      (if (fx< tb 0)
+        (xav-air-check-all-dom (cdr blks) tin tout def-blk def-pos fn-name)
+        (let* ((ob (i64-vec-ref tout bid))
+               (bname (nth 1 blk))
+               (insts (nth 3 blk))
+               (term (nth 4 blk))
+               (e1 (xav-air-check-blk-dom-insts insts bid 0 tb ob tin tout def-blk def-pos fn-name bname)))
           (if (not (null e1))
             e1
             (bind (_ok _tgts tvs _et) (xav-air-term-info term)
-              (let ((e2 (xav-air-check-uses-list tvs bid 1000000 dom-b def-blk def-pos fn-name bname)))
+              (let ((e2 (xav-air-check-uses-list tvs bid 1000000 tb ob tin tout def-blk def-pos fn-name bname)))
                 (if (not (null e2))
                   e2
-                  (xav-air-check-all-dom (cdr blks) reach dom-m def-blk def-pos fn-name))))))))))
+                  (xav-air-check-all-dom (cdr blks) tin tout def-blk def-pos fn-name))))))))))
 
 ;; These operations safepoint independently of their operands, attributes and callees.
 (def- xav-air-op-always-sp-p ((op str)) -> bool
@@ -2265,16 +2288,15 @@
                             (xav-air-collect-all-defs blks fp-m init-db init-dp init-vt fn-name)
                             (if (null ok-d)
                               (values nil err-d)
-                              (bind (rpo reach)
-                                (xav-air-rpo-loop (list (cons 0 (get-or succs-m 0 nil)))
-                                  succs-m (put (map) 0 t) nil)
-                                (let* ((dom0 (xav-air-init-dom-loop rpo reach (map)))
-                                       (max-it (fx+ (fx* 4 (xav-list-len rpo)) 64)))
-                                  (bind (ok-dom dom-m dom-conv-err)
-                                    (xav-air-dom-fixpt rpo reach preds-m dom0 max-it fn-name)
+                              (let* ((rpo (xav-air-rpo-loop (list (cons 0 (get-or succs-m 0 nil)))
+                                            succs-m (put (map) 0 t) nil))
+                                     (nb (xav-list-len blks))
+                                     (max-it (fx+ (fx* 4 (xav-list-len rpo)) 64)))
+                                  (bind (ok-dom tin tout dom-conv-err)
+                                    (xav-air-dom-fixpt rpo nb preds-m max-it fn-name)
                                     (if (null ok-dom)
                                       (values nil dom-conv-err)
-                                      (let* ((dom-err (xav-air-check-all-dom blks reach dom-m def-blk def-pos fn-name))
+                                      (let* ((dom-err (xav-air-check-all-dom blks tin tout def-blk def-pos fn-name))
                                              (frets (xav-air-result-tys (nth 4 fform) nil))
                                              (fn-attrs (if (and (pairp body0) (pairp (car body0))
                                                                 (equal (xav-air-id (car (car body0))) "attrs"))
@@ -2306,7 +2328,7 @@
                                                       (p1-err (xav-air-p1-wl-loop (list 0) blk-m b2i fn-eff-map in0 fn-name p1-steps)))
                                                  (if (not (null p1-err))
                                                    (values nil p1-err)
-                                                   (values t "OK"))))))))))))))))))))))))))))
+                                                   (values t "OK")))))))))))))))))))))))))))
 
 ;; Mark every parameter name in `ps` in a lookup set (used to identify entry function parameters).
 (def xav-air-p1-add-param-ptrs-all ((ps xai-str-pair-list) (m xai-str-set)) -> xai-str-set

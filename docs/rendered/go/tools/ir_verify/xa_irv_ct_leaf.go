@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 153 fns, 0 structs | 5 effectful]
+// [Alien pure view (go) | 154 fns, 0 structs | 5 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -172,6 +172,13 @@ func alMapGetOr(m any, k any, d any) any {
 		return v
 	}
 	return d
+}
+func alMapFold[A any, K comparable, V any](fn func(A, K, V) A, init A, m map[K]V) A {
+	acc := init
+	for k, v := range m {
+		acc = fn(acc, k, v)
+	}
+	return acc
 }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
@@ -393,30 +400,38 @@ func xclSetArgs(st any, args any) any {
 	}
 }
 
-// Pointwise join (widening when w) of frame cells over keys ks.
+// Pointwise join (widening when w) of frame cell maps `a` and `b` without `map-keys` sorting.
 // Enforce lattice: public < absent (unwritten -> secret on read) < 2 (secret-written -> must wipe on ret).
-func xclCjoinKeys(ks any, acc any, a any, b any, w bool) any {
-	if (ks == nil) {
-		return acc
+// local
+func xclCjoinMaps(a any, b any, w bool) any {
+	if alEq(a, b) {
+		return a
 	} else {
-		c := alHead(ks)
-		ha := alHas(a, c)
-		hb := alHas(b, c)
-		if (alTruthy(ha) && alTruthy(hb)) {
-			x := alGet(a, c)
-			y := alGet(b, c)
-			return xclCjoinKeys(
-				alTail(ks),
-				alPut(acc, c, func() any { if alTruthy(w) { return xclWiden(x, y) }; return xclJoin(x, y) }()),
-				a,
-				b,
-				w,
-			)
-		} else if ((alTruthy(ha) && (alGet(a, c) == 2)) || (alTruthy(hb) && (alGet(b, c) == 2))) {
-			return xclCjoinKeys(alTail(ks), alPut(acc, c, 2), a, b, w)
-		} else {
-			return xclCjoinKeys(alTail(ks), acc, a, b, w)
-		}
+		s1 := alMapFold(func(acc any, c int64, x int64) any {
+			if alHas(b, c) {
+				y := alGet(b, c)
+				return alPut(acc, c, func() any {
+					if (x == y) {
+						return x
+					} else if alTruthy(w) {
+						return xclWiden(x, y)
+					} else {
+						return xclJoin(x, y)
+					}
+				}())
+			} else if (x == 2) {
+				return alPut(acc, c, 2)
+			} else {
+				return acc
+			}
+		}, map[any]any{}, a)
+		return alMapFold(func(acc any, c int64, y int64) any {
+			if (alHas(a, c) || (!(y == 2))) {
+				return acc
+			} else {
+				return alPut(acc, c, 2)
+			}
+		}, s1, b)
 	}
 }
 
@@ -470,13 +485,7 @@ func xclSjoin(a any, b any, w bool) any {
 	la := alVecRef(ra, 88)
 	lb := alVecRef(rb, 88)
 	r6 := i64VecSet(r5, 88, func() any { if (la == lb) { return la }; return -1 }())
-	cs := xclCjoinKeys(
-		mapKeys(alAt(b, 1)),
-		xclCjoinKeys(mapKeys(alAt(a, 1)), map[any]any{}, alAt(a, 1), alAt(b, 1), w),
-		alAt(a, 1),
-		alAt(b, 1),
-		w,
-	)
+	cs := xclCjoinMaps(alAt(a, 1), alAt(b, 1), w)
 	return []any{r6, cs}
 }
 
@@ -491,22 +500,16 @@ func xclReq(ra any, rb any, i int64) bool {
 	}
 }
 
-// True when every cell of map a has the same value in b (-1 sentinel keeps absent distinct from public 1).
-func xclCeq(ks any, a any, b any) bool {
-	if (ks == nil) {
-		return true
-	} else if (alMapGetOr(a, alHead(ks), -1) == alMapGetOr(b, alHead(ks), -1)) {
-		return xclCeq(alTail(ks), a, b)
-	} else {
-		return nil
-	}
-}
-
-// State equality.
+// State equality without `map-keys` allocation/sorting.
 func xclSeq(a any, b any) bool {
+	ma := alAt(a, 1)
+	mb := alAt(b, 1)
 	return (alTruthy(xclReq(alAt(a, 0), alAt(b, 0), 0)) &&
-		alTruthy(xclCeq(mapKeys(alAt(a, 1)), alAt(a, 1), alAt(b, 1))) &&
-		alTruthy(xclCeq(mapKeys(alAt(b, 1)), alAt(b, 1), alAt(a, 1))))
+		(alEq(ma, mb) ||
+			((alLen(ma) == alLen(mb)) &&
+				alTruthy(alMapFold(func(ok bool, k int64, va int64) bool {
+					return (alTruthy(ok) && alHas(mb, k) && (va == alGet(mb, k)))
+				}, true, ma)))))
 }
 
 // Classify the address of mem: (vec kind lo hi) with kind 0 = stack bytes [lo, hi], 1 = stack at unknown offset,
@@ -754,15 +757,12 @@ func xclCstore(st any, c int64, ce int64, lo int64, end int64, v int64, strong b
 func xclSmear(st any, sp int64, v int64) any {
 	lo := func() any { if (xclK(sp) == 5) { return xclSplo(sp) }; return 0 }()
 	st1 := xclCstore(st, xclCkey(lo), alWrap((xclCkey(0) - 1)), lo, 0, v, nil)
-	return xclSmearKeys(st1, mapKeys(alAt(st1, 1)), v)
-}
-
-// Join v into every cell of ks.
-func xclSmearKeys(st any, ks any, v int64) any {
-	if (ks == nil) {
-		return st
-	} else {
-		return xclSmearKeys(xclCput(st, alHead(ks), xclJoin(xclCget(st, alHead(ks)), v)), alTail(ks), v)
+	cm := alAt(st1, 1)
+	return []any{
+		alAt(st1, 0),
+		alMapFold(func(acc any, c int64, cv int64) any {
+			return alPut(acc, c, xclJoin(cv, v))
+		}, cm, cm),
 	}
 }
 
@@ -1034,7 +1034,7 @@ func xclCmpSlots(st any, ins any, fk int64) any {
 	c := alAt(ins, 10)
 	if (!(c == nil)) {
 		return xclSet(xclSet(xclSet(st, 81, alAt(c, 0)), 82, alAt(c, 1)), 83, alAt(c, 2))
-	} else if alTruthy(member(fk, alAt(ins, 2))) {
+	} else if alTruthy(xclIntInP(fk, alAt(ins, 2))) {
 		return xclSet(st, 81, -1)
 	} else {
 		return st
@@ -1740,19 +1740,16 @@ func xclCondChk(cx any, i int64, ins any, st any, prev any) any {
 		return alCons(cx, nil)
 	} else if ((!(prev == nil)) &&
 		alTruthy(alAt(prev, 7)) &&
-		alTruthy(member(key, alAt(prev, 2))) &&
+		alTruthy(xclIntInP(key, alAt(prev, 2))) &&
 		(alAt(alGet(cx, "pol"), 1) > 0) &&
 		alTruthy(func() any {
-			if alEqual(alGet(cx, "arch"), "aarch64") {
-				return alAnd(
-					member(alAt(ins, 9), []any{10, 11}),
-					func() any {
-						return (!(alHas(alGet(cx, "lead"), i)))
-					},
-				)
-			} else {
-				return alAnd(member(alAt(ins, 9), []any{5, 6}), func() any { return (!(alHas(alGet(cx, "lead"), i))) })
-			}
+			cls := alAt(ins, 9)
+			return alAnd(
+				(!(alHas(alGet(cx, "lead"), i))),
+				func() any {
+					return func() any { if alEqual(alGet(cx, "arch"), "aarch64") { return ((cls == 10) || (cls == 11)) }; return ((cls == 5) || (cls == 6)) }()
+				},
+			)
 		}()) &&
 		alTruthy(xclCcVerdict(cx, i, ins, st, key))) {
 		return alCons(alPut(cx, "vd", alPut(alGet(cx, "vd"), i, true)), true)
@@ -1960,7 +1957,7 @@ func xclRetTrap(cx any, i int64, st any) any {
 	lim := func() any { if alEqual(alGet(cx, "arch"), "aarch64") { return 31 }; return 16 }()
 	gs := xclSecKeys(st, xclRange(0, lim, []any{80}), nil)
 	vs := xclSecKeys(st, alAt(av, 2), nil)
-	cs := xclSecKeysC(st, mapKeys(alAt(st, 1)), nil)
+	cs := xclSecCells(st)
 	cx1 := func() any { if (gs == nil) { return cx0 }; return xclErrK(cx0, i, "trap-gpr", "secret left in GPR or flags at trap") }()
 	cx2 := func() any { if (vs == nil) { return cx1 }; return xclErrK(cx1, i, "trap-vec", "secret left in vector register at trap") }()
 	if (cs == nil) {
@@ -2003,7 +2000,7 @@ func xclRetBase(cx any, i int64, st any) any {
 		}
 	}()
 	cx1_2 := xclShimCsCheck(xclRetEcc(cx1, i, st), i, st)
-	vs := xclSecKeys(st, append(alGet(cx, "wipe-gprs"), alAt(av, 2)), nil)
+	vs := xclSecKeys(st, alAt(av, 2), xclSecKeys(st, alGet(cx, "wipe-gprs"), nil))
 	cx2 := func() any {
 		if (vs == nil) {
 			return cx1_2
@@ -2024,7 +2021,7 @@ func xclRetBase(cx any, i int64, st any) any {
 			)
 		}
 	}()
-	cs := xclSecKeysC(st, mapKeys(alAt(st, 1)), nil)
+	cs := xclSecCells(st)
 	if (cs == nil) {
 		return cx2
 	} else {
@@ -2108,17 +2105,15 @@ func xclRet(cx any, i int64, st any) any {
 	}
 }
 
-// Secret frame cells among ks.
-func xclSecKeysC(st any, ks any, acc any) any {
-	if (ks == nil) {
-		return acc
-	} else {
-		return xclSecKeysC(
-			st,
-			alTail(ks),
-			func() any { if (xclCget(st, alHead(ks)) == 2) { return alCons(alHead(ks), acc) }; return acc }(),
-		)
-	}
+// Secret frame cells in `st`'s cell map via `map-fold` (zero `map-keys` sort).
+func xclSecCells(st any) any {
+	return alMapFold(func(acc any, c int64, v int64) any {
+		if (v == 2) {
+			return alCons(c, acc)
+		} else {
+			return acc
+		}
+	}, nil, alAt(st, 1))
 }
 
 // "entry_sp-0x..+0x.." span of cells cs.
@@ -2414,10 +2409,29 @@ func xclX64EccLeaves() any {
 	}
 }
 
-// Policy of a known leaf: (vec kind max-verdicts [strict-cc or GPR wipe list]), or nil for unknown symbols. Kind 0 is a
-// probe (public inputs only), 1 is a context pointer in the first argument, 2 is pointer arguments, and 3 is
-// pointer arguments with the ECC register and flag scrub.
-func xclPolicy(arch string, name string) any {
+// Build single-source-of-truth HAMT set directly from `xcl-x64-ecc-leaves` (O(1) membership, zero duplication).
+func xclX64EccMap() XaiStrSet {
+	return xavListFold(
+		func(m XaiStrSet, s string) XaiStrSet {
+			return alNarrow[XaiStrSet](alPut(m, s, true))
+		},
+		map[any]any{},
+		xclX64EccLeaves(),
+	)
+}
+
+// True when `name` is in `xcl-x64-ecc-leaves` (O(1) via precomputed `emap` when non-nil, else single-source list scan).
+// local
+func xclX64EccLeafP(name string, emap any) bool {
+	if mapp(emap) {
+		return alHas(emap, name)
+	} else {
+		return (!(member(name, xclX64EccLeaves()) == nil))
+	}
+}
+
+// Policy of a known leaf using precomputed single-source maps `(emap, smap)` when non-nil, or nil for unknown symbols.
+func xclPolicyWith(arch string, name string, emap any, smap any) any {
 	tbl := func() any {
 		if alEqual(arch, "aarch64") {
 			return []any{
@@ -2496,16 +2510,23 @@ func xclPolicy(arch string, name string) any {
 	if (alEqual(arch, "x86-64") &&
 		(alEqual(name, "rt_ecc_hw_probe") || alEqual(name, "rt_modexp_hw_probe"))) {
 		return []any{0, 0}
-	} else if (alEqual(arch, "x86-64") && alTruthy(member(name, xclX64EccLeaves()))) {
+	} else if (alEqual(arch, "x86-64") && alTruthy(xclX64EccLeafP(name, emap))) {
 		return []any{3, 0}
 	} else {
 		p := xclPolicyFind(tbl, name)
 		if (p == nil) {
-			return xclShimPolicy(arch, name)
+			return xclShimPolicyWith(arch, name, smap)
 		} else {
 			return p
 		}
 	}
+}
+
+// Policy of a known leaf: (vec kind max-verdicts [strict-cc or GPR wipe list]), or nil for unknown symbols. Kind 0 is a
+// probe (public inputs only), 1 is a context pointer in the first argument, 2 is pointer arguments, and 3 is
+// pointer arguments with the ECC register and flag scrub.
+func xclPolicy(arch string, name string) any {
+	return xclPolicyWith(arch, name, nil, nil)
 }
 
 // Linear lookup in a policy table.
@@ -2841,7 +2862,7 @@ func xclAuditEx(code string, p int64, size int64, addr int64, arch string, sym s
 			}
 		}
 	}()
-	nv := xavListLen(mapKeys(alGet(cx_2, "vd")))
+	nv := alLen(alGet(cx_2, "vd"))
 	errs0 := xclMapl(
 		func(e any) any {
 			return alCat(sym, e)
@@ -3840,10 +3861,7 @@ func xclSameRr(code string, q int64, end int64) bool {
 func xclX86Sse(code string, p0 int64, q int64, end int64, pf int64, rex int64, b int64) any {
 	wq := func() any { if ((rex & 8) == 0) { return 4 }; return 8 }()
 	rb := ((rex & 4) == alWrap(alShl((rex & 1), 2)))
-	if ((pf == 1) &&
-		alTruthy(member(b, []any{239})) &&
-		alTruthy(xclSameRr(code, q, end)) &&
-		alTruthy(rb)) {
+	if ((pf == 1) && (b == 239) && alTruthy(xclSameRr(code, q, end)) && alTruthy(rb)) {
 		return xclPub(
 			alWrap((alWrap((q - p0)) + 2)),
 			[]any{alWrap((16 + ((alShr(alAt(code, alWrap((q + 1))), 3) & 7) | func() any { if ((rex & 4) == 0) { return 0 }; return 8 }())))},
@@ -3851,10 +3869,15 @@ func xclX86Sse(code string, p0 int64, q int64, end int64, pf int64, rex int64, b
 			"pxor",
 		)
 	} else if ((pf == 1) &&
-		alTruthy(member(
-			b,
-			[]any{212, 219, 223, 235, 239, 254, 250, 251, 108, 109, 98, 106, 97, 105, 244, 118, 102},
-		))) {
+		alTruthy(func() any {
+			__xar_case_k := b
+			switch __xar_case_k {
+			case 212, 219, 223, 235, 239, 254, 250, 251, 108, 109, 98, 106, 97, 105, 244, 118, 102:
+				return true
+			default:
+				return nil
+			}
+		}())) {
 		return xclXop(code, p0, q, end, rex, 0, 16, 0, "sse", nil, nil, nil)
 	} else if (((pf == 1) || (pf == 4)) && (b == 111)) {
 		return xclXop(code, p0, q, end, rex, 1, 16, 0, "movdqu", nil, nil, nil)
@@ -3913,7 +3936,16 @@ func xclX860f38(code string, p0 int64, q int64, end int64, pf int64, rex int64) 
 		b := alAt(code, q)
 		if ((b == 246) && ((pf == 1) || (pf == 4))) {
 			return xclX86Adx(code, p0, q, end, pf, rex)
-		} else if ((pf == 1) && alTruthy(member(b, []any{0, 220, 221, 222, 223, 4, 11, 28, 29, 30}))) {
+		} else if ((pf == 1) &&
+			alTruthy(func() any {
+				__xar_case_k := b
+				switch __xar_case_k {
+				case 0, 220, 221, 222, 223, 4, 11, 28, 29, 30:
+					return true
+				default:
+					return nil
+				}
+			}())) {
 			return xclXop(code, p0, q, end, rex, 0, 16, 0, "sse38", nil, nil, nil)
 		} else if ((pf == 1) && (b == 219)) {
 			return xclXop(code, p0, q, end, rex, 1, 16, 0, "aesimc", nil, nil, nil)
@@ -3937,7 +3969,16 @@ func xclX860f3a(code string, p0 int64, q int64, end int64, pf int64, rex int64) 
 		return xclBad(0, "truncated")
 	} else {
 		b := alAt(code, q)
-		if ((pf == 1) && alTruthy(member(b, []any{15, 68, 14}))) {
+		if ((pf == 1) &&
+			alTruthy(func() any {
+				__xar_case_k := b
+				switch __xar_case_k {
+				case 15, 68, 14:
+					return true
+				default:
+					return nil
+				}
+			}())) {
 			return xclXop(code, p0, q, end, rex, 0, 16, 1, "sse3a", nil, nil, nil)
 		} else if ((pf == 1) && (b == 223)) {
 			return xclXop(code, p0, q, end, rex, 1, 16, 1, "aeskeygenassist", nil, nil, nil)
@@ -3992,47 +4033,21 @@ func xclVk(n int64, l int64) any {
 // 6 rorx, 7 andn, 8 mulx, 9 vmovd/q xmm <- gpr, 10 vmovd/q gpr <- xmm; 0 unmodeled.
 func xclVexForm(mm int64, pp int64, o int64) int64 {
 	if ((mm == 1) && (pp == 1)) {
-		if alTruthy(member(
-			o,
-			[]any{
-				212,
-				219,
-				223,
-				235,
-				239,
-				254,
-				250,
-				251,
-				108,
-				109,
-				98,
-				106,
-				97,
-				105,
-				244,
-				118,
-				102,
-				252,
-				213,
-				214,
-			},
-		)) {
-			if (o == 214) {
-				return 4
-			} else {
-				return 1
-			}
-		} else if ((o == 111) || (o == 112)) {
-			return 2
-		} else if alTruthy(member(o, []any{113, 114, 115})) {
-			return 3
-		} else if (o == 127) {
+		__xar_case_k := o
+		switch __xar_case_k {
+		case 212, 219, 223, 235, 239, 254, 250, 251, 108, 109, 98, 106, 97, 105, 244, 118, 102, 252, 213:
+			return 1
+		case 214, 127:
 			return 4
-		} else if (o == 110) {
+		case 111, 112:
+			return 2
+		case 113, 114, 115:
+			return 3
+		case 110:
 			return 9
-		} else if (o == 126) {
+		case 126:
 			return 10
-		} else {
+		default:
 			return 0
 		}
 	} else if ((mm == 1) && (pp == 2)) {
@@ -4054,16 +4069,15 @@ func xclVexForm(mm int64, pp int64, o int64) int64 {
 			return 0
 		}
 	} else if ((mm == 2) && (pp == 1)) {
-		if alTruthy(member(
-			o,
-			[]any{0, 220, 221, 222, 223, 40, 64, 54, 69, 70, 71, 11, 43, 57, 59, 61, 63, 62, 4, 28, 29, 30},
-		)) {
+		__xar_case_k := o
+		switch __xar_case_k {
+		case 0, 220, 221, 222, 223, 40, 64, 54, 69, 70, 71, 11, 43, 57, 59, 61, 63, 62, 4, 28, 29, 30:
 			return 1
-		} else if alTruthy(member(o, []any{88, 89, 90, 37, 24, 25, 32, 33, 35, 36})) {
+		case 88, 89, 90, 37, 24, 25, 32, 33, 35, 36:
 			return 2
-		} else if (o == 23) {
+		case 23:
 			return 5
-		} else {
+		default:
 			return 0
 		}
 	} else if ((mm == 2) && (pp == 0) && (o == 242)) {
@@ -4071,15 +4085,15 @@ func xclVexForm(mm int64, pp int64, o int64) int64 {
 	} else if ((mm == 2) && (pp == 3) && (o == 246)) {
 		return 8
 	} else if ((mm == 3) && (pp == 1)) {
-		if alTruthy(member(o, []any{15, 68, 70, 56, 2, 14, 0, 1})) {
-			if (o <= 1) {
-				return 2
-			} else {
-				return 1
-			}
-		} else if (o == 57) {
+		__xar_case_k := o
+		switch __xar_case_k {
+		case 0, 1:
+			return 2
+		case 15, 68, 70, 56, 2, 14:
+			return 1
+		case 57:
 			return 4
-		} else {
+		default:
 			return 0
 		}
 	} else if ((mm == 3) && (pp == 3) && (o == 240)) {
@@ -4256,21 +4270,35 @@ func xclEvexForm(mm int64, pp int64, o int64, ll int64, w int64) struct{ Head in
 	fv := alWrap(alShl(16, ll))
 	w1 := (!(w == 0))
 	if ((mm == 1) && (pp == 1)) {
-		if alTruthy(member(o, []any{239, 254, 212, 219, 235, 223, 108, 109, 98, 106, 244, 250, 251})) {
+		__xar_case_k := o
+		switch __xar_case_k {
+		case 239, 254, 212, 219, 235, 223, 108, 109, 98, 106, 244, 250, 251:
 			return struct{ Head int64; Tail int64 }{Head: 1, Tail: fv}
-		} else if ((o == 111) || (o == 112)) {
+		case 111, 112:
 			return struct{ Head int64; Tail int64 }{Head: 2, Tail: fv}
-		} else if alTruthy(member(o, []any{113, 114, 115})) {
+		case 113, 114, 115:
 			return struct{ Head int64; Tail int64 }{Head: 3, Tail: fv}
-		} else if (o == 127) {
+		case 127:
 			return struct{ Head int64; Tail int64 }{Head: 4, Tail: fv}
-		} else if ((o == 214) && (ll == 0) && alTruthy(w1)) {
-			return struct{ Head int64; Tail int64 }{Head: 4, Tail: 8}
-		} else if ((o == 110) && (ll == 0)) {
-			return struct{ Head int64; Tail int64 }{Head: 9, Tail: func() any { if alTruthy(w1) { return 8 }; return 4 }()}
-		} else if ((o == 126) && (ll == 0)) {
-			return struct{ Head int64; Tail int64 }{Head: 10, Tail: func() any { if alTruthy(w1) { return 8 }; return 4 }()}
-		} else {
+		case 214:
+			if ((ll == 0) && alTruthy(w1)) {
+				return struct{ Head int64; Tail int64 }{Head: 4, Tail: 8}
+			} else {
+				return struct{ Head int64; Tail int64 }{Head: 0, Tail: 0}
+			}
+		case 110:
+			if (ll == 0) {
+				return struct{ Head int64; Tail int64 }{Head: 9, Tail: func() any { if alTruthy(w1) { return 8 }; return 4 }()}
+			} else {
+				return struct{ Head int64; Tail int64 }{Head: 0, Tail: 0}
+			}
+		case 126:
+			if (ll == 0) {
+				return struct{ Head int64; Tail int64 }{Head: 10, Tail: func() any { if alTruthy(w1) { return 8 }; return 4 }()}
+			} else {
+				return struct{ Head int64; Tail int64 }{Head: 0, Tail: 0}
+			}
+		default:
 			return struct{ Head int64; Tail int64 }{Head: 0, Tail: 0}
 		}
 	} else if ((mm == 1) && (pp == 2)) {
@@ -4284,31 +4312,51 @@ func xclEvexForm(mm int64, pp int64, o int64, ll int64, w int64) struct{ Head in
 			return struct{ Head int64; Tail int64 }{Head: 0, Tail: 0}
 		}
 	} else if ((mm == 2) && (pp == 1)) {
-		if alTruthy(member(o, []any{0, 220, 221, 222, 223, 64, 180, 181})) {
+		__xar_case_k := o
+		switch __xar_case_k {
+		case 0, 220, 221, 222, 223, 64, 180, 181:
 			return struct{ Head int64; Tail int64 }{Head: 1, Tail: fv}
-		} else if ((o == 88) && (!alTruthy(w1))) {
-			return struct{ Head int64; Tail int64 }{Head: 2, Tail: 4}
-		} else if ((o == 89) && alTruthy(w1)) {
-			return struct{ Head int64; Tail int64 }{Head: 2, Tail: 8}
-		} else if ((o == 90) && (ll > 0)) {
-			return struct{ Head int64; Tail int64 }{Head: 2, Tail: 16}
-		} else {
+		case 88:
+			if (!alTruthy(w1)) {
+				return struct{ Head int64; Tail int64 }{Head: 2, Tail: 4}
+			} else {
+				return struct{ Head int64; Tail int64 }{Head: 0, Tail: 0}
+			}
+		case 89:
+			if alTruthy(w1) {
+				return struct{ Head int64; Tail int64 }{Head: 2, Tail: 8}
+			} else {
+				return struct{ Head int64; Tail int64 }{Head: 0, Tail: 0}
+			}
+		case 90:
+			if (ll > 0) {
+				return struct{ Head int64; Tail int64 }{Head: 2, Tail: 16}
+			} else {
+				return struct{ Head int64; Tail int64 }{Head: 0, Tail: 0}
+			}
+		default:
 			return struct{ Head int64; Tail int64 }{Head: 0, Tail: 0}
 		}
 	} else if ((mm == 3) && (pp == 1)) {
-		if alTruthy(member(o, []any{68, 37, 67, 3, 15})) {
+		__xar_case_k := o
+		switch __xar_case_k {
+		case 68, 37, 67, 3, 15:
 			return struct{ Head int64; Tail int64 }{Head: 1, Tail: fv}
-		} else if ((o == 0) && (ll > 0) && alTruthy(w1)) {
-			return struct{ Head int64; Tail int64 }{Head: 2, Tail: fv}
-		} else if (o == 56) {
+		case 0:
+			if ((ll > 0) && alTruthy(w1)) {
+				return struct{ Head int64; Tail int64 }{Head: 2, Tail: fv}
+			} else {
+				return struct{ Head int64; Tail int64 }{Head: 0, Tail: 0}
+			}
+		case 56:
 			return struct{ Head int64; Tail int64 }{Head: 1, Tail: 16}
-		} else if (o == 58) {
+		case 58:
 			return struct{ Head int64; Tail int64 }{Head: 1, Tail: 32}
-		} else if (o == 57) {
+		case 57:
 			return struct{ Head int64; Tail int64 }{Head: 4, Tail: 16}
-		} else if (o == 59) {
+		case 59:
 			return struct{ Head int64; Tail int64 }{Head: 4, Tail: 32}
-		} else {
+		default:
 			return struct{ Head int64; Tail int64 }{Head: 0, Tail: 0}
 		}
 	} else {
@@ -4643,15 +4691,15 @@ func xclReport(arch string, sym string, r any, size int64) bool {
 }
 
 // Verify every required AArch64 TC/outlined trampoline helper in `hs` against its policy (`pk 7` or `pk 8`,
-// transitively) before trusting its summary.
+// transitively) before trusting its summary. Reuses `asym-all` on non-`ET_REL` ELFs.
 // local
-func xclCheckTcHelpers(s string, arch string, syms any, relas any, etRel bool, sym string, hs any, acc any) any {
+func xclCheckTcHelpers(s string, arch string, syms any, relas any, etRel bool, sym string, hs any, acc any, emap any, smap any, asymAll any) any {
 	if (hs == nil) {
 		return reverse(acc)
 	} else {
 		hnm := alHead(hs)
 		he := alGet(syms, hnm)
-		hpol := xclPolicy(arch, hnm)
+		hpol := xclPolicyWith(arch, hnm, emap, smap)
 		if ((he == nil) || (!vecp(he)) || (hpol == nil)) {
 			return xclCheckTcHelpers(
 				s,
@@ -4662,21 +4710,24 @@ func xclCheckTcHelpers(s string, arch string, syms any, relas any, etRel bool, s
 				sym,
 				alTail(hs),
 				alCons(alCat(sym, ": required helper ", hnm, " missing or invalid in ELF (cannot trust summary)"), acc),
+				emap,
+				smap,
+				asymAll,
 			)
 		} else {
 			hsh := func() any { if (alLen(he) > 3) { return alAt(he, 3) }; return -1 }()
-			hasym := xclAddrSymMapSec(syms, func() any { if alTruthy(etRel) { return hsh }; return -1 }())
+			hasym := func() any { if alTruthy(etRel) { return xclAddrSymMapSec(syms, hsh) }; return asymAll }()
 			hr := xclAuditEx(s, alAt(he, 0), alAt(he, 2), alAt(he, 1), arch, hnm, hpol, hasym, relas, hsh)
-			sub := func() any { if (alTruthy(alAt(hr, 0)) && (alLen(hr) > 4) && pairp(alAt(hr, 4))) { return xclCheckTcHelpers(s, arch, syms, relas, etRel, hnm, alAt(hr, 4), nil) }; return nil }()
+			sub := func() any { if (alTruthy(alAt(hr, 0)) && (alLen(hr) > 4) && pairp(alAt(hr, 4))) { return xclCheckTcHelpers(s, arch, syms, relas, etRel, hnm, alAt(hr, 4), nil, emap, smap, asymAll) }; return nil }()
 			acc1 := func() any { if alTruthy(alAt(hr, 0)) { return func() any { if (sub == nil) { return acc }; return alCons(alCat(sym, ": nested helper of ", hnm, " failed verification (fail closed)"), acc) }() }; return alCons(alCat(sym, ": called helper ", hnm, " failed helper verification (fail closed)"), acc) }()
-			return xclCheckTcHelpers(s, arch, syms, relas, etRel, sym, alTail(hs), acc1)
+			return xclCheckTcHelpers(s, arch, syms, relas, etRel, sym, alTail(hs), acc1, emap, smap, asymAll)
 		}
 	}
 }
 
 // Audit each name of names found in syms; missing names fail when required.
 // !caps: !io
-func xclRunSyms(s string, arch string, syms any, relas any, etRel bool, names any, req bool, ok bool, cnt int64) struct{ Head bool; Tail int64 } {
+func xclRunSyms(s string, arch string, syms any, relas any, etRel bool, names any, req bool, ok bool, cnt int64, emap any, smap any, asymAll any) struct{ Head bool; Tail int64 } {
 	if (names == nil) {
 		return struct{ Head bool; Tail int64 }{Head: ok, Tail: cnt}
 	} else {
@@ -4685,19 +4736,45 @@ func xclRunSyms(s string, arch string, syms any, relas any, etRel bool, names an
 		if (e == nil) {
 			if alTruthy(req) {
 				print(alCat("CT-LEAF FAIL ", arch, " ", nm, ": symbol not found"))
-				return xclRunSyms(s, arch, syms, relas, etRel, alTail(names), req, nil, cnt)
+				return xclRunSyms(s, arch, syms, relas, etRel, alTail(names), req, nil, cnt, emap, smap, asymAll)
 			} else {
-				return xclRunSyms(s, arch, syms, relas, etRel, alTail(names), req, ok, cnt)
+				return xclRunSyms(s, arch, syms, relas, etRel, alTail(names), req, ok, cnt, emap, smap, asymAll)
 			}
 		} else if alEq(e, alSym("dup")) {
 			print(alCat("CT-LEAF FAIL ", arch, " ", nm, ": duplicate executable symbol definitions"))
-			return xclRunSyms(s, arch, syms, relas, etRel, alTail(names), req, nil, alWrap((cnt + 1)))
+			return xclRunSyms(
+				s,
+				arch,
+				syms,
+				relas,
+				etRel,
+				alTail(names),
+				req,
+				nil,
+				alWrap((cnt + 1)),
+				emap,
+				smap,
+				asymAll,
+			)
 		} else if alEq(e, alSym("bad")) {
 			print(alCat("CT-LEAF FAIL ", arch, " ", nm, ": symbol failed executable PT_LOAD/section validation"))
-			return xclRunSyms(s, arch, syms, relas, etRel, alTail(names), req, nil, alWrap((cnt + 1)))
+			return xclRunSyms(
+				s,
+				arch,
+				syms,
+				relas,
+				etRel,
+				alTail(names),
+				req,
+				nil,
+				alWrap((cnt + 1)),
+				emap,
+				smap,
+				asymAll,
+			)
 		} else {
 			pol := func() any {
-				p := xclPolicy(arch, nm)
+				p := xclPolicyWith(arch, nm, emap, smap)
 				if (p == nil) {
 					return []any{2, 0}
 				} else {
@@ -4705,9 +4782,9 @@ func xclRunSyms(s string, arch string, syms any, relas any, etRel bool, names an
 				}
 			}()
 			shndx := func() any { if (alLen(e) > 3) { return alAt(e, 3) }; return -1 }()
-			asym := xclAddrSymMapSec(syms, func() any { if alTruthy(etRel) { return shndx }; return -1 }())
+			asym := func() any { if alTruthy(etRel) { return xclAddrSymMapSec(syms, shndx) }; return asymAll }()
 			r0 := xclAuditEx(s, alAt(e, 0), alAt(e, 2), alAt(e, 1), arch, nm, pol, asym, relas, shndx)
-			herrs := func() any { if ((alLen(r0) > 4) && pairp(alAt(r0, 4))) { return xclCheckTcHelpers(s, arch, syms, relas, etRel, nm, alAt(r0, 4), nil) }; return nil }()
+			herrs := func() any { if ((alLen(r0) > 4) && pairp(alAt(r0, 4))) { return xclCheckTcHelpers(s, arch, syms, relas, etRel, nm, alAt(r0, 4), nil, emap, smap, asymAll) }; return nil }()
 			r := func() any { if (herrs == nil) { return r0 }; return []any{nil, xavAppendFast(alAt(r0, 1), herrs), alAt(r0, 2), alAt(r0, 3)} }()
 			return xclRunSyms(
 				s,
@@ -4719,6 +4796,9 @@ func xclRunSyms(s string, arch string, syms any, relas any, etRel bool, names an
 				req,
 				alAnd(xclReport(arch, nm, r, alAt(e, 2)), func() any { return ok }),
 				alWrap((cnt + 1)),
+				emap,
+				smap,
+				asymAll,
 			)
 		}
 	}
@@ -4746,7 +4826,10 @@ func xclRunElf(path string, want any) bool {
 			syms := alAt(pe, 1)
 			relas := alAt(pe, 2)
 			etRel := (vecp(relas) && (alAt(relas, 0) == 1))
-			r := func() any { if (want == nil) { return xclRunSyms(s, arch, syms, relas, etRel, xclKnownLeaves(arch), nil, true, 0) }; return xclRunSyms(s, arch, syms, relas, etRel, want, true, true, 0) }()
+			emap := xclX64EccMap()
+			smap := xclShimOpsMap()
+			asymAll := func() any { if alTruthy(etRel) { return nil }; return xclAddrSymMapSec(syms, -1) }()
+			r := func() any { if (want == nil) { return xclRunSyms(s, arch, syms, relas, etRel, xclKnownLeaves(arch), nil, true, 0, emap, smap, asymAll) }; return xclRunSyms(s, arch, syms, relas, etRel, want, true, true, 0, emap, smap, asymAll) }()
 			print(alCat("CT-LEAF SUMMARY ", arch, " ", path, ": ", alStr(alTail(r)), " leaves audited, ", func() any { if alTruthy(alHead(r)) { return "all pass" }; return "FAIL" }()))
 			return (alTruthy(alHead(r)) && (alTail(r) > 0))
 		}

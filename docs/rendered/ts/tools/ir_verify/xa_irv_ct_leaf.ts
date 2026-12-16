@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 153 fns, 0 structs | 5 effectful]
+// [Alien pure view (ts) | 154 fns, 0 structs | 5 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -53,6 +53,13 @@ function al_vec_ref(v: any, i: any): any { // negative i counts from the end; ou
 function al_map_get_or(m: any, k: any, d: any): any { // preserves nil values when key is present
   if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
   return m.has(k) ? m.get(k) : d;
+}
+function al_map_fold(fn: any, init: any, m: any): any { // unordered fold calling fn(acc, k, v) for each entry
+  if (typeof fn !== "function") throw new TypeError("map-fold: expected function");
+  if (!(m instanceof Map)) throw new TypeError("map-fold: expected map");
+  let acc = init;
+  for (const [k, v] of m.entries()) acc = fn(acc, k, v);
+  return acc;
 }
 function al_div(a: any, b: any): any { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
   if (typeof a === "bigint" && typeof b === "bigint") {
@@ -254,26 +261,31 @@ export function xclSetArgs(st: unknown, args: unknown): unknown {
 }
 
 /**
- * Pointwise join (widening when w) of frame cells over keys ks.
+ * Pointwise join (widening when w) of frame cell maps `a` and `b` without `map-keys` sorting.
  * Enforce lattice: public < absent (unwritten -> secret on read) < 2 (secret-written -> must wipe on ret).
  */
-export function xclCjoinKeys(ks: unknown, acc: unknown, a: unknown, b: unknown, w: boolean): unknown {
-  if ((ks === null)) {
-    return acc;
+// local
+function xclCjoinMaps(a: unknown, b: unknown, w: boolean): unknown {
+  if (al_eq(a, b)) {
+    return a;
   } else {
-    const c = head(ks);
-    const ha = al_bool(a.has(c));
-    const hb = al_bool(b.has(c));
-    if ((al_truthy(ha) && al_truthy(hb))) {
-      const x = (a.get(c) ?? null);
-      const y = (b.get(c) ?? null);
-      return xclCjoinKeys(tail(ks), mapPut(acc, c, (al_truthy(w) ? xclWiden(x, y) : xclJoin(x, y))), a, b, w);
-    } else if (((al_truthy(ha) && ((a.get(c) ?? null) === 2n)) ||
-      (al_truthy(hb) && ((b.get(c) ?? null) === 2n)))) {
-      return xclCjoinKeys(tail(ks), mapPut(acc, c, 2n), a, b, w);
-    } else {
-      return xclCjoinKeys(tail(ks), acc, a, b, w);
-    }
+    const s1 = al_map_fold(((acc: any, c: bigint, x: bigint) => {
+      if (b.has(c)) {
+        const y = (b.get(c) ?? null);
+        return mapPut(acc, c, ((x === y) ? x : (al_truthy(w) ? xclWiden(x, y) : xclJoin(x, y))));
+      } else if ((x === 2n)) {
+        return mapPut(acc, c, 2n);
+      } else {
+        return acc;
+      }
+    }), new Map(), a);
+    return al_map_fold(((acc: any, c: bigint, y: bigint) => {
+      if ((a.has(c) || (!(y === 2n)))) {
+        return acc;
+      } else {
+        return mapPut(acc, c, 2n);
+      }
+    }), s1, b);
   }
 }
 
@@ -317,7 +329,7 @@ export function xclSjoin(a: unknown, b: unknown, w: boolean): unknown {
   const la = al_vec_ref(ra, 88n);
   const lb = al_vec_ref(rb, 88n);
   const r6 = i64VecSet(r5, 88n, ((la === lb) ? la : -1n));
-  const cs = xclCjoinKeys(mapKeys(al_at(b, 1n)), xclCjoinKeys(mapKeys(al_at(a, 1n)), new Map(), al_at(a, 1n), al_at(b, 1n), w), al_at(a, 1n), al_at(b, 1n), w);
+  const cs = xclCjoinMaps(al_at(a, 1n), al_at(b, 1n), w);
   return [r6, cs];
 }
 
@@ -332,25 +344,22 @@ export function xclReq(ra: unknown, rb: unknown, i: bigint): boolean {
   }
 }
 
-/** True when every cell of map a has the same value in b (-1 sentinel keeps absent distinct from public 1). */
-export function xclCeq(ks: unknown, a: unknown, b: unknown): boolean {
-  if ((ks === null)) {
-    return true;
-  } else if ((al_map_get_or(a, head(ks), -1n) === al_map_get_or(b, head(ks), -1n))) {
-    return xclCeq(tail(ks), a, b);
-  } else {
-    return null;
-  }
-}
-
-/** State equality. */
+/** State equality without `map-keys` allocation/sorting. */
 export function xclSeq(a: unknown, b: unknown): boolean {
+  const ma = al_at(a, 1n);
+  const mb = al_at(b, 1n);
   return (
     al_truthy(xclReq(al_at(a, 0n), al_at(b, 0n), 0n))
       ? (
-        al_truthy(xclCeq(mapKeys(al_at(a, 1n)), al_at(a, 1n), al_at(b, 1n)))
-          ? xclCeq(mapKeys(al_at(b, 1n)), al_at(b, 1n), al_at(a, 1n))
-          : null
+        al_eq(ma, mb)
+          ? true
+          : (
+            (al_len(ma) === al_len(mb))
+              ? al_map_fold(((ok: boolean, k: bigint, va: bigint): boolean => {
+                return (al_truthy(ok) ? (al_bool(mb.has(k)) && al_bool((va === (mb.get(k) ?? null)))) : null);
+              }), true, ma)
+              : null
+          )
       )
       : null
   );
@@ -605,16 +614,13 @@ export function xclCstore(st: unknown, c: bigint, ce: bigint, lo: bigint, end: b
 export function xclSmear(st: unknown, sp: bigint, v: bigint): unknown {
   const lo = ((xclK(sp) === 5n) ? xclSplo(sp) : 0n);
   const st1 = xclCstore(st, xclCkey(lo), al_wrap((xclCkey(0n) - 1n)), lo, 0n, v, null);
-  return xclSmearKeys(st1, mapKeys(al_at(st1, 1n)), v);
-}
-
-/** Join v into every cell of ks. */
-export function xclSmearKeys(st: unknown, ks: unknown, v: bigint): unknown {
-  if ((ks === null)) {
-    return st;
-  } else {
-    return xclSmearKeys(xclCput(st, head(ks), xclJoin(xclCget(st, head(ks)), v)), tail(ks), v);
-  }
+  const cm = al_at(st1, 1n);
+  return [
+    al_at(st1, 0n),
+    al_map_fold(((acc: any, c: bigint, cv: bigint) => {
+      return mapPut(acc, c, xclJoin(cv, v));
+    }), cm, cm)
+  ];
 }
 
 /** Store v of width w at address class ea: (pair state error-or-nil). */
@@ -868,7 +874,7 @@ export function xclCmpSlots(st: unknown, ins: unknown, fk: bigint): unknown {
   const c = al_at(ins, 10n);
   if ((!(c === null))) {
     return xclSet(xclSet(xclSet(st, 81n, al_at(c, 0n)), 82n, al_at(c, 1n)), 83n, al_at(c, 2n));
-  } else if (al_truthy(member(fk, al_at(ins, 2n)))) {
+  } else if (al_truthy(xclIntInP(fk, al_at(ins, 2n)))) {
     return xclSet(st, 81n, -1n);
   } else {
     return st;
@@ -1451,21 +1457,20 @@ export function xclCondChk(cx: unknown, i: bigint, ins: unknown, st: unknown, pr
     return cons(cx, null);
   } else if (((!(prev === null)) &&
     al_truthy(al_at(prev, 7n)) &&
-    al_truthy(member(key, al_at(prev, 2n))) &&
+    al_truthy(xclIntInP(key, al_at(prev, 2n))) &&
     (al_at((cx.get("pol") ?? null), 1n) > 0n) &&
-    al_truthy((
-      al_equal((cx.get("arch") ?? null), "aarch64")
-        ? (
-          al_truthy(member(al_at(ins, 9n), [10n, 11n]))
-            ? al_bool((!((cx.get("lead") ?? null).has(i))))
-            : null
-        )
-        : (
-          al_truthy(member(al_at(ins, 9n), [5n, 6n]))
-            ? al_bool((!((cx.get("lead") ?? null).has(i))))
-            : null
-        )
-    )) &&
+    al_truthy((() => {
+      const cls = al_at(ins, 9n);
+      return (
+        (!((cx.get("lead") ?? null).has(i)))
+          ? (
+            al_equal((cx.get("arch") ?? null), "aarch64")
+              ? (al_bool((cls === 10n)) || al_bool((cls === 11n)))
+              : (al_bool((cls === 5n)) || al_bool((cls === 6n)))
+          )
+          : null
+      );
+    })()) &&
     al_truthy(xclCcVerdict(cx, i, ins, st, key)))) {
     return cons(mapPut(cx, "vd", mapPut((cx.get("vd") ?? null), i, true)), true);
   } else {
@@ -1653,7 +1658,7 @@ export function xclRetTrap(cx: unknown, i: bigint, st: unknown): unknown {
   const lim = (al_equal((cx.get("arch") ?? null), "aarch64") ? 31n : 16n);
   const gs = xclSecKeys(st, xclRange(0n, lim, [80n]), null);
   const vs = xclSecKeys(st, al_at(av, 2n), null);
-  const cs = xclSecKeysC(st, mapKeys(al_at(st, 1n)), null);
+  const cs = xclSecCells(st);
   const cx1 = ((gs === null) ? cx0 : xclErrK(cx0, i, "trap-gpr", "secret left in GPR or flags at trap"));
   const cx2 = ((vs === null) ? cx1 : xclErrK(cx1, i, "trap-vec", "secret left in vector register at trap"));
   if ((cs === null)) {
@@ -1698,7 +1703,7 @@ export function xclRetBase(cx: unknown, i: bigint, st: unknown): unknown {
       : cx0
   );
   const cx1_2 = xclShimCsCheck(xclRetEcc(cx1, i, st), i, st);
-  const vs = xclSecKeys(st, append((cx.get("wipe-gprs") ?? null), al_at(av, 2n)), null);
+  const vs = xclSecKeys(st, al_at(av, 2n), xclSecKeys(st, (cx.get("wipe-gprs") ?? null), null));
   const cx2 = (
     (vs === null)
       ? cx1_2
@@ -1709,7 +1714,7 @@ export function xclRetBase(cx: unknown, i: bigint, st: unknown): unknown {
         ","
       ) + " at ret"))
   );
-  const cs = xclSecKeysC(st, mapKeys(al_at(st, 1n)), null);
+  const cs = xclSecCells(st);
   if ((cs === null)) {
     return cx2;
   } else {
@@ -1771,13 +1776,15 @@ export function xclRet(cx: unknown, i: bigint, st: unknown): unknown {
   }
 }
 
-/** Secret frame cells among ks. */
-export function xclSecKeysC(st: unknown, ks: unknown, acc: unknown): unknown {
-  if ((ks === null)) {
-    return acc;
-  } else {
-    return xclSecKeysC(st, tail(ks), ((xclCget(st, head(ks)) === 2n) ? cons(head(ks), acc) : acc));
-  }
+/** Secret frame cells in `st`'s cell map via `map-fold` (zero `map-keys` sort). */
+export function xclSecCells(st: unknown): unknown {
+  return al_map_fold(((acc: any, c: bigint, v: bigint) => {
+    if ((v === 2n)) {
+      return cons(c, acc);
+    } else {
+      return acc;
+    }
+  }), null, al_at(st, 1n));
 }
 
 /** "entry_sp-0x..+0x.." span of cells cs. */
@@ -1986,12 +1993,29 @@ export function xclX64EccLeaves(): unknown {
   ];
 }
 
-/**
- * Policy of a known leaf: (vec kind max-verdicts [strict-cc or GPR wipe list]), or nil for unknown symbols. Kind 0 is a
- * probe (public inputs only), 1 is a context pointer in the first argument, 2 is pointer arguments, and 3 is
- * pointer arguments with the ECC register and flag scrub.
- */
-export function xclPolicy(arch: string, name: string): unknown {
+/** Build single-source-of-truth HAMT set directly from `xcl-x64-ecc-leaves` (O(1) membership, zero duplication). */
+export function xclX64EccMap(): XaiStrSet {
+  return xavListFold(
+    ((m: XaiStrSet, s: string): XaiStrSet => {
+      return mapPut(m, s, true);
+    }),
+    new Map(),
+    xclX64EccLeaves()
+  );
+}
+
+/** True when `name` is in `xcl-x64-ecc-leaves` (O(1) via precomputed `emap` when non-nil, else single-source list scan). */
+// local
+function xclX64EccLeafP(name: string, emap: unknown): boolean {
+  if (mapp(emap)) {
+    return al_bool(emap.has(name));
+  } else {
+    return al_bool((!(member(name, xclX64EccLeaves()) === null)));
+  }
+}
+
+/** Policy of a known leaf using precomputed single-source maps `(emap, smap)` when non-nil, or nil for unknown symbols. */
+export function xclPolicyWith(arch: string, name: string, emap: unknown, smap: unknown): unknown {
   const tbl = (
     al_equal(arch, "aarch64")
       ? [
@@ -2062,16 +2086,25 @@ export function xclPolicy(arch: string, name: string): unknown {
   if ((al_equal(arch, "x86-64") &&
     (al_equal(name, "rt_ecc_hw_probe") || al_equal(name, "rt_modexp_hw_probe")))) {
     return [0n, 0n];
-  } else if ((al_equal(arch, "x86-64") && al_truthy(member(name, xclX64EccLeaves())))) {
+  } else if ((al_equal(arch, "x86-64") && al_truthy(xclX64EccLeafP(name, emap)))) {
     return [3n, 0n];
   } else {
     const p = xclPolicyFind(tbl, name);
     if ((p === null)) {
-      return xclShimPolicy(arch, name);
+      return xclShimPolicyWith(arch, name, smap);
     } else {
       return p;
     }
   }
+}
+
+/**
+ * Policy of a known leaf: (vec kind max-verdicts [strict-cc or GPR wipe list]), or nil for unknown symbols. Kind 0 is a
+ * probe (public inputs only), 1 is a context pointer in the first argument, 2 is pointer arguments, and 3 is
+ * pointer arguments with the ECC register and flag scrub.
+ */
+export function xclPolicy(arch: string, name: string): unknown {
+  return xclPolicyWith(arch, name, null, null);
 }
 
 /** Linear lookup in a policy table. */
@@ -2362,7 +2395,7 @@ export function xclAuditEx(code: string, p: bigint, size: bigint, addr: bigint, 
       ? null
       : (sym_2 + ": no reachable valid return exit (infinite loop or trap-only leaf)")
   ))));
-  const nv = xavListLen(mapKeys((cx_2.get("vd") ?? null)));
+  const nv = al_len((cx_2.get("vd") ?? null));
   const errs0 = xclMapl(((e) => {
     return (sym_2 + e);
   }), xavAppendFast(
@@ -3172,16 +3205,37 @@ export function xclSameRr(code: string, q: bigint, end: bigint): boolean {
 export function xclX86Sse(code: string, p0: bigint, q: bigint, end: bigint, pf: bigint, rex: bigint, b: bigint): unknown {
   const wq = (((rex & 8n) === 0n) ? 4n : 8n);
   const rb = al_bool(((rex & 4n) === al_wrap(((rex & 1n) << 2n))));
-  if (((pf === 1n) &&
-    al_truthy(member(b, [239n])) &&
-    al_truthy(xclSameRr(code, q, end)) &&
-    al_truthy(rb))) {
+  if (((pf === 1n) && (b === 239n) && al_truthy(xclSameRr(code, q, end)) && al_truthy(rb))) {
     return xclPub(al_wrap((al_wrap((q - p0)) + 2n)), [al_wrap((16n + (((al_at(code, al_wrap((q + 1n))) >> 3n) & 7n) | (((rex & 4n) === 0n) ? 0n : 8n))))], 0n, "pxor");
   } else if (((pf === 1n) &&
-    al_truthy(member(
-      b,
-      [212n, 219n, 223n, 235n, 239n, 254n, 250n, 251n, 108n, 109n, 98n, 106n, 97n, 105n, 244n, 118n, 102n]
-    )))) {
+    al_truthy((() => {
+      switch (b) {
+        case 212n:
+        case 219n:
+        case 223n:
+        case 235n:
+        case 239n:
+        case 254n:
+        case 250n:
+        case 251n:
+        case 108n:
+        case 109n:
+        case 98n:
+        case 106n:
+        case 97n:
+        case 105n:
+        case 244n:
+        case 118n:
+        case 102n:
+        {
+          return true;
+        }
+        default:
+        {
+          return null;
+        }
+      }
+    })()))) {
     return xclXop(code, p0, q, end, rex, 0n, 16n, 0n, "sse", null, null, null);
   } else if ((((pf === 1n) || (pf === 4n)) && (b === 111n))) {
     return xclXop(code, p0, q, end, rex, 1n, 16n, 0n, "movdqu", null, null, null);
@@ -3231,7 +3285,28 @@ export function xclX860f38(code: string, p0: bigint, q: bigint, end: bigint, pf:
     const b = al_at(code, q);
     if (((b === 246n) && ((pf === 1n) || (pf === 4n)))) {
       return xclX86Adx(code, p0, q, end, pf, rex);
-    } else if (((pf === 1n) && al_truthy(member(b, [0n, 220n, 221n, 222n, 223n, 4n, 11n, 28n, 29n, 30n])))) {
+    } else if (((pf === 1n) &&
+      al_truthy((() => {
+        switch (b) {
+          case 0n:
+          case 220n:
+          case 221n:
+          case 222n:
+          case 223n:
+          case 4n:
+          case 11n:
+          case 28n:
+          case 29n:
+          case 30n:
+          {
+            return true;
+          }
+          default:
+          {
+            return null;
+          }
+        }
+      })()))) {
       return xclXop(code, p0, q, end, rex, 0n, 16n, 0n, "sse38", null, null, null);
     } else if (((pf === 1n) && (b === 219n))) {
       return xclXop(code, p0, q, end, rex, 1n, 16n, 0n, "aesimc", null, null, null);
@@ -3255,7 +3330,21 @@ export function xclX860f3a(code: string, p0: bigint, q: bigint, end: bigint, pf:
     return xclBad(0n, "truncated");
   } else {
     const b = al_at(code, q);
-    if (((pf === 1n) && al_truthy(member(b, [15n, 68n, 14n])))) {
+    if (((pf === 1n) &&
+      al_truthy((() => {
+        switch (b) {
+          case 15n:
+          case 68n:
+          case 14n:
+          {
+            return true;
+          }
+          default:
+          {
+            return null;
+          }
+        }
+      })()))) {
       return xclXop(code, p0, q, end, rex, 0n, 16n, 1n, "sse3a", null, null, null);
     } else if (((pf === 1n) && (b === 223n))) {
       return xclXop(code, p0, q, end, rex, 1n, 16n, 1n, "aeskeygenassist", null, null, null);
@@ -3302,48 +3391,57 @@ export function xclVk(n: bigint, l: bigint): unknown {
  */
 export function xclVexForm(mm: bigint, pp: bigint, o: bigint): bigint {
   if (((mm === 1n) && (pp === 1n))) {
-    if (al_truthy(member(
-      o,
-      [
-        212n,
-        219n,
-        223n,
-        235n,
-        239n,
-        254n,
-        250n,
-        251n,
-        108n,
-        109n,
-        98n,
-        106n,
-        97n,
-        105n,
-        244n,
-        118n,
-        102n,
-        252n,
-        213n,
-        214n
-      ]
-    ))) {
-      if ((o === 214n)) {
-        return 4n;
-      } else {
+    switch (o) {
+      case 212n:
+      case 219n:
+      case 223n:
+      case 235n:
+      case 239n:
+      case 254n:
+      case 250n:
+      case 251n:
+      case 108n:
+      case 109n:
+      case 98n:
+      case 106n:
+      case 97n:
+      case 105n:
+      case 244n:
+      case 118n:
+      case 102n:
+      case 252n:
+      case 213n:
+      {
         return 1n;
       }
-    } else if (((o === 111n) || (o === 112n))) {
-      return 2n;
-    } else if (al_truthy(member(o, [113n, 114n, 115n]))) {
-      return 3n;
-    } else if ((o === 127n)) {
-      return 4n;
-    } else if ((o === 110n)) {
-      return 9n;
-    } else if ((o === 126n)) {
-      return 10n;
-    } else {
-      return 0n;
+      case 214n:
+      case 127n:
+      {
+        return 4n;
+      }
+      case 111n:
+      case 112n:
+      {
+        return 2n;
+      }
+      case 113n:
+      case 114n:
+      case 115n:
+      {
+        return 3n;
+      }
+      case 110n:
+      {
+        return 9n;
+      }
+      case 126n:
+      {
+        return 10n;
+      }
+      default:
+      {
+        return 0n;
+      }
     }
   } else if (((mm === 1n) && (pp === 2n))) {
     if (((o === 111n) || (o === 126n))) {
@@ -3364,56 +3462,82 @@ export function xclVexForm(mm: bigint, pp: bigint, o: bigint): bigint {
       return 0n;
     }
   } else if (((mm === 2n) && (pp === 1n))) {
-    if (al_truthy(member(
-      o,
-      [
-        0n,
-        220n,
-        221n,
-        222n,
-        223n,
-        40n,
-        64n,
-        54n,
-        69n,
-        70n,
-        71n,
-        11n,
-        43n,
-        57n,
-        59n,
-        61n,
-        63n,
-        62n,
-        4n,
-        28n,
-        29n,
-        30n
-      ]
-    ))) {
-      return 1n;
-    } else if (al_truthy(member(o, [88n, 89n, 90n, 37n, 24n, 25n, 32n, 33n, 35n, 36n]))) {
-      return 2n;
-    } else if ((o === 23n)) {
-      return 5n;
-    } else {
-      return 0n;
+    switch (o) {
+      case 0n:
+      case 220n:
+      case 221n:
+      case 222n:
+      case 223n:
+      case 40n:
+      case 64n:
+      case 54n:
+      case 69n:
+      case 70n:
+      case 71n:
+      case 11n:
+      case 43n:
+      case 57n:
+      case 59n:
+      case 61n:
+      case 63n:
+      case 62n:
+      case 4n:
+      case 28n:
+      case 29n:
+      case 30n:
+      {
+        return 1n;
+      }
+      case 88n:
+      case 89n:
+      case 90n:
+      case 37n:
+      case 24n:
+      case 25n:
+      case 32n:
+      case 33n:
+      case 35n:
+      case 36n:
+      {
+        return 2n;
+      }
+      case 23n:
+      {
+        return 5n;
+      }
+      default:
+      {
+        return 0n;
+      }
     }
   } else if (((mm === 2n) && (pp === 0n) && (o === 242n))) {
     return 7n;
   } else if (((mm === 2n) && (pp === 3n) && (o === 246n))) {
     return 8n;
   } else if (((mm === 3n) && (pp === 1n))) {
-    if (al_truthy(member(o, [15n, 68n, 70n, 56n, 2n, 14n, 0n, 1n]))) {
-      if ((o <= 1n)) {
+    switch (o) {
+      case 0n:
+      case 1n:
+      {
         return 2n;
-      } else {
+      }
+      case 15n:
+      case 68n:
+      case 70n:
+      case 56n:
+      case 2n:
+      case 14n:
+      {
         return 1n;
       }
-    } else if ((o === 57n)) {
-      return 4n;
-    } else {
-      return 0n;
+      case 57n:
+      {
+        return 4n;
+      }
+      default:
+      {
+        return 0n;
+      }
     }
   } else if (((mm === 3n) && (pp === 3n) && (o === 240n))) {
     return 6n;
@@ -3546,22 +3670,66 @@ export function xclEvexForm(mm: bigint, pp: bigint, o: bigint, ll: bigint, w: bi
   const fv = al_wrap((16n << (ll & 63n)));
   const w1 = al_bool((!(w === 0n)));
   if (((mm === 1n) && (pp === 1n))) {
-    if (al_truthy(member(o, [239n, 254n, 212n, 219n, 235n, 223n, 108n, 109n, 98n, 106n, 244n, 250n, 251n]))) {
-      return cons(1n, fv);
-    } else if (((o === 111n) || (o === 112n))) {
-      return cons(2n, fv);
-    } else if (al_truthy(member(o, [113n, 114n, 115n]))) {
-      return cons(3n, fv);
-    } else if ((o === 127n)) {
-      return cons(4n, fv);
-    } else if (((o === 214n) && (ll === 0n) && al_truthy(w1))) {
-      return cons(4n, 8n);
-    } else if (((o === 110n) && (ll === 0n))) {
-      return cons(9n, (al_truthy(w1) ? 8n : 4n));
-    } else if (((o === 126n) && (ll === 0n))) {
-      return cons(10n, (al_truthy(w1) ? 8n : 4n));
-    } else {
-      return cons(0n, 0n);
+    switch (o) {
+      case 239n:
+      case 254n:
+      case 212n:
+      case 219n:
+      case 235n:
+      case 223n:
+      case 108n:
+      case 109n:
+      case 98n:
+      case 106n:
+      case 244n:
+      case 250n:
+      case 251n:
+      {
+        return cons(1n, fv);
+      }
+      case 111n:
+      case 112n:
+      {
+        return cons(2n, fv);
+      }
+      case 113n:
+      case 114n:
+      case 115n:
+      {
+        return cons(3n, fv);
+      }
+      case 127n:
+      {
+        return cons(4n, fv);
+      }
+      case 214n:
+      {
+        if (((ll === 0n) && al_truthy(w1))) {
+          return cons(4n, 8n);
+        } else {
+          return cons(0n, 0n);
+        }
+      }
+      case 110n:
+      {
+        if ((ll === 0n)) {
+          return cons(9n, (al_truthy(w1) ? 8n : 4n));
+        } else {
+          return cons(0n, 0n);
+        }
+      }
+      case 126n:
+      {
+        if ((ll === 0n)) {
+          return cons(10n, (al_truthy(w1) ? 8n : 4n));
+        } else {
+          return cons(0n, 0n);
+        }
+      }
+      default:
+      {
+        return cons(0n, 0n);
+      }
     }
   } else if (((mm === 1n) && (pp === 2n))) {
     if ((o === 111n)) {
@@ -3574,32 +3742,85 @@ export function xclEvexForm(mm: bigint, pp: bigint, o: bigint, ll: bigint, w: bi
       return cons(0n, 0n);
     }
   } else if (((mm === 2n) && (pp === 1n))) {
-    if (al_truthy(member(o, [0n, 220n, 221n, 222n, 223n, 64n, 180n, 181n]))) {
-      return cons(1n, fv);
-    } else if (((o === 88n) && (!al_truthy(w1)))) {
-      return cons(2n, 4n);
-    } else if (((o === 89n) && al_truthy(w1))) {
-      return cons(2n, 8n);
-    } else if (((o === 90n) && (ll > 0n))) {
-      return cons(2n, 16n);
-    } else {
-      return cons(0n, 0n);
+    switch (o) {
+      case 0n:
+      case 220n:
+      case 221n:
+      case 222n:
+      case 223n:
+      case 64n:
+      case 180n:
+      case 181n:
+      {
+        return cons(1n, fv);
+      }
+      case 88n:
+      {
+        if ((!al_truthy(w1))) {
+          return cons(2n, 4n);
+        } else {
+          return cons(0n, 0n);
+        }
+      }
+      case 89n:
+      {
+        if (al_truthy(w1)) {
+          return cons(2n, 8n);
+        } else {
+          return cons(0n, 0n);
+        }
+      }
+      case 90n:
+      {
+        if ((ll > 0n)) {
+          return cons(2n, 16n);
+        } else {
+          return cons(0n, 0n);
+        }
+      }
+      default:
+      {
+        return cons(0n, 0n);
+      }
     }
   } else if (((mm === 3n) && (pp === 1n))) {
-    if (al_truthy(member(o, [68n, 37n, 67n, 3n, 15n]))) {
-      return cons(1n, fv);
-    } else if (((o === 0n) && (ll > 0n) && al_truthy(w1))) {
-      return cons(2n, fv);
-    } else if ((o === 56n)) {
-      return cons(1n, 16n);
-    } else if ((o === 58n)) {
-      return cons(1n, 32n);
-    } else if ((o === 57n)) {
-      return cons(4n, 16n);
-    } else if ((o === 59n)) {
-      return cons(4n, 32n);
-    } else {
-      return cons(0n, 0n);
+    switch (o) {
+      case 68n:
+      case 37n:
+      case 67n:
+      case 3n:
+      case 15n:
+      {
+        return cons(1n, fv);
+      }
+      case 0n:
+      {
+        if (((ll > 0n) && al_truthy(w1))) {
+          return cons(2n, fv);
+        } else {
+          return cons(0n, 0n);
+        }
+      }
+      case 56n:
+      {
+        return cons(1n, 16n);
+      }
+      case 58n:
+      {
+        return cons(1n, 32n);
+      }
+      case 57n:
+      {
+        return cons(4n, 16n);
+      }
+      case 59n:
+      {
+        return cons(4n, 32n);
+      }
+      default:
+      {
+        return cons(0n, 0n);
+      }
     }
   } else {
     return cons(0n, 0n);
@@ -3886,28 +4107,28 @@ export function xclReport(arch: string, sym_2: string, r: unknown, size: bigint)
 
 /**
  * Verify every required AArch64 TC/outlined trampoline helper in `hs` against its policy (`pk 7` or `pk 8`,
- * transitively) before trusting its summary.
+ * transitively) before trusting its summary. Reuses `asym-all` on non-`ET_REL` ELFs.
  */
 // local
-function xclCheckTcHelpers(s: string, arch: string, syms: unknown, relas: unknown, etRel: boolean, sym_2: string, hs: unknown, acc: unknown): unknown {
+function xclCheckTcHelpers(s: string, arch: string, syms: unknown, relas: unknown, etRel: boolean, sym_2: string, hs: unknown, acc: unknown, emap: unknown, smap: unknown, asymAll: unknown): unknown {
   if ((hs === null)) {
     return reverse(acc);
   } else {
     const hnm = head(hs);
     const he = (syms.get(hnm) ?? null);
-    const hpol = xclPolicy(arch, hnm);
+    const hpol = xclPolicyWith(arch, hnm, emap, smap);
     if (((he === null) || (!vecp(he)) || (hpol === null))) {
       return xclCheckTcHelpers(s, arch, syms, relas, etRel, sym_2, tail(hs), cons(
         (sym_2 + ": required helper " + hnm + " missing or invalid in ELF (cannot trust summary)"),
         acc
-      ));
+      ), emap, smap, asymAll);
     } else {
       const hsh = ((al_len(he) > 3n) ? al_at(he, 3n) : -1n);
-      const hasym = xclAddrSymMapSec(syms, (al_truthy(etRel) ? hsh : -1n));
+      const hasym = (al_truthy(etRel) ? xclAddrSymMapSec(syms, hsh) : asymAll);
       const hr = xclAuditEx(s, al_at(he, 0n), al_at(he, 2n), al_at(he, 1n), arch, hnm, hpol, hasym, relas, hsh);
       const sub = (
         (al_truthy(al_at(hr, 0n)) && (al_len(hr) > 4n) && pairp(al_at(hr, 4n)))
-          ? xclCheckTcHelpers(s, arch, syms, relas, etRel, hnm, al_at(hr, 4n), null)
+          ? xclCheckTcHelpers(s, arch, syms, relas, etRel, hnm, al_at(hr, 4n), null, emap, smap, asymAll)
           : null
       );
       const acc1 = (
@@ -3919,14 +4140,14 @@ function xclCheckTcHelpers(s: string, arch: string, syms: unknown, relas: unknow
           )
           : cons((sym_2 + ": called helper " + hnm + " failed helper verification (fail closed)"), acc)
       );
-      return xclCheckTcHelpers(s, arch, syms, relas, etRel, sym_2, tail(hs), acc1);
+      return xclCheckTcHelpers(s, arch, syms, relas, etRel, sym_2, tail(hs), acc1, emap, smap, asymAll);
     }
   }
 }
 
 /** Audit each name of names found in syms; missing names fail when required. */
 /** @caps !io */
-export function xclRunSyms(s: string, arch: string, syms: unknown, relas: unknown, etRel: boolean, names: unknown, req: boolean, ok: boolean, cnt: bigint): [boolean, bigint] {
+export function xclRunSyms(s: string, arch: string, syms: unknown, relas: unknown, etRel: boolean, names: unknown, req: boolean, ok: boolean, cnt: bigint, emap: unknown, smap: unknown, asymAll: unknown): [boolean, bigint] {
   if ((names === null)) {
     return cons(ok, cnt);
   } else {
@@ -3935,19 +4156,19 @@ export function xclRunSyms(s: string, arch: string, syms: unknown, relas: unknow
     if ((e === null)) {
       if (al_truthy(req)) {
         print(("CT-LEAF FAIL " + arch + " " + nm + ": symbol not found"));
-        return xclRunSyms(s, arch, syms, relas, etRel, tail(names), req, null, cnt);
+        return xclRunSyms(s, arch, syms, relas, etRel, tail(names), req, null, cnt, emap, smap, asymAll);
       } else {
-        return xclRunSyms(s, arch, syms, relas, etRel, tail(names), req, ok, cnt);
+        return xclRunSyms(s, arch, syms, relas, etRel, tail(names), req, ok, cnt, emap, smap, asymAll);
       }
     } else if (al_eq(e, sym("dup"))) {
       print(("CT-LEAF FAIL " + arch + " " + nm + ": duplicate executable symbol definitions"));
-      return xclRunSyms(s, arch, syms, relas, etRel, tail(names), req, null, al_wrap((cnt + 1n)));
+      return xclRunSyms(s, arch, syms, relas, etRel, tail(names), req, null, al_wrap((cnt + 1n)), emap, smap, asymAll);
     } else if (al_eq(e, sym("bad"))) {
       print(("CT-LEAF FAIL " + arch + " " + nm + ": symbol failed executable PT_LOAD/section validation"));
-      return xclRunSyms(s, arch, syms, relas, etRel, tail(names), req, null, al_wrap((cnt + 1n)));
+      return xclRunSyms(s, arch, syms, relas, etRel, tail(names), req, null, al_wrap((cnt + 1n)), emap, smap, asymAll);
     } else {
       const pol = (() => {
-        const p = xclPolicy(arch, nm);
+        const p = xclPolicyWith(arch, nm, emap, smap);
         if ((p === null)) {
           return [2n, 0n];
         } else {
@@ -3955,11 +4176,11 @@ export function xclRunSyms(s: string, arch: string, syms: unknown, relas: unknow
         }
       })();
       const shndx = ((al_len(e) > 3n) ? al_at(e, 3n) : -1n);
-      const asym = xclAddrSymMapSec(syms, (al_truthy(etRel) ? shndx : -1n));
+      const asym = (al_truthy(etRel) ? xclAddrSymMapSec(syms, shndx) : asymAll);
       const r0 = xclAuditEx(s, al_at(e, 0n), al_at(e, 2n), al_at(e, 1n), arch, nm, pol, asym, relas, shndx);
       const herrs = (
         ((al_len(r0) > 4n) && pairp(al_at(r0, 4n)))
-          ? xclCheckTcHelpers(s, arch, syms, relas, etRel, nm, al_at(r0, 4n), null)
+          ? xclCheckTcHelpers(s, arch, syms, relas, etRel, nm, al_at(r0, 4n), null, emap, smap, asymAll)
           : null
       );
       const r = (
@@ -3967,7 +4188,7 @@ export function xclRunSyms(s: string, arch: string, syms: unknown, relas: unknow
           ? r0
           : [null, xavAppendFast(al_at(r0, 1n), herrs), al_at(r0, 2n), al_at(r0, 3n)]
       );
-      return xclRunSyms(s, arch, syms, relas, etRel, tail(names), req, (al_truthy(xclReport(arch, nm, r, al_at(e, 2n))) ? ok : null), al_wrap((cnt + 1n)));
+      return xclRunSyms(s, arch, syms, relas, etRel, tail(names), req, (al_truthy(xclReport(arch, nm, r, al_at(e, 2n))) ? ok : null), al_wrap((cnt + 1n)), emap, smap, asymAll);
     }
   }
 }
@@ -3994,10 +4215,13 @@ export function xclRunElf(path: string, want: unknown): boolean {
       const syms = al_at(pe, 1n);
       const relas = al_at(pe, 2n);
       const etRel = (vecp(relas) && al_bool((al_at(relas, 0n) === 1n)));
+      const emap = xclX64EccMap();
+      const smap = xclShimOpsMap();
+      const asymAll = (al_truthy(etRel) ? null : xclAddrSymMapSec(syms, -1n));
       const r = (
         (want === null)
-          ? xclRunSyms(s, arch, syms, relas, etRel, xclKnownLeaves(arch), null, true, 0n)
-          : xclRunSyms(s, arch, syms, relas, etRel, want, true, true, 0n)
+          ? xclRunSyms(s, arch, syms, relas, etRel, xclKnownLeaves(arch), null, true, 0n, emap, smap, asymAll)
+          : xclRunSyms(s, arch, syms, relas, etRel, want, true, true, 0n, emap, smap, asymAll)
       );
       print(("CT-LEAF SUMMARY " + arch + " " + path + ": " + al_str(r[1]) + " leaves audited, " + (al_truthy(r[0]) ? "all pass" : "FAIL")));
       return (al_truthy(r[0]) ? al_bool((r[1] > 0n)) : null);

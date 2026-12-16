@@ -472,14 +472,6 @@ template <typename M, typename K> inline auto al_del(const M& m, const K& k) {
     return AlMap{};
   } else { (void)m; (void)k; return AlMap{}; }
 }
-template <typename M> inline auto al_map_keys(const M& m) {
-  using DM = std::decay_t<M>;
-  if constexpr (requires { typename DM::key_type; }) {
-    std::vector<typename DM::key_type> out; out.reserve(m.size());
-    for (const auto& kv : m) out.push_back(kv.first);
-    return out;
-  } else { (void)m; return std::vector<AlVal>{}; }
-}
 [[noreturn]] inline AlVal al_big_int(const char* s) { throw std::overflow_error(std::string("Alien integer literal ") + s + " exceeds the C++20 view's 64-bit range"); }
 
 [[nodiscard]] AlVal xca_wrap64(auto u);
@@ -558,7 +550,7 @@ template <typename M> inline auto al_map_keys(const M& m) {
   const auto rs = xct_rs(b);
   if ((!al_is_null(rs)) &&
     al_has(rs, "tcb") &&
-    (xav_list_len(al_map_keys(rs)) == int64_t{1}) &&
+    (al_len(rs) == int64_t{1}) &&
     al_is_int(xct_po(b)) &&
     al_is_null(xct_so(b))) {
     return xcb_fx_add(xct_po(b), disp);

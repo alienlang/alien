@@ -541,7 +541,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 using XctAmap = std::unordered_map<AlVal, AlVal>;
 
 [[nodiscard]] bool xct_known_p(auto v);
-[[nodiscard]] bool xct_same_p(auto a, auto b);
 [[nodiscard]] AlVal xct_lb_sub(auto a, auto b, bool sub_p, auto r);
 [[nodiscard]] bool xct_nfx_k_p(auto a, auto b);
 [[nodiscard]] int64_t xct_tz(AlVal v, int64_t i);
@@ -549,7 +548,6 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
 [[nodiscard]] std::tuple<AlVal, AlVal> xct_rg_read_word(XaiCfgMap c, XaiStrList ids, auto objrel, int64_t w);
 [[nodiscard]] XaiCfgMap xct_rg_join_loop(XaiCfgMap c, XaiStrList ids, auto objrel, auto s, auto fx);
 [[nodiscard]] XaiCfgMap xct_hp_join_all(XaiCfgMap c, auto s, auto fx);
-[[nodiscard]] XaiCfgMap xct_rg_write_all(XaiCfgMap c, XaiStrList ids, auto s, auto fx);
 [[nodiscard]] XaiCfgMap xct_fld_kill(XaiCfgMap c, std::string id);
 [[nodiscard]] AlVal xct_fld_load(XaiCfgMap c, XaiStrList ids, auto objrel, int64_t w);
 [[nodiscard]] bool xct_tc_val_slot_p(int64_t off);
@@ -576,7 +574,7 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
 [[nodiscard]] std::tuple<AlVal, AlVal> xct_rt_modexp(XaiCfgMap c, std::string name, std::vector<AlVal> args, std::string site, std::string where);
 [[nodiscard]] AlVal xct_hash_ln(std::string name, auto a3);
 [[nodiscard]] int64_t xct_last_colon(std::string s, int64_t i);
-[[nodiscard]] AlVal xct_parse_idx_list(std::string s, int64_t i, int64_t acc, bool have, std::vector<AlVal> out, XctAmap ovr);
+[[nodiscard]] AlVal xct_parse_idx_list(std::string s, int64_t i, int64_t acc, bool have, std::vector<AlVal> out, XctAmap seen, XctAmap ovr);
 [[nodiscard]] bool xct_struct_open_p(std::string s, int64_t i);
 [[nodiscard]] AlVal xct_parse_struct(std::string s, int64_t i);
 [[nodiscard]] AlVal xct_parse_fields(std::string s, int64_t i, auto mode, std::vector<AlVal> acc);
@@ -590,6 +588,7 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
 [[nodiscard]] AlVal xct_ssa_err(std::vector<AlVal> blocks);
 [[nodiscard]] AlVal xct_ssa_names_err(std::vector<AlVal> names, XctAmap seen);
 [[nodiscard]] AlVal xct_tag0_refine(XaiCfgMap c, std::string n, auto v);
+[[nodiscard]] std::vector<AlVal> xct_cars_push(std::vector<AlVal> xs, std::vector<AlVal> acc);
 [[nodiscard]] std::vector<AlVal> xct_cars(std::vector<AlVal> xs, std::vector<AlVal> acc);
 [[nodiscard]] bool xct_word_ty_p(std::string ty);
 [[nodiscard]] bool xct_idx_nn_p(XaiCfgMap c, auto x, auto idx);
@@ -785,13 +784,9 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
   if (al_is_null(a) || al_is_null(b)) {
     return nullptr;
   } else {
-    const auto u = xav_list_fold(
-      [=](auto acc, auto k) -> AlVal {
-        return al_put(acc, k, true);
-      },
-      a,
-      al_map_keys(b)
-    );
+    const auto u = al_map_fold([=](auto acc, auto k, [[maybe_unused]] auto _v) -> AlVal {
+      return al_put(acc, k, true);
+    }, a, b);
     if (al_len(u) > int64_t{8}) {
       return nullptr;
     } else {
@@ -1025,7 +1020,7 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
     return b;
   } else if (al_is_null(b)) {
     return a;
-  } else if (xct_same_p(a, b)) {
+  } else if (al_truthy(xct_same_p(a, b))) {
     return a;
   } else {
     const auto so_a = xct_so(a);
@@ -1108,11 +1103,6 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
   } else {
     return al_cat((al_truthy(xct_s(v)) ? "S" : "P"), al_str(xct_kz(v)), "/", al_str(xct_ko(v)), (al_truthy(xct_hz(v)) ? "h" : ""), (al_truthy(xct_fx(v)) ? "f" : ""), xct_rs_ser(xct_rs(v)), al_if(al_is_null(xct_so(v)), [&]() { return ""; }, [&]() { return al_cat("@", al_str(xct_so(v))); }), (al_truthy(xct_nn(v)) ? "n" : ""), al_if(al_is_null(xct_po(v)), [&]() { return ""; }, [&]() { return al_cat("p", al_str(xct_po(v))); }), al_if(al_is_null(xct_ln(v)), [&]() { return ""; }, [&]() { return al_cat("l", al_str(al_map_keys(xct_ln(v)))); }), (al_truthy(xct_sm(v)) ? "q" : ""), al_if(al_is_null(xct_lb(v)), [&]() { return ""; }, [&]() { return al_cat("b", al_str(xct_lb(v))); }), al_if(al_is_null(xct_uub(v)), [&]() { return ""; }, [&]() { return al_cat("u", al_str(xct_uub(v))); }), al_if(al_is_null(xct_zct(v)), [&]() { return ""; }, [&]() { return al_cat("z", al_str(xct_zct(v))); }));
   }
-}
-
-/// True when two abstract values are identical.
-[[nodiscard]] bool xct_same_p(auto a, auto b) {
-  return al_equal(xct_ser(a), xct_ser(b));
 }
 
 /// Bitwise and: drops pointer provenance by adding "unk" whenever either operand carries a region set or stack offset.
@@ -1803,13 +1793,13 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
     (objrel >= int64_t{0}) &&
     ((objrel & int64_t{7}) == int64_t{0}) &&
     (!al_is_null(xct_rs(base))) &&
-    al_truthy(xav_list_all_p(
-      [=](std::string id) -> bool {
-        const auto k = al_at_c<3>(xct_rg_get(c, id));
-        return (xct_meta_kind_p(k) && (objrel < xct_meta_end(k)));
-      },
-      al_map_keys(xct_rs(base))
-    )));
+    al_truthy(al_map_fold([=](bool ok, std::string id, [[maybe_unused]] auto _v) -> bool {
+      return (ok &&
+        al_truthy([&]() -> AlVal {
+          const auto k = al_at_c<3>(xct_rg_get(c, id));
+          return (xct_meta_kind_p(k) && (objrel < xct_meta_end(k)));
+        }()));
+    }, true, xct_rs(base))));
 }
 
 /// Tag an untainted aligned metadata word load as non-negative, and as a fixnum length/capacity word when objrel >= 8.
@@ -1821,13 +1811,9 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
   }
 }
 
-/// Region ids of a base value; a non-pointer base is unattributed.
+/// Region ids of a base value; a non-pointer base is unattributed (no `map-keys` sort).
 [[nodiscard]] XaiStrList xct_base_ids(auto base) {
-  if (al_is_null(xct_rs(base))) {
-    return al_list("unk");
-  } else {
-    return al_map_keys(xct_rs(base));
-  }
+  return xct_add_base_ids(base, nullptr);
 }
 
 /// Read through base: returns (values s fx). Unattributed regions read as secret. A region-wide read of an inline
@@ -1973,7 +1959,10 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
     }();
     const auto c2 = [&]() -> AlVal {
       if (al_equal(id, "unk")) {
-        const auto cu0 = xct_rg_write_all(c1, al_map_keys(al_get(c1, "store")), s, fx);
+        const auto cu0 = al_map_fold([=](XaiCfgMap acc, std::string sid, [[maybe_unused]] auto _r) -> XaiCfgMap {
+          const auto sr = xct_rg_get(acc, sid);
+          return xct_rg_put(xct_fld_kill(acc, sid), sid, s, s, fx, al_at_c<3>(sr));
+        }, c1, al_get(c1, "store"));
         const auto cu = al_if(al_truthy(al_get(cu0, "unkdhdr")), [&]() { return cu0; }, [&]() { return al_put(al_put(cu0, "unkdhdr", true), "sver", al_fx_add(al_map_get_or(cu0, "sver", int64_t{0}), int64_t{1})); });
         if (al_truthy(s) && (!(al_truthy(al_get(cu, "unkst"))))) {
           return al_put(al_put(cu, "unkst", true), "sver", al_fx_add(al_map_get_or(cu, "sver", int64_t{0}), int64_t{1}));
@@ -1995,17 +1984,13 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
 
 /// Join a store through the heap pointer into every inline bump object region, dropping their field slots.
 [[nodiscard]] XaiCfgMap xct_hp_join_all(XaiCfgMap c, auto s, auto fx) {
-  return xav_list_fold(
-    [=](XaiCfgMap acc, std::string id) -> XaiCfgMap {
-      if (al_truthy(xav_str_starts_with_p(id, "hp@"))) {
-        return xct_rg_put(xct_fld_kill(acc, id), id, s, s, fx, "obj");
-      } else {
-        return acc;
-      }
-    },
-    c,
-    al_map_keys(al_get(c, "store"))
-  );
+  return al_map_fold([=](XaiCfgMap acc, std::string id, [[maybe_unused]] auto _r) -> XaiCfgMap {
+    if (al_truthy(xav_str_starts_with_p(id, "hp@"))) {
+      return xct_rg_put(xct_fld_kill(acc, id), id, s, s, fx, "obj");
+    } else {
+      return acc;
+    }
+  }, c, al_get(c, "store"));
 }
 
 /// A store through an unattributed pointer may alias every region: join into all of them and drop all field slots.
@@ -2066,7 +2051,7 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
     const auto m = al_get(al_get(c, "fld"), id);
     const auto old = al_get(m, off);
     const auto nv = xct_join(old, v);
-    if ((!al_is_null(old)) && xct_same_p(old, nv)) {
+    if ((!al_is_null(old)) && al_truthy(xct_same_p(old, nv))) {
       return c;
     } else {
       return al_put(al_put(c, "fld", al_put(al_get(c, "fld"), id, al_put(m, off, nv))), "sver", al_fx_add(al_map_get_or(c, "sver", int64_t{0}), int64_t{1}));
@@ -2244,13 +2229,13 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
   } else if (al_is_null(xct_rs(v))) {
     return false;
   } else {
-    return al_truthy(xav_list_any_p(
-      [=](std::string id) -> bool {
-        const auto r = xct_rg_get(c, id);
-        return ((!al_is_null(al_at_c<0>(r))) || (!al_is_null(al_at_c<1>(r))));
-      },
-      al_map_keys(xct_rs(v))
-    ));
+    return al_truthy(al_map_fold([=](bool hit, std::string id, [[maybe_unused]] auto _v) -> bool {
+      return (hit ||
+        al_truthy([&]() -> AlVal {
+          const auto r = xct_rg_get(c, id);
+          return ((!al_is_null(al_at_c<0>(r))) || (!al_is_null(al_at_c<1>(r))));
+        }()));
+    }, nullptr, xct_rs(v)));
   }
 }
 
@@ -2319,7 +2304,7 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
   return ((!al_truthy(xct_s(v))) &&
     (!al_is_null(xct_rs(v))) &&
     al_has(xct_rs(v), "hp") &&
-    (al_len(al_map_keys(xct_rs(v))) == int64_t{1}));
+    (al_len(xct_rs(v)) == int64_t{1}));
 }
 
 /// True when v is the fresh pinned heap pointer: a copy of it starts a new object that no other pointer reaches.
@@ -2652,23 +2637,17 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
 /// True when every region v may point into has a proven O(1) raw-buffer layout (str, i64vec or sbuf).
 [[nodiscard]] bool xct_base_meta_p(XaiCfgMap c, auto v) {
   return ((!al_is_null(xct_rs(v))) &&
-    al_truthy(xav_list_all_p(
-      [=](std::string id) -> bool {
-        return xct_meta_kind_p(al_at_c<3>(xct_rg_get(c, id)));
-      },
-      al_map_keys(xct_rs(v))
-    )));
+    al_truthy(al_map_fold([=](bool ok, std::string id, [[maybe_unused]] auto _v) -> bool {
+      return (ok && xct_meta_kind_p(al_at_c<3>(xct_rg_get(c, id))));
+    }, true, xct_rs(v))));
 }
 
 /// True when every region v may point into is proven to be an i64-vec.
 [[nodiscard]] bool xct_base_i64vec_p(XaiCfgMap c, auto v) {
   return ((!al_is_null(xct_rs(v))) &&
-    al_truthy(xav_list_all_p(
-      [=](std::string id) -> bool {
-        return al_equal(al_at_c<3>(xct_rg_get(c, id)), "i64vec");
-      },
-      al_map_keys(xct_rs(v))
-    )));
+    al_truthy(al_map_fold([=](bool ok, std::string id, [[maybe_unused]] auto _v) -> bool {
+      return (ok && al_equal(al_at_c<3>(xct_rg_get(c, id)), "i64vec"));
+    }, true, xct_rs(v))));
 }
 
 /// Apply the CT summary of a reading helper class (len, at, bytes) to args. The O(1) len/at summaries apply only
@@ -3041,7 +3020,7 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
   }();
   const auto ids = xav_list_fold(
     [=](std::vector<AlVal> acc, auto v) -> std::vector<AlVal> {
-      return al_append(xct_base_ids(v), acc);
+      return xct_add_base_ids(v, acc);
     },
     nullptr,
     srcs
@@ -3087,22 +3066,14 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
   if (al_is_null(a) || al_is_null(b)) {
     return nullptr;
   } else {
-    return xav_list_fold(
-      [=](auto acc, auto x) -> AlVal {
-        return xct_ln_join(
-          acc,
-          xav_list_fold(
-            [=](auto m, auto y) -> AlVal {
-              return al_put(m, al_fx_add(x, y), true);
-            },
-            AlMap{},
-            al_map_keys(b)
-          )
-        );
-      },
-      AlMap{},
-      al_map_keys(a)
-    );
+    return al_map_fold([=](auto acc, int64_t x, [[maybe_unused]] auto _vx) -> AlVal {
+      return xct_ln_join(
+        acc,
+        al_map_fold([=](auto m, int64_t y, [[maybe_unused]] auto _vy) -> AlVal {
+          return al_put(m, al_fx_add(x, y), true);
+        }, AlMap{}, b)
+      );
+    }, AlMap{}, a);
   }
 }
 
@@ -3118,14 +3089,10 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
   } else {
     const auto s = al_shr(xct_ko(a1), int64_t{3});
     const auto e = al_shr(xct_ko(a2), int64_t{3});
-    return xav_list_fold(
-      [=](auto m, int64_t n) -> AlVal {
-        const auto d = al_fx_sub(al_if((e < n), [&]() { return e; }, [&]() { return n; }), al_if((s < n), [&]() { return s; }, [&]() { return n; }));
-        return al_put(m, al_if((d > int64_t{0}), [&]() { return d; }, [&]() { return int64_t{0}; }), true);
-      },
-      AlMap{},
-      al_map_keys(ln)
-    );
+    return al_map_fold([=](auto m, int64_t n, [[maybe_unused]] auto _v) -> AlVal {
+      const auto d = al_fx_sub(al_if((e < n), [&]() { return e; }, [&]() { return n; }), al_if((s < n), [&]() { return s; }, [&]() { return n; }));
+      return al_put(m, al_if((d > int64_t{0}), [&]() { return d; }, [&]() { return int64_t{0}; }), true);
+    }, AlMap{}, ln);
   }
 }
 
@@ -3178,18 +3145,9 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
     where
   );
   const auto [s, fx] = xct_rg_read_loop(c2, xct_base_ids(a0), int64_t{16}, nullptr, true);
-  const auto [so, ofx] = xct_rg_read_loop(
-    c2,
-    al_append(xct_base_ids(a1), xct_base_ids(a2)),
-    int64_t{16},
-    nullptr,
-    true
-  );
-  const auto ms = xct_rg_meta_sec_p(
-    c2,
-    al_append(xct_base_ids(a0), al_append(xct_base_ids(a1), xct_base_ids(a2))),
-    false
-  );
+  const auto o_ids = xct_add_base_ids(a1, xct_base_ids(a2));
+  const auto [so, ofx] = xct_rg_read_loop(c2, o_ids, int64_t{16}, nullptr, true);
+  const auto ms = xct_rg_meta_sec_p(c2, xct_add_base_ids(a0, o_ids), false);
   const auto c3 = al_if(al_truthy(ms), [&]() { return xct_viol(c2, al_cat(where, ": secret vector length or metadata passed to ", name)); }, [&]() { return c2; });
   const auto taint = al_or(s, [&]() -> AlVal { return so; });
   if (al_equal(name, "rt_fbip_i64_vec_pqmul")) {
@@ -3221,13 +3179,7 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
     al_cat("range passed to ", name),
     where
   );
-  const auto [ms, mfx] = xct_rg_read_loop(
-    c2,
-    al_append(xct_base_ids(a0), xct_base_ids(a1)),
-    int64_t{8},
-    nullptr,
-    true
-  );
+  const auto [ms, mfx] = xct_rg_read_loop(c2, xct_add_base_ids(a0, xct_base_ids(a1)), int64_t{8}, nullptr, true);
   const auto [ps, pfx] = xct_rg_read_loop(c2, xct_base_ids(a1), int64_t{16}, nullptr, true);
   const auto [s, fx] = xct_rg_read_loop(c2, xct_base_ids(a0), int64_t{16}, nullptr, true);
   const auto c3 = al_if(al_truthy(ms), [&]() { return xct_viol(c2, al_cat(where, ": secret vector or program length passed to ", name)); }, [&]() { return c2; });
@@ -3417,9 +3369,8 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
       );
     }
   }();
-  const auto ids0 = xct_base_ids(a0);
-  const auto ids2 = xct_base_ids(a2);
-  const auto ids = al_if(al_truthy(p5), [&]() { return al_append(ids0, al_append(ids2, al_append(xct_base_ids(a3), xct_base_ids(a4)))); }, [&]() { return al_append(ids0, ids2); });
+  const auto ids0 = xct_add_base_ids(a0, xct_base_ids(a2));
+  const auto ids = al_if(al_truthy(p5), [&]() { return xct_add_base_ids(a3, xct_add_base_ids(a4, ids0)); }, [&]() { return ids0; });
   const auto ln = [&]() -> AlVal {
     if (xct_known_p(a1) &&
       ((xct_ko(a1) & int64_t{7}) == int64_t{0}) &&
@@ -3476,14 +3427,14 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
       );
     }
   }();
-  const auto ids0 = al_append(xct_base_ids(a0), xct_base_ids(a1));
+  const auto ids0 = xct_add_base_ids(a0, xct_base_ids(a1));
   const auto ids = [&]() -> AlVal {
     if (al_truthy(ecb)) {
       return ids0;
     } else if (al_truthy(cbc) || al_truthy(ctr)) {
-      return al_append(ids0, xct_base_ids(a2));
+      return xct_add_base_ids(a2, ids0);
     } else {
-      return al_append(ids0, al_append(xct_base_ids(a2), xct_base_ids(a3)));
+      return xct_add_base_ids(a2, xct_add_base_ids(a3, ids0));
     }
   }();
   const auto ln = [&]() -> AlVal {
@@ -3492,13 +3443,9 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
     } else if (al_truthy(ctr)) {
       return xct_ln(a2);
     } else if ((!al_truthy(opn)) && (!al_is_null(xct_ln(a3)))) {
-      return xav_list_fold(
-        [=](auto m, int64_t n) -> AlVal {
-          return al_put(m, al_fx_add(n, int64_t{16}), true);
-        },
-        AlMap{},
-        al_map_keys(xct_ln(a3))
-      );
+      return al_map_fold([=](auto m, int64_t n, [[maybe_unused]] auto _v) -> AlVal {
+        return al_put(m, al_fx_add(n, int64_t{16}), true);
+      }, AlMap{}, xct_ln(a3));
     } else {
       return nullptr;
     }
@@ -3577,9 +3524,8 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
     where
   );
   const auto dids = xct_base_ids(a0);
-  const auto pids = al_if(xct_exact_nil_p(a2), [&]() { return nullptr; }, [&]() { return xct_base_ids(a2); });
-  const auto rids = al_if(xct_exact_nil_p(a4), [&]() { return nullptr; }, [&]() { return xct_base_ids(a4); });
-  const auto ids = al_append(dids, al_append(pids, rids));
+  const auto ids1 = al_if(xct_exact_nil_p(a2), [&]() { return dids; }, [&]() { return xct_add_base_ids(a2, dids); });
+  const auto ids = al_if(xct_exact_nil_p(a4), [&]() { return ids1; }, [&]() { return xct_add_base_ids(a4, ids1); });
   const auto fb = xav_str_starts_with_p(name, "rt_fbip_");
   const auto [s, fx] = xct_rg_read_loop(c2, ids, int64_t{16}, nullptr, true);
   const auto ms = xct_rg_meta_sec_p(c2, ids, false);
@@ -3629,7 +3575,7 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
     where
   );
   const auto dids = xct_base_ids(a0);
-  const auto ids = al_append(dids, al_append(xct_base_ids(a3), al_append(xct_base_ids(a4), xct_base_ids(a5))));
+  const auto ids = xct_add_base_ids(a3, xct_add_base_ids(a4, xct_add_base_ids(a5, dids)));
   const auto fb = xav_str_starts_with_p(name, "rt_fbip_");
   const auto ms = xct_rg_meta_sec_p(c2, ids, false);
   const auto c3 = al_if(al_truthy(ms), [&]() { return xct_viol(c2, al_cat(where, ": secret length or metadata passed to ", name)); }, [&]() { return c2; });
@@ -3723,8 +3669,7 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
     }
   }();
   const auto dids = xct_base_ids(a0);
-  const auto sids = xct_base_ids(al_if(opn, [&]() { return a5; }, [&]() { return a6; }));
-  const auto ids = al_append(dids, sids);
+  const auto ids = xct_add_base_ids(al_if(opn, [&]() { return a5; }, [&]() { return a6; }), dids);
   const auto fb = xav_str_starts_with_p(name, "rt_fbip_");
   const auto ms = xct_rg_meta_sec_p(c2, ids, false);
   const auto c3 = al_if(al_truthy(ms), [&]() { return xct_viol(c2, al_cat(where, ": secret length or metadata passed to ", name)); }, [&]() { return c2; });
@@ -3821,7 +3766,7 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
     al_cat("modulus pointer passed to ", name),
     where
   );
-  const auto ids = al_append(xct_base_ids(a0), al_append(xct_base_ids(a1), xct_base_ids(a2)));
+  const auto ids = xct_add_base_ids(a0, xct_add_base_ids(a1, xct_base_ids(a2)));
   const auto [ms, mfx] = xct_rg_read_meta(c1, ids);
   const auto [cs, cfx] = xct_rg_read_loop(c1, ids, int64_t{16}, nullptr, true);
   return std::make_tuple(xct_rg_put(
@@ -3918,6 +3863,7 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
       int64_t{0},
       false,
       {},
+      {},
       {}
     );
     if (al_eq(r, al_sym("bad")) || (!(al_truthy(xct_span_ovr_ok_p(al_head(r), al_tail(r)))))) {
@@ -3958,19 +3904,11 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
   }
 }
 
-/// Parse a comma-separated list of decimal indices with optional kind suffixes (empty allowed); returns
-/// (indices . overrides) or 'bad. Rejects any repeated declaration involving an explicit borrowed span.
-[[nodiscard]] AlVal xct_parse_idx_list(std::string s, int64_t i, int64_t acc, bool have, std::vector<AlVal> out, XctAmap ovr) {
-  const auto in_out = [=](int64_t k) -> bool {
-    return al_truthy(xav_list_any_p(
-      [=](int64_t j) -> bool {
-        return (j == k);
-      },
-      out
-    ));
-  };
+/// Parse a comma-separated list of decimal indices with optional kind suffixes (empty allowed) in O(|s|): returns
+/// (indices . overrides) or 'bad. Rejects any duplicate parameter index (O(1) `seen` map), unknown suffix, or malformed span/struct.
+[[nodiscard]] AlVal xct_parse_idx_list(std::string s, int64_t i, int64_t acc, bool have, std::vector<AlVal> out, XctAmap seen, XctAmap ovr) {
   if (i >= al_len(s)) {
-    if (have && al_truthy(xct_span_entry_p(al_get(ovr, acc))) && al_truthy(in_out(acc))) {
+    if (have && al_has(seen, acc)) {
       return al_sym("bad");
     } else if (have) {
       return al_cons(al_reverse(al_cons(acc, out)), ovr);
@@ -3980,13 +3918,14 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
       return al_sym("bad");
     }
   } else if (al_at(s, i) == int64_t{44}) {
-    if (have && (!(al_truthy(xct_span_entry_p(al_get(ovr, acc))) && al_truthy(in_out(acc))))) {
+    if (have && (!(al_has(seen, acc)))) {
       return xct_parse_idx_list(
         s,
         al_fx_add(i, int64_t{1}),
         int64_t{0},
         false,
         al_cons(acc, out),
+        al_put(seen, acc, true),
         ovr
       );
     } else {
@@ -3999,13 +3938,14 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
       al_fx_add(al_fx_mul(acc, int64_t{10}), al_fx_sub(al_at(s, i), int64_t{48})),
       true,
       out,
+      seen,
       ovr
     );
   } else if (have &&
     (!(al_is_null(xct_suffix_kind(al_at(s, i))))) &&
     ((al_fx_add(i, int64_t{1}) == al_len(s)) ||
       (al_at(s, al_fx_add(i, int64_t{1})) == int64_t{44}))) {
-    if (al_truthy(xct_span_entry_p(al_get(ovr, acc)))) {
+    if (al_has(ovr, acc) || al_has(seen, acc)) {
       return al_sym("bad");
     } else {
       return xct_parse_idx_list(
@@ -4014,6 +3954,7 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
         acc,
         have,
         out,
+        seen,
         al_put(ovr, acc, xct_suffix_kind(al_at(s, i)))
       );
     }
@@ -4023,17 +3964,18 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
     ((al_at(s, al_fx_add(i, int64_t{1})) == int64_t{61}) ||
       (al_at(s, al_fx_add(i, int64_t{1})) == int64_t{64}))) {
     const auto r = xct_parse_span_cap(s, i, acc);
-    if (al_is_pair(r) && (!(al_has(ovr, acc))) && (!al_truthy(in_out(acc)))) {
-      return xct_parse_idx_list(s, al_tail(r), acc, have, out, al_put(ovr, acc, al_head(r)));
+    if (al_is_pair(r) && (!(al_has(ovr, acc))) && (!(al_has(seen, acc)))) {
+      return xct_parse_idx_list(s, al_tail(r), acc, have, out, seen, al_put(ovr, acc, al_head(r)));
     } else {
       return al_sym("bad");
     }
   } else if (have && xct_struct_open_p(s, i)) {
     const auto r = xct_parse_struct(s, i);
     if (al_is_pair(r) &&
-      (!(al_truthy(xct_span_entry_p(al_get(ovr, acc))))) &&
+      (!(al_has(ovr, acc))) &&
+      (!(al_has(seen, acc))) &&
       ((al_tail(r) == al_len(s)) || (al_at(s, al_tail(r)) == int64_t{44}))) {
-      return xct_parse_idx_list(s, al_tail(r), acc, have, out, al_put(ovr, acc, al_head(r)));
+      return xct_parse_idx_list(s, al_tail(r), acc, have, out, seen, al_put(ovr, acc, al_head(r)));
     } else {
       return al_sym("bad");
     }
@@ -4500,19 +4442,25 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
 /// Returns the first error string, or nil.
 [[nodiscard]] AlVal xct_ssa_err(std::vector<AlVal> blocks) {
   return xct_ssa_names_err(
-    xav_list_fold(
+    al_reverse(xav_list_fold(
       [=](std::vector<AlVal> acc, auto b) -> std::vector<AlVal> {
         return xav_list_fold(
           [=](std::vector<AlVal> l, auto ins) -> std::vector<AlVal> {
-            return al_append(xct_cars(al_nth(int64_t{0}, ins), {}), l);
+            return xct_cars_push(al_nth(int64_t{0}, ins), l);
           },
-          al_append(al_at_c<1>(b), acc),
+          xav_list_fold(
+            [=](std::vector<AlVal> l, auto p) -> std::vector<AlVal> {
+              return al_cons(p, l);
+            },
+            acc,
+            al_at_c<1>(b)
+          ),
           al_at_c<2>(b)
         );
       },
       nullptr,
       blocks
-    ),
+    )),
     {}
   );
 }
@@ -4692,8 +4640,9 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
 /// Join av into SSA value name, flagging a change.
 [[nodiscard]] XaiCfgMap xct_def(XaiCfgMap c, std::string name, auto av) {
   const auto old = al_get(al_get(c, "vals"), name);
-  const auto nv = xct_join(old, av);
-  if ((!al_is_null(old)) && xct_same_p(old, nv)) {
+  const auto nv0 = xct_join(old, av);
+  const auto nv = al_if(((!al_is_null(old)) && (al_map_get_or(c, "pass", int64_t{0}) >= int64_t{6})), [&]() { return xct_av_widen_po(old, nv0); }, [&]() { return nv0; });
+  if ((!al_is_null(old)) && al_truthy(xct_same_p(old, nv))) {
     return c;
   } else {
     return al_put(al_put(c, "vals", al_put(al_get(c, "vals"), name, nv)), "chg", true);
@@ -4747,13 +4696,18 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
   ));
 }
 
-/// The cars of a list of pairs, in order.
-[[nodiscard]] std::vector<AlVal> xct_cars(std::vector<AlVal> xs, std::vector<AlVal> acc) {
+/// Push the first element of each pair in `xs` onto `acc` without reversing `acc` (O(|xs|), avoids Theta(I^2) in folds).
+[[nodiscard]] std::vector<AlVal> xct_cars_push(std::vector<AlVal> xs, std::vector<AlVal> acc) {
   if (al_list_empty(xs)) {
-    return al_reverse(acc);
+    return acc;
   } else {
-    return xct_cars(al_tail(xs), al_cons(al_head(al_head(xs)), acc));
+    return xct_cars_push(al_tail(xs), al_cons(al_head(al_head(xs)), acc));
   }
+}
+
+/// The cars of a list of pairs, in order (O(|xs|)).
+[[nodiscard]] std::vector<AlVal> xct_cars(std::vector<AlVal> xs, std::vector<AlVal> acc) {
+  return al_reverse(xct_cars_push(xs, acc));
 }
 
 /// Last element of a list (nil when empty).
@@ -5919,13 +5873,9 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
         al_cat(where, ": call to non-CT-summarized function ", name, " with secret input")
       ), r);
     } else {
-      return std::make_tuple(xav_list_fold(
-        [=](XaiCfgMap acc, std::string id) -> XaiCfgMap {
-          return xct_fld_kill(acc, id);
-        },
-        c2,
-        al_map_keys(al_get(c2, "fld"))
-      ), r);
+      return std::make_tuple(al_map_fold([=](XaiCfgMap acc, std::string id, [[maybe_unused]] auto _v) -> XaiCfgMap {
+        return xct_fld_kill(acc, id);
+      }, c2, al_get(c2, "fld")), r);
     }
   }
 }
@@ -5999,17 +5949,13 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
 /// the edge's extra facts into target bname: the target's entry facts are the intersection over all incoming edges
 /// (absent = not yet reached).
 [[nodiscard]] XaiCfgMap xct_edge_facts(XaiCfgMap c, std::string bname, std::vector<AlVal> extra, XctAmap ps) {
-  const auto kept = xav_list_fold(
-    [=](XctAmap acc, std::string k) -> XctAmap {
-      if (xct_fact_redef_p(ps, k)) {
-        return acc;
-      } else {
-        return al_put(acc, k, true);
-      }
-    },
-    AlMap{},
-    al_map_keys(al_get(c, "facts"))
-  );
+  const auto kept = al_map_fold([=](XctAmap acc, std::string k, [[maybe_unused]] auto _v) -> XctAmap {
+    if (xct_fact_redef_p(ps, k)) {
+      return acc;
+    } else {
+      return al_put(acc, k, true);
+    }
+  }, AlMap{}, al_get(c, "facts"));
   const auto out = xav_list_fold(
     [=](XctAmap acc, auto n) -> XctAmap {
       return al_put(acc, n, true);
@@ -6022,20 +5968,16 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
     if (al_is_null(old)) {
       return out;
     } else {
-      return xav_list_fold(
-        [=](XctAmap acc, auto k) -> XctAmap {
-          if (al_has(out, k)) {
-            return al_put(acc, k, true);
-          } else {
-            return acc;
-          }
-        },
-        AlMap{},
-        al_map_keys(old)
-      );
+      return al_map_fold([=](XctAmap acc, auto k, [[maybe_unused]] auto _v) -> XctAmap {
+        if (al_has(out, k)) {
+          return al_put(acc, k, true);
+        } else {
+          return acc;
+        }
+      }, AlMap{}, old);
     }
   }();
-  if ((!al_is_null(old)) && (xav_list_len(al_map_keys(old)) == xav_list_len(al_map_keys(nf)))) {
+  if ((!al_is_null(old)) && (al_len(old) == al_len(nf))) {
     return c;
   } else {
     return al_put(al_put(c, "bfacts", al_put(al_get(c, "bfacts"), bname, nf)), "chg", true);
@@ -6293,9 +6235,9 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
     const auto old_dz = al_get(c, "ret-diz");
     const auto ndz = al_if(al_truthy(may_z), [&]() { return xct_di_inter(old_dz, xct_ret_diz_facts(c, di)); }, [&]() { return old_dz; });
     const auto chg = (al_is_null(old) ||
-      (!(xct_same_p(old, nv))) ||
-      (!(al_equal(xct_di_ser(old_di), xct_di_ser(ndi)))) ||
-      (!(al_equal(xct_di_ser(old_dz), xct_di_ser(ndz)))));
+      (!(al_truthy(xct_same_p(old, nv)))) ||
+      (!(al_truthy(xct_set_eq_p(old_di, ndi)))) ||
+      (!(al_truthy(xct_set_eq_p(old_dz, ndz)))));
     if (!al_truthy(chg)) {
       return c;
     } else {
@@ -6407,17 +6349,13 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
     al_at_c<2>(b)
   );
   const auto inf = al_map_get_or(al_get(c, "bfacts"), al_at_c<0>(b), AlMap{});
-  const auto facts = xav_list_fold(
-    [=](XctAmap acc, std::string k) -> XctAmap {
-      if (xct_fact_redef_p(defs, k)) {
-        return acc;
-      } else {
-        return al_put(acc, k, true);
-      }
-    },
-    AlMap{},
-    al_map_keys(inf)
-  );
+  const auto facts = al_map_fold([=](XctAmap acc, std::string k, [[maybe_unused]] auto _v) -> XctAmap {
+    if (xct_fact_redef_p(defs, k)) {
+      return acc;
+    } else {
+      return al_put(acc, k, true);
+    }
+  }, AlMap{}, inf);
   const auto c1 = al_put(al_put(al_put(al_put(c, "blk", al_at_c<0>(b)), "bdefs", defs), "facts", facts), "cdefs", AlMap{});
   return xct_eval_term(
     xav_list_fold(
@@ -6454,7 +6392,7 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
 
 /// Iterate passes to the monotone fixpoint (bounded; failing to converge is a violation).
 [[nodiscard]] XaiCfgMap xct_fix_loop(XaiCfgMap c, int64_t n) {
-  const auto c1 = xct_pass(c);
+  const auto c1 = xct_pass(al_put(c, "pass", n));
   if (!(al_truthy(al_get(c1, "chg")))) {
     return c1;
   } else if (n > int64_t{400}) {
@@ -6485,7 +6423,8 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
     "bfacts",
     "facts",
     "bdefs",
-    "cdefs"
+    "cdefs",
+    "pass"
   );
 }
 
@@ -6559,17 +6498,6 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
   );
 }
 
-/// Serialize an argument list into a context key suffix.
-[[nodiscard]] std::string xct_ser_list(std::vector<AlVal> avs) {
-  return xav_list_fold(
-    [=](std::string acc, auto v) -> std::string {
-      return al_cat(acc, ",", xct_ser(v));
-    },
-    "",
-    avs
-  );
-}
-
 /// Interprocedural call of module function name: per-round memoized by context and incoming definite-init facts.
 [[nodiscard]] std::tuple<AlVal, AlVal> xct_call_fn(XaiCfgMap c, std::string name, std::vector<AlVal> avs0, std::string dst) {
   const auto c0 = xct_rec_mark(c, name);
@@ -6610,9 +6538,17 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
             if (al_is_null(old) || al_list_empty(sum)) {
               return (al_is_null(old) && al_list_empty(sum));
             } else {
-              return (al_equal(xct_ser(al_nth(int64_t{0}, old)), xct_ser(al_nth(int64_t{0}, sum))) &&
-                al_equal(xct_di_ser(al_nth(int64_t{1}, old)), xct_di_ser(al_nth(int64_t{1}, sum))) &&
-                al_equal(xct_di_ser(al_nth(int64_t{2}, old)), xct_di_ser(al_nth(int64_t{2}, sum))));
+              return al_and(
+                xct_same_p(al_nth(int64_t{0}, old), al_nth(int64_t{0}, sum)),
+                [&]() -> AlVal {
+                  return al_and(
+                    xct_set_eq_p(al_nth(int64_t{1}, old), al_nth(int64_t{1}, sum)),
+                    [&]() -> AlVal {
+                      return xct_set_eq_p(al_nth(int64_t{2}, old), al_nth(int64_t{2}, sum));
+                    }
+                  );
+                }
+              );
             }
           }();
         }
@@ -6638,21 +6574,67 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
   }
 }
 
-/// A struct parameter spec whose field list does not match the struct layout makes the struct's own shape checks
-/// trap on every path, so an entry that never returns under such a spec fails closed instead of passing vacuously.
+/// A parameter kind/struct spec that disagrees with the function's entry guards makes every path trap, so an entry
+/// that never returns under any explicit spec fails closed instead of passing vacuously.
 [[nodiscard]] XaiCfgMap xct_noret_check(XaiCfgMap c, std::string who, auto r) {
   if (al_truthy(al_get(c, "sspec")) && al_is_null(r)) {
     return al_put(c, "viol", al_cons(al_cat(who, ": never returns under the struct parameter spec (field list does not match the struct layout?) (fail closed)"), al_get(c, "viol")));
+  } else if (al_truthy(al_get(c, "kspec")) && al_is_null(r)) {
+    return al_put(c, "viol", al_cons(al_cat(who, ": never returns under the parameter kind spec (spec letter does not match the parameter's runtime type guard?) (fail closed)"), al_get(c, "viol")));
   } else {
     return c;
+  }
+}
+
+/// Level A entry point using pre-indexed `(fns, names, aidx, rec-fns)` from `xcb-prep-dump` (O(1) name lookup).
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal> xct_check_air_pre(XaiCfgMap fns, std::vector<AlVal> names, auto aidx, XctAmap rec_fns, auto want0, std::vector<AlVal> idxs, XctAmap ovr, std::vector<AlVal> declass, bool rt_mode) {
+  const auto exact_p = al_is_pair(want0);
+  const auto want = al_if(al_is_pair(want0), [&]() { return al_tail(want0); }, [&]() { return want0; });
+  const auto [name, rerr] = xct_resolve_name_idx(fns, names, aidx, want, exact_p);
+  if (al_is_null(name)) {
+    return std::make_tuple(nullptr, rerr, nullptr, nullptr);
+  } else {
+    const auto f = al_get(fns, name);
+    const auto kinds = al_reverse(xav_list_fold(
+      [=](std::vector<AlVal> acc, auto p) -> std::vector<AlVal> {
+        return al_cons(xct_param_kind(p), acc);
+      },
+      nullptr,
+      al_nth(int64_t{2}, f)
+    ));
+    const auto arity = xav_list_len(kinds);
+    const auto bad = xav_list_any_p(
+      [=](auto i) -> bool {
+        return ((i < int64_t{0}) || (i >= arity));
+      },
+      idxs
+    );
+    const auto serr = xct_span_bind_err(name, kinds, idxs, ovr);
+    const auto kerr = al_if((al_truthy(bad) || (!al_is_null(serr))), [&]() { return nullptr; }, [&]() { return xct_spec_compat_err(name, f, ovr); });
+    if (al_truthy(bad)) {
+      return std::make_tuple(nullptr, al_cat(name, ": secret parameter index out of range (arity ", al_str(arity), ")"), nullptr, name);
+    } else if (!al_is_null(serr)) {
+      return std::make_tuple(nullptr, serr, nullptr, name);
+    } else if (!al_is_null(kerr)) {
+      return std::make_tuple(nullptr, kerr, nullptr, name);
+    } else {
+      const auto [c0, avs] = xct_entry_args_loop(
+        al_put(al_put(al_put(al_put(xct_new_ctx(declass), "rt-mode", rt_mode), "fns", fns), "pfs", AlMap{}), "rec-fns", rec_fns),
+        kinds,
+        int64_t{0},
+        idxs,
+        ovr,
+        {}
+      );
+      const auto viols = al_reverse(al_get(xct_rounds(c0, name, avs, int64_t{0}), "viol"));
+      return std::make_tuple(al_is_null(viols), al_if(al_is_null(viols), [&]() { return "OK"; }, [&]() { return al_head(viols); }), viols, name);
+    }
   }
 }
 
 /// Level A entry point with explicit `rt-mode` (opt-in privileged runtime checking): check function want0 (`str` or
 /// `(exact . str)`) of AIR-L module lmod; returns `(values ok-p message violations resolved-name)`.
 [[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal> xct_check_air_opts(auto lmod, auto want0, std::vector<AlVal> idxs, XctAmap ovr, std::vector<AlVal> declass, bool rt_mode) {
-  const auto exact_p = al_is_pair(want0);
-  const auto want = al_if(al_is_pair(want0), [&]() { return al_tail(want0); }, [&]() { return want0; });
   const auto [ok, fns, names, err] = xct_index_funcs(
     al_if(al_is_pair(lmod), [&]() { return al_tail(lmod); }, [&]() { return nullptr; }),
     AlMap{},
@@ -6661,42 +6643,17 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
   if (al_is_null(ok)) {
     return std::make_tuple(nullptr, err, nullptr, nullptr);
   } else {
-    const auto [name, rerr] = xct_resolve_name_ex(names, want, al_truthy(exact_p));
-    if (al_is_null(name)) {
-      return std::make_tuple(nullptr, rerr, nullptr, nullptr);
-    } else {
-      const auto f = al_get(fns, name);
-      const auto kinds = al_reverse(xav_list_fold(
-        [=](std::vector<AlVal> acc, auto p) -> std::vector<AlVal> {
-          return al_cons(xct_param_kind(p), acc);
-        },
-        nullptr,
-        al_nth(int64_t{2}, f)
-      ));
-      const auto bad = xav_list_any_p(
-        [=](auto i) -> bool {
-          return (i >= xav_list_len(kinds));
-        },
-        idxs
-      );
-      const auto serr = xct_span_bind_err(name, kinds, idxs, ovr);
-      if (al_truthy(bad)) {
-        return std::make_tuple(nullptr, al_cat(name, ": secret parameter index out of range (arity ", al_str(xav_list_len(kinds)), ")"), nullptr, name);
-      } else if (!al_is_null(serr)) {
-        return std::make_tuple(nullptr, serr, nullptr, name);
-      } else {
-        const auto [c0, avs] = xct_entry_args_loop(
-          al_put(al_put(al_put(al_put(xct_new_ctx(declass), "rt-mode", rt_mode), "fns", fns), "pfs", AlMap{}), "rec-fns", xct_precompute_rec_fns(fns, rt_mode)),
-          kinds,
-          int64_t{0},
-          idxs,
-          ovr,
-          {}
-        );
-        const auto viols = al_reverse(al_get(xct_rounds(c0, name, avs, int64_t{0}), "viol"));
-        return std::make_tuple(al_is_null(viols), al_if(al_is_null(viols), [&]() { return "OK"; }, [&]() { return al_head(viols); }), viols, name);
-      }
-    }
+    return xct_check_air_pre(
+      fns,
+      names,
+      xct_build_air_idx(names),
+      xct_precompute_rec_fns(fns, rt_mode),
+      want0,
+      idxs,
+      ovr,
+      declass,
+      rt_mode
+    );
   }
 }
 

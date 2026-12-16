@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 196 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 194 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -531,13 +531,15 @@ template <typename M, typename K> inline auto al_del(const M& m, const K& k) {
     return AlMap{};
   } else { (void)m; (void)k; return AlMap{}; }
 }
-template <typename M> inline auto al_map_keys(const M& m) {
+template <typename F, typename A, typename M> inline auto al_map_fold(F&& fn, A acc, const M& m) {
   using DM = std::decay_t<M>;
-  if constexpr (requires { typename DM::key_type; }) {
-    std::vector<typename DM::key_type> out; out.reserve(m.size());
-    for (const auto& kv : m) out.push_back(kv.first);
-    return out;
-  } else { (void)m; return std::vector<AlVal>{}; }
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    for (const auto& kv : m) acc = fn(acc, kv.first, kv.second);
+    return acc;
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_map_fold(std::forward<F>(fn), std::move(acc), *mp);
+    throw std::runtime_error("Expected map");
+  } else { (void)fn; (void)acc; (void)m; throw std::runtime_error("Expected map"); }
 }
 [[noreturn]] inline AlVal al_big_int(const char* s) { throw std::overflow_error(std::string("Alien integer literal ") + s + " exceeds the C++20 view's 64-bit range"); }
 template <typename C> inline auto al_reverse(const C& xs) {
@@ -574,9 +576,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xav_t2_air_call_name(auto op);
 [[nodiscard]] AlVal xav_t2_air_tok_body(auto forms, std::string bnm, int64_t si, auto acc, auto ccnt, auto f64v, bool hclean, auto pc, auto us);
 [[nodiscard]] bool xav_t2_cc_key_p(auto k);
-[[nodiscard]] bool xav_t2_tmap_eq_p(auto ks, auto m1, auto m2);
-[[nodiscard]] AlVal xav_t2_push_catch_edges(auto hks, auto ct, auto act1, auto acc);
-[[nodiscard]] AlVal xav_t2_set_union(auto ks, auto m1, auto m2);
+[[nodiscard]] bool xav_t2_tmap_eq_p(auto m1, auto m2);
+[[nodiscard]] AlVal xav_t2_push_catch_edges(auto ct, auto act1, auto acc);
+[[nodiscard]] AlVal xav_t2_set_union(auto m1, auto m2);
 [[nodiscard]] AlVal xav_t2_collect_slot_idxs(auto slots, auto acc);
 [[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xav_t2_check_call_slots(std::string arch, std::string fn_name, auto slots, int64_t cidx, int64_t mc, auto svmap, auto imap, auto air_toks, auto snaps, auto seen, auto tok_vids, auto used);
 [[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal> xav_t2_check_calls_loop(std::string arch, std::string fn_name, auto recs, auto acs, auto imap, int64_t n, int64_t out_bytes, auto pset, auto snaps, auto uc, auto us);
@@ -1937,119 +1939,103 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Clear volatile register keys and all `"tc:*"` keys across a call, keeping frame spill slots (`"m:*"`),
 /// call counters (`"cc:*"`/`"rcc:*"`), `"sp"`, `"f64clean"`, and ABI callee-saved registers.
 // local
-[[nodiscard]] AlVal xav_t2_keep_call_tokens(std::string arch, auto ks, auto tmap, auto acc) {
-  if (!al_is_pair(ks)) {
-    return acc;
-  } else {
-    const auto k = al_head(ks);
-    return xav_t2_keep_call_tokens(
-      arch,
-      al_tail(ks),
-      tmap,
-      [&]() -> AlVal {
-        if (al_is_str(k) &&
-          (((al_len(k) >= int64_t{2}) && al_string_eq_at(k, int64_t{0}, "m:")) ||
-            xav_t2_cc_key_p(k) ||
-            al_truthy(xav_t2_us_key_p(k)) ||
-            al_equal(k, "sp") ||
-            al_equal(k, "f64clean") ||
-            xav_t2_callee_saved_key_p(arch, k))) {
-          return al_put(acc, k, al_get(tmap, k));
-        } else {
-          return acc;
-        }
-      }()
-    );
-  }
+[[nodiscard]] AlVal xav_t2_keep_call_tokens(std::string arch, auto tmap) {
+  return al_map_fold([=](auto acc, auto k, auto v) -> AlVal {
+    if (al_is_str(k) &&
+      (((al_len(k) >= int64_t{2}) && al_string_eq_at(k, int64_t{0}, "m:")) ||
+        xav_t2_cc_key_p(k) ||
+        al_truthy(xav_t2_us_key_p(k)) ||
+        al_equal(k, "sp") ||
+        al_equal(k, "f64clean") ||
+        xav_t2_callee_saved_key_p(arch, al_narrow<std::string>(k)))) {
+      return al_put(acc, k, v);
+    } else {
+      return acc;
+    }
+  }, AlMap{}, tmap);
 }
 
 /// Remove every `<pfx><DISP>` key in `tmap` whose 8-byte interval `[DISP, DISP+8)` overlaps `[lo, hi)`.
 // local
-[[nodiscard]] AlVal xav_t2_drop_pfx_overlap(auto ks, std::string pfx, int64_t plen, int64_t lo, int64_t hi, auto tmap) {
-  if (!al_is_pair(ks)) {
+[[nodiscard]] AlVal xav_t2_drop_pfx_overlap(std::string pfx, int64_t plen, int64_t lo, int64_t hi, auto tmap) {
+  if (al_len(tmap) == int64_t{0}) {
     return tmap;
   } else {
-    const auto k = al_head(ks);
-    if (al_is_str(k) && (al_len(k) > plen) && al_string_eq_at(k, int64_t{0}, pfx)) {
-      const auto d = al_int(al_sub(k, plen, al_len(k)));
-      if ((d < hi) && (lo < al_fx_add(d, int64_t{8}))) {
-        return xav_t2_drop_pfx_overlap(al_tail(ks), pfx, plen, lo, hi, al_del(tmap, k));
+    return al_map_fold([=](auto acc, auto k, [[maybe_unused]] auto _v) -> AlVal {
+      if (al_is_str(k) && (al_len(k) > plen) && al_string_eq_at(k, int64_t{0}, pfx)) {
+        const auto d = al_int(al_sub(k, plen, al_len(k)));
+        if ((d < hi) && (lo < al_fx_add(d, int64_t{8}))) {
+          return al_del(acc, k);
+        } else {
+          return acc;
+        }
       } else {
-        return xav_t2_drop_pfx_overlap(al_tail(ks), pfx, plen, lo, hi, tmap);
+        return acc;
       }
-    } else {
-      return xav_t2_drop_pfx_overlap(al_tail(ks), pfx, plen, lo, hi, tmap);
-    }
+    }, tmap, tmap);
   }
 }
 
 /// Remove every `"m:DISP"` key in `tmap` whose 8-byte interval `[DISP, DISP+8)` overlaps `[lo, hi)`.
 // local
-[[nodiscard]] AlVal xav_t2_drop_mem_overlap(auto ks, int64_t lo, int64_t hi, auto tmap) {
-  return xav_t2_drop_pfx_overlap(ks, "m:", int64_t{2}, lo, hi, tmap);
+[[nodiscard]] AlVal xav_t2_drop_mem_overlap(int64_t lo, int64_t hi, auto tmap) {
+  return xav_t2_drop_pfx_overlap("m:", int64_t{2}, lo, hi, tmap);
 }
 
 /// Remove every `"tc:OFF"` key in `tmap` whose 8-byte interval `[OFF, OFF+8)` overlaps `[lo, hi)`.
 // local
-[[nodiscard]] AlVal xav_t2_drop_tc_overlap(auto ks, int64_t lo, int64_t hi, auto tmap) {
-  return xav_t2_drop_pfx_overlap(ks, "tc:", int64_t{3}, lo, hi, tmap);
+[[nodiscard]] AlVal xav_t2_drop_tc_overlap(int64_t lo, int64_t hi, auto tmap) {
+  return xav_t2_drop_pfx_overlap("tc:", int64_t{3}, lo, hi, tmap);
 }
 
 /// Remove all `"m:*"` keys from `tmap` when an aliased or unknown-base store may clobber frame spill slots.
 // local
-[[nodiscard]] AlVal xav_t2_drop_all_mem(auto ks, auto tmap) {
-  if (!al_is_pair(ks)) {
+[[nodiscard]] AlVal xav_t2_drop_all_mem(auto tmap) {
+  if (al_len(tmap) == int64_t{0}) {
     return tmap;
   } else {
-    const auto k = al_head(ks);
-    if (al_is_str(k) && (al_len(k) > int64_t{2}) && al_string_eq_at(k, int64_t{0}, "m:")) {
-      return xav_t2_drop_all_mem(al_tail(ks), al_del(tmap, k));
-    } else {
-      return xav_t2_drop_all_mem(al_tail(ks), tmap);
-    }
+    return al_map_fold([=](auto acc, auto k, [[maybe_unused]] auto _v) -> AlVal {
+      if (al_is_str(k) && (al_len(k) > int64_t{2}) && al_string_eq_at(k, int64_t{0}, "m:")) {
+        return al_del(acc, k);
+      } else {
+        return acc;
+      }
+    }, tmap, tmap);
   }
 }
 
 /// Remove all `"tc:*"` keys from `tmap` when a TC-derived store may clobber TC extra-arg slots.
 // local
-[[nodiscard]] AlVal xav_t2_drop_all_tc(auto ks, auto tmap) {
-  if (!al_is_pair(ks)) {
+[[nodiscard]] AlVal xav_t2_drop_all_tc(auto tmap) {
+  if (al_len(tmap) == int64_t{0}) {
     return tmap;
   } else {
-    const auto k = al_head(ks);
-    if (al_is_str(k) && (al_len(k) > int64_t{3}) && al_string_eq_at(k, int64_t{0}, "tc:")) {
-      return xav_t2_drop_all_tc(al_tail(ks), al_del(tmap, k));
-    } else {
-      return xav_t2_drop_all_tc(al_tail(ks), tmap);
-    }
+    return al_map_fold([=](auto acc, auto k, [[maybe_unused]] auto _v) -> AlVal {
+      if (al_is_str(k) && (al_len(k) > int64_t{3}) && al_string_eq_at(k, int64_t{0}, "tc:")) {
+        return al_del(acc, k);
+      } else {
+        return acc;
+      }
+    }, tmap, tmap);
   }
 }
 
 /// Filter `tmap` across a catch-unwind edge: keep only frame spills (`"m:*"`), `"sp"`, `"f64clean"`, and call counters
 /// (`"cc:*"`/`"rcc:*"`); drop all registers, `"tc:*"`, and `"hclean"` (callee may have mutated the heap before unwinding).
 // local
-[[nodiscard]] AlVal xav_t2_catch_keep_tokens(auto ks, auto tmap, auto acc) {
-  if (!al_is_pair(ks)) {
-    return acc;
-  } else {
-    const auto k = al_head(ks);
-    return xav_t2_catch_keep_tokens(
-      al_tail(ks),
-      tmap,
-      [&]() -> AlVal {
-        if (al_is_str(k) &&
-          (((al_len(k) >= int64_t{2}) && al_string_eq_at(k, int64_t{0}, "m:")) ||
-            xav_t2_cc_key_p(k) ||
-            al_truthy(xav_t2_us_key_p(k)) ||
-            al_equal(k, "sp") ||
-            al_equal(k, "f64clean"))) {
-          return al_put(acc, k, al_get(tmap, k));
-        } else {
-          return acc;
-        }
-      }()
-    );
-  }
+[[nodiscard]] AlVal xav_t2_catch_keep_tokens(auto tmap) {
+  return al_map_fold([=](auto acc, auto k, auto v) -> AlVal {
+    if (al_is_str(k) &&
+      (((al_len(k) >= int64_t{2}) && al_string_eq_at(k, int64_t{0}, "m:")) ||
+        xav_t2_cc_key_p(k) ||
+        al_truthy(xav_t2_us_key_p(k)) ||
+        al_equal(k, "sp") ||
+        al_equal(k, "f64clean"))) {
+      return al_put(acc, k, v);
+    } else {
+      return acc;
+    }
+  }, AlMap{}, tmap);
 }
 
 /// Stringify a label operand safely (handles symbols, strings, and numeric local labels without crashing `cat`).
@@ -2315,7 +2301,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_equal(tgt, "rt_x64_wr_slow")) {
     return al_put(al_del(tmap, "g:11"), "g:10", al_cat("inst:", al_str(idx)));
   } else {
-    const auto t1 = xav_t2_keep_call_tokens(arch, al_map_keys(tmap), tmap, AlMap{});
+    const auto t1 = xav_t2_keep_call_tokens(arch, tmap);
     if (!al_is_str(tgt)) {
       return t1;
     } else if ((!(al_has(lbl_to_air, tgt))) && al_equal(tgt, "rt_f64_unbox")) {
@@ -2360,7 +2346,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         return al_put(al_put(al_put(t1u, ck, al_fx_add(k, int64_t{1})), "f:0", ctok), "g:0", ctok);
       } else if (al_truthy(is_air) && al_equal(nu, me)) {
         const auto ctok = al_cat("call:", cname, "#0");
-        const auto t1b = xav_t2_drop_tok_sub(al_map_keys(t1u), ctok, t1u);
+        const auto t1b = xav_t2_drop_tok_sub(ctok, t1u);
         return al_put(al_put(al_put(t1b, ck, "?"), "f:0", ctok), "g:0", ctok);
       } else {
         const auto itok = al_cat("inst:", al_str(idx));
@@ -2595,19 +2581,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Propagate unanimous incoming `(jump ...)` tokens into all AIR-L block parameters.
 // local
-[[nodiscard]] AlVal xav_t2_air_prop_bparams(auto bks, auto bparams, auto jmap, auto air_toks) {
-  if (!al_is_pair(bks)) {
-    return air_toks;
-  } else {
-    const auto b = al_head(bks);
+[[nodiscard]] AlVal xav_t2_air_prop_bparams(auto bparams, auto jmap, auto air_toks) {
+  return al_map_fold([=](auto acc, auto b, auto pns) -> AlVal {
     const auto jlists = al_map_get_or(jmap, b, nullptr);
-    return xav_t2_air_prop_bparams(
-      al_tail(bks),
-      bparams,
-      jmap,
-      al_if(al_is_pair(jlists), [&]() { return xav_t2_air_bind_bparams(al_get(bparams, b), int64_t{0}, jlists, air_toks); }, [&]() { return air_toks; })
-    );
-  }
+    if (al_is_pair(jlists)) {
+      return xav_t2_air_bind_bparams(pns, int64_t{0}, jlists, acc);
+    } else {
+      return acc;
+    }
+  }, air_toks, bparams);
 }
 
 /// Extract successor block names from an AIR-L block terminator (`jump`, `br`, `switch`).
@@ -2761,34 +2743,22 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Poison any callee key in `m2` that is absent from `m1`.
-// local
-[[nodiscard]] AlVal xav_t2_air_ccnt_meet2(auto ks, auto m1, auto acc) {
-  if (!al_is_pair(ks)) {
-    return acc;
-  } else {
-    const auto k = al_head(ks);
-    return xav_t2_air_ccnt_meet2(
-      al_tail(ks),
-      m1,
-      al_if(al_has(m1, k), [&]() { return acc; }, [&]() { return al_put(acc, k, "?"); })
-    );
-  }
-}
-
 /// Meet two AIR per-callee call-ordinal maps: keep equal counters, poison any disagreeing or one-sided callee to `"?"`.
 // local
-[[nodiscard]] AlVal xav_t2_air_ccnt_meet(auto ks, auto m1, auto m2, auto acc) {
-  if (!al_is_pair(ks)) {
-    return xav_t2_air_ccnt_meet2(al_map_keys(m2), m1, acc);
+[[nodiscard]] AlVal xav_t2_air_ccnt_meet(auto m1, auto m2) {
+  if (al_eq(m1, m2)) {
+    return m1;
   } else {
-    const auto k = al_head(ks);
-    return xav_t2_air_ccnt_meet(
-      al_tail(ks),
-      m1,
-      m2,
-      al_if((al_has(m2, k) && al_equal(al_get(m1, k), al_get(m2, k))), [&]() { return al_put(acc, k, al_get(m1, k)); }, [&]() { return al_put(acc, k, "?"); })
-    );
+    const auto a1 = al_map_fold([=](auto acc, auto k, auto v1) -> AlVal {
+      return al_put(acc, k, al_if((al_has(m2, k) && al_equal(v1, al_get(m2, k))), [&]() { return v1; }, [&]() { return "?"; }));
+    }, AlMap{}, m1);
+    return al_map_fold([=](auto acc, auto k, [[maybe_unused]] auto _v2) -> AlVal {
+      if (al_has(m1, k)) {
+        return acc;
+      } else {
+        return al_put(acc, k, "?");
+      }
+    }, a1, m2);
   }
 }
 
@@ -2858,7 +2828,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_equal(op, "call.clo") ||
       al_equal(op, "call.ind") ||
       al_equal(op, "call.rt")) {
-      const auto ce1 = al_if((al_len(act) > int64_t{0}), [&]() { return xav_t2_push_catch_edges(al_map_keys(act), cc, act, cedges); }, [&]() { return cedges; });
+      const auto ce1 = al_if((al_len(act) > int64_t{0}), [&]() { return xav_t2_push_catch_edges(cc, act, cedges); }, [&]() { return cedges; });
       const auto cname = [&]() -> AlVal {
         if ((al_equal(op, "call") || al_equal(op, "call.dir") || al_equal(op, "l.call.dir")) &&
           (n >= int64_t{2})) {
@@ -2890,7 +2860,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else {
     const auto s = al_head(succs);
     const auto old_a = al_map_get_or(act_m, s, AlMap{});
-    const auto new_a = al_if((al_len(out_act) == int64_t{0}), [&]() { return old_a; }, [&]() { return xav_t2_set_union(al_map_keys(out_act), out_act, old_a); });
+    const auto new_a = al_if((al_len(out_act) == int64_t{0}), [&]() { return old_a; }, [&]() { return xav_t2_set_union(out_act, old_a); });
     const auto a_chg = (!(al_len(new_a) == al_len(old_a)));
     const auto act_m1 = al_if(al_truthy(a_chg), [&]() { return al_put(act_m, s, new_a); }, [&]() { return act_m; });
     if (!(al_has(in_m, s))) {
@@ -2904,13 +2874,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       );
     } else {
       const auto old = al_get(in_m, s);
-      const auto m = xav_t2_air_ccnt_meet(al_map_keys(old), old, out_cc, AlMap{});
-      const auto chg = al_or(
-        a_chg,
-        [&]() -> AlVal {
-          return ((!(al_len(m) == al_len(old))) || (!(xav_t2_tmap_eq_p(al_map_keys(m), m, old))));
-        }
-      );
+      const auto m = xav_t2_air_ccnt_meet(old, out_cc);
+      const auto chg = al_or(a_chg, [&]() -> AlVal { return (!(xav_t2_tmap_eq_p(m, old))); });
       return xav_t2_air_ccnt_meet_succs(
         al_tail(succs),
         out_cc,
@@ -2997,7 +2962,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto r = xav_t2_air_tok_blks(blks, hdirty, in_ccnt, in_pc, in_us, acc, f64v);
   const auto acc1 = al_nth(int64_t{0}, r);
   const auto f64v1 = al_nth(int64_t{1}, r);
-  const auto acc2 = xav_t2_air_prop_bparams(al_map_keys(bparams), bparams, jmap, acc1);
+  const auto acc2 = xav_t2_air_prop_bparams(bparams, jmap, acc1);
   if ((steps <= int64_t{1}) ||
     ((al_len(acc2) == al_len(acc)) && (al_len(f64v1) == al_len(f64v)))) {
     return acc2;
@@ -3674,10 +3639,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return tmap;
     }
   } else if (dst == int64_t{5}) {
-    return xav_t2_drop_all_mem(
-      al_map_keys(tmap),
-      al_del(al_put(tmap, "g:5", al_cat("inst:", al_str(idx))), "sp")
-    );
+    return xav_t2_drop_all_mem(al_del(al_put(tmap, "g:5", al_cat("inst:", al_str(idx))), "sp"));
   } else {
     const auto dk = al_cat("g:", al_str(dst));
     const auto cur = al_map_get_or(tmap, dk, nullptr);
@@ -3703,11 +3665,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto bt = al_if((mkind == int64_t{7}), [&]() { return nullptr; }, [&]() { return al_map_get_or(tmap, al_cat("g:", al_str(base)), nullptr); });
   const auto t1 = [&]() -> AlVal {
     if (al_equal(bt, "tc:catch")) {
-      return xav_t2_drop_all_tc(al_map_keys(tmap), tmap);
+      return xav_t2_drop_all_tc(tmap);
     } else if (al_truthy(fixnump(boff))) {
       const auto lo = al_fx_add(boff, disp);
       const auto hi = al_fx_add(lo, ((width > int64_t{0}) ? width : int64_t{8}));
-      const auto td = xav_t2_drop_mem_overlap(al_map_keys(tmap), lo, hi, tmap);
+      const auto td = xav_t2_drop_mem_overlap(lo, hi, tmap);
       if (al_equal(op, int64_t{3}) &&
         (width == int64_t{8}) &&
         (xav_list_len(ins) >= int64_t{4}) &&
@@ -3731,7 +3693,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         return td;
       }
     } else if ((!(mkind == int64_t{7})) && ((base == int64_t{4}) || (base == int64_t{5}))) {
-      return xav_t2_drop_all_mem(al_map_keys(tmap), tmap);
+      return xav_t2_drop_all_mem(tmap);
     } else if ((!(mkind == int64_t{7})) && xav_t2_heap_base_tok_p(bt)) {
       const auto t0 = xav_t2_drop_hclean(tmap);
       const auto ov = ((width <= int64_t{0}) || ((disp < int64_t{11}) && (int64_t{3} < al_fx_add(disp, width))));
@@ -3741,7 +3703,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         return t0;
       }
     } else {
-      return xav_t2_drop_all_mem(al_map_keys(tmap), al_del(xav_t2_drop_hclean(tmap), "f64clean"));
+      return xav_t2_drop_all_mem(al_del(xav_t2_drop_hclean(tmap), "f64clean"));
     }
   }();
   if (mkind == int64_t{4}) {
@@ -3768,7 +3730,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       (xav_list_len(ins) >= int64_t{3}) &&
       al_truthy(fixnump(al_nth(int64_t{1}, ins)))) {
       return xav_t2_drop_tc_overlap(
-        al_map_keys(tmap),
         al_nth(int64_t{1}, ins),
         al_fx_add(al_nth(int64_t{1}, ins), int64_t{8}),
         tmap
@@ -3788,10 +3749,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     } else if (al_equal(op, int64_t{1}) &&
       (xav_list_len(ins) >= int64_t{3}) &&
       al_equal(al_nth(int64_t{1}, ins), int64_t{5})) {
-      return xav_t2_drop_all_mem(
-        al_map_keys(tmap),
-        al_del(al_put(tmap, "g:5", al_cat("inst:", al_str(idx))), "sp")
-      );
+      return xav_t2_drop_all_mem(al_del(al_put(tmap, "g:5", al_cat("inst:", al_str(idx))), "sp"));
     } else if ((al_equal(op, int64_t{12}) || al_equal(op, int64_t{11})) &&
       (xav_list_len(ins) >= int64_t{3}) &&
       al_truthy(fixnump(al_nth(int64_t{1}, ins))) &&
@@ -3801,9 +3759,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       const auto so = al_if(al_has(tmap, "sp"), [&]() { return xav_t2_parse_fp_off(al_get(tmap, "sp")); }, [&]() { return nullptr; });
       if (al_truthy(fixnump(so))) {
         const auto ns = al_fx_sub(so, int64_t{8});
-        return al_put(xav_t2_drop_mem_overlap(al_map_keys(tmap), ns, so, tmap), "sp", al_cat("fp:", al_str(ns)));
+        return al_put(xav_t2_drop_mem_overlap(ns, so, tmap), "sp", al_cat("fp:", al_str(ns)));
       } else {
-        return xav_t2_drop_all_mem(al_map_keys(tmap), tmap);
+        return xav_t2_drop_all_mem(tmap);
       }
     } else if (al_equal(op, int64_t{19}) &&
       (xav_list_len(ins) >= int64_t{2}) &&
@@ -3812,7 +3770,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       const auto so = al_if(al_has(tmap, "sp"), [&]() { return xav_t2_parse_fp_off(al_get(tmap, "sp")); }, [&]() { return nullptr; });
       const auto t1 = [&]() -> AlVal {
         if (dst == int64_t{5}) {
-          return xav_t2_drop_all_mem(al_map_keys(tmap), al_del(tmap, "sp"));
+          return xav_t2_drop_all_mem(al_del(tmap, "sp"));
         } else if (al_truthy(fixnump(so))) {
           return al_put(tmap, "sp", al_cat("fp:", al_str(al_fx_add(so, int64_t{8}))));
         } else {
@@ -3827,7 +3785,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return xav_t2_step_tok_x64_default(
         ins,
         idx,
-        xav_t2_drop_all_mem(al_map_keys(tmap), al_del(xav_t2_drop_hclean(tmap), "f64clean"))
+        xav_t2_drop_all_mem(al_del(xav_t2_drop_hclean(tmap), "f64clean"))
       );
     } else if (al_equal(op, int64_t{4}) &&
       (xav_list_len(ins) >= int64_t{3}) &&
@@ -4178,13 +4136,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto boff = xav_t2_a64_base_fp_off(base, tmap);
   const auto bt = al_map_get_or(tmap, al_cat("g:", al_str(base)), nullptr);
   if (al_eq(boff, al_sym("tc"))) {
-    return xav_t2_drop_tc_overlap(al_map_keys(tmap), lo, hi, tmap);
+    return xav_t2_drop_tc_overlap(lo, hi, tmap);
   } else if (al_equal(bt, "tc:catch")) {
-    return xav_t2_drop_all_tc(al_map_keys(tmap), tmap);
+    return xav_t2_drop_all_tc(tmap);
   } else if (al_truthy(fixnump(boff))) {
     const auto elo = al_fx_add(boff, lo);
     const auto ehi = al_fx_add(boff, hi);
-    const auto td = xav_t2_drop_mem_overlap(al_map_keys(tmap), elo, ehi, tmap);
+    const auto td = xav_t2_drop_mem_overlap(elo, ehi, tmap);
     if ((al_eq(op, al_sym("str-x")) ||
         al_eq(op, al_sym("str-d")) ||
         al_eq(op, al_sym("stur-x")) ||
@@ -4210,7 +4168,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return td;
     }
   } else if ((base == int64_t{29}) || (base == int64_t{31})) {
-    return xav_t2_drop_all_mem(al_map_keys(tmap), tmap);
+    return xav_t2_drop_all_mem(tmap);
   } else if ((!(base == int64_t{28})) && xav_t2_heap_base_tok_p(bt)) {
     const auto t0 = xav_t2_drop_hclean(tmap);
     if ((lo < int64_t{11}) && (int64_t{3} < hi) && (!xav_t2_fresh_alloc_tok_p(bt))) {
@@ -4219,7 +4177,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return t0;
     }
   } else {
-    return xav_t2_drop_all_mem(al_map_keys(tmap), al_del(xav_t2_drop_hclean(tmap), "f64clean"));
+    return xav_t2_drop_all_mem(al_del(xav_t2_drop_hclean(tmap), "f64clean"));
   }
 }
 
@@ -4230,10 +4188,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto delta = al_if(al_eq(op, al_sym("sub-i")), [&]() { return al_fx_sub(int64_t{0}, imm); }, [&]() { return imm; });
   const auto boff = xav_t2_a64_base_fp_off(src, tmap);
   if (dst == int64_t{29}) {
-    return xav_t2_drop_all_mem(
-      al_map_keys(tmap),
-      al_del(al_put(tmap, "g:29", al_cat("inst:", al_str(idx))), "sp")
-    );
+    return xav_t2_drop_all_mem(al_del(al_put(tmap, "g:29", al_cat("inst:", al_str(idx))), "sp"));
   } else if (al_truthy(fixnump(boff))) {
     const auto tok = al_cat("fp:", al_str(al_fx_add(boff, delta)));
     if (dst == int64_t{31}) {
@@ -4254,10 +4209,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 // local
 [[nodiscard]] AlVal xav_t2_a64_step_addsub_r(auto op, int64_t dst, int64_t s1, int64_t s2, int64_t idx, auto tmap) {
   if (dst == int64_t{29}) {
-    return xav_t2_drop_all_mem(
-      al_map_keys(tmap),
-      al_del(al_put(tmap, "g:29", al_cat("inst:", al_str(idx))), "sp")
-    );
+    return xav_t2_drop_all_mem(al_del(al_put(tmap, "g:29", al_cat("inst:", al_str(idx))), "sp"));
   } else if (dst == int64_t{31}) {
     return tmap;
   } else {
@@ -4544,7 +4496,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           xav_t2_heap_base_tok_p(bt)) {
           return al_del(xav_t2_drop_hclean(tmap), "f64clean");
         } else {
-          return xav_t2_drop_all_mem(al_map_keys(tmap), al_del(xav_t2_drop_hclean(tmap), "f64clean"));
+          return xav_t2_drop_all_mem(al_del(xav_t2_drop_hclean(tmap), "f64clean"));
         }
       }();
       return xav_t2_step_tok_a64_default(ins, idx, t1);
@@ -4567,75 +4519,62 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       ((al_len(k) >= int64_t{4}) && al_string_eq_at(k, int64_t{0}, "rcc:"))));
 }
 
-/// Poison any `"cc:C"` key present in `m2` that is absent from `m1`.
-// local
-[[nodiscard]] AlVal xav_t2_tmap_meet_cc2(auto ks, auto m1, auto acc) {
-  if (!al_is_pair(ks)) {
-    return acc;
-  } else {
-    const auto k = al_head(ks);
-    return xav_t2_tmap_meet_cc2(
-      al_tail(ks),
-      m1,
-      al_if((xav_t2_cc_key_p(k) && (!(al_has(m1, k)))), [&]() { return al_put(acc, k, "?"); }, [&]() { return acc; })
-    );
-  }
-}
-
 /// Meet two token maps `m1` and `m2`: keep equal `(k . v)`, join 2-way `(phi A B)` base tokens on value keys (minting
 /// `"pc:<phi>"` when neither side carried `phi` dirty), join `"us:*"` single-site call maps, and poison `"cc:C"` to `"?"`.
 // local
-[[nodiscard]] AlVal xav_t2_tmap_meet(auto ks, auto m1, auto m2, auto acc) {
-  if (!al_is_pair(ks)) {
-    return xav_t2_tmap_meet_us2(
-      al_map_keys(m2),
-      m1,
-      m2,
-      xav_t2_tmap_meet_cc2(al_map_keys(m2), m1, acc)
-    );
+[[nodiscard]] AlVal xav_t2_tmap_meet(auto m1, auto m2) {
+  if (al_eq(m1, m2)) {
+    return m1;
   } else {
-    const auto k = al_head(ks);
-    return xav_t2_tmap_meet(
-      al_tail(ks),
-      m1,
-      m2,
-      [&]() -> AlVal {
-        if (al_has(m2, k) && al_equal(al_get(m1, k), al_get(m2, k))) {
-          return al_put(acc, k, al_get(m1, k));
-        } else if (al_truthy(xav_t2_us_key_p(k))) {
-          return al_put(acc, k, al_if(al_has(m2, k), [&]() { return "!"; }, [&]() { return al_get(m1, k); }));
-        } else if (al_has(m2, k) && al_truthy(xav_t2_val_key_p(k))) {
-          const auto j = xav_t2_phi_meet(al_get(m1, k), al_get(m2, k));
-          if (al_is_str(j)) {
-            const auto a1 = al_put(acc, k, j);
-            if (al_truthy(xav_str_starts_with_p(j, "(phi ")) &&
-              al_truthy(xav_t2_phi_can_mint_p(m1, m2, j))) {
-              return al_put(a1, al_cat("pc:", j), "1");
-            } else {
-              return a1;
-            }
+    const auto a1 = al_map_fold([=](auto acc, auto k, auto v1) -> AlVal {
+      if (al_has(m2, k) && al_equal(v1, al_get(m2, k))) {
+        return al_put(acc, k, v1);
+      } else if (al_truthy(xav_t2_us_key_p(k))) {
+        return al_put(acc, k, al_if(al_has(m2, k), [&]() { return "!"; }, [&]() { return v1; }));
+      } else if (al_has(m2, k) && al_truthy(xav_t2_val_key_p(k))) {
+        const auto j = xav_t2_phi_meet(v1, al_get(m2, k));
+        if (al_is_str(j)) {
+          const auto b1 = al_put(acc, k, j);
+          if (al_truthy(xav_str_starts_with_p(j, "(phi ")) &&
+            al_truthy(xav_t2_phi_can_mint_p(m1, m2, j))) {
+            return al_put(b1, al_cat("pc:", j), "1");
           } else {
-            return acc;
+            return b1;
           }
-        } else if (xav_t2_cc_key_p(k)) {
-          return al_put(acc, k, "?");
         } else {
           return acc;
         }
-      }()
-    );
+      } else if (xav_t2_cc_key_p(k)) {
+        return al_put(acc, k, "?");
+      } else {
+        return acc;
+      }
+    }, AlMap{}, m1);
+    return al_map_fold([=](auto acc, auto k, auto v2) -> AlVal {
+      if (al_has(m1, k)) {
+        return acc;
+      } else if (xav_t2_cc_key_p(k)) {
+        return al_put(acc, k, "?");
+      } else if (al_truthy(xav_t2_us_key_p(k))) {
+        return al_put(acc, k, v2);
+      } else {
+        return acc;
+      }
+    }, a1, m2);
   }
 }
 
 /// True when token maps `m1` and `m2` have identical keys and equal values.
 // local
-[[nodiscard]] bool xav_t2_tmap_eq_p(auto ks, auto m1, auto m2) {
-  if (!al_is_pair(ks)) {
+[[nodiscard]] bool xav_t2_tmap_eq_p(auto m1, auto m2) {
+  if (al_eq(m1, m2)) {
     return true;
-  } else if (al_has(m2, al_head(ks)) && al_equal(al_get(m1, al_head(ks)), al_get(m2, al_head(ks)))) {
-    return xav_t2_tmap_eq_p(al_tail(ks), m1, m2);
-  } else {
+  } else if (!(al_len(m1) == al_len(m2))) {
     return false;
+  } else {
+    return al_truthy(al_map_fold([=](bool ok, auto k, auto v1) -> bool {
+      return (ok && al_has(m2, k) && al_equal(v1, al_get(m2, k)));
+    }, true, m1));
   }
 }
 
@@ -4826,35 +4765,24 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_truthy((al_equal(arch, "a64") ? (al_eq(al_head(ins), al_sym("bl")) || al_eq(al_head(ins), al_sym("blr"))) : (al_equal(al_head(ins), int64_t{9}) || al_equal(al_head(ins), int64_t{59})))));
 }
 
-/// Append `(hb ct outer-act)` catch-unwind edges for every active handler block `hb` in `hks`.
+/// Append `(hb ct outer-act)` catch-unwind edges for every active handler block `hb` in `act1`.
 // local
-[[nodiscard]] AlVal xav_t2_push_catch_edges(auto hks, auto ct, auto act1, auto acc) {
-  if (!al_is_pair(hks)) {
-    return acc;
-  } else {
-    const auto hb = al_head(hks);
-    return xav_t2_push_catch_edges(
-      al_tail(hks),
-      ct,
-      act1,
-      al_cons(al_list(hb, ct, al_del(act1, hb)), acc)
-    );
-  }
+[[nodiscard]] AlVal xav_t2_push_catch_edges(auto ct, auto act1, auto acc) {
+  return al_map_fold([=](auto a, auto hb, [[maybe_unused]] auto _v) -> AlVal {
+    return al_cons(al_list(hb, ct, al_del(act1, hb)), a);
+  }, acc, act1);
 }
 
 /// Union keys of `m1` into `m2`.
 // local
-[[nodiscard]] AlVal xav_t2_set_union(auto ks, auto m1, auto m2) {
-  if (!al_is_pair(ks)) {
-    return m2;
-  } else {
-    const auto k = al_head(ks);
-    return xav_t2_set_union(
-      al_tail(ks),
-      m1,
-      al_if(al_has(m2, k), [&]() { return m2; }, [&]() { return al_put(m2, k, true); })
-    );
-  }
+[[nodiscard]] AlVal xav_t2_set_union(auto m1, auto m2) {
+  return al_map_fold([=](auto acc, auto k, [[maybe_unused]] auto _v) -> AlVal {
+    if (al_has(acc, k)) {
+      return acc;
+    } else {
+      return al_put(acc, k, true);
+    }
+  }, m2, m1);
 }
 
 /// Step value tokens through one basic block `[i, end)`, tracking active catch handlers `act`, collecting catch-unwind
@@ -4872,18 +4800,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       if (snap_p) {
         return cedges;
       } else if (hb >= int64_t{0}) {
-        return al_cons(al_list(
-          hb,
-          xav_t2_catch_keep_tokens(al_map_keys(tmap), tmap, AlMap{}),
-          al_del(act1, hb)
-        ), cedges);
+        return al_cons(al_list(hb, xav_t2_catch_keep_tokens(tmap), al_del(act1, hb)), cedges);
       } else if ((al_len(act1) > int64_t{0}) && xav_t2_inst_call_p(arch, ins)) {
-        return xav_t2_push_catch_edges(
-          al_map_keys(act1),
-          xav_t2_catch_keep_tokens(al_map_keys(tmap), tmap, AlMap{}),
-          act1,
-          cedges
-        );
+        return xav_t2_push_catch_edges(xav_t2_catch_keep_tokens(tmap), act1, cedges);
       } else {
         return cedges;
       }
@@ -4926,7 +4845,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else {
     const auto s = al_head(succs);
     const auto old_a = al_map_get_or(act_m, s, AlMap{});
-    const auto new_a = al_if((al_len(out_act) == int64_t{0}), [&]() { return old_a; }, [&]() { return xav_t2_set_union(al_map_keys(out_act), out_act, old_a); });
+    const auto new_a = al_if((al_len(out_act) == int64_t{0}), [&]() { return old_a; }, [&]() { return xav_t2_set_union(out_act, old_a); });
     const auto a_chg = (!(al_len(new_a) == al_len(old_a)));
     const auto act_m1 = al_if(al_truthy(a_chg), [&]() { return al_put(act_m, s, new_a); }, [&]() { return act_m; });
     if (!(al_has(in_m, s))) {
@@ -4940,8 +4859,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       );
     } else {
       const auto old = al_get(in_m, s);
-      const auto j = xav_t2_tmap_meet(al_map_keys(old), old, out_t, AlMap{});
-      const auto t_chg = (!((al_len(j) == al_len(old)) && xav_t2_tmap_eq_p(al_map_keys(j), j, old)));
+      const auto j = xav_t2_tmap_meet(old, out_t);
+      const auto t_chg = (!(xav_t2_tmap_eq_p(j, old)));
       if (al_truthy(t_chg) || al_truthy(a_chg)) {
         return xav_t2_tok_meet_succs(
           al_tail(succs),
@@ -5946,17 +5865,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Intersect two frame-slot sets (`disp -> t`).
 // local
-[[nodiscard]] AlVal xav_t2_set_inter(auto ks, auto a, auto b, auto acc) {
-  if (!al_is_pair(ks)) {
-    return acc;
+[[nodiscard]] AlVal xav_t2_set_inter(auto a, auto b) {
+  if ((al_len(a) == int64_t{0}) || (al_len(b) == int64_t{0})) {
+    return AlMap{};
   } else {
-    const auto k = al_head(ks);
-    return xav_t2_set_inter(
-      al_tail(ks),
-      a,
-      b,
-      al_if(al_has(b, k), [&]() { return al_put(acc, k, true); }, [&]() { return acc; })
-    );
+    return al_map_fold([=](auto acc, auto k, [[maybe_unused]] auto _v) -> AlVal {
+      if (al_has(b, k)) {
+        return al_put(acc, k, true);
+      } else {
+        return acc;
+      }
+    }, AlMap{}, a);
   }
 }
 
@@ -6202,7 +6121,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       const auto od = al_head(old);
       const auto os = al_tail(old);
       const auto nd = (od & out_defs);
-      const auto ns = xav_t2_set_inter(al_map_keys(os), os, out_slots, AlMap{});
+      const auto ns = xav_t2_set_inter(os, out_slots);
       if ((nd == od) && (al_len(ns) == al_len(os))) {
         return xav_t2_cfg_meet_succs(al_tail(succs), out_defs, out_slots, in_m, wl);
       } else {
@@ -6431,19 +6350,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Merge verified `raw-mv` counts from `cand` into `mvmin` (taking max per function).
 // local
-[[nodiscard]] AlVal xav_t2_merge_mvmin(auto ks, auto cand, auto mvmin) {
-  if (!al_is_pair(ks)) {
-    return mvmin;
-  } else {
-    const auto k = al_head(ks);
-    const auto nv = al_get(cand, k);
-    const auto cur = al_map_get_or(mvmin, k, int64_t{0});
-    return xav_t2_merge_mvmin(
-      al_tail(ks),
-      cand,
-      al_if((nv > cur), [&]() { return al_put(mvmin, k, nv); }, [&]() { return mvmin; })
-    );
-  }
+[[nodiscard]] AlVal xav_t2_merge_mvmin(auto cand, auto mvmin) {
+  return al_map_fold([=](auto acc, auto k, auto nv) -> AlVal {
+    if (nv > al_map_get_or(acc, k, int64_t{0})) {
+      return al_put(acc, k, nv);
+    } else {
+      return acc;
+    }
+  }, mvmin, cand);
 }
 
 /// Collect direct/indirect/conditional tailcall targets of x86-64 MIR `imap` (`op 5/6/7/8` to any non-local non-trap
@@ -6643,7 +6557,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         rt_p,
         al_fx_add(int64_t{2}, al_len(cand0))
       );
-      const auto m1 = xav_t2_merge_mvmin(al_map_keys(cand1), cand1, mvmin);
+      const auto m1 = xav_t2_merge_mvmin(cand1, mvmin);
       const auto fset = xav_t2_fn_name_set(fents, AlMap{});
       const auto edges = xav_t2_collect_tail_edges(fents, fset, icache, nullptr);
       if (al_is_null(edges)) {

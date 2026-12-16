@@ -49,7 +49,7 @@ func xcaTcOff(_ b: Any?, _ disp: Int64) -> Any? {
     let rs = xctRs(b)
     if (rs != nil &&
         (rs.index(forKey: "tcb") != nil) &&
-        xavListLen(mapKeys(rs)) == 1 &&
+        Int64(rs.count) == 1 &&
         numberp(xctPo(b)) &&
         xctSo(b) == nil) {
         return xcbFxAdd(xctPo(b), disp)

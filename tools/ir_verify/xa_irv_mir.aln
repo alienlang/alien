@@ -699,19 +699,21 @@
          (xav-fpx-rm-meet ra rb (fx+ r 1) (if (and (fx> va 0) (fx= va vb)) (xav-fpx-rm-set acc r va) acc))))))
 
 ;; Intersect two `[rbp+disp] -> flag-id` spill-slot maps at a CFG merge point.
-(def- xav-fpx-sm-meet ((a map) (b map) (ks list) (acc map)) -> map
-  (if (null ks)
-    acc
-    (let* ((k (car ks)) (va (get a k)) (vb (get b k)))
-      (xav-fpx-sm-meet a b (cdr ks) (if (and (not (null va)) (equal va vb)) (put acc k va) acc)))))
+(def xav-fpx-sm-meet ((a map) (b map)) -> map
+  (cond
+    ((eq a b) a)
+    ((or (fx= (map-len a) 0) (fx= (map-len b) 0)) (map))
+    (t (map-fold (lambda ((acc map) k va) -> map
+                   (if (and (not (null va)) (has b k) (equal va (get b k))) (put acc k va) acc))
+         (map) a))))
 
 ;; Drop every 8-byte spill slot in `sm` overlapping `[wdisp, wdisp + 8)`.
-(def- xav-fpx-sm-kill ((sm map) (ks list) (wdisp i64) (acc map)) -> map
-  (if (null ks)
-    acc
-    (let ((d (car ks)))
-      (xav-fpx-sm-kill sm (cdr ks) wdisp
-        (if (and (fx< d (fx+ wdisp 8)) (fx> (fx+ d 8) wdisp)) acc (put acc d (get sm d)))))))
+(def- xav-fpx-sm-kill ((sm map) (wdisp i64)) -> map
+  (if (fx= (map-len sm) 0)
+    sm
+    (map-fold (lambda ((acc map) (d i64) _v) -> map
+                (if (and (fx< d (fx+ wdisp 8)) (fx> (fx+ d 8) wdisp)) (del acc d) acc))
+      sm sm)))
 
 ;; True when MIR opcode `op` never modifies EFLAGS on x86-64.
 (def- xav-fpx-keep-flags-p ((op i64)) -> bool
@@ -743,7 +745,7 @@
        (let ((b (xav-i1 ins)) (disp (xav-i2 ins)) (s (xav-i3 ins)))
          (if (and (fx= b 5) (fixnump disp))
            (let* ((v (xav-fpx-rm-get rm s))
-                  (sm0 (if (fx= (map-len sm) 0) sm (xav-fpx-sm-kill sm (map-keys sm) disp (map)))))
+                  (sm0 (if (fx= (map-len sm) 0) sm (xav-fpx-sm-kill sm disp))))
              (vec gm rm (if (fx> v 0) (put sm0 disp v) sm0) cc))
            (vec gm rm (map) cc))))
       (2
@@ -773,8 +775,7 @@
         (cons (vec-set states dst st) (cons dst wl))
         (let* ((gm (fxand (at cur 0) (at st 0)))
                (rm (xav-fpx-rm-meet (at cur 1) (at st 1) 0 0))
-               (sm (if (or (fx= (map-len (at cur 2)) 0) (fx= (map-len (at st 2)) 0))
-                     (map) (xav-fpx-sm-meet (at cur 2) (at st 2) (map-keys (at cur 2)) (map))))
+               (sm (xav-fpx-sm-meet (at cur 2) (at st 2)))
                (cc (if (fx= (at cur 3) (at st 3)) (at cur 3) 0))
                (jn (vec gm rm sm cc)))
           (if (equal jn cur) (cons states wl) (cons (vec-set states dst jn) (cons dst wl))))))))
@@ -1575,18 +1576,6 @@
       rslots
       (xav-taint-store-loop (xav-align-down-8 lo) (xav-align-down-8 (fx- ahi 1)) lo hi rslots))))
 
-;; Check whether any tainted stack offset in overflow map `ov` falls inside the active GC root-slot range.
-(def xav-amir-rslots-has-gc-loop ((ks xai-int-list) (ov xai-rslots-ov) (framed bool) (has-pushi bool) (nslots i64)) -> bool
-  (cond
-    ((null ks) nil)
-    ((let ((v (get ov (car ks))))
-       (and (not (eq v 'nfx))
-            (not (eq v 'nfx-nil))
-            (not (eq v 'fx))
-            (xav-amir-is-gc-slot-p framed has-pushi nslots (car ks))))
-     t)
-    (t (xav-amir-rslots-has-gc-loop (cdr ks) ov framed has-pushi nslots))))
-
 ;; Fast-path check for whether any active GC root slot is currently tainted with raw/uninitialized data at a safepoint.
 (def xav-amir-rslots-has-gc-p ((rslots xai-rslots-map) (framed bool) (has-pushi bool) (nslots i64)) -> bool
   (cond
@@ -1597,7 +1586,10 @@
          (and (fx> nslots 19) (xav-rs-word-bad-p (car (cdr rslots)) 19 19 nslots nslots))
          (let ((ov (cdr (cdr rslots))))
            (and (fx> (map-len ov) 0)
-                (xav-amir-rslots-has-gc-loop (map-keys ov) ov framed has-pushi nslots)))))))
+                (map-fold (lambda ((hit bool) (k i64) v) -> bool
+                            (or hit (and (not (eq v 'nfx)) (not (eq v 'nfx-nil)) (not (eq v 'fx))
+                                         (xav-amir-is-gc-slot-p framed has-pushi nslots k))))
+                  nil ov)))))))
 
 ;; Map a callee-saved register (`3, 12, 13, 14, 15`) to its slot index `0..4` in the compact `soffs` vector, or `-1`.
 (def- xav-amir-soffs-idx ((r i64)) -> i64
@@ -1791,19 +1783,7 @@
         ((and (fx<= s -16) (fx>= s (fx* -8 (fx+ n 1))) (eq (xav-rs-get rslots s) 'uninit)) t)
         (t (xav-amir-uninit-gc-read-p rslots (fx+ s 8) (fx- w (fx- (fx+ s 8) lo)) n))))))
 
-;; AIR GC-root window check at a GC call on overflow map `ov`.
-(def xav-amir-rslots-bad-loop (ks (ov xai-rslots-ov) framed has-pushi lo hi)
-  (cond
-    ((null ks) nil)
-    ((let ((v (get ov (car ks))))
-       (cond
-         ((or (eq v 'nfx) (eq v 'nfx-nil) (eq v 'fx)) nil)
-         ((eq v 'uninit) (xav-amir-is-gc-slot-p framed has-pushi lo (car ks)))
-         (t (xav-amir-is-gc-slot-p framed has-pushi hi (car ks)))))
-     t)
-    (t (xav-amir-rslots-bad-loop (cdr ks) ov framed has-pushi lo hi))))
-
-;; True when an AIR GC call would scan a bad slot (see xav-amir-rslots-bad-loop); HI below LO counts as LO.
+;; True when an AIR GC call would scan a bad slot; HI below LO counts as LO.
 (def xav-amir-rslots-bad-p (rslots framed has-pushi lo hi)
   (let ((h (if (fx> hi lo) hi lo)))
     (cond
@@ -1814,7 +1794,13 @@
            (and (fx> h 19) (xav-rs-word-bad-p (car (cdr rslots)) 19 19 lo h))
            (let ((ov (cdr (cdr rslots))))
              (and (fx> (map-len ov) 0)
-                  (xav-amir-rslots-bad-loop (map-keys ov) ov framed has-pushi lo h))))))))
+                  (map-fold (lambda ((hit bool) (k i64) v) -> bool
+                              (or hit
+                                  (cond
+                                    ((or (eq v 'nfx) (eq v 'nfx-nil) (eq v 'fx)) nil)
+                                    ((eq v 'uninit) (xav-amir-is-gc-slot-p framed has-pushi lo k))
+                                    (t (xav-amir-is-gc-slot-p framed has-pushi h k)))))
+                    nil ov))))))))
 
 ;; AIR running GC slot count store (142 rbp -8 c): only in a running-count frame body (bit 1024, prologue done), never
 ;; below its saved callee roots, within the allocated stack, and never covering a raw/uninit slot (all slots below the

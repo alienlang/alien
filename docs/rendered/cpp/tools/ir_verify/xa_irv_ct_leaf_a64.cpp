@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 22 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 23 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -189,6 +189,7 @@ template <typename T> inline bool al_is_null(const T& x) {
   else { (void)x; return false; }
 }
 template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
+template <typename A, typename F> inline AlVal al_and(const A& a, F&& b) { return al_truthy(a) ? AlVal(b()) : AlVal(nullptr); }
 template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
   using R1 = std::decay_t<std::invoke_result_t<F1>>;
   using R2 = std::decay_t<std::invoke_result_t<F2>>;
@@ -393,6 +394,16 @@ template <typename... Args> inline std::string al_cat(const Args&... args) {
   std::string out;
   (out.append(al_str(args)), ...);
   return out;
+}
+template <typename M, typename K> inline auto al_get(const M& m, const K& k) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    auto it = m.find(static_cast<typename DM::key_type>(k));
+    return it != m.end() ? it->second : typename DM::mapped_type{};
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_get(*mp, k);
+    return AlVal{};
+  } else { (void)m; (void)k; return AlVal{}; }
 }
 template <typename M, typename K, typename D> inline auto al_map_get_or(const M& m, const K& k, const D& d) {
   using DM = std::decay_t<M>;
@@ -1704,14 +1715,14 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
   }
 }
 
-/// Run the units: (pair ok-p "<passed>/<total>" or the failing unit).
-[[nodiscard]] AlVal xcl_selftest_loop(auto cases, int64_t n) {
+/// Run the units using precomputed single-source `(emap, smap)`: (pair ok-p "<passed>/<total>" or the failing unit).
+[[nodiscard]] AlVal xcl_selftest_loop(auto cases, int64_t n, auto emap, auto smap) {
   if (al_is_null(cases)) {
     return al_cons(true, al_cat(al_str(n), "/", al_str(n)));
   } else {
     const auto c = al_head(cases);
     const auto code = xcl_unhex(al_nth(int64_t{1}, c), int64_t{0}, nullptr);
-    const auto pol = al_if((xav_list_len(c) > int64_t{4}), [&]() { return xcl_policy(al_nth(int64_t{0}, c), al_nth(int64_t{4}, c)); }, [&]() { return std::vector<AlVal>{int64_t{2}, int64_t{0}}; });
+    const auto pol = al_if((xav_list_len(c) > int64_t{4}), [&]() { return xcl_policy_with(al_nth(int64_t{0}, c), al_nth(int64_t{4}, c), emap, smap); }, [&]() { return std::vector<AlVal>{int64_t{2}, int64_t{0}}; });
     const auto r = xcl_audit(
       code,
       int64_t{0},
@@ -1723,11 +1734,231 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
     );
     const auto ok = al_if(al_truthy(al_nth(int64_t{2}, c)), [&]() { return al_at_c<0>(r); }, [&]() { return ((!al_truthy(al_at_c<0>(r))) && xcl_errs_has(al_at_c<1>(r), al_nth(int64_t{3}, c))); });
     if (al_truthy(ok)) {
-      return xcl_selftest_loop(al_tail(cases), al_fx_add(n, int64_t{1}));
+      return xcl_selftest_loop(al_tail(cases), al_fx_add(n, int64_t{1}), emap, smap);
     } else {
       return al_cons(nullptr, al_cat(al_nth(int64_t{0}, c), " ", al_nth(int64_t{1}, c)));
     }
   }
+}
+
+/// Unit regression checks for `xcl-find-ins-at-off` binary search (exact, interior, boundary, and out-of-range offsets)
+/// and single-source map coverage for `xcl-shim-ops` and `xcl-x64-ecc-leaves`.
+// local
+[[nodiscard]] bool xcl_bsearch_and_maps_ok_p(auto emap, auto smap) {
+  const auto i0 = al_vec_set(xcl_ins(int64_t{4}, int64_t{0}, nullptr, nullptr, nullptr, int64_t{0}, "a"), int64_t{11}, int64_t{0});
+  const auto i1 = al_vec_set(xcl_ins(int64_t{6}, int64_t{0}, nullptr, nullptr, nullptr, int64_t{0}, "b"), int64_t{11}, int64_t{4});
+  const auto i2 = al_vec_set(xcl_ins(int64_t{5}, int64_t{0}, nullptr, nullptr, nullptr, int64_t{0}, "c"), int64_t{11}, int64_t{10});
+  const auto im = al_put(al_put(al_put(AlMap{}, int64_t{0}, i0), int64_t{1}, i1), int64_t{2}, i2);
+  const auto om = al_put(al_put(al_put(AlMap{}, int64_t{0}, int64_t{0}), int64_t{4}, int64_t{1}), int64_t{10}, int64_t{2});
+  const auto bs_ok = ((xcl_find_ins_at_off(im, om, int64_t{3}, int64_t{0}) == int64_t{0}) &&
+    (xcl_find_ins_at_off(im, om, int64_t{3}, int64_t{3}) == int64_t{0}) &&
+    (xcl_find_ins_at_off(im, om, int64_t{3}, int64_t{4}) == int64_t{1}) &&
+    (xcl_find_ins_at_off(im, om, int64_t{3}, int64_t{7}) == int64_t{1}) &&
+    (xcl_find_ins_at_off(im, om, int64_t{3}, int64_t{9}) == int64_t{1}) &&
+    (xcl_find_ins_at_off(im, om, int64_t{3}, int64_t{10}) == int64_t{2}) &&
+    (xcl_find_ins_at_off(im, om, int64_t{3}, int64_t{14}) == int64_t{2}) &&
+    (xcl_find_ins_at_off(im, om, int64_t{3}, int64_t{-1}) == int64_t{-1}) &&
+    (xcl_find_ins_at_off(im, om, int64_t{3}, int64_t{15}) == int64_t{-1}) &&
+    (xcl_find_ins_at_off(AlMap{}, AlMap{}, int64_t{0}, int64_t{0}) == int64_t{-1}));
+  const auto e_ok = al_and(
+    (al_len(emap) == xav_list_len(xcl_x64_ecc_leaves())),
+    [&]() -> AlVal {
+      return xav_list_fold(
+        [=](bool ok, std::string s) -> bool {
+          return (ok &&
+            al_equal(xcl_policy_with("x86-64", s, emap, smap), std::vector<AlVal>{int64_t{3}, int64_t{0}}));
+        },
+        true,
+        xcl_x64_ecc_leaves()
+      );
+    }
+  );
+  const auto s_ok = al_and(
+    (al_len(smap) == xav_list_len(xcl_shim_ops())),
+    [&]() -> AlVal {
+      return xav_list_fold(
+        [=](bool ok, auto row) -> bool {
+          return (ok &&
+            al_equal(xcl_shim_policy_with("x86-64", al_head(row), smap), std::vector<AlVal>{int64_t{4}, int64_t{0}, row}));
+        },
+        true,
+        xcl_shim_ops()
+      );
+    }
+  );
+  const auto iv = al_cons(int64_t{16}, int64_t{24});
+  const auto po_ok = (al_equal(xct_po_join(xct_po_join(int64_t{0}, int64_t{8}), iv), al_cons(int64_t{0}, int64_t{24})) &&
+    al_equal(xct_po_join(int64_t{0}, xct_po_join(int64_t{8}, iv)), al_cons(int64_t{0}, int64_t{24})) &&
+    al_equal(xct_po_join(iv, xct_po_join(int64_t{0}, int64_t{8})), al_cons(int64_t{0}, int64_t{24})) &&
+    al_equal(xct_po_join(xct_po_join(iv, int64_t{8}), int64_t{0}), al_cons(int64_t{0}, int64_t{24})) &&
+    al_equal(xct_po_join(int64_t{8}, xct_po_join(iv, int64_t{0})), al_cons(int64_t{0}, int64_t{24})) &&
+    al_equal(xct_po_join(xct_po_join(int64_t{0}, iv), int64_t{8}), al_cons(int64_t{0}, int64_t{24})) &&
+    al_equal(xct_po_join(xct_po_join(int64_t{9}, int64_t{10}), al_list(int64_t{12})), al_list(int64_t{9})) &&
+    al_equal(xct_po_join(int64_t{9}, xct_po_join(int64_t{10}, al_list(int64_t{12}))), al_list(int64_t{9})) &&
+    al_equal(xct_po_join(xct_po_join(int64_t{0}, int64_t{5000}), int64_t{10}), al_list(int64_t{0})) &&
+    al_equal(xct_po_join(int64_t{0}, xct_po_join(int64_t{5000}, int64_t{10})), al_list(int64_t{0})) &&
+    al_equal(xct_po_widen(al_cons(int64_t{0}, int64_t{5}), al_cons(int64_t{0}, int64_t{6})), al_cons(int64_t{0}, int64_t{8})) &&
+    al_equal(xct_po_widen(al_cons(int64_t{0}, int64_t{8}), al_cons(int64_t{0}, int64_t{9})), al_cons(int64_t{0}, int64_t{16})) &&
+    al_equal(xct_po_widen(al_cons(int64_t{0}, int64_t{4096}), al_cons(int64_t{0}, int64_t{4097})), al_list(int64_t{0})) &&
+    al_equal(xct_po_widen(al_cons(int64_t{16}, int64_t{4096}), al_cons(int64_t{15}, int64_t{4096})), al_cons(int64_t{8}, int64_t{4096})));
+  const auto rs1 = al_put(AlMap{}, "r1", true);
+  const auto av5 = xct_with_po(
+    xct_mk(nullptr, int64_t{0}, int64_t{0}, nullptr, nullptr, rs1, nullptr),
+    al_cons(int64_t{0}, int64_t{5})
+  );
+  const auto av6 = xct_with_po(
+    xct_mk(nullptr, int64_t{0}, int64_t{0}, nullptr, nullptr, rs1, nullptr),
+    int64_t{6}
+  );
+  const auto ca5 = xct_def(
+    al_put(al_put(AlMap{}, "vals", al_put(AlMap{}, "p", av5)), "pass", int64_t{5}),
+    "p",
+    av6
+  );
+  const auto ca6 = xct_def(
+    al_put(al_put(AlMap{}, "vals", al_put(AlMap{}, "p", av5)), "pass", int64_t{6}),
+    "p",
+    av6
+  );
+  const auto va5 = al_get(al_get(ca5, "vals"), "p");
+  const auto va6 = al_get(al_get(ca6, "vals"), "p");
+  const auto sb5 = std::vector<AlVal>{
+    al_put(AlMap{}, int64_t{7}, av5),
+    std::vector<AlVal>{nullptr, nullptr, nullptr},
+    AlMap{},
+    AlMap{},
+  };
+  const auto sb6 = std::vector<AlVal>{
+    al_put(AlMap{}, int64_t{7}, av6),
+    std::vector<AlVal>{nullptr, nullptr, nullptr},
+    AlMap{},
+    AlMap{},
+  };
+  const auto cb0 = al_put(al_put(al_put(al_put(al_put(al_put(AlMap{}, "arch", "x64"), "spreg", int64_t{4}), "states", al_put(AlMap{}, int64_t{1}, sb5)), "leq", al_put(AlMap{}, int64_t{1}, AlMap{})), "work", nullptr), "lcnt", al_put(AlMap{}, int64_t{1}, int64_t{5}));
+  const auto cb5 = xcb_propagate(cb0, int64_t{1}, sb6);
+  const auto cb6 = xcb_propagate(
+    al_put(cb0, "lcnt", al_put(AlMap{}, int64_t{1}, int64_t{6})),
+    int64_t{1},
+    sb6
+  );
+  const auto vb5 = al_get(al_at_c<0>(al_get(al_get(cb5, "states"), int64_t{1})), int64_t{7});
+  const auto vb6 = al_get(al_at_c<0>(al_get(al_get(cb6, "states"), int64_t{1})), int64_t{7});
+  const auto wd_ok = (al_equal(xct_po(va5), al_cons(int64_t{0}, int64_t{6})) &&
+    al_equal(xct_rs(va5), rs1) &&
+    al_equal(xct_po(va6), al_cons(int64_t{0}, int64_t{8})) &&
+    al_equal(xct_rs(va6), rs1) &&
+    al_equal(xct_po(vb5), al_cons(int64_t{0}, int64_t{6})) &&
+    al_equal(xct_rs(vb5), rs1) &&
+    al_equal(xct_po(vb6), al_cons(int64_t{0}, int64_t{8})) &&
+    al_equal(xct_rs(vb6), rs1));
+  const auto eg_sw = xct_entry_guards(
+    sexp(
+      al_sym("func"),
+      al_sym("g_sw_entry"),
+      sexp(sexp(al_sym("a"), al_sym("val")), sexp(al_sym("b"), al_sym("val"))),
+      al_sym("->"),
+      sexp(al_sym("val")),
+      sexp(
+        al_sym("block"),
+        al_sym("entry"),
+        sexp(sexp(al_sym("b"), al_sym("val")), sexp(al_sym("a"), al_sym("val"))),
+        sexp(
+          al_sym("="),
+          sexp(al_sym("b0"), al_sym("i64")),
+          sexp(al_sym("l.val.bits"), al_sym("b"))
+        ),
+        sexp(
+          al_sym("="),
+          sexp(al_sym("t0"), al_sym("i64")),
+          sexp(al_sym("l.and"), al_sym("b0"), sexp(al_sym("i"), int64_t{7}))
+        ),
+        sexp(
+          al_sym("="),
+          sexp(al_sym("c0"), al_sym("b1")),
+          sexp(al_sym("l.ne"), al_sym("t0"), sexp(al_sym("i"), int64_t{2}))
+        ),
+        sexp(al_sym("br"), al_sym("c0"), sexp(al_sym("bad")), sexp(al_sym("ok")))
+      ),
+      sexp(
+        al_sym("block"),
+        al_sym("bad"),
+        nullptr,
+        sexp(al_sym("trap"), sexp(al_sym("sym"), al_sym("type")))
+      ),
+      sexp(
+        al_sym("block"),
+        al_sym("ok"),
+        nullptr,
+        sexp(
+          al_sym("="),
+          sexp(al_sym("z"), al_sym("val")),
+          sexp(al_sym("h.const"), sexp(al_sym("i"), int64_t{0}))
+        ),
+        sexp(al_sym("ret"), al_sym("z"))
+      )
+    )
+  );
+  const auto eg_bare = xct_entry_guards(
+    sexp(
+      al_sym("func"),
+      al_sym("g_bare"),
+      sexp(al_sym("a"), al_sym("b")),
+      al_sym("->"),
+      sexp(al_sym("val")),
+      sexp(
+        al_sym("block"),
+        al_sym("entry"),
+        sexp(al_sym("b"), al_sym("a")),
+        sexp(
+          al_sym("="),
+          sexp(al_sym("b0"), al_sym("i64")),
+          sexp(al_sym("l.val.bits"), al_sym("b"))
+        ),
+        sexp(
+          al_sym("="),
+          sexp(al_sym("t0"), al_sym("i64")),
+          sexp(al_sym("l.and"), al_sym("b0"), sexp(al_sym("i"), int64_t{7}))
+        ),
+        sexp(
+          al_sym("="),
+          sexp(al_sym("c0"), al_sym("b1")),
+          sexp(al_sym("l.ne"), al_sym("t0"), sexp(al_sym("i"), int64_t{2}))
+        ),
+        sexp(al_sym("br"), al_sym("c0"), sexp(al_sym("bad")), sexp(al_sym("ok")))
+      ),
+      sexp(
+        al_sym("block"),
+        al_sym("bad"),
+        nullptr,
+        sexp(al_sym("trap"), sexp(al_sym("sym"), al_sym("type")))
+      ),
+      sexp(
+        al_sym("block"),
+        al_sym("ok"),
+        nullptr,
+        sexp(
+          al_sym("="),
+          sexp(al_sym("z"), al_sym("val")),
+          sexp(al_sym("h.const"), sexp(al_sym("i"), int64_t{0}))
+        ),
+        sexp(al_sym("ret"), al_sym("z"))
+      )
+    )
+  );
+  const auto p0 = al_put(al_put(AlMap{}, "a", "pa"), "b", "pb");
+  const auto p_par = xct_guard_bind_jargs(sexp("a", "b"), sexp(al_sym("b"), al_sym("a")), p0, p0);
+  const auto eg_ok = (al_equal(al_get(eg_sw, "a"), al_cons(int64_t{2}, int64_t{-1})) &&
+    (!(al_has(eg_sw, "b"))) &&
+    al_equal(al_get(eg_bare, "a"), al_cons(int64_t{2}, int64_t{-1})) &&
+    (!(al_has(eg_bare, "b"))) &&
+    al_equal(al_get(p_par, "a"), "pb") &&
+    al_equal(al_get(p_par, "b"), "pa"));
+  return (al_truthy(bs_ok) &&
+    al_truthy(e_ok) &&
+    al_truthy(s_ok) &&
+    al_truthy(po_ok) &&
+    al_truthy(wd_ok) &&
+    al_truthy(eg_ok));
 }
 
 /// Pure regression checks for `'tc-save` token invalidation (LOW 1) and exact `CATCH_REC` offsets (LOW 2).
@@ -1763,6 +1994,8 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
 
 /// Leaf auditor and CT jump-table overflow regression self-test entry used by `alien-ir-verify --self-test`.
 [[nodiscard]] AlVal xcl_selftest() {
+  const auto emap = xcl_x64_ecc_map();
+  const auto smap = xcl_shim_ops_map();
   const auto jtbl_ok = (al_equal(xcb_digits("1152921504606846975", int64_t{0}, int64_t{0}), int64_t{1152921504606846975LL}) &&
     al_is_null(xcb_digits("1152921504606846976", int64_t{0}, int64_t{0})) &&
     al_is_null(xcb_digits("2305843009213693953", int64_t{0}, int64_t{0})) &&
@@ -1773,8 +2006,10 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
     return al_cons(nullptr, "xcb 61-bit checked stack-coordinate regression");
   } else if (!xcl_shim_r3_selftest_ok_p()) {
     return al_cons(nullptr, "xcl shim R3 tc-save token / CATCH_REC offset regression");
+  } else if (!(xcl_bsearch_and_maps_ok_p(emap, smap))) {
+    return al_cons(nullptr, "xcl bsearch / single-source map coverage regression");
   } else {
-    return xcl_selftest_loop(xcl_unit_cases(), int64_t{0});
+    return xcl_selftest_loop(xcl_unit_cases(), int64_t{0}, emap, smap);
   }
 }
 

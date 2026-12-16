@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 148 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 191 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -169,6 +169,13 @@ func alMapGetOr(m any, k any, d any) any {
 	}
 	return d
 }
+func alMapFold[A any, K comparable, V any](fn func(A, K, V) A, init A, m map[K]V) A {
+	acc := init
+	for k, v := range m {
+		acc = fn(acc, k, v)
+	}
+	return acc
+}
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -186,6 +193,7 @@ func alDel(m any, k any) map[any]any {
 	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
+func alApply(fn any, args any) any { _ = args; return fn }
 func alValues(xs ...any) []any { return xs }
 func alNarrow[T any](x any) T {
 	var zero T
@@ -330,10 +338,24 @@ func xctSpanOvrOkP(idxs []any, ovr XctAmap) bool {
 	))
 }
 
+// Build O(1) lookup set of secret parameter indices from `idxs`.
+// local
+func xctIdxSet(idxs []any) XctAmap {
+	return xavListFold(
+		func(m XctAmap, j int64) XctAmap {
+			return alNarrow[XctAmap](alPut(m, j, true))
+		},
+		map[any]any{},
+		idxs,
+	)
+}
+
 // Validate every explicit `('span kind cap)` and `('fspan kind sz)` declaration against parameter `kinds`, `idxs`, and `ovr`.
 // Returns an explicit spec error string on any out-of-range, duplicate, secret, or non-boxed/non-fixnum binding, or nil.
 func xctSpanBindErr(name string, kinds XaiStrList, idxs []any, ovr XctAmap) *string {
-	n := xavListLen(kinds)
+	kv := func() any { if pairp(kinds) { return alApply(vec, kinds) }; return []any{} }()
+	n := alLen(kv)
+	iset := xctIdxSet(idxs)
 	return alHead(xavListFold(
 		func(st struct{ Head *string; Tail XctAmap }, i int64) struct{ Head *string; Tail XctAmap } {
 			if (!(alHead(st) == nil)) {
@@ -342,7 +364,7 @@ func xctSpanBindErr(name string, kinds XaiStrList, idxs []any, ovr XctAmap) *str
 				oi := alGet(ovr, i)
 				if (pairp(oi) && alEq(alHead(oi), alSym("fspan"))) {
 					sz := nth(2, oi)
-					ki := func() any { if ((i >= 0) && (i < n)) { return nth(i, kinds) }; return "" }()
+					ki := func() any { if ((i >= 0) && (i < n)) { return alAt(kv, i) }; return "" }()
 					err := func() any {
 						if ((i < 0) || (i >= n)) {
 							return alCat(name, ": invalid borrowed-span pointer index ", alStr(i), " out of range (arity ", alStr(n), ")")
@@ -361,8 +383,8 @@ func xctSpanBindErr(name string, kinds XaiStrList, idxs []any, ovr XctAmap) *str
 					}
 				} else if (pairp(oi) && alEq(alHead(oi), alSym("span"))) {
 					cap_2 := nth(2, oi)
-					ki := func() any { if ((i >= 0) && (i < n)) { return nth(i, kinds) }; return "" }()
-					kc := func() any { if ((cap_2 >= 0) && (cap_2 < n)) { return nth(cap_2, kinds) }; return "" }()
+					ki := func() any { if ((i >= 0) && (i < n)) { return alAt(kv, i) }; return "" }()
+					kc := func() any { if ((cap_2 >= 0) && (cap_2 < n)) { return alAt(kv, cap_2) }; return "" }()
 					err := func() any {
 						if ((i < 0) || (i >= n)) {
 							return alCat(name, ": invalid borrowed-span pointer index ", alStr(i), " out of range (arity ", alStr(n), ")")
@@ -372,13 +394,7 @@ func xctSpanBindErr(name string, kinds XaiStrList, idxs []any, ovr XctAmap) *str
 							return alCat(name, ": invalid borrowed-span self-capacity on parameter ", alStr(i))
 						} else if alHas(alTail(st), cap_2) {
 							return alCat(name, ": duplicate borrowed-span capacity parameter ", alStr(cap_2))
-						} else if (alHas(ovr, cap_2) ||
-							alTruthy(xavListAnyP(
-								func(j int64) bool {
-									return (j == cap_2)
-								},
-								idxs,
-							))) {
+						} else if (alHas(ovr, cap_2) || alHas(iset, cap_2)) {
 							return alCat(name, ": invalid borrowed-span capacity parameter ", alStr(cap_2), " is secret or overridden")
 						} else if (!(alEqual(ki, "fix") || alEqual(ki, "val"))) {
 							return alCat(name, ": invalid borrowed-span pointer parameter ", alStr(i), " (expected boxed fix/val, got ", ki, ")")
@@ -493,63 +509,534 @@ func xctHconstStrP(x any, cls any) bool {
 
 // Build `(vec ptr-ok cap->pid fspan-ok)` maps from explicit `('span kind cap)` and `('fspan kind sz)` preconditions.
 // local
-func xctSpanBindMaps(kinds XaiStrList, idxs []any, ovr XctAmap) any {
-	n := xavListLen(kinds)
-	return xavListFold(
-		func(st any, i int64) any {
-			oi := alGet(ovr, i)
-			if (pairp(oi) && alEq(alHead(oi), alSym("span"))) {
-				cap_2 := nth(2, oi)
-				ki := func() any { if ((i >= 0) && (i < n)) { return nth(i, kinds) }; return "" }()
-				kc := func() any { if ((cap_2 >= 0) && (cap_2 < n)) { return nth(cap_2, kinds) }; return "" }()
-				ok := ((alEqual(ki, "fix") || alEqual(ki, "val")) &&
-					alEqual(kc, "fix") &&
-					(!(alHas(ovr, cap_2))) &&
-					(!(alTruthy(xavListAnyP(
-						func(j int64) bool {
-							return (j == cap_2)
-						},
-						idxs,
-					)))))
-				if alTruthy(ok) {
-					return []any{
-						alPut(alAt(st, 0), i, true),
-						alPut(alAt(st, 1), cap_2, alCat("arg", alStr(i))),
-						alAt(st, 2),
-					}
-				} else {
-					return st
-				}
-			} else if (pairp(oi) && alEq(alHead(oi), alSym("fspan"))) {
-				sz := nth(2, oi)
-				ki := func() any { if ((i >= 0) && (i < n)) { return nth(i, kinds) }; return "" }()
-				if ((alEqual(ki, "fix") || alEqual(ki, "val")) &&
-					alTruthy(fixnump(sz)) &&
-					(sz > 0) &&
-					(sz <= 1073741824)) {
-					return []any{alAt(st, 0), alAt(st, 1), alPut(alAt(st, 2), i, sz)}
-				} else {
-					return st
+func xctSpanBindMaps(kinds XaiStrList, iset XctAmap, ovr XctAmap) any {
+	kv := func() any { if pairp(kinds) { return alApply(vec, kinds) }; return []any{} }()
+	n := alLen(kv)
+	return alMapFold(func(st any, i int64, oi any) any {
+		if (pairp(oi) && alEq(alHead(oi), alSym("span"))) {
+			cap_2 := nth(2, oi)
+			ki := func() any { if ((i >= 0) && (i < n)) { return alAt(kv, i) }; return "" }()
+			kc := func() any { if ((cap_2 >= 0) && (cap_2 < n)) { return alAt(kv, cap_2) }; return "" }()
+			ok := ((alEqual(ki, "fix") || alEqual(ki, "val")) &&
+				alEqual(kc, "fix") &&
+				(!(alHas(ovr, cap_2))) &&
+				(!(alHas(iset, cap_2))))
+			if alTruthy(ok) {
+				return []any{
+					alPut(alAt(st, 0), i, true),
+					alPut(alAt(st, 1), cap_2, alCat("arg", alStr(i))),
+					alAt(st, 2),
 				}
 			} else {
 				return st
 			}
-		},
-		[]any{map[any]any{}, map[any]any{}, map[any]any{}},
-		mapKeys(ovr),
-	)
+		} else if (pairp(oi) && alEq(alHead(oi), alSym("fspan"))) {
+			sz := nth(2, oi)
+			ki := func() any { if ((i >= 0) && (i < n)) { return alAt(kv, i) }; return "" }()
+			if ((alEqual(ki, "fix") || alEqual(ki, "val")) &&
+				alTruthy(fixnump(sz)) &&
+				(sz > 0) &&
+				(sz <= 1073741824)) {
+				return []any{alAt(st, 0), alAt(st, 1), alPut(alAt(st, 2), i, sz)}
+			} else {
+				return st
+			}
+		} else {
+			return st
+		}
+	}, []any{map[any]any{}, map[any]any{}, map[any]any{}}, ovr)
+}
+
+// Extract concrete AIR parameter fact kind ("fix", or K from `(kind K)`), or "" when absent.
+// local
+func xctParamFactKind(fs any) string {
+	if (!pairp(fs)) {
+		return ""
+	} else if alTruthy(xctFactsHasP(fs, "fix")) {
+		return "fix"
+	} else {
+		return xavListFold(
+			func(acc string, f any) string {
+				if ((alLen(acc) == 0) && pairp(f) && alEqual(xavAirId(alHead(f)), "kind") && pairp(alTail(f))) {
+					k := xavAirId(nth(1, f))
+					if stringp(k) {
+						return k
+					} else {
+						return ""
+					}
+				} else {
+					return acc
+				}
+			},
+			"",
+			fs,
+		)
+	}
+}
+
+// Extract integer immediate `K` from AIR operand `(i K)`, or -1 when absent.
+// local
+func xctImmIVal(op any) int64 {
+	if (pairp(op) &&
+		alEqual(xavAirId(alHead(op)), "i") &&
+		pairp(alTail(op)) &&
+		alTruthy(fixnump(nth(1, op)))) {
+		return nth(1, op)
+	} else {
+		return -1
+	}
+}
+
+// Extract `(var-name . imm-K)` from binary `(op a (i K))` or `(op (i K) a)` operand list, or nil.
+// local
+func xctBinVarImm(args any) any {
+	if (!(pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil))) {
+		return nil
+	} else {
+		a := nth(0, args)
+		b := nth(1, args)
+		if (symbolp(a) && (xctImmIVal(b) >= 0)) {
+			return alCons(alStr(a), xctImmIVal(b))
+		} else if (symbolp(b) && (xctImmIVal(a) >= 0)) {
+			return alCons(alStr(b), xctImmIVal(a))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Match an entry-dominator tag/header trap condition `cond-nm` against SSA `defs` and param aliases `pals`:
+// returns `(list param-name tag-or--1 hdr-or--1)` or nil.
+// local
+func xctMatchGuardCond(condNm string, wantOp string, defs XctAmap, pals XctAmap) any {
+	ci := alGet(defs, condNm)
+	if (!(pairp(ci) && alEqual(nth(1, ci), wantOp))) {
+		return nil
+	} else {
+		vi := xctBinVarImm(nth(2, ci))
+		if (vi == nil) {
+			return nil
+		} else {
+			ai := alGet(defs, alHead(vi))
+			k := alTail(vi)
+			if (!(pairp(ai) && alEqual(nth(1, ai), "l.and"))) {
+				return nil
+			} else {
+				mi := xctBinVarImm(nth(2, ai))
+				if (mi == nil) {
+					return nil
+				} else if ((alTail(mi) == 7) && (k >= 0) && (k <= 7)) {
+					bi := alGet(defs, alHead(mi))
+					if (pairp(bi) &&
+						alEqual(nth(1, bi), "l.val.bits") &&
+						pairp(nth(2, bi)) &&
+						symbolp(alHead(nth(2, bi)))) {
+						pn := alGet(pals, alStr(alHead(nth(2, bi))))
+						if stringp(pn) {
+							return []any{pn, k, -1}
+						} else {
+							return nil
+						}
+					} else {
+						return nil
+					}
+				} else if ((alTail(mi) == 248) && (k >= 0) && (k <= 255)) {
+					li := alGet(defs, alHead(mi))
+					if (pairp(li) &&
+						alEqual(nth(1, li), "l.load") &&
+						(xavListLen(nth(2, li)) >= 3) &&
+						symbolp(nth(1, nth(2, li))) &&
+						alEqual(nth(2, nth(2, li)), []any{alSym("i"), -5})) {
+						pn := alGet(pals, alStr(nth(1, nth(2, li))))
+						if stringp(pn) {
+							return []any{pn, 5, k}
+						} else {
+							return nil
+						}
+					} else {
+						return nil
+					}
+				} else {
+					return nil
+				}
+			}
+		}
+	}
+}
+
+// True when block `bname` in `bmap` terminates unconditionally in `(trap ...)` or `(unreachable)` (noreturn error block).
+// local
+func xctGuardTrapBlkP(bmap XaiCfgMap, bname string) bool {
+	b := alGet(bmap, bname)
+	return ((!(b == nil)) &&
+		pairp(alAt(b, 3)) &&
+		(alEqual(nth(1, alAt(b, 3)), "trap") || alEqual(nth(1, alAt(b, 3)), "unreachable")))
+}
+
+// Block target name of a `br`/`jump` arm operand (`blk` or `(blk args...)`).
+// local
+func xctGuardArmName(x any) string {
+	s := xavAirId(func() any { if pairp(x) { return alHead(x) }; return x }())
+	if stringp(s) {
+		return s
+	} else {
+		return ""
+	}
+}
+
+// Block argument list carried by a `br`/`jump` arm operand (`(blk args...)` -> `args`, bare `blk` -> `nil`).
+// local
+func xctGuardArmArgs(x any) []any {
+	if pairp(x) {
+		return alTail(x)
+	} else {
+		panic("non-exhaustive")
+	}
+}
+
+// Bind parallel target block arguments `jargs` onto block `tnm` parameters in `pals` (clearing overwritten non-aliases).
+// local
+func xctGuardEdgePals(bmap XaiCfgMap, tnm string, jargs []any, pals XctAmap) XctAmap {
+	tb := alGet(bmap, tnm)
+	if ((!(tb == nil)) && (xavListLen(alAt(tb, 1)) == xavListLen(jargs))) {
+		return xctGuardBindJargs(alAt(tb, 1), jargs, pals, pals)
+	} else {
+		return pals
+	}
+}
+
+// Walk straight-line entry-dominator trap guards in parsed AIR-L function `pf` (O(|blocks|) bounded by `vis`, no arbitrary cap).
+// local
+func xctEntryGuardsWalk(bmap XaiCfgMap, bnm string, defs XctAmap, pals XctAmap, vis XctAmap, eg XctAmap) XctAmap {
+	b := func() any { if alHas(vis, bnm) { return nil }; return alGet(bmap, bnm) }()
+	if (b == nil) {
+		return eg
+	} else {
+		vis1 := alPut(vis, bnm, true)
+		dp := xavListFold(
+			func(st any, ins any) any {
+				ds := nth(0, ins)
+				op := nth(1, ins)
+				as := nth(2, ins)
+				dn := func() any { if (pairp(ds) && pairp(alHead(ds))) { return alHead(alHead(ds)) }; return nil }()
+				d1 := func() any { if stringp(dn) { return alPut(alHead(st), dn, ins) }; return alHead(st) }()
+				p1 := func() any {
+					if (stringp(dn) &&
+						pairp(as) &&
+						symbolp(alHead(as)) &&
+						(alEqual(op, "h.refine") ||
+							alEqual(op, "l.copy") ||
+							alEqual(op, "h.copy") ||
+							alEqual(op, "l.mov"))) {
+						pn := alGet(alTail(st), alStr(alHead(as)))
+						if stringp(pn) {
+							return alPut(alTail(st), dn, pn)
+						} else {
+							return alTail(st)
+						}
+					} else {
+						return alTail(st)
+					}
+				}()
+				return alCons(d1, p1)
+			},
+			alCons(defs, pals),
+			alAt(b, 2),
+		)
+		d1 := alHead(dp)
+		p1 := alTail(dp)
+		tm := alAt(b, 3)
+		top := nth(1, tm)
+		tas := nth(2, tm)
+		if (alEqual(top, "jump") && pairp(tas)) {
+			tnm := xctGuardArmName(alHead(tas))
+			jargs := func() any { if pairp(alHead(tas)) { return alTail(alHead(tas)) }; return alTail(tas) }()
+			return xctEntryGuardsWalk(bmap, tnm, d1, xctGuardEdgePals(bmap, tnm, jargs, p1), vis1, eg)
+		} else if (alEqual(top, "br") && (xavListLen(tas) >= 3) && symbolp(nth(0, tas))) {
+			cn := alStr(nth(0, tas))
+			tArm := nth(1, tas)
+			fArm := nth(2, tas)
+			tNm := xctGuardArmName(tArm)
+			fNm := xctGuardArmName(fArm)
+			tTr := xctGuardTrapBlkP(bmap, tNm)
+			fTr := xctGuardTrapBlkP(bmap, fNm)
+			if (alTruthy(fTr) && (!alTruthy(tTr))) {
+				g := xctMatchGuardCond(cn, "l.eq", d1, p1)
+				return xctEntryGuardsWalk(
+					bmap,
+					tNm,
+					d1,
+					xctGuardEdgePals(bmap, tNm, xctGuardArmArgs(tArm), p1),
+					vis1,
+					xctGuardRec(eg, g),
+				)
+			} else if (alTruthy(tTr) && (!alTruthy(fTr))) {
+				g := xctMatchGuardCond(cn, "l.ne", d1, p1)
+				return xctEntryGuardsWalk(
+					bmap,
+					fNm,
+					d1,
+					xctGuardEdgePals(bmap, fNm, xctGuardArmArgs(fArm), p1),
+					vis1,
+					xctGuardRec(eg, g),
+				)
+			} else {
+				return eg
+			}
+		} else {
+			return eg
+		}
+	}
+}
+
+// Parallel bind of edge arguments `jargs` onto target block parameter aliases in `acc`, reading original aliases from `p0`.
+func xctGuardBindJargs(bps []any, jargs []any, p0 XctAmap, acc XctAmap) XctAmap {
+	if ((bps == nil) || (jargs == nil)) {
+		return acc
+	} else {
+		bp := alHead(bps)
+		a := alHead(jargs)
+		anm := func() any { if symbolp(a) { return alStr(a) }; return nil }()
+		return xctGuardBindJargs(
+			alTail(bps),
+			alTail(jargs),
+			p0,
+			func() any { if (stringp(anm) && alHas(p0, anm)) { return alPut(acc, bp, alGet(p0, anm)) }; return alDel(acc, bp) }(),
+		)
+	}
+}
+
+// Record matched guard `(param-name tag hdr)` into `eg` map `param-name -> (tag . hdr)`.
+// local
+func xctGuardRec(eg XctAmap, g any) XctAmap {
+	if (g == nil) {
+		return eg
+	} else {
+		pn := nth(0, g)
+		tg := nth(1, g)
+		hd := nth(2, g)
+		old := alMapGetOr(eg, pn, alCons(-1, -1))
+		return alNarrow[XctAmap](alPut(eg, pn, alCons(func() any { if (tg >= 0) { return tg }; return alHead(old) }(), func() any { if (hd >= 0) { return hd }; return alTail(old) }())))
+	}
+}
+
+// Extract parameter identifier from either a typed formal `(name ty ...)` or bare symbol `name`.
+// local
+func xctFormalName(fp any) *string {
+	nm := func() any { if pairp(fp) { return xavAirId(alHead(fp)) }; return xavAirId(fp) }()
+	if stringp(nm) {
+		return nm
+	} else {
+		panic("non-exhaustive")
+	}
+}
+
+// Pass 1 of entry parameter seeding: map every function formal `fn-p[i] -> fn-p[i]` (handling bare-symbol formals).
+// local
+func xctGuardSeedFps(fps []any, acc XctAmap) XctAmap {
+	if (fps == nil) {
+		return acc
+	} else {
+		fnm := xctFormalName(alHead(fps))
+		return xctGuardSeedFps(
+			alTail(fps),
+			func() any { if stringp(fnm) { return alPut(acc, fnm, fnm) }; return acc }(),
+		)
+	}
+}
+
+// Pass 2 of entry parameter seeding: overlay positional entry-block aliases `blk-p[i] -> fn-p[i]` without swapped-name clobber.
+// local
+func xctGuardSeedEps(fps []any, eps []any, acc XctAmap) XctAmap {
+	if ((fps == nil) || (eps == nil)) {
+		return acc
+	} else {
+		fnm := xctFormalName(alHead(fps))
+		ep := alHead(eps)
+		enm := func() any { if stringp(ep) { return ep }; return xctFormalName(ep) }()
+		return xctGuardSeedEps(
+			alTail(fps),
+			alTail(eps),
+			func() any { if (stringp(fnm) && stringp(enm)) { return alPut(acc, enm, fnm) }; return acc }(),
+		)
+	}
+}
+
+// Collect straight-line entry-dominator type guards (`param-name -> (tag . hdr)`) of AIR-L function form `f`.
+func xctEntryGuards(f any) XctAmap {
+	pf := xctParseFunc(f)
+	if (stringp(pf) || (alAt(pf, 2) == nil)) {
+		return map[any]any{}
+	} else {
+		eb := alHead(alAt(pf, 2))
+		fps := nth(2, f)
+		pals := xctGuardSeedEps(fps, alAt(eb, 1), xctGuardSeedFps(fps, map[any]any{}))
+		return xctEntryGuardsWalk(alAt(pf, 3), alAt(eb, 0), map[any]any{}, pals, map[any]any{}, map[any]any{})
+	}
+}
+
+// Human-readable label of an override spec entry `oi`.
+// local
+func xctSpecLabel(oi any) string {
+	if alEqual(oi, "str") {
+		return "s (str)"
+	} else if alEqual(oi, "i64vec") {
+		return "v (i64-vec)"
+	} else if alEqual(oi, "i64fix") {
+		return "n (i64-vec fixnum)"
+	} else if alEqual(oi, "fix") {
+		return "x (fixnum)"
+	} else if alEqual(oi, "rawbuf-s") {
+		return "p (rawbuf)"
+	} else if alEqual(oi, "rawbuf-p") {
+		return "P (rawbuf)"
+	} else if (pairp(oi) && alEq(alHead(oi), alSym("span"))) {
+		return alCat(func() any { if alEqual(nth(1, oi), "rawbuf-s") { return "p=" }; return "P=" }(), alStr(nth(2, oi)))
+	} else if (pairp(oi) && alEq(alHead(oi), alSym("fspan"))) {
+		return alCat(func() any { if alEqual(nth(1, oi), "rawbuf-s") { return "p@" }; return "P@" }(), alStr(nth(2, oi)))
+	} else if (pairp(oi) && alEq(alHead(oi), alSym("c"))) {
+		return "c[...] (C struct)"
+	} else if (pairp(oi) && alEq(alHead(oi), true)) {
+		return "r[...] (raw struct)"
+	} else if pairp(oi) {
+		return "[...] (boxed struct)"
+	} else {
+		return alStr(oi)
+	}
+}
+
+// Validate one override entry `oi` on parameter `#i` (`pnm`, AIR type `pty`, fact `fkind`, entry guard `(gtag . ghdr)`).
+// local
+func xctSpecOneErr(name string, i int64, pnm string, pty string, fkind string, gtag int64, ghdr int64, oi any) *string {
+	pfx := alCat(name, ": incompatible --ct-check spec '", xctSpecLabel(oi), "' on parameter #", alStr(i), " (", pnm, "): ")
+	rawPtrP := (alEqual(pty, "ptr") || alEqual(pty, "i64"))
+	valP := alEqual(pty, "val")
+	tvecFactP := (alEqual(fkind, "i64-vec") || alEqual(fkind, "i32-vec") || alEqual(fkind, "u8-vec"))
+	tvecHdrP := ((ghdr == 136) || (ghdr == 184) || (ghdr == 248))
+	if alEqual(oi, "str") {
+		if (!alTruthy(valP)) {
+			return alCat(pfx, "unboxed ", pty, " parameter cannot hold a tagged string")
+		} else if ((alLen(fkind) > 0) && (!(alEqual(fkind, "string")))) {
+			return alCat(pfx, "AIR parameter fact is ", fkind, ", not string")
+		} else if ((gtag >= 0) && (!(gtag == 2))) {
+			return alCat(pfx, "entry guard requires tag ", alStr(gtag), ", not string (tag 2)")
+		} else {
+			return nil
+		}
+	} else if (alEqual(oi, "i64vec") || alEqual(oi, "i64fix")) {
+		if (!alTruthy(valP)) {
+			return alCat(pfx, "unboxed ", pty, " parameter cannot hold a tagged typed vector")
+		} else if ((alLen(fkind) > 0) && (!alTruthy(tvecFactP))) {
+			return alCat(pfx, "AIR parameter fact is ", fkind, ", not i64-vec/i32-vec/u8-vec")
+		} else if ((gtag >= 0) && (!(gtag == 5))) {
+			return alCat(pfx, "entry guard requires tag ", alStr(gtag), ", not typed vector (tag 5)")
+		} else if ((ghdr >= 0) && (!alTruthy(tvecHdrP))) {
+			return alCat(pfx, "entry guard requires header ", alStr(ghdr), ", not i64-vec/i32-vec/u8-vec")
+		} else {
+			return nil
+		}
+	} else if alEqual(oi, "fix") {
+		if (!alTruthy(valP)) {
+			return alCat(pfx, "unboxed ", pty, " parameter cannot use tagged fixnum suffix x (omit suffix for raw scalar)")
+		} else if ((alLen(fkind) > 0) && (!(alEqual(fkind, "fix")))) {
+			return alCat(pfx, "AIR parameter fact is ", fkind, ", not fix")
+		} else if ((gtag >= 0) && (!(gtag == 0))) {
+			return alCat(pfx, "entry guard requires tag ", alStr(gtag), ", not fixnum (tag 0)")
+		} else {
+			return nil
+		}
+	} else if (alEqual(oi, "rawbuf-s") ||
+		alEqual(oi, "rawbuf-p") ||
+		(pairp(oi) &&
+			(alEq(alHead(oi), alSym("c")) ||
+				alEq(alHead(oi), alSym("span")) ||
+				alEq(alHead(oi), alSym("fspan"))))) {
+		if ((!alTruthy(valP)) && (!alTruthy(rawPtrP))) {
+			return alCat(pfx, "unboxed ", pty, " parameter cannot hold a raw buffer/C-struct pointer")
+		} else if (alTruthy(valP) && (alLen(fkind) > 0) && (!(alEqual(fkind, "fix")))) {
+			return alCat(pfx, "AIR parameter fact is ", fkind, ", not fix")
+		} else if (alTruthy(valP) && (gtag >= 0) && (!(gtag == 0))) {
+			return alCat(pfx, "entry guard requires tag ", alStr(gtag), ", not fixnum (tag 0)")
+		} else {
+			return nil
+		}
+	} else if (pairp(oi) && alEq(alHead(oi), true)) {
+		if (!alTruthy(valP)) {
+			return alCat(pfx, "unboxed ", pty, " parameter cannot hold a raw Alien struct")
+		} else if ((alLen(fkind) > 0) && (!(alEqual(fkind, "raw-i64-struct") || alEqual(fkind, "vec")))) {
+			return alCat(pfx, "AIR parameter fact is ", fkind, ", not raw-i64-struct/vec")
+		} else if ((gtag >= 0) && (!(gtag == 5))) {
+			return alCat(pfx, "entry guard requires tag ", alStr(gtag), ", not raw struct (tag 5)")
+		} else if ((ghdr >= 0) && (!(ghdr == 152))) {
+			return alCat(pfx, "entry guard requires header ", alStr(ghdr), ", not raw-i64-struct (152)")
+		} else {
+			return nil
+		}
+	} else if pairp(oi) {
+		if (!alTruthy(valP)) {
+			return alCat(pfx, "unboxed ", pty, " parameter cannot hold a boxed Alien struct")
+		} else if ((alLen(fkind) > 0) && (!(alEqual(fkind, "vec")))) {
+			return alCat(pfx, "AIR parameter fact is ", fkind, ", not vec (boxed struct)")
+		} else if ((gtag >= 0) && (!(gtag == 5))) {
+			return alCat(pfx, "entry guard requires tag ", alStr(gtag), ", not boxed struct (tag 5)")
+		} else if ((ghdr >= 0) && (!(ghdr == 104))) {
+			return alCat(pfx, "entry guard requires header ", alStr(ghdr), ", not boxed struct (104)")
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Fail-closed validation of all explicit parameter kind overrides `ovr` against AIR-L function form `f`
+// (checking unboxed AIR parameter types, AIR `(fix)`/`(kind K)` facts, and straight-line entry-dominator trap guards).
+// Iterates `ovr` in sorted parameter-index order so diagnostics are independent of HAMT hash layout.
+func xctSpecCompatErr(name string, f any, ovr XctAmap) *string {
+	if ((f == nil) || (alLen(ovr) == 0)) {
+		return nil
+	} else {
+		ps := nth(2, f)
+		pv := func() any { if pairp(ps) { return alApply(vec, ps) }; return []any{} }()
+		n := alLen(pv)
+		eg := xctEntryGuards(f)
+		return xavListFold(
+			func(err *string, i int64) *string {
+				if (!(err == nil)) {
+					return err
+				} else if ((i < 0) || (i >= n)) {
+					return alCat(name, ": secret parameter index ", alStr(i), " out of range (arity ", alStr(n), ")")
+				} else {
+					p := alAt(pv, i)
+					pnm0 := xctFormalName(p)
+					pnm := func() any { if stringp(pnm0) { return pnm0 }; return alCat("#", alStr(i)) }()
+					pty := func() any { if (pairp(p) && pairp(alTail(p))) { return xavAirTypeStr(nth(1, p)) }; return "val" }()
+					fs := func() any { if (pairp(p) && pairp(alTail(p)) && pairp(alTail(alTail(p)))) { return nth(2, p) }; return nil }()
+					fkind := xctParamFactKind(fs)
+					g := alMapGetOr(eg, pnm, alCons(-1, -1))
+					return xctSpecOneErr(name, i, pnm, pty, fkind, alHead(g), alTail(g), alGet(ovr, i))
+				}
+			},
+			nil,
+			mapKeys(ovr),
+		)
+	}
 }
 
 // Build entry argument values, stamping `"p:arg<i>"`/`"c:arg<i>"` ONLY for explicit `p=<cap>`/`P=<cap>` preconditions
 // and `"ctx:arg<i>:<sz>"` ONLY for validated boxed `p@<sz>`/`P@<sz>` fixed-capacity context preconditions.
+// Records `"kspec" t` whenever any explicit kind override is active so trap-only non-returning runs fail closed.
 func xctEntryArgsZc(c XaiCfgMap, kinds XaiStrList, i int64, idxs []any, ovr XctAmap, prevId any, acc []any) any {
-	bm := func() any { if (prevId == nil) { return xctSpanBindMaps(kinds, idxs, ovr) }; return prevId }()
-	return xctEntryArgsZcLoop(c, kinds, i, idxs, ovr, alAt(bm, 0), alAt(bm, 1), alAt(bm, 2), acc)
+	iset := xctIdxSet(idxs)
+	bm := func() any { if (prevId == nil) { return xctSpanBindMaps(kinds, iset, ovr) }; return prevId }()
+	c0 := func() any { if (alLen(ovr) > 0) { return alPut(c, "kspec", true) }; return c }()
+	return xctEntryArgsZcLoop(c0, kinds, i, iset, ovr, alAt(bm, 0), alAt(bm, 1), alAt(bm, 2), acc)
 }
 
-// Tail loop of `xct-entry-args-zc` applying validated explicit `(pok, c2p, fpok)` borrowed-span bindings.
+// Tail loop of `xct-entry-args-zc` applying validated explicit `(pok, c2p, fpok)` borrowed-span bindings in O(P).
+// Guards tagged `"fix"` override against unboxed `"raw"` parameters (defense in depth: never stamp `kz=7` on raw scalars).
 // local
-func xctEntryArgsZcLoop(c XaiCfgMap, kinds XaiStrList, i int64, idxs []any, ovr XctAmap, pok XctAmap, c2p XctAmap, fpok XctAmap, acc []any) (any, any) {
+func xctEntryArgsZcLoop(c XaiCfgMap, kinds XaiStrList, i int64, iset XctAmap, ovr XctAmap, pok XctAmap, c2p XctAmap, fpok XctAmap, acc []any) (any, any) {
 	if (kinds == nil) {
 		return c, reverse(acc)
 	} else {
@@ -562,16 +1049,13 @@ func xctEntryArgsZcLoop(c XaiCfgMap, kinds XaiStrList, i int64, idxs []any, ovr 
 				return nth(1, oi)
 			} else if (oi == nil) {
 				return ki
+			} else if (alEqual(oi, "fix") && alEqual(ki, "raw")) {
+				return "raw"
 			} else {
 				return oi
 			}
 		}()
-		sec := xavListAnyP(
-			func(j any) bool {
-				return (j == i)
-			},
-			idxs,
-		)
+		sec := alHas(iset, i)
 		c2, av0 := xctEntryArg(c, k, i, sec)
 		av := func() any {
 			if (alTruthy(spanP) && alHas(pok, i)) {
@@ -588,7 +1072,7 @@ func xctEntryArgsZcLoop(c XaiCfgMap, kinds XaiStrList, i int64, idxs []any, ovr 
 			c2,
 			alTail(kinds),
 			alWrap((i + 1)),
-			idxs,
+			iset,
 			ovr,
 			pok,
 			c2p,
@@ -598,55 +1082,190 @@ func xctEntryArgsZcLoop(c XaiCfgMap, kinds XaiStrList, i int64, idxs []any, ovr 
 	}
 }
 
-// Return the set of functions in call graph `adj` (`fn -> (list callee)`) lying on any directed cycle (`u ->+ u`).
+// Pop one SCC rooted at `u` from Tarjan stack `tstk`, clearing `onstk` (`arr[2*n + x]`) in place, then tail-resuming `xct-tarjan-run`.
 // local
-func xctCgRecFns(adj XctAmap) XctAmap {
-	return xavListFold(
-		func(acc XctAmap, u string) XctAmap {
-			if alTruthy(xctCgReachesP(adj, u, alGet(adj, u), map[any]any{})) {
-				return alNarrow[XctAmap](alPut(acc, u, true))
+// !unique: arr: !i64-vec
+func xctTarjanPop(u int64, i int64, n int64, nbrs []any, nmv []any, self []int64, rest []any, arr []int64, tmr int64, tstk []any, rec XctAmap, comp []any, cnt int64) XctAmap {
+	x := alHead(tstk)
+	ts1 := alTail(tstk)
+	var a1 []int64 = i64VecSet(arr, alWrap((alWrap((2 * n)) + x)), 0) // !unique
+	c1 := alCons(x, comp)
+	n1 := alWrap((cnt + 1))
+	if (x == u) {
+		rec1 := func() any {
+			if ((n1 > 1) || (alAt(self, u) == 1)) {
+				return xavListFold(
+					func(m XctAmap, id int64) XctAmap {
+						return alNarrow[XctAmap](alPut(m, alAt(nmv, id), true))
+					},
+					rec,
+					c1,
+				)
 			} else {
-				return acc
+				return rec
 			}
-		},
-		map[any]any{},
-		mapKeys(adj),
-	)
+		}()
+		return xctTarjanRun(i, n, nbrs, nmv, self, rest, a1, tmr, ts1, rec1)
+	} else {
+		return xctTarjanPop(u, i, n, nbrs, nmv, self, rest, a1, tmr, ts1, rec, c1, n1)
+	}
 }
 
-// True when `want` is reachable from worklist `wl` in call graph `adj` (BFS/DFS with visited map `vis`).
+// Iterative Tarjan SCC over explicit DFS stack `cstk` using one affine `!i64-vec` (`[0..n)=disc`, `[n..2n)=low`, `[2n..3n)=onstk`), strict O(F + E).
 // local
-func xctCgReachesP(adj XctAmap, want string, wl []any, vis XctAmap) bool {
-	if (wl == nil) {
-		return nil
-	} else {
-		v := alHead(wl)
-		if alEqual(v, want) {
-			return true
-		} else if alHas(vis, v) {
-			return xctCgReachesP(adj, want, alTail(wl), vis)
+// !unique: arr: !i64-vec
+func xctTarjanRun(i int64, n int64, nbrs []any, nmv []any, self []int64, cstk []any, arr []int64, tmr int64, tstk []any, rec XctAmap) XctAmap {
+	if (cstk == nil) {
+		if (i >= n) {
+			return rec
+		} else if (alAt(arr, i) >= 0) {
+			return xctTarjanRun(alWrap((i + 1)), n, nbrs, nmv, self, nil, arr, tmr, tstk, rec)
 		} else {
-			return xctCgReachesP(
-				adj,
-				want,
-				xavAppendFast(alMapGetOr(adj, v, nil), alTail(wl)),
-				alPut(vis, v, true),
+			var a1 []int64 = i64VecSet(arr, i, tmr) // !unique
+			var a2 []int64 = i64VecSet(a1, alWrap((n + i)), tmr) // !unique
+			var a3 []int64 = i64VecSet(a2, alWrap((alWrap((2 * n)) + i)), 1) // !unique
+			return xctTarjanRun(
+				alWrap((i + 1)),
+				n,
+				nbrs,
+				nmv,
+				self,
+				[]any{alCons(i, alAt(nbrs, i))},
+				a3,
+				alWrap((tmr + 1)),
+				alCons(i, tstk),
+				rec,
 			)
+		}
+	} else {
+		top := alHead(cstk)
+		u := alHead(top)
+		rem := alTail(top)
+		rest := alTail(cstk)
+		if pairp(rem) {
+			w := alHead(rem)
+			cstk1 := alCons(alCons(u, alTail(rem)), rest)
+			dw := alAt(arr, w)
+			if (dw < 0) {
+				var a1 []int64 = i64VecSet(arr, w, tmr) // !unique
+				var a2 []int64 = i64VecSet(a1, alWrap((n + w)), tmr) // !unique
+				var a3 []int64 = i64VecSet(a2, alWrap((alWrap((2 * n)) + w)), 1) // !unique
+				return xctTarjanRun(
+					i,
+					n,
+					nbrs,
+					nmv,
+					self,
+					alCons(alCons(w, alAt(nbrs, w)), cstk1),
+					a3,
+					alWrap((tmr + 1)),
+					alCons(w, tstk),
+					rec,
+				)
+			} else if (alAt(arr, alWrap((alWrap((2 * n)) + w))) == 1) {
+				lu := alAt(arr, alWrap((n + u)))
+				return xctTarjanRun(
+					i,
+					n,
+					nbrs,
+					nmv,
+					self,
+					cstk1,
+					func() any { if (dw < lu) { return i64VecSet(arr, alWrap((n + u)), dw) }; return arr }(),
+					tmr,
+					tstk,
+					rec,
+				)
+			} else {
+				return xctTarjanRun(i, n, nbrs, nmv, self, cstk1, arr, tmr, tstk, rec)
+			}
+		} else {
+			lu := alAt(arr, alWrap((n + u)))
+			du := alAt(arr, u)
+			var a1 []int64 = func() any {
+				if pairp(rest) {
+					p := alHead(alHead(rest))
+					lp := alAt(arr, alWrap((n + p)))
+					if (lu < lp) {
+						return i64VecSet(arr, alWrap((n + p)), lu)
+					} else {
+						return arr
+					}
+				} else {
+					return arr
+				}
+			}() // !unique
+			if (lu == du) {
+				return xctTarjanPop(u, i, n, nbrs, nmv, self, rest, a1, tmr, tstk, rec, nil, 0)
+			} else {
+				return xctTarjanRun(i, n, nbrs, nmv, self, rest, a1, tmr, tstk, rec)
+			}
 		}
 	}
 }
 
-// Precompute all statically recursive AIR-L functions (direct or mutual cycles) in `fns` before memoized rounds.
+// Build dense integer adjacency vector and self-loop flags from call graph `adj` (`fn -> callee-set-map`) in O(F + E).
+// local
+// !unique: nbrs: (!vec any), self: !i64-vec
+func xctCgBuildDense(i int64, n int64, nmv []any, idM XctAmap, adj XctAmap, nbrs []any, self []int64) ([]any, []int64) {
+	if (i >= n) {
+		return nbrs, self
+	} else {
+		cs := alGet(adj, alAt(nmv, i))
+		st := func() any {
+			if mapp(cs) {
+				return alMapFold(func(acc any, c string, _v any) any {
+					if alHas(idM, c) {
+						ci := alGet(idM, c)
+						if (ci == i) {
+							return alCons(alHead(acc), true)
+						} else {
+							return alCons(alCons(ci, alHead(acc)), alTail(acc))
+						}
+					} else {
+						return acc
+					}
+				}, alCons(nil, nil), cs)
+			} else {
+				return alCons(nil, nil)
+			}
+		}()
+		return xctCgBuildDense(
+			alWrap((i + 1)),
+			n,
+			nmv,
+			idM,
+			adj,
+			vecSet(nbrs, i, alHead(st)),
+			func() any { if alTruthy(alTail(st)) { return i64VecSet(self, i, 1) }; return self }(),
+		)
+	}
+}
+
+// Return the set of functions in call graph `adj` (`fn -> callee-set-map`) lying on any directed cycle (`u ->+ u`) in O(F + E).
+// local
+func xctCgRecFns(adj XctAmap) XctAmap {
+	n := alLen(adj)
+	if (n == 0) {
+		return map[any]any{}
+	} else {
+		st := alMapFold(func(acc any, u string, _cs any) any {
+			k := alAt(acc, 0)
+			return []any{alWrap((k + 1)), alPut(alAt(acc, 1), u, k), alCons(u, alAt(acc, 2))}
+		}, []any{0, map[any]any{}, nil}, adj)
+		idM := alAt(st, 1)
+		nmv := alApply(vec, reverse(alAt(st, 2)))
+		nbrs, self := xctCgBuildDense(0, n, nmv, idM, adj, vecMake(n, nil), i64VecMake(n, 0))
+		return xctTarjanRun(0, n, nbrs, nmv, self, nil, i64VecMake(alWrap((3 * n)), -1), 0, nil, map[any]any{})
+	}
+}
+
+// Precompute all statically recursive AIR-L functions (direct or mutual cycles) in `fns` in O(F + E).
 func xctPrecomputeRecFns(fns XaiCfgMap, rtMode bool) XctAmap {
-	adj := xavListFold(
-		func(acc XctAmap, fn string) XctAmap {
-			f := alGet(fns, fn)
-			bs := func() any { if (pairp(f) && (xavListLen(f) >= 4)) { return alTail(alTail(alTail(f))) }; return nil }()
-			return alNarrow[XctAmap](alPut(acc, fn, mapKeys(xctAirCgBlks(bs, fns, rtMode, map[any]any{}))))
-		},
-		map[any]any{},
-		mapKeys(fns),
-	)
+	adj := alMapFold(func(acc XctAmap, fn string, f any) XctAmap {
+		bs := func() any { if (pairp(f) && (xavListLen(f) >= 4)) { return alTail(alTail(alTail(f))) }; return nil }()
+		return alNarrow[XctAmap](alPut(acc, fn, xctAirCgBlks(bs, fns, rtMode, map[any]any{})))
+	}, map[any]any{}, fns)
 	return xctCgRecFns(adj)
 }
 
@@ -716,17 +1335,12 @@ func xctAirCgForms(forms any, fns XaiCfgMap, rtMode bool, seen XctAmap) XctAmap 
 	}
 }
 
-// Precompute all statically recursive MIR functions (direct or mutual call/tail-branch cycles) in `mfns`.
+// Precompute all statically recursive MIR functions (direct or mutual call/tail-branch cycles) in `mfns` in O(F + E).
 func xcbPrecomputeRecFns(mfns XaiCfgMap, a64P bool) XctAmap {
-	adj := xavListFold(
-		func(acc XctAmap, lbl string) XctAmap {
-			ent := alGet(mfns, lbl)
-			insts := func() any { if (pairp(ent) && (xavListLen(ent) >= 5)) { return nth(4, ent) }; return nil }()
-			return alNarrow[XctAmap](alPut(acc, lbl, mapKeys(xcbMirCgInsts(insts, mfns, a64P, map[any]any{}))))
-		},
-		map[any]any{},
-		mapKeys(mfns),
-	)
+	adj := alMapFold(func(acc XctAmap, lbl string, ent any) XctAmap {
+		insts := func() any { if (pairp(ent) && (xavListLen(ent) >= 5)) { return nth(4, ent) }; return nil }()
+		return alNarrow[XctAmap](alPut(acc, lbl, xcbMirCgInsts(insts, mfns, a64P, map[any]any{})))
+	}, map[any]any{}, mfns)
 	return xctCgRecFns(adj)
 }
 
@@ -844,17 +1458,116 @@ func xcbMirBindPrio(mfns XaiCfgMap, mnames XaiCfgMap, l string, byAir string, al
 	}
 }
 
-// Resolve the unique highest-priority MIR label matching AIR name `by-air`: `(values lbl err)`, rejecting ties.
-func xcbResolveMirLbl(mfns XaiCfgMap, mnames XaiCfgMap, labels []any, byAir string, allInFns bool) any {
-	return xcbResolveMirLblLoop(mfns, mnames, labels, byAir, allInFns, 0, nil, nil)
+// Return the byte index of the last `/` in `fn` in `O(L)` time, or `-1` when `fn` contains no `/`.
+// local
+func xctAirLastSlash(fn string, pos int64, last int64) int64 {
+	k := stringFind(fn, "/", pos)
+	if (k < 0) {
+		return last
+	} else {
+		return xctAirLastSlash(fn, alWrap((k + 1)), k)
+	}
 }
 
-// Pick the unique MIR label for `want`/`by-air`: an AIR request (`by-air` non-nil) requires a priority >= 1 match
-// from `xcb-resolve-mir-lbl` (never falling back to a priority-0 raw MIR label under an AIR signature; if `want`
-// carries an explicit conflicting/unresolved `(air-fn ...)` tag, surface its exact tag error with `lbl = nil`).
-func xcbPickMirLbl(fns XaiCfgMap, mfns XaiCfgMap, mnames XaiCfgMap, labels []any, byAir any, want string, exactP bool, allInFns bool) any {
+// Index the bare leaf name after the last `/` of `fn` into `smap` (`leaf -> list of matching full names`) in `O(L)`.
+// local
+func xctAirIdxOne(fn string, smap XctAmap) XctAmap {
+	k := xctAirLastSlash(fn, 0, -1)
+	if (k < 0) {
+		return smap
+	} else {
+		leaf := alSub(fn, alWrap((k + 1)), alLen(fn))
+		return alNarrow[XctAmap](alPut(smap, leaf, alCons(fn, alMapGetOr(smap, leaf, nil))))
+	}
+}
+
+// Build O(1) bare-leaf lookup index `leaf -> list of matching full names` across AIR-L function list `names` in `O(sum L)`.
+func xctBuildAirIdx(names []any) XctAmap {
+	return xavListFold(
+		func(m XctAmap, fn string) XctAmap {
+			return xctAirIdxOne(fn, m)
+		},
+		map[any]any{},
+		names,
+	)
+}
+
+// Resolve requested AIR-L function `want` in O(1) for exact and bare-leaf names via `fns` + `aidx`, falling back to
+// `xct-resolve-name-ex` only when `want` itself contains `/` (or `aidx` is nil).
+func xctResolveNameIdx(fns XaiCfgMap, names []any, aidx any, want string, exactP bool) any {
+	if alHas(fns, want) {
+		return alValues(want, nil)
+	} else if alTruthy(exactP) {
+		return alValues(nil, alCat("function not found: ", want))
+	} else if (mapp(aidx) && (stringFind(want, "/", 0) < 0)) {
+		hits := alMapGetOr(aidx, want, nil)
+		if (hits == nil) {
+			return alValues(nil, alCat("function not found: ", want))
+		} else if (alTail(hits) == nil) {
+			return alValues(alHead(hits), nil)
+		} else {
+			return alValues(nil, alCat("ambiguous function name ", want, ": ", alStr(hits)))
+		}
+	} else {
+		return xctResolveNameEx(names, want, nil)
+	}
+}
+
+// Build O(1) MIR label resolution index `by-air -> (vec prio lbl tied)` once per dump in O(F).
+func xcbBuildMirIdx(mfns XaiCfgMap, mnames XaiCfgMap, labels []any, allInFns bool) XctAmap {
+	return xavListFold(
+		func(acc XctAmap, l string) XctAmap {
+			tag := xcbMirAirTag(alGet(mfns, l))
+			mn := func() any { if stringp(tag) { return tag }; return alGet(mnames, l) }()
+			p := func() any {
+				if stringp(tag) {
+					return 3
+				} else if (stringp(mn) && alTruthy(xcbExactLblOkP(l, allInFns)) && alEqual(l, mn)) {
+					return 2
+				} else if stringp(mn) {
+					return 1
+				} else {
+					return 0
+				}
+			}()
+			if ((p == 0) || (!stringp(mn))) {
+				return acc
+			} else {
+				old := alGet(acc, mn)
+				if ((old == nil) || (p > alAt(old, 0))) {
+					return alNarrow[XctAmap](alPut(acc, mn, []any{p, l, nil}))
+				} else if (p == alAt(old, 0)) {
+					return alNarrow[XctAmap](alPut(acc, mn, []any{p, alAt(old, 1), true}))
+				} else {
+					return acc
+				}
+			}
+		},
+		map[any]any{},
+		labels,
+	)
+}
+
+// Resolve the unique highest-priority MIR label matching AIR name `by-air` using precomputed `midx` (O(1)) or fallback scan.
+func xcbResolveMirLbl(mfns XaiCfgMap, mnames XaiCfgMap, labels []any, midx any, byAir string, allInFns bool) any {
+	if mapp(midx) {
+		e := alGet(midx, byAir)
+		if (e == nil) {
+			return alValues(nil, nil)
+		} else if alTruthy(alAt(e, 2)) {
+			return alValues(nil, alCat("ambiguous MIR binding for AIR function ", byAir))
+		} else {
+			return alValues(alAt(e, 1), nil)
+		}
+	} else {
+		return xcbResolveMirLblLoop(mfns, mnames, labels, byAir, allInFns, 0, nil, nil)
+	}
+}
+
+// Pick the unique MIR label for `want`/`by-air` in O(1) via precomputed `midx` (`nil` falls back to scan).
+func xcbPickMirLbl(fns XaiCfgMap, mfns XaiCfgMap, mnames XaiCfgMap, labels []any, midx any, byAir any, want string, exactP bool, allInFns bool) any {
 	if (!(byAir == nil)) {
-		rl, re := xcbResolveMirLbl(mfns, mnames, labels, byAir, allInFns)
+		rl, re := xcbResolveMirLbl(mfns, mnames, labels, midx, byAir, allInFns)
 		if (!(re == nil)) {
 			return alValues(nil, re)
 		} else if (!(rl == nil)) {
@@ -1140,24 +1853,285 @@ func xctAllocaAccessCheck(c XaiCfgMap, ids XaiStrList, base any, indexed bool, i
 	}
 }
 
+// Exact set equality for `rs`, `ln`, or definite-init maps (`nil`, `'bot`, or `map -> t`) without `map-keys`.
+func xctSetEqP(a any, b any) bool {
+	if alEq(a, b) {
+		return true
+	} else if ((a == nil) || (b == nil) || alEq(a, alSym("bot")) || alEq(b, alSym("bot"))) {
+		return nil
+	} else if (!(alLen(a) == alLen(b))) {
+		return nil
+	} else {
+		return alMapFold(func(ok bool, k any, _v any) bool {
+			return (alTruthy(ok) && alHas(b, k))
+		}, true, a)
+	}
+}
+
+// Exact structural equality of two abstract values (direct O(1)/O(|rs|+|ln|) zero-alloc check).
+func xctSameP(a any, b any) bool {
+	if alEq(a, b) {
+		return true
+	} else if ((a == nil) || (b == nil)) {
+		return nil
+	} else {
+		return (alEq((!(xctS(a) == nil)), (!(xctS(b) == nil))) &&
+			(xctKz(a) == xctKz(b)) &&
+			(xctKo(a) == xctKo(b)) &&
+			alEq((!(xctHz(a) == nil)), (!(xctHz(b) == nil))) &&
+			alEq((!(xctFx(a) == nil)), (!(xctFx(b) == nil))) &&
+			alEq((!(xctNn(a) == nil)), (!(xctNn(b) == nil))) &&
+			alEq((!(xctSm(a) == nil)), (!(xctSm(b) == nil))) &&
+			alEqual(xctSo(a), xctSo(b)) &&
+			alEqual(xctPo(a), xctPo(b)) &&
+			alEqual(xctLb(a), xctLb(b)) &&
+			alEqual(xctUub(a), xctUub(b)) &&
+			alEqual(xctZct(a), xctZct(b)) &&
+			alTruthy(xctSetEqP(xctRs(a), xctRs(b))) &&
+			alTruthy(xctSetEqP(xctLn(a), xctLn(b))))
+	}
+}
+
+// Push `,xct-ser(v)` for each abstract argument `v` in `avs` into `!strbuf` `sb` in O(N).
+// local
+// !unique: sb: !strbuf
+func xctSerListPush(avs []any, sb Strbuf) string {
+	if (avs == nil) {
+		return strbufToStr(sb)
+	} else {
+		return xctSerListPush(alTail(avs), strbufPushStrBang(strbufPushByteBang(sb, 44), xctSer(alHead(avs))))
+	}
+}
+
+// Serialize an argument list into a context key suffix in O(N) via affine `!strbuf`.
+func xctSerList(avs []any) string {
+	if (avs == nil) {
+		return ""
+	} else {
+		return xctSerListPush(avs, strbufNew(128))
+	}
+}
+
+// Exact structural equality of two Level B register/slot maps (zero serialization, zero `map-keys` sort).
+func xcbMapEqP(a XctAmap, b XctAmap) bool {
+	if alEq(a, b) {
+		return true
+	} else if (!(alLen(a) == alLen(b))) {
+		return nil
+	} else {
+		return alMapFold(func(ok bool, k any, va any) bool {
+			return (alTruthy(ok) &&
+				alHas(b, k) &&
+				alTruthy(func() any { if (alEqual(k, "di") || alEqual(k, "diz")) { return xctSetEqP(va, alGet(b, k)) }; return xctSameP(va, alGet(b, k)) }()))
+		}, true, a)
+	}
+}
+
+// Exact structural equality of two Level B machine states (matching `xcb-ser` semantics with zero allocation).
+func xcbStEqP(a any, b any) bool {
+	if alEq(a, b) {
+		return true
+	} else if ((a == nil) || (b == nil)) {
+		return nil
+	} else {
+		fa := alAt(a, 1)
+		fb := alAt(b, 1)
+		return (alEqual(alAt(fa, 0), alAt(fb, 0)) &&
+			alEqual(alAt(fa, 1), alAt(fb, 1)) &&
+			alTruthy(xcbMapEqP(alAt(a, 0), alAt(b, 0))) &&
+			alTruthy(xcbMapEqP(alAt(a, 2), alAt(b, 2))))
+	}
+}
+
+// Exact structural equality of two GPR equality maps (zero serialization, zero `map-keys` sort).
+func xcbEqMapEqP(a XctAmap, b XctAmap) bool {
+	if alEq(a, b) {
+		return true
+	} else if (!(alLen(a) == alLen(b))) {
+		return nil
+	} else {
+		return alMapFold(func(ok bool, k any, va any) bool {
+			return (alTruthy(ok) && alHas(b, k) && alEqual(va, alGet(b, k)))
+		}, true, a)
+	}
+}
+
+// Prepend region IDs of `v` onto `acc` via `map-fold` (no `map-keys` sort, no `append`).
+func xctAddBaseIds(v any, acc []any) []any {
+	rs := xctRs(v)
+	if (rs == nil) {
+		return alCons("unk", acc)
+	} else {
+		return alMapFold(func(a []any, id string, _v any) []any {
+			return alCons(id, a)
+		}, acc, rs)
+	}
+}
+
+// Pre-index one parsed dump once across all specs in `xcb-run-dump-opts` (O(M + S) instead of O(S * M)).
+// Returns `#(okd lmod mir derr arch okv verr okf fns lnames errf rec-a okl lerr mlbls mfns mnames labels exact-ok rec-b aidx midx n-lnames n-labels)`.
+func xcbPrepDump(form any, level string, rtMode bool) []any {
+	okd, lmod, mir, derr, arch := xcbSplitDump(form)
+	okv, verr, _ := func() any { if (alTruthy(okd) && (!(lmod == nil))) { return xavAirVerifyModEx(lmod, nil, rtMode) }; return alValues(true, "OK", 0) }()
+	if ((!alTruthy(okd)) || (!alTruthy(okv))) {
+		return []any{
+			okd,
+			lmod,
+			mir,
+			derr,
+			arch,
+			okv,
+			verr,
+			nil,
+			map[any]any{},
+			nil,
+			nil,
+			map[any]any{},
+			nil,
+			nil,
+			map[any]any{},
+			map[any]any{},
+			map[any]any{},
+			nil,
+			nil,
+			map[any]any{},
+			nil,
+			nil,
+			0,
+			0,
+		}
+	} else {
+		okf, fns, lnames, errf := func() any {
+	if (lmod == nil) {
+		return alValues(nil, map[any]any{}, nil, nil)
+	} else {
+		return xctIndexFuncs(
+			func() any { if pairp(lmod) { return alTail(lmod) }; return nil }(),
+			map[any]any{},
+			nil,
+		)
+	}
+}()
+		recA := func() any { if (alTruthy(okf) && (!(alEqual(level, "b")))) { return xctPrecomputeRecFns(fns, rtMode) }; return map[any]any{} }()
+		aidx := func() any { if alTruthy(okf) { return xctBuildAirIdx(lnames) }; return nil }()
+		nLn := func() any { if alTruthy(okf) { return xavListLen(lnames) }; return 0 }()
+		if ((mir == nil) || alEqual(level, "a")) {
+			return []any{
+				okd,
+				lmod,
+				mir,
+				derr,
+				arch,
+				okv,
+				verr,
+				okf,
+				fns,
+				lnames,
+				errf,
+				recA,
+				true,
+				nil,
+				map[any]any{},
+				map[any]any{},
+				map[any]any{},
+				nil,
+				nil,
+				map[any]any{},
+				aidx,
+				nil,
+				nLn,
+				0,
+			}
+		} else {
+			okl, lerr, mlbls := xcbAdmitMirLabelsOpts(mir, arch, rtMode)
+			if (okl == nil) {
+				return []any{
+					okd,
+					lmod,
+					mir,
+					derr,
+					arch,
+					okv,
+					verr,
+					okf,
+					fns,
+					lnames,
+					errf,
+					recA,
+					nil,
+					lerr,
+					mlbls,
+					map[any]any{},
+					map[any]any{},
+					nil,
+					nil,
+					map[any]any{},
+					aidx,
+					nil,
+					nLn,
+					0,
+				}
+			} else {
+				posLn := func() any { if (alTruthy(okf) && alTruthy(xcbMirPosOrderOkP(mir, lnames, fns))) { return lnames }; return nil }()
+				exactOk := func() any { if (!(posLn == nil)) { return xcbMirAllUntaggedInFnsP(mir, fns) }; return (!alTruthy(xcbMirHasUntaggedGenP(mir))) }()
+				mfns, mnames, labels := xcbIndexMir(
+	mir,
+	func() any { if alTruthy(okf) { return fns }; return map[any]any{} }(),
+	posLn,
+	exactOk,
+	map[any]any{},
+	map[any]any{},
+	nil,
+)
+				return []any{
+					okd,
+					lmod,
+					mir,
+					derr,
+					arch,
+					okv,
+					verr,
+					okf,
+					fns,
+					lnames,
+					errf,
+					recA,
+					true,
+					nil,
+					mlbls,
+					mfns,
+					mnames,
+					labels,
+					exactOk,
+					xcbPrecomputeRecFns(mfns, alEqual(arch, "a64")),
+					aidx,
+					xcbBuildMirIdx(mfns, mnames, labels, exactOk),
+					nLn,
+					xavListLen(labels),
+				}
+			}
+		}
+	}
+}
+
 // Intersect two definite-init key maps (nil = unreached bottom; empty map = no definitely initialized slots).
 func xctDiInter(a any, b any) any {
 	if (a == nil) {
 		return b
 	} else if (b == nil) {
 		return a
+	} else if alEq(a, b) {
+		return a
+	} else if ((alLen(a) == 0) || (alLen(b) == 0)) {
+		return map[any]any{}
 	} else {
-		return xavListFold(
-			func(acc XctAmap, k string) XctAmap {
-				if alHas(b, k) {
-					return alNarrow[XctAmap](alPut(acc, k, true))
-				} else {
-					return acc
-				}
-			},
-			map[any]any{},
-			mapKeys(a),
-		)
+		return alMapFold(func(acc XctAmap, k string, _v any) XctAmap {
+			if alHas(b, k) {
+				return alNarrow[XctAmap](alPut(acc, k, true))
+			} else {
+				return acc
+			}
+		}, map[any]any{}, a)
 	}
 }
 
@@ -1167,13 +2141,9 @@ func xctDiUnion(dst any, src any) XctAmap {
 	if (!mapp(src)) {
 		return d
 	} else {
-		return xavListFold(
-			func(acc XctAmap, k string) XctAmap {
-				return alNarrow[XctAmap](alPut(acc, k, true))
-			},
-			d,
-			mapKeys(src),
-		)
+		return alMapFold(func(acc XctAmap, k string, _v any) XctAmap {
+			return alNarrow[XctAmap](alPut(acc, k, true))
+		}, d, src)
 	}
 }
 
@@ -1182,17 +2152,13 @@ func xctDiOnly(fm any) XctAmap {
 	if (!mapp(fm)) {
 		return map[any]any{}
 	} else {
-		return xavListFold(
-			func(acc XctAmap, k string) XctAmap {
-				if alTruthy(xavStrStartsWithP(k, "di:")) {
-					return alNarrow[XctAmap](alPut(acc, k, true))
-				} else {
-					return acc
-				}
-			},
-			map[any]any{},
-			mapKeys(fm),
-		)
+		return alMapFold(func(acc XctAmap, k string, _v any) XctAmap {
+			if alTruthy(xavStrStartsWithP(k, "di:")) {
+				return alNarrow[XctAmap](alPut(acc, k, true))
+			} else {
+				return acc
+			}
+		}, map[any]any{}, fm)
 	}
 }
 
@@ -1410,8 +2376,66 @@ func xctFldLoadDi(c XaiCfgMap, ids XaiStrList, objrel any, w int64, diM any) any
 	}
 }
 
-// Join two object positions: equal values stay unchanged, negative lowers widen to nil, distinct exact integers widen
-// to `(lo)`, and non-negative finite intervals `<= 4096` merge to `(lo . hi)` so streaming loops converge in 1 step.
+// Largest ladder boundary `<= n` from `{0, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096}` for non-negative `n`.
+// local
+func xctPoFloorLad(n int64) int64 {
+	if (n >= 4096) {
+		return 4096
+	} else if (n >= 2048) {
+		return 2048
+	} else if (n >= 1024) {
+		return 1024
+	} else if (n >= 512) {
+		return 512
+	} else if (n >= 256) {
+		return 256
+	} else if (n >= 128) {
+		return 128
+	} else if (n >= 64) {
+		return 64
+	} else if (n >= 32) {
+		return 32
+	} else if (n >= 16) {
+		return 16
+	} else if (n >= 8) {
+		return 8
+	} else {
+		return 0
+	}
+}
+
+// Smallest ladder boundary `>= n` from `{0, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096}`, or `-1` when `n > 4096`.
+// local
+func xctPoCeilLad(n int64) int64 {
+	if (n <= 0) {
+		return 0
+	} else if (n <= 8) {
+		return 8
+	} else if (n <= 16) {
+		return 16
+	} else if (n <= 32) {
+		return 32
+	} else if (n <= 64) {
+		return 64
+	} else if (n <= 128) {
+		return 128
+	} else if (n <= 256) {
+		return 256
+	} else if (n <= 512) {
+		return 512
+	} else if (n <= 1024) {
+		return 1024
+	} else if (n <= 2048) {
+		return 2048
+	} else if (n <= 4096) {
+		return 4096
+	} else {
+		return -1
+	}
+}
+
+// Join two object positions as a commutative, associative, idempotent semilattice over intervals `[lo, hi]`
+// (`lo < 0` widens to `nil`, non-negative finite intervals with `hi <= 4096` merge to `(lo . hi)`, else `(list lo)`).
 func xctPoJoin(a any, b any) any {
 	if ((a == nil) || (b == nil)) {
 		return nil
@@ -1423,8 +2447,6 @@ func xctPoJoin(a any, b any) any {
 		ub := xctPoUb(b)
 		if (lo < 0) {
 			return nil
-		} else if (numberp(a) && numberp(b)) {
-			return []any{lo}
 		} else if (numberp(ua) && numberp(ub)) {
 			hi := func() any { if (ua > ub) { return ua }; return ub }()
 			if (hi <= 4096) {
@@ -1434,6 +2456,85 @@ func xctPoJoin(a any, b any) any {
 			}
 		} else {
 			return []any{lo}
+		}
+	}
+}
+
+// Cousot-Cousot widening of object position `old` -> `nw` along `{0, 8, 16, ..., 4096}`: untouched when an endpoint
+// did not expand, snapping strictly-shrinking `lo` down and strictly-growing `hi` up so loops converge in `<= 12` steps.
+func xctPoWiden(old any, nw any) any {
+	if ((old == nil) || (nw == nil) || alEqual(old, nw)) {
+		return nw
+	} else {
+		lo0 := xctPoLb(old)
+		lo1 := xctPoLb(nw)
+		hi0 := xctPoUb(old)
+		hi1 := xctPoUb(nw)
+		if (lo1 < 0) {
+			return nil
+		} else {
+			lo := func() any { if (lo1 < lo0) { return xctPoFloorLad(lo1) }; return lo1 }()
+			if (numberp(hi0) && numberp(hi1)) {
+				if (hi1 > hi0) {
+					ch := xctPoCeilLad(hi1)
+					if (ch >= 0) {
+						return alCons(lo, ch)
+					} else {
+						return []any{lo}
+					}
+				} else if ((!pairp(nw)) && (lo == lo1)) {
+					return nw
+				} else {
+					return alCons(lo, hi1)
+				}
+			} else {
+				return []any{lo}
+			}
+		}
+	}
+}
+
+// Widen only the object-position slot of joined abstract value `nv` against prior `old` (no-op when `po` is unchanged).
+func xctAvWidenPo(old any, nv any) any {
+	if ((old == nil) || (nv == nil)) {
+		return nv
+	} else {
+		p0 := xctPo(old)
+		p1 := xctPo(nv)
+		if alEqual(p0, p1) {
+			return nv
+		} else {
+			return xctWithPo(nv, xctPoWiden(p0, p1))
+		}
+	}
+}
+
+// Pointwise widen object positions across Level B register/slot map `nm` against prior `om`.
+func xcbWidenPoMap(om XctAmap, nm XctAmap) XctAmap {
+	return alMapFold(func(acc XctAmap, k any, nv any) XctAmap {
+		if (alEqual(k, "di") || alEqual(k, "diz") || (!(alHas(om, k)))) {
+			return acc
+		} else {
+			ov := alGet(om, k)
+			if ((ov == nil) || (nv == nil) || alEqual(xctPo(ov), xctPo(nv))) {
+				return acc
+			} else {
+				return alNarrow[XctAmap](alPut(acc, k, xctAvWidenPo(ov, nv)))
+			}
+		}
+	}, nm, nm)
+}
+
+// Pointwise widen object positions on a Level B machine state `nst` against prior `old` on repeated loop-header merges.
+func xcbWidenPoSt(old any, nst any) any {
+	if ((old == nil) || (nst == nil)) {
+		return nst
+	} else {
+		return []any{
+			xcbWidenPoMap(alAt(old, 0), alAt(nst, 0)),
+			alAt(nst, 1),
+			xcbWidenPoMap(alAt(old, 2), alAt(nst, 2)),
+			alAt(nst, 3),
 		}
 	}
 }
@@ -1531,20 +2632,27 @@ func xctPoAddsub(a any, b any, subP bool) any {
 	}
 }
 
+// Push `;k` for each sorted key `k` of `ks` into `!strbuf` `sb` in O(N).
+// local
+// !unique: sb: !strbuf
+func xctDiSerPush(ks []any, sb Strbuf) string {
+	if (ks == nil) {
+		return strbufToStr(sb)
+	} else {
+		return xctDiSerPush(alTail(ks), strbufPushStrBang(strbufPushByteBang(sb, 59), alHead(ks)))
+	}
+}
+
 // Canonical string serialization of a definite-init key map (`nil` = unreached, `'bot` = r0!=0 bottom).
 func xctDiSer(m any) string {
 	if (m == nil) {
 		return "_"
 	} else if alEq(m, alSym("bot")) {
 		return "!"
+	} else if (alLen(m) == 0) {
+		return ""
 	} else {
-		return xavListFold(
-			func(acc string, k string) string {
-				return alCat(acc, ";", k)
-			},
-			"",
-			mapKeys(m),
-		)
+		return xctDiSerPush(mapKeys(m), strbufNew(alWrap((16 * alLen(m)))))
 	}
 }
 
@@ -2090,15 +3198,13 @@ func xctZcRawbufPtrP(c XaiCfgMap, v any) bool {
 		(xctSo(v) == nil) &&
 		(!(rs == nil)) &&
 		alEqual(xctPo(v), 0) &&
-		alTruthy(xavListAllP(
-			func(id string) bool {
-				return ((!(alEqual(id, "unk"))) &&
-					(!(alEqual(id, "tcb"))) &&
-					((alsz == nil) || (!(alHas(alsz, id)))) &&
-					alEqual(alAt(xctRgGet(c, id), 3), "rawbuf"))
-			},
-			mapKeys(rs),
-		)))
+		alTruthy(alMapFold(func(ok bool, id string, _v any) bool {
+			return (alTruthy(ok) &&
+				(!(alEqual(id, "unk"))) &&
+				(!(alEqual(id, "tcb"))) &&
+				((alsz == nil) || (!(alHas(alsz, id)))) &&
+				alEqual(alAt(xctRgGet(c, id), 3), "rawbuf"))
+		}, true, rs)))
 }
 
 // True when `(pv, cv)` is an exact unmodified entry borrowed-span pair (`"p:arg<i>"` + fixnum `"c:arg<i>"` on single
@@ -2120,7 +3226,7 @@ func xcbZcFfiSpanOkP(c XaiCfgMap, pv any, cv any) bool {
 		alTruthy(xavStrStartsWithP(cz, "c:")) &&
 		alTruthy(func() any {
 			id := alSub(pz, 2, alLen(pz))
-			return (alEqual(alSub(cz, 2, alLen(cz)), id) && (xavListLen(mapKeys(rs)) == 1) && alHas(rs, id))
+			return (alEqual(alSub(cz, 2, alLen(cz)), id) && (alLen(rs) == 1) && alHas(rs, id))
 		}()))
 }
 
@@ -2169,7 +3275,7 @@ func xcbZcFfiCtxOkP(c XaiCfgMap, pv any, need int64) bool {
 									(nd > 0) &&
 									(nd <= 10) &&
 									(xctDigitsVal(pz, alWrap((k + 1)), e, 0) >= need) &&
-									(xavListLen(mapKeys(rs)) == 1) &&
+									(alLen(rs) == 1) &&
 									alHas(rs, id))
 							}()
 						},
@@ -4050,14 +5156,21 @@ func xcbRtExtraArgN(name string, arch string) int64 {
 	}
 }
 
-// Load `k` extra arguments from TCB `[512 + 8*i]` (`i = 0..k-1`), appending them onto `acc`: `(values c args)`.
-func xcbRtLoadExtra(c XaiCfgMap, st any, i int64, k int64, where string, acc []any) (any, any) {
+// Accumulate `k` extra arguments from TCB `[512 + 8*i]` (`i = 0..k-1`) in reverse, then append onto `base`.
+// local
+func xcbRtLoadExtraRev(c XaiCfgMap, st any, i int64, k int64, where string, rev []any) (any, any) {
 	if (i >= k) {
-		return c, xavAppendFast(acc, nil)
+		return c, reverse(rev)
 	} else {
 		c1, v := xcbTcPathLoad(c, st, alWrap((512 + alWrap((8 * i)))), where)
-		return xcbRtLoadExtra(c1, st, alWrap((i + 1)), k, where, xavAppendFast(acc, []any{v}))
+		return xcbRtLoadExtraRev(c1, st, alWrap((i + 1)), k, where, alCons(v, rev))
 	}
+}
+
+// Load `k` extra arguments from TCB `[512 + 8*i]` (`i = 0..k-1`), appending them onto `acc` in O(k): `(values c args)`.
+func xcbRtLoadExtra(c XaiCfgMap, st any, i int64, k int64, where string, acc []any) (any, any) {
+	c1, ex := xcbRtLoadExtraRev(c, st, i, k, where, nil)
+	return c1, xavAppendFast(acc, ex)
 }
 
 // Scan AIR-L function form `f` for all `(l.alloca (i N))` sizes (16-byte aligned), in block/instruction order.

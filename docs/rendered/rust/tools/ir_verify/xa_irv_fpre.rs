@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 140 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 139 fns, 0 structs | 4 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2851,35 +2851,41 @@ fn xav_fp_check_item_insts(insts: Vec<Val>, o2i: HashMap<Val, Val>, i: i64, n: i
 // local
 fn xav_fp_meet_state(a: Vec<Val>, b: Vec<Val>) -> Vec<Val> {
     let gm = (al_at(a, 0) & al_at(b, 0));
-    let rm = xav_fpx_sm_meet(al_at(a, 1), al_at(b, 1), map_keys(al_at(a, 1)), HashMap::new());
-    let sm = xav_fpx_sm_meet(al_at(a, 2), al_at(b, 2), map_keys(al_at(a, 2)), HashMap::new());
+    let rm = xav_fpx_sm_meet(al_at(a, 1), al_at(b, 1));
+    let sm = xav_fpx_sm_meet(al_at(a, 2), al_at(b, 2));
     let cc = (if (al_at(a, 3) == al_at(b, 3)) { al_at(a, 3) } else { 0 });
     vec![gm, rm, sm, cc]
 }
 
 /// Remove every 8-byte spill slot `[d, d+8)` in `sm` that overlaps byte range `[wdisp, wdisp + wsz)`.
 // local
-fn xav_fp_kill_overlap_slots(sm: HashMap<Val, Val>, ks: Vec<Val>, wdisp: i64, wsz: i64, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
-    if ks.is_none() {
-        acc
+fn xav_fp_kill_overlap_slots(sm: HashMap<Val, Val>, wdisp: i64, wsz: i64) -> HashMap<Val, Val> {
+    if (sm.len() == 0) {
+        sm
     } else {
-        let d = head(ks);
-        xav_fp_kill_overlap_slots(sm, tail(ks), wdisp, wsz, if ((d < al_wrap((wdisp + wsz))) && (al_wrap((d + 8)) > wdisp)) {
-            acc
-        } else {
-            map_put(acc, d, sm.get(d))
-        })
+        al_map_fold((|acc: HashMap<Val, Val>, d: i64, _v| -> HashMap<Val, Val> {
+            if ((d < al_wrap((wdisp + wsz))) && (al_wrap((d + 8)) > wdisp)) {
+                map_del(acc, d)
+            } else {
+                acc
+            }
+        }), sm, sm)
     }
 }
 
 /// Retain only strictly caller-frame 8-byte `rbp`-negative spill slots (`disp <= -8`) from `sm`.
 // local
-fn xav_fp_keep_neg_slots(sm: HashMap<Val, Val>, ks: Vec<Val>, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
-    if ks.is_none() {
-        acc
+fn xav_fp_keep_neg_slots(sm: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if (sm.len() == 0) {
+        sm
     } else {
-        let d = head(ks);
-        xav_fp_keep_neg_slots(sm, tail(ks), (if (d <= -8) { map_put(acc, d, sm.get(d)) } else { acc }))
+        al_map_fold((|acc: HashMap<Val, Val>, d: i64, v| -> HashMap<Val, Val> {
+            if (d <= -8) {
+                map_put(acc, d, v)
+            } else {
+                acc
+            }
+        }), HashMap::new(), sm)
     }
 }
 
@@ -2925,7 +2931,7 @@ fn xav_fp_step_state(st: Vec<Val>, ins: Vec<Val>, g_fma: i64, g_f16: i64, g_s41:
             let disp = nth(1, rop);
             let src = nth(2, rop);
             let v = rm.get(src);
-            let sm1 = xav_fp_kill_overlap_slots(sm, map_keys(sm), disp, 8, HashMap::new());
+            let sm1 = xav_fp_kill_overlap_slots(sm, disp, 8);
             vec![gm, rm, (if v.is_none() { sm1 } else { map_put(sm1, disp, v) }), cc]
         } else if al_eq(tag, sym("reload")) {
             let dst = nth(1, rop);
@@ -2952,7 +2958,7 @@ fn xav_fp_step_state(st: Vec<Val>, ins: Vec<Val>, g_fma: i64, g_f16: i64, g_s41:
             let sm1 = (if ((r == 5) || (r == 4)) { HashMap::new() } else { sm });
             vec![gm, map_del(rm, r), sm1, cc]
         } else if al_eq(tag, sym("kill-slot")) {
-            let sm1 = xav_fp_kill_overlap_slots(sm, map_keys(sm), nth(1, rop), nth(2, rop), HashMap::new());
+            let sm1 = xav_fp_kill_overlap_slots(sm, nth(1, rop), nth(2, rop));
             vec![gm, rm, sm1, (if al_truthy(&(nth(3, rop))) { cc } else { 0 })]
         } else if al_eq(tag, sym("pop-r")) {
             vec![gm, map_del(rm, nth(1, rop)), HashMap::new(), cc]
@@ -2964,7 +2970,7 @@ fn xav_fp_step_state(st: Vec<Val>, ins: Vec<Val>, g_fma: i64, g_f16: i64, g_s41:
             vec![gm, rm, sm, 0]
         } else if al_eq(tag, sym("direct-call")) {
             if call_ok_m.contains_key(nth(1, rop)) {
-                vec![gm, HashMap::new(), xav_fp_keep_neg_slots(sm, map_keys(sm), HashMap::new()), 0]
+                vec![gm, HashMap::new(), xav_fp_keep_neg_slots(sm), 0]
             } else {
                 vec![gm, HashMap::new(), HashMap::new(), 0]
             }
@@ -3547,21 +3553,6 @@ fn xav_fp_imms_have_code_p(imms: Vec<Val>, vbase: i64, text_end: i64) -> bool {
     }
 }
 
-/// Merge (union) code-pointer register set `m1` into `m0`, returning `(changed . union-map)`.
-// local
-fn xav_fp_cptr_union(ks: Vec<Val>, m0: HashMap<Val, Val>, changed: bool) -> (bool, HashMap<Val, Val>) {
-    if ks.is_none() {
-        cons(changed, m0)
-    } else {
-        let k = head(ks);
-        if m0.contains_key(k) {
-            xav_fp_cptr_union(tail(ks), m0, changed)
-        } else {
-            xav_fp_cptr_union(tail(ks), map_put(m0, k, true), true)
-        }
-    }
-}
-
 /// Propagate code-pointer register set `cm` to successor instruction index `dst`.
 // local
 fn xav_fp_cptr_prop(dst: i64, cm: HashMap<Val, Val>, csts: Vec<Val>, wl: Vec<Val>) -> (Vec<Val>, Vec<Val>) {
@@ -3572,7 +3563,13 @@ fn xav_fp_cptr_prop(dst: i64, cm: HashMap<Val, Val>, csts: Vec<Val>, wl: Vec<Val
         if cur.is_none() {
             cons(vec_set(csts, dst, cm), cons(dst, wl))
         } else {
-            let u = xav_fp_cptr_union(map_keys(cm), cur, None);
+            let u = al_map_fold((|st: (bool, HashMap<Val, Val>), k, _v| -> (bool, HashMap<Val, Val>) {
+                if tail(st).contains_key(k) {
+                    st
+                } else {
+                    cons(true, map_put(tail(st), k, true))
+                }
+            }), cons(None, cur), cm);
             if al_truthy(&(head(u))) {
                 cons(vec_set(csts, dst, tail(u)), cons(dst, wl))
             } else {
@@ -3617,12 +3614,17 @@ fn xav_fp_rt_icall_ok_p(nm: String) -> bool {
 
 /// Keep only negative memory/stack-slot taint keys (`< 0`) from `cm` across `kill-all`.
 // local
-fn xav_fp_cptr_keep_mem(ks: Vec<Val>, cm: HashMap<Val, Val>, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
-    if ks.is_none() {
-        acc
+fn xav_fp_cptr_keep_mem(cm: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if (cm.len() == 0) {
+        cm
     } else {
-        let k = head(ks);
-        xav_fp_cptr_keep_mem(tail(ks), cm, (if (k < 0) { map_put(acc, k, true) } else { acc }))
+        al_map_fold((|acc: HashMap<Val, Val>, k: i64, _v| -> HashMap<Val, Val> {
+            if (k < 0) {
+                map_put(acc, k, true)
+            } else {
+                acc
+            }
+        }), HashMap::new(), cm)
     }
 }
 
@@ -3717,7 +3719,7 @@ fn xav_fp_cptr_step(nm: String, kd_item: Val, ins: Vec<Val>, cm: HashMap<Val, Va
     } else if (al_eq(tag, sym("xchg")) && (cm.len() > 0)) {
         cons(concat(nm, "@", pc.to_string(), ": code-pointer laundered via xchg"), cm)
     } else if (al_eq(tag, sym("kill-all")) || al_eq(tag, sym("direct-call"))) {
-        cons("", xav_fp_cptr_keep_mem(map_keys(cm), cm, HashMap::new()))
+        cons("", xav_fp_cptr_keep_mem(cm))
     } else {
         cons("", cm)
     }
