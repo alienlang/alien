@@ -2442,14 +2442,16 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         al_cons(al_sym("sdk"), nullptr),
         al_cons(al_sym("bss-lbls"), al_tail(al_tail(rt_split)))
       );
-      const auto bundle = xa_be_a64_emit_obj_bundle(
-        code_all,
-        data_all,
-        al_head(al_tail(rt_split)),
-        gdefs,
-        nullptr,
-        td1,
-        opts
+      const auto bundle = xa_obj_mark_ro_ok(
+        xa_be_a64_emit_obj_bundle(
+          code_all,
+          data_all,
+          al_head(al_tail(rt_split)),
+          gdefs,
+          nullptr,
+          td1,
+          opts
+        )
       );
       const auto acr_exts = xa_air_rt_pal_ext_names_loop(opt_rforms0, al_list("madvise", "_exit"));
       [[maybe_unused]] const auto _xchk = xa_obj_check_exts(

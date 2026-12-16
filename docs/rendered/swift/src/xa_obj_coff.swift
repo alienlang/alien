@@ -333,10 +333,12 @@ func xaObjCoffBuildUnwindLoop(_ entries: Any?, _ xrev: Any?, _ xoff: Any?, _ pre
     }
 }
 
-/// Map logical section symbol (text/data/bss) to COFF section number (1=.text, 3=.data, 4=.bss).
+/// Map logical section symbol (text/rodata/data/bss) to COFF section number (1=.text, 2=.rdata, 3=.data, 4=.bss).
 func xaObjCoffSecNum(_ sec: Any?) -> Any? {
     if (sec == "text" || sec == "text") {
         return 1
+    } else if (sec == "rodata" || sec == "rodata") {
+        return 2
     } else if (sec == "data" || sec == "data") {
         return 3
     } else if (sec == "bss" || sec == "bss") {
@@ -346,10 +348,12 @@ func xaObjCoffSecNum(_ sec: Any?) -> Any? {
     }
 }
 
-/// Map logical section symbol (text/data/bss) to its COFF section symbol table index (0, 4, 6).
+/// Map logical section symbol (text/rodata/data/bss) to its COFF section symbol table index (0, 2, 4, 6).
 func xaObjCoffSecSymIdx(_ sec: Any?) -> Any? {
     if (sec == "text" || sec == "text") {
         return 0
+    } else if (sec == "rodata" || sec == "rodata") {
+        return 2
     } else if (sec == "data" || sec == "data") {
         return 4
     } else if (sec == "bss" || sec == "bss") {
@@ -359,10 +363,12 @@ func xaObjCoffSecSymIdx(_ sec: Any?) -> Any? {
     }
 }
 
-/// Return the byte length of logical section `sec` (text/data/bss), failing closed on unknown section kinds.
-private func xaObjCoffSecSz(_ sec: Any?, _ textSz: Any?, _ dataSz: Any?, _ bssSz: Any?) -> Any? {
+/// Return the byte length of logical section `sec` (text/rodata/data/bss), failing closed on unknown section kinds.
+private func xaObjCoffSecSz(_ sec: Any?, _ textSz: Any?, _ roSz: Any?, _ dataSz: Any?, _ bssSz: Any?) -> Any? {
     if (sec == "text" || sec == "text") {
         return textSz
+    } else if (sec == "rodata" || sec == "rodata") {
+        return roSz
     } else if (sec == "data" || sec == "data") {
         return dataSz
     } else if (sec == "bss" || sec == "bss") {
@@ -373,17 +379,19 @@ private func xaObjCoffSecSz(_ sec: Any?, _ textSz: Any?, _ dataSz: Any?, _ bssSz
 }
 
 /// Validate defined symbol names, section kinds, offset/size bounds, and (when `dup-p`) duplicate global names.
-private func xaObjCoffCheckSyms(_ syms: Any?, _ textSz: Any?, _ dataSz: Any?, _ bssSz: Any?, _ dupP: Any?, _ seen: Any?) -> Any? {
+private func xaObjCoffCheckSyms(_ syms: Any?, _ textSz: Any?, _ roSz: Any?, _ dataSz: Any?, _ bssSz: Any?, _ dupP: Any?, _ seen: Any?) -> Any? {
     if syms == nil {
         return seen
     } else {
         let s = syms.0
         let nm = xaObjSymName(s)
-        let lim = xaObjCoffSecSz(xaObjSymSec(s), textSz, dataSz, bssSz)
+        let lim = xaObjCoffSecSz(xaObjSymSec(s), textSz, roSz, dataSz, bssSz)
         let off = xaObjSymOff(s)
         let sz = xaObjSymSize(s)
         if xaObjSymNameValidP(nm) == nil {
             fatalError("xa-obj-coff-emit: symbol name must be non-empty and contain no NUL bytes")
+        } else if (xaObjRodataSecP(xaObjSymSec(s)) != nil && roSz <= 0) {
+            fatalError("xa-obj-coff-emit: rodata symbol without .rdata payload: " + nm)
         } else if (dupP != nil && (seen.index(forKey: nm) != nil)) {
             fatalError("xa-obj-coff-emit: duplicate global symbol: " + nm)
         } else if (!numberp(off) ||
@@ -399,6 +407,7 @@ private func xaObjCoffCheckSyms(_ syms: Any?, _ textSz: Any?, _ dataSz: Any?, _ 
             return xaObjCoffCheckSyms(
                 syms.1,
                 textSz,
+                roSz,
                 dataSz,
                 bssSz,
                 dupP,
@@ -604,12 +613,13 @@ func xaObjCoffRelocTblSz(_ nrels: Any?) -> Any? {
     }
 }
 
-/// Emit a complete PE/COFF AMD64 .obj byte list from an already-pruned x86-64 ObjBundle and optional DWARF 4 section
-/// list `dsecs`. Keeps `.text`, `.rdata`, `.data`, `.bss`, `.xdata`, and `.pdata` section bytes identical whether
-/// `dsecs` is nil or not.
-private func xaObjCoffEmitWithDsecs(_ bundle: Any?, _ dsecs: Any?) -> Any? {
+/// Emit a complete PE/COFF AMD64 .obj byte list from an already-pruned/split x86-64 ObjBundle, read-only `.rdata`
+/// payload `ro-str`, and optional DWARF 4 section list `dsecs`. Keeps `.text`, `.rdata`, `.data`, `.bss`, `.xdata`,
+/// and `.pdata` section bytes identical whether `dsecs` is nil or not.
+private func xaObjCoffEmitWithDsecs(_ bundle: Any?, _ roStr: Any?, _ dsecs: Any?) -> Any? {
     let textPayload = xaObjBText(bundle)
     let textSz = xaObjCoffPayloadLen(textPayload)
+    let roSz = Int64(roStr.count)
     let dataPayload = xaObjBData(bundle)
     let dataSz = xaObjCoffPayloadLen(dataPayload)
     let bssSz = xaObjBBss(bundle)
@@ -617,6 +627,7 @@ private func xaObjCoffEmitWithDsecs(_ bundle: Any?, _ dsecs: Any?) -> Any? {
         if (!numberp(bssSz) ||
             bssSz < 0 ||
             textSz > 2147483647 ||
+            roSz > 2147483647 ||
             dataSz > 2147483647 ||
             bssSz > 2147483647) {
             fatalError("xa-obj-coff-emit: section size out of 32-bit COFF range")
@@ -640,8 +651,8 @@ private func xaObjCoffEmitWithDsecs(_ bundle: Any?, _ dsecs: Any?) -> Any? {
     let npRels = xaListLen(prelocs)
     let ndw = xaListLen(dsecs)
     let nsec = 6 + ndw
-    let _lchk = xaObjCoffCheckSyms(localsIn, textSz, dataSz, bssSz, nil, [:])
-    let gset = xaObjCoffCheckSyms(globalsIn, textSz, dataSz, bssSz, true, [:])
+    let _lchk = xaObjCoffCheckSyms(localsIn, textSz, roSz, dataSz, bssSz, nil, [:])
+    let gset = xaObjCoffCheckSyms(globalsIn, textSz, roSz, dataSz, bssSz, true, [:])
     let localM = xaObjCoffIndexLocals(localsIn, [:])
     let flocals = xaObjCoffFilterLocals(localsIn, gset, nil)
     let ntRels = xaListLen(trelocsIn)
@@ -649,7 +660,7 @@ private func xaObjCoffEmitWithDsecs(_ bundle: Any?, _ dsecs: Any?) -> Any? {
     let sr0 = xaObjCoffPushSym(".text", 0, 1, 0, 3, 1, nil, 4, nil)
     let sa0 = xaObjCoffPushAuxSec(textSz, ntRels, 1, nth(0, sr0))
     let sr1 = xaObjCoffPushSym(".rdata", 0, 2, 0, 3, 1, nth(1, sr0), nth(2, sr0), sa0)
-    let sa1 = xaObjCoffPushAuxSec(0, 0, 2, nth(0, sr1))
+    let sa1 = xaObjCoffPushAuxSec(roSz, 0, 2, nth(0, sr1))
     let sr2 = xaObjCoffPushSym(".data", 0, 3, 0, 3, 1, nth(1, sr1), nth(2, sr1), sa1)
     let sa2 = xaObjCoffPushAuxSec(dataSz, ndRels, 3, nth(0, sr2))
     let sr3 = xaObjCoffPushSym(".bss", 0, 4, 0, 3, 1, nth(1, sr2), nth(2, sr2), sa2)
@@ -680,8 +691,12 @@ private func xaObjCoffEmitWithDsecs(_ bundle: Any?, _ dsecs: Any?) -> Any? {
     let afterText = hdrEnd + textSz
     let trelPtr = (ntRels > 0 ? afterText : 0)
     let afterTrel = afterText + xaObjCoffRelocTblSz(ntRels)
-    let dataOff = xaObjElfAlign(afterTrel, 4)
-    let padData = dataOff - afterTrel
+    let rdataOff = (roSz > 0 ? xaObjElfAlign(afterTrel, 16) : afterTrel)
+    let padRdata = rdataOff - afterTrel
+    let rdataPtr = (roSz > 0 ? rdataOff : 0)
+    let afterRdata = rdataOff + roSz
+    let dataOff = xaObjElfAlign(afterRdata, 4)
+    let padData = dataOff - afterRdata
     let dataPtr = (dataSz > 0 ? dataOff : 0)
     let afterData = dataOff + dataSz
     let drelPtr = (ndRels > 0 ? afterData : 0)
@@ -704,7 +719,7 @@ private func xaObjCoffEmitWithDsecs(_ bundle: Any?, _ dsecs: Any?) -> Any? {
         let __th_1 = nil
         let __th_2 = xaObjCoffPushFhdr(nsec, symPtr, nsyms, __th_1)
         let __th_3 = xaObjCoffPushShdr(".text", textSz, textPtr, trelPtr, ntRels, 1617952800, __th_2)
-        let __th_4 = xaObjCoffPushShdr(".rdata", 0, 0, 0, 0, 1077936192, __th_3)
+        let __th_4 = xaObjCoffPushShdr(".rdata", roSz, rdataPtr, 0, 0, 1078984768, __th_3)
         let __th_5 = xaObjCoffPushShdr(".data", dataSz, dataPtr, drelPtr, ndRels, 3226468416, __th_4)
         let __th_6 = xaObjCoffPushShdr(".bss", bssSz, 0, 0, 0, 3226468480, __th_5)
         let __th_7 = xaObjCoffPushShdr(".xdata", xdataSz, xdataPtr, 0, 0, 1076887616, __th_6)
@@ -712,26 +727,28 @@ private func xaObjCoffEmitWithDsecs(_ bundle: Any?, _ dsecs: Any?) -> Any? {
         let __th_9 = xaObjCoffPushDwShdrs(dwShnames, dwLays, __th_8)
         let __th_10 = xaObjCoffPushPayloadPatched(textPayload, tpatchM, __th_9)
         let __th_11 = xaObjCoffPushRelocTbl(trelocs, ntRels, __th_10)
-        let __th_12 = xaGcdZeros(padData, __th_11)
-        let __th_13 = xaObjCoffPushPayloadPatched(dataPayload, dpatchM, __th_12)
-        let __th_14 = xaObjCoffPushRelocTbl(drelocs, ndRels, __th_13)
-        let __th_15 = xaGcdZeros(padXdata, __th_14)
-        let __th_16 = xaObjElfPushBytesList(xdataBytes, __th_15)
-        let __th_17 = xaGcdZeros(padPdata, __th_16)
-        let __th_18 = xaObjElfPushBytesList(pdataBytes, __th_17)
-        let __th_19 = xaObjCoffPushRelocTbl(prelocs, npRels, __th_18)
-        let __th_20 = xaObjCoffPushDwBodies(dsecs, dwLays, __th_19)
-        let __th_21 = xaObjElfPushBytesList(symBytes, __th_20)
-        let __th_22 = xaObjElfPushU32(strSz, __th_21)
-        return xaObjElfPushBytesList(reverse(strRev), __th_22)
+        let __th_12 = xaGcdZeros(padRdata, __th_11)
+        let __th_13 = xaObjCoffPushPayloadPatched(roStr, [:], __th_12)
+        let __th_14 = xaGcdZeros(padData, __th_13)
+        let __th_15 = xaObjCoffPushPayloadPatched(dataPayload, dpatchM, __th_14)
+        let __th_16 = xaObjCoffPushRelocTbl(drelocs, ndRels, __th_15)
+        let __th_17 = xaGcdZeros(padXdata, __th_16)
+        let __th_18 = xaObjElfPushBytesList(xdataBytes, __th_17)
+        let __th_19 = xaGcdZeros(padPdata, __th_18)
+        let __th_20 = xaObjElfPushBytesList(pdataBytes, __th_19)
+        let __th_21 = xaObjCoffPushRelocTbl(prelocs, npRels, __th_20)
+        let __th_22 = xaObjCoffPushDwBodies(dsecs, dwLays, __th_21)
+        let __th_23 = xaObjElfPushBytesList(symBytes, __th_22)
+        let __th_24 = xaObjElfPushU32(strSz, __th_23)
+        return xaObjElfPushBytesList(reverse(strRev), __th_24)
     }())
     return reverse(outRev)
 }
 
 /// Emit a complete PE/COFF AMD64 .obj byte list from an x86-64 ObjBundle (with optional 16th unwind field).
 func xaObjCoffEmit(_ bundle0: Any?) -> Any? {
-    let b = xaObjPruneBssBundle(bundle0)
-    return xaObjCoffEmitWithDsecs(b, xaObjLeafCoffDsecs(b, nil))
+    let rsp = xaObjSplitRodataBundle(xaObjPruneBssBundle(bundle0))
+    return xaObjCoffEmitWithDsecs(rsp.1, rsp.0, xaObjLeafCoffDsecs(rsp.1, nil))
 }
 
 /// Win64-safe `xa_qs_chk` / `xa_qs_slow` / `xa_qs_fix` routines (forward IR): pure user-space x86-64 with
@@ -890,12 +907,12 @@ private func xaObjCoffProcDwRels(_ rels: Any?, _ secSz: Any?, _ patchM: Any?, _ 
     }
 }
 
-/// Build all 8 DWARF 4 section records for Win64 COFF from assembled `.text`/`.data`, ObjBundle symbols, `-g` spec
+/// Build all 8 DWARF 4 section records for Win64 COFF from assembled `.text`/`.data`/`.rdata`, ObjBundle symbols, `-g` spec
 /// and optional `extra` (`#(xdbg-tbl dctx funs ftypes)` for locals, statement lines, inlined frames and structs).
 /// Returns a list of 8 records `(name payload patch-map relocs align-chars)` for `.debug_abbrev`..`.debug_str`.
 // !caps: (!fs-ro !try)
-private func xaObjCoffBuildDwarf(_ textS: Any?, _ dataS: Any?, _ locals: Any?, _ globals: Any?, _ dbg: Any?, _ extra: Any?) -> Any? {
-    let bs = xaDwoMBundleSyms(append(locals, globals), dataS, [:], [:], nil)
+private func xaObjCoffBuildDwarf(_ textS: Any?, _ dataS: Any?, _ roS: Any?, _ locals: Any?, _ globals: Any?, _ dbg: Any?, _ extra: Any?) -> Any? {
+    let bs = xaDwoMBundleSyms(append(locals, globals), dataS, roS, [:], [:], nil)
     let lmap = bs[0]
     let usrcs = nth(1, dbg)
     let rsrcs = nth(2, dbg)
@@ -1037,19 +1054,22 @@ private func xaObjCoffPushDwBodies(_ dsecs: Any?, _ lays: Any?, _ acc: Any?) -> 
 }
 
 /// Emit a PE/COFF AMD64 .obj byte list with DWARF 4 debug sections (`.debug_abbrev`..`.debug_str`) and 0-byte
-/// `.text`/`.data`/`.bss`/`.xdata`/`.pdata` section drift vs `xa-obj-coff-emit`.
+/// `.text`/`.rdata`/`.data`/`.bss`/`.xdata`/`.pdata` section drift vs `xa-obj-coff-emit`.
 // !caps: (!fs-ro !try)
 func xaObjCoffEmitDbg(_ bundle0: Any?, _ dbg: Any?, _ extra: Any?) -> Any? {
-    let bundle = xaObjPruneBssBundle(bundle0)
+    let rsp = xaObjSplitRodataBundle(xaObjPruneBssBundle(bundle0))
+    let roStr = rsp.0
+    let bundle = rsp.1
     let dsecs = xaObjCoffBuildDwarf(
         xaObjCoffAsStr(xaObjBText(bundle)),
         xaObjCoffAsStr(xaObjBData(bundle)),
+        roStr,
         xaObjBLocals(bundle),
         xaObjBGlobals(bundle),
         dbg,
         extra
     )
-    return xaObjCoffEmitWithDsecs(bundle, xaObjLeafCoffDsecs(bundle, dsecs))
+    return xaObjCoffEmitWithDsecs(bundle, roStr, xaObjLeafCoffDsecs(bundle, dsecs))
 }
 
 /// True when any FFI parameter descriptor in `params` has C type `"f64"`.

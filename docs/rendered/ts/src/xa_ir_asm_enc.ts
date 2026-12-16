@@ -5668,7 +5668,7 @@ function xaEmitX64ObjBundleFormat(codeInsts: unknown, dataInsts: unknown, bssSiz
   const symNames = xaObjX64OptGet(opts, sym("sym-names"), null);
   const textSyms0 = xaObjX64MkSecSyms(textOrd, sym("text"), textSz, sym("func"), null);
   const textSyms = ((symNames === null) ? textSyms0 : xaObjX64ApplySymNames(textSyms0, symNames, null));
-  const dataSyms = xaObjX64MkSecSyms(dataOrd, sym("data"), dataSz, sym("obj"), null);
+  const dataSyms = xaObjX64DataDefs(ndata, dataM, null, null);
   const localDefs = append(textSyms, append(dataSyms, bssSyms));
   const symM = xaObjX64SymMap(localDefs, new Map());
   const gdefsResolved = xaObjX64ResolveGlobals(globalDefs, symM, null);
@@ -6287,7 +6287,7 @@ export function xaEmitX64ObjBundleOpts(codeInsts: unknown, dataInsts: unknown, b
     const bssSyms = xaAppendFast(tail(bssR), xaObjX64MkSecSyms(rtBssLabels, sym("bss"), bssSize, sym("obj"), null));
     const extM = xaObjX64StrSet(extSyms, new Map());
     const textSyms = xaObjX64MkSecSyms(textOrd, sym("text"), textSz, sym("func"), null);
-    const dataSyms = xaObjX64MkSecSyms(dataOrd, sym("data"), dataSz, sym("obj"), null);
+    const dataSyms = xaObjX64DataDefs(ndata, dataM, null, null);
     const localDefs = append(textSyms, append(dataSyms, bssSyms));
     const symM = xaObjX64SymMap(localDefs, new Map());
     const gdefsResolved = xaObjX64ResolveGlobals(globalDefs, symM, null);

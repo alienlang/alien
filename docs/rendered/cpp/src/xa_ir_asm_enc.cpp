@@ -8139,7 +8139,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto sym_names = xa_obj_x64_opt_get(opts, al_sym("sym-names"), nullptr);
   const auto text_syms0 = xa_obj_x64_mk_sec_syms(text_ord, al_sym("text"), text_sz, al_sym("func"), nullptr);
   const auto text_syms = al_if(al_is_null(sym_names), [&]() { return text_syms0; }, [&]() { return xa_obj_x64_apply_sym_names(text_syms0, sym_names, nullptr); });
-  const auto data_syms = xa_obj_x64_mk_sec_syms(data_ord, al_sym("data"), data_sz, al_sym("obj"), nullptr);
+  const auto data_syms = xa_obj_x64_data_defs(ndata, data_m, nullptr, nullptr);
   const auto local_defs = al_append(text_syms, al_append(data_syms, bss_syms));
   const auto sym_m = xa_obj_x64_sym_map(local_defs, AlMap{});
   const auto gdefs_resolved = xa_obj_x64_resolve_globals(global_defs, sym_m, nullptr);
@@ -9202,7 +9202,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     );
     const auto ext_m = xa_obj_x64_str_set(ext_syms, AlMap{});
     const auto text_syms = xa_obj_x64_mk_sec_syms(text_ord, al_sym("text"), text_sz, al_sym("func"), nullptr);
-    const auto data_syms = xa_obj_x64_mk_sec_syms(data_ord, al_sym("data"), data_sz, al_sym("obj"), nullptr);
+    const auto data_syms = xa_obj_x64_data_defs(ndata, data_m, nullptr, nullptr);
     const auto local_defs = al_append(text_syms, al_append(data_syms, bss_syms));
     const auto sym_m = xa_obj_x64_sym_map(local_defs, AlMap{});
     const auto gdefs_resolved = xa_obj_x64_resolve_globals(global_defs, sym_m, nullptr);

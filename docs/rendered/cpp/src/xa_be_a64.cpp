@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 120 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 124 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3659,6 +3659,110 @@ template <typename A = AlVal>
   }
 }
 
+/// True when `forms` contains an `align32` directive (exceeding 16B `.data`/`.rodata` section alignment).
+// local
+[[nodiscard]] AlVal xa_be_a64_has_a32_p(auto forms) {
+  if (al_is_null(forms)) {
+    return nullptr;
+  } else if (al_is_pair(al_head(forms)) && al_eq(al_head(al_head(forms)), al_sym("align32"))) {
+    return true;
+  } else {
+    return xa_be_a64_has_a32_p(al_tail(forms));
+  }
+}
+
+/// Sum exact payload bytes following a label up to an explicit `lbl`/`align8`/`align16` terminator; unknown forms fail closed to 0.
+// local
+[[nodiscard]] AlVal xa_be_a64_data_payload_sz(auto forms, auto acc) {
+  if (al_is_null(forms)) {
+    return acc;
+  } else if (!al_is_pair(al_head(forms))) {
+    return int64_t{0};
+  } else {
+    const auto f = al_head(forms);
+    const auto xar_case_k = al_head(f);
+    if (al_equal(xar_case_k, al_sym("lbl")) || al_equal(xar_case_k, al_sym("align8")) || al_equal(xar_case_k, al_sym("align16"))) {
+      return acc;
+    } else if (al_equal(xar_case_k, al_sym("u64")) || al_equal(xar_case_k, al_sym("u64-lbl")) || al_equal(xar_case_k, al_sym("addr"))) {
+      return xa_be_a64_data_payload_sz(al_tail(forms), al_fx_add(acc, int64_t{8}));
+    } else if (al_equal(xar_case_k, al_sym("bytes"))) {
+      return xa_be_a64_data_payload_sz(al_tail(forms), al_fx_add(acc, al_len(al_nth(int64_t{1}, f))));
+    } else if (al_equal(xar_case_k, al_sym("zeros"))) {
+      const auto n = al_nth(int64_t{1}, f);
+      if (al_is_int(n) && (!al_is_f64(n)) && (n >= int64_t{0})) {
+        return xa_be_a64_data_payload_sz(al_tail(forms), al_fx_add(acc, n));
+      } else {
+        return int64_t{0};
+      }
+    } else {
+      return int64_t{0};
+    }
+  }
+}
+
+/// Emit `(nm 'data off psz 'obj)` records for all alias labels in `grp` onto reversed `acc`.
+// local
+[[nodiscard]] AlVal xa_be_a64_obj_flush_dgrp(auto grp, auto psz, auto acc) {
+  if (al_is_null(grp)) {
+    return acc;
+  } else {
+    return xa_be_a64_obj_flush_dgrp(
+      al_tail(grp),
+      psz,
+      al_cons(xa_obj_mk_sym(
+        al_head(al_head(grp)),
+        al_sym("data"),
+        al_tail(al_head(grp)),
+        psz,
+        al_sym("obj")
+      ), acc)
+    );
+  }
+}
+
+/// Collect `.data` symbol defs with producer-emitted payload extents from `data-forms` (excluding `align*` fill).
+[[nodiscard]] AlVal xa_be_a64_obj_data_defs(auto forms, auto lbls, auto seen, auto grp, auto acc) {
+  if (al_is_null(forms)) {
+    return al_reverse(al_if(al_is_null(grp), [&]() { return acc; }, [&]() { return xa_be_a64_obj_flush_dgrp(al_reverse(grp), int64_t{0}, acc); }));
+  } else {
+    const auto form = al_head(forms);
+    if (al_is_pair(form) && al_eq(al_head(form), al_sym("lbl"))) {
+      const auto nm = al_nth(int64_t{1}, form);
+      if ((!al_is_str(nm)) || al_has(seen, nm)) {
+        return xa_be_a64_obj_data_defs(al_tail(forms), lbls, seen, grp, acc);
+      } else {
+        const auto info = al_get(lbls, nm);
+        const auto off = al_if(al_is_pair(info), [&]() { return al_head(info); }, [&]() { return info; });
+        if (!al_is_int(off)) {
+          throw std::runtime_error(al_str(al_cat("xa-be-a64-obj-data-defs: undefined data label: ", nm)));
+        } else {
+          return xa_be_a64_obj_data_defs(
+            al_tail(forms),
+            lbls,
+            al_put(seen, nm, true),
+            al_cons(al_cons(nm, off), grp),
+            acc
+          );
+        }
+      }
+    } else if (al_is_null(grp)) {
+      return xa_be_a64_obj_data_defs(al_tail(forms), lbls, seen, nullptr, acc);
+    } else {
+      return xa_be_a64_obj_data_defs(
+        al_tail(forms),
+        lbls,
+        seen,
+        nullptr,
+        xa_be_a64_obj_flush_dgrp(
+          al_reverse(grp),
+          xa_be_a64_data_payload_sz(forms, int64_t{0}),
+          acc
+        )
+      );
+    }
+  }
+}
+
 /// Collect .bss local-def records from (name . off) pairs plus xa_bss_base.
 [[nodiscard]] AlVal xa_be_a64_obj_collect_bss_defs(auto pairs, auto seen, auto acc) {
   if (al_is_null(pairs)) {
@@ -4540,14 +4644,20 @@ template <typename A = AlVal>
     AlMap{},
     nullptr
   );
-  const auto d_defs = xa_be_a64_obj_collect_defs(
-    data_forms,
-    al_sym("data"),
-    data_lbls,
-    al_sym("obj"),
-    AlMap{},
-    nullptr
-  );
+  const auto d_defs = [&]() -> AlVal {
+    if (al_truthy(xa_be_a64_has_a32_p(data_forms))) {
+      return xa_be_a64_obj_collect_defs(
+        data_forms,
+        al_sym("data"),
+        data_lbls,
+        al_sym("obj"),
+        AlMap{},
+        nullptr
+      );
+    } else {
+      return xa_be_a64_obj_data_defs(data_forms, data_lbls, AlMap{}, nullptr, nullptr);
+    }
+  }();
   const auto b_defs = xa_be_a64_obj_collect_bss_defs(bss_pairs, AlMap{}, nullptr);
   const auto local_defs = xa_append_fast(
     t_defs,

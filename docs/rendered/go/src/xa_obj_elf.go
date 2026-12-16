@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 136 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 167 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -173,6 +173,7 @@ func alPut(m any, k, v any) any {
 	return m
 }
 func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alApply(fn any, args any) any { _ = args; return fn }
 func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 
 // Construct a unified relocatable object bundle consumed by ELF64 and Mach-O emitters.
@@ -623,7 +624,7 @@ func xaObjElfAlign(n any, align any) any {
 	return (alWrap((n + mask)) & alWrap((0 - align)))
 }
 
-// Map logical section symbol (text, data, bss) to its ELF64 section header index (1, 2, 3).
+// Map logical section symbol (text, data, bss, rodata) to its ELF64 section header index (1, 2, 3, 4).
 func xaObjElfSecShndx(sec any) any {
 	if (alEq(sec, alSym("text")) || alEqual(sec, "text")) {
 		return 1
@@ -631,6 +632,8 @@ func xaObjElfSecShndx(sec any) any {
 		return 2
 	} else if (alEq(sec, alSym("bss")) || alEqual(sec, "bss")) {
 		return 3
+	} else if (alEq(sec, alSym("rodata")) || alEqual(sec, "rodata")) {
+		return 4
 	} else {
 		panic(alCat("xa-obj-elf-emit: invalid section ", alStr(sec)))
 	}
@@ -1152,9 +1155,1130 @@ func xaObjPruneBssBundle(bundle any) any {
 	}
 }
 
+// Pad `xs` to length `n` with `nil` and set field `n` to `v`.
+// local
+func xaObjSetField(xs any, n any, v any, i any, acc any) any {
+	if (i == n) {
+		return xaRevPrepend(acc, alCons(v, func() any { if pairp(xs) { return alTail(xs) }; return nil }()))
+	} else if (xs == nil) {
+		return xaObjSetField(nil, n, v, alWrap((i + 1)), alCons(nil, acc))
+	} else {
+		return xaObjSetField(alTail(xs), n, v, alWrap((i + 1)), alCons(alHead(xs), acc))
+	}
+}
+
+// Mark a compiler-lowered ObjBundle (field 18 = `'ro-split-ok`) as obeying Alien's whole-bundle `.data` layout contract.
+func xaObjMarkRoOk(b any) any {
+	return xaObjSetField(b, 18, alSym("ro-split-ok"), 0, nil)
+}
+
+// Sum exact x86-64 `.data` payload bytes up to an explicit label/align terminator (op 0/50/51); unknown opcodes fail closed to 0.
+// local
+func xaObjX64DataPayloadSz(insts any, acc any) any {
+	if (insts == nil) {
+		return acc
+	} else if (!pairp(alHead(insts))) {
+		return 0
+	} else {
+		ins := alHead(insts)
+		__xar_case_k := alHead(ins)
+		switch __xar_case_k {
+		case 0, 50, 51:
+			return acc
+		case 46, 47:
+			return xaObjX64DataPayloadSz(alTail(insts), alWrap((acc + 8)))
+		case 48:
+			return xaObjX64DataPayloadSz(alTail(insts), alWrap((acc + alLen(nth(1, ins)))))
+		case 49:
+			n := nth(1, ins)
+			if (numberp(n) && (!f64p(n)) && (n >= 0)) {
+				return xaObjX64DataPayloadSz(alTail(insts), alWrap((acc + n)))
+			} else {
+				return 0
+			}
+		default:
+			return 0
+		}
+	}
+}
+
+// Emit `(nm 'data off sz 'obj)` for alias group `grp` (dot labels keep size 0).
+// local
+func xaObjX64FlushDgrp(grp any, psz any, acc any) any {
+	if (grp == nil) {
+		return acc
+	} else {
+		nm := alHead(alHead(grp))
+		off := alTail(alHead(grp))
+		return xaObjX64FlushDgrp(
+			alTail(grp),
+			psz,
+			alCons([]any{
+				nm,
+				alSym("data"),
+				off,
+				func() any { if alTruthy(xaObjDotLblP(nm)) { return 0 }; return psz }(),
+				alSym("obj"),
+			}, acc),
+		)
+	}
+}
+
+// Derive exact x86-64 `.data` symbol definitions and producer-emitted payload extents directly from normalized `ndata`.
+func xaObjX64DataDefs(insts any, dataM any, grp any, acc any) any {
+	if (insts == nil) {
+		return reverse(func() any { if (grp == nil) { return acc }; return xaObjX64FlushDgrp(reverse(grp), 0, acc) }())
+	} else {
+		ins := alHead(insts)
+		if (pairp(ins) && (alHead(ins) == 0)) {
+			nm := nth(1, ins)
+			if (!stringp(nm)) {
+				return xaObjX64DataDefs(alTail(insts), dataM, grp, acc)
+			} else {
+				off := alGet(dataM, nm)
+				if (!numberp(off)) {
+					panic(alCat("undef ", nm))
+				} else {
+					return xaObjX64DataDefs(alTail(insts), dataM, alCons(alCons(nm, off), grp), acc)
+				}
+			}
+		} else if (grp == nil) {
+			return xaObjX64DataDefs(alTail(insts), dataM, nil, acc)
+		} else {
+			return xaObjX64DataDefs(
+				alTail(insts),
+				dataM,
+				nil,
+				xaObjX64FlushDgrp(reverse(grp), xaObjX64DataPayloadSz(insts, 0), acc),
+			)
+		}
+	}
+}
+
+// Strict allowlist of proven-immutable AIR-RT `(data name "raw" byte-list)` constant tables (mutable/unlisted fail closed to `.data`).
+func xaAirRawDataRoP(nm any) any {
+	return (stringp(nm) &&
+		(alEqual(nm, "rt_d_aes_rcon") ||
+			alEqual(nm, "rt_d_bit32") ||
+			alEqual(nm, "rt_d_blake2b_iv") ||
+			alEqual(nm, "rt_d_byte_strs") ||
+			alEqual(nm, "rt_d_crc32c_s8") ||
+			alEqual(nm, "rt_d_empty_map_raw") ||
+			alEqual(nm, "rt_d_f64_pow10") ||
+			alEqual(nm, "rt_d_hmac_consts") ||
+			alEqual(nm, "rt_d_keccak_rc") ||
+			alEqual(nm, "rt_d_lut_delim") ||
+			alEqual(nm, "rt_d_lut_ws") ||
+			alEqual(nm, "rt_d_mask8_idx") ||
+			alEqual(nm, "rt_d_mldsa_zeta") ||
+			alEqual(nm, "rt_d_mlkem_zeta") ||
+			alEqual(nm, "rt_d_pow10_16") ||
+			alEqual(nm, "rt_d_pq_mul_zeta") ||
+			alEqual(nm, "rt_d_pq_ntt_aux") ||
+			alEqual(nm, "rt_d_ryu_binv") ||
+			alEqual(nm, "rt_d_ryu_bsp") ||
+			alEqual(nm, "rt_d_ryu_cinv") ||
+			alEqual(nm, "rt_d_ryu_csp") ||
+			alEqual(nm, "rt_d_ryu_p5") ||
+			alEqual(nm, "rt_d_ryu_pow10_u64") ||
+			alEqual(nm, "rt_d_sha1_iv") ||
+			alEqual(nm, "rt_d_sha384_iv") ||
+			alEqual(nm, "rt_d_sha512_iv") ||
+			alEqual(nm, "rt_d_sha512_k") ||
+			alEqual(nm, "rt_d_sha_h0") ||
+			alEqual(nm, "rt_d_sha_k") ||
+			alEqual(nm, "rt_d_sha_k64") ||
+			alEqual(nm, "rt_d_simd_atom_k") ||
+			alEqual(nm, "rt_d_simd_delim") ||
+			alEqual(nm, "rt_d_simd_hmask") ||
+			alEqual(nm, "rt_d_simd_html") ||
+			alEqual(nm, "rt_d_simd_ws") ||
+			alEqual(nm, "rt_d_w1f_crc32_ieee_s8") ||
+			alEqual(nm, "rt_d_w1f_crc32_ieee_t0") ||
+			alEqual(nm, "rt_d_w1f_crc32c_tab") ||
+			alEqual(nm, "rt_d_w1n_i100_strs") ||
+			alEqual(nm, "rt_d_w1n_p5div") ||
+			alEqual(nm, "rt_d_w1n_ryu_hot_inv") ||
+			alEqual(nm, "rt_d_w1n_ryu_hot_pos") ||
+			alEqual(nm, "rt_d_w1r5_qrecip") ||
+			alEqual(nm, "rt_d_w1s_pl_delim") ||
+			alEqual(nm, "rt_d_w2p_lc256") ||
+			alEqual(nm, "rt_d_w2p_mask8") ||
+			alEqual(nm, "rt_d_w2p_nsec_lbl_c") ||
+			alEqual(nm, "rt_d_w2p_nsec_lbl_s") ||
+			alEqual(nm, "rt_d_w2p_nsec_magic") ||
+			alEqual(nm, "acr_d_down_error") ||
+			alEqual(nm, "acr_d_down_normal") ||
+			alEqual(nm, "acr_d_node_lbl_c") ||
+			alEqual(nm, "acr_d_node_lbl_s") ||
+			alEqual(nm, "acr_d_node_magic") ||
+			alEqual(nm, "acr_d_probe_bytes")))
+}
+
+// True when a symbol/reloc section tag denotes `.rodata`.
+func xaObjRodataSecP(sec any) any {
+	return (alEq(sec, alSym("rodata")) || alEqual(sec, "rodata"))
+}
+
+// Strict read-only symbol classifier: 0 (mutable/unlisted), 1 (1B), 2 (preserve align), 8 (8B), or 16 (16B).
+// local
+func xaObjRoSymCls(nm any) any {
+	if (!stringp(nm)) {
+		return 0
+	} else {
+		n := alLen(nm)
+		if (((n >= 6) &&
+				(alTruthy(stringEqAt(nm, 0, "xsymp_")) ||
+					alTruthy(stringEqAt(nm, 0, "xsymn_")) ||
+					alTruthy(stringEqAt(nm, 0, "xbign_")) ||
+					alTruthy(stringEqAt(nm, 0, "rt_js_")))) ||
+			((n >= 4) && alTruthy(stringEqAt(nm, 0, "xen_"))) ||
+			((n >= 7) && alTruthy(stringEqAt(nm, 0, "m4b_fl_"))) ||
+			((n >= 8) &&
+				(alTruthy(stringEqAt(nm, 0, "m4b_str_")) ||
+					alTruthy(stringEqAt(nm, 0, "m4b_env_")) ||
+					alTruthy(stringEqAt(nm, 0, "a64_str_")))) ||
+			((n >= 9) && alTruthy(stringEqAt(nm, 0, "m4b_cstr_")))) {
+			return 1
+		} else if (((n >= 10) && alTruthy(stringEqAt(nm, 0, "m4b_shani_"))) ||
+			(alEqual(nm, "a64_sha256_k64") ||
+				alEqual(nm, "Lr5pf_shuf") ||
+				alEqual(nm, "Lr5v_lpf_consts") ||
+				alEqual(nm, "Lr5vf_fl16") ||
+				alEqual(nm, "Lr5v_ntu_tab"))) {
+			return 16
+		} else if (((n >= 5) && alTruthy(stringEqAt(nm, 0, "xstr_"))) ||
+			((n >= 8) &&
+				(alTruthy(stringEqAt(nm, 0, "xbx_dfk_")) ||
+					alTruthy(stringEqAt(nm, 0, "xba_dfk_")) ||
+					alTruthy(stringEqAt(nm, 0, "m4b_msg_")))) ||
+			((n >= 9) &&
+				(alTruthy(stringEqAt(nm, 0, "xbx_df64_")) ||
+					alTruthy(stringEqAt(nm, 0, "xba_df64_")) ||
+					alTruthy(stringEqAt(nm, 0, "xbx_vb16_")))) ||
+			((n >= 10) && alTruthy(stringEqAt(nm, 0, "a64_d_msg_"))) ||
+			alEqual(nm, "rt_str_empty")) {
+			return 8
+		} else if ((n >= 7) && (alTruthy(stringEqAt(nm, 0, "xbx_dr_")) || alTruthy(stringEqAt(nm, 0, "xba_dr_")))) {
+			return 2
+		} else {
+			return 0
+		}
+	}
+}
+
+// Maximum required alignment across all alias symbols sharing a `.rodata` span at `orig-off`.
+// local
+func xaObjRoSpanAlign(nms any, origOff any, cur any) any {
+	if (nms == nil) {
+		return cur
+	} else {
+		oa := func() any {
+			if ((origOff & 15) == 0) {
+				return 16
+			} else if ((origOff & 7) == 0) {
+				return 8
+			} else if ((origOff & 3) == 0) {
+				return 4
+			} else if ((origOff & 1) == 0) {
+				return 2
+			} else {
+				return 1
+			}
+		}()
+		c := xaObjRoSymCls(alHead(nms))
+		a := func() any {
+			if (c == 1) {
+				return 1
+			} else if (c == 16) {
+				return 16
+			} else if (c == 8) {
+				if (oa > 8) {
+					return oa
+				} else {
+					return 8
+				}
+			} else {
+				return oa
+			}
+		}()
+		return xaObjRoSpanAlign(alTail(nms), origOff, func() any { if (a > cur) { return a }; return cur }())
+	}
+}
+
+// Scan local-defs for `'data` offset groups `off -> (non-ro-p . names)`, `sym-off-m`, max declared end `sz-end-m`, and `end-p`.
+// local
+func xaObjRoScanLocals(defs any, dataSz any, offM any, symOffM any, szEndM any, offs any, anyRo any, endP any) any {
+	if (defs == nil) {
+		if alTruthy(anyRo) {
+			return []any{offM, symOffM, szEndM, offs, endP}
+		} else {
+			return nil
+		}
+	} else {
+		d := alHead(defs)
+		nm := xaObjSymName(d)
+		sec := xaObjSymSec(d)
+		off := xaObjSymOff(d)
+		sz := xaObjSymSize(d)
+		if alTruthy(xaObjRodataSecP(sec)) {
+			return nil
+		} else if (!(alEq(sec, alSym("data")) || alEqual(sec, "data"))) {
+			return xaObjRoScanLocals(alTail(defs), dataSz, offM, symOffM, szEndM, offs, anyRo, endP)
+		} else if ((!stringp(nm)) ||
+			(!numberp(off)) ||
+			f64p(off) ||
+			(!numberp(sz)) ||
+			f64p(sz) ||
+			(off < 0) ||
+			(off > dataSz) ||
+			(sz < 0) ||
+			((off + sz) > dataSz)) {
+			return nil
+		} else if (alHas(symOffM, nm) && (!(alGet(symOffM, nm) == off))) {
+			return nil
+		} else if (off == dataSz) {
+			return xaObjRoScanLocals(
+				alTail(defs),
+				dataSz,
+				offM,
+				alPut(symOffM, nm, off),
+				szEndM,
+				offs,
+				anyRo,
+				true,
+			)
+		} else {
+			roP := ((xaObjRoSymCls(nm) > 0) && (sz > 0))
+			prev := alGet(offM, off)
+			nonRo := alOr(
+				(!alTruthy(roP)),
+				func() any {
+					return alAnd(pairp(prev), func() any { return alHead(prev) })
+				},
+			)
+			nms := alCons(nm, func() any { if pairp(prev) { return alTail(prev) }; return nil }())
+			offs1 := func() any { if pairp(prev) { return offs }; return alCons(off, offs) }()
+			pe := alGet(szEndM, off)
+			ee := func() any { if (sz > 0) { return alWrap((off + sz)) }; return 0 }()
+			se1 := func() any { if ((ee > 0) && ((pe == nil) || (ee > pe))) { return alPut(szEndM, off, ee) }; return szEndM }()
+			return xaObjRoScanLocals(
+				alTail(defs),
+				dataSz,
+				alPut(offM, off, alCons(nonRo, nms)),
+				alPut(symOffM, nm, off),
+				se1,
+				offs1,
+				alOr(anyRo, func() any { return roP }),
+				endP,
+			)
+		}
+	}
+}
+
+// Pin `'data` global-defs and index global names into `rng-m` for boundary-range pinning.
+// local
+func xaObjRoScanGlobals(gdefs any, dataSz any, offM any, offs any, endP any, rngM any) any {
+	if (gdefs == nil) {
+		return []any{offM, offs, endP, rngM}
+	} else {
+		d := alHead(gdefs)
+		nm := xaObjSymName(d)
+		sec := xaObjSymSec(d)
+		off := xaObjSymOff(d)
+		sz := xaObjSymSize(d)
+		if alTruthy(xaObjRodataSecP(sec)) {
+			return nil
+		} else if (!(alEq(sec, alSym("data")) || alEqual(sec, "data"))) {
+			return xaObjRoScanGlobals(alTail(gdefs), dataSz, offM, offs, endP, rngM)
+		} else if ((!stringp(nm)) ||
+			(!numberp(off)) ||
+			f64p(off) ||
+			(!numberp(sz)) ||
+			f64p(sz) ||
+			(off < 0) ||
+			(off > dataSz) ||
+			(sz < 0) ||
+			((off + sz) > dataSz)) {
+			return nil
+		} else if (alHas(rngM, nm) && (!(alGet(rngM, nm) == off))) {
+			return nil
+		} else if (off == dataSz) {
+			return xaObjRoScanGlobals(alTail(gdefs), dataSz, offM, offs, true, alPut(rngM, nm, off))
+		} else {
+			prev := alGet(offM, off)
+			nms := func() any { if pairp(prev) { return alTail(prev) }; return nil }()
+			return xaObjRoScanGlobals(
+				alTail(gdefs),
+				dataSz,
+				alPut(offM, off, alCons(true, nms)),
+				func() any { if pairp(prev) { return offs }; return alCons(off, offs) }(),
+				endP,
+				alPut(rngM, nm, off),
+			)
+		}
+	}
+}
+
+// Build contiguous spans `#(off nxt ro-ok names)` over `[0, data-sz)` requiring certified `de > off`; unlabeled `[de, nxt)` stays in `.data`.
+// local
+func xaObjRoBuildSpans(offs any, dataSz any, offM any, szEndM any, endM any, acc any) any {
+	if (offs == nil) {
+		return alCons(reverse(acc), endM)
+	} else {
+		off := alHead(offs)
+		nxt := func() any { if pairp(alTail(offs)) { return alHead(alTail(offs)) }; return dataSz }()
+		grp := alGet(offM, off)
+		ro0 := (pairp(grp) && (!alTruthy(alHead(grp))) && pairp(alTail(grp)))
+		nms := func() any { if pairp(grp) { return alTail(grp) }; return nil }()
+		de := func() any { if alTruthy(ro0) { return alGet(szEndM, off) }; return nil }()
+		hasExt := (numberp(de) && (de > off))
+		if (alTruthy(ro0) && alTruthy(hasExt) && (de < nxt)) {
+			return xaObjRoBuildSpans(
+				alTail(offs),
+				dataSz,
+				offM,
+				szEndM,
+				alPut(alPut(endM, off, de), de, nxt),
+				alCons([]any{de, nxt, nil, nil}, alCons([]any{off, de, true, nms}, acc)),
+			)
+		} else {
+			return xaObjRoBuildSpans(
+				alTail(offs),
+				dataSz,
+				offM,
+				szEndM,
+				alPut(endM, off, nxt),
+				alCons([]any{off, nxt, alAnd(ro0, func() any { return hasExt }), nms}, acc),
+			)
+		}
+	}
+}
+
+// Collect sorted ascending `.data` reloc site offsets with bounds check, or `'bad`.
+// local
+func xaObjRoDrelOffs(drelocs any, dataSz any, acc any) any {
+	if (drelocs == nil) {
+		return xaObjElfSortInts(acc)
+	} else {
+		off := xaObjDrOff(alHead(drelocs))
+		if ((!numberp(off)) || f64p(off) || (off < 0) || ((off + 8) > dataSz)) {
+			return alSym("bad")
+		} else {
+			return xaObjRoDrelOffs(alTail(drelocs), dataSz, alCons(off, acc))
+		}
+	}
+}
+
+// Collect pinned `[off, off + sz)` intervals for `'data` symbols spanning past `nxt`.
+// local
+func xaObjRoPinSyms(defs any, endM any, dataSz any, pins any) any {
+	if (defs == nil) {
+		return pins
+	} else {
+		d := alHead(defs)
+		sec := xaObjSymSec(d)
+		if (!(alEq(sec, alSym("data")) || alEqual(sec, "data"))) {
+			return xaObjRoPinSyms(alTail(defs), endM, dataSz, pins)
+		} else {
+			off := xaObjSymOff(d)
+			sz := xaObjSymSize(d)
+			nxt := func() any { if (off < dataSz) { return alGet(endM, off) }; return dataSz }()
+			return xaObjRoPinSyms(
+				alTail(defs),
+				endM,
+				dataSz,
+				func() any { if ((sz > 0) && (alWrap((off + sz)) > nxt)) { return alCons(alCons(off, alWrap((off + sz))), pins) }; return pins }(),
+			)
+		}
+	}
+}
+
+// Pin `[start, end)` for one strict `(s1 s2 e1 e2)` boundary marker pair in `rng-m`; fails closed on unmatched side.
+// local
+func xaObjRoPinOne(s1 any, s2 any, e1 any, e2 any, rngM any, pins any) any {
+	if alEq(pins, alSym("bad")) {
+		return alSym("bad")
+	} else {
+		hs1 := alHas(rngM, s1)
+		hs2 := (stringp(s2) && alHas(rngM, s2))
+		hs := alOr(hs1, func() any { return hs2 })
+		he1 := alHas(rngM, e1)
+		he2 := (stringp(e2) && alHas(rngM, e2))
+		he := alOr(he1, func() any { return he2 })
+		if ((!alTruthy(hs)) && (!alTruthy(he))) {
+			return pins
+		} else if ((!alTruthy(hs)) || (!alTruthy(he))) {
+			return alSym("bad")
+		} else {
+			os1 := func() any { if alTruthy(hs1) { return alGet(rngM, s1) }; return nil }()
+			os2 := func() any { if alTruthy(hs2) { return alGet(rngM, s2) }; return nil }()
+			so := func() any {
+				if (alTruthy(hs1) && alTruthy(hs2)) {
+					if (os1 < os2) {
+						return os1
+					} else {
+						return os2
+					}
+				} else if alTruthy(hs1) {
+					return os1
+				} else {
+					return os2
+				}
+			}()
+			oe1 := func() any { if alTruthy(he1) { return alGet(rngM, e1) }; return nil }()
+			oe2 := func() any { if alTruthy(he2) { return alGet(rngM, e2) }; return nil }()
+			eo := func() any {
+				if (alTruthy(he1) && alTruthy(he2)) {
+					if (oe1 > oe2) {
+						return oe1
+					} else {
+						return oe2
+					}
+				} else if alTruthy(he1) {
+					return oe1
+				} else {
+					return oe2
+				}
+			}()
+			if (so > eo) {
+				return alSym("bad")
+			} else if (so < eo) {
+				return alCons(alCons(so, eo), pins)
+			} else {
+				return pins
+			}
+		}
+	}
+}
+
+// Byte access width for a `.text` reloc (`+w` load, `-w` store, `1` addr-only, `0` unknown/fail-closed).
+// local
+func xaObjRoTrelW(r any, ts any) any {
+	rk := xaObjTrKind(r)
+	off := xaObjTrOff(r)
+	d := func() any {
+		if (alEq(rk, alSym("x64-pc32")) || alEqual(rk, "x64-pc32")) {
+			return 0
+		} else if (alEq(rk, alSym("a64-adrp")) ||
+			alEqual(rk, "a64-adrp") ||
+			alEq(rk, alSym("a64-add-lo12")) ||
+			alEqual(rk, "a64-add-lo12")) {
+			return 1
+		} else if (alEq(rk, alSym("a64-ldst128-lo12")) || alEqual(rk, "a64-ldst128-lo12")) {
+			return 16
+		} else if (alEq(rk, alSym("a64-ldst64-lo12")) || alEqual(rk, "a64-ldst64-lo12")) {
+			return 8
+		} else if (alEq(rk, alSym("a64-ldst32-lo12")) || alEqual(rk, "a64-ldst32-lo12")) {
+			return 4
+		} else if (alEq(rk, alSym("a64-ldst16-lo12")) || alEqual(rk, "a64-ldst16-lo12")) {
+			return 2
+		} else if (alEq(rk, alSym("a64-ldst8-lo12")) || alEqual(rk, "a64-ldst8-lo12")) {
+			return 9
+		} else {
+			return -1
+		}
+	}()
+	if (d < 0) {
+		return 0
+	} else if (d == 0) {
+		if ((!stringp(ts)) || (!numberp(off)) || f64p(off) || (off < 3) || (alWrap((off + 4)) > alLen(ts))) {
+			return 0
+		} else {
+			b1 := alAt(ts, alWrap((off - 1)))
+			b2 := alAt(ts, alWrap((off - 2)))
+			b3 := alAt(ts, alWrap((off - 3)))
+			if (!((b1 & 199) == 5)) {
+				return 0
+			} else if ((b2 == 141) && ((b3 == 72) || (b3 == 76))) {
+				return 1
+			} else if ((b2 == 139) && ((b3 == 72) || (b3 == 76))) {
+				return 8
+			} else if ((b2 == 137) && ((b3 == 72) || (b3 == 76))) {
+				return -8
+			} else if ((b2 == 111) &&
+				(b3 == 15) &&
+				(off >= 4) &&
+				((alAt(ts, alWrap((off - 4))) == 243) ||
+					((off >= 5) && (alAt(ts, alWrap((off - 4))) == 68) && (alAt(ts, alWrap((off - 5))) == 243)))) {
+				return 16
+			} else {
+				return 0
+			}
+		}
+	} else if (d == 1) {
+		return 1
+	} else {
+		w := func() any { if (d == 9) { return 1 }; return d }()
+		if ((!stringp(ts)) ||
+			(!numberp(off)) ||
+			f64p(off) ||
+			(off < 0) ||
+			(!((off & 3) == 0)) ||
+			(alWrap((off + 4)) > alLen(ts))) {
+			return 0
+		} else {
+			b2 := alAt(ts, alWrap((off + 2)))
+			b3 := alAt(ts, alWrap((off + 3)))
+			opc := alShr(b2, 6)
+			if ((w == 16) && (b3 == 61)) {
+				if (opc == 3) {
+					return 16
+				} else if (opc == 2) {
+					return -16
+				} else {
+					return 0
+				}
+			} else if ((w == 8) && ((b3 == 249) || (b3 == 253))) {
+				if (opc == 0) {
+					return -8
+				} else if (opc == 1) {
+					return 8
+				} else {
+					return 0
+				}
+			} else if ((w == 4) && ((b3 == 185) || (b3 == 189))) {
+				if (opc == 0) {
+					return -4
+				} else if ((opc == 1) || ((b3 == 185) && (opc == 2))) {
+					return 4
+				} else {
+					return 0
+				}
+			} else if ((w == 2) && ((b3 == 121) || (b3 == 125))) {
+				if (opc == 0) {
+					return -2
+				} else if ((opc == 1) || ((b3 == 121) && (opc >= 2))) {
+					return 2
+				} else {
+					return 0
+				}
+			} else if ((w == 1) && ((b3 == 57) || (b3 == 61))) {
+				if (opc == 0) {
+					return -1
+				} else if ((opc == 1) || ((b3 == 57) && (opc >= 2))) {
+					return 1
+				} else {
+					return 0
+				}
+			} else {
+				return 0
+			}
+		}
+	}
+}
+
+// Collect out-of-span/write `'data` reloc pins (checking full load/store access width) and mark mod-16 offsets in `mod16-m`.
+// local
+func xaObjRoPinRels(rels any, isTrel any, ts any, symOffM any, endM any, dataSz any, pins any, mod16M any) any {
+	if (rels == nil) {
+		return alCons(pins, mod16M)
+	} else {
+		r := alHead(rels)
+		skind := func() any { if alTruthy(isTrel) { return xaObjTrSkind(r) }; return xaObjDrSkind(r) }()
+		if (!(alEq(skind, alSym("data")) || alEqual(skind, "data"))) {
+			return xaObjRoPinRels(alTail(rels), isTrel, ts, symOffM, endM, dataSz, pins, mod16M)
+		} else {
+			sname := func() any { if alTruthy(isTrel) { return xaObjTrSname(r) }; return xaObjDrSname(r) }()
+			add := func() any { if alTruthy(isTrel) { return xaObjTrAddend(r) }; return xaObjDrAddend(r) }()
+			soff := alGet(symOffM, sname)
+			rawW := func() any { if alTruthy(isTrel) { return xaObjRoTrelW(r, ts) }; return 1 }()
+			if ((soff == nil) ||
+				(rawW == 0) ||
+				(!numberp(add)) ||
+				f64p(add) ||
+				(add < -2147483648) ||
+				(add > 2147483647)) {
+				return alSym("bad")
+			} else {
+				send := func() any { if (soff < dataSz) { return alGet(endM, soff) }; return dataSz }()
+				slen := alWrap((send - soff))
+				wrP := (rawW < 0)
+				accW := func() any { if alTruthy(wrP) { return alWrap((0 - rawW)) }; return rawW }()
+				m1 := func() any { if ((!(add == 0)) || ((!alTruthy(wrP)) && (accW > 1))) { return alPut(mod16M, soff, true) }; return mod16M }()
+				if ((!alTruthy(wrP)) &&
+					(((add == 0) && (accW == 1)) || ((add >= 0) && (alWrap((add + accW)) <= slen)))) {
+					return xaObjRoPinRels(alTail(rels), isTrel, ts, symOffM, endM, dataSz, pins, m1)
+				} else {
+					tgt := alWrap((soff + add))
+					lo0 := func() any { if (tgt < soff) { return tgt }; return soff }()
+					lo := func() any { if (lo0 < 0) { return 0 }; return lo0 }()
+					hi0 := alWrap((tgt + accW))
+					hi1 := func() any { if (hi0 > send) { return hi0 }; return send }()
+					hi := func() any { if (hi1 > dataSz) { return dataSz }; return hi1 }()
+					return xaObjRoPinRels(
+						alTail(rels),
+						isTrel,
+						ts,
+						symOffM,
+						endM,
+						dataSz,
+						func() any { if (lo < hi) { return alCons(alCons(lo, hi), pins) }; return pins }(),
+						m1,
+					)
+				}
+			}
+		}
+	}
+}
+
+// Merge two ascending `(lo . hi)` pin interval lists.
+// local
+func xaObjRoMergePins(a any, b any, acc any) any {
+	if (a == nil) {
+		return xaRevPrepend(acc, b)
+	} else if (b == nil) {
+		return xaRevPrepend(acc, a)
+	} else if (alHead(alHead(a)) <= alHead(alHead(b))) {
+		return xaObjRoMergePins(alTail(a), b, alCons(alHead(a), acc))
+	} else {
+		return xaObjRoMergePins(a, alTail(b), alCons(alHead(b), acc))
+	}
+}
+
+// Pairwise merge pass over sorted `(lo . hi)` pin interval runs.
+// local
+func xaObjRoMergePinRuns(runs any, acc any) any {
+	if (runs == nil) {
+		return reverse(acc)
+	} else if (alTail(runs) == nil) {
+		return reverse(alCons(alHead(runs), acc))
+	} else {
+		return xaObjRoMergePinRuns(
+			alTail(alTail(runs)),
+			alCons(xaObjRoMergePins(alHead(runs), alHead(alTail(runs)), nil), acc),
+		)
+	}
+}
+
+// Bottom-up O(P log P) merge sort of `(lo . hi)` pin intervals ascending by `lo`.
+// local
+func xaObjRoSortPins(runs any) any {
+	if (runs == nil) {
+		return nil
+	} else if (alTail(runs) == nil) {
+		return alHead(runs)
+	} else {
+		return xaObjRoSortPins(xaObjRoMergePinRuns(runs, nil))
+	}
+}
+
+// True when `nms` contains any `xsymp_` (or `xsymn_` when `pfx-only` is nil) packed symbol-table label.
+// local
+func xaObjRoSymrunNmsP(nms any, pfxOnly any) any {
+	if (nms == nil) {
+		return nil
+	} else if (stringp(alHead(nms)) &&
+		(alLen(alHead(nms)) >= 6) &&
+		alTruthy(stringEqAt(alHead(nms), 0, "xsymp_"))) {
+		return true
+	} else if ((!alTruthy(pfxOnly)) &&
+		stringp(alHead(nms)) &&
+		(alLen(alHead(nms)) >= 6) &&
+		alTruthy(stringEqAt(alHead(nms), 0, "xsymn_"))) {
+		return true
+	} else {
+		return xaObjRoSymrunNmsP(alTail(nms), pfxOnly)
+	}
+}
+
+// Find `[lo, hi)` bounding the packed `xsymp_*..xsymn_*` run when `xsymp_` is present (`nil` otherwise).
+// local
+func xaObjRoSymrunBounds(spans any, hasP any, lo any, hi any) any {
+	if (spans == nil) {
+		if (alTruthy(hasP) && (lo >= 0) && (lo < hi)) {
+			return alCons(lo, hi)
+		} else {
+			return nil
+		}
+	} else {
+		sp := alHead(spans)
+		off := alAt(sp, 0)
+		nxt := alAt(sp, 1)
+		nms := alAt(sp, 3)
+		isP := xaObjRoSymrunNmsP(nms, true)
+		isS := alOr(isP, func() any { return xaObjRoSymrunNmsP(nms, nil) })
+		return xaObjRoSymrunBounds(
+			alTail(spans),
+			alOr(hasP, func() any { return isP }),
+			func() any { if (alTruthy(isS) && ((lo < 0) || (off < lo))) { return off }; return lo }(),
+			func() any { if (alTruthy(isS) && (nxt > hi)) { return nxt }; return hi }(),
+		)
+	}
+}
+
+// True when every span intersecting `[lo, hi)` moves atomically to `.rodata` with 0 inter-span alignment padding.
+// local
+func xaObjRoSymrunOkP(spans any, lo any, hi any, droffs any, pins any, pinHi any, mod16M any, firstP any) any {
+	if (spans == nil) {
+		return true
+	} else {
+		sp := alHead(spans)
+		off := alAt(sp, 0)
+		nxt := alAt(sp, 1)
+		ro0 := alAt(sp, 2)
+		nms := alAt(sp, 3)
+		dr1 := xaObjRoAdvDroffs(droffs, off)
+		ap := xaObjRoAdvPins(pins, nxt, pinHi)
+		pins1 := alHead(ap)
+		pinHi1 := alTail(ap)
+		if (nxt <= lo) {
+			return xaObjRoSymrunOkP(alTail(spans), lo, hi, dr1, pins1, pinHi1, mod16M, firstP)
+		} else if (off >= hi) {
+			return true
+		} else if (alTruthy(ro0) &&
+			(!(pairp(dr1) && (alHead(dr1) < nxt))) &&
+			(!(pinHi1 > off)) &&
+			(alTruthy(firstP) || ((!(alHas(mod16M, off))) && (xaObjRoSpanAlign(nms, off, 1) == 1)))) {
+			return xaObjRoSymrunOkP(alTail(spans), lo, hi, dr1, pins1, pinHi1, mod16M, nil)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Advance sorted ascending `(lo . hi)` pin intervals with `lo < nxt`, updating running `pin-hi`.
+// local
+func xaObjRoAdvPins(pins any, nxt any, pinHi any) any {
+	if (pairp(pins) && (alHead(alHead(pins)) < nxt)) {
+		hi := alTail(alHead(pins))
+		return xaObjRoAdvPins(alTail(pins), nxt, func() any { if (hi > pinHi) { return hi }; return pinHi }())
+	} else {
+		return alCons(pins, pinHi)
+	}
+}
+
+// Advance sorted ascending `.data` relocation site offsets past entries ending at or before `off`.
+// local
+func xaObjRoAdvDroffs(droffs any, off any) any {
+	if (pairp(droffs) && (alWrap((alHead(droffs) + 8)) <= off)) {
+		return xaObjRoAdvDroffs(alTail(droffs), off)
+	} else {
+		return droffs
+	}
+}
+
+// Partition spans into `.rodata` and `.data` chunks in one O(N + R + P) sweep with mod-16 congruence & required alignment.
+// local
+func xaObjRoPartition(spans any, dataStr any, droffs any, pins any, pinHi any, mod16M any, roPos any, daPos any, roCh any, daCh any, movedM any, keptM any, keptIvs any, endP any, dataSz any) any {
+	if (spans == nil) {
+		endPad := func() any { if alTruthy(endP) { return (alWrap((alWrap(((dataSz & 15) - (daPos & 15))) + 16)) & 15) }; return 0 }()
+		daCh1 := func() any { if (endPad > 0) { return alCons(xaObjElfZerosStr(endPad), daCh) }; return daCh }()
+		return []any{
+			func() any { if (roCh == nil) { return "" }; return bytesConcat(reverse(roCh)) }(),
+			func() any { if (daCh1 == nil) { return "" }; return bytesConcat(reverse(daCh1)) }(),
+			alWrap((daPos + endPad)),
+			movedM,
+			keptM,
+			alApply(vec, reverse(keptIvs)),
+		}
+	} else {
+		sp := alHead(spans)
+		off := alAt(sp, 0)
+		nxt := alAt(sp, 1)
+		ro0 := alAt(sp, 2)
+		nms := alAt(sp, 3)
+		dr1 := xaObjRoAdvDroffs(droffs, off)
+		ap := xaObjRoAdvPins(pins, nxt, pinHi)
+		pins1 := alHead(ap)
+		pinHi1 := alTail(ap)
+		slen := alWrap((nxt - off))
+		slice := alSub(dataStr, off, nxt)
+		moveP := alAnd(ro0, func() any { return ((!(pairp(dr1) && (alHead(dr1) < nxt))) && (!(pinHi1 > off))) })
+		if alTruthy(moveP) {
+			roAl := func() any { if alHas(mod16M, off) { return alWrap((roPos + (alWrap((alWrap(((off & 15) - (roPos & 15))) + 16)) & 15))) }; return xaObjElfAlign(roPos, xaObjRoSpanAlign(nms, off, 1)) }()
+			pad := alWrap((roAl - roPos))
+			ch1 := func() any { if (pad > 0) { return alCons(slice, alCons(xaObjElfZerosStr(pad), roCh)) }; return alCons(slice, roCh) }()
+			return xaObjRoPartition(
+				alTail(spans),
+				dataStr,
+				dr1,
+				pins1,
+				pinHi1,
+				mod16M,
+				alWrap((roAl + slen)),
+				daPos,
+				ch1,
+				daCh,
+				alPut(movedM, off, roAl),
+				keptM,
+				keptIvs,
+				endP,
+				dataSz,
+			)
+		} else {
+			pad := (alWrap((alWrap(((off & 15) - (daPos & 15))) + 16)) & 15)
+			daAl := alWrap((daPos + pad))
+			ch1 := func() any { if (pad > 0) { return alCons(slice, alCons(xaObjElfZerosStr(pad), daCh)) }; return alCons(slice, daCh) }()
+			return xaObjRoPartition(
+				alTail(spans),
+				dataStr,
+				dr1,
+				pins1,
+				pinHi1,
+				mod16M,
+				roPos,
+				alWrap((daAl + slen)),
+				roCh,
+				ch1,
+				movedM,
+				alPut(keptM, off, daAl),
+				alCons([]any{off, nxt, daAl}, keptIvs),
+				endP,
+				dataSz,
+			)
+		}
+	}
+}
+
+// Rewrite `'data` symbol definitions to `'rodata` or remapped `'data` offsets and collect moved symbol names.
+// local
+func xaObjRoRemapSyms(defs any, dataSz any, daSz any, movedM any, keptM any, roSet any, acc any) any {
+	if (defs == nil) {
+		return alCons(reverse(acc), roSet)
+	} else {
+		d := alHead(defs)
+		sec := xaObjSymSec(d)
+		if (!(alEq(sec, alSym("data")) || alEqual(sec, "data"))) {
+			return xaObjRoRemapSyms(alTail(defs), dataSz, daSz, movedM, keptM, roSet, alCons(d, acc))
+		} else {
+			nm := xaObjSymName(d)
+			off := xaObjSymOff(d)
+			sz := xaObjSymSize(d)
+			tail := xaObjBssDrop(d, 4)
+			if (off == dataSz) {
+				return xaObjRoRemapSyms(
+					alTail(defs),
+					dataSz,
+					daSz,
+					movedM,
+					keptM,
+					roSet,
+					alCons(alCons(nm, alCons(alSym("data"), alCons(daSz, alCons(0, tail)))), acc),
+				)
+			} else if alHas(movedM, off) {
+				return xaObjRoRemapSyms(
+					alTail(defs),
+					dataSz,
+					daSz,
+					movedM,
+					keptM,
+					alPut(roSet, nm, true),
+					alCons(alCons(nm, alCons(alSym("rodata"), alCons(alGet(movedM, off), alCons(sz, tail)))), acc),
+				)
+			} else {
+				return xaObjRoRemapSyms(
+					alTail(defs),
+					dataSz,
+					daSz,
+					movedM,
+					keptM,
+					roSet,
+					alCons(alCons(nm, alCons(alSym("data"), alCons(alGet(keptM, off), alCons(sz, tail)))), acc),
+				)
+			}
+		}
+	}
+}
+
+// Rewrite `.text` relocation section kinds from `'data` -> `'rodata` for moved targets.
+// local
+func xaObjRoRemapTrels(trels any, roSet any, acc any) any {
+	if (trels == nil) {
+		return reverse(acc)
+	} else {
+		r := alHead(trels)
+		skind := xaObjTrSkind(r)
+		sname := xaObjTrSname(r)
+		return xaObjRoRemapTrels(
+			alTail(trels),
+			roSet,
+			alCons(func() any {
+				if ((alEq(skind, alSym("data")) || alEqual(skind, "data")) && alHas(roSet, sname)) {
+					return xaObjMkTreloc(
+						xaObjTrOff(r),
+						xaObjTrKind(r),
+						alSym("rodata"),
+						sname,
+						xaObjTrAddend(r),
+						xaObjTrNextoff(r),
+					)
+				} else {
+					return r
+				}
+			}(), acc),
+		)
+	}
+}
+
+// Binary search `kept-ivs` (`#(orig-off orig-nxt new-da-off)`) for the kept `.data` span containing `off`.
+// local
+func xaObjRoFindIv(ivs any, off any, lo any, hi any) any {
+	if (lo > hi) {
+		panic(alCat("ro-split: unmapped drel ", alStr(off)))
+	} else {
+		mid := alShr(alWrap((lo + hi)), 1)
+		iv := alAt(ivs, mid)
+		if (off < alAt(iv, 0)) {
+			return xaObjRoFindIv(ivs, off, lo, alWrap((mid - 1)))
+		} else if (off >= alAt(iv, 1)) {
+			return xaObjRoFindIv(ivs, off, alWrap((mid + 1)), hi)
+		} else {
+			return iv
+		}
+	}
+}
+
+// Remap `.data` relocation site offsets into compacted `.data` and update moved target `skind` to `'rodata`.
+// local
+func xaObjRoRemapDrels(drels any, keptIvs any, nIvs any, roSet any, acc any) any {
+	if (drels == nil) {
+		return reverse(acc)
+	} else {
+		r := alHead(drels)
+		off := xaObjDrOff(r)
+		iv := xaObjRoFindIv(keptIvs, off, 0, alWrap((nIvs - 1)))
+		noff := alWrap((alAt(iv, 2) + alWrap((off - alAt(iv, 0)))))
+		skind := xaObjDrSkind(r)
+		sname := xaObjDrSname(r)
+		nskind := func() any { if ((alEq(skind, alSym("data")) || alEqual(skind, "data")) && alHas(roSet, sname)) { return alSym("rodata") }; return skind }()
+		return xaObjRoRemapDrels(
+			alTail(drels),
+			keptIvs,
+			nIvs,
+			roSet,
+			alCons(xaObjMkDreloc(noff, nskind, sname, xaObjDrAddend(r)), acc),
+		)
+	}
+}
+
+// Partition provably immutable, relocation-free static data into `(rodata-str . new-bundle)` for ELF64/Mach-O64/PE-COFF
+// in O(N log N + D log K + P log P); one-shot pass requiring whole-bundle `'ro-split-ok` (field 18) from trusted lowering.
+func xaObjSplitRodataBundle(bundle any) any {
+	dataStr := xaObjElfPayloadStr(xaObjBData(bundle))
+	dataSz := alLen(dataStr)
+	if ((dataSz <= 0) || (!((xaListLen(bundle) > 18) && alEq(nth(18, bundle), alSym("ro-split-ok"))))) {
+		return alCons("", bundle)
+	} else {
+		locals := xaObjBLocals(bundle)
+		globals := xaObjBGlobals(bundle)
+		trelocs := xaObjBTrelocs(bundle)
+		drelocs := xaObjBDrelocs(bundle)
+		sc := xaObjRoScanLocals(locals, dataSz, map[any]any{}, map[any]any{}, map[any]any{}, nil, nil, nil)
+		if (sc == nil) {
+			return alCons("", bundle)
+		} else {
+			gc := xaObjRoScanGlobals(globals, dataSz, nth(0, sc), nth(3, sc), nth(4, sc), nth(1, sc))
+			if (gc == nil) {
+				return alCons("", bundle)
+			} else {
+				offs0 := xaObjElfSortInts(nth(1, gc))
+				offs := func() any { if (pairp(offs0) && (alHead(offs0) > 0)) { return alCons(0, offs0) }; return offs0 }()
+				spRes := xaObjRoBuildSpans(offs, dataSz, nth(0, gc), nth(2, sc), map[any]any{}, nil)
+				spans := alHead(spRes)
+				endM := alTail(spRes)
+				droffs := xaObjRoDrelOffs(drelocs, dataSz, nil)
+				symOffM := nth(1, sc)
+				p0 := func() any {
+					if alEq(droffs, alSym("bad")) {
+						return alSym("bad")
+					} else {
+						rm := nth(3, gc)
+						ps := xaObjRoPinSyms(globals, endM, dataSz, xaObjRoPinSyms(locals, endM, dataSz, nil))
+						__th_1 := ps
+						__th_2 := xaObjRoPinOne(
+							"rt_static_roots_start",
+							"a64_static_roots_start",
+							"rt_static_roots_end",
+							nil,
+							rm,
+							__th_1,
+						)
+						__th_3 := xaObjRoPinOne("xa_user_globals_start", nil, "xa_user_globals_end", nil, rm, __th_2)
+						__th_4 := xaObjRoPinOne("xa_const_globals_start", nil, "xa_const_globals_end", nil, rm, __th_3)
+						__th_5 := xaObjRoPinOne("xa_mut_globals_start", nil, "xa_mut_globals_end", nil, rm, __th_4)
+						return xaObjRoPinOne("rt_cli_argc", nil, "rt_peer_lock", "rt_semi_size", rm, __th_5)
+					}
+				}()
+				textStr := func() any { if (trelocs == nil) { return "" }; return xaObjElfPayloadStr(xaObjBText(bundle)) }()
+				r1 := func() any { if alEq(p0, alSym("bad")) { return alSym("bad") }; return xaObjRoPinRels(trelocs, true, textStr, symOffM, endM, dataSz, p0, map[any]any{}) }()
+				r2 := func() any { if alEq(r1, alSym("bad")) { return alSym("bad") }; return xaObjRoPinRels(drelocs, nil, "", symOffM, endM, dataSz, alHead(r1), alTail(r1)) }()
+				if alEq(r2, alSym("bad")) {
+					return alCons("", bundle)
+				} else {
+					pins0 := xaObjRoSortPins(xaObjElfSingletons(alHead(r2), nil))
+					sr := xaObjRoSymrunBounds(spans, nil, -1, 0)
+					pins := func() any {
+						if (pairp(sr) &&
+							(!(alTruthy(xaObjRoSymrunOkP(spans, alHead(sr), alTail(sr), droffs, pins0, 0, alTail(r2), true))))) {
+							return xaObjRoSortPins(xaObjElfSingletons(alCons(sr, alHead(r2)), nil))
+						} else {
+							return pins0
+						}
+					}()
+					pr := xaObjRoPartition(
+						spans,
+						dataStr,
+						droffs,
+						pins,
+						0,
+						alTail(r2),
+						0,
+						0,
+						nil,
+						nil,
+						map[any]any{},
+						map[any]any{},
+						nil,
+						nth(2, gc),
+						dataSz,
+					)
+					roStr := nth(0, pr)
+					daStr := nth(1, pr)
+					if (alLen(roStr) == 0) {
+						return alCons("", bundle)
+					} else {
+						daSz := nth(2, pr)
+						movedM := nth(3, pr)
+						keptM := nth(4, pr)
+						keptIvs := nth(5, pr)
+						lr := xaObjRoRemapSyms(locals, dataSz, daSz, movedM, keptM, map[any]any{}, nil)
+						gr := xaObjRoRemapSyms(globals, dataSz, daSz, movedM, keptM, alTail(lr), nil)
+						roSet := alTail(gr)
+						trels1 := xaObjRoRemapTrels(trelocs, roSet, nil)
+						drels1 := func() any { if (drelocs == nil) { return nil }; return xaObjRoRemapDrels(drelocs, keptIvs, alLen(keptIvs), roSet, nil) }()
+						tail0 := xaObjBssDrop(bundle, 15)
+						nb := xaAppendFast(
+							xaObjMkBundle(
+								xaObjBArch(bundle),
+								xaObjBOs(bundle),
+								xaObjBFmt(bundle),
+								xaObjBLibP(bundle),
+								xaObjBLibPfx(bundle),
+								xaObjBMinos(bundle),
+								xaObjBSdk(bundle),
+								xaObjBText(bundle),
+								daStr,
+								xaObjBBss(bundle),
+								trels1,
+								drels1,
+								alHead(lr),
+								alHead(gr),
+								xaObjBExts(bundle),
+							),
+							func() any { if pairp(tail0) { return alCons(alHead(tail0), func() any { if pairp(alTail(tail0)) { return alCons(alHead(alTail(tail0)), func() any { if pairp(alTail(alTail(tail0))) { return []any{alHead(alTail(alTail(tail0)))} }; return nil }()) }; return nil }()) }; return nil }(),
+						)
+						return alCons(roStr, nb)
+					}
+				}
+			}
+		}
+	}
+}
+
 // Build `.shstrtab` bytes and section-name offset table for executable section `text-sec-name` (default `".text"`).
 // local
-func xaObjElfBuildShstr(textSecName any, leafP any) any {
+func xaObjElfBuildShstr(textSecName any, roP any, leafP any) any {
 	rtName := alCat(".rela", textSecName)
 	oText := 1
 	oData := alWrap((oText + alWrap((alLen(textSecName) + 1))))
@@ -1165,7 +2289,9 @@ func xaObjElfBuildShstr(textSecName any, leafP any) any {
 	oStr := alWrap((oSym + 8))
 	oShstr := alWrap((oStr + 8))
 	oGnu := alWrap((oShstr + 10))
-	shstrRev := func() any {
+	oRo := alWrap((oGnu + 16))
+	oLeaf := func() any { if alTruthy(roP) { return alWrap((oRo + 8)) }; return oRo }()
+	r0 := func() any {
 		__th_1 := []any{0}
 		__th_2 := xaObjElfPushCstr(textSecName, __th_1)
 		__th_3 := xaObjElfPushCstr(".data", __th_2)
@@ -1177,14 +2303,10 @@ func xaObjElfBuildShstr(textSecName any, leafP any) any {
 		__th_9 := xaObjElfPushCstr(".shstrtab", __th_8)
 		return xaObjElfPushCstr(".note.GNU-stack", __th_9)
 	}()
-	oLeaf := alWrap((oGnu + 16))
-	shstrStr := xaObjElfBlistStrLoop(
-		reverse(func() any { if alTruthy(leafP) { return xaObjElfPushCstr(".note.alien.leaf", shstrRev) }; return shstrRev }()),
-		nil,
-		0,
-		nil,
-	)
-	return []any{shstrStr, oText, oData, oBss, oRt, oRd, oSym, oStr, oShstr, oGnu, oLeaf}
+	r1 := func() any { if alTruthy(roP) { return xaObjElfPushCstr(".rodata", r0) }; return r0 }()
+	r2 := func() any { if alTruthy(leafP) { return xaObjElfPushCstr(".note.alien.leaf", r1) }; return r1 }()
+	shstrStr := xaObjElfBlistStrLoop(reverse(r2), nil, 0, nil)
+	return []any{shstrStr, oText, oData, oBss, oRt, oRd, oSym, oStr, oShstr, oGnu, oLeaf, oRo}
 }
 
 // Extract optional tail metadata slot `(text-sec-name text-align explicit-sizes-map)` from `bundle`, defaulting to `(".text" 64 nil)`.
@@ -1198,21 +2320,25 @@ func xaObjElfTailMeta(bundle any) any {
 	return []any{sec, al, szm}
 }
 
-// Map ELF64 section index (1, 2, 3) back to its logical section name for mismatch diagnostics.
+// Map ELF64 section index (1, 2, 3, 4) back to its logical section name for mismatch diagnostics.
 // local
 func xaObjElfShndxName(shndx any) any {
 	if (shndx == 1) {
 		return "text"
 	} else if (shndx == 2) {
 		return "data"
-	} else {
+	} else if (shndx == 3) {
 		return "bss"
+	} else if (shndx == 4) {
+		return "rodata"
+	} else {
+		return alStr(shndx)
 	}
 }
 
 // Single-pass local symbol indexer: validates bounds, stores `name -> (shndx . off)` in `m`, and collects code-entry func offsets.
 // local
-func xaObjElfIndexLocalsFast(defs any, textSz any, dataSz any, bssSz any, m any, foffs any) any {
+func xaObjElfIndexLocalsFast(defs any, textSz any, dataSz any, bssSz any, roSz any, m any, foffs any) any {
 	if (defs == nil) {
 		return alCons(m, foffs)
 	} else {
@@ -1231,12 +2357,16 @@ func xaObjElfIndexLocalsFast(defs any, textSz any, dataSz any, bssSz any, m any,
 				return textSz
 			} else if (shndx == 2) {
 				return dataSz
-			} else {
+			} else if (shndx == 3) {
 				return bssSz
+			} else {
+				return roSz
 			}
 		}()
 		if (xaObjSymNameValidP(nm) == nil) {
 			panic("xa-obj-elf-emit: local symbol name must be non-empty and contain no NUL bytes")
+		} else if ((shndx == 4) && (roSz <= 0)) {
+			panic(alCat("xa-obj-elf-emit: rodata symbol without .rodata payload: ", nm))
 		} else if ((off < 0) || (off > lim) || (sz < 0) || ((off + sz) > lim)) {
 			panic(alCat("xa-obj-elf-emit: local symbol out of section bounds: ", nm))
 		} else {
@@ -1246,6 +2376,7 @@ func xaObjElfIndexLocalsFast(defs any, textSz any, dataSz any, bssSz any, m any,
 				textSz,
 				dataSz,
 				bssSz,
+				roSz,
 				alPut(m, nm, alCons(shndx, off)),
 				foffs1,
 			)
@@ -1255,7 +2386,7 @@ func xaObjElfIndexLocalsFast(defs any, textSz any, dataSz any, bssSz any, m any,
 
 // Single-pass global symbol validator: checks duplicates/bounds and collects code-entry func offsets into `foffs`.
 // local
-func xaObjElfCheckGlobalsFast(defs any, textSz any, dataSz any, bssSz any, seen any, foffs any) any {
+func xaObjElfCheckGlobalsFast(defs any, textSz any, dataSz any, bssSz any, roSz any, seen any, foffs any) any {
 	if (defs == nil) {
 		return alCons(seen, foffs)
 	} else {
@@ -1274,19 +2405,31 @@ func xaObjElfCheckGlobalsFast(defs any, textSz any, dataSz any, bssSz any, seen 
 				return textSz
 			} else if (shndx == 2) {
 				return dataSz
-			} else {
+			} else if (shndx == 3) {
 				return bssSz
+			} else {
+				return roSz
 			}
 		}()
 		if (xaObjSymNameValidP(nm) == nil) {
 			panic("xa-obj-elf-emit: global symbol name must be non-empty and contain no NUL bytes")
 		} else if alHas(seen, nm) {
 			panic(alCat("xa-obj-elf-emit: duplicate global symbol: ", nm))
+		} else if ((shndx == 4) && (roSz <= 0)) {
+			panic(alCat("xa-obj-elf-emit: rodata global symbol without .rodata payload: ", nm))
 		} else if ((off < 0) || (off > lim) || (sz < 0) || ((off + sz) > lim)) {
 			panic(alCat("xa-obj-elf-emit: global symbol out of section bounds: ", nm))
 		} else {
 			foffs1 := func() any { if ((shndx == 1) && (xaObjElfSymType(kind) == 2) && (!((alLen(nm) >= 1) && (alAt(nm, 0) == 46)))) { return alCons(off, foffs) }; return foffs }()
-			return xaObjElfCheckGlobalsFast(alTail(defs), textSz, dataSz, bssSz, alPut(seen, nm, true), foffs1)
+			return xaObjElfCheckGlobalsFast(
+				alTail(defs),
+				textSz,
+				dataSz,
+				bssSz,
+				roSz,
+				alPut(seen, nm, true),
+				foffs1,
+			)
 		}
 	}
 }
@@ -1616,7 +2759,12 @@ func xaObjElfEmitDrelocsFast(drelocs any, rtypeS any, dataSz any, localM any, ex
 // Emit a standard ELF64 relocatable object (ET_REL) as one flat byte string from an ObjBundle (x86-64 or AArch64).
 // Sections, relocations, symbols, and strings stream into bounded string blocks to avoid per-byte cons OOM on large objects.
 func xaObjElfEmit(bundle0 any) any {
-	bundle := xaObjPruneBssBundle(bundle0)
+	rsp := xaObjSplitRodataBundle(xaObjPruneBssBundle(bundle0))
+	roStr := alHead(rsp)
+	roSz := alLen(roStr)
+	hasRo := (roSz > 0)
+	roD := func() any { if alTruthy(hasRo) { return 1 }; return 0 }()
+	bundle := alTail(rsp)
 	tmeta := xaObjElfTailMeta(bundle)
 	textSecName := nth(0, tmeta)
 	textAlign := nth(1, tmeta)
@@ -1645,18 +2793,28 @@ func xaObjElfEmit(bundle0 any) any {
 	dataStr := xaObjElfPayloadStr(dataP)
 	textSz := alLen(textStr)
 	dataSz := alLen(dataStr)
-	_ = func() any { if ((bssSz < 0) || (textSz > 2147483647) || (dataSz > 2147483647) || (bssSz > 2147483647)) { return func() any { panic("xa-obj-elf-emit: section size exceeds small-PIC 2 GiB limit") }() }; return true }()
+	_ = func() any {
+		if ((bssSz < 0) ||
+			(textSz > 2147483647) ||
+			(dataSz > 2147483647) ||
+			(roSz > 2147483647) ||
+			(bssSz > 2147483647)) {
+			panic("xa-obj-elf-emit: section size exceeds small-PIC 2 GiB limit")
+		} else {
+			return true
+		}
+	}()
 	extSyms := xaObjElfSortUniqueStrs(rawExts, nil)
-	gpair := xaObjElfCheckGlobalsFast(globalDefs, textSz, dataSz, bssSz, map[any]any{}, nil)
+	gpair := xaObjElfCheckGlobalsFast(globalDefs, textSz, dataSz, bssSz, roSz, map[any]any{}, nil)
 	gseen := alHead(gpair)
-	lpair := xaObjElfIndexLocalsFast(localDefs, textSz, dataSz, bssSz, map[any]any{}, alTail(gpair))
+	lpair := xaObjElfIndexLocalsFast(localDefs, textSz, dataSz, bssSz, roSz, map[any]any{}, alTail(gpair))
 	localM := alHead(lpair)
 	_ = xaObjElfCheckExts(extSyms, gseen)
 	nxt := xaObjElfNextMap(xaObjElfSortInts(alTail(lpair)), textSz, map[any]any{})
 	nul := bytesByte(0)
 	z8 := bytesU64(0)
 	z4 := bytesU32(0)
-	sym0Blk := []any{
+	sym0Base := []any{
 		z8,
 		z8,
 		bytesU32(196611),
@@ -1674,6 +2832,8 @@ func xaObjElfEmit(bundle0 any) any {
 		z4,
 		z4,
 	}
+	sym0Blk := func() any { if alTruthy(hasRo) { return alCons(z8, alCons(z8, alCons(bytesU32(262147), alCons(z4, sym0Base)))) }; return sym0Base }()
+	headN := alWrap((4 + roD))
 	locR := xaObjElfEmitSymsFast(
 		localDefs,
 		0,
@@ -1687,12 +2847,12 @@ func xaObjElfEmit(bundle0 any) any {
 		1,
 		nil,
 		sym0Blk,
-		4,
+		headN,
 		nil,
 		0,
 		nul,
 	)
-	firstGlobal := alWrap((4 + alHead(locR)))
+	firstGlobal := alWrap((headN + alHead(locR)))
 	globR := xaObjElfEmitSymsFast(
 		globalDefs,
 		1,
@@ -1752,7 +2912,7 @@ func xaObjElfEmit(bundle0 any) any {
 			return xaObjLeafElfNote(m)
 		}
 	}()
-	shs := xaObjElfBuildShstr(textSecName, (!(leafNote == nil)))
+	shs := xaObjElfBuildShstr(textSecName, hasRo, (!(leafNote == nil)))
 	shstrStr := nth(0, shs)
 	shstrSz := alLen(shstrStr)
 	_uchk := func() any { if ((firstGlobal > 4294967295) || (extStart > 4294967295) || (strSz > 4294967295)) { return func() any { panic("xa-obj-elf-emit: symbol/string table exceeds 32-bit ELF limit") }() }; return true }()
@@ -1762,9 +2922,12 @@ func xaObjElfEmit(bundle0 any) any {
 	dataOff := xaObjElfAlign(alWrap((textOff + textSz)), 16)
 	padText := alWrap((dataOff - alWrap((textOff + textSz))))
 	afterData := alWrap((dataOff + dataSz))
-	bssOff := xaObjElfAlign(afterData, 16)
-	rtOff := xaObjElfAlign(afterData, 8)
-	padRt := alWrap((rtOff - afterData))
+	roOff := func() any { if alTruthy(hasRo) { return xaObjElfAlign(afterData, 16) }; return afterData }()
+	padRo := alWrap((roOff - afterData))
+	afterRo := alWrap((roOff + roSz))
+	bssOff := xaObjElfAlign(afterRo, 16)
+	rtOff := xaObjElfAlign(afterRo, 8)
+	padRt := alWrap((rtOff - afterRo))
 	rdOff := alWrap((rtOff + rtSz))
 	symOff := alWrap((rdOff + rdSz))
 	strOff := alWrap((symOff + symSz))
@@ -1774,33 +2937,33 @@ func xaObjElfEmit(bundle0 any) any {
 	leafEnd := func() any { if (leafNote == nil) { return gnustackOff }; return alWrap((leafOff + alLen(leafNote))) }()
 	shdrOff := xaObjElfAlign(leafEnd, 8)
 	padShdr := alWrap((shdrOff - leafEnd))
+	shSym := alWrap((6 + roD))
+	shStr := alWrap((7 + roD))
+	shShstr := alWrap((8 + roD))
+	shnum := alWrap((alWrap((10 + roD)) + func() any { if (leafNote == nil) { return 0 }; return 1 }()))
 	ehdrStr := xaObjElfBlistStrLoop(
-		reverse(
-			xaObjElfPushEhdr(
-				eMachine,
-				shdrOff,
-				func() any { if (leafNote == nil) { return 10 }; return 11 }(),
-				8,
-				nil,
-			),
-		),
+		reverse(xaObjElfPushEhdr(eMachine, shdrOff, shnum, shShstr, nil)),
 		nil,
 		0,
 		nil,
 	)
-	shdrRev := func() any {
+	sh0 := func() any {
 		__th_1 := nil
 		__th_2 := xaObjElfPushShdr(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, __th_1)
 		__th_3 := xaObjElfPushShdr(nth(1, shs), 1, 6, 0, textOff, textSz, 0, 0, textAlign, 0, __th_2)
 		__th_4 := xaObjElfPushShdr(nth(2, shs), 1, 3, 0, dataOff, dataSz, 0, 0, 16, 0, __th_3)
-		__th_5 := xaObjElfPushShdr(nth(3, shs), 8, 3, 0, bssOff, bssSz, 0, 0, 16, 0, __th_4)
-		__th_6 := xaObjElfPushShdr(nth(4, shs), 4, 64, 0, rtOff, rtSz, 6, 1, 8, 24, __th_5)
-		__th_7 := xaObjElfPushShdr(nth(5, shs), 4, 64, 0, rdOff, rdSz, 6, 2, 8, 24, __th_6)
-		__th_8 := xaObjElfPushShdr(nth(6, shs), 2, 0, 0, symOff, symSz, 7, firstGlobal, 8, 24, __th_7)
-		__th_9 := xaObjElfPushShdr(nth(7, shs), 3, 0, 0, strOff, strSz, 0, 0, 1, 0, __th_8)
-		__th_10 := xaObjElfPushShdr(nth(8, shs), 3, 0, 0, shstrOff, shstrSz, 0, 0, 1, 0, __th_9)
-		__th_11 := xaObjElfPushShdr(nth(9, shs), 1, 0, 0, gnustackOff, 0, 0, 0, 1, 0, __th_10)
-		return xaBeLeafElfNoteShdr(leafNote, nth(10, shs), leafOff, __th_11)
+		return xaObjElfPushShdr(nth(3, shs), 8, 3, 0, bssOff, bssSz, 0, 0, 16, 0, __th_4)
+	}()
+	sh1 := func() any { if alTruthy(hasRo) { return xaObjElfPushShdr(nth(11, shs), 1, 2, 0, roOff, roSz, 0, 0, 16, 0, sh0) }; return sh0 }()
+	shdrRev := func() any {
+		__th_1 := sh1
+		__th_2 := xaObjElfPushShdr(nth(4, shs), 4, 64, 0, rtOff, rtSz, shSym, 1, 8, 24, __th_1)
+		__th_3 := xaObjElfPushShdr(nth(5, shs), 4, 64, 0, rdOff, rdSz, shSym, 2, 8, 24, __th_2)
+		__th_4 := xaObjElfPushShdr(nth(6, shs), 2, 0, 0, symOff, symSz, shStr, firstGlobal, 8, 24, __th_3)
+		__th_5 := xaObjElfPushShdr(nth(7, shs), 3, 0, 0, strOff, strSz, 0, 0, 1, 0, __th_4)
+		__th_6 := xaObjElfPushShdr(nth(8, shs), 3, 0, 0, shstrOff, shstrSz, 0, 0, 1, 0, __th_5)
+		__th_7 := xaObjElfPushShdr(nth(9, shs), 1, 0, 0, gnustackOff, 0, 0, 0, 1, 0, __th_6)
+		return xaBeLeafElfNoteShdr(leafNote, nth(10, shs), leafOff, __th_7)
 	}()
 	shdrStr := xaObjElfBlistStrLoop(reverse(shdrRev), nil, 0, nil)
 	return bytesConcat(
@@ -1810,6 +2973,8 @@ func xaObjElfEmit(bundle0 any) any {
 			textStr,
 			xaObjElfZerosStr(padText),
 			dataStr,
+			xaObjElfZerosStr(padRo),
+			roStr,
 			xaObjElfZerosStr(padRt),
 			rtStr,
 			rdStr,

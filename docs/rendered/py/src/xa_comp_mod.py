@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 163 fns, 0 structs | 5 effectful]
+# [Alien pure view (python) | 164 fns, 0 structs | 5 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -631,7 +631,7 @@ def xa_init_syms_buf(symord, objpfx, buf):
         n = xa_list_len(symord)
         id0 = str(head(head(symord)))
         slbl0 = (("xsym_" + id0) if al_num_eq(al_len(objpfx), 0) else xa_cat3(objpfx, "xsym_", id0))
-        nlbl0 = (("xsymn_" + id0) if al_num_eq(al_len(objpfx), 0) else xa_cat3(objpfx, "xsymn_", id0))
+        plbl0 = (("xsymp_" + id0) if al_num_eq(al_len(objpfx), 0) else xa_cat3(objpfx, "xsymp_", id0))
         l_lp = (".Lsi_lp_" + objpfx)
         l_dn = (".Lsi_dn_" + objpfx)
         return xa_asm(
@@ -641,11 +641,12 @@ def xa_init_syms_buf(symord, objpfx, buf):
             label(l_lp),
             cmp_ri(3, al_wrap((n * 8))),
             jcc("ae", l_dn),
-            lea_rip(7, nlbl0),
+            lea_rip(7, plbl0),
             mov_rr(10, 14),
             shr_ri(10, 3),
             add_rr(7, 10),
-            movzx_rm8(6, 7, -1),
+            movzx_rm8(6, 7, 0),
+            add_ri(7, 1),
             lea_rm(11, 6, 2),
             shl_ri(11, 3),
             add_rr(14, 11),
@@ -1190,7 +1191,9 @@ def xa_emit_data_symstrs(symord, mod, acc):
     if (symord is None):
         return acc
     else:
-        return xa_emit_data_symstrs_loop(symord, mod, xa_init_syms_loop_p(symord), acc)
+        pfx_p = xa_init_syms_loop_p(symord)
+        acc1 = (xa_asm(acc, label(xa_obj_sym("xsymp_", head(head(symord)), mod))) if al_truthy(pfx_p) else acc)
+        return xa_emit_data_symstrs_loop(symord, mod, pfx_p, acc1)
 
 # Emit NUL-terminated decimal C-string buffers (`xbign_*`) passed to `rt_cstr_to_num` at startup.
 def xa_emit_data_bigstrs(bigord, mod, acc):
@@ -1610,25 +1613,12 @@ def xa_air_pool_raw_data(xs):
     else:
         return xa_air_pool_raw_data_aliases(tail(r), aliases, None)
 
-# Emit the shared user `.data` globals, strings, and constant-pool prefix (through `d8b`) for `mod`.
+# Emit immutable constant pools (`symstrs`, `bigstrs`, `strs`, `xcmdata`) for `mod` ahead of mutable user globals.
 # local
 def xa_emit_user_data_prefix(mod, pool_p):
     rbigs = reverse(xa_cmod_xcmbigord(mod))
     rsyms = reverse(xa_cmod_xcmsymord(mod))
-    d0 = xa_asm(None, label("xa_user_globals_start"), label("xa_const_globals_start"))
-    d4 = (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (
-                        lambda __th_3:
-                            xa_emit_data_symslots(rsyms, mod, __th_3)
-                    )(xa_emit_data_quoslots(reverse(xa_cmod_xcmquos(mod)), mod, __th_2))
-            )(xa_emit_data_bigslots(rbigs, mod, __th_1))
-    )(d0)
-    d4d = xa_emit_data_globs(reverse(xa_cmod_xcmglobord(mod)), mod, xa_asm(d4, label("xa_const_globals_end"), label("xa_mut_globals_start")))
-    d5 = xa_asm(d4d, label("xa_mut_globals_end"), label("xa_user_globals_end"))
-    __th_1 = d5
+    __th_1 = None
     __th_2 = xa_emit_data_symstrs(rsyms, mod, __th_1)
     __th_3 = xa_emit_data_bigstrs(rbigs, mod, __th_2)
     __th_4 = xa_emit_data_strs(reverse(xa_cmod_xcmstrord(mod)), mod, __th_3)
@@ -1641,6 +1631,25 @@ def xa_emit_user_data_prefix(mod, pool_p):
         __th_4
     )
 
+# Append mutable user global slots (`xa_user_globals_start..end`) after closures/tables so end markers never alias RO pools.
+# local
+def xa_emit_user_data_globals(mod, acc):
+    rbigs = reverse(xa_cmod_xcmbigord(mod))
+    rsyms = reverse(xa_cmod_xcmsymord(mod))
+    d0 = xa_asm(acc, align8(), label("xa_user_globals_start"), label("xa_const_globals_start"))
+    d4 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            xa_emit_data_symslots(rsyms, mod, __th_3)
+                    )(xa_emit_data_quoslots(reverse(xa_cmod_xcmquos(mod)), mod, __th_2))
+            )(xa_emit_data_bigslots(rbigs, mod, __th_1))
+    )(d0)
+    d4d = xa_emit_data_globs(reverse(xa_cmod_xcmglobord(mod)), mod, xa_asm(d4, label("xa_const_globals_end"), label("xa_mut_globals_start")))
+    return xa_asm(d4d, label("xa_mut_globals_end"), label("xa_user_globals_end"))
+
 # Build user `.data` with optional constant pooling, `BTBL2`, and closure shaking (`live-m`).
 def xa_build_user_data_opts_live(mod, pool_p, btbl_p, live_m):
     exps = xa_host_export_names_for(mod)
@@ -1651,7 +1660,8 @@ def xa_build_user_data_opts_live(mod, pool_p, btbl_p, live_m):
     d12 = (xa_emit_data_btbl(mod, d11) if al_truthy(btbl_p) else xa_emit_exports_term_onto(d11))
     __th_1 = d12
     __th_2 = xa_emit_data_prof_table(mod, __th_1)
-    return reverse(__th_2)
+    __th_3 = xa_emit_user_data_globals(mod, __th_2)
+    return reverse(__th_3)
 
 # Build user `.data` with optional constant pooling and `BTBL2` backtrace table (retains all closures for JIT/legacy).
 def xa_build_user_data_opts(mod, pool_p, btbl_p):
@@ -1872,7 +1882,7 @@ def xa_build_user_data_shaken_fns_opts(mod, live_m, kept_fns, kept_flbls, btbl_p
             if al_truthy(keep_bt)
             else xa_emit_exports_term_onto(d11)
         )
-        return reverse((xa_emit_data_prof_table(mod2, d12) if al_truthy(xa_sb_has_p("xa_prof_table", live_m)) else d12))
+        return reverse(xa_emit_user_data_globals(mod2, (xa_emit_data_prof_table(mod2, d12) if al_truthy(xa_sb_has_p("xa_prof_table", live_m)) else d12)))
 
 # Build function-shaken user `.data` keeping `BTBL2` backtrace metadata enabled.
 def xa_build_user_data_shaken_fns(mod, live_m, kept_fns, kept_flbls):
@@ -1886,7 +1896,7 @@ def xa_build_user_data_shaken(mod, live_m):
         d8b = xa_emit_user_data_prefix(mod, True)
         d9 = xa_emit_data_fnclos_live(xa_cmod_xcmfunord(mod), mod, live_m, d8b)
         d10 = (xa_emit_data_prof_table(mod, d9) if al_truthy(xa_sb_has_p("xa_prof_table", live_m)) else d9)
-        return reverse(d10)
+        return reverse(xa_emit_user_data_globals(mod, d10))
 
 # Run either `-O2` or standard `-O1` IR peephole optimization on a function's instruction list.
 def xa_peephole_for_mod(insts, mod):

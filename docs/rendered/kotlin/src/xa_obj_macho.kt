@@ -43,17 +43,28 @@ fun xaMachoDefaultMinos(os: Any?): Any? {
     }
 }
 
-// Map an ObjBundle section symbol (text, data, bss) to its 1-based Mach-O section ordinal.
-fun xaMachoSecOrd(sec: Any?): Any? {
+// Map an ObjBundle section symbol (text, rodata, data, bss) to its 1-based Mach-O section ordinal.
+fun xaMachoSecOrd(sec: Any?, hasRo: Any?): Any? {
     when {
         sec == "text" -> {
             return 1L
         }
-        sec == "data" -> {
+        (sec == "rodata" && hasRo != null) -> {
             return 2L
         }
+        sec == "data" -> {
+            if (hasRo != null) {
+                return 3L
+            } else {
+                return 2L
+            }
+        }
         sec == "bss" -> {
-            return 3L
+            if (hasRo != null) {
+                return 4L
+            } else {
+                return 3L
+            }
         }
         else -> {
             error("xa-obj-macho-emit: invalid section: " + sec.toString())
@@ -62,20 +73,11 @@ fun xaMachoSecOrd(sec: Any?): Any? {
 }
 
 // Return the segment-relative virtual address base of a 1-based Mach-O section ordinal.
-fun xaMachoSecBase(ord: Any?, dataAddr: Any?, bssAddr: Any?): Any? {
-    when {
-        ord == 1L -> {
-            return 0L
-        }
-        ord == 2L -> {
-            return dataAddr
-        }
-        ord == 3L -> {
-            return bssAddr
-        }
-        else -> {
-            error("xa-obj-macho-emit: invalid section ordinal: " + ord.toString())
-        }
+fun xaMachoSecBase(ord: Any?, secAddrs: Any?): Any? {
+    if (ord >= 1L && ord <= secAddrs.size) {
+        return secAddrs[(ord - 1L).toInt()]
+    } else {
+        error("xa-obj-macho-emit: invalid section ordinal: " + ord.toString())
     }
 }
 
@@ -948,23 +950,23 @@ fun xaMachoAnalyzeText(textStr: Any?, textSz: Any?, locals: Any?, globals: Any?,
     }
 }
 
-// Encode a (section-ordinal, section-offset) pair into a unique non-negative integer key.
+// Encode a (section-ordinal, section-offset) pair into a unique non-negative integer key (3 bits for ord 1..4).
 fun xaMachoPosKey(ord: Any?, off: Any?): Any? {
-    return (off shl 2L) + ord
+    return (off shl 3L) + ord
 }
 
 // Scan symbol definitions to record which sections have symbols, whether offset 0 is defined, and global positions.
-fun xaMachoScanSymDefs(defs: Any?, isGlob: Any?, gpos: Any?, hasSym: Any?, hasZero: Any?): Any? {
+fun xaMachoScanSymDefs(defs: Any?, isGlob: Any?, hasRo: Any?, gpos: Any?, hasSym: Any?, hasZero: Any?): Any? {
     if (defs == null) {
         return listOf(gpos, hasSym, hasZero)
     } else {
         val d = defs.first
-        val ord = xaMachoSecOrd(xaObjSymSec(d))
+        val ord = xaMachoSecOrd(xaObjSymSec(d), hasRo)
         val off = xaObjSymOff(d)
         val gpos1 = if (isGlob != null) (gpos + (xaMachoPosKey(ord, off) to true)) else gpos
         val hs1 = (hasSym + (ord to true))
         val hz1 = if (off == 0L) (hasZero + (ord to true)) else hasZero
-        return xaMachoScanSymDefs(defs.second, isGlob, gpos1, hs1, hz1)
+        return xaMachoScanSymDefs(defs.second, isGlob, hasRo, gpos1, hs1, hz1)
     }
 }
 
@@ -982,21 +984,20 @@ fun xaMachoAtomRootP(ord: Any?, off: Any?, rootsVec: Any?, textSz: Any?): Any? {
 }
 
 // Synthesize offset-0 local anchor symbols for non-empty sections that have symbols only at off > 0.
-fun xaMachoAddAnchors(ord: Any?, idx: Any?, dataAddr: Any?, bssAddr: Any?, secSzs: Any?, hasSym: Any?, hasZero: Any?, needB26: Any?, primUsed: Any?, offSym: Any?, symsAcc: Any?): Any? {
-    if (ord > 3L) {
+fun xaMachoAddAnchors(ord: Any?, idx: Any?, secAddrs: Any?, secSzs: Any?, hasSym: Any?, hasZero: Any?, needB26: Any?, primUsed: Any?, offSym: Any?, symsAcc: Any?): Any? {
+    if (ord > secSzs.size) {
         return listOf(idx, primUsed, offSym, symsAcc)
     } else {
         val sz = xaMachoSecSize(ord, secSzs)
         if (sz > 0L && hasSym.containsKey(ord) && !hasZero.containsKey(ord)) {
-            val `val` = xaMachoSecBase(ord, dataAddr, bssAddr)
+            val `val` = xaMachoSecBase(ord, secAddrs)
             val mname = "l_xa_" + idx.toString()
             val pk = xaMachoPosKey(ord, 0L)
             val os1 = if (needB26 != null && ord == 1L) (offSym + (0L to idx)) else offSym
             return xaMachoAddAnchors(
                 ord + 1L,
                 idx + 1L,
-                dataAddr,
-                bssAddr,
+                secAddrs,
                 secSzs,
                 hasSym,
                 hasZero,
@@ -1009,8 +1010,7 @@ fun xaMachoAddAnchors(ord: Any?, idx: Any?, dataAddr: Any?, bssAddr: Any?, secSz
             return xaMachoAddAnchors(
                 ord + 1L,
                 idx,
-                dataAddr,
-                bssAddr,
+                secAddrs,
                 secSzs,
                 hasSym,
                 hasZero,
@@ -1023,24 +1023,14 @@ fun xaMachoAddAnchors(ord: Any?, idx: Any?, dataAddr: Any?, bssAddr: Any?, secSz
     }
 }
 
-// Return the byte size of the Mach-O section identified by ordinal (1=.text, 2=.data, 3=.bss).
+// Return the byte size of the Mach-O section identified by 1-based ordinal.
 fun xaMachoSecSize(ord: Any?, secSzs: Any?): Any? {
-    when {
-        ord == 1L -> {
-            return nth(0L, secSzs)
-        }
-        ord == 2L -> {
-            return nth(1L, secSzs)
-        }
-        else -> {
-            return nth(2L, secSzs)
-        }
-    }
+    return secSzs[(ord - 1L).toInt()]
 }
 
 // Build local N_SECT symbol entries, name -> (sym-idx sec-ord off) map, and text offset -> sym-idx map,
 // marking non-root or shadowed local symbols with N_ALT_ENTRY (0x0200) for MH_SUBSECTIONS_VIA_SYMBOLS safety.
-fun xaMachoBuildLocals(locals: Any?, idx: Any?, dataAddr: Any?, bssAddr: Any?, secSzs: Any?, rootsVec: Any?, needB26: Any?, gpos: Any?, primUsed: Any?, offSym: Any?, locMap: Any?, symsAcc: Any?): Any? {
+fun xaMachoBuildLocals(locals: Any?, idx: Any?, hasRo: Any?, secAddrs: Any?, secSzs: Any?, rootsVec: Any?, needB26: Any?, gpos: Any?, primUsed: Any?, offSym: Any?, locMap: Any?, symsAcc: Any?): Any? {
     if (locals == null) {
         return listOf(idx, locMap, primUsed, offSym, reverse(symsAcc))
     } else {
@@ -1048,12 +1038,12 @@ fun xaMachoBuildLocals(locals: Any?, idx: Any?, dataAddr: Any?, bssAddr: Any?, s
         val nm = xaObjSymName(d)
         val sec = xaObjSymSec(d)
         val off = xaObjSymOff(d)
-        val ord = xaMachoSecOrd(sec)
+        val ord = xaMachoSecOrd(sec, hasRo)
         val secSz = xaMachoSecSize(ord, secSzs)
-        val `val` = xaMachoSecBase(ord, dataAddr, bssAddr) + off
+        val `val` = xaMachoSecBase(ord, secAddrs) + off
         val mname = "l_xa_" + idx.toString()
         val pk = xaMachoPosKey(ord, off)
-        val isPrim = ((xaMachoAtomRootP(ord, off, rootsVec, nth(0L, secSzs))) != null &&
+        val isPrim = ((xaMachoAtomRootP(ord, off, rootsVec, secSzs[0])) != null &&
             !gpos.containsKey(pk) &&
             !primUsed.containsKey(pk))
         val ndesc = if (isPrim != null) 0L else 512L
@@ -1070,8 +1060,8 @@ fun xaMachoBuildLocals(locals: Any?, idx: Any?, dataAddr: Any?, bssAddr: Any?, s
                 return xaMachoBuildLocals(
                     locals.second,
                     idx + 1L,
-                    dataAddr,
-                    bssAddr,
+                    hasRo,
+                    secAddrs,
                     secSzs,
                     rootsVec,
                     needB26,
@@ -1088,7 +1078,7 @@ fun xaMachoBuildLocals(locals: Any?, idx: Any?, dataAddr: Any?, bssAddr: Any?, s
 
 // Build external defined N_SECT|N_EXT symbol entries (with leading '_') and reject duplicate global symbols,
 // marking non-root or duplicate-offset global symbols with N_ALT_ENTRY (0x0200).
-fun xaMachoBuildGlobals(globals: Any?, idx: Any?, dataAddr: Any?, bssAddr: Any?, secSzs: Any?, rootsVec: Any?, needB26: Any?, primUsed: Any?, offSym: Any?, globSeen: Any?, symsAcc: Any?): Any? {
+fun xaMachoBuildGlobals(globals: Any?, idx: Any?, hasRo: Any?, secAddrs: Any?, secSzs: Any?, rootsVec: Any?, needB26: Any?, primUsed: Any?, offSym: Any?, globSeen: Any?, symsAcc: Any?): Any? {
     if (globals == null) {
         return listOf(idx, globSeen, offSym, reverse(symsAcc))
     } else {
@@ -1096,12 +1086,12 @@ fun xaMachoBuildGlobals(globals: Any?, idx: Any?, dataAddr: Any?, bssAddr: Any?,
         val nm = xaObjSymName(d)
         val sec = xaObjSymSec(d)
         val off = xaObjSymOff(d)
-        val ord = xaMachoSecOrd(sec)
+        val ord = xaMachoSecOrd(sec, hasRo)
         val secSz = xaMachoSecSize(ord, secSzs)
-        val `val` = xaMachoSecBase(ord, dataAddr, bssAddr) + off
+        val `val` = xaMachoSecBase(ord, secAddrs) + off
         val mname = "_" + nm
         val pk = xaMachoPosKey(ord, off)
-        val isPrim = ((xaMachoAtomRootP(ord, off, rootsVec, nth(0L, secSzs))) != null && !primUsed.containsKey(pk))
+        val isPrim = ((xaMachoAtomRootP(ord, off, rootsVec, secSzs[0])) != null && !primUsed.containsKey(pk))
         val ndesc = if (isPrim != null) 0L else 512L
         val pu1 = if (isPrim != null) (primUsed + (pk to true)) else primUsed
         val os1 = if (needB26 != null && ord == 1L && (isPrim != null || !offSym.containsKey(off))) (offSym + (off to idx)) else offSym
@@ -1116,8 +1106,8 @@ fun xaMachoBuildGlobals(globals: Any?, idx: Any?, dataAddr: Any?, bssAddr: Any?,
                 return xaMachoBuildGlobals(
                     globals.second,
                     idx + 1L,
-                    dataAddr,
-                    bssAddr,
+                    hasRo,
+                    secAddrs,
                     secSzs,
                     rootsVec,
                     needB26,
@@ -1171,7 +1161,7 @@ fun xaMachoChkAddend24(addend: Any?, symName: Any?): Any? {
 }
 
 // Resolve a relocation target (sym-kind, sym-name) to (sym-idx . base-off), failing closed if missing.
-fun xaMachoResolveTarget(skind: Any?, sname: Any?, locMap: Any?, extMap: Any?): Any? {
+fun xaMachoResolveTarget(skind: Any?, sname: Any?, hasRo: Any?, locMap: Any?, extMap: Any?): Any? {
     when {
         skind == "ext" -> {
             val eidx = extMap[sname]
@@ -1181,12 +1171,12 @@ fun xaMachoResolveTarget(skind: Any?, sname: Any?, locMap: Any?, extMap: Any?): 
                 return Pair(eidx, 0L)
             }
         }
-        (skind == "text" || skind == "data" || skind == "bss") -> {
+        (skind == "text" || skind == "rodata" || skind == "data" || skind == "bss") -> {
             val linfo = locMap[sname]
             if (linfo == null) {
                 error("xa-obj-macho-emit: internal reloc target missing from local-defs: " + sname.toString())
             } else {
-                val wantOrd = xaMachoSecOrd(skind)
+                val wantOrd = xaMachoSecOrd(skind, hasRo)
                 if (!(nth(1L, linfo) == wantOrd)) {
                     error("xa-obj-macho-emit: local symbol section mismatch for " + sname.toString())
                 } else {
@@ -1201,7 +1191,7 @@ fun xaMachoResolveTarget(skind: Any?, sname: Any?, locMap: Any?, extMap: Any?): 
 }
 
 // Encode all .text relocations into Mach-O relocation_info pairs, validating ranges and alignments.
-fun xaMachoEncodeTrelocs(trelocs: Any?, textSz: Any?, locMap: Any?, extMap: Any?, acc: Any?): Any? {
+fun xaMachoEncodeTrelocs(trelocs: Any?, textSz: Any?, hasRo: Any?, locMap: Any?, extMap: Any?, acc: Any?): Any? {
     if (trelocs == null) {
         return xaMachoSortRelocsDesc(reverse(acc))
     } else {
@@ -1214,7 +1204,7 @@ fun xaMachoEncodeTrelocs(trelocs: Any?, textSz: Any?, locMap: Any?, extMap: Any?
         if (off < 0L || (off + 4L) > textSz || !((off and 3L) == 0L)) {
             error("xa-obj-macho-emit: invalid .text reloc offset " + off.toString() + " for " + sname.toString())
         } else {
-            val tgt = xaMachoResolveTarget(skind, sname, locMap, extMap)
+            val tgt = xaMachoResolveTarget(skind, sname, hasRo, locMap, extMap)
             val sidx = tgt.first
             val baseOff = tgt.second
             when {
@@ -1223,7 +1213,7 @@ fun xaMachoEncodeTrelocs(trelocs: Any?, textSz: Any?, locMap: Any?, extMap: Any?
                         error("xa-obj-macho-emit: non-zero addend on branch26 for " + sname.toString())
                     } else {
                         val w1 = xaMachoRelocWord1(sidx, 1L, 2L, 1L, 2L)
-                        return xaMachoEncodeTrelocs(trelocs.second, textSz, locMap, extMap, Pair(Pair(off, w1), acc))
+                        return xaMachoEncodeTrelocs(trelocs.second, textSz, hasRo, locMap, extMap, Pair(Pair(off, w1), acc))
                     }
                 }
                 kind == "a64-adrp" -> {
@@ -1236,7 +1226,7 @@ fun xaMachoEncodeTrelocs(trelocs: Any?, textSz: Any?, locMap: Any?, extMap: Any?
                             Pair(Pair(off, xaMachoRelocWord1(a24, 0L, 2L, 0L, 10L)), acc)
                         }
                     }
-                    return xaMachoEncodeTrelocs(trelocs.second, textSz, locMap, extMap, Pair(Pair(off, wPg), acc1))
+                    return xaMachoEncodeTrelocs(trelocs.second, textSz, hasRo, locMap, extMap, Pair(Pair(off, wPg), acc1))
                 }
                 (kind == "a64-add-lo12" ||
                     kind == "a64-ldst64-lo12" ||
@@ -1281,7 +1271,7 @@ fun xaMachoEncodeTrelocs(trelocs: Any?, textSz: Any?, locMap: Any?, extMap: Any?
                             Pair(Pair(off, xaMachoRelocWord1(a24, 0L, 2L, 0L, 10L)), acc)
                         }
                     }
-                    return xaMachoEncodeTrelocs(trelocs.second, textSz, locMap, extMap, Pair(Pair(off, wLo), acc1))
+                    return xaMachoEncodeTrelocs(trelocs.second, textSz, hasRo, locMap, extMap, Pair(Pair(off, wLo), acc1))
                 }
                 else -> {
                     error("xa-obj-macho-emit: unsupported AArch64 text reloc kind: " + kind.toString())
@@ -1293,7 +1283,7 @@ fun xaMachoEncodeTrelocs(trelocs: Any?, textSz: Any?, locMap: Any?, extMap: Any?
 
 // Encode all .data 64-bit pointer relocations into ARM64_RELOC_UNSIGNED pairs and collect (off . addend) patches;
 // returns (ascending-patches . descending-relocs).
-fun xaMachoEncodeDrelocs(drelocs: Any?, dataSz: Any?, locMap: Any?, extMap: Any?, pm: Any?, acc: Any?): Any? {
+fun xaMachoEncodeDrelocs(drelocs: Any?, dataSz: Any?, hasRo: Any?, locMap: Any?, extMap: Any?, pm: Any?, acc: Any?): Any? {
     if (drelocs == null) {
         return Pair(reverse(xaMachoSortRelocsDesc(reverse(pm))), xaMachoSortRelocsDesc(reverse(acc)))
     } else {
@@ -1305,11 +1295,19 @@ fun xaMachoEncodeDrelocs(drelocs: Any?, dataSz: Any?, locMap: Any?, extMap: Any?
         if (off < 0L || (off + 8L) > dataSz) {
             error("xa-obj-macho-emit: invalid .data reloc offset " + off.toString() + " for " + sname.toString())
         } else {
-            val tgt = xaMachoResolveTarget(skind, sname, locMap, extMap)
+            val tgt = xaMachoResolveTarget(skind, sname, hasRo, locMap, extMap)
             val sidx = tgt.first
             val pm1 = Pair(Pair(off, addend), pm)
             val w1 = xaMachoRelocWord1(sidx, 0L, 3L, 1L, 0L)
-            return xaMachoEncodeDrelocs(drelocs.second, dataSz, locMap, extMap, pm1, Pair(Pair(off, w1), acc))
+            return xaMachoEncodeDrelocs(
+                drelocs.second,
+                dataSz,
+                hasRo,
+                locMap,
+                extMap,
+                pm1,
+                Pair(Pair(off, w1), acc)
+            )
         }
     }
 }
@@ -1400,11 +1398,11 @@ fun xaMachoNlistsStrLoop(nlists: Any?, blk: Any?, nblk: Any?, done: Any?): Any? 
     }
 }
 
-// Emit the Mach-O 64-bit header, load commands (with MH_SUBSECTIONS_VIA_SYMBOLS), and 8-byte pad: 480 bytes, or 560
-// when `leaf` is `#(addr size off)` of the Wave 4A-1 `__ALIEN,__leaf` metadata section (a fourth `section_64` after
-// `__bss`, `S_REGULAR | S_ATTR_DEBUG`, alignment 2^2, no relocations; Section 6.3).
-fun xaMachoBuildHeader(plat: Any?, minos: Any?, sdk: Any?, textSz: Any?, dataAddr: Any?, dataSz: Any?, dataOff: Any?, bssAddr: Any?, bssSz: Any?, vmsize: Any?, filesize: Any?, trelOff: Any?, nTrel: Any?, drelOff: Any?, nDrel: Any?, symOff: Any?, nsyms: Any?, strOff: Any?, strSz: Any?, nLoc: Any?, nExtdef: Any?, afterGlob: Any?, nUndef: Any?, leaf: Any?): Any? {
-    val fo = if (leaf == null) 480L else 560L
+// Emit the Mach-O 64-bit header, load commands (with MH_SUBSECTIONS_VIA_SYMBOLS), and 8-byte pad:
+// 480 bytes base, +80 with `__TEXT,__const` (`ro = #(addr size off)`), +80 with `__ALIEN,__leaf` (`leaf`).
+fun xaMachoBuildHeader(plat: Any?, minos: Any?, sdk: Any?, textSz: Any?, ro: Any?, dataAddr: Any?, dataSz: Any?, dataOff: Any?, bssAddr: Any?, bssSz: Any?, vmsize: Any?, filesize: Any?, trelOff: Any?, nTrel: Any?, drelOff: Any?, nDrel: Any?, symOff: Any?, nsyms: Any?, strOff: Any?, strSz: Any?, nLoc: Any?, nExtdef: Any?, afterGlob: Any?, nUndef: Any?, leaf: Any?): Any? {
+    val nsects = (3L + (if (ro == null) 0L else 1L)) + (if (leaf == null) 0L else 1L)
+    val fo = 240L + (nsects * 80L)
     val a0 = run {
         val __th_1 = null
         val __th_2 = xaMachoPushU32(4277009103L, __th_1)
@@ -1427,14 +1425,15 @@ fun xaMachoBuildHeader(plat: Any?, minos: Any?, sdk: Any?, textSz: Any?, dataAdd
         val __th_8 = xaMachoPushU64(filesize, __th_7)
         val __th_9 = xaMachoPushU32(7L, __th_8)
         val __th_10 = xaMachoPushU32(7L, __th_9)
-        val __th_11 = xaMachoPushU32(if (leaf == null) 3L else 4L, __th_10)
+        val __th_11 = xaMachoPushU32(nsects, __th_10)
         xaMachoPushU32(0L, __th_11)
     }
+    val a2t = xaMachoPushSect64("__text", "__TEXT", 0L, textSz, fo, 4L, trelOff, nTrel, 2147484672L, a1)
+    val a2r = if (ro == null) a2t else xaMachoPushSect64("__const", "__TEXT", ro[0], ro[1], ro[2], 4L, 0L, 0L, 0L, a2t)
     val a2b = run {
-        val __th_1 = a1
-        val __th_2 = xaMachoPushSect64("__text", "__TEXT", 0L, textSz, fo, 4L, trelOff, nTrel, 2147484672L, __th_1)
-        val __th_3 = xaMachoPushSect64("__data", "__DATA", dataAddr, dataSz, dataOff, 4L, drelOff, nDrel, 0L, __th_2)
-        xaMachoPushSect64("__bss", "__DATA", bssAddr, bssSz, 0L, 4L, 0L, 0L, 1L, __th_3)
+        val __th_1 = a2r
+        val __th_2 = xaMachoPushSect64("__data", "__DATA", dataAddr, dataSz, dataOff, 4L, drelOff, nDrel, 0L, __th_1)
+        xaMachoPushSect64("__bss", "__DATA", bssAddr, bssSz, 0L, 4L, 0L, 0L, 1L, __th_2)
     }
     val a2 = if (leaf == null) a2b else xaMachoPushSect64("__leaf", "__ALIEN", leaf[0], leaf[1], leaf[2], 2L, 0L, 0L, 33554432L, a2b)
     val a3 = run {
@@ -1473,7 +1472,11 @@ fun xaMachoBuildHeader(plat: Any?, minos: Any?, sdk: Any?, textSz: Any?, dataAdd
 // Emit a standard Mach-O 64-bit ARM64 relocatable object (MH_OBJECT) with MH_SUBSECTIONS_VIA_SYMBOLS from an ObjBundle
 // as one flat byte string (sections are packed into bounded string blocks, never one cons cell per output byte).
 fun xaObjMachoEmit(bundle0: Any?): Any? {
-    val bundle = xaObjPruneBssBundle(bundle0)
+    val rsp = xaObjSplitRodataBundle(xaObjPruneBssBundle(bundle0))
+    val roStr = rsp.first
+    val roSz = roStr.size
+    val hasRo = roSz > 0L
+    val bundle = rsp.second
     val arch = xaObjBArch(bundle)
     val os = xaObjBOs(bundle)
     val _chkArch = if (arch == "aarch64") true else error("xa-obj-macho-emit: unsupported arch: " + arch.toString())
@@ -1493,6 +1496,7 @@ fun xaObjMachoEmit(bundle0: Any?): Any? {
         if (!numberp(bssRaw) ||
             bssRaw < 0L ||
             textSz > 2147483647L ||
+            roSz > 2147483647L ||
             dataSz > 2147483647L ||
             bssRaw > 2147483647L ||
             leafSz > 2147483647L) {
@@ -1502,9 +1506,12 @@ fun xaObjMachoEmit(bundle0: Any?): Any? {
         }
     }
     val bssSz = bssRaw
-    val fileoff = if (leafStr == null) 480L else 560L
-    val dataAddr = xaMachoAlignUp(textSz, 16L)
-    val textPad = dataAddr - textSz
+    val fileoff = (480L + (if (hasRo != null) 80L else 0L)) + (if (leafStr == null) 0L else 80L)
+    val roAddr = xaMachoAlignUp(textSz, 16L)
+    val textPad = roAddr - textSz
+    val roOff = fileoff + roAddr
+    val dataAddr = if (hasRo != null) xaMachoAlignUp(roAddr + roSz, 16L) else roAddr
+    val roPad = if (hasRo != null) dataAddr - (roAddr + roSz) else 0L
     val dataOff = fileoff + dataAddr
     val leafAddr = xaMachoAlignUp(dataAddr + dataSz, 4L)
     val leafPad = if (leafStr == null) 0L else leafAddr - (dataAddr + dataSz)
@@ -1514,20 +1521,20 @@ fun xaObjMachoEmit(bundle0: Any?): Any? {
     val localsIn = xaObjBLocals(bundle)
     val globalsIn = xaObjBGlobals(bundle)
     val trelocsIn = xaObjBTrelocs(bundle)
-    val secSzs = listOf(textSz, dataSz, bssSz)
+    val secAddrs = if (hasRo != null) listOf(0L, roAddr, dataAddr, bssAddr) else listOf(0L, dataAddr, bssAddr)
+    val secSzs = if (hasRo != null) listOf(textSz, roSz, dataSz, bssSz) else listOf(textSz, dataSz, bssSz)
     val tAna = xaMachoAnalyzeText(textStr, textSz, localsIn, globalsIn, trelocsIn)
     val rootsVec = tAna.first
     val candsVec = tAna.second
     val rlen = rootsVec.size
     val needB26 = rlen > 1L
-    val si0 = xaMachoScanSymDefs(globalsIn, true, emptyMap(), emptyMap(), emptyMap())
-    val si1 = xaMachoScanSymDefs(localsIn, null, nth(0L, si0), nth(1L, si0), nth(2L, si0))
+    val si0 = xaMachoScanSymDefs(globalsIn, true, hasRo, emptyMap(), emptyMap(), emptyMap())
+    val si1 = xaMachoScanSymDefs(localsIn, null, hasRo, nth(0L, si0), nth(1L, si0), nth(2L, si0))
     val gpos = nth(0L, si1)
     val ancRes = xaMachoAddAnchors(
         1L,
         0L,
-        dataAddr,
-        bssAddr,
+        secAddrs,
         secSzs,
         nth(1L, si1),
         nth(2L, si1),
@@ -1539,8 +1546,8 @@ fun xaObjMachoEmit(bundle0: Any?): Any? {
     val locRes = xaMachoBuildLocals(
         localsIn,
         nth(0L, ancRes),
-        dataAddr,
-        bssAddr,
+        hasRo,
+        secAddrs,
         secSzs,
         rootsVec,
         needB26,
@@ -1556,8 +1563,8 @@ fun xaObjMachoEmit(bundle0: Any?): Any? {
     val globRes = xaMachoBuildGlobals(
         globalsIn,
         nLoc,
-        dataAddr,
-        bssAddr,
+        hasRo,
+        secAddrs,
         secSzs,
         rootsVec,
         needB26,
@@ -1578,7 +1585,7 @@ fun xaObjMachoEmit(bundle0: Any?): Any? {
     val extSyms = nth(2L, extRes)
     val nUndef = nsyms - afterGlob
     val allSyms = xaAppendFast(locSyms, xaAppendFast(globSyms, extSyms))
-    val trelBase = xaMachoEncodeTrelocs(trelocsIn, textSz, locMap, extMap, null)
+    val trelBase = xaMachoEncodeTrelocs(trelocsIn, textSz, hasRo, locMap, extMap, null)
     val trelRes = run {
         if (needB26 != null) {
             xaMachoStreamB26Back(
@@ -1606,7 +1613,7 @@ fun xaObjMachoEmit(bundle0: Any?): Any? {
     val textStr2 = nth(0L, trelRes)
     val nTrel = nth(1L, trelRes)
     val trelStr = nth(2L, trelRes)
-    val drelRes = xaMachoEncodeDrelocs(xaObjBDrelocs(bundle), dataSz, locMap, extMap, null, null)
+    val drelRes = xaMachoEncodeDrelocs(xaObjBDrelocs(bundle), dataSz, hasRo, locMap, extMap, null, null)
     val dataPats = drelRes.first
     val drelEnc = drelRes.second
     val nDrel = xaListLen(drelEnc)
@@ -1628,6 +1635,7 @@ fun xaObjMachoEmit(bundle0: Any?): Any? {
         minos,
         sdk,
         textSz,
+        if (hasRo != null) listOf(roAddr, roSz, roOff) else null,
         dataAddr,
         dataSz,
         dataOff,
@@ -1654,6 +1662,8 @@ fun xaObjMachoEmit(bundle0: Any?): Any? {
             hdrStr,
             textStr2,
             xaMachoZerosStr(textPad),
+            roStr,
+            xaMachoZerosStr(roPad),
             xaMachoPatchDataStr(dataStr, 0L, dataPats, null),
             xaMachoZerosStr(leafPad),
             if (leafStr == null) "" else leafStr,

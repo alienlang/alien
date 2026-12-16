@@ -1446,7 +1446,7 @@ fn xa_obj_x64_emit_bundle_with_tmpl(code_insts: Val, data_insts: Val, bss_size: 
     );
     let ext_m = xa_obj_x64_str_set(ext_syms, HashMap::new());
     let text_syms = xa_obj_x64_mk_sec_syms(text_ord, sym("text"), text_sz, sym("func"), None);
-    let data_syms = xa_obj_x64_mk_sec_syms(data_ord, sym("data"), data_sz, sym("obj"), None);
+    let data_syms = xa_obj_x64_data_defs(ndata, data_m, None, None);
     let local_defs = append(text_syms, append(data_syms, bss_syms));
     let sym_m = xa_obj_x64_sym_map(local_defs, HashMap::new());
     let gdefs_resolved = xa_obj_x64_resolve_globals(global_defs, sym_m, None);
@@ -1938,11 +1938,13 @@ fn xa_obj_finish_x64_tmpl(cmod0: Val, top_fn: Val, lib_p: Val, lib_pfx: Val, exp
         cons(sym("rt-bss-labels"), rt_bss_labels),
         cons(sym("target"), tgt_desc)
     ];
-    let bundle = xa_obj_leaf_attach(
-        xa_obj_x64_emit_bundle_with_tmpl(ncode, ndata, head(tail(rt_split)), gdefs, ext_syms, bopts, rt_pos, rt_sdefs, rt_cacc),
-        ncode,
-        "x86-64",
-        (if al_truthy(&(lib_p)) { exp_csyms } else { None })
+    let bundle = xa_obj_mark_ro_ok(
+        xa_obj_leaf_attach(
+            xa_obj_x64_emit_bundle_with_tmpl(ncode, ndata, head(tail(rt_split)), gdefs, ext_syms, bopts, rt_pos, rt_sdefs, rt_cacc),
+            ncode,
+            "x86-64",
+            (if al_truthy(&(lib_p)) { exp_csyms } else { None })
+        )
     );
     xa_obj_emit_elf_with_dbg(bundle, modf, tgt_desc)
 }
@@ -2260,11 +2262,13 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
                 cons(sym("win64"), win64_p),
                 cons(sym("target"), tgt_desc)
             ];
-            let bundle = xa_obj_leaf_attach(
-                xa_emit_x64_obj_bundle_opts(ncode, ndata, head(tail(rt_split)), gdefs, ext_syms, bopts),
-                ncode,
-                "x86-64",
-                (if al_truthy(&(lib_p)) { exp_csyms } else { None })
+            let bundle = xa_obj_mark_ro_ok(
+                xa_obj_leaf_attach(
+                    xa_emit_x64_obj_bundle_opts(ncode, ndata, head(tail(rt_split)), gdefs, ext_syms, bopts),
+                    ncode,
+                    "x86-64",
+                    (if al_truthy(&(lib_p)) { exp_csyms } else { None })
+                )
             );
             if ((!tgt_desc.is_none()) && al_truthy(&(xa_tgt_coff_p(tgt_desc)))) {
                 let dbg = (if (xa_list_len(tgt_desc) > 8) { nth(8, tgt_desc) } else { None });
@@ -2720,11 +2724,13 @@ pub fn xa_obj_a64_build_bundle(ir: Val, lib_p: Val, lib_pfx: Val, minos: Val, sd
         cons(sym("sdk"), xa_obj_parse_ver(sdk)),
         cons(sym("bss-lbls"), nth(4, ir))
     ];
-    let bundle = xa_obj_leaf_attach(
-        xa_be_a64_emit_obj_bundle(nth(0, ir), nth(1, ir), nth(2, ir), nth(3, ir), None, tgt_desc, opts),
-        nth(0, ir),
-        "aarch64",
-        xa_be_leaf_gm_exports(nth(3, ir), lib_p, lib_pfx)
+    let bundle = xa_obj_mark_ro_ok(
+        xa_obj_leaf_attach(
+            xa_be_a64_emit_obj_bundle(nth(0, ir), nth(1, ir), nth(2, ir), nth(3, ir), None, tgt_desc, opts),
+            nth(0, ir),
+            "aarch64",
+            xa_be_leaf_gm_exports(nth(3, ir), lib_p, lib_pfx)
+        )
     );
     let _xchk = xa_obj_check_exts(xa_obj_b_exts(bundle), xa_obj_allowed_exts_td(exts, tgt_desc));
     bundle

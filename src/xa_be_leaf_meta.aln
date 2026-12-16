@@ -224,7 +224,7 @@
 ;; The Apple object bytes of pruned bundle pb: the Mach-O object, or in twin mode the ELF twin or the manifest text.
 (def xa-obj-leaf-apple-emit (pb td)
   (let ((m (xa-obj-leaf-twin-mode td)))
-    (cond ((eq m 'elf) (xa-obj-elf-emit pb)) ((eq m 'manifest) (xa-obj-leaf-manifest pb)) (t (xa-obj-macho-emit pb)))))
+    (cond ((eq m 'elf) (xa-obj-elf-emit pb)) ((eq m 'manifest) (xa-obj-leaf-manifest (cdr (xa-obj-split-rodata-bundle (xa-obj-prune-bss-bundle pb))))) (t (xa-obj-macho-emit pb)))))
 
 ;; True when b is a twin output (ELF bytes or manifest text), which the Mach-O `-g` post-pass leaves unchanged.
 (def xa-obj-leaf-twin-bytes-p (b)

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 120 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 124 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2578,6 +2578,84 @@ pub fn xa_be_a64_obj_collect_defs(forms: Val, sec: Val, lbls: Val, kind: Val, se
     }
 }
 
+/// True when `forms` contains an `align32` directive (exceeding 16B `.data`/`.rodata` section alignment).
+// local
+fn xa_be_a64_has_a32_p(forms: Val) -> Val {
+    if forms.is_none() {
+        None
+    } else if (pairp(head(forms)) && al_eq(head(head(forms)), sym("align32"))) {
+        true
+    } else {
+        xa_be_a64_has_a32_p(tail(forms))
+    }
+}
+
+/// Sum exact payload bytes following a label up to an explicit `lbl`/`align8`/`align16` terminator; unknown forms fail closed to 0.
+// local
+fn xa_be_a64_data_payload_sz(forms: Val, acc: Val) -> Val {
+    if forms.is_none() {
+        acc
+    } else if (!pairp(head(forms))) {
+        0
+    } else {
+        let f = head(forms);
+        let __xar_case_k = head(f);
+        if __xar_case_k == sym("lbl") || __xar_case_k == sym("align8") || __xar_case_k == sym("align16") {
+            acc
+        } else if __xar_case_k == sym("u64") || __xar_case_k == sym("u64-lbl") || __xar_case_k == sym("addr") {
+            xa_be_a64_data_payload_sz(tail(forms), al_wrap((acc + 8)))
+        } else if __xar_case_k == sym("bytes") {
+            xa_be_a64_data_payload_sz(tail(forms), al_wrap((acc + (nth(1, f)).len())))
+        } else if __xar_case_k == sym("zeros") {
+            let n = nth(1, f);
+            if (numberp(n) && (!f64p(n)) && (n >= 0)) {
+                xa_be_a64_data_payload_sz(tail(forms), al_wrap((acc + n)))
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    }
+}
+
+/// Emit `(nm 'data off psz 'obj)` records for all alias labels in `grp` onto reversed `acc`.
+// local
+fn xa_be_a64_obj_flush_dgrp(grp: Val, psz: Val, acc: Val) -> Val {
+    if grp.is_none() {
+        acc
+    } else {
+        xa_be_a64_obj_flush_dgrp(tail(grp), psz, cons(xa_obj_mk_sym(head(head(grp)), sym("data"), tail(head(grp)), psz, sym("obj")), acc))
+    }
+}
+
+/// Collect `.data` symbol defs with producer-emitted payload extents from `data-forms` (excluding `align*` fill).
+pub fn xa_be_a64_obj_data_defs(forms: Val, lbls: Val, seen: Val, grp: Val, acc: Val) -> Val {
+    if forms.is_none() {
+        reverse((if grp.is_none() { acc } else { xa_be_a64_obj_flush_dgrp(reverse(grp), 0, acc) }))
+    } else {
+        let form = head(forms);
+        if (pairp(form) && al_eq(head(form), sym("lbl"))) {
+            let nm = nth(1, form);
+            if ((!stringp(nm)) || seen.contains_key(nm)) {
+                xa_be_a64_obj_data_defs(tail(forms), lbls, seen, grp, acc)
+            } else {
+                let info = lbls.get(nm);
+                let off = (if pairp(info) { head(info) } else { info });
+                if (!numberp(off)) {
+                    panic!("{}", concat("xa-be-a64-obj-data-defs: undefined data label: ", nm));
+                } else {
+                    xa_be_a64_obj_data_defs(tail(forms), lbls, map_put(seen, nm, true), cons(cons(nm, off), grp), acc)
+                }
+            }
+        } else if grp.is_none() {
+            xa_be_a64_obj_data_defs(tail(forms), lbls, seen, None, acc)
+        } else {
+            xa_be_a64_obj_data_defs(tail(forms), lbls, seen, None, xa_be_a64_obj_flush_dgrp(reverse(grp), xa_be_a64_data_payload_sz(forms, 0), acc))
+        }
+    }
+}
+
 /// Collect .bss local-def records from (name . off) pairs plus xa_bss_base.
 pub fn xa_be_a64_obj_collect_bss_defs(pairs: Val, seen: Val, acc: Val) -> Val {
     if pairs.is_none() {
@@ -3076,7 +3154,11 @@ pub fn xa_be_a64_emit_obj_bundle(code_forms0: Val, data_forms0: Val, bss_size0: 
     let text_relocs = nth(0, tmap);
     let data_relocs = nth(0, dmap);
     let t_defs = xa_be_a64_obj_collect_defs(wcode, sym("text"), text_lbls, sym("func"), HashMap::new(), None);
-    let d_defs = xa_be_a64_obj_collect_defs(data_forms, sym("data"), data_lbls, sym("obj"), HashMap::new(), None);
+    let d_defs = if al_truthy(&(xa_be_a64_has_a32_p(data_forms))) {
+        xa_be_a64_obj_collect_defs(data_forms, sym("data"), data_lbls, sym("obj"), HashMap::new(), None)
+    } else {
+        xa_be_a64_obj_data_defs(data_forms, data_lbls, HashMap::new(), None, None)
+    };
     let b_defs = xa_be_a64_obj_collect_bss_defs(bss_pairs, HashMap::new(), None);
     let local_defs = xa_append_fast(t_defs, xa_append_fast(d_defs, xa_append_fast(b_defs, reverse(nth(1, dmap)))));
     let resolved_globals = xa_be_a64_obj_resolve_globals(global_defs, text_lbls, data_lbls, bss_lbls, None);

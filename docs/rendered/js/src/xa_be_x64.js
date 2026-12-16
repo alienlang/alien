@@ -3481,7 +3481,7 @@ function xaBeX64LoadConstReg(op, reg, boxIntP, dataMap, st) {
           const cm1 = xaBeX64EmitRawStrData(lbl, payload, nth(2n, st1));
           return xaBeX64Emit([15n, reg, lbl], [nth(0n, st1), nth(1n, st1), cm1]);
         } else if ((pairp(payload) || vecp(payload))) {
-          const lp = xaBeX64NewDataLbl("xbx_dr_", st);
+          const lp = xaBeX64NewDataLbl((al_truthy(xaAirRawDataRoP(a1)) ? "xbx_dr_" : "xbx_dm_"), st);
           const lbl = head(lp);
           const st1 = tail(lp);
           const bs = xaBeX64VecToList(payload);

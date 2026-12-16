@@ -4042,19 +4042,21 @@ fun xaAcrCompileX64ObjTdFpc(forms: Any?, td: Any?, o2P: Any?, preemptP: Any?, li
                 val expCsyms = xaObjExportCSyms(exps, null)
                 val gdefs = if (libP != null) xaAppendFast(xaFfiLifecycleNamesForTgt(pfx, td1), expCsyms) else Pair("main", expCsyms)
                 return Pair(xaObjElfEmit(
-                    xaEmitX64ObjBundleOpts(
-                        ncode,
-                        ndata,
-                        cadr(rtSplit),
-                        gdefs,
-                        extSyms,
-                        listOf(
-                            Pair("lib-p", libP),
-                            Pair("lib-pfx", pfx),
-                            Pair("rt-bss-labels", rtBssLabels),
-                            Pair("tc-r15", true),
-                            Pair("win64", null),
-                            Pair("target", td1)
+                    xaObjMarkRoOk(
+                        xaEmitX64ObjBundleOpts(
+                            ncode,
+                            ndata,
+                            cadr(rtSplit),
+                            gdefs,
+                            extSyms,
+                            listOf(
+                                Pair("lib-p", libP),
+                                Pair("lib-pfx", pfx),
+                                Pair("rt-bss-labels", rtBssLabels),
+                                Pair("tc-r15", true),
+                                Pair("win64", null),
+                                Pair("target", td1)
+                            )
                         )
                     )
                 ), ffi)

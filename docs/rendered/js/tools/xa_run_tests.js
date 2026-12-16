@@ -3097,6 +3097,13 @@ function xrtWave1CoreJobs(repo, needCd, wd, selfExe, scriptPath, envS, envM5b) {
       envS
     ]),
     xrtMkJob(sym("temp-cmd"), "p2b-native-diet", "", [repo, needCd, "p2bdiet", xrtAlnScript(repo, "tests/compiler/p2b_native_diet_test.aln", null), envS]),
+    xrtMkJob(sym("temp-cmd"), "rodata-const-section", "", [
+      repo,
+      needCd,
+      "rodata",
+      xrtAlnScript(repo, "tests/compiler/rodata_const_section_test.aln", null),
+      envS
+    ]),
     xrtMkJob(sym("temp-cmd"), "p3-a64-static-quote", "", [
       repo,
       needCd,

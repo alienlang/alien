@@ -1262,7 +1262,7 @@ def xa_obj_x64_emit_bundle_with_tmpl(code_insts, data_insts, bss_size, global_de
     )
     ext_m = xa_obj_x64_str_set(ext_syms, {})
     text_syms = xa_obj_x64_mk_sec_syms(text_ord, sym("text"), text_sz, sym("func"), None)
-    data_syms = xa_obj_x64_mk_sec_syms(data_ord, sym("data"), data_sz, sym("obj"), None)
+    data_syms = xa_obj_x64_data_defs(ndata, data_m, None, None)
     local_defs = append(text_syms, append(data_syms, bss_syms))
     sym_m = xa_obj_x64_sym_map(local_defs, {})
     gdefs_resolved = xa_obj_x64_resolve_globals(global_defs, sym_m, None)
@@ -1724,11 +1724,13 @@ def xa_obj_finish_x64_tmpl(cmod0, top_fn, lib_p, lib_pfx, exps, exts, tgt_desc, 
         cons(sym("rt-bss-labels"), rt_bss_labels),
         cons(sym("target"), tgt_desc)
     ]
-    bundle = xa_obj_leaf_attach(
-        xa_obj_x64_emit_bundle_with_tmpl(ncode, ndata, head(tail(rt_split)), gdefs, ext_syms, bopts, rt_pos, rt_sdefs, rt_cacc),
-        ncode,
-        "x86-64",
-        (exp_csyms if al_truthy(lib_p) else None)
+    bundle = xa_obj_mark_ro_ok(
+        xa_obj_leaf_attach(
+            xa_obj_x64_emit_bundle_with_tmpl(ncode, ndata, head(tail(rt_split)), gdefs, ext_syms, bopts, rt_pos, rt_sdefs, rt_cacc),
+            ncode,
+            "x86-64",
+            (exp_csyms if al_truthy(lib_p) else None)
+        )
     )
     return xa_obj_emit_elf_with_dbg(bundle, modf, tgt_desc)
 
@@ -2060,11 +2062,13 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
                 cons(sym("win64"), win64_p),
                 cons(sym("target"), tgt_desc)
             ]
-            bundle = xa_obj_leaf_attach(
-                xa_emit_x64_obj_bundle_opts(ncode, ndata, head(tail(rt_split)), gdefs, ext_syms, bopts),
-                ncode,
-                "x86-64",
-                (exp_csyms if al_truthy(lib_p) else None)
+            bundle = xa_obj_mark_ro_ok(
+                xa_obj_leaf_attach(
+                    xa_emit_x64_obj_bundle_opts(ncode, ndata, head(tail(rt_split)), gdefs, ext_syms, bopts),
+                    ncode,
+                    "x86-64",
+                    (exp_csyms if al_truthy(lib_p) else None)
+                )
             )
             if ((not (tgt_desc is None)) and al_truthy(xa_tgt_coff_p(tgt_desc))):
                 dbg = (nth(8, tgt_desc) if (xa_list_len(tgt_desc) > 8) else None)
@@ -2487,11 +2491,13 @@ def xa_obj_a64_build_bundle(ir, lib_p, lib_pfx, minos, sdk, exts, tgt_desc):
         cons(sym("sdk"), xa_obj_parse_ver(sdk)),
         cons(sym("bss-lbls"), nth(4, ir))
     ]
-    bundle = xa_obj_leaf_attach(
-        xa_be_a64_emit_obj_bundle(nth(0, ir), nth(1, ir), nth(2, ir), nth(3, ir), None, tgt_desc, opts),
-        nth(0, ir),
-        "aarch64",
-        xa_be_leaf_gm_exports(nth(3, ir), lib_p, lib_pfx)
+    bundle = xa_obj_mark_ro_ok(
+        xa_obj_leaf_attach(
+            xa_be_a64_emit_obj_bundle(nth(0, ir), nth(1, ir), nth(2, ir), nth(3, ir), None, tgt_desc, opts),
+            nth(0, ir),
+            "aarch64",
+            xa_be_leaf_gm_exports(nth(3, ir), lib_p, lib_pfx)
+        )
     )
     _xchk = xa_obj_check_exts(xa_obj_b_exts(bundle), xa_obj_allowed_exts_td(exts, tgt_desc))
     return bundle

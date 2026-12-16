@@ -3258,20 +3258,22 @@ func xaAcrCompileX64ObjTdFpc(_ forms: Any?, _ td: Any?, _ o2P: Any?, _ preemptP:
             let expCsyms = xaObjExportCSyms(exps, nil)
             let gdefs = (libP != nil ? xaAppendFast(xaFfiLifecycleNamesForTgt(pfx, td1), expCsyms) : ("main", expCsyms))
             return (xaObjElfEmit(
-                xaEmitX64ObjBundleOpts(
-                    ncode,
-                    ndata,
-                    cadr(rtSplit),
-                    gdefs,
-                    extSyms,
-                    [
-                        ("lib-p", libP),
-                        ("lib-pfx", pfx),
-                        ("rt-bss-labels", rtBssLabels),
-                        ("tc-r15", true),
-                        ("win64", nil),
-                        ("target", td1)
-                    ]
+                xaObjMarkRoOk(
+                    xaEmitX64ObjBundleOpts(
+                        ncode,
+                        ndata,
+                        cadr(rtSplit),
+                        gdefs,
+                        extSyms,
+                        [
+                            ("lib-p", libP),
+                            ("lib-pfx", pfx),
+                            ("rt-bss-labels", rtBssLabels),
+                            ("tc-r15", true),
+                            ("win64", nil),
+                            ("target", td1)
+                        ]
+                    )
                 )
             ), ffi)
         }

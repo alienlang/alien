@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 181 fns, 0 structs | 25 effectful]
+# [Alien pure view (python) | 182 fns, 0 structs | 25 effectful]
 # effects: sys-exec=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2249,6 +2249,18 @@ def xat_irvp_bi_pairs(todo, acc):
             )
             return xat_irvp_bi_pairs(cons(head(x), cons(tail(x), r)), (cons(cons(nth(2, head(x)), nth(3, head(tail(x)))), acc) if al_truthy(hit) else acc))
 
+# Parse `"sfx:arity[:flbl] "` entries from a flat `xa-air-rt-bclo-table-{a,b}` string into `"rt_clo_<sfx>"` keys.
+# local
+def xat_irvp_bclo_flat(s, i: int, n: int, acc):
+    if (i >= n):
+        return acc
+    else:
+        sp = string_find(s, " ", i)
+        end = (n if (sp < 0) else sp)
+        co = string_find(s, ":", i)
+        acc1 = (map_put(acc, ("rt_clo_" + al_sub(s, i, co)), True) if ((co > i) and (co < end)) else acc)
+        return xat_irvp_bclo_flat(s, al_wrap((end + 1)), n, acc1)
+
 # Collect `"rt_clo_<name>"` keys from `xa-air-rt-bclo-table-{a,b}` descriptors in worklist `todo`.
 # local
 def xat_irvp_bclo_descs(todo, acc):
@@ -2257,7 +2269,9 @@ def xat_irvp_bclo_descs(todo, acc):
     else:
         x = head(todo)
         r = tail(todo)
-        if (not pairp(x)):
+        if (stringp(x) and (string_find(x, ":", 0) >= 0) and (string_find(x, " ", 0) >= 0)):
+            return xat_irvp_bclo_descs(r, xat_irvp_bclo_flat(x, 0, al_len(x), acc))
+        elif (not pairp(x)):
             return xat_irvp_bclo_descs(r, acc)
         else:
             acc1 = (

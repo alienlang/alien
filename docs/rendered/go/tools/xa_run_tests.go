@@ -3921,6 +3921,18 @@ func xrtWave1CoreJobs(repo any, needCd any, wd any, selfExe any, scriptPath any,
 		),
 		xrtMkJob(
 			alSym("temp-cmd"),
+			"rodata-const-section",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"rodata",
+				xrtAlnScript(repo, "tests/compiler/rodata_const_section_test.aln", nil),
+				envS,
+			},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
 			"p3-a64-static-quote",
 			"",
 			[]any{

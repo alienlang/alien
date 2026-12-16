@@ -383,7 +383,7 @@ xa_obj_leaf_apple_emit(Pb, Td) ->
     case (M =:= elf) of
         true -> xa_obj_elf_emit(Pb);
         false -> case (M =:= manifest) of
-            true -> xa_obj_leaf_manifest(Pb);
+            true -> xa_obj_leaf_manifest(al_cdr(xa_obj_split_rodata_bundle(xa_obj_prune_bss_bundle(Pb))));
             false -> xa_obj_macho_emit(Pb)
         end
     end.

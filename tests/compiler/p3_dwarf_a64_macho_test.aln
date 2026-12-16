@@ -475,38 +475,41 @@
       (if (has seen nm) nil (macho-sym-names-unique-p (cdr syms) (put seen nm t))))))
 
 ;; True when every global (`N_EXT`) symbol keeps its exact index, name, type, section and section-relative value.
-(def macho-globals-eq-p ((ps any) (gs any) (bss-delta i64)) -> bool
+(def macho-globals-eq-p ((ps any) (gs any) (bss-ord i64) (bss-delta i64)) -> bool
   (cond
     ((and (null ps) (null gs)) t)
     ((or (null ps) (null gs)) nil)
     (t
      (let* ((a (car ps))
             (c (car gs))
-            (want-val (if (fx= (at a 2) 3) (fx+ (at a 4) bss-delta) (at a 4))))
+            (want-val (if (fx= (at a 2) bss-ord) (fx+ (at a 4) bss-delta) (at a 4))))
        (if (and (fx= (fxand (at a 1) 1) 1)
                 (not (and (equal (at a 0) (at c 0)) (fx= (at a 1) (at c 1))
                           (fx= (at a 2) (at c 2)) (fx= (at a 3) (at c 3)) (fx= want-val (at c 4)))))
          nil
-         (macho-globals-eq-p (cdr ps) (cdr gs) bss-delta))))))
+         (macho-globals-eq-p (cdr ps) (cdr gs) bss-ord bss-delta))))))
 
-;; True when every file-backed section has `addr == offset - 1040` and zerofill `__DATA,__bss` lies at or past `filesize`.
+;; True when every file-backed section has `addr == offset - fileoff` and zerofill `__DATA,__bss` lies at or past `filesize`.
 (def macho-vmaddr-layout-ok-p ((gm any)) -> bool
   (let* ((secs (at gm 17))
+         (foff (at gm 10))
          (fsz (at gm 11))
          (bss (get secs "__DATA,__bss"))
-         (file-keys (list "__TEXT,__text" "__DATA,__data" "__DWARF,__debug_abbrev" "__DWARF,__debug_info"
-                          "__DWARF,__debug_line" "__DWARF,__debug_ranges" "__DWARF,__debug_aranges"
-                          "__DWARF,__debug_frame" "__DWARF,__debug_loc" "__DWARF,__debug_str")))
+         (has-ro (not (null (get secs "__TEXT,__const"))))
+         (file-keys0 (list "__TEXT,__text" "__DATA,__data" "__DWARF,__debug_abbrev" "__DWARF,__debug_info"
+                           "__DWARF,__debug_line" "__DWARF,__debug_ranges" "__DWARF,__debug_aranges"
+                           "__DWARF,__debug_frame" "__DWARF,__debug_loc" "__DWARF,__debug_str"))
+         (file-keys (if has-ro (cons "__TEXT,__const" file-keys0) file-keys0)))
     (and (not (null bss)) (fx= (at bss 2) 0) (fx>= (at bss 0) fsz)
-         (macho-file-vmaddr-loop secs file-keys))))
+         (macho-file-vmaddr-loop secs foff file-keys))))
 
-;; Check `addr == offset - 1120` for each section key in `keys`.
-(def- macho-file-vmaddr-loop ((secs any) (keys any)) -> bool
+;; Check `addr == offset - foff` for each section key in `keys`.
+(def- macho-file-vmaddr-loop ((secs any) (foff i64) (keys any)) -> bool
   (if (null keys)
     t
     (let ((s (get secs (car keys))))
-      (if (and (not (null s)) (fx= (at s 0) (fx- (at s 2) 1120)))
-        (macho-file-vmaddr-loop secs (cdr keys))
+      (if (and (not (null s)) (fx= (at s 0) (fx- (at s 2) foff)))
+        (macho-file-vmaddr-loop secs foff (cdr keys))
         nil))))
 
 ;; Verify one Apple Mach-O 64 target (`darwin`, `ios-sim`, `ios`) with and without `-g`.
@@ -522,6 +525,8 @@
              (pm (parse-macho pb))
              (gm (parse-macho gb))
              (gsecs (at gm 17))
+             (ro-s (get gsecs "__TEXT,__const"))
+             (ro-d (if (null ro-s) 0 80))
              (nsyms (at gm 14))
              (bss-delta (fx- (at (get gsecs "__DATA,__bss") 0) (at (get (at pm 17) "__DATA,__bss") 0)))
              (dkeys (list "__DWARF,__debug_abbrev" "__DWARF,__debug_info" "__DWARF,__debug_line"
@@ -529,17 +534,19 @@
                           "__DWARF,__debug_loc" "__DWARF,__debug_str"))
              (rkeys (list "__DWARF,__debug_info" "__DWARF,__debug_line" "__DWARF,__debug_ranges"
                           "__DWARF,__debug_aranges" "__DWARF,__debug_frame"))
-             (f0 (chk (cat tgt " -g Mach-O 64 header, LC_SEGMENT_64 (11 sects), S_ATTR_DEBUG & llvm-mc vmaddr layout valid")
-                      (and (at gm 0)
+             (f0 (chk (cat tgt " -g Mach-O 64 header, LC_SEGMENT_64 (12 sects w/ __TEXT,__const), S_ATTR_DEBUG & llvm-mc vmaddr layout valid")
+                      (and (at gm 0) (not (null ro-s)) (fx> (at ro-s 1) 0) (fx= (at ro-s 5) 0)
                            (fx= (at gm 1) 4277009103) (fx= (at gm 2) 16777228) (fx= (at gm 3) 1)
-                           (fx= (at gm 4) 4) (fx= (at gm 5) 1080) (fx= (at gm 6) (at pm 6))
-                           (fx= (at gm 7) 25) (fx= (at gm 8) 952) (fx= (at gm 9) 11) (fx= (at gm 10) 1120)
+                           (fx= (at gm 4) 4) (fx= (at gm 5) (fx+ 1080 ro-d)) (fx= (at gm 6) (at pm 6))
+                           (fx= (at gm 7) 25) (fx= (at gm 8) (fx+ 952 ro-d)) (fx= (at gm 9) (if (fx= ro-d 0) 11 12))
+                           (fx= (at gm 10) (fx+ 1120 ro-d))
                            (fx<= (fx+ (at gm 10) (at gm 11)) (len gb))
                            (macho-dsecs-ok-p gb gsecs dkeys)
                            (macho-vmaddr-layout-ok-p gm))
                       ""))
-             (f1 (chk (cat tgt " -g preserves exact __TEXT,__text, __DATA,__data bytes and __DATA,__bss size")
+             (f1 (chk (cat tgt " -g preserves exact __TEXT,__text, __TEXT,__const, __DATA,__data bytes and __DATA,__bss size")
                       (and (equal (macho-sec-bytes pb pm "__TEXT,__text") (macho-sec-bytes gb gm "__TEXT,__text"))
+                           (equal (macho-sec-bytes pb pm "__TEXT,__const") (macho-sec-bytes gb gm "__TEXT,__const"))
                            (equal (macho-sec-bytes pb pm "__DATA,__data") (macho-sec-bytes gb gm "__DATA,__data"))
                            (fx= (at (get (at pm 17) "__DATA,__bss") 1) (at (get gsecs "__DATA,__bss") 1)))
                       ""))
@@ -548,7 +555,7 @@
              (f3 (chk (cat tgt " -g renames local xfn_* symbols collision-free and keeps all global indices intact")
                       (and (fx= (at pm 14) nsyms)
                            (macho-sym-names-unique-p (at gm 18) (map))
-                           (macho-globals-eq-p (at pm 18) (at gm 18) bss-delta)
+                           (macho-globals-eq-p (at pm 18) (at gm 18) (if (fx= ro-d 0) 3 4) bss-delta)
                            (macho-has-sym-p (at gm 18) "_step-calc" 14)
                            (macho-has-sym-p (at gm 18) "_multi-call" 14)
                            (macho-has-sym-p (at gm 18) "_geo/area" 14))
@@ -844,7 +851,8 @@
          (dd (find-dwarfdump))
          (vsn (if (and (not (null dd)) (fx= (car rs) 0)) (run-cmd (list dd "--verify" po)) (cons 0 "")))
          (f1 (chk "xa-dwarf-obj-add automatically sniffs Mach-O 64 magic (0xFEEDFACF) and appends valid __DWARF"
-                  (and (fx= (car rp) 0) (fx= (car rs) 0) (at sm2 0) (fx= (at sm2 9) 11)
+                  (and (fx= (car rp) 0) (fx= (car rs) 0) (at sm2 0)
+                       (fx= (at sm2 9) (if (has (at sm2 17) "__TEXT,__const") 12 11))
                        (has (at sm2 17) "__DWARF,__debug_info") (has (at sm2 17) "__DWARF,__debug_frame")
                        (has (at sm2 17) "__DWARF,__debug_loc") (has (at sm2 17) "__DWARF,__debug_str")
                        (fx= (car vsn) 0))

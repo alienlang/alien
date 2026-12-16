@@ -143,6 +143,7 @@ pub fn xa_ffi_check_c_symbol_namespace(s: Val) -> Val {
         "xclo_",
         "xstr_",
         "xsym_",
+        "xsymp_",
         "xsymn_",
         "xbig_",
         "xbign_",

@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 78 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_macho_pack_ver/3, xa_macho_align_up/2, xa_macho_platform_id/1, xa_macho_default_minos/1, xa_macho_sec_ord/1, xa_macho_sec_base/3, xa_macho_push_u32/2, xa_macho_push_u64/2, xa_macho_push_str_loop/4, xa_macho_push_fixed_str/3, xa_macho_vec_to_list_loop/4, xa_macho_join_done/1, xa_macho_blist_str_loop/4, xa_macho_bytes_str/1, xa_macho_zeros_str/1, xa_macho_u64_str/1, xa_macho_dedup_strs_loop/3, xa_macho_merge_strs/3, xa_macho_merge_str_runs/2, xa_macho_wrap_runs/2, xa_macho_sort_str_runs/1, xa_macho_sort_dedup_strs/1, xa_macho_merge_relocs/3, xa_macho_merge_reloc_runs/2, xa_macho_sort_reloc_runs/1, xa_macho_relocs_desc_p/2, xa_macho_take_eq_relocs/3, xa_macho_reloc_runs_loop/4, xa_macho_sort_relocs_desc/1, xa_macho_merge_ints_asc/3, xa_macho_merge_int_runs/2, xa_macho_sort_int_runs/1, xa_macho_sort_ints_asc/1, xa_macho_merge_spans_asc/3, xa_macho_merge_span_runs/2, xa_macho_sort_span_runs/1, xa_macho_sort_spans_asc/1, xa_macho_u32_at/2, xa_macho_sext/3, xa_macho_a64_term_p/1, xa_macho_i64v_has_loop/4, xa_macho_i64v_has_p/2, xa_macho_i64v_floor_loop/5, xa_macho_i64v_floor/2, xa_macho_collect_trel_offs/2, xa_macho_adv_ints/2, xa_macho_collect_text_cands/3, xa_macho_add_span/5, xa_macho_scan_word_span/7, xa_macho_scan_spans/10, xa_macho_adv_spans/3, xa_macho_sweep_roots/4, xa_macho_dec_root_idx/3, xa_macho_drain_trels_ge/7, xa_macho_stream_b26_back/16, xa_macho_has_unaligned_text_p/1, xa_macho_analyze_text/5, xa_macho_pos_key/2, xa_macho_scan_sym_defs/5, xa_macho_atom_root_p/4, xa_macho_add_anchors/11, xa_macho_sec_size/2, xa_macho_build_locals/12, xa_macho_build_globals/11, xa_macho_build_exts/5, xa_macho_reloc_word1/5, xa_macho_chk_addend24/2, xa_macho_resolve_target/4, xa_macho_encode_trelocs/5, xa_macho_encode_drelocs/6, xa_macho_build_strtab/4, xa_macho_push_sect64/10, xa_macho_relocs_str_loop/4, xa_macho_nlists_str_loop/4, xa_macho_build_header/24, xa_obj_macho_emit/1]).
+-export([xa_macho_pack_ver/3, xa_macho_align_up/2, xa_macho_platform_id/1, xa_macho_default_minos/1, xa_macho_sec_ord/2, xa_macho_sec_base/2, xa_macho_push_u32/2, xa_macho_push_u64/2, xa_macho_push_str_loop/4, xa_macho_push_fixed_str/3, xa_macho_vec_to_list_loop/4, xa_macho_join_done/1, xa_macho_blist_str_loop/4, xa_macho_bytes_str/1, xa_macho_zeros_str/1, xa_macho_u64_str/1, xa_macho_dedup_strs_loop/3, xa_macho_merge_strs/3, xa_macho_merge_str_runs/2, xa_macho_wrap_runs/2, xa_macho_sort_str_runs/1, xa_macho_sort_dedup_strs/1, xa_macho_merge_relocs/3, xa_macho_merge_reloc_runs/2, xa_macho_sort_reloc_runs/1, xa_macho_relocs_desc_p/2, xa_macho_take_eq_relocs/3, xa_macho_reloc_runs_loop/4, xa_macho_sort_relocs_desc/1, xa_macho_merge_ints_asc/3, xa_macho_merge_int_runs/2, xa_macho_sort_int_runs/1, xa_macho_sort_ints_asc/1, xa_macho_merge_spans_asc/3, xa_macho_merge_span_runs/2, xa_macho_sort_span_runs/1, xa_macho_sort_spans_asc/1, xa_macho_u32_at/2, xa_macho_sext/3, xa_macho_a64_term_p/1, xa_macho_i64v_has_loop/4, xa_macho_i64v_has_p/2, xa_macho_i64v_floor_loop/5, xa_macho_i64v_floor/2, xa_macho_collect_trel_offs/2, xa_macho_adv_ints/2, xa_macho_collect_text_cands/3, xa_macho_add_span/5, xa_macho_scan_word_span/7, xa_macho_scan_spans/10, xa_macho_adv_spans/3, xa_macho_sweep_roots/4, xa_macho_dec_root_idx/3, xa_macho_drain_trels_ge/7, xa_macho_stream_b26_back/16, xa_macho_has_unaligned_text_p/1, xa_macho_analyze_text/5, xa_macho_pos_key/2, xa_macho_scan_sym_defs/6, xa_macho_atom_root_p/4, xa_macho_add_anchors/10, xa_macho_sec_size/2, xa_macho_build_locals/12, xa_macho_build_globals/11, xa_macho_build_exts/5, xa_macho_reloc_word1/5, xa_macho_chk_addend24/2, xa_macho_resolve_target/5, xa_macho_encode_trelocs/6, xa_macho_encode_drelocs/7, xa_macho_build_strtab/4, xa_macho_push_sect64/10, xa_macho_relocs_str_loop/4, xa_macho_nlists_str_loop/4, xa_macho_build_header/25, xa_obj_macho_emit/1]).
 
 %% Pack a major.minor.patch Apple version tuple into LC_BUILD_VERSION u32 format.
 xa_macho_pack_ver(Major, Minor, Patch) ->
@@ -34,30 +34,33 @@ xa_macho_default_minos(Os) ->
         false -> xa_macho_pack_ver(17, 0, 0)
     end.
 
-%% Map an ObjBundle section symbol (text, data, bss) to its 1-based Mach-O section ordinal.
-xa_macho_sec_ord(Sec) ->
+%% Map an ObjBundle section symbol (text, rodata, data, bss) to its 1-based Mach-O section ordinal.
+xa_macho_sec_ord(Sec, HasRo) ->
     case (Sec =:= text) of
         true -> 1;
-        false -> case (Sec =:= data) of
+        false -> case ((Sec =:= rodata) andalso al_truthy(HasRo)) of
             true -> 2;
-            false -> case (Sec =:= bss) of
-                true -> 3;
-                false -> error(("xa-obj-macho-emit: invalid section: " ++ al_str(Sec)))
+            false -> case (Sec =:= data) of
+                true -> case al_truthy(HasRo) of
+                    true -> 3;
+                    false -> 2
+                end;
+                false -> case (Sec =:= bss) of
+                    true -> case al_truthy(HasRo) of
+                        true -> 4;
+                        false -> 3
+                    end;
+                    false -> error(("xa-obj-macho-emit: invalid section: " ++ al_str(Sec)))
+                end
             end
         end
     end.
 
 %% Return the segment-relative virtual address base of a 1-based Mach-O section ordinal.
-xa_macho_sec_base(Ord, DataAddr, BssAddr) ->
-    case (Ord =:= 1) of
-        true -> 0;
-        false -> case (Ord =:= 2) of
-            true -> DataAddr;
-            false -> case (Ord =:= 3) of
-                true -> BssAddr;
-                false -> error(("xa-obj-macho-emit: invalid section ordinal: " ++ al_str(Ord)))
-            end
-        end
+xa_macho_sec_base(Ord, SecAddrs) ->
+    case ((Ord >= 1) andalso (Ord =< al_len(SecAddrs))) of
+        true -> al_at(SecAddrs, al_wrap((Ord - 1)));
+        false -> error(("xa-obj-macho-emit: invalid section ordinal: " ++ al_str(Ord)))
     end.
 
 %% Push a 32-bit little-endian integer onto a reversed byte accumulator.
@@ -884,17 +887,17 @@ xa_macho_analyze_text(TextStr, TextSz, Locals, Globals, Trelocs) ->
         end
     end.
 
-%% Encode a (section-ordinal, section-offset) pair into a unique non-negative integer key.
+%% Encode a (section-ordinal, section-offset) pair into a unique non-negative integer key (3 bits for ord 1..4).
 xa_macho_pos_key(Ord, Off) ->
-    al_wrap((al_wrap((Off bsl 2)) + Ord)).
+    al_wrap((al_wrap((Off bsl 3)) + Ord)).
 
 %% Scan symbol definitions to record which sections have symbols, whether offset 0 is defined, and global positions.
-xa_macho_scan_sym_defs(Defs, IsGlob, Gpos, HasSym, HasZero) ->
+xa_macho_scan_sym_defs(Defs, IsGlob, HasRo, Gpos, HasSym, HasZero) ->
     case (Defs =:= nil orelse Defs =:= []) of
         true -> [Gpos, HasSym, HasZero];
         false ->
             D = al_car(Defs),
-            Ord = xa_macho_sec_ord(xa_obj_sym_sec(D)),
+            Ord = xa_macho_sec_ord(xa_obj_sym_sec(D), HasRo),
             Off = xa_obj_sym_off(D),
             Gpos1 = case al_truthy(IsGlob) of
                 true -> al_put(Gpos, xa_macho_pos_key(Ord, Off), true);
@@ -905,7 +908,7 @@ xa_macho_scan_sym_defs(Defs, IsGlob, Gpos, HasSym, HasZero) ->
                 true -> al_put(HasZero, Ord, true);
                 false -> HasZero
             end,
-            xa_macho_scan_sym_defs(al_cdr(Defs), IsGlob, Gpos1, Hs1, Hz1)
+            xa_macho_scan_sym_defs(al_cdr(Defs), IsGlob, HasRo, Gpos1, Hs1, Hz1)
     end.
 
 %% Return true if (ord, off) is an independent atom start under MH_SUBSECTIONS_VIA_SYMBOLS.
@@ -920,14 +923,14 @@ xa_macho_atom_root_p(Ord, Off, RootsVec, TextSz) ->
     end.
 
 %% Synthesize offset-0 local anchor symbols for non-empty sections that have symbols only at off > 0.
-xa_macho_add_anchors(Ord, Idx, DataAddr, BssAddr, SecSzs, HasSym, HasZero, NeedB26, PrimUsed, OffSym, SymsAcc) ->
-    case (Ord > 3) of
+xa_macho_add_anchors(Ord, Idx, SecAddrs, SecSzs, HasSym, HasZero, NeedB26, PrimUsed, OffSym, SymsAcc) ->
+    case (Ord > al_len(SecSzs)) of
         true -> [Idx, PrimUsed, OffSym, SymsAcc];
         false ->
             Sz = xa_macho_sec_size(Ord, SecSzs),
             case ((Sz > 0) andalso maps:is_key(Ord, HasSym) andalso (not maps:is_key(Ord, HasZero))) of
                 true ->
-                    Val = xa_macho_sec_base(Ord, DataAddr, BssAddr),
+                    Val = xa_macho_sec_base(Ord, SecAddrs),
                     Mname = ("l_xa_" ++ al_str(Idx)),
                     Pk = xa_macho_pos_key(Ord, 0),
                     Os1 = case (al_truthy(NeedB26) andalso (Ord =:= 1)) of
@@ -937,8 +940,7 @@ xa_macho_add_anchors(Ord, Idx, DataAddr, BssAddr, SecSzs, HasSym, HasZero, NeedB
                     xa_macho_add_anchors(
                         al_wrap((Ord + 1)),
                         al_wrap((Idx + 1)),
-                        DataAddr,
-                        BssAddr,
+                        SecAddrs,
                         SecSzs,
                         HasSym,
                         HasZero,
@@ -951,8 +953,7 @@ xa_macho_add_anchors(Ord, Idx, DataAddr, BssAddr, SecSzs, HasSym, HasZero, NeedB
                     xa_macho_add_anchors(
                         al_wrap((Ord + 1)),
                         Idx,
-                        DataAddr,
-                        BssAddr,
+                        SecAddrs,
                         SecSzs,
                         HasSym,
                         HasZero,
@@ -964,19 +965,13 @@ xa_macho_add_anchors(Ord, Idx, DataAddr, BssAddr, SecSzs, HasSym, HasZero, NeedB
             end
     end.
 
-%% Return the byte size of the Mach-O section identified by ordinal (1=.text, 2=.data, 3=.bss).
+%% Return the byte size of the Mach-O section identified by 1-based ordinal.
 xa_macho_sec_size(Ord, SecSzs) ->
-    case (Ord =:= 1) of
-        true -> al_nth(0, SecSzs);
-        false -> case (Ord =:= 2) of
-            true -> al_nth(1, SecSzs);
-            false -> al_nth(2, SecSzs)
-        end
-    end.
+    al_at(SecSzs, al_wrap((Ord - 1))).
 
 %% Build local N_SECT symbol entries, name -> (sym-idx sec-ord off) map, and text offset -> sym-idx map,
 %% marking non-root or shadowed local symbols with N_ALT_ENTRY (0x0200) for MH_SUBSECTIONS_VIA_SYMBOLS safety.
-xa_macho_build_locals(Locals, Idx, DataAddr, BssAddr, SecSzs, RootsVec, NeedB26, Gpos, PrimUsed, OffSym, LocMap, SymsAcc) ->
+xa_macho_build_locals(Locals, Idx, HasRo, SecAddrs, SecSzs, RootsVec, NeedB26, Gpos, PrimUsed, OffSym, LocMap, SymsAcc) ->
     case (Locals =:= nil orelse Locals =:= []) of
         true -> [Idx, LocMap, PrimUsed, OffSym, lists:reverse(SymsAcc)];
         false ->
@@ -984,12 +979,12 @@ xa_macho_build_locals(Locals, Idx, DataAddr, BssAddr, SecSzs, RootsVec, NeedB26,
             Nm = xa_obj_sym_name(D),
             Sec = xa_obj_sym_sec(D),
             Off = xa_obj_sym_off(D),
-            Ord = xa_macho_sec_ord(Sec),
+            Ord = xa_macho_sec_ord(Sec, HasRo),
             SecSz = xa_macho_sec_size(Ord, SecSzs),
-            Val = al_wrap((xa_macho_sec_base(Ord, DataAddr, BssAddr) + Off)),
+            Val = al_wrap((xa_macho_sec_base(Ord, SecAddrs) + Off)),
             Mname = ("l_xa_" ++ al_str(Idx)),
             Pk = xa_macho_pos_key(Ord, Off),
-            IsPrim = case al_truthy(xa_macho_atom_root_p(Ord, Off, RootsVec, al_nth(0, SecSzs))) of
+            IsPrim = case al_truthy(xa_macho_atom_root_p(Ord, Off, RootsVec, al_at(SecSzs, 0))) of
                 true ->
                     ((not maps:is_key(Pk, Gpos)) andalso (not maps:is_key(Pk, PrimUsed)));
                 false -> nil
@@ -1013,8 +1008,8 @@ xa_macho_build_locals(Locals, Idx, DataAddr, BssAddr, SecSzs, RootsVec, NeedB26,
                     false -> xa_macho_build_locals(
                         al_cdr(Locals),
                         al_wrap((Idx + 1)),
-                        DataAddr,
-                        BssAddr,
+                        HasRo,
+                        SecAddrs,
                         SecSzs,
                         RootsVec,
                         NeedB26,
@@ -1030,7 +1025,7 @@ xa_macho_build_locals(Locals, Idx, DataAddr, BssAddr, SecSzs, RootsVec, NeedB26,
 
 %% Build external defined N_SECT|N_EXT symbol entries (with leading '_') and reject duplicate global symbols,
 %% marking non-root or duplicate-offset global symbols with N_ALT_ENTRY (0x0200).
-xa_macho_build_globals(Globals, Idx, DataAddr, BssAddr, SecSzs, RootsVec, NeedB26, PrimUsed, OffSym, GlobSeen, SymsAcc) ->
+xa_macho_build_globals(Globals, Idx, HasRo, SecAddrs, SecSzs, RootsVec, NeedB26, PrimUsed, OffSym, GlobSeen, SymsAcc) ->
     case (Globals =:= nil orelse Globals =:= []) of
         true -> [Idx, GlobSeen, OffSym, lists:reverse(SymsAcc)];
         false ->
@@ -1038,12 +1033,12 @@ xa_macho_build_globals(Globals, Idx, DataAddr, BssAddr, SecSzs, RootsVec, NeedB2
             Nm = xa_obj_sym_name(D),
             Sec = xa_obj_sym_sec(D),
             Off = xa_obj_sym_off(D),
-            Ord = xa_macho_sec_ord(Sec),
+            Ord = xa_macho_sec_ord(Sec, HasRo),
             SecSz = xa_macho_sec_size(Ord, SecSzs),
-            Val = al_wrap((xa_macho_sec_base(Ord, DataAddr, BssAddr) + Off)),
+            Val = al_wrap((xa_macho_sec_base(Ord, SecAddrs) + Off)),
             Mname = ("_" ++ Nm),
             Pk = xa_macho_pos_key(Ord, Off),
-            IsPrim = case al_truthy(xa_macho_atom_root_p(Ord, Off, RootsVec, al_nth(0, SecSzs))) of
+            IsPrim = case al_truthy(xa_macho_atom_root_p(Ord, Off, RootsVec, al_at(SecSzs, 0))) of
                 true ->
                     (not maps:is_key(Pk, PrimUsed));
                 false -> nil
@@ -1069,8 +1064,8 @@ xa_macho_build_globals(Globals, Idx, DataAddr, BssAddr, SecSzs, RootsVec, NeedB2
                     false -> xa_macho_build_globals(
                         al_cdr(Globals),
                         al_wrap((Idx + 1)),
-                        DataAddr,
-                        BssAddr,
+                        HasRo,
+                        SecAddrs,
                         SecSzs,
                         RootsVec,
                         NeedB26,
@@ -1118,19 +1113,19 @@ xa_macho_chk_addend24(Addend, SymName) ->
     end.
 
 %% Resolve a relocation target (sym-kind, sym-name) to (sym-idx . base-off), failing closed if missing.
-xa_macho_resolve_target(Skind, Sname, LocMap, ExtMap) ->
+xa_macho_resolve_target(Skind, Sname, HasRo, LocMap, ExtMap) ->
     case (Skind =:= ext) of
         true -> Eidx = maps:get(Sname, ExtMap, nil),
         case (Eidx =:= nil orelse Eidx =:= []) of
             true -> error(("xa-obj-macho-emit: missing external symbol in ext-syms: " ++ al_str(Sname)));
             false -> al_cons(Eidx, 0)
         end;
-        false -> case ((Skind =:= text) orelse (Skind =:= data) orelse (Skind =:= bss)) of
+        false -> case ((Skind =:= text) orelse (Skind =:= rodata) orelse (Skind =:= data) orelse (Skind =:= bss)) of
             true -> Linfo = maps:get(Sname, LocMap, nil),
             case (Linfo =:= nil orelse Linfo =:= []) of
                 true -> error(("xa-obj-macho-emit: internal reloc target missing from local-defs: " ++ al_str(Sname)));
                 false ->
-                    WantOrd = xa_macho_sec_ord(Skind),
+                    WantOrd = xa_macho_sec_ord(Skind, HasRo),
                     case (not (al_nth(1, Linfo) =:= WantOrd)) of
                         true -> error(("xa-obj-macho-emit: local symbol section mismatch for " ++ al_str(Sname)));
                         false -> al_cons(al_nth(0, Linfo), al_nth(2, Linfo))
@@ -1141,7 +1136,7 @@ xa_macho_resolve_target(Skind, Sname, LocMap, ExtMap) ->
     end.
 
 %% Encode all .text relocations into Mach-O relocation_info pairs, validating ranges and alignments.
-xa_macho_encode_trelocs(Trelocs, TextSz, LocMap, ExtMap, Acc) ->
+xa_macho_encode_trelocs(Trelocs, TextSz, HasRo, LocMap, ExtMap, Acc) ->
     case (Trelocs =:= nil orelse Trelocs =:= []) of
         true -> xa_macho_sort_relocs_desc(lists:reverse(Acc));
         false ->
@@ -1154,7 +1149,7 @@ xa_macho_encode_trelocs(Trelocs, TextSz, LocMap, ExtMap, Acc) ->
             case ((Off < 0) orelse ((Off + 4) > TextSz) orelse (not ((Off band 3) =:= 0))) of
                 true -> error(("xa-obj-macho-emit: invalid .text reloc offset " ++ al_str(Off) ++ " for " ++ al_str(Sname)));
                 false ->
-                    Tgt = xa_macho_resolve_target(Skind, Sname, LocMap, ExtMap),
+                    Tgt = xa_macho_resolve_target(Skind, Sname, HasRo, LocMap, ExtMap),
                     Sidx = al_car(Tgt),
                     BaseOff = al_cdr(Tgt),
                     case ((Kind =:= 'a64-call26') orelse (Kind =:= 'a64-jump26')) of
@@ -1162,7 +1157,14 @@ xa_macho_encode_trelocs(Trelocs, TextSz, LocMap, ExtMap, Acc) ->
                             true -> error(("xa-obj-macho-emit: non-zero addend on branch26 for " ++ al_str(Sname)));
                             false ->
                                 W1 = xa_macho_reloc_word1(Sidx, 1, 2, 1, 2),
-                                xa_macho_encode_trelocs(al_cdr(Trelocs), TextSz, LocMap, ExtMap, al_cons(al_cons(Off, W1), Acc))
+                                xa_macho_encode_trelocs(
+                                    al_cdr(Trelocs),
+                                    TextSz,
+                                    HasRo,
+                                    LocMap,
+                                    ExtMap,
+                                    al_cons(al_cons(Off, W1), Acc)
+                                )
                         end;
                         false -> case (Kind =:= 'a64-adrp') of
                             true -> WPg = xa_macho_reloc_word1(Sidx, 1, 2, 1, 3),
@@ -1172,7 +1174,14 @@ xa_macho_encode_trelocs(Trelocs, TextSz, LocMap, ExtMap, Acc) ->
                                     A24 = xa_macho_chk_addend24(Addend, Sname),
                                     al_cons(al_cons(Off, xa_macho_reloc_word1(A24, 0, 2, 0, 10)), Acc)
                             end,
-                            xa_macho_encode_trelocs(al_cdr(Trelocs), TextSz, LocMap, ExtMap, al_cons(al_cons(Off, WPg), Acc1));
+                            xa_macho_encode_trelocs(
+                                al_cdr(Trelocs),
+                                TextSz,
+                                HasRo,
+                                LocMap,
+                                ExtMap,
+                                al_cons(al_cons(Off, WPg), Acc1)
+                            );
                             false -> case ((Kind =:= 'a64-add-lo12') orelse
                                 (Kind =:= 'a64-ldst64-lo12') orelse
                                 (Kind =:= 'a64-ldst32-lo12') orelse
@@ -1205,7 +1214,14 @@ xa_macho_encode_trelocs(Trelocs, TextSz, LocMap, ExtMap, Acc) ->
                                         A24_1 = xa_macho_chk_addend24(Addend, Sname),
                                         al_cons(al_cons(Off, xa_macho_reloc_word1(A24_1, 0, 2, 0, 10)), Acc)
                                 end,
-                                xa_macho_encode_trelocs(al_cdr(Trelocs), TextSz, LocMap, ExtMap, al_cons(al_cons(Off, WLo), Acc1_1));
+                                xa_macho_encode_trelocs(
+                                    al_cdr(Trelocs),
+                                    TextSz,
+                                    HasRo,
+                                    LocMap,
+                                    ExtMap,
+                                    al_cons(al_cons(Off, WLo), Acc1_1)
+                                );
                                 false -> error(("xa-obj-macho-emit: unsupported AArch64 text reloc kind: " ++ al_str(Kind)))
                             end
                         end
@@ -1215,7 +1231,7 @@ xa_macho_encode_trelocs(Trelocs, TextSz, LocMap, ExtMap, Acc) ->
 
 %% Encode all .data 64-bit pointer relocations into ARM64_RELOC_UNSIGNED pairs and collect (off . addend) patches;
 %% returns (ascending-patches . descending-relocs).
-xa_macho_encode_drelocs(Drelocs, DataSz, LocMap, ExtMap, Pm, Acc) ->
+xa_macho_encode_drelocs(Drelocs, DataSz, HasRo, LocMap, ExtMap, Pm, Acc) ->
     case (Drelocs =:= nil orelse Drelocs =:= []) of
         true -> al_cons(lists:reverse(xa_macho_sort_relocs_desc(lists:reverse(Pm))), xa_macho_sort_relocs_desc(lists:reverse(Acc)));
         false ->
@@ -1227,13 +1243,14 @@ xa_macho_encode_drelocs(Drelocs, DataSz, LocMap, ExtMap, Pm, Acc) ->
             case ((Off < 0) orelse ((Off + 8) > DataSz)) of
                 true -> error(("xa-obj-macho-emit: invalid .data reloc offset " ++ al_str(Off) ++ " for " ++ al_str(Sname)));
                 false ->
-                    Tgt = xa_macho_resolve_target(Skind, Sname, LocMap, ExtMap),
+                    Tgt = xa_macho_resolve_target(Skind, Sname, HasRo, LocMap, ExtMap),
                     Sidx = al_car(Tgt),
                     Pm1 = al_cons(al_cons(Off, Addend), Pm),
                     W1 = xa_macho_reloc_word1(Sidx, 0, 3, 1, 0),
                     xa_macho_encode_drelocs(
                         al_cdr(Drelocs),
                         DataSz,
+                        HasRo,
                         LocMap,
                         ExtMap,
                         Pm1,
@@ -1320,14 +1337,17 @@ xa_macho_nlists_str_loop(Nlists, Blk, Nblk, Done) ->
         end
     end.
 
-%% Emit the Mach-O 64-bit header, load commands (with MH_SUBSECTIONS_VIA_SYMBOLS), and 8-byte pad: 480 bytes, or 560
-%% when `leaf` is `#(addr size off)` of the Wave 4A-1 `__ALIEN,__leaf` metadata section (a fourth `section_64` after
-%% `__bss`, `S_REGULAR | S_ATTR_DEBUG`, alignment 2^2, no relocations; Section 6.3).
-xa_macho_build_header(Plat, Minos, Sdk, TextSz, DataAddr, DataSz, DataOff, BssAddr, BssSz, Vmsize, Filesize, TrelOff, NTrel, DrelOff, NDrel, SymOff, Nsyms, StrOff, StrSz, NLoc, NExtdef, AfterGlob, NUndef, Leaf) ->
-    Fo = case (Leaf =:= nil orelse Leaf =:= []) of
-        true -> 480;
-        false -> 560
-    end,
+%% Emit the Mach-O 64-bit header, load commands (with MH_SUBSECTIONS_VIA_SYMBOLS), and 8-byte pad:
+%% 480 bytes base, +80 with `__TEXT,__const` (`ro = #(addr size off)`), +80 with `__ALIEN,__leaf` (`leaf`).
+xa_macho_build_header(Plat, Minos, Sdk, TextSz, Ro, DataAddr, DataSz, DataOff, BssAddr, BssSz, Vmsize, Filesize, TrelOff, NTrel, DrelOff, NDrel, SymOff, Nsyms, StrOff, StrSz, NLoc, NExtdef, AfterGlob, NUndef, Leaf) ->
+    Nsects = al_wrap((al_wrap((3 + case (Ro =:= nil orelse Ro =:= []) of
+    true -> 0;
+    false -> 1
+end)) + case (Leaf =:= nil orelse Leaf =:= []) of
+    true -> 0;
+    false -> 1
+end)),
+    Fo = al_wrap((240 + al_wrap((Nsects * 80)))),
     A0 = begin
         _Th1 = nil,
         _Th2 = xa_macho_push_u32(4277009103, _Th1),
@@ -1350,20 +1370,18 @@ xa_macho_build_header(Plat, Minos, Sdk, TextSz, DataAddr, DataSz, DataOff, BssAd
         _Th8_1 = xa_macho_push_u64(Filesize, _Th7_1),
         _Th9 = xa_macho_push_u32(7, _Th8_1),
         _Th10 = xa_macho_push_u32(7, _Th9),
-        _Th11 = xa_macho_push_u32(
-            case (Leaf =:= nil orelse Leaf =:= []) of
-                true -> 3;
-                false -> 4
-            end,
-            _Th10
-        ),
+        _Th11 = xa_macho_push_u32(Nsects, _Th10),
         xa_macho_push_u32(0, _Th11)
     end,
+    A2t = xa_macho_push_sect64("__text", "__TEXT", 0, TextSz, Fo, 4, TrelOff, NTrel, 2147484672, A1),
+    A2r = case (Ro =:= nil orelse Ro =:= []) of
+        true -> A2t;
+        false -> xa_macho_push_sect64("__const", "__TEXT", al_at(Ro, 0), al_at(Ro, 1), al_at(Ro, 2), 4, 0, 0, 0, A2t)
+    end,
     A2b = begin
-        _Th1_2 = A1,
-        _Th2_2 = xa_macho_push_sect64("__text", "__TEXT", 0, TextSz, Fo, 4, TrelOff, NTrel, 2147484672, _Th1_2),
-        _Th3_2 = xa_macho_push_sect64("__data", "__DATA", DataAddr, DataSz, DataOff, 4, DrelOff, NDrel, 0, _Th2_2),
-        xa_macho_push_sect64("__bss", "__DATA", BssAddr, BssSz, 0, 4, 0, 0, 1, _Th3_2)
+        _Th1_2 = A2r,
+        _Th2_2 = xa_macho_push_sect64("__data", "__DATA", DataAddr, DataSz, DataOff, 4, DrelOff, NDrel, 0, _Th1_2),
+        xa_macho_push_sect64("__bss", "__DATA", BssAddr, BssSz, 0, 4, 0, 0, 1, _Th2_2)
     end,
     A2 = case (Leaf =:= nil orelse Leaf =:= []) of
         true -> A2b;
@@ -1384,8 +1402,8 @@ xa_macho_build_header(Plat, Minos, Sdk, TextSz, DataAddr, DataSz, DataOff, BssAd
     A3 = begin
         _Th1_3 = A2,
         _Th2_3 = xa_macho_push_u32(50, _Th1_3),
-        _Th3_3 = xa_macho_push_u32(24, _Th2_3),
-        _Th4_2 = xa_macho_push_u32(Plat, _Th3_3),
+        _Th3_2 = xa_macho_push_u32(24, _Th2_3),
+        _Th4_2 = xa_macho_push_u32(Plat, _Th3_2),
         _Th5_2 = xa_macho_push_u32(Minos, _Th4_2),
         _Th6_2 = xa_macho_push_u32(Sdk, _Th5_2),
         xa_macho_push_u32(0, _Th6_2)
@@ -1393,8 +1411,8 @@ xa_macho_build_header(Plat, Minos, Sdk, TextSz, DataAddr, DataSz, DataOff, BssAd
     A4 = begin
         _Th1_4 = A3,
         _Th2_4 = xa_macho_push_u32(2, _Th1_4),
-        _Th3_4 = xa_macho_push_u32(24, _Th2_4),
-        _Th4_3 = xa_macho_push_u32(SymOff, _Th3_4),
+        _Th3_3 = xa_macho_push_u32(24, _Th2_4),
+        _Th4_3 = xa_macho_push_u32(SymOff, _Th3_3),
         _Th5_3 = xa_macho_push_u32(Nsyms, _Th4_3),
         _Th6_3 = xa_macho_push_u32(StrOff, _Th5_3),
         xa_macho_push_u32(StrSz, _Th6_3)
@@ -1402,8 +1420,8 @@ xa_macho_build_header(Plat, Minos, Sdk, TextSz, DataAddr, DataSz, DataOff, BssAd
     A5 = begin
         _Th1_5 = A4,
         _Th2_5 = xa_macho_push_u32(11, _Th1_5),
-        _Th3_5 = xa_macho_push_u32(80, _Th2_5),
-        _Th4_4 = xa_macho_push_u32(0, _Th3_5),
+        _Th3_4 = xa_macho_push_u32(80, _Th2_5),
+        _Th4_4 = xa_macho_push_u32(0, _Th3_4),
         _Th5_4 = xa_macho_push_u32(NLoc, _Th4_4),
         _Th6_4 = xa_macho_push_u32(NLoc, _Th5_4),
         _Th7_2 = xa_macho_push_u32(NExtdef, _Th6_4),
@@ -1416,7 +1434,11 @@ xa_macho_build_header(Plat, Minos, Sdk, TextSz, DataAddr, DataSz, DataOff, BssAd
 %% Emit a standard Mach-O 64-bit ARM64 relocatable object (MH_OBJECT) with MH_SUBSECTIONS_VIA_SYMBOLS from an ObjBundle
 %% as one flat byte string (sections are packed into bounded string blocks, never one cons cell per output byte).
 xa_obj_macho_emit(Bundle0) ->
-    Bundle = xa_obj_prune_bss_bundle(Bundle0),
+    Rsp = xa_obj_split_rodata_bundle(xa_obj_prune_bss_bundle(Bundle0)),
+    RoStr = al_car(Rsp),
+    RoSz = al_len(RoStr),
+    HasRo = (RoSz > 0),
+    Bundle = al_cdr(Rsp),
     Arch = xa_obj_b_arch(Bundle),
     Os = xa_obj_b_os(Bundle),
     _ChkArch = case (Arch =:= "aarch64") of
@@ -1447,6 +1469,7 @@ xa_obj_macho_emit(Bundle0) ->
     _Schk = case ((not is_number(BssRaw)) orelse
         (BssRaw < 0) orelse
         (TextSz > 2147483647) orelse
+        (RoSz > 2147483647) orelse
         (DataSz > 2147483647) orelse
         (BssRaw > 2147483647) orelse
         (LeafSz > 2147483647)) of
@@ -1454,12 +1477,24 @@ xa_obj_macho_emit(Bundle0) ->
         false -> true
     end,
     BssSz = BssRaw,
-    Fileoff = case (LeafStr =:= nil orelse LeafStr =:= []) of
-        true -> 480;
-        false -> 560
+    Fileoff = al_wrap((al_wrap((480 + case al_truthy(HasRo) of
+    true -> 80;
+    false -> 0
+end)) + case (LeafStr =:= nil orelse LeafStr =:= []) of
+    true -> 0;
+    false -> 80
+end)),
+    RoAddr = xa_macho_align_up(TextSz, 16),
+    TextPad = al_wrap((RoAddr - TextSz)),
+    RoOff = al_wrap((Fileoff + RoAddr)),
+    DataAddr = case al_truthy(HasRo) of
+        true -> xa_macho_align_up(al_wrap((RoAddr + RoSz)), 16);
+        false -> RoAddr
     end,
-    DataAddr = xa_macho_align_up(TextSz, 16),
-    TextPad = al_wrap((DataAddr - TextSz)),
+    RoPad = case al_truthy(HasRo) of
+        true -> al_wrap((DataAddr - al_wrap((RoAddr + RoSz))));
+        false -> 0
+    end,
     DataOff = al_wrap((Fileoff + DataAddr)),
     LeafAddr = xa_macho_align_up(al_wrap((DataAddr + DataSz)), 4),
     LeafPad = case (LeafStr =:= nil orelse LeafStr =:= []) of
@@ -1478,33 +1513,28 @@ xa_obj_macho_emit(Bundle0) ->
     LocalsIn = xa_obj_b_locals(Bundle),
     GlobalsIn = xa_obj_b_globals(Bundle),
     TrelocsIn = xa_obj_b_trelocs(Bundle),
-    SecSzs = [TextSz, DataSz, BssSz],
+    SecAddrs = case al_truthy(HasRo) of
+        true -> al_vec([0, RoAddr, DataAddr, BssAddr]);
+        false -> al_vec([0, DataAddr, BssAddr])
+    end,
+    SecSzs = case al_truthy(HasRo) of
+        true -> al_vec([TextSz, RoSz, DataSz, BssSz]);
+        false -> al_vec([TextSz, DataSz, BssSz])
+    end,
     TAna = xa_macho_analyze_text(TextStr, TextSz, LocalsIn, GlobalsIn, TrelocsIn),
     RootsVec = al_car(TAna),
     CandsVec = al_cdr(TAna),
     Rlen = al_len(RootsVec),
     NeedB26 = (Rlen > 1),
-    Si0 = xa_macho_scan_sym_defs(GlobalsIn, true, #{}, #{}, #{}),
-    Si1 = xa_macho_scan_sym_defs(LocalsIn, nil, al_nth(0, Si0), al_nth(1, Si0), al_nth(2, Si0)),
+    Si0 = xa_macho_scan_sym_defs(GlobalsIn, true, HasRo, #{}, #{}, #{}),
+    Si1 = xa_macho_scan_sym_defs(LocalsIn, nil, HasRo, al_nth(0, Si0), al_nth(1, Si0), al_nth(2, Si0)),
     Gpos = al_nth(0, Si1),
-    AncRes = xa_macho_add_anchors(
-        1,
-        0,
-        DataAddr,
-        BssAddr,
-        SecSzs,
-        al_nth(1, Si1),
-        al_nth(2, Si1),
-        NeedB26,
-        #{},
-        #{},
-        nil
-    ),
+    AncRes = xa_macho_add_anchors(1, 0, SecAddrs, SecSzs, al_nth(1, Si1), al_nth(2, Si1), NeedB26, #{}, #{}, nil),
     LocRes = xa_macho_build_locals(
         LocalsIn,
         al_nth(0, AncRes),
-        DataAddr,
-        BssAddr,
+        HasRo,
+        SecAddrs,
         SecSzs,
         RootsVec,
         NeedB26,
@@ -1520,8 +1550,8 @@ xa_obj_macho_emit(Bundle0) ->
     GlobRes = xa_macho_build_globals(
         GlobalsIn,
         NLoc,
-        DataAddr,
-        BssAddr,
+        HasRo,
+        SecAddrs,
         SecSzs,
         RootsVec,
         NeedB26,
@@ -1542,7 +1572,7 @@ xa_obj_macho_emit(Bundle0) ->
     ExtSyms = al_nth(2, ExtRes),
     NUndef = al_wrap((Nsyms - AfterGlob)),
     AllSyms = xa_append_fast(LocSyms, xa_append_fast(GlobSyms, ExtSyms)),
-    TrelBase = xa_macho_encode_trelocs(TrelocsIn, TextSz, LocMap, ExtMap, nil),
+    TrelBase = xa_macho_encode_trelocs(TrelocsIn, TextSz, HasRo, LocMap, ExtMap, nil),
     TrelRes = case al_truthy(NeedB26) of
         true ->
             xa_macho_stream_b26_back(
@@ -1568,7 +1598,7 @@ xa_obj_macho_emit(Bundle0) ->
     TextStr2 = al_nth(0, TrelRes),
     NTrel = al_nth(1, TrelRes),
     TrelStr = al_nth(2, TrelRes),
-    DrelRes = xa_macho_encode_drelocs(xa_obj_b_drelocs(Bundle), DataSz, LocMap, ExtMap, nil, nil),
+    DrelRes = xa_macho_encode_drelocs(xa_obj_b_drelocs(Bundle), DataSz, HasRo, LocMap, ExtMap, nil, nil),
     DataPats = al_car(DrelRes),
     DrelEnc = al_cdr(DrelRes),
     NDrel = xa_list_len(DrelEnc),
@@ -1602,6 +1632,10 @@ xa_obj_macho_emit(Bundle0) ->
         Minos,
         Sdk,
         TextSz,
+        case al_truthy(HasRo) of
+            true -> al_vec([RoAddr, RoSz, RoOff]);
+            false -> nil
+        end,
         DataAddr,
         DataSz,
         DataOff,
@@ -1631,6 +1665,8 @@ xa_obj_macho_emit(Bundle0) ->
             HdrStr,
             TextStr2,
             xa_macho_zeros_str(TextPad),
+            RoStr,
+            xa_macho_zeros_str(RoPad),
             xa_macho_patch_data_str(DataStr, 0, DataPats, nil),
             xa_macho_zeros_str(LeafPad),
             case (LeafStr =:= nil orelse LeafStr =:= []) of

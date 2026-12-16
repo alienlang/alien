@@ -130,8 +130,8 @@ fun xaFfiCheckCSymbolNamespace(s: Any?): Any? {
     val p = xaFfiInternalSymPrefix(
         s,
         listOf(
-            "__alien_", "__xa_", "rt_", "xfn_", "xclo_", "xstr_", "xsym_", "xsymn_",
-            "xbig_", "xbign_", "xen_", "xq_"
+            "__alien_", "__xa_", "rt_", "xfn_", "xclo_", "xstr_", "xsym_", "xsymp_",
+            "xsymn_", "xbig_", "xbign_", "xen_", "xq_"
         )
     )
     val ip = xaFfiInternalPrefix(s)

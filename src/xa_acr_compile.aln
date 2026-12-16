@@ -1765,9 +1765,9 @@
                            (xa-append-fast (xa-ffi-lifecycle-names-for-tgt pfx td1) exp-csyms)
                            (cons "main" exp-csyms))))
              (cons (xa-obj-elf-emit
-                     (xa-emit-x64-obj-bundle-opts ncode ndata (cadr rt-split) gdefs ext-syms
+                     (xa-obj-mark-ro-ok (xa-emit-x64-obj-bundle-opts ncode ndata (cadr rt-split) gdefs ext-syms
                        (list (cons 'lib-p lib-p) (cons 'lib-pfx pfx) (cons 'rt-bss-labels rt-bss-labels)
-                             (cons 'tc-r15 t) (cons 'win64 nil) (cons 'target td1))))
+                             (cons 'tc-r15 t) (cons 'win64 nil) (cons 'target td1)))))
                    ffi))))))))
 
 ;; CLI entrypoint compiling an x86-64 Android ACR source file to a relocatable ELF64 .o (tc-r15, epoll reactor,
