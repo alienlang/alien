@@ -588,8 +588,8 @@
                (v (f64-vec-ref buf (fx+ k 2))) (e (f64-vec-ref buf (fx+ k 3))))
           (heap-down buf 0 nsz a b v e)))))
 
-  ;; Re-sums values and errors over slots [lo..hi) in buf.
-  (def- resum-range ((buf f64-vec) (lo i64) (hi i64) (vs f64) (es f64)) -> (values f64 f64)
+  ;; Re-sums values and errors over slots [lo..hi) in borrowed buf without consuming unique ownership.
+  (def- resum-range ((buf &f64-vec) (lo i64) (hi i64) (vs f64) (es f64)) -> (values f64 f64)
     (if (fx>= lo hi) (values vs es)
       (let ((k (fxshl lo 2)))
         (resum-range buf (fx+ lo 1) hi (f64+ vs (f64-vec-ref buf (fx+ k 2))) (f64+ es (f64-vec-ref buf (fx+ k 3)))))))
@@ -658,8 +658,8 @@
             (q9-down (q9-copy buf pos best) best sz a b v e fa fb fm fql fqr)
             (q9-set buf pos a b v e fa fb fm fql fqr))))))
 
-  ;; Re-sums values and errors over slots [lo..hi) in 9-lane QAWO heap buf.
-  (def- q9-resum ((buf f64-vec) (lo i64) (hi i64) (vs f64) (es f64)) -> (values f64 f64)
+  ;; Re-sums values and errors over slots [lo..hi) in borrowed 9-lane QAWO heap buf.
+  (def- q9-resum ((buf &f64-vec) (lo i64) (hi i64) (vs f64) (es f64)) -> (values f64 f64)
     (if (fx>= lo hi) (values vs es)
       (let ((k (fx+ (fxshl lo 3) lo)))
         (q9-resum buf (fx+ lo 1) hi (f64+ vs (f64-vec-ref buf (fx+ k 2))) (f64+ es (f64-vec-ref buf (fx+ k 3)))))))
@@ -762,7 +762,18 @@
                   (cond
                     ((fle esum1 ebnd)
                      (bind ((sv f64) (se f64)) (q9-resum buf2 0 n1 0.0 0.0)
-                       (qk/quad-make-result sv se nev1 n1 t 'ok)))
+                       (cond
+                         ((fle se (fmax2 atol (f64* rtol (if (f64< sv 0.0) (f64- 0.0 sv) sv))))
+                          (qk/quad-make-result sv se nev1 n1 t 'ok))
+                         ((fx>= st1 15)
+                          (let ((use-e (and (fin rb) (fin eb) (f64< eb se))))
+                            (qk/quad-make-result (if use-e rb sv) (if use-e eb se) nev1 n1 nil 'roundoff)))
+                         ((or (fx>= n1 cap) (fx> (fx+ nev1 50) max-ev))
+                          (let ((use-e (and (fin rb) (fin eb) (f64< eb se))))
+                            (qk/quad-make-result (if use-e rb sv) (if use-e eb se) nev1 n1 nil
+                              (if (fx>= n1 cap) 'max-subdiv 'max-evals))))
+                         (t (qawo-loop f omega is-cos ws2 mc-slots ct atol rtol cap max-ev defabs csgn buf2 ncap ep r3
+                              n1 nev1 sv se ep-n nres rb eb st1)))))
                     ((fx>= st1 15)
                      (bind ((sv f64) (se f64)) (q9-resum buf2 0 n1 0.0 0.0)
                        (let ((use-e (and (fin rb) (fin eb) (f64< eb se))))
@@ -941,7 +952,15 @@
                     (cond
                       ((fle esum1 ebnd)
                        (bind ((sv f64) (se f64)) (resum-range buf2 0 n1 0.0 0.0)
-                         (qk/quad-make-result (f64* sgn sv) se nev1 n1 t 'ok)))
+                         (cond
+                           ((fle se (fmax2 atol (f64* rtol (if (f64< sv 0.0) (f64- 0.0 sv) sv))))
+                            (qk/quad-make-result (f64* sgn sv) se nev1 n1 t 'ok))
+                           ((fx>= st1 15)
+                            (qk/quad-make-result (f64* sgn sv) se nev1 n1 nil 'roundoff))
+                           ((or (fx>= n1 cap) (fx> (fx+ nev1 50) max-ev))
+                            (qk/quad-make-result (f64* sgn sv) se nev1 n1 nil
+                              (if (fx>= n1 cap) 'max-subdiv 'max-evals)))
+                           (t (qawc-loop f c sgn atol rtol cap max-ev buf2 n1 nev1 sv se st1)))))
                       ((fx>= st1 15)
                        (bind ((sv f64) (se f64)) (resum-range buf2 0 n1 0.0 0.0)
                          (qk/quad-make-result (f64* sgn sv) se nev1 n1 nil 'roundoff)))

@@ -490,6 +490,96 @@
          (near (qo/quad-qawo pk 0.0 1.0 12.0 'sin 1.0e-10 1.0e-10 200 lim) qsv 1.0e-9)
          (near (qo/quad-qawo (lambda ((x f64)) -> f64 (m/exp (f64- 0.0 x))) 0.0 1.0 200.0 'cos 1.0e-10 1.0e-10 200 lim) qhv 1.0e-9))))
 
+;; Specialized QAGS macro exercising running-error-sum cancellation drift guard.
+(qk/define-qags qags-drift-reg () x
+  (cond ((f64= x 0.25) 1.0e18)
+        ((f64> x 0.777) 10.0)
+        (t 0.0)))
+
+;; Specialized QAGS macro exercising fresh re-summed exit tolerance bound against stale wb[65].
+(qk/define-qags qags-stale-bnd-reg ((c0 f64) (cL f64) (cR f64)) x
+  (cond ((f64= x c0) 1.0e48)
+        ((f64= x cL) 1.234567e46)
+        ((f64= x cR) -1.55e17)
+        (t 0.0)))
+
+;; Verifies running-error-sum drift re-check in QAGS/define-qags/QAWO/QAWC and QAGP budget/cancellation/re-refinement.
+(def- check-convergence-and-qagp-regressions ((lim qk/QuadLimits)) -> bool
+  (let* ((ok-tol (lambda ((res (r/Result qk/QuadResult str)) (ref f64) (atol f64) (rtol f64)) -> bool
+                   (match res
+                     ((r/Err _) nil)
+                     ((r/Ok qr)
+                      (let* ((v (qk/quad-result-value qr)) (e (qk/quad-result-abserr qr))
+                             (av (ab v)) (rt (f64* rtol av)) (eb (if (f64> atol rt) atol rt)))
+                        (and (qk/quad-result-converged? qr) (eq (qk/quad-result-status qr) 'ok)
+                             (or (f64< e eb) (f64= e eb))
+                             (f64< (ab (f64- v ref)) (f64* 2.0 eb))))))))
+         (f-drift (lambda ((x f64)) -> f64
+                    (cond ((f64= x 0.25) 1.0e18) ((f64> x 0.777) 10.0) (t 0.0))))
+         (c0 (f64+ (f64* 0.5 -1.0) (f64* 0.5 40.45)))
+         (cL (f64+ (f64* 0.5 -1.0) (f64* 0.5 c0)))
+         (cR (f64+ (f64* 0.5 c0) (f64* 0.5 40.45)))
+         (f-stale (lambda ((x f64)) -> f64
+                    (cond ((f64= x c0) 1.0e48) ((f64= x cL) 1.234567e46) ((f64= x cR) -1.55e17) (t 0.0))))
+         (ok-stale-qags (match (qk/quad-qags f-stale -1.0 40.45 0.0 1.0e-12 5 lim)
+                          ((r/Ok qr) (and (qk/quad-result-converged? qr) (eq (qk/quad-result-status qr) 'ok)
+                                          (f64= (qk/quad-result-value qr) 0.0) (f64= (qk/quad-result-abserr qr) 0.0)))
+                          ((r/Err _) nil)))
+         (ok-stale-mac (match (qags-stale-bnd-reg c0 cL cR -1.0 40.45 0.0 1.0e-12 5 lim)
+                         ((r/Ok qr) (and (qk/quad-result-converged? qr) (eq (qk/quad-result-status qr) 'ok)
+                                         (f64= (qk/quad-result-value qr) 0.0) (f64= (qk/quad-result-abserr qr) 0.0)))
+                         ((r/Err _) nil)))
+         (qawo-ref (f64* 5.0 (f64- (m/sin 2.0) (m/sin 1.554))))
+         (qawc-ref (f64* 10.0 (m/log (f64/ 0.4 0.177))))
+         (f-bud (lambda ((x f64)) -> f64
+                  (if (f64< x 1.0) 1.0 (f64/ 1.0 (f64sqrt (f64- x 1.0))))))
+         (ok-bud5 (match (qk/quad-qagp f-bud 0.0 2.0 (fv 1.0) 1.0e-12 1.0e-12 5 lim)
+                    ((r/Ok qr) (and (<= (qk/quad-result-nsub qr) 5) (not (qk/quad-result-converged? qr))
+                                    (eq (qk/quad-result-status qr) 'max-subdiv)))
+                    ((r/Err _) nil)))
+         (ok-bud2 (match (qk/quad-qagp f-bud 0.0 2.0 (fv 1.0) 1.0e-12 1.0e-12 2 lim)
+                    ((r/Ok qr) (and (<= (qk/quad-result-nsub qr) 2) (not (qk/quad-result-converged? qr))
+                                    (eq (qk/quad-result-status qr) 'max-subdiv)))
+                    ((r/Err _) nil)))
+         (f-pass1 (lambda ((x f64)) -> f64
+                    (if (f64< x 1.0)
+                      (if (f64= x 0.5) 1.0e10 1.0)
+                      (m/sin (f64* 2000.0 x)))))
+         (ok-pass1 (match (qk/quad-limits 50 50000 200)
+                     ((r/Err _) nil)
+                     ((r/Ok plim)
+                      (match (qk/quad-qagp f-pass1 0.0 2.0 (fv 1.0) 0.0 1.0e-8 50 plim)
+                        ((r/Ok qr) (and (<= (qk/quad-result-nsub qr) 50) (not (qk/quad-result-converged? qr))
+                                        (eq (qk/quad-result-status qr) 'max-subdiv)))
+                        ((r/Err _) nil)))))
+         (f-canc (lambda ((x f64)) -> f64
+                   (if (f64< x 1.0)
+                     (f64* 1.0e6 (f64+ 1.0 (m/sin (f64* 50.0 x))))
+                     (f64* -1.0e6 (f64+ 1.0 (m/sin (f64* 50.0 (f64- x 1.0))))))))
+         (f-spike (lambda ((x f64)) -> f64
+                    (if (f64< x 1.0)
+                      (if (f64= x 0.5) 1.0e8 1.0)
+                      (m/sin (f64* 40.0 x)))))
+         (spike-ref (f64+ 1.0 (f64/ (f64- (m/cos 40.0) (m/cos 80.0)) 40.0)))
+         (ok-lanes (match (qk/quad-limits 200 10000 160)
+                     ((r/Err _) nil)
+                     ((r/Ok llim)
+                      (ok-tol (qk/quad-qagp (lambda ((x f64)) -> f64 (m/sin (f64* 30.0 x)))
+                                0.0 2.0 (fv 1.0) 1.0e-10 1.0e-10 200 llim)
+                        (f64/ (f64- 1.0 (m/cos 60.0)) 30.0) 1.0e-10 1.0e-10)))))
+    (and (ok-tol (qk/quad-qags f-drift 0.0 1.0 1.0e-6 0.0 200 lim) 2.23 1.0e-6 0.0)
+         (ok-tol (qags-drift-reg 0.0 1.0 1.0e-6 0.0 200 lim) 2.23 1.0e-6 0.0)
+         ok-stale-qags
+         ok-stale-mac
+         (ok-tol (qo/quad-qawo f-drift 0.0 1.0 2.0 'cos 1.0e-6 0.0 200 lim) qawo-ref 1.0e-6 0.0)
+         (ok-tol (qo/quad-qawc f-drift 0.0 1.0 0.6 1.0e-6 0.0 200 lim) qawc-ref 1.0e-6 0.0)
+         ok-bud5
+         ok-bud2
+         ok-pass1
+         (ok-tol (qk/quad-qagp f-canc 0.0 2.0 (fv 1.0) 1.0e-6 1.0e-6 500 lim) 0.0 1.0e-6 1.0e-6)
+         (ok-tol (qk/quad-qagp f-spike 0.0 2.0 (fv 1.0) 1.0e-8 1.0e-8 500 lim) spike-ref 1.0e-8 1.0e-8)
+         ok-lanes)))
+
 ;; Entry point returning pass count and raw IEEE-754 SHA-256 parity digest for cross-target verification.
 (def main () -> str
   (let* ((lim (qk/quad-default-limits))
@@ -506,4 +596,5 @@
       ((not (check-hcub3d-deep lim)) "QUAD_ORACLE_FAILED: hcub3d deep Wasm32 stack check")
       ((not (check-macro-hygiene-parity lim)) "QUAD_ORACLE_FAILED: macro hygiene/parity check")
       ((not (check-opt-regressions lim)) "QUAD_ORACLE_FAILED: opt regression check")
+      ((not (check-convergence-and-qagp-regressions lim)) "QUAD_ORACLE_FAILED: convergence/qagp regression check")
       (t (cat "ALL_TESTS_PASSED checks=" (str (acc-passed a6)) " QUAD_SHA256=" dig)))))
