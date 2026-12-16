@@ -434,7 +434,7 @@ private func xaR5aJdecRefillEx(_ pfx: Any?, _ sendOff: Any?, _ acc: Any?) -> Any
 }
 
 /// Emit inline 48-bit (6-byte) 64-bit-SWAR JPEG refill for `.Lq1f` (`x23 = send - 8`, `x12 = 0x0101..01`, `x13 = 0x8080..80`).
-/// Refills whenever `bc <= 16` so fast path guarantees `bc >= 17` (6 bytes loaded via 8B `ldr x0`, strictly within `x22 <= send - 8`).
+/// Callers trigger at `bc <= 12` so `bc_new <= 60` (lossless 61-bit fixnum; 6B loaded via 8B `ldr x0`, strictly within `x22 <= send - 8`).
 private func xaR5aJdecRefill48Body(_ lsl: Any?, _ lok: Any?, _ acc: Any?) -> Any? {
     let __th_1 = acc
     let __th_2 = xaSbaS("cr 22 23", __th_1)
@@ -462,7 +462,7 @@ private func xaR5aJdecRefill(_ pfx: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Emit inline 1..16-bit canonical JPEG Huffman slow decode from MSB-aligned x24 (tbl-off=0 for DC, 512 for AC).
-/// Ensures `bc >= 16` while preserving `bc <= 60` and computes `slow_ptr` directly from `x21` + `[sp+624]` (zero per-block spill).
+/// Refills when `bc < 16` (48-bit SWAR if `bc <= 12`, byte-wise `.Lqm` otherwise, preserving `bc <= 60`) and computes `slow_ptr` from `x21` + `[sp+624]`.
 private func xaR5aJdecSlow(_ tblOff: Any?, _ pfx: Any?, _ lgot: Any?, _ acc: Any?) -> Any? {
     let llp = pfx + "_lp"
     let lnx = pfx + "_nx"
@@ -520,7 +520,7 @@ private func xaR5aJdecAcSkip1(_ acc: Any?) -> Any? {
 }
 
 /// Emit AArch64 Baseline JPEG DC + AC Huffman decode into s16[64] at [x8+0..127] (entry: x14=bs, x15=qzz, x10=htab_dc).
-/// Sets x17=sparsity mask (bit 6=row>=4, bit 3=col>=4), x27=dc0, x16=k-64; 25-insn hot AC loop with 48-bit refill.
+/// Sets x17=sparsity mask (bit 6=row>=4, bit 3=col>=4, bit 0=any AC stored), x27=dc0, x16=k-64; 26-insn hot AC loop with 48-bit refill.
 private func xaR5aJdecHuff(_ acc: Any?) -> Any? {
     let __th_1 = acc
     let __th_2 = xaSbaS("mz 17 0 0", __th_1)
@@ -533,7 +533,7 @@ private func xaR5aJdecHuff(_ acc: Any?) -> Any? {
     let __th_6 = xaSbaS("l .Lq1h;cz 0 .LqS;ub 0 0 6 31;l .Lq1i;ci 0 11;bc hi .Lq1;cz 0 .LqT;mr 9 0", __th_5)
     let __th_7 = xaR5aJdecRefill(".Lq5t", __th_6)
     let __th_8 = xaSbaS(
-        "cr 9 25;bc hi .Lq1;neg-r 1 9;lsrv 0 24 1;mvn-r 2 24;lsrv 2 2 1;ci 24 0;csneg 0 0 2 \"lt\";lv 24 24 9;sr 25 25 9;l .LqT;lx 7 31 624;ai 11 31 592;al 11 11 7 3;lx 2 11 0;ar 0 0 2;sx 0 11 0;ldr-h 2 15 2;sb 2 2 0 15;mul 27 0 2;str-h 27 8 0;ai 15 15 256;movn 16 62 0;add-i12 10 10 1;ci 14 1;bc eq .Lq6k;l .LqU;ci 25 12;bc ls .Lq6f;l .Lq6g;ub 0 24 54 63;ldr-rw 0 10 0 1;ub 1 0 0 4;subs-r 25 25 1;bc lo .Lq1;lv 24 24 1;tbz 0 5 .Lq1k;ub 6 0 6 9;adds-r 16 16 6;bc ge .Lq1;ub 0 0 10 31;si 0 0 2048;l .Lq1l;ldr-rw 2 15 16 1;ub 6 2 0 15;sb 2 2 16 31;mul 0 0 2;ai 11 0 1024;ci 11 2047;bc hi .Lq1;str-rh 0 8 6 0;or 17 17 6;adds-i 16 16 1;bc lt .LqU;b .Lqp;l .Lq6f",
+        "cr 9 25;bc hi .Lq1;neg-r 1 9;lsrv 0 24 1;mvn-r 2 24;lsrv 2 2 1;ci 24 0;csneg 0 0 2 \"lt\";lv 24 24 9;sr 25 25 9;l .LqT;lx 7 31 624;ai 11 31 592;al 11 11 7 3;lx 2 11 0;ar 0 0 2;sx 0 11 0;ldr-h 2 15 2;sb 2 2 0 15;mul 27 0 2;str-h 27 8 0;ai 15 15 256;movn 16 62 0;add-i12 10 10 1;ci 14 1;bc eq .Lq6k;l .LqU;ci 25 12;bc ls .Lq6f;l .Lq6g;ub 0 24 54 63;ldr-rw 0 10 0 1;ub 1 0 0 4;subs-r 25 25 1;bc lo .Lq1;lv 24 24 1;tbz 0 5 .Lq1k;ub 6 0 6 9;adds-r 16 16 6;bc ge .Lq1;ub 0 0 10 31;si 0 0 2048;l .Lq1l;ldr-rw 2 15 16 1;ub 6 2 0 15;sb 2 2 16 31;mul 0 0 2;ai 11 0 1024;ci 11 2047;bc hi .Lq1;str-rh 0 8 6 0;or 17 17 6;orr-bm 17 17 0 0;adds-i 16 16 1;bc lt .LqU;b .Lqp;l .Lq6f",
         __th_7
     )
     let __th_9 = xaR5aJdecRefill48Body(".Lq6i", ".Lq6g", __th_8)
