@@ -354,6 +354,11 @@ template <typename T> inline bool al_is_f64(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_f64(*x);
   else { (void)x; return false; }
 }
+template <typename T> inline bool al_is_map(const T& x) {
+  if constexpr (requires { typename std::decay_t<T>::mapped_type; }) { (void)x; return true; }
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_map(*x);
+  else { (void)x; return false; }
+}
 template <typename T> inline int64_t al_int(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) return static_cast<int64_t>(x);
@@ -2229,7 +2234,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     } else {
       const auto vn = al_str(xa_mac_bnd_var(b0));
       const auto nb = [&]() -> AlVal {
-        if (xa_o2_bce_count_bnd(allb, vn, int64_t{0}) > int64_t{1}) {
+        if (al_truthy([&]() -> AlVal {
+          if (al_is_map(allb)) {
+            const auto c = al_get(allb, vn);
+            return ((!al_is_null(c)) && (c > int64_t{1}));
+          } else {
+            return (xa_o2_bce_count_bnd(allb, vn, int64_t{0}) > int64_t{1});
+          }
+        }())) {
           return cur_benv;
         } else {
           return xa_o2_bce_bind_one_fact(
@@ -2858,7 +2870,15 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             const auto bnds = al_head(args);
             const auto bnames = xa_cap_let_names(bnds, nullptr);
             const auto b1 = xa_o2_bce_shadow_names_benv(bnames, mset, benv);
-            const auto nb0 = xa_o2_bce_bind_let_facts(bnds, bnds, benv, b1, tstate, funs, mset);
+            const auto nb0 = xa_o2_bce_bind_let_facts(
+              bnds,
+              xa_o2_let_bnd_counts(bnds, AlMap{}),
+              benv,
+              b1,
+              tstate,
+              funs,
+              mset
+            );
             const auto nb = xa_o2_bce_purge_targets_benv(bnames, nb0);
             const auto s1 = xa_o2_bce_push_list_tbl(al_tail(args), nb, xa_sym_set_add_list(bnames, pshad), tbl, rem);
             return xa_o2_bce_scan_loop(

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 225 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 224 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1553,12 +1553,12 @@ function xaAirOptRpoSuccs(blocks, b, nb, blkidx, scanInstsP, acc) {
 }
 
 /**
- * Largest block or value count given a dense in-place `!i64-vec` scratch table: 4000 slots (32000 bytes) stay below the
- * 32 KiB young-generation object limit, and bound the whole-vector copy each `i64-vec-set` makes in the Stage-0 VM.
+ * Largest block or value count given a dense in-place `!i64-vec` scratch table: 32768 slots (256 KiB of i64 words)
+ * keep large AIR CFGs on the O(1) dense path while bounding the sparse fallback threshold.
  */
 /** @returns {bigint} */
 function xaAirOptDenseCap() {
-  return 4000n;
+  return 32768n;
 }
 
 /** Start RPO at entry, with bounded dense scratch space and a sparse fallback for larger CFGs. */
@@ -2392,19 +2392,6 @@ function xaAirOptDpVecSubtagP(k) {
       (al_equal(k, 136n) || (al_equal(k, 56n) || (al_equal(k, 88n) || al_equal(k, 184n))))
     )
   );
-}
-
-/** Retain immutable `"vl:"` (fixed-length vector element count) keys across dominator merges without extending `"vb:"` live ranges across loops. */
-function xaAirOptDpKeepVl(addM) {
-  return al_map_fold(((out, k, v) => {
-    if ((stringp(k) &&
-      (al_len(k) >= 3n) &&
-      (al_truthy(stringEqAt(k, 0n, "vl:")) || al_truthy(stringEqAt(k, 0n, "vb:"))))) {
-      return mapPut(out, k, v);
-    } else {
-      return out;
-    }
-  }), new Map(), addM);
 }
 
 /**

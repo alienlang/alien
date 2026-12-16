@@ -3921,9 +3921,10 @@ func xaAirOptLUnswitchFn(fn any) any {
 			pri := xaAirOptBlksPri(blocks, blkidx)
 			rpo := nth(1, pri)
 			idom := nth(2, pri)
+			dom := func() any { if (nb > 4) { return xaAirVDomEuler(idom, nb) }; return idom }()
 			rpoPos := xaAirOptBuildRpoNum(rpo, 0, map[any]any{})
 			s := xaAirOptUsLca(alTail(bids), alHead(bids), idom, rpoPos, alWrap((nb + 2)))
-			regM := func() any { if (s <= 0) { return nil }; return xaAirOptUsDomSet(blocks, 0, nb, s, idom, map[any]any{}) }()
+			regM := func() any { if (s <= 0) { return nil }; return xaAirOptUsDomSet(blocks, 0, nb, s, dom, map[any]any{}) }()
 			if ((regM == nil) || (alLen(regM) > 80)) {
 				return fn
 			} else {
@@ -5151,9 +5152,9 @@ func xaAirCsBlkAexitP(iv []any, i int64, n int64) any {
 	}
 }
 
-// Walks blocks in reverse RPO, sinking eligible pure instructions toward their user-block LCA.
+// Walks blocks in reverse RPO, sinking eligible pure instructions toward their user-block LCA (`dom` = Euler or `idom`).
 // local
-func xaAirCsRrpo(rrpo any, blocks []any, valtbl any, nomv any, hasAexit any, idom any, rpoPos any, dm any, frefs any, ubM any, sunkM any, keepM any, chg any) any {
+func xaAirCsRrpo(rrpo any, blocks []any, valtbl any, nomv any, hasAexit any, idom any, dom any, rpoPos any, dm any, frefs any, ubM any, sunkM any, keepM any, chg any) any {
 	if (rrpo == nil) {
 		return []any{sunkM, keepM, chg}
 	} else {
@@ -5178,6 +5179,7 @@ func xaAirCsRrpo(rrpo any, blocks []any, valtbl any, nomv any, hasAexit any, ido
 			nomv,
 			hasAexit,
 			idom,
+			dom,
 			rpoPos,
 			dm,
 			frefs,
@@ -5193,6 +5195,7 @@ func xaAirCsRrpo(rrpo any, blocks []any, valtbl any, nomv any, hasAexit any, ido
 			nomv,
 			hasAexit,
 			idom,
+			dom,
 			rpoPos,
 			dm,
 			frefs,
@@ -5206,7 +5209,7 @@ func xaAirCsRrpo(rrpo any, blocks []any, valtbl any, nomv any, hasAexit any, ido
 
 // Scans block `b` backward and sinks pure single-result instructions into dominated colder/lower-depth blocks.
 // local
-func xaAirCsScanBlk(iv []any, i int64, b int64, db int64, blocks []any, valtbl any, nomv any, hasAexit any, idom any, rpoPos any, dm any, frefs any, ubM any, sunkM any, kept any, bchg any) any {
+func xaAirCsScanBlk(iv []any, i int64, b int64, db int64, blocks []any, valtbl any, nomv any, hasAexit any, idom any, dom any, rpoPos any, dm any, frefs any, ubM any, sunkM any, kept any, bchg any) any {
 	if (i < 0) {
 		return []any{ubM, sunkM, kept, bchg}
 	} else {
@@ -5285,7 +5288,7 @@ func xaAirCsScanBlk(iv []any, i int64, b int64, db int64, blocks []any, valtbl a
 							(dt <= db),
 							func() any {
 								return alAnd(
-									xaAirVDomP(b, tgt, idom),
+									xaAirVDomP(b, tgt, dom),
 									func() any {
 										return alAnd(
 											alOr(nomv, func() any { return ((dt < db) || (!(alEqual(dty, "val")))) }),
@@ -5334,6 +5337,7 @@ func xaAirCsScanBlk(iv []any, i int64, b int64, db int64, blocks []any, valtbl a
 				nomv,
 				hasAexit,
 				idom,
+				dom,
 				rpoPos,
 				dm,
 				frefs,
@@ -5353,6 +5357,7 @@ func xaAirCsScanBlk(iv []any, i int64, b int64, db int64, blocks []any, valtbl a
 				nomv,
 				hasAexit,
 				idom,
+				dom,
 				rpoPos,
 				dm,
 				frefs,
@@ -5419,7 +5424,8 @@ func xaAirOptLColdSinkFn(fn any) any {
 			return fn
 		} else {
 			rpoPos := xaAirOptBuildRpoNum(rpo, 0, map[any]any{})
-			beM := xaAirCsBackEdges(rpo, blocks, blkidx, idom, map[any]any{})
+			dom := func() any { if (nb > 4) { return xaAirVDomEuler(idom, nb) }; return idom }()
+			beM := xaAirCsBackEdges(rpo, blocks, blkidx, dom, map[any]any{})
 			dm := xaAirCsLoopDepths(mapKeys(beM), beM, predsM, map[any]any{})
 			frefs := xaAirUivFactRefs(fn, blocks, 0, nb, xaAirDbpMarkPfacts(xaAirFnParams(fn), map[any]any{}))
 			ubM := xaAirCsBuildUb(rpo, blocks, map[any]any{})
@@ -5432,6 +5438,7 @@ func xaAirOptLColdSinkFn(fn any) any {
 				nomv,
 				hasAexit,
 				idom,
+				dom,
 				rpoPos,
 				dm,
 				frefs,

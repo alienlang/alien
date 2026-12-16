@@ -1437,8 +1437,9 @@
                 (xa-o2-sf-eval lastb sfenv lex tenv kstk sfctx)
                 (let* ((b0 (car bnds))
                        (v0 (str (xa-mac-bnd-var b0)))
-                       (rhs0 (nth 1 b0)))
-                  (xa-o2-sf-eval rhs0 sfenv lex tenv (cons (list 1 v0 rhs0 (cdr bnds) bnds lastb sfenv lex tenv sfenv lex tenv) kstk) sfctx))))))
+                       (rhs0 (nth 1 b0))
+                       (bcnt (xa-o2-let-bnd-counts bnds (map))))
+                  (xa-o2-sf-eval rhs0 sfenv lex tenv (cons (list 1 v0 rhs0 (cdr bnds) bcnt lastb sfenv lex tenv sfenv lex tenv) kstk) sfctx))))))
          ((equal hn "let*")
           (if (or (null (pairp args))
                 (null (pairp (cdr args)))
@@ -1520,7 +1521,7 @@
                    (osf (nth 6 fr))
                    (olex (nth 7 fr))
                    (otenv (nth 8 fr))
-                   (dupp (> (xa-o2-bce-count-bnd allb vn 0) 1))
+                   (dupp (if (mapp allb) (let ((c (get allb vn))) (and (not (null c)) (fx> c 1))) (> (xa-o2-bce-count-bnd allb vn 0) 1)))
                    (ismut (not (null (xa-sb-has-p vn mset))))
                    (nsf
                      (xa-avl-put vn
@@ -1668,7 +1669,7 @@
         (let* ((vn (str (xa-mac-bnd-var b0)))
                (rhs (nth 1 b0))
                (ismut (not (null (xa-sb-has-p vn mset))))
-               (isdup (> (xa-o2-bce-count-bnd allb vn 0) 1))
+               (isdup (if (mapp allb) (let ((c (get allb vn))) (and (not (null c)) (fx> c 1))) (> (xa-o2-bce-count-bnd allb vn 0) 1)))
                (vt (if ismut 0 (xa-typ-infer-val rhs otenv tstate)))
                (vsf (if (or ismut isdup) nil (xa-o2-strict-fixnum-p rhs osf olex otenv tstate totalset globs))))
           (xa-o2-tf-bind-let (cdr bnds) allb olex otenv osf (xa-avl-put vn t nlex) (xa-avl-put vn vt ntenv) (xa-avl-put vn (if vsf t nil) nsf) tstate mset totalset globs (cons (list rhs olex otenv osf) stk)))))))
@@ -1745,7 +1746,7 @@
              ((equal hn "let")
               (if (or (null (pairp args)) (null (xa-asm-proper-list-p (car args))))
                 nil
-                (let ((lr (xa-o2-tf-bind-let (car args) (car args) lex tenv sfenv lex tenv sfenv tstate mset totalset globs rem)))
+                (let ((lr (xa-o2-tf-bind-let (car args) (xa-o2-let-bnd-counts (car args) (map)) lex tenv sfenv lex tenv sfenv tstate mset totalset globs rem)))
                   (if (null lr)
                     nil
                     (xa-o2-tf-loop (xa-o2-tf-push-xs (cdr args) (nth 1 lr) (nth 2 lr) (nth 3 lr) (nth 4 lr)) totalset tstate funs ftypes stypes globs mset)))))
@@ -2188,7 +2189,7 @@
 
 ;; Explicit-stack check returning `t` when `stk` contains any `!ffi`, `extern-c`, indirect, or impure user call that
 ;; could alter external host state (such as revoking an `ext-bytes` mapping), invalidating pure user-fn CSE.
-(def- xa-o2-cse-scope-has-ffi-p (stk funs ctxinfo)
+(def xa-o2-cse-scope-has-ffi-p (stk funs ctxinfo)
   (if (null stk)
     nil
     (let ((x (car stk))
@@ -2385,7 +2386,7 @@
     (let ((x (car xs)))
       (xa-o2-cse-td-bump-xs (cdr xs) (xa-o2-cse-td-bump1 (if (symbolp x) (str x) x) vers)))))
 ;; Snapshots `(nm . ver)` pairs for every watched name in `watched` against current `vers`.
-(def- xa-o2-cse-td-snap (watched vers acc)
+(def xa-o2-cse-td-snap (watched vers acc)
   (if (null watched) acc
     (let ((nm (car watched)))
       (xa-o2-cse-td-snap (cdr watched) vers (cons (cons nm (xa-o2-cse-td-ver vers nm)) acc)))))
@@ -2407,7 +2408,7 @@
       (sym (nth 0 hit)) expr)))
 
 ;; Explicit-stack list driver for top-down versioned CSE and copy-prop substitution.
-(def- xa-o2-cse-td-list (xs avail cpenv vers kstk)
+(def xa-o2-cse-td-list (xs avail cpenv vers kstk)
   (cond ((null xs) (xa-o2-cse-td-cont nil kstk))
         ((and (fx= (map-len avail) 0) (fx= (map-len cpenv) 0)) (xa-o2-cse-td-cont xs kstk))
         (t (xa-o2-cse-td-eval (car xs) avail cpenv vers (cons (vec 0 nil (cdr xs) avail cpenv vers) kstk)))))
@@ -2518,7 +2519,7 @@
           (xa-o2-letstar-has-cp-p (cdr rbnds))))))
 
 ;; Builds forward list of booleans `suffix-has-ffi[k]` (true when any later binding RHS or `curbody` has FFI/impure calls).
-(def- xa-o2-letstar-suffix-ffi (rbnds cur-ffi funs ctxinfo acc)
+(def xa-o2-letstar-suffix-ffi (rbnds cur-ffi funs ctxinfo acc)
   (if (null rbnds) acc
     (xa-o2-letstar-suffix-ffi (cdr rbnds)
       (or cur-ffi (xa-o2-cse-scope-has-ffi-p (list (nth 1 (car rbnds))) funs ctxinfo)) funs ctxinfo (cons cur-ffi acc))))

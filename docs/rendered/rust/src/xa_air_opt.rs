@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 225 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 224 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1467,10 +1467,10 @@ fn xa_air_opt_rpo_succs(blocks: Val, b: Val, nb: Val, blkidx: Val, scan_insts_p:
     }
 }
 
-/// Largest block or value count given a dense in-place `!i64-vec` scratch table: 4000 slots (32000 bytes) stay below the
-/// 32 KiB young-generation object limit, and bound the whole-vector copy each `i64-vec-set` makes in the Stage-0 VM.
+/// Largest block or value count given a dense in-place `!i64-vec` scratch table: 32768 slots (256 KiB of i64 words)
+/// keep large AIR CFGs on the O(1) dense path while bounding the sparse fallback threshold.
 pub fn xa_air_opt_dense_cap() -> i64 {
-    4000
+    32768
 }
 
 /// Start RPO at entry, with bounded dense scratch space and a sparse fallback for larger CFGs.
@@ -2278,19 +2278,6 @@ pub fn xa_air_opt_h_fact_disjoint_p(f: Val, kind: Val) -> Val {
 /// True when masked header subtag `k` denotes a fixed-length vector whose element count lives at byte offset +3.
 pub fn xa_air_opt_dp_vec_subtag_p(k: Val) -> Val {
     ((k == 104) || ((k == 248) || ((k == 136) || ((k == 56) || ((k == 88) || (k == 184))))))
-}
-
-/// Retain immutable `"vl:"` (fixed-length vector element count) keys across dominator merges without extending `"vb:"` live ranges across loops.
-pub fn xa_air_opt_dp_keep_vl(add_m: Val) -> Val {
-    al_map_fold((|out, k, v| {
-        if (stringp(k) &&
-            (k.len() >= 3) &&
-            (al_truthy(&(string_eq_at(k, 0, "vl:"))) || al_truthy(&(string_eq_at(k, 0, "vb:"))))) {
-            map_put(out, k, v)
-        } else {
-            out
-        }
-    }), HashMap::new(), add_m)
 }
 
 /// Propagate non-negative `srng` bounds from `(l.shl base 3)` (`"shl3:<v>" -> base` in `ptr-m`) back to `base`.

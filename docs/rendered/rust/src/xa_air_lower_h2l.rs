@@ -3762,6 +3762,8 @@ fn xa_air_opt_idom_pv_loop(preds_m: Val, b: i64, nb: i64, pv: Vec<Val>) -> Vec<V
 fn xa_air_opt_idom_d_inter2(f1: i64, f2: i64, r1: i64, r2: i64, idv: Vec<i64>, rnv: Vec<i64>) -> Vec<i64> {
     if (f1 == f2) {
         i64_vec_set(idv, al_wrap((idv.len() - 1)), f1)
+    } else if ((f1 == 0) || (f2 == 0)) {
+        i64_vec_set(idv, al_wrap((idv.len() - 1)), 0)
     } else if (r1 > r2) {
         let nf1 = al_vec_ref(idv, f1);
         xa_air_opt_idom_d_inter2(nf1, f2, al_vec_ref(rnv, nf1), r2, idv, rnv)
@@ -3772,10 +3774,11 @@ fn xa_air_opt_idom_d_inter2(f1: i64, f2: i64, r1: i64, r2: i64, idv: Vec<i64>, r
 }
 
 /// Intersect remaining processed predecessors in `ps` into `cur`, storing result in `idv[nb + 1]` (zero borrows/allocs).
+/// Entry block 0 is the unique root of the dominator tree over reachable blocks, so `cur == 0` is absorbing.
 // local
 // !unique: idv: !i64-vec, -> !i64-vec
 fn xa_air_opt_idom_d_merge(ps: Val, cur: i64, idv: Vec<i64>, rnv: Vec<i64>, nb: i64) -> Vec<i64> {
-    if ps.is_none() {
+    if (ps.is_none() || (cur == 0)) {
         i64_vec_set(idv, al_wrap((nb + 1)), cur)
     } else {
         let p = head(ps);

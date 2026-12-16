@@ -401,13 +401,18 @@ pub fn xa_air_opt_licm_be_succs(ss: Val, b: Val, idom: Val, hm: Val) -> Val {
     }
 }
 
-/// Collects the header -> latches map over all reachable blocks in RPO.
+/// Collects the header -> latches map over all reachable blocks in RPO (precomputing O(1) Euler dominance once when `nb > 4`).
 pub fn xa_air_opt_licm_backedges(rpo: Val, blocks: Val, blkidx: Val, idom: Val, hm: Val) -> Val {
     if rpo.is_none() {
         hm
     } else {
+        let dom = if (mapp(idom) && vecp(blocks) && (blocks.len() > 4)) {
+            xa_air_v_dom_euler(idom, blocks.len())
+        } else {
+            idom
+        };
         let b = head(rpo);
-        xa_air_opt_licm_backedges(tail(rpo), blocks, blkidx, idom, xa_air_opt_licm_be_succs(xa_air_opt_blk_succs_opt(al_vec_ref(blocks, b), blkidx, None), b, idom, hm))
+        xa_air_opt_licm_backedges(tail(rpo), blocks, blkidx, dom, xa_air_opt_licm_be_succs(xa_air_opt_blk_succs_opt(al_vec_ref(blocks, b), blkidx, None), b, dom, hm))
     }
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 221 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 235 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -388,6 +388,13 @@ template <typename T> inline int64_t al_int(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_int(*x) : 0;
   else { (void)x; return 0; }
 }
+template <typename T> inline double al_f64(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_arithmetic_v<D> && !std::is_same_v<D, bool>) return static_cast<double>(x);
+  else if constexpr (std::is_same_v<D, AlVal>) return static_cast<double>(x);
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_f64(*x) : 0.0;
+  else { (void)x; return 0.0; }
+}
 template <typename T> inline std::string al_str(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_same_v<D, std::string>) return x;
@@ -426,6 +433,19 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
 }
 template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
 template <typename C, typename I> inline auto al_vec_ref(const C& c, const I& i) { return al_at(c, i); }
+inline std::vector<int64_t> al_i64_vec_make(int64_t n, int64_t v) { return std::vector<int64_t>(static_cast<std::size_t>(n > 0 ? n : 0), v); }
+template <typename C, typename I, typename V> inline C al_vec_set(C c, const I& idx, const V& v) {
+  if constexpr (requires { c.size(); c[std::size_t{0}]; typename C::value_type; }) {
+    using E = typename C::value_type;
+    const int64_t k = al_int(idx);
+    if (k >= 0 && k < static_cast<int64_t>(c.size())) {
+      if constexpr (std::is_integral_v<E> && !std::is_same_v<E, bool>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_int(v));
+      else if constexpr (std::is_floating_point_v<E>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_f64(v));
+      else c[static_cast<std::size_t>(k)] = static_cast<E>(v);
+    }
+  } else { (void)idx; (void)v; }
+  return c;
+}
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
@@ -5053,8 +5073,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   return al_tail(xa_air_opt_dp_cmp_shl3_lazy(op, a0, a1, attrs, ptr_m, blocks, al_sym("unset")));
 }
 
-/// Tracks `hdr:`, `sub:`, `shl3:` keys in dom-prop `ptr-m` and `val`-typed length-load `[0, 2^60-1]` intervals in `srng`.
-[[nodiscard]] AlVal xa_air_opt_dp_track_i64(auto d0, auto op, auto args, auto valtbl, auto ptr_m, auto srng) {
+/// Tracks volatile `hdr:`/`sub:` keys in `vptr-m`, invariant `shl3:` in `ptr-m`, and length-load `[0, 2^60-1]` intervals in `srng`.
+[[nodiscard]] AlVal xa_air_opt_dp_track_i64(auto d0, auto op, auto args, auto valtbl, auto ptr_m, auto vptr_m, auto srng) {
   if (al_equal(op, "l.load") &&
     al_is_pair(args) &&
     al_is_pair(al_tail(args)) &&
@@ -5069,19 +5089,27 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     if (!(al_truthy(xa_air_v_type_is_p(xa_air_v_val_type(v, valtbl), "val")))) {
       return nullptr;
     } else if (al_equal(off, int64_t{-5})) {
-      return al_cons(al_put(ptr_m, al_cat("hdr:", d0), rv), srng);
+      return al_list(ptr_m, xa_air_opt_dp_vol_put(vptr_m, al_cat("hdr:", d0), rv), srng);
     } else if (al_equal(off, int64_t{3}) &&
       (((al_len(ptr_m) > int64_t{0}) &&
           (al_has(ptr_m, al_cat("s104:", v)) || al_has(ptr_m, al_cat("s104:", rv)))) ||
         al_truthy(xa_air_opt_l_sr_len_load_fit61_p(args, valtbl)))) {
-      return al_cons(ptr_m, al_put(srng, d0, al_cons(int64_t{0}, int64_t{1152921504606846975LL})));
+      return al_list(
+        ptr_m,
+        vptr_m,
+        al_put(srng, d0, al_cons(int64_t{0}, int64_t{1152921504606846975LL}))
+      );
     } else if (al_equal(off, int64_t{6}) && al_truthy(xa_air_opt_l_sr_len_load_fit61_p(args, valtbl))) {
-      return al_cons(ptr_m, al_put(srng, d0, al_cons(int64_t{0}, int64_t{1152921504606846975LL})));
+      return al_list(
+        ptr_m,
+        vptr_m,
+        al_put(srng, d0, al_cons(int64_t{0}, int64_t{1152921504606846975LL}))
+      );
     } else {
       return nullptr;
     }
   } else if (al_equal(op, "l.and") &&
-    (al_len(ptr_m) > int64_t{0}) &&
+    (!al_is_null(vptr_m)) &&
     al_is_pair(args) &&
     al_is_pair(al_tail(args))) {
     const auto a = al_head(args);
@@ -5101,11 +5129,11 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         return nullptr;
       }
     }();
-    const auto v = al_if(al_is_null(hn), [&]() { return nullptr; }, [&]() { return al_get(ptr_m, al_cat("hdr:", hn)); });
+    const auto v = al_if(al_is_null(hn), [&]() { return nullptr; }, [&]() { return al_get(vptr_m, al_cat("hdr:", hn)); });
     if (al_is_null(v)) {
       return nullptr;
     } else {
-      return al_cons(al_put(ptr_m, al_cat("sub:", d0), v), srng);
+      return al_list(ptr_m, xa_air_opt_dp_vol_put(vptr_m, al_cat("sub:", d0), v), srng);
     }
   } else if (al_equal(op, "l.shl") &&
     al_is_pair(args) &&
@@ -5114,15 +5142,19 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     al_eq(xa_air_v_op_tag(al_head(al_tail(args))), al_sym("imm-i")) &&
     al_equal(xa_air_v_op_arg1(al_head(al_tail(args))), int64_t{3}) &&
     al_truthy(xa_air_opt_dp_srng_fit61_p(xa_air_v_op_arg1(al_head(args)), srng))) {
-    return al_cons(al_put(ptr_m, al_cat("shl3:", d0), xa_air_v_op_arg1(al_head(args))), srng);
+    return al_list(
+      al_put(ptr_m, al_cat("shl3:", d0), xa_air_v_op_arg1(al_head(args))),
+      vptr_m,
+      srng
+    );
   } else {
     return nullptr;
   }
 }
 
-/// Records `s104:<v>` in dom-prop `ptr-m` along the edge where `(hdr & 248)` equals a fixed-length vector subtag.
-[[nodiscard]] AlVal xa_air_opt_dp_sub104_edge(auto cinfo, auto ptr_m) {
-  if ((al_len(ptr_m) == int64_t{0}) || (!al_is_pair(cinfo))) {
+/// Records `s104:<v>` in invariant dom-prop `ptr-m` along the edge where volatile `(hdr & 248)` equals a vector subtag.
+[[nodiscard]] AlVal xa_air_opt_dp_sub104_edge(auto cinfo, auto ptr_m, auto vptr_m) {
+  if (al_is_null(vptr_m) || (!al_is_pair(cinfo))) {
     return ptr_m;
   } else {
     const auto a = al_nth(int64_t{1}, cinfo);
@@ -5142,7 +5174,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         return nullptr;
       }
     }();
-    const auto v = al_if(al_is_null(sn), [&]() { return nullptr; }, [&]() { return al_get(ptr_m, al_cat("sub:", sn)); });
+    const auto v = al_if(al_is_null(sn), [&]() { return nullptr; }, [&]() { return al_get(vptr_m, al_cat("sub:", sn)); });
     if (al_is_null(v)) {
       return ptr_m;
     } else {
@@ -6706,6 +6738,239 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       }
     }();
     return xa_air_ipa_mark_sv_nomv(out);
+  }
+}
+
+/// Fill `eff[i..hi] = val` in place.
+// local
+// !unique: eff: !i64-vec, -> !i64-vec
+[[nodiscard]] std::vector<int64_t> xa_air_pwf_da_fill(std::vector<int64_t> eff, int64_t i, int64_t hi, int64_t val) {
+  if (i > hi) {
+    return eff;
+  } else {
+    return xa_air_pwf_da_fill(al_vec_set(eff, i, val), al_fx_add(i, int64_t{1}), hi, val);
+  }
+}
+
+/// Sweep `max-r[0..nr)` left-to-right merging overlapping retreating-edge intervals `[L, R]` into `eff[L..R] = R`.
+// local
+// !unique: eff: !i64-vec, -> !i64-vec
+[[nodiscard]] std::vector<int64_t> xa_air_pwf_da_sweep(std::vector<int64_t> max_r, std::vector<int64_t> eff, int64_t r, int64_t nr, int64_t l, int64_t cur) {
+  if (r >= nr) {
+    return eff;
+  } else {
+    const auto mr = al_vec_ref(max_r, r);
+    const auto c1 = al_if((mr > cur), [&]() { return mr; }, [&]() { return cur; });
+    if (c1 == r) {
+      return xa_air_pwf_da_sweep(
+        max_r,
+        xa_air_pwf_da_fill(eff, l, r, r),
+        al_fx_add(r, int64_t{1}),
+        nr,
+        al_fx_add(r, int64_t{1}),
+        al_fx_add(r, int64_t{1})
+      );
+    } else {
+      return xa_air_pwf_da_sweep(max_r, eff, al_fx_add(r, int64_t{1}), nr, l, c1);
+    }
+  }
+}
+
+/// Record every retreating edge `p -> b` (`rb <= rp`) from `es` into `max-r[rb] = max(max-r[rb], rp)`.
+// local
+// !unique: max_r: !i64-vec, -> !i64-vec
+[[nodiscard]] std::vector<int64_t> xa_air_pwf_da_ret_es(auto es, int64_t rb, auto rn, std::vector<int64_t> max_r) {
+  if (al_is_null(es)) {
+    return max_r;
+  } else {
+    const auto rp = xa_air_opt_rn_get(rn, al_nth(int64_t{0}, al_head(es)));
+    return xa_air_pwf_da_ret_es(
+      al_tail(es),
+      rb,
+      rn,
+      al_if(((!al_is_null(rp)) && (rb <= rp) && (rp > al_vec_ref(max_r, rb))), [&]() { return al_vec_set(max_r, rb, rp); }, [&]() { return max_r; })
+    );
+  }
+}
+
+/// Walk `rpo` recording retreating-edge right endpoints into `max-r`.
+// local
+// !unique: max_r: !i64-vec, -> !i64-vec
+[[nodiscard]] std::vector<int64_t> xa_air_pwf_da_ret_rpo(auto rpo, auto preds, auto rn, std::vector<int64_t> max_r) {
+  if (al_is_null(rpo)) {
+    return max_r;
+  } else {
+    const auto b = al_head(rpo);
+    const auto rb = xa_air_opt_rn_get(rn, b);
+    const auto es = al_get(preds, b);
+    return xa_air_pwf_da_ret_rpo(
+      al_tail(rpo),
+      preds,
+      rn,
+      al_if((al_is_null(rb) || al_is_null(es)), [&]() { return max_r; }, [&]() { return xa_air_pwf_da_ret_es(es, rb, rn, max_r); })
+    );
+  }
+}
+
+/// Bump `da[k]` to `max(da[k], r)` in place.
+// local
+// !unique: da: !map, -> !map
+[[nodiscard]] AlMap xa_air_pwf_da_bump(AlMap da, auto k, int64_t r) {
+  const auto old = al_get(da, k);
+  if (al_is_null(old) || (r > old)) {
+    return al_put(da, k, r);
+  } else {
+    return da;
+  }
+}
+
+/// Bump `dead-after` for every `(var v)` argument in `ops` to `ep`.
+// local
+// !unique: da: !map, -> !map
+[[nodiscard]] AlMap xa_air_pwf_da_ops(auto ops, int64_t ep, AlMap da) {
+  if (al_is_null(ops)) {
+    return da;
+  } else {
+    const auto vn = xa_air_pwf_var(al_head(ops));
+    return xa_air_pwf_da_ops(
+      al_tail(ops),
+      ep,
+      al_if(al_is_null(vn), [&]() { return da; }, [&]() { return xa_air_pwf_da_bump(da, vn, ep); })
+    );
+  }
+}
+
+/// Bump `dead-after` for every incoming edge in `es` using predecessor effective RPO rank `eff[rn[p]]`.
+// local
+// !unique: da: !map, -> !map
+[[nodiscard]] AlMap xa_air_pwf_da_es(auto es, auto rn, std::vector<int64_t> eff, AlMap da) {
+  if (al_is_null(es)) {
+    return da;
+  } else {
+    const auto e = al_head(es);
+    const auto rp = xa_air_opt_rn_get(rn, al_nth(int64_t{0}, e));
+    return xa_air_pwf_da_es(
+      al_tail(es),
+      rn,
+      eff,
+      al_if(al_is_null(rp), [&]() { return da; }, [&]() { return xa_air_pwf_da_ops(al_nth(int64_t{2}, e), al_vec_ref(eff, rp), da); })
+    );
+  }
+}
+
+/// Bump `dead-after` for every PWF site container `(nth 4 s)` at its check block `(nth 0 s)`.
+// local
+// !unique: da: !map, -> !map
+[[nodiscard]] AlMap xa_air_pwf_da_sites(auto sites, auto rn, std::vector<int64_t> eff, AlMap da) {
+  if (al_is_null(sites)) {
+    return da;
+  } else {
+    const auto s = al_head(sites);
+    const auto rh = xa_air_opt_rn_get(rn, al_nth(int64_t{0}, s));
+    return xa_air_pwf_da_sites(
+      al_tail(sites),
+      rn,
+      eff,
+      al_if(al_is_null(rh), [&]() { return da; }, [&]() { return xa_air_pwf_da_bump(da, al_nth(int64_t{4}, s), al_vec_ref(eff, rh)); })
+    );
+  }
+}
+
+/// Walk `rpo` collecting edge-argument `dead-after` bounds into `da`.
+// local
+// !unique: da: !map, -> !map
+[[nodiscard]] AlMap xa_air_pwf_da_rpo(auto rpo, auto preds, auto rn, std::vector<int64_t> eff, AlMap da) {
+  if (al_is_null(rpo)) {
+    return da;
+  } else {
+    const auto es = al_get(preds, al_head(rpo));
+    return xa_air_pwf_da_rpo(
+      al_tail(rpo),
+      preds,
+      rn,
+      eff,
+      al_if(al_is_null(es), [&]() { return da; }, [&]() { return xa_air_pwf_da_es(es, rn, eff, da); })
+    );
+  }
+}
+
+/// Compute exact `O(B + E)` map `ssa-name -> max-eff-rpo` such that no PWF site or edge argument can consume `v`
+/// at or after any block `b` with `rn[b] > dead-after[v]`.
+[[nodiscard]] AlVal xa_air_pwf_dead_after(auto rpo, auto preds, auto rn, auto sites) {
+  const auto nr = xa_air_opt_rn_count(rn);
+  const auto mr1 = xa_air_pwf_da_ret_rpo(rpo, preds, rn, al_i64_vec_make(nr, int64_t{0}));
+  const auto eff = xa_air_pwf_da_sweep(
+    mr1,
+    al_i64_vec_make(nr, int64_t{0}),
+    int64_t{0},
+    nr,
+    int64_t{0},
+    int64_t{0}
+  );
+  return xa_air_pwf_da_rpo(rpo, preds, rn, eff, xa_air_pwf_da_sites(sites, rn, eff, {}));
+}
+
+/// True when SSA name `k` can still be read by a PWF site or edge argument at or after RPO rank `rb`.
+[[nodiscard]] AlVal xa_air_pwf_live_at_p(auto k, int64_t rb, auto da) {
+  const auto lim = al_get(da, k);
+  return ((!al_is_null(lim)) && (rb <= lim));
+}
+
+/// Prune dead keys from single-predecessor proof map `st` at RPO rank `rb` without sorting keys.
+[[nodiscard]] AlVal xa_air_pwf_prune_st(auto st, int64_t rb, auto da) {
+  if (al_len(st) == int64_t{0}) {
+    return st;
+  } else {
+    return al_map_fold([=](auto acc, auto k, auto v) -> AlVal {
+      if (al_truthy(xa_air_pwf_live_at_p(k, rb, da))) {
+        return al_put(acc, k, v);
+      } else {
+        return acc;
+      }
+    }, AlMap{}, st);
+  }
+}
+
+/// Live keys of `st0` whose proof is identical across every other edge state in `sts`.
+[[nodiscard]] AlVal xa_air_pwf_meet_live(auto st0, auto sts, int64_t rb, auto da) {
+  if (al_len(st0) == int64_t{0}) {
+    return AlMap{};
+  } else {
+    return al_map_fold([=](auto acc, auto k, auto v) -> AlVal {
+      if (al_truthy(xa_air_pwf_live_at_p(k, rb, da)) && al_truthy(xa_air_pwf_all_same_p(sts, k, v))) {
+        return al_put(acc, k, v);
+      } else {
+        return acc;
+      }
+    }, AlMap{}, st0);
+  }
+}
+
+/// Live keys across edge states `sts` missing from `base` (differing proofs).
+[[nodiscard]] AlVal xa_air_pwf_cand_live(auto sts, auto base, int64_t rb, auto da, auto acc) {
+  if (al_is_null(sts)) {
+    return acc;
+  } else {
+    const auto s = al_head(sts);
+    return xa_air_pwf_cand_live(
+      al_tail(sts),
+      base,
+      rb,
+      da,
+      [&]() -> AlVal {
+        if (al_len(s) == int64_t{0}) {
+          return acc;
+        } else {
+          return al_map_fold([=](auto m, auto k, [[maybe_unused]] auto _v) -> AlVal {
+            if ((!(al_has(base, k))) && al_truthy(xa_air_pwf_live_at_p(k, rb, da))) {
+              return al_put(m, k, true);
+            } else {
+              return m;
+            }
+          }, acc, s);
+        }
+      }()
+    );
   }
 }
 

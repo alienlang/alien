@@ -3029,7 +3029,7 @@ export function xaAirR2gExprKey(op: unknown, args: unknown, allowAddSel: unknown
  * Leaves `l.shl`/`l.sar`/`l.and` intact for pre-R2 `uiv2`/`r1-bce-win`/`r2-post-dom` pattern matchers; all 7 ops
  * (`l.mul`, `l.xor`, `l.shr`, `l.shl`, `l.or`, `l.and`, `l.sar`) are GVN'd post-`uiv2` by `xa-air-opt-r2-gvn-fn`.
  */
-export function xaAirOptR2DpBwMulSub(op: unknown, args: unknown, valtbl: unknown, addM0: unknown): unknown {
+export function xaAirOptR2DpBwMulSub(op: unknown, args: unknown, valtbl: unknown, addM: unknown, vaddM: unknown): unknown {
   if ((!(al_equal(op, "l.mul") ||
     al_equal(op, "l.xor") ||
     al_equal(op, "l.or") ||
@@ -3040,7 +3040,7 @@ export function xaAirOptR2DpBwMulSub(op: unknown, args: unknown, valtbl: unknown
     if ((k === null)) {
       return null;
     } else {
-      const hit = (addM0.get(k) ?? null);
+      const hit = xaAirOptDpOvGet(addM, vaddM, k);
       if ((hit === null)) {
         return cons(sym("rec"), k);
       } else {

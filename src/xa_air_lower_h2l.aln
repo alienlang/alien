@@ -2118,6 +2118,7 @@
 (def- xa-air-opt-idom-d-inter2 ((f1 i64) (f2 i64) (r1 i64) (r2 i64) (idv !i64-vec) (rnv i64-vec)) -> !i64-vec
   (cond
     ((fx= f1 f2) (i64-vec-set idv (fx- (i64-vec-len idv) 1) f1))
+    ((or (fx= f1 0) (fx= f2 0)) (i64-vec-set idv (fx- (i64-vec-len idv) 1) 0))
     ((fx> r1 r2)
      (let ((nf1 (i64-vec-ref idv f1)))
        (xa-air-opt-idom-d-inter2 nf1 f2 (i64-vec-ref rnv nf1) r2 idv rnv)))
@@ -2126,8 +2127,9 @@
        (xa-air-opt-idom-d-inter2 f1 nf2 r1 (i64-vec-ref rnv nf2) idv rnv)))))
 
 ;; Intersect remaining processed predecessors in `ps` into `cur`, storing result in `idv[nb + 1]` (zero borrows/allocs).
+;; Entry block 0 is the unique root of the dominator tree over reachable blocks, so `cur == 0` is absorbing.
 (def- xa-air-opt-idom-d-merge (ps (cur i64) (idv !i64-vec) (rnv i64-vec) (nb i64)) -> !i64-vec
-  (if (null ps) (i64-vec-set idv (fx+ nb 1) cur)
+  (if (or (null ps) (fx= cur 0)) (i64-vec-set idv (fx+ nb 1) cur)
     (let ((p (car ps)))
       (if (fx< (i64-vec-ref idv p) 0)
         (xa-air-opt-idom-d-merge (cdr ps) cur idv rnv nb)

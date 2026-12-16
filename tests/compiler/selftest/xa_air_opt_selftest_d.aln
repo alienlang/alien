@@ -867,7 +867,7 @@
                 (xa-air-v-param-facts (car (xa-air-fn-params lcal))) nil))
          (dp-keep (null (xa-air-opt-dp-fast-sub t "l.load" "i64"
                           (list (list 'imm-type "i64") (list 'var "v") (list 'imm-i 3))
-                          (list (list "len-of" "v")) nil (map) (map) (map))))
+                          (list (list "len-of" "v")) nil (map) (map) (map) nil)))
          (kb-ovf (null (xa-air-opt-kb-mk nil 0 -8 9223372036854775804 nil))))
     (and (not (null pblk)) (null pfs)
          (not (null lcal)) (null (xa-air-opt-kb-param-rng lfs))

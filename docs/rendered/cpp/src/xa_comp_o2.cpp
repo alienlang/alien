@@ -325,6 +325,11 @@ template <typename T> inline bool al_is_int(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_int(*x);
   else { (void)x; return false; }
 }
+template <typename T> inline bool al_is_map(const T& x) {
+  if constexpr (requires { typename std::decay_t<T>::mapped_type; }) { (void)x; return true; }
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_map(*x);
+  else { (void)x; return false; }
+}
 template <typename T> inline int64_t al_int(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) return static_cast<int64_t>(x);
@@ -3333,6 +3338,7 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
           const auto b0 = al_head(bnds);
           const auto v0 = al_str(xa_mac_bnd_var(b0));
           const auto rhs0 = al_nth(int64_t{1}, b0);
+          const auto bcnt = xa_o2_let_bnd_counts(bnds, AlMap{});
           return xa_o2_sf_eval(
             rhs0,
             sfenv,
@@ -3343,7 +3349,7 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
               v0,
               rhs0,
               al_tail(bnds),
-              bnds,
+              bcnt,
               lastb,
               sfenv,
               lex,
@@ -3498,7 +3504,14 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
         const auto osf = al_nth(int64_t{6}, fr);
         const auto olex = al_nth(int64_t{7}, fr);
         const auto otenv = al_nth(int64_t{8}, fr);
-        const auto dupp = (xa_o2_bce_count_bnd(allb, vn, int64_t{0}) > int64_t{1});
+        const auto dupp = [&]() -> AlVal {
+          if (al_is_map(allb)) {
+            const auto c = al_get(allb, vn);
+            return ((!al_is_null(c)) && (c > int64_t{1}));
+          } else {
+            return (xa_o2_bce_count_bnd(allb, vn, int64_t{0}) > int64_t{1});
+          }
+        }();
         const auto ismut = (!(al_is_null(xa_sb_has_p(vn, mset))));
         const auto nsf = xa_avl_put(
           vn,
@@ -3782,7 +3795,14 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
       const auto vn = al_str(xa_mac_bnd_var(b0));
       const auto rhs = al_nth(int64_t{1}, b0);
       const auto ismut = (!(al_is_null(xa_sb_has_p(vn, mset))));
-      const auto isdup = (xa_o2_bce_count_bnd(allb, vn, int64_t{0}) > int64_t{1});
+      const auto isdup = [&]() -> AlVal {
+        if (al_is_map(allb)) {
+          const auto c = al_get(allb, vn);
+          return ((!al_is_null(c)) && (c > int64_t{1}));
+        } else {
+          return (xa_o2_bce_count_bnd(allb, vn, int64_t{0}) > int64_t{1});
+        }
+      }();
       const auto vt = al_if(al_truthy(ismut), [&]() { return int64_t{0}; }, [&]() { return xa_typ_infer_val(rhs, otenv, tstate); });
       const auto vsf = al_if((al_truthy(ismut) || al_truthy(isdup)), [&]() { return nullptr; }, [&]() { return xa_o2_strict_fixnum_p(rhs, osf, olex, otenv, tstate, totalset, globs); });
       return xa_o2_tf_bind_let(
@@ -3940,7 +3960,7 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
         } else {
           const auto lr = xa_o2_tf_bind_let(
             al_head(args),
-            al_head(args),
+            xa_o2_let_bnd_counts(al_head(args), AlMap{}),
             lex,
             tenv,
             sfenv,
@@ -4893,7 +4913,6 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
 
 /// Explicit-stack check returning `t` when `stk` contains any `!ffi`, `extern-c`, indirect, or impure user call that
 /// could alter external host state (such as revoking an `ext-bytes` mapping), invalidating pure user-fn CSE.
-// local
 [[nodiscard]] AlVal xa_o2_cse_scope_has_ffi_p(auto stk, auto funs, auto ctxinfo) {
   if (al_is_null(stk)) {
     return nullptr;
@@ -5261,7 +5280,6 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
 }
 
 /// Snapshots `(nm . ver)` pairs for every watched name in `watched` against current `vers`.
-// local
 [[nodiscard]] AlVal xa_o2_cse_td_snap(auto watched, auto vers, auto acc) {
   if (al_is_null(watched)) {
     return acc;
@@ -5321,7 +5339,6 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
 }
 
 /// Explicit-stack list driver for top-down versioned CSE and copy-prop substitution.
-// local
 [[nodiscard]] AlVal xa_o2_cse_td_list(auto xs, auto avail, auto cpenv, auto vers, auto kstk) {
   if (al_is_null(xs)) {
     return xa_o2_cse_td_cont(nullptr, kstk);
@@ -5735,7 +5752,6 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
 }
 
 /// Builds forward list of booleans `suffix-has-ffi[k]` (true when any later binding RHS or `curbody` has FFI/impure calls).
-// local
 [[nodiscard]] AlVal xa_o2_letstar_suffix_ffi(auto rbnds, auto cur_ffi, auto funs, auto ctxinfo, auto acc) {
   if (al_is_null(rbnds)) {
     return acc;

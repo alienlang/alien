@@ -2343,31 +2343,35 @@
                      (bv (if (fx= (map-len (nth 1 r)) 0) bv0 (xa-air-opt-apply-subst-blks bv0 0 nb (nth 1 r) nil))))
                 (xa-air-opt-l-cfg-dce (xa-air-opt-rebuild-fn fn bv))))))))))
 
-;; Keep GC-/call-invariant dom-prop `ptr-m` keys across calls and merges (incl. immutable length & `ult` facts).
-;; First-byte dispatched invariant-key test for `xa-air-opt-dp-keep-ptr-inv2`.
-(def- xa-air-opt-dp-ptr-inv-key-p (k) -> bool
-  (if (not (stringp k)) nil
-    (let ((n (len k)))
-      (if (fx< n 3) nil
-        (let ((c0 (char-code-at k 0)))
-          (cond
-            ((fx= c0 108) (or (string-eq-at k 0 "lv:") (string-eq-at k 0 "lb:")
-                              (and (fx>= n 4) (or (string-eq-at k 0 "ls3:") (string-eq-at k 0 "lb8:") (string-eq-at k 0 "lbv:")))))
-            ((fx= c0 117) (or (string-eq-at k 0 "ul:") (string-eq-at k 0 "um:")
-                              (and (fx>= n 4) (string-eq-at k 0 "ubv:")) (and (fx>= n 5) (string-eq-at k 0 "ub8v:"))))
-            ((fx= c0 115) (and (fx>= n 5) (or (string-eq-at k 0 "s104:") (string-eq-at k 0 "shl3:"))))
-            ((fx= c0 114) (and (fx>= n 4) (string-eq-at k 0 "ref:")))
-            ((fx= c0 97) (string-eq-at k 0 "ak:"))
-            ((fx= c0 112) (string-eq-at k 0 "pv:"))
-            (t nil)))))))
+;; Insert key `k -> v` into volatile overlay map `vm` (allocating `(map)` lazily when `vm` is nil).
+(def xa-air-opt-dp-vol-put (vm k v)
+  (put (if (null vm) (map) vm) k v))
 
-(def xa-air-opt-dp-keep-ptr-inv2 (ptr-m)
-  (cond
-    ((fx= (map-len ptr-m) 0) ptr-m)
-    ((map-fold (lambda (ok k _v) (if ok (xa-air-opt-dp-ptr-inv-key-p k) nil)) t ptr-m)
-     ptr-m)
-    (t
-     (map-fold (lambda (out k v) (if (xa-air-opt-dp-ptr-inv-key-p k) (put out k v) out)) (map) ptr-m))))
+;; Lookup `k` across invariant map `inv` and volatile overlay `vol` (`vol` shadows `inv` when present).
+(def xa-air-opt-dp-ov-get (inv vol k)
+  (if (and (not (null vol)) (has vol k)) (get vol k) (get inv k)))
+
+;; Insert invariant key `k -> v` into `(inv . vol)`, removing any shadowed volatile entry for `k`.
+(def xa-air-opt-dp-ov-put-inv (inv vol k v)
+  (cons (put inv k v) (if (and (not (null vol)) (has vol k)) (del vol k) vol)))
+
+;; Insert volatile key `k -> v` into `(inv . vol)` without touching invariant map `inv`.
+(def xa-air-opt-dp-ov-put-vol (inv vol k v)
+  (cons inv (xa-air-opt-dp-vol-put vol k v)))
+
+;; Drop all volatile facts in strict O(1) by discarding the volatile overlay root (`vol -> nil`).
+(def xa-air-opt-dp-ov-clear (ov)
+  (if (null (cdr ov)) ov (cons (car ov) nil)))
+
+;; True when dom-prop `add-m` key `k` is GC-/call-invariant (`"vl:"` or `"vb:"`).
+(def xa-air-opt-dp-add-inv-p (k)
+  (and (stringp k) (fx>= (len k) 3) (or (string-eq-at k 0 "vl:") (string-eq-at k 0 "vb:"))))
+
+;; Route key `k -> v` into invariant `add-m` (`"vl:"`/`"vb:"`) or volatile overlay `vadd-m`.
+(def xa-air-opt-dp-put-add-ov (inv vol k v)
+  (if (xa-air-opt-dp-add-inv-p k)
+    (xa-air-opt-dp-ov-put-inv inv vol k v)
+    (xa-air-opt-dp-ov-put-vol inv vol k v)))
 
 ;; Track immutable string/packed-vec length (`lv:`/`ls3:`/`lb:`/`lb8:`/`lbv:`), derived bounds (`ubv:`/`ub8v:`), and `ak:`.
 (def xa-air-opt-dp-track-rel (d0 dty op args valtbl ptr-m)

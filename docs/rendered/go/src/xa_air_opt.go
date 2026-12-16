@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 225 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 224 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1907,10 +1907,10 @@ func xaAirOptRpoSuccs(blocks any, b any, nb any, blkidx any, scanInstsP any, acc
 	}
 }
 
-// Largest block or value count given a dense in-place `!i64-vec` scratch table: 4000 slots (32000 bytes) stay below the
-// 32 KiB young-generation object limit, and bound the whole-vector copy each `i64-vec-set` makes in the Stage-0 VM.
+// Largest block or value count given a dense in-place `!i64-vec` scratch table: 32768 slots (256 KiB of i64 words)
+// keep large AIR CFGs on the O(1) dense path while bounding the sparse fallback threshold.
 func xaAirOptDenseCap() int64 {
-	return 4000
+	return 32768
 }
 
 // Start RPO at entry, with bounded dense scratch space and a sparse fallback for larger CFGs.
@@ -2784,19 +2784,6 @@ func xaAirOptDpVecSubtagP(k any) any {
 		alEqual(k, 56) ||
 		alEqual(k, 88) ||
 		alEqual(k, 184))
-}
-
-// Retain immutable `"vl:"` (fixed-length vector element count) keys across dominator merges without extending `"vb:"` live ranges across loops.
-func xaAirOptDpKeepVl(addM any) any {
-	return alMapFold(func(out any, k any, v any) any {
-		if (stringp(k) &&
-			(alLen(k) >= 3) &&
-			(alTruthy(stringEqAt(k, 0, "vl:")) || alTruthy(stringEqAt(k, 0, "vb:")))) {
-			return alPut(out, k, v)
-		} else {
-			return out
-		}
-	}, map[any]any{}, addM)
 }
 
 // Propagate non-negative `srng` bounds from `(l.shl base 3)` (`"shl3:<v>" -> base` in `ptr-m`) back to `base`.

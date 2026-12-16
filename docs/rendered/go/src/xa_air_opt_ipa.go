@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 221 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 235 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -184,6 +184,28 @@ func alDel(m any, k any) map[any]any {
 	out := make(map[any]any, len(mp))
 	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
+}
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
 }
 
 // True when `fn` carries the `-O2` `loop-opt` attribute.
@@ -4330,8 +4352,8 @@ func xaAirOptDpCmpShl3(op any, a0 any, a1 any, attrs any, ptrM any, blocks any) 
 	return alTail(xaAirOptDpCmpShl3Lazy(op, a0, a1, attrs, ptrM, blocks, alSym("unset")))
 }
 
-// Tracks `hdr:`, `sub:`, `shl3:` keys in dom-prop `ptr-m` and `val`-typed length-load `[0, 2^60-1]` intervals in `srng`.
-func xaAirOptDpTrackI64(d0 any, op any, args any, valtbl any, ptrM any, srng any) any {
+// Tracks volatile `hdr:`/`sub:` keys in `vptr-m`, invariant `shl3:` in `ptr-m`, and length-load `[0, 2^60-1]` intervals in `srng`.
+func xaAirOptDpTrackI64(d0 any, op any, args any, valtbl any, ptrM any, vptrM any, srng any) any {
 	if (alEqual(op, "l.load") &&
 		pairp(args) &&
 		pairp(alTail(args)) &&
@@ -4346,17 +4368,17 @@ func xaAirOptDpTrackI64(d0 any, op any, args any, valtbl any, ptrM any, srng any
 		if (!(alTruthy(xaAirVTypeIsP(xaAirVValType(v, valtbl), "val")))) {
 			return nil
 		} else if alEqual(off, -5) {
-			return alCons(alPut(ptrM, alCat("hdr:", d0), rv), srng)
+			return []any{ptrM, xaAirOptDpVolPut(vptrM, alCat("hdr:", d0), rv), srng}
 		} else if (alEqual(off, 3) &&
 			(((alLen(ptrM) > 0) && (alHas(ptrM, alCat("s104:", v)) || alHas(ptrM, alCat("s104:", rv)))) ||
 				alTruthy(xaAirOptLSrLenLoadFit61P(args, valtbl)))) {
-			return alCons(ptrM, alPut(srng, d0, alCons(0, 1152921504606846975)))
+			return []any{ptrM, vptrM, alPut(srng, d0, alCons(0, 1152921504606846975))}
 		} else if (alEqual(off, 6) && alTruthy(xaAirOptLSrLenLoadFit61P(args, valtbl))) {
-			return alCons(ptrM, alPut(srng, d0, alCons(0, 1152921504606846975)))
+			return []any{ptrM, vptrM, alPut(srng, d0, alCons(0, 1152921504606846975))}
 		} else {
 			return nil
 		}
-	} else if (alEqual(op, "l.and") && (alLen(ptrM) > 0) && pairp(args) && pairp(alTail(args))) {
+	} else if (alEqual(op, "l.and") && (!(vptrM == nil)) && pairp(args) && pairp(alTail(args))) {
 		a := alHead(args)
 		b := alHead(alTail(args))
 		ta := xaAirVOpTag(a)
@@ -4370,11 +4392,11 @@ func xaAirOptDpTrackI64(d0 any, op any, args any, valtbl any, ptrM any, srng any
 				return nil
 			}
 		}()
-		v := func() any { if (hn == nil) { return nil }; return alGet(ptrM, alCat("hdr:", hn)) }()
+		v := func() any { if (hn == nil) { return nil }; return alGet(vptrM, alCat("hdr:", hn)) }()
 		if (v == nil) {
 			return nil
 		} else {
-			return alCons(alPut(ptrM, alCat("sub:", d0), v), srng)
+			return []any{ptrM, xaAirOptDpVolPut(vptrM, alCat("sub:", d0), v), srng}
 		}
 	} else if (alEqual(op, "l.shl") &&
 		pairp(args) &&
@@ -4383,15 +4405,15 @@ func xaAirOptDpTrackI64(d0 any, op any, args any, valtbl any, ptrM any, srng any
 		alEq(xaAirVOpTag(alHead(alTail(args))), alSym("imm-i")) &&
 		alEqual(xaAirVOpArg1(alHead(alTail(args))), 3) &&
 		alTruthy(xaAirOptDpSrngFit61P(xaAirVOpArg1(alHead(args)), srng))) {
-		return alCons(alPut(ptrM, alCat("shl3:", d0), xaAirVOpArg1(alHead(args))), srng)
+		return []any{alPut(ptrM, alCat("shl3:", d0), xaAirVOpArg1(alHead(args))), vptrM, srng}
 	} else {
 		return nil
 	}
 }
 
-// Records `s104:<v>` in dom-prop `ptr-m` along the edge where `(hdr & 248)` equals a fixed-length vector subtag.
-func xaAirOptDpSub104Edge(cinfo any, ptrM any) any {
-	if ((alLen(ptrM) == 0) || (!pairp(cinfo))) {
+// Records `s104:<v>` in invariant dom-prop `ptr-m` along the edge where volatile `(hdr & 248)` equals a vector subtag.
+func xaAirOptDpSub104Edge(cinfo any, ptrM any, vptrM any) any {
+	if ((vptrM == nil) || (!pairp(cinfo))) {
 		return ptrM
 	} else {
 		a := nth(1, cinfo)
@@ -4411,7 +4433,7 @@ func xaAirOptDpSub104Edge(cinfo any, ptrM any) any {
 				return nil
 			}
 		}()
-		v := func() any { if (sn == nil) { return nil }; return alGet(ptrM, alCat("sub:", sn)) }()
+		v := func() any { if (sn == nil) { return nil }; return alGet(vptrM, alCat("sub:", sn)) }()
 		if (v == nil) {
 			return ptrM
 		} else {
@@ -5731,6 +5753,232 @@ func xaAirIpaSpecFixnum(funcs any) any {
 		r := xaAirIpaFixFnsLoop(funcs, cands, []any{map[any]any{}, fm, nil, 0}, nil, nil)
 		out := func() any { if (!(alTruthy(nth(2, r)))) { return funcs }; return xaAppendFast(nth(0, r), reverse(nth(2, nth(1, r)))) }()
 		return xaAirIpaMarkSvNomv(out)
+	}
+}
+
+// Fill `eff[i..hi] = val` in place.
+// local
+// !unique: eff: !i64-vec, -> !i64-vec
+func xaAirPwfDaFill(eff []int64, i int64, hi int64, val int64) []int64 {
+	if (i > hi) {
+		return eff
+	} else {
+		return xaAirPwfDaFill(i64VecSet(eff, i, val), alWrap((i + 1)), hi, val)
+	}
+}
+
+// Sweep `max-r[0..nr)` left-to-right merging overlapping retreating-edge intervals `[L, R]` into `eff[L..R] = R`.
+// local
+// !unique: eff: !i64-vec, -> !i64-vec
+func xaAirPwfDaSweep(maxR []int64, eff []int64, r int64, nr int64, l int64, cur int64) []int64 {
+	if (r >= nr) {
+		return eff
+	} else {
+		mr := alVecRef(maxR, r)
+		c1 := func() any { if (mr > cur) { return mr }; return cur }()
+		if (c1 == r) {
+			return xaAirPwfDaSweep(
+				maxR,
+				xaAirPwfDaFill(eff, l, r, r),
+				alWrap((r + 1)),
+				nr,
+				alWrap((r + 1)),
+				alWrap((r + 1)),
+			)
+		} else {
+			return xaAirPwfDaSweep(maxR, eff, alWrap((r + 1)), nr, l, c1)
+		}
+	}
+}
+
+// Record every retreating edge `p -> b` (`rb <= rp`) from `es` into `max-r[rb] = max(max-r[rb], rp)`.
+// local
+// !unique: maxR: !i64-vec, -> !i64-vec
+func xaAirPwfDaRetEs(es any, rb int64, rn any, maxR []int64) []int64 {
+	if (es == nil) {
+		return maxR
+	} else {
+		rp := xaAirOptRnGet(rn, nth(0, alHead(es)))
+		return xaAirPwfDaRetEs(
+			alTail(es),
+			rb,
+			rn,
+			func() any { if ((!(rp == nil)) && (rb <= rp) && (rp > alVecRef(maxR, rb))) { return i64VecSet(maxR, rb, rp) }; return maxR }(),
+		)
+	}
+}
+
+// Walk `rpo` recording retreating-edge right endpoints into `max-r`.
+// local
+// !unique: maxR: !i64-vec, -> !i64-vec
+func xaAirPwfDaRetRpo(rpo any, preds any, rn any, maxR []int64) []int64 {
+	if (rpo == nil) {
+		return maxR
+	} else {
+		b := alHead(rpo)
+		rb := xaAirOptRnGet(rn, b)
+		es := alGet(preds, b)
+		return xaAirPwfDaRetRpo(
+			alTail(rpo),
+			preds,
+			rn,
+			func() any { if ((rb == nil) || (es == nil)) { return maxR }; return xaAirPwfDaRetEs(es, rb, rn, maxR) }(),
+		)
+	}
+}
+
+// Bump `da[k]` to `max(da[k], r)` in place.
+// local
+// !unique: da: !map, -> !map
+func xaAirPwfDaBump(da map[any]any, k any, r int64) map[any]any {
+	old := alGet(da, k)
+	if ((old == nil) || (r > old)) {
+		return alNarrow[map[any]any](alPut(da, k, r))
+	} else {
+		return da
+	}
+}
+
+// Bump `dead-after` for every `(var v)` argument in `ops` to `ep`.
+// local
+// !unique: da: !map, -> !map
+func xaAirPwfDaOps(ops any, ep int64, da map[any]any) map[any]any {
+	if (ops == nil) {
+		return da
+	} else {
+		vn := xaAirPwfVar(alHead(ops))
+		return xaAirPwfDaOps(
+			alTail(ops),
+			ep,
+			func() any { if (vn == nil) { return da }; return xaAirPwfDaBump(da, vn, ep) }(),
+		)
+	}
+}
+
+// Bump `dead-after` for every incoming edge in `es` using predecessor effective RPO rank `eff[rn[p]]`.
+// local
+// !unique: da: !map, -> !map
+func xaAirPwfDaEs(es any, rn any, eff []int64, da map[any]any) map[any]any {
+	if (es == nil) {
+		return da
+	} else {
+		e := alHead(es)
+		rp := xaAirOptRnGet(rn, nth(0, e))
+		return xaAirPwfDaEs(
+			alTail(es),
+			rn,
+			eff,
+			func() any { if (rp == nil) { return da }; return xaAirPwfDaOps(nth(2, e), alVecRef(eff, rp), da) }(),
+		)
+	}
+}
+
+// Bump `dead-after` for every PWF site container `(nth 4 s)` at its check block `(nth 0 s)`.
+// local
+// !unique: da: !map, -> !map
+func xaAirPwfDaSites(sites any, rn any, eff []int64, da map[any]any) map[any]any {
+	if (sites == nil) {
+		return da
+	} else {
+		s := alHead(sites)
+		rh := xaAirOptRnGet(rn, nth(0, s))
+		return xaAirPwfDaSites(
+			alTail(sites),
+			rn,
+			eff,
+			func() any { if (rh == nil) { return da }; return xaAirPwfDaBump(da, nth(4, s), alVecRef(eff, rh)) }(),
+		)
+	}
+}
+
+// Walk `rpo` collecting edge-argument `dead-after` bounds into `da`.
+// local
+// !unique: da: !map, -> !map
+func xaAirPwfDaRpo(rpo any, preds any, rn any, eff []int64, da map[any]any) map[any]any {
+	if (rpo == nil) {
+		return da
+	} else {
+		es := alGet(preds, alHead(rpo))
+		return xaAirPwfDaRpo(
+			alTail(rpo),
+			preds,
+			rn,
+			eff,
+			func() any { if (es == nil) { return da }; return xaAirPwfDaEs(es, rn, eff, da) }(),
+		)
+	}
+}
+
+// Compute exact `O(B + E)` map `ssa-name -> max-eff-rpo` such that no PWF site or edge argument can consume `v`
+// at or after any block `b` with `rn[b] > dead-after[v]`.
+func xaAirPwfDeadAfter(rpo any, preds any, rn any, sites any) any {
+	nr := xaAirOptRnCount(rn)
+	mr1 := xaAirPwfDaRetRpo(rpo, preds, rn, i64VecMake(nr, 0))
+	eff := xaAirPwfDaSweep(mr1, i64VecMake(nr, 0), 0, nr, 0, 0)
+	return xaAirPwfDaRpo(rpo, preds, rn, eff, xaAirPwfDaSites(sites, rn, eff, map[any]any{}))
+}
+
+// True when SSA name `k` can still be read by a PWF site or edge argument at or after RPO rank `rb`.
+func xaAirPwfLiveAtP(k any, rb int64, da any) any {
+	lim := alGet(da, k)
+	return ((!(lim == nil)) && (rb <= lim))
+}
+
+// Prune dead keys from single-predecessor proof map `st` at RPO rank `rb` without sorting keys.
+func xaAirPwfPruneSt(st any, rb int64, da any) any {
+	if (alLen(st) == 0) {
+		return st
+	} else {
+		return alMapFold(func(acc any, k any, v any) any {
+			if alTruthy(xaAirPwfLiveAtP(k, rb, da)) {
+				return alPut(acc, k, v)
+			} else {
+				return acc
+			}
+		}, map[any]any{}, st)
+	}
+}
+
+// Live keys of `st0` whose proof is identical across every other edge state in `sts`.
+func xaAirPwfMeetLive(st0 any, sts any, rb int64, da any) any {
+	if (alLen(st0) == 0) {
+		return map[any]any{}
+	} else {
+		return alMapFold(func(acc any, k any, v any) any {
+			if (alTruthy(xaAirPwfLiveAtP(k, rb, da)) && alTruthy(xaAirPwfAllSameP(sts, k, v))) {
+				return alPut(acc, k, v)
+			} else {
+				return acc
+			}
+		}, map[any]any{}, st0)
+	}
+}
+
+// Live keys across edge states `sts` missing from `base` (differing proofs).
+func xaAirPwfCandLive(sts any, base any, rb int64, da any, acc any) any {
+	if (sts == nil) {
+		return acc
+	} else {
+		s := alHead(sts)
+		return xaAirPwfCandLive(
+			alTail(sts),
+			base,
+			rb,
+			da,
+			func() any {
+				if (alLen(s) == 0) {
+					return acc
+				} else {
+					return alMapFold(func(m any, k any, _v any) any {
+						if ((!(alHas(base, k))) && alTruthy(xaAirPwfLiveAtP(k, rb, da))) {
+							return alPut(m, k, true)
+						} else {
+							return m
+						}
+					}, acc, s)
+				}
+			}(),
+		)
 	}
 }
 

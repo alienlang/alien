@@ -1535,7 +1535,9 @@ pub fn xa_air_h2l_fp_ev_bad(us: Val, mat: Val, r1: Val, blocks: Val, nb: Val, bl
     let ncap = xa_air_l_rcc_name_set(map_keys(pdef), xa_air_l_rcc_name_set(map_keys(cands), HashMap::new()));
     let cb = xa_air_h2l_fp_cand_blks(blocks, 0, nb, cands, er, xa_air_h2l_merge_maps(map_keys(pdef), pdef, HashMap::new()), HashMap::new());
     let anc = xa_air_h2l_fp_anc_map(xa_air_h2l_fp_evs_of(us, mat, r1, None), xa_air_h2l_fp_rdeps(es, bpm, er, cands, ncap, mat, HashMap::new()), HashMap::new());
-    let al = xa_air_h2l_fp_al_fix(es, bpm, er, cands, ncap, head(cb), blkidx, nth(2, xa_air_opt_blks_pri(blocks, blkidx)), HashMap::new());
+    let id0 = nth(2, xa_air_opt_blks_pri(blocks, blkidx));
+    let dom = (if ((nb > 4) && mapp(id0)) { xa_air_v_dom_euler(id0, nb) } else { id0 });
+    let al = xa_air_h2l_fp_al_fix(es, bpm, er, cands, ncap, head(cb), blkidx, dom, HashMap::new());
     xa_air_h2l_fp_mat_bad(us, mat, r1, anc, al, cands, tail(cb), blocks, blkidx, er, cons(bad, HashMap::new()))
 }
 

@@ -622,19 +622,34 @@ export function xaO2RwVecElemTypes(rhs: unknown, shad: unknown, tenv: unknown, m
   }
 }
 
-/** Extends `cvenv` across parallel `let` bindings with sound `(vec ...)` element types for unmutated, non-duplicate bindings. */
-export function xaO2RwBindLetCvenv(rbnds: unknown, allb: unknown, oshad: unknown, otenv: unknown, ocv: unknown, mset: unknown, ctxinfo: unknown, acc: unknown): unknown {
+/**
+ * Extends `cvenv` across parallel `let` bindings with sound `(vec ...)` element types for unmutated, non-duplicate bindings.
+ * `bcnt` is either a precomputed O(1) binding-count map (`xa-o2-let-bnd-counts`) or the raw `allb` list.
+ */
+export function xaO2RwBindLetCvenv(rbnds: unknown, bcnt: unknown, oshad: unknown, otenv: unknown, ocv: unknown, mset: unknown, ctxinfo: unknown, acc: unknown): unknown {
   if ((rbnds === null)) {
     return acc;
   } else {
     const b = head(rbnds);
     const bnm = al_str(xaMacBndVar(b));
+    const dup = (
+      mapp(bcnt)
+        ? al_bool(((() => {
+          const c = (bcnt.get(bnm) ?? null);
+          if ((c === null)) {
+            return 0n;
+          } else {
+            return c;
+          }
+        })() > 1n))
+        : al_bool((xaO2BceCountBnd(bcnt, bnm, 0n) > 1n))
+    );
     const cv = (
-      ((!(xaSbHasP(bnm, mset) === null)) || (xaO2BceCountBnd(allb, bnm, 0n) > 1n))
+      ((!(xaSbHasP(bnm, mset) === null)) || al_truthy(dup))
         ? null
         : xaO2RwVecElemTypes(nth(1n, b), oshad, otenv, mset, ctxinfo)
     );
-    return xaO2RwBindLetCvenv(tail(rbnds), allb, oshad, otenv, ocv, mset, ctxinfo, xaAvlPut(bnm, cv, acc));
+    return xaO2RwBindLetCvenv(tail(rbnds), bcnt, oshad, otenv, ocv, mset, ctxinfo, xaAvlPut(bnm, cv, acc));
   }
 }
 
@@ -650,19 +665,34 @@ export function xaO2RwBindLetTenv(rbnds: unknown, otenv: unknown, mset: unknown,
   }
 }
 
-/** Extends `sfenv` across parallel `let` bindings with strict-fixnum proofs for unmutated, non-duplicate bindings. */
-export function xaO2RwBindLetSfenv(rbnds: unknown, allb: unknown, oshad: unknown, otenv: unknown, osf: unknown, mset: unknown, ctxinfo: unknown, acc: unknown): unknown {
+/**
+ * Extends `sfenv` across parallel `let` bindings with strict-fixnum proofs for unmutated, non-duplicate bindings.
+ * `bcnt` is either a precomputed O(1) binding-count map (`xa-o2-let-bnd-counts`) or the raw `allb` list.
+ */
+export function xaO2RwBindLetSfenv(rbnds: unknown, bcnt: unknown, oshad: unknown, otenv: unknown, osf: unknown, mset: unknown, ctxinfo: unknown, acc: unknown): unknown {
   if ((rbnds === null)) {
     return acc;
   } else {
     const b = head(rbnds);
     const bnm = al_str(xaMacBndVar(b));
+    const dup = (
+      mapp(bcnt)
+        ? al_bool(((() => {
+          const c = (bcnt.get(bnm) ?? null);
+          if ((c === null)) {
+            return 0n;
+          } else {
+            return c;
+          }
+        })() > 1n))
+        : al_bool((xaO2BceCountBnd(bcnt, bnm, 0n) > 1n))
+    );
     const ok = (
-      ((!(xaSbHasP(bnm, mset) === null)) || (xaO2BceCountBnd(allb, bnm, 0n) > 1n))
+      ((!(xaSbHasP(bnm, mset) === null)) || al_truthy(dup))
         ? null
         : xaO2RwStrictFixnumP(nth(1n, b), osf, oshad, otenv, mset, ctxinfo)
     );
-    return xaO2RwBindLetSfenv(tail(rbnds), allb, oshad, otenv, osf, mset, ctxinfo, xaAvlPut(bnm, (al_truthy(ok) ? true : null), acc));
+    return xaO2RwBindLetSfenv(tail(rbnds), bcnt, oshad, otenv, osf, mset, ctxinfo, xaAvlPut(bnm, (al_truthy(ok) ? true : null), acc));
   }
 }
 
@@ -922,7 +952,15 @@ export function xaO2SimplifyLetWith(hd: unknown, bnds: unknown, rbnds: unknown, 
     }
   } else {
     const bshad = xaSymSetAddList(xaCapLetNames(bnds, null), shad);
-    return xaO2SimplifyLetLoop(bnds, bnds, 0n, body, mset, globs, shad, bshad, otenv, osf, ctxinfo, null);
+    if ((pairp(bnds) &&
+      pairp(tail(bnds)) &&
+      pairp(tail(tail(bnds))) &&
+      pairp(tail(tail(tail(bnds)))) &&
+      pairp(tail(tail(tail(tail(bnds))))))) {
+      return xaO2SimplifyLetFast(bnds, body, mset, globs, shad, bshad, otenv, osf, ctxinfo);
+    } else {
+      return xaO2SimplifyLetLoop(bnds, bnds, 0n, body, mset, globs, shad, bshad, otenv, osf, ctxinfo, null);
+    }
   }
 }
 
@@ -1160,17 +1198,18 @@ export function xaO2RwCont(val: unknown, kstk: unknown, mset: unknown, globs: un
         );
         if ((btodo === null)) {
           const rbnds = (al_truthy(isstar) ? null : reverse(ndone));
+          const bcnt = (al_truthy(isstar) ? null : xaO2LetBndCounts(rbnds, new Map()));
           const fshad = (al_truthy(isstar) ? nshad : xaSymSetAddList(xaCapLetNames(rbnds, null), cshad));
           const ftenv = (al_truthy(isstar) ? ntenv : xaO2RwBindLetTenv(rbnds, otenv, mset, ctxinfo, otenv));
           const fsf = (
             al_truthy(isstar)
               ? nsf
-              : xaO2RwBindLetSfenv(rbnds, rbnds, oshad, otenv, osf, mset, ctxinfo, osf)
+              : xaO2RwBindLetSfenv(rbnds, bcnt, oshad, otenv, osf, mset, ctxinfo, osf)
           );
           const fcv = (
             al_truthy(isstar)
               ? ncv
-              : xaO2RwBindLetCvenv(rbnds, rbnds, oshad, otenv, ocv, mset, ctxinfo, ocv)
+              : xaO2RwBindLetCvenv(rbnds, bcnt, oshad, otenv, ocv, mset, ctxinfo, ocv)
           );
           return xaO2RwList(body, fshad, ftenv, fsf, fcv, cons([9n, hd, rbnds, oshad, otenv, osf, ndone, nrenvs], rem), mset, globs, ctxinfo);
         } else {

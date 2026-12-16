@@ -3223,7 +3223,7 @@ fun xaAirR2gExprKey(op: Any?, args: Any?, allowAddSel: Any?): Any? {
 // Dom-prop fast-sub hook extending AIR-L GVN to `l.mul`, `l.xor`, `l.or`, `l.shr` (commutative canonicalized).
 // Leaves `l.shl`/`l.sar`/`l.and` intact for pre-R2 `uiv2`/`r1-bce-win`/`r2-post-dom` pattern matchers; all 7 ops
 // (`l.mul`, `l.xor`, `l.shr`, `l.shl`, `l.or`, `l.and`, `l.sar`) are GVN'd post-`uiv2` by `xa-air-opt-r2-gvn-fn`.
-fun xaAirOptR2DpBwMulSub(op: Any?, args: Any?, valtbl: Any?, addM0: Any?): Any? {
+fun xaAirOptR2DpBwMulSub(op: Any?, args: Any?, valtbl: Any?, addM: Any?, vaddM: Any?): Any? {
     if (!(op == "l.mul" || op == "l.xor" || op == "l.or" || op == "l.shr")) {
         return null
     } else {
@@ -3231,7 +3231,7 @@ fun xaAirOptR2DpBwMulSub(op: Any?, args: Any?, valtbl: Any?, addM0: Any?): Any? 
         if (k == null) {
             return null
         } else {
-            val hit = addM0[k]
+            val hit = xaAirOptDpOvGet(addM, vaddM, k)
             if (hit == null) {
                 return Pair("rec", k)
             } else {
