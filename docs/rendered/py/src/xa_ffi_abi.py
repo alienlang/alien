@@ -189,37 +189,7 @@ def xa_ffi_type_tok(x):
 
 # Return true when `ty` is in the closed atomic FFI parameter type subset (excludes `void` and `c-fn`).
 def xa_ffi_atomic_param_type_valid_p(ty):
-    return (
-        stringp(ty) and
-        (
-            al_equal(ty, "i64") or
-            (
-                al_equal(ty, "u64") or
-                (
-                    al_equal(ty, "i32") or
-                    (
-                        al_equal(ty, "u32") or
-                        (
-                            al_equal(ty, "f64") or
-                            (
-                                al_equal(ty, "f32") or
-                                (
-                                    al_equal(ty, "bool") or
-                                    (
-                                        al_equal(ty, "c-ptr") or
-                                        (
-                                            al_equal(ty, "c-str") or
-                                            (al_equal(ty, "c-bytes") or (al_equal(ty, "c-bytes-view") or al_equal(ty, "c-mut-bytes")))
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
+    return xa_set_has(ty, " i64 u64 i32 u32 f64 f32 bool c-ptr c-str c-bytes c-bytes-view c-mut-bytes ")
 
 # Return true when `ty` is in the closed FFI return type subset (excludes `c-str` and `c-fn`).
 def xa_ffi_ret_type_valid_p(ty):
@@ -537,11 +507,7 @@ def xa_ffi_parse_export_opts(form, strict_p):
             elif (xa_ffi_ret_type_valid_p(rty) is None):
                 raise RuntimeError(("FFI error in " + (ctx + (": invalid FFI return type " + str(raw_ret)))))
             else:
-                on_err = (
-                    xa_ffi_parse_export_on_error(form, ctx, rty)
-                    if al_num_eq(flen, 8)
-                    else (xa_ffi_strict_default_on_error(rty) if al_truthy(strict_p) else 0)
-                )
+                on_err = (xa_ffi_parse_export_on_error(form, ctx, rty) if al_num_eq(flen, 8) else (xa_ffi_strict_default_on_error(rty) if al_truthy(strict_p) else 0))
                 return xa_ffi_mk_export_err(c_sym, str(afn_sym), params, rty, on_err)
 
 # Parse a top-level `(export-c ...)` form with default (non-strict) `:on-error 0` behavior.

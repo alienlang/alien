@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 240 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 245 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -6665,6 +6665,137 @@ function xaAirOptR17RetParamFns(fns) {
     return fns;
   } else {
     return xaAirR17rpApplyFns(fns, rpM, null);
+  }
+}
+
+/** Negative step `-c` (`-2^20 < -c < 0`, multiple of 8 when `pval`) of `(l.sub[.ovf] X c)` or `(l.add[.ovf] X -c)`, else nil. */
+function xaAirOptLoopSubStep(op, args, p, pval, fx_2) {
+  if ((!(xaListLen(args) === 2n))) {
+    return null;
+  } else {
+    const a0 = nth(0n, args);
+    const a1 = nth(1n, args);
+    const c0 = xaAirOptLoopImm(a1);
+    const c1 = xaAirOptLoopImm(a0);
+    const d = (((al_equal(op, "l.sub") || al_equal(op, "l.sub.ovf")) &&
+      numberp(c0) &&
+      (c0 > 0n) &&
+      al_truthy(xaAirOptLoopXP(a0, p, pval, fx_2))) ? al_wrap((0n - c0)) : (((al_equal(op, "l.add") || al_equal(op, "l.add.ovf")) &&
+      numberp(c0) &&
+      (c0 < 0n) &&
+      al_truthy(xaAirOptLoopXP(a0, p, pval, fx_2))) ? c0 : (((al_equal(op, "l.add") || al_equal(op, "l.add.ovf")) &&
+      numberp(c1) &&
+      (c1 < 0n) &&
+      al_truthy(xaAirOptLoopXP(a1, p, pval, fx_2))) ? c1 : null)));
+    if ((numberp(d) && (d < 0n) && (d > -1048576n) && ((!al_truthy(pval)) || ((d & 7n) === 0n)))) {
+      return d;
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Negative plain-latch step of downward IV `p` (raw `i64` or tagged `l.fix.word`), else nil. */
+function xaAirOptLoopDownPlainStep(u, p, pval, fx_2) {
+  if ((!al_truthy(xaAirOptLicmVarP(u)))) {
+    return null;
+  } else if ((!al_truthy(pval))) {
+    const op = xaAirOptLoopDefOp(u, fx_2);
+    if ((al_equal(op, "l.sub") || al_equal(op, "l.add"))) {
+      return xaAirOptLoopSubStep(op, xaAirOptLoopDefArgs(u, fx_2), p, null, fx_2);
+    } else {
+      return null;
+    }
+  } else if (al_equal(xaAirOptLoopDefOp(u, fx_2), "l.fix.word")) {
+    const w = head(xaAirOptLoopDefArgs(u, fx_2));
+    const op = xaAirOptLoopDefOp(w, fx_2);
+    if ((al_equal(op, "l.sub") || al_equal(op, "l.add"))) {
+      return xaAirOptLoopSubStep(op, xaAirOptLoopDefArgs(w, fx_2), p, true, fx_2);
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Classify one incoming edge `q -> M` of a downward overflow-merge latch value (`l.sub.ovf` or `l.add.ovf`). */
+// local
+function xaAirOptLoopDovfEdge(q, mname, j, lp, p, fx_2) {
+  const blocks = al_vec_ref(fx_2, 0n);
+  const al = xaAirOptLoopEdgeArgs(al_vec_ref(blocks, q), mname);
+  const a = ((al_eq(al, sym("no")) || (j >= xaListLen(al))) ? null : nth(j, al));
+  const w = (al_equal(xaAirOptLoopDefOp(a, fx_2), "l.fix.word") ? head(xaAirOptLoopDefArgs(a, fx_2)) : null);
+  const wi = (al_truthy(xaAirOptLicmVarP(w)) ? xaAirOptLoopDef(nth(1n, w), fx_2) : null);
+  const wds = ((wi === null) ? null : xaAirInstDsts(wi));
+  const wop = ((wi === null) ? "" : xaAirOptLicmOpstr(xaAirInstOp(wi)));
+  const qps = ((al_vec_ref(fx_2, 3n)).get(q) ?? null);
+  if (((!(wi === null)) &&
+    (xaListLen(wds) === 2n) &&
+    al_equal(nth(0n, head(wds)), nth(1n, w)) &&
+    (al_equal(wop, "l.sub.ovf") || al_equal(wop, "l.add.ovf")) &&
+    numberp(xaAirOptLoopSubStep(wop, xaAirInstArgs(wi), p, true, fx_2)))) {
+    return [sym("fast"), xaAirOptLoopSubStep(wop, xaAirInstArgs(wi), p, true, fx_2), nth(0n, nth(1n, wds))];
+  } else if ((pairp(qps) &&
+    (tail(qps) === null) &&
+    (al_vec_ref(lp, 1n)).has(head(qps)) &&
+    (!(head(qps) === al_vec_ref(lp, 0n))))) {
+    return xaAirOptLoopSlowEdge(q, head(qps), blocks);
+  } else {
+    return null;
+  }
+}
+
+/** Fold incoming edges of a downward overflow-merge latch value into `(c flag slow-rs)`, else nil. */
+// local
+function xaAirOptLoopDovfFold(qs, mname, j, lp, p, fx_2, c, flag, rs) {
+  if ((qs === null)) {
+    if ((numberp(c) && (!(flag === null)))) {
+      return [c, flag, rs];
+    } else {
+      return null;
+    }
+  } else {
+    const e = (
+      (al_vec_ref(lp, 1n)).has(head(qs))
+        ? xaAirOptLoopDovfEdge(head(qs), mname, j, lp, p, fx_2)
+        : null
+    );
+    if ((e === null)) {
+      return null;
+    } else if (al_eq(nth(0n, e), sym("fast"))) {
+      if ((((c === null) || al_equal(c, nth(1n, e))) && ((flag === null) || al_equal(flag, nth(2n, e))))) {
+        return xaAirOptLoopDovfFold(tail(qs), mname, j, lp, p, fx_2, nth(1n, e), nth(2n, e), rs);
+      } else {
+        return null;
+      }
+    } else if (((flag === null) || al_equal(flag, nth(2n, e)))) {
+      return xaAirOptLoopDovfFold(tail(qs), mname, j, lp, p, fx_2, c, nth(2n, e), cons(nth(1n, e), rs));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Downward overflow-merge step `(c slow-rs)` (`c < 0`) of a tagged latch value `u`, else nil. */
+function xaAirOptLoopDownOvfStep(u, lp, p, fx_2) {
+  const site = (
+    al_truthy(xaAirOptLicmVarP(u))
+      ? xaAirOptLicmSite(nth(1n, u), al_vec_ref(fx_2, 2n), al_vec_ref(fx_2, 0n))
+      : null
+  );
+  const m = ((pairp(site) && (nth(1n, site) === null)) ? nth(0n, site) : null);
+  if (((m === null) || (m === al_vec_ref(lp, 0n)) || (!((al_vec_ref(lp, 1n)).has(m))))) {
+    return null;
+  } else {
+    const mblk = al_vec_ref(al_vec_ref(fx_2, 0n), m);
+    const j = xaAirOptLoopParamIdx(xaAirBlkParams(mblk), nth(1n, u), 0n);
+    const r = xaAirOptLoopDovfFold(((al_vec_ref(fx_2, 3n)).get(m) ?? null), xaAirBlkName(mblk), j, lp, p, fx_2, null, null, null);
+    if ((r === null)) {
+      return null;
+    } else {
+      return [nth(0n, r), nth(2n, r)];
+    }
   }
 }
 

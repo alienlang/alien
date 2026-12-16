@@ -4709,7 +4709,23 @@ xa_air_opt_lv_try_u8_mred(Fn, Fx, Lp, Iv) ->
             Dk = xa_air_opt_loop_disp(Lp, Fx, #{}),
             Am = al_at(Dk, 2),
             Pr = xa_air_opt_lv_pre_range(Lp, Iv, Fx, Dk, 16),
-            B0 = case (Pr =:= nil orelse Pr =:= []) of
+            LimC = case (Pr =:= nil orelse Pr =:= []) of
+                true -> nil;
+                false -> xa_air_opt_loop_imm(al_at(Pr, 2))
+            end,
+            LeafSkip = case is_number(LimC) of
+                true ->
+                    case (LimC =< case al_truthy(al_at(Iv, 2)) of
+                        true -> 16384;
+                        false -> 2048
+                    end) of
+                        true ->
+                            xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "ffi-lib");
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            B0 = case ((Pr =:= nil orelse Pr =:= []) orelse al_truthy(LeafSkip)) of
                 true -> nil;
                 false -> xa_air_opt_loop_b0(Iv, Dk, al_at(Pr, 4), Fx)
             end,

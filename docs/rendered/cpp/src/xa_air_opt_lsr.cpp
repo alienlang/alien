@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 240 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 245 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -8991,6 +8991,177 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return fns;
   } else {
     return xa_air_r17rp_apply_fns(fns, rp_m, nullptr);
+  }
+}
+
+/// Negative step `-c` (`-2^20 < -c < 0`, multiple of 8 when `pval`) of `(l.sub[.ovf] X c)` or `(l.add[.ovf] X -c)`, else nil.
+[[nodiscard]] AlVal xa_air_opt_loop_sub_step(auto op, auto args, auto p, auto pval, auto fx) {
+  if (!(xa_list_len(args) == int64_t{2})) {
+    return nullptr;
+  } else {
+    const auto a0 = al_nth(int64_t{0}, args);
+    const auto a1 = al_nth(int64_t{1}, args);
+    const auto c0 = xa_air_opt_loop_imm(a1);
+    const auto c1 = xa_air_opt_loop_imm(a0);
+    const auto d = [&]() -> AlVal {
+      if ((al_equal(op, "l.sub") || al_equal(op, "l.sub.ovf")) &&
+        al_is_int(c0) &&
+        (c0 > int64_t{0}) &&
+        al_truthy(xa_air_opt_loop_x_p(a0, p, pval, fx))) {
+        return al_fx_sub(int64_t{0}, c0);
+      } else if ((al_equal(op, "l.add") || al_equal(op, "l.add.ovf")) &&
+        al_is_int(c0) &&
+        (c0 < int64_t{0}) &&
+        al_truthy(xa_air_opt_loop_x_p(a0, p, pval, fx))) {
+        return c0;
+      } else if ((al_equal(op, "l.add") || al_equal(op, "l.add.ovf")) &&
+        al_is_int(c1) &&
+        (c1 < int64_t{0}) &&
+        al_truthy(xa_air_opt_loop_x_p(a1, p, pval, fx))) {
+        return c1;
+      } else {
+        return nullptr;
+      }
+    }();
+    if (al_is_int(d) &&
+      (d < int64_t{0}) &&
+      (d > int64_t{-1048576}) &&
+      ((!al_truthy(pval)) || ((d & int64_t{7}) == int64_t{0}))) {
+      return d;
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+/// Negative plain-latch step of downward IV `p` (raw `i64` or tagged `l.fix.word`), else nil.
+[[nodiscard]] AlVal xa_air_opt_loop_down_plain_step(auto u, auto p, auto pval, auto fx) {
+  if (!al_truthy(xa_air_opt_licm_var_p(u))) {
+    return nullptr;
+  } else if (!al_truthy(pval)) {
+    const auto op = xa_air_opt_loop_def_op(u, fx);
+    if (al_equal(op, "l.sub") || al_equal(op, "l.add")) {
+      return xa_air_opt_loop_sub_step(op, xa_air_opt_loop_def_args(u, fx), p, nullptr, fx);
+    } else {
+      return nullptr;
+    }
+  } else if (al_equal(xa_air_opt_loop_def_op(u, fx), "l.fix.word")) {
+    const auto w = al_head(xa_air_opt_loop_def_args(u, fx));
+    const auto op = xa_air_opt_loop_def_op(w, fx);
+    if (al_equal(op, "l.sub") || al_equal(op, "l.add")) {
+      return xa_air_opt_loop_sub_step(op, xa_air_opt_loop_def_args(w, fx), p, true, fx);
+    } else {
+      return nullptr;
+    }
+  } else {
+    return nullptr;
+  }
+}
+
+/// Classify one incoming edge `q -> M` of a downward overflow-merge latch value (`l.sub.ovf` or `l.add.ovf`).
+// local
+[[nodiscard]] AlVal xa_air_opt_loop_dovf_edge(auto q, auto mname, auto j, auto lp, auto p, auto fx) {
+  const auto blocks = al_at_c<0>(fx);
+  const auto al = xa_air_opt_loop_edge_args(al_vec_ref(blocks, q), mname);
+  const auto a = al_if((al_eq(al, al_sym("no")) || (j >= xa_list_len(al))), [&]() { return nullptr; }, [&]() { return al_nth(j, al); });
+  const auto w = al_if(al_equal(xa_air_opt_loop_def_op(a, fx), "l.fix.word"), [&]() { return al_head(xa_air_opt_loop_def_args(a, fx)); }, [&]() { return nullptr; });
+  const auto wi = al_if(al_truthy(xa_air_opt_licm_var_p(w)), [&]() { return xa_air_opt_loop_def(al_nth(int64_t{1}, w), fx); }, [&]() { return nullptr; });
+  const auto wds = al_if(al_is_null(wi), [&]() { return nullptr; }, [&]() { return xa_air_inst_dsts(wi); });
+  const auto wop = al_if(al_is_null(wi), [&]() { return ""; }, [&]() { return xa_air_opt_licm_opstr(xa_air_inst_op(wi)); });
+  const auto qps = al_get(al_at_c<3>(fx), q);
+  if ((!al_is_null(wi)) &&
+    (xa_list_len(wds) == int64_t{2}) &&
+    al_equal(al_nth(int64_t{0}, al_head(wds)), al_nth(int64_t{1}, w)) &&
+    (al_equal(wop, "l.sub.ovf") || al_equal(wop, "l.add.ovf")) &&
+    al_is_int(xa_air_opt_loop_sub_step(wop, xa_air_inst_args(wi), p, true, fx))) {
+    return al_list(
+      al_sym("fast"),
+      xa_air_opt_loop_sub_step(wop, xa_air_inst_args(wi), p, true, fx),
+      al_nth(int64_t{0}, al_nth(int64_t{1}, wds))
+    );
+  } else if (al_is_pair(qps) &&
+    al_is_null(al_tail(qps)) &&
+    al_has(al_at_c<1>(lp), al_head(qps)) &&
+    (!(al_head(qps) == al_at_c<0>(lp)))) {
+    return xa_air_opt_loop_slow_edge(q, al_head(qps), blocks);
+  } else {
+    return nullptr;
+  }
+}
+
+/// Fold incoming edges of a downward overflow-merge latch value into `(c flag slow-rs)`, else nil.
+// local
+[[nodiscard]] AlVal xa_air_opt_loop_dovf_fold(auto qs, auto mname, auto j, auto lp, auto p, auto fx, auto c, auto flag, auto rs) {
+  if (al_is_null(qs)) {
+    if (al_is_int(c) && (!al_is_null(flag))) {
+      return al_list(c, flag, rs);
+    } else {
+      return nullptr;
+    }
+  } else {
+    const auto e = al_if(al_has(al_at_c<1>(lp), al_head(qs)), [&]() { return xa_air_opt_loop_dovf_edge(al_head(qs), mname, j, lp, p, fx); }, [&]() { return nullptr; });
+    if (al_is_null(e)) {
+      return nullptr;
+    } else if (al_eq(al_nth(int64_t{0}, e), al_sym("fast"))) {
+      if ((al_is_null(c) || al_equal(c, al_nth(int64_t{1}, e))) &&
+        (al_is_null(flag) || al_equal(flag, al_nth(int64_t{2}, e)))) {
+        return xa_air_opt_loop_dovf_fold(
+          al_tail(qs),
+          mname,
+          j,
+          lp,
+          p,
+          fx,
+          al_nth(int64_t{1}, e),
+          al_nth(int64_t{2}, e),
+          rs
+        );
+      } else {
+        return nullptr;
+      }
+    } else if (al_is_null(flag) || al_equal(flag, al_nth(int64_t{2}, e))) {
+      return xa_air_opt_loop_dovf_fold(
+        al_tail(qs),
+        mname,
+        j,
+        lp,
+        p,
+        fx,
+        c,
+        al_nth(int64_t{2}, e),
+        al_cons(al_nth(int64_t{1}, e), rs)
+      );
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+/// Downward overflow-merge step `(c slow-rs)` (`c < 0`) of a tagged latch value `u`, else nil.
+[[nodiscard]] AlVal xa_air_opt_loop_down_ovf_step(auto u, auto lp, auto p, auto fx) {
+  const auto site = al_if(al_truthy(xa_air_opt_licm_var_p(u)), [&]() { return xa_air_opt_licm_site(al_nth(int64_t{1}, u), al_at_c<2>(fx), al_at_c<0>(fx)); }, [&]() { return nullptr; });
+  const auto m = al_if((al_is_pair(site) && al_is_null(al_nth(int64_t{1}, site))), [&]() { return al_nth(int64_t{0}, site); }, [&]() { return nullptr; });
+  if (al_is_null(m) || (m == al_at_c<0>(lp)) || (!(al_has(al_at_c<1>(lp), m)))) {
+    return nullptr;
+  } else {
+    const auto mblk = al_vec_ref(al_at_c<0>(fx), m);
+    const auto j = xa_air_opt_loop_param_idx(xa_air_blk_params(mblk), al_nth(int64_t{1}, u), int64_t{0});
+    const auto r = xa_air_opt_loop_dovf_fold(
+      al_get(al_at_c<3>(fx), m),
+      xa_air_blk_name(mblk),
+      j,
+      lp,
+      p,
+      fx,
+      nullptr,
+      nullptr,
+      nullptr
+    );
+    if (al_is_null(r)) {
+      return nullptr;
+    } else {
+      return al_list(al_nth(int64_t{0}, r), al_nth(int64_t{2}, r));
+    }
   }
 }
 

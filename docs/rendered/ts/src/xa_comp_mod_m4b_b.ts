@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 201 fns, 0 structs | 27 effectful]
+// [Alien pure view (ts) | 202 fns, 0 structs | 27 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -3035,6 +3035,18 @@ export function xaAirOptLSarSelArmP(opnd: unknown, dstNm: unknown, defM: unknown
         ? (al_eq(head(d), sym("val-bits")) ? xaAirOptLDiffBlkP(nth(1n, d), dstNm, valtbl) : null)
         : null
     );
+  } else {
+    return null;
+  }
+}
+
+/** True when `l.shr` distributing into `opnd` simplifies directly (imm-i, `l.shl`, or nested `l.select`). */
+export function xaAirOptLShrSelArmP(opnd: unknown, defM: unknown): unknown {
+  if (al_eq(xaAirVOpTag(opnd), sym("imm-i"))) {
+    return true;
+  } else if (al_eq(xaAirVOpTag(opnd), sym("var"))) {
+    const d = (defM.get(xaAirVOpArg1(opnd)) ?? null);
+    return (pairp(d) && (al_eq(head(d), sym("shl")) || al_eq(head(d), sym("select-i64"))));
   } else {
     return null;
   }

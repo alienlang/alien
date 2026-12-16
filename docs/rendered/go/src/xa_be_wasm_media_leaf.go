@@ -1354,18 +1354,25 @@ func xaR4wResampleV16Rec() any {
 // Returns true when nm is a registered Wasm32 R4 or R5 media leaf routine name.
 // local
 func xaBeWasmMediaLeafKnownP(nm any) any {
-	return (alEqual(nm, "rt_r4_byte_op_hw") ||
-		alEqual(nm, "rt_r4_swizzle4_hw") ||
-		alEqual(nm, "rt_r4_deinterleave_hw") ||
-		alEqual(nm, "rt_r4_interleave_hw") ||
-		alEqual(nm, "rt_r4_macc_u8_hw") ||
-		alEqual(nm, "rt_r4_resample_h_hw") ||
-		alEqual(nm, "rt_r4_resample_v16_hw") ||
-		alEqual(nm, "rt_r5_png_unfilter_hw") ||
-		alEqual(nm, "rt_r5_vp8l_xform_hw") ||
-		alEqual(nm, "rt_r5_idct8x8_hw") ||
-		alEqual(nm, "rt_r5_fdct8x8_hw") ||
-		alEqual(nm, "rt_r5_vp8_lpf_hw"))
+	return alAnd(
+		stringp(nm),
+		func() any {
+			return alAnd(
+				(alLen(nm) >= 16),
+				func() any {
+					return alAnd(
+						stringEqAt(nm, 0, "rt_r"),
+						func() any {
+							return xaSetHas(
+								nm,
+								" rt_r4_byte_op_hw rt_r4_swizzle4_hw rt_r4_deinterleave_hw rt_r4_interleave_hw rt_r4_macc_u8_hw rt_r4_resample_h_hw rt_r4_resample_v16_hw rt_r5_png_unfilter_hw rt_r5_vp8l_xform_hw rt_r5_idct8x8_hw rt_r5_fdct8x8_hw rt_r5_vp8_lpf_hw ",
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // Dispatch Wasm32 SIMD128 R4/R5 media leaf routines and `rt_media_hw_probe`; fails closed on any unregistered

@@ -1562,20 +1562,22 @@ xa_air_opt_h_inline_insts_site_p(Insts, I, N, CandMap, Self) ->
 
 %% Runtime routines that read only the `f64` payload of their `val` arguments, never their identity.
 xa_air_sroa_bx_rt_p(Rtn) ->
-    ((Rtn =:= "rt_b_f64_add") orelse
-        (Rtn =:= "rt_b_f64_sub") orelse
-        (Rtn =:= "rt_b_f64_mul") orelse
-        (Rtn =:= "rt_b_f64_div") orelse
-        (Rtn =:= "rt_b_f64_lt") orelse
-        (Rtn =:= "rt_b_f64_gt") orelse
-        (Rtn =:= "rt_b_f64_eq") orelse
-        (Rtn =:= "rt_b_f64_sqrt") orelse
-        (Rtn =:= "rt_b_f64_floor") orelse
-        (Rtn =:= "rt_b_f64_ceil") orelse
-        (Rtn =:= "rt_b_f64_trunc") orelse
-        (Rtn =:= "rt_b_f64_to_bits") orelse
-        (Rtn =:= "rt_b_f64_to_int") orelse
-        (Rtn =:= "rt_b_f64_to_str")).
+    case is_list(Rtn) of
+        true ->
+            case (al_len(Rtn) >= 11) of
+                true ->
+                    case al_truthy(string_eq_at(Rtn, 0, "rt_b_f64_")) of
+                        true ->
+                            xa_set_has(
+                                Rtn,
+                                " rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f64_to_bits rt_b_f64_to_int rt_b_f64_to_str "
+                            );
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
 
 %% Identity class of an instruction's variable operands: 'value when each is read only for its numeric value or kind,
 %% 'alias for `h.check` / `h.refine` (whose result is the operand itself), 'load for an `f64` payload read at tagged

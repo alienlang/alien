@@ -3659,20 +3659,20 @@ func xaAirM4bF64RtSafeUseP(op any, args any, allowUnboxP any) any {
 								func() any {
 									return func() any {
 										rtn := alStr(xaAirVOpArg1(alHead(args)))
-										return (alEqual(rtn, "rt_b_f64_add") ||
-											alEqual(rtn, "rt_b_f64_sub") ||
-											alEqual(rtn, "rt_b_f64_mul") ||
-											alEqual(rtn, "rt_b_f64_div") ||
-											alEqual(rtn, "rt_b_f64_sqrt") ||
-											alEqual(rtn, "rt_b_f64_floor") ||
-											alEqual(rtn, "rt_b_f64_ceil") ||
-											alEqual(rtn, "rt_b_f64_trunc") ||
-											alEqual(rtn, "rt_b_f64_lt") ||
-											alEqual(rtn, "rt_b_f64_gt") ||
-											alEqual(rtn, "rt_b_f64_eq") ||
-											alEqual(rtn, "rt_b_f64_to_int") ||
-											alEqual(rtn, "rt_b_f64_vec_set") ||
-											alEqual(rtn, "rt_b_f32_vec_set"))
+										return alAnd(
+											(alLen(rtn) >= 11),
+											func() any {
+												return alAnd(
+													stringEqAt(rtn, 0, "rt_b_f"),
+													func() any {
+														return xaSetHas(
+															rtn,
+															" rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq rt_b_f64_to_int rt_b_f64_vec_set rt_b_f32_vec_set ",
+														)
+													},
+												)
+											},
+										)
 									}()
 								},
 							)

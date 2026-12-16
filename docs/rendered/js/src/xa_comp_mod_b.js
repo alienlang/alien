@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 123 fns, 0 structs | 11 effectful]
+// [Alien pure view (js) | 152 fns, 0 structs | 11 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3381,6 +3381,594 @@ function xaUmacSymsInNext(forms, cmap, dups, csym, out) {
     } else {
       return xaUmacSymsInWalk(tail(forms), cmap, dups, f, null, csym, out);
     }
+  }
+}
+
+/** Pure unsigned `(rem quot st)` for `rd / c` (`c > 1`, non-power-of-two) via Granlund-Montgomery `l.umulh`+shifts. */
+/** @param {bigint} c */
+function xaAirOptLoopSemitUdivrem(st, rd, c, fx_2) {
+  const lp = xaAirOptCeilLog2Pair(c, 2n, 1n);
+  const l = head(lp);
+  const pL = tail(lp);
+  const s = al_wrap((l - 1n));
+  const pS = al_div(pL, 2n);
+  const w64 = 18446744073709551616n;
+  const p64s = (w64 * pS);
+  const r2 = (c - al_mod(p64s, c));
+  const nworst = ((w64 - 1n) - al_mod(w64, c));
+  const q = (
+    ((nworst * r2) < p64s)
+      ? (() => {
+        const t1 = xaAirOptLoopSemit(st, "lv_um", "i64", "l.umulh", [rd, [sym("imm-i"), (al_div(p64s, c) + 1n)]], fx_2);
+        return xaAirOptLoopSemit(tail(t1), "lv_uq", "i64", "l.shr", [head(t1), [sym("imm-i"), s]], fx_2);
+      })()
+      : (() => {
+        const m1 = (al_div((w64 * (pL - c)), c) + 1n);
+        const t1 = xaAirOptLoopSemit(st, "lv_um", "i64", "l.umulh", [rd, [sym("imm-i"), m1]], fx_2);
+        const t2 = xaAirOptLoopSemit(tail(t1), "lv_ud", "i64", "l.sub", [rd, head(t1)], fx_2);
+        const t3 = xaAirOptLoopSemit(tail(t2), "lv_uh", "i64", "l.shr", [head(t2), [sym("imm-i"), 1n]], fx_2);
+        const t4 = xaAirOptLoopSemit(tail(t3), "lv_ua", "i64", "l.add", [head(t1), head(t3)], fx_2);
+        return xaAirOptLoopSemit(tail(t4), "lv_uq", "i64", "l.shr", [head(t4), [sym("imm-i"), s]], fx_2);
+      })()
+  );
+  const qd = xaAirOptLoopSemit(tail(q), "lv_qd", "i64", "l.mul", [head(q), [sym("imm-i"), c]], fx_2);
+  const rm = xaAirOptLoopSemit(tail(qd), "lv_rm", "i64", "l.sub", [rd, head(qd)], fx_2);
+  return [head(rm), head(q), tail(rm)];
+}
+
+/** Collect secondary affine IVs `(j pname pval dj slow-rs)` among non-primary header params of `lp` in strict `O(P)`. */
+// local
+/** @param {bigint} j */
+function xaAirOptLoopSivsLoop(hps, j, pidx, largs, lp, fx_2, acc) {
+  if (((hps === null) || (largs === null))) {
+    return reverse(acc);
+  } else {
+    const p = head(hps);
+    const pn = nth(0n, p);
+    const pty = nth(1n, p);
+    const pval = al_equal(pty, "val");
+    const ok = (
+      (!(j === pidx))
+        ? (al_equal(pty, "i64") ? true : (al_truthy(pval) ? xaAirOptLicmTagP(nth(2n, p), "fix") : null))
+        : null
+    );
+    const u = (al_truthy(ok) ? head(largs) : null);
+    const c1 = (al_truthy(ok) ? xaAirOptLoopPlainStep(u, pn, pval, fx_2) : null);
+    const c2 = (((!al_truthy(ok)) || numberp(c1)) ? null : xaAirOptLoopDownPlainStep(u, pn, pval, fx_2));
+    const o1 = (
+      ((!al_truthy(ok)) || (!al_truthy(pval)) || numberp(c1) || numberp(c2))
+        ? null
+        : xaAirOptLoopOvfStep(u, lp, pn, fx_2)
+    );
+    const o2 = (
+      ((!al_truthy(ok)) || (!al_truthy(pval)) || numberp(c1) || numberp(c2) || pairp(o1))
+        ? null
+        : xaAirOptLoopDownOvfStep(u, lp, pn, fx_2)
+    );
+    const dj = (numberp(c1) ? c1 : (numberp(c2) ? c2 : (pairp(o1) ? nth(0n, o1) : (pairp(o2) ? nth(0n, o2) : null))));
+    const rs = (pairp(o1) ? nth(1n, o1) : (pairp(o2) ? nth(1n, o2) : null));
+    return xaAirOptLoopSivsLoop(tail(hps), al_wrap((j + 1n)), pidx, tail(largs), lp, fx_2, (numberp(dj) ? cons([j, pn, pval, dj, rs], acc) : acc));
+  }
+}
+
+/** Precompute secondary affine IVs of `lp` once per `(lp, iv)` (`O(P)`). */
+function xaAirOptLoopSivsOf(lp, iv, fx_2) {
+  const hps = xaAirBlkParams(al_vec_ref(al_vec_ref(fx_2, 0n), al_vec_ref(lp, 0n)));
+  return xaAirOptLoopSivsLoop(hps, 0n, al_vec_ref(iv, 0n), al_vec_ref(lp, 6n), lp, fx_2, null);
+}
+
+/** Try matching bounds/FFI index `i` over precomputed secondary IVs `sivs` (returns `(lin base sar)` or nil). */
+function xaAirOptLoopIdxSivList(i, lp, sivs, fx_2) {
+  if ((sivs === null)) {
+    return null;
+  } else {
+    return xaAirOptLoopIdxSivTry(i, lp, sivs, fx_2);
+  }
+}
+
+/** True when any non-header block of `lp` branches to a non-cold exit block outside `bset` (skip downward BCE on early-exit loops). */
+function xaAirOptLoopDownEarlyExitP(bids, h, bset, fx_2) {
+  if ((bids === null)) {
+    return null;
+  } else if ((head(bids) === h)) {
+    return xaAirOptLoopDownEarlyExitP(tail(bids), h, bset, fx_2);
+  } else {
+    const refs = xaAirOptLoopBlkRefs(al_vec_ref(al_vec_ref(fx_2, 0n), head(bids)));
+    if (al_truthy(xaAirOptLoopSuccOutP(refs, bset, al_vec_ref(fx_2, 1n), al_vec_ref(fx_2, 0n)))) {
+      return true;
+    } else {
+      return xaAirOptLoopDownEarlyExitP(tail(bids), h, bset, fx_2);
+    }
+  }
+}
+
+/** True when any `blk-ref` in `refs` targets a non-cold block outside `bset`. */
+// local
+function xaAirOptLoopSuccOutP(refs, bset, blkidx, blocks) {
+  if ((refs === null)) {
+    return null;
+  } else if (al_truthy((() => {
+    const sid = (blkidx.get(nth(1n, head(refs))) ?? null);
+    return (
+      numberp(sid) &&
+      (
+        al_bool((!bset.has(sid))) &&
+        al_bool((!(al_truthy(xaAirOptLicmTagP(xaAirBlkAttrs(al_vec_ref(blocks, sid)), "cold")))))
+      )
+    );
+  })())) {
+    return true;
+  } else {
+    return xaAirOptLoopSuccOutP(tail(refs), bset, blkidx, blocks);
+  }
+}
+
+/** Try each candidate secondary IV `(j pn pval dj rs)` in `sivs` via `xa-air-opt-loop-idx-one`. */
+// local
+function xaAirOptLoopIdxSivTry(i, lp, sivs, fx_2) {
+  if ((sivs === null)) {
+    return null;
+  } else {
+    const sv = head(sivs);
+    const miv = [nth(0n, sv), nth(1n, sv), nth(2n, sv)];
+    const r = xaAirOptLoopIdxOne(i, lp, miv, fx_2);
+    if ((!(r === null))) {
+      return [
+        nth(0n, r),
+        [sym("siv"), nth(1n, sv), nth(1n, r), nth(0n, sv), nth(2n, sv), nth(3n, sv), nth(4n, sv)],
+        nth(2n, r)
+      ];
+    } else {
+      return xaAirOptLoopIdxSivTry(i, lp, tail(sivs), fx_2);
+    }
+  }
+}
+
+/** Endpoint lo/hi lookup supporting both primary (`'x`/`'u`) and secondary (`('siv pname base-ux ...)`) IV bases. */
+function xaAirOptLoopEpLo(base, ep) {
+  if (pairp(base)) {
+    return al_vec_ref(((al_vec_ref(ep, 4n)).get(nth(1n, base)) ?? null), (al_eq(nth(2n, base), sym("x")) ? 0n : 2n));
+  } else {
+    return al_vec_ref(ep, (al_eq(base, sym("x")) ? 0n : 2n));
+  }
+}
+
+/** Upper endpoint lookup paired with `xa-air-opt-loop-ep-lo`. */
+function xaAirOptLoopEpHi(base, ep) {
+  if (pairp(base)) {
+    return al_vec_ref(((al_vec_ref(ep, 4n)).get(nth(1n, base)) ?? null), (al_eq(nth(2n, base), sym("x")) ? 1n : 3n));
+  } else {
+    return al_vec_ref(ep, (al_eq(base, sym("x")) ? 1n : 3n));
+  }
+}
+
+/** Integer base-2 logarithm of a positive power of two `n`. */
+// local
+/** @param {bigint} n @param {bigint} acc @returns {bigint} */
+function xaAirOptLoopLog2(n, acc) {
+  if ((n <= 1n)) {
+    return acc;
+  } else {
+    return xaAirOptLoopLog2((n >> 1n), al_wrap((acc + 1n)));
+  }
+}
+
+/** Collect unique secondary IV specs `('siv pname base-ux j pval dj rs)` referenced by bounds/FFI checks. */
+// local
+function xaAirOptLoopSivAdd(base, seen, acc) {
+  if ((pairp(base) && (!(seen.has(nth(1n, base)))))) {
+    return cons(mapPut(seen, nth(1n, base), true), cons(base, acc));
+  } else {
+    return cons(seen, acc);
+  }
+}
+
+/** Walk bounds checks `cks` collecting referenced secondary IV specs. */
+// local
+function xaAirOptLoopSivCks(cks, seen, acc) {
+  if ((cks === null)) {
+    return cons(seen, acc);
+  } else {
+    const r = xaAirOptLoopSivAdd(nth(1n, nth(3n, head(cks))), seen, acc);
+    return xaAirOptLoopSivCks(tail(cks), head(r), tail(r));
+  }
+}
+
+/** Walk FFI checks `fcks` collecting referenced secondary IV specs. */
+// local
+function xaAirOptLoopSivFcks(fcks, seen, acc) {
+  if ((fcks === null)) {
+    return reverse(acc);
+  } else {
+    const fc = head(fcks);
+    const r = (
+      al_eq(nth(0n, fc), sym("sum"))
+        ? xaAirOptLoopSivAdd(nth(1n, nth(0n, nth(4n, fc))), seen, acc)
+        : cons(seen, acc)
+    );
+    return xaAirOptLoopSivFcks(tail(fcks), head(r), tail(r));
+  }
+}
+
+/** Collect all unique secondary IVs referenced in `cks` and `fcks`. */
+function xaAirOptLoopSivCollect(cks, fcks) {
+  const r = xaAirOptLoopSivCks(cks, new Map(), null);
+  return xaAirOptLoopSivFcks(fcks, head(r), tail(r));
+}
+
+/** Collect all overflow-slow block ids of secondary IVs referenced in `cks` and `fcks`. */
+function xaAirOptLoopSivSlowRs(cks, fcks) {
+  return xaAirOptLoopSivSrsLoop(xaAirOptLoopSivCollect(cks, fcks), null);
+}
+
+/** Worker of `xa-air-opt-loop-siv-slow-rs` over collected secondary IV records. */
+// local
+function xaAirOptLoopSivSrsLoop(sivs, acc) {
+  if ((sivs === null)) {
+    return acc;
+  } else {
+    const rs = nth(6n, head(sivs));
+    return xaAirOptLoopSivSrsLoop(tail(sivs), ((rs === null) ? acc : append(rs, acc)));
+  }
+}
+
+/** Emit overflow-checked endpoint `[ylo, yhi, ulo, uhi]` for each secondary IV in `sivs` given exact `tm1 = T - 1`. */
+function xaAirOptLoopSivBuild(sivs, lp, dk, tm1, st, fx_2, sm) {
+  if ((sivs === null)) {
+    return cons(sm, st);
+  } else {
+    const sv = head(sivs);
+    const pn = nth(1n, sv);
+    const j = nth(3n, sv);
+    const pval = nth(4n, sv);
+    const dj = nth(5n, sv);
+    const rs = nth(6n, sv);
+    const y0r = xaAirOptLoopB0Lp(lp, [j, pn, pval], dk, al_vec_ref(st, 2n), fx_2);
+    const st0 = [al_vec_ref(st, 0n), al_vec_ref(st, 1n), tail(y0r)];
+    const y0 = head(y0r);
+    const dl = xaAirOptLoopOvf("l.mul.ovf", tm1, [sym("imm-i"), dj], st0, fx_2);
+    const y1 = xaAirOptLoopOvf("l.add.ovf", y0, head(dl), tail(dl), fx_2);
+    const st1 = (
+      (rs === null)
+        ? tail(y1)
+        : tail(xaAirOptLoopOvf("l.add.ovf", head(y1), [sym("imm-i"), dj], tail(y1), fx_2))
+    );
+    const ylo = ((dj > 0n) ? y0 : head(y1));
+    const yhi = ((dj > 0n) ? head(y1) : y0);
+    if (al_truthy(pval)) {
+      const ul = xaAirOptLoopSemit(st1, "lv_sul", "i64", "l.sar", [ylo, [sym("imm-i"), 3n]], fx_2);
+      const uh = xaAirOptLoopSemit(tail(ul), "lv_suh", "i64", "l.sar", [yhi, [sym("imm-i"), 3n]], fx_2);
+      return xaAirOptLoopSivBuild(tail(sivs), lp, dk, tm1, tail(uh), fx_2, mapPut(sm, pn, [ylo, yhi, head(ul), head(uh)]));
+    } else {
+      return xaAirOptLoopSivBuild(tail(sivs), lp, dk, tm1, st1, fx_2, mapPut(sm, pn, [ylo, yhi, ylo, yhi]));
+    }
+  }
+}
+
+/** Build secondary-IV endpoint map for an upward loop (no-op with zero instructions when no secondary IV is used). */
+/** @param {bigint} c */
+function xaAirOptLoopSivEpsUp(cks, fcks, lp, dk, b0, xhi, lm1, uq, c, p2, np2, st, fx_2) {
+  const sivs = xaAirOptLoopSivCollect(cks, fcks);
+  if ((sivs === null)) {
+    return cons(new Map(), st);
+  } else {
+    const sp = xaAirOptLoopOvf("l.sub.ovf", xhi, b0, st, fx_2);
+    const tm1r = ((c === 1n) ? sp : ((al_truthy(p2) || (c === 8n)) ? xaAirOptLoopSemit(
+      tail(sp),
+      "lv_tm1",
+      "i64",
+      "l.shr",
+      [head(sp), [sym("imm-i"), xaAirOptLoopLog2(c, 0n)]],
+      fx_2
+    ) : ((al_truthy(np2) && (!(uq === null)) && (!(lm1 === null))) ? cons(uq, tail(xaAirOptLoopOvf("l.sub.ovf", lm1, b0, tail(sp), fx_2))) : null)));
+    if ((tm1r === null)) {
+      return null;
+    } else {
+      return xaAirOptLoopSivBuild(sivs, lp, dk, head(tm1r), tail(tm1r), fx_2, new Map());
+    }
+  }
+}
+
+/** Downward-counting loop BCE dispatch builder (`c < 0`, continue while `X > L` or `X >= L`, `step = c = -d`). */
+/** @param {bigint} mt */
+function xaAirOptLoopBceDown(cks, fcks, wf, lp, iv, fx_2, dk, b0, mlOp, mlMs, mt) {
+  const am = al_vec_ref(dk, 2n);
+  const pval = al_vec_ref(iv, 2n);
+  const d = al_wrap((0n - al_vec_ref(iv, 5n)));
+  const incl = al_vec_ref(iv, 13n);
+  const lv = xaAirOptLoopImm(mlOp);
+  const stInit = [null, null, mlMs];
+  const l0 = ((!al_truthy(incl)) ? cons(mlOp, stInit) : (numberp(lv) ? ((lv <= -1152921504606846976n) ? null : cons([sym("imm-i"), al_wrap((lv - 1n))], stInit)) : (al_truthy(xaAirOptLicmVarP(mlOp)) ? xaAirOptLoopSemit(stInit, "lv_dl", "i64", "l.sub", [mlOp, [sym("imm-i"), 1n]], fx_2) : null)));
+  if ((l0 === null)) {
+    return null;
+  } else {
+    const tc = xaAirOptLoopSemit(tail(l0), "lv_tc", "i64", "l.sub", [head(b0), head(l0)], fx_2);
+    const sm = xaAirOptLoopSemit(
+      tail(tc),
+      "lv_sm",
+      "b1",
+      "l.lt",
+      [head(tc), [sym("imm-i"), al_wrap((mt * d))]],
+      fx_2
+    );
+    const k = xaListLen(al_vec_ref(al_vec_ref(tail(sm), 2n), 0n));
+    const lck = (
+      (al_truthy(incl) && (!numberp(lv)))
+        ? xaAirOptLoopOvf("l.sub.ovf", mlOp, [sym("imm-i"), 1n], tail(sm), fx_2)
+        : cons(head(l0), tail(sm))
+    );
+    const lim = head(lck);
+    const limv = xaAirOptLoopImm(lim);
+    const s0 = xaAirOptLoopGood("l.gt", head(b0), lim, tail(lck), fx_2);
+    const s1 = (
+      numberp(limv)
+        ? ((limv >= al_wrap((-1152921504606846976n + d))) ? s0 : null)
+        : tail(xaAirOptLoopOvf("l.sub.ovf", lim, [sym("imm-i"), d], s0, fx_2))
+    );
+    const lp1 = ((s1 === null) ? null : (al_truthy(incl) ? cons(mlOp, s1) : ((numberp(limv) && (limv < 1152921504606846975n)) ? cons([sym("imm-i"), al_wrap((limv + 1n))], s1) : xaAirOptLoopOvf("l.add.ovf", lim, [sym("imm-i"), 1n], s1, fx_2))));
+    const sp = ((lp1 === null) ? null : xaAirOptLoopOvf("l.sub.ovf", head(b0), head(lp1), tail(lp1), fx_2));
+    const limT0 = (
+      numberp(lv)
+        ? al_bool((al_mod(lv, 8n) === 0n))
+        : xaAirOptTag0LimP(al_vec_ref(iv, 4n), al_vec_ref(iv, 12n), fx_2)
+    );
+    const b0T0 = (
+      al_equal(head(b0), [sym("imm-i"), 0n])
+        ? true
+        : xaAirOptTagsHasP(xaAirOptLicmFactsOf(al_vec_ref(iv, 1n), al_vec_ref(fx_2, 2n)), "fix")
+    );
+    const t0S8 = (
+      al_truthy(pval)
+        ? ((d === 8n) ? ((!al_truthy(incl)) ? (al_truthy(b0T0) ? limT0 : null) : null) : null)
+        : null
+    );
+    const p2 = (
+      al_bool((!al_truthy(t0S8))) &&
+      (al_bool((d > 1n)) && al_bool(((d & al_wrap((d - 1n))) === 0n)))
+    );
+    const xr = ((sp === null) ? null : (al_truthy(t0S8) ? (() => {
+      const xl = (
+        (numberp(limv) && (limv <= 1152921504606846967n))
+          ? cons([sym("imm-i"), al_wrap((limv + 8n))], tail(sp))
+          : xaAirOptLoopOvf("l.add.ovf", lim, [sym("imm-i"), 8n], tail(sp), fx_2)
+      );
+      const xd = xaAirOptLoopOvf("l.sub.ovf", head(b0), head(xl), tail(xl), fx_2);
+      const tq = xaAirOptLoopSemit(tail(xd), "lv_tm1", "i64", "l.shr", [head(xd), [sym("imm-i"), 3n]], fx_2);
+      return [head(xl), head(tq), tail(tq)];
+    })() : ((d === 1n) ? [head(lp1), head(sp), tail(sp)] : (al_truthy(p2) ? (() => {
+      const rm = xaAirOptLoopSemit(
+        tail(sp),
+        "lv_rm",
+        "i64",
+        "l.and",
+        [head(sp), [sym("imm-i"), al_wrap((d - 1n))]],
+        fx_2
+      );
+      const xl = xaAirOptLoopOvf("l.add.ovf", head(lp1), head(rm), tail(rm), fx_2);
+      const xd = xaAirOptLoopSemit(tail(xl), "lv_xd", "i64", "l.sub", [head(sp), head(rm)], fx_2);
+      const tq = xaAirOptLoopSemit(
+        tail(xd),
+        "lv_tm1",
+        "i64",
+        "l.shr",
+        [head(xd), [sym("imm-i"), xaAirOptLoopLog2(d, 0n)]],
+        fx_2
+      );
+      return [head(xl), head(tq), tail(tq)];
+    })() : (() => {
+      const qr = xaAirOptLoopSemitUdivrem(tail(sp), head(sp), d, fx_2);
+      const xl = xaAirOptLoopOvf("l.add.ovf", head(lp1), nth(0n, qr), nth(2n, qr), fx_2);
+      return [head(xl), nth(1n, qr), tail(xl)];
+    })()))));
+    const xlo = ((xr === null) ? null : nth(0n, xr));
+    const tm1 = ((xr === null) ? null : nth(1n, xr));
+    const stx = ((xr === null) ? null : nth(2n, xr));
+    const ulo = ((xr === null) ? null : (al_truthy(pval) ? xaAirOptLoopSemit(stx, "lv_ul", "i64", "l.sar", [xlo, [sym("imm-i"), 3n]], fx_2) : cons(xlo, stx)));
+    const uhi = ((ulo === null) ? null : (al_truthy(pval) ? xaAirOptLoopSemit(tail(ulo), "lv_uh", "i64", "l.sar", [head(b0), [sym("imm-i"), 3n]], fx_2) : cons(head(b0), tail(ulo))));
+    const sivs = ((uhi === null) ? null : xaAirOptLoopSivCollect(cks, fcks));
+    const sr = ((uhi === null) ? null : ((sivs === null) ? cons(new Map(), tail(uhi)) : xaAirOptLoopSivBuild(sivs, lp, dk, tm1, tail(uhi), fx_2, new Map())));
+    const ep = ((sr === null) ? null : [xlo, head(b0), head(ulo), head(uhi), head(sr)]);
+    const gs = ((ep === null) ? null : xaAirOptLoopGroups(cks, lp, fx_2, am, al_vec_ref(tail(sr), 2n), null));
+    const st0 = (
+      (gs === null)
+        ? null
+        : xaAirOptLoopGconds(
+          head(gs),
+          ep,
+          [al_vec_ref(tail(sr), 0n), al_vec_ref(tail(sr), 1n), tail(gs)],
+          fx_2
+        )
+    );
+    const st1 = ((st0 === null) ? null : xaAirOptLoopFfiConds(fcks, lp, iv, fx_2, am, ep, st0, new Map()));
+    const st = ((st1 === null) ? null : xaAirOptLoopNobad(st1, fx_2));
+    const wc = ((st === null) ? null : ((wf === null) ? cons(al_vec_ref(st, 0n), al_vec_ref(st, 2n)) : xaAirOptLoopWfConds(wf, am, al_vec_ref(st, 2n), al_vec_ref(st, 0n), fx_2)));
+    const ok = ((wc === null) ? null : xaAirOptLoopAll(head(wc), tail(wc), fx_2));
+    if ((ok === null)) {
+      return null;
+    } else {
+      return [head(ok), head(sm), k, tail(ok)];
+    }
+  }
+}
+
+/** Build `(cons psyms pmap)` from parameter name strings `names` (`O(N)`). */
+// local
+function xaAirLS1BuildPmap(names, psyms, pmap) {
+  if ((names === null)) {
+    return cons(reverse(psyms), pmap);
+  } else {
+    const s = stringToSymbol(head(names));
+    return xaAirLS1BuildPmap(tail(names), cons(s, psyms), mapPut(pmap, s, true));
+  }
+}
+
+/** Push pair elements of `xs` paired with shadow map `sh` onto `stk` (`O(|xs|)`). */
+// local
+function xaAirLS1PushSh(xs, sh, stk) {
+  if ((!pairp(xs))) {
+    return stk;
+  } else {
+    return xaAirLS1PushSh(tail(xs), sh, (pairp(head(xs)) ? cons(cons(head(xs), sh), stk) : stk));
+  }
+}
+
+/** Push all pair expressions in `cond` clauses `cls` paired with `sh` onto `stk`. */
+// local
+function xaAirLS1PushCond(cls, sh, stk) {
+  if ((!pairp(cls))) {
+    return stk;
+  } else {
+    return xaAirLS1PushCond(tail(cls), sh, (pairp(head(cls)) ? xaAirLS1PushSh(head(cls), sh, stk) : stk));
+  }
+}
+
+/** Add any parameter symbols from `pmap` bound by binder list/sym `syms` (`x` or `(x T)`) into `sh`. */
+// local
+function xaAirLS1AddSh(syms, pmap, sh) {
+  if ((syms === null)) {
+    return sh;
+  } else if (symbolp(syms)) {
+    if (pmap.has(syms)) {
+      return mapPut(sh, syms, true);
+    } else {
+      return sh;
+    }
+  } else if ((!pairp(syms))) {
+    return sh;
+  } else {
+    const v = (pairp(head(syms)) ? head(head(syms)) : head(syms));
+    return xaAirLS1AddSh(tail(syms), pmap, ((symbolp(v) && (!(v === null)) && pmap.has(v)) ? mapPut(sh, v, true) : sh));
+  }
+}
+
+/** Walk `let`/`let*` bindings `bnds`, pushing RHSs with `rsh` and accumulating shadowed params in `bsh`. */
+// local
+function xaAirLS1PushBnds(bnds, pmap, rsh, bsh, seq, stk) {
+  if ((bnds === null)) {
+    return cons(stk, bsh);
+  } else if ((!pairp(bnds))) {
+    return sym("all");
+  } else {
+    const b = head(bnds);
+    const bv = (pairp(b) ? xaMacBndVar(b) : null);
+    const s1 = ((pairp(b) && pairp(tail(b))) ? xaAirLS1PushSh(tail(b), rsh, stk) : stk);
+    const b1 = ((symbolp(bv) && (!(bv === null)) && pmap.has(bv)) ? mapPut(bsh, bv, true) : bsh);
+    return xaAirLS1PushBnds(tail(bnds), pmap, (al_truthy(seq) ? b1 : rsh), b1, seq, s1);
+  }
+}
+
+/** Check `(fsym args...)` against `psyms` under `sh`, marking varying params in `vmap` and pushing pair args. */
+// local
+function xaAirLS1CallArgs(as, psyms, sh, vmap, stk) {
+  if (((as === null) && (psyms === null))) {
+    return cons(vmap, stk);
+  } else if (((as === null) || (psyms === null))) {
+    return sym("all");
+  } else {
+    const a = head(as);
+    const ps = head(psyms);
+    const vm1 = ((al_eq(a, ps) && (!sh.has(ps))) ? vmap : mapPut(vmap, ps, true));
+    return xaAirLS1CallArgs(tail(as), tail(psyms), sh, vm1, (pairp(a) ? cons(cons(a, sh), stk) : stk));
+  }
+}
+
+/** Single-pass AST walk collecting all varying parameter symbols into a map (`'all` on improper/arity-mismatch forms). */
+// local
+function xaAirLS1VarWalk(stk, fsym, psyms, pmap, vmap, seen) {
+  if ((stk === null)) {
+    if (al_truthy(seen)) {
+      return vmap;
+    } else {
+      return sym("all");
+    }
+  } else {
+    const it = head(stk);
+    const e = head(it);
+    const sh = tail(it);
+    const rem = tail(stk);
+    if ((!pairp(e))) {
+      return xaAirLS1VarWalk(rem, fsym, psyms, pmap, vmap, seen);
+    } else if ((!al_truthy(xaAirProperListP(e)))) {
+      return sym("all");
+    } else {
+      const hd = head(e);
+      const as = tail(e);
+      if (al_eq(hd, sym("quote"))) {
+        return xaAirLS1VarWalk(rem, fsym, psyms, pmap, vmap, seen);
+      } else if (al_eq(hd, fsym)) {
+        const cr = xaAirLS1CallArgs(as, psyms, sh, vmap, rem);
+        if (al_eq(cr, sym("all"))) {
+          return sym("all");
+        } else {
+          return xaAirLS1VarWalk(tail(cr), fsym, psyms, pmap, head(cr), true);
+        }
+      } else if ((al_eq(hd, sym("let")) || al_eq(hd, sym("let*")))) {
+        if ((!pairp(as))) {
+          return xaAirLS1VarWalk(rem, fsym, psyms, pmap, vmap, seen);
+        } else {
+          const br = xaAirLS1PushBnds(head(as), pmap, sh, sh, al_eq(hd, sym("let*")), rem);
+          if (al_eq(br, sym("all"))) {
+            return sym("all");
+          } else {
+            return xaAirLS1VarWalk(xaAirLS1PushSh(tail(as), tail(br), head(br)), fsym, psyms, pmap, vmap, seen);
+          }
+        }
+      } else if (al_eq(hd, sym("lambda"))) {
+        const s1 = (pairp(as) ? xaAirLS1PushSh(tail(as), xaAirLS1AddSh(head(as), pmap, sh), rem) : rem);
+        return xaAirLS1VarWalk(s1, fsym, psyms, pmap, vmap, seen);
+      } else if (al_eq(hd, sym("mv-let"))) {
+        const sh1 = (pairp(as) ? xaAirLS1AddSh(head(as), pmap, sh) : sh);
+        const s1 = (
+          (pairp(as) && pairp(tail(as)) && pairp(head(tail(as))))
+            ? cons(cons(head(tail(as)), sh), rem)
+            : rem
+        );
+        const s2 = ((pairp(as) && pairp(tail(as))) ? xaAirLS1PushSh(tail(tail(as)), sh1, s1) : s1);
+        return xaAirLS1VarWalk(s2, fsym, psyms, pmap, vmap, seen);
+      } else if (al_eq(hd, sym("cond"))) {
+        return xaAirLS1VarWalk(xaAirLS1PushCond(as, sh, rem), fsym, psyms, pmap, vmap, seen);
+      } else {
+        return xaAirLS1VarWalk(xaAirLS1PushSh(e, sh, rem), fsym, psyms, pmap, vmap, seen);
+      }
+    }
+  }
+}
+
+/** True when any symbol in `vmap` occurs anywhere in the trees of worklist `stk` (`O(|stk|)` via `O(1)` lookup). */
+// local
+function xaAirLS1MentionsSetP(stk, vmap) {
+  if ((stk === null)) {
+    return null;
+  } else if ((symbolp(head(stk)) && (!(head(stk) === null)) && vmap.has(head(stk)))) {
+    return true;
+  } else if (pairp(head(stk))) {
+    return xaAirLS1MentionsSetP(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), vmap);
+  } else {
+    return xaAirLS1MentionsSetP(tail(stk), vmap);
+  }
+}
+
+/** Partition parameter guards `gs` into `(cons inv-gs var-gs)` in single-pass `O(AST + N + G)`. */
+function xaAirLS1PartGuards(fname, names, gs, core) {
+  const pm = xaAirLS1BuildPmap(names, null, new Map());
+  const vr = xaAirLS1VarWalk([cons(core, new Map())], stringToSymbol(fname), head(pm), tail(pm), new Map(), null);
+  const vmap = (al_eq(vr, sym("all")) ? tail(pm) : vr);
+  if ((al_len(vmap) === 0n)) {
+    return cons(gs, null);
+  } else {
+    return xaAirLS1PartLoop(gs, vmap, null, null);
+  }
+}
+
+/** Worker of `xa-air-l-s1-part-guards` preserving guard order inside both partitions. */
+// local
+function xaAirLS1PartLoop(gs, vmap, inv, var_) {
+  if ((gs === null)) {
+    return cons(reverse(inv), reverse(var_));
+  } else if (al_truthy(xaAirLS1MentionsSetP([head(gs)], vmap))) {
+    return xaAirLS1PartLoop(tail(gs), vmap, inv, cons(head(gs), var_));
+  } else {
+    return xaAirLS1PartLoop(tail(gs), vmap, cons(head(gs), inv), var_);
   }
 }
 

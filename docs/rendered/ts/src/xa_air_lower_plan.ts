@@ -672,47 +672,20 @@ export function xaAirLStepCondClause(cls: unknown, env: unknown, inTail: unknown
 /** Return t when `rt-name` is one of the 16 scalar FFI builtins lowered inline to AIR-L. */
 export function xaAirLFfiInlineP(rtName: unknown): unknown {
   return (
-    al_equal(rtName, "rt_ffi_ptr_add") ||
-    (
-      al_equal(rtName, "rt_ffi_read_i64") ||
-      (
-        al_equal(rtName, "rt_ffi_read_i64_fx") ||
-        (
-          al_equal(rtName, "rt_ffi_read_u64") ||
-          (
-            al_equal(rtName, "rt_ffi_write_i64") ||
-            (
-              al_equal(rtName, "rt_ffi_read_i32") ||
-              (
-                al_equal(rtName, "rt_ffi_read_u32") ||
-                (
-                  al_equal(rtName, "rt_ffi_write_i32") ||
-                  (
-                    al_equal(rtName, "rt_ffi_read_u16") ||
-                    (
-                      al_equal(rtName, "rt_ffi_write_u16") ||
-                      (
-                        al_equal(rtName, "rt_ffi_read_u8") ||
-                        (
-                          al_equal(rtName, "rt_ffi_write_u8") ||
-                          (
-                            al_equal(rtName, "rt_ffi_read_u32_be") ||
-                            (
-                              al_equal(rtName, "rt_ffi_write_u32_be") ||
-                              (al_equal(rtName, "rt_ffi_read_u64_be") || al_equal(rtName, "rt_ffi_write_u64_be"))
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
+    stringp(rtName)
+      ? (
+        (al_len(rtName) >= 14n)
+          ? (
+            al_truthy(stringEqAt(rtName, 0n, "rt_ffi_"))
+              ? xaSetHas(
+                rtName,
+                " rt_ffi_ptr_add rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_read_u64 rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u16 rt_ffi_write_u16 rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be "
               )
-            )
+              : null
           )
-        )
+          : null
       )
-    )
+      : null
   );
 }
 
@@ -1368,68 +1341,20 @@ function xaAirLFinishArgsRaw(tag: unknown, data: unknown, vnames: unknown, kstk:
 // local
 function xaAirLExtBytesNogcRtP(rtName: unknown): unknown {
   return (
-    al_equal(rtName, "rt_ext_bytes_len") ||
-    (
-      al_equal(rtName, "rt_ext_bytes_u8_at") ||
-      (
-        al_equal(rtName, "rt_ext_bytes_u16_at") ||
-        (
-          al_equal(rtName, "rt_ext_bytes_u32_at") ||
-          (
-            al_equal(rtName, "rt_ext_bytes_eq") ||
-            (
-              al_equal(rtName, "rt_ext_bytes_eq_str_at") ||
-              (
-                al_equal(rtName, "rt_ext_bytes_cmp_str_range") ||
-                (
-                  al_equal(rtName, "rt_ext_bytes_crc32c") ||
-                  (
-                    al_equal(rtName, "rt_mut_bytes_len") ||
-                    (
-                      al_equal(rtName, "rt_mut_bytes_u8_at") ||
-                      (
-                        al_equal(rtName, "rt_mut_bytes_u16_at") ||
-                        (
-                          al_equal(rtName, "rt_mut_bytes_u32_at") ||
-                          (
-                            al_equal(rtName, "rt_mut_bytes_set_u8") ||
-                            (
-                              al_equal(rtName, "rt_mut_bytes_set_u16") ||
-                              (
-                                al_equal(rtName, "rt_mut_bytes_set_u32") ||
-                                (
-                                  al_equal(rtName, "rt_mut_bytes_set_i64") ||
-                                  (
-                                    al_equal(rtName, "rt_mut_bytes_fill") ||
-                                    (
-                                      al_equal(rtName, "rt_mut_bytes_copy_from") ||
-                                      (
-                                        al_equal(rtName, "rt_mut_bytes_swizzle4") ||
-                                        (
-                                          al_equal(rtName, "rt_mut_bytes_color_conv") ||
-                                          (
-                                            al_equal(rtName, "rt_mut_bytes_png_unfilter") ||
-                                            al_equal(rtName, "rt_mut_bytes_yuv420_to_rgba")
-                                          )
-                                        )
-                                      )
-                                    )
-                                  )
-                                )
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
+    stringp(rtName)
+      ? (
+        (al_len(rtName) >= 15n)
+          ? (
+            al_truthy(al_or(stringEqAt(rtName, 0n, "rt_ext_bytes_"), () => stringEqAt(rtName, 0n, "rt_mut_bytes_")))
+              ? xaSetHas(
+                rtName,
+                " rt_ext_bytes_len rt_ext_bytes_u8_at rt_ext_bytes_u16_at rt_ext_bytes_u32_at rt_ext_bytes_eq rt_ext_bytes_eq_str_at rt_ext_bytes_cmp_str_range rt_ext_bytes_crc32c rt_mut_bytes_len rt_mut_bytes_u8_at rt_mut_bytes_u16_at rt_mut_bytes_u32_at rt_mut_bytes_set_u8 rt_mut_bytes_set_u16 rt_mut_bytes_set_u32 rt_mut_bytes_set_i64 rt_mut_bytes_fill rt_mut_bytes_copy_from rt_mut_bytes_swizzle4 rt_mut_bytes_color_conv rt_mut_bytes_png_unfilter rt_mut_bytes_yuv420_to_rgba "
               )
-            )
+              : null
           )
-        )
+          : null
       )
-    )
+      : null
   );
 }
 

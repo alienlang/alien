@@ -2832,6 +2832,7 @@ pub fn xrt_mt_ml_jobs(cfg: Val) -> Val {
         xrt_cmd_job("p5-a64-leaf-export", "", xrt_aln_script(repo, "tests/multi_target/p5_a64_leaf_export_test.aln", None), env, wd, 180),
         xrt_cmd_job("p7-leaf-export-parity", "", xrt_aln_script(repo, "tests/multi_target/p7_leaf_export_parity_test.aln", None), env, wd, 180),
         xrt_cmd_job("leaf-cabi", "", xrt_aln_script(repo, "tests/multi_target/leaf_cabi_test.aln", None), env, wd, 180),
+        xrt_cmd_job("leaf-cabi-r3w-shared-join", "", xrt_aln_script(repo, "tests/multi_target/leaf_cabi_r3w_shared_join_test.aln", None), env, wd, 180),
         xrt_cmd_job("export-c-zerocopy-cstr", "", xrt_aln_script(repo, "tests/multi_target/export_c_zerocopy_cstr_test.aln", None), env, wd, 180),
         xrt_cmd_job("export-c-mut-bytes", "", xrt_aln_script(repo, "tests/multi_target/export_c_mut_bytes_test.aln", None), env, wd, 180),
         xrt_cmd_job("lib-thread-trim", "", xrt_aln_script(repo, "tests/multi_target/lib_thread_trim_test.aln", None), env, wd, 180),

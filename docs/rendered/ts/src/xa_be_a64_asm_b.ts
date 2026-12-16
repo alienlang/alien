@@ -2342,46 +2342,7 @@ function xaBeA64PeepRunR6G3(cfg: unknown, safeSlotMin: unknown, fpdEnv: unknown,
         (r < 31n) &&
         pairp(r1) &&
         al_eq(head(head(r1)), sym("bcond")) &&
-        al_truthy((() => {
-          const cc1 = nth(1n, head(r1));
-          return (
-            al_equal(cc1, "eq") ||
-            (
-              al_equal(cc1, "e") ||
-              (
-                al_equal(cc1, "ne") ||
-                (
-                  al_equal(cc1, "lt") ||
-                  (
-                    al_equal(cc1, "l") ||
-                    (
-                      al_equal(cc1, "ge") ||
-                      (
-                        al_equal(cc1, "ls") ||
-                        (
-                          al_equal(cc1, "be") ||
-                          (
-                            al_equal(cc1, "hi") ||
-                            (
-                              al_equal(cc1, "a") ||
-                              (
-                                al_equal(cc1, "cc") ||
-                                (
-                                  al_equal(cc1, "lo") ||
-                                  (al_equal(cc1, "b") || (al_equal(cc1, "cs") || (al_equal(cc1, "hs") || al_equal(cc1, "ae"))))
-                                )
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          );
-        })()))) {
+        al_truthy(xaSetHas(nth(1n, head(r1)), " eq e ne lt l ge ls be hi a cc lo b cs hs ae ")))) {
         const cc1 = nth(1n, head(r1));
         const tgt1 = nth(2n, head(r1));
         if ((al_equal(cc1, "cc") || al_equal(cc1, "lo") || al_equal(cc1, "b"))) {
@@ -3888,59 +3849,24 @@ export function xaBeA64PeepAligned8LblP(lbl: unknown): unknown {
 /** Identify known noreturn runtime error labels (reads at most `x0`, never returns to caller). */
 export function xaBeA64PeepNoreturnTrapP(lbl: unknown): unknown {
   return (
-    stringp(lbl) &&
-    (
-      al_bool((al_len(lbl) >= 9n)) &&
-      (
-        al_bool((al_at(lbl, 0n) === 114n)) &&
-        (
-          al_bool((al_at(lbl, 1n) === 116n)) &&
-          (
-            al_equal(lbl, "rt_sb_stack_err") ||
-            (
-              al_equal(lbl, "rt_sandbox_fuel_err") ||
-              (
-                al_equal(lbl, "rt_err_type") ||
-                (
-                  al_equal(lbl, "rt_err_match_arity") ||
-                  (
-                    al_equal(lbl, "rt_err_match_fail") ||
-                    (
-                      al_equal(lbl, "rt_err_val") ||
-                      (
-                        al_equal(lbl, "rt_err_pair") ||
-                        (
-                          al_equal(lbl, "rt_err_not_num") ||
-                          (
-                            al_equal(lbl, "rt_err_i64_val") ||
-                            (
-                              al_equal(lbl, "rt_prim_oob") ||
-                              (
-                                al_equal(lbl, "rt_div_zero") ||
-                                (
-                                  al_equal(lbl, "rt_err_arity") ||
-                                  (
-                                    al_equal(lbl, "rt_err_i64raw_ovf") ||
-                                    (
-                                      al_equal(lbl, "rt_sb_cap_err") ||
-                                      (al_equal(lbl, "rt_gc_oom") || al_equal(lbl, "rt_err_catch_depth"))
-                                    )
-                                  )
-                                )
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
+    stringp(lbl)
+      ? (
+        (al_len(lbl) >= 9n)
+          ? (
+            (al_at(lbl, 0n) === 114n)
+              ? (
+                (al_at(lbl, 1n) === 116n)
+                  ? xaSetHas(
+                    lbl,
+                    " rt_sb_stack_err rt_sandbox_fuel_err rt_err_type rt_err_match_arity rt_err_match_fail rt_err_val rt_err_pair rt_err_not_num rt_err_i64_val rt_prim_oob rt_div_zero rt_err_arity rt_err_i64raw_ovf rt_sb_cap_err rt_gc_oom rt_err_catch_depth "
                   )
-                )
+                  : null
               )
-            )
+              : null
           )
-        )
+          : null
       )
-    )
+      : null
   );
 }
 

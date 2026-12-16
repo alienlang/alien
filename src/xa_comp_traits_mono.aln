@@ -2243,18 +2243,8 @@
 ;; xa-std-* internals). --jit-aln / xa-jit-call compile only embeds the stdlib when the program mentions one of them,
 ;; so an in-process JIT call stays a sub-millisecond operation.
 (def xa-pub-std-name-p (nm)
-  (or (equal nm "pvec-empty")
-    (equal nm "pvecp")
-    (equal nm "pvec-len")
-    (equal nm "pvec-ref")
-    (equal nm "pvec-set")
-    (equal nm "pvec-push")
-    (equal nm "map-get-or")
-    (equal nm "get-or")
-    (equal nm "vec-get-or")
-    (equal nm "pvec-get-or")
-    (equal nm "list-head-or")
-    (equal nm "try-parse-lisp")))
+  (xa-set-has nm
+    " pvec-empty pvecp pvec-len pvec-ref pvec-set pvec-push map-get-or get-or vec-get-or pvec-get-or list-head-or try-parse-lisp "))
 
 ;; Fast scan testing whether JIT user forms reference public stdlib (`pvec-*`), its private library entry points
 ;; (`xa-std-twin-name-p`), or `unquote-splicing`, avoiding unneeded stdlib embedding. Raw `#(...)` vectors in

@@ -3645,23 +3645,25 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// True when `tgt` is a zero-argument noreturn runtime trap symbol safe for per-function cold stub deduplication.
 // local
 [[nodiscard]] AlVal xa_be_x64_zero_arg_trap_p(auto tgt) {
-  return (al_is_str(tgt) &&
-    (al_equal(tgt, "rt_err_type") ||
-      al_equal(tgt, "rt_err_pair") ||
-      al_equal(tgt, "rt_err_not_num") ||
-      al_equal(tgt, "rt_err_not_str") ||
-      al_equal(tgt, "rt_err_not_vec") ||
-      al_equal(tgt, "rt_err_notfn") ||
-      al_equal(tgt, "rt_prim_oob") ||
-      al_equal(tgt, "rt_div_zero") ||
-      al_equal(tgt, "rt_err_arity") ||
-      al_equal(tgt, "rt_err_i64raw_ovf") ||
-      al_equal(tgt, "rt_sb_cap_err") ||
-      al_equal(tgt, "rt_sb_stack_err") ||
-      al_equal(tgt, "rt_err_match_arity") ||
-      al_equal(tgt, "rt_err_match_fail") ||
-      al_equal(tgt, "rt_sandbox_fuel_err") ||
-      al_equal(tgt, "rt_gc_oom")));
+  return al_and(
+    al_is_str(tgt),
+    [&]() -> AlVal {
+      return al_and(
+        (al_len(tgt) >= int64_t{9}),
+        [&]() -> AlVal {
+          return al_and(
+            al_string_eq_at(tgt, int64_t{0}, "rt_"),
+            [&]() -> AlVal {
+              return xa_set_has(
+                tgt,
+                " rt_err_type rt_err_pair rt_err_not_num rt_err_not_str rt_err_not_vec rt_err_notfn rt_prim_oob rt_div_zero rt_err_arity rt_err_i64raw_ovf rt_sb_cap_err rt_sb_stack_err rt_err_match_arity rt_err_match_fail rt_sandbox_fuel_err rt_gc_oom "
+              );
+            }
+          );
+        }
+      );
+    }
+  );
 }
 
 /// Collect `(addr-m . br-m)` over `xs`: `addr-m` holds labels referenced by non-branch ops (`call`, `lea-rip`,

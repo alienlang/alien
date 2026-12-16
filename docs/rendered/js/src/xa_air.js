@@ -4321,173 +4321,27 @@ function xaAirLIdentData(pfx, kind, src, payload, st) {
  */
 function xaAirFfiNogcP(nm) {
   return (
-    al_equal(nm, "rt_ffi_find_json_special")
-      ? true
-      : (
-        al_equal(nm, "rt_ffi_skip_json_ws")
-          ? true
-          : (
-            al_equal(nm, "rt_ffi_span_eq")
-              ? true
-              : (
-                al_equal(nm, "rt_ffi_memeq")
-                  ? true
-                  : (
-                    al_equal(nm, "rt_ffi_copy_at")
-                      ? true
-                      : (
-                        al_equal(nm, "rt_ffi_memcpy")
-                          ? true
-                          : (
-                            al_equal(nm, "rt_ffi_memset")
-                              ? true
-                              : (
-                                al_equal(nm, "rt_ffi_read_u8")
-                                  ? true
-                                  : (
-                                    al_equal(nm, "rt_ffi_write_u8")
-                                      ? true
-                                      : (
-                                        al_equal(nm, "rt_ffi_read_i64_fx")
-                                          ? true
-                                          : (
-                                            al_equal(nm, "rt_ffi_read_i32")
-                                              ? true
-                                              : (
-                                                al_equal(nm, "rt_ffi_read_u32")
-                                                  ? true
-                                                  : (
-                                                    al_equal(nm, "rt_ffi_write_i32")
-                                                      ? true
-                                                      : (
-                                                        al_equal(nm, "rt_ffi_read_u16")
-                                                          ? true
-                                                          : (
-                                                            al_equal(nm, "rt_ffi_write_u16")
-                                                              ? true
-                                                              : (
-                                                                al_equal(nm, "rt_ffi_write_i64")
-                                                                  ? true
-                                                                  : (
-                                                                    al_equal(nm, "rt_ffi_write_f64")
-                                                                      ? true
-                                                                      : (
-                                                                        al_equal(nm, "rt_ffi_write_f32")
-                                                                          ? true
-                                                                          : (
-                                                                            al_equal(nm, "rt_ffi_read_f64_u")
-                                                                              ? true
-                                                                              : (
-                                                                                al_equal(nm, "rt_ffi_read_f32_u")
-                                                                                  ? true
-                                                                                  : (
-                                                                                    al_equal(nm, "rt_ffi_write_f64_u")
-                                                                                      ? true
-                                                                                      : (
-                                                                                        al_equal(nm, "rt_ffi_write_f32_u")
-                                                                                          ? true
-                                                                                          : (
-                                                                                            al_equal(nm, "rt_ffi_err_int_ovf")
-                                                                                              ? true
-                                                                                              : (
-                                                                                                al_equal(nm, "rt_ffi_read_u32_be")
-                                                                                                  ? true
-                                                                                                  : (
-                                                                                                    al_equal(nm, "rt_ffi_write_u32_be")
-                                                                                                      ? true
-                                                                                                      : (
-                                                                                                        al_equal(nm, "rt_ffi_write_u64_be")
-                                                                                                          ? true
-                                                                                                          : (
-                                                                                                            al_equal(nm, "rt_ffi_f64_dot_ptr_u")
-                                                                                                              ? true
-                                                                                                              : (
-                                                                                                                al_equal(nm, "rt_ffi_scan_copy_json_str")
-                                                                                                                  ? true
-                                                                                                                  : (
-                                                                                                                    al_equal(nm, "rt_ffi_parse_i64_to")
-                                                                                                                      ? true
-                                                                                                                      : (
-                                                                                                                        al_equal(nm, "rt_ffi_parse_f64_to")
-                                                                                                                          ? true
-                                                                                                                          : (
-                                                                                                                            al_equal(nm, "rt_ffi_read_leb128_to")
-                                                                                                                              ? true
-                                                                                                                              : (
-                                                                                                                                al_equal(nm, "rt_ffi_read_zigzag_to")
-                                                                                                                                  ? true
-                                                                                                                                  : (
-                                                                                                                                    al_equal(nm, "rt_ffi_read_zigzag_array")
-                                                                                                                                      ? true
-                                                                                                                                      : (
-                                                                                                                                        al_equal(nm, "rt_ffi_write_leb128")
-                                                                                                                                          ? true
-                                                                                                                                          : (
-                                                                                                                                            al_equal(nm, "rt_ffi_write_zigzag")
-                                                                                                                                              ? true
-                                                                                                                                              : (
-                                                                                                                                                al_equal(nm, "rt_ffi_write_zigzag_from")
-                                                                                                                                                  ? true
-                                                                                                                                                  : (
-                                                                                                                                                    al_equal(nm, "rt_ffi_write_zigzag_array")
-                                                                                                                                                      ? true
-                                                                                                                                                      : (
-                                                                                                                                                        al_equal(nm, "rt_ffi_write_bytes")
-                                                                                                                                                          ? true
-                                                                                                                                                          : (
-                                                                                                                                                            al_equal(nm, "rt_ffi_write_i64_dec")
-                                                                                                                                                              ? true
-                                                                                                                                                              : (
-                                                                                                                                                                al_equal(nm, "rt_ffi_crc32")
-                                                                                                                                                                  ? true
-                                                                                                                                                                  : (
-                                                                                                                                                                    al_equal(nm, "rt_ffi_crc32c")
-                                                                                                                                                                      ? true
-                                                                                                                                                                      : (
-                                                                                                                                                                        al_equal(nm, "rt_ffi_find_byte")
-                                                                                                                                                                          ? true
-                                                                                                                                                                          : (al_equal(nm, "rt_ffi_write_i32_vec") ? true : xaWordRtZcFfiP(nm))
-                                                                                                                                                                      )
-                                                                                                                                                                  )
-                                                                                                                                                              )
-                                                                                                                                                          )
-                                                                                                                                                      )
-                                                                                                                                                  )
-                                                                                                                                              )
-                                                                                                                                          )
-                                                                                                                                      )
-                                                                                                                                  )
-                                                                                                                              )
-                                                                                                                          )
-                                                                                                                      )
-                                                                                                                  )
-                                                                                                              )
-                                                                                                          )
-                                                                                                      )
-                                                                                                  )
-                                                                                              )
-                                                                                          )
-                                                                                      )
-                                                                                  )
-                                                                              )
-                                                                          )
-                                                                      )
-                                                                  )
-                                                              )
-                                                          )
-                                                      )
-                                                  )
-                                              )
-                                          )
-                                      )
-                                  )
-                              )
-                          )
-                      )
+    stringp(nm)
+      ? (
+        (al_len(nm) >= 13n)
+          ? (
+            (al_at(nm, 0n) === 114n)
+              ? (
+                (al_at(nm, 3n) === 102n)
+                  ? al_or(
+                    xaSetHas(
+                      nm,
+                      " rt_ffi_find_json_special rt_ffi_skip_json_ws rt_ffi_span_eq rt_ffi_memeq rt_ffi_copy_at rt_ffi_memcpy rt_ffi_memset rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64_fx rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u16 rt_ffi_write_u16 rt_ffi_write_i64 rt_ffi_write_f64 rt_ffi_write_f32 rt_ffi_read_f64_u rt_ffi_read_f32_u rt_ffi_write_f64_u rt_ffi_write_f32_u rt_ffi_err_int_ovf rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_write_u64_be rt_ffi_f64_dot_ptr_u rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_parse_f64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_find_byte rt_ffi_write_i32_vec "
+                    ),
+                    () => xaWordRtZcFfiP(nm)
                   )
+                  : null
               )
+              : null
           )
+          : null
       )
+      : null
   );
 }
 

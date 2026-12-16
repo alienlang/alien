@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 248 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 256 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -237,6 +237,8 @@ func xaBeLeafUbStep(ref any, step any) any {
 		return xaBeLeafRwR8(ref0, a)
 	} else if alEq(rule, alSym("r8nc")) {
 		return xaBeLeafRwR8nc(ref0, a)
+	} else if alEq(rule, alSym("r8edge")) {
+		return xaBeLeafRwR8edge(ref0, a, b)
 	} else if alEq(rule, alSym("r8e")) {
 		return xaBeLeafRwR8e(ref0, a)
 	} else if alEq(rule, alSym("r8ncro")) {
@@ -580,19 +582,25 @@ func xaBeLeafUbR3CandsAcc(ref any, ns any, pc any, acc any) any {
 }
 
 func xaBeLeafUbR3wCands(ref any) any {
-	if (!(alTruthy(xaBeLeafUbHasRtsymP(ref, alGet(ref, "order"), []any{"rt_ffi_write_i64", "rt_ffi_write_u64_be"})))) {
+	ord := alGet(ref, "order")
+	if ((ord == nil) ||
+		(!(alTruthy(xaBeLeafUbHasRtsymP(ref, ord, []any{"rt_ffi_write_i64", "rt_ffi_write_u64_be"}))))) {
 		return nil
 	} else {
-		return xaBeLeafUbR3wCandsAcc(ref, alGet(ref, "order"), xaBeLeafRwPredCounts(ref), nil)
+		return xaBeLeafUbR3wCandsAcc(ref, alTail(ord), xaBeLeafRwPredCounts(ref), nil)
 	}
 }
 
 func xaBeLeafUbR3wCandsAcc(ref any, ns any, pc any, acc any) any {
 	if (ns == nil) {
 		return reverse(acc)
-	} else if (alHas(pc, alHead(ns)) &&
-		((alGet(pc, alHead(ns)) == 2) || (alGet(pc, alHead(ns)) == 3)) &&
-		(xaListLen(xaBeLeafRbParams(xaBeLeafRwBlk(ref, alHead(ns)))) <= 1)) {
+	} else if alTruthy(func() any {
+		b := xaBeLeafRwBlk(ref, alHead(ns))
+		return (alHas(pc, alHead(ns)) &&
+			(alGet(pc, alHead(ns)) == 1) &&
+			(xaBeLeafRbParams(b) == nil) &&
+			(!(xaBeLeafRwR3wOnlyStore(xaBeLeafRbInsts(b), nil) == nil)))
+	}()) {
 		return xaBeLeafUbR3wCandsAcc(ref, alTail(ns), pc, alCons(alHead(ns), acc))
 	} else {
 		return xaBeLeafUbR3wCandsAcc(ref, alTail(ns), pc, acc)
@@ -861,7 +869,7 @@ func xaBeLeafUbWarm(s any) any {
 // Precompute once per round the set of `br` blocks `tn` that are the SOLE surviving W2 nonzero witness for some
 // reachable integer division in `ref` AND whose failing edge targets a cold block eligible for R8 bailout: R1 skips
 // folding `tn` in the search so the 1-cycle zero-test survives for R9 and both MIR verifiers. Cost separates into
-// `iv-analyze`, W2 index construction (`single-entry-p`/`refs-to` scans `order` on multi-pred joins), and per-division
+// `iv-analyze`, O(V) W2 index construction (`single-entry-p` fast-rejects multi-pred joins via `pc`), and per-division
 // classification (`alias-src`, `idom` walks in `xa-be-leaf-iv-dom-p`, and cold-arm body checks).
 func xaBeLeafUbKeepW2Map(ref any) any {
 	if (!alTruthy(xaBeLeafRwHasDivP(ref))) {
@@ -2750,6 +2758,12 @@ func xaBeLeafUbEffReplay(es any, em any, r8 any) any {
 			return xaBeLeafUbEffReplay(alTail(es), alPut(em, nth(1, e), nil), r8)
 		} else if alEq(tag, alSym("r8")) {
 			return xaBeLeafUbEffReplay(alTail(es), alPut(em, nth(1, e), nil), alPut(r8, nth(1, e), true))
+		} else if alEq(tag, alSym("r8edge")) {
+			if alHas(em, nth(1, e)) {
+				return alSym("fail")
+			} else {
+				return xaBeLeafUbEffReplay(alTail(es), alPut(em, nth(1, e), nil), alPut(r8, nth(1, e), true))
+			}
 		} else if alEq(tag, alSym("r10m")) {
 			if ((!(alHas(em, nth(1, e)))) || (!(alHas(em, nth(2, e))))) {
 				return alSym("fail")
@@ -3011,7 +3025,7 @@ func xaBeLeafUbExitMaps(es any, mm any, rm any, r0s any, r8m any) any {
 			return xaBeLeafUbExitMaps(alTail(es), mm, alPut(rm, nth(1, e), true), r0s, r8m)
 		} else if (alEq(tag, alSym("r0")) && pairp(nth(2, e))) {
 			return xaBeLeafUbExitMaps(alTail(es), mm, alPut(rm, nth(1, e), true), alPut(r0s, nth(1, e), true), r8m)
-		} else if alEq(tag, alSym("r8")) {
+		} else if (alEq(tag, alSym("r8")) || alEq(tag, alSym("r8edge"))) {
 			return xaBeLeafUbExitMaps(alTail(es), mm, rm, r0s, alPut(r8m, nth(1, e), true))
 		} else {
 			return xaBeLeafUbExitMaps(alTail(es), mm, rm, r0s, r8m)
@@ -3941,7 +3955,144 @@ func xaBeLeafUbHasR8eTrapP(ref any, ns any) any {
 	}
 }
 
-// Late `R8nc`/`R8e`/`R8ncro` phase (up to `fuel` iterations): only runs after standard rounds stall with irreducible
+// Enqueue unvisited predecessor block names `prs` onto reverse-BFS worklist `wl` and visited map `vis`.
+// local
+func xaBeLeafUbRevEnq(prs any, wl any, vis any) any {
+	if (prs == nil) {
+		return alCons(wl, vis)
+	} else if alHas(vis, alHead(prs)) {
+		return xaBeLeafUbRevEnq(alTail(prs), wl, vis)
+	} else {
+		return xaBeLeafUbRevEnq(alTail(prs), alCons(alHead(prs), wl), alPut(vis, alHead(prs), true))
+	}
+}
+
+// Reverse CFG BFS over `ref["preds"]` from seed list `wl`: returns map of every block that can reach a seed (`O(B+E)`).
+// local
+func xaBeLeafUbRevBfs(ref any, wl any, vis any) any {
+	if (wl == nil) {
+		return vis
+	} else {
+		pr := alGet(ref, "preds")
+		prs := func() any { if alHas(pr, alHead(wl)) { return mapKeys(alGet(pr, alHead(wl))) }; return nil }()
+		nx := xaBeLeafUbRevEnq(prs, alTail(wl), vis)
+		return xaBeLeafUbRevBfs(ref, alHead(nx), alTail(nx))
+	}
+}
+
+// Single-pass scan collecting irreducible-op and `"lv-bce-fh"` seeds as `(list ir-wl ir-vis lv-wl lv-vis)`.
+// local
+func xaBeLeafUbR8edgeSeeds(ref any, ns any, irWl any, irVis any, lvWl any, lvVis any) any {
+	if (ns == nil) {
+		return []any{irWl, irVis, lvWl, lvVis}
+	} else {
+		bn := alHead(ns)
+		b := xaBeLeafRwBlk(ref, bn)
+		isIr := alAnd(b, func() any { return xaBeLeafRwHasIrredP(ref, b) })
+		isLv := alAnd(b, func() any { return xaAirVHasAttrP(xaBeLeafRbAttrs(b), "lv-bce-fh") })
+		return xaBeLeafUbR8edgeSeeds(
+			ref,
+			alTail(ns),
+			func() any { if alTruthy(isIr) { return alCons(bn, irWl) }; return irWl }(),
+			func() any { if alTruthy(isIr) { return alPut(irVis, bn, true) }; return irVis }(),
+			func() any { if alTruthy(isLv) { return alCons(bn, lvWl) }; return lvWl }(),
+			func() any { if alTruthy(isLv) { return alPut(lvVis, bn, true) }; return lvVis }(),
+		)
+	}
+}
+
+// True when an `"lv-bce-fh"` fast loop header is reachable within `fuel` `jump`/`br` hops from `wl` (`O(1)`).
+// local
+func xaBeLeafUbHasLvfhP(ref any, wl any, vis any, fuel any) any {
+	if ((wl == nil) || (fuel <= 0)) {
+		return nil
+	} else {
+		bn := alHead(wl)
+		b := xaBeLeafRwBlk(ref, bn)
+		if (b == nil) {
+			return xaBeLeafUbHasLvfhP(ref, alTail(wl), vis, fuel)
+		} else if alTruthy(xaAirVHasAttrP(xaBeLeafRbAttrs(b), "lv-bce-fh")) {
+			return true
+		} else {
+			top := xaBeLeafRwTop(b)
+			nx := func() any { if (alEqual(top, "jump") || alEqual(top, "br")) { return xaBeLeafUbCanRetEnq(xaBeLeafIvTermRefs(xaBeLeafRbTerm(b)), alTail(wl), vis) }; return alCons(alTail(wl), vis) }()
+			return xaBeLeafUbHasLvfhP(ref, alHead(nx), alTail(nx), alWrap((fuel - 1)))
+		}
+	}
+}
+
+// Check whether `R8edge` may bail PRE `br` arm `t-self` using precomputed `rir` and multi-source `rlv` (`O(1)`).
+// local
+func xaBeLeafUbR8edgeArmP(ref any, rir any, rlv any, tSelf any, tSib any) any {
+	tb := xaBeLeafRwBlk(ref, tSelf)
+	if (!(alTruthy(tb) &&
+		alHas(rir, tSelf) &&
+		(!alTruthy(xaBeLeafRwBailTermP(xaBeLeafRbTerm(tb)))) &&
+		(!(alTruthy(xaAirVHasAttrP(xaBeLeafRbAttrs(tb), "lv-bce-fh")))))) {
+		return nil
+	} else if alTruthy(xaAirVHasAttrP(xaBeLeafRbAttrs(tb), "loop-header")) {
+		return true
+	} else if ((alLen(rlv) == 0) || alHas(rlv, tSelf) || (!(alHas(rlv, tSib)))) {
+		return nil
+	} else {
+		return xaBeLeafUbHasLvfhP(ref, []any{tSib}, alPut(map[any]any{}, tSib, true), 4)
+	}
+}
+
+// Walk PRE `br` blocks in `ns` using precomputed `rir` and `rlv`, accumulating `(bn . slot)` `R8edge` candidates.
+// local
+func xaBeLeafUbR8edgeWalk(ref any, an any, ns any, tch any, rir any, rlv any, acc any) any {
+	if (ns == nil) {
+		return reverse(acc)
+	} else {
+		bn := alHead(ns)
+		b := xaBeLeafRwBlk(ref, bn)
+		ok := alAnd(
+			b,
+			func() any {
+				return ((!(alHas(tch, bn))) &&
+					alEqual(xaBeLeafRwTop(b), "br") &&
+					(!(alTruthy(xaBeLeafRwNonpreBlkAtP(ref, an, bn, b)))))
+			},
+		)
+		ta := func() any { if alTruthy(ok) { return xaAirTermArgs(xaBeLeafRbTerm(b)) }; return nil }()
+		t1 := func() any { if (alTruthy(ok) && (xaListLen(ta) == 3)) { return nth(1, nth(1, ta)) }; return nil }()
+		t2 := func() any { if (alTruthy(ok) && (xaListLen(ta) == 3)) { return nth(1, nth(2, ta)) }; return nil }()
+		diff := alAnd(t1, func() any { return alAnd(t2, func() any { return (!(alEqual(t1, t2))) }) })
+		acc1 := func() any { if (alTruthy(diff) && alTruthy(xaBeLeafUbR8edgeArmP(ref, rir, rlv, t1, t2))) { return alCons(alCons(bn, 1), acc) }; return acc }()
+		acc2 := func() any { if (alTruthy(diff) && alTruthy(xaBeLeafUbR8edgeArmP(ref, rir, rlv, t2, t1))) { return alCons(alCons(bn, 2), acc1) }; return acc1 }()
+		return xaBeLeafUbR8edgeWalk(ref, an, alTail(ns), tch, rir, rlv, acc2)
+	}
+}
+
+// Scan PRE `br` blocks for `R8edge` bailout candidates in strict `O(B+E+I)` via two multi-source reverse BFS passes.
+// local
+func xaBeLeafUbR8edgeScan(ref any, an any, ns any, tch any, acc any) any {
+	sd := xaBeLeafUbR8edgeSeeds(ref, ns, nil, map[any]any{}, nil, map[any]any{})
+	rir := xaBeLeafUbRevBfs(ref, nth(0, sd), nth(1, sd))
+	if (alLen(rir) == 0) {
+		return nil
+	} else {
+		rlv := xaBeLeafUbRevBfs(ref, nth(2, sd), nth(3, sd))
+		return xaBeLeafUbR8edgeWalk(ref, an, ns, tch, rir, rlv, acc)
+	}
+}
+
+// Attempt each `(bn . slot)` `R8edge` candidate in `es` against state `s` until fuel runs out.
+// local
+func xaBeLeafUbTryR8edge(s any, rnd any, es any) any {
+	if ((es == nil) || (nth(3, s) <= 0)) {
+		return s
+	} else {
+		return xaBeLeafUbTryR8edge(
+			xaBeLeafUbTry(s, []any{rnd, alSym("r8edge"), alHead(alHead(es)), alTail(alHead(es))}),
+			rnd,
+			alTail(es),
+		)
+	}
+}
+
+// Late `R8nc`/`R8e`/`R8ncro`/`R8edge` phase (up to `fuel` iterations): only runs after standard rounds stall with irreducible
 // ops or `R8e`-eligible non-`div0` traps remaining; priority order: (1) direct `touched == false` non-deferred `R8nc`,
 // (2) `wr-touched == false` terminal cold-error/trap blocks (`R8e`), (3) direct `wr-touched == false` non-deferred
 // `R8ncro` (so cold arms after a hot load bail directly without bailing any hot dominating load block),
@@ -4007,54 +4158,64 @@ func xaBeLeafUbR8ncPhase(s any, r any, cap_2 any, fuel any, usedP any) any {
 				} else {
 					r2 := func() any { if alTruthy(t3) { return alWrap((r1 + 1)) }; return r1 }()
 					s2 := func() any { if alTruthy(t3) { return t3 }; return []any{rref1, nth(1, s1), nil, nth(3, s1)} }()
-					rc := xaBeLeafUbR8ncCands(nth(0, s2))
-					cs := alTail(rc)
-					t4 := func() any {
-						if pairp(cs) {
-							return xaBeLeafUbTryEach(
-								[]any{alHead(rc), nth(1, s2), nil, nth(3, s2)},
-								alWrap((r2 + 1)),
-								alSym("r8nc"),
-								cs,
-							)
-						} else {
-							return nil
-						}
-					}()
-					if (alTruthy(t4) && alTruthy(nth(2, t4))) {
-						return xaBeLeafUbR8ncStep(t4, alWrap((r2 + 1)), cap_2, fuel)
+					rt2 := xaBeLeafRwTouchedRes(nth(0, s2))
+					ra2 := xaBeLeafRwAn(alHead(rt2))
+					es2 := func() any { if alEq(alTail(ra2), alSym("fail")) { return nil }; return xaBeLeafUbR8edgeScan(alHead(ra2), alTail(ra2), alGet(alHead(ra2), "order"), alTail(rt2), nil) }()
+					t3b := func() any { if pairp(es2) { return xaBeLeafUbTryR8edge([]any{alHead(ra2), nth(1, s2), nil, nth(3, s2)}, alWrap((r2 + 1)), es2) }; return nil }()
+					if (alTruthy(t3b) && alTruthy(nth(2, t3b))) {
+						return xaBeLeafUbR8ncStep(t3b, alWrap((r2 + 1)), cap_2, fuel)
 					} else {
-						r3 := func() any { if alTruthy(t4) { return alWrap((r2 + 1)) }; return r2 }()
-						s3 := func() any { if alTruthy(t4) { return t4 }; return []any{alHead(rc), nth(1, s2), nil, nth(3, s2)} }()
-						re2 := xaBeLeafRwTouchedCore(nth(0, s3), true)
-						rref2 := alHead(re2)
-						wt2 := alTail(re2)
-						ro2 := alGet(rref2, "order")
-						cs2 := func() any { if pairp(ro2) { return xaBeLeafUbR8ncScan(rref2, alTail(ro2), wt2, nil) }; return nil }()
-						t5 := func() any {
-							if pairp(cs2) {
+						r2b := func() any { if alTruthy(t3b) { return alWrap((r2 + 1)) }; return r2 }()
+						s2b := func() any { if alTruthy(t3b) { return t3b }; return []any{alHead(ra2), nth(1, s2), nil, nth(3, s2)} }()
+						rc := xaBeLeafUbR8ncCands(nth(0, s2b))
+						cs := alTail(rc)
+						t4 := func() any {
+							if pairp(cs) {
 								return xaBeLeafUbTryEach(
-									[]any{rref2, nth(1, s3), nil, nth(3, s3)},
-									alWrap((r3 + 1)),
-									alSym("r8ncro"),
-									cs2,
+									[]any{alHead(rc), nth(1, s2b), nil, nth(3, s2b)},
+									alWrap((r2b + 1)),
+									alSym("r8nc"),
+									cs,
 								)
 							} else {
 								return nil
 							}
 						}()
-						if (alTruthy(t5) && alTruthy(nth(2, t5))) {
-							res5 := xaBeLeafUbR8ncStepRo(t5, alWrap((r3 + 1)), cap_2, fuel)
-							if alTruthy(res5) {
-								return res5
-							} else {
-								return []any{s3, r3, usedP}
-							}
+						if (alTruthy(t4) && alTruthy(nth(2, t4))) {
+							return xaBeLeafUbR8ncStep(t4, alWrap((r2b + 1)), cap_2, fuel)
 						} else {
-							return []any{
-								func() any { if alTruthy(t5) { return t5 }; return []any{rref2, nth(1, s3), nil, nth(3, s3)} }(),
-								func() any { if alTruthy(t5) { return alWrap((r3 + 1)) }; return r3 }(),
-								usedP,
+							r3 := func() any { if alTruthy(t4) { return alWrap((r2b + 1)) }; return r2b }()
+							s3 := func() any { if alTruthy(t4) { return t4 }; return []any{alHead(rc), nth(1, s2b), nil, nth(3, s2b)} }()
+							re2 := xaBeLeafRwTouchedCore(nth(0, s3), true)
+							rref2 := alHead(re2)
+							wt2 := alTail(re2)
+							ro2 := alGet(rref2, "order")
+							cs2 := func() any { if pairp(ro2) { return xaBeLeafUbR8ncScan(rref2, alTail(ro2), wt2, nil) }; return nil }()
+							t5 := func() any {
+								if pairp(cs2) {
+									return xaBeLeafUbTryEach(
+										[]any{rref2, nth(1, s3), nil, nth(3, s3)},
+										alWrap((r3 + 1)),
+										alSym("r8ncro"),
+										cs2,
+									)
+								} else {
+									return nil
+								}
+							}()
+							if (alTruthy(t5) && alTruthy(nth(2, t5))) {
+								res5 := xaBeLeafUbR8ncStepRo(t5, alWrap((r3 + 1)), cap_2, fuel)
+								if alTruthy(res5) {
+									return res5
+								} else {
+									return []any{s3, r3, usedP}
+								}
+							} else {
+								return []any{
+									func() any { if alTruthy(t5) { return t5 }; return []any{rref2, nth(1, s3), nil, nth(3, s3)} }(),
+									func() any { if alTruthy(t5) { return alWrap((r3 + 1)) }; return r3 }(),
+									usedP,
+								}
 							}
 						}
 					}

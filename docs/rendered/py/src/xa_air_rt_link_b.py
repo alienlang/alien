@@ -248,50 +248,20 @@ def xa_air_rt_refs_use_sym_p(refs):
     elif al_truthy((
         lambda nm:
             (
-                stringp(nm) and
                 (
-                    al_equal(nm, "rt_intern_buf") or
                     (
-                        al_equal(nm, "rt_intern_buf_ptr") or
-                        (
-                            al_equal(nm, "rt_b_string_to_symbol") or
-                            (
-                                al_equal(nm, "rt_clo_string_to_symbol") or
-                                (
-                                    al_equal(nm, "rt_b_sym") or
-                                    (
-                                        al_equal(nm, "rt_clo_sym") or
-                                        (
-                                            al_equal(nm, "rt_b_slice_to_symbol") or
-                                            (
-                                                al_equal(nm, "rt_clo_slice_to_symbol") or
-                                                (
-                                                    al_equal(nm, "rt_str_range_to_sym") or
-                                                    (
-                                                        al_equal(nm, "rt_b_parse_lisp") or
-                                                        (
-                                                            al_equal(nm, "rt_clo_parse_lisp") or
-                                                            (
-                                                                al_equal(nm, "rt_parse_lisp") or
-                                                                (
-                                                                    al_equal(nm, "rt_b_format_program") or
-                                                                    (
-                                                                        al_equal(nm, "rt_clo_format_program") or
-                                                                        (al_equal(nm, "rt_cli_aln_file_arg") or al_equal(nm, "rt_cli_aln_manifest"))
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
+                        xa_set_has(
+                            nm,
+                            " rt_intern_buf rt_intern_buf_ptr rt_b_string_to_symbol rt_clo_string_to_symbol rt_b_sym rt_clo_sym rt_b_slice_to_symbol rt_clo_slice_to_symbol rt_str_range_to_sym rt_b_parse_lisp rt_clo_parse_lisp rt_parse_lisp rt_b_format_program rt_clo_format_program rt_cli_aln_file_arg rt_cli_aln_manifest "
                         )
+                        if al_truthy(string_eq_at(nm, 0, "rt_"))
+                        else None
                     )
+                    if (al_len(nm) >= 8)
+                    else None
                 )
+                if stringp(nm)
+                else None
             )
     )(head(refs))):
         return True
@@ -306,44 +276,20 @@ def xa_air_rt_refs_use_hot_sym_p(refs):
     elif al_truthy((
         lambda nm:
             (
-                stringp(nm) and
                 (
-                    al_equal(nm, "rt_b_string_to_symbol") or
                     (
-                        al_equal(nm, "rt_clo_string_to_symbol") or
-                        (
-                            al_equal(nm, "rt_b_sym") or
-                            (
-                                al_equal(nm, "rt_clo_sym") or
-                                (
-                                    al_equal(nm, "rt_b_slice_to_symbol") or
-                                    (
-                                        al_equal(nm, "rt_clo_slice_to_symbol") or
-                                        (
-                                            al_equal(nm, "rt_str_range_to_sym") or
-                                            (
-                                                al_equal(nm, "rt_b_parse_lisp") or
-                                                (
-                                                    al_equal(nm, "rt_clo_parse_lisp") or
-                                                    (
-                                                        al_equal(nm, "rt_parse_lisp") or
-                                                        (
-                                                            al_equal(nm, "rt_b_format_program") or
-                                                            (
-                                                                al_equal(nm, "rt_clo_format_program") or
-                                                                (al_equal(nm, "rt_cli_aln_file_arg") or al_equal(nm, "rt_cli_aln_manifest"))
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
+                        xa_set_has(
+                            nm,
+                            " rt_b_string_to_symbol rt_clo_string_to_symbol rt_b_sym rt_clo_sym rt_b_slice_to_symbol rt_clo_slice_to_symbol rt_str_range_to_sym rt_b_parse_lisp rt_clo_parse_lisp rt_parse_lisp rt_b_format_program rt_clo_format_program rt_cli_aln_file_arg rt_cli_aln_manifest "
                         )
+                        if al_truthy(string_eq_at(nm, 0, "rt_"))
+                        else None
                     )
+                    if (al_len(nm) >= 8)
+                    else None
                 )
+                if stringp(nm)
+                else None
             )
     )(head(refs))):
         return True

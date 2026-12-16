@@ -269,23 +269,25 @@ func xaAirRtRefsUseSymP(refs any) any {
 		return nil
 	} else if alTruthy(func() any {
 		nm := alHead(refs)
-		return (stringp(nm) &&
-			(alEqual(nm, "rt_intern_buf") ||
-				alEqual(nm, "rt_intern_buf_ptr") ||
-				alEqual(nm, "rt_b_string_to_symbol") ||
-				alEqual(nm, "rt_clo_string_to_symbol") ||
-				alEqual(nm, "rt_b_sym") ||
-				alEqual(nm, "rt_clo_sym") ||
-				alEqual(nm, "rt_b_slice_to_symbol") ||
-				alEqual(nm, "rt_clo_slice_to_symbol") ||
-				alEqual(nm, "rt_str_range_to_sym") ||
-				alEqual(nm, "rt_b_parse_lisp") ||
-				alEqual(nm, "rt_clo_parse_lisp") ||
-				alEqual(nm, "rt_parse_lisp") ||
-				alEqual(nm, "rt_b_format_program") ||
-				alEqual(nm, "rt_clo_format_program") ||
-				alEqual(nm, "rt_cli_aln_file_arg") ||
-				alEqual(nm, "rt_cli_aln_manifest")))
+		return alAnd(
+			stringp(nm),
+			func() any {
+				return alAnd(
+					(alLen(nm) >= 8),
+					func() any {
+						return alAnd(
+							stringEqAt(nm, 0, "rt_"),
+							func() any {
+								return xaSetHas(
+									nm,
+									" rt_intern_buf rt_intern_buf_ptr rt_b_string_to_symbol rt_clo_string_to_symbol rt_b_sym rt_clo_sym rt_b_slice_to_symbol rt_clo_slice_to_symbol rt_str_range_to_sym rt_b_parse_lisp rt_clo_parse_lisp rt_parse_lisp rt_b_format_program rt_clo_format_program rt_cli_aln_file_arg rt_cli_aln_manifest ",
+								)
+							},
+						)
+					},
+				)
+			},
+		)
 	}()) {
 		return true
 	} else {
@@ -300,21 +302,25 @@ func xaAirRtRefsUseHotSymP(refs any) any {
 		return nil
 	} else if alTruthy(func() any {
 		nm := alHead(refs)
-		return (stringp(nm) &&
-			(alEqual(nm, "rt_b_string_to_symbol") ||
-				alEqual(nm, "rt_clo_string_to_symbol") ||
-				alEqual(nm, "rt_b_sym") ||
-				alEqual(nm, "rt_clo_sym") ||
-				alEqual(nm, "rt_b_slice_to_symbol") ||
-				alEqual(nm, "rt_clo_slice_to_symbol") ||
-				alEqual(nm, "rt_str_range_to_sym") ||
-				alEqual(nm, "rt_b_parse_lisp") ||
-				alEqual(nm, "rt_clo_parse_lisp") ||
-				alEqual(nm, "rt_parse_lisp") ||
-				alEqual(nm, "rt_b_format_program") ||
-				alEqual(nm, "rt_clo_format_program") ||
-				alEqual(nm, "rt_cli_aln_file_arg") ||
-				alEqual(nm, "rt_cli_aln_manifest")))
+		return alAnd(
+			stringp(nm),
+			func() any {
+				return alAnd(
+					(alLen(nm) >= 8),
+					func() any {
+						return alAnd(
+							stringEqAt(nm, 0, "rt_"),
+							func() any {
+								return xaSetHas(
+									nm,
+									" rt_b_string_to_symbol rt_clo_string_to_symbol rt_b_sym rt_clo_sym rt_b_slice_to_symbol rt_clo_slice_to_symbol rt_str_range_to_sym rt_b_parse_lisp rt_clo_parse_lisp rt_parse_lisp rt_b_format_program rt_clo_format_program rt_cli_aln_file_arg rt_cli_aln_manifest ",
+								)
+							},
+						)
+					},
+				)
+			},
+		)
 	}()) {
 		return true
 	} else {

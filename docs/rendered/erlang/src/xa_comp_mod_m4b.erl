@@ -3737,20 +3737,18 @@ xa_air_m4b_f64_rt_safe_use_p(Op, Args, AllowUnboxP) ->
                                 true ->
                                     begin
                                         Rtn = al_str(xa_air_v_op_arg1(al_car(Args))),
-                                        ((Rtn =:= "rt_b_f64_add") orelse
-                                            (Rtn =:= "rt_b_f64_sub") orelse
-                                            (Rtn =:= "rt_b_f64_mul") orelse
-                                            (Rtn =:= "rt_b_f64_div") orelse
-                                            (Rtn =:= "rt_b_f64_sqrt") orelse
-                                            (Rtn =:= "rt_b_f64_floor") orelse
-                                            (Rtn =:= "rt_b_f64_ceil") orelse
-                                            (Rtn =:= "rt_b_f64_trunc") orelse
-                                            (Rtn =:= "rt_b_f64_lt") orelse
-                                            (Rtn =:= "rt_b_f64_gt") orelse
-                                            (Rtn =:= "rt_b_f64_eq") orelse
-                                            (Rtn =:= "rt_b_f64_to_int") orelse
-                                            (Rtn =:= "rt_b_f64_vec_set") orelse
-                                            (Rtn =:= "rt_b_f32_vec_set"))
+                                        case (al_len(Rtn) >= 11) of
+                                            true ->
+                                                case al_truthy(string_eq_at(Rtn, 0, "rt_b_f")) of
+                                                    true ->
+                                                        xa_set_has(
+                                                            Rtn,
+                                                            " rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq rt_b_f64_to_int rt_b_f64_vec_set rt_b_f32_vec_set "
+                                                        );
+                                                    false -> nil
+                                                end;
+                                            false -> nil
+                                        end
                                     end;
                                 false -> nil
                             end;

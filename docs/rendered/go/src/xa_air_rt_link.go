@@ -192,23 +192,25 @@ func alPut(m any, k, v any) any {
 
 // Identifies runtime builtins using the variadic ABI (arity = -1) in the function-label table.
 func xaAirRtVariadicRtP(nm any) any {
-	return (alEqual(nm, "rt_b_vec") ||
-		alEqual(nm, "rt_b_list") ||
-		alEqual(nm, "rt_b_append") ||
-		alEqual(nm, "rt_b_string_append") ||
-		alEqual(nm, "rt_b_print") ||
-		alEqual(nm, "rt_b_print_err") ||
-		alEqual(nm, "rt_b_error") ||
-		alEqual(nm, "rt_b_add") ||
-		alEqual(nm, "rt_b_sub") ||
-		alEqual(nm, "rt_b_mul") ||
-		alEqual(nm, "rt_b_funcall") ||
-		alEqual(nm, "rt_b_apply") ||
-		alEqual(nm, "rt_b_fx_sub_v") ||
-		alEqual(nm, "rt_b_map_new") ||
-		alEqual(nm, "rt_b_xa_jit_sandbox") ||
-		alEqual(nm, "rt_b_xa_jit_sandbox_stats") ||
-		alEqual(nm, "rt_b_xa_jit_sandbox_isolated"))
+	return alAnd(
+		stringp(nm),
+		func() any {
+			return alAnd(
+				(alLen(nm) >= 8),
+				func() any {
+					return alAnd(
+						stringEqAt(nm, 0, "rt_b_"),
+						func() any {
+							return xaSetHas(
+								nm,
+								" rt_b_vec rt_b_list rt_b_append rt_b_string_append rt_b_print rt_b_print_err rt_b_error rt_b_add rt_b_sub rt_b_mul rt_b_funcall rt_b_apply rt_b_fx_sub_v rt_b_map_new rt_b_xa_jit_sandbox rt_b_xa_jit_sandbox_stats rt_b_xa_jit_sandbox_isolated ",
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // Registers any extra (entry alias ...) labels from a routine's attributes into the label map.

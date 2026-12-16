@@ -892,9 +892,7 @@
 ;; True for the head of a Wave-T9B/T21 length-indexed packed vector type (`(f64-vec N)` .. `(u8-vec N)`), including
 ;; its `!`-unique and `&`-borrowed spellings. The plain `(vec T N)` form is headed by `vec`.
 (def xa-xif-lenvec-head-p (hs)
-  (or (equal hs "f64-vec") (equal hs "i64-vec") (equal hs "f32-vec") (equal hs "i32-vec") (equal hs "u8-vec")
-      (equal hs "!f64-vec") (equal hs "!i64-vec") (equal hs "!f32-vec") (equal hs "!i32-vec") (equal hs "!u8-vec")
-      (equal hs "&f64-vec") (equal hs "&i64-vec") (equal hs "&f32-vec") (equal hs "&i32-vec") (equal hs "&u8-vec")))
+  (xa-set-has hs " f64-vec i64-vec f32-vec i32-vec u8-vec !f64-vec !i64-vec !f32-vec !i32-vec !u8-vec &f64-vec &i64-vec &f32-vec &i32-vec &u8-vec "))
 
 ;; True for a fixed literal or compound linear length index inside a type application, never a refinement predicate,
 ;; so `-> (f64-vec 16)` and `-> (f64-vec (+ N 1))` survive an XIF1 round trip with their length intact.
@@ -1591,17 +1589,7 @@
         ((and (pairp x) (symbolp (car x)) (pairp (cdr x)))
          (let ((hs (string-downcase (str (car x)))))
            (cond
-             ((or (equal hs "vec") (equal hs "!vec")
-                  (equal hs "list")
-                  (equal hs "pvec")
-                  (equal hs "map") (equal hs "!map")
-                  (equal hs "pair")
-                  (equal hs "slice")
-                  (equal hs "fn")
-                  (equal hs "?")
-                  (equal hs "tuple")
-                  (equal hs "future")
-                  (equal hs "values"))
+             ((xa-set-has hs " vec !vec list pvec map !map pair slice fn ? tuple future values ")
               t)
              ((xa-xif-lenvec-head-p hs) t)
              ((equal hs "struct")

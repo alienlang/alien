@@ -1207,41 +1207,20 @@ def xa_air_opt_h_inline_insts_site_p(insts, i: int, n: int, cand_map, self):
 # Runtime routines that read only the `f64` payload of their `val` arguments, never their identity.
 def xa_air_sroa_bx_rt_p(rtn):
     return (
-        al_equal(rtn, "rt_b_f64_add") or
         (
-            al_equal(rtn, "rt_b_f64_sub") or
             (
-                al_equal(rtn, "rt_b_f64_mul") or
-                (
-                    al_equal(rtn, "rt_b_f64_div") or
-                    (
-                        al_equal(rtn, "rt_b_f64_lt") or
-                        (
-                            al_equal(rtn, "rt_b_f64_gt") or
-                            (
-                                al_equal(rtn, "rt_b_f64_eq") or
-                                (
-                                    al_equal(rtn, "rt_b_f64_sqrt") or
-                                    (
-                                        al_equal(rtn, "rt_b_f64_floor") or
-                                        (
-                                            al_equal(rtn, "rt_b_f64_ceil") or
-                                            (
-                                                al_equal(rtn, "rt_b_f64_trunc") or
-                                                (
-                                                    al_equal(rtn, "rt_b_f64_to_bits") or
-                                                    (al_equal(rtn, "rt_b_f64_to_int") or al_equal(rtn, "rt_b_f64_to_str"))
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
+                xa_set_has(
+                    rtn,
+                    " rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f64_to_bits rt_b_f64_to_int rt_b_f64_to_str "
                 )
+                if al_truthy(string_eq_at(rtn, 0, "rt_b_f64_"))
+                else None
             )
+            if (al_len(rtn) >= 11)
+            else None
         )
+        if stringp(rtn)
+        else None
     )
 
 # Identity class of an instruction's variable operands: 'value when each is read only for its numeric value or kind,

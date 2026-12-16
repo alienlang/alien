@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 201 fns, 0 structs | 27 effectful]
+// [Alien pure view (cpp) | 202 fns, 0 structs | 27 effectful]
 
 #include <any>
 #include <cstddef>
@@ -4558,6 +4558,19 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         );
       }
     );
+  } else {
+    return nullptr;
+  }
+}
+
+/// True when `l.shr` distributing into `opnd` simplifies directly (imm-i, `l.shl`, or nested `l.select`).
+[[nodiscard]] AlVal xa_air_opt_l_shr_sel_arm_p(auto opnd, auto def_m) {
+  if (al_eq(xa_air_v_op_tag(opnd), al_sym("imm-i"))) {
+    return true;
+  } else if (al_eq(xa_air_v_op_tag(opnd), al_sym("var"))) {
+    const auto d = al_get(def_m, xa_air_v_op_arg1(opnd));
+    return (al_is_pair(d) &&
+      (al_eq(al_head(d), al_sym("shl")) || al_eq(al_head(d), al_sym("select-i64"))));
   } else {
     return nullptr;
   }

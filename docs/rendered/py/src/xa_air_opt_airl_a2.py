@@ -1376,12 +1376,22 @@ def xa_air_opt_l_sbpos_xfer_insts(insts, i, n, sb, pos_m, pos_v, nz_v, fix_v, in
             al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))):
             rtn = str(xa_air_v_op_arg1(head(args)))
             nz1 = xa_air_opt_l_sbpos_rt_nz_args(rtn, args, zero_m, nz_v)
+            int_v1 = (
+                xa_air_opt_l_sbpos_set_put(int_v_2, d0)
+                if ((al_equal(rtn, "rt_add2") or al_equal(rtn, "rt_sub2") or al_equal(rtn, "rt_mul2")) and
+                    al_num_eq(xa_list_len(args), 3) and
+                    al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) and
+                    al_eq(xa_air_v_op_tag(nth(2, args)), sym("var")) and
+                    al_truthy(xa_air_opt_l_sbpos_set_has_p(int_v_2, xa_air_v_op_arg1(nth(1, args)))) and
+                    al_truthy(xa_air_opt_l_sbpos_set_has_p(int_v_2, xa_air_v_op_arg1(nth(2, args)))))
+                else int_v_2
+            )
             if al_truthy(xa_air_opt_l_sbpos_rt_gated_p(rtn)):
-                return xa_air_opt_l_sbpos_xfer_insts(insts, al_wrap((i + 1)), n, True, pos_m, pos_v, nz1, fix_v_2, int_v_2, bg_v, sb_loads, sb_eq2s, zero_m)
+                return xa_air_opt_l_sbpos_xfer_insts(insts, al_wrap((i + 1)), n, True, pos_m, pos_v, nz1, fix_v_2, int_v1, bg_v, sb_loads, sb_eq2s, zero_m)
             elif al_truthy(xa_air_opt_l_sbpos_rt_pure_p(rtn)):
-                return xa_air_opt_l_sbpos_xfer_insts(insts, al_wrap((i + 1)), n, sb, pos_m, pos_v, nz1, fix_v_2, int_v_2, bg_v, sb_loads, sb_eq2s, zero_m)
+                return xa_air_opt_l_sbpos_xfer_insts(insts, al_wrap((i + 1)), n, sb, pos_m, pos_v, nz1, fix_v_2, int_v1, bg_v, sb_loads, sb_eq2s, zero_m)
             else:
-                return xa_air_opt_l_sbpos_xfer_insts(insts, al_wrap((i + 1)), n, None, pos_m, pos_v, nz1, fix_v_2, int_v_2, bg_v, {}, {}, zero_m)
+                return xa_air_opt_l_sbpos_xfer_insts(insts, al_wrap((i + 1)), n, None, pos_m, pos_v, nz1, fix_v_2, int_v1, bg_v, {}, {}, zero_m)
         elif ((not (d0 is None)) and al_truthy(xa_air_opt_l_sbpos_tc_sb_p(op, args, attrs))):
             return xa_air_opt_l_sbpos_xfer_insts(insts, al_wrap((i + 1)), n, sb, pos_m, pos_v, nz_v, fix_v_2, int_v_2, bg_v, map_put(sb_loads, d0, True), sb_eq2s, zero_m)
         elif ((not (d0 is None)) and al_equal(op, "l.eq")):

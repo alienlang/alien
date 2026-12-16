@@ -1363,21 +1363,10 @@ private func xaXifParamsTypedP(_ ps: Any?) -> Any? {
 /// True for the head of a Wave-T9B/T21 length-indexed packed vector type (`(f64-vec N)` .. `(u8-vec N)`), including
 /// its `!`-unique and `&`-borrowed spellings. The plain `(vec T N)` form is headed by `vec`.
 func xaXifLenvecHeadP(_ hs: Any?) -> Any? {
-    return (hs == "f64-vec" ||
-        hs == "i64-vec" ||
-        hs == "f32-vec" ||
-        hs == "i32-vec" ||
-        hs == "u8-vec" ||
-        hs == "!f64-vec" ||
-        hs == "!i64-vec" ||
-        hs == "!f32-vec" ||
-        hs == "!i32-vec" ||
-        hs == "!u8-vec" ||
-        hs == "&f64-vec" ||
-        hs == "&i64-vec" ||
-        hs == "&f32-vec" ||
-        hs == "&i32-vec" ||
-        hs == "&u8-vec")
+    return xaSetHas(
+        hs,
+        " f64-vec i64-vec f32-vec i32-vec u8-vec !f64-vec !i64-vec !f32-vec !i32-vec !u8-vec &f64-vec &i64-vec &f32-vec &i32-vec &u8-vec "
+    )
 }
 
 /// True for a fixed literal or compound linear length index inside a type application, never a refinement predicate,
@@ -2347,19 +2336,7 @@ func xaXifRawHasParamP(_ stk: Any?, _ stypes: Any?) -> Any? {
             return true
         } else if (pairp(x) && symbolp(x.0) && pairp(x.1)) {
             let hs = stringDowncase(String(x.0))
-            if (hs == "vec" ||
-                hs == "!vec" ||
-                hs == "list" ||
-                hs == "pvec" ||
-                hs == "map" ||
-                hs == "!map" ||
-                hs == "pair" ||
-                hs == "slice" ||
-                hs == "fn" ||
-                hs == "?" ||
-                hs == "tuple" ||
-                hs == "future" ||
-                hs == "values") {
+            if (xaSetHas(hs, " vec !vec list pvec map !map pair slice fn ? tuple future values ")) != nil {
                 return true
             } else if xaXifLenvecHeadP(hs) != nil {
                 return true

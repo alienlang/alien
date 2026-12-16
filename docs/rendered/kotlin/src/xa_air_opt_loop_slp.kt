@@ -5120,14 +5120,14 @@ private fun xaAirOptLoopFfiSbOpP(a: Any?, fx: Any?): Any? {
 }
 
 // Match `(l.add a0 a1)` as `(wp-spec . wo-spec)` with one invariant base and one linear offset (`sar = nil`, <= 1 term).
-private fun xaAirOptLoopFfiSumParts(a0: Any?, a1: Any?, lp: Any?, iv: Any?, fx: Any?): Any? {
+private fun xaAirOptLoopFfiSumParts(a0: Any?, a1: Any?, lp: Any?, iv: Any?, sivs: Any?, fx: Any?): Any? {
     val w0 = xaAirOptLoopFfiInvWp(a0, lp, fx)
-    val s1 = if (w0 == null) null else xaAirOptLoopIdx(a1, lp, iv, fx)
+    val s1 = if (w0 == null) null else xaAirOptLoopIdx(a1, lp, iv, sivs, fx)
     if (s1 != null && !((nth(2L, s1)) != null) && xaListLen(nth(2L, nth(0L, s1))) <= 1L) {
         return Pair(w0, s1)
     } else {
         val w1 = xaAirOptLoopFfiInvWp(a1, lp, fx)
-        val s0 = if (w1 == null) null else xaAirOptLoopIdx(a0, lp, iv, fx)
+        val s0 = if (w1 == null) null else xaAirOptLoopIdx(a0, lp, iv, sivs, fx)
         if (s0 != null && !((nth(2L, s0)) != null) && xaListLen(nth(2L, nth(0L, s0))) <= 1L) {
             return Pair(w1, s0)
         } else {
@@ -5138,7 +5138,7 @@ private fun xaAirOptLoopFfiSumParts(a0: Any?, a1: Any?, lp: Any?, iv: Any?, fx: 
 
 // Inspect non-cold body block `b` for an FFI guard branching to a cold `rt_ffi_*` block: returns `(kind bid pass-arm
 // wp-spec extra)` or nil.
-private fun xaAirOptLoopFfiCheck(b: Any?, lp: Any?, iv: Any?, fx: Any?): Any? {
+private fun xaAirOptLoopFfiCheck(b: Any?, lp: Any?, iv: Any?, sivs: Any?, fx: Any?): Any? {
     val blocks = fx[0]
     val blkidx = fx[1]
     val term = xaAirBlkTerm(blocks[b.toInt()])
@@ -5200,7 +5200,7 @@ private fun xaAirOptLoopFfiCheck(b: Any?, lp: Any?, iv: Any?, fx: Any?): Any? {
                 }
                 (xaAirOptLoopDefOp(lhs, fx) == "l.add" && xaListLen(xaAirOptLoopDefArgs(lhs, fx)) == 2L) -> {
                     val la = xaAirOptLoopDefArgs(lhs, fx)
-                    val sp = xaAirOptLoopFfiSumParts(nth(0L, la), nth(1L, la), lp, iv, fx)
+                    val sp = xaAirOptLoopFfiSumParts(nth(0L, la), nth(1L, la), lp, iv, sivs, fx)
                     if (sp == null) {
                         return null
                     } else {
@@ -5219,7 +5219,7 @@ private fun xaAirOptLoopFfiCheck(b: Any?, lp: Any?, iv: Any?, fx: Any?): Any? {
 }
 
 // Collect FFI guards across non-cold body blocks dominated by the loop guard's continuing arm (up to 64).
-fun xaAirOptLoopFfiChecks(bids: Any?, lp: Any?, iv: Any?, fx: Any?, acc: Any?): Any? {
+fun xaAirOptLoopFfiChecks(bids: Any?, lp: Any?, iv: Any?, sivs: Any?, fx: Any?, acc: Any?): Any? {
     when {
         (bids == null || xaListLen(acc) >= 64L) -> {
             return reverse(acc)
@@ -5227,11 +5227,11 @@ fun xaAirOptLoopFfiChecks(bids: Any?, lp: Any?, iv: Any?, fx: Any?, acc: Any?): 
         (bids.first == lp[0] ||
             (xaAirOptLicmTagP(xaAirBlkAttrs(fx[0][bids.first.toInt()]), "cold")) != null ||
             !((xaAirVDomP(fx[1][nth(1L, iv[6])], bids.first, fx[5])) != null)) -> {
-            return xaAirOptLoopFfiChecks(bids.second, lp, iv, fx, acc)
+            return xaAirOptLoopFfiChecks(bids.second, lp, iv, sivs, fx, acc)
         }
         else -> {
-            val ck = xaAirOptLoopFfiCheck(bids.first, lp, iv, fx)
-            return xaAirOptLoopFfiChecks(bids.second, lp, iv, fx, if (ck == null) acc else Pair(ck, acc))
+            val ck = xaAirOptLoopFfiCheck(bids.first, lp, iv, sivs, fx)
+            return xaAirOptLoopFfiChecks(bids.second, lp, iv, sivs, fx, if (ck == null) acc else Pair(ck, acc))
         }
     }
 }
@@ -5340,10 +5340,11 @@ private fun xaAirOptLoopFfiCond1(fc: Any?, lp: Any?, iv: Any?, fx: Any?, am: Any
                 val st0 = listOf(mw.second[0], mw.second[1], rt.second)
                 val sv = rs.first
                 val s = nth(0L, l)
-                val bx = nth(1L, sp) == "x"
+                val elo = xaAirOptLoopEpLo(nth(1L, sp), ep)
+                val ehi = xaAirOptLoopEpHi(nth(1L, sp), ep)
                 val st1 = if (sv == null) st0 else xaAirOptLoopGood("l.ge", sv, listOf("imm-i", 0L), st0, fx)
-                val w0 = if (sv == null) Pair(ep[(if (bx != null) 0L else 2L).toInt()], st1) else xaAirOptLoopOvf("l.mul.ovf", ep[(if (bx != null) 0L else 2L).toInt()], sv, st1, fx)
-                val w1 = if (sv == null) Pair(ep[(if (bx != null) 1L else 3L).toInt()], w0.second) else xaAirOptLoopOvf("l.mul.ovf", ep[(if (bx != null) 1L else 3L).toInt()], sv, w0.second, fx)
+                val w0 = if (sv == null) Pair(elo, st1) else xaAirOptLoopOvf("l.mul.ovf", elo, sv, st1, fx)
+                val w1 = if (sv == null) Pair(ehi, w0.second) else xaAirOptLoopOvf("l.mul.ovf", ehi, sv, w0.second, fx)
                 val tt = xaAirOptLoopTsum(rt.first, null, w1.second, fx)
                 val lo = xaAirOptLoopGend((if (s < 0L) w1 else w0).first, s, tt.first, nth(3L, l), null, tt.second, fx)
                 val hi = xaAirOptLoopGend((if (s < 0L) w0 else w1).first, s, tt.first, nth(3L, l), null, lo.second, fx)

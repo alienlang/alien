@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 240 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 245 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -6804,6 +6804,142 @@ pub fn xa_air_opt_r17_ret_param_fns(fns: Val) -> Val {
         fns
     } else {
         xa_air_r17rp_apply_fns(fns, rp_m, None)
+    }
+}
+
+/// Negative step `-c` (`-2^20 < -c < 0`, multiple of 8 when `pval`) of `(l.sub[.ovf] X c)` or `(l.add[.ovf] X -c)`, else nil.
+pub fn xa_air_opt_loop_sub_step(op: Val, args: Val, p: Val, pval: Val, fx: Val) -> Val {
+    if (!(xa_list_len(args) == 2)) {
+        None
+    } else {
+        let a0 = nth(0, args);
+        let a1 = nth(1, args);
+        let c0 = xa_air_opt_loop_imm(a1);
+        let c1 = xa_air_opt_loop_imm(a0);
+        let d = (if (((op == "l.sub") || (op == "l.sub.ovf")) &&
+            numberp(c0) &&
+            (c0 > 0) &&
+            al_truthy(&(xa_air_opt_loop_x_p(a0, p, pval, fx)))) { al_wrap((0 - c0)) } else { (if (((op == "l.add") || (op == "l.add.ovf")) &&
+            numberp(c0) &&
+            (c0 < 0) &&
+            al_truthy(&(xa_air_opt_loop_x_p(a0, p, pval, fx)))) { c0 } else { (if (((op == "l.add") || (op == "l.add.ovf")) &&
+            numberp(c1) &&
+            (c1 < 0) &&
+            al_truthy(&(xa_air_opt_loop_x_p(a1, p, pval, fx)))) { c1 } else { None }) }) });
+        if (numberp(d) && (d < 0) && (d > -1048576) && ((!al_truthy(&(pval))) || ((d & 7) == 0))) {
+            d
+        } else {
+            None
+        }
+    }
+}
+
+/// Negative plain-latch step of downward IV `p` (raw `i64` or tagged `l.fix.word`), else nil.
+pub fn xa_air_opt_loop_down_plain_step(u: Val, p: Val, pval: Val, fx: Val) -> Val {
+    if (!al_truthy(&(xa_air_opt_licm_var_p(u)))) {
+        None
+    } else if (!al_truthy(&(pval))) {
+        let op = xa_air_opt_loop_def_op(u, fx);
+        if ((op == "l.sub") || (op == "l.add")) {
+            xa_air_opt_loop_sub_step(op, xa_air_opt_loop_def_args(u, fx), p, None, fx)
+        } else {
+            None
+        }
+    } else if (xa_air_opt_loop_def_op(u, fx) == "l.fix.word") {
+        let w = head(xa_air_opt_loop_def_args(u, fx));
+        let op = xa_air_opt_loop_def_op(w, fx);
+        if ((op == "l.sub") || (op == "l.add")) {
+            xa_air_opt_loop_sub_step(op, xa_air_opt_loop_def_args(w, fx), p, true, fx)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Classify one incoming edge `q -> M` of a downward overflow-merge latch value (`l.sub.ovf` or `l.add.ovf`).
+// local
+fn xa_air_opt_loop_dovf_edge(q: Val, mname: Val, j: Val, lp: Val, p: Val, fx: Val) -> Val {
+    let blocks = fx[0];
+    let al = xa_air_opt_loop_edge_args(al_vec_ref(blocks, q), mname);
+    let a = (if (al_eq(al, sym("no")) || (j >= xa_list_len(al))) { None } else { nth(j, al) });
+    let w = if (xa_air_opt_loop_def_op(a, fx) == "l.fix.word") {
+        head(xa_air_opt_loop_def_args(a, fx))
+    } else {
+        None
+    };
+    let wi = (if al_truthy(&(xa_air_opt_licm_var_p(w))) { xa_air_opt_loop_def(nth(1, w), fx) } else { None });
+    let wds = (if wi.is_none() { None } else { xa_air_inst_dsts(wi) });
+    let wop = (if wi.is_none() { "" } else { xa_air_opt_licm_opstr(xa_air_inst_op(wi)) });
+    let qps = fx[3].get(q);
+    if ((!wi.is_none()) &&
+        (xa_list_len(wds) == 2) &&
+        (nth(0, head(wds)) == nth(1, w)) &&
+        ((wop == "l.sub.ovf") || (wop == "l.add.ovf")) &&
+        numberp(xa_air_opt_loop_sub_step(wop, xa_air_inst_args(wi), p, true, fx))) {
+        vec![
+            sym("fast"),
+            xa_air_opt_loop_sub_step(wop, xa_air_inst_args(wi), p, true, fx),
+            nth(0, nth(1, wds))
+        ]
+    } else if (pairp(qps) && tail(qps).is_none() && lp[1].contains_key(head(qps)) && (!(head(qps) == lp[0]))) {
+        xa_air_opt_loop_slow_edge(q, head(qps), blocks)
+    } else {
+        None
+    }
+}
+
+/// Fold incoming edges of a downward overflow-merge latch value into `(c flag slow-rs)`, else nil.
+// local
+fn xa_air_opt_loop_dovf_fold(qs: Val, mname: Val, j: Val, lp: Val, p: Val, fx: Val, c: Val, flag: Val, rs: Val) -> Val {
+    if qs.is_none() {
+        if (numberp(c) && (!flag.is_none())) {
+            vec![c, flag, rs]
+        } else {
+            None
+        }
+    } else {
+        let e = if lp[1].contains_key(head(qs)) {
+            xa_air_opt_loop_dovf_edge(head(qs), mname, j, lp, p, fx)
+        } else {
+            None
+        };
+        if e.is_none() {
+            None
+        } else if al_eq(nth(0, e), sym("fast")) {
+            if ((c.is_none() || (c == nth(1, e))) && (flag.is_none() || (flag == nth(2, e)))) {
+                xa_air_opt_loop_dovf_fold(tail(qs), mname, j, lp, p, fx, nth(1, e), nth(2, e), rs)
+            } else {
+                None
+            }
+        } else if (flag.is_none() || (flag == nth(2, e))) {
+            xa_air_opt_loop_dovf_fold(tail(qs), mname, j, lp, p, fx, c, nth(2, e), cons(nth(1, e), rs))
+        } else {
+            None
+        }
+    }
+}
+
+/// Downward overflow-merge step `(c slow-rs)` (`c < 0`) of a tagged latch value `u`, else nil.
+pub fn xa_air_opt_loop_down_ovf_step(u: Val, lp: Val, p: Val, fx: Val) -> Val {
+    let site = if al_truthy(&(xa_air_opt_licm_var_p(u))) {
+        xa_air_opt_licm_site(nth(1, u), fx[2], fx[0])
+    } else {
+        None
+    };
+    let m = (if (pairp(site) && (nth(1, site)).is_none()) { nth(0, site) } else { None });
+    if (m.is_none() || (m == lp[0]) || (!lp[1].contains_key(m))) {
+        None
+    } else {
+        let mblk = al_vec_ref(fx[0], m);
+        let j = xa_air_opt_loop_param_idx(xa_air_blk_params(mblk), nth(1, u), 0);
+        let r = xa_air_opt_loop_dovf_fold(fx[3].get(m), xa_air_blk_name(mblk), j, lp, p, fx, None, None, None);
+        if r.is_none() {
+            None
+        } else {
+            vec![nth(0, r), nth(2, r)]
+        }
     }
 }
 

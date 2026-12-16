@@ -3844,18 +3844,10 @@ func xaNormVecLits(forms any) any {
 // xa-std-* internals). --jit-aln / xa-jit-call compile only embeds the stdlib when the program mentions one of them,
 // so an in-process JIT call stays a sub-millisecond operation.
 func xaPubStdNameP(nm any) any {
-	return (alEqual(nm, "pvec-empty") ||
-		alEqual(nm, "pvecp") ||
-		alEqual(nm, "pvec-len") ||
-		alEqual(nm, "pvec-ref") ||
-		alEqual(nm, "pvec-set") ||
-		alEqual(nm, "pvec-push") ||
-		alEqual(nm, "map-get-or") ||
-		alEqual(nm, "get-or") ||
-		alEqual(nm, "vec-get-or") ||
-		alEqual(nm, "pvec-get-or") ||
-		alEqual(nm, "list-head-or") ||
-		alEqual(nm, "try-parse-lisp"))
+	return xaSetHas(
+		nm,
+		" pvec-empty pvecp pvec-len pvec-ref pvec-set pvec-push map-get-or get-or vec-get-or pvec-get-or list-head-or try-parse-lisp ",
+	)
 }
 
 // Fast scan testing whether JIT user forms reference public stdlib (`pvec-*`), its private library entry points

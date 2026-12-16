@@ -470,10 +470,7 @@
          (o (if f32p -6 0))
          (dn (xa-air-v-dst-name (car (xa-air-inst-dsts ins)))))
     (cond
-      ((or (equal pred "eq") (equal pred "oeq") (equal pred "ne") (equal pred "une")
-           (equal pred "lt") (equal pred "olt") (equal pred "gt") (equal pred "ogt")
-           (equal pred "le") (equal pred "ole") (equal pred "ge") (equal pred "oge")
-           (equal pred "ult") (equal pred "ule") (equal pred "ugt") (equal pred "uge"))
+      ((xa-set-has pred " eq oeq ne une lt olt gt ogt le ole ge oge ult ule ugt uge ")
        (let* ((r (xa-be-wasm-op2 rem vt fx mc acc))
               (a2 (xa-be-wasm-str-case pred
                     (("eq" "oeq") (cons (+ 97 o) (car r)))

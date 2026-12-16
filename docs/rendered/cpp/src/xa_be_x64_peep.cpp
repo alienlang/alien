@@ -7321,32 +7321,25 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// `rt_err_vsz`, `rt_err_i64_val`, `rt_b_error`, `rt_w1d_err_len_type_val`). Never read any SysV GPR arg!
 // local
 [[nodiscard]] AlVal xa_be_x64_noreturn_rt0_p(auto nm) {
-  return (al_is_str(nm) &&
-    (al_equal(nm, "rt_err_i32_rng") ||
-      al_equal(nm, "rt_err_u8_rng") ||
-      al_equal(nm, "rt_prim_oob") ||
-      al_equal(nm, "rt_prim_oob_val") ||
-      al_equal(nm, "rt_div_zero") ||
-      al_equal(nm, "rt_sb_stack_err") ||
-      al_equal(nm, "rt_gc_oom") ||
-      al_equal(nm, "rt_err_i64raw_ovf") ||
-      al_equal(nm, "rt_err_type") ||
-      al_equal(nm, "rt_err_type_val") ||
-      al_equal(nm, "rt_err_match_arity") ||
-      al_equal(nm, "rt_err_match_fail") ||
-      al_equal(nm, "rt_err_not_num") ||
-      al_equal(nm, "rt_err_not_num_val") ||
-      al_equal(nm, "rt_err_pair") ||
-      al_equal(nm, "rt_err_pair_val") ||
-      al_equal(nm, "rt_err_not_str") ||
-      al_equal(nm, "rt_err_not_str_val") ||
-      al_equal(nm, "rt_err_not_vec") ||
-      al_equal(nm, "rt_err_arity") ||
-      al_equal(nm, "rt_err_notfn") ||
-      al_equal(nm, "rt_err_str_big") ||
-      al_equal(nm, "rt_err_str_big_val") ||
-      al_equal(nm, "rt_sb_cap_err") ||
-      al_equal(nm, "rt_sandbox_fuel_err")));
+  return al_and(
+    al_is_str(nm),
+    [&]() -> AlVal {
+      return al_and(
+        (al_len(nm) >= int64_t{9}),
+        [&]() -> AlVal {
+          return al_and(
+            al_string_eq_at(nm, int64_t{0}, "rt_"),
+            [&]() -> AlVal {
+              return xa_set_has(
+                nm,
+                " rt_err_i32_rng rt_err_u8_rng rt_prim_oob rt_prim_oob_val rt_div_zero rt_sb_stack_err rt_gc_oom rt_err_i64raw_ovf rt_err_type rt_err_type_val rt_err_match_arity rt_err_match_fail rt_err_not_num rt_err_not_num_val rt_err_pair rt_err_pair_val rt_err_not_str rt_err_not_str_val rt_err_not_vec rt_err_arity rt_err_notfn rt_err_str_big rt_err_str_big_val rt_sb_cap_err rt_sandbox_fuel_err "
+              );
+            }
+          );
+        }
+      );
+    }
+  );
 }
 
 /// Strictly tail-recursive worklist dead-GPR check (handles callee-saved GPRs + CFG cycles via `seen` label map).

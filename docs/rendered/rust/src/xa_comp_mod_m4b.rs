@@ -3060,40 +3060,18 @@ fn xa_air_m4b_f64_rt_safe_use_p(op: Val, args: Val, allow_unbox_p: Val) -> Val {
                 if al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) {
                     {
                         let rtn = xa_air_v_op_arg1(head(args)).to_string();
-                        (
-                            (rtn == "rt_b_f64_add") ||
-                            (
-                                (rtn == "rt_b_f64_sub") ||
-                                (
-                                    (rtn == "rt_b_f64_mul") ||
-                                    (
-                                        (rtn == "rt_b_f64_div") ||
-                                        (
-                                            (rtn == "rt_b_f64_sqrt") ||
-                                            (
-                                                (rtn == "rt_b_f64_floor") ||
-                                                (
-                                                    (rtn == "rt_b_f64_ceil") ||
-                                                    (
-                                                        (rtn == "rt_b_f64_trunc") ||
-                                                        (
-                                                            (rtn == "rt_b_f64_lt") ||
-                                                            (
-                                                                (rtn == "rt_b_f64_gt") ||
-                                                                (
-                                                                    (rtn == "rt_b_f64_eq") ||
-                                                                    ((rtn == "rt_b_f64_to_int") || ((rtn == "rt_b_f64_vec_set") || (rtn == "rt_b_f32_vec_set")))
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
+                        if (rtn.len() >= 11) {
+                            if al_truthy(&(string_eq_at(rtn, 0, "rt_b_f"))) {
+                                xa_set_has(
+                                    rtn,
+                                    " rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq rt_b_f64_to_int rt_b_f64_vec_set rt_b_f32_vec_set "
                                 )
-                            )
-                        )
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
                     }
                 } else {
                     None

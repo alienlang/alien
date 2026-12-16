@@ -5076,27 +5076,10 @@ inline std::string al_string_downcase(std::string s) {
       const auto rg = al_nth(int64_t{3}, xa_sb_get_val(hn, fn_sigs));
       return (al_is_pair(rg) && al_is_null(al_tail(rg)) && al_equal(al_head(rg), "f64"));
     } else {
-      return (al_equal(hn, "f64-fma") ||
-        al_equal(hn, "f32-fma") ||
-        al_equal(hn, "f64+") ||
-        al_equal(hn, "f64-") ||
-        al_equal(hn, "f64*") ||
-        al_equal(hn, "f64/") ||
-        al_equal(hn, "f64sqrt") ||
-        al_equal(hn, "f64-floor") ||
-        al_equal(hn, "f64-ceil") ||
-        al_equal(hn, "f64-trunc") ||
-        al_equal(hn, "f64") ||
-        al_equal(hn, "f64-vec-ref") ||
-        al_equal(hn, "f32-vec-ref") ||
-        al_equal(hn, "f64-vec-dot") ||
-        al_equal(hn, "ffi-read-f64") ||
-        al_equal(hn, "ffi-read-f32") ||
-        al_equal(hn, "ffi-f64-dot-ptr") ||
-        al_equal(hn, "f32-vec-dot") ||
-        al_equal(hn, "f32-vec-dot-at") ||
-        al_equal(hn, "ext-bytes-f32-dot-at") ||
-        al_equal(hn, "ext-bytes-f32-l2-at"));
+      return xa_set_has(
+        hn,
+        " f64-fma f32-fma f64+ f64- f64* f64/ f64sqrt f64-floor f64-ceil f64-trunc f64 f64-vec-ref f32-vec-ref f64-vec-dot ffi-read-f64 ffi-read-f32 ffi-f64-dot-ptr f32-vec-dot f32-vec-dot-at ext-bytes-f32-dot-at ext-bytes-f32-l2-at "
+      );
     }
   }
 }

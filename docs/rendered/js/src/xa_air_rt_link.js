@@ -55,50 +55,20 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 /** Identifies runtime builtins using the variadic ABI (arity = -1) in the function-label table. */
 function xaAirRtVariadicRtP(nm) {
   return (
-    al_equal(nm, "rt_b_vec") ||
-    (
-      al_equal(nm, "rt_b_list") ||
-      (
-        al_equal(nm, "rt_b_append") ||
-        (
-          al_equal(nm, "rt_b_string_append") ||
-          (
-            al_equal(nm, "rt_b_print") ||
-            (
-              al_equal(nm, "rt_b_print_err") ||
-              (
-                al_equal(nm, "rt_b_error") ||
-                (
-                  al_equal(nm, "rt_b_add") ||
-                  (
-                    al_equal(nm, "rt_b_sub") ||
-                    (
-                      al_equal(nm, "rt_b_mul") ||
-                      (
-                        al_equal(nm, "rt_b_funcall") ||
-                        (
-                          al_equal(nm, "rt_b_apply") ||
-                          (
-                            al_equal(nm, "rt_b_fx_sub_v") ||
-                            (
-                              al_equal(nm, "rt_b_map_new") ||
-                              (
-                                al_equal(nm, "rt_b_xa_jit_sandbox") ||
-                                (al_equal(nm, "rt_b_xa_jit_sandbox_stats") || al_equal(nm, "rt_b_xa_jit_sandbox_isolated"))
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
+    stringp(nm)
+      ? (
+        (al_len(nm) >= 8n)
+          ? (
+            al_truthy(stringEqAt(nm, 0n, "rt_b_"))
+              ? xaSetHas(
+                nm,
+                " rt_b_vec rt_b_list rt_b_append rt_b_string_append rt_b_print rt_b_print_err rt_b_error rt_b_add rt_b_sub rt_b_mul rt_b_funcall rt_b_apply rt_b_fx_sub_v rt_b_map_new rt_b_xa_jit_sandbox rt_b_xa_jit_sandbox_stats rt_b_xa_jit_sandbox_isolated "
               )
-            )
+              : null
           )
-        )
+          : null
       )
-    )
+      : null
   );
 }
 

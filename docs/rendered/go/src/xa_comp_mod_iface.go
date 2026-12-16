@@ -1622,21 +1622,10 @@ func xaXifParamsTypedP(ps any) any {
 // True for the head of a Wave-T9B/T21 length-indexed packed vector type (`(f64-vec N)` .. `(u8-vec N)`), including
 // its `!`-unique and `&`-borrowed spellings. The plain `(vec T N)` form is headed by `vec`.
 func xaXifLenvecHeadP(hs any) any {
-	return (alEqual(hs, "f64-vec") ||
-		alEqual(hs, "i64-vec") ||
-		alEqual(hs, "f32-vec") ||
-		alEqual(hs, "i32-vec") ||
-		alEqual(hs, "u8-vec") ||
-		alEqual(hs, "!f64-vec") ||
-		alEqual(hs, "!i64-vec") ||
-		alEqual(hs, "!f32-vec") ||
-		alEqual(hs, "!i32-vec") ||
-		alEqual(hs, "!u8-vec") ||
-		alEqual(hs, "&f64-vec") ||
-		alEqual(hs, "&i64-vec") ||
-		alEqual(hs, "&f32-vec") ||
-		alEqual(hs, "&i32-vec") ||
-		alEqual(hs, "&u8-vec"))
+	return xaSetHas(
+		hs,
+		" f64-vec i64-vec f32-vec i32-vec u8-vec !f64-vec !i64-vec !f32-vec !i32-vec !u8-vec &f64-vec &i64-vec &f32-vec &i32-vec &u8-vec ",
+	)
 }
 
 // True for a fixed literal or compound linear length index inside a type application, never a refinement predicate,
@@ -2806,19 +2795,7 @@ func xaXifRawHasParamP(stk any, stypes any) any {
 			return true
 		} else if (pairp(x) && symbolp(alHead(x)) && pairp(alTail(x))) {
 			hs := stringDowncase(alStr(alHead(x)))
-			if (alEqual(hs, "vec") ||
-				alEqual(hs, "!vec") ||
-				alEqual(hs, "list") ||
-				alEqual(hs, "pvec") ||
-				alEqual(hs, "map") ||
-				alEqual(hs, "!map") ||
-				alEqual(hs, "pair") ||
-				alEqual(hs, "slice") ||
-				alEqual(hs, "fn") ||
-				alEqual(hs, "?") ||
-				alEqual(hs, "tuple") ||
-				alEqual(hs, "future") ||
-				alEqual(hs, "values")) {
+			if alTruthy(xaSetHas(hs, " vec !vec list pvec map !map pair slice fn ? tuple future values ")) {
 				return true
 			} else if alTruthy(xaXifLenvecHeadP(hs)) {
 				return true

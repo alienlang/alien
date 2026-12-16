@@ -4027,77 +4027,20 @@ def xa_be_x64_pp_r2_flags_dead_p(xs, fuel: int):
 # local
 def xa_be_x64_noreturn_rt0_p(nm):
     return (
-        stringp(nm) and
         (
-            al_equal(nm, "rt_err_i32_rng") or
             (
-                al_equal(nm, "rt_err_u8_rng") or
-                (
-                    al_equal(nm, "rt_prim_oob") or
-                    (
-                        al_equal(nm, "rt_prim_oob_val") or
-                        (
-                            al_equal(nm, "rt_div_zero") or
-                            (
-                                al_equal(nm, "rt_sb_stack_err") or
-                                (
-                                    al_equal(nm, "rt_gc_oom") or
-                                    (
-                                        al_equal(nm, "rt_err_i64raw_ovf") or
-                                        (
-                                            al_equal(nm, "rt_err_type") or
-                                            (
-                                                al_equal(nm, "rt_err_type_val") or
-                                                (
-                                                    al_equal(nm, "rt_err_match_arity") or
-                                                    (
-                                                        al_equal(nm, "rt_err_match_fail") or
-                                                        (
-                                                            al_equal(nm, "rt_err_not_num") or
-                                                            (
-                                                                al_equal(nm, "rt_err_not_num_val") or
-                                                                (
-                                                                    al_equal(nm, "rt_err_pair") or
-                                                                    (
-                                                                        al_equal(nm, "rt_err_pair_val") or
-                                                                        (
-                                                                            al_equal(nm, "rt_err_not_str") or
-                                                                            (
-                                                                                al_equal(nm, "rt_err_not_str_val") or
-                                                                                (
-                                                                                    al_equal(nm, "rt_err_not_vec") or
-                                                                                    (
-                                                                                        al_equal(nm, "rt_err_arity") or
-                                                                                        (
-                                                                                            al_equal(nm, "rt_err_notfn") or
-                                                                                            (
-                                                                                                al_equal(nm, "rt_err_str_big") or
-                                                                                                (
-                                                                                                    al_equal(nm, "rt_err_str_big_val") or
-                                                                                                    (al_equal(nm, "rt_sb_cap_err") or al_equal(nm, "rt_sandbox_fuel_err"))
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
+                xa_set_has(
+                    nm,
+                    " rt_err_i32_rng rt_err_u8_rng rt_prim_oob rt_prim_oob_val rt_div_zero rt_sb_stack_err rt_gc_oom rt_err_i64raw_ovf rt_err_type rt_err_type_val rt_err_match_arity rt_err_match_fail rt_err_not_num rt_err_not_num_val rt_err_pair rt_err_pair_val rt_err_not_str rt_err_not_str_val rt_err_not_vec rt_err_arity rt_err_notfn rt_err_str_big rt_err_str_big_val rt_sb_cap_err rt_sandbox_fuel_err "
                 )
+                if al_truthy(string_eq_at(nm, 0, "rt_"))
+                else None
             )
+            if (al_len(nm) >= 9)
+            else None
         )
+        if stringp(nm)
+        else None
     )
 
 # Strictly tail-recursive worklist dead-GPR check (handles callee-saved GPRs + CFG cycles via `seen` label map).

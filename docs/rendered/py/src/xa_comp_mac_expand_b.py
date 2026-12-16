@@ -696,39 +696,9 @@ def xa_pure_push_match(cls, bnd, isrecv, stk):
 # Recognizes declarative top-level forms (`import`, `export`, `struct`, `data`, internal metas) skipped by
 # `--pure` checking.
 def xa_pure_top_skip_p(hn):
-    return (
-        al_equal(hn, "import") or
-        (
-            al_equal(hn, "export") or
-            (
-                al_equal(hn, "extern-c") or
-                (
-                    al_equal(hn, "export-c") or
-                    (
-                        al_equal(hn, "defstruct") or
-                        (
-                            al_equal(hn, "struct") or
-                            (
-                                al_equal(hn, "data") or
-                                (
-                                    al_equal(hn, "type") or
-                                    (
-                                        al_equal(hn, "__xa_struct_meta") or
-                                        (
-                                            al_equal(hn, "__xa_data_meta") or
-                                            (
-                                                al_equal(hn, "__xa_type_meta") or
-                                                (al_equal(hn, "__xa_newtype_meta") or al_equal(hn, "__xa_mod_priv_meta"))
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    return xa_set_has(
+        hn,
+        " import export extern-c export-c defstruct struct data type __xa_struct_meta __xa_data_meta __xa_type_meta __xa_newtype_meta __xa_mod_priv_meta "
     )
 
 # Explicit-stack `--pure` syntax gate rejecting imperative forms (`defvar`, `setq`, `while`) and typed

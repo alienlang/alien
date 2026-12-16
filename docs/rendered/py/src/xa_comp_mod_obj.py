@@ -2975,7 +2975,12 @@ def xa_obj_prep_lmod_fpc(forms, td, lib_p, pfx, minos, sdk, caps_str, shk, o2, c
         else hmod1
     )
     hmod2b = (xa_obj_add_fn_attr_mod(hmod2, "tgt-wasm") if al_truthy(xa_tgt_wasm_p(td)) else (xa_obj_add_fn_attr_mod(hmod2, "tgt-a64") if al_truthy(xa_tgt_a64_p(td)) else hmod2))
-    hmod3 = (xa_obj_add_fn_attr_mod(hmod2b, "opt-size") if al_eq(o2_real, sym("size")) else hmod2b)
+    hmod2c = (
+        xa_obj_add_fn_attr_mod(hmod2b, "ffi-lib")
+        if (pairp(exps) and (not al_truthy(xa_tgt_wasm_p(td))))
+        else hmod2b
+    )
+    hmod3 = (xa_obj_add_fn_attr_mod(hmod2c, "opt-size") if al_eq(o2_real, sym("size")) else hmod2c)
     hmod4 = (
         xa_air_mk_mod(
             xa_air_mod_name(hmod3),

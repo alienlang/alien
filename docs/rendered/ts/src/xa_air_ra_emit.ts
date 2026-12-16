@@ -3343,7 +3343,21 @@ export function xaAirOptLvTryU8Mred(fn: unknown, fx_2: unknown, lp: unknown, iv:
     const dk = xaAirOptLoopDisp(lp, fx_2, new Map());
     const am = al_vec_ref(dk, 2n);
     const pr = xaAirOptLvPreRange(lp, iv, fx_2, dk, 16n);
-    const b0 = ((pr === null) ? null : xaAirOptLoopB0(iv, dk, al_vec_ref(pr, 4n), fx_2));
+    const limC = ((pr === null) ? null : xaAirOptLoopImm(al_vec_ref(pr, 2n)));
+    const leafSkip = (
+      numberp(limC)
+        ? (
+          (limC <= (al_truthy(al_vec_ref(iv, 2n)) ? 16384n : 2048n))
+            ? xaAirVHasAttrP(xaAirFnAttrs(fn), "ffi-lib")
+            : null
+        )
+        : null
+    );
+    const b0 = (
+      ((pr === null) || al_truthy(leafSkip))
+        ? null
+        : xaAirOptLoopB0(iv, dk, al_vec_ref(pr, 4n), fx_2)
+    );
     const lm1 = (
       (b0 === null)
         ? null

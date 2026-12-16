@@ -4126,20 +4126,13 @@ fun xaBeX64FpxScratch(ins: Any?, ds: Any?, ptr: Any?, raw: Any?, ret: Any?, nm: 
 
 // Exact software helpers neither allocate nor use the moving heap.
 private fun xaBeX64FpxSoftNogcP(nm: Any?): Any? {
-    return (nm == "rt_fma_soft_f64" ||
-        nm == "rt_fma_soft_f32" ||
-        nm == "rt_fmsub_soft_f64" ||
-        nm == "rt_fmsub_soft_f32" ||
-        nm == "rt_fma_soft_v2f64" ||
-        nm == "rt_fma_soft_v4f32" ||
-        nm == "rt_f16_to_f32" ||
-        nm == "rt_f32_to_f16" ||
-        nm == "rt_f16_widen_v" ||
-        nm == "rt_f16_narrow_v" ||
-        nm == "rt_soft_f64_floor" ||
-        nm == "rt_soft_f64_ceil" ||
-        nm == "rt_soft_f64_trunc" ||
-        nm == "rt_soft_f64_round")
+    return (stringp(nm) &&
+        nm.size >= 13L &&
+        charCodeAt(nm, 0L) == 114L &&
+        (xaSetHas(
+            nm,
+            " rt_fma_soft_f64 rt_fma_soft_f32 rt_fmsub_soft_f64 rt_fmsub_soft_f32 rt_fma_soft_v2f64 rt_fma_soft_v4f32 rt_f16_to_f32 rt_f32_to_f16 rt_f16_widen_v rt_f16_narrow_v rt_soft_f64_floor rt_soft_f64_ceil rt_soft_f64_trunc rt_soft_f64_round "
+        )) != null)
 }
 
 // Classify a redundant in-place `movsx-rr` `(145 w d d)` after a zero-extending producer or before a narrow

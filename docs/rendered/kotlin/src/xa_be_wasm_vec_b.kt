@@ -1020,22 +1020,7 @@ fun xaBeWasmFcmpDiet(ins: Any?, fx: Any?, mc: Any?, acc: Any?): Any? {
     val o = if (f32p != null) -6L else 0L
     val dn = xaAirVDstName(xaAirInstDsts(ins).first)
     when {
-        (pred == "eq" ||
-            pred == "oeq" ||
-            pred == "ne" ||
-            pred == "une" ||
-            pred == "lt" ||
-            pred == "olt" ||
-            pred == "gt" ||
-            pred == "ogt" ||
-            pred == "le" ||
-            pred == "ole" ||
-            pred == "ge" ||
-            pred == "oge" ||
-            pred == "ult" ||
-            pred == "ule" ||
-            pred == "ugt" ||
-            pred == "uge") -> {
+        (xaSetHas(pred, " eq oeq ne une lt olt gt ogt le ole ge oge ult ule ugt uge ")) != null -> {
             val r = xaBeWasmOp2(rem, vt, fx, mc, acc)
             val a2 = xaBeWasmStrCase(
                 pred,

@@ -728,22 +728,13 @@ fun xaAirLStepCondClause(cls: Any?, env: Any?, inTail: Any?, wantMv: Any?, jblk:
 
 // Return t when `rt-name` is one of the 16 scalar FFI builtins lowered inline to AIR-L.
 fun xaAirLFfiInlineP(rtName: Any?): Any? {
-    return (rtName == "rt_ffi_ptr_add" ||
-        rtName == "rt_ffi_read_i64" ||
-        rtName == "rt_ffi_read_i64_fx" ||
-        rtName == "rt_ffi_read_u64" ||
-        rtName == "rt_ffi_write_i64" ||
-        rtName == "rt_ffi_read_i32" ||
-        rtName == "rt_ffi_read_u32" ||
-        rtName == "rt_ffi_write_i32" ||
-        rtName == "rt_ffi_read_u16" ||
-        rtName == "rt_ffi_write_u16" ||
-        rtName == "rt_ffi_read_u8" ||
-        rtName == "rt_ffi_write_u8" ||
-        rtName == "rt_ffi_read_u32_be" ||
-        rtName == "rt_ffi_write_u32_be" ||
-        rtName == "rt_ffi_read_u64_be" ||
-        rtName == "rt_ffi_write_u64_be")
+    return (stringp(rtName) &&
+        rtName.size >= 14L &&
+        (stringEqAt(rtName, 0L, "rt_ffi_")) != null &&
+        (xaSetHas(
+            rtName,
+            " rt_ffi_ptr_add rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_read_u64 rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u16 rt_ffi_write_u16 rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be "
+        )) != null)
 }
 
 // Shared helper: wrap pre-untagged `base` as `ptr` (`(l.i64.to.ptr base)`) and untag signed byte offset `wo`.
@@ -1679,28 +1670,14 @@ private fun xaAirLFinishArgsRaw(tag: Any?, data: Any?, vnames: Any?, kstk: Any?,
 
 // True when `rt-name` is a provably non-allocating `ext-bytes` or `mut-bytes` runtime leaf eligible for `(attr nogc t)`.
 private fun xaAirLExtBytesNogcRtP(rtName: Any?): Any? {
-    return (rtName == "rt_ext_bytes_len" ||
-        rtName == "rt_ext_bytes_u8_at" ||
-        rtName == "rt_ext_bytes_u16_at" ||
-        rtName == "rt_ext_bytes_u32_at" ||
-        rtName == "rt_ext_bytes_eq" ||
-        rtName == "rt_ext_bytes_eq_str_at" ||
-        rtName == "rt_ext_bytes_cmp_str_range" ||
-        rtName == "rt_ext_bytes_crc32c" ||
-        rtName == "rt_mut_bytes_len" ||
-        rtName == "rt_mut_bytes_u8_at" ||
-        rtName == "rt_mut_bytes_u16_at" ||
-        rtName == "rt_mut_bytes_u32_at" ||
-        rtName == "rt_mut_bytes_set_u8" ||
-        rtName == "rt_mut_bytes_set_u16" ||
-        rtName == "rt_mut_bytes_set_u32" ||
-        rtName == "rt_mut_bytes_set_i64" ||
-        rtName == "rt_mut_bytes_fill" ||
-        rtName == "rt_mut_bytes_copy_from" ||
-        rtName == "rt_mut_bytes_swizzle4" ||
-        rtName == "rt_mut_bytes_color_conv" ||
-        rtName == "rt_mut_bytes_png_unfilter" ||
-        rtName == "rt_mut_bytes_yuv420_to_rgba")
+    return (stringp(rtName) &&
+        rtName.size >= 15L &&
+        ((stringEqAt(rtName, 0L, "rt_ext_bytes_")) != null ||
+            (stringEqAt(rtName, 0L, "rt_mut_bytes_")) != null) &&
+        (xaSetHas(
+            rtName,
+            " rt_ext_bytes_len rt_ext_bytes_u8_at rt_ext_bytes_u16_at rt_ext_bytes_u32_at rt_ext_bytes_eq rt_ext_bytes_eq_str_at rt_ext_bytes_cmp_str_range rt_ext_bytes_crc32c rt_mut_bytes_len rt_mut_bytes_u8_at rt_mut_bytes_u16_at rt_mut_bytes_u32_at rt_mut_bytes_set_u8 rt_mut_bytes_set_u16 rt_mut_bytes_set_u32 rt_mut_bytes_set_i64 rt_mut_bytes_fill rt_mut_bytes_copy_from rt_mut_bytes_swizzle4 rt_mut_bytes_color_conv rt_mut_bytes_png_unfilter rt_mut_bytes_yuv420_to_rgba "
+        )) != null)
 }
 
 // Runtime call completion for finished call arguments, choosing tail, multi-value, FFI, and plain call emission.

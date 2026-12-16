@@ -1441,21 +1441,10 @@ private fun xaXifParamsTypedP(ps: Any?): Any? {
 // True for the head of a Wave-T9B/T21 length-indexed packed vector type (`(f64-vec N)` .. `(u8-vec N)`), including
 // its `!`-unique and `&`-borrowed spellings. The plain `(vec T N)` form is headed by `vec`.
 fun xaXifLenvecHeadP(hs: Any?): Any? {
-    return (hs == "f64-vec" ||
-        hs == "i64-vec" ||
-        hs == "f32-vec" ||
-        hs == "i32-vec" ||
-        hs == "u8-vec" ||
-        hs == "!f64-vec" ||
-        hs == "!i64-vec" ||
-        hs == "!f32-vec" ||
-        hs == "!i32-vec" ||
-        hs == "!u8-vec" ||
-        hs == "&f64-vec" ||
-        hs == "&i64-vec" ||
-        hs == "&f32-vec" ||
-        hs == "&i32-vec" ||
-        hs == "&u8-vec")
+    return xaSetHas(
+        hs,
+        " f64-vec i64-vec f32-vec i32-vec u8-vec !f64-vec !i64-vec !f32-vec !i32-vec !u8-vec &f64-vec &i64-vec &f32-vec &i32-vec &u8-vec "
+    )
 }
 
 // True for a fixed literal or compound linear length index inside a type application, never a refinement predicate,
@@ -2578,19 +2567,7 @@ fun xaXifRawHasParamP(stk: Any?, stypes: Any?): Any? {
             (pairp(x) && symbolp(x.first) && pairp(x.second)) -> {
                 val hs = stringDowncase(x.first.toString())
                 when {
-                    (hs == "vec" ||
-                        hs == "!vec" ||
-                        hs == "list" ||
-                        hs == "pvec" ||
-                        hs == "map" ||
-                        hs == "!map" ||
-                        hs == "pair" ||
-                        hs == "slice" ||
-                        hs == "fn" ||
-                        hs == "?" ||
-                        hs == "tuple" ||
-                        hs == "future" ||
-                        hs == "values") -> {
+                    (xaSetHas(hs, " vec !vec list pvec map !map pair slice fn ? tuple future values ")) != null -> {
                         return true
                     }
                     xaXifLenvecHeadP(hs) != null -> {

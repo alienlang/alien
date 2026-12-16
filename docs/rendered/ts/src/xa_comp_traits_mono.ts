@@ -3599,36 +3599,9 @@ export function xaNormVecLits(forms: unknown): unknown {
  * so an in-process JIT call stays a sub-millisecond operation.
  */
 export function xaPubStdNameP(nm: unknown): unknown {
-  return (
-    al_equal(nm, "pvec-empty") ||
-    (
-      al_equal(nm, "pvecp") ||
-      (
-        al_equal(nm, "pvec-len") ||
-        (
-          al_equal(nm, "pvec-ref") ||
-          (
-            al_equal(nm, "pvec-set") ||
-            (
-              al_equal(nm, "pvec-push") ||
-              (
-                al_equal(nm, "map-get-or") ||
-                (
-                  al_equal(nm, "get-or") ||
-                  (
-                    al_equal(nm, "vec-get-or") ||
-                    (
-                      al_equal(nm, "pvec-get-or") ||
-                      (al_equal(nm, "list-head-or") || al_equal(nm, "try-parse-lisp"))
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-    )
+  return xaSetHas(
+    nm,
+    " pvec-empty pvecp pvec-len pvec-ref pvec-set pvec-push map-get-or get-or vec-get-or pvec-get-or list-head-or try-parse-lisp "
   );
 }
 

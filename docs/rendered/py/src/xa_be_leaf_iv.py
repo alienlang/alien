@@ -1504,12 +1504,32 @@ def xa_be_leaf_iv_base(st, k):
 # AV of SSA variable name nm under refinement map env (zero-alloc fast path avoiding `(list 'var nm)`).
 # local
 def xa_be_leaf_iv_var_av_env(st, env, nm):
-    k = xa_be_leaf_iv_ckey(st.get("cfg"), nm)
+    cfg = st.get("cfg")
+    k = xa_be_leaf_iv_ckey(cfg, nm)
     b = xa_be_leaf_iv_base(st, k)
-    if (al_truthy(env) and (k in env)):
-        return xa_be_leaf_iv_meet(b, env.get(k))
+    r0 = (xa_be_leaf_iv_meet(b, env.get(k)) if (al_truthy(env) and (k in env)) else b)
+    ins = (xa_be_leaf_iv_def(cfg, nm) if (al_truthy(env) and (not al_eq(r0, sym("bot")))) else None)
+    as_ = (
+        xa_air_inst_args(ins)
+        if (al_truthy(ins) and al_equal(str(xa_air_inst_op(ins)), "l.shl"))
+        else None
+    )
+    if (pairp(as_) and
+        pairp(tail(as_)) and
+        pairp(head(as_)) and
+        al_eq(head(head(as_)), sym("var")) and
+        al_equal(nth(1, as_), [sym("imm-i"), 3])):
+        xk = xa_be_leaf_iv_ckey(cfg, nth(1, head(as_)))
+        if (xk in env):
+            xv = xa_be_leaf_iv_meet(xa_be_leaf_iv_base(st, xk), env.get(xk))
+            if al_eq(xv, sym("bot")):
+                return sym("bot")
+            else:
+                return xa_be_leaf_iv_meet(r0, xa_be_leaf_iv_shift2("l.shl", xv, xa_be_leaf_iv_const(3), [sym("imm-i"), 3]))
+        else:
+            return r0
     else:
-        return b
+        return r0
 
 # AV of operand o under refinement map env: immediates by their word, nil/val consts by their word.
 def xa_be_leaf_iv_opv_env(st, env, o):

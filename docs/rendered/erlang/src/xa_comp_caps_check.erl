@@ -1242,21 +1242,10 @@ xa_uq_upd_target_idx(Hn, Argc) ->
         false -> case ((Argc =:= 3) andalso (Hn =:= "f64-vec-axpy")) of
             true -> 2;
             false -> case (((Argc =:= 3) andalso
-                    ((Hn =:= "put") orelse
-                        (Hn =:= "vec-set") orelse
-                        (Hn =:= "i64-vec-set") orelse
-                        (Hn =:= "f64-vec-set") orelse
-                        (Hn =:= "f32-vec-set") orelse
-                        (Hn =:= "i32-vec-set") orelse
-                        (Hn =:= "u8-vec-set") orelse
-                        (Hn =:= "u8-vec-set-u16") orelse
-                        (Hn =:= "u8-vec-set-u32") orelse
-                        (Hn =:= "u8-vec-set-u56") orelse
-                        (Hn =:= "u8-vec-copy-str") orelse
-                        (Hn =:= "map-put") orelse
-                        (Hn =:= "ffi-read-f64-vec-into!") orelse
-                        (Hn =:= "ffi-read-bytes-into!") orelse
-                        (Hn =:= "ffi-read-i32-vec-into!"))) orelse
+                    al_truthy(xa_set_has(
+                        Hn,
+                        " put vec-set i64-vec-set f64-vec-set f32-vec-set i32-vec-set u8-vec-set u8-vec-set-u16 u8-vec-set-u32 u8-vec-set-u56 u8-vec-copy-str map-put ffi-read-f64-vec-into! ffi-read-bytes-into! ffi-read-i32-vec-into! "
+                    ))) orelse
                 ((Argc =:= 4) andalso (Hn =:= "u8-vec-fill")) orelse
                 ((Argc =:= 5) andalso (Hn =:= "u8-vec-copy-str-2d")) orelse
                 ((Argc =:= 2) andalso ((Hn =:= "map-del") orelse (Hn =:= "del")))) of

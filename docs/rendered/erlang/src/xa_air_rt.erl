@@ -3109,27 +3109,10 @@ xa_air_rt_step_expr(Form, Kstk, St) ->
 %% Lowers the conversion, unary, ALU, comparison, select and fma expression ops of xa-air-rt-step-expr.
 % local
 xa_air_rt_step_expr_alu(Hd, Form, Kstk, St) ->
-    case ((Hd =:= "val->i64") orelse
-        (Hd =:= "i64->val") orelse
-        (Hd =:= "ptr->i64") orelse
-        (Hd =:= "i64->ptr") orelse
-        (Hd =:= "fix-word") orelse
-        (Hd =:= "neg") orelse
-        (Hd =:= "not") orelse
-        (Hd =:= "fsqrt") orelse
-        (Hd =:= "ffloor") orelse
-        (Hd =:= "fceil") orelse
-        (Hd =:= "ftrunc") orelse
-        (Hd =:= "i64->f64") orelse
-        (Hd =:= "f64->i64") orelse
-        (Hd =:= "f32->f64") orelse
-        (Hd =:= "f64->f32") orelse
-        (Hd =:= "popcnt") orelse
-        (Hd =:= "popcnt-swar") orelse
-        (Hd =:= "clz") orelse
-        (Hd =:= "ctz") orelse
-        (Hd =:= "bswap32") orelse
-        (Hd =:= "bswap64")) of
+    case al_truthy(xa_set_has(
+        Hd,
+        " val->i64 i64->val ptr->i64 i64->ptr fix-word neg not fsqrt ffloor fceil ftrunc i64->f64 f64->i64 f32->f64 f64->f32 popcnt popcnt-swar clz ctz bswap32 bswap64 "
+    )) of
         true -> xa_air_rt_eval_args(unop, Hd, [al_nth(1, Form)], nil, Kstk, St);
         false -> case (Hd =:= "f64->bits") of
             true -> xa_air_rt_eval_args('ty-unop', al_cons("l.bitcast", "i64"), [al_nth(1, Form)], nil, Kstk, St);

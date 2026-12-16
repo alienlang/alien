@@ -2641,7 +2641,7 @@ private func xaAirOptLSrBinopBits(_ insts: [Any], _ i: Int64, _ n: Int64, _ valt
             xaAirOptLSrAcc(insts, i, nins, acc, chg, true),
             true
         )
-    } else if (opstr == "l.sar" &&
+    } else if ((opstr == "l.sar" || opstr == "l.shr") &&
         cb != nil &&
         xaAirLFixnumFits(cb.1) != nil &&
         cb.1 >= 1 &&
@@ -2652,8 +2652,15 @@ private func xaAirOptLSrBinopBits(_ insts: [Any], _ i: Int64, _ n: Int64, _ valt
             let da0 = defM[xaAirVOpArg1(a0)]
             return (pairp(da0) &&
                 da0.0 == "select-i64" &&
-                (xaAirOptLSarSelArmP(nth(2, da0), d0, defM, valtbl)) != nil &&
-                (xaAirOptLSarSelArmP(nth(3, da0), d0, defM, valtbl)) != nil)
+                ({
+                    if opstr == "l.sar" {
+                        return ((xaAirOptLSarSelArmP(nth(2, da0), d0, defM, valtbl)) != nil &&
+                            (xaAirOptLSarSelArmP(nth(3, da0), d0, defM, valtbl)) != nil)
+                    } else {
+                        return ((xaAirOptLShrSelArmP(nth(2, da0), defM)) != nil &&
+                            (xaAirOptLShrSelArmP(nth(3, da0), defM)) != nil)
+                    }
+                }()) != nil)
         }()) != nil) {
         let da0 = defM[xaAirVOpArg1(a0)]
         let k = cb.1
@@ -2664,12 +2671,12 @@ private func xaAirOptLSrBinopBits(_ insts: [Any], _ i: Int64, _ n: Int64, _ valt
         let t1 = tr1.0
         let tr2 = xaAirOptFreshVar("_sr_ss_", tr1.1, valtbl)
         let t2 = tr2.0
-        let i1 = xaAirMkInst([[t1, "i64"]], "l.sar", [sa, ["imm-i", k]], nil, isrc, nil)
-        let i2 = xaAirMkInst([[t2, "i64"]], "l.sar", [sb, ["imm-i", k]], nil, isrc, nil)
+        let i1 = xaAirMkInst([[t1, "i64"]], opstr, [sa, ["imm-i", k]], nil, isrc, nil)
+        let i2 = xaAirMkInst([[t2, "i64"]], opstr, [sb, ["imm-i", k]], nil, isrc, nil)
         let i3 = xaAirMkInst(dsts, "l.select", [cOp, ["var", t1], ["var", t2]], facts, isrc, nil)
         let acc0 = (chg != nil ? acc : xaAirOptGvnPrefix(insts, 0, i, nil))
         let nacc = (i3, (i2, (i1, acc0)))
-        let nfit = (k >= 3 ? ((fit61M.merging([t1: true]) { _, new in new }).merging([t2: true]) { _, new in new }).merging([d0: true]) { _, new in new } : fit61M)
+        let nfit = (k >= ((opstr == "l.sar" ? 3 : 4)) ? ((fit61M.merging([t1: true]) { _, new in new }).merging([t2: true]) { _, new in new }).merging([d0: true]) { _, new in new } : fit61M)
         let ndef = defM.merging([d0: ["select-i64", cOp, ["var", t1], ["var", t2]]]) { _, new in new }
         return xaAirOptLSrInsts(
             insts,

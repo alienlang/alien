@@ -109,15 +109,9 @@
   (cond
     ((null refs) nil)
     ((let ((nm (car refs)))
-       (and (stringp nm)
-            (or (equal nm "rt_intern_buf") (equal nm "rt_intern_buf_ptr")
-                (equal nm "rt_b_string_to_symbol") (equal nm "rt_clo_string_to_symbol")
-                (equal nm "rt_b_sym") (equal nm "rt_clo_sym")
-                (equal nm "rt_b_slice_to_symbol") (equal nm "rt_clo_slice_to_symbol")
-                (equal nm "rt_str_range_to_sym") (equal nm "rt_b_parse_lisp")
-                (equal nm "rt_clo_parse_lisp") (equal nm "rt_parse_lisp")
-                (equal nm "rt_b_format_program") (equal nm "rt_clo_format_program")
-                (equal nm "rt_cli_aln_file_arg") (equal nm "rt_cli_aln_manifest"))))
+       (and (stringp nm) (fx>= (len nm) 8) (string-eq-at nm 0 "rt_")
+            (xa-set-has nm
+              " rt_intern_buf rt_intern_buf_ptr rt_b_string_to_symbol rt_clo_string_to_symbol rt_b_sym rt_clo_sym rt_b_slice_to_symbol rt_clo_slice_to_symbol rt_str_range_to_sym rt_b_parse_lisp rt_clo_parse_lisp rt_parse_lisp rt_b_format_program rt_clo_format_program rt_cli_aln_file_arg rt_cli_aln_manifest ")))
      t)
     (t (xa-air-rt-refs-use-sym-p (cdr refs)))))
 
@@ -126,14 +120,9 @@
   (cond
     ((null refs) nil)
     ((let ((nm (car refs)))
-       (and (stringp nm)
-            (or (equal nm "rt_b_string_to_symbol") (equal nm "rt_clo_string_to_symbol")
-                (equal nm "rt_b_sym") (equal nm "rt_clo_sym")
-                (equal nm "rt_b_slice_to_symbol") (equal nm "rt_clo_slice_to_symbol")
-                (equal nm "rt_str_range_to_sym") (equal nm "rt_b_parse_lisp")
-                (equal nm "rt_clo_parse_lisp") (equal nm "rt_parse_lisp")
-                (equal nm "rt_b_format_program") (equal nm "rt_clo_format_program")
-                (equal nm "rt_cli_aln_file_arg") (equal nm "rt_cli_aln_manifest"))))
+       (and (stringp nm) (fx>= (len nm) 8) (string-eq-at nm 0 "rt_")
+            (xa-set-has nm
+              " rt_b_string_to_symbol rt_clo_string_to_symbol rt_b_sym rt_clo_sym rt_b_slice_to_symbol rt_clo_slice_to_symbol rt_str_range_to_sym rt_b_parse_lisp rt_clo_parse_lisp rt_parse_lisp rt_b_format_program rt_clo_format_program rt_cli_aln_file_arg rt_cli_aln_manifest ")))
      t)
     (t (xa-air-rt-refs-use-hot-sym-p (cdr refs)))))
 

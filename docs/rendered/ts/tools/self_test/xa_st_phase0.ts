@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 182 fns, 0 structs | 25 effectful]
+// [Alien pure view (ts) | 183 fns, 0 structs | 25 effectful]
 // effects: sys-exec=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2484,7 +2484,21 @@ function xatIrvpDefs(forms: unknown, names: unknown, acc: unknown): unknown {
   }
 }
 
-/** Collect string literals inside S-expression worklist `todo` matching predicate `pred` into set map `acc`. */
+/** Extract space-delimited tokens from flat `xa-set-has` table `s` matching `pred` into set map `acc`. */
+// local
+function xatIrvpSetToks(s: unknown, i: bigint, n: bigint, pred: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    const sp = stringFind(s, " ", i);
+    const end = ((sp < 0n) ? n : sp);
+    const tok = ((end > i) ? al_sub(s, i, end) : "");
+    const acc1 = (((al_len(tok) > 0n) && al_truthy(pred(tok))) ? mapPut(acc, tok, true) : acc);
+    return xatIrvpSetToks(s, al_wrap((end + 1n)), n, pred, acc1);
+  }
+}
+
+/** Collect string literals (and `xa-set-has` flat-set tokens) inside S-expression worklist `todo` matching `pred` into `acc`. */
 // local
 function xatIrvpStrs(todo: unknown, pred: unknown, acc: unknown): unknown {
   if ((todo === null)) {
@@ -2494,6 +2508,8 @@ function xatIrvpStrs(todo: unknown, pred: unknown, acc: unknown): unknown {
     const r = tail(todo);
     if (stringp(x)) {
       return xatIrvpStrs(r, pred, (al_truthy(pred(x)) ? mapPut(acc, x, true) : acc));
+    } else if ((pairp(x) && al_eq(head(x), sym("xa-set-has")) && (xatListLen(x) === 3n) && stringp(nth(2n, x)))) {
+      return xatIrvpStrs(r, pred, xatIrvpSetToks(nth(2n, x), 0n, al_len(nth(2n, x)), pred, acc));
     } else if (pairp(x)) {
       return xatIrvpStrs(cons(head(x), cons(tail(x), r)), pred, acc);
     } else {
@@ -2814,7 +2830,7 @@ export function xatPhase0IrvParity(root: unknown): unknown {
         xatIrvpReadDefs(root, "src/xa_be_a64_abi.aln", ["xa-be-a64-rt-nogc-p"]),
         append(
           xatIrvpReadDefs(root, "src/xa_air.aln", ["xa-air-ffi-nogc-p"]),
-          xatIrvpReadDefs(root, "src/xa_comp_word.aln", ["xa-word-rt-nogc-p", "xa-word-rt-fix-p", "xa-word-rt-bitop-p"])
+          xatIrvpReadDefs(root, "src/xa_comp_word.aln", ["xa-word-rt-nogc-p", "xa-word-rt-zc-ffi-p", "xa-word-rt-fix-p", "xa-word-rt-bitop-p"])
         )
       ), xatIrvpRtP, new Map());
       const a64Irv = xatIrvpStrs(xatIrvpReadDefs(root, "tools/ir_verify/xa_irv_a64_csp.aln", ["xav-a64-csp-rt-nogc-names"]), xatIrvpRtP, new Map());

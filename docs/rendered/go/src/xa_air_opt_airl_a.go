@@ -3210,7 +3210,7 @@ func xaAirOptLSrBinopBits(insts []any, i int64, n int64, valtbl any, blocks any,
 			xaAirOptLSrAcc(insts, i, nins, acc, chg, true),
 			true,
 		)
-	} else if (alEqual(opstr, "l.sar") &&
+	} else if ((alEqual(opstr, "l.sar") || alEqual(opstr, "l.shr")) &&
 		(!(cb == nil)) &&
 		alTruthy(xaAirLFixnumFits(alTail(cb))) &&
 		(alTail(cb) >= 1) &&
@@ -3225,12 +3225,23 @@ func xaAirOptLSrBinopBits(insts []any, i int64, n int64, valtbl any, blocks any,
 					return alAnd(
 						alEq(alHead(da0), alSym("select-i64")),
 						func() any {
-							return alAnd(
-								xaAirOptLSarSelArmP(nth(2, da0), d0, defM, valtbl),
-								func() any {
-									return xaAirOptLSarSelArmP(nth(3, da0), d0, defM, valtbl)
-								},
-							)
+							return func() any {
+								if alEqual(opstr, "l.sar") {
+									return alAnd(
+										xaAirOptLSarSelArmP(nth(2, da0), d0, defM, valtbl),
+										func() any {
+											return xaAirOptLSarSelArmP(nth(3, da0), d0, defM, valtbl)
+										},
+									)
+								} else {
+									return alAnd(
+										xaAirOptLShrSelArmP(nth(2, da0), defM),
+										func() any {
+											return xaAirOptLShrSelArmP(nth(3, da0), defM)
+										},
+									)
+								}
+							}()
 						},
 					)
 				},
@@ -3245,22 +3256,8 @@ func xaAirOptLSrBinopBits(insts []any, i int64, n int64, valtbl any, blocks any,
 		t1 := alHead(tr1)
 		tr2 := xaAirOptFreshVar("_sr_ss_", alTail(tr1), valtbl)
 		t2 := alHead(tr2)
-		i1 := xaAirMkInst(
-			[]any{[]any{t1, "i64"}},
-			"l.sar",
-			[]any{sa, []any{alSym("imm-i"), k}},
-			nil,
-			isrc,
-			nil,
-		)
-		i2 := xaAirMkInst(
-			[]any{[]any{t2, "i64"}},
-			"l.sar",
-			[]any{sb, []any{alSym("imm-i"), k}},
-			nil,
-			isrc,
-			nil,
-		)
+		i1 := xaAirMkInst([]any{[]any{t1, "i64"}}, opstr, []any{sa, []any{alSym("imm-i"), k}}, nil, isrc, nil)
+		i2 := xaAirMkInst([]any{[]any{t2, "i64"}}, opstr, []any{sb, []any{alSym("imm-i"), k}}, nil, isrc, nil)
 		i3 := xaAirMkInst(
 			dsts,
 			"l.select",
@@ -3271,7 +3268,7 @@ func xaAirOptLSrBinopBits(insts []any, i int64, n int64, valtbl any, blocks any,
 		)
 		acc0 := func() any { if alTruthy(chg) { return acc }; return xaAirOptGvnPrefix(insts, 0, i, nil) }()
 		nacc := alCons(i3, alCons(i2, alCons(i1, acc0)))
-		nfit := func() any { if (k >= 3) { return alPut(alPut(alPut(fit61M, t1, true), t2, true), d0, true) }; return fit61M }()
+		nfit := func() any { if (k >= func() any { if alEqual(opstr, "l.sar") { return 3 }; return 4 }()) { return alPut(alPut(alPut(fit61M, t1, true), t2, true), d0, true) }; return fit61M }()
 		ndef := alPut(defM, d0, []any{alSym("select-i64"), cOp, []any{alSym("var"), t1}, []any{alSym("var"), t2}})
 		return xaAirOptLSrInsts(
 			insts,

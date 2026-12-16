@@ -2846,11 +2846,17 @@ func xaAirOptBrSelectLoop(fn any, rem int64, anyChg any) any {
 
 // Same-target and 1-const-diamond `br` -> `l.select` + `jump` if-conversion so `cmp + l.select` fuses to `cmovcc`/`csel`/`select`.
 func xaAirOptBrSelectFn(fn any) any {
-	r1 := xaAirOptBrSelectLoop(fn, 6, nil)
+	r1 := xaAirOptBrSelectLoop(fn, 8, nil)
 	if (!alTruthy(alHead(r1))) {
 		return alTail(r1)
 	} else {
-		return alTail(xaAirOptBrSelectLoop(xaAirOptLFnCore(alTail(r1)), 2, nil))
+		f2 := xaAirOptR12UnboxFixSelFn(alTail(r1))
+		r2 := xaAirOptBrSelectLoop(xaAirOptLFnCore(f2), 2, nil)
+		if alTruthy(alHead(r2)) {
+			return xaAirOptR12UnboxFixSelFn(alTail(r2))
+		} else {
+			return alTail(r2)
+		}
 	}
 }
 

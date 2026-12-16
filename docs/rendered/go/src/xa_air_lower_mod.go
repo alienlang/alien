@@ -4287,27 +4287,10 @@ func xaAirLRccKnownF64P(e any, fpar any, fnSigs any) any {
 			rg := nth(3, xaSbGetVal(hn, fnSigs))
 			return (pairp(rg) && (alTail(rg) == nil) && alEqual(alHead(rg), "f64"))
 		} else {
-			return (alEqual(hn, "f64-fma") ||
-				alEqual(hn, "f32-fma") ||
-				alEqual(hn, "f64+") ||
-				alEqual(hn, "f64-") ||
-				alEqual(hn, "f64*") ||
-				alEqual(hn, "f64/") ||
-				alEqual(hn, "f64sqrt") ||
-				alEqual(hn, "f64-floor") ||
-				alEqual(hn, "f64-ceil") ||
-				alEqual(hn, "f64-trunc") ||
-				alEqual(hn, "f64") ||
-				alEqual(hn, "f64-vec-ref") ||
-				alEqual(hn, "f32-vec-ref") ||
-				alEqual(hn, "f64-vec-dot") ||
-				alEqual(hn, "ffi-read-f64") ||
-				alEqual(hn, "ffi-read-f32") ||
-				alEqual(hn, "ffi-f64-dot-ptr") ||
-				alEqual(hn, "f32-vec-dot") ||
-				alEqual(hn, "f32-vec-dot-at") ||
-				alEqual(hn, "ext-bytes-f32-dot-at") ||
-				alEqual(hn, "ext-bytes-f32-l2-at"))
+			return xaSetHas(
+				hn,
+				" f64-fma f32-fma f64+ f64- f64* f64/ f64sqrt f64-floor f64-ceil f64-trunc f64 f64-vec-ref f32-vec-ref f64-vec-dot ffi-read-f64 ffi-read-f32 ffi-f64-dot-ptr f32-vec-dot f32-vec-dot-at ext-bytes-f32-dot-at ext-bytes-f32-l2-at ",
+			)
 		}
 	}
 }

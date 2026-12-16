@@ -4234,14 +4234,14 @@ private func xaAirOptLoopFfiSbOpP(_ a: Any?, _ fx: Any?) -> Any? {
 }
 
 /// Match `(l.add a0 a1)` as `(wp-spec . wo-spec)` with one invariant base and one linear offset (`sar = nil`, <= 1 term).
-private func xaAirOptLoopFfiSumParts(_ a0: Any?, _ a1: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLoopFfiSumParts(_ a0: Any?, _ a1: Any?, _ lp: Any?, _ iv: Any?, _ sivs: Any?, _ fx: Any?) -> Any? {
     let w0 = xaAirOptLoopFfiInvWp(a0, lp, fx)
-    let s1 = (w0 == nil ? nil : xaAirOptLoopIdx(a1, lp, iv, fx))
+    let s1 = (w0 == nil ? nil : xaAirOptLoopIdx(a1, lp, iv, sivs, fx))
     if (s1 != nil && !((nth(2, s1)) != nil) && xaListLen(nth(2, nth(0, s1))) <= 1) {
         return (w0, s1)
     } else {
         let w1 = xaAirOptLoopFfiInvWp(a1, lp, fx)
-        let s0 = (w1 == nil ? nil : xaAirOptLoopIdx(a0, lp, iv, fx))
+        let s0 = (w1 == nil ? nil : xaAirOptLoopIdx(a0, lp, iv, sivs, fx))
         if (s0 != nil && !((nth(2, s0)) != nil) && xaListLen(nth(2, nth(0, s0))) <= 1) {
             return (w1, s0)
         } else {
@@ -4252,7 +4252,7 @@ private func xaAirOptLoopFfiSumParts(_ a0: Any?, _ a1: Any?, _ lp: Any?, _ iv: A
 
 /// Inspect non-cold body block `b` for an FFI guard branching to a cold `rt_ffi_*` block: returns `(kind bid pass-arm
 /// wp-spec extra)` or nil.
-private func xaAirOptLoopFfiCheck(_ b: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLoopFfiCheck(_ b: Any?, _ lp: Any?, _ iv: Any?, _ sivs: Any?, _ fx: Any?) -> Any? {
     let blocks = fx[0]
     let blkidx = fx[1]
     let term = xaAirBlkTerm(blocks[Int(b)])
@@ -4306,7 +4306,7 @@ private func xaAirOptLoopFfiCheck(_ b: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?)
             return ["pos", b, 1, ws, geP]
         } else if (xaAirOptLoopDefOp(lhs, fx) == "l.add" && xaListLen(xaAirOptLoopDefArgs(lhs, fx)) == 2) {
             let la = xaAirOptLoopDefArgs(lhs, fx)
-            let sp = xaAirOptLoopFfiSumParts(nth(0, la), nth(1, la), lp, iv, fx)
+            let sp = xaAirOptLoopFfiSumParts(nth(0, la), nth(1, la), lp, iv, sivs, fx)
             if sp == nil {
                 return nil
             } else {
@@ -4321,16 +4321,16 @@ private func xaAirOptLoopFfiCheck(_ b: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?)
 }
 
 /// Collect FFI guards across non-cold body blocks dominated by the loop guard's continuing arm (up to 64).
-func xaAirOptLoopFfiChecks(_ bids: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?, _ acc: Any?) -> Any? {
+func xaAirOptLoopFfiChecks(_ bids: Any?, _ lp: Any?, _ iv: Any?, _ sivs: Any?, _ fx: Any?, _ acc: Any?) -> Any? {
     if (bids == nil || xaListLen(acc) >= 64) {
         return reverse(acc)
     } else if (bids.0 == lp[0] ||
         (xaAirOptLicmTagP(xaAirBlkAttrs(fx[0][Int(bids.0)]), "cold")) != nil ||
         !((xaAirVDomP(fx[1][nth(1, iv[6])], bids.0, fx[5])) != nil)) {
-        return xaAirOptLoopFfiChecks(bids.1, lp, iv, fx, acc)
+        return xaAirOptLoopFfiChecks(bids.1, lp, iv, sivs, fx, acc)
     } else {
-        let ck = xaAirOptLoopFfiCheck(bids.0, lp, iv, fx)
-        return xaAirOptLoopFfiChecks(bids.1, lp, iv, fx, (ck == nil ? acc : (ck, acc)))
+        let ck = xaAirOptLoopFfiCheck(bids.0, lp, iv, sivs, fx)
+        return xaAirOptLoopFfiChecks(bids.1, lp, iv, sivs, fx, (ck == nil ? acc : (ck, acc)))
     }
 }
 
@@ -4434,10 +4434,11 @@ private func xaAirOptLoopFfiCond1(_ fc: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?
             let st0 = [mw.1[0], mw.1[1], rt.1]
             let sv = rs.0
             let s = nth(0, l)
-            let bx = nth(1, sp) == "x"
+            let elo = xaAirOptLoopEpLo(nth(1, sp), ep)
+            let ehi = xaAirOptLoopEpHi(nth(1, sp), ep)
             let st1 = (sv == nil ? st0 : xaAirOptLoopGood("l.ge", sv, ["imm-i", 0], st0, fx))
-            let w0 = (sv == nil ? (ep[Int((bx != nil ? 0 : 2))], st1) : xaAirOptLoopOvf("l.mul.ovf", ep[Int((bx != nil ? 0 : 2))], sv, st1, fx))
-            let w1 = (sv == nil ? (ep[Int((bx != nil ? 1 : 3))], w0.1) : xaAirOptLoopOvf("l.mul.ovf", ep[Int((bx != nil ? 1 : 3))], sv, w0.1, fx))
+            let w0 = (sv == nil ? (elo, st1) : xaAirOptLoopOvf("l.mul.ovf", elo, sv, st1, fx))
+            let w1 = (sv == nil ? (ehi, w0.1) : xaAirOptLoopOvf("l.mul.ovf", ehi, sv, w0.1, fx))
             let tt = xaAirOptLoopTsum(rt.0, nil, w1.1, fx)
             let lo = xaAirOptLoopGend((s < 0 ? w1 : w0).0, s, tt.0, nth(3, l), nil, tt.1, fx)
             let hi = xaAirOptLoopGend((s < 0 ? w0 : w1).0, s, tt.0, nth(3, l), nil, lo.1, fx)

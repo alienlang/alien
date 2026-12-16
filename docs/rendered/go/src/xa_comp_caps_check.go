@@ -1354,21 +1354,10 @@ func xaUqUpdTargetIdx(hn any, argc any) any {
 	} else if (alEqual(argc, 3) && alEqual(hn, "f64-vec-axpy")) {
 		return 2
 	} else if ((alEqual(argc, 3) &&
-			(alEqual(hn, "put") ||
-				alEqual(hn, "vec-set") ||
-				alEqual(hn, "i64-vec-set") ||
-				alEqual(hn, "f64-vec-set") ||
-				alEqual(hn, "f32-vec-set") ||
-				alEqual(hn, "i32-vec-set") ||
-				alEqual(hn, "u8-vec-set") ||
-				alEqual(hn, "u8-vec-set-u16") ||
-				alEqual(hn, "u8-vec-set-u32") ||
-				alEqual(hn, "u8-vec-set-u56") ||
-				alEqual(hn, "u8-vec-copy-str") ||
-				alEqual(hn, "map-put") ||
-				alEqual(hn, "ffi-read-f64-vec-into!") ||
-				alEqual(hn, "ffi-read-bytes-into!") ||
-				alEqual(hn, "ffi-read-i32-vec-into!"))) ||
+			alTruthy(xaSetHas(
+				hn,
+				" put vec-set i64-vec-set f64-vec-set f32-vec-set i32-vec-set u8-vec-set u8-vec-set-u16 u8-vec-set-u32 u8-vec-set-u56 u8-vec-copy-str map-put ffi-read-f64-vec-into! ffi-read-bytes-into! ffi-read-i32-vec-into! ",
+			))) ||
 		(alEqual(argc, 4) && alEqual(hn, "u8-vec-fill")) ||
 		(alEqual(argc, 5) && alEqual(hn, "u8-vec-copy-str-2d")) ||
 		(alEqual(argc, 2) && (alEqual(hn, "map-del") || alEqual(hn, "del")))) {

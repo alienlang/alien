@@ -2702,10 +2702,16 @@ xa_air_opt_br_select_loop(Fn, Rem, AnyChg) ->
 
 %% Same-target and 1-const-diamond `br` -> `l.select` + `jump` if-conversion so `cmp + l.select` fuses to `cmovcc`/`csel`/`select`.
 xa_air_opt_br_select_fn(Fn) ->
-    R1 = xa_air_opt_br_select_loop(Fn, 6, nil),
+    R1 = xa_air_opt_br_select_loop(Fn, 8, nil),
     case (not al_truthy(al_car(R1))) of
         true -> al_cdr(R1);
-        false -> al_cdr(xa_air_opt_br_select_loop(xa_air_opt_l_fn_core(al_cdr(R1)), 2, nil))
+        false ->
+            F2 = xa_air_opt_r12_unbox_fix_sel_fn(al_cdr(R1)),
+            R2 = xa_air_opt_br_select_loop(xa_air_opt_l_fn_core(F2), 2, nil),
+            case al_truthy(al_car(R2)) of
+                true -> xa_air_opt_r12_unbox_fix_sel_fn(al_cdr(R2));
+                false -> al_cdr(R2)
+            end
     end.
 
 %% Stage-0 predicate: true when `x` is a 61-bit signed fixnum safe for `fx*` operations.

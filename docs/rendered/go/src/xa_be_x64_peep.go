@@ -6010,32 +6010,25 @@ func xaBeX64PpR2FlagsDeadP(xs any, fuel int64) any {
 // `rt_err_vsz`, `rt_err_i64_val`, `rt_b_error`, `rt_w1d_err_len_type_val`). Never read any SysV GPR arg!
 // local
 func xaBeX64NoreturnRt0P(nm any) any {
-	return (stringp(nm) &&
-		(alEqual(nm, "rt_err_i32_rng") ||
-			alEqual(nm, "rt_err_u8_rng") ||
-			alEqual(nm, "rt_prim_oob") ||
-			alEqual(nm, "rt_prim_oob_val") ||
-			alEqual(nm, "rt_div_zero") ||
-			alEqual(nm, "rt_sb_stack_err") ||
-			alEqual(nm, "rt_gc_oom") ||
-			alEqual(nm, "rt_err_i64raw_ovf") ||
-			alEqual(nm, "rt_err_type") ||
-			alEqual(nm, "rt_err_type_val") ||
-			alEqual(nm, "rt_err_match_arity") ||
-			alEqual(nm, "rt_err_match_fail") ||
-			alEqual(nm, "rt_err_not_num") ||
-			alEqual(nm, "rt_err_not_num_val") ||
-			alEqual(nm, "rt_err_pair") ||
-			alEqual(nm, "rt_err_pair_val") ||
-			alEqual(nm, "rt_err_not_str") ||
-			alEqual(nm, "rt_err_not_str_val") ||
-			alEqual(nm, "rt_err_not_vec") ||
-			alEqual(nm, "rt_err_arity") ||
-			alEqual(nm, "rt_err_notfn") ||
-			alEqual(nm, "rt_err_str_big") ||
-			alEqual(nm, "rt_err_str_big_val") ||
-			alEqual(nm, "rt_sb_cap_err") ||
-			alEqual(nm, "rt_sandbox_fuel_err")))
+	return alAnd(
+		stringp(nm),
+		func() any {
+			return alAnd(
+				(alLen(nm) >= 9),
+				func() any {
+					return alAnd(
+						stringEqAt(nm, 0, "rt_"),
+						func() any {
+							return xaSetHas(
+								nm,
+								" rt_err_i32_rng rt_err_u8_rng rt_prim_oob rt_prim_oob_val rt_div_zero rt_sb_stack_err rt_gc_oom rt_err_i64raw_ovf rt_err_type rt_err_type_val rt_err_match_arity rt_err_match_fail rt_err_not_num rt_err_not_num_val rt_err_pair rt_err_pair_val rt_err_not_str rt_err_not_str_val rt_err_not_vec rt_err_arity rt_err_notfn rt_err_str_big rt_err_str_big_val rt_sb_cap_err rt_sandbox_fuel_err ",
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // Strictly tail-recursive worklist dead-GPR check (handles callee-saved GPRs + CFG cycles via `seen` label map).

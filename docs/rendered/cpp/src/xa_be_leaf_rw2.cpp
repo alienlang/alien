@@ -649,22 +649,19 @@ template <typename C> inline auto al_reverse(const C& xs) {
   return al_nth(i, xa_air_inst_args(ins));
 }
 
-/// True when block bn has no parameters and exactly one incoming reference, from block pb slot k (calls `refs-to`,
-/// which avoids an `order` scan for 0 or 1 distinct predecessor block while still scanning that predecessor's
-/// terminator and matching edges, and scans `order` on multi-pred joins).
+/// True when block bn has no parameters and exactly one incoming reference, from block pb slot k: O(1) fast-reject
+/// via `pc[bn] == 1` and `preds[bn][pb]` so multi-pred blocks never invoke `refs-to`'s O(V) `order` scan; when
+/// `pc[bn] == 1`, scans only pb's terminator to verify slot k.
 [[nodiscard]] AlVal xa_be_leaf_rw_single_entry_p(auto ref, auto bn, auto pb, auto k) {
-  const auto b = xa_be_leaf_rw_blk(ref, bn);
-  const auto rs = xa_be_leaf_rw_refs_to(ref, bn);
-  return al_and(
-    b,
-    [&]() -> AlVal {
-      return (al_is_null(xa_be_leaf_rb_params(b)) &&
-        al_is_pair(rs) &&
-        al_is_null(al_tail(rs)) &&
-        al_equal(al_nth(int64_t{0}, al_head(rs)), pb) &&
-        (al_nth(int64_t{1}, al_head(rs)) == k));
-    }
-  );
+  const auto pc = al_get(ref, "pc");
+  const auto b = al_if((al_has(pc, bn) && (al_get(pc, bn) == int64_t{1})), [&]() { return xa_be_leaf_rw_blk(ref, bn); }, [&]() { return nullptr; });
+  const auto pr = al_if((al_truthy(b) && al_is_null(xa_be_leaf_rb_params(b))), [&]() { return al_get(ref, "preds"); }, [&]() { return nullptr; });
+  const auto pm = al_if((al_truthy(pr) && al_has(pr, bn)), [&]() { return al_get(pr, bn); }, [&]() { return nullptr; });
+  const auto rs = al_if((al_truthy(pm) && al_has(pm, pb)), [&]() { return xa_be_leaf_rw_refs_to(ref, bn); }, [&]() { return nullptr; });
+  return (al_is_pair(rs) &&
+    al_is_null(al_tail(rs)) &&
+    al_equal(al_nth(int64_t{0}, al_head(rs)), pb) &&
+    (al_nth(int64_t{1}, al_head(rs)) == k));
 }
 
 /// Retype parameter pn to type ty in the function parameter list and in its defining block's parameter list.

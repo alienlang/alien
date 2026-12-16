@@ -2639,27 +2639,10 @@ func xaAirRtStepExpr(_ form: Any?, _ kstk: Any?, _ st: Any?) -> Any? {
 
 /// Lowers the conversion, unary, ALU, comparison, select and fma expression ops of xa-air-rt-step-expr.
 private func xaAirRtStepExprAlu(_ hd: Any?, _ form: Any?, _ kstk: Any?, _ st: Any?) -> Any? {
-    if (hd == "val->i64" ||
-        hd == "i64->val" ||
-        hd == "ptr->i64" ||
-        hd == "i64->ptr" ||
-        hd == "fix-word" ||
-        hd == "neg" ||
-        hd == "not" ||
-        hd == "fsqrt" ||
-        hd == "ffloor" ||
-        hd == "fceil" ||
-        hd == "ftrunc" ||
-        hd == "i64->f64" ||
-        hd == "f64->i64" ||
-        hd == "f32->f64" ||
-        hd == "f64->f32" ||
-        hd == "popcnt" ||
-        hd == "popcnt-swar" ||
-        hd == "clz" ||
-        hd == "ctz" ||
-        hd == "bswap32" ||
-        hd == "bswap64") {
+    if (xaSetHas(
+        hd,
+        " val->i64 i64->val ptr->i64 i64->ptr fix-word neg not fsqrt ffloor fceil ftrunc i64->f64 f64->i64 f32->f64 f64->f32 popcnt popcnt-swar clz ctz bswap32 bswap64 "
+    )) != nil {
         return xaAirRtEvalArgs("unop", hd, [nth(1, form)], nil, kstk, st)
     } else if hd == "f64->bits" {
         return xaAirRtEvalArgs("ty-unop", ("l.bitcast", "i64"), [nth(1, form)], nil, kstk, st)

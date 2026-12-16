@@ -2775,23 +2775,25 @@ func xaBeX64PackNilRuns(ir any) any {
 // True when `tgt` is a zero-argument noreturn runtime trap symbol safe for per-function cold stub deduplication.
 // local
 func xaBeX64ZeroArgTrapP(tgt any) any {
-	return (stringp(tgt) &&
-		(alEqual(tgt, "rt_err_type") ||
-			alEqual(tgt, "rt_err_pair") ||
-			alEqual(tgt, "rt_err_not_num") ||
-			alEqual(tgt, "rt_err_not_str") ||
-			alEqual(tgt, "rt_err_not_vec") ||
-			alEqual(tgt, "rt_err_notfn") ||
-			alEqual(tgt, "rt_prim_oob") ||
-			alEqual(tgt, "rt_div_zero") ||
-			alEqual(tgt, "rt_err_arity") ||
-			alEqual(tgt, "rt_err_i64raw_ovf") ||
-			alEqual(tgt, "rt_sb_cap_err") ||
-			alEqual(tgt, "rt_sb_stack_err") ||
-			alEqual(tgt, "rt_err_match_arity") ||
-			alEqual(tgt, "rt_err_match_fail") ||
-			alEqual(tgt, "rt_sandbox_fuel_err") ||
-			alEqual(tgt, "rt_gc_oom")))
+	return alAnd(
+		stringp(tgt),
+		func() any {
+			return alAnd(
+				(alLen(tgt) >= 9),
+				func() any {
+					return alAnd(
+						stringEqAt(tgt, 0, "rt_"),
+						func() any {
+							return xaSetHas(
+								tgt,
+								" rt_err_type rt_err_pair rt_err_not_num rt_err_not_str rt_err_not_vec rt_err_notfn rt_prim_oob rt_div_zero rt_err_arity rt_err_i64raw_ovf rt_sb_cap_err rt_sb_stack_err rt_err_match_arity rt_err_match_fail rt_sandbox_fuel_err rt_gc_oom ",
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // Collect `(addr-m . br-m)` over `xs`: `addr-m` holds labels referenced by non-branch ops (`call`, `lea-rip`,
