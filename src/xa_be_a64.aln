@@ -136,7 +136,10 @@
 ;; Resolve an AIR function name to its AArch64 code label, defaulting to "xfn_<name>".
 (def xa-be-a64-fn-lbl (fname fn-lbl-map)
   (let ((h (if (null fn-lbl-map) nil (get fn-lbl-map fname))))
-    (if (null h) (cat "xfn_" fname) (nth 0 h))))
+    (cond
+      ((not (null h)) (nth 0 h))
+      ((and (stringp fname) (fx>= (len fname) 4) (string-eq-at fname 0 "xfn_")) fname)
+      (t (cat "xfn_" fname)))))
 
 ;; Tail-recursively copy elements of a vector into a list.
 (def (xa-be-a64-vec-to-list-loop a) ((v (vec a)) (i i64) (n i64) (acc (list a))) -> (list a)

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 172 fns, 0 structs | 10 effectful]
+// [Alien pure view (ts) | 174 fns, 0 structs | 10 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2261,94 +2261,47 @@ export function xaAirM4bRtShaniNeededP(rtNames: unknown): unknown {
 }
 
 /** Emit all mutable runtime global scalars, spinlocks, actor/pool/networking state, and CLI option slots for M4b. */
+// local
+function xaAirM4bParseUint(s: unknown, i: bigint, end: bigint, acc: bigint): unknown {
+  if ((i >= end)) {
+    return acc;
+  } else {
+    return xaAirM4bParseUint(s, al_wrap((i + 1n)), end, al_wrap((al_wrap((acc * 10n)) + al_wrap((al_at(s, i) - 48n)))));
+  }
+}
+
+// local
+function xaAirM4bRtDataFlat(s: unknown, i: bigint, n: bigint, acc: unknown): unknown {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    const sp = stringFind(s, " ", i);
+    const end = ((sp < 0n) ? n : sp);
+    const co = stringFind(s, ":", i);
+    if (((co < 0n) || (co >= end))) {
+      return xaAirM4bRtDataFlat(s, al_wrap((end + 1n)), n, xaRtDataQ(al_sub(s, i, end), 0n, acc));
+    } else {
+      const nm = al_sub(s, i, co);
+      const tag = al_at(s, al_wrap((co + 1n)));
+      const val = xaAirM4bParseUint(s, al_wrap((co + 2n)), end, 0n);
+      if ((tag === 117n)) {
+        return xaAirM4bRtDataFlat(s, al_wrap((end + 1n)), n, xaRtDataQ(nm, val, acc));
+      } else if ((tag === 109n)) {
+        return xaAirM4bRtDataFlat(s, al_wrap((end + 1n)), n, xaRtDataQ(nm, al_wrap((0n - val)), acc));
+      } else {
+        return xaAirM4bRtDataFlat(s, al_wrap((end + 1n)), n, xaAirM4bDataZ(nm, val, acc));
+      }
+    }
+  }
+}
+
 export function xaAirM4bRtDataScalars(acc: unknown): unknown {
-  const __th_1 = acc;
-  const __th_2 = xaRtDataQ("rt_cli_argc", 0n, __th_1);
-  const __th_3 = xaRtDataQ("rt_cli_argv", 0n, __th_2);
-  const __th_4 = xaRtDataQ("rt_cli_envp", 0n, __th_3);
-  const __th_5 = xaRtDataQ("rt_main_stk_limit", 0n, __th_4);
-  const __th_6 = xaRtDataQ("rt_const_frozen", 0n, __th_5);
-  const __th_7 = xaRtDataQ("rt_perm_lock", 0n, __th_6);
-  const __th_8 = xaRtDataQ("rt_perm_ptr", 0n, __th_7);
-  const __th_9 = xaRtDataQ("rt_perm_end", 0n, __th_8);
-  const __th_10 = xaRtDataQ("rt_sym_lock", 0n, __th_9);
-  const __th_11 = xaRtDataQ("rt_hash_seed", 0n, __th_10);
-  const __th_12 = xaRtDataQ("rt_semi_size", 33554432n, __th_11);
-  const __th_13 = xaRtDataQ("rt_multicore_active", 0n, __th_12);
-  const __th_14 = xaRtDataQ("rt_weak_swept", 0n, __th_13);
-  const __th_15 = xaRtDataQ("rt_node_id", 0n, __th_14);
-  const __th_16 = xaRtDataQ("rt_next_local_id", 2n, __th_15);
-  const __th_17 = xaRtDataQ("rt_ffi_handle_next_gen", 0n, __th_16);
-  const __th_18 = xaRtDataQ("rt_actor_lock", 0n, __th_17);
-  const __th_19 = xaRtDataQ("rt_mon_fl_lock", 0n, __th_18);
-  const __th_20 = xaRtDataQ("rt_mon_freelist", 0n, __th_19);
-  const __th_21 = xaRtDataQ("rt_msg_slab_lock", 0n, __th_20);
-  const __th_22 = xaRtDataQ("rt_msg_slab_head", 0n, __th_21);
-  const __th_23 = xaRtDataQ("rt_msg_slab_cnt", 0n, __th_22);
-  const __th_24 = xaRtDataQ("rt_xf_blk_lock", 0n, __th_23);
-  const __th_25 = xaAirM4bDataZ("rt_xf_blk_head", 40n, __th_24);
-  const __th_26 = xaAirM4bDataZ("rt_xf_blk_cnt", 40n, __th_25);
-  const __th_27 = xaRtDataQ("rt_dead_thr_lock", 0n, __th_26);
-  const __th_28 = xaRtDataQ("rt_dead_thr_head", 0n, __th_27);
-  const __th_29 = xaRtDataQ("rt_pool_lock", 0n, __th_28);
-  const __th_30 = xaRtDataQ("rt_pool_inited", 0n, __th_29);
-  const __th_31 = xaRtDataQ("rt_pool_nworkers", 0n, __th_30);
-  const __th_32 = xaRtDataQ("rt_pool_wake_seq", 0n, __th_31);
-  const __th_33 = xaRtDataQ("rt_pool_l0_lock", 0n, __th_32);
-  const __th_34 = xaRtDataQ("rt_pool_l0_job", 0n, __th_33);
-  const __th_35 = xaRtDataQ("rt_pool_l0_gen", 0n, __th_34);
-  const __th_36 = xaRtDataQ("rt_pool_l0_done", 0n, __th_35);
-  const __th_37 = xaRtDataQ("rt_pool_l0_scratch", 0n, __th_36);
-  const __th_38 = xaRtDataQ("rt_pool_l1_lock", 0n, __th_37);
-  const __th_39 = xaRtDataQ("rt_pool_l1_job", 0n, __th_38);
-  const __th_40 = xaRtDataQ("rt_pool_l1_done", 0n, __th_39);
-  const __th_41 = xaRtDataQ("rt_pool_l1_helpers", 0n, __th_40);
-  const __th_42 = xaRtDataQ("rt_pool_fut_lock", 0n, __th_41);
-  const __th_43 = xaRtDataQ("rt_pool_fut_ring", 0n, __th_42);
-  const __th_44 = xaRtDataQ("rt_pool_fut_head", 0n, __th_43);
-  const __th_45 = xaRtDataQ("rt_pool_fut_tail", 0n, __th_44);
-  const __th_46 = xaRtDataQ("rt_peer_lock", 0n, __th_45);
-  const __th_47 = xaRtDataQ("rt_listen_fd", -1n, __th_46);
-  const __th_48 = xaAirM4bDataEbReg(__th_47);
-  const __th_49 = xaRtDataQ("rt_ext_bytes_reg_ptr", 0n, __th_48);
-  const __th_50 = xaRtDataQ("rt_ext_bytes_state", 0n, __th_49);
-  const __th_51 = xaRtDataQ("rt_mut_bytes_gen", 0n, __th_50);
-  const __th_52 = xaRtDataQ("rt_listen_port", 0n, __th_51);
-  const __th_53 = xaRtDataQ("rt_tcp_conn_cnt", 0n, __th_52);
-  const __th_54 = xaRtDataQ("rt_remote_pend", 0n, __th_53);
-  const __th_55 = xaRtDataQ("rt_cpend_next", 0n, __th_54);
-  const __th_56 = xaRtDataQ("rt_hs_next", 0n, __th_55);
-  const __th_57 = xaRtDataQ("rt_ux_fd_lock", 0n, __th_56);
-  const __th_58 = xaRtDataQ("rt_ux_fd_generation", 0n, __th_57);
-  const __th_59 = xaRtDataQ("rt_shm_generation", 0n, __th_58);
-  const __th_60 = xaRtDataQ("rt_proc_lock", 0n, __th_59);
-  const __th_61 = xaRtDataQ("rt_proc_generation", 0n, __th_60);
-  const __th_62 = xaRtDataQ("rt_rl_stdin_poison", 0n, __th_61);
-  const __th_63 = xaRtDataQ("rt_media_hw_flags", 0n, __th_62);
-  const __th_64 = xaRtDataQ("rt_opt_sbworker", 0n, __th_63);
-  const __th_65 = xaRtDataQ("m4b_opt_call_cstr", 0n, __th_64);
-  const __th_66 = xaRtDataQ("m4b_opt_out_cstr", 0n, __th_65);
-  const __th_67 = xaRtDataQ("m4b_opt_outelf_cstr", 0n, __th_66);
-  const __th_68 = xaRtDataQ("m4b_opt_outelfhex_cstr", 0n, __th_67);
-  const __th_69 = xaRtDataQ("m4b_opt_jit_cstr", 0n, __th_68);
-  const __th_70 = xaRtDataQ("m4b_opt_bench", 0n, __th_69);
-  const __th_71 = xaRtDataQ("m4b_opt_gcstats", 0n, __th_70);
-  const __th_72 = xaRtDataQ("m4b_opt_raw", 0n, __th_71);
-  const __th_73 = xaRtDataQ("m4b_opt_fmtprog", 0n, __th_72);
-  const __th_74 = xaRtDataQ("m4b_opt_profile", 0n, __th_73);
-  const __th_75 = xaRtDataQ("m4b_opt_profjson", 0n, __th_74);
-  const __th_76 = xaRtDataQ("m4b_opt_compd", 0n, __th_75);
-  const __th_77 = xaRtDataQ("m4b_opt_rinit", 0n, __th_76);
-  const __th_78 = xaRtDataQ("m4b_opt_rstep", 0n, __th_77);
-  const __th_79 = xaRtDataQ("m4b_opt_rreply", 0n, __th_78);
-  const __th_80 = xaRtDataQ("m4b_opt_tsep", 0n, __th_79);
-  const __th_81 = xaRtDataQ("m4b_opt_sfile", 0n, __th_80);
-  const __th_82 = xaAirM4bRtDataFpxFlags(__th_81);
-  const __th_83 = xaRtDataQ("rt_has_sha_ni", 0n, __th_82);
-  const __th_84 = xaRtDataQ("rt_has_sse42", 0n, __th_83);
-  const __th_85 = xaRtDataQ("rt_nur_rsv_base", 0n, __th_84);
-  const __th_86 = xaRtDataQ("rt_nur_rsv_end", 0n, __th_85);
-  return xaRtDataQ("rt_arena_epoch_gen", 0n, __th_86);
+  const s1 = "rt_cli_argc rt_cli_argv rt_cli_envp rt_main_stk_limit rt_const_frozen rt_perm_lock rt_perm_ptr rt_perm_end rt_sym_lock rt_hash_seed rt_semi_size:u33554432 rt_multicore_active rt_weak_swept rt_node_id rt_next_local_id:u2 rt_ffi_handle_next_gen rt_actor_lock rt_mon_fl_lock rt_mon_freelist rt_msg_slab_lock rt_msg_slab_head rt_msg_slab_cnt rt_xf_blk_lock rt_xf_blk_head:z40 rt_xf_blk_cnt:z40 rt_dead_thr_lock rt_dead_thr_head rt_pool_lock rt_pool_inited rt_pool_nworkers rt_pool_wake_seq rt_pool_l0_lock rt_pool_l0_job rt_pool_l0_gen rt_pool_l0_done rt_pool_l0_scratch rt_pool_l1_lock rt_pool_l1_job rt_pool_l1_done rt_pool_l1_helpers rt_pool_fut_lock rt_pool_fut_ring rt_pool_fut_head rt_pool_fut_tail rt_peer_lock rt_listen_fd:m1 ";
+  const a1 = xaAirM4bDataEbReg(xaAirM4bRtDataFlat(s1, 0n, al_len(s1), acc));
+  const s2 = "rt_ext_bytes_reg_ptr rt_ext_bytes_state rt_mut_bytes_gen rt_listen_port rt_tcp_conn_cnt rt_remote_pend rt_cpend_next rt_hs_next rt_ux_fd_lock rt_ux_fd_generation rt_shm_generation rt_proc_lock rt_proc_generation rt_rl_stdin_poison rt_media_hw_flags rt_opt_sbworker m4b_opt_call_cstr m4b_opt_out_cstr m4b_opt_outelf_cstr m4b_opt_outelfhex_cstr m4b_opt_jit_cstr m4b_opt_bench m4b_opt_gcstats m4b_opt_raw m4b_opt_fmtprog m4b_opt_profile m4b_opt_profjson m4b_opt_compd m4b_opt_rinit m4b_opt_rstep m4b_opt_rreply m4b_opt_tsep m4b_opt_sfile ";
+  const a2 = xaAirM4bRtDataFpxFlags(xaAirM4bRtDataFlat(s2, 0n, al_len(s2), a1));
+  const s3 = "rt_has_sha_ni rt_has_sse42 rt_nur_rsv_base rt_nur_rsv_end rt_arena_epoch_gen ";
+  return xaAirM4bRtDataFlat(s3, 0n, al_len(s3), a2);
 }
 
 /** Pack byte-addressed CLI C strings without inter-string padding; tagged diagnostics still self-align. */

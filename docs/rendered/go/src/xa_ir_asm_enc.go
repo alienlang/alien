@@ -465,7 +465,7 @@ func xaInstSize(ins any, pos any) any {
 		} else {
 			return 6
 		}
-	case 163:
+	case 56, 163:
 		if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
 			return 3
 		} else {
@@ -477,7 +477,7 @@ func xaInstSize(ins any, pos any) any {
 		} else {
 			return 2
 		}
-	case 1, 22, 23, 24, 25, 26, 27, 28, 29, 30, 55, 56, 57, 58, 61, 62, 63, 64, 65, 66, 67, 182, 244:
+	case 1, 22, 23, 24, 25, 26, 27, 28, 29, 30, 55, 57, 58, 61, 62, 63, 64, 65, 66, 67, 182, 244:
 		return 3
 	default:
 		return xaX64MirUnknownErr(alHead(ins))
@@ -1667,11 +1667,16 @@ func xaEncJccRaw(cc any, lbl any, vaddr any, lbls any, acc any) any {
 	return xaEncJccDst(cc, lbl, xaLookupLabel(lbl, lbls), vaddr, acc)
 }
 
-// Encode a 32-bit zero-extending mov r32, r32 (REX 0x89 ModRM).
+// Encode a 32-bit zero-extending mov r32, r32 (optional REX 0x89 ModRM; omits REX when both regs < 8).
 func xaEncMovrr32Raw(dst any, src any, acc any) any {
-	rex := xaRex(0, xaRegHi(src), 0, xaRegHi(dst))
+	r := xaRegHi(src)
+	b := xaRegHi(dst)
 	mrm := xaModrm(3, xaRegLo(src), xaRegLo(dst))
-	return alCons(xaPk3(rex, 137, mrm), acc)
+	if ((r | b) == 0) {
+		return alCons(xaPk2(137, mrm), acc)
+	} else {
+		return alCons(xaPk3(xaRex(0, r, 0, b), 137, mrm), acc)
+	}
 }
 
 // Emit a 32-bit XOR with only the REX bits needed to address extended registers.

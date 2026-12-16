@@ -1311,12 +1311,20 @@ xa_be_x64_emit_cc_br(Cc, Bid, Tbref0, Fbref0, NextBid, AirFn, Ctx, St) ->
     TLh = case (Tbid =:= Bid) of
         AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
         _ ->
-            xa_be_x64_blk_lh_p(AirFn, Tbid)
+            case al_truthy(xa_be_x64_blk_lh_p(AirFn, Tbid)) of
+                true ->
+                    (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(xa_air_v_blk_at(xa_air_fn_blocks(AirFn), Tbid)), "cold")));
+                false -> nil
+            end
     end,
     FLh = case (Fbid =:= Bid) of
         AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
         _ ->
-            xa_be_x64_blk_lh_p(AirFn, Fbid)
+            case al_truthy(xa_be_x64_blk_lh_p(AirFn, Fbid)) of
+                true ->
+                    (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(xa_air_v_blk_at(xa_air_fn_blocks(AirFn), Fbid)), "cold")));
+                false -> nil
+            end
     end,
     InvCc = xa_be_x64_invert_cc(Cc),
     case ((not al_truthy(TecP)) andalso (not al_truthy(FecP))) of
@@ -2028,8 +2036,9 @@ xa_be_x64_fusible_br_kind(Insts, Ni, Term, UseCntM, AirFn, Ctx, FromBjoinP) ->
                                         al_null(al_cdr(Ldsts)) andalso
                                         (xa_air_v_dst_name(al_car(Ldsts)) =:= Cname)) of
                                         true ->
-                                            case ((Ni >= 2) andalso
-                                                (not al_null(xa_be_x64_and_test_info(
+                                            case ((Ni >= 3) andalso
+                                                (not al_null(xa_be_x64_bt_test_info(
+                                                    xa_air_v_inst_at(Insts, al_wrap((Ni - 3))),
                                                     xa_air_v_inst_at(Insts, al_wrap((Ni - 2))),
                                                     LastIns,
                                                     UseCntM,
@@ -2037,8 +2046,19 @@ xa_be_x64_fusible_br_kind(Insts, Ni, Term, UseCntM, AirFn, Ctx, FromBjoinP) ->
                                                     al_at(Ctx, 3),
                                                     al_at(Ctx, 4)
                                                 )))) of
-                                                true -> 2;
-                                                false -> 1
+                                                true -> 4;
+                                                false -> case ((Ni >= 2) andalso
+                                                    (not al_null(xa_be_x64_and_test_info(
+                                                        xa_air_v_inst_at(Insts, al_wrap((Ni - 2))),
+                                                        LastIns,
+                                                        UseCntM,
+                                                        al_at(Ctx, 2),
+                                                        al_at(Ctx, 3),
+                                                        al_at(Ctx, 4)
+                                                    )))) of
+                                                    true -> 2;
+                                                    false -> 1
+                                                end
                                             end;
                                         false -> 0
                                     end;
@@ -4052,17 +4072,21 @@ xa_be_x64_lower_blks_loop(Ord, AirFn, Ctx, St) ->
             Term = xa_be_x64_norm_term_bjoin(OrigTerm, al_at(Ctx, 9)),
             FromBjoinP = (not (Term =:= OrigTerm)),
             Fkind = xa_be_x64_fusible_br_kind(Insts, Ni, Term, al_at(Ctx, 8), AirFn, Ctx, FromBjoinP),
-            EmitN = case ((Fkind =:= 2) orelse (Fkind =:= 3)) of
-                true -> al_wrap((Ni - 2));
-                false -> case (Fkind =:= 1) of
-                    true -> al_wrap((Ni - 1));
-                    false -> Ni
+            EmitN = case (Fkind =:= 4) of
+                true -> al_wrap((Ni - 3));
+                false -> case ((Fkind =:= 2) orelse (Fkind =:= 3)) of
+                    true -> al_wrap((Ni - 2));
+                    false -> case (Fkind =:= 1) of
+                        true -> al_wrap((Ni - 1));
+                        false -> Ni
+                    end
                 end
             end,
             St2 = xa_be_x64_lower_blk_insts(Insts, 0, EmitN, Bstart, AirFn, Ctx, St1),
-            St3 = case (Fkind =:= 3) of
-                true -> xa_be_x64_lower_fused_wr_br(
+            St3 = case (Fkind =:= 4) of
+                true -> xa_be_x64_lower_fused_bt_br(
                     Bid,
+                    xa_air_v_inst_at(Insts, al_wrap((Ni - 3))),
                     xa_air_v_inst_at(Insts, al_wrap((Ni - 2))),
                     xa_air_v_inst_at(Insts, al_wrap((Ni - 1))),
                     Term,
@@ -4071,8 +4095,8 @@ xa_be_x64_lower_blks_loop(Ord, AirFn, Ctx, St) ->
                     Ctx,
                     St2
                 );
-                false -> case (Fkind =:= 2) of
-                    true -> xa_be_x64_lower_fused_and_br(
+                false -> case (Fkind =:= 3) of
+                    true -> xa_be_x64_lower_fused_wr_br(
                         Bid,
                         xa_air_v_inst_at(Insts, al_wrap((Ni - 2))),
                         xa_air_v_inst_at(Insts, al_wrap((Ni - 1))),
@@ -4082,9 +4106,10 @@ xa_be_x64_lower_blks_loop(Ord, AirFn, Ctx, St) ->
                         Ctx,
                         St2
                     );
-                    false -> case (Fkind =:= 1) of
-                        true -> xa_be_x64_lower_fused_br(
+                    false -> case (Fkind =:= 2) of
+                        true -> xa_be_x64_lower_fused_and_br(
                             Bid,
+                            xa_air_v_inst_at(Insts, al_wrap((Ni - 2))),
                             xa_air_v_inst_at(Insts, al_wrap((Ni - 1))),
                             Term,
                             NextBid,
@@ -4092,7 +4117,18 @@ xa_be_x64_lower_blks_loop(Ord, AirFn, Ctx, St) ->
                             Ctx,
                             St2
                         );
-                        false -> xa_be_x64_lower_term(Bid, Term, NextBid, AirFn, Ctx, St2)
+                        false -> case (Fkind =:= 1) of
+                            true -> xa_be_x64_lower_fused_br(
+                                Bid,
+                                xa_air_v_inst_at(Insts, al_wrap((Ni - 1))),
+                                Term,
+                                NextBid,
+                                AirFn,
+                                Ctx,
+                                St2
+                            );
+                            false -> xa_be_x64_lower_term(Bid, Term, NextBid, AirFn, Ctx, St2)
+                        end
                     end
                 end
             end,
@@ -5362,73 +5398,108 @@ xa_be_x64_up_walk(Xs, Smin, Ks, Sm, Acc) ->
                                 )
                             end
                         end;
-                        false -> case ((Op =:= 1) andalso
-                            (not (al_nth(1, Ins) =:= 4)) andalso
-                            (not (al_nth(1, Ins) =:= 5)) andalso
-                            (not (al_nth(2, Ins) =:= 4)) andalso
-                            (not (al_nth(2, Ins) =:= 5)) andalso
-                            (not (al_nth(1, Ins) =:= al_nth(2, Ins))) andalso
+                        false -> case ((Smin < 0) andalso
+                            (Op =:= 3) andalso
+                            (al_nth(1, Ins) =:= 5) andalso
+                            (al_nth(2, Ins) < -8) andalso
+                            (al_nth(2, Ins) >= Smin) andalso
+                            (not (al_nth(3, Ins) =:= 4)) andalso
+                            (not (al_nth(3, Ins) =:= 5)) andalso
                             (is_list(R1) andalso R1 =/= []) andalso
-                            (al_car(al_car(R1)) =:= 1) andalso
-                            (al_nth(2, al_car(R1)) =:= al_nth(1, Ins)) andalso
-                            (not (al_nth(1, al_car(R1)) =:= 4)) andalso
-                            (not (al_nth(1, al_car(R1)) =:= 5)) andalso
-                            (not (al_nth(1, al_car(R1)) =:= al_nth(2, Ins)))) of
-                            true -> M2 = [1, al_nth(1, al_car(R1)), al_nth(2, Ins)],
-                            Sm1 = xa_be_x64_up_next_sm(M2, 1, Smin, xa_be_x64_up_next_sm(Ins, 1, Smin, Sm)),
-                            xa_be_x64_up_walk(al_cdr(R1), Smin, Ks, Sm1, [M2 | al_cons(Ins, Acc)]);
-                            false -> case (((Op =:= 5) orelse (Op =:= 6)) andalso
-                                al_truthy(xa_be_x64_invertible_cc_p(al_nth(1, Ins))) andalso
+                            (al_car(al_car(R1)) =:= 2) andalso
+                            (al_nth(1, al_car(R1)) =:= al_nth(3, Ins)) andalso
+                            (al_nth(2, al_car(R1)) =:= 5) andalso
+                            (not (al_nth(3, al_car(R1)) =:= al_nth(2, Ins))) andalso
+                            al_pairp(al_cdr(R1)) andalso
+                            (al_car(al_car(al_cdr(R1))) =:= 2) andalso
+                            (al_nth(2, al_car(al_cdr(R1))) =:= 5) andalso
+                            (al_nth(3, al_car(al_cdr(R1))) =:= al_nth(2, Ins)) andalso
+                            (not (al_nth(1, al_car(al_cdr(R1))) =:= 4)) andalso
+                            (not (al_nth(1, al_car(al_cdr(R1))) =:= 5)) andalso
+                            (not (al_nth(1, al_car(al_cdr(R1))) =:= al_nth(3, Ins)))) of
+                            true -> M1 = [1, al_nth(1, al_car(al_cdr(R1))), al_nth(3, Ins)],
+                            Ks1 = xa_be_x64_up_next_ks(
+                                al_car(R1),
+                                2,
+                                Smin,
+                                xa_be_x64_up_next_ks(M1, 1, Smin, xa_be_x64_up_next_ks(Ins, 3, Smin, Ks, Acc), Acc),
+                                Acc
+                            ),
+                            Sm1 = xa_be_x64_up_next_sm(
+                                al_car(R1),
+                                2,
+                                Smin,
+                                xa_be_x64_up_next_sm(M1, 1, Smin, xa_be_x64_up_next_sm(Ins, 3, Smin, Sm))
+                            ),
+                            xa_be_x64_up_walk(al_cdr(al_cdr(R1)), Smin, Ks1, Sm1, [al_car(R1) | [M1 | al_cons(Ins, Acc)]]);
+                            false -> case ((Op =:= 1) andalso
+                                (not (al_nth(1, Ins) =:= 4)) andalso
+                                (not (al_nth(1, Ins) =:= 5)) andalso
+                                (not (al_nth(2, Ins) =:= 4)) andalso
+                                (not (al_nth(2, Ins) =:= 5)) andalso
+                                (not (al_nth(1, Ins) =:= al_nth(2, Ins))) andalso
                                 (is_list(R1) andalso R1 =/= []) andalso
-                                (al_car(al_car(R1)) =:= 7) andalso
-                                al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(1, al_car(R1)))) andalso
-                                al_pairp(al_cdr(R1)) andalso
-                                (al_car(al_car(al_cdr(R1))) =:= 0) andalso
-                                (al_nth(1, al_car(al_cdr(R1))) =:= al_nth(2, Ins))) of
-                                true -> xa_be_x64_up_walk(
-                                    al_cdr(R1),
-                                    Smin,
-                                    Ks,
-                                    Sm,
-                                    al_cons([5, xa_be_x64_invert_cc(al_nth(1, Ins)), al_nth(1, al_car(R1))], Acc)
-                                );
-                                false -> case ((Op =:= 7) andalso
+                                (al_car(al_car(R1)) =:= 1) andalso
+                                (al_nth(2, al_car(R1)) =:= al_nth(1, Ins)) andalso
+                                (not (al_nth(1, al_car(R1)) =:= 4)) andalso
+                                (not (al_nth(1, al_car(R1)) =:= 5)) andalso
+                                (not (al_nth(1, al_car(R1)) =:= al_nth(2, Ins)))) of
+                                true -> M2 = [1, al_nth(1, al_car(R1)), al_nth(2, Ins)],
+                                Sm1_1 = xa_be_x64_up_next_sm(M2, 1, Smin, xa_be_x64_up_next_sm(Ins, 1, Smin, Sm)),
+                                xa_be_x64_up_walk(al_cdr(R1), Smin, Ks, Sm1_1, [M2 | al_cons(Ins, Acc)]);
+                                false -> case (((Op =:= 5) orelse (Op =:= 6)) andalso
+                                    al_truthy(xa_be_x64_invertible_cc_p(al_nth(1, Ins))) andalso
                                     (is_list(R1) andalso R1 =/= []) andalso
-                                    (al_car(al_car(R1)) =:= 0) andalso
-                                    (al_nth(1, al_car(R1)) =:= al_nth(1, Ins))) of
-                                    true -> xa_be_x64_up_walk(R1, Smin, Ks, Sm, Acc);
-                                    false -> case ((is_list(R1) andalso R1 =/= []) andalso
-                                        al_pairp(al_cdr(R1)) andalso
-                                        ((al_car(al_car(al_cdr(R1))) =:= 5) orelse (al_car(al_car(al_cdr(R1))) =:= 6)) andalso
-                                        al_truthy(xa_be_x64_up_cmp_indep_p(Ins, al_car(R1)))) of
-                                        true -> Ks1 = case (Smin =:= 0) of
-                                            true -> nil;
-                                            false -> xa_be_x64_up_next_ks(al_car(R1), al_car(al_car(R1)), Smin, Ks, Acc)
-                                        end,
-                                        Sm1_1 = case (Smin =:= 0) of
-                                            true -> nil;
-                                            false -> xa_be_x64_up_next_sm(al_car(R1), al_car(al_car(R1)), Smin, Sm)
-                                        end,
-                                        xa_be_x64_up_walk(
-                                            al_cdr(al_cdr(R1)),
-                                            Smin,
-                                            Ks1,
-                                            Sm1_1,
-                                            [al_car(al_cdr(R1)) | [Ins | al_cons(al_car(R1), Acc)]]
-                                        );
-                                        false -> xa_be_x64_up_walk(
-                                            R1,
-                                            Smin,
-                                            case (Smin =:= 0) of
+                                    (al_car(al_car(R1)) =:= 7) andalso
+                                    al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(1, al_car(R1)))) andalso
+                                    al_pairp(al_cdr(R1)) andalso
+                                    (al_car(al_car(al_cdr(R1))) =:= 0) andalso
+                                    (al_nth(1, al_car(al_cdr(R1))) =:= al_nth(2, Ins))) of
+                                    true -> xa_be_x64_up_walk(
+                                        al_cdr(R1),
+                                        Smin,
+                                        Ks,
+                                        Sm,
+                                        al_cons([5, xa_be_x64_invert_cc(al_nth(1, Ins)), al_nth(1, al_car(R1))], Acc)
+                                    );
+                                    false -> case ((Op =:= 7) andalso
+                                        (is_list(R1) andalso R1 =/= []) andalso
+                                        (al_car(al_car(R1)) =:= 0) andalso
+                                        (al_nth(1, al_car(R1)) =:= al_nth(1, Ins))) of
+                                        true -> xa_be_x64_up_walk(R1, Smin, Ks, Sm, Acc);
+                                        false -> case ((is_list(R1) andalso R1 =/= []) andalso
+                                            al_pairp(al_cdr(R1)) andalso
+                                            ((al_car(al_car(al_cdr(R1))) =:= 5) orelse (al_car(al_car(al_cdr(R1))) =:= 6)) andalso
+                                            al_truthy(xa_be_x64_up_cmp_indep_p(Ins, al_car(R1)))) of
+                                            true -> Ks1_1 = case (Smin =:= 0) of
                                                 true -> nil;
-                                                false -> xa_be_x64_up_next_ks(Ins, Op, Smin, Ks, Acc)
+                                                false -> xa_be_x64_up_next_ks(al_car(R1), al_car(al_car(R1)), Smin, Ks, Acc)
                                             end,
-                                            case (Smin =:= 0) of
+                                            Sm1_2 = case (Smin =:= 0) of
                                                 true -> nil;
-                                                false -> xa_be_x64_up_next_sm(Ins, Op, Smin, Sm)
+                                                false -> xa_be_x64_up_next_sm(al_car(R1), al_car(al_car(R1)), Smin, Sm)
                                             end,
-                                            al_cons(Ins, Acc)
-                                        )
+                                            xa_be_x64_up_walk(
+                                                al_cdr(al_cdr(R1)),
+                                                Smin,
+                                                Ks1_1,
+                                                Sm1_2,
+                                                [al_car(al_cdr(R1)) | [Ins | al_cons(al_car(R1), Acc)]]
+                                            );
+                                            false -> xa_be_x64_up_walk(
+                                                R1,
+                                                Smin,
+                                                case (Smin =:= 0) of
+                                                    true -> nil;
+                                                    false -> xa_be_x64_up_next_ks(Ins, Op, Smin, Ks, Acc)
+                                                end,
+                                                case (Smin =:= 0) of
+                                                    true -> nil;
+                                                    false -> xa_be_x64_up_next_sm(Ins, Op, Smin, Sm)
+                                                end,
+                                                al_cons(Ins, Acc)
+                                            )
+                                        end
                                     end
                                 end
                             end

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 139 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 141 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3212,6 +3212,7 @@ fn xa_be_x64_pp_st32_disps(xs: Val, m: Val) -> Val {
 fn xa_be_x64_pp_try_movsxd_rm32(ins: Val, r1: Val, lt_m: Val, st32_m: Val, no_mv_ret_p: Val) -> Val {
     if ((!pairp(r1)) ||
         (nth(2, ins) == 5) ||
+        al_eq(st32_m, sym("has-vol")) ||
         ((!st32_m.is_none()) && st32_m.contains_key(nth(3, ins)))) {
         None
     } else {
@@ -3421,8 +3422,8 @@ fn xa_be_x64_pp_try_st32_fwd(ins: Val, op: i64, r1: Val, lt_m: Val, no_mv_ret_p:
 ///        and `t` & flags are dead after `cmovcc` -> `cmp; (140 cc' d); (141 d)` (`setcc` + `movzx`, freeing `t`!).
 ///   (30) Same-address 32-bit store-to-load forwarding across `(43)->(42|120)` and `(136)->(135|261)`.
 // local
-fn xa_be_x64_pp_try_r25_26(ins: Val, op: i64, r1: Val, lt_m: Val, lpos_m: Val, cur_i: i64, no_mv_ret_p: Val) -> Val {
-    if ((op == 43) || (op == 136)) {
+fn xa_be_x64_pp_try_r25_26(ins: Val, op: i64, r1: Val, lt_m: Val, st32_m: Val, lpos_m: Val, cur_i: i64, no_mv_ret_p: Val) -> Val {
+    if (((op == 43) || (op == 136)) && (!st32_m.is_none()) && (!(al_eq(st32_m, sym("has-vol"))))) {
         xa_be_x64_pp_try_st32_fwd(ins, op, r1, lt_m, no_mv_ret_p)
     } else if ((op == 1) && pairp(r1) && (head(head(r1)) == 31)) {
         xa_be_x64_pp_try_bt_mask(ins, r1, lt_m, no_mv_ret_p)
@@ -3616,7 +3617,7 @@ fn xa_be_x64_pp_try_r25_26(ins: Val, op: i64, r1: Val, lt_m: Val, lpos_m: Val, c
 
 pub fn xa_be_x64_pp_try_r2_ex3(ins: Val, r1: Val, lt_m: Val, ref_m: Val, st32_m: Val, lpos_m: Val, cur_i: i64, no_mv_ret_p: Val) -> Val {
     let op = head(ins);
-    let m25 = xa_be_x64_pp_try_r25_26(ins, op, r1, lt_m, lpos_m, cur_i, no_mv_ret_p);
+    let m25 = xa_be_x64_pp_try_r25_26(ins, op, r1, lt_m, st32_m, lpos_m, cur_i, no_mv_ret_p);
     if (!m25.is_none()) {
         m25
     } else if (((op == 5) || (op == 6)) &&
@@ -3967,6 +3968,84 @@ pub fn xa_be_x64_pp_try_r2_ex3(ins: Val, r1: Val, lt_m: Val, ref_m: Val, st32_m:
         (head(r1) == vec![141, nth(2, ins)])) {
         xa_be_x64_pp_try_setcc_gap_cmov(nth(1, ins), nth(2, ins), tail(r1), None, 0, lt_m, no_mv_ret_p)
     } else {
+        xa_be_x64_pp_try_r2_extra(ins, op, r1, lt_m, no_mv_ret_p)
+    }
+}
+
+/// Secondary R2 peephole rules (25..29): bitfield extract `mov32; shr`, low-byte `movzx`, dead byte-store copy/mask,
+/// and commutative ALU + dead-dst copy folding.
+// local
+fn xa_be_x64_pp_try_r2_extra(ins: Val, op: i64, r1: Val, lt_m: Val, no_mv_ret_p: Val) -> Val {
+    if ((op == 1) &&
+        (!(nth(1, ins) == 4)) &&
+        (!(nth(1, ins) == 5)) &&
+        (!(nth(2, ins) == 4)) &&
+        (!(nth(2, ins) == 5)) &&
+        pairp(r1) &&
+        (head(head(r1)) == 35) &&
+        (nth(1, head(r1)) == nth(1, ins)) &&
+        pairp(tail(r1)) &&
+        (head(head(tail(r1))) == 31) &&
+        (nth(1, head(tail(r1))) == nth(1, ins)) &&
+        numberp(nth(2, head(r1))) &&
+        (nth(2, head(r1)) >= 1) &&
+        (nth(2, head(r1)) <= 31) &&
+        numberp(nth(2, head(tail(r1)))) &&
+        (nth(2, head(tail(r1))) == al_wrap((al_wrap((1 << (al_wrap((32 - nth(2, head(r1)))) & 63))) - 1))) &&
+        al_truthy(&(xa_be_x64_pp_r2_flags_dead_lt_p(tail(tail(r1)), lt_m, 96)))) {
+        cons(
+            vec![vec![35, nth(1, ins), nth(2, head(r1))], vec![56, nth(1, ins), nth(2, ins)]],
+            tail(tail(r1))
+        )
+    } else if ((op == 35) &&
+        (!(nth(1, ins) == 4)) &&
+        (!(nth(1, ins) == 5)) &&
+        pairp(r1) &&
+        (head(head(r1)) == 31) &&
+        (nth(1, head(r1)) == nth(1, ins)) &&
+        numberp(nth(2, ins)) &&
+        (nth(2, ins) >= 1) &&
+        (nth(2, ins) <= 31) &&
+        numberp(nth(2, head(r1))) &&
+        (nth(2, head(r1)) == al_wrap((al_wrap((1 << (al_wrap((32 - nth(2, ins))) & 63))) - 1))) &&
+        al_truthy(&(xa_be_x64_pp_r2_flags_dead_lt_p(tail(r1), lt_m, 96)))) {
+        cons(vec![vec![35, nth(1, ins), nth(2, ins)], vec![56, nth(1, ins), nth(1, ins)]], tail(r1))
+    } else if ((op == 31) &&
+        (nth(2, ins) == 255) &&
+        (!(nth(1, ins) == 4)) &&
+        (!(nth(1, ins) == 5)) &&
+        al_truthy(&(xa_be_x64_pp_r2_flags_dead_lt_p(r1, lt_m, 96)))) {
+        cons(vec![vec![141, nth(1, ins)]], r1)
+    } else if ((op == 141) &&
+        pairp(r1) &&
+        (head(head(r1)) == 39) &&
+        (nth(3, head(r1)) == nth(1, ins)) &&
+        (!(nth(1, head(r1)) == nth(1, ins))) &&
+        al_truthy(&(xa_be_x64_pp_r2_dead_sr_p(nth(1, ins), tail(r1), lt_m, no_mv_ret_p, 64)))) {
+        cons(vec![head(r1)], tail(r1))
+    } else if (((op == 23) || (op == 25) || (op == 26) || (op == 27)) &&
+        pairp(r1) &&
+        (head(head(r1)) == 1) &&
+        (nth(1, head(r1)) == nth(2, ins)) &&
+        (nth(2, head(r1)) == nth(1, ins)) &&
+        (!(nth(1, ins) == nth(2, ins))) &&
+        (!(nth(1, ins) == 4)) &&
+        (!(nth(1, ins) == 5)) &&
+        (!(nth(2, ins) == 4)) &&
+        (!(nth(2, ins) == 5)) &&
+        al_truthy(&(xa_be_x64_pp_r2_dead_sr_p(nth(1, ins), tail(r1), lt_m, no_mv_ret_p, 64)))) {
+        cons(vec![vec![op, nth(2, ins), nth(1, ins)]], tail(r1))
+    } else if ((op == 1) &&
+        pairp(r1) &&
+        (head(head(r1)) == 141) &&
+        (nth(1, head(r1)) == nth(1, ins)) &&
+        pairp(tail(r1)) &&
+        (head(head(tail(r1))) == 39) &&
+        (nth(3, head(tail(r1))) == nth(1, ins)) &&
+        (!(nth(1, head(tail(r1))) == nth(1, ins))) &&
+        al_truthy(&(xa_be_x64_pp_r2_dead_sr_p(nth(1, ins), tail(tail(r1)), lt_m, no_mv_ret_p, 64)))) {
+        cons(vec![vec![39, nth(1, head(tail(r1))), nth(2, head(tail(r1))), nth(2, ins)]], tail(tail(r1)))
+    } else {
         None
     }
 }
@@ -4314,6 +4393,16 @@ fn xa_be_x64_pp_r2_dead_wl(r: i64, xs: Val, wl: Val, seen: Val, lt_m: Val, singl
                 } else {
                     xa_be_x64_pp_r2_dead_wl(r, tail(xs), cons(t1, wl), map_put(seen, lbl, true), lt_m, single_ret_p, al_wrap((fuel - 1)))
                 }
+            }
+        } else if ((op == 9) &&
+            (r == 0) &&
+            stringp(nth(1, ins)) &&
+            ((nth(1, ins)).len() >= 4) &&
+            al_truthy(&(string_eq_at(nth(1, ins), 0, "xfn_")))) {
+            if wl.is_none() {
+                true
+            } else {
+                xa_be_x64_pp_r2_dead_wl(r, head(wl), tail(wl), seen, lt_m, single_ret_p, al_wrap((fuel - 1)))
             }
         } else if ((op == 5) || (op == 6) || (op == 9)) {
             None
@@ -5177,7 +5266,8 @@ pub fn xa_be_x64_lv_fold_bt_mask(ins: Val, rem: Val, out: Val, out_lives: Val, l
     }
 }
 
-pub fn xa_be_x64_pp_r2_pass_ex4(ir: Val, no_mv_ret_p: Val, unref_ok_p: Val, hb_lbl_ok_p: Val) -> Val {
+/// Run R2 x86-64 MIR peephole passes (with `has-vol-p` disabling 32-bit store-to-load forwarding in MMIO functions).
+pub fn xa_be_x64_pp_r2_pass_ex5(ir: Val, no_mv_ret_p: Val, unref_ok_p: Val, hb_lbl_ok_p: Val, has_vol_p: Val) -> Val {
     if (ir.is_none() || al_truthy(&(xa_be_x64_lv_has_lcall_p(ir, None, None)))) {
         ir
     } else {
@@ -5187,7 +5277,11 @@ pub fn xa_be_x64_pp_r2_pass_ex4(ir: Val, no_mv_ret_p: Val, unref_ok_p: Val, hb_l
         } else {
             xa_be_x64_pp_ref_lbls(ir, HashMap::new())
         };
-        let st1 = xa_be_x64_pp_st32_disps(ir, HashMap::new());
+        let st1 = if al_truthy(&(has_vol_p)) {
+            sym("has-vol")
+        } else {
+            xa_be_x64_pp_st32_disps(ir, HashMap::new())
+        };
         let pm1 = xa_be_x64_pp_lbl_pos(ir, 0, HashMap::new());
         let lp1 = cons(pm1, xa_be_x64_pp_bk_hdrs(ir, 0, pm1, HashMap::new()));
         let r1 = xa_be_x64_pp_r2_loop_ex3(ir, lt1, rf1, st1, lp1, 0, no_mv_ret_p, None, None);
@@ -5201,7 +5295,11 @@ pub fn xa_be_x64_pp_r2_pass_ex4(ir: Val, no_mv_ret_p: Val, unref_ok_p: Val, hb_l
                 } else {
                     xa_be_x64_pp_ref_lbls(ir1, HashMap::new())
                 };
-                let st2 = xa_be_x64_pp_st32_disps(ir1, HashMap::new());
+                let st2 = if al_truthy(&(has_vol_p)) {
+                    sym("has-vol")
+                } else {
+                    xa_be_x64_pp_st32_disps(ir1, HashMap::new())
+                };
                 let pm2 = xa_be_x64_pp_lbl_pos(ir1, 0, HashMap::new());
                 let lp2 = cons(pm2, xa_be_x64_pp_bk_hdrs(ir1, 0, pm2, HashMap::new()));
                 let r2 = xa_be_x64_pp_r2_loop_ex3(ir1, xa_be_x64_pp_lbl_tails(ir1, HashMap::new()), rf2, st2, lp2, 0, no_mv_ret_p, None, None);
@@ -5216,6 +5314,11 @@ pub fn xa_be_x64_pp_r2_pass_ex4(ir: Val, no_mv_ret_p: Val, unref_ok_p: Val, hb_l
         let ir_hc = xa_be_x64_pp_hoist_cmov_consts(ir_hb, no_mv_ret_p);
         xa_be_x64_pp_hoist_bt_mask_ex(ir_hc, no_mv_ret_p, hb_lbl_ok_p)
     }
+}
+
+/// Backwards-compatible wrapper for `xa-be-x64-pp-r2-pass-ex5` with `has-vol-p = nil`.
+pub fn xa_be_x64_pp_r2_pass_ex4(ir: Val, no_mv_ret_p: Val, unref_ok_p: Val, hb_lbl_ok_p: Val) -> Val {
+    xa_be_x64_pp_r2_pass_ex5(ir, no_mv_ret_p, unref_ok_p, hb_lbl_ok_p, None)
 }
 
 /// Match `[0..2 non-flag mov-rr/mov-ri] + (76 "ne"|"e" dst src)` after `(140 cc c) (141 c) (28 c c)` when post-cmov

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 139 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 141 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2942,6 +2942,7 @@ def xa_be_x64_pp_st32_disps(xs, m):
 def xa_be_x64_pp_try_movsxd_rm32(ins, r1, lt_m, st32_m, no_mv_ret_p):
     if ((not pairp(r1)) or
         al_num_eq(nth(2, ins), 5) or
+        al_eq(st32_m, sym("has-vol")) or
         ((not (st32_m is None)) and (nth(3, ins) in st32_m))):
         return None
     else:
@@ -3151,8 +3152,10 @@ def xa_be_x64_pp_try_st32_fwd(ins, op: int, r1, lt_m, no_mv_ret_p):
 #        and `t` & flags are dead after `cmovcc` -> `cmp; (140 cc' d); (141 d)` (`setcc` + `movzx`, freeing `t`!).
 #   (30) Same-address 32-bit store-to-load forwarding across `(43)->(42|120)` and `(136)->(135|261)`.
 # local
-def xa_be_x64_pp_try_r25_26(ins, op: int, r1, lt_m, lpos_m, cur_i: int, no_mv_ret_p):
-    if (al_num_eq(op, 43) or al_num_eq(op, 136)):
+def xa_be_x64_pp_try_r25_26(ins, op: int, r1, lt_m, st32_m, lpos_m, cur_i: int, no_mv_ret_p):
+    if ((al_num_eq(op, 43) or al_num_eq(op, 136)) and
+        (not (st32_m is None)) and
+        (not al_eq(st32_m, sym("has-vol")))):
         return xa_be_x64_pp_try_st32_fwd(ins, op, r1, lt_m, no_mv_ret_p)
     elif (al_num_eq(op, 1) and pairp(r1) and al_num_eq(head(head(r1)), 31)):
         return xa_be_x64_pp_try_bt_mask(ins, r1, lt_m, no_mv_ret_p)
@@ -3367,7 +3370,7 @@ def xa_be_x64_pp_try_r25_26(ins, op: int, r1, lt_m, lpos_m, cur_i: int, no_mv_re
 
 def xa_be_x64_pp_try_r2_ex3(ins, r1, lt_m, ref_m, st32_m, lpos_m, cur_i: int, no_mv_ret_p):
     op = head(ins)
-    m25 = xa_be_x64_pp_try_r25_26(ins, op, r1, lt_m, lpos_m, cur_i, no_mv_ret_p)
+    m25 = xa_be_x64_pp_try_r25_26(ins, op, r1, lt_m, st32_m, lpos_m, cur_i, no_mv_ret_p)
     if (not (m25 is None)):
         return m25
     elif ((al_num_eq(op, 5) or al_num_eq(op, 6)) and
@@ -3751,6 +3754,79 @@ def xa_be_x64_pp_try_r2_ex3(ins, r1, lt_m, ref_m, st32_m, lpos_m, cur_i: int, no
         al_equal(head(r1), [141, nth(2, ins)])):
         return xa_be_x64_pp_try_setcc_gap_cmov(nth(1, ins), nth(2, ins), tail(r1), None, 0, lt_m, no_mv_ret_p)
     else:
+        return xa_be_x64_pp_try_r2_extra(ins, op, r1, lt_m, no_mv_ret_p)
+
+# Secondary R2 peephole rules (25..29): bitfield extract `mov32; shr`, low-byte `movzx`, dead byte-store copy/mask,
+# and commutative ALU + dead-dst copy folding.
+# local
+def xa_be_x64_pp_try_r2_extra(ins, op: int, r1, lt_m, no_mv_ret_p):
+    if (al_num_eq(op, 1) and
+        (not al_num_eq(nth(1, ins), 4)) and
+        (not al_num_eq(nth(1, ins), 5)) and
+        (not al_num_eq(nth(2, ins), 4)) and
+        (not al_num_eq(nth(2, ins), 5)) and
+        pairp(r1) and
+        al_num_eq(head(head(r1)), 35) and
+        al_num_eq(nth(1, head(r1)), nth(1, ins)) and
+        pairp(tail(r1)) and
+        al_num_eq(head(head(tail(r1))), 31) and
+        al_num_eq(nth(1, head(tail(r1))), nth(1, ins)) and
+        numberp(nth(2, head(r1))) and
+        (nth(2, head(r1)) >= 1) and
+        (nth(2, head(r1)) <= 31) and
+        numberp(nth(2, head(tail(r1)))) and
+        al_equal(nth(2, head(tail(r1))), al_wrap((al_wrap((1 << (al_wrap((32 - nth(2, head(r1)))) & 63))) - 1))) and
+        al_truthy(xa_be_x64_pp_r2_flags_dead_lt_p(tail(tail(r1)), lt_m, 96))):
+        return cons([[35, nth(1, ins), nth(2, head(r1))], [56, nth(1, ins), nth(2, ins)]], tail(tail(r1)))
+    elif (al_num_eq(op, 35) and
+        (not al_num_eq(nth(1, ins), 4)) and
+        (not al_num_eq(nth(1, ins), 5)) and
+        pairp(r1) and
+        al_num_eq(head(head(r1)), 31) and
+        al_num_eq(nth(1, head(r1)), nth(1, ins)) and
+        numberp(nth(2, ins)) and
+        (nth(2, ins) >= 1) and
+        (nth(2, ins) <= 31) and
+        numberp(nth(2, head(r1))) and
+        al_equal(nth(2, head(r1)), al_wrap((al_wrap((1 << (al_wrap((32 - nth(2, ins))) & 63))) - 1))) and
+        al_truthy(xa_be_x64_pp_r2_flags_dead_lt_p(tail(r1), lt_m, 96))):
+        return cons([[35, nth(1, ins), nth(2, ins)], [56, nth(1, ins), nth(1, ins)]], tail(r1))
+    elif (al_num_eq(op, 31) and
+        al_equal(nth(2, ins), 255) and
+        (not al_num_eq(nth(1, ins), 4)) and
+        (not al_num_eq(nth(1, ins), 5)) and
+        al_truthy(xa_be_x64_pp_r2_flags_dead_lt_p(r1, lt_m, 96))):
+        return cons([[141, nth(1, ins)]], r1)
+    elif (al_num_eq(op, 141) and
+        pairp(r1) and
+        al_num_eq(head(head(r1)), 39) and
+        al_num_eq(nth(3, head(r1)), nth(1, ins)) and
+        (not al_num_eq(nth(1, head(r1)), nth(1, ins))) and
+        al_truthy(xa_be_x64_pp_r2_dead_sr_p(nth(1, ins), tail(r1), lt_m, no_mv_ret_p, 64))):
+        return cons([head(r1)], tail(r1))
+    elif ((al_num_eq(op, 23) or al_num_eq(op, 25) or al_num_eq(op, 26) or al_num_eq(op, 27)) and
+        pairp(r1) and
+        al_num_eq(head(head(r1)), 1) and
+        al_num_eq(nth(1, head(r1)), nth(2, ins)) and
+        al_num_eq(nth(2, head(r1)), nth(1, ins)) and
+        (not al_num_eq(nth(1, ins), nth(2, ins))) and
+        (not al_num_eq(nth(1, ins), 4)) and
+        (not al_num_eq(nth(1, ins), 5)) and
+        (not al_num_eq(nth(2, ins), 4)) and
+        (not al_num_eq(nth(2, ins), 5)) and
+        al_truthy(xa_be_x64_pp_r2_dead_sr_p(nth(1, ins), tail(r1), lt_m, no_mv_ret_p, 64))):
+        return cons([[op, nth(2, ins), nth(1, ins)]], tail(r1))
+    elif (al_num_eq(op, 1) and
+        pairp(r1) and
+        al_num_eq(head(head(r1)), 141) and
+        al_num_eq(nth(1, head(r1)), nth(1, ins)) and
+        pairp(tail(r1)) and
+        al_num_eq(head(head(tail(r1))), 39) and
+        al_num_eq(nth(3, head(tail(r1))), nth(1, ins)) and
+        (not al_num_eq(nth(1, head(tail(r1))), nth(1, ins))) and
+        al_truthy(xa_be_x64_pp_r2_dead_sr_p(nth(1, ins), tail(tail(r1)), lt_m, no_mv_ret_p, 64))):
+        return cons([[39, nth(1, head(tail(r1))), nth(2, head(tail(r1))), nth(2, ins)]], tail(tail(r1)))
+    else:
         return None
 
 # `(140 cc c) (141 c)`, then up to 8 flag-free instructions that neither read nor write c (`xa-be-x64-pp-scg-ok-p`),
@@ -4103,6 +4179,15 @@ def xa_be_x64_pp_r2_dead_wl(r: int, xs, wl, seen, lt_m, single_ret_p, fuel: int)
                     return None
                 else:
                     return xa_be_x64_pp_r2_dead_wl(r, tail(xs), cons(t1, wl), map_put(seen, lbl, True), lt_m, single_ret_p, al_wrap((fuel - 1)))
+        elif (al_num_eq(op, 9) and
+            al_num_eq(r, 0) and
+            stringp(nth(1, ins)) and
+            (al_len(nth(1, ins)) >= 4) and
+            al_truthy(string_eq_at(nth(1, ins), 0, "xfn_"))):
+            if (wl is None):
+                return True
+            else:
+                return xa_be_x64_pp_r2_dead_wl(r, head(wl), tail(wl), seen, lt_m, single_ret_p, al_wrap((fuel - 1)))
         elif (al_num_eq(op, 5) or al_num_eq(op, 6) or al_num_eq(op, 9)):
             return None
         else:
@@ -4896,7 +4981,8 @@ def xa_be_x64_lv_fold_bt_mask(ins, rem, out, out_lives, lbl_to_bid, live_in_m, c
                     lmv = xa_be_x64_lv_step(imv, lbt, lbl_to_bid, live_in_m, call_arity_m, ret_mask)
                     return [rem, lmv, cons(imv, cons(ibt, cons(jnew, tail_o))), cons(lbt, cons(lj, cons(l_jcc, tail_l)))]
 
-def xa_be_x64_pp_r2_pass_ex4(ir, no_mv_ret_p, unref_ok_p, hb_lbl_ok_p):
+# Run R2 x86-64 MIR peephole passes (with `has-vol-p` disabling 32-bit store-to-load forwarding in MMIO functions).
+def xa_be_x64_pp_r2_pass_ex5(ir, no_mv_ret_p, unref_ok_p, hb_lbl_ok_p, has_vol_p):
     if ((ir is None) or al_truthy(xa_be_x64_lv_has_lcall_p(ir, None, None))):
         return ir
     else:
@@ -4906,7 +4992,7 @@ def xa_be_x64_pp_r2_pass_ex4(ir, no_mv_ret_p, unref_ok_p, hb_lbl_ok_p):
             if ((not al_truthy(unref_ok_p)) or al_truthy(xa_be_x64_pp_has_indirect_lbl_p(ir)))
             else xa_be_x64_pp_ref_lbls(ir, {})
         )
-        st1 = xa_be_x64_pp_st32_disps(ir, {})
+        st1 = (sym("has-vol") if al_truthy(has_vol_p) else xa_be_x64_pp_st32_disps(ir, {}))
         pm1 = xa_be_x64_pp_lbl_pos(ir, 0, {})
         lp1 = cons(pm1, xa_be_x64_pp_bk_hdrs(ir, 0, pm1, {}))
         r1 = xa_be_x64_pp_r2_loop_ex3(ir, lt1, rf1, st1, lp1, 0, no_mv_ret_p, None, None)
@@ -4929,7 +5015,7 @@ def xa_be_x64_pp_r2_pass_ex4(ir, no_mv_ret_p, unref_ok_p, hb_lbl_ok_p):
                                                     )(xa_be_x64_pp_r2_loop_ex3(ir1, xa_be_x64_pp_lbl_tails(ir1, {}), rf2, st2, lp2, 0, no_mv_ret_p, None, None))
                                             )(cons(pm2, xa_be_x64_pp_bk_hdrs(ir1, 0, pm2, {})))
                                     )(xa_be_x64_pp_lbl_pos(ir1, 0, {}))
-                            )(xa_be_x64_pp_st32_disps(ir1, {}))
+                            )((sym("has-vol") if al_truthy(has_vol_p) else xa_be_x64_pp_st32_disps(ir1, {})))
                     )((
                             None
                             if ((not al_truthy(unref_ok_p)) or al_truthy(xa_be_x64_pp_has_indirect_lbl_p(ir1)))
@@ -4940,6 +5026,10 @@ def xa_be_x64_pp_r2_pass_ex4(ir, no_mv_ret_p, unref_ok_p, hb_lbl_ok_p):
         ir_hb = xa_be_x64_pp_r2_hdr_bounce_loop(ir_mid, no_mv_ret_p, hb_lbl_ok_p, {}, 4)
         ir_hc = xa_be_x64_pp_hoist_cmov_consts(ir_hb, no_mv_ret_p)
         return xa_be_x64_pp_hoist_bt_mask_ex(ir_hc, no_mv_ret_p, hb_lbl_ok_p)
+
+# Backwards-compatible wrapper for `xa-be-x64-pp-r2-pass-ex5` with `has-vol-p = nil`.
+def xa_be_x64_pp_r2_pass_ex4(ir, no_mv_ret_p, unref_ok_p, hb_lbl_ok_p):
+    return xa_be_x64_pp_r2_pass_ex5(ir, no_mv_ret_p, unref_ok_p, hb_lbl_ok_p, None)
 
 # Match `[0..2 non-flag mov-rr/mov-ri] + (76 "ne"|"e" dst src)` after `(140 cc c) (141 c) (28 c c)` when post-cmov
 # flags are dead; returns `(cons rev-emitted rest)` or nil.

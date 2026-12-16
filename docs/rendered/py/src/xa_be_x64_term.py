@@ -1078,8 +1078,24 @@ def xa_be_x64_emit_cc_br(cc, bid, tbref0, fbref0, next_bid, air_fn, ctx, st):
         xa_be_x64_edge_has_const_p(xa_air_v_op_arg2(fbref)),
         lambda: (pairp(fmovs) or pairp(xa_be_x64_backedge_scrub_locs(fbref, air_fn, ctx)))
     )
-    t_lh = (True if al_num_eq(tbid, bid) else xa_be_x64_blk_lh_p(air_fn, tbid))
-    f_lh = (True if al_num_eq(fbid, bid) else xa_be_x64_blk_lh_p(air_fn, fbid))
+    t_lh = (
+        True
+        if al_num_eq(tbid, bid)
+        else (
+            al_bool((not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(xa_air_v_blk_at(xa_air_fn_blocks(air_fn), tbid)), "cold"))))
+            if al_truthy(xa_be_x64_blk_lh_p(air_fn, tbid))
+            else None
+        )
+    )
+    f_lh = (
+        True
+        if al_num_eq(fbid, bid)
+        else (
+            al_bool((not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(xa_air_v_blk_at(xa_air_fn_blocks(air_fn), fbid)), "cold"))))
+            if al_truthy(xa_be_x64_blk_lh_p(air_fn, fbid))
+            else None
+        )
+    )
     inv_cc = xa_be_x64_invert_cc(cc)
     if ((not al_truthy(tec_p)) and (not al_truthy(fec_p))):
         if ((not (next_bid is None)) and al_num_eq(fbid, next_bid)):
@@ -1632,7 +1648,18 @@ def xa_be_x64_fusible_br_kind(insts, ni, term, use_cnt_m, air_fn, ctx, from_bjoi
                     return 3
                 elif (al_truthy(xa_be_x64_cmp_op_p(lop)) or al_equal(lop, "l.fcmp")):
                     if (pairp(ldsts) and (tail(ldsts) is None) and al_equal(xa_air_v_dst_name(head(ldsts)), cname)):
-                        if ((ni >= 2) and
+                        if ((ni >= 3) and
+                            (not (xa_be_x64_bt_test_info(
+                                xa_air_v_inst_at(insts, al_wrap((ni - 3))),
+                                xa_air_v_inst_at(insts, al_wrap((ni - 2))),
+                                last_ins,
+                                use_cnt_m,
+                                al_at(ctx, 2),
+                                al_at(ctx, 3),
+                                al_at(ctx, 4)
+                            ) is None))):
+                            return 4
+                        elif ((ni >= 2) and
                             (not (xa_be_x64_and_test_info(xa_air_v_inst_at(insts, al_wrap((ni - 2))), last_ins, use_cnt_m, al_at(ctx, 2), al_at(ctx, 3), al_at(ctx, 4)) is None))):
                             return 2
                         else:
@@ -3261,9 +3288,19 @@ def xa_be_x64_lower_blks_loop(ord, air_fn, ctx, st):
         term = xa_be_x64_norm_term_bjoin(orig_term, al_at(ctx, 9))
         from_bjoin_p = al_bool((not al_eq(term, orig_term)))
         fkind = xa_be_x64_fusible_br_kind(insts, ni, term, al_at(ctx, 8), air_fn, ctx, from_bjoin_p)
-        emit_n = (al_wrap((ni - 2)) if (al_num_eq(fkind, 2) or al_num_eq(fkind, 3)) else (al_wrap((ni - 1)) if al_num_eq(fkind, 1) else ni))
+        emit_n = (al_wrap((ni - 3)) if al_num_eq(fkind, 4) else (al_wrap((ni - 2)) if (al_num_eq(fkind, 2) or al_num_eq(fkind, 3)) else (al_wrap((ni - 1)) if al_num_eq(fkind, 1) else ni)))
         st2 = xa_be_x64_lower_blk_insts(insts, 0, emit_n, bstart, air_fn, ctx, st1)
-        st3 = (xa_be_x64_lower_fused_wr_br(bid, xa_air_v_inst_at(insts, al_wrap((ni - 2))), xa_air_v_inst_at(insts, al_wrap((ni - 1))), term, next_bid, air_fn, ctx, st2) if al_num_eq(fkind, 3) else (xa_be_x64_lower_fused_and_br(bid, xa_air_v_inst_at(insts, al_wrap((ni - 2))), xa_air_v_inst_at(insts, al_wrap((ni - 1))), term, next_bid, air_fn, ctx, st2) if al_num_eq(fkind, 2) else (xa_be_x64_lower_fused_br(bid, xa_air_v_inst_at(insts, al_wrap((ni - 1))), term, next_bid, air_fn, ctx, st2) if al_num_eq(fkind, 1) else xa_be_x64_lower_term(bid, term, next_bid, air_fn, ctx, st2))))
+        st3 = (xa_be_x64_lower_fused_bt_br(
+            bid,
+            xa_air_v_inst_at(insts, al_wrap((ni - 3))),
+            xa_air_v_inst_at(insts, al_wrap((ni - 2))),
+            xa_air_v_inst_at(insts, al_wrap((ni - 1))),
+            term,
+            next_bid,
+            air_fn,
+            ctx,
+            st2
+        ) if al_num_eq(fkind, 4) else (xa_be_x64_lower_fused_wr_br(bid, xa_air_v_inst_at(insts, al_wrap((ni - 2))), xa_air_v_inst_at(insts, al_wrap((ni - 1))), term, next_bid, air_fn, ctx, st2) if al_num_eq(fkind, 3) else (xa_be_x64_lower_fused_and_br(bid, xa_air_v_inst_at(insts, al_wrap((ni - 2))), xa_air_v_inst_at(insts, al_wrap((ni - 1))), term, next_bid, air_fn, ctx, st2) if al_num_eq(fkind, 2) else (xa_be_x64_lower_fused_br(bid, xa_air_v_inst_at(insts, al_wrap((ni - 1))), term, next_bid, air_fn, ctx, st2) if al_num_eq(fkind, 1) else xa_be_x64_lower_term(bid, term, next_bid, air_fn, ctx, st2)))))
         return xa_be_x64_lower_blks_loop(tail(ord), air_fn, ctx, st3)
 
 # True when `blk` is a pure negative-error-code stub (`ret -k` or `jump target(-k)` with `k < 0`, either direct
@@ -4406,6 +4443,29 @@ def xa_be_x64_up_walk(xs, smin, ks, sm, acc):
                 return xa_be_x64_up_walk(r1, smin, ks, sm, acc)
             else:
                 return xa_be_x64_up_walk(r1, smin, ks, (None if (sm is None) else xa_be_x64_peep_al_del_slot_reg(d, sm, None)), cons([1, d, sr], acc))
+        elif ((smin < 0) and
+            al_num_eq(op, 3) and
+            al_num_eq(nth(1, ins), 5) and
+            (nth(2, ins) < -8) and
+            (nth(2, ins) >= smin) and
+            (not al_num_eq(nth(3, ins), 4)) and
+            (not al_num_eq(nth(3, ins), 5)) and
+            pairp(r1) and
+            al_num_eq(head(head(r1)), 2) and
+            al_num_eq(nth(1, head(r1)), nth(3, ins)) and
+            al_num_eq(nth(2, head(r1)), 5) and
+            (not al_num_eq(nth(3, head(r1)), nth(2, ins))) and
+            pairp(tail(r1)) and
+            al_num_eq(head(head(tail(r1))), 2) and
+            al_num_eq(nth(2, head(tail(r1))), 5) and
+            al_num_eq(nth(3, head(tail(r1))), nth(2, ins)) and
+            (not al_num_eq(nth(1, head(tail(r1))), 4)) and
+            (not al_num_eq(nth(1, head(tail(r1))), 5)) and
+            (not al_num_eq(nth(1, head(tail(r1))), nth(3, ins)))):
+            m1 = [1, nth(1, head(tail(r1))), nth(3, ins)]
+            ks1 = xa_be_x64_up_next_ks(head(r1), 2, smin, xa_be_x64_up_next_ks(m1, 1, smin, xa_be_x64_up_next_ks(ins, 3, smin, ks, acc), acc), acc)
+            sm1 = xa_be_x64_up_next_sm(head(r1), 2, smin, xa_be_x64_up_next_sm(m1, 1, smin, xa_be_x64_up_next_sm(ins, 3, smin, sm)))
+            return xa_be_x64_up_walk(tail(tail(r1)), smin, ks1, sm1, cons(head(r1), cons(m1, cons(ins, acc))))
         elif (al_num_eq(op, 1) and
             (not al_num_eq(nth(1, ins), 4)) and
             (not al_num_eq(nth(1, ins), 5)) and

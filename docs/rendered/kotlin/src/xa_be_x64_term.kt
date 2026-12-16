@@ -1283,8 +1283,12 @@ fun xaBeX64EmitCcBr(cc: Any?, bid: Any?, tbref0: Any?, fbref0: Any?, nextBid: An
     val fecP = (xaBeX64EdgeHasConstP(xaAirVOpArg2(fbref)) != null ||
         pairp(fmovs) ||
         pairp(xaBeX64BackedgeScrubLocs(fbref, airFn, ctx)))
-    val tLh = (tbid == bid || (xaBeX64BlkLhP(airFn, tbid)) != null)
-    val fLh = (fbid == bid || (xaBeX64BlkLhP(airFn, fbid)) != null)
+    val tLh = (tbid == bid ||
+        ((xaBeX64BlkLhP(airFn, tbid)) != null &&
+            !((xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(xaAirFnBlocks(airFn), tbid)), "cold")) != null)))
+    val fLh = (fbid == bid ||
+        ((xaBeX64BlkLhP(airFn, fbid)) != null &&
+            !((xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(xaAirFnBlocks(airFn), fbid)), "cold")) != null)))
     val invCc = xaBeX64InvertCc(cc)
     when {
         (!(tecP != null) && !(fecP != null)) -> {
@@ -1927,11 +1931,26 @@ fun xaBeX64FusibleBrKind(insts: Any?, ni: Any?, term: Any?, useCntM: Any?, airFn
                         }
                         (xaBeX64CmpOpP(lop) != null || lop == "l.fcmp") -> {
                             if (pairp(ldsts) && ldsts.second == null && xaAirVDstName(ldsts.first) == cname) {
-                                if (ni >= 2L &&
-                                    (xaBeX64AndTestInfo(xaAirVInstAt(insts, ni - 2L), lastIns, useCntM, ctx[2], ctx[3], ctx[4])) != null) {
-                                    return 2L
-                                } else {
-                                    return 1L
+                                when {
+                                    (ni >= 3L &&
+                                        (xaBeX64BtTestInfo(
+                                            xaAirVInstAt(insts, ni - 3L),
+                                            xaAirVInstAt(insts, ni - 2L),
+                                            lastIns,
+                                            useCntM,
+                                            ctx[2],
+                                            ctx[3],
+                                            ctx[4]
+                                        )) != null) -> {
+                                        return 4L
+                                    }
+                                    (ni >= 2L &&
+                                        (xaBeX64AndTestInfo(xaAirVInstAt(insts, ni - 2L), lastIns, useCntM, ctx[2], ctx[3], ctx[4])) != null) -> {
+                                        return 2L
+                                    }
+                                    else -> {
+                                        return 1L
+                                    }
                                 }
                             } else {
                                 return 0L
@@ -3624,6 +3643,9 @@ fun xaBeX64LowerBlksLoop(ord: Any?, airFn: Any?, ctx: Any?, st: Any?): Any? {
         val fkind = xaBeX64FusibleBrKind(insts, ni, term, ctx[8], airFn, ctx, fromBjoinP)
         val emitN = run {
             when {
+                fkind == 4L -> {
+                    ni - 3L
+                }
                 (fkind == 2L || fkind == 3L) -> {
                     ni - 2L
                 }
@@ -3638,6 +3660,19 @@ fun xaBeX64LowerBlksLoop(ord: Any?, airFn: Any?, ctx: Any?, st: Any?): Any? {
         val st2 = xaBeX64LowerBlkInsts(insts, 0L, emitN, bstart, airFn, ctx, st1)
         val st3 = run {
             when {
+                fkind == 4L -> {
+                    xaBeX64LowerFusedBtBr(
+                        bid,
+                        xaAirVInstAt(insts, ni - 3L),
+                        xaAirVInstAt(insts, ni - 2L),
+                        xaAirVInstAt(insts, ni - 1L),
+                        term,
+                        nextBid,
+                        airFn,
+                        ctx,
+                        st2
+                    )
+                }
                 fkind == 3L -> {
                     xaBeX64LowerFusedWrBr(
                         bid,
@@ -4933,6 +4968,41 @@ private fun xaBeX64UpWalk(xs: Any?, smin: Any?, ks: Any?, sm: Any?, acc: Any?): 
                         )
                     }
                 }
+            }
+            (smin < 0L &&
+                op == 3L &&
+                nth(1L, ins) == 5L &&
+                nth(2L, ins) < -8L &&
+                nth(2L, ins) >= smin &&
+                !(nth(3L, ins) == 4L) &&
+                !(nth(3L, ins) == 5L) &&
+                pairp(r1) &&
+                r1.first.first == 2L &&
+                nth(1L, r1.first) == nth(3L, ins) &&
+                nth(2L, r1.first) == 5L &&
+                !(nth(3L, r1.first) == nth(2L, ins)) &&
+                pairp(r1.second) &&
+                cadr(r1).first == 2L &&
+                nth(2L, cadr(r1)) == 5L &&
+                nth(3L, cadr(r1)) == nth(2L, ins) &&
+                !(nth(1L, cadr(r1)) == 4L) &&
+                !(nth(1L, cadr(r1)) == 5L) &&
+                !(nth(1L, cadr(r1)) == nth(3L, ins))) -> {
+                val m1 = listOf(1L, nth(1L, cadr(r1)), nth(3L, ins))
+                val ks1 = xaBeX64UpNextKs(
+                    r1.first,
+                    2L,
+                    smin,
+                    xaBeX64UpNextKs(m1, 1L, smin, xaBeX64UpNextKs(ins, 3L, smin, ks, acc), acc),
+                    acc
+                )
+                val sm1 = xaBeX64UpNextSm(
+                    r1.first,
+                    2L,
+                    smin,
+                    xaBeX64UpNextSm(m1, 1L, smin, xaBeX64UpNextSm(ins, 3L, smin, sm))
+                )
+                return xaBeX64UpWalk(r1.second.second, smin, ks1, sm1, Pair(r1.first, Pair(m1, Pair(ins, acc))))
             }
             (op == 1L &&
                 !(nth(1L, ins) == 4L) &&

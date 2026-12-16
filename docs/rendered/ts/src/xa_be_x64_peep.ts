@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 139 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 141 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3693,7 +3693,10 @@ function xaBeX64PpSt32Disps(xs: unknown, m: unknown): unknown {
  */
 // local
 function xaBeX64PpTryMovsxdRm32(ins: unknown, r1: unknown, ltM: unknown, st32M: unknown, noMvRetP: unknown): unknown {
-  if (((!pairp(r1)) || (nth(2n, ins) === 5n) || ((!(st32M === null)) && st32M.has(nth(3n, ins))))) {
+  if (((!pairp(r1)) ||
+    (nth(2n, ins) === 5n) ||
+    al_eq(st32M, sym("has-vol")) ||
+    ((!(st32M === null)) && st32M.has(nth(3n, ins))))) {
     return null;
   } else {
     const nx = head(r1);
@@ -3904,8 +3907,8 @@ function xaBeX64PpTrySt32Fwd(ins: unknown, op: bigint, r1: unknown, ltM: unknown
  *   (30) Same-address 32-bit store-to-load forwarding across `(43)->(42|120)` and `(136)->(135|261)`.
  */
 // local
-function xaBeX64PpTryR2526(ins: unknown, op: bigint, r1: unknown, ltM: unknown, lposM: unknown, curI: bigint, noMvRetP: unknown): unknown {
-  if (((op === 43n) || (op === 136n))) {
+function xaBeX64PpTryR2526(ins: unknown, op: bigint, r1: unknown, ltM: unknown, st32M: unknown, lposM: unknown, curI: bigint, noMvRetP: unknown): unknown {
+  if ((((op === 43n) || (op === 136n)) && (!(st32M === null)) && (!(al_eq(st32M, sym("has-vol")))))) {
     return xaBeX64PpTrySt32Fwd(ins, op, r1, ltM, noMvRetP);
   } else if (((op === 1n) && pairp(r1) && (head(head(r1)) === 31n))) {
     return xaBeX64PpTryBtMask(ins, r1, ltM, noMvRetP);
@@ -4110,7 +4113,7 @@ function xaBeX64PpTryR2526(ins: unknown, op: bigint, r1: unknown, ltM: unknown, 
 
 export function xaBeX64PpTryR2Ex3(ins: unknown, r1: unknown, ltM: unknown, refM: unknown, st32M: unknown, lposM: unknown, curI: bigint, noMvRetP: unknown): unknown {
   const op = head(ins);
-  const m25 = xaBeX64PpTryR2526(ins, op, r1, ltM, lposM, curI, noMvRetP);
+  const m25 = xaBeX64PpTryR2526(ins, op, r1, ltM, st32M, lposM, curI, noMvRetP);
   if ((!(m25 === null))) {
     return m25;
   } else if ((((op === 5n) || (op === 6n)) &&
@@ -4469,6 +4472,83 @@ export function xaBeX64PpTryR2Ex3(ins: unknown, r1: unknown, ltM: unknown, refM:
     pairp(r1) &&
     al_equal(head(r1), [141n, nth(2n, ins)]))) {
     return xaBeX64PpTrySetccGapCmov(nth(1n, ins), nth(2n, ins), tail(r1), null, 0n, ltM, noMvRetP);
+  } else {
+    return xaBeX64PpTryR2Extra(ins, op, r1, ltM, noMvRetP);
+  }
+}
+
+/**
+ * Secondary R2 peephole rules (25..29): bitfield extract `mov32; shr`, low-byte `movzx`, dead byte-store copy/mask,
+ * and commutative ALU + dead-dst copy folding.
+ */
+// local
+function xaBeX64PpTryR2Extra(ins: unknown, op: bigint, r1: unknown, ltM: unknown, noMvRetP: unknown): unknown {
+  if (((op === 1n) &&
+    (!(nth(1n, ins) === 4n)) &&
+    (!(nth(1n, ins) === 5n)) &&
+    (!(nth(2n, ins) === 4n)) &&
+    (!(nth(2n, ins) === 5n)) &&
+    pairp(r1) &&
+    (head(head(r1)) === 35n) &&
+    (nth(1n, head(r1)) === nth(1n, ins)) &&
+    pairp(tail(r1)) &&
+    (head(head(tail(r1))) === 31n) &&
+    (nth(1n, head(tail(r1))) === nth(1n, ins)) &&
+    numberp(nth(2n, head(r1))) &&
+    (nth(2n, head(r1)) >= 1n) &&
+    (nth(2n, head(r1)) <= 31n) &&
+    numberp(nth(2n, head(tail(r1)))) &&
+    al_equal(nth(2n, head(tail(r1))), al_wrap((al_wrap((1n << (al_wrap((32n - nth(2n, head(r1)))) & 63n))) - 1n))) &&
+    al_truthy(xaBeX64PpR2FlagsDeadLtP(tail(tail(r1)), ltM, 96n)))) {
+    return cons([[35n, nth(1n, ins), nth(2n, head(r1))], [56n, nth(1n, ins), nth(2n, ins)]], tail(tail(r1)));
+  } else if (((op === 35n) &&
+    (!(nth(1n, ins) === 4n)) &&
+    (!(nth(1n, ins) === 5n)) &&
+    pairp(r1) &&
+    (head(head(r1)) === 31n) &&
+    (nth(1n, head(r1)) === nth(1n, ins)) &&
+    numberp(nth(2n, ins)) &&
+    (nth(2n, ins) >= 1n) &&
+    (nth(2n, ins) <= 31n) &&
+    numberp(nth(2n, head(r1))) &&
+    al_equal(nth(2n, head(r1)), al_wrap((al_wrap((1n << (al_wrap((32n - nth(2n, ins))) & 63n))) - 1n))) &&
+    al_truthy(xaBeX64PpR2FlagsDeadLtP(tail(r1), ltM, 96n)))) {
+    return cons([[35n, nth(1n, ins), nth(2n, ins)], [56n, nth(1n, ins), nth(1n, ins)]], tail(r1));
+  } else if (((op === 31n) &&
+    al_equal(nth(2n, ins), 255n) &&
+    (!(nth(1n, ins) === 4n)) &&
+    (!(nth(1n, ins) === 5n)) &&
+    al_truthy(xaBeX64PpR2FlagsDeadLtP(r1, ltM, 96n)))) {
+    return cons([[141n, nth(1n, ins)]], r1);
+  } else if (((op === 141n) &&
+    pairp(r1) &&
+    (head(head(r1)) === 39n) &&
+    (nth(3n, head(r1)) === nth(1n, ins)) &&
+    (!(nth(1n, head(r1)) === nth(1n, ins))) &&
+    al_truthy(xaBeX64PpR2DeadSrP(nth(1n, ins), tail(r1), ltM, noMvRetP, 64n)))) {
+    return cons([head(r1)], tail(r1));
+  } else if ((((op === 23n) || (op === 25n) || (op === 26n) || (op === 27n)) &&
+    pairp(r1) &&
+    (head(head(r1)) === 1n) &&
+    (nth(1n, head(r1)) === nth(2n, ins)) &&
+    (nth(2n, head(r1)) === nth(1n, ins)) &&
+    (!(nth(1n, ins) === nth(2n, ins))) &&
+    (!(nth(1n, ins) === 4n)) &&
+    (!(nth(1n, ins) === 5n)) &&
+    (!(nth(2n, ins) === 4n)) &&
+    (!(nth(2n, ins) === 5n)) &&
+    al_truthy(xaBeX64PpR2DeadSrP(nth(1n, ins), tail(r1), ltM, noMvRetP, 64n)))) {
+    return cons([[op, nth(2n, ins), nth(1n, ins)]], tail(r1));
+  } else if (((op === 1n) &&
+    pairp(r1) &&
+    (head(head(r1)) === 141n) &&
+    (nth(1n, head(r1)) === nth(1n, ins)) &&
+    pairp(tail(r1)) &&
+    (head(head(tail(r1))) === 39n) &&
+    (nth(3n, head(tail(r1))) === nth(1n, ins)) &&
+    (!(nth(1n, head(tail(r1))) === nth(1n, ins))) &&
+    al_truthy(xaBeX64PpR2DeadSrP(nth(1n, ins), tail(tail(r1)), ltM, noMvRetP, 64n)))) {
+    return cons([[39n, nth(1n, head(tail(r1))), nth(2n, head(tail(r1))), nth(2n, ins)]], tail(tail(r1)));
   } else {
     return null;
   }
@@ -4843,6 +4923,16 @@ function xaBeX64PpR2DeadWl(r: bigint, xs: unknown, wl: unknown, seen: unknown, l
         } else {
           return xaBeX64PpR2DeadWl(r, tail(xs), cons(t1, wl), mapPut(seen, lbl, true), ltM, singleRetP, al_wrap((fuel - 1n)));
         }
+      }
+    } else if (((op === 9n) &&
+      (r === 0n) &&
+      stringp(nth(1n, ins)) &&
+      (al_len(nth(1n, ins)) >= 4n) &&
+      al_truthy(stringEqAt(nth(1n, ins), 0n, "xfn_")))) {
+      if ((wl === null)) {
+        return true;
+      } else {
+        return xaBeX64PpR2DeadWl(r, head(wl), tail(wl), seen, ltM, singleRetP, al_wrap((fuel - 1n)));
       }
     } else if (((op === 5n) || (op === 6n) || (op === 9n))) {
       return null;
@@ -5717,7 +5807,8 @@ export function xaBeX64LvFoldBtMask(ins: unknown, rem: unknown, out: unknown, ou
   }
 }
 
-export function xaBeX64PpR2PassEx4(ir: unknown, noMvRetP: unknown, unrefOkP: unknown, hbLblOkP: unknown): unknown {
+/** Run R2 x86-64 MIR peephole passes (with `has-vol-p` disabling 32-bit store-to-load forwarding in MMIO functions). */
+export function xaBeX64PpR2PassEx5(ir: unknown, noMvRetP: unknown, unrefOkP: unknown, hbLblOkP: unknown, hasVolP: unknown): unknown {
   if (((ir === null) || al_truthy(xaBeX64LvHasLcallP(ir, null, null)))) {
     return ir;
   } else {
@@ -5727,7 +5818,7 @@ export function xaBeX64PpR2PassEx4(ir: unknown, noMvRetP: unknown, unrefOkP: unk
         ? null
         : xaBeX64PpRefLbls(ir, new Map())
     );
-    const st1 = xaBeX64PpSt32Disps(ir, new Map());
+    const st1 = (al_truthy(hasVolP) ? sym("has-vol") : xaBeX64PpSt32Disps(ir, new Map()));
     const pm1 = xaBeX64PpLblPos(ir, 0n, new Map());
     const lp1 = cons(pm1, xaBeX64PpBkHdrs(ir, 0n, pm1, new Map()));
     const r1 = xaBeX64PpR2LoopEx3(ir, lt1, rf1, st1, lp1, 0n, noMvRetP, null, null);
@@ -5741,7 +5832,7 @@ export function xaBeX64PpR2PassEx4(ir: unknown, noMvRetP: unknown, unrefOkP: unk
               ? null
               : xaBeX64PpRefLbls(ir1, new Map())
           );
-          const st2 = xaBeX64PpSt32Disps(ir1, new Map());
+          const st2 = (al_truthy(hasVolP) ? sym("has-vol") : xaBeX64PpSt32Disps(ir1, new Map()));
           const pm2 = xaBeX64PpLblPos(ir1, 0n, new Map());
           const lp2 = cons(pm2, xaBeX64PpBkHdrs(ir1, 0n, pm2, new Map()));
           const r2 = xaBeX64PpR2LoopEx3(ir1, xaBeX64PpLblTails(ir1, new Map()), rf2, st2, lp2, 0n, noMvRetP, null, null);
@@ -5756,6 +5847,11 @@ export function xaBeX64PpR2PassEx4(ir: unknown, noMvRetP: unknown, unrefOkP: unk
     const irHc = xaBeX64PpHoistCmovConsts(irHb, noMvRetP);
     return xaBeX64PpHoistBtMaskEx(irHc, noMvRetP, hbLblOkP);
   }
+}
+
+/** Backwards-compatible wrapper for `xa-be-x64-pp-r2-pass-ex5` with `has-vol-p = nil`. */
+export function xaBeX64PpR2PassEx4(ir: unknown, noMvRetP: unknown, unrefOkP: unknown, hbLblOkP: unknown): unknown {
+  return xaBeX64PpR2PassEx5(ir, noMvRetP, unrefOkP, hbLblOkP, null);
 }
 
 /**

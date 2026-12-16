@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 188 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 190 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -6130,7 +6130,9 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 /// straight-line bounds-check window coalescing (xa-air-opt-bw-fn), writable-flag threading between chained in-place
 /// FBIP updates (xa-air-opt-pwf-fn) and back-edge identity trampoline collapse (xa-air-opt-lv-id-tramp-fn, final CFG);
 /// W13-C first drops stale peer facts (xa-air-wproof-peer-drop) and last revalidates (or demotes) `wproof` sites.
-[[nodiscard]] AlVal xa_air_opt_l_fn_pre(auto fn0) {
+/// First stage of `xa-air-opt-l-fn` (`allow-ml-p` controls 16B SIMD memloop, disabled on GPR-only freestanding modules).
+// local
+[[nodiscard]] AlVal xa_air_opt_l_fn_pre_ex(auto fn0, auto allow_ml_p) {
   const auto wasm_p = xa_air_v_has_attr_p(xa_air_fn_attrs(fn0), "tgt-wasm");
   const auto f0 = xa_air_opt_l_alg_fold_fn(xa_air_opt_l_ifconv_fn(xa_air_opt_l_fminmax_fn(xa_air_opt_l_str_bypass_fn(xa_air_opt_l_unswitch_fn(xa_air_opt_licm_sink_fn(xa_air_opt_kb_lo32_fn(xa_air_opt_l_bswap_fn(xa_air_opt_l_fn_core(xa_air_wproof_peer_drop(fn0))))))))));
   const auto f1 = xa_air_opt_licm_fn(xa_air_opt_licm_vsum_fn(f0));
@@ -6145,13 +6147,18 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
       return f1;
     }
   }();
-  const auto f3 = al_if(al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(f2), "opt-size")), [&]() { return xa_air_opt_l_o2_pre(f2); }, [&]() { return xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_o2_pre(xa_air_opt_l_unroll_scan_fn(f2)))); });
+  const auto f2m = al_if(al_truthy(allow_ml_p), [&]() { return xa_air_opt_r8_memloop_fn(f2); }, [&]() { return f2; });
+  const auto f3 = al_if(al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(f2), "opt-size")), [&]() { return xa_air_opt_l_o2_pre(f2); }, [&]() { return xa_air_opt_r8_fold_idx_mem_fn(xa_air_opt_r8_ifconv_inc_fn(xa_air_opt_r8_cold_ret_fn(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_o2_pre(xa_air_opt_l_unroll_scan_fn(xa_air_opt_r8_sink_extract_fn(f2m)))))))); });
   const auto f4 = xa_air_opt_kb_lo32_fn(xa_air_opt_l_o2_post_pre(f3));
   if (al_truthy(wasm_p)) {
     return f4;
   } else {
     return xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(f4));
   }
+}
+
+[[nodiscard]] AlVal xa_air_opt_l_fn_pre(auto fn0) {
+  return xa_air_opt_l_fn_pre_ex(fn0, true);
 }
 
 /// Full AIR-L optimization pipeline for one function (`pre` followed by `post`, which includes string/int specialization).
@@ -6388,16 +6395,31 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
   }
 }
 
+/// Applies `xa-air-opt-l-fn-pre-ex` across a module's function list.
+// local
+[[nodiscard]] AlVal xa_air_opt_l_fns_pre_loop_ex(auto fns, auto allow_ml_p, auto acc) {
+  if (al_is_null(fns)) {
+    return al_reverse(acc);
+  } else {
+    return xa_air_opt_l_fns_pre_loop_ex(
+      al_tail(fns),
+      allow_ml_p,
+      al_cons(xa_air_opt_l_fn_pre_ex(al_head(fns), allow_ml_p), acc)
+    );
+  }
+}
+
 /// Public AIR-L module optimizer entry point: optimizes all functions and recomputes effect fixpoints.
 [[nodiscard]] AlVal xa_air_opt_l_mod(auto lmod) {
   if (!(al_is_pair(lmod) && al_eq(al_head(lmod), al_sym("air-mod")))) {
     return xa_air_err("xa-air-opt-l-mod: expected air-mod record");
   } else {
+    const auto fs_p = al_equal(al_str(xa_air_mod_name(lmod)), "freestanding");
     const auto fns0 = xa_air_opt_kd_mod_pass(xa_air_mod_funcs(lmod), xa_air_mod_data(lmod));
-    const auto fns0b = xa_air_ptw_mod_pass_safe(
-      xa_air_opt_l_fns_pre_loop(fns0, nullptr),
-      xa_air_mod_data(lmod)
-    );
+    const auto cp_idx = al_if(al_truthy(fs_p), [&]() { return nullptr; }, [&]() { return xa_air_opt_r8_constprop_index(fns0); });
+    const auto fns0p = al_if(al_truthy(fs_p), [&]() { return xa_air_opt_l_fns_pre_loop_ex(fns0, nullptr, nullptr); }, [&]() { return xa_air_opt_l_fns_pre_loop(fns0, nullptr); });
+    const auto fns0a = al_if(al_truthy(fs_p), [&]() { return fns0p; }, [&]() { return xa_air_opt_r8_constprop_mod(fns0p, cp_idx); });
+    const auto fns0b = xa_air_ptw_mod_pass_safe(fns0a, xa_air_mod_data(lmod));
     const auto fns1 = xa_air_ptw_post_fns_data(fns0b, xa_air_mod_data(lmod));
     const auto priv_p = xa_air_v_has_attr_p(xa_air_mod_attrs(lmod), "privileged");
     const auto fns = xa_air_l_fix_effects_opts(fns1, priv_p);

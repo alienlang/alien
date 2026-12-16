@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 188 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 190 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5309,7 +5309,9 @@ func xaAirOptLKindGuardFold(fn any) any {
 // straight-line bounds-check window coalescing (xa-air-opt-bw-fn), writable-flag threading between chained in-place
 // FBIP updates (xa-air-opt-pwf-fn) and back-edge identity trampoline collapse (xa-air-opt-lv-id-tramp-fn, final CFG);
 // W13-C first drops stale peer facts (xa-air-wproof-peer-drop) and last revalidates (or demotes) `wproof` sites.
-func xaAirOptLFnPre(fn0 any) any {
+// First stage of `xa-air-opt-l-fn` (`allow-ml-p` controls 16B SIMD memloop, disabled on GPR-only freestanding modules).
+// local
+func xaAirOptLFnPreEx(fn0 any, allowMlP any) any {
 	wasmP := xaAirVHasAttrP(xaAirFnAttrs(fn0), "tgt-wasm")
 	f0 := xaAirOptLAlgFoldFn(xaAirOptLIfconvFn(xaAirOptLFminmaxFn(xaAirOptLStrBypassFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptKbLo32Fn(xaAirOptLBswapFn(xaAirOptLFnCore(xaAirWproofPeerDrop(fn0))))))))))
 	f1 := xaAirOptLicmFn(xaAirOptLicmVsumFn(f0))
@@ -5324,13 +5326,18 @@ func xaAirOptLFnPre(fn0 any) any {
 			return f1
 		}
 	}()
-	f3 := func() any { if alTruthy(xaAirVHasAttrP(xaAirFnAttrs(f2), "opt-size")) { return xaAirOptLO2Pre(f2) }; return xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLO2Pre(xaAirOptLUnrollScanFn(f2)))) }()
+	f2m := func() any { if alTruthy(allowMlP) { return xaAirOptR8MemloopFn(f2) }; return f2 }()
+	f3 := func() any { if alTruthy(xaAirVHasAttrP(xaAirFnAttrs(f2), "opt-size")) { return xaAirOptLO2Pre(f2) }; return xaAirOptR8FoldIdxMemFn(xaAirOptR8IfconvIncFn(xaAirOptR8ColdRetFn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLO2Pre(xaAirOptLUnrollScanFn(xaAirOptR8SinkExtractFn(f2m)))))))) }()
 	f4 := xaAirOptKbLo32Fn(xaAirOptLO2PostPre(f3))
 	if alTruthy(wasmP) {
 		return f4
 	} else {
 		return xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(f4))
 	}
+}
+
+func xaAirOptLFnPre(fn0 any) any {
+	return xaAirOptLFnPreEx(fn0, true)
 }
 
 // Full AIR-L optimization pipeline for one function (`pre` followed by `post`, which includes string/int specialization).
@@ -5513,13 +5520,31 @@ func xaAirOptLFnsLoop(fns any, acc any) any {
 	}
 }
 
+// Applies `xa-air-opt-l-fn-pre-ex` across a module's function list.
+// local
+func xaAirOptLFnsPreLoopEx(fns any, allowMlP any, acc any) any {
+	if (fns == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirOptLFnsPreLoopEx(
+			alTail(fns),
+			allowMlP,
+			alCons(xaAirOptLFnPreEx(alHead(fns), allowMlP), acc),
+		)
+	}
+}
+
 // Public AIR-L module optimizer entry point: optimizes all functions and recomputes effect fixpoints.
 func xaAirOptLMod(lmod any) any {
 	if (!(pairp(lmod) && alEq(alHead(lmod), alSym("air-mod")))) {
 		return xaAirErr("xa-air-opt-l-mod: expected air-mod record")
 	} else {
+		fsP := alEqual(alStr(xaAirModName(lmod)), "freestanding")
 		fns0 := xaAirOptKdModPass(xaAirModFuncs(lmod), xaAirModData(lmod))
-		fns0b := xaAirPtwModPassSafe(xaAirOptLFnsPreLoop(fns0, nil), xaAirModData(lmod))
+		cpIdx := func() any { if alTruthy(fsP) { return nil }; return xaAirOptR8ConstpropIndex(fns0) }()
+		fns0p := func() any { if alTruthy(fsP) { return xaAirOptLFnsPreLoopEx(fns0, nil, nil) }; return xaAirOptLFnsPreLoop(fns0, nil) }()
+		fns0a := func() any { if alTruthy(fsP) { return fns0p }; return xaAirOptR8ConstpropMod(fns0p, cpIdx) }()
+		fns0b := xaAirPtwModPassSafe(fns0a, xaAirModData(lmod))
 		fns1 := xaAirPtwPostFnsData(fns0b, xaAirModData(lmod))
 		privP := xaAirVHasAttrP(xaAirModAttrs(lmod), "privileged")
 		fns := xaAirLFixEffectsOpts(fns1, privP)

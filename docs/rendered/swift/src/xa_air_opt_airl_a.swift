@@ -310,14 +310,14 @@ func xaAirOptLCmpResultP(_ op: Any?, _ valtbl: Any?) -> Any? {
 
 /// Bypass an SSA count mask at the shift use. AIR reduces every shift count modulo 64,
 /// including shifts of narrow integers. Normal DCE handles an otherwise unused mask.
+/// Also strips `(l.add/l.sub y (i K))` when `(K mod 64) == 0`, since shift counts wrap modulo 64.
 func xaAirOptLUnmaskShiftCount(_ op: Any?, _ valtbl: Any?, _ blocks: Any?) -> Any? {
     if !(xaAirVOpTag(op) == "var") {
         return op
     } else {
         let ent = xaAirVValEntry(xaAirVOpArg1(op), valtbl)
-        if !(String(nth(5, ent)) == "l.and") {
-            return op
-        } else {
+        let dop = String(nth(5, ent))
+        if dop == "l.and" {
             let blk = xaAirVBlkAt(blocks, nth(3, ent))
             let ins = xaAirVInstAt(xaAirBlkInsts(blk), nth(4, ent))
             let args = xaAirInstArgs(ins)
@@ -330,6 +330,28 @@ func xaAirOptLUnmaskShiftCount(_ op: Any?, _ valtbl: Any?, _ blocks: Any?) -> An
             } else {
                 return op
             }
+        } else if (dop == "l.add" || dop == "l.sub") {
+            let blk = xaAirVBlkAt(blocks, nth(3, ent))
+            let ins = xaAirVInstAt(xaAirBlkInsts(blk), nth(4, ent))
+            let args = xaAirInstArgs(ins)
+            let a = nth(0, args)
+            let b = nth(1, args)
+            if (xaAirVOpTag(b) == "imm-i" &&
+                numberp(xaAirVOpArg1(b)) &&
+                !f64p(xaAirVOpArg1(b)) &&
+                (xaAirVOpArg1(b) % 64) == 0) {
+                return a
+            } else if (dop == "l.add" &&
+                xaAirVOpTag(a) == "imm-i" &&
+                numberp(xaAirVOpArg1(a)) &&
+                !f64p(xaAirVOpArg1(a)) &&
+                (xaAirVOpArg1(a) % 64) == 0) {
+                return b
+            } else {
+                return op
+            }
+        } else {
+            return op
         }
     }
 }
@@ -1395,6 +1417,34 @@ func xaAirOptLSrInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl: Any?, _ 
                     fit61M,
                     allocM,
                     fstore1
+                )
+            } else if (c2 == 116 &&
+                opstr == "l.trunc" &&
+                pairp(args) &&
+                pairp(args.1) &&
+                xaAirVOpTag(nth(1, args)) == "var" &&
+                (defM.index(forKey: xaAirVOpArg1(nth(1, args))) != nil) &&
+                ({
+                    let zd = defM[xaAirVOpArg1(nth(1, args))]
+                    return (pairp(zd) && zd.0 == "zext-narrow" && nth(1, zd) == String(xaAirVParamType(dsts.0)))
+                }())) {
+                let orig_2 = nth(2, defM[xaAirVOpArg1(nth(1, args))])
+                return xaAirOptLSrInsts(
+                    insts,
+                    i + 1,
+                    n,
+                    valtbl,
+                    blocks,
+                    tag0M,
+                    ci64M,
+                    cb1M,
+                    notB1M,
+                    defM,
+                    subst.merging([d0: orig_2]) { _, new in new },
+                    ext1,
+                    tmpId,
+                    (chg != nil ? acc : xaAirOptGvnPrefix(insts, 0, i, nil)),
+                    true
                 )
             } else if (olen == 5 && isI64 != nil && pairp(args) && (opstr == "l.ctz" || opstr == "l.not")) {
                 return xaAirOptLSrInsts(
@@ -3165,7 +3215,15 @@ private func xaAirOptLSrZext(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl: A
         let sty = (sOp == nil ? nil : String(xaAirVOpType(sOp, valtbl)))
         let isSmall = (sty == "b1" || sty == "i8" || sty == "i16" || sty == "i32")
         let nfit = (isSmall != nil ? fit61M.merging([d0: true]) { _, new in new } : fit61M)
-        let ndef = ((sty == "b1" && xaAirVOpTag(sOp) == "var") ? defM.merging([d0: ["zext-b1", sOp]]) { _, new in new } : defM)
+        let ndef = ({
+            if (sty == "b1" && xaAirVOpTag(sOp) == "var") {
+                return defM.merging([d0: ["zext-b1", sOp]]) { _, new in new }
+            } else if ((sty == "i8" || sty == "i16" || sty == "i32") && xaAirVOpTag(sOp) == "var") {
+                return defM.merging([d0: ["zext-narrow", sty, sOp]]) { _, new in new }
+            } else {
+                return defM
+            }
+        }())
         let next = (nfit == fit61M ? ext1 : [nfit, allocM, fstore1])
         return xaAirOptLSrInsts(
             insts,

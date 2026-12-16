@@ -1,167 +1,44 @@
-% [Alien pure view (erlang) | 28 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 29 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_core_data/0, xa_air_rt_core_io_err_routines/0, xa_air_rt_core_gc_routines/0, xa_air_rt_core_num_routines/0, xa_air_rt_core_list_routines/0, xa_air_rt_core_routines/0, xa_air_rt_core_mod/1, xa_air_rt_w1d_simd_extra_a/0, xa_air_rt_w1d_simd_extra_b/0]).
+-export([xa_air_rt_parse_str_data_rev/4, xa_air_rt_core_data/0, xa_air_rt_core_io_err_routines/0, xa_air_rt_core_gc_routines/0, xa_air_rt_core_num_routines/0, xa_air_rt_core_list_routines/0, xa_air_rt_core_routines/0, xa_air_rt_core_mod/1, xa_air_rt_w1d_simd_extra_a/0, xa_air_rt_w1d_simd_extra_b/0]).
 
 %% Returns M4a core portable runtime static (data ...) forms: formatting tokens, type names, and error messages.
+% -spec xa_air_rt_parse_str_data_rev(any(), integer(), integer(), any()) -> any().
+xa_air_rt_parse_str_data_rev(S, I, N, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false ->
+            Bar = string_find(S, "|", I),
+            End = case (Bar < 0) of
+                true -> N;
+                false -> Bar
+            end,
+            Tb = string_find(S, "\t", I),
+            xa_air_rt_parse_str_data_rev(
+                S,
+                al_wrap((End + 1)),
+                N,
+                al_cons([data, al_sub(S, I, Tb), "string", al_sub(S, al_wrap((Tb + 1)), End)], Acc)
+            )
+    end.
+
 xa_air_rt_core_data() ->
-    [
-        [data, "rt_d_err_pfx", "string", "LispError: "],
-        [data, "rt_d_bt_hdr", "string", "Backtrace:\n"],
-        [data, "rt_d_bt_at", "string", "  at "],
-        [data, "rt_d_nl", "string", "\n"],
-        [data, "rt_d_sp", "string", " "],
-        [data, "rt_d_dot", "string", " . "],
-        [data, "rt_d_lparen", "string", "("],
-        [data, "rt_d_rparen", "string", ")"],
-        [data, "rt_d_vec_open", "string", "#("],
-        [data, "rt_d_nil", "string", "nil"],
-        [data, "rt_d_t", "string", "t"],
+    S0 = "rt_d_err_pfx\tLispError: |rt_d_bt_hdr\tBacktrace:\n|rt_d_bt_at\t  at |rt_d_nl\t\n|rt_d_sp\t |rt_d_dot\t . |rt_d_lparen\t(|rt_d_rparen\t)|rt_d_vec_open\t#(|rt_d_nil\tnil|rt_d_t\tt|",
+    A0 = xa_air_rt_parse_str_data_rev(S0, 0, al_len(S0), nil),
+    A1 = xa_rev_prepend(
         [
-            data,
-            "rt_d_sym_t_obj",
-            "raw",
-            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            [
+                data,
+                "rt_d_sym_t_obj",
+                "raw",
+                [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            ]
         ],
-        [data, "rt_d_empty", "string", ""],
-        [data, "rt_d_quote", "string", "\""],
-        [data, "rt_d_esc_q", "string", "\\\""],
-        [data, "rt_d_esc_bs", "string", "\\\\"],
-        [data, "rt_d_clo_str", "string", "#<fn>"],
-        [data, "rt_d_f64_str", "string", "#<f64>"],
-        [data, "rt_d_big_str", "string", "#<bigint>"],
-        [data, "rt_d_obj_str", "string", "#<obj>"],
-        [data, "rt_d_msg_pair", "string", "Expected pair\n"],
-        [data, "rt_d_msg_not_num", "string", "Expected integer\n"],
-        [data, "rt_d_msg_not_str", "string", "Expected string\n"],
-        [data, "rt_d_msg_not_vec", "string", "Expected vector\n"],
-        [data, "rt_d_msg_div_zero", "string", "Division by zero\n"],
-        [data, "rt_d_msg_oob", "string", "Index out of bounds\n"],
-        [data, "rt_d_msg_str_big", "string", "String length limit exceeded (limit 67108864 bytes)\n"],
-        [data, "rt_d_msg_arity", "string", "Arity mismatch\n"],
-        [data, "rt_d_msg_notfn", "string", "Not callable\n"],
-        [
-            data,
-            "rt_d_msg_gc_oom",
-            "string",
-            "Out of memory: heap size limit exceeded or cannot map more heap\n"
-        ],
-        [data, "rt_d_msg_stk_ovf", "string", "Stack overflow\n"],
-        [data, "rt_d_msg_append_arg", "string", "append expects lists, got "],
-        [data, "rt_d_type_nil", "string", "nil"],
-        [data, "rt_d_type_int", "string", "integer"],
-        [data, "rt_d_type_pair", "string", "pair"],
-        [data, "rt_d_type_str", "string", "string"],
-        [data, "rt_d_type_sym", "string", "symbol"],
-        [data, "rt_d_type_fn", "string", "function"],
-        [data, "rt_d_type_obj", "string", "object"],
-        [data, "rt_d_type_vec", "string", "vec"],
-        [data, "rt_d_type_f32v", "string", "f32-vec"],
-        [data, "rt_d_type_i64v", "string", "i64-vec"],
-        [data, "rt_d_type_map", "string", "map"],
-        [data, "rt_d_type_i32v", "string", "i32-vec"],
-        [data, "rt_d_type_slice", "string", "slice"],
-        [data, "rt_d_type_strbuf", "string", "strbuf"],
-        [data, "rt_d_type_eb", "string", "ext-bytes"],
-        [data, "rt_d_type_mb", "string", "mut-bytes"],
-        [data, "rt_d_type_f64", "string", "f64"],
-        [data, "rt_d_type_u8v", "string", "u8-vec"],
-        [data, "rt_d_type_f64v", "string", "f64-vec"],
-        [data, "rt_d_type_pid", "string", "pid"],
-        [data, "rt_d_type_struct", "string", "struct"],
-        [data, "rt_d_msg_user", "string", "Runtime error"],
-        [data, "rt_d_msg_error", "string", "error"],
-        [data, "rt_d_msg_type", "string", "Runtime type error\n"],
-        [
-            data,
-            "rt_d_msg_i64raw_ovf",
-            "string",
-            "i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)\n"
-        ],
-        [
-            data,
-            "rt_d_msg_i64ovf",
-            "string",
-            "i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)\n"
-        ],
-        [data, "rt_d_msg_i64ty_pair", "string", "Type error: expected i64, got pair\n"],
-        [data, "rt_d_msg_i64ty_str", "string", "Type error: expected i64, got string\n"],
-        [data, "rt_d_msg_i64ty_sym", "string", "Type error: expected i64, got symbol\n"],
-        [data, "rt_d_msg_i64ty_fn", "string", "Type error: expected i64, got function\n"],
-        [data, "rt_d_msg_i64ty_vec", "string", "Type error: expected i64, got vec\n"],
-        [data, "rt_d_msg_i64ty_f32v", "string", "Type error: expected i64, got f32-vec\n"],
-        [data, "rt_d_msg_i64ty_i64v", "string", "Type error: expected i64, got i64-vec\n"],
-        [data, "rt_d_msg_i64ty_map", "string", "Type error: expected i64, got map\n"],
-        [data, "rt_d_msg_i64ty_i32v", "string", "Type error: expected i64, got i32-vec\n"],
-        [data, "rt_d_msg_i64ty_slice", "string", "Type error: expected i64, got slice\n"],
-        [data, "rt_d_msg_i64ty_f64", "string", "Type error: expected i64, got f64\n"],
-        [data, "rt_d_msg_i64ty_u8v", "string", "Type error: expected i64, got u8-vec\n"],
-        [data, "rt_d_msg_i64ty_f64v", "string", "Type error: expected i64, got f64-vec\n"],
-        [data, "rt_d_msg_i64ty_pid", "string", "Type error: expected i64, got pid\n"],
-        [data, "rt_d_msg_i64ty_struct", "string", "Type error: expected i64, got struct\n"],
-        [data, "rt_d_msg_i64ty_obj", "string", "Type error: expected i64, got object\n"],
-        [data, "rt_d_msg_i64ty_nil", "string", "Type error: expected i64, got nil\n"],
-        [data, "rt_d_msg_i64ty_int", "string", "Type error: expected i64, got integer\n"],
-        [data, "rt_d_ar_pfx", "string", "Arity mismatch: "],
-        [data, "rt_d_ar_expects", "string", " expects "],
-        [data, "rt_d_ar_arg", "string", " argument"],
-        [data, "rt_d_ar_s", "string", "s"],
-        [data, "rt_d_ar_got", "string", ", got "],
-        [data, "rt_d_msg_sb_cap", "string", "Capability violation"],
-        [data, "rt_d_msg_fuel", "string", "Sandbox fuel exhausted"],
-        [data, "rt_d_msg_catch_depth", "string", "Catch-return nesting depth exceeded"],
-        [data, "rt_d_efs_sapp", "string", "string-append expects strings, got "],
-        [data, "rt_d_ef_len", "string", "len expects str, vec, map, slice, or list, got "],
-        [data, "rt_d_ef_at", "string", "at expects str, list, vec, typed vec, or slice, got "],
-        [data, "rt_d_ef_put", "string", "put expects vec, typed vec, f64-vec, or map, got "],
-        [data, "rt_d_ef_int", "string", "int expects integer, str, or f64, got "],
-        [data, "rt_d_ef_sym", "string", "sym expects str, sym, or slice, got "],
-        [data, "rt_d_ef_vref", "string", "vec-ref expects vec, got "],
-        [data, "rt_d_ef_vset", "string", "vec-set expects vec, got "],
-        [data, "rt_d_ef_f64", "string", "expected an f64 value, got "],
-        [data, "rt_d_ef_f64v", "string", "f64-vec operation expects an f64-vec, got "],
-        [data, "rt_d_ef_f32v", "string", "f32-vec operation expects an f32-vec, got "],
-        [data, "rt_d_ef_i32v", "string", "i32-vec operation expects an i32-vec, got "],
-        [data, "rt_d_ef_u8v", "string", "u8-vec operation expects a u8-vec, got "],
-        [data, "rt_d_ef_i64v", "string", "i64-vec operation expects an i64-vec, got "],
-        [data, "rt_d_ef_aplist", "string", "apply expects a proper list as its last argument, got "],
-        [data, "rt_d_ef_vsz1", "string", "Vector size out of range (valid sizes are 0 to "],
-        [data, "rt_d_ef_vsz2", "string", " elements)\n"],
-        [
-            data,
-            "rt_d_ef_vsz_33m",
-            "string",
-            "Vector size out of range (valid sizes are 0 to 33554432 elements)\n"
-        ],
-        [
-            data,
-            "rt_d_ef_vsz_134m",
-            "string",
-            "Vector size out of range (valid sizes are 0 to 134217724 elements)\n"
-        ],
-        [
-            data,
-            "rt_d_ef_vsz_268m",
-            "string",
-            "Vector size out of range (valid sizes are 0 to 268435456 elements)\n"
-        ],
-        [data, "rt_d_prof_hdr", "string", "PROFILE_TOP:\n"],
-        [data, "rt_d_prof_at", "string", "  at "],
-        [data, "rt_d_prof_calls", "string", " calls="],
-        [data, "rt_d_prof_cyc", "string", " cycles="],
-        [data, "rt_d_profj_hdr", "string", "{\"profile\":["],
-        [data, "rt_d_profj_fn", "string", "{\"fn\":\""],
-        [data, "rt_d_profj_calls", "string", "\",\"calls\":"],
-        [data, "rt_d_profj_cyc", "string", ",\"cycles\":"],
-        [data, "rt_d_profj_rbrace", "string", "}"],
-        [data, "rt_d_profj_comma", "string", ","],
-        [data, "rt_d_profj_end", "string", "]}\n"],
-        [data, "rt_d_profj_esc_q", "string", "\\\""],
-        [data, "rt_d_profj_esc_bs", "string", "\\\\"],
-        [data, "rt_d_profj_ufffd", "string", "\\ufffd"],
-        [data, "rt_d_env_profjson", "string", "ALIEN_PROFILE_JSON="],
-        [data, "rt_d_env_gcstats", "string", "ALIEN_GC_STATS="],
-        [data, "rt_d_env_noavx2", "string", "ALIEN_NO_AVX2="]
-    ].
+        A0
+    ),
+    S2 = "rt_d_empty\t|rt_d_quote\t\"|rt_d_esc_q\t\\\"|rt_d_esc_bs\t\\\\|rt_d_clo_str\t#<fn>|rt_d_f64_str\t#<f64>|rt_d_big_str\t#<bigint>|rt_d_obj_str\t#<obj>|rt_d_msg_pair\tExpected pair\n|rt_d_msg_not_num\tExpected integer\n|rt_d_msg_not_str\tExpected string\n|rt_d_msg_not_vec\tExpected vector\n|rt_d_msg_div_zero\tDivision by zero\n|rt_d_msg_oob\tIndex out of bounds\n|rt_d_msg_str_big\tString length limit exceeded (limit 67108864 bytes)\n|rt_d_msg_arity\tArity mismatch\n|rt_d_msg_notfn\tNot callable\n|rt_d_msg_gc_oom\tOut of memory: heap size limit exceeded or cannot map more heap\n|rt_d_msg_stk_ovf\tStack overflow\n|rt_d_msg_append_arg\tappend expects lists, got |rt_d_type_nil\tnil|rt_d_type_int\tinteger|rt_d_type_pair\tpair|rt_d_type_str\tstring|rt_d_type_sym\tsymbol|rt_d_type_fn\tfunction|rt_d_type_obj\tobject|rt_d_type_vec\tvec|rt_d_type_f32v\tf32-vec|rt_d_type_i64v\ti64-vec|rt_d_type_map\tmap|rt_d_type_i32v\ti32-vec|rt_d_type_slice\tslice|rt_d_type_strbuf\tstrbuf|rt_d_type_eb\text-bytes|rt_d_type_mb\tmut-bytes|rt_d_type_f64\tf64|rt_d_type_u8v\tu8-vec|rt_d_type_f64v\tf64-vec|rt_d_type_pid\tpid|rt_d_type_struct\tstruct|rt_d_msg_user\tRuntime error|rt_d_msg_error\terror|rt_d_msg_type\tRuntime type error\n|rt_d_msg_i64raw_ovf\ti64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)\n|rt_d_msg_i64ovf\ti64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)\n|rt_d_msg_i64ty_pair\tType error: expected i64, got pair\n|rt_d_msg_i64ty_str\tType error: expected i64, got string\n|rt_d_msg_i64ty_sym\tType error: expected i64, got symbol\n|rt_d_msg_i64ty_fn\tType error: expected i64, got function\n|rt_d_msg_i64ty_vec\tType error: expected i64, got vec\n|rt_d_msg_i64ty_f32v\tType error: expected i64, got f32-vec\n|rt_d_msg_i64ty_i64v\tType error: expected i64, got i64-vec\n|rt_d_msg_i64ty_map\tType error: expected i64, got map\n|rt_d_msg_i64ty_i32v\tType error: expected i64, got i32-vec\n|rt_d_msg_i64ty_slice\tType error: expected i64, got slice\n|rt_d_msg_i64ty_f64\tType error: expected i64, got f64\n|rt_d_msg_i64ty_u8v\tType error: expected i64, got u8-vec\n|rt_d_msg_i64ty_f64v\tType error: expected i64, got f64-vec\n|rt_d_msg_i64ty_pid\tType error: expected i64, got pid\n|rt_d_msg_i64ty_struct\tType error: expected i64, got struct\n|rt_d_msg_i64ty_obj\tType error: expected i64, got object\n|rt_d_msg_i64ty_nil\tType error: expected i64, got nil\n|rt_d_msg_i64ty_int\tType error: expected i64, got integer\n|rt_d_ar_pfx\tArity mismatch: |rt_d_ar_expects\t expects |rt_d_ar_arg\t argument|rt_d_ar_s\ts|rt_d_ar_got\t, got |rt_d_msg_sb_cap\tCapability violation|rt_d_msg_fuel\tSandbox fuel exhausted|rt_d_msg_catch_depth\tCatch-return nesting depth exceeded|rt_d_efs_sapp\tstring-append expects strings, got |rt_d_ef_len\tlen expects str, vec, map, slice, or list, got |rt_d_ef_at\tat expects str, list, vec, typed vec, or slice, got |rt_d_ef_put\tput expects vec, typed vec, f64-vec, or map, got |rt_d_ef_int\tint expects integer, str, or f64, got |rt_d_ef_sym\tsym expects str, sym, or slice, got |rt_d_ef_vref\tvec-ref expects vec, got |rt_d_ef_vset\tvec-set expects vec, got |rt_d_ef_f64\texpected an f64 value, got |rt_d_ef_f64v\tf64-vec operation expects an f64-vec, got |rt_d_ef_f32v\tf32-vec operation expects an f32-vec, got |rt_d_ef_i32v\ti32-vec operation expects an i32-vec, got |rt_d_ef_u8v\tu8-vec operation expects a u8-vec, got |rt_d_ef_i64v\ti64-vec operation expects an i64-vec, got |rt_d_ef_aplist\tapply expects a proper list as its last argument, got |rt_d_ef_vsz1\tVector size out of range (valid sizes are 0 to |rt_d_ef_vsz2\t elements)\n|rt_d_ef_vsz_33m\tVector size out of range (valid sizes are 0 to 33554432 elements)\n|rt_d_ef_vsz_134m\tVector size out of range (valid sizes are 0 to 134217724 elements)\n|rt_d_ef_vsz_268m\tVector size out of range (valid sizes are 0 to 268435456 elements)\n|rt_d_prof_hdr\tPROFILE_TOP:\n|rt_d_prof_at\t  at |rt_d_prof_calls\t calls=|rt_d_prof_cyc\t cycles=|rt_d_profj_hdr\t{\"profile\":[|rt_d_profj_fn\t{\"fn\":\"|rt_d_profj_calls\t\",\"calls\":|rt_d_profj_cyc\t,\"cycles\":|rt_d_profj_rbrace\t}|rt_d_profj_comma\t,|rt_d_profj_end\t]}\n|rt_d_profj_esc_q\t\\\"|rt_d_profj_esc_bs\t\\\\|rt_d_profj_ufffd\t\\ufffd|rt_d_env_profjson\tALIEN_PROFILE_JSON=|rt_d_env_gcstats\tALIEN_GC_STATS=|rt_d_env_noavx2\tALIEN_NO_AVX2=|",
+    A2 = xa_air_rt_parse_str_data_rev(S2, 0, al_len(S2), A1),
+    lists:reverse(A2).
 
 %% Core I/O and error-trap routines rt_write_all through rt_fatal_str (part 1 of 4 of xa-air-rt-core-io-err-routines).
 % local
@@ -4029,6 +3906,18 @@ xa_air_rt_w1d_simd_extra_b() ->
     ]].
 
 %% Alien semantics helpers
+
+al_wrap(X) when is_integer(X) ->
+    ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_len(nil) -> 0;
+al_len({al_vec, L}) -> length(L);
+al_len(M) when is_map(M) -> map_size(M);
+al_len(L) when is_list(L) -> length(L);
+al_len(B) when is_binary(B) -> byte_size(B).
+
+al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
+al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
 
 al_nth(I, L) when is_list(L), I >= 0 ->
     case I < length(L) of

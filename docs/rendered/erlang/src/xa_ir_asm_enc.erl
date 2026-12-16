@@ -204,7 +204,7 @@ end + xa_mem_tail_len(al_nth(1, Ins), al_nth(2, Ins))));
             true -> 7;
             false -> 6
         end;
-        163 -> case ((al_nth(1, Ins) >= 8) orelse (al_nth(2, Ins) >= 8)) of
+        AlCase_36 when AlCase_36 =:= 56; AlCase_36 =:= 163 -> case ((al_nth(1, Ins) >= 8) orelse (al_nth(2, Ins) >= 8)) of
             true -> 3;
             false -> 2
         end;
@@ -212,7 +212,7 @@ end + xa_mem_tail_len(al_nth(1, Ins), al_nth(2, Ins))));
             true -> 3;
             false -> 2
         end;
-        AlCase_36 when AlCase_36 =:= 1; AlCase_36 =:= 22; AlCase_36 =:= 23; AlCase_36 =:= 24; AlCase_36 =:= 25; AlCase_36 =:= 26; AlCase_36 =:= 27; AlCase_36 =:= 28; AlCase_36 =:= 29; AlCase_36 =:= 30; AlCase_36 =:= 55; AlCase_36 =:= 56; AlCase_36 =:= 57; AlCase_36 =:= 58; AlCase_36 =:= 61; AlCase_36 =:= 62; AlCase_36 =:= 63; AlCase_36 =:= 64; AlCase_36 =:= 65; AlCase_36 =:= 66; AlCase_36 =:= 67; AlCase_36 =:= 182; AlCase_36 =:= 244 -> 3;
+        AlCase_37 when AlCase_37 =:= 1; AlCase_37 =:= 22; AlCase_37 =:= 23; AlCase_37 =:= 24; AlCase_37 =:= 25; AlCase_37 =:= 26; AlCase_37 =:= 27; AlCase_37 =:= 28; AlCase_37 =:= 29; AlCase_37 =:= 30; AlCase_37 =:= 55; AlCase_37 =:= 57; AlCase_37 =:= 58; AlCase_37 =:= 61; AlCase_37 =:= 62; AlCase_37 =:= 63; AlCase_37 =:= 64; AlCase_37 =:= 65; AlCase_37 =:= 66; AlCase_37 =:= 67; AlCase_37 =:= 182; AlCase_37 =:= 244 -> 3;
         _ -> xa_x64_mir_unknown_err(al_car(Ins))
     end.
 
@@ -1180,11 +1180,15 @@ xa_enc_jcc_dst(Cc, Lbl, Dst, Vaddr, Acc) ->
 xa_enc_jcc_raw(Cc, Lbl, Vaddr, Lbls, Acc) ->
     xa_enc_jcc_dst(Cc, Lbl, xa_lookup_label(Lbl, Lbls), Vaddr, Acc).
 
-%% Encode a 32-bit zero-extending mov r32, r32 (REX 0x89 ModRM).
+%% Encode a 32-bit zero-extending mov r32, r32 (optional REX 0x89 ModRM; omits REX when both regs < 8).
 xa_enc_movrr32_raw(Dst, Src, Acc) ->
-    Rex = xa_rex(0, xa_reg_hi(Src), 0, xa_reg_hi(Dst)),
+    R = xa_reg_hi(Src),
+    B = xa_reg_hi(Dst),
     Mrm = xa_modrm(3, xa_reg_lo(Src), xa_reg_lo(Dst)),
-    al_cons(xa_pk3(Rex, 137, Mrm), Acc).
+    case ((R bor B) =:= 0) of
+        true -> al_cons(xa_pk2(137, Mrm), Acc);
+        false -> al_cons(xa_pk3(xa_rex(0, R, 0, B), 137, Mrm), Acc)
+    end.
 
 %% Emit a 32-bit XOR with only the REX bits needed to address extended registers.
 xa_enc_xorrr32_raw(Dst, Src, Acc) ->
