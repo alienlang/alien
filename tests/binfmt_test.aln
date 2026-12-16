@@ -873,6 +873,65 @@
              ((r/Ok _) t) (_ nil))
            "DWARF 4000 DW_LNS_fixed_advance_pc opcodes O(1)-stack"))))
 
+;; Builds a minimal DWARF v5 .debug_line unit with one directory "/secret" and custom file-entry formats/payload.
+(def- mk-dwarf5-unit ((fmt-bytes (list i64)) (entry-bytes (list i64))) -> str
+  (let* ((dir-hdr (list 1 1 8 1 47 115 101 99 114 101 116 0))
+         (hdr-fixed (list 1 1 1 251 14 13 0 1 1 1 1 0 0 0 1 0 0 1))
+         (hdr-body (append hdr-fixed (append dir-hdr (append fmt-bytes entry-bytes))))
+         (prog (list 0 9 2 0 16 0 0 0 0 0 0 4 0 1 0 1 1))
+         (hdr-len (length hdr-body))
+         (unit-len (fx+ (fx+ 8 hdr-len) (length prog)))
+         ((sb !strbuf) (strbuf-push-u16! (strbuf-push-u32! (strbuf-new (fx+ unit-len 16)) unit-len) 5))
+         ((sb !strbuf) (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-byte! sb 8) 0) hdr-len))
+         ((sb !strbuf) (push-u8-list hdr-body sb)))
+    (strbuf-to-str (push-u8-list prog sb))))
+
+;; Verifies DWARF v5 DW_FORM_udata accepts 64-bit ULEB128 values >= 2^32 and out-of-fixnum udata/sdata dir indices never alias dirs[0].
+(def- test-dwarf5-v5-forms ((fails (list str))) -> (list str)
+  (let* (;; Format: path=DW_FORM_string(8), dir_idx=DW_FORM_udata(15), timestamp=DW_FORM_udata(15), size=DW_FORM_udata(15)
+         ;; Entry: "a.c", dir=0, ts=2^32 (0x80 0x80 0x80 0x80 0x10), size=2^40 (0x80 0x80 0x80 0x80 0x80 0x20)
+         (u-big (mk-dwarf5-unit
+                  (list 4 1 8 2 15 3 15 4 15 1)
+                  (list 97 46 99 0 0 128 128 128 128 16 128 128 128 128 128 32)))
+         ;; Format: path=DW_FORM_string(8), dir_idx=DW_FORM_sdata(13) with SLEB128 2^60 (non-fixnum, must not alias dirs[0])
+         (u-sdata (mk-dwarf5-unit
+                    (list 2 1 8 2 13 1)
+                    (list 97 46 99 0 128 128 128 128 128 128 128 128 16)))
+         ;; Format: path=DW_FORM_string(8), dir_idx=DW_FORM_udata(15) with ULEB128 2^60 (non-fixnum, must not alias dirs[0])
+         (u-udata (mk-dwarf5-unit
+                    (list 2 1 8 2 15 1)
+                    (list 97 46 99 0 128 128 128 128 128 128 128 128 16)))
+         (lim (w/binfmt-default-limits)))
+    (->> fails
+      (chk (match (dw/dwarf-line-parse u-big nil 8 lim)
+             ((r/Ok lt)
+              (let ((rows (dw/dwarflinetable-rows lt)))
+                (and (fx> (len rows) 0)
+                     (let ((le (vec-ref rows 0)))
+                       (and (equal (dw/dwarflineentry-dir le) "/secret")
+                            (equal (dw/dwarflineentry-file le) "/secret/a.c")
+                            (fx= (dw/dwarflineentry-line le) 1))))))
+             ((r/Err _) nil))
+           "DWARF5 DW_FORM_udata accepts 64-bit ULEB128 timestamp and size >= 2^32")
+      (chk (match (dw/dwarf-line-parse u-sdata nil 8 lim)
+             ((r/Ok lt)
+              (let ((rows (dw/dwarflinetable-rows lt)))
+                (and (fx> (len rows) 0)
+                     (let ((le (vec-ref rows 0)))
+                       (and (equal (dw/dwarflineentry-dir le) "")
+                            (equal (dw/dwarflineentry-file le) "a.c"))))))
+             ((r/Err _) nil))
+           "DWARF5 DW_FORM_sdata out-of-fixnum dir_index does not alias dirs[0]")
+      (chk (match (dw/dwarf-line-parse u-udata nil 8 lim)
+             ((r/Ok lt)
+              (let ((rows (dw/dwarflinetable-rows lt)))
+                (and (fx> (len rows) 0)
+                     (let ((le (vec-ref rows 0)))
+                       (and (equal (dw/dwarflineentry-dir le) "")
+                            (equal (dw/dwarflineentry-file le) "a.c"))))))
+             ((r/Err _) nil))
+           "DWARF5 DW_FORM_udata out-of-fixnum dir_index does not alias dirs[0]"))))
+
 ;; Entry point running all pure unit tests.
 (def main () -> str
   (let* ((f0 nil)
@@ -883,7 +942,8 @@
          (f5 (test-pe f4))
          (f6 (test-facade f5))
          (f7 (test-regressions f6))
-         (f8 (test-dwarf-o1-stack f7)))
-    (if (null f8)
+         (f8 (test-dwarf-o1-stack f7))
+         (f9 (test-dwarf5-v5-forms f8)))
+    (if (null f9)
       "ALL_TESTS_PASSED"
-      (cat "FAIL: " (string-join (reverse f8) "; ")))))
+      (cat "FAIL: " (string-join (reverse f9) "; ")))))
