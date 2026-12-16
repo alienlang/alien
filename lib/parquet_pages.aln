@@ -80,18 +80,39 @@
   (def- be32 ((s str) (p i64)) -> i64
     (fxor (fxshl (byte s p) 24) (fxor (fxshl (byte s (fx+ p 1)) 16) (fxor (fxshl (byte s (fx+ p 2)) 8) (byte s (fx+ p 3))))))
 
-  ;; LZ4 (codec 5) in Hadoop framing: blocks prefixed by big-endian uncompressed and compressed sizes, which must add
-  ;; up to n exactly. Callers fall back to one raw block, which older writers produced for the same codec id.
+  ;; Decompresses one Hadoop LZ4 block's sequence of BE32-prefixed LZ4 sub-chunks totaling rem bytes.
+  (def- lz4-hadoop-block ((s str) (p i64) (end i64) (rem i64) (acc (list str))) -> (r/Result (pair i64 (list str)) str)
+    (cond
+      ((fx= rem 0) (r/Ok (cons p acc)))
+      ((fx< (fx- end p) 4) (r/Err "parquet: truncated LZ4 frame header"))
+      (t (let ((clen (be32 s p)) (q (fx+ p 4)))
+           (if (or (fx= clen 0) (fx> clen (fx- end q)))
+             (r/Err "parquet: invalid LZ4 frame sizes")
+             (match (lz4/block-decompress-limit (sub s q (fx+ q clen)) rem)
+               ((r/Err e) (r/Err e))
+               ((r/Ok out)
+                (let ((k (len out)))
+                  (if (or (fx<= k 0) (fx> k rem))
+                    (r/Err "parquet: LZ4 frame size mismatch")
+                    (lz4-hadoop-block s (fx+ q clen) end (fx- rem k) (cons out acc)))))))))))
+
+  ;; LZ4 (codec 5) in Hadoop framing: outer blocks prefixed by BE32 uncompressed length, each holding one or more
+  ;; BE32-prefixed compressed sub-chunks whose outputs add up to that length and to n across the page.
+  ;; Callers fall back to one raw block, which older writers produced for the same codec id.
   (def- lz4-hadoop ((s str) (p i64) (end i64) (n i64) (acc (list str)) (total i64)) -> (r/Result str str)
     (cond
-      ((fx= p end) (if (and (fx= total n) (pairp acc)) (r/Ok (bytes-concat (reverse acc))) (r/Err "parquet: LZ4 frame size mismatch")))
-      ((fx< (fx- end p) 8) (r/Err "parquet: truncated LZ4 frame header"))
-      (t (let ((raw (be32 s p)) (clen (be32 s (fx+ p 4))) (q (fx+ p 8)))
-           (if (or (fx> clen (fx- end q)) (fx> raw (fx- n total))) (r/Err "parquet: invalid LZ4 frame sizes")
-             (match (lz4/block-decompress-limit (sub s q (fx+ q clen)) raw)
-               ((r/Err e) (r/Err e))
-               ((r/Ok out) (if (fx= (len out) raw) (lz4-hadoop s (fx+ q clen) end n (cons out acc) (fx+ total raw))
-                             (r/Err "parquet: LZ4 frame size mismatch")))))))))
+      ((fx= p end)
+       (if (and (fx= total n) (or (fx= n 0) (pairp acc)))
+         (r/Ok (bytes-concat (reverse acc)))
+         (r/Err "parquet: LZ4 frame size mismatch")))
+      ((fx< (fx- end p) 4) (r/Err "parquet: truncated LZ4 frame header"))
+      (t (let ((raw (be32 s p)) (q (fx+ p 4)))
+           (cond
+             ((fx> raw (fx- n total)) (r/Err "parquet: invalid LZ4 frame sizes"))
+             ((fx= raw 0) (lz4-hadoop s q end n acc total))
+             (t (match (lz4-hadoop-block s q end raw acc)
+                  ((r/Err e) (r/Err e))
+                  ((r/Ok pr) (lz4-hadoop s (car pr) end n (cdr pr) (fx+ total raw))))))))))
 
   ;; Decompresses an extent into exactly n bytes; uncompressed data is borrowed, never copied.
   (def- inflate ((s str) (p i64) (end i64) (n i64) (codec i64)) -> (r/Result Span str)
