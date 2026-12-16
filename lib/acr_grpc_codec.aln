@@ -12,7 +12,10 @@
     gs-parse-hdrs gs-req-hdrs gs-hdr-clen gs-hpack-decode strip-headers strip-data chunks-len
     header-frames status-pairs resp-pairs call-headers parse-status grpc-path-ok
     GrpcSettings grpcsettings-err grpcsettings-has-ht grpcsettings-ht grpcsettings-min-ht
-    grpcsettings-iw grpcsettings-mf grpcsettings-ms grpc-settings-has-iws-p grpc-parse-settings)
+    grpcsettings-iw grpcsettings-mf grpcsettings-ms grpc-settings-has-iws-p grpc-parse-settings
+    DlHeap DlTip dl-empty-p dl-top-at dl-top-sid dl-push dl-pop
+    GsStreamIdx make-gsstreamidx gsstreamidx-dl gsstreamidx-dl-n gsstreamidx-busy gsstreamidx-out-sids
+    gs-idx-empty gs-idx-drop gs-idx-put gs-idx-pop gs-idx-with-dl)
   (import acr_h2 :as h2)
   (import common_util :as _cu)
   (import http1_lex :as h1x)
@@ -691,4 +694,111 @@
     (let ((n (len p)))
       (if (not (fx= (fxmod n 6) 0))
         (make-grpcsettings 6 nil 0 0 old-iw old-mf old-ms)
-        (parse-settings-go p 0 n old-iw max-win from-server nil 0 0 old-iw old-mf old-ms)))))
+        (parse-settings-go p 0 n old-iw max-win from-server nil 0 0 old-iw old-mf old-ms))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. O(1) Peek / O(log S) Persistent Leftist Min-Heap & Stream Index
+  ;; ---------------------------------------------------------------------------
+
+  ;; Persistent leftist min-heap ordered by (at-ns, sid) for O(1) earliest-deadline peek.
+  (data DlHeap
+    (DlTip)
+    (DlNode (at i64) (sid i64) (rank i64) (l DlHeap) (r DlHeap)))
+
+  ;; Spine frame pushed during tail-recursive leftist merge so stack usage stays O(1).
+  (struct DlFrame (at i64) (sid i64) (l DlHeap))
+
+  ;; Right-spine rank of a leftist heap node (0 for empty).
+  (def- dl-rank ((h DlHeap)) -> i64
+    (match h ((DlNode _ _ r _ _) r) (_ 0)))
+
+  ;; Build a leftist heap node preserving rank(left) >= rank(right).
+  (def- dl-mk ((at i64) (sid i64) (a DlHeap) (b DlHeap)) -> DlHeap
+    (let ((ra (dl-rank a)) (rb (dl-rank b)))
+      (if (fx>= ra rb) (DlNode at sid (fx+ rb 1) a b) (DlNode at sid (fx+ ra 1) b a))))
+
+  ;; Rebuild merged spine bottom-up in O(1) stack.
+  (def- dl-unwind ((fs (list DlFrame)) (acc DlHeap)) -> DlHeap
+    (if (null fs) acc
+      (let ((f (car fs)))
+        (dl-unwind (cdr fs) (dl-mk (dlframe-at f) (dlframe-sid f) (dlframe-l f) acc)))))
+
+  ;; Strictly self-tail-recursive leftist heap merge ordered by ascending (at, sid).
+  (def- dl-merge-go ((a DlHeap) (b DlHeap) (fs (list DlFrame))) -> DlHeap
+    (match a
+      ((DlTip) (dl-unwind fs b))
+      ((DlNode aa as _ al ar)
+       (match b
+         ((DlTip) (dl-unwind fs a))
+         ((DlNode ba bs _ bl br)
+          (if (or (fx< aa ba) (and (fx= aa ba) (fx<= as bs)))
+            (dl-merge-go ar b (cons (make-dlframe aa as al) fs))
+            (dl-merge-go a br (cons (make-dlframe ba bs bl) fs))))))))
+
+  ;; True when deadline heap h is empty.
+  (def dl-empty-p ((h DlHeap)) -> bool
+    (match h ((DlTip) t) (_ nil)))
+
+  ;; Earliest deadline timestamp at the root of h (0 when empty).
+  (def dl-top-at ((h DlHeap)) -> i64
+    (match h ((DlNode at _ _ _ _) at) (_ 0)))
+
+  ;; Stream id of the earliest deadline entry at the root of h (0 when empty).
+  (def dl-top-sid ((h DlHeap)) -> i64
+    (match h ((DlNode _ sid _ _ _) sid) (_ 0)))
+
+  ;; Push (at, sid) into the persistent deadline min-heap in O(log S).
+  (def dl-push ((h DlHeap) (at i64) (sid i64)) -> DlHeap
+    (dl-merge-go h (DlNode at sid 1 (DlTip) (DlTip)) nil))
+
+  ;; Drop the minimum entry from the persistent deadline min-heap in O(log S).
+  (def dl-pop ((h DlHeap)) -> DlHeap
+    (match h ((DlNode _ _ _ l r) (dl-merge-go l r nil)) (_ h)))
+
+  ;; Per-connection O(1) stream index: lazy deadline min-heap, live busy-handler count, and pending-output stream set.
+  (struct GsStreamIdx (dl DlHeap) (dl-n i64) (busy i64) (out-sids (map i64 bool)))
+
+  ;; Empty stream index for a fresh gRPC server connection.
+  (def gs-idx-empty () -> GsStreamIdx
+    (make-gsstreamidx (DlTip) 0 0 (map)))
+
+  ;; Replace the deadline heap and entry count while keeping busy count and pending-output set.
+  (def gs-idx-with-dl ((ix GsStreamIdx) (h DlHeap) (n i64)) -> GsStreamIdx
+    (make-gsstreamidx h n (gsstreamidx-busy ix) (gsstreamidx-out-sids ix)))
+
+  ;; Pop one entry from the deadline heap of ix.
+  (def gs-idx-pop ((ix GsStreamIdx)) -> GsStreamIdx
+    (let ((n1 (fx- (gsstreamidx-dl-n ix) 1)))
+      (make-gsstreamidx (dl-pop (gsstreamidx-dl ix)) (if (fx< n1 0) 0 n1)
+        (gsstreamidx-busy ix) (gsstreamidx-out-sids ix))))
+
+  ;; Update stream index when removing sid (resets lazy deadline heap when last stream closes).
+  (def gs-idx-drop ((ix GsStreamIdx) (sid i64) (was-busy bool) (now-empty bool)) -> GsStreamIdx
+    (let* ((b1 (if was-busy (fx- (gsstreamidx-busy ix) 1) (gsstreamidx-busy ix)))
+           (os0 (gsstreamidx-out-sids ix))
+           (os1 (if (has os0 sid) (del os0 sid) os0)))
+      (make-gsstreamidx (if now-empty (DlTip) (gsstreamidx-dl ix)) (if now-empty 0 (gsstreamidx-dl-n ix))
+        (if (fx< b1 0) 0 b1) os1)))
+
+  ;; Update stream index on stream insert/mutation with O(1) busy/out tracking and O(log S) deadline push.
+  (def gs-idx-put ((ix GsStreamIdx) (sid i64) (old-busy bool) (new-busy bool) (new-out bool)
+                   (add-d bool) (d i64) (add-a bool) (a i64)) -> GsStreamIdx
+    (let* ((b1
+             (fx+ (gsstreamidx-busy ix)
+               (cond
+                 (new-busy (if old-busy 0 1))
+                 (old-busy -1)
+                 (t 0))))
+           (os0 (gsstreamidx-out-sids ix))
+           (os1
+             (cond
+               (new-out (if (has os0 sid) os0 (put os0 sid t)))
+               ((has os0 sid) (del os0 sid))
+               (t os0)))
+           (h0 (gsstreamidx-dl ix))
+           (n0 (gsstreamidx-dl-n ix))
+           (h1 (if add-d (dl-push h0 d sid) h0))
+           (n1 (if add-d (fx+ n0 1) n0))
+           (h2 (if add-a (dl-push h1 a sid) h1))
+           (n2 (if add-a (fx+ n1 1) n1)))
+      (make-gsstreamidx h2 n2 (if (fx< b1 0) 0 b1) os1))))

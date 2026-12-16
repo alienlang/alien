@@ -1669,6 +1669,23 @@
         buf
         (read-until-needle fd needle (cat buf chunk) (fx- steps 1))))))
 
+;; True when client bytes b, walked as HTTP/2 frames from pos, hold a HEADERS frame header for stream 1.
+(def- has-headers-1? ((b str) (pos i64)) -> bool
+  (if (fx> (fx+ pos 9) (len b)) nil
+    (let ((flen (fxor (fxshl (byte b pos) 16) (fxor (fxshl (byte b (fx+ pos 1)) 8) (byte b (fx+ pos 2)))))
+          (sid (fxand (fxor (fxshl (byte b (fx+ pos 5)) 24)
+                            (fxor (fxshl (byte b (fx+ pos 6)) 16) (fxor (fxshl (byte b (fx+ pos 7)) 8) (byte b (fx+ pos 8)))))
+                      2147483647)))
+      (if (and (fx= (byte b (fx+ pos 3)) 1) (fx= sid 1)) t (has-headers-1? b (fx+ pos (fx+ 9 flen)))))))
+
+;; Read client bytes until stream 1's HEADERS arrived (bounded), so a WINDOW_UPDATE for stream 1 never races
+;; ahead of the stream it names (an idle-stream WINDOW_UPDATE is a connection error, RFC 9113 Section 6.9).
+(def- read-until-headers-1 ((fd i64) (buf str) (steps i64)) -> str !io
+  (if (or (fx<= steps 0) (and (fx>= (len buf) 24) (has-headers-1? buf 24)))
+    buf
+    (let ((chunk (net/acr-tcp-read-opt fd 65536 400)))
+      (if (or (null chunk) (fx= (len chunk) 0)) buf (read-until-headers-1 fd (cat buf chunk) (fx- steps 1))))))
+
 ;; Regression: RFC 9113 Section 5.3.1 self-dependency rejection, fail-closed padding/envelope
 ;; stripping, client rejection of server SETTINGS_ENABLE_PUSH=1 (Section 6.5.2), and in-order
 ;; duplicate SETTINGS_INITIAL_WINDOW_SIZE / SETTINGS_HEADER_TABLE_SIZE enforcement (Section 6.5.3).
@@ -1745,8 +1762,7 @@
                      (if-some (cfd (net/acr-tcp-accept-opt lfd 3000))
                        (progn
                          (net/acr-tcp-write-opt cfd (h2/acr-h2-frame-settings (list (cons 4 0))) 2000)
-                         (net/acr-tcp-read-opt cfd 65536 400)
-                         (net/acr-tcp-read-opt cfd 65536 200)
+                         (read-until-headers-1 cfd "" 10)
                          (net/acr-tcp-write-opt cfd (h2/acr-h2-frame-window-update 1 100000) 2000)
                          (net/acr-tcp-read-opt cfd 65536 300)
                          (net/acr-tcp-read-opt cfd 65536 300)

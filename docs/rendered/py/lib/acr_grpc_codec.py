@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 76 fns, 3 structs | 0 effectful]
+# [Alien pure view (python) | 90 fns, 6 structs | 0 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
@@ -35,7 +35,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_grpc_codec
 
-# export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gsflood, gs-flood-new, gs-flood-ctl, gs-flood-open, gs-flood-reset, gs-parse-hdrs, gs-req-hdrs, gs-hdr-clen, gs-hpack-decode, strip-headers, strip-data, chunks-len, header-frames, status-pairs, resp-pairs, call-headers, parse-status, grpc-path-ok, grpcsettings, grpcsettings-err, grpcsettings-has-ht, grpcsettings-ht, grpcsettings-min-ht, grpcsettings-iw, grpcsettings-mf, grpcsettings-ms, grpc-settings-has-iws-p, grpc-parse-settings
+# export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gsflood, gs-flood-new, gs-flood-ctl, gs-flood-open, gs-flood-reset, gs-parse-hdrs, gs-req-hdrs, gs-hdr-clen, gs-hpack-decode, strip-headers, strip-data, chunks-len, header-frames, status-pairs, resp-pairs, call-headers, parse-status, grpc-path-ok, grpcsettings, grpcsettings-err, grpcsettings-has-ht, grpcsettings-ht, grpcsettings-min-ht, grpcsettings-iw, grpcsettings-mf, grpcsettings-ms, grpc-settings-has-iws-p, grpc-parse-settings, dlheap, dltip, dl-empty-p, dl-top-at, dl-top-sid, dl-push, dl-pop, gsstreamidx, make-gsstreamidx, gsstreamidx-dl, gsstreamidx-dl-n, gsstreamidx-busy, gsstreamidx-out-sids, gs-idx-empty, gs-idx-drop, gs-idx-put, gs-idx-pop, gs-idx-with-dl
 
 import acr_h2 as h2
 
@@ -1044,4 +1044,166 @@ def acr_grpc_codec__grpc_parse_settings(p: str, old_iw: int, max_win: int, old_m
         return acr_grpc_codec__make_grpcsettings(6, None, 0, 0, old_iw, old_mf, old_ms)
     else:
         return acr_grpc_codec__parse_settings_go(p, 0, n, old_iw, max_win, from_server, None, 0, 0, old_iw, old_mf, old_ms)
+
+# Persistent leftist min-heap ordered by (at-ns, sid) for O(1) earliest-deadline peek.
+@dataclass(frozen=True)
+class AcrGrpcCodec__DlTip:
+    pass
+
+@dataclass(frozen=True)
+class AcrGrpcCodec__DlNode:
+    at: int
+    sid: int
+    rank: int
+    l: AcrGrpcCodec__DlHeap
+    r: AcrGrpcCodec__DlHeap
+
+AcrGrpcCodec__DlHeap = AcrGrpcCodec__DlTip | AcrGrpcCodec__DlNode
+
+# Spine frame pushed during tail-recursive leftist merge so stack usage stays O(1).
+@dataclass(frozen=True)
+class AcrGrpcCodec__DlFrame:
+    at: int
+    sid: int
+    l: AcrGrpcCodec__DlHeap
+
+# Right-spine rank of a leftist heap node (0 for empty).
+# local
+def acr_grpc_codec__dl_rank(h: AcrGrpcCodec__DlHeap) -> int:
+    match h:
+        case AcrGrpcCodec__DlNode(_, _, r, _, _):
+            return r
+        case _:
+            return 0
+
+# Build a leftist heap node preserving rank(left) >= rank(right).
+# local
+def acr_grpc_codec__dl_mk(at: int, sid: int, a: AcrGrpcCodec__DlHeap, b: AcrGrpcCodec__DlHeap) -> AcrGrpcCodec__DlHeap:
+    ra = acr_grpc_codec__dl_rank(a)
+    rb = acr_grpc_codec__dl_rank(b)
+    if (ra >= rb):
+        return AcrGrpcCodec__DlNode(at, sid, al_wrap((rb + 1)), a, b)
+    else:
+        return AcrGrpcCodec__DlNode(at, sid, al_wrap((ra + 1)), b, a)
+
+# Rebuild merged spine bottom-up in O(1) stack.
+# local
+def acr_grpc_codec__dl_unwind(fs: list[AcrGrpcCodec__DlFrame], acc: AcrGrpcCodec__DlHeap) -> AcrGrpcCodec__DlHeap:
+    if (fs is None):
+        return acc
+    else:
+        f = head(fs)
+        return acr_grpc_codec__dl_unwind(tail(fs), acr_grpc_codec__dl_mk(acr_grpc_codec__dlframe_at(f), acr_grpc_codec__dlframe_sid(f), acr_grpc_codec__dlframe_l(f), acc))
+
+# Strictly self-tail-recursive leftist heap merge ordered by ascending (at, sid).
+# local
+def acr_grpc_codec__dl_merge_go(a: AcrGrpcCodec__DlHeap, b: AcrGrpcCodec__DlHeap, fs: list[AcrGrpcCodec__DlFrame]) -> AcrGrpcCodec__DlHeap:
+    match a:
+        case AcrGrpcCodec__DlTip():
+            return acr_grpc_codec__dl_unwind(fs, b)
+        case AcrGrpcCodec__DlNode(aa, as_, _, al, ar):
+            match b:
+                case AcrGrpcCodec__DlTip():
+                    return acr_grpc_codec__dl_unwind(fs, a)
+                case AcrGrpcCodec__DlNode(ba, bs, _, bl, br):
+                    if ((aa < ba) or (al_num_eq(aa, ba) and (as_ <= bs))):
+                        return acr_grpc_codec__dl_merge_go(ar, b, cons(acr_grpc_codec__make_dlframe(aa, as_, al), fs))
+                    else:
+                        return acr_grpc_codec__dl_merge_go(a, br, cons(acr_grpc_codec__make_dlframe(ba, bs, bl), fs))
+
+# True when deadline heap h is empty.
+def acr_grpc_codec__dl_empty_p(h: AcrGrpcCodec__DlHeap) -> bool:
+    match h:
+        case AcrGrpcCodec__DlTip():
+            return True
+        case _:
+            return None
+
+# Earliest deadline timestamp at the root of h (0 when empty).
+def acr_grpc_codec__dl_top_at(h: AcrGrpcCodec__DlHeap) -> int:
+    match h:
+        case AcrGrpcCodec__DlNode(at, _, _, _, _):
+            return at
+        case _:
+            return 0
+
+# Stream id of the earliest deadline entry at the root of h (0 when empty).
+def acr_grpc_codec__dl_top_sid(h: AcrGrpcCodec__DlHeap) -> int:
+    match h:
+        case AcrGrpcCodec__DlNode(_, sid, _, _, _):
+            return sid
+        case _:
+            return 0
+
+# Push (at, sid) into the persistent deadline min-heap in O(log S).
+def acr_grpc_codec__dl_push(h: AcrGrpcCodec__DlHeap, at: int, sid: int) -> AcrGrpcCodec__DlHeap:
+    return acr_grpc_codec__dl_merge_go(h, AcrGrpcCodec__DlNode(at, sid, 1, AcrGrpcCodec__DlTip(), AcrGrpcCodec__DlTip()), None)
+
+# Drop the minimum entry from the persistent deadline min-heap in O(log S).
+def acr_grpc_codec__dl_pop(h: AcrGrpcCodec__DlHeap) -> AcrGrpcCodec__DlHeap:
+    match h:
+        case AcrGrpcCodec__DlNode(_, _, _, l, r):
+            return acr_grpc_codec__dl_merge_go(l, r, None)
+        case _:
+            return h
+
+# Per-connection O(1) stream index: lazy deadline min-heap, live busy-handler count, and pending-output stream set.
+@dataclass(frozen=True)
+class AcrGrpcCodec__GsStreamIdx:
+    dl: AcrGrpcCodec__DlHeap
+    dl_n: int
+    busy: int
+    out_sids: dict[int, bool]
+
+# Empty stream index for a fresh gRPC server connection.
+def acr_grpc_codec__gs_idx_empty() -> AcrGrpcCodec__GsStreamIdx:
+    return acr_grpc_codec__make_gsstreamidx(AcrGrpcCodec__DlTip(), 0, 0, {})
+
+# Replace the deadline heap and entry count while keeping busy count and pending-output set.
+def acr_grpc_codec__gs_idx_with_dl(ix: AcrGrpcCodec__GsStreamIdx, h: AcrGrpcCodec__DlHeap, n: int) -> AcrGrpcCodec__GsStreamIdx:
+    return acr_grpc_codec__make_gsstreamidx(
+        h,
+        n,
+        acr_grpc_codec__gsstreamidx_busy(ix),
+        acr_grpc_codec__gsstreamidx_out_sids(ix)
+    )
+
+# Pop one entry from the deadline heap of ix.
+def acr_grpc_codec__gs_idx_pop(ix: AcrGrpcCodec__GsStreamIdx) -> AcrGrpcCodec__GsStreamIdx:
+    n1 = al_wrap((acr_grpc_codec__gsstreamidx_dl_n(ix) - 1))
+    return acr_grpc_codec__make_gsstreamidx(
+        acr_grpc_codec__dl_pop(acr_grpc_codec__gsstreamidx_dl(ix)),
+        (0 if (n1 < 0) else n1),
+        acr_grpc_codec__gsstreamidx_busy(ix),
+        acr_grpc_codec__gsstreamidx_out_sids(ix)
+    )
+
+# Update stream index when removing sid (resets lazy deadline heap when last stream closes).
+def acr_grpc_codec__gs_idx_drop(ix: AcrGrpcCodec__GsStreamIdx, sid: int, was_busy: bool, now_empty: bool) -> AcrGrpcCodec__GsStreamIdx:
+    b1 = (
+        al_wrap((acr_grpc_codec__gsstreamidx_busy(ix) - 1))
+        if al_truthy(was_busy)
+        else acr_grpc_codec__gsstreamidx_busy(ix)
+    )
+    os0 = acr_grpc_codec__gsstreamidx_out_sids(ix)
+    os1 = (map_del(os0, sid) if (sid in os0) else os0)
+    return acr_grpc_codec__make_gsstreamidx(
+        (AcrGrpcCodec__DlTip() if al_truthy(now_empty) else acr_grpc_codec__gsstreamidx_dl(ix)),
+        (0 if al_truthy(now_empty) else acr_grpc_codec__gsstreamidx_dl_n(ix)),
+        (0 if (b1 < 0) else b1),
+        os1
+    )
+
+# Update stream index on stream insert/mutation with O(1) busy/out tracking and O(log S) deadline push.
+def acr_grpc_codec__gs_idx_put(ix: AcrGrpcCodec__GsStreamIdx, sid: int, old_busy: bool, new_busy: bool, new_out: bool, add_d: bool, d: int, add_a: bool, a: int) -> AcrGrpcCodec__GsStreamIdx:
+    b1 = al_wrap((acr_grpc_codec__gsstreamidx_busy(ix) + ((0 if al_truthy(old_busy) else 1) if al_truthy(new_busy) else (-1 if al_truthy(old_busy) else 0))))
+    os0 = acr_grpc_codec__gsstreamidx_out_sids(ix)
+    os1 = ((os0 if (sid in os0) else map_put(os0, sid, True)) if al_truthy(new_out) else (map_del(os0, sid) if (sid in os0) else os0))
+    h0 = acr_grpc_codec__gsstreamidx_dl(ix)
+    n0 = acr_grpc_codec__gsstreamidx_dl_n(ix)
+    h1 = (acr_grpc_codec__dl_push(h0, d, sid) if al_truthy(add_d) else h0)
+    n1 = (al_wrap((n0 + 1)) if al_truthy(add_d) else n0)
+    h2_2 = (acr_grpc_codec__dl_push(h1, a, sid) if al_truthy(add_a) else h1)
+    n2 = (al_wrap((n1 + 1)) if al_truthy(add_a) else n1)
+    return acr_grpc_codec__make_gsstreamidx(h2_2, n2, (0 if (b1 < 0) else b1), os1)
 

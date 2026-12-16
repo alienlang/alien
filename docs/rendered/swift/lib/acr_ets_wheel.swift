@@ -88,8 +88,10 @@ enum AcrEtsWheel {
     private static func nextPow2(_ n: Int64, _ p: Int64) -> Int64 {
         if (p >= n || p >= wMaxPcap()) {
             return p
+        } else if n >= wMaxPcap() {
+            return wMaxPcap()
         } else {
-            return nextPow2(n, p << 1)
+            return 1 << (64 - i64Clz(n - 1))
         }
     }
 

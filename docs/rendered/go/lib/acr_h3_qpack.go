@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 79 fns, 6 structs | 0 effectful]
+// [Alien pure view (go) | 103 fns, 6 structs | 0 effectful]
 package acr_h3_qpack
 
 // Alien semantics helpers used below
@@ -133,6 +133,16 @@ func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
+func alMapGetOr(m any, k any, d any) any {
+	mp, ok := m.(map[any]any)
+	if !ok {
+		panic("map-get-or: expected map")
+	}
+	if v, found := mp[k]; found {
+		return v
+	}
+	return d
+}
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -753,22 +763,261 @@ func qpackStaticEntry(i int64) struct{ Head string; Tail string } {
 	return struct{ Head string; Tail string }{Head: qpackStaticName(i), Tail: qpackStaticVal(i)}
 }
 
-// Linear scan of static table entries from i..98; returns matching index or -1.
+// Match a single static index against optional value.
 // local
-func stFindLoop(name string, value string, wantValue bool, i int64) int64 {
-	if (i >= 99) {
-		return -1
-	} else if (alEqual(qpackStaticName(i), name) &&
-		((!alTruthy(wantValue)) || alEqual(qpackStaticVal(i), value))) {
-		return i
+func stMatchOne(idx int64, value string, wantValue bool) int64 {
+	if ((!alTruthy(wantValue)) || alEqual(qpackStaticVal(idx), value)) {
+		return idx
 	} else {
-		return stFindLoop(name, value, wantValue, alWrap((i + 1)))
+		return -1
 	}
 }
 
-// Find first static table entry matching name (and value when want-value), or -1.
+// Scan a small contiguous static-table range [lo..hi] for an exact value match (returns lo immediately when not want-value).
+// local
+func stMatchSpan(lo int64, hi int64, value string, wantValue bool) int64 {
+	if (!alTruthy(wantValue)) {
+		return lo
+	} else if (lo > hi) {
+		return -1
+	} else if alEqual(qpackStaticVal(lo), value) {
+		return lo
+	} else {
+		return stMatchSpan(alWrap((lo + 1)), hi, value, wantValue)
+	}
+}
+
+// O(1) dispatch for static pseudo-headers (`:` = 58).
+// local
+func stFindColon(name string, value string, wantValue bool) int64 {
+	if alEqual(name, ":status") {
+		if (!alTruthy(wantValue)) {
+			return 24
+		} else {
+			r := stMatchSpan(24, 28, value, true)
+			if (r >= 0) {
+				return r
+			} else {
+				return stMatchSpan(63, 71, value, true)
+			}
+		}
+	} else if alEqual(name, ":method") {
+		return stMatchSpan(15, 21, value, wantValue)
+	} else if alEqual(name, ":path") {
+		return stMatchOne(1, value, wantValue)
+	} else if alEqual(name, ":scheme") {
+		return stMatchSpan(22, 23, value, wantValue)
+	} else if alEqual(name, ":authority") {
+		return stMatchOne(0, value, wantValue)
+	} else {
+		return -1
+	}
+}
+
+// O(1) dispatch for static headers starting with 'a' (97).
+// local
+func stFindA(name string, value string, wantValue bool) int64 {
+	if alEqual(name, "accept") {
+		return stMatchSpan(29, 30, value, wantValue)
+	} else if alEqual(name, "accept-encoding") {
+		return stMatchOne(31, value, wantValue)
+	} else if alEqual(name, "accept-ranges") {
+		return stMatchOne(32, value, wantValue)
+	} else if alEqual(name, "accept-language") {
+		return stMatchOne(72, value, wantValue)
+	} else if alEqual(name, "age") {
+		return stMatchOne(2, value, wantValue)
+	} else if alEqual(name, "alt-svc") {
+		return stMatchOne(83, value, wantValue)
+	} else if alEqual(name, "authorization") {
+		return stMatchOne(84, value, wantValue)
+	} else if alEqual(name, "access-control-allow-origin") {
+		return stMatchOne(35, value, wantValue)
+	} else if alEqual(name, "access-control-allow-headers") {
+		if (!alTruthy(wantValue)) {
+			return 33
+		} else {
+			r := stMatchSpan(33, 34, value, true)
+			if (r >= 0) {
+				return r
+			} else {
+				return stMatchOne(75, value, true)
+			}
+		}
+	} else if alEqual(name, "access-control-allow-credentials") {
+		return stMatchSpan(73, 74, value, wantValue)
+	} else if alEqual(name, "access-control-allow-methods") {
+		return stMatchSpan(76, 78, value, wantValue)
+	} else if alEqual(name, "access-control-expose-headers") {
+		return stMatchOne(79, value, wantValue)
+	} else if alEqual(name, "access-control-request-headers") {
+		return stMatchOne(80, value, wantValue)
+	} else if alEqual(name, "access-control-request-method") {
+		return stMatchSpan(81, 82, value, wantValue)
+	} else {
+		return -1
+	}
+}
+
+// O(1) dispatch for static headers starting with 'c' (99).
+// local
+func stFindC(name string, value string, wantValue bool) int64 {
+	if alEqual(name, "content-type") {
+		if (!alTruthy(wantValue)) {
+			return 44
+		} else if (alLen(value) == 0) {
+			return -1
+		} else {
+			__xar_case_k := alAt(value, 0)
+			switch __xar_case_k {
+			case 97:
+				return stMatchSpan(44, 47, value, true)
+			case 105:
+				return stMatchSpan(48, 50, value, true)
+			case 116:
+				return stMatchSpan(51, 54, value, true)
+			default:
+				return -1
+			}
+		}
+	} else if alEqual(name, "content-length") {
+		return stMatchOne(4, value, wantValue)
+	} else if alEqual(name, "cache-control") {
+		return stMatchSpan(36, 41, value, wantValue)
+	} else if alEqual(name, "content-encoding") {
+		return stMatchSpan(42, 43, value, wantValue)
+	} else if alEqual(name, "cookie") {
+		return stMatchOne(5, value, wantValue)
+	} else if alEqual(name, "content-disposition") {
+		return stMatchOne(3, value, wantValue)
+	} else if alEqual(name, "content-security-policy") {
+		return stMatchOne(85, value, wantValue)
+	} else {
+		return -1
+	}
+}
+
+// Find first static table entry matching name (and value when want-value) in O(1), or -1.
 func qpackStaticFind(name string, value string, wantValue bool) int64 {
-	return stFindLoop(name, value, wantValue, 0)
+	if (alLen(name) == 0) {
+		return -1
+	} else {
+		__xar_case_k := alAt(name, 0)
+		switch __xar_case_k {
+		case 58:
+			return stFindColon(name, value, wantValue)
+		case 97:
+			return stFindA(name, value, wantValue)
+		case 99:
+			return stFindC(name, value, wantValue)
+		case 100:
+			if alEqual(name, "date") {
+				return stMatchOne(6, value, wantValue)
+			} else {
+				return -1
+			}
+		case 101:
+			if alEqual(name, "etag") {
+				return stMatchOne(7, value, wantValue)
+			} else if alEqual(name, "early-data") {
+				return stMatchOne(86, value, wantValue)
+			} else if alEqual(name, "expect-ct") {
+				return stMatchOne(87, value, wantValue)
+			} else {
+				return -1
+			}
+		case 102:
+			if alEqual(name, "forwarded") {
+				return stMatchOne(88, value, wantValue)
+			} else {
+				return -1
+			}
+		case 105:
+			if alEqual(name, "if-modified-since") {
+				return stMatchOne(8, value, wantValue)
+			} else if alEqual(name, "if-none-match") {
+				return stMatchOne(9, value, wantValue)
+			} else if alEqual(name, "if-range") {
+				return stMatchOne(89, value, wantValue)
+			} else {
+				return -1
+			}
+		case 108:
+			if alEqual(name, "last-modified") {
+				return stMatchOne(10, value, wantValue)
+			} else if alEqual(name, "link") {
+				return stMatchOne(11, value, wantValue)
+			} else if alEqual(name, "location") {
+				return stMatchOne(12, value, wantValue)
+			} else {
+				return -1
+			}
+		case 111:
+			if alEqual(name, "origin") {
+				return stMatchOne(90, value, wantValue)
+			} else {
+				return -1
+			}
+		case 112:
+			if alEqual(name, "purpose") {
+				return stMatchOne(91, value, wantValue)
+			} else {
+				return -1
+			}
+		case 114:
+			if alEqual(name, "referer") {
+				return stMatchOne(13, value, wantValue)
+			} else if alEqual(name, "range") {
+				return stMatchOne(55, value, wantValue)
+			} else {
+				return -1
+			}
+		case 115:
+			if alEqual(name, "set-cookie") {
+				return stMatchOne(14, value, wantValue)
+			} else if alEqual(name, "strict-transport-security") {
+				return stMatchSpan(56, 58, value, wantValue)
+			} else if alEqual(name, "server") {
+				return stMatchOne(92, value, wantValue)
+			} else {
+				return -1
+			}
+		case 116:
+			if alEqual(name, "timing-allow-origin") {
+				return stMatchOne(93, value, wantValue)
+			} else {
+				return -1
+			}
+		case 117:
+			if alEqual(name, "upgrade-insecure-requests") {
+				return stMatchOne(94, value, wantValue)
+			} else if alEqual(name, "user-agent") {
+				return stMatchOne(95, value, wantValue)
+			} else {
+				return -1
+			}
+		case 118:
+			if alEqual(name, "vary") {
+				return stMatchSpan(59, 60, value, wantValue)
+			} else {
+				return -1
+			}
+		case 120:
+			if alEqual(name, "x-content-type-options") {
+				return stMatchOne(61, value, wantValue)
+			} else if alEqual(name, "x-xss-protection") {
+				return stMatchOne(62, value, wantValue)
+			} else if alEqual(name, "x-forwarded-for") {
+				return stMatchOne(96, value, wantValue)
+			} else if alEqual(name, "x-frame-options") {
+				return stMatchSpan(97, 98, value, wantValue)
+			} else {
+				return -1
+			}
+		default:
+			return -1
+		}
+	}
 }
 
 // One entry stored in the QPACK dynamic table with its RFC 9204 Section 3.2.1 byte size.
@@ -794,10 +1043,8 @@ func makeQpacksecref(ric int64, minRef int64) QpackSecRef {
 	return QpackSecRef{Ric: ric, MinRef: minRef}
 }
 
-// QPACK dynamic table state: FIFO ring indexed by absolute insert count, peer's advertised
-// SETTINGS_QPACK_MAX_TABLE_CAPACITY (for MaxEntries), per-stream unacknowledged refs with a running
-// section count, and Huffman table.
-type QpackTable struct {
+// Internal QPACK dynamic table state with O(1) reverse lookup indexes by-name and by-pair.
+type QpackTableRaw struct {
 	MaxCap int64
 	PeerMaxCap int64
 	Cap int64
@@ -810,10 +1057,148 @@ type QpackTable struct {
 	Unacked map[int64][]QpackSecRef
 	UnackedCount int64
 	Huff huff.Hufftable
+	ByName map[string]int64
+	ByPair map[string]map[string]int64
 }
 
-func makeQpacktable(maxCap int64, peerMaxCap int64, cap int64, size int64, insertCount int64, droppedCount int64, knownReceived int64, maxBlocked int64, entries map[int64]QpackEntry, unacked map[int64][]QpackSecRef, unackedCount int64, huff huff.Hufftable) QpackTable {
-	return QpackTable{MaxCap: maxCap, PeerMaxCap: peerMaxCap, Cap: cap, Size: size, InsertCount: insertCount, DroppedCount: droppedCount, KnownReceived: knownReceived, MaxBlocked: maxBlocked, Entries: entries, Unacked: unacked, UnackedCount: unackedCount, Huff: huff}
+func makeQpacktableraw(maxCap int64, peerMaxCap int64, cap int64, size int64, insertCount int64, droppedCount int64, knownReceived int64, maxBlocked int64, entries map[int64]QpackEntry, unacked map[int64][]QpackSecRef, unackedCount int64, huff huff.Hufftable, byName map[string]int64, byPair map[string]map[string]int64) QpackTableRaw {
+	return QpackTableRaw{MaxCap: maxCap, PeerMaxCap: peerMaxCap, Cap: cap, Size: size, InsertCount: insertCount, DroppedCount: droppedCount, KnownReceived: knownReceived, MaxBlocked: maxBlocked, Entries: entries, Unacked: unacked, UnackedCount: unackedCount, Huff: huff, ByName: byName, ByPair: byPair}
+}
+
+// Public QPACK dynamic table type alias preserving the 12-argument make-qpacktable and accessor API.
+type QpackTable = QpackTableRaw
+
+// Populate reverse lookup maps from an initial entries map in ascending abs-idx order.
+// local
+func indexEntriesLoop(entries map[int64]QpackEntry, ks []int64, bn map[string]int64, bp map[string]map[string]int64) struct{ Head map[string]int64; Tail map[string]map[string]int64 } {
+	if (ks == nil) {
+		return struct{ Head map[string]int64; Tail map[string]map[string]int64 }{Head: bn, Tail: bp}
+	} else {
+		k := alHead(ks)
+		e := entries[k]
+		nm := qpackentryName(e)
+		vl := qpackentryValue(e)
+		vm := func() any { if alHas(bp, nm) { return bp[nm] }; return map[any]any{} }()
+		return indexEntriesLoop(entries, alTail(ks), alPut(bn, nm, k), alPut(bp, nm, alPut(vm, vl, k)))
+	}
+}
+
+// Construct a QpackTable from its 12 public fields, building reverse maps if entries is non-empty.
+func makeQpacktable(maxCap int64, peerMaxCap int64, cap_2 int64, size int64, insertCount int64, droppedCount int64, knownReceived int64, maxBlocked int64, entries map[int64]QpackEntry, unacked map[int64][]QpackSecRef, unackedCount int64, huff huff.Hufftable) QpackTable {
+	if (alLen(entries) == 0) {
+		return makeQpacktableraw(
+			maxCap,
+			peerMaxCap,
+			cap_2,
+			size,
+			insertCount,
+			droppedCount,
+			knownReceived,
+			maxBlocked,
+			entries,
+			unacked,
+			unackedCount,
+			huff,
+			map[any]any{},
+			map[any]any{},
+		)
+	} else {
+		idx := indexEntriesLoop(entries, mapKeys(entries), map[any]any{}, map[any]any{})
+		return makeQpacktableraw(
+			maxCap,
+			peerMaxCap,
+			cap_2,
+			size,
+			insertCount,
+			droppedCount,
+			knownReceived,
+			maxBlocked,
+			entries,
+			unacked,
+			unackedCount,
+			huff,
+			alHead(idx),
+			alTail(idx),
+		)
+	}
+}
+
+// Public field accessors of QpackTable.
+func qpacktableMaxCap(t QpackTable) int64 {
+	return qpacktablerawMaxCap(t)
+}
+
+// Public accessor for peer-max-cap.
+func qpacktablePeerMaxCap(t QpackTable) int64 {
+	return qpacktablerawPeerMaxCap(t)
+}
+
+// Public accessor for active cap.
+func qpacktableCap(t QpackTable) int64 {
+	return qpacktablerawCap(t)
+}
+
+// Public accessor for byte size.
+func qpacktableSize(t QpackTable) int64 {
+	return qpacktablerawSize(t)
+}
+
+// Public accessor for insert-count.
+func qpacktableInsertCount(t QpackTable) int64 {
+	return qpacktablerawInsertCount(t)
+}
+
+// Public accessor for dropped-count.
+func qpacktableDroppedCount(t QpackTable) int64 {
+	return qpacktablerawDroppedCount(t)
+}
+
+// Public accessor for known-received.
+func qpacktableKnownReceived(t QpackTable) int64 {
+	return qpacktablerawKnownReceived(t)
+}
+
+// Public accessor for max-blocked.
+func qpacktableMaxBlocked(t QpackTable) int64 {
+	return qpacktablerawMaxBlocked(t)
+}
+
+// Public accessor for entries map.
+func qpacktableEntries(t QpackTable) map[int64]QpackEntry {
+	return qpacktablerawEntries(t)
+}
+
+// Public accessor for unacked stream section refs.
+func qpacktableUnacked(t QpackTable) map[int64][]QpackSecRef {
+	return qpacktablerawUnacked(t)
+}
+
+// Public accessor for unacked section count.
+func qpacktableUnackedCount(t QpackTable) int64 {
+	return qpacktablerawUnackedCount(t)
+}
+
+// Public accessor for Huffman table.
+func qpacktableHuff(t QpackTable) huff.Hufftable {
+	return qpacktablerawHuff(t)
+}
+
+// Internal updater for unacked map.
+// local
+func qpacktableWithUnacked(t QpackTable, u map[int64][]QpackSecRef) QpackTable {
+	return qpacktablerawWithUnacked(t, u)
+}
+
+// Internal updater for known-received count.
+// local
+func qpacktableWithKnownReceived(t QpackTable, kr int64) QpackTable {
+	return qpacktablerawWithKnownReceived(t, kr)
+}
+
+// Internal updater for unacked section count.
+// local
+func qpacktableWithUnackedCount(t QpackTable, uc int64) QpackTable {
+	return qpacktablerawWithUnackedCount(t, uc)
 }
 
 // Result of applying an encoder or decoder unidirectional stream buffer.
@@ -876,7 +1261,7 @@ func qpackTableNew(maxCap int64, maxBlocked int64) QpackTable {
 			return maxBlocked
 		}
 	}()
-	return makeQpacktable(
+	return makeQpacktableraw(
 		mc,
 		mc,
 		0,
@@ -889,6 +1274,8 @@ func qpackTableNew(maxCap int64, maxBlocked int64) QpackTable {
 		map[any]any{},
 		0,
 		huff.acrHuffBuildTable(),
+		map[any]any{},
+		map[any]any{},
 	)
 }
 
@@ -910,7 +1297,7 @@ func qpackTableNewEncoder(peerMaxCap int64, effCap int64, maxBlocked int64) *Qpa
 				return maxBlocked
 			}
 		}()
-		return makeQpacktable(
+		return makeQpacktableraw(
 			ec,
 			pmc,
 			ec,
@@ -923,6 +1310,8 @@ func qpackTableNewEncoder(peerMaxCap int64, effCap int64, maxBlocked int64) *Qpa
 			map[any]any{},
 			0,
 			huff.acrHuffBuildTable(),
+			map[any]any{},
+			map[any]any{},
 		)
 	}
 }
@@ -945,18 +1334,44 @@ func tableConsistentP(t QpackTable) bool {
 		(alLen(qpacktableEntries(t)) == alWrap((ic - dr))))
 }
 
-// Evict oldest entries (lowest absolute indices) until current size <= target-size.
+// Remove abs from by-pair when it is still the newest index for (name, value).
 // local
-func evictLoop(entries map[int64]QpackEntry, size int64, dropped int64, ic int64, target int64) struct{ Head map[int64]QpackEntry; Tail struct{ Head int64; Tail int64 } } {
+func qpackUnindexPair(bp map[string]map[string]int64, name string, val string, abs int64) map[string]map[string]int64 {
+	if (!(alHas(bp, name))) {
+		return bp
+	} else {
+		vm := bp[name]
+		if (!(alMapGetOr(vm, val, -1) == abs)) {
+			return bp
+		} else {
+			vm1 := alDel(vm, val)
+			if (alLen(vm1) == 0) {
+				return alNarrow[map[string]map[string]int64](alDel(bp, name))
+			} else {
+				return alNarrow[map[string]map[string]int64](alPut(bp, name, vm1))
+			}
+		}
+	}
+}
+
+// Evict oldest entries (lowest absolute indices) until current size <= target-size, keeping reverse maps synced.
+// local
+func evictLoop(entries map[int64]QpackEntry, bn map[string]int64, bp map[string]map[string]int64, size int64, dropped int64, ic int64, target int64) (map[int64]QpackEntry, map[string]int64, map[string]map[string]int64, int64, int64) {
 	if ((size <= target) || (dropped >= ic)) {
-		return struct{ Head map[int64]QpackEntry; Tail struct{ Head int64; Tail int64 } }{Head: entries, Tail: alCons(func() any { if (size < 0) { return 0 }; return size }(), dropped)}
+		return entries, bn, bp, func() any { if (size < 0) { return 0 }; return size }(), dropped
 	} else if (!(alHas(entries, dropped))) {
-		return struct{ Head map[int64]QpackEntry; Tail struct{ Head int64; Tail int64 } }{Head: entries, Tail: alCons(0, ic)}
+		return entries, bn, bp, 0, ic
 	} else {
 		e := entries[dropped]
+		en := qpackentryName(e)
+		ev := qpackentryValue(e)
 		ns := alWrap((size - qpackentrySize(e)))
+		bn1 := func() any { if (alMapGetOr(bn, en, -1) == dropped) { return alDel(bn, en) }; return bn }()
+		bp1 := qpackUnindexPair(bp, en, ev, dropped)
 		return evictLoop(
 			alDel(entries, dropped),
+			bn1,
+			bp1,
 			func() any { if (ns < 0) { return 0 }; return ns }(),
 			alWrap((dropped + 1)),
 			ic,
@@ -970,32 +1385,42 @@ func qpackTableSetCap(t QpackTable, newCap int64) *QpackTable {
 	if ((!alTruthy(tableConsistentP(t))) || (newCap < 0) || (newCap > qpacktableMaxCap(t))) {
 		return nil
 	} else {
-		ev := evictLoop(
-			qpacktableEntries(t),
-			qpacktableSize(t),
-			qpacktableDroppedCount(t),
-			qpacktableInsertCount(t),
-			newCap,
-		)
-		return makeQpacktable(
+		ents, bn, bp, nsz, ndr := evictLoop(
+	qpacktableEntries(t),
+	qpacktablerawByName(t),
+	qpacktablerawByPair(t),
+	qpacktableSize(t),
+	qpacktableDroppedCount(t),
+	qpacktableInsertCount(t),
+	newCap,
+)
+		return makeQpacktableraw(
 			qpacktableMaxCap(t),
 			qpacktablePeerMaxCap(t),
 			newCap,
-			alHead(alTail(ev)),
+			nsz,
 			qpacktableInsertCount(t),
-			alTail(alTail(ev)),
+			ndr,
 			qpacktableKnownReceived(t),
 			qpacktableMaxBlocked(t),
-			alHead(ev),
+			ents,
 			qpacktableUnacked(t),
 			qpacktableUnackedCount(t),
 			qpacktableHuff(t),
+			bn,
+			bp,
 		)
 	}
 }
 
 // Insert (name, value) into the dynamic table; returns nil if entry size exceeds active capacity.
-func qpackTableInsert(t QpackTable, name string, value string) *QpackTable {
+func qpackTableInsert(tb QpackTable, name string, value string) *QpackTable {
+	return qpackTableInsertX(tb, name, value, true)
+}
+
+// qpack-table-insert maintaining the encoder-only reverse maps when idx (decoder-side inserts skip them).
+// local
+func qpackTableInsertX(t QpackTable, name string, value string, idx bool) *QpackTable {
 	if (!alTruthy(tableConsistentP(t))) {
 		return nil
 	} else {
@@ -1005,27 +1430,32 @@ func qpackTableInsert(t QpackTable, name string, value string) *QpackTable {
 			return nil
 		} else {
 			ic := qpacktableInsertCount(t)
-			ev := evictLoop(
-				qpacktableEntries(t),
-				qpacktableSize(t),
-				qpacktableDroppedCount(t),
-				ic,
-				alWrap((cap_2 - esz)),
-			)
+			ents, bn, bp, nsz, ndr := evictLoop(
+	qpacktableEntries(t),
+	qpacktablerawByName(t),
+	qpacktablerawByPair(t),
+	qpacktableSize(t),
+	qpacktableDroppedCount(t),
+	ic,
+	alWrap((cap_2 - esz)),
+)
 			ent := makeQpackentry(ic, name, value, esz)
-			return makeQpacktable(
+			bp1 := func() any { if alTruthy(idx) { return alPut(bp, name, alPut(func() any { if alHas(bp, name) { return alGet(bp, name) }; return map[any]any{} }(), value, ic)) }; return bp }()
+			return makeQpacktableraw(
 				qpacktableMaxCap(t),
 				qpacktablePeerMaxCap(t),
 				cap_2,
-				alWrap((alHead(alTail(ev)) + esz)),
+				alWrap((nsz + esz)),
 				alWrap((ic + 1)),
-				alTail(alTail(ev)),
+				ndr,
 				qpacktableKnownReceived(t),
 				qpacktableMaxBlocked(t),
-				alPut(alHead(ev), ic, ent),
+				alPut(ents, ic, ent),
 				qpacktableUnacked(t),
 				qpacktableUnackedCount(t),
 				qpacktableHuff(t),
+				func() any { if alTruthy(idx) { return alPut(bn, name, ic) }; return bn }(),
+				bp1,
 			)
 		}
 	}
@@ -1058,19 +1488,59 @@ func dynFindLoop(entries map[int64]QpackEntry, abs int64, dropped int64, name st
 	}
 }
 
-// Find the newest live dynamic table entry matching name (and value when want-value), or -1.
+// Find the newest live dynamic table entry matching name (and value when want-value) in O(1), or -1; a table
+// filled only by decoder-side inserts carries no reverse maps and falls back to the newest-first scan.
 func qpackTableFind(t QpackTable, name string, value string, wantValue bool) int64 {
 	if (!alTruthy(tableConsistentP(t))) {
 		return -1
 	} else {
-		return dynFindLoop(
-			qpacktableEntries(t),
-			alWrap((qpacktableInsertCount(t) - 1)),
-			qpacktableDroppedCount(t),
-			name,
-			value,
-			wantValue,
-		)
+		abs := func() any {
+			if ((alLen(qpacktablerawByName(t)) == 0) && (alLen(qpacktableEntries(t)) > 0)) {
+				return dynFindLoop(
+					qpacktableEntries(t),
+					alWrap((qpacktableInsertCount(t) - 1)),
+					qpacktableDroppedCount(t),
+					name,
+					value,
+					wantValue,
+				)
+			} else if alTruthy(wantValue) {
+				bp := qpacktablerawByPair(t)
+				if alHas(bp, name) {
+					return alMapGetOr(alGet(bp, name), value, -1)
+				} else {
+					return -1
+				}
+			} else if alTruthy(else_) {
+				return alMapGetOr(qpacktablerawByName(t), name, -1)
+			} else {
+				return nil
+			}
+		}()
+		if ((abs >= qpacktableDroppedCount(t)) && (abs < qpacktableInsertCount(t))) {
+			return abs
+		} else {
+			return -1
+		}
+	}
+}
+
+// Find the newest live dynamic entry <= max-ref matching (name, value), using O(1) by-pair fast path.
+// local
+func qpackTableFindUpto(tbl QpackTable, maxRef int64, name string, value string) int64 {
+	dropped := qpacktableDroppedCount(tbl)
+	if (maxRef < dropped) {
+		return -1
+	} else {
+		bp := qpacktablerawByPair(tbl)
+		abs := func() any { if alHas(bp, name) { return alMapGetOr(alGet(bp, name), value, -1) }; return -1 }()
+		if (abs < dropped) {
+			return -1
+		} else if (abs <= maxRef) {
+			return abs
+		} else {
+			return dynFindLoop(qpacktableEntries(tbl), maxRef, dropped, name, value, true)
+		}
 	}
 }
 
@@ -1399,7 +1869,7 @@ func encInstNameRef(tbl QpackTable, s string, off int64, isSt bool) struct{ Head
 					if (rv == nil) {
 						return struct{ Head int64; Tail struct{ Head QpackTable; Tail int64 } }{Head: func() any { if alTruthy(strTruncatedP(s, alTail(ri), 7, valMax)) { return 1 }; return 2 }(), Tail: alCons(tbl, off)}
 					} else {
-						t2 := qpackTableInsert(tbl, nm, alHead(rv))
+						t2 := qpackTableInsertX(tbl, nm, alHead(rv), nil)
 						if (t2 == nil) {
 							return struct{ Head int64; Tail struct{ Head QpackTable; Tail int64 } }{Head: 2, Tail: alCons(tbl, off)}
 						} else {
@@ -1432,7 +1902,7 @@ func encInstLitName(tbl QpackTable, s string, off int64) struct{ Head int64; Tai
 				if (rv == nil) {
 					return struct{ Head int64; Tail struct{ Head QpackTable; Tail int64 } }{Head: func() any { if alTruthy(strTruncatedP(s, alTail(rn), 7, valMax)) { return 1 }; return 2 }(), Tail: alCons(tbl, off)}
 				} else {
-					t2 := qpackTableInsert(tbl, alHead(rn), alHead(rv))
+					t2 := qpackTableInsertX(tbl, alHead(rn), alHead(rv), nil)
 					if (t2 == nil) {
 						return struct{ Head int64; Tail struct{ Head QpackTable; Tail int64 } }{Head: 2, Tail: alCons(tbl, off)}
 					} else {
@@ -1474,7 +1944,7 @@ func encInstStep(tbl QpackTable, s string, off int64) struct{ Head int64; Tail s
 			if (e == nil) {
 				return struct{ Head int64; Tail struct{ Head QpackTable; Tail int64 } }{Head: 2, Tail: alCons(tbl, off)}
 			} else {
-				t2 := qpackTableInsert(tbl, qpackentryName(e), qpackentryValue(e))
+				t2 := qpackTableInsertX(tbl, qpackentryName(e), qpackentryValue(e), nil)
 				if (t2 == nil) {
 					return struct{ Head int64; Tail struct{ Head QpackTable; Tail int64 } }{Head: 2, Tail: alCons(tbl, off)}
 				} else {
@@ -1912,7 +2382,7 @@ func encFieldDyn(tbl QpackTable, base int64, name string, value string, useHuff 
 			return struct{ Head QpackTable; Tail struct{ Head string; Tail struct{ Head string; Tail struct{ Head int64; Tail int64 } } } }{Head: tbl, Tail: alCons("", alCons(qpackEncodeInt(192, 6, sexact), mm))}
 		} else {
 			maxRef := func() any { if alTruthy(canBlock) { return alWrap((qpacktableInsertCount(tbl) - 1)) }; return alWrap((qpacktableKnownReceived(tbl) - 1)) }()
-			dexact := dynFindLoop(qpacktableEntries(tbl), maxRef, qpacktableDroppedCount(tbl), name, value, true)
+			dexact := qpackTableFindUpto(tbl, maxRef, name, value)
 			if (dexact >= 0) {
 				line := func() any { if (dexact < base) { return qpackEncodeInt(128, 6, alWrap((alWrap((base - 1)) - dexact))) }; return qpackEncodeInt(16, 4, alWrap((dexact - base))) }()
 				nmax := func() any { if (dexact > maxAbs) { return dexact }; return maxAbs }()

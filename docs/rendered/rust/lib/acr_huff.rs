@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 16 fns, 2 structs | 0 effectful]
+// [Alien pure view (rust) | 15 fns, 1 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -33,18 +33,6 @@ pub mod acr_huff {
 
     pub fn make_hufftable(codes: Vec<i64>, lens: Vec<i64>, left: Vec<i64>, right: Vec<i64>, syms: Vec<i64>) -> HuffTable {
         HuffTable { codes, lens, left, right, syms }
-    }
-
-    /// Mutable-style accumulator record passed while building the 520-node Huffman decode trie.
-    pub struct HuffTrieAcc {
-        pub left: Vec<i64>,
-        pub right: Vec<i64>,
-        pub syms: Vec<i64>,
-        pub alloc: i64,
-    }
-
-    pub fn make_hufftrieacc(left: Vec<i64>, right: Vec<i64>, syms: Vec<i64>, alloc: i64) -> HuffTrieAcc {
-        HuffTrieAcc { left, right, syms, alloc }
     }
 
     /// Return the 257-element RFC 7541 Appendix B Huffman code bit-length vector (0..255 + EOS=256).
@@ -323,84 +311,84 @@ pub mod acr_huff {
         bytes_u32(swap_u32(w))
     }
 
-    /// Count how many Huffman symbols occupy each bit length 1..30.
+    /// Count how many Huffman symbols occupy each bit length 1..30 in place.
     // local
+    // !unique: counts: !i64-vec
     fn huff_count_lens(lens: Vec<i64>, i: i64, counts: Vec<i64>) -> Vec<i64> {
         if (i >= 257) {
             counts
         } else {
             let bl = al_at(lens, i);
-            let c1 = i64_vec_set(counts, bl, al_wrap((al_vec_ref(counts, bl) + 1)));
+            let c1: Vec<i64> = i64_vec_set(counts, bl, al_wrap((al_vec_ref(counts, bl) + 1))); // !unique
             huff_count_lens(lens, al_wrap((i + 1)), c1)
         }
     }
 
-    /// Compute the starting canonical Huffman codeword for each bit length 1..30.
+    /// Compute the starting canonical Huffman codeword for each bit length 1..30 in place.
     // local
-    fn huff_next_codes(counts: Vec<i64>, bl: i64, code: i64, next_c: Vec<i64>) -> Vec<i64> {
+    // !unique: next_c: !i64-vec, -> !i64-vec
+    fn huff_next_codes(counts: &[i64], bl: i64, code: i64, next_c: Vec<i64>) -> Vec<i64> {
         if (bl > 30) {
             next_c
         } else {
             let nc = al_wrap((al_wrap((code + al_vec_ref(counts, al_wrap((bl - 1))))) << 1));
-            let next_c1 = i64_vec_set(next_c, bl, nc);
+            let next_c1: Vec<i64> = i64_vec_set(next_c, bl, nc); // !unique
             huff_next_codes(counts, al_wrap((bl + 1)), nc, next_c1)
         }
     }
 
-    /// Assign canonical Huffman codewords for symbols 0..256 in ascending symbol order.
+    /// Assign canonical Huffman codewords for symbols 0..256 in ascending symbol order in place.
     // local
+    // !unique: next_c: !i64-vec, codes: !i64-vec
     fn huff_assign_codes(lens: Vec<i64>, next_c: Vec<i64>, i: i64, codes: Vec<i64>) -> Vec<i64> {
         if (i >= 257) {
             codes
         } else {
             let bl = al_at(lens, i);
             let c = al_vec_ref(next_c, bl);
-            let codes1 = i64_vec_set(codes, i, c);
-            let next_c1 = i64_vec_set(next_c, bl, al_wrap((c + 1)));
+            let codes1: Vec<i64> = i64_vec_set(codes, i, c); // !unique
+            let next_c1: Vec<i64> = i64_vec_set(next_c, bl, al_wrap((c + 1))); // !unique
             huff_assign_codes(lens, next_c1, al_wrap((i + 1)), codes1)
         }
     }
 
-    /// Insert one symbol codeword into the binary Huffman decode trie.
+    /// Populate the 520-node binary decode trie in place across all 257 RFC 7541 symbols (self-tail, zero COW).
     // local
-    fn huff_trie_insert_bits(left: Vec<i64>, right: Vec<i64>, syms: Vec<i64>, node: i64, code: i64, bit_idx: i64, sym_2: i64, alloc: i64) -> HuffTrieAcc {
-        if (bit_idx < 0) {
-            make_hufftrieacc(left, right, i64_vec_set(syms, node, sym_2), alloc)
+    // !unique: left: !i64-vec, right: !i64-vec, syms: !i64-vec
+    fn huff_trie_build(codes: Vec<i64>, lens: Vec<i64>, left: Vec<i64>, right: Vec<i64>, syms: Vec<i64>, i: i64, node: i64, code: i64, bit_idx: i64, alloc: i64) -> HuffTable {
+        if (i >= 257) {
+            make_hufftable(codes, lens, left, right, syms)
+        } else if (bit_idx < 0) {
+            let syms1: Vec<i64> = i64_vec_set(syms, node, i); // !unique
+            let ni = al_wrap((i + 1));
+            if (ni >= 257) {
+                make_hufftable(codes, lens, left, right, syms1)
+            } else {
+                huff_trie_build(codes, lens, left, right, syms1, ni, 0, al_vec_ref(codes, ni), al_wrap((al_at(lens, ni) - 1)), alloc)
+            }
         } else {
             let b = ((code >> (bit_idx & 63)) & 1);
             let child = (if (b == 0) { al_vec_ref(left, node) } else { al_vec_ref(right, node) });
             if (child >= 0) {
-                huff_trie_insert_bits(left, right, syms, child, code, al_wrap((bit_idx - 1)), sym_2, alloc)
+                huff_trie_build(codes, lens, left, right, syms, i, child, code, al_wrap((bit_idx - 1)), alloc)
             } else {
                 let nn = alloc;
                 if (b == 0) {
-                    huff_trie_insert_bits(i64_vec_set(left, node, nn), right, syms, nn, code, al_wrap((bit_idx - 1)), sym_2, al_wrap((alloc + 1)))
+                    huff_trie_build(codes, lens, i64_vec_set(left, node, nn), right, syms, i, nn, code, al_wrap((bit_idx - 1)), al_wrap((alloc + 1)))
                 } else {
-                    huff_trie_insert_bits(left, i64_vec_set(right, node, nn), syms, nn, code, al_wrap((bit_idx - 1)), sym_2, al_wrap((alloc + 1)))
+                    huff_trie_build(codes, lens, left, i64_vec_set(right, node, nn), syms, i, nn, code, al_wrap((bit_idx - 1)), al_wrap((alloc + 1)))
                 }
             }
         }
     }
 
-    /// Populate the binary decode trie for all 257 RFC 7541 Appendix B symbols.
-    // local
-    fn huff_trie_build(codes: Vec<i64>, lens: Vec<i64>, left: Vec<i64>, right: Vec<i64>, syms: Vec<i64>, i: i64, alloc: i64) -> HuffTrieAcc {
-        if (i >= 257) {
-            make_hufftrieacc(left, right, syms, alloc)
-        } else {
-            let acc1 = huff_trie_insert_bits(left, right, syms, 0, al_vec_ref(codes, i), al_wrap((al_at(lens, i) - 1)), i, alloc);
-            huff_trie_build(codes, lens, hufftrieacc_left(acc1), hufftrieacc_right(acc1), hufftrieacc_syms(acc1), al_wrap((i + 1)), hufftrieacc_alloc(acc1))
-        }
-    }
-
-    /// Build the complete RFC 7541 Appendix B Huffman encode/decode table.
+    /// Build the complete RFC 7541 Appendix B Huffman encode/decode table with zero intermediate COW copies.
     pub fn acr_huff_build_table() -> HuffTable {
         let lens = huff_bitlens_vec();
         let counts = huff_count_lens(lens, 0, vec![0; (32) as usize]);
-        let next_c = huff_next_codes(counts, 1, 0, vec![0; (32) as usize]);
+        let next_c: Vec<i64> = huff_next_codes(&counts, 1, 0, vec![0; (32) as usize]); // !unique
         let codes = huff_assign_codes(lens, next_c, 0, vec![0; (257) as usize]);
-        let tacc = huff_trie_build(codes, lens, vec![-1; (520) as usize], vec![-1; (520) as usize], vec![-1; (520) as usize], 0, 1);
-        make_hufftable(codes, lens, hufftrieacc_left(tacc), hufftrieacc_right(tacc), hufftrieacc_syms(tacc))
+        huff_trie_build(codes, lens, vec![-1; (520) as usize], vec![-1; (520) as usize], vec![-1; (520) as usize], 0, 0, codes[0], al_wrap((al_at(lens, 0) - 1)), 1)
     }
 
     /// Encode raw bytes into RFC 7541 Appendix B Huffman bits using a single !strbuf (self-tail-recursive for O(1)

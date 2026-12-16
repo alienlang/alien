@@ -462,22 +462,48 @@
                (z (merge-terms x y g (ring-cap g) nil)))
         (primitive z g))))
 
-  ;; A stable insertion keeps the queue deterministic among equal sugar priorities.
-  (def- insert-job ((job Job) (qs (list Job)) (prefix (list Job))) -> (list Job)
-    (if (or (null qs) (fx< (job-sugar job) (job-sugar (car qs)))) (restore-jobs prefix (cons job qs))
-      (insert-job job (cdr qs) (cons (car qs) prefix))))
+  ;; Deterministic sugar priority order: ascending sugar, then insertion order (ascending j, then i).
+  (def- job-lt? ((a Job) (b Job)) -> bool
+    (let ((sa (job-sugar a)) (sb (job-sugar b)))
+      (if (not (fx= sa sb)) (fx< sa sb)
+        (let ((ja (job-j a)) (jb (job-j b)))
+          (if (not (fx= ja jb)) (fx< ja jb) (fx< (job-i a) (job-i b)))))))
 
-  ;; Restores the prefix without recursion under a pending cons.
-  (def- restore-jobs ((xs (list Job)) (tail (list Job))) -> (list Job)
-    (if (null xs) tail (restore-jobs (cdr xs) (cons (car xs) tail))))
+  ;; Copies live heap slots [i..n) into a doubled affine vector.
+  (def- jheap-copy ((src (&vec Job)) (dst (!vec Job)) (i i64) (n i64)) -> (!vec Job)
+    (if (fx>= i n) dst (jheap-copy src (put dst i (at src i)) (fx+ i 1) n)))
 
-  ;; Schedules only pairs incident to the newly appended row.
-  (def- schedule ((basis (vec Entry)) (i i64) (j i64) (q0 (list Job)) (k i64)) -> (list Job)
-    (if (fx= i j) q0
+  ;; Hole-based min-heap sift-up for Job (strictly self-tail-recursive, O(1) Wasm32 stack).
+  (def- jheap-up ((h (!vec Job)) (k i64) (x Job)) -> (!vec Job)
+    (if (fx<= k 0) (put h 0 x)
+      (let* ((p (fxshr (fx- k 1) 1)) (pv (at h p)))
+        (if (job-lt? x pv) (jheap-up (put h k pv) p x) (put h k x)))))
+
+  ;; Hole-based min-heap sift-down for Job (strictly self-tail-recursive, O(1) Wasm32 stack).
+  (def- jheap-down ((h (!vec Job)) (k i64) (n i64) (x Job)) -> (!vec Job)
+    (let ((l (fx+ (fxshl k 1) 1)))
+      (if (fx>= l n) (put h k x)
+        (let* ((r (fx+ l 1))
+               (lv (at h l))
+               (c (if (and (fx< r n) (job-lt? (at h r) lv)) r l))
+               (cv (at h c)))
+          (if (job-lt? cv x) (jheap-down (put h k cv) c n x) (put h k x))))))
+
+  ;; Pushes one Job into the affine binary min-heap in O(log Q) (new logical size is n + 1).
+  (def- jheap-push ((h (!vec Job)) (n i64) (x Job)) -> (!vec Job)
+    (let ((cap (len h)))
+      (if (fx< n cap)
+        (jheap-up h n x)
+        (jheap-up (jheap-copy h (vec-make (fxshl cap 1) x) 0 n) n x))))
+
+  ;; Schedules only pairs incident to the newly appended row j into the sugar min-heap (pushes j - i entries).
+  (def- schedule ((basis (vec Entry)) (i i64) (j i64) (qh (!vec Job)) (qn i64) (k i64)) -> (!vec Job)
+    (if (fx= i j) qh
       (let* ((x (at basis i)) (y (at basis j)) (a (car (car (entry-terms x)))) (b (car (car (entry-terms y))))
              (m (mono-op a b k 2 nil)) (d (md m k 0))
-             (s (fx+ (fx- d (md a k 0)) (entry-sugar x))) (h (fx+ (fx- d (md b k 0)) (entry-sugar y))))
-        (schedule basis (fx+ i 1) j (insert-job (make-job i j m (if (fx> s h) s h)) q0 nil) k))))
+             (s (fx+ (fx- d (md a k 0)) (entry-sugar x))) (h (fx+ (fx- d (md b k 0)) (entry-sugar y)))
+             ((qh1 (!vec Job)) (jheap-push qh qn (make-job i j m (if (fx> s h) s h)))))
+        (schedule basis (fx+ i 1) j qh1 (fx+ qn 1) k))))
 
   ;; Encodes an unordered critical pair in the fixed 256-row space.
   (def- key-pair ((i i64) (j i64)) -> i64
@@ -555,40 +581,46 @@
   (def- unit-basis ((g Ring) (lead Mono)) -> (r/Result (vec MPoly) str)
     (r/Ok (vec (publish g (list (cons lead (q/rat-one)))))))
 
-  ;; Consumes one sugar-prioritized pair using an O(1) bitset for indices < 60 and affine !map above 60
-  ;; (strictly self-tail-recursive for O(1) stack on Wasm32 --wasm-no-tail-call).
-  (def- buchberger ((bs (vec Entry)) (qs (list Job)) (done (!map i64 bool)) (bits !i64-vec) (g Ring) (slots i64) (fuel i64)) -> (r/Result (vec MPoly) str)
-    (cond ((null qs) (reduced (minimal bs (fx- (len bs) 1) (fx- (ring-vars g) 1) nil) 0 g fuel nil))
+  ;; Consumes one sugar-prioritized pair from the O(log Q) binary min-heap using an O(1) bitset for indices < 60
+  ;; and affine !map above 60 (strictly self-tail-recursive for O(1) stack on Wasm32 --wasm-no-tail-call).
+  (def- buchberger ((bs (vec Entry)) (qh (!vec Job)) (qn i64) (done (!map i64 bool)) (bits !i64-vec)
+                    (g Ring) (slots i64) (fuel i64)) -> (r/Result (vec MPoly) str)
+    (cond ((fx<= qn 0) (reduced (minimal bs (fx- (len bs) 1) (fx- (ring-vars g) 1) nil) 0 g fuel nil))
           ((fx= fuel 0) (r/Err "cas: critical pair step limit"))
-          (t (let* ((j (car qs)) (k (fx- (ring-vars g) 1)) (ji (job-i j)) (jj (job-j j))
+          (t (let* ((j (at qh 0)) (qn1 (fx- qn 1))
+                    ((qh1 (!vec Job))
+                     (if (fx<= qn1 0) qh
+                       (let ((last (at qh qn1))) (jheap-down qh 0 qn1 last))))
+                    (k (fx- (ring-vars g) 1)) (ji (job-i j)) (jj (job-j j))
                     (x (entry-terms (at bs ji))) (y (entry-terms (at bs jj)))
                     (skip (or (product-criterion? (car (car x)) (car (car y)) (job-lcm j) k) (chain-criterion? bs done bits j k 0)))
                     ((bits1 !i64-vec) (mark-pair-bits bits ji jj))
                     ((next (!map i64 bool)) (if (and (fx< ji 60) (fx< jj 60)) done (put done (key-pair ji jj) t)))
                     (left (fx- fuel 1)))
                (if skip
-                 (buchberger bs (cdr qs) next bits1 g slots left)
+                 (buchberger bs qh1 qn1 next bits1 g slots left)
                  (ok-let ((s (spoly x y (job-lcm j) g k))
                           (d (divide s bs -1 g (vec) nil (ring-cap g) (job-sugar j) left)))
                    (let ((rem (division-remainder d)) (fuel2 (division-fuel d)))
                      (if (null rem)
-                       (buchberger bs (cdr qs) next bits1 g slots fuel2)
+                       (buchberger bs qh1 qn1 next bits1 g slots fuel2)
                        (let ((nb (len bs)) (m (car (car rem))))
                          (cond ((fx= (md m k 0) 0) (unit-basis g m))
                                ((or (fx>= nb (ring-cap g)) (fx> nb slots)) (r/Err "cas: basis row or critical pair limit"))
                                (t (ok-let ((prim (primitive rem g)))
                                     (let ((bs1 (append-entry bs (make-entry prim (division-sugar d)))))
-                                      (buchberger bs1 (schedule bs1 0 nb (cdr qs) k) next bits1 g (fx- slots nb) fuel2))))))))))))))
+                                      (buchberger bs1 (schedule bs1 0 nb qh1 qn1 k) (fx+ qn1 nb)
+                                        next bits1 g (fx- slots nb) fuel2))))))))))))))
 
   ;; Prepares the initial primitive rows and schedules their pairs in insertion order.
-  (def- seed ((src (vec Entry)) (i i64) (bs (vec Entry)) (qs (list Job)) (g Ring) (slots i64)) -> (r/Result (vec MPoly) str)
-    (if (fx= i (len src)) (buchberger bs qs (map) (i64-vec-make 60 0) g slots (ring-steps g))
+  (def- seed ((src (vec Entry)) (i i64) (bs (vec Entry)) (qh (!vec Job)) (qn i64) (g Ring) (slots i64)) -> (r/Result (vec MPoly) str)
+    (if (fx= i (len src)) (buchberger bs qh qn (map) (i64-vec-make 60 0) g slots (ring-steps g))
       (let* ((row (at src i)) (ts (entry-terms row)) (mon (car (car ts))) (k (fx- (ring-vars g) 1)))
         (cond ((fx= (md mon k 0) 0) (unit-basis g mon))
               ((fx> i slots) (r/Err "cas: critical pair limit"))
               (t (ok-let ((p0 (primitive ts g)))
                    (let ((next (append-entry bs (make-entry p0 (entry-sugar row)))))
-                     (seed src (fx+ i 1) next (schedule next 0 i qs k) g (fx- slots i)))))))))
+                     (seed src (fx+ i 1) next (schedule next 0 i qh qn k) (fx+ qn i) g (fx- slots i)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Packed-Monomial Integer Fast Engine for vars <= 4 and deg <= 4095
@@ -780,31 +812,62 @@
                (z (p-merge-scaled x (cdr ys) 1 ux beta db g (ring-cap g) nil)))
         (r/Ok (p-prim z)))))
 
-  ;; Stable sugar-priority queue insertion for packed critical pairs.
-  (def- p-insert-job ((job PJob) (qs (list PJob)) (prefix (list PJob))) -> (list PJob)
-    (if (or (null qs) (fx< (pjob-sugar job) (pjob-sugar (car qs)))) (p-restore-jobs prefix (cons job qs))
-      (p-insert-job job (cdr qs) (cons (car qs) prefix))))
+  ;; Copies 3-lane packed heap slots [i..end) into a doubled !i64-vec.
+  (def- pheap-copy ((src &i64-vec) (dst !i64-vec) (i i64) (end i64)) -> !i64-vec
+    (if (fx>= i end) dst (pheap-copy src (i64-vec-set dst i (i64-vec-ref src i)) (fx+ i 1) end)))
 
-  ;; Restores prefix onto tail.
-  (def- p-restore-jobs ((xs (list PJob)) (tail (list PJob))) -> (list PJob)
-    (if (null xs) tail (p-restore-jobs (cdr xs) (cons (car xs) tail))))
+  ;; Hole-based unboxed 3-lane (sugar, (j<<20)|i, lcm) min-heap sift-up (O(1) Wasm32 stack).
+  (def- pheap-up ((h !i64-vec) (k i64) (sug i64) (ij i64) (lcm i64)) -> !i64-vec
+    (let ((ko (fx* k 3)))
+      (if (fx<= k 0)
+        (i64-vec-set (i64-vec-set (i64-vec-set h 0 sug) 1 ij) 2 lcm)
+        (let* ((p (fxshr (fx- k 1) 1)) (po (fx* p 3))
+               (ps (i64-vec-ref h po)) (pij (i64-vec-ref h (fx+ po 1))))
+          (if (or (fx< sug ps) (and (fx= sug ps) (fx< ij pij)))
+            (let ((pl (i64-vec-ref h (fx+ po 2))))
+              (pheap-up (i64-vec-set (i64-vec-set (i64-vec-set h ko ps) (fx+ ko 1) pij) (fx+ ko 2) pl) p sug ij lcm))
+            (i64-vec-set (i64-vec-set (i64-vec-set h ko sug) (fx+ ko 1) ij) (fx+ ko 2) lcm))))))
 
-  ;; Schedules all packed pairs incident to new row j.
-  (def- p-schedule ((bs (vec PEntry)) (i i64) (j i64) (q0 (list PJob))) -> (list PJob)
-    (if (fx= i j) q0
+  ;; Hole-based unboxed 3-lane min-heap sift-down (O(1) Wasm32 stack).
+  (def- pheap-down ((h !i64-vec) (k i64) (n i64) (sug i64) (ij i64) (lcm i64)) -> !i64-vec
+    (let ((ko (fx* k 3)) (l (fx+ (fxshl k 1) 1)))
+      (if (fx>= l n)
+        (i64-vec-set (i64-vec-set (i64-vec-set h ko sug) (fx+ ko 1) ij) (fx+ ko 2) lcm)
+        (let* ((lo (fx* l 3)) (ls (i64-vec-ref h lo)) (lij (i64-vec-ref h (fx+ lo 1)))
+               (r (fx+ l 1))
+               (use-r (and (fx< r n)
+                           (let* ((ro (fx* r 3)) (rs (i64-vec-ref h ro)) (rij (i64-vec-ref h (fx+ ro 1))))
+                             (or (fx< rs ls) (and (fx= rs ls) (fx< rij lij))))))
+               (c (if use-r r l)) (co (if use-r (fx* r 3) lo))
+               (cs (i64-vec-ref h co)) (cij (i64-vec-ref h (fx+ co 1))))
+          (if (or (fx< cs sug) (and (fx= cs sug) (fx< cij ij)))
+            (let ((cl (i64-vec-ref h (fx+ co 2))))
+              (pheap-down (i64-vec-set (i64-vec-set (i64-vec-set h ko cs) (fx+ ko 1) cij) (fx+ ko 2) cl) c n sug ij lcm))
+            (i64-vec-set (i64-vec-set (i64-vec-set h ko sug) (fx+ ko 1) ij) (fx+ ko 2) lcm))))))
+
+  ;; Pushes one packed critical pair (i, j, lcm, sug) into the unboxed min-heap in O(log Q) (new size is n + 1).
+  (def- pheap-push ((h !i64-vec) (n i64) (i i64) (j i64) (lcm i64) (sug i64)) -> !i64-vec
+    (let ((ij (fxor (fxshl j 20) i)) (need (fx* (fx+ n 1) 3)) (cap (i64-vec-len h)))
+      (if (fx<= need cap)
+        (pheap-up h n sug ij lcm)
+        (pheap-up (pheap-copy h (i64-vec-make (fxshl cap 1) 0) 0 (fx* n 3)) n sug ij lcm))))
+
+  ;; Schedules all packed pairs incident to new row j into the unboxed sugar min-heap (pushes j - i entries).
+  (def- p-schedule ((bs (vec PEntry)) (i i64) (j i64) (qh !i64-vec) (qn i64)) -> !i64-vec
+    (if (fx= i j) qh
       (let* ((x (at bs i)) (y (at bs j)) (a (car (car (pentry-terms x)))) (b (car (car (pentry-terms y))))
              (m (plcm a b)) (d (pdeg m))
-             (s (fx+ (fx- d (pdeg a)) (pentry-sugar x))) (h (fx+ (fx- d (pdeg b)) (pentry-sugar y))))
-        (p-schedule bs (fx+ i 1) j (p-insert-job (make-pjob i j m (if (fx> s h) s h)) q0 nil)))))
+             (s (fx+ (fx- d (pdeg a)) (pentry-sugar x))) (h (fx+ (fx- d (pdeg b)) (pentry-sugar y)))
+             ((qh1 !i64-vec) (pheap-push qh qn i j m (if (fx> s h) s h))))
+        (p-schedule bs (fx+ i 1) j qh1 (fx+ qn 1)))))
 
   ;; Buchberger chain criterion on packed monomials using 4-insn SWAR divisibility + O(1) bitset.
-  (def- p-chain? ((bs (vec PEntry)) (done (&map i64 bool)) (bits &i64-vec) (job PJob) (n i64)) -> bool
+  (def- p-chain? ((bs (vec PEntry)) (done (&map i64 bool)) (bits &i64-vec) (ji i64) (jj i64) (jlcm i64) (n i64)) -> bool
     (if (fx= n (len bs)) nil
-      (let ((ji (pjob-i job)) (jj (pjob-j job)))
-        (or (and (not (fx= n ji)) (not (fx= n jj))
-                 (pdivides? (car (car (pentry-terms (at bs n)))) (pjob-lcm job))
-                 (pair-done? done bits n ji) (pair-done? done bits n jj))
-            (p-chain? bs done bits job (fx+ n 1))))))
+      (or (and (not (fx= n ji)) (not (fx= n jj))
+               (pdivides? (car (car (pentry-terms (at bs n)))) jlcm)
+               (pair-done? done bits n ji) (pair-done? done bits n jj))
+          (p-chain? bs done bits ji jj jlcm (fx+ n 1)))))
 
   ;; Appends one PEntry to a packed basis vector.
   (def- p-copy-entries ((src (vec PEntry)) (dst (!vec PEntry)) (i i64) (n i64)) -> (vec PEntry)
@@ -836,51 +899,59 @@
                  (row (unpack-monic rem (cdr (car rem)) (ring-vars g) (ring-lex g) g nil)))
           (p-reduced bs (fx+ i 1) g (pdiv-fuel d) (insert-poly (publish g row) acc g nil))))))
 
-  ;; Packed-monomial integer Buchberger loop with O(1) bitset and SWAR divisibility
+  ;; Packed-monomial integer Buchberger loop with unboxed O(log Q) sugar min-heap, O(1) bitset, and SWAR divisibility
   ;; (strictly self-tail-recursive for O(1) stack on Wasm32 --wasm-no-tail-call).
-  (def- p-buchberger ((bs (vec PEntry)) (qs (list PJob)) (done (!map i64 bool)) (bits !i64-vec)
+  (def- p-buchberger ((bs (vec PEntry)) (qh !i64-vec) (qn i64) (done (!map i64 bool)) (bits !i64-vec)
                       (g Ring) (slots i64) (fuel i64)) -> (r/Result (vec MPoly) str)
-    (cond ((null qs) (p-reduced (p-minimal bs (fx- (len bs) 1) nil) 0 g fuel nil))
+    (cond ((fx<= qn 0) (p-reduced (p-minimal bs (fx- (len bs) 1) nil) 0 g fuel nil))
           ((fx= fuel 0) (r/Err "cas: critical pair step limit"))
-          (t (let* ((j (car qs)) (ji (pjob-i j)) (jj (pjob-j j))
+          (t (let* ((jsug (i64-vec-ref qh 0)) (jij (i64-vec-ref qh 1)) (l (i64-vec-ref qh 2)) (qn1 (fx- qn 1))
+                    ((qh1 !i64-vec)
+                     (if (fx<= qn1 0) qh
+                       (let* ((lo (fx* qn1 3)) (ls (i64-vec-ref qh lo))
+                              (lij (i64-vec-ref qh (fx+ lo 1))) (ll (i64-vec-ref qh (fx+ lo 2))))
+                         (pheap-down qh 0 qn1 ls lij ll))))
+                    (ji (fxand jij 1048575)) (jj (fxshr jij 20))
                     (x (pentry-terms (at bs ji))) (y (pentry-terms (at bs jj)))
-                    (a (car (car x))) (b (car (car y))) (l (pjob-lcm j))
-                    (skip (or (fx= (fx+ (pdeg a) (pdeg b)) (pdeg l)) (p-chain? bs done bits j 0)))
+                    (a (car (car x))) (b (car (car y)))
+                    (skip (or (fx= (fx+ (pdeg a) (pdeg b)) (pdeg l)) (p-chain? bs done bits ji jj l 0)))
                     ((bits1 !i64-vec) (mark-pair-bits bits ji jj))
                     ((next (!map i64 bool)) (if (and (fx< ji 60) (fx< jj 60)) done (put done (key-pair ji jj) t)))
                     (left (fx- fuel 1)))
                (if skip
-                 (p-buchberger bs (cdr qs) next bits1 g slots left)
+                 (p-buchberger bs qh1 qn1 next bits1 g slots left)
                  (ok-let ((s (p-spoly x y l g))
-                          (d (p-divide s bs -1 g nil (ring-cap g) (pjob-sugar j) left)))
+                          (d (p-divide s bs -1 g nil (ring-cap g) jsug left)))
                    (let ((rem (pdiv-rem d)) (fuel2 (pdiv-fuel d)))
                      (if (null rem)
-                       (p-buchberger bs (cdr qs) next bits1 g slots fuel2)
+                       (p-buchberger bs qh1 qn1 next bits1 g slots fuel2)
                        (let ((nb (len bs)) (m (car (car rem))))
                          (cond ((fx= m 0) (unit-basis g (unpack-mono 0 (ring-vars g) (ring-lex g))))
                                ((or (fx>= nb (ring-cap g)) (fx> nb slots)) (r/Err "cas: basis row or critical pair limit"))
                                (t (let ((bs1 (p-append bs (make-pentry (p-prim rem) (pdiv-sugar d)))))
-                                    (p-buchberger bs1 (p-schedule bs1 0 nb (cdr qs)) next bits1 g (fx- slots nb) fuel2)))))))))))))
+                                    (p-buchberger bs1 (p-schedule bs1 0 nb qh1 qn1) (fx+ qn1 nb)
+                                      next bits1 g (fx- slots nb) fuel2)))))))))))))
 
   ;; Seeds the packed integer Buchberger engine from validated generators.
-  (def- p-seed ((src (vec Entry)) (i i64) (bs (vec PEntry)) (qs (list PJob)) (g Ring) (slots i64)) -> (r/Result (vec MPoly) str)
-    (if (fx= i (len src)) (p-buchberger bs qs (map) (i64-vec-make 60 0) g slots (ring-steps g))
+  (def- p-seed ((src (vec Entry)) (i i64) (bs (vec PEntry)) (qh !i64-vec) (qn i64) (g Ring) (slots i64)) -> (r/Result (vec MPoly) str)
+    (if (fx= i (len src)) (p-buchberger bs qh qn (map) (i64-vec-make 60 0) g slots (ring-steps g))
       (let* ((row (at src i)) (ts (entry-terms row)) (nv (ring-vars g)) (lex (ring-lex g)) (k (fx- nv 1)))
         (cond ((fx= (md (car (car ts)) k 0) 0) (unit-basis g (car (car ts))))
               ((fx> i slots) (r/Err "cas: critical pair limit"))
               (t (ok-let ((p0 (primitive ts g)))
                    (let ((next (p-append bs (make-pentry (pack-terms p0 nv lex nil) (entry-sugar row)))))
-                     (p-seed src (fx+ i 1) next (p-schedule next 0 i qs) g (fx- slots i)))))))))
+                     (p-seed src (fx+ i 1) next (p-schedule next 0 i qh qn) (fx+ qn i) g (fx- slots i)))))))))
 
   ;; Builds a reduced basis in a ring already validated at the public boundary; uses the packed-monomial integer
   ;; fast engine whenever vars <= 4 and max-deg <= 4095, falling back to rational buchberger on any pseudo-overflow.
   (def- (basis-in-ring a) ((g Ring) (gens a)) -> (r/Result (vec MPoly) str)
     (ok-let ((gs (divisors gens g t)))
-      (if (and (fx<= (ring-vars g) 4) (fx<= (ring-deg g) 4095))
-        (match (p-seed gs 0 (vec) nil g (ring-steps g))
-          ((r/Ok v) (r/Ok v))
-          ((r/Err e) (if (equal e "__fallback__") (seed gs 0 (vec) nil g (ring-steps g)) (r/Err e))))
-        (seed gs 0 (vec) nil g (ring-steps g)))))
+      (let ((j0 (make-job 0 0 (vec) 0)))
+        (if (and (fx<= (ring-vars g) 4) (fx<= (ring-deg g) 4095))
+          (match (p-seed gs 0 (vec) (i64-vec-make 768 0) 0 g (ring-steps g))
+            ((r/Ok v) (r/Ok v))
+            ((r/Err e) (if (equal e "__fallback__") (seed gs 0 (vec) (vec-make 256 j0) 0 g (ring-steps g)) (r/Err e))))
+          (seed gs 0 (vec) (vec-make 256 j0) 0 g (ring-steps g))))))
 
   ;; Computes the unique reduced Gröbner basis in lex or grevlex order.
   (def (cas-groebner-basis a b c) ((lim a) (vars int) (order b) (gens c)) -> (r/Result (vec MPoly) str)

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 79 fns, 6 structs | 0 effectful]
+% [Alien pure view (erlang) | 103 fns, 6 structs | 0 effectful]
 -module(acr_h3_qpack).
--export([qpack_encode_int/3, qpack_decode_int/3, qpack_encode_str/5, qpack_decode_str/6, qpack_static_count/0, qpack_static_name/1, qpack_static_val/1, qpack_static_entry/1, qpack_static_find/3, qpack_entry_size/2, qpack_table_new/2, qpack_table_new_encoder/3, qpack_table_set_cap/2, qpack_table_insert/3, qpack_table_get_abs/2, qpack_table_find/4, qpack_encode_ric/2, qpack_decode_ric/3, qpack_enc_set_cap/1, qpack_enc_insert_name_ref/5, qpack_enc_insert_literal/4, qpack_enc_duplicate/1, qpack_enc_section_ack/1, qpack_enc_stream_cancel/1, qpack_enc_ic_inc/1, qpack_enc_stream_need/2, qpack_apply_encoder_stream/2, qpack_apply_decoder_stream/2, qpack_encode_field_section_static/1, qpack_decode_field_section_static/1, qpack_table_blocked_count/1, qpack_encode_section_stream/4, qpack_encode_section_dyn/3, qpack_decode_section_dyn/2]).
+-export([qpack_encode_int/3, qpack_decode_int/3, qpack_encode_str/5, qpack_decode_str/6, qpack_static_count/0, qpack_static_name/1, qpack_static_val/1, qpack_static_entry/1, qpack_static_find/3, make_qpacktable/12, qpacktable_max_cap/1, qpacktable_peer_max_cap/1, qpacktable_cap/1, qpacktable_size/1, qpacktable_insert_count/1, qpacktable_dropped_count/1, qpacktable_known_received/1, qpacktable_max_blocked/1, qpacktable_entries/1, qpacktable_unacked/1, qpacktable_unacked_count/1, qpacktable_huff/1, qpack_entry_size/2, qpack_table_new/2, qpack_table_new_encoder/3, qpack_table_set_cap/2, qpack_table_insert/3, qpack_table_get_abs/2, qpack_table_find/4, qpack_encode_ric/2, qpack_decode_ric/3, qpack_enc_set_cap/1, qpack_enc_insert_name_ref/5, qpack_enc_insert_literal/4, qpack_enc_duplicate/1, qpack_enc_section_ack/1, qpack_enc_stream_cancel/1, qpack_enc_ic_inc/1, qpack_enc_stream_need/2, qpack_apply_encoder_stream/2, qpack_apply_decoder_stream/2, qpack_encode_field_section_static/1, qpack_decode_field_section_static/1, qpack_table_blocked_count/1, qpack_encode_section_stream/4, qpack_encode_section_dyn/3, qpack_decode_section_dyn/2]).
 
 %% One entry stored in the QPACK dynamic table with its RFC 9204 Section 3.2.1 byte size.
 -record(qpackentry, {abs_idx, name, value, size}).
@@ -9,10 +9,8 @@
 %% referenced absolute dynamic entry index (>= 0, < ric).
 -record(qpacksecref, {ric, min_ref}).
 
-%% QPACK dynamic table state: FIFO ring indexed by absolute insert count, peer's advertised
-%% SETTINGS_QPACK_MAX_TABLE_CAPACITY (for MaxEntries), per-stream unacknowledged refs with a running
-%% section count, and Huffman table.
--record(qpacktable, {max_cap, peer_max_cap, cap, size, insert_count, dropped_count, known_received, max_blocked, entries, unacked, unacked_count, huff}).
+%% Internal QPACK dynamic table state with O(1) reverse lookup indexes by-name and by-pair.
+-record(qpacktableraw, {max_cap, peer_max_cap, cap, size, insert_count, dropped_count, known_received, max_blocked, entries, unacked, unacked_count, huff, by_name, by_pair}).
 
 %% Result of applying an encoder or decoder unidirectional stream buffer.
 -record(qpackstreamres, {tbl, rest, err}).
@@ -22,6 +20,9 @@
 
 %% Result of dynamic QPACK field section decoding: status 0 ok, 1 blocked (needs ric), 2 error (512).
 -record(qpackdecres, {status, fields, ric, err}).
+
+%% Public QPACK dynamic table type alias preserving the 12-argument make-qpacktable and accessor API.
+%% -type qpacktable() :: qpacktableraw().
 
 % module acr_h3_qpack
 
@@ -408,23 +409,257 @@ qpack_static_val(I) ->
 qpack_static_entry(I) ->
     al_cons(qpack_static_name(I), qpack_static_val(I)).
 
-%% Linear scan of static table entries from i..98; returns matching index or -1.
+%% Match a single static index against optional value.
 % local
-% -spec st_find_loop(string(), string(), boolean(), integer()) -> integer().
-st_find_loop(Name, Value, WantValue, I) ->
-    case (I >= 99) of
-        true -> -1;
-        false -> case ((qpack_static_name(I) =:= Name) andalso
-            ((not al_truthy(WantValue)) orelse (qpack_static_val(I) =:= Value))) of
-            true -> I;
-            false -> st_find_loop(Name, Value, WantValue, al_wrap((I + 1)))
+% -spec st_match_one(integer(), string(), boolean()) -> integer().
+st_match_one(Idx, Value, WantValue) ->
+    case ((not al_truthy(WantValue)) orelse (qpack_static_val(Idx) =:= Value)) of
+        true -> Idx;
+        false -> -1
+    end.
+
+%% Scan a small contiguous static-table range [lo..hi] for an exact value match (returns lo immediately when not want-value).
+% local
+% -spec st_match_span(integer(), integer(), string(), boolean()) -> integer().
+st_match_span(Lo, Hi, Value, WantValue) ->
+    case (not al_truthy(WantValue)) of
+        true -> Lo;
+        false -> case (Lo > Hi) of
+            true -> -1;
+            false -> case (qpack_static_val(Lo) =:= Value) of
+                true -> Lo;
+                false -> st_match_span(al_wrap((Lo + 1)), Hi, Value, WantValue)
+            end
         end
     end.
 
-%% Find first static table entry matching name (and value when want-value), or -1.
+%% O(1) dispatch for static pseudo-headers (`:` = 58).
+% local
+% -spec st_find_colon(string(), string(), boolean()) -> integer().
+st_find_colon(Name, Value, WantValue) ->
+    case (Name =:= ":status") of
+        true -> case (not al_truthy(WantValue)) of
+            true -> 24;
+            false ->
+                R = st_match_span(24, 28, Value, true),
+                case (R >= 0) of
+                    true -> R;
+                    false -> st_match_span(63, 71, Value, true)
+                end
+        end;
+        false -> case (Name =:= ":method") of
+            true -> st_match_span(15, 21, Value, WantValue);
+            false -> case (Name =:= ":path") of
+                true -> st_match_one(1, Value, WantValue);
+                false -> case (Name =:= ":scheme") of
+                    true -> st_match_span(22, 23, Value, WantValue);
+                    false -> case (Name =:= ":authority") of
+                        true -> st_match_one(0, Value, WantValue);
+                        false -> -1
+                    end
+                end
+            end
+        end
+    end.
+
+%% O(1) dispatch for static headers starting with 'a' (97).
+% local
+% -spec st_find_a(string(), string(), boolean()) -> integer().
+st_find_a(Name, Value, WantValue) ->
+    case (Name =:= "accept") of
+        true -> st_match_span(29, 30, Value, WantValue);
+        false -> case (Name =:= "accept-encoding") of
+            true -> st_match_one(31, Value, WantValue);
+            false -> case (Name =:= "accept-ranges") of
+                true -> st_match_one(32, Value, WantValue);
+                false -> case (Name =:= "accept-language") of
+                    true -> st_match_one(72, Value, WantValue);
+                    false -> case (Name =:= "age") of
+                        true -> st_match_one(2, Value, WantValue);
+                        false -> case (Name =:= "alt-svc") of
+                            true -> st_match_one(83, Value, WantValue);
+                            false -> case (Name =:= "authorization") of
+                                true -> st_match_one(84, Value, WantValue);
+                                false -> case (Name =:= "access-control-allow-origin") of
+                                    true -> st_match_one(35, Value, WantValue);
+                                    false -> case (Name =:= "access-control-allow-headers") of
+                                        true -> case (not al_truthy(WantValue)) of
+                                            true -> 33;
+                                            false ->
+                                                R = st_match_span(33, 34, Value, true),
+                                                case (R >= 0) of
+                                                    true -> R;
+                                                    false -> st_match_one(75, Value, true)
+                                                end
+                                        end;
+                                        false -> case (Name =:= "access-control-allow-credentials") of
+                                            true -> st_match_span(73, 74, Value, WantValue);
+                                            false -> case (Name =:= "access-control-allow-methods") of
+                                                true -> st_match_span(76, 78, Value, WantValue);
+                                                false -> case (Name =:= "access-control-expose-headers") of
+                                                    true -> st_match_one(79, Value, WantValue);
+                                                    false -> case (Name =:= "access-control-request-headers") of
+                                                        true -> st_match_one(80, Value, WantValue);
+                                                        false -> case (Name =:= "access-control-request-method") of
+                                                            true -> st_match_span(81, 82, Value, WantValue);
+                                                            false -> -1
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% O(1) dispatch for static headers starting with 'c' (99).
+% local
+% -spec st_find_c(string(), string(), boolean()) -> integer().
+st_find_c(Name, Value, WantValue) ->
+    case (Name =:= "content-type") of
+        true -> case (not al_truthy(WantValue)) of
+            true -> 44;
+            false -> case (al_len(Value) =:= 0) of
+                true -> -1;
+                false -> case al_at(Value, 0) of
+                    97 -> st_match_span(44, 47, Value, true);
+                    105 -> st_match_span(48, 50, Value, true);
+                    116 -> st_match_span(51, 54, Value, true);
+                    _ -> -1
+                end
+            end
+        end;
+        false -> case (Name =:= "content-length") of
+            true -> st_match_one(4, Value, WantValue);
+            false -> case (Name =:= "cache-control") of
+                true -> st_match_span(36, 41, Value, WantValue);
+                false -> case (Name =:= "content-encoding") of
+                    true -> st_match_span(42, 43, Value, WantValue);
+                    false -> case (Name =:= "cookie") of
+                        true -> st_match_one(5, Value, WantValue);
+                        false -> case (Name =:= "content-disposition") of
+                            true -> st_match_one(3, Value, WantValue);
+                            false -> case (Name =:= "content-security-policy") of
+                                true -> st_match_one(85, Value, WantValue);
+                                false -> -1
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Find first static table entry matching name (and value when want-value) in O(1), or -1.
 % -spec qpack_static_find(string(), string(), boolean()) -> integer().
 qpack_static_find(Name, Value, WantValue) ->
-    st_find_loop(Name, Value, WantValue, 0).
+    case (al_len(Name) =:= 0) of
+        true -> -1;
+        false ->
+            case al_at(Name, 0) of
+                58 -> st_find_colon(Name, Value, WantValue);
+                97 -> st_find_a(Name, Value, WantValue);
+                99 -> st_find_c(Name, Value, WantValue);
+                100 -> case (Name =:= "date") of
+                    true -> st_match_one(6, Value, WantValue);
+                    false -> -1
+                end;
+                101 -> case (Name =:= "etag") of
+                    true -> st_match_one(7, Value, WantValue);
+                    false -> case (Name =:= "early-data") of
+                        true -> st_match_one(86, Value, WantValue);
+                        false -> case (Name =:= "expect-ct") of
+                            true -> st_match_one(87, Value, WantValue);
+                            false -> -1
+                        end
+                    end
+                end;
+                102 -> case (Name =:= "forwarded") of
+                    true -> st_match_one(88, Value, WantValue);
+                    false -> -1
+                end;
+                105 -> case (Name =:= "if-modified-since") of
+                    true -> st_match_one(8, Value, WantValue);
+                    false -> case (Name =:= "if-none-match") of
+                        true -> st_match_one(9, Value, WantValue);
+                        false -> case (Name =:= "if-range") of
+                            true -> st_match_one(89, Value, WantValue);
+                            false -> -1
+                        end
+                    end
+                end;
+                108 -> case (Name =:= "last-modified") of
+                    true -> st_match_one(10, Value, WantValue);
+                    false -> case (Name =:= "link") of
+                        true -> st_match_one(11, Value, WantValue);
+                        false -> case (Name =:= "location") of
+                            true -> st_match_one(12, Value, WantValue);
+                            false -> -1
+                        end
+                    end
+                end;
+                111 -> case (Name =:= "origin") of
+                    true -> st_match_one(90, Value, WantValue);
+                    false -> -1
+                end;
+                112 -> case (Name =:= "purpose") of
+                    true -> st_match_one(91, Value, WantValue);
+                    false -> -1
+                end;
+                114 -> case (Name =:= "referer") of
+                    true -> st_match_one(13, Value, WantValue);
+                    false -> case (Name =:= "range") of
+                        true -> st_match_one(55, Value, WantValue);
+                        false -> -1
+                    end
+                end;
+                115 -> case (Name =:= "set-cookie") of
+                    true -> st_match_one(14, Value, WantValue);
+                    false -> case (Name =:= "strict-transport-security") of
+                        true -> st_match_span(56, 58, Value, WantValue);
+                        false -> case (Name =:= "server") of
+                            true -> st_match_one(92, Value, WantValue);
+                            false -> -1
+                        end
+                    end
+                end;
+                116 -> case (Name =:= "timing-allow-origin") of
+                    true -> st_match_one(93, Value, WantValue);
+                    false -> -1
+                end;
+                117 -> case (Name =:= "upgrade-insecure-requests") of
+                    true -> st_match_one(94, Value, WantValue);
+                    false -> case (Name =:= "user-agent") of
+                        true -> st_match_one(95, Value, WantValue);
+                        false -> -1
+                    end
+                end;
+                118 -> case (Name =:= "vary") of
+                    true -> st_match_span(59, 60, Value, WantValue);
+                    false -> -1
+                end;
+                120 -> case (Name =:= "x-content-type-options") of
+                    true -> st_match_one(61, Value, WantValue);
+                    false -> case (Name =:= "x-xss-protection") of
+                        true -> st_match_one(62, Value, WantValue);
+                        false -> case (Name =:= "x-forwarded-for") of
+                            true -> st_match_one(96, Value, WantValue);
+                            false -> case (Name =:= "x-frame-options") of
+                                true -> st_match_span(97, 98, Value, WantValue);
+                                false -> -1
+                            end
+                        end
+                    end
+                end;
+                _ -> -1
+            end
+    end.
 
 make_qpackentry(AbsIdx, Name, Value, Size) -> #qpackentry{abs_idx = AbsIdx, name = Name, value = Value, size = Size}.
 qpackentry_p(X) -> is_record(X, qpackentry).
@@ -444,32 +679,173 @@ qpacksecref_with_ric(Rec, Val) -> Rec#qpacksecref{ric = Val}.
 qpacksecref_min_ref(#qpacksecref{min_ref = Val}) -> Val.
 qpacksecref_with_min_ref(Rec, Val) -> Rec#qpacksecref{min_ref = Val}.
 
-make_qpacktable(MaxCap, PeerMaxCap, Cap, Size, InsertCount, DroppedCount, KnownReceived, MaxBlocked, Entries, Unacked, UnackedCount, Huff) -> #qpacktable{max_cap = MaxCap, peer_max_cap = PeerMaxCap, cap = Cap, size = Size, insert_count = InsertCount, dropped_count = DroppedCount, known_received = KnownReceived, max_blocked = MaxBlocked, entries = Entries, unacked = Unacked, unacked_count = UnackedCount, huff = Huff}.
-qpacktable_p(X) -> is_record(X, qpacktable).
-qpacktable_max_cap(#qpacktable{max_cap = Val}) -> Val.
-qpacktable_with_max_cap(Rec, Val) -> Rec#qpacktable{max_cap = Val}.
-qpacktable_peer_max_cap(#qpacktable{peer_max_cap = Val}) -> Val.
-qpacktable_with_peer_max_cap(Rec, Val) -> Rec#qpacktable{peer_max_cap = Val}.
-qpacktable_cap(#qpacktable{cap = Val}) -> Val.
-qpacktable_with_cap(Rec, Val) -> Rec#qpacktable{cap = Val}.
-qpacktable_size(#qpacktable{size = Val}) -> Val.
-qpacktable_with_size(Rec, Val) -> Rec#qpacktable{size = Val}.
-qpacktable_insert_count(#qpacktable{insert_count = Val}) -> Val.
-qpacktable_with_insert_count(Rec, Val) -> Rec#qpacktable{insert_count = Val}.
-qpacktable_dropped_count(#qpacktable{dropped_count = Val}) -> Val.
-qpacktable_with_dropped_count(Rec, Val) -> Rec#qpacktable{dropped_count = Val}.
-qpacktable_known_received(#qpacktable{known_received = Val}) -> Val.
-qpacktable_with_known_received(Rec, Val) -> Rec#qpacktable{known_received = Val}.
-qpacktable_max_blocked(#qpacktable{max_blocked = Val}) -> Val.
-qpacktable_with_max_blocked(Rec, Val) -> Rec#qpacktable{max_blocked = Val}.
-qpacktable_entries(#qpacktable{entries = Val}) -> Val.
-qpacktable_with_entries(Rec, Val) -> Rec#qpacktable{entries = Val}.
-qpacktable_unacked(#qpacktable{unacked = Val}) -> Val.
-qpacktable_with_unacked(Rec, Val) -> Rec#qpacktable{unacked = Val}.
-qpacktable_unacked_count(#qpacktable{unacked_count = Val}) -> Val.
-qpacktable_with_unacked_count(Rec, Val) -> Rec#qpacktable{unacked_count = Val}.
-qpacktable_huff(#qpacktable{huff = Val}) -> Val.
-qpacktable_with_huff(Rec, Val) -> Rec#qpacktable{huff = Val}.
+make_qpacktableraw(MaxCap, PeerMaxCap, Cap, Size, InsertCount, DroppedCount, KnownReceived, MaxBlocked, Entries, Unacked, UnackedCount, Huff, ByName, ByPair) -> #qpacktableraw{max_cap = MaxCap, peer_max_cap = PeerMaxCap, cap = Cap, size = Size, insert_count = InsertCount, dropped_count = DroppedCount, known_received = KnownReceived, max_blocked = MaxBlocked, entries = Entries, unacked = Unacked, unacked_count = UnackedCount, huff = Huff, by_name = ByName, by_pair = ByPair}.
+qpacktableraw_p(X) -> is_record(X, qpacktableraw).
+qpacktableraw_max_cap(#qpacktableraw{max_cap = Val}) -> Val.
+qpacktableraw_with_max_cap(Rec, Val) -> Rec#qpacktableraw{max_cap = Val}.
+qpacktableraw_peer_max_cap(#qpacktableraw{peer_max_cap = Val}) -> Val.
+qpacktableraw_with_peer_max_cap(Rec, Val) -> Rec#qpacktableraw{peer_max_cap = Val}.
+qpacktableraw_cap(#qpacktableraw{cap = Val}) -> Val.
+qpacktableraw_with_cap(Rec, Val) -> Rec#qpacktableraw{cap = Val}.
+qpacktableraw_size(#qpacktableraw{size = Val}) -> Val.
+qpacktableraw_with_size(Rec, Val) -> Rec#qpacktableraw{size = Val}.
+qpacktableraw_insert_count(#qpacktableraw{insert_count = Val}) -> Val.
+qpacktableraw_with_insert_count(Rec, Val) -> Rec#qpacktableraw{insert_count = Val}.
+qpacktableraw_dropped_count(#qpacktableraw{dropped_count = Val}) -> Val.
+qpacktableraw_with_dropped_count(Rec, Val) -> Rec#qpacktableraw{dropped_count = Val}.
+qpacktableraw_known_received(#qpacktableraw{known_received = Val}) -> Val.
+qpacktableraw_with_known_received(Rec, Val) -> Rec#qpacktableraw{known_received = Val}.
+qpacktableraw_max_blocked(#qpacktableraw{max_blocked = Val}) -> Val.
+qpacktableraw_with_max_blocked(Rec, Val) -> Rec#qpacktableraw{max_blocked = Val}.
+qpacktableraw_entries(#qpacktableraw{entries = Val}) -> Val.
+qpacktableraw_with_entries(Rec, Val) -> Rec#qpacktableraw{entries = Val}.
+qpacktableraw_unacked(#qpacktableraw{unacked = Val}) -> Val.
+qpacktableraw_with_unacked(Rec, Val) -> Rec#qpacktableraw{unacked = Val}.
+qpacktableraw_unacked_count(#qpacktableraw{unacked_count = Val}) -> Val.
+qpacktableraw_with_unacked_count(Rec, Val) -> Rec#qpacktableraw{unacked_count = Val}.
+qpacktableraw_huff(#qpacktableraw{huff = Val}) -> Val.
+qpacktableraw_with_huff(Rec, Val) -> Rec#qpacktableraw{huff = Val}.
+qpacktableraw_by_name(#qpacktableraw{by_name = Val}) -> Val.
+qpacktableraw_with_by_name(Rec, Val) -> Rec#qpacktableraw{by_name = Val}.
+qpacktableraw_by_pair(#qpacktableraw{by_pair = Val}) -> Val.
+qpacktableraw_with_by_pair(Rec, Val) -> Rec#qpacktableraw{by_pair = Val}.
+
+%% Populate reverse lookup maps from an initial entries map in ascending abs-idx order.
+% local
+% -spec index_entries_loop(#{integer() => qpackentry()}, list(integer()), #{string() => integer()}, #{string() => #{string() => integer()}}) -> {#{string() => integer()}, #{string() => #{string() => integer()}}}.
+index_entries_loop(Entries, Ks, Bn, Bp) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> al_cons(Bn, Bp);
+        false ->
+            K = al_car(Ks),
+            E = maps:get(K, Entries, nil),
+            Nm = qpackentry_name(E),
+            Vl = qpackentry_value(E),
+            Vm = case maps:is_key(Nm, Bp) of
+                true -> maps:get(Nm, Bp, nil);
+                false -> #{}
+            end,
+            index_entries_loop(Entries, al_cdr(Ks), al_put(Bn, Nm, K), al_put(Bp, Nm, al_put(Vm, Vl, K)))
+    end.
+
+%% Construct a QpackTable from its 12 public fields, building reverse maps if entries is non-empty.
+% -spec make_qpacktable(integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), #{integer() => qpackentry()}, #{integer() => list(qpacksecref())}, integer(), acr_huff:hufftable()) -> qpacktable().
+make_qpacktable(MaxCap, PeerMaxCap, Cap, Size, InsertCount, DroppedCount, KnownReceived, MaxBlocked, Entries, Unacked, UnackedCount, Huff) ->
+    case (al_len(Entries) =:= 0) of
+        true ->
+            make_qpacktableraw(
+                MaxCap,
+                PeerMaxCap,
+                Cap,
+                Size,
+                InsertCount,
+                DroppedCount,
+                KnownReceived,
+                MaxBlocked,
+                Entries,
+                Unacked,
+                UnackedCount,
+                Huff,
+                #{},
+                #{}
+            );
+        false ->
+            Idx = index_entries_loop(Entries, maps:keys(Entries), #{}, #{}),
+            make_qpacktableraw(
+                MaxCap,
+                PeerMaxCap,
+                Cap,
+                Size,
+                InsertCount,
+                DroppedCount,
+                KnownReceived,
+                MaxBlocked,
+                Entries,
+                Unacked,
+                UnackedCount,
+                Huff,
+                al_car(Idx),
+                al_cdr(Idx)
+            )
+    end.
+
+%% Public field accessors of QpackTable.
+% -spec qpacktable_max_cap(qpacktable()) -> integer().
+qpacktable_max_cap(T) ->
+    qpacktableraw_max_cap(T).
+
+%% Public accessor for peer-max-cap.
+% -spec qpacktable_peer_max_cap(qpacktable()) -> integer().
+qpacktable_peer_max_cap(T) ->
+    qpacktableraw_peer_max_cap(T).
+
+%% Public accessor for active cap.
+% -spec qpacktable_cap(qpacktable()) -> integer().
+qpacktable_cap(T) ->
+    qpacktableraw_cap(T).
+
+%% Public accessor for byte size.
+% -spec qpacktable_size(qpacktable()) -> integer().
+qpacktable_size(T) ->
+    qpacktableraw_size(T).
+
+%% Public accessor for insert-count.
+% -spec qpacktable_insert_count(qpacktable()) -> integer().
+qpacktable_insert_count(T) ->
+    qpacktableraw_insert_count(T).
+
+%% Public accessor for dropped-count.
+% -spec qpacktable_dropped_count(qpacktable()) -> integer().
+qpacktable_dropped_count(T) ->
+    qpacktableraw_dropped_count(T).
+
+%% Public accessor for known-received.
+% -spec qpacktable_known_received(qpacktable()) -> integer().
+qpacktable_known_received(T) ->
+    qpacktableraw_known_received(T).
+
+%% Public accessor for max-blocked.
+% -spec qpacktable_max_blocked(qpacktable()) -> integer().
+qpacktable_max_blocked(T) ->
+    qpacktableraw_max_blocked(T).
+
+%% Public accessor for entries map.
+% -spec qpacktable_entries(qpacktable()) -> #{integer() => qpackentry()}.
+qpacktable_entries(T) ->
+    qpacktableraw_entries(T).
+
+%% Public accessor for unacked stream section refs.
+% -spec qpacktable_unacked(qpacktable()) -> #{integer() => list(qpacksecref())}.
+qpacktable_unacked(T) ->
+    qpacktableraw_unacked(T).
+
+%% Public accessor for unacked section count.
+% -spec qpacktable_unacked_count(qpacktable()) -> integer().
+qpacktable_unacked_count(T) ->
+    qpacktableraw_unacked_count(T).
+
+%% Public accessor for Huffman table.
+% -spec qpacktable_huff(qpacktable()) -> acr_huff:hufftable().
+qpacktable_huff(T) ->
+    qpacktableraw_huff(T).
+
+%% Internal updater for unacked map.
+% local
+% -spec qpacktable_with_unacked(qpacktable(), #{integer() => list(qpacksecref())}) -> qpacktable().
+qpacktable_with_unacked(T, U) ->
+    qpacktableraw_with_unacked(T, U).
+
+%% Internal updater for known-received count.
+% local
+% -spec qpacktable_with_known_received(qpacktable(), integer()) -> qpacktable().
+qpacktable_with_known_received(T, Kr) ->
+    qpacktableraw_with_known_received(T, Kr).
+
+%% Internal updater for unacked section count.
+% local
+% -spec qpacktable_with_unacked_count(qpacktable(), integer()) -> qpacktable().
+qpacktable_with_unacked_count(T, Uc) ->
+    qpacktableraw_with_unacked_count(T, Uc).
 
 make_qpackstreamres(Tbl, Rest, Err) -> #qpackstreamres{tbl = Tbl, rest = Rest, err = Err}.
 qpackstreamres_p(X) -> is_record(X, qpackstreamres).
@@ -524,7 +900,22 @@ qpack_table_new(MaxCap, MaxBlocked) ->
             false -> MaxBlocked
         end
     end,
-    make_qpacktable(Mc, Mc, 0, 0, 0, 0, 0, Mb, #{}, #{}, 0, acr_huff:acr_huff_build_table()).
+    make_qpacktableraw(
+        Mc,
+        Mc,
+        0,
+        0,
+        0,
+        0,
+        0,
+        Mb,
+        #{},
+        #{},
+        0,
+        acr_huff:acr_huff_build_table(),
+        #{},
+        #{}
+    ).
 
 %% Construct an encoder QPACK dynamic table storing peer's advertised SETTINGS_QPACK_MAX_TABLE_CAPACITY
 %% separately from the active capacity eff-cap (RFC 9204 Section 3.2.3 & Section 4.5.1.1).
@@ -552,7 +943,22 @@ qpack_table_new_encoder(PeerMaxCap, EffCap, MaxBlocked) ->
                     false -> MaxBlocked
                 end
             end,
-            make_qpacktable(Ec, Pmc, Ec, 0, 0, 0, 0, Mb, #{}, #{}, 0, acr_huff:acr_huff_build_table())
+            make_qpacktableraw(
+                Ec,
+                Pmc,
+                Ec,
+                0,
+                0,
+                0,
+                0,
+                Mb,
+                #{},
+                #{},
+                0,
+                acr_huff:acr_huff_build_table(),
+                #{},
+                #{}
+            )
     end.
 
 %% True when a QpackTable's counters, caps, and entry map length are structurally consistent.
@@ -573,21 +979,49 @@ table_consistent_p(T) ->
         (Ic >= Dr) andalso
         (al_len(qpacktable_entries(T)) =:= al_wrap((Ic - Dr)))).
 
-%% Evict oldest entries (lowest absolute indices) until current size <= target-size.
+%% Remove abs from by-pair when it is still the newest index for (name, value).
 % local
-% -spec evict_loop(#{integer() => qpackentry()}, integer(), integer(), integer(), integer()) -> {#{integer() => qpackentry()}, {integer(), integer()}}.
-evict_loop(Entries, Size, Dropped, Ic, Target) ->
+% -spec qpack_unindex_pair(#{string() => #{string() => integer()}}, string(), string(), integer()) -> #{string() => #{string() => integer()}}.
+qpack_unindex_pair(Bp, Name, Val, Abs) ->
+    case (not maps:is_key(Name, Bp)) of
+        true -> Bp;
+        false ->
+            Vm = maps:get(Name, Bp, nil),
+            case (not (al_map_get_or(Vm, Val, -1) =:= Abs)) of
+                true -> Bp;
+                false ->
+                    Vm1 = maps:remove(Val, Vm),
+                    case (al_len(Vm1) =:= 0) of
+                        true -> maps:remove(Name, Bp);
+                        false -> al_put(Bp, Name, Vm1)
+                    end
+            end
+    end.
+
+%% Evict oldest entries (lowest absolute indices) until current size <= target-size, keeping reverse maps synced.
+% local
+% -spec evict_loop(#{integer() => qpackentry()}, #{string() => integer()}, #{string() => #{string() => integer()}}, integer(), integer(), integer(), integer()) -> {#{integer() => qpackentry()}, #{string() => integer()}, #{string() => #{string() => integer()}}, integer(), integer()}.
+evict_loop(Entries, Bn, Bp, Size, Dropped, Ic, Target) ->
     case ((Size =< Target) orelse (Dropped >= Ic)) of
-        true -> [Entries | al_cons(case (Size < 0) of
+        true -> {values, Entries, Bn, Bp, case (Size < 0) of
     true -> 0;
     false -> Size
-end, Dropped)];
+end, Dropped};
         false -> case (not maps:is_key(Dropped, Entries)) of
-            true -> [Entries | al_cons(0, Ic)];
+            true -> {values, Entries, Bn, Bp, 0, Ic};
             false -> E = maps:get(Dropped, Entries, nil),
+            En = qpackentry_name(E),
+            Ev = qpackentry_value(E),
             Ns = al_wrap((Size - qpackentry_size(E))),
+            Bn1 = case (al_map_get_or(Bn, En, -1) =:= Dropped) of
+                true -> maps:remove(En, Bn);
+                false -> Bn
+            end,
+            Bp1 = qpack_unindex_pair(Bp, En, Ev, Dropped),
             evict_loop(
                 maps:remove(Dropped, Entries),
+                Bn1,
+                Bp1,
                 case (Ns < 0) of
                     true -> 0;
                     false -> Ns
@@ -607,32 +1041,42 @@ qpack_table_set_cap(T, NewCap) ->
         (NewCap > qpacktable_max_cap(T))) of
         true -> nil;
         false ->
-            Ev = evict_loop(
+            {values, Ents, Bn, Bp, Nsz, Ndr} = evict_loop(
                 qpacktable_entries(T),
+                qpacktableraw_by_name(T),
+                qpacktableraw_by_pair(T),
                 qpacktable_size(T),
                 qpacktable_dropped_count(T),
                 qpacktable_insert_count(T),
                 NewCap
             ),
-            make_qpacktable(
+            make_qpacktableraw(
                 qpacktable_max_cap(T),
                 qpacktable_peer_max_cap(T),
                 NewCap,
-                al_car(al_cdr(Ev)),
+                Nsz,
                 qpacktable_insert_count(T),
-                al_cdr(al_cdr(Ev)),
+                Ndr,
                 qpacktable_known_received(T),
                 qpacktable_max_blocked(T),
-                al_car(Ev),
+                Ents,
                 qpacktable_unacked(T),
                 qpacktable_unacked_count(T),
-                qpacktable_huff(T)
+                qpacktable_huff(T),
+                Bn,
+                Bp
             )
     end.
 
 %% Insert (name, value) into the dynamic table; returns nil if entry size exceeds active capacity.
 % -spec qpack_table_insert(qpacktable(), string(), string()) -> qpacktable() | nil.
-qpack_table_insert(T, Name, Value) ->
+qpack_table_insert(Tb, Name, Value) ->
+    qpack_table_insert_x(Tb, Name, Value, true).
+
+%% qpack-table-insert maintaining the encoder-only reverse maps when idx (decoder-side inserts skip them).
+% local
+% -spec qpack_table_insert_x(qpacktable(), string(), string(), boolean()) -> qpacktable() | nil.
+qpack_table_insert_x(T, Name, Value, Idx) ->
     case (not al_truthy(table_consistent_p(T))) of
         true -> nil;
         false ->
@@ -642,27 +1086,42 @@ qpack_table_insert(T, Name, Value) ->
                 true -> nil;
                 false ->
                     Ic = qpacktable_insert_count(T),
-                    Ev = evict_loop(
+                    {values, Ents, Bn, Bp, Nsz, Ndr} = evict_loop(
                         qpacktable_entries(T),
+                        qpacktableraw_by_name(T),
+                        qpacktableraw_by_pair(T),
                         qpacktable_size(T),
                         qpacktable_dropped_count(T),
                         Ic,
                         al_wrap((Cap - Esz))
                     ),
                     Ent = make_qpackentry(Ic, Name, Value, Esz),
-                    make_qpacktable(
+                    Bp1 = case al_truthy(Idx) of
+                        true ->
+                            al_put(Bp, Name, al_put(case maps:is_key(Name, Bp) of
+    true -> maps:get(Name, Bp, nil);
+    false -> #{}
+end, Value, Ic));
+                        false -> Bp
+                    end,
+                    make_qpacktableraw(
                         qpacktable_max_cap(T),
                         qpacktable_peer_max_cap(T),
                         Cap,
-                        al_wrap((al_car(al_cdr(Ev)) + Esz)),
+                        al_wrap((Nsz + Esz)),
                         al_wrap((Ic + 1)),
-                        al_cdr(al_cdr(Ev)),
+                        Ndr,
                         qpacktable_known_received(T),
                         qpacktable_max_blocked(T),
-                        al_put(al_car(Ev), Ic, Ent),
+                        al_put(Ents, Ic, Ent),
                         qpacktable_unacked(T),
                         qpacktable_unacked_count(T),
-                        qpacktable_huff(T)
+                        qpacktable_huff(T),
+                        case al_truthy(Idx) of
+                            true -> al_put(Bn, Name, Ic);
+                            false -> Bn
+                        end,
+                        Bp1
                     )
             end
     end.
@@ -694,20 +1153,57 @@ dyn_find_loop(Entries, Abs, Dropped, Name, Value, WantValue) ->
             end
     end.
 
-%% Find the newest live dynamic table entry matching name (and value when want-value), or -1.
+%% Find the newest live dynamic table entry matching name (and value when want-value) in O(1), or -1; a table
+%% filled only by decoder-side inserts carries no reverse maps and falls back to the newest-first scan.
 % -spec qpack_table_find(qpacktable(), string(), string(), boolean()) -> integer().
 qpack_table_find(T, Name, Value, WantValue) ->
     case (not al_truthy(table_consistent_p(T))) of
         true -> -1;
         false ->
-            dyn_find_loop(
-                qpacktable_entries(T),
-                al_wrap((qpacktable_insert_count(T) - 1)),
-                qpacktable_dropped_count(T),
-                Name,
-                Value,
-                WantValue
-            )
+            Abs = case ((al_len(qpacktableraw_by_name(T)) =:= 0) andalso (al_len(qpacktable_entries(T)) > 0)) of
+                true -> dyn_find_loop(
+                    qpacktable_entries(T),
+                    al_wrap((qpacktable_insert_count(T) - 1)),
+                    qpacktable_dropped_count(T),
+                    Name,
+                    Value,
+                    WantValue
+                );
+                false -> case al_truthy(WantValue) of
+                    true -> Bp = qpacktableraw_by_pair(T),
+                    case maps:is_key(Name, Bp) of
+                        true -> al_map_get_or(maps:get(Name, Bp, nil), Value, -1);
+                        false -> -1
+                    end;
+                    false -> al_map_get_or(qpacktableraw_by_name(T), Name, -1)
+                end
+            end,
+            case ((Abs >= qpacktable_dropped_count(T)) andalso (Abs < qpacktable_insert_count(T))) of
+                true -> Abs;
+                false -> -1
+            end
+    end.
+
+%% Find the newest live dynamic entry <= max-ref matching (name, value), using O(1) by-pair fast path.
+% local
+% -spec qpack_table_find_upto(qpacktable(), integer(), string(), string()) -> integer().
+qpack_table_find_upto(Tbl, MaxRef, Name, Value) ->
+    Dropped = qpacktable_dropped_count(Tbl),
+    case (MaxRef < Dropped) of
+        true -> -1;
+        false ->
+            Bp = qpacktableraw_by_pair(Tbl),
+            Abs = case maps:is_key(Name, Bp) of
+                true -> al_map_get_or(maps:get(Name, Bp, nil), Value, -1);
+                false -> -1
+            end,
+            case (Abs < Dropped) of
+                true -> -1;
+                false -> case (Abs =< MaxRef) of
+                    true -> Abs;
+                    false -> dyn_find_loop(qpacktable_entries(Tbl), MaxRef, Dropped, Name, Value, true)
+                end
+            end
     end.
 
 %% RFC 9204 Section 4.5.1.1 wire encoding of Required Insert Count.
@@ -1045,7 +1541,7 @@ end | al_cons(Tbl, Off)];
     false -> 2
 end | al_cons(Tbl, Off)];
                                         false ->
-                                            T2 = qpack_table_insert(Tbl, Nm, al_car(Rv)),
+                                            T2 = qpack_table_insert_x(Tbl, Nm, al_car(Rv), nil),
                                             case (T2 =:= nil orelse T2 =:= []) of
                                                 true -> [2 | al_cons(Tbl, Off)];
                                                 false -> [0 | al_cons(T2, al_cdr(Rv))]
@@ -1085,7 +1581,7 @@ end | al_cons(Tbl, Off)];
     false -> 2
 end | al_cons(Tbl, Off)];
                                 false ->
-                                    T2 = qpack_table_insert(Tbl, al_car(Rn), al_car(Rv)),
+                                    T2 = qpack_table_insert_x(Tbl, al_car(Rn), al_car(Rv), nil),
                                     case (T2 =:= nil orelse T2 =:= []) of
                                         true -> [2 | al_cons(Tbl, Off)];
                                         false -> [0 | al_cons(T2, al_cdr(Rv))]
@@ -1132,7 +1628,7 @@ end | al_cons(Tbl, Off)];
                         case (E =:= nil orelse E =:= []) of
                             true -> [2 | al_cons(Tbl, Off)];
                             false ->
-                                T2_1 = qpack_table_insert(Tbl, qpackentry_name(E), qpackentry_value(E)),
+                                T2_1 = qpack_table_insert_x(Tbl, qpackentry_name(E), qpackentry_value(E), nil),
                                 case (T2_1 =:= nil orelse T2_1 =:= []) of
                                     true -> [2 | al_cons(Tbl, Off)];
                                     false -> [0 | al_cons(T2_1, al_cdr(Rd))]
@@ -1595,7 +2091,7 @@ enc_field_dyn(Tbl, Base, Name, Value, UseHuff, CanBlock, MaxAbs, MinAbs) ->
                         true -> al_wrap((qpacktable_insert_count(Tbl) - 1));
                         false -> al_wrap((qpacktable_known_received(Tbl) - 1))
                     end,
-                    Dexact = dyn_find_loop(qpacktable_entries(Tbl), MaxRef, qpacktable_dropped_count(Tbl), Name, Value, true),
+                    Dexact = qpack_table_find_upto(Tbl, MaxRef, Name, Value),
                     case (Dexact >= 0) of
                         true ->
                             Line = case (Dexact < Base) of
@@ -1997,6 +2493,13 @@ al_at(L, I) when is_list(L) ->
     Len = length(L),
     K = case I < 0 of true -> Len + I; false -> I end,
     lists:nth(K + 1, L).
+
+al_map_get_or(M, K, D) when is_map(M) ->
+    case maps:find(K, M) of
+        {ok, V} -> V;
+        error -> D
+    end;
+al_map_get_or(_, _, _) -> erlang:error(badarg).
 
 al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
 al_put({al_vec, L}, I, V) ->

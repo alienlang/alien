@@ -1199,7 +1199,7 @@ function acr_crdt__decOrsetAddsLoop(s, pos, rem, prev, acc) {
       return null;
     } else {
       const dr = acr_crdt__decBoolMap(s, tail(kr));
-      if (((dr === null) || (mapKeys(head(dr)) === null))) {
+      if (((dr === null) || (al_len(head(dr)) === 0n))) {
         return null;
       } else {
         return acr_crdt__decOrsetAddsLoop(s, tail(dr), al_wrap((rem - 1n)), head(kr), mapPut(acc, head(kr), head(dr)));

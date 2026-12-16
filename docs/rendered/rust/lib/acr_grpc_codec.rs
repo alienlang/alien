@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 76 fns, 3 structs | 0 effectful]
+// [Alien pure view (rust) | 90 fns, 6 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -19,7 +19,7 @@ fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_grpc_codec {
-    // export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gsflood, gs-flood-new, gs-flood-ctl, gs-flood-open, gs-flood-reset, gs-parse-hdrs, gs-req-hdrs, gs-hdr-clen, gs-hpack-decode, strip-headers, strip-data, chunks-len, header-frames, status-pairs, resp-pairs, call-headers, parse-status, grpc-path-ok, grpcsettings, grpcsettings-err, grpcsettings-has-ht, grpcsettings-ht, grpcsettings-min-ht, grpcsettings-iw, grpcsettings-mf, grpcsettings-ms, grpc-settings-has-iws-p, grpc-parse-settings
+    // export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gsflood, gs-flood-new, gs-flood-ctl, gs-flood-open, gs-flood-reset, gs-parse-hdrs, gs-req-hdrs, gs-hdr-clen, gs-hpack-decode, strip-headers, strip-data, chunks-len, header-frames, status-pairs, resp-pairs, call-headers, parse-status, grpc-path-ok, grpcsettings, grpcsettings-err, grpcsettings-has-ht, grpcsettings-ht, grpcsettings-min-ht, grpcsettings-iw, grpcsettings-mf, grpcsettings-ms, grpc-settings-has-iws-p, grpc-parse-settings, dlheap, dltip, dl-empty-p, dl-top-at, dl-top-sid, dl-push, dl-pop, gsstreamidx, make-gsstreamidx, gsstreamidx-dl, gsstreamidx-dl-n, gsstreamidx-busy, gsstreamidx-out-sids, gs-idx-empty, gs-idx-drop, gs-idx-put, gs-idx-pop, gs-idx-with-dl
 
     use acr_h2 as h2;
 
@@ -1180,6 +1180,207 @@ pub mod acr_grpc_codec {
         } else {
             parse_settings_go(p, 0, n, old_iw, max_win, from_server, None, 0, 0, old_iw, old_mf, old_ms)
         }
+    }
+
+    /// Persistent leftist min-heap ordered by (at-ns, sid) for O(1) earliest-deadline peek.
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum DlHeap {
+        DlTip,
+        DlNode(i64, i64, i64, Box<DlHeap>, Box<DlHeap>),
+    }
+
+    /// Spine frame pushed during tail-recursive leftist merge so stack usage stays O(1).
+    pub struct DlFrame {
+        pub at: i64,
+        pub sid: i64,
+        pub l: DlHeap,
+    }
+
+    pub fn make_dlframe(at: i64, sid: i64, l: DlHeap) -> DlFrame {
+        DlFrame { at, sid, l }
+    }
+
+    /// Right-spine rank of a leftist heap node (0 for empty).
+    // local
+    fn dl_rank(h: DlHeap) -> i64 {
+        match h {
+            acr_grpc_codec::DlHeap::DlNode(_, _, r, _, _) => {
+                r
+            }
+            _ => {
+                0
+            }
+        }
+    }
+
+    /// Build a leftist heap node preserving rank(left) >= rank(right).
+    // local
+    fn dl_mk(at: i64, sid: i64, a: DlHeap, b: DlHeap) -> DlHeap {
+        let ra = dl_rank(a);
+        let rb = dl_rank(b);
+        if (ra >= rb) {
+            acr_grpc_codec::DlHeap::DlNode(at, sid, al_wrap((rb + 1)), Box::new(a), Box::new(b))
+        } else {
+            acr_grpc_codec::DlHeap::DlNode(at, sid, al_wrap((ra + 1)), Box::new(b), Box::new(a))
+        }
+    }
+
+    /// Rebuild merged spine bottom-up in O(1) stack.
+    // local
+    fn dl_unwind(fs: Vec<DlFrame>, acc: DlHeap) -> DlHeap {
+        if fs.is_none() {
+            acc
+        } else {
+            let f = head(fs);
+            dl_unwind(tail(fs), dl_mk(dlframe_at(f), dlframe_sid(f), dlframe_l(f), acc))
+        }
+    }
+
+    /// Strictly self-tail-recursive leftist heap merge ordered by ascending (at, sid).
+    // local
+    fn dl_merge_go(a: DlHeap, b: DlHeap, fs: Vec<DlFrame>) -> DlHeap {
+        match a {
+            acr_grpc_codec::DlHeap::DlTip => {
+                dl_unwind(fs, b)
+            }
+            acr_grpc_codec::DlHeap::DlNode(aa, as_, _, al, ar) => {
+                match b {
+                    acr_grpc_codec::DlHeap::DlTip => {
+                        dl_unwind(fs, a)
+                    }
+                    acr_grpc_codec::DlHeap::DlNode(ba, bs, _, bl, br) => {
+                        if ((aa < ba) || ((aa == ba) && (as_ <= bs))) {
+                            dl_merge_go(ar, b, cons(make_dlframe(aa, as_, al), fs))
+                        } else {
+                            dl_merge_go(a, br, cons(make_dlframe(ba, bs, bl), fs))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// True when deadline heap h is empty.
+    pub fn dl_empty_p(h: DlHeap) -> bool {
+        match h {
+            acr_grpc_codec::DlHeap::DlTip => {
+                true
+            }
+            _ => {
+                None
+            }
+        }
+    }
+
+    /// Earliest deadline timestamp at the root of h (0 when empty).
+    pub fn dl_top_at(h: DlHeap) -> i64 {
+        match h {
+            acr_grpc_codec::DlHeap::DlNode(at, _, _, _, _) => {
+                at
+            }
+            _ => {
+                0
+            }
+        }
+    }
+
+    /// Stream id of the earliest deadline entry at the root of h (0 when empty).
+    pub fn dl_top_sid(h: DlHeap) -> i64 {
+        match h {
+            acr_grpc_codec::DlHeap::DlNode(_, sid, _, _, _) => {
+                sid
+            }
+            _ => {
+                0
+            }
+        }
+    }
+
+    /// Push (at, sid) into the persistent deadline min-heap in O(log S).
+    pub fn dl_push(h: DlHeap, at: i64, sid: i64) -> DlHeap {
+        dl_merge_go(h, acr_grpc_codec::DlHeap::DlNode(
+            at,
+            sid,
+            1,
+            Box::new(acr_grpc_codec::DlHeap::DlTip),
+            Box::new(acr_grpc_codec::DlHeap::DlTip)
+        ), None)
+    }
+
+    /// Drop the minimum entry from the persistent deadline min-heap in O(log S).
+    pub fn dl_pop(h: DlHeap) -> DlHeap {
+        match h {
+            acr_grpc_codec::DlHeap::DlNode(_, _, _, l, r) => {
+                dl_merge_go(l, r, None)
+            }
+            _ => {
+                h
+            }
+        }
+    }
+
+    /// Per-connection O(1) stream index: lazy deadline min-heap, live busy-handler count, and pending-output stream set.
+    pub struct GsStreamIdx {
+        pub dl: DlHeap,
+        pub dl_n: i64,
+        pub busy: i64,
+        pub out_sids: HashMap<i64, bool>,
+    }
+
+    pub fn make_gsstreamidx(dl: DlHeap, dl_n: i64, busy: i64, out_sids: HashMap<i64, bool>) -> GsStreamIdx {
+        GsStreamIdx { dl, dl_n, busy, out_sids }
+    }
+
+    /// Empty stream index for a fresh gRPC server connection.
+    pub fn gs_idx_empty() -> GsStreamIdx {
+        make_gsstreamidx(acr_grpc_codec::DlHeap::DlTip, 0, 0, HashMap::new())
+    }
+
+    /// Replace the deadline heap and entry count while keeping busy count and pending-output set.
+    pub fn gs_idx_with_dl(ix: GsStreamIdx, h: DlHeap, n: i64) -> GsStreamIdx {
+        make_gsstreamidx(h, n, gsstreamidx_busy(ix), gsstreamidx_out_sids(ix))
+    }
+
+    /// Pop one entry from the deadline heap of ix.
+    pub fn gs_idx_pop(ix: GsStreamIdx) -> GsStreamIdx {
+        let n1 = al_wrap((gsstreamidx_dl_n(ix) - 1));
+        make_gsstreamidx(
+            dl_pop(gsstreamidx_dl(ix)),
+            (if (n1 < 0) { 0 } else { n1 }),
+            gsstreamidx_busy(ix),
+            gsstreamidx_out_sids(ix)
+        )
+    }
+
+    /// Update stream index when removing sid (resets lazy deadline heap when last stream closes).
+    pub fn gs_idx_drop(ix: GsStreamIdx, sid: i64, was_busy: bool, now_empty: bool) -> GsStreamIdx {
+        let b1 = if al_truthy(&(was_busy)) {
+            al_wrap((gsstreamidx_busy(ix) - 1))
+        } else {
+            gsstreamidx_busy(ix)
+        };
+        let os0 = gsstreamidx_out_sids(ix);
+        let os1 = (if os0.contains_key(sid) { map_del(os0, sid) } else { os0 });
+        make_gsstreamidx(
+            (if al_truthy(&(now_empty)) { acr_grpc_codec::DlHeap::DlTip } else { gsstreamidx_dl(ix) }),
+            (if al_truthy(&(now_empty)) { 0 } else { gsstreamidx_dl_n(ix) }),
+            (if (b1 < 0) { 0 } else { b1 }),
+            os1
+        )
+    }
+
+    /// Update stream index on stream insert/mutation with O(1) busy/out tracking and O(log S) deadline push.
+    pub fn gs_idx_put(ix: GsStreamIdx, sid: i64, old_busy: bool, new_busy: bool, new_out: bool, add_d: bool, d: i64, add_a: bool, a: i64) -> GsStreamIdx {
+        let b1 = al_wrap((gsstreamidx_busy(ix) + (if al_truthy(&(new_busy)) { (if al_truthy(&(old_busy)) { 0 } else { 1 }) } else { (if al_truthy(&(old_busy)) { -1 } else { 0 }) })));
+        let os0 = gsstreamidx_out_sids(ix);
+        let os1 = (if al_truthy(&(new_out)) { (if os0.contains_key(sid) { os0 } else { map_put(os0, sid, true) }) } else { (if os0.contains_key(sid) { map_del(os0, sid) } else { os0 }) });
+        let h0 = gsstreamidx_dl(ix);
+        let n0 = gsstreamidx_dl_n(ix);
+        let h1 = (if al_truthy(&(add_d)) { dl_push(h0, d, sid) } else { h0 });
+        let n1 = (if al_truthy(&(add_d)) { al_wrap((n0 + 1)) } else { n0 });
+        let h2_2 = (if al_truthy(&(add_a)) { dl_push(h1, a, sid) } else { h1 });
+        let n2 = (if al_truthy(&(add_a)) { al_wrap((n1 + 1)) } else { n1 });
+        make_gsstreamidx(h2_2, n2, (if (b1 < 0) { 0 } else { b1 }), os1)
     }
 
 }

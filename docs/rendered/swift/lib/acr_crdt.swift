@@ -944,7 +944,7 @@ enum AcrCrdt {
                 return nil
             } else {
                 let dr = decBoolMap(s, kr.1)
-                if (dr == nil || mapKeys(dr.0) == nil) {
+                if (dr == nil || Int64(dr.0.count) == 0) {
                     return nil
                 } else {
                     return decOrsetAddsLoop(s, dr.1, rem - 1, kr.0, acc.merging([kr.0: dr.0]) { _, new in new })

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 80 fns, 10 structs | 11 effectful]
+// [Alien pure view (js) | 82 fns, 10 structs | 12 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -162,18 +162,40 @@ function acr_quic_tx__txGsoSend(fd, ip, port, acc, g) {
   }
 }
 
-/** Non-blocking drain of up to n additional ready UDP datagrams on a GRO socket. */
+/** Prepend elements of xs onto rev in reverse order in O(|xs|). */
+// local
+/** @param {readonly [string, [string, readonly bigint[]]][]} xs @param {readonly [string, [string, readonly bigint[]]][]} rev @returns {readonly [string, [string, readonly bigint[]]][]} */
+function acr_quic_tx__groRevOnto(xs, rev) {
+  if ((xs === null)) {
+    return rev;
+  } else {
+    return acr_quic_tx__groRevOnto(tail(xs), cons(head(xs), rev));
+  }
+}
+
+/** Tail-recursive O(N) GRO drain loop accumulating batches in reverse order. */
+// local
+/** @param {bigint} fd @param {bigint} n @param {readonly [string, [string, readonly bigint[]]][]} rev @caps !io @returns {readonly [string, [string, readonly bigint[]]][]} */
+function acr_quic_tx__groDrainRev(fd, n, rev) {
+  if ((n <= 0n)) {
+    return reverse(rev);
+  } else {
+    const more = net.acrUdpRecvGro(fd, 65535n, 0n);
+    if ((more === null)) {
+      return reverse(rev);
+    } else {
+      return acr_quic_tx__groDrainRev(fd, al_wrap((n - 1n)), acr_quic_tx__groRevOnto(more, rev));
+    }
+  }
+}
+
+/** Non-blocking drain of up to n additional ready UDP datagrams on a GRO socket in O(N). */
 /** @param {bigint} fd @param {bigint} n @param {readonly [string, [string, readonly bigint[]]][]} acc @caps !io @returns {readonly [string, [string, readonly bigint[]]][]} */
 function acr_quic_tx__groDrain(fd, n, acc) {
   if ((n <= 0n)) {
     return acc;
   } else {
-    const more = net.acrUdpRecvGro(fd, 65535n, 0n);
-    if ((more === null)) {
-      return acc;
-    } else {
-      return acr_quic_tx__groDrain(fd, al_wrap((n - 1n)), append(acc, more));
-    }
+    return acr_quic_tx__groDrainRev(fd, n, reverse(acc));
   }
 }
 

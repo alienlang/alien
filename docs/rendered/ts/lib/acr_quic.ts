@@ -852,7 +852,7 @@ export namespace acr_quic {
     readonly sp1: QSpace;
     readonly sp2: QSpace;
     readonly streams: ReadonlyMap<bigint, Qstream>;
-    readonly sendq: readonly bigint[];
+    readonly sendq: Sidq;
     readonly newStreams: readonly bigint[];
     readonly flow: Qflow;
     readonly cc: Qcong;
@@ -966,7 +966,7 @@ export namespace acr_quic {
       newSpace(noKeys(), noKeys()),
       newSpace(noKeys(), noKeys()),
       new Map(),
-      null,
+      sidqEmpty(),
       null,
       flow,
       qcc.cubicNewCong(),
@@ -1467,14 +1467,10 @@ export namespace acr_quic {
     return qconnWithStreams(c, mapPut(qconnStreams(c), qstreamId(st), st));
   }
 
-  /** Append sid to the round-robin send queue unless already present. */
+  /** Append sid to the round-robin send queue in O(1) amortized unless already present. */
   // local
   function enqueueSend(c: QConn, sid: bigint): QConn {
-    if (al_truthy(member(sid, qconnSendq(c)))) {
-      return c;
-    } else {
-      return qconnWithSendq(c, append(qconnSendq(c), [sid]));
-    }
+    return qconnWithSendq(c, sidqPush(qconnSendq(c), sid));
   }
 
   /** Re-enqueue every stream with pending data (after a MAX_DATA credit increase). */
@@ -2449,7 +2445,7 @@ export namespace acr_quic {
     const res = ((mode === 0n) ? cons(debugMigLoop(c0, ds, 1000n), "") : ((mode === 1n) ? buildPacket(qconnWithKu(c0, qtx.qslotkuWithTxPkts(ku0, confLim)), 2n, [FPing()], 1000n) : (() => {
       const c1 = qconnWithSendq(
         putStream(c0, qtx.streamAppendTx(newStream(1n, 65536n, 65536n), zeros(2000n), null)),
-        [1n]
+        sidqSingle(1n)
       );
       const np = nextPacket(c1, 2n);
       return buildPacket(np[0], 2n, np[1], 1000n);
@@ -2490,15 +2486,16 @@ export namespace acr_quic {
     }
   }
 
-  /** Pack STREAM frames round-robin; blocked streams rejoin on MAX_DATA or MAX_STREAM_DATA. */
+  /** Pack STREAM frames round-robin in O(1) amortized per pop/requeue; blocked streams rejoin on MAX_DATA or MAX_STREAM_DATA. */
   // local
   function fillStreams(c: QConn, room: bigint, acc: readonly QFrame[], tries: bigint): [QConn, readonly QFrame[]] {
     const q = qconnSendq(c);
-    if (((q === null) || (room < 48n) || (tries > 64n))) {
+    if ((al_truthy(sidqEmptyP(q)) || (room < 48n) || (tries > 64n))) {
       return cons(c, acc);
     } else {
-      const sid = head(q);
-      const rest = tail(q);
+      const pr = sidqPop(q);
+      const sid = head(pr);
+      const rest = tail(pr);
       if ((!qconnStreams(c).has(sid))) {
         return fillStreams(qconnWithSendq(c, rest), room, acc, tries);
       } else {
@@ -2506,7 +2503,7 @@ export namespace acr_quic {
         if ((!al_truthy(qtx.fillstepOk(fs)))) {
           return fillStreams(qconnWithSendq(c, rest), room, acc, al_wrap((tries + 1n)));
         } else {
-          const nq = (al_truthy(qtx.fillstepMore(fs)) ? append(rest, [sid]) : rest);
+          const nq = (al_truthy(qtx.fillstepMore(fs)) ? sidqPush(rest, sid) : rest);
           const c1 = qconnWithFlow(qconnWithSendq(putStream(c, qtx.fillstepSt(fs)), nq), qtx.fillstepFl(fs));
           const c2 = (al_truthy(qtx.fillstepFin(fs)) ? maybeGc(c1, sid) : c1);
           return fillStreams(c2, al_wrap((room - qtx.fillstepUsed(fs))), cons(FStream(sid, qtx.fillstepOff(fs), qtx.fillstepData(fs), qtx.fillstepFin(fs)), acc), tries);
@@ -2545,7 +2542,10 @@ export namespace acr_quic {
     const dpr = countPathResps(taken, 0n);
     const c1 = ((dpr > 0n) ? qconnWithPathResps(c0, imax(0n, al_wrap((qconnPathResps(c0) - dpr)))) : c0);
     const fr = (
-      (al_truthy(can) && (i === 2n) && (qconnState(c) === 1n) && (!(qconnSendq(c1) === null)))
+      (al_truthy(can) &&
+        (i === 2n) &&
+        (qconnState(c) === 1n) &&
+        (!al_truthy(sidqEmptyP(qconnSendq(c1)))))
         ? fillStreams(c1, al_wrap((room - ((taken === null) ? 0n : al_len(quicEncodeFrames(taken))))), null, 0n)
         : cons(c1, null)
     );
@@ -3127,11 +3127,12 @@ export namespace acr_quic {
   function checkClose(c: QConn, now: bigint): QConn {
     const cr = qconnCloseReq(c);
     const doneAll = (
-      al_bool((qconnSendq(c) === null)) &&
-      (
-        al_bool((qspacePending(qconnSp2(c)) === null)) &&
-        al_bool((snCount(qspaceSent(qconnSp2(c))) === 0n))
-      )
+      al_truthy(sidqEmptyP(qconnSendq(c)))
+        ? (
+          al_bool((qspacePending(qconnSp2(c)) === null)) &&
+          al_bool((snCount(qspaceSent(qconnSp2(c))) === 0n))
+        )
+        : null
     );
     const c1 = (((qconnErrCode(c) >= 0n) && (qconnState(c) < 2n)) ? localClose(c, null, qconnErrCode(c), qconnErrReason(c), now) : (((!(cr === null)) &&
       (qconnState(c) < 2n) &&
@@ -3776,7 +3777,7 @@ export namespace acr_quic {
     readonly cfg: QuicConfig;
     readonly conns: ReadonlyMap<string, Pid<QMsg>>;
     readonly live: ReadonlyMap<Pid<QMsg>, bigint>;
-    readonly ready: readonly Pid<QMsg>[];
+    readonly ready: Fifoq<Pid<QMsg>>;
     readonly waiters: readonly QPend[];
     readonly stopping: QPend | null;
     readonly kills: bigint;
@@ -3911,7 +3912,7 @@ export namespace acr_quic {
         qepWithConns(ep, mapDelKeys(conns, mapKeysFor(conns, mapKeys(conns), p, null))),
         (live.has(p) ? mapDel(live, p) : live)
       ),
-      listDropEq(qepReady(ep), p, null)
+      fifoqDropEq(qepReady(ep), p)
     );
   }
 
@@ -3924,9 +3925,13 @@ export namespace acr_quic {
     } else {
       const w = head(ws);
       const rd = qepReady(ep);
-      if (((!(rd === null)) || (qpendDeadline(w) <= now))) {
-        send(qpendReply(w), QRConn(qpendTag(w), ((rd === null) ? null : head(rd))));
-        return epService(((rd === null) ? ep : qepWithReady(ep, tail(rd))), tail(ws), keep, now);
+      if ((!al_truthy(fifoqEmptyP(rd)))) {
+        const pr = fifoqPop(rd);
+        send(qpendReply(w), QRConn(qpendTag(w), head(pr)));
+        return epService(qepWithReady(ep, tail(pr)), tail(ws), keep, now);
+      } else if ((qpendDeadline(w) <= now)) {
+        send(qpendReply(w), QRConn(qpendTag(w), null));
+        return epService(ep, tail(ws), keep, now);
       } else {
         return epService(ep, tail(ws), cons(w, keep), now);
       }
@@ -3955,7 +3960,7 @@ export namespace acr_quic {
       if (al_truthy(clean)) {
         acr_net.acrUdpClose(qepFd(ep));
       }
-      epService(qepWithReady(ep, null), qepWaiters(ep), null, al_wrap((now + 1000000000000000n)));
+      epService(qepWithReady(ep, fifoqEmpty()), qepWaiters(ep), null, al_wrap((now + 1000000000000000n)));
       send(qpendReply(st), QRBool(qpendTag(st), clean));
       return sym("stopped");
     } else if (((!(st === null)) && (qpendDeadline(st) <= now))) {
@@ -3982,7 +3987,7 @@ export namespace acr_quic {
         }
         if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QConnUp")) {
           const p = __xar_m.conn;
-          return epLoop(epService(qepWithReady(ep, append(qepReady(ep), [p])), qepWaiters(ep), null, sysTimeNs()), rd);
+          return epLoop(epService(qepWithReady(ep, fifoqPush(qepReady(ep), p)), qepWaiters(ep), null, sysTimeNs()), rd);
         }
         if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QConnDown")) {
           const cids = __xar_m.cids;
@@ -4037,7 +4042,7 @@ export namespace acr_quic {
       null
     );
     monitor(rd);
-    return epLoop(makeQep(fd, port, cfg, new Map(), new Map(), null, null, null, 0n, cipherPref, noMig), rd);
+    return epLoop(makeQep(fd, port, cfg, new Map(), new Map(), fifoqEmpty(), null, null, 0n, cipherPref, noMig), rd);
   }
 
   /** Bind a UDP socket on host:port and start a QUIC listener with optional cipher preference and disable_active_migration. */

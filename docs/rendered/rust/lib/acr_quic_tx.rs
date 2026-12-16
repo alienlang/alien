@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 80 fns, 10 structs | 11 effectful]
+// [Alien pure view (rust) | 82 fns, 10 structs | 12 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -124,18 +124,39 @@ pub mod acr_quic_tx {
         }
     }
 
-    /// Non-blocking drain of up to n additional ready UDP datagrams on a GRO socket.
+    /// Prepend elements of xs onto rev in reverse order in O(|xs|).
+    // local
+    fn gro_rev_onto(xs: Vec<(String, (String, Vec<i64>))>, rev: Vec<(String, (String, Vec<i64>))>) -> Vec<(String, (String, Vec<i64>))> {
+        if xs.is_none() {
+            rev
+        } else {
+            gro_rev_onto(tail(xs), cons(head(xs), rev))
+        }
+    }
+
+    /// Tail-recursive O(N) GRO drain loop accumulating batches in reverse order.
+    // local
+    // !caps: !io
+    fn gro_drain_rev(fd: i64, n: i64, rev: Vec<(String, (String, Vec<i64>))>) -> Vec<(String, (String, Vec<i64>))> {
+        if (n <= 0) {
+            reverse(rev)
+        } else {
+            let more = net::acr_udp_recv_gro(fd, 65535, 0);
+            if more.is_none() {
+                reverse(rev)
+            } else {
+                gro_drain_rev(fd, al_wrap((n - 1)), gro_rev_onto(more, rev))
+            }
+        }
+    }
+
+    /// Non-blocking drain of up to n additional ready UDP datagrams on a GRO socket in O(N).
     // !caps: !io
     pub fn gro_drain(fd: i64, n: i64, acc: Vec<(String, (String, Vec<i64>))>) -> Vec<(String, (String, Vec<i64>))> {
         if (n <= 0) {
             acc
         } else {
-            let more = net::acr_udp_recv_gro(fd, 65535, 0);
-            if more.is_none() {
-                acc
-            } else {
-                gro_drain(fd, al_wrap((n - 1)), append(acc, more))
-            }
+            gro_drain_rev(fd, n, reverse(acc))
         }
     }
 

@@ -338,11 +338,11 @@
 
   ;; Smallest power of two at least n, starting from p.
   (def- pow2-at-least ((n i64) (p i64)) -> i64
-    (if (fx>= p n) p (pow2-at-least n (fxshl p 1))))
+    (cond ((fx>= p n) p) ((fx>= n 576460752303423488) 576460752303423488) (t (fxshl 1 (fx- 64 (i64-clz (fx- n 1)))))))
 
-  ;; Base-2 logarithm of a power of two.
+  ;; Base-2 logarithm of a power of two in O(1) via i64-clz.
   (def- log2 ((p i64) (acc i64)) -> i64
-    (if (fx<= p 1) acc (log2 (fxshr p 1) (fx+ acc 1))))
+    (if (fx<= p 1) acc (fx+ acc (fx- 63 (i64-clz p)))))
 
   ;; Slot count for a table of max-size octets: room for max-size / 32 entries as a power of two >= 128 (<= 4096 -> 128 slots).
   (def- slots-for ((max-size i64)) -> i64

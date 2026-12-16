@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 112 fns, 17 structs | 70 effectful]
+// [Alien pure view (ts) | 115 fns, 17 structs | 70 effectful]
 // effects: spawn=4
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1607,16 +1607,49 @@ export namespace acr_http_pool {
     }
   }
 
-  /** Fold raw (name . value) response headers into a lowercase map, joining duplicates with ", ". */
+  /** Join reversed header values with ", " into a single !strbuf in O(D). */
   // local
-  function exHeadersToMap(hl: readonly [string, string][], acc: ReadonlyMap<string, string>): ReadonlyMap<string, string> {
+  /** @unique sb: !strbuf */
+  function exJoinRev(vs: readonly string[], sb: Strbuf, first: boolean): string {
+    if ((vs === null)) {
+      return strbufToStr(sb);
+    } else {
+      const sb1: Strbuf = (al_truthy(first) ? sb : strbufPushStrBang(sb, ", ")); // !unique
+      return exJoinRev(tail(vs), strbufPushStrBang(sb1, head(vs)), null);
+    }
+  }
+
+  /** Collect duplicate response header values per lowercase name in reverse order. */
+  // local
+  function exHeadersCollect(hl: readonly [string, string][], acc: ReadonlyMap<string, readonly string[]>): ReadonlyMap<string, readonly string[]> {
     if ((hl === null)) {
       return acc;
     } else {
       const k = hp.httpAsciiLower(head(hl)[0]);
       const v = head(hl)[1];
-      return exHeadersToMap(tail(hl), mapPut(acc, k, (acc.has(k) ? ((acc.get(k) ?? null) + ", " + v) : v)));
+      const prev = (acc.has(k) ? (acc.get(k) ?? null) : null);
+      return exHeadersCollect(tail(hl), mapPut(acc, k, cons(v, prev)));
     }
+  }
+
+  /** Finalize collected header lists into comma-joined values in wire order. */
+  // local
+  function exHeadersFinalize(ks: readonly string[], raw: ReadonlyMap<string, readonly string[]>, out: ReadonlyMap<string, string>): ReadonlyMap<string, string> {
+    if ((ks === null)) {
+      return out;
+    } else {
+      const k = head(ks);
+      const vs = (raw.get(k) ?? null);
+      const joined = ((tail(vs) === null) ? head(vs) : exJoinRev(reverse(vs), strbufNew(64n), true));
+      return exHeadersFinalize(tail(ks), raw, mapPut(out, k, joined));
+    }
+  }
+
+  /** Fold raw (name . value) response headers into a lowercase map in O(N), joining duplicates with ", ". */
+  // local
+  function exHeadersToMap(hl: readonly [string, string][], acc: ReadonlyMap<string, string>): ReadonlyMap<string, string> {
+    const raw = exHeadersCollect(hl, new Map());
+    return exHeadersFinalize(mapKeys(raw), raw, acc);
   }
 
   /** Extract strongly-typed HttpPoolResp fields from a deadline-bounded HttpRespEx record. */

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 129 fns, 23 structs | 79 effectful]
+// [Alien pure view (js) | 130 fns, 23 structs | 79 effectful]
 // effects: spawn=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -3146,17 +3146,27 @@ class AcrReload__FleetItem {
   }
 }
 
-/** True when some pid occurs twice in the worker list. */
+/** Scan workers against seen map in O(N) to detect duplicate pids. */
+// local
+/** @template S, Q, R, K, X @param {readonly AcrReload__ReloadSrvPid<S, Q, R, K, X>[]} workers @param {ReadonlyMap<AcrReload__ReloadSrvPid<S, Q, R, K, X>, boolean>} seen @returns {boolean} */
+function acr_reload__fleetDupGo(workers, seen) {
+  if ((workers === null)) {
+    return null;
+  } else {
+    const w = head(workers);
+    if (seen.has(w)) {
+      return true;
+    } else {
+      return acr_reload__fleetDupGo(tail(workers), mapPut(seen, w, true));
+    }
+  }
+}
+
+/** True when some pid occurs twice in the worker list in O(N). */
 // local
 /** @template S, Q, R, K, X @param {readonly AcrReload__ReloadSrvPid<S, Q, R, K, X>[]} workers @returns {boolean} */
 function acr_reload__fleetDupP(workers) {
-  if ((workers === null)) {
-    return null;
-  } else if (al_truthy(member(head(workers), tail(workers)))) {
-    return true;
-  } else {
-    return acr_reload__fleetDupP(tail(workers));
-  }
+  return acr_reload__fleetDupGo(workers, new Map());
 }
 
 /** Reserve and query every worker before starting migration; nil status is a failure, not a skip. */

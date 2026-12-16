@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 231 fns, 26 structs | 134 effectful]
+// [Alien pure view (go) | 236 fns, 26 structs | 137 effectful]
 // effects: spawn=9
 package acr_grpc
 
@@ -62,6 +62,7 @@ func alEqual(a, b any) bool { // structural equality
 }
 func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -962,10 +963,11 @@ type GsConn struct {
 	Watchers map[AlPid[GsWatchMsg]]int64
 	Idle []AlPid[GsWatchMsg]
 	Flood gc.Gsflood
+	Idx gc.Gsstreamidx
 }
 
-func makeGsconn(tr h2.H2transport, dec h2.Hpackctx, enc h2.Hpackctx, streams map[int64]GsStream, lastSid int64, contSid int64, contChunks []string, contEs bool, connRecvWin int64, connUnacked int64, connSendWin int64, peerInitWin int64, peerMaxFrame int64, gotSettings bool, goawayIn bool, wbuf []string, wbytes int64, routesDispatch GsDisp, routesPaths map[string]int64, opts GrpcServerOpts, peerCert string, prefaceUntil int64, contAt int64, progressAt int64, activity int64, rxProgress int64, bufBytes int64, watchers map[AlPid[GsWatchMsg]]int64, idle []AlPid[GsWatchMsg], flood gc.Gsflood) GsConn {
-	return GsConn{Tr: tr, Dec: dec, Enc: enc, Streams: streams, LastSid: lastSid, ContSid: contSid, ContChunks: contChunks, ContEs: contEs, ConnRecvWin: connRecvWin, ConnUnacked: connUnacked, ConnSendWin: connSendWin, PeerInitWin: peerInitWin, PeerMaxFrame: peerMaxFrame, GotSettings: gotSettings, GoawayIn: goawayIn, Wbuf: wbuf, Wbytes: wbytes, RoutesDispatch: routesDispatch, RoutesPaths: routesPaths, Opts: opts, PeerCert: peerCert, PrefaceUntil: prefaceUntil, ContAt: contAt, ProgressAt: progressAt, Activity: activity, RxProgress: rxProgress, BufBytes: bufBytes, Watchers: watchers, Idle: idle, Flood: flood}
+func makeGsconn(tr h2.H2transport, dec h2.Hpackctx, enc h2.Hpackctx, streams map[int64]GsStream, lastSid int64, contSid int64, contChunks []string, contEs bool, connRecvWin int64, connUnacked int64, connSendWin int64, peerInitWin int64, peerMaxFrame int64, gotSettings bool, goawayIn bool, wbuf []string, wbytes int64, routesDispatch GsDisp, routesPaths map[string]int64, opts GrpcServerOpts, peerCert string, prefaceUntil int64, contAt int64, progressAt int64, activity int64, rxProgress int64, bufBytes int64, watchers map[AlPid[GsWatchMsg]]int64, idle []AlPid[GsWatchMsg], flood gc.Gsflood, idx gc.Gsstreamidx) GsConn {
+	return GsConn{Tr: tr, Dec: dec, Enc: enc, Streams: streams, LastSid: lastSid, ContSid: contSid, ContChunks: contChunks, ContEs: contEs, ConnRecvWin: connRecvWin, ConnUnacked: connUnacked, ConnSendWin: connSendWin, PeerInitWin: peerInitWin, PeerMaxFrame: peerMaxFrame, GotSettings: gotSettings, GoawayIn: goawayIn, Wbuf: wbuf, Wbytes: wbytes, RoutesDispatch: routesDispatch, RoutesPaths: routesPaths, Opts: opts, PeerCert: peerCert, PrefaceUntil: prefaceUntil, ContAt: contAt, ProgressAt: progressAt, Activity: activity, RxProgress: rxProgress, BufBytes: bufBytes, Watchers: watchers, Idle: idle, Flood: flood, Idx: idx}
 }
 
 // Result of applying a SETTINGS payload: err is 0 or an HTTP/2 error code.
@@ -1397,7 +1399,41 @@ func gsAckPull(w *struct{ Head AlPid[GsAck]; Tail int64 }, item GrpcRecvItem) bo
 	return true
 }
 
-// Forget stream sid: cancel its handler watcher, release buffered request bytes, and wake waiters.
+// True when stream s has a live running handler (keeps the connection non-idle).
+// local
+func gsStreamBusyP(s GsStream) bool {
+	return ((!(gsstreamWatcher(s) == nil)) && (!alTruthy(gsstreamFinished(s))))
+}
+
+// True when stream s has pending response DATA, trailers, or an emit waiter.
+// local
+func gsStreamOutP(s GsStream) bool {
+	return ((!(gsstreamOut(s) == nil)) || (!(gsstreamTrailers(s) == nil)) || (!(gsstreamWaiter(s) == nil)))
+}
+
+// Rebuild the deadline heap from live streams when lazy tombstones exceed 4x live count.
+// local
+func gsDlRebuild(ss map[int64]GsStream, ks []int64, idleNs int64, h gc.Dlheap, n int64) struct{ Head gc.Dlheap; Tail int64 } {
+	if (ks == nil) {
+		return struct{ Head gc.Dlheap; Tail int64 }{Head: h, Tail: n}
+	} else {
+		sid := alHead(ks)
+		s := ss[sid]
+		d := gsstreamDeadline(s)
+		aw := gsAwaitingP(s)
+		h1 := func() any { if (d > 0) { return gc.dlPush(h, d, sid) }; return h }()
+		n1 := func() any { if (d > 0) { return alWrap((n + 1)) }; return n }()
+		return gsDlRebuild(
+			ss,
+			alTail(ks),
+			idleNs,
+			func() any { if alTruthy(aw) { return gc.dlPush(h1, alWrap((gsstreamRxAt(s) + idleNs)), sid) }; return h1 }(),
+			func() any { if alTruthy(aw) { return alWrap((n1 + 1)) }; return n1 }(),
+		)
+	}
+}
+
+// Forget stream sid: cancel its handler watcher, release buffered request bytes, update O(1) stream index, and wake waiters.
 // local
 // !caps: (!actors !e)
 func gsDrop(st GsConn, sid int64) GsConn {
@@ -1407,7 +1443,9 @@ func gsDrop(st GsConn, sid int64) GsConn {
 	} else {
 		s := alGet(ss, sid)
 		w := gsstreamWatcher(s)
+		ss1 := alDel(ss, sid)
 		nbuf := gs.grpcBufSub(gsconnBufBytes(st), gsstreamRecvBytes(s))
+		ix1 := gc.gsIdxDrop(gsconnIdx(st), sid, gsStreamBusyP(s), (alLen(ss1) == 0))
 		if (w == nil) {
 			_ = nil
 		} else {
@@ -1415,7 +1453,7 @@ func gsDrop(st GsConn, sid int64) GsConn {
 		}
 		gsAck(gsstreamWaiter(s), nil)
 		gsAckPull(gsinstateWaiter(gsstreamIn(s)), gs.grpcrecverr(1, "stream cancelled"))
-		return gsconnWithBufBytes(gsconnWithStreams(st, alDel(ss, sid)), nbuf)
+		return gsconnWithIdx(gsconnWithBufBytes(gsconnWithStreams(st, ss1), nbuf), ix1)
 	}
 }
 
@@ -1480,11 +1518,50 @@ func gsRejectHttp(st GsConn, sid int64, es bool, status int64) GsConn {
 	)
 }
 
-// Store an updated stream record.
+// Store an updated stream record and maintain O(1) busy count, pending-output set, and deadline min-heap.
 // local
 // !caps: !e
 func gsPut(st GsConn, sid int64, s GsStream) GsConn {
-	return gsconnWithStreams(st, alPut(gsconnStreams(st), sid, s))
+	ss := gsconnStreams(st)
+	old := alMapGetOr(ss, sid, nil)
+	ss1 := alPut(ss, sid, s)
+	idleNs := gsIdleNs(st)
+	d := gsstreamDeadline(s)
+	addD := ((d > 0) && ((old == nil) || (!(gsstreamDeadline(old) == d))))
+	addA := alAnd(
+		gsAwaitingP(s),
+		func() any {
+			return ((old == nil) || (!alTruthy(gsAwaitingP(old))) || (!(gsstreamRxAt(old) == gsstreamRxAt(s))))
+		},
+	)
+	ix1 := gc.gsIdxPut(
+		gsconnIdx(st),
+		sid,
+		alAnd((!(old == nil)), func() any { return gsStreamBusyP(old) }),
+		gsStreamBusyP(s),
+		gsStreamOutP(s),
+		addD,
+		d,
+		addA,
+		alWrap((gsstreamRxAt(s) + idleNs)),
+	)
+	cap_2 := func() any {
+		c := alWrap(alShl(alLen(ss1), 2))
+		if (c > 128) {
+			return c
+		} else {
+			return 128
+		}
+	}()
+	ix2 := func() any {
+		if (gc.gsstreamidxDlN(ix1) <= cap_2) {
+			return ix1
+		} else {
+			hn := gsDlRebuild(ss1, mapKeys(ss1), idleNs, gc.dltip(), 0)
+			return gc.gsIdxWithDl(ix1, alHead(hn), alTail(hn))
+		}
+	}()
+	return gsconnWithIdx(gsconnWithStreams(st, ss1), ix2)
 }
 
 // Largest DATA payload sent per frame, whatever SETTINGS_MAX_FRAME_SIZE the peer allows, so one frame
@@ -1593,12 +1670,17 @@ func gsDrainCap() int64 {
 // local
 // !caps: (!actors !e)
 func gsDrainFrom(st GsConn, win0 int64) GsConn {
-	r := gsDrainPass(st, mapKeys(gsconnStreams(st)), nil)
-	if (alTruthy(gspassProgressed(r)) &&
-		(alWrap((win0 - gsconnConnSendWin(gspassSt(r)))) < gsDrainCap())) {
-		return gsDrainFrom(gspassSt(r), win0)
+	os := gc.gsstreamidxOutSids(gsconnIdx(st))
+	if (alLen(os) == 0) {
+		return st
 	} else {
-		return gspassSt(r)
+		r := gsDrainPass(st, mapKeys(os), nil)
+		if (alTruthy(gspassProgressed(r)) &&
+			(alWrap((win0 - gsconnConnSendWin(gspassSt(r)))) < gsDrainCap())) {
+			return gsDrainFrom(gspassSt(r), win0)
+		} else {
+			return gspassSt(r)
+		}
 	}
 }
 
@@ -1609,19 +1691,31 @@ func gsDrain(st GsConn) GsConn {
 	return gsDrainFrom(st, gsconnConnSendWin(st))
 }
 
-// True when some stream still has queued DATA the current windows allow sending.
+// True when some stream in ks still has queued DATA with a positive stream send window.
 // local
 // !caps: !e
-func gsSendableP(st GsConn, ks []int64) bool {
-	if ((ks == nil) || (gsconnConnSendWin(st) <= 0)) {
+func gsSendableKeysP(ss map[int64]GsStream, ks []int64) bool {
+	if (ks == nil) {
 		return nil
 	} else if alTruthy(func() any {
-		s := alGet(gsconnStreams(st), alHead(ks))
-		return ((!(gsstreamOut(s) == nil)) && (gsstreamSendWin(s) > 0))
+		s := alMapGetOr(ss, alHead(ks), nil)
+		return ((!(s == nil)) && (!(gsstreamOut(s) == nil)) && (gsstreamSendWin(s) > 0))
 	}()) {
 		return true
 	} else {
-		return gsSendableP(st, alTail(ks))
+		return gsSendableKeysP(ss, alTail(ks))
+	}
+}
+
+// True when some stream still has queued DATA the current windows allow sending (O(1) when output queue is empty).
+// local
+// !caps: !e
+func gsSendableP(st GsConn) bool {
+	os := gc.gsstreamidxOutSids(gsconnIdx(st))
+	if ((gsconnConnSendWin(st) <= 0) || (alLen(os) == 0)) {
+		return nil
+	} else {
+		return gsSendableKeysP(gsconnStreams(st), mapKeys(os))
 	}
 }
 
@@ -3201,30 +3295,43 @@ func gsStalledP(s GsStream, now int64, idleNs int64) bool {
 	return (alTruthy(gsAwaitingP(s)) && (alWrap((gsstreamRxAt(s) + idleNs)) <= now))
 }
 
-// Expire all due RPCs and cancel stalled requests before processing another frame or handler output.
+// True when deadline heap entry (at, sid) still matches stream s's live deadline or stall cutoff.
+// local
+func gsDlLiveP(s GsStream, at int64, idleNs int64) bool {
+	return (((gsstreamDeadline(s) > 0) && (at == gsstreamDeadline(s))) ||
+		(alTruthy(gsAwaitingP(s)) && (at == alWrap((gsstreamRxAt(s) + idleNs)))))
+}
+
+// Expire all due RPCs and cancel stalled requests via the deadline min-heap (O(1) when none are due).
 // local
 // !caps: (!actors !e)
-func gsExpireDue(st GsConn, keys []int64, now int64) GsConn {
-	if (keys == nil) {
+func gsExpireDue(st GsConn, now int64) GsConn {
+	ix := gsconnIdx(st)
+	h := gc.gsstreamidxDl(ix)
+	if (alTruthy(gc.dlEmptyP(h)) || (gc.dlTopAt(h) > now)) {
 		return st
 	} else {
-		sid := alHead(keys)
-		s := alGet(gsconnStreams(st), sid)
+		at := gc.dlTopAt(h)
+		sid := gc.dlTopSid(h)
+		st1 := gsconnWithIdx(st, gc.gsIdxPop(ix))
+		s := alMapGetOr(gsconnStreams(st1), sid, nil)
+		idleNs := gsIdleNs(st1)
 		return gsExpireDue(
 			func() any {
-				if alTruthy(gsExpiredP(s, now)) {
-					return gsExpire(st, sid, s)
-				} else if alTruthy(gsStalledP(s, now, gsIdleNs(st))) {
+				if ((s == nil) || (!(alTruthy(gsDlLiveP(s, at, idleNs))))) {
+					return st1
+				} else if alTruthy(gsExpiredP(s, now)) {
+					return gsExpire(st1, sid, s)
+				} else if alTruthy(gsStalledP(s, now, idleNs)) {
 					if alTruthy(gsstreamRespStarted(s)) {
-						return gsReset(st, sid, 8)
+						return gsReset(st1, sid, 8)
 					} else {
-						return gsReject(st, sid, nil, 1, "request idle timeout")
+						return gsReject(st1, sid, nil, 1, "request idle timeout")
 					}
 				} else {
-					return st
+					return st1
 				}
 			}(),
-			alTail(keys),
 			now,
 		)
 	}
@@ -3234,36 +3341,34 @@ func gsExpireDue(st GsConn, keys []int64, now int64) GsConn {
 // local
 // !caps: (!io !actors !e)
 func gsCheckDeadlines(st GsConn) GsConn {
-	return gsExpireDue(st, mapKeys(gsconnStreams(st)), net.acrMonotonicNs())
+	return gsExpireDue(st, net.acrMonotonicNs())
 }
 
-// Bound the next blocking operation by the earliest RPC deadline or stalled-request cutoff.
+// Bound the next blocking operation by the earliest live deadline or stall cutoff in O(1) peek (pruning stale tops).
 // local
-func gsNextDeadline(streams map[int64]GsStream, keys []int64, until int64, idleNs int64) int64 {
-	if (keys == nil) {
-		return until
+// !caps: !e
+func gsNextDeadline(st GsConn, until int64, idleNs int64) struct{ Head int64; Tail GsConn } {
+	ix := gsconnIdx(st)
+	h := gc.gsstreamidxDl(ix)
+	if (alTruthy(gc.dlEmptyP(h)) || (gc.dlTopAt(h) >= until)) {
+		return struct{ Head int64; Tail GsConn }{Head: until, Tail: st}
 	} else {
-		s := streams[alHead(keys)]
-		d := gsstreamDeadline(s)
-		u1 := func() any { if (d > 0) { return gc.imin(until, d) }; return until }()
-		u2 := func() any { if alTruthy(gsAwaitingP(s)) { return gc.imin(u1, alWrap((gsstreamRxAt(s) + idleNs))) }; return u1 }()
-		return gsNextDeadline(streams, alTail(keys), u2, idleNs)
+		at := gc.dlTopAt(h)
+		sid := gc.dlTopSid(h)
+		s := alMapGetOr(gsconnStreams(st), sid, nil)
+		if ((!(s == nil)) && alTruthy(gsDlLiveP(s, at, idleNs))) {
+			return struct{ Head int64; Tail GsConn }{Head: at, Tail: st}
+		} else {
+			return gsNextDeadline(gsconnWithIdx(st, gc.gsIdxPop(ix)), until, idleNs)
+		}
 	}
 }
 
-// True when some stream's handler is still running: the connection then never counts as idle.
+// True when some stream's handler is still running (O(1) cached counter).
 // local
-func gsBusyP(streams map[int64]GsStream, keys []int64) bool {
-	if (keys == nil) {
-		return nil
-	} else if alTruthy(func() any {
-		s := streams[alHead(keys)]
-		return ((!(gsstreamWatcher(s) == nil)) && (!alTruthy(gsstreamFinished(s))))
-	}()) {
-		return true
-	} else {
-		return gsBusyP(streams, alTail(keys))
-	}
+// !caps: !e
+func gsBusyP(st GsConn) bool {
+	return (gc.gsstreamidxBusy(gsconnIdx(st)) > 0)
 }
 
 // Retract a timed-out emit, leaving a later emit's waiter untouched.
@@ -3326,29 +3431,28 @@ func gsLoop(st GsConn, reader AlPid[GsReadAck], seen int64, turn int64) AlSym {
 	init := (!alTruthy(gsconnGotSettings(st)))
 	inCont := (!(gsconnContSid(st) == 0))
 	contUntil := func() any { if alTruthy(inCont) { return alWrap((gsconnContAt(st) + 2000000000)) }; return 0 }()
-	s0 := gsExpireDue(st, mapKeys(gsconnStreams(st)), now)
-	sendable := gsSendableP(s0, mapKeys(gsconnStreams(s0)))
+	s0 := gsExpireDue(st, now)
+	sendable := gsSendableP(s0)
 	s1 := func() any { if alTruthy(sendable) { return gsDrain(s0) }; return s0 }()
-	ss := gsconnStreams(s1)
-	keys := mapKeys(ss)
-	busy := gsBusyP(ss, keys)
-	s := func() any { if (alTruthy(busy) || (!(gsconnActivity(s1) == seen))) { return gsconnWithProgressAt(s1, now) }; return s1 }()
-	idleNs := gsIdleNs(s)
-	idleAt := alWrap((gsconnProgressAt(s) + idleNs))
-	baseUntil := func() any { if alTruthy(init) { return gsconnPrefaceUntil(s) }; return idleAt }()
-	batch := ((turn > 0) && (gsconnWbytes(s) > 0) && (gsconnWbytes(s) < 16384))
-	until := func() any {
-		if (alTruthy(batch) || (alTruthy(sendable) && alTruthy(gsSendableP(s, keys)))) {
-			return now
+	busy := gsBusyP(s1)
+	s1a := func() any { if (alTruthy(busy) || (!(gsconnActivity(s1) == seen))) { return gsconnWithProgressAt(s1, now) }; return s1 }()
+	idleNs := gsIdleNs(s1a)
+	idleAt := alWrap((gsconnProgressAt(s1a) + idleNs))
+	baseUntil := func() any { if alTruthy(init) { return gsconnPrefaceUntil(s1a) }; return idleAt }()
+	batch := ((turn > 0) && (gsconnWbytes(s1a) > 0) && (gsconnWbytes(s1a) < 16384))
+	dlRes := func() any {
+		if (alTruthy(batch) || (alTruthy(sendable) && alTruthy(gsSendableP(s1a)))) {
+			return alCons(now, s1a)
 		} else {
 			return gsNextDeadline(
-				ss,
-				keys,
+				s1a,
 				func() any { if alTruthy(inCont) { return gc.imin(baseUntil, contUntil) }; return baseUntil }(),
 				idleNs,
 			)
 		}
 	}()
+	until := alHead(dlRes)
+	s := alTail(dlRes)
 	if (alTruthy(init) && (now >= gsconnPrefaceUntil(s))) {
 		gsShutdown(s)
 		return alSym("preface-timeout")
@@ -3541,6 +3645,7 @@ func gsConnRun(tr h2.H2transport, dispatch GsDisp, paths map[string]int64, opts 
 		map[any]any{},
 		nil,
 		gc.gsFloodNew(),
+		gc.gsIdxEmpty(),
 	)
 	monitor(reader)
 	return gsLoop(st, reader, 0, 0)

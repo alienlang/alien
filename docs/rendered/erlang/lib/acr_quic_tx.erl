@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 80 fns, 10 structs | 11 effectful]
+% [Alien pure view (erlang) | 82 fns, 10 structs | 12 effectful]
 -module(acr_quic_tx).
 -export([tx_gso_send/5, gro_drain/3, ku_empty/0, ku_init/3, ku_can_initiate/2, ku_clear_prev/1, ku_derive_key_iv/2, ku_rotate_tx/3, ku_inc_tx_pkts/1, ku_precompute_next_rx/2, ku_unprotect_1rtt_cached/12, ku_unprotect_1rtt/9, sku_empty/0, sku_live_p/1, sku_init/3, sku_can_initiate/2, sku_clear_prev_bang/1, sku_rotate_tx_bang/2, sku_inc_tx_pkts/1, sku_unprotect_1rtt/5, sku_commit_rx_bang/4, sku_protect_1rtt/6, sku_mig_finish_probe/6, sku_wipe_bang/1, hs_step_msg/13, stream_part_check/8, mig_build_probe/10, ack_fold/5, stream_gc_ready/3, pull_rx_chunks/4, stream_append_tx/3, stream_reset_tx/1, fill_one_stream/4, split_send_chunks/2, pto_deadline_val/4, chunk_dgrams/1, recv_dgram_batch/2, stop_reader_generic/2, close_after_reader_generic/2, kill_all_generic/1, close_all_generic/3, app_frame_room/2, ku_next_deadline/13, close_space_idx/4, mig_finish_probe/10, protect_space_pkt/12, bind_any_udp/1, initial_secrets_raw/1, conn_idle_expired/7, pid_alive_p/1]).
 
@@ -134,18 +134,37 @@ tx_gso_send(Fd, Ip, Port, Acc, G) ->
         end
     end.
 
-%% Non-blocking drain of up to n additional ready UDP datagrams on a GRO socket.
+%% Prepend elements of xs onto rev in reverse order in O(|xs|).
+% local
+% -spec gro_rev_onto(list({string(), {string(), list(integer())}}), list({string(), {string(), list(integer())}})) -> list({string(), {string(), list(integer())}}).
+gro_rev_onto(Xs, Rev) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Rev;
+        false -> gro_rev_onto(al_cdr(Xs), al_cons(al_car(Xs), Rev))
+    end.
+
+%% Tail-recursive O(N) GRO drain loop accumulating batches in reverse order.
+% local
+% !caps: !io
+% -spec gro_drain_rev(integer(), integer(), list({string(), {string(), list(integer())}})) -> list({string(), {string(), list(integer())}}).
+gro_drain_rev(Fd, N, Rev) ->
+    case (N =< 0) of
+        true -> lists:reverse(Rev);
+        false ->
+            More = acr_net:acr_udp_recv_gro(Fd, 65535, 0),
+            case (More =:= nil orelse More =:= []) of
+                true -> lists:reverse(Rev);
+                false -> gro_drain_rev(Fd, al_wrap((N - 1)), gro_rev_onto(More, Rev))
+            end
+    end.
+
+%% Non-blocking drain of up to n additional ready UDP datagrams on a GRO socket in O(N).
 % !caps: !io
 % -spec gro_drain(integer(), integer(), list({string(), {string(), list(integer())}})) -> list({string(), {string(), list(integer())}}).
 gro_drain(Fd, N, Acc) ->
     case (N =< 0) of
         true -> Acc;
-        false ->
-            More = acr_net:acr_udp_recv_gro(Fd, 65535, 0),
-            case (More =:= nil orelse More =:= []) of
-                true -> Acc;
-                false -> gro_drain(Fd, al_wrap((N - 1)), (Acc ++ More))
-            end
+        false -> gro_drain_rev(Fd, N, lists:reverse(Acc))
     end.
 
 make_qkeyup(TxSec, RxSec, TxPhase, RxPhase, Updates, FirstTxPn, FirstRxPn, PrevRxKey, PrevRxIv, TxPkts, RxFails, IntegLimit, ConfLimit) -> #qkeyup{tx_sec = TxSec, rx_sec = RxSec, tx_phase = TxPhase, rx_phase = RxPhase, updates = Updates, first_tx_pn = FirstTxPn, first_rx_pn = FirstRxPn, prev_rx_key = PrevRxKey, prev_rx_iv = PrevRxIv, tx_pkts = TxPkts, rx_fails = RxFails, integ_limit = IntegLimit, conf_limit = ConfLimit}.

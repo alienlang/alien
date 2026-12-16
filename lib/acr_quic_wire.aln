@@ -52,7 +52,10 @@
     StreamRxRes streamrxres-err streamrxres-msg streamrxres-st streamrxres-fl stream-rx-step
     StreamResetRes streamresetres-err streamresetres-msg streamresetres-st streamresetres-fl streamresetres-credit
     stream-reset-step flow-credit-streams flow-open-stream
-    CreditRes creditres-st creditres-fl creditres-smax creditres-cmax flow-consume-credit)
+    CreditRes creditres-st creditres-fl creditres-smax creditres-cmax flow-consume-credit
+    ranges-to-vec range-vec-has
+    SidQ sidq-empty sidq-single sidq-empty-p sidq-push sidq-pop
+    FifoQ fifoq-empty fifoq-empty-p fifoq-push fifoq-pop fifoq-drop-eq)
   (import acr_tls_crypto :as tc)
 
   ;; ==========================================================================
@@ -459,21 +462,25 @@
   (def take-ranges ((rs (list (pair i64 i64))) (n i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
     (if (or (null rs) (fx<= n 0)) (reverse acc) (take-ranges (cdr rs) (fx- n 1) (cons (car rs) acc))))
 
+  ;; Prepend reversed prefix ranges onto tail in one pass without append.
+  (def- rev-ranges ((pre (list (pair i64 i64))) (tail (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null pre) tail (rev-ranges (cdr pre) (cons (car pre) tail))))
+
   ;; Insert pn into descending disjoint ranges, merging neighbours (overflow-safe at hi = 2^60 - 1).
   (def ranges-add-loop ((rs (list (pair i64 i64))) (pn i64) (prefix (list (pair i64 i64))))
     -> (list (pair i64 i64))
-    (if (null rs) (append (reverse prefix) (list (cons pn pn)))
+    (if (null rs) (rev-ranges prefix (list (cons pn pn)))
       (let ((hi (car (car rs)))
             (lo (cdr (car rs))))
         (cond
-          ((and (fx> pn hi) (fx> (fx- pn hi) 1)) (append (reverse prefix) (cons (cons pn pn) rs)))
-          ((and (fx> pn hi) (fx= (fx- pn hi) 1)) (append (reverse prefix) (cons (cons pn lo) (cdr rs))))
-          ((fx>= pn lo) (append (reverse prefix) rs))
+          ((and (fx> pn hi) (fx> (fx- pn hi) 1)) (rev-ranges prefix (cons (cons pn pn) rs)))
+          ((and (fx> pn hi) (fx= (fx- pn hi) 1)) (rev-ranges prefix (cons (cons pn lo) (cdr rs))))
+          ((fx>= pn lo) (rev-ranges prefix rs))
           ((fx= (fx- lo pn) 1)
            (let ((rest (cdr rs)))
              (if (and (not (null rest)) (fx> pn (car (car rest))) (fx= (fx- pn (car (car rest))) 1))
-               (append (reverse prefix) (cons (cons hi (cdr (car rest))) (cdr rest)))
-               (append (reverse prefix) (cons (cons hi pn) rest)))))
+               (rev-ranges prefix (cons (cons hi (cdr (car rest))) (cdr rest)))
+               (rev-ranges prefix (cons (cons hi pn) rest)))))
           (t (ranges-add-loop (cdr rs) pn (cons (car rs) prefix)))))))
 
   ;; Ranges after the first n (the ones take-ranges drops).
@@ -487,8 +494,118 @@
       ((and (fx<= pn (car (car rs))) (fx>= pn (cdr (car rs)))) t)
       (t (ranges-has (cdr rs) pn))))
 
-  ;; True when pn lies in one of the acknowledged ranges.
-  (def- in-ranges ((rs (list (pair i64 i64))) (pn i64)) -> bool (ranges-has rs pn))
+  ;; Merge two descending range lists ordered by high bound (car) into reversed accumulator.
+  (def- merge-ranges-desc ((a (list (pair i64 i64))) (b (list (pair i64 i64)))
+                           (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (cond
+      ((null a) (rev-ranges acc b))
+      ((null b) (rev-ranges acc a))
+      ((fx>= (car (car a)) (car (car b))) (merge-ranges-desc (cdr a) b (cons (car a) acc)))
+      (t (merge-ranges-desc a (cdr b) (cons (car b) acc)))))
+
+  ;; Pairwise merge pass for bottom-up tail-recursive range merge sort.
+  (def- merge-range-runs ((runs (list (list (pair i64 i64)))) (acc (list (list (pair i64 i64)))))
+    -> (list (list (pair i64 i64)))
+    (cond
+      ((null runs) acc)
+      ((null (cdr runs)) (cons (car runs) acc))
+      (t (merge-range-runs (cdr (cdr runs)) (cons (merge-ranges-desc (car runs) (car (cdr runs)) nil) acc)))))
+
+  ;; Reduce run list until one sorted descending range list remains.
+  (def- merge-runs-all ((runs (list (list (pair i64 i64))))) -> (list (pair i64 i64))
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (merge-runs-all (merge-range-runs runs nil)))))
+
+  ;; Keep only non-empty ranges (lo <= hi) as singleton runs for bottom-up sort.
+  (def- valid-range-runs ((rs (list (pair i64 i64))) (acc (list (list (pair i64 i64)))))
+    -> (list (list (pair i64 i64)))
+    (if (null rs) acc
+      (let ((r (car rs)))
+        (valid-range-runs (cdr rs) (if (fx<= (cdr r) (car r)) (cons (list r) acc) acc)))))
+
+  ;; Coalesce descending ranges sorted by hi into disjoint descending ranges.
+  (def- coalesce-ranges-desc ((rs (list (pair i64 i64))) (cur (pair i64 i64))
+                              (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null rs) (reverse (cons cur acc))
+      (let ((r (car rs)))
+        (if (fx>= (car r) (cdr cur))
+          (coalesce-ranges-desc (cdr rs) (cons (car cur) (imin (cdr cur) (cdr r))) acc)
+          (coalesce-ranges-desc (cdr rs) r (cons cur acc))))))
+
+  ;; Materialize a descending disjoint range vector for O(log R) range membership queries.
+  (def ranges-to-vec ((rs (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (cond
+      ((null rs) (vec))
+      ((ranges-descending rs) (apply vec rs))
+      (t
+       (let ((sorted (merge-runs-all (valid-range-runs rs nil))))
+         (if (null sorted) (vec) (apply vec (coalesce-ranges-desc (cdr sorted) (car sorted) nil)))))))
+
+  ;; Binary search descending disjoint range vector rv[lo..hi) for pn in O(log R).
+  (def- range-vec-bs ((rv (vec (pair i64 i64))) (pn i64) (lo i64) (hi i64)) -> bool
+    (if (fx>= lo hi) nil
+      (let* ((mid (fxshr (fx+ lo hi) 1))
+             (r (at rv mid)))
+        (cond
+          ((fx> pn (car r)) (range-vec-bs rv pn lo mid))
+          ((fx< pn (cdr r)) (range-vec-bs rv pn (fx+ mid 1) hi))
+          (t t)))))
+
+  ;; True when pn lies in any range of descending disjoint range vector rv in O(log R).
+  (def range-vec-has ((rv (vec (pair i64 i64))) (pn i64)) -> bool
+    (range-vec-bs rv pn 0 (len rv)))
+
+  ;; Deduplicated O(1)-amortized FIFO stream-id send queue.
+  (struct SidQ (front (list i64)) (back (list i64)) (seen (map i64 bool)))
+
+  ;; Empty SidQ.
+  (def sidq-empty () -> SidQ (make-sidq nil nil (map)))
+
+  ;; Singleton SidQ containing sid.
+  (def sidq-single ((sid i64)) -> SidQ (make-sidq (list sid) nil (put (map) sid t)))
+
+  ;; True when SidQ has no queued stream IDs.
+  (def sidq-empty-p ((q SidQ)) -> bool (and (null (sidq-front q)) (null (sidq-back q))))
+
+  ;; Enqueue sid in O(1) unless already present.
+  (def sidq-push ((q SidQ) (sid i64)) -> SidQ
+    (if (has (sidq-seen q) sid) q
+      (make-sidq (sidq-front q) (cons sid (sidq-back q)) (put (sidq-seen q) sid t))))
+
+  ;; Pop front stream ID from a non-empty SidQ in O(1) amortized.
+  (def sidq-pop ((q SidQ)) -> (pair i64 SidQ)
+    (let ((f (sidq-front q)))
+      (if (null f)
+        (let* ((f1 (reverse (sidq-back q))) (h (car f1)))
+          (cons h (make-sidq (cdr f1) nil (del (sidq-seen q) h))))
+        (let ((h (car f)))
+          (cons h (make-sidq (cdr f) (sidq-back q) (del (sidq-seen q) h)))))))
+
+  ;; Generic O(1)-amortized Okasaki FIFO queue.
+  (struct (FifoQ a) (front (list a)) (back (list a)))
+
+  ;; Empty generic FIFO queue.
+  (def (fifoq-empty a) () -> (FifoQ a) (make-fifoq nil nil))
+
+  ;; True when generic FIFO queue q is empty.
+  (def (fifoq-empty-p a) ((q (FifoQ a))) -> bool (and (null (fifoq-front q)) (null (fifoq-back q))))
+
+  ;; Enqueue x at the back of q in O(1).
+  (def (fifoq-push a) ((q (FifoQ a)) (x a)) -> (FifoQ a)
+    (make-fifoq (fifoq-front q) (cons x (fifoq-back q))))
+
+  ;; Pop the front item of non-empty queue q in O(1) amortized.
+  (def (fifoq-pop a) ((q (FifoQ a))) -> (pair a (FifoQ a))
+    (let ((f (fifoq-front q)))
+      (if (null f)
+        (let ((f1 (reverse (fifoq-back q)))) (cons (car f1) (make-fifoq (cdr f1) nil)))
+        (cons (car f) (make-fifoq (cdr f) (fifoq-back q))))))
+
+  ;; Remove all occurrences equal to target from q while preserving FIFO order.
+  (def (fifoq-drop-eq a) ((q (FifoQ a)) (target a)) -> (FifoQ a)
+    (make-fifoq (list-drop-eq (fifoq-front q) target nil) (list-drop-eq (fifoq-back q) target nil)))
 
   ;; Reassembly outcome: remaining out-of-order chunks (disjoint, all above off), new contiguous offset,
   ;; newly contiguous data, and ok nil when the insert would exceed the chunk-count cap.
@@ -978,10 +1095,10 @@
       ((fx>= (car (car rs)) (cdr prev)) nil)
       (t (ranges-desc-loop (cdr rs) (car rs)))))
 
-  ;; In-flight packets of ps (ascending) inside any range of rs, prepended to acc (so in descending order).
-  (def- (acked-scan f) ((ps (list (QSent f))) (rs (list (pair i64 i64))) (acc (list (QSent f)))) -> (list (QSent f))
+  ;; In-flight packets of ps (ascending) inside any range of rv, prepended to acc (so in descending order).
+  (def- (acked-scan f) ((ps (list (QSent f))) (rv (vec (pair i64 i64))) (acc (list (QSent f)))) -> (list (QSent f))
     (if (null ps) acc
-      (acked-scan (cdr ps) rs (if (in-ranges rs (qsent-pn (car ps))) (cons (car ps) acc) acc))))
+      (acked-scan (cdr ps) rv (if (range-vec-has rv (qsent-pn (car ps))) (cons (car ps) acc) acc))))
 
   ;; In-flight packets of the ascending disjoint ranges rs, each range prepended to acc in descending order.
   (def- (acked-ranges-loop f) ((sent (SentTree f)) (rs (list (pair i64 i64))) (acc (list (QSent f)))) -> (list (QSent f))
@@ -990,11 +1107,11 @@
 
   ;; In-flight packets the ACK ranges cover, in descending packet number order. Decoded ranges are disjoint
   ;; and descending, so each costs one O(log n) range query plus the packets it acknowledges, never a pass
-  ;; over every packet in flight; any other range list (built only by local callers) is scanned in full.
+  ;; over every packet in flight; any other range list is sorted and queried in O((R + P) log R).
   (def (acked-packets f) ((sent (SentTree f)) (rs (list (pair i64 i64)))) -> (list (QSent f))
     (if (ranges-descending rs)
       (acked-ranges-loop sent (reverse rs) nil)
-      (acked-scan (reverse (sn-all sent nil)) rs nil)))
+      (acked-scan (reverse (sn-all sent nil)) (ranges-to-vec rs) nil)))
 
   ;; Packets of ps (in flight, numbered below la, descending) that cross the packet or time threshold, in
   ;; the same order.

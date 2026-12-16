@@ -24,7 +24,8 @@ enum AcrH2Hpack {
         case hpackstrerr(String)
     }
 
-    /// RFC 7541 HPACK dynamic table state stored as an O(1)-indexed sequence map [tail..head) (head - 1 is newest).
+    /// RFC 7541 HPACK dynamic table state stored as an O(1)-indexed sequence map [tail..head) (head - 1 is newest)
+    /// with reverse name and (name, value) newest-seq maps for O(1) encoder lookups.
     struct HpackCtx {
         let table: [Int64: (String, String)]
         let tail: Int64
@@ -35,6 +36,8 @@ enum AcrH2Hpack {
         let huff: H2HuffTable
         let pendingUpd: Int64
         let staticNames: [String: Int64]
+        let byName: [String: Int64]
+        let byPair: [String: [String: Int64]]
     }
 
     /// Internal result of decoding an HPACK header block (mirrors HpackDecodeRes).
@@ -765,87 +768,113 @@ enum AcrH2Hpack {
         ]
     }
 
-    /// Count how many Huffman symbols have each bit length 1..30.
+    /// Count how many Huffman symbols have each bit length 1..30 in place.
+    // !unique: counts: !i64-vec
     private static func huffCountLens(_ lens: [Int64], _ i: Int64, _ counts: [Int64]) -> [Int64] {
         if i >= 257 {
             return counts
         } else {
             let bl = lens[Int(i)]
-            let c1 = i64VecSet(counts, bl, counts[Int(bl)] + 1)
+            let c1: [Int64] = i64VecSet(counts, bl, counts[Int(bl)] + 1) // !unique
             return huffCountLens(lens, i + 1, c1)
         }
     }
 
-    /// Compute the starting canonical Huffman code for each bit length 1..30.
+    /// Compute the starting canonical Huffman code for each bit length 1..30 in place.
+    // !unique: nextC: !i64-vec, -> !i64-vec
     private static func huffNextCodes(_ counts: [Int64], _ bl: Int64, _ code: Int64, _ nextC: [Int64]) -> [Int64] {
         if bl > 30 {
             return nextC
         } else {
             let nc = (code + counts[Int(bl - 1)]) << 1
-            let nextC1 = i64VecSet(nextC, bl, nc)
+            let nextC1: [Int64] = i64VecSet(nextC, bl, nc) // !unique
             return huffNextCodes(counts, bl + 1, nc, nextC1)
         }
     }
 
-    /// Assign canonical Huffman codewords for symbols 0..256 in ascending symbol order.
+    /// Assign canonical Huffman codewords for symbols 0..256 in ascending symbol order in place.
+    // !unique: nextC: !i64-vec, codes: !i64-vec
     private static func huffAssignCodes(_ lens: [Int64], _ nextC: [Int64], _ i: Int64, _ codes: [Int64]) -> [Int64] {
         if i >= 257 {
             return codes
         } else {
             let bl = lens[Int(i)]
             let c = nextC[Int(bl)]
-            let codes1 = i64VecSet(codes, i, c)
-            let nextC1 = i64VecSet(nextC, bl, c + 1)
+            let codes1: [Int64] = i64VecSet(codes, i, c) // !unique
+            let nextC1: [Int64] = i64VecSet(nextC, bl, c + 1) // !unique
             return huffAssignCodes(lens, nextC1, i + 1, codes1)
         }
     }
 
-    /// Insert one Huffman symbol codeword into the binary decode trie, returning updated HuffTrieAcc.
-    private static func huffTrieInsertBits(_ left: [Int64], _ right: [Int64], _ syms: [Int64], _ node: Int64, _ code: Int64, _ bitIdx: Int64, _ sym: Int64, _ alloc: Int64) -> HuffTrieAcc {
-        if bitIdx < 0 {
-            return HuffTrieAcc(left: left, right: right, syms: i64VecSet(syms, node, sym), alloc: alloc)
+    /// Populate the 520-node Huffman decode trie in place across all 257 symbols (self-tail, zero COW).
+    // !unique: left: !i64-vec, right: !i64-vec, syms: !i64-vec
+    private static func huffTrieBuild(_ codes: [Int64], _ lens: [Int64], _ left: [Int64], _ right: [Int64], _ syms: [Int64], _ i: Int64, _ node: Int64, _ code: Int64, _ bitIdx: Int64, _ alloc: Int64) -> H2HuffTable {
+        if i >= 257 {
+            return H2HuffTable(codes: codes, lens: lens, trieLeft: left, trieRight: right, trieSym: syms)
+        } else if bitIdx < 0 {
+            let syms1: [Int64] = i64VecSet(syms, node, i) // !unique
+            let ni = i + 1
+            if ni >= 257 {
+                return H2HuffTable(codes: codes, lens: lens, trieLeft: left, trieRight: right, trieSym: syms1)
+            } else {
+                return huffTrieBuild(codes, lens, left, right, syms1, ni, 0, codes[Int(ni)], lens[Int(ni)] - 1, alloc)
+            }
         } else {
             let b = (code >> bitIdx) & 1
             let child = (b == 0 ? left[Int(node)] : right[Int(node)])
             if child >= 0 {
-                return huffTrieInsertBits(left, right, syms, child, code, bitIdx - 1, sym, alloc)
+                return huffTrieBuild(codes, lens, left, right, syms, i, child, code, bitIdx - 1, alloc)
             } else {
                 let nn = alloc
                 if b == 0 {
-                    return huffTrieInsertBits(i64VecSet(left, node, nn), right, syms, nn, code, bitIdx - 1, sym, alloc + 1)
+                    return huffTrieBuild(
+                        codes,
+                        lens,
+                        i64VecSet(left, node, nn),
+                        right,
+                        syms,
+                        i,
+                        nn,
+                        code,
+                        bitIdx - 1,
+                        alloc + 1
+                    )
                 } else {
-                    return huffTrieInsertBits(left, i64VecSet(right, node, nn), syms, nn, code, bitIdx - 1, sym, alloc + 1)
+                    return huffTrieBuild(
+                        codes,
+                        lens,
+                        left,
+                        i64VecSet(right, node, nn),
+                        syms,
+                        i,
+                        nn,
+                        code,
+                        bitIdx - 1,
+                        alloc + 1
+                    )
                 }
             }
         }
     }
 
-    /// Populate the Huffman decode trie for all 257 symbols (0..255 + EOS=256).
-    private static func huffTrieBuild(_ codes: [Int64], _ lens: [Int64], _ left: [Int64], _ right: [Int64], _ syms: [Int64], _ i: Int64, _ alloc: Int64) -> HuffTrieAcc {
-        if i >= 257 {
-            return HuffTrieAcc(left: left, right: right, syms: syms, alloc: alloc)
-        } else {
-            let acc1 = huffTrieInsertBits(left, right, syms, 0, codes[Int(i)], lens[Int(i)] - 1, i, alloc)
-            return huffTrieBuild(codes, lens, acc1.left, acc1.right, acc1.syms, i + 1, acc1.alloc)
-        }
-    }
-
-    /// Construct the complete RFC 7541 Appendix B Huffman encode and decode tables.
+    /// Construct the complete RFC 7541 Appendix B Huffman encode and decode tables with zero COW copies.
     private static func buildHuffTable() -> H2HuffTable {
         let lens = huffBitlensVec()
         let counts = huffCountLens(lens, 0, [Int64](repeating: 0, count: 32))
-        let nextC = huffNextCodes(counts, 1, 0, [Int64](repeating: 0, count: 32))
+        let nextC: [Int64] = huffNextCodes(counts, 1, 0, [Int64](repeating: 0, count: 32)) // !unique
         let codes = huffAssignCodes(lens, nextC, 0, [Int64](repeating: 0, count: 257))
-        let tacc = huffTrieBuild(
+        return huffTrieBuild(
             codes,
             lens,
             [Int64](repeating: -1, count: 520),
             [Int64](repeating: -1, count: 520),
             [Int64](repeating: -1, count: 520),
             0,
+            0,
+            codes[0],
+            lens[0] - 1,
             1
         )
-        return H2HuffTable(codes: codes, lens: lens, trieLeft: tacc.left, trieRight: tacc.right, trieSym: tacc.syms)
     }
 
     /// Drain the up-to-four trailing bytes (lowest byte first) and join output once.
@@ -1141,24 +1170,47 @@ enum AcrH2Hpack {
     /// Construct a fresh HPACK context with the given initial and protocol max dynamic table size (clamped >= 0).
     static func acrH2HpackNew(_ maxTableSize: Int64) -> HpackCtx {
         let msz = (maxTableSize < 0 ? 0 : maxTableSize)
-        return HpackCtx(table: [:], tail: 0, head: 0, size: 0, maxSize: msz, protoMaxSize: msz, huff: buildHuffTable(), pendingUpd: -1, staticNames: hpackIndexNames(61, [:]))
+        return HpackCtx(table: [:], tail: 0, head: 0, size: 0, maxSize: msz, protoMaxSize: msz, huff: buildHuffTable(), pendingUpd: -1, staticNames: hpackIndexNames(61, [:]), byName: [:], byPair: [:])
+    }
+
+    /// Drop an evicted entry's reverse-index binding from by-pair when seq is still the newest binding.
+    private static func hpackUnindexPair(_ bp: [String: [String: Int64]], _ name: String, _ val: String, _ seq: Int64) -> [String: [String: Int64]] {
+        if !(bp.index(forKey: name) != nil) {
+            return bp
+        } else {
+            let vm = bp[name]
+            if !(vm[val, default: -1] == seq) {
+                return bp
+            } else {
+                let vm1 = vm.filter { $0.key != val }
+                if Int64(vm1.count) == 0 {
+                    return bp.filter { $0.key != name }
+                } else {
+                    return bp.merging([name: vm1]) { _, new in new }
+                }
+            }
+        }
     }
 
     /// Evict oldest entries in O(1) per evicted entry until dynamic table size fits within target-max;
-    /// emptying the table resets sequence indices to 0 in O(1) to prevent O(N^2) churn and 61-bit growth.
-    private static func hpackEvict(_ tbl: [Int64: (String, String)], _ tail: Int64, _ head: Int64, _ sz: Int64, _ targetMax: Int64) -> ([Int64: (String, String)], Int64, Int64, Int64) {
+    /// emptying the table resets sequence indices and reverse maps to empty in O(1).
+    private static func hpackEvict(_ tbl: [Int64: (String, String)], _ bn: [String: Int64], _ bp: [String: [String: Int64]], _ tail: Int64, _ head: Int64, _ sz: Int64, _ targetMax: Int64) -> ([Int64: (String, String)], [String: Int64], [String: [String: Int64]], Int64, Int64, Int64) {
         if (targetMax <= 0 || tail >= head) {
-            return ([:], 0, 0, 0)
+            return ([:], [:], [:], 0, 0, 0)
         } else if sz <= targetMax {
-            return (tbl, tail, head, sz)
+            return (tbl, bn, bp, tail, head, sz)
         } else {
             let old = tbl[tail]
-            let esz = hpackEntrySize(old.0, old.1)
+            let on = old.0
+            let ov = old.1
+            let esz = hpackEntrySize(on, ov)
             let ntail = tail + 1
             if ntail >= head {
-                return ([:], 0, 0, 0)
+                return ([:], [:], [:], 0, 0, 0)
             } else {
-                return hpackEvict(tbl.filter { $0.key != tail }, ntail, head, sz - esz, targetMax)
+                let bn1 = (bn[on, default: -1] == tail ? bn.filter { $0.key != on } : bn)
+                let bp1 = hpackUnindexPair(bp, on, ov, tail)
+                return hpackEvict(tbl.filter { $0.key != tail }, bn1, bp1, ntail, head, sz - esz, targetMax)
             }
         }
     }
@@ -1166,8 +1218,8 @@ enum AcrH2Hpack {
     /// Update the HPACK context's active max dynamic table size (clamped >= 0), evicting entries as needed.
     static func acrH2HpackSetMaxSize(_ ctx: HpackCtx, _ newMax: Int64) -> HpackCtx {
         let nm = (newMax < 0 ? 0 : newMax)
-        let (tbl, tail, head, sz) = hpackEvict(ctx.table, ctx.tail, ctx.head, ctx.size, nm)
-        return HpackCtx(table: tbl, tail: tail, head: head, size: sz, maxSize: nm, protoMaxSize: ctx.protoMaxSize, huff: ctx.huff, pendingUpd: ctx.pendingUpd, staticNames: ctx.staticNames)
+        let (tbl, bn, bp, tail, head, sz) = hpackEvict(ctx.table, ctx.byName, ctx.byPair, ctx.tail, ctx.head, ctx.size, nm)
+        return HpackCtx(table: tbl, tail: tail, head: head, size: sz, maxSize: nm, protoMaxSize: ctx.protoMaxSize, huff: ctx.huff, pendingUpd: ctx.pendingUpd, staticNames: ctx.staticNames, byName: bn, byPair: bp)
     }
 
     /// Apply a peer SETTINGS_HEADER_TABLE_SIZE to an encoder context (clamped >= 0); a shrink evicts entries and
@@ -1177,21 +1229,23 @@ enum AcrH2Hpack {
         let oldMax = ctx.maxSize
         let effMax = fxMin(oldMax, pm)
         let pend = (effMax == oldMax ? ctx.pendingUpd : effMax)
-        let (tbl, tail, head, sz) = hpackEvict(ctx.table, ctx.tail, ctx.head, ctx.size, effMax)
-        return HpackCtx(table: tbl, tail: tail, head: head, size: sz, maxSize: effMax, protoMaxSize: pm, huff: ctx.huff, pendingUpd: pend, staticNames: ctx.staticNames)
+        let (tbl, bn, bp, tail, head, sz) = hpackEvict(ctx.table, ctx.byName, ctx.byPair, ctx.tail, ctx.head, ctx.size, effMax)
+        return HpackCtx(table: tbl, tail: tail, head: head, size: sz, maxSize: effMax, protoMaxSize: pm, huff: ctx.huff, pendingUpd: pend, staticNames: ctx.staticNames, byName: bn, byPair: bp)
     }
 
-    /// Insert (name . val) at the front of the HPACK dynamic table per RFC 7541 Section 4.4 in amortized O(1).
-    private static func hpackInsert(_ ctx: HpackCtx, _ name: String, _ val: String) -> HpackCtx {
+    /// Insert (name . val) at the front of the HPACK dynamic table per RFC 7541 Section 4.4 in amortized O(1);
+    /// idx maintains the encoder-only reverse maps (decoder inserts skip them; bindings always name live entries).
+    private static func hpackInsert(_ ctx: HpackCtx, _ name: String, _ val: String, _ idx: Bool) -> HpackCtx {
         let esz = hpackEntrySize(name, val)
         let msz = ctx.maxSize
         let pmsz = ctx.protoMaxSize
         let ht = ctx.huff
         if esz > msz {
-            return HpackCtx(table: [:], tail: 0, head: 0, size: 0, maxSize: msz, protoMaxSize: pmsz, huff: ht, pendingUpd: ctx.pendingUpd, staticNames: ctx.staticNames)
+            return HpackCtx(table: [:], tail: 0, head: 0, size: 0, maxSize: msz, protoMaxSize: pmsz, huff: ht, pendingUpd: ctx.pendingUpd, staticNames: ctx.staticNames, byName: [:], byPair: [:])
         } else {
-            let (tbl, tail, head, sz) = hpackEvict(ctx.table, ctx.tail, ctx.head, ctx.size, msz - esz)
-            return HpackCtx(table: tbl.merging([head: (name, val)]) { _, new in new }, tail: tail, head: head + 1, size: sz + esz, maxSize: msz, protoMaxSize: pmsz, huff: ht, pendingUpd: ctx.pendingUpd, staticNames: ctx.staticNames)
+            let (tbl, bn, bp, tail, head, sz) = hpackEvict(ctx.table, ctx.byName, ctx.byPair, ctx.tail, ctx.head, ctx.size, msz - esz)
+            let bp1 = (idx ? bp.merging([name: ((bp.index(forKey: name) != nil) ? bp[name] : [:]).merging([val: head]) { _, new in new }]) { _, new in new } : bp)
+            return HpackCtx(table: tbl.merging([head: (name, val)]) { _, new in new }, tail: tail, head: head + 1, size: sz + esz, maxSize: msz, protoMaxSize: pmsz, huff: ht, pendingUpd: ctx.pendingUpd, staticNames: ctx.staticNames, byName: (idx ? bn.merging([name: head]) { _, new in new } : bn), byPair: bp1)
         }
     }
 
@@ -1229,32 +1283,33 @@ enum AcrH2Hpack {
         }
     }
 
-    /// Search dynamic table entries from seq down to tail (newest first) for exact or name-only match.
-    private static func hpackFindDynamic(_ tbl: [Int64: (String, String)], _ seq: Int64, _ tail: Int64, _ name: String, _ val: String, _ idx: Int64, _ nameIdx: Int64) -> (Int64, Bool) {
-        if seq < tail {
-            return (nameIdx, nil)
+    /// Look up (name, val) or name-only in dynamic reverse maps in O(1), preferring static name index first.
+    private static func hpackFindDynamic(_ ctx: HpackCtx, _ name: String, _ val: String, _ first: Int64) -> (Int64, Bool) {
+        let head1 = ctx.head - 1
+        let bp = ctx.byPair
+        let pseq = ((bp.index(forKey: name) != nil) ? bp[name][val, default: -1] : -1)
+        if pseq >= 0 {
+            return (62 + (head1 - pseq), true)
+        } else if first > 0 {
+            return (first, nil)
         } else {
-            let e = tbl[seq]
-            if e.0 == name {
-                if e.1 == val {
-                    return (idx, true)
-                } else {
-                    return hpackFindDynamic(tbl, seq - 1, tail, name, val, idx + 1, (nameIdx == 0 ? idx : nameIdx))
-                }
+            let nseq = ctx.byName[name, default: -1]
+            if nseq >= 0 {
+                return (62 + (head1 - nseq), nil)
             } else {
-                return hpackFindDynamic(tbl, seq - 1, tail, name, val, idx + 1, nameIdx)
+                return (0, nil)
             }
         }
     }
 
-    /// Search static then dynamic table for (name . val), returning (cons index exact-match-p).
+    /// Search static then dynamic table for (name . val) in O(1), returning (cons index exact-match-p).
     private static func hpackFind(_ ctx: HpackCtx, _ name: String, _ val: String) -> (Int64, Bool) {
         let first = ctx.staticNames[name, default: 0]
         let exact = (first == 0 ? 0 : hpackStaticExact(name, val, first))
         if exact > 0 {
             return (exact, true)
         } else {
-            return hpackFindDynamic(ctx.table, ctx.head - 1, ctx.tail, name, val, 62, first)
+            return hpackFindDynamic(ctx, name, val, first)
         }
     }
 
@@ -1285,12 +1340,12 @@ enum AcrH2Hpack {
                 return hpackEncodeLoop(ctx, hdrs.1, useHuffman, (wire, acc))
             } else if idx > 0 {
                 let chunks = hpackEncodeStr(ht, val, useHuffman, (acrH2HpackIntEncode(idx, 64, 6), acc))
-                let ctx1 = hpackInsert(ctx, name, val)
+                let ctx1 = hpackInsert(ctx, name, val, true)
                 return hpackEncodeLoop(ctx1, hdrs.1, useHuffman, chunks)
             } else {
                 let nameChunks = hpackEncodeStr(ht, name, useHuffman, (bytesByte(64), acc))
                 let chunks = hpackEncodeStr(ht, val, useHuffman, nameChunks)
-                let ctx1 = hpackInsert(ctx, name, val)
+                let ctx1 = hpackInsert(ctx, name, val, true)
                 return hpackEncodeLoop(ctx1, hdrs.1, useHuffman, chunks)
             }
         }
@@ -1302,7 +1357,7 @@ enum AcrH2Hpack {
         if pend < 0 {
             return hpackEncodeLoop(ctx, headers, useHuffman, nil)
         } else {
-            let ctx1 = HpackCtx(table: ctx.table, tail: ctx.tail, head: ctx.head, size: ctx.size, maxSize: ctx.maxSize, protoMaxSize: ctx.protoMaxSize, huff: ctx.huff, pendingUpd: -1, staticNames: ctx.staticNames)
+            let ctx1 = HpackCtx(table: ctx.table, tail: ctx.tail, head: ctx.head, size: ctx.size, maxSize: ctx.maxSize, protoMaxSize: ctx.protoMaxSize, huff: ctx.huff, pendingUpd: -1, staticNames: ctx.staticNames, byName: ctx.byName, byPair: ctx.byPair)
             return hpackEncodeLoop(ctx1, headers, useHuffman, [acrH2HpackIntEncode(pend, 32, 5)])
         }
     }
@@ -1445,7 +1500,7 @@ enum AcrH2Hpack {
                         return HpDecRes.hpdecerr(hpackListErr())
                     } else {
                         return hpackDecodeLoop(
-                            (doIndex != nil ? hpackInsert(ctx, name, val) : ctx),
+                            (doIndex != nil ? hpackInsert(ctx, name, val, nil) : ctx),
                             block,
                             p2,
                             blen,

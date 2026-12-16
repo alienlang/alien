@@ -492,18 +492,38 @@
   (def- rev-buf-pairs ((tail (list (pair i64 m/Buf))) (rev (list (pair i64 m/Buf)))) -> (list (pair i64 m/Buf))
     (if (null rev) tail (rev-buf-pairs (cons (car rev) tail) (cdr rev))))
 
-  ;; Insertion-sorts (idx . Buf) pairs descending by buf-len for LPT scheduling (used only for <= 512 buffers).
-  (def- insert-buf-lpt ((it (pair i64 m/Buf)) (wt i64) (xs (list (pair i64 m/Buf))) (acc (list (pair i64 m/Buf)))) -> (list (pair i64 m/Buf))
+  ;; Merges two descending (idx . Buf) runs by buf-len stably in O(N).
+  (def- merge-buf-lpt ((a (list (pair i64 m/Buf))) (b (list (pair i64 m/Buf)))
+                       (acc (list (pair i64 m/Buf)))) -> (list (pair i64 m/Buf))
     (cond
-      ((null xs) (rev-buf-pairs nil (cons it acc)))
-      ((fx>= wt (m/buf-len (cdr (car xs)))) (rev-buf-pairs (cons it xs) acc))
-      (t (insert-buf-lpt it wt (cdr xs) (cons (car xs) acc)))))
+      ((null a) (rev-buf-pairs b acc))
+      ((null b) (rev-buf-pairs a acc))
+      ((fx>= (m/buf-len (cdr (car a))) (m/buf-len (cdr (car b))))
+       (merge-buf-lpt (cdr a) b (cons (car a) acc)))
+      (t (merge-buf-lpt a (cdr b) (cons (car b) acc)))))
 
-  ;; Sorts (idx . Buf) pairs descending by length (LPT).
-  (def- sort-buf-lpt ((xs (list (pair i64 m/Buf))) (sorted (list (pair i64 m/Buf)))) -> (list (pair i64 m/Buf))
-    (if (null xs) sorted
-      (let ((it (car xs)))
-        (sort-buf-lpt (cdr xs) (insert-buf-lpt it (m/buf-len (cdr it)) sorted nil)))))
+  ;; Pairwise merge pass for bottom-up tail-recursive merge sort of (idx . Buf) runs.
+  (def- merge-lpt-pass ((runs (list (list (pair i64 m/Buf)))) (acc (list (list (pair i64 m/Buf)))))
+    -> (list (list (pair i64 m/Buf)))
+    (cond
+      ((null runs) acc)
+      ((null (cdr runs)) (cons (car runs) acc))
+      (t (merge-lpt-pass (cdr (cdr runs)) (cons (merge-buf-lpt (car runs) (car (cdr runs)) nil) acc)))))
+
+  ;; Reduces LPT run list until one sorted descending list remains.
+  (def- merge-lpt-all ((runs (list (list (pair i64 m/Buf))))) -> (list (pair i64 m/Buf))
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (merge-lpt-all (merge-lpt-pass runs nil)))))
+
+  ;; Wraps each (idx . Buf) item into a singleton run.
+  (def- lpt-runs ((xs (list (pair i64 m/Buf))) (acc (list (list (pair i64 m/Buf))))) -> (list (list (pair i64 m/Buf)))
+    (if (null xs) acc (lpt-runs (cdr xs) (cons (list (car xs)) acc))))
+
+  ;; Sorts (idx . Buf) pairs descending by length (LPT) in O(N log N) via tail-recursive merge sort.
+  (def- sort-buf-lpt ((xs (list (pair i64 m/Buf))) (_sorted (list (pair i64 m/Buf)))) -> (list (pair i64 m/Buf))
+    (merge-lpt-all (lpt-runs xs nil)))
 
   ;; Collects compressible-size (> 23 B) buffers as (idx . Buf), tracking count and total bytes.
   (def- split-bufs ((bs (vec m/Buf)) (i i64) (n i64) (act (list (pair i64 m/Buf))) (acnt i64) (abytes i64))

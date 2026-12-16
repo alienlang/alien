@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 231 fns, 26 structs | 134 effectful]
+// [Alien pure view (ts) | 236 fns, 26 structs | 137 effectful]
 // effects: spawn=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -647,6 +647,7 @@ export namespace acr_grpc {
     readonly watchers: ReadonlyMap<Pid<GsWatchMsg>, bigint>;
     readonly idle: readonly Pid<GsWatchMsg>[];
     readonly flood: gc.Gsflood;
+    readonly idx: gc.Gsstreamidx;
   }
 
   /** Result of applying a SETTINGS payload: err is 0 or an HTTP/2 error code. */
@@ -1061,7 +1062,38 @@ export namespace acr_grpc {
     return true;
   }
 
-  /** Forget stream sid: cancel its handler watcher, release buffered request bytes, and wake waiters. */
+  /** True when stream s has a live running handler (keeps the connection non-idle). */
+  // local
+  function gsStreamBusyP(s: GsStream): boolean {
+    return (al_bool((!(gsstreamWatcher(s) === null))) && al_bool((!al_truthy(gsstreamFinished(s)))));
+  }
+
+  /** True when stream s has pending response DATA, trailers, or an emit waiter. */
+  // local
+  function gsStreamOutP(s: GsStream): boolean {
+    return (
+      al_bool((!(gsstreamOut(s) === null))) ||
+      (al_bool((!(gsstreamTrailers(s) === null))) || al_bool((!(gsstreamWaiter(s) === null))))
+    );
+  }
+
+  /** Rebuild the deadline heap from live streams when lazy tombstones exceed 4x live count. */
+  // local
+  function gsDlRebuild(ss: ReadonlyMap<bigint, GsStream>, ks: readonly bigint[], idleNs: bigint, h: gc.Dlheap, n: bigint): [gc.Dlheap, bigint] {
+    if ((ks === null)) {
+      return cons(h, n);
+    } else {
+      const sid = head(ks);
+      const s = (ss.get(sid) ?? null);
+      const d = gsstreamDeadline(s);
+      const aw = gsAwaitingP(s);
+      const h1 = ((d > 0n) ? gc.dlPush(h, d, sid) : h);
+      const n1 = ((d > 0n) ? al_wrap((n + 1n)) : n);
+      return gsDlRebuild(ss, tail(ks), idleNs, (al_truthy(aw) ? gc.dlPush(h1, al_wrap((gsstreamRxAt(s) + idleNs)), sid) : h1), (al_truthy(aw) ? al_wrap((n1 + 1n)) : n1));
+    }
+  }
+
+  /** Forget stream sid: cancel its handler watcher, release buffered request bytes, update O(1) stream index, and wake waiters. */
   // local
   /** @caps (!actors !e) */
   function gsDrop(st: GsConn, sid: bigint): GsConn {
@@ -1071,7 +1103,9 @@ export namespace acr_grpc {
     } else {
       const s = (ss.get(sid) ?? null);
       const w = gsstreamWatcher(s);
+      const ss1 = mapDel(ss, sid);
       const nbuf = gs.grpcBufSub(gsconnBufBytes(st), gsstreamRecvBytes(s));
+      const ix1 = gc.gsIdxDrop(gsconnIdx(st), sid, gsStreamBusyP(s), al_bool((al_len(ss1) === 0n)));
       if ((w === null)) {
         null;
       } else {
@@ -1079,7 +1113,7 @@ export namespace acr_grpc {
       }
       gsAck(gsstreamWaiter(s), null);
       gsAckPull(gsinstateWaiter(gsstreamIn(s)), gs.grpcrecverr(1n, "stream cancelled"));
-      return gsconnWithBufBytes(gsconnWithStreams(st, mapDel(ss, sid)), nbuf);
+      return gsconnWithIdx(gsconnWithBufBytes(gsconnWithStreams(st, ss1), nbuf), ix1);
     }
   }
 
@@ -1135,11 +1169,52 @@ export namespace acr_grpc {
     return gsDrop((al_truthy(es) ? st1 : gsPush(st1, h2.acrH2FrameRstStream(sid, 0n))), sid);
   }
 
-  /** Store an updated stream record. */
+  /** Store an updated stream record and maintain O(1) busy count, pending-output set, and deadline min-heap. */
   // local
   /** @caps !e */
   function gsPut(st: GsConn, sid: bigint, s: GsStream): GsConn {
-    return gsconnWithStreams(st, mapPut(gsconnStreams(st), sid, s));
+    const ss = gsconnStreams(st);
+    const old = al_map_get_or(ss, sid, null);
+    const ss1 = mapPut(ss, sid, s);
+    const idleNs = gsIdleNs(st);
+    const d = gsstreamDeadline(s);
+    const addD = (al_bool((d > 0n)) && (al_bool((old === null)) || al_bool((!(gsstreamDeadline(old) === d)))));
+    const addA = (
+      al_truthy(gsAwaitingP(s))
+        ? (
+          al_bool((old === null)) ||
+          (al_bool((!al_truthy(gsAwaitingP(old)))) || al_bool((!(gsstreamRxAt(old) === gsstreamRxAt(s)))))
+        )
+        : null
+    );
+    const ix1 = gc.gsIdxPut(
+      gsconnIdx(st),
+      sid,
+      ((!(old === null)) ? gsStreamBusyP(old) : null),
+      gsStreamBusyP(s),
+      gsStreamOutP(s),
+      addD,
+      d,
+      addA,
+      al_wrap((gsstreamRxAt(s) + idleNs))
+    );
+    const cap = (() => {
+      const c = al_wrap((al_len(ss1) << 2n));
+      if ((c > 128n)) {
+        return c;
+      } else {
+        return 128n;
+      }
+    })();
+    const ix2 = (
+      (gc.gsstreamidxDlN(ix1) <= cap)
+        ? ix1
+        : (() => {
+          const hn = gsDlRebuild(ss1, mapKeys(ss1), idleNs, gc.dltip(), 0n);
+          return gc.gsIdxWithDl(ix1, hn[0], hn[1]);
+        })()
+    );
+    return gsconnWithIdx(gsconnWithStreams(st, ss1), ix2);
   }
 
   /**
@@ -1248,12 +1323,17 @@ export namespace acr_grpc {
   // local
   /** @caps (!actors !e) */
   function gsDrainFrom(st: GsConn, win0: bigint): GsConn {
-    const r = gsDrainPass(st, mapKeys(gsconnStreams(st)), null);
-    if ((al_truthy(gspassProgressed(r)) &&
-      (al_wrap((win0 - gsconnConnSendWin(gspassSt(r)))) < gsDrainCap()))) {
-      return gsDrainFrom(gspassSt(r), win0);
+    const os = gc.gsstreamidxOutSids(gsconnIdx(st));
+    if ((al_len(os) === 0n)) {
+      return st;
     } else {
-      return gspassSt(r);
+      const r = gsDrainPass(st, mapKeys(os), null);
+      if ((al_truthy(gspassProgressed(r)) &&
+        (al_wrap((win0 - gsconnConnSendWin(gspassSt(r)))) < gsDrainCap()))) {
+        return gsDrainFrom(gspassSt(r), win0);
+      } else {
+        return gspassSt(r);
+      }
     }
   }
 
@@ -1264,19 +1344,34 @@ export namespace acr_grpc {
     return gsDrainFrom(st, gsconnConnSendWin(st));
   }
 
-  /** True when some stream still has queued DATA the current windows allow sending. */
+  /** True when some stream in ks still has queued DATA with a positive stream send window. */
   // local
   /** @caps !e */
-  function gsSendableP(st: GsConn, ks: readonly bigint[]): boolean {
-    if (((ks === null) || (gsconnConnSendWin(st) <= 0n))) {
+  function gsSendableKeysP(ss: ReadonlyMap<bigint, GsStream>, ks: readonly bigint[]): boolean {
+    if ((ks === null)) {
       return null;
     } else if (al_truthy((() => {
-      const s = (gsconnStreams(st).get(head(ks)) ?? null);
-      return (al_bool((!(gsstreamOut(s) === null))) && al_bool((gsstreamSendWin(s) > 0n)));
+      const s = al_map_get_or(ss, head(ks), null);
+      return (
+        al_bool((!(s === null))) &&
+        (al_bool((!(gsstreamOut(s) === null))) && al_bool((gsstreamSendWin(s) > 0n)))
+      );
     })())) {
       return true;
     } else {
-      return gsSendableP(st, tail(ks));
+      return gsSendableKeysP(ss, tail(ks));
+    }
+  }
+
+  /** True when some stream still has queued DATA the current windows allow sending (O(1) when output queue is empty). */
+  // local
+  /** @caps !e */
+  function gsSendableP(st: GsConn): boolean {
+    const os = gc.gsstreamidxOutSids(gsconnIdx(st));
+    if (((gsconnConnSendWin(st) <= 0n) || (al_len(os) === 0n))) {
+      return null;
+    } else {
+      return gsSendableKeysP(gsconnStreams(st), mapKeys(os));
     }
   }
 
@@ -2719,20 +2814,35 @@ export namespace acr_grpc {
     return (al_truthy(gsAwaitingP(s)) ? al_bool((al_wrap((gsstreamRxAt(s) + idleNs)) <= now)) : null);
   }
 
-  /** Expire all due RPCs and cancel stalled requests before processing another frame or handler output. */
+  /** True when deadline heap entry (at, sid) still matches stream s's live deadline or stall cutoff. */
+  // local
+  function gsDlLiveP(s: GsStream, at: bigint, idleNs: bigint): boolean {
+    return (
+      ((gsstreamDeadline(s) > 0n) && (at === gsstreamDeadline(s)))
+        ? true
+        : (al_truthy(gsAwaitingP(s)) ? al_bool((at === al_wrap((gsstreamRxAt(s) + idleNs)))) : null)
+    );
+  }
+
+  /** Expire all due RPCs and cancel stalled requests via the deadline min-heap (O(1) when none are due). */
   // local
   /** @caps (!actors !e) */
-  function gsExpireDue(st: GsConn, keys: readonly bigint[], now: bigint): GsConn {
-    if ((keys === null)) {
+  function gsExpireDue(st: GsConn, now: bigint): GsConn {
+    const ix = gsconnIdx(st);
+    const h = gc.gsstreamidxDl(ix);
+    if ((al_truthy(gc.dlEmptyP(h)) || (gc.dlTopAt(h) > now))) {
       return st;
     } else {
-      const sid = head(keys);
-      const s = (gsconnStreams(st).get(sid) ?? null);
-      return gsExpireDue((al_truthy(gsExpiredP(s, now)) ? gsExpire(st, sid, s) : (al_truthy(gsStalledP(s, now, gsIdleNs(st))) ? (
+      const at = gc.dlTopAt(h);
+      const sid = gc.dlTopSid(h);
+      const st1 = gsconnWithIdx(st, gc.gsIdxPop(ix));
+      const s = al_map_get_or(gsconnStreams(st1), sid, null);
+      const idleNs = gsIdleNs(st1);
+      return gsExpireDue((((s === null) || (!(al_truthy(gsDlLiveP(s, at, idleNs))))) ? st1 : (al_truthy(gsExpiredP(s, now)) ? gsExpire(st1, sid, s) : (al_truthy(gsStalledP(s, now, idleNs)) ? (
         al_truthy(gsstreamRespStarted(s))
-          ? gsReset(st, sid, 8n)
-          : gsReject(st, sid, null, 1n, "request idle timeout")
-      ) : st)), tail(keys), now);
+          ? gsReset(st1, sid, 8n)
+          : gsReject(st1, sid, null, 1n, "request idle timeout")
+      ) : st1))), now);
     }
   }
 
@@ -2740,36 +2850,34 @@ export namespace acr_grpc {
   // local
   /** @caps (!io !actors !e) */
   function gsCheckDeadlines(st: GsConn): GsConn {
-    return gsExpireDue(st, mapKeys(gsconnStreams(st)), net.acrMonotonicNs());
+    return gsExpireDue(st, net.acrMonotonicNs());
   }
 
-  /** Bound the next blocking operation by the earliest RPC deadline or stalled-request cutoff. */
+  /** Bound the next blocking operation by the earliest live deadline or stall cutoff in O(1) peek (pruning stale tops). */
   // local
-  function gsNextDeadline(streams: ReadonlyMap<bigint, GsStream>, keys: readonly bigint[], until: bigint, idleNs: bigint): bigint {
-    if ((keys === null)) {
-      return until;
+  /** @caps !e */
+  function gsNextDeadline(st: GsConn, until: bigint, idleNs: bigint): [bigint, GsConn] {
+    const ix = gsconnIdx(st);
+    const h = gc.gsstreamidxDl(ix);
+    if ((al_truthy(gc.dlEmptyP(h)) || (gc.dlTopAt(h) >= until))) {
+      return cons(until, st);
     } else {
-      const s = (streams.get(head(keys)) ?? null);
-      const d = gsstreamDeadline(s);
-      const u1 = ((d > 0n) ? gc.imin(until, d) : until);
-      const u2 = (al_truthy(gsAwaitingP(s)) ? gc.imin(u1, al_wrap((gsstreamRxAt(s) + idleNs))) : u1);
-      return gsNextDeadline(streams, tail(keys), u2, idleNs);
+      const at = gc.dlTopAt(h);
+      const sid = gc.dlTopSid(h);
+      const s = al_map_get_or(gsconnStreams(st), sid, null);
+      if (((!(s === null)) && al_truthy(gsDlLiveP(s, at, idleNs)))) {
+        return cons(at, st);
+      } else {
+        return gsNextDeadline(gsconnWithIdx(st, gc.gsIdxPop(ix)), until, idleNs);
+      }
     }
   }
 
-  /** True when some stream's handler is still running: the connection then never counts as idle. */
+  /** True when some stream's handler is still running (O(1) cached counter). */
   // local
-  function gsBusyP(streams: ReadonlyMap<bigint, GsStream>, keys: readonly bigint[]): boolean {
-    if ((keys === null)) {
-      return null;
-    } else if (al_truthy((() => {
-      const s = (streams.get(head(keys)) ?? null);
-      return (al_bool((!(gsstreamWatcher(s) === null))) && al_bool((!al_truthy(gsstreamFinished(s)))));
-    })())) {
-      return true;
-    } else {
-      return gsBusyP(streams, tail(keys));
-    }
+  /** @caps !e */
+  function gsBusyP(st: GsConn): boolean {
+    return al_bool((gc.gsstreamidxBusy(gsconnIdx(st)) > 0n));
   }
 
   /** Retract a timed-out emit, leaving a later emit's waiter untouched. */
@@ -2836,25 +2944,25 @@ export namespace acr_grpc {
     const init = al_bool((!al_truthy(gsconnGotSettings(st))));
     const inCont = al_bool((!(gsconnContSid(st) === 0n)));
     const contUntil = (al_truthy(inCont) ? al_wrap((gsconnContAt(st) + 2000000000n)) : 0n);
-    const s0 = gsExpireDue(st, mapKeys(gsconnStreams(st)), now);
-    const sendable = gsSendableP(s0, mapKeys(gsconnStreams(s0)));
+    const s0 = gsExpireDue(st, now);
+    const sendable = gsSendableP(s0);
     const s1 = (al_truthy(sendable) ? gsDrain(s0) : s0);
-    const ss = gsconnStreams(s1);
-    const keys = mapKeys(ss);
-    const busy = gsBusyP(ss, keys);
-    const s = ((al_truthy(busy) || (!(gsconnActivity(s1) === seen))) ? gsconnWithProgressAt(s1, now) : s1);
-    const idleNs = gsIdleNs(s);
-    const idleAt = al_wrap((gsconnProgressAt(s) + idleNs));
-    const baseUntil = (al_truthy(init) ? gsconnPrefaceUntil(s) : idleAt);
+    const busy = gsBusyP(s1);
+    const s1a = ((al_truthy(busy) || (!(gsconnActivity(s1) === seen))) ? gsconnWithProgressAt(s1, now) : s1);
+    const idleNs = gsIdleNs(s1a);
+    const idleAt = al_wrap((gsconnProgressAt(s1a) + idleNs));
+    const baseUntil = (al_truthy(init) ? gsconnPrefaceUntil(s1a) : idleAt);
     const batch = (
       al_bool((turn > 0n)) &&
-      (al_bool((gsconnWbytes(s) > 0n)) && al_bool((gsconnWbytes(s) < 16384n)))
+      (al_bool((gsconnWbytes(s1a) > 0n)) && al_bool((gsconnWbytes(s1a) < 16384n)))
     );
-    const until = (
-      (al_truthy(batch) || (al_truthy(sendable) && al_truthy(gsSendableP(s, keys))))
-        ? now
-        : gsNextDeadline(ss, keys, (al_truthy(inCont) ? gc.imin(baseUntil, contUntil) : baseUntil), idleNs)
+    const dlRes = (
+      (al_truthy(batch) || (al_truthy(sendable) && al_truthy(gsSendableP(s1a))))
+        ? cons(now, s1a)
+        : gsNextDeadline(s1a, (al_truthy(inCont) ? gc.imin(baseUntil, contUntil) : baseUntil), idleNs)
     );
+    const until = dlRes[0];
+    const s = dlRes[1];
     if ((al_truthy(init) && (now >= gsconnPrefaceUntil(s)))) {
       gsShutdown(s);
       return sym("preface-timeout");
@@ -3013,7 +3121,8 @@ export namespace acr_grpc {
       0n,
       new Map(),
       null,
-      gc.gsFloodNew()
+      gc.gsFloodNew(),
+      gc.gsIdxEmpty()
     );
     monitor(reader);
     return gsLoop(st, reader, 0n, 0n);

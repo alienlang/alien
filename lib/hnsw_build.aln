@@ -596,12 +596,122 @@
   (def hnsw-build ((vecs (vec f32-vec))) -> (res/Result core/HnswIndex str)
     (hnsw-build-cfg vecs (core/default-hnsw-config)))
 
-  ;; Returns a new immutable HnswIndex containing all vectors of idx plus v via full deterministic graph rebuild.
+  ;; Copies f32 lanes src[src-off..src-off+cnt) into dst[dst-off..dst-off+cnt) in place.
+  (def- copy-f32-span! ((src &f32-vec) (src-off i64) (dst !f32-vec) (dst-off i64) (i i64) (cnt i64)) -> !f32-vec
+    (if (fx>= i cnt)
+      dst
+      (copy-f32-span! src src-off (f32-vec-set dst (fx+ dst-off i) (f32-vec-ref src (fx+ src-off i)))
+                      dst-off (fx+ i 1) cnt)))
+
+  ;; Computes squared L2 distance from v to centered mean stored in slab[mu-base..mu-base+dim).
+  (def- l2c-dist-mu ((v f32-vec) (slab &f32-vec) (mu-base i64) (j i64) (dim i64) (acc f64)) -> f64
+    (if (fx>= j dim)
+      acc
+      (let ((d (f64- (f32-vec-ref v j) (f32-vec-ref slab (fx+ mu-base j)))))
+        (l2c-dist-mu v slab mu-base (fx+ j 1) dim (f64+ acc (f64* d d))))))
+
+  ;; Writes centered L2 row [v - mu, cn2] at dst[row-base..row-base+dim] in place.
+  (def- pack-l2c-one! ((v f32-vec) (old-slab &f32-vec) (mu-base i64) (row-base i64) (j i64) (dim i64)
+                       (cn2 f64) (dst !f32-vec)) -> !f32-vec
+    (if (fx>= j dim)
+      (f32-vec-set dst (fx+ row-base dim) cn2)
+      (let ((d (f64- (f32-vec-ref v j) (f32-vec-ref old-slab (fx+ mu-base j)))))
+        (pack-l2c-one! v old-slab mu-base row-base (fx+ j 1) dim cn2
+                       (f32-vec-set dst (fx+ row-base j) d)))))
+
+  ;; O(1) SplitMix64 state at step n (exact match to assign-levels loop for 0 <= n <= 16,777,216).
+  (def- rng-at-step ((seed i64) (n i64)) -> lim/RngState
+    (let* ((st0 (lim/rng-from-seed seed))
+           (p0 (fx* n 2135587861))
+           (slo (fx+ (lim/rngstate-lo st0) (fxand p0 4294967295)))
+           (carry (fx+ (fxshr p0 32) (fxshr slo 32)))
+           (shi (fxand (fx+ (lim/rngstate-hi st0) (fx+ (fx* n 2654435769) carry)) 4294967295)))
+      (lim/make-rngstate (fxand slo 4294967295) shi)))
+
+  ;; Extends an existing f32 slab by one row for incremental hnsw-insert, returning (slab . stride).
+  (def- extend-slab ((idx core/HnswIndex) (v f32-vec) (sq f64) (inv f64) (n1 i64) (max-sq f64)) -> (pair f32-vec i64)
+    (let ((ost (core/hnswindex-stride idx))
+          (mcode (core/hnswindex-metric-code idx))
+          (dim (core/hnswindex-dim idx))
+          (m0 (core/hnswindex-m0 idx))
+          (n (core/hnswindex-n idx)))
+      (if (or (fx<= ost 0) (not (core/slab-eligible? mcode n1 dim m0 max-sq)))
+        (cons (f32-vec-make 0 0.0) 0)
+        (let ((old-slab (core/hnswindex-slab idx)))
+          (if (not (fx= mcode 2))
+            (let* (((s0 !f32-vec) (copy-f32-span! old-slab 0 (f32-vec-make (fx* n1 ost) 0.0) 0 0 (fx* n ost)))
+                   ((s1 !f32-vec) (core/pack-slab-row! v dim mcode sq inv (fx* n ost) s0)))
+              (cons s1 ost))
+            (let* ((mu-base (core/slab-center-base n ost))
+                   (cn2 (l2c-dist-mu v old-slab mu-base 0 dim 0.0)))
+              (if (or (not (lim/f64-finite? cn2)) (not (f64< cn2 1.0e14)) (not (f64> cn2 1.0e-30))
+                      (not (lim/safe-mul-le? (fx+ n1 1) ost (lim/i32-vec-limit))))
+                (cons (f32-vec-make 0 0.0) 0)
+                (let* (((s0 !f32-vec) (copy-f32-span! old-slab 0 (f32-vec-make (fx* (fx+ n1 1) ost) 0.0) 0 0 (fx* n ost)))
+                       ((s1 !f32-vec) (pack-l2c-one! v old-slab mu-base (fx* n ost) 0 dim cn2 s0))
+                       ((s2 !f32-vec) (copy-f32-span! old-slab mu-base s1 (fx* n1 ost) 0 ost)))
+                  (cons s2 ost)))))))))
+
+  ;; Returns a new immutable HnswIndex containing all vectors of idx plus v via incremental single-node insertion;
+  ;; power-of-two sizes rebuild in batch (total rebuild work < 2 batch builds) to re-derive slab, L2 center and guards.
   (def hnsw-insert ((idx core/HnswIndex) (v f32-vec)) -> (res/Result core/HnswIndex str)
-    (let ((n (core/hnswindex-n idx)))
+    (let ((n (core/hnswindex-n idx))
+          (cfg (core/hnswindex-cfg idx)))
       (cond
         ((and (fx> n 0) (not (fx= (f32-vec-len v) (core/hnswindex-dim idx))))
          (res/Err "hnsw: inserted vector dimension mismatch"))
         ((not (core/vec-finite? v)) (res/Err "hnsw: non-finite vector entry"))
+        ((fx= (fxand n (fx+ n 1)) 0) (hnsw-build-cfg (vec-push (core/hnswindex-vecs idx) v) cfg))
         (t
-         (hnsw-build-cfg (vec-push (core/hnswindex-vecs idx) v) (core/hnswindex-cfg idx)))))))
+         (match (core/hnsw-validate-config cfg)
+           ((res/Err e) (res/Err e))
+           ((res/Ok vcfg)
+            (let* ((sl (core/hnswconfig-limits vcfg))
+                   (n1 (fx+ n 1))
+                   (m (core/hnswindex-m idx))
+                   (m0 (core/hnswindex-m0 idx))
+                   (m01 (fx+ m0 1))
+                   (dim (core/hnswindex-dim idx)))
+              (cond
+                ((fx> n1 (lim/searchlimits-max-docs sl)) (res/Err "hnsw: vector count exceeds max-docs limit"))
+                ((not (lim/safe-mul-le? n1 m01 (lim/i32-vec-limit)))
+                 (res/Err "hnsw: layer-0 adjacency exceeds i32-vec capacity"))
+                (t
+                 (let* ((sq (core/vec-norm2 v))
+                        (inv (core/inv-norm-of sq))
+                        (max-sq (if (f64> sq (core/hnswindex-max-n2 idx)) sq (core/hnswindex-max-n2 idx)))
+                        (ml (f64/ 1.0 (mp/log (f64 m))))
+                        (u (cdr (lim/rng-unit-pos (rng-at-step (core/hnswconfig-seed vcfg) n))))
+                        (clv (lim/clamp-i64 (f64->int (f64* (f64- 0.0 (mp/log u)) ml)) 0 (lim/searchlimits-max-layer sl)))
+                        (old-us (core/hnswindex-up-slots idx))
+                        (us1 (fx+ old-us clv)))
+                   (if (not (lim/safe-mul-le? us1 (fx+ m 1) (lim/i32-vec-limit)))
+                     (res/Err "hnsw: upper-layer adjacency exceeds i32-vec capacity")
+                     (let* ((mcode (core/hnswindex-metric-code idx))
+                            (efc (core/hnswconfig-ef-construction vcfg))
+                            (vecs1 (vec-push (core/hnswindex-vecs idx) v))
+                            (n2s1 (f64-vec-set (lim/grow-f64-vec (core/hnswindex-norms2 idx) n n1 0.0) n sq))
+                            (invs1 (f64-vec-set (lim/grow-f64-vec (core/hnswindex-inv-norms idx) n n1 0.0) n inv))
+                            (nl1 (i32-vec-set (lim/grow-i32-vec (core/hnswindex-node-level idx) n n1 0) n clv))
+                            (uoff1 (i32-vec-set (lim/grow-i32-vec (core/hnswindex-up-off idx) n n1 -1) n (if (fx> clv 0) old-us -1)))
+                            ((l0-1 !i32-vec) (lim/grow-i32-vec (core/hnswindex-l0 idx) (fx* n m01) (fx* n1 m01) 0))
+                            ((up-1 !i32-vec) (lim/grow-i32-vec (core/hnswindex-up idx) (fx* old-us (fx+ m 1)) (fx* us1 (fx+ m 1)) 0))
+                            (sp (extend-slab idx v sq inv n1 max-sq))
+                            (slab1 (car sp))
+                            (stride1 (cdr sp))
+                            (rng-mc (cond ((fx= mcode 0) 1) ((fx= mcode 1) 2) (t 0)))
+                            (ccap (lim/max-i64 efc (lim/min-i64 (lim/max-i64 (fxshl efc 2) 512) (lim/min-i64 n1 16777216))))
+                            (tb (fx+ 524 (fxshl (fx+ efc ccap) 1)))
+                            (sl-off (fx+ tb 7))
+                            (slen (fx+ sl-off (fx+ (fxshr (fx+ n1 1) 1) 2)))
+                            ((s0 !f64-vec) (f64-beam-reset (lim/f64-vec-zeros slen) 520 efc ccap))
+                            (qlen (if (fx> stride1 0) stride1 0))
+                            (bi (make-buildinfo vcfg mcode rng-mc n1 dim m m0 m01 efc us1 stride1 max-sq tb sl-off
+                                                vecs1 slab1 n2s1 invs1 nl1 uoff1 (u8-vec-make 0 0))))
+                       (res/Ok (insert-driver bi 0 n 0 0.0 0 0 0.0 0 0
+                                              (core/hnswindex-entry-point idx) (core/hnswindex-max-layer idx)
+                                              l0-1 up-1 (lim/f64-vec-zeros 0) (lim/f64-vec-zeros 0)
+                                              (f32-vec-make qlen 0.0) s0
+                                              (i32-vec-make (fx+ m 3) 0) (lim/f64-vec-zeros (fx+ m 3))
+                                              (lim/f64-vec-zeros (fx+ 4 (fxshl (fx+ m0 2) 1)))
+                                              (i32-vec-make (fx+ m0 3) 0) (lim/f64-vec-zeros (fx+ m0 3)))))))))))))))))

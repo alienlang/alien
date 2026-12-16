@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 76 fns, 3 structs | 0 effectful]
+// [Alien pure view (cpp) | 90 fns, 6 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -17,6 +17,26 @@
 #include <vector>
 
 // Alien C++20 lightweight runtime declarations
+template <typename T, typename U> struct al_box_accepts : std::is_same<T, U> {};
+template <typename... Alts, typename U>
+struct al_box_accepts<std::variant<Alts...>, U>
+  : std::bool_constant<std::is_same_v<std::variant<Alts...>, U> || (std::is_same_v<Alts, U> || ...)> {};
+template <typename T> struct AlBox {
+  std::shared_ptr<T> ptr;
+  AlBox() = default;
+  AlBox(std::nullptr_t) : ptr(nullptr) {}
+  AlBox(std::shared_ptr<T> p) : ptr(std::move(p)) {}
+  template <typename U, std::enable_if_t<al_box_accepts<T, std::decay_t<U>>::value, int> = 0>
+  AlBox(U&& v) : ptr(std::make_shared<T>(std::forward<U>(v))) {}
+  const T& operator*() const { return *ptr; }
+  T& operator*() { return *ptr; }
+  const T* operator->() const { return ptr.get(); }
+  T* operator->() { return ptr.get(); }
+  explicit operator bool() const { return ptr != nullptr; }
+  bool is_null() const { return ptr == nullptr; }
+  operator const T&() const { return *ptr; }
+};
+
 struct AlVal {
   enum class Kind : uint8_t { Nil, Bool, Int, F64, Str, Sym, Other } kind = Kind::Nil;
   int64_t iv = 0;
@@ -225,6 +245,8 @@ template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
     return c ? AlVal(a()) : AlVal(b());
   }
 }
+template <typename T> inline const T& al_unbox(const T& x) { return x; }
+template <typename... Alts> inline const std::variant<Alts...>& al_unbox(const AlBox<std::variant<Alts...>>& x) { return *x.ptr; }
 inline int64_t al_fx_wrap(uint64_t u) { return static_cast<int64_t>(u << 3) >> 3; }
 template <typename A, typename B> inline auto al_div(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
@@ -460,6 +482,15 @@ template <typename M, typename K> inline bool al_has(const M& m, const K& k) {
     return false;
   } else { (void)m; (void)k; return false; }
 }
+template <typename M, typename K> inline auto al_del(const M& m, const K& k) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    DM r = m; r.erase(static_cast<typename DM::key_type>(k)); return r;
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_del(*mp, k);
+    return AlMap{};
+  } else { (void)m; (void)k; return AlMap{}; }
+}
 template <typename M> inline auto al_map_keys(const M& m) {
   using DM = std::decay_t<M>;
   if constexpr (requires { typename DM::key_type; }) {
@@ -491,7 +522,7 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
 
 namespace acr_grpc_codec {
 
-// export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gsflood, gs-flood-new, gs-flood-ctl, gs-flood-open, gs-flood-reset, gs-parse-hdrs, gs-req-hdrs, gs-hdr-clen, gs-hpack-decode, strip-headers, strip-data, chunks-len, header-frames, status-pairs, resp-pairs, call-headers, parse-status, grpc-path-ok, grpcsettings, grpcsettings-err, grpcsettings-has-ht, grpcsettings-ht, grpcsettings-min-ht, grpcsettings-iw, grpcsettings-mf, grpcsettings-ms, grpc-settings-has-iws-p, grpc-parse-settings
+// export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gsflood, gs-flood-new, gs-flood-ctl, gs-flood-open, gs-flood-reset, gs-parse-hdrs, gs-req-hdrs, gs-hdr-clen, gs-hpack-decode, strip-headers, strip-data, chunks-len, header-frames, status-pairs, resp-pairs, call-headers, parse-status, grpc-path-ok, grpcsettings, grpcsettings-err, grpcsettings-has-ht, grpcsettings-ht, grpcsettings-min-ht, grpcsettings-iw, grpcsettings-mf, grpcsettings-ms, grpc-settings-has-iws-p, grpc-parse-settings, dlheap, dltip, dl-empty-p, dl-top-at, dl-top-sid, dl-push, dl-pop, gsstreamidx, make-gsstreamidx, gsstreamidx-dl, gsstreamidx-dl-n, gsstreamidx-busy, gsstreamidx-out-sids, gs-idx-empty, gs-idx-drop, gs-idx-put, gs-idx-pop, gs-idx-with-dl
 
 // namespace h2 = acr_h2  (import acr_h2)
 // namespace _cu = common_util  (import common_util)
@@ -534,9 +565,49 @@ struct GrpcSettings {
   return GrpcSettings{std::move(err), std::move(has_ht), std::move(ht), std::move(min_ht), std::move(iw), std::move(mf), std::move(ms)};
 }
 
+/// Persistent leftist min-heap ordered by (at-ns, sid) for O(1) earliest-deadline peek.
+struct DlTip;
+struct DlNode;
+using DlHeap = std::variant<DlTip, DlNode>;
+
+struct DlTip {};
+
+struct DlNode {
+  int64_t at;
+  int64_t sid;
+  int64_t rank;
+  AlBox<DlHeap> l;
+  AlBox<DlHeap> r;
+};
+
+/// Spine frame pushed during tail-recursive leftist merge so stack usage stays O(1).
+struct DlFrame {
+  int64_t at;
+  int64_t sid;
+  DlHeap l;
+};
+
+[[nodiscard]] inline DlFrame make_dlframe(int64_t at, int64_t sid, DlHeap l) {
+  return DlFrame{std::move(at), std::move(sid), std::move(l)};
+}
+
+/// Per-connection O(1) stream index: lazy deadline min-heap, live busy-handler count, and pending-output stream set.
+struct GsStreamIdx {
+  DlHeap dl;
+  int64_t dl_n;
+  int64_t busy;
+  std::unordered_map<int64_t, bool> out_sids;
+};
+
+[[nodiscard]] inline GsStreamIdx make_gsstreamidx(DlHeap dl, int64_t dl_n, int64_t busy, std::unordered_map<int64_t, bool> out_sids) {
+  return GsStreamIdx{std::move(dl), std::move(dl_n), std::move(busy), std::move(out_sids)};
+}
+
 struct GsReqHdrs;
 struct GsFlood;
 struct GrpcSettings;
+struct DlFrame;
+struct GsStreamIdx;
 [[nodiscard]] int64_t md_right(std::string s, int64_t start, int64_t end);
 
 /// Smaller of two integers.
@@ -1793,6 +1864,197 @@ struct GrpcSettings;
       old_ms
     );
   }
+}
+
+/// Right-spine rank of a leftist heap node (0 for empty).
+// local
+[[nodiscard]] int64_t dl_rank(DlHeap h) {
+  const auto xar_m = h;
+  if (const auto* xar_v = std::get_if<DlNode>(&xar_m)) {
+    const auto r = xar_v->rank;
+    return r;
+  }
+  return int64_t{0};
+}
+
+/// Build a leftist heap node preserving rank(left) >= rank(right).
+// local
+[[nodiscard]] DlHeap dl_mk(int64_t at, int64_t sid, DlHeap a, DlHeap b) {
+  const auto ra = dl_rank(a);
+  const auto rb = dl_rank(b);
+  if (ra >= rb) {
+    return DlNode{at, sid, al_fx_add(rb, int64_t{1}), a, b};
+  } else {
+    return DlNode{at, sid, al_fx_add(ra, int64_t{1}), b, a};
+  }
+}
+
+/// Rebuild merged spine bottom-up in O(1) stack.
+// local
+[[nodiscard]] DlHeap dl_unwind(std::vector<DlFrame> fs, DlHeap acc) {
+  if (al_list_empty(fs)) {
+    return acc;
+  } else {
+    const auto f = al_head(fs);
+    return dl_unwind(al_tail(fs), dl_mk(f.at, f.sid, f.l, acc));
+  }
+}
+
+/// Strictly self-tail-recursive leftist heap merge ordered by ascending (at, sid).
+// local
+[[nodiscard]] DlHeap dl_merge_go(DlHeap a, DlHeap b, std::vector<DlFrame> fs) {
+  const auto xar_m = a;
+  if (const auto* xar_v = std::get_if<DlTip>(&xar_m)) {
+    (void)xar_v;
+    return dl_unwind(fs, b);
+  }
+  if (const auto* xar_v = std::get_if<DlNode>(&xar_m)) {
+    const auto aa = xar_v->at;
+    const auto as = xar_v->sid;
+    const auto al = al_unbox(xar_v->l);
+    const auto ar = al_unbox(xar_v->r);
+    const auto xar_m_2 = b;
+    if (const auto* xar_v_2 = std::get_if<DlTip>(&xar_m_2)) {
+      (void)xar_v_2;
+      return dl_unwind(fs, a);
+    }
+    if (const auto* xar_v_2 = std::get_if<DlNode>(&xar_m_2)) {
+      const auto ba = xar_v_2->at;
+      const auto bs = xar_v_2->sid;
+      const auto bl = al_unbox(xar_v_2->l);
+      const auto br = al_unbox(xar_v_2->r);
+      if ((aa < ba) || ((aa == ba) && (as <= bs))) {
+        return dl_merge_go(ar, b, al_cons(make_dlframe(aa, as, al), fs));
+      } else {
+        return dl_merge_go(a, br, al_cons(make_dlframe(ba, bs, bl), fs));
+      }
+    }
+    return {};
+  }
+  return {};
+}
+
+/// True when deadline heap h is empty.
+[[nodiscard]] bool dl_empty_p(DlHeap h) {
+  const auto xar_m = h;
+  if (const auto* xar_v = std::get_if<DlTip>(&xar_m)) {
+    (void)xar_v;
+    return true;
+  }
+  return false;
+}
+
+/// Earliest deadline timestamp at the root of h (0 when empty).
+[[nodiscard]] int64_t dl_top_at(DlHeap h) {
+  const auto xar_m = h;
+  if (const auto* xar_v = std::get_if<DlNode>(&xar_m)) {
+    const auto at = xar_v->at;
+    return at;
+  }
+  return int64_t{0};
+}
+
+/// Stream id of the earliest deadline entry at the root of h (0 when empty).
+[[nodiscard]] int64_t dl_top_sid(DlHeap h) {
+  const auto xar_m = h;
+  if (const auto* xar_v = std::get_if<DlNode>(&xar_m)) {
+    const auto sid = xar_v->sid;
+    return sid;
+  }
+  return int64_t{0};
+}
+
+/// Push (at, sid) into the persistent deadline min-heap in O(log S).
+[[nodiscard]] DlHeap dl_push(DlHeap h, int64_t at, int64_t sid) {
+  return dl_merge_go(h, DlNode{at, sid, int64_t{1}, DlTip{}, DlTip{}}, {});
+}
+
+/// Drop the minimum entry from the persistent deadline min-heap in O(log S).
+[[nodiscard]] DlHeap dl_pop(DlHeap h) {
+  const auto xar_m = h;
+  if (const auto* xar_v = std::get_if<DlNode>(&xar_m)) {
+    const auto l = al_unbox(xar_v->l);
+    const auto r = al_unbox(xar_v->r);
+    return dl_merge_go(l, r, {});
+  }
+  return h;
+}
+
+/// Empty stream index for a fresh gRPC server connection.
+[[nodiscard]] GsStreamIdx gs_idx_empty() {
+  return make_gsstreamidx(DlTip{}, int64_t{0}, int64_t{0}, AlMap{});
+}
+
+/// Replace the deadline heap and entry count while keeping busy count and pending-output set.
+[[nodiscard]] GsStreamIdx gs_idx_with_dl(GsStreamIdx ix, DlHeap h, int64_t n) {
+  return make_gsstreamidx(h, n, ix.busy, ix.out_sids);
+}
+
+/// Pop one entry from the deadline heap of ix.
+[[nodiscard]] GsStreamIdx gs_idx_pop(GsStreamIdx ix) {
+  const auto n1 = al_fx_sub(ix.dl_n, int64_t{1});
+  return make_gsstreamidx(
+    dl_pop(ix.dl),
+    al_if((n1 < int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return n1; }),
+    ix.busy,
+    ix.out_sids
+  );
+}
+
+/// Update stream index when removing sid (resets lazy deadline heap when last stream closes).
+[[nodiscard]] GsStreamIdx gs_idx_drop(GsStreamIdx ix, int64_t sid, bool was_busy, bool now_empty) {
+  const auto b1 = al_if(was_busy, [&]() { return al_fx_sub(ix.busy, int64_t{1}); }, [&]() { return ix.busy; });
+  const auto os0 = ix.out_sids;
+  const auto os1 = al_if(al_has(os0, sid), [&]() { return al_del(os0, sid); }, [&]() { return os0; });
+  return make_gsstreamidx(
+    al_if(now_empty, [&]() { return DlTip{}; }, [&]() { return ix.dl; }),
+    al_if(now_empty, [&]() { return int64_t{0}; }, [&]() { return ix.dl_n; }),
+    al_if((b1 < int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return b1; }),
+    os1
+  );
+}
+
+/// Update stream index on stream insert/mutation with O(1) busy/out tracking and O(log S) deadline push.
+[[nodiscard]] GsStreamIdx gs_idx_put(GsStreamIdx ix, int64_t sid, bool old_busy, bool new_busy, bool new_out, bool add_d, int64_t d, bool add_a, int64_t a) {
+  const auto b1 = al_fx_add(ix.busy, [&]() -> AlVal {
+    if (new_busy) {
+      if (old_busy) {
+        return int64_t{0};
+      } else {
+        return int64_t{1};
+      }
+    } else if (old_busy) {
+      return int64_t{-1};
+    } else {
+      return int64_t{0};
+    }
+  }());
+  const auto os0 = ix.out_sids;
+  const auto os1 = [&]() -> AlVal {
+    if (new_out) {
+      if (al_has(os0, sid)) {
+        return os0;
+      } else {
+        return al_put(os0, sid, true);
+      }
+    } else if (al_has(os0, sid)) {
+      return al_del(os0, sid);
+    } else {
+      return os0;
+    }
+  }();
+  const auto h0 = ix.dl;
+  const auto n0 = ix.dl_n;
+  const auto h1 = al_if(add_d, [&]() { return dl_push(h0, d, sid); }, [&]() { return h0; });
+  const auto n1 = al_if(add_d, [&]() { return al_fx_add(n0, int64_t{1}); }, [&]() { return n0; });
+  const auto h2_2 = al_if(add_a, [&]() { return dl_push(h1, a, sid); }, [&]() { return h1; });
+  const auto n2 = al_if(add_a, [&]() { return al_fx_add(n1, int64_t{1}); }, [&]() { return n1; });
+  return make_gsstreamidx(
+    h2_2,
+    n2,
+    al_if((b1 < int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return b1; }),
+    os1
+  );
 }
 
 }  // namespace acr_grpc_codec

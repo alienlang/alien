@@ -468,6 +468,15 @@ template <typename M, typename K, typename V> inline auto al_put(const M& m, con
     return r;
   } else { (void)m; (void)k; (void)v; return AlMap{}; }
 }
+template <typename M, typename K> inline bool al_has(const M& m, const K& k) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; m.find(static_cast<typename DM::key_type>(k)); }) {
+    return m.find(static_cast<typename DM::key_type>(k)) != m.end();
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_has(*mp, k);
+    return false;
+  } else { (void)m; (void)k; return false; }
+}
 template <typename M, typename K> inline auto al_del(const M& m, const K& k) {
   using DM = std::decay_t<M>;
   if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
@@ -571,7 +580,8 @@ struct HpackStrErr {
 
 using HpackStrRes = std::variant<HpackStrOk, HpackStrErr>;
 
-/// RFC 7541 HPACK dynamic table state stored as an O(1)-indexed sequence map [tail..head) (head - 1 is newest).
+/// RFC 7541 HPACK dynamic table state stored as an O(1)-indexed sequence map [tail..head) (head - 1 is newest)
+/// with reverse name and (name, value) newest-seq maps for O(1) encoder lookups.
 struct HpackCtx {
   std::unordered_map<int64_t, std::pair<std::string, std::string>> table;
   int64_t tail;
@@ -582,10 +592,12 @@ struct HpackCtx {
   AlBox<H2HuffTable> huff;
   int64_t pending_upd;
   std::unordered_map<std::string, int64_t> static_names;
+  std::unordered_map<std::string, int64_t> by_name;
+  std::unordered_map<std::string, std::unordered_map<std::string, int64_t>> by_pair;
 };
 
-[[nodiscard]] inline HpackCtx make_hpackctx(std::unordered_map<int64_t, std::pair<std::string, std::string>> table, int64_t tail, int64_t head, int64_t size, int64_t max_size, int64_t proto_max_size, AlBox<H2HuffTable> huff, int64_t pending_upd, std::unordered_map<std::string, int64_t> static_names) {
-  return HpackCtx{std::move(table), std::move(tail), std::move(head), std::move(size), std::move(max_size), std::move(proto_max_size), std::move(huff), std::move(pending_upd), std::move(static_names)};
+[[nodiscard]] inline HpackCtx make_hpackctx(std::unordered_map<int64_t, std::pair<std::string, std::string>> table, int64_t tail, int64_t head, int64_t size, int64_t max_size, int64_t proto_max_size, AlBox<H2HuffTable> huff, int64_t pending_upd, std::unordered_map<std::string, int64_t> static_names, std::unordered_map<std::string, int64_t> by_name, std::unordered_map<std::string, std::unordered_map<std::string, int64_t>> by_pair) {
+  return HpackCtx{std::move(table), std::move(tail), std::move(head), std::move(size), std::move(max_size), std::move(proto_max_size), std::move(huff), std::move(pending_upd), std::move(static_names), std::move(by_name), std::move(by_pair)};
 }
 
 /// Internal result of decoding an HPACK header block (mirrors HpackDecodeRes).
@@ -1434,85 +1446,114 @@ struct HuffTrieAcc;
   };
 }
 
-/// Count how many Huffman symbols have each bit length 1..30.
+/// Count how many Huffman symbols have each bit length 1..30 in place.
 // local
+// !unique: counts: !i64-vec
 [[nodiscard]] std::vector<int64_t> huff_count_lens(std::vector<int64_t> lens, int64_t i, std::vector<int64_t> counts) {
   if (i >= int64_t{257}) {
     return counts;
   } else {
     const auto bl = al_at(lens, i);
-    const auto c1 = al_vec_set(counts, bl, al_fx_add(al_vec_ref(counts, bl), int64_t{1}));
+    const std::vector<int64_t> c1 = al_vec_set(counts, bl, al_fx_add(al_vec_ref(counts, bl), int64_t{1})); // !unique
     return huff_count_lens(lens, al_fx_add(i, int64_t{1}), c1);
   }
 }
 
-/// Compute the starting canonical Huffman code for each bit length 1..30.
+/// Compute the starting canonical Huffman code for each bit length 1..30 in place.
 // local
-[[nodiscard]] std::vector<int64_t> huff_next_codes(std::vector<int64_t> counts, int64_t bl, int64_t code, std::vector<int64_t> next_c) {
+// !unique: next_c: !i64-vec, -> !i64-vec
+[[nodiscard]] std::vector<int64_t> huff_next_codes(const std::vector<int64_t>& counts, int64_t bl, int64_t code, std::vector<int64_t> next_c) {
   if (bl > int64_t{30}) {
     return next_c;
   } else {
     const auto nc = al_shl(al_fx_add(code, al_vec_ref(counts, al_fx_sub(bl, int64_t{1}))), int64_t{1});
-    const auto next_c1 = al_vec_set(next_c, bl, nc);
+    const std::vector<int64_t> next_c1 = al_vec_set(next_c, bl, nc); // !unique
     return huff_next_codes(counts, al_fx_add(bl, int64_t{1}), nc, next_c1);
   }
 }
 
-/// Assign canonical Huffman codewords for symbols 0..256 in ascending symbol order.
+/// Assign canonical Huffman codewords for symbols 0..256 in ascending symbol order in place.
 // local
+// !unique: next_c: !i64-vec, codes: !i64-vec
 [[nodiscard]] std::vector<int64_t> huff_assign_codes(std::vector<int64_t> lens, std::vector<int64_t> next_c, int64_t i, std::vector<int64_t> codes) {
   if (i >= int64_t{257}) {
     return codes;
   } else {
     const auto bl = al_at(lens, i);
     const auto c = al_vec_ref(next_c, bl);
-    const auto codes1 = al_vec_set(codes, i, c);
-    const auto next_c1 = al_vec_set(next_c, bl, al_fx_add(c, int64_t{1}));
+    const std::vector<int64_t> codes1 = al_vec_set(codes, i, c); // !unique
+    const std::vector<int64_t> next_c1 = al_vec_set(next_c, bl, al_fx_add(c, int64_t{1})); // !unique
     return huff_assign_codes(lens, next_c1, al_fx_add(i, int64_t{1}), codes1);
   }
 }
 
-/// Insert one Huffman symbol codeword into the binary decode trie, returning updated HuffTrieAcc.
+/// Populate the 520-node Huffman decode trie in place across all 257 symbols (self-tail, zero COW).
 // local
-[[nodiscard]] HuffTrieAcc huff_trie_insert_bits(std::vector<int64_t> left, std::vector<int64_t> right, std::vector<int64_t> syms, int64_t node, int64_t code, int64_t bit_idx, int64_t sym, int64_t alloc) {
-  if (bit_idx < int64_t{0}) {
-    return make_hufftrieacc(left, right, al_vec_set(syms, node, sym), alloc);
+// !unique: left: !i64-vec, right: !i64-vec, syms: !i64-vec
+[[nodiscard]] H2HuffTable huff_trie_build(std::vector<int64_t> codes, std::vector<int64_t> lens, std::vector<int64_t> left, std::vector<int64_t> right, std::vector<int64_t> syms, int64_t i, int64_t node, int64_t code, int64_t bit_idx, int64_t alloc) {
+  if (i >= int64_t{257}) {
+    return make_h2hufftable(codes, lens, left, right, syms);
+  } else if (bit_idx < int64_t{0}) {
+    const std::vector<int64_t> syms1 = al_vec_set(syms, node, i); // !unique
+    const auto ni = al_fx_add(i, int64_t{1});
+    if (ni >= int64_t{257}) {
+      return make_h2hufftable(codes, lens, left, right, syms1);
+    } else {
+      return huff_trie_build(
+        codes,
+        lens,
+        left,
+        right,
+        syms1,
+        ni,
+        int64_t{0},
+        al_vec_ref(codes, ni),
+        al_fx_sub(al_at(lens, ni), int64_t{1}),
+        alloc
+      );
+    }
   } else {
     const auto b = (al_shr(code, bit_idx) & int64_t{1});
     const auto child = al_if((b == int64_t{0}), [&]() { return al_vec_ref(left, node); }, [&]() { return al_vec_ref(right, node); });
     if (child >= int64_t{0}) {
-      return huff_trie_insert_bits(
+      return huff_trie_build(
+        codes,
+        lens,
         left,
         right,
         syms,
+        i,
         child,
         code,
         al_fx_sub(bit_idx, int64_t{1}),
-        sym,
         alloc
       );
     } else {
       const auto nn = alloc;
       if (b == int64_t{0}) {
-        return huff_trie_insert_bits(
+        return huff_trie_build(
+          codes,
+          lens,
           al_vec_set(left, node, nn),
           right,
           syms,
+          i,
           nn,
           code,
           al_fx_sub(bit_idx, int64_t{1}),
-          sym,
           al_fx_add(alloc, int64_t{1})
         );
       } else {
-        return huff_trie_insert_bits(
+        return huff_trie_build(
+          codes,
+          lens,
           left,
           al_vec_set(right, node, nn),
           syms,
+          i,
           nn,
           code,
           al_fx_sub(bit_idx, int64_t{1}),
-          sym,
           al_fx_add(alloc, int64_t{1})
         );
       }
@@ -1520,56 +1561,30 @@ struct HuffTrieAcc;
   }
 }
 
-/// Populate the Huffman decode trie for all 257 symbols (0..255 + EOS=256).
-// local
-[[nodiscard]] HuffTrieAcc huff_trie_build(std::vector<int64_t> codes, std::vector<int64_t> lens, std::vector<int64_t> left, std::vector<int64_t> right, std::vector<int64_t> syms, int64_t i, int64_t alloc) {
-  if (i >= int64_t{257}) {
-    return make_hufftrieacc(left, right, syms, alloc);
-  } else {
-    const auto acc1 = huff_trie_insert_bits(
-      left,
-      right,
-      syms,
-      int64_t{0},
-      al_vec_ref(codes, i),
-      al_fx_sub(al_at(lens, i), int64_t{1}),
-      i,
-      alloc
-    );
-    return huff_trie_build(
-      codes,
-      lens,
-      acc1.left,
-      acc1.right,
-      acc1.syms,
-      al_fx_add(i, int64_t{1}),
-      acc1.alloc
-    );
-  }
-}
-
-/// Construct the complete RFC 7541 Appendix B Huffman encode and decode tables.
+/// Construct the complete RFC 7541 Appendix B Huffman encode and decode tables with zero COW copies.
 // local
 [[nodiscard]] H2HuffTable build_huff_table() {
   const auto lens = huff_bitlens_vec();
   const auto counts = huff_count_lens(lens, int64_t{0}, al_i64_vec_make(int64_t{32}, int64_t{0}));
-  const auto next_c = huff_next_codes(
+  const std::vector<int64_t> next_c = huff_next_codes(
     counts,
     int64_t{1},
     int64_t{0},
     al_i64_vec_make(int64_t{32}, int64_t{0})
-  );
+  ); // !unique
   const auto codes = huff_assign_codes(lens, next_c, int64_t{0}, al_i64_vec_make(int64_t{257}, int64_t{0}));
-  const auto tacc = huff_trie_build(
+  return huff_trie_build(
     codes,
     lens,
     al_i64_vec_make(int64_t{520}, int64_t{-1}),
     al_i64_vec_make(int64_t{520}, int64_t{-1}),
     al_i64_vec_make(int64_t{520}, int64_t{-1}),
     int64_t{0},
+    int64_t{0},
+    al_at_c<0>(codes),
+    al_fx_sub(al_at_c<0>(lens), int64_t{1}),
     int64_t{1}
   );
-  return make_h2hufftable(codes, lens, tacc.left, tacc.right, tacc.syms);
 }
 
 /// Drain the up-to-four trailing bytes (lowest byte first) and join output once.
@@ -1927,26 +1942,52 @@ struct HuffTrieAcc;
     msz,
     build_huff_table(),
     int64_t{-1},
-    hpack_index_names(int64_t{61}, {})
+    hpack_index_names(int64_t{61}, {}),
+    AlMap{},
+    AlMap{}
   );
 }
 
-/// Evict oldest entries in O(1) per evicted entry until dynamic table size fits within target-max;
-/// emptying the table resets sequence indices to 0 in O(1) to prevent O(N^2) churn and 61-bit growth.
+/// Drop an evicted entry's reverse-index binding from by-pair when seq is still the newest binding.
 // local
-[[nodiscard]] std::tuple<std::unordered_map<int64_t, std::pair<std::string, std::string>>, int64_t, int64_t, int64_t> hpack_evict(std::unordered_map<int64_t, std::pair<std::string, std::string>> tbl, int64_t tail, int64_t head, int64_t sz, int64_t target_max) {
+[[nodiscard]] std::unordered_map<std::string, std::unordered_map<std::string, int64_t>> hpack_unindex_pair(std::unordered_map<std::string, std::unordered_map<std::string, int64_t>> bp, std::string name, std::string val, int64_t seq) {
+  if (!(al_has(bp, name))) {
+    return bp;
+  } else {
+    const auto vm = al_get(bp, name);
+    if (!(al_map_get_or(vm, val, int64_t{-1}) == seq)) {
+      return bp;
+    } else {
+      const auto vm1 = al_del(vm, val);
+      if (al_len(vm1) == int64_t{0}) {
+        return al_del(bp, name);
+      } else {
+        return al_put(bp, name, vm1);
+      }
+    }
+  }
+}
+
+/// Evict oldest entries in O(1) per evicted entry until dynamic table size fits within target-max;
+/// emptying the table resets sequence indices and reverse maps to empty in O(1).
+// local
+[[nodiscard]] std::tuple<std::unordered_map<int64_t, std::pair<std::string, std::string>>, std::unordered_map<std::string, int64_t>, std::unordered_map<std::string, std::unordered_map<std::string, int64_t>>, int64_t, int64_t, int64_t> hpack_evict(std::unordered_map<int64_t, std::pair<std::string, std::string>> tbl, std::unordered_map<std::string, int64_t> bn, std::unordered_map<std::string, std::unordered_map<std::string, int64_t>> bp, int64_t tail, int64_t head, int64_t sz, int64_t target_max) {
   if ((target_max <= int64_t{0}) || (tail >= head)) {
-    return std::make_tuple({}, int64_t{0}, int64_t{0}, int64_t{0});
+    return std::make_tuple({}, {}, {}, int64_t{0}, int64_t{0}, int64_t{0});
   } else if (sz <= target_max) {
-    return std::make_tuple(tbl, tail, head, sz);
+    return std::make_tuple(tbl, bn, bp, tail, head, sz);
   } else {
     const auto old = al_get(tbl, tail);
-    const auto esz = hpack_entry_size(al_head(old), al_tail(old));
+    const auto on = al_head(old);
+    const auto ov = al_tail(old);
+    const auto esz = hpack_entry_size(on, ov);
     const auto ntail = al_fx_add(tail, int64_t{1});
     if (ntail >= head) {
-      return std::make_tuple({}, int64_t{0}, int64_t{0}, int64_t{0});
+      return std::make_tuple({}, {}, {}, int64_t{0}, int64_t{0}, int64_t{0});
     } else {
-      return hpack_evict(al_del(tbl, tail), ntail, head, al_fx_sub(sz, esz), target_max);
+      const auto bn1 = al_if((al_map_get_or(bn, on, int64_t{-1}) == tail), [&]() { return al_del(bn, on); }, [&]() { return bn; });
+      const auto bp1 = hpack_unindex_pair(bp, on, ov, tail);
+      return hpack_evict(al_del(tbl, tail), bn1, bp1, ntail, head, al_fx_sub(sz, esz), target_max);
     }
   }
 }
@@ -1954,7 +1995,7 @@ struct HuffTrieAcc;
 /// Update the HPACK context's active max dynamic table size (clamped >= 0), evicting entries as needed.
 [[nodiscard]] HpackCtx acr_h2_hpack_set_max_size(HpackCtx ctx, int64_t new_max) {
   const auto nm = ((new_max < int64_t{0}) ? int64_t{0} : new_max);
-  const auto [tbl, tail, head, sz] = hpack_evict(ctx.table, ctx.tail, ctx.head, ctx.size, nm);
+  const auto [tbl, bn, bp, tail, head, sz] = hpack_evict(ctx.table, ctx.by_name, ctx.by_pair, ctx.tail, ctx.head, ctx.size, nm);
   return make_hpackctx(
     tbl,
     tail,
@@ -1964,7 +2005,9 @@ struct HuffTrieAcc;
     ctx.proto_max_size,
     ctx.huff,
     ctx.pending_upd,
-    ctx.static_names
+    ctx.static_names,
+    bn,
+    bp
   );
 }
 
@@ -1975,13 +2018,26 @@ struct HuffTrieAcc;
   const auto old_max = ctx.max_size;
   const auto eff_max = fx_min(old_max, pm);
   const auto pend = al_if((eff_max == old_max), [&]() { return ctx.pending_upd; }, [&]() { return eff_max; });
-  const auto [tbl, tail, head, sz] = hpack_evict(ctx.table, ctx.tail, ctx.head, ctx.size, eff_max);
-  return make_hpackctx(tbl, tail, head, sz, eff_max, pm, ctx.huff, pend, ctx.static_names);
+  const auto [tbl, bn, bp, tail, head, sz] = hpack_evict(ctx.table, ctx.by_name, ctx.by_pair, ctx.tail, ctx.head, ctx.size, eff_max);
+  return make_hpackctx(
+    tbl,
+    tail,
+    head,
+    sz,
+    eff_max,
+    pm,
+    ctx.huff,
+    pend,
+    ctx.static_names,
+    bn,
+    bp
+  );
 }
 
-/// Insert (name . val) at the front of the HPACK dynamic table per RFC 7541 Section 4.4 in amortized O(1).
+/// Insert (name . val) at the front of the HPACK dynamic table per RFC 7541 Section 4.4 in amortized O(1);
+/// idx maintains the encoder-only reverse maps (decoder inserts skip them; bindings always name live entries).
 // local
-[[nodiscard]] HpackCtx hpack_insert(HpackCtx ctx, std::string name, std::string val) {
+[[nodiscard]] HpackCtx hpack_insert(HpackCtx ctx, std::string name, std::string val, bool idx) {
   const auto esz = hpack_entry_size(name, val);
   const auto msz = ctx.max_size;
   const auto pmsz = ctx.proto_max_size;
@@ -1996,10 +2052,21 @@ struct HuffTrieAcc;
       pmsz,
       ht,
       ctx.pending_upd,
-      ctx.static_names
+      ctx.static_names,
+      AlMap{},
+      AlMap{}
     );
   } else {
-    const auto [tbl, tail, head, sz] = hpack_evict(ctx.table, ctx.tail, ctx.head, ctx.size, al_fx_sub(msz, esz));
+    const auto [tbl, bn, bp, tail, head, sz] = hpack_evict(
+      ctx.table,
+      ctx.by_name,
+      ctx.by_pair,
+      ctx.tail,
+      ctx.head,
+      ctx.size,
+      al_fx_sub(msz, esz)
+    );
+    const auto bp1 = al_if(idx, [&]() { return al_put(bp, name, al_put(al_if(al_has(bp, name), [&]() { return al_get(bp, name); }, [&]() { return AlMap{}; }), val, head)); }, [&]() { return bp; });
     return make_hpackctx(
       al_put(tbl, head, al_cons(name, val)),
       tail,
@@ -2009,7 +2076,9 @@ struct HuffTrieAcc;
       pmsz,
       ht,
       ctx.pending_upd,
-      ctx.static_names
+      ctx.static_names,
+      al_if(idx, [&]() { return al_put(bn, name, head); }, [&]() { return bn; }),
+      bp1
     );
   }
 }
@@ -2050,42 +2119,27 @@ struct HuffTrieAcc;
   }
 }
 
-/// Search dynamic table entries from seq down to tail (newest first) for exact or name-only match.
+/// Look up (name, val) or name-only in dynamic reverse maps in O(1), preferring static name index first.
 // local
-[[nodiscard]] std::pair<int64_t, bool> hpack_find_dynamic(std::unordered_map<int64_t, std::pair<std::string, std::string>> tbl, int64_t seq, int64_t tail, std::string name, std::string val, int64_t idx, int64_t name_idx) {
-  if (seq < tail) {
-    return std::pair<int64_t, bool>{name_idx, nullptr};
+[[nodiscard]] std::pair<int64_t, bool> hpack_find_dynamic(HpackCtx ctx, std::string name, std::string val, int64_t first) {
+  const auto head1 = al_fx_sub(ctx.head, int64_t{1});
+  const auto bp = ctx.by_pair;
+  const auto pseq = al_if(al_has(bp, name), [&]() { return al_map_get_or(al_get(bp, name), val, int64_t{-1}); }, [&]() { return int64_t{-1}; });
+  if (pseq >= int64_t{0}) {
+    return std::pair<int64_t, bool>{al_fx_add(int64_t{62}, al_fx_sub(head1, pseq)), true};
+  } else if (first > int64_t{0}) {
+    return std::pair<int64_t, bool>{first, nullptr};
   } else {
-    const auto e = al_get(tbl, seq);
-    if (al_equal(al_head(e), name)) {
-      if (al_equal(al_tail(e), val)) {
-        return std::pair<int64_t, bool>{idx, true};
-      } else {
-        return hpack_find_dynamic(
-          tbl,
-          al_fx_sub(seq, int64_t{1}),
-          tail,
-          name,
-          val,
-          al_fx_add(idx, int64_t{1}),
-          ((name_idx == int64_t{0}) ? idx : name_idx)
-        );
-      }
+    const auto nseq = al_map_get_or(ctx.by_name, name, int64_t{-1});
+    if (nseq >= int64_t{0}) {
+      return std::pair<int64_t, bool>{al_fx_add(int64_t{62}, al_fx_sub(head1, nseq)), nullptr};
     } else {
-      return hpack_find_dynamic(
-        tbl,
-        al_fx_sub(seq, int64_t{1}),
-        tail,
-        name,
-        val,
-        al_fx_add(idx, int64_t{1}),
-        name_idx
-      );
+      return std::pair<int64_t, bool>{int64_t{0}, nullptr};
     }
   }
 }
 
-/// Search static then dynamic table for (name . val), returning (cons index exact-match-p).
+/// Search static then dynamic table for (name . val) in O(1), returning (cons index exact-match-p).
 // local
 [[nodiscard]] std::pair<int64_t, bool> hpack_find(HpackCtx ctx, std::string name, std::string val) {
   const auto first = al_map_get_or(ctx.static_names, name, int64_t{0});
@@ -2093,15 +2147,7 @@ struct HuffTrieAcc;
   if (exact > int64_t{0}) {
     return std::pair<int64_t, bool>{exact, true};
   } else {
-    return hpack_find_dynamic(
-      ctx.table,
-      al_fx_sub(ctx.head, int64_t{1}),
-      ctx.tail,
-      name,
-      val,
-      int64_t{62},
-      first
-    );
+    return hpack_find_dynamic(ctx, name, val, first);
   }
 }
 
@@ -2139,12 +2185,12 @@ struct HuffTrieAcc;
         use_huffman,
         al_cons(acr_h2_hpack_int_encode(idx, int64_t{64}, int64_t{6}), acc)
       );
-      const auto ctx1 = hpack_insert(ctx, name, val);
+      const auto ctx1 = hpack_insert(ctx, name, val, true);
       return hpack_encode_loop(ctx1, al_tail(hdrs), use_huffman, chunks);
     } else {
       const auto name_chunks = hpack_encode_str(ht, name, use_huffman, al_cons(al_bytes_byte(int64_t{64}), acc));
       const auto chunks = hpack_encode_str(ht, val, use_huffman, name_chunks);
-      const auto ctx1 = hpack_insert(ctx, name, val);
+      const auto ctx1 = hpack_insert(ctx, name, val, true);
       return hpack_encode_loop(ctx1, al_tail(hdrs), use_huffman, chunks);
     }
   }
@@ -2165,7 +2211,9 @@ struct HuffTrieAcc;
       ctx.proto_max_size,
       ctx.huff,
       int64_t{-1},
-      ctx.static_names
+      ctx.static_names,
+      ctx.by_name,
+      ctx.by_pair
     );
     return hpack_encode_loop(
       ctx1,
@@ -2367,7 +2415,7 @@ struct HuffTrieAcc;
           return HpDecErr{hpack_list_err()};
         } else {
           return hpack_decode_loop(
-            al_if(al_truthy(do_index), [&]() { return hpack_insert(ctx, name, val); }, [&]() { return ctx; }),
+            al_if(al_truthy(do_index), [&]() { return hpack_insert(ctx, name, val, false); }, [&]() { return ctx; }),
             block,
             p2,
             blen,

@@ -157,7 +157,11 @@
 
   ;; Round n up to a power of two within [16, max-cap], capping at 2^59 so left-shift never wraps 61-bit fixnums.
   (def- pow2-loop ((n i64) (p i64) (max-cap i64)) -> i64
-    (if (or (fx>= p n) (fx>= p max-cap) (fx>= p 576460752303423488)) p (pow2-loop n (fxshl p 1) max-cap)))
+    (if (or (fx>= p n) (fx>= p max-cap) (fx>= p 576460752303423488))
+      p
+      (let* ((hi (if (fx< max-cap 576460752303423488) max-cap 576460752303423488))
+             (lim (if (fx< n hi) n hi)))
+        (fxshl 1 (fx- 64 (i64-clz (fx- lim 1)))))))
 
   ;; Compute a valid power-of-two table capacity in [16, min(max-cap, 2^59)].
   (def ets-pow2-cap ((n i64) (max-cap i64)) -> i64

@@ -304,7 +304,9 @@ func pow2Loop(n int64, p int64, maxCap int64) int64 {
 	if ((p >= n) || (p >= maxCap) || (p >= 576460752303423488)) {
 		return p
 	} else {
-		return pow2Loop(n, alWrap(alShl(p, 1)), maxCap)
+		hi := func() any { if (maxCap < 576460752303423488) { return maxCap }; return 576460752303423488 }()
+		lim := func() any { if (n < hi) { return n }; return hi }()
+		return alWrap(alShl(1, alWrap((64 - i64Clz(alWrap((lim - 1)))))))
 	}
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 129 fns, 23 structs | 79 effectful]
+// [Alien pure view (go) | 130 fns, 23 structs | 79 effectful]
 // effects: spawn=5
 package acr_reload
 
@@ -3551,16 +3551,25 @@ func makeFleetitem[S any, Q any, R any, K any, X any](worker ReloadSrvPid[S, Q, 
 	return FleetItem[S, Q, R, K, X]{Worker: worker, Reserved: reserved, Upgrade: upgrade, Error: error}
 }
 
-// True when some pid occurs twice in the worker list.
+// Scan workers against seen map in O(N) to detect duplicate pids.
 // local
-func fleetDupP[S any, Q any, R any, K any, X any](workers []ReloadSrvPid[S, Q, R, K, X]) bool {
+func fleetDupGo[S any, Q any, R any, K any, X any](workers []ReloadSrvPid[S, Q, R, K, X], seen map[ReloadSrvPid[S, Q, R, K, X]]bool) bool {
 	if (workers == nil) {
 		return nil
-	} else if alTruthy(member(alHead(workers), alTail(workers))) {
-		return true
 	} else {
-		return fleetDupP(alTail(workers))
+		w := alHead(workers)
+		if alHas(seen, w) {
+			return true
+		} else {
+			return fleetDupGo(alTail(workers), alPut(seen, w, true))
+		}
 	}
+}
+
+// True when some pid occurs twice in the worker list in O(N).
+// local
+func fleetDupP[S any, Q any, R any, K any, X any](workers []ReloadSrvPid[S, Q, R, K, X]) bool {
+	return fleetDupGo(workers, map[any]any{})
 }
 
 // Reserve and query every worker before starting migration; nil status is a failure, not a skip.

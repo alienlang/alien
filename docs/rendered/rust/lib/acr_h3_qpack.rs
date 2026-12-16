@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 79 fns, 6 structs | 0 effectful]
+// [Alien pure view (rust) | 103 fns, 6 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -760,22 +760,280 @@ pub mod acr_h3_qpack {
         cons(qpack_static_name(i), qpack_static_val(i))
     }
 
-    /// Linear scan of static table entries from i..98; returns matching index or -1.
+    /// Match a single static index against optional value.
     // local
-    fn st_find_loop(name: String, value: String, want_value: bool, i: i64) -> i64 {
-        if (i >= 99) {
-            -1
-        } else if ((qpack_static_name(i) == name) &&
-            ((!al_truthy(&(want_value))) || (qpack_static_val(i) == value))) {
-            i
+    fn st_match_one(idx: i64, value: String, want_value: bool) -> i64 {
+        if ((!al_truthy(&(want_value))) || (qpack_static_val(idx) == value)) {
+            idx
         } else {
-            st_find_loop(name, value, want_value, al_wrap((i + 1)))
+            -1
         }
     }
 
-    /// Find first static table entry matching name (and value when want-value), or -1.
+    /// Scan a small contiguous static-table range [lo..hi] for an exact value match (returns lo immediately when not want-value).
+    // local
+    fn st_match_span(lo: i64, hi: i64, value: String, want_value: bool) -> i64 {
+        if (!al_truthy(&(want_value))) {
+            lo
+        } else if (lo > hi) {
+            -1
+        } else if (qpack_static_val(lo) == value) {
+            lo
+        } else {
+            st_match_span(al_wrap((lo + 1)), hi, value, want_value)
+        }
+    }
+
+    /// O(1) dispatch for static pseudo-headers (`:` = 58).
+    // local
+    fn st_find_colon(name: String, value: String, want_value: bool) -> i64 {
+        if (name == ":status") {
+            if (!al_truthy(&(want_value))) {
+                24
+            } else {
+                let r = st_match_span(24, 28, value, true);
+                if (r >= 0) {
+                    r
+                } else {
+                    st_match_span(63, 71, value, true)
+                }
+            }
+        } else if (name == ":method") {
+            st_match_span(15, 21, value, want_value)
+        } else if (name == ":path") {
+            st_match_one(1, value, want_value)
+        } else if (name == ":scheme") {
+            st_match_span(22, 23, value, want_value)
+        } else if (name == ":authority") {
+            st_match_one(0, value, want_value)
+        } else {
+            -1
+        }
+    }
+
+    /// O(1) dispatch for static headers starting with 'a' (97).
+    // local
+    fn st_find_a(name: String, value: String, want_value: bool) -> i64 {
+        if (name == "accept") {
+            st_match_span(29, 30, value, want_value)
+        } else if (name == "accept-encoding") {
+            st_match_one(31, value, want_value)
+        } else if (name == "accept-ranges") {
+            st_match_one(32, value, want_value)
+        } else if (name == "accept-language") {
+            st_match_one(72, value, want_value)
+        } else if (name == "age") {
+            st_match_one(2, value, want_value)
+        } else if (name == "alt-svc") {
+            st_match_one(83, value, want_value)
+        } else if (name == "authorization") {
+            st_match_one(84, value, want_value)
+        } else if (name == "access-control-allow-origin") {
+            st_match_one(35, value, want_value)
+        } else if (name == "access-control-allow-headers") {
+            if (!al_truthy(&(want_value))) {
+                33
+            } else {
+                let r = st_match_span(33, 34, value, true);
+                if (r >= 0) {
+                    r
+                } else {
+                    st_match_one(75, value, true)
+                }
+            }
+        } else if (name == "access-control-allow-credentials") {
+            st_match_span(73, 74, value, want_value)
+        } else if (name == "access-control-allow-methods") {
+            st_match_span(76, 78, value, want_value)
+        } else if (name == "access-control-expose-headers") {
+            st_match_one(79, value, want_value)
+        } else if (name == "access-control-request-headers") {
+            st_match_one(80, value, want_value)
+        } else if (name == "access-control-request-method") {
+            st_match_span(81, 82, value, want_value)
+        } else {
+            -1
+        }
+    }
+
+    /// O(1) dispatch for static headers starting with 'c' (99).
+    // local
+    fn st_find_c(name: String, value: String, want_value: bool) -> i64 {
+        if (name == "content-type") {
+            if (!al_truthy(&(want_value))) {
+                44
+            } else if (value.len() == 0) {
+                -1
+            } else {
+                match al_at(value, 0) {
+                    97 => {
+                        st_match_span(44, 47, value, true)
+                    }
+                    105 => {
+                        st_match_span(48, 50, value, true)
+                    }
+                    116 => {
+                        st_match_span(51, 54, value, true)
+                    }
+                    _ => {
+                        -1
+                    }
+                }
+            }
+        } else if (name == "content-length") {
+            st_match_one(4, value, want_value)
+        } else if (name == "cache-control") {
+            st_match_span(36, 41, value, want_value)
+        } else if (name == "content-encoding") {
+            st_match_span(42, 43, value, want_value)
+        } else if (name == "cookie") {
+            st_match_one(5, value, want_value)
+        } else if (name == "content-disposition") {
+            st_match_one(3, value, want_value)
+        } else if (name == "content-security-policy") {
+            st_match_one(85, value, want_value)
+        } else {
+            -1
+        }
+    }
+
+    /// Find first static table entry matching name (and value when want-value) in O(1), or -1.
     pub fn qpack_static_find(name: String, value: String, want_value: bool) -> i64 {
-        st_find_loop(name, value, want_value, 0)
+        if (name.len() == 0) {
+            -1
+        } else {
+            match al_at(name, 0) {
+                58 => {
+                    st_find_colon(name, value, want_value)
+                }
+                97 => {
+                    st_find_a(name, value, want_value)
+                }
+                99 => {
+                    st_find_c(name, value, want_value)
+                }
+                100 => {
+                    if (name == "date") {
+                        st_match_one(6, value, want_value)
+                    } else {
+                        -1
+                    }
+                }
+                101 => {
+                    if (name == "etag") {
+                        st_match_one(7, value, want_value)
+                    } else if (name == "early-data") {
+                        st_match_one(86, value, want_value)
+                    } else if (name == "expect-ct") {
+                        st_match_one(87, value, want_value)
+                    } else {
+                        -1
+                    }
+                }
+                102 => {
+                    if (name == "forwarded") {
+                        st_match_one(88, value, want_value)
+                    } else {
+                        -1
+                    }
+                }
+                105 => {
+                    if (name == "if-modified-since") {
+                        st_match_one(8, value, want_value)
+                    } else if (name == "if-none-match") {
+                        st_match_one(9, value, want_value)
+                    } else if (name == "if-range") {
+                        st_match_one(89, value, want_value)
+                    } else {
+                        -1
+                    }
+                }
+                108 => {
+                    if (name == "last-modified") {
+                        st_match_one(10, value, want_value)
+                    } else if (name == "link") {
+                        st_match_one(11, value, want_value)
+                    } else if (name == "location") {
+                        st_match_one(12, value, want_value)
+                    } else {
+                        -1
+                    }
+                }
+                111 => {
+                    if (name == "origin") {
+                        st_match_one(90, value, want_value)
+                    } else {
+                        -1
+                    }
+                }
+                112 => {
+                    if (name == "purpose") {
+                        st_match_one(91, value, want_value)
+                    } else {
+                        -1
+                    }
+                }
+                114 => {
+                    if (name == "referer") {
+                        st_match_one(13, value, want_value)
+                    } else if (name == "range") {
+                        st_match_one(55, value, want_value)
+                    } else {
+                        -1
+                    }
+                }
+                115 => {
+                    if (name == "set-cookie") {
+                        st_match_one(14, value, want_value)
+                    } else if (name == "strict-transport-security") {
+                        st_match_span(56, 58, value, want_value)
+                    } else if (name == "server") {
+                        st_match_one(92, value, want_value)
+                    } else {
+                        -1
+                    }
+                }
+                116 => {
+                    if (name == "timing-allow-origin") {
+                        st_match_one(93, value, want_value)
+                    } else {
+                        -1
+                    }
+                }
+                117 => {
+                    if (name == "upgrade-insecure-requests") {
+                        st_match_one(94, value, want_value)
+                    } else if (name == "user-agent") {
+                        st_match_one(95, value, want_value)
+                    } else {
+                        -1
+                    }
+                }
+                118 => {
+                    if (name == "vary") {
+                        st_match_span(59, 60, value, want_value)
+                    } else {
+                        -1
+                    }
+                }
+                120 => {
+                    if (name == "x-content-type-options") {
+                        st_match_one(61, value, want_value)
+                    } else if (name == "x-xss-protection") {
+                        st_match_one(62, value, want_value)
+                    } else if (name == "x-forwarded-for") {
+                        st_match_one(96, value, want_value)
+                    } else if (name == "x-frame-options") {
+                        st_match_span(97, 98, value, want_value)
+                    } else {
+                        -1
+                    }
+                }
+                _ => {
+                    -1
+                }
+            }
+        }
     }
 
     /// One entry stored in the QPACK dynamic table with its RFC 9204 Section 3.2.1 byte size.
@@ -801,10 +1059,8 @@ pub mod acr_h3_qpack {
         QpackSecRef { ric, min_ref }
     }
 
-    /// QPACK dynamic table state: FIFO ring indexed by absolute insert count, peer's advertised
-    /// SETTINGS_QPACK_MAX_TABLE_CAPACITY (for MaxEntries), per-stream unacknowledged refs with a running
-    /// section count, and Huffman table.
-    pub struct QpackTable {
+    /// Internal QPACK dynamic table state with O(1) reverse lookup indexes by-name and by-pair.
+    pub struct QpackTableRaw {
         pub max_cap: i64,
         pub peer_max_cap: i64,
         pub cap: i64,
@@ -817,10 +1073,148 @@ pub mod acr_h3_qpack {
         pub unacked: HashMap<i64, Vec<QpackSecRef>>,
         pub unacked_count: i64,
         pub huff: huff::Hufftable,
+        pub by_name: HashMap<String, i64>,
+        pub by_pair: HashMap<String, HashMap<String, i64>>,
     }
 
+    pub fn make_qpacktableraw(max_cap: i64, peer_max_cap: i64, cap: i64, size: i64, insert_count: i64, dropped_count: i64, known_received: i64, max_blocked: i64, entries: HashMap<i64, QpackEntry>, unacked: HashMap<i64, Vec<QpackSecRef>>, unacked_count: i64, huff: huff::Hufftable, by_name: HashMap<String, i64>, by_pair: HashMap<String, HashMap<String, i64>>) -> QpackTableRaw {
+        QpackTableRaw { max_cap, peer_max_cap, cap, size, insert_count, dropped_count, known_received, max_blocked, entries, unacked, unacked_count, huff, by_name, by_pair }
+    }
+
+    /// Public QPACK dynamic table type alias preserving the 12-argument make-qpacktable and accessor API.
+    pub type QpackTable = QpackTableRaw;
+
+    /// Populate reverse lookup maps from an initial entries map in ascending abs-idx order.
+    // local
+    fn index_entries_loop(entries: HashMap<i64, QpackEntry>, ks: Vec<i64>, bn: HashMap<String, i64>, bp: HashMap<String, HashMap<String, i64>>) -> (HashMap<String, i64>, HashMap<String, HashMap<String, i64>>) {
+        if ks.is_none() {
+            cons(bn, bp)
+        } else {
+            let k = head(ks);
+            let e = entries.get(k);
+            let nm = qpackentry_name(e);
+            let vl = qpackentry_value(e);
+            let vm = (if bp.contains_key(nm) { bp.get(nm) } else { HashMap::new() });
+            index_entries_loop(entries, tail(ks), map_put(bn, nm, k), map_put(bp, nm, map_put(vm, vl, k)))
+        }
+    }
+
+    /// Construct a QpackTable from its 12 public fields, building reverse maps if entries is non-empty.
     pub fn make_qpacktable(max_cap: i64, peer_max_cap: i64, cap: i64, size: i64, insert_count: i64, dropped_count: i64, known_received: i64, max_blocked: i64, entries: HashMap<i64, QpackEntry>, unacked: HashMap<i64, Vec<QpackSecRef>>, unacked_count: i64, huff: huff::Hufftable) -> QpackTable {
-        QpackTable { max_cap, peer_max_cap, cap, size, insert_count, dropped_count, known_received, max_blocked, entries, unacked, unacked_count, huff }
+        if (entries.len() == 0) {
+            make_qpacktableraw(
+                max_cap,
+                peer_max_cap,
+                cap,
+                size,
+                insert_count,
+                dropped_count,
+                known_received,
+                max_blocked,
+                entries,
+                unacked,
+                unacked_count,
+                huff,
+                HashMap::new(),
+                HashMap::new()
+            )
+        } else {
+            let idx = index_entries_loop(entries, map_keys(entries), HashMap::new(), HashMap::new());
+            make_qpacktableraw(
+                max_cap,
+                peer_max_cap,
+                cap,
+                size,
+                insert_count,
+                dropped_count,
+                known_received,
+                max_blocked,
+                entries,
+                unacked,
+                unacked_count,
+                huff,
+                head(idx),
+                tail(idx)
+            )
+        }
+    }
+
+    /// Public field accessors of QpackTable.
+    pub fn qpacktable_max_cap(t: QpackTable) -> i64 {
+        qpacktableraw_max_cap(t)
+    }
+
+    /// Public accessor for peer-max-cap.
+    pub fn qpacktable_peer_max_cap(t: QpackTable) -> i64 {
+        qpacktableraw_peer_max_cap(t)
+    }
+
+    /// Public accessor for active cap.
+    pub fn qpacktable_cap(t: QpackTable) -> i64 {
+        qpacktableraw_cap(t)
+    }
+
+    /// Public accessor for byte size.
+    pub fn qpacktable_size(t: QpackTable) -> i64 {
+        qpacktableraw_size(t)
+    }
+
+    /// Public accessor for insert-count.
+    pub fn qpacktable_insert_count(t: QpackTable) -> i64 {
+        qpacktableraw_insert_count(t)
+    }
+
+    /// Public accessor for dropped-count.
+    pub fn qpacktable_dropped_count(t: QpackTable) -> i64 {
+        qpacktableraw_dropped_count(t)
+    }
+
+    /// Public accessor for known-received.
+    pub fn qpacktable_known_received(t: QpackTable) -> i64 {
+        qpacktableraw_known_received(t)
+    }
+
+    /// Public accessor for max-blocked.
+    pub fn qpacktable_max_blocked(t: QpackTable) -> i64 {
+        qpacktableraw_max_blocked(t)
+    }
+
+    /// Public accessor for entries map.
+    pub fn qpacktable_entries(t: QpackTable) -> HashMap<i64, QpackEntry> {
+        qpacktableraw_entries(t)
+    }
+
+    /// Public accessor for unacked stream section refs.
+    pub fn qpacktable_unacked(t: QpackTable) -> HashMap<i64, Vec<QpackSecRef>> {
+        qpacktableraw_unacked(t)
+    }
+
+    /// Public accessor for unacked section count.
+    pub fn qpacktable_unacked_count(t: QpackTable) -> i64 {
+        qpacktableraw_unacked_count(t)
+    }
+
+    /// Public accessor for Huffman table.
+    pub fn qpacktable_huff(t: QpackTable) -> huff::Hufftable {
+        qpacktableraw_huff(t)
+    }
+
+    /// Internal updater for unacked map.
+    // local
+    fn qpacktable_with_unacked(t: QpackTable, u: HashMap<i64, Vec<QpackSecRef>>) -> QpackTable {
+        qpacktableraw_with_unacked(t, u)
+    }
+
+    /// Internal updater for known-received count.
+    // local
+    fn qpacktable_with_known_received(t: QpackTable, kr: i64) -> QpackTable {
+        qpacktableraw_with_known_received(t, kr)
+    }
+
+    /// Internal updater for unacked section count.
+    // local
+    fn qpacktable_with_unacked_count(t: QpackTable, uc: i64) -> QpackTable {
+        qpacktableraw_with_unacked_count(t, uc)
     }
 
     /// Result of applying an encoder or decoder unidirectional stream buffer.
@@ -867,7 +1261,7 @@ pub mod acr_h3_qpack {
     pub fn qpack_table_new(max_cap: i64, max_blocked: i64) -> QpackTable {
         let mc = (if (max_cap < 0) { 0 } else { (if (max_cap > hard_max_table_cap()) { hard_max_table_cap() } else { max_cap }) });
         let mb = (if (max_blocked < 0) { 0 } else { (if (max_blocked > 1024) { 1024 } else { max_blocked }) });
-        make_qpacktable(
+        make_qpacktableraw(
             mc,
             mc,
             0,
@@ -879,7 +1273,9 @@ pub mod acr_h3_qpack {
             HashMap::new(),
             HashMap::new(),
             0,
-            huff::acr_huff_build_table()
+            huff::acr_huff_build_table(),
+            HashMap::new(),
+            HashMap::new()
         )
     }
 
@@ -893,7 +1289,7 @@ pub mod acr_h3_qpack {
             let lim = (if (pmc < hard_max_table_cap()) { pmc } else { hard_max_table_cap() });
             let ec = (if (eff_cap > lim) { lim } else { eff_cap });
             let mb = (if (max_blocked < 0) { 0 } else { (if (max_blocked > 1024) { 1024 } else { max_blocked }) });
-            make_qpacktable(
+            make_qpacktableraw(
                 ec,
                 pmc,
                 ec,
@@ -905,7 +1301,9 @@ pub mod acr_h3_qpack {
                 HashMap::new(),
                 HashMap::new(),
                 0,
-                huff::acr_huff_build_table()
+                huff::acr_huff_build_table(),
+                HashMap::new(),
+                HashMap::new()
             )
         }
     }
@@ -936,17 +1334,41 @@ pub mod acr_h3_qpack {
         )
     }
 
-    /// Evict oldest entries (lowest absolute indices) until current size <= target-size.
+    /// Remove abs from by-pair when it is still the newest index for (name, value).
     // local
-    fn evict_loop(entries: HashMap<i64, QpackEntry>, size: i64, dropped: i64, ic: i64, target: i64) -> (HashMap<i64, QpackEntry>, (i64, i64)) {
+    fn qpack_unindex_pair(bp: HashMap<String, HashMap<String, i64>>, name: String, val: String, abs_2: i64) -> HashMap<String, HashMap<String, i64>> {
+        if (!bp.contains_key(name)) {
+            bp
+        } else {
+            let vm = bp.get(name);
+            if (!(al_map_get_or(vm, val, -1) == abs_2)) {
+                bp
+            } else {
+                let vm1 = map_del(vm, val);
+                if (vm1.len() == 0) {
+                    map_del(bp, name)
+                } else {
+                    map_put(bp, name, vm1)
+                }
+            }
+        }
+    }
+
+    /// Evict oldest entries (lowest absolute indices) until current size <= target-size, keeping reverse maps synced.
+    // local
+    fn evict_loop(entries: HashMap<i64, QpackEntry>, bn: HashMap<String, i64>, bp: HashMap<String, HashMap<String, i64>>, size: i64, dropped: i64, ic: i64, target: i64) -> (HashMap<i64, QpackEntry>, HashMap<String, i64>, HashMap<String, HashMap<String, i64>>, i64, i64) {
         if ((size <= target) || (dropped >= ic)) {
-            cons(entries, cons((if (size < 0) { 0 } else { size }), dropped))
+            (entries, bn, bp, (if (size < 0) { 0 } else { size }), dropped)
         } else if (!entries.contains_key(dropped)) {
-            cons(entries, cons(0, ic))
+            (entries, bn, bp, 0, ic)
         } else {
             let e = entries.get(dropped);
+            let en = qpackentry_name(e);
+            let ev = qpackentry_value(e);
             let ns = al_wrap((size - qpackentry_size(e)));
-            evict_loop(map_del(entries, dropped), (if (ns < 0) { 0 } else { ns }), al_wrap((dropped + 1)), ic, target)
+            let bn1 = (if (al_map_get_or(bn, en, -1) == dropped) { map_del(bn, en) } else { bn });
+            let bp1 = qpack_unindex_pair(bp, en, ev, dropped);
+            evict_loop(map_del(entries, dropped), bn1, bp1, (if (ns < 0) { 0 } else { ns }), al_wrap((dropped + 1)), ic, target)
         }
     }
 
@@ -955,26 +1377,34 @@ pub mod acr_h3_qpack {
         if ((!al_truthy(&(table_consistent_p(t)))) || (new_cap < 0) || (new_cap > qpacktable_max_cap(t))) {
             None
         } else {
-            let ev = evict_loop(qpacktable_entries(t), qpacktable_size(t), qpacktable_dropped_count(t), qpacktable_insert_count(t), new_cap);
-            make_qpacktable(
+            let (ents, bn, bp, nsz, ndr): (HashMap<i64, QpackEntry>, HashMap<String, i64>, HashMap<String, HashMap<String, i64>>, i64, i64) = evict_loop(qpacktable_entries(t), qpacktableraw_by_name(t), qpacktableraw_by_pair(t), qpacktable_size(t), qpacktable_dropped_count(t), qpacktable_insert_count(t), new_cap);
+            make_qpacktableraw(
                 qpacktable_max_cap(t),
                 qpacktable_peer_max_cap(t),
                 new_cap,
-                head(tail(ev)),
+                nsz,
                 qpacktable_insert_count(t),
-                tail(tail(ev)),
+                ndr,
                 qpacktable_known_received(t),
                 qpacktable_max_blocked(t),
-                head(ev),
+                ents,
                 qpacktable_unacked(t),
                 qpacktable_unacked_count(t),
-                qpacktable_huff(t)
+                qpacktable_huff(t),
+                bn,
+                bp
             )
         }
     }
 
     /// Insert (name, value) into the dynamic table; returns nil if entry size exceeds active capacity.
-    pub fn qpack_table_insert(t: QpackTable, name: String, value: String) -> Option<QpackTable> {
+    pub fn qpack_table_insert(tb: QpackTable, name: String, value: String) -> Option<QpackTable> {
+        qpack_table_insert_x(tb, name, value, true)
+    }
+
+    /// qpack-table-insert maintaining the encoder-only reverse maps when idx (decoder-side inserts skip them).
+    // local
+    fn qpack_table_insert_x(t: QpackTable, name: String, value: String, idx: bool) -> Option<QpackTable> {
         if (!al_truthy(&(table_consistent_p(t)))) {
             None
         } else {
@@ -984,21 +1414,28 @@ pub mod acr_h3_qpack {
                 None
             } else {
                 let ic = qpacktable_insert_count(t);
-                let ev = evict_loop(qpacktable_entries(t), qpacktable_size(t), qpacktable_dropped_count(t), ic, al_wrap((cap - esz)));
+                let (ents, bn, bp, nsz, ndr): (HashMap<i64, QpackEntry>, HashMap<String, i64>, HashMap<String, HashMap<String, i64>>, i64, i64) = evict_loop(qpacktable_entries(t), qpacktableraw_by_name(t), qpacktableraw_by_pair(t), qpacktable_size(t), qpacktable_dropped_count(t), ic, al_wrap((cap - esz)));
                 let ent = make_qpackentry(ic, name, value, esz);
-                make_qpacktable(
+                let bp1 = if al_truthy(&(idx)) {
+                    map_put(bp, name, map_put((if bp.contains_key(name) { bp.get(name) } else { HashMap::new() }), value, ic))
+                } else {
+                    bp
+                };
+                make_qpacktableraw(
                     qpacktable_max_cap(t),
                     qpacktable_peer_max_cap(t),
                     cap,
-                    al_wrap((head(tail(ev)) + esz)),
+                    al_wrap((nsz + esz)),
                     al_wrap((ic + 1)),
-                    tail(tail(ev)),
+                    ndr,
                     qpacktable_known_received(t),
                     qpacktable_max_blocked(t),
-                    map_put(head(ev), ic, ent),
+                    map_put(ents, ic, ent),
                     qpacktable_unacked(t),
                     qpacktable_unacked_count(t),
-                    qpacktable_huff(t)
+                    qpacktable_huff(t),
+                    (if al_truthy(&(idx)) { map_put(bn, name, ic) } else { bn }),
+                    bp1
                 )
             }
         }
@@ -1031,12 +1468,44 @@ pub mod acr_h3_qpack {
         }
     }
 
-    /// Find the newest live dynamic table entry matching name (and value when want-value), or -1.
+    /// Find the newest live dynamic table entry matching name (and value when want-value) in O(1), or -1; a table
+    /// filled only by decoder-side inserts carries no reverse maps and falls back to the newest-first scan.
     pub fn qpack_table_find(t: QpackTable, name: String, value: String, want_value: bool) -> i64 {
         if (!al_truthy(&(table_consistent_p(t)))) {
             -1
         } else {
-            dyn_find_loop(qpacktable_entries(t), al_wrap((qpacktable_insert_count(t) - 1)), qpacktable_dropped_count(t), name, value, want_value)
+            let abs_2 = (if ((qpacktableraw_by_name(t).len() == 0) && (qpacktable_entries(t).len() > 0)) { dyn_find_loop(qpacktable_entries(t), al_wrap((qpacktable_insert_count(t) - 1)), qpacktable_dropped_count(t), name, value, want_value) } else { (if al_truthy(&(want_value)) { {
+                let bp = qpacktableraw_by_pair(t);
+                if bp.contains_key(name) {
+                    al_map_get_or(bp.get(name), value, -1)
+                } else {
+                    -1
+                }
+            } } else { (if al_truthy(&(else_)) { al_map_get_or(qpacktableraw_by_name(t), name, -1) } else { None }) }) });
+            if ((abs_2 >= qpacktable_dropped_count(t)) && (abs_2 < qpacktable_insert_count(t))) {
+                abs_2
+            } else {
+                -1
+            }
+        }
+    }
+
+    /// Find the newest live dynamic entry <= max-ref matching (name, value), using O(1) by-pair fast path.
+    // local
+    fn qpack_table_find_upto(tbl: QpackTable, max_ref: i64, name: String, value: String) -> i64 {
+        let dropped = qpacktable_dropped_count(tbl);
+        if (max_ref < dropped) {
+            -1
+        } else {
+            let bp = qpacktableraw_by_pair(tbl);
+            let abs_2 = (if bp.contains_key(name) { al_map_get_or(bp.get(name), value, -1) } else { -1 });
+            if (abs_2 < dropped) {
+                -1
+            } else if (abs_2 <= max_ref) {
+                abs_2
+            } else {
+                dyn_find_loop(qpacktable_entries(tbl), max_ref, dropped, name, value, true)
+            }
         }
     }
 
@@ -1356,7 +1825,7 @@ pub mod acr_h3_qpack {
                         if rv.is_none() {
                             cons((if al_truthy(&(str_truncated_p(s, tail(ri), 7, val_max))) { 1 } else { 2 }), cons(tbl, off))
                         } else {
-                            let t2 = qpack_table_insert(tbl, nm, head(rv));
+                            let t2 = qpack_table_insert_x(tbl, nm, head(rv), None);
                             if t2.is_none() {
                                 cons(2, cons(tbl, off))
                             } else {
@@ -1389,7 +1858,7 @@ pub mod acr_h3_qpack {
                     if rv.is_none() {
                         cons((if al_truthy(&(str_truncated_p(s, tail(rn), 7, val_max))) { 1 } else { 2 }), cons(tbl, off))
                     } else {
-                        let t2 = qpack_table_insert(tbl, head(rn), head(rv));
+                        let t2 = qpack_table_insert_x(tbl, head(rn), head(rv), None);
                         if t2.is_none() {
                             cons(2, cons(tbl, off))
                         } else {
@@ -1441,7 +1910,7 @@ pub mod acr_h3_qpack {
                 if e.is_none() {
                     cons(2, cons(tbl, off))
                 } else {
-                    let t2 = qpack_table_insert(tbl, qpackentry_name(e), qpackentry_value(e));
+                    let t2 = qpack_table_insert_x(tbl, qpackentry_name(e), qpackentry_value(e), None);
                     if t2.is_none() {
                         cons(2, cons(tbl, off))
                     } else {
@@ -1519,10 +1988,7 @@ pub mod acr_h3_qpack {
                         };
                         let kr = qpacktable_known_received(tbl);
                         let kr2 = (if (qpacksecref_ric(ref_) > kr) { qpacksecref_ric(ref_) } else { kr });
-                        let tbl2 = qpacktable_with_unacked_count(
-                            qpacktable_with_known_received(qpacktable_with_unacked(tbl, ua2), kr2),
-                            uc2
-                        );
+                        let tbl2 = qpacktable_with_unacked_count(qpacktable_with_known_received(qpacktable_with_unacked(tbl, ua2), kr2), uc2);
                         dec_stream_loop(tbl2, buf, tail(r))
                     }
                 }
@@ -1547,10 +2013,7 @@ pub mod acr_h3_qpack {
                         {
                             let drop_n = ua.get(sid).len();
                             let uc2 = al_wrap((qpacktable_unacked_count(tbl) - drop_n));
-                            qpacktable_with_unacked_count(
-                                qpacktable_with_unacked(tbl, map_del(ua, sid)),
-                                (if (uc2 < 0) { 0 } else { uc2 })
-                            )
+                            qpacktable_with_unacked_count(qpacktable_with_unacked(tbl, map_del(ua, sid)), (if (uc2 < 0) { 0 } else { uc2 }))
                         }
                     } else {
                         tbl
@@ -1882,7 +2345,7 @@ pub mod acr_h3_qpack {
                 } else {
                     al_wrap((qpacktable_known_received(tbl) - 1))
                 };
-                let dexact = dyn_find_loop(qpacktable_entries(tbl), max_ref, qpacktable_dropped_count(tbl), name, value, true);
+                let dexact = qpack_table_find_upto(tbl, max_ref, name, value);
                 if (dexact >= 0) {
                     let line = if (dexact < base) {
                         qpack_encode_int(128, 6, al_wrap((al_wrap((base - 1)) - dexact)))
@@ -1948,10 +2411,7 @@ pub mod acr_h3_qpack {
                 {
                     let ua = qpacktable_unacked(tbl);
                     let prev = (if ua.contains_key(sid) { ua.get(sid) } else { None });
-                    qpacktable_with_unacked_count(
-                        qpacktable_with_unacked(tbl, map_put(ua, sid, append(prev, vec![make_qpacksecref(ric, min_abs)]))),
-                        al_wrap((qpacktable_unacked_count(tbl) + 1))
-                    )
+                    qpacktable_with_unacked_count(qpacktable_with_unacked(tbl, map_put(ua, sid, append(prev, vec![make_qpacksecref(ric, min_abs)]))), al_wrap((qpacktable_unacked_count(tbl) + 1)))
                 }
             };
             make_qpackencres(

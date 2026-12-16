@@ -171,7 +171,10 @@
 
   ;; Smallest power of two >= need (at least 16, capped at 67108864).
   (def- next-pow2 ((need i64) (p i64)) -> i64
-    (if (or (fx>= p need) (fx>= p 67108864)) p (next-pow2 need (fxshl p 1))))
+    (cond
+      ((or (fx>= p need) (fx>= p 67108864)) p)
+      ((fx>= need 67108864) 67108864)
+      (t (fxshl 1 (fx- 64 (i64-clz (fx- need 1)))))))
 
   ;; Full-width 61-bit SplitMix/Stafford mixer over all fixnum bits (bijective mod 2^61; immune to structured-ID flooding).
   (defmacro hash-id (id mask)

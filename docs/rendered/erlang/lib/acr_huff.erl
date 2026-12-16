@@ -1,12 +1,9 @@
-% [Alien pure view (erlang) | 16 fns, 2 structs | 0 effectful]
+% [Alien pure view (erlang) | 15 fns, 1 structs | 0 effectful]
 -module(acr_huff).
 -export([acr_huff_build_table/0, acr_huff_encode_with/2, acr_huff_encode/1, acr_huff_decode_range_with/5, acr_huff_decode_limit/2, acr_huff_decode/1]).
 
 %% Precomputed canonical RFC 7541 Appendix B encode codewords and binary decode trie.
 -record(hufftable, {codes, lens, left, right, syms}).
-
-%% Mutable-style accumulator record passed while building the 520-node Huffman decode trie.
--record(hufftrieacc, {left, right, syms, alloc}).
 
 % module acr_huff
 
@@ -22,17 +19,6 @@ hufftable_right(#hufftable{right = Val}) -> Val.
 hufftable_with_right(Rec, Val) -> Rec#hufftable{right = Val}.
 hufftable_syms(#hufftable{syms = Val}) -> Val.
 hufftable_with_syms(Rec, Val) -> Rec#hufftable{syms = Val}.
-
-make_hufftrieacc(Left, Right, Syms, Alloc) -> #hufftrieacc{left = Left, right = Right, syms = Syms, alloc = Alloc}.
-hufftrieacc_p(X) -> is_record(X, hufftrieacc).
-hufftrieacc_left(#hufftrieacc{left = Val}) -> Val.
-hufftrieacc_with_left(Rec, Val) -> Rec#hufftrieacc{left = Val}.
-hufftrieacc_right(#hufftrieacc{right = Val}) -> Val.
-hufftrieacc_with_right(Rec, Val) -> Rec#hufftrieacc{right = Val}.
-hufftrieacc_syms(#hufftrieacc{syms = Val}) -> Val.
-hufftrieacc_with_syms(Rec, Val) -> Rec#hufftrieacc{syms = Val}.
-hufftrieacc_alloc(#hufftrieacc{alloc = Val}) -> Val.
-hufftrieacc_with_alloc(Rec, Val) -> Rec#hufftrieacc{alloc = Val}.
 
 %% Return the 257-element RFC 7541 Appendix B Huffman code bit-length vector (0..255 + EOS=256).
 % local
@@ -310,8 +296,9 @@ swap_u32(W) ->
 u32_be(W) ->
     bytes_u32(swap_u32(W)).
 
-%% Count how many Huffman symbols occupy each bit length 1..30.
+%% Count how many Huffman symbols occupy each bit length 1..30 in place.
 % local
+% !unique: Counts: !i64-vec
 % -spec huff_count_lens(list(integer()), integer(), list(integer())) -> list(integer()).
 huff_count_lens(Lens, I, Counts) ->
     case (I >= 257) of
@@ -322,8 +309,10 @@ huff_count_lens(Lens, I, Counts) ->
             huff_count_lens(Lens, al_wrap((I + 1)), C1)
     end.
 
-%% Compute the starting canonical Huffman codeword for each bit length 1..30.
+%% Compute the starting canonical Huffman codeword for each bit length 1..30 in place.
 % local
+% !unique: NextC: !i64-vec, -> !i64-vec
+% &borrow: Counts: &i64-vec
 % -spec huff_next_codes(list(integer()), integer(), integer(), list(integer())) -> list(integer()).
 huff_next_codes(Counts, Bl, Code, NextC) ->
     case (Bl > 30) of
@@ -334,8 +323,9 @@ huff_next_codes(Counts, Bl, Code, NextC) ->
             huff_next_codes(Counts, al_wrap((Bl + 1)), Nc, NextC1)
     end.
 
-%% Assign canonical Huffman codewords for symbols 0..256 in ascending symbol order.
+%% Assign canonical Huffman codewords for symbols 0..256 in ascending symbol order in place.
 % local
+% !unique: NextC: !i64-vec, Codes: !i64-vec
 % -spec huff_assign_codes(list(integer()), list(integer()), integer(), list(integer())) -> list(integer()).
 huff_assign_codes(Lens, NextC, I, Codes) ->
     case (I >= 257) of
@@ -348,94 +338,92 @@ huff_assign_codes(Lens, NextC, I, Codes) ->
             huff_assign_codes(Lens, NextC1, al_wrap((I + 1)), Codes1)
     end.
 
-%% Insert one symbol codeword into the binary Huffman decode trie.
+%% Populate the 520-node binary decode trie in place across all 257 RFC 7541 symbols (self-tail, zero COW).
 % local
-% -spec huff_trie_insert_bits(list(integer()), list(integer()), list(integer()), integer(), integer(), integer(), integer(), integer()) -> hufftrieacc().
-huff_trie_insert_bits(Left, Right, Syms, Node, Code, BitIdx, Sym, Alloc) ->
-    case (BitIdx < 0) of
-        true -> make_hufftrieacc(Left, Right, i64_vec_set(Syms, Node, Sym), Alloc);
-        false ->
-            B = ((Code bsr (BitIdx band 63)) band 1),
+% !unique: Left: !i64-vec, Right: !i64-vec, Syms: !i64-vec
+% -spec huff_trie_build(list(integer()), list(integer()), list(integer()), list(integer()), list(integer()), integer(), integer(), integer(), integer(), integer()) -> hufftable().
+huff_trie_build(Codes, Lens, Left, Right, Syms, I, Node, Code, BitIdx, Alloc) ->
+    case (I >= 257) of
+        true -> make_hufftable(Codes, Lens, Left, Right, Syms);
+        false -> case (BitIdx < 0) of
+            true -> Syms1 = i64_vec_set(Syms, Node, I),
+            Ni = al_wrap((I + 1)),
+            case (Ni >= 257) of
+                true -> make_hufftable(Codes, Lens, Left, Right, Syms1);
+                false ->
+                    huff_trie_build(
+                        Codes,
+                        Lens,
+                        Left,
+                        Right,
+                        Syms1,
+                        Ni,
+                        0,
+                        al_at(Codes, Ni),
+                        al_wrap((al_at(Lens, Ni) - 1)),
+                        Alloc
+                    )
+            end;
+            false -> B = ((Code bsr (BitIdx band 63)) band 1),
             Child = case (B =:= 0) of
                 true -> al_at(Left, Node);
                 false -> al_at(Right, Node)
             end,
             case (Child >= 0) of
-                true -> huff_trie_insert_bits(Left, Right, Syms, Child, Code, al_wrap((BitIdx - 1)), Sym, Alloc);
+                true -> huff_trie_build(Codes, Lens, Left, Right, Syms, I, Child, Code, al_wrap((BitIdx - 1)), Alloc);
                 false ->
                     Nn = Alloc,
                     case (B =:= 0) of
                         true ->
-                            huff_trie_insert_bits(
+                            huff_trie_build(
+                                Codes,
+                                Lens,
                                 i64_vec_set(Left, Node, Nn),
                                 Right,
                                 Syms,
+                                I,
                                 Nn,
                                 Code,
                                 al_wrap((BitIdx - 1)),
-                                Sym,
                                 al_wrap((Alloc + 1))
                             );
                         false ->
-                            huff_trie_insert_bits(
+                            huff_trie_build(
+                                Codes,
+                                Lens,
                                 Left,
                                 i64_vec_set(Right, Node, Nn),
                                 Syms,
+                                I,
                                 Nn,
                                 Code,
                                 al_wrap((BitIdx - 1)),
-                                Sym,
                                 al_wrap((Alloc + 1))
                             )
                     end
             end
+        end
     end.
 
-%% Populate the binary decode trie for all 257 RFC 7541 Appendix B symbols.
-% local
-% -spec huff_trie_build(list(integer()), list(integer()), list(integer()), list(integer()), list(integer()), integer(), integer()) -> hufftrieacc().
-huff_trie_build(Codes, Lens, Left, Right, Syms, I, Alloc) ->
-    case (I >= 257) of
-        true -> make_hufftrieacc(Left, Right, Syms, Alloc);
-        false ->
-            Acc1 = huff_trie_insert_bits(
-                Left,
-                Right,
-                Syms,
-                0,
-                al_at(Codes, I),
-                al_wrap((al_at(Lens, I) - 1)),
-                I,
-                Alloc
-            ),
-            huff_trie_build(
-                Codes,
-                Lens,
-                hufftrieacc_left(Acc1),
-                hufftrieacc_right(Acc1),
-                hufftrieacc_syms(Acc1),
-                al_wrap((I + 1)),
-                hufftrieacc_alloc(Acc1)
-            )
-    end.
-
-%% Build the complete RFC 7541 Appendix B Huffman encode/decode table.
+%% Build the complete RFC 7541 Appendix B Huffman encode/decode table with zero intermediate COW copies.
 % -spec acr_huff_build_table() -> hufftable().
 acr_huff_build_table() ->
     Lens = huff_bitlens_vec(),
     Counts = huff_count_lens(Lens, 0, al_vec(lists:duplicate(32, 0))),
     NextC = huff_next_codes(Counts, 1, 0, al_vec(lists:duplicate(32, 0))),
     Codes = huff_assign_codes(Lens, NextC, 0, al_vec(lists:duplicate(257, 0))),
-    Tacc = huff_trie_build(
+    huff_trie_build(
         Codes,
         Lens,
         al_vec(lists:duplicate(520, -1)),
         al_vec(lists:duplicate(520, -1)),
         al_vec(lists:duplicate(520, -1)),
         0,
+        0,
+        al_at(Codes, 0),
+        al_wrap((al_at(Lens, 0) - 1)),
         1
-    ),
-    make_hufftable(Codes, Lens, hufftrieacc_left(Tacc), hufftrieacc_right(Tacc), hufftrieacc_syms(Tacc)).
+    ).
 
 %% Encode raw bytes into RFC 7541 Appendix B Huffman bits using a single !strbuf (self-tail-recursive for O(1)
 %% Wasm32 stack; drains bytes before each codeword so nbits stays strictly in 0..7 and nb1 <= 37 << 60).

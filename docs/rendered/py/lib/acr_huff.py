@@ -1,6 +1,7 @@
-# [Alien pure view (python) | 16 fns, 2 structs | 0 effectful]
+# [Alien pure view (python) | 15 fns, 1 structs | 0 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
+from collections.abc import Sequence
 # Alien semantics helpers used below
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
@@ -27,14 +28,6 @@ class AcrHuff__HuffTable:
     left: list[int]
     right: list[int]
     syms: list[int]
-
-# Mutable-style accumulator record passed while building the 520-node Huffman decode trie.
-@dataclass(frozen=True)
-class AcrHuff__HuffTrieAcc:
-    left: list[int]
-    right: list[int]
-    syms: list[int]
-    alloc: int
 
 # Return the 257-element RFC 7541 Appendix B Huffman code bit-length vector (0..255 + EOS=256).
 # local
@@ -309,78 +302,73 @@ def acr_huff__swap_u32(w: int) -> int:
 def acr_huff__u32_be(w: int) -> str:
     return bytes_u32(acr_huff__swap_u32(w))
 
-# Count how many Huffman symbols occupy each bit length 1..30.
+# Count how many Huffman symbols occupy each bit length 1..30 in place.
 # local
+# !unique: counts: !i64-vec
 def acr_huff__huff_count_lens(lens: list[int], i: int, counts: list[int]) -> list[int]:
     if (i >= 257):
         return counts
     else:
         bl = al_at(lens, i)
-        c1 = i64_vec_set(counts, bl, al_wrap((al_vec_ref(counts, bl) + 1)))
+        c1: list[int] = i64_vec_set(counts, bl, al_wrap((al_vec_ref(counts, bl) + 1)))  # !unique
         return acr_huff__huff_count_lens(lens, al_wrap((i + 1)), c1)
 
-# Compute the starting canonical Huffman codeword for each bit length 1..30.
+# Compute the starting canonical Huffman codeword for each bit length 1..30 in place.
 # local
-def acr_huff__huff_next_codes(counts: list[int], bl: int, code: int, next_c: list[int]) -> list[int]:
+# !unique: next_c: !i64-vec, -> !i64-vec
+def acr_huff__huff_next_codes(counts: Sequence[int], bl: int, code: int, next_c: list[int]) -> list[int]:
     if (bl > 30):
         return next_c
     else:
         nc = al_wrap((al_wrap((code + al_vec_ref(counts, al_wrap((bl - 1))))) << 1))
-        next_c1 = i64_vec_set(next_c, bl, nc)
+        next_c1: list[int] = i64_vec_set(next_c, bl, nc)  # !unique
         return acr_huff__huff_next_codes(counts, al_wrap((bl + 1)), nc, next_c1)
 
-# Assign canonical Huffman codewords for symbols 0..256 in ascending symbol order.
+# Assign canonical Huffman codewords for symbols 0..256 in ascending symbol order in place.
 # local
+# !unique: next_c: !i64-vec, codes: !i64-vec
 def acr_huff__huff_assign_codes(lens: list[int], next_c: list[int], i: int, codes: list[int]) -> list[int]:
     if (i >= 257):
         return codes
     else:
         bl = al_at(lens, i)
         c = al_vec_ref(next_c, bl)
-        codes1 = i64_vec_set(codes, i, c)
-        next_c1 = i64_vec_set(next_c, bl, al_wrap((c + 1)))
+        codes1: list[int] = i64_vec_set(codes, i, c)  # !unique
+        next_c1: list[int] = i64_vec_set(next_c, bl, al_wrap((c + 1)))  # !unique
         return acr_huff__huff_assign_codes(lens, next_c1, al_wrap((i + 1)), codes1)
 
-# Insert one symbol codeword into the binary Huffman decode trie.
+# Populate the 520-node binary decode trie in place across all 257 RFC 7541 symbols (self-tail, zero COW).
 # local
-def acr_huff__huff_trie_insert_bits(left: list[int], right: list[int], syms: list[int], node: int, code: int, bit_idx: int, sym_2: int, alloc: int) -> AcrHuff__HuffTrieAcc:
-    if (bit_idx < 0):
-        return acr_huff__make_hufftrieacc(left, right, i64_vec_set(syms, node, sym_2), alloc)
+# !unique: left: !i64-vec, right: !i64-vec, syms: !i64-vec
+def acr_huff__huff_trie_build(codes: list[int], lens: list[int], left: list[int], right: list[int], syms: list[int], i: int, node: int, code: int, bit_idx: int, alloc: int) -> AcrHuff__HuffTable:
+    if (i >= 257):
+        return acr_huff__make_hufftable(codes, lens, left, right, syms)
+    elif (bit_idx < 0):
+        syms1: list[int] = i64_vec_set(syms, node, i)  # !unique
+        ni = al_wrap((i + 1))
+        if (ni >= 257):
+            return acr_huff__make_hufftable(codes, lens, left, right, syms1)
+        else:
+            return acr_huff__huff_trie_build(codes, lens, left, right, syms1, ni, 0, al_vec_ref(codes, ni), al_wrap((al_at(lens, ni) - 1)), alloc)
     else:
         b = ((code >> (bit_idx & 63)) & 1)
         child = (al_vec_ref(left, node) if al_num_eq(b, 0) else al_vec_ref(right, node))
         if (child >= 0):
-            return acr_huff__huff_trie_insert_bits(left, right, syms, child, code, al_wrap((bit_idx - 1)), sym_2, alloc)
+            return acr_huff__huff_trie_build(codes, lens, left, right, syms, i, child, code, al_wrap((bit_idx - 1)), alloc)
         else:
             nn = alloc
             if al_num_eq(b, 0):
-                return acr_huff__huff_trie_insert_bits(i64_vec_set(left, node, nn), right, syms, nn, code, al_wrap((bit_idx - 1)), sym_2, al_wrap((alloc + 1)))
+                return acr_huff__huff_trie_build(codes, lens, i64_vec_set(left, node, nn), right, syms, i, nn, code, al_wrap((bit_idx - 1)), al_wrap((alloc + 1)))
             else:
-                return acr_huff__huff_trie_insert_bits(left, i64_vec_set(right, node, nn), syms, nn, code, al_wrap((bit_idx - 1)), sym_2, al_wrap((alloc + 1)))
+                return acr_huff__huff_trie_build(codes, lens, left, i64_vec_set(right, node, nn), syms, i, nn, code, al_wrap((bit_idx - 1)), al_wrap((alloc + 1)))
 
-# Populate the binary decode trie for all 257 RFC 7541 Appendix B symbols.
-# local
-def acr_huff__huff_trie_build(codes: list[int], lens: list[int], left: list[int], right: list[int], syms: list[int], i: int, alloc: int) -> AcrHuff__HuffTrieAcc:
-    if (i >= 257):
-        return acr_huff__make_hufftrieacc(left, right, syms, alloc)
-    else:
-        acc1 = acr_huff__huff_trie_insert_bits(left, right, syms, 0, al_vec_ref(codes, i), al_wrap((al_at(lens, i) - 1)), i, alloc)
-        return acr_huff__huff_trie_build(codes, lens, acr_huff__hufftrieacc_left(acc1), acr_huff__hufftrieacc_right(acc1), acr_huff__hufftrieacc_syms(acc1), al_wrap((i + 1)), acr_huff__hufftrieacc_alloc(acc1))
-
-# Build the complete RFC 7541 Appendix B Huffman encode/decode table.
+# Build the complete RFC 7541 Appendix B Huffman encode/decode table with zero intermediate COW copies.
 def acr_huff__acr_huff_build_table() -> AcrHuff__HuffTable:
     lens = acr_huff__huff_bitlens_vec()
     counts = acr_huff__huff_count_lens(lens, 0, ([0] * 32))
-    next_c = acr_huff__huff_next_codes(counts, 1, 0, ([0] * 32))
+    next_c: list[int] = acr_huff__huff_next_codes(counts, 1, 0, ([0] * 32))  # !unique
     codes = acr_huff__huff_assign_codes(lens, next_c, 0, ([0] * 257))
-    tacc = acr_huff__huff_trie_build(codes, lens, ([-1] * 520), ([-1] * 520), ([-1] * 520), 0, 1)
-    return acr_huff__make_hufftable(
-        codes,
-        lens,
-        acr_huff__hufftrieacc_left(tacc),
-        acr_huff__hufftrieacc_right(tacc),
-        acr_huff__hufftrieacc_syms(tacc)
-    )
+    return acr_huff__huff_trie_build(codes, lens, ([-1] * 520), ([-1] * 520), ([-1] * 520), 0, 0, codes[0], al_wrap((al_at(lens, 0) - 1)), 1)
 
 # Encode raw bytes into RFC 7541 Appendix B Huffman bits using a single !strbuf (self-tail-recursive for O(1)
 # Wasm32 stack; drains bytes before each codeword so nbits stays strictly in 0..7 and nb1 <= 37 << 60).
