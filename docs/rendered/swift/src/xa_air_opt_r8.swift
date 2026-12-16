@@ -5060,19 +5060,14 @@ private func xaAirRtSSum3Stmt(_ s: Any?, _ a: Any?, _ b: Any?, _ c: Any?, _ bnd:
                 d == 0) {
                 let r = xaAirRtSSum3Stmts(cddr(s), a, b, c, bnd, (0, (String(bs.0.0), cs)))
                 if (pairp(r) && numberp(r.0)) {
-                    return (r.0, (sn, r.1.1))
+                    return (r.0, (nil, r.1.1))
                 } else if r == "exit" {
                     return "exit"
                 } else {
                     return "bad"
                 }
             } else {
-                let r = xaAirRtSSum3Stmts(cddr(s), a, b, c, bnd, st)
-                if (pairp(r) && numberp(r.0)) {
-                    return (r.0, (sn, r.1.1))
-                } else {
-                    return r
-                }
+                return xaAirRtSSum3Stmts(cddr(s), a, b, c, bnd, st)
             }
         } else if (op == "while" && n >= 3) {
             if (sn != nil &&
