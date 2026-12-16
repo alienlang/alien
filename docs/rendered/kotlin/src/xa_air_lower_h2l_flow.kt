@@ -2043,17 +2043,9 @@ fun xaAirH2lFpEvBad(us: Any?, mat: Any?, r1: Any?, blocks: Any?, nb: Any?, blkid
         xaAirH2lFpRdeps(es, bpm, er, cands, ncap, mat, emptyMap()),
         emptyMap()
     )
-    val al = xaAirH2lFpAlFix(
-        es,
-        bpm,
-        er,
-        cands,
-        ncap,
-        cb.first,
-        blkidx,
-        nth(2L, xaAirOptBlksPri(blocks, blkidx)),
-        emptyMap()
-    )
+    val id0 = nth(2L, xaAirOptBlksPri(blocks, blkidx))
+    val dom = if (nb > 4L && mapp(id0)) xaAirVDomEuler(id0, nb) else id0
+    val al = xaAirH2lFpAlFix(es, bpm, er, cands, ncap, cb.first, blkidx, dom, emptyMap())
     return xaAirH2lFpMatBad(
         us,
         mat,

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 309 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 314 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -46,12 +46,6 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
-def al_map_fold(fn, init, m):  # unordered fold calling fn(acc, k, v) for each entry
-    if not callable(fn): raise TypeError("map-fold: expected function")
-    if not isinstance(m, dict): raise TypeError("map-fold: expected map")
-    acc = init
-    for k, v in m.items(): acc = fn(acc, k, v)
-    return acc
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Integer key of instruction `i` of block `b` in the per-function action maps.
@@ -4231,62 +4225,50 @@ def xa_air_opt_l_bswap_fn(fn):
                 )
                 return xa_air_opt_l_cfg_dce(xa_air_opt_rebuild_fn(fn, bv))
 
-# Keep GC-/call-invariant dom-prop `ptr-m` keys across calls and merges (incl. immutable length & `ult` facts).
-# First-byte dispatched invariant-key test for `xa-air-opt-dp-keep-ptr-inv2`.
-# local
-def xa_air_opt_dp_ptr_inv_key_p(k) -> bool:
-    if (not stringp(k)):
-        return None
-    else:
-        n = al_len(k)
-        if (n < 3):
-            return None
-        else:
-            c0 = al_at(k, 0)
-            if al_num_eq(c0, 108):
-                return al_or(
-                    string_eq_at(k, 0, "lv:"),
-                    lambda: al_or(
-                        string_eq_at(k, 0, "lb:"),
-                        lambda: (
-                            al_or(
-                                string_eq_at(k, 0, "ls3:"),
-                                lambda: al_or(string_eq_at(k, 0, "lb8:"), lambda: string_eq_at(k, 0, "lbv:"))
-                            )
-                            if (n >= 4)
-                            else None
-                        )
-                    )
-                )
-            elif al_num_eq(c0, 117):
-                return al_or(
-                    string_eq_at(k, 0, "ul:"),
-                    lambda: al_or(
-                        string_eq_at(k, 0, "um:"),
-                        lambda: al_or(
-                            (string_eq_at(k, 0, "ubv:") if (n >= 4) else None),
-                            lambda: (string_eq_at(k, 0, "ub8v:") if (n >= 5) else None)
-                        )
-                    )
-                )
-            elif al_num_eq(c0, 115):
-                return (al_or(string_eq_at(k, 0, "s104:"), lambda: string_eq_at(k, 0, "shl3:")) if (n >= 5) else None)
-            elif al_num_eq(c0, 114):
-                return (string_eq_at(k, 0, "ref:") if (n >= 4) else None)
-            elif al_num_eq(c0, 97):
-                return string_eq_at(k, 0, "ak:")
-            elif al_num_eq(c0, 112):
-                return string_eq_at(k, 0, "pv:")
-            else:
-                return None
+# Insert key `k -> v` into volatile overlay map `vm` (allocating `(map)` lazily when `vm` is nil).
+def xa_air_opt_dp_vol_put(vm, k, v):
+    return map_put(({} if (vm is None) else vm), k, v)
 
-def xa_air_opt_dp_keep_ptr_inv2(ptr_m):
-    if al_num_eq(al_len(ptr_m), 0):
-        return ptr_m
-    elif al_truthy(al_map_fold((lambda ok, k, _v: (xa_air_opt_dp_ptr_inv_key_p(k) if al_truthy(ok) else None)), True, ptr_m)):
-        return ptr_m
+# Lookup `k` across invariant map `inv` and volatile overlay `vol` (`vol` shadows `inv` when present).
+def xa_air_opt_dp_ov_get(inv, vol, k):
+    if ((not (vol is None)) and (k in vol)):
+        return vol.get(k)
     else:
-        return al_map_fold((lambda out, k, v: (map_put(out, k, v) if al_truthy(xa_air_opt_dp_ptr_inv_key_p(k)) else out)), {}, ptr_m)
+        return inv.get(k)
+
+# Insert invariant key `k -> v` into `(inv . vol)`, removing any shadowed volatile entry for `k`.
+def xa_air_opt_dp_ov_put_inv(inv, vol, k, v):
+    return cons(map_put(inv, k, v), (map_del(vol, k) if ((not (vol is None)) and (k in vol)) else vol))
+
+# Insert volatile key `k -> v` into `(inv . vol)` without touching invariant map `inv`.
+def xa_air_opt_dp_ov_put_vol(inv, vol, k, v):
+    return cons(inv, xa_air_opt_dp_vol_put(vol, k, v))
+
+# Drop all volatile facts in strict O(1) by discarding the volatile overlay root (`vol -> nil`).
+def xa_air_opt_dp_ov_clear(ov):
+    if (tail(ov) is None):
+        return ov
+    else:
+        return cons(head(ov), None)
+
+# True when dom-prop `add-m` key `k` is GC-/call-invariant (`"vl:"` or `"vb:"`).
+def xa_air_opt_dp_add_inv_p(k):
+    return (
+        (
+            al_or(string_eq_at(k, 0, "vl:"), lambda: string_eq_at(k, 0, "vb:"))
+            if (al_len(k) >= 3)
+            else None
+        )
+        if stringp(k)
+        else None
+    )
+
+# Route key `k -> v` into invariant `add-m` (`"vl:"`/`"vb:"`) or volatile overlay `vadd-m`.
+def xa_air_opt_dp_put_add_ov(inv, vol, k, v):
+    if al_truthy(xa_air_opt_dp_add_inv_p(k)):
+        return xa_air_opt_dp_ov_put_inv(inv, vol, k, v)
+    else:
+        return xa_air_opt_dp_ov_put_vol(inv, vol, k, v)
 
 # Track immutable string/packed-vec length (`lv:`/`ls3:`/`lb:`/`lb8:`/`lbv:`), derived bounds (`ubv:`/`ub8v:`), and `ak:`.
 def xa_air_opt_dp_track_rel(d0, dty, op, args, valtbl, ptr_m):

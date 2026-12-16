@@ -1756,7 +1756,7 @@ fun xaAirOptLDpU32OpP(op: Any?, args: Any?, valtbl: Any?): Any? {
             }))
 }
 
-// Empty 8-slot dom-prop state `#(lsubst ubnd zext32 add1 ptr-m add-m cmp-m srng)`.
+// Empty 10-slot dom-prop state `#(lsubst ubnd zext32 add1 ptr-m add-m cmp-m srng vptr-m vadd-m)`.
 private fun xaAirOptLDpEmptySt(): Any? {
     return listOf(
         emptyMap(),
@@ -1766,7 +1766,9 @@ private fun xaAirOptLDpEmptySt(): Any? {
         emptyMap(),
         emptyMap(),
         emptyMap(),
-        emptyMap()
+        emptyMap(),
+        null,
+        null
     )
 }
 
@@ -1800,38 +1802,13 @@ private fun xaAirOptLDpFnNogcP(blocks: List<Any?>, b: Long, nb: Long): Any? {
     }
 }
 
-// Strips mutable CSE maps from `st`; keeps pure `ptr-m`/`add-m` across `idom`/loops in GC-free `no-tc` functions
-// and preserves immutable `s104:`/`ref:`/`vl:` facts across all dominator merges.
+// Strips volatile `vptr-m`/`vadd-m` overlays in O(1) unless `nogc-notc-p`, preserving all invariant `ptr-m`/`add-m` facts.
 private fun xaAirOptLDpPureSt(st: Any?, nogcNotcP: Any?): Any? {
-    val pm = st[4]
-    val am = st[5]
-    val pm1 = run {
-        when {
-            nogcNotcP != null -> {
-                pm
-            }
-            pm.size == 0L -> {
-                pm
-            }
-            else -> {
-                xaAirOptDpKeepPtrInv2(pm)
-            }
-        }
+    if (nogcNotcP != null || (st[8] == null && st[9] == null)) {
+        return st
+    } else {
+        return listOf(st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], null, null)
     }
-    val am1 = run {
-        when {
-            nogcNotcP != null -> {
-                am
-            }
-            am.size == 0L -> {
-                am
-            }
-            else -> {
-                xaAirOptDpKeepVl(am)
-            }
-        }
-    }
-    return listOf(st[0], st[1], st[2], st[3], pm1, am1, st[6], st[7])
 }
 
 // True when `opnd` is an `i64` SSA variable or signed 64-bit integer immediate.
@@ -2474,17 +2451,16 @@ private fun xaAirOptLDpAllEntryOrBeP(ps: Any?, fromB: Any?, tid: Any?, idom: Any
 
 // True when `from-b -> tid` is the unique non-backedge entry into natural loop header `tid`.
 fun xaAirOptLDpLoopEntryP(fromB: Any?, tid: Any?, predsM: Any?, idom: Any?): Any? {
-    return (idom[tid] == fromB &&
+    return (!(tid == fromB) &&
+        idom[tid] == fromB &&
         (run {
             val ps = predsM[tid]
-            (pairp(ps) &&
-                !((xaAirVDomP(tid, fromB, idom)) != null) &&
-                (xaAirOptLDpAllEntryOrBeP(ps, fromB, tid, idom)) != null)
+            (pairp(ps) && (xaAirOptLDpAllEntryOrBeP(ps, fromB, tid, idom)) != null)
         }) != null)
 }
 
-// Walks instructions i..n-1 of one block updating local state `st = #(lsubst ubnd zext32 add1 ptr-m add-m cmp-m srng)`
-// and global CSE map `gsubst`. Returns `(new-insts st1 gsubst1 chg)`.
+// Walks instructions i..n-1 of one block updating local state `st = #(lsubst ubnd zext32 add1 ptr-m add-m cmp-m srng vptr-m vadd-m)`
+// and global CSE map `gsubst`. Volatile `vptr-m`/`vadd-m` overlays drop in O(1) at barriers. Returns `(new-insts st1 gsubst1 chg shl3-bad)`.
 fun xaAirOptLDpInsts(insts: List<Any?>, i: Long, n: Long, st: Any?, gsubst: Any?, valtbl: Any?, noTcP: Any?, blocks: Any?, shl3Bad: Any?, acc: Any?, chg: Any?): Any? {
     if (i >= n) {
         return listOf(if (chg != null) xaAirListToVec(reverse(acc)) else insts, st, gsubst, chg, shl3Bad)
@@ -2497,6 +2473,8 @@ fun xaAirOptLDpInsts(insts: List<Any?>, i: Long, n: Long, st: Any?, gsubst: Any?
         val addM = st[5]
         val cmpM = st[6]
         val srng = st[7]
+        val vptrM = st[8]
+        val vaddM = st[9]
         val orig = insts[i.toInt()]
         val ins = xaAirOptLDpSubstInst(orig, gsubst, lsubst)
         val subChg = (chg != null || !(orig == ins))
@@ -2510,11 +2488,10 @@ fun xaAirOptLDpInsts(insts: List<Any?>, i: Long, n: Long, st: Any?, gsubst: Any?
         val args = xaAirInstArgs(ins)
         val attrs = xaAirInstAttrs(ins)
         val facts = xaAirInstFacts(ins)
-        val hasPtr = ptrM.size > 0L
-        val hasAdd = addM.size > 0L
-        val keepPtr = if (hasPtr != null || hasAdd != null) xaAirOptLDpNoncallNogcP(op, attrs) else true
+        val keepPtr = if (vptrM != null || vaddM != null) xaAirOptLDpNoncallNogcP(op, attrs) else true
         val keepAdd = (keepPtr != null || (noTcP != null && (xaAirOptLDpNogcCallP(op, attrs)) != null))
-        val ptrM0a = if (!(hasPtr != null) || keepPtr != null) ptrM else xaAirOptDpKeepPtrInv2(ptrM)
+        val vptrM0 = if (keepPtr != null) vptrM else null
+        val vaddM0 = if (keepAdd != null) vaddM else null
         val refSrc = run {
             when {
                 (one != null &&
@@ -2532,7 +2509,7 @@ fun xaAirOptLDpInsts(insts: List<Any?>, i: Long, n: Long, st: Any?, gsubst: Any?
                         val rtn = xaAirVCalleeName(args)
                         (xaAirOptDpLenPresRtP(rtn) != null ||
                             ((rtn == "rt_fbip_vec_set" || rtn == "rt_b_vec_set") &&
-                                ptrM0a.containsKey("s104:" + xaAirOptDpRefGet(xaAirVOpArg1(nth(1L, args)), ptrM0a))))
+                                ptrM.containsKey("s104:" + xaAirOptDpRefGet(xaAirVOpArg1(nth(1L, args)), ptrM))))
                     }) != null) -> {
                     xaAirVOpArg1(nth(1L, args))
                 }
@@ -2541,15 +2518,15 @@ fun xaAirOptLDpInsts(insts: List<Any?>, i: Long, n: Long, st: Any?, gsubst: Any?
                 }
             }
         }
-        val ptrM0 = if (refSrc == null) ptrM0a else xaAirOptDpBindRefInst(d0, op, args, refSrc, ptrM0a, valtbl)
-        val addM0 = if (!(hasAdd != null) || keepAdd != null) addM else xaAirOptDpKeepVl(addM)
+        val ptrM0 = if (refSrc == null) ptrM else xaAirOptDpBindRefInst(d0, op, args, refSrc, ptrM, valtbl)
         val isI64 = (one != null && dty == "i64")
         val srng1 = if (isI64 != null) xaAirOptLDpSrngInst(d0, op, args, valtbl, srng) else srng
-        val dpEx = if (isI64 != null) xaAirOptDpTrackI64(d0, op, args, valtbl, ptrM0, srng1) else null
-        val ptrM1a = if (dpEx == null) ptrM0 else dpEx.first
+        val dpEx = if (isI64 != null) xaAirOptDpTrackI64(d0, op, args, valtbl, ptrM0, vptrM0, srng1) else null
+        val ptrM1a = if (dpEx == null) ptrM0 else nth(0L, dpEx)
+        val vptrM1 = if (dpEx == null) vptrM0 else nth(1L, dpEx)
+        val srng2 = if (dpEx == null) srng1 else nth(2L, dpEx)
         val ptrM1 = if (isI64 != null || (one != null && dty == "val" && op == "l.fix.word")) xaAirOptDpTrackRel(d0, dty, op, args, valtbl, ptrM1a) else ptrM1a
-        val srng2 = if (dpEx == null) srng1 else dpEx.second
-        val fsub = if (isI64 != null && facts == null && attrs == null) xaAirOptDpFastSub(one, op, dty, args, facts, attrs, valtbl, ptrM1, addM0) else null
+        val fsub = if (isI64 != null && facts == null && attrs == null) xaAirOptDpFastSub(one, op, dty, args, facts, attrs, valtbl, ptrM1, addM, vaddM0) else null
         val keepAcc = run {
             when {
                 chg != null -> {
@@ -2573,7 +2550,18 @@ fun xaAirOptLDpInsts(insts: List<Any?>, i: Long, n: Long, st: Any?, gsubst: Any?
                             insts,
                             i + 1L,
                             n,
-                            listOf(lsubst, ubnd, zext32, add1, ptrM1, addM0, cmpM, (srng2 + (d0 to Pair(fv, fv)))),
+                            listOf(
+                                lsubst,
+                                ubnd,
+                                zext32,
+                                add1,
+                                ptrM1,
+                                addM,
+                                cmpM,
+                                (srng2 + (d0 to Pair(fv, fv))),
+                                vptrM1,
+                                vaddM0
+                            ),
                             (gsubst + (d0 to listOf("imm-i", fv))),
                             valtbl,
                             noTcP,
@@ -2588,7 +2576,7 @@ fun xaAirOptLDpInsts(insts: List<Any?>, i: Long, n: Long, st: Any?, gsubst: Any?
                             insts,
                             i + 1L,
                             n,
-                            listOf(lsubst, ubnd, zext32, add1, ptrM1, addM0, cmpM, srng2),
+                            listOf(lsubst, ubnd, zext32, add1, ptrM1, addM, cmpM, srng2, vptrM1, vaddM0),
                             (gsubst + (d0 to listOf("var", fv))),
                             valtbl,
                             noTcP,
@@ -2599,11 +2587,12 @@ fun xaAirOptLDpInsts(insts: List<Any?>, i: Long, n: Long, st: Any?, gsubst: Any?
                         )
                     }
                     else -> {
+                        val ap = xaAirOptDpPutAddOv(addM, vaddM0, fv, d0)
                         return xaAirOptLDpInsts(
                             insts,
                             i + 1L,
                             n,
-                            listOf(lsubst, ubnd, zext32, add1, ptrM1, (addM0 + (fv to d0)), cmpM, srng2),
+                            listOf(lsubst, ubnd, zext32, add1, ptrM1, ap.first, cmpM, srng2, vptrM1, ap.second),
                             gsubst,
                             valtbl,
                             noTcP,
@@ -2623,46 +2612,13 @@ fun xaAirOptLDpInsts(insts: List<Any?>, i: Long, n: Long, st: Any?, gsubst: Any?
                 pairp(args) &&
                 xaAirVOpTag(args.first) == "var") -> {
                 val pk = "pfi:" + xaAirVOpArg1(args.first)
-                val hit = ptrM1[pk]
+                val hit = xaAirOptDpOvGet(ptrM1, vptrM1, pk)
                 if (hit != null) {
                     return xaAirOptLDpInsts(
                         insts,
                         i + 1L,
                         n,
-                        listOf(lsubst, ubnd, zext32, add1, ptrM1, addM0, cmpM, srng),
-                        (gsubst + (d0 to listOf("var", hit))),
-                        valtbl,
-                        noTcP,
-                        blocks,
-                        shl3Bad,
-                        if (chg != null) acc else xaAirOptGvnPrefix(insts, 0L, i, null),
-                        true
-                    )
-                } else {
-                    return xaAirOptLDpInsts(
-                        insts,
-                        i + 1L,
-                        n,
-                        listOf(lsubst, ubnd, zext32, add1, (ptrM1 + (pk to d0)), addM0, cmpM, srng),
-                        gsubst,
-                        valtbl,
-                        noTcP,
-                        blocks,
-                        shl3Bad,
-                        keepAcc,
-                        subChg
-                    )
-                }
-            }
-            (one != null && op == "l.ptr.add" && dty == "ptr" && facts == null && attrs == null) -> {
-                val pk = xaAirOptLDpPtrKey(args)
-                val hit = if (pk == null) null else ptrM1[pk]
-                if (hit != null) {
-                    return xaAirOptLDpInsts(
-                        insts,
-                        i + 1L,
-                        n,
-                        listOf(lsubst, ubnd, zext32, add1, ptrM1, addM0, cmpM, srng),
+                        listOf(lsubst, ubnd, zext32, add1, ptrM1, addM, cmpM, srng, vptrM1, vaddM0),
                         (gsubst + (d0 to listOf("var", hit))),
                         valtbl,
                         noTcP,
@@ -2681,10 +2637,56 @@ fun xaAirOptLDpInsts(insts: List<Any?>, i: Long, n: Long, st: Any?, gsubst: Any?
                             ubnd,
                             zext32,
                             add1,
-                            if (pk == null) ptrM1 else (ptrM1 + (pk to d0)),
-                            addM0,
+                            ptrM1,
+                            addM,
                             cmpM,
-                            srng
+                            srng,
+                            xaAirOptDpVolPut(vptrM1, pk, d0),
+                            vaddM0
+                        ),
+                        gsubst,
+                        valtbl,
+                        noTcP,
+                        blocks,
+                        shl3Bad,
+                        keepAcc,
+                        subChg
+                    )
+                }
+            }
+            (one != null && op == "l.ptr.add" && dty == "ptr" && facts == null && attrs == null) -> {
+                val pk = xaAirOptLDpPtrKey(args)
+                val hit = if (pk == null) null else xaAirOptDpOvGet(ptrM1, vptrM1, pk)
+                if (hit != null) {
+                    return xaAirOptLDpInsts(
+                        insts,
+                        i + 1L,
+                        n,
+                        listOf(lsubst, ubnd, zext32, add1, ptrM1, addM, cmpM, srng, vptrM1, vaddM0),
+                        (gsubst + (d0 to listOf("var", hit))),
+                        valtbl,
+                        noTcP,
+                        blocks,
+                        shl3Bad,
+                        if (chg != null) acc else xaAirOptGvnPrefix(insts, 0L, i, null),
+                        true
+                    )
+                } else {
+                    return xaAirOptLDpInsts(
+                        insts,
+                        i + 1L,
+                        n,
+                        listOf(
+                            lsubst,
+                            ubnd,
+                            zext32,
+                            add1,
+                            ptrM1,
+                            addM,
+                            cmpM,
+                            srng,
+                            if (pk == null) vptrM1 else xaAirOptDpVolPut(vptrM1, pk, d0),
+                            vaddM0
                         ),
                         gsubst,
                         valtbl,
@@ -2702,13 +2704,13 @@ fun xaAirOptLDpInsts(insts: List<Any?>, i: Long, n: Long, st: Any?, gsubst: Any?
                 facts == null &&
                 attrs == null) -> {
                 val ak = if (op == "l.add") xaAirOptLDpAddKey(args) else xaAirOptLDpSubKey(args)
-                val hit = if (ak == null) null else addM0[ak]
+                val hit = if (ak == null) null else xaAirOptDpOvGet(addM, vaddM0, ak)
                 if (hit != null) {
                     return xaAirOptLDpInsts(
                         insts,
                         i + 1L,
                         n,
-                        listOf(lsubst, ubnd, zext32, add1, ptrM1, addM0, cmpM, srng2),
+                        listOf(lsubst, ubnd, zext32, add1, ptrM1, addM, cmpM, srng2, vptrM1, vaddM0),
                         (gsubst + (d0 to listOf("var", hit))),
                         valtbl,
                         noTcP,
@@ -2729,9 +2731,11 @@ fun xaAirOptLDpInsts(insts: List<Any?>, i: Long, n: Long, st: Any?, gsubst: Any?
                             zext32,
                             am.second,
                             ptrM1,
-                            if (ak == null) addM0 else (addM0 + (ak to d0)),
+                            addM,
                             cmpM,
-                            srng2
+                            srng2,
+                            vptrM1,
+                            if (ak == null) vaddM0 else xaAirOptDpVolPut(vaddM0, ak, d0)
                         ),
                         gsubst,
                         valtbl,
@@ -2748,7 +2752,7 @@ fun xaAirOptLDpInsts(insts: List<Any?>, i: Long, n: Long, st: Any?, gsubst: Any?
                     insts,
                     i + 1L,
                     n,
-                    listOf(lsubst, ubnd, (zext32 + (d0 to true)), add1, ptrM1, addM0, cmpM, srng2),
+                    listOf(lsubst, ubnd, (zext32 + (d0 to true)), add1, ptrM1, addM, cmpM, srng2, vptrM1, vaddM0),
                     gsubst,
                     valtbl,
                     noTcP,
@@ -2806,31 +2810,25 @@ fun xaAirOptLDpInsts(insts: List<Any?>, i: Long, n: Long, st: Any?, gsubst: Any?
                 val shl3Bad1 = shl3P.first
                 val shl3Rw = shl3P.second
                 when {
-                    ubHit != null -> {
-                        val truth = op == "l.ule"
+                    (ubHit != null || sev != null) -> {
+                        val truth = if (ubHit != null) op == "l.ule" else sev == "true"
                         val nins = xaAirOptLB1FoldInst(dsts, xaAirInstSrc(ins), attrs, truth)
                         return xaAirOptLDpInsts(
                             insts,
                             i + 1L,
                             n,
-                            listOf(lsubst, ubnd, zext32, add1, ptrM1, addM0, (cmpM + (d0 to Pair("const", truth))), srng),
-                            gsubst,
-                            valtbl,
-                            noTcP,
-                            blocks,
-                            shl3Bad1,
-                            Pair(nins, if (chg != null) acc else xaAirOptGvnPrefix(insts, 0L, i, null)),
-                            true
-                        )
-                    }
-                    sev != null -> {
-                        val truth = sev == "true"
-                        val nins = xaAirOptLB1FoldInst(dsts, xaAirInstSrc(ins), attrs, truth)
-                        return xaAirOptLDpInsts(
-                            insts,
-                            i + 1L,
-                            n,
-                            listOf(lsubst, ubnd, zext32, add1, ptrM1, addM0, (cmpM + (d0 to Pair("const", truth))), srng),
+                            listOf(
+                                lsubst,
+                                ubnd,
+                                zext32,
+                                add1,
+                                ptrM1,
+                                addM,
+                                (cmpM + (d0 to Pair("const", truth))),
+                                srng,
+                                vptrM1,
+                                vaddM0
+                            ),
                             gsubst,
                             valtbl,
                             noTcP,
@@ -2853,7 +2851,7 @@ fun xaAirOptLDpInsts(insts: List<Any?>, i: Long, n: Long, st: Any?, gsubst: Any?
                             insts,
                             i + 1L,
                             n,
-                            listOf(lsubst, ubnd, zext32, add1, ptrM1, addM0, (cmpM + (d0 to shl3Rw)), srng),
+                            listOf(lsubst, ubnd, zext32, add1, ptrM1, addM, (cmpM + (d0 to shl3Rw)), srng, vptrM1, vaddM0),
                             gsubst,
                             valtbl,
                             noTcP,
@@ -2881,9 +2879,11 @@ fun xaAirOptLDpInsts(insts: List<Any?>, i: Long, n: Long, st: Any?, gsubst: Any?
                                 zext32,
                                 add1,
                                 ptrM1,
-                                addM0,
+                                addM,
                                 (cmpM + (d0 to listOf(nop, a0, listOf("var", yv)))),
-                                srng
+                                srng,
+                                vptrM1,
+                                vaddM0
                             ),
                             gsubst,
                             valtbl,
@@ -2899,7 +2899,18 @@ fun xaAirOptLDpInsts(insts: List<Any?>, i: Long, n: Long, st: Any?, gsubst: Any?
                             insts,
                             i + 1L,
                             n,
-                            listOf(lsubst, ubnd, zext32, add1, ptrM1, addM0, (cmpM + (d0 to listOf(op, a0, a1))), srng),
+                            listOf(
+                                lsubst,
+                                ubnd,
+                                zext32,
+                                add1,
+                                ptrM1,
+                                addM,
+                                (cmpM + (d0 to listOf(op, a0, a1))),
+                                srng,
+                                vptrM1,
+                                vaddM0
+                            ),
                             gsubst,
                             valtbl,
                             noTcP,
@@ -2910,7 +2921,7 @@ fun xaAirOptLDpInsts(insts: List<Any?>, i: Long, n: Long, st: Any?, gsubst: Any?
                         )
                     }
                     else -> {
-                        val st1 = if (ptrM1 == ptrM && addM0 == addM && srng2 == srng) st else listOf(lsubst, ubnd, zext32, add1, ptrM1, addM0, cmpM, srng2)
+                        val st1 = if (ptrM1 == ptrM && vptrM1 == vptrM && vaddM0 == vaddM && srng2 == srng) st else listOf(lsubst, ubnd, zext32, add1, ptrM1, addM, cmpM, srng2, vptrM1, vaddM0)
                         return xaAirOptLDpInsts(
                             insts,
                             i + 1L,
@@ -2928,7 +2939,7 @@ fun xaAirOptLDpInsts(insts: List<Any?>, i: Long, n: Long, st: Any?, gsubst: Any?
                 }
             }
             else -> {
-                val st1 = if (ptrM1 == ptrM && addM0 == addM && srng2 == srng) st else listOf(lsubst, ubnd, zext32, add1, ptrM1, addM0, cmpM, srng2)
+                val st1 = if (ptrM1 == ptrM && vptrM1 == vptrM && vaddM0 == vaddM && srng2 == srng) st else listOf(lsubst, ubnd, zext32, add1, ptrM1, addM, cmpM, srng2, vptrM1, vaddM0)
                 return xaAirOptLDpInsts(insts, i + 1L, n, st1, gsubst, valtbl, noTcP, blocks, shl3Bad, keepAcc, subChg)
             }
         }
@@ -3061,7 +3072,7 @@ fun xaAirOptLDpTerm(fromB: Any?, term0: Any?, st: Any?, gsubst: Any?, cfg: Any?,
                         val nt = if (ntref == tref && nfref == fref) term else xaAirMkTerm("br", listOf(args.first, ntref, nfref), xaAirTermSrc(term), xaAirTermAttrs(term))
                         val wt = xaAirOptLDpEdgeWantsP(fromB, ntref, cfg)
                         val wf = xaAirOptLDpEdgeWantsP(fromB, nfref, cfg)
-                        val pm104 = if ((wt != null && eqOnTrue != null) || (wf != null && !(eqOnTrue != null))) xaAirOptDpSub104Edge(cinfo, st[4]) else st[4]
+                        val pm104 = if ((wt != null && eqOnTrue != null) || (wf != null && !(eqOnTrue != null))) xaAirOptDpSub104Edge(cinfo, st[4], st[8]) else st[4]
                         val in1 = run {
                             if (!(wt != null)) {
                                 inM
@@ -3124,7 +3135,18 @@ fun xaAirOptLDpTerm(fromB: Any?, term0: Any?, st: Any?, gsubst: Any?, cfg: Any?,
                                         st[1]
                                     }
                                 }
-                                val stT = listOf(st[0], ubT, st[2], st[3], pmT, st[5], (st[6] + (cn to Pair("const", true))), srT)
+                                val stT = listOf(
+                                    st[0],
+                                    ubT,
+                                    st[2],
+                                    st[3],
+                                    pmT,
+                                    st[5],
+                                    (st[6] + (cn to Pair("const", true))),
+                                    srT,
+                                    st[8],
+                                    st[9]
+                                )
                                 xaAirOptLDpPushEdge(fromB, tref, cfg, stT, inM)
                             }
                         }
@@ -3134,7 +3156,18 @@ fun xaAirOptLDpTerm(fromB: Any?, term0: Any?, st: Any?, gsubst: Any?, cfg: Any?,
                             } else {
                                 val srF = xaAirOptLDpSrngEdgeShl(cinfo, null, valtbl, st[4], srng)
                                 val pmF = xaAirOptDpRelEdge(cinfo, null, st[4], srF)
-                                val stF = listOf(st[0], st[1], st[2], st[3], pmF, st[5], (st[6] + (cn to Pair("const", null))), srF)
+                                val stF = listOf(
+                                    st[0],
+                                    st[1],
+                                    st[2],
+                                    st[3],
+                                    pmF,
+                                    st[5],
+                                    (st[6] + (cn to Pair("const", null))),
+                                    srF,
+                                    st[8],
+                                    st[9]
+                                )
                                 xaAirOptLDpPushEdge(fromB, fref, cfg, stF, in1)
                             }
                         }
@@ -6511,7 +6544,8 @@ private fun xaAirOptSfLoopCost(fn: Any?): Any? {
         val pri = xaAirOptBlksPri(blocks, blkidx)
         val rpo = nth(1L, pri)
         val idom = nth(2L, pri)
-        val beM = xaAirCsBackEdges(rpo, blocks, blkidx, idom, emptyMap())
+        val dom = if (nb > 4L) xaAirVDomEuler(idom, nb) else idom
+        val beM = xaAirCsBackEdges(rpo, blocks, blkidx, dom, emptyMap())
         val dm = xaAirCsLoopDepths(mapKeys(beM), beM, nth(0L, pri), emptyMap())
         return xaAirOptSfLcostBlks(rpo, blocks, dm, 0L)
     }

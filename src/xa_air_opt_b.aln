@@ -711,9 +711,9 @@
                   (not (f64p (xa-air-v-op-arg1 b))) (>= (xa-air-v-op-arg1 b) 0)
                   (<= (xa-air-v-op-arg1 b) 4294967295))))))
 
-;; Empty 8-slot dom-prop state `#(lsubst ubnd zext32 add1 ptr-m add-m cmp-m srng)`.
+;; Empty 10-slot dom-prop state `#(lsubst ubnd zext32 add1 ptr-m add-m cmp-m srng vptr-m vadd-m)`.
 (def- xa-air-opt-l-dp-empty-st ()
-  (vec (map) (map) (map) (map) (map) (map) (map) (map)))
+  (vec (map) (map) (map) (map) (map) (map) (map) (map) nil nil))
 
 ;; True when no instruction in `insts[i..n)` can trigger GC or a safepoint (allows preserving `ptr-m` across `idom`).
 (def- xa-air-opt-l-dp-blk-nogc-p ((insts vec) (i i64) (n i64))
@@ -728,13 +728,11 @@
       (if (xa-air-opt-l-dp-blk-nogc-p insts 0 (vec-len insts)) (xa-air-opt-l-dp-fn-nogc-p blocks (fx+ b 1) nb)
         nil))))
 
-;; Strips mutable CSE maps from `st`; keeps pure `ptr-m`/`add-m` across `idom`/loops in GC-free `no-tc` functions
-;; and preserves immutable `s104:`/`ref:`/`vl:` facts across all dominator merges.
+;; Strips volatile `vptr-m`/`vadd-m` overlays in O(1) unless `nogc-notc-p`, preserving all invariant `ptr-m`/`add-m` facts.
 (def- xa-air-opt-l-dp-pure-st (st nogc-notc-p)
-  (let* ((pm (at st 4)) (am (at st 5)) (pm1 (cond (nogc-notc-p pm) ((fx= (map-len pm) 0) pm)
-             (t (xa-air-opt-dp-keep-ptr-inv2 pm)))) (am1 (cond (nogc-notc-p am)
-             ((fx= (map-len am) 0) am) (t (xa-air-opt-dp-keep-vl am)))))
-    (vec (at st 0) (at st 1) (at st 2) (at st 3) pm1 am1 (at st 6) (at st 7))))
+  (if (or nogc-notc-p (and (null (at st 8)) (null (at st 9))))
+    st
+    (vec (at st 0) (at st 1) (at st 2) (at st 3) (at st 4) (at st 5) (at st 6) (at st 7) nil nil)))
 
 ;; True when `opnd` is an `i64` SSA variable or signed 64-bit integer immediate.
 (def xa-air-opt-l-dp-i64-op-p (opnd valtbl)
@@ -964,36 +962,30 @@
 
 ;; True when `from-b -> tid` is the unique non-backedge entry into natural loop header `tid`.
 (def xa-air-opt-l-dp-loop-entry-p (from-b tid preds-m idom)
-  (and (equal (get idom tid) from-b)
+  (and (not (fx= tid from-b)) (equal (get idom tid) from-b)
        (let ((ps (get preds-m tid)))
-         (and (pairp ps) (not (xa-air-v-dom-p tid from-b idom))
-              (xa-air-opt-l-dp-all-entry-or-be-p ps from-b tid idom)))))
+         (and (pairp ps) (xa-air-opt-l-dp-all-entry-or-be-p ps from-b tid idom)))))
 
-;; Walks instructions i..n-1 of one block updating local state `st = #(lsubst ubnd zext32 add1 ptr-m add-m cmp-m srng)`
-;; and global CSE map `gsubst`. Returns `(new-insts st1 gsubst1 chg)`.
+;; Walks instructions i..n-1 of one block updating local state `st = #(lsubst ubnd zext32 add1 ptr-m add-m cmp-m srng vptr-m vadd-m)`
+;; and global CSE map `gsubst`. Volatile `vptr-m`/`vadd-m` overlays drop in O(1) at barriers. Returns `(new-insts st1 gsubst1 chg shl3-bad)`.
 (def xa-air-opt-l-dp-insts ((insts vec) (i i64) (n i64) st gsubst valtbl no-tc-p blocks shl3-bad acc chg)
   (if (fx>= i n)
     (list (if chg (xa-air-list-to-vec (reverse acc)) insts) st gsubst chg shl3-bad)
-    (let* ((lsubst (at st 0)) (ubnd (at st 1)) (zext32 (at st 2))
-           (add1 (at st 3)) (ptr-m (at st 4)) (add-m (at st 5)) (cmp-m (at st 6)) (srng (at st 7))
+    (let* ((lsubst (at st 0)) (ubnd (at st 1)) (zext32 (at st 2)) (add1 (at st 3))
+           (ptr-m (at st 4)) (add-m (at st 5)) (cmp-m (at st 6)) (srng (at st 7))
+           (vptr-m (at st 8)) (vadd-m (at st 9))
            (orig (vec-ref insts i))
            (ins (xa-air-opt-l-dp-subst-inst orig gsubst lsubst))
            (sub-chg (or chg (not (eq orig ins))))
-           (dsts (xa-air-inst-dsts ins))
-           (one (and (pairp dsts) (null (cdr dsts))))
+           (dsts (xa-air-inst-dsts ins)) (one (and (pairp dsts) (null (cdr dsts))))
            (d0 (if one (xa-air-v-dst-name (car dsts)) nil))
-           (dty0 (if one (xa-air-v-param-type (car dsts)) ""))
-           (dty (if (stringp dty0) dty0 (str dty0)))
-           (op0 (xa-air-inst-op ins))
-           (op (if (stringp op0) op0 (str op0)))
-           (args (xa-air-inst-args ins))
-           (attrs (xa-air-inst-attrs ins))
-           (facts (xa-air-inst-facts ins))
-           (has-ptr (fx> (map-len ptr-m) 0))
-           (has-add (fx> (map-len add-m) 0))
-           (keep-ptr (if (or has-ptr has-add) (xa-air-opt-l-dp-noncall-nogc-p op attrs) t))
+           (dty0 (if one (xa-air-v-param-type (car dsts)) "")) (dty (if (stringp dty0) dty0 (str dty0)))
+           (op0 (xa-air-inst-op ins)) (op (if (stringp op0) op0 (str op0)))
+           (args (xa-air-inst-args ins)) (attrs (xa-air-inst-attrs ins)) (facts (xa-air-inst-facts ins))
+           (keep-ptr (if (or (not (null vptr-m)) (not (null vadd-m))) (xa-air-opt-l-dp-noncall-nogc-p op attrs) t))
            (keep-add (or keep-ptr (and no-tc-p (xa-air-opt-l-dp-nogc-call-p op attrs))))
-           (ptr-m0a (if (or (not has-ptr) keep-ptr) ptr-m (xa-air-opt-dp-keep-ptr-inv2 ptr-m)))
+           (vptr-m0 (if keep-ptr vptr-m nil))
+           (vadd-m0 (if keep-add vadd-m nil))
            (ref-src (cond
                       ((and one (or (equal op "h.refine") (equal op "l.copy")) (pairp args) (eq (xa-air-v-op-tag (car args)) 'var))
                        (xa-air-v-op-arg1 (car args)))
@@ -1002,66 +994,64 @@
                             (let ((rtn (xa-air-v-callee-name args)))
                               (or (xa-air-opt-dp-len-pres-rt-p rtn)
                                   (and (or (equal rtn "rt_fbip_vec_set") (equal rtn "rt_b_vec_set"))
-                                       (has ptr-m0a
-                                            (cat "s104:" (xa-air-opt-dp-ref-get (xa-air-v-op-arg1 (nth 1 args)) ptr-m0a)))))))
+                                       (has ptr-m (cat "s104:" (xa-air-opt-dp-ref-get (xa-air-v-op-arg1 (nth 1 args)) ptr-m)))))))
                        (xa-air-v-op-arg1 (nth 1 args)))
                       (t nil)))
-           (ptr-m0 (if (null ref-src) ptr-m0a (xa-air-opt-dp-bind-ref-inst d0 op args ref-src ptr-m0a valtbl)))
-           (add-m0 (if (or (not has-add) keep-add) add-m (xa-air-opt-dp-keep-vl add-m)))
+           (ptr-m0 (if (null ref-src) ptr-m (xa-air-opt-dp-bind-ref-inst d0 op args ref-src ptr-m valtbl)))
            (is-i64 (and one (equal dty "i64")))
            (srng1 (if is-i64 (xa-air-opt-l-dp-srng-inst d0 op args valtbl srng) srng))
-           (dp-ex (if is-i64 (xa-air-opt-dp-track-i64 d0 op args valtbl ptr-m0 srng1) nil))
-           (ptr-m1a (if (null dp-ex) ptr-m0 (car dp-ex)))
+           (dp-ex (if is-i64 (xa-air-opt-dp-track-i64 d0 op args valtbl ptr-m0 vptr-m0 srng1) nil))
+           (ptr-m1a (if (null dp-ex) ptr-m0 (nth 0 dp-ex)))
+           (vptr-m1 (if (null dp-ex) vptr-m0 (nth 1 dp-ex)))
+           (srng2 (if (null dp-ex) srng1 (nth 2 dp-ex)))
            (ptr-m1 (if (or is-i64 (and one (equal dty "val") (equal op "l.fix.word")))
                      (xa-air-opt-dp-track-rel d0 dty op args valtbl ptr-m1a) ptr-m1a))
-           (srng2 (if (null dp-ex) srng1 (cdr dp-ex)))
            (fsub (if (and is-i64 (null facts) (null attrs))
-                   (xa-air-opt-dp-fast-sub one op dty args facts attrs valtbl ptr-m1 add-m0) nil))
+                   (xa-air-opt-dp-fast-sub one op dty args facts attrs valtbl ptr-m1 add-m vadd-m0) nil))
            (keep-acc (cond (chg (cons ins acc)) (sub-chg (cons ins (xa-air-opt-gvn-prefix insts 0 i nil))) (t nil))))
       (cond
         ((not (null fsub))
          (let ((ft (car fsub)) (fv (cdr fsub)))
            (cond
              ((eq ft 'imm)
-              (xa-air-opt-l-dp-insts insts (fx+ i 1) n (vec lsubst ubnd zext32 add1 ptr-m1 add-m0 cmp-m (put srng2 d0 (cons fv fv)))
+              (xa-air-opt-l-dp-insts insts (fx+ i 1) n (vec lsubst ubnd zext32 add1 ptr-m1 add-m cmp-m (put srng2 d0 (cons fv fv)) vptr-m1 vadd-m0)
                 (put gsubst d0 (list 'imm-i fv)) valtbl no-tc-p blocks shl3-bad (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil)) t))
              ((eq ft 'hit)
-              (xa-air-opt-l-dp-insts insts (fx+ i 1) n (vec lsubst ubnd zext32 add1 ptr-m1 add-m0 cmp-m srng2)
+              (xa-air-opt-l-dp-insts insts (fx+ i 1) n (vec lsubst ubnd zext32 add1 ptr-m1 add-m cmp-m srng2 vptr-m1 vadd-m0)
                 (put gsubst d0 (list 'var fv)) valtbl no-tc-p blocks shl3-bad (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil)) t))
              (t
-              (xa-air-opt-l-dp-insts insts (fx+ i 1) n (vec lsubst ubnd zext32 add1 ptr-m1 (put add-m0 fv d0) cmp-m srng2)
-                gsubst valtbl no-tc-p blocks shl3-bad keep-acc sub-chg)))))
+              (let ((ap (xa-air-opt-dp-put-add-ov add-m vadd-m0 fv d0)))
+                (xa-air-opt-l-dp-insts insts (fx+ i 1) n (vec lsubst ubnd zext32 add1 ptr-m1 (car ap) cmp-m srng2 vptr-m1 (cdr ap))
+                  gsubst valtbl no-tc-p blocks shl3-bad keep-acc sub-chg))))))
         ((and one (equal op "l.i64.to.ptr") (equal dty "ptr") (null facts) (null attrs)
               (pairp args) (eq (xa-air-v-op-tag (car args)) 'var))
-         (let* ((pk (cat "pfi:" (xa-air-v-op-arg1 (car args))))
-                (hit (get ptr-m1 pk)))
+         (let* ((pk (cat "pfi:" (xa-air-v-op-arg1 (car args)))) (hit (xa-air-opt-dp-ov-get ptr-m1 vptr-m1 pk)))
            (if (not (null hit))
-             (xa-air-opt-l-dp-insts insts (fx+ i 1) n (vec lsubst ubnd zext32 add1 ptr-m1 add-m0 cmp-m srng)
+             (xa-air-opt-l-dp-insts insts (fx+ i 1) n (vec lsubst ubnd zext32 add1 ptr-m1 add-m cmp-m srng vptr-m1 vadd-m0)
                (put gsubst d0 (list 'var hit)) valtbl no-tc-p blocks shl3-bad (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil)) t)
              (xa-air-opt-l-dp-insts insts (fx+ i 1) n
-               (vec lsubst ubnd zext32 add1 (put ptr-m1 pk d0) add-m0 cmp-m srng)
+               (vec lsubst ubnd zext32 add1 ptr-m1 add-m cmp-m srng (xa-air-opt-dp-vol-put vptr-m1 pk d0) vadd-m0)
                gsubst valtbl no-tc-p blocks shl3-bad keep-acc sub-chg))))
         ((and one (equal op "l.ptr.add") (equal dty "ptr") (null facts) (null attrs))
-         (let* ((pk (xa-air-opt-l-dp-ptr-key args))
-                (hit (if (null pk) nil (get ptr-m1 pk))))
+         (let* ((pk (xa-air-opt-l-dp-ptr-key args)) (hit (if (null pk) nil (xa-air-opt-dp-ov-get ptr-m1 vptr-m1 pk))))
            (if (not (null hit))
-             (xa-air-opt-l-dp-insts insts (fx+ i 1) n (vec lsubst ubnd zext32 add1 ptr-m1 add-m0 cmp-m srng)
+             (xa-air-opt-l-dp-insts insts (fx+ i 1) n (vec lsubst ubnd zext32 add1 ptr-m1 add-m cmp-m srng vptr-m1 vadd-m0)
                (put gsubst d0 (list 'var hit)) valtbl no-tc-p blocks shl3-bad (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil)) t)
              (xa-air-opt-l-dp-insts insts (fx+ i 1) n
-               (vec lsubst ubnd zext32 add1 (if (null pk) ptr-m1 (put ptr-m1 pk d0)) add-m0 cmp-m srng)
+               (vec lsubst ubnd zext32 add1 ptr-m1 add-m cmp-m srng (if (null pk) vptr-m1 (xa-air-opt-dp-vol-put vptr-m1 pk d0)) vadd-m0)
                gsubst valtbl no-tc-p blocks shl3-bad keep-acc sub-chg))))
         ((and one (or (equal op "l.add") (equal op "l.sub")) (equal dty "i64") (null facts) (null attrs))
          (let* ((ak (if (equal op "l.add") (xa-air-opt-l-dp-add-key args) (xa-air-opt-l-dp-sub-key args)))
-                (hit (if (null ak) nil (get add-m0 ak))))
+                (hit (if (null ak) nil (xa-air-opt-dp-ov-get add-m vadd-m0 ak))))
            (if (not (null hit))
-             (xa-air-opt-l-dp-insts insts (fx+ i 1) n (vec lsubst ubnd zext32 add1 ptr-m1 add-m0 cmp-m srng2)
+             (xa-air-opt-l-dp-insts insts (fx+ i 1) n (vec lsubst ubnd zext32 add1 ptr-m1 add-m cmp-m srng2 vptr-m1 vadd-m0)
                (put gsubst d0 (list 'var hit)) valtbl no-tc-p blocks shl3-bad (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil)) t)
              (let ((am (if (equal op "l.add") (xa-air-opt-l-dp-add-meta d0 args ubnd zext32 add1) (cons ubnd add1))))
                (xa-air-opt-l-dp-insts insts (fx+ i 1) n
-                 (vec lsubst (car am) zext32 (cdr am) ptr-m1 (if (null ak) add-m0 (put add-m0 ak d0)) cmp-m srng2)
+                 (vec lsubst (car am) zext32 (cdr am) ptr-m1 add-m cmp-m srng2 vptr-m1 (if (null ak) vadd-m0 (xa-air-opt-dp-vol-put vadd-m0 ak d0)))
                  gsubst valtbl no-tc-p blocks shl3-bad keep-acc sub-chg)))))
         ((and one (equal dty "i64") (xa-air-opt-l-dp-u32-op-p op args valtbl))
-         (xa-air-opt-l-dp-insts insts (fx+ i 1) n (vec lsubst ubnd (put zext32 d0 t) add1 ptr-m1 add-m0 cmp-m srng2)
+         (xa-air-opt-l-dp-insts insts (fx+ i 1) n (vec lsubst ubnd (put zext32 d0 t) add1 ptr-m1 add-m cmp-m srng2 vptr-m1 vadd-m0)
            gsubst valtbl no-tc-p blocks shl3-bad keep-acc sub-chg))
         ((and one (equal dty "b1") (pairp args) (pairp (cdr args)))
          (let* ((a0 (car args)) (a1 (nth 1 args))
@@ -1082,42 +1072,35 @@
                 (shl3-p (if (or ub-hit (not (null sev))) (cons shl3-bad nil) (xa-air-opt-dp-cmp-shl3-lazy op a0 a1 attrs ptr-m1 blocks shl3-bad)))
                 (shl3-bad1 (car shl3-p)) (shl3-rw (cdr shl3-p)))
            (cond
-             (ub-hit
-              (let* ((truth (equal op "l.ule"))
+             ((or ub-hit (not (null sev)))
+              (let* ((truth (if ub-hit (equal op "l.ule") (eq sev 'true)))
                      (nins (xa-air-opt-l-b1-fold-inst dsts (xa-air-inst-src ins) attrs truth)))
                 (xa-air-opt-l-dp-insts insts (fx+ i 1) n
-                  (vec lsubst ubnd zext32 add1 ptr-m1 add-m0 (put cmp-m d0 (cons 'const truth)) srng)
-                  gsubst valtbl no-tc-p blocks shl3-bad1 (cons nins (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil))) t)))
-             ((not (null sev))
-              (let* ((truth (eq sev 'true))
-                     (nins (xa-air-opt-l-b1-fold-inst dsts (xa-air-inst-src ins) attrs truth)))
-                (xa-air-opt-l-dp-insts insts (fx+ i 1) n
-                  (vec lsubst ubnd zext32 add1 ptr-m1 add-m0 (put cmp-m d0 (cons 'const truth)) srng)
+                  (vec lsubst ubnd zext32 add1 ptr-m1 add-m (put cmp-m d0 (cons 'const truth)) srng vptr-m1 vadd-m0)
                   gsubst valtbl no-tc-p blocks shl3-bad1 (cons nins (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil))) t)))
              ((not (null shl3-rw))
               (let ((nins (xa-air-mk-inst dsts (nth 0 shl3-rw) (list (nth 1 shl3-rw) (nth 2 shl3-rw)) facts (xa-air-inst-src ins) nil)))
                 (xa-air-opt-l-dp-insts insts (fx+ i 1) n
-                  (vec lsubst ubnd zext32 add1 ptr-m1 add-m0 (put cmp-m d0 shl3-rw) srng)
+                  (vec lsubst ubnd zext32 add1 ptr-m1 add-m (put cmp-m d0 shl3-rw) srng vptr-m1 vadd-m0)
                   gsubst valtbl no-tc-p blocks shl3-bad1 (cons nins (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil))) t)))
              ((and (fx> (map-len add1) 0) (or (equal op "l.ge") (equal op "l.lt")) (null attrs)
                    (eq (xa-air-v-op-tag a1) 'var) (has add1 (xa-air-v-op-arg1 a1)))
-              (let* ((yv (get add1 (xa-air-v-op-arg1 a1)))
-                     (nop (if (equal op "l.ge") "l.gt" "l.le"))
+              (let* ((yv (get add1 (xa-air-v-op-arg1 a1))) (nop (if (equal op "l.ge") "l.gt" "l.le"))
                      (nins (xa-air-mk-inst dsts nop (list a0 (list 'var yv)) facts (xa-air-inst-src ins) attrs)))
                 (xa-air-opt-l-dp-insts insts (fx+ i 1) n
-                  (vec lsubst ubnd zext32 add1 ptr-m1 add-m0 (put cmp-m d0 (list nop a0 (list 'var yv))) srng)
+                  (vec lsubst ubnd zext32 add1 ptr-m1 add-m (put cmp-m d0 (list nop a0 (list 'var yv))) srng vptr-m1 vadd-m0)
                   gsubst valtbl no-tc-p blocks shl3-bad1 (cons nins (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil))) t)))
              (i64-cmp
               (xa-air-opt-l-dp-insts insts (fx+ i 1) n
-                (vec lsubst ubnd zext32 add1 ptr-m1 add-m0 (put cmp-m d0 (list op a0 a1)) srng)
+                (vec lsubst ubnd zext32 add1 ptr-m1 add-m (put cmp-m d0 (list op a0 a1)) srng vptr-m1 vadd-m0)
                 gsubst valtbl no-tc-p blocks shl3-bad1 keep-acc sub-chg))
              (t
-              (let ((st1 (if (and (eq ptr-m1 ptr-m) (eq add-m0 add-m) (eq srng2 srng))
-                           st (vec lsubst ubnd zext32 add1 ptr-m1 add-m0 cmp-m srng2))))
+              (let ((st1 (if (and (eq ptr-m1 ptr-m) (eq vptr-m1 vptr-m) (eq vadd-m0 vadd-m) (eq srng2 srng))
+                           st (vec lsubst ubnd zext32 add1 ptr-m1 add-m cmp-m srng2 vptr-m1 vadd-m0))))
                 (xa-air-opt-l-dp-insts insts (fx+ i 1) n st1 gsubst valtbl no-tc-p blocks shl3-bad1 keep-acc sub-chg))))))
         (t
-         (let ((st1 (if (and (eq ptr-m1 ptr-m) (eq add-m0 add-m) (eq srng2 srng))
-                      st (vec lsubst ubnd zext32 add1 ptr-m1 add-m0 cmp-m srng2))))
+         (let ((st1 (if (and (eq ptr-m1 ptr-m) (eq vptr-m1 vptr-m) (eq vadd-m0 vadd-m) (eq srng2 srng))
+                      st (vec lsubst ubnd zext32 add1 ptr-m1 add-m cmp-m srng2 vptr-m1 vadd-m0))))
            (xa-air-opt-l-dp-insts insts (fx+ i 1) n st1 gsubst valtbl no-tc-p blocks shl3-bad keep-acc sub-chg)))))))
 
 ;; Substitutes `(var from) -> rep` inside one `blk-ref` operand's edge arguments.
@@ -1212,7 +1195,7 @@
                            (xa-air-mk-term "br" (list (car args) ntref nfref) (xa-air-term-src term) (xa-air-term-attrs term))))
                      (wt (xa-air-opt-l-dp-edge-wants-p from-b ntref cfg))
                      (wf (xa-air-opt-l-dp-edge-wants-p from-b nfref cfg))
-                     (pm104 (if (or (and wt eq-on-true) (and wf (not eq-on-true))) (xa-air-opt-dp-sub104-edge cinfo (at st 4)) (at st 4)))
+                     (pm104 (if (or (and wt eq-on-true) (and wf (not eq-on-true))) (xa-air-opt-dp-sub104-edge cinfo (at st 4) (at st 8)) (at st 4)))
                      (in1 (if (not wt) in-m
                             (let* ((sr-t (xa-air-opt-l-dp-srng-edge-shl cinfo t valtbl (at st 4) srng))
                                    (s0 (vec-set (vec-set st 6 (put (at st 6) cn (cons 'const t))) 7 sr-t))
@@ -1241,12 +1224,12 @@
                                                            (t -1))))
                                              (if (>= u 0) (put (at st 1) vn u) (at st 1)))
                                            (at st 1)))
-                                   (st-t (vec (at st 0) ub-t (at st 2) (at st 3) pm-t (at st 5) (put (at st 6) cn (cons 'const t)) sr-t)))
+                                   (st-t (vec (at st 0) ub-t (at st 2) (at st 3) pm-t (at st 5) (put (at st 6) cn (cons 'const t)) sr-t (at st 8) (at st 9))))
                               (xa-air-opt-l-dp-push-edge from-b tref cfg st-t in-m))))
                      (in2 (if (not wf) in1
                             (let* ((sr-f (xa-air-opt-l-dp-srng-edge-shl cinfo nil valtbl (at st 4) srng))
                                    (pm-f (xa-air-opt-dp-rel-edge cinfo nil (at st 4) sr-f))
-                                   (st-f (vec (at st 0) (at st 1) (at st 2) (at st 3) pm-f (at st 5) (put (at st 6) cn (cons 'const nil)) sr-f)))
+                                   (st-f (vec (at st 0) (at st 1) (at st 2) (at st 3) pm-f (at st 5) (put (at st 6) cn (cons 'const nil)) sr-f (at st 8) (at st 9))))
                               (xa-air-opt-l-dp-push-edge from-b fref cfg st-f in1)))))
                 (list term in2 tchg0)))
              (t
@@ -2789,7 +2772,8 @@
     (if (fx< nb 3) 0
       (let* ((blkidx (xa-air-fn-blkidx fn)) (pri (xa-air-opt-blks-pri blocks blkidx))
              (rpo (nth 1 pri)) (idom (nth 2 pri))
-             (be-m (xa-air-cs-back-edges rpo blocks blkidx idom (map)))
+             (dom (if (fx> nb 4) (xa-air-v-dom-euler idom nb) idom))
+             (be-m (xa-air-cs-back-edges rpo blocks blkidx dom (map)))
              (dm (xa-air-cs-loop-depths (map-keys be-m) be-m (nth 0 pri) (map))))
         (xa-air-opt-sf-lcost-blks rpo blocks dm 0)))))
 

@@ -3215,7 +3215,7 @@ pub fn xa_air_r2g_expr_key(op: Val, args: Val, allow_add_sel: Val) -> Val {
 /// Dom-prop fast-sub hook extending AIR-L GVN to `l.mul`, `l.xor`, `l.or`, `l.shr` (commutative canonicalized).
 /// Leaves `l.shl`/`l.sar`/`l.and` intact for pre-R2 `uiv2`/`r1-bce-win`/`r2-post-dom` pattern matchers; all 7 ops
 /// (`l.mul`, `l.xor`, `l.shr`, `l.shl`, `l.or`, `l.and`, `l.sar`) are GVN'd post-`uiv2` by `xa-air-opt-r2-gvn-fn`.
-pub fn xa_air_opt_r2_dp_bw_mul_sub(op: Val, args: Val, valtbl: Val, add_m0: Val) -> Val {
+pub fn xa_air_opt_r2_dp_bw_mul_sub(op: Val, args: Val, valtbl: Val, add_m: Val, vadd_m: Val) -> Val {
     if (!((op == "l.mul") || (op == "l.xor") || (op == "l.or") || (op == "l.shr"))) {
         None
     } else {
@@ -3223,7 +3223,7 @@ pub fn xa_air_opt_r2_dp_bw_mul_sub(op: Val, args: Val, valtbl: Val, add_m0: Val)
         if k.is_none() {
             None
         } else {
-            let hit = add_m0.get(k);
+            let hit = xa_air_opt_dp_ov_get(add_m, vadd_m, k);
             if hit.is_none() {
                 cons(sym("rec"), k)
             } else {

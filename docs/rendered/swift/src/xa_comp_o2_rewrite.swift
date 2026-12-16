@@ -684,14 +684,29 @@ func xaO2RwVecElemTypes(_ rhs: Any?, _ shad: Any?, _ tenv: Any?, _ mset: Any?, _
 }
 
 /// Extends `cvenv` across parallel `let` bindings with sound `(vec ...)` element types for unmutated, non-duplicate bindings.
-func xaO2RwBindLetCvenv(_ rbnds: Any?, _ allb: Any?, _ oshad: Any?, _ otenv: Any?, _ ocv: Any?, _ mset: Any?, _ ctxinfo: Any?, _ acc: Any?) -> Any? {
+/// `bcnt` is either a precomputed O(1) binding-count map (`xa-o2-let-bnd-counts`) or the raw `allb` list.
+func xaO2RwBindLetCvenv(_ rbnds: Any?, _ bcnt: Any?, _ oshad: Any?, _ otenv: Any?, _ ocv: Any?, _ mset: Any?, _ ctxinfo: Any?, _ acc: Any?) -> Any? {
     if rbnds == nil {
         return acc
     } else {
         let b = rbnds.0
         let bnm = String(xaMacBndVar(b))
-        let cv = (((xaSbHasP(bnm, mset)) != nil || xaO2BceCountBnd(allb, bnm, 0) > 1) ? nil : xaO2RwVecElemTypes(nth(1, b), oshad, otenv, mset, ctxinfo))
-        return xaO2RwBindLetCvenv(rbnds.1, allb, oshad, otenv, ocv, mset, ctxinfo, xaAvlPut(bnm, cv, acc))
+        let dup = ({
+            if mapp(bcnt) {
+                return ({
+                    let c = bcnt[bnm]
+                    if c == nil {
+                        return 0
+                    } else {
+                        return c
+                    }
+                }()) > 1
+            } else {
+                return xaO2BceCountBnd(bcnt, bnm, 0) > 1
+            }
+        }())
+        let cv = (((xaSbHasP(bnm, mset)) != nil || dup != nil) ? nil : xaO2RwVecElemTypes(nth(1, b), oshad, otenv, mset, ctxinfo))
+        return xaO2RwBindLetCvenv(rbnds.1, bcnt, oshad, otenv, ocv, mset, ctxinfo, xaAvlPut(bnm, cv, acc))
     }
 }
 
@@ -708,16 +723,31 @@ func xaO2RwBindLetTenv(_ rbnds: Any?, _ otenv: Any?, _ mset: Any?, _ ctxinfo: An
 }
 
 /// Extends `sfenv` across parallel `let` bindings with strict-fixnum proofs for unmutated, non-duplicate bindings.
-func xaO2RwBindLetSfenv(_ rbnds: Any?, _ allb: Any?, _ oshad: Any?, _ otenv: Any?, _ osf: Any?, _ mset: Any?, _ ctxinfo: Any?, _ acc: Any?) -> Any? {
+/// `bcnt` is either a precomputed O(1) binding-count map (`xa-o2-let-bnd-counts`) or the raw `allb` list.
+func xaO2RwBindLetSfenv(_ rbnds: Any?, _ bcnt: Any?, _ oshad: Any?, _ otenv: Any?, _ osf: Any?, _ mset: Any?, _ ctxinfo: Any?, _ acc: Any?) -> Any? {
     if rbnds == nil {
         return acc
     } else {
         let b = rbnds.0
         let bnm = String(xaMacBndVar(b))
-        let ok = (((xaSbHasP(bnm, mset)) != nil || xaO2BceCountBnd(allb, bnm, 0) > 1) ? nil : xaO2RwStrictFixnumP(nth(1, b), osf, oshad, otenv, mset, ctxinfo))
+        let dup = ({
+            if mapp(bcnt) {
+                return ({
+                    let c = bcnt[bnm]
+                    if c == nil {
+                        return 0
+                    } else {
+                        return c
+                    }
+                }()) > 1
+            } else {
+                return xaO2BceCountBnd(bcnt, bnm, 0) > 1
+            }
+        }())
+        let ok = (((xaSbHasP(bnm, mset)) != nil || dup != nil) ? nil : xaO2RwStrictFixnumP(nth(1, b), osf, oshad, otenv, mset, ctxinfo))
         return xaO2RwBindLetSfenv(
             rbnds.1,
-            allb,
+            bcnt,
             oshad,
             otenv,
             osf,
@@ -1049,7 +1079,15 @@ func xaO2SimplifyLetWith(_ hd: Any?, _ bnds: Any?, _ rbnds: Any?, _ renvs: Any?,
         }
     } else {
         let bshad = xaSymSetAddList(xaCapLetNames(bnds, nil), shad)
-        return xaO2SimplifyLetLoop(bnds, bnds, 0, body, mset, globs, shad, bshad, otenv, osf, ctxinfo, nil)
+        if (pairp(bnds) &&
+            pairp(bnds.1) &&
+            pairp(cddr(bnds)) &&
+            pairp(cddr(bnds).1) &&
+            pairp(cddr(cddr(bnds)))) {
+            return xaO2SimplifyLetFast(bnds, body, mset, globs, shad, bshad, otenv, osf, ctxinfo)
+        } else {
+            return xaO2SimplifyLetLoop(bnds, bnds, 0, body, mset, globs, shad, bshad, otenv, osf, ctxinfo, nil)
+        }
     }
 }
 
@@ -1330,10 +1368,11 @@ func xaO2RwCont(_ val: Any?, _ kstk: Any?, _ mset: Any?, _ globs: Any?, _ ctxinf
             let ncv = (isstar != nil ? xaAvlPut(bnm, (inm != nil ? nil : xaO2RwVecElemTypes(val, cshad, ctenv, mset, ctxinfo)), ccv) : ccv)
             if btodo == nil {
                 let rbnds = (isstar != nil ? nil : reverse(ndone))
+                let bcnt = (isstar != nil ? nil : xaO2LetBndCounts(rbnds, [:]))
                 let fshad = (isstar != nil ? nshad : xaSymSetAddList(xaCapLetNames(rbnds, nil), cshad))
                 let ftenv = (isstar != nil ? ntenv : xaO2RwBindLetTenv(rbnds, otenv, mset, ctxinfo, otenv))
-                let fsf = (isstar != nil ? nsf : xaO2RwBindLetSfenv(rbnds, rbnds, oshad, otenv, osf, mset, ctxinfo, osf))
-                let fcv = (isstar != nil ? ncv : xaO2RwBindLetCvenv(rbnds, rbnds, oshad, otenv, ocv, mset, ctxinfo, ocv))
+                let fsf = (isstar != nil ? nsf : xaO2RwBindLetSfenv(rbnds, bcnt, oshad, otenv, osf, mset, ctxinfo, osf))
+                let fcv = (isstar != nil ? ncv : xaO2RwBindLetCvenv(rbnds, bcnt, oshad, otenv, ocv, mset, ctxinfo, ocv))
                 return xaO2RwList(
                     body,
                     fshad,

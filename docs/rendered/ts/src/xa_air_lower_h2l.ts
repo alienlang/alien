@@ -4046,6 +4046,8 @@ function xaAirOptIdomPvLoop(predsM: unknown, b: bigint, nb: bigint, pv: readonly
 function xaAirOptIdomDInter2(f1: bigint, f2: bigint, r1: bigint, r2: bigint, idv: bigint[], rnv: bigint[]): bigint[] {
   if ((f1 === f2)) {
     return i64VecSet(idv, al_wrap((al_len(idv) - 1n)), f1);
+  } else if (((f1 === 0n) || (f2 === 0n))) {
+    return i64VecSet(idv, al_wrap((al_len(idv) - 1n)), 0n);
   } else if ((r1 > r2)) {
     const nf1 = al_vec_ref(idv, f1);
     return xaAirOptIdomDInter2(nf1, f2, al_vec_ref(rnv, nf1), r2, idv, rnv);
@@ -4055,11 +4057,14 @@ function xaAirOptIdomDInter2(f1: bigint, f2: bigint, r1: bigint, r2: bigint, idv
   }
 }
 
-/** Intersect remaining processed predecessors in `ps` into `cur`, storing result in `idv[nb + 1]` (zero borrows/allocs). */
+/**
+ * Intersect remaining processed predecessors in `ps` into `cur`, storing result in `idv[nb + 1]` (zero borrows/allocs).
+ * Entry block 0 is the unique root of the dominator tree over reachable blocks, so `cur == 0` is absorbing.
+ */
 // local
 /** @unique idv: !i64-vec, -> !i64-vec */
 function xaAirOptIdomDMerge(ps: unknown, cur: bigint, idv: bigint[], rnv: bigint[], nb: bigint): bigint[] {
-  if ((ps === null)) {
+  if (((ps === null) || (cur === 0n))) {
     return i64VecSet(idv, al_wrap((nb + 1n)), cur);
   } else {
     const p = head(ps);

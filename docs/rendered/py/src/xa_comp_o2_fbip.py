@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 145 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 165 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3767,4 +3767,652 @@ def xa_air_uiv2_collect_fix_ops(iv: list[Any], i: int, n: int, m):
                 else m1
             )
             return xa_air_uiv2_collect_fix_ops(iv, al_wrap((i + 1)), n, m2)
+
+# Count occurrences of each bound variable name in parallel `let` binding list `bnds` in O(N).
+# !unique: m: !map, -> !map
+def xa_o2_let_bnd_counts(bnds, m: dict[Any, Any]) -> dict[Any, Any]:
+    if (bnds is None):
+        return m
+    else:
+        b0 = head(bnds)
+        if ((pairp(b0) is None) or (pairp(tail(b0)) is None) or (symbolp(xa_mac_bnd_var(b0)) is None)):
+            return xa_o2_let_bnd_counts(tail(bnds), m)
+        else:
+            bnm = str(xa_mac_bnd_var(b0))
+            c = m.get(bnm)
+            return xa_o2_let_bnd_counts(tail(bnds), map_put(m, bnm, (1 if (c is None) else al_wrap((c + 1)))))
+
+# True when `nm` occurs more than once in `bcnt`, or occurs at all when `nm != self`.
+# local
+def xa_o2_let_other_in_bcnt_p(bcnt, self, nm):
+    c = bcnt.get(nm)
+    return ((al_bool((c > 1)) if al_equal(nm, self) else True) if (not (c is None)) else None)
+
+# True when no watched variable in `ws` (other than `self`) is bound by the enclosing parallel `let` (`bcnt`).
+# local
+def xa_o2_let_watched_clean_p(ws, self, bcnt):
+    if (ws is None):
+        return True
+    elif al_truthy(xa_o2_let_other_in_bcnt_p(bcnt, self, head(ws))):
+        return None
+    else:
+        return xa_o2_let_watched_clean_p(tail(ws), self, bcnt)
+
+# Build forward list of booleans `spure[k]` (true when every binding RHS strictly after `k` is trap-free pure).
+# local
+def xa_o2_let_suffix_pure(rbnds, cur_pure, shad, acc):
+    if (rbnds is None):
+        return acc
+    else:
+        rhs = nth(1, head(rbnds))
+        p1 = (xa_o2_trapfree_pure_p(rhs, shad) if al_truthy(cur_pure) else None)
+        return xa_o2_let_suffix_pure(tail(rbnds), p1, shad, cons(cur_pure, acc))
+
+# Single-pass O(N) collector building `(avail . cpenv)` for parallel `let` top-down body copy-prop and CSE.
+# local
+def xa_o2_let_td_scan(bnds, sffi, cex, bcnt, avail, cpenv, mset, globs, shad, otenv, ctxinfo):
+    if (bnds is None):
+        return cons(avail, cpenv)
+    else:
+        b = head(bnds)
+        bnm = str(xa_mac_bnd_var(b))
+        rhs = nth(1, b)
+        keep = (True if pairp(head(b)) else xa_o2_let_other_in_bcnt_p(bcnt, bnm, bnm))
+        rnm = (None if al_truthy(keep) else xa_o2_copy_prop_sym_name(rhs))
+        cp_ok = (
+            (
+                (
+                    (
+                        (al_bool((rnm is None)) or al_bool((not al_truthy(xa_o2_let_other_in_bcnt_p(bcnt, bnm, rnm)))))
+                        if al_truthy(xa_o2_copy_prop_rhs_p(rhs, bnm, mset, globs, xa_sb_has_p("t", shad), shad))
+                        else None
+                    )
+                    if (xa_sb_has_p(bnm, mset) is None)
+                    else None
+                )
+                if (xa_o2_uniq_sym_p(rhs, ctxinfo) is None)
+                else None
+            )
+            if (keep is None)
+            else None
+        )
+        cpenv1 = (map_put(cpenv, bnm, [rhs, 0, rnm, 0]) if al_truthy(cp_ok) else cpenv)
+        ck = (
+            None
+            if (al_truthy(keep) or al_truthy(cp_ok) or al_num_eq(al_len(cex), 0))
+            else xa_o2_cse_flat_key(rhs)
+        )
+        watched = (
+            None
+            if ((ck is None) or
+                (not (ck in cex)) or
+                (ck in avail) or
+                al_equal(bnm, "nil") or
+                al_equal(bnm, "t") or
+                (not (xa_sb_has_p(bnm, mset) is None)) or
+                (not (xa_sb_get(string_downcase(bnm), globs) is None)))
+            else (
+                lambda opname:
+                    (
+                        lambda args:
+                            (
+                                lambda argc:
+                                    (
+                                        None
+                                        if (al_equal(opname, bnm) or
+                                            (xa_o2_cse_op_ok_p(opname, args, argc, shad, otenv, mset, ctxinfo) is None) or
+                                            ((not (ctxinfo is None)) and
+                                                (not (xa_sb_get_val(opname, nth(1, ctxinfo)) is None)) and
+                                                ((sffi is None) or al_truthy(head(sffi)))))
+                                        else (
+                                            lambda ai:
+                                                (
+                                                    tail(ai)
+                                                    if ((not (ai is None)) and al_truthy(xa_o2_let_watched_clean_p(tail(ai), bnm, bcnt)))
+                                                    else None
+                                                )
+                                        )(xa_o2_cse_args_info(args, bnm, otenv, shad, mset, globs, [bnm, opname]))
+                                    )
+                            )(xa_list_len(args))
+                    )(tail(rhs))
+            )(str(head(rhs)))
+        )
+        return xa_o2_let_td_scan(tail(bnds), (None if (sffi is None) else tail(sffi)), cex, bcnt, (
+            avail
+            if (watched is None)
+            else map_put(avail, ck, [bnm, rhs, xa_o2_cse_td_snap(watched, {}, None)])
+        ), cpenv1, mset, globs, shad, otenv, ctxinfo)
+
+# Explicit-stack symbol collector building an O(1)-lookup `!map` of all existing symbols in scope for batch SRA.
+# local
+def xa_o2_sra_used_map_loop(stk, acc):
+    if (stk is None):
+        return acc
+    else:
+        x = head(stk)
+        rem = tail(stk)
+        if symbolp(x):
+            return xa_o2_sra_used_map_loop(rem, map_put(acc, str(x), True))
+        elif pairp(x):
+            return xa_o2_sra_used_map_loop(cons(head(x), cons(tail(x), rem)), acc)
+        else:
+            return xa_o2_sra_used_map_loop(rem, acc)
+
+# Allocates a fresh `__sra_<ctr>` temporary symbol disjoint from `used` (`!map`), `eshad`, `funs`, and `globs`.
+# local
+def xa_o2_sra_fresh_sym_m(ctr: int, used, eshad, funs, globs):
+    nm = ("__sra_" + str(ctr))
+    if ((nm in used) or
+        (not (xa_sb_has_p(nm, eshad) is None)) or
+        (not (xa_sb_get(nm, funs) is None)) or
+        (not (xa_sb_get(nm, globs) is None)) or
+        (not (xa_sb_get(string_downcase(nm), globs) is None))):
+        return xa_o2_sra_fresh_sym_m(al_wrap((ctr + 1)), used, eshad, funs, globs)
+    else:
+        return cons(string_to_symbol(nm), cons(al_wrap((ctr + 1)), map_put(used, nm, True)))
+
+# Allocates one `__sra_<n>` binding per element in `elems`, threading `(ctr, used)` monotonically in O(1) amortized.
+# local
+def xa_o2_sra_mk_syms_m(elems, ctr: int, used, eshad, funs, globs, syms_acc, rev_bnds):
+    if (elems is None):
+        return [reverse(syms_acc), rev_bnds, ctr, used]
+    else:
+        fr = xa_o2_sra_fresh_sym_m(ctr, used, eshad, funs, globs)
+        s = head(fr)
+        nctr = head(tail(fr))
+        nused = tail(tail(fr))
+        return xa_o2_sra_mk_syms_m(tail(elems), nctr, nused, eshad, funs, globs, cons(s, syms_acc), cons([s, head(elems)], rev_bnds))
+
+# Single-pass O(|body|) non-escape validator for all parallel-`let` SRA candidates in `cands` (`vname -> spec`).
+# local
+def xa_o2_sra_batch_check(stk, cands):
+    if ((stk is None) or al_num_eq(al_len(cands), 0)):
+        return cands
+    else:
+        it = head(stk)
+        rem = tail(stk)
+        expr = nth(0, it)
+        imm = nth(1, it)
+        op = nth(2, it)
+        in_lam = nth(3, it)
+        if symbolp(expr):
+            nm = str(expr)
+            return xa_o2_sra_batch_check(rem, (map_del(cands, nm) if ((nm in cands) and (xa_sb_has_p(nm, imm) is None)) else cands))
+        elif (pairp(expr) is None):
+            return xa_o2_sra_batch_check(rem, cands)
+        else:
+            hd = head(expr)
+            args = tail(expr)
+            if (symbolp(hd) is None):
+                return xa_o2_sra_batch_check(xa_o2_tf_push_xs(expr, imm, op, in_lam, rem), cands)
+            else:
+                hn = str(hd)
+                if (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit")):
+                    return xa_o2_sra_batch_check(rem, cands)
+                elif ((hn in cands) and (xa_sb_has_p(hn, imm) is None)):
+                    return xa_o2_sra_batch_check(xa_o2_tf_push_xs(args, imm, op, in_lam, rem), map_del(cands, hn))
+                elif al_equal(hn, "lambda"):
+                    if ((pairp(args) is None) or (xa_o2_sc_all_syms_p(head(args)) is None)):
+                        return {}
+                    else:
+                        nimm = xa_sym_set_add_list(head(args), imm)
+                        nop = xa_sym_set_add_list(head(args), op)
+                        return xa_o2_sra_batch_check(xa_o2_tf_push_xs(tail(args), nimm, nop, True, rem), cands)
+                elif al_equal(hn, "let"):
+                    if ((pairp(args) is None) or
+                        (pairp(tail(args)) is None) or
+                        (xa_o2_sc_let_bnds_ok_p(head(args)) is None)):
+                        return {}
+                    else:
+                        bnds = head(args)
+                        bnames = xa_cap_let_names(bnds, None)
+                        nimm = xa_sym_set_add_list(bnames, imm)
+                        nop = xa_sym_set_add_list(bnames, op)
+                        s1 = xa_o2_tf_push_xs(tail(args), nimm, nop, in_lam, rem)
+                        return xa_o2_sra_batch_check(xa_o2_tf_push_xs(xa_o2_collect_rhss(bnds, None), imm, op, in_lam, s1), cands)
+                elif al_equal(hn, "let*"):
+                    if ((pairp(args) is None) or (pairp(tail(args)) is None)):
+                        return {}
+                    else:
+                        lr = xa_o2_sra_letstar_chk(head(args), tail(args), imm, op, in_lam, rem)
+                        if (lr is None):
+                            return {}
+                        else:
+                            return xa_o2_sra_batch_check(tail(lr), cands)
+                elif al_equal(hn, "mv-let"):
+                    if ((pairp(args) is None) or
+                        (pairp(tail(args)) is None) or
+                        (pairp(tail(tail(args))) is None) or
+                        (xa_o2_sc_all_syms_p(head(args)) is None)):
+                        return {}
+                    else:
+                        nimm = xa_sym_set_add_list(head(args), imm)
+                        nop = xa_sym_set_add_list(head(args), op)
+                        s1 = xa_o2_tf_push_xs(tail(tail(args)), nimm, nop, in_lam, rem)
+                        return xa_o2_sra_batch_check(cons([nth(1, args), imm, op, in_lam], s1), cands)
+                elif al_equal(hn, "cond"):
+                    return xa_o2_sra_batch_check(xa_o2_sra_push_cond_chk(args, imm, op, in_lam, rem), cands)
+                elif al_equal(hn, "case"):
+                    if ((pairp(args) is None) or (pairp(tail(args)) is None)):
+                        return {}
+                    else:
+                        return xa_o2_sra_batch_check(cons([head(args), imm, op, in_lam], xa_o2_sra_push_case_chk(tail(args), imm, op, in_lam, rem)), cands)
+                elif al_equal(hn, "__xa_setq"):
+                    if ((pairp(args) is None) or (symbolp(head(args)) is None) or (pairp(tail(args)) is None)):
+                        return {}
+                    else:
+                        sn = str(head(args))
+                        c1 = (map_del(cands, sn) if ((sn in cands) and (xa_sb_has_p(sn, imm) is None)) else cands)
+                        return xa_o2_sra_batch_check(xa_o2_tf_push_xs(tail(args), imm, op, in_lam, rem), c1)
+                else:
+                    argc = xa_list_len(args)
+                    a0 = (head(args) if pairp(args) else None)
+                    a0n = (str(a0) if symbolp(a0) else None)
+                    sp = (
+                        cands.get(a0n)
+                        if ((not (a0n is None)) and (in_lam is None) and (xa_sb_has_p(a0n, imm) is None))
+                        else None
+                    )
+                    if ((not (sp is None)) and al_equal(hn, "if") and (al_num_eq(argc, 2) or al_num_eq(argc, 3))):
+                        return xa_o2_sra_batch_check(xa_o2_tf_push_xs(tail(args), imm, op, in_lam, rem), cands)
+                    elif ((not (sp is None)) and
+                        (xa_o2_shadowed_p(hn, op) is None) and
+                        al_truthy(xa_o2_sra_valid_read_p(nth(0, sp), nth(1, sp), nth(2, sp), nth(2, sp), hn, args, argc))):
+                        return xa_o2_sra_batch_check(rem, cands)
+                    else:
+                        return xa_o2_sra_batch_check(xa_o2_tf_push_xs(args, imm, op, in_lam, rem), cands)
+
+# Explicit-stack list driver for single-pass batch SRA rewriting across `sra-env` (`vname -> (kind minidx nlen syms)`).
+# local
+def xa_o2_sra_batch_rw_list(xs, imm, op, kstk, sra_env):
+    if (xs is None):
+        return xa_o2_sra_batch_rw_cont(None, kstk, sra_env)
+    else:
+        return xa_o2_sra_batch_rw_eval(head(xs), imm, op, cons([0, None, tail(xs), imm, op], kstk), sra_env)
+
+# Explicit-stack batch SRA rewriter processing `case` clause bodies.
+# local
+def xa_o2_sra_batch_rw_clauses(cls, imm, op, kstk, sra_env):
+    if (cls is None):
+        return xa_o2_sra_batch_rw_cont(None, kstk, sra_env)
+    else:
+        cl0 = head(cls)
+        return xa_o2_sra_batch_rw_list(tail(cl0), imm, op, cons([4, None, tail(cls), head(cl0), imm, op], kstk), sra_env)
+
+# Explicit-stack batch SRA rewriter threading shadow sets across `let*` bindings and body.
+# local
+def xa_o2_sra_batch_rw_letstar(bnds, body, imm, op, kstk, sra_env):
+    if (bnds is None):
+        return xa_o2_sra_batch_rw_list(body, imm, op, cons([1, [sym("let*"), None]], kstk), sra_env)
+    else:
+        b0 = head(bnds)
+        return xa_o2_sra_batch_rw_eval(nth(1, b0), imm, op, cons([2, sym("let*"), None, tail(bnds), body, head(b0), imm, op, True], kstk), sra_env)
+
+# Single-pass O(|body|) batch SRA AST rewriter replacing field reads and `(if v ...)` tests for all `sra-env` vars.
+# local
+def xa_o2_sra_batch_rw_eval(expr, imm, op, kstk, sra_env):
+    if (pairp(expr) is None):
+        return xa_o2_sra_batch_rw_cont(expr, kstk, sra_env)
+    else:
+        hd = head(expr)
+        args = tail(expr)
+        if (symbolp(hd) is None):
+            return xa_o2_sra_batch_rw_list(expr, imm, op, kstk, sra_env)
+        else:
+            hn = str(hd)
+            if (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit")):
+                return xa_o2_sra_batch_rw_cont(expr, kstk, sra_env)
+            else:
+                argc = xa_list_len(args)
+                a0 = (head(args) if pairp(args) else None)
+                a0n = (str(a0) if symbolp(a0) else None)
+                ent = (sra_env.get(a0n) if ((not (a0n is None)) and (xa_sb_has_p(a0n, imm) is None)) else None)
+                if ((not (ent is None)) and
+                    (xa_o2_shadowed_p(hn, op) is None) and
+                    al_truthy(xa_o2_sra_valid_read_p(nth(0, ent), nth(1, ent), nth(2, ent), nth(2, ent), hn, args, argc))):
+                    return xa_o2_sra_batch_rw_cont(xa_o2_sra_repl_val(hn, args, nth(0, ent), nth(2, ent), nth(3, ent)), kstk, sra_env)
+                elif ((not (ent is None)) and al_equal(hn, "if") and (al_num_eq(argc, 2) or al_num_eq(argc, 3))):
+                    return xa_o2_sra_batch_rw_list(tail(args), imm, op, cons([1, [sym("if"), [sym("quote"), True]]], kstk), sra_env)
+                elif al_equal(hn, "let"):
+                    bnds = head(args)
+                    if (bnds is None):
+                        return xa_o2_sra_batch_rw_list(tail(args), imm, op, cons([1, [hd, None]], kstk), sra_env)
+                    else:
+                        b0 = head(bnds)
+                        return xa_o2_sra_batch_rw_eval(nth(1, b0), imm, op, cons([2, hd, None, tail(bnds), tail(args), head(b0), imm, op, None], kstk), sra_env)
+                elif al_equal(hn, "let*"):
+                    return xa_o2_sra_batch_rw_letstar(head(args), tail(args), imm, op, kstk, sra_env)
+                elif al_equal(hn, "cond"):
+                    if (args is None):
+                        return xa_o2_sra_batch_rw_cont([hd], kstk, sra_env)
+                    else:
+                        return xa_o2_sra_batch_rw_list(head(args), imm, op, cons([3, None, tail(args), imm, op], cons([1, [hd]], kstk)), sra_env)
+                elif al_equal(hn, "case"):
+                    return xa_o2_sra_batch_rw_eval(head(args), imm, op, cons([5, hd, tail(args), imm, op], kstk), sra_env)
+                elif al_equal(hn, "mv-let"):
+                    vars = head(args)
+                    nimm = xa_sym_set_add_list(vars, imm)
+                    nop = xa_sym_set_add_list(vars, op)
+                    return xa_o2_sra_batch_rw_eval(nth(1, args), imm, op, cons([8, vars, tail(tail(args)), nimm, nop], kstk), sra_env)
+                elif al_equal(hn, "lambda"):
+                    nimm = xa_sym_set_add_list(head(args), imm)
+                    nop = xa_sym_set_add_list(head(args), op)
+                    return xa_o2_sra_batch_rw_list(tail(args), nimm, nop, cons([1, [hd, head(args)]], kstk), sra_env)
+                elif al_equal(hn, "__xa_setq"):
+                    return xa_o2_sra_batch_rw_list(tail(args), imm, op, cons([1, [hd, head(args)]], kstk), sra_env)
+                else:
+                    return xa_o2_sra_batch_rw_list(args, imm, op, cons([1, [hd]], kstk), sra_env)
+
+# Continuation handler for `xa-o2-sra-batch-rw-eval` rebuilding rewritten forms after batch scalar replacement.
+# local
+def xa_o2_sra_batch_rw_cont(val, kstk, sra_env):
+    if (kstk is None):
+        return val
+    else:
+        fr = head(kstk)
+        rem = tail(kstk)
+        fk = head(fr)
+        if al_num_eq(fk, 0):
+            ndone = cons(val, nth(1, fr))
+            todo = nth(2, fr)
+            if (todo is None):
+                return xa_o2_sra_batch_rw_cont(reverse(ndone), rem, sra_env)
+            else:
+                return xa_o2_sra_batch_rw_eval(head(todo), nth(3, fr), nth(4, fr), cons([0, ndone, tail(todo), nth(3, fr), nth(4, fr)], rem), sra_env)
+        elif al_num_eq(fk, 1):
+            return xa_o2_sra_batch_rw_cont(xa_append_fast(nth(1, fr), val), rem, sra_env)
+        elif al_num_eq(fk, 2):
+            hd = nth(1, fr)
+            vsym = nth(5, fr)
+            ndone = cons([vsym, val], nth(2, fr))
+            btodo = nth(3, fr)
+            body = nth(4, fr)
+            cimm = nth(6, fr)
+            cop = nth(7, fr)
+            isstar = nth(8, fr)
+            bnm = str(xa_mac_bnd_var([vsym, None]))
+            nimm = (xa_avl_put(bnm, True, cimm) if al_truthy(isstar) else cimm)
+            nop = (xa_avl_put(bnm, True, cop) if al_truthy(isstar) else cop)
+            if (btodo is None):
+                rbnds = reverse(ndone)
+                bnames = xa_cap_let_names(rbnds, None)
+                fimm = (nimm if al_truthy(isstar) else xa_sym_set_add_list(bnames, cimm))
+                fop = (nop if al_truthy(isstar) else xa_sym_set_add_list(bnames, cop))
+                return xa_o2_sra_batch_rw_list(body, fimm, fop, cons([1, [hd, rbnds]], rem), sra_env)
+            else:
+                bn = head(btodo)
+                return xa_o2_sra_batch_rw_eval(nth(1, bn), nimm, nop, cons([2, hd, ndone, tail(btodo), body, head(bn), nimm, nop, isstar], rem), sra_env)
+        elif al_num_eq(fk, 3):
+            ndone = cons(val, nth(1, fr))
+            todo = nth(2, fr)
+            if (todo is None):
+                return xa_o2_sra_batch_rw_cont(reverse(ndone), rem, sra_env)
+            else:
+                return xa_o2_sra_batch_rw_list(head(todo), nth(3, fr), nth(4, fr), cons([3, ndone, tail(todo), nth(3, fr), nth(4, fr)], rem), sra_env)
+        elif al_num_eq(fk, 4):
+            ndone = cons(cons(nth(3, fr), val), nth(1, fr))
+            todo = nth(2, fr)
+            if (todo is None):
+                return xa_o2_sra_batch_rw_cont(reverse(ndone), rem, sra_env)
+            else:
+                nxt = head(todo)
+                return xa_o2_sra_batch_rw_list(tail(nxt), nth(4, fr), nth(5, fr), cons([4, ndone, tail(todo), head(nxt), nth(4, fr), nth(5, fr)], rem), sra_env)
+        elif al_num_eq(fk, 5):
+            return xa_o2_sra_batch_rw_clauses(nth(2, fr), nth(3, fr), nth(4, fr), cons([1, [nth(1, fr), val]], rem), sra_env)
+        else:
+            return xa_o2_sra_batch_rw_list(nth(2, fr), nth(3, fr), nth(4, fr), cons([1, [sym("mv-let"), nth(1, fr), val]], rem), sra_env)
+
+# Single-pass O(N) pre-filter: drops unused trap-free pure/copy-prop bindings BEFORE SRA and collects SRA candidates.
+# local
+def xa_o2_let_filter_cands(bnds, bcnt, fvs, mset, globs, shad, otenv, osf, ctxinfo, kept, live_cands, dead_sra):
+    if (bnds is None):
+        return [reverse(kept), live_cands, dead_sra]
+    else:
+        b = head(bnds)
+        vname = str(xa_mac_bnd_var(b))
+        rhs = nth(1, b)
+        keep = (True if pairp(head(b)) else xa_o2_let_other_in_bcnt_p(bcnt, vname, vname))
+        used_p = al_bool((vname in fvs))
+        mut_p = al_bool((not (xa_sb_has_p(vname, mset) is None)))
+        rnm = (
+            None
+            if (al_truthy(keep) or al_truthy(used_p) or al_truthy(mut_p))
+            else xa_o2_copy_prop_sym_name(rhs)
+        )
+        dead_pure = (
+            (
+                (
+                    al_or(
+                        (
+                            (
+                                (
+                                    al_bool((rnm is None)) or
+                                    al_bool((not al_truthy(xa_o2_let_other_in_bcnt_p(bcnt, vname, rnm))))
+                                )
+                                if al_truthy(xa_o2_copy_prop_rhs_p(rhs, vname, mset, globs, xa_sb_has_p("t", shad), shad))
+                                else None
+                            )
+                            if (xa_o2_uniq_sym_p(rhs, ctxinfo) is None)
+                            else None
+                        ),
+                        lambda: xa_o2_tf_pure_in_p(rhs, shad, otenv, osf, mset, ctxinfo)
+                    )
+                    if (not al_truthy(mut_p))
+                    else None
+                )
+                if (not al_truthy(used_p))
+                else None
+            )
+            if (keep is None)
+            else None
+        )
+        if al_truthy(dead_pure):
+            return xa_o2_let_filter_cands(tail(bnds), bcnt, fvs, mset, globs, shad, otenv, osf, ctxinfo, kept, live_cands, dead_sra)
+        else:
+            sp = (
+                None
+                if (al_truthy(keep) or al_truthy(mut_p))
+                else xa_o2_sra_rhs_spec(rhs, shad, otenv, mset, ctxinfo)
+            )
+            if (sp is None):
+                return xa_o2_let_filter_cands(tail(bnds), bcnt, fvs, mset, globs, shad, otenv, osf, ctxinfo, cons(b, kept), live_cands, dead_sra)
+            elif al_truthy(used_p):
+                return xa_o2_let_filter_cands(tail(bnds), bcnt, fvs, mset, globs, shad, otenv, osf, ctxinfo, cons(b, kept), map_put(live_cands, vname, sp), dead_sra)
+            else:
+                return xa_o2_let_filter_cands(tail(bnds), bcnt, fvs, mset, globs, shad, otenv, osf, ctxinfo, cons(b, kept), live_cands, map_put(dead_sra, vname, sp))
+
+# Single-pass O(N) binder expansion replacing approved SRA candidates with monotonically fresh `__sra_*` bindings.
+# local
+def xa_o2_let_expand_sra(bnds, ok_live, dead_sra, ctr: int, used, bshad, funs, globs, sra_env, kept):
+    if (bnds is None):
+        return cons(reverse(kept), sra_env)
+    else:
+        b = head(bnds)
+        vname = str(xa_mac_bnd_var(b))
+        lsp = ok_live.get(vname)
+        dsp = (dead_sra.get(vname) if (lsp is None) else None)
+        sp = (lsp if (not (lsp is None)) else dsp)
+        if (sp is None):
+            return xa_o2_let_expand_sra(tail(bnds), ok_live, dead_sra, ctr, used, bshad, funs, globs, sra_env, cons(b, kept))
+        else:
+            mk = xa_o2_sra_mk_syms_m(nth(3, sp), ctr, used, bshad, funs, globs, None, None)
+            syms = nth(0, mk)
+            rev_bnds = nth(1, mk)
+            nctr = nth(2, mk)
+            nused = nth(3, mk)
+            env1 = (
+                sra_env
+                if (lsp is None)
+                else map_put(sra_env, vname, [nth(0, sp), nth(1, sp), nth(2, sp), syms])
+            )
+            return xa_o2_let_expand_sra(tail(bnds), ok_live, dead_sra, nctr, nused, bshad, funs, globs, env1, xa_append_fast(rev_bnds, kept))
+
+# O(N + |body|) pre-DCE + batched parallel-`let` SRA driver reusing one occupied-name `!map` and monotonic counter.
+# local
+def xa_o2_let_pre_dce_sra(bnds, bcnt, fvs, mset, globs, shad, bshad, otenv, osf, ctxinfo, body):
+    fl = xa_o2_let_filter_cands(bnds, bcnt, fvs, mset, globs, shad, otenv, osf, ctxinfo, None, {}, {})
+    kbnds = nth(0, fl)
+    live_cands = nth(1, fl)
+    dead_sra = nth(2, fl)
+    if (al_num_eq(al_len(live_cands), 0) and al_num_eq(al_len(dead_sra), 0)):
+        return [kbnds, body, None]
+    else:
+        ok_live = (
+            {}
+            if al_num_eq(al_len(live_cands), 0)
+            else xa_o2_sra_batch_check(xa_o2_tf_push_xs(body, None, bshad, None, None), live_cands)
+        )
+        if (al_num_eq(al_len(ok_live), 0) and al_num_eq(al_len(dead_sra), 0)):
+            return [kbnds, body, None]
+        else:
+            used = xa_o2_sra_used_map_loop([body, bnds], {})
+            funs = (None if (ctxinfo is None) else nth(1, ctxinfo))
+            ex = xa_o2_let_expand_sra(kbnds, ok_live, dead_sra, 0, used, bshad, funs, globs, {}, None)
+            nbnds = head(ex)
+            sra_env = tail(ex)
+            nbody = (
+                body
+                if al_num_eq(al_len(sra_env), 0)
+                else xa_o2_sra_batch_rw_list(body, None, bshad, None, sra_env)
+            )
+            return [nbnds, nbody, True]
+
+# O(N) binding-level simplification loop for large parallel `let` blocks using pre-DCE, incremental `fvs`/`cex`/`bcnt`/`spure`,
+# and a constant budget `fb-rem` on per-binding body-scanning fallbacks (slice-sinking, fallback copy-prop, fallback CSE).
+# local
+def xa_o2_simplify_let_fast_loop(bnds, allb, idx: int, spure, body, bcnt, fvs, cex, fb_rem: int, mset, globs, shad, bshad, otenv, osf, ctxinfo, kept):
+    if (bnds is None):
+        rk = reverse(kept)
+        if (rk is None):
+            return xa_mac_mk_progn(body)
+        else:
+            return cons(sym("let"), cons(rk, body))
+    else:
+        b = head(bnds)
+        vname = str(xa_mac_bnd_var(b))
+        rhs = nth(1, b)
+        keep = (True if pairp(head(b)) else xa_o2_let_other_in_bcnt_p(bcnt, vname, vname))
+        used_p = al_bool((vname in fvs))
+        rnm = (None if al_truthy(keep) else xa_o2_copy_prop_sym_name(rhs))
+        cp_ok = (
+            (
+                (
+                    (
+                        (
+                            al_bool((rnm is None)) or
+                            al_bool((not al_truthy(xa_o2_let_other_in_bcnt_p(bcnt, vname, rnm))))
+                        )
+                        if al_truthy(xa_o2_copy_prop_rhs_p(rhs, vname, mset, globs, xa_sb_has_p("t", shad), shad))
+                        else None
+                    )
+                    if (xa_sb_has_p(vname, mset) is None)
+                    else None
+                )
+                if (xa_o2_uniq_sym_p(rhs, ctxinfo) is None)
+                else None
+            )
+            if (keep is None)
+            else None
+        )
+        if (al_truthy(cp_ok) and (not al_truthy(used_p))):
+            return xa_o2_simplify_let_fast_loop(tail(bnds), allb, al_wrap((idx + 1)), tail(spure), body, bcnt, fvs, cex, fb_rem, mset, globs, shad, bshad, otenv, osf, ctxinfo, kept)
+        elif ((keep is None) and
+            (not al_truthy(used_p)) and
+            (xa_sb_has_p(vname, mset) is None) and
+            al_truthy(xa_o2_tf_pure_in_p(rhs, shad, otenv, osf, mset, ctxinfo))):
+            return xa_o2_simplify_let_fast_loop(tail(bnds), allb, al_wrap((idx + 1)), tail(spure), body, bcnt, fvs, cex, fb_rem, mset, globs, shad, bshad, otenv, osf, ctxinfo, kept)
+        else:
+            sl = (
+                xa_o2_slice_call_p(rhs)
+                if ((fb_rem > 0) and (keep is None) and al_truthy(head(spure)))
+                else None
+            )
+            try_sl = (
+                al_bool((not (sl is None))) and
+                (
+                    al_bool((not al_truthy(xa_o2_let_other_in_bcnt_p(bcnt, vname, xa_o2_imm_name(nth(0, sl)))))) and
+                    (
+                        al_bool((not al_truthy(xa_o2_let_other_in_bcnt_p(bcnt, vname, xa_o2_imm_name(nth(1, sl)))))) and
+                        al_bool((not al_truthy(xa_o2_let_other_in_bcnt_p(bcnt, vname, xa_o2_imm_name(nth(2, sl))))))
+                    )
+                )
+            )
+            rw = (
+                xa_o2_try_sink_slice(vname, rhs, body, mset, globs, shad, bshad)
+                if al_truthy(try_sl)
+                else None
+            )
+            fb1 = (al_wrap((fb_rem - 1)) if al_truthy(try_sl) else fb_rem)
+            try_cp = (((used_p if al_truthy(cp_ok) else None) if (fb1 > 0) else None) if (rw is None) else None)
+            cp = (
+                xa_o2_try_copy_prop_let(vname, rhs, allb, idx, body, mset, globs, xa_sb_has_p("t", shad), shad)
+                if al_truthy(try_cp)
+                else None
+            )
+            fb2 = (al_wrap((fb1 - 1)) if al_truthy(try_cp) else fb1)
+            ck = (
+                None
+                if ((not (rw is None)) or (not (cp is None)) or al_truthy(cp_ok) or al_truthy(keep) or (fb2 <= 0))
+                else xa_o2_cse_flat_key(rhs)
+            )
+            try_cse = (al_bool((not (ck is None))) and al_bool((ck in cex)))
+            cse = (
+                xa_o2_try_cse_in(vname, rhs, body, allb, idx, None, shad, otenv, mset, globs, ctxinfo)
+                if al_truthy(try_cse)
+                else None
+            )
+            fb3 = (al_wrap((fb2 - 1)) if al_truthy(try_cse) else fb2)
+            if ((not (rw is None)) or (not (cp is None)) or (not (cse is None))):
+                nb = (rw if (not (rw is None)) else (tail(cp) if (not (cp is None)) else cse))
+                nk = (cons(b, kept) if (not (cse is None)) else kept)
+                return xa_o2_simplify_let_fast_loop(tail(bnds), allb, al_wrap((idx + 1)), tail(spure), nb, bcnt, xa_o2_fv_add(xa_push_exprs_with(None, None, nb), {}), xa_o2_cex_scan(nb, {}, {}, None), fb3, mset, globs, shad, bshad, otenv, osf, ctxinfo, nk)
+            else:
+                return xa_o2_simplify_let_fast_loop(tail(bnds), allb, al_wrap((idx + 1)), tail(spure), body, bcnt, fvs, cex, fb3, mset, globs, shad, bshad, otenv, osf, ctxinfo, cons(b, kept))
+
+# Single-pass O(N + |body|) top-down parallel-`let` copy-prop/CSE step returning `(body' fvs' cex' bcnt rbnds)`.
+# local
+def xa_o2_let_td_pass(bnds, body, mset, globs, shad, otenv, ctxinfo):
+    bcnt = xa_o2_let_bnd_counts(bnds, {})
+    rbnds = reverse(bnds)
+    cex0 = xa_o2_cex_scan(body, {}, {}, None)
+    funs = (None if (ctxinfo is None) else nth(1, ctxinfo))
+    sffi = (
+        xa_o2_letstar_suffix_ffi(rbnds, xa_o2_cse_scope_has_ffi_p(body, funs, ctxinfo), funs, ctxinfo, None)
+        if ((al_len(cex0) > 0) and (not (funs is None)))
+        else None
+    )
+    td = xa_o2_let_td_scan(bnds, sffi, cex0, bcnt, {}, {}, mset, globs, shad, otenv, ctxinfo)
+    avail = head(td)
+    cpenv = tail(td)
+    body1 = (
+        body
+        if (al_num_eq(al_len(avail), 0) and al_num_eq(al_len(cpenv), 0))
+        else xa_o2_cse_td_list(body, avail, cpenv, {}, None)
+    )
+    fvs1 = xa_o2_fv_add(xa_push_exprs_with(None, None, body1), {})
+    cex1 = (cex0 if al_eq(body1, body) else xa_o2_cex_scan(body1, {}, {}, None))
+    return [body1, fvs1, cex1, bcnt, rbnds]
+
+# Fast O(N) `-O2` optimizer for large parallel `let` blocks (`>= 5` bindings): runs single-pass top-down copy-prop/CSE,
+# pre-DCE + batched O(N + |body|) SRA with one shared occupied-name set, post-SRA top-down copy-prop, and bounded fallback.
+def xa_o2_simplify_let_fast(bnds, body, mset, globs, shad, bshad, otenv, osf, ctxinfo):
+    p1 = xa_o2_let_td_pass(bnds, body, mset, globs, shad, otenv, ctxinfo)
+    body1 = nth(0, p1)
+    fvs1 = nth(1, p1)
+    cex1 = nth(2, p1)
+    bcnt1 = nth(3, p1)
+    sr = xa_o2_let_pre_dce_sra(bnds, bcnt1, fvs1, mset, globs, shad, bshad, otenv, osf, ctxinfo, body1)
+    bnds2 = nth(0, sr)
+    body2 = nth(1, sr)
+    sra_fired = nth(2, sr)
+    if (bnds2 is None):
+        return xa_mac_mk_progn(body2)
+    else:
+        p2 = (
+            xa_o2_let_td_pass(bnds2, body2, mset, globs, shad, otenv, ctxinfo)
+            if al_truthy(sra_fired)
+            else [body2, fvs1, cex1, bcnt1, reverse(bnds2)]
+        )
+        spure = xa_o2_let_suffix_pure(nth(4, p2), True, shad, None)
+        return xa_o2_simplify_let_fast_loop(bnds2, bnds2, 0, spure, nth(0, p2), nth(3, p2), nth(1, p2), nth(2, p2), 16, mset, globs, shad, bshad, otenv, osf, ctxinfo, None)
 

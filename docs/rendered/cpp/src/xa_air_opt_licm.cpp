@@ -333,6 +333,11 @@ template <typename T> inline bool al_is_f64(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_f64(*x);
   else { (void)x; return false; }
 }
+template <typename T> inline bool al_is_map(const T& x) {
+  if constexpr (requires { typename std::decay_t<T>::mapped_type; }) { (void)x; return true; }
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_map(*x);
+  else { (void)x; return false; }
+}
 template <typename T> inline int64_t al_int(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) return static_cast<int64_t>(x);
@@ -896,21 +901,22 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Collects the header -> latches map over all reachable blocks in RPO.
+/// Collects the header -> latches map over all reachable blocks in RPO (precomputing O(1) Euler dominance once when `nb > 4`).
 [[nodiscard]] AlVal xa_air_opt_licm_backedges(auto rpo, auto blocks, auto blkidx, auto idom, auto hm) {
   if (al_is_null(rpo)) {
     return hm;
   } else {
+    const auto dom = al_if((al_is_map(idom) && al_is_vec(blocks) && (al_len(blocks) > int64_t{4})), [&]() { return xa_air_v_dom_euler(idom, al_len(blocks)); }, [&]() { return idom; });
     const auto b = al_head(rpo);
     return xa_air_opt_licm_backedges(
       al_tail(rpo),
       blocks,
       blkidx,
-      idom,
+      dom,
       xa_air_opt_licm_be_succs(
         xa_air_opt_blk_succs_opt(al_vec_ref(blocks, b), blkidx, nullptr),
         b,
-        idom,
+        dom,
         hm
       )
     );

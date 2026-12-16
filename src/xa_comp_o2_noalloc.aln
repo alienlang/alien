@@ -915,7 +915,7 @@
       (if (or (null (pairp b0)) (null (pairp (cdr b0))))
         (xa-o2-bce-bind-let-facts (cdr bnds) allb outer-benv cur-benv tstate funs mset)
         (let* ((vn (str (xa-mac-bnd-var b0)))
-               (nb (if (> (xa-o2-bce-count-bnd allb vn 0) 1)
+               (nb (if (if (mapp allb) (let ((c (get allb vn))) (and (not (null c)) (fx> c 1))) (> (xa-o2-bce-count-bnd allb vn 0) 1))
                      cur-benv
                      (xa-o2-bce-bind-one-fact vn (nth 1 b0) outer-benv cur-benv tstate funs mset))))
           (xa-o2-bce-bind-let-facts (cdr bnds) allb outer-benv nb tstate funs mset))))))
@@ -1248,7 +1248,7 @@
                   (let* ((bnds (car args))
                          (bnames (xa-cap-let-names bnds nil))
                          (b1 (xa-o2-bce-shadow-names-benv bnames mset benv))
-                         (nb0 (xa-o2-bce-bind-let-facts bnds bnds benv b1 tstate funs mset))
+                         (nb0 (xa-o2-bce-bind-let-facts bnds (xa-o2-let-bnd-counts bnds (map)) benv b1 tstate funs mset))
                          (nb (xa-o2-bce-purge-targets-benv bnames nb0))
                          (s1 (xa-o2-bce-push-list-tbl (cdr args) nb (xa-sym-set-add-list bnames pshad) tbl rem)))
                     (xa-o2-bce-scan-loop (xa-o2-bce-push-list-tbl (xa-o2-collect-rhss bnds nil) benv pshad tbl s1) curfn mode tstate funs globs mset finfo tbl))))

@@ -4172,7 +4172,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Fast-path dom-prop hook: folds fact-free `(l.load (type i64) vec 3)` -> `(imm . K)` for `(len-is K)` vectors,
 /// CSEs immutable fixed-length vector length loads via `"vl:"`, scaled length shifts `(l.shl lv 3)` via `"s3:"`, and
 /// pure `(l.val.bits fix_v)` within call-free regions via `"vb:"` (`(hit . prev)` / `(rec . key)`).
-[[nodiscard]] AlVal xa_air_opt_dp_fast_sub(auto one, auto op, auto dty, auto args, auto facts, auto attrs, auto valtbl, auto ptr_m, auto add_m0) {
+[[nodiscard]] AlVal xa_air_opt_dp_fast_sub(auto one, auto op, auto dty, auto args, auto facts, auto attrs, auto valtbl, auto ptr_m, auto add_m, auto vadd_m) {
   if (!(al_truthy(one) && al_equal(dty, "i64") && al_is_null(facts) && al_is_null(attrs))) {
     return nullptr;
   } else if (al_equal(op, "l.load") &&
@@ -4215,7 +4215,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           al_has(ptr_m, al_cat("s104:", vn)) ||
           al_has(ptr_m, al_cat("s104:", rv))))) {
       const auto ck = al_cat("vl:", rv);
-      const auto hit = al_get(add_m0, ck);
+      const auto hit = xa_air_opt_dp_ov_get(add_m, vadd_m, ck);
       if (al_is_null(hit)) {
         return al_cons(al_sym("rec"), ck);
       } else {
@@ -4232,7 +4232,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     (al_len(ptr_m) > int64_t{0}) &&
     al_has(ptr_m, al_cat("lv:", xa_air_v_op_arg1(al_head(args))))) {
     const auto k = al_cat("s3:", xa_air_v_op_arg1(al_head(args)));
-    const auto hit = al_get(add_m0, k);
+    const auto hit = xa_air_opt_dp_ov_get(add_m, vadd_m, k);
     if (al_is_null(hit)) {
       return al_cons(al_sym("rec"), k);
     } else {
@@ -4247,7 +4247,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       return nullptr;
     } else {
       const auto k = al_cat("vb:", vn);
-      const auto hit = al_get(add_m0, k);
+      const auto hit = xa_air_opt_dp_ov_get(add_m, vadd_m, k);
       if (al_is_null(hit)) {
         return al_cons(al_sym("rec"), k);
       } else {
@@ -4255,7 +4255,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       }
     }
   } else {
-    return xa_air_opt_r2_dp_bw_mul_sub(op, args, valtbl, add_m0);
+    return xa_air_opt_r2_dp_bw_mul_sub(op, args, valtbl, add_m, vadd_m);
   }
 }
 

@@ -2695,7 +2695,7 @@ export function xaAirOptKbAlignHi(hi: unknown, step: unknown): unknown {
  * CSEs immutable fixed-length vector length loads via `"vl:"`, scaled length shifts `(l.shl lv 3)` via `"s3:"`, and
  * pure `(l.val.bits fix_v)` within call-free regions via `"vb:"` (`(hit . prev)` / `(rec . key)`).
  */
-export function xaAirOptDpFastSub(one: unknown, op: unknown, dty: unknown, args: unknown, facts: unknown, attrs: unknown, valtbl: unknown, ptrM: unknown, addM0: unknown): unknown {
+export function xaAirOptDpFastSub(one: unknown, op: unknown, dty: unknown, args: unknown, facts: unknown, attrs: unknown, valtbl: unknown, ptrM: unknown, addM: unknown, vaddM: unknown): unknown {
   if ((!(al_truthy(one) && al_equal(dty, "i64") && (facts === null) && (attrs === null)))) {
     return null;
   } else if ((al_equal(op, "l.load") &&
@@ -2730,7 +2730,7 @@ export function xaAirOptDpFastSub(one: unknown, op: unknown, dty: unknown, args:
           ptrM.has(("s104:" + vn)) ||
           ptrM.has(("s104:" + rv)))))) {
       const ck = ("vl:" + rv);
-      const hit = (addM0.get(ck) ?? null);
+      const hit = xaAirOptDpOvGet(addM, vaddM, ck);
       if ((hit === null)) {
         return cons(sym("rec"), ck);
       } else {
@@ -2747,7 +2747,7 @@ export function xaAirOptDpFastSub(one: unknown, op: unknown, dty: unknown, args:
     (al_len(ptrM) > 0n) &&
     ptrM.has(("lv:" + xaAirVOpArg1(head(args)))))) {
     const k = ("s3:" + xaAirVOpArg1(head(args)));
-    const hit = (addM0.get(k) ?? null);
+    const hit = xaAirOptDpOvGet(addM, vaddM, k);
     if ((hit === null)) {
       return cons(sym("rec"), k);
     } else {
@@ -2760,7 +2760,7 @@ export function xaAirOptDpFastSub(one: unknown, op: unknown, dty: unknown, args:
       return null;
     } else {
       const k = ("vb:" + vn);
-      const hit = (addM0.get(k) ?? null);
+      const hit = xaAirOptDpOvGet(addM, vaddM, k);
       if ((hit === null)) {
         return cons(sym("rec"), k);
       } else {
@@ -2768,7 +2768,7 @@ export function xaAirOptDpFastSub(one: unknown, op: unknown, dty: unknown, args:
       }
     }
   } else {
-    return xaAirOptR2DpBwMulSub(op, args, valtbl, addM0);
+    return xaAirOptR2DpBwMulSub(op, args, valtbl, addM, vaddM);
   }
 }
 

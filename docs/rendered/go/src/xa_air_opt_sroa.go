@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 309 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 314 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -162,13 +162,6 @@ func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
-func alMapFold[A any, K comparable, V any](fn func(A, K, V) A, init A, m map[K]V) A {
-	acc := init
-	for k, v := range m {
-		acc = fn(acc, k, v)
-	}
-	return acc
-}
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -5884,64 +5877,60 @@ func xaAirOptLBswapFn(fn any) any {
 	}
 }
 
-// Keep GC-/call-invariant dom-prop `ptr-m` keys across calls and merges (incl. immutable length & `ult` facts).
-// First-byte dispatched invariant-key test for `xa-air-opt-dp-keep-ptr-inv2`.
-// local
-func xaAirOptDpPtrInvKeyP(k any) bool {
-	if (!stringp(k)) {
-		return nil
+// Insert key `k -> v` into volatile overlay map `vm` (allocating `(map)` lazily when `vm` is nil).
+func xaAirOptDpVolPut(vm any, k any, v any) any {
+	return alPut(func() any { if (vm == nil) { return map[any]any{} }; return vm }(), k, v)
+}
+
+// Lookup `k` across invariant map `inv` and volatile overlay `vol` (`vol` shadows `inv` when present).
+func xaAirOptDpOvGet(inv any, vol any, k any) any {
+	if ((!(vol == nil)) && alHas(vol, k)) {
+		return alGet(vol, k)
 	} else {
-		n := alLen(k)
-		if (n < 3) {
-			return nil
-		} else {
-			c0 := alAt(k, 0)
-			if (c0 == 108) {
-				return (alTruthy(stringEqAt(k, 0, "lv:")) ||
-					alTruthy(stringEqAt(k, 0, "lb:")) ||
-					((n >= 4) &&
-						(alTruthy(stringEqAt(k, 0, "ls3:")) ||
-							alTruthy(stringEqAt(k, 0, "lb8:")) ||
-							alTruthy(stringEqAt(k, 0, "lbv:")))))
-			} else if (c0 == 117) {
-				return (alTruthy(stringEqAt(k, 0, "ul:")) ||
-					alTruthy(stringEqAt(k, 0, "um:")) ||
-					((n >= 4) && alTruthy(stringEqAt(k, 0, "ubv:"))) ||
-					((n >= 5) && alTruthy(stringEqAt(k, 0, "ub8v:"))))
-			} else if (c0 == 115) {
-				return ((n >= 5) && (alTruthy(stringEqAt(k, 0, "s104:")) || alTruthy(stringEqAt(k, 0, "shl3:"))))
-			} else if (c0 == 114) {
-				return ((n >= 4) && alTruthy(stringEqAt(k, 0, "ref:")))
-			} else if (c0 == 97) {
-				return stringEqAt(k, 0, "ak:")
-			} else if (c0 == 112) {
-				return stringEqAt(k, 0, "pv:")
-			} else {
-				return nil
-			}
-		}
+		return alGet(inv, k)
 	}
 }
 
-func xaAirOptDpKeepPtrInv2(ptrM any) any {
-	if (alLen(ptrM) == 0) {
-		return ptrM
-	} else if alTruthy(alMapFold(func(ok any, k any, _v any) any {
-		if alTruthy(ok) {
-			return xaAirOptDpPtrInvKeyP(k)
-		} else {
-			return nil
-		}
-	}, true, ptrM)) {
-		return ptrM
+// Insert invariant key `k -> v` into `(inv . vol)`, removing any shadowed volatile entry for `k`.
+func xaAirOptDpOvPutInv(inv any, vol any, k any, v any) any {
+	return alCons(alPut(inv, k, v), func() any { if ((!(vol == nil)) && alHas(vol, k)) { return alDel(vol, k) }; return vol }())
+}
+
+// Insert volatile key `k -> v` into `(inv . vol)` without touching invariant map `inv`.
+func xaAirOptDpOvPutVol(inv any, vol any, k any, v any) any {
+	return alCons(inv, xaAirOptDpVolPut(vol, k, v))
+}
+
+// Drop all volatile facts in strict O(1) by discarding the volatile overlay root (`vol -> nil`).
+func xaAirOptDpOvClear(ov any) any {
+	if (alTail(ov) == nil) {
+		return ov
 	} else {
-		return alMapFold(func(out any, k any, v any) any {
-			if alTruthy(xaAirOptDpPtrInvKeyP(k)) {
-				return alPut(out, k, v)
-			} else {
-				return out
-			}
-		}, map[any]any{}, ptrM)
+		return alCons(alHead(ov), nil)
+	}
+}
+
+// True when dom-prop `add-m` key `k` is GC-/call-invariant (`"vl:"` or `"vb:"`).
+func xaAirOptDpAddInvP(k any) any {
+	return alAnd(
+		stringp(k),
+		func() any {
+			return alAnd(
+				(alLen(k) >= 3),
+				func() any {
+					return alOr(stringEqAt(k, 0, "vl:"), func() any { return stringEqAt(k, 0, "vb:") })
+				},
+			)
+		},
+	)
+}
+
+// Route key `k -> v` into invariant `add-m` (`"vl:"`/`"vb:"`) or volatile overlay `vadd-m`.
+func xaAirOptDpPutAddOv(inv any, vol any, k any, v any) any {
+	if alTruthy(xaAirOptDpAddInvP(k)) {
+		return xaAirOptDpOvPutInv(inv, vol, k, v)
+	} else {
+		return xaAirOptDpOvPutVol(inv, vol, k, v)
 	}
 }
 

@@ -3853,8 +3853,9 @@ pub fn xa_air_v_chk_first_pred(preds: Val, idom: Val) -> Val {
 }
 
 /// Intersects all processed predecessors' dominator chains to compute a block's new immediate dominator.
+/// Entry block 0 is the unique root of the dominator tree over reachable blocks, so `cur-idom == 0` is absorbing.
 pub fn xa_air_v_chk_merge_preds(preds: Val, cur_idom: Val, idom: Val, rpo_num: Val) -> Val {
-    if preds.is_none() {
+    if (preds.is_none() || (cur_idom == 0)) {
         cur_idom
     } else {
         let p = head(preds);

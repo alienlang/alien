@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 267 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 265 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -809,29 +809,13 @@ fn xa_air_pwf_edge_sts(es: Val, exits: Val, wsite: Val, acc: Val) -> Val {
 }
 
 /// True when every edge state of `sts` maps key `k` to proof `pv`.
-// local
-fn xa_air_pwf_all_same_p(sts: Val, k: Val, pv: Val) -> Val {
+pub fn xa_air_pwf_all_same_p(sts: Val, k: Val, pv: Val) -> Val {
     if sts.is_none() {
         true
     } else if (head(sts).get(k) == pv) {
         xa_air_pwf_all_same_p(tail(sts), k, pv)
     } else {
         None
-    }
-}
-
-/// Keys of `ks` whose proof in `st0` is identical in every other edge state `sts`, added to `acc`.
-// local
-fn xa_air_pwf_meet_keys(ks: Val, st0: Val, sts: Val, acc: Val) -> Val {
-    if ks.is_none() {
-        acc
-    } else {
-        let k = head(ks);
-        xa_air_pwf_meet_keys(tail(ks), st0, sts, if al_truthy(&(xa_air_pwf_all_same_p(sts, k, st0.get(k)))) {
-            map_put(acc, k, st0.get(k))
-        } else {
-            acc
-        })
     }
 }
 
@@ -918,26 +902,28 @@ fn xa_air_pwf_hdr_mode(mode: Val, hdr: Val) -> Val {
     }
 }
 
-/// Proofs of the parameters `params` (from index `j`) of join `b` added to `st`, creating flags as needed: `(st . fl)`.
-/// A parameter without a proof on every edge loses any proof of its name (it is bound anew here).
+/// Proofs of the parameters `params` (from index `j`) of join `b` (RPO rank `rb`) added to `st`, creating flags only
+/// for live parameters (`xa-air-pwf-live-at-p`): `(st . fl)`.
 // local
-fn xa_air_pwf_join_params(b: Val, params: Val, j: Val, es: Val, sts: Val, st: Val, fl: Val, hdr: Val) -> Val {
+fn xa_air_pwf_join_params(b: Val, rb: Val, params: Val, j: Val, es: Val, sts: Val, st: Val, fl: Val, hdr: Val, da: Val) -> Val {
     if params.is_none() {
         cons(st, fl)
     } else {
         let q = head(params);
-        let mode = if (xa_air_v_param_type(q).to_string() == "val") {
+        let qn = xa_air_v_param_name(q);
+        let mode = if ((xa_air_v_param_type(q).to_string() == "val") &&
+                al_truthy(&(xa_air_pwf_live_at_p(qn, rb, da)))) {
             xa_air_pwf_hdr_mode(xa_air_pwf_param_mode(es, sts, j, None, true, None), hdr)
         } else {
             None
         };
         if mode.is_none() {
-            xa_air_pwf_join_params(b, tail(params), al_wrap((j + 1)), es, sts, xa_air_pwf_kill(st, xa_air_v_param_name(q)), fl, hdr)
+            xa_air_pwf_join_params(b, rb, tail(params), al_wrap((j + 1)), es, sts, xa_air_pwf_kill(st, qn), fl, hdr, da)
         } else if al_eq(head(mode), sym("yes")) {
-            xa_air_pwf_join_params(b, tail(params), al_wrap((j + 1)), es, sts, map_put(st, xa_air_v_param_name(q), cons(nth(1, mode), true)), fl, hdr)
+            xa_air_pwf_join_params(b, rb, tail(params), al_wrap((j + 1)), es, sts, map_put(st, qn, cons(nth(1, mode), true)), fl, hdr, da)
         } else {
             let nf = xa_air_pwf_new_flag(b, j, mode, es, sts, fl);
-            xa_air_pwf_join_params(b, tail(params), al_wrap((j + 1)), es, sts, map_put(st, xa_air_v_param_name(q), cons(nth(1, mode), head(nf))), tail(nf), hdr)
+            xa_air_pwf_join_params(b, rb, tail(params), al_wrap((j + 1)), es, sts, map_put(st, qn, cons(nth(1, mode), head(nf))), tail(nf), hdr, da)
         }
     }
 }
@@ -981,34 +967,25 @@ fn xa_air_pwf_join_vals(b: Val, ks: Val, es: Val, sts: Val, st: Val, fl: Val, hd
     }
 }
 
-/// Keys of the edge states `sts` missing from `base` (the values whose proofs differ between the edges).
+/// Entry proofs of the non-barrier join `b` (RPO rank `rb`, in-edges `es`) and the flags it creates: `(st . fl)`.
+/// Prunes SSA names dead after `rb` (`da`, `xa-air-pwf-dead-after`) so chained FBIP diamonds stay O(N) instead of O(N^2).
 // local
-fn xa_air_pwf_cand_keys(sts: Val, base: Val, acc: Val) -> Val {
-    if sts.is_none() {
-        acc
-    } else {
-        xa_air_pwf_cand_keys(tail(sts), base, xa_air_opt_licm_optional_loop(map_keys(head(sts)), base, acc))
-    }
-}
-
-/// Entry proofs of the non-barrier join `b` (in-edges `es`) and the flags it creates: `(st . fl)`. A value proven
-/// identically on every edge keeps its proof; one proven or flagged on only some edges, and every container
-/// parameter with a proof on some edge, gets a flag instead. At a cycle header (`hdr`, the second walk's dominance
-/// data) every proof is a flag, since a back edge's state is the first walk's exit state of its source block, and only
-/// a value defined in a block that strictly dominates `b` keeps one: a parameter of `b` is bound anew by each edge and
-/// a value defined inside the cycle is defined anew on each trip, so their back-edge proofs describe stale values.
-// local
-fn xa_air_pwf_join(b: Val, params: Val, es: Val, exits: Val, wsite: Val, fl: Val, hdr: Val) -> Val {
+fn xa_air_pwf_join(b: Val, rb: Val, params: Val, es: Val, exits: Val, wsite: Val, fl: Val, hdr: Val, da: Val) -> Val {
     let sts = xa_air_pwf_edge_sts(es, exits, wsite, None);
     let st0 = head(sts);
-    let base = if al_truthy(&(hdr)) {
-        HashMap::new()
+    if ((!al_truthy(&(hdr))) && tail(sts).is_none()) {
+        xa_air_pwf_join_params(b, rb, params, 0, es, sts, xa_air_pwf_prune_st(st0, rb, da), fl, hdr, da)
     } else {
-        xa_air_pwf_meet_keys(map_keys(st0), st0, tail(sts), HashMap::new())
-    };
-    let ks = map_keys(xa_air_pwf_cand_keys(sts, base, HashMap::new()));
-    let vr = xa_air_pwf_join_vals(b, (if al_truthy(&(hdr)) { xa_air_pwf_outer_keys(ks, b, hdr, None) } else { ks }), es, sts, base, fl, hdr);
-    xa_air_pwf_join_params(b, params, 0, es, sts, head(vr), tail(vr), hdr)
+        let base = (if al_truthy(&(hdr)) { HashMap::new() } else { xa_air_pwf_meet_live(st0, tail(sts), rb, da) });
+        let cm = xa_air_pwf_cand_live(sts, base, rb, da, HashMap::new());
+        let ks = (if (cm.len() == 0) { None } else { map_keys(cm) });
+        let vr = if ks.is_none() {
+            cons(base, fl)
+        } else {
+            xa_air_pwf_join_vals(b, (if al_truthy(&(hdr)) { xa_air_pwf_outer_keys(ks, b, hdr, None) } else { ks }), es, sts, base, fl, hdr)
+        };
+        xa_air_pwf_join_params(b, rb, params, 0, es, sts, head(vr), tail(vr), hdr, da)
+    }
 }
 
 /// The names of `ks` defined in a block that strictly dominates block `b` (`dom` = `(def-blocks . idom)`), consed onto
@@ -1278,28 +1255,25 @@ fn xa_air_pwf_every_hdrs(rpo: Val, blocks: Val, preds: Val, rn: Val, hs: Val, su
 /// exits seeded into `exits` (every block's own entry is rewritten before a later block reads it, so only back edges see
 /// a seeded state).
 // local
-fn xa_air_pwf_walk(rpo: Val, blocks: Val, preds: Val, irr: Val, rn: Val, wsite: Val, exits: Val, fl: Val, pass2: Val, hdrs: Val, ev: Val, ro_fns: Val) -> Val {
+fn xa_air_pwf_walk(rpo: Val, blocks: Val, preds: Val, irr: Val, rn: Val, wsite: Val, exits: Val, fl: Val, pass2: Val, hdrs: Val, ev: Val, ro_fns: Val, da: Val) -> Val {
     if rpo.is_none() {
         vec![exits, fl, hdrs]
     } else {
         let b = head(rpo);
         let blk = al_vec_ref(blocks, b);
         let es = preds.get(b);
+        let rb = xa_air_opt_rn_get(rn, b);
         let hard = xa_air_pwf_barrier_p(b, blk, es, irr, rn);
-        let cyc = if (!al_truthy(&(hard))) {
-            xa_air_pwf_retreat_p(es, xa_air_opt_rn_get(rn, b), rn)
-        } else {
-            None
-        };
+        let cyc = (if (!al_truthy(&(hard))) { xa_air_pwf_retreat_p(es, rb, rn) } else { None });
         let carry = (if al_truthy(&(cyc)) { xa_air_pwf_carry_ok_p(blk, b, es, blocks, ev) } else { None });
         let jr = if (al_truthy(&(hard)) || (al_truthy(&(cyc)) && (!(al_truthy(&(pass2)) && al_truthy(&(carry)))))) {
             cons(HashMap::new(), fl)
         } else {
-            xa_air_pwf_join(b, xa_air_blk_params(blk), es, exits, wsite, fl, (if al_truthy(&(cyc)) { pass2 } else { None }))
+            xa_air_pwf_join(b, rb, xa_air_blk_params(blk), es, exits, wsite, fl, (if al_truthy(&(cyc)) { pass2 } else { None }), da)
         };
         let insts = xa_air_blk_insts(blk);
         let st = xa_air_pwf_xfer(insts, 0, xa_air_v_ninsts(insts), head(jr), ro_fns);
-        xa_air_pwf_walk(tail(rpo), blocks, preds, irr, rn, wsite, map_put(exits, b, st), tail(jr), pass2, (if al_truthy(&(carry)) { map_put(hdrs, b, true) } else { hdrs }), ev, ro_fns)
+        xa_air_pwf_walk(tail(rpo), blocks, preds, irr, rn, wsite, map_put(exits, b, st), tail(jr), pass2, (if al_truthy(&(carry)) { map_put(hdrs, b, true) } else { hdrs }), ev, ro_fns, da)
     }
 }
 
@@ -1634,19 +1608,20 @@ pub fn xa_air_pwf_assemble(bv: Val, i: Val, nb: Val, hmap: Val, extra: Val, acc:
 /// instead of resetting it to 0 (any unsafe op still kills proofs to 0). Returns `(exits fl hdrs)`.
 // local
 fn xa_air_pwf_walks(rr: Val, blocks: Val, preds: Val, irr: Val, wsite: Val, fl0: Val, sites: Val, ro_fns: Val) -> Val {
+    let da = xa_air_pwf_dead_after(head(rr), preds, tail(rr), sites);
     let ev = xa_air_pwf_every_hdrs(head(rr), blocks, preds, tail(rr), xa_air_sroa_defs_dsts(sites, HashMap::new()), xa_air_pwf_succ_map(map_keys(preds), preds, HashMap::new()), HashMap::new());
-    let w1 = xa_air_pwf_walk(head(rr), blocks, preds, irr, tail(rr), wsite, HashMap::new(), fl0, None, HashMap::new(), ev, ro_fns);
+    let w1 = xa_air_pwf_walk(head(rr), blocks, preds, irr, tail(rr), wsite, HashMap::new(), fl0, None, HashMap::new(), ev, ro_fns, da);
     if ((nth(2, w1)).len() == 0) {
         w1
     } else {
         let dom = xa_air_pwf_dom_info(rr, blocks, blocks.len(), preds);
         let fl1 = nth(1, w1);
-        let w2 = xa_air_pwf_walk(head(rr), blocks, preds, irr, tail(rr), wsite, nth(0, w1), vec![nth(0, fl1), None, nth(2, fl1), nth(3, fl1), nth(4, fl1)], dom, HashMap::new(), ev, ro_fns);
+        let w2 = xa_air_pwf_walk(head(rr), blocks, preds, irr, tail(rr), wsite, nth(0, w1), vec![nth(0, fl1), None, nth(2, fl1), nth(3, fl1), nth(4, fl1)], dom, HashMap::new(), ev, ro_fns, da);
         let fl2 = nth(1, w2);
         if (nth(1, fl2)).is_none() {
             w2
         } else {
-            xa_air_pwf_walk(head(rr), blocks, preds, irr, tail(rr), wsite, nth(0, w2), vec![nth(0, fl2), None, nth(2, fl2), nth(3, fl2), nth(4, fl2)], dom, HashMap::new(), ev, ro_fns)
+            xa_air_pwf_walk(head(rr), blocks, preds, irr, tail(rr), wsite, nth(0, w2), vec![nth(0, fl2), None, nth(2, fl2), nth(3, fl2), nth(4, fl2)], dom, HashMap::new(), ev, ro_fns, da)
         }
     }
 }

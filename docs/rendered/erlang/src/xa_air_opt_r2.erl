@@ -1,7 +1,7 @@
 % [Alien pure view (erlang) | 195 fns, 0 structs | 0 effectful]
 % effects: pmap=1
 -module(alien_mod).
--export([xa_air_r2ss_pure_sink_p/2, xa_air_opt_r2_sched_sel_fn/1, xa_air_opt_r2_unswitch_leaf_fn/1, xa_air_opt_r2_jthread_fn/1, xa_air_opt_r2_unroll2_strided_fn/1, xa_air_opt_r2_slp2_fn/1, xa_air_opt_dp_rel_edge/4, xa_air_opt_r2_rec_tc_peel_fn/1, xa_air_r2u_ren_he_insts/5, xa_air_r2u_he_reenters_p/3, xa_air_opt_r2_hoisted_var_p/1, xa_air_opt_r2_hoisted_op_p/1, xa_air_opt_r2_pow2_exp64/1, xa_air_opt_r2_eval_bin64_arith/3, xa_air_opt_r2_rec_mul_def/8, xa_air_opt_r2_match_mul_reassoc/7, xa_air_opt_r2_emit_mul_reassoc/25, xa_air_opt_r2_kb_mul_trig_p/5, xa_air_r2g_expr_key/3, xa_air_opt_r2_dp_bw_mul_sub/4, xa_air_opt_r2_gvn_fn/1, xa_air_opt_r2_tvec_clean_fn/1, xa_air_uiv2_fixword_src/5, xa_air_uiv2_find_sar3/4, xa_air_r2u64_pure_op_p/1, xa_air_r2u64_gen_cmp_op/1, xa_air_r2u64_val_fix_p/3, xa_air_r2u64_def_bin/4, xa_air_r2u64_store_match_p/9, xa_air_opt_r2_unbox_i64_fn/1]).
+-export([xa_air_r2ss_pure_sink_p/2, xa_air_opt_r2_sched_sel_fn/1, xa_air_opt_r2_unswitch_leaf_fn/1, xa_air_opt_r2_jthread_fn/1, xa_air_opt_r2_unroll2_strided_fn/1, xa_air_opt_r2_slp2_fn/1, xa_air_opt_dp_rel_edge/4, xa_air_opt_r2_rec_tc_peel_fn/1, xa_air_r2u_ren_he_insts/5, xa_air_r2u_he_reenters_p/3, xa_air_opt_r2_hoisted_var_p/1, xa_air_opt_r2_hoisted_op_p/1, xa_air_opt_r2_pow2_exp64/1, xa_air_opt_r2_eval_bin64_arith/3, xa_air_opt_r2_rec_mul_def/8, xa_air_opt_r2_match_mul_reassoc/7, xa_air_opt_r2_emit_mul_reassoc/25, xa_air_opt_r2_kb_mul_trig_p/5, xa_air_r2g_expr_key/3, xa_air_opt_r2_dp_bw_mul_sub/5, xa_air_opt_r2_gvn_fn/1, xa_air_opt_r2_tvec_clean_fn/1, xa_air_uiv2_fixword_src/5, xa_air_uiv2_find_sar3/4, xa_air_r2u64_pure_op_p/1, xa_air_r2u64_gen_cmp_op/1, xa_air_r2u64_val_fix_p/3, xa_air_r2u64_def_bin/4, xa_air_r2u64_store_match_p/9, xa_air_opt_r2_unbox_i64_fn/1]).
 
 %% Same-block `l.select` CSE and pure `i64`/`b1` def-near-use sinking.
 % local
@@ -3551,7 +3551,7 @@ xa_air_r2g_expr_key(Op, Args, AllowAddSel) ->
 %% Dom-prop fast-sub hook extending AIR-L GVN to `l.mul`, `l.xor`, `l.or`, `l.shr` (commutative canonicalized).
 %% Leaves `l.shl`/`l.sar`/`l.and` intact for pre-R2 `uiv2`/`r1-bce-win`/`r2-post-dom` pattern matchers; all 7 ops
 %% (`l.mul`, `l.xor`, `l.shr`, `l.shl`, `l.or`, `l.and`, `l.sar`) are GVN'd post-`uiv2` by `xa-air-opt-r2-gvn-fn`.
-xa_air_opt_r2_dp_bw_mul_sub(Op, Args, Valtbl, AddM0) ->
+xa_air_opt_r2_dp_bw_mul_sub(Op, Args, Valtbl, AddM, VaddM) ->
     case (not ((Op =:= "l.mul") orelse (Op =:= "l.xor") orelse (Op =:= "l.or") orelse (Op =:= "l.shr"))) of
         true -> nil;
         false ->
@@ -3559,7 +3559,7 @@ xa_air_opt_r2_dp_bw_mul_sub(Op, Args, Valtbl, AddM0) ->
             case (K =:= nil orelse K =:= []) of
                 true -> nil;
                 false ->
-                    Hit = maps:get(K, AddM0, nil),
+                    Hit = xa_air_opt_dp_ov_get(AddM, VaddM, K),
                     case (Hit =:= nil orelse Hit =:= []) of
                         true -> al_cons(rec, K);
                         false -> al_cons(hit, Hit)

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 309 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 314 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4839,82 +4839,61 @@ pub fn xa_air_opt_l_bswap_fn(fn_: Val) -> Val {
     }
 }
 
-/// Keep GC-/call-invariant dom-prop `ptr-m` keys across calls and merges (incl. immutable length & `ult` facts).
-/// First-byte dispatched invariant-key test for `xa-air-opt-dp-keep-ptr-inv2`.
-// local
-fn xa_air_opt_dp_ptr_inv_key_p(k: Val) -> bool {
-    if (!stringp(k)) {
-        None
+/// Insert key `k -> v` into volatile overlay map `vm` (allocating `(map)` lazily when `vm` is nil).
+pub fn xa_air_opt_dp_vol_put(vm: Val, k: Val, v: Val) -> Val {
+    map_put((if vm.is_none() { HashMap::new() } else { vm }), k, v)
+}
+
+/// Lookup `k` across invariant map `inv` and volatile overlay `vol` (`vol` shadows `inv` when present).
+pub fn xa_air_opt_dp_ov_get(inv: Val, vol: Val, k: Val) -> Val {
+    if ((!vol.is_none()) && vol.contains_key(k)) {
+        vol.get(k)
     } else {
-        let n = k.len();
-        if (n < 3) {
-            None
-        } else {
-            let c0 = al_at(k, 0);
-            if (c0 == 108) {
-                al_or(
-                    string_eq_at(k, 0, "lv:"),
-                    || al_or(
-                        string_eq_at(k, 0, "lb:"),
-                        || if (n >= 4) {
-                            al_or(
-                                string_eq_at(k, 0, "ls3:"),
-                                || al_or(string_eq_at(k, 0, "lb8:"), || string_eq_at(k, 0, "lbv:"))
-                            )
-                        } else {
-                            None
-                        }
-                    )
-                )
-            } else if (c0 == 117) {
-                al_or(
-                    string_eq_at(k, 0, "ul:"),
-                    || al_or(
-                        string_eq_at(k, 0, "um:"),
-                        || al_or(
-                            (if (n >= 4) { string_eq_at(k, 0, "ubv:") } else { None }),
-                            || (if (n >= 5) { string_eq_at(k, 0, "ub8v:") } else { None })
-                        )
-                    )
-                )
-            } else if (c0 == 115) {
-                if (n >= 5) {
-                    al_or(string_eq_at(k, 0, "s104:"), || string_eq_at(k, 0, "shl3:"))
-                } else {
-                    None
-                }
-            } else if (c0 == 114) {
-                (if (n >= 4) { string_eq_at(k, 0, "ref:") } else { None })
-            } else if (c0 == 97) {
-                string_eq_at(k, 0, "ak:")
-            } else if (c0 == 112) {
-                string_eq_at(k, 0, "pv:")
-            } else {
-                None
-            }
-        }
+        inv.get(k)
     }
 }
 
-pub fn xa_air_opt_dp_keep_ptr_inv2(ptr_m: Val) -> Val {
-    if (ptr_m.len() == 0) {
-        ptr_m
-    } else if al_truthy(&(al_map_fold((|ok, k, _v| {
-        if al_truthy(&(ok)) {
-            xa_air_opt_dp_ptr_inv_key_p(k)
+/// Insert invariant key `k -> v` into `(inv . vol)`, removing any shadowed volatile entry for `k`.
+pub fn xa_air_opt_dp_ov_put_inv(inv: Val, vol: Val, k: Val, v: Val) -> Val {
+    cons(
+        map_put(inv, k, v),
+        (if ((!vol.is_none()) && vol.contains_key(k)) { map_del(vol, k) } else { vol })
+    )
+}
+
+/// Insert volatile key `k -> v` into `(inv . vol)` without touching invariant map `inv`.
+pub fn xa_air_opt_dp_ov_put_vol(inv: Val, vol: Val, k: Val, v: Val) -> Val {
+    cons(inv, xa_air_opt_dp_vol_put(vol, k, v))
+}
+
+/// Drop all volatile facts in strict O(1) by discarding the volatile overlay root (`vol -> nil`).
+pub fn xa_air_opt_dp_ov_clear(ov: Val) -> Val {
+    if tail(ov).is_none() {
+        ov
+    } else {
+        cons(head(ov), None)
+    }
+}
+
+/// True when dom-prop `add-m` key `k` is GC-/call-invariant (`"vl:"` or `"vb:"`).
+pub fn xa_air_opt_dp_add_inv_p(k: Val) -> Val {
+    if stringp(k) {
+        if (k.len() >= 3) {
+            al_or(string_eq_at(k, 0, "vl:"), || string_eq_at(k, 0, "vb:"))
         } else {
             None
         }
-    }), true, ptr_m))) {
-        ptr_m
     } else {
-        al_map_fold((|out, k, v| {
-            if al_truthy(&(xa_air_opt_dp_ptr_inv_key_p(k))) {
-                map_put(out, k, v)
-            } else {
-                out
-            }
-        }), HashMap::new(), ptr_m)
+        None
+    }
+}
+
+/// Route key `k -> v` into invariant `add-m` (`"vl:"`/`"vb:"`) or volatile overlay `vadd-m`.
+pub fn xa_air_opt_dp_put_add_ov(inv: Val, vol: Val, k: Val, v: Val) -> Val {
+    if al_truthy(&(xa_air_opt_dp_add_inv_p(k))) {
+        xa_air_opt_dp_ov_put_inv(inv, vol, k, v)
+    } else {
+        xa_air_opt_dp_ov_put_vol(inv, vol, k, v)
     }
 }
 

@@ -1529,6 +1529,76 @@
                                     (and (null (car er)) (fx= (xa-air-opt-rn-count (cdr er)) 0))) "rpo-empty-blocks")
              (xa-air-opt-st-check (xa-air-opt-st-hcase-kept-p) "h-l-hcase-targets-kept"))))
 
+;; Direct unit pin for O(B+E) PWF dead-after interval merge, O(1) dom-prop volatile overlay barriers, and CHK root-0 merge.
+(def- xa-air-opt-pwf-dom-linear-st-p () -> bool
+  (let* ((rpo '(0 1 2 3 4 5 6 7))
+         (rn (xa-air-opt-build-rpo-num rpo 0 (map)))
+         ;; Overlapping retreating edges: 4 -> 1 ([1,4]) and 6 -> 3 ([3,6]) merge into [1,6].
+         (preds (put (put (put (put (put (put (put (map)
+                   1 (list (list 0 0 nil) (list 4 0 (list (list 'var "v_loop")))))
+                   2 (list (list 1 0 nil)))
+                   3 (list (list 2 0 nil) (list 6 0 nil)))
+                   4 (list (list 3 0 nil)))
+                   5 (list (list 4 0 nil)))
+                   6 (list (list 5 0 nil)))
+                   7 (list (list 6 0 nil))))
+         (sites (list (list 2 2 2 2 "v_in" 'i32 nil) (list 7 7 7 7 "v_out" 'i32 nil)))
+         (da (xa-air-pwf-dead-after rpo preds rn sites))
+         (da-ok (and (equal (get da "v_in") 6) (equal (get da "v_loop") 6) (equal (get da "v_out") 7)
+                     (xa-air-pwf-live-at-p "v_in" 6 da) (not (xa-air-pwf-live-at-p "v_in" 7 da))))
+         ;; Dom-prop O(1) persistent volatile overlay: retains invariant keys, drops volatile root in O(1), handles shadowing.
+         (po0 (xa-air-opt-dp-ov-put-vol (put (put (map) "lv:a" "r") "s104:r" t) nil "hdr:h" "r"))
+         (po1 (xa-air-opt-dp-ov-put-vol (car po0) (cdr po0) "pfi:x" "p"))
+         (po2 (xa-air-opt-dp-ov-put-vol (car po1) (cdr po1) "lv:a" "vol-shadow"))
+         (po3 (xa-air-opt-dp-ov-put-inv (car po2) (cdr po2) "hdr:h" "inv-override"))
+         (po-c (xa-air-opt-dp-ov-clear po3))
+         (pm-ok (and (equal (xa-air-opt-dp-ov-get (car po2) (cdr po2) "lv:a") "vol-shadow")
+                     (equal (xa-air-opt-dp-ov-get (car po3) (cdr po3) "hdr:h") "inv-override")
+                     (equal (xa-air-opt-dp-ov-get (car po-c) (cdr po-c) "lv:a") "r")
+                     (equal (xa-air-opt-dp-ov-get (car po-c) (cdr po-c) "hdr:h") "inv-override")
+                     (eq (xa-air-opt-dp-ov-get (car po-c) (cdr po-c) "s104:r") t)
+                     (null (xa-air-opt-dp-ov-get (car po-c) (cdr po-c) "pfi:x"))
+                     (null (cdr po-c))
+                     (eq (xa-air-opt-dp-ov-clear po-c) po-c)))
+         (ao0 (xa-air-opt-dp-put-add-ov (map) nil "vl:r" "l0"))
+         (ao1 (xa-air-opt-dp-put-add-ov (car ao0) (cdr ao0) "vb:x" "b0"))
+         (ao2 (xa-air-opt-dp-put-add-ov (car ao1) (cdr ao1) "s3:l0" "s0"))
+         (ao-c (xa-air-opt-dp-ov-clear ao2))
+         (am-ok (and (equal (xa-air-opt-dp-ov-get (car ao2) (cdr ao2) "s3:l0") "s0")
+                     (equal (xa-air-opt-dp-ov-get (car ao-c) (cdr ao-c) "vl:r") "l0")
+                     (equal (xa-air-opt-dp-ov-get (car ao-c) (cdr ao-c) "vb:x") "b0")
+                     (null (xa-air-opt-dp-ov-get (car ao-c) (cdr ao-c) "s3:l0"))
+                     (null (cdr ao-c))
+                     (eq (xa-air-opt-dp-ov-clear ao-c) ao-c)))
+         ;; End-to-end forked-CFG dom-prop barrier pin: volatile `l.i64.to.ptr` & `l.add` MUST drop at call barriers
+         ;; on both branches (kills M2a/M2b), while invariant `l.val.bits` of `(fix)` survives across barriers.
+         (bp (xa-air-parse-str
+               (cat "(air-module dp_bar (func f ((x i64) (v val (fix)) (c b1)) -> (i64) "
+                    "(attrs loop-opt (effects read write alloc move hp trap div sync)) "
+                    "(block entry ((x i64) (v val (fix)) (c b1)) "
+                    "(= (p0 ptr) (l.i64.to.ptr x)) (= (a0 i64) (l.add x (i 5))) (= (b0 i64) (l.val.bits v)) "
+                    "(= (u0 i64) (l.ptr.to.i64 p0)) (= (s0 i64) (l.add u0 a0)) (= (s1 i64) (l.add s0 b0)) "
+                    "(br c left right)) "
+                    "(block left () (= (r1 val) (call (sym ext_gc) v)) "
+                    "(= (p1 ptr) (l.i64.to.ptr x)) (= (a1 i64) (l.add x (i 5))) (= (b1 i64) (l.val.bits v)) "
+                    "(= (u1 i64) (l.ptr.to.i64 p1)) (= (t1 i64) (l.add u1 a1)) (= (t2 i64) (l.add t1 b1)) (ret t2)) "
+                    "(block right () (= (r2 val) (call (sym ext_gc) v)) "
+                    "(= (p2 ptr) (l.i64.to.ptr x)) (= (a2 i64) (l.add x (i 5))) (= (b2 i64) (l.val.bits v)) "
+                    "(= (u2 i64) (l.ptr.to.i64 p2)) (= (q1 i64) (l.add u2 a2)) (= (q2 i64) (l.add q1 b2)) (ret q2))))")))
+         (bfn (if (xa-air-err-p bp) nil (xa-air-opt-l-dom-prop-fn (car (xa-air-mod-funcs (cdr bp))))))
+         (bar-ok (and (not (null bfn))
+                      (fx= (xa-air-opt-st-count-op bfn "l.i64.to.ptr") 3)
+                      (fx= (xa-air-opt-st-count-op bfn "l.val.bits") 1)
+                      (fx= (xa-air-opt-st-count-op bfn "l.add") 9)))
+         ;; CHK root-0 absorbing merge on shared trap block 3 reached from entry 0 and deep blocks 1, 2.
+         ;; `id1` pins that `cur-idom == 1` is NOT absorbing (kills `(fx= cur-idom 0)` -> `(fx<= cur-idom 1)` mutant).
+         (id0 (put (put (put (map) 0 0) 1 0) 2 1))
+         (id1 (put (put (put (map) 0 0) 1 0) 2 0))
+         (chk-ok (and (fx= (xa-air-v-chk-merge-preds '(1 2) 0 id0 rn) 0)
+                      (fx= (xa-air-v-chk-merge-preds '(2) 1 id0 rn) 1)
+                      (fx= (xa-air-v-chk-merge-preds '(2) 1 id1 rn) 0))))
+    (and da-ok pm-ok am-ok bar-ok chk-ok)))
+
 ;; Check that known runtime returns lose their guards without misclassifying byte strings or wide integers.
 (def- xa-air-opt-st-ffi-facts-p ()
   (let* ((p (xa-air-parse-str
@@ -2752,6 +2822,7 @@
                 "r17-unroll-const-suppress-wasm-compact-and-opt-size")
               (xa-air-opt-licm-st-check ptw-prov-ok "ptw-provenance-alias-guard")
               (xa-air-opt-licm-st-check rg-ok "c3-sl-loop-retguard-fix-kept")
-              (xa-air-opt-licm-st-check (xa-air-opt-r2-st-guards-p) "r2-trm-width-and-r3-sink-refine"))
+              (xa-air-opt-licm-st-check (xa-air-opt-r2-st-guards-p) "r2-trm-width-and-r3-sink-refine")
+              (xa-air-opt-licm-st-check (xa-air-opt-pwf-dom-linear-st-p) "pwf-da-dp-vol-chk-root0"))
         nil)
       (xa-air-opt-l-c3-selftest))))

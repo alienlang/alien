@@ -3010,9 +3010,10 @@ def xa_air_opt_l_unswitch_fn(fn):
             pri = xa_air_opt_blks_pri(blocks, blkidx)
             rpo = nth(1, pri)
             idom = nth(2, pri)
+            dom = (xa_air_v_dom_euler(idom, nb) if (nb > 4) else idom)
             rpo_pos = xa_air_opt_build_rpo_num(rpo, 0, {})
             s = xa_air_opt_us_lca(tail(bids), head(bids), idom, rpo_pos, al_wrap((nb + 2)))
-            reg_m = (None if (s <= 0) else xa_air_opt_us_dom_set(blocks, 0, nb, s, idom, {}))
+            reg_m = (None if (s <= 0) else xa_air_opt_us_dom_set(blocks, 0, nb, s, dom, {}))
             if ((reg_m is None) or (al_len(reg_m) > 80)):
                 return fn
             else:
@@ -4005,9 +4006,9 @@ def xa_air_cs_blk_aexit_p(iv: list[Any], i: int, n: int):
     else:
         return xa_air_cs_blk_aexit_p(iv, al_wrap((i + 1)), n)
 
-# Walks blocks in reverse RPO, sinking eligible pure instructions toward their user-block LCA.
+# Walks blocks in reverse RPO, sinking eligible pure instructions toward their user-block LCA (`dom` = Euler or `idom`).
 # local
-def xa_air_cs_rrpo(rrpo, blocks: list[Any], valtbl, nomv, has_aexit, idom, rpo_pos, dm, frefs, ub_m, sunk_m, keep_m, chg):
+def xa_air_cs_rrpo(rrpo, blocks: list[Any], valtbl, nomv, has_aexit, idom, dom, rpo_pos, dm, frefs, ub_m, sunk_m, keep_m, chg):
     if (rrpo is None):
         return [sunk_m, keep_m, chg]
     else:
@@ -4015,12 +4016,12 @@ def xa_air_cs_rrpo(rrpo, blocks: list[Any], valtbl, nomv, has_aexit, idom, rpo_p
         blk = al_vec_ref(blocks, b)
         iv = xa_air_blk_insts(blk)
         db = (lambda v: (0 if (v is None) else v))(dm.get(b))
-        r = xa_air_cs_scan_blk(iv, al_wrap((al_len(iv) - 1)), b, db, blocks, valtbl, nomv, has_aexit, idom, rpo_pos, dm, frefs, ub_m, sunk_m, None, None)
-        return xa_air_cs_rrpo(tail(rrpo), blocks, valtbl, nomv, has_aexit, idom, rpo_pos, dm, frefs, nth(0, r), nth(1, r), (map_put(keep_m, b, nth(2, r)) if al_truthy(nth(3, r)) else keep_m), (chg if al_truthy(chg) else nth(3, r)))
+        r = xa_air_cs_scan_blk(iv, al_wrap((al_len(iv) - 1)), b, db, blocks, valtbl, nomv, has_aexit, idom, dom, rpo_pos, dm, frefs, ub_m, sunk_m, None, None)
+        return xa_air_cs_rrpo(tail(rrpo), blocks, valtbl, nomv, has_aexit, idom, dom, rpo_pos, dm, frefs, nth(0, r), nth(1, r), (map_put(keep_m, b, nth(2, r)) if al_truthy(nth(3, r)) else keep_m), (chg if al_truthy(chg) else nth(3, r)))
 
 # Scans block `b` backward and sinks pure single-result instructions into dominated colder/lower-depth blocks.
 # local
-def xa_air_cs_scan_blk(iv: list[Any], i: int, b: int, db: int, blocks: list[Any], valtbl, nomv, has_aexit, idom, rpo_pos, dm, frefs, ub_m, sunk_m, kept, bchg):
+def xa_air_cs_scan_blk(iv: list[Any], i: int, b: int, db: int, blocks: list[Any], valtbl, nomv, has_aexit, idom, dom, rpo_pos, dm, frefs, ub_m, sunk_m, kept, bchg):
     if (i < 0):
         return [ub_m, sunk_m, kept, bchg]
     else:
@@ -4095,7 +4096,7 @@ def xa_air_cs_scan_blk(iv: list[Any], i: int, b: int, db: int, blocks: list[Any]
                             if al_truthy((nomv if al_truthy(nomv) else (al_bool((dt < db)) or al_bool((not al_equal(dty, "val"))))))
                             else None
                         )
-                        if al_truthy(xa_air_v_dom_p(b, tgt, idom))
+                        if al_truthy(xa_air_v_dom_p(b, tgt, dom))
                         else None
                     )
                     if (dt <= db)
@@ -4110,9 +4111,9 @@ def xa_air_cs_scan_blk(iv: list[Any], i: int, b: int, db: int, blocks: list[Any]
         if al_truthy(ok):
             ub1 = xa_air_cs_add_ops(as_, tgt, 1, xa_air_cs_add_ops(as_, b, -1, ub_m))
             sm1 = map_put(sunk_m, tgt, cons(ins, sunk_m.get(tgt)))
-            return xa_air_cs_scan_blk(iv, al_wrap((i - 1)), b, db, blocks, valtbl, nomv, has_aexit, idom, rpo_pos, dm, frefs, ub1, sm1, kept, True)
+            return xa_air_cs_scan_blk(iv, al_wrap((i - 1)), b, db, blocks, valtbl, nomv, has_aexit, idom, dom, rpo_pos, dm, frefs, ub1, sm1, kept, True)
         else:
-            return xa_air_cs_scan_blk(iv, al_wrap((i - 1)), b, db, blocks, valtbl, nomv, has_aexit, idom, rpo_pos, dm, frefs, ub_m, sunk_m, cons(ins, kept), bchg)
+            return xa_air_cs_scan_blk(iv, al_wrap((i - 1)), b, db, blocks, valtbl, nomv, has_aexit, idom, dom, rpo_pos, dm, frefs, ub_m, sunk_m, cons(ins, kept), bchg)
 
 # Rebuilds the block vector by removing sunk instructions from source blocks and inserting them after target pinned prefixes.
 # local
@@ -4168,13 +4169,14 @@ def xa_air_opt_l_cold_sink_fn(fn):
             return fn
         else:
             rpo_pos = xa_air_opt_build_rpo_num(rpo, 0, {})
-            be_m = xa_air_cs_back_edges(rpo, blocks, blkidx, idom, {})
+            dom = (xa_air_v_dom_euler(idom, nb) if (nb > 4) else idom)
+            be_m = xa_air_cs_back_edges(rpo, blocks, blkidx, dom, {})
             dm = xa_air_cs_loop_depths(map_keys(be_m), be_m, preds_m, {})
             frefs = xa_air_uiv_fact_refs(fn, blocks, 0, nb, xa_air_dbp_mark_pfacts(xa_air_fn_params(fn), {}))
             ub_m = xa_air_cs_build_ub(rpo, blocks, {})
             nomv = xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "sv-nomv")
             has_aexit = xa_air_cs_has_aexit_p(blocks, 0, nb)
-            r = xa_air_cs_rrpo(reverse(rpo), blocks, xa_air_fn_valtbl(fn), nomv, has_aexit, idom, rpo_pos, dm, frefs, ub_m, {}, {}, None)
+            r = xa_air_cs_rrpo(reverse(rpo), blocks, xa_air_fn_valtbl(fn), nomv, has_aexit, idom, dom, rpo_pos, dm, frefs, ub_m, {}, {}, None)
             if (not al_truthy(nth(2, r))):
                 return fn
             else:

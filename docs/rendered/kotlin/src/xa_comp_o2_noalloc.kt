@@ -1566,7 +1566,20 @@ private fun xaO2BceBindLetFacts(bnds: Any?, allb: Any?, outerBenv: Any?, curBenv
             return xaO2BceBindLetFacts(bnds.second, allb, outerBenv, curBenv, tstate, funs, mset)
         } else {
             val vn = xaMacBndVar(b0).toString()
-            val nb = if (xaO2BceCountBnd(allb, vn, 0L) > 1L) curBenv else xaO2BceBindOneFact(vn, nth(1L, b0), outerBenv, curBenv, tstate, funs, mset)
+            val nb = run {
+                if (run {
+                    if (mapp(allb)) {
+                        val c = allb[vn]
+                        (c != null && c > 1L)
+                    } else {
+                        xaO2BceCountBnd(allb, vn, 0L) > 1L
+                    }
+                }) {
+                    curBenv
+                } else {
+                    xaO2BceBindOneFact(vn, nth(1L, b0), outerBenv, curBenv, tstate, funs, mset)
+                }
+            }
             return xaO2BceBindLetFacts(bnds.second, allb, outerBenv, nb, tstate, funs, mset)
         }
     }
@@ -2110,7 +2123,7 @@ private fun xaO2BceScanLoop(stk: Any?, curfn: Any?, mode: Any?, tstate: Any?, fu
                                 val bnds = args.first
                                 val bnames = xaCapLetNames(bnds, null)
                                 val b1 = xaO2BceShadowNamesBenv(bnames, mset, benv)
-                                val nb0 = xaO2BceBindLetFacts(bnds, bnds, benv, b1, tstate, funs, mset)
+                                val nb0 = xaO2BceBindLetFacts(bnds, xaO2LetBndCounts(bnds, emptyMap()), benv, b1, tstate, funs, mset)
                                 val nb = xaO2BcePurgeTargetsBenv(bnames, nb0)
                                 val s1 = xaO2BcePushListTbl(args.second, nb, xaSymSetAddList(bnames, pshad), tbl, rem)
                                 return xaO2BceScanLoop(

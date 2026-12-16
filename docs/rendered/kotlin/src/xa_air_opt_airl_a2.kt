@@ -3140,7 +3140,7 @@ fun xaAirOptKbAlignHi(hi: Any?, step: Any?): Any? {
 // Fast-path dom-prop hook: folds fact-free `(l.load (type i64) vec 3)` -> `(imm . K)` for `(len-is K)` vectors,
 // CSEs immutable fixed-length vector length loads via `"vl:"`, scaled length shifts `(l.shl lv 3)` via `"s3:"`, and
 // pure `(l.val.bits fix_v)` within call-free regions via `"vb:"` (`(hit . prev)` / `(rec . key)`).
-fun xaAirOptDpFastSub(one: Any?, op: Any?, dty: Any?, args: Any?, facts: Any?, attrs: Any?, valtbl: Any?, ptrM: Any?, addM0: Any?): Any? {
+fun xaAirOptDpFastSub(one: Any?, op: Any?, dty: Any?, args: Any?, facts: Any?, attrs: Any?, valtbl: Any?, ptrM: Any?, addM: Any?, vaddM: Any?): Any? {
     when {
         !(one != null && dty == "i64" && facts == null && attrs == null) -> {
             return null
@@ -3191,7 +3191,7 @@ fun xaAirOptDpFastSub(one: Any?, op: Any?, dty: Any?, args: Any?, facts: Any?, a
                             ptrM.containsKey("s104:" + vn) ||
                             ptrM.containsKey("s104:" + rv)))) -> {
                     val ck = "vl:" + rv
-                    val hit = addM0[ck]
+                    val hit = xaAirOptDpOvGet(addM, vaddM, ck)
                     if (hit == null) {
                         return Pair("rec", ck)
                     } else {
@@ -3211,7 +3211,7 @@ fun xaAirOptDpFastSub(one: Any?, op: Any?, dty: Any?, args: Any?, facts: Any?, a
             ptrM.size > 0L &&
             ptrM.containsKey("lv:" + xaAirVOpArg1(args.first))) -> {
             val k = "s3:" + xaAirVOpArg1(args.first)
-            val hit = addM0[k]
+            val hit = xaAirOptDpOvGet(addM, vaddM, k)
             if (hit == null) {
                 return Pair("rec", k)
             } else {
@@ -3225,7 +3225,7 @@ fun xaAirOptDpFastSub(one: Any?, op: Any?, dty: Any?, args: Any?, facts: Any?, a
                 return null
             } else {
                 val k = "vb:" + vn
-                val hit = addM0[k]
+                val hit = xaAirOptDpOvGet(addM, vaddM, k)
                 if (hit == null) {
                     return Pair("rec", k)
                 } else {
@@ -3234,7 +3234,7 @@ fun xaAirOptDpFastSub(one: Any?, op: Any?, dty: Any?, args: Any?, facts: Any?, a
             }
         }
         else -> {
-            return xaAirOptR2DpBwMulSub(op, args, valtbl, addM0)
+            return xaAirOptR2DpBwMulSub(op, args, valtbl, addM, vaddM)
         }
     }
 }

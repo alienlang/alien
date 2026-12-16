@@ -2396,7 +2396,7 @@ def xa_air_opt_kb_align_hi(hi, step):
 # Fast-path dom-prop hook: folds fact-free `(l.load (type i64) vec 3)` -> `(imm . K)` for `(len-is K)` vectors,
 # CSEs immutable fixed-length vector length loads via `"vl:"`, scaled length shifts `(l.shl lv 3)` via `"s3:"`, and
 # pure `(l.val.bits fix_v)` within call-free regions via `"vb:"` (`(hit . prev)` / `(rec . key)`).
-def xa_air_opt_dp_fast_sub(one, op, dty, args, facts, attrs, valtbl, ptr_m, add_m0):
+def xa_air_opt_dp_fast_sub(one, op, dty, args, facts, attrs, valtbl, ptr_m, add_m, vadd_m):
     if (not (al_truthy(one) and al_equal(dty, "i64") and (facts is None) and (attrs is None))):
         return None
     elif (al_equal(op, "l.load") and
@@ -2427,7 +2427,7 @@ def xa_air_opt_dp_fast_sub(one, op, dty, args, facts, attrs, valtbl, ptr_m, add_
                     (("s104:" + vn) in ptr_m) or
                     (("s104:" + rv) in ptr_m)))):
             ck = ("vl:" + rv)
-            hit = add_m0.get(ck)
+            hit = xa_air_opt_dp_ov_get(add_m, vadd_m, ck)
             if (hit is None):
                 return cons(sym("rec"), ck)
             else:
@@ -2442,7 +2442,7 @@ def xa_air_opt_dp_fast_sub(one, op, dty, args, facts, attrs, valtbl, ptr_m, add_
         (al_len(ptr_m) > 0) and
         (("lv:" + xa_air_v_op_arg1(head(args))) in ptr_m)):
         k = ("s3:" + xa_air_v_op_arg1(head(args)))
-        hit = add_m0.get(k)
+        hit = xa_air_opt_dp_ov_get(add_m, vadd_m, k)
         if (hit is None):
             return cons(sym("rec"), k)
         else:
@@ -2454,13 +2454,13 @@ def xa_air_opt_dp_fast_sub(one, op, dty, args, facts, attrs, valtbl, ptr_m, add_
             return None
         else:
             k = ("vb:" + vn)
-            hit = add_m0.get(k)
+            hit = xa_air_opt_dp_ov_get(add_m, vadd_m, k)
             if (hit is None):
                 return cons(sym("rec"), k)
             else:
                 return cons(sym("hit"), hit)
     else:
-        return xa_air_opt_r2_dp_bw_mul_sub(op, args, valtbl, add_m0)
+        return xa_air_opt_r2_dp_bw_mul_sub(op, args, valtbl, add_m, vadd_m)
 
 # ---- Shared Closed-World Candidate & Escape Scanner (AIR-H and AIR-L) ----
 # Mark any `(sym name)` / `(imm-sym name)` / `(sym-addr name)` or closure/raw data payload name in `stk` as escaped.

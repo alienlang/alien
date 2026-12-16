@@ -3924,9 +3924,12 @@ export function xaAirVChkFirstPred(preds: unknown, idom: unknown): unknown {
   }
 }
 
-/** Intersects all processed predecessors' dominator chains to compute a block's new immediate dominator. */
+/**
+ * Intersects all processed predecessors' dominator chains to compute a block's new immediate dominator.
+ * Entry block 0 is the unique root of the dominator tree over reachable blocks, so `cur-idom == 0` is absorbing.
+ */
 export function xaAirVChkMergePreds(preds: unknown, curIdom: unknown, idom: unknown, rpoNum: unknown): unknown {
-  if ((preds === null)) {
+  if (((preds === null) || (curIdom === 0n))) {
     return curIdom;
   } else {
     const p = head(preds);
