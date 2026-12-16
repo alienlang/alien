@@ -2606,12 +2606,13 @@ func xaO2SfEval(expr any, sfenv any, lex any, tenv any, kstk any, sfctx any) any
 					b0 := alHead(bnds)
 					v0 := alStr(xaMacBndVar(b0))
 					rhs0 := nth(1, b0)
+					bcnt := xaO2LetBndCounts(bnds, map[any]any{})
 					return xaO2SfEval(
 						rhs0,
 						sfenv,
 						lex,
 						tenv,
-						alCons([]any{1, v0, rhs0, alTail(bnds), bnds, lastb, sfenv, lex, tenv, sfenv, lex, tenv}, kstk),
+						alCons([]any{1, v0, rhs0, alTail(bnds), bcnt, lastb, sfenv, lex, tenv, sfenv, lex, tenv}, kstk),
 						sfctx,
 					)
 				}
@@ -2746,7 +2747,14 @@ func xaO2SfCont(val any, kstk any, sfctx any) any {
 				osf := nth(6, fr)
 				olex := nth(7, fr)
 				otenv := nth(8, fr)
-				dupp := (xaO2BceCountBnd(allb, vn, 0) > 1)
+				dupp := func() any {
+					if mapp(allb) {
+						c := alGet(allb, vn)
+						return ((!(c == nil)) && (c > 1))
+					} else {
+						return (xaO2BceCountBnd(allb, vn, 0) > 1)
+					}
+				}()
 				ismut := (!(xaSbHasP(vn, mset) == nil))
 				nsf := xaAvlPut(
 					vn,
@@ -2988,7 +2996,14 @@ func xaO2TfBindLet(bnds any, allb any, olex any, otenv any, osf any, nlex any, n
 			vn := alStr(xaMacBndVar(b0))
 			rhs := nth(1, b0)
 			ismut := (!(xaSbHasP(vn, mset) == nil))
-			isdup := (xaO2BceCountBnd(allb, vn, 0) > 1)
+			isdup := func() any {
+				if mapp(allb) {
+					c := alGet(allb, vn)
+					return ((!(c == nil)) && (c > 1))
+				} else {
+					return (xaO2BceCountBnd(allb, vn, 0) > 1)
+				}
+			}()
 			vt := func() any { if alTruthy(ismut) { return 0 }; return xaTypInferVal(rhs, otenv, tstate) }()
 			vsf := func() any { if (alTruthy(ismut) || alTruthy(isdup)) { return nil }; return xaO2StrictFixnumP(rhs, osf, olex, otenv, tstate, totalset, globs) }()
 			return xaO2TfBindLet(
@@ -3133,7 +3148,7 @@ func xaO2TfLoop(stk any, totalset any, tstate any, funs any, ftypes any, stypes 
 				} else {
 					lr := xaO2TfBindLet(
 						alHead(args),
-						alHead(args),
+						xaO2LetBndCounts(alHead(args), map[any]any{}),
 						lex,
 						tenv,
 						sfenv,
@@ -3971,7 +3986,6 @@ func xaO2CseCaseExprs(clauses any, acc any) any {
 
 // Explicit-stack check returning `t` when `stk` contains any `!ffi`, `extern-c`, indirect, or impure user call that
 // could alter external host state (such as revoking an `ext-bytes` mapping), invalidating pure user-fn CSE.
-// local
 func xaO2CseScopeHasFfiP(stk any, funs any, ctxinfo any) any {
 	if (stk == nil) {
 		return nil
@@ -4308,7 +4322,6 @@ func xaO2CseTdBumpXs(xs any, vers any) any {
 }
 
 // Snapshots `(nm . ver)` pairs for every watched name in `watched` against current `vers`.
-// local
 func xaO2CseTdSnap(watched any, vers any, acc any) any {
 	if (watched == nil) {
 		return acc
@@ -4364,7 +4377,6 @@ func xaO2CseTdAvailHit(k any, expr any, avail any, vers any) any {
 }
 
 // Explicit-stack list driver for top-down versioned CSE and copy-prop substitution.
-// local
 func xaO2CseTdList(xs any, avail any, cpenv any, vers any, kstk any) any {
 	if (xs == nil) {
 		return xaO2CseTdCont(nil, kstk)
@@ -4671,7 +4683,6 @@ func xaO2LetstarHasCpP(rbnds any) any {
 }
 
 // Builds forward list of booleans `suffix-has-ffi[k]` (true when any later binding RHS or `curbody` has FFI/impure calls).
-// local
 func xaO2LetstarSuffixFfi(rbnds any, curFfi any, funs any, ctxinfo any, acc any) any {
 	if (rbnds == nil) {
 		return acc

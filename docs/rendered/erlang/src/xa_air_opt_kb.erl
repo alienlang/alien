@@ -4112,11 +4112,15 @@ xa_air_opt_l_unswitch_fn(Fn) ->
                     Pri = xa_air_opt_blks_pri(Blocks, Blkidx),
                     Rpo = al_nth(1, Pri),
                     Idom = al_nth(2, Pri),
+                    Dom = case (Nb > 4) of
+                        true -> xa_air_v_dom_euler(Idom, Nb);
+                        false -> Idom
+                    end,
                     RpoPos = xa_air_opt_build_rpo_num(Rpo, 0, #{}),
                     S = xa_air_opt_us_lca(al_cdr(Bids), al_car(Bids), Idom, RpoPos, al_wrap((Nb + 2))),
                     RegM = case (S =< 0) of
                         true -> nil;
-                        false -> xa_air_opt_us_dom_set(Blocks, 0, Nb, S, Idom, #{})
+                        false -> xa_air_opt_us_dom_set(Blocks, 0, Nb, S, Dom, #{})
                     end,
                     case ((RegM =:= nil orelse RegM =:= []) orelse (al_len(RegM) > 80)) of
                         true -> Fn;
@@ -5433,10 +5437,10 @@ xa_air_cs_blk_aexit_p(Iv, I, N) ->
         end
     end.
 
-%% Walks blocks in reverse RPO, sinking eligible pure instructions toward their user-block LCA.
+%% Walks blocks in reverse RPO, sinking eligible pure instructions toward their user-block LCA (`dom` = Euler or `idom`).
 % local
-% -spec xa_air_cs_rrpo(any(), list(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) -> any().
-xa_air_cs_rrpo(Rrpo, Blocks, Valtbl, Nomv, HasAexit, Idom, RpoPos, Dm, Frefs, UbM, SunkM, KeepM, Chg) ->
+% -spec xa_air_cs_rrpo(any(), list(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) -> any().
+xa_air_cs_rrpo(Rrpo, Blocks, Valtbl, Nomv, HasAexit, Idom, Dom, RpoPos, Dm, Frefs, UbM, SunkM, KeepM, Chg) ->
     case (Rrpo =:= nil orelse Rrpo =:= []) of
         true -> [SunkM, KeepM, Chg];
         false ->
@@ -5460,6 +5464,7 @@ xa_air_cs_rrpo(Rrpo, Blocks, Valtbl, Nomv, HasAexit, Idom, RpoPos, Dm, Frefs, Ub
                 Nomv,
                 HasAexit,
                 Idom,
+                Dom,
                 RpoPos,
                 Dm,
                 Frefs,
@@ -5475,6 +5480,7 @@ xa_air_cs_rrpo(Rrpo, Blocks, Valtbl, Nomv, HasAexit, Idom, RpoPos, Dm, Frefs, Ub
                 Nomv,
                 HasAexit,
                 Idom,
+                Dom,
                 RpoPos,
                 Dm,
                 Frefs,
@@ -5490,8 +5496,8 @@ xa_air_cs_rrpo(Rrpo, Blocks, Valtbl, Nomv, HasAexit, Idom, RpoPos, Dm, Frefs, Ub
 
 %% Scans block `b` backward and sinks pure single-result instructions into dominated colder/lower-depth blocks.
 % local
-% -spec xa_air_cs_scan_blk(list(), integer(), integer(), integer(), list(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) -> any().
-xa_air_cs_scan_blk(Iv, I, B, Db, Blocks, Valtbl, Nomv, HasAexit, Idom, RpoPos, Dm, Frefs, UbM, SunkM, Kept, Bchg) ->
+% -spec xa_air_cs_scan_blk(list(), integer(), integer(), integer(), list(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) -> any().
+xa_air_cs_scan_blk(Iv, I, B, Db, Blocks, Valtbl, Nomv, HasAexit, Idom, Dom, RpoPos, Dm, Frefs, UbM, SunkM, Kept, Bchg) ->
     case (I < 0) of
         true -> [UbM, SunkM, Kept, Bchg];
         false ->
@@ -5580,7 +5586,7 @@ xa_air_cs_scan_blk(Iv, I, B, Db, Blocks, Valtbl, Nomv, HasAexit, Idom, RpoPos, D
                         true ->
                             case (Dt =< Db) of
                                 true ->
-                                    case al_truthy(xa_air_v_dom_p(B, Tgt, Idom)) of
+                                    case al_truthy(xa_air_v_dom_p(B, Tgt, Dom)) of
                                         true ->
                                             case (al_truthy(Nomv) orelse (Dt < Db) orelse (not (Dty =:= "val"))) of
                                                 true ->
@@ -5629,6 +5635,7 @@ xa_air_cs_scan_blk(Iv, I, B, Db, Blocks, Valtbl, Nomv, HasAexit, Idom, RpoPos, D
                         Nomv,
                         HasAexit,
                         Idom,
+                        Dom,
                         RpoPos,
                         Dm,
                         Frefs,
@@ -5648,6 +5655,7 @@ xa_air_cs_scan_blk(Iv, I, B, Db, Blocks, Valtbl, Nomv, HasAexit, Idom, RpoPos, D
                         Nomv,
                         HasAexit,
                         Idom,
+                        Dom,
                         RpoPos,
                         Dm,
                         Frefs,
@@ -5722,7 +5730,11 @@ xa_air_opt_l_cold_sink_fn(Fn) ->
                 true -> Fn;
                 false ->
                     RpoPos = xa_air_opt_build_rpo_num(Rpo, 0, #{}),
-                    BeM = xa_air_cs_back_edges(Rpo, Blocks, Blkidx, Idom, #{}),
+                    Dom = case (Nb > 4) of
+                        true -> xa_air_v_dom_euler(Idom, Nb);
+                        false -> Idom
+                    end,
+                    BeM = xa_air_cs_back_edges(Rpo, Blocks, Blkidx, Dom, #{}),
                     Dm = xa_air_cs_loop_depths(maps:keys(BeM), BeM, PredsM, #{}),
                     Frefs = xa_air_uiv_fact_refs(Fn, Blocks, 0, Nb, xa_air_dbp_mark_pfacts(xa_air_fn_params(Fn), #{})),
                     UbM = xa_air_cs_build_ub(Rpo, Blocks, #{}),
@@ -5735,6 +5747,7 @@ xa_air_opt_l_cold_sink_fn(Fn) ->
                         Nomv,
                         HasAexit,
                         Idom,
+                        Dom,
                         RpoPos,
                         Dm,
                         Frefs,

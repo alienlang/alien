@@ -550,7 +550,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] AlVal xa_air_cs_loop_bfs(auto wl, int64_t h, auto preds_m, auto seen);
 [[nodiscard]] AlVal xa_air_cs_inc_depth(auto ks, auto dm);
 [[nodiscard]] AlVal xa_air_cs_blk_aexit_p(std::vector<AlVal> iv, int64_t i, int64_t n);
-[[nodiscard]] AlVal xa_air_cs_scan_blk(std::vector<AlVal> iv, int64_t i, int64_t b, int64_t db, std::vector<AlVal> blocks, auto valtbl, auto nomv, auto has_aexit, auto idom, auto rpo_pos, auto dm, auto frefs, auto ub_m, auto sunk_m, auto kept, auto bchg);
+[[nodiscard]] AlVal xa_air_cs_scan_blk(std::vector<AlVal> iv, int64_t i, int64_t b, int64_t db, std::vector<AlVal> blocks, auto valtbl, auto nomv, auto has_aexit, auto idom, auto dom, auto rpo_pos, auto dm, auto frefs, auto ub_m, auto sunk_m, auto kept, auto bchg);
 [[nodiscard]] AlVal xa_air_blk_insts_ops_irr(std::vector<AlVal> insts, int64_t i, int64_t n, auto acc);
 
 /// Modulus 2^64 of AIR-L integer arithmetic.
@@ -4653,6 +4653,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       const auto pri = xa_air_opt_blks_pri(blocks, blkidx);
       const auto rpo = al_nth(int64_t{1}, pri);
       const auto idom = al_nth(int64_t{2}, pri);
+      const auto dom = al_if((nb > int64_t{4}), [&]() { return xa_air_v_dom_euler(idom, nb); }, [&]() { return idom; });
       const auto rpo_pos = xa_air_opt_build_rpo_num(rpo, int64_t{0}, AlMap{});
       const auto s = xa_air_opt_us_lca(
         al_tail(bids),
@@ -4661,7 +4662,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         rpo_pos,
         al_fx_add(nb, int64_t{2})
       );
-      const auto reg_m = al_if((s <= int64_t{0}), [&]() { return nullptr; }, [&]() { return xa_air_opt_us_dom_set(blocks, int64_t{0}, nb, s, idom, AlMap{}); });
+      const auto reg_m = al_if((s <= int64_t{0}), [&]() { return nullptr; }, [&]() { return xa_air_opt_us_dom_set(blocks, int64_t{0}, nb, s, dom, AlMap{}); });
       if (al_is_null(reg_m) || (al_len(reg_m) > int64_t{80})) {
         return fn;
       } else {
@@ -6087,9 +6088,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Walks blocks in reverse RPO, sinking eligible pure instructions toward their user-block LCA.
+/// Walks blocks in reverse RPO, sinking eligible pure instructions toward their user-block LCA (`dom` = Euler or `idom`).
 // local
-[[nodiscard]] AlVal xa_air_cs_rrpo(auto rrpo, std::vector<AlVal> blocks, auto valtbl, auto nomv, auto has_aexit, auto idom, auto rpo_pos, auto dm, auto frefs, auto ub_m, auto sunk_m, auto keep_m, auto chg) {
+[[nodiscard]] AlVal xa_air_cs_rrpo(auto rrpo, std::vector<AlVal> blocks, auto valtbl, auto nomv, auto has_aexit, auto idom, auto dom, auto rpo_pos, auto dm, auto frefs, auto ub_m, auto sunk_m, auto keep_m, auto chg) {
   if (al_is_null(rrpo)) {
     return al_list(sunk_m, keep_m, chg);
   } else {
@@ -6114,6 +6115,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       nomv,
       has_aexit,
       idom,
+      dom,
       rpo_pos,
       dm,
       frefs,
@@ -6129,6 +6131,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       nomv,
       has_aexit,
       idom,
+      dom,
       rpo_pos,
       dm,
       frefs,
@@ -6142,7 +6145,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Scans block `b` backward and sinks pure single-result instructions into dominated colder/lower-depth blocks.
 // local
-[[nodiscard]] AlVal xa_air_cs_scan_blk(std::vector<AlVal> iv, int64_t i, int64_t b, int64_t db, std::vector<AlVal> blocks, auto valtbl, auto nomv, auto has_aexit, auto idom, auto rpo_pos, auto dm, auto frefs, auto ub_m, auto sunk_m, auto kept, auto bchg) {
+[[nodiscard]] AlVal xa_air_cs_scan_blk(std::vector<AlVal> iv, int64_t i, int64_t b, int64_t db, std::vector<AlVal> blocks, auto valtbl, auto nomv, auto has_aexit, auto idom, auto dom, auto rpo_pos, auto dm, auto frefs, auto ub_m, auto sunk_m, auto kept, auto bchg) {
   if (i < int64_t{0}) {
     return al_list(ub_m, sunk_m, kept, bchg);
   } else {
@@ -6221,7 +6224,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
               (dt <= db),
               [&]() -> AlVal {
                 return al_and(
-                  xa_air_v_dom_p(b, tgt, idom),
+                  xa_air_v_dom_p(b, tgt, dom),
                   [&]() -> AlVal {
                     return al_and(
                       al_or(nomv, [&]() -> AlVal { return ((dt < db) || (!(al_equal(dty, "val")))); }),
@@ -6275,6 +6278,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         nomv,
         has_aexit,
         idom,
+        dom,
         rpo_pos,
         dm,
         frefs,
@@ -6294,6 +6298,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         nomv,
         has_aexit,
         idom,
+        dom,
         rpo_pos,
         dm,
         frefs,
@@ -6371,7 +6376,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
       return fn;
     } else {
       const auto rpo_pos = xa_air_opt_build_rpo_num(rpo, int64_t{0}, AlMap{});
-      const auto be_m = xa_air_cs_back_edges(rpo, blocks, blkidx, idom, AlMap{});
+      const auto dom = al_if((nb > int64_t{4}), [&]() { return xa_air_v_dom_euler(idom, nb); }, [&]() { return idom; });
+      const auto be_m = xa_air_cs_back_edges(rpo, blocks, blkidx, dom, AlMap{});
       const auto dm = xa_air_cs_loop_depths(al_map_keys(be_m), be_m, preds_m, AlMap{});
       const auto frefs = xa_air_uiv_fact_refs(
         fn,
@@ -6390,6 +6396,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         nomv,
         has_aexit,
         idom,
+        dom,
         rpo_pos,
         dm,
         frefs,

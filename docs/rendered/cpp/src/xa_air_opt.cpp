@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 225 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 224 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2410,10 +2410,10 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
   }
 }
 
-/// Largest block or value count given a dense in-place `!i64-vec` scratch table: 4000 slots (32000 bytes) stay below the
-/// 32 KiB young-generation object limit, and bound the whole-vector copy each `i64-vec-set` makes in the Stage-0 VM.
+/// Largest block or value count given a dense in-place `!i64-vec` scratch table: 32768 slots (256 KiB of i64 words)
+/// keep large AIR CFGs on the O(1) dense path while bounding the sparse fallback threshold.
 [[nodiscard]] int64_t xa_air_opt_dense_cap() {
-  return int64_t{4000};
+  return int64_t{32768};
 }
 
 /// Start RPO at entry, with bounded dense scratch space and a sparse fallback for larger CFGs.
@@ -3411,19 +3411,6 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
     al_equal(k, int64_t{56}) ||
     al_equal(k, int64_t{88}) ||
     al_equal(k, int64_t{184}));
-}
-
-/// Retain immutable `"vl:"` (fixed-length vector element count) keys across dominator merges without extending `"vb:"` live ranges across loops.
-[[nodiscard]] AlVal xa_air_opt_dp_keep_vl(auto add_m) {
-  return al_map_fold([=](auto out, auto k, auto v) -> AlVal {
-    if (al_is_str(k) &&
-      (al_len(k) >= int64_t{3}) &&
-      (al_string_eq_at(k, int64_t{0}, "vl:") || al_string_eq_at(k, int64_t{0}, "vb:"))) {
-      return al_put(out, k, v);
-    } else {
-      return out;
-    }
-  }, AlMap{}, add_m);
 }
 
 /// Propagate non-negative `srng` bounds from `(l.shl base 3)` (`"shl3:<v>" -> base` in `ptr-m`) back to `base`.

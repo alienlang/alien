@@ -4187,8 +4187,9 @@ fun xaAirVChkFirstPred(preds: Any?, idom: Any?): Any? {
 }
 
 // Intersects all processed predecessors' dominator chains to compute a block's new immediate dominator.
+// Entry block 0 is the unique root of the dominator tree over reachable blocks, so `cur-idom == 0` is absorbing.
 fun xaAirVChkMergePreds(preds: Any?, curIdom: Any?, idom: Any?, rpoNum: Any?): Any? {
-    if (preds == null) {
+    if (preds == null || curIdom == 0L) {
         return curIdom
     } else {
         val p = preds.first

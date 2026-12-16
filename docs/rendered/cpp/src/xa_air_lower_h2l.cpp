@@ -5592,6 +5592,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] std::vector<int64_t> xa_air_opt_idom_d_inter2(int64_t f1, int64_t f2, int64_t r1, int64_t r2, std::vector<int64_t> idv, std::vector<int64_t> rnv) {
   if (f1 == f2) {
     return al_vec_set(idv, al_fx_sub(al_len(idv), int64_t{1}), f1);
+  } else if ((f1 == int64_t{0}) || (f2 == int64_t{0})) {
+    return al_vec_set(idv, al_fx_sub(al_len(idv), int64_t{1}), int64_t{0});
   } else if (r1 > r2) {
     const auto nf1 = al_vec_ref(idv, f1);
     return xa_air_opt_idom_d_inter2(nf1, f2, al_vec_ref(rnv, nf1), r2, idv, rnv);
@@ -5602,10 +5604,11 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Intersect remaining processed predecessors in `ps` into `cur`, storing result in `idv[nb + 1]` (zero borrows/allocs).
+/// Entry block 0 is the unique root of the dominator tree over reachable blocks, so `cur == 0` is absorbing.
 // local
 // !unique: idv: !i64-vec, -> !i64-vec
 [[nodiscard]] std::vector<int64_t> xa_air_opt_idom_d_merge(auto ps, int64_t cur, std::vector<int64_t> idv, std::vector<int64_t> rnv, int64_t nb) {
-  if (al_is_null(ps)) {
+  if (al_is_null(ps) || (cur == int64_t{0})) {
     return al_vec_set(idv, al_fx_add(nb, int64_t{1}), cur);
   } else {
     const auto p = al_head(ps);

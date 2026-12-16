@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 267 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 265 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_pwf_rt_kind/1, xa_air_pwf_subtag/1, xa_air_pwf_op/1, xa_air_pwf_dst/1, xa_air_pwf_var/1, xa_air_pwf_ro_op_p/1, xa_air_pwf_safe_op_p/1, xa_air_pwf_safe_inst_p/1, xa_air_pwf_uses/4, xa_air_pwf_defs/6, xa_air_pwf_irr_stk/3, xa_air_pwf_cfg/6, xa_air_pwf_sole_pred/2, xa_air_pwf_local_uses/3, xa_air_pwf_site/6, xa_air_pwf_sites/8, xa_air_pwf_any_probe_p/3, xa_air_pwf_ro_fns/2, xa_air_pwf_kill/2, xa_air_pwf_fresh/2, xa_air_pwf_take/5, xa_air_pwf_sb_tail/3, xa_air_pwf_cold_ids/3, xa_air_pwf_rw_sites/7, xa_air_pwf_assemble/6, xa_air_pwf_run/4, xa_air_opt_pwf_fn_ro/2, xa_air_opt_pwf_fn/1, xa_air_pwf_names_blk_p/2, xa_air_pwf_uncarry_fn/1, xa_air_sbf_fn/1, xa_air_pwf_memo_set_nth/5, xa_air_pwf_memo_run/6, xa_air_pwf_gc_np_blks/4, xa_air_pwf_gc_taint/6, xa_air_pwf_gc_def_dsts/2, xa_air_pwf_gc_out/3, xa_air_pwf_gc_unsafe/4, xa_air_opt_l_dp_srng_binop/3, xa_air_opt_l_dp_bind_params/4, xa_air_opt_l_dp_back_preds/3, xa_air_opt_l_dp_loop_srng/5, xa_air_l_tag_mod_locals/4, xa_air_opt_kd_mark_esc_ops/2, xa_air_opt_kd_caller_consts/4, xa_air_opt_kd_eval_cargs/3, xa_air_opt_kd_add_seed/3, xa_air_opt_kd_scan_data_stk/2, xa_air_opt_kd_mod_local_ok_p/1, xa_air_opt_kd_collect_seeds/2, xa_air_opt_kd_apply_one/2, xa_air_opt_kd_mod_pass/2, xa_air_ipa_lsub_site/6, xa_air_ipa_lsub_seed_ps/7, xa_air_ipa_lsub_mod/3, xa_air_kd_post_seed_fn_lp/2, xa_air_kd_post_seed_fn/1, xa_air_r8_has_2f64st_p/5, xa_air_r8_pure_2f64ldx_p/6, xa_air_m4b_fused_r2_f64_fn/2]).
+-export([xa_air_pwf_rt_kind/1, xa_air_pwf_subtag/1, xa_air_pwf_op/1, xa_air_pwf_dst/1, xa_air_pwf_var/1, xa_air_pwf_ro_op_p/1, xa_air_pwf_safe_op_p/1, xa_air_pwf_safe_inst_p/1, xa_air_pwf_uses/4, xa_air_pwf_defs/6, xa_air_pwf_irr_stk/3, xa_air_pwf_cfg/6, xa_air_pwf_sole_pred/2, xa_air_pwf_local_uses/3, xa_air_pwf_site/6, xa_air_pwf_sites/8, xa_air_pwf_any_probe_p/3, xa_air_pwf_ro_fns/2, xa_air_pwf_kill/2, xa_air_pwf_all_same_p/3, xa_air_pwf_fresh/2, xa_air_pwf_take/5, xa_air_pwf_sb_tail/3, xa_air_pwf_cold_ids/3, xa_air_pwf_rw_sites/7, xa_air_pwf_assemble/6, xa_air_pwf_run/4, xa_air_opt_pwf_fn_ro/2, xa_air_opt_pwf_fn/1, xa_air_pwf_names_blk_p/2, xa_air_pwf_uncarry_fn/1, xa_air_sbf_fn/1, xa_air_pwf_memo_set_nth/5, xa_air_pwf_memo_run/6, xa_air_pwf_gc_np_blks/4, xa_air_pwf_gc_taint/6, xa_air_pwf_gc_def_dsts/2, xa_air_pwf_gc_out/3, xa_air_pwf_gc_unsafe/4, xa_air_opt_l_dp_srng_binop/3, xa_air_opt_l_dp_bind_params/4, xa_air_opt_l_dp_back_preds/3, xa_air_opt_l_dp_loop_srng/5, xa_air_l_tag_mod_locals/4, xa_air_opt_kd_mark_esc_ops/2, xa_air_opt_kd_caller_consts/4, xa_air_opt_kd_eval_cargs/3, xa_air_opt_kd_add_seed/3, xa_air_opt_kd_scan_data_stk/2, xa_air_opt_kd_mod_local_ok_p/1, xa_air_opt_kd_collect_seeds/2, xa_air_opt_kd_apply_one/2, xa_air_opt_kd_mod_pass/2, xa_air_ipa_lsub_site/6, xa_air_ipa_lsub_seed_ps/7, xa_air_ipa_lsub_mod/3, xa_air_kd_post_seed_fn_lp/2, xa_air_kd_post_seed_fn/1, xa_air_r8_has_2f64st_p/5, xa_air_r8_pure_2f64ldx_p/6, xa_air_m4b_fused_r2_f64_fn/2]).
 
 %% Container kind of an inline FBIP slow-path routine (the cold callee of a fused update site), else nil.
 xa_air_pwf_rt_kind(Rtn) ->
@@ -927,7 +927,6 @@ xa_air_pwf_edge_sts(Es, Exits, Wsite, Acc) ->
     end.
 
 %% True when every edge state of `sts` maps key `k` to proof `pv`.
-% local
 xa_air_pwf_all_same_p(Sts, K, Pv) ->
     case (Sts =:= nil orelse Sts =:= []) of
         true -> true;
@@ -935,24 +934,6 @@ xa_air_pwf_all_same_p(Sts, K, Pv) ->
             true -> xa_air_pwf_all_same_p(al_cdr(Sts), K, Pv);
             false -> nil
         end
-    end.
-
-%% Keys of `ks` whose proof in `st0` is identical in every other edge state `sts`, added to `acc`.
-% local
-xa_air_pwf_meet_keys(Ks, St0, Sts, Acc) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> Acc;
-        false ->
-            K = al_car(Ks),
-            xa_air_pwf_meet_keys(
-                al_cdr(Ks),
-                St0,
-                Sts,
-                case al_truthy(xa_air_pwf_all_same_p(Sts, K, maps:get(K, St0, nil))) of
-                    true -> al_put(Acc, K, maps:get(K, St0, nil));
-                    false -> Acc
-                end
-            )
     end.
 
 %% Proof on in-edge `e` (edge state `st`) of the join value `j`: argument `j` of the edge for a parameter index (only
@@ -1050,50 +1031,57 @@ xa_air_pwf_hdr_mode(Mode, Hdr) ->
         false -> Mode
     end.
 
-%% Proofs of the parameters `params` (from index `j`) of join `b` added to `st`, creating flags as needed: `(st . fl)`.
-%% A parameter without a proof on every edge loses any proof of its name (it is bound anew here).
+%% Proofs of the parameters `params` (from index `j`) of join `b` (RPO rank `rb`) added to `st`, creating flags only
+%% for live parameters (`xa-air-pwf-live-at-p`): `(st . fl)`.
 % local
-xa_air_pwf_join_params(B, Params, J, Es, Sts, St, Fl, Hdr) ->
+xa_air_pwf_join_params(B, Rb, Params, J, Es, Sts, St, Fl, Hdr, Da) ->
     case (Params =:= nil orelse Params =:= []) of
         true -> al_cons(St, Fl);
         false ->
             Q = al_car(Params),
-            Mode = case (al_str(xa_air_v_param_type(Q)) =:= "val") of
+            Qn = xa_air_v_param_name(Q),
+            Mode = case ((al_str(xa_air_v_param_type(Q)) =:= "val") andalso al_truthy(xa_air_pwf_live_at_p(Qn, Rb, Da))) of
                 true -> xa_air_pwf_hdr_mode(xa_air_pwf_param_mode(Es, Sts, J, nil, true, nil), Hdr);
                 false -> nil
             end,
             case (Mode =:= nil orelse Mode =:= []) of
                 true -> xa_air_pwf_join_params(
                     B,
+                    Rb,
                     al_cdr(Params),
                     al_wrap((J + 1)),
                     Es,
                     Sts,
-                    xa_air_pwf_kill(St, xa_air_v_param_name(Q)),
+                    xa_air_pwf_kill(St, Qn),
                     Fl,
-                    Hdr
+                    Hdr,
+                    Da
                 );
                 false -> case (al_car(Mode) =:= yes) of
                     true -> xa_air_pwf_join_params(
                         B,
+                        Rb,
                         al_cdr(Params),
                         al_wrap((J + 1)),
                         Es,
                         Sts,
-                        al_put(St, xa_air_v_param_name(Q), al_cons(al_nth(1, Mode), true)),
+                        al_put(St, Qn, al_cons(al_nth(1, Mode), true)),
                         Fl,
-                        Hdr
+                        Hdr,
+                        Da
                     );
                     false -> Nf = xa_air_pwf_new_flag(B, J, Mode, Es, Sts, Fl),
                     xa_air_pwf_join_params(
                         B,
+                        Rb,
                         al_cdr(Params),
                         al_wrap((J + 1)),
                         Es,
                         Sts,
-                        al_put(St, xa_air_v_param_name(Q), al_cons(al_nth(1, Mode), al_car(Nf))),
+                        al_put(St, Qn, al_cons(al_nth(1, Mode), al_car(Nf))),
                         al_cdr(Nf),
-                        Hdr
+                        Hdr,
+                        Da
                     )
                 end
             end
@@ -1147,47 +1135,42 @@ xa_air_pwf_join_vals(B, Ks, Es, Sts, St, Fl, Hdr) ->
             end
     end.
 
-%% Keys of the edge states `sts` missing from `base` (the values whose proofs differ between the edges).
+%% Entry proofs of the non-barrier join `b` (RPO rank `rb`, in-edges `es`) and the flags it creates: `(st . fl)`.
+%% Prunes SSA names dead after `rb` (`da`, `xa-air-pwf-dead-after`) so chained FBIP diamonds stay O(N) instead of O(N^2).
 % local
-xa_air_pwf_cand_keys(Sts, Base, Acc) ->
-    case (Sts =:= nil orelse Sts =:= []) of
-        true -> Acc;
-        false ->
-            xa_air_pwf_cand_keys(
-                al_cdr(Sts),
-                Base,
-                xa_air_opt_licm_optional_loop(maps:keys(al_car(Sts)), Base, Acc)
-            )
-    end.
-
-%% Entry proofs of the non-barrier join `b` (in-edges `es`) and the flags it creates: `(st . fl)`. A value proven
-%% identically on every edge keeps its proof; one proven or flagged on only some edges, and every container
-%% parameter with a proof on some edge, gets a flag instead. At a cycle header (`hdr`, the second walk's dominance
-%% data) every proof is a flag, since a back edge's state is the first walk's exit state of its source block, and only
-%% a value defined in a block that strictly dominates `b` keeps one: a parameter of `b` is bound anew by each edge and
-%% a value defined inside the cycle is defined anew on each trip, so their back-edge proofs describe stale values.
-% local
-xa_air_pwf_join(B, Params, Es, Exits, Wsite, Fl, Hdr) ->
+xa_air_pwf_join(B, Rb, Params, Es, Exits, Wsite, Fl, Hdr, Da) ->
     Sts = xa_air_pwf_edge_sts(Es, Exits, Wsite, nil),
     St0 = al_car(Sts),
-    Base = case al_truthy(Hdr) of
-        true -> #{};
-        false -> xa_air_pwf_meet_keys(maps:keys(St0), St0, al_cdr(Sts), #{})
-    end,
-    Ks = maps:keys(xa_air_pwf_cand_keys(Sts, Base, #{})),
-    Vr = xa_air_pwf_join_vals(
-        B,
-        case al_truthy(Hdr) of
-            true -> xa_air_pwf_outer_keys(Ks, B, Hdr, nil);
-            false -> Ks
-        end,
-        Es,
-        Sts,
-        Base,
-        Fl,
-        Hdr
-    ),
-    xa_air_pwf_join_params(B, Params, 0, Es, Sts, al_car(Vr), al_cdr(Vr), Hdr).
+    case ((not al_truthy(Hdr)) andalso al_null(al_cdr(Sts))) of
+        true -> xa_air_pwf_join_params(B, Rb, Params, 0, Es, Sts, xa_air_pwf_prune_st(St0, Rb, Da), Fl, Hdr, Da);
+        false ->
+            Base = case al_truthy(Hdr) of
+                true -> #{};
+                false -> xa_air_pwf_meet_live(St0, al_cdr(Sts), Rb, Da)
+            end,
+            Cm = xa_air_pwf_cand_live(Sts, Base, Rb, Da, #{}),
+            Ks = case (al_len(Cm) =:= 0) of
+                true -> nil;
+                false -> maps:keys(Cm)
+            end,
+            Vr = case (Ks =:= nil orelse Ks =:= []) of
+                true -> al_cons(Base, Fl);
+                false ->
+                    xa_air_pwf_join_vals(
+                        B,
+                        case al_truthy(Hdr) of
+                            true -> xa_air_pwf_outer_keys(Ks, B, Hdr, nil);
+                            false -> Ks
+                        end,
+                        Es,
+                        Sts,
+                        Base,
+                        Fl,
+                        Hdr
+                    )
+            end,
+            xa_air_pwf_join_params(B, Rb, Params, 0, Es, Sts, al_car(Vr), al_cdr(Vr), Hdr, Da)
+    end.
 
 %% The names of `ks` defined in a block that strictly dominates block `b` (`dom` = `(def-blocks . idom)`), consed onto
 %% `acc`.
@@ -1518,19 +1501,16 @@ xa_air_pwf_every_hdrs(Rpo, Blocks, Preds, Rn, Hs, Succ, Acc) ->
 %% exits seeded into `exits` (every block's own entry is rewritten before a later block reads it, so only back edges see
 %% a seeded state).
 % local
-xa_air_pwf_walk(Rpo, Blocks, Preds, Irr, Rn, Wsite, Exits, Fl, Pass2, Hdrs, Ev, RoFns) ->
+xa_air_pwf_walk(Rpo, Blocks, Preds, Irr, Rn, Wsite, Exits, Fl, Pass2, Hdrs, Ev, RoFns, Da) ->
     case (Rpo =:= nil orelse Rpo =:= []) of
         true -> [Exits, Fl, Hdrs];
         false ->
             B = al_car(Rpo),
             Blk = al_at(Blocks, B),
             Es = maps:get(B, Preds, nil),
+            Rb = xa_air_opt_rn_get(Rn, B),
             Hard = xa_air_pwf_barrier_p(B, Blk, Es, Irr, Rn),
-            Cyc = case (not al_truthy(Hard)) of
-                true ->
-                    xa_air_pwf_retreat_p(Es, xa_air_opt_rn_get(Rn, B), Rn);
-                false -> nil
-            end,
+            Cyc = case (not al_truthy(Hard)) of true -> xa_air_pwf_retreat_p(Es, Rb, Rn); false -> nil end,
             Carry = case al_truthy(Cyc) of true -> xa_air_pwf_carry_ok_p(Blk, B, Es, Blocks, Ev); false -> nil end,
             Jr = case (al_truthy(Hard) orelse
                 (al_truthy(Cyc) andalso (not (al_truthy(Pass2) andalso al_truthy(Carry))))) of
@@ -1538,6 +1518,7 @@ xa_air_pwf_walk(Rpo, Blocks, Preds, Irr, Rn, Wsite, Exits, Fl, Pass2, Hdrs, Ev, 
                 false ->
                     xa_air_pwf_join(
                         B,
+                        Rb,
                         xa_air_blk_params(Blk),
                         Es,
                         Exits,
@@ -1546,7 +1527,8 @@ xa_air_pwf_walk(Rpo, Blocks, Preds, Irr, Rn, Wsite, Exits, Fl, Pass2, Hdrs, Ev, 
                         case al_truthy(Cyc) of
                             true -> Pass2;
                             false -> nil
-                        end
+                        end,
+                        Da
                     )
             end,
             Insts = xa_air_blk_insts(Blk),
@@ -1566,7 +1548,8 @@ xa_air_pwf_walk(Rpo, Blocks, Preds, Irr, Rn, Wsite, Exits, Fl, Pass2, Hdrs, Ev, 
                     false -> Hdrs
                 end,
                 Ev,
-                RoFns
+                RoFns,
+                Da
             )
     end.
 
@@ -1969,6 +1952,7 @@ xa_air_pwf_assemble(Bv, I, Nb, Hmap, Extra, Acc) ->
 %% instead of resetting it to 0 (any unsafe op still kills proofs to 0). Returns `(exits fl hdrs)`.
 % local
 xa_air_pwf_walks(Rr, Blocks, Preds, Irr, Wsite, Fl0, Sites, RoFns) ->
+    Da = xa_air_pwf_dead_after(al_car(Rr), Preds, al_cdr(Rr), Sites),
     Ev = xa_air_pwf_every_hdrs(
         al_car(Rr),
         Blocks,
@@ -1978,7 +1962,21 @@ xa_air_pwf_walks(Rr, Blocks, Preds, Irr, Wsite, Fl0, Sites, RoFns) ->
         xa_air_pwf_succ_map(maps:keys(Preds), Preds, #{}),
         #{}
     ),
-    W1 = xa_air_pwf_walk(al_car(Rr), Blocks, Preds, Irr, al_cdr(Rr), Wsite, #{}, Fl0, nil, #{}, Ev, RoFns),
+    W1 = xa_air_pwf_walk(
+        al_car(Rr),
+        Blocks,
+        Preds,
+        Irr,
+        al_cdr(Rr),
+        Wsite,
+        #{},
+        Fl0,
+        nil,
+        #{},
+        Ev,
+        RoFns,
+        Da
+    ),
     case (al_len(al_nth(2, W1)) =:= 0) of
         true -> W1;
         false ->
@@ -1996,7 +1994,8 @@ xa_air_pwf_walks(Rr, Blocks, Preds, Irr, Wsite, Fl0, Sites, RoFns) ->
                 Dom,
                 #{},
                 Ev,
-                RoFns
+                RoFns,
+                Da
             ),
             Fl2 = al_nth(1, W2),
             case al_null(al_nth(1, Fl2)) of
@@ -2014,7 +2013,8 @@ xa_air_pwf_walks(Rr, Blocks, Preds, Irr, Wsite, Fl0, Sites, RoFns) ->
                         Dom,
                         #{},
                         Ev,
-                        RoFns
+                        RoFns,
+                        Da
                     )
             end
     end.

@@ -2879,7 +2879,7 @@ func xaAirOptKbAlignHi(_ hi: Any?, _ step: Any?) -> Any? {
 /// Fast-path dom-prop hook: folds fact-free `(l.load (type i64) vec 3)` -> `(imm . K)` for `(len-is K)` vectors,
 /// CSEs immutable fixed-length vector length loads via `"vl:"`, scaled length shifts `(l.shl lv 3)` via `"s3:"`, and
 /// pure `(l.val.bits fix_v)` within call-free regions via `"vb:"` (`(hit . prev)` / `(rec . key)`).
-func xaAirOptDpFastSub(_ one: Any?, _ op: Any?, _ dty: Any?, _ args: Any?, _ facts: Any?, _ attrs: Any?, _ valtbl: Any?, _ ptrM: Any?, _ addM0: Any?) -> Any? {
+func xaAirOptDpFastSub(_ one: Any?, _ op: Any?, _ dty: Any?, _ args: Any?, _ facts: Any?, _ attrs: Any?, _ valtbl: Any?, _ ptrM: Any?, _ addM: Any?, _ vaddM: Any?) -> Any? {
     if !(one != nil && dty == "i64" && facts == nil && attrs == nil) {
         return nil
     } else if (op == "l.load" &&
@@ -2922,7 +2922,7 @@ func xaAirOptDpFastSub(_ one: Any?, _ op: Any?, _ dty: Any?, _ args: Any?, _ fac
                     (ptrM.index(forKey: "s104:" + vn) != nil) ||
                     (ptrM.index(forKey: "s104:" + rv) != nil)))) {
             let ck = "vl:" + rv
-            let hit = addM0[ck]
+            let hit = xaAirOptDpOvGet(addM, vaddM, ck)
             if hit == nil {
                 return ("rec", ck)
             } else {
@@ -2939,7 +2939,7 @@ func xaAirOptDpFastSub(_ one: Any?, _ op: Any?, _ dty: Any?, _ args: Any?, _ fac
         Int64(ptrM.count) > 0 &&
         (ptrM.index(forKey: "lv:" + xaAirVOpArg1(args.0)) != nil)) {
         let k = "s3:" + xaAirVOpArg1(args.0)
-        let hit = addM0[k]
+        let hit = xaAirOptDpOvGet(addM, vaddM, k)
         if hit == nil {
             return ("rec", k)
         } else {
@@ -2952,7 +2952,7 @@ func xaAirOptDpFastSub(_ one: Any?, _ op: Any?, _ dty: Any?, _ args: Any?, _ fac
             return nil
         } else {
             let k = "vb:" + vn
-            let hit = addM0[k]
+            let hit = xaAirOptDpOvGet(addM, vaddM, k)
             if hit == nil {
                 return ("rec", k)
             } else {
@@ -2960,7 +2960,7 @@ func xaAirOptDpFastSub(_ one: Any?, _ op: Any?, _ dty: Any?, _ args: Any?, _ fac
             }
         }
     } else {
-        return xaAirOptR2DpBwMulSub(op, args, valtbl, addM0)
+        return xaAirOptR2DpBwMulSub(op, args, valtbl, addM, vaddM)
     }
 }
 

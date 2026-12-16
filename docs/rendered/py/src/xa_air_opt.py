@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 225 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 224 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1242,10 +1242,10 @@ def xa_air_opt_rpo_succs(blocks, b, nb, blkidx, scan_insts_p, acc):
         ss = xa_air_opt_blk_succs_opt(al_vec_ref(blocks, b), blkidx, scan_insts_p)
         return xa_air_opt_rpo_succs(blocks, al_wrap((b + 1)), nb, blkidx, scan_insts_p, (acc if (ss is None) else map_put(acc, b, ss)))
 
-# Largest block or value count given a dense in-place `!i64-vec` scratch table: 4000 slots (32000 bytes) stay below the
-# 32 KiB young-generation object limit, and bound the whole-vector copy each `i64-vec-set` makes in the Stage-0 VM.
+# Largest block or value count given a dense in-place `!i64-vec` scratch table: 32768 slots (256 KiB of i64 words)
+# keep large AIR CFGs on the O(1) dense path while bounding the sparse fallback threshold.
 def xa_air_opt_dense_cap() -> int:
-    return 4000
+    return 32768
 
 # Start RPO at entry, with bounded dense scratch space and a sparse fallback for larger CFGs.
 def xa_air_opt_rpo_dense(blocks, blkidx, scan_insts_p, succs):
@@ -1953,16 +1953,6 @@ def xa_air_opt_dp_vec_subtag_p(k):
             (al_equal(k, 136) or (al_equal(k, 56) or (al_equal(k, 88) or al_equal(k, 184))))
         )
     )
-
-# Retain immutable `"vl:"` (fixed-length vector element count) keys across dominator merges without extending `"vb:"` live ranges across loops.
-def xa_air_opt_dp_keep_vl(add_m):
-    return al_map_fold((lambda out, k, v: (
-        map_put(out, k, v)
-        if (stringp(k) and
-            (al_len(k) >= 3) and
-            (al_truthy(string_eq_at(k, 0, "vl:")) or al_truthy(string_eq_at(k, 0, "vb:"))))
-        else out
-    )), {}, add_m)
 
 # Propagate non-negative `srng` bounds from `(l.shl base 3)` (`"shl3:<v>" -> base` in `ptr-m`) back to `base`.
 # Sound because `"shl3:"` is recorded only for fit61 `base` (`base * 8` cannot wrap signed i64).

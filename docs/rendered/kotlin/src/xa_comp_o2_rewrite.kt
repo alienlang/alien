@@ -854,14 +854,29 @@ fun xaO2RwVecElemTypes(rhs: Any?, shad: Any?, tenv: Any?, mset: Any?, ctxinfo: A
 }
 
 // Extends `cvenv` across parallel `let` bindings with sound `(vec ...)` element types for unmutated, non-duplicate bindings.
-fun xaO2RwBindLetCvenv(rbnds: Any?, allb: Any?, oshad: Any?, otenv: Any?, ocv: Any?, mset: Any?, ctxinfo: Any?, acc: Any?): Any? {
+// `bcnt` is either a precomputed O(1) binding-count map (`xa-o2-let-bnd-counts`) or the raw `allb` list.
+fun xaO2RwBindLetCvenv(rbnds: Any?, bcnt: Any?, oshad: Any?, otenv: Any?, ocv: Any?, mset: Any?, ctxinfo: Any?, acc: Any?): Any? {
     if (rbnds == null) {
         return acc
     } else {
         val b = rbnds.first
         val bnm = xaMacBndVar(b).toString()
-        val cv = if ((xaSbHasP(bnm, mset)) != null || xaO2BceCountBnd(allb, bnm, 0L) > 1L) null else xaO2RwVecElemTypes(nth(1L, b), oshad, otenv, mset, ctxinfo)
-        return xaO2RwBindLetCvenv(rbnds.second, allb, oshad, otenv, ocv, mset, ctxinfo, xaAvlPut(bnm, cv, acc))
+        val dup = run {
+            if (mapp(bcnt)) {
+                run {
+                    val c = bcnt[bnm]
+                    if (c == null) {
+                        0L
+                    } else {
+                        c
+                    }
+                } > 1L
+            } else {
+                xaO2BceCountBnd(bcnt, bnm, 0L) > 1L
+            }
+        }
+        val cv = if ((xaSbHasP(bnm, mset)) != null || dup != null) null else xaO2RwVecElemTypes(nth(1L, b), oshad, otenv, mset, ctxinfo)
+        return xaO2RwBindLetCvenv(rbnds.second, bcnt, oshad, otenv, ocv, mset, ctxinfo, xaAvlPut(bnm, cv, acc))
     }
 }
 
@@ -878,16 +893,31 @@ fun xaO2RwBindLetTenv(rbnds: Any?, otenv: Any?, mset: Any?, ctxinfo: Any?, acc: 
 }
 
 // Extends `sfenv` across parallel `let` bindings with strict-fixnum proofs for unmutated, non-duplicate bindings.
-fun xaO2RwBindLetSfenv(rbnds: Any?, allb: Any?, oshad: Any?, otenv: Any?, osf: Any?, mset: Any?, ctxinfo: Any?, acc: Any?): Any? {
+// `bcnt` is either a precomputed O(1) binding-count map (`xa-o2-let-bnd-counts`) or the raw `allb` list.
+fun xaO2RwBindLetSfenv(rbnds: Any?, bcnt: Any?, oshad: Any?, otenv: Any?, osf: Any?, mset: Any?, ctxinfo: Any?, acc: Any?): Any? {
     if (rbnds == null) {
         return acc
     } else {
         val b = rbnds.first
         val bnm = xaMacBndVar(b).toString()
-        val ok = if ((xaSbHasP(bnm, mset)) != null || xaO2BceCountBnd(allb, bnm, 0L) > 1L) null else xaO2RwStrictFixnumP(nth(1L, b), osf, oshad, otenv, mset, ctxinfo)
+        val dup = run {
+            if (mapp(bcnt)) {
+                run {
+                    val c = bcnt[bnm]
+                    if (c == null) {
+                        0L
+                    } else {
+                        c
+                    }
+                } > 1L
+            } else {
+                xaO2BceCountBnd(bcnt, bnm, 0L) > 1L
+            }
+        }
+        val ok = if ((xaSbHasP(bnm, mset)) != null || dup != null) null else xaO2RwStrictFixnumP(nth(1L, b), osf, oshad, otenv, mset, ctxinfo)
         return xaO2RwBindLetSfenv(
             rbnds.second,
-            allb,
+            bcnt,
             oshad,
             otenv,
             osf,
@@ -1271,7 +1301,15 @@ fun xaO2SimplifyLetWith(hd: Any?, bnds: Any?, rbnds: Any?, renvs: Any?, body: An
         }
     } else {
         val bshad = xaSymSetAddList(xaCapLetNames(bnds, null), shad)
-        return xaO2SimplifyLetLoop(bnds, bnds, 0L, body, mset, globs, shad, bshad, otenv, osf, ctxinfo, null)
+        if (pairp(bnds) &&
+            pairp(bnds.second) &&
+            pairp(cddr(bnds)) &&
+            pairp(cddr(bnds).second) &&
+            pairp(cddr(cddr(bnds)))) {
+            return xaO2SimplifyLetFast(bnds, body, mset, globs, shad, bshad, otenv, osf, ctxinfo)
+        } else {
+            return xaO2SimplifyLetLoop(bnds, bnds, 0L, body, mset, globs, shad, bshad, otenv, osf, ctxinfo, null)
+        }
     }
 }
 
@@ -1587,10 +1625,11 @@ fun xaO2RwCont(`val`: Any?, kstk: Any?, mset: Any?, globs: Any?, ctxinfo: Any?):
                 }
                 if (btodo == null) {
                     val rbnds = if (isstar != null) null else reverse(ndone)
+                    val bcnt = if (isstar != null) null else xaO2LetBndCounts(rbnds, emptyMap())
                     val fshad = if (isstar != null) nshad else xaSymSetAddList(xaCapLetNames(rbnds, null), cshad)
                     val ftenv = if (isstar != null) ntenv else xaO2RwBindLetTenv(rbnds, otenv, mset, ctxinfo, otenv)
-                    val fsf = if (isstar != null) nsf else xaO2RwBindLetSfenv(rbnds, rbnds, oshad, otenv, osf, mset, ctxinfo, osf)
-                    val fcv = if (isstar != null) ncv else xaO2RwBindLetCvenv(rbnds, rbnds, oshad, otenv, ocv, mset, ctxinfo, ocv)
+                    val fsf = if (isstar != null) nsf else xaO2RwBindLetSfenv(rbnds, bcnt, oshad, otenv, osf, mset, ctxinfo, osf)
+                    val fcv = if (isstar != null) ncv else xaO2RwBindLetCvenv(rbnds, bcnt, oshad, otenv, ocv, mset, ctxinfo, ocv)
                     return xaO2RwList(
                         body,
                         fshad,

@@ -4673,7 +4673,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Dom-prop fast-sub hook extending AIR-L GVN to `l.mul`, `l.xor`, `l.or`, `l.shr` (commutative canonicalized).
 /// Leaves `l.shl`/`l.sar`/`l.and` intact for pre-R2 `uiv2`/`r1-bce-win`/`r2-post-dom` pattern matchers; all 7 ops
 /// (`l.mul`, `l.xor`, `l.shr`, `l.shl`, `l.or`, `l.and`, `l.sar`) are GVN'd post-`uiv2` by `xa-air-opt-r2-gvn-fn`.
-[[nodiscard]] AlVal xa_air_opt_r2_dp_bw_mul_sub(auto op, auto args, [[maybe_unused]] auto valtbl, auto add_m0) {
+[[nodiscard]] AlVal xa_air_opt_r2_dp_bw_mul_sub(auto op, auto args, [[maybe_unused]] auto valtbl, auto add_m, auto vadd_m) {
   if (!(al_equal(op, "l.mul") ||
     al_equal(op, "l.xor") ||
     al_equal(op, "l.or") ||
@@ -4684,7 +4684,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     if (al_is_null(k)) {
       return nullptr;
     } else {
-      const auto hit = al_get(add_m0, k);
+      const auto hit = xa_air_opt_dp_ov_get(add_m, vadd_m, k);
       if (al_is_null(hit)) {
         return al_cons(al_sym("rec"), k);
       } else {

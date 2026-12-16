@@ -3821,9 +3821,10 @@ fun xaAirOptLUnswitchFn(fn: Any?): Any? {
             val pri = xaAirOptBlksPri(blocks, blkidx)
             val rpo = nth(1L, pri)
             val idom = nth(2L, pri)
+            val dom = if (nb > 4L) xaAirVDomEuler(idom, nb) else idom
             val rpoPos = xaAirOptBuildRpoNum(rpo, 0L, emptyMap())
             val s = xaAirOptUsLca(bids.second, bids.first, idom, rpoPos, nb + 2L)
-            val regM = if (s <= 0L) null else xaAirOptUsDomSet(blocks, 0L, nb, s, idom, emptyMap())
+            val regM = if (s <= 0L) null else xaAirOptUsDomSet(blocks, 0L, nb, s, dom, emptyMap())
             if (regM == null || regM.size > 80L) {
                 return fn
             } else {
@@ -5076,8 +5077,8 @@ private fun xaAirCsBlkAexitP(iv: List<Any?>, i: Long, n: Long): Any? {
     }
 }
 
-// Walks blocks in reverse RPO, sinking eligible pure instructions toward their user-block LCA.
-private fun xaAirCsRrpo(rrpo: Any?, blocks: List<Any?>, valtbl: Any?, nomv: Any?, hasAexit: Any?, idom: Any?, rpoPos: Any?, dm: Any?, frefs: Any?, ubM: Any?, sunkM: Any?, keepM: Any?, chg: Any?): Any? {
+// Walks blocks in reverse RPO, sinking eligible pure instructions toward their user-block LCA (`dom` = Euler or `idom`).
+private fun xaAirCsRrpo(rrpo: Any?, blocks: List<Any?>, valtbl: Any?, nomv: Any?, hasAexit: Any?, idom: Any?, dom: Any?, rpoPos: Any?, dm: Any?, frefs: Any?, ubM: Any?, sunkM: Any?, keepM: Any?, chg: Any?): Any? {
     if (rrpo == null) {
         return listOf(sunkM, keepM, chg)
     } else {
@@ -5102,6 +5103,7 @@ private fun xaAirCsRrpo(rrpo: Any?, blocks: List<Any?>, valtbl: Any?, nomv: Any?
             nomv,
             hasAexit,
             idom,
+            dom,
             rpoPos,
             dm,
             frefs,
@@ -5117,6 +5119,7 @@ private fun xaAirCsRrpo(rrpo: Any?, blocks: List<Any?>, valtbl: Any?, nomv: Any?
             nomv,
             hasAexit,
             idom,
+            dom,
             rpoPos,
             dm,
             frefs,
@@ -5129,7 +5132,7 @@ private fun xaAirCsRrpo(rrpo: Any?, blocks: List<Any?>, valtbl: Any?, nomv: Any?
 }
 
 // Scans block `b` backward and sinks pure single-result instructions into dominated colder/lower-depth blocks.
-private fun xaAirCsScanBlk(iv: List<Any?>, i: Long, b: Long, db: Long, blocks: List<Any?>, valtbl: Any?, nomv: Any?, hasAexit: Any?, idom: Any?, rpoPos: Any?, dm: Any?, frefs: Any?, ubM: Any?, sunkM: Any?, kept: Any?, bchg: Any?): Any? {
+private fun xaAirCsScanBlk(iv: List<Any?>, i: Long, b: Long, db: Long, blocks: List<Any?>, valtbl: Any?, nomv: Any?, hasAexit: Any?, idom: Any?, dom: Any?, rpoPos: Any?, dm: Any?, frefs: Any?, ubM: Any?, sunkM: Any?, kept: Any?, bchg: Any?): Any? {
     if (i < 0L) {
         return listOf(ubM, sunkM, kept, bchg)
     } else {
@@ -5169,7 +5172,7 @@ private fun xaAirCsScanBlk(iv: List<Any?>, i: Long, b: Long, db: Long, blocks: L
         val ok = (tgt != null &&
             !(tgt == b) &&
             dt <= db &&
-            (xaAirVDomP(b, tgt, idom)) != null &&
+            (xaAirVDomP(b, tgt, dom)) != null &&
             (nomv != null || dt < db || !(dty == "val")) &&
             !((xaAirVHasAttrP(tattrs, "handler")) != null) &&
             !((xaAirR1BlkPinnedUsesP(blocks, tgt, d0)) != null) &&
@@ -5190,6 +5193,7 @@ private fun xaAirCsScanBlk(iv: List<Any?>, i: Long, b: Long, db: Long, blocks: L
                 nomv,
                 hasAexit,
                 idom,
+                dom,
                 rpoPos,
                 dm,
                 frefs,
@@ -5209,6 +5213,7 @@ private fun xaAirCsScanBlk(iv: List<Any?>, i: Long, b: Long, db: Long, blocks: L
                 nomv,
                 hasAexit,
                 idom,
+                dom,
                 rpoPos,
                 dm,
                 frefs,
@@ -5274,7 +5279,8 @@ fun xaAirOptLColdSinkFn(fn: Any?): Any? {
             return fn
         } else {
             val rpoPos = xaAirOptBuildRpoNum(rpo, 0L, emptyMap())
-            val beM = xaAirCsBackEdges(rpo, blocks, blkidx, idom, emptyMap())
+            val dom = if (nb > 4L) xaAirVDomEuler(idom, nb) else idom
+            val beM = xaAirCsBackEdges(rpo, blocks, blkidx, dom, emptyMap())
             val dm = xaAirCsLoopDepths(mapKeys(beM), beM, predsM, emptyMap())
             val frefs = xaAirUivFactRefs(fn, blocks, 0L, nb, xaAirDbpMarkPfacts(xaAirFnParams(fn), emptyMap()))
             val ubM = xaAirCsBuildUb(rpo, blocks, emptyMap())
@@ -5287,6 +5293,7 @@ fun xaAirOptLColdSinkFn(fn: Any?): Any? {
                 nomv,
                 hasAexit,
                 idom,
+                dom,
                 rpoPos,
                 dm,
                 frefs,

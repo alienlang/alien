@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 145 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 165 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4326,6 +4326,726 @@ pub fn xa_air_uiv2_collect_fix_ops(iv: Vec<Val>, i: i64, n: i64, m: Val) -> Val 
             };
             xa_air_uiv2_collect_fix_ops(iv, al_wrap((i + 1)), n, m2)
         }
+    }
+}
+
+/// Count occurrences of each bound variable name in parallel `let` binding list `bnds` in O(N).
+// !unique: m: !map, -> !map
+pub fn xa_o2_let_bnd_counts(bnds: Val, m: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if bnds.is_none() {
+        m
+    } else {
+        let b0 = head(bnds);
+        if (pairp(b0).is_none() || pairp(tail(b0)).is_none() || symbolp(xa_mac_bnd_var(b0)).is_none()) {
+            xa_o2_let_bnd_counts(tail(bnds), m)
+        } else {
+            let bnm = xa_mac_bnd_var(b0).to_string();
+            let c = m.get(bnm);
+            xa_o2_let_bnd_counts(tail(bnds), map_put(m, bnm, (if c.is_none() { 1 } else { al_wrap((c + 1)) })))
+        }
+    }
+}
+
+/// True when `nm` occurs more than once in `bcnt`, or occurs at all when `nm != self`.
+// local
+fn xa_o2_let_other_in_bcnt_p(bcnt: Val, self_: Val, nm: Val) -> Val {
+    let c = bcnt.get(nm);
+    (if (!c.is_none()) { (if (nm == self_) { (c > 1) } else { true }) } else { None })
+}
+
+/// True when no watched variable in `ws` (other than `self`) is bound by the enclosing parallel `let` (`bcnt`).
+// local
+fn xa_o2_let_watched_clean_p(ws: Val, self_: Val, bcnt: Val) -> Val {
+    if ws.is_none() {
+        true
+    } else if al_truthy(&(xa_o2_let_other_in_bcnt_p(bcnt, self_, head(ws)))) {
+        None
+    } else {
+        xa_o2_let_watched_clean_p(tail(ws), self_, bcnt)
+    }
+}
+
+/// Build forward list of booleans `spure[k]` (true when every binding RHS strictly after `k` is trap-free pure).
+// local
+fn xa_o2_let_suffix_pure(rbnds: Val, cur_pure: Val, shad: Val, acc: Val) -> Val {
+    if rbnds.is_none() {
+        acc
+    } else {
+        let rhs = nth(1, head(rbnds));
+        let p1 = (if al_truthy(&(cur_pure)) { xa_o2_trapfree_pure_p(rhs, shad) } else { None });
+        xa_o2_let_suffix_pure(tail(rbnds), p1, shad, cons(cur_pure, acc))
+    }
+}
+
+/// Single-pass O(N) collector building `(avail . cpenv)` for parallel `let` top-down body copy-prop and CSE.
+// local
+fn xa_o2_let_td_scan(bnds: Val, sffi: Val, cex: Val, bcnt: Val, avail: Val, cpenv: Val, mset: Val, globs: Val, shad: Val, otenv: Val, ctxinfo: Val) -> Val {
+    if bnds.is_none() {
+        cons(avail, cpenv)
+    } else {
+        let b = head(bnds);
+        let bnm = xa_mac_bnd_var(b).to_string();
+        let rhs = nth(1, b);
+        let keep = (if pairp(head(b)) { true } else { xa_o2_let_other_in_bcnt_p(bcnt, bnm, bnm) });
+        let rnm = (if al_truthy(&(keep)) { None } else { xa_o2_copy_prop_sym_name(rhs) });
+        let cp_ok = if keep.is_none() {
+            if (xa_o2_uniq_sym_p(rhs, ctxinfo)).is_none() {
+                if (xa_sb_has_p(bnm, mset)).is_none() {
+                    if al_truthy(&(xa_o2_copy_prop_rhs_p(rhs, bnm, mset, globs, xa_sb_has_p("t", shad), shad))) {
+                        (rnm.is_none() || (!(al_truthy(&(xa_o2_let_other_in_bcnt_p(bcnt, bnm, rnm))))))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let cpenv1 = (if al_truthy(&(cp_ok)) { map_put(cpenv, bnm, vec![rhs, 0, rnm, 0]) } else { cpenv });
+        let ck = if (al_truthy(&(keep)) || al_truthy(&(cp_ok)) || (cex.len() == 0)) {
+            None
+        } else {
+            xa_o2_cse_flat_key(rhs)
+        };
+        let watched = if (ck.is_none() ||
+                (!cex.contains_key(ck)) ||
+                avail.contains_key(ck) ||
+                (bnm == "nil") ||
+                (bnm == "t") ||
+                (!((xa_sb_has_p(bnm, mset)).is_none())) ||
+                (!((xa_sb_get(string_downcase(bnm), globs)).is_none()))) {
+            None
+        } else {
+            {
+                let opname = head(rhs).to_string();
+                let args = tail(rhs);
+                let argc = xa_list_len(args);
+                if ((opname == bnm) ||
+                    (xa_o2_cse_op_ok_p(opname, args, argc, shad, otenv, mset, ctxinfo)).is_none() ||
+                    ((!ctxinfo.is_none()) &&
+                        (!((xa_sb_get_val(opname, nth(1, ctxinfo))).is_none())) &&
+                        (sffi.is_none() || al_truthy(&(head(sffi)))))) {
+                    None
+                } else {
+                    let ai = xa_o2_cse_args_info(args, bnm, otenv, shad, mset, globs, vec![bnm, opname]);
+                    if ((!ai.is_none()) && al_truthy(&(xa_o2_let_watched_clean_p(tail(ai), bnm, bcnt)))) {
+                        tail(ai)
+                    } else {
+                        None
+                    }
+                }
+            }
+        };
+        xa_o2_let_td_scan(tail(bnds), (if sffi.is_none() { None } else { tail(sffi) }), cex, bcnt, if watched.is_none() {
+            avail
+        } else {
+            map_put(avail, ck, vec![bnm, rhs, xa_o2_cse_td_snap(watched, HashMap::new(), None)])
+        }, cpenv1, mset, globs, shad, otenv, ctxinfo)
+    }
+}
+
+/// Explicit-stack symbol collector building an O(1)-lookup `!map` of all existing symbols in scope for batch SRA.
+// local
+fn xa_o2_sra_used_map_loop(stk: Val, acc: Val) -> Val {
+    if stk.is_none() {
+        acc
+    } else {
+        let x = head(stk);
+        let rem = tail(stk);
+        if symbolp(x) {
+            xa_o2_sra_used_map_loop(rem, map_put(acc, x.to_string(), true))
+        } else if pairp(x) {
+            xa_o2_sra_used_map_loop(cons(head(x), cons(tail(x), rem)), acc)
+        } else {
+            xa_o2_sra_used_map_loop(rem, acc)
+        }
+    }
+}
+
+/// Allocates a fresh `__sra_<ctr>` temporary symbol disjoint from `used` (`!map`), `eshad`, `funs`, and `globs`.
+// local
+fn xa_o2_sra_fresh_sym_m(ctr: i64, used: Val, eshad: Val, funs: Val, globs: Val) -> Val {
+    let nm = concat("__sra_", ctr.to_string());
+    if (used.contains_key(nm) ||
+        (!((xa_sb_has_p(nm, eshad)).is_none())) ||
+        (!((xa_sb_get(nm, funs)).is_none())) ||
+        (!((xa_sb_get(nm, globs)).is_none())) ||
+        (!((xa_sb_get(string_downcase(nm), globs)).is_none()))) {
+        xa_o2_sra_fresh_sym_m(al_wrap((ctr + 1)), used, eshad, funs, globs)
+    } else {
+        cons(string_to_symbol(nm), cons(al_wrap((ctr + 1)), map_put(used, nm, true)))
+    }
+}
+
+/// Allocates one `__sra_<n>` binding per element in `elems`, threading `(ctr, used)` monotonically in O(1) amortized.
+// local
+fn xa_o2_sra_mk_syms_m(elems: Val, ctr: i64, used: Val, eshad: Val, funs: Val, globs: Val, syms_acc: Val, rev_bnds: Val) -> Val {
+    if elems.is_none() {
+        vec![reverse(syms_acc), rev_bnds, ctr, used]
+    } else {
+        let fr = xa_o2_sra_fresh_sym_m(ctr, used, eshad, funs, globs);
+        let s = head(fr);
+        let nctr = head(tail(fr));
+        let nused = tail(tail(fr));
+        xa_o2_sra_mk_syms_m(tail(elems), nctr, nused, eshad, funs, globs, cons(s, syms_acc), cons(vec![s, head(elems)], rev_bnds))
+    }
+}
+
+/// Single-pass O(|body|) non-escape validator for all parallel-`let` SRA candidates in `cands` (`vname -> spec`).
+// local
+fn xa_o2_sra_batch_check(stk: Val, cands: Val) -> Val {
+    if (stk.is_none() || (cands.len() == 0)) {
+        cands
+    } else {
+        let it = head(stk);
+        let rem = tail(stk);
+        let expr = nth(0, it);
+        let imm = nth(1, it);
+        let op = nth(2, it);
+        let in_lam = nth(3, it);
+        if symbolp(expr) {
+            let nm = expr.to_string();
+            xa_o2_sra_batch_check(rem, if (cands.contains_key(nm) && (xa_sb_has_p(nm, imm)).is_none()) {
+                map_del(cands, nm)
+            } else {
+                cands
+            })
+        } else if pairp(expr).is_none() {
+            xa_o2_sra_batch_check(rem, cands)
+        } else {
+            let hd = head(expr);
+            let args = tail(expr);
+            if symbolp(hd).is_none() {
+                xa_o2_sra_batch_check(xa_o2_tf_push_xs(expr, imm, op, in_lam, rem), cands)
+            } else {
+                let hn = hd.to_string();
+                if ((hn == "quote") || (hn == "__xa_vec_lit")) {
+                    xa_o2_sra_batch_check(rem, cands)
+                } else if (cands.contains_key(hn) && (xa_sb_has_p(hn, imm)).is_none()) {
+                    xa_o2_sra_batch_check(xa_o2_tf_push_xs(args, imm, op, in_lam, rem), map_del(cands, hn))
+                } else if (hn == "lambda") {
+                    if (pairp(args).is_none() || xa_o2_sc_all_syms_p(head(args)).is_none()) {
+                        HashMap::new()
+                    } else {
+                        let nimm = xa_sym_set_add_list(head(args), imm);
+                        let nop = xa_sym_set_add_list(head(args), op);
+                        xa_o2_sra_batch_check(xa_o2_tf_push_xs(tail(args), nimm, nop, true, rem), cands)
+                    }
+                } else if (hn == "let") {
+                    if (pairp(args).is_none() ||
+                        pairp(tail(args)).is_none() ||
+                        xa_o2_sc_let_bnds_ok_p(head(args)).is_none()) {
+                        HashMap::new()
+                    } else {
+                        let bnds = head(args);
+                        let bnames = xa_cap_let_names(bnds, None);
+                        let nimm = xa_sym_set_add_list(bnames, imm);
+                        let nop = xa_sym_set_add_list(bnames, op);
+                        let s1 = xa_o2_tf_push_xs(tail(args), nimm, nop, in_lam, rem);
+                        xa_o2_sra_batch_check(xa_o2_tf_push_xs(xa_o2_collect_rhss(bnds, None), imm, op, in_lam, s1), cands)
+                    }
+                } else if (hn == "let*") {
+                    if (pairp(args).is_none() || pairp(tail(args)).is_none()) {
+                        HashMap::new()
+                    } else {
+                        let lr = xa_o2_sra_letstar_chk(head(args), tail(args), imm, op, in_lam, rem);
+                        if lr.is_none() {
+                            HashMap::new()
+                        } else {
+                            xa_o2_sra_batch_check(tail(lr), cands)
+                        }
+                    }
+                } else if (hn == "mv-let") {
+                    if (pairp(args).is_none() ||
+                        pairp(tail(args)).is_none() ||
+                        pairp(tail(tail(args))).is_none() ||
+                        xa_o2_sc_all_syms_p(head(args)).is_none()) {
+                        HashMap::new()
+                    } else {
+                        let nimm = xa_sym_set_add_list(head(args), imm);
+                        let nop = xa_sym_set_add_list(head(args), op);
+                        let s1 = xa_o2_tf_push_xs(tail(tail(args)), nimm, nop, in_lam, rem);
+                        xa_o2_sra_batch_check(cons(vec![nth(1, args), imm, op, in_lam], s1), cands)
+                    }
+                } else if (hn == "cond") {
+                    xa_o2_sra_batch_check(xa_o2_sra_push_cond_chk(args, imm, op, in_lam, rem), cands)
+                } else if (hn == "case") {
+                    if (pairp(args).is_none() || pairp(tail(args)).is_none()) {
+                        HashMap::new()
+                    } else {
+                        xa_o2_sra_batch_check(cons(vec![head(args), imm, op, in_lam], xa_o2_sra_push_case_chk(tail(args), imm, op, in_lam, rem)), cands)
+                    }
+                } else if (hn == "__xa_setq") {
+                    if (pairp(args).is_none() || symbolp(head(args)).is_none() || pairp(tail(args)).is_none()) {
+                        HashMap::new()
+                    } else {
+                        let sn = head(args).to_string();
+                        let c1 = if (cands.contains_key(sn) && (xa_sb_has_p(sn, imm)).is_none()) {
+                            map_del(cands, sn)
+                        } else {
+                            cands
+                        };
+                        xa_o2_sra_batch_check(xa_o2_tf_push_xs(tail(args), imm, op, in_lam, rem), c1)
+                    }
+                } else {
+                    let argc = xa_list_len(args);
+                    let a0 = (if pairp(args) { head(args) } else { None });
+                    let a0n = (if symbolp(a0) { a0.to_string() } else { None });
+                    let sp = if ((!a0n.is_none()) && in_lam.is_none() && (xa_sb_has_p(a0n, imm)).is_none()) {
+                        cands.get(a0n)
+                    } else {
+                        None
+                    };
+                    if ((!sp.is_none()) && (hn == "if") && ((argc == 2) || (argc == 3))) {
+                        xa_o2_sra_batch_check(xa_o2_tf_push_xs(tail(args), imm, op, in_lam, rem), cands)
+                    } else if ((!sp.is_none()) &&
+                        (xa_o2_shadowed_p(hn, op)).is_none() &&
+                        al_truthy(&(xa_o2_sra_valid_read_p(nth(0, sp), nth(1, sp), nth(2, sp), nth(2, sp), hn, args, argc)))) {
+                        xa_o2_sra_batch_check(rem, cands)
+                    } else {
+                        xa_o2_sra_batch_check(xa_o2_tf_push_xs(args, imm, op, in_lam, rem), cands)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Explicit-stack list driver for single-pass batch SRA rewriting across `sra-env` (`vname -> (kind minidx nlen syms)`).
+// local
+fn xa_o2_sra_batch_rw_list(xs: Val, imm: Val, op: Val, kstk: Val, sra_env: Val) -> Val {
+    if xs.is_none() {
+        xa_o2_sra_batch_rw_cont(None, kstk, sra_env)
+    } else {
+        xa_o2_sra_batch_rw_eval(head(xs), imm, op, cons(vec![0, None, tail(xs), imm, op], kstk), sra_env)
+    }
+}
+
+/// Explicit-stack batch SRA rewriter processing `case` clause bodies.
+// local
+fn xa_o2_sra_batch_rw_clauses(cls: Val, imm: Val, op: Val, kstk: Val, sra_env: Val) -> Val {
+    if cls.is_none() {
+        xa_o2_sra_batch_rw_cont(None, kstk, sra_env)
+    } else {
+        let cl0 = head(cls);
+        xa_o2_sra_batch_rw_list(tail(cl0), imm, op, cons(vec![4, None, tail(cls), head(cl0), imm, op], kstk), sra_env)
+    }
+}
+
+/// Explicit-stack batch SRA rewriter threading shadow sets across `let*` bindings and body.
+// local
+fn xa_o2_sra_batch_rw_letstar(bnds: Val, body: Val, imm: Val, op: Val, kstk: Val, sra_env: Val) -> Val {
+    if bnds.is_none() {
+        xa_o2_sra_batch_rw_list(body, imm, op, cons(vec![1, vec![sym("let*"), None]], kstk), sra_env)
+    } else {
+        let b0 = head(bnds);
+        xa_o2_sra_batch_rw_eval(nth(1, b0), imm, op, cons(vec![2, sym("let*"), None, tail(bnds), body, head(b0), imm, op, true], kstk), sra_env)
+    }
+}
+
+/// Single-pass O(|body|) batch SRA AST rewriter replacing field reads and `(if v ...)` tests for all `sra-env` vars.
+// local
+fn xa_o2_sra_batch_rw_eval(expr: Val, imm: Val, op: Val, kstk: Val, sra_env: Val) -> Val {
+    if pairp(expr).is_none() {
+        xa_o2_sra_batch_rw_cont(expr, kstk, sra_env)
+    } else {
+        let hd = head(expr);
+        let args = tail(expr);
+        if symbolp(hd).is_none() {
+            xa_o2_sra_batch_rw_list(expr, imm, op, kstk, sra_env)
+        } else {
+            let hn = hd.to_string();
+            if ((hn == "quote") || (hn == "__xa_vec_lit")) {
+                xa_o2_sra_batch_rw_cont(expr, kstk, sra_env)
+            } else {
+                let argc = xa_list_len(args);
+                let a0 = (if pairp(args) { head(args) } else { None });
+                let a0n = (if symbolp(a0) { a0.to_string() } else { None });
+                let ent = (if ((!a0n.is_none()) && (xa_sb_has_p(a0n, imm)).is_none()) { sra_env.get(a0n) } else { None });
+                if ((!ent.is_none()) &&
+                    (xa_o2_shadowed_p(hn, op)).is_none() &&
+                    al_truthy(&(xa_o2_sra_valid_read_p(nth(0, ent), nth(1, ent), nth(2, ent), nth(2, ent), hn, args, argc)))) {
+                    xa_o2_sra_batch_rw_cont(xa_o2_sra_repl_val(hn, args, nth(0, ent), nth(2, ent), nth(3, ent)), kstk, sra_env)
+                } else if ((!ent.is_none()) && (hn == "if") && ((argc == 2) || (argc == 3))) {
+                    xa_o2_sra_batch_rw_list(tail(args), imm, op, cons(vec![1, vec![sym("if"), vec![sym("quote"), true]]], kstk), sra_env)
+                } else if (hn == "let") {
+                    let bnds = head(args);
+                    if bnds.is_none() {
+                        xa_o2_sra_batch_rw_list(tail(args), imm, op, cons(vec![1, vec![hd, None]], kstk), sra_env)
+                    } else {
+                        let b0 = head(bnds);
+                        xa_o2_sra_batch_rw_eval(nth(1, b0), imm, op, cons(vec![2, hd, None, tail(bnds), tail(args), head(b0), imm, op, None], kstk), sra_env)
+                    }
+                } else if (hn == "let*") {
+                    xa_o2_sra_batch_rw_letstar(head(args), tail(args), imm, op, kstk, sra_env)
+                } else if (hn == "cond") {
+                    if args.is_none() {
+                        xa_o2_sra_batch_rw_cont(vec![hd], kstk, sra_env)
+                    } else {
+                        xa_o2_sra_batch_rw_list(head(args), imm, op, cons(vec![3, None, tail(args), imm, op], cons(vec![1, vec![hd]], kstk)), sra_env)
+                    }
+                } else if (hn == "case") {
+                    xa_o2_sra_batch_rw_eval(head(args), imm, op, cons(vec![5, hd, tail(args), imm, op], kstk), sra_env)
+                } else if (hn == "mv-let") {
+                    let vars = head(args);
+                    let nimm = xa_sym_set_add_list(vars, imm);
+                    let nop = xa_sym_set_add_list(vars, op);
+                    xa_o2_sra_batch_rw_eval(nth(1, args), imm, op, cons(vec![8, vars, tail(tail(args)), nimm, nop], kstk), sra_env)
+                } else if (hn == "lambda") {
+                    let nimm = xa_sym_set_add_list(head(args), imm);
+                    let nop = xa_sym_set_add_list(head(args), op);
+                    xa_o2_sra_batch_rw_list(tail(args), nimm, nop, cons(vec![1, vec![hd, head(args)]], kstk), sra_env)
+                } else if (hn == "__xa_setq") {
+                    xa_o2_sra_batch_rw_list(tail(args), imm, op, cons(vec![1, vec![hd, head(args)]], kstk), sra_env)
+                } else {
+                    xa_o2_sra_batch_rw_list(args, imm, op, cons(vec![1, vec![hd]], kstk), sra_env)
+                }
+            }
+        }
+    }
+}
+
+/// Continuation handler for `xa-o2-sra-batch-rw-eval` rebuilding rewritten forms after batch scalar replacement.
+// local
+fn xa_o2_sra_batch_rw_cont(val: Val, kstk: Val, sra_env: Val) -> Val {
+    if kstk.is_none() {
+        val
+    } else {
+        let fr = head(kstk);
+        let rem = tail(kstk);
+        let fk = head(fr);
+        if (fk == 0) {
+            let ndone = cons(val, nth(1, fr));
+            let todo = nth(2, fr);
+            if todo.is_none() {
+                xa_o2_sra_batch_rw_cont(reverse(ndone), rem, sra_env)
+            } else {
+                xa_o2_sra_batch_rw_eval(head(todo), nth(3, fr), nth(4, fr), cons(vec![0, ndone, tail(todo), nth(3, fr), nth(4, fr)], rem), sra_env)
+            }
+        } else if (fk == 1) {
+            xa_o2_sra_batch_rw_cont(xa_append_fast(nth(1, fr), val), rem, sra_env)
+        } else if (fk == 2) {
+            let hd = nth(1, fr);
+            let vsym = nth(5, fr);
+            let ndone = cons(vec![vsym, val], nth(2, fr));
+            let btodo = nth(3, fr);
+            let body = nth(4, fr);
+            let cimm = nth(6, fr);
+            let cop = nth(7, fr);
+            let isstar = nth(8, fr);
+            let bnm = (xa_mac_bnd_var(vec![vsym, None])).to_string();
+            let nimm = (if al_truthy(&(isstar)) { xa_avl_put(bnm, true, cimm) } else { cimm });
+            let nop = (if al_truthy(&(isstar)) { xa_avl_put(bnm, true, cop) } else { cop });
+            if btodo.is_none() {
+                let rbnds = reverse(ndone);
+                let bnames = xa_cap_let_names(rbnds, None);
+                let fimm = (if al_truthy(&(isstar)) { nimm } else { xa_sym_set_add_list(bnames, cimm) });
+                let fop = (if al_truthy(&(isstar)) { nop } else { xa_sym_set_add_list(bnames, cop) });
+                xa_o2_sra_batch_rw_list(body, fimm, fop, cons(vec![1, vec![hd, rbnds]], rem), sra_env)
+            } else {
+                let bn = head(btodo);
+                xa_o2_sra_batch_rw_eval(nth(1, bn), nimm, nop, cons(vec![2, hd, ndone, tail(btodo), body, head(bn), nimm, nop, isstar], rem), sra_env)
+            }
+        } else if (fk == 3) {
+            let ndone = cons(val, nth(1, fr));
+            let todo = nth(2, fr);
+            if todo.is_none() {
+                xa_o2_sra_batch_rw_cont(reverse(ndone), rem, sra_env)
+            } else {
+                xa_o2_sra_batch_rw_list(head(todo), nth(3, fr), nth(4, fr), cons(vec![3, ndone, tail(todo), nth(3, fr), nth(4, fr)], rem), sra_env)
+            }
+        } else if (fk == 4) {
+            let ndone = cons(cons(nth(3, fr), val), nth(1, fr));
+            let todo = nth(2, fr);
+            if todo.is_none() {
+                xa_o2_sra_batch_rw_cont(reverse(ndone), rem, sra_env)
+            } else {
+                let nxt = head(todo);
+                xa_o2_sra_batch_rw_list(tail(nxt), nth(4, fr), nth(5, fr), cons(vec![4, ndone, tail(todo), head(nxt), nth(4, fr), nth(5, fr)], rem), sra_env)
+            }
+        } else if (fk == 5) {
+            xa_o2_sra_batch_rw_clauses(nth(2, fr), nth(3, fr), nth(4, fr), cons(vec![1, vec![nth(1, fr), val]], rem), sra_env)
+        } else {
+            xa_o2_sra_batch_rw_list(nth(2, fr), nth(3, fr), nth(4, fr), cons(vec![1, vec![sym("mv-let"), nth(1, fr), val]], rem), sra_env)
+        }
+    }
+}
+
+/// Single-pass O(N) pre-filter: drops unused trap-free pure/copy-prop bindings BEFORE SRA and collects SRA candidates.
+// local
+fn xa_o2_let_filter_cands(bnds: Val, bcnt: Val, fvs: Val, mset: Val, globs: Val, shad: Val, otenv: Val, osf: Val, ctxinfo: Val, kept: Val, live_cands: Val, dead_sra: Val) -> Val {
+    if bnds.is_none() {
+        vec![reverse(kept), live_cands, dead_sra]
+    } else {
+        let b = head(bnds);
+        let vname = xa_mac_bnd_var(b).to_string();
+        let rhs = nth(1, b);
+        let keep = (if pairp(head(b)) { true } else { xa_o2_let_other_in_bcnt_p(bcnt, vname, vname) });
+        let used_p = fvs.contains_key(vname);
+        let mut_p = (!((xa_sb_has_p(vname, mset)).is_none()));
+        let rnm = if (al_truthy(&(keep)) || al_truthy(&(used_p)) || al_truthy(&(mut_p))) {
+            None
+        } else {
+            xa_o2_copy_prop_sym_name(rhs)
+        };
+        let dead_pure = if keep.is_none() {
+            if (!al_truthy(&(used_p))) {
+                if (!al_truthy(&(mut_p))) {
+                    al_or(
+                        if (xa_o2_uniq_sym_p(rhs, ctxinfo)).is_none() {
+                            if al_truthy(&(xa_o2_copy_prop_rhs_p(rhs, vname, mset, globs, xa_sb_has_p("t", shad), shad))) {
+                                (rnm.is_none() || (!(al_truthy(&(xa_o2_let_other_in_bcnt_p(bcnt, vname, rnm))))))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        },
+                        || xa_o2_tf_pure_in_p(rhs, shad, otenv, osf, mset, ctxinfo)
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if al_truthy(&(dead_pure)) {
+            xa_o2_let_filter_cands(tail(bnds), bcnt, fvs, mset, globs, shad, otenv, osf, ctxinfo, kept, live_cands, dead_sra)
+        } else {
+            let sp = if (al_truthy(&(keep)) || al_truthy(&(mut_p))) {
+                None
+            } else {
+                xa_o2_sra_rhs_spec(rhs, shad, otenv, mset, ctxinfo)
+            };
+            if sp.is_none() {
+                xa_o2_let_filter_cands(tail(bnds), bcnt, fvs, mset, globs, shad, otenv, osf, ctxinfo, cons(b, kept), live_cands, dead_sra)
+            } else if al_truthy(&(used_p)) {
+                xa_o2_let_filter_cands(tail(bnds), bcnt, fvs, mset, globs, shad, otenv, osf, ctxinfo, cons(b, kept), map_put(live_cands, vname, sp), dead_sra)
+            } else {
+                xa_o2_let_filter_cands(tail(bnds), bcnt, fvs, mset, globs, shad, otenv, osf, ctxinfo, cons(b, kept), live_cands, map_put(dead_sra, vname, sp))
+            }
+        }
+    }
+}
+
+/// Single-pass O(N) binder expansion replacing approved SRA candidates with monotonically fresh `__sra_*` bindings.
+// local
+fn xa_o2_let_expand_sra(bnds: Val, ok_live: Val, dead_sra: Val, ctr: i64, used: Val, bshad: Val, funs: Val, globs: Val, sra_env: Val, kept: Val) -> Val {
+    if bnds.is_none() {
+        cons(reverse(kept), sra_env)
+    } else {
+        let b = head(bnds);
+        let vname = xa_mac_bnd_var(b).to_string();
+        let lsp = ok_live.get(vname);
+        let dsp = (if lsp.is_none() { dead_sra.get(vname) } else { None });
+        let sp = (if (!lsp.is_none()) { lsp } else { dsp });
+        if sp.is_none() {
+            xa_o2_let_expand_sra(tail(bnds), ok_live, dead_sra, ctr, used, bshad, funs, globs, sra_env, cons(b, kept))
+        } else {
+            let mk = xa_o2_sra_mk_syms_m(nth(3, sp), ctr, used, bshad, funs, globs, None, None);
+            let syms = nth(0, mk);
+            let rev_bnds = nth(1, mk);
+            let nctr = nth(2, mk);
+            let nused = nth(3, mk);
+            let env1 = if lsp.is_none() {
+                sra_env
+            } else {
+                map_put(sra_env, vname, vec![nth(0, sp), nth(1, sp), nth(2, sp), syms])
+            };
+            xa_o2_let_expand_sra(tail(bnds), ok_live, dead_sra, nctr, nused, bshad, funs, globs, env1, xa_append_fast(rev_bnds, kept))
+        }
+    }
+}
+
+/// O(N + |body|) pre-DCE + batched parallel-`let` SRA driver reusing one occupied-name `!map` and monotonic counter.
+// local
+fn xa_o2_let_pre_dce_sra(bnds: Val, bcnt: Val, fvs: Val, mset: Val, globs: Val, shad: Val, bshad: Val, otenv: Val, osf: Val, ctxinfo: Val, body: Val) -> Val {
+    let fl = xa_o2_let_filter_cands(bnds, bcnt, fvs, mset, globs, shad, otenv, osf, ctxinfo, None, HashMap::new(), HashMap::new());
+    let kbnds = nth(0, fl);
+    let live_cands = nth(1, fl);
+    let dead_sra = nth(2, fl);
+    if ((live_cands.len() == 0) && (dead_sra.len() == 0)) {
+        vec![kbnds, body, None]
+    } else {
+        let ok_live = if (live_cands.len() == 0) {
+            HashMap::new()
+        } else {
+            xa_o2_sra_batch_check(xa_o2_tf_push_xs(body, None, bshad, None, None), live_cands)
+        };
+        if ((ok_live.len() == 0) && (dead_sra.len() == 0)) {
+            vec![kbnds, body, None]
+        } else {
+            let used = xa_o2_sra_used_map_loop(vec![body, bnds], HashMap::new());
+            let funs = (if ctxinfo.is_none() { None } else { nth(1, ctxinfo) });
+            let ex = xa_o2_let_expand_sra(kbnds, ok_live, dead_sra, 0, used, bshad, funs, globs, HashMap::new(), None);
+            let nbnds = head(ex);
+            let sra_env = tail(ex);
+            let nbody = if (sra_env.len() == 0) {
+                body
+            } else {
+                xa_o2_sra_batch_rw_list(body, None, bshad, None, sra_env)
+            };
+            vec![nbnds, nbody, true]
+        }
+    }
+}
+
+/// O(N) binding-level simplification loop for large parallel `let` blocks using pre-DCE, incremental `fvs`/`cex`/`bcnt`/`spure`,
+/// and a constant budget `fb-rem` on per-binding body-scanning fallbacks (slice-sinking, fallback copy-prop, fallback CSE).
+// local
+fn xa_o2_simplify_let_fast_loop(bnds: Val, allb: Val, idx: i64, spure: Val, body: Val, bcnt: Val, fvs: Val, cex: Val, fb_rem: i64, mset: Val, globs: Val, shad: Val, bshad: Val, otenv: Val, osf: Val, ctxinfo: Val, kept: Val) -> Val {
+    if bnds.is_none() {
+        let rk = reverse(kept);
+        if rk.is_none() {
+            xa_mac_mk_progn(body)
+        } else {
+            cons(sym("let"), cons(rk, body))
+        }
+    } else {
+        let b = head(bnds);
+        let vname = xa_mac_bnd_var(b).to_string();
+        let rhs = nth(1, b);
+        let keep = (if pairp(head(b)) { true } else { xa_o2_let_other_in_bcnt_p(bcnt, vname, vname) });
+        let used_p = fvs.contains_key(vname);
+        let rnm = (if al_truthy(&(keep)) { None } else { xa_o2_copy_prop_sym_name(rhs) });
+        let cp_ok = if keep.is_none() {
+            if (xa_o2_uniq_sym_p(rhs, ctxinfo)).is_none() {
+                if (xa_sb_has_p(vname, mset)).is_none() {
+                    if al_truthy(&(xa_o2_copy_prop_rhs_p(rhs, vname, mset, globs, xa_sb_has_p("t", shad), shad))) {
+                        (rnm.is_none() || (!(al_truthy(&(xa_o2_let_other_in_bcnt_p(bcnt, vname, rnm))))))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if (al_truthy(&(cp_ok)) && (!al_truthy(&(used_p)))) {
+            xa_o2_simplify_let_fast_loop(tail(bnds), allb, al_wrap((idx + 1)), tail(spure), body, bcnt, fvs, cex, fb_rem, mset, globs, shad, bshad, otenv, osf, ctxinfo, kept)
+        } else if (keep.is_none() &&
+            (!al_truthy(&(used_p))) &&
+            (xa_sb_has_p(vname, mset)).is_none() &&
+            al_truthy(&(xa_o2_tf_pure_in_p(rhs, shad, otenv, osf, mset, ctxinfo)))) {
+            xa_o2_simplify_let_fast_loop(tail(bnds), allb, al_wrap((idx + 1)), tail(spure), body, bcnt, fvs, cex, fb_rem, mset, globs, shad, bshad, otenv, osf, ctxinfo, kept)
+        } else {
+            let sl = if ((fb_rem > 0) && keep.is_none() && al_truthy(&(head(spure)))) {
+                xa_o2_slice_call_p(rhs)
+            } else {
+                None
+            };
+            let try_sl = (
+                (!sl.is_none()) &&
+                (
+                    (!(al_truthy(&(xa_o2_let_other_in_bcnt_p(bcnt, vname, xa_o2_imm_name(nth(0, sl))))))) &&
+                    (
+                        (!(al_truthy(&(xa_o2_let_other_in_bcnt_p(bcnt, vname, xa_o2_imm_name(nth(1, sl))))))) &&
+                        (!(al_truthy(&(xa_o2_let_other_in_bcnt_p(bcnt, vname, xa_o2_imm_name(nth(2, sl)))))))
+                    )
+                )
+            );
+            let rw = if al_truthy(&(try_sl)) {
+                xa_o2_try_sink_slice(vname, rhs, body, mset, globs, shad, bshad)
+            } else {
+                None
+            };
+            let fb1 = (if al_truthy(&(try_sl)) { al_wrap((fb_rem - 1)) } else { fb_rem });
+            let try_cp = if rw.is_none() {
+                (if (fb1 > 0) { (if al_truthy(&(cp_ok)) { used_p } else { None }) } else { None })
+            } else {
+                None
+            };
+            let cp = if al_truthy(&(try_cp)) {
+                xa_o2_try_copy_prop_let(vname, rhs, allb, idx, body, mset, globs, xa_sb_has_p("t", shad), shad)
+            } else {
+                None
+            };
+            let fb2 = (if al_truthy(&(try_cp)) { al_wrap((fb1 - 1)) } else { fb1 });
+            let ck = if ((!rw.is_none()) || (!cp.is_none()) || al_truthy(&(cp_ok)) || al_truthy(&(keep)) || (fb2 <= 0)) {
+                None
+            } else {
+                xa_o2_cse_flat_key(rhs)
+            };
+            let try_cse = ((!ck.is_none()) && cex.contains_key(ck));
+            let cse = if al_truthy(&(try_cse)) {
+                xa_o2_try_cse_in(vname, rhs, body, allb, idx, None, shad, otenv, mset, globs, ctxinfo)
+            } else {
+                None
+            };
+            let fb3 = (if al_truthy(&(try_cse)) { al_wrap((fb2 - 1)) } else { fb2 });
+            if ((!rw.is_none()) || (!cp.is_none()) || (!cse.is_none())) {
+                let nb = (if (!rw.is_none()) { rw } else { (if (!cp.is_none()) { tail(cp) } else { cse }) });
+                let nk = (if (!cse.is_none()) { cons(b, kept) } else { kept });
+                xa_o2_simplify_let_fast_loop(tail(bnds), allb, al_wrap((idx + 1)), tail(spure), nb, bcnt, xa_o2_fv_add(xa_push_exprs_with(None, None, nb), HashMap::new()), xa_o2_cex_scan(nb, HashMap::new(), HashMap::new(), None), fb3, mset, globs, shad, bshad, otenv, osf, ctxinfo, nk)
+            } else {
+                xa_o2_simplify_let_fast_loop(tail(bnds), allb, al_wrap((idx + 1)), tail(spure), body, bcnt, fvs, cex, fb3, mset, globs, shad, bshad, otenv, osf, ctxinfo, cons(b, kept))
+            }
+        }
+    }
+}
+
+/// Single-pass O(N + |body|) top-down parallel-`let` copy-prop/CSE step returning `(body' fvs' cex' bcnt rbnds)`.
+// local
+fn xa_o2_let_td_pass(bnds: Val, body: Val, mset: Val, globs: Val, shad: Val, otenv: Val, ctxinfo: Val) -> Val {
+    let bcnt = xa_o2_let_bnd_counts(bnds, HashMap::new());
+    let rbnds = reverse(bnds);
+    let cex0 = xa_o2_cex_scan(body, HashMap::new(), HashMap::new(), None);
+    let funs = (if ctxinfo.is_none() { None } else { nth(1, ctxinfo) });
+    let sffi = if ((cex0.len() > 0) && (!funs.is_none())) {
+        xa_o2_letstar_suffix_ffi(rbnds, xa_o2_cse_scope_has_ffi_p(body, funs, ctxinfo), funs, ctxinfo, None)
+    } else {
+        None
+    };
+    let td = xa_o2_let_td_scan(bnds, sffi, cex0, bcnt, HashMap::new(), HashMap::new(), mset, globs, shad, otenv, ctxinfo);
+    let avail = head(td);
+    let cpenv = tail(td);
+    let body1 = if ((avail.len() == 0) && (cpenv.len() == 0)) {
+        body
+    } else {
+        xa_o2_cse_td_list(body, avail, cpenv, HashMap::new(), None)
+    };
+    let fvs1 = xa_o2_fv_add(xa_push_exprs_with(None, None, body1), HashMap::new());
+    let cex1 = if al_eq(body1, body) {
+        cex0
+    } else {
+        xa_o2_cex_scan(body1, HashMap::new(), HashMap::new(), None)
+    };
+    vec![body1, fvs1, cex1, bcnt, rbnds]
+}
+
+/// Fast O(N) `-O2` optimizer for large parallel `let` blocks (`>= 5` bindings): runs single-pass top-down copy-prop/CSE,
+/// pre-DCE + batched O(N + |body|) SRA with one shared occupied-name set, post-SRA top-down copy-prop, and bounded fallback.
+pub fn xa_o2_simplify_let_fast(bnds: Val, body: Val, mset: Val, globs: Val, shad: Val, bshad: Val, otenv: Val, osf: Val, ctxinfo: Val) -> Val {
+    let p1 = xa_o2_let_td_pass(bnds, body, mset, globs, shad, otenv, ctxinfo);
+    let body1 = nth(0, p1);
+    let fvs1 = nth(1, p1);
+    let cex1 = nth(2, p1);
+    let bcnt1 = nth(3, p1);
+    let sr = xa_o2_let_pre_dce_sra(bnds, bcnt1, fvs1, mset, globs, shad, bshad, otenv, osf, ctxinfo, body1);
+    let bnds2 = nth(0, sr);
+    let body2 = nth(1, sr);
+    let sra_fired = nth(2, sr);
+    if bnds2.is_none() {
+        xa_mac_mk_progn(body2)
+    } else {
+        let p2 = if al_truthy(&(sra_fired)) {
+            xa_o2_let_td_pass(bnds2, body2, mset, globs, shad, otenv, ctxinfo)
+        } else {
+            vec![body2, fvs1, cex1, bcnt1, reverse(bnds2)]
+        };
+        let spure = xa_o2_let_suffix_pure(nth(4, p2), true, shad, None);
+        xa_o2_simplify_let_fast_loop(bnds2, bnds2, 0, spure, nth(0, p2), nth(3, p2), nth(1, p2), nth(2, p2), 16, mset, globs, shad, bshad, otenv, osf, ctxinfo, None)
     }
 }
 

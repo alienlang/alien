@@ -2846,7 +2846,7 @@ def xa_air_r2g_expr_key(op, args, allow_add_sel):
 # Dom-prop fast-sub hook extending AIR-L GVN to `l.mul`, `l.xor`, `l.or`, `l.shr` (commutative canonicalized).
 # Leaves `l.shl`/`l.sar`/`l.and` intact for pre-R2 `uiv2`/`r1-bce-win`/`r2-post-dom` pattern matchers; all 7 ops
 # (`l.mul`, `l.xor`, `l.shr`, `l.shl`, `l.or`, `l.and`, `l.sar`) are GVN'd post-`uiv2` by `xa-air-opt-r2-gvn-fn`.
-def xa_air_opt_r2_dp_bw_mul_sub(op, args, valtbl, add_m0):
+def xa_air_opt_r2_dp_bw_mul_sub(op, args, valtbl, add_m, vadd_m):
     if (not (al_equal(op, "l.mul") or
         al_equal(op, "l.xor") or
         al_equal(op, "l.or") or
@@ -2857,7 +2857,7 @@ def xa_air_opt_r2_dp_bw_mul_sub(op, args, valtbl, add_m0):
         if (k is None):
             return None
         else:
-            hit = add_m0.get(k)
+            hit = xa_air_opt_dp_ov_get(add_m, vadd_m, k)
             if (hit is None):
                 return cons(sym("rec"), k)
             else:

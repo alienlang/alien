@@ -3616,8 +3616,9 @@ func xaAirVChkFirstPred(_ preds: Any?, _ idom: Any?) -> Any? {
 }
 
 /// Intersects all processed predecessors' dominator chains to compute a block's new immediate dominator.
+/// Entry block 0 is the unique root of the dominator tree over reachable blocks, so `cur-idom == 0` is absorbing.
 func xaAirVChkMergePreds(_ preds: Any?, _ curIdom: Any?, _ idom: Any?, _ rpoNum: Any?) -> Any? {
-    if preds == nil {
+    if (preds == nil || curIdom == 0) {
         return curIdom
     } else {
         let p = preds.0

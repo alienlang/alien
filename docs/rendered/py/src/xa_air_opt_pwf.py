@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 267 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 265 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -747,7 +747,6 @@ def xa_air_pwf_edge_sts(es, exits, wsite, acc):
         return xa_air_pwf_edge_sts(tail(es), exits, wsite, cons(xa_air_pwf_edge_st(head(es), exits, wsite), acc))
 
 # True when every edge state of `sts` maps key `k` to proof `pv`.
-# local
 def xa_air_pwf_all_same_p(sts, k, pv):
     if (sts is None):
         return True
@@ -755,15 +754,6 @@ def xa_air_pwf_all_same_p(sts, k, pv):
         return xa_air_pwf_all_same_p(tail(sts), k, pv)
     else:
         return None
-
-# Keys of `ks` whose proof in `st0` is identical in every other edge state `sts`, added to `acc`.
-# local
-def xa_air_pwf_meet_keys(ks, st0, sts, acc):
-    if (ks is None):
-        return acc
-    else:
-        k = head(ks)
-        return xa_air_pwf_meet_keys(tail(ks), st0, sts, (map_put(acc, k, st0.get(k)) if al_truthy(xa_air_pwf_all_same_p(sts, k, st0.get(k))) else acc))
 
 # Proof on in-edge `e` (edge state `st`) of the join value `j`: argument `j` of the edge for a parameter index (only
 # `var` arguments carry one), the value itself for an SSA name that flows into the join unchanged.
@@ -834,26 +824,27 @@ def xa_air_pwf_hdr_mode(mode, hdr):
     else:
         return mode
 
-# Proofs of the parameters `params` (from index `j`) of join `b` added to `st`, creating flags as needed: `(st . fl)`.
-# A parameter without a proof on every edge loses any proof of its name (it is bound anew here).
+# Proofs of the parameters `params` (from index `j`) of join `b` (RPO rank `rb`) added to `st`, creating flags only
+# for live parameters (`xa-air-pwf-live-at-p`): `(st . fl)`.
 # local
-def xa_air_pwf_join_params(b, params, j, es, sts, st, fl, hdr):
+def xa_air_pwf_join_params(b, rb, params, j, es, sts, st, fl, hdr, da):
     if (params is None):
         return cons(st, fl)
     else:
         q = head(params)
+        qn = xa_air_v_param_name(q)
         mode = (
             xa_air_pwf_hdr_mode(xa_air_pwf_param_mode(es, sts, j, None, True, None), hdr)
-            if al_equal(str(xa_air_v_param_type(q)), "val")
+            if (al_equal(str(xa_air_v_param_type(q)), "val") and al_truthy(xa_air_pwf_live_at_p(qn, rb, da)))
             else None
         )
         if (mode is None):
-            return xa_air_pwf_join_params(b, tail(params), al_wrap((j + 1)), es, sts, xa_air_pwf_kill(st, xa_air_v_param_name(q)), fl, hdr)
+            return xa_air_pwf_join_params(b, rb, tail(params), al_wrap((j + 1)), es, sts, xa_air_pwf_kill(st, qn), fl, hdr, da)
         elif al_eq(head(mode), sym("yes")):
-            return xa_air_pwf_join_params(b, tail(params), al_wrap((j + 1)), es, sts, map_put(st, xa_air_v_param_name(q), cons(nth(1, mode), True)), fl, hdr)
+            return xa_air_pwf_join_params(b, rb, tail(params), al_wrap((j + 1)), es, sts, map_put(st, qn, cons(nth(1, mode), True)), fl, hdr, da)
         else:
             nf = xa_air_pwf_new_flag(b, j, mode, es, sts, fl)
-            return xa_air_pwf_join_params(b, tail(params), al_wrap((j + 1)), es, sts, map_put(st, xa_air_v_param_name(q), cons(nth(1, mode), head(nf))), tail(nf), hdr)
+            return xa_air_pwf_join_params(b, rb, tail(params), al_wrap((j + 1)), es, sts, map_put(st, qn, cons(nth(1, mode), head(nf))), tail(nf), hdr, da)
 
 # New flag for join value `j` (parameter index or SSA name) of block `b` in mode `mode`: `(name . fl)`. The name is
 # memoized by block and join value, so both walks name the flag of one join alike.
@@ -884,28 +875,24 @@ def xa_air_pwf_join_vals(b, ks, es, sts, st, fl, hdr):
         else:
             return xa_air_pwf_join_vals(b, tail(ks), es, sts, st, fl, hdr)
 
-# Keys of the edge states `sts` missing from `base` (the values whose proofs differ between the edges).
+# Entry proofs of the non-barrier join `b` (RPO rank `rb`, in-edges `es`) and the flags it creates: `(st . fl)`.
+# Prunes SSA names dead after `rb` (`da`, `xa-air-pwf-dead-after`) so chained FBIP diamonds stay O(N) instead of O(N^2).
 # local
-def xa_air_pwf_cand_keys(sts, base, acc):
-    if (sts is None):
-        return acc
-    else:
-        return xa_air_pwf_cand_keys(tail(sts), base, xa_air_opt_licm_optional_loop(map_keys(head(sts)), base, acc))
-
-# Entry proofs of the non-barrier join `b` (in-edges `es`) and the flags it creates: `(st . fl)`. A value proven
-# identically on every edge keeps its proof; one proven or flagged on only some edges, and every container
-# parameter with a proof on some edge, gets a flag instead. At a cycle header (`hdr`, the second walk's dominance
-# data) every proof is a flag, since a back edge's state is the first walk's exit state of its source block, and only
-# a value defined in a block that strictly dominates `b` keeps one: a parameter of `b` is bound anew by each edge and
-# a value defined inside the cycle is defined anew on each trip, so their back-edge proofs describe stale values.
-# local
-def xa_air_pwf_join(b, params, es, exits, wsite, fl, hdr):
+def xa_air_pwf_join(b, rb, params, es, exits, wsite, fl, hdr, da):
     sts = xa_air_pwf_edge_sts(es, exits, wsite, None)
     st0 = head(sts)
-    base = ({} if al_truthy(hdr) else xa_air_pwf_meet_keys(map_keys(st0), st0, tail(sts), {}))
-    ks = map_keys(xa_air_pwf_cand_keys(sts, base, {}))
-    vr = xa_air_pwf_join_vals(b, (xa_air_pwf_outer_keys(ks, b, hdr, None) if al_truthy(hdr) else ks), es, sts, base, fl, hdr)
-    return xa_air_pwf_join_params(b, params, 0, es, sts, head(vr), tail(vr), hdr)
+    if ((not al_truthy(hdr)) and (tail(sts) is None)):
+        return xa_air_pwf_join_params(b, rb, params, 0, es, sts, xa_air_pwf_prune_st(st0, rb, da), fl, hdr, da)
+    else:
+        base = ({} if al_truthy(hdr) else xa_air_pwf_meet_live(st0, tail(sts), rb, da))
+        cm = xa_air_pwf_cand_live(sts, base, rb, da, {})
+        ks = (None if al_num_eq(al_len(cm), 0) else map_keys(cm))
+        vr = (
+            cons(base, fl)
+            if (ks is None)
+            else xa_air_pwf_join_vals(b, (xa_air_pwf_outer_keys(ks, b, hdr, None) if al_truthy(hdr) else ks), es, sts, base, fl, hdr)
+        )
+        return xa_air_pwf_join_params(b, rb, params, 0, es, sts, head(vr), tail(vr), hdr, da)
 
 # The names of `ks` defined in a block that strictly dominates block `b` (`dom` = `(def-blocks . idom)`), consed onto
 # `acc`.
@@ -1139,24 +1126,25 @@ def xa_air_pwf_every_hdrs(rpo, blocks, preds, rn, hs, succ, acc):
 # exits seeded into `exits` (every block's own entry is rewritten before a later block reads it, so only back edges see
 # a seeded state).
 # local
-def xa_air_pwf_walk(rpo, blocks, preds, irr, rn, wsite, exits, fl, pass2, hdrs, ev, ro_fns):
+def xa_air_pwf_walk(rpo, blocks, preds, irr, rn, wsite, exits, fl, pass2, hdrs, ev, ro_fns, da):
     if (rpo is None):
         return [exits, fl, hdrs]
     else:
         b = head(rpo)
         blk = al_vec_ref(blocks, b)
         es = preds.get(b)
+        rb = xa_air_opt_rn_get(rn, b)
         hard = xa_air_pwf_barrier_p(b, blk, es, irr, rn)
-        cyc = (xa_air_pwf_retreat_p(es, xa_air_opt_rn_get(rn, b), rn) if (not al_truthy(hard)) else None)
+        cyc = (xa_air_pwf_retreat_p(es, rb, rn) if (not al_truthy(hard)) else None)
         carry = (xa_air_pwf_carry_ok_p(blk, b, es, blocks, ev) if al_truthy(cyc) else None)
         jr = (
             cons({}, fl)
             if (al_truthy(hard) or (al_truthy(cyc) and (not (al_truthy(pass2) and al_truthy(carry)))))
-            else xa_air_pwf_join(b, xa_air_blk_params(blk), es, exits, wsite, fl, (pass2 if al_truthy(cyc) else None))
+            else xa_air_pwf_join(b, rb, xa_air_blk_params(blk), es, exits, wsite, fl, (pass2 if al_truthy(cyc) else None), da)
         )
         insts = xa_air_blk_insts(blk)
         st = xa_air_pwf_xfer(insts, 0, xa_air_v_ninsts(insts), head(jr), ro_fns)
-        return xa_air_pwf_walk(tail(rpo), blocks, preds, irr, rn, wsite, map_put(exits, b, st), tail(jr), pass2, (map_put(hdrs, b, True) if al_truthy(carry) else hdrs), ev, ro_fns)
+        return xa_air_pwf_walk(tail(rpo), blocks, preds, irr, rn, wsite, map_put(exits, b, st), tail(jr), pass2, (map_put(hdrs, b, True) if al_truthy(carry) else hdrs), ev, ro_fns, da)
 
 # Rewrite decisions `(site . proof)` of the sites whose container is proven of the site's kind at the end of their
 # check block H: proof t (H's checks are redundant) or the flag that proves it.
@@ -1446,19 +1434,20 @@ def xa_air_pwf_assemble(bv, i, nb, hmap, extra, acc):
 # instead of resetting it to 0 (any unsafe op still kills proofs to 0). Returns `(exits fl hdrs)`.
 # local
 def xa_air_pwf_walks(rr, blocks, preds, irr, wsite, fl0, sites, ro_fns):
+    da = xa_air_pwf_dead_after(head(rr), preds, tail(rr), sites)
     ev = xa_air_pwf_every_hdrs(head(rr), blocks, preds, tail(rr), xa_air_sroa_defs_dsts(sites, {}), xa_air_pwf_succ_map(map_keys(preds), preds, {}), {})
-    w1 = xa_air_pwf_walk(head(rr), blocks, preds, irr, tail(rr), wsite, {}, fl0, None, {}, ev, ro_fns)
+    w1 = xa_air_pwf_walk(head(rr), blocks, preds, irr, tail(rr), wsite, {}, fl0, None, {}, ev, ro_fns, da)
     if al_num_eq(al_len(nth(2, w1)), 0):
         return w1
     else:
         dom = xa_air_pwf_dom_info(rr, blocks, al_len(blocks), preds)
         fl1 = nth(1, w1)
-        w2 = xa_air_pwf_walk(head(rr), blocks, preds, irr, tail(rr), wsite, nth(0, w1), [nth(0, fl1), None, nth(2, fl1), nth(3, fl1), nth(4, fl1)], dom, {}, ev, ro_fns)
+        w2 = xa_air_pwf_walk(head(rr), blocks, preds, irr, tail(rr), wsite, nth(0, w1), [nth(0, fl1), None, nth(2, fl1), nth(3, fl1), nth(4, fl1)], dom, {}, ev, ro_fns, da)
         fl2 = nth(1, w2)
         if (nth(1, fl2) is None):
             return w2
         else:
-            return xa_air_pwf_walk(head(rr), blocks, preds, irr, tail(rr), wsite, nth(0, w2), [nth(0, fl2), None, nth(2, fl2), nth(3, fl2), nth(4, fl2)], dom, {}, ev, ro_fns)
+            return xa_air_pwf_walk(head(rr), blocks, preds, irr, tail(rr), wsite, nth(0, w2), [nth(0, fl2), None, nth(2, fl2), nth(3, fl2), nth(4, fl2)], dom, {}, ev, ro_fns, da)
 
 # Flag records `recs` with every forwarded incoming flag that no record of `names` defines replaced by 0 (a
 # first-walk flag that the second walk did not recreate; a 0 always runs the checks).

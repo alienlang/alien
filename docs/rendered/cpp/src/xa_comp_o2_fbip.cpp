@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 145 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 165 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -449,11 +449,24 @@ template <typename M, typename K> inline bool al_has(const M& m, const K& k) {
     return false;
   } else { (void)m; (void)k; return false; }
 }
+template <typename M, typename K> inline auto al_del(const M& m, const K& k) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    DM r = m; r.erase(static_cast<typename DM::key_type>(k)); return r;
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_del(*mp, k);
+    return AlMap{};
+  } else { (void)m; (void)k; return AlMap{}; }
+}
 [[noreturn]] inline AlVal al_big_int(const char* s) { throw std::overflow_error(std::string("Alien integer literal ") + s + " exceeds the C++20 view's 64-bit range"); }
 template <typename C> inline auto al_reverse(const C& xs) {
   using D = std::decay_t<C>;
   if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
   else return AlVal(xs);
+}
+inline std::string al_string_downcase(std::string s) {
+  for (char& c : s) { if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32); }
+  return s;
 }
 
 [[nodiscard]] AlVal xa_o2_lin_if(auto args, auto tail, auto active, auto shad, auto rem, auto fname, auto arity, auto k, auto has_reuse);
@@ -470,6 +483,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] AlVal xa_o2_rlin_push_case3(auto cls, auto shad, auto lshad, auto stk);
 [[nodiscard]] AlVal xa_o2_rlin_scan_letstar(auto bnds, auto shad, auto lshad, auto stk);
 [[nodiscard]] AlVal xa_o2_rlin_self_checks(auto ak, auto others, auto active, auto shad);
+[[nodiscard]] AlVal xa_o2_sra_batch_rw_eval(auto expr, auto imm, auto op, auto kstk, auto sra_env);
+[[nodiscard]] AlVal xa_o2_sra_batch_rw_cont(auto val, auto kstk, auto sra_env);
 
 /// Pushes a sequence onto the FBIP linear-spine verifier stack, passing `tail` only to the final expression.
 [[nodiscard]] AlVal xa_o2_lin_push_seq(auto xs, auto tail, auto active, auto shad, auto stk) {
@@ -6020,6 +6035,1204 @@ template <typename C> inline auto al_reverse(const C& xs) {
       }();
       return xa_air_uiv2_collect_fix_ops(iv, al_fx_add(i, int64_t{1}), n, m2);
     }
+  }
+}
+
+/// Count occurrences of each bound variable name in parallel `let` binding list `bnds` in O(N).
+// !unique: m: !map, -> !map
+[[nodiscard]] AlMap xa_o2_let_bnd_counts(auto bnds, AlMap m) {
+  if (al_is_null(bnds)) {
+    return m;
+  } else {
+    const auto b0 = al_head(bnds);
+    if (al_is_null(al_is_pair(b0)) ||
+      al_is_null(al_is_pair(al_tail(b0))) ||
+      al_is_null(al_is_sym(xa_mac_bnd_var(b0)))) {
+      return xa_o2_let_bnd_counts(al_tail(bnds), m);
+    } else {
+      const auto bnm = al_str(xa_mac_bnd_var(b0));
+      const auto c = al_get(m, bnm);
+      return xa_o2_let_bnd_counts(
+        al_tail(bnds),
+        al_put(m, bnm, al_if(al_is_null(c), [&]() { return int64_t{1}; }, [&]() { return al_fx_add(c, int64_t{1}); }))
+      );
+    }
+  }
+}
+
+/// True when `nm` occurs more than once in `bcnt`, or occurs at all when `nm != self`.
+// local
+[[nodiscard]] AlVal xa_o2_let_other_in_bcnt_p(auto bcnt, auto self, auto nm) {
+  const auto c = al_get(bcnt, nm);
+  return al_and(
+    (!al_is_null(c)),
+    [&]() -> AlVal {
+      return (al_equal(nm, self) ? (c > int64_t{1}) : true);
+    }
+  );
+}
+
+/// True when no watched variable in `ws` (other than `self`) is bound by the enclosing parallel `let` (`bcnt`).
+// local
+[[nodiscard]] AlVal xa_o2_let_watched_clean_p(auto ws, auto self, auto bcnt) {
+  if (al_is_null(ws)) {
+    return true;
+  } else if (al_truthy(xa_o2_let_other_in_bcnt_p(bcnt, self, al_head(ws)))) {
+    return nullptr;
+  } else {
+    return xa_o2_let_watched_clean_p(al_tail(ws), self, bcnt);
+  }
+}
+
+/// Build forward list of booleans `spure[k]` (true when every binding RHS strictly after `k` is trap-free pure).
+// local
+[[nodiscard]] AlVal xa_o2_let_suffix_pure(auto rbnds, auto cur_pure, auto shad, auto acc) {
+  if (al_is_null(rbnds)) {
+    return acc;
+  } else {
+    const auto rhs = al_nth(int64_t{1}, al_head(rbnds));
+    const auto p1 = al_and(cur_pure, [&]() -> AlVal { return xa_o2_trapfree_pure_p(rhs, shad); });
+    return xa_o2_let_suffix_pure(al_tail(rbnds), p1, shad, al_cons(cur_pure, acc));
+  }
+}
+
+/// Single-pass O(N) collector building `(avail . cpenv)` for parallel `let` top-down body copy-prop and CSE.
+// local
+[[nodiscard]] AlVal xa_o2_let_td_scan(auto bnds, auto sffi, auto cex, auto bcnt, auto avail, auto cpenv, auto mset, auto globs, auto shad, auto otenv, auto ctxinfo) {
+  if (al_is_null(bnds)) {
+    return al_cons(avail, cpenv);
+  } else {
+    const auto b = al_head(bnds);
+    const auto bnm = al_str(xa_mac_bnd_var(b));
+    const auto rhs = al_nth(int64_t{1}, b);
+    const auto keep = al_or(
+      al_is_pair(al_head(b)),
+      [&]() -> AlVal {
+        return xa_o2_let_other_in_bcnt_p(bcnt, bnm, bnm);
+      }
+    );
+    const auto rnm = al_if(al_truthy(keep), [&]() { return nullptr; }, [&]() { return xa_o2_copy_prop_sym_name(rhs); });
+    const auto cp_ok = al_and(
+      al_is_null(keep),
+      [&]() -> AlVal {
+        return al_and(
+          al_is_null(xa_o2_uniq_sym_p(rhs, ctxinfo)),
+          [&]() -> AlVal {
+            return al_and(
+              al_is_null(xa_sb_has_p(bnm, mset)),
+              [&]() -> AlVal {
+                return al_and(
+                  xa_o2_copy_prop_rhs_p(rhs, bnm, mset, globs, xa_sb_has_p("t", shad), shad),
+                  [&]() -> AlVal {
+                    return (al_is_null(rnm) || (!(al_truthy(xa_o2_let_other_in_bcnt_p(bcnt, bnm, rnm)))));
+                  }
+                );
+              }
+            );
+          }
+        );
+      }
+    );
+    const auto cpenv1 = al_if(al_truthy(cp_ok), [&]() { return al_put(cpenv, bnm, std::vector<AlVal>{rhs, int64_t{0}, rnm, int64_t{0}}); }, [&]() { return cpenv; });
+    const auto ck = al_if((al_truthy(keep) || al_truthy(cp_ok) || (al_len(cex) == int64_t{0})), [&]() { return nullptr; }, [&]() { return xa_o2_cse_flat_key(rhs); });
+    const auto watched = [&]() -> AlVal {
+      if (al_is_null(ck) ||
+        (!(al_has(cex, ck))) ||
+        al_has(avail, ck) ||
+        al_equal(bnm, "nil") ||
+        al_equal(bnm, "t") ||
+        (!(al_is_null(xa_sb_has_p(bnm, mset)))) ||
+        (!(al_is_null(xa_sb_get(al_string_downcase(bnm), globs))))) {
+        return nullptr;
+      } else {
+        const auto opname = al_str(al_head(rhs));
+        const auto args = al_tail(rhs);
+        const auto argc = xa_list_len(args);
+        if (al_equal(opname, bnm) ||
+          al_is_null(xa_o2_cse_op_ok_p(opname, args, argc, shad, otenv, mset, ctxinfo)) ||
+          ((!al_is_null(ctxinfo)) &&
+            (!(al_is_null(xa_sb_get_val(opname, al_nth(int64_t{1}, ctxinfo))))) &&
+            (al_is_null(sffi) || al_truthy(al_head(sffi))))) {
+          return nullptr;
+        } else {
+          const auto ai = xa_o2_cse_args_info(args, bnm, otenv, shad, mset, globs, al_list(bnm, opname));
+          if ((!al_is_null(ai)) && al_truthy(xa_o2_let_watched_clean_p(al_tail(ai), bnm, bcnt))) {
+            return al_tail(ai);
+          } else {
+            return nullptr;
+          }
+        }
+      }
+    }();
+    return xa_o2_let_td_scan(
+      al_tail(bnds),
+      al_if(al_is_null(sffi), [&]() { return nullptr; }, [&]() { return al_tail(sffi); }),
+      cex,
+      bcnt,
+      al_if(al_is_null(watched), [&]() { return avail; }, [&]() { return al_put(avail, ck, al_list(bnm, rhs, xa_o2_cse_td_snap(watched, AlMap{}, nullptr))); }),
+      cpenv1,
+      mset,
+      globs,
+      shad,
+      otenv,
+      ctxinfo
+    );
+  }
+}
+
+/// Explicit-stack symbol collector building an O(1)-lookup `!map` of all existing symbols in scope for batch SRA.
+// local
+[[nodiscard]] AlVal xa_o2_sra_used_map_loop(auto stk, auto acc) {
+  if (al_is_null(stk)) {
+    return acc;
+  } else {
+    const auto x = al_head(stk);
+    const auto rem = al_tail(stk);
+    if (al_is_sym(x)) {
+      return xa_o2_sra_used_map_loop(rem, al_put(acc, al_str(x), true));
+    } else if (al_is_pair(x)) {
+      return xa_o2_sra_used_map_loop(al_cons(al_head(x), al_cons(al_tail(x), rem)), acc);
+    } else {
+      return xa_o2_sra_used_map_loop(rem, acc);
+    }
+  }
+}
+
+/// Allocates a fresh `__sra_<ctr>` temporary symbol disjoint from `used` (`!map`), `eshad`, `funs`, and `globs`.
+// local
+[[nodiscard]] AlVal xa_o2_sra_fresh_sym_m(int64_t ctr, auto used, auto eshad, auto funs, auto globs) {
+  const auto nm = al_cat("__sra_", al_str(ctr));
+  if (al_has(used, nm) ||
+    (!(al_is_null(xa_sb_has_p(nm, eshad)))) ||
+    (!(al_is_null(xa_sb_get(nm, funs)))) ||
+    (!(al_is_null(xa_sb_get(nm, globs)))) ||
+    (!(al_is_null(xa_sb_get(al_string_downcase(nm), globs))))) {
+    return xa_o2_sra_fresh_sym_m(al_fx_add(ctr, int64_t{1}), used, eshad, funs, globs);
+  } else {
+    return al_cons(al_sym(nm), al_cons(al_fx_add(ctr, int64_t{1}), al_put(used, nm, true)));
+  }
+}
+
+/// Allocates one `__sra_<n>` binding per element in `elems`, threading `(ctr, used)` monotonically in O(1) amortized.
+// local
+[[nodiscard]] AlVal xa_o2_sra_mk_syms_m(auto elems, int64_t ctr, auto used, auto eshad, auto funs, auto globs, auto syms_acc, auto rev_bnds) {
+  if (al_is_null(elems)) {
+    return al_list(al_reverse(syms_acc), rev_bnds, ctr, used);
+  } else {
+    const auto fr = xa_o2_sra_fresh_sym_m(ctr, used, eshad, funs, globs);
+    const auto s = al_head(fr);
+    const auto nctr = al_head(al_tail(fr));
+    const auto nused = al_tail(al_tail(fr));
+    return xa_o2_sra_mk_syms_m(
+      al_tail(elems),
+      nctr,
+      nused,
+      eshad,
+      funs,
+      globs,
+      al_cons(s, syms_acc),
+      al_cons(al_list(s, al_head(elems)), rev_bnds)
+    );
+  }
+}
+
+/// Single-pass O(|body|) non-escape validator for all parallel-`let` SRA candidates in `cands` (`vname -> spec`).
+// local
+[[nodiscard]] AlVal xa_o2_sra_batch_check(auto stk, auto cands) {
+  if (al_is_null(stk) || (al_len(cands) == int64_t{0})) {
+    return cands;
+  } else {
+    const auto it = al_head(stk);
+    const auto rem = al_tail(stk);
+    const auto expr = al_nth(int64_t{0}, it);
+    const auto imm = al_nth(int64_t{1}, it);
+    const auto op = al_nth(int64_t{2}, it);
+    const auto in_lam = al_nth(int64_t{3}, it);
+    if (al_is_sym(expr)) {
+      const auto nm = al_str(expr);
+      return xa_o2_sra_batch_check(
+        rem,
+        al_if((al_has(cands, nm) && al_is_null(xa_sb_has_p(nm, imm))), [&]() { return al_del(cands, nm); }, [&]() { return cands; })
+      );
+    } else if (al_is_null(al_is_pair(expr))) {
+      return xa_o2_sra_batch_check(rem, cands);
+    } else {
+      const auto hd = al_head(expr);
+      const auto args = al_tail(expr);
+      if (al_is_null(al_is_sym(hd))) {
+        return xa_o2_sra_batch_check(xa_o2_tf_push_xs(expr, imm, op, in_lam, rem), cands);
+      } else {
+        const auto hn = al_str(hd);
+        if (al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit")) {
+          return xa_o2_sra_batch_check(rem, cands);
+        } else if (al_has(cands, hn) && al_is_null(xa_sb_has_p(hn, imm))) {
+          return xa_o2_sra_batch_check(xa_o2_tf_push_xs(args, imm, op, in_lam, rem), al_del(cands, hn));
+        } else if (al_equal(hn, "lambda")) {
+          if (al_is_null(al_is_pair(args)) || al_is_null(xa_o2_sc_all_syms_p(al_head(args)))) {
+            return AlMap{};
+          } else {
+            const auto nimm = xa_sym_set_add_list(al_head(args), imm);
+            const auto nop = xa_sym_set_add_list(al_head(args), op);
+            return xa_o2_sra_batch_check(xa_o2_tf_push_xs(al_tail(args), nimm, nop, true, rem), cands);
+          }
+        } else if (al_equal(hn, "let")) {
+          if (al_is_null(al_is_pair(args)) ||
+            al_is_null(al_is_pair(al_tail(args))) ||
+            al_is_null(xa_o2_sc_let_bnds_ok_p(al_head(args)))) {
+            return AlMap{};
+          } else {
+            const auto bnds = al_head(args);
+            const auto bnames = xa_cap_let_names(bnds, nullptr);
+            const auto nimm = xa_sym_set_add_list(bnames, imm);
+            const auto nop = xa_sym_set_add_list(bnames, op);
+            const auto s1 = xa_o2_tf_push_xs(al_tail(args), nimm, nop, in_lam, rem);
+            return xa_o2_sra_batch_check(
+              xa_o2_tf_push_xs(xa_o2_collect_rhss(bnds, nullptr), imm, op, in_lam, s1),
+              cands
+            );
+          }
+        } else if (al_equal(hn, "let*")) {
+          if (al_is_null(al_is_pair(args)) || al_is_null(al_is_pair(al_tail(args)))) {
+            return AlMap{};
+          } else {
+            const auto lr = xa_o2_sra_letstar_chk(al_head(args), al_tail(args), imm, op, in_lam, rem);
+            if (al_is_null(lr)) {
+              return AlMap{};
+            } else {
+              return xa_o2_sra_batch_check(al_tail(lr), cands);
+            }
+          }
+        } else if (al_equal(hn, "mv-let")) {
+          if (al_is_null(al_is_pair(args)) ||
+            al_is_null(al_is_pair(al_tail(args))) ||
+            al_is_null(al_is_pair(al_tail(al_tail(args)))) ||
+            al_is_null(xa_o2_sc_all_syms_p(al_head(args)))) {
+            return AlMap{};
+          } else {
+            const auto nimm = xa_sym_set_add_list(al_head(args), imm);
+            const auto nop = xa_sym_set_add_list(al_head(args), op);
+            const auto s1 = xa_o2_tf_push_xs(al_tail(al_tail(args)), nimm, nop, in_lam, rem);
+            return xa_o2_sra_batch_check(
+              al_cons(al_list(al_nth(int64_t{1}, args), imm, op, in_lam), s1),
+              cands
+            );
+          }
+        } else if (al_equal(hn, "cond")) {
+          return xa_o2_sra_batch_check(xa_o2_sra_push_cond_chk(args, imm, op, in_lam, rem), cands);
+        } else if (al_equal(hn, "case")) {
+          if (al_is_null(al_is_pair(args)) || al_is_null(al_is_pair(al_tail(args)))) {
+            return AlMap{};
+          } else {
+            return xa_o2_sra_batch_check(
+              al_cons(al_list(al_head(args), imm, op, in_lam), xa_o2_sra_push_case_chk(al_tail(args), imm, op, in_lam, rem)),
+              cands
+            );
+          }
+        } else if (al_equal(hn, "__xa_setq")) {
+          if (al_is_null(al_is_pair(args)) ||
+            al_is_null(al_is_sym(al_head(args))) ||
+            al_is_null(al_is_pair(al_tail(args)))) {
+            return AlMap{};
+          } else {
+            const auto sn = al_str(al_head(args));
+            const auto c1 = al_if((al_has(cands, sn) && al_is_null(xa_sb_has_p(sn, imm))), [&]() { return al_del(cands, sn); }, [&]() { return cands; });
+            return xa_o2_sra_batch_check(xa_o2_tf_push_xs(al_tail(args), imm, op, in_lam, rem), c1);
+          }
+        } else {
+          const auto argc = xa_list_len(args);
+          const auto a0 = al_if(al_is_pair(args), [&]() { return al_head(args); }, [&]() { return nullptr; });
+          const auto a0n = al_if(al_is_sym(a0), [&]() { return al_str(a0); }, [&]() { return nullptr; });
+          const auto sp = al_if(((!al_is_null(a0n)) && al_is_null(in_lam) && al_is_null(xa_sb_has_p(a0n, imm))), [&]() { return al_get(cands, a0n); }, [&]() { return nullptr; });
+          if ((!al_is_null(sp)) && al_equal(hn, "if") && ((argc == int64_t{2}) || (argc == int64_t{3}))) {
+            return xa_o2_sra_batch_check(xa_o2_tf_push_xs(al_tail(args), imm, op, in_lam, rem), cands);
+          } else if ((!al_is_null(sp)) &&
+            al_is_null(xa_o2_shadowed_p(hn, op)) &&
+            al_truthy(xa_o2_sra_valid_read_p(
+              al_nth(int64_t{0}, sp),
+              al_nth(int64_t{1}, sp),
+              al_nth(int64_t{2}, sp),
+              al_nth(int64_t{2}, sp),
+              hn,
+              args,
+              argc
+            ))) {
+            return xa_o2_sra_batch_check(rem, cands);
+          } else {
+            return xa_o2_sra_batch_check(xa_o2_tf_push_xs(args, imm, op, in_lam, rem), cands);
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Explicit-stack list driver for single-pass batch SRA rewriting across `sra-env` (`vname -> (kind minidx nlen syms)`).
+// local
+[[nodiscard]] AlVal xa_o2_sra_batch_rw_list(auto xs, auto imm, auto op, auto kstk, auto sra_env) {
+  if (al_is_null(xs)) {
+    return xa_o2_sra_batch_rw_cont(nullptr, kstk, sra_env);
+  } else {
+    return xa_o2_sra_batch_rw_eval(
+      al_head(xs),
+      imm,
+      op,
+      al_cons(al_list(int64_t{0}, nullptr, al_tail(xs), imm, op), kstk),
+      sra_env
+    );
+  }
+}
+
+/// Explicit-stack batch SRA rewriter processing `case` clause bodies.
+// local
+[[nodiscard]] AlVal xa_o2_sra_batch_rw_clauses(auto cls, auto imm, auto op, auto kstk, auto sra_env) {
+  if (al_is_null(cls)) {
+    return xa_o2_sra_batch_rw_cont(nullptr, kstk, sra_env);
+  } else {
+    const auto cl0 = al_head(cls);
+    return xa_o2_sra_batch_rw_list(
+      al_tail(cl0),
+      imm,
+      op,
+      al_cons(al_list(int64_t{4}, nullptr, al_tail(cls), al_head(cl0), imm, op), kstk),
+      sra_env
+    );
+  }
+}
+
+/// Explicit-stack batch SRA rewriter threading shadow sets across `let*` bindings and body.
+// local
+[[nodiscard]] AlVal xa_o2_sra_batch_rw_letstar(auto bnds, auto body, auto imm, auto op, auto kstk, auto sra_env) {
+  if (al_is_null(bnds)) {
+    return xa_o2_sra_batch_rw_list(
+      body,
+      imm,
+      op,
+      al_cons(al_list(int64_t{1}, al_list(al_sym("let*"), nullptr)), kstk),
+      sra_env
+    );
+  } else {
+    const auto b0 = al_head(bnds);
+    return xa_o2_sra_batch_rw_eval(
+      al_nth(int64_t{1}, b0),
+      imm,
+      op,
+      al_cons(al_list(
+        int64_t{2},
+        al_sym("let*"),
+        nullptr,
+        al_tail(bnds),
+        body,
+        al_head(b0),
+        imm,
+        op,
+        true
+      ), kstk),
+      sra_env
+    );
+  }
+}
+
+/// Single-pass O(|body|) batch SRA AST rewriter replacing field reads and `(if v ...)` tests for all `sra-env` vars.
+// local
+[[nodiscard]] AlVal xa_o2_sra_batch_rw_eval(auto expr, auto imm, auto op, auto kstk, auto sra_env) {
+  if (al_is_null(al_is_pair(expr))) {
+    return xa_o2_sra_batch_rw_cont(expr, kstk, sra_env);
+  } else {
+    const auto hd = al_head(expr);
+    const auto args = al_tail(expr);
+    if (al_is_null(al_is_sym(hd))) {
+      return xa_o2_sra_batch_rw_list(expr, imm, op, kstk, sra_env);
+    } else {
+      const auto hn = al_str(hd);
+      if (al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit")) {
+        return xa_o2_sra_batch_rw_cont(expr, kstk, sra_env);
+      } else {
+        const auto argc = xa_list_len(args);
+        const auto a0 = al_if(al_is_pair(args), [&]() { return al_head(args); }, [&]() { return nullptr; });
+        const auto a0n = al_if(al_is_sym(a0), [&]() { return al_str(a0); }, [&]() { return nullptr; });
+        const auto ent = al_if(((!al_is_null(a0n)) && al_is_null(xa_sb_has_p(a0n, imm))), [&]() { return al_get(sra_env, a0n); }, [&]() { return nullptr; });
+        if ((!al_is_null(ent)) &&
+          al_is_null(xa_o2_shadowed_p(hn, op)) &&
+          al_truthy(xa_o2_sra_valid_read_p(
+            al_nth(int64_t{0}, ent),
+            al_nth(int64_t{1}, ent),
+            al_nth(int64_t{2}, ent),
+            al_nth(int64_t{2}, ent),
+            hn,
+            args,
+            argc
+          ))) {
+          return xa_o2_sra_batch_rw_cont(
+            xa_o2_sra_repl_val(
+              hn,
+              args,
+              al_nth(int64_t{0}, ent),
+              al_nth(int64_t{2}, ent),
+              al_nth(int64_t{3}, ent)
+            ),
+            kstk,
+            sra_env
+          );
+        } else if ((!al_is_null(ent)) && al_equal(hn, "if") && ((argc == int64_t{2}) || (argc == int64_t{3}))) {
+          return xa_o2_sra_batch_rw_list(
+            al_tail(args),
+            imm,
+            op,
+            al_cons(al_list(int64_t{1}, al_list(al_sym("if"), al_list(al_sym("quote"), true))), kstk),
+            sra_env
+          );
+        } else if (al_equal(hn, "let")) {
+          const auto bnds = al_head(args);
+          if (al_is_null(bnds)) {
+            return xa_o2_sra_batch_rw_list(
+              al_tail(args),
+              imm,
+              op,
+              al_cons(al_list(int64_t{1}, al_list(hd, nullptr)), kstk),
+              sra_env
+            );
+          } else {
+            const auto b0 = al_head(bnds);
+            return xa_o2_sra_batch_rw_eval(
+              al_nth(int64_t{1}, b0),
+              imm,
+              op,
+              al_cons(al_list(
+                int64_t{2},
+                hd,
+                nullptr,
+                al_tail(bnds),
+                al_tail(args),
+                al_head(b0),
+                imm,
+                op,
+                nullptr
+              ), kstk),
+              sra_env
+            );
+          }
+        } else if (al_equal(hn, "let*")) {
+          return xa_o2_sra_batch_rw_letstar(al_head(args), al_tail(args), imm, op, kstk, sra_env);
+        } else if (al_equal(hn, "cond")) {
+          if (al_is_null(args)) {
+            return xa_o2_sra_batch_rw_cont(al_list(hd), kstk, sra_env);
+          } else {
+            return xa_o2_sra_batch_rw_list(
+              al_head(args),
+              imm,
+              op,
+              al_cons(al_list(int64_t{3}, nullptr, al_tail(args), imm, op), al_cons(al_list(int64_t{1}, al_list(hd)), kstk)),
+              sra_env
+            );
+          }
+        } else if (al_equal(hn, "case")) {
+          return xa_o2_sra_batch_rw_eval(
+            al_head(args),
+            imm,
+            op,
+            al_cons(al_list(int64_t{5}, hd, al_tail(args), imm, op), kstk),
+            sra_env
+          );
+        } else if (al_equal(hn, "mv-let")) {
+          const auto vars = al_head(args);
+          const auto nimm = xa_sym_set_add_list(vars, imm);
+          const auto nop = xa_sym_set_add_list(vars, op);
+          return xa_o2_sra_batch_rw_eval(
+            al_nth(int64_t{1}, args),
+            imm,
+            op,
+            al_cons(al_list(int64_t{8}, vars, al_tail(al_tail(args)), nimm, nop), kstk),
+            sra_env
+          );
+        } else if (al_equal(hn, "lambda")) {
+          const auto nimm = xa_sym_set_add_list(al_head(args), imm);
+          const auto nop = xa_sym_set_add_list(al_head(args), op);
+          return xa_o2_sra_batch_rw_list(
+            al_tail(args),
+            nimm,
+            nop,
+            al_cons(al_list(int64_t{1}, al_list(hd, al_head(args))), kstk),
+            sra_env
+          );
+        } else if (al_equal(hn, "__xa_setq")) {
+          return xa_o2_sra_batch_rw_list(
+            al_tail(args),
+            imm,
+            op,
+            al_cons(al_list(int64_t{1}, al_list(hd, al_head(args))), kstk),
+            sra_env
+          );
+        } else {
+          return xa_o2_sra_batch_rw_list(
+            args,
+            imm,
+            op,
+            al_cons(al_list(int64_t{1}, al_list(hd)), kstk),
+            sra_env
+          );
+        }
+      }
+    }
+  }
+}
+
+/// Continuation handler for `xa-o2-sra-batch-rw-eval` rebuilding rewritten forms after batch scalar replacement.
+// local
+[[nodiscard]] AlVal xa_o2_sra_batch_rw_cont(auto val, auto kstk, auto sra_env) {
+  if (al_is_null(kstk)) {
+    return val;
+  } else {
+    const auto fr = al_head(kstk);
+    const auto rem = al_tail(kstk);
+    const auto fk = al_head(fr);
+    if (fk == int64_t{0}) {
+      const auto ndone = al_cons(val, al_nth(int64_t{1}, fr));
+      const auto todo = al_nth(int64_t{2}, fr);
+      if (al_is_null(todo)) {
+        return xa_o2_sra_batch_rw_cont(al_reverse(ndone), rem, sra_env);
+      } else {
+        return xa_o2_sra_batch_rw_eval(
+          al_head(todo),
+          al_nth(int64_t{3}, fr),
+          al_nth(int64_t{4}, fr),
+          al_cons(al_list(
+            int64_t{0},
+            ndone,
+            al_tail(todo),
+            al_nth(int64_t{3}, fr),
+            al_nth(int64_t{4}, fr)
+          ), rem),
+          sra_env
+        );
+      }
+    } else if (fk == int64_t{1}) {
+      return xa_o2_sra_batch_rw_cont(xa_append_fast(al_nth(int64_t{1}, fr), val), rem, sra_env);
+    } else if (fk == int64_t{2}) {
+      const auto hd = al_nth(int64_t{1}, fr);
+      const auto vsym = al_nth(int64_t{5}, fr);
+      const auto ndone = al_cons(al_list(vsym, val), al_nth(int64_t{2}, fr));
+      const auto btodo = al_nth(int64_t{3}, fr);
+      const auto body = al_nth(int64_t{4}, fr);
+      const auto cimm = al_nth(int64_t{6}, fr);
+      const auto cop = al_nth(int64_t{7}, fr);
+      const auto isstar = al_nth(int64_t{8}, fr);
+      const auto bnm = al_str(xa_mac_bnd_var(al_list(vsym, nullptr)));
+      const auto nimm = al_if(al_truthy(isstar), [&]() { return xa_avl_put(bnm, true, cimm); }, [&]() { return cimm; });
+      const auto nop = al_if(al_truthy(isstar), [&]() { return xa_avl_put(bnm, true, cop); }, [&]() { return cop; });
+      if (al_is_null(btodo)) {
+        const auto rbnds = al_reverse(ndone);
+        const auto bnames = xa_cap_let_names(rbnds, nullptr);
+        const auto fimm = al_if(al_truthy(isstar), [&]() { return nimm; }, [&]() { return xa_sym_set_add_list(bnames, cimm); });
+        const auto fop = al_if(al_truthy(isstar), [&]() { return nop; }, [&]() { return xa_sym_set_add_list(bnames, cop); });
+        return xa_o2_sra_batch_rw_list(
+          body,
+          fimm,
+          fop,
+          al_cons(al_list(int64_t{1}, al_list(hd, rbnds)), rem),
+          sra_env
+        );
+      } else {
+        const auto bn = al_head(btodo);
+        return xa_o2_sra_batch_rw_eval(
+          al_nth(int64_t{1}, bn),
+          nimm,
+          nop,
+          al_cons(al_list(int64_t{2}, hd, ndone, al_tail(btodo), body, al_head(bn), nimm, nop, isstar), rem),
+          sra_env
+        );
+      }
+    } else if (fk == int64_t{3}) {
+      const auto ndone = al_cons(val, al_nth(int64_t{1}, fr));
+      const auto todo = al_nth(int64_t{2}, fr);
+      if (al_is_null(todo)) {
+        return xa_o2_sra_batch_rw_cont(al_reverse(ndone), rem, sra_env);
+      } else {
+        return xa_o2_sra_batch_rw_list(
+          al_head(todo),
+          al_nth(int64_t{3}, fr),
+          al_nth(int64_t{4}, fr),
+          al_cons(al_list(
+            int64_t{3},
+            ndone,
+            al_tail(todo),
+            al_nth(int64_t{3}, fr),
+            al_nth(int64_t{4}, fr)
+          ), rem),
+          sra_env
+        );
+      }
+    } else if (fk == int64_t{4}) {
+      const auto ndone = al_cons(al_cons(al_nth(int64_t{3}, fr), val), al_nth(int64_t{1}, fr));
+      const auto todo = al_nth(int64_t{2}, fr);
+      if (al_is_null(todo)) {
+        return xa_o2_sra_batch_rw_cont(al_reverse(ndone), rem, sra_env);
+      } else {
+        const auto nxt = al_head(todo);
+        return xa_o2_sra_batch_rw_list(
+          al_tail(nxt),
+          al_nth(int64_t{4}, fr),
+          al_nth(int64_t{5}, fr),
+          al_cons(al_list(
+            int64_t{4},
+            ndone,
+            al_tail(todo),
+            al_head(nxt),
+            al_nth(int64_t{4}, fr),
+            al_nth(int64_t{5}, fr)
+          ), rem),
+          sra_env
+        );
+      }
+    } else if (fk == int64_t{5}) {
+      return xa_o2_sra_batch_rw_clauses(
+        al_nth(int64_t{2}, fr),
+        al_nth(int64_t{3}, fr),
+        al_nth(int64_t{4}, fr),
+        al_cons(al_list(int64_t{1}, al_list(al_nth(int64_t{1}, fr), val)), rem),
+        sra_env
+      );
+    } else {
+      return xa_o2_sra_batch_rw_list(
+        al_nth(int64_t{2}, fr),
+        al_nth(int64_t{3}, fr),
+        al_nth(int64_t{4}, fr),
+        al_cons(al_list(int64_t{1}, al_list(al_sym("mv-let"), al_nth(int64_t{1}, fr), val)), rem),
+        sra_env
+      );
+    }
+  }
+}
+
+/// Single-pass O(N) pre-filter: drops unused trap-free pure/copy-prop bindings BEFORE SRA and collects SRA candidates.
+// local
+[[nodiscard]] AlVal xa_o2_let_filter_cands(auto bnds, auto bcnt, auto fvs, auto mset, auto globs, auto shad, auto otenv, auto osf, auto ctxinfo, auto kept, auto live_cands, auto dead_sra) {
+  if (al_is_null(bnds)) {
+    return al_list(al_reverse(kept), live_cands, dead_sra);
+  } else {
+    const auto b = al_head(bnds);
+    const auto vname = al_str(xa_mac_bnd_var(b));
+    const auto rhs = al_nth(int64_t{1}, b);
+    const auto keep = al_or(
+      al_is_pair(al_head(b)),
+      [&]() -> AlVal {
+        return xa_o2_let_other_in_bcnt_p(bcnt, vname, vname);
+      }
+    );
+    const auto used_p = al_has(fvs, vname);
+    const auto mut_p = (!(al_is_null(xa_sb_has_p(vname, mset))));
+    const auto rnm = al_if((al_truthy(keep) || al_truthy(used_p) || al_truthy(mut_p)), [&]() { return nullptr; }, [&]() { return xa_o2_copy_prop_sym_name(rhs); });
+    const auto dead_pure = al_and(
+      al_is_null(keep),
+      [&]() -> AlVal {
+        return al_and(
+          (!al_truthy(used_p)),
+          [&]() -> AlVal {
+            return al_and(
+              (!al_truthy(mut_p)),
+              [&]() -> AlVal {
+                return al_or(
+                  al_and(
+                    al_is_null(xa_o2_uniq_sym_p(rhs, ctxinfo)),
+                    [&]() -> AlVal {
+                      return al_and(
+                        xa_o2_copy_prop_rhs_p(rhs, vname, mset, globs, xa_sb_has_p("t", shad), shad),
+                        [&]() -> AlVal {
+                          return (al_is_null(rnm) || (!(al_truthy(xa_o2_let_other_in_bcnt_p(bcnt, vname, rnm)))));
+                        }
+                      );
+                    }
+                  ),
+                  [&]() -> AlVal {
+                    return xa_o2_tf_pure_in_p(rhs, shad, otenv, osf, mset, ctxinfo);
+                  }
+                );
+              }
+            );
+          }
+        );
+      }
+    );
+    if (al_truthy(dead_pure)) {
+      return xa_o2_let_filter_cands(
+        al_tail(bnds),
+        bcnt,
+        fvs,
+        mset,
+        globs,
+        shad,
+        otenv,
+        osf,
+        ctxinfo,
+        kept,
+        live_cands,
+        dead_sra
+      );
+    } else {
+      const auto sp = al_if((al_truthy(keep) || al_truthy(mut_p)), [&]() { return nullptr; }, [&]() { return xa_o2_sra_rhs_spec(rhs, shad, otenv, mset, ctxinfo); });
+      if (al_is_null(sp)) {
+        return xa_o2_let_filter_cands(
+          al_tail(bnds),
+          bcnt,
+          fvs,
+          mset,
+          globs,
+          shad,
+          otenv,
+          osf,
+          ctxinfo,
+          al_cons(b, kept),
+          live_cands,
+          dead_sra
+        );
+      } else if (al_truthy(used_p)) {
+        return xa_o2_let_filter_cands(
+          al_tail(bnds),
+          bcnt,
+          fvs,
+          mset,
+          globs,
+          shad,
+          otenv,
+          osf,
+          ctxinfo,
+          al_cons(b, kept),
+          al_put(live_cands, vname, sp),
+          dead_sra
+        );
+      } else {
+        return xa_o2_let_filter_cands(
+          al_tail(bnds),
+          bcnt,
+          fvs,
+          mset,
+          globs,
+          shad,
+          otenv,
+          osf,
+          ctxinfo,
+          al_cons(b, kept),
+          live_cands,
+          al_put(dead_sra, vname, sp)
+        );
+      }
+    }
+  }
+}
+
+/// Single-pass O(N) binder expansion replacing approved SRA candidates with monotonically fresh `__sra_*` bindings.
+// local
+[[nodiscard]] AlVal xa_o2_let_expand_sra(auto bnds, auto ok_live, auto dead_sra, int64_t ctr, auto used, auto bshad, auto funs, auto globs, auto sra_env, auto kept) {
+  if (al_is_null(bnds)) {
+    return al_cons(al_reverse(kept), sra_env);
+  } else {
+    const auto b = al_head(bnds);
+    const auto vname = al_str(xa_mac_bnd_var(b));
+    const auto lsp = al_get(ok_live, vname);
+    const auto dsp = al_if(al_is_null(lsp), [&]() { return al_get(dead_sra, vname); }, [&]() { return nullptr; });
+    const auto sp = al_if((!al_is_null(lsp)), [&]() { return lsp; }, [&]() { return dsp; });
+    if (al_is_null(sp)) {
+      return xa_o2_let_expand_sra(
+        al_tail(bnds),
+        ok_live,
+        dead_sra,
+        ctr,
+        used,
+        bshad,
+        funs,
+        globs,
+        sra_env,
+        al_cons(b, kept)
+      );
+    } else {
+      const auto mk = xa_o2_sra_mk_syms_m(
+        al_nth(int64_t{3}, sp),
+        ctr,
+        used,
+        bshad,
+        funs,
+        globs,
+        nullptr,
+        nullptr
+      );
+      const auto syms = al_nth(int64_t{0}, mk);
+      const auto rev_bnds = al_nth(int64_t{1}, mk);
+      const auto nctr = al_nth(int64_t{2}, mk);
+      const auto nused = al_nth(int64_t{3}, mk);
+      const auto env1 = al_if(al_is_null(lsp), [&]() { return sra_env; }, [&]() { return al_put(sra_env, vname, al_list(al_nth(int64_t{0}, sp), al_nth(int64_t{1}, sp), al_nth(int64_t{2}, sp), syms)); });
+      return xa_o2_let_expand_sra(
+        al_tail(bnds),
+        ok_live,
+        dead_sra,
+        nctr,
+        nused,
+        bshad,
+        funs,
+        globs,
+        env1,
+        xa_append_fast(rev_bnds, kept)
+      );
+    }
+  }
+}
+
+/// O(N + |body|) pre-DCE + batched parallel-`let` SRA driver reusing one occupied-name `!map` and monotonic counter.
+// local
+[[nodiscard]] AlVal xa_o2_let_pre_dce_sra(auto bnds, auto bcnt, auto fvs, auto mset, auto globs, auto shad, auto bshad, auto otenv, auto osf, auto ctxinfo, auto body) {
+  const auto fl = xa_o2_let_filter_cands(
+    bnds,
+    bcnt,
+    fvs,
+    mset,
+    globs,
+    shad,
+    otenv,
+    osf,
+    ctxinfo,
+    nullptr,
+    AlMap{},
+    AlMap{}
+  );
+  const auto kbnds = al_nth(int64_t{0}, fl);
+  const auto live_cands = al_nth(int64_t{1}, fl);
+  const auto dead_sra = al_nth(int64_t{2}, fl);
+  if ((al_len(live_cands) == int64_t{0}) && (al_len(dead_sra) == int64_t{0})) {
+    return al_list(kbnds, body, nullptr);
+  } else {
+    const auto ok_live = [&]() -> AlVal {
+      if (al_len(live_cands) == int64_t{0}) {
+        return AlMap{};
+      } else {
+        return xa_o2_sra_batch_check(
+          xa_o2_tf_push_xs(body, nullptr, bshad, nullptr, nullptr),
+          live_cands
+        );
+      }
+    }();
+    if ((al_len(ok_live) == int64_t{0}) && (al_len(dead_sra) == int64_t{0})) {
+      return al_list(kbnds, body, nullptr);
+    } else {
+      const auto used = xa_o2_sra_used_map_loop(al_list(body, bnds), AlMap{});
+      const auto funs = al_if(al_is_null(ctxinfo), [&]() { return nullptr; }, [&]() { return al_nth(int64_t{1}, ctxinfo); });
+      const auto ex = xa_o2_let_expand_sra(
+        kbnds,
+        ok_live,
+        dead_sra,
+        int64_t{0},
+        used,
+        bshad,
+        funs,
+        globs,
+        AlMap{},
+        nullptr
+      );
+      const auto nbnds = al_head(ex);
+      const auto sra_env = al_tail(ex);
+      const auto nbody = al_if((al_len(sra_env) == int64_t{0}), [&]() { return body; }, [&]() { return xa_o2_sra_batch_rw_list(body, nullptr, bshad, nullptr, sra_env); });
+      return al_list(nbnds, nbody, true);
+    }
+  }
+}
+
+/// O(N) binding-level simplification loop for large parallel `let` blocks using pre-DCE, incremental `fvs`/`cex`/`bcnt`/`spure`,
+/// and a constant budget `fb-rem` on per-binding body-scanning fallbacks (slice-sinking, fallback copy-prop, fallback CSE).
+// local
+[[nodiscard]] AlVal xa_o2_simplify_let_fast_loop(auto bnds, auto allb, int64_t idx, auto spure, auto body, auto bcnt, auto fvs, auto cex, int64_t fb_rem, auto mset, auto globs, auto shad, auto bshad, auto otenv, auto osf, auto ctxinfo, auto kept) {
+  if (al_is_null(bnds)) {
+    const auto rk = al_reverse(kept);
+    if (al_is_null(rk)) {
+      return xa_mac_mk_progn(body);
+    } else {
+      return al_cons(al_sym("let"), al_cons(rk, body));
+    }
+  } else {
+    const auto b = al_head(bnds);
+    const auto vname = al_str(xa_mac_bnd_var(b));
+    const auto rhs = al_nth(int64_t{1}, b);
+    const auto keep = al_or(
+      al_is_pair(al_head(b)),
+      [&]() -> AlVal {
+        return xa_o2_let_other_in_bcnt_p(bcnt, vname, vname);
+      }
+    );
+    const auto used_p = al_has(fvs, vname);
+    const auto rnm = al_if(al_truthy(keep), [&]() { return nullptr; }, [&]() { return xa_o2_copy_prop_sym_name(rhs); });
+    const auto cp_ok = al_and(
+      al_is_null(keep),
+      [&]() -> AlVal {
+        return al_and(
+          al_is_null(xa_o2_uniq_sym_p(rhs, ctxinfo)),
+          [&]() -> AlVal {
+            return al_and(
+              al_is_null(xa_sb_has_p(vname, mset)),
+              [&]() -> AlVal {
+                return al_and(
+                  xa_o2_copy_prop_rhs_p(rhs, vname, mset, globs, xa_sb_has_p("t", shad), shad),
+                  [&]() -> AlVal {
+                    return (al_is_null(rnm) || (!(al_truthy(xa_o2_let_other_in_bcnt_p(bcnt, vname, rnm)))));
+                  }
+                );
+              }
+            );
+          }
+        );
+      }
+    );
+    if (al_truthy(cp_ok) && (!al_truthy(used_p))) {
+      return xa_o2_simplify_let_fast_loop(
+        al_tail(bnds),
+        allb,
+        al_fx_add(idx, int64_t{1}),
+        al_tail(spure),
+        body,
+        bcnt,
+        fvs,
+        cex,
+        fb_rem,
+        mset,
+        globs,
+        shad,
+        bshad,
+        otenv,
+        osf,
+        ctxinfo,
+        kept
+      );
+    } else if (al_is_null(keep) &&
+      (!al_truthy(used_p)) &&
+      al_is_null(xa_sb_has_p(vname, mset)) &&
+      al_truthy(xa_o2_tf_pure_in_p(rhs, shad, otenv, osf, mset, ctxinfo))) {
+      return xa_o2_simplify_let_fast_loop(
+        al_tail(bnds),
+        allb,
+        al_fx_add(idx, int64_t{1}),
+        al_tail(spure),
+        body,
+        bcnt,
+        fvs,
+        cex,
+        fb_rem,
+        mset,
+        globs,
+        shad,
+        bshad,
+        otenv,
+        osf,
+        ctxinfo,
+        kept
+      );
+    } else {
+      const auto sl = al_if(((fb_rem > int64_t{0}) && al_is_null(keep) && al_truthy(al_head(spure))), [&]() { return xa_o2_slice_call_p(rhs); }, [&]() { return nullptr; });
+      const auto try_sl = ((!al_is_null(sl)) &&
+        (!(al_truthy(xa_o2_let_other_in_bcnt_p(bcnt, vname, xa_o2_imm_name(al_nth(int64_t{0}, sl)))))) &&
+        (!(al_truthy(xa_o2_let_other_in_bcnt_p(bcnt, vname, xa_o2_imm_name(al_nth(int64_t{1}, sl)))))) &&
+        (!(al_truthy(xa_o2_let_other_in_bcnt_p(bcnt, vname, xa_o2_imm_name(al_nth(int64_t{2}, sl)))))));
+      const auto rw = al_if(al_truthy(try_sl), [&]() { return xa_o2_try_sink_slice(vname, rhs, body, mset, globs, shad, bshad); }, [&]() { return nullptr; });
+      const auto fb1 = al_if(al_truthy(try_sl), [&]() { return al_fx_sub(fb_rem, int64_t{1}); }, [&]() { return fb_rem; });
+      const auto try_cp = al_and(
+        al_is_null(rw),
+        [&]() -> AlVal {
+          return al_and(
+            (fb1 > int64_t{0}),
+            [&]() -> AlVal {
+              return al_and(cp_ok, [&]() -> AlVal { return used_p; });
+            }
+          );
+        }
+      );
+      const auto cp = [&]() -> AlVal {
+        if (al_truthy(try_cp)) {
+          return xa_o2_try_copy_prop_let(
+            vname,
+            rhs,
+            allb,
+            idx,
+            body,
+            mset,
+            globs,
+            xa_sb_has_p("t", shad),
+            shad
+          );
+        } else {
+          return nullptr;
+        }
+      }();
+      const auto fb2 = al_if(al_truthy(try_cp), [&]() { return al_fx_sub(fb1, int64_t{1}); }, [&]() { return fb1; });
+      const auto ck = [&]() -> AlVal {
+        if ((!al_is_null(rw)) ||
+          (!al_is_null(cp)) ||
+          al_truthy(cp_ok) ||
+          al_truthy(keep) ||
+          (fb2 <= int64_t{0})) {
+          return nullptr;
+        } else {
+          return xa_o2_cse_flat_key(rhs);
+        }
+      }();
+      const auto try_cse = ((!al_is_null(ck)) && al_has(cex, ck));
+      const auto cse = [&]() -> AlVal {
+        if (al_truthy(try_cse)) {
+          return xa_o2_try_cse_in(
+            vname,
+            rhs,
+            body,
+            allb,
+            idx,
+            nullptr,
+            shad,
+            otenv,
+            mset,
+            globs,
+            ctxinfo
+          );
+        } else {
+          return nullptr;
+        }
+      }();
+      const auto fb3 = al_if(al_truthy(try_cse), [&]() { return al_fx_sub(fb2, int64_t{1}); }, [&]() { return fb2; });
+      if ((!al_is_null(rw)) || (!al_is_null(cp)) || (!al_is_null(cse))) {
+        const auto nb = [&]() -> AlVal {
+          if (!al_is_null(rw)) {
+            return rw;
+          } else if (!al_is_null(cp)) {
+            return al_tail(cp);
+          } else {
+            return cse;
+          }
+        }();
+        const auto nk = al_if((!al_is_null(cse)), [&]() { return al_cons(b, kept); }, [&]() { return kept; });
+        return xa_o2_simplify_let_fast_loop(
+          al_tail(bnds),
+          allb,
+          al_fx_add(idx, int64_t{1}),
+          al_tail(spure),
+          nb,
+          bcnt,
+          xa_o2_fv_add(xa_push_exprs_with(nullptr, nullptr, nb), AlMap{}),
+          xa_o2_cex_scan(nb, AlMap{}, AlMap{}, nullptr),
+          fb3,
+          mset,
+          globs,
+          shad,
+          bshad,
+          otenv,
+          osf,
+          ctxinfo,
+          nk
+        );
+      } else {
+        return xa_o2_simplify_let_fast_loop(
+          al_tail(bnds),
+          allb,
+          al_fx_add(idx, int64_t{1}),
+          al_tail(spure),
+          body,
+          bcnt,
+          fvs,
+          cex,
+          fb3,
+          mset,
+          globs,
+          shad,
+          bshad,
+          otenv,
+          osf,
+          ctxinfo,
+          al_cons(b, kept)
+        );
+      }
+    }
+  }
+}
+
+/// Single-pass O(N + |body|) top-down parallel-`let` copy-prop/CSE step returning `(body' fvs' cex' bcnt rbnds)`.
+// local
+[[nodiscard]] AlVal xa_o2_let_td_pass(auto bnds, auto body, auto mset, auto globs, auto shad, auto otenv, auto ctxinfo) {
+  const auto bcnt = xa_o2_let_bnd_counts(bnds, {});
+  const auto rbnds = al_reverse(bnds);
+  const auto cex0 = xa_o2_cex_scan(body, AlMap{}, AlMap{}, nullptr);
+  const auto funs = al_if(al_is_null(ctxinfo), [&]() { return nullptr; }, [&]() { return al_nth(int64_t{1}, ctxinfo); });
+  const auto sffi = [&]() -> AlVal {
+    if ((al_len(cex0) > int64_t{0}) && (!al_is_null(funs))) {
+      return xa_o2_letstar_suffix_ffi(
+        rbnds,
+        xa_o2_cse_scope_has_ffi_p(body, funs, ctxinfo),
+        funs,
+        ctxinfo,
+        nullptr
+      );
+    } else {
+      return nullptr;
+    }
+  }();
+  const auto td = xa_o2_let_td_scan(
+    bnds,
+    sffi,
+    cex0,
+    bcnt,
+    AlMap{},
+    AlMap{},
+    mset,
+    globs,
+    shad,
+    otenv,
+    ctxinfo
+  );
+  const auto avail = al_head(td);
+  const auto cpenv = al_tail(td);
+  const auto body1 = al_if(((al_len(avail) == int64_t{0}) && (al_len(cpenv) == int64_t{0})), [&]() { return body; }, [&]() { return xa_o2_cse_td_list(body, avail, cpenv, AlMap{}, nullptr); });
+  const auto fvs1 = xa_o2_fv_add(xa_push_exprs_with(nullptr, nullptr, body1), AlMap{});
+  const auto cex1 = al_if(al_eq(body1, body), [&]() { return cex0; }, [&]() { return xa_o2_cex_scan(body1, AlMap{}, AlMap{}, nullptr); });
+  return al_list(body1, fvs1, cex1, bcnt, rbnds);
+}
+
+/// Fast O(N) `-O2` optimizer for large parallel `let` blocks (`>= 5` bindings): runs single-pass top-down copy-prop/CSE,
+/// pre-DCE + batched O(N + |body|) SRA with one shared occupied-name set, post-SRA top-down copy-prop, and bounded fallback.
+[[nodiscard]] AlVal xa_o2_simplify_let_fast(auto bnds, auto body, auto mset, auto globs, auto shad, auto bshad, auto otenv, auto osf, auto ctxinfo) {
+  const auto p1 = xa_o2_let_td_pass(bnds, body, mset, globs, shad, otenv, ctxinfo);
+  const auto body1 = al_nth(int64_t{0}, p1);
+  const auto fvs1 = al_nth(int64_t{1}, p1);
+  const auto cex1 = al_nth(int64_t{2}, p1);
+  const auto bcnt1 = al_nth(int64_t{3}, p1);
+  const auto sr = xa_o2_let_pre_dce_sra(
+    bnds,
+    bcnt1,
+    fvs1,
+    mset,
+    globs,
+    shad,
+    bshad,
+    otenv,
+    osf,
+    ctxinfo,
+    body1
+  );
+  const auto bnds2 = al_nth(int64_t{0}, sr);
+  const auto body2 = al_nth(int64_t{1}, sr);
+  const auto sra_fired = al_nth(int64_t{2}, sr);
+  if (al_is_null(bnds2)) {
+    return xa_mac_mk_progn(body2);
+  } else {
+    const auto p2 = al_if(al_truthy(sra_fired), [&]() { return xa_o2_let_td_pass(bnds2, body2, mset, globs, shad, otenv, ctxinfo); }, [&]() { return al_list(body2, fvs1, cex1, bcnt1, al_reverse(bnds2)); });
+    const auto spure = xa_o2_let_suffix_pure(al_nth(int64_t{4}, p2), true, shad, nullptr);
+    return xa_o2_simplify_let_fast_loop(
+      bnds2,
+      bnds2,
+      int64_t{0},
+      spure,
+      al_nth(int64_t{0}, p2),
+      al_nth(int64_t{3}, p2),
+      al_nth(int64_t{1}, p2),
+      al_nth(int64_t{2}, p2),
+      int64_t{16},
+      mset,
+      globs,
+      shad,
+      bshad,
+      otenv,
+      osf,
+      ctxinfo,
+      nullptr
+    );
   }
 }
 

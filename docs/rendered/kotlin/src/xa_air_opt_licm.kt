@@ -367,18 +367,19 @@ fun xaAirOptLicmBeSuccs(ss: Any?, b: Any?, idom: Any?, hm: Any?): Any? {
     }
 }
 
-// Collects the header -> latches map over all reachable blocks in RPO.
+// Collects the header -> latches map over all reachable blocks in RPO (precomputing O(1) Euler dominance once when `nb > 4`).
 fun xaAirOptLicmBackedges(rpo: Any?, blocks: Any?, blkidx: Any?, idom: Any?, hm: Any?): Any? {
     if (rpo == null) {
         return hm
     } else {
+        val dom = if (mapp(idom) && vecp(blocks) && blocks.size > 4L) xaAirVDomEuler(idom, blocks.size) else idom
         val b = rpo.first
         return xaAirOptLicmBackedges(
             rpo.second,
             blocks,
             blkidx,
-            idom,
-            xaAirOptLicmBeSuccs(xaAirOptBlkSuccsOpt(blocks[b.toInt()], blkidx, null), b, idom, hm)
+            dom,
+            xaAirOptLicmBeSuccs(xaAirOptBlkSuccsOpt(blocks[b.toInt()], blkidx, null), b, dom, hm)
         )
     }
 }

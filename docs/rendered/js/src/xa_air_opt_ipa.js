@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 221 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 235 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3864,8 +3864,8 @@ function xaAirOptDpCmpShl3(op, a0, a1, attrs, ptrM, blocks) {
   return tail(xaAirOptDpCmpShl3Lazy(op, a0, a1, attrs, ptrM, blocks, sym("unset")));
 }
 
-/** Tracks `hdr:`, `sub:`, `shl3:` keys in dom-prop `ptr-m` and `val`-typed length-load `[0, 2^60-1]` intervals in `srng`. */
-function xaAirOptDpTrackI64(d0, op, args, valtbl, ptrM, srng) {
+/** Tracks volatile `hdr:`/`sub:` keys in `vptr-m`, invariant `shl3:` in `ptr-m`, and length-load `[0, 2^60-1]` intervals in `srng`. */
+function xaAirOptDpTrackI64(d0, op, args, valtbl, ptrM, vptrM, srng) {
   if ((al_equal(op, "l.load") &&
     pairp(args) &&
     pairp(tail(args)) &&
@@ -3880,27 +3880,27 @@ function xaAirOptDpTrackI64(d0, op, args, valtbl, ptrM, srng) {
     if ((!(al_truthy(xaAirVTypeIsP(xaAirVValType(v, valtbl), "val"))))) {
       return null;
     } else if (al_equal(off, -5n)) {
-      return cons(mapPut(ptrM, ("hdr:" + d0), rv), srng);
+      return [ptrM, xaAirOptDpVolPut(vptrM, ("hdr:" + d0), rv), srng];
     } else if ((al_equal(off, 3n) &&
       (((al_len(ptrM) > 0n) && (ptrM.has(("s104:" + v)) || ptrM.has(("s104:" + rv)))) ||
         al_truthy(xaAirOptLSrLenLoadFit61P(args, valtbl))))) {
-      return cons(ptrM, mapPut(srng, d0, cons(0n, 1152921504606846975n)));
+      return [ptrM, vptrM, mapPut(srng, d0, cons(0n, 1152921504606846975n))];
     } else if ((al_equal(off, 6n) && al_truthy(xaAirOptLSrLenLoadFit61P(args, valtbl)))) {
-      return cons(ptrM, mapPut(srng, d0, cons(0n, 1152921504606846975n)));
+      return [ptrM, vptrM, mapPut(srng, d0, cons(0n, 1152921504606846975n))];
     } else {
       return null;
     }
-  } else if ((al_equal(op, "l.and") && (al_len(ptrM) > 0n) && pairp(args) && pairp(tail(args)))) {
+  } else if ((al_equal(op, "l.and") && (!(vptrM === null)) && pairp(args) && pairp(tail(args)))) {
     const a = head(args);
     const b = head(tail(args));
     const ta = xaAirVOpTag(a);
     const tb = xaAirVOpTag(b);
     const hn = ((al_eq(ta, sym("var")) && al_eq(tb, sym("imm-i")) && al_equal(xaAirVOpArg1(b), 248n)) ? xaAirVOpArg1(a) : ((al_eq(tb, sym("var")) && al_eq(ta, sym("imm-i")) && al_equal(xaAirVOpArg1(a), 248n)) ? xaAirVOpArg1(b) : null));
-    const v = ((hn === null) ? null : (ptrM.get(("hdr:" + hn)) ?? null));
+    const v = ((hn === null) ? null : (vptrM.get(("hdr:" + hn)) ?? null));
     if ((v === null)) {
       return null;
     } else {
-      return cons(mapPut(ptrM, ("sub:" + d0), v), srng);
+      return [ptrM, xaAirOptDpVolPut(vptrM, ("sub:" + d0), v), srng];
     }
   } else if ((al_equal(op, "l.shl") &&
     pairp(args) &&
@@ -3909,15 +3909,15 @@ function xaAirOptDpTrackI64(d0, op, args, valtbl, ptrM, srng) {
     al_eq(xaAirVOpTag(head(tail(args))), sym("imm-i")) &&
     al_equal(xaAirVOpArg1(head(tail(args))), 3n) &&
     al_truthy(xaAirOptDpSrngFit61P(xaAirVOpArg1(head(args)), srng)))) {
-    return cons(mapPut(ptrM, ("shl3:" + d0), xaAirVOpArg1(head(args))), srng);
+    return [mapPut(ptrM, ("shl3:" + d0), xaAirVOpArg1(head(args))), vptrM, srng];
   } else {
     return null;
   }
 }
 
-/** Records `s104:<v>` in dom-prop `ptr-m` along the edge where `(hdr & 248)` equals a fixed-length vector subtag. */
-function xaAirOptDpSub104Edge(cinfo, ptrM) {
-  if (((al_len(ptrM) === 0n) || (!pairp(cinfo)))) {
+/** Records `s104:<v>` in invariant dom-prop `ptr-m` along the edge where volatile `(hdr & 248)` equals a vector subtag. */
+function xaAirOptDpSub104Edge(cinfo, ptrM, vptrM) {
+  if (((vptrM === null) || (!pairp(cinfo)))) {
     return ptrM;
   } else {
     const a = nth(1n, cinfo);
@@ -3929,7 +3929,7 @@ function xaAirOptDpSub104Edge(cinfo, ptrM) {
       al_truthy(xaAirOptDpVecSubtagP(xaAirVOpArg1(b)))) ? xaAirVOpArg1(a) : ((al_eq(tb, sym("var")) &&
       al_eq(ta, sym("imm-i")) &&
       al_truthy(xaAirOptDpVecSubtagP(xaAirVOpArg1(a)))) ? xaAirVOpArg1(b) : null));
-    const v = ((sn === null) ? null : (ptrM.get(("sub:" + sn)) ?? null));
+    const v = ((sn === null) ? null : (vptrM.get(("sub:" + sn)) ?? null));
     if ((v === null)) {
       return ptrM;
     } else {
@@ -5075,6 +5075,197 @@ function xaAirIpaSpecFixnum(funcs) {
     const r = xaAirIpaFixFnsLoop(funcs, cands, [new Map(), fm, null, 0n], null, null);
     const out = ((!(al_truthy(nth(2n, r)))) ? funcs : xaAppendFast(nth(0n, r), reverse(nth(2n, nth(1n, r)))));
     return xaAirIpaMarkSvNomv(out);
+  }
+}
+
+/** Fill `eff[i..hi] = val` in place. */
+// local
+/** @param {bigint[]} eff @param {bigint} i @param {bigint} hi @param {bigint} val @unique eff: !i64-vec, -> !i64-vec @returns {bigint[]} */
+function xaAirPwfDaFill(eff, i, hi, val) {
+  if ((i > hi)) {
+    return eff;
+  } else {
+    return xaAirPwfDaFill(i64VecSet(eff, i, val), al_wrap((i + 1n)), hi, val);
+  }
+}
+
+/** Sweep `max-r[0..nr)` left-to-right merging overlapping retreating-edge intervals `[L, R]` into `eff[L..R] = R`. */
+// local
+/** @param {bigint[]} maxR @param {bigint[]} eff @param {bigint} r @param {bigint} nr @param {bigint} l @param {bigint} cur @unique eff: !i64-vec, -> !i64-vec @returns {bigint[]} */
+function xaAirPwfDaSweep(maxR, eff, r, nr, l, cur) {
+  if ((r >= nr)) {
+    return eff;
+  } else {
+    const mr = al_vec_ref(maxR, r);
+    const c1 = ((mr > cur) ? mr : cur);
+    if ((c1 === r)) {
+      return xaAirPwfDaSweep(maxR, xaAirPwfDaFill(eff, l, r, r), al_wrap((r + 1n)), nr, al_wrap((r + 1n)), al_wrap((r + 1n)));
+    } else {
+      return xaAirPwfDaSweep(maxR, eff, al_wrap((r + 1n)), nr, l, c1);
+    }
+  }
+}
+
+/** Record every retreating edge `p -> b` (`rb <= rp`) from `es` into `max-r[rb] = max(max-r[rb], rp)`. */
+// local
+/** @param {bigint} rb @param {bigint[]} maxR @unique maxR: !i64-vec, -> !i64-vec @returns {bigint[]} */
+function xaAirPwfDaRetEs(es, rb, rn, maxR) {
+  if ((es === null)) {
+    return maxR;
+  } else {
+    const rp = xaAirOptRnGet(rn, nth(0n, head(es)));
+    return xaAirPwfDaRetEs(tail(es), rb, rn, (
+      ((!(rp === null)) && (rb <= rp) && (rp > al_vec_ref(maxR, rb)))
+        ? i64VecSet(maxR, rb, rp)
+        : maxR
+    ));
+  }
+}
+
+/** Walk `rpo` recording retreating-edge right endpoints into `max-r`. */
+// local
+/** @param {bigint[]} maxR @unique maxR: !i64-vec, -> !i64-vec @returns {bigint[]} */
+function xaAirPwfDaRetRpo(rpo, preds, rn, maxR) {
+  if ((rpo === null)) {
+    return maxR;
+  } else {
+    const b = head(rpo);
+    const rb = xaAirOptRnGet(rn, b);
+    const es = (preds.get(b) ?? null);
+    return xaAirPwfDaRetRpo(tail(rpo), preds, rn, (((rb === null) || (es === null)) ? maxR : xaAirPwfDaRetEs(es, rb, rn, maxR)));
+  }
+}
+
+/** Bump `da[k]` to `max(da[k], r)` in place. */
+// local
+/** @param {ReadonlyMap<unknown, unknown>} da @param {bigint} r @unique da: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
+function xaAirPwfDaBump(da, k, r) {
+  const old = (da.get(k) ?? null);
+  if (((old === null) || (r > old))) {
+    return mapPut(da, k, r);
+  } else {
+    return da;
+  }
+}
+
+/** Bump `dead-after` for every `(var v)` argument in `ops` to `ep`. */
+// local
+/** @param {bigint} ep @param {ReadonlyMap<unknown, unknown>} da @unique da: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
+function xaAirPwfDaOps(ops, ep, da) {
+  if ((ops === null)) {
+    return da;
+  } else {
+    const vn = xaAirPwfVar(head(ops));
+    return xaAirPwfDaOps(tail(ops), ep, ((vn === null) ? da : xaAirPwfDaBump(da, vn, ep)));
+  }
+}
+
+/** Bump `dead-after` for every incoming edge in `es` using predecessor effective RPO rank `eff[rn[p]]`. */
+// local
+/** @param {bigint[]} eff @param {ReadonlyMap<unknown, unknown>} da @unique da: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
+function xaAirPwfDaEs(es, rn, eff, da) {
+  if ((es === null)) {
+    return da;
+  } else {
+    const e = head(es);
+    const rp = xaAirOptRnGet(rn, nth(0n, e));
+    return xaAirPwfDaEs(tail(es), rn, eff, ((rp === null) ? da : xaAirPwfDaOps(nth(2n, e), al_vec_ref(eff, rp), da)));
+  }
+}
+
+/** Bump `dead-after` for every PWF site container `(nth 4 s)` at its check block `(nth 0 s)`. */
+// local
+/** @param {bigint[]} eff @param {ReadonlyMap<unknown, unknown>} da @unique da: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
+function xaAirPwfDaSites(sites, rn, eff, da) {
+  if ((sites === null)) {
+    return da;
+  } else {
+    const s = head(sites);
+    const rh = xaAirOptRnGet(rn, nth(0n, s));
+    return xaAirPwfDaSites(tail(sites), rn, eff, ((rh === null) ? da : xaAirPwfDaBump(da, nth(4n, s), al_vec_ref(eff, rh))));
+  }
+}
+
+/** Walk `rpo` collecting edge-argument `dead-after` bounds into `da`. */
+// local
+/** @param {bigint[]} eff @param {ReadonlyMap<unknown, unknown>} da @unique da: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
+function xaAirPwfDaRpo(rpo, preds, rn, eff, da) {
+  if ((rpo === null)) {
+    return da;
+  } else {
+    const es = (preds.get(head(rpo)) ?? null);
+    return xaAirPwfDaRpo(tail(rpo), preds, rn, eff, ((es === null) ? da : xaAirPwfDaEs(es, rn, eff, da)));
+  }
+}
+
+/**
+ * Compute exact `O(B + E)` map `ssa-name -> max-eff-rpo` such that no PWF site or edge argument can consume `v`
+ * at or after any block `b` with `rn[b] > dead-after[v]`.
+ */
+function xaAirPwfDeadAfter(rpo, preds, rn, sites) {
+  const nr = xaAirOptRnCount(rn);
+  const mr1 = xaAirPwfDaRetRpo(rpo, preds, rn, new Array(al_idx(nr)).fill(0n));
+  const eff = xaAirPwfDaSweep(mr1, new Array(al_idx(nr)).fill(0n), 0n, nr, 0n, 0n);
+  return xaAirPwfDaRpo(rpo, preds, rn, eff, xaAirPwfDaSites(sites, rn, eff, new Map()));
+}
+
+/** True when SSA name `k` can still be read by a PWF site or edge argument at or after RPO rank `rb`. */
+/** @param {bigint} rb */
+function xaAirPwfLiveAtP(k, rb, da) {
+  const lim = (da.get(k) ?? null);
+  return (al_bool((!(lim === null))) && al_bool((rb <= lim)));
+}
+
+/** Prune dead keys from single-predecessor proof map `st` at RPO rank `rb` without sorting keys. */
+/** @param {bigint} rb */
+function xaAirPwfPruneSt(st, rb, da) {
+  if ((al_len(st) === 0n)) {
+    return st;
+  } else {
+    return al_map_fold(((acc, k, v) => {
+      if (al_truthy(xaAirPwfLiveAtP(k, rb, da))) {
+        return mapPut(acc, k, v);
+      } else {
+        return acc;
+      }
+    }), new Map(), st);
+  }
+}
+
+/** Live keys of `st0` whose proof is identical across every other edge state in `sts`. */
+/** @param {bigint} rb */
+function xaAirPwfMeetLive(st0, sts, rb, da) {
+  if ((al_len(st0) === 0n)) {
+    return new Map();
+  } else {
+    return al_map_fold(((acc, k, v) => {
+      if ((al_truthy(xaAirPwfLiveAtP(k, rb, da)) && al_truthy(xaAirPwfAllSameP(sts, k, v)))) {
+        return mapPut(acc, k, v);
+      } else {
+        return acc;
+      }
+    }), new Map(), st0);
+  }
+}
+
+/** Live keys across edge states `sts` missing from `base` (differing proofs). */
+/** @param {bigint} rb */
+function xaAirPwfCandLive(sts, base, rb, da, acc) {
+  if ((sts === null)) {
+    return acc;
+  } else {
+    const s = head(sts);
+    return xaAirPwfCandLive(tail(sts), base, rb, da, (
+      (al_len(s) === 0n)
+        ? acc
+        : al_map_fold(((m, k, _v) => {
+          if (((!base.has(k)) && al_truthy(xaAirPwfLiveAtP(k, rb, da)))) {
+            return mapPut(m, k, true);
+          } else {
+            return m;
+          }
+        }), acc, s)
+    ));
   }
 }
 

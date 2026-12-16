@@ -1614,7 +1614,9 @@ function xaAirH2lFpEvBad(us, mat, r1, blocks, nb, blkidx, bpm, er, subst, cands,
   const ncap = xaAirLRccNameSet(mapKeys(pdef), xaAirLRccNameSet(mapKeys(cands), new Map()));
   const cb = xaAirH2lFpCandBlks(blocks, 0n, nb, cands, er, xaAirH2lMergeMaps(mapKeys(pdef), pdef, new Map()), new Map());
   const anc = xaAirH2lFpAncMap(xaAirH2lFpEvsOf(us, mat, r1, null), xaAirH2lFpRdeps(es, bpm, er, cands, ncap, mat, new Map()), new Map());
-  const al = xaAirH2lFpAlFix(es, bpm, er, cands, ncap, head(cb), blkidx, nth(2n, xaAirOptBlksPri(blocks, blkidx)), new Map());
+  const id0 = nth(2n, xaAirOptBlksPri(blocks, blkidx));
+  const dom = (((nb > 4n) && mapp(id0)) ? xaAirVDomEuler(id0, nb) : id0);
+  const al = xaAirH2lFpAlFix(es, bpm, er, cands, ncap, head(cb), blkidx, dom, new Map());
   return xaAirH2lFpMatBad(us, mat, r1, anc, al, cands, tail(cb), blocks, blkidx, er, cons(bad, new Map()));
 }
 

@@ -1235,7 +1235,11 @@ def xa_o2_bce_bind_let_facts(bnds, allb, outer_benv, cur_benv, tstate, funs, mse
             vn = str(xa_mac_bnd_var(b0))
             nb = (
                 cur_benv
-                if (xa_o2_bce_count_bnd(allb, vn, 0) > 1)
+                if al_truthy((
+                    (lambda c: (al_bool((not (c is None))) and al_bool((c > 1))))(allb.get(vn))
+                    if mapp(allb)
+                    else al_bool((xa_o2_bce_count_bnd(allb, vn, 0) > 1))
+                ))
                 else xa_o2_bce_bind_one_fact(vn, nth(1, b0), outer_benv, cur_benv, tstate, funs, mset)
             )
             return xa_o2_bce_bind_let_facts(tail(bnds), allb, outer_benv, nb, tstate, funs, mset)
@@ -1648,7 +1652,7 @@ def xa_o2_bce_scan_loop(stk, curfn, mode, tstate, funs, globs, mset, finfo, tbl)
                         bnds = head(args)
                         bnames = xa_cap_let_names(bnds, None)
                         b1 = xa_o2_bce_shadow_names_benv(bnames, mset, benv)
-                        nb0 = xa_o2_bce_bind_let_facts(bnds, bnds, benv, b1, tstate, funs, mset)
+                        nb0 = xa_o2_bce_bind_let_facts(bnds, xa_o2_let_bnd_counts(bnds, {}), benv, b1, tstate, funs, mset)
                         nb = xa_o2_bce_purge_targets_benv(bnames, nb0)
                         s1 = xa_o2_bce_push_list_tbl(tail(args), nb, xa_sym_set_add_list(bnames, pshad), tbl, rem)
                         return xa_o2_bce_scan_loop(xa_o2_bce_push_list_tbl(xa_o2_collect_rhss(bnds, None), benv, pshad, tbl, s1), curfn, mode, tstate, funs, globs, mset, finfo, tbl)

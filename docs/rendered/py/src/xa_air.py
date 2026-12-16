@@ -3364,8 +3364,9 @@ def xa_air_v_chk_first_pred(preds, idom):
         return cons(head(preds), tail(preds))
 
 # Intersects all processed predecessors' dominator chains to compute a block's new immediate dominator.
+# Entry block 0 is the unique root of the dominator tree over reachable blocks, so `cur-idom == 0` is absorbing.
 def xa_air_v_chk_merge_preds(preds, cur_idom, idom, rpo_num):
-    if (preds is None):
+    if ((preds is None) or al_num_eq(cur_idom, 0)):
         return cur_idom
     else:
         p = head(preds)
