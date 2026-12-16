@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 189 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 199 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -531,6 +531,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] AlVal xa_be_leaf_rw_r8_sites_in_p(auto ss, auto bn);
 [[nodiscard]] AlVal xa_be_leaf_rw_has_ret_ns(auto ref, auto ns);
 [[nodiscard]] AlVal xa_be_leaf_rw_any_irred_is(auto ref, auto an, auto bn, auto is);
+[[nodiscard]] AlVal xa_be_leaf_rw_excl_missing_ks(auto ref, auto ex, auto ks);
 [[nodiscard]] AlVal xa_be_leaf_rw_r17_put_bs(auto ref, auto bs, auto nms, auto effs);
 [[nodiscard]] AlVal xa_be_leaf_rw_r17_spec_b(auto ref, auto an, auto bn, auto rs, auto args, auto avs, auto pse);
 [[nodiscard]] AlVal xa_be_leaf_rw_r17_le_dom_p(auto ref, auto an, auto bn, auto so, auto eo);
@@ -3218,7 +3219,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
         xa_be_leaf_rb_attrs(pb1)
       );
       const auto r2 = al_put(xa_be_leaf_rw_put_blk(xa_be_leaf_rw_del_blk(r1, tgt), mb), "order", xa_be_leaf_rw_list_rm(al_get(r1, "order"), tgt));
-      return xa_be_leaf_rw_dirty(xa_be_leaf_rw_log(r2, al_list(al_sym("r10m"), pn, tgt)));
+      const auto ex = al_get(r1, "r8ncro-excl");
+      const auto r3 = al_if((al_is_map(ex) && al_truthy(al_get(ex, tgt))), [&]() { return al_put(r2, "r8ncro-excl", al_put(al_put(ex, tgt, nullptr), pn, true)); }, [&]() { return r2; });
+      return xa_be_leaf_rw_dirty(xa_be_leaf_rw_log(r3, al_list(al_sym("r10m"), pn, tgt)));
     }
   }
 }
@@ -3648,6 +3651,185 @@ template <typename C> inline auto al_reverse(const C& xs) {
         return al_sym("fail");
       } else {
         return xa_be_leaf_rw_dirty(al_put(r2, "ro-err-blks", al_put(al_get(r2, "ro-err-blks"), bn, true)));
+      }
+    }
+  }
+}
+
+/// True when runtime symbol `rs` is a scalar FFI read/write/ptr-add fallback (must be proved by R1/R3/R3w or
+/// remain strict `R8` under Theorem 2 Test #5, never outlined by `R8ncro`).
+[[nodiscard]] AlVal xa_be_leaf_rw_scalar_ffi_fb_p(auto rs) {
+  return ((al_len(rs) > int64_t{11}) &&
+    (al_equal(rs, "rt_ffi_read_u8") ||
+      al_equal(rs, "rt_ffi_read_i32") ||
+      al_equal(rs, "rt_ffi_read_u32") ||
+      al_equal(rs, "rt_ffi_read_u32_be") ||
+      al_equal(rs, "rt_ffi_read_i64") ||
+      al_equal(rs, "rt_ffi_read_i64_fx") ||
+      al_equal(rs, "rt_ffi_read_u64_be") ||
+      al_equal(rs, "rt_ffi_read_f32") ||
+      al_equal(rs, "rt_ffi_read_f64") ||
+      al_equal(rs, "rt_ffi_write_u8") ||
+      al_equal(rs, "rt_ffi_write_i32") ||
+      al_equal(rs, "rt_ffi_write_u32_be") ||
+      al_equal(rs, "rt_ffi_write_i64") ||
+      al_equal(rs, "rt_ffi_write_u64_be") ||
+      al_equal(rs, "rt_ffi_write_f32") ||
+      al_equal(rs, "rt_ffi_write_f64") ||
+      al_equal(rs, "rt_ffi_ptr_add")));
+}
+
+/// True when decoded runtime callee name `rs` is `rt_div_zero` or a scalar FFI fallback.
+[[nodiscard]] AlVal xa_be_leaf_rw_excl_rt_p(auto rs) {
+  return al_and(
+    al_is_str(rs),
+    [&]() -> AlVal {
+      return al_or(
+        al_equal(rs, "rt_div_zero"),
+        [&]() -> AlVal {
+          return xa_be_leaf_rw_scalar_ffi_fb_p(rs);
+        }
+      );
+    }
+  );
+}
+
+/// True when instruction list `is` contains a scalar FFI fallback call or `rt_div_zero` (any `xa-air-v-callee-name` encoding).
+[[nodiscard]] AlVal xa_be_leaf_rw_has_excl_call_p(auto is) {
+  if (al_is_null(is)) {
+    return nullptr;
+  } else if (al_equal(xa_be_leaf_rw_op(al_head(is)), "call.rt") &&
+    al_truthy(xa_be_leaf_rw_excl_rt_p(xa_air_v_callee_name(xa_air_inst_args(al_head(is)))))) {
+    return true;
+  } else {
+    return xa_be_leaf_rw_has_excl_call_p(al_tail(is));
+  }
+}
+
+/// True when terminator `tm` is an `R8ncro`-excluded `"div0"` trap or `tailcall.rt` targeting `rt_div_zero`/scalar FFI.
+[[nodiscard]] AlVal xa_be_leaf_rw_excl_term_p(auto tm) {
+  return al_or(
+    al_equal(xa_be_leaf_rw_trap_kind(tm), "div0"),
+    [&]() -> AlVal {
+      return al_and(
+        al_equal(al_str(xa_air_term_op(tm)), "tailcall.rt"),
+        [&]() -> AlVal {
+          return xa_be_leaf_rw_excl_rt_p(xa_air_v_callee_name(xa_air_term_args(tm)));
+        }
+      );
+    }
+  );
+}
+
+/// True when block `b` carries an `R8ncro`-excluded `div0` trap, `rt_div_zero`, or scalar FFI fallback call/tailcall.
+[[nodiscard]] AlVal xa_be_leaf_rw_r8ncro_excl_blk_p(auto b) {
+  return al_and(
+    b,
+    [&]() -> AlVal {
+      return al_or(
+        xa_be_leaf_rw_excl_term_p(xa_be_leaf_rb_term(b)),
+        [&]() -> AlVal {
+          return xa_be_leaf_rw_has_excl_call_p(xa_be_leaf_rb_insts(b));
+        }
+      );
+    }
+  );
+}
+
+/// Collect into `acc` (`bn -> t`) every block in `order` carrying an `R8ncro`-excluded `div0`/scalar-FFI site.
+[[nodiscard]] AlVal xa_be_leaf_rw_excl_blks(auto ref, auto order, auto acc) {
+  if (al_is_null(order)) {
+    return acc;
+  } else {
+    const auto bn = al_head(order);
+    const auto b = xa_be_leaf_rw_blk(ref, bn);
+    return xa_be_leaf_rw_excl_blks(
+      ref,
+      al_tail(order),
+      al_if(al_truthy(xa_be_leaf_rw_r8ncro_excl_blk_p(b)), [&]() { return al_put(acc, bn, true); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Propagate `"r8ncro-excl"` across a block split (`bn` -> prefix `bn` + continuation `cn` in `R9g`/`R5aloop`/`R17`).
+[[nodiscard]] AlVal xa_be_leaf_rw_excl_split(auto ref, auto bn, auto cn) {
+  const auto ex = al_get(ref, "r8ncro-excl");
+  if (!(al_is_map(ex) && al_truthy(al_get(ex, bn)))) {
+    return ref;
+  } else {
+    const auto bk = xa_be_leaf_rw_r8ncro_excl_blk_p(xa_be_leaf_rw_blk(ref, bn));
+    const auto ck = xa_be_leaf_rw_r8ncro_excl_blk_p(xa_be_leaf_rw_blk(ref, cn));
+    return al_put(ref, "r8ncro-excl", al_put(al_put(ex, bn, al_if(al_truthy(bk), [&]() { return true; }, [&]() { return nullptr; })), cn, al_if((al_truthy(ck) || (!al_truthy(bk))), [&]() { return true; }, [&]() { return nullptr; })));
+  }
+}
+
+/// True when any active block name in `ex` (`bn -> t`) has been deleted from `ref`.
+[[nodiscard]] AlVal xa_be_leaf_rw_excl_missing_p(auto ref, auto ex) {
+  if (!al_is_map(ex)) {
+    return nullptr;
+  } else {
+    return xa_be_leaf_rw_excl_missing_ks(ref, ex, al_map_keys(ex));
+  }
+}
+
+[[nodiscard]] AlVal xa_be_leaf_rw_excl_missing_ks(auto ref, auto ex, auto ks) {
+  if (al_is_null(ks)) {
+    return nullptr;
+  } else if (al_truthy(al_get(ex, al_head(ks))) && al_is_null(xa_be_leaf_rw_blk(ref, al_head(ks)))) {
+    return true;
+  } else {
+    return xa_be_leaf_rw_excl_missing_ks(ref, ex, al_tail(ks));
+  }
+}
+
+/// (R8ncro) Read-only general cold-arm bailout: rewrites a non-entry block `bn` with `wr-touched[bn] == false`
+/// (only pure ALU, constant-offset private stack scratch, and read-only GPR integer loads may precede `bn`; zero
+/// foreign stores, `l.memcpy`, FP ops, `l.popcnt`, unwitnessed divisions, or calls) to `(trap "leaf_bail")` and
+/// records `bn` in `"ro-err-blks"` for per-exit AIR and dual-label MIR 3-state lattice verification. Unconditionally
+/// refuses any block (or pruned dominated subgraph) containing `"div0"`, `rt_div_zero`, or a scalar FFI fallback,
+/// and unions all live excluded block names into `"r8ncro-excl"` so downstream replay/shared-prefix steps reject
+/// any transitive pruning of excluded blocks across resumed rounds.
+[[nodiscard]] AlVal xa_be_leaf_rw_r8nc_ro(auto ref, auto bn) {
+  const auto ord = al_get(ref, "order");
+  const auto b = al_if((al_is_pair(ord) && (!(al_equal(bn, al_head(ord))))), [&]() { return xa_be_leaf_rw_blk(ref, bn); }, [&]() { return nullptr; });
+  const auto tm = al_if(al_truthy(b), [&]() { return xa_be_leaf_rb_term(b); }, [&]() { return nullptr; });
+  if (al_is_null(b) ||
+    al_truthy(xa_be_leaf_rw_bail_term_p(tm)) ||
+    al_truthy(xa_be_leaf_rw_r8ncro_excl_blk_p(b))) {
+    return al_sym("fail");
+  } else {
+    const auto rt = xa_be_leaf_rw_touched_core(ref, true);
+    const auto ref1 = al_head(rt);
+    const auto wt = al_tail(rt);
+    if (al_has(wt, bn)) {
+      return al_sym("fail");
+    } else {
+      const auto ex0 = al_get(ref1, "r8ncro-excl");
+      const auto ex1 = xa_be_leaf_rw_excl_blks(
+        ref1,
+        al_get(ref1, "order"),
+        al_if(al_is_map(ex0), [&]() { return ex0; }, [&]() { return AlMap{}; })
+      );
+      const auto r2 = xa_be_leaf_rw_prune(
+        xa_be_leaf_rw_log(
+          xa_be_leaf_rw_put_blk(
+            ref1,
+            xa_be_leaf_rb_mk(
+              bn,
+              xa_be_leaf_rb_params(b),
+              nullptr,
+              xa_be_leaf_rw_bail_term(),
+              xa_be_leaf_rb_attrs(b)
+            )
+          ),
+          al_list(al_sym("r8"), bn)
+        )
+      );
+      if ((!al_truthy(xa_be_leaf_rw_has_ret_p(r2))) ||
+        al_truthy(xa_be_leaf_rw_excl_missing_p(r2, ex1))) {
+        return al_sym("fail");
+      } else {
+        return xa_be_leaf_rw_dirty(al_put(al_put(r2, "ro-err-blks", al_put(al_get(r2, "ro-err-blks"), bn, true)), "r8ncro-excl", ex1));
       }
     }
   }
@@ -4108,11 +4290,15 @@ template <typename C> inline auto al_reverse(const C& xs) {
       nullptr
     )
   );
-  const auto r4 = al_put(r3, "order", xa_be_leaf_rw_splice(
-    al_get(r3, "order"),
+  const auto r4 = xa_be_leaf_rw_excl_split(
+    al_put(r3, "order", xa_be_leaf_rw_splice(
+      al_get(r3, "order"),
+      bn,
+      xa_append_fast(al_cons(bn, al_nth(int64_t{1}, pb)), al_list(jn))
+    )),
     bn,
-    xa_append_fast(al_cons(bn, al_nth(int64_t{1}, pb)), al_list(jn))
-  ));
+    jn
+  );
   return xa_be_leaf_rw_dirty(
     xa_be_leaf_rw_log(
       r4,

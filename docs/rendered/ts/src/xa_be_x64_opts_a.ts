@@ -5009,7 +5009,13 @@ export function xaBeX64XsPeep(ir: unknown, fr: unknown, hasFpGetP: unknown, safe
           return xaBeX64XsBwd(reverse(f), 65535n, null, null);
         })()
     );
-    return xaBeX64XsDepBreak(xaBeX64FcmpBrOpt(s1, null), null, null);
+    const pm = xaBeX64XsPostMask(s1, 0n);
+    const s2 = (((pm & 1n) === 0n) ? s1 : xaBeX64FcmpBrOpt(s1, null));
+    if (((pm & 2n) === 0n)) {
+      return s2;
+    } else {
+      return xaBeX64XsDepBreak(s2, null, null);
+    }
   }
 }
 

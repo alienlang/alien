@@ -441,16 +441,15 @@ func xaAirOptPmapInterDelta(_ k1s: XaAirOptStrList, _ k2: Any?, _ seen: [AnyHash
         if (!(xaAirOptLcaHasP(k, k2)) || (seen.index(forKey: k) != nil)) {
             return xaAirOptPmapInterDelta(k1s.1, k2, seen, m1, m2, acc)
         } else {
-            let h1 = xaSbGet(k, m1)
-            let h2 = xaSbGet(k, m2)
-            if (h1 != nil && h2 != nil && h1.1 == h2.1) {
+            let v1 = m1[k]
+            if v1 == m2[k] {
                 return xaAirOptPmapInterDelta(
                     k1s.1,
                     k2,
                     seen.merging([k: true]) { _, new in new },
                     m1,
                     m2,
-                    xaAirOptPmapPut(acc, k, h1.1)
+                    xaAirOptPmapPut(acc, k, v1)
                 )
             } else {
                 return xaAirOptPmapInterDelta(k1s.1, k2, seen.merging([k: true]) { _, new in new }, m1, m2, acc)

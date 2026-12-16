@@ -1874,10 +1874,15 @@ func xaBeX64R1wBlkGuard(blk any, blocks any, blkidx any, pm0 any, ucm any, vmap 
 
 // Precompute `xa-be-x64-r1w-blk-guard` for every block `0..nb-1` into a vector.
 // local
-func xaBeX64R1wAllGuards(blocks any, b any, nb any, blkidx any, pm0 any, ucm any, vmap any, locMap any, acc any) any {
+func xaBeX64R1wAllGuards(blocks any, b any, nb any, blkidx any, pm0 any, ucm any, vmap any, locMap any, acc any, hasG any) any {
 	if (b >= nb) {
-		return xaAirListToVec(reverse(acc))
+		if alTruthy(hasG) {
+			return xaAirListToVec(reverse(acc))
+		} else {
+			return nil
+		}
 	} else {
+		g := xaBeX64R1wBlkGuard(alVecRef(blocks, b), blocks, blkidx, pm0, ucm, vmap, locMap)
 		return xaBeX64R1wAllGuards(
 			blocks,
 			alWrap((b + 1)),
@@ -1887,7 +1892,8 @@ func xaBeX64R1wAllGuards(blocks any, b any, nb any, blkidx any, pm0 any, ucm any
 			ucm,
 			vmap,
 			locMap,
-			alCons(xaBeX64R1wBlkGuard(alVecRef(blocks, b), blocks, blkidx, pm0, ucm, vmap, locMap), acc),
+			alCons(g, acc),
+			alOr(hasG, func() any { return (!(g == nil)) }),
 		)
 	}
 }
@@ -1907,13 +1913,17 @@ func xaBeX64R1wMapInter(ks any, m1 any, m2 any, acc any) any {
 // Guard fact map holding along edge `src -> dst` given `g-in` (`bid -> guard-map`) and `guards`.
 // local
 func xaBeX64R1wEdgeGuards(src any, dst any, gIn any, guards any) any {
-	gb0 := alGet(gIn, src)
-	gb := func() any { if (gb0 == nil) { return map[any]any{} }; return gb0 }()
-	gd := alVecRef(guards, src)
-	if ((!(gd == nil)) && (dst == alHead(gd))) {
-		return xaObjX64StrSet(alTail(gd), gb)
+	if (guards == nil) {
+		return map[any]any{}
 	} else {
-		return gb
+		gb0 := alGet(gIn, src)
+		gb := func() any { if (gb0 == nil) { return map[any]any{} }; return gb0 }()
+		gd := alVecRef(guards, src)
+		if ((!(gd == nil)) && (dst == alHead(gd))) {
+			return xaObjX64StrSet(alTail(gd), gb)
+		} else {
+			return gb
+		}
 	}
 }
 
@@ -2000,13 +2010,17 @@ func xaBeX64R1wGfSeedHandlers(blocks any, b any, nb any, m any) any {
 // Initialize `g-in` (block 0 and every handler -> `(map)`) and solve forward intersection guard flow.
 // local
 func xaBeX64R1wGuardFlow(blocks any, nb any, blkidx any, guards any) any {
-	return xaBeX64R1wGuardFlowLoop(
-		blocks,
-		nb,
-		blkidx,
-		guards,
-		xaBeX64R1wGfSeedHandlers(blocks, 0, nb, alPut(map[any]any{}, 0, map[any]any{})),
-	)
+	if (guards == nil) {
+		return map[any]any{}
+	} else {
+		return xaBeX64R1wGuardFlowLoop(
+			blocks,
+			nb,
+			blkidx,
+			guards,
+			xaBeX64R1wGfSeedHandlers(blocks, 0, nb, alPut(map[any]any{}, 0, map[any]any{})),
+		)
+	}
 }
 
 // True when `op` is `l.mul`/`l.mul.ovf` with an immediate multiple of 8 (proves `aux.fx = 1` in MIR `imul-rri`/`imul-rr`).
@@ -2973,11 +2987,11 @@ func xaBeX64R1wPtFix(blocks any, nb any, fn any, vtm any, tm any) any {
 func xaBeX64R1wParamRaFn(fn any, mfn any, vmap any, ra any, fnLblMap any, ipraM any) any {
 	blocks := xaAirFnBlocks(fn)
 	nb := xaAirVNblks(blocks)
-	if ((nb == 0) || (!(alTruthy(xaBeX64R1wPneedP(blocks, 0, nb, 0))))) {
+	if (nb == 0) {
 		return nil
 	} else {
 		pm0 := xaBeX64R1wFixParams(xaAirFnParams(fn), map[any]any{})
-		if (alLen(pm0) == 0) {
+		if ((alLen(pm0) == 0) || (!(alTruthy(xaBeX64R1wPneedP(blocks, 0, nb, 0))))) {
 			return nil
 		} else {
 			tm0 := xaBeX64R1wPtFix(blocks, nb, fn, pm0, map[any]any{})
@@ -3000,7 +3014,7 @@ func xaBeX64R1wParamRaFn(fn any, mfn any, vmap any, ra any, fnLblMap any, ipraM 
 					xaBeX64R1wIncEdges(blocks, 0, nb, map[any]any{}),
 				)
 				immPm0 := func() any { if (alGet(incM, xaAirBlkName(alVecRef(blocks, 0))) == nil) { return pm0 }; return map[any]any{} }()
-				guards := xaBeX64R1wAllGuards(blocks, 0, nb, blkidx, immPm0, ucm, vmap, locMap, nil)
+				guards := xaBeX64R1wAllGuards(blocks, 0, nb, blkidx, immPm0, ucm, vmap, locMap, nil, nil)
 				gIn := xaBeX64R1wGuardFlow(blocks, nb, blkidx, guards)
 				okV0 := xaBeX64R1wEntryVk1Vals(xaAirFnParams(fn), 0, map[any]any{})
 				seed := xaBeX64R1wVk1SeedBlks(blocks, 0, nb, vmap, locMap, ipraM, okV0, map[any]any{})

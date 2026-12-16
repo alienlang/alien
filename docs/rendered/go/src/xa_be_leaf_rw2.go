@@ -5074,9 +5074,13 @@ func xaBeLeafRwR5u64aOneSl(ref any, cm any, kind any, _hn any, callI any, jp any
 				)
 				okb := xaBeLeafRbMk(okn, nil, alCons(ni, post), xaBeLeafRbTerm(hb), nil)
 				blb := xaBeLeafRbMk(bln, nil, nil, xaBeLeafRwBailTerm(), []any{"cold"})
-				r2 := xaBeLeafRwLog(
-					xaBeLeafRwAddBlk(xaBeLeafRwAddBlk(r1, hn, okb), okn, blb),
-					[]any{alSym("r9g"), hn, okn, bln, jp},
+				r2 := xaBeLeafRwExclSplit(
+					xaBeLeafRwLog(
+						xaBeLeafRwAddBlk(xaBeLeafRwAddBlk(r1, hn, okb), okn, blb),
+						[]any{alSym("r9g"), hn, okn, bln, jp},
+					),
+					hn,
+					okn,
 				)
 				return xaBeLeafRwLog(
 					xaBeLeafRwLog(r2, []any{alSym("r5u64a"), okn, jp, "call.rt"}),

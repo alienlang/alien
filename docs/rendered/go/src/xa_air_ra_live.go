@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 234 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 235 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5953,16 +5953,36 @@ func xaAirRaLxRelocFixed(fi int64, rs any, s int64, cx any, active any, pm any, 
 }
 
 // Runs post-scan edge-copy recoalescing when eviction did not run, using only already-used registers.
+// Zero-alloc pre-check: true iff `ivs` has at least one non-fixed, non-croot, register-allocated interval with an edge copy.
+// local
+func xaAirRaRecoalHasCandP(ivs any, locMap any) bool {
+	if (ivs == nil) {
+		return nil
+	} else {
+		iv := alHead(ivs)
+		if (((!(xaAirRaIvEin(iv) == nil)) || (!(xaAirRaIvEout(iv) == nil))) &&
+			(alVecRef(iv, 2) >= 0) &&
+			(alVecRef(iv, 6) == nil) &&
+			(xaAirRaIvCroot(iv) == nil) &&
+			stringp(alGet(locMap, alVecRef(iv, 0)))) {
+			return true
+		} else {
+			return xaAirRaRecoalHasCandP(alTail(ivs), locMap)
+		}
+	}
+}
+
 func xaAirRaLxRecoalOnly(sortedIvs any, cx any, st any) any {
-	n := alLen(alVecRef(cx, 4))
-	occ := xaAirRaLxRefillOcc(
-		sortedIvs,
-		alVecRef(st, 0),
-		alVecRef(cx, 5),
-		xaAirListToVec(xaAirW13bNNils(n, nil)),
-	)
-	lm1 := xaAirRaLxRecoalLoop(sortedIvs, cx, alVecRef(st, 0), occ, alVecRef(st, 4))
-	return []any{lm1, alVecRef(st, 1), alVecRef(st, 2), alVecRef(st, 3), alVecRef(st, 4), alVecRef(st, 5)}
+	ecw := func() any { if (alLen(cx) > 14) { return alVecRef(cx, 14) }; return nil }()
+	lm0 := alVecRef(st, 0)
+	if ((ecw == nil) || (alLen(ecw) == 0) || (!(alTruthy(xaAirRaRecoalHasCandP(sortedIvs, lm0))))) {
+		return st
+	} else {
+		n := alLen(alVecRef(cx, 4))
+		occ := xaAirRaLxRefillOcc(sortedIvs, lm0, alVecRef(cx, 5), xaAirListToVec(xaAirW13bNNils(n, nil)))
+		lm1 := xaAirRaLxRecoalLoop(sortedIvs, cx, lm0, occ, alVecRef(st, 4))
+		return []any{lm1, alVecRef(st, 1), alVecRef(st, 2), alVecRef(st, 3), alVecRef(st, 4), alVecRef(st, 5)}
+	}
 }
 
 // Prepends the intervals of untried refill pairs to the remaining-spill list `rem`.

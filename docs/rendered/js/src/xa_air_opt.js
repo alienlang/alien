@@ -537,10 +537,9 @@ function xaAirOptPmapInterDelta(k1s, k2, seen, m1, m2, acc) {
     if (((!(al_truthy(xaAirOptLcaHasP(k, k2)))) || seen.has(k))) {
       return xaAirOptPmapInterDelta(tail(k1s), k2, seen, m1, m2, acc);
     } else {
-      const h1 = xaSbGet(k, m1);
-      const h2 = xaSbGet(k, m2);
-      if (((!(h1 === null)) && (!(h2 === null)) && al_equal(tail(h1), tail(h2)))) {
-        return xaAirOptPmapInterDelta(tail(k1s), k2, mapPut(seen, k, true), m1, m2, xaAirOptPmapPut(acc, k, tail(h1)));
+      const v1 = (m1.get(k) ?? null);
+      if (al_equal(v1, (m2.get(k) ?? null))) {
+        return xaAirOptPmapInterDelta(tail(k1s), k2, mapPut(seen, k, true), m1, m2, xaAirOptPmapPut(acc, k, v1));
       } else {
         return xaAirOptPmapInterDelta(tail(k1s), k2, mapPut(seen, k, true), m1, m2, acc);
       }

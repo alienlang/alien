@@ -3716,7 +3716,13 @@ pub fn xa_be_x64_xs_peep(ir: Val, fr: Val, has_fp_get_p: Val, safe_slot_min: Val
                 xa_be_x64_xs_bwd(reverse(f), 65535, None, None)
             }
         };
-        xa_be_x64_xs_dep_break(xa_be_x64_fcmp_br_opt(s1, None), None, None)
+        let pm = xa_be_x64_xs_post_mask(s1, 0);
+        let s2 = (if ((pm & 1) == 0) { s1 } else { xa_be_x64_fcmp_br_opt(s1, None) });
+        if ((pm & 2) == 0) {
+            s2
+        } else {
+            xa_be_x64_xs_dep_break(s2, None, None)
+        }
     }
 }
 

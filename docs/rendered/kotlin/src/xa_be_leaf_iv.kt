@@ -2184,8 +2184,8 @@ fun xaBeLeafIvRoLoad(st: Any?, env: Any?, cfg: Any?, op: Any?, dty: Any?, `as`: 
                 (k == "vec" &&
                     dty == "val" &&
                     off >= 11L &&
-                    ((off - 11L) and 7L) == 0L &&
-                    ((off - 11L) shr 3L) < nth(1L, re)) -> {
+                    off < (11L + (8L * nth(1L, re))) &&
+                    ((off - 11L) and 7L) == 0L) -> {
                     return xaBeLeafIvConst(8L * nth((off - 11L) shr 3L, nth(4L, re)))
                 }
                 else -> {

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 192 fns, 0 structs | 22 effectful]
+// [Alien pure view (go) | 197 fns, 0 structs | 27 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -710,7 +710,7 @@ func xaAirM4bStage3Compile(lfuncs any, fnLblMap any, dataMap any, cmod0d any, to
 // `--profile` (per-function fids; the sequential path also disables inlining), `--check-contracts`, and `--trace`.
 // It first tries the overlapped pipeline (`xa-air-m4b-overlap-elf`). If that raises anything, the canonical sequential
 // pipeline runs instead, outside the trap, so every error (and which error wins) is exactly the canonical one.
-// !caps: (!jit !io !try)
+// !caps: (!jit !io !fs-ro !try)
 func xaCompileAirM4bElfFullProf(forms any, capsStr any, shk any, prof any, pure any, o2 any, contracts any, traceFn any) any {
 	hd := xaAirPrepCmodHead(
 		forms,
@@ -731,7 +731,7 @@ func xaCompileAirM4bElfFullProf(forms any, capsStr any, shk any, prof any, pure 
 }
 
 // Verified builds materialize a whole user module and never retry with the unchecked fused pipeline.
-// !caps: (!jit !io !try)
+// !caps: (!jit !io !fs-ro !try)
 func xaAirM4bElfFromPrep(mod1c any, mres0 any, o2 any, prof any) any {
 	mod := xaXaoCmodFpContract(mod1c)
 	if alTruthy(xaCliVerifyIrP()) {
@@ -813,7 +813,7 @@ func xaAirM4bVerifiedCmodElf(cmod any, prof any) any {
 // precheck when it applies, else the final pass's generic checker) is deferred into the parallel codegen wave as one
 // more task. Every path runs a pending check before returning, and deferring changes no module, so a returned ELF is
 // byte-identical to the canonical one; on any raise the caller falls back to the canonical pipeline.
-// !caps: (!jit !try)
+// !caps: (!jit !fs-ro !try)
 func xaAirM4bOverlapElf(mod1c any, mres0 any, o2 any, prof any) any {
 	chk0 := func() any { if (alTruthy(o2) && alTruthy(xaO2PrecheckAppliesP(mod1c))) { return []any{alSym("o2pre"), mod1c, mres0} }; return nil }()
 	tl := xaAirPrepCmodTail(mod1c, mres0, o2, (!(chk0 == nil)), (chk0 == nil))
@@ -1486,92 +1486,73 @@ func xaAirM4bTagTasksLoop(tasks any, tag any, i any, acc any) any {
 	}
 }
 
-// Execute User chunks, optional Top chunk, and the single full RT worker in ONE `pmap-vec` wave for full-JIT builds,
-// hiding all RT loading, template indexing, and linking completely behind user codegen, then emit the deterministic ELF64.
-// A pending deferred type check `chk` runs at task index 0 so it never becomes a tail straggler after user chunks.
-func xaAirM4bFinishUnifiedJit(cmodp any, topFn any, userTasks any, topTask any, kUser any, idBase any, chk any) any {
-	hasTop := (!(topTask == nil))
-	rtOff := func() any { if alTruthy(hasTop) { return alWrap((kUser + 1)) }; return kUser }()
-	cmodwRt := xaAirStripCmodWorker(cmodp, xaCmodXcmprof(cmodp))
-	idRt := (idBase + ((rtOff + 3) * 10000000))
-	rtTask := alCons(alSym("rt-full"), []any{idRt, cmodwRt})
-	tailTasks := func() any { if alTruthy(hasTop) { return []any{topTask, rtTask} }; return []any{rtTask} }()
-	allList := xaAppendFast(userTasks, tailTasks)
-	resVec := func() any {
-		if (chk == nil) {
-			return pmapVec(xaAirM4bUnifiedWorker, xaAirListToVec(allList))
-		} else {
-			rv := pmapVec(xaAirM4bUnifiedWorker, xaAirListToVec(alCons(alCons(alSym("tychk"), chk), allList)))
-			return xaAirVecFromLoop(rv, 1, alLen(rv), nil)
-		}
-	}()
-	jitNoteP := xaAirM4bJitNoteP(true, cmodp)
-	sst0 := xaStreamNew(
-		func() any { if alTruthy(jitNoteP) { return xaElfAirJitCodeOff() }; return xaElfCodeOff() }(),
-		nil,
+// Splits the leading `n` elements off `xs` in original order, returning `(cons taken rest)`.
+// local
+func xaAirM4bTakeN(xs any, n int64, acc any) any {
+	if ((n <= 0) || (xs == nil)) {
+		return alCons(reverse(acc), xs)
+	} else {
+		return xaAirM4bTakeN(alTail(xs), alWrap((n - 1)), alCons(alHead(xs), acc))
+	}
+}
+
+// True when `ALIEN_POOL_MAX_WORKERS` or `ALIEN_PAR_WORKERS` caps parallelism to <= 4 workers (Linux procfs fast check).
+// local
+// !caps: (!fs-ro !try)
+func xaAirM4bLowWorkersP() any {
+	pr := xaTry(
+		func() any {
+			return readFile("/proc/self/environ")
+		},
 	)
-	sst1a := xaStreamAddIr(xaAirM4bTrampolineIr(), 4194304, sst0)
-	sst1 := xaStreamAddIr(xaAirM4bJitCompatIr(), 4194304, sst1a)
-	rpos0 := alHead(sst1)
-	rpad0 := xaAlign32Pad(rpos0)
-	rpr := xaParMergeChunksRange(
+	if (alEq(alAt(pr, 0), alSym("ok")) && stringp(alAt(pr, 1))) {
+		env := alAt(pr, 1)
+		el := alLen(env)
+		v1 := xaBeWasmEnvFind(env, 0, el, "ALIEN_POOL_MAX_WORKERS=", 23)
+		n1 := func() any { if (stringp(v1) && (alLen(v1) > 0)) { return xaBeWasmParseU64Pos(v1, 0, alLen(v1), 0) }; return 0 }()
+		v2 := xaBeWasmEnvFind(env, 0, el, "ALIEN_PAR_WORKERS=", 18)
+		n2 := func() any { if (stringp(v2) && (alLen(v2) > 0)) { return xaBeWasmParseU64Pos(v2, 0, alLen(v2), 0) }; return 0 }()
+		return (((n1 >= 1) && (n1 <= 4)) || ((n2 >= 1) && (n2 <= 4)))
+	} else {
+		return nil
+	}
+}
+
+// Merges `res-vec[lo..hi)` directly into `(cmod . sst)` with leading pad `pad`, releasing `res-vec` on return.
+// local
+func xaAirM4bMergeWave(resVec any, lo int64, hi int64, cmod any, sst any, pad int64) any {
+	return xaParMergeChunksRange(
 		resVec,
-		rtOff,
-		alWrap((rtOff + 1)),
-		cmodp,
+		lo,
+		hi,
+		cmod,
 		4194304,
-		alWrap((rpos0 + rpad0)),
-		nth(1, sst1),
-		xaPushNops(rpad0, nth(2, sst1)),
-		xaCmodXcmcold(cmodp),
-		xaCmodXcmsyms(cmodp),
-		xaCmodXcmsymord(cmodp),
-		xaCmodXcmstrs(cmodp),
-		xaCmodXcmstrord(cmodp),
-		xaCmodXcmbigs(cmodp),
-		xaCmodXcmbigord(cmodp),
-		xaCmodXcmquos(cmodp),
-		xaCmodXcmdata(cmodp),
+		alWrap((alHead(sst) + pad)),
+		nth(1, sst),
+		xaPushNops(pad, nth(2, sst)),
+		xaCmodXcmcold(cmod),
+		xaCmodXcmsyms(cmod),
+		xaCmodXcmsymord(cmod),
+		xaCmodXcmstrs(cmod),
+		xaCmodXcmstrord(cmod),
+		xaCmodXcmbigs(cmod),
+		xaCmodXcmbigord(cmod),
+		xaCmodXcmquos(cmod),
+		xaCmodXcmdata(cmod),
 		true,
 	)
-	cmod0d := alHead(rpr)
-	sst2 := alTail(rpr)
-	rtJitCands := nth(11, alAt(resVec, rtOff))
-	bcloRefs := mapKeys(xaAirRtBcloTable())
-	rtData0 := xaAirM4bRtDataOpts(bcloRefs, nil)
-	defLbls := xaAirM4bCollectDataLbls(rtData0, xaLblPut("xa_bss_base", true, nth(1, sst2)))
-	jitSyms := xaAirRtFilterDefinedSyms(rtJitCands, defLbls, nil)
-	upos0 := alHead(sst2)
-	upad0 := func() any { if alTruthy(xaCmodO2P(cmod0d)) { return xaAlign64Pad(upos0) }; return xaAlign32Pad(upos0) }()
-	fpr := xaParMergeChunksRange(
-		resVec,
-		0,
-		kUser,
-		cmod0d,
-		4194304,
-		alWrap((upos0 + upad0)),
-		nth(1, sst2),
-		xaPushNops(upad0, nth(2, sst2)),
-		xaCmodXcmcold(cmod0d),
-		xaCmodXcmsyms(cmod0d),
-		xaCmodXcmsymord(cmod0d),
-		xaCmodXcmstrs(cmod0d),
-		xaCmodXcmstrord(cmod0d),
-		xaCmodXcmbigs(cmod0d),
-		xaCmodXcmbigord(cmod0d),
-		xaCmodXcmquos(cmod0d),
-		xaCmodXcmdata(cmod0d),
-		true,
-	)
-	topCres := func() any { if alTruthy(hasTop) { return alAt(resVec, kUser) }; return nil }()
-	cmod1a := xaCmodUpd(alHead(fpr), _code, nil)
+}
+
+// Finalizes merged unified-JIT chunks into the ELF image once all task lists and chunk vectors are off the stack.
+// local
+func xaAirM4bFinishUnifiedJitElf(cmod0 any, sst3 any, topFn any, topCres any, bcloRefs any, jitSyms any, jitNoteP any, idBase any, rtOff any) any {
+	cmod1a := xaCmodUpd(cmod0, _code, nil)
 	cmod1b := func() any { if (topCres == nil) { return cmod1a }; return xaAirMergeChunkCmod(topCres, cmod1a) }()
 	cmod1 := xaAirM4bShakeCmodLits(
 		xaCmodUpd(cmod1b, _id, (idBase + ((rtOff + 5) * 10000000))),
-		alTail(fpr),
+		sst3,
 		topCres,
 	)
-	sst3 := alTail(fpr)
 	iq := xaAirM4bCompileInitProgramQs(cmod1, topFn, sst3)
 	ipr := alHead(iq)
 	modf := alHead(ipr)
@@ -1592,8 +1573,123 @@ func xaAirM4bFinishUnifiedJit(cmodp any, topFn any, userTasks any, topTask any, 
 	)
 }
 
+// Streams remaining non-empty unified-JIT user chunks in 16-chunk waves (low-worker mode), merging each wave in exact
+// chunk order and releasing finished inputs and raw `res-vec` outputs before the next wave runs.
+// local
+func xaAirM4bFinishUnifiedJitWaves(rem any, cmod any, sst any, topFn any, topTask any, bcloRefs any, jitSyms any, jitNoteP any, idBase any, rtOff any) any {
+	sp := xaAirM4bTakeN(rem, 16, nil)
+	batch := alHead(sp)
+	rest := alTail(sp)
+	lastTop := ((rest == nil) && (!(topTask == nil)))
+	nb := xaListLen(batch)
+	wlist := func() any { if alTruthy(lastTop) { return xaAppendFast(batch, []any{topTask}) }; return batch }()
+	rv := pmapVec(xaAirM4bUnifiedWorker, xaAirListToVec(wlist))
+	pr := xaAirM4bMergeWave(rv, 0, nb, cmod, sst, 0)
+	topCres := func() any { if alTruthy(lastTop) { return alAt(rv, nb) }; return nil }()
+	if (rest == nil) {
+		return xaAirM4bFinishUnifiedJitElf(
+			alHead(pr),
+			alTail(pr),
+			topFn,
+			topCres,
+			bcloRefs,
+			jitSyms,
+			jitNoteP,
+			idBase,
+			rtOff,
+		)
+	} else {
+		return xaAirM4bFinishUnifiedJitWaves(
+			rest,
+			alHead(pr),
+			alTail(pr),
+			topFn,
+			topTask,
+			bcloRefs,
+			jitSyms,
+			jitNoteP,
+			idBase,
+			rtOff,
+		)
+	}
+}
+
+// Execute User chunks, optional Top chunk, and the full RT worker for full-JIT builds, then emit the deterministic
+// ELF64. Multi-core builds run in one `pmap-vec` wave (zero wave barriers); low-worker builds (`<= 4` workers with
+// `k-user > 16`) stream 16-chunk waves so finished chunk inputs/outputs free before peak heap.
+// !caps: (!fs-ro !try)
+func xaAirM4bFinishUnifiedJit(cmodp any, topFn any, userTasks any, topTask any, kUser any, idBase any, chk any) any {
+	hasTop := (!(topTask == nil))
+	rtOff := func() any { if alTruthy(hasTop) { return alWrap((kUser + 1)) }; return kUser }()
+	cmodwRt := xaAirStripCmodWorker(cmodp, xaCmodXcmprof(cmodp))
+	idRt := (idBase + ((rtOff + 3) * 10000000))
+	rtTask := alCons(alSym("rt-full"), []any{idRt, cmodwRt})
+	waveP := alAnd((kUser > 16), func() any { return xaAirM4bLowWorkersP() })
+	sp := func() any { if alTruthy(waveP) { return xaAirM4bTakeN(userTasks, 16, nil) }; return alCons(userTasks, nil) }()
+	batch0 := alHead(sp)
+	rest0 := alTail(sp)
+	nb0 := xaListLen(batch0)
+	lastTop0 := alAnd((rest0 == nil), func() any { return hasTop })
+	tail0 := func() any { if alTruthy(lastTop0) { return []any{topTask, rtTask} }; return []any{rtTask} }()
+	w0 := xaAppendFast(batch0, tail0)
+	rtIdx := func() any { if alTruthy(lastTop0) { return alWrap((nb0 + 1)) }; return nb0 }()
+	rv0 := func() any {
+		if (chk == nil) {
+			return pmapVec(xaAirM4bUnifiedWorker, xaAirListToVec(w0))
+		} else {
+			rv := pmapVec(xaAirM4bUnifiedWorker, xaAirListToVec(alCons(alCons(alSym("tychk"), chk), w0)))
+			return xaAirVecFromLoop(rv, 1, alLen(rv), nil)
+		}
+	}()
+	jitNoteP := xaAirM4bJitNoteP(true, cmodp)
+	sst0 := xaStreamNew(
+		func() any { if alTruthy(jitNoteP) { return xaElfAirJitCodeOff() }; return xaElfCodeOff() }(),
+		nil,
+	)
+	sst1a := xaStreamAddIr(xaAirM4bTrampolineIr(), 4194304, sst0)
+	sst1 := xaStreamAddIr(xaAirM4bJitCompatIr(), 4194304, sst1a)
+	rpr := xaAirM4bMergeWave(rv0, rtIdx, alWrap((rtIdx + 1)), cmodp, sst1, xaAlign32Pad(alHead(sst1)))
+	cmod0d := alHead(rpr)
+	sst2 := alTail(rpr)
+	rtJitCands := nth(11, alAt(rv0, rtIdx))
+	bcloRefs := mapKeys(xaAirRtBcloTable())
+	rtData0 := xaAirM4bRtDataOpts(bcloRefs, nil)
+	defLbls := xaAirM4bCollectDataLbls(rtData0, xaLblPut("xa_bss_base", true, nth(1, sst2)))
+	jitSyms := xaAirRtFilterDefinedSyms(rtJitCands, defLbls, nil)
+	upad0 := func() any { if alTruthy(xaCmodO2P(cmod0d)) { return xaAlign64Pad(alHead(sst2)) }; return xaAlign32Pad(alHead(sst2)) }()
+	fpr0 := xaAirM4bMergeWave(rv0, 0, nb0, cmod0d, sst2, upad0)
+	topCres0 := func() any { if alTruthy(lastTop0) { return alAt(rv0, nb0) }; return nil }()
+	if (rest0 == nil) {
+		return xaAirM4bFinishUnifiedJitElf(
+			alHead(fpr0),
+			alTail(fpr0),
+			topFn,
+			topCres0,
+			bcloRefs,
+			jitSyms,
+			jitNoteP,
+			idBase,
+			rtOff,
+		)
+	} else {
+		return xaAirM4bFinishUnifiedJitWaves(
+			rest0,
+			alHead(fpr0),
+			alTail(fpr0),
+			topFn,
+			topTask,
+			bcloRefs,
+			jitSyms,
+			jitNoteP,
+			idBase,
+			rtOff,
+		)
+	}
+}
+
 // Compile already-lowered AIR-H functions in a parallel fused pipeline (LPT chunks + single-wave RT overlap when JIT),
 // overlapping `bclo-tbl`, deferred `chk`, and (at `-O2`) `ipa-hrel` behind user codegen with exact hit recompilation.
+// !caps: (!fs-ro !try)
 func xaAirM4bFinishHmodPar(cmod0 any, topFn any, prof any, hfuncs any, modData any, chk any) any {
 	fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)
 	dk0 := xaAirH2lBuildDataKinds(modData, map[any]any{})
@@ -2262,6 +2358,7 @@ func xaAirM4bInlinePhases(cmod any, fns any, ct any, plan any, kinds any) any {
 
 // Single-pass `-O2` inlining driver: lowers once, applies AIR-H private inlining + 1% AIR-H size guard, and compiles once
 // (a pending deferred type check `chk` rides zero-copy at index 0 of the parallel codegen wave, else runs before sequential codegen).
+// !caps: (!fs-ro !try)
 func xaAirM4bO2InlineSinglePass(cmod any, plan0 any, chk any) any {
 	topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod), 0)
 	pk := xaAirM4bO2InlinePick(cmod, plan0, topFn)
@@ -2314,13 +2411,14 @@ func xaAirM4bO2InlinePick(cmod any, plan0 any, topFn any) any {
 // Back end of `xa-compile-air-m4b-elf-full-prof` on an already prepared module `cmod0` (the warm compile daemon prepares
 // it with a per-request `--no-typecheck`), returning the packed ELF64; `prof` enables per-function profiler fids.
 // Uses single-pass AIR-H inlining + parallel fused codegen at `-O2` when private inline candidates exist.
-// !caps: (!jit !try)
+// !caps: (!jit !fs-ro !try)
 func xaCompileAirM4bCmodElf(cmod any, prof any) any {
 	return xaCompileAirM4bCmodElfChk(cmod, prof, nil)
 }
 
 // Single-pass `-O1` optimizer driver: lowers once, applies bounded tiny leaf `def-` inlining and closed-world in-place
 // `_rmv` unboxing + `raw-mv` promotion, and compiles once (parallel LPT codegen for >= 64 functions, overlapped small path below).
+// !caps: (!fs-ro !try)
 func xaAirM4bO1OptSinglePass(cmod any, plan0 any, chk any) any {
 	topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod), 0)
 	pk := xaAirM4bO1OptPick(cmod, plan0, topFn)
@@ -2410,7 +2508,7 @@ func xaAirM4bO1OptPick(cmod any, plan0 any, topFn any) any {
 // the parallel codegen wave, or before codegen on the sequential paths. A `--caps` build inlines like any other: the
 // frontend has already checked the whole program against its grant, and every inlinee is capability-free
 // (xa-air-m4b-inline-capfree-p); only the sandbox (whose step budget counts calls) keeps its calls.
-// !caps: (!jit !try)
+// !caps: (!jit !fs-ro !try)
 func xaCompileAirM4bCmodElfChk(cmod any, prof any, chk any) any {
 	o2 := xaCmodO2P(cmod)
 	canOpt := ((!alTruthy(xaCmodSandboxP(cmod))) && (!(alTruthy(xaAirM4bNoInlineP(cmod, prof)))))
@@ -2442,7 +2540,7 @@ func xaCompileAirM4bCmodElfChk(cmod any, prof any, chk any) any {
 // Emit the M4b pipeline using LPT-balanced parallel fused chunks and single-wave RT overlap when JIT is detected; a
 // pending deferred type check `chk` rides at index 0 of the codegen wave, else runs before sequential codegen. Only
 // the sandbox selects the sequential uninlined path; a `--caps` grant changes no code generation.
-// !caps: (!jit !try)
+// !caps: (!jit !fs-ro !try)
 func xaCompileAirM4bCmodElfPlan(cmod0 any, prof any, chk any) any {
 	topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0)
 	nF0 := alWrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))))
@@ -2786,7 +2884,7 @@ func xaCompileAirElfVerified(forms any, capsStr any, shk any, prof any, pure any
 }
 
 // Default-option M4b build (no profiling, contracts, or tracing).
-// !caps: (!jit !io !try)
+// !caps: (!jit !io !fs-ro !try)
 func xaCompileAirM4bElfFull(forms any, capsStr any, shk any, pure any, o2 any) any {
 	return xaCompileAirM4bElfFullProf(forms, capsStr, shk, nil, pure, o2, nil, nil)
 }
@@ -2802,32 +2900,32 @@ func xaCompileAirM4bElfO0(forms any) any {
 }
 
 // Compile forms into a packed shaken M4b AIR-runtime ELF64 binary.
-// !caps: (!jit !io !try)
+// !caps: (!jit !io !fs-ro !try)
 func xaCompileAirM4bElfPacked(forms any) any {
 	return xaCompileAirM4bElfFull(forms, "all", true, true, nil)
 }
 
 // Compile forms at `-O2` into a packed shaken M4b AIR-runtime ELF64 binary (the `alien -O2` build).
-// !caps: (!jit !io !try)
+// !caps: (!jit !io !fs-ro !try)
 func xaCompileAirM4bElfO2(forms any) any {
 	return xaCompileAirM4bElfFull(forms, "all", true, true, true)
 }
 
 // Compile forms into a packed shaken M4b AIR-runtime ELF64 binary with runtime `requires`/`ensures` checks enabled.
-// !caps: (!jit !io !try)
+// !caps: (!jit !io !fs-ro !try)
 func xaCompileAirM4bElfContracts(forms any) any {
 	return xaCompileAirM4bElfFullProf(forms, "all", true, nil, true, nil, true, nil)
 }
 
 // `-O2` twin of `xa-compile-air-m4b-elf-contracts` (runtime contract checks on the `-O2` build).
-// !caps: (!jit !io !try)
+// !caps: (!jit !io !fs-ro !try)
 func xaCompileAirM4bElfContractsO2(forms any) any {
 	return xaCompileAirM4bElfFullProf(forms, "all", true, nil, true, true, true, nil)
 }
 
 // Compile the trusted `tools/xa_eval_ext.aln` evaluator into a packed M4b ELF64 binary with the host actor stash ops
 // (`__xa_recv_stash_take` / `__xa_recv_stash_put`) admitted; every other source keeps rejecting them.
-// !caps: (!jit !io !try)
+// !caps: (!jit !io !fs-ro !try)
 func xaCompileAirM4bElfEval(forms any) any {
 	tcMode := func() any {
 		if alTruthy(xaCliNoTypecheckP()) {
@@ -2845,7 +2943,7 @@ func xaCompileAirM4bElfEval(forms any) any {
 }
 
 // Compile forms into a hex-encoded M4b AIR-runtime ELF64 binary (string <= 32 MiB, or chunk list > 32 MiB).
-// !caps: (!jit !io !try)
+// !caps: (!jit !io !fs-ro !try)
 func xaCompileAirM4bElf(forms any) any {
 	packed := xaCompileAirM4bElfPacked(forms)
 	return xaChunksToHexSafe(alTail(packed))
@@ -2859,7 +2957,7 @@ func xaDaemonPrefix() any {
 
 // Portable `--compile-daemon` compile hook: build one packed, shaken M4b x86-64 ELF64 per request (the
 // prefix is unused).
-// !caps: (!jit !io !try)
+// !caps: (!jit !io !fs-ro !try)
 func xaDaemonCompile(forms any, _pfx any) any {
 	return xaCompileAirM4bElfPacked(forms)
 }

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 217 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 220 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1290,6 +1290,27 @@ pub fn xa_air_ipa_spec_hof(funcs: Val, data_kinds: Val) -> Val {
     }
 }
 
+/// Internal loop re-screening only changed functions against a pre-packed `dk-pack` without per-fn HAMT or map allocs.
+// local
+fn xa_air_opt_h_inline_update_cands_pack(old: Val, new: Val, dk_pack: Val, rets_map: Val, cands: Val) -> Val {
+    if (old.is_none() || new.is_none()) {
+        cands
+    } else if al_eq(head(old), head(new)) {
+        xa_air_opt_h_inline_update_cands_pack(tail(old), tail(new), dk_pack, rets_map, cands)
+    } else {
+        let fn_ = head(new);
+        let nm = xa_air_fn_name(fn_);
+        let blks = xa_air_fn_blocks(fn_);
+        let ok = if al_truthy(&(xa_air_opt_h_inline_callee_ok_pack_p(fn_, dk_pack))) {
+            xa_air_opt_h_inline_tc_rets_match_p(blks, 0, blks.len(), xa_air_fn_rets(fn_), rets_map)
+        } else {
+            None
+        };
+        let nc = (if al_truthy(&(ok)) { map_put(cands, nm, fn_) } else { (if cands.contains_key(nm) { map_del(cands, nm) } else { cands }) });
+        xa_air_opt_h_inline_update_cands_pack(tail(old), tail(new), dk_pack, rets_map, nc)
+    }
+}
+
 /// The callee map of xa-air-opt-h-inline-build-cands over `new`, given the map `cands` it returned for the same-length,
 /// same-order `old` list: a pass that keeps a function `eq` keeps its candidacy (callee-ok-p reads only the function and
 /// `data-kinds`, and no pass changes a signature, so the return map is the same), so only rewritten functions are
@@ -1300,11 +1321,7 @@ pub fn xa_air_opt_h_inline_update_cands(old: Val, new: Val, data_kinds: Val, ret
     } else if al_eq(head(old), head(new)) {
         xa_air_opt_h_inline_update_cands(tail(old), tail(new), data_kinds, rets_map, cands)
     } else {
-        let fn_ = head(new);
-        let nm = xa_air_fn_name(fn_);
-        let r = xa_air_opt_h_inline_build_cands_loop(vec![fn_], data_kinds, rets_map, HashMap::new());
-        let nc = (if r.contains_key(nm) { map_put(cands, nm, r.get(nm)) } else { (if cands.contains_key(nm) { map_del(cands, nm) } else { cands }) });
-        xa_air_opt_h_inline_update_cands(tail(old), tail(new), data_kinds, rets_map, nc)
+        xa_air_opt_h_inline_update_cands_pack(old, new, xa_air_opt_sroa_inl_kinds_pack(data_kinds), rets_map, cands)
     }
 }
 
@@ -4058,8 +4075,57 @@ fn xa_be_x64_fwd_imm_ovf_loop(xs: Val, safe_slot_min: Val, defs: Val, reg_m: Val
 }
 
 /// Fold caller spilled-immediate overflow-arg loads directly into `(150 tc-off imm)` before dead-slot-stores runs.
+/// Zero-alloc 2-bit pre-check for `xa-be-x64-fcmp-br-opt` (bit 0) and `xa-be-x64-xs-dep-break` (bit 1).
+pub fn xa_be_x64_xs_post_mask(xs: Val, m: i64) -> i64 {
+    if (xs.is_none() || (m == 3)) {
+        m
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        let r1 = tail(xs);
+        let m1 = if (((m & 1) == 0) &&
+                (op == 5) &&
+                (nth(1, ins) == "b") &&
+                pairp(r1) &&
+                (head(head(r1)) == 5) &&
+                (nth(1, head(r1)) == "e")) {
+            (m | 1)
+        } else {
+            m
+        };
+        let m2 = if (((m1 & 2) == 0) && ((op == 92) || (op == 90) || (op == 116) || (op == 117))) {
+            (m1 | 2)
+        } else {
+            m1
+        };
+        xa_be_x64_xs_post_mask(r1, m2)
+    }
+}
+
+/// Zero-alloc pre-check: true iff `xs` contains an `(op 2, dst=r11, base=rbp)` immediately followed by an
+/// overflow TC-store `(op 71, off>=512, src=r11)`. Sound superset of `xa-be-x64-fwd-imm-ovf-loop` rewrites.
+// local
+fn xa_be_x64_ovf_has_cand_p(xs: Val) -> bool {
+    if (xs.is_none() || tail(xs).is_none()) {
+        None
+    } else {
+        let ins = head(xs);
+        if ((head(ins) == 2) &&
+            (nth(1, ins) == 11) &&
+            (nth(2, ins) == 5) &&
+            al_truthy(&({
+                let nx = head(tail(xs));
+                ((head(nx) == 71) && ((nth(1, nx) >= 512) && (nth(2, nx) == 11)))
+            }))) {
+            true
+        } else {
+            xa_be_x64_ovf_has_cand_p(tail(xs))
+        }
+    }
+}
+
 pub fn xa_be_x64_fwd_imm_ovf_stores(ir: Val, safe_slot_min: Val) -> Val {
-    if (ir.is_none() || (safe_slot_min >= 0)) {
+    if (ir.is_none() || (safe_slot_min >= 0) || (!al_truthy(&(xa_be_x64_ovf_has_cand_p(ir))))) {
         ir
     } else {
         let defs = xa_be_x64_ovf_collect_defs(ir, HashMap::new());

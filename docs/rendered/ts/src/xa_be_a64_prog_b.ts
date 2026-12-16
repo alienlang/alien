@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 140 fns, 0 structs | 8 effectful]
+// [Alien pure view (ts) | 142 fns, 0 structs | 8 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3772,37 +3772,78 @@ export function xaBeA64LeafClone(ir: unknown, flbl: unknown, cSym: unknown, fixr
 }
 
 /**
+ * Coalesce all `56`-bit pointer (`leaf-ptr56`/`leaf-rawptr56`) or `60`-bit unsigned (`u64`/`c-ptr`) AArch64 GPR args
+ * into ONE `orr-r` chain (`x9`) + ONE `ubfm` + ONE `cbnz` (`first` = nil | single reg idx | `'many`).
+ */
+// local
+function xaBeA64LeafChkOrGrp(ps: unknown, i: unknown, ptr56P: unknown, first: unknown, slow: unknown, acc: unknown): unknown {
+  if ((ps === null)) {
+    if ((first === null)) {
+      return acc;
+    } else if (numberp(first)) {
+      return cons(
+        [sym("cbnz"), 9n, slow],
+        cons([sym("ubfm"), 9n, first, (al_truthy(ptr56P) ? 56n : 60n), 63n], acc)
+      );
+    } else {
+      return cons(
+        [sym("cbnz"), 9n, slow],
+        cons([sym("ubfm"), 9n, 9n, (al_truthy(ptr56P) ? 56n : 60n), 63n], acc)
+      );
+    }
+  } else {
+    const fty = xaBeX64ParamFty(head(ps));
+    if (al_equal(fty, "f64")) {
+      return xaBeA64LeafChkOrGrp(tail(ps), i, ptr56P, first, slow, acc);
+    } else {
+      const hit = (
+        al_truthy(ptr56P)
+          ? (al_equal(fty, "leaf-ptr56") || al_equal(fty, "leaf-rawptr56"))
+          : (al_equal(fty, "u64") || al_equal(fty, "c-ptr"))
+      );
+      if ((!al_truthy(hit))) {
+        return xaBeA64LeafChkOrGrp(tail(ps), al_wrap((i + 1n)), ptr56P, first, slow, acc);
+      } else {
+        if ((first === null)) {
+          return xaBeA64LeafChkOrGrp(tail(ps), al_wrap((i + 1n)), ptr56P, i, slow, acc);
+        } else if (numberp(first)) {
+          return xaBeA64LeafChkOrGrp(tail(ps), al_wrap((i + 1n)), ptr56P, sym("many"), slow, cons([sym("orr-r"), 9n, first, i], acc));
+        } else {
+          return xaBeA64LeafChkOrGrp(tail(ps), al_wrap((i + 1n)), ptr56P, sym("many"), slow, cons([sym("orr-r"), 9n, 9n, i], acc));
+        }
+      }
+    }
+  }
+}
+
+/**
  * Reject out-of-range integer/pointer args before touching any incoming C
  * register (`f64` params stay in `d0..d7` without advancing GPR index `i`).
  */
 export function xaBeA64LeafCheckArgs(ps: unknown, i: unknown, slow: unknown, acc: unknown): unknown {
+  const a0 = xaBeA64LeafChkOrGrp(ps, i, true, null, slow, acc);
+  const a1 = xaBeA64LeafChkOrGrp(ps, i, null, null, slow, a0);
+  return xaBeA64LeafCheckI64(ps, i, slow, a1);
+}
+
+// local
+function xaBeA64LeafCheckI64(ps: unknown, i: unknown, slow: unknown, acc: unknown): unknown {
   if ((ps === null)) {
     return acc;
   } else {
     const fty = xaBeX64ParamFty(head(ps));
     if (al_equal(fty, "f64")) {
-      return xaBeA64LeafCheckArgs(tail(ps), i, slow, acc);
+      return xaBeA64LeafCheckI64(tail(ps), i, slow, acc);
     } else {
-      const a = ((al_equal(fty, "i64") || al_equal(fty, "int")) ? cons(
-        [sym("bcond"), "ne", slow],
-        cons([sym("cmp-r"), i, 9n], cons([sym("sbfm"), 9n, i, 0n, 60n], acc))
-      ) : ((al_equal(fty, "u64") ||
-        al_equal(fty, "c-ptr") ||
-        al_equal(fty, "leaf-ptr56") ||
-        al_equal(fty, "leaf-rawptr56")) ? cons(
-        [sym("cbnz"), 9n, slow],
-        cons(
-          [
-            sym("ubfm"),
-            9n,
-            i,
-            ((al_equal(fty, "leaf-ptr56") || al_equal(fty, "leaf-rawptr56")) ? 56n : 60n),
-            63n
-          ],
-          acc
-        )
-      ) : acc));
-      return xaBeA64LeafCheckArgs(tail(ps), al_wrap((i + 1n)), slow, a);
+      const a = (
+        (al_equal(fty, "i64") || al_equal(fty, "int"))
+          ? cons(
+            [sym("bcond"), "ne", slow],
+            cons([sym("cmp-r"), i, 9n], cons([sym("sbfm"), 9n, i, 0n, 60n], acc))
+          )
+          : acc
+      );
+      return xaBeA64LeafCheckI64(tail(ps), al_wrap((i + 1n)), slow, a);
     }
   }
 }

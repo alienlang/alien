@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 189 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 199 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2146,7 +2146,13 @@ pub fn xa_be_leaf_rw_r10m(ref_: Val, pn: Val) -> Val {
             let tb1 = xa_be_leaf_rw_blk(r1, tgt);
             let mb = xa_be_leaf_rb_mk(pn, xa_be_leaf_rb_params(pb1), xa_append_fast(xa_be_leaf_rb_insts(pb1), xa_be_leaf_rb_insts(tb1)), xa_be_leaf_rb_term(tb1), xa_be_leaf_rb_attrs(pb1));
             let r2 = map_put(xa_be_leaf_rw_put_blk(xa_be_leaf_rw_del_blk(r1, tgt), mb), "order", xa_be_leaf_rw_list_rm(r1.get("order"), tgt));
-            xa_be_leaf_rw_dirty(xa_be_leaf_rw_log(r2, vec![sym("r10m"), pn, tgt]))
+            let ex = r1.get("r8ncro-excl");
+            let r3 = if (mapp(ex) && al_truthy(&(ex.get(tgt)))) {
+                map_put(r2, "r8ncro-excl", map_put(map_put(ex, tgt, None), pn, true))
+            } else {
+                r2
+            };
+            xa_be_leaf_rw_dirty(xa_be_leaf_rw_log(r3, vec![sym("r10m"), pn, tgt]))
         }
     }
 }
@@ -2543,6 +2549,180 @@ pub fn xa_be_leaf_rw_r8e(ref_: Val, bn: Val) -> Val {
     }
 }
 
+/// True when runtime symbol `rs` is a scalar FFI read/write/ptr-add fallback (must be proved by R1/R3/R3w or
+/// remain strict `R8` under Theorem 2 Test #5, never outlined by `R8ncro`).
+pub fn xa_be_leaf_rw_scalar_ffi_fb_p(rs: Val) -> Val {
+    (
+        (rs.len() > 11) &&
+        (
+            (rs == "rt_ffi_read_u8") ||
+            (
+                (rs == "rt_ffi_read_i32") ||
+                (
+                    (rs == "rt_ffi_read_u32") ||
+                    (
+                        (rs == "rt_ffi_read_u32_be") ||
+                        (
+                            (rs == "rt_ffi_read_i64") ||
+                            (
+                                (rs == "rt_ffi_read_i64_fx") ||
+                                (
+                                    (rs == "rt_ffi_read_u64_be") ||
+                                    (
+                                        (rs == "rt_ffi_read_f32") ||
+                                        (
+                                            (rs == "rt_ffi_read_f64") ||
+                                            (
+                                                (rs == "rt_ffi_write_u8") ||
+                                                (
+                                                    (rs == "rt_ffi_write_i32") ||
+                                                    (
+                                                        (rs == "rt_ffi_write_u32_be") ||
+                                                        (
+                                                            (rs == "rt_ffi_write_i64") ||
+                                                            (
+                                                                (rs == "rt_ffi_write_u64_be") ||
+                                                                ((rs == "rt_ffi_write_f32") || ((rs == "rt_ffi_write_f64") || (rs == "rt_ffi_ptr_add")))
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// True when decoded runtime callee name `rs` is `rt_div_zero` or a scalar FFI fallback.
+pub fn xa_be_leaf_rw_excl_rt_p(rs: Val) -> Val {
+    if stringp(rs) {
+        (if (rs == "rt_div_zero") { true } else { xa_be_leaf_rw_scalar_ffi_fb_p(rs) })
+    } else {
+        None
+    }
+}
+
+/// True when instruction list `is` contains a scalar FFI fallback call or `rt_div_zero` (any `xa-air-v-callee-name` encoding).
+pub fn xa_be_leaf_rw_has_excl_call_p(is: Val) -> Val {
+    if is.is_none() {
+        None
+    } else if ((xa_be_leaf_rw_op(head(is)) == "call.rt") &&
+        al_truthy(&(xa_be_leaf_rw_excl_rt_p(xa_air_v_callee_name(xa_air_inst_args(head(is))))))) {
+        true
+    } else {
+        xa_be_leaf_rw_has_excl_call_p(tail(is))
+    }
+}
+
+/// True when terminator `tm` is an `R8ncro`-excluded `"div0"` trap or `tailcall.rt` targeting `rt_div_zero`/scalar FFI.
+pub fn xa_be_leaf_rw_excl_term_p(tm: Val) -> Val {
+    if (xa_be_leaf_rw_trap_kind(tm) == "div0") {
+        true
+    } else {
+        if (xa_air_term_op(tm).to_string() == "tailcall.rt") {
+            xa_be_leaf_rw_excl_rt_p(xa_air_v_callee_name(xa_air_term_args(tm)))
+        } else {
+            None
+        }
+    }
+}
+
+/// True when block `b` carries an `R8ncro`-excluded `div0` trap, `rt_div_zero`, or scalar FFI fallback call/tailcall.
+pub fn xa_be_leaf_rw_r8ncro_excl_blk_p(b: Val) -> Val {
+    if al_truthy(&(b)) {
+        al_or(
+            xa_be_leaf_rw_excl_term_p(xa_be_leaf_rb_term(b)),
+            || xa_be_leaf_rw_has_excl_call_p(xa_be_leaf_rb_insts(b))
+        )
+    } else {
+        None
+    }
+}
+
+/// Collect into `acc` (`bn -> t`) every block in `order` carrying an `R8ncro`-excluded `div0`/scalar-FFI site.
+pub fn xa_be_leaf_rw_excl_blks(ref_: Val, order: Val, acc: Val) -> Val {
+    if order.is_none() {
+        acc
+    } else {
+        let bn = head(order);
+        let b = xa_be_leaf_rw_blk(ref_, bn);
+        xa_be_leaf_rw_excl_blks(ref_, tail(order), (if al_truthy(&(xa_be_leaf_rw_r8ncro_excl_blk_p(b))) { map_put(acc, bn, true) } else { acc }))
+    }
+}
+
+/// Propagate `"r8ncro-excl"` across a block split (`bn` -> prefix `bn` + continuation `cn` in `R9g`/`R5aloop`/`R17`).
+pub fn xa_be_leaf_rw_excl_split(ref_: Val, bn: Val, cn: Val) -> Val {
+    let ex = ref_.get("r8ncro-excl");
+    if (!(mapp(ex) && al_truthy(&(ex.get(bn))))) {
+        ref_
+    } else {
+        let bk = xa_be_leaf_rw_r8ncro_excl_blk_p(xa_be_leaf_rw_blk(ref_, bn));
+        let ck = xa_be_leaf_rw_r8ncro_excl_blk_p(xa_be_leaf_rw_blk(ref_, cn));
+        map_put(ref_, "r8ncro-excl", map_put(map_put(ex, bn, (if al_truthy(&(bk)) { true } else { None })), cn, (if (al_truthy(&(ck)) || (!al_truthy(&(bk)))) { true } else { None })))
+    }
+}
+
+/// True when any active block name in `ex` (`bn -> t`) has been deleted from `ref`.
+pub fn xa_be_leaf_rw_excl_missing_p(ref_: Val, ex: Val) -> Val {
+    if (!mapp(ex)) {
+        None
+    } else {
+        xa_be_leaf_rw_excl_missing_ks(ref_, ex, map_keys(ex))
+    }
+}
+
+pub fn xa_be_leaf_rw_excl_missing_ks(ref_: Val, ex: Val, ks: Val) -> Val {
+    if ks.is_none() {
+        None
+    } else if (al_truthy(&(ex.get(head(ks)))) && (xa_be_leaf_rw_blk(ref_, head(ks))).is_none()) {
+        true
+    } else {
+        xa_be_leaf_rw_excl_missing_ks(ref_, ex, tail(ks))
+    }
+}
+
+/// (R8ncro) Read-only general cold-arm bailout: rewrites a non-entry block `bn` with `wr-touched[bn] == false`
+/// (only pure ALU, constant-offset private stack scratch, and read-only GPR integer loads may precede `bn`; zero
+/// foreign stores, `l.memcpy`, FP ops, `l.popcnt`, unwitnessed divisions, or calls) to `(trap "leaf_bail")` and
+/// records `bn` in `"ro-err-blks"` for per-exit AIR and dual-label MIR 3-state lattice verification. Unconditionally
+/// refuses any block (or pruned dominated subgraph) containing `"div0"`, `rt_div_zero`, or a scalar FFI fallback,
+/// and unions all live excluded block names into `"r8ncro-excl"` so downstream replay/shared-prefix steps reject
+/// any transitive pruning of excluded blocks across resumed rounds.
+pub fn xa_be_leaf_rw_r8nc_ro(ref_: Val, bn: Val) -> Val {
+    let ord = ref_.get("order");
+    let b = (if (pairp(ord) && (!(bn == head(ord)))) { xa_be_leaf_rw_blk(ref_, bn) } else { None });
+    let tm = (if al_truthy(&(b)) { xa_be_leaf_rb_term(b) } else { None });
+    if (b.is_none() ||
+        al_truthy(&(xa_be_leaf_rw_bail_term_p(tm))) ||
+        al_truthy(&(xa_be_leaf_rw_r8ncro_excl_blk_p(b)))) {
+        sym("fail")
+    } else {
+        let rt = xa_be_leaf_rw_touched_core(ref_, true);
+        let ref1 = head(rt);
+        let wt = tail(rt);
+        if wt.contains_key(bn) {
+            sym("fail")
+        } else {
+            let ex0 = ref1.get("r8ncro-excl");
+            let ex1 = xa_be_leaf_rw_excl_blks(ref1, ref1.get("order"), (if mapp(ex0) { ex0 } else { HashMap::new() }));
+            let r2 = xa_be_leaf_rw_prune(xa_be_leaf_rw_log(xa_be_leaf_rw_put_blk(ref1, xa_be_leaf_rb_mk(bn, xa_be_leaf_rb_params(b), None, xa_be_leaf_rw_bail_term(), xa_be_leaf_rb_attrs(b))), vec![sym("r8"), bn]));
+            if ((!al_truthy(&(xa_be_leaf_rw_has_ret_p(r2)))) ||
+                al_truthy(&(xa_be_leaf_rw_excl_missing_p(r2, ex1)))) {
+                sym("fail")
+            } else {
+                xa_be_leaf_rw_dirty(map_put(map_put(r2, "ro-err-blks", map_put(r2.get("ro-err-blks"), bn, true)), "r8ncro-excl", ex1))
+            }
+        }
+    }
+}
+
 /// Exact Castagnoli (0x82F63B78 = 2197175160) 256-entry CRC32C table as an immutable `.rodata` `'i32v` entry.
 pub fn xa_be_leaf_crc32c_loop(i: Val, c: Val, k: Val, acc: Val) -> Val {
     if (k > 0) {
@@ -2892,7 +3072,7 @@ pub fn xa_be_leaf_rw_r17_commit(ref_: Val, bn: Val, b: Val, pre: Val, post: Val,
     let r1 = xa_be_leaf_rw_put_blk(ref_, xa_be_leaf_rb_mk(bn, xa_be_leaf_rb_params(b), xa_append_fast(pre, pre_is), pre_tm, xa_be_leaf_rb_attrs(b)));
     let pb = xa_be_leaf_rw_r17_put_bs(r1, new_blks, None, None);
     let r3 = xa_be_leaf_rw_put_blk(nth(0, pb), xa_be_leaf_rb_mk(jn, vec![vec![dn, jty, None]], post, xa_be_leaf_rb_term(b), None));
-    let r4 = map_put(r3, "order", xa_be_leaf_rw_splice(r3.get("order"), bn, xa_append_fast(cons(bn, nth(1, pb)), vec![jn])));
+    let r4 = xa_be_leaf_rw_excl_split(map_put(r3, "order", xa_be_leaf_rw_splice(r3.get("order"), bn, xa_append_fast(cons(bn, nth(1, pb)), vec![jn]))), bn, jn);
     xa_be_leaf_rw_dirty(xa_be_leaf_rw_log(r4, vec![sym("r17"), bn, jn, dn, xa_be_leaf_rw_r17_is_effs(pre_is, None), nth(2, pb), bail]))
 }
 

@@ -1657,11 +1657,16 @@ fn xa_be_x64_r1w_blk_guard(blk: Val, blocks: Val, blkidx: Val, pm0: Val, ucm: Va
 
 /// Precompute `xa-be-x64-r1w-blk-guard` for every block `0..nb-1` into a vector.
 // local
-fn xa_be_x64_r1w_all_guards(blocks: Val, b: Val, nb: Val, blkidx: Val, pm0: Val, ucm: Val, vmap: Val, loc_map: Val, acc: Val) -> Val {
+fn xa_be_x64_r1w_all_guards(blocks: Val, b: Val, nb: Val, blkidx: Val, pm0: Val, ucm: Val, vmap: Val, loc_map: Val, acc: Val, has_g: Val) -> Val {
     if (b >= nb) {
-        xa_air_list_to_vec(reverse(acc))
+        if al_truthy(&(has_g)) {
+            xa_air_list_to_vec(reverse(acc))
+        } else {
+            None
+        }
     } else {
-        xa_be_x64_r1w_all_guards(blocks, al_wrap((b + 1)), nb, blkidx, pm0, ucm, vmap, loc_map, cons(xa_be_x64_r1w_blk_guard(al_vec_ref(blocks, b), blocks, blkidx, pm0, ucm, vmap, loc_map), acc))
+        let g = xa_be_x64_r1w_blk_guard(al_vec_ref(blocks, b), blocks, blkidx, pm0, ucm, vmap, loc_map);
+        xa_be_x64_r1w_all_guards(blocks, al_wrap((b + 1)), nb, blkidx, pm0, ucm, vmap, loc_map, cons(g, acc), (if al_truthy(&(has_g)) { has_g } else { (!g.is_none()) }))
     }
 }
 
@@ -1680,13 +1685,17 @@ fn xa_be_x64_r1w_map_inter(ks: Val, m1: Val, m2: Val, acc: Val) -> Val {
 /// Guard fact map holding along edge `src -> dst` given `g-in` (`bid -> guard-map`) and `guards`.
 // local
 fn xa_be_x64_r1w_edge_guards(src: Val, dst: Val, g_in: Val, guards: Val) -> Val {
-    let gb0 = g_in.get(src);
-    let gb = (if gb0.is_none() { HashMap::new() } else { gb0 });
-    let gd = al_vec_ref(guards, src);
-    if ((!gd.is_none()) && (dst == head(gd))) {
-        xa_obj_x64_str_set(tail(gd), gb)
+    if guards.is_none() {
+        HashMap::new()
     } else {
-        gb
+        let gb0 = g_in.get(src);
+        let gb = (if gb0.is_none() { HashMap::new() } else { gb0 });
+        let gd = al_vec_ref(guards, src);
+        if ((!gd.is_none()) && (dst == head(gd))) {
+            xa_obj_x64_str_set(tail(gd), gb)
+        } else {
+            gb
+        }
     }
 }
 
@@ -1765,7 +1774,11 @@ fn xa_be_x64_r1w_gf_seed_handlers(blocks: Val, b: Val, nb: Val, m: Val) -> Val {
 /// Initialize `g-in` (block 0 and every handler -> `(map)`) and solve forward intersection guard flow.
 // local
 fn xa_be_x64_r1w_guard_flow(blocks: Val, nb: Val, blkidx: Val, guards: Val) -> Val {
-    xa_be_x64_r1w_guard_flow_loop(blocks, nb, blkidx, guards, xa_be_x64_r1w_gf_seed_handlers(blocks, 0, nb, map_put(HashMap::new(), 0, HashMap::new())))
+    if guards.is_none() {
+        HashMap::new()
+    } else {
+        xa_be_x64_r1w_guard_flow_loop(blocks, nb, blkidx, guards, xa_be_x64_r1w_gf_seed_handlers(blocks, 0, nb, map_put(HashMap::new(), 0, HashMap::new())))
+    }
 }
 
 /// True when `op` is `l.mul`/`l.mul.ovf` with an immediate multiple of 8 (proves `aux.fx = 1` in MIR `imul-rri`/`imul-rr`).
@@ -2583,11 +2596,11 @@ pub fn xa_be_x64_r1w_pt_fix(blocks: Val, nb: Val, fn_: Val, vtm: Val, tm: Val) -
 pub fn xa_be_x64_r1w_param_ra_fn(fn_: Val, mfn: Val, vmap: Val, ra: Val, fn_lbl_map: Val, ipra_m: Val) -> Val {
     let blocks = xa_air_fn_blocks(fn_);
     let nb = xa_air_v_nblks(blocks);
-    if ((nb == 0) || (!(al_truthy(&(xa_be_x64_r1w_pneed_p(blocks, 0, nb, 0)))))) {
+    if (nb == 0) {
         None
     } else {
         let pm0 = xa_be_x64_r1w_fix_params(xa_air_fn_params(fn_), HashMap::new());
-        if (pm0.len() == 0) {
+        if ((pm0.len() == 0) || (!(al_truthy(&(xa_be_x64_r1w_pneed_p(blocks, 0, nb, 0)))))) {
             None
         } else {
             let tm0 = xa_be_x64_r1w_pt_fix(blocks, nb, fn_, pm0, HashMap::new());
@@ -2601,7 +2614,7 @@ pub fn xa_be_x64_r1w_param_ra_fn(fn_: Val, mfn: Val, vmap: Val, ra: Val, fn_lbl_
                 let fn_lbl = xa_be_x64_fn_lbl(xa_air_fn_name(fn_).to_string(), fn_lbl_map);
                 let inc_m = xa_be_x64_r1w_self_tc_edges(blocks, 0, nb, fn_lbl, xa_be_x64_fn_entry_aliases(xa_air_fn_attrs(fn_), None), fn_lbl_map, xa_air_blk_name(blocks[0]), xa_be_x64_r1w_inc_edges(blocks, 0, nb, HashMap::new()));
                 let imm_pm0 = (if inc_m.get(xa_air_blk_name(blocks[0])).is_none() { pm0 } else { HashMap::new() });
-                let guards = xa_be_x64_r1w_all_guards(blocks, 0, nb, blkidx, imm_pm0, ucm, vmap, loc_map, None);
+                let guards = xa_be_x64_r1w_all_guards(blocks, 0, nb, blkidx, imm_pm0, ucm, vmap, loc_map, None, None);
                 let g_in = xa_be_x64_r1w_guard_flow(blocks, nb, blkidx, guards);
                 let ok_v0 = xa_be_x64_r1w_entry_vk1_vals(xa_air_fn_params(fn_), 0, HashMap::new());
                 let seed = xa_be_x64_r1w_vk1_seed_blks(blocks, 0, nb, vmap, loc_map, ipra_m, ok_v0, HashMap::new());
