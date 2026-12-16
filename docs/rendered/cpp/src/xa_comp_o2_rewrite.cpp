@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 173 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 175 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -462,6 +462,15 @@ template <typename M, typename K> inline bool al_has(const M& m, const K& k) {
     if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_has(*mp, k);
     return false;
   } else { (void)m; (void)k; return false; }
+}
+template <typename M, typename K> inline auto al_del(const M& m, const K& k) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    DM r = m; r.erase(static_cast<typename DM::key_type>(k)); return r;
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_del(*mp, k);
+    return AlMap{};
+  } else { (void)m; (void)k; return AlMap{}; }
 }
 template <typename M> inline auto al_map_keys(const M& m) {
   using DM = std::decay_t<M>;
@@ -1828,10 +1837,202 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
+/// Bottom-up `-O2` loop for large `let*` blocks maintaining incremental `!map` free-var and flat-CSE sets
+/// (O(1) free-var delta on fallback copy-prop; full index rebuild only on structural SRA, slice, or fallback CSE rewrites).
+// local
+// !unique: fvs: !map, cex: !map
+[[nodiscard]] AlVal xa_o2_simplify_letstar_fast_loop(auto rbnds, auto renvs, auto curbody, auto kept, AlMap fvs, AlMap cex, auto mset, auto globs, auto ctxinfo) {
+  if (al_is_null(rbnds)) {
+    if (al_is_null(kept)) {
+      return xa_mac_mk_progn(curbody);
+    } else {
+      return al_cons(al_sym("let*"), al_cons(kept, curbody));
+    }
+  } else {
+    const auto b = al_head(rbnds);
+    const auto env = al_head(renvs);
+    const auto vname = al_str(xa_mac_bnd_var(b));
+    const auto rhs = al_nth(int64_t{1}, b);
+    const auto typed = al_is_pair(al_head(b));
+    const auto shad = al_nth(int64_t{0}, env);
+    const auto rhs_tenv = al_nth(int64_t{1}, env);
+    const auto rhs_sfenv = al_nth(int64_t{2}, env);
+    const auto used_p = al_has(fvs, vname);
+    const auto sc = al_if(al_is_null(kept), [&]() { return curbody; }, [&]() { return al_list(al_cons(al_sym("let*"), al_cons(kept, curbody))); });
+    const auto sra = al_if((al_truthy(typed) || al_is_null(xa_o2_sra_rhs_spec(rhs, shad, rhs_tenv, mset, ctxinfo))), [&]() { return nullptr; }, [&]() { return xa_o2_try_sra(vname, rhs, sc, rbnds, kept, mset, globs, shad, shad, rhs_tenv, ctxinfo); });
+    const auto rw = al_if(((!al_is_null(sra)) || al_truthy(typed) || al_is_null(xa_o2_slice_call_p(rhs))), [&]() { return nullptr; }, [&]() { return xa_o2_try_sink_slice(vname, rhs, sc, mset, globs, shad, shad); });
+    const auto cp_ok = al_and(
+      al_is_null(sra),
+      [&]() -> AlVal {
+        return al_and(
+          al_is_null(rw),
+          [&]() -> AlVal {
+            return al_and(
+              al_is_null(typed),
+              [&]() -> AlVal {
+                return al_and(
+                  al_is_null(xa_o2_uniq_sym_p(rhs, ctxinfo)),
+                  [&]() -> AlVal {
+                    return al_and(
+                      al_is_null(xa_sb_has_p(vname, mset)),
+                      [&]() -> AlVal {
+                        return xa_o2_copy_prop_rhs_p(rhs, vname, mset, globs, xa_sb_has_p("t", shad), shad);
+                      }
+                    );
+                  }
+                );
+              }
+            );
+          }
+        );
+      }
+    );
+    const auto cp = al_if((al_truthy(cp_ok) && al_truthy(used_p)), [&]() { return xa_o2_try_copy_prop_letstar(vname, rhs, sc, mset, globs, xa_sb_has_p("t", shad), shad); }, [&]() { return nullptr; });
+    const auto ck = al_if(((!al_is_null(sra)) || (!al_is_null(rw)) || al_truthy(cp_ok) || al_truthy(typed)), [&]() { return nullptr; }, [&]() { return xa_o2_cse_flat_key(rhs); });
+    const auto cse = [&]() -> AlVal {
+      if ((!al_is_null(ck)) && al_has(cex, ck)) {
+        return xa_o2_try_cse_in(
+          vname,
+          rhs,
+          sc,
+          rbnds,
+          int64_t{0},
+          true,
+          shad,
+          rhs_tenv,
+          mset,
+          globs,
+          ctxinfo
+        );
+      } else {
+        return nullptr;
+      }
+    }();
+    if (!al_is_null(cp)) {
+      const AlMap f1 = al_if((al_truthy(xa_o2_special_head_p(vname)) || al_truthy(xa_o2_noncall_head_p(vname))), [&]() { return fvs; }, [&]() { return al_del(fvs, vname); }); // !unique
+      const auto yn = xa_o2_copy_prop_sym_name(rhs);
+      const AlMap f2 = al_if(al_is_null(yn), [&]() { return f1; }, [&]() { return al_put(f1, yn, true); }); // !unique
+      return xa_o2_simplify_letstar_fast_loop(
+        al_tail(rbnds),
+        al_tail(renvs),
+        al_tail(cp),
+        nullptr,
+        f2,
+        al_if(al_is_null(al_tail(rbnds)), [&]() { return cex; }, [&]() { return xa_o2_cex_scan(al_tail(cp), cex, AlMap{}, nullptr); }),
+        mset,
+        globs,
+        ctxinfo
+      );
+    } else if ((!al_is_null(sra)) || (!al_is_null(rw)) || (!al_is_null(cse))) {
+      const auto nb = [&]() -> AlVal {
+        if (!al_is_null(sra)) {
+          return al_tail(sra);
+        } else if (!al_is_null(rw)) {
+          return rw;
+        } else if (al_is_null(kept)) {
+          return cse;
+        } else {
+          return al_tail(al_tail(al_head(cse)));
+        }
+      }();
+      const auto nk = [&]() -> AlVal {
+        if (!al_is_null(sra)) {
+          return al_reverse(al_head(sra));
+        } else if (!al_is_null(rw)) {
+          return nullptr;
+        } else if (al_is_null(kept)) {
+          return al_list(b);
+        } else {
+          return al_cons(b, al_head(al_tail(al_head(cse))));
+        }
+      }();
+      const auto ns = al_if(al_is_null(nk), [&]() { return nb; }, [&]() { return al_list(al_cons(al_sym("let*"), al_cons(nk, nb))); });
+      return xa_o2_simplify_letstar_fast_loop(
+        al_tail(rbnds),
+        al_tail(renvs),
+        nb,
+        nk,
+        xa_o2_fv_add(xa_push_exprs_with(nullptr, nullptr, ns), AlMap{}),
+        xa_o2_cex_scan(ns, AlMap{}, AlMap{}, nullptr),
+        mset,
+        globs,
+        ctxinfo
+      );
+    } else if (al_truthy(cp_ok) && (!al_truthy(used_p))) {
+      return xa_o2_simplify_letstar_fast_loop(
+        al_tail(rbnds),
+        al_tail(renvs),
+        curbody,
+        kept,
+        fvs,
+        cex,
+        mset,
+        globs,
+        ctxinfo
+      );
+    } else if (al_is_null(typed) &&
+      (!al_truthy(used_p)) &&
+      al_is_null(xa_sb_has_p(vname, mset)) &&
+      al_truthy(xa_o2_tf_pure_in_p(rhs, shad, rhs_tenv, rhs_sfenv, mset, ctxinfo))) {
+      return xa_o2_simplify_letstar_fast_loop(
+        al_tail(rbnds),
+        al_tail(renvs),
+        curbody,
+        kept,
+        fvs,
+        cex,
+        mset,
+        globs,
+        ctxinfo
+      );
+    } else {
+      return xa_o2_simplify_letstar_fast_loop(
+        al_tail(rbnds),
+        al_tail(renvs),
+        curbody,
+        al_cons(b, kept),
+        xa_o2_fv_add(al_list(al_cons(rhs, nullptr)), al_del(fvs, vname)),
+        al_if((!al_is_null(ck)), [&]() { return al_put(cex, ck, true); }, [&]() { return xa_o2_cex_scan(al_list(rhs), cex, AlMap{}, nullptr); }),
+        mset,
+        globs,
+        ctxinfo
+      );
+    }
+  }
+}
+
+/// Fast `-O2` optimizer for large `let*` blocks (`>= 5` bindings): runs single-pass top-down versioned copy-prop/CSE
+/// then incremental bottom-up SRA, slice-sinking, fallback copy-prop/CSE, and DCE.
+// local
+[[nodiscard]] AlVal xa_o2_simplify_letstar_fast(auto rbnds, auto renvs, auto curbody, auto mset, auto globs, auto ctxinfo) {
+  const auto td = xa_o2_letstar_td_cse(rbnds, renvs, curbody, mset, globs, ctxinfo);
+  const auto rb1 = al_head(td);
+  const auto cb1 = al_tail(td);
+  return xa_o2_simplify_letstar_fast_loop(
+    rb1,
+    renvs,
+    cb1,
+    nullptr,
+    xa_o2_fv_add(xa_push_exprs_with(nullptr, nullptr, cb1), AlMap{}),
+    xa_o2_cex_scan(cb1, AlMap{}, AlMap{}, nullptr),
+    mset,
+    globs,
+    ctxinfo
+  );
+}
+
 /// Dispatches `-O2` binding-level simplification for `let` vs `let*`, reusing precomputed reversed `let*` env snapshots.
 [[nodiscard]] AlVal xa_o2_simplify_let_with(auto hd, auto bnds, auto rbnds, auto renvs, auto body, auto mset, auto globs, auto shad, auto otenv, auto osf, auto ctxinfo) {
   if (al_equal(al_str(hd), "let*")) {
-    return xa_o2_simplify_letstar_loop(rbnds, renvs, body, nullptr, mset, globs, ctxinfo);
+    if (al_is_pair(rbnds) &&
+      al_is_pair(al_tail(rbnds)) &&
+      al_is_pair(al_tail(al_tail(rbnds))) &&
+      al_is_pair(al_tail(al_tail(al_tail(rbnds)))) &&
+      al_is_pair(al_tail(al_tail(al_tail(al_tail(rbnds)))))) {
+      return xa_o2_simplify_letstar_fast(rbnds, renvs, body, mset, globs, ctxinfo);
+    } else {
+      return xa_o2_simplify_letstar_loop(rbnds, renvs, body, nullptr, mset, globs, ctxinfo);
+    }
   } else {
     const auto bshad = xa_sym_set_add_list(xa_cap_let_names(bnds, nullptr), shad);
     return xa_o2_simplify_let_loop(

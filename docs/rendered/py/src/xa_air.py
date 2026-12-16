@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 293 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 298 fns, 0 structs | 0 effectful]
 # effects: pmap=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -39,6 +39,12 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
+def al_map_fold(fn, init, m):  # unordered fold calling fn(acc, k, v) for each entry
+    if not callable(fn): raise TypeError("map-fold: expected function")
+    if not isinstance(m, dict): raise TypeError("map-fold: expected map")
+    acc = init
+    for k, v in m.items(): acc = fn(acc, k, v)
+    return acc
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # List of AIR identifiers, names, tokens, or verifier diagnostic messages.
@@ -2136,9 +2142,16 @@ def xa_air_v_set_union(m1, m2, ordered_keys):
     else:
         return map_merge(m2, m1)
 
-# True when every key of the non-empty map `m1` is a key of the map `m2` (one native unsorted merge).
+# True when every key of map `m1` is a key of map `m2` (zero-alloc scan with cardinality fast-reject).
 def xa_air_v_set_keys_sub_p(m1, m2):
-    return (al_eq(m1, m2) or al_bool(al_num_eq(al_len(map_merge(m2, m1)), al_len(m2))))
+    if al_eq(m1, m2):
+        return True
+    elif ((m1 is None) or al_num_eq(al_len(m1), 0)):
+        return True
+    elif ((m2 is None) or (al_len(m1) > al_len(m2))):
+        return None
+    else:
+        return al_map_fold((lambda ok, k, _v: (al_bool((k in m2)) if al_truthy(ok) else None)), True, m1)
 
 # Retains keys present in both maps while keeping values from the first map.
 def xa_air_v_set_inter_loop(keys, m1, m2, acc):
@@ -3384,12 +3397,68 @@ def xa_air_v_compute_idom_loop(rpo, preds_m, idom, rpo_num):
     else:
         return xa_air_v_compute_idom_loop(rpo, preds_m, head(res), rpo_num)
 
-# Tests whether block a dominates block b by walking idom links toward the entry block.
+# Populates dominator-tree children adjacency lists `kids[p]` for blocks `k..nb-1` from `idom`.
+# local
+# !unique: kids: !vec, -> !vec
+def xa_air_v_dom_kids(idom, k: int, nb: int, kids: list[Any]) -> list[Any]:
+    if (k >= nb):
+        return kids
+    else:
+        p = xa_sb_get_val(k, idom)
+        return xa_air_v_dom_kids(idom, al_wrap((k + 1)), nb, (
+            vec_set(kids, p, cons(k, al_vec_ref(kids, p)))
+            if (numberp(p) and (p >= 0) and (p < nb) and (not al_num_eq(p, k)))
+            else kids
+        ))
+
+# Prepends dominator-tree child block IDs `cs` onto explicit DFS stack `stk`.
+# local
+def xa_air_v_dom_dfs_push(cs, stk):
+    if (cs is None):
+        return stk
+    else:
+        return xa_air_v_dom_dfs_push(tail(cs), cons(head(cs), stk))
+
+# Iterative Euler-tour DFS over dominator tree `kids`, filling flat `!i64-vec` entry/exit timestamps `(tin . tout)`.
+# local
+# !unique: tin: !i64-vec, tout: !i64-vec
+def xa_air_v_dom_dfs(stk, kids: list[Any], tin: list[int], tout: list[int], tm: int):
+    if (stk is None):
+        return cons(tin, tout)
+    else:
+        x = head(stk)
+        rest = tail(stk)
+        if (x < 0):
+            return xa_air_v_dom_dfs(rest, kids, tin, i64_vec_set(tout, al_wrap((-1 - x)), tm), tm)
+        elif (al_vec_ref(tin, x) >= 0):
+            return xa_air_v_dom_dfs(rest, kids, tin, tout, tm)
+        else:
+            return xa_air_v_dom_dfs(xa_air_v_dom_dfs_push(al_vec_ref(kids, x), cons(al_wrap((-1 - x)), rest)), kids, i64_vec_set(tin, x, tm), tout, al_wrap((tm + 1)))
+
+# Builds O(1) dominance Euler-tour `(tin . tout)` tables from `idom` for `nb` blocks in O(nb) time.
+def xa_air_v_dom_euler(idom, nb: int):
+    kids = xa_air_v_dom_kids(idom, 1, nb, xa_air_mk_vec_fill(nb, None))
+    return xa_air_v_dom_dfs([0], kids, ([-1] * nb), ([-1] * nb), 0)
+
+# Tests whether block a dominates block b in O(1) via Euler `(tin . tout)` or by walking `idom` links toward entry.
 def xa_air_v_dom_p(a, b, idom):
     if al_num_eq(a, b):
         return True
     elif al_num_eq(b, 0):
         return None
+    elif pairp(idom):
+        tin = head(idom)
+        tout = tail(idom)
+        nb = al_len(tin)
+        if ((a < 0) or (a >= nb) or (b < 0) or (b >= nb)):
+            return None
+        else:
+            ta = al_vec_ref(tin, a)
+            tb = al_vec_ref(tin, b)
+            return (
+                al_bool((ta >= 0)) and
+                (al_bool((tb >= 0)) and (al_bool((ta <= tb)) and al_bool((tb < al_vec_ref(tout, a)))))
+            )
     else:
         p = xa_sb_get_val(b, idom)
         if (p is None):
@@ -3434,8 +3503,9 @@ def xa_air_v_check_dom_insts(insts, i, n, b, reachable_p, valtbl, idom, fn_name,
         e1 = xa_air_v_check_var_dom(vars, b, i, reachable_p, valtbl, idom, fn_name, blk_name, xa_air_inst_src(inst), errs)
         return xa_air_v_check_dom_insts(insts, al_wrap((i + 1)), n, b, reachable_p, valtbl, idom, fn_name, blk_name, e1)
 
-# Checks SSA dominance across all blocks and rejects orphan handler blocks untargeted by reachable h.catch.enter.
-def xa_air_v_check_dom_blks(blocks, b, nb, rpo_num, valtbl, idom, htargets_m, fn_name, errs):
+# Checks SSA dominance across blocks `b..nb-1` using `dom` (Euler `(tin . tout)` or `idom` map) and rejects orphan handlers.
+# local
+def xa_air_v_check_dom_blks_loop(blocks, b: int, nb: int, rpo_num, valtbl, dom, htargets_m, fn_name, errs):
     if (b >= nb):
         return errs
     else:
@@ -3450,14 +3520,19 @@ def xa_air_v_check_dom_blks(blocks, b, nb, rpo_num, valtbl, idom, htargets_m, fn
             if (al_truthy(is_h) and ((reachable_p is None) or (not al_truthy(xa_sb_has_p(b, htargets_m)))))
             else errs
         )
-        e1 = xa_air_v_check_dom_insts(insts, 0, n, b, reachable_p, valtbl, idom, fn_name, bname, e0)
+        e1 = xa_air_v_check_dom_insts(insts, 0, n, b, reachable_p, valtbl, dom, fn_name, bname, e0)
         term = xa_air_blk_term(blk)
         e2 = (
             e1
             if (term is None)
-            else xa_air_v_check_var_dom(xa_air_v_term_vars(term), b, n, reachable_p, valtbl, idom, fn_name, bname, xa_air_term_src(term), e1)
+            else xa_air_v_check_var_dom(xa_air_v_term_vars(term), b, n, reachable_p, valtbl, dom, fn_name, bname, xa_air_term_src(term), e1)
         )
-        return xa_air_v_check_dom_blks(blocks, al_wrap((b + 1)), nb, rpo_num, valtbl, idom, htargets_m, fn_name, e2)
+        return xa_air_v_check_dom_blks_loop(blocks, al_wrap((b + 1)), nb, rpo_num, valtbl, dom, htargets_m, fn_name, e2)
+
+# Checks SSA dominance across all blocks (precomputing O(1) Euler `(tin . tout)` when `nb > 4`) and rejects orphan handlers.
+def xa_air_v_check_dom_blks(blocks, b, nb, rpo_num, valtbl, idom, htargets_m, fn_name, errs):
+    dom = (xa_air_v_dom_euler(idom, nb) if ((nb > 4) and mapp(idom)) else idom)
+    return xa_air_v_check_dom_blks_loop(blocks, b, nb, rpo_num, valtbl, dom, htargets_m, fn_name, errs)
 
 # Enforces that edges into a unique block param pass a single-use, non-constant unique variable.
 def xa_air_v_check_unique_edge_params(arg_ops, bparams, idx, valtbl, blocks, uses_m, fn_name, blk_name, errs):

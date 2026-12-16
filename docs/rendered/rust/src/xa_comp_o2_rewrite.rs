@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 173 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 175 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -757,10 +757,127 @@ pub fn xa_o2_simplify_letstar_loop(rbnds: Val, renvs: Val, curbody: Val, kept: V
     }
 }
 
+/// Bottom-up `-O2` loop for large `let*` blocks maintaining incremental `!map` free-var and flat-CSE sets
+/// (O(1) free-var delta on fallback copy-prop; full index rebuild only on structural SRA, slice, or fallback CSE rewrites).
+// local
+// !unique: fvs: !map, cex: !map
+fn xa_o2_simplify_letstar_fast_loop(rbnds: Val, renvs: Val, curbody: Val, kept: Val, fvs: HashMap<Val, Val>, cex: HashMap<Val, Val>, mset: Val, globs: Val, ctxinfo: Val) -> Val {
+    if rbnds.is_none() {
+        if kept.is_none() {
+            xa_mac_mk_progn(curbody)
+        } else {
+            cons(sym("let*"), cons(kept, curbody))
+        }
+    } else {
+        let b = head(rbnds);
+        let env = head(renvs);
+        let vname = xa_mac_bnd_var(b).to_string();
+        let rhs = nth(1, b);
+        let typed = pairp(head(b));
+        let shad = nth(0, env);
+        let rhs_tenv = nth(1, env);
+        let rhs_sfenv = nth(2, env);
+        let used_p = fvs.contains_key(vname);
+        let sc = (if kept.is_none() { curbody } else { vec![cons(sym("let*"), cons(kept, curbody))] });
+        let sra = if (al_truthy(&(typed)) || (xa_o2_sra_rhs_spec(rhs, shad, rhs_tenv, mset, ctxinfo)).is_none()) {
+            None
+        } else {
+            xa_o2_try_sra(vname, rhs, sc, rbnds, kept, mset, globs, shad, shad, rhs_tenv, ctxinfo)
+        };
+        let rw = if ((!sra.is_none()) || al_truthy(&(typed)) || xa_o2_slice_call_p(rhs).is_none()) {
+            None
+        } else {
+            xa_o2_try_sink_slice(vname, rhs, sc, mset, globs, shad, shad)
+        };
+        let cp_ok = if sra.is_none() {
+            if rw.is_none() {
+                if typed.is_none() {
+                    if (xa_o2_uniq_sym_p(rhs, ctxinfo)).is_none() {
+                        if (xa_sb_has_p(vname, mset)).is_none() {
+                            xa_o2_copy_prop_rhs_p(rhs, vname, mset, globs, xa_sb_has_p("t", shad), shad)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let cp = if (al_truthy(&(cp_ok)) && al_truthy(&(used_p))) {
+            xa_o2_try_copy_prop_letstar(vname, rhs, sc, mset, globs, xa_sb_has_p("t", shad), shad)
+        } else {
+            None
+        };
+        let ck = if ((!sra.is_none()) || (!rw.is_none()) || al_truthy(&(cp_ok)) || al_truthy(&(typed))) {
+            None
+        } else {
+            xa_o2_cse_flat_key(rhs)
+        };
+        let cse = if ((!ck.is_none()) && cex.contains_key(ck)) {
+            xa_o2_try_cse_in(vname, rhs, sc, rbnds, 0, true, shad, rhs_tenv, mset, globs, ctxinfo)
+        } else {
+            None
+        };
+        if (!cp.is_none()) {
+            let f1: HashMap<Val, Val> = if (al_truthy(&(xa_o2_special_head_p(vname))) || al_truthy(&(xa_o2_noncall_head_p(vname)))) {
+                fvs
+            } else {
+                map_del(fvs, vname)
+            }; // !unique
+            let yn = xa_o2_copy_prop_sym_name(rhs);
+            let f2: HashMap<Val, Val> = (if yn.is_none() { f1 } else { map_put(f1, yn, true) }); // !unique
+            xa_o2_simplify_letstar_fast_loop(tail(rbnds), tail(renvs), tail(cp), None, f2, (if tail(rbnds).is_none() { cex } else { xa_o2_cex_scan(tail(cp), cex, HashMap::new(), None) }), mset, globs, ctxinfo)
+        } else if ((!sra.is_none()) || (!rw.is_none()) || (!cse.is_none())) {
+            let nb = (if (!sra.is_none()) { tail(sra) } else { (if (!rw.is_none()) { rw } else { (if kept.is_none() { cse } else { tail(tail(head(cse))) }) }) });
+            let nk = (if (!sra.is_none()) { reverse(head(sra)) } else { (if (!rw.is_none()) { None } else { (if kept.is_none() { vec![b] } else { cons(b, head(tail(head(cse)))) }) }) });
+            let ns = (if nk.is_none() { nb } else { vec![cons(sym("let*"), cons(nk, nb))] });
+            xa_o2_simplify_letstar_fast_loop(tail(rbnds), tail(renvs), nb, nk, xa_o2_fv_add(xa_push_exprs_with(None, None, ns), HashMap::new()), xa_o2_cex_scan(ns, HashMap::new(), HashMap::new(), None), mset, globs, ctxinfo)
+        } else if (al_truthy(&(cp_ok)) && (!al_truthy(&(used_p)))) {
+            xa_o2_simplify_letstar_fast_loop(tail(rbnds), tail(renvs), curbody, kept, fvs, cex, mset, globs, ctxinfo)
+        } else if (typed.is_none() &&
+            (!al_truthy(&(used_p))) &&
+            (xa_sb_has_p(vname, mset)).is_none() &&
+            al_truthy(&(xa_o2_tf_pure_in_p(rhs, shad, rhs_tenv, rhs_sfenv, mset, ctxinfo)))) {
+            xa_o2_simplify_letstar_fast_loop(tail(rbnds), tail(renvs), curbody, kept, fvs, cex, mset, globs, ctxinfo)
+        } else {
+            xa_o2_simplify_letstar_fast_loop(tail(rbnds), tail(renvs), curbody, cons(b, kept), xa_o2_fv_add(vec![cons(rhs, None)], map_del(fvs, vname)), if (!ck.is_none()) {
+                map_put(cex, ck, true)
+            } else {
+                xa_o2_cex_scan(vec![rhs], cex, HashMap::new(), None)
+            }, mset, globs, ctxinfo)
+        }
+    }
+}
+
+/// Fast `-O2` optimizer for large `let*` blocks (`>= 5` bindings): runs single-pass top-down versioned copy-prop/CSE
+/// then incremental bottom-up SRA, slice-sinking, fallback copy-prop/CSE, and DCE.
+// local
+fn xa_o2_simplify_letstar_fast(rbnds: Val, renvs: Val, curbody: Val, mset: Val, globs: Val, ctxinfo: Val) -> Val {
+    let td = xa_o2_letstar_td_cse(rbnds, renvs, curbody, mset, globs, ctxinfo);
+    let rb1 = head(td);
+    let cb1 = tail(td);
+    xa_o2_simplify_letstar_fast_loop(rb1, renvs, cb1, None, xa_o2_fv_add(xa_push_exprs_with(None, None, cb1), HashMap::new()), xa_o2_cex_scan(cb1, HashMap::new(), HashMap::new(), None), mset, globs, ctxinfo)
+}
+
 /// Dispatches `-O2` binding-level simplification for `let` vs `let*`, reusing precomputed reversed `let*` env snapshots.
 pub fn xa_o2_simplify_let_with(hd: Val, bnds: Val, rbnds: Val, renvs: Val, body: Val, mset: Val, globs: Val, shad: Val, otenv: Val, osf: Val, ctxinfo: Val) -> Val {
     if (hd.to_string() == "let*") {
-        xa_o2_simplify_letstar_loop(rbnds, renvs, body, None, mset, globs, ctxinfo)
+        if (pairp(rbnds) &&
+            pairp(tail(rbnds)) &&
+            pairp(tail(tail(rbnds))) &&
+            pairp(tail(tail(tail(rbnds)))) &&
+            pairp(tail(tail(tail(tail(rbnds)))))) {
+            xa_o2_simplify_letstar_fast(rbnds, renvs, body, mset, globs, ctxinfo)
+        } else {
+            xa_o2_simplify_letstar_loop(rbnds, renvs, body, None, mset, globs, ctxinfo)
+        }
     } else {
         let bshad = xa_sym_set_add_list(xa_cap_let_names(bnds, None), shad);
         xa_o2_simplify_let_loop(bnds, bnds, 0, body, mset, globs, shad, bshad, otenv, osf, ctxinfo, None)

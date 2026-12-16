@@ -22,16 +22,6 @@
         t
         (xa-euv-bnds-has-p (cdr bnds) vname)))))
 
-;; Queues `let*` initializer RHSs and body onto the variable-use stack, stopping once a binding shadows `vname`.
-(def xa-euv-push-letstar (bnds body stk vname)
-  (if (null bnds)
-    (xa-rev-prepend body stk)
-    (let* ((b (car bnds))
-           (s1 (cons (nth 1 b) stk)))
-      (if (and (pairp b) (equal (str (xa-mac-bnd-var b)) vname))
-        s1
-        (xa-euv-push-letstar (cdr bnds) body s1 vname)))))
-
 ;; Lexical-scope-aware explicit-stack scan testing whether `vname` occurs free in any queued expression.
 (def xa-euv-loop (stk vname)
   (if (null stk)
@@ -41,6 +31,16 @@
       (cond
         ((symbolp expr)
          (if (equal (str expr) vname) t (xa-euv-loop rem vname)))
+        ((and (vecp expr) (fx= (vec-len expr) 3) (eq (vec-ref expr 0) 'xa-euv-ls))
+         (let ((bnds (vec-ref expr 1))
+               (body (vec-ref expr 2)))
+           (if (null bnds)
+             (xa-euv-loop (xa-rev-prepend body rem) vname)
+             (let* ((b (car bnds))
+                    (rhs (nth 1 b)))
+               (if (and (pairp b) (equal (str (xa-mac-bnd-var b)) vname))
+                 (xa-euv-loop (cons rhs rem) vname)
+                 (xa-euv-loop (cons rhs (cons (vec 'xa-euv-ls (cdr bnds) body) rem)) vname))))))
         ((null (pairp expr)) (xa-euv-loop rem vname))
         (t
          (let* ((hd (car expr))
@@ -58,7 +58,7 @@
                       (xa-euv-loop s1 vname)
                       (xa-euv-loop (xa-rev-prepend (cdr args) s1) vname))))
                  ((equal hn "let*")
-                  (xa-euv-loop (xa-euv-push-letstar (car args) (cdr args) rem vname) vname))
+                  (xa-euv-loop (cons (vec 'xa-euv-ls (car args) (cdr args)) rem) vname))
                  ((equal hn "mv-let")
                   (let ((s1 (cons (nth 1 args) rem)))
                     (if (xa-euv-sym-in-list-p (car args) vname)
@@ -2266,6 +2266,311 @@
                  ((xa-o2-cse-occurs-loop (xa-push-exprs-with nil nil scope) rhs watched)
                   (xa-o2-cse-rw-list scope nil nil rhs (sym vname) watched))
                  (t nil))))))))))
+
+;; Prepends canonical prefix-free key segments for atomic or `(quote atom)` arg `a` onto reversed `acc`, or nil if non-flat.
+(def- xa-o2-cse-arg-push (a acc)
+  (cond
+    ((null a) (cons " n" acc))
+    ((symbolp a) (let ((s (str a))) (cons s (cons ":" (cons (str (len s)) (cons " s" acc))))))
+    ((stringp a) (cons a (cons ":" (cons (str (len a)) (cons " q" acc)))))
+    ((xa-o2-fixnum-lit-p a) (cons (str a) (cons " i" acc)))
+    ((and (pairp a) (symbolp (car a)) (equal (str (car a)) "quote")
+          (pairp (cdr a)) (null (cdr (cdr a))))
+     (let ((qv (nth 1 a)))
+       (cond
+         ((null qv) (cons " Qn" acc))
+         ((symbolp qv) (let ((s (str qv))) (cons s (cons ":" (cons (str (len s)) (cons " Qs" acc))))))
+         ((stringp qv) (cons qv (cons ":" (cons (str (len qv)) (cons " Qq" acc)))))
+         ((xa-o2-fixnum-lit-p qv) (cons (str qv) (cons " Qi" acc)))
+         (t nil))))
+    (t nil)))
+
+;; Collects canonical key segments for flat CSE arguments `args` in reverse onto `acc`, joining once via `bytes-concat`.
+(def- xa-o2-cse-args-key (args acc)
+  (if (null args)
+    (bytes-concat (reverse acc))
+    (let ((na (xa-o2-cse-arg-push (car args) acc)))
+      (if (null na) nil (xa-o2-cse-args-key (cdr args) na)))))
+
+;; Returns an injective canonical key string when `expr` is a flat CSE-shaped call `(op atom...)`, else nil.
+(def xa-o2-cse-flat-key (expr)
+  (if (or (null (pairp expr)) (null (symbolp (car expr))))
+    nil
+    (let ((hn (str (car expr))))
+      (if (or (xa-o2-special-head-p hn) (xa-o2-noncall-head-p hn))
+        nil
+        (xa-o2-cse-args-key (cdr expr) (list hn ":" (str (len hn))))))))
+
+;; Explicit-stack lexical free-variable collector matching `xa-euv-loop`, updating `!map` `fvs` in place.
+(def xa-o2-fv-add (stk (fvs !map)) -> !map
+  (if (null stk)
+    fvs
+    (let* ((top (car stk)) (rem (cdr stk)) (expr (car top)) (shad (cdr top)))
+      (cond
+        ((symbolp expr)
+         (let ((nm (str expr)))
+           (xa-o2-fv-add rem (if (not (null (xa-sb-has-p nm shad))) fvs (put fvs nm t)))))
+        ((null (pairp expr)) (xa-o2-fv-add rem fvs))
+        (t
+         (let* ((hd (car expr)) (args (cdr expr)))
+           (if (null (symbolp hd))
+             (xa-o2-fv-add (xa-push-exprs-with shad rem expr) fvs)
+             (let ((hn (str hd)))
+               (cond
+                 ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (xa-o2-fv-add rem fvs))
+                 ((equal hn "let")
+                  (let* ((bnds (car args)) (nshad (xa-sym-set-add-list (xa-cap-let-names bnds nil) shad)))
+                    (xa-o2-fv-add (xa-push-let-rhss bnds shad (xa-push-exprs-with nshad rem (cdr args))) fvs)))
+                 ((equal hn "let*")
+                  (let ((p (xa-o2-ord-push-letstar (car args) shad rem)))
+                    (xa-o2-fv-add (xa-push-exprs-with (car p) (cdr p) (cdr args)) fvs)))
+                 ((equal hn "mv-let")
+                  (let ((nshad (xa-sym-set-add-list (car args) shad)))
+                    (xa-o2-fv-add (cons (cons (nth 1 args) shad) (xa-push-exprs-with nshad rem (cdr (cdr args)))) fvs)))
+                 ((equal hn "lambda")
+                  (xa-o2-fv-add (xa-push-exprs-with (xa-sym-set-add-list (car args) shad) rem (cdr args)) fvs))
+                 ((equal hn "case")
+                  (xa-o2-fv-add (cons (cons (car args) shad) (xa-push-case-clauses (cdr args) shad rem)) fvs))
+                 ((equal hn "cond") (xa-o2-fv-add (xa-push-cond-clauses args shad rem) fvs))
+                 ((equal hn "__xa_setq")
+                  (let* ((tn (str (car args)))
+                         ((f1 !map) (if (not (null (xa-sb-has-p tn shad))) fvs (put fvs tn t))))
+                    (xa-o2-fv-add (cons (cons (nth 1 args) shad) rem) f1)))
+                 ((equal hn "__xa_uniq")
+                  (xa-o2-fv-add (if (pairp (cdr args)) (cons (cons (nth 1 args) shad) rem) rem) fvs))
+                 ((or (equal hn "if") (equal hn "and") (equal hn "or") (equal hn "progn")
+                      (equal hn "__xa_while") (equal hn "catch-return") (equal hn "return-val")
+                      (equal hn "values") (equal hn "with-arena"))
+                  (xa-o2-fv-add (xa-push-exprs-with shad rem args) fvs))
+                 (t
+                  (xa-o2-fv-add (xa-push-exprs-with shad rem args)
+                    (if (not (null (xa-sb-has-p hn shad))) fvs (put fvs hn t)))))))))))))
+
+;; Explicit-stack collector of flat CSE keys (`track-dups=nil` returns `seen`; `track-dups=t` returns `dups`).
+(def xa-o2-cex-scan (stk (seen !map) (dups !map) track-dups) -> !map
+  (if (null stk)
+    (if track-dups dups seen)
+    (let ((expr (car stk)) (rem (cdr stk)))
+      (if (null (pairp expr))
+        (xa-o2-cex-scan rem seen dups track-dups)
+        (let ((hd (car expr)) (args (cdr expr)))
+          (if (null (symbolp hd))
+            (xa-o2-cex-scan (xa-rev-prepend expr rem) seen dups track-dups)
+            (case hd
+              (quote (xa-o2-cex-scan rem seen dups track-dups))
+              ((let let*) (xa-o2-cex-scan (xa-push-mc-rhss (car args) (xa-rev-prepend (cdr args) rem)) seen dups track-dups))
+              (mv-let (xa-o2-cex-scan (cons (nth 1 args) (xa-rev-prepend (cdr (cdr args)) rem)) seen dups track-dups))
+              (lambda (xa-o2-cex-scan (xa-rev-prepend (cdr args) rem) seen dups track-dups))
+              (case (xa-o2-cex-scan (cons (car args) (xa-ref-scan-push-case (cdr args) rem)) seen dups track-dups))
+              (cond (xa-o2-cex-scan (xa-leaf-cond-push args rem) seen dups track-dups))
+              (else
+               (let ((hn (str hd)))
+                 (cond
+                   ((equal hn "__xa_vec_lit") (xa-o2-cex-scan rem seen dups track-dups))
+                   ((equal hn "__xa_setq") (xa-o2-cex-scan (if (pairp (cdr args)) (cons (nth 1 args) rem) rem) seen dups track-dups))
+                   (t
+                    (let ((k (xa-o2-cse-flat-key expr)))
+                      (cond
+                        ((null k) (xa-o2-cex-scan (xa-rev-prepend args rem) seen dups track-dups))
+                        ((and track-dups (has seen k)) (xa-o2-cex-scan rem seen (put dups k t) track-dups))
+                        (t (xa-o2-cex-scan rem (put seen k t) dups track-dups)))))))))))))))
+
+;; Returns the current scope-local binding version of `nm` in `vers` (0 when unshadowed).
+(def- xa-o2-cse-td-ver (vers nm) (let ((v (get vers nm))) (if (null v) 0 v)))
+;; Increments the scope-local binding version of variable name `nm` in `vers` in O(1).
+(def- xa-o2-cse-td-bump1 (nm vers) (put vers nm (fx+ (xa-o2-cse-td-ver vers nm) 1)))
+;; Increments scope-local binding versions for every symbol or string name in `xs`.
+(def- xa-o2-cse-td-bump-xs (xs vers)
+  (if (null xs) vers
+    (let ((x (car xs)))
+      (xa-o2-cse-td-bump-xs (cdr xs) (xa-o2-cse-td-bump1 (if (symbolp x) (str x) x) vers)))))
+;; Snapshots `(nm . ver)` pairs for every watched name in `watched` against current `vers`.
+(def- xa-o2-cse-td-snap (watched vers acc)
+  (if (null watched) acc
+    (let ((nm (car watched)))
+      (xa-o2-cse-td-snap (cdr watched) vers (cons (cons nm (xa-o2-cse-td-ver vers nm)) acc)))))
+;; True when every `(nm . ver)` pair in `wvers` still matches its current binding version in `vers`.
+(def- xa-o2-cse-td-wvers-ok-p (wvers vers)
+  (if (null wvers) t
+    (let ((p (car wvers)))
+      (and (fx= (xa-o2-cse-td-ver vers (car p)) (cdr p)) (xa-o2-cse-td-wvers-ok-p (cdr wvers) vers)))))
+;; Looks up a live capture-safe copy-prop replacement for `nm` in `cpenv`, returning `(t . repl)` or nil.
+(def- xa-o2-cse-td-cp-hit (nm cpenv vers)
+  (let ((hit (get cpenv nm)))
+    (if (and (not (null hit)) (fx= (xa-o2-cse-td-ver vers nm) (vec-ref hit 1))
+             (let ((rnm (vec-ref hit 2))) (or (null rnm) (fx= (xa-o2-cse-td-ver vers rnm) (vec-ref hit 3)))))
+      (cons t (vec-ref hit 0)) nil)))
+;; Looks up a live CSE replacement for flat call `expr` with key `k` in `avail` under `vers`, else returns `expr`.
+(def- xa-o2-cse-td-avail-hit (k expr avail vers)
+  (let ((hit (if (null k) nil (get avail k))))
+    (if (and (not (null hit)) (xa-o2-cse-td-wvers-ok-p (nth 2 hit) vers) (xa-ast-equal-p expr (nth 1 hit)))
+      (sym (nth 0 hit)) expr)))
+
+;; Explicit-stack list driver for top-down versioned CSE and copy-prop substitution.
+(def- xa-o2-cse-td-list (xs avail cpenv vers kstk)
+  (cond ((null xs) (xa-o2-cse-td-cont nil kstk))
+        ((and (fx= (map-len avail) 0) (fx= (map-len cpenv) 0)) (xa-o2-cse-td-cont xs kstk))
+        (t (xa-o2-cse-td-eval (car xs) avail cpenv vers (cons (vec 0 nil (cdr xs) avail cpenv vers) kstk)))))
+
+;; Explicit-stack `case` clause rewriter for top-down versioned CSE and copy-prop substitution.
+(def- xa-o2-cse-td-clauses (cls avail cpenv vers kstk)
+  (if (null cls) (xa-o2-cse-td-cont nil kstk)
+    (xa-o2-cse-td-list (cdr (car cls)) avail cpenv vers (cons (vec 4 nil (cdr cls) (car (car cls)) avail cpenv vers) kstk))))
+
+;; Explicit-stack top-down versioned CSE and copy-prop expression rewriter respecting lexical shadowing.
+(def- xa-o2-cse-td-eval (expr avail cpenv vers kstk)
+  (cond
+    ((and (fx= (map-len avail) 0) (fx= (map-len cpenv) 0)) (xa-o2-cse-td-cont expr kstk))
+    ((symbolp expr)
+     (let ((cp (if (fx= (map-len cpenv) 0) nil (xa-o2-cse-td-cp-hit (str expr) cpenv vers))))
+       (xa-o2-cse-td-cont (if (null cp) expr (cdr cp)) kstk)))
+    ((null (pairp expr)) (xa-o2-cse-td-cont expr kstk))
+    (t
+     (let* ((hd (car expr)) (args (cdr expr)))
+       (if (null (symbolp hd))
+         (xa-o2-cse-td-list expr avail cpenv vers kstk)
+         (case hd
+           (quote (xa-o2-cse-td-cont expr kstk))
+           ((let let*)
+            (let ((bnds (car args)))
+              (if (null bnds)
+                (xa-o2-cse-td-list (cdr args) avail cpenv vers (cons (vec 1 (list hd nil)) kstk))
+                (let ((b0 (car bnds)))
+                  (xa-o2-cse-td-eval (nth 1 b0) avail cpenv vers
+                    (cons (vec 2 hd nil (cdr bnds) (cdr args) (car b0) avail cpenv vers (eq hd 'let*)) kstk))))))
+           (cond
+            (if (null args) (xa-o2-cse-td-cont expr kstk)
+              (xa-o2-cse-td-list (car args) avail cpenv vers (cons (vec 3 nil (cdr args) avail cpenv vers) (cons (vec 1 (list hd)) kstk)))))
+           (case (xa-o2-cse-td-eval (car args) avail cpenv vers (cons (vec 5 hd (cdr args) avail cpenv vers) kstk)))
+           (mv-let (xa-o2-cse-td-eval (nth 1 args) avail cpenv vers (cons (vec 6 (car args) (cdr (cdr args)) avail cpenv vers) kstk)))
+           (lambda (xa-o2-cse-td-list (cdr args) avail cpenv (xa-o2-cse-td-bump-xs (car args) vers) (cons (vec 1 (list hd (car args))) kstk)))
+           (else
+            (let ((hn (str hd)))
+              (cond
+                ((equal hn "__xa_vec_lit") (xa-o2-cse-td-cont expr kstk))
+                ((equal hn "__xa_setq") (xa-o2-cse-td-list (cdr args) avail cpenv vers (cons (vec 1 (list hd (car args))) kstk)))
+                ((fx= (map-len cpenv) 0)
+                 (let ((k (xa-o2-cse-flat-key expr)))
+                   (if (not (null k))
+                     (xa-o2-cse-td-cont (xa-o2-cse-td-avail-hit k expr avail vers) kstk)
+                     (xa-o2-cse-td-list args avail cpenv vers (cons (vec 1 (list hd)) kstk)))))
+                (t
+                 (let* ((spec (or (xa-o2-special-head-p hn) (xa-o2-noncall-head-p hn)))
+                        (hcp (if spec nil (xa-o2-cse-td-cp-hit hn cpenv vers)))
+                        (op (if (null hcp) hd (list 'progn (cdr hcp)))))
+                   (xa-o2-cse-td-list args avail cpenv vers
+                     (cons (if (and (null hcp) (not spec) (fx> (map-len avail) 0)) (vec 7 op avail vers) (vec 1 (list op))) kstk)))))))))))))
+
+;; Continuation machine rebuilding ASTs during top-down versioned CSE and copy-prop substitution.
+(def- xa-o2-cse-td-cont (val kstk)
+  (if (null kstk) val
+    (let* ((fr (car kstk)) (rem (cdr kstk)) (kind (vec-ref fr 0)))
+      (case kind
+        (0
+         (let* ((ndone (cons val (vec-ref fr 1))) (todo (vec-ref fr 2)))
+           (if (null todo) (xa-o2-cse-td-cont (reverse ndone) rem)
+             (xa-o2-cse-td-eval (car todo) (vec-ref fr 3) (vec-ref fr 4) (vec-ref fr 5)
+               (cons (vec 0 ndone (cdr todo) (vec-ref fr 3) (vec-ref fr 4) (vec-ref fr 5)) rem)))))
+        (1 (xa-o2-cse-td-cont (xa-append-fast (vec-ref fr 1) val) rem))
+        (2
+         (let* ((hd (vec-ref fr 1)) (vsym (vec-ref fr 5)) (ndone (cons (list vsym val) (vec-ref fr 2)))
+                (btodo (vec-ref fr 3)) (body (vec-ref fr 4))
+                (av (vec-ref fr 6)) (cp (vec-ref fr 7)) (vs (vec-ref fr 8)))
+           (cond
+             ((vec-ref fr 9)
+              (let ((vs1 (xa-o2-cse-td-bump1 (str (xa-mac-bnd-var (list vsym nil))) vs)))
+                (if (null btodo)
+                  (xa-o2-cse-td-list body av cp vs1 (cons (vec 1 (list hd (reverse ndone))) rem))
+                  (let ((bn (car btodo)))
+                    (xa-o2-cse-td-eval (nth 1 bn) av cp vs1 (cons (vec 2 hd ndone (cdr btodo) body (car bn) av cp vs1 t) rem))))))
+             ((null btodo)
+              (let* ((rbnds (reverse ndone)) (vs1 (xa-o2-cse-td-bump-xs (xa-cap-let-names rbnds nil) vs)))
+                (xa-o2-cse-td-list body av cp vs1 (cons (vec 1 (list hd rbnds)) rem))))
+             (t (let ((bn (car btodo)))
+                  (xa-o2-cse-td-eval (nth 1 bn) av cp vs (cons (vec 2 hd ndone (cdr btodo) body (car bn) av cp vs nil) rem)))))))
+        (3
+         (let* ((ndone (cons val (vec-ref fr 1))) (todo (vec-ref fr 2)))
+           (if (null todo) (xa-o2-cse-td-cont (reverse ndone) rem)
+             (xa-o2-cse-td-list (car todo) (vec-ref fr 3) (vec-ref fr 4) (vec-ref fr 5)
+               (cons (vec 3 ndone (cdr todo) (vec-ref fr 3) (vec-ref fr 4) (vec-ref fr 5)) rem)))))
+        (4
+         (let* ((ndone (cons (cons (vec-ref fr 3) val) (vec-ref fr 1))) (todo (vec-ref fr 2)))
+           (if (null todo) (xa-o2-cse-td-cont (reverse ndone) rem)
+             (let ((nxt (car todo)))
+               (xa-o2-cse-td-list (cdr nxt) (vec-ref fr 4) (vec-ref fr 5) (vec-ref fr 6)
+                 (cons (vec 4 ndone (cdr todo) (car nxt) (vec-ref fr 4) (vec-ref fr 5) (vec-ref fr 6)) rem))))))
+        (5 (xa-o2-cse-td-clauses (vec-ref fr 2) (vec-ref fr 3) (vec-ref fr 4) (vec-ref fr 5) (cons (vec 1 (list (vec-ref fr 1) val)) rem)))
+        (7 (let ((call (cons (vec-ref fr 1) val)))
+             (xa-o2-cse-td-cont (xa-o2-cse-td-avail-hit (xa-o2-cse-flat-key call) call (vec-ref fr 2) (vec-ref fr 3)) rem)))
+        (else
+         (let ((vars (vec-ref fr 1)))
+           (xa-o2-cse-td-list (vec-ref fr 2) (vec-ref fr 3) (vec-ref fr 4) (xa-o2-cse-td-bump-xs vars (vec-ref fr 5))
+             (cons (vec 1 (list 'mv-let vars val)) rem))))))))
+
+;; True when any untyped binding in `rbnds` has an atomic or quoted-symbol RHS eligible for top-down copy-prop.
+(def- xa-o2-letstar-has-cp-p (rbnds)
+  (if (null rbnds) nil
+    (let* ((b (car rbnds)) (rhs (nth 1 b)))
+      (or (and (null (pairp (car b)))
+               (or (null rhs) (symbolp rhs) (xa-o2-fixnum-lit-p rhs)
+                   (and (pairp rhs) (symbolp (car rhs)) (equal (str (car rhs)) "quote")
+                        (pairp (cdr rhs)) (null (cdr (cdr rhs))) (symbolp (nth 1 rhs)))))
+          (xa-o2-letstar-has-cp-p (cdr rbnds))))))
+
+;; Builds forward list of booleans `suffix-has-ffi[k]` (true when any later binding RHS or `curbody` has FFI/impure calls).
+(def- xa-o2-letstar-suffix-ffi (rbnds cur-ffi funs ctxinfo acc)
+  (if (null rbnds) acc
+    (xa-o2-letstar-suffix-ffi (cdr rbnds)
+      (or cur-ffi (xa-o2-cse-scope-has-ffi-p (list (nth 1 (car rbnds))) funs ctxinfo)) funs ctxinfo (cons cur-ffi acc))))
+
+;; Updates `cpenv` for binding `bnm -> rhs` under version map `vers1`, storing live capture versions when `cp-ok`.
+(def- xa-o2-letstar-td-cpenv (cp-ok bnm rhs cpenv vers1)
+  (cond
+    (cp-ok (let ((rnm (xa-o2-copy-prop-sym-name rhs)))
+             (put cpenv bnm (vec rhs (xa-o2-cse-td-ver vers1 bnm) rnm (if (null rnm) 0 (xa-o2-cse-td-ver vers1 rnm))))))
+    ((has cpenv bnm) (del cpenv bnm))
+    (t cpenv)))
+
+;; Single-pass top-down versioned copy-prop and duplicate-gated CSE over `let*` bindings and body.
+(def- xa-o2-letstar-td-loop (bnds envs sffi dups avail cpenv vers out-rbnds curbody mset globs ctxinfo)
+  (if (null bnds)
+    (cons out-rbnds (if (and (fx= (map-len avail) 0) (fx= (map-len cpenv) 0)) curbody (xa-o2-cse-td-list curbody avail cpenv vers nil)))
+    (let* ((b (car bnds)) (env (car envs)) (rhs0 (nth 1 b))
+           (rhs (if (or (and (fx= (map-len avail) 0) (fx= (map-len cpenv) 0)) (and (null (pairp rhs0)) (null (symbolp rhs0))))
+                  rhs0 (xa-o2-cse-td-eval rhs0 avail cpenv vers nil)))
+           (bnm (str (xa-mac-bnd-var b))) (typed (pairp (car b))) (oshad (nth 0 env))
+           (vers1 (xa-o2-cse-td-bump1 bnm vers))
+           (cp-ok (and (null typed) (null (xa-o2-uniq-sym-p rhs ctxinfo)) (null (xa-sb-has-p bnm mset))
+                       (xa-o2-copy-prop-rhs-p rhs bnm mset globs (xa-sb-has-p "t" oshad) oshad)))
+           (ck (if (or typed cp-ok (fx= (map-len dups) 0)) nil (xa-o2-cse-flat-key rhs)))
+           (dup-hit (and (not (null ck))
+                         (or (has dups ck)
+                             (and (not (eq rhs rhs0)) (let ((k0 (xa-o2-cse-flat-key rhs0))) (and (not (null k0)) (has dups k0)))))))
+           (watched
+             (if (or (not dup-hit) (equal bnm "nil") (equal bnm "t")
+                     (not (null (xa-sb-has-p bnm mset))) (not (null (xa-sb-get (string-downcase bnm) globs))))
+               nil
+               (let* ((rtenv (nth 1 env)) (opname (str (car rhs))) (args (cdr rhs)) (argc (xa-list-len args)))
+                 (if (or (equal opname bnm)
+                         (null (xa-o2-cse-op-ok-p opname args argc oshad rtenv mset ctxinfo))
+                         (and (not (null ctxinfo)) (not (null (xa-sb-get-val opname (nth 1 ctxinfo)))) (or (null sffi) (car sffi))))
+                   nil
+                   (let ((ai (xa-o2-cse-args-info args bnm rtenv oshad mset globs (list bnm opname)))) (if (null ai) nil (cdr ai))))))))
+      (xa-o2-letstar-td-loop (cdr bnds) (cdr envs) (if (null sffi) nil (cdr sffi)) dups
+        (if (null watched) avail (put avail ck (list bnm rhs (xa-o2-cse-td-snap watched vers1 nil))))
+        (xa-o2-letstar-td-cpenv cp-ok bnm rhs cpenv vers1) vers1
+        (cons (list (car b) rhs) out-rbnds) curbody mset globs ctxinfo))))
+
+;; Single-pass top-down versioned copy-prop and duplicate-gated scoped CSE for large `let*` blocks.
+(def xa-o2-letstar-td-cse (rbnds renvs curbody mset globs ctxinfo)
+  (let* ((dups (xa-o2-cex-scan (xa-push-mc-rhss rbnds curbody) (map) (map) t))
+         (has-dups (fx> (map-len dups) 0)))
+    (if (and (not has-dups) (null (xa-o2-letstar-has-cp-p rbnds)))
+      (cons rbnds curbody)
+      (let* ((funs (if (null ctxinfo) nil (nth 1 ctxinfo)))
+             (sffi (if (and has-dups (not (null funs)))
+                     (xa-o2-letstar-suffix-ffi rbnds (xa-o2-cse-scope-has-ffi-p curbody funs ctxinfo) funs ctxinfo nil) nil)))
+        (xa-o2-letstar-td-loop (reverse rbnds) (reverse renvs) sffi dups (map) (map) (map) nil curbody mset globs ctxinfo)))))
 
 ;; Tests whether a binding RHS is a cheap constant (nil, fixnum, quoted sym) or unmutated lexical var safe
 ;; for copy propagation.

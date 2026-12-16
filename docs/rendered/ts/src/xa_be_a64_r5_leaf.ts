@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 104 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 109 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2641,24 +2641,91 @@ function xaBeA64PpRefLbls(xs: unknown, m: unknown): unknown {
   }
 }
 
-/** Remove all `[x29, off] -> reg` entries whose mapped reg is in bitmask `def-m`. */
+/** Delete every `[x29, off]` entry in `fm` whose current mapped register equals `r`. */
 // local
-function xaBeA64FpKillMask(ks: unknown, defM: unknown, m: unknown): unknown {
-  if ((ks === null)) {
-    return m;
-  } else if (al_truthy((() => {
-    const r = (m.get(head(ks)) ?? null);
-    return (numberp(r) && al_bool((!((defM & al_wrap((1n << (r & 63n)))) === 0n))));
-  })())) {
-    return xaBeA64FpKillMask(tail(ks), defM, mapDel(m, head(ks)));
+function xaBeA64FpKillOffs(offs: unknown, r: bigint, fm: unknown): unknown {
+  if ((offs === null)) {
+    return fm;
   } else {
-    return xaBeA64FpKillMask(tail(ks), defM, m);
+    const o = head(offs);
+    const cur = (fm.get(o) ?? null);
+    return xaBeA64FpKillOffs(tail(offs), r, ((numberp(cur) && (cur === r)) ? mapDel(fm, o) : fm));
+  }
+}
+
+/** Remove all `[x29, off] -> r` entries from state `st` (`st[0..28]` reverse lists, `st[29]` forward map) in O(k). */
+// local
+/** @unique st: !vec, -> !vec */
+function xaBeA64FpKillReg(r: bigint, st: readonly unknown[]): readonly unknown[] {
+  const offs = al_vec_ref(st, r);
+  if ((offs === null)) {
+    return st;
+  } else {
+    const fm1 = xaBeA64FpKillOffs(offs, r, al_vec_ref(st, 29n));
+    return vecSet(vecSet(st, r, null), 29n, fm1);
+  }
+}
+
+/** Kill all `[x29, off] -> reg` entries whose reg bit is set in `mask`, clearing only matching reverse buckets. */
+// local
+/** @unique st: !vec, -> !vec */
+function xaBeA64FpKillMask(mask: bigint, r: bigint, st: readonly unknown[]): readonly unknown[] {
+  if ((mask === 0n)) {
+    return st;
+  } else if (((mask & 1n) === 0n)) {
+    return xaBeA64FpKillMask((mask >> 1n), al_wrap((r + 1n)), st);
+  } else {
+    return xaBeA64FpKillMask((mask >> 1n), al_wrap((r + 1n)), xaBeA64FpKillReg(r, st));
+  }
+}
+
+/** Reset active reverse-index buckets indicated by `mask` and clear forward map `st[29]` in place. */
+// local
+/** @unique st: !vec, -> !vec */
+function xaBeA64FpClearSt(mask: bigint, r: bigint, st: readonly unknown[]): readonly unknown[] {
+  if ((mask === 0n)) {
+    if ((al_len(al_vec_ref(st, 29n)) === 0n)) {
+      return st;
+    } else {
+      return vecSet(st, 29n, new Map());
+    }
+  } else if (((mask & 1n) === 0n)) {
+    return xaBeA64FpClearSt((mask >> 1n), al_wrap((r + 1n)), st);
+  } else {
+    return xaBeA64FpClearSt((mask >> 1n), al_wrap((r + 1n)), vecSet(st, r, null));
+  }
+}
+
+/** Record `[x29, off] -> r` in forward map `st[29]` and reverse bucket `st[r]` unless already mapped to `r`. */
+// local
+/** @unique st: !vec, -> !vec */
+function xaBeA64FpPut(off: bigint, r: bigint, st: readonly unknown[]): readonly unknown[] {
+  const fm = al_vec_ref(st, 29n);
+  const cur = (fm.get(off) ?? null);
+  if ((numberp(cur) && (cur === r))) {
+    return st;
+  } else {
+    const offs = al_vec_ref(st, r);
+    return vecSet(vecSet(st, r, cons(off, offs)), 29n, mapPut(fm, off, r));
+  }
+}
+
+/** Delete `[x29, off]` from forward map `st[29]` (stale reverse entries self-clean on register kill). */
+// local
+/** @unique st: !vec, -> !vec */
+function xaBeA64FpDel(off: bigint, st: readonly unknown[]): readonly unknown[] {
+  const fm = al_vec_ref(st, 29n);
+  if (fm.has(off)) {
+    return vecSet(st, 29n, mapDel(fm, off));
+  } else {
+    return st;
   }
 }
 
 /** Intra-block `[x29, off]` spill/root slot reload forwarding across conditional branches and unreferenced labels (`safe-min <= off < -8`). */
 // local
-function xaBeA64PpFwdFpLoop(xs: unknown, refl: unknown, safeMin: unknown, fm: unknown, acc: unknown, chg: unknown): unknown {
+/** @unique st: !vec */
+function xaBeA64PpFwdFpLoop(xs: unknown, refl: unknown, safeMin: unknown, st: readonly unknown[], rmMask: bigint, acc: unknown, chg: unknown): unknown {
   if ((xs === null)) {
     if (al_truthy(chg)) {
       return reverse(acc);
@@ -2670,7 +2737,7 @@ function xaBeA64PpFwdFpLoop(xs: unknown, refl: unknown, safeMin: unknown, fm: un
     const op = head(ins);
     const r1 = tail(xs);
     if ((al_eq(op, sym("lbl")) && (!(refl === null)) && (!refl.has(head(tail(ins)))))) {
-      return xaBeA64PpFwdFpLoop(r1, refl, safeMin, fm, cons(ins, acc), chg);
+      return xaBeA64PpFwdFpLoop(r1, refl, safeMin, st, rmMask, cons(ins, acc), chg);
     } else if ((al_eq(op, sym("lbl")) ||
       al_eq(op, sym("bl")) ||
       al_eq(op, sym("blr")) ||
@@ -2680,7 +2747,7 @@ function xaBeA64PpFwdFpLoop(xs: unknown, refl: unknown, safeMin: unknown, fm: un
       al_eq(op, sym("ret")) ||
       al_eq(op, sym("br")) ||
       al_eq(op, sym("brk")))) {
-      return xaBeA64PpFwdFpLoop(r1, refl, safeMin, new Map(), cons(ins, acc), chg);
+      return xaBeA64PpFwdFpLoop(r1, refl, safeMin, xaBeA64FpClearSt(rmMask, 0n, st), 0n, cons(ins, acc), chg);
     } else if (((al_eq(op, sym("ldur-x")) || al_eq(op, sym("ldr-x"))) &&
       (nth(2n, ins) === 29n) &&
       (nth(3n, ins) >= safeMin) &&
@@ -2688,66 +2755,90 @@ function xaBeA64PpFwdFpLoop(xs: unknown, refl: unknown, safeMin: unknown, fm: un
       (nth(1n, ins) < 29n))) {
       const rd = nth(1n, ins);
       const off = nth(3n, ins);
+      const fm = al_vec_ref(st, 29n);
       const hit = (fm.has(off) ? (fm.get(off) ?? null) : -1n);
       if ((hit === rd)) {
-        return xaBeA64PpFwdFpLoop(r1, refl, safeMin, fm, acc, true);
+        return xaBeA64PpFwdFpLoop(r1, refl, safeMin, st, rmMask, acc, true);
       } else if ((hit >= 0n)) {
-        const fm1 = xaBeA64FpKillMask(mapKeys(fm), al_wrap((1n << (rd & 63n))), fm);
-        return xaBeA64PpFwdFpLoop(r1, refl, safeMin, mapPut(fm1, off, hit), cons([sym("mov-rr"), rd, hit], acc), true);
+        const bit = al_wrap((1n << (rd & 63n)));
+        const st1: readonly unknown[] = (((rmMask & bit) === 0n) ? st : xaBeA64FpKillReg(rd, st)); // !unique
+        const rm1 = (rmMask & (-1n ^ bit));
+        return xaBeA64PpFwdFpLoop(r1, refl, safeMin, st1, rm1, cons([sym("mov-rr"), rd, hit], acc), true);
       } else {
-        const fm1 = xaBeA64FpKillMask(mapKeys(fm), al_wrap((1n << (rd & 63n))), fm);
-        return xaBeA64PpFwdFpLoop(r1, refl, safeMin, (((rd === 16n) || (rd === 17n)) ? fm1 : mapPut(fm1, off, rd)), cons(ins, acc), chg);
+        const bit = al_wrap((1n << (rd & 63n)));
+        const st1: readonly unknown[] = (((rmMask & bit) === 0n) ? st : xaBeA64FpKillReg(rd, st)); // !unique
+        const rm1 = (rmMask & (-1n ^ bit));
+        const keep = (al_bool((!(rd === 16n))) && al_bool((!(rd === 17n))));
+        return xaBeA64PpFwdFpLoop(r1, refl, safeMin, (al_truthy(keep) ? xaBeA64FpPut(off, rd, st1) : st1), (al_truthy(keep) ? (rm1 | bit) : rm1), cons(ins, acc), chg);
       }
     } else if (((al_eq(op, sym("stur-x")) || al_eq(op, sym("str-x"))) && (nth(2n, ins) === 29n))) {
       const rv = nth(1n, ins);
       const off = nth(3n, ins);
-      const fm1 = ((!((off & 7n) === 0n)) ? new Map() : mapDel(fm, off));
-      const fm2 = (
-        (((off & 7n) === 0n) &&
-          (off >= safeMin) &&
-          (off < -8n) &&
-          (rv < 29n) &&
-          (!(rv === 16n)) &&
-          (!(rv === 17n)))
-          ? mapPut(fm1, off, rv)
-          : fm1
-      );
-      return xaBeA64PpFwdFpLoop(r1, refl, safeMin, fm2, cons(ins, acc), chg);
+      if ((!((off & 7n) === 0n))) {
+        return xaBeA64PpFwdFpLoop(r1, refl, safeMin, xaBeA64FpClearSt(rmMask, 0n, st), 0n, cons(ins, acc), chg);
+      } else {
+        const st1: readonly unknown[] = xaBeA64FpDel(off, st); // !unique
+        const ok = (
+          al_bool((off >= safeMin)) &&
+          (
+            al_bool((off < -8n)) &&
+            (al_bool((rv < 29n)) && (al_bool((!(rv === 16n))) && al_bool((!(rv === 17n)))))
+          )
+        );
+        return xaBeA64PpFwdFpLoop(r1, refl, safeMin, (al_truthy(ok) ? xaBeA64FpPut(off, rv, st1) : st1), (al_truthy(ok) ? (rmMask | al_wrap((1n << (rv & 63n)))) : rmMask), cons(ins, acc), chg);
+      }
     } else if ((al_eq(op, sym("stp-off")) && (nth(3n, ins) === 29n))) {
       const rt1 = nth(1n, ins);
       const rt2 = nth(2n, ins);
       const o1 = al_wrap((nth(4n, ins) * 8n));
       const o2 = al_wrap((o1 + 8n));
-      const fm1 = mapDel(mapDel(fm, o1), o2);
-      const fm2 = (
-        ((o1 >= safeMin) && (o1 < -8n) && (rt1 < 29n) && (!(rt1 === 16n)) && (!(rt1 === 17n)))
-          ? mapPut(fm1, o1, rt1)
-          : fm1
+      const st1: readonly unknown[] = xaBeA64FpDel(o2, xaBeA64FpDel(o1, st)); // !unique
+      const ok1 = (
+        al_bool((o1 >= safeMin)) &&
+        (
+          al_bool((o1 < -8n)) &&
+          (al_bool((rt1 < 29n)) && (al_bool((!(rt1 === 16n))) && al_bool((!(rt1 === 17n)))))
+        )
       );
-      const fm3 = (
-        ((o2 >= safeMin) && (o2 < -8n) && (rt2 < 29n) && (!(rt2 === 16n)) && (!(rt2 === 17n)))
-          ? mapPut(fm2, o2, rt2)
-          : fm2
+      const ok2 = (
+        al_bool((o2 >= safeMin)) &&
+        (
+          al_bool((o2 < -8n)) &&
+          (al_bool((rt2 < 29n)) && (al_bool((!(rt2 === 16n))) && al_bool((!(rt2 === 17n)))))
+        )
       );
-      return xaBeA64PpFwdFpLoop(r1, refl, safeMin, fm3, cons(ins, acc), chg);
+      const st2: readonly unknown[] = (al_truthy(ok1) ? xaBeA64FpPut(o1, rt1, st1) : st1); // !unique
+      const rm2 = (al_truthy(ok1) ? (rmMask | al_wrap((1n << (rt1 & 63n)))) : rmMask);
+      return xaBeA64PpFwdFpLoop(r1, refl, safeMin, (al_truthy(ok2) ? xaBeA64FpPut(o2, rt2, st2) : st2), (al_truthy(ok2) ? (rm2 | al_wrap((1n << (rt2 & 63n)))) : rm2), cons(ins, acc), chg);
     } else if ((al_eq(op, sym("ldp-off")) && (nth(3n, ins) === 29n))) {
       const rt1 = nth(1n, ins);
       const rt2 = nth(2n, ins);
       const o1 = al_wrap((nth(4n, ins) * 8n));
       const o2 = al_wrap((o1 + 8n));
       const dm = (((rt1 < 29n) ? al_wrap((1n << (rt1 & 63n))) : 0n) | ((rt2 < 29n) ? al_wrap((1n << (rt2 & 63n))) : 0n));
-      const fm1 = (((rt1 === 29n) || (rt2 === 29n)) ? new Map() : xaBeA64FpKillMask(mapKeys(fm), dm, fm));
-      const fm2 = (
-        ((o1 >= safeMin) && (o1 < -8n) && (rt1 < 29n) && (!(rt1 === 16n)) && (!(rt1 === 17n)))
-          ? mapPut(fm1, o1, rt1)
-          : fm1
+      const clr = (al_bool((rt1 === 29n)) || al_bool((rt2 === 29n)));
+      const hit = (al_truthy(clr) ? 0n : (rmMask & dm));
+      const st1: readonly unknown[] = (al_truthy(clr) ? xaBeA64FpClearSt(rmMask, 0n, st) : ((hit === 0n) ? st : xaBeA64FpKillMask(hit, 0n, st))); // !unique
+      const rm1 = (al_truthy(clr) ? 0n : (rmMask & (-1n ^ hit)));
+      const ok1 = (
+        al_bool((o1 >= safeMin)) &&
+        (
+          al_bool((o1 < -8n)) &&
+          (al_bool((rt1 < 29n)) && (al_bool((!(rt1 === 16n))) && al_bool((!(rt1 === 17n)))))
+        )
       );
-      const fm3 = (
-        ((o2 >= safeMin) && (o2 < -8n) && (rt2 < 29n) && (!(rt2 === 16n)) && (!(rt2 === 17n)))
-          ? mapPut(fm2, o2, rt2)
-          : fm2
+      const ok2 = (
+        al_bool((o2 >= safeMin)) &&
+        (
+          al_bool((o2 < -8n)) &&
+          (al_bool((rt2 < 29n)) && (al_bool((!(rt2 === 16n))) && al_bool((!(rt2 === 17n)))))
+        )
       );
-      return xaBeA64PpFwdFpLoop(r1, refl, safeMin, fm3, cons(ins, acc), chg);
+      const st2: readonly unknown[] = (al_truthy(ok1) ? xaBeA64FpPut(o1, rt1, st1) : st1); // !unique
+      const rm2 = (al_truthy(ok1) ? (rm1 | al_wrap((1n << (rt1 & 63n)))) : rm1);
+      return xaBeA64PpFwdFpLoop(r1, refl, safeMin, (al_truthy(ok2) ? xaBeA64FpPut(o2, rt2, st2) : st2), (al_truthy(ok2) ? (rm2 | al_wrap((1n << (rt2 & 63n)))) : rm2), cons(ins, acc), chg);
+    } else if ((rmMask === 0n)) {
+      return xaBeA64PpFwdFpLoop(r1, refl, safeMin, st, 0n, cons(ins, acc), chg);
     } else if (((al_truthy((() => {
           switch (op) {
             case sym("stur-x"):
@@ -2834,7 +2925,7 @@ function xaBeA64PpFwdFpLoop(xs: unknown, refl: unknown, safeMin: unknown, fm: un
           }
         }
       })()))) {
-      return xaBeA64PpFwdFpLoop(r1, refl, safeMin, new Map(), cons(ins, acc), chg);
+      return xaBeA64PpFwdFpLoop(r1, refl, safeMin, xaBeA64FpClearSt(rmMask, 0n, st), 0n, cons(ins, acc), chg);
     } else {
       const ud = xaBeA64PeepLiveUd(ins, 0n, 0n, null);
       const dm0 = (ud >> 29n);
@@ -2843,9 +2934,19 @@ function xaBeA64PpFwdFpLoop(xs: unknown, refl: unknown, safeMin: unknown, fm: un
           ? (dm0 | al_wrap((1n << (nth(1n, ins) & 63n))))
           : dm0
       );
-      const fm1 = ((ud === 536870911n) ? new Map() : (((al_eq(op, sym("movk")) || al_truthy(xaBeA64PeepSingleGprDefP(op))) &&
-        al_equal(nth(1n, ins), 29n)) ? new Map() : ((dm === 0n) ? fm : xaBeA64FpKillMask(mapKeys(fm), dm, fm))));
-      return xaBeA64PpFwdFpLoop(r1, refl, safeMin, fm1, cons(ins, acc), chg);
+      const clr = (
+        (ud === 536870911n)
+          ? true
+          : (
+            al_truthy((al_eq(op, sym("movk")) ? true : xaBeA64PeepSingleGprDefP(op)))
+              ? al_equal(nth(1n, ins), 29n)
+              : null
+          )
+      );
+      const hit = (al_truthy(clr) ? 0n : (rmMask & dm));
+      const st1: readonly unknown[] = (al_truthy(clr) ? xaBeA64FpClearSt(rmMask, 0n, st) : ((hit === 0n) ? st : xaBeA64FpKillMask(hit, 0n, st))); // !unique
+      const rm1 = (al_truthy(clr) ? 0n : (rmMask & (-1n ^ hit)));
+      return xaBeA64PpFwdFpLoop(r1, refl, safeMin, st1, rm1, cons(ins, acc), chg);
     }
   }
 }
@@ -2855,7 +2956,7 @@ export function xaBeA64PpFwdFpReloads(xs: unknown, safeMin: unknown): unknown {
   if ((safeMin >= -8n)) {
     return xs;
   } else {
-    const r = xaBeA64PpFwdFpLoop(xs, xaBeA64PpRefLbls(xs, new Map()), safeMin, new Map(), null, null);
+    const r = xaBeA64PpFwdFpLoop(xs, xaBeA64PpRefLbls(xs, new Map()), safeMin, vecSet(xaAirMkVecFill(30n, null), 29n, new Map()), 0n, null, null);
     if ((r === null)) {
       return xs;
     } else {

@@ -1,0 +1,156 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Regression for Wave-85 Swing 261 compiler complexity fixes (S1, S2, S3, S5, S12):
+;; 1. S1 (x86-64 overflow-arg immediate forwarding): 24-field struct constructor mixing small/large immediates and regs.
+;; 2. S2 (AArch64 [x29, off] reverse-indexed reload forwarding): 24 live spilled locals across GPR kills and reloads.
+;; 3. S3 (sbpos delete-safe LCA meets & acyclic/loop fixpoint): 12 CFG diamonds plus a loop whose backedge demotes a
+;;    fixnum loop parameter to a string so backedge kills cannot leave stale fixnum facts.
+;; 4. S5 (-O2 let* top-down CSE + bottom-up incremental fvs/cex): large let* with repeated builtin/pure-fn CSE, lexical
+;;    shadowing across nested let/lambda/mv-let, versioned rebind invalidation, rewritten-call FFI barrier, SRA, DCE.
+;; 5. S12 (AIR verifier O(1) Euler dominator check): deep FBIP !map diamond chain validated cleanly under --verify-ir.
+
+(struct Wide24
+  (f0 i64) (f1 i64) (f2 i64) (f3 i64) (f4 i64) (f5 i64)
+  (f6 i64) (f7 i64) (f8 i64) (f9 i64) (f10 i64) (f11 i64)
+  (f12 i64) (f13 i64) (f14 i64) (f15 i64) (f16 i64) (f17 i64)
+  (f18 i64) (f19 i64) (f20 i64) (f21 i64) (f22 i64) (f23 i64))
+
+;; Exercises S1 high-arity overflow-arg store forwarding with small, large (>32-bit), and dynamic fields.
+(def s1-wide-struct ((x i64) (y i64)) -> i64
+  (let ((w (make-Wide24
+             1 2 x 4 5000000000 6 7 y 9 10 11 12
+             13 14 (fx+ x y) 16 17 18 19 20 21 22 23 24)))
+    (fx+ (Wide24-f0 w)
+      (fx+ (Wide24-f2 w)
+        (fx+ (Wide24-f4 w)
+          (fx+ (Wide24-f7 w)
+            (fx+ (Wide24-f14 w) (Wide24-f23 w))))))))
+
+;; Exercises S2 AArch64 frame reload forwarding with 24 simultaneously live locals reloaded after GPR churn.
+(def s2-fp-spills ((a i64) (b i64)) -> i64
+  (let* ((k0 (fx+ a 1)) (k1 (fx+ b 2)) (k2 (fx+ k0 k1)) (k3 (fx+ k1 3))
+         (k4 (fx+ k2 4)) (k5 (fx+ k3 5)) (k6 (fx+ k4 6)) (k7 (fx+ k5 7))
+         (k8 (fx+ k6 8)) (k9 (fx+ k7 9)) (k10 (fx+ k8 10)) (k11 (fx+ k9 11))
+         (k12 (fx+ k10 12)) (k13 (fx+ k11 13)) (k14 (fx+ k12 14)) (k15 (fx+ k13 15))
+         (k16 (fx+ k14 16)) (k17 (fx+ k15 17)) (k18 (fx+ k16 18)) (k19 (fx+ k17 19))
+         (k20 (fx+ k18 20)) (k21 (fx+ k19 21)) (k22 (fx+ k20 22)) (k23 (fx+ k21 23))
+         (p1 (fx+ (fx+ (fx+ k0 k1) (fx+ k2 k3)) (fx+ (fx+ k4 k5) (fx+ k6 k7))))
+         (p2 (fx+ (fx+ (fx+ k8 k9) (fx+ k10 k11)) (fx+ (fx+ k12 k13) (fx+ k14 k15))))
+         (p3 (fx+ (fx+ (fx+ k16 k17) (fx+ k18 k19)) (fx+ (fx+ k20 k21) (fx+ k22 k23)))))
+    (fx+ p1 (fx+ p2 (fx+ p3 (fx+ k0 k23))))))
+
+;; Exercises S3 sbpos acyclic CFG diamonds with fixnum tag checks and value joins.
+(def s3-diamonds (x)
+  (let* ((d0 (if (fx= (fxand x 1) 0) (fx+ x 1) (fx+ x 2)))
+         (d1 (if (fx= (fxand d0 1) 0) (fx+ d0 3) (fx+ d0 4)))
+         (d2 (if (fx= (fxand d1 1) 0) (fx+ d1 5) (fx+ d1 6)))
+         (d3 (if (fx= (fxand d2 1) 0) (fx+ d2 7) (fx+ d2 8)))
+         (d4 (if (fx= (fxand d3 1) 0) (fx+ d3 9) (fx+ d3 10)))
+         (d5 (if (fx= (fxand d4 1) 0) (fx+ d4 11) (fx+ d4 12)))
+         (d6 (if (fx= (fxand d5 1) 0) (fx+ d5 13) (fx+ d5 14)))
+         (d7 (if (fx= (fxand d6 1) 0) (fx+ d6 15) (fx+ d6 16))))
+    d7))
+
+;; Exercises S3 delete-safe LCA backedge kills: entry passes fixnum 10, backedge demotes `v` to a string.
+(def- s3-loop-demote-step (n v)
+  (if (fx<= n 0)
+    (if (numberp v) (fx+ v 100) (len v))
+    (s3-loop-demote-step (fx- n 1)
+      (cond
+        ((fx= n 1) "hello")
+        ((numberp v) (fx+ v 1))
+        (t 0)))))
+
+;; Wrapper calling `s3-loop-demote-step` with a provably-fixnum initial argument.
+(def s3-loop-demote ((n i64)) -> i64
+  (s3-loop-demote-step n 10))
+
+;; Pure non-allocating user helper for S5 top-down user-fn CSE.
+(def- s5-pure-mix ((a i64) (b i64)) -> i64
+  (fx+ (fx* a 3) (fx- b 1)))
+
+;; Helper returning two values for S5 nested `mv-let` shadowing test.
+(def- s5-pair2 ((a i64)) -> (values i64 i64)
+  (values (fx+ a 100) (fx+ a 200)))
+
+;; Exercises S5 large `let*`: builtin & user-fn CSE, nested let/lambda/mv-let shadowing, rebind invalidation, SRA, DCE.
+(def s5-letstar-cases ((x i64) (y i64)) -> (list i64)
+  (let* ((v0 (fx+ x 3))
+         (v1 (fx+ x 3))
+         (u0 (s5-pure-mix x y))
+         (u1 (s5-pure-mix x y))
+         (dead0 (fx+ y 999))
+         (shad-let (let ((v0 500)) (fx+ v0 (fx+ x 3))))
+         (shad-lam (funcall (lambda ((x i64)) -> i64 (fx+ x 3)) 70))
+         (shad-mv (mv-let (v0 z) (s5-pair2 x) (fx+ v0 (fx+ z (fx+ x 3)))))
+         (pr (cons v0 u0))
+         (pr-sum (fx+ (car pr) (cdr pr)))
+         (x (fx+ x 10))
+         (v2 (fx+ x 3))
+         (v0 9999)
+         (v3 (fx+ x 3))
+         (cp v3))
+    (list v1 u1 shad-let shad-lam shad-mv pr-sum v2 cp v0)))
+
+;; Pure non-allocating `ext-bytes` reader used to verify top-down CSE respects FFI barriers on newly flattened calls.
+(def s5-rd-ext ((eb ext-bytes) (off i64)) -> i64
+  (ext-bytes-u8-at eb off))
+
+;; Exercises S5 FFI barrier when earlier CSE flattens `(s5-rd-ext eb (fx+ k 8))` into `(s5-rd-ext eb x)` before an FFI call.
+(def s5-ffi-barrier ((k i64)) -> (list i64) !ffi
+  (let* ((buf (ffi-alloc-buf 32))
+         (eb (ext-bytes-from-str "0123456789abcdef"))
+         (x (fx+ k 8))
+         (y (s5-rd-ext eb (fx+ k 8)))
+         (_1 (ffi-write-u8 buf 8 99))
+         (z (fx+ (s5-rd-ext eb x) (s5-rd-ext eb x)))
+         (r (ffi-read-u8 buf 8))
+         (_2 (ffi-free-buf buf 32)))
+    (list y z r)))
+
+;; Exercises S12 deep dominator chain with FBIP `!map` updates across branches.
+(def s12-fbip-chain ((a i64) (b i64)) -> i64
+  (let* (((m0 !map) (map))
+         ((m1 !map) (if (fx= (fxand a 1) 0) (put m0 1 a) (put m0 1 b)))
+         ((m2 !map) (if (fx= (fxand b 1) 0) (put m1 2 (fx+ a 1)) (put m1 2 (fx+ b 1))))
+         ((m3 !map) (if (fx< a b) (put m2 3 (fx+ a b)) (put m2 3 (fx- a b))))
+         ((m4 !map) (if (fx> a 0) (put m3 4 (fx* a 2)) (put m3 4 (fx* b 2))))
+         ((m5 !map) (if (fx> b 0) (put m4 5 (fx+ a 5)) (put m4 5 (fx+ b 5))))
+         ((m6 !map) (if (fx= (fxand (fx+ a b) 1) 0) (put m5 6 60) (put m5 6 61)))
+         ((m7 !map) (if (fx< a 10) (put m6 7 (fx+ a 7)) (put m6 7 (fx+ b 7))))
+         ((m8 !map) (if (fx< b 10) (put m7 8 (fx+ a 8)) (put m7 8 (fx+ b 8)))))
+    (fx+ (len m8) (fx+ (get m8 1) (fx+ (get m8 3) (get m8 8))))))
+
+;; Exercises S5 versioned sibling-scope shadowing, capture-safe copy-prop under inner shadow, and shadowed CSE chains.
+(def s5-versioned-shadow-and-cp ((x i64) (y i64)) -> (list i64)
+  (let* ((a0 (fx+ x 3))
+         (a1 (fx+ x 3))
+         (sib1 (let ((x 100)) (fx+ x 3)))
+         (sib2 (let ((x 200)) (fx+ x 3)))
+         (outer-after (fx+ x 3))
+         (al x)
+         (cap-safe (let ((x 900)) (fx+ al x)))
+         (al-use (fx+ al 1))
+         (c0 10)
+         (c1 c0)
+         (c2 c1)
+         (p0 (fx+ y 1))
+         (p1 (fx+ y 1))
+         (p0 777)
+         (p2 p1)
+         (fn0 (lambda ((z i64)) -> i64 (fx+ z 5)))
+         (fn1 fn0)
+         (call-cp (funcall fn1 c2)))
+    (list a1 sib1 sib2 outer-after cap-safe al-use c2 p2 p0 call-cp)))
+
+;; Run all five Swing 261 regression checks and return deterministic parity results.
+(def main () -> (list any) !ffi
+  (list
+    (s1-wide-struct 100 200)
+    (s2-fp-spills 3 5)
+    (s3-diamonds 10)
+    (s3-loop-demote 3)
+    (s3-loop-demote 0)
+    (s5-letstar-cases 4 7)
+    (s5-versioned-shadow-and-cp 4 7)
+    (s5-ffi-barrier 0)
+    (s12-fbip-chain 3 5)))
