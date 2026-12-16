@@ -1000,6 +1000,8 @@ The [`examples/alienpic/alienpic.aln`](../examples/alienpic/alienpic.aln) editor
 
 ![AlienPic vs Native SwiftUI (iOS 26.2): 50 FPS Live Capture](assets/touch-iteration-ios.gif)
 
+*Matched 50 FPS live capture (`AlienPic` vs `SwiftPic` on Apple Silicon M1 iOS 26.2: `9.1 ms` vs `3.02 s` SwiftUI); newer M4 Pro runs below measure `5.58 ms` reload (`0.21 ms` scroll, `0.024 ms` touch).*
+
 ![AlienPic vs Native Android 15: 50 FPS Live Capture](assets/touch-iteration-android.gif)
 
 **Headline live-capture results (60 FPS continuous capture):**
