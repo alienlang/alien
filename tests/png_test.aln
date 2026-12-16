@@ -1867,6 +1867,27 @@
          (err-eq? (pf/png-decode-pixels-with sp9 (vec a7-u8) 26 0) "png: invalid strip threshold")
          (err-eq? (pf/png-decode-pixels-with sp9 (vec a7-u8) 26 268435457) "png: invalid strip threshold"))))
 
+;; Verifies ISO/IEC 15948 Table 5.3 PLTE chunk ordering: PLTE after tRNS is rejected on RGB while PLTE before tRNS succeeds.
+(def- test-plte-spec-rules () -> bool
+  (let* ((rgb-trns-plte (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 1 1 8 2 0))
+                             (mk-chunk "tRNS" (bytes-of (list 0 0 0 0 0 0) (strbuf-new 6)))
+                             (mk-chunk "PLTE" (bytes-of (list 1 2 3) (strbuf-new 3)))
+                             (mk-chunk "IDAT" (z/zlib-compress (bytes-of (list 0 10 20 30) (strbuf-new 4))))
+                             (mk-chunk "IEND" "")))
+         (rgb16-trns-plte (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 1 1 16 2 0))
+                               (mk-chunk "tRNS" (bytes-of (list 0 1 0 2 0 3) (strbuf-new 6)))
+                               (mk-chunk "PLTE" (bytes-of (list 1 2 3) (strbuf-new 3)))
+                               (mk-chunk "IDAT" (z/zlib-compress (bytes-of (list 0 0 1 0 2 0 3) (strbuf-new 7))))
+                               (mk-chunk "IEND" "")))
+         (rgb-plte-trns (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 1 1 8 2 0))
+                             (mk-chunk "PLTE" (bytes-of (list 1 2 3) (strbuf-new 3)))
+                             (mk-chunk "tRNS" (bytes-of (list 0 10 0 20 0 30) (strbuf-new 6)))
+                             (mk-chunk "IDAT" (z/zlib-compress (bytes-of (list 0 10 20 30) (strbuf-new 4))))
+                             (mk-chunk "IEND" ""))))
+    (and (err-eq? (png/png-decode rgb-trns-plte) "png: PLTE chunk after tRNS")
+         (err-eq? (png/png-decode rgb16-trns-plte) "png: PLTE chunk after tRNS")
+         (ok-any? (png/png-decode rgb-plte-trns)))))
+
 ;; Runs all png pure tests.
 (def main () -> str
   (cond
@@ -1897,4 +1918,5 @@
     ((not (test-trns-and-subbyte-unpackers)) "FAIL: test-trns-and-subbyte-unpackers")
     ((not (test-plte-rgb-final-pixel)) "FAIL: test-plte-rgb-final-pixel")
     ((not (test-a7-pal8-strip-oob)) "FAIL: test-a7-pal8-strip-oob")
+    ((not (test-plte-spec-rules)) "FAIL: test-plte-spec-rules")
     (t "ALL_TESTS_PASSED")))

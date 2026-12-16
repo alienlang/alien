@@ -142,6 +142,7 @@
     (let ((ct (pngst-ct st)))
       (cond
         ((pngst-has-plte st) (res/Err "png: duplicate PLTE chunk"))
+        ((pngst-saw-trns st) (res/Err "png: PLTE chunk after tRNS"))
         ((fx> (pngst-idat-state st) 0) (res/Err "png: PLTE chunk after IDAT"))
         ((or (fx= ct 0) (fx= ct 4)) (res/Err "png: PLTE forbidden for grayscale color type"))
         ((or (fx= clen 0) (fx> clen 768) (not (fx= (fxmod clen 3) 0)))
