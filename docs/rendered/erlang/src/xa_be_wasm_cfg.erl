@@ -2963,29 +2963,33 @@ xa_be_wasm_mchk_plan(Blks, Infos, Nb, Scfg, Ng, Valtbl, VpPos) ->
 
 %% True when the current block should emit inline biased bounds checks rather than outlined `__wasm_chk*`/`ld64` calls.
 xa_be_wasm_inline_mem_p(Bi, Fx, Mc) ->
-    case (not al_truthy(maps:get("fn-compact", Fx, nil))) of
-        true ->
-            case (not al_truthy(maps:get("rt-p", Fx, nil))) of
+    case xa_be_wasm_try_noeh_p(Mc) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (not al_truthy(maps:get("fn-compact", Fx, nil))) of
                 true ->
-                    case begin
-                        Ilb = maps:get("in-loop-blks", Fx, nil),
-                        ((not (Ilb =:= nil orelse Ilb =:= [])) andalso (not al_null(maps:get(Bi, Ilb, nil))))
-                    end of
-                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                        _ ->
-                            case al_truthy(maps:get("use-tlim8", Fx, nil)) of
-                                true ->
-                                    begin
-                                        Scfg = maps:get("scfg", Fx, nil),
-                                        ((not (Scfg =:= nil orelse Scfg =:= [])) andalso
-                                            (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(xa_air_v_blk_at(al_nth(0, Scfg), Bi)), "cold"))))
-                                    end;
-                                false -> nil
-                            end
+                    case (not al_truthy(maps:get("rt-p", Fx, nil))) of
+                        true ->
+                            case begin
+                                Ilb = maps:get("in-loop-blks", Fx, nil),
+                                ((not (Ilb =:= nil orelse Ilb =:= [])) andalso (not al_null(maps:get(Bi, Ilb, nil))))
+                            end of
+                                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                _ ->
+                                    case al_truthy(maps:get("use-tlim8", Fx, nil)) of
+                                        true ->
+                                            begin
+                                                Scfg = maps:get("scfg", Fx, nil),
+                                                ((not (Scfg =:= nil orelse Scfg =:= [])) andalso
+                                                    (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(xa_air_v_blk_at(al_nth(0, Scfg), Bi)), "cold"))))
+                                            end;
+                                        false -> nil
+                                    end
+                            end;
+                        false -> nil
                     end;
                 false -> nil
-            end;
-        false -> nil
+            end
     end.
 
 %% Compare `addr - 4096` on the stack against the `nb`-byte limit, reading hoisted `$tlim8` when active.
@@ -5253,7 +5257,15 @@ xa_be_wasm_finish_funcs_live_par(Recs, Idx, ThunkBase, LiveSeen, Amap, Mc) ->
     LiveCnt = al_nth(3, Prep),
     Total = al_nth(4, Prep),
     Thunks = maps:get("thunks", Mc2, nil),
-    TrapFn = xa_be_wasm_fidx("rt_wasm_oob_trap", Mc2),
+    TrapFn0 = xa_be_wasm_fidx("rt_wasm_oob_trap", Mc2),
+    TrapFn = case al_truthy(xa_be_wasm_try_noeh_p(Mc2)) of
+        true -> al_wrap((-1 - TrapFn0));
+        false -> TrapFn0
+    end,
+    StubM1 = case al_truthy(xa_be_wasm_try_noeh_p(Mc2)) of
+        true -> nil;
+        false -> StubM
+    end,
     PromoM = maps:get("promo-m", Mc2, nil),
     CompactP = xa_be_wasm_o(Mc2, "compact"),
     Nw = xa_be_wasm_choose_workers(LiveCnt, Mc2),
@@ -5264,14 +5276,14 @@ xa_be_wasm_finish_funcs_live_par(Recs, Idx, ThunkBase, LiveSeen, Amap, Mc) ->
                 Amap,
                 Thunks,
                 TrapFn,
-                StubM,
+                StubM1,
                 PromoM,
                 CompactP,
                 nil
             );
         false ->
             Buckets = xa_air_opt_par_lpt_buckets(Witems, Nw),
-            Tasks = xa_air_opt_par_mk_tasks(Buckets, [Amap, Thunks, TrapFn, StubM, PromoM, CompactP], nil),
+            Tasks = xa_air_opt_par_mk_tasks(Buckets, [Amap, Thunks, TrapFn, StubM1, PromoM, CompactP], nil),
             ResVec = pmap_vec(fun xa_be_wasm_finish_chunk/1, Tasks),
             xa_air_opt_par_merge_runs_idx(xa_be_wasm_par_collect_runs(ResVec, 0, al_len(ResVec), nil))
     end,

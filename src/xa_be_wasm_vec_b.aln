@@ -339,17 +339,17 @@
     ("__wasm_shl3_ovf" (xa-be-wasm-shl3-chk-body 82))
     ("__wasm_shl3_ok" (xa-be-wasm-shl3-chk-body 81))
     ("__wasm_udiv"
-     (list nil (xa-be-wasm-asm nil (lget 1) (op 80) (trap-if "rt_div_zero" mc) (lget 0) (lget 1) (op 128))))
+     (list nil (xa-be-wasm-asm nil (lget 1) (op 80) (trap-if-r "rt_div_zero" (list 126) mc) (lget 0) (lget 1) (op 128))))
     ("__wasm_urem"
-     (list nil (xa-be-wasm-asm nil (lget 1) (op 80) (trap-if "rt_div_zero" mc) (lget 0) (lget 1) (op 130))))
+     (list nil (xa-be-wasm-asm nil (lget 1) (op 80) (trap-if-r "rt_div_zero" (list 126) mc) (lget 0) (lget 1) (op 130))))
     ("__wasm_sdiv"
      (list nil (xa-be-wasm-asm nil
-                 (lget 1) (op 80) (trap-if "rt_div_zero" mc)
+                 (lget 1) (op 80) (trap-if-r "rt_div_zero" (list 126) mc)
                  (lget 1) (i64 -1) (op 81) (if 126) (i64 0) (lget 0) (op 125)
                  (else) (lget 0) (lget 1) (op 127) (end))))
     ("__wasm_srem"
      (list nil (xa-be-wasm-asm nil
-                 (lget 1) (op 80) (trap-if "rt_div_zero" mc)
+                 (lget 1) (op 80) (trap-if-r "rt_div_zero" (list 126) mc)
                  (lget 1) (i64 -1) (op 81) (if 126) (i64 0)
                  (else) (lget 0) (lget 1) (op 129) (end))))
     ("__wasm_f64_to_i64"
@@ -363,24 +363,24 @@
      (list (list 126)
        (xa-be-wasm-asm nil
          (lget 2) (i64 0) (op 85) (if 64)
-         (lget 2) (gget (xa-be-wasm-g-memlim)) (op 86) (trap-if "rt_wasm_oob_trap" mc)
+         (lget 2) (gget (xa-be-wasm-g-memlim)) (op 86) (trap-if-r "rt_wasm_oob_trap" nil mc)
          (gget (xa-be-wasm-g-memlim)) (lget 2) (op 125) (ltee 3)
-         (lget 0) (i64 4096) (op 125) (op 84) (trap-if "rt_wasm_oob_trap" mc)
-         (lget 1) (i64 4096) (op 125) (lget 3) (op 86) (trap-if "rt_wasm_oob_trap" mc)
+         (lget 0) (i64 4096) (op 125) (op 84) (trap-if-r "rt_wasm_oob_trap" nil mc)
+         (lget 1) (i64 4096) (op 125) (lget 3) (op 86) (trap-if-r "rt_wasm_oob_trap" nil mc)
          (lget 0) (op 167) (lget 1) (op 167) (lget 2) (op 167) (mcopy) (end))))
     ("__wasm_memset"
      (list nil
        (xa-be-wasm-asm nil
          (lget 2) (i64 0) (op 85) (if 64)
-         (lget 2) (gget (xa-be-wasm-g-memlim)) (op 86) (trap-if "rt_wasm_oob_trap" mc)
-         (lget 0) (i64 4096) (op 125) (gget (xa-be-wasm-g-memlim)) (lget 2) (op 125) (op 86) (trap-if "rt_wasm_oob_trap" mc)
+         (lget 2) (gget (xa-be-wasm-g-memlim)) (op 86) (trap-if-r "rt_wasm_oob_trap" nil mc)
+         (lget 0) (i64 4096) (op 125) (gget (xa-be-wasm-g-memlim)) (lget 2) (op 125) (op 86) (trap-if-r "rt_wasm_oob_trap" nil mc)
          (lget 0) (op 167) (lget 1) (lget 2) (op 167) (mfill) (end))))
     ("__wasm_chk32"
      (list nil (xa-be-wasm-asm nil (lget 0) (i64 4096) (op 125)
-       (gget (xa-be-wasm-g-lim 16)) (i64 16) (op 125) (op 86) (trap-if "rt_wasm_oob_trap" mc) (lget 0) (op 167))))
+       (gget (xa-be-wasm-g-lim 16)) (i64 16) (op 125) (op 86) (trap-if-r "rt_wasm_oob_trap" (list 127) mc) (lget 0) (op 167))))
     ("__wasm_chk32_off"
      (list nil (xa-be-wasm-asm nil (lget 0) (lget 1) (op 125)
-       (gget (xa-be-wasm-g-lim 16)) (i64 16) (op 125) (op 86) (trap-if "rt_wasm_oob_trap" mc) (lget 0) (op 167))))
+       (gget (xa-be-wasm-g-lim 16)) (i64 16) (op 125) (op 86) (trap-if-r "rt_wasm_oob_trap" (list 127) mc) (lget 0) (op 167))))
     (else (error (cat "xa-be-wasm: no stub body for " nm)))))
 
 ;; Normalize a division/remainder operand on the Wasm stack to the signed or unsigned width of `dt`.
@@ -418,7 +418,8 @@
       ((not (null stub-info))
        (let* ((r1 (xa-be-wasm-op bop 126 nil fx (cdr r0) a0))
               (a1 (xa-be-wasm-divrem-norm unsigned dt zm (car r1))))
-         (cons (xa-be-wasm-set (xa-air-v-dst-name d) 126 fx (xa-be-wasm-wrap dt (xa-obj-wasm-call (nth 0 stub-info) a1)))
+         (cons (xa-be-wasm-try-chk fx (cdr r1)
+                 (xa-be-wasm-set (xa-air-v-dst-name d) 126 fx (xa-be-wasm-wrap dt (xa-obj-wasm-call (nth 0 stub-info) a1))))
                (cdr r1))))
       (t (xa-be-wasm-divrem-fallback ins kind fx mc acc)))))
 
@@ -693,8 +694,9 @@
 ;; Check a 32-byte vector access span `[base + off, base + off + 32)` once, folding `1..4080` into memarg offsets.
 (def- xa-be-wasm-vmem-addr32 (base off fx mc acc)
   (let* ((k (if (eq (xa-air-v-op-tag off) 'imm-i) (xa-air-v-op-arg1 off) 0))
-         (ioff (xa-be-wasm-fn-info "__wasm_chk32_off" mc))
-         (ichk (xa-be-wasm-fn-info "__wasm_chk32" mc)))
+         (noeh (xa-be-wasm-try-noeh-p mc))
+         (ioff (if noeh nil (xa-be-wasm-fn-info "__wasm_chk32_off" mc)))
+         (ichk (if noeh nil (xa-be-wasm-fn-info "__wasm_chk32" mc))))
     (if (and (not (null ioff)) (<= 1 k) (<= k 4080))
       (let ((r (xa-be-wasm-op base 126 nil fx mc acc)))
         (list (xa-obj-wasm-call (nth 0 ioff) (xa-obj-wasm-i64-const (- 4096 k) (car r))) (cdr r) k))

@@ -3970,7 +3970,9 @@ function xaAirLExtMarshalOne(v, ty, st) {
   } else if (al_equal(ty, "f32")) {
     return xaAirLEmit1("fa", "f32", "call.rt", [[sym("imm-sym"), "rt_ffi_val_to_f32"], [sym("var"), v]], st);
   } else if (al_equal(ty, "bool")) {
-    return xaAirLEmit1("fa", "i64", "call.rt", [[sym("imm-sym"), "rt_ffi_val_to_bool"], [sym("var"), v]], st);
+    const r1 = xaAirLEmit1("vb", "i64", "l.val.bits", [[sym("var"), v]], st);
+    const r2 = xaAirLEmit1("bc", "b1", "l.ne", [[sym("var"), head(r1)], [sym("imm-i"), 7n]], tail(r1));
+    return xaAirLEmit1("fa", "i64", "l.zext", [[sym("imm-type"), "i64"], [sym("var"), head(r2)]], tail(r2));
   } else if (al_equal(ty, "c-str")) {
     return xaAirLEmit1(
       "fa",
@@ -4079,22 +4081,12 @@ function xaAirLExtUnmarshalRet(rty, rawV, st) {
   } else if (al_equal(rty, "i32")) {
     const r1 = xaAirLEmit1("s1", "i64", "l.shl", [[sym("var"), rawV], [sym("imm-i"), 32n]], st);
     const r2 = xaAirLEmit1("s2", "i64", "l.sar", [[sym("var"), head(r1)], [sym("imm-i"), 32n]], tail(r1));
-    return xaAirLEmit1(
-      "rv",
-      "val",
-      "call.rt",
-      [[sym("imm-sym"), "rt_ffi_i64_to_val"], [sym("var"), head(r2)]],
-      tail(r2)
-    );
+    const r3 = xaAirLEmit1("s3", "i64", "l.shl", [[sym("var"), head(r2)], [sym("imm-i"), 3n]], tail(r2));
+    return xaAirLEmit1("rv", "val", "l.fix.word", [[sym("var"), head(r3)]], tail(r3));
   } else if (al_equal(rty, "u32")) {
     const r1 = xaAirLEmit1("u1", "i64", "l.and", [[sym("var"), rawV], [sym("imm-i"), 4294967295n]], st);
-    return xaAirLEmit1(
-      "rv",
-      "val",
-      "call.rt",
-      [[sym("imm-sym"), "rt_ffi_u64_to_val"], [sym("var"), head(r1)]],
-      tail(r1)
-    );
+    const r2 = xaAirLEmit1("u2", "i64", "l.shl", [[sym("var"), head(r1)], [sym("imm-i"), 3n]], tail(r1));
+    return xaAirLEmit1("rv", "val", "l.fix.word", [[sym("var"), head(r2)]], tail(r2));
   } else if (al_equal(rty, "f64")) {
     return xaAirLEmit1("rv", "val", "call.rt", [[sym("imm-sym"), "rt_ffi_box_f64"], [sym("var"), rawV]], st);
   } else if (al_equal(rty, "f32")) {

@@ -2354,31 +2354,34 @@ pub fn xa_be_wasm_mchk_plan(blks: Val, infos: Val, nb: Val, scfg: Val, ng: Val, 
 
 /// True when the current block should emit inline biased bounds checks rather than outlined `__wasm_chk*`/`ld64` calls.
 pub fn xa_be_wasm_inline_mem_p(bi: Val, fx: Val, mc: Val) -> Val {
-    if (!al_truthy(&(fx.get("fn-compact")))) {
-        if (!al_truthy(&(fx.get("rt-p")))) {
-            al_or(
-                {
-                    let ilb = fx.get("in-loop-blks");
-                    ((!ilb.is_none()) && (!ilb.get(bi).is_none()))
-                },
-                || if al_truthy(&(fx.get("use-tlim8"))) {
+    al_or(
+        xa_be_wasm_try_noeh_p(mc),
+        || if (!al_truthy(&(fx.get("fn-compact")))) {
+            if (!al_truthy(&(fx.get("rt-p")))) {
+                al_or(
                     {
-                        let scfg = fx.get("scfg");
-                        (
-                            (!scfg.is_none()) &&
-                            (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(xa_air_v_blk_at(nth(0, scfg), bi)), "cold")))))
-                        )
+                        let ilb = fx.get("in-loop-blks");
+                        ((!ilb.is_none()) && (!ilb.get(bi).is_none()))
+                    },
+                    || if al_truthy(&(fx.get("use-tlim8"))) {
+                        {
+                            let scfg = fx.get("scfg");
+                            (
+                                (!scfg.is_none()) &&
+                                (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(xa_air_v_blk_at(nth(0, scfg), bi)), "cold")))))
+                            )
+                        }
+                    } else {
+                        None
                     }
-                } else {
-                    None
-                }
-            )
+                )
+            } else {
+                None
+            }
         } else {
             None
         }
-    } else {
-        None
-    }
+    )
 }
 
 /// Compare `addr - 4096` on the stack against the `nb`-byte limit, reading hoisted `$tlim8` when active.
@@ -4289,16 +4292,18 @@ pub fn xa_be_wasm_finish_funcs_live_par(recs: Val, idx: Val, thunk_base: Val, li
     let live_cnt = nth(3, prep);
     let total = nth(4, prep);
     let thunks = mc2.get("thunks");
-    let trap_fn = xa_be_wasm_fidx("rt_wasm_oob_trap", mc2);
+    let trap_fn0 = xa_be_wasm_fidx("rt_wasm_oob_trap", mc2);
+    let trap_fn = (if al_truthy(&(xa_be_wasm_try_noeh_p(mc2))) { al_wrap((-1 - trap_fn0)) } else { trap_fn0 });
+    let stub_m1 = (if al_truthy(&(xa_be_wasm_try_noeh_p(mc2))) { None } else { stub_m });
     let promo_m = mc2.get("promo-m");
     let compact_p = xa_be_wasm_o(mc2, "compact");
     let nw = xa_be_wasm_choose_workers(live_cnt, mc2);
     let live_pairs = if ((live_cnt < 16) || (nw <= 1)) {
-        xa_be_wasm_finish_loop(xa_air_opt_par_strip_idx(witems, None), amap, thunks, trap_fn, stub_m, promo_m, compact_p, None)
+        xa_be_wasm_finish_loop(xa_air_opt_par_strip_idx(witems, None), amap, thunks, trap_fn, stub_m1, promo_m, compact_p, None)
     } else {
         {
             let buckets = xa_air_opt_par_lpt_buckets(witems, nw);
-            let tasks = xa_air_opt_par_mk_tasks(buckets, vec![amap, thunks, trap_fn, stub_m, promo_m, compact_p], None);
+            let tasks = xa_air_opt_par_mk_tasks(buckets, vec![amap, thunks, trap_fn, stub_m1, promo_m, compact_p], None);
             let res_vec = pmap_vec(xa_be_wasm_finish_chunk, tasks);
             xa_air_opt_par_merge_runs_idx(xa_be_wasm_par_collect_runs(res_vec, 0, res_vec.len(), None))
         }

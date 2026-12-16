@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 132 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 145 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5855,5 +5855,755 @@ export function xaBeWasmF32ExactBits(f64Bits: unknown): unknown {
   } else {
     return null;
   }
+}
+
+/** True when this module reaches `rt_b_xa_try` (`!try`). */
+export function xaBeWasmUsesTryP(mc: unknown): unknown {
+  const c = (mc.get("caps") ?? null);
+  return (al_bool((!(c === null))) && al_bool((!((c.get("uses-try") ?? null) === null))));
+}
+
+/** True when `xa-try` runs in `--wasm-no-eh` mode (error-flag unwinding, zero Wasm EH opcodes). */
+export function xaBeWasmTryNoehP(mc: unknown): unknown {
+  return (al_truthy(xaBeWasmUsesTryP(mc)) ? al_bool((!(xaBeWasmO(mc, "no-eh") === null))) : null);
+}
+
+/** Push zero default return value(s) matching `rvts` during `--wasm-no-eh` `xa-try` unwinding. */
+export function xaBeWasmPushZeroRets(rvts: unknown, acc: unknown): unknown {
+  if ((rvts === null)) {
+    return acc;
+  } else {
+    const vt = head(rvts);
+    return xaBeWasmPushZeroRets(tail(rvts), ((vt === 126n) ? xaObjWasmI64Const(0n, acc) : ((vt === 127n) ? xaObjWasmI32Const(0n, acc) : ((vt === 124n) ? xaObjWasmF64ConstBits(0n, acc) : ((vt === 125n) ? xaObjWasmF32ConstBits(0n, acc) : ((vt === 123n) ? xaR4wVzero(acc) : xaObjWasmI64Const(0n, acc)))))));
+  }
+}
+
+/** Tail emitted inside `trap-if-r`: returns zero defaults matching `rv` under `--wasm-no-eh` `xa-try`, else `unreachable`. */
+export function xaBeWasmTrapTail(rv: unknown, mc: unknown, acc: unknown): unknown {
+  if (al_truthy(xaBeWasmTryNoehP(mc))) {
+    return xaObjWasmReturn(xaBeWasmPushZeroRets(rv, acc));
+  } else {
+    return xaObjWasmUnreachable(acc);
+  }
+}
+
+/** Pop `fx`'s shadow frame and return zero default value(s) during `--wasm-no-eh` `xa-try` unwinding. */
+export function xaBeWasmTryRet(fx_2: unknown, mc: unknown, acc: unknown): unknown {
+  return xaObjWasmReturn(xaBeWasmEpi(fx_2, mc, xaBeWasmPushZeroRets((fx_2.get("res") ?? null), acc)));
+}
+
+/** Emit an error-flag unwind check after a potentially-trapping call in `--wasm-no-eh` `xa-try` modules (no-op otherwise). */
+export function xaBeWasmTryChk(fx_2: unknown, mc: unknown, acc: unknown): unknown {
+  if ((!al_truthy(xaBeWasmTryNoehP(mc)))) {
+    return acc;
+  } else {
+    const fnm = (fx_2.get("name") ?? null);
+    if ((al_equal(fnm, "rt_b_xa_try") || al_equal(fnm, "rt_wasm_try_msg"))) {
+      return acc;
+    } else {
+      return xaBeWasmAsm(
+        acc,
+        i32((xaBeWasmScratch(mc) + 60n)),
+        mem(40n, 2n, 0n),
+        if_(64n),
+        xaBeWasmTryRet(fx_2, mc),
+        end()
+      );
+    }
+  }
+}
+
+/**
+ * Materialize the caught error string: returns any untruncated user string stashed at `scr+72` directly (clearing
+ * `scr+72`/`lasterr`), else copies the `lasterr` buffer (stripping leading `"LispError: "` while preserving exact
+ * native newline semantics) into an Alien string (falling back to `rt_val_empty_str` on OOM).
+ */
+export function xaBeWasmTryMsgBody(mc: unknown): unknown {
+  if ((!al_truthy(xaBeWasmUsesTryP(mc)))) {
+    return [null, xaObjWasmI64Const(7n, null)];
+  } else {
+    const le = xaBeWasmLasterr(mc);
+    const scr = xaBeWasmScratch(mc);
+    const scr24 = (scr + 24n);
+    const scr60 = (scr + 60n);
+    const scr72 = (scr + 72n);
+    const noeh = al_bool((!(xaBeWasmO(mc, "no-eh") === null)));
+    const allocStr = (
+      al_truthy(noeh)
+        ? xaBeWasmAsm(null, lget(0n), op(173n), callFn("rt_str_alloc", mc))
+        : xaBeWasmAsm(
+          null,
+          gget(xaBeWasmGSsp()),
+          lset(3n),
+          gget(xaBeWasmGFp()),
+          lset(4n),
+          gget(xaBeWasmGTsb()),
+          lset(5n),
+          try_(126n),
+          lget(0n),
+          op(173n),
+          callFn("rt_str_alloc", mc),
+          catch_(xaBeWasmExitTag()),
+          lget(3n),
+          gset(xaBeWasmGSsp()),
+          lget(4n),
+          gset(xaBeWasmGFp()),
+          lget(5n),
+          gset(xaBeWasmGTsb()),
+          i64(0n),
+          end()
+        )
+    );
+    return [
+      (al_truthy(noeh) ? [127n, 127n, 126n] : [127n, 127n, 126n, 126n, 126n, 127n]),
+      xaBeWasmAsm(
+        null,
+        i32(scr72),
+        mem(41n, 3n, 0n),
+        ltee(2n),
+        i64(0n),
+        op(82n),
+        if_(126n),
+        i32(scr72),
+        i64(0n),
+        mem(55n, 3n, 0n),
+        i32(scr24),
+        i32(0n),
+        mem(54n, 2n, 0n),
+        i32(le),
+        i32(0n),
+        mem(58n, 0n, 0n),
+        lget(2n),
+        else_(),
+        i32(scr24),
+        mem(40n, 2n, 0n),
+        lset(0n),
+        i32(le),
+        lset(1n),
+        lget(0n),
+        i32(11n),
+        op(78n),
+        if_(64n),
+        lget(1n),
+        mem(40n, 0n, 0n),
+        i32(1886611788n),
+        op(70n),
+        lget(1n),
+        mem(40n, 0n, 4n),
+        i32(1869771333n),
+        op(70n),
+        op(113n),
+        lget(1n),
+        mem(45n, 0n, 8n),
+        i32(114n),
+        op(70n),
+        op(113n),
+        lget(1n),
+        mem(45n, 0n, 9n),
+        i32(58n),
+        op(70n),
+        op(113n),
+        lget(1n),
+        mem(45n, 0n, 10n),
+        i32(32n),
+        op(70n),
+        op(113n),
+        if_(64n),
+        lget(1n),
+        i32(11n),
+        op(106n),
+        lset(1n),
+        lget(0n),
+        i32(11n),
+        op(107n),
+        lset(0n),
+        end(),
+        end(),
+        xaBeWasmAccAppend(allocStr),
+        ltee(2n),
+        op(80n),
+        if_(126n),
+        i32(scr60),
+        i32(0n),
+        mem(54n, 2n, 0n),
+        i32(scr24),
+        i32(0n),
+        mem(54n, 2n, 0n),
+        i32(le),
+        i32(0n),
+        mem(58n, 0n, 0n),
+        xaBeWasmAddr32("rt_val_empty_str", 0n),
+        mem(41n, 3n, 0n),
+        else_(),
+        lget(2n),
+        op(167n),
+        i32(14n),
+        op(106n),
+        lget(1n),
+        lget(0n),
+        mcopy(),
+        i32(scr24),
+        i32(0n),
+        mem(54n, 2n, 0n),
+        i32(le),
+        i32(0n),
+        mem(58n, 0n, 0n),
+        lget(2n),
+        end(),
+        end()
+      )
+    ];
+  }
+}
+
+/** Push GC-rooted O(1) cached `'ok` or `'err` symbol from `rt_wasm_try_syms + off` (interning lazily once if 0). */
+// local
+function xaBeWasmTrySym(off: unknown, lbl: unknown, nlen: unknown, mc: unknown): unknown {
+  return xaBeWasmAsm(
+    null,
+    xaBeWasmAddr32("rt_wasm_try_syms", off),
+    mem(41n, 3n, 0n),
+    ltee(1n),
+    op(80n),
+    if_(126n),
+    xaBeWasmAddr32("rt_wasm_try_syms", off),
+    xaBeWasmAddr64(lbl, 0n),
+    i64(nlen),
+    callFn("rt_intern_buf", mc),
+    ltee(1n),
+    mem(55n, 3n, 0n),
+    lget(1n),
+    else_(),
+    lget(1n),
+    end()
+  );
+}
+
+/**
+ * Body of `rt_b_xa_try(clo: val) -> #(ok res) | #(err msg)`: catches every Alien runtime error under BOTH Wasm EH
+ * (`try/catch`, with `catch_all` restoring `try_depth` and outer tail-guard globals on host exceptions) and no-EH
+ * `--wasm-no-eh` (`scr+56`/`scr+60`). Preserves outer `$tg_ssp`/`$tg_state`, caches `'ok`/`'err` in GC-rooted O(1)
+ * `rt_wasm_try_syms`, and never poisons outer busy handles.
+ */
+export function xaBeWasmXaTryBody(mc: unknown): unknown {
+  if ((!al_truthy(xaBeWasmUsesTryP(mc)))) {
+    return [null, xaObjWasmI64Const(7n, null)];
+  } else {
+    const fx_2 = mapPut(mapPut(xaBeWasmGenFx(1n, 2n), "has-hnd", true), "res", [126n]);
+    const sv = 14n;
+    const tgS = 20n;
+    const tgV = 21n;
+    const tgP = xaBeWasmHasTgP(mc);
+    const scr = xaBeWasmScratch(mc);
+    const le = xaBeWasmLasterr(mc);
+    const scr24 = (scr + 24n);
+    const scr56 = (scr + 56n);
+    const scr60 = (scr + 60n);
+    const scr72 = (scr + 72n);
+    const noeh = al_bool((!(xaBeWasmO(mc, "no-eh") === null)));
+    const tgSave = (
+      al_truthy(tgP)
+        ? xaBeWasmAsm(
+          null,
+          gget(xaBeWasmGTgSsp()),
+          lset(tgS),
+          gget(xaBeWasmGTgState()),
+          lset(tgV),
+          i64(0n),
+          gset(xaBeWasmGTgSsp()),
+          i64(0n),
+          gset(xaBeWasmGTgState())
+        )
+        : null
+    );
+    const tgRest = (
+      al_truthy(tgP)
+        ? xaBeWasmAsm(null, lget(tgS), gset(xaBeWasmGTgSsp()), lget(tgV), gset(xaBeWasmGTgState()))
+        : null
+    );
+    const decD = xaBeWasmAsm(null, i32(scr56), i32(scr56), mem(40n, 2n, 0n), i32(1n), op(107n), mem(54n, 2n, 0n));
+    const mkVec = (
+      al_truthy(noeh)
+        ? xaBeWasmAsm(
+          null,
+          i32(scr60),
+          mem(40n, 2n, 0n),
+          if_(126n),
+          i64(7n),
+          else_(),
+          i64(2n),
+          lget((fx_2.get("tsb") ?? null)),
+          op(173n),
+          callFn("rt_b_vec", mc),
+          end()
+        )
+        : xaBeWasmAsm(null, i64(2n), lget((fx_2.get("tsb") ?? null)), op(173n), callFn("rt_b_vec", mc))
+    );
+    const okVec = xaBeWasmAsm(
+      null,
+      xaBeWasmAccAppend(tgRest),
+      xaBeWasmSlotPut(0n, xaBeWasmTrySym(0n, "rt_wasm_ok", 2n, mc), fx_2),
+      xaBeWasmAccAppend(mkVec)
+    );
+    const errVec = xaBeWasmAsm(
+      null,
+      xaBeWasmRestoreState(sv, mc),
+      xaBeWasmAccAppend(tgRest),
+      xaBeWasmSlotPut(1n, xaBeWasmAsm(null, callFn("rt_wasm_try_msg", mc)), fx_2),
+      xaBeWasmAccAppend(decD),
+      xaBeWasmSlotPut(0n, xaBeWasmTrySym(8n, "rt_wasm_err", 3n, mc), fx_2),
+      xaBeWasmAccAppend(mkVec)
+    );
+    const core = (
+      al_truthy(noeh)
+        ? xaBeWasmAsm(
+          null,
+          i32(scr60),
+          i32(0n),
+          mem(54n, 2n, 0n),
+          xaBeWasmSlotPut(
+            1n,
+            xaBeWasmAsm(null, xaBeWasmSlotGet(0n, fx_2), i64(0n), i64(0n), callFn("rt_call_clo", mc)),
+            fx_2
+          ),
+          i32(scr60),
+          mem(40n, 2n, 0n),
+          if_(126n),
+          i32(scr60),
+          i32(0n),
+          mem(54n, 2n, 0n),
+          xaBeWasmAccAppend(errVec),
+          else_(),
+          xaBeWasmAccAppend(decD),
+          xaBeWasmAccAppend(okVec),
+          end()
+        )
+        : xaBeWasmAsm(
+          null,
+          try_(127n),
+          xaBeWasmSlotPut(
+            1n,
+            xaBeWasmAsm(null, xaBeWasmSlotGet(0n, fx_2), i64(0n), i64(0n), callFn("rt_call_clo", mc)),
+            fx_2
+          ),
+          i32(0n),
+          catch_(xaBeWasmExitTag()),
+          i32(1n),
+          catchAll(),
+          i32(scr72),
+          i64(0n),
+          mem(55n, 3n, 0n),
+          xaBeWasmAccAppend(decD),
+          xaBeWasmRestoreState(sv, mc),
+          xaBeWasmAccAppend(tgRest),
+          rethrow(0n),
+          end(),
+          if_(126n),
+          xaBeWasmAccAppend(errVec),
+          else_(),
+          xaBeWasmAccAppend(decD),
+          xaBeWasmAccAppend(okVec),
+          end()
+        )
+    );
+    return [
+      xaAppendFast(xaBeWasmGenLocals(), xaAppendFast(xaBeWasmStateLocals(), [126n, 126n])),
+      xaBeWasmAsm(
+        null,
+        lget(0n),
+        i64(7n),
+        op(131n),
+        i64(4n),
+        op(82n),
+        xaBeWasmAccAppend(
+          (
+            al_truthy(noeh)
+              ? xaBeWasmAsm(null, if_(64n), callFn("rt_wasm_bad_try_trap", mc), i64(7n), ret(), end())
+              : xaBeWasmAsm(null, trapIf("rt_wasm_bad_try_trap", mc))
+          )
+        ),
+        xaBeWasmPro(fx_2, mc),
+        xaBeWasmSlotPut(0n, xaObjWasmLocalGet(0n, null), fx_2),
+        xaBeWasmSlotPut(1n, xaObjWasmI64Const(7n, null), fx_2),
+        xaBeWasmSaveState(sv, mc),
+        xaBeWasmAccAppend(tgSave),
+        i32(scr24),
+        i32(0n),
+        mem(54n, 2n, 0n),
+        i32(scr72),
+        i64(0n),
+        mem(55n, 3n, 0n),
+        i32(le),
+        i32(0n),
+        mem(58n, 0n, 0n),
+        i32(scr56),
+        i32(scr56),
+        mem(40n, 2n, 0n),
+        i32(1n),
+        op(106n),
+        mem(54n, 2n, 0n),
+        xaBeWasmAccAppend(core),
+        xaBeWasmEpi(fx_2, mc)
+      )
+    ];
+  }
+}
+
+/**
+ * Body of `alien_gc_stats(out_ptr: i32) -> i32`: bounds-checks `[out_ptr, out_ptr + 40)` against `[4096, memory.size*64KiB)`
+ * and writes `{bytes_alloc, bytes_live, bytes_peak, minor_cnt, major_cnt}` (5 x i64). Guards `nur_used` against arena `$hp`,
+ * includes live direct old-space bump usage `old_bump - old_start`, and maintains monotonic `bytes_peak >= bytes_live`
+ * in `scr+64` across both compact-TC and full-TC modules.
+ */
+export function xaBeWasmGcStatsBody(mc: unknown): unknown {
+  const tc = xaBeWasmTcBase();
+  const scr64 = (xaBeWasmScratch(mc) + 64n);
+  const cm = xaBeWasmCompactMemP(mc);
+  const losAdd = (al_truthy(cm) ? null : xaBeWasmAsm(null, i32((tc + 69992n)), mem(41n, 3n, 0n), op(124n)));
+  const pkTc = (
+    al_truthy(cm)
+      ? null
+      : xaBeWasmAsm(
+        null,
+        i32((tc + 69968n)),
+        mem(41n, 3n, 0n),
+        ltee(4n),
+        lget(2n),
+        op(86n),
+        if_(64n),
+        lget(4n),
+        lset(2n),
+        end()
+      )
+  );
+  return [
+    [126n, 126n, 126n, 126n],
+    xaBeWasmAsm(
+      null,
+      lget(0n),
+      i32(4096n),
+      op(73n),
+      lget(0n),
+      op(173n),
+      i64(40n),
+      op(124n),
+      msize(),
+      op(173n),
+      i64(16n),
+      op(134n),
+      op(86n),
+      op(114n),
+      if_(64n),
+      i32(-1n),
+      ret(),
+      end(),
+      i32((tc + 16n)),
+      mem(41n, 3n, 0n),
+      ltee(3n),
+      i64(0n),
+      op(82n),
+      gget(xaBeWasmGHp()),
+      lget(3n),
+      op(90n),
+      op(113n),
+      gget(xaBeWasmGHp()),
+      i32((tc + 24n)),
+      mem(41n, 3n, 0n),
+      op(88n),
+      op(113n),
+      if_(126n),
+      gget(xaBeWasmGHp()),
+      lget(3n),
+      op(125n),
+      else_(),
+      i64(0n),
+      end(),
+      lset(1n),
+      lget(0n),
+      i32((tc + 160n)),
+      mem(41n, 3n, 0n),
+      lget(1n),
+      op(124n),
+      mem(55n, 3n, 0n),
+      i32((tc + 40n)),
+      mem(41n, 3n, 0n),
+      ltee(3n),
+      i64(0n),
+      op(82n),
+      i32((tc + 56n)),
+      mem(41n, 3n, 0n),
+      ltee(4n),
+      lget(3n),
+      op(90n),
+      op(113n),
+      lget(4n),
+      i32((tc + 48n)),
+      mem(41n, 3n, 0n),
+      op(88n),
+      op(113n),
+      if_(126n),
+      lget(4n),
+      lget(3n),
+      op(125n),
+      else_(),
+      i64(0n),
+      end(),
+      ltee(4n),
+      i32((tc + 168n)),
+      mem(41n, 3n, 0n),
+      ltee(3n),
+      op(86n),
+      if_(126n),
+      lget(4n),
+      else_(),
+      lget(3n),
+      end(),
+      lget(1n),
+      op(124n),
+      xaBeWasmAccAppend(losAdd),
+      lset(3n),
+      lget(0n),
+      lget(3n),
+      mem(55n, 3n, 8n),
+      i32(scr64),
+      mem(41n, 3n, 0n),
+      lset(2n),
+      xaBeWasmAccAppend(pkTc),
+      lget(3n),
+      lget(2n),
+      op(86n),
+      if_(64n),
+      lget(3n),
+      lset(2n),
+      i32(scr64),
+      lget(2n),
+      mem(55n, 3n, 0n),
+      end(),
+      lget(0n),
+      lget(2n),
+      mem(55n, 3n, 16n),
+      lget(0n),
+      i32((tc + 144n)),
+      mem(41n, 3n, 0n),
+      mem(55n, 3n, 24n),
+      lget(0n),
+      i32((tc + 152n)),
+      mem(41n, 3n, 0n),
+      mem(55n, 3n, 32n),
+      i32(0n)
+    )
+  ];
+}
+
+/**
+ * Body of `rt_wasm_reenter_push`: called lazily ONLY when an export/helper re-enters Wasm while `$act == 2`.
+ * Pushes an 80-byte recovery record onto the shadow stack saving `{prev_imp_rec, $fp, arena_depth, ffi_top, cstr_top,
+ * try_depth|err_flag, $tg_ssp, $tg_state, try_err_val}`, clears try/tg cells, sets `$imp_rec = rec`, `$act = 1`.
+ */
+export function xaBeWasmReenterPushBody(mc: unknown): unknown {
+  const cm = xaBeWasmCompactMemP(mc);
+  const tgP = xaBeWasmHasTgP(mc);
+  const tryP = xaBeWasmUsesTryP(mc);
+  const scr = xaBeWasmScratch(mc);
+  const scr56 = (scr + 56n);
+  const scr60 = (scr + 60n);
+  const scr72 = (scr + 72n);
+  const stFn = ((xaBeWasmFnInfo("rt_sb_stack_err", mc) === null) ? "rt_wasm_stack_trap" : "rt_sb_stack_err");
+  const adFr = (
+    al_truthy(cm)
+      ? xaObjWasmI64Const(0n, null)
+      : xaBeWasmAsm(null, i32(xaBeWasmTcArenaDepth()), mem(41n, 3n, 0n))
+  );
+  const fcFr = (
+    al_truthy(cm)
+      ? xaObjWasmI64Const(0n, null)
+      : xaBeWasmAsm(null, i32(xaBeWasmTcFfiTop()), mem(41n, 3n, 0n))
+  );
+  const csFr = (
+    al_truthy(cm)
+      ? xaObjWasmI64Const(0n, null)
+      : xaBeWasmAsm(null, i32(xaBeWasmTcCstrTop()), mem(41n, 3n, 0n))
+  );
+  return xaBeWasmAsm(
+    null,
+    gget(xaBeWasmGSsp()),
+    i64(xaBeWasmHostRecSize()),
+    op(125n),
+    ltee(0n),
+    i64(xaBeWasmShadowSoftMc(mc)),
+    op(83n),
+    if_(64n),
+    callFn(stFn, mc),
+    xaBeWasmAccAppend(
+      (
+        al_truthy(xaBeWasmTryNoehP(mc))
+          ? xaBeWasmAsm(null, i32(scr60), i32(0n), mem(54n, 2n, 0n))
+          : null
+      )
+    ),
+    unreach(),
+    end(),
+    lget(0n),
+    gset(xaBeWasmGSsp()),
+    lget(0n),
+    op(167n),
+    gget(xaBeWasmGImpRec()),
+    mem(55n, 3n, 0n),
+    lget(0n),
+    op(167n),
+    gget(xaBeWasmGFp()),
+    mem(55n, 3n, 8n),
+    lget(0n),
+    op(167n),
+    xaBeWasmAccAppend(adFr),
+    mem(55n, 3n, 16n),
+    lget(0n),
+    op(167n),
+    xaBeWasmAccAppend(fcFr),
+    mem(55n, 3n, 24n),
+    lget(0n),
+    op(167n),
+    xaBeWasmAccAppend(csFr),
+    mem(55n, 3n, 32n),
+    xaBeWasmAccAppend(
+      (
+        al_truthy(tryP)
+          ? xaBeWasmAsm(
+            null,
+            lget(0n),
+            op(167n),
+            i32(scr56),
+            mem(40n, 2n, 0n),
+            mem(54n, 2n, 40n),
+            lget(0n),
+            op(167n),
+            i32(scr60),
+            mem(40n, 2n, 0n),
+            mem(54n, 2n, 44n),
+            lget(0n),
+            op(167n),
+            i32(scr72),
+            mem(41n, 3n, 0n),
+            mem(55n, 3n, 64n),
+            i32(scr56),
+            i32(0n),
+            mem(54n, 2n, 0n),
+            i32(scr60),
+            i32(0n),
+            mem(54n, 2n, 0n),
+            i32(scr72),
+            i64(0n),
+            mem(55n, 3n, 0n)
+          )
+          : null
+      )
+    ),
+    xaBeWasmAccAppend(
+      (
+        al_truthy(tgP)
+          ? xaBeWasmAsm(
+            null,
+            lget(0n),
+            op(167n),
+            gget(xaBeWasmGTgSsp()),
+            mem(55n, 3n, 48n),
+            lget(0n),
+            op(167n),
+            gget(xaBeWasmGTgState()),
+            mem(55n, 3n, 56n),
+            i64(0n),
+            gset(xaBeWasmGTgSsp()),
+            i64(0n),
+            gset(xaBeWasmGTgState())
+          )
+          : null
+      )
+    ),
+    lget(0n),
+    gset(xaBeWasmGImpRec()),
+    i32(1n),
+    gset(xaBeWasmGAct())
+  );
+}
+
+/**
+ * Body of `rt_wasm_reenter_pop`: called on export/helper exit when `$imp_rec != 0`, restoring the suspended outer
+ * host-import caller's `$ssp`, `$fp`, arenas, FFI, c-str, `try_depth`/`err_flag`/`try_err_val`, `$tg_*`, `$imp_rec`, and `$act = 2`.
+ */
+export function xaBeWasmReenterPopBody(mc: unknown): unknown {
+  const tgP = xaBeWasmHasTgP(mc);
+  const tryP = xaBeWasmUsesTryP(mc);
+  const scr = xaBeWasmScratch(mc);
+  const scr56 = (scr + 56n);
+  const scr60 = (scr + 60n);
+  const scr72 = (scr + 72n);
+  return xaBeWasmAsm(
+    null,
+    xaBeWasmRestoreImpRec(mc),
+    xaBeWasmAccAppend(
+      (
+        al_truthy(tryP)
+          ? xaBeWasmAsm(
+            null,
+            i32(scr56),
+            lget(0n),
+            mem(40n, 2n, 40n),
+            mem(54n, 2n, 0n),
+            i32(scr60),
+            lget(0n),
+            mem(40n, 2n, 44n),
+            mem(54n, 2n, 0n),
+            i32(scr72),
+            lget(0n),
+            mem(41n, 3n, 64n),
+            mem(55n, 3n, 0n)
+          )
+          : null
+      )
+    ),
+    xaBeWasmAccAppend(
+      (
+        al_truthy(tgP)
+          ? xaBeWasmAsm(
+            null,
+            lget(0n),
+            mem(41n, 3n, 48n),
+            gset(xaBeWasmGTgSsp()),
+            lget(0n),
+            mem(41n, 3n, 56n),
+            gset(xaBeWasmGTgState())
+          )
+          : null
+      )
+    ),
+    i32(2n),
+    gset(xaBeWasmGAct()),
+    lget(0n),
+    mem(41n, 3n, 0n),
+    gset(xaBeWasmGImpRec()),
+    lget(0n),
+    op(173n),
+    i64(xaBeWasmHostRecSize()),
+    op(124n),
+    gset(xaBeWasmGSsp())
+  );
+}
+
+/**
+ * Extra `xa-try` string-stashing helpers (`rt_try_stash_str`, `rt_try_stash_argv`) preserving untruncated caught
+ * `(error ...)` messages of any length (parsed from compact source via `xa-std-parse-lisp`: 0 B quote-init `.text`).
+ */
+export function xaBeWasmDietTryStashRoutines(arenaP: unknown): unknown {
+  return xaStdParseLisp(
+    ("(routine \"rt_try_stash_str\" ((s val)) -> (i64) (attrs noguard) (let ((sc i64 (sym-addr \"rt_wasm_scratch_cells\"))) (if (or (== (zext i64 (load i32 (i64->ptr (+ sc 56)) 0)) 0) (!= (and (val->i64 s) 7) 2)) (ret 0)) " + (
+      al_truthy(arenaP)
+        ? "(if (!= (tc-load arena-depth) 0) (let ((n i64 (load i64 (i64->ptr (- (val->i64 s) 2)) 8))) (if (<= n 4084) (ret 0)) (let* ((sz i64 (and (+ n 24) -8)) (p i64 (call \"rt_old_alloc\" sz)) (pp ptr (i64->ptr p))) (store i64 pp 0 (or (shl sz 8) 16)) (store i64 pp 8 n) (store i64 pp (- sz 8) 0) (memcpy (i64->ptr (+ p 16)) (i64->ptr (+ (- (val->i64 s) 2) 16)) n) (store i64 (i64->ptr (+ sc 72)) 0 (or p 2)) (ret 1)))) "
+        : ""
+    ) + "(store i64 (i64->ptr (+ sc 72)) 0 (val->i64 s)) (ret 1))) (routine \"rt_try_stash_argv\" ((argc i64) (av i64)) -> () (attrs noguard) (let ((sc i64 (sym-addr \"rt_wasm_scratch_cells\"))) (if (or (== (zext i64 (load i32 (i64->ptr (+ sc 56)) 0)) 0) (< (zext i64 (load i32 (i64->ptr (+ sc 24)) 0)) 4095) (<= argc 1) (u> argc 67108862)) (ret)) (let* ((vsz i64 (+ 16 (shl argc 3))) (vp i64 (call \"rt_alloc\" vsz)) (vpp ptr (i64->ptr vp)) (vv val (i64->val (or vp 5))) (i i64 0) (tot i64 (- argc 1))) (store i64 vpp 0 (or (shl vsz 8) 104)) (store i64 vpp 8 argc) (while (< i argc) (storex val vpp i 8 16 (nil)) (set! i (+ i 1))) (set! i 0) (while (< i argc) (let* ((a val (loadx val (i64->ptr av) i 8 0)) (s val (if (== (and (val->i64 a) 7) 2) a (call \"rt_b_format_sexp\" a)))) (set! tot (+ tot (load i64 (i64->ptr (- (val->i64 s) 2)) 8))) (if (u> tot 536870880) (ret)) (call-void \"rt_rem_slot\" (+ (- (val->i64 vv) 5) (+ 16 (shl i 3))) (val->i64 s))) (set! i (+ i 1))) (let ((out val (nil)) (dst i64 0) (pos i64 0)) " + (
+      al_truthy(arenaP)
+        ? "(if (!= (tc-load arena-depth) 0) (let* ((sz i64 (and (+ tot 24) -8)) (p i64 (call \"rt_old_alloc\" sz)) (pp ptr (i64->ptr p))) (store i64 pp 0 (or (shl sz 8) 16)) (store i64 pp 8 tot) (store i64 pp (- sz 8) 0) (set! out (i64->val (or p 2)))) (set! out (call \"rt_str_alloc\" tot))) "
+        : "(set! out (call \"rt_str_alloc\" tot)) "
+    ) + "(set! dst (+ (- (val->i64 out) 2) 16)) (set! i 0) (while (< i argc) (if (> i 0) (progn (store i8 (i64->ptr dst) pos (trunc i8 32)) (set! pos (+ pos 1)))) (let* ((s val (loadx val (i64->ptr (- (val->i64 vv) 5)) i 8 16)) (so i64 (- (val->i64 s) 2)) (sl i64 (load i64 (i64->ptr so) 8))) (memcpy (i64->ptr (+ dst pos)) (i64->ptr (+ so 16)) sl) (set! pos (+ pos sl))) (set! i (+ i 1))) (store i64 (i64->ptr (+ sc 72)) 0 (val->i64 out))))))")
+  );
 }
 
