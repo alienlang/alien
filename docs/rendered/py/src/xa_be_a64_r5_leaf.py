@@ -554,7 +554,9 @@ def xa_r5a_jenc_huff(acc):
 # local
 def xa_r5a_jenc_row_epilogue(acc):
     __th_1 = acc
-    return xa_sba_s("l .Lqq;lx 5 31 1024;cz 5 .LqW;ci 5 4;bc eq .LqW;mz 0 3 0;ci 5 12;bc eq .LqX;ci 5 13;bc eq .LqX;mz 0 6 0;l .LqX;lx 7 31 1056;ai 7 7 1;sx 7 31 1056;cr 7 0;bc lo .Lq1z;l .LqW;ai 26 26 1;b .Lq1A;l .Lqn;mz 0 2 0;sw 0 19 24;l .LqY;lx 0 31 1048;nz 0 .Lq1B;l .LqZ;ci 25 8;bc lo .Lq1C;si 25 25 8;lsrv 0 24 25;ub 0 0 0 7;str-b 0 22 0;ai 22 22 1;ci 0 255;bc ne .LqZ;str-b 31 22 0;ai 22 22 1;b .LqZ;l .Lq1C;mz 0 1 0;lv 0 0 25;si 0 0 1;and-r 24 24 0;l .Lq1B;sr 22 22 19;sw 22 19 0;stur-x 24 19 12;sw 25 19 20;lx 0 31 1072;ai 0 0 2048;sw 0 19 28;lx 0 31 1080;ai 0 0 2048;sw 0 19 32;lx 0 31 1088;ai 0 0 2048;sw 0 19 36;sw 26 19 56;lx 19 31 1120;lx 20 31 1128;lx 21 31 1136;lx 22 31 1144;lx 23 31 1152;lx 24 31 1160;lx 25 31 1168;lx 26 31 1176;lx 27 31 1184;ai 31 31 1216;mz 0 1 0;b .Lq00", __th_1)
+    __th_2 = xa_sba_s("l .Lqq;lx 5 31 1024;cz 5 .LqW;ci 5 4;bc eq .LqW;mz 0 3 0;ci 5 12;bc eq .LqX;ci 5 13;bc eq .LqX;mz 0 6 0;l .LqX;lx 7 31 1056;ai 7 7 1;sx 7 31 1056;cr 7 0;bc lo .Lq1z;l .LqW;ai 26 26 1;b .Lq1A;l .Lqn;mz 0 2 0;sw 0 19 24;l .LqY;lx 0 31 1048;nz 0 .Lq1B;l .LqZ;ci 25 8;bc lo .Lq1C;si 25 25 8;lsrv 0 24 25;ub 0 0 0 7;str-b 0 22 0;ai 22 22 1;ci 0 255;bc ne .LqZ;str-b 31 22 0;ai 22 22 1;b .LqZ;l .Lq1C;mz 0 1 0;lv 0 0 25;si 0 0 1;and-r 24 24 0;l .Lq1B;sr 22 22 19;sw 22 19 0;stur-x 24 19 12;sw 25 19 20;lx 0 31 1072;ai 0 0 2048;sw 0 19 28;lx 0 31 1080;ai 0 0 2048;sw 0 19 32;lx 0 31 1088;ai 0 0 2048;sw 0 19 36;sw 26 19 56;lx 19 31 1120;lx 20 31 1128;lx 21 31 1136;lx 22 31 1144;lx 23 31 1152;lx 24 31 1160;lx 25 31 1168;lx 26 31 1176;lx 27 31 1184", __th_1)
+    __th_3 = xa_r5a_ldst_d8(sym("ldr-d"), 1200, 0, __th_2)
+    return xa_sba_s("ai 31 31 1280;mz 0 1 0;b .Lq00", __th_3)
 
 # NEON Up (16B/iter), bpp=1 tight loops, bpp in {2,3,4} Sub/Avg/FirstAvg/Paeth, plus flt 7/8/10/12/13/15 ARM64 kernels!
 # local
@@ -768,9 +770,9 @@ def xa_r5a_idct_pass_onto(acc, pfx, in_off, out_off, bias, shift):
     __th_19 = xa_sba_s("sq 0 7 128;ai 6 6 16;ci 6 32", __th_18)
     return cons([sym("bcond"), "lo", lhead], __th_19)
 
-# Emit one NEON 8-col (2 x 4-col) exact s4 FDCT pass from [sp+in-off] to [sp+out-off] (Pass 1 when p2=nil, Pass 2 when p2=t).
+# Emit one NEON 8-col hoisted-s4 FDCT pass using pre-hoisted constants v8..v15, v29..v31 (zero per-block dup-s4!).
 # local
-def xa_r5a_fdct_pass_onto(acc, pfx, in_off, out_off, p2):
+def xa_r5a_fdct_hoisted_onto(acc, pfx, in_off, out_off, p2):
     bias = (16384 if al_truthy(p2) else 1024)
     sh = (15 if al_truthy(p2) else 11)
     sshr_ac = (1327498240 | al_wrap((al_wrap((32 - sh)) << 16)))
@@ -789,12 +791,15 @@ def xa_r5a_fdct_pass_onto(acc, pfx, in_off, out_off, p2):
                                         lambda __th_5:
                                             (
                                                 lambda __th_6:
-                                                    xa_sba_s("ar 7 7 6;a 4 0 2;s 5 0 2", __th_6)
-                                            )(cons([sym("add-i"), 7, 31, out_off], __th_5))
-                                    )(xa_sba_s("ar 7 7 6;lq 0 7 0;lq 1 7 32;lq 2 7 64;lq 3 7 96;lq 4 7 128;lq 5 7 160;lq 6 7 192;lq 7 7 224;a 16 0 7;s 20 0 7;a 17 1 6;s 21 1 6;a 18 2 5;s 22 2 5;a 19 3 4;s 23 3 4;a 0 16 19;s 1 16 19;a 2 17 18;s 3 17 18", __th_4))
-                            )(cons([sym("add-i"), 7, 31, in_off], __th_3))
-                    )(cons([sym("lbl"), lhead], __th_2))
-            )(xa_sba_s("mz 6 0 0", __th_1))
+                                                    (
+                                                        lambda __th_7:
+                                                            xa_sba_s("ar 7 7 6;a 4 0 2;s 5 0 2", __th_7)
+                                                    )(cons([sym("add-i"), 7, 31, out_off], __th_6))
+                                            )(xa_sba_s("ar 7 7 6;lq 0 7 0;lq 1 7 32;lq 2 7 64;lq 3 7 96;lq 4 7 128;lq 5 7 160;lq 6 7 192;lq 7 7 224;a 16 0 7;s 20 0 7;a 17 1 6;s 21 1 6;a 18 2 5;s 22 2 5;a 19 3 4;s 23 3 4;a 0 16 19;s 1 16 19;a 2 17 18;s 3 17 18", __th_5))
+                                    )(cons([sym("add-i"), 7, 31, in_off], __th_4))
+                            )(cons([sym("lbl"), lhead], __th_3))
+                    )(xa_sba_s("mz 6 0 0", __th_2))
+            )(xa_r5a_dup_s4(28, bias, __th_1))
     )(acc)
     a1 = (
         (
@@ -804,8 +809,8 @@ def xa_r5a_fdct_pass_onto(acc, pfx, in_off, out_off, p2):
                         (
                             lambda __th_3:
                                 (lambda __th_4: cons(xa_r4a_r2(sshr_2, 5, 5), __th_4))(cons(xa_r4a_r2(sshr_2, 4, 4), __th_3))
-                        )(xa_sba_s("a 4 4 28;a 5 5 28", __th_2))
-                )(xa_r5a_dup_s4(28, 2, __th_1))
+                        )(xa_sba_s("a 4 4 27;a 5 5 27", __th_2))
+                )(xa_r5a_dup_s4(27, 2, __th_1))
         )(a0)
         if al_truthy(p2)
         else (
@@ -813,7 +818,25 @@ def xa_r5a_fdct_pass_onto(acc, pfx, in_off, out_off, p2):
                 (lambda __th_2: cons(xa_r4a_r2(shl_2, 5, 5), __th_2))(cons(xa_r4a_r2(shl_2, 4, 4), __th_1))
         )(a0)
     )
-    a2 = (
+    __th_1 = a1
+    __th_2 = xa_sba_s("sq 4 7 0;sq 5 7 128;m 4 3 8;v-mla s4 4 1 10;a 4 4 28;m 5 1 8;v-mla s4 5 3 9;a 5 5 28", __th_1)
+    __th_3 = cons(xa_r4a_r2(sshr_ac, 4, 4), __th_2)
+    __th_4 = cons(xa_r4a_r2(sshr_ac, 5, 5), __th_3)
+    __th_5 = xa_sba_s("sq 4 7 64;sq 5 7 192;m 24 23 11;v-mla s4 24 22 12;v-mla s4 24 21 13;v-mla s4 24 20 14;a 24 24 28;m 25 23 12;v-mla s4 25 22 15;v-mla s4 25 21 29;v-mla s4 25 20 30;a 25 25 28;m 26 23 13;v-mla s4 26 22 29;v-mla s4 26 21 31;v-mla s4 26 20 12;a 26 26 28;m 27 23 14;v-mla s4 27 22 30;v-mla s4 27 21 12;r3 1856017408 27 20 11;a 27 27 28", __th_4)
+    __th_6 = cons(xa_r4a_r2(sshr_ac, 24, 24), __th_5)
+    __th_7 = xa_sba_s("sq 24 7 224", __th_6)
+    __th_8 = cons(xa_r4a_r2(sshr_ac, 25, 25), __th_7)
+    __th_9 = xa_sba_s("sq 25 7 160", __th_8)
+    __th_10 = cons(xa_r4a_r2(sshr_ac, 26, 26), __th_9)
+    __th_11 = xa_sba_s("sq 26 7 96", __th_10)
+    __th_12 = cons(xa_r4a_r2(sshr_ac, 27, 27), __th_11)
+    __th_13 = xa_sba_s("sq 27 7 32;ai 6 6 16;ci 6 32", __th_12)
+    return cons([sym("bcond"), "lo", lhead], __th_13)
+
+# Emit `rt_r5_fdct8x8_hw(x0=wsp, x1=coff, x2=sp, x3=stride, x4=qp, x5=rtab) -> x0=1` (hoisted s4 FDCT, zero divides).
+# local
+def xa_r5a_fdct8x8_ir(lbl):
+    a0 = (
         lambda __th_1:
             (
                 lambda __th_2:
@@ -821,69 +844,27 @@ def xa_r5a_fdct_pass_onto(acc, pfx, in_off, out_off, p2):
                         lambda __th_3:
                             (
                                 lambda __th_4:
-                                    (
-                                        lambda __th_5:
-                                            (
-                                                lambda __th_6:
-                                                    (
-                                                        lambda __th_7:
-                                                            (
-                                                                lambda __th_8:
-                                                                    (
-                                                                        lambda __th_9:
-                                                                            (
-                                                                                lambda __th_10:
-                                                                                    (
-                                                                                        lambda __th_11:
-                                                                                            (
-                                                                                                lambda __th_12:
-                                                                                                    xa_sba_s("sq 4 7 64;sq 5 7 192", __th_12)
-                                                                                            )(cons(xa_r4a_r2(sshr_ac, 5, 5), __th_11))
-                                                                                    )(cons(xa_r4a_r2(sshr_ac, 4, 4), __th_10))
-                                                                            )(xa_sba_s("a 4 4 28;a 5 5 28", __th_9))
-                                                                    )(xa_r5a_dup_s4(28, bias, __th_8))
-                                                            )(xa_sba_s("v-mla s4 5 3 28", __th_7))
-                                                    )(xa_r5a_dup_s4(28, -10704, __th_6))
-                                            )(xa_sba_s("v-mla s4 4 1 28", __th_5))
-                                    )(xa_r5a_dup_s4(28, 10703, __th_4))
-                            )(xa_sba_s("m 4 3 28;m 5 1 28", __th_3))
-                    )(xa_r5a_dup_s4(28, 4433, __th_2))
-            )(xa_sba_s("sq 4 7 0;sq 5 7 128", __th_1))
-    )(a1)
-    a3 = xa_r5a_s4_dot4(a2, 24, 23, -11363, 22, 9633, 21, -6436, 20, 2260)
-    a4 = xa_r5a_s4_dot4(a3, 25, 23, 9633, 22, 2261, 21, -11362, 20, 6437)
-    a5 = xa_r5a_s4_dot4(a4, 26, 23, -6436, 22, -11362, 21, -2259, 20, 9633)
-    a6 = xa_r5a_s4_dot4(a5, 27, 23, 2260, 22, 6437, 21, 9633, 20, 11363)
-    __th_1 = a6
-    __th_2 = xa_r5a_dup_s4(28, bias, __th_1)
-    __th_3 = xa_sba_s("a 24 24 28", __th_2)
-    __th_4 = cons(xa_r4a_r2(sshr_ac, 24, 24), __th_3)
-    __th_5 = xa_sba_s("sq 24 7 224;a 25 25 28", __th_4)
-    __th_6 = cons(xa_r4a_r2(sshr_ac, 25, 25), __th_5)
-    __th_7 = xa_sba_s("sq 25 7 160;a 26 26 28", __th_6)
-    __th_8 = cons(xa_r4a_r2(sshr_ac, 26, 26), __th_7)
-    __th_9 = xa_sba_s("sq 26 7 96;a 27 27 28", __th_8)
-    __th_10 = cons(xa_r4a_r2(sshr_ac, 27, 27), __th_9)
-    __th_11 = xa_sba_s("sq 27 7 32;ai 6 6 16;ci 6 32", __th_10)
-    return cons([sym("bcond"), "lo", lhead], __th_11)
-
-# Emit `rt_r5_fdct8x8_hw(x0=wsp, x1=coff, x2=sp, x3=stride, x4=qp, x5=rtab) -> x0=1` (zero divides, zero x16).
-# local
-def xa_r5a_fdct8x8_ir(lbl):
-    a0 = (
-        lambda __th_1:
-            xa_sba_s("si 31 31 512;mz 6 0 0;l .Lq2l;mz 7 0 0;l .Lq2m;ar 8 2 7;lb 9 8 0;si 9 9 128;ub 10 7 61 60;ar 10 10 6;ub 10 10 62 61;ai 11 31 256;ar 11 11 10;sw 9 11 0;ai 7 7 1;ci 7 8;bc lo .Lq2m;ar 2 2 3;ai 6 6 1;ci 6 8;bc lo .Lq2l", __th_1)
+                                    xa_sba_s("mz 6 0 0;l .Lq2l;mz 7 0 0;l .Lq2m;ar 8 2 7;lb 9 8 0;si 9 9 128;ub 10 7 61 60;ar 10 10 6;ub 10 10 62 61;ai 11 31 256;ar 11 11 10;sw 9 11 0;ai 7 7 1;ci 7 8;bc lo .Lq2m;ar 2 2 3;ai 6 6 1;ci 6 8;bc lo .Lq2l", __th_4)
+                            )(xa_r5a_idct8_load_k(__th_3))
+                    )(xa_r5a_ldst_d8(sym("str-d"), 512, 0, __th_2))
+            )(xa_sba_s("si 31 31 576", __th_1))
     )([[sym("lbl"), lbl]])
-    a1 = xa_r5a_fdct_pass_onto(a0, ".Lq5L", 256, 0, None)
+    a1 = xa_r5a_fdct_hoisted_onto(a0, ".Lq5L", 256, 0, None)
     a2 = (
         lambda __th_1:
             xa_sba_s("mz 6 0 0;l .Lq2n;ub 7 6 3 5;ub 8 6 0 2;ub 9 6 62 61;ai 10 31 0;ar 10 10 9;lw 11 10 0;ub 12 8 61 60;ar 12 12 7;ub 12 12 62 61;ai 10 31 256;ar 10 10 12;sw 11 10 0;ai 6 6 1;ci 6 64;bc lo .Lq2n", __th_1)
     )(a1)
-    a3 = xa_r5a_fdct_pass_onto(a2, ".Lq5M", 256, 0, True)
+    a3 = xa_r5a_fdct_hoisted_onto(a2, ".Lq5M", 256, 0, True)
     return reverse(
         (
             lambda __th_1:
-                xa_sba_s("ub 1 1 61 60;ar 1 0 1;mz 6 0 0;mz 15 0 0;l .Lq2o;ub 7 6 62 61;ai 8 31 0;ar 8 8 7;lw 9 8 0;sb 9 9 0 31;ub 7 6 61 60;ar 8 4 7;lx 10 8 0;mz 11 0 0;ci 9 0;bc ge .Lq2p;sr 9 31 9;mz 11 1 0;l .Lq2p;ub 12 10 62 61;ar 9 9 12;ub 9 9 3 63;ar 12 5 12;lw 12 12 0;mul 9 9 12;ub 9 9 24 63;cz 11 .Lq2q;sr 9 31 9;l .Lq2q;ub 12 6 3 5;ub 13 6 0 2;ar 14 12 13;ci 14 7;bc gt .Lq2r;ai 7 14 1;mul 7 14 7;ub 7 7 1 63;ub 10 14 0 0;nz 10 .Lq2s;ar 7 7 13;b .Lqs;l .Lq2s;ar 7 7 12;b .Lqs;l .Lq2r;mz 7 14 0;sr 7 7 14;ai 8 7 1;ai 10 7 2;mul 8 8 10;ub 8 8 1 63;mz 7 64 0;sr 7 7 8;si 10 14 7;ub 8 14 0 0;nz 8 .Lq2t;sr 13 13 10;ar 7 7 13;b .Lqs;l .Lq2t;sr 12 12 10;ar 7 7 12;l .Lqs;ub 8 7 61 60;ar 8 1 8;sx 9 8 0;cz 9 .Lq04;cr 7 15;bc le .Lq04;mr 15 7;l .Lq04;ai 6 6 1;ci 6 64;bc lo .Lq2o;sx 15 0 0;ai 31 31 512;mz 0 1 0;sx 31 28 224;ret", __th_1)
+                (
+                    lambda __th_2:
+                        (
+                            lambda __th_3:
+                                xa_sba_s("ai 31 31 576;mz 0 1 0;sx 31 28 224;ret", __th_3)
+                        )(xa_r5a_ldst_d8(sym("ldr-d"), 512, 0, __th_2))
+                )(xa_sba_s("ub 1 1 61 60;ar 1 0 1;mz 6 0 0;mz 15 0 0;l .Lq2o;ub 7 6 62 61;ai 8 31 0;ar 8 8 7;lw 9 8 0;sb 9 9 0 31;ub 7 6 61 60;ar 8 4 7;lx 10 8 0;mz 11 0 0;ci 9 0;bc ge .Lq2p;sr 9 31 9;mz 11 1 0;l .Lq2p;ub 12 10 62 61;ar 9 9 12;ub 9 9 3 63;ar 12 5 12;lw 12 12 0;mul 9 9 12;ub 9 9 24 63;cz 11 .Lq2q;sr 9 31 9;l .Lq2q;ub 12 6 3 5;ub 13 6 0 2;ar 14 12 13;ci 14 7;bc gt .Lq2r;ai 7 14 1;mul 7 14 7;ub 7 7 1 63;ub 10 14 0 0;nz 10 .Lq2s;ar 7 7 13;b .Lqs;l .Lq2s;ar 7 7 12;b .Lqs;l .Lq2r;mz 7 14 0;sr 7 7 14;ai 8 7 1;ai 10 7 2;mul 8 8 10;ub 8 8 1 63;mz 7 64 0;sr 7 7 8;si 10 14 7;ub 8 14 0 0;nz 8 .Lq2t;sr 13 13 10;ar 7 7 13;b .Lqs;l .Lq2t;sr 12 12 10;ar 7 7 12;l .Lqs;ub 8 7 61 60;ar 8 1 8;sx 9 8 0;cz 9 .Lq04;cr 7 15;bc le .Lq04;mr 15 7;l .Lq04;ai 6 6 1;ci 6 64;bc lo .Lq2o;sx 15 0 0", __th_1))
         )(a3)
     )
 

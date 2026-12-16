@@ -1539,6 +1539,31 @@
          (solved-pair (sp/sparse-pcg amix2 b-jac z 'jacobi o-sub) 2.0e100 3.0e100 1.0e-12)
          (solved-pair (sp/sparse-pcg a-cpl b-cpl z 'jacobi o-atol) 1.0e100 -1.0e-40 1.0e-12))))
 
+;; True iff r is a status-0 OdeResult with exactly these step counters and final-state bit patterns.
+(def- ode-pin3? ((r (res/Result oc/OdeResult str)) (na i64) (nr i64) (nf i64) (bs (list int))) -> bool
+  (match r
+    ((res/Ok o) (let ((y (ode/oderesult-y o)))
+                  (and (fx= (ode/oderesult-status o) 0) (fx= (ode/oderesult-naccept o) na) (fx= (ode/oderesult-nreject o) nr)
+                       (fx= (ode/oderesult-nfev o) nf) (equal (f64->bits (f64-vec-ref y 0)) (nth 0 bs))
+                       (equal (f64->bits (f64-vec-ref y 1)) (nth 1 bs)) (equal (f64->bits (f64-vec-ref y 2)) (nth 2 bs)))))
+    ((res/Err _) nil)))
+
+;; Pins define-rk45-3d bits when max-step clamps, the first step spans [t0, t1], atol = 0 meets an exact zero lane,
+;; and |y| ~ 1e60: each regime stays on the inline hot step (a one-way ext-loop handoff drifts bits and runs 2-2.7x slower).
+(def reg-ode-3d-hot-clamp-regimes () -> bool
+  (let* ((inf (f64/ 1.0 0.0)) (y1 (f64-vec-from-list (list 1.0 1.0 1.0)))
+         (te2 (f64-vec-from-list (list 2.0))) (te5 (f64-vec-from-list (list 5.0))))
+    (and (ode-pin3? (reg-lor-3d 0.0 2.0 y1 te2 (ode/ode-opts-full 1.0e-9 1.0e-12 100000 0.01 0.0 0.0)) 309 3 1874
+                    '(13844162926322714428 13844944595697648800 4627623329228921625))
+         (ode-pin3? (reg-lor-3d 0.0 2.0 y1 te2 (ode/ode-opts-full 1.0e-9 1.0e-12 100000 inf 2.0 0.0)) 305 6 1867
+                    '(13844162926324125289 13844944595697392050 4627623329231106705))
+         (ode-pin3? (reg-rotdecay-3d 0.0 5.0 (f64-vec-from-list (list 1.0 0.0 0.0)) te5
+                                     (ode/ode-opts-full 1.0e-9 0.0 100000 inf 0.0 0.0)) 102 4 638
+                    '(4595366768049938934 4603413959507428942 0))
+         (ode-pin3? (reg-rotdecay-3d 0.0 5.0 (f64-vec-from-list (list 1.0e60 0.0 1.0e60)) te5
+                                     (ode/ode-opts-full 1.0e-9 1.0e-12 100000 inf 0.0 0.0)) 160 4 986
+                    '(5493099326541214453 5500911697156737761 5472204187519800703)))))
+
 (def main () -> str
   (let ((fails (->> nil
                     (tally "c1" (reg-c1))
@@ -1602,5 +1627,6 @@
                     (tally "ode-err2-safe-nan" (reg-ode-err2-safe-nan))
                     (tally "quad-avx-asym-bisect" (reg-quad-avx-asym-bisect))
                     (tally "sparse-iter-mixed-scale" (reg-sparse-iter-mixed-scale))
-                    (tally "sparse-iter-huge-rhs-range" (reg-sparse-iter-huge-rhs-range)))))
-    (if (null fails) "SCICOMP_REGRESS_OK checks=62 ALL_TESTS_PASSED" (cat "SCICOMP_REGRESS_FAIL " (str (reverse fails))))))
+                    (tally "sparse-iter-huge-rhs-range" (reg-sparse-iter-huge-rhs-range))
+                    (tally "ode-3d-hot-clamp-regimes" (reg-ode-3d-hot-clamp-regimes)))))
+    (if (null fails) "SCICOMP_REGRESS_OK checks=63 ALL_TESTS_PASSED" (cat "SCICOMP_REGRESS_FAIL " (str (reverse fails))))))

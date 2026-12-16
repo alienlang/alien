@@ -5380,6 +5380,7 @@ fn xa_air_rt_w1r5_jpeg_enc_row_ext_routine() -> Val {
                 vec![sym("!="), sym("mode"), 11],
                 vec![sym("!="), sym("mode"), 12],
                 vec![sym("!="), sym("mode"), 13],
+                vec![sym("!="), sym("mode"), 14],
                 vec![sym("!="), sym("mode"), 15]
             ],
             vec![sym("<"), sym("dlen"), 64],
@@ -5430,7 +5431,7 @@ fn xa_air_rt_w1r5_jpeg_enc_row_ext_routine() -> Val {
             ],
             vec![
                 sym("if"),
-                vec![sym("!="), vec![sym("and"), sym("mode"), 8], 0],
+                vec![sym("or"), vec![sym("=="), sym("mode"), 11], vec![sym("=="), sym("mode"), 15]],
                 vec![
                     sym("if"),
                     vec![
@@ -5446,7 +5447,7 @@ fn xa_air_rt_w1r5_jpeg_enc_row_ext_routine() -> Val {
                 ],
                 vec![
                     sym("if"),
-                    vec![sym("=="), vec![sym("and"), sym("mode"), 1], 0],
+                    vec![sym("or"), vec![sym("=="), sym("mode"), 0], vec![sym("=="), sym("mode"), 4]],
                     vec![
                         sym("if"),
                         vec![
@@ -5492,7 +5493,12 @@ fn xa_air_rt_w1r5_jpeg_enc_row_ext_routine() -> Val {
                             sym("if"),
                             vec![sym("or"), vec![sym("=="), sym("mode"), 12], vec![sym("=="), sym("mode"), 13]],
                             6,
-                            vec![sym("if"), vec![sym("!="), vec![sym("and"), sym("mode"), 1], 0], 12, 2]
+                            vec![
+                                sym("if"),
+                                vec![sym("or"), vec![sym("=="), sym("mode"), 0], vec![sym("=="), sym("mode"), 4]],
+                                2,
+                                12
+                            ]
                         ]
                     ]
                 ]

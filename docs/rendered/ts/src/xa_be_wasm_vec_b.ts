@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 123 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 125 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -40,6 +40,10 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
 function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
+  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
+  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
 }
 function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
   const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
@@ -451,98 +455,42 @@ function xaBeWasmPeepCount(xs: unknown, gc: unknown, sc: unknown, tc: unknown): 
 }
 
 /** Wave 2 outlined compact helper stub specs (registered at low indices < 128 for 2-byte calls). */
+// local
+function xaBeWasmStubTys(s: unknown, i: bigint, end: bigint, syms: unknown, bytes: unknown): unknown {
+  if ((i >= end)) {
+    return cons(reverse(syms), reverse(bytes));
+  } else {
+    const c = al_at(s, i);
+    if ((c === 45n)) {
+      return cons(null, null);
+    } else if ((c === 51n)) {
+      return xaBeWasmStubTys(s, al_wrap((i + 1n)), end, cons("i32", syms), cons(127n, bytes));
+    } else if ((c === 54n)) {
+      return xaBeWasmStubTys(s, al_wrap((i + 1n)), end, cons("i64", syms), cons(126n, bytes));
+    } else {
+      return xaBeWasmStubTys(s, al_wrap((i + 1n)), end, cons("f64", syms), cons(124n, bytes));
+    }
+  }
+}
+
+// local
+function xaBeWasmParseStubs(s: unknown, i: bigint, n: bigint, acc: unknown): unknown {
+  if ((i >= n)) {
+    return reverse(acc);
+  } else {
+    const sp = stringFind(s, " ", i);
+    const end = ((sp < 0n) ? n : sp);
+    const c1 = stringFind(s, ":", i);
+    const c2 = stringFind(s, ":", al_wrap((c1 + 1n)));
+    const ps = xaBeWasmStubTys(s, al_wrap((c1 + 1n)), c2, null, null);
+    const rs = xaBeWasmStubTys(s, al_wrap((c2 + 1n)), end, null, null);
+    return xaBeWasmParseStubs(s, al_wrap((end + 1n)), n, cons([al_sub(s, i, c1), head(ps), head(rs), tail(ps), tail(rs)], acc));
+  }
+}
+
 export function xaBeWasmDietStubSpecs(): unknown {
-  return [
-    ["__wasm_pro_nat", ["i32"], null, [127n], null],
-    ["__wasm_pro_nat_ng", ["i32"], null, [127n], null],
-    ["__wasm_epi_ssp", ["i32"], null, [127n], null],
-    ["__wasm_pro_ssp384", null, null, null, null],
-    ["__wasm_pro_ssp384_ng", null, null, null, null],
-    ["__wasm_epi_ssp384", null, null, null, null],
-    ["__wasm_ld32", ["i64"], ["i64"], [126n], [126n]],
-    ["__wasm_ld32_o", ["i64", "i64"], ["i64"], [126n, 126n], [126n]],
-    ["__wasm_st32", ["i64", "i64"], null, [126n, 126n], null],
-    ["__wasm_st32_o", ["i64", "i64", "i64"], null, [126n, 126n, 126n], null],
-    ["__wasm_ld64_x8", ["i64", "i64", "i64"], ["i64"], [126n, 126n, 126n], [126n]],
-    ["__wasm_st64_x8", ["i64", "i64", "i64", "i64"], null, [126n, 126n, 126n, 126n], null],
-    ["__wasm_ld64_x8_11", ["i64", "i64"], ["i64"], [126n, 126n], [126n]],
-    ["__wasm_st64_x8_11", ["i64", "i64", "i64"], null, [126n, 126n, 126n], null],
-    ["__wasm_ld32_x4", ["i64", "i64", "i64"], ["i64"], [126n, 126n, 126n], [126n]],
-    ["__wasm_st32_x4", ["i64", "i64", "i64", "i64"], null, [126n, 126n, 126n, 126n], null],
-    ["__wasm_ld32_x4_11", ["i64", "i64"], ["i64"], [126n, 126n], [126n]],
-    ["__wasm_st32_x4_11", ["i64", "i64", "i64"], null, [126n, 126n, 126n], null],
-    ["__wasm_ld8u", ["i64"], ["i64"], [126n], [126n]],
-    ["__wasm_ld8u_o", ["i64", "i64"], ["i64"], [126n, 126n], [126n]],
-    ["__wasm_ld8_x1_14", ["i64", "i64"], ["i64"], [126n, 126n], [126n]],
-    ["__wasm_ld8u_x1_14", ["i64", "i64"], ["i64"], [126n, 126n], [126n]],
-    ["__wasm_ld8_x1_11", ["i64", "i64"], ["i64"], [126n, 126n], [126n]],
-    ["__wasm_ld8u_x1_11", ["i64", "i64"], ["i64"], [126n, 126n], [126n]],
-    ["__wasm_st8_x1_11", ["i64", "i64", "i64"], null, [126n, 126n, 126n], null],
-    ["__wasm_st8_x1_19", ["i64", "i64", "i64"], null, [126n, 126n, 126n], null],
-    ["__wasm_tag1_ne", ["i64"], ["i32"], [126n], [127n]],
-    ["__wasm_tag1_eq", ["i64"], ["i32"], [126n], [127n]],
-    ["__wasm_tag5_ne", ["i64"], ["i32"], [126n], [127n]],
-    ["__wasm_tag5_eq", ["i64"], ["i32"], [126n], [127n]],
-    ["__wasm_tag2_ne", ["i64"], ["i32"], [126n], [127n]],
-    ["__wasm_tag2_eq", ["i64"], ["i32"], [126n], [127n]],
-    ["__wasm_vec_wr", ["i64"], ["i64"], [126n], [126n]],
-    ["__wasm_shl3_ovf", ["i64"], ["i32", "i64"], [126n], [127n, 126n]],
-    ["__wasm_shl3_ok", ["i64"], ["i32", "i64"], [126n], [127n, 126n]],
-    ["__wasm_sdiv", ["i64", "i64"], ["i64"], [126n, 126n], [126n]],
-    ["__wasm_udiv", ["i64", "i64"], ["i64"], [126n, 126n], [126n]],
-    ["__wasm_srem", ["i64", "i64"], ["i64"], [126n, 126n], [126n]],
-    ["__wasm_urem", ["i64", "i64"], ["i64"], [126n, 126n], [126n]],
-    ["__wasm_f64_to_i64", ["f64"], ["i64"], [124n], [126n]],
-    ["__wasm_memcpy", ["i64", "i64", "i64"], null, [126n, 126n, 126n], null],
-    ["__wasm_memset", ["i64", "i32", "i64"], null, [126n, 127n, 126n], null],
-    ["__wasm_chk32", ["i64"], ["i32"], [126n], [127n]],
-    ["__wasm_chk32_off", ["i64", "i64"], ["i32"], [126n, 126n], [127n]],
-    [
-      "rt_wasm_qs_unpack",
-      ["i32", "i32", "i32", "i32", "i32", "i32"],
-      null,
-      [127n, 127n, 127n, 127n, 127n, 127n],
-      null
-    ],
-    ["__wasm_r0", null, ["i64"], null, [126n]],
-    ["__wasm_r1", null, ["i64"], null, [126n]],
-    ["__wasm_r2", null, ["i64"], null, [126n]],
-    ["__wasm_r3", null, ["i64"], null, [126n]],
-    ["__wasm_r4", null, ["i64"], null, [126n]],
-    ["__wasm_r5", null, ["i64"], null, [126n]],
-    ["__wasm_r6", null, ["i64"], null, [126n]],
-    ["__wasm_r7", null, ["i64"], null, [126n]],
-    ["__wasm_r8", null, ["i64"], null, [126n]],
-    ["__wasm_r9", null, ["i64"], null, [126n]],
-    ["__wasm_r10", null, ["i64"], null, [126n]],
-    ["__wasm_r11", null, ["i64"], null, [126n]],
-    ["__wasm_r12", null, ["i64"], null, [126n]],
-    ["__wasm_r13", null, ["i64"], null, [126n]],
-    ["__wasm_r14", null, ["i64"], null, [126n]],
-    ["__wasm_r15", null, ["i64"], null, [126n]],
-    ["__wasm_w0", ["i64"], null, [126n], null],
-    ["__wasm_w1", ["i64"], null, [126n], null],
-    ["__wasm_w2", ["i64"], null, [126n], null],
-    ["__wasm_w3", ["i64"], null, [126n], null],
-    ["__wasm_w4", ["i64"], null, [126n], null],
-    ["__wasm_w5", ["i64"], null, [126n], null],
-    ["__wasm_w6", ["i64"], null, [126n], null],
-    ["__wasm_w7", ["i64"], null, [126n], null],
-    ["__wasm_w8", ["i64"], null, [126n], null],
-    ["__wasm_w9", ["i64"], null, [126n], null],
-    ["__wasm_w10", ["i64"], null, [126n], null],
-    ["__wasm_w11", ["i64"], null, [126n], null],
-    ["__wasm_w12", ["i64"], null, [126n], null],
-    ["__wasm_w13", ["i64"], null, [126n], null],
-    ["__wasm_w14", ["i64"], null, [126n], null],
-    ["__wasm_w15", ["i64"], null, [126n], null],
-    ["__wasm_r01", null, ["i64", "i64"], null, [126n, 126n]],
-    ["__wasm_r012", null, ["i64", "i64", "i64"], null, [126n, 126n, 126n]],
-    ["__wasm_r23", null, ["i64", "i64"], null, [126n, 126n]],
-    ["__wasm_w01", ["i64", "i64"], null, [126n, 126n], null],
-    ["__wasm_w012", ["i64", "i64", "i64"], null, [126n, 126n, 126n], null],
-    ["__wasm_w23", ["i64", "i64"], null, [126n, 126n], null]
-  ];
+  const s = "__wasm_pro_nat:3:- __wasm_pro_nat_ng:3:- __wasm_epi_ssp:3:- __wasm_pro_ssp384:-:- __wasm_pro_ssp384_ng:-:- __wasm_epi_ssp384:-:- __wasm_ld32:6:6 __wasm_ld32_o:66:6 __wasm_st32:66:- __wasm_st32_o:666:- __wasm_ld64_x8:666:6 __wasm_st64_x8:6666:- __wasm_ld64_x8_11:66:6 __wasm_st64_x8_11:666:- __wasm_ld32_x4:666:6 __wasm_st32_x4:6666:- __wasm_ld32_x4_11:66:6 __wasm_st32_x4_11:666:- __wasm_ld8u:6:6 __wasm_ld8u_o:66:6 __wasm_ld8_x1_14:66:6 __wasm_ld8u_x1_14:66:6 __wasm_ld8_x1_11:66:6 __wasm_ld8u_x1_11:66:6 __wasm_st8_x1_11:666:- __wasm_st8_x1_19:666:- __wasm_tag1_ne:6:3 __wasm_tag1_eq:6:3 __wasm_tag5_ne:6:3 __wasm_tag5_eq:6:3 __wasm_tag2_ne:6:3 __wasm_tag2_eq:6:3 __wasm_vec_wr:6:6 __wasm_shl3_ovf:6:36 __wasm_shl3_ok:6:36 __wasm_sdiv:66:6 __wasm_udiv:66:6 __wasm_srem:66:6 __wasm_urem:66:6 __wasm_f64_to_i64:f:6 __wasm_memcpy:666:- __wasm_memset:636:- __wasm_chk32:6:3 __wasm_chk32_off:66:3 rt_wasm_qs_unpack:333333:- __wasm_r0:-:6 __wasm_r1:-:6 __wasm_r2:-:6 __wasm_r3:-:6 __wasm_r4:-:6 __wasm_r5:-:6 __wasm_r6:-:6 __wasm_r7:-:6 __wasm_r8:-:6 __wasm_r9:-:6 __wasm_r10:-:6 __wasm_r11:-:6 __wasm_r12:-:6 __wasm_r13:-:6 __wasm_r14:-:6 __wasm_r15:-:6 __wasm_w0:6:- __wasm_w1:6:- __wasm_w2:6:- __wasm_w3:6:- __wasm_w4:6:- __wasm_w5:6:- __wasm_w6:6:- __wasm_w7:6:- __wasm_w8:6:- __wasm_w9:6:- __wasm_w10:6:- __wasm_w11:6:- __wasm_w12:6:- __wasm_w13:6:- __wasm_w14:6:- __wasm_w15:6:- __wasm_r01:-:66 __wasm_r012:-:666 __wasm_r23:-:66 __wasm_w01:66:- __wasm_w012:666:- __wasm_w23:66:- ";
+  return xaBeWasmParseStubs(s, 0n, al_len(s), null);
 }
 
 /** Body of outlined shadow-stack root load `__wasm_r<k>` `() -> (i64)`: loads `[$g_tsb + 8*k]`. */

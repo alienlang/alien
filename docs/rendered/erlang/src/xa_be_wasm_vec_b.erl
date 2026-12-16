@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 123 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 125 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_wasm_push_cmp/6, xa_be_wasm_push_br_cond/5, xa_be_wasm_emit_tree/5, xa_be_wasm_diet_stub_specs/0, xa_be_wasm_slot_fidx_map/5, xa_be_wasm_diet_stub_body/2, xa_be_wasm_divrem_norm/4, xa_be_wasm_divrem_diet/5, xa_be_wasm_emit_loadx_diet/4, xa_be_wasm_fcmp_diet/4, xa_be_wasm_emit_storex_diet/4, xa_be_wasm_w256_fn/2, xa_be_wasm_vpair_plan/7, xa_be_wasm_emit_vpair/7, xa_be_wasm_nloops/4, xa_be_wasm_emit_nloop_br/5, xa_be_wasm_emit_nloop_back/5, xa_be_wasm_gd_scan_blks/5, xa_be_wasm_gd_tag_tail/2, xa_be_wasm_gd_err_str/1, xa_be_wasm_gd_prefix_rev/4, xa_be_wasm_gd_keep_tail/7, xa_be_wasm_gd_fresh/4, xa_be_wasm_diet_guards_mod/3, xa_be_wasm_verify_bin_opts/2, xa_be_wasm_v_max_slots/1, xa_be_wasm_v_avail_bytes/1, xa_be_wasm_verify_ir_mod/3, xa_be_wasm_adj_peers/3, xa_be_wasm_adj_set/3, xa_be_wasm_build_adj/3, xa_be_wasm_used_colors/3, xa_be_wasm_first_free_color/2, xa_be_wasm_color_loop/5, xa_be_wasm_ssync_owners/3, xa_be_wasm_ssync_kill_clob/4]).
 
@@ -474,98 +474,51 @@ xa_be_wasm_peep_count(Xs, Gc, Sc, Tc) ->
     end.
 
 %% Wave 2 outlined compact helper stub specs (registered at low indices < 128 for 2-byte calls).
+% local
+% -spec xa_be_wasm_stub_tys(any(), integer(), integer(), any(), any()) -> any().
+xa_be_wasm_stub_tys(S, I, End, Syms, Bytes) ->
+    case (I >= End) of
+        true -> al_cons(lists:reverse(Syms), lists:reverse(Bytes));
+        false ->
+            C = al_at(S, I),
+            case (C =:= 45) of
+                true -> [nil];
+                false -> case (C =:= 51) of
+                    true -> xa_be_wasm_stub_tys(S, al_wrap((I + 1)), End, al_cons("i32", Syms), al_cons(127, Bytes));
+                    false -> case (C =:= 54) of
+                        true -> xa_be_wasm_stub_tys(S, al_wrap((I + 1)), End, al_cons("i64", Syms), al_cons(126, Bytes));
+                        false -> xa_be_wasm_stub_tys(S, al_wrap((I + 1)), End, al_cons("f64", Syms), al_cons(124, Bytes))
+                    end
+                end
+            end
+    end.
+
+% local
+% -spec xa_be_wasm_parse_stubs(any(), integer(), integer(), any()) -> any().
+xa_be_wasm_parse_stubs(S, I, N, Acc) ->
+    case (I >= N) of
+        true -> lists:reverse(Acc);
+        false ->
+            Sp = string_find(S, " ", I),
+            End = case (Sp < 0) of
+                true -> N;
+                false -> Sp
+            end,
+            C1 = string_find(S, ":", I),
+            C2 = string_find(S, ":", al_wrap((C1 + 1))),
+            Ps = xa_be_wasm_stub_tys(S, al_wrap((C1 + 1)), C2, nil, nil),
+            Rs = xa_be_wasm_stub_tys(S, al_wrap((C2 + 1)), End, nil, nil),
+            xa_be_wasm_parse_stubs(
+                S,
+                al_wrap((End + 1)),
+                N,
+                al_cons([al_sub(S, I, C1), al_car(Ps), al_car(Rs), al_cdr(Ps), al_cdr(Rs)], Acc)
+            )
+    end.
+
 xa_be_wasm_diet_stub_specs() ->
-    [
-        ["__wasm_pro_nat", ["i32"], nil, [127], nil],
-        ["__wasm_pro_nat_ng", ["i32"], nil, [127], nil],
-        ["__wasm_epi_ssp", ["i32"], nil, [127], nil],
-        ["__wasm_pro_ssp384", nil, nil, nil, nil],
-        ["__wasm_pro_ssp384_ng", nil, nil, nil, nil],
-        ["__wasm_epi_ssp384", nil, nil, nil, nil],
-        ["__wasm_ld32", ["i64"], ["i64"], [126], [126]],
-        ["__wasm_ld32_o", ["i64", "i64"], ["i64"], [126, 126], [126]],
-        ["__wasm_st32", ["i64", "i64"], nil, [126, 126], nil],
-        ["__wasm_st32_o", ["i64", "i64", "i64"], nil, [126, 126, 126], nil],
-        ["__wasm_ld64_x8", ["i64", "i64", "i64"], ["i64"], [126, 126, 126], [126]],
-        ["__wasm_st64_x8", ["i64", "i64", "i64", "i64"], nil, [126, 126, 126, 126], nil],
-        ["__wasm_ld64_x8_11", ["i64", "i64"], ["i64"], [126, 126], [126]],
-        ["__wasm_st64_x8_11", ["i64", "i64", "i64"], nil, [126, 126, 126], nil],
-        ["__wasm_ld32_x4", ["i64", "i64", "i64"], ["i64"], [126, 126, 126], [126]],
-        ["__wasm_st32_x4", ["i64", "i64", "i64", "i64"], nil, [126, 126, 126, 126], nil],
-        ["__wasm_ld32_x4_11", ["i64", "i64"], ["i64"], [126, 126], [126]],
-        ["__wasm_st32_x4_11", ["i64", "i64", "i64"], nil, [126, 126, 126], nil],
-        ["__wasm_ld8u", ["i64"], ["i64"], [126], [126]],
-        ["__wasm_ld8u_o", ["i64", "i64"], ["i64"], [126, 126], [126]],
-        ["__wasm_ld8_x1_14", ["i64", "i64"], ["i64"], [126, 126], [126]],
-        ["__wasm_ld8u_x1_14", ["i64", "i64"], ["i64"], [126, 126], [126]],
-        ["__wasm_ld8_x1_11", ["i64", "i64"], ["i64"], [126, 126], [126]],
-        ["__wasm_ld8u_x1_11", ["i64", "i64"], ["i64"], [126, 126], [126]],
-        ["__wasm_st8_x1_11", ["i64", "i64", "i64"], nil, [126, 126, 126], nil],
-        ["__wasm_st8_x1_19", ["i64", "i64", "i64"], nil, [126, 126, 126], nil],
-        ["__wasm_tag1_ne", ["i64"], ["i32"], [126], [127]],
-        ["__wasm_tag1_eq", ["i64"], ["i32"], [126], [127]],
-        ["__wasm_tag5_ne", ["i64"], ["i32"], [126], [127]],
-        ["__wasm_tag5_eq", ["i64"], ["i32"], [126], [127]],
-        ["__wasm_tag2_ne", ["i64"], ["i32"], [126], [127]],
-        ["__wasm_tag2_eq", ["i64"], ["i32"], [126], [127]],
-        ["__wasm_vec_wr", ["i64"], ["i64"], [126], [126]],
-        ["__wasm_shl3_ovf", ["i64"], ["i32", "i64"], [126], [127, 126]],
-        ["__wasm_shl3_ok", ["i64"], ["i32", "i64"], [126], [127, 126]],
-        ["__wasm_sdiv", ["i64", "i64"], ["i64"], [126, 126], [126]],
-        ["__wasm_udiv", ["i64", "i64"], ["i64"], [126, 126], [126]],
-        ["__wasm_srem", ["i64", "i64"], ["i64"], [126, 126], [126]],
-        ["__wasm_urem", ["i64", "i64"], ["i64"], [126, 126], [126]],
-        ["__wasm_f64_to_i64", ["f64"], ["i64"], [124], [126]],
-        ["__wasm_memcpy", ["i64", "i64", "i64"], nil, [126, 126, 126], nil],
-        ["__wasm_memset", ["i64", "i32", "i64"], nil, [126, 127, 126], nil],
-        ["__wasm_chk32", ["i64"], ["i32"], [126], [127]],
-        ["__wasm_chk32_off", ["i64", "i64"], ["i32"], [126, 126], [127]],
-        [
-            "rt_wasm_qs_unpack",
-            ["i32", "i32", "i32", "i32", "i32", "i32"],
-            nil,
-            [127, 127, 127, 127, 127, 127],
-            nil
-        ],
-        ["__wasm_r0", nil, ["i64"], nil, [126]],
-        ["__wasm_r1", nil, ["i64"], nil, [126]],
-        ["__wasm_r2", nil, ["i64"], nil, [126]],
-        ["__wasm_r3", nil, ["i64"], nil, [126]],
-        ["__wasm_r4", nil, ["i64"], nil, [126]],
-        ["__wasm_r5", nil, ["i64"], nil, [126]],
-        ["__wasm_r6", nil, ["i64"], nil, [126]],
-        ["__wasm_r7", nil, ["i64"], nil, [126]],
-        ["__wasm_r8", nil, ["i64"], nil, [126]],
-        ["__wasm_r9", nil, ["i64"], nil, [126]],
-        ["__wasm_r10", nil, ["i64"], nil, [126]],
-        ["__wasm_r11", nil, ["i64"], nil, [126]],
-        ["__wasm_r12", nil, ["i64"], nil, [126]],
-        ["__wasm_r13", nil, ["i64"], nil, [126]],
-        ["__wasm_r14", nil, ["i64"], nil, [126]],
-        ["__wasm_r15", nil, ["i64"], nil, [126]],
-        ["__wasm_w0", ["i64"], nil, [126], nil],
-        ["__wasm_w1", ["i64"], nil, [126], nil],
-        ["__wasm_w2", ["i64"], nil, [126], nil],
-        ["__wasm_w3", ["i64"], nil, [126], nil],
-        ["__wasm_w4", ["i64"], nil, [126], nil],
-        ["__wasm_w5", ["i64"], nil, [126], nil],
-        ["__wasm_w6", ["i64"], nil, [126], nil],
-        ["__wasm_w7", ["i64"], nil, [126], nil],
-        ["__wasm_w8", ["i64"], nil, [126], nil],
-        ["__wasm_w9", ["i64"], nil, [126], nil],
-        ["__wasm_w10", ["i64"], nil, [126], nil],
-        ["__wasm_w11", ["i64"], nil, [126], nil],
-        ["__wasm_w12", ["i64"], nil, [126], nil],
-        ["__wasm_w13", ["i64"], nil, [126], nil],
-        ["__wasm_w14", ["i64"], nil, [126], nil],
-        ["__wasm_w15", ["i64"], nil, [126], nil],
-        ["__wasm_r01", nil, ["i64", "i64"], nil, [126, 126]],
-        ["__wasm_r012", nil, ["i64", "i64", "i64"], nil, [126, 126, 126]],
-        ["__wasm_r23", nil, ["i64", "i64"], nil, [126, 126]],
-        ["__wasm_w01", ["i64", "i64"], nil, [126, 126], nil],
-        ["__wasm_w012", ["i64", "i64", "i64"], nil, [126, 126, 126], nil],
-        ["__wasm_w23", ["i64", "i64"], nil, [126, 126], nil]
-    ].
+    S = "__wasm_pro_nat:3:- __wasm_pro_nat_ng:3:- __wasm_epi_ssp:3:- __wasm_pro_ssp384:-:- __wasm_pro_ssp384_ng:-:- __wasm_epi_ssp384:-:- __wasm_ld32:6:6 __wasm_ld32_o:66:6 __wasm_st32:66:- __wasm_st32_o:666:- __wasm_ld64_x8:666:6 __wasm_st64_x8:6666:- __wasm_ld64_x8_11:66:6 __wasm_st64_x8_11:666:- __wasm_ld32_x4:666:6 __wasm_st32_x4:6666:- __wasm_ld32_x4_11:66:6 __wasm_st32_x4_11:666:- __wasm_ld8u:6:6 __wasm_ld8u_o:66:6 __wasm_ld8_x1_14:66:6 __wasm_ld8u_x1_14:66:6 __wasm_ld8_x1_11:66:6 __wasm_ld8u_x1_11:66:6 __wasm_st8_x1_11:666:- __wasm_st8_x1_19:666:- __wasm_tag1_ne:6:3 __wasm_tag1_eq:6:3 __wasm_tag5_ne:6:3 __wasm_tag5_eq:6:3 __wasm_tag2_ne:6:3 __wasm_tag2_eq:6:3 __wasm_vec_wr:6:6 __wasm_shl3_ovf:6:36 __wasm_shl3_ok:6:36 __wasm_sdiv:66:6 __wasm_udiv:66:6 __wasm_srem:66:6 __wasm_urem:66:6 __wasm_f64_to_i64:f:6 __wasm_memcpy:666:- __wasm_memset:636:- __wasm_chk32:6:3 __wasm_chk32_off:66:3 rt_wasm_qs_unpack:333333:- __wasm_r0:-:6 __wasm_r1:-:6 __wasm_r2:-:6 __wasm_r3:-:6 __wasm_r4:-:6 __wasm_r5:-:6 __wasm_r6:-:6 __wasm_r7:-:6 __wasm_r8:-:6 __wasm_r9:-:6 __wasm_r10:-:6 __wasm_r11:-:6 __wasm_r12:-:6 __wasm_r13:-:6 __wasm_r14:-:6 __wasm_r15:-:6 __wasm_w0:6:- __wasm_w1:6:- __wasm_w2:6:- __wasm_w3:6:- __wasm_w4:6:- __wasm_w5:6:- __wasm_w6:6:- __wasm_w7:6:- __wasm_w8:6:- __wasm_w9:6:- __wasm_w10:6:- __wasm_w11:6:- __wasm_w12:6:- __wasm_w13:6:- __wasm_w14:6:- __wasm_w15:6:- __wasm_r01:-:66 __wasm_r012:-:666 __wasm_r23:-:66 __wasm_w01:66:- __wasm_w012:666:- __wasm_w23:66:- ",
+    xa_be_wasm_parse_stubs(S, 0, al_len(S), nil).
 
 %% Body of outlined shadow-stack root load `__wasm_r<k>` `() -> (i64)`: loads `[$g_tsb + 8*k]`.
 % local
@@ -5530,6 +5483,9 @@ al_len({al_vec, L}) -> length(L);
 al_len(M) when is_map(M) -> map_size(M);
 al_len(L) when is_list(L) -> length(L);
 al_len(B) when is_binary(B) -> byte_size(B).
+
+al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
+al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
 
 al_nth(I, L) when is_list(L), I >= 0 ->
     case I < length(L) of
