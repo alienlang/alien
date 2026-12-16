@@ -607,32 +607,10 @@ func xaAirR16dsPureOrLoadP(ins any) bool {
 		(xaAirInstAttrs(ins) == nil) &&
 		alTruthy(func() any {
 			op := alStr(xaAirInstOp(ins))
-			return (alEqual(op, "l.fadd") ||
-				alEqual(op, "l.fsub") ||
-				alEqual(op, "l.fmul") ||
-				alEqual(op, "l.fdiv") ||
-				alEqual(op, "l.fsqrt") ||
-				alEqual(op, "l.fneg") ||
-				alEqual(op, "l.fabs") ||
-				alEqual(op, "l.bitcast") ||
-				alEqual(op, "l.load") ||
-				alEqual(op, "v.load") ||
-				alEqual(op, "v.add") ||
-				alEqual(op, "v.sub") ||
-				alEqual(op, "v.mul") ||
-				alEqual(op, "v.div") ||
-				alEqual(op, "v.sqrt") ||
-				alEqual(op, "v.broadcast") ||
-				alEqual(op, "v.pack") ||
-				alEqual(op, "v.packh") ||
-				alEqual(op, "v.extract") ||
-				alEqual(op, "l.add") ||
-				alEqual(op, "l.sub") ||
-				alEqual(op, "l.mul") ||
-				alEqual(op, "l.sext") ||
-				alEqual(op, "l.zext") ||
-				alEqual(op, "l.trunc") ||
-				alEqual(op, "h.const"))
+			return xaSetHas(
+				op,
+				" l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.fneg l.fabs l.bitcast l.load v.load v.add v.sub v.mul v.div v.sqrt v.broadcast v.pack v.packh v.extract l.add l.sub l.mul l.sext l.zext l.trunc h.const ",
+			)
 		}()))
 }
 
@@ -3744,31 +3722,10 @@ func xaAirR17sfFwdIv(iv []any, i int64, n int64, cur int64, vt any, nnM any, def
 				alCons(ins, acc),
 				chg,
 			)
-		} else if (alEqual(op, "l.load") ||
-			alEqual(op, "l.val.bits") ||
-			alEqual(op, "l.fix.word") ||
-			alEqual(op, "l.bitcast") ||
-			alEqual(op, "l.add") ||
-			alEqual(op, "l.sub") ||
-			alEqual(op, "l.mul") ||
-			alEqual(op, "l.sar") ||
-			alEqual(op, "l.shl") ||
-			alEqual(op, "l.sext") ||
-			alEqual(op, "l.zext") ||
-			alEqual(op, "l.trunc") ||
-			alEqual(op, "l.and") ||
-			alEqual(op, "l.or") ||
-			alEqual(op, "l.xor") ||
-			alEqual(op, "l.eq") ||
-			alEqual(op, "l.ne") ||
-			alEqual(op, "l.lt") ||
-			alEqual(op, "l.le") ||
-			alEqual(op, "l.gt") ||
-			alEqual(op, "l.ge") ||
-			alEqual(op, "l.ult") ||
-			alEqual(op, "l.ule") ||
-			alEqual(op, "l.select") ||
-			alEqual(op, "h.const")) {
+		} else if alTruthy(xaSetHas(
+			op,
+			" l.load l.val.bits l.fix.word l.bitcast l.add l.sub l.mul l.sar l.shl l.sext l.zext l.trunc l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.select h.const ",
+		)) {
 			return xaAirR17sfFwdIv(
 				iv,
 				alWrap((i + 1)),

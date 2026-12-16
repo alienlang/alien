@@ -138,69 +138,9 @@ def xa_air_r9bm_emit(x, m_all: int, lut: int, vt):
 
 # local
 def xa_air_r9td_pure_op_p(op):
-    return (
-        al_equal(op, "l.add") or
-        (
-            al_equal(op, "l.sub") or
-            (
-                al_equal(op, "l.shl") or
-                (
-                    al_equal(op, "l.shr") or
-                    (
-                        al_equal(op, "l.sar") or
-                        (
-                            al_equal(op, "l.and") or
-                            (
-                                al_equal(op, "l.or") or
-                                (
-                                    al_equal(op, "l.xor") or
-                                    (
-                                        al_equal(op, "l.sext") or
-                                        (
-                                            al_equal(op, "l.zext") or
-                                            (
-                                                al_equal(op, "l.trunc") or
-                                                (
-                                                    al_equal(op, "l.val.bits") or
-                                                    (
-                                                        al_equal(op, "l.fix.word") or
-                                                        (
-                                                            al_equal(op, "l.eq") or
-                                                            (
-                                                                al_equal(op, "l.ne") or
-                                                                (
-                                                                    al_equal(op, "l.lt") or
-                                                                    (
-                                                                        al_equal(op, "l.le") or
-                                                                        (
-                                                                            al_equal(op, "l.gt") or
-                                                                            (
-                                                                                al_equal(op, "l.ge") or
-                                                                                (
-                                                                                    al_equal(op, "l.ult") or
-                                                                                    (
-                                                                                        al_equal(op, "l.ule") or
-                                                                                        (al_equal(op, "l.ugt") or (al_equal(op, "l.uge") or al_equal(op, "l.select")))
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    return xa_set_has(
+        op,
+        " l.add l.sub l.shl l.shr l.sar l.and l.or l.xor l.sext l.zext l.trunc l.val.bits l.fix.word l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select "
     )
 
 # local
@@ -5389,7 +5329,8 @@ def xa_air_opt_r6_post_fn(fn):
                 )
         )(xa_air_fn_blocks(f2a))
     )
-    f3 = (f2 if al_truthy(wasm_p) else xa_air_opt_r9_tail_dup_fn(f2))
+    f2b = xa_air_opt_u8_tree_unbox_fn(f2)
+    f3 = (f2b if al_truthy(wasm_p) else xa_air_opt_r9_tail_dup_fn(f2b))
     f3b = (f3 if (al_truthy(wasm_p) or al_truthy(a64_p)) else xa_air_opt_r11_i32_sext_shl_fn(f3))
     if (al_truthy(wasm_p) or al_truthy(a64_p)):
         return f3b

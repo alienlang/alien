@@ -941,32 +941,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     al_is_null(xa_air_inst_attrs(ins)) &&
     al_truthy([&]() -> AlVal {
       const auto op = al_str(xa_air_inst_op(ins));
-      return (al_equal(op, "l.fadd") ||
-        al_equal(op, "l.fsub") ||
-        al_equal(op, "l.fmul") ||
-        al_equal(op, "l.fdiv") ||
-        al_equal(op, "l.fsqrt") ||
-        al_equal(op, "l.fneg") ||
-        al_equal(op, "l.fabs") ||
-        al_equal(op, "l.bitcast") ||
-        al_equal(op, "l.load") ||
-        al_equal(op, "v.load") ||
-        al_equal(op, "v.add") ||
-        al_equal(op, "v.sub") ||
-        al_equal(op, "v.mul") ||
-        al_equal(op, "v.div") ||
-        al_equal(op, "v.sqrt") ||
-        al_equal(op, "v.broadcast") ||
-        al_equal(op, "v.pack") ||
-        al_equal(op, "v.packh") ||
-        al_equal(op, "v.extract") ||
-        al_equal(op, "l.add") ||
-        al_equal(op, "l.sub") ||
-        al_equal(op, "l.mul") ||
-        al_equal(op, "l.sext") ||
-        al_equal(op, "l.zext") ||
-        al_equal(op, "l.trunc") ||
-        al_equal(op, "h.const"));
+      return xa_set_has(
+        op,
+        " l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.fneg l.fabs l.bitcast l.load v.load v.add v.sub v.mul v.div v.sqrt v.broadcast v.pack v.packh v.extract l.add l.sub l.mul l.sext l.zext l.trunc h.const "
+      );
     }()));
 }
 
@@ -4509,31 +4487,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         al_cons(ins, acc),
         chg
       );
-    } else if (al_equal(op, "l.load") ||
-      al_equal(op, "l.val.bits") ||
-      al_equal(op, "l.fix.word") ||
-      al_equal(op, "l.bitcast") ||
-      al_equal(op, "l.add") ||
-      al_equal(op, "l.sub") ||
-      al_equal(op, "l.mul") ||
-      al_equal(op, "l.sar") ||
-      al_equal(op, "l.shl") ||
-      al_equal(op, "l.sext") ||
-      al_equal(op, "l.zext") ||
-      al_equal(op, "l.trunc") ||
-      al_equal(op, "l.and") ||
-      al_equal(op, "l.or") ||
-      al_equal(op, "l.xor") ||
-      al_equal(op, "l.eq") ||
-      al_equal(op, "l.ne") ||
-      al_equal(op, "l.lt") ||
-      al_equal(op, "l.le") ||
-      al_equal(op, "l.gt") ||
-      al_equal(op, "l.ge") ||
-      al_equal(op, "l.ult") ||
-      al_equal(op, "l.ule") ||
-      al_equal(op, "l.select") ||
-      al_equal(op, "h.const")) {
+    } else if (al_truthy(xa_set_has(
+      op,
+      " l.load l.val.bits l.fix.word l.bitcast l.add l.sub l.mul l.sar l.shl l.sext l.zext l.trunc l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.select h.const "
+    ))) {
       return xa_air_r17sf_fwd_iv(
         iv,
         al_fx_add(i, int64_t{1}),

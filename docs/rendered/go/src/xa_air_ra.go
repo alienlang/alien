@@ -1741,85 +1741,26 @@ func xaAirRaBridgeBlkParamVidsLoop(blocks any, i any, n any, vmap any, acc any) 
 
 // Classifies high-level AIR heap/runtime ops that may trigger GC and therefore act as safepoints.
 func xaAirRaBridgeIsHGcOpP(opstr any) any {
-	return (alEqual(opstr, "h.cons") ||
-		alEqual(opstr, "h.vec.new") ||
-		alEqual(opstr, "h.vec.set") ||
-		alEqual(opstr, "h.vec.set.reuse") ||
-		alEqual(opstr, "h.map.put") ||
-		alEqual(opstr, "h.map.put.reuse") ||
-		alEqual(opstr, "h.rev.reuse") ||
-		alEqual(opstr, "h.str.cat") ||
-		alEqual(opstr, "h.struct.new") ||
-		alEqual(opstr, "h.clo.new") ||
-		alEqual(opstr, "h.f64.box") ||
-		alEqual(opstr, "h.add") ||
-		alEqual(opstr, "h.sub") ||
-		alEqual(opstr, "h.mul") ||
-		alEqual(opstr, "h.div") ||
-		alEqual(opstr, "h.mod") ||
-		alEqual(opstr, "h.equal") ||
-		alEqual(opstr, "l.alloc") ||
-		alEqual(opstr, "l.alloc.fill") ||
-		alEqual(opstr, "h.car") ||
-		alEqual(opstr, "h.cdr") ||
-		alEqual(opstr, "h.vec.ref") ||
-		alEqual(opstr, "h.map.get") ||
-		alEqual(opstr, "h.catch.exit"))
+	return xaSetHas(
+		opstr,
+		" h.cons h.vec.new h.vec.set h.vec.set.reuse h.map.put h.map.put.reuse h.rev.reuse h.str.cat h.struct.new h.clo.new h.f64.box h.add h.sub h.mul h.div h.mod h.equal l.alloc l.alloc.fill h.car h.cdr h.vec.ref h.map.get h.catch.exit ",
+	)
 }
 
 // Classifies AIR comparison and overflow-arithmetic ops that define hardware condition flags.
 func xaAirRaBridgeIsFlagDefOpP(opstr any) any {
-	return (alEqual(opstr, "l.add.ovf") ||
-		alEqual(opstr, "l.sub.ovf") ||
-		alEqual(opstr, "l.mul.ovf") ||
-		alEqual(opstr, "l.add.c") ||
-		alEqual(opstr, "l.sub.c") ||
-		alEqual(opstr, "l.eq") ||
-		alEqual(opstr, "l.ne") ||
-		alEqual(opstr, "l.lt") ||
-		alEqual(opstr, "l.le") ||
-		alEqual(opstr, "l.gt") ||
-		alEqual(opstr, "l.ge") ||
-		alEqual(opstr, "l.ult") ||
-		alEqual(opstr, "l.ule") ||
-		alEqual(opstr, "l.ugt") ||
-		alEqual(opstr, "l.uge") ||
-		alEqual(opstr, "l.fcmp") ||
-		alEqual(opstr, "h.is") ||
-		alEqual(opstr, "h.null?") ||
-		alEqual(opstr, "h.lt") ||
-		alEqual(opstr, "h.le") ||
-		alEqual(opstr, "h.gt") ||
-		alEqual(opstr, "h.ge") ||
-		alEqual(opstr, "h.eq") ||
-		alEqual(opstr, "h.ne"))
+	return xaSetHas(
+		opstr,
+		" l.add.ovf l.sub.ovf l.mul.ovf l.add.c l.sub.c l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.fcmp h.is h.null? h.lt h.le h.gt h.ge h.eq h.ne ",
+	)
 }
 
 // Classifies AIR binary ops lowered to destructive two-address x86-64 instructions needing a tied def.
 func xaAirRaBridgeIsX642addrP(opstr any) any {
-	return (alEqual(opstr, "l.add") ||
-		alEqual(opstr, "l.sub") ||
-		alEqual(opstr, "l.and") ||
-		alEqual(opstr, "l.or") ||
-		alEqual(opstr, "l.xor") ||
-		alEqual(opstr, "l.shl") ||
-		alEqual(opstr, "l.shr") ||
-		alEqual(opstr, "l.sar") ||
-		alEqual(opstr, "l.add.ovf") ||
-		alEqual(opstr, "l.sub.ovf") ||
-		alEqual(opstr, "l.add.c") ||
-		alEqual(opstr, "l.sub.c") ||
-		alEqual(opstr, "h.fx.add") ||
-		alEqual(opstr, "h.fx.sub") ||
-		alEqual(opstr, "h.fx.and") ||
-		alEqual(opstr, "h.fx.or") ||
-		alEqual(opstr, "h.fx.xor") ||
-		alEqual(opstr, "l.fadd") ||
-		alEqual(opstr, "l.fsub") ||
-		alEqual(opstr, "l.fmul") ||
-		alEqual(opstr, "l.fdiv") ||
-		alEqual(opstr, "l.fmin") ||
-		alEqual(opstr, "l.fmax"))
+	return xaSetHas(
+		opstr,
+		" l.add l.sub l.and l.or l.xor l.shl l.shr l.sar l.add.ovf l.sub.ovf l.add.c l.sub.c h.fx.add h.fx.sub h.fx.and h.fx.or h.fx.xor l.fadd l.fsub l.fmul l.fdiv l.fmin l.fmax ",
+	)
 }
 
 // Resolves an AIR instruction's destination names to their MIR vreg IDs.

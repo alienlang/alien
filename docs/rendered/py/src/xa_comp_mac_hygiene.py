@@ -1554,96 +1554,9 @@ def xa_mod_all_proper_pairs_p(xs):
 # macro-template flow.
 # local
 def xa_mfl_consume_p(hn):
-    return (
-        al_equal(hn, "equal") or
-        (
-            al_equal(hn, "eq") or
-            (
-                al_equal(hn, "null") or
-                (
-                    al_equal(hn, "not") or
-                    (
-                        al_equal(hn, "pairp") or
-                        (
-                            al_equal(hn, "symbolp") or
-                            (
-                                al_equal(hn, "numberp") or
-                                (
-                                    al_equal(hn, "stringp") or
-                                    (
-                                        al_equal(hn, "atom") or
-                                        (
-                                            al_equal(hn, "length") or
-                                            (
-                                                al_equal(hn, "len") or
-                                                (
-                                                    al_equal(hn, "has") or
-                                                    (
-                                                        al_equal(hn, "map-has") or
-                                                        (
-                                                            al_equal(hn, "str") or
-                                                            (
-                                                                al_equal(hn, "cat") or
-                                                                (
-                                                                    al_equal(hn, "format-sexp") or
-                                                                    (
-                                                                        al_equal(hn, "error") or
-                                                                        (
-                                                                            al_equal(hn, "=") or
-                                                                            (
-                                                                                al_equal(hn, "<") or
-                                                                                (
-                                                                                    al_equal(hn, ">") or
-                                                                                    (
-                                                                                        al_equal(hn, "<=") or
-                                                                                        (
-                                                                                            al_equal(hn, ">=") or
-                                                                                            (
-                                                                                                al_equal(hn, "+") or
-                                                                                                (
-                                                                                                    al_equal(hn, "-") or
-                                                                                                    (
-                                                                                                        al_equal(hn, "*") or
-                                                                                                        (
-                                                                                                            al_equal(hn, "/") or
-                                                                                                            (
-                                                                                                                al_equal(hn, "mod") or
-                                                                                                                (
-                                                                                                                    al_equal(hn, "fx=") or
-                                                                                                                    (
-                                                                                                                        al_equal(hn, "fx<") or
-                                                                                                                        (
-                                                                                                                            al_equal(hn, "fx>") or
-                                                                                                                            (al_equal(hn, "fx<=") or (al_equal(hn, "fx>=") or (al_equal(hn, "fx+") or al_equal(hn, "fx-"))))
-                                                                                                                        )
-                                                                                                                    )
-                                                                                                                )
-                                                                                                            )
-                                                                                                        )
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    return xa_set_has(
+        hn,
+        " equal eq null not pairp symbolp numberp stringp atom length len has map-has str cat format-sexp error = < > <= >= + - * / mod fx= fx< fx> fx<= fx>= fx+ fx- "
     )
 
 # results are (parts of) their arguments: the arguments flow when the call's value does
@@ -2835,18 +2748,10 @@ def xa_mtp_expr_tp(f, sc, mlex, env, tpset):
         return xa_mtp_list(f, sc, mlex, env, tpset)
     else:
         hn = string_downcase(str(head(f)))
-        if (al_equal(hn, "quote") or
-            al_equal(hn, "__xa_vec_lit") or
-            al_equal(hn, "quasiquote") or
-            al_equal(hn, "unquote") or
-            al_equal(hn, "unquote-splicing") or
-            al_equal(hn, "struct") or
-            al_equal(hn, "defstruct") or
-            al_equal(hn, "data") or
-            al_equal(hn, "type") or
-            al_equal(hn, "module") or
-            al_equal(hn, "import") or
-            al_equal(hn, "export")):
+        if al_truthy(xa_set_has(
+            hn,
+            " quote __xa_vec_lit quasiquote unquote unquote-splicing struct defstruct data type module import export "
+        )):
             return xa_mtp_opaque(f, mlex, env)
         elif (al_equal(hn, "let") or al_equal(hn, "let*") or al_equal(hn, "par-let")):
             return xa_mtp_let(f, sc, mlex, env, tpset)
@@ -3095,27 +3000,10 @@ def xa_mod_rw_expr_eval(expr, lex, env, kstk):
                 return xa_mod_rw_expr_eval(head(args), lex, env, cons([6, hd, tail(args), lex], kstk))
             elif (al_equal(hn, "recv-match") and al_truthy(xa_mod_all_proper_pairs_p(args))):
                 return xa_mod_rw_expr_matchcls(args, True, lex, env, cons([1, [hd]], kstk))
-            elif (al_equal(hn, "if") or
-                al_equal(hn, "and") or
-                al_equal(hn, "or") or
-                al_equal(hn, "progn") or
-                al_equal(hn, "__xa_while") or
-                al_equal(hn, "catch-return") or
-                al_equal(hn, "return-val") or
-                al_equal(hn, "values") or
-                al_equal(hn, "with-arena") or
-                al_equal(hn, "let") or
-                al_equal(hn, "let*") or
-                al_equal(hn, "par-let") or
-                al_equal(hn, "mv-let") or
-                al_equal(hn, "bind") or
-                al_equal(hn, "lambda") or
-                al_equal(hn, "case") or
-                al_equal(hn, "cond") or
-                al_equal(hn, "match") or
-                al_equal(hn, "recv-match") or
-                al_equal(hn, "future") or
-                al_equal(hn, "->>")):
+            elif al_truthy(xa_set_has(
+                hn,
+                " if and or progn __xa_while catch-return return-val values with-arena let let* par-let mv-let bind lambda case cond match recv-match future ->> "
+            )):
                 return xa_mod_rw_expr_list(args, lex, env, cons([1, [hd]], kstk))
             elif (al_equal(hn, "pack-dyn") and pairp(args)):
                 return xa_mod_rw_expr_list(tail(args), lex, env, cons([1, [hd, xa_mod_rw_dyn_spec(head(args), xa_nth_safe(11, env), env)]], kstk))

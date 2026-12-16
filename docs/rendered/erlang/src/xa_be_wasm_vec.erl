@@ -374,15 +374,13 @@ xa_be_wasm_init_heap_pages(Mc) ->
     Cm = maps:get("cmod", Mc, nil),
     Syms = case (not al_truthy(UseS)) of
         true -> nil;
-        false ->
-            case maps:is_key("live-syms", Mc) of
-                true -> maps:get("live-syms", Mc, nil);
-                false ->
-                    case (Cm =:= nil orelse Cm =:= []) of
-                        true -> nil;
-                        false -> xa_cmod_xcmsymord(Cm)
-                    end
+        false -> case maps:is_key("live-syms", Mc) of
+            true -> maps:get("live-syms", Mc, nil);
+            false -> case (Cm =:= nil orelse Cm =:= []) of
+                true -> nil;
+                false -> xa_cmod_xcmsymord(Cm)
             end
+        end
     end,
     SlabB = case al_truthy(UseS) of
         true -> xa_be_wasm_init_sym_slab_bytes(Syms, 0);
@@ -1526,47 +1524,14 @@ xa_be_wasm_caps_rt_name(Nm, M) ->
                 false -> M12b
             end,
             case (al_truthy(xa_be_wasm_str_has_p(Nm, "big")) orelse
-                (Nm =:= "rt_cstr_to_num") orelse
-                (Nm =:= "rt_i64_to_val") orelse
-                (Nm =:= "rt_u64_to_val") orelse
-                (Nm =:= "rt_w1d_u64_to_val") orelse
-                (Nm =:= "rt_w1d_i64_to_val") orelse
-                (Nm =:= "rt_w1d_i128_to_val") orelse
                 al_truthy(xa_be_wasm_str_has_p(Nm, "rt_b_u64")) orelse
-                (Nm =:= "rt_w1d_raws_at") orelse
-                (Nm =:= "rt_add2") orelse
-                (Nm =:= "rt_sub2") orelse
-                (Nm =:= "rt_mul2") orelse
-                (Nm =:= "rt_div2") orelse
-                (Nm =:= "rt_mod2") orelse
-                (Nm =:= "rt_add2_fold") orelse
-                (Nm =:= "rt_sub2_fold") orelse
-                (Nm =:= "rt_mul2_fold") orelse
-                (Nm =:= "rt_neg") orelse
-                (Nm =:= "rt_b_add") orelse
-                (Nm =:= "rt_b_sub") orelse
-                (Nm =:= "rt_b_mul") orelse
-                (Nm =:= "rt_b_int") orelse
-                (Nm =:= "rt_b_string_to_number") orelse
-                (Nm =:= "rt_b_f64_to_int") orelse
-                (Nm =:= "rt_b_f64_to_bits") orelse
-                (Nm =:= "rt_b_sys_time_ns") orelse
-                (Nm =:= "rt_b_bytes_u64_at") orelse
-                (Nm =:= "rt_b_bytes_i64_at") orelse
-                (Nm =:= "rt_b_bytes_xxh64") orelse
-                (Nm =:= "rt_b_i32_vec_sum") orelse
-                (Nm =:= "rt_b_i32_vec_dot") orelse
-                (Nm =:= "rt_vref_i64s") orelse
-                (Nm =:= "rt_ext_bytes_u64_at") orelse
-                (Nm =:= "rt_ext_bytes_i64_at") orelse
                 al_truthy(xa_be_wasm_str_has_p(Nm, "parse_lisp")) orelse
                 al_truthy(xa_be_wasm_str_has_p(Nm, "wire_dec")) orelse
-                (Nm =:= "rt_ffi_i64_to_val") orelse
-                (Nm =:= "rt_ffi_u64_to_val") orelse
-                (Nm =:= "rt_ffi_read_i64") orelse
-                (Nm =:= "rt_ffi_read_u64") orelse
-                (Nm =:= "rt_ffi_read_u64_be") orelse
-                al_truthy(xa_be_wasm_str_has_p(Nm, "i64_vec"))) of
+                al_truthy(xa_be_wasm_str_has_p(Nm, "i64_vec")) orelse
+                al_truthy(xa_set_has(
+                    Nm,
+                    " rt_cstr_to_num rt_i64_to_val rt_u64_to_val rt_w1d_u64_to_val rt_w1d_i64_to_val rt_w1d_i128_to_val rt_w1d_raws_at rt_add2 rt_sub2 rt_mul2 rt_div2 rt_mod2 rt_add2_fold rt_sub2_fold rt_mul2_fold rt_neg rt_b_add rt_b_sub rt_b_mul rt_b_int rt_b_string_to_number rt_b_f64_to_int rt_b_f64_to_bits rt_b_sys_time_ns rt_b_bytes_u64_at rt_b_bytes_i64_at rt_b_bytes_xxh64 rt_b_i32_vec_sum rt_b_i32_vec_dot rt_vref_i64s rt_ext_bytes_u64_at rt_ext_bytes_i64_at rt_ffi_i64_to_val rt_ffi_u64_to_val rt_ffi_read_i64 rt_ffi_read_u64 rt_ffi_read_u64_be "
+                ))) of
                 true -> al_put(M13, "has-big", true);
                 false -> M13
             end

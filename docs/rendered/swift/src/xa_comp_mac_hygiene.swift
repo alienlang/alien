@@ -1717,40 +1717,10 @@ private func xaModAllProperPairsP(_ xs: Any?) -> Any? {
 /// Builtins that consume arguments as data (predicates, comparisons, arithmetic, string builders), stopping
 /// macro-template flow.
 private func xaMflConsumeP(_ hn: Any?) -> Any? {
-    return (hn == "equal" ||
-        hn == "eq" ||
-        hn == "null" ||
-        hn == "not" ||
-        hn == "pairp" ||
-        hn == "symbolp" ||
-        hn == "numberp" ||
-        hn == "stringp" ||
-        hn == "atom" ||
-        hn == "length" ||
-        hn == "len" ||
-        hn == "has" ||
-        hn == "map-has" ||
-        hn == "str" ||
-        hn == "cat" ||
-        hn == "format-sexp" ||
-        hn == "error" ||
-        hn == "=" ||
-        hn == "<" ||
-        hn == ">" ||
-        hn == "<=" ||
-        hn == ">=" ||
-        hn == "+" ||
-        hn == "-" ||
-        hn == "*" ||
-        hn == "/" ||
-        hn == "mod" ||
-        hn == "fx=" ||
-        hn == "fx<" ||
-        hn == "fx>" ||
-        hn == "fx<=" ||
-        hn == "fx>=" ||
-        hn == "fx+" ||
-        hn == "fx-")
+    return xaSetHas(
+        hn,
+        " equal eq null not pairp symbolp numberp stringp atom length len has map-has str cat format-sexp error = < > <= >= + - * / mod fx= fx< fx> fx<= fx>= fx+ fx- "
+    )
 }
 
 /// results are (parts of) their arguments: the arguments flow when the call's value does
@@ -2955,18 +2925,10 @@ private func xaMtpExprTp(_ f: Any?, _ sc: Any?, _ mlex: Any?, _ env: Any?, _ tps
         return xaMtpList(f, sc, mlex, env, tpset)
     } else {
         let hn = stringDowncase(String(f.0))
-        if (hn == "quote" ||
-            hn == "__xa_vec_lit" ||
-            hn == "quasiquote" ||
-            hn == "unquote" ||
-            hn == "unquote-splicing" ||
-            hn == "struct" ||
-            hn == "defstruct" ||
-            hn == "data" ||
-            hn == "type" ||
-            hn == "module" ||
-            hn == "import" ||
-            hn == "export") {
+        if (xaSetHas(
+            hn,
+            " quote __xa_vec_lit quasiquote unquote unquote-splicing struct defstruct data type module import export "
+        )) != nil {
             return xaMtpOpaque(f, mlex, env)
         } else if (hn == "let" || hn == "let*" || hn == "par-let") {
             return xaMtpLet(f, sc, mlex, env, tpset)
@@ -3209,27 +3171,10 @@ private func xaModRwExprEval(_ expr: Any?, _ lex: Any?, _ env: Any?, _ kstk: Any
                 return xaModRwExprEval(args.0, lex, env, ([6, hd, args.1, lex], kstk))
             } else if (hn == "recv-match" && xaModAllProperPairsP(args) != nil) {
                 return xaModRwExprMatchcls(args, true, lex, env, ([1, [hd]], kstk))
-            } else if (hn == "if" ||
-                hn == "and" ||
-                hn == "or" ||
-                hn == "progn" ||
-                hn == "__xa_while" ||
-                hn == "catch-return" ||
-                hn == "return-val" ||
-                hn == "values" ||
-                hn == "with-arena" ||
-                hn == "let" ||
-                hn == "let*" ||
-                hn == "par-let" ||
-                hn == "mv-let" ||
-                hn == "bind" ||
-                hn == "lambda" ||
-                hn == "case" ||
-                hn == "cond" ||
-                hn == "match" ||
-                hn == "recv-match" ||
-                hn == "future" ||
-                hn == "->>") {
+            } else if (xaSetHas(
+                hn,
+                " if and or progn __xa_while catch-return return-val values with-arena let let* par-let mv-let bind lambda case cond match recv-match future ->> "
+            )) != nil {
                 return xaModRwExprList(args, lex, env, ([1, [hd]], kstk))
             } else if (hn == "pack-dyn" && pairp(args)) {
                 return xaModRwExprList(

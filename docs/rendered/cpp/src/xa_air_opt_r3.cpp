@@ -3600,42 +3600,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 // local
 [[nodiscard]] AlVal xa_air_r3lp_hdr_safe_op_p(auto op, auto as, auto vt, auto nn_m, auto l1, auto m8) {
   if (al_truthy(xa_air_r3ds_pure_op_p(op)) ||
-    al_equal(op, "l.fadd") ||
-    al_equal(op, "l.fsub") ||
-    al_equal(op, "l.fmul") ||
-    al_equal(op, "l.fdiv") ||
-    al_equal(op, "l.fsqrt") ||
-    al_equal(op, "l.ffloor") ||
-    al_equal(op, "l.fceil") ||
-    al_equal(op, "l.ftrunc") ||
-    al_equal(op, "l.bitcast") ||
-    al_equal(op, "l.tag") ||
-    al_equal(op, "l.sdiv") ||
-    al_equal(op, "l.srem") ||
-    al_equal(op, "l.udiv") ||
-    al_equal(op, "l.urem") ||
-    al_equal(op, "l.umulh") ||
-    al_equal(op, "l.shr") ||
-    al_equal(op, "l.lshr") ||
-    al_equal(op, "l.fneg") ||
-    al_equal(op, "l.fabs") ||
-    al_equal(op, "l.i2f") ||
-    al_equal(op, "l.f2i") ||
-    al_equal(op, "l.feq") ||
-    al_equal(op, "l.flt") ||
-    al_equal(op, "l.fle") ||
-    al_equal(op, "l.fgt") ||
-    al_equal(op, "l.fge") ||
-    al_equal(op, "v.load") ||
-    al_equal(op, "v.add") ||
-    al_equal(op, "v.sub") ||
-    al_equal(op, "v.mul") ||
-    al_equal(op, "v.div") ||
-    al_equal(op, "v.sqrt") ||
-    al_equal(op, "v.broadcast") ||
-    al_equal(op, "v.pack") ||
-    al_equal(op, "v.packh") ||
-    al_equal(op, "v.extract")) {
+    al_truthy(xa_set_has(
+      op,
+      " l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.ffloor l.fceil l.ftrunc l.bitcast l.tag l.sdiv l.srem l.udiv l.urem l.umulh l.shr l.lshr l.fneg l.fabs l.i2f l.f2i l.feq l.flt l.fle l.fgt l.fge v.load v.add v.sub v.mul v.div v.sqrt v.broadcast v.pack v.packh v.extract "
+    ))) {
     return true;
   } else if (al_equal(op, "l.store") &&
     (xa_list_len(as) >= int64_t{3}) &&
@@ -4922,33 +4890,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 // local
 [[nodiscard]] AlVal xa_air_r3ds_pure_op_p(auto op) {
-  return (al_equal(op, "l.load") ||
-    al_equal(op, "l.loadx") ||
-    al_equal(op, "l.val.bits") ||
-    al_equal(op, "l.fix.word") ||
-    al_equal(op, "l.add") ||
-    al_equal(op, "l.sub") ||
-    al_equal(op, "l.mul") ||
-    al_equal(op, "l.sar") ||
-    al_equal(op, "l.shl") ||
-    al_equal(op, "l.sext") ||
-    al_equal(op, "l.zext") ||
-    al_equal(op, "l.trunc") ||
-    al_equal(op, "l.and") ||
-    al_equal(op, "l.or") ||
-    al_equal(op, "l.xor") ||
-    al_equal(op, "l.eq") ||
-    al_equal(op, "l.ne") ||
-    al_equal(op, "l.lt") ||
-    al_equal(op, "l.le") ||
-    al_equal(op, "l.gt") ||
-    al_equal(op, "l.ge") ||
-    al_equal(op, "l.ult") ||
-    al_equal(op, "l.ule") ||
-    al_equal(op, "l.ugt") ||
-    al_equal(op, "l.uge") ||
-    al_equal(op, "l.select") ||
-    al_equal(op, "h.const"));
+  return xa_set_has(
+    op,
+    " l.load l.loadx l.val.bits l.fix.word l.add l.sub l.mul l.sar l.shl l.sext l.zext l.trunc l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select h.const "
+  );
 }
 
 // local

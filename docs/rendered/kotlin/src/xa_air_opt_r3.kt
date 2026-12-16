@@ -2326,42 +2326,10 @@ private fun xaAirR3lpElemSz(fs: Any?, tyS: Any?): Long {
 private fun xaAirR3lpHdrSafeOpP(op: Any?, `as`: Any?, vt: Any?, nnM: Any?, l1: Any?, m8: Any?): Any? {
     when {
         (xaAirR3dsPureOpP(op) != null ||
-            op == "l.fadd" ||
-            op == "l.fsub" ||
-            op == "l.fmul" ||
-            op == "l.fdiv" ||
-            op == "l.fsqrt" ||
-            op == "l.ffloor" ||
-            op == "l.fceil" ||
-            op == "l.ftrunc" ||
-            op == "l.bitcast" ||
-            op == "l.tag" ||
-            op == "l.sdiv" ||
-            op == "l.srem" ||
-            op == "l.udiv" ||
-            op == "l.urem" ||
-            op == "l.umulh" ||
-            op == "l.shr" ||
-            op == "l.lshr" ||
-            op == "l.fneg" ||
-            op == "l.fabs" ||
-            op == "l.i2f" ||
-            op == "l.f2i" ||
-            op == "l.feq" ||
-            op == "l.flt" ||
-            op == "l.fle" ||
-            op == "l.fgt" ||
-            op == "l.fge" ||
-            op == "v.load" ||
-            op == "v.add" ||
-            op == "v.sub" ||
-            op == "v.mul" ||
-            op == "v.div" ||
-            op == "v.sqrt" ||
-            op == "v.broadcast" ||
-            op == "v.pack" ||
-            op == "v.packh" ||
-            op == "v.extract") -> {
+            (xaSetHas(
+                op,
+                " l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.ffloor l.fceil l.ftrunc l.bitcast l.tag l.sdiv l.srem l.udiv l.urem l.umulh l.shr l.lshr l.fneg l.fabs l.i2f l.f2i l.feq l.flt l.fle l.fgt l.fge v.load v.add v.sub v.mul v.div v.sqrt v.broadcast v.pack v.packh v.extract "
+            )) != null) -> {
             return true
         }
         (op == "l.store" &&
@@ -3311,33 +3279,10 @@ private fun xaAirR3dsKillK(ks: Any?, lm: Any?, base: Any?, idx: Any?, off: Long,
 }
 
 private fun xaAirR3dsPureOpP(op: Any?): Any? {
-    return (op == "l.load" ||
-        op == "l.loadx" ||
-        op == "l.val.bits" ||
-        op == "l.fix.word" ||
-        op == "l.add" ||
-        op == "l.sub" ||
-        op == "l.mul" ||
-        op == "l.sar" ||
-        op == "l.shl" ||
-        op == "l.sext" ||
-        op == "l.zext" ||
-        op == "l.trunc" ||
-        op == "l.and" ||
-        op == "l.or" ||
-        op == "l.xor" ||
-        op == "l.eq" ||
-        op == "l.ne" ||
-        op == "l.lt" ||
-        op == "l.le" ||
-        op == "l.gt" ||
-        op == "l.ge" ||
-        op == "l.ult" ||
-        op == "l.ule" ||
-        op == "l.ugt" ||
-        op == "l.uge" ||
-        op == "l.select" ||
-        op == "h.const")
+    return xaSetHas(
+        op,
+        " l.load l.loadx l.val.bits l.fix.word l.add l.sub l.mul l.sar l.shl l.sext l.zext l.trunc l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select h.const "
+    )
 }
 
 private fun xaAirR3dsScanIs(iv: List<Any?>, i: Long, n: Long, lm: Any?, sxM: Any?, trM: Any?, acc: Any?, chg: Any?): Any? {

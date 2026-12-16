@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 233 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 234 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -7869,6 +7869,23 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   return xa_be_x64_emit(al_list(int64_t{217}, a, b), _x_th_5);
 }
 
+/// Regroup four signed-byte squares per output lane when `a == b`, unpacking each half once (saves 4 SSE2 ops).
+// local
+[[nodiscard]] AlVal xa_be_x64_sdot_i8_sq(auto a, auto hi_a, auto tmp, auto st) {
+  [[maybe_unused]] const auto _x_th_1 = st;
+  [[maybe_unused]] const auto _x_th_2 = xa_be_x64_emit(al_list(int64_t{152}, hi_a, a), _x_th_1);
+  [[maybe_unused]] const auto _x_th_3 = xa_be_x64_emit(al_list(int64_t{218}, a, a), _x_th_2);
+  [[maybe_unused]] const auto _x_th_4 = xa_be_x64_emit(al_list(int64_t{220}, a, int64_t{8}), _x_th_3);
+  [[maybe_unused]] const auto _x_th_5 = xa_be_x64_emit(al_list(int64_t{217}, a, a), _x_th_4);
+  [[maybe_unused]] const auto _x_th_6 = xa_be_x64_emit(al_list(int64_t{219}, hi_a, hi_a), _x_th_5);
+  [[maybe_unused]] const auto _x_th_7 = xa_be_x64_emit(al_list(int64_t{220}, hi_a, int64_t{8}), _x_th_6);
+  [[maybe_unused]] const auto _x_th_8 = xa_be_x64_emit(al_list(int64_t{217}, hi_a, hi_a), _x_th_7);
+  [[maybe_unused]] const auto _x_th_9 = xa_be_x64_emit(al_list(int64_t{152}, tmp, a), _x_th_8);
+  [[maybe_unused]] const auto _x_th_10 = xa_be_x64_emit(al_list(int64_t{221}, tmp, hi_a, int64_t{136}), _x_th_9);
+  [[maybe_unused]] const auto _x_th_11 = xa_be_x64_emit(al_list(int64_t{221}, a, hi_a, int64_t{221}), _x_th_10);
+  return xa_be_x64_emit(al_list(int64_t{154}, a, tmp), _x_th_11);
+}
+
 /// Regroup four signed-byte products per output lane using two cross-register shuffles.
 // local
 [[nodiscard]] AlVal xa_be_x64_sdot_i8(auto a, auto b, auto hi_a, auto hi_b, auto st) {
@@ -8027,11 +8044,20 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     int64_t{1},
     int64_t{0}
   );
+  const auto sq_p = al_and(i8_p, [&]() -> AlVal { return al_equal(a, b); });
   const auto ra = xa_be_x64_sdot_pick(pool, avoid, used);
   const auto rb = xa_be_x64_sdot_pick(pool, al_cons(ra, avoid), used);
   const auto ha = al_if(al_truthy(i8_p), [&]() { return xa_be_x64_sdot_pick(pool, al_cons(rb, al_cons(ra, avoid)), used); }, [&]() { return nullptr; });
-  const auto hb = al_if(al_truthy(i8_p), [&]() { return xa_be_x64_sdot_pick(pool, al_cons(ha, al_cons(rb, al_cons(ra, avoid))), used); }, [&]() { return nullptr; });
-  const auto temps = al_if(al_truthy(i8_p), [&]() { return al_list(ra, rb, ha, hb); }, [&]() { return al_list(ra, rb); });
+  const auto hb = al_if((al_truthy(i8_p) && (!al_truthy(sq_p))), [&]() { return xa_be_x64_sdot_pick(pool, al_cons(ha, al_cons(rb, al_cons(ra, avoid))), used); }, [&]() { return nullptr; });
+  const auto temps = [&]() -> AlVal {
+    if (al_truthy(sq_p)) {
+      return al_list(ra, rb, ha);
+    } else if (al_truthy(i8_p)) {
+      return al_list(ra, rb, ha, hb);
+    } else {
+      return al_list(ra, rb);
+    }
+  }();
   const auto saves = xa_be_x64_sdot_saves(temps, free15, used, nullptr);
   const auto nb = al_fx_mul(xa_list_len(saves), int64_t{16});
   const auto s00 = [&]() -> AlVal {
@@ -8044,11 +8070,23 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     }
   }();
   const auto s0 = [&]() -> AlVal {
-    [[maybe_unused]] const auto _x_th_1 = s00;
-    [[maybe_unused]] const auto _x_th_2 = xa_be_x64_load_op_xmm(a, ra, lm, vm, fr, dm, _x_th_1);
-    return xa_be_x64_load_op_xmm(b, rb, lm, vm, fr, dm, _x_th_2);
+    if (al_truthy(sq_p)) {
+      return xa_be_x64_load_op_xmm(a, ra, lm, vm, fr, dm, s00);
+    } else {
+      [[maybe_unused]] const auto _x_th_1 = s00;
+      [[maybe_unused]] const auto _x_th_2 = xa_be_x64_load_op_xmm(a, ra, lm, vm, fr, dm, _x_th_1);
+      return xa_be_x64_load_op_xmm(b, rb, lm, vm, fr, dm, _x_th_2);
+    }
   }();
-  const auto s1 = al_if(al_truthy(i8_p), [&]() { return xa_be_x64_sdot_i8(ra, rb, ha, hb, s0); }, [&]() { return xa_be_x64_emit(al_list(int64_t{217}, ra, rb), s0); });
+  const auto s1 = [&]() -> AlVal {
+    if (al_truthy(sq_p)) {
+      return xa_be_x64_sdot_i8_sq(ra, ha, rb, s0);
+    } else if (al_truthy(i8_p)) {
+      return xa_be_x64_sdot_i8(ra, rb, ha, hb, s0);
+    } else {
+      return xa_be_x64_emit(al_list(int64_t{217}, ra, rb), s0);
+    }
+  }();
   const auto s2 = [&]() -> AlVal {
     [[maybe_unused]] const auto _x_th_1 = s1;
     [[maybe_unused]] const auto _x_th_2 = xa_be_x64_load_op_xmm(acc, rb, lm, vm, fr, dm, _x_th_1);

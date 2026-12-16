@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 95 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 107 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4024,5 +4024,989 @@ func xaBeX64IsrLbls(funcs any, fnLblMap any, m any) any {
 			func() any { if alTruthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "isr")) { return alPut(m, xaBeX64FnLbl(xaAirFnName(fn), fnLblMap), true) }; return m }(),
 		)
 	}
+}
+
+// Emit VEX lane-loader for `rt_r4_macc_u8_hw` AVX2 path: loads 16 u8s from `[r11]` with stride `r10` into `xmm2`,
+// using masks in `xmm6` (even), `xmm7` (dup-even), `xmm8` (stride-4), `xmm11..13` (stride-3), clobbering `rax, xmm3..5`.
+// local
+func xaR4xMaccLoadAvx(acc any) any {
+	a0 := xaAsm(
+		acc,
+		cmpRi(10, 1),
+		jcc("e", 11),
+		cmpRi(10, -4),
+		jcc("e", 12),
+		cmpRi(10, -2),
+		jcc("e", 13),
+		cmpRi(10, 0),
+		jcc("e", 14),
+		cmpRi(10, 2),
+		jcc("e", 15),
+		cmpRi(10, 4),
+		jcc("e", 16),
+		jmp(17),
+	)
+	a1 := xaAsm(xaR4xVxmmMem(xaAsm(a0, label(11)), nil, 2, 11, 0), addRi(11, 16), jmp(18))
+	a2 := xaAsm(
+		xaR4xVex(xaR4xVxmmMem(xaAsm(a1, label(12)), nil, 2, 11, 0), 2, 0, 0, 2, 0, 2, 7, -1),
+		addRi(11, 16),
+		jmp(18),
+	)
+	a3 := xaAsm(
+		xaR4xVex(xaR4xVmovqXm(xaAsm(a2, label(13)), 2, 11), 1, 0, 0, 2, 96, 2, 2, -1),
+		addRi(11, 8),
+		jmp(18),
+	)
+	a4 := xaAsm(
+		xaR4xVex(
+			xaR4xVmovqXr(xaAsm(a3, label(14), movzxRm8(0, 11, 0)), 2, 0),
+			2,
+			0,
+			0,
+			0,
+			120,
+			2,
+			2,
+			-1,
+		),
+		jmp(18),
+	)
+	a5 := xaR4xVex(
+		xaR4xVex(
+			xaR4xVxmmMem(xaR4xVxmmMem(xaAsm(a4, label(15)), nil, 2, 11, 0), nil, 3, 11, 16),
+			2,
+			0,
+			0,
+			2,
+			0,
+			2,
+			6,
+			-1,
+		),
+		2,
+		0,
+		0,
+		3,
+		0,
+		3,
+		6,
+		-1,
+	)
+	a6 := xaAsm(xaR4xVex(a5, 1, 0, 0, 2, 108, 2, 3, -1), addRi(11, 32), jmp(18))
+	a7 := xaR4xVxmmMem(
+		xaR4xVxmmMem(
+			xaR4xVxmmMem(xaR4xVxmmMem(xaAsm(a6, label(16)), nil, 2, 11, 0), nil, 3, 11, 16),
+			nil,
+			4,
+			11,
+			32,
+		),
+		nil,
+		5,
+		11,
+		48,
+	)
+	a8 := xaR4xVex(
+		xaR4xVex(
+			xaR4xVex(xaR4xVex(a7, 2, 0, 0, 2, 0, 2, 8, -1), 2, 0, 0, 3, 0, 3, 8, -1),
+			2,
+			0,
+			0,
+			4,
+			0,
+			4,
+			8,
+			-1,
+		),
+		2,
+		0,
+		0,
+		5,
+		0,
+		5,
+		8,
+		-1,
+	)
+	a9 := xaAsm(
+		xaR4xVex(
+			xaR4xVex(xaR4xVex(a8, 1, 0, 0, 2, 98, 2, 3, -1), 1, 0, 0, 4, 98, 4, 5, -1),
+			1,
+			0,
+			0,
+			2,
+			108,
+			2,
+			4,
+			-1,
+		),
+		addRi(11, 64),
+		jmp(18),
+	)
+	aa := xaR4xVxmmMem(
+		xaR4xVxmmMem(xaR4xVxmmMem(xaAsm(a9, label(17)), nil, 2, 11, 0), nil, 3, 11, 16),
+		nil,
+		4,
+		11,
+		32,
+	)
+	ab := xaR4xVex(
+		xaR4xVex(xaR4xVex(aa, 2, 0, 0, 2, 0, 2, 11, -1), 2, 0, 0, 3, 0, 3, 12, -1),
+		2,
+		0,
+		0,
+		4,
+		0,
+		4,
+		13,
+		-1,
+	)
+	return xaAsm(
+		xaR4xVex(xaR4xVex(ab, 1, 0, 0, 2, 235, 2, 3, -1), 1, 0, 0, 2, 235, 2, 4, -1),
+		addRi(11, 48),
+		label(18),
+	)
+}
+
+// Emit one contiguous stride-1 lane accumulation for `rt_r4_macc_u8_hw` AVX2 fast path (16 u8s from [preg] * cymm).
+// local
+func xaR4xMaccSt1Lane(acc any, preg any, cymm any) any {
+	a0 := xaAsm(xaR4xVxmmMem(acc, nil, 2, preg, 0), addRi(preg, 16))
+	a1 := xaR4xVex(
+		xaR4xVex(xaR4xVex(a0, 2, 0, 1, 0, 49, 3, 2, -1), 2, 0, 1, 3, 64, 3, cymm, -1),
+		1,
+		0,
+		1,
+		0,
+		254,
+		0,
+		3,
+		-1,
+	)
+	return xaR4xVex(
+		xaR4xVex(
+			xaR4xVex(xaR4xVex(a1, 1, 0, 0, 4, 115, 3, 2, 8), 2, 0, 1, 0, 49, 4, 4, -1),
+			2,
+			0,
+			1,
+			4,
+			64,
+			4,
+			cymm,
+			-1,
+		),
+		1,
+		0,
+		1,
+		1,
+		254,
+		1,
+		4,
+		-1,
+	)
+}
+
+// Emit register-resident all-stride-1 AVX2 fast path for `rt_r4_macc_u8_hw` (nl in 2..4, zero stack/branch loop).
+// local
+func xaR4xMaccAvxSt1(acc any) any {
+	a0 := xaAsm(
+		acc,
+		movRm(3, 2, 0),
+		cmpRi(3, 2),
+		jcc("b", 34),
+		cmpRi(3, 4),
+		jcc("a", 34),
+		movRm(0, 2, 48),
+		cmpRi(0, 1),
+		jcc("ne", 34),
+		movRm(0, 2, 56),
+		cmpRi(0, 1),
+		jcc("ne", 34),
+		cmpRi(3, 3),
+		jcc("b", 35),
+		movRm(0, 2, 64),
+		cmpRi(0, 1),
+		jcc("ne", 34),
+		cmpRi(3, 4),
+		jcc("b", 35),
+		movRm(0, 2, 72),
+		cmpRi(0, 1),
+		jcc("ne", 34),
+		label(35),
+		movRm(8, 6, 0),
+		movRm(9, 6, 8),
+	)
+	a1 := xaR4xVex(xaR4xVmovqXr(xaAsm(a0, movRm(0, 2, 16)), 11, 0), 2, 0, 1, 0, 88, 11, 11, -1)
+	a2 := xaR4xVex(xaR4xVmovqXr(xaAsm(a1, movRm(0, 2, 24)), 12, 0), 2, 0, 1, 0, 88, 12, 12, -1)
+	a3 := xaR4xVex(
+		xaR4xVmovqXr(xaAsm(a2, cmpRi(3, 3), jcc("b", 31), movRm(10, 6, 16), movRm(0, 2, 32)), 13, 0),
+		2,
+		0,
+		1,
+		0,
+		88,
+		13,
+		13,
+		-1,
+	)
+	a4 := xaR4xVex(
+		xaR4xVmovqXr(xaAsm(a3, cmpRi(3, 4), jcc("b", 31), movRm(11, 6, 24), movRm(0, 2, 40)), 14, 0),
+		2,
+		0,
+		1,
+		0,
+		88,
+		14,
+		14,
+		-1,
+	)
+	a5 := xaR4xVex(xaR4xVex(xaAsm(a4, label(31)), 1, 0, 1, 0, 111, 0, 9, -1), 1, 0, 1, 0, 111, 1, 9, -1)
+	a6 := xaR4xMaccSt1Lane(xaR4xMaccSt1Lane(a5, 8, 11), 9, 12)
+	a7 := xaR4xMaccSt1Lane(xaAsm(a6, cmpRi(3, 2), jcc("e", 33)), 10, 13)
+	a8 := xaR4xMaccSt1Lane(xaAsm(a7, cmpRi(3, 3), jcc("e", 33)), 11, 14)
+	a9 := xaR4xVex(
+		xaR4xVex(
+			xaR4xVex(
+				xaR4xVex(
+					xaR4xVex(xaR4xVex(xaAsm(a8, label(33)), 1, 0, 1, 0, 226, 0, 10, -1), 1, 0, 1, 1, 226, 1, 10, -1),
+					1,
+					0,
+					1,
+					0,
+					107,
+					0,
+					1,
+					-1,
+				),
+				3,
+				1,
+				1,
+				0,
+				0,
+				0,
+				0,
+				216,
+			),
+			1,
+			0,
+			1,
+			0,
+			103,
+			0,
+			0,
+			-1,
+		),
+		3,
+		1,
+		1,
+		0,
+		0,
+		0,
+		0,
+		216,
+	)
+	return xaAsm(
+		xaR4xVxmmMem(a9, true, 0, 7, 0),
+		addRi(7, 16),
+		subRi(1, 16),
+		jcc("ne", 31),
+		vzeroupper(),
+		jmp(29),
+		label(34),
+	)
+}
+
+// Emit 16-pixel AVX2 `vpshufb` + `vpmaddwd` + shift/pack/store body for packed RGB24/RGBA (`ymm2`=px0..7, `ymm3`=px8..15).
+// local
+func xaR4xMaccRgbAvxStep(acc any, mrg0 any, mb0 any, mrg1 any, mb1 any) any {
+	a0 := xaR4xVex(
+		xaR4xVex(
+			xaR4xVex(xaR4xVex(acc, 2, 0, 1, 2, 0, 0, mrg0, -1), 2, 0, 1, 2, 0, 2, mb0, -1),
+			2,
+			0,
+			1,
+			3,
+			0,
+			1,
+			mrg1,
+			-1,
+		),
+		2,
+		0,
+		1,
+		3,
+		0,
+		3,
+		mb1,
+		-1,
+	)
+	a1 := xaR4xVex(
+		xaR4xVex(
+			xaR4xVex(xaR4xVex(a0, 1, 0, 1, 0, 245, 0, 6, -1), 1, 0, 1, 2, 245, 2, 7, -1),
+			1,
+			0,
+			1,
+			1,
+			245,
+			1,
+			6,
+			-1,
+		),
+		1,
+		0,
+		1,
+		3,
+		245,
+		3,
+		7,
+		-1,
+	)
+	a2 := xaR4xVex(
+		xaR4xVex(
+			xaR4xVex(xaR4xVex(a1, 1, 0, 1, 0, 254, 0, 2, -1), 1, 0, 1, 1, 254, 1, 3, -1),
+			1,
+			0,
+			1,
+			0,
+			254,
+			0,
+			9,
+			-1,
+		),
+		1,
+		0,
+		1,
+		1,
+		254,
+		1,
+		9,
+		-1,
+	)
+	a3 := xaR4xVex(
+		xaR4xVex(
+			xaR4xVex(
+				xaR4xVex(
+					xaR4xVex(xaR4xVex(a2, 1, 0, 1, 0, 226, 0, 10, -1), 1, 0, 1, 1, 226, 1, 10, -1),
+					1,
+					0,
+					1,
+					0,
+					107,
+					0,
+					1,
+					-1,
+				),
+				3,
+				1,
+				1,
+				0,
+				0,
+				0,
+				0,
+				216,
+			),
+			1,
+			0,
+			1,
+			0,
+			103,
+			0,
+			0,
+			-1,
+		),
+		3,
+		1,
+		1,
+		0,
+		0,
+		0,
+		0,
+		216,
+	)
+	return xaR4xVxmmMem(a3, true, 0, 7, 0)
+}
+
+// Emit shared packed RGB24/BGR24 (st==3) & RGBA/BGRA (st==4) narrow-coeff header check (|c_k| <= 32767);
+// leaves base in r8, stride in r10, packed `(c0 | c1<<16)` in r0, `c2&65535` in r11; else jumps to `lfb`.
+// local
+func xaR4xMaccRgbHdr(acc any, l0 any, l1 any, l2 any, lfb any) any {
+	return xaAsm(
+		acc,
+		movRm(3, 2, 0),
+		cmpRi(3, 3),
+		jcc("ne", lfb),
+		movRm(10, 2, 48),
+		movRm(0, 2, 56),
+		cmpRr(10, 0),
+		jcc("ne", lfb),
+		movRm(0, 2, 64),
+		cmpRr(10, 0),
+		jcc("ne", lfb),
+		cmpRi(10, 3),
+		jcc("e", l0),
+		cmpRi(10, 4),
+		jcc("ne", lfb),
+		label(l0),
+		movRm(8, 6, 0),
+		movRm(9, 6, 8),
+		movRm(11, 6, 16),
+		movRr(0, 8),
+		addRi(0, 1),
+		cmpRr(9, 0),
+		jcc("ne", l1),
+		addRi(0, 1),
+		cmpRr(11, 0),
+		jcc("ne", lfb),
+		movRm(3, 2, 16),
+		movRm(0, 2, 24),
+		movRm(11, 2, 32),
+		jmp(l2),
+		label(l1),
+		movRr(0, 11),
+		addRi(0, 1),
+		cmpRr(9, 0),
+		jcc("ne", lfb),
+		addRi(0, 1),
+		cmpRr(8, 0),
+		jcc("ne", lfb),
+		movRr(8, 11),
+		movRm(3, 2, 32),
+		movRm(0, 2, 24),
+		movRm(11, 2, 16),
+		label(l2),
+		movRr(9, 3),
+		addRi(9, 32767),
+		cmpRi(9, 65534),
+		jcc("a", lfb),
+		movRr(9, 0),
+		addRi(9, 32767),
+		cmpRi(9, 65534),
+		jcc("a", lfb),
+		movRr(9, 11),
+		addRi(9, 32767),
+		cmpRi(9, 65534),
+		jcc("a", lfb),
+		andRi(0, 65535),
+		shlRi(0, 16),
+		andRi(3, 65535),
+		addRr(0, 3),
+		andRi(11, 65535),
+	)
+}
+
+// Store RGB24 (st==3, 64 B) or RGBA (st==4, 32 B) deinterleave `pshufb` masks onto `[rsp+0..]`.
+// local
+func xaR4xMaccRgbMasks(acc any, st4P any) any {
+	if alTruthy(st4P) {
+		return xaR4xSt32s(
+			xaR4xSt32s(acc, 0, 0, []any{-2147385344, -2147123196, -2146861048, -2146598900}),
+			0,
+			16,
+			[]any{-2139062270, -2139062266, -2139062262, -2139062258},
+		)
+	} else {
+		return xaR4xSt32s(
+			xaR4xSt32s(
+				xaR4xSt32s(
+					xaR4xSt32s(acc, 0, 0, []any{-2147385344, -2147188733, -2146992122, -2146795511}),
+					0,
+					16,
+					[]any{-2139062270, -2139062267, -2139062264, -2139062261},
+				),
+				0,
+				32,
+				[]any{-2147123196, -2146926585, -2146729974, -2146533363},
+			),
+			0,
+			48,
+			[]any{-2139062266, -2139062263, -2139062260, -2139062257},
+		)
+	}
+}
+
+// Emit single-pass packed RGB24 (st==3) & RGBA (st==4) 3-lane narrow-coeff AVX2 fast path (16 px/iter via vpmaddwd).
+// local
+func xaR4xMaccAvxRgb(acc any) any {
+	a0 := xaR4xMaccRgbHdr(acc, 40, 47, 41, 59)
+	a1 := xaR4xVex(
+		xaR4xVmovqXr(xaR4xVex(xaR4xVmovqXr(a0, 6, 0), 2, 0, 1, 0, 88, 6, 6, -1), 7, 11),
+		2,
+		0,
+		1,
+		0,
+		88,
+		7,
+		7,
+		-1,
+	)
+	a2 := xaR4xMaccRgbMasks(xaAsm(a1, cmpRi(10, 4), jcc("e", 44)), nil)
+	a3 := xaR4xVxmmMem(
+		xaR4xVxmmMem(xaR4xVxmmMem(xaR4xVxmmMem(a2, nil, 11, 4, 0), nil, 12, 4, 16), nil, 13, 4, 32),
+		nil,
+		14,
+		4,
+		48,
+	)
+	a4 := xaR4xVex(
+		xaR4xVex(
+			xaR4xVex(xaR4xVex(a3, 3, 0, 1, 11, 56, 11, 11, 1), 3, 0, 1, 12, 56, 12, 12, 1),
+			3,
+			0,
+			1,
+			11,
+			56,
+			13,
+			13,
+			1,
+		),
+		3,
+		0,
+		1,
+		12,
+		56,
+		14,
+		14,
+		1,
+	)
+	a5 := xaR4xVex(
+		xaR4xVxmmMem(xaR4xVxmmMem(xaAsm(a4, label(42)), nil, 2, 8, 0), nil, 4, 8, 12),
+		3,
+		0,
+		1,
+		2,
+		56,
+		2,
+		4,
+		1,
+	)
+	a6 := xaR4xVex(xaR4xVxmmMem(xaR4xVxmmMem(a5, nil, 3, 8, 24), nil, 5, 8, 32), 3, 0, 1, 3, 56, 3, 5, 1)
+	a7 := xaR4xMaccRgbMasks(
+		xaAsm(
+			xaR4xMaccRgbAvxStep(a6, 11, 12, 13, 14),
+			addRi(8, 48),
+			addRi(7, 16),
+			subRi(1, 16),
+			jcc("ne", 42),
+			vzeroupper(),
+			jmp(29),
+			label(44),
+		),
+		true,
+	)
+	a8 := xaR4xVex(
+		xaR4xVex(
+			xaR4xVxmmMem(xaR4xVxmmMem(a7, nil, 11, 4, 0), nil, 12, 4, 16),
+			3,
+			0,
+			1,
+			11,
+			56,
+			11,
+			11,
+			1,
+		),
+		3,
+		0,
+		1,
+		12,
+		56,
+		12,
+		12,
+		1,
+	)
+	a9 := xaR4xMaccRgbAvxStep(
+		xaAsm(a8, label(45), vmovdquYm(2, 8, 0), vmovdquYm(3, 8, 32)),
+		11,
+		12,
+		11,
+		12,
+	)
+	return xaAsm(
+		a9,
+		addRi(8, 64),
+		addRi(7, 16),
+		subRi(1, 16),
+		jcc("ne", 45),
+		vzeroupper(),
+		jmp(29),
+		label(59),
+	)
+}
+
+// Emit `rt_r4_macc_u8_hw(rdi=dst, rsi=ptrs, rdx=spec, rcx=cnt16, r8=mode) -> rax=0` AVX2 body (mode==2).
+// local
+func xaR4xMaccAvxBody(acc any) any {
+	a3 := xaR4xVmovqXr(
+		xaAsm(
+			xaR4xVex(xaR4xVmovqXr(xaAsm(acc, movRm(0, 2, 80)), 9, 0), 2, 0, 1, 0, 88, 9, 9, -1),
+			movRm(0, 2, 88),
+		),
+		10,
+		0,
+	)
+	as := xaR4xMaccAvxRgb(xaR4xMaccAvxSt1(a3))
+	a0 := xaR4xSt32s(
+		xaR4xSt32s(
+			xaR4xSt32s(
+				xaR4xSt32s(
+					xaR4xSt32s(
+						xaR4xSt32s(as, 0, 0, []any{100925952, 235670024, -2139062144, -2139062144}),
+						0,
+						16,
+						[]any{33685504, 101057540, 168429576, 235801612},
+					),
+					0,
+					32,
+					[]any{201851904, -2139062144, -2139062144, -2139062144},
+				),
+				0,
+				48,
+				[]any{151388928, -2139091188, -2139062144, -2139062144},
+			),
+			0,
+			64,
+			[]any{-2139062144, 84050048, -2146563320, -2139062144},
+		),
+		0,
+		80,
+		[]any{-2139062144, -2139062144, 25198720, 218760964},
+	)
+	a1 := xaR4xVxmmMem(
+		xaR4xVxmmMem(
+			xaR4xVxmmMem(
+				xaR4xVxmmMem(xaR4xVxmmMem(xaR4xVxmmMem(a0, nil, 6, 4, 0), nil, 7, 4, 16), nil, 8, 4, 32),
+				nil,
+				11,
+				4,
+				48,
+			),
+			nil,
+			12,
+			4,
+			64,
+		),
+		nil,
+		13,
+		4,
+		80,
+	)
+	a4 := xaAsm(
+		xaR4xVex(
+			xaR4xVex(
+				xaAsm(
+					a1,
+					movRm(0, 6, 0),
+					movMr(4, 96, 0),
+					movRm(0, 6, 8),
+					movMr(4, 104, 0),
+					movRm(0, 6, 16),
+					movMr(4, 112, 0),
+					movRm(0, 6, 24),
+					movMr(4, 120, 0),
+					label(1),
+				),
+				1,
+				0,
+				1,
+				0,
+				111,
+				0,
+				9,
+				-1,
+			),
+			1,
+			0,
+			1,
+			0,
+			111,
+			1,
+			9,
+			-1,
+		),
+		xorRr(9, 9),
+		label(2),
+		movRr(0, 9),
+		shlRi(0, 3),
+		addRr(0, 4),
+		movRm(11, 0, 96),
+		movRr(0, 9),
+		shlRi(0, 3),
+		addRr(0, 2),
+		movRm(10, 0, 48),
+	)
+	a5 := xaR4xMaccLoadAvx(a4)
+	a6 := xaAsm(
+		a5,
+		movRr(0, 9),
+		shlRi(0, 3),
+		addRr(0, 4),
+		movMr(0, 96, 11),
+		movRr(0, 9),
+		shlRi(0, 3),
+		addRr(0, 2),
+		movRm(0, 0, 16),
+	)
+	a7 := xaR4xVex(xaR4xVmovqXr(a6, 5, 0), 2, 0, 1, 0, 88, 5, 5, -1)
+	a8 := xaR4xVex(
+		xaR4xVex(xaR4xVex(a7, 2, 0, 1, 0, 49, 3, 2, -1), 2, 0, 1, 3, 64, 3, 5, -1),
+		1,
+		0,
+		1,
+		0,
+		254,
+		0,
+		3,
+		-1,
+	)
+	a9 := xaR4xVex(
+		xaR4xVex(
+			xaR4xVex(xaR4xVex(a8, 1, 0, 0, 4, 115, 3, 2, 8), 2, 0, 1, 0, 49, 4, 4, -1),
+			2,
+			0,
+			1,
+			4,
+			64,
+			4,
+			5,
+			-1,
+		),
+		1,
+		0,
+		1,
+		1,
+		254,
+		1,
+		4,
+		-1,
+	)
+	aa := xaAsm(a9, addRi(9, 1), movRm(0, 2, 0), cmpRr(9, 0), jcc("b", 2))
+	ab := xaR4xVex(
+		xaR4xVex(
+			xaR4xVex(
+				xaR4xVex(
+					xaR4xVex(xaR4xVex(aa, 1, 0, 1, 0, 226, 0, 10, -1), 1, 0, 1, 1, 226, 1, 10, -1),
+					1,
+					0,
+					1,
+					0,
+					107,
+					0,
+					1,
+					-1,
+				),
+				3,
+				1,
+				1,
+				0,
+				0,
+				0,
+				0,
+				216,
+			),
+			1,
+			0,
+			1,
+			0,
+			103,
+			0,
+			0,
+			-1,
+		),
+		3,
+		1,
+		1,
+		0,
+		0,
+		0,
+		0,
+		216,
+	)
+	return xaAsm(
+		xaR4xVxmmMem(ab, true, 0, 7, 0),
+		addRi(7, 16),
+		subRi(1, 16),
+		jcc("ne", 1),
+		vzeroupper(),
+		jmp(29),
+	)
+}
+
+// Emit one 4-pixel SSSE3 `pshufb` + `pmaddwd` + shift chunk from `[r8 + off]` into `dst-xmm`.
+// local
+func xaR4xMaccSseQ(acc any, dstXmm any, off any, mrg any, mb any) any {
+	a0 := xaAsm(acc, movdquXm(dstXmm, 8, off), movdqaXx(3, dstXmm))
+	a1 := xaR4xSse38(xaR4xSse38(a0, 0, dstXmm, mrg), 0, 3, mb)
+	a2 := xaR4xSse2(xaR4xSse2(a1, 245, dstXmm, 6), 245, 3, 7)
+	return xaR4xSse2(xaR4xSse2(xaR4xSse2(a2, 254, dstXmm, 3), 254, dstXmm, 9), 226, dstXmm, 10)
+}
+
+// Emit single-pass packed RGB24 (st==3) & RGBA (st==4) SSSE3 fast path (16 px/iter, mode==1 so |c_k| <= 32767).
+// local
+func xaR4xMaccSseRgb(acc any) any {
+	a0 := xaAsm(
+		xaR4xMaccRgbHdr(acc, 60, 67, 61, 69),
+		movqXr(6, 0),
+		pshufdXxi(6, 6, 0),
+		movqXr(7, 11),
+		pshufdXxi(7, 7, 0),
+		movRm(0, 2, 80),
+		movqXr(9, 0),
+		pshufdXxi(9, 9, 0),
+		movRm(0, 2, 88),
+		movqXr(10, 0),
+		cmpRi(10, 4),
+		jcc("e", 64),
+	)
+	a1 := xaAsm(
+		xaR4xMaccRgbMasks(a0, nil),
+		movdquXm(11, 4, 0),
+		movdquXm(12, 4, 16),
+		movdquXm(13, 4, 32),
+		movdquXm(14, 4, 48),
+		label(62),
+	)
+	a2 := xaR4xMaccSseQ(
+		xaR4xMaccSseQ(xaR4xMaccSseQ(xaR4xMaccSseQ(a1, 0, 0, 11, 12), 1, 12, 11, 12), 4, 24, 11, 12),
+		5,
+		32,
+		13,
+		14,
+	)
+	a3 := xaAsm(
+		xaR4xMaccRgbMasks(
+			xaAsm(
+				xaR4xSse2(xaR4xSse2(xaR4xSse2(a2, 107, 0, 1), 107, 4, 5), 103, 0, 4),
+				movdquMx(7, 0, 0),
+				addRi(8, 48),
+				addRi(7, 16),
+				subRi(1, 16),
+				jcc("ne", 62),
+				jmp(29),
+				label(64),
+			),
+			true,
+		),
+		movdquXm(11, 4, 0),
+		movdquXm(12, 4, 16),
+		label(65),
+	)
+	a4 := xaR4xMaccSseQ(
+		xaR4xMaccSseQ(xaR4xMaccSseQ(xaR4xMaccSseQ(a3, 0, 0, 11, 12), 1, 16, 11, 12), 4, 32, 11, 12),
+		5,
+		48,
+		11,
+		12,
+	)
+	return xaAsm(
+		xaR4xSse2(xaR4xSse2(xaR4xSse2(a4, 107, 0, 1), 107, 4, 5), 103, 0, 4),
+		movdquMx(7, 0, 0),
+		addRi(8, 64),
+		addRi(7, 16),
+		subRi(1, 16),
+		jcc("ne", 65),
+		jmp(29),
+		label(69),
+	)
+}
+
+// Emit SSSE3 narrow-coeff body for `rt_r4_macc_u8_hw` (mode==1, |c_k| <= 32767, 16 B/iter RGB24/RGBA + 8 B/iter generic).
+// local
+func xaR4xMaccSseBody(acc any) any {
+	a0 := xaAsm(
+		xaR4xMaccSseRgb(xaAsm(acc, label(20))),
+		movRm(0, 6, 0),
+		movMr(4, 96, 0),
+		movRm(0, 6, 8),
+		movMr(4, 104, 0),
+		movRm(0, 6, 16),
+		movMr(4, 112, 0),
+		movRm(0, 6, 24),
+		movMr(4, 120, 0),
+		movRm(0, 2, 80),
+		movqXr(9, 0),
+		pshufdXxi(9, 9, 0),
+		movRm(0, 2, 88),
+		movqXr(10, 0),
+		pxorXx(11, 11),
+		label(21),
+		movdqaXx(0, 9),
+		movdqaXx(1, 9),
+		xorRr(9, 9),
+		label(22),
+		movRr(0, 9),
+		shlRi(0, 3),
+		addRr(0, 4),
+		movRm(11, 0, 96),
+		movRr(0, 9),
+		shlRi(0, 3),
+		addRr(0, 2),
+		movRm(10, 0, 48),
+		xorRr(0, 0),
+		label(23),
+		cmpRi(10, 0),
+		jcc("e", 24),
+		cmpRi(10, 0),
+		jcc("g", 25),
+		movRr(3, 0),
+		shrRi(3, 1),
+		cmpRi(10, -4),
+		jcc("ne", 26),
+		addRr(3, 3),
+		jmp(26),
+		label(24),
+		xorRr(3, 3),
+		jmp(26),
+		label(25),
+		movRr(3, 0),
+		imulRr(3, 10),
+		label(26),
+		addRr(3, 11),
+		movzxRm8(3, 3, 0),
+		movMr8(4, 64, 3),
+		addRi(4, 1),
+		addRi(0, 1),
+		cmpRi(0, 8),
+		jcc("b", 23),
+		subRi(4, 8),
+		cmpRi(10, 0),
+		jcc("e", 27),
+		cmpRi(10, 0),
+		jcc("g", 28),
+		movRi(3, 4),
+		cmpRi(10, -4),
+		jcc("ne", 30),
+		movRi(3, 8),
+		label(30),
+		addRr(11, 3),
+		jmp(27),
+		label(28),
+		movRr(3, 10),
+		shlRi(3, 3),
+		addRr(11, 3),
+		label(27),
+		movRr(0, 9),
+		shlRi(0, 3),
+		addRr(0, 4),
+		movMr(0, 96, 11),
+		movRr(0, 9),
+		shlRi(0, 3),
+		addRr(0, 2),
+		movRm(0, 0, 16),
+		andRi(0, 65535),
+		movqXr(5, 0),
+		pshufdXxi(5, 5, 0),
+	)
+	a2 := xaR4xSse2(xaAsm(a0, movdquXm(2, 4, 64)), 96, 2, 11)
+	a3 := xaR4xSse2(xaR4xSse2(xaR4xSse2(xaAsm(a2, movdqaXx(3, 2)), 97, 3, 11), 245, 3, 5), 254, 0, 3)
+	a4 := xaR4xSse2(xaR4xSse2(xaR4xSse2(a3, 105, 2, 11), 245, 2, 5), 254, 1, 2)
+	a5 := xaAsm(a4, addRi(9, 1), movRm(0, 2, 0), cmpRr(9, 0), jcc("b", 22))
+	a6 := xaR4xSse2(xaR4xSse2(xaR4xSse2(xaR4xSse2(a5, 226, 0, 10), 226, 1, 10), 107, 0, 1), 103, 0, 0)
+	return xaAsm(xaR4xMovqMx(a6, 7, 0), addRi(7, 8), subRi(1, 8), jcc("ne", 21))
+}
+
+// Emit `rt_r4_macc_u8_hw(rdi=dst, rsi=ptrs, rdx=spec, rcx=cnt16, r8=mode) -> rax=0`.
+func xaR4xMaccU8Ir() any {
+	a0 := xaAsm(nil, label("rt_r4_macc_u8_hw"), push(3), subRi(4, 128), cmpRi(8, 2), jcc("ne", 20))
+	a1 := xaR4xMaccSseBody(xaR4xMaccAvxBody(a0))
+	return reverse(xaAsm(a1, label(29), xorRr(0, 0), addRi(4, 128), pop(3), ret()))
 }
 

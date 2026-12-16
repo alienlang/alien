@@ -1979,40 +1979,10 @@ xa_mod_all_proper_pairs_p(Xs) ->
 %% macro-template flow.
 % local
 xa_mfl_consume_p(Hn) ->
-    ((Hn =:= "equal") orelse
-        (Hn =:= "eq") orelse
-        (Hn =:= "null") orelse
-        (Hn =:= "not") orelse
-        (Hn =:= "pairp") orelse
-        (Hn =:= "symbolp") orelse
-        (Hn =:= "numberp") orelse
-        (Hn =:= "stringp") orelse
-        (Hn =:= "atom") orelse
-        (Hn =:= "length") orelse
-        (Hn =:= "len") orelse
-        (Hn =:= "has") orelse
-        (Hn =:= "map-has") orelse
-        (Hn =:= "str") orelse
-        (Hn =:= "cat") orelse
-        (Hn =:= "format-sexp") orelse
-        (Hn =:= "error") orelse
-        (Hn =:= "=") orelse
-        (Hn =:= "<") orelse
-        (Hn =:= ">") orelse
-        (Hn =:= "<=") orelse
-        (Hn =:= ">=") orelse
-        (Hn =:= "+") orelse
-        (Hn =:= "-") orelse
-        (Hn =:= "*") orelse
-        (Hn =:= "/") orelse
-        (Hn =:= "mod") orelse
-        (Hn =:= "fx=") orelse
-        (Hn =:= "fx<") orelse
-        (Hn =:= "fx>") orelse
-        (Hn =:= "fx<=") orelse
-        (Hn =:= "fx>=") orelse
-        (Hn =:= "fx+") orelse
-        (Hn =:= "fx-")).
+    xa_set_has(
+        Hn,
+        " equal eq null not pairp symbolp numberp stringp atom length len has map-has str cat format-sexp error = < > <= >= + - * / mod fx= fx< fx> fx<= fx>= fx+ fx- "
+    ).
 
 %% results are (parts of) their arguments: the arguments flow when the call's value does
 % local
@@ -3444,18 +3414,10 @@ xa_mtp_expr_tp(F, Sc, Mlex, Env, Tpset) ->
                 false -> case al_null(is_atom(al_car(F))) of
                     true -> xa_mtp_list(F, Sc, Mlex, Env, Tpset);
                     false -> Hn = string:lowercase(al_str(al_car(F))),
-                    case ((Hn =:= "quote") orelse
-                        (Hn =:= "__xa_vec_lit") orelse
-                        (Hn =:= "quasiquote") orelse
-                        (Hn =:= "unquote") orelse
-                        (Hn =:= "unquote-splicing") orelse
-                        (Hn =:= "struct") orelse
-                        (Hn =:= "defstruct") orelse
-                        (Hn =:= "data") orelse
-                        (Hn =:= "type") orelse
-                        (Hn =:= "module") orelse
-                        (Hn =:= "import") orelse
-                        (Hn =:= "export")) of
+                    case al_truthy(xa_set_has(
+                        Hn,
+                        " quote __xa_vec_lit quasiquote unquote unquote-splicing struct defstruct data type module import export "
+                    )) of
                         true -> xa_mtp_opaque(F, Mlex, Env);
                         false -> case ((Hn =:= "let") orelse (Hn =:= "let*") orelse (Hn =:= "par-let")) of
                             true -> xa_mtp_let(F, Sc, Mlex, Env, Tpset);
@@ -3741,27 +3703,10 @@ xa_mod_rw_expr_eval(Expr, Lex, Env, Kstk) ->
                                                                 true -> xa_mod_rw_expr_eval(al_car(Args), Lex, Env, al_cons([6, Hd, al_cdr(Args), Lex], Kstk));
                                                                 false -> case ((Hn =:= "recv-match") andalso al_truthy(xa_mod_all_proper_pairs_p(Args))) of
                                                                     true -> xa_mod_rw_expr_matchcls(Args, true, Lex, Env, al_cons([1, [Hd]], Kstk));
-                                                                    false -> case ((Hn =:= "if") orelse
-                                                                        (Hn =:= "and") orelse
-                                                                        (Hn =:= "or") orelse
-                                                                        (Hn =:= "progn") orelse
-                                                                        (Hn =:= "__xa_while") orelse
-                                                                        (Hn =:= "catch-return") orelse
-                                                                        (Hn =:= "return-val") orelse
-                                                                        (Hn =:= "values") orelse
-                                                                        (Hn =:= "with-arena") orelse
-                                                                        (Hn =:= "let") orelse
-                                                                        (Hn =:= "let*") orelse
-                                                                        (Hn =:= "par-let") orelse
-                                                                        (Hn =:= "mv-let") orelse
-                                                                        (Hn =:= "bind") orelse
-                                                                        (Hn =:= "lambda") orelse
-                                                                        (Hn =:= "case") orelse
-                                                                        (Hn =:= "cond") orelse
-                                                                        (Hn =:= "match") orelse
-                                                                        (Hn =:= "recv-match") orelse
-                                                                        (Hn =:= "future") orelse
-                                                                        (Hn =:= "->>")) of
+                                                                    false -> case al_truthy(xa_set_has(
+                                                                        Hn,
+                                                                        " if and or progn __xa_while catch-return return-val values with-arena let let* par-let mv-let bind lambda case cond match recv-match future ->> "
+                                                                    )) of
                                                                         true -> xa_mod_rw_expr_list(Args, Lex, Env, al_cons([1, [Hd]], Kstk));
                                                                         false -> case ((Hn =:= "pack-dyn") andalso (is_list(Args) andalso Args =/= [])) of
                                                                             true -> xa_mod_rw_expr_list(

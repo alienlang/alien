@@ -4995,24 +4995,10 @@ func xaAirM4bO1TrapfreeInstsP(insts any, i any, n any, vt any) any {
 		op := alStr(xaAirInstOp(ins))
 		args := xaAirInstArgs(ins)
 		ok := func() any {
-			if (alEqual(op, "h.const") ||
-				alEqual(op, "h.f64.box") ||
-				alEqual(op, "h.null?") ||
-				alEqual(op, "h.truthy?") ||
-				alEqual(op, "h.eq") ||
-				alEqual(op, "h.fx.add") ||
-				alEqual(op, "h.fx.sub") ||
-				alEqual(op, "h.fx.mul") ||
-				alEqual(op, "h.fx.and") ||
-				alEqual(op, "h.fx.or") ||
-				alEqual(op, "h.fx.xor") ||
-				alEqual(op, "h.fx.shl") ||
-				alEqual(op, "h.fx.shr") ||
-				alEqual(op, "h.fx.lt") ||
-				alEqual(op, "h.fx.le") ||
-				alEqual(op, "h.fx.gt") ||
-				alEqual(op, "h.fx.ge") ||
-				alEqual(op, "h.fx.eq")) {
+			if alTruthy(xaSetHas(
+				op,
+				" h.const h.f64.box h.null? h.truthy? h.eq h.fx.add h.fx.sub h.fx.mul h.fx.and h.fx.or h.fx.xor h.fx.shl h.fx.shr h.fx.lt h.fx.le h.fx.gt h.fx.ge h.fx.eq ",
+			)) {
 				return true
 			} else if (alEqual(op, "h.f64.unbox") && pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("var"))) {
 				v := xaAirVOpArg1(alHead(args))
@@ -5035,20 +5021,10 @@ func xaAirM4bO1TrapfreeInstsP(insts any, i any, n any, vt any) any {
 				alEqual(xaAirVOpArg1(nth(1, args)), "__xa_sv")) {
 				return true
 			} else if (alEqual(op, "call.rt") && pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym"))) {
-				rtn := alStr(xaAirVOpArg1(alHead(args)))
-				return (alEqual(rtn, "rt_b_f64_add") ||
-					alEqual(rtn, "rt_b_f64_sub") ||
-					alEqual(rtn, "rt_b_f64_mul") ||
-					alEqual(rtn, "rt_b_f64_div") ||
-					alEqual(rtn, "rt_b_f64_sqrt") ||
-					alEqual(rtn, "rt_b_f64_floor") ||
-					alEqual(rtn, "rt_b_f64_ceil") ||
-					alEqual(rtn, "rt_b_f64_trunc") ||
-					alEqual(rtn, "rt_b_f64_lt") ||
-					alEqual(rtn, "rt_b_f64_gt") ||
-					alEqual(rtn, "rt_b_f64_eq") ||
-					alEqual(rtn, "rt_b_null") ||
-					alEqual(rtn, "rt_b_eq"))
+				return xaSetHas(
+					alStr(xaAirVOpArg1(alHead(args))),
+					" rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq rt_b_null rt_b_eq ",
+				)
 			} else {
 				return nil
 			}

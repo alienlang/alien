@@ -1839,96 +1839,9 @@ pub fn xa_air_l_let_bind_name(b: Val) -> Val {
 
 /// Recognize special forms that are lowered structurally rather than called as ordinary functions or `->>` steps.
 pub fn xa_air_l_special_form_p(hn: Val) -> Val {
-    (
-        (hn == "quote") ||
-        (
-            (hn == "__xa_vec_lit") ||
-            (
-                (hn == "__xa_uniq") ||
-                (
-                    (hn == "__xa_while") ||
-                    (
-                        (hn == "__xa_setq") ||
-                        (
-                            (hn == "__xa_raw_f64_struct") ||
-                            (
-                                (hn == "__xa_raw_f64_ref") ||
-                                (
-                                    (hn == "__xa_raw_i64_struct") ||
-                                    (
-                                        (hn == "__xa_raw_i64_ref") ||
-                                        (
-                                            (hn == "__xa_plain_vec_p") ||
-                                            (
-                                                (hn == "__xa_raw_f64_struct_p") ||
-                                                (
-                                                    (hn == "__xa_raw_i64_struct_p") ||
-                                                    (
-                                                        (hn == "__xa_lam_ret") ||
-                                                        (
-                                                            (hn == "lambda") ||
-                                                            (
-                                                                (hn == "->>") ||
-                                                                (
-                                                                    (hn == "progn") ||
-                                                                    (
-                                                                        (hn == "let") ||
-                                                                        (
-                                                                            (hn == "let*") ||
-                                                                            (
-                                                                                (hn == "if") ||
-                                                                                (
-                                                                                    (hn == "cond") ||
-                                                                                    (
-                                                                                        (hn == "case") ||
-                                                                                        (
-                                                                                            (hn == "and") ||
-                                                                                            (
-                                                                                                (hn == "or") ||
-                                                                                                (
-                                                                                                    (hn == "values") ||
-                                                                                                    (
-                                                                                                        (hn == "mv-let") ||
-                                                                                                        (
-                                                                                                            (hn == "bind") ||
-                                                                                                            (
-                                                                                                                (hn == "with-arena") ||
-                                                                                                                (
-                                                                                                                    (hn == "catch-return") ||
-                                                                                                                    (
-                                                                                                                        (hn == "return-val") ||
-                                                                                                                        (
-                                                                                                                            (hn == "def") ||
-                                                                                                                            ((hn == "def-") || ((hn == "defun") || ((hn == "defun-local") || (hn == "export"))))
-                                                                                                                        )
-                                                                                                                    )
-                                                                                                                )
-                                                                                                            )
-                                                                                                        )
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    xa_set_has(
+        hn,
+        " quote __xa_vec_lit __xa_uniq __xa_while __xa_setq __xa_raw_f64_struct __xa_raw_f64_ref __xa_raw_i64_struct __xa_raw_i64_ref __xa_plain_vec_p __xa_raw_f64_struct_p __xa_raw_i64_struct_p __xa_lam_ret lambda ->> progn let let* if cond case and or values mv-let bind with-arena catch-return return-val def def- defun defun-local export "
     )
 }
 
@@ -3003,20 +2916,10 @@ pub fn xa_air_l_exact_mv_loop(stk: Val, n: Val, fn_ret_map: Val, sigs: Val, exac
         } else {
             let hn = symbol_to_string(head(e));
             let args = tail(e);
-            if ((hn == "quote") ||
-                (hn == "lambda") ||
-                (hn == "values") ||
-                (hn == "__xa_vec_lit") ||
-                (hn == "__xa_while") ||
-                (hn == "__xa_setq") ||
-                (hn == "__xa_raw_f64_struct") ||
-                (hn == "__xa_raw_f64_ref") ||
-                (hn == "__xa_raw_i64_struct") ||
-                (hn == "__xa_raw_i64_ref") ||
-                (hn == "__xa_plain_vec_p") ||
-                (hn == "__xa_raw_f64_struct_p") ||
-                (hn == "__xa_raw_i64_struct_p") ||
-                (hn == "__xa_lam_ret")) {
+            if al_truthy(&(xa_set_has(
+                hn,
+                " quote lambda values __xa_vec_lit __xa_while __xa_setq __xa_raw_f64_struct __xa_raw_f64_ref __xa_raw_i64_struct __xa_raw_i64_ref __xa_plain_vec_p __xa_raw_f64_struct_p __xa_raw_i64_struct_p __xa_lam_ret "
+            ))) {
                 xa_air_l_exact_mv_loop(rem, n, fn_ret_map, sigs, exact_m)
             } else if (hn == "__xa_uniq") {
                 xa_air_l_exact_mv_loop((if pairp(tail(args)) { cons(vec![sym("tail"), nth(1, args), env, None], rem) } else { rem }), n, fn_ret_map, sigs, exact_m)

@@ -811,90 +811,16 @@ func xaAirOptLSbposRtPureP(_ rtn: Any?) -> Any? {
 
 /// Allowlist of non-call AIR-L/AIR-H instructions that cannot mutate TC[sandbox] (all stores/calls clear by default).
 func xaAirOptLSbposSafeOpP(_ op: Any?) -> Any? {
-    if Int64(op.count) < 3 {
-        return nil
-    } else {
-        let c0 = charCodeAt(op, 0)
-        let c2 = charCodeAt(op, 2)
-        if c0 == 104 {
-            return (op == "h.const" || op == "h.refine" || op == "h.check" || op == "h.is" || op == "h.copy")
-        } else if !(c0 == 108) {
-            return nil
-        } else if c2 == 97 {
-            return (op == "l.add" || op == "l.add.ovf" || op == "l.and" || op == "l.alloc")
-        } else if c2 == 98 {
-            return (op == "l.bits.f64" || op == "l.bitcast" || op == "l.bswap")
-        } else if c2 == 99 {
-            return (op == "l.copy" ||
-                op == "l.clz" ||
-                op == "l.ctz" ||
-                op == "l.cvt.f64.f32" ||
-                op == "l.cvt.f32.f64" ||
-                op == "l.cvt.f64.i64" ||
-                op == "l.cvt.i64.f64")
-        } else if c2 == 101 {
-            return op == "l.eq"
-        } else if c2 == 102 {
-            return (op == "l.fix.word" ||
-                op == "l.fadd" ||
-                op == "l.fsub" ||
-                op == "l.fmul" ||
-                op == "l.fdiv" ||
-                op == "l.feq" ||
-                op == "l.flt" ||
-                op == "l.fle" ||
-                op == "l.fgt" ||
-                op == "l.fge" ||
-                op == "l.fne" ||
-                op == "l.f64.to.i64" ||
-                op == "l.f64.bits" ||
-                op == "l.fmin" ||
-                op == "l.fmax" ||
-                op == "l.fcmp" ||
-                op == "l.fsqrt" ||
-                op == "l.ffloor" ||
-                op == "l.fceil" ||
-                op == "l.ftrunc" ||
-                op == "l.fma" ||
-                op == "l.fmsub")
-        } else if c2 == 103 {
-            return (op == "l.gt" || op == "l.ge")
-        } else if c2 == 105 {
-            return (op == "l.i64.to.ptr" || op == "l.i64.to.f64")
-        } else if c2 == 108 {
-            return (op == "l.load" || op == "l.loadx" || op == "l.load.imm" || op == "l.lt" || op == "l.le")
-        } else if c2 == 109 {
-            return (op == "l.mul" || op == "l.mul.ovf" || op == "l.memcpy")
-        } else if c2 == 110 {
-            return (op == "l.ne" || op == "l.neg" || op == "l.not" || op == "l.nop")
-        } else if c2 == 111 {
-            return op == "l.or"
-        } else if c2 == 112 {
-            return (op == "l.ptr.to.i64" || op == "l.popcnt")
-        } else if c2 == 115 {
-            return (op == "l.sub" ||
-                op == "l.sub.ovf" ||
-                op == "l.shl" ||
-                op == "l.shr" ||
-                op == "l.sar" ||
-                op == "l.select" ||
-                op == "l.sext" ||
-                op == "l.store" ||
-                op == "l.storex")
-        } else if c2 == 116 {
-            return (op == "l.tag" || op == "l.tc.load" || op == "l.trunc")
-        } else if c2 == 117 {
-            return (op == "l.untag" || op == "l.ult" || op == "l.ule" || op == "l.ugt" || op == "l.uge")
-        } else if c2 == 118 {
-            return op == "l.val.bits"
-        } else if c2 == 120 {
-            return op == "l.xor"
-        } else if c2 == 122 {
-            return op == "l.zext"
-        } else {
-            return nil
-        }
-    }
+    return (stringp(op) &&
+        Int64(op.count) >= 3 &&
+        ({
+            let c0 = charCodeAt(op, 0)
+            return (c0 == 108 || c0 == 104)
+        }()) &&
+        (xaSetHas(
+            op,
+            " h.const h.refine h.check h.is h.copy l.add l.add.ovf l.and l.alloc l.bits.f64 l.bitcast l.bswap l.copy l.clz l.ctz l.cvt.f64.f32 l.cvt.f32.f64 l.cvt.f64.i64 l.cvt.i64.f64 l.eq l.fix.word l.fadd l.fsub l.fmul l.fdiv l.feq l.flt l.fle l.fgt l.fge l.fne l.f64.to.i64 l.f64.bits l.fmin l.fmax l.fcmp l.fsqrt l.ffloor l.fceil l.ftrunc l.fma l.fmsub l.gt l.ge l.i64.to.ptr l.i64.to.f64 l.load l.loadx l.load.imm l.lt l.le l.mul l.mul.ovf l.memcpy l.ne l.neg l.not l.nop l.or l.ptr.to.i64 l.popcnt l.sub l.sub.ovf l.shl l.shr l.sar l.select l.sext l.store l.storex l.tag l.tc.load l.trunc l.untag l.ult l.ule l.ugt l.uge l.val.bits l.xor l.zext "
+        )) != nil)
 }
 
 /// True when an instruction is a canonical unindexed `(l.tc.load (type i64) (sym sandbox))` with no special attrs.

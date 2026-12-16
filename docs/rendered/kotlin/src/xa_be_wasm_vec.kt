@@ -320,7 +320,22 @@ fun xaBeWasmInitHeapPages(mc: Any?): Any? {
     val hB = if (useH != null) if (numberp(nb)) nb else 4194304L else 0L
     val sB = if (useS != null) if ((xaBeWasmO(mc, "embedded")) != null) 4096L else 135168L else 0L
     val cm = mc["cmod"]
-    val syms = if (!(useS != null)) null else if (mc.containsKey("live-syms")) mc["live-syms"] else if (cm == null) null else xaCmodXcmsymord(cm)
+    val syms = run {
+        when {
+            !(useS != null) -> {
+                null
+            }
+            mc.containsKey("live-syms") -> {
+                mc["live-syms"]
+            }
+            cm == null -> {
+                null
+            }
+            else -> {
+                xaCmodXcmsymord(cm)
+            }
+        }
+    }
     val slabB = if (useS != null) xaBeWasmInitSymSlabBytes(syms, 0L) else 0L
     val nurP = if (hB <= 0L) 0L else (hB + 65535L) / 65536L
     val symP = if (sB <= 0L) 0L else (sB + 65535L) / 65536L
@@ -1407,47 +1422,14 @@ private fun xaBeWasmCapsRtName(nm: Any?, m: Any?): Any? {
         val m12b = if (nm == "rt_b_spawn" || nm == "rt_b_self" || nm == "rt_b_make_pid") (m12 + ("has-pid" to true)) else m12
         val m13 = if ((xaBeWasmStrHasP(nm, "wire_dec")) != null) xaBeWasmCapsAllSubtypes(m12b) else m12b
         if ((xaBeWasmStrHasP(nm, "big")) != null ||
-            nm == "rt_cstr_to_num" ||
-            nm == "rt_i64_to_val" ||
-            nm == "rt_u64_to_val" ||
-            nm == "rt_w1d_u64_to_val" ||
-            nm == "rt_w1d_i64_to_val" ||
-            nm == "rt_w1d_i128_to_val" ||
             (xaBeWasmStrHasP(nm, "rt_b_u64")) != null ||
-            nm == "rt_w1d_raws_at" ||
-            nm == "rt_add2" ||
-            nm == "rt_sub2" ||
-            nm == "rt_mul2" ||
-            nm == "rt_div2" ||
-            nm == "rt_mod2" ||
-            nm == "rt_add2_fold" ||
-            nm == "rt_sub2_fold" ||
-            nm == "rt_mul2_fold" ||
-            nm == "rt_neg" ||
-            nm == "rt_b_add" ||
-            nm == "rt_b_sub" ||
-            nm == "rt_b_mul" ||
-            nm == "rt_b_int" ||
-            nm == "rt_b_string_to_number" ||
-            nm == "rt_b_f64_to_int" ||
-            nm == "rt_b_f64_to_bits" ||
-            nm == "rt_b_sys_time_ns" ||
-            nm == "rt_b_bytes_u64_at" ||
-            nm == "rt_b_bytes_i64_at" ||
-            nm == "rt_b_bytes_xxh64" ||
-            nm == "rt_b_i32_vec_sum" ||
-            nm == "rt_b_i32_vec_dot" ||
-            nm == "rt_vref_i64s" ||
-            nm == "rt_ext_bytes_u64_at" ||
-            nm == "rt_ext_bytes_i64_at" ||
             (xaBeWasmStrHasP(nm, "parse_lisp")) != null ||
             (xaBeWasmStrHasP(nm, "wire_dec")) != null ||
-            nm == "rt_ffi_i64_to_val" ||
-            nm == "rt_ffi_u64_to_val" ||
-            nm == "rt_ffi_read_i64" ||
-            nm == "rt_ffi_read_u64" ||
-            nm == "rt_ffi_read_u64_be" ||
-            (xaBeWasmStrHasP(nm, "i64_vec")) != null) {
+            (xaBeWasmStrHasP(nm, "i64_vec")) != null ||
+            (xaSetHas(
+                nm,
+                " rt_cstr_to_num rt_i64_to_val rt_u64_to_val rt_w1d_u64_to_val rt_w1d_i64_to_val rt_w1d_i128_to_val rt_w1d_raws_at rt_add2 rt_sub2 rt_mul2 rt_div2 rt_mod2 rt_add2_fold rt_sub2_fold rt_mul2_fold rt_neg rt_b_add rt_b_sub rt_b_mul rt_b_int rt_b_string_to_number rt_b_f64_to_int rt_b_f64_to_bits rt_b_sys_time_ns rt_b_bytes_u64_at rt_b_bytes_i64_at rt_b_bytes_xxh64 rt_b_i32_vec_sum rt_b_i32_vec_dot rt_vref_i64s rt_ext_bytes_u64_at rt_ext_bytes_i64_at rt_ffi_i64_to_val rt_ffi_u64_to_val rt_ffi_read_i64 rt_ffi_read_u64 rt_ffi_read_u64_be "
+            )) != null) {
             return (m13 + ("has-big" to true))
         } else {
             return m13

@@ -5219,25 +5219,30 @@ function xaAirOptLvTryLoop(fn, fx, lp, iv) {
               return xaAirOptLvSTry(fn, fx, lp, iv);
             }
           } else {
-            const s5 = (al_truthy(closedTrap) ? xaAirOptLvMatchIntMm(lp, iv, fx) : null);
-            if ((!(s5 === null))) {
-              return xaAirOptLvEmitIntMm(fn, fx, lp, iv, s5);
+            const s4b = (al_truthy(closed) ? xaAirOptLvTryU8Mred(fn, fx, lp, iv) : null);
+            if ((!(s4b === null))) {
+              return s4b;
             } else {
-              const s6 = (al_truthy(closed) ? xaAirOptLvMatchFltMm(lp, iv, fx) : null);
-              if ((!(s6 === null))) {
-                return xaAirOptLvEmitFltMm(fn, fx, lp, iv, s6);
+              const s5 = (al_truthy(closedTrap) ? xaAirOptLvMatchIntMm(lp, iv, fx) : null);
+              if ((!(s5 === null))) {
+                return xaAirOptLvEmitIntMm(fn, fx, lp, iv, s5);
               } else {
-                const s6b = (al_truthy(closed) ? xaAirOptLvTryF64Red(fn, fx, lp, iv) : null);
-                if ((!(s6b === null))) {
-                  return s6b;
+                const s6 = (al_truthy(closed) ? xaAirOptLvMatchFltMm(lp, iv, fx) : null);
+                if ((!(s6 === null))) {
+                  return xaAirOptLvEmitFltMm(fn, fx, lp, iv, s6);
                 } else {
-                  const s7 = ((al_truthy(closed) && (!al_truthy(noMap))) ? xaAirOptLvMatchMap(lp, iv, fx) : null);
-                  if ((!(s7 === null))) {
-                    return xaAirOptLvEmitMap(fn, fx, lp, iv, s7);
-                  } else if (al_truthy(noMap)) {
-                    return null;
+                  const s6b = (al_truthy(closed) ? xaAirOptLvTryF64Red(fn, fx, lp, iv) : null);
+                  if ((!(s6b === null))) {
+                    return s6b;
                   } else {
-                    return xaAirOptLvSTry(fn, fx, lp, iv);
+                    const s7 = ((al_truthy(closed) && (!al_truthy(noMap))) ? xaAirOptLvMatchMap(lp, iv, fx) : null);
+                    if ((!(s7 === null))) {
+                      return xaAirOptLvEmitMap(fn, fx, lp, iv, s7);
+                    } else if (al_truthy(noMap)) {
+                      return null;
+                    } else {
+                      return xaAirOptLvSTry(fn, fx, lp, iv);
+                    }
                   }
                 }
               }
