@@ -11,7 +11,7 @@
           toks-src skip-expr parse-params arrow-paren? incdec-at? skip-semi match-close strip-markup elem-attr-key vm-global? body-end skip-block try-shape-err for-header-scan for-clause-ok?
           skip-optional-tail handler-call-source query-dom-keys restore-bindings bind-args join-displays list-wrap
           member-dot? member-args function-end
-          fg-dig? fg-ws? fg-skip-ws fg-trim js-skip-ws num-prefix radix-literal int-prefix nat-floor nat-ceil nat-pow jp-str jp-ws jp-number jp-slots quote-go
+          fg-dig? fg-ws? fg-skip-ws fg-trim js-skip-ws num-prefix radix-literal int-prefix int-prefix-radix nat-floor nat-ceil nat-pow jp-str jp-ws jp-number jp-slots quote-go
           template-end template-piece-end substitution-end decode-template template-check-work repeat-count-valid?
           StringResult Text Texts Count Flag ScanFlag Oversize string-method number-method relative-index bounded-index)
 
@@ -872,23 +872,27 @@
                (x (f64 (sub s a e))))
           (cons (if (and (> a i) (= (byte s i) 45)) (f64* -1.0 x) x) e)))))
 
-  ;; Numeric value of ASCII digit byte b in base r (2, 8, 10, 16), or -1 when invalid.
+  ;; Numeric value of ASCII digit byte b in base r (2..36), or -1 when invalid.
   (def- radix-dig ((b i64) (r i64)) -> i64
     (let ((d (cond
                ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
-               ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
-               ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+               ((and (fx>= b 65) (fx<= b 90)) (fx- b 55))
+               ((and (fx>= b 97) (fx<= b 122)) (fx- b 87))
                (t -1))))
       (if (and (fx>= d 0) (fx< d r)) d -1)))
 
-  ;; Accumulate radix-r digits of s[i, n) into exact int acc, freezing growth past 1100 significant digits (> 2^1024).
+  ;; Significant-digit freeze threshold per radix so r^cap > 2^1024 (exact +Infinity in f64) without huge BigInts.
+  (def- radix-sig-cap ((r i64)) -> i64
+    (cond ((fx<= r 4) 1100) ((fx<= r 10) 450) (t 320)))
+
+  ;; Accumulate radix-r digits of s[i, n) into exact int acc, freezing growth past radix-sig-cap (> 2^1024).
   (def- radix-run ((s str) (i i64) (n i64) (r i64) (acc int) (sig i64)) -> (pair f64 i64)
     (if (fx>= i n)
       (cons (f64 acc) i)
       (let ((d (radix-dig (byte s i) r)))
         (cond
           ((fx< d 0) (cons (f64 acc) i))
-          ((or (fx>= sig 1100) (and (fx= sig 0) (fx= d 0)))
+          ((or (fx>= sig (radix-sig-cap r)) (and (fx= sig 0) (fx= d 0)))
            (radix-run s (fx+ i 1) n r acc sig))
           (t (radix-run s (fx+ i 1) n r (+ (* acc r) d) (fx+ sig 1)))))))
 
@@ -909,18 +913,27 @@
             (let ((res (radix-run s (fx+ a 2) b r 0 0)))
               (if (fx= (cdr res) b) (cons (car res) t) (cons 0.0 nil))))))))
 
-  ;; Leading integer prefix of s after whitespace (`parseInt` grammar: optional sign, `0x`/`0X` hex or base-10).
+  ;; Leading integer prefix of s after whitespace per ECMA-262 parseInt(s, radix): radix 0 auto-detects 0x/0X -> 16 else 10;
+  ;; explicit radix outside 2..36 yields NaN; 0x/0X prefix is stripped only for radix 0 or 16.
+  (def int-prefix-radix ((s str) (i0 i64) (n i64) (radix i64)) -> (pair f64 i64)
+    (if (and (not (fx= radix 0)) (or (fx< radix 2) (fx> radix 36)))
+      (cons (f64/ 0.0 0.0) -1)
+      (let* ((i (js-skip-ws s i0 n))
+             (neg (and (fx< i n) (fx= (byte s i) 45)))
+             (a (if (and (fx< i n) (or neg (fx= (byte s i) 43))) (fx+ i 1) i))
+             (strip-0x? (and (or (fx= radix 0) (fx= radix 16))
+                             (fx< (fx+ a 1) n) (fx= (byte s a) 48)
+                             (or (fx= (byte s (fx+ a 1)) 120) (fx= (byte s (fx+ a 1)) 88))))
+             (r (cond ((not (fx= radix 0)) radix) (strip-0x? 16) (t 10)))
+             (st (if strip-0x? (fx+ a 2) a))
+             (p (radix-run s st n r 0 0)))
+        (if (fx= (cdr p) st)
+          (cons (f64/ 0.0 0.0) -1)
+          (cons (if neg (f64* -1.0 (car p)) (car p)) (cdr p))))))
+
+  ;; Leading integer prefix of s after whitespace with default radix 0 (auto-detects 0x/0X hex or base-10).
   (def int-prefix ((s str) (i0 i64) (n i64)) -> (pair f64 i64)
-    (let* ((i (js-skip-ws s i0 n))
-           (neg (and (fx< i n) (fx= (byte s i) 45)))
-           (a (if (and (fx< i n) (or neg (fx= (byte s i) 43))) (fx+ i 1) i))
-           (hex? (and (fx< (fx+ a 1) n) (fx= (byte s a) 48)
-                      (or (fx= (byte s (fx+ a 1)) 120) (fx= (byte s (fx+ a 1)) 88))))
-           (st (if hex? (fx+ a 2) a))
-           (p (radix-run s st n (if hex? 16 10) 0 0)))
-      (if (fx= (cdr p) st)
-        (cons (f64/ 0.0 0.0) -1)
-        (cons (if neg (f64* -1.0 (car p)) (car p)) (cdr p)))))
+    (int-prefix-radix s i0 n 0))
 
   ;; floor / ceil of x (identity outside the exact-integer range; preserves -0.0 sign).
   (def nat-floor ((x f64)) -> f64
