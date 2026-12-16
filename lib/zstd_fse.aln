@@ -58,18 +58,18 @@
                 ((not wide) (values -2 p))
                 (t (values (fx- (if (fx>= word half) (fx- word short) word) 1) (fx+ p 1))))))))
 
-  ;; Finishes exactly at the probability sum, rejecting truncated or singleton distributions.
-  (def- normalized ((s str) (end i64) (bit i64) (left i64) (i i64) (max i64) (live i64)
+  ;; Finishes exactly at the probability sum, rejecting truncated distributions (and singletons when min-live > 1).
+  (def- normalized ((s str) (end i64) (bit i64) (left i64) (i i64) (max i64) (live i64) (min-live i64)
                      (counts !i32-vec)) -> (values i64 i32-vec)
     (cond
-      ((fx= left 0) (values (if (fx>= live 2) (fxshr (fx+ bit 7) 3) -1) counts))
+      ((fx= left 0) (values (if (fx>= live min-live) (fxshr (fx+ bit 7) 3) -1) counts))
       ((fx>= i max) (values -1 counts))
       (t (bind ((v i64) (p i64)) (probability s end bit left)
            (cond ((or (fx< v -1) (fx> v left)) (values -1 counts))
                  ((fx= v 0)
                   (bind ((next i64) (q i64)) (zeros s end p (fx+ i 1) max)
-                    (if (fx< next 0) (values -1 counts) (normalized s end q left next max live counts))))
-                 (t (normalized s end p (fx- left (if (fx< v 0) 1 v)) (fx+ i 1) max (fx+ live 1)
+                    (if (fx< next 0) (values -1 counts) (normalized s end q left next max live min-live counts))))
+                 (t (normalized s end p (fx- left (if (fx< v 0) 1 v)) (fx+ i 1) max (fx+ live 1) min-live
                                 (i32-vec-set counts i v))))))))
 
   ;; Counts cells reserved at the top before starting the positive-frequency spread.
@@ -176,7 +176,7 @@
       (let ((lg (fx+ 5 (fxand (byte s p) 15))))
         (if (fx> lg max-log) (values (no-fse) -1)
           (bind ((next i64) (counts i32-vec))
-            (normalized s end (fx+ (fxshl p 3) 4) (fxshl 1 lg) 0 symbols 0 (i32-vec-make symbols 0))
+            (normalized s end (fx+ (fxshl p 3) 4) (fxshl 1 lg) 0 symbols 0 (if (fx< kind 0) 2 1) (i32-vec-make symbols 0))
             (if (fx< next 0) (values (no-fse) -1) (values (build counts lg kind) next)))))))
 
   ;; Huffman weight decoding uses plain symbol and transition fields.
