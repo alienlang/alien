@@ -13,7 +13,7 @@
 ;;; position right after the body's last non-alignment instruction: the text bytes are decoded from the bound start
 ;;; label (x86-64 with the `-g` length decoder, AArch64 one word per instruction) up to the next owner, and the tail
 ;;; must be exactly the emitters' alignment fill for that position (x86-64 `xa-push-nops-raw` NOPs or `align8` zero
-;;; bytes; AArch64 `nop` words or zero words), so a record never covers fill and never stops inside an instruction.
+;;; bytes; AArch64 `nop` words), so a record never covers fill and never stops inside an instruction.
 ;;; An export whose extents cannot be derived exactly gets no record, which the qualification gate rejects.
 ;;;
 ;;; The per-PC unwind descriptors of `src/xa_be_leaf_unwind.aln` travel separately in ObjBundle field 17 and reach the
@@ -56,12 +56,12 @@
 (def xa-be-leaf-gm-nopw-p (text p b)
   (cond ((fx>= p b) t) ((fx= (xa-be-leaf-gm-w text p) 3573751839) (xa-be-leaf-gm-nopw-p text (fx+ p 4) b)) (t nil)))
 
-;; True when words [p, b) are exactly an AArch64 alignment fill for position p: `align32` `nop` words, or
-;; `align8` / `align16` zero words. A zero-length gap is fill.
+;; True when words [p, b) are exactly an AArch64 alignment fill for position p: `align8`/`align16`/`align32`
+;; `nop` words. A zero-length gap is fill.
 (def xa-be-leaf-gm-a64-fill-p (text p b)
   (or (fx= p b)
-      (and (fx= (xa-be-leaf-gm-up p 32) b) (xa-be-leaf-gm-nopw-p text p b))
-      (and (or (fx= (xa-be-leaf-gm-up p 8) b) (fx= (xa-be-leaf-gm-up p 16) b)) (xa-be-leaf-gm-zeros-p text p b))))
+      (and (or (fx= (xa-be-leaf-gm-up p 8) b) (fx= (xa-be-leaf-gm-up p 16) b) (fx= (xa-be-leaf-gm-up p 32) b))
+           (xa-be-leaf-gm-nopw-p text p b))))
 
 ;; Instruction boundaries of text from start up to b (ascending, start first), or nil unless the decode lands
 ;; exactly on b. x86-64 uses the table-driven length decoder; AArch64 is one 4-byte word per instruction.
