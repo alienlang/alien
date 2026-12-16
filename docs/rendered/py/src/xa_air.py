@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 292 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 293 fns, 0 structs | 0 effectful]
 # effects: pmap=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1169,135 +1169,32 @@ def xa_air_kind_info(name):
         return xa_air_kind_info_hi(name)
 
 # Returns (list off scanned-p) or nil
-def xa_air_tc_slot_info_lo(name):
-    if al_equal(name, "arena-base"):
-        return [65488, None]
-    elif al_equal(name, "arena-depth"):
-        return [65496, None]
-    elif al_equal(name, "arena-epoch"):
-        return [70112, None]
-    elif al_equal(name, "arena-epoch-gen"):
-        return [70120, None]
-    elif al_equal(name, "arena-epochs"):
-        return [72192, None]
-    elif al_equal(name, "arena-stack"):
-        return [63424, None]
-    elif al_equal(name, "base"):
-        return [0, None]
-    elif al_equal(name, "caps-mask"):
-        return [496, None]
-    elif al_equal(name, "catch-records"):
-        return [8704, None]
-    elif al_equal(name, "catch-top"):
-        return [208, None]
-    elif al_equal(name, "efw"):
-        return [66560, None]
-    elif al_equal(name, "equal-depth"):
-        return [440, None]
-    elif al_equal(name, "errbuf"):
-        return [65536, None]
-    elif al_equal(name, "extra-argc"):
-        return [200, None]
-    elif al_equal(name, "extra-args"):
-        return [512, True]
-    elif al_equal(name, "ext-bytes-live-cnt"):
-        return [73752, None]
-    elif al_equal(name, "ext-bytes-owner-id"):
-        return [73728, None]
-    elif al_equal(name, "ext-bytes-tab-cap"):
-        return [73744, None]
-    elif al_equal(name, "ext-bytes-tab-ptr"):
-        return [73736, None]
-    elif al_equal(name, "ffi-cleanup-top"):
-        return [70064, None]
-    elif al_equal(name, "ffi-depth"):
-        return [70040, None]
-    elif al_equal(name, "ffi-host-gs"):
-        return [70032, None]
-    elif al_equal(name, "ffi-last-err"):
-        return [70048, None]
-    elif al_equal(name, "ffi-saved-fp"):
-        return [70056, None]
-    elif al_equal(name, "ffi-saved-hl"):
-        return [70024, None]
-    elif al_equal(name, "ffi-saved-hp"):
-        return [70016, None]
-    elif al_equal(name, "ffi-tramp-prev"):
-        return [70072, None]
-    elif al_equal(name, "fmt-depth"):
-        return [448, None]
-    elif al_equal(name, "gc-bytes-alloc"):
-        return [160, None]
-    elif al_equal(name, "gc-bytes-live"):
-        return [168, None]
-    elif al_equal(name, "gc-major-cnt"):
-        return [152, None]
-    elif al_equal(name, "gc-minor-cnt"):
-        return [144, None]
-    else:
+# local
+def xa_air_tc_slot_decode(code: int):
+    if (code < 0):
         return None
+    else:
+        return [(code & -2), (True if al_num_eq((code & 1), 1) else None)]
+
+def xa_air_tc_slot_info_lo(name):
+    return xa_air_tc_slot_decode(xa_kv_uint(
+        name,
+        " arena-base:65488 arena-depth:65496 arena-epoch:70112 arena-epoch-gen:70120 arena-epochs:72192 arena-stack:63424 base:0 caps-mask:496 catch-records:8704 catch-top:208 efw:66560 equal-depth:440 errbuf:65536 extra-argc:200 extra-args:513 ext-bytes-live-cnt:73752 ext-bytes-owner-id:73728 ext-bytes-tab-cap:73744 ext-bytes-tab-ptr:73736 ffi-cleanup-top:70064 ffi-depth:70040 ffi-host-gs:70032 ffi-last-err:70048 ffi-saved-fp:70056 ffi-saved-hl:70024 ffi-saved-hp:70016 ffi-tramp-prev:70072 fmt-depth:448 gc-bytes-alloc:160 gc-bytes-live:168 gc-major-cnt:152 gc-minor-cnt:144 "
+    ))
 
 # Middle lookup partition (is-major..old-start) mapping TC slot names to (offset scanned-p).
 def xa_air_tc_slot_info_mid(name):
-    if al_equal(name, "is-major"):
-        return [96, None]
-    elif al_equal(name, "jit-chain"):
-        return [400, True]
-    elif al_equal(name, "jit-roots"):
-        return [280, True]
-    elif al_equal(name, "mv-count"):
-        return [216, None]
-    elif al_equal(name, "mv-marker"):
-        return [224, None]
-    elif al_equal(name, "mv-roots"):
-        return [232, True]
-    elif al_equal(name, "non-main"):
-        return [272, None]
-    elif al_equal(name, "nursery-end"):
-        return [24, None]
-    elif al_equal(name, "nursery-size"):
-        return [32, None]
-    elif al_equal(name, "nursery-start"):
-        return [16, None]
-    elif al_equal(name, "old-alt-end"):
-        return [72, None]
-    elif al_equal(name, "old-alt-start"):
-        return [64, None]
-    elif al_equal(name, "old-bump"):
-        return [56, None]
-    elif al_equal(name, "old-end"):
-        return [48, None]
-    elif al_equal(name, "old-start"):
-        return [40, None]
-    else:
-        return None
+    return xa_air_tc_slot_decode(xa_kv_uint(
+        name,
+        " is-major:96 jit-chain:401 jit-roots:281 mv-count:216 mv-marker:224 mv-roots:233 non-main:272 nursery-end:24 nursery-size:32 nursery-start:16 old-alt-end:72 old-alt-start:64 old-bump:56 old-end:48 old-start:40 "
+    ))
 
 # Upper lookup partition (remset-buf..weak-sym-head) mapping TC slot names to (offset scanned-p).
 def xa_air_tc_slot_info_hi(name):
-    if al_equal(name, "remset-buf"):
-        return [120, None]
-    elif al_equal(name, "remset-cap"):
-        return [136, None]
-    elif al_equal(name, "remset-count"):
-        return [128, None]
-    elif al_equal(name, "root-stash"):
-        return [65480, True]
-    elif al_equal(name, "sandbox"):
-        return [320, None]
-    elif al_equal(name, "sb-stack-limit"):
-        return [65472, None]
-    elif al_equal(name, "semi-size"):
-        return [80, None]
-    elif al_equal(name, "stack-limit"):
-        return [504, None]
-    elif al_equal(name, "thread-kind"):
-        return [8, None]
-    elif al_equal(name, "weak-sym-dirty"):
-        return [112, None]
-    elif al_equal(name, "weak-sym-head"):
-        return [104, None]
-    else:
-        return None
+    return xa_air_tc_slot_decode(xa_kv_uint(
+        name,
+        " remset-buf:120 remset-cap:136 remset-count:128 root-stash:65481 sandbox:320 sb-stack-limit:65472 semi-size:80 stack-limit:504 thread-kind:8 weak-sym-dirty:112 weak-sym-head:104 "
+    ))
 
 # Dispatches thread-context (TC) slot metadata lookup by first character across three partitions.
 def xa_air_tc_slot_info(name):

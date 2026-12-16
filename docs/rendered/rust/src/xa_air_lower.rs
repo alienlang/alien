@@ -1554,50 +1554,19 @@ pub fn xa_air_l_pad_vals_loop(vns: Val, target_n: Val, st: Val, acc: Val) -> Val
 /// Map a canonical lowercase type annotation name (e.g. `i64`, `str`, `fn`) to its AIR runtime guard kind.
 pub fn xa_air_l_guard_kind_sym(s: Val) -> Val {
     let low = string_downcase(s);
-    if ((low == "i64") || (low == "fixnum") || (low == "fix")) {
-        "fix"
-    } else if ((low == "int") || (low == "integer")) {
-        "int"
-    } else if ((low == "num") || (low == "number")) {
-        "number"
-    } else if ((low == "str") || (low == "string")) {
-        "string"
-    } else if ((low == "sym") || (low == "symbol")) {
-        "symbol"
-    } else if ((low == "vec") || (low == "vector")) {
-        "vec"
-    } else if (low == "map") {
-        "map"
-    } else if (low == "pair") {
-        "pair"
-    } else if (low == "list") {
-        "list"
-    } else if ((low == "f64") || (low == "float")) {
-        "f64"
-    } else if (low == "pid") {
-        "pid"
-    } else if (low == "slice") {
-        "slice"
-    } else if (low == "strbuf") {
-        "strbuf"
-    } else if ((low == "ext-bytes") || (low == "mut-bytes")) {
-        low
-    } else if ((low == "closure") || (low == "fn") || (low == "function")) {
-        "closure"
-    } else if ((low == "f64-vec") ||
-        (low == "i64-vec") ||
-        (low == "f32-vec") ||
-        (low == "i32-vec") ||
-        (low == "u8-vec") ||
-        (low == "bigint") ||
-        (low == "future") ||
-        (low == "cell") ||
-        (low == "hnode") ||
-        (low == "raw-f64-struct") ||
-        (low == "raw-i64-struct")) {
+    if al_truthy(&(xa_set_has(
+        low,
+        " map pair list pid slice strbuf ext-bytes mut-bytes f64-vec i64-vec f32-vec i32-vec u8-vec bigint future cell hnode raw-f64-struct raw-i64-struct int number string symbol vec f64 closure fix "
+    ))) {
         low
     } else {
-        None
+        let tbl = " i64:fix fixnum:fix integer:int num:number str:string sym:symbol vector:vec float:f64 fn:closure function:closure ";
+        let p0 = xa_kv_pos(low, tbl);
+        if (p0 < 0) {
+            None
+        } else {
+            (&tbl[p0..string_find(tbl, " ", p0)] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        }
     }
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 292 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 293 fns, 0 structs | 0 effectful]
 // effects: pmap=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1361,140 +1361,36 @@ export function xaAirKindInfo(name: unknown): unknown {
 }
 
 /** Returns (list off scanned-p) or nil */
-export function xaAirTcSlotInfoLo(name: unknown): unknown {
-  if (al_equal(name, "arena-base")) {
-    return [65488n, null];
-  } else if (al_equal(name, "arena-depth")) {
-    return [65496n, null];
-  } else if (al_equal(name, "arena-epoch")) {
-    return [70112n, null];
-  } else if (al_equal(name, "arena-epoch-gen")) {
-    return [70120n, null];
-  } else if (al_equal(name, "arena-epochs")) {
-    return [72192n, null];
-  } else if (al_equal(name, "arena-stack")) {
-    return [63424n, null];
-  } else if (al_equal(name, "base")) {
-    return [0n, null];
-  } else if (al_equal(name, "caps-mask")) {
-    return [496n, null];
-  } else if (al_equal(name, "catch-records")) {
-    return [8704n, null];
-  } else if (al_equal(name, "catch-top")) {
-    return [208n, null];
-  } else if (al_equal(name, "efw")) {
-    return [66560n, null];
-  } else if (al_equal(name, "equal-depth")) {
-    return [440n, null];
-  } else if (al_equal(name, "errbuf")) {
-    return [65536n, null];
-  } else if (al_equal(name, "extra-argc")) {
-    return [200n, null];
-  } else if (al_equal(name, "extra-args")) {
-    return [512n, true];
-  } else if (al_equal(name, "ext-bytes-live-cnt")) {
-    return [73752n, null];
-  } else if (al_equal(name, "ext-bytes-owner-id")) {
-    return [73728n, null];
-  } else if (al_equal(name, "ext-bytes-tab-cap")) {
-    return [73744n, null];
-  } else if (al_equal(name, "ext-bytes-tab-ptr")) {
-    return [73736n, null];
-  } else if (al_equal(name, "ffi-cleanup-top")) {
-    return [70064n, null];
-  } else if (al_equal(name, "ffi-depth")) {
-    return [70040n, null];
-  } else if (al_equal(name, "ffi-host-gs")) {
-    return [70032n, null];
-  } else if (al_equal(name, "ffi-last-err")) {
-    return [70048n, null];
-  } else if (al_equal(name, "ffi-saved-fp")) {
-    return [70056n, null];
-  } else if (al_equal(name, "ffi-saved-hl")) {
-    return [70024n, null];
-  } else if (al_equal(name, "ffi-saved-hp")) {
-    return [70016n, null];
-  } else if (al_equal(name, "ffi-tramp-prev")) {
-    return [70072n, null];
-  } else if (al_equal(name, "fmt-depth")) {
-    return [448n, null];
-  } else if (al_equal(name, "gc-bytes-alloc")) {
-    return [160n, null];
-  } else if (al_equal(name, "gc-bytes-live")) {
-    return [168n, null];
-  } else if (al_equal(name, "gc-major-cnt")) {
-    return [152n, null];
-  } else if (al_equal(name, "gc-minor-cnt")) {
-    return [144n, null];
-  } else {
+// local
+function xaAirTcSlotDecode(code: bigint): unknown {
+  if ((code < 0n)) {
     return null;
+  } else {
+    return [(code & -2n), (((code & 1n) === 1n) ? true : null)];
   }
+}
+
+export function xaAirTcSlotInfoLo(name: unknown): unknown {
+  return xaAirTcSlotDecode(xaKvUint(
+    name,
+    " arena-base:65488 arena-depth:65496 arena-epoch:70112 arena-epoch-gen:70120 arena-epochs:72192 arena-stack:63424 base:0 caps-mask:496 catch-records:8704 catch-top:208 efw:66560 equal-depth:440 errbuf:65536 extra-argc:200 extra-args:513 ext-bytes-live-cnt:73752 ext-bytes-owner-id:73728 ext-bytes-tab-cap:73744 ext-bytes-tab-ptr:73736 ffi-cleanup-top:70064 ffi-depth:70040 ffi-host-gs:70032 ffi-last-err:70048 ffi-saved-fp:70056 ffi-saved-hl:70024 ffi-saved-hp:70016 ffi-tramp-prev:70072 fmt-depth:448 gc-bytes-alloc:160 gc-bytes-live:168 gc-major-cnt:152 gc-minor-cnt:144 "
+  ));
 }
 
 /** Middle lookup partition (is-major..old-start) mapping TC slot names to (offset scanned-p). */
 export function xaAirTcSlotInfoMid(name: unknown): unknown {
-  if (al_equal(name, "is-major")) {
-    return [96n, null];
-  } else if (al_equal(name, "jit-chain")) {
-    return [400n, true];
-  } else if (al_equal(name, "jit-roots")) {
-    return [280n, true];
-  } else if (al_equal(name, "mv-count")) {
-    return [216n, null];
-  } else if (al_equal(name, "mv-marker")) {
-    return [224n, null];
-  } else if (al_equal(name, "mv-roots")) {
-    return [232n, true];
-  } else if (al_equal(name, "non-main")) {
-    return [272n, null];
-  } else if (al_equal(name, "nursery-end")) {
-    return [24n, null];
-  } else if (al_equal(name, "nursery-size")) {
-    return [32n, null];
-  } else if (al_equal(name, "nursery-start")) {
-    return [16n, null];
-  } else if (al_equal(name, "old-alt-end")) {
-    return [72n, null];
-  } else if (al_equal(name, "old-alt-start")) {
-    return [64n, null];
-  } else if (al_equal(name, "old-bump")) {
-    return [56n, null];
-  } else if (al_equal(name, "old-end")) {
-    return [48n, null];
-  } else if (al_equal(name, "old-start")) {
-    return [40n, null];
-  } else {
-    return null;
-  }
+  return xaAirTcSlotDecode(xaKvUint(
+    name,
+    " is-major:96 jit-chain:401 jit-roots:281 mv-count:216 mv-marker:224 mv-roots:233 non-main:272 nursery-end:24 nursery-size:32 nursery-start:16 old-alt-end:72 old-alt-start:64 old-bump:56 old-end:48 old-start:40 "
+  ));
 }
 
 /** Upper lookup partition (remset-buf..weak-sym-head) mapping TC slot names to (offset scanned-p). */
 export function xaAirTcSlotInfoHi(name: unknown): unknown {
-  if (al_equal(name, "remset-buf")) {
-    return [120n, null];
-  } else if (al_equal(name, "remset-cap")) {
-    return [136n, null];
-  } else if (al_equal(name, "remset-count")) {
-    return [128n, null];
-  } else if (al_equal(name, "root-stash")) {
-    return [65480n, true];
-  } else if (al_equal(name, "sandbox")) {
-    return [320n, null];
-  } else if (al_equal(name, "sb-stack-limit")) {
-    return [65472n, null];
-  } else if (al_equal(name, "semi-size")) {
-    return [80n, null];
-  } else if (al_equal(name, "stack-limit")) {
-    return [504n, null];
-  } else if (al_equal(name, "thread-kind")) {
-    return [8n, null];
-  } else if (al_equal(name, "weak-sym-dirty")) {
-    return [112n, null];
-  } else if (al_equal(name, "weak-sym-head")) {
-    return [104n, null];
-  } else {
-    return null;
-  }
+  return xaAirTcSlotDecode(xaKvUint(
+    name,
+    " remset-buf:120 remset-cap:136 remset-count:128 root-stash:65481 sandbox:320 sb-stack-limit:65472 semi-size:80 stack-limit:504 thread-kind:8 weak-sym-dirty:112 weak-sym-head:104 "
+  ));
 }
 
 /** Dispatches thread-context (TC) slot metadata lookup by first character across three partitions. */

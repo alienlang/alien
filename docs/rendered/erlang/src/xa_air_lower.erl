@@ -1260,64 +1260,18 @@ xa_air_l_pad_vals_loop(Vns, TargetN, St, Acc) ->
 %% Map a canonical lowercase type annotation name (e.g. `i64`, `str`, `fn`) to its AIR runtime guard kind.
 xa_air_l_guard_kind_sym(S) ->
     Low = string:lowercase(S),
-    case ((Low =:= "i64") orelse (Low =:= "fixnum") orelse (Low =:= "fix")) of
-        true -> "fix";
-        false -> case ((Low =:= "int") orelse (Low =:= "integer")) of
-            true -> "int";
-            false -> case ((Low =:= "num") orelse (Low =:= "number")) of
-                true -> "number";
-                false -> case ((Low =:= "str") orelse (Low =:= "string")) of
-                    true -> "string";
-                    false -> case ((Low =:= "sym") orelse (Low =:= "symbol")) of
-                        true -> "symbol";
-                        false -> case ((Low =:= "vec") orelse (Low =:= "vector")) of
-                            true -> "vec";
-                            false -> case (Low =:= "map") of
-                                true -> "map";
-                                false -> case (Low =:= "pair") of
-                                    true -> "pair";
-                                    false -> case (Low =:= "list") of
-                                        true -> "list";
-                                        false -> case ((Low =:= "f64") orelse (Low =:= "float")) of
-                                            true -> "f64";
-                                            false -> case (Low =:= "pid") of
-                                                true -> "pid";
-                                                false -> case (Low =:= "slice") of
-                                                    true -> "slice";
-                                                    false -> case (Low =:= "strbuf") of
-                                                        true -> "strbuf";
-                                                        false -> case ((Low =:= "ext-bytes") orelse (Low =:= "mut-bytes")) of
-                                                            true -> Low;
-                                                            false -> case ((Low =:= "closure") orelse (Low =:= "fn") orelse (Low =:= "function")) of
-                                                                true -> "closure";
-                                                                false -> case ((Low =:= "f64-vec") orelse
-                                                                    (Low =:= "i64-vec") orelse
-                                                                    (Low =:= "f32-vec") orelse
-                                                                    (Low =:= "i32-vec") orelse
-                                                                    (Low =:= "u8-vec") orelse
-                                                                    (Low =:= "bigint") orelse
-                                                                    (Low =:= "future") orelse
-                                                                    (Low =:= "cell") orelse
-                                                                    (Low =:= "hnode") orelse
-                                                                    (Low =:= "raw-f64-struct") orelse
-                                                                    (Low =:= "raw-i64-struct")) of
-                                                                    true -> Low;
-                                                                    false -> nil
-                                                                end
-                                                            end
-                                                        end
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
+    case al_truthy(xa_set_has(
+        Low,
+        " map pair list pid slice strbuf ext-bytes mut-bytes f64-vec i64-vec f32-vec i32-vec u8-vec bigint future cell hnode raw-f64-struct raw-i64-struct int number string symbol vec f64 closure fix "
+    )) of
+        true -> Low;
+        false ->
+            Tbl = " i64:fix fixnum:fix integer:int num:number str:string sym:symbol vector:vec float:f64 fn:closure function:closure ",
+            P0 = xa_kv_pos(Low, Tbl),
+            case (P0 < 0) of
+                true -> nil;
+                false -> al_sub(Tbl, P0, string_find(Tbl, " ", P0))
             end
-        end
     end.
 
 %% Extract an AIR guard kind from a parameter or return type annotation (stripping leading `!` and
