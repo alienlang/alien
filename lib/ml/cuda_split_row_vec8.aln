@@ -889,7 +889,7 @@
                 (list (_cu/ins (cat "add.f32 " out ", %f22, " (_cu/rg "x" (fx+ 32 e)))))))))
 
   ;; Vector index, bounds predicate and per-input loads of unrolled slot u (inputs are %rd1 .. %rd(nin)). Plain
-  ;; ld.global.v4 with st.global.cs.v4 measured fastest on A100 (beats ld.global.cs by 5+ us on bf16).
+  ;; ld.global.v4 with st.global.cs.v4 measured fastest under back-to-back CUDA Graph replays on A100.
   (def- pk-ew-load ((nin i64) (u i64)) -> (list str)
     (append
       (list (_cu/ins (if (fx= u 0) "mov.u32 %r10, %r4" (cat "mad.lo.u32 " (_cu/rg "r" (fx+ 10 u)) ", %r5, " (str u) ", %r4")))
@@ -942,52 +942,90 @@
                             (_cu/ins (cat "max.NaN.f32 " out1 ", " v1 ", 0f00000000"))))
       (t (list (_cu/ins (cat "mov.f32 " out0 ", " v0)) (_cu/ins (cat "mov.f32 " out1 ", " v1))))))
 
-  ;; Widen, compute, round and predicated 128-bit store of unrolled slot u (streaming pair-by-pair for <=32 regs,
-  ;; overlapping both elements of each 16-bit pair across the SFU pipeline).
-  (def- pk-ew-store ((op sym) (act sym) (dt sym) (outp str) (u i64)) -> (list str)
+  ;; Interleaved dual-element f32 SiLU + residual FMA: out_i = v_i * sigmoid(v_i) + res_i (single-rounding FMA).
+  (def- pk-silu2-fma ((out0 str) (v0 str) (r0 str) (out1 str) (v1 str) (r1 str)) -> (list str)
+    (if (or (equal out0 v0) (equal out0 v1) (equal out1 v1) (equal out0 out1)
+            (equal v0 "%f20") (equal v0 "%f29") (equal v1 "%f20") (equal v1 "%f29")
+            (equal r0 "%f20") (equal r0 "%f29") (equal r1 "%f20") (equal r1 "%f29")
+            (equal out0 "%f20") (equal out0 "%f29"))
+      (error (cat "pk-silu2-fma: invalid register aliasing out0=" out0 " v0=" v0 " out1=" out1 " v1=" v1))
+      (list (_cu/ins (cat "mul.f32 %f20, " v0 ", 0fBFB8AA3B"))
+            (_cu/ins (cat "mul.f32 %f29, " v1 ", 0fBFB8AA3B"))
+            (_cu/ins "ex2.approx.ftz.f32 %f20, %f20")
+            (_cu/ins "ex2.approx.ftz.f32 %f29, %f29")
+            (_cu/ins "add.f32 %f20, %f20, 0f3F800000")
+            (_cu/ins "add.f32 %f29, %f29, 0f3F800000")
+            (_cu/ins "rcp.approx.ftz.f32 %f20, %f20")
+            (_cu/ins "rcp.approx.ftz.f32 %f29, %f29")
+            (_cu/ins (cat "fma.rn.f32 " out0 ", " v0 ", %f20, " r0))
+            (_cu/ins (cat "fma.rn.f32 " out1 ", " v1 ", %f29, " r1)))))
+
+  ;; Widens, computes, and packs 4 output words %w(64+4u ..) for slot u (reused by both 1D and 2D bar paths).
+  (def- pk-ew-compute ((op sym) (act sym) (dt sym) (u i64)) -> (list str)
     (let* ((is-ams (eq op 'ams))
            (o1 (if is-ams 16 48))
            (o2 (if is-ams 32 16))
-           (comb (if is-ams "mul.f32" "add.f32")))
-      (cat-lines
-        (list (for-n 4 (lambda ((k i64)) -> (list str)
-                         (let ((wb (fx+ (fx* 4 u) k))
-                               (wo (_cu/rg "w" (fx+ 64 (fx+ (fx* 4 u) k)))))
-                           (append
-                             (pk-widen dt (_cu/rg "w" wb) "%f23" "%f24")
-                             (pk-widen dt (_cu/rg "w" (fx+ o1 wb)) "%f25" "%f26")
-                             (pk-widen dt (_cu/rg "w" (fx+ o2 wb)) "%f27" "%f28")
-                             (list (_cu/ins "add.f32 %f21, %f23, %f25")
-                                   (_cu/ins "add.f32 %f22, %f24, %f26"))
-                             (if is-ams
-                               (pk-silu2 "%f23" "%f21" "%f24" "%f22")
-                               (pk-act2 act "%f23" "%f21" "%f24" "%f22"))
-                             (list (_cu/ins (cat comb " %f23, %f23, %f27"))
-                                   (_cu/ins (cat comb " %f24, %f24, %f28"))
-                                   (_cu/ins (cat "cvt.rn." (str dt) "x2.f32 " wo ", %f24, %f23")))))))
-              (list (_cu/ins (cat "add.u64 " (_cu/rg "rd" (fx+ 30 u)) ", " outp ", " (_cu/rg "rd" (fx+ 5 u))))
-                    (_cu/ins (cat "@" (_cu/rg "p" (fx+ 1 u)) " st.global.cs.v4.b32 [" (_cu/rg "rd" (fx+ 30 u)) "], " (rg4 "w" (fx+ 64 (fx* 4 u))))))))))
+           (comb (if is-ams "mul.f32" "add.f32"))
+           (bar-silu (and (not is-ams) (eq act 'silu))))
+      (for-n 4 (lambda ((k i64)) -> (list str)
+                 (let ((wb (fx+ (fx* 4 u) k))
+                       (wo (_cu/rg "w" (fx+ 64 (fx+ (fx* 4 u) k)))))
+                   (append
+                     (pk-widen dt (_cu/rg "w" wb) "%f23" "%f24")
+                     (pk-widen dt (_cu/rg "w" (fx+ o1 wb)) "%f25" "%f26")
+                     (pk-widen dt (_cu/rg "w" (fx+ o2 wb)) "%f27" "%f28")
+                     (list (_cu/ins "add.f32 %f21, %f23, %f25")
+                           (_cu/ins "add.f32 %f22, %f24, %f26"))
+                     (cond
+                       (bar-silu (pk-silu2-fma "%f23" "%f21" "%f27" "%f24" "%f22" "%f28"))
+                       (is-ams (append (pk-silu2 "%f23" "%f21" "%f24" "%f22")
+                                       (list (_cu/ins (cat comb " %f23, %f23, %f27"))
+                                             (_cu/ins (cat comb " %f24, %f24, %f28")))))
+                       (t (append (pk-act2 act "%f23" "%f21" "%f24" "%f22")
+                                  (list (_cu/ins (cat comb " %f23, %f23, %f27"))
+                                        (_cu/ins (cat comb " %f24, %f24, %f28"))))))
+                     (list (_cu/ins (cat "cvt.rn." (str dt) "x2.f32 " wo ", %f24, %f23")))))))))
+
+  ;; Widen, compute, round and predicated 128-bit store of unrolled slot u (streaming pair-by-pair for <=32 regs,
+  ;; overlapping both elements of each 16-bit pair across the SFU pipeline).
+  (def- pk-ew-store ((op sym) (act sym) (dt sym) (outp str) (u i64)) -> (list str)
+    (append
+      (pk-ew-compute op act dt u)
+      (list (_cu/ins (cat "add.u64 " (_cu/rg "rd" (fx+ 30 u)) ", " outp ", " (_cu/rg "rd" (fx+ 5 u))))
+            (_cu/ins (cat "@" (_cu/rg "p" (fx+ 1 u)) " st.global.cs.v4.b32 [" (_cu/rg "rd" (fx+ 30 u)) "], " (rg4 "w" (fx+ 64 (fx* 4 u))))))))
 
   ;; Launch guard of an elementwise kernel: every slice holds n (ams) or rows * cols (bar; bias cols) elements,
   ;; 2-byte element alignment (16-byte vector alignment sets %p29 for the scalar fallback), bar cols > 0 with
-  ;; cols % 8 == 0 and rows * cols < 2^31, and 0 < gridDim.x * blockDim.x < 2^29 (with >= 8 for ams tail) so
-  ;; 32-bit cursors never wrap.
+  ;; cols % 8 == 0 and rows * cols < 2^31, gridDim.z == 1, 0 < gridDim.x * blockDim.x <= 536870911 (with >= 8
+  ;; for ams tail), and for 2D bar (gridDim.y > 1) blockDim.x == 256 with gridDim.x * 16 >= cols / 8,
+  ;; gridDim.y * 16 <= 536870911, and 64-bit gridDim.x * gridDim.y * blockDim.x <= 536870911 so cursors never wrap.
   (def- pk-ew-guard ((ams bool)) -> (list str)
     (let ((grid-chk (list (list (_cu/ins "setp.eq.u64 %p31, %rd67, 0"))
-                          (list (_cu/ins "setp.gt.u64 %p31, %rd67, 536870911")))))
+                          (list (_cu/ins "setp.gt.u64 %p31, %rd67, 536870911"))
+                          (list (_cu/ins "mov.u32 %r195, %nctaid.z") (_cu/ins "setp.ne.u32 %p31, %r195, 1")))))
       (if ams
         (append (list (_cu/ins "cvt.u64.u32 %rd65, %r100") (_cu/ins "mul.wide.u32 %rd67, %r3, %r2"))
                 (pk-guard-align16 (list (cons "%rd70" "%rd65") (cons "%rd71" "%rd65") (cons "%rd72" "%rd65") (cons "%rd73" "%rd65"))
                                   (list "%rd1" "%rd2" "%rd3" "%rd4")
                                   (append (list (list (_cu/ins "setp.gt.u64 %p31, %rd65, 2147483647"))
-                                                (list (_cu/ins "setp.lt.u64 %p31, %rd67, 8")))
+                                                (list (_cu/ins "setp.lt.u64 %p31, %rd67, 8"))
+                                                (list (_cu/ins "mov.u32 %r196, %nctaid.y") (_cu/ins "setp.ne.u32 %p31, %r196, 1")))
                                           grid-chk)))
-        (append (list (_cu/ins "mul.wide.u32 %rd65, %r100, %r101") (_cu/ins "cvt.u64.u32 %rd66, %r101") (_cu/ins "mul.wide.u32 %rd67, %r3, %r2"))
+        (append (list (_cu/ins "mul.wide.u32 %rd65, %r100, %r101") (_cu/ins "cvt.u64.u32 %rd66, %r101")
+                      (_cu/ins "mul.wide.u32 %rd67, %r3, %r2") (_cu/ins "mov.u32 %r196, %nctaid.y")
+                      (_cu/ins "setp.gt.u32 %p28, %r196, 1")
+                      (_cu/ins "mul.wide.u32 %rd68, %r3, 16") (_cu/ins "cvt.u64.u32 %rd69, %r7")
+                      (_cu/ins "mul.wide.u32 %rd76, %r196, 16")
+                      (_cu/ins "cvt.u64.u32 %rd77, %r196") (_cu/ins "mul.lo.u64 %rd78, %rd67, %rd77"))
                 (pk-guard-align16 (list (cons "%rd70" "%rd65") (cons "%rd71" "%rd65") (cons "%rd72" "%rd66") (cons "%rd73" "%rd65"))
                                   (list "%rd1" "%rd2" "%rd3" "%rd4")
                                   (append (list (pk-chk-mul8 "%r101")
                                                 (list (_cu/ins "setp.eq.u32 %p31, %r101, 0"))
-                                                (list (_cu/ins "setp.gt.u64 %p31, %rd65, 2147483647")))
+                                                (list (_cu/ins "setp.gt.u64 %p31, %rd65, 2147483647"))
+                                                (list (_cu/ins "setp.ne.u32 %p31, %r2, 256") (_cu/ins "and.pred %p31, %p31, %p28"))
+                                                (list (_cu/ins "setp.lt.u64 %p31, %rd68, %rd69") (_cu/ins "and.pred %p31, %p31, %p28"))
+                                                (list (_cu/ins "setp.gt.u64 %p31, %rd76, 536870911") (_cu/ins "and.pred %p31, %p31, %p28"))
+                                                (list (_cu/ins "setp.gt.u64 %p31, %rd78, 536870911") (_cu/ins "and.pred %p31, %p31, %p28")))
                                           grid-chk))))))
 
   ;; Launch guard of a split-row Stage 1 kernel: slice sizes (x / dy rows * cols, mu / rstd rows, partials
@@ -1025,24 +1063,58 @@
     (if (eq dt 'bf16) (_cu/ins (cat "mov.b32 " f ", {%h7, " h "}")) (_cu/ins (cat "cvt.f32.f16 " f ", " h))))
 
   ;; Element-aligned (2-byte) scalar fallback for ams and bar when any 16-bit slice base is not 16-byte aligned.
+  ;; Uses 64-bit linearized thread index (%rd55) and grid stride (%rd57) so 2D bar launches can never wrap.
   (def- pk-ew-scalar ((op sym) (act sym) (dt sym)) -> (list str)
     (let ((ams (eq op 'ams)))
       (append
-        (list "L_scalar:" (_cu/ins "mov.b16 %h7, 0")
-              (if ams (_cu/ins "mov.u32 %r20, %r100") (_cu/ins "mul.lo.u32 %r20, %r100, %r101"))
-              "L_sc_top:" (_cu/ins "setp.ge.u32 %p0, %r4, %r20") (_cu/ins "@%p0 bra L_done")
-              (_cu/ins "mul.wide.u32 %rd50, %r4, 2") (_cu/ins "add.u64 %rd51, %rd1, %rd50") (_cu/ins "add.u64 %rd52, %rd2, %rd50")
+        (list "L_scalar:" (_cu/ins "mov.b16 %h7, 0"))
+        (if ams
+          (list (_cu/ins "cvt.u64.u32 %rd55, %r4") (_cu/ins "cvt.u64.u32 %rd57, %r5"))
+          (list (_cu/ins "mov.u32 %r24, %ctaid.y")
+                (_cu/ins "mul.wide.u32 %rd55, %r24, %r3") (_cu/ins "cvt.u64.u32 %rd56, %r1")
+                (_cu/ins "add.u64 %rd55, %rd55, %rd56") (_cu/ins "cvt.u64.u32 %rd56, %r2")
+                (_cu/ins "mul.lo.u64 %rd55, %rd55, %rd56") (_cu/ins "cvt.u64.u32 %rd56, %r0")
+                (_cu/ins "add.u64 %rd55, %rd55, %rd56") (_cu/ins "mov.u64 %rd57, %rd78")))
+        (list "L_sc_top:" (_cu/ins "setp.ge.u64 %p0, %rd55, %rd65") (_cu/ins "@%p0 bra L_done")
+              (_cu/ins "shl.b64 %rd50, %rd55, 1") (_cu/ins "add.u64 %rd51, %rd1, %rd50") (_cu/ins "add.u64 %rd52, %rd2, %rd50")
               (_cu/ins "add.u64 %rd54, %rd4, %rd50"))
         (if ams
           (list (_cu/ins "add.u64 %rd53, %rd3, %rd50")
                 (_cu/ins "ld.global.nc.b16 %h0, [%rd51]") (_cu/ins "ld.global.nc.b16 %h1, [%rd52]") (_cu/ins "ld.global.nc.b16 %h2, [%rd53]")
                 (pk-widen1 dt "%h0" "%x0") (pk-widen1 dt "%h1" "%x32") (pk-widen1 dt "%h2" "%x64"))
-          (list (_cu/ins "rem.u32 %r21, %r4, %r101") (_cu/ins "mul.wide.u32 %rd53, %r21, 2") (_cu/ins "add.u64 %rd53, %rd3, %rd53")
+          (list (_cu/ins "cvt.u32.u64 %r21, %rd55") (_cu/ins "rem.u32 %r21, %r21, %r101")
+                (_cu/ins "mul.wide.u32 %rd53, %r21, 2") (_cu/ins "add.u64 %rd53, %rd3, %rd53")
                 (_cu/ins "ld.global.nc.b16 %h0, [%rd51]") (_cu/ins "ld.global.nc.b16 %h1, [%rd52]") (_cu/ins "ld.global.nc.b16 %h2, [%rd53]")
                 (pk-widen1 dt "%h0" "%x0") (pk-widen1 dt "%h1" "%x32") (pk-widen1 dt "%h2" "%x96")))
         (pk-ew-elem op act 0)
         (list (_cu/ins (cat "cvt.rn." (str dt) ".f32 %h3, %x128")) (_cu/ins "st.global.b16 [%rd54], %h3")
-              (_cu/ins "add.u32 %r4, %r4, %r5") (_cu/ins "bra L_sc_top")))))
+              (_cu/ins "add.u64 %rd55, %rd55, %rd57") (_cu/ins "bra L_sc_top")))))
+
+  ;; Zero-rem.u32 2D fast path for bar (when gridDim.y > 1): 16 col vectors (256B = 2 cache lines/row) x 16 row
+  ;; lanes/CTA, bias loaded once per thread, pure pointer-increment row loop with ld.global.v4 + st.global.cs.v4.
+  (def- pk-bar-2d-path ((act sym) (dt sym)) -> (list str)
+    (append
+      (list "L_bar2d:"
+            (_cu/ins "and.b32 %r10, %r0, 15") (_cu/ins "shr.u32 %r11, %r0, 4")
+            (_cu/ins "mad.lo.u32 %r30, %r1, 16, %r10")
+            (_cu/ins "setp.ge.u32 %p0, %r30, %r7") (_cu/ins "@%p0 bra L_done")
+            (_cu/ins "mul.wide.u32 %rd40, %r30, 16") (_cu/ins "add.u64 %rd41, %rd3, %rd40")
+            (_cu/ins "ld.global.nc.v4.u32 {%w48, %w49, %w50, %w51}, [%rd41]")
+            (_cu/ins "mov.u32 %r12, %ctaid.y") (_cu/ins "shl.b32 %r13, %r12, 4")
+            (_cu/ins "add.u32 %r13, %r13, %r11") (_cu/ins "shl.b32 %r14, %r196, 4")
+            (_cu/ins "shl.b32 %r15, %r101, 1")
+            (_cu/ins "mul.wide.u32 %rd42, %r13, %r15") (_cu/ins "add.u64 %rd42, %rd42, %rd40")
+            (_cu/ins "add.u64 %rd30, %rd1, %rd42") (_cu/ins "add.u64 %rd31, %rd2, %rd42")
+            (_cu/ins "add.u64 %rd32, %rd4, %rd42") (_cu/ins "mul.wide.u32 %rd43, %r14, %r15")
+            "L_b2d_top:"
+            (_cu/ins "setp.ge.u32 %p0, %r13, %r100") (_cu/ins "@%p0 bra L_done")
+            (_cu/ins "ld.global.v4.u32 {%w0, %w1, %w2, %w3}, [%rd30]")
+            (_cu/ins "ld.global.v4.u32 {%w16, %w17, %w18, %w19}, [%rd31]"))
+      (pk-ew-compute 'bar act dt 0)
+      (list (_cu/ins "st.global.cs.v4.b32 [%rd32], {%w64, %w65, %w66, %w67}")
+            (_cu/ins "add.u32 %r13, %r13, %r14")
+            (_cu/ins "add.u64 %rd30, %rd30, %rd43") (_cu/ins "add.u64 %rd31, %rd31, %rd43")
+            (_cu/ins "add.u64 %rd32, %rd32, %rd43") (_cu/ins "bra L_b2d_top"))))
 
   ;; Scalar tail of ams (n % 8 elements after the vectors): thread gid < n - 8 nv handles element 8 nv + gid.
   (def- pk-ams-tail ((dt sym)) -> (list str)
@@ -1073,6 +1145,7 @@
                 (list (_cu/ins "shr.u32 %r7, %r101, 3") (_cu/ins "mul.lo.u32 %r6, %r100, %r7")))
               (pk-ew-guard ams)
               (list (_cu/ins "@%p29 bra L_scalar"))
+              (if ams nil (list (_cu/ins "@%p28 bra L_bar2d")))
               (cond
                 (ams nil)
                 (hoist (list (_cu/ins "rem.u32 %r30, %r4, %r7") (_cu/ins "rem.u32 %r34, %r5, %r7")
@@ -1094,7 +1167,7 @@
                 (list (_cu/ins (cat "add.u32 %r30, " (_cu/rg "r" (fx+ 29 u)) ", %r34"))
                       (_cu/ins "setp.ge.u32 %p15, %r30, %r7") (_cu/ins "@%p15 sub.u32 %r30, %r30, %r7")))
               (list (_cu/ins (cat "mad.lo.u32 %r4, %r5, " (str u) ", %r4")) (_cu/ins "bra L_top"))
-              (if ams (pk-ams-tail dt) nil)
+              (if ams (pk-ams-tail dt) (pk-bar-2d-path act dt))
               (pk-ew-scalar op act dt)
               (list "L_done:" (_cu/ins "ret") "}")))))
 
@@ -1316,13 +1389,24 @@
     (let ((_ok (assert-ew! "pk-ew-ptx-module" op act dt rows cols)))
       (pk-ptx-module (list (pk-ew-ptx op (if (eq op 'ams) 'none act) dt)))))
 
-  ;; Grid of an elementwise kernel: 1 vector/thread (256 vecs/CTA) for ams and 2 vectors/thread (512 vecs/CTA)
-  ;; for bar to maximize A100 streaming HBM bandwidth while amortizing bar's bias hoist; grid-stride past 65535.
+  ;; Grid of an elementwise kernel: 1 vector/thread (256 vecs/CTA) for ams; for bar with rows > 16 uses 2D
+  ;; zero-rem.u32 grid (ceil(cols/128), min(ceil(rows/16), 65535, floor(536870911/(gx*256))), 1) so each thread
+  ;; owns one 256B-coalesced column vector with bias hoisted once; falls back to 1D grid for tiny rows <= 16.
   (def pk-ew-grid ((op sym) (dt sym) (rows i64) (cols i64)) -> (list i64)
-    (let* ((_ok (assert-ew! "pk-ew-grid" op 'none dt rows cols))
-           (vpc (if (eq op 'ams) 256 512))
-           (g (ceil-div (fx/ (fx* rows cols) 8) vpc)))
-      (list (cond ((fx< g 1) 1) ((fx> g 65535) 65535) (t g)) 1 1)))
+    (let ((_ok (assert-ew! "pk-ew-grid" op 'none dt rows cols)))
+      (if (and (eq op 'bar) (fx> rows 16))
+        (let* ((gx (ceil-div cols 128))
+               (max-gy (if (fx> gx 0) (fx/ 536870911 (fx* gx 256)) 0))
+               (gy0 (ceil-div rows 16))
+               (gy1 (if (fx> gy0 65535) 65535 gy0))
+               (gy (if (fx> gy1 max-gy) max-gy gy1)))
+          (if (and (fx<= gx 2097151) (fx> gy 1))
+            (list gx gy 1)
+            (let ((g (ceil-div (fx/ (fx* rows cols) 8) 512)))
+              (list (cond ((fx< g 1) 1) ((fx> g 65535) 65535) (t g)) 1 1))))
+        (let* ((vpc (if (eq op 'ams) 256 512))
+               (g (ceil-div (fx/ (fx* rows cols) 8) vpc)))
+          (list (cond ((fx< g 1) 1) ((fx> g 65535) 65535) (t g)) 1 1)))))
 
   ;; Block of every CR13 elementwise kernel.
   (def pk-ew-block () -> (list i64) '(256 1 1))
@@ -1378,27 +1462,25 @@
       (error (cat "pk-sr-s2-module: unsupported op " (str op)))))
 
   ;; ---------------------------------------------------------------------------
-  ;; 7. Single-pass multi-tile warp-shuffle Last-CTA 16-bit colsum (pk-cs-1k)
+  ;; 7. Single-pass exact-128B-coalesced warp-shuffle Last-CTA 16-bit colsum (pk-cs-1k)
   ;; ---------------------------------------------------------------------------
 
-  ;; Launch guard for pk-cs-1k: non-null non-aliasing slices (part vs out disjoint and non-wrapping),
-  ;; x >= rows * cols (2B aligned, %p29 if unaligned to 16B), part >= gy * cols + gx (4B aligned),
-  ;; out >= cols (4B aligned), cols > 0 with cols % 8 == 0, blockDim.x == 512, gridDim.z == 1,
-  ;; gridDim.x <= 2^26 with gridDim.x * 32 >= cols, gridDim.y * rps >= rows (< 2^31), and gy * cols + gx < 2^32.
+  ;; Launch guard for pk-cs-1k (vc = 8 vectors = 64 cols = 128B exact cache line/row, 32 row lanes, 256 threads):
+  ;; verifies slice bounds, non-aliasing/non-wrapping part and out, 2B alignment (+ %p29 scalar fallback), and grid caps.
   (def- pk-cs-1k-guard () -> (list str)
     (append
       (list (_cu/ins "mul.wide.u32 %rd65, %r100, %r101") (_cu/ins "mov.u32 %r198, %nctaid.y") (_cu/ins "mov.u32 %r196, %nctaid.x")
             (_cu/ins "mov.u32 %r195, %nctaid.z") (_cu/ins "mov.u32 %r197, %ntid.x") (_cu/ins "mul.wide.u32 %rd66, %r198, %r101")
             (_cu/ins "cvt.u64.u32 %rd64, %r196") (_cu/ins "add.u64 %rd66, %rd66, %rd64") (_cu/ins "cvt.u64.u32 %rd67, %r101")
-            (_cu/ins "mul.wide.u32 %rd68, %r198, %r102") (_cu/ins "cvt.u64.u32 %rd69, %r100") (_cu/ins "mul.wide.u32 %rd76, %r196, 32")
+            (_cu/ins "mul.wide.u32 %rd68, %r198, %r102") (_cu/ins "cvt.u64.u32 %rd69, %r100") (_cu/ins "mul.wide.u32 %rd76, %r196, 64")
             (_cu/ins "shl.b64 %rd78, %rd66, 2") (_cu/ins "add.u64 %rd77, %rd2, %rd78")
             (_cu/ins "shl.b64 %rd79, %rd67, 2") (_cu/ins "add.u64 %rd78, %rd3, %rd79"))
       (pk-guard-align16
         (list (cons "%rd70" "%rd65") (cons "%rd71" "%rd66") (cons "%rd72" "%rd67"))
         (list "%rd1")
         (list (pk-chk-mul8 "%r101") (list (_cu/ins "setp.eq.u32 %p31, %r101, 0"))
-              (list (_cu/ins "setp.gt.u32 %p31, %r101, 2147483647")) (list (_cu/ins "setp.ne.u32 %p31, %r197, 512"))
-              (list (_cu/ins "setp.ne.u32 %p31, %r195, 1")) (list (_cu/ins "setp.gt.u32 %p31, %r196, 67108864"))
+              (list (_cu/ins "setp.gt.u32 %p31, %r101, 2147483647")) (list (_cu/ins "setp.ne.u32 %p31, %r197, 256"))
+              (list (_cu/ins "setp.ne.u32 %p31, %r195, 1")) (list (_cu/ins "setp.gt.u32 %p31, %r196, 33554432"))
               (list (_cu/ins "setp.lt.u64 %p31, %rd76, %rd67")) (list (_cu/ins "setp.lt.u64 %p31, %rd68, %rd69"))
               (list (_cu/ins "setp.gt.u64 %p31, %rd68, 2147483647")) (list (_cu/ins "setp.gt.u64 %p31, %rd66, 4294967295"))
               (list (_cu/ins "setp.eq.u64 %p31, %rd1, 0")) (list (_cu/ins "setp.eq.u64 %p31, %rd2, 0"))
@@ -1416,12 +1498,12 @@
                  (list (_cu/ins (cat "shfl.sync.down.b32 %f20, " ax ", " (str off) ", 31, 0xffffffff"))
                        (_cu/ins (cat "add.f32 " ax ", " ax ", %f20")))))))
 
-  ;; Emits 16-way unrolled shared-memory fold of 16 warp/split lanes spaced 128 bytes apart into %f50.
-  (def- pk-cs-1k-fold16 () -> (list str)
+  ;; Emits n-way unrolled shared-memory fold of n lanes spaced 256 bytes (64 f32 cols) apart into %f50.
+  (def- pk-cs-1k-fold-n ((n i64)) -> (list str)
     (cons (_cu/ins "ld.shared.f32 %f50, [%r19]")
-          (for-n 15 (lambda ((k i64)) -> (list str)
-                      (list (_cu/ins (cat "ld.shared.f32 %f51, [%r19+" (str (fx* (fx+ k 1) 128)) "]"))
-                            (_cu/ins "add.f32 %f50, %f50, %f51"))))))
+          (for-n (fx- n 1) (lambda ((k i64)) -> (list str)
+                             (list (_cu/ins (cat "ld.shared.f32 %f51, [%r19+" (str (fx* (fx+ k 1) 256)) "]"))
+                                   (_cu/ins "add.f32 %f50, %f50, %f51"))))))
 
   ;; Emits the 2-byte-aligned scalar fallback loop for pk-cs-1k when x is not 16-byte aligned.
   (def- pk-cs-1k-scalar ((dt sym)) -> (list str)
@@ -1433,14 +1515,14 @@
                  (list (_cu/ins (cat "ld.global.nc.b16 %h0, [%rd10+" (str (fx* 2 h)) "]"))
                        (pk-widen1 dt "%h0" "%f22")
                        (_cu/ins (cat "add.f32 " (_cu/rg "x" h) ", " (_cu/rg "x" h) ", %f22")))))
-      (list (_cu/ins "add.u32 %r13, %r13, 128") (_cu/ins "add.u64 %rd10, %rd10, %rd12") (_cu/ins "bra L_cs_sc_top"))))
+      (list (_cu/ins "add.u32 %r13, %r13, 32") (_cu/ins "add.u64 %rd10, %rd10, %rd12") (_cu/ins "bra L_cs_sc_top"))))
 
-  ;; Emits the per-tile_x Last-CTA deterministic Stage 2 fold and counter reset for pk-cs-1k.
-  ;; Only warp 0 (tid < 32) writes part[sy, c], so bar.warp.sync 0xffffffff orders all 32 stores before
-  ;; thread 0's release fence + atomic increment, eliminating an extra CTA-wide bar.sync.
+  ;; Emits the per-tile_x Last-CTA deterministic parallel Stage 2 fold (64 cols x 4 split lanes = 256 threads)
+  ;; and counter reset for pk-cs-1k. Full CTA bar.sync 0 orders warps 0..1 partial stores before thread 0's
+  ;; release fence + atomic increment.
   (def- pk-cs-1k-last-cta () -> (list str)
     (append
-      (list "L_ticket:" (_cu/ins "bar.warp.sync 0xffffffff")
+      (list "L_ticket:" (_cu/ins "bar.sync 0")
             (_cu/ins "setp.ne.u32 %p3, %r0, 0") (_cu/ins "@%p3 bra L_chk")
             (_cu/ins "fence.acq_rel.gpu")
             (_cu/ins "mad.lo.u32 %r22, %r3, %r101, %r1") (_cu/ins "mul.wide.u32 %rd13, %r22, 4")
@@ -1452,77 +1534,91 @@
             (_cu/ins "setp.eq.u32 %p5, %r0, 0")
             (_cu/ins "@%p5 mad.lo.u32 %r22, %r3, %r101, %r1") (_cu/ins "@%p5 mul.wide.u32 %rd13, %r22, 4")
             (_cu/ins "@%p5 add.u64 %rd14, %rd2, %rd13") (_cu/ins "@%p5 st.global.u32 [%rd14], 0")
-            (_cu/ins "and.b32 %r25, %r0, 31") (_cu/ins "shr.u32 %r26, %r0, 5")
-            (_cu/ins "mad.lo.u32 %r18, %r1, 32, %r25") (_cu/ins "mov.f32 %f50, 0f00000000")
+            (_cu/ins "and.b32 %r25, %r0, 63") (_cu/ins "shr.u32 %r26, %r0, 6")
+            (_cu/ins "mad.lo.u32 %r18, %r1, 64, %r25") (_cu/ins "mov.f32 %f50, 0f00000000")
             (_cu/ins "setp.ge.u32 %p6, %r18, %r101") (_cu/ins "@%p6 bra L_s2_sm")
             (_cu/ins "mov.u32 %r27, %r26") (_cu/ins "mad.lo.u32 %r28, %r27, %r101, %r18")
             (_cu/ins "mul.wide.u32 %rd13, %r28, 4") (_cu/ins "add.u64 %rd15, %rd2, %rd13")
-            (_cu/ins "mul.wide.u32 %rd16, %r101, 64")
+            (_cu/ins "mul.wide.u32 %rd16, %r101, 16") (_cu/ins "shl.b64 %rd17, %rd16, 2")
+            (_cu/ins "add.u32 %r29, %r27, 12")
+            "L_s2_4:" (_cu/ins "setp.ge.u32 %p7, %r29, %r3") (_cu/ins "@%p7 bra L_s2_lp")
+            (_cu/ins "add.u64 %rd18, %rd15, %rd16") (_cu/ins "add.u64 %rd19, %rd18, %rd16")
+            (_cu/ins "add.u64 %rd20, %rd19, %rd16")
+            (_cu/ins "ld.global.f32 %f51, [%rd15]") (_cu/ins "ld.global.f32 %f52, [%rd18]")
+            (_cu/ins "ld.global.f32 %f53, [%rd19]") (_cu/ins "ld.global.f32 %f54, [%rd20]")
+            (_cu/ins "add.f32 %f50, %f50, %f51") (_cu/ins "add.f32 %f50, %f50, %f52")
+            (_cu/ins "add.f32 %f50, %f50, %f53") (_cu/ins "add.f32 %f50, %f50, %f54")
+            (_cu/ins "add.u32 %r27, %r27, 16") (_cu/ins "add.u32 %r29, %r29, 16")
+            (_cu/ins "add.u64 %rd15, %rd15, %rd17") (_cu/ins "bra L_s2_4")
             "L_s2_lp:" (_cu/ins "setp.ge.u32 %p7, %r27, %r3") (_cu/ins "@%p7 bra L_s2_sm")
             (_cu/ins "ld.global.f32 %f51, [%rd15]") (_cu/ins "add.f32 %f50, %f50, %f51")
-            (_cu/ins "add.u32 %r27, %r27, 16") (_cu/ins "add.u64 %rd15, %rd15, %rd16") (_cu/ins "bra L_s2_lp")
+            (_cu/ins "add.u32 %r27, %r27, 4") (_cu/ins "add.u64 %rd15, %rd15, %rd16") (_cu/ins "bra L_s2_lp")
             "L_s2_sm:" (_cu/ins "shl.b32 %r29, %r0, 2") (_cu/ins "add.u32 %r29, %r29, %r17")
             (_cu/ins "st.shared.f32 [%r29], %f50") (_cu/ins "bar.sync 0")
-            (_cu/ins "setp.ge.u32 %p1, %r0, 32") (_cu/ins "@%p1 bra L_done")
-            (_cu/ins "mad.lo.u32 %r18, %r1, 32, %r0") (_cu/ins "setp.ge.u32 %p1, %r18, %r101") (_cu/ins "@%p1 bra L_done")
+            (_cu/ins "setp.ge.u32 %p1, %r0, 64") (_cu/ins "@%p1 bra L_done")
+            (_cu/ins "mad.lo.u32 %r18, %r1, 64, %r0") (_cu/ins "setp.ge.u32 %p1, %r18, %r101") (_cu/ins "@%p1 bra L_done")
             (_cu/ins "shl.b32 %r19, %r0, 2") (_cu/ins "add.u32 %r19, %r19, %r17"))
-      (pk-cs-1k-fold16)
+      (pk-cs-1k-fold-n 4)
       (list (_cu/ins "mul.wide.u32 %rd13, %r18, 4") (_cu/ins "add.u64 %rd15, %rd3, %rd13")
             (_cu/ins "st.global.f32 [%rd15], %f50") "L_done:" (_cu/ins "ret") "}")))
 
-  ;; Single-pass deterministic 1-kernel colsum PTX entry for 16-bit dt (vc = 4 vectors = 32 cols/tile, 128 row lanes).
-  ;; Each CTA reduces its 128 row lanes via 3-step warp-shuffle + 16-warp smem fold into part[ctaid.y, cols]; the last
-  ;; CTA per column tile folds all splits in fixed order into out[cols] and resets its tile counter to 0.
+  ;; Single-pass deterministic 1-kernel colsum PTX entry for 16-bit dt (vc = 8 vectors = 64 cols = 128B exact
+  ;; cache-line coalesced per row, 32 row lanes, 256 threads/CTA, 8x-unrolled L_fast8 at 32 regs on sm_80).
   (def- pk-cs-1k-ptx ((dt sym)) -> (list str)
     (cat-lines
       (list (pk-head (pk-cs-1k-name dt)
                      (list (cons 'r "x") (cons 'w "part") (cons 'w "out")
                            (cons 'u32 "rows") (cons 'u32 "cols") (cons 'u32 "rps"))
-                     512 2052)
+                     256 2052)
             (pk-cs-1k-guard)
             (list (_cu/ins "mov.u32 %r0, %tid.x") (_cu/ins "mov.u32 %r1, %ctaid.x") (_cu/ins "mov.u32 %r2, %ctaid.y")
-                  (_cu/ins "mov.u32 %r3, %nctaid.y") (_cu/ins "and.b32 %r7, %r0, 3") (_cu/ins "shr.u32 %r8, %r0, 2")
-                  (_cu/ins "shr.u32 %r9, %r101, 3") (_cu/ins "mad.lo.u32 %r10, %r1, 4, %r7")
+                  (_cu/ins "mov.u32 %r3, %nctaid.y") (_cu/ins "and.b32 %r7, %r0, 7") (_cu/ins "shr.u32 %r8, %r0, 3")
+                  (_cu/ins "shr.u32 %r9, %r101, 3") (_cu/ins "mad.lo.u32 %r10, %r1, 8, %r7")
                   (_cu/ins "mul.lo.u32 %r11, %r2, %r102") (_cu/ins "add.u32 %r12, %r11, %r102") (_cu/ins "min.u32 %r12, %r12, %r100"))
             (for-n 8 (lambda ((h i64)) -> (list str) (list (_cu/ins (cat "mov.f32 " (_cu/rg "x" h) ", 0f00000000")))))
             (list (_cu/ins "setp.ge.u32 %p0, %r10, %r9") (_cu/ins "@%p0 bra L_red")
                   (_cu/ins "add.u32 %r13, %r11, %r8") (_cu/ins "shl.b32 %r14, %r101, 1")
                   (_cu/ins "mul.wide.u32 %rd10, %r13, %r14") (_cu/ins "mul.wide.u32 %rd11, %r10, 16")
                   (_cu/ins "add.u64 %rd10, %rd10, %rd11") (_cu/ins "add.u64 %rd10, %rd10, %rd1")
-                  (_cu/ins "mul.wide.u32 %rd12, %r14, 128") (_cu/ins "shl.b64 %rd17, %rd12, 2")
+                  (_cu/ins "mul.wide.u32 %rd12, %r14, 32") (_cu/ins "shl.b64 %rd17, %rd12, 3")
                   (_cu/ins "@%p29 bra L_cs_scalar")
-                  (_cu/ins "add.u32 %r30, %r13, 384")
-                  "L_fast4:" (_cu/ins "setp.ge.u32 %p0, %r30, %r12") (_cu/ins "@%p0 bra L_tail")
+                  (_cu/ins "add.u32 %r30, %r13, 224")
+                  "L_fast8:" (_cu/ins "setp.ge.u32 %p0, %r30, %r12") (_cu/ins "@%p0 bra L_tail")
                   (_cu/ins "add.u64 %rd18, %rd10, %rd12")
                   (_cu/ins "add.u64 %rd19, %rd18, %rd12")
                   (_cu/ins "add.u64 %rd20, %rd19, %rd12")
+                  (_cu/ins "add.u64 %rd21, %rd20, %rd12")
+                  (_cu/ins "add.u64 %rd22, %rd21, %rd12")
+                  (_cu/ins "add.u64 %rd23, %rd22, %rd12")
+                  (_cu/ins "add.u64 %rd24, %rd23, %rd12")
                   (_cu/ins "ld.global.nc.L1::no_allocate.v4.u32 {%w0, %w1, %w2, %w3}, [%rd10]")
                   (_cu/ins "ld.global.nc.L1::no_allocate.v4.u32 {%w4, %w5, %w6, %w7}, [%rd18]")
                   (_cu/ins "ld.global.nc.L1::no_allocate.v4.u32 {%w8, %w9, %w10, %w11}, [%rd19]")
-                  (_cu/ins "ld.global.nc.L1::no_allocate.v4.u32 {%w12, %w13, %w14, %w15}, [%rd20]"))
-            (pk-sr-acc 'colsum dt 0)
-            (pk-sr-acc 'colsum dt 1)
-            (pk-sr-acc 'colsum dt 2)
-            (pk-sr-acc 'colsum dt 3)
-            (list (_cu/ins "add.u32 %r13, %r13, 512") (_cu/ins "add.u32 %r30, %r30, 512")
-                  (_cu/ins "add.u64 %rd10, %rd10, %rd17") (_cu/ins "bra L_fast4")
+                  (_cu/ins "ld.global.nc.L1::no_allocate.v4.u32 {%w12, %w13, %w14, %w15}, [%rd20]")
+                  (_cu/ins "ld.global.nc.L1::no_allocate.v4.u32 {%w16, %w17, %w18, %w19}, [%rd21]")
+                  (_cu/ins "ld.global.nc.L1::no_allocate.v4.u32 {%w20, %w21, %w22, %w23}, [%rd22]")
+                  (_cu/ins "ld.global.nc.L1::no_allocate.v4.u32 {%w24, %w25, %w26, %w27}, [%rd23]")
+                  (_cu/ins "ld.global.nc.L1::no_allocate.v4.u32 {%w28, %w29, %w30, %w31}, [%rd24]"))
+            (for-n 8 (lambda ((k i64)) -> (list str) (pk-sr-acc 'colsum dt k)))
+            (list (_cu/ins "add.u32 %r13, %r13, 256") (_cu/ins "add.u32 %r30, %r30, 256")
+                  (_cu/ins "add.u64 %rd10, %rd10, %rd17") (_cu/ins "bra L_fast8")
                   "L_tail:" (_cu/ins "setp.ge.u32 %p0, %r13, %r12") (_cu/ins "@%p0 bra L_red")
                   (_cu/ins "ld.global.nc.L1::no_allocate.v4.u32 {%w0, %w1, %w2, %w3}, [%rd10]"))
             (pk-sr-acc 'colsum dt 0)
-            (list (_cu/ins "add.u32 %r13, %r13, 128") (_cu/ins "add.u64 %rd10, %rd10, %rd12") (_cu/ins "bra L_tail"))
+            (list (_cu/ins "add.u32 %r13, %r13, 32") (_cu/ins "add.u64 %rd10, %rd10, %rd12") (_cu/ins "bra L_tail"))
             (pk-cs-1k-scalar dt)
             (list "L_red:")
-            (pk-cs-1k-shfl 16) (pk-cs-1k-shfl 8) (pk-cs-1k-shfl 4)
+            (pk-cs-1k-shfl 16) (pk-cs-1k-shfl 8)
             (list (_cu/ins "and.b32 %r15, %r0, 31") (_cu/ins "shr.u32 %r16, %r0, 5") (_cu/ins "mov.u32 %r17, pk_smem")
-                  (_cu/ins "setp.ge.u32 %p1, %r15, 4") (_cu/ins "@%p1 bra L_b1")
-                  (_cu/ins "mad.lo.u32 %r18, %r16, 128, %r17") (_cu/ins "shl.b32 %r19, %r15, 5") (_cu/ins "add.u32 %r18, %r18, %r19")
+                  (_cu/ins "setp.ge.u32 %p1, %r15, 8") (_cu/ins "@%p1 bra L_b1")
+                  (_cu/ins "mad.lo.u32 %r18, %r16, 256, %r17") (_cu/ins "shl.b32 %r19, %r15, 5") (_cu/ins "add.u32 %r18, %r18, %r19")
                   (_cu/ins "st.shared.v4.f32 [%r18], {%x0, %x1, %x2, %x3}")
                   (_cu/ins "st.shared.v4.f32 [%r18+16], {%x4, %x5, %x6, %x7}")
                   "L_b1:" (_cu/ins "bar.sync 0")
-                  (_cu/ins "setp.ge.u32 %p1, %r0, 32") (_cu/ins "@%p1 bra L_chk")
-                  (_cu/ins "mad.lo.u32 %r18, %r1, 32, %r0") (_cu/ins "setp.ge.u32 %p1, %r18, %r101") (_cu/ins "@%p1 bra L_ticket")
+                  (_cu/ins "setp.ge.u32 %p1, %r0, 64") (_cu/ins "@%p1 bra L_ticket")
+                  (_cu/ins "mad.lo.u32 %r18, %r1, 64, %r0") (_cu/ins "setp.ge.u32 %p1, %r18, %r101") (_cu/ins "@%p1 bra L_ticket")
                   (_cu/ins "shl.b32 %r19, %r0, 2") (_cu/ins "add.u32 %r19, %r19, %r17"))
-            (pk-cs-1k-fold16)
+            (pk-cs-1k-fold-n 8)
             (list (_cu/ins "mad.lo.u32 %r21, %r2, %r101, %r18") (_cu/ins "mul.wide.u32 %rd13, %r21, 4")
                   (_cu/ins "add.u64 %rd14, %rd2, %rd13") (_cu/ins "st.global.f32 [%rd14], %f50"))
             (pk-cs-1k-last-cta))))
@@ -1531,22 +1627,21 @@
   (def pk-cs-1k-name ((dt sym)) -> str
     (cat "alien_pk_colsum_1k_" (str dt)))
 
-  ;; Block dimensions of pk-cs-1k (512 threads = 128 row lanes x 4 column vectors).
-  (def pk-cs-1k-block () -> (list i64) '(512 1 1))
+  ;; Block dimensions of pk-cs-1k (256 threads = 32 row lanes x 8 column vectors = 128B/row coalesced).
+  (def pk-cs-1k-block () -> (list i64) '(256 1 1))
 
   ;; Raises a shape error for non-positive pk-cs-1k dimensions (kept out-of-line for hot-path inlining).
   (def- pk-cs-1k-bad-shape ((rows i64) (cols i64)) -> i64
     (error (cat "pk-cs-1k-splits: non-positive shape [" (str rows) ", " (str cols) "]")))
 
-  ;; Split count gy of pk-cs-1k (>= 128 rows/split, <= 1024 splits; fails closed on non-positive shape):
-  ;; targets ~216 CTAs (2 CTAs/SM across 108 SMs = 1 wave at 50% occupancy with 512t/32r, minimizing
-  ;; Last-CTA Stage-2 reduction latency alongside the 4x-unrolled inner loop).
+  ;; Split count gy of pk-cs-1k (>= 32 rows/split, <= 1024 splits; fails closed on non-positive shape):
+  ;; targets ~288 CTAs (6 col tiles x 48 splits on 384 cols, 256t/32r, 8x-unrolled L_fast8 + 4x-unrolled Stage-2).
   (def pk-cs-1k-splits ((rows i64) (cols i64)) -> i64
     (if (or (fx<= rows 0) (fx<= cols 0))
       (pk-cs-1k-bad-shape rows cols)
-      (let* ((gx (ceil-div cols 32))
-             (want (ceil-div 216 (if (fx< gx 1) 1 gx)))
-             (cap (ceil-div rows 128))
+      (let* ((gx (ceil-div cols 64))
+             (want (ceil-div 288 (if (fx< gx 1) 1 gx)))
+             (cap (ceil-div rows 32))
              (s0 (cond ((fx> want cap) cap) ((fx> want 1024) 1024) (t want)))
              (s1 (if (fx< s0 1) 1 s0))
              (rps (ceil-div rows s1)))
@@ -1558,12 +1653,12 @@
 
   ;; Workspace f32 element count for pk-cs-1k: gy * cols partials plus gx zero-initialized tile counters.
   (def pk-cs-1k-part-elems ((rows i64) (cols i64)) -> i64
-    (fx+ (fx* (pk-cs-1k-splits rows cols) cols) (ceil-div cols 32)))
+    (fx+ (fx* (pk-cs-1k-splits rows cols) cols) (ceil-div cols 64)))
 
   ;; Grid dimensions (gx, gy, 1) of pk-cs-1k.
   (def pk-cs-1k-grid ((dt sym) (rows i64) (cols i64)) -> (list i64)
     (if (pk-sr-ok-p dt rows cols)
-      (list (ceil-div cols 32) (pk-cs-1k-splits rows cols) 1)
+      (list (ceil-div cols 64) (pk-cs-1k-splits rows cols) 1)
       (error (cat "pk-cs-1k-grid: unsupported " (str dt) " [" (str rows) ", " (str cols) "]"))))
 
   ;; PTX module text of the single-pass 1-kernel colsum for 16-bit dt.
