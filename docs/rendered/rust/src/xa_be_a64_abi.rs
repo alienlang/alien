@@ -591,6 +591,7 @@ pub fn xa_be_a64_rt_fixed_arity_1(rt_name: Val) -> Val {
                 } else if ((rt_name == "rt_b_bytes_u32") ||
                     (rt_name == "rt_b_bytes_u64") ||
                     (rt_name == "rt_b_char_code") ||
+                    (rt_name == "rt_b_error_str") ||
                     (rt_name == "rt_b_functionp") ||
                     (rt_name == "rt_b_mmap_file") ||
                     (rt_name == "rt_b_print_str") ||

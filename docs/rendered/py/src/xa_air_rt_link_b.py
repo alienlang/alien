@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 67 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 70 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -106,7 +106,7 @@ def xa_air_rt_cli_min_u_ref_ok_p(nm):
         if (not stringp(nm))
         else xa_set_has(
             nm,
-            " rt_b_print_str rt_b_print_err_str rt_b_write_stdout rt_b_null rt_b_not rt_b_eq rt_div_zero rt_prim_oob rt_sb_stack_err rt_err_type rt_err_i64_val rt_err_not_num rt_err_pair rt_err_arity rt_err_notfn rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxor rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_string_length rt_b_char_code_at rt_b_string_eq_at rt_b_str_eq rt_b_string_find rt_write_all rt_write_cstr "
+            " rt_b_print_str rt_b_print_err_str rt_b_error_str rt_b_write_stdout rt_b_null rt_b_not rt_b_eq rt_div_zero rt_prim_oob rt_sb_stack_err rt_err_type rt_err_i64_val rt_err_not_num rt_err_pair rt_err_arity rt_err_notfn rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxor rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_string_length rt_b_char_code_at rt_b_string_eq_at rt_b_str_eq rt_b_string_find rt_write_all rt_write_cstr "
         )
     )
 
@@ -271,7 +271,16 @@ def xa_air_rt_refs_use_sym_p(refs):
                                                         al_equal(nm, "rt_b_parse_lisp") or
                                                         (
                                                             al_equal(nm, "rt_clo_parse_lisp") or
-                                                            (al_equal(nm, "rt_cli_aln_file_arg") or al_equal(nm, "rt_cli_aln_manifest"))
+                                                            (
+                                                                al_equal(nm, "rt_parse_lisp") or
+                                                                (
+                                                                    al_equal(nm, "rt_b_format_program") or
+                                                                    (
+                                                                        al_equal(nm, "rt_clo_format_program") or
+                                                                        (al_equal(nm, "rt_cli_aln_file_arg") or al_equal(nm, "rt_cli_aln_manifest"))
+                                                                    )
+                                                                )
+                                                            )
                                                         )
                                                     )
                                                 )
@@ -289,7 +298,7 @@ def xa_air_rt_refs_use_sym_p(refs):
     else:
         return xa_air_rt_refs_use_sym_p(tail(refs))
 
-# True when any symbol in `refs` interns symbols on user hot paths (so the L1/L2/L3-cached interner stays live).
+# True when any symbol in `refs` interns symbols on user hot paths or runtime helpers after init.
 # local
 def xa_air_rt_refs_use_hot_sym_p(refs):
     if (refs is None):
@@ -312,7 +321,22 @@ def xa_air_rt_refs_use_hot_sym_p(refs):
                                         al_equal(nm, "rt_clo_slice_to_symbol") or
                                         (
                                             al_equal(nm, "rt_str_range_to_sym") or
-                                            (al_equal(nm, "rt_b_parse_lisp") or al_equal(nm, "rt_clo_parse_lisp"))
+                                            (
+                                                al_equal(nm, "rt_b_parse_lisp") or
+                                                (
+                                                    al_equal(nm, "rt_clo_parse_lisp") or
+                                                    (
+                                                        al_equal(nm, "rt_parse_lisp") or
+                                                        (
+                                                            al_equal(nm, "rt_b_format_program") or
+                                                            (
+                                                                al_equal(nm, "rt_clo_format_program") or
+                                                                (al_equal(nm, "rt_cli_aln_file_arg") or al_equal(nm, "rt_cli_aln_manifest"))
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
                                         )
                                     )
                                 )
@@ -326,7 +350,7 @@ def xa_air_rt_refs_use_hot_sym_p(refs):
     else:
         return xa_air_rt_refs_use_hot_sym_p(tail(refs))
 
-# True when any symbol in `refs` can create an `ext-bytes` or `mut-bytes` handle.
+# True when any symbol in `refs` can create an `ext-bytes` or `mut-bytes` handle (including host-registered `--lib` views).
 # local
 def xa_air_rt_refs_use_eb_p(refs):
     if (refs is None):
@@ -343,7 +367,10 @@ def xa_air_rt_refs_use_eb_p(refs):
                             al_equal(nm, "rt_ffi_ext_bytes_wrap") or
                             (
                                 al_equal(nm, "rt_clo_ffi_ext_bytes_wrap") or
-                                (al_equal(nm, "rt_ffi_cmutbytes_to_val") or al_equal(nm, "rt_b_ext_bytes_from_str"))
+                                (
+                                    al_equal(nm, "rt_ffi_cmutbytes_to_val") or
+                                    (al_equal(nm, "rt_b_ext_bytes_from_str") or al_equal(nm, "rt_lib_ext_bytes_register"))
+                                )
                             )
                         )
                     )
@@ -353,6 +380,106 @@ def xa_air_rt_refs_use_eb_p(refs):
         return True
     else:
         return xa_air_rt_refs_use_eb_p(tail(refs))
+
+# Conservative predicate: true when runtime symbol `nm` can produce a tag-6 BigInt value.
+# local
+def xa_air_rt_ref_uses_big_p(nm):
+    return (
+        al_or(
+            xa_air_rt_diet_has_sub_p(nm, "big"),
+            lambda: al_or(
+                xa_air_rt_diet_has_sub_p(nm, "i64_to_val"),
+                lambda: al_or(
+                    xa_air_rt_diet_has_sub_p(nm, "u64_to_val"),
+                    lambda: al_or(
+                        xa_air_rt_diet_has_sub_p(nm, "u64"),
+                        lambda: al_or(
+                            xa_air_rt_diet_has_sub_p(nm, "i64_at"),
+                            lambda: al_or(
+                                xa_air_rt_diet_has_sub_p(nm, "cstr_to_num"),
+                                lambda: al_or(
+                                    xa_air_rt_diet_has_sub_p(nm, "string_to_number"),
+                                    lambda: al_or(
+                                        xa_air_rt_diet_has_sub_p(nm, "parse_lisp"),
+                                        lambda: al_or(
+                                            xa_air_rt_diet_has_sub_p(nm, "f64_to_int"),
+                                            lambda: al_or(
+                                                xa_air_rt_diet_has_sub_p(nm, "f64_to_bits"),
+                                                lambda: al_or(
+                                                    xa_air_rt_diet_has_sub_p(nm, "read_i64"),
+                                                    lambda: al_or(
+                                                        xa_air_rt_diet_has_sub_p(nm, "ptr_add"),
+                                                        lambda: al_or(
+                                                            xa_air_rt_diet_has_sub_p(nm, "alloc_buf"),
+                                                            lambda: al_or(
+                                                                xa_air_rt_diet_has_sub_p(nm, "secret_alloc"),
+                                                                lambda: al_or(
+                                                                    xa_air_rt_diet_has_sub_p(nm, "sys_time"),
+                                                                    lambda: al_or(
+                                                                        xa_air_rt_diet_has_sub_p(nm, "sys_wall"),
+                                                                        lambda: al_or(
+                                                                            xa_air_rt_diet_has_sub_p(nm, "sys_stat"),
+                                                                            lambda: al_or(
+                                                                                xa_air_rt_diet_has_sub_p(nm, "sys_lstat"),
+                                                                                lambda: al_or(
+                                                                                    xa_air_rt_diet_has_sub_p(nm, "fd_size"),
+                                                                                    lambda: al_or(
+                                                                                        xa_air_rt_diet_has_sub_p(nm, "fd_mmap"),
+                                                                                        lambda: al_or(
+                                                                                            xa_air_rt_diet_has_sub_p(nm, "fd_write"),
+                                                                                            lambda: al_or(
+                                                                                                xa_air_rt_diet_has_sub_p(nm, "uring"),
+                                                                                                lambda: al_or(
+                                                                                                    xa_air_rt_diet_has_sub_p(nm, "proc_spawn"),
+                                                                                                    lambda: al_or(
+                                                                                                        xa_air_rt_diet_has_sub_p(nm, "shm_ring"),
+                                                                                                        lambda: al_or(
+                                                                                                            xa_air_rt_diet_has_sub_p(nm, "xxh64"),
+                                                                                                            lambda: al_or(
+                                                                                                                xa_air_rt_diet_has_sub_p(nm, "i128"),
+                                                                                                                lambda: xa_set_has(
+                                                                                                                    nm,
+                                                                                                                    " rt_add2 rt_sub2 rt_mul2 rt_div2 rt_mod2 rt_neg rt_add2_fold rt_sub2_fold rt_mul2_fold rt_variadic_add rt_variadic_mul rt_b_add rt_b_sub rt_b_mul rt_b_int rt_clo_add rt_clo_sub rt_clo_mul rt_clo_div rt_clo_mod rt_clo_int rt_b_i32_vec_dot rt_clo_i32_vec_dot rt_b_i32_vec_sum rt_clo_i32_vec_sum rt_vref_i64s rt_b_pfold rt_clo_pfold "
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
+                                                                                                    )
+                                                                                                )
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+        if stringp(nm)
+        else None
+    )
+
+# True when any symbol in `refs` can construct a tag-6 BigInt value.
+# local
+def xa_air_rt_refs_use_big_p(refs):
+    if (refs is None):
+        return None
+    elif al_truthy(xa_air_rt_ref_uses_big_p(head(refs))):
+        return True
+    else:
+        return xa_air_rt_refs_use_big_p(tail(refs))
 
 # Append closed-world generic-CLI zero-arity and scalar-result aliases onto `acc`.
 # local
@@ -777,8 +904,8 @@ def xa_air_rt_refs_use_arena_p(refs):
     else:
         return xa_air_rt_refs_use_arena_p(tail(refs))
 
-# Build closed-world compact aliases for relocatable `.o`/Mach-O/Win64 `.obj` objects with module context.
-def xa_air_rt_compact_obj_alts_ext(u_refs, extra_roots, lib_p, has_ffi, all_val_p, ffi_flt_p, cmod):
+# Build closed-world compact aliases for relocatable `.o`/Mach-O/Win64 `.obj` objects with module & BTBL context.
+def xa_air_rt_compact_obj_alts_ext_btbl(u_refs, extra_roots, lib_p, has_ffi, all_val_p, ffi_flt_p, cmod, btbl_p):
     par_p = al_or(xa_air_rt_refs_use_par_p(u_refs), lambda: xa_air_rt_refs_use_par_p(extra_roots))
     try_p = (
         par_p
@@ -860,16 +987,23 @@ def xa_air_rt_compact_obj_alts_ext(u_refs, extra_roots, lib_p, has_ffi, all_val_
             cons(cons("rt_ffi_slab_free", "rt_ffi_slab_free_none"), a1b0)
         )
     )
-    a1 = (
+    a1c = (
         a1b
         if (not al_truthy(lib_p))
         else xa_append_fast(
             [
                 cons("rt_w1s_env_flag1", "rt_lib_stop_threads_nopar"),
-                cons("rt_w1s_env_old_va_cap", "rt_lib_stop_threads_nopar")
+                cons("rt_w1s_env_old_va_cap", "rt_lib_stop_threads_nopar"),
+                cons("rt_w1s_env_max_heap", "rt_ret_neg1"),
+                cons("rt_w1s_promote_init_prefix", "rt_lib_stop_threads_nopar")
             ],
             a1b
         )
+    )
+    a1 = (
+        cons(cons("rt_print_backtrace", "rt_lib_stop_threads_nopar"), a1c)
+        if (al_truthy(lib_p) and (not al_truthy(btbl_p)))
+        else a1c
     )
     i64_err_p = al_or(
         xa_air_rt_in_list_p("rt_err_i64_val", u_refs),
@@ -895,6 +1029,8 @@ def xa_air_rt_compact_obj_alts_ext(u_refs, extra_roots, lib_p, has_ffi, all_val_
         if (al_truthy(lib_p) or al_truthy(has_ffi) or al_truthy(par_p) or al_truthy(try_p))
         else cons(cons("rt_fatal_str", "rt_fatal_str_plain"), a2b)
     )
+    bits0 = xa_air_rt_diet_scan_bits(extra_roots, xa_air_rt_diet_scan_bits(u_refs, 0))
+    bits = ((bits0 | 1) if al_truthy(ffi_flt_p) else bits0)
     no_consts = (
         al_bool((not (cmod is None))) and
         (
@@ -921,16 +1057,32 @@ def xa_air_rt_compact_obj_alts_ext(u_refs, extra_roots, lib_p, has_ffi, all_val_
             )
         )
     )
-    a2d = (
-        cons(
-            cons("rt_intern_buf", "rt_intern_t_only"),
-            cons(cons("rt_w1s_gc_sweep_syms_2gen", "rt_freeze_noop"), a2c)
+    st_sym_p = (
+        al_bool((not al_truthy(no_sym_p))) and
+        (
+            al_bool((not al_truthy(par_p))) and
+            (
+                al_bool(al_num_eq((bits & 16384), 0)) and
+                (
+                    al_bool((not (al_truthy(lib_p) and (al_truthy(try_p) or al_truthy(all_val_p))))) and
+                    (
+                        al_bool((not al_truthy(xa_air_rt_refs_use_hot_sym_p(u_refs)))) and
+                        al_bool((not al_truthy(xa_air_rt_refs_use_hot_sym_p(extra_roots))))
+                    )
+                )
+            )
         )
-        if al_truthy(no_sym_p)
-        else a2c
     )
-    bits0 = xa_air_rt_diet_scan_bits(extra_roots, xa_air_rt_diet_scan_bits(u_refs, 0))
-    bits = ((bits0 | 1) if al_truthy(ffi_flt_p) else bits0)
+    a2d = (cons(
+        cons("rt_intern_buf", "rt_intern_t_only"),
+        cons(cons("rt_w1s_gc_sweep_syms_2gen", "rt_freeze_noop"), a2c)
+    ) if al_truthy(no_sym_p) else (cons(
+        cons("rt_intern_buf", "rt_st_intern_buf_ptr"),
+        cons(
+            cons("rt_intern_buf_ptr", "rt_st_intern_buf_ptr"),
+            cons(cons("rt_b_string_to_symbol", "rt_st_string_to_symbol"), a2c)
+        )
+    ) if al_truthy(st_sym_p) else a2c))
     no_alloc_p = (
         (
             (
@@ -976,15 +1128,20 @@ def xa_air_rt_compact_obj_alts_ext(u_refs, extra_roots, lib_p, has_ffi, all_val_
     a2e = (a2d if (not al_truthy(no_frz_p)) else (cons(
         cons("rt_freeze_const_globals", "rt_freeze_noop"),
         cons(cons("rt_lib_exit_maybe_trim", "rt_freeze_noop"), a2d)
-    ) if al_truthy(no_alloc_p) else cons(cons("rt_freeze_const_globals", "rt_freeze_soft_init"), a2d)))
+    ) if al_truthy(no_alloc_p) else (cons(cons("rt_freeze_const_globals", "rt_freeze_noop"), a2d) if al_truthy(lib_p) else cons(cons("rt_freeze_const_globals", "rt_freeze_soft_init"), a2d))))
+    eb_p = al_or(xa_air_rt_refs_use_eb_p(u_refs), lambda: xa_air_rt_refs_use_eb_p(extra_roots))
+    a2f = (
+        cons(cons("rt_lib_eb_revoke_slot", "rt_lib_stop_threads_nopar"), a2e)
+        if (al_truthy(lib_p) and (not al_truthy(eb_p)))
+        else a2e
+    )
     if (not al_num_eq((bits & 16384), 0)):
-        return a2e
+        return a2f
     else:
-        a3 = (xa_append_fast(xa_air_rt_no_fut_elf_alts(), a2e) if al_num_eq((bits & 2), 0) else a2e)
+        a3 = (xa_append_fast(xa_air_rt_no_fut_elf_alts(), a2f) if al_num_eq((bits & 2), 0) else a2f)
         if al_truthy(all_val_p):
             return a3
         else:
-            eb_p = al_or(xa_air_rt_refs_use_eb_p(u_refs), lambda: xa_air_rt_refs_use_eb_p(extra_roots))
             a3b = (
                 a3
                 if al_truthy(eb_p)
@@ -999,18 +1156,39 @@ def xa_air_rt_compact_obj_alts_ext(u_refs, extra_roots, lib_p, has_ffi, all_val_
                 else a3b
             )
             a4 = (xa_append_fast(xa_air_rt_no_flt_elf_alts(), a3c) if al_num_eq((bits & 1), 0) else a3c)
+            no_big_p = (
+                al_bool((not al_truthy(par_p))) and
+                (
+                    al_bool(al_num_eq((bits & 16656), 0)) and
+                    (
+                        al_bool((not (cmod is None))) and
+                        (
+                            al_bool((xa_cmod_xcmbigord(cmod) is None)) and
+                            (
+                                al_bool((not al_truthy(xa_air_rt_refs_use_big_p(u_refs)))) and
+                                al_bool((not al_truthy(xa_air_rt_refs_use_big_p(extra_roots))))
+                            )
+                        )
+                    )
+                )
+            )
+            a4a = (cons(cons("rt_w1n_fmt_big", "rt_err_type"), a4) if al_truthy(no_big_p) else a4)
             a4b = (
                 cons(
                     cons("rt_w1d_eq_rec_pack", "rt_lib_stop_threads_nopar"),
                     cons(
                         cons("rt_w1d_hash_d_pack", "rt_lib_stop_threads_nopar"),
-                        cons(cons("rt_w1d_key_cmp_pack", "rt_lib_stop_threads_nopar"), a4)
+                        cons(cons("rt_w1d_key_cmp_pack", "rt_lib_stop_threads_nopar"), a4a)
                     )
                 )
                 if al_num_eq((bits & 508), 0)
-                else a4
+                else a4a
             )
             return xa_air_rt_append_sub_obj_alts(bits, a4b)
+
+# Build closed-world compact aliases for relocatable `.o`/Mach-O/Win64 `.obj` objects (keeping backtraces live).
+def xa_air_rt_compact_obj_alts_ext(u_refs, extra_roots, lib_p, has_ffi, all_val_p, ffi_flt_p, cmod):
+    return xa_air_rt_compact_obj_alts_ext_btbl(u_refs, extra_roots, lib_p, has_ffi, all_val_p, ffi_flt_p, cmod, True)
 
 # True when a runtime symbol name can invoke a closure indirectly through `rt_call_clo` / `rt_call_clo_vec`.
 # local

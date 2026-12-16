@@ -1456,6 +1456,7 @@ fun xavTrapLabelP(lbl: Any?): Boolean {
         when (lbl[3]) {
             98L -> {
                 return (lbl == "rt_b_error" ||
+                    lbl == "rt_b_error_str" ||
                     lbl == "rt_b_error_sb" ||
                     lbl == "rt_bytes_notstr" ||
                     lbl == "rt_bad_ret")
@@ -2025,6 +2026,7 @@ fun xavRtXmmPreserveSet(): XaiStrSet {
             "rt_b_write_stdout",
             "rt_b_print_str",
             "rt_b_print_err_str",
+            "rt_b_error_str",
             "rt_b_append_file",
             "rt_b_write_elf_raw",
             "rt_b_cli_args",

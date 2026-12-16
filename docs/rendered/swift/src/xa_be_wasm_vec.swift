@@ -1035,7 +1035,7 @@ func xaObjShakeUserLmodPair(_ lmod: Any?, _ cmod: Any?, _ topFn: Any?, _ fnLblMa
     let ufnSet = idx.1
     let lblRev = xaBeWasmUfnLblRev(fnLblMap, mapKeys(fnLblMap), [:])
     let r0 = xaAirIpaFwdNames(cbs, xaBeWasmExpTargets(exps, nil))
-    let r1 = ((stringp(topFn) && ufnSet[topFn] != nil) ? (topFn, r0) : r0)
+    let r1 = ((xaCmodXcmtops(cmod) != nil && stringp(topFn) && ufnSet[topFn] != nil) ? (topFn, r0) : r0)
     let r2 = ({
         if libP != nil {
             return r1

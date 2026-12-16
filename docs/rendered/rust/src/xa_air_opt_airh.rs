@@ -656,7 +656,6 @@ fn xa_air_opt_h_facts_insts(insts: Vec<Val>, i: i64, n: i64, fm: Val, chk_m: Val
         let op = xa_air_inst_op(ins0);
         let args = xa_air_inst_args(ins0);
         let facts0 = xa_air_inst_facts(ins0);
-        let isrc = xa_air_inst_src(ins0);
         let attrs = xa_air_inst_attrs(ins0);
         let opstr = (if stringp(op) { op } else { op.to_string() });
         let d0 = (if pairp(dsts) { xa_air_v_dst_name(head(dsts)) } else { None });
@@ -681,15 +680,23 @@ fn xa_air_opt_h_facts_insts(insts: Vec<Val>, i: i64, n: i64, fm: Val, chk_m: Val
                 } else {
                     let kf = xa_air_opt_h_kind_to_fact(kind);
                     let nfacts = (if kf.is_none() { facts0 } else { xa_air_opt_facts_add(facts0, kf) });
-                    let nins = xa_air_mk_inst(dsts, "h.const", vec![x_op], nfacts, isrc, attrs);
+                    let nins = xa_air_mk_inst(dsts, "h.const", vec![x_op], nfacts, xa_air_inst_src(ins0), attrs);
                     let nfm = xa_air_opt_fmap_add_list(fm, d0, nfacts);
-                    xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, nfm, chk_m, cond_m, carcdr_m, cint_m, shr1_m, subst, npre_fm, npre_chk, nhas_ce, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, true), true, mv_m)
+                    xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, nfm, chk_m, cond_m, carcdr_m, cint_m, shr1_m, subst, npre_fm, npre_chk, nhas_ce, if al_truthy(&(chg)) {
+                        cons(nins, acc)
+                    } else {
+                        cons(nins, xa_air_opt_gvn_prefix(insts, 0, i, None))
+                    }, true, mv_m)
                 }
             } else {
                 let kf = xa_air_opt_h_kind_to_fact(kind);
                 let nfacts = (if kf.is_none() { facts0 } else { xa_air_opt_facts_add(facts0, kf) });
                 let fchg = (!(nfacts == facts0));
-                let nins = (if al_truthy(&(fchg)) { xa_air_mk_inst(dsts, op, args, nfacts, isrc, attrs) } else { ins0 });
+                let nins = if al_truthy(&(fchg)) {
+                    xa_air_mk_inst(dsts, op, args, nfacts, xa_air_inst_src(ins0), attrs)
+                } else {
+                    ins0
+                };
                 let fm1 = xa_air_opt_fmap_add_list(fm, d0, nfacts);
                 let xvar = (if al_eq(xa_air_v_op_tag(x_op), sym("var")) { xa_air_v_op_arg1(x_op) } else { None });
                 let fm2 = xa_air_opt_h_facts_check_source(xvar, kf, carcdr_m, fm1);
@@ -698,7 +705,7 @@ fn xa_air_opt_h_facts_insts(insts: Vec<Val>, i: i64, n: i64, fm: Val, chk_m: Val
                 } else {
                     chk_m
                 };
-                xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, fm2, nchk, cond_m, carcdr_m, cint_m, shr1_m, subst, npre_fm, npre_chk, nhas_ce, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, (if al_truthy(&(sub_chg)) { sub_chg } else { fchg })), (if al_truthy(&(chg)) { chg } else { (if al_truthy(&(sub_chg)) { sub_chg } else { fchg }) }), mv_m)
+                xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, fm2, nchk, cond_m, carcdr_m, cint_m, shr1_m, subst, npre_fm, npre_chk, nhas_ce, (if al_truthy(&(chg)) { cons(nins, acc) } else { (if (al_truthy(&(sub_chg)) || al_truthy(&(fchg))) { cons(nins, xa_air_opt_gvn_prefix(insts, 0, i, None)) } else { None }) }), (if al_truthy(&(chg)) { chg } else { (if al_truthy(&(sub_chg)) { sub_chg } else { fchg }) }), mv_m)
             }
         } else if al_truthy(&(class)) {
             let spec = xa_air_opt_h_facts_test_spec(class, opstr, args, cond_m);
@@ -708,10 +715,14 @@ fn xa_air_opt_h_facts_insts(insts: Vec<Val>, i: i64, n: i64, fm: Val, chk_m: Val
             let truth = xa_air_opt_h_facts_test_truth(class, xf, kind);
             if al_eq(truth, sym("unknown")) {
                 let ncond = xa_air_opt_h_facts_test_source(class, cond_m, d0, x_op, kind);
-                xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, fm, chk_m, ncond, carcdr_m, cint_m, shr1_m, subst, npre_fm, npre_chk, nhas_ce, xa_air_opt_l_sr_acc(insts, i, ins0, acc, chg, sub_chg), (if al_truthy(&(chg)) { chg } else { sub_chg }), mv_m)
+                xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, fm, chk_m, ncond, carcdr_m, cint_m, shr1_m, subst, npre_fm, npre_chk, nhas_ce, (if al_truthy(&(chg)) { cons(ins0, acc) } else { (if al_truthy(&(sub_chg)) { cons(ins0, xa_air_opt_gvn_prefix(insts, 0, i, None)) } else { None }) }), (if al_truthy(&(chg)) { chg } else { sub_chg }), mv_m)
             } else {
-                let nins = xa_air_opt_h_b1_fold_inst(dsts, isrc, attrs, truth);
-                xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, fm, chk_m, map_put(cond_m, d0, vec![sym("k"), truth]), carcdr_m, cint_m, shr1_m, subst, npre_fm, npre_chk, nhas_ce, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, true), true, mv_m)
+                let nins = xa_air_opt_h_b1_fold_inst(dsts, xa_air_inst_src(ins0), attrs, truth);
+                xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, fm, chk_m, map_put(cond_m, d0, vec![sym("k"), truth]), carcdr_m, cint_m, shr1_m, subst, npre_fm, npre_chk, nhas_ce, if al_truthy(&(chg)) {
+                    cons(nins, acc)
+                } else {
+                    cons(nins, xa_air_opt_gvn_prefix(insts, 0, i, None))
+                }, true, mv_m)
             }
         } else {
             let single_dst = (pairp(dsts) && tail(dsts).is_none());
@@ -721,15 +732,17 @@ fn xa_air_opt_h_facts_insts(insts: Vec<Val>, i: i64, n: i64, fm: Val, chk_m: Val
             let nattrs = (if er.is_none() { attrs } else { head(er) });
             let post_fact = tail(er);
             let fchg = ((!(nfacts == facts0)) || (!(nattrs == attrs)));
-            let nins = (if al_truthy(&(fchg)) { xa_air_mk_inst(dsts, op, args, nfacts, isrc, nattrs) } else { ins0 });
-            let nfm = xa_air_opt_h_mv_seed_fm(
-                opstr,
-                dsts,
-                args,
-                nattrs,
-                mv_m,
-                xa_air_opt_h_facts_def_map(opstr, d0, args, nfacts, post_fact, carcdr_m, fm)
-            );
+            let nins = if al_truthy(&(fchg)) {
+                xa_air_mk_inst(dsts, op, args, nfacts, xa_air_inst_src(ins0), nattrs)
+            } else {
+                ins0
+            };
+            let fm0 = xa_air_opt_h_facts_def_map(opstr, d0, args, nfacts, post_fact, carcdr_m, fm);
+            let nfm = if ((!mv_m.is_none()) && (!al_truthy(&(single_dst))) && pairp(dsts)) {
+                xa_air_opt_h_mv_seed_fm(opstr, dsts, args, nattrs, mv_m, fm0)
+            } else {
+                fm0
+            };
             let is_aexit = (opstr == "h.arena.exit");
             let nchk = (if al_truthy(&(is_aexit)) { xa_air_opt_fmap_empty() } else { chk_m });
             let npre_chk2 = if (al_truthy(&(is_aexit)) && al_truthy(&(nhas_ce))) {
@@ -738,9 +751,17 @@ fn xa_air_opt_h_facts_insts(insts: Vec<Val>, i: i64, n: i64, fm: Val, chk_m: Val
                 npre_chk
             };
             let ncarcdr = xa_air_opt_h_facts_carcdr_map(is_aexit, single_dst, opstr, d0, args, carcdr_m);
-            let ncint = xa_air_opt_h_facts_cint_map(opstr, d0, args, cint_m);
-            let nshr1 = xa_air_opt_h_facts_shr1_map(opstr, d0, args, cint_m, shr1_m);
-            xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, nfm, nchk, xa_air_opt_h_note_cond_src(cond_m, opstr, d0, args), ncarcdr, ncint, nshr1, subst, npre_fm, npre_chk2, nhas_ce, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, (if al_truthy(&(sub_chg)) { sub_chg } else { fchg })), (if al_truthy(&(chg)) { chg } else { (if al_truthy(&(sub_chg)) { sub_chg } else { fchg }) }), mv_m)
+            let ncint = if (stringp(d0) && (opstr == "h.const")) {
+                xa_air_opt_h_facts_cint_map(opstr, d0, args, cint_m)
+            } else {
+                cint_m
+            };
+            let nshr1 = if (stringp(d0) && ((opstr == "h.fx.shr") || (opstr == "h.refine"))) {
+                xa_air_opt_h_facts_shr1_map(opstr, d0, args, cint_m, shr1_m)
+            } else {
+                shr1_m
+            };
+            xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, nfm, nchk, xa_air_opt_h_note_cond_src(cond_m, opstr, d0, args), ncarcdr, ncint, nshr1, subst, npre_fm, npre_chk2, nhas_ce, (if al_truthy(&(chg)) { cons(nins, acc) } else { (if (al_truthy(&(sub_chg)) || al_truthy(&(fchg))) { cons(nins, xa_air_opt_gvn_prefix(insts, 0, i, None)) } else { None }) }), (if al_truthy(&(chg)) { chg } else { (if al_truthy(&(sub_chg)) { sub_chg } else { fchg }) }), mv_m)
         }
     }
 }

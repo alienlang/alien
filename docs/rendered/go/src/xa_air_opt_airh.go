@@ -824,7 +824,6 @@ func xaAirOptHFactsInsts(insts []any, i int64, n int64, fm any, chkM any, condM 
 		op := xaAirInstOp(ins0)
 		args := xaAirInstArgs(ins0)
 		facts0 := xaAirInstFacts(ins0)
-		isrc := xaAirInstSrc(ins0)
 		attrs := xaAirInstAttrs(ins0)
 		opstr := func() any { if stringp(op) { return op }; return alStr(op) }()
 		d0 := func() any { if pairp(dsts) { return xaAirVDstName(alHead(dsts)) }; return nil }()
@@ -867,7 +866,7 @@ func xaAirOptHFactsInsts(insts []any, i int64, n int64, fm any, chkM any, condM 
 				} else {
 					kf := xaAirOptHKindToFact(kind)
 					nfacts := func() any { if (kf == nil) { return facts0 }; return xaAirOptFactsAdd(facts0, kf) }()
-					nins := xaAirMkInst(dsts, "h.const", []any{xOp}, nfacts, isrc, attrs)
+					nins := xaAirMkInst(dsts, "h.const", []any{xOp}, nfacts, xaAirInstSrc(ins0), attrs)
 					nfm := xaAirOptFmapAddList(fm, d0, nfacts)
 					return xaAirOptHFactsInsts(
 						insts,
@@ -883,7 +882,7 @@ func xaAirOptHFactsInsts(insts []any, i int64, n int64, fm any, chkM any, condM 
 						npreFm,
 						npreChk,
 						nhasCe,
-						xaAirOptLSrAcc(insts, i, nins, acc, chg, true),
+						func() any { if alTruthy(chg) { return alCons(nins, acc) }; return alCons(nins, xaAirOptGvnPrefix(insts, 0, i, nil)) }(),
 						true,
 						mvM,
 					)
@@ -892,7 +891,7 @@ func xaAirOptHFactsInsts(insts []any, i int64, n int64, fm any, chkM any, condM 
 				kf := xaAirOptHKindToFact(kind)
 				nfacts := func() any { if (kf == nil) { return facts0 }; return xaAirOptFactsAdd(facts0, kf) }()
 				fchg := (!(alEqual(nfacts, facts0)))
-				nins := func() any { if alTruthy(fchg) { return xaAirMkInst(dsts, op, args, nfacts, isrc, attrs) }; return ins0 }()
+				nins := func() any { if alTruthy(fchg) { return xaAirMkInst(dsts, op, args, nfacts, xaAirInstSrc(ins0), attrs) }; return ins0 }()
 				fm1 := xaAirOptFmapAddList(fm, d0, nfacts)
 				xvar := func() any { if alEq(xaAirVOpTag(xOp), alSym("var")) { return xaAirVOpArg1(xOp) }; return nil }()
 				fm2 := xaAirOptHFactsCheckSource(xvar, kf, carcdrM, fm1)
@@ -911,7 +910,15 @@ func xaAirOptHFactsInsts(insts []any, i int64, n int64, fm any, chkM any, condM 
 					npreFm,
 					npreChk,
 					nhasCe,
-					xaAirOptLSrAcc(insts, i, nins, acc, chg, alOr(subChg, func() any { return fchg })),
+					func() any {
+						if alTruthy(chg) {
+							return alCons(nins, acc)
+						} else if (alTruthy(subChg) || alTruthy(fchg)) {
+							return alCons(nins, xaAirOptGvnPrefix(insts, 0, i, nil))
+						} else {
+							return nil
+						}
+					}(),
 					alOr(chg, func() any { return alOr(subChg, func() any { return fchg }) }),
 					mvM,
 				)
@@ -938,12 +945,20 @@ func xaAirOptHFactsInsts(insts []any, i int64, n int64, fm any, chkM any, condM 
 					npreFm,
 					npreChk,
 					nhasCe,
-					xaAirOptLSrAcc(insts, i, ins0, acc, chg, subChg),
+					func() any {
+						if alTruthy(chg) {
+							return alCons(ins0, acc)
+						} else if alTruthy(subChg) {
+							return alCons(ins0, xaAirOptGvnPrefix(insts, 0, i, nil))
+						} else {
+							return nil
+						}
+					}(),
 					alOr(chg, func() any { return subChg }),
 					mvM,
 				)
 			} else {
-				nins := xaAirOptHB1FoldInst(dsts, isrc, attrs, truth)
+				nins := xaAirOptHB1FoldInst(dsts, xaAirInstSrc(ins0), attrs, truth)
 				return xaAirOptHFactsInsts(
 					insts,
 					alWrap((i + 1)),
@@ -958,7 +973,7 @@ func xaAirOptHFactsInsts(insts []any, i int64, n int64, fm any, chkM any, condM 
 					npreFm,
 					npreChk,
 					nhasCe,
-					xaAirOptLSrAcc(insts, i, nins, acc, chg, true),
+					func() any { if alTruthy(chg) { return alCons(nins, acc) }; return alCons(nins, xaAirOptGvnPrefix(insts, 0, i, nil)) }(),
 					true,
 					mvM,
 				)
@@ -971,21 +986,15 @@ func xaAirOptHFactsInsts(insts []any, i int64, n int64, fm any, chkM any, condM 
 			nattrs := func() any { if (er == nil) { return attrs }; return alHead(er) }()
 			postFact := alTail(er)
 			fchg := ((!(alEqual(nfacts, facts0))) || (!(alEqual(nattrs, attrs))))
-			nins := func() any { if alTruthy(fchg) { return xaAirMkInst(dsts, op, args, nfacts, isrc, nattrs) }; return ins0 }()
-			nfm := xaAirOptHMvSeedFm(
-				opstr,
-				dsts,
-				args,
-				nattrs,
-				mvM,
-				xaAirOptHFactsDefMap(opstr, d0, args, nfacts, postFact, carcdrM, fm),
-			)
+			nins := func() any { if alTruthy(fchg) { return xaAirMkInst(dsts, op, args, nfacts, xaAirInstSrc(ins0), nattrs) }; return ins0 }()
+			fm0 := xaAirOptHFactsDefMap(opstr, d0, args, nfacts, postFact, carcdrM, fm)
+			nfm := func() any { if ((!(mvM == nil)) && (!alTruthy(singleDst)) && pairp(dsts)) { return xaAirOptHMvSeedFm(opstr, dsts, args, nattrs, mvM, fm0) }; return fm0 }()
 			isAexit := alEqual(opstr, "h.arena.exit")
 			nchk := func() any { if alTruthy(isAexit) { return xaAirOptFmapEmpty() }; return chkM }()
 			npreChk2 := func() any { if (alTruthy(isAexit) && alTruthy(nhasCe)) { return xaAirOptFmapEmpty() }; return npreChk }()
 			ncarcdr := xaAirOptHFactsCarcdrMap(isAexit, singleDst, opstr, d0, args, carcdrM)
-			ncint := xaAirOptHFactsCintMap(opstr, d0, args, cintM)
-			nshr1 := xaAirOptHFactsShr1Map(opstr, d0, args, cintM, shr1M)
+			ncint := func() any { if (stringp(d0) && alEqual(opstr, "h.const")) { return xaAirOptHFactsCintMap(opstr, d0, args, cintM) }; return cintM }()
+			nshr1 := func() any { if (stringp(d0) && (alEqual(opstr, "h.fx.shr") || alEqual(opstr, "h.refine"))) { return xaAirOptHFactsShr1Map(opstr, d0, args, cintM, shr1M) }; return shr1M }()
 			return xaAirOptHFactsInsts(
 				insts,
 				alWrap((i + 1)),
@@ -1000,7 +1009,15 @@ func xaAirOptHFactsInsts(insts []any, i int64, n int64, fm any, chkM any, condM 
 				npreFm,
 				npreChk2,
 				nhasCe,
-				xaAirOptLSrAcc(insts, i, nins, acc, chg, alOr(subChg, func() any { return fchg })),
+				func() any {
+					if alTruthy(chg) {
+						return alCons(nins, acc)
+					} else if (alTruthy(subChg) || alTruthy(fchg)) {
+						return alCons(nins, xaAirOptGvnPrefix(insts, 0, i, nil))
+					} else {
+						return nil
+					}
+				}(),
 				alOr(chg, func() any { return alOr(subChg, func() any { return fchg }) }),
 				mvM,
 			)

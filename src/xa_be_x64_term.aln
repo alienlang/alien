@@ -1439,7 +1439,9 @@
         ((equal opstr "trap")
          (xa-be-x64-lower-term-trap bid args air-fn loc-map vmap fr data-map st))
         ((equal opstr "unreachable")
-         (xa-be-x64-emit-trap-call "rt_err_type" fr st))
+         (if (and (pairp (car st)) (equal (car (car st)) '(9 "rt_b_error_str")))
+           (xa-be-x64-emit '(75) st)
+           (xa-be-x64-emit-trap-call "rt_err_type" fr st)))
         (t (error (cat "Unknown AIR terminator: " opstr)))))))
 
 ;; Lower a `tailcall.rt` terminator (variadic RT ABI via (argc, argv_ptr) or SysV fixed-arg ABI).

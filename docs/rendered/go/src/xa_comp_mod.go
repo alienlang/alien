@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 173 fns, 0 structs | 5 effectful]
+// [Alien pure view (go) | 174 fns, 0 structs | 5 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3350,14 +3350,9 @@ func xaM4bFilterOrd(ord any, pfx any, cmod any, liveM any, qM any, acc any) any 
 	}
 }
 
-// Shake unreferenced pre-interned `xq_*` quotes (and dead `xsym_*`/`xstr_*`/`xbig_*` literals not referenced by
-// compiled code, data tables, or surviving quotes) from `cmod` before compiling `xa_init_program`.
-func xaAirM4bShakeCmodLits(cmod any, sst any, topCres any) any {
-	m0 := xaAirM4bCollectUdataLbls(
-		xaCmodXcmdata(cmod),
-		xaAirM4bCollectCodeaccLbls(nth(2, sst), map[any]any{}),
-	)
-	liveM := func() any { if (topCres == nil) { return m0 }; return xaM4bLitRels(nth(3, topCres), m0) }()
+// Shake unreferenced pre-interned `xq_*` quotes and dead `xsym_*`/`xstr_*`/`xbig_*` literals not referenced in
+// `live-m` (or by surviving quotes) from `cmod` before compiling `xa_init_program` and user data.
+func xaObjShakeCmodLitsFromRefs(cmod any, liveM any) any {
 	quos0 := xaCmodXcmquos(cmod)
 	quos1 := xaM4bFilterQuos(quos0, cmod, liveM, nil)
 	qs := xaM4bScanQvals(xaM4bQuosVals(quos1, nil), map[any]any{}, map[any]any{}, map[any]any{})
@@ -3373,5 +3368,16 @@ func xaAirM4bShakeCmodLits(cmod any, sst any, topCres any) any {
 		bigs1 := xaM4bFilterOrd(xaCmodXcmbigord(cmod), "xbig_", cmod, liveM, nth(2, qs), nil)
 		return xaCmodUpd(cmod, _quos, quos1, _symord, syms1, _strord, strs1, _bigord, bigs1)
 	}
+}
+
+// Shake unreferenced pre-interned `xq_*` quotes (and dead `xsym_*`/`xstr_*`/`xbig_*` literals not referenced by
+// compiled code, data tables, or surviving quotes) from `cmod` before compiling `xa_init_program`.
+func xaAirM4bShakeCmodLits(cmod any, sst any, topCres any) any {
+	m0 := xaAirM4bCollectUdataLbls(
+		xaCmodXcmdata(cmod),
+		xaAirM4bCollectCodeaccLbls(nth(2, sst), map[any]any{}),
+	)
+	liveM := func() any { if (topCres == nil) { return m0 }; return xaM4bLitRels(nth(3, topCres), m0) }()
+	return xaObjShakeCmodLitsFromRefs(cmod, liveM)
 }
 

@@ -873,6 +873,7 @@
        (or (xa-be-a64-peep-noreturn-trap-p lbl)
            (xa-be-a64-str-pfx-p lbl "rt_err_")
            (equal lbl "rt_b_error")
+           (equal lbl "rt_b_error_str")
            (equal lbl "rt_fatal_str")
            (equal lbl "rt_fx_ovf")
            (equal lbl "rt_type_err")

@@ -459,6 +459,7 @@ xa_air_rt_core_io_err_part_1b() ->
             [ret]
         ],
         [routine, "rt_freeze_noop", nil, '->', nil, [attrs, noguard], [ret]],
+        [routine, "rt_ret_neg1", nil, '->', [i64], [attrs, noguard, 'no-tc'], [ret, -1]],
         [routine, "rt_cli_noop_id", [[x, val]], val, [ret, x]],
         [
             routine,

@@ -2863,7 +2863,8 @@ func xaBeX64GcdNoreturnLblP(lbl any) any {
 			alEqual(lbl, "rt_sandbox_fuel_err") ||
 			alEqual(lbl, "rt_gc_oom") ||
 			alEqual(lbl, "rt_fatal_str") ||
-			alEqual(lbl, "rt_b_error")))
+			alEqual(lbl, "rt_b_error") ||
+			alEqual(lbl, "rt_b_error_str")))
 }
 
 // Produce a 1-to-1 same-index shadow instruction list for `xa-gcd-run` where any `(75)` (`pause`) immediately after

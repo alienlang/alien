@@ -4391,6 +4391,7 @@ func xavAirRtReturnsValP(cn *string, sigm map[string]any) bool {
 func xavAirRtTaggedValNameP(cn *string) bool {
 	return (stringp(cn) &&
 		(!(alEqual(cn, "rt_b_error"))) &&
+		(!(alEqual(cn, "rt_b_error_str"))) &&
 		(alEqual(cn, "rt_call_clo") ||
 			alEqual(cn, "rt_call_clo_vec") ||
 			((alLen(cn) >= 5) && alEqual(alSub(cn, 0, 5), "rt_b_"))))

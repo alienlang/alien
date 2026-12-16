@@ -1345,6 +1345,7 @@
            (equal lbl "rt_sb_cap_err")
            (equal lbl "rt_sandbox_fuel_err")
            (equal lbl "rt_b_error")
+           (equal lbl "rt_b_error_str")
            (equal lbl "rt_unwind_return"))))
 
 ;; Update jump-table register tracking state across one non-terminating instruction using a strict

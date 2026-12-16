@@ -1961,6 +1961,7 @@ template <typename K = AlVal>
         case int64_t{98}:
         {
           return (al_equal(lbl, "rt_b_error") ||
+            al_equal(lbl, "rt_b_error_str") ||
             al_equal(lbl, "rt_b_error_sb") ||
             al_equal(lbl, "rt_bytes_notstr") ||
             al_equal(lbl, "rt_bad_ret"));
@@ -2734,6 +2735,7 @@ template <typename K = AlVal, typename V = AlVal>
       "rt_b_write_stdout",
       "rt_b_print_str",
       "rt_b_print_err_str",
+      "rt_b_error_str",
       "rt_b_append_file",
       "rt_b_write_elf_raw",
       "rt_b_cli_args",

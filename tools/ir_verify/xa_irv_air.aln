@@ -2019,7 +2019,7 @@
 ;; Whether a tailcall.rt target outside the module returns tagged values (xa-air-v-rt-tagged-val-name-p): a closure
 ;; dispatcher or an rt_b_* builtin other than rt_b_error, which never returns.
 (def- xav-air-rt-tagged-val-name-p ((cn (? str))) -> bool
-  (and (stringp cn) (not (equal cn "rt_b_error"))
+  (and (stringp cn) (not (equal cn "rt_b_error")) (not (equal cn "rt_b_error_str"))
        (or (equal cn "rt_call_clo") (equal cn "rt_call_clo_vec") (and (fx>= (len cn) 5) (equal (sub cn 0 5) "rt_b_")))))
 
 ;; Results `crets` of an unguarded tail callee (a direct or module-defined tailcall.rt target) the caller can hand back

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 120 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 125 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -796,8 +796,9 @@ function xaAirRtShakeAllocRefs(args: unknown, acc: unknown): unknown {
   }
 }
 
-/** Extracts all direct and implicit runtime routine dependencies from one lowered AIR instruction for tree shaking. */
-export function xaAirRtShakeFnRefsInst(ins: unknown, acc: unknown): unknown {
+/** Extracts all direct and implicit runtime routine dependencies from one lowered AIR instruction (`fpx-soft-p` = nil on AArch64). */
+// local
+function xaAirRtShakeFnRefsInstOpts(ins: unknown, fpxSoftP: unknown, acc: unknown): unknown {
   const op0 = xaAirInstOp(ins);
   const op = (stringp(op0) ? op0 : al_str(op0));
   const args = xaAirInstArgs(ins);
@@ -886,22 +887,31 @@ export function xaAirRtShakeFnRefsInst(ins: unknown, acc: unknown): unknown {
     al_equal(op, "l.ffloor") ||
     al_equal(op, "l.fceil") ||
     al_equal(op, "l.ftrunc"))) {
-    const ty = nth(1n, head(xaAirInstDsts(ins)));
-    const lane = (pairp(ty) ? al_str(nth(1n, ty)) : ty);
-    const lanes = (pairp(ty) ? nth(2n, ty) : 1n);
-    const rt = xaAirFpxSoftHelper(op, lane, lanes);
-    if (al_equal(op, "v.f16.widen")) {
-      return cons(rt, cons("rt_f16_to_f32", acc));
-    } else if (al_equal(op, "v.f16.narrow")) {
-      return cons(rt, cons("rt_f32_to_f16", acc));
-    } else if (al_truthy(rt)) {
-      return cons(rt, acc);
-    } else {
+    if ((!al_truthy(fpxSoftP))) {
       return acc;
+    } else {
+      const ty = nth(1n, head(xaAirInstDsts(ins)));
+      const lane = (pairp(ty) ? al_str(nth(1n, ty)) : ty);
+      const lanes = (pairp(ty) ? nth(2n, ty) : 1n);
+      const rt = xaAirFpxSoftHelper(op, lane, lanes);
+      if (al_equal(op, "v.f16.widen")) {
+        return cons(rt, cons("rt_f16_to_f32", acc));
+      } else if (al_equal(op, "v.f16.narrow")) {
+        return cons(rt, cons("rt_f32_to_f16", acc));
+      } else if (al_truthy(rt)) {
+        return cons(rt, acc);
+      } else {
+        return acc;
+      }
     }
   } else {
     return acc;
   }
+}
+
+/** Extracts all direct and implicit runtime routine dependencies from one lowered AIR instruction for tree shaking. */
+export function xaAirRtShakeFnRefsInst(ins: unknown, acc: unknown): unknown {
+  return xaAirRtShakeFnRefsInstOpts(ins, true, acc);
 }
 
 /** Extracts direct and implicit runtime routine dependencies from a block terminator (tailcalls, catch-ret, traps). */
@@ -944,37 +954,60 @@ export function xaAirRtShakeFnRefsTerm(tm: unknown, acc: unknown): unknown {
   }
 }
 
-/** Collects runtime routine references across all instructions in a basic block. */
-export function xaAirRtShakeScanInsts(insts: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+/** Collects runtime routine references across all instructions in a basic block (`fpx-soft-p` = nil on AArch64). */
+// local
+function xaAirRtShakeScanInstsOpts(insts: unknown, i: unknown, n: unknown, fpxSoftP: unknown, acc: unknown): unknown {
   if ((i >= n)) {
     return acc;
   } else {
-    return xaAirRtShakeScanInsts(insts, al_wrap((i + 1n)), n, xaAirRtShakeFnRefsInst(xaAirVInstAt(insts, i), acc));
+    return xaAirRtShakeScanInstsOpts(insts, al_wrap((i + 1n)), n, fpxSoftP, xaAirRtShakeFnRefsInstOpts(xaAirVInstAt(insts, i), fpxSoftP, acc));
   }
 }
 
-/** Collects runtime routine references across all blocks and terminators of an AIR function. */
-export function xaAirRtShakeScanBlks(blks: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+/** Collects runtime routine references across all instructions in a basic block. */
+export function xaAirRtShakeScanInsts(insts: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+  return xaAirRtShakeScanInstsOpts(insts, i, n, true, acc);
+}
+
+/** Collects runtime routine references across all blocks and terminators of an AIR function with explicit `fpx-soft-p`. */
+// local
+function xaAirRtShakeScanBlksOpts(blks: unknown, i: unknown, n: unknown, fpxSoftP: unknown, acc: unknown): unknown {
   if ((i >= n)) {
     return acc;
   } else {
     const blk = xaAirVBlkAt(blks, i);
     const insts = xaAirBlkInsts(blk);
     const __th_1 = acc;
-    const __th_2 = xaAirRtShakeScanInsts(insts, 0n, xaAirVNinsts(insts), __th_1);
+    const __th_2 = xaAirRtShakeScanInstsOpts(insts, 0n, xaAirVNinsts(insts), fpxSoftP, __th_1);
     const __th_3 = xaAirRtShakeFnRefsTerm(xaAirBlkTerm(blk), __th_2);
-    return xaAirRtShakeScanBlks(blks, al_wrap((i + 1n)), n, __th_3);
+    return xaAirRtShakeScanBlksOpts(blks, al_wrap((i + 1n)), n, fpxSoftP, __th_3);
+  }
+}
+
+/** Collects runtime routine references across all blocks and terminators of an AIR function. */
+export function xaAirRtShakeScanBlks(blks: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+  return xaAirRtShakeScanBlksOpts(blks, i, n, true, acc);
+}
+
+/** Scans every function in a user AIR module to seed the runtime tree-shaker root set (`fpx-soft-p` = nil on AArch64). */
+// local
+function xaAirRtShakeScanModFnsOpts(fns: unknown, fpxSoftP: unknown, acc: unknown): unknown {
+  if ((fns === null)) {
+    return acc;
+  } else {
+    const blks = xaAirFnBlocks(head(fns));
+    return xaAirRtShakeScanModFnsOpts(tail(fns), fpxSoftP, xaAirRtShakeScanBlksOpts(blks, 0n, xaAirVNblks(blks), fpxSoftP, acc));
   }
 }
 
 /** Scans every function in a user AIR module to seed the runtime tree-shaker root set. */
 export function xaAirRtShakeScanModFns(fns: unknown, acc: unknown): unknown {
-  if ((fns === null)) {
-    return acc;
-  } else {
-    const blks = xaAirFnBlocks(head(fns));
-    return xaAirRtShakeScanModFns(tail(fns), xaAirRtShakeScanBlks(blks, 0n, xaAirVNblks(blks), acc));
-  }
+  return xaAirRtShakeScanModFnsOpts(fns, true, acc);
+}
+
+/** Scans every function in a user AIR module for AArch64 (omitting x86-64/Wasm32 soft-FMA/floor/f16 fallback roots). */
+export function xaAirRtShakeScanModFnsNofpx(fns: unknown, acc: unknown): unknown {
+  return xaAirRtShakeScanModFnsOpts(fns, null, acc);
 }
 
 /** True when integer `n` fits in a 61-bit tagged fixnum without needing a `xbig_*` / `rt_cstr_to_num` slot. */
@@ -1800,7 +1833,6 @@ function xaAirRtDietRefBitsLo(nm: unknown, bits: unknown): unknown {
       al_truthy(xaAirRtDietHasSubP(nm, "f16")) ||
       al_truthy(xaAirRtDietHasSubP(nm, "ryu")) ||
       al_truthy(xaAirRtDietHasSubP(nm, "parse_lisp")) ||
-      al_truthy(xaAirRtDietHasSubP(nm, "ffi_")) ||
       al_truthy(xaAirRtDietHasSubP(nm, "json")) ||
       al_truthy(xaAirRtDietHasSubP(nm, "raws")) ||
       al_truthy(xaAirRtDietHasSubP(nm, "adc_")) ||

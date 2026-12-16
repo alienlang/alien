@@ -1255,69 +1255,166 @@ private fun xaAirOptLSbposPrescanU(rpo: Any?, blocks: List<Any?>, insts: Any?, i
             val ins = insts[i.toInt()]
             val op0 = xaAirInstOp(ins)
             val op = if (stringp(op0)) op0 else op0.toString()
-            val c0 = if (op.size > 2L) charCodeAt(op, 0L) else 0L
-            val c2 = if (op.size > 2L) charCodeAt(op, 2L) else 0L
-            if (!((c0 == 104L && c2 == 99L) ||
-                (c0 == 108L &&
-                    (c2 == 118L || c2 == 97L || c2 == 101L || c2 == 110L || c2 == 103L || c2 == 108L || c2 == 116L)))) {
-                return xaAirOptLSbposPrescanU(
-                    rpo,
-                    blocks,
-                    insts,
-                    i + 1L,
-                    ni,
-                    hasCand,
-                    hasSb,
-                    zeroM,
-                    vbM,
-                    a7M,
-                    fixM,
-                    nfixM,
-                    gt0M
-                )
-            } else {
-                val dsts = xaAirInstDsts(ins)
-                val d0 = if (pairp(dsts) && dsts.second == null) xaAirVDstName(dsts.first) else null
-                val args = xaAirInstArgs(ins)
-                val zHit = (d0 != null &&
-                    c0 == 104L &&
-                    op == "h.const" &&
-                    pairp(args) &&
-                    args.second == null &&
-                    xaAirVOpTag(args.first) == "imm-i" &&
-                    xaAirVOpArg1(args.first) == 0L)
-                val vbHit = (d0 != null &&
-                    c2 == 118L &&
-                    op == "l.val.bits" &&
-                    pairp(args) &&
-                    args.second == null &&
-                    xaAirVOpTag(args.first) == "var")
-                val vb1: Map<Any?, Any?> = if (vbHit != null) (vbM + (d0 to xaAirVOpArg1(args.first))) else vbM // !unique
-                val a7v = if (d0 != null && c2 == 97L && op == "l.and") xaAirOptLSbposVarImm(args, 7L) else null
-                val a71: Map<Any?, Any?> = if (a7v != null && vb1.containsKey(a7v)) (a7M + (d0 to vb1[a7v])) else a7M // !unique
-                val eq0v = if (d0 != null && c2 == 101L && op == "l.eq") xaAirOptLSbposVarImm(args, 0L) else null
-                val fixVal = if (eq0v != null) a71[eq0v] else null
-                val fixHit = fixVal != null
-                val ne0v = if (d0 != null && c2 == 110L && op == "l.ne") xaAirOptLSbposVarImm(args, 0L) else null
-                val nfixVal = if (ne0v != null) a71[ne0v] else null
-                val nfixHit = nfixVal != null
-                val gtv = if ((c2 == 103L || c2 == 108L) && d0 != null) xaAirOptLSbposGt0Var(op, args) else null
-                val sbHit = (c2 == 116L && (xaAirOptLSbposTcSbP(op, args, xaAirInstAttrs(ins))) != null)
-                return xaAirOptLSbposPrescanU(
-                    rpo,
-                    blocks,
-                    insts,
-                    i + 1L,
-                    ni,
-                    (hasCand != null || sbHit != null || gtv != null || fixHit != null || nfixHit != null),
-                    (hasSb != null || sbHit != null),
-                    if (zHit != null) (zeroM + (d0 to true)) else zeroM,
-                    vb1,
-                    a71,
-                    if (fixHit != null) (fixM + (d0 to fixVal)) else fixM,
-                    if (nfixHit != null) (nfixM + (d0 to nfixVal)) else nfixM,
-                    if (gtv != null) (gt0M + (d0 to gtv)) else gt0M
-                )
+            val olen = op.size
+            val c0 = if (olen >= 4L) charCodeAt(op, 0L) else 0L
+            val i1 = i + 1L
+            when {
+                (c0 == 104L && olen == 7L && op == "h.const") -> {
+                    val dsts = xaAirInstDsts(ins)
+                    val args = if (pairp(dsts) && dsts.second == null) xaAirInstArgs(ins) else null
+                    val zh = (pairp(args) &&
+                        args.second == null &&
+                        xaAirVOpTag(args.first) == "imm-i" &&
+                        xaAirVOpArg1(args.first) == 0L)
+                    return xaAirOptLSbposPrescanU(
+                        rpo,
+                        blocks,
+                        insts,
+                        i1,
+                        ni,
+                        hasCand,
+                        hasSb,
+                        if (zh != null) (zeroM + (xaAirVDstName(dsts.first) to true)) else zeroM,
+                        vbM,
+                        a7M,
+                        fixM,
+                        nfixM,
+                        gt0M
+                    )
+                }
+                !(c0 == 108L) -> {
+                    return xaAirOptLSbposPrescanU(
+                        rpo, blocks, insts, i1, ni, hasCand, hasSb, zeroM, vbM, a7M, fixM, nfixM,
+                        gt0M
+                    )
+                }
+                else -> {
+                    when (charCodeAt(op, 2L)) {
+                        118L -> {
+                            val dsts = if (olen == 10L && op == "l.val.bits") xaAirInstDsts(ins) else null
+                            val args = if (pairp(dsts) && dsts.second == null) xaAirInstArgs(ins) else null
+                            val vh = (pairp(args) && args.second == null && xaAirVOpTag(args.first) == "var")
+                            return xaAirOptLSbposPrescanU(
+                                rpo,
+                                blocks,
+                                insts,
+                                i1,
+                                ni,
+                                hasCand,
+                                hasSb,
+                                zeroM,
+                                if (vh != null) (vbM + (xaAirVDstName(dsts.first) to xaAirVOpArg1(args.first))) else vbM,
+                                a7M,
+                                fixM,
+                                nfixM,
+                                gt0M
+                            )
+                        }
+                        97L -> {
+                            val dsts = if (olen == 5L && vbM.size > 0L && op == "l.and") xaAirInstDsts(ins) else null
+                            val a7v = if (pairp(dsts) && dsts.second == null) xaAirOptLSbposVarImm(xaAirInstArgs(ins), 7L) else null
+                            val vbv = if (a7v == null) null else vbM[a7v]
+                            return xaAirOptLSbposPrescanU(
+                                rpo,
+                                blocks,
+                                insts,
+                                i1,
+                                ni,
+                                hasCand,
+                                hasSb,
+                                zeroM,
+                                vbM,
+                                if (vbv == null) a7M else (a7M + (xaAirVDstName(dsts.first) to vbv)),
+                                fixM,
+                                nfixM,
+                                gt0M
+                            )
+                        }
+                        101L -> {
+                            val dsts = if (olen == 4L && a7M.size > 0L && op == "l.eq") xaAirInstDsts(ins) else null
+                            val ev = if (pairp(dsts) && dsts.second == null) xaAirOptLSbposVarImm(xaAirInstArgs(ins), 0L) else null
+                            val fv = if (ev == null) null else a7M[ev]
+                            return xaAirOptLSbposPrescanU(
+                                rpo,
+                                blocks,
+                                insts,
+                                i1,
+                                ni,
+                                (hasCand != null || fv != null),
+                                hasSb,
+                                zeroM,
+                                vbM,
+                                a7M,
+                                if (fv == null) fixM else (fixM + (xaAirVDstName(dsts.first) to fv)),
+                                nfixM,
+                                gt0M
+                            )
+                        }
+                        110L -> {
+                            val dsts = if (olen == 4L && a7M.size > 0L && op == "l.ne") xaAirInstDsts(ins) else null
+                            val nv = if (pairp(dsts) && dsts.second == null) xaAirOptLSbposVarImm(xaAirInstArgs(ins), 0L) else null
+                            val nfv = if (nv == null) null else a7M[nv]
+                            return xaAirOptLSbposPrescanU(
+                                rpo,
+                                blocks,
+                                insts,
+                                i1,
+                                ni,
+                                (hasCand != null || nfv != null),
+                                hasSb,
+                                zeroM,
+                                vbM,
+                                a7M,
+                                fixM,
+                                if (nfv == null) nfixM else (nfixM + (xaAirVDstName(dsts.first) to nfv)),
+                                gt0M
+                            )
+                        }
+                        103L, 108L -> {
+                            val dsts = if (olen == 4L) xaAirInstDsts(ins) else null
+                            val gv = if (pairp(dsts) && dsts.second == null) xaAirOptLSbposGt0Var(op, xaAirInstArgs(ins)) else null
+                            return xaAirOptLSbposPrescanU(
+                                rpo,
+                                blocks,
+                                insts,
+                                i1,
+                                ni,
+                                (hasCand != null || gv != null),
+                                hasSb,
+                                zeroM,
+                                vbM,
+                                a7M,
+                                fixM,
+                                nfixM,
+                                if (gv == null) gt0M else (gt0M + (xaAirVDstName(dsts.first) to gv))
+                            )
+                        }
+                        116L -> {
+                            val sh = (olen == 9L && (xaAirOptLSbposTcSbP(op, xaAirInstArgs(ins), xaAirInstAttrs(ins))) != null)
+                            return xaAirOptLSbposPrescanU(
+                                rpo,
+                                blocks,
+                                insts,
+                                i1,
+                                ni,
+                                (hasCand != null || sh != null),
+                                (hasSb != null || sh != null),
+                                zeroM,
+                                vbM,
+                                a7M,
+                                fixM,
+                                nfixM,
+                                gt0M
+                            )
+                        }
+                        else -> {
+                            return xaAirOptLSbposPrescanU(
+                                rpo, blocks, insts, i1, ni, hasCand, hasSb, zeroM, vbM, a7M, fixM, nfixM,
+                                gt0M
+                            )
+                        }
+                    }
+                }
             }
         }
         rpo == null -> {
@@ -2752,17 +2849,7 @@ fun xaAirOptLSbPosCore(blocks: Any?, blkidx: Any?, rrOpt: Any?, hasHnd: Any?, ha
     } else {
         val rr = if (rrOpt == null) xaAirOptBlksRpoOpt(blocks, blkidx, hasHnd) else rrOpt
         val rpo = rr.first
-        val info = xaAirOptLSbposPrescanRpo(
-            rpo,
-            blocks,
-            null,
-            emptyMap(),
-            emptyMap(),
-            emptyMap(),
-            emptyMap(),
-            emptyMap(),
-            emptyMap()
-        )
+        val info = xaAirOptLSbposPrescanRpo(rpo, blocks, null, null, null, null, null, null, null)
         if (!((nth(0L, info)) != null)) {
             return Pair(blocks, null)
         } else {
@@ -6384,7 +6471,7 @@ private fun xaAirIpaSvnmRtSetFlat(s: Any?, i: Long, n: Long, m: Any?): Any? {
 }
 
 fun xaAirIpaSvnmX64RtMap(): Any? {
-    val s = "rt_prim_oob rt_prim_oob_val rt_err_i32_rng rt_err_u8_rng rt_err_type rt_err_type_val rt_err_pair rt_err_pair_val rt_err_not_num rt_err_not_num_val rt_err_not_str rt_err_not_str_val rt_err_not_vec rt_err_arity rt_err_notfn rt_err_i64_val rt_err_len_type rt_err_str_big rt_div_zero rt_sb_stack_err rt_sb_cap_err rt_b_error rt_fatal_str rt_rem_slot rt_alloc rt_alloc_slow rt_alloc_clo rt_cons_slow rt_str_alloc rt_str_alloc_slow rt_vec_slow rt_f64_box rt_i64_to_val rt_val_to_i64 rt_val_to_raw_i64 rt_try_unbox_i64 rt_w1d_vec_writable rt_w1d_in_nursery rt_arena_enter rt_arena_exit rt_b_car rt_b_cdr rt_b_list rt_b_length rt_b_len rt_b_nth rt_b_elt rt_b_append rt_b_member rt_b_assoc rt_b_vec rt_b_vec_len rt_b_vec_set rt_fbip_vec_set rt_b_list_to_vec rt_b_put rt_b_make_map rt_b_map_has rt_b_map_del rt_b_map_keys rt_b_map_len rt_fbip_map_put rt_b_string_length rt_b_string_append rt_b_string_join rt_b_string_ref rt_b_char_code rt_b_char_code_at rt_b_string_downcase rt_b_string_eq_at rt_b_str_eq rt_b_string_find rt_b_symbol_to_string rt_b_string_to_symbol rt_b_number_to_string rt_b_string_to_number rt_b_int rt_b_str rt_b_sym rt_b_f64 rt_b_format_sexp rt_b_format_program rt_b_parse_lisp rt_b_print rt_b_print_str rt_b_print_err rt_b_print_err_str rt_b_write_stdout rt_b_read_file rt_b_write_file rt_b_read_line rt_b_bytes_write_file rt_b_write_elf_raw rt_b_sys_time_ns rt_b_sys_wall_seconds rt_b_sys_argv rt_b_cli_args rt_b_sys_stat rt_b_sys_exec rt_b_add rt_b_sub rt_b_mul rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_numberp rt_b_null rt_b_not rt_b_pairp rt_b_symbolp rt_b_stringp rt_b_functionp rt_b_vecp rt_b_eq rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxor rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_fxmulhi rt_b_i64_vec_make rt_b_i64_vec_len rt_b_i64_vec_ref rt_b_i64_vec_set rt_fbip_i64_vec_set rt_b_i32_vec_make rt_b_i32_vec_len rt_b_i32_vec_ref rt_b_i32_vec_set rt_fbip_i32_vec_set rt_b_u8_vec_make rt_b_u8_vec_len rt_b_u8_vec_ref rt_b_u8_vec_set rt_fbip_u8_vec_set rt_b_u8_vec_copy rt_fbip_u8_vec_copy rt_b_f64_vec_make rt_b_f64_vec_len rt_b_f64_vec_ref rt_b_f64_vec_set rt_fbip_f64_vec_set rt_b_f32_vec_make rt_b_f32_vec_len rt_b_f32_vec_ref rt_b_f32_vec_set rt_fbip_f32_vec_set rt_b_strbuf_make rt_b_strbuf_push rt_b_strbuf_push_byte rt_b_strbuf_finish rt_fbip_strbuf_push rt_fbip_strbuf_push_byte rt_b_bytes_len rt_b_bytes_byte rt_b_bytes_concat rt_b_bytes_u32 rt_b_bytes_u64 rt_b_bytes_from_str rt_b_bytes_to_str rt_b_bytes_sub rt_b_pvec_make rt_b_pvec_len rt_b_pvec_get rt_b_pvec_set rt_b_pvec_push rt_b_slice_len rt_b_slice_ref rt_b_slice_to_string "
+    val s = "rt_prim_oob rt_prim_oob_val rt_err_i32_rng rt_err_u8_rng rt_err_type rt_err_type_val rt_err_pair rt_err_pair_val rt_err_not_num rt_err_not_num_val rt_err_not_str rt_err_not_str_val rt_err_not_vec rt_err_arity rt_err_notfn rt_err_i64_val rt_err_len_type rt_err_str_big rt_div_zero rt_sb_stack_err rt_sb_cap_err rt_b_error rt_b_error_str rt_fatal_str rt_rem_slot rt_alloc rt_alloc_slow rt_alloc_clo rt_cons_slow rt_str_alloc rt_str_alloc_slow rt_vec_slow rt_f64_box rt_i64_to_val rt_val_to_i64 rt_val_to_raw_i64 rt_try_unbox_i64 rt_w1d_vec_writable rt_w1d_in_nursery rt_arena_enter rt_arena_exit rt_b_car rt_b_cdr rt_b_list rt_b_length rt_b_len rt_b_nth rt_b_elt rt_b_append rt_b_member rt_b_assoc rt_b_vec rt_b_vec_len rt_b_vec_set rt_fbip_vec_set rt_b_list_to_vec rt_b_put rt_b_make_map rt_b_map_has rt_b_map_del rt_b_map_keys rt_b_map_len rt_fbip_map_put rt_b_string_length rt_b_string_append rt_b_string_join rt_b_string_ref rt_b_char_code rt_b_char_code_at rt_b_string_downcase rt_b_string_eq_at rt_b_str_eq rt_b_string_find rt_b_symbol_to_string rt_b_string_to_symbol rt_b_number_to_string rt_b_string_to_number rt_b_int rt_b_str rt_b_sym rt_b_f64 rt_b_format_sexp rt_b_format_program rt_b_parse_lisp rt_b_print rt_b_print_str rt_b_print_err rt_b_print_err_str rt_b_write_stdout rt_b_read_file rt_b_write_file rt_b_read_line rt_b_bytes_write_file rt_b_write_elf_raw rt_b_sys_time_ns rt_b_sys_wall_seconds rt_b_sys_argv rt_b_cli_args rt_b_sys_stat rt_b_sys_exec rt_b_add rt_b_sub rt_b_mul rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_numberp rt_b_null rt_b_not rt_b_pairp rt_b_symbolp rt_b_stringp rt_b_functionp rt_b_vecp rt_b_eq rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxor rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_fxmulhi rt_b_i64_vec_make rt_b_i64_vec_len rt_b_i64_vec_ref rt_b_i64_vec_set rt_fbip_i64_vec_set rt_b_i32_vec_make rt_b_i32_vec_len rt_b_i32_vec_ref rt_b_i32_vec_set rt_fbip_i32_vec_set rt_b_u8_vec_make rt_b_u8_vec_len rt_b_u8_vec_ref rt_b_u8_vec_set rt_fbip_u8_vec_set rt_b_u8_vec_copy rt_fbip_u8_vec_copy rt_b_f64_vec_make rt_b_f64_vec_len rt_b_f64_vec_ref rt_b_f64_vec_set rt_fbip_f64_vec_set rt_b_f32_vec_make rt_b_f32_vec_len rt_b_f32_vec_ref rt_b_f32_vec_set rt_fbip_f32_vec_set rt_b_strbuf_make rt_b_strbuf_push rt_b_strbuf_push_byte rt_b_strbuf_finish rt_fbip_strbuf_push rt_fbip_strbuf_push_byte rt_b_bytes_len rt_b_bytes_byte rt_b_bytes_concat rt_b_bytes_u32 rt_b_bytes_u64 rt_b_bytes_from_str rt_b_bytes_to_str rt_b_bytes_sub rt_b_pvec_make rt_b_pvec_len rt_b_pvec_get rt_b_pvec_set rt_b_pvec_push rt_b_slice_len rt_b_slice_ref rt_b_slice_to_string "
     return xaAirIpaSvnmRtSetFlat(s, 0L, s.length, emptyMap())
 }
 

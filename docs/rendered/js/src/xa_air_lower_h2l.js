@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 244 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 245 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -312,7 +312,14 @@ function xaAirH2lStSetElideu64(st, m) {
 
 /** Read whether heavy `-O2` inline H->L lowerings (e.g. fixnum/short-string HAMT map-get) are enabled. */
 function xaAirH2lStO2P(st) {
-  return al_eq(al_vec_ref(al_vec_ref(st, 5n), 14n), true);
+  const v = al_vec_ref(al_vec_ref(st, 5n), 14n);
+  return (al_eq(v, true) || al_eq(v, sym("o2-wasm")));
+}
+
+/** Read whether H->L lowering targets Wasm32 in size or `-O2` mode (`'size-wasm` or `'o2-wasm`). */
+function xaAirH2lStWasmP(st) {
+  const v = al_vec_ref(al_vec_ref(st, 5n), 14n);
+  return (al_eq(v, sym("size-wasm")) || al_eq(v, sym("o2-wasm")));
 }
 
 /** Read whether size-compact H->L lowering (`-Os` or `--wasm-compact`) is enabled for the current function. */

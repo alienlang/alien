@@ -2609,47 +2609,6 @@
         t
         (xa-air-dt-unsafe-p blks (fx+ bi 1) nb)))))
 
-;; Canonical signature key for a pure cold trap block `b` (0-param trap/unreachable/const-user-err, or 1-val-param i64 trap).
-(def- xa-air-dt-blk-key (b)
-  (let* ((ps (xa-air-blk-params b))
-         (is (xa-air-blk-insts b))
-         (ni (if (vecp is) (vec-len is) 0))
-         (tm (xa-air-blk-term b)))
-    (if (null tm)
-      nil
-      (let ((top (str (xa-air-term-op tm)))
-            (ta (xa-air-term-args tm)))
-        (cond
-          ((null ps)
-           (cond
-             ((and (fx= ni 0) (equal top "unreachable")) "unr")
-             ((and (fx= ni 0) (equal top "trap") (fx= (xa-list-len ta) 1) (eq (xa-air-v-op-tag (car ta)) 'imm-sym))
-              (cat "t0:" (str (xa-air-v-op-arg1 (car ta)))))
-             ((and (fx= ni 0) (equal top "trap") (fx= (xa-list-len ta) 2)
-                   (eq (xa-air-v-op-tag (car ta)) 'imm-sym) (equal (str (xa-air-v-op-arg1 (car ta))) "user")
-                   (eq (xa-air-v-op-tag (nth 1 ta)) 'imm-data))
-              (cat "u1:" (str (xa-air-v-op-arg1 (nth 1 ta)))))
-             ((and (fx= ni 1) (equal top "trap") (fx= (xa-list-len ta) 2)
-                   (eq (xa-air-v-op-tag (car ta)) 'imm-sym) (equal (str (xa-air-v-op-arg1 (car ta))) "user")
-                   (eq (xa-air-v-op-tag (nth 1 ta)) 'var))
-              (let* ((i0 (vec-ref is 0))
-                     (ds (xa-air-inst-dsts i0))
-                     (ia (xa-air-inst-args i0)))
-                (if (and (equal (str (xa-air-inst-op i0)) "h.const")
-                         (pairp ds) (null (cdr ds)) (equal (nth 0 (car ds)) (xa-air-v-op-arg1 (nth 1 ta)))
-                         (fx= (xa-list-len ia) 1) (eq (xa-air-v-op-tag (car ia)) 'imm-data))
-                  (cat "u1:" (str (xa-air-v-op-arg1 (car ia))))
-                  nil)))
-             (t nil)))
-          ((and (pairp ps) (null (cdr ps)) (equal (str (nth 1 (car ps))) "val")
-                (null (xa-air-v-param-facts (car ps)))
-                (fx= ni 0) (equal top "trap") (fx= (xa-list-len ta) 2)
-                (eq (xa-air-v-op-tag (car ta)) 'imm-sym) (equal (str (xa-air-v-op-arg1 (car ta))) "i64")
-                (eq (xa-air-v-op-tag (nth 1 ta)) 'var)
-                (equal (xa-air-v-op-arg1 (nth 1 ta)) (nth 0 (car ps))))
-           "i64p")
-          (t nil))))))
-
 ;; Build redirect map `dup-bname -> canon-bname` scanning `blks` backward so highest-index cold copy stays canonical.
 (def- xa-air-dt-scan (blks (bi i64) seen redir)
   (if (fx<= bi 0)

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 67 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 70 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_refs_use_try_p/1, xa_air_rt_refs_use_sym_p/1, xa_air_rt_compact_elf_alts_ext/8, xa_air_rt_compact_obj_alts_ext/7, xa_air_rt_refs_use_par_p/1, xa_air_rt_alts_has_target_p/2, xa_air_rt_standalone_jit_aliases/3, xa_air_rt_shaken_raw_from_refs_opts/5, xa_air_rt_shaken_mod_from_refs_mode/5, xa_air_rt_full_raw_and_lbl_map_for/1, xa_air_rt_full_raw_and_lbl_map/0, xa_air_rt_fpre_table/0, xa_air_rt_rform_names_map/2, xa_air_rt_fn_bclo_list/2, xa_air_rt_merge_bclo_list/3, xa_air_rt_merge_fn_bclo_lists/3, xa_air_rt_bclo_refs_from_fn_lists/4, xa_air_rt_shaken_mod_and_lbl_map_mode/5, xa_air_rt_shaken_mod_and_lbl_map_opts/4, xa_air_rt_jit_syms_dedup/3, xa_air_rt_emit_tail_guard_x64_onto/1, xa_air_rt_raw_fd_ptr_sym_p/1, xa_air_rt_jit_skip_key_p/1, xa_air_rt_jit_filter_keys/2, xa_air_rt_jit_syms_from/1, xa_air_rt_jit_syms/0, xa_air_rt_jit_syms_x64/2, xa_air_rt_jit_ref_p/1, xa_air_rt_any_jit_ref_p/1, xa_air_rt_jit_fn_name_p/1, xa_air_rt_any_jit_fn_p/1, xa_air_rt_mod_uses_jit_p/1, xa_air_rt_filter_defined_syms/3, xa_air_rt_fn_names_map/2, xa_air_rt_m4b_str_in_p/2, xa_air_rt_find_fn/2, xa_air_rt_index_routine_groups/4, xa_air_rt_emit_routine_groups/3, xa_air_rt_merge_routine_groups_indexed/1, xa_air_rt_raw_worklist_indexed_exp/7, xa_air_rt_raw_worklist_indexed/7, xa_air_rt_raw_live_data/3, xa_air_rt_live_data_forms/4, xa_air_rt_static_data_items/4, xa_air_rt_live_data_items/4, xa_air_rt_bclo_refs_from_lists/2, xa_air_rt_named_forms/1, xa_air_rt_index_forms_by_name/2, xa_air_rt_names_to_forms/3]).
+-export([xa_air_rt_refs_use_try_p/1, xa_air_rt_refs_use_sym_p/1, xa_air_rt_compact_elf_alts_ext/8, xa_air_rt_compact_obj_alts_ext_btbl/8, xa_air_rt_compact_obj_alts_ext/7, xa_air_rt_refs_use_par_p/1, xa_air_rt_alts_has_target_p/2, xa_air_rt_standalone_jit_aliases/3, xa_air_rt_shaken_raw_from_refs_opts/5, xa_air_rt_shaken_mod_from_refs_mode/5, xa_air_rt_full_raw_and_lbl_map_for/1, xa_air_rt_full_raw_and_lbl_map/0, xa_air_rt_fpre_table/0, xa_air_rt_rform_names_map/2, xa_air_rt_fn_bclo_list/2, xa_air_rt_merge_bclo_list/3, xa_air_rt_merge_fn_bclo_lists/3, xa_air_rt_bclo_refs_from_fn_lists/4, xa_air_rt_shaken_mod_and_lbl_map_mode/5, xa_air_rt_shaken_mod_and_lbl_map_opts/4, xa_air_rt_jit_syms_dedup/3, xa_air_rt_emit_tail_guard_x64_onto/1, xa_air_rt_raw_fd_ptr_sym_p/1, xa_air_rt_jit_skip_key_p/1, xa_air_rt_jit_filter_keys/2, xa_air_rt_jit_syms_from/1, xa_air_rt_jit_syms/0, xa_air_rt_jit_syms_x64/2, xa_air_rt_jit_ref_p/1, xa_air_rt_any_jit_ref_p/1, xa_air_rt_jit_fn_name_p/1, xa_air_rt_any_jit_fn_p/1, xa_air_rt_mod_uses_jit_p/1, xa_air_rt_filter_defined_syms/3, xa_air_rt_fn_names_map/2, xa_air_rt_m4b_str_in_p/2, xa_air_rt_find_fn/2, xa_air_rt_index_routine_groups/4, xa_air_rt_emit_routine_groups/3, xa_air_rt_merge_routine_groups_indexed/1, xa_air_rt_raw_worklist_indexed_exp/7, xa_air_rt_raw_worklist_indexed/7, xa_air_rt_raw_live_data/3, xa_air_rt_live_data_forms/4, xa_air_rt_static_data_items/4, xa_air_rt_live_data_items/4, xa_air_rt_bclo_refs_from_lists/2, xa_air_rt_named_forms/1, xa_air_rt_index_forms_by_name/2, xa_air_rt_names_to_forms/3]).
 
 %% Accumulate upper capability bits (raws, pvec, map, pfold, pmapv, pmap, jit-sb, cli-gen) for symbol `nm`.
 % local
@@ -77,7 +77,7 @@ xa_air_rt_cli_min_u_ref_ok_p(Nm) ->
         _ ->
             xa_set_has(
                 Nm,
-                " rt_b_print_str rt_b_print_err_str rt_b_write_stdout rt_b_null rt_b_not rt_b_eq rt_div_zero rt_prim_oob rt_sb_stack_err rt_err_type rt_err_i64_val rt_err_not_num rt_err_pair rt_err_arity rt_err_notfn rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxor rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_string_length rt_b_char_code_at rt_b_string_eq_at rt_b_str_eq rt_b_string_find rt_write_all rt_write_cstr "
+                " rt_b_print_str rt_b_print_err_str rt_b_error_str rt_b_write_stdout rt_b_null rt_b_not rt_b_eq rt_div_zero rt_prim_oob rt_sb_stack_err rt_err_type rt_err_i64_val rt_err_not_num rt_err_pair rt_err_arity rt_err_notfn rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxor rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_string_length rt_b_char_code_at rt_b_string_eq_at rt_b_str_eq rt_b_string_find rt_write_all rt_write_cstr "
             )
     end.
 
@@ -171,6 +171,9 @@ xa_air_rt_refs_use_sym_p(Refs) ->
                     (Nm =:= "rt_str_range_to_sym") orelse
                     (Nm =:= "rt_b_parse_lisp") orelse
                     (Nm =:= "rt_clo_parse_lisp") orelse
+                    (Nm =:= "rt_parse_lisp") orelse
+                    (Nm =:= "rt_b_format_program") orelse
+                    (Nm =:= "rt_clo_format_program") orelse
                     (Nm =:= "rt_cli_aln_file_arg") orelse
                     (Nm =:= "rt_cli_aln_manifest")))
         end) of
@@ -179,7 +182,7 @@ xa_air_rt_refs_use_sym_p(Refs) ->
         end
     end.
 
-%% True when any symbol in `refs` interns symbols on user hot paths (so the L1/L2/L3-cached interner stays live).
+%% True when any symbol in `refs` interns symbols on user hot paths or runtime helpers after init.
 % local
 xa_air_rt_refs_use_hot_sym_p(Refs) ->
     case (Refs =:= nil orelse Refs =:= []) of
@@ -195,14 +198,19 @@ xa_air_rt_refs_use_hot_sym_p(Refs) ->
                     (Nm =:= "rt_clo_slice_to_symbol") orelse
                     (Nm =:= "rt_str_range_to_sym") orelse
                     (Nm =:= "rt_b_parse_lisp") orelse
-                    (Nm =:= "rt_clo_parse_lisp")))
+                    (Nm =:= "rt_clo_parse_lisp") orelse
+                    (Nm =:= "rt_parse_lisp") orelse
+                    (Nm =:= "rt_b_format_program") orelse
+                    (Nm =:= "rt_clo_format_program") orelse
+                    (Nm =:= "rt_cli_aln_file_arg") orelse
+                    (Nm =:= "rt_cli_aln_manifest")))
         end) of
             true -> true;
             false -> xa_air_rt_refs_use_hot_sym_p(al_cdr(Refs))
         end
     end.
 
-%% True when any symbol in `refs` can create an `ext-bytes` or `mut-bytes` handle.
+%% True when any symbol in `refs` can create an `ext-bytes` or `mut-bytes` handle (including host-registered `--lib` views).
 % local
 xa_air_rt_refs_use_eb_p(Refs) ->
     case (Refs =:= nil orelse Refs =:= []) of
@@ -215,10 +223,138 @@ xa_air_rt_refs_use_eb_p(Refs) ->
                     (Nm =:= "rt_ffi_ext_bytes_wrap") orelse
                     (Nm =:= "rt_clo_ffi_ext_bytes_wrap") orelse
                     (Nm =:= "rt_ffi_cmutbytes_to_val") orelse
-                    (Nm =:= "rt_b_ext_bytes_from_str")))
+                    (Nm =:= "rt_b_ext_bytes_from_str") orelse
+                    (Nm =:= "rt_lib_ext_bytes_register")))
         end) of
             true -> true;
             false -> xa_air_rt_refs_use_eb_p(al_cdr(Refs))
+        end
+    end.
+
+%% Conservative predicate: true when runtime symbol `nm` can produce a tag-6 BigInt value.
+% local
+xa_air_rt_ref_uses_big_p(Nm) ->
+    case is_list(Nm) of
+        true ->
+            case xa_air_rt_diet_has_sub_p(Nm, "big") of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case xa_air_rt_diet_has_sub_p(Nm, "i64_to_val") of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            case xa_air_rt_diet_has_sub_p(Nm, "u64_to_val") of
+                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                _ ->
+                                    case xa_air_rt_diet_has_sub_p(Nm, "u64") of
+                                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                        _ ->
+                                            case xa_air_rt_diet_has_sub_p(Nm, "i64_at") of
+                                                AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                                _ ->
+                                                    case xa_air_rt_diet_has_sub_p(Nm, "cstr_to_num") of
+                                                        AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                                        _ ->
+                                                            case xa_air_rt_diet_has_sub_p(Nm, "string_to_number") of
+                                                                AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
+                                                                _ ->
+                                                                    case xa_air_rt_diet_has_sub_p(Nm, "parse_lisp") of
+                                                                        AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
+                                                                        _ ->
+                                                                            case xa_air_rt_diet_has_sub_p(Nm, "f64_to_int") of
+                                                                                AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
+                                                                                _ ->
+                                                                                    case xa_air_rt_diet_has_sub_p(Nm, "f64_to_bits") of
+                                                                                        AlOr_10 when AlOr_10 =/= nil, AlOr_10 =/= false -> AlOr_10;
+                                                                                        _ ->
+                                                                                            case xa_air_rt_diet_has_sub_p(Nm, "read_i64") of
+                                                                                                AlOr_11 when AlOr_11 =/= nil, AlOr_11 =/= false -> AlOr_11;
+                                                                                                _ ->
+                                                                                                    case xa_air_rt_diet_has_sub_p(Nm, "ptr_add") of
+                                                                                                        AlOr_12 when AlOr_12 =/= nil, AlOr_12 =/= false -> AlOr_12;
+                                                                                                        _ ->
+                                                                                                            case xa_air_rt_diet_has_sub_p(Nm, "alloc_buf") of
+                                                                                                                AlOr_13 when AlOr_13 =/= nil, AlOr_13 =/= false -> AlOr_13;
+                                                                                                                _ ->
+                                                                                                                    case xa_air_rt_diet_has_sub_p(Nm, "secret_alloc") of
+                                                                                                                        AlOr_14 when AlOr_14 =/= nil, AlOr_14 =/= false -> AlOr_14;
+                                                                                                                        _ ->
+                                                                                                                            case xa_air_rt_diet_has_sub_p(Nm, "sys_time") of
+                                                                                                                                AlOr_15 when AlOr_15 =/= nil, AlOr_15 =/= false -> AlOr_15;
+                                                                                                                                _ ->
+                                                                                                                                    case xa_air_rt_diet_has_sub_p(Nm, "sys_wall") of
+                                                                                                                                        AlOr_16 when AlOr_16 =/= nil, AlOr_16 =/= false -> AlOr_16;
+                                                                                                                                        _ ->
+                                                                                                                                            case xa_air_rt_diet_has_sub_p(Nm, "sys_stat") of
+                                                                                                                                                AlOr_17 when AlOr_17 =/= nil, AlOr_17 =/= false -> AlOr_17;
+                                                                                                                                                _ ->
+                                                                                                                                                    case xa_air_rt_diet_has_sub_p(Nm, "sys_lstat") of
+                                                                                                                                                        AlOr_18 when AlOr_18 =/= nil, AlOr_18 =/= false -> AlOr_18;
+                                                                                                                                                        _ ->
+                                                                                                                                                            case xa_air_rt_diet_has_sub_p(Nm, "fd_size") of
+                                                                                                                                                                AlOr_19 when AlOr_19 =/= nil, AlOr_19 =/= false -> AlOr_19;
+                                                                                                                                                                _ ->
+                                                                                                                                                                    case xa_air_rt_diet_has_sub_p(Nm, "fd_mmap") of
+                                                                                                                                                                        AlOr_20 when AlOr_20 =/= nil, AlOr_20 =/= false -> AlOr_20;
+                                                                                                                                                                        _ ->
+                                                                                                                                                                            case xa_air_rt_diet_has_sub_p(Nm, "fd_write") of
+                                                                                                                                                                                AlOr_21 when AlOr_21 =/= nil, AlOr_21 =/= false -> AlOr_21;
+                                                                                                                                                                                _ ->
+                                                                                                                                                                                    case xa_air_rt_diet_has_sub_p(Nm, "uring") of
+                                                                                                                                                                                        AlOr_22 when AlOr_22 =/= nil, AlOr_22 =/= false -> AlOr_22;
+                                                                                                                                                                                        _ ->
+                                                                                                                                                                                            case xa_air_rt_diet_has_sub_p(Nm, "proc_spawn") of
+                                                                                                                                                                                                AlOr_23 when AlOr_23 =/= nil, AlOr_23 =/= false -> AlOr_23;
+                                                                                                                                                                                                _ ->
+                                                                                                                                                                                                    case xa_air_rt_diet_has_sub_p(Nm, "shm_ring") of
+                                                                                                                                                                                                        AlOr_24 when AlOr_24 =/= nil, AlOr_24 =/= false -> AlOr_24;
+                                                                                                                                                                                                        _ ->
+                                                                                                                                                                                                            case xa_air_rt_diet_has_sub_p(Nm, "xxh64") of
+                                                                                                                                                                                                                AlOr_25 when AlOr_25 =/= nil, AlOr_25 =/= false -> AlOr_25;
+                                                                                                                                                                                                                _ ->
+                                                                                                                                                                                                                    case xa_air_rt_diet_has_sub_p(Nm, "i128") of
+                                                                                                                                                                                                                        AlOr_26 when AlOr_26 =/= nil, AlOr_26 =/= false -> AlOr_26;
+                                                                                                                                                                                                                        _ ->
+                                                                                                                                                                                                                            xa_set_has(
+                                                                                                                                                                                                                                Nm,
+                                                                                                                                                                                                                                " rt_add2 rt_sub2 rt_mul2 rt_div2 rt_mod2 rt_neg rt_add2_fold rt_sub2_fold rt_mul2_fold rt_variadic_add rt_variadic_mul rt_b_add rt_b_sub rt_b_mul rt_b_int rt_clo_add rt_clo_sub rt_clo_mul rt_clo_div rt_clo_mod rt_clo_int rt_b_i32_vec_dot rt_clo_i32_vec_dot rt_b_i32_vec_sum rt_clo_i32_vec_sum rt_vref_i64s rt_b_pfold rt_clo_pfold "
+                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                    end
+                                                                                                                                                                                                            end
+                                                                                                                                                                                                    end
+                                                                                                                                                                                            end
+                                                                                                                                                                                    end
+                                                                                                                                                                            end
+                                                                                                                                                                    end
+                                                                                                                                                            end
+                                                                                                                                                    end
+                                                                                                                                            end
+                                                                                                                                    end
+                                                                                                                            end
+                                                                                                                    end
+                                                                                                            end
+                                                                                                    end
+                                                                                            end
+                                                                                    end
+                                                                            end
+                                                                    end
+                                                            end
+                                                    end
+                                            end
+                                    end
+                            end
+                    end
+            end;
+        false -> nil
+    end.
+
+%% True when any symbol in `refs` can construct a tag-6 BigInt value.
+% local
+xa_air_rt_refs_use_big_p(Refs) ->
+    case (Refs =:= nil orelse Refs =:= []) of
+        true -> nil;
+        false -> case al_truthy(xa_air_rt_ref_uses_big_p(al_car(Refs))) of
+            true -> true;
+            false -> xa_air_rt_refs_use_big_p(al_cdr(Refs))
         end
     end.
 
@@ -600,8 +736,8 @@ xa_air_rt_refs_use_arena_p(Refs) ->
         end
     end.
 
-%% Build closed-world compact aliases for relocatable `.o`/Mach-O/Win64 `.obj` objects with module context.
-xa_air_rt_compact_obj_alts_ext(URefs, ExtraRoots, LibP, HasFfi, AllValP, FfiFltP, Cmod) ->
+%% Build closed-world compact aliases for relocatable `.o`/Mach-O/Win64 `.obj` objects with module & BTBL context.
+xa_air_rt_compact_obj_alts_ext_btbl(URefs, ExtraRoots, LibP, HasFfi, AllValP, FfiFltP, Cmod, BtblP) ->
     ParP = case xa_air_rt_refs_use_par_p(URefs) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
@@ -691,16 +827,22 @@ xa_air_rt_compact_obj_alts_ext(URefs, ExtraRoots, LibP, HasFfi, AllValP, FfiFltP
         true -> A1b0;
         false -> [["rt_ffi_slab_shutdown" | "rt_lib_stop_threads_nopar"] | al_cons(["rt_ffi_slab_free" | "rt_ffi_slab_free_none"], A1b0)]
     end,
-    A1 = case (not al_truthy(LibP)) of
+    A1c = case (not al_truthy(LibP)) of
         true -> A1b;
         false ->
             xa_append_fast(
                 [
                     ["rt_w1s_env_flag1" | "rt_lib_stop_threads_nopar"],
-                    ["rt_w1s_env_old_va_cap" | "rt_lib_stop_threads_nopar"]
+                    ["rt_w1s_env_old_va_cap" | "rt_lib_stop_threads_nopar"],
+                    ["rt_w1s_env_max_heap" | "rt_ret_neg1"],
+                    ["rt_w1s_promote_init_prefix" | "rt_lib_stop_threads_nopar"]
                 ],
                 A1b
             )
+    end,
+    A1 = case (al_truthy(LibP) andalso (not al_truthy(BtblP))) of
+        true -> al_cons(["rt_print_backtrace" | "rt_lib_stop_threads_nopar"], A1c);
+        false -> A1c
     end,
     I64ErrP = case xa_air_rt_in_list_p("rt_err_i64_val", URefs) of
         AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
@@ -732,6 +874,11 @@ xa_air_rt_compact_obj_alts_ext(URefs, ExtraRoots, LibP, HasFfi, AllValP, FfiFltP
         true -> A2b;
         false -> al_cons(["rt_fatal_str" | "rt_fatal_str_plain"], A2b)
     end,
+    Bits0 = xa_air_rt_diet_scan_bits(ExtraRoots, xa_air_rt_diet_scan_bits(URefs, 0)),
+    Bits = case al_truthy(FfiFltP) of
+        true -> (Bits0 bor 1);
+        false -> Bits0
+    end,
     NoConsts = ((not (Cmod =:= nil orelse Cmod =:= [])) andalso
         al_null(xa_cmod_xcmsymord(Cmod)) andalso
         al_null(xa_cmod_xcmbigord(Cmod)) andalso
@@ -743,14 +890,18 @@ xa_air_rt_compact_obj_alts_ext(URefs, ExtraRoots, LibP, HasFfi, AllValP, FfiFltP
         al_null(xa_cmod_xcmsymord(Cmod)) andalso
         (not al_truthy(xa_air_rt_refs_use_sym_p(URefs))) andalso
         (not al_truthy(xa_air_rt_refs_use_sym_p(ExtraRoots)))),
+    StSymP = ((not al_truthy(NoSymP)) andalso
+        (not al_truthy(ParP)) andalso
+        ((Bits band 16384) =:= 0) andalso
+        (not (al_truthy(LibP) andalso (al_truthy(TryP) orelse al_truthy(AllValP)))) andalso
+        (not al_truthy(xa_air_rt_refs_use_hot_sym_p(URefs))) andalso
+        (not al_truthy(xa_air_rt_refs_use_hot_sym_p(ExtraRoots)))),
     A2d = case al_truthy(NoSymP) of
         true -> [["rt_intern_buf" | "rt_intern_t_only"] | al_cons(["rt_w1s_gc_sweep_syms_2gen" | "rt_freeze_noop"], A2c)];
-        false -> A2c
-    end,
-    Bits0 = xa_air_rt_diet_scan_bits(ExtraRoots, xa_air_rt_diet_scan_bits(URefs, 0)),
-    Bits = case al_truthy(FfiFltP) of
-        true -> (Bits0 bor 1);
-        false -> Bits0
+        false -> case al_truthy(StSymP) of
+            true -> [["rt_intern_buf" | "rt_st_intern_buf_ptr"] | [["rt_intern_buf_ptr" | "rt_st_intern_buf_ptr"] | al_cons(["rt_b_string_to_symbol" | "rt_st_string_to_symbol"], A2c)]];
+            false -> A2c
+        end
     end,
     NoAllocP = case al_truthy(NoConsts) of
         true ->
@@ -802,24 +953,31 @@ xa_air_rt_compact_obj_alts_ext(URefs, ExtraRoots, LibP, HasFfi, AllValP, FfiFltP
         true -> A2d;
         false -> case al_truthy(NoAllocP) of
             true -> [["rt_freeze_const_globals" | "rt_freeze_noop"] | al_cons(["rt_lib_exit_maybe_trim" | "rt_freeze_noop"], A2d)];
-            false -> al_cons(["rt_freeze_const_globals" | "rt_freeze_soft_init"], A2d)
+            false -> case al_truthy(LibP) of
+                true -> al_cons(["rt_freeze_const_globals" | "rt_freeze_noop"], A2d);
+                false -> al_cons(["rt_freeze_const_globals" | "rt_freeze_soft_init"], A2d)
+            end
         end
     end,
+    EbP = case xa_air_rt_refs_use_eb_p(URefs) of
+        AlOr_11 when AlOr_11 =/= nil, AlOr_11 =/= false -> AlOr_11;
+        _ ->
+            xa_air_rt_refs_use_eb_p(ExtraRoots)
+    end,
+    A2f = case (al_truthy(LibP) andalso (not al_truthy(EbP))) of
+        true -> al_cons(["rt_lib_eb_revoke_slot" | "rt_lib_stop_threads_nopar"], A2e);
+        false -> A2e
+    end,
     case (not ((Bits band 16384) =:= 0)) of
-        true -> A2e;
+        true -> A2f;
         false ->
             A3 = case ((Bits band 2) =:= 0) of
-                true -> xa_append_fast(xa_air_rt_no_fut_elf_alts(), A2e);
-                false -> A2e
+                true -> xa_append_fast(xa_air_rt_no_fut_elf_alts(), A2f);
+                false -> A2f
             end,
             case al_truthy(AllValP) of
                 true -> A3;
                 false ->
-                    EbP = case xa_air_rt_refs_use_eb_p(URefs) of
-                        AlOr_11 when AlOr_11 =/= nil, AlOr_11 =/= false -> AlOr_11;
-                        _ ->
-                            xa_air_rt_refs_use_eb_p(ExtraRoots)
-                    end,
                     A3b = case al_truthy(EbP) of
                         true -> A3;
                         false -> [["rt_ext_bytes_prescan_no_host" | "rt_aot_jit_unwind"] | al_cons(["rt_ext_bytes_prescan_no_host_chk" | "rt_lib_stop_threads_nopar"], A3)]
@@ -832,13 +990,27 @@ xa_air_rt_compact_obj_alts_ext(URefs, ExtraRoots, LibP, HasFfi, AllValP, FfiFltP
                         true -> xa_append_fast(xa_air_rt_no_flt_elf_alts(), A3c);
                         false -> A3c
                     end,
-                    A4b = case ((Bits band 508) =:= 0) of
-                        true -> [["rt_w1d_eq_rec_pack" | "rt_lib_stop_threads_nopar"] | [["rt_w1d_hash_d_pack" | "rt_lib_stop_threads_nopar"] | al_cons(["rt_w1d_key_cmp_pack" | "rt_lib_stop_threads_nopar"], A4)]];
+                    NoBigP = ((not al_truthy(ParP)) andalso
+                        ((Bits band 16656) =:= 0) andalso
+                        (not (Cmod =:= nil orelse Cmod =:= [])) andalso
+                        al_null(xa_cmod_xcmbigord(Cmod)) andalso
+                        (not al_truthy(xa_air_rt_refs_use_big_p(URefs))) andalso
+                        (not al_truthy(xa_air_rt_refs_use_big_p(ExtraRoots)))),
+                    A4a = case al_truthy(NoBigP) of
+                        true -> al_cons(["rt_w1n_fmt_big" | "rt_err_type"], A4);
                         false -> A4
+                    end,
+                    A4b = case ((Bits band 508) =:= 0) of
+                        true -> [["rt_w1d_eq_rec_pack" | "rt_lib_stop_threads_nopar"] | [["rt_w1d_hash_d_pack" | "rt_lib_stop_threads_nopar"] | al_cons(["rt_w1d_key_cmp_pack" | "rt_lib_stop_threads_nopar"], A4a)]];
+                        false -> A4a
                     end,
                     xa_air_rt_append_sub_obj_alts(Bits, A4b)
             end
     end.
+
+%% Build closed-world compact aliases for relocatable `.o`/Mach-O/Win64 `.obj` objects (keeping backtraces live).
+xa_air_rt_compact_obj_alts_ext(URefs, ExtraRoots, LibP, HasFfi, AllValP, FfiFltP, Cmod) ->
+    xa_air_rt_compact_obj_alts_ext_btbl(URefs, ExtraRoots, LibP, HasFfi, AllValP, FfiFltP, Cmod, true).
 
 %% True when a runtime symbol name can invoke a closure indirectly through `rt_call_clo` / `rt_call_clo_vec`.
 % local

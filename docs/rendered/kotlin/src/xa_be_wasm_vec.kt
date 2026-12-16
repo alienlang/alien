@@ -1131,7 +1131,7 @@ fun xaObjShakeUserLmodPair(lmod: Any?, cmod: Any?, topFn: Any?, fnLblMap: Any?, 
     val ufnSet = idx.second
     val lblRev = xaBeWasmUfnLblRev(fnLblMap, mapKeys(fnLblMap), emptyMap())
     val r0 = xaAirIpaFwdNames(cbs, xaBeWasmExpTargets(exps, null))
-    val r1 = if (stringp(topFn) && ufnSet[topFn] != null) Pair(topFn, r0) else r0
+    val r1 = if (xaCmodXcmtops(cmod) != null && stringp(topFn) && ufnSet[topFn] != null) Pair(topFn, r0) else r0
     val r2 = run {
         if (libP != null) {
             r1

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 244 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 245 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -228,7 +228,14 @@ pub fn xa_air_h2l_st_set_elideu64(st: Val, m: Val) -> Val {
 
 /// Read whether heavy `-O2` inline H->L lowerings (e.g. fixnum/short-string HAMT map-get) are enabled.
 pub fn xa_air_h2l_st_o2_p(st: Val) -> Val {
-    al_eq(st[5][14], true)
+    let v = st[5][14];
+    (al_eq(v, true) || al_eq(v, sym("o2-wasm")))
+}
+
+/// Read whether H->L lowering targets Wasm32 in size or `-O2` mode (`'size-wasm` or `'o2-wasm`).
+pub fn xa_air_h2l_st_wasm_p(st: Val) -> Val {
+    let v = st[5][14];
+    (al_eq(v, sym("size-wasm")) || al_eq(v, sym("o2-wasm")))
 }
 
 /// Read whether size-compact H->L lowering (`-Os` or `--wasm-compact`) is enabled for the current function.

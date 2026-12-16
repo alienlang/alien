@@ -711,6 +711,15 @@ function xaAirRtCoreIoErrPart1b(): unknown {
       [sym("attrs"), sym("noguard")],
       [sym("ret")]
     ],
+    [
+      sym("routine"),
+      "rt_ret_neg1",
+      null,
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard"), sym("no-tc")],
+      [sym("ret"), -1n]
+    ],
     [sym("routine"), "rt_cli_noop_id", [[sym("x"), sym("val")]], sym("val"), [sym("ret"), sym("x")]],
     [
       sym("routine"),
