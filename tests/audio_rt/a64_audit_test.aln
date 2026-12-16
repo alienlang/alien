@@ -1204,6 +1204,77 @@
                       ((res/Err m) (has m "invalid AArch64 ELF64")) (_ nil))))
     (and ok-stag ok-exact ok-ovex ok-ovre ok-m-stag ok-m-ovex ok-m-ovre ok-lk-pad ok-lk-ov ok-lk-bad)))
 
+;; Build an AArch64 ET_REL ELF64 object exercising SHT_NOBITS and SHT_RELA link-target edge cases in `link-elf64-exec`:
+;; mode 0 = read-only SHT_NOBITS, mode 1 = SHT_RELA (CALL26) targeting .bss, mode 2 = SHT_SYMTAB sh_link -> SHT_NOBITS,
+;; mode 3 = SHT_RELA sh_link -> SHT_NOBITS, mode 4 = SHT_RELA sh_link -> SHT_PROGBITS whose sh_link -> valid SHT_STRTAB,
+;; mode 5 = non-empty SHT_RELA (R_AARCH64_NONE) targeting .bss, mode 6 = empty SHT_RELA targeting .bss,
+;; mode 7 = valid non-empty SHT_RELA targeting .text.
+(def- mk-nobits-elf ((mode i64)) -> str
+  (let* ((strtab (cat (bytes-byte 0) (cat "_start" (bytes-byte 0))))
+         (off-text 64)
+         (off-sym (fx+ off-text 4))
+         (off-str (fx+ off-sym 48))
+         (off-rela (fx+ off-str (len strtab)))
+         (has-rela (or (fx= mode 1) (fx>= mode 3)))
+         (rela-sz (if (and has-rela (not (fx= mode 6))) 24 0))
+         (off-shdr (fx+ off-rela rela-sz))
+         (shnum (if has-rela 6 5))
+         (bss-fl (if (fx= mode 0) 2 3))
+         (sym-lk (if (fx= mode 2) 4 3))
+         (rela-lk (if (or (fx= mode 3) (fx= mode 4)) 4 2))
+         (rela-inf (if (or (fx= mode 1) (fx= mode 5) (fx= mode 6)) 4 1))
+         (rela-ty (if (fx= mode 5) 0 283))
+         ((s0 !strbuf) (strbuf-new (fx+ off-shdr (fx* shnum 64))))
+         ((s1a !strbuf) (push-rep-a (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
+                          (strbuf-push-str! (strbuf-push-byte! s0 127) "ELF") 2) 1) 1) 0 9))
+         ((s1b !strbuf) (strbuf-push-u32! (strbuf-push-u16! (strbuf-push-u16! s1a 1) 183) 1))
+         ((s1c !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! s1b 0) 0) off-shdr))
+         ((s1d !strbuf) (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u32! s1c 0) 64) 0) 0))
+         ((s1 !strbuf) (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16! s1d 64) shnum) 0))
+         ;; .text: single `ret` (0xd65f03c0)
+         ((s2 !strbuf) (strbuf-push-u32! s1 3596551104))
+         ;; .symtab: NULL sym + global `_start` in sec 1 at offset 0
+         ((s3 !strbuf) (push-rep-a s2 0 24))
+         ((s4 !strbuf) (strbuf-push-u64! (strbuf-push-u64!
+                         (strbuf-push-u16! (strbuf-push-byte! (strbuf-push-byte!
+                           (strbuf-push-u32! s3 1) 18) 0) 1) 0) 4))
+         ((s5 !strbuf) (strbuf-push-str! s4 strtab))
+         ;; Optional .rela entry (24 bytes) when `rela-sz > 0`
+         ((s6 !strbuf) (if (fx> rela-sz 0)
+                         (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u64! s5 0) rela-ty) 1) 0)
+                         s5))
+         ;; Section headers: 0=NULL, 1=.text, 2=.symtab, 3=.strtab, 4=SHT_NOBITS (or forged SHT_PROGBITS in mode 4), 5=SHT_RELA
+         ((s7 !strbuf) (push-sh64-a s6 0 0 0 0 0 0 0 0 0))
+         ((s8 !strbuf) (push-sh64-a s7 0 1 6 off-text 4 0 0 4 0))
+         ((s9 !strbuf) (push-sh64-a s8 0 2 0 off-sym 48 sym-lk 1 8 24))
+         ((s10 !strbuf) (push-sh64-a s9 0 3 0 off-str (len strtab) 0 0 1 0))
+         ((s11 !strbuf) (if (fx= mode 4)
+                          (push-sh64-a s10 0 1 0 off-sym 48 3 1 8 24)
+                          (push-sh64-a s10 0 8 bss-fl off-shdr 4096 0 0 8 0)))
+         ((s12 !strbuf) (if has-rela (push-sh64-a s11 0 4 0 off-rela rela-sz rela-lk rela-inf 8 24) s11)))
+    (strbuf-to-str s12)))
+
+;; Verify `obj_elf/link-elf64-exec` rejects read-only SHT_NOBITS, non-empty SHT_RELA targeting .bss (incl. R_AARCH64_NONE),
+;; and non-SYMTAB/non-STRTAB sh_link targets, while allowing empty SHT_RELA targeting .bss and valid .text relocations.
+(def- t-link-elf-nobits-guards () -> bool
+  (let ((ok-ro (match (oe/link-elf64-exec (list (mk-nobits-elf 0)) "_start")
+                 ((res/Err m) (has m "read-only SHT_NOBITS")) (_ nil)))
+        (ok-rbss (match (oe/link-elf64-exec (list (mk-nobits-elf 1)) "_start")
+                   ((res/Err m) (has m "SHT_NOBITS")) (_ nil)))
+        (ok-sstr (match (oe/link-elf64-exec (list (mk-nobits-elf 2)) "_start")
+                   ((res/Err m) (has m "string table")) (_ nil)))
+        (ok-rsym (match (oe/link-elf64-exec (list (mk-nobits-elf 3)) "_start")
+                   ((res/Err m) (has m "symtab/strtab")) (_ nil)))
+        (ok-rpb (match (oe/link-elf64-exec (list (mk-nobits-elf 4)) "_start")
+                  ((res/Err m) (has m "symtab/strtab")) (_ nil)))
+        (ok-rnone (match (oe/link-elf64-exec (list (mk-nobits-elf 5)) "_start")
+                    ((res/Err m) (has m "SHT_NOBITS")) (_ nil)))
+        (ok-remp (match (oe/link-elf64-exec (list (mk-nobits-elf 6)) "_start")
+                   ((res/Ok _) t) (_ nil)))
+        (ok-rtxt (match (oe/link-elf64-exec (list (mk-nobits-elf 7)) "_start")
+                   ((res/Ok _) t) (_ nil))))
+    (and ok-ro ok-rbss ok-sstr ok-rsym ok-rpb ok-rnone ok-remp ok-rtxt)))
+
 ;; Build reverse-order AArch64 CFG of `n` basic blocks (`b +(n-1)`, `ret`, `b -1`...) to stress CHK dominators.
 (def- mk-a64-rev-cfg ((i i64) (n i64) (sb !strbuf)) -> str
   (if (fx>= i n) (strbuf-to-str sb)
@@ -1248,5 +1319,6 @@
             (t-3llm-audit-fixes fp fp-e fp-m)
             (t-r2-3llm-fixes fp fp-e)
             (t-a64-obj-dec-bomb-guards)
+            (t-link-elf-nobits-guards)
             (t-a64-cfg-chk-dom-linear))
       1)))
