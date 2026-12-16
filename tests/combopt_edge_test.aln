@@ -22,6 +22,7 @@
     (and (check (flow-is? (f/flow-max-flow 2 u v big 0 1 t l) 9223372036854775807) "full-width scaled Dinic")
       (check (flow-is? (f/flow-max-flow 2 u v big 0 1 nil l) 9223372036854775807) "full-width unscaled Dinic")
       (check (res/err-p (f/flow-max-flow 2 p q overflow 0 1 nil l)) "maximum-flow overflow")
+      (check (res/err-p (f/flow-min-cost-max-flow -1 p q (i64-vec-make 2 1) (i64-vec-make 2 0) 0 1 l)) "min-cost flow n=-1")
       (check (res/err-p (f/flow-min-cost-max-flow 2 p q overflow (i64-vec-make 2 0) 0 1 l)) "min-cost flow overflow")
       (check (flow-is? (f/flow-max-flow 2 z z cap 0 1 t l) 0) "empty residual graph")
       (check (res/err-p (f/flow-max-flow 0 z z cap 0 1 t l)) "empty vertex set")
