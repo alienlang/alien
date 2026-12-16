@@ -152,6 +152,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alDel(m any, k any) map[any]any {
 	mp, ok := m.(map[any]any)
 	if !ok { panic("map-del: expected map") }
@@ -234,7 +235,8 @@ type HpackStrErr struct {
 
 func (HpackStrErr) isHpackStrRes() {}
 
-// RFC 7541 HPACK dynamic table state stored as an O(1)-indexed sequence map [tail..head) (head - 1 is newest).
+// RFC 7541 HPACK dynamic table state stored as an O(1)-indexed sequence map [tail..head) (head - 1 is newest)
+// with reverse name and (name, value) newest-seq maps for O(1) encoder lookups.
 type HpackCtx struct {
 	Table map[int64]struct{ Head string; Tail string }
 	Tail int64
@@ -245,10 +247,12 @@ type HpackCtx struct {
 	Huff H2HuffTable
 	PendingUpd int64
 	StaticNames map[string]int64
+	ByName map[string]int64
+	ByPair map[string]map[string]int64
 }
 
-func makeHpackctx(table map[int64]struct{ Head string; Tail string }, tail int64, head int64, size int64, maxSize int64, protoMaxSize int64, huff H2HuffTable, pendingUpd int64, staticNames map[string]int64) HpackCtx {
-	return HpackCtx{Table: table, Tail: tail, Head: head, Size: size, MaxSize: maxSize, ProtoMaxSize: protoMaxSize, Huff: huff, PendingUpd: pendingUpd, StaticNames: staticNames}
+func makeHpackctx(table map[int64]struct{ Head string; Tail string }, tail int64, head int64, size int64, maxSize int64, protoMaxSize int64, huff H2HuffTable, pendingUpd int64, staticNames map[string]int64, byName map[string]int64, byPair map[string]map[string]int64) HpackCtx {
+	return HpackCtx{Table: table, Tail: tail, Head: head, Size: size, MaxSize: maxSize, ProtoMaxSize: protoMaxSize, Huff: huff, PendingUpd: pendingUpd, StaticNames: staticNames, ByName: byName, ByPair: byPair}
 }
 
 // Internal result of decoding an HPACK header block (mirrors HpackDecodeRes).
@@ -1024,76 +1028,104 @@ func huffBitlensVec() []int64 {
 	}
 }
 
-// Count how many Huffman symbols have each bit length 1..30.
+// Count how many Huffman symbols have each bit length 1..30 in place.
 // local
+// !unique: counts: !i64-vec
 func huffCountLens(lens []int64, i int64, counts []int64) []int64 {
 	if (i >= 257) {
 		return counts
 	} else {
 		bl := alAt(lens, i)
-		c1 := i64VecSet(counts, bl, alWrap((alVecRef(counts, bl) + 1)))
+		var c1 []int64 = i64VecSet(counts, bl, alWrap((alVecRef(counts, bl) + 1))) // !unique
 		return huffCountLens(lens, alWrap((i + 1)), c1)
 	}
 }
 
-// Compute the starting canonical Huffman code for each bit length 1..30.
+// Compute the starting canonical Huffman code for each bit length 1..30 in place.
 // local
+// !unique: nextC: !i64-vec, -> !i64-vec
+// &borrow: counts: &i64-vec
 func huffNextCodes(counts []int64, bl int64, code int64, nextC []int64) []int64 {
 	if (bl > 30) {
 		return nextC
 	} else {
 		nc := alWrap(alShl(alWrap((code + alVecRef(counts, alWrap((bl - 1))))), 1))
-		nextC1 := i64VecSet(nextC, bl, nc)
+		var nextC1 []int64 = i64VecSet(nextC, bl, nc) // !unique
 		return huffNextCodes(counts, alWrap((bl + 1)), nc, nextC1)
 	}
 }
 
-// Assign canonical Huffman codewords for symbols 0..256 in ascending symbol order.
+// Assign canonical Huffman codewords for symbols 0..256 in ascending symbol order in place.
 // local
+// !unique: nextC: !i64-vec, codes: !i64-vec
 func huffAssignCodes(lens []int64, nextC []int64, i int64, codes []int64) []int64 {
 	if (i >= 257) {
 		return codes
 	} else {
 		bl := alAt(lens, i)
 		c := alVecRef(nextC, bl)
-		codes1 := i64VecSet(codes, i, c)
-		nextC1 := i64VecSet(nextC, bl, alWrap((c + 1)))
+		var codes1 []int64 = i64VecSet(codes, i, c) // !unique
+		var nextC1 []int64 = i64VecSet(nextC, bl, alWrap((c + 1))) // !unique
 		return huffAssignCodes(lens, nextC1, alWrap((i + 1)), codes1)
 	}
 }
 
-// Insert one Huffman symbol codeword into the binary decode trie, returning updated HuffTrieAcc.
+// Populate the 520-node Huffman decode trie in place across all 257 symbols (self-tail, zero COW).
 // local
-func huffTrieInsertBits(left []int64, right []int64, syms []int64, node int64, code int64, bitIdx int64, sym int64, alloc int64) HuffTrieAcc {
-	if (bitIdx < 0) {
-		return makeHufftrieacc(left, right, i64VecSet(syms, node, sym), alloc)
+// !unique: left: !i64-vec, right: !i64-vec, syms: !i64-vec
+func huffTrieBuild(codes []int64, lens []int64, left []int64, right []int64, syms []int64, i int64, node int64, code int64, bitIdx int64, alloc int64) H2HuffTable {
+	if (i >= 257) {
+		return makeH2hufftable(codes, lens, left, right, syms)
+	} else if (bitIdx < 0) {
+		var syms1 []int64 = i64VecSet(syms, node, i) // !unique
+		ni := alWrap((i + 1))
+		if (ni >= 257) {
+			return makeH2hufftable(codes, lens, left, right, syms1)
+		} else {
+			return huffTrieBuild(
+				codes,
+				lens,
+				left,
+				right,
+				syms1,
+				ni,
+				0,
+				alVecRef(codes, ni),
+				alWrap((alAt(lens, ni) - 1)),
+				alloc,
+			)
+		}
 	} else {
 		b := (alShr(code, bitIdx) & 1)
 		child := func() any { if (b == 0) { return alVecRef(left, node) }; return alVecRef(right, node) }()
 		if (child >= 0) {
-			return huffTrieInsertBits(left, right, syms, child, code, alWrap((bitIdx - 1)), sym, alloc)
+			return huffTrieBuild(codes, lens, left, right, syms, i, child, code, alWrap((bitIdx - 1)), alloc)
 		} else {
 			nn := alloc
 			if (b == 0) {
-				return huffTrieInsertBits(
+				return huffTrieBuild(
+					codes,
+					lens,
 					i64VecSet(left, node, nn),
 					right,
 					syms,
+					i,
 					nn,
 					code,
 					alWrap((bitIdx - 1)),
-					sym,
 					alWrap((alloc + 1)),
 				)
 			} else {
-				return huffTrieInsertBits(
+				return huffTrieBuild(
+					codes,
+					lens,
 					left,
 					i64VecSet(right, node, nn),
 					syms,
+					i,
 					nn,
 					code,
 					alWrap((bitIdx - 1)),
-					sym,
 					alWrap((alloc + 1)),
 				)
 			}
@@ -1101,48 +1133,24 @@ func huffTrieInsertBits(left []int64, right []int64, syms []int64, node int64, c
 	}
 }
 
-// Populate the Huffman decode trie for all 257 symbols (0..255 + EOS=256).
-// local
-func huffTrieBuild(codes []int64, lens []int64, left []int64, right []int64, syms []int64, i int64, alloc int64) HuffTrieAcc {
-	if (i >= 257) {
-		return makeHufftrieacc(left, right, syms, alloc)
-	} else {
-		acc1 := huffTrieInsertBits(
-			left,
-			right,
-			syms,
-			0,
-			alVecRef(codes, i),
-			alWrap((alAt(lens, i) - 1)),
-			i,
-			alloc,
-		)
-		return huffTrieBuild(
-			codes,
-			lens,
-			hufftrieaccLeft(acc1),
-			hufftrieaccRight(acc1),
-			hufftrieaccSyms(acc1),
-			alWrap((i + 1)),
-			hufftrieaccAlloc(acc1),
-		)
-	}
-}
-
-// Construct the complete RFC 7541 Appendix B Huffman encode and decode tables.
+// Construct the complete RFC 7541 Appendix B Huffman encode and decode tables with zero COW copies.
 // local
 func buildHuffTable() H2HuffTable {
 	lens := huffBitlensVec()
 	counts := huffCountLens(lens, 0, i64VecMake(32, 0))
-	nextC := huffNextCodes(counts, 1, 0, i64VecMake(32, 0))
+	var nextC []int64 = huffNextCodes(counts, 1, 0, i64VecMake(32, 0)) // !unique
 	codes := huffAssignCodes(lens, nextC, 0, i64VecMake(257, 0))
-	tacc := huffTrieBuild(codes, lens, i64VecMake(520, -1), i64VecMake(520, -1), i64VecMake(520, -1), 0, 1)
-	return makeH2hufftable(
+	return huffTrieBuild(
 		codes,
 		lens,
-		hufftrieaccLeft(tacc),
-		hufftrieaccRight(tacc),
-		hufftrieaccSyms(tacc),
+		i64VecMake(520, -1),
+		i64VecMake(520, -1),
+		i64VecMake(520, -1),
+		0,
+		0,
+		alVecRef(codes, 0),
+		alWrap((alAt(lens, 0) - 1)),
+		1,
 	)
 }
 
@@ -1480,25 +1488,51 @@ func acrH2HpackNew(maxTableSize int64) HpackCtx {
 		buildHuffTable(),
 		-1,
 		hpackIndexNames(61, map[any]any{}),
+		map[any]any{},
+		map[any]any{},
 	)
 }
 
-// Evict oldest entries in O(1) per evicted entry until dynamic table size fits within target-max;
-// emptying the table resets sequence indices to 0 in O(1) to prevent O(N^2) churn and 61-bit growth.
+// Drop an evicted entry's reverse-index binding from by-pair when seq is still the newest binding.
 // local
-func hpackEvict(tbl map[int64]struct{ Head string; Tail string }, tail int64, head int64, sz int64, targetMax int64) (map[int64]struct{ Head string; Tail string }, int64, int64, int64) {
+func hpackUnindexPair(bp map[string]map[string]int64, name string, val string, seq int64) map[string]map[string]int64 {
+	if (!(alHas(bp, name))) {
+		return bp
+	} else {
+		vm := bp[name]
+		if (!(alMapGetOr(vm, val, -1) == seq)) {
+			return bp
+		} else {
+			vm1 := alDel(vm, val)
+			if (alLen(vm1) == 0) {
+				return alNarrow[map[string]map[string]int64](alDel(bp, name))
+			} else {
+				return alNarrow[map[string]map[string]int64](alPut(bp, name, vm1))
+			}
+		}
+	}
+}
+
+// Evict oldest entries in O(1) per evicted entry until dynamic table size fits within target-max;
+// emptying the table resets sequence indices and reverse maps to empty in O(1).
+// local
+func hpackEvict(tbl map[int64]struct{ Head string; Tail string }, bn map[string]int64, bp map[string]map[string]int64, tail int64, head int64, sz int64, targetMax int64) (map[int64]struct{ Head string; Tail string }, map[string]int64, map[string]map[string]int64, int64, int64, int64) {
 	if ((targetMax <= 0) || (tail >= head)) {
-		return map[any]any{}, 0, 0, 0
+		return map[any]any{}, map[any]any{}, map[any]any{}, 0, 0, 0
 	} else if (sz <= targetMax) {
-		return tbl, tail, head, sz
+		return tbl, bn, bp, tail, head, sz
 	} else {
 		old := tbl[tail]
-		esz := hpackEntrySize(alHead(old), alTail(old))
+		on := alHead(old)
+		ov := alTail(old)
+		esz := hpackEntrySize(on, ov)
 		ntail := alWrap((tail + 1))
 		if (ntail >= head) {
-			return map[any]any{}, 0, 0, 0
+			return map[any]any{}, map[any]any{}, map[any]any{}, 0, 0, 0
 		} else {
-			return hpackEvict(alDel(tbl, tail), ntail, head, alWrap((sz - esz)), targetMax)
+			bn1 := func() any { if (alMapGetOr(bn, on, -1) == tail) { return alDel(bn, on) }; return bn }()
+			bp1 := hpackUnindexPair(bp, on, ov, tail)
+			return hpackEvict(alDel(tbl, tail), bn1, bp1, ntail, head, alWrap((sz - esz)), targetMax)
 		}
 	}
 }
@@ -1506,7 +1540,15 @@ func hpackEvict(tbl map[int64]struct{ Head string; Tail string }, tail int64, he
 // Update the HPACK context's active max dynamic table size (clamped >= 0), evicting entries as needed.
 func acrH2HpackSetMaxSize(ctx HpackCtx, newMax int64) HpackCtx {
 	nm := func() any { if (newMax < 0) { return 0 }; return newMax }()
-	tbl, tail, head, sz := hpackEvict(hpackctxTable(ctx), hpackctxTail(ctx), hpackctxHead(ctx), hpackctxSize(ctx), nm)
+	tbl, bn, bp, tail, head, sz := hpackEvict(
+	hpackctxTable(ctx),
+	hpackctxByName(ctx),
+	hpackctxByPair(ctx),
+	hpackctxTail(ctx),
+	hpackctxHead(ctx),
+	hpackctxSize(ctx),
+	nm,
+)
 	return makeHpackctx(
 		tbl,
 		tail,
@@ -1517,6 +1559,8 @@ func acrH2HpackSetMaxSize(ctx HpackCtx, newMax int64) HpackCtx {
 		hpackctxHuff(ctx),
 		hpackctxPendingUpd(ctx),
 		hpackctxStaticNames(ctx),
+		bn,
+		bp,
 	)
 }
 
@@ -1527,13 +1571,34 @@ func acrH2HpackSetProtoMax(ctx HpackCtx, protoMax int64) HpackCtx {
 	oldMax := hpackctxMaxSize(ctx)
 	effMax := fxMin(oldMax, pm)
 	pend := func() any { if (effMax == oldMax) { return hpackctxPendingUpd(ctx) }; return effMax }()
-	tbl, tail, head, sz := hpackEvict(hpackctxTable(ctx), hpackctxTail(ctx), hpackctxHead(ctx), hpackctxSize(ctx), effMax)
-	return makeHpackctx(tbl, tail, head, sz, effMax, pm, hpackctxHuff(ctx), pend, hpackctxStaticNames(ctx))
+	tbl, bn, bp, tail, head, sz := hpackEvict(
+	hpackctxTable(ctx),
+	hpackctxByName(ctx),
+	hpackctxByPair(ctx),
+	hpackctxTail(ctx),
+	hpackctxHead(ctx),
+	hpackctxSize(ctx),
+	effMax,
+)
+	return makeHpackctx(
+		tbl,
+		tail,
+		head,
+		sz,
+		effMax,
+		pm,
+		hpackctxHuff(ctx),
+		pend,
+		hpackctxStaticNames(ctx),
+		bn,
+		bp,
+	)
 }
 
-// Insert (name . val) at the front of the HPACK dynamic table per RFC 7541 Section 4.4 in amortized O(1).
+// Insert (name . val) at the front of the HPACK dynamic table per RFC 7541 Section 4.4 in amortized O(1);
+// idx maintains the encoder-only reverse maps (decoder inserts skip them; bindings always name live entries).
 // local
-func hpackInsert(ctx HpackCtx, name string, val string) HpackCtx {
+func hpackInsert(ctx HpackCtx, name string, val string, idx bool) HpackCtx {
 	esz := hpackEntrySize(name, val)
 	msz := hpackctxMaxSize(ctx)
 	pmsz := hpackctxProtoMaxSize(ctx)
@@ -1549,15 +1614,20 @@ func hpackInsert(ctx HpackCtx, name string, val string) HpackCtx {
 			ht,
 			hpackctxPendingUpd(ctx),
 			hpackctxStaticNames(ctx),
+			map[any]any{},
+			map[any]any{},
 		)
 	} else {
-		tbl, tail, head, sz := hpackEvict(
+		tbl, bn, bp, tail, head, sz := hpackEvict(
 	hpackctxTable(ctx),
+	hpackctxByName(ctx),
+	hpackctxByPair(ctx),
 	hpackctxTail(ctx),
 	hpackctxHead(ctx),
 	hpackctxSize(ctx),
 	alWrap((msz - esz)),
 )
+		bp1 := func() any { if alTruthy(idx) { return alPut(bp, name, alPut(func() any { if alHas(bp, name) { return alGet(bp, name) }; return map[any]any{} }(), val, head)) }; return bp }()
 		return makeHpackctx(
 			alPut(tbl, head, alCons(name, val)),
 			tail,
@@ -1568,6 +1638,8 @@ func hpackInsert(ctx HpackCtx, name string, val string) HpackCtx {
 			ht,
 			hpackctxPendingUpd(ctx),
 			hpackctxStaticNames(ctx),
+			func() any { if alTruthy(idx) { return alPut(bn, name, head) }; return bn }(),
+			bp1,
 		)
 	}
 }
@@ -1608,34 +1680,27 @@ func hpackStaticExact(name string, val string, idx int64) int64 {
 	}
 }
 
-// Search dynamic table entries from seq down to tail (newest first) for exact or name-only match.
+// Look up (name, val) or name-only in dynamic reverse maps in O(1), preferring static name index first.
 // local
-func hpackFindDynamic(tbl map[int64]struct{ Head string; Tail string }, seq int64, tail int64, name string, val string, idx int64, nameIdx int64) struct{ Head int64; Tail bool } {
-	if (seq < tail) {
-		return struct{ Head int64; Tail bool }{Head: nameIdx, Tail: nil}
+func hpackFindDynamic(ctx HpackCtx, name string, val string, first int64) struct{ Head int64; Tail bool } {
+	head1 := alWrap((hpackctxHead(ctx) - 1))
+	bp := hpackctxByPair(ctx)
+	pseq := func() any { if alHas(bp, name) { return alMapGetOr(alGet(bp, name), val, -1) }; return -1 }()
+	if (pseq >= 0) {
+		return struct{ Head int64; Tail bool }{Head: alWrap((62 + alWrap((head1 - pseq)))), Tail: true}
+	} else if (first > 0) {
+		return struct{ Head int64; Tail bool }{Head: first, Tail: nil}
 	} else {
-		e := tbl[seq]
-		if alEqual(alHead(e), name) {
-			if alEqual(alTail(e), val) {
-				return struct{ Head int64; Tail bool }{Head: idx, Tail: true}
-			} else {
-				return hpackFindDynamic(
-					tbl,
-					alWrap((seq - 1)),
-					tail,
-					name,
-					val,
-					alWrap((idx + 1)),
-					func() any { if (nameIdx == 0) { return idx }; return nameIdx }(),
-				)
-			}
+		nseq := alMapGetOr(hpackctxByName(ctx), name, -1)
+		if (nseq >= 0) {
+			return struct{ Head int64; Tail bool }{Head: alWrap((62 + alWrap((head1 - nseq)))), Tail: nil}
 		} else {
-			return hpackFindDynamic(tbl, alWrap((seq - 1)), tail, name, val, alWrap((idx + 1)), nameIdx)
+			return struct{ Head int64; Tail bool }{Head: 0, Tail: nil}
 		}
 	}
 }
 
-// Search static then dynamic table for (name . val), returning (cons index exact-match-p).
+// Search static then dynamic table for (name . val) in O(1), returning (cons index exact-match-p).
 // local
 func hpackFind(ctx HpackCtx, name string, val string) struct{ Head int64; Tail bool } {
 	first := alMapGetOr(hpackctxStaticNames(ctx), name, 0)
@@ -1643,15 +1708,7 @@ func hpackFind(ctx HpackCtx, name string, val string) struct{ Head int64; Tail b
 	if (exact > 0) {
 		return struct{ Head int64; Tail bool }{Head: exact, Tail: true}
 	} else {
-		return hpackFindDynamic(
-			hpackctxTable(ctx),
-			alWrap((hpackctxHead(ctx) - 1)),
-			hpackctxTail(ctx),
-			name,
-			val,
-			62,
-			first,
-		)
+		return hpackFindDynamic(ctx, name, val, first)
 	}
 }
 
@@ -1684,12 +1741,12 @@ func hpackEncodeLoop(ctx HpackCtx, hdrs []struct{ Head string; Tail string }, us
 			return hpackEncodeLoop(ctx, alTail(hdrs), useHuffman, alCons(wire, acc))
 		} else if (idx > 0) {
 			chunks := hpackEncodeStr(ht, val, useHuffman, alCons(acrH2HpackIntEncode(idx, 64, 6), acc))
-			ctx1 := hpackInsert(ctx, name, val)
+			ctx1 := hpackInsert(ctx, name, val, true)
 			return hpackEncodeLoop(ctx1, alTail(hdrs), useHuffman, chunks)
 		} else {
 			nameChunks := hpackEncodeStr(ht, name, useHuffman, alCons(bytesByte(64), acc))
 			chunks := hpackEncodeStr(ht, val, useHuffman, nameChunks)
-			ctx1 := hpackInsert(ctx, name, val)
+			ctx1 := hpackInsert(ctx, name, val, true)
 			return hpackEncodeLoop(ctx1, alTail(hdrs), useHuffman, chunks)
 		}
 	}
@@ -1711,6 +1768,8 @@ func acrH2HpackEncode(ctx HpackCtx, headers []struct{ Head string; Tail string }
 			hpackctxHuff(ctx),
 			-1,
 			hpackctxStaticNames(ctx),
+			hpackctxByName(ctx),
+			hpackctxByPair(ctx),
 		)
 		return hpackEncodeLoop(ctx1, headers, useHuffman, []any{acrH2HpackIntEncode(pend, 32, 5)})
 	}
@@ -1923,7 +1982,7 @@ func hpackDecodeLoop(ctx HpackCtx, block string, pos int64, blen int64, updsLeft
 					return HpDecErr{Detail: hpackListErr()}
 				} else {
 					return hpackDecodeLoop(
-						func() any { if alTruthy(doIndex) { return hpackInsert(ctx, name, val) }; return ctx }(),
+						func() any { if alTruthy(doIndex) { return hpackInsert(ctx, name, val, nil) }; return ctx }(),
 						block,
 						p2,
 						blen,

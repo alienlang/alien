@@ -120,8 +120,10 @@ pub mod acr_ets_wheel {
     fn next_pow2(n: i64, p: i64) -> i64 {
         if ((p >= n) || (p >= w_max_pcap())) {
             p
+        } else if (n >= w_max_pcap()) {
+            w_max_pcap()
         } else {
-            next_pow2(n, al_wrap((p << 1)))
+            al_wrap((1 << (al_wrap((64 - i64_clz(al_wrap((n - 1))))) & 63)))
         }
     }
 

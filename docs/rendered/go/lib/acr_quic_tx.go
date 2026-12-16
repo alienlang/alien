@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 80 fns, 10 structs | 11 effectful]
+// [Alien pure view (go) | 82 fns, 10 structs | 12 effectful]
 package acr_quic_tx
 
 // Alien semantics helpers used below
@@ -262,18 +262,39 @@ func txGsoSend(fd int64, ip string, port int64, acc []string, g QGso) QGso {
 	}
 }
 
-// Non-blocking drain of up to n additional ready UDP datagrams on a GRO socket.
+// Prepend elements of xs onto rev in reverse order in O(|xs|).
+// local
+func groRevOnto(xs []struct{ Head string; Tail struct{ Head string; Tail []int64 } }, rev []struct{ Head string; Tail struct{ Head string; Tail []int64 } }) []struct{ Head string; Tail struct{ Head string; Tail []int64 } } {
+	if (xs == nil) {
+		return rev
+	} else {
+		return groRevOnto(alTail(xs), alCons(alHead(xs), rev))
+	}
+}
+
+// Tail-recursive O(N) GRO drain loop accumulating batches in reverse order.
+// local
+// !caps: !io
+func groDrainRev(fd int64, n int64, rev []struct{ Head string; Tail struct{ Head string; Tail []int64 } }) []struct{ Head string; Tail struct{ Head string; Tail []int64 } } {
+	if (n <= 0) {
+		return reverse(rev)
+	} else {
+		more := net.acrUdpRecvGro(fd, 65535, 0)
+		if (more == nil) {
+			return reverse(rev)
+		} else {
+			return groDrainRev(fd, alWrap((n - 1)), groRevOnto(more, rev))
+		}
+	}
+}
+
+// Non-blocking drain of up to n additional ready UDP datagrams on a GRO socket in O(N).
 // !caps: !io
 func groDrain(fd int64, n int64, acc []struct{ Head string; Tail struct{ Head string; Tail []int64 } }) []struct{ Head string; Tail struct{ Head string; Tail []int64 } } {
 	if (n <= 0) {
 		return acc
 	} else {
-		more := net.acrUdpRecvGro(fd, 65535, 0)
-		if (more == nil) {
-			return acc
-		} else {
-			return groDrain(fd, alWrap((n - 1)), append(acc, more))
-		}
+		return groDrainRev(fd, n, reverse(acc))
 	}
 }
 

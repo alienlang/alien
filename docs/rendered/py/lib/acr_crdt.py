@@ -910,7 +910,7 @@ def acr_crdt__dec_orset_adds_loop(s: str, pos: int, rem: int, prev: str | None, 
             return None
         else:
             dr = acr_crdt__dec_bool_map(s, tail(kr))
-            if ((dr is None) or (map_keys(head(dr)) is None)):
+            if ((dr is None) or al_num_eq(al_len(head(dr)), 0)):
                 return None
             else:
                 return acr_crdt__dec_orset_adds_loop(s, tail(dr), al_wrap((rem - 1)), head(kr), map_put(acc, head(kr), head(dr)))

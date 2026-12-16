@@ -86,10 +86,16 @@ object AcrEtsWheel {
 
     // Round n up to a power of two in [16, w-max-pcap].
     private fun nextPow2(n: Long, p: Long): Long {
-        if (p >= n || p >= wMaxPcap()) {
-            return p
-        } else {
-            return nextPow2(n, p shl 1L)
+        when {
+            (p >= n || p >= wMaxPcap()) -> {
+                return p
+            }
+            n >= wMaxPcap() -> {
+                return wMaxPcap()
+            }
+            else -> {
+                return 1L shl (64L - i64Clz(n - 1L))
+            }
         }
     }
 

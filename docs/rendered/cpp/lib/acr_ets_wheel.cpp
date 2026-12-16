@@ -372,8 +372,10 @@ namespace acr_ets_wheel {
 [[nodiscard]] int64_t next_pow2(int64_t n, int64_t p) {
   if ((p >= n) || (p >= w_max_pcap())) {
     return p;
+  } else if (n >= w_max_pcap()) {
+    return w_max_pcap();
   } else {
-    return next_pow2(n, al_shl(p, int64_t{1}));
+    return al_shl(int64_t{1}, al_fx_sub(int64_t{64}, i64_clz(al_fx_sub(n, int64_t{1}))));
   }
 }
 

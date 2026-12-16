@@ -1275,7 +1275,7 @@ func decOrsetAddsLoop(s string, pos int64, rem int64, prev *string, acc map[stri
 			return nil
 		} else {
 			dr := decBoolMap(s, alTail(kr))
-			if ((dr == nil) || (mapKeys(alHead(dr)) == nil)) {
+			if ((dr == nil) || (alLen(alHead(dr)) == 0)) {
 				return nil
 			} else {
 				return decOrsetAddsLoop(

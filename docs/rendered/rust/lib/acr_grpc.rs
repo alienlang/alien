@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 231 fns, 26 structs | 134 effectful]
+// [Alien pure view (rust) | 236 fns, 26 structs | 137 effectful]
 // effects: spawn=9
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -665,10 +665,11 @@ pub mod acr_grpc {
         pub watchers: HashMap<Pid<GsWatchMsg>, i64>,
         pub idle: Vec<Pid<GsWatchMsg>>,
         pub flood: gc::Gsflood,
+        pub idx: gc::Gsstreamidx,
     }
 
-    pub fn make_gsconn(tr: h2::H2transport, dec: h2::Hpackctx, enc: h2::Hpackctx, streams: HashMap<i64, GsStream>, last_sid: i64, cont_sid: i64, cont_chunks: Vec<String>, cont_es: bool, conn_recv_win: i64, conn_unacked: i64, conn_send_win: i64, peer_init_win: i64, peer_max_frame: i64, got_settings: bool, goaway_in: bool, wbuf: Vec<String>, wbytes: i64, routes_dispatch: GsDisp, routes_paths: HashMap<String, i64>, opts: GrpcServerOpts, peer_cert: String, preface_until: i64, cont_at: i64, progress_at: i64, activity: i64, rx_progress: i64, buf_bytes: i64, watchers: HashMap<Pid<GsWatchMsg>, i64>, idle: Vec<Pid<GsWatchMsg>>, flood: gc::Gsflood) -> GsConn {
-        GsConn { tr, dec, enc, streams, last_sid, cont_sid, cont_chunks, cont_es, conn_recv_win, conn_unacked, conn_send_win, peer_init_win, peer_max_frame, got_settings, goaway_in, wbuf, wbytes, routes_dispatch, routes_paths, opts, peer_cert, preface_until, cont_at, progress_at, activity, rx_progress, buf_bytes, watchers, idle, flood }
+    pub fn make_gsconn(tr: h2::H2transport, dec: h2::Hpackctx, enc: h2::Hpackctx, streams: HashMap<i64, GsStream>, last_sid: i64, cont_sid: i64, cont_chunks: Vec<String>, cont_es: bool, conn_recv_win: i64, conn_unacked: i64, conn_send_win: i64, peer_init_win: i64, peer_max_frame: i64, got_settings: bool, goaway_in: bool, wbuf: Vec<String>, wbytes: i64, routes_dispatch: GsDisp, routes_paths: HashMap<String, i64>, opts: GrpcServerOpts, peer_cert: String, preface_until: i64, cont_at: i64, progress_at: i64, activity: i64, rx_progress: i64, buf_bytes: i64, watchers: HashMap<Pid<GsWatchMsg>, i64>, idle: Vec<Pid<GsWatchMsg>>, flood: gc::Gsflood, idx: gc::Gsstreamidx) -> GsConn {
+        GsConn { tr, dec, enc, streams, last_sid, cont_sid, cont_chunks, cont_es, conn_recv_win, conn_unacked, conn_send_win, peer_init_win, peer_max_frame, got_settings, goaway_in, wbuf, wbytes, routes_dispatch, routes_paths, opts, peer_cert, preface_until, cont_at, progress_at, activity, rx_progress, buf_bytes, watchers, idle, flood, idx }
     }
 
     /// Result of applying a SETTINGS payload: err is 0 or an HTTP/2 error code.
@@ -1085,7 +1086,42 @@ pub mod acr_grpc {
         true
     }
 
-    /// Forget stream sid: cancel its handler watcher, release buffered request bytes, and wake waiters.
+    /// True when stream s has a live running handler (keeps the connection non-idle).
+    // local
+    fn gs_stream_busy_p(s: GsStream) -> bool {
+        ((!gsstream_watcher(s).is_none()) && (!al_truthy(&(gsstream_finished(s)))))
+    }
+
+    /// True when stream s has pending response DATA, trailers, or an emit waiter.
+    // local
+    fn gs_stream_out_p(s: GsStream) -> bool {
+        (
+            (!gsstream_out(s).is_none()) ||
+            ((!gsstream_trailers(s).is_none()) || (!gsstream_waiter(s).is_none()))
+        )
+    }
+
+    /// Rebuild the deadline heap from live streams when lazy tombstones exceed 4x live count.
+    // local
+    fn gs_dl_rebuild(ss: HashMap<i64, GsStream>, ks: Vec<i64>, idle_ns: i64, h: gc::Dlheap, n: i64) -> (gc::Dlheap, i64) {
+        if ks.is_none() {
+            cons(h, n)
+        } else {
+            let sid = head(ks);
+            let s = ss.get(sid);
+            let d = gsstream_deadline(s);
+            let aw = gs_awaiting_p(s);
+            let h1 = (if (d > 0) { gc::dl_push(h, d, sid) } else { h });
+            let n1 = (if (d > 0) { al_wrap((n + 1)) } else { n });
+            gs_dl_rebuild(ss, tail(ks), idle_ns, if al_truthy(&(aw)) {
+                gc::dl_push(h1, al_wrap((gsstream_rx_at(s) + idle_ns)), sid)
+            } else {
+                h1
+            }, (if al_truthy(&(aw)) { al_wrap((n1 + 1)) } else { n1 }))
+        }
+    }
+
+    /// Forget stream sid: cancel its handler watcher, release buffered request bytes, update O(1) stream index, and wake waiters.
     // local
     // !caps: (!actors !e)
     fn gs_drop(st: GsConn, sid: i64) -> GsConn {
@@ -1095,7 +1131,9 @@ pub mod acr_grpc {
         } else {
             let s = ss.get(sid);
             let w = gsstream_watcher(s);
+            let ss1 = map_del(ss, sid);
             let nbuf = gs::grpc_buf_sub(gsconn_buf_bytes(st), gsstream_recv_bytes(s));
+            let ix1 = gc::gs_idx_drop(gsconn_idx(st), sid, gs_stream_busy_p(s), (ss1.len() == 0));
             if w.is_none() {
                 None;
             } else {
@@ -1103,7 +1141,7 @@ pub mod acr_grpc {
             }
             gs_ack(gsstream_waiter(s), None);
             gs_ack_pull(gsinstate_waiter(gsstream_in(s)), gs::grpcrecverr(1, "stream cancelled"));
-            gsconn_with_buf_bytes(gsconn_with_streams(st, map_del(ss, sid)), nbuf)
+            gsconn_with_idx(gsconn_with_buf_bytes(gsconn_with_streams(st, ss1), nbuf), ix1)
         }
     }
 
@@ -1157,11 +1195,52 @@ pub mod acr_grpc {
         gs_drop((if al_truthy(&(es)) { st1 } else { gs_push(st1, h2::acr_h2_frame_rst_stream(sid, 0)) }), sid)
     }
 
-    /// Store an updated stream record.
+    /// Store an updated stream record and maintain O(1) busy count, pending-output set, and deadline min-heap.
     // local
     // !caps: !e
     fn gs_put(st: GsConn, sid: i64, s: GsStream) -> GsConn {
-        gsconn_with_streams(st, map_put(gsconn_streams(st), sid, s))
+        let ss = gsconn_streams(st);
+        let old = al_map_get_or(ss, sid, None);
+        let ss1 = map_put(ss, sid, s);
+        let idle_ns = gs_idle_ns(st);
+        let d = gsstream_deadline(s);
+        let add_d = ((d > 0) && (old.is_none() || (!(gsstream_deadline(old) == d))));
+        let add_a = if al_truthy(&(gs_awaiting_p(s))) {
+            (
+                old.is_none() ||
+                ((!al_truthy(&(gs_awaiting_p(old)))) || (!(gsstream_rx_at(old) == gsstream_rx_at(s))))
+            )
+        } else {
+            None
+        };
+        let ix1 = gc::gs_idx_put(
+            gsconn_idx(st),
+            sid,
+            (if (!old.is_none()) { gs_stream_busy_p(old) } else { None }),
+            gs_stream_busy_p(s),
+            gs_stream_out_p(s),
+            add_d,
+            d,
+            add_a,
+            al_wrap((gsstream_rx_at(s) + idle_ns))
+        );
+        let cap = {
+            let c = al_wrap((ss1.len() << 2));
+            if (c > 128) {
+                c
+            } else {
+                128
+            }
+        };
+        let ix2 = if (gc::gsstreamidx_dl_n(ix1) <= cap) {
+            ix1
+        } else {
+            {
+                let hn = gs_dl_rebuild(ss1, map_keys(ss1), idle_ns, gc::dltip(), 0);
+                gc::gs_idx_with_dl(ix1, head(hn), tail(hn))
+            }
+        };
+        gsconn_with_idx(gsconn_with_streams(st, ss1), ix2)
     }
 
     /// Largest DATA payload sent per frame, whatever SETTINGS_MAX_FRAME_SIZE the peer allows, so one frame
@@ -1273,12 +1352,17 @@ pub mod acr_grpc {
     // local
     // !caps: (!actors !e)
     fn gs_drain_from(st: GsConn, win0: i64) -> GsConn {
-        let r = gs_drain_pass(st, map_keys(gsconn_streams(st)), None);
-        if (al_truthy(&(gspass_progressed(r))) &&
-            (al_wrap((win0 - gsconn_conn_send_win(gspass_st(r)))) < gs_drain_cap())) {
-            gs_drain_from(gspass_st(r), win0)
+        let os = gc::gsstreamidx_out_sids(gsconn_idx(st));
+        if (os.len() == 0) {
+            st
         } else {
-            gspass_st(r)
+            let r = gs_drain_pass(st, map_keys(os), None);
+            if (al_truthy(&(gspass_progressed(r))) &&
+                (al_wrap((win0 - gsconn_conn_send_win(gspass_st(r)))) < gs_drain_cap())) {
+                gs_drain_from(gspass_st(r), win0)
+            } else {
+                gspass_st(r)
+            }
         }
     }
 
@@ -1289,19 +1373,31 @@ pub mod acr_grpc {
         gs_drain_from(st, gsconn_conn_send_win(st))
     }
 
-    /// True when some stream still has queued DATA the current windows allow sending.
+    /// True when some stream in ks still has queued DATA with a positive stream send window.
     // local
     // !caps: !e
-    fn gs_sendable_p(st: GsConn, ks: Vec<i64>) -> bool {
-        if (ks.is_none() || (gsconn_conn_send_win(st) <= 0)) {
+    fn gs_sendable_keys_p(ss: HashMap<i64, GsStream>, ks: Vec<i64>) -> bool {
+        if ks.is_none() {
             None
         } else if al_truthy(&({
-            let s = gsconn_streams(st).get(head(ks));
-            ((!gsstream_out(s).is_none()) && (gsstream_send_win(s) > 0))
+            let s = al_map_get_or(ss, head(ks), None);
+            ((!s.is_none()) && ((!gsstream_out(s).is_none()) && (gsstream_send_win(s) > 0)))
         })) {
             true
         } else {
-            gs_sendable_p(st, tail(ks))
+            gs_sendable_keys_p(ss, tail(ks))
+        }
+    }
+
+    /// True when some stream still has queued DATA the current windows allow sending (O(1) when output queue is empty).
+    // local
+    // !caps: !e
+    fn gs_sendable_p(st: GsConn) -> bool {
+        let os = gc::gsstreamidx_out_sids(gsconn_idx(st));
+        if ((gsconn_conn_send_win(st) <= 0) || (os.len() == 0)) {
+            None
+        } else {
+            gs_sendable_keys_p(gsconn_streams(st), map_keys(os))
         }
     }
 
@@ -2717,20 +2813,39 @@ pub mod acr_grpc {
         }
     }
 
-    /// Expire all due RPCs and cancel stalled requests before processing another frame or handler output.
+    /// True when deadline heap entry (at, sid) still matches stream s's live deadline or stall cutoff.
+    // local
+    fn gs_dl_live_p(s: GsStream, at: i64, idle_ns: i64) -> bool {
+        if ((gsstream_deadline(s) > 0) && (at == gsstream_deadline(s))) {
+            true
+        } else {
+            if al_truthy(&(gs_awaiting_p(s))) {
+                (at == al_wrap((gsstream_rx_at(s) + idle_ns)))
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Expire all due RPCs and cancel stalled requests via the deadline min-heap (O(1) when none are due).
     // local
     // !caps: (!actors !e)
-    fn gs_expire_due(st: GsConn, keys: Vec<i64>, now: i64) -> GsConn {
-        if keys.is_none() {
+    fn gs_expire_due(st: GsConn, now: i64) -> GsConn {
+        let ix = gsconn_idx(st);
+        let h = gc::gsstreamidx_dl(ix);
+        if (al_truthy(&(gc::dl_empty_p(h))) || (gc::dl_top_at(h) > now)) {
             st
         } else {
-            let sid = head(keys);
-            let s = gsconn_streams(st).get(sid);
-            gs_expire_due((if al_truthy(&(gs_expired_p(s, now))) { gs_expire(st, sid, s) } else { (if al_truthy(&(gs_stalled_p(s, now, gs_idle_ns(st)))) { if al_truthy(&(gsstream_resp_started(s))) {
-                gs_reset(st, sid, 8)
+            let at = gc::dl_top_at(h);
+            let sid = gc::dl_top_sid(h);
+            let st1 = gsconn_with_idx(st, gc::gs_idx_pop(ix));
+            let s = al_map_get_or(gsconn_streams(st1), sid, None);
+            let idle_ns = gs_idle_ns(st1);
+            gs_expire_due((if (s.is_none() || (!(al_truthy(&(gs_dl_live_p(s, at, idle_ns)))))) { st1 } else { (if al_truthy(&(gs_expired_p(s, now))) { gs_expire(st1, sid, s) } else { (if al_truthy(&(gs_stalled_p(s, now, idle_ns))) { if al_truthy(&(gsstream_resp_started(s))) {
+                gs_reset(st1, sid, 8)
             } else {
-                gs_reject(st, sid, None, 1, "request idle timeout")
-            } } else { st }) }), tail(keys), now)
+                gs_reject(st1, sid, None, 1, "request idle timeout")
+            } } else { st1 }) }) }), now)
         }
     }
 
@@ -2738,40 +2853,34 @@ pub mod acr_grpc {
     // local
     // !caps: (!io !actors !e)
     fn gs_check_deadlines(st: GsConn) -> GsConn {
-        gs_expire_due(st, map_keys(gsconn_streams(st)), net::acr_monotonic_ns())
+        gs_expire_due(st, net::acr_monotonic_ns())
     }
 
-    /// Bound the next blocking operation by the earliest RPC deadline or stalled-request cutoff.
+    /// Bound the next blocking operation by the earliest live deadline or stall cutoff in O(1) peek (pruning stale tops).
     // local
-    fn gs_next_deadline(streams: HashMap<i64, GsStream>, keys: Vec<i64>, until: i64, idle_ns: i64) -> i64 {
-        if keys.is_none() {
-            until
+    // !caps: !e
+    fn gs_next_deadline(st: GsConn, until: i64, idle_ns: i64) -> (i64, GsConn) {
+        let ix = gsconn_idx(st);
+        let h = gc::gsstreamidx_dl(ix);
+        if (al_truthy(&(gc::dl_empty_p(h))) || (gc::dl_top_at(h) >= until)) {
+            cons(until, st)
         } else {
-            let s = streams.get(head(keys));
-            let d = gsstream_deadline(s);
-            let u1 = (if (d > 0) { gc::imin(until, d) } else { until });
-            let u2 = if al_truthy(&(gs_awaiting_p(s))) {
-                gc::imin(u1, al_wrap((gsstream_rx_at(s) + idle_ns)))
+            let at = gc::dl_top_at(h);
+            let sid = gc::dl_top_sid(h);
+            let s = al_map_get_or(gsconn_streams(st), sid, None);
+            if ((!s.is_none()) && al_truthy(&(gs_dl_live_p(s, at, idle_ns)))) {
+                cons(at, st)
             } else {
-                u1
-            };
-            gs_next_deadline(streams, tail(keys), u2, idle_ns)
+                gs_next_deadline(gsconn_with_idx(st, gc::gs_idx_pop(ix)), until, idle_ns)
+            }
         }
     }
 
-    /// True when some stream's handler is still running: the connection then never counts as idle.
+    /// True when some stream's handler is still running (O(1) cached counter).
     // local
-    fn gs_busy_p(streams: HashMap<i64, GsStream>, keys: Vec<i64>) -> bool {
-        if keys.is_none() {
-            None
-        } else if al_truthy(&({
-            let s = streams.get(head(keys));
-            ((!gsstream_watcher(s).is_none()) && (!al_truthy(&(gsstream_finished(s)))))
-        })) {
-            true
-        } else {
-            gs_busy_p(streams, tail(keys))
-        }
+    // !caps: !e
+    fn gs_busy_p(st: GsConn) -> bool {
+        (gc::gsstreamidx_busy(gsconn_idx(st)) > 0)
     }
 
     /// Retract a timed-out emit, leaving a later emit's waiter untouched.
@@ -2834,26 +2943,26 @@ pub mod acr_grpc {
         let init = (!al_truthy(&(gsconn_got_settings(st))));
         let in_cont = (!(gsconn_cont_sid(st) == 0));
         let cont_until = (if al_truthy(&(in_cont)) { al_wrap((gsconn_cont_at(st) + 2000000000)) } else { 0 });
-        let s0 = gs_expire_due(st, map_keys(gsconn_streams(st)), now);
-        let sendable = gs_sendable_p(s0, map_keys(gsconn_streams(s0)));
+        let s0 = gs_expire_due(st, now);
+        let sendable = gs_sendable_p(s0);
         let s1 = (if al_truthy(&(sendable)) { gs_drain(s0) } else { s0 });
-        let ss = gsconn_streams(s1);
-        let keys = map_keys(ss);
-        let busy = gs_busy_p(ss, keys);
-        let s = if (al_truthy(&(busy)) || (!(gsconn_activity(s1) == seen))) {
+        let busy = gs_busy_p(s1);
+        let s1a = if (al_truthy(&(busy)) || (!(gsconn_activity(s1) == seen))) {
             gsconn_with_progress_at(s1, now)
         } else {
             s1
         };
-        let idle_ns = gs_idle_ns(s);
-        let idle_at = al_wrap((gsconn_progress_at(s) + idle_ns));
-        let base_until = (if al_truthy(&(init)) { gsconn_preface_until(s) } else { idle_at });
-        let batch = ((turn > 0) && ((gsconn_wbytes(s) > 0) && (gsconn_wbytes(s) < 16384)));
-        let until = if (al_truthy(&(batch)) || (al_truthy(&(sendable)) && al_truthy(&(gs_sendable_p(s, keys))))) {
-            now
+        let idle_ns = gs_idle_ns(s1a);
+        let idle_at = al_wrap((gsconn_progress_at(s1a) + idle_ns));
+        let base_until = (if al_truthy(&(init)) { gsconn_preface_until(s1a) } else { idle_at });
+        let batch = ((turn > 0) && ((gsconn_wbytes(s1a) > 0) && (gsconn_wbytes(s1a) < 16384)));
+        let dl_res = if (al_truthy(&(batch)) || (al_truthy(&(sendable)) && al_truthy(&(gs_sendable_p(s1a))))) {
+            cons(now, s1a)
         } else {
-            gs_next_deadline(ss, keys, (if al_truthy(&(in_cont)) { gc::imin(base_until, cont_until) } else { base_until }), idle_ns)
+            gs_next_deadline(s1a, (if al_truthy(&(in_cont)) { gc::imin(base_until, cont_until) } else { base_until }), idle_ns)
         };
+        let until = head(dl_res);
+        let s = tail(dl_res);
         if (al_truthy(&(init)) && (now >= gsconn_preface_until(s))) {
             gs_shutdown(s);
             sym("preface-timeout")
@@ -3002,7 +3111,8 @@ pub mod acr_grpc {
             0,
             HashMap::new(),
             None,
-            gc::gs_flood_new()
+            gc::gs_flood_new(),
+            gc::gs_idx_empty()
         );
         monitor(reader);
         gs_loop(st, reader, 0, 0)

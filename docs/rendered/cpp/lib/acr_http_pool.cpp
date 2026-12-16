@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 112 fns, 17 structs | 70 effectful]
+// [Alien pure view (cpp) | 115 fns, 17 structs | 70 effectful]
 // effects: spawn=4
 
 #include <any>
@@ -2461,19 +2461,49 @@ template <typename M = AlVal>
   }
 }
 
-/// Fold raw (name . value) response headers into a lowercase map, joining duplicates with ", ".
+/// Join reversed header values with ", " into a single !strbuf in O(D).
 // local
-[[nodiscard]] std::unordered_map<std::string, std::string> ex_headers_to_map(std::vector<std::pair<std::string, std::string>> hl, std::unordered_map<std::string, std::string> acc) {
+// !unique: sb: !strbuf
+[[nodiscard]] std::string ex_join_rev(std::vector<std::string> vs, Strbuf sb, bool first) {
+  if (al_list_empty(vs)) {
+    return strbuf_to_str(sb);
+  } else {
+    const Strbuf sb1 = al_if(first, [&]() { return sb; }, [&]() { return strbuf_push_str_bang(sb, ", "); }); // !unique
+    return ex_join_rev(al_tail(vs), strbuf_push_str_bang(sb1, al_head(vs)), false);
+  }
+}
+
+/// Collect duplicate response header values per lowercase name in reverse order.
+// local
+[[nodiscard]] std::unordered_map<std::string, std::vector<std::string>> ex_headers_collect(std::vector<std::pair<std::string, std::string>> hl, std::unordered_map<std::string, std::vector<std::string>> acc) {
   if (al_list_empty(hl)) {
     return acc;
   } else {
     const auto k = hp::http_ascii_lower(al_head(al_head(hl)));
     const auto v = al_tail(al_head(hl));
-    return ex_headers_to_map(
-      al_tail(hl),
-      al_put(acc, k, al_if(al_has(acc, k), [&]() { return al_cat(al_get(acc, k), ", ", v); }, [&]() { return v; }))
-    );
+    const auto prev = al_if(al_has(acc, k), [&]() { return al_get(acc, k); }, [&]() { return nullptr; });
+    return ex_headers_collect(al_tail(hl), al_put(acc, k, al_cons(v, prev)));
   }
+}
+
+/// Finalize collected header lists into comma-joined values in wire order.
+// local
+[[nodiscard]] std::unordered_map<std::string, std::string> ex_headers_finalize(std::vector<std::string> ks, std::unordered_map<std::string, std::vector<std::string>> raw, std::unordered_map<std::string, std::string> out) {
+  if (al_list_empty(ks)) {
+    return out;
+  } else {
+    const auto k = al_head(ks);
+    const auto vs = al_get(raw, k);
+    const auto joined = al_if(al_is_null(al_tail(vs)), [&]() { return al_head(vs); }, [&]() { return ex_join_rev(al_reverse(vs), strbuf_new(int64_t{64}), true); });
+    return ex_headers_finalize(al_tail(ks), raw, al_put(out, k, joined));
+  }
+}
+
+/// Fold raw (name . value) response headers into a lowercase map in O(N), joining duplicates with ", ".
+// local
+[[nodiscard]] std::unordered_map<std::string, std::string> ex_headers_to_map(std::vector<std::pair<std::string, std::string>> hl, std::unordered_map<std::string, std::string> acc) {
+  const auto raw = ex_headers_collect(hl, {});
+  return ex_headers_finalize(al_map_keys(raw), raw, acc);
 }
 
 /// Extract strongly-typed HttpPoolResp fields from a deadline-bounded HttpRespEx record.

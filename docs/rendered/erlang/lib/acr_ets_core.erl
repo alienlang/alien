@@ -174,7 +174,16 @@ ets_shard_idx_i64(Key, NShards) ->
 pow2_loop(N, P, MaxCap) ->
     case ((P >= N) orelse (P >= MaxCap) orelse (P >= 576460752303423488)) of
         true -> P;
-        false -> pow2_loop(N, al_wrap((P bsl 1)), MaxCap)
+        false ->
+            Hi = case (MaxCap < 576460752303423488) of
+                true -> MaxCap;
+                false -> 576460752303423488
+            end,
+            Lim = case (N < Hi) of
+                true -> N;
+                false -> Hi
+            end,
+            al_wrap((1 bsl (al_wrap((64 - i64_clz(al_wrap((Lim - 1))))) band 63)))
     end.
 
 %% Compute a valid power-of-two table capacity in [16, min(max-cap, 2^59)].

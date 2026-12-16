@@ -137,8 +137,10 @@ function acr_ets_wheel__wMaxPcap() {
 function acr_ets_wheel__nextPow2(n, p) {
   if (((p >= n) || (p >= acr_ets_wheel__wMaxPcap()))) {
     return p;
+  } else if ((n >= acr_ets_wheel__wMaxPcap())) {
+    return acr_ets_wheel__wMaxPcap();
   } else {
-    return acr_ets_wheel__nextPow2(n, al_wrap((p << 1n)));
+    return al_wrap((1n << (al_wrap((64n - i64Clz(al_wrap((n - 1n))))) & 63n)));
   }
 }
 

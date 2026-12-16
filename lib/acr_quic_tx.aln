@@ -106,12 +106,23 @@
        g)
       (t (tx-gso-loop fd ip port (reverse acc) g))))
 
-  ;; Non-blocking drain of up to n additional ready UDP datagrams on a GRO socket.
+  ;; Prepend elements of xs onto rev in reverse order in O(|xs|).
+  (def- gro-rev-onto ((xs (list (pair str (pair str (list i64)))))
+                      (rev (list (pair str (pair str (list i64))))))
+    -> (list (pair str (pair str (list i64))))
+    (if (null xs) rev (gro-rev-onto (cdr xs) (cons (car xs) rev))))
+
+  ;; Tail-recursive O(N) GRO drain loop accumulating batches in reverse order.
+  (def- gro-drain-rev ((fd i64) (n i64) (rev (list (pair str (pair str (list i64))))))
+    -> (list (pair str (pair str (list i64)))) !io
+    (if (fx<= n 0) (reverse rev)
+      (let ((more (net/acr-udp-recv-gro fd 65535 0)))
+        (if (null more) (reverse rev) (gro-drain-rev fd (fx- n 1) (gro-rev-onto more rev))))))
+
+  ;; Non-blocking drain of up to n additional ready UDP datagrams on a GRO socket in O(N).
   (def gro-drain ((fd i64) (n i64) (acc (list (pair str (pair str (list i64))))))
     -> (list (pair str (pair str (list i64)))) !io
-    (if (fx<= n 0) acc
-      (let ((more (net/acr-udp-recv-gro fd 65535 0)))
-        (if (null more) acc (gro-drain fd (fx- n 1) (append acc more))))))
+    (if (fx<= n 0) acc (gro-drain-rev fd n (reverse acc))))
 
   ;; ==========================================================================
   ;; 2. RFC 9001 Section 6 1-RTT Key Update & Section 6.6 AEAD Limits

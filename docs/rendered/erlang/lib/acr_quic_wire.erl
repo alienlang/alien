@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 157 fns, 13 structs | 2 effectful]
+% [Alien pure view (erlang) | 175 fns, 15 structs | 2 effectful]
 -module(acr_quic_wire).
--export([b1/1, be32/1, rd24/2, rd32/2, be_int/4, zeros/1, xor_bytes/2, ct_eq/2, imin/2, imax/2, fx_sat_add/2, fx_sat_sub/2, fx_sat_mul_pos/2, hex_loop/3, unhex/1, hexc/1, vlq_ceiling/0, vlq_encode/1, vlq/1, vlq_size_at/2, vlq_ok/3, vlq_at/2, vlq_decode/2, vlqs/5, pn_bytes/2, enc_ack/2, max_stream_count/0, zero_run/3, stream_count_at/3, dec_ack_ranges/6, dec_lenbytes/3, pn_nonce/2, hp_mask/2, pad_min/2, pad_short_1200/4, reserved_set/2, new_stream/3, seed_bytes/2, random_seed/0, sent_bytes/2, take_ranges/3, ranges_add_loop/3, drop_ranges/2, ranges_has/2, stream_chunk_cap/0, crypto_chunk_cap/0, ck_count/1, ck_bytes/1, reasm_insert/5, chunks_len/2, rev_onto/2, tp_int/2, tp_bytes/2, decode_tp/3, peer_tp_flow/5, hs_wrap/2, hs_secrets/2, ap_secrets/2, finished_mac/2, cv_content/1, alpn_bytes/1, sn_count/1, sn_tmax/1, sn_put/2, sn_get/2, sn_min/1, sn_drop_min/1, sn_del/2, sn_del_acked/2, sn_range_desc/4, sn_all/2, loss_delay/1, pto_period/2, rtt_update/2, cc_on_ack/2, cc_on_loss/3, acked_packets/2, lost_packets/4, loss_deadline_loop/3, dl_min/2, uni_sid/1, stream_sendable/1, stream_tx_done/1, drop_sid/3, max_path_resps/0, pn_sum/2, max_pkt/0, deadline_after/2, max_server_conns/0, dgram_dcid/1, call_tag/0, vlq_len/1, vlq_decode_min/2, pn_encode_len/2, pn_decode/3, pn_window_add/3, pn_window_dup/3, parse_hdr_raw/2, map_keys_for/4, list_drop_eq/3, map_del_keys/2, map_put_val/3, dec_ack_raw/4, dec_stream_raw/4, dec_close_raw/4, dec_new_cid_raw/3, stream_totals_map/5, window_end/2, encode_tp_raw/8, stream_rx_step/5, stream_reset_step/4, flow_credit_streams/3, flow_open_stream/4, flow_consume_credit/5]).
+-export([b1/1, be32/1, rd24/2, rd32/2, be_int/4, zeros/1, xor_bytes/2, ct_eq/2, imin/2, imax/2, fx_sat_add/2, fx_sat_sub/2, fx_sat_mul_pos/2, hex_loop/3, unhex/1, hexc/1, vlq_ceiling/0, vlq_encode/1, vlq/1, vlq_size_at/2, vlq_ok/3, vlq_at/2, vlq_decode/2, vlqs/5, pn_bytes/2, enc_ack/2, max_stream_count/0, zero_run/3, stream_count_at/3, dec_ack_ranges/6, dec_lenbytes/3, pn_nonce/2, hp_mask/2, pad_min/2, pad_short_1200/4, reserved_set/2, new_stream/3, seed_bytes/2, random_seed/0, sent_bytes/2, take_ranges/3, ranges_add_loop/3, drop_ranges/2, ranges_has/2, ranges_to_vec/1, range_vec_has/2, sidq_empty/0, sidq_single/1, sidq_empty_p/1, sidq_push/2, sidq_pop/1, fifoq_empty/0, fifoq_empty_p/1, fifoq_push/2, fifoq_pop/1, fifoq_drop_eq/2, stream_chunk_cap/0, crypto_chunk_cap/0, ck_count/1, ck_bytes/1, reasm_insert/5, chunks_len/2, rev_onto/2, tp_int/2, tp_bytes/2, decode_tp/3, peer_tp_flow/5, hs_wrap/2, hs_secrets/2, ap_secrets/2, finished_mac/2, cv_content/1, alpn_bytes/1, sn_count/1, sn_tmax/1, sn_put/2, sn_get/2, sn_min/1, sn_drop_min/1, sn_del/2, sn_del_acked/2, sn_range_desc/4, sn_all/2, loss_delay/1, pto_period/2, rtt_update/2, cc_on_ack/2, cc_on_loss/3, acked_packets/2, lost_packets/4, loss_deadline_loop/3, dl_min/2, uni_sid/1, stream_sendable/1, stream_tx_done/1, drop_sid/3, max_path_resps/0, pn_sum/2, max_pkt/0, deadline_after/2, max_server_conns/0, dgram_dcid/1, call_tag/0, vlq_len/1, vlq_decode_min/2, pn_encode_len/2, pn_decode/3, pn_window_add/3, pn_window_dup/3, parse_hdr_raw/2, map_keys_for/4, list_drop_eq/3, map_del_keys/2, map_put_val/3, dec_ack_raw/4, dec_stream_raw/4, dec_close_raw/4, dec_new_cid_raw/3, stream_totals_map/5, window_end/2, encode_tp_raw/8, stream_rx_step/5, stream_reset_step/4, flow_credit_streams/3, flow_open_stream/4, flow_consume_credit/5]).
 
 %% One sent ack-eliciting packet awaiting acknowledgement.
 -record(qsent, {pn, time, size, frames}).
@@ -20,6 +20,12 @@
 
 %% Handshake secrets, progress (client steps 0..5, server steps 10..12) and negotiated TLS 1.3 cipher.
 -record(qhs, {priv, pub, random, transcript, hs_secret, c_hs, s_hs, peer_key, step, cipher, cipher_pref}).
+
+%% Deduplicated O(1)-amortized FIFO stream-id send queue.
+-record(sidq, {front, back, seen}).
+
+%% Generic O(1)-amortized Okasaki FIFO queue.
+-record(fifoq, {front, back}).
 
 %% Reassembly outcome: remaining out-of-order chunks (disjoint, all above off), new contiguous offset,
 %% newly contiguous data, and ok nil when the insert would exceed the chunk-count cap.
@@ -837,27 +843,36 @@ take_ranges(Rs, N, Acc) ->
         false -> take_ranges(al_cdr(Rs), al_wrap((N - 1)), al_cons(al_car(Rs), Acc))
     end.
 
+%% Prepend reversed prefix ranges onto tail in one pass without append.
+% local
+% -spec rev_ranges(list({integer(), integer()}), list({integer(), integer()})) -> list({integer(), integer()}).
+rev_ranges(Pre, Tail) ->
+    case (Pre =:= nil orelse Pre =:= []) of
+        true -> Tail;
+        false -> rev_ranges(al_cdr(Pre), al_cons(al_car(Pre), Tail))
+    end.
+
 %% Insert pn into descending disjoint ranges, merging neighbours (overflow-safe at hi = 2^60 - 1).
 % -spec ranges_add_loop(list({integer(), integer()}), integer(), list({integer(), integer()})) -> list({integer(), integer()}).
 ranges_add_loop(Rs, Pn, Prefix) ->
     case (Rs =:= nil orelse Rs =:= []) of
-        true -> (lists:reverse(Prefix) ++ [al_cons(Pn, Pn)]);
+        true -> rev_ranges(Prefix, [al_cons(Pn, Pn)]);
         false ->
             Hi = al_car(al_car(Rs)),
             Lo = al_cdr(al_car(Rs)),
             case ((Pn > Hi) andalso (al_wrap((Pn - Hi)) > 1)) of
-                true -> (lists:reverse(Prefix) ++ al_cons(al_cons(Pn, Pn), Rs));
+                true -> rev_ranges(Prefix, al_cons(al_cons(Pn, Pn), Rs));
                 false -> case ((Pn > Hi) andalso (al_wrap((Pn - Hi)) =:= 1)) of
-                    true -> (lists:reverse(Prefix) ++ al_cons(al_cons(Pn, Lo), al_cdr(Rs)));
+                    true -> rev_ranges(Prefix, al_cons(al_cons(Pn, Lo), al_cdr(Rs)));
                     false -> case (Pn >= Lo) of
-                        true -> (lists:reverse(Prefix) ++ Rs);
+                        true -> rev_ranges(Prefix, Rs);
                         false -> case (al_wrap((Lo - Pn)) =:= 1) of
                             true -> Rest = al_cdr(Rs),
                             case ((not (Rest =:= nil orelse Rest =:= [])) andalso
                                 (Pn > al_car(al_car(Rest))) andalso
                                 (al_wrap((Pn - al_car(al_car(Rest)))) =:= 1)) of
-                                true -> (lists:reverse(Prefix) ++ al_cons(al_cons(Hi, al_cdr(al_car(Rest))), al_cdr(Rest)));
-                                false -> (lists:reverse(Prefix) ++ al_cons(al_cons(Hi, Pn), Rest))
+                                true -> rev_ranges(Prefix, al_cons(al_cons(Hi, al_cdr(al_car(Rest))), al_cdr(Rest)));
+                                false -> rev_ranges(Prefix, al_cons(al_cons(Hi, Pn), Rest))
                             end;
                             false -> ranges_add_loop(al_cdr(Rs), Pn, al_cons(al_car(Rs), Prefix))
                         end
@@ -885,11 +900,200 @@ ranges_has(Rs, Pn) ->
         end
     end.
 
-%% True when pn lies in one of the acknowledged ranges.
+%% Merge two descending range lists ordered by high bound (car) into reversed accumulator.
 % local
-% -spec in_ranges(list({integer(), integer()}), integer()) -> boolean().
-in_ranges(Rs, Pn) ->
-    ranges_has(Rs, Pn).
+% -spec merge_ranges_desc(list({integer(), integer()}), list({integer(), integer()}), list({integer(), integer()})) -> list({integer(), integer()}).
+merge_ranges_desc(A, B, Acc) ->
+    case (A =:= nil orelse A =:= []) of
+        true -> rev_ranges(Acc, B);
+        false -> case (B =:= nil orelse B =:= []) of
+            true -> rev_ranges(Acc, A);
+            false -> case (al_car(al_car(A)) >= al_car(al_car(B))) of
+                true -> merge_ranges_desc(al_cdr(A), B, al_cons(al_car(A), Acc));
+                false -> merge_ranges_desc(A, al_cdr(B), al_cons(al_car(B), Acc))
+            end
+        end
+    end.
+
+%% Pairwise merge pass for bottom-up tail-recursive range merge sort.
+% local
+% -spec merge_range_runs(list(list({integer(), integer()})), list(list({integer(), integer()}))) -> list(list({integer(), integer()})).
+merge_range_runs(Runs, Acc) ->
+    case (Runs =:= nil orelse Runs =:= []) of
+        true -> Acc;
+        false -> case al_null(al_cdr(Runs)) of
+            true -> al_cons(al_car(Runs), Acc);
+            false -> merge_range_runs(
+                al_cdr(al_cdr(Runs)),
+                al_cons(merge_ranges_desc(al_car(Runs), al_car(al_cdr(Runs)), nil), Acc)
+            )
+        end
+    end.
+
+%% Reduce run list until one sorted descending range list remains.
+% local
+% -spec merge_runs_all(list(list({integer(), integer()}))) -> list({integer(), integer()}).
+merge_runs_all(Runs) ->
+    case (Runs =:= nil orelse Runs =:= []) of
+        true -> nil;
+        false -> case al_null(al_cdr(Runs)) of
+            true -> al_car(Runs);
+            false -> merge_runs_all(merge_range_runs(Runs, nil))
+        end
+    end.
+
+%% Keep only non-empty ranges (lo <= hi) as singleton runs for bottom-up sort.
+% local
+% -spec valid_range_runs(list({integer(), integer()}), list(list({integer(), integer()}))) -> list(list({integer(), integer()})).
+valid_range_runs(Rs, Acc) ->
+    case (Rs =:= nil orelse Rs =:= []) of
+        true -> Acc;
+        false ->
+            R = al_car(Rs),
+            valid_range_runs(
+                al_cdr(Rs),
+                case (al_cdr(R) =< al_car(R)) of
+                    true -> al_cons([R], Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Coalesce descending ranges sorted by hi into disjoint descending ranges.
+% local
+% -spec coalesce_ranges_desc(list({integer(), integer()}), {integer(), integer()}, list({integer(), integer()})) -> list({integer(), integer()}).
+coalesce_ranges_desc(Rs, Cur, Acc) ->
+    case (Rs =:= nil orelse Rs =:= []) of
+        true -> lists:reverse(al_cons(Cur, Acc));
+        false ->
+            R = al_car(Rs),
+            case (al_car(R) >= al_cdr(Cur)) of
+                true -> coalesce_ranges_desc(al_cdr(Rs), al_cons(al_car(Cur), imin(al_cdr(Cur), al_cdr(R))), Acc);
+                false -> coalesce_ranges_desc(al_cdr(Rs), R, al_cons(Cur, Acc))
+            end
+    end.
+
+%% Materialize a descending disjoint range vector for O(log R) range membership queries.
+% -spec ranges_to_vec(list({integer(), integer()})) -> list({integer(), integer()}).
+ranges_to_vec(Rs) ->
+    case (Rs =:= nil orelse Rs =:= []) of
+        true -> al_vec([]);
+        false -> case al_truthy(ranges_descending(Rs)) of
+            true -> al_apply(vec, Rs);
+            false -> Sorted = merge_runs_all(valid_range_runs(Rs, nil)),
+            case (Sorted =:= nil orelse Sorted =:= []) of
+                true -> al_vec([]);
+                false -> al_apply(vec, coalesce_ranges_desc(al_cdr(Sorted), al_car(Sorted), nil))
+            end
+        end
+    end.
+
+%% Binary search descending disjoint range vector rv[lo..hi) for pn in O(log R).
+% local
+% -spec range_vec_bs(list({integer(), integer()}), integer(), integer(), integer()) -> boolean().
+range_vec_bs(Rv, Pn, Lo, Hi) ->
+    case (Lo >= Hi) of
+        true -> nil;
+        false ->
+            Mid = (al_wrap((Lo + Hi)) bsr 1),
+            R = al_at(Rv, Mid),
+            case (Pn > al_car(R)) of
+                true -> range_vec_bs(Rv, Pn, Lo, Mid);
+                false -> case (Pn < al_cdr(R)) of
+                    true -> range_vec_bs(Rv, Pn, al_wrap((Mid + 1)), Hi);
+                    false -> true
+                end
+            end
+    end.
+
+%% True when pn lies in any range of descending disjoint range vector rv in O(log R).
+% -spec range_vec_has(list({integer(), integer()}), integer()) -> boolean().
+range_vec_has(Rv, Pn) ->
+    range_vec_bs(Rv, Pn, 0, al_len(Rv)).
+
+make_sidq(Front, Back, Seen) -> #sidq{front = Front, back = Back, seen = Seen}.
+sidq_p(X) -> is_record(X, sidq).
+sidq_front(#sidq{front = Val}) -> Val.
+sidq_with_front(Rec, Val) -> Rec#sidq{front = Val}.
+sidq_back(#sidq{back = Val}) -> Val.
+sidq_with_back(Rec, Val) -> Rec#sidq{back = Val}.
+sidq_seen(#sidq{seen = Val}) -> Val.
+sidq_with_seen(Rec, Val) -> Rec#sidq{seen = Val}.
+
+%% Empty SidQ.
+% -spec sidq_empty() -> sidq().
+sidq_empty() ->
+    make_sidq(nil, nil, #{}).
+
+%% Singleton SidQ containing sid.
+% -spec sidq_single(integer()) -> sidq().
+sidq_single(Sid) ->
+    make_sidq([Sid], nil, al_put(#{}, Sid, true)).
+
+%% True when SidQ has no queued stream IDs.
+% -spec sidq_empty_p(sidq()) -> boolean().
+sidq_empty_p(Q) ->
+    (al_null(sidq_front(Q)) andalso al_null(sidq_back(Q))).
+
+%% Enqueue sid in O(1) unless already present.
+% -spec sidq_push(sidq(), integer()) -> sidq().
+sidq_push(Q, Sid) ->
+    case maps:is_key(Sid, sidq_seen(Q)) of
+        true -> Q;
+        false -> make_sidq(sidq_front(Q), al_cons(Sid, sidq_back(Q)), al_put(sidq_seen(Q), Sid, true))
+    end.
+
+%% Pop front stream ID from a non-empty SidQ in O(1) amortized.
+% -spec sidq_pop(sidq()) -> {integer(), sidq()}.
+sidq_pop(Q) ->
+    F = sidq_front(Q),
+    case (F =:= nil orelse F =:= []) of
+        true ->
+            F1 = lists:reverse(sidq_back(Q)),
+            H = al_car(F1),
+            al_cons(H, make_sidq(al_cdr(F1), nil, maps:remove(H, sidq_seen(Q))));
+        false ->
+            H_1 = al_car(F),
+            al_cons(H_1, make_sidq(al_cdr(F), sidq_back(Q), maps:remove(H_1, sidq_seen(Q))))
+    end.
+
+make_fifoq(Front, Back) -> #fifoq{front = Front, back = Back}.
+fifoq_p(X) -> is_record(X, fifoq).
+fifoq_front(#fifoq{front = Val}) -> Val.
+fifoq_with_front(Rec, Val) -> Rec#fifoq{front = Val}.
+fifoq_back(#fifoq{back = Val}) -> Val.
+fifoq_with_back(Rec, Val) -> Rec#fifoq{back = Val}.
+
+%% Empty generic FIFO queue.
+% -spec fifoq_empty() -> fifoq(A).
+fifoq_empty() ->
+    make_fifoq(nil, nil).
+
+%% True when generic FIFO queue q is empty.
+% -spec fifoq_empty_p(fifoq(A)) -> boolean().
+fifoq_empty_p(Q) ->
+    (al_null(fifoq_front(Q)) andalso al_null(fifoq_back(Q))).
+
+%% Enqueue x at the back of q in O(1).
+% -spec fifoq_push(fifoq(A), A) -> fifoq(A).
+fifoq_push(Q, X) ->
+    make_fifoq(fifoq_front(Q), al_cons(X, fifoq_back(Q))).
+
+%% Pop the front item of non-empty queue q in O(1) amortized.
+% -spec fifoq_pop(fifoq(A)) -> {A, fifoq(A)}.
+fifoq_pop(Q) ->
+    F = fifoq_front(Q),
+    case (F =:= nil orelse F =:= []) of
+        true ->
+            F1 = lists:reverse(fifoq_back(Q)),
+            al_cons(al_car(F1), make_fifoq(al_cdr(F1), nil));
+        false -> al_cons(al_car(F), make_fifoq(al_cdr(F), fifoq_back(Q)))
+    end.
+
+%% Remove all occurrences equal to target from q while preserving FIFO order.
+% -spec fifoq_drop_eq(fifoq(A), A) -> fifoq(A).
+fifoq_drop_eq(Q, Target) ->
+    make_fifoq(list_drop_eq(fifoq_front(Q), Target, nil), list_drop_eq(fifoq_back(Q), Target, nil)).
 
 make_rxins(Chunks, Off, Data, Ok) -> #rxins{chunks = Chunks, off = Off, data = Data, ok = Ok}.
 rxins_p(X) -> is_record(X, rxins).
@@ -1757,17 +1961,17 @@ ranges_desc_loop(Rs, Prev) ->
         end
     end.
 
-%% In-flight packets of ps (ascending) inside any range of rs, prepended to acc (so in descending order).
+%% In-flight packets of ps (ascending) inside any range of rv, prepended to acc (so in descending order).
 % local
 % -spec acked_scan(list(qsent(F)), list({integer(), integer()}), list(qsent(F))) -> list(qsent(F)).
-acked_scan(Ps, Rs, Acc) ->
+acked_scan(Ps, Rv, Acc) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> Acc;
         false ->
             acked_scan(
                 al_cdr(Ps),
-                Rs,
-                case al_truthy(in_ranges(Rs, qsent_pn(al_car(Ps)))) of
+                Rv,
+                case al_truthy(range_vec_has(Rv, qsent_pn(al_car(Ps)))) of
                     true -> al_cons(al_car(Ps), Acc);
                     false -> Acc
                 end
@@ -1790,12 +1994,12 @@ acked_ranges_loop(Sent, Rs, Acc) ->
 
 %% In-flight packets the ACK ranges cover, in descending packet number order. Decoded ranges are disjoint
 %% and descending, so each costs one O(log n) range query plus the packets it acknowledges, never a pass
-%% over every packet in flight; any other range list (built only by local callers) is scanned in full.
+%% over every packet in flight; any other range list is sorted and queried in O((R + P) log R).
 % -spec acked_packets(senttree(F), list({integer(), integer()})) -> list(qsent(F)).
 acked_packets(Sent, Rs) ->
     case al_truthy(ranges_descending(Rs)) of
         true -> acked_ranges_loop(Sent, lists:reverse(Rs), nil);
-        false -> acked_scan(lists:reverse(sn_all(Sent, nil)), Rs, nil)
+        false -> acked_scan(lists:reverse(sn_all(Sent, nil)), ranges_to_vec(Rs), nil)
     end.
 
 %% Packets of ps (in flight, numbered below la, descending) that cross the packet or time threshold, in
@@ -2653,6 +2857,8 @@ al_div(A, B) when is_float(A), is_float(B) ->
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
 
+al_vec(Xs) -> {al_vec, Xs}.
+
 al_at(nil, _) -> nil;
 al_at({al_vec, L}, I) ->
     Len = length(L),
@@ -2694,4 +2900,10 @@ al_car(_) -> nil.
 
 al_cdr([_ | T]) -> T;
 al_cdr(_) -> nil.
+
+al_apply(F, Args) when is_function(F) -> erlang:apply(F, Args).
+
+al_null(nil) -> true;
+al_null([]) -> true;
+al_null(_) -> false.
 

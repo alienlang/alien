@@ -100,8 +100,8 @@
   ;; Server state: lifecycle (0 before initialize, 1 running, 2 after shutdown), position encoding (8, 16 or 32),
   ;; open documents and loaded modules, modules known missing, builtin docs, workspace root, libDir option,
   ;; resolved library dir, check options (strict types, caps list, check on change).
-  (struct Server (st i64) (enc i64) (docs (map str Doc)) (mods (map str Lmod)) (missing (map str bool))
-    (bdocs (map str BDoc)) (root str) (lib-opt str) (lib str) (strict bool) (caps str) (on-change bool))
+  (struct Server (st i64) (enc i64) (docs (map str Doc)) (mods (map str Lmod)) (uri-mods (map str Lmod))
+    (missing (map str bool)) (bdocs (map str BDoc)) (root str) (lib-opt str) (lib str) (strict bool) (caps str) (on-change bool))
 
   ;; Command for the imperative shell: run a compiler check, run alien-fmt for a pending formatting request, load an
   ;; imported module (relative path, importing document directory) or exit with a status.
@@ -959,7 +959,7 @@
 
   ;; Fresh server: uninitialized, UTF-16 positions, embedded docs, compiler checks on change.
   (def server-new () -> Server
-    (make-server 0 16 (map) (map) (map) (bdocs-put (map) (core-bdocs)) "" "" "" nil "" t))
+    (make-server 0 16 (map) (map) (map) (map) (bdocs-put (map) (core-bdocs)) "" "" "" nil "" t))
 
   ;; Lifecycle state: 0 before initialize, 1 running, 2 after shutdown.
   (def server-state ((srv Server)) -> i64
@@ -979,11 +979,24 @@
   (def server-with-api-docs ((srv Server) (text str)) -> Server
     (server-with-bdocs srv (bdocs-put (server-bdocs srv) (parse-api-docs text))))
 
-  ;; Server with an imported module indexed from its file text (path is absolute).
+  ;; Server with an imported module indexed from its file text (path is absolute) and O(1) URI index updated.
   (def server-add-module ((srv Server) (m str) (p str) (text str)) -> Server
-    (let ((ls (line-starts text)))
-      (server-with-missing (server-with-mods srv (put (server-mods srv) m (make-lmod m (path-to-uri p) text ls (index-text-ls text ls))))
-                           (del (server-missing srv) m))))
+    (let* ((ls (line-starts text))
+           (uri (path-to-uri p))
+           (lm (make-lmod m uri text ls (index-text-ls text ls)))
+           (um0 (server-uri-mods srv))
+           (um1 (match (r/map-get-opt (server-mods srv) m)
+                  ((r/Some old)
+                   (if (and (not (equal (lmod-uri old) uri))
+                            (match (r/map-get-opt um0 (lmod-uri old))
+                              ((r/Some cur) (equal (lmod-name cur) m))
+                              (_ nil)))
+                     (del um0 (lmod-uri old))
+                     um0))
+                  (_ um0))))
+      (server-with-uri-mods
+        (server-with-missing (server-with-mods srv (put (server-mods srv) m lm)) (del (server-missing srv) m))
+        (put um1 uri lm))))
 
   ;; Server remembering that a module could not be found (no further load commands for it).
   (def server-missing-module ((srv Server) (m str)) -> Server
@@ -1018,19 +1031,13 @@
   (def- lmod-doc ((m Lmod)) -> Doc
     (make-doc (lmod-uri m) "" 0 (lmod-text m) (lmod-ls m) (lmod-idx m) nil nil))
 
-  ;; Text and line starts of a known file by URI: an open document, else a loaded module.
+  ;; Text and line starts of a known file by URI in O(1): an open document, else the URI->module index.
   (def- text-of ((srv Server) (uri str)) -> (r/Option (pair str (vec i64)))
     (match (doc-get srv uri)
       ((r/Some d) (r/Some (cons (doc-text d) (doc-ls d))))
-      (_ (mod-text-of (server-mods srv) (map-keys (server-mods srv)) uri))))
-
-  ;; Loaded module text by URI.
-  (def- mod-text-of ((mods (map str Lmod)) (ks (list str)) (uri str)) -> (r/Option (pair str (vec i64)))
-    (if (null ks)
-      (r/None)
-      (match (r/map-get-opt mods (car ks))
-        ((r/Some m) (if (equal (lmod-uri m) uri) (r/Some (cons (lmod-text m) (lmod-ls m))) (mod-text-of mods (cdr ks) uri)))
-        (_ (mod-text-of mods (cdr ks) uri)))))
+      (_ (match (r/map-get-opt (server-uri-mods srv) uri)
+           ((r/Some m) (r/Some (cons (lmod-text m) (lmod-ls m))))
+           (_ (r/None))))))
 
   ;; ---------------------------------------------------------------------------
   ;; JSON-RPC and LSP message builders
@@ -1399,7 +1406,7 @@
     (let* ((enc (choose-enc (jmember (jmember (jmember p "capabilities") "general") "positionEncodings")))
            (opts (jmember p "initializationOptions"))
            (lib-opt (jget-str opts "libDir" ""))
-           (srv2 (make-server 1 enc (server-docs srv) (server-mods srv) (server-missing srv) (server-bdocs srv) (init-root p)
+           (srv2 (make-server 1 enc (server-docs srv) (server-mods srv) (server-uri-mods srv) (server-missing srv) (server-bdocs srv) (init-root p)
                               (if (safe-abs-dir-p lib-opt) lib-opt "")
                               (server-lib srv) (jget-bool opts "strictTypes" nil) (safe-caps (jget-str opts "caps" ""))
                               (jget-bool opts "checkOnChange" t))))

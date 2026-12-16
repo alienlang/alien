@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 112 fns, 17 structs | 70 effectful]
+// [Alien pure view (go) | 115 fns, 17 structs | 70 effectful]
 // effects: spawn=4
 package acr_http_pool
 
@@ -2098,19 +2098,49 @@ func poolCoordLoop(st PoolSt) AlSym {
 	}
 }
 
-// Fold raw (name . value) response headers into a lowercase map, joining duplicates with ", ".
+// Join reversed header values with ", " into a single !strbuf in O(D).
 // local
-func exHeadersToMap(hl []struct{ Head string; Tail string }, acc map[string]string) map[string]string {
+// !unique: sb: !strbuf
+func exJoinRev(vs []string, sb Strbuf, first bool) string {
+	if (vs == nil) {
+		return strbufToStr(sb)
+	} else {
+		var sb1 Strbuf = func() any { if alTruthy(first) { return sb }; return strbufPushStrBang(sb, ", ") }() // !unique
+		return exJoinRev(alTail(vs), strbufPushStrBang(sb1, alHead(vs)), nil)
+	}
+}
+
+// Collect duplicate response header values per lowercase name in reverse order.
+// local
+func exHeadersCollect(hl []struct{ Head string; Tail string }, acc map[string][]string) map[string][]string {
 	if (hl == nil) {
 		return acc
 	} else {
 		k := hp.httpAsciiLower(alHead(alHead(hl)))
 		v := alTail(alHead(hl))
-		return exHeadersToMap(
-			alTail(hl),
-			alPut(acc, k, func() any { if alHas(acc, k) { return alCat(acc[k], ", ", v) }; return v }()),
-		)
+		prev := func() any { if alHas(acc, k) { return acc[k] }; return nil }()
+		return exHeadersCollect(alTail(hl), alPut(acc, k, alCons(v, prev)))
 	}
+}
+
+// Finalize collected header lists into comma-joined values in wire order.
+// local
+func exHeadersFinalize(ks []string, raw map[string][]string, out map[string]string) map[string]string {
+	if (ks == nil) {
+		return out
+	} else {
+		k := alHead(ks)
+		vs := raw[k]
+		joined := func() any { if (alTail(vs) == nil) { return alHead(vs) }; return exJoinRev(reverse(vs), strbufNew(64), true) }()
+		return exHeadersFinalize(alTail(ks), raw, alPut(out, k, joined))
+	}
+}
+
+// Fold raw (name . value) response headers into a lowercase map in O(N), joining duplicates with ", ".
+// local
+func exHeadersToMap(hl []struct{ Head string; Tail string }, acc map[string]string) map[string]string {
+	raw := exHeadersCollect(hl, map[any]any{})
+	return exHeadersFinalize(mapKeys(raw), raw, acc)
 }
 
 // Extract strongly-typed HttpPoolResp fields from a deadline-bounded HttpRespEx record.

@@ -720,7 +720,7 @@
         (if (or (null kr) (not (key-follows prev (car kr))))
           nil
           (let ((dr (dec-bool-map s (cdr kr))))
-            (if (or (null dr) (null (map-keys (car dr))))
+            (if (or (null dr) (fx= (len (car dr)) 0))
               nil
               (dec-orset-adds-loop s (cdr dr) (fx- rem 1) (car kr) (put acc (car kr) (car dr)))))))))
 

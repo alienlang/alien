@@ -189,7 +189,9 @@ pub mod acr_ets_core {
         if ((p >= n) || (p >= max_cap) || (p >= 576460752303423488)) {
             p
         } else {
-            pow2_loop(n, al_wrap((p << 1)), max_cap)
+            let hi = (if (max_cap < 576460752303423488) { max_cap } else { 576460752303423488 });
+            let lim = (if (n < hi) { n } else { hi });
+            al_wrap((1 << (al_wrap((64 - i64_clz(al_wrap((lim - 1))))) & 63)))
         }
     }
 

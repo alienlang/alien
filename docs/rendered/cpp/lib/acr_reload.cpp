@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 129 fns, 23 structs | 79 effectful]
+// [Alien pure view (cpp) | 130 fns, 23 structs | 79 effectful]
 // effects: spawn=5
 
 #include <any>
@@ -4061,17 +4061,27 @@ template <typename S = AlVal, typename Q = AlVal, typename R = AlVal, typename K
   }
 }
 
-/// True when some pid occurs twice in the worker list.
+/// Scan workers against seen map in O(N) to detect duplicate pids.
+// local
+template <typename S = AlVal, typename Q = AlVal, typename R = AlVal, typename K = AlVal, typename X = AlVal>
+[[nodiscard]] bool fleet_dup_go(std::vector<ReloadSrvPid<S, Q, R, K, X>> workers, std::unordered_map<ReloadSrvPid<S, Q, R, K, X>, bool> seen) {
+  if (al_list_empty(workers)) {
+    return false;
+  } else {
+    const auto w = al_head(workers);
+    if (al_has(seen, w)) {
+      return true;
+    } else {
+      return fleet_dup_go(al_tail(workers), al_put(seen, w, true));
+    }
+  }
+}
+
+/// True when some pid occurs twice in the worker list in O(N).
 // local
 template <typename S = AlVal, typename Q = AlVal, typename R = AlVal, typename K = AlVal, typename X = AlVal>
 [[nodiscard]] bool fleet_dup_p(std::vector<ReloadSrvPid<S, Q, R, K, X>> workers) {
-  if (al_list_empty(workers)) {
-    return false;
-  } else if (al_truthy(al_member(al_head(workers), al_tail(workers)))) {
-    return true;
-  } else {
-    return fleet_dup_p(al_tail(workers));
-  }
+  return fleet_dup_go(workers, AlMap{});
 }
 
 /// Reserve and query every worker before starting migration; nil status is a failure, not a skip.

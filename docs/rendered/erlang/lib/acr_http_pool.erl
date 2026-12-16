@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 112 fns, 17 structs | 70 effectful]
+% [Alien pure view (erlang) | 115 fns, 17 structs | 70 effectful]
 % effects: spawn=4
 -module(acr_http_pool).
 -export([http_pool_default_opts/0, http_pool_new/1, http_pool_request_opts/10, http_pool_dial/4, http_pool_dial_error/4, http_pool_request_pinned/9, http_pool_request/8, http_pool_stats/1, http_pool_close/1, http_pool_req_opts_default/1, http_pool_request_pinned_ex/9]).
@@ -1646,23 +1646,59 @@ pool_coord_loop(St) ->
             end
     end.
 
-%% Fold raw (name . value) response headers into a lowercase map, joining duplicates with ", ".
+%% Join reversed header values with ", " into a single !strbuf in O(D).
 % local
-% -spec ex_headers_to_map(list({string(), string()}), #{string() => string()}) -> #{string() => string()}.
-ex_headers_to_map(Hl, Acc) ->
+% !unique: Sb: !strbuf
+% -spec ex_join_rev(list(string()), strbuf(), boolean()) -> string().
+ex_join_rev(Vs, Sb, First) ->
+    case (Vs =:= nil orelse Vs =:= []) of
+        true -> strbuf_to_str(Sb);
+        false ->
+            Sb1 = case al_truthy(First) of
+                true -> Sb;
+                false -> strbuf_push_str_bang(Sb, ", ")
+            end,
+            ex_join_rev(al_cdr(Vs), strbuf_push_str_bang(Sb1, al_car(Vs)), nil)
+    end.
+
+%% Collect duplicate response header values per lowercase name in reverse order.
+% local
+% -spec ex_headers_collect(list({string(), string()}), #{string() => list(string())}) -> #{string() => list(string())}.
+ex_headers_collect(Hl, Acc) ->
     case (Hl =:= nil orelse Hl =:= []) of
         true -> Acc;
         false ->
             K = acr_http_parse:http_ascii_lower(al_car(al_car(Hl))),
             V = al_cdr(al_car(Hl)),
-            ex_headers_to_map(
-                al_cdr(Hl),
-                al_put(Acc, K, case maps:is_key(K, Acc) of
-                    true -> (maps:get(K, Acc, nil) ++ ", " ++ V);
-                    false -> V
-                end)
-            )
+            Prev = case maps:is_key(K, Acc) of
+                true -> maps:get(K, Acc, nil);
+                false -> nil
+            end,
+            ex_headers_collect(al_cdr(Hl), al_put(Acc, K, al_cons(V, Prev)))
     end.
+
+%% Finalize collected header lists into comma-joined values in wire order.
+% local
+% -spec ex_headers_finalize(list(string()), #{string() => list(string())}, #{string() => string()}) -> #{string() => string()}.
+ex_headers_finalize(Ks, Raw, Out) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Out;
+        false ->
+            K = al_car(Ks),
+            Vs = maps:get(K, Raw, nil),
+            Joined = case al_null(al_cdr(Vs)) of
+                true -> al_car(Vs);
+                false -> ex_join_rev(lists:reverse(Vs), strbuf_new(64), true)
+            end,
+            ex_headers_finalize(al_cdr(Ks), Raw, al_put(Out, K, Joined))
+    end.
+
+%% Fold raw (name . value) response headers into a lowercase map in O(N), joining duplicates with ", ".
+% local
+% -spec ex_headers_to_map(list({string(), string()}), #{string() => string()}) -> #{string() => string()}.
+ex_headers_to_map(Hl, Acc) ->
+    Raw = ex_headers_collect(Hl, #{}),
+    ex_headers_finalize(maps:keys(Raw), Raw, Acc).
 
 %% Extract strongly-typed HttpPoolResp fields from a deadline-bounded HttpRespEx record.
 % local

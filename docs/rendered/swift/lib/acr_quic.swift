@@ -645,7 +645,7 @@ enum AcrQuic {
         let sp1: QSpace
         let sp2: QSpace
         let streams: [Int64: Qstream]
-        let sendq: [Int64]
+        let sendq: Sidq
         let newStreams: [Int64]
         let flow: Qflow
         let cc: Qcong
@@ -719,7 +719,7 @@ enum AcrQuic {
             Qc.cipherAes128Gcm(),
             cipherPref
         )
-        return QConn(client: client, fd: fd, ip: ip, port: port, dcid: dcid, scid: scid, odcid: odcid, cfg: cfg, state: 0, sp0: (client ? newSpace(ck, sk) : newSpace(sk, ck)), sp1: newSpace(noKeys(), noKeys()), sp2: newSpace(noKeys(), noKeys()), streams: [:], sendq: nil, newStreams: nil, flow: flow, cc: Qcc.cubicNewCong(), cnt: makeQcnt(0, 0, 0, 0, 0, 0), hs: hs, reads: nil, accepts: nil, readys: nil, endpoint: endpoint, early: nil, lastRx: now, errCode: -1, errReason: "", peerCode: -1, localCode: -1, closeReq: nil, closeCode: 0, closeReason: "", closeDgram: "", closeResends: 0, closeDue: nil, linger: 0, discard: 0, announced: nil, born: now, rxBytes: 0, txBytes: 0, validated: client, pathResps: 0, path: Qcc.emptyPath(seedBytes(seed, "path-secret")), cids: Qcc.cidsInit(scid), rd: rd, ku: Qtx.skuEmpty(), kuPrevExp: -1, gso: Qtx.makeQgso(true, nil, 0, 0), appGoaway: -1)
+        return QConn(client: client, fd: fd, ip: ip, port: port, dcid: dcid, scid: scid, odcid: odcid, cfg: cfg, state: 0, sp0: (client ? newSpace(ck, sk) : newSpace(sk, ck)), sp1: newSpace(noKeys(), noKeys()), sp2: newSpace(noKeys(), noKeys()), streams: [:], sendq: sidqEmpty(), newStreams: nil, flow: flow, cc: Qcc.cubicNewCong(), cnt: makeQcnt(0, 0, 0, 0, 0, 0), hs: hs, reads: nil, accepts: nil, readys: nil, endpoint: endpoint, early: nil, lastRx: now, errCode: -1, errReason: "", peerCode: -1, localCode: -1, closeReq: nil, closeCode: 0, closeReason: "", closeDgram: "", closeResends: 0, closeDue: nil, linger: 0, discard: 0, announced: nil, born: now, rxBytes: 0, txBytes: 0, validated: client, pathResps: 0, path: Qcc.emptyPath(seedBytes(seed, "path-secret")), cids: Qcc.cidsInit(scid), rd: rd, ku: Qtx.skuEmpty(), kuPrevExp: -1, gso: Qtx.makeQgso(true, nil, 0, 0), appGoaway: -1)
     }
 
     /// Space i of the connection (0 Initial, 1 Handshake, 2 application).
@@ -1133,13 +1133,9 @@ enum AcrQuic {
         return qconnWithStreams(c, c.streams.merging([qstreamId(st): st]) { _, new in new })
     }
 
-    /// Append sid to the round-robin send queue unless already present.
+    /// Append sid to the round-robin send queue in O(1) amortized unless already present.
     private static func enqueueSend(_ c: QConn, _ sid: Int64) -> QConn {
-        if (member(sid, c.sendq)) != nil {
-            return c
-        } else {
-            return qconnWithSendq(c, append(c.sendq, [sid]))
-        }
+        return qconnWithSendq(c, sidqPush(c.sendq, sid))
     }
 
     /// Re-enqueue every stream with pending data (after a MAX_DATA credit increase).
@@ -1998,7 +1994,7 @@ enum AcrQuic {
             } else if mode == 1 {
                 return buildPacket(qconnWithKu(c0, Qtx.qslotkuWithTxPkts(ku0, confLim)), 2, [QFrame.fping], 1000)
             } else {
-                let c1 = qconnWithSendq(putStream(c0, Qtx.streamAppendTx(newStream(1, 65536, 65536), zeros(2000), nil)), [1])
+                let c1 = qconnWithSendq(putStream(c0, Qtx.streamAppendTx(newStream(1, 65536, 65536), zeros(2000), nil)), sidqSingle(1))
                 let np = nextPacket(c1, 2)
                 return buildPacket(np.0, 2, np.1, 1000)
             }
@@ -2037,14 +2033,15 @@ enum AcrQuic {
         }
     }
 
-    /// Pack STREAM frames round-robin; blocked streams rejoin on MAX_DATA or MAX_STREAM_DATA.
+    /// Pack STREAM frames round-robin in O(1) amortized per pop/requeue; blocked streams rejoin on MAX_DATA or MAX_STREAM_DATA.
     private static func fillStreams(_ c: QConn, _ room: Int64, _ acc: [QFrame], _ tries: Int64) -> (QConn, [QFrame]) {
         let q = c.sendq
-        if (q == nil || room < 48 || tries > 64) {
+        if (sidqEmptyP(q) != nil || room < 48 || tries > 64) {
             return (c, acc)
         } else {
-            let sid = q.0
-            let rest = q.1
+            let pr = sidqPop(q)
+            let sid = pr.0
+            let rest = pr.1
             if !(c.streams.index(forKey: sid) != nil) {
                 return fillStreams(qconnWithSendq(c, rest), room, acc, tries)
             } else {
@@ -2052,7 +2049,7 @@ enum AcrQuic {
                 if !(Qtx.fillstepOk(fs) != nil) {
                     return fillStreams(qconnWithSendq(c, rest), room, acc, tries + 1)
                 } else {
-                    let nq = (Qtx.fillstepMore(fs) != nil ? append(rest, [sid]) : rest)
+                    let nq = (Qtx.fillstepMore(fs) != nil ? sidqPush(rest, sid) : rest)
                     let c1 = qconnWithFlow(qconnWithSendq(putStream(c, Qtx.fillstepSt(fs)), nq), Qtx.fillstepFl(fs))
                     let c2 = (Qtx.fillstepFin(fs) != nil ? maybeGc(c1, sid) : c1)
                     return fillStreams(
@@ -2080,7 +2077,7 @@ enum AcrQuic {
         let c0 = ((ack == nil && taken == nil) ? c : cset(c, i, qspaceWithPending(qspaceWithAckPending(sp, nil), tp.1)))
         let dpr = countPathResps(taken, 0)
         let c1 = (dpr > 0 ? qconnWithPathResps(c0, imax(0, c0.pathResps - dpr)) : c0)
-        let fr = ((can != nil && i == 2 && c.state == 1 && c1.sendq != nil) ? fillStreams(c1, room - ((taken == nil ? 0 : Int64(quicEncodeFrames(taken).count))), nil, 0) : (c1, nil))
+        let fr = ((can != nil && i == 2 && c.state == 1 && !(sidqEmptyP(c1.sendq) != nil)) ? fillStreams(c1, room - ((taken == nil ? 0 : Int64(quicEncodeFrames(taken).count))), nil, 0) : (c1, nil))
         return (fr.0, append(ack, reverse(taken), reverse(fr.1)))
     }
 
@@ -2554,7 +2551,7 @@ enum AcrQuic {
     // !caps: (!io !actors)
     private static func checkClose(_ c: QConn, _ now: Int64) -> QConn {
         let cr = c.closeReq
-        let doneAll = (c.sendq == nil && c.sp2.pending == nil && snCount(c.sp2.sent) == 0)
+        let doneAll = (sidqEmptyP(c.sendq) != nil && c.sp2.pending == nil && snCount(c.sp2.sent) == 0)
         let c1 = ({
             if (c.errCode >= 0 && c.state < 2) {
                 return localClose(c, nil, c.errCode, c.errReason, now)
@@ -3045,7 +3042,7 @@ enum AcrQuic {
         let cfg: QuicConfig
         let conns: [String: Any /* pid<QMsg> */]
         let live: [Any /* pid<QMsg> */: Int64]
-        let ready: [Any /* pid<QMsg> */]
+        let ready: Fifoq<Any /* pid<QMsg> */>
         let waiters: [QPend]
         let stopping: QPend?
         let kills: Int64
@@ -3153,7 +3150,7 @@ enum AcrQuic {
     private static func epDown(_ ep: QEp, _ p: Any /* pid<QMsg> */) -> QEp {
         let conns = ep.conns
         let live = ep.live
-        return qepWithReady(qepWithLive(qepWithConns(ep, mapDelKeys(conns, mapKeysFor(conns, mapKeys(conns), p, nil))), ((live.index(forKey: p) != nil) ? live.filter { $0.key != p } : live)), listDropEq(ep.ready, p, nil))
+        return qepWithReady(qepWithLive(qepWithConns(ep, mapDelKeys(conns, mapKeysFor(conns, mapKeys(conns), p, nil))), ((live.index(forKey: p) != nil) ? live.filter { $0.key != p } : live)), fifoqDropEq(ep.ready, p))
     }
 
     /// Match ready connections with accept waiters and expire waiters.
@@ -3164,9 +3161,13 @@ enum AcrQuic {
         } else {
             let w = ws.0
             let rd = ep.ready
-            if (rd != nil || w.deadline <= now) {
-                send(w.reply, QReply.qrconn(w.tag, (rd == nil ? nil : rd.0)))
-                return epService((rd == nil ? ep : qepWithReady(ep, rd.1)), ws.1, keep, now)
+            if !(fifoqEmptyP(rd) != nil) {
+                let pr = fifoqPop(rd)
+                send(w.reply, QReply.qrconn(w.tag, pr.0))
+                return epService(qepWithReady(ep, pr.1), ws.1, keep, now)
+            } else if w.deadline <= now {
+                send(w.reply, QReply.qrconn(w.tag, nil))
+                return epService(ep, ws.1, keep, now)
             } else {
                 return epService(ep, ws.1, (w, keep), now)
             }
@@ -3187,7 +3188,7 @@ enum AcrQuic {
             if clean != nil {
                 AcrNet.acrUdpClose(ep.fd)
             }
-            epService(qepWithReady(ep, nil), ep.waiters, nil, now + 1000000000000000)
+            epService(qepWithReady(ep, fifoqEmpty()), ep.waiters, nil, now + 1000000000000000)
             send(st.reply, QReply.qrbool(st.tag, clean))
             return "stopped"
         } else if (st != nil && st.deadline <= now) {
@@ -3212,7 +3213,7 @@ enum AcrQuic {
                     return epLoop(epRouteRun(ep, ds, nil, nil), rd)
                 } else if ({ if case QMsg.qconnup(let _p0) = __match { return true }; return false }()) {
                     let p = ({ if case QMsg.qconnup(let _e) = __match { return _e }; fatalError("match") }())
-                    return epLoop(epService(qepWithReady(ep, append(ep.ready, [p])), ep.waiters, nil, sysTimeNs()), rd)
+                    return epLoop(epService(qepWithReady(ep, fifoqPush(ep.ready, p)), ep.waiters, nil, sysTimeNs()), rd)
                 } else if ({ if case QMsg.qconndown(let _p0) = __match { return true }; return false }()) {
                     let cids = ({ if case QMsg.qconndown(let _e) = __match { return _e }; fatalError("match") }())
                     return epLoop(qepWithConns(ep, mapDelKeys(ep.conns, cids)), rd)
@@ -3263,7 +3264,7 @@ enum AcrQuic {
         let rd = spawn({ readerStart(fd, me) }, nil)
         monitor(rd)
         return epLoop(
-            QEp(fd: fd, port: port, cfg: cfg, conns: [:], live: [:], ready: nil, waiters: nil, stopping: nil, kills: 0, cipherPref: cipherPref, noMig: noMig),
+            QEp(fd: fd, port: port, cfg: cfg, conns: [:], live: [:], ready: fifoqEmpty(), waiters: nil, stopping: nil, kills: 0, cipherPref: cipherPref, noMig: noMig),
             rd
         )
     }

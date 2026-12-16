@@ -1,6 +1,7 @@
 # [Alien pure view (python) | 75 fns, 8 structs | 0 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
+from collections.abc import Sequence
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -75,7 +76,8 @@ class AcrH2Hpack__HpackStrErr:
 
 AcrH2Hpack__HpackStrRes = AcrH2Hpack__HpackStrOk | AcrH2Hpack__HpackStrErr
 
-# RFC 7541 HPACK dynamic table state stored as an O(1)-indexed sequence map [tail..head) (head - 1 is newest).
+# RFC 7541 HPACK dynamic table state stored as an O(1)-indexed sequence map [tail..head) (head - 1 is newest)
+# with reverse name and (name, value) newest-seq maps for O(1) encoder lookups.
 @dataclass(frozen=True)
 class AcrH2Hpack__HpackCtx:
     table: dict[int, tuple[str, str]]
@@ -87,6 +89,8 @@ class AcrH2Hpack__HpackCtx:
     huff: AcrH2Hpack__H2HuffTable
     pending_upd: int
     static_names: dict[str, int]
+    by_name: dict[str, int]
+    by_pair: dict[str, dict[str, int]]
 
 # Internal result of decoding an HPACK header block (mirrors HpackDecodeRes).
 @dataclass(frozen=True)
@@ -747,79 +751,74 @@ def acr_h2_hpack__huff_bitlens_vec() -> list[int]:
         30
     ]
 
-# Count how many Huffman symbols have each bit length 1..30.
+# Count how many Huffman symbols have each bit length 1..30 in place.
 # local
+# !unique: counts: !i64-vec
 def acr_h2_hpack__huff_count_lens(lens: list[int], i: int, counts: list[int]) -> list[int]:
     if (i >= 257):
         return counts
     else:
         bl = al_at(lens, i)
-        c1 = i64_vec_set(counts, bl, al_wrap((al_vec_ref(counts, bl) + 1)))
+        c1: list[int] = i64_vec_set(counts, bl, al_wrap((al_vec_ref(counts, bl) + 1)))  # !unique
         return acr_h2_hpack__huff_count_lens(lens, al_wrap((i + 1)), c1)
 
-# Compute the starting canonical Huffman code for each bit length 1..30.
+# Compute the starting canonical Huffman code for each bit length 1..30 in place.
 # local
-def acr_h2_hpack__huff_next_codes(counts: list[int], bl: int, code: int, next_c: list[int]) -> list[int]:
+# !unique: next_c: !i64-vec, -> !i64-vec
+def acr_h2_hpack__huff_next_codes(counts: Sequence[int], bl: int, code: int, next_c: list[int]) -> list[int]:
     if (bl > 30):
         return next_c
     else:
         nc = al_wrap((al_wrap((code + al_vec_ref(counts, al_wrap((bl - 1))))) << 1))
-        next_c1 = i64_vec_set(next_c, bl, nc)
+        next_c1: list[int] = i64_vec_set(next_c, bl, nc)  # !unique
         return acr_h2_hpack__huff_next_codes(counts, al_wrap((bl + 1)), nc, next_c1)
 
-# Assign canonical Huffman codewords for symbols 0..256 in ascending symbol order.
+# Assign canonical Huffman codewords for symbols 0..256 in ascending symbol order in place.
 # local
+# !unique: next_c: !i64-vec, codes: !i64-vec
 def acr_h2_hpack__huff_assign_codes(lens: list[int], next_c: list[int], i: int, codes: list[int]) -> list[int]:
     if (i >= 257):
         return codes
     else:
         bl = al_at(lens, i)
         c = al_vec_ref(next_c, bl)
-        codes1 = i64_vec_set(codes, i, c)
-        next_c1 = i64_vec_set(next_c, bl, al_wrap((c + 1)))
+        codes1: list[int] = i64_vec_set(codes, i, c)  # !unique
+        next_c1: list[int] = i64_vec_set(next_c, bl, al_wrap((c + 1)))  # !unique
         return acr_h2_hpack__huff_assign_codes(lens, next_c1, al_wrap((i + 1)), codes1)
 
-# Insert one Huffman symbol codeword into the binary decode trie, returning updated HuffTrieAcc.
+# Populate the 520-node Huffman decode trie in place across all 257 symbols (self-tail, zero COW).
 # local
-def acr_h2_hpack__huff_trie_insert_bits(left: list[int], right: list[int], syms: list[int], node: int, code: int, bit_idx: int, sym_2: int, alloc: int) -> AcrH2Hpack__HuffTrieAcc:
-    if (bit_idx < 0):
-        return acr_h2_hpack__make_hufftrieacc(left, right, i64_vec_set(syms, node, sym_2), alloc)
+# !unique: left: !i64-vec, right: !i64-vec, syms: !i64-vec
+def acr_h2_hpack__huff_trie_build(codes: list[int], lens: list[int], left: list[int], right: list[int], syms: list[int], i: int, node: int, code: int, bit_idx: int, alloc: int) -> AcrH2Hpack__H2HuffTable:
+    if (i >= 257):
+        return acr_h2_hpack__make_h2hufftable(codes, lens, left, right, syms)
+    elif (bit_idx < 0):
+        syms1: list[int] = i64_vec_set(syms, node, i)  # !unique
+        ni = al_wrap((i + 1))
+        if (ni >= 257):
+            return acr_h2_hpack__make_h2hufftable(codes, lens, left, right, syms1)
+        else:
+            return acr_h2_hpack__huff_trie_build(codes, lens, left, right, syms1, ni, 0, al_vec_ref(codes, ni), al_wrap((al_at(lens, ni) - 1)), alloc)
     else:
         b = ((code >> (bit_idx & 63)) & 1)
         child = (al_vec_ref(left, node) if al_num_eq(b, 0) else al_vec_ref(right, node))
         if (child >= 0):
-            return acr_h2_hpack__huff_trie_insert_bits(left, right, syms, child, code, al_wrap((bit_idx - 1)), sym_2, alloc)
+            return acr_h2_hpack__huff_trie_build(codes, lens, left, right, syms, i, child, code, al_wrap((bit_idx - 1)), alloc)
         else:
             nn = alloc
             if al_num_eq(b, 0):
-                return acr_h2_hpack__huff_trie_insert_bits(i64_vec_set(left, node, nn), right, syms, nn, code, al_wrap((bit_idx - 1)), sym_2, al_wrap((alloc + 1)))
+                return acr_h2_hpack__huff_trie_build(codes, lens, i64_vec_set(left, node, nn), right, syms, i, nn, code, al_wrap((bit_idx - 1)), al_wrap((alloc + 1)))
             else:
-                return acr_h2_hpack__huff_trie_insert_bits(left, i64_vec_set(right, node, nn), syms, nn, code, al_wrap((bit_idx - 1)), sym_2, al_wrap((alloc + 1)))
+                return acr_h2_hpack__huff_trie_build(codes, lens, left, i64_vec_set(right, node, nn), syms, i, nn, code, al_wrap((bit_idx - 1)), al_wrap((alloc + 1)))
 
-# Populate the Huffman decode trie for all 257 symbols (0..255 + EOS=256).
-# local
-def acr_h2_hpack__huff_trie_build(codes: list[int], lens: list[int], left: list[int], right: list[int], syms: list[int], i: int, alloc: int) -> AcrH2Hpack__HuffTrieAcc:
-    if (i >= 257):
-        return acr_h2_hpack__make_hufftrieacc(left, right, syms, alloc)
-    else:
-        acc1 = acr_h2_hpack__huff_trie_insert_bits(left, right, syms, 0, al_vec_ref(codes, i), al_wrap((al_at(lens, i) - 1)), i, alloc)
-        return acr_h2_hpack__huff_trie_build(codes, lens, acr_h2_hpack__hufftrieacc_left(acc1), acr_h2_hpack__hufftrieacc_right(acc1), acr_h2_hpack__hufftrieacc_syms(acc1), al_wrap((i + 1)), acr_h2_hpack__hufftrieacc_alloc(acc1))
-
-# Construct the complete RFC 7541 Appendix B Huffman encode and decode tables.
+# Construct the complete RFC 7541 Appendix B Huffman encode and decode tables with zero COW copies.
 # local
 def acr_h2_hpack__build_huff_table() -> AcrH2Hpack__H2HuffTable:
     lens = acr_h2_hpack__huff_bitlens_vec()
     counts = acr_h2_hpack__huff_count_lens(lens, 0, ([0] * 32))
-    next_c = acr_h2_hpack__huff_next_codes(counts, 1, 0, ([0] * 32))
+    next_c: list[int] = acr_h2_hpack__huff_next_codes(counts, 1, 0, ([0] * 32))  # !unique
     codes = acr_h2_hpack__huff_assign_codes(lens, next_c, 0, ([0] * 257))
-    tacc = acr_h2_hpack__huff_trie_build(codes, lens, ([-1] * 520), ([-1] * 520), ([-1] * 520), 0, 1)
-    return acr_h2_hpack__make_h2hufftable(
-        codes,
-        lens,
-        acr_h2_hpack__hufftrieacc_left(tacc),
-        acr_h2_hpack__hufftrieacc_right(tacc),
-        acr_h2_hpack__hufftrieacc_syms(tacc)
-    )
+    return acr_h2_hpack__huff_trie_build(codes, lens, ([-1] * 520), ([-1] * 520), ([-1] * 520), 0, 0, codes[0], al_wrap((al_at(lens, 0) - 1)), 1)
 
 # Drain the up-to-four trailing bytes (lowest byte first) and join output once.
 # local
@@ -959,30 +958,52 @@ def acr_h2_hpack__acr_h2_hpack_new(max_table_size: int) -> AcrH2Hpack__HpackCtx:
         msz,
         acr_h2_hpack__build_huff_table(),
         -1,
-        acr_h2_hpack__hpack_index_names(61, {})
+        acr_h2_hpack__hpack_index_names(61, {}),
+        {},
+        {}
     )
 
-# Evict oldest entries in O(1) per evicted entry until dynamic table size fits within target-max;
-# emptying the table resets sequence indices to 0 in O(1) to prevent O(N^2) churn and 61-bit growth.
+# Drop an evicted entry's reverse-index binding from by-pair when seq is still the newest binding.
 # local
-def acr_h2_hpack__hpack_evict(tbl: dict[int, tuple[str, str]], tail_2: int, head_2: int, sz: int, target_max: int) -> tuple[dict[int, tuple[str, str]], int, int, int]:
+def acr_h2_hpack__hpack_unindex_pair(bp: dict[str, dict[str, int]], name: str, val: str, seq: int) -> dict[str, dict[str, int]]:
+    if (not (name in bp)):
+        return bp
+    else:
+        vm = bp.get(name)
+        if (not al_num_eq(al_map_get_or(vm, val, -1), seq)):
+            return bp
+        else:
+            vm1 = map_del(vm, val)
+            if al_num_eq(al_len(vm1), 0):
+                return map_del(bp, name)
+            else:
+                return map_put(bp, name, vm1)
+
+# Evict oldest entries in O(1) per evicted entry until dynamic table size fits within target-max;
+# emptying the table resets sequence indices and reverse maps to empty in O(1).
+# local
+def acr_h2_hpack__hpack_evict(tbl: dict[int, tuple[str, str]], bn: dict[str, int], bp: dict[str, dict[str, int]], tail_2: int, head_2: int, sz: int, target_max: int) -> tuple[dict[int, tuple[str, str]], dict[str, int], dict[str, dict[str, int]], int, int, int]:
     if ((target_max <= 0) or (tail_2 >= head_2)):
-        return ({}, 0, 0, 0)
+        return ({}, {}, {}, 0, 0, 0)
     elif (sz <= target_max):
-        return (tbl, tail_2, head_2, sz)
+        return (tbl, bn, bp, tail_2, head_2, sz)
     else:
         old = tbl.get(tail_2)
-        esz = acr_h2_hpack__hpack_entry_size(head(old), tail(old))
+        on = head(old)
+        ov = tail(old)
+        esz = acr_h2_hpack__hpack_entry_size(on, ov)
         ntail = al_wrap((tail_2 + 1))
         if (ntail >= head_2):
-            return ({}, 0, 0, 0)
+            return ({}, {}, {}, 0, 0, 0)
         else:
-            return acr_h2_hpack__hpack_evict(map_del(tbl, tail_2), ntail, head_2, al_wrap((sz - esz)), target_max)
+            bn1 = (map_del(bn, on) if al_num_eq(al_map_get_or(bn, on, -1), tail_2) else bn)
+            bp1 = acr_h2_hpack__hpack_unindex_pair(bp, on, ov, tail_2)
+            return acr_h2_hpack__hpack_evict(map_del(tbl, tail_2), bn1, bp1, ntail, head_2, al_wrap((sz - esz)), target_max)
 
 # Update the HPACK context's active max dynamic table size (clamped >= 0), evicting entries as needed.
 def acr_h2_hpack__acr_h2_hpack_set_max_size(ctx: AcrH2Hpack__HpackCtx, new_max: int) -> AcrH2Hpack__HpackCtx:
     nm = (0 if (new_max < 0) else new_max)
-    tbl, tail_2, head_2, sz = acr_h2_hpack__hpack_evict(acr_h2_hpack__hpackctx_table(ctx), acr_h2_hpack__hpackctx_tail(ctx), acr_h2_hpack__hpackctx_head(ctx), acr_h2_hpack__hpackctx_size(ctx), nm)
+    tbl, bn, bp, tail_2, head_2, sz = acr_h2_hpack__hpack_evict(acr_h2_hpack__hpackctx_table(ctx), acr_h2_hpack__hpackctx_by_name(ctx), acr_h2_hpack__hpackctx_by_pair(ctx), acr_h2_hpack__hpackctx_tail(ctx), acr_h2_hpack__hpackctx_head(ctx), acr_h2_hpack__hpackctx_size(ctx), nm)
     return acr_h2_hpack__make_hpackctx(
         tbl,
         tail_2,
@@ -992,7 +1013,9 @@ def acr_h2_hpack__acr_h2_hpack_set_max_size(ctx: AcrH2Hpack__HpackCtx, new_max: 
         acr_h2_hpack__hpackctx_proto_max_size(ctx),
         acr_h2_hpack__hpackctx_huff(ctx),
         acr_h2_hpack__hpackctx_pending_upd(ctx),
-        acr_h2_hpack__hpackctx_static_names(ctx)
+        acr_h2_hpack__hpackctx_static_names(ctx),
+        bn,
+        bp
     )
 
 # Apply a peer SETTINGS_HEADER_TABLE_SIZE to an encoder context (clamped >= 0); a shrink evicts entries and
@@ -1002,7 +1025,7 @@ def acr_h2_hpack__acr_h2_hpack_set_proto_max(ctx: AcrH2Hpack__HpackCtx, proto_ma
     old_max = acr_h2_hpack__hpackctx_max_size(ctx)
     eff_max = acr_h2_hpack__fx_min(old_max, pm)
     pend = (acr_h2_hpack__hpackctx_pending_upd(ctx) if al_num_eq(eff_max, old_max) else eff_max)
-    tbl, tail_2, head_2, sz = acr_h2_hpack__hpack_evict(acr_h2_hpack__hpackctx_table(ctx), acr_h2_hpack__hpackctx_tail(ctx), acr_h2_hpack__hpackctx_head(ctx), acr_h2_hpack__hpackctx_size(ctx), eff_max)
+    tbl, bn, bp, tail_2, head_2, sz = acr_h2_hpack__hpack_evict(acr_h2_hpack__hpackctx_table(ctx), acr_h2_hpack__hpackctx_by_name(ctx), acr_h2_hpack__hpackctx_by_pair(ctx), acr_h2_hpack__hpackctx_tail(ctx), acr_h2_hpack__hpackctx_head(ctx), acr_h2_hpack__hpackctx_size(ctx), eff_max)
     return acr_h2_hpack__make_hpackctx(
         tbl,
         tail_2,
@@ -1012,12 +1035,15 @@ def acr_h2_hpack__acr_h2_hpack_set_proto_max(ctx: AcrH2Hpack__HpackCtx, proto_ma
         pm,
         acr_h2_hpack__hpackctx_huff(ctx),
         pend,
-        acr_h2_hpack__hpackctx_static_names(ctx)
+        acr_h2_hpack__hpackctx_static_names(ctx),
+        bn,
+        bp
     )
 
-# Insert (name . val) at the front of the HPACK dynamic table per RFC 7541 Section 4.4 in amortized O(1).
+# Insert (name . val) at the front of the HPACK dynamic table per RFC 7541 Section 4.4 in amortized O(1);
+# idx maintains the encoder-only reverse maps (decoder inserts skip them; bindings always name live entries).
 # local
-def acr_h2_hpack__hpack_insert(ctx: AcrH2Hpack__HpackCtx, name: str, val: str) -> AcrH2Hpack__HpackCtx:
+def acr_h2_hpack__hpack_insert(ctx: AcrH2Hpack__HpackCtx, name: str, val: str, idx: bool) -> AcrH2Hpack__HpackCtx:
     esz = acr_h2_hpack__hpack_entry_size(name, val)
     msz = acr_h2_hpack__hpackctx_max_size(ctx)
     pmsz = acr_h2_hpack__hpackctx_proto_max_size(ctx)
@@ -1032,10 +1058,17 @@ def acr_h2_hpack__hpack_insert(ctx: AcrH2Hpack__HpackCtx, name: str, val: str) -
             pmsz,
             ht,
             acr_h2_hpack__hpackctx_pending_upd(ctx),
-            acr_h2_hpack__hpackctx_static_names(ctx)
+            acr_h2_hpack__hpackctx_static_names(ctx),
+            {},
+            {}
         )
     else:
-        tbl, tail_2, head_2, sz = acr_h2_hpack__hpack_evict(acr_h2_hpack__hpackctx_table(ctx), acr_h2_hpack__hpackctx_tail(ctx), acr_h2_hpack__hpackctx_head(ctx), acr_h2_hpack__hpackctx_size(ctx), al_wrap((msz - esz)))
+        tbl, bn, bp, tail_2, head_2, sz = acr_h2_hpack__hpack_evict(acr_h2_hpack__hpackctx_table(ctx), acr_h2_hpack__hpackctx_by_name(ctx), acr_h2_hpack__hpackctx_by_pair(ctx), acr_h2_hpack__hpackctx_tail(ctx), acr_h2_hpack__hpackctx_head(ctx), acr_h2_hpack__hpackctx_size(ctx), al_wrap((msz - esz)))
+        bp1 = (
+            map_put(bp, name, map_put((bp.get(name) if (name in bp) else {}), val, head_2))
+            if al_truthy(idx)
+            else bp
+        )
         return acr_h2_hpack__make_hpackctx(
             map_put(tbl, head_2, cons(name, val)),
             tail_2,
@@ -1045,7 +1078,9 @@ def acr_h2_hpack__hpack_insert(ctx: AcrH2Hpack__HpackCtx, name: str, val: str) -
             pmsz,
             ht,
             acr_h2_hpack__hpackctx_pending_upd(ctx),
-            acr_h2_hpack__hpackctx_static_names(ctx)
+            acr_h2_hpack__hpackctx_static_names(ctx),
+            (map_put(bn, name, head_2) if al_truthy(idx) else bn),
+            bp1
         )
 
 # Look up 1-based HPACK index across static (1..61) and dynamic (62..) tables in O(1).
@@ -1078,22 +1113,24 @@ def acr_h2_hpack__hpack_static_exact(name: str, val: str, idx: int) -> int:
         else:
             return acr_h2_hpack__hpack_static_exact(name, val, al_wrap((idx + 1)))
 
-# Search dynamic table entries from seq down to tail (newest first) for exact or name-only match.
+# Look up (name, val) or name-only in dynamic reverse maps in O(1), preferring static name index first.
 # local
-def acr_h2_hpack__hpack_find_dynamic(tbl: dict[int, tuple[str, str]], seq: int, tail_2: int, name: str, val: str, idx: int, name_idx: int) -> tuple[int, bool]:
-    if (seq < tail_2):
-        return cons(name_idx, None)
+def acr_h2_hpack__hpack_find_dynamic(ctx: AcrH2Hpack__HpackCtx, name: str, val: str, first: int) -> tuple[int, bool]:
+    head1 = al_wrap((acr_h2_hpack__hpackctx_head(ctx) - 1))
+    bp = acr_h2_hpack__hpackctx_by_pair(ctx)
+    pseq = (al_map_get_or(bp.get(name), val, -1) if (name in bp) else -1)
+    if (pseq >= 0):
+        return cons(al_wrap((62 + al_wrap((head1 - pseq)))), True)
+    elif (first > 0):
+        return cons(first, None)
     else:
-        e = tbl.get(seq)
-        if al_equal(head(e), name):
-            if al_equal(tail(e), val):
-                return cons(idx, True)
-            else:
-                return acr_h2_hpack__hpack_find_dynamic(tbl, al_wrap((seq - 1)), tail_2, name, val, al_wrap((idx + 1)), (idx if al_num_eq(name_idx, 0) else name_idx))
+        nseq = al_map_get_or(acr_h2_hpack__hpackctx_by_name(ctx), name, -1)
+        if (nseq >= 0):
+            return cons(al_wrap((62 + al_wrap((head1 - nseq)))), None)
         else:
-            return acr_h2_hpack__hpack_find_dynamic(tbl, al_wrap((seq - 1)), tail_2, name, val, al_wrap((idx + 1)), name_idx)
+            return cons(0, None)
 
-# Search static then dynamic table for (name . val), returning (cons index exact-match-p).
+# Search static then dynamic table for (name . val) in O(1), returning (cons index exact-match-p).
 # local
 def acr_h2_hpack__hpack_find(ctx: AcrH2Hpack__HpackCtx, name: str, val: str) -> tuple[int, bool]:
     first = al_map_get_or(acr_h2_hpack__hpackctx_static_names(ctx), name, 0)
@@ -1101,7 +1138,7 @@ def acr_h2_hpack__hpack_find(ctx: AcrH2Hpack__HpackCtx, name: str, val: str) -> 
     if (exact > 0):
         return cons(exact, True)
     else:
-        return acr_h2_hpack__hpack_find_dynamic(acr_h2_hpack__hpackctx_table(ctx), al_wrap((acr_h2_hpack__hpackctx_head(ctx) - 1)), acr_h2_hpack__hpackctx_tail(ctx), name, val, 62, first)
+        return acr_h2_hpack__hpack_find_dynamic(ctx, name, val, first)
 
 # Add the HPACK literal's prefix and body to the reverse wire list without copying the body.
 # local
@@ -1130,12 +1167,12 @@ def acr_h2_hpack__hpack_encode_loop(ctx: AcrH2Hpack__HpackCtx, hdrs: list[tuple[
             return acr_h2_hpack__hpack_encode_loop(ctx, tail(hdrs), use_huffman, cons(wire, acc))
         elif (idx > 0):
             chunks = acr_h2_hpack__hpack_encode_str(ht, val, use_huffman, cons(acr_h2_hpack__acr_h2_hpack_int_encode(idx, 64, 6), acc))
-            ctx1 = acr_h2_hpack__hpack_insert(ctx, name, val)
+            ctx1 = acr_h2_hpack__hpack_insert(ctx, name, val, True)
             return acr_h2_hpack__hpack_encode_loop(ctx1, tail(hdrs), use_huffman, chunks)
         else:
             name_chunks = acr_h2_hpack__hpack_encode_str(ht, name, use_huffman, cons(bytes_byte(64), acc))
             chunks = acr_h2_hpack__hpack_encode_str(ht, val, use_huffman, name_chunks)
-            ctx1 = acr_h2_hpack__hpack_insert(ctx, name, val)
+            ctx1 = acr_h2_hpack__hpack_insert(ctx, name, val, True)
             return acr_h2_hpack__hpack_encode_loop(ctx1, tail(hdrs), use_huffman, chunks)
 
 # Encode a list of (name . value) header pairs into an HPACK header block, returning (cons wire ctx).
@@ -1153,7 +1190,9 @@ def acr_h2_hpack__acr_h2_hpack_encode(ctx: AcrH2Hpack__HpackCtx, headers: list[t
             acr_h2_hpack__hpackctx_proto_max_size(ctx),
             acr_h2_hpack__hpackctx_huff(ctx),
             -1,
-            acr_h2_hpack__hpackctx_static_names(ctx)
+            acr_h2_hpack__hpackctx_static_names(ctx),
+            acr_h2_hpack__hpackctx_by_name(ctx),
+            acr_h2_hpack__hpackctx_by_pair(ctx)
         )
         return acr_h2_hpack__hpack_encode_loop(ctx1, headers, use_huffman, [acr_h2_hpack__acr_h2_hpack_int_encode(pend, 32, 5)])
 
@@ -1278,7 +1317,7 @@ def acr_h2_hpack__hpack_decode_loop(ctx: AcrH2Hpack__HpackCtx, block: str, pos: 
                 if (used1 > acr_h2_hpack__acr_h2_max_header_list()):
                     return AcrH2Hpack__HpDecErr(acr_h2_hpack__hpack_list_err())
                 else:
-                    return acr_h2_hpack__hpack_decode_loop((acr_h2_hpack__hpack_insert(ctx, name, val) if al_truthy(do_index) else ctx), block, p2, blen, -1, cons(cons(name, val), acc), used1)
+                    return acr_h2_hpack__hpack_decode_loop((acr_h2_hpack__hpack_insert(ctx, name, val, None) if al_truthy(do_index) else ctx), block, p2, blen, -1, cons(cons(name, val), acc), used1)
 
 # Decode an HPACK header block with the internal result type used by the decoder loop.
 def acr_h2_hpack__hpack_decode_block(ctx: AcrH2Hpack__HpackCtx, block: str) -> AcrH2Hpack__HpDecRes:
