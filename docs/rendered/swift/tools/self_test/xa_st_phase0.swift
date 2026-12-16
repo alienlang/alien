@@ -1600,14 +1600,10 @@ private func xatR2TcOverlapCheck(_ root: Any?) -> Any? {
     let airS = (xatStatExists(airP) != nil ? readFile(airP) : "")
     if Int64(airS.count) == 0 {
         return nil
-    } else if !((xatContains(airS, "\"ext-bytes-owner-id\"")) != nil &&
-        (xatContains(airS, "(73728 nil)")) != nil &&
-        (xatContains(airS, "\"ext-bytes-tab-ptr\"")) != nil &&
-        (xatContains(airS, "(73736 nil)")) != nil &&
-        (xatContains(airS, "\"ext-bytes-tab-cap\"")) != nil &&
-        (xatContains(airS, "(73744 nil)")) != nil &&
-        (xatContains(airS, "\"ext-bytes-live-cnt\"")) != nil &&
-        (xatContains(airS, "(73752 nil)")) != nil) {
+    } else if !((xatContains(airS, "ext-bytes-owner-id:73728 ")) != nil &&
+        (xatContains(airS, "ext-bytes-tab-ptr:73736 ")) != nil &&
+        (xatContains(airS, "ext-bytes-tab-cap:73744 ")) != nil &&
+        (xatContains(airS, "ext-bytes-live-cnt:73752 ")) != nil) {
         return "src/xa_air.aln: missing ext-bytes TC+73728..73759 named slot definitions"
     } else {
         return xatR2Kind64Loop(

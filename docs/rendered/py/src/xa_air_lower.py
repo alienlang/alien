@@ -1281,50 +1281,18 @@ def xa_air_l_pad_vals_loop(vns, target_n, st, acc):
 # Map a canonical lowercase type annotation name (e.g. `i64`, `str`, `fn`) to its AIR runtime guard kind.
 def xa_air_l_guard_kind_sym(s):
     low = string_downcase(s)
-    if (al_equal(low, "i64") or al_equal(low, "fixnum") or al_equal(low, "fix")):
-        return "fix"
-    elif (al_equal(low, "int") or al_equal(low, "integer")):
-        return "int"
-    elif (al_equal(low, "num") or al_equal(low, "number")):
-        return "number"
-    elif (al_equal(low, "str") or al_equal(low, "string")):
-        return "string"
-    elif (al_equal(low, "sym") or al_equal(low, "symbol")):
-        return "symbol"
-    elif (al_equal(low, "vec") or al_equal(low, "vector")):
-        return "vec"
-    elif al_equal(low, "map"):
-        return "map"
-    elif al_equal(low, "pair"):
-        return "pair"
-    elif al_equal(low, "list"):
-        return "list"
-    elif (al_equal(low, "f64") or al_equal(low, "float")):
-        return "f64"
-    elif al_equal(low, "pid"):
-        return "pid"
-    elif al_equal(low, "slice"):
-        return "slice"
-    elif al_equal(low, "strbuf"):
-        return "strbuf"
-    elif (al_equal(low, "ext-bytes") or al_equal(low, "mut-bytes")):
-        return low
-    elif (al_equal(low, "closure") or al_equal(low, "fn") or al_equal(low, "function")):
-        return "closure"
-    elif (al_equal(low, "f64-vec") or
-        al_equal(low, "i64-vec") or
-        al_equal(low, "f32-vec") or
-        al_equal(low, "i32-vec") or
-        al_equal(low, "u8-vec") or
-        al_equal(low, "bigint") or
-        al_equal(low, "future") or
-        al_equal(low, "cell") or
-        al_equal(low, "hnode") or
-        al_equal(low, "raw-f64-struct") or
-        al_equal(low, "raw-i64-struct")):
+    if al_truthy(xa_set_has(
+        low,
+        " map pair list pid slice strbuf ext-bytes mut-bytes f64-vec i64-vec f32-vec i32-vec u8-vec bigint future cell hnode raw-f64-struct raw-i64-struct int number string symbol vec f64 closure fix "
+    )):
         return low
     else:
-        return None
+        tbl = " i64:fix fixnum:fix integer:int num:number str:string sym:symbol vector:vec float:f64 fn:closure function:closure "
+        p0 = xa_kv_pos(low, tbl)
+        if (p0 < 0):
+            return None
+        else:
+            return al_sub(tbl, p0, string_find(tbl, " ", p0))
 
 # Extract an AIR guard kind from a parameter or return type annotation (stripping leading `!` and
 # handling compound heads).

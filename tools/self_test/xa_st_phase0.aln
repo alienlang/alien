@@ -1196,10 +1196,10 @@
          (air-s (if (xat-stat-exists air-p) (read-file air-p) "")))
     (cond
       ((fx= (len air-s) 0) nil)
-      ((not (and (xat-contains air-s "\"ext-bytes-owner-id\"") (xat-contains air-s "(73728 nil)")
-                 (xat-contains air-s "\"ext-bytes-tab-ptr\"")  (xat-contains air-s "(73736 nil)")
-                 (xat-contains air-s "\"ext-bytes-tab-cap\"")  (xat-contains air-s "(73744 nil)")
-                 (xat-contains air-s "\"ext-bytes-live-cnt\"") (xat-contains air-s "(73752 nil)")))
+      ((not (and (xat-contains air-s "ext-bytes-owner-id:73728 ")
+                 (xat-contains air-s "ext-bytes-tab-ptr:73736 ")
+                 (xat-contains air-s "ext-bytes-tab-cap:73744 ")
+                 (xat-contains air-s "ext-bytes-live-cnt:73752 ")))
        "src/xa_air.aln: missing ext-bytes TC+73728..73759 named slot definitions")
       (t (xat-r2-kind64-loop root
            (list "src/xa_acr_runtime_core.aln" "src/xa_acr_runtime.aln" "src/xa_acr_par.aln"

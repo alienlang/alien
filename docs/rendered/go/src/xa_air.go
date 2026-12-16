@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 292 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 293 fns, 0 structs | 0 effectful]
 // effects: pmap=3
 package alien
 
@@ -1474,140 +1474,42 @@ func xaAirKindInfo(name any) any {
 }
 
 // Returns (list off scanned-p) or nil
-func xaAirTcSlotInfoLo(name any) any {
-	if alEqual(name, "arena-base") {
-		return []any{65488, nil}
-	} else if alEqual(name, "arena-depth") {
-		return []any{65496, nil}
-	} else if alEqual(name, "arena-epoch") {
-		return []any{70112, nil}
-	} else if alEqual(name, "arena-epoch-gen") {
-		return []any{70120, nil}
-	} else if alEqual(name, "arena-epochs") {
-		return []any{72192, nil}
-	} else if alEqual(name, "arena-stack") {
-		return []any{63424, nil}
-	} else if alEqual(name, "base") {
-		return []any{0, nil}
-	} else if alEqual(name, "caps-mask") {
-		return []any{496, nil}
-	} else if alEqual(name, "catch-records") {
-		return []any{8704, nil}
-	} else if alEqual(name, "catch-top") {
-		return []any{208, nil}
-	} else if alEqual(name, "efw") {
-		return []any{66560, nil}
-	} else if alEqual(name, "equal-depth") {
-		return []any{440, nil}
-	} else if alEqual(name, "errbuf") {
-		return []any{65536, nil}
-	} else if alEqual(name, "extra-argc") {
-		return []any{200, nil}
-	} else if alEqual(name, "extra-args") {
-		return []any{512, true}
-	} else if alEqual(name, "ext-bytes-live-cnt") {
-		return []any{73752, nil}
-	} else if alEqual(name, "ext-bytes-owner-id") {
-		return []any{73728, nil}
-	} else if alEqual(name, "ext-bytes-tab-cap") {
-		return []any{73744, nil}
-	} else if alEqual(name, "ext-bytes-tab-ptr") {
-		return []any{73736, nil}
-	} else if alEqual(name, "ffi-cleanup-top") {
-		return []any{70064, nil}
-	} else if alEqual(name, "ffi-depth") {
-		return []any{70040, nil}
-	} else if alEqual(name, "ffi-host-gs") {
-		return []any{70032, nil}
-	} else if alEqual(name, "ffi-last-err") {
-		return []any{70048, nil}
-	} else if alEqual(name, "ffi-saved-fp") {
-		return []any{70056, nil}
-	} else if alEqual(name, "ffi-saved-hl") {
-		return []any{70024, nil}
-	} else if alEqual(name, "ffi-saved-hp") {
-		return []any{70016, nil}
-	} else if alEqual(name, "ffi-tramp-prev") {
-		return []any{70072, nil}
-	} else if alEqual(name, "fmt-depth") {
-		return []any{448, nil}
-	} else if alEqual(name, "gc-bytes-alloc") {
-		return []any{160, nil}
-	} else if alEqual(name, "gc-bytes-live") {
-		return []any{168, nil}
-	} else if alEqual(name, "gc-major-cnt") {
-		return []any{152, nil}
-	} else if alEqual(name, "gc-minor-cnt") {
-		return []any{144, nil}
-	} else {
+// local
+func xaAirTcSlotDecode(code int64) any {
+	if (code < 0) {
 		return nil
+	} else {
+		return []any{(code & -2), func() any { if ((code & 1) == 1) { return true }; return nil }()}
 	}
+}
+
+func xaAirTcSlotInfoLo(name any) any {
+	return xaAirTcSlotDecode(
+		xaKvUint(
+			name,
+			" arena-base:65488 arena-depth:65496 arena-epoch:70112 arena-epoch-gen:70120 arena-epochs:72192 arena-stack:63424 base:0 caps-mask:496 catch-records:8704 catch-top:208 efw:66560 equal-depth:440 errbuf:65536 extra-argc:200 extra-args:513 ext-bytes-live-cnt:73752 ext-bytes-owner-id:73728 ext-bytes-tab-cap:73744 ext-bytes-tab-ptr:73736 ffi-cleanup-top:70064 ffi-depth:70040 ffi-host-gs:70032 ffi-last-err:70048 ffi-saved-fp:70056 ffi-saved-hl:70024 ffi-saved-hp:70016 ffi-tramp-prev:70072 fmt-depth:448 gc-bytes-alloc:160 gc-bytes-live:168 gc-major-cnt:152 gc-minor-cnt:144 ",
+		),
+	)
 }
 
 // Middle lookup partition (is-major..old-start) mapping TC slot names to (offset scanned-p).
 func xaAirTcSlotInfoMid(name any) any {
-	if alEqual(name, "is-major") {
-		return []any{96, nil}
-	} else if alEqual(name, "jit-chain") {
-		return []any{400, true}
-	} else if alEqual(name, "jit-roots") {
-		return []any{280, true}
-	} else if alEqual(name, "mv-count") {
-		return []any{216, nil}
-	} else if alEqual(name, "mv-marker") {
-		return []any{224, nil}
-	} else if alEqual(name, "mv-roots") {
-		return []any{232, true}
-	} else if alEqual(name, "non-main") {
-		return []any{272, nil}
-	} else if alEqual(name, "nursery-end") {
-		return []any{24, nil}
-	} else if alEqual(name, "nursery-size") {
-		return []any{32, nil}
-	} else if alEqual(name, "nursery-start") {
-		return []any{16, nil}
-	} else if alEqual(name, "old-alt-end") {
-		return []any{72, nil}
-	} else if alEqual(name, "old-alt-start") {
-		return []any{64, nil}
-	} else if alEqual(name, "old-bump") {
-		return []any{56, nil}
-	} else if alEqual(name, "old-end") {
-		return []any{48, nil}
-	} else if alEqual(name, "old-start") {
-		return []any{40, nil}
-	} else {
-		return nil
-	}
+	return xaAirTcSlotDecode(
+		xaKvUint(
+			name,
+			" is-major:96 jit-chain:401 jit-roots:281 mv-count:216 mv-marker:224 mv-roots:233 non-main:272 nursery-end:24 nursery-size:32 nursery-start:16 old-alt-end:72 old-alt-start:64 old-bump:56 old-end:48 old-start:40 ",
+		),
+	)
 }
 
 // Upper lookup partition (remset-buf..weak-sym-head) mapping TC slot names to (offset scanned-p).
 func xaAirTcSlotInfoHi(name any) any {
-	if alEqual(name, "remset-buf") {
-		return []any{120, nil}
-	} else if alEqual(name, "remset-cap") {
-		return []any{136, nil}
-	} else if alEqual(name, "remset-count") {
-		return []any{128, nil}
-	} else if alEqual(name, "root-stash") {
-		return []any{65480, true}
-	} else if alEqual(name, "sandbox") {
-		return []any{320, nil}
-	} else if alEqual(name, "sb-stack-limit") {
-		return []any{65472, nil}
-	} else if alEqual(name, "semi-size") {
-		return []any{80, nil}
-	} else if alEqual(name, "stack-limit") {
-		return []any{504, nil}
-	} else if alEqual(name, "thread-kind") {
-		return []any{8, nil}
-	} else if alEqual(name, "weak-sym-dirty") {
-		return []any{112, nil}
-	} else if alEqual(name, "weak-sym-head") {
-		return []any{104, nil}
-	} else {
-		return nil
-	}
+	return xaAirTcSlotDecode(
+		xaKvUint(
+			name,
+			" remset-buf:120 remset-cap:136 remset-count:128 root-stash:65481 sandbox:320 sb-stack-limit:65472 semi-size:80 stack-limit:504 thread-kind:8 weak-sym-dirty:112 weak-sym-head:104 ",
+		),
+	)
 }
 
 // Dispatches thread-context (TC) slot metadata lookup by first character across three partitions.

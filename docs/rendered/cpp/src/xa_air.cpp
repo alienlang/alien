@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 292 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 293 fns, 0 structs | 0 effectful]
 // effects: pmap=3
 
 #include <any>
@@ -1917,140 +1917,45 @@ template <typename A = AlVal, typename B = AlVal>
 }
 
 /// Returns (list off scanned-p) or nil
-[[nodiscard]] AlVal xa_air_tc_slot_info_lo(auto name) {
-  if (al_equal(name, "arena-base")) {
-    return sexp(int64_t{65488}, nullptr);
-  } else if (al_equal(name, "arena-depth")) {
-    return sexp(int64_t{65496}, nullptr);
-  } else if (al_equal(name, "arena-epoch")) {
-    return sexp(int64_t{70112}, nullptr);
-  } else if (al_equal(name, "arena-epoch-gen")) {
-    return sexp(int64_t{70120}, nullptr);
-  } else if (al_equal(name, "arena-epochs")) {
-    return sexp(int64_t{72192}, nullptr);
-  } else if (al_equal(name, "arena-stack")) {
-    return sexp(int64_t{63424}, nullptr);
-  } else if (al_equal(name, "base")) {
-    return sexp(int64_t{0}, nullptr);
-  } else if (al_equal(name, "caps-mask")) {
-    return sexp(int64_t{496}, nullptr);
-  } else if (al_equal(name, "catch-records")) {
-    return sexp(int64_t{8704}, nullptr);
-  } else if (al_equal(name, "catch-top")) {
-    return sexp(int64_t{208}, nullptr);
-  } else if (al_equal(name, "efw")) {
-    return sexp(int64_t{66560}, nullptr);
-  } else if (al_equal(name, "equal-depth")) {
-    return sexp(int64_t{440}, nullptr);
-  } else if (al_equal(name, "errbuf")) {
-    return sexp(int64_t{65536}, nullptr);
-  } else if (al_equal(name, "extra-argc")) {
-    return sexp(int64_t{200}, nullptr);
-  } else if (al_equal(name, "extra-args")) {
-    return sexp(int64_t{512}, true);
-  } else if (al_equal(name, "ext-bytes-live-cnt")) {
-    return sexp(int64_t{73752}, nullptr);
-  } else if (al_equal(name, "ext-bytes-owner-id")) {
-    return sexp(int64_t{73728}, nullptr);
-  } else if (al_equal(name, "ext-bytes-tab-cap")) {
-    return sexp(int64_t{73744}, nullptr);
-  } else if (al_equal(name, "ext-bytes-tab-ptr")) {
-    return sexp(int64_t{73736}, nullptr);
-  } else if (al_equal(name, "ffi-cleanup-top")) {
-    return sexp(int64_t{70064}, nullptr);
-  } else if (al_equal(name, "ffi-depth")) {
-    return sexp(int64_t{70040}, nullptr);
-  } else if (al_equal(name, "ffi-host-gs")) {
-    return sexp(int64_t{70032}, nullptr);
-  } else if (al_equal(name, "ffi-last-err")) {
-    return sexp(int64_t{70048}, nullptr);
-  } else if (al_equal(name, "ffi-saved-fp")) {
-    return sexp(int64_t{70056}, nullptr);
-  } else if (al_equal(name, "ffi-saved-hl")) {
-    return sexp(int64_t{70024}, nullptr);
-  } else if (al_equal(name, "ffi-saved-hp")) {
-    return sexp(int64_t{70016}, nullptr);
-  } else if (al_equal(name, "ffi-tramp-prev")) {
-    return sexp(int64_t{70072}, nullptr);
-  } else if (al_equal(name, "fmt-depth")) {
-    return sexp(int64_t{448}, nullptr);
-  } else if (al_equal(name, "gc-bytes-alloc")) {
-    return sexp(int64_t{160}, nullptr);
-  } else if (al_equal(name, "gc-bytes-live")) {
-    return sexp(int64_t{168}, nullptr);
-  } else if (al_equal(name, "gc-major-cnt")) {
-    return sexp(int64_t{152}, nullptr);
-  } else if (al_equal(name, "gc-minor-cnt")) {
-    return sexp(int64_t{144}, nullptr);
-  } else {
+// local
+[[nodiscard]] AlVal xa_air_tc_slot_decode(int64_t code) {
+  if (code < int64_t{0}) {
     return nullptr;
+  } else {
+    return al_list(
+      (code & int64_t{-2}),
+      al_if(((code & int64_t{1}) == int64_t{1}), [&]() { return true; }, [&]() { return nullptr; })
+    );
   }
+}
+
+[[nodiscard]] AlVal xa_air_tc_slot_info_lo(auto name) {
+  return xa_air_tc_slot_decode(
+    xa_kv_uint(
+      name,
+      " arena-base:65488 arena-depth:65496 arena-epoch:70112 arena-epoch-gen:70120 arena-epochs:72192 arena-stack:63424 base:0 caps-mask:496 catch-records:8704 catch-top:208 efw:66560 equal-depth:440 errbuf:65536 extra-argc:200 extra-args:513 ext-bytes-live-cnt:73752 ext-bytes-owner-id:73728 ext-bytes-tab-cap:73744 ext-bytes-tab-ptr:73736 ffi-cleanup-top:70064 ffi-depth:70040 ffi-host-gs:70032 ffi-last-err:70048 ffi-saved-fp:70056 ffi-saved-hl:70024 ffi-saved-hp:70016 ffi-tramp-prev:70072 fmt-depth:448 gc-bytes-alloc:160 gc-bytes-live:168 gc-major-cnt:152 gc-minor-cnt:144 "
+    )
+  );
 }
 
 /// Middle lookup partition (is-major..old-start) mapping TC slot names to (offset scanned-p).
 [[nodiscard]] AlVal xa_air_tc_slot_info_mid(auto name) {
-  if (al_equal(name, "is-major")) {
-    return sexp(int64_t{96}, nullptr);
-  } else if (al_equal(name, "jit-chain")) {
-    return sexp(int64_t{400}, true);
-  } else if (al_equal(name, "jit-roots")) {
-    return sexp(int64_t{280}, true);
-  } else if (al_equal(name, "mv-count")) {
-    return sexp(int64_t{216}, nullptr);
-  } else if (al_equal(name, "mv-marker")) {
-    return sexp(int64_t{224}, nullptr);
-  } else if (al_equal(name, "mv-roots")) {
-    return sexp(int64_t{232}, true);
-  } else if (al_equal(name, "non-main")) {
-    return sexp(int64_t{272}, nullptr);
-  } else if (al_equal(name, "nursery-end")) {
-    return sexp(int64_t{24}, nullptr);
-  } else if (al_equal(name, "nursery-size")) {
-    return sexp(int64_t{32}, nullptr);
-  } else if (al_equal(name, "nursery-start")) {
-    return sexp(int64_t{16}, nullptr);
-  } else if (al_equal(name, "old-alt-end")) {
-    return sexp(int64_t{72}, nullptr);
-  } else if (al_equal(name, "old-alt-start")) {
-    return sexp(int64_t{64}, nullptr);
-  } else if (al_equal(name, "old-bump")) {
-    return sexp(int64_t{56}, nullptr);
-  } else if (al_equal(name, "old-end")) {
-    return sexp(int64_t{48}, nullptr);
-  } else if (al_equal(name, "old-start")) {
-    return sexp(int64_t{40}, nullptr);
-  } else {
-    return nullptr;
-  }
+  return xa_air_tc_slot_decode(
+    xa_kv_uint(
+      name,
+      " is-major:96 jit-chain:401 jit-roots:281 mv-count:216 mv-marker:224 mv-roots:233 non-main:272 nursery-end:24 nursery-size:32 nursery-start:16 old-alt-end:72 old-alt-start:64 old-bump:56 old-end:48 old-start:40 "
+    )
+  );
 }
 
 /// Upper lookup partition (remset-buf..weak-sym-head) mapping TC slot names to (offset scanned-p).
 [[nodiscard]] AlVal xa_air_tc_slot_info_hi(auto name) {
-  if (al_equal(name, "remset-buf")) {
-    return sexp(int64_t{120}, nullptr);
-  } else if (al_equal(name, "remset-cap")) {
-    return sexp(int64_t{136}, nullptr);
-  } else if (al_equal(name, "remset-count")) {
-    return sexp(int64_t{128}, nullptr);
-  } else if (al_equal(name, "root-stash")) {
-    return sexp(int64_t{65480}, true);
-  } else if (al_equal(name, "sandbox")) {
-    return sexp(int64_t{320}, nullptr);
-  } else if (al_equal(name, "sb-stack-limit")) {
-    return sexp(int64_t{65472}, nullptr);
-  } else if (al_equal(name, "semi-size")) {
-    return sexp(int64_t{80}, nullptr);
-  } else if (al_equal(name, "stack-limit")) {
-    return sexp(int64_t{504}, nullptr);
-  } else if (al_equal(name, "thread-kind")) {
-    return sexp(int64_t{8}, nullptr);
-  } else if (al_equal(name, "weak-sym-dirty")) {
-    return sexp(int64_t{112}, nullptr);
-  } else if (al_equal(name, "weak-sym-head")) {
-    return sexp(int64_t{104}, nullptr);
-  } else {
-    return nullptr;
-  }
+  return xa_air_tc_slot_decode(
+    xa_kv_uint(
+      name,
+      " remset-buf:120 remset-cap:136 remset-count:128 root-stash:65481 sandbox:320 sb-stack-limit:65472 semi-size:80 stack-limit:504 thread-kind:8 weak-sym-dirty:112 weak-sym-head:104 "
+    )
+  );
 }
 
 /// Dispatches thread-context (TC) slot metadata lookup by first character across three partitions.

@@ -1851,14 +1851,10 @@ xat_r2_tc_overlap_check(Root) ->
     end,
     case (al_len(AirS) =:= 0) of
         true -> nil;
-        false -> case (not (al_truthy(xat_contains(AirS, "\"ext-bytes-owner-id\"")) andalso
-            al_truthy(xat_contains(AirS, "(73728 nil)")) andalso
-            al_truthy(xat_contains(AirS, "\"ext-bytes-tab-ptr\"")) andalso
-            al_truthy(xat_contains(AirS, "(73736 nil)")) andalso
-            al_truthy(xat_contains(AirS, "\"ext-bytes-tab-cap\"")) andalso
-            al_truthy(xat_contains(AirS, "(73744 nil)")) andalso
-            al_truthy(xat_contains(AirS, "\"ext-bytes-live-cnt\"")) andalso
-            al_truthy(xat_contains(AirS, "(73752 nil)")))) of
+        false -> case (not (al_truthy(xat_contains(AirS, "ext-bytes-owner-id:73728 ")) andalso
+            al_truthy(xat_contains(AirS, "ext-bytes-tab-ptr:73736 ")) andalso
+            al_truthy(xat_contains(AirS, "ext-bytes-tab-cap:73744 ")) andalso
+            al_truthy(xat_contains(AirS, "ext-bytes-live-cnt:73752 ")))) of
             true -> "src/xa_air.aln: missing ext-bytes TC+73728..73759 named slot definitions";
             false -> xat_r2_kind64_loop(
                 Root,
