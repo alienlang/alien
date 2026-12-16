@@ -1914,38 +1914,34 @@ private func xaBeX64RmwOp(_ ins: Any?, _ w: Any?) -> Any? {
 /// True for the AIR-L ops that may sit between the fused load and its combine: register-only and unable to trap,
 /// store or call, so delaying the load past them changes nothing.
 private func xaBeX64RmwPureP(_ ins: Any?) -> Any? {
-    return xaAirRtInListP(
-        String(xaAirInstOp(ins)),
-        [
-            "l.add",
-            "l.sub",
-            "l.mul",
-            "l.and",
-            "l.or",
-            "l.xor",
-            "l.shl",
-            "l.shr",
-            "l.sar",
-            "l.not",
-            "l.neg",
-            "l.ctz",
-            "l.clz",
-            "l.popcnt",
-            "l.eq",
-            "l.ne",
-            "l.lt",
-            "l.le",
-            "l.gt",
-            "l.ge",
-            "l.ult",
-            "l.ule",
-            "l.ugt",
-            "l.uge",
-            "l.zext",
-            "l.sext",
-            "l.trunc"
-        ]
-    )
+    let op = String(xaAirInstOp(ins))
+    return (op == "l.add" ||
+        op == "l.sub" ||
+        op == "l.mul" ||
+        op == "l.and" ||
+        op == "l.or" ||
+        op == "l.xor" ||
+        op == "l.shl" ||
+        op == "l.shr" ||
+        op == "l.sar" ||
+        op == "l.not" ||
+        op == "l.neg" ||
+        op == "l.ctz" ||
+        op == "l.clz" ||
+        op == "l.popcnt" ||
+        op == "l.eq" ||
+        op == "l.ne" ||
+        op == "l.lt" ||
+        op == "l.le" ||
+        op == "l.gt" ||
+        op == "l.ge" ||
+        op == "l.ult" ||
+        op == "l.ule" ||
+        op == "l.ugt" ||
+        op == "l.uge" ||
+        op == "l.zext" ||
+        op == "l.sext" ||
+        op == "l.trunc")
 }
 
 /// Index of the combine using w within the next `fuel` instructions after i (all pure until then), or -1.

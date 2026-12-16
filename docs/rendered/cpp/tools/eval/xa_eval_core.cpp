@@ -1301,6 +1301,11 @@ template <typename K = AlVal, typename V = AlVal>
       return true;
     } else if (al_eq(sym, al_sym("nil"))) {
       return nullptr;
+    } else if (al_truthy(xae_lazy_pure_bi_p(sym))) {
+      return xae_make_builtin(sym);
+    } else if ((!(al_is_pair(al_at_c<7>(genv)) && al_eq(al_head(al_at_c<7>(genv)), al_sym("pure-env")))) &&
+      al_truthy(xae_lazy_ffi_bi_p(sym))) {
+      return xae_make_builtin(sym);
     } else {
       const auto spec = xae_xat_spec_lookup(sym, genv);
       if (al_is_null(spec)) {

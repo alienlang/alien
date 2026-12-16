@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 35 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 37 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 from typing import Annotated
 # Alien semantics helpers used below
@@ -18,6 +18,27 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
+
+# Unpack `"lbl@msg~..."` into `(data lbl "string" msg)` forms prepended onto `tail` (saves static .data).
+# local
+def xa_air_rt_unpack_sdata_l(s, p, n, acc):
+    if (p >= n):
+        return acc
+    else:
+        sep = string_find(s, "~", p)
+        end = (n if (sep < 0) else sep)
+        atp = string_find(s, "@", p)
+        if ((atp < 0) or (atp >= end)):
+            raise RuntimeError("xa-air-rt-unpack-sdata: malformed entry")
+        else:
+            return xa_air_rt_unpack_sdata_l(s, al_wrap((end + 1)), n, cons(
+                [sym("data"), ("rt_d_" + al_sub(s, p, atp)), "string", al_sub(s, al_wrap((atp + 1)), end)],
+                acc
+            ))
+
+# Unpack `"lbl@msg~..."` into `(data lbl "string" msg)` forms in order followed by `tail`.
+def xa_air_rt_unpack_sdata(s, tail_2):
+    return xa_append_fast(reverse(xa_air_rt_unpack_sdata_l(s, 0, al_len(s), None)), tail_2)
 
 # Returns M4a core portable runtime static (data ...) forms: formatting tokens, type names, and error messages.
 def xa_air_rt_parse_str_data_rev(s, i: int, n: int, acc):

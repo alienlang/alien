@@ -1,5 +1,9 @@
-// [Alien pure view (rust) | 33 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 35 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
+// al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
+// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
+// al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Flatten a list of Alien-S v2 form groups preserving declaration order.
@@ -1727,91 +1731,41 @@ pub fn xa_acr_dio_forms() -> Val {
     xa_acr_dio_concat(vec![xa_acr_dio_data_forms(), xa_acr_dio_pool_routines(), xa_acr_dio_abi_routines()])
 }
 
+/// Decode a compact type-code run (`i` = `"i64"`, `v` = `"val"`) from `s[p..e)` into a list.
+// local
+fn xa_acr_dio_tys(s: Val, p: Val, e: Val, acc: Val) -> Val {
+    if (p >= e) {
+        reverse(acc)
+    } else {
+        xa_acr_dio_tys(s, al_wrap((p + 1)), e, cons((if (al_at(s, p) == 118) { "val" } else { "i64" }), acc))
+    }
+}
+
+/// Decode packed `"name:arg_tys:ret_tys ..."` string into `xa-acr-dio-expected-sigs` list.
+// local
+fn xa_acr_dio_sigs_unpack(s: Val, p: Val, n: Val, acc: Val) -> Val {
+    if (p >= n) {
+        reverse(acc)
+    } else {
+        let sp = string_find(s, " ", p);
+        let end = (if (sp < 0) { n } else { sp });
+        let c1 = string_find(s, ":", p);
+        let c2 = string_find(s, ":", al_wrap((c1 + 1)));
+        xa_acr_dio_sigs_unpack(s, al_wrap((end + 1)), n, cons(
+            vec![
+                concat("rt_acr_", (&s[p..c1] /* approximate: byte-string sub, panics off a UTF-8 boundary */)),
+                xa_acr_dio_tys(s, al_wrap((c1 + 1)), c2, None),
+                xa_acr_dio_tys(s, al_wrap((c2 + 1)), end, None)
+            ],
+            acc
+        ))
+    }
+}
+
 /// Return the exact signature allowlist matching every (routine ...) in xa-acr-dio-forms.
 pub fn xa_acr_dio_expected_sigs() -> Val {
-    vec![
-        vec!["rt_acr_dio_memcpy", vec!["i64", "i64", "i64"], None],
-        vec!["rt_acr_dio_detach_cstr", vec!["i64", "i64", "i64"], vec!["i64", "i64"]],
-        vec!["rt_acr_dio_detach_bytes", vec!["i64", "i64", "i64"], vec!["i64", "i64"]],
-        vec!["rt_acr_dio_free_buf", vec!["i64", "i64"], None],
-        vec!["rt_acr_dio_read_stream", vec!["i64", "i64"], vec!["i64", "i64", "i64", "i64"]],
-        vec!["rt_acr_dio_read_stream_slow", vec!["i64", "i64", "i64"], vec!["i64", "i64", "i64", "i64"]],
-        vec!["rt_acr_dio_stat_at", vec!["i64", "i64", "i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_dio_stat_fd", vec!["i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_dio_stat_path", vec!["i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_dio_sb_rem", None, vec!["i64"]],
-        vec!["rt_acr_dio_detach_argv", vec!["val", "i64"], vec!["i64", "i64"]],
-        vec!["rt_acr_dio_grow_buf", vec!["i64", "i64", "i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_dio_wait_fd", vec!["i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_dio_rl_lookahead", vec!["i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_dio_stdin_mode", None, vec!["i64"]],
-        vec!["rt_acr_dio_stdin_read1", vec!["i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_dio_rl_poison", vec!["i64"], None],
-        vec!["rt_acr_dio_fd_read_line", vec!["i64", "i64", "i64", "i64"], None],
-        vec!["rt_acr_dio_exec_readdir", vec!["i64", "i64", "i64"], None],
-        vec!["rt_acr_dio_exec_fail_job", vec!["i64", "i64", "i64", "i64", "i64", "i64", "i64", "i64"], None],
-        vec!["rt_acr_dio_exec_sys_exec", vec!["i64"], None],
-        vec!["rt_acr_dio_publish_child", vec!["i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_dio_cancelled", vec!["i64"], vec!["i64"]],
-        vec!["rt_acr_dio_unpublish_child", vec!["i64"], None],
-        vec!["rt_acr_dio_reap_child", vec!["i64", "i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_dio_write_nonblock", vec!["i64", "i64", "i64"], vec!["i64", "i64"]],
-        vec!["rt_acr_dio_write_all", vec!["i64", "i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_dio_cancel_proc", vec!["i64", "i64"], None],
-        vec!["rt_acr_dio_exec_proc_spawn", vec!["i64"], None],
-        vec!["rt_acr_dio_exec_proc_write", vec!["i64"], None],
-        vec!["rt_acr_dio_exec_proc_read_line", vec!["i64"], None],
-        vec!["rt_acr_dio_exec_proc_wait", vec!["i64"], None],
-        vec!["rt_acr_dio_exec_write_slow", vec!["i64"], None],
-        vec!["rt_acr_dio_flock_identity", vec!["i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_dio_flock_wait", vec!["i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_dio_sync_dir", vec!["i64"], vec!["i64"]],
-        vec!["rt_acr_dio_exec_fd", vec!["i64", "i64", "i64", "i64"], None],
-        vec!["rt_acr_dio_exec_job", vec!["i64"], None],
-        vec!["rt_acr_dio_op_is_fast", vec!["i64"], vec!["i64"]],
-        vec!["rt_acr_dio_spawn_worker", vec!["i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_dio_maybe_grow", None, None],
-        vec!["rt_acr_dio_blocked_maybe_grow", None, None],
-        vec!["rt_acr_dio_fast_maybe_grow", None, None],
-        vec!["rt_acr_dio_job_blocking", vec!["i64"], vec!["i64"]],
-        vec!["rt_acr_dio_cancel_job", vec!["i64"], None],
-        vec!["rt_acr_dio_append_locked", vec!["i64", "i64", "i64"], None],
-        vec!["rt_acr_dio_unlink_locked", vec!["i64", "i64", "i64", "i64"], None],
-        vec!["rt_acr_dio_retry_head_locked", None, vec!["i64", "i64", "i64"]],
-        vec!["rt_acr_dio_defer_flock", vec!["i64"], vec!["i64"]],
-        vec!["rt_acr_dio_worker_loop", vec!["i64", "i64"], None],
-        vec!["rt_acr_dio_worker_entry", vec!["i64"], None],
-        vec!["rt_acr_dio_fast_worker_entry", vec!["i64"], None],
-        vec!["rt_acr_dio_ensure", None, None],
-        vec!["rt_acr_dio_fast_ensure", None, None],
-        vec!["rt_acr_dio_enqueue", vec!["i64", "i64"], None],
-        vec!["rt_acr_dio_submit_and_wait", vec!["i64", "i64"], None],
-        vec!["rt_acr_io_read_file", vec!["val"], vec!["val"]],
-        vec!["rt_acr_dio_finish_write_handoff", vec!["i64", "i64", "i64", "i64", "i64", "i64"], None],
-        vec!["rt_acr_io_write_file", vec!["val", "val"], vec!["val"]],
-        vec!["rt_acr_io_append_file", vec!["val", "val"], vec!["val"]],
-        vec!["rt_acr_io_bytes_write_file", vec!["val", "val", "val"], vec!["val"]],
-        vec!["rt_acr_io_sys_stat", vec!["val"], vec!["val"]],
-        vec!["rt_acr_io_sys_mkdir", vec!["val"], vec!["val"]],
-        vec!["rt_acr_io_sys_rename", vec!["val", "val"], vec!["val"]],
-        vec!["rt_acr_io_sys_unlink", vec!["val"], vec!["val"]],
-        vec!["rt_acr_io_sys_lstat", vec!["val"], vec!["val"]],
-        vec!["rt_acr_io_sys_readlink", vec!["val"], vec!["val"]],
-        vec!["rt_acr_io_sys_getcwd", None, vec!["val"]],
-        vec!["rt_acr_io_sys_readdir", vec!["val"], vec!["val"]],
-        vec!["rt_acr_dio_finish_read_line", vec!["i64"], vec!["val"]],
-        vec!["rt_acr_io_read_line", None, vec!["val"]],
-        vec!["rt_acr_io_sys_exec", vec!["val", "val"], vec!["val"]],
-        vec!["rt_acr_io_proc_spawn", vec!["val"], vec!["val"]],
-        vec!["rt_acr_io_proc_write", vec!["val", "val"], vec!["val"]],
-        vec!["rt_acr_io_proc_read_line", vec!["val"], vec!["val"]],
-        vec!["rt_acr_io_proc_wait", vec!["val"], vec!["val"]],
-        vec!["rt_acr_io_shm_ring_call", vec!["val", "val", "val"], vec!["val"]],
-        vec!["rt_acr_dio_fd_job", vec!["i64", "i64", "i64", "i64"], vec!["val"]],
-        vec!["rt_acr_io_fd_flock", vec!["val", "val"], vec!["val"]],
-        vec!["rt_acr_io_fd_fdatasync", vec!["val"], vec!["val"]],
-        vec!["rt_acr_io_fd_fsync_dir", vec!["val"], vec!["val"]]
-    ]
+    let s = "dio_memcpy:iii: dio_detach_cstr:iii:ii dio_detach_bytes:iii:ii dio_free_buf:ii: dio_read_stream:ii:iiii dio_read_stream_slow:iii:iiii dio_stat_at:iiiii:i dio_stat_fd:ii:i dio_stat_path:ii:i dio_sb_rem::i dio_detach_argv:vi:ii dio_grow_buf:iiiii:i dio_wait_fd:iii:i dio_rl_lookahead:ii:i dio_stdin_mode::i dio_stdin_read1:ii:i dio_rl_poison:i: dio_fd_read_line:iiii: dio_exec_readdir:iii: dio_exec_fail_job:iiiiiiii: dio_exec_sys_exec:i: dio_publish_child:ii:i dio_cancelled:i:i dio_unpublish_child:i: dio_reap_child:iiii:i dio_write_nonblock:iii:ii dio_write_all:iiii:i dio_cancel_proc:ii: dio_exec_proc_spawn:i: dio_exec_proc_write:i: dio_exec_proc_read_line:i: dio_exec_proc_wait:i: dio_exec_write_slow:i: dio_flock_identity:iii:i dio_flock_wait:iii:i dio_sync_dir:i:i dio_exec_fd:iiii: dio_exec_job:i: dio_op_is_fast:i:i dio_spawn_worker:ii:i dio_maybe_grow:: dio_blocked_maybe_grow:: dio_fast_maybe_grow:: dio_job_blocking:i:i dio_cancel_job:i: dio_append_locked:iii: dio_unlink_locked:iiii: dio_retry_head_locked::iii dio_defer_flock:i:i dio_worker_loop:ii: dio_worker_entry:i: dio_fast_worker_entry:i: dio_ensure:: dio_fast_ensure:: dio_enqueue:ii: dio_submit_and_wait:ii: io_read_file:v:v dio_finish_write_handoff:iiiiii: io_write_file:vv:v io_append_file:vv:v io_bytes_write_file:vvv:v io_sys_stat:v:v io_sys_mkdir:v:v io_sys_rename:vv:v io_sys_unlink:v:v io_sys_lstat:v:v io_sys_readlink:v:v io_sys_getcwd::v io_sys_readdir:v:v dio_finish_read_line:i:v io_read_line::v io_sys_exec:vv:v io_proc_spawn:v:v io_proc_write:vv:v io_proc_read_line:v:v io_proc_wait:v:v io_shm_ring_call:vvv:v dio_fd_job:iiii:v io_fd_flock:vv:v io_fd_fdatasync:v:v io_fd_fsync_dir:v:v";
+    xa_acr_dio_sigs_unpack(s, 0, s.len(), None)
 }
 
 /// Insert each `(stem . arity)` dirty I/O builtin closure mapping into `m`.

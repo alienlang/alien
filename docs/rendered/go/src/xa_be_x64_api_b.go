@@ -1068,7 +1068,7 @@ func xaAirIpaSvnmLocalInstsOkP(insts any, i int64, n int64, mvM any, rtM any) bo
 			}
 		} else if alEqual(op, "call.rt") {
 			rtn := func() any { if (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym"))) { return alStr(xaAirVOpArg1(alHead(args))) }; return "" }()
-			if ((!(alEqual(rtn, ""))) && (alTruthy(xaBeX64PeepRtSvP(rtn)) || alHas(rtM, rtn))) {
+			if ((!(alEqual(rtn, ""))) && alTruthy(xaAirIpaSvnmX64RtOkP(rtn, rtM))) {
 				return xaAirIpaSvnmLocalInstsOkP(insts, alWrap((i + 1)), n, mvM, rtM)
 			} else {
 				panic("non-exhaustive")

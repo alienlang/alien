@@ -1391,34 +1391,7 @@ def xa_comp_rt_live_w1d_subs(visited, acc, em):
         if ("rt_d_simd_html" in visited)
         else cons(acc, em)
     )
-    s1 = xa_comp_rt_live_from_forms((
-        lambda da0:
-            (
-                lambda ds1:
-                    (
-                        lambda da1:
-                            (
-                                lambda da2:
-                                    (
-                                        lambda ds3:
-                                            (
-                                                lambda __th_1:
-                                                    (
-                                                        lambda __th_2:
-                                                            (
-                                                                lambda __th_3:
-                                                                    reverse(__th_3)
-                                                            )(cons(
-                                                                    [sym("data"), "rt_d_aes_rcon", "raw", [1, 2, 4, 8, 16, 32, 64, 128, 27, 54, 0, 0, 0, 0, 0, 0]],
-                                                                    __th_2
-                                                                ))
-                                                    )(xa_air_rt_parse_str_data_rev(ds3, 0, al_len(ds3), __th_1))
-                                            )(da2)
-                                    )("rt_d_aead_bad_key\tAEAD: invalid key length\n|rt_d_aead_bad_nonce\tAEAD: invalid nonce length\n|rt_d_aead_bad_blk\tAES-128-ECB: block must be 16 bytes\n|rt_d_aes256_ecb_bad_key\tAES-256-ECB: key must be 32 bytes\n|rt_d_aes256_ecb_bad_blk\tAES-256-ECB: block must be 16 bytes\n|rt_d_aes128_dec_bad_key\tAES-128-ECB-decrypt: key must be 16 bytes\n|rt_d_aes128_dec_bad_blk\tAES-128-ECB-decrypt: block must be 16 bytes\n|rt_d_aes256_dec_bad_key\tAES-256-ECB-decrypt: key must be 32 bytes\n|rt_d_aes256_dec_bad_blk\tAES-256-ECB-decrypt: block must be 16 bytes\n|rt_d_aes128_cbc_bad_key\tAES-128-CBC-MAC: key must be 16 bytes\n|rt_d_aes128_cbc_bad_iv\tAES-128-CBC-MAC: iv must be 16 bytes\n|rt_d_aes128_cbc_bad_blks\tAES-128-CBC-MAC: blocks length must be a multiple of 16 bytes\n|rt_d_aes128_ctr_bad_key\tAES-128-CTR32BE: key must be 16 bytes\n|rt_d_aes128_ctr_bad_iv\tAES-128-CTR32BE: iv must be 16 bytes\n|rt_d_aead_too_long\tAEAD: plaintext exceeds the per-nonce length limit\n|")
-                            )(cons([sym("data"), "rt_d_sha_hw_probed", "raw", [0, 0, 0, 0, 0, 0, 0, 0]], da1))
-                    )(xa_air_rt_parse_str_data_rev(ds1, 0, al_len(ds1), da0))
-            )("rt_d_aead_no_hw\tALIEN_NO_HW_AEAD|rt_d_a64_sha2\tALIEN_A64_SHA2|")
-    )(cons([sym("data"), "rt_d_aead_hw_flags", "raw", [0, 0, 0, 0, 0, 0, 0, 0]], None)), None, visited, None, head(s0), tail(s0))
+    s1 = xa_comp_rt_live_from_forms(xa_air_rt_w1d_aead_base_data(), None, visited, None, head(s0), tail(s0))
     s2 = (
         xa_comp_rt_live_from_forms(xa_air_rt_w1d_keccak_data(), None, visited, None, head(s1), tail(s1))
         if (("rt_d_keccak_rc" in visited) or
@@ -1468,7 +1441,8 @@ def xa_comp_rt_live_w1d_subs(visited, acc, em):
             ("rt_d_cc_bad_key" in visited) or
             ("rt_d_cc_bad_nonce" in visited) or
             ("rt_d_cc_bad_ctr" in visited) or
-            ("rt_d_cc_ctr_ovf" in visited))
+            ("rt_d_cc_ctr_ovf" in visited) or
+            ("rt_d_hkdf_bad_arg" in visited))
         else s7
     )
     s9 = (
@@ -1485,28 +1459,7 @@ def xa_comp_rt_live_w1d_subs(visited, acc, em):
 # local
 def xa_comp_rt_live_w1d(visited, acc, em):
     s0 = xa_comp_rt_live_w1d_raws(visited, acc, em)
-    s1 = xa_comp_rt_live_from_forms((
-        lambda ds0:
-            (
-                lambda da0:
-                    (
-                        lambda da1:
-                            (
-                                lambda ds2:
-                                    (
-                                        lambda da2:
-                                            (
-                                                lambda da3:
-                                                    (
-                                                        lambda ds4:
-                                                            (lambda da4: reverse(da4))(xa_air_rt_parse_str_data_rev(ds4, 0, al_len(ds4), da3))
-                                                    )("rt_d_fmt_esc_cr\t\\r|rt_d_w1d_io\tFile I/O error\n|")
-                                            )(cons([sym("data"), "rt_d_fmt_esc_tab", "string", "\\t"], da2))
-                                    )(xa_air_rt_parse_str_data_rev(ds2, 0, al_len(ds2), da1))
-                            )("rt_d_fmt_esc_nl\t\\n|")
-                    )(cons([sym("data"), "rt_d_fmt_bar", "string", "|"], da0))
-            )(xa_air_rt_parse_str_data_rev(ds0, 0, al_len(ds0), None))
-    )("rt_d_msg_not_map\tExpected map\n|rt_d_msg_not_slice\tExpected slice\n|rt_d_msg_depth\tMaximum recursion depth exceeded\n|rt_d_msg_i32_rng\ti32 element out of range (expected -2147483648..2147483647)\n|rt_d_msg_u8_rng\tu8 element out of range (expected 0..255)\n|rt_d_msg_f32add_len\tf32-vec-add length mismatch\n|rt_d_msg_i32add_len\ti32-vec-add length mismatch\n|rt_d_msg_nul\tPath contains interior NUL byte\n|rt_d_msg_map_odd\tmap expects even number of key/value arguments\n|rt_d_fmt_map_pfx\t#<map:|rt_d_fmt_pid_pfx\t#<pid:|rt_d_fmt_fut\t#<future>|rt_d_fmt_f64v_pfx\t#<f64-vec:|rt_d_fmt_i64v_pfx\t#<i64-vec:|rt_d_fmt_f32v_pfx\t#<f32-vec:|rt_d_fmt_i32v_pfx\t#<i32-vec:|rt_d_fmt_u8v_pfx\t#<u8-vec:|rt_d_ef_strbuf\tstrbuf: expected builder, got |rt_d_fmt_gt\t>|rt_d_fmt_squote\t'|rt_d_fmt_dotch\t.|"), None, visited, None, head(s0), tail(s0))
+    s1 = xa_comp_rt_live_from_forms(xa_air_rt_w1d_msg_data(), None, visited, None, head(s0), tail(s0))
     return xa_comp_rt_live_w1d_subs(visited, head(s1), tail(s1))
 
 # Verify every visited `rt_d_*` label (excluding static-dropped PAL labels) was accounted for by the lazy selector.

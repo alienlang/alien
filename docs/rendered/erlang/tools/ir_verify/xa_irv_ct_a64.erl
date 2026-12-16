@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 84 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xca_reg_ok_p/1, xca_imm_ok_p/3, xca_rz/2, xca_wz/4, xca_sp/1, xca_v/1, xca_tc_av/0, xca_tc_off/2, xca_cc/1, xca_decide/2, xca_logic_src/1, xca_bm_esize/2, xca_bm_bit/4, xca_bm_lo/5, xca_bm_any/5, xca_bm_av/3, xca_pow16/1, xca_movk_top/2, xca_wide_av/2, xca_wrap64/1, xca_keep_rs/2, xca_step_movw/4, xca_shift_av/3, xca_sh_kind/1, xca_alu2/3, xca_alu_fam/1, xca_step_alu/4, xca_step_addi/4, xca_step_bm/4, xca_step_bfm/4, xca_ubfx/2, xca_sext/3, xca_step_bits/4, xca_mul_fix_tag/5, xca_step_mul/4, xca_vshift_k/3, xca_step_mov/4, xca_cmp_op_err/2, xca_step_cmp/4, xca_step_ccmp/7, xca_nzcv_decide/2, xca_step_csel/4, xca_mem_shape/1, xca_rt_key/2, xca_st_val/3, xca_ld/11, xca_tc_region_join/2, xca_tc_p/1, xca_st/9, xca_reg_mem_p/1, xca_mem_op_err/3, xca_step_mem/4, xca_step_pair/4, xca_ld_pair/8, xca_step_adr/4, xca_float_op_p/1, xca_v_arr_p/2, xca_v_ebits/1, xca_v_lane_p/2, xca_simd_op_err/2, xca_simd_srcs/1, xca_simd_dst/1, xca_step_simd/4, xca_arg_avs/1, xca_clobber/2, xca_rt_call/4, xca_step_call/4, xca_tail/4, xca_pure_tail_p/3, xca_cond_out/5, xca_test_decide/3, xca_step_cond/4, xca_step_jmp/4, xca_step/4, xca_step_op/4, xca_nop_p/1, xca_alu_op_p/1, xca_addi_op_p/1, xca_mul_op_p/1, xca_cmp_op_p/1, xca_mem_op_p/1, xca_simd_op_p/1, xca_entry_state/2, xca_entry_pub_loop/2]).
+-export([xca_reg_ok_p/1, xca_imm_ok_p/3, xca_rz/2, xca_wz/4, xca_sp/1, xca_v/1, xca_tc_av/0, xca_tc_off/2, xca_cc/1, xca_decide/2, xca_logic_src/1, xca_bm_esize/2, xca_bm_bit/4, xca_bm_lo/5, xca_bm_any/5, xca_bm_av/3, xca_pow16/1, xca_movk_top/2, xca_wide_av/2, xca_wrap64/1, xca_keep_rs/2, xca_step_movw/4, xca_shift_av/3, xca_sh_kind/1, xca_alu2/3, xca_alu_fam/1, xca_step_alu/4, xca_step_addi/4, xca_step_bm/4, xca_step_bfm/4, xca_ubfx/2, xca_sext/3, xca_step_bits/4, xca_mul_fix_tag/5, xca_step_mul/4, xca_vshift_k/3, xca_step_mov/4, xca_cmp_op_err/2, xca_step_cmp/4, xca_step_ccmp/7, xca_nzcv_decide/2, xca_step_csel/4, xca_mem_shape/1, xca_rt_key/2, xca_st_val/3, xca_ld/11, xca_tc_region_join/2, xca_tc_p/1, xca_st/10, xca_reg_mem_p/1, xca_mem_op_err/3, xca_step_mem/4, xca_step_pair/4, xca_ld_pair/8, xca_step_adr/4, xca_float_op_p/1, xca_v_arr_p/2, xca_v_ebits/1, xca_v_lane_p/2, xca_simd_op_err/2, xca_simd_srcs/1, xca_simd_dst/1, xca_step_simd/4, xca_arg_avs/1, xca_clobber/2, xca_rt_call/4, xca_step_call/4, xca_tail/4, xca_pure_tail_p/3, xca_cond_out/5, xca_test_decide/3, xca_step_cond/4, xca_step_jmp/4, xca_step/4, xca_step_op/4, xca_nop_p/1, xca_alu_op_p/1, xca_addi_op_p/1, xca_mul_op_p/1, xca_cmp_op_p/1, xca_mem_op_p/1, xca_simd_op_p/1, xca_entry_state/2, xca_entry_pub_loop/2]).
 
 %% True when r is an encodable AArch64 register index in 0..31.
 % -spec xca_reg_ok_p(any()) -> boolean().
@@ -1449,8 +1449,8 @@ xca_tc_p(B) ->
 %% value slot, whose region taint the slot carries back to its reader as a GC frame slot would; a stack address only
 %% as the multi-value marker; never over the self-pointer word); exact offsets update "gs" and the path-tracked slots,
 %% and any other offset may land anywhere, so xcb-store treats it as an unattributed store.
-% -spec xca_st(xai_cfg_map(), any(), integer(), integer(), integer(), integer(), integer(), integer(), any()) -> any().
-xca_st(C, St, Idx, B, Ix, Sc, Disp, W, V) ->
+% -spec xca_st(xai_cfg_map(), any(), integer(), integer(), integer(), integer(), integer(), integer(), any(), any()) -> any().
+xca_st(C, St, Idx, B, Ix, Sc, Disp, W, V, Vn) ->
     Base = xcb_reg(St, B),
     Tco = case (Ix < 0) of
         true -> xca_tc_off(Base, Disp);
@@ -1468,7 +1468,7 @@ xca_st(C, St, Idx, B, Ix, Sc, Disp, W, V) ->
     case (not (Tco =:= nil orelse Tco =:= [])) of
         true -> C2 = xcb_addr_check(C1, St, B, Ix, Idx),
         {values, xcb_tc_gs_store(C2, Tco, W, V), xcb_tc_store_path(St, Tco, W, V), 0, nil};
-        false -> {values, C2_1, St2} = xcb_store_sc(C1, St, B, Ix, Sc, Disp, W, V, Idx),
+        false -> {values, C2_1, St2} = xcb_store_vn_sc(C1, St, B, Ix, Sc, Disp, W, V, Vn, Idx),
         {values, C2_1, case al_truthy(TcP) of
     true -> xcb_drop_tc(St2);
     false -> St2
@@ -1599,7 +1599,22 @@ xca_step_mem(C, St, Ins, Idx) ->
     true -> St2;
     false -> xcb_mark_jtt(St2, Rt, Jtlbl)
 end, Ctl, Tgt};
-                false -> xca_st(C, St, Idx, B, Ix, Sc, Disp, W, xca_st_val(St, Rt, VecP))
+                false ->
+                    xca_st(
+                        C,
+                        St,
+                        Idx,
+                        B,
+                        Ix,
+                        Sc,
+                        Disp,
+                        W,
+                        xca_st_val(St, Rt, VecP),
+                        case (al_truthy(VecP) orelse (Rt =:= 31)) of
+                            true -> nil;
+                            false -> xcb_vn(St, Rt)
+                        end
+                    )
             end
     end.
 
@@ -1666,8 +1681,36 @@ xca_step_pair(C, St, Ins, Idx) ->
                         true -> {values, xct_viol(C, (xcb_where(C, Idx) ++ ": stp-pre stack offset overflow (fail closed)")), xcb_drop_sv(St), 3, nil};
                         false ->
                             St1 = xcb_set(St, B, Nbv),
-                            {values, C1, St2, K1, T1} = xca_st(C, St1, Idx, B, -1, 1, 0, 8, xca_rz(St, R1)),
-                            {values, C2, St3, K2, T2} = xca_st(C1, St2, Idx, B, -1, 1, 8, 8, xca_rz(St, R2)),
+                            {values, C1, St2, K1, T1} = xca_st(
+                                C,
+                                St1,
+                                Idx,
+                                B,
+                                -1,
+                                1,
+                                0,
+                                8,
+                                xca_rz(St, R1),
+                                case (R1 =:= 31) of
+                                    true -> nil;
+                                    false -> xcb_vn(St, R1)
+                                end
+                            ),
+                            {values, C2, St3, K2, T2} = xca_st(
+                                C1,
+                                St2,
+                                Idx,
+                                B,
+                                -1,
+                                1,
+                                8,
+                                8,
+                                xca_rz(St, R2),
+                                case (R2 =:= 31) of
+                                    true -> nil;
+                                    false -> xcb_vn(St, R2)
+                                end
+                            ),
                             {values, C2, case al_truthy(LrSave) of
     true -> xcb_a64_mark_lr_slot(St3);
     false -> St3
@@ -1682,8 +1725,36 @@ end, K2, T2}
                             false -> {values, C1_1, xcb_set(St1_1, B, Nbv_1), 0, nil}
                         end;
                         false -> case al_truthy(xav_str_starts_with_p(S, "stp")) of
-                            true -> {values, C1_2, St1_2, K1_1, T1_1} = xca_st(C, St, Idx, B, -1, 1, Off, W, xca_st_val(St, R1, VecP)),
-                            xca_st(C1_2, St1_2, Idx, B, -1, 1, al_wrap((Off + W)), W, xca_st_val(St, R2, VecP));
+                            true -> {values, C1_2, St1_2, K1_1, T1_1} = xca_st(
+                                C,
+                                St,
+                                Idx,
+                                B,
+                                -1,
+                                1,
+                                Off,
+                                W,
+                                xca_st_val(St, R1, VecP),
+                                case (al_truthy(VecP) orelse (R1 =:= 31)) of
+                                    true -> nil;
+                                    false -> xcb_vn(St, R1)
+                                end
+                            ),
+                            xca_st(
+                                C1_2,
+                                St1_2,
+                                Idx,
+                                B,
+                                -1,
+                                1,
+                                al_wrap((Off + W)),
+                                W,
+                                xca_st_val(St, R2, VecP),
+                                case (al_truthy(VecP) orelse (R2 =:= 31)) of
+                                    true -> nil;
+                                    false -> xcb_vn(St, R2)
+                                end
+                            );
                             false -> {values, C1_3, St1_3} = xca_ld_pair(C, St, Idx, xca_rt_key(R1, VecP), xca_rt_key(R2, VecP), B, Off, W),
                             {values, C1_3, St1_3, 0, nil}
                         end
@@ -2429,10 +2500,27 @@ end, Ins),
                 true ->
                     case al_truthy(Tb) of
                         true ->
-                            ((al_nth(2, Ins) =:= 63) andalso (not al_null(xcb_vn(St, al_nth(1, Ins)))));
+                            ((al_nth(2, Ins) =:= 63) andalso (not (al_nth(1, Ins) =:= 31)));
                         false -> nil
                     end;
                 false -> nil
+            end,
+            SgnR = case al_truthy(Sg) of
+                true -> al_nth(1, Ins);
+                false -> -1
+            end,
+            SgnVn = case al_truthy(Sg) of
+                true ->
+                    case xcb_vn(St, SgnR) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            xcb_fresh(Idx)
+                    end;
+                false -> nil
+            end,
+            StSg = case (al_truthy(Sg) andalso al_null(xcb_vn(St, SgnR))) of
+                true -> xcb_set_vn(St, SgnR, V, SgnVn);
+                false -> St
             end,
             Rvn = case (al_truthy(Bc) orelse al_truthy(Tb) orelse al_truthy(Secret)) of
                 true -> nil;
@@ -2442,9 +2530,9 @@ end, Ins),
             Sts = case al_truthy(Bc) of
                 true -> xcb_edge_states(St, Sp, xca_cc(al_nth(1, Ins)), Fl);
                 false -> case (al_truthy(Sg) andalso (Op =:= tbnz)) of
-                    true -> al_cons(xcb_sgn_refine(St, Sp, xcb_vn(St, al_nth(1, Ins))), St);
+                    true -> al_cons(xcb_sgn_refine(StSg, Sp, SgnVn), St);
                     false -> case al_truthy(Sg) of
-                        true -> al_cons(St, xcb_sgn_refine(St, Sp, xcb_vn(St, al_nth(1, Ins))));
+                        true -> al_cons(St, xcb_sgn_refine(StSg, Sp, SgnVn));
                         false -> case ((Op =:= cbz) andalso (not (Rvn =:= nil orelse Rvn =:= []))) of
                             true -> al_cons(St, xcb_apply_diz(St, Sp, Rvn));
                             false -> case ((Op =:= cbnz) andalso (not (Rvn =:= nil orelse Rvn =:= []))) of

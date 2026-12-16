@@ -2082,17 +2082,7 @@ xa_comp_rt_live_w1d_subs(Visited, Acc, Em) ->
         false -> al_cons(Acc, Em)
     end,
     S1 = xa_comp_rt_live_from_forms(
-        begin
-            Da0 = [[data, "rt_d_aead_hw_flags", "raw", [0, 0, 0, 0, 0, 0, 0, 0]]],
-            Ds1 = "rt_d_aead_no_hw\tALIEN_NO_HW_AEAD|rt_d_a64_sha2\tALIEN_A64_SHA2|",
-            Da1 = xa_air_rt_parse_str_data_rev(Ds1, 0, al_len(Ds1), Da0),
-            Da2 = al_cons([data, "rt_d_sha_hw_probed", "raw", [0, 0, 0, 0, 0, 0, 0, 0]], Da1),
-            Ds3 = "rt_d_aead_bad_key\tAEAD: invalid key length\n|rt_d_aead_bad_nonce\tAEAD: invalid nonce length\n|rt_d_aead_bad_blk\tAES-128-ECB: block must be 16 bytes\n|rt_d_aes256_ecb_bad_key\tAES-256-ECB: key must be 32 bytes\n|rt_d_aes256_ecb_bad_blk\tAES-256-ECB: block must be 16 bytes\n|rt_d_aes128_dec_bad_key\tAES-128-ECB-decrypt: key must be 16 bytes\n|rt_d_aes128_dec_bad_blk\tAES-128-ECB-decrypt: block must be 16 bytes\n|rt_d_aes256_dec_bad_key\tAES-256-ECB-decrypt: key must be 32 bytes\n|rt_d_aes256_dec_bad_blk\tAES-256-ECB-decrypt: block must be 16 bytes\n|rt_d_aes128_cbc_bad_key\tAES-128-CBC-MAC: key must be 16 bytes\n|rt_d_aes128_cbc_bad_iv\tAES-128-CBC-MAC: iv must be 16 bytes\n|rt_d_aes128_cbc_bad_blks\tAES-128-CBC-MAC: blocks length must be a multiple of 16 bytes\n|rt_d_aes128_ctr_bad_key\tAES-128-CTR32BE: key must be 16 bytes\n|rt_d_aes128_ctr_bad_iv\tAES-128-CTR32BE: iv must be 16 bytes\n|rt_d_aead_too_long\tAEAD: plaintext exceeds the per-nonce length limit\n|",
-            _Th1 = Da2,
-            _Th2 = xa_air_rt_parse_str_data_rev(Ds3, 0, al_len(Ds3), _Th1),
-            _Th3 = al_cons([data, "rt_d_aes_rcon", "raw", [1, 2, 4, 8, 16, 32, 64, 128, 27, 54, 0, 0, 0, 0, 0, 0]], _Th2),
-            lists:reverse(_Th3)
-        end,
+        xa_air_rt_w1d_aead_base_data(),
         nil,
         Visited,
         nil,
@@ -2140,7 +2130,8 @@ xa_comp_rt_live_w1d_subs(Visited, Acc, Em) ->
         maps:is_key("rt_d_cc_bad_key", Visited) orelse
         maps:is_key("rt_d_cc_bad_nonce", Visited) orelse
         maps:is_key("rt_d_cc_bad_ctr", Visited) orelse
-        maps:is_key("rt_d_cc_ctr_ovf", Visited)) of
+        maps:is_key("rt_d_cc_ctr_ovf", Visited) orelse
+        maps:is_key("rt_d_hkdf_bad_arg", Visited)) of
         true -> xa_comp_rt_live_from_forms(xa_air_rt_w1d_hmac_data(), nil, Visited, nil, al_car(S7), al_cdr(S7));
         false -> S7
     end,
@@ -2157,24 +2148,7 @@ xa_comp_rt_live_w1d_subs(Visited, Acc, Em) ->
 % local
 xa_comp_rt_live_w1d(Visited, Acc, Em) ->
     S0 = xa_comp_rt_live_w1d_raws(Visited, Acc, Em),
-    S1 = xa_comp_rt_live_from_forms(
-        begin
-            Ds0 = "rt_d_msg_not_map\tExpected map\n|rt_d_msg_not_slice\tExpected slice\n|rt_d_msg_depth\tMaximum recursion depth exceeded\n|rt_d_msg_i32_rng\ti32 element out of range (expected -2147483648..2147483647)\n|rt_d_msg_u8_rng\tu8 element out of range (expected 0..255)\n|rt_d_msg_f32add_len\tf32-vec-add length mismatch\n|rt_d_msg_i32add_len\ti32-vec-add length mismatch\n|rt_d_msg_nul\tPath contains interior NUL byte\n|rt_d_msg_map_odd\tmap expects even number of key/value arguments\n|rt_d_fmt_map_pfx\t#<map:|rt_d_fmt_pid_pfx\t#<pid:|rt_d_fmt_fut\t#<future>|rt_d_fmt_f64v_pfx\t#<f64-vec:|rt_d_fmt_i64v_pfx\t#<i64-vec:|rt_d_fmt_f32v_pfx\t#<f32-vec:|rt_d_fmt_i32v_pfx\t#<i32-vec:|rt_d_fmt_u8v_pfx\t#<u8-vec:|rt_d_ef_strbuf\tstrbuf: expected builder, got |rt_d_fmt_gt\t>|rt_d_fmt_squote\t'|rt_d_fmt_dotch\t.|",
-            Da0 = xa_air_rt_parse_str_data_rev(Ds0, 0, al_len(Ds0), nil),
-            Da1 = al_cons([data, "rt_d_fmt_bar", "string", "|"], Da0),
-            Ds2 = "rt_d_fmt_esc_nl\t\\n|",
-            Da2 = xa_air_rt_parse_str_data_rev(Ds2, 0, al_len(Ds2), Da1),
-            Da3 = al_cons([data, "rt_d_fmt_esc_tab", "string", "\\t"], Da2),
-            Ds4 = "rt_d_fmt_esc_cr\t\\r|rt_d_w1d_io\tFile I/O error\n|",
-            Da4 = xa_air_rt_parse_str_data_rev(Ds4, 0, al_len(Ds4), Da3),
-            lists:reverse(Da4)
-        end,
-        nil,
-        Visited,
-        nil,
-        al_car(S0),
-        al_cdr(S0)
-    ),
+    S1 = xa_comp_rt_live_from_forms(xa_air_rt_w1d_msg_data(), nil, Visited, nil, al_car(S0), al_cdr(S0)),
     xa_comp_rt_live_w1d_subs(Visited, al_car(S1), al_cdr(S1)).
 
 %% Verify every visited `rt_d_*` label (excluding static-dropped PAL labels) was accounted for by the lazy selector.

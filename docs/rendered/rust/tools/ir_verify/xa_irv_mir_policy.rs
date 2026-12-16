@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 146 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 147 fns, 0 structs | 0 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -803,6 +803,119 @@ fn xav_amir_rt_acr_allow_p(lbl: String) -> bool {
     (xav_amir_rt_arity_acr(lbl) >= 0)
 }
 
+/// Exact allowlist of the 38 public boxed `rt_ffi_zc_*` zero-copy crypto wrappers (excludes internal helpers).
+pub fn xav_rt_ffi_zc_public_p(nm: String) -> bool {
+    (
+        (nm == "rt_ffi_zc_sha256") ||
+        (
+            (nm == "rt_ffi_zc_hmac_sha256") ||
+            (
+                (nm == "rt_ffi_zc_hmac_sha256_trunc") ||
+                (
+                    (nm == "rt_ffi_zc_aes128_ecb_block") ||
+                    (
+                        (nm == "rt_ffi_zc_aes256_ecb_block") ||
+                        (
+                            (nm == "rt_ffi_zc_chacha20_block") ||
+                            (
+                                (nm == "rt_ffi_zc_chacha20_hp_mask") ||
+                                (
+                                    (nm == "rt_ffi_zc_chacha20_xor") ||
+                                    (
+                                        (nm == "rt_ffi_zc_aes128_gcm_seal") ||
+                                        (
+                                            (nm == "rt_ffi_zc_aes128_gcm_open") ||
+                                            (
+                                                (nm == "rt_ffi_zc_aes128_gcm_open_noclobb") ||
+                                                (
+                                                    (nm == "rt_ffi_zc_aes256_gcm_seal") ||
+                                                    (
+                                                        (nm == "rt_ffi_zc_aes256_gcm_open") ||
+                                                        (
+                                                            (nm == "rt_ffi_zc_aes256_gcm_open_noclobb") ||
+                                                            (
+                                                                (nm == "rt_ffi_zc_chacha20_poly1305_seal") ||
+                                                                (
+                                                                    (nm == "rt_ffi_zc_chacha20_poly1305_open") ||
+                                                                    (
+                                                                        (nm == "rt_ffi_zc_chacha20_poly1305_open_noclobb") ||
+                                                                        (
+                                                                            (nm == "rt_ffi_zc_aes128_ecb_ctx_init") ||
+                                                                            (
+                                                                                (nm == "rt_ffi_zc_aes128_ecb_ctx_encrypt_block") ||
+                                                                                (
+                                                                                    (nm == "rt_ffi_zc_aes128_ecb_ctx_hp_mask") ||
+                                                                                    (
+                                                                                        (nm == "rt_ffi_zc_aes128_ecb_ctx_wipe") ||
+                                                                                        (
+                                                                                            (nm == "rt_ffi_zc_aes256_ecb_ctx_init") ||
+                                                                                            (
+                                                                                                (nm == "rt_ffi_zc_aes256_ecb_ctx_encrypt_block") ||
+                                                                                                (
+                                                                                                    (nm == "rt_ffi_zc_aes256_ecb_ctx_hp_mask") ||
+                                                                                                    (
+                                                                                                        (nm == "rt_ffi_zc_aes256_ecb_ctx_wipe") ||
+                                                                                                        (
+                                                                                                            (nm == "rt_ffi_zc_aes128_gcm_ctx_init") ||
+                                                                                                            (
+                                                                                                                (nm == "rt_ffi_zc_aes128_gcm_ctx_seal") ||
+                                                                                                                (
+                                                                                                                    (nm == "rt_ffi_zc_aes128_gcm_ctx_open") ||
+                                                                                                                    (
+                                                                                                                        (nm == "rt_ffi_zc_aes128_gcm_ctx_open_noclobb") ||
+                                                                                                                        (
+                                                                                                                            (nm == "rt_ffi_zc_aes128_gcm_ctx_wipe") ||
+                                                                                                                            (
+                                                                                                                                (nm == "rt_ffi_zc_aes256_gcm_ctx_init") ||
+                                                                                                                                (
+                                                                                                                                    (nm == "rt_ffi_zc_aes256_gcm_ctx_seal") ||
+                                                                                                                                    (
+                                                                                                                                        (nm == "rt_ffi_zc_aes256_gcm_ctx_open") ||
+                                                                                                                                        (
+                                                                                                                                            (nm == "rt_ffi_zc_aes256_gcm_ctx_open_noclobb") ||
+                                                                                                                                            (
+                                                                                                                                                (nm == "rt_ffi_zc_aes256_gcm_ctx_wipe") ||
+                                                                                                                                                (
+                                                                                                                                                    (nm == "rt_ffi_zc_hkdf_sha256_extract") ||
+                                                                                                                                                    ((nm == "rt_ffi_zc_hkdf_sha256_expand") || (nm == "rt_ffi_zc_hkdf_sha256_expand_label"))
+                                                                                                                                                )
+                                                                                                                                            )
+                                                                                                                                        )
+                                                                                                                                    )
+                                                                                                                                )
+                                                                                                                            )
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
+                                                                                                    )
+                                                                                                )
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
 /// Tier A FFI allowlist: the exact `rt_ffi_*` entrypoints the compiler emits for user MIR (src/xa_comp_mac.aln,
 /// src/xa_air_lower*.aln, src/xa_be_x64*.aln), dispatched in O(1) on byte 7, so a new internal FFI helper (`*_raw`,
 /// `*_slow`, cleanup, trap or sandbox-cap routines) is never user-callable by accident.
@@ -1035,37 +1148,7 @@ fn xav_amir_rt_ffi_allow_p(lbl: String) -> bool {
                 (lbl == "rt_ffi_xxh64")
             }
             122 => {
-                (
-                    (lbl == "rt_ffi_zeroize") ||
-                    (
-                        (lbl == "rt_ffi_zc_aes128_gcm_seal") ||
-                        (
-                            (lbl == "rt_ffi_zc_aes128_gcm_open") ||
-                            (
-                                (lbl == "rt_ffi_zc_aes256_gcm_seal") ||
-                                (
-                                    (lbl == "rt_ffi_zc_aes256_gcm_open") ||
-                                    (
-                                        (lbl == "rt_ffi_zc_chacha20_poly1305_seal") ||
-                                        (
-                                            (lbl == "rt_ffi_zc_chacha20_poly1305_open") ||
-                                            (
-                                                (lbl == "rt_ffi_zc_sha256") ||
-                                                (
-                                                    (lbl == "rt_ffi_zc_hmac_sha256") ||
-                                                    (
-                                                        (lbl == "rt_ffi_zc_chacha20_block") ||
-                                                        ((lbl == "rt_ffi_zc_chacha20_hp_mask") || (lbl == "rt_ffi_zc_chacha20_xor"))
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
+                (if (lbl == "rt_ffi_zeroize") { true } else { xav_rt_ffi_zc_public_p(lbl) })
             }
             _ => {
                 None
@@ -1608,6 +1691,7 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_bytes_aes128_cbc_mac") ||
                 (nm == "rt_b_bytes_aes128_ctr32be") ||
                 (nm == "rt_b_bytes_chacha20_block") ||
+                (nm == "rt_b_bytes_hkdf_sha256_expand") ||
                 (nm == "rt_b_bytes_modexp_ct")) {
                 3
             } else if ((nm == "rt_b_bytes_find_byte_in") ||
@@ -1629,7 +1713,8 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_bytes_aes256_gcm_siv_open") ||
                 (nm == "rt_b_bytes_keccak_sponge") ||
                 (nm == "rt_b_bytes_keccak_xof4x") ||
-                (nm == "rt_b_bytes_sha256_slice")) {
+                (nm == "rt_b_bytes_sha256_slice") ||
+                (nm == "rt_b_bytes_hkdf_sha256_expand_label")) {
                 4
             } else if ((nm == "rt_b_bytes_blake2b_param") || (nm == "rt_b_bytes_sha256_from_midstate")) {
                 5
@@ -1953,7 +2038,9 @@ fn xav_amir_rt_arity_b_hi(nm: String, c5: i64) -> i64 {
                 5
             } else if ((nm == "rt_b_sys_fd_write_bytes") ||
                 (nm == "rt_b_secret_slot_hkdf_expand") ||
-                (nm == "rt_b_secret_slot_tls13_open")) {
+                (nm == "rt_b_secret_slot_tls13_open") ||
+                (nm == "rt_b_secret_slot_aes128_ecb_into") ||
+                (nm == "rt_b_secret_slot_aes256_ecb_into")) {
                 4
             } else if (nm == "rt_b_strbuf_push_slice") {
                 4
@@ -1968,7 +2055,9 @@ fn xav_amir_rt_arity_b_hi(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_strbuf_push_backref") ||
                 (nm == "rt_b_secret_slot_hmac_into") ||
                 (nm == "rt_b_secret_slot_hkdf_iv12") ||
-                (nm == "rt_b_secret_slot_slice")) {
+                (nm == "rt_b_secret_slot_slice") ||
+                (nm == "rt_b_secret_slot_aes128_ecb_u64") ||
+                (nm == "rt_b_secret_slot_aes128_hp_mask5")) {
                 3
             } else if ((nm == "rt_b_string_ref") ||
                 (nm == "rt_b_string_join") ||
@@ -1981,6 +2070,7 @@ fn xav_amir_rt_arity_b_hi(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_slice_eq") ||
                 (nm == "rt_b_str_eq") ||
                 (nm == "rt_b_secret_slot_aes128_ecb") ||
+                (nm == "rt_b_secret_slot_aes256_ecb") ||
                 (nm == "rt_b_secret_slot_ct_eq") ||
                 (nm == "rt_b_secret_slot_concat") ||
                 (nm == "rt_b_secret_slot_from_ffi") ||
@@ -2356,18 +2446,24 @@ fn xav_amir_rt_arity_ffi(nm: String) -> i64 {
             122 => {
                 if (nm == "rt_ffi_zeroize") {
                     2
+                } else if ((nm == "rt_ffi_zc_aes128_ecb_ctx_wipe") ||
+                    (nm == "rt_ffi_zc_aes256_ecb_ctx_wipe") ||
+                    (nm == "rt_ffi_zc_aes128_gcm_ctx_wipe") ||
+                    (nm == "rt_ffi_zc_aes256_gcm_ctx_wipe")) {
+                    1
+                } else if ((nm == "rt_ffi_zc_aes128_ecb_ctx_init") ||
+                    (nm == "rt_ffi_zc_aes256_ecb_ctx_init") ||
+                    (nm == "rt_ffi_zc_aes128_gcm_ctx_init") ||
+                    (nm == "rt_ffi_zc_aes256_gcm_ctx_init")) {
+                    3
                 } else if (nm == "rt_ffi_zc_sha256") {
                     4
-                } else if ((nm == "rt_ffi_zc_hmac_sha256") ||
-                    (nm == "rt_ffi_zc_chacha20_block") ||
-                    (nm == "rt_ffi_zc_chacha20_hp_mask") ||
-                    (nm == "rt_ffi_zc_chacha20_xor") ||
-                    (nm == "rt_ffi_zc_aes128_gcm_seal") ||
-                    (nm == "rt_ffi_zc_aes128_gcm_open") ||
-                    (nm == "rt_ffi_zc_aes256_gcm_seal") ||
-                    (nm == "rt_ffi_zc_aes256_gcm_open") ||
-                    (nm == "rt_ffi_zc_chacha20_poly1305_seal") ||
-                    (nm == "rt_ffi_zc_chacha20_poly1305_open")) {
+                } else if ((nm == "rt_ffi_zc_aes128_ecb_ctx_encrypt_block") ||
+                    (nm == "rt_ffi_zc_aes128_ecb_ctx_hp_mask") ||
+                    (nm == "rt_ffi_zc_aes256_ecb_ctx_encrypt_block") ||
+                    (nm == "rt_ffi_zc_aes256_ecb_ctx_hp_mask")) {
+                    5
+                } else if al_truthy(&(xav_rt_ffi_zc_public_p(nm))) {
                     6
                 } else {
                     -1

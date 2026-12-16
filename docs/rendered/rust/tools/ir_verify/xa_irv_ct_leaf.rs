@@ -593,7 +593,17 @@ pub fn xcl_store_pol(st: Val, ea: Val, w: i64, v: i64, sp: i64, pol: Val) -> Val
         } else {
             let exact = (lo == al_at(ea, 2));
             let is_flag1 = if (pk == 6) {
-                (if al_truthy(&(exact)) { ((w == 8) && ((v == 14) && (xcl_rv(st, 84) == 0))) } else { None })
+                if al_truthy(&(exact)) {
+                    (
+                        (w == 8) &&
+                        (
+                            (v == 14) &&
+                            ((xcl_rv(st, 84) == 0) && ((!(xcl_k(sp) == 5)) || (al_wrap((lo - xcl_splo(sp))) > 32)))
+                        )
+                    )
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -1638,7 +1648,10 @@ pub fn xcl_ret(cx: Val, i: i64, st: Val) -> Val {
     let open_ok = if ((pk == 5) || (pk == 6)) {
         if (pol.len() > 2) {
             if (!((al_at(pol, 2)).is_none())) {
-                xav_str_ends_with_p(nth(2, al_at(pol, 2)), "-open")
+                {
+                    let enm = nth(2, al_at(pol, 2));
+                    al_or(xav_str_ends_with_p(enm, "-open"), || xav_str_ends_with_p(enm, "-open-noclobb"))
+                }
             } else {
                 None
             }
@@ -1893,7 +1906,8 @@ pub fn xcl_policy(arch: String, name: String) -> Val {
             vec!["rt_aead_hw_probe", 0, 0],
             vec!["rt_sha512_hw_probe", 0, 0],
             vec!["rt_pqc_hw_probe", 0, 0],
-            vec!["rt_aead_aes128_ecb_hw", 1, 0, vec![1, 2, 3, 4, 9]],
+            vec!["rt_aead_aes128_ecb_hw", 1, 0, vec![1, 2, 3, 4, 9, 14]],
+            vec!["rt_aead_aes256_ecb_hw", 1, 0, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 14]],
             vec!["rt_aead_aes_ecb_hw", 1, 0, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]],
             vec!["rt_aead_aes128_cbcmac_hw", 1, 0, vec![1, 2, 3, 4, 9]],
             vec!["rt_aead_aes128_ctr_hw", 1, 0, vec![1, 2, 3, 4, 9, 13, 14]],
@@ -1927,6 +1941,7 @@ pub fn xcl_policy(arch: String, name: String) -> Val {
             vec!["rt_sha512_hw_probe", 0, 0],
             vec!["rt_pqc_hw_probe", 0, 0],
             vec!["rt_aead_aes128_ecb_hw", 1, 0],
+            vec!["rt_aead_aes256_ecb_hw", 1, 0],
             vec!["rt_aead_aes_ecb_hw", 1, 0],
             vec!["rt_aead_aes128_cbcmac_hw", 1, 0],
             vec!["rt_aead_aes128_ctr_hw", 1, 0],
@@ -1934,6 +1949,8 @@ pub fn xcl_policy(arch: String, name: String) -> Val {
             vec!["rt_aead_chacha20_xor_hw", 1, 0, vec![0, 1, 2, 6, 7, 8, 9, 10, 11, 80], sym("cc-xor")],
             vec!["rt_aead_aes128_gcm_hw", 1, 1],
             vec!["rt_aead_aes256_gcm_hw", 1, 1],
+            vec!["rt_aead_aes128_gcm_fast_hw", 1, 1],
+            vec!["rt_aead_aes256_gcm_fast_hw", 1, 1],
             vec!["rt_aead_chacha20_avx2", 1, 1],
             vec!["rt_aead_chacha20_avx512", 1, 1],
             vec!["rt_aead_aes256_gcm_siv_hw", 1, 1],
@@ -1992,6 +2009,7 @@ pub fn xcl_known_leaves(arch: String) -> Val {
                 "rt_sha512_hw_probe",
                 "rt_pqc_hw_probe",
                 "rt_aead_aes128_ecb_hw",
+                "rt_aead_aes256_ecb_hw",
                 "rt_aead_aes_ecb_hw",
                 "rt_aead_aes128_cbcmac_hw",
                 "rt_aead_aes128_ctr_hw",
@@ -2014,6 +2032,7 @@ pub fn xcl_known_leaves(arch: String) -> Val {
                     "rt_sha512_hw_probe",
                     "rt_pqc_hw_probe",
                     "rt_aead_aes128_ecb_hw",
+                    "rt_aead_aes256_ecb_hw",
                     "rt_aead_aes_ecb_hw",
                     "rt_aead_aes128_cbcmac_hw",
                     "rt_aead_aes128_ctr_hw",
@@ -2021,6 +2040,8 @@ pub fn xcl_known_leaves(arch: String) -> Val {
                     "rt_aead_chacha20_xor_hw",
                     "rt_aead_aes128_gcm_hw",
                     "rt_aead_aes256_gcm_hw",
+                    "rt_aead_aes128_gcm_fast_hw",
+                    "rt_aead_aes256_gcm_fast_hw",
                     "rt_aead_chacha20_avx2",
                     "rt_aead_chacha20_avx512",
                     "rt_aead_aes256_gcm_siv_hw",

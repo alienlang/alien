@@ -27,6 +27,7 @@
     x25519-scalarmult x25519-base
     chacha20-block chacha20-encrypt poly1305-mac aead-encrypt aead-decrypt
     aes128-ecb-block aes128-gcm-encrypt aes128-gcm-decrypt
+    aes128-gcm-slot-seal aes128-gcm-slot-open aes256-gcm-slot-seal aes256-gcm-slot-open
     hkdf-extract hkdf-expand hkdf-expand-label derive-secret
     ed25519-sign ed25519-verify sha512
     ecdsa-p256-verify ecdsa-p256-sign ecdsa-p256-public-key rsa-pss-sha256-verify rsa-pkcs1-sha256-verify
@@ -221,6 +222,22 @@
     (let ((total (len ciphertext-tag)))
       (if (or (fx< total 16) (not (aes-gcm-inputs-ok key nonce (fx- total 16)))) nil
         (bytes-aes128-gcm-open key nonce aad ciphertext-tag))))
+
+  ;; Pre-expanded SecretSlot AES-128-GCM seal returning `ct || tag(16)` with zero GC key copy.
+  (def aes128-gcm-slot-seal ((key-slot i64) (nonce str) (aad str) (plaintext str)) -> str
+    (secret-slot-aead-seal 1 key-slot nonce aad plaintext))
+
+  ;; Pre-expanded SecretSlot AES-128-GCM open returning plaintext or nil on auth failure.
+  (def aes128-gcm-slot-open ((key-slot i64) (nonce str) (aad str) (ct-tag str)) -> (? str)
+    (secret-slot-aead-open 1 key-slot nonce aad ct-tag))
+
+  ;; Pre-expanded SecretSlot AES-256-GCM seal returning `ct || tag(16)` with zero GC key copy.
+  (def aes256-gcm-slot-seal ((key-slot i64) (nonce str) (aad str) (plaintext str)) -> str
+    (secret-slot-aead-seal 2 key-slot nonce aad plaintext))
+
+  ;; Pre-expanded SecretSlot AES-256-GCM open returning plaintext or nil on auth failure.
+  (def aes256-gcm-slot-open ((key-slot i64) (nonce str) (aad str) (ct-tag str)) -> (? str)
+    (secret-slot-aead-open 2 key-slot nonce aad ct-tag))
 
   ;; Record protection by negotiated suite: 16-byte keys are AES-128-GCM, 32-byte keys ChaCha20-Poly1305 and
   ;; 33-byte (suite-tagged) keys AES-256-GCM.

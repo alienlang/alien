@@ -760,7 +760,7 @@ func xaAirLUniqFreshBase(_ bn: Any?, _ argc: Any?) -> Any? {
 func xaAirLRoUpdIdx(_ bn: Any?, _ argc: Any?) -> Any? {
     let code = xaKvUint(
         bn,
-        " f32-vec-dot-batch:135 ext-bytes-f32-dot-batch:152 ext-bytes-f32-beam-search:67 u8-vec-png-unfilter-row:146 u8-vec-byte-op:129 i32-vec-vp8l-xform:97 u8-vec-vp8-lpf:97 i32-vec-simd-batch:81 u8-vec-blit-2d:128 u8-vec-macc-u8:128 u8-vec-resample-h:128 u8-vec-resample-v16:128 secret-slot-quic-1rtt-seal-into:128 u8-vec-deinterleave:112 u8-vec-interleave:112 secret-slot-aead-seal-into:112 secret-slot-aead-open-into:112 secret-slot-quic-1rtt-open-into:112 i32-vec-argon2-fill-block:112 i64-vec-jpeg-fdct8x8:112 u8-vec-lut256:96 u8-vec-swizzle4:96 u8-vec-copy:80 i32-vec-jpeg-idct8x8:80 i32-vec-cms3-add:80 f32-vec-dot-rows:118 u8-vec-hamming-rows:101 u8-vec-adc-rows:101 f64-beam-reset:64 f64-beam-merge:112 f64-beam-pop:32 f64-beam-sort:48 f32-vec-rng-select:160 f32-beam-step:160 f32-beam-search:160 i64-vec-ntt:64 i64-vec-pqmul:64 i64-vec-ecc:64 "
+        " f32-vec-dot-batch:135 ext-bytes-f32-dot-batch:152 ext-bytes-f32-beam-search:67 u8-vec-png-unfilter-row:146 u8-vec-byte-op:129 i32-vec-vp8l-xform:97 u8-vec-vp8-lpf:97 i32-vec-simd-batch:81 u8-vec-blit-2d:128 u8-vec-macc-u8:128 u8-vec-resample-h:128 u8-vec-resample-v16:128 secret-slot-quic-1rtt-seal-into:128 u8-vec-deinterleave:112 u8-vec-interleave:112 secret-slot-aead-seal-into:112 secret-slot-aead-open-into:112 secret-slot-quic-1rtt-open-into:112 i32-vec-argon2-fill-block:112 i64-vec-jpeg-fdct8x8:112 u8-vec-lut256:96 u8-vec-swizzle4:96 u8-vec-copy:80 i32-vec-jpeg-idct8x8:80 i32-vec-cms3-add:80 secret-slot-aes128-ecb-into:64 secret-slot-aes256-ecb-into:64 f32-vec-dot-rows:118 u8-vec-hamming-rows:101 u8-vec-adc-rows:101 f64-beam-reset:64 f64-beam-merge:112 f64-beam-pop:32 f64-beam-sort:48 f32-vec-rng-select:160 f32-beam-step:160 f32-beam-search:160 i64-vec-ntt:64 i64-vec-pqmul:64 i64-vec-ecc:64 "
     )
     if (code >= 0 && argc == (code >> 4)) {
         return code & 15
@@ -793,6 +793,8 @@ func xaAirLRoUpdBase(_ bn: Any?) -> Any? {
         bn == "u8-vec-vp8-lpf" ||
         bn == "secret-slot-aead-seal-into" ||
         bn == "secret-slot-aead-open-into" ||
+        bn == "secret-slot-aes128-ecb-into" ||
+        bn == "secret-slot-aes256-ecb-into" ||
         bn == "secret-slot-quic-1rtt-seal-into" ||
         bn == "secret-slot-quic-1rtt-open-into") {
         return "u8-vec"

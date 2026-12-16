@@ -6,6 +6,22 @@
 ;;; 6. Part B: Core Portable Runtime Data & Routines (M4a)
 ;;; ============================================================================
 
+
+;; Unpack `"lbl@msg~..."` into `(data lbl "string" msg)` forms prepended onto `tail` (saves static .data).
+(def- xa-air-rt-unpack-sdata-l (s p n acc)
+  (if (fx>= p n) acc
+    (let* ((sep (string-find s "~" p))
+           (end (if (fx< sep 0) n sep))
+           (atp (string-find s "@" p)))
+      (if (or (fx< atp 0) (fx>= atp end))
+        (error "xa-air-rt-unpack-sdata: malformed entry")
+        (xa-air-rt-unpack-sdata-l s (fx+ end 1) n
+          (cons (list 'data (cat "rt_d_" (sub s p atp)) "string" (sub s (fx+ atp 1) end)) acc))))))
+
+;; Unpack `"lbl@msg~..."` into `(data lbl "string" msg)` forms in order followed by `tail`.
+(def xa-air-rt-unpack-sdata (s tail)
+  (xa-append-fast (reverse (xa-air-rt-unpack-sdata-l s 0 (len s) nil)) tail))
+
 ;; Returns M4a core portable runtime static (data ...) forms: formatting tokens, type names, and error messages.
 (def xa-air-rt-parse-str-data-rev (s (i i64) (n i64) acc)
   (if (fx>= i n)

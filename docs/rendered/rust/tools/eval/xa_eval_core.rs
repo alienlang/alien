@@ -701,6 +701,11 @@ fn xae_env_lookup(sym_2: Symbol, lenv: XaeLenv, genv: Vec<Val>) -> Val {
             true
         } else if al_eq(sym_2, sym("nil")) {
             None
+        } else if al_truthy(&(xae_lazy_pure_bi_p(sym_2))) {
+            xae_make_builtin(sym_2)
+        } else if ((!(pairp(al_at(genv, 7)) && al_eq(head(al_at(genv, 7)), sym("pure-env")))) &&
+            al_truthy(&(xae_lazy_ffi_bi_p(sym_2)))) {
+            xae_make_builtin(sym_2)
         } else {
             let spec = xae_xat_spec_lookup(sym_2, genv);
             if spec.is_none() {

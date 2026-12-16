@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 235 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 234 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3500,58 +3500,14 @@ func xcbRtSelfCheck(c XaiCfgMap, st any, name string, idx int64) XaiCfgMap {
 	}
 }
 
-// Value a runtime helper writes through its first argument (an element set, a strbuf push, an in-place vector
-// transform or the in-place `strbuf-to-str` retag), or nil when it writes nothing through it.
-func xcbRtWriteAv(name string, args []any) any {
-	kind := xctRtKind(name)
-	if alEqual(kind, "vset") {
-		return xctArg(args, 2)
-	} else if alEqual(kind, "sbpush") {
-		return xctArg(args, 1)
-	} else if (alTruthy(xavStrStartsWithP(name, "rt_fbip_")) &&
-		(alEqual(kind, "vntt") ||
-			alEqual(kind, "vpqmul") ||
-			alEqual(kind, "vecc") ||
-			alEqual(kind, "sbstr") ||
-			alEqual(kind, "sbpush-str") ||
-			alEqual(kind, "sbpush-slice") ||
-			alEqual(kind, "argon2-fill") ||
-			alEqual(kind, "sslot-seal-into") ||
-			alEqual(kind, "sslot-open-into") ||
-			alEqual(kind, "sslot-quic-seal") ||
-			alEqual(kind, "sslot-quic-open"))) {
-		return xctSec()
-	} else {
-		return nil
-	}
-}
-
-// Record conservative stack/TCB write effects for `xcb-rt-write-av` helpers and all `rt_ffi_zc_*` kinds
-// (`hash`/`cc7`/`cc9`/`aead`): restores AArch64 LR only on proven-disjoint ZC spans, else sets `unkwr`/`unkptr`/`unkst`.
+// Record conservative stack/TCB write effects for `xcb-rt-write-av` helpers and all `rt_ffi_zc_*` kinds:
+// preserves active stack slots on proven-disjoint ZC spans, else runs `xcb-unk-store` (invalidating `tcself` too).
 func xcbRtUnkWrite(c XaiCfgMap, st any, name string, args []any, where string) any {
 	kind := xctRtKind(name)
 	v := xcbRtWriteAv(name, args)
 	a0 := xctArg(args, 0)
-	if (alEqual(kind, "zc-ffi-hash") ||
-		alEqual(kind, "zc-ffi-cc7") ||
-		alEqual(kind, "zc-ffi-cc9") ||
-		alEqual(kind, "zc-ffi-aead")) {
-		d := xctMk(true, 0, 0, nil, nil, xctUnkRs(), nil)
-		sp := xcbCurSp(c, st)
-		hasTc := xavListAnyP(
-			func(a any) bool {
-				return xcaTcP(a)
-			},
-			args,
-		)
-		disj := alAnd((!alTruthy(hasTc)), func() any { return xcbZcFfiDisjointP(c, name, args) })
-		st2 := xcbRestoreA64Lr(c, st, xcbDropSv(xcbTaintSlots(st, sp, d)), sp, disj)
-		c1 := func() any { if alTruthy(disj) { return xcbSticky(xcbSticky(c, "unkptr", true), "unkstk", true) }; return xcbSticky(xcbSticky(xcbSticky(c, "unkwr", true), "unkptr", true), "unkst", true) }()
-		if alTruthy(hasTc) {
-			return xcbUnkStore(xcbTcStoreCheck(c1, nil, 8, d, where), st2, d)
-		} else {
-			return alValues(c1, st2)
-		}
+	if alEqual(kind, "zc-ffi") {
+		return xcbRtZcFfiUnkWrite(c, st, name, args, where)
 	} else if (v == nil) {
 		return alValues(c, st)
 	} else if alTruthy(xcaTcP(a0)) {
@@ -5938,6 +5894,8 @@ func xcbSecretDesc(idxs []any, ovr XctAmap) string {
 								return k
 							} else if (pairp(k) && alEq(alHead(k), alSym("span"))) {
 								return alCat(nth(1, k), "=", alStr(nth(2, k)))
+							} else if (pairp(k) && alEq(alHead(k), alSym("fspan"))) {
+								return alCat(nth(1, k), "@", alStr(nth(2, k)))
 							} else {
 								return "struct"
 							}

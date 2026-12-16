@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 35 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 37 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -26,6 +26,31 @@ function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROX
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
+
+/** Unpack `"lbl@msg~..."` into `(data lbl "string" msg)` forms prepended onto `tail` (saves static .data). */
+// local
+function xaAirRtUnpackSdataL(s: unknown, p: unknown, n: unknown, acc: unknown): unknown {
+  if ((p >= n)) {
+    return acc;
+  } else {
+    const sep = stringFind(s, "~", p);
+    const end = ((sep < 0n) ? n : sep);
+    const atp = stringFind(s, "@", p);
+    if (((atp < 0n) || (atp >= end))) {
+      throw new Error("xa-air-rt-unpack-sdata: malformed entry");
+    } else {
+      return xaAirRtUnpackSdataL(s, al_wrap((end + 1n)), n, cons(
+        [sym("data"), ("rt_d_" + al_sub(s, p, atp)), "string", al_sub(s, al_wrap((atp + 1n)), end)],
+        acc
+      ));
+    }
+  }
+}
+
+/** Unpack `"lbl@msg~..."` into `(data lbl "string" msg)` forms in order followed by `tail`. */
+export function xaAirRtUnpackSdata(s: unknown, tail_2: unknown): unknown {
+  return xaAppendFast(reverse(xaAirRtUnpackSdataL(s, 0n, al_len(s), null)), tail_2);
+}
 
 /** Returns M4a core portable runtime static (data ...) forms: formatting tokens, type names, and error messages. */
 export function xaAirRtParseStrDataRev(s: unknown, i: bigint, n: bigint, acc: unknown): unknown {

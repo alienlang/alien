@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 122 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 124 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -429,8 +429,8 @@ def xa_a64ae_gcm_prologue(acc, nr, p):
                         lambda __th_3:
                             (
                                 lambda __th_4:
-                                    xa_a64_c3(sym("bcond"), "ne", (p + "_kdone"), __th_4)
-                            )(xa_a64_c3(sym("cmp-i"), 12, 1, __th_3))
+                                    xa_a64_c3(sym("bcond"), "eq", (p + "_kdone"), __th_4)
+                            )(xa_a64_c4(sym("tst-bm"), 12, 0, 0, __th_3))
                     )(xa_a64_c4(sym("ldr-x"), 12, 15, 96, __th_2))
             )(xa_a64_c4(sym("ldr-x"), 11, 15, 88, __th_1))
     )(xa_a64ae_reduce(xa_a64ae_mul(cons([sym("v-mov"), 0, 13], a4), 0, 11, True), 14))
@@ -444,7 +444,19 @@ def xa_a64ae_gcm_prologue(acc, nr, p):
                                 lambda __th_4:
                                     (
                                         lambda __th_5:
-                                            xa_a64_c2(sym("lbl"), (p + "_kdone"), __th_5)
+                                            (
+                                                lambda __th_6:
+                                                    (
+                                                        lambda __th_7:
+                                                            (
+                                                                lambda __th_8:
+                                                                    (
+                                                                        lambda __th_9:
+                                                                            xa_a64_c2(sym("lbl"), (p + "_kdone"), __th_9)
+                                                                    )(xa_a64_c2(sym("b"), (p + "_ok"), __th_8))
+                                                            )(xa_a64ae_zero_gprs([1, 2, 3, 4, 5, 6, 7, 8, 9], __th_7))
+                                                    )(xa_a64_c3(sym("bcond"), "ne", (p + "_kdone"), __th_6))
+                                            )(xa_a64_c3(sym("cmp-i"), 12, 3, __th_5))
                                     )(xa_a64_c4(sym("str-q"), 14, 11, 352, __th_4))
                             )(xa_a64_c4(sym("str-q"), 13, 11, 336, __th_3))
                     )(xa_a64_c4(sym("str-q"), 12, 11, 320, __th_2))
@@ -1345,16 +1357,126 @@ def xa_a64ae_ctr_ir(lbl):
         )(xa_a64ae_enc1(a3, 0, 10))
     )
 
-# Emit `rt_aead_aes128_ecb_hw(x0 = ctx {key, in, out}) -> 0`, wiping the scalar and vector schedule and its frame.
+# Emit `rt_aead_aes{128,256}_ecb_hw(x0 = ctx {key, in, out, cache_ptr, cache_mode}) -> 0` for `nr` = 10 or 14.
+# cache_mode: 0 uncached, 1 populate+enc, 2 frameless 16B HIT, 3 init-only, 6 frameless 5B QUIC HP mask HIT.
 # local
-def xa_a64ae_ecb_ir(lbl):
-    a0 = xa_a64ae_expand((
+def xa_a64ae_ecb_nr_ir(lbl, nr, p):
+    fsz = (240 if al_num_eq(nr, 14) else 176)
+    vlist = (
+        [0, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
+        if al_num_eq(nr, 14)
+        else [0, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26]
+    )
+    glist = ([1, 2, 3, 4, 5, 6, 7, 8, 9, 14] if al_num_eq(nr, 14) else [1, 2, 3, 4, 9, 14])
+    a0 = (
         lambda __th_1:
             (
                 lambda __th_2:
-                    xa_a64_c4(sym("ldr-x"), 11, 0, 0, __th_2)
-            )(xa_a64_c4(sym("sub-i"), 31, 31, 176, __th_1))
-    )([[sym("lbl"), lbl]]), 10)
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    (
+                                        lambda __th_5:
+                                            (
+                                                lambda __th_6:
+                                                    (
+                                                        lambda __th_7:
+                                                            (
+                                                                lambda __th_8:
+                                                                    (
+                                                                        lambda __th_9:
+                                                                            xa_a64_c4(sym("ldr-q"), 0, 13, 0, __th_9)
+                                                                    )(xa_a64_c4(sym("ldr-x"), 13, 0, 8, __th_8))
+                                                            )(xa_a64_c4(sym("ldr-x"), 11, 0, 24, __th_7))
+                                                    )(xa_a64_c2(sym("lbl"), (p + "_hit"), __th_6))
+                                            )(xa_a64_c3(sym("bcond"), "ne", (p + "_slow"), __th_5))
+                                    )(xa_a64_c3(sym("cmp-i"), 12, 6, __th_4))
+                            )(xa_a64_c3(sym("bcond"), "eq", (p + "_hit"), __th_3))
+                    )(xa_a64_c3(sym("cmp-i"), 12, 2, __th_2))
+            )(xa_a64_c4(sym("ldr-x"), 12, 0, 32, __th_1))
+    )([[sym("lbl"), lbl]])
+    a1 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    (
+                                        lambda __th_5:
+                                            xa_a64_c4(sym("ldr-x"), 11, 0, 0, __th_5)
+                                    )(xa_a64_c4(sym("sub-i"), 31, 31, fsz, __th_4))
+                            )(xa_a64_c2(sym("lbl"), (p + "_slow"), __th_3))
+                    )(xa_a64_c1(sym("ret"), __th_2))
+            )(xa_a64_c4(sym("movz"), 0, 0, 0, __th_1))
+    )(xa_a64ae_zero_vregs((
+            lambda __th_1:
+                (
+                    lambda __th_2:
+                        (
+                            lambda __th_3:
+                                (
+                                    lambda __th_4:
+                                        (
+                                            lambda __th_5:
+                                                (
+                                                    lambda __th_6:
+                                                        (
+                                                            lambda __th_7:
+                                                                (
+                                                                    lambda __th_8:
+                                                                        (
+                                                                            lambda __th_9:
+                                                                                (
+                                                                                    lambda __th_10:
+                                                                                        (
+                                                                                            lambda __th_11:
+                                                                                                (
+                                                                                                    lambda __th_12:
+                                                                                                        xa_a64_c2(sym("lbl"), (p + "_hret"), __th_12)
+                                                                                                )(xa_a64_c4(sym("movz"), 14, 0, 0, __th_11))
+                                                                                        )(xa_a64_c4(sym("str-b"), 14, 13, 4, __th_10))
+                                                                                )(xa_a64_c5(sym("ubfm"), 14, 14, 32, 39, __th_9))
+                                                                        )(xa_a64_c4(sym("str-w"), 14, 13, 0, __th_8))
+                                                                )(xa_a64_c4(sym("v-umov-d"), 14, 0, 0, __th_7))
+                                                        )(xa_a64_c2(sym("lbl"), (p + "_hp5"), __th_6))
+                                                )(xa_a64_c2(sym("b"), (p + "_hret"), __th_5))
+                                        )(xa_a64_c4(sym("str-q"), 0, 13, 0, __th_4))
+                                )(xa_a64_c3(sym("bcond"), "eq", (p + "_hp5"), __th_3))
+                        )(xa_a64_c3(sym("cmp-i"), 12, 6, __th_2))
+                )(xa_a64_c4(sym("ldr-x"), 13, 0, 16, __th_1))
+        )(xa_a64ae_enc1(xa_a64ae_load_keys_base(a0, 11, 64, 0, nr), 0, nr)), vlist))
+    a2 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    xa_a64_c4(sym("ldr-x"), 11, 0, 24, __th_4)
+                            )(xa_a64_c3(sym("bcond"), "eq", (p + "_enc"), __th_3))
+                    )(xa_a64_c4(sym("tst-bm"), 12, 0, 0, __th_2))
+            )(xa_a64_c4(sym("ldr-x"), 12, 0, 32, __th_1))
+    )(xa_a64ae_expand(a1, nr))
+    a3 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    (
+                                        lambda __th_5:
+                                            xa_a64_c4(sym("ldr-q"), 0, 12, 0, __th_5)
+                                    )(xa_a64_c4(sym("ldr-x"), 12, 0, 8, __th_4))
+                            )(xa_a64_c2(sym("lbl"), (p + "_enc"), __th_3))
+                    )(xa_a64_c3(sym("bcond"), "eq", (p + "_wipe"), __th_2))
+            )(xa_a64_c3(sym("cmp-i"), 12, 3, __th_1))
+    )(xa_a64ae_store_keys_base(a2, 11, 64, 0, nr))
     return reverse(
         (
             lambda __th_1:
@@ -1368,20 +1490,27 @@ def xa_a64ae_ecb_ir(lbl):
                                             lambda __th_5:
                                                 (
                                                     lambda __th_6:
-                                                        (lambda __th_7: xa_a64_c1(sym("ret"), __th_7))(xa_a64_c4(sym("movz"), 0, 0, 0, __th_6))
-                                                )(xa_a64_c4(sym("add-i"), 31, 31, 176, __th_5))
-                                        )(xa_a64ae_zero_gprs([1, 2, 3, 4, 9], __th_4))
-                                )(xa_a64ae_wipe_tail(176, __th_3))
+                                                        (
+                                                            lambda __th_7:
+                                                                (lambda __th_8: xa_a64_c1(sym("ret"), __th_8))(xa_a64_c4(sym("movz"), 0, 0, 0, __th_7))
+                                                        )(xa_a64_c4(sym("add-i"), 31, 31, fsz, __th_6))
+                                                )(xa_a64ae_zero_gprs(glist, __th_5))
+                                        )(xa_a64ae_wipe_tail(fsz, __th_4))
+                                )(xa_a64_c2(sym("lbl"), (p + "_wipe"), __th_3))
                         )(xa_a64_c4(sym("str-q"), 0, 13, 0, __th_2))
                 )(xa_a64_c4(sym("ldr-x"), 13, 0, 16, __th_1))
-        )(xa_a64ae_enc1((
-                lambda __th_1:
-                    (
-                        lambda __th_2:
-                            xa_a64_c4(sym("ldr-q"), 0, 12, 0, __th_2)
-                    )(xa_a64_c4(sym("ldr-x"), 12, 0, 8, __th_1))
-            )(a0), 0, 10))
+        )(xa_a64ae_enc1(a3, 0, nr))
     )
+
+# Emit `rt_aead_aes128_ecb_hw(x0 = ctx)` (10 rounds, cache_mode 0/1/2/3).
+# local
+def xa_a64ae_ecb_ir(lbl):
+    return xa_a64ae_ecb_nr_ir(lbl, 10, ".La_e128")
+
+# Emit `rt_aead_aes256_ecb_hw(x0 = ctx)` (14 rounds, cache_mode 0/1/2/3).
+# local
+def xa_a64ae_ecb256_ir(lbl):
+    return xa_a64ae_ecb_nr_ir(lbl, 14, ".La_e256")
 
 # Little-endian 32-bit word of the bytes of `s` at `off..off+3`, zero past the end.
 # local
@@ -3499,6 +3628,8 @@ def xa_a64_aead_leaf_ir(fname, lbl):
         return xa_a64ae_cap_probe(lbl, "ALIEN_NO_HW_AEAD=1", [[1, 65], [3, 65], [4, 67]])
     elif al_equal(fname, "rt_aead_aes128_ecb_hw"):
         return xa_a64ae_ecb_ir(lbl)
+    elif al_equal(fname, "rt_aead_aes256_ecb_hw"):
+        return xa_a64ae_ecb256_ir(lbl)
     elif al_equal(fname, "rt_aead_aes_ecb_hw"):
         return xa_a64ae_ecb_gen_ir(lbl)
     elif al_equal(fname, "rt_aead_aes128_cbcmac_hw"):

@@ -568,6 +568,8 @@ func xctUubLadder(u int64) any {
 		return 65536
 	} else if (u <= 16777216) {
 		return 16777216
+	} else if (u <= 1073741825) {
+		return 1073741825
 	} else if (u <= 2147483649) {
 		return 2147483649
 	} else {
@@ -575,9 +577,8 @@ func xctUubLadder(u int64) any {
 	}
 }
 
-// Join two optional exclusive unsigned upper bounds (`a`/`b` abstract values, `ua`/`ub` effective `xct-uub-of`).
-// Keeps slot 12 nil when neither side carries an explicit bound (known bits already capture `0|k`), adopts an explicit
-// bound `sb`/`sa` verbatim when it covers the other side's known-bit bound, and ladders distinct explicit bounds.
+// Join two optional exclusive unsigned upper bounds (`a`/`b` abstract values, `ua`/`ub` effective `xct-uub-of`);
+// keeps slot 12 nil when neither carries an explicit bound, adopts a covering bound, and ladders distinct bounds.
 // local
 func xctUubJoin(a any, b any, ua any, ub any) any {
 	sa := xctUub(a)
@@ -1202,7 +1203,8 @@ func xctRgGet(c XaiCfgMap, id string) any {
 	} else if alEqual(id, "cstr") {
 		return []any{nil, nil, true, "str"}
 	} else if (alTruthy(xavStrStartsWithP(id, "g:")) &&
-		(alTruthy(xctConstCellP(alSub(id, 2, alLen(id)))) || (!(alTruthy(alGet(c, "unkst")))))) {
+		(alTruthy(xctConstCellP(alSub(id, 2, alLen(id)))) ||
+			(!(alTruthy(alGet(c, "unkst")) || alTruthy(alGet(c, "unkglb")))))) {
 		return []any{nil, nil, true, "obj"}
 	} else {
 		return []any{true, true, nil, "obj"}
@@ -1946,6 +1948,9 @@ func xctRtKind(name string) any {
 		alEqual(name, "rt_b_bytes_hmac_sha1") ||
 		alEqual(name, "rt_b_bytes_hmac_sha256_mac")) {
 		return "hmac"
+	} else if (alEqual(name, "rt_b_bytes_hkdf_sha256_expand") ||
+		alEqual(name, "rt_b_bytes_hkdf_sha256_expand_label")) {
+		return "hkdf"
 	} else if alEqual(name, "rt_b_bytes_sha256_from_midstate") {
 		return "sha256-mid"
 	} else if (alEqual(name, "rt_b_bytes_blake2b") || alEqual(name, "rt_b_bytes_blake2b_param")) {
@@ -1983,6 +1988,15 @@ func xctRtKind(name string) any {
 	} else if (alEqual(name, "rt_b_secret_slot_aead_open_into") ||
 		alEqual(name, "rt_fbip_secret_slot_aead_open_into")) {
 		return "sslot-open-into"
+	} else if (alEqual(name, "rt_b_secret_slot_aes128_ecb") || alEqual(name, "rt_b_secret_slot_aes256_ecb")) {
+		return "sslot-ecb"
+	} else if alEqual(name, "rt_b_secret_slot_aes128_hp_mask5") {
+		return "sslot-ecb-word"
+	} else if (alEqual(name, "rt_b_secret_slot_aes128_ecb_into") ||
+		alEqual(name, "rt_fbip_secret_slot_aes128_ecb_into") ||
+		alEqual(name, "rt_b_secret_slot_aes256_ecb_into") ||
+		alEqual(name, "rt_fbip_secret_slot_aes256_ecb_into")) {
+		return "sslot-ecb-into"
 	} else if (alEqual(name, "rt_b_secret_slot_quic_1rtt_seal_into") ||
 		alEqual(name, "rt_fbip_secret_slot_quic_1rtt_seal_into")) {
 		return "sslot-quic-seal"
@@ -2030,7 +2044,12 @@ func xctRtKind(name string) any {
 		return "box"
 	} else if alEqual(name, "rt_aead_hw_probe") {
 		return "hw-probe"
-	} else if (alEqual(name, "rt_aead_aes128_gcm_hw") || alEqual(name, "rt_aead_aes256_gcm_hw")) {
+	} else if (alEqual(name, "rt_aead_aes128_ecb_hw") || alEqual(name, "rt_aead_aes256_ecb_hw")) {
+		return "zc-ecb-hw"
+	} else if (alEqual(name, "rt_aead_aes128_gcm_hw") ||
+		alEqual(name, "rt_aead_aes256_gcm_hw") ||
+		alEqual(name, "rt_aead_aes128_gcm_fast_hw") ||
+		alEqual(name, "rt_aead_aes256_gcm_fast_hw")) {
 		return "zc-gcm-hw"
 	} else if (alEqual(name, "rt_aead_chacha20_avx2") || alEqual(name, "rt_aead_chacha20_avx512")) {
 		return "zc-cc-hw"
@@ -2040,21 +2059,8 @@ func xctRtKind(name string) any {
 		return "zc-cc-xor-hw"
 	} else if alEqual(name, "rt_sha256_blocks_shani") {
 		return "zc-shani"
-	} else if (alEqual(name, "rt_ffi_zc_sha256") ||
-		alEqual(name, "rt_ffi_zc_hmac_sha256") ||
-		alEqual(name, "rt_ffi_zc_chacha20_hp_mask")) {
-		return "zc-ffi-hash"
-	} else if alEqual(name, "rt_ffi_zc_chacha20_block") {
-		return "zc-ffi-cc7"
-	} else if alEqual(name, "rt_ffi_zc_chacha20_xor") {
-		return "zc-ffi-cc9"
-	} else if (alEqual(name, "rt_ffi_zc_aes128_gcm_seal") ||
-		alEqual(name, "rt_ffi_zc_aes128_gcm_open") ||
-		alEqual(name, "rt_ffi_zc_aes256_gcm_seal") ||
-		alEqual(name, "rt_ffi_zc_aes256_gcm_open") ||
-		alEqual(name, "rt_ffi_zc_chacha20_poly1305_seal") ||
-		alEqual(name, "rt_ffi_zc_chacha20_poly1305_open")) {
-		return "zc-ffi-aead"
+	} else if alTruthy(xavRtFfiZcPublicP(name)) {
+		return "zc-ffi"
 	} else if alTruthy(xctRtAbortP(name)) {
 		return "abort"
 	} else {
@@ -3183,7 +3189,14 @@ func xctHashLn(name string, a3 any) any {
 func xctRtApply(c XaiCfgMap, name string, args []any, site string, where string) any {
 	kind := xctRtKind(name)
 	if (kind == nil) {
-		return alValues(c, xctTop(), nil)
+		if alEqual(name, "rt_b_secret_slot_aes128_ecb_u64") {
+			return alValues(xctViol(
+				c,
+				alCat(where, ": ", name, " performs secret-dependent BigInt boxing in rt_w1d_u64_to_val (fail closed)"),
+			), xctTop(), nil)
+		} else {
+			return alValues(c, xctTop(), nil)
+		}
 	} else if alEqual(kind, "abort") {
 		return alValues(c, nil, true)
 	} else if (alEqual(kind, "len") || alEqual(kind, "at") || alEqual(kind, "bytes")) {
@@ -3197,51 +3210,8 @@ func xctRtApply(c XaiCfgMap, name string, args []any, site string, where string)
 		return xctRtUnbox(c, xctArg(args, 0), name, where)
 	} else if alEqual(kind, "box") {
 		return xctRtBox(c, xctArg(args, 0), name, where)
-	} else if alEqual(kind, "hw-probe") {
-		if (!(alTruthy(alGet(c, "rt-mode")))) {
-			return alValues(xctViol(
-				c,
-				alCat(where, ": privileged HW probe ", name, " forbidden outside --ct-rt (fail closed)"),
-			), xctTop(), nil)
-		} else {
-			return alValues(xctNeedPub(c, xctArg(args, 0), alCat("argument passed to ", name), where), xctPub(), true)
-		}
-	} else if (alEqual(kind, "zc-gcm-hw") || alEqual(kind, "zc-cc-hw")) {
-		if (!(alTruthy(alGet(c, "rt-mode")))) {
-			return alValues(xctViol(
-				c,
-				alCat(where, ": privileged HW crypto leaf ", name, " forbidden outside --ct-rt (fail closed)"),
-			), xctSec(), nil)
-		} else {
-			c2, r := xctRtZcAeadHw(c, alEqual(kind, "zc-gcm-hw"), name, args, where)
-			return alValues(c2, r, true)
-		}
-	} else if (alEqual(kind, "zc-cc-blk-hw") || alEqual(kind, "zc-cc-xor-hw")) {
-		if (!(alTruthy(alGet(c, "rt-mode")))) {
-			return alValues(xctViol(
-				c,
-				alCat(where, ": privileged HW crypto leaf ", name, " forbidden outside --ct-rt (fail closed)"),
-			), xctSec(), nil)
-		} else {
-			c2, r := xctRtZcCcHw(c, alEqual(kind, "zc-cc-xor-hw"), name, args, where)
-			return alValues(c2, r, true)
-		}
-	} else if alEqual(kind, "zc-shani") {
-		if (!(alTruthy(alGet(c, "rt-mode")))) {
-			return alValues(xctViol(
-				c,
-				alCat(where, ": privileged HW crypto leaf ", name, " forbidden outside --ct-rt (fail closed)"),
-			), xctSec(), nil)
-		} else {
-			c2, r := xctRtZcShani(c, name, args, where)
-			return alValues(c2, r, true)
-		}
-	} else if (alEqual(kind, "zc-ffi-hash") ||
-		alEqual(kind, "zc-ffi-cc7") ||
-		alEqual(kind, "zc-ffi-cc9") ||
-		alEqual(kind, "zc-ffi-aead")) {
-		c2, r := xctRtZcFfi(c, name, args, where)
-		return alValues(c2, r, true)
+	} else if alTruthy(xctRtZcKindP(kind)) {
+		return xctRtApplyZc(c, kind, name, args, site, where)
 	} else {
 		c2, r := xctRtWrite(c, kind, name, args, site, where)
 		return alValues(c2, r, true)
@@ -3344,7 +3314,7 @@ func xctParseIdxList(s string, i int64, acc int64, have bool, out []any, ovr Xct
 	} else if (alTruthy(have) &&
 		((alAt(s, i) == 112) || (alAt(s, i) == 80)) &&
 		(alWrap((i + 1)) < alLen(s)) &&
-		(alAt(s, alWrap((i + 1))) == 61)) {
+		((alAt(s, alWrap((i + 1))) == 61) || (alAt(s, alWrap((i + 1))) == 64))) {
 		r := xctParseSpanCap(s, i, acc)
 		if (pairp(r) && (!(alHas(ovr, acc))) && (!alTruthy(inOut(acc)))) {
 			return xctParseIdxList(s, alTail(r), acc, have, out, alPut(ovr, acc, alHead(r)))
@@ -4985,6 +4955,7 @@ func xctDoCall(c XaiCfgMap, op string, args []any, dst string) any {
 	name := xctSymName(alHead(args))
 	avs := xctOpnds(c, alTail(args))
 	where := xctWhere(c)
+	aerr := func() any { if stringp(name) { return xctRtAirArityErr(name, xavListLen(avs)) }; return nil }()
 	if (!alTruthy(xctAllP(avs))) {
 		return alValues(c, nil)
 	} else if (name == nil) {
@@ -5007,6 +4978,8 @@ func xctDoCall(c XaiCfgMap, op string, args []any, dst string) any {
 			c,
 			alCat(where, ": direct AIR call to MIR-only private leaf rt_x64_wr_slow (fail closed)"),
 		), xctTop())
+	} else if (!(aerr == nil)) {
+		return alValues(xctViol(c, alCat(where, ": ", aerr)), xctTop())
 	} else {
 		c2, r, handled := xctRtApply(c, name, avs, alCat(alGet(c, "fn"), "@", dst), where)
 		if alTruthy(handled) {

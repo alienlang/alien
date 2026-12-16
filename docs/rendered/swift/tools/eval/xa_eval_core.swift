@@ -607,6 +607,10 @@ private func xaeEnvLookup(_ sym: String, _ lenv: XaeLenv, _ genv: [Any]) -> Any?
             return true
         } else if sym == "nil" {
             return nil
+        } else if xaeLazyPureBiP(sym) != nil {
+            return xaeMakeBuiltin(sym)
+        } else if (!(pairp(genv[7]) && genv[7].0 == "pure-env") && xaeLazyFfiBiP(sym) != nil) {
+            return xaeMakeBuiltin(sym)
         } else {
             let spec = xaeXatSpecLookup(sym, genv)
             if spec == nil {

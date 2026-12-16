@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 180 fns, 0 structs | 12 effectful]
+// [Alien pure view (go) | 192 fns, 0 structs | 12 effectful]
 // effects: spawn=1
 package alien
 
@@ -1427,6 +1427,102 @@ func xaeBBytesChacha20Xor(args any, genv any) any {
 		xaeRaise("bytes-chacha20-xor expects 4 arguments")
 	}
 	return bytesChacha20Xor(nth(0, args), nth(1, args), nth(2, args), nth(3, args))
+}
+
+// Builtin handler for RFC 5869 bytes-hkdf-sha256-expand(prk, info, length).
+func xaeBBytesHkdfSha256Expand(args any, genv any) any {
+	if (!(alLen(args) == 3)) {
+		xaeRaise("bytes-hkdf-sha256-expand expects 3 arguments")
+	}
+	return bytesHkdfSha256Expand(nth(0, args), nth(1, args), nth(2, args))
+}
+
+// Builtin handler for RFC 8446 bytes-hkdf-sha256-expand-label(secret, label, ctx, length).
+func xaeBBytesHkdfSha256ExpandLabel(args any, genv any) any {
+	if (!(alLen(args) == 4)) {
+		xaeRaise("bytes-hkdf-sha256-expand-label expects 4 arguments")
+	}
+	return bytesHkdfSha256ExpandLabel(nth(0, args), nth(1, args), nth(2, args), nth(3, args))
+}
+
+// Builtin handler for secret-slot-from-bytes(bytes).
+func xaeBSecretSlotFromBytes(args any, genv any) any {
+	if (!(alLen(args) == 1)) {
+		xaeRaise("secret-slot-from-bytes expects 1 argument")
+	}
+	return secretSlotFromBytes(nth(0, args))
+}
+
+// Builtin handler for secret-slot-len(slot).
+func xaeBSecretSlotLen(args any, genv any) any {
+	if (!(alLen(args) == 1)) {
+		xaeRaise("secret-slot-len expects 1 argument")
+	}
+	return secretSlotLen(nth(0, args))
+}
+
+// Builtin handler for secret-slot-live-p(slot).
+func xaeBSecretSlotLiveP(args any, genv any) any {
+	if (!(alLen(args) == 1)) {
+		xaeRaise("secret-slot-live-p expects 1 argument")
+	}
+	return secretSlotLiveP(nth(0, args))
+}
+
+// Builtin handler for secret-slot-wipe!(slot).
+func xaeBSecretSlotWipe(args any, genv any) any {
+	if (!(alLen(args) == 1)) {
+		xaeRaise("secret-slot-wipe! expects 1 argument")
+	}
+	return secretSlotWipeBang(nth(0, args))
+}
+
+// Builtin handler for secret-slot-aes128-ecb(slot, blk16).
+func xaeBSecretSlotAes128Ecb(args any, genv any) any {
+	if (!(alLen(args) == 2)) {
+		xaeRaise("secret-slot-aes128-ecb expects 2 arguments")
+	}
+	return secretSlotAes128Ecb(nth(0, args), nth(1, args))
+}
+
+// Builtin handler for secret-slot-aes256-ecb(slot, blk16).
+func xaeBSecretSlotAes256Ecb(args any, genv any) any {
+	if (!(alLen(args) == 2)) {
+		xaeRaise("secret-slot-aes256-ecb expects 2 arguments")
+	}
+	return secretSlotAes256Ecb(nth(0, args), nth(1, args))
+}
+
+// Builtin handler for secret-slot-aes128-ecb-into(dst, slot, src, src-off).
+func xaeBSecretSlotAes128EcbInto(args any, genv any) any {
+	if (!(alLen(args) == 4)) {
+		xaeRaise("secret-slot-aes128-ecb-into expects 4 arguments")
+	}
+	return secretSlotAes128EcbInto(nth(0, args), nth(1, args), nth(2, args), nth(3, args))
+}
+
+// Builtin handler for secret-slot-aes256-ecb-into(dst, slot, src, src-off).
+func xaeBSecretSlotAes256EcbInto(args any, genv any) any {
+	if (!(alLen(args) == 4)) {
+		xaeRaise("secret-slot-aes256-ecb-into expects 4 arguments")
+	}
+	return secretSlotAes256EcbInto(nth(0, args), nth(1, args), nth(2, args), nth(3, args))
+}
+
+// Builtin handler for secret-slot-aes128-ecb-u64(slot, src, off).
+func xaeBSecretSlotAes128EcbU64(args any, genv any) any {
+	if (!(alLen(args) == 3)) {
+		xaeRaise("secret-slot-aes128-ecb-u64 expects 3 arguments")
+	}
+	return secretSlotAes128EcbU64(nth(0, args), nth(1, args), nth(2, args))
+}
+
+// Builtin handler for secret-slot-aes128-hp-mask5(slot, src, off).
+func xaeBSecretSlotAes128HpMask5(args any, genv any) any {
+	if (!(alLen(args) == 3)) {
+		xaeRaise("secret-slot-aes128-hp-mask5 expects 3 arguments")
+	}
+	return secretSlotAes128HpMask5(nth(0, args), nth(1, args), nth(2, args))
 }
 
 func init() {

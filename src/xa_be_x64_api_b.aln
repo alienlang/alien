@@ -516,7 +516,7 @@
         ((equal op "call.rt")
          (let ((rtn (if (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
                       (str (xa-air-v-op-arg1 (car args))) "")))
-           (if (and (not (equal rtn "")) (or (xa-be-x64-peep-rt-sv-p rtn) (has rt-m rtn)))
+           (if (and (not (equal rtn "")) (xa-air-ipa-svnm-x64-rt-ok-p rtn rt-m))
              (xa-air-ipa-svnm-local-insts-ok-p insts (fx+ i 1) n mv-m rt-m)
              nil)))
         ;; `l.gc.poll` invokes `rt_gc_entry` -> `rt_gc_run`, which never writes `gs:[224]`.

@@ -1570,25 +1570,7 @@ fn xa_comp_rt_live_w1d_subs(visited: Val, acc: Val, em: Val) -> Val {
     } else {
         cons(acc, em)
     };
-    let s1 = xa_comp_rt_live_from_forms({
-        let da0 = cons(vec![sym("data"), "rt_d_aead_hw_flags", "raw", vec![0, 0, 0, 0, 0, 0, 0, 0]], None);
-        let ds1 = "rt_d_aead_no_hw\tALIEN_NO_HW_AEAD|rt_d_a64_sha2\tALIEN_A64_SHA2|";
-        let da1 = xa_air_rt_parse_str_data_rev(ds1, 0, ds1.len(), da0);
-        let da2 = cons(vec![sym("data"), "rt_d_sha_hw_probed", "raw", vec![0, 0, 0, 0, 0, 0, 0, 0]], da1);
-        let ds3 = "rt_d_aead_bad_key\tAEAD: invalid key length\n|rt_d_aead_bad_nonce\tAEAD: invalid nonce length\n|rt_d_aead_bad_blk\tAES-128-ECB: block must be 16 bytes\n|rt_d_aes256_ecb_bad_key\tAES-256-ECB: key must be 32 bytes\n|rt_d_aes256_ecb_bad_blk\tAES-256-ECB: block must be 16 bytes\n|rt_d_aes128_dec_bad_key\tAES-128-ECB-decrypt: key must be 16 bytes\n|rt_d_aes128_dec_bad_blk\tAES-128-ECB-decrypt: block must be 16 bytes\n|rt_d_aes256_dec_bad_key\tAES-256-ECB-decrypt: key must be 32 bytes\n|rt_d_aes256_dec_bad_blk\tAES-256-ECB-decrypt: block must be 16 bytes\n|rt_d_aes128_cbc_bad_key\tAES-128-CBC-MAC: key must be 16 bytes\n|rt_d_aes128_cbc_bad_iv\tAES-128-CBC-MAC: iv must be 16 bytes\n|rt_d_aes128_cbc_bad_blks\tAES-128-CBC-MAC: blocks length must be a multiple of 16 bytes\n|rt_d_aes128_ctr_bad_key\tAES-128-CTR32BE: key must be 16 bytes\n|rt_d_aes128_ctr_bad_iv\tAES-128-CTR32BE: iv must be 16 bytes\n|rt_d_aead_too_long\tAEAD: plaintext exceeds the per-nonce length limit\n|";
-        let __th_1 = da2;
-        let __th_2 = xa_air_rt_parse_str_data_rev(ds3, 0, ds3.len(), __th_1);
-        let __th_3 = cons(
-            vec![
-                sym("data"),
-                "rt_d_aes_rcon",
-                "raw",
-                vec![1, 2, 4, 8, 16, 32, 64, 128, 27, 54, 0, 0, 0, 0, 0, 0]
-            ],
-            __th_2
-        );
-        reverse(__th_3)
-    }, None, visited, None, head(s0), tail(s0));
+    let s1 = xa_comp_rt_live_from_forms(xa_air_rt_w1d_aead_base_data(), None, visited, None, head(s0), tail(s0));
     let s2 = if (visited.contains_key("rt_d_keccak_rc") ||
             visited.contains_key("rt_d_keccak_bad") ||
             visited.contains_key("rt_d_pqc_hw_flags")) {
@@ -1636,7 +1618,8 @@ fn xa_comp_rt_live_w1d_subs(visited: Val, acc: Val, em: Val) -> Val {
             visited.contains_key("rt_d_cc_bad_key") ||
             visited.contains_key("rt_d_cc_bad_nonce") ||
             visited.contains_key("rt_d_cc_bad_ctr") ||
-            visited.contains_key("rt_d_cc_ctr_ovf")) {
+            visited.contains_key("rt_d_cc_ctr_ovf") ||
+            visited.contains_key("rt_d_hkdf_bad_arg")) {
         xa_comp_rt_live_from_forms(xa_air_rt_w1d_hmac_data(), None, visited, None, head(s7), tail(s7))
     } else {
         s7
@@ -1657,17 +1640,7 @@ fn xa_comp_rt_live_w1d_subs(visited: Val, acc: Val, em: Val) -> Val {
 // local
 fn xa_comp_rt_live_w1d(visited: Val, acc: Val, em: Val) -> Val {
     let s0 = xa_comp_rt_live_w1d_raws(visited, acc, em);
-    let s1 = xa_comp_rt_live_from_forms({
-        let ds0 = "rt_d_msg_not_map\tExpected map\n|rt_d_msg_not_slice\tExpected slice\n|rt_d_msg_depth\tMaximum recursion depth exceeded\n|rt_d_msg_i32_rng\ti32 element out of range (expected -2147483648..2147483647)\n|rt_d_msg_u8_rng\tu8 element out of range (expected 0..255)\n|rt_d_msg_f32add_len\tf32-vec-add length mismatch\n|rt_d_msg_i32add_len\ti32-vec-add length mismatch\n|rt_d_msg_nul\tPath contains interior NUL byte\n|rt_d_msg_map_odd\tmap expects even number of key/value arguments\n|rt_d_fmt_map_pfx\t#<map:|rt_d_fmt_pid_pfx\t#<pid:|rt_d_fmt_fut\t#<future>|rt_d_fmt_f64v_pfx\t#<f64-vec:|rt_d_fmt_i64v_pfx\t#<i64-vec:|rt_d_fmt_f32v_pfx\t#<f32-vec:|rt_d_fmt_i32v_pfx\t#<i32-vec:|rt_d_fmt_u8v_pfx\t#<u8-vec:|rt_d_ef_strbuf\tstrbuf: expected builder, got |rt_d_fmt_gt\t>|rt_d_fmt_squote\t'|rt_d_fmt_dotch\t.|";
-        let da0 = xa_air_rt_parse_str_data_rev(ds0, 0, ds0.len(), None);
-        let da1 = cons(vec![sym("data"), "rt_d_fmt_bar", "string", "|"], da0);
-        let ds2 = "rt_d_fmt_esc_nl\t\\n|";
-        let da2 = xa_air_rt_parse_str_data_rev(ds2, 0, ds2.len(), da1);
-        let da3 = cons(vec![sym("data"), "rt_d_fmt_esc_tab", "string", "\\t"], da2);
-        let ds4 = "rt_d_fmt_esc_cr\t\\r|rt_d_w1d_io\tFile I/O error\n|";
-        let da4 = xa_air_rt_parse_str_data_rev(ds4, 0, ds4.len(), da3);
-        reverse(da4)
-    }, None, visited, None, head(s0), tail(s0));
+    let s1 = xa_comp_rt_live_from_forms(xa_air_rt_w1d_msg_data(), None, visited, None, head(s0), tail(s0));
     xa_comp_rt_live_w1d_subs(visited, head(s1), tail(s1))
 }
 

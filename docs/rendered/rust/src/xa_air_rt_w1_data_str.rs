@@ -4119,251 +4119,45 @@ fn xa_air_rt_w1d_crypto_part_02() -> Val {
 /// nested list, verbatim, spliced back in order by xa-air-rt-w1d-hmac-sha256-raw-form.
 // local
 fn xa_air_rt_w1d_hmac_sha256_raw_piece_1() -> Val {
-    vec![sym("let*"), vec![
-        vec![sym("scratch"), sym("ptr"), vec![sym("alloca"), 288]],
-        vec![sym("shani"), sym("i64"), vec![sym("call"), "rt_w1d_sha256_hw_flag"]]
-    ], vec![
-        sym("if"),
-        vec![sym("=="), sym("klen"), 32],
+    vec![
+        sym("let*"),
         vec![
-            sym("let*"),
+            vec![sym("scratch"), sym("ptr"), vec![sym("alloca"), 288]],
+            vec![sym("shani"), sym("i64"), vec![sym("call"), "rt_w1d_sha256_hw_flag"]]
+        ],
+        vec![
+            sym("call-void"),
+            "rt_w1d_hmac_init_pads",
+            sym("kp"),
+            sym("klen"),
+            vec![sym("ptr+"), sym("scratch"), 32],
+            vec![sym("ptr+"), sym("scratch"), 160]
+        ],
+        vec![
+            sym("let"),
             vec![
-                vec![sym("kptr"), sym("ptr"), vec![sym("i64->ptr"), sym("kp")]],
-                vec![sym("k0"), sym("i64"), vec![sym("load"), sym("i64"), sym("kptr"), 0]],
-                vec![sym("k1"), sym("i64"), vec![sym("load"), sym("i64"), sym("kptr"), 8]],
-                vec![sym("k2"), sym("i64"), vec![sym("load"), sym("i64"), sym("kptr"), 16]],
-                vec![sym("k3"), sym("i64"), vec![sym("load"), sym("i64"), sym("kptr"), 24]],
                 vec![
-                    sym("hcp"),
+                    sym("h0p"),
                     sym("ptr"),
-                    vec![sym("i64->ptr"), vec![sym("val->i64"), vec![sym("data"), "rt_d_hmac_consts"]]]
-                ],
-                vec![
-                    sym("ip16"),
-                    vec![sym("vec"), sym("i8"), 16],
-                    vec![sym("vload"), vec![sym("vec"), sym("i8"), 16], sym("hcp"), 0]
-                ],
-                vec![
-                    sym("op16"),
-                    vec![sym("vec"), sym("i8"), 16],
-                    vec![sym("vload"), vec![sym("vec"), sym("i8"), 16], sym("hcp"), 16]
-                ]
-            ],
-            vec![sym("store"), sym("i64"), sym("scratch"), 32, vec![sym("xor"), sym("k0"), 3906369333256140342]],
-            vec![sym("store"), sym("i64"), sym("scratch"), 40, vec![sym("xor"), sym("k1"), 3906369333256140342]],
-            vec![sym("store"), sym("i64"), sym("scratch"), 48, vec![sym("xor"), sym("k2"), 3906369333256140342]],
-            vec![sym("store"), sym("i64"), sym("scratch"), 56, vec![sym("xor"), sym("k3"), 3906369333256140342]],
-            vec![sym("vstore"), vec![sym("vec"), sym("i8"), 16], sym("scratch"), 64, sym("ip16")],
-            vec![sym("vstore"), vec![sym("vec"), sym("i8"), 16], sym("scratch"), 80, sym("ip16")],
-            vec![
-                sym("store"),
-                sym("i64"),
-                sym("scratch"),
-                160,
-                vec![sym("xor"), sym("k0"), 6655295901103053916]
-            ],
-            vec![
-                sym("store"),
-                sym("i64"),
-                sym("scratch"),
-                168,
-                vec![sym("xor"), sym("k1"), 6655295901103053916]
-            ],
-            vec![
-                sym("store"),
-                sym("i64"),
-                sym("scratch"),
-                176,
-                vec![sym("xor"), sym("k2"), 6655295901103053916]
-            ],
-            vec![
-                sym("store"),
-                sym("i64"),
-                sym("scratch"),
-                184,
-                vec![sym("xor"), sym("k3"), 6655295901103053916]
-            ],
-            vec![sym("vstore"), vec![sym("vec"), sym("i8"), 16], sym("scratch"), 192, sym("op16")],
-            vec![sym("vstore"), vec![sym("vec"), sym("i8"), 16], sym("scratch"), 208, sym("op16")]
-        ],
-        vec![
-            sym("if"),
-            vec![sym("u>"), sym("klen"), 64],
-            vec![
-                sym("progn"),
-                vec![
-                    sym("call-void"),
-                    "rt_sha256_raw",
-                    sym("kp"),
-                    sym("klen"),
-                    vec![sym("+"), vec![sym("ptr->i64"), sym("scratch")], 32]
-                ],
-                vec![
-                    sym("let"),
-                    vec![
-                        vec![sym("k0"), sym("i64"), vec![sym("load"), sym("i64"), sym("scratch"), 32]],
-                        vec![sym("k1"), sym("i64"), vec![sym("load"), sym("i64"), sym("scratch"), 40]],
-                        vec![sym("k2"), sym("i64"), vec![sym("load"), sym("i64"), sym("scratch"), 48]],
-                        vec![sym("k3"), sym("i64"), vec![sym("load"), sym("i64"), sym("scratch"), 56]],
-                        vec![
-                            sym("hcp"),
-                            sym("ptr"),
-                            vec![sym("i64->ptr"), vec![sym("val->i64"), vec![sym("data"), "rt_d_hmac_consts"]]]
-                        ]
-                    ],
-                    vec![sym("store"), sym("i64"), sym("scratch"), 32, vec![sym("xor"), sym("k0"), 3906369333256140342]],
-                    vec![sym("store"), sym("i64"), sym("scratch"), 40, vec![sym("xor"), sym("k1"), 3906369333256140342]],
-                    vec![sym("store"), sym("i64"), sym("scratch"), 48, vec![sym("xor"), sym("k2"), 3906369333256140342]],
-                    vec![sym("store"), sym("i64"), sym("scratch"), 56, vec![sym("xor"), sym("k3"), 3906369333256140342]],
-                    vec![
-                        sym("let"),
-                        vec![
-                            vec![
-                                sym("ip16"),
-                                vec![sym("vec"), sym("i8"), 16],
-                                vec![sym("vload"), vec![sym("vec"), sym("i8"), 16], sym("hcp"), 0]
-                            ],
-                            vec![
-                                sym("op16"),
-                                vec![sym("vec"), sym("i8"), 16],
-                                vec![sym("vload"), vec![sym("vec"), sym("i8"), 16], sym("hcp"), 16]
-                            ]
-                        ],
-                        vec![sym("vstore"), vec![sym("vec"), sym("i8"), 16], sym("scratch"), 64, sym("ip16")],
-                        vec![sym("vstore"), vec![sym("vec"), sym("i8"), 16], sym("scratch"), 80, sym("ip16")],
-                        vec![
-                            sym("store"),
-                            sym("i64"),
-                            sym("scratch"),
-                            160,
-                            vec![sym("xor"), sym("k0"), 6655295901103053916]
-                        ],
-                        vec![
-                            sym("store"),
-                            sym("i64"),
-                            sym("scratch"),
-                            168,
-                            vec![sym("xor"), sym("k1"), 6655295901103053916]
-                        ],
-                        vec![
-                            sym("store"),
-                            sym("i64"),
-                            sym("scratch"),
-                            176,
-                            vec![sym("xor"), sym("k2"), 6655295901103053916]
-                        ],
-                        vec![
-                            sym("store"),
-                            sym("i64"),
-                            sym("scratch"),
-                            184,
-                            vec![sym("xor"), sym("k3"), 6655295901103053916]
-                        ],
-                        vec![sym("vstore"), vec![sym("vec"), sym("i8"), 16], sym("scratch"), 192, sym("op16")],
-                        vec![sym("vstore"), vec![sym("vec"), sym("i8"), 16], sym("scratch"), 208, sym("op16")]
-                    ]
+                    vec![sym("i64->ptr"), vec![sym("val->i64"), vec![sym("data"), "rt_d_sha_h0"]]]
                 ]
             ],
             vec![
-                sym("let"),
-                vec![
-                    vec![sym("kptr"), sym("ptr"), vec![sym("i64->ptr"), sym("kp")]],
-                    vec![sym("ipad"), sym("ptr"), vec![sym("ptr+"), sym("scratch"), 32]],
-                    vec![sym("opad"), sym("ptr"), vec![sym("ptr+"), sym("scratch"), 160]],
-                    vec![sym("k8"), sym("i64"), vec![sym("and"), sym("klen"), -8]],
-                    vec![sym("i"), sym("i64"), 0]
-                ],
-                vec![
-                    sym("while"),
-                    vec![sym("<"), sym("i"), sym("k8")],
-                    vec![
-                        sym("store"),
-                        sym("i64"),
-                        sym("ipad"),
-                        sym("i"),
-                        vec![sym("load"), sym("i64"), sym("kptr"), sym("i")]
-                    ],
-                    vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 8]]
-                ],
-                vec![
-                    sym("let"),
-                    vec![vec![sym("z"), sym("i64"), sym("i")]],
-                    vec![
-                        sym("while"),
-                        vec![sym("<"), sym("z"), 64],
-                        vec![sym("store"), sym("i64"), sym("ipad"), sym("z"), 0],
-                        vec![sym("set!"), sym("z"), vec![sym("+"), sym("z"), 8]]
-                    ]
-                ],
-                vec![
-                    sym("while"),
-                    vec![sym("<"), sym("i"), sym("klen")],
-                    vec![
-                        sym("store"),
-                        sym("i8"),
-                        sym("ipad"),
-                        sym("i"),
-                        vec![sym("load"), sym("i8"), sym("kptr"), sym("i")]
-                    ],
-                    vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 1]]
-                ],
-                vec![
-                    sym("let"),
-                    vec![vec![sym("j"), sym("i64"), 0]],
-                    vec![
-                        sym("while"),
-                        vec![sym("<"), sym("j"), 8],
-                        vec![
-                            sym("let"),
-                            vec![vec![sym("kw"), sym("i64"), vec![sym("loadx"), sym("i64"), sym("ipad"), sym("j"), 8, 0]]],
-                            vec![
-                                sym("storex"),
-                                sym("i64"),
-                                sym("ipad"),
-                                sym("j"),
-                                8,
-                                0,
-                                vec![sym("xor"), sym("kw"), 3906369333256140342]
-                            ],
-                            vec![
-                                sym("storex"),
-                                sym("i64"),
-                                sym("opad"),
-                                sym("j"),
-                                8,
-                                0,
-                                vec![sym("xor"), sym("kw"), 6655295901103053916]
-                            ]
-                        ],
-                        vec![sym("set!"), sym("j"), vec![sym("+"), sym("j"), 1]]
-                    ]
-                ]
+                sym("vstore"),
+                vec![sym("vec"), sym("i8"), 16],
+                sym("scratch"),
+                0,
+                vec![sym("vload"), vec![sym("vec"), sym("i8"), 16], sym("h0p"), 0]
+            ],
+            vec![
+                sym("vstore"),
+                vec![sym("vec"), sym("i8"), 16],
+                sym("scratch"),
+                16,
+                vec![sym("vload"), vec![sym("vec"), sym("i8"), 16], sym("h0p"), 16]
             ]
         ]
-    ], vec![
-        sym("let"),
-        vec![
-            vec![
-                sym("h0p"),
-                sym("ptr"),
-                vec![sym("i64->ptr"), vec![sym("val->i64"), vec![sym("data"), "rt_d_sha_h0"]]]
-            ]
-        ],
-        vec![
-            sym("vstore"),
-            vec![sym("vec"), sym("i8"), 16],
-            sym("scratch"),
-            0,
-            vec![sym("vload"), vec![sym("vec"), sym("i8"), 16], sym("h0p"), 0]
-        ],
-        vec![
-            sym("vstore"),
-            vec![sym("vec"), sym("i8"), 16],
-            sym("scratch"),
-            16,
-            vec![sym("vload"), vec![sym("vec"), sym("i8"), 16], sym("h0p"), 16]
-        ]
-    ]]
+    ]
 }
 
 /// Piece 2 of the oversized `rt_hmac_sha256_raw` routine form: consecutive child forms of one

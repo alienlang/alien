@@ -3298,13 +3298,13 @@ xa_be_a64_leaf_emit_tramp3(CSym, Params0, Cl, General) ->
     end,
     xa_rev_prepend(Entry, xa_append_fast(al_at(Cl, 1), al_cons([lbl, Slow], al_cdr(General)))).
 
-%% Build AArch64 `xa_lf_fast_<c-sym>` MIR: tail branch (<= 6 args) or framed packer for 7 (64B), 9 (80B), 12 (96B).
+%% Build AArch64 `xa_lf_fast_<c-sym>` MIR: tail branch (<= 6 args) or framed packer for 7/8 (64B), 9 (80B), 11/12 (96B).
 % local
 xa_be_a64_leaf_zc_fast_body(CSym, RtZcSym, Nparams) ->
     case (Nparams =< 6) of
         true -> [[lbl, xa_be_leaf_fast_lbl(CSym)], [b, RtZcSym]];
         false ->
-            Fsz = case (Nparams =:= 7) of
+            Fsz = case ((Nparams =:= 7) orelse (Nparams =:= 8)) of
                 true -> 64;
                 false -> case (Nparams =:= 9) of
                     true -> 80;
@@ -3314,25 +3314,45 @@ xa_be_a64_leaf_zc_fast_body(CSym, RtZcSym, Nparams) ->
             D = xa_be_leaf_mk_desc("aarch64", "aapcs64", true, nil, nil, Fsz, nil),
             Pack = case (Nparams =:= 7) of
                 true -> [['stp-off', 0, 1, 31, 0], ['stp-off', 2, 3, 31, 2], ['stp-off', 4, 5, 31, 4], ['str-x', 6, 31, 48]];
-                false -> case (Nparams =:= 9) of
+                false -> case (Nparams =:= 8) of
                     true -> [
                         ['stp-off', 0, 1, 31, 0],
                         ['stp-off', 2, 3, 31, 2],
                         ['stp-off', 4, 5, 31, 4],
-                        ['stp-off', 6, 7, 31, 6],
-                        ['ldr-x', 9, 29, 16],
-                        ['str-x', 9, 31, 64]
+                        ['stp-off', 6, 7, 31, 6]
                     ];
-                    false -> [
-                        ['stp-off', 0, 1, 31, 0],
-                        ['stp-off', 2, 3, 31, 2],
-                        ['stp-off', 4, 5, 31, 4],
-                        ['stp-off', 6, 7, 31, 6],
-                        ['ldp-off', 9, 10, 29, 2],
-                        ['ldp-off', 11, 12, 29, 4],
-                        ['stp-off', 9, 10, 31, 8],
-                        ['stp-off', 11, 12, 31, 10]
-                    ]
+                    false -> case (Nparams =:= 9) of
+                        true -> [
+                            ['stp-off', 0, 1, 31, 0],
+                            ['stp-off', 2, 3, 31, 2],
+                            ['stp-off', 4, 5, 31, 4],
+                            ['stp-off', 6, 7, 31, 6],
+                            ['ldr-x', 9, 29, 16],
+                            ['str-x', 9, 31, 64]
+                        ];
+                        false -> case (Nparams =:= 11) of
+                            true -> [
+                                ['stp-off', 0, 1, 31, 0],
+                                ['stp-off', 2, 3, 31, 2],
+                                ['stp-off', 4, 5, 31, 4],
+                                ['stp-off', 6, 7, 31, 6],
+                                ['ldp-off', 9, 10, 29, 2],
+                                ['ldr-x', 11, 29, 32],
+                                ['stp-off', 9, 10, 31, 8],
+                                ['stp-off', 11, 31, 31, 10]
+                            ];
+                            false -> [
+                                ['stp-off', 0, 1, 31, 0],
+                                ['stp-off', 2, 3, 31, 2],
+                                ['stp-off', 4, 5, 31, 4],
+                                ['stp-off', 6, 7, 31, 6],
+                                ['ldp-off', 9, 10, 29, 2],
+                                ['ldp-off', 11, 12, 29, 4],
+                                ['stp-off', 9, 10, 31, 8],
+                                ['stp-off', 11, 12, 31, 10]
+                            ]
+                        end
+                    end
                 end
             end,
             al_cons([lbl, xa_be_leaf_fast_lbl(CSym)], xa_append_fast(

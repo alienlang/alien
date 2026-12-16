@@ -335,14 +335,15 @@ def xct_uub_ladder(u: int):
         return 65536
     elif (u <= 16777216):
         return 16777216
+    elif (u <= 1073741825):
+        return 1073741825
     elif (u <= 2147483649):
         return 2147483649
     else:
         return None
 
-# Join two optional exclusive unsigned upper bounds (`a`/`b` abstract values, `ua`/`ub` effective `xct-uub-of`).
-# Keeps slot 12 nil when neither side carries an explicit bound (known bits already capture `0|k`), adopts an explicit
-# bound `sb`/`sa` verbatim when it covers the other side's known-bit bound, and ladders distinct explicit bounds.
+# Join two optional exclusive unsigned upper bounds (`a`/`b` abstract values, `ua`/`ub` effective `xct-uub-of`);
+# keeps slot 12 nil when neither carries an explicit bound, adopts a covering bound, and ladders distinct bounds.
 # local
 def xct_uub_join(a, b, ua, ub):
     sa = xct_uub(a)
@@ -823,7 +824,8 @@ def xct_rg_get(c: XaiCfgMap, id: str):
     elif al_equal(id, "cstr"):
         return [None, None, True, "str"]
     elif (al_truthy(xav_str_starts_with_p(id, "g:")) and
-        (al_truthy(xct_const_cell_p(al_sub(id, 2, al_len(id)))) or (not al_truthy(c.get("unkst"))))):
+        (al_truthy(xct_const_cell_p(al_sub(id, 2, al_len(id)))) or
+            (not (al_truthy(c.get("unkst")) or al_truthy(c.get("unkglb")))))):
         return [None, None, True, "obj"]
     else:
         return [True, True, None, "obj"]
@@ -1655,6 +1657,9 @@ def xct_rt_kind(name: str):
         al_equal(name, "rt_b_bytes_hmac_sha1") or
         al_equal(name, "rt_b_bytes_hmac_sha256_mac")):
         return "hmac"
+    elif (al_equal(name, "rt_b_bytes_hkdf_sha256_expand") or
+        al_equal(name, "rt_b_bytes_hkdf_sha256_expand_label")):
+        return "hkdf"
     elif al_equal(name, "rt_b_bytes_sha256_from_midstate"):
         return "sha256-mid"
     elif (al_equal(name, "rt_b_bytes_blake2b") or al_equal(name, "rt_b_bytes_blake2b_param")):
@@ -1692,6 +1697,15 @@ def xct_rt_kind(name: str):
     elif (al_equal(name, "rt_b_secret_slot_aead_open_into") or
         al_equal(name, "rt_fbip_secret_slot_aead_open_into")):
         return "sslot-open-into"
+    elif (al_equal(name, "rt_b_secret_slot_aes128_ecb") or al_equal(name, "rt_b_secret_slot_aes256_ecb")):
+        return "sslot-ecb"
+    elif al_equal(name, "rt_b_secret_slot_aes128_hp_mask5"):
+        return "sslot-ecb-word"
+    elif (al_equal(name, "rt_b_secret_slot_aes128_ecb_into") or
+        al_equal(name, "rt_fbip_secret_slot_aes128_ecb_into") or
+        al_equal(name, "rt_b_secret_slot_aes256_ecb_into") or
+        al_equal(name, "rt_fbip_secret_slot_aes256_ecb_into")):
+        return "sslot-ecb-into"
     elif (al_equal(name, "rt_b_secret_slot_quic_1rtt_seal_into") or
         al_equal(name, "rt_fbip_secret_slot_quic_1rtt_seal_into")):
         return "sslot-quic-seal"
@@ -1739,7 +1753,12 @@ def xct_rt_kind(name: str):
         return "box"
     elif al_equal(name, "rt_aead_hw_probe"):
         return "hw-probe"
-    elif (al_equal(name, "rt_aead_aes128_gcm_hw") or al_equal(name, "rt_aead_aes256_gcm_hw")):
+    elif (al_equal(name, "rt_aead_aes128_ecb_hw") or al_equal(name, "rt_aead_aes256_ecb_hw")):
+        return "zc-ecb-hw"
+    elif (al_equal(name, "rt_aead_aes128_gcm_hw") or
+        al_equal(name, "rt_aead_aes256_gcm_hw") or
+        al_equal(name, "rt_aead_aes128_gcm_fast_hw") or
+        al_equal(name, "rt_aead_aes256_gcm_fast_hw")):
         return "zc-gcm-hw"
     elif (al_equal(name, "rt_aead_chacha20_avx2") or al_equal(name, "rt_aead_chacha20_avx512")):
         return "zc-cc-hw"
@@ -1749,21 +1768,8 @@ def xct_rt_kind(name: str):
         return "zc-cc-xor-hw"
     elif al_equal(name, "rt_sha256_blocks_shani"):
         return "zc-shani"
-    elif (al_equal(name, "rt_ffi_zc_sha256") or
-        al_equal(name, "rt_ffi_zc_hmac_sha256") or
-        al_equal(name, "rt_ffi_zc_chacha20_hp_mask")):
-        return "zc-ffi-hash"
-    elif al_equal(name, "rt_ffi_zc_chacha20_block"):
-        return "zc-ffi-cc7"
-    elif al_equal(name, "rt_ffi_zc_chacha20_xor"):
-        return "zc-ffi-cc9"
-    elif (al_equal(name, "rt_ffi_zc_aes128_gcm_seal") or
-        al_equal(name, "rt_ffi_zc_aes128_gcm_open") or
-        al_equal(name, "rt_ffi_zc_aes256_gcm_seal") or
-        al_equal(name, "rt_ffi_zc_aes256_gcm_open") or
-        al_equal(name, "rt_ffi_zc_chacha20_poly1305_seal") or
-        al_equal(name, "rt_ffi_zc_chacha20_poly1305_open")):
-        return "zc-ffi-aead"
+    elif al_truthy(xav_rt_ffi_zc_public_p(name)):
+        return "zc-ffi"
     elif al_truthy(xct_rt_abort_p(name)):
         return "abort"
     else:
@@ -2512,7 +2518,10 @@ def xct_hash_ln(name: str, a3):
 def xct_rt_apply(c: XaiCfgMap, name: str, args: list[Any], site: str, where: str):
     kind = xct_rt_kind(name)
     if (kind is None):
-        return (c, xct_top(), None)
+        if al_equal(name, "rt_b_secret_slot_aes128_ecb_u64"):
+            return (xct_viol(c, (where + ": " + name + " performs secret-dependent BigInt boxing in rt_w1d_u64_to_val (fail closed)")), xct_top(), None)
+        else:
+            return (c, xct_top(), None)
     elif al_equal(kind, "abort"):
         return (c, None, True)
     elif (al_equal(kind, "len") or al_equal(kind, "at") or al_equal(kind, "bytes")):
@@ -2526,35 +2535,8 @@ def xct_rt_apply(c: XaiCfgMap, name: str, args: list[Any], site: str, where: str
         return xct_rt_unbox(c, xct_arg(args, 0), name, where)
     elif al_equal(kind, "box"):
         return xct_rt_box(c, xct_arg(args, 0), name, where)
-    elif al_equal(kind, "hw-probe"):
-        if (not al_truthy(c.get("rt-mode"))):
-            return (xct_viol(c, (where + ": privileged HW probe " + name + " forbidden outside --ct-rt (fail closed)")), xct_top(), None)
-        else:
-            return (xct_need_pub(c, xct_arg(args, 0), ("argument passed to " + name), where), xct_pub(), True)
-    elif (al_equal(kind, "zc-gcm-hw") or al_equal(kind, "zc-cc-hw")):
-        if (not al_truthy(c.get("rt-mode"))):
-            return (xct_viol(c, (where + ": privileged HW crypto leaf " + name + " forbidden outside --ct-rt (fail closed)")), xct_sec(), None)
-        else:
-            c2, r = xct_rt_zc_aead_hw(c, al_equal(kind, "zc-gcm-hw"), name, args, where)
-            return (c2, r, True)
-    elif (al_equal(kind, "zc-cc-blk-hw") or al_equal(kind, "zc-cc-xor-hw")):
-        if (not al_truthy(c.get("rt-mode"))):
-            return (xct_viol(c, (where + ": privileged HW crypto leaf " + name + " forbidden outside --ct-rt (fail closed)")), xct_sec(), None)
-        else:
-            c2, r = xct_rt_zc_cc_hw(c, al_equal(kind, "zc-cc-xor-hw"), name, args, where)
-            return (c2, r, True)
-    elif al_equal(kind, "zc-shani"):
-        if (not al_truthy(c.get("rt-mode"))):
-            return (xct_viol(c, (where + ": privileged HW crypto leaf " + name + " forbidden outside --ct-rt (fail closed)")), xct_sec(), None)
-        else:
-            c2, r = xct_rt_zc_shani(c, name, args, where)
-            return (c2, r, True)
-    elif (al_equal(kind, "zc-ffi-hash") or
-        al_equal(kind, "zc-ffi-cc7") or
-        al_equal(kind, "zc-ffi-cc9") or
-        al_equal(kind, "zc-ffi-aead")):
-        c2, r = xct_rt_zc_ffi(c, name, args, where)
-        return (c2, r, True)
+    elif al_truthy(xct_rt_zc_kind_p(kind)):
+        return xct_rt_apply_zc(c, kind, name, args, site, where)
     else:
         c2, r = xct_rt_write(c, kind, name, args, site, where)
         return (c2, r, True)
@@ -2632,7 +2614,7 @@ def xct_parse_idx_list(s: str, i: int, acc: int, have: bool, out: list[Any], ovr
     elif (al_truthy(have) and
         (al_num_eq(al_at(s, i), 112) or al_num_eq(al_at(s, i), 80)) and
         (al_wrap((i + 1)) < al_len(s)) and
-        al_num_eq(al_at(s, al_wrap((i + 1))), 61)):
+        (al_num_eq(al_at(s, al_wrap((i + 1))), 61) or al_num_eq(al_at(s, al_wrap((i + 1))), 64))):
         r = xct_parse_span_cap(s, i, acc)
         if (pairp(r) and (not (acc in ovr)) and (not al_truthy(in_out(acc)))):
             return xct_parse_idx_list(s, tail(r), acc, have, out, map_put(ovr, acc, head(r)))
@@ -4068,6 +4050,7 @@ def xct_do_call(c: XaiCfgMap, op: str, args: list[Any], dst: str):
     name = xct_sym_name(head(args))
     avs = xct_opnds(c, tail(args))
     where = xct_where(c)
+    aerr = (xct_rt_air_arity_err(name, xav_list_len(avs)) if stringp(name) else None)
     if (not al_truthy(xct_all_p(avs))):
         return (c, None)
     elif (name is None):
@@ -4084,6 +4067,8 @@ def xct_do_call(c: XaiCfgMap, op: str, args: list[Any], dst: str):
         return (xct_resolve_diz_au(c2, dst, tail(args)), r)
     elif al_equal(name, "rt_x64_wr_slow"):
         return (xct_viol(c, (where + ": direct AIR call to MIR-only private leaf rt_x64_wr_slow (fail closed)")), xct_top())
+    elif (not (aerr is None)):
+        return (xct_viol(c, (where + ": " + aerr)), xct_top())
     else:
         c2, r, handled = xct_rt_apply(c, name, avs, (c.get("fn") + "@" + dst), where)
         if al_truthy(handled):

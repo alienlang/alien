@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 66 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 67 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -451,13 +451,31 @@ def xa_air_m4b_tmpl_data_ins(lut, s, i, j, dict_2, labels):
     else:
         return xa_air_m4b_tmpl_corrupt()
 
+# Emit consecutive 8-byte little-endian signed i64 words from raw byte string `b[p..n)` as `(46 v)` data items.
+# local
+def xa_air_m4b_tmpl_emit_qs(b, p, n, mod):
+    if (p >= n):
+        return mod
+    else:
+        lo = (al_at(b, p) + (256 * (al_at(b, al_wrap((p + 1))) + (256 * (al_at(b, al_wrap((p + 2))) + (256 * al_at(b, al_wrap((p + 3)))))))))
+        b7 = al_at(b, al_wrap((p + 7)))
+        hi = (al_at(b, al_wrap((p + 4))) + (256 * (al_at(b, al_wrap((p + 5))) + (256 * (al_at(b, al_wrap((p + 6))) + (256 * (al_wrap((b7 - 256)) if (b7 >= 128) else b7)))))))
+        return xa_air_m4b_tmpl_emit_qs(b, al_wrap((p + 8)), n, xa_cmod_emit_data([46, (lo + (hi * 4294967296))], mod))
+
 # Append a record's static data items to the module in order, as the live compile does. Returns (i . mod).
 def xa_air_m4b_tmpl_data(lut, s, i, end, dict_2, labels, mod):
     if ((i >= end) or (not al_num_eq(al_at(s, i), 46))):
         return cons(i, mod)
     else:
         j = xa_air_m4b_tmpl_tok_end(s, i, end)
-        return xa_air_m4b_tmpl_data(lut, s, al_wrap((j + 1)), end, dict_2, labels, xa_cmod_emit_data(xa_air_m4b_tmpl_data_ins(lut, s, i, j, dict_2, labels), mod))
+        if ((al_wrap((i + 1)) < j) and al_num_eq(al_at(s, al_wrap((i + 1))), 81)):
+            b = xa_air_m4b_tmpl_bytes(lut, s, al_wrap((i + 2)), j)
+            if (not al_num_eq((al_len(b) & 7), 0)):
+                return xa_air_m4b_tmpl_corrupt()
+            else:
+                return xa_air_m4b_tmpl_data(lut, s, al_wrap((j + 1)), end, dict_2, labels, xa_air_m4b_tmpl_emit_qs(b, 0, al_len(b), mod))
+        else:
+            return xa_air_m4b_tmpl_data(lut, s, al_wrap((j + 1)), end, dict_2, labels, xa_cmod_emit_data(xa_air_m4b_tmpl_data_ins(lut, s, i, j, dict_2, labels), mod))
 
 # Locate the end of the optional dependency token at record offset i.
 def xa_air_m4b_tmpl_skip_deps(s, i, end):

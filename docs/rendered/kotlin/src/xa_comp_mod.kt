@@ -2865,11 +2865,7 @@ private fun xaAirM4bTailCallees(stk: Any?, m: Any?): Any? {
 // True when `nm` is a verified non-closure builtin/inline primitive safe in tail position (never an indirect jump).
 private fun xaAirM4bSafeTailBiP(nm: String, rtM: Any?): Boolean {
     val bi = xaAirLRtBuiltin(nm)
-    return ((pairp(bi) &&
-            (run {
-                val rtn = nth(2L, bi)
-                (xaBeX64PeepRtSvP(rtn) != null || rtM.containsKey(rtn))
-            }) != null) ||
+    return ((pairp(bi) && (xaAirIpaSvnmX64RtOkP(nth(2L, bi), rtM)) != null) ||
         (xaSetHas(
             nm,
             " cons car cdr list vec null not eq equal error + - * / mod = < > <= >= fx+ fx- fx* fx/ fxmod fx= fx< fx> fx<= fx>= f64 f64+ f64- f64* f64/ f64= f64< f64> f64<= f64>= f64p pairp symbolp stringp numberp vecp int str sym sub cat len at put get has nth reverse string-join string-append string-ref char-code-at vec-ref vec-len vec-set i64-vec-ref i32-vec-ref u8-vec-ref f64-vec-ref f32-vec-ref "

@@ -865,8 +865,7 @@ xa_air_ipa_svnm_local_insts_ok_p(Insts, I, N, MvM, RtM) ->
                             true -> al_str(xa_air_v_op_arg1(al_car(Args)));
                             false -> ""
                         end,
-                        case ((not (Rtn =:= "")) andalso
-                            (al_truthy(xa_be_x64_peep_rt_sv_p(Rtn)) orelse maps:is_key(Rtn, RtM))) of
+                        case ((not (Rtn =:= "")) andalso al_truthy(xa_air_ipa_svnm_x64_rt_ok_p(Rtn, RtM))) of
                             true -> xa_air_ipa_svnm_local_insts_ok_p(Insts, al_wrap((I + 1)), N, MvM, RtM);
                             false -> nil
                         end;

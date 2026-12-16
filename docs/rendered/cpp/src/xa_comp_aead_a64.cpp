@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 122 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 124 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -354,6 +354,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] AlVal xa_a64ae_wipe_all_vregs(auto acc);
 [[nodiscard]] AlVal xa_a64ae_wipe_gcm_frame(auto acc);
 [[nodiscard]] AlVal xa_a64ae_wipe_frame(auto acc, auto off, auto n);
+[[nodiscard]] AlVal xa_a64ae_zero_gprs(auto regs, auto acc);
 [[nodiscard]] AlVal xa_a64ae_zero_vregs(auto acc, auto regs);
 
 /// Compact register-argument AArch64 IR builders (thread-last `acc` for `->>`, zero static-quote `.bss` overhead).
@@ -911,8 +912,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
     );
     [[maybe_unused]] const auto _x_th_2 = xa_a64_c4(al_sym("ldr-x"), int64_t{11}, int64_t{15}, int64_t{88}, _x_th_1);
     [[maybe_unused]] const auto _x_th_3 = xa_a64_c4(al_sym("ldr-x"), int64_t{12}, int64_t{15}, int64_t{96}, _x_th_2);
-    [[maybe_unused]] const auto _x_th_4 = xa_a64_c3(al_sym("cmp-i"), int64_t{12}, int64_t{1}, _x_th_3);
-    return xa_a64_c3(al_sym("bcond"), "ne", al_cat(p, "_kdone"), _x_th_4);
+    [[maybe_unused]] const auto _x_th_4 = xa_a64_c4(al_sym("tst-bm"), int64_t{12}, int64_t{0}, int64_t{0}, _x_th_3);
+    return xa_a64_c3(al_sym("bcond"), "eq", al_cat(p, "_kdone"), _x_th_4);
   }();
   const auto a6 = [&]() -> AlVal {
     [[maybe_unused]] const auto _x_th_1 = xa_a64ae_store_keys_base(a5, int64_t{11}, int64_t{64}, int64_t{0}, nr);
@@ -920,7 +921,24 @@ template <typename C> inline auto al_reverse(const C& xs) {
     [[maybe_unused]] const auto _x_th_3 = xa_a64_c4(al_sym("str-q"), int64_t{12}, int64_t{11}, int64_t{320}, _x_th_2);
     [[maybe_unused]] const auto _x_th_4 = xa_a64_c4(al_sym("str-q"), int64_t{13}, int64_t{11}, int64_t{336}, _x_th_3);
     [[maybe_unused]] const auto _x_th_5 = xa_a64_c4(al_sym("str-q"), int64_t{14}, int64_t{11}, int64_t{352}, _x_th_4);
-    return xa_a64_c2(al_sym("lbl"), al_cat(p, "_kdone"), _x_th_5);
+    [[maybe_unused]] const auto _x_th_6 = xa_a64_c3(al_sym("cmp-i"), int64_t{12}, int64_t{3}, _x_th_5);
+    [[maybe_unused]] const auto _x_th_7 = xa_a64_c3(al_sym("bcond"), "ne", al_cat(p, "_kdone"), _x_th_6);
+    [[maybe_unused]] const auto _x_th_8 = xa_a64ae_zero_gprs(
+      sexp(
+        int64_t{1},
+        int64_t{2},
+        int64_t{3},
+        int64_t{4},
+        int64_t{5},
+        int64_t{6},
+        int64_t{7},
+        int64_t{8},
+        int64_t{9}
+      ),
+      _x_th_7
+    );
+    [[maybe_unused]] const auto _x_th_9 = xa_a64_c2(al_sym("b"), al_cat(p, "_ok"), _x_th_8);
+    return xa_a64_c2(al_sym("lbl"), al_cat(p, "_kdone"), _x_th_9);
   }();
   return a6;
 }
@@ -1605,38 +1623,145 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }());
 }
 
-/// Emit `rt_aead_aes128_ecb_hw(x0 = ctx {key, in, out}) -> 0`, wiping the scalar and vector schedule and its frame.
+/// Emit `rt_aead_aes{128,256}_ecb_hw(x0 = ctx {key, in, out, cache_ptr, cache_mode}) -> 0` for `nr` = 10 or 14.
+/// cache_mode: 0 uncached, 1 populate+enc, 2 frameless 16B HIT, 3 init-only, 6 frameless 5B QUIC HP mask HIT.
 // local
-[[nodiscard]] AlVal xa_a64ae_ecb_ir(auto lbl) {
-  const auto a0 = xa_a64ae_expand(
-    [&]() -> AlVal {
-      [[maybe_unused]] const auto _x_th_1 = al_list(al_list(al_sym("lbl"), lbl));
-      [[maybe_unused]] const auto _x_th_2 = xa_a64_c4(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{176}, _x_th_1);
-      return xa_a64_c4(al_sym("ldr-x"), int64_t{11}, int64_t{0}, int64_t{0}, _x_th_2);
-    }(),
-    int64_t{10}
-  );
-  return al_reverse([&]() -> AlVal {
-    [[maybe_unused]] const auto _x_th_1 = xa_a64ae_enc1(
+[[nodiscard]] AlVal xa_a64ae_ecb_nr_ir(auto lbl, auto nr, auto p) {
+  const auto fsz = ((nr == int64_t{14}) ? int64_t{240} : int64_t{176});
+  const auto vlist = [&]() -> AlVal {
+    if (nr == int64_t{14}) {
+      return sexp(
+        int64_t{0},
+        int64_t{16},
+        int64_t{17},
+        int64_t{18},
+        int64_t{19},
+        int64_t{20},
+        int64_t{21},
+        int64_t{22},
+        int64_t{23},
+        int64_t{24},
+        int64_t{25},
+        int64_t{26},
+        int64_t{27},
+        int64_t{28},
+        int64_t{29},
+        int64_t{30}
+      );
+    } else {
+      return sexp(
+        int64_t{0},
+        int64_t{16},
+        int64_t{17},
+        int64_t{18},
+        int64_t{19},
+        int64_t{20},
+        int64_t{21},
+        int64_t{22},
+        int64_t{23},
+        int64_t{24},
+        int64_t{25},
+        int64_t{26}
+      );
+    }
+  }();
+  const auto glist = [&]() -> AlVal {
+    if (nr == int64_t{14}) {
+      return sexp(
+        int64_t{1},
+        int64_t{2},
+        int64_t{3},
+        int64_t{4},
+        int64_t{5},
+        int64_t{6},
+        int64_t{7},
+        int64_t{8},
+        int64_t{9},
+        int64_t{14}
+      );
+    } else {
+      return sexp(int64_t{1}, int64_t{2}, int64_t{3}, int64_t{4}, int64_t{9}, int64_t{14});
+    }
+  }();
+  const auto a0 = [&]() -> AlVal {
+    [[maybe_unused]] const auto _x_th_1 = al_list(al_list(al_sym("lbl"), lbl));
+    [[maybe_unused]] const auto _x_th_2 = xa_a64_c4(al_sym("ldr-x"), int64_t{12}, int64_t{0}, int64_t{32}, _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = xa_a64_c3(al_sym("cmp-i"), int64_t{12}, int64_t{2}, _x_th_2);
+    [[maybe_unused]] const auto _x_th_4 = xa_a64_c3(al_sym("bcond"), "eq", al_cat(p, "_hit"), _x_th_3);
+    [[maybe_unused]] const auto _x_th_5 = xa_a64_c3(al_sym("cmp-i"), int64_t{12}, int64_t{6}, _x_th_4);
+    [[maybe_unused]] const auto _x_th_6 = xa_a64_c3(al_sym("bcond"), "ne", al_cat(p, "_slow"), _x_th_5);
+    [[maybe_unused]] const auto _x_th_7 = xa_a64_c2(al_sym("lbl"), al_cat(p, "_hit"), _x_th_6);
+    [[maybe_unused]] const auto _x_th_8 = xa_a64_c4(al_sym("ldr-x"), int64_t{11}, int64_t{0}, int64_t{24}, _x_th_7);
+    [[maybe_unused]] const auto _x_th_9 = xa_a64_c4(al_sym("ldr-x"), int64_t{13}, int64_t{0}, int64_t{8}, _x_th_8);
+    return xa_a64_c4(al_sym("ldr-q"), int64_t{0}, int64_t{13}, int64_t{0}, _x_th_9);
+  }();
+  const auto a1 = [&]() -> AlVal {
+    [[maybe_unused]] const auto _x_th_1 = xa_a64ae_zero_vregs(
       [&]() -> AlVal {
-        [[maybe_unused]] const auto _x_th_1 = a0;
-        [[maybe_unused]] const auto _x_th_2 = xa_a64_c4(al_sym("ldr-x"), int64_t{12}, int64_t{0}, int64_t{8}, _x_th_1);
-        return xa_a64_c4(al_sym("ldr-q"), int64_t{0}, int64_t{12}, int64_t{0}, _x_th_2);
+        [[maybe_unused]] const auto _x_th_1 = xa_a64ae_enc1(
+          xa_a64ae_load_keys_base(a0, int64_t{11}, int64_t{64}, int64_t{0}, nr),
+          int64_t{0},
+          nr
+        );
+        [[maybe_unused]] const auto _x_th_2 = xa_a64_c4(al_sym("ldr-x"), int64_t{13}, int64_t{0}, int64_t{16}, _x_th_1);
+        [[maybe_unused]] const auto _x_th_3 = xa_a64_c3(al_sym("cmp-i"), int64_t{12}, int64_t{6}, _x_th_2);
+        [[maybe_unused]] const auto _x_th_4 = xa_a64_c3(al_sym("bcond"), "eq", al_cat(p, "_hp5"), _x_th_3);
+        [[maybe_unused]] const auto _x_th_5 = xa_a64_c4(al_sym("str-q"), int64_t{0}, int64_t{13}, int64_t{0}, _x_th_4);
+        [[maybe_unused]] const auto _x_th_6 = xa_a64_c2(al_sym("b"), al_cat(p, "_hret"), _x_th_5);
+        [[maybe_unused]] const auto _x_th_7 = xa_a64_c2(al_sym("lbl"), al_cat(p, "_hp5"), _x_th_6);
+        [[maybe_unused]] const auto _x_th_8 = xa_a64_c4(al_sym("v-umov-d"), int64_t{14}, int64_t{0}, int64_t{0}, _x_th_7);
+        [[maybe_unused]] const auto _x_th_9 = xa_a64_c4(al_sym("str-w"), int64_t{14}, int64_t{13}, int64_t{0}, _x_th_8);
+        [[maybe_unused]] const auto _x_th_10 = xa_a64_c5(al_sym("ubfm"), int64_t{14}, int64_t{14}, int64_t{32}, int64_t{39}, _x_th_9);
+        [[maybe_unused]] const auto _x_th_11 = xa_a64_c4(al_sym("str-b"), int64_t{14}, int64_t{13}, int64_t{4}, _x_th_10);
+        [[maybe_unused]] const auto _x_th_12 = xa_a64_c4(al_sym("movz"), int64_t{14}, int64_t{0}, int64_t{0}, _x_th_11);
+        return xa_a64_c2(al_sym("lbl"), al_cat(p, "_hret"), _x_th_12);
       }(),
-      int64_t{0},
-      int64_t{10}
+      vlist
     );
+    [[maybe_unused]] const auto _x_th_2 = xa_a64_c4(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}, _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = xa_a64_c1(al_sym("ret"), _x_th_2);
+    [[maybe_unused]] const auto _x_th_4 = xa_a64_c2(al_sym("lbl"), al_cat(p, "_slow"), _x_th_3);
+    [[maybe_unused]] const auto _x_th_5 = xa_a64_c4(al_sym("sub-i"), int64_t{31}, int64_t{31}, fsz, _x_th_4);
+    return xa_a64_c4(al_sym("ldr-x"), int64_t{11}, int64_t{0}, int64_t{0}, _x_th_5);
+  }();
+  const auto a2 = [&]() -> AlVal {
+    [[maybe_unused]] const auto _x_th_1 = xa_a64ae_expand(a1, nr);
+    [[maybe_unused]] const auto _x_th_2 = xa_a64_c4(al_sym("ldr-x"), int64_t{12}, int64_t{0}, int64_t{32}, _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = xa_a64_c4(al_sym("tst-bm"), int64_t{12}, int64_t{0}, int64_t{0}, _x_th_2);
+    [[maybe_unused]] const auto _x_th_4 = xa_a64_c3(al_sym("bcond"), "eq", al_cat(p, "_enc"), _x_th_3);
+    return xa_a64_c4(al_sym("ldr-x"), int64_t{11}, int64_t{0}, int64_t{24}, _x_th_4);
+  }();
+  const auto a3 = [&]() -> AlVal {
+    [[maybe_unused]] const auto _x_th_1 = xa_a64ae_store_keys_base(a2, int64_t{11}, int64_t{64}, int64_t{0}, nr);
+    [[maybe_unused]] const auto _x_th_2 = xa_a64_c3(al_sym("cmp-i"), int64_t{12}, int64_t{3}, _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = xa_a64_c3(al_sym("bcond"), "eq", al_cat(p, "_wipe"), _x_th_2);
+    [[maybe_unused]] const auto _x_th_4 = xa_a64_c2(al_sym("lbl"), al_cat(p, "_enc"), _x_th_3);
+    [[maybe_unused]] const auto _x_th_5 = xa_a64_c4(al_sym("ldr-x"), int64_t{12}, int64_t{0}, int64_t{8}, _x_th_4);
+    return xa_a64_c4(al_sym("ldr-q"), int64_t{0}, int64_t{12}, int64_t{0}, _x_th_5);
+  }();
+  return al_reverse([&]() -> AlVal {
+    [[maybe_unused]] const auto _x_th_1 = xa_a64ae_enc1(a3, int64_t{0}, nr);
     [[maybe_unused]] const auto _x_th_2 = xa_a64_c4(al_sym("ldr-x"), int64_t{13}, int64_t{0}, int64_t{16}, _x_th_1);
     [[maybe_unused]] const auto _x_th_3 = xa_a64_c4(al_sym("str-q"), int64_t{0}, int64_t{13}, int64_t{0}, _x_th_2);
-    [[maybe_unused]] const auto _x_th_4 = xa_a64ae_wipe_tail(int64_t{176}, _x_th_3);
-    [[maybe_unused]] const auto _x_th_5 = xa_a64ae_zero_gprs(
-      sexp(int64_t{1}, int64_t{2}, int64_t{3}, int64_t{4}, int64_t{9}),
-      _x_th_4
-    );
-    [[maybe_unused]] const auto _x_th_6 = xa_a64_c4(al_sym("add-i"), int64_t{31}, int64_t{31}, int64_t{176}, _x_th_5);
-    [[maybe_unused]] const auto _x_th_7 = xa_a64_c4(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}, _x_th_6);
-    return xa_a64_c1(al_sym("ret"), _x_th_7);
+    [[maybe_unused]] const auto _x_th_4 = xa_a64_c2(al_sym("lbl"), al_cat(p, "_wipe"), _x_th_3);
+    [[maybe_unused]] const auto _x_th_5 = xa_a64ae_wipe_tail(fsz, _x_th_4);
+    [[maybe_unused]] const auto _x_th_6 = xa_a64ae_zero_gprs(glist, _x_th_5);
+    [[maybe_unused]] const auto _x_th_7 = xa_a64_c4(al_sym("add-i"), int64_t{31}, int64_t{31}, fsz, _x_th_6);
+    [[maybe_unused]] const auto _x_th_8 = xa_a64_c4(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}, _x_th_7);
+    return xa_a64_c1(al_sym("ret"), _x_th_8);
   }());
+}
+
+/// Emit `rt_aead_aes128_ecb_hw(x0 = ctx)` (10 rounds, cache_mode 0/1/2/3).
+// local
+[[nodiscard]] AlVal xa_a64ae_ecb_ir(auto lbl) {
+  return xa_a64ae_ecb_nr_ir(lbl, int64_t{10}, ".La_e128");
+}
+
+/// Emit `rt_aead_aes256_ecb_hw(x0 = ctx)` (14 rounds, cache_mode 0/1/2/3).
+// local
+[[nodiscard]] AlVal xa_a64ae_ecb256_ir(auto lbl) {
+  return xa_a64ae_ecb_nr_ir(lbl, int64_t{14}, ".La_e256");
 }
 
 /// Little-endian 32-bit word of the bytes of `s` at `off..off+3`, zero past the end.
@@ -3784,6 +3909,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
     );
   } else if (al_equal(fname, "rt_aead_aes128_ecb_hw")) {
     return xa_a64ae_ecb_ir(lbl);
+  } else if (al_equal(fname, "rt_aead_aes256_ecb_hw")) {
+    return xa_a64ae_ecb256_ir(lbl);
   } else if (al_equal(fname, "rt_aead_aes_ecb_hw")) {
     return xa_a64ae_ecb_gen_ir(lbl);
   } else if (al_equal(fname, "rt_aead_aes128_cbcmac_hw")) {
