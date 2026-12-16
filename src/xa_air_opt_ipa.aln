@@ -2340,8 +2340,35 @@
          (xa-be-x64-fwd-imm-ovf-loop r1 safe-slot-min defs (map) (map) (cons ins acc) chg))))))
 
 ;; Fold caller spilled-immediate overflow-arg loads directly into `(150 tc-off imm)` before dead-slot-stores runs.
+;; Zero-alloc 2-bit pre-check for `xa-be-x64-fcmp-br-opt` (bit 0) and `xa-be-x64-xs-dep-break` (bit 1).
+(def xa-be-x64-xs-post-mask (xs (m i64)) -> i64
+  (if (or (null xs) (fx= m 3))
+    m
+    (let* ((ins (car xs))
+           (op (car ins))
+           (r1 (cdr xs))
+           (m1 (if (and (fx= (fxand m 1) 0) (fx= op 5) (equal (nth 1 ins) "b")
+                        (pairp r1) (fx= (car (car r1)) 5) (equal (nth 1 (car r1)) "e"))
+                 (fxor m 1) m))
+           (m2 (if (and (fx= (fxand m1 2) 0)
+                        (or (fx= op 92) (fx= op 90) (fx= op 116) (fx= op 117)))
+                 (fxor m1 2) m1)))
+      (xa-be-x64-xs-post-mask r1 m2))))
+
+;; Zero-alloc pre-check: true iff `xs` contains an `(op 2, dst=r11, base=rbp)` immediately followed by an
+;; overflow TC-store `(op 71, off>=512, src=r11)`. Sound superset of `xa-be-x64-fwd-imm-ovf-loop` rewrites.
+(def- xa-be-x64-ovf-has-cand-p (xs) -> bool
+  (if (or (null xs) (null (cdr xs)))
+    nil
+    (let ((ins (car xs)))
+      (if (and (fx= (car ins) 2) (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 5)
+               (let ((nx (car (cdr xs))))
+                 (and (fx= (car nx) 71) (fx>= (nth 1 nx) 512) (fx= (nth 2 nx) 11))))
+        t
+        (xa-be-x64-ovf-has-cand-p (cdr xs))))))
+
 (def xa-be-x64-fwd-imm-ovf-stores (ir safe-slot-min)
-  (if (or (null ir) (fx>= safe-slot-min 0))
+  (if (or (null ir) (fx>= safe-slot-min 0) (not (xa-be-x64-ovf-has-cand-p ir)))
     ir
     (let* ((defs (xa-be-x64-ovf-collect-defs ir (map)))
            (r (xa-be-x64-fwd-imm-ovf-loop ir safe-slot-min defs (map) (map) nil nil)))
