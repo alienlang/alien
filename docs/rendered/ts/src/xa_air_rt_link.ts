@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 118 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 119 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -167,15 +167,15 @@ export function xaAirRtFullDataFormsPal(pal: unknown): unknown {
   );
 }
 
-/** Internal helper assembling merged runtime forms with caller-supplied w1n/w1d/w2s/w2p/pal routine lists (eager or lazy). */
+/** Internal helper assembling merged runtime forms with caller-supplied w1n/w1d/w1s/w2s/w2p/pal routine lists (eager or lazy). */
 // local
-function xaAirRtFullMergedFormsWith(w1nRs: unknown, w1dRs: unknown, w2sRs: unknown, w2pRs: unknown, palRs: unknown): unknown {
+function xaAirRtFullMergedFormsWith(w1nRs: unknown, w1dRs: unknown, w1sRs: unknown, w2sRs: unknown, w2pRs: unknown, palRs: unknown): unknown {
   const dlist = xaAirRtFullDataForms();
   const routineLists = [
     xaAirRtCoreRoutines(),
     w1nRs,
     w1dRs,
-    xaAirRtW1sRoutines(),
+    w1sRs,
     xaAirRtW1fRoutines(),
     xaAirRtW1uRoutines(),
     w2sRs,
@@ -188,12 +188,12 @@ function xaAirRtFullMergedFormsWith(w1nRs: unknown, w1dRs: unknown, w2sRs: unkno
 
 /** Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL. */
 export function xaAirRtFullMergedForms(): unknown {
-  return xaAirRtFullMergedFormsWith(xaAirRtW1nRoutines(), xaAirRtW1dRoutines(), xaAirRtW2sRoutines(), xaAirRtW2pRoutines(), xaAirRtPalRoutines());
+  return xaAirRtFullMergedFormsWith(xaAirRtW1nRoutines(), xaAirRtW1dRoutines(), xaAirRtW1sRoutines(), xaAirRtW2sRoutines(), xaAirRtW2pRoutines(), xaAirRtPalRoutines());
 }
 
-/** Lazy variant keeping w1_num, w1_data_{bytes,aead}, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable. */
+/** Lazy variant keeping w1_num, w1_data, w1_sys, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable. */
 export function xaAirRtFullMergedFormsLazy(): unknown {
-  return xaAirRtFullMergedFormsWith(xaAirRtW1nRoutinesLazy(), xaAirRtW1dRoutinesLazy(), xaAirRtW2sRoutinesLazy(), xaAirRtW2pRoutinesLazy(), xaAirRtPalRoutinesLazy());
+  return xaAirRtFullMergedFormsWith(xaAirRtW1nRoutinesLazy(), xaAirRtW1dRoutinesLazy(), xaAirRtW1sRoutinesLazy(), xaAirRtW2sRoutinesLazy(), xaAirRtW2pRoutinesLazy(), xaAirRtPalRoutinesLazy());
 }
 
 /** Adds the arch-specific hand-assembled trampolines (GC, closure call, try/unwind, clone, JIT, longjmp) to a label map. */
@@ -270,7 +270,7 @@ function xaAirRtFullMergedFormsForOpt(target: unknown, lazyP: unknown): unknown 
       (al_truthy(lazyP) ? xaAirRtW1dRoutinesLazy() : xaAirRtW1dRoutines()),
       xaAirRtW1dAeadNonx64Stubs(),
       xaAirRtW1dModexpNonx64Stubs(),
-      xaAirRtW1sRoutines(),
+      (al_truthy(lazyP) ? xaAirRtW1sRoutinesLazy() : xaAirRtW1sRoutines()),
       xaAirRtW1fRoutines(),
       xaAirRtW1uRoutines(),
       (al_truthy(lazyP) ? xaAirRtW2sRoutinesLazy() : xaAirRtW2sRoutines()),
@@ -1442,8 +1442,9 @@ export function xaAirRtRawBuildMaps(forms: unknown, bodyM: unknown, aliasM: unkn
   return [nth(0n, r), nth(1n, r), nth(2n, r), nth(3n, r)];
 }
 
-/** Computes transitive reachability directly on raw Alien-S v2 routine bodies before lowering. */
-export function xaAirRtRawWorklist(wl: unknown, visited: unknown, aliasM: unknown, bodyM: unknown, target: unknown, bcloTbl: unknown): unknown {
+/** Tail worklist helper threading the lazy-expansion table cache across reachable raw routines. */
+// local
+function xaAirRtRawWorklistLoop(wl: unknown, visited: unknown, aliasM: unknown, bodyM: unknown, target: unknown, bcloTbl: unknown, cache: unknown): unknown {
   if ((wl === null)) {
     return visited;
   } else {
@@ -1451,23 +1452,29 @@ export function xaAirRtRawWorklist(wl: unknown, visited: unknown, aliasM: unknow
     const rest = tail(wl);
     const ch = (stringp(sym_2) ? xaSbGet(sym_2, aliasM) : null);
     if ((ch === null)) {
-      return xaAirRtRawWorklist(rest, visited, aliasM, bodyM, target, bcloTbl);
+      return xaAirRtRawWorklistLoop(rest, visited, aliasM, bodyM, target, bcloTbl, cache);
     } else {
       const cname = tail(ch);
       if ((!(xaSbGet(cname, visited) === null))) {
-        return xaAirRtRawWorklist(rest, visited, aliasM, bodyM, target, bcloTbl);
+        return xaAirRtRawWorklistLoop(rest, visited, aliasM, bodyM, target, bcloTbl, cache);
       } else {
         const visited1 = xaSbPut(cname, true, visited);
         const bh = xaSbGet(cname, bodyM);
-        const refs = (
-          (bh === null)
-            ? null
-            : xaAirRtRawScanBody(xaAirRtW1nExpandLazyBody(tail(bh)), target, bcloTbl, null)
-        );
-        return xaAirRtRawWorklist(xaRevPrepend(refs, rest), visited1, aliasM, bodyM, target, bcloTbl);
+        if ((bh === null)) {
+          return xaAirRtRawWorklistLoop(rest, visited1, aliasM, bodyM, target, bcloTbl, cache);
+        } else {
+          const bc = xaAirRtW1nExpandLazyBodyCached(tail(bh), cache);
+          const refs = xaAirRtRawScanBody(head(bc), target, bcloTbl, null);
+          return xaAirRtRawWorklistLoop(xaRevPrepend(refs, rest), visited1, aliasM, bodyM, target, bcloTbl, tail(bc));
+        }
       }
     }
   }
+}
+
+/** Computes transitive reachability directly on raw Alien-S v2 routine bodies before lowering. */
+export function xaAirRtRawWorklist(wl: unknown, visited: unknown, aliasM: unknown, bodyM: unknown, target: unknown, bcloTbl: unknown): unknown {
+  return xaAirRtRawWorklistLoop(wl, visited, aliasM, bodyM, target, bcloTbl, null);
 }
 
 /** Keeps all static data forms and only the reachable raw routine forms selected by pre-lowering tree shaking. */

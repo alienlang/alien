@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 77 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 78 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1588,6 +1588,21 @@ template <typename C> inline auto al_reverse(const C& xs) {
   return xa_air_rt_w1n_expand_loop(rs, nvec, smap, acc);
 }
 
+/// Return t if any element of parameter list `ps` is a `($x7 ...)` shorthand (zero allocation).
+// local
+[[nodiscard]] AlVal xa_air_rt_w1n_params_has_x7_p(auto ps) {
+  if (al_is_null(ps)) {
+    return nullptr;
+  } else {
+    const auto p = al_head(ps);
+    if (al_is_pair(p) && al_eq(al_head(p), al_sym("$x7"))) {
+      return true;
+    } else {
+      return xa_air_rt_w1n_params_has_x7_p(al_tail(ps));
+    }
+  }
+}
+
 /// Expand any ($x7 x...) shorthand inside a routine parameter list without walking the body.
 // local
 [[nodiscard]] AlVal xa_air_rt_w1n_exp_param_list(auto ps, auto acc) {
@@ -1612,39 +1627,51 @@ template <typename C> inline auto al_reverse(const C& xs) {
   const auto nm = al_head(al_tail(it));
   const auto a2 = al_head(al_tail(al_tail(it)));
   const auto a3 = al_tail(al_tail(al_tail(it)));
-  const auto hdr3 = [&]() -> AlVal {
-    if (al_is_pair(a3) && al_eq(al_head(a3), al_sym("->"))) {
-      const auto rets = al_head(al_tail(a3));
-      const auto r5 = al_tail(al_tail(a3));
-      const auto at = al_if((al_is_pair(r5) && al_is_pair(al_head(r5)) && al_eq(al_head(al_head(r5)), al_sym("attrs"))), [&]() { return al_head(r5); }, [&]() { return nullptr; });
-      return al_list(a2, rets, at);
-    } else if (al_is_int(a2)) {
-      const auto e = xa_air_rt_w1n_num_lookup(a2, nvec);
-      const auto b = al_head(al_tail(e));
-      const auto b2 = al_head(al_tail(al_tail(b)));
-      const auto b3 = al_tail(al_tail(al_tail(b)));
-      const auto raw3 = [&]() -> AlVal {
-        if (al_is_pair(b3) && al_eq(al_head(b3), al_sym("->"))) {
-          const auto r5 = al_tail(al_tail(b3));
-          const auto at = al_if((al_is_pair(r5) && al_is_pair(al_head(r5)) && al_eq(al_head(al_head(r5)), al_sym("attrs"))), [&]() { return al_head(r5); }, [&]() { return nullptr; });
-          return al_list(b2, al_head(al_tail(b3)), at);
-        } else {
-          return al_list(b2, al_list(al_head(b3)), sexp(al_sym("attrs"), al_sym("noguard")));
-        }
-      }();
-      return xa_air_rt_pal_ffi_sub(raw3, xa_air_rt_w1n_zip(al_head(e), al_cons(nm, a3), nullptr));
+  if (al_is_pair(a3) && al_eq(al_head(a3), al_sym("->"))) {
+    const auto rets = al_head(al_tail(a3));
+    const auto r5 = al_tail(al_tail(a3));
+    const auto at = al_if((al_is_pair(r5) && al_is_pair(al_head(r5)) && al_eq(al_head(al_head(r5)), al_sym("attrs"))), [&]() { return al_head(r5); }, [&]() { return nullptr; });
+    const auto ps = al_if(al_truthy(xa_air_rt_w1n_params_has_x7_p(a2)), [&]() { return xa_air_rt_w1n_exp_param_list(a2, nullptr); }, [&]() { return a2; });
+    const auto ltag = al_list(al_sym("xa-lazy-rt"), kind, it);
+    if (al_is_null(at)) {
+      return al_list(al_sym("routine"), nm, ps, al_sym("->"), rets, ltag);
     } else {
-      return al_list(a2, al_list(al_head(a3)), sexp(al_sym("attrs"), al_sym("noguard")));
+      return al_list(al_sym("routine"), nm, ps, al_sym("->"), rets, at, ltag);
     }
-  }();
-  const auto ps = xa_air_rt_w1n_exp_param_list(al_head(hdr3), nullptr);
-  const auto rets = al_head(al_tail(hdr3));
-  const auto at = al_head(al_tail(al_tail(hdr3)));
-  const auto ltag = al_list(al_sym("xa-lazy-rt"), kind, it);
-  if (al_is_null(at)) {
-    return al_list(al_sym("routine"), nm, ps, al_sym("->"), rets, ltag);
   } else {
-    return al_list(al_sym("routine"), nm, ps, al_sym("->"), rets, at, ltag);
+    const auto hdr3 = [&]() -> AlVal {
+      if (al_is_int(a2)) {
+        const auto e = xa_air_rt_w1n_num_lookup(
+          a2,
+          al_if(al_is_null(nvec), [&]() { return AlMap{}; }, [&]() { return nvec; })
+        );
+        const auto b = al_head(al_tail(e));
+        const auto b2 = al_head(al_tail(al_tail(b)));
+        const auto b3 = al_tail(al_tail(al_tail(b)));
+        const auto raw3 = [&]() -> AlVal {
+          if (al_is_pair(b3) && al_eq(al_head(b3), al_sym("->"))) {
+            const auto r5 = al_tail(al_tail(b3));
+            const auto at = al_if((al_is_pair(r5) && al_is_pair(al_head(r5)) && al_eq(al_head(al_head(r5)), al_sym("attrs"))), [&]() { return al_head(r5); }, [&]() { return nullptr; });
+            return al_list(b2, al_head(al_tail(b3)), at);
+          } else {
+            return al_list(b2, al_list(al_head(b3)), sexp(al_sym("attrs"), al_sym("noguard")));
+          }
+        }();
+        return xa_air_rt_pal_ffi_sub(raw3, xa_air_rt_w1n_zip(al_head(e), al_cons(nm, a3), nullptr));
+      } else {
+        return al_list(a2, al_list(al_head(a3)), sexp(al_sym("attrs"), al_sym("noguard")));
+      }
+    }();
+    const auto p0 = al_head(hdr3);
+    const auto ps = al_if(al_truthy(xa_air_rt_w1n_params_has_x7_p(p0)), [&]() { return xa_air_rt_w1n_exp_param_list(p0, nullptr); }, [&]() { return p0; });
+    const auto rets = al_head(al_tail(hdr3));
+    const auto at = al_head(al_tail(al_tail(hdr3)));
+    const auto ltag = al_list(al_sym("xa-lazy-rt"), kind, it);
+    if (al_is_null(at)) {
+      return al_list(al_sym("routine"), nm, ps, al_sym("->"), rets, ltag);
+    } else {
+      return al_list(al_sym("routine"), nm, ps, al_sym("->"), rets, at, ltag);
+    }
   }
 }
 
@@ -1665,7 +1692,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Public helper wrapping compact routine entries as lazy AIR forms using O(1) nmap header lookup.
 [[nodiscard]] AlVal xa_air_rt_w1n_lazy_list(auto rs, auto kind, auto ntbl, auto acc) {
-  const auto nvec = xa_air_rt_w1n_fill_nmap(ntbl, AlMap{});
+  const auto nvec = al_if(al_is_null(ntbl), [&]() { return nullptr; }, [&]() { return xa_air_rt_w1n_fill_nmap(ntbl, AlMap{}); });
   return xa_air_rt_w1n_lazy_loop(rs, kind, nvec, acc);
 }
 

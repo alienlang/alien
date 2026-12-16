@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 77 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 78 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -952,6 +952,21 @@ export function xaAirRtW1nExpandList(rs: unknown, ntbl: unknown, stbl: unknown, 
   return xaAirRtW1nExpandLoop(rs, nvec, smap, acc);
 }
 
+/** Return t if any element of parameter list `ps` is a `($x7 ...)` shorthand (zero allocation). */
+// local
+function xaAirRtW1nParamsHasX7P(ps: unknown): unknown {
+  if ((ps === null)) {
+    return null;
+  } else {
+    const p = head(ps);
+    if ((pairp(p) && al_eq(head(p), sym("$x7")))) {
+      return true;
+    } else {
+      return xaAirRtW1nParamsHasX7P(tail(ps));
+    }
+  }
+}
+
 /** Expand any ($x7 x...) shorthand inside a routine parameter list without walking the body. */
 // local
 function xaAirRtW1nExpParamList(ps: unknown, acc: unknown): unknown {
@@ -973,35 +988,48 @@ function xaAirRtW1nLazyOne(it: unknown, kind: unknown, nvec: unknown): unknown {
   const nm = head(tail(it));
   const a2 = head(tail(tail(it)));
   const a3 = tail(tail(tail(it)));
-  const hdr3 = ((pairp(a3) && al_eq(head(a3), sym("->"))) ? (() => {
+  if ((pairp(a3) && al_eq(head(a3), sym("->")))) {
     const rets = head(tail(a3));
     const r5 = tail(tail(a3));
     const at = ((pairp(r5) && pairp(head(r5)) && al_eq(head(head(r5)), sym("attrs"))) ? head(r5) : null);
-    return [a2, rets, at];
-  })() : (numberp(a2) ? (() => {
-    const e = xaAirRtW1nNumLookup(a2, nvec);
-    const b = head(tail(e));
-    const b2 = head(tail(tail(b)));
-    const b3 = tail(tail(tail(b)));
-    const raw3 = (
-      (pairp(b3) && al_eq(head(b3), sym("->")))
-        ? (() => {
-          const r5 = tail(tail(b3));
-          const at = ((pairp(r5) && pairp(head(r5)) && al_eq(head(head(r5)), sym("attrs"))) ? head(r5) : null);
-          return [b2, head(tail(b3)), at];
-        })()
-        : [b2, [head(b3)], [sym("attrs"), sym("noguard")]]
-    );
-    return xaAirRtPalFfiSub(raw3, xaAirRtW1nZip(head(e), cons(nm, a3), null));
-  })() : [a2, [head(a3)], [sym("attrs"), sym("noguard")]]));
-  const ps = xaAirRtW1nExpParamList(head(hdr3), null);
-  const rets = head(tail(hdr3));
-  const at = head(tail(tail(hdr3)));
-  const ltag = [sym("xa-lazy-rt"), kind, it];
-  if ((at === null)) {
-    return [sym("routine"), nm, ps, sym("->"), rets, ltag];
+    const ps = (al_truthy(xaAirRtW1nParamsHasX7P(a2)) ? xaAirRtW1nExpParamList(a2, null) : a2);
+    const ltag = [sym("xa-lazy-rt"), kind, it];
+    if ((at === null)) {
+      return [sym("routine"), nm, ps, sym("->"), rets, ltag];
+    } else {
+      return [sym("routine"), nm, ps, sym("->"), rets, at, ltag];
+    }
   } else {
-    return [sym("routine"), nm, ps, sym("->"), rets, at, ltag];
+    const hdr3 = (
+      numberp(a2)
+        ? (() => {
+          const e = xaAirRtW1nNumLookup(a2, ((nvec === null) ? new Map() : nvec));
+          const b = head(tail(e));
+          const b2 = head(tail(tail(b)));
+          const b3 = tail(tail(tail(b)));
+          const raw3 = (
+            (pairp(b3) && al_eq(head(b3), sym("->")))
+              ? (() => {
+                const r5 = tail(tail(b3));
+                const at = ((pairp(r5) && pairp(head(r5)) && al_eq(head(head(r5)), sym("attrs"))) ? head(r5) : null);
+                return [b2, head(tail(b3)), at];
+              })()
+              : [b2, [head(b3)], [sym("attrs"), sym("noguard")]]
+          );
+          return xaAirRtPalFfiSub(raw3, xaAirRtW1nZip(head(e), cons(nm, a3), null));
+        })()
+        : [a2, [head(a3)], [sym("attrs"), sym("noguard")]]
+    );
+    const p0 = head(hdr3);
+    const ps = (al_truthy(xaAirRtW1nParamsHasX7P(p0)) ? xaAirRtW1nExpParamList(p0, null) : p0);
+    const rets = head(tail(hdr3));
+    const at = head(tail(tail(hdr3)));
+    const ltag = [sym("xa-lazy-rt"), kind, it];
+    if ((at === null)) {
+      return [sym("routine"), nm, ps, sym("->"), rets, ltag];
+    } else {
+      return [sym("routine"), nm, ps, sym("->"), rets, at, ltag];
+    }
   }
 }
 
@@ -1017,7 +1045,7 @@ function xaAirRtW1nLazyLoop(rs: unknown, kind: unknown, nvec: unknown, acc: unkn
 
 /** Public helper wrapping compact routine entries as lazy AIR forms using O(1) nmap header lookup. */
 export function xaAirRtW1nLazyList(rs: unknown, kind: unknown, ntbl: unknown, acc: unknown): unknown {
-  const nvec = xaAirRtW1nFillNmap(ntbl, new Map());
+  const nvec = ((ntbl === null) ? null : xaAirRtW1nFillNmap(ntbl, new Map()));
   return xaAirRtW1nLazyLoop(rs, kind, nvec, acc);
 }
 

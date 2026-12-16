@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 118 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 119 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_variadic_rt_p/1, xa_air_rt_reg_entry_aliases/3, xa_air_rt_reg_entry_names/3, xa_air_rt_build_fn_lbl_loop/2, xa_air_rt_full_data_forms/0, xa_air_rt_full_data_forms_pal/1, xa_air_rt_full_merged_forms/0, xa_air_rt_full_merged_forms_lazy/0, xa_air_rt_add_tramp_lbls/1, xa_air_rt_target_x64_sysv_p/1, xa_air_rt_target_a64_hw_aead_p/1, xa_air_rt_target_apple_a64_p/1, xa_air_rt_full_merged_forms_for/1, xa_air_rt_full_merged_forms_for_lazy/1, xa_air_rt_full_mod/1, xa_air_rt_full_mod_and_lbl_map/1, xa_air_rt_hdr_lbl_loop/2, xa_air_rt_full_fn_lbl_map/0, xa_air_rt_bclo_add_specs/2, xa_air_rt_bclo_table/0, xa_air_rt_simd_fact/1, xa_air_rt_new_bclo_p/3, xa_air_rt_resolve_clo_lbl/1, xa_air_rt_push_vec_elems/4, xa_air_rt_air_tag_sym_p/1, xa_air_rt_scan_list_bclos/5, xa_air_rt_scan_sexp_bclos/4, xa_air_rt_collect_insts_bclos/6, xa_air_rt_collect_blks_bclos/6, xa_air_rt_collect_fns_bclos/4, xa_air_rt_collect_bclo_refs/2, xa_air_rt_trap_label/1, xa_air_rt_shake_add_clo_ref/2, xa_air_fpx_soft_helper/3, xa_air_rt_shake_fn_refs_inst/2, xa_air_rt_shake_fn_refs_term/2, xa_air_rt_shake_scan_insts/4, xa_air_rt_shake_scan_blks/4, xa_air_rt_shake_scan_mod_fns/2, xa_air_rt_qval_push_elems/3, xa_air_rt_qflags_to_roots/3, xa_air_rt_scan_quos_roots/3, xa_air_rt_scan_mod_data_roots/3, xa_air_rt_scan_fns_immf_p/1, xa_air_rt_shake_collect_entry_names/3, xa_air_rt_shake_reg_attr_aliases/3, xa_air_rt_raw_push_let_inits/2, xa_air_rt_raw_scan_body/4, xa_air_rt_raw_build_maps_and_lbls/6, xa_air_rt_raw_build_maps/5, xa_air_rt_raw_worklist/6, xa_air_rt_raw_filter_forms/3, xa_air_rt_static_target_p/1, xa_air_rt_pal_data_label_set/2, xa_air_rt_pal_ffi_str_p/1, xa_air_rt_pal_nonffi_label_set/2, xa_air_rt_drop_pal_data/4, xa_air_rt_shake_core_roots/0, xa_air_rt_compact_core_roots/0, xa_air_rt_compact_lib_core_roots/0, xa_air_rt_tramp_deps/2, xa_air_rt_standalone_jit_alts/0, xa_air_rt_nonjit_sb_alts/0, xa_air_rt_compact_nopar_alts/0, xa_air_rt_no_flt_except_parse_alts/0, xa_air_rt_no_arena_elf_alts/0, xa_air_rt_zero_stub_alts/0, xa_air_rt_refs_use_apply_p/1, xa_air_rt_r5_split_fns/1]).
 
@@ -87,15 +87,15 @@ xa_air_rt_full_data_forms_pal(Pal) ->
         nil
     ).
 
-%% Internal helper assembling merged runtime forms with caller-supplied w1n/w1d/w2s/w2p/pal routine lists (eager or lazy).
+%% Internal helper assembling merged runtime forms with caller-supplied w1n/w1d/w1s/w2s/w2p/pal routine lists (eager or lazy).
 % local
-xa_air_rt_full_merged_forms_with(W1nRs, W1dRs, W2sRs, W2pRs, PalRs) ->
+xa_air_rt_full_merged_forms_with(W1nRs, W1dRs, W1sRs, W2sRs, W2pRs, PalRs) ->
     Dlist = xa_air_rt_full_data_forms(),
     RoutineLists = [
         xa_air_rt_core_routines(),
         W1nRs,
         W1dRs,
-        xa_air_rt_w1s_routines(),
+        W1sRs,
         xa_air_rt_w1f_routines(),
         xa_air_rt_w1u_routines(),
         W2sRs,
@@ -110,16 +110,18 @@ xa_air_rt_full_merged_forms() ->
     xa_air_rt_full_merged_forms_with(
         xa_air_rt_w1n_routines(),
         xa_air_rt_w1d_routines(),
+        xa_air_rt_w1s_routines(),
         xa_air_rt_w2s_routines(),
         xa_air_rt_w2p_routines(),
         xa_air_rt_pal_routines()
     ).
 
-%% Lazy variant keeping w1_num, w1_data_{bytes,aead}, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
+%% Lazy variant keeping w1_num, w1_data, w1_sys, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
 xa_air_rt_full_merged_forms_lazy() ->
     xa_air_rt_full_merged_forms_with(
         xa_air_rt_w1n_routines_lazy(),
         xa_air_rt_w1d_routines_lazy(),
+        xa_air_rt_w1s_routines_lazy(),
         xa_air_rt_w2s_routines_lazy(),
         xa_air_rt_w2p_routines_lazy(),
         xa_air_rt_pal_routines_lazy()
@@ -195,7 +197,10 @@ xa_air_rt_full_merged_forms_for_opt(Target, LazyP) ->
             end,
             xa_air_rt_w1d_aead_nonx64_stubs(),
             xa_air_rt_w1d_modexp_nonx64_stubs(),
-            xa_air_rt_w1s_routines(),
+            case al_truthy(LazyP) of
+                true -> xa_air_rt_w1s_routines_lazy();
+                false -> xa_air_rt_w1s_routines()
+            end,
             xa_air_rt_w1f_routines(),
             xa_air_rt_w1u_routines(),
             case al_truthy(LazyP) of
@@ -1629,8 +1634,9 @@ xa_air_rt_raw_build_maps(Forms, BodyM, AliasM, Sigs, ErrAcc) ->
     R = xa_air_rt_raw_build_maps_and_lbls(Forms, BodyM, AliasM, Sigs, ErrAcc, #{}),
     [al_nth(0, R), al_nth(1, R), al_nth(2, R), al_nth(3, R)].
 
-%% Computes transitive reachability directly on raw Alien-S v2 routine bodies before lowering.
-xa_air_rt_raw_worklist(Wl, Visited, AliasM, BodyM, Target, BcloTbl) ->
+%% Tail worklist helper threading the lazy-expansion table cache across reachable raw routines.
+% local
+xa_air_rt_raw_worklist_loop(Wl, Visited, AliasM, BodyM, Target, BcloTbl, Cache) ->
     case (Wl =:= nil orelse Wl =:= []) of
         true -> Visited;
         false ->
@@ -1641,22 +1647,36 @@ xa_air_rt_raw_worklist(Wl, Visited, AliasM, BodyM, Target, BcloTbl) ->
                 false -> nil
             end,
             case (Ch =:= nil orelse Ch =:= []) of
-                true -> xa_air_rt_raw_worklist(Rest, Visited, AliasM, BodyM, Target, BcloTbl);
+                true -> xa_air_rt_raw_worklist_loop(Rest, Visited, AliasM, BodyM, Target, BcloTbl, Cache);
                 false ->
                     Cname = al_cdr(Ch),
                     case (not al_null(xa_sb_get(Cname, Visited))) of
-                        true -> xa_air_rt_raw_worklist(Rest, Visited, AliasM, BodyM, Target, BcloTbl);
+                        true -> xa_air_rt_raw_worklist_loop(Rest, Visited, AliasM, BodyM, Target, BcloTbl, Cache);
                         false ->
                             Visited1 = xa_sb_put(Cname, true, Visited),
                             Bh = xa_sb_get(Cname, BodyM),
-                            Refs = case (Bh =:= nil orelse Bh =:= []) of
-                                true -> nil;
-                                false -> xa_air_rt_raw_scan_body(xa_air_rt_w1n_expand_lazy_body(al_cdr(Bh)), Target, BcloTbl, nil)
-                            end,
-                            xa_air_rt_raw_worklist(xa_rev_prepend(Refs, Rest), Visited1, AliasM, BodyM, Target, BcloTbl)
+                            case (Bh =:= nil orelse Bh =:= []) of
+                                true -> xa_air_rt_raw_worklist_loop(Rest, Visited1, AliasM, BodyM, Target, BcloTbl, Cache);
+                                false ->
+                                    Bc = xa_air_rt_w1n_expand_lazy_body_cached(al_cdr(Bh), Cache),
+                                    Refs = xa_air_rt_raw_scan_body(al_car(Bc), Target, BcloTbl, nil),
+                                    xa_air_rt_raw_worklist_loop(
+                                        xa_rev_prepend(Refs, Rest),
+                                        Visited1,
+                                        AliasM,
+                                        BodyM,
+                                        Target,
+                                        BcloTbl,
+                                        al_cdr(Bc)
+                                    )
+                            end
                     end
             end
     end.
+
+%% Computes transitive reachability directly on raw Alien-S v2 routine bodies before lowering.
+xa_air_rt_raw_worklist(Wl, Visited, AliasM, BodyM, Target, BcloTbl) ->
+    xa_air_rt_raw_worklist_loop(Wl, Visited, AliasM, BodyM, Target, BcloTbl, nil).
 
 %% Keeps all static data forms and only the reachable raw routine forms selected by pre-lowering tree shaking.
 xa_air_rt_raw_filter_forms(Forms, Visited, Acc) ->
