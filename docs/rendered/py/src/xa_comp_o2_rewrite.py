@@ -524,18 +524,24 @@ def xa_o2_rw_vec_elem_types(rhs, shad, tenv, mset, ctxinfo):
         return None
 
 # Extends `cvenv` across parallel `let` bindings with sound `(vec ...)` element types for unmutated, non-duplicate bindings.
-def xa_o2_rw_bind_let_cvenv(rbnds, allb, oshad, otenv, ocv, mset, ctxinfo, acc):
+# `bcnt` is either a precomputed O(1) binding-count map (`xa-o2-let-bnd-counts`) or the raw `allb` list.
+def xa_o2_rw_bind_let_cvenv(rbnds, bcnt, oshad, otenv, ocv, mset, ctxinfo, acc):
     if (rbnds is None):
         return acc
     else:
         b = head(rbnds)
         bnm = str(xa_mac_bnd_var(b))
+        dup = (
+            al_bool(((lambda c: (0 if (c is None) else c))(bcnt.get(bnm)) > 1))
+            if mapp(bcnt)
+            else al_bool((xa_o2_bce_count_bnd(bcnt, bnm, 0) > 1))
+        )
         cv = (
             None
-            if ((not (xa_sb_has_p(bnm, mset) is None)) or (xa_o2_bce_count_bnd(allb, bnm, 0) > 1))
+            if ((not (xa_sb_has_p(bnm, mset) is None)) or al_truthy(dup))
             else xa_o2_rw_vec_elem_types(nth(1, b), oshad, otenv, mset, ctxinfo)
         )
-        return xa_o2_rw_bind_let_cvenv(tail(rbnds), allb, oshad, otenv, ocv, mset, ctxinfo, xa_avl_put(bnm, cv, acc))
+        return xa_o2_rw_bind_let_cvenv(tail(rbnds), bcnt, oshad, otenv, ocv, mset, ctxinfo, xa_avl_put(bnm, cv, acc))
 
 # Extends `tenv` across parallel `let` bindings with inferred types of unmutated RHSs.
 def xa_o2_rw_bind_let_tenv(rbnds, otenv, mset, ctxinfo, acc):
@@ -552,18 +558,24 @@ def xa_o2_rw_bind_let_tenv(rbnds, otenv, mset, ctxinfo, acc):
         return xa_o2_rw_bind_let_tenv(tail(rbnds), otenv, mset, ctxinfo, xa_avl_put(bnm, bt, acc))
 
 # Extends `sfenv` across parallel `let` bindings with strict-fixnum proofs for unmutated, non-duplicate bindings.
-def xa_o2_rw_bind_let_sfenv(rbnds, allb, oshad, otenv, osf, mset, ctxinfo, acc):
+# `bcnt` is either a precomputed O(1) binding-count map (`xa-o2-let-bnd-counts`) or the raw `allb` list.
+def xa_o2_rw_bind_let_sfenv(rbnds, bcnt, oshad, otenv, osf, mset, ctxinfo, acc):
     if (rbnds is None):
         return acc
     else:
         b = head(rbnds)
         bnm = str(xa_mac_bnd_var(b))
+        dup = (
+            al_bool(((lambda c: (0 if (c is None) else c))(bcnt.get(bnm)) > 1))
+            if mapp(bcnt)
+            else al_bool((xa_o2_bce_count_bnd(bcnt, bnm, 0) > 1))
+        )
         ok = (
             None
-            if ((not (xa_sb_has_p(bnm, mset) is None)) or (xa_o2_bce_count_bnd(allb, bnm, 0) > 1))
+            if ((not (xa_sb_has_p(bnm, mset) is None)) or al_truthy(dup))
             else xa_o2_rw_strict_fixnum_p(nth(1, b), osf, oshad, otenv, mset, ctxinfo)
         )
-        return xa_o2_rw_bind_let_sfenv(tail(rbnds), allb, oshad, otenv, osf, mset, ctxinfo, xa_avl_put(bnm, (True if al_truthy(ok) else None), acc))
+        return xa_o2_rw_bind_let_sfenv(tail(rbnds), bcnt, oshad, otenv, osf, mset, ctxinfo, xa_avl_put(bnm, (True if al_truthy(ok) else None), acc))
 
 # Bottom-up `-O2` optimizer for parallel `let`: tries SRA, slice sinking, copy prop, CSE, and trap-free DCE
 # per binding.
@@ -794,7 +806,14 @@ def xa_o2_simplify_let_with(hd, bnds, rbnds, renvs, body, mset, globs, shad, ote
             return xa_o2_simplify_letstar_loop(rbnds, renvs, body, None, mset, globs, ctxinfo)
     else:
         bshad = xa_sym_set_add_list(xa_cap_let_names(bnds, None), shad)
-        return xa_o2_simplify_let_loop(bnds, bnds, 0, body, mset, globs, shad, bshad, otenv, osf, ctxinfo, None)
+        if (pairp(bnds) and
+            pairp(tail(bnds)) and
+            pairp(tail(tail(bnds))) and
+            pairp(tail(tail(tail(bnds)))) and
+            pairp(tail(tail(tail(tail(bnds)))))):
+            return xa_o2_simplify_let_fast(bnds, body, mset, globs, shad, bshad, otenv, osf, ctxinfo)
+        else:
+            return xa_o2_simplify_let_loop(bnds, bnds, 0, body, mset, globs, shad, bshad, otenv, osf, ctxinfo, None)
 
 # Explicit-stack list driver for `-O2` bottom-up AST simplification and constructor expansion.
 def xa_o2_rw_list(xs, shad, tenv, sfenv, cvenv, kstk, mset, globs, ctxinfo):
@@ -987,17 +1006,18 @@ def xa_o2_rw_cont(val, kstk, mset, globs, ctxinfo):
             )
             if (btodo is None):
                 rbnds = (None if al_truthy(isstar) else reverse(ndone))
+                bcnt = (None if al_truthy(isstar) else xa_o2_let_bnd_counts(rbnds, {}))
                 fshad = (nshad if al_truthy(isstar) else xa_sym_set_add_list(xa_cap_let_names(rbnds, None), cshad))
                 ftenv = (ntenv if al_truthy(isstar) else xa_o2_rw_bind_let_tenv(rbnds, otenv, mset, ctxinfo, otenv))
                 fsf = (
                     nsf
                     if al_truthy(isstar)
-                    else xa_o2_rw_bind_let_sfenv(rbnds, rbnds, oshad, otenv, osf, mset, ctxinfo, osf)
+                    else xa_o2_rw_bind_let_sfenv(rbnds, bcnt, oshad, otenv, osf, mset, ctxinfo, osf)
                 )
                 fcv = (
                     ncv
                     if al_truthy(isstar)
-                    else xa_o2_rw_bind_let_cvenv(rbnds, rbnds, oshad, otenv, ocv, mset, ctxinfo, ocv)
+                    else xa_o2_rw_bind_let_cvenv(rbnds, bcnt, oshad, otenv, ocv, mset, ctxinfo, ocv)
                 )
                 return xa_o2_rw_list(body, fshad, ftenv, fsf, fcv, cons([9, hd, rbnds, oshad, otenv, osf, ndone, nrenvs], rem), mset, globs, ctxinfo)
             else:

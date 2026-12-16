@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 145 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 165 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_o2_lin_push_seq/5, xa_o2_lin_push_all_nontail/4, xa_o2_lin_push_cond/5, xa_o2_lin_push_case/5, xa_o2_lin_find_cdr_alias/4, xa_o2_lin_other_rhss/4, xa_o2_lin_let/5, xa_o2_lin_letstar/5, xa_o2_lin_self_arg_k/3, xa_o2_lin_push_other_args/6, xa_o2_lin_loop/5, xa_o2_lin_if/9, xa_o2_lin_safe_read_p/4, xa_o2_check_linear_body/6, xa_o2_lin_reads_unshadowed_p/1, xa_o2_lin_init_flags/11, xa_o2_body_mentions_spine/3, xa_o2_body_mentions_tbl_loop/2, xa_o2_fbip_body_mask_loop/3, xa_o2_fresh_spine_p/3, xa_o2_lin_merge_ext/5, xa_o2_lin_record_call/6, xa_o2_lin_scan_loop/4, xa_o2_lin_scan_defuns/3, xa_o2_lin_ops_shadowed_p/1, xa_o2_lin_collect_names/3, xa_o2_lin_finalize/4, xa_o2_fresh_vec_p/3, xa_o2_vlin_push_cond/5, xa_o2_vlin_let_bnds_ok_p/1, xa_o2_vlin_letstar_step/6, xa_o2_vlin_safe_read_push/6, xa_o2_vlin_self_arg_k/4, xa_o2_vlin_loop/6, xa_o2_check_vlin_body/7, xa_o2_vlin_init_flags/11, xa_o2_vlin_merge_ext/5, xa_o2_vlin_merge_self/7, xa_o2_vlin_record_call/7, xa_o2_vlin_scan_loop/4, xa_o2_vlin_scan_defuns/3, xa_lintbl_cons/1, xa_lintbl_vec/1, xa_lintbl_map/1, xa_lintbl_rev/1, xa_lintbl_noalloc/1, xa_lintbl_total/1, xa_lintbl_bce/1, xa_o2_fresh_map_p/3, xa_o2_mlin_push_seq/6, xa_o2_mlin_push_nontail/5, xa_o2_mlin_push_values/5, xa_o2_mlin_push_other_args/6, xa_o2_mlin_push_cond/6, xa_o2_mlin_push_case/6, xa_o2_mlin_letstar_step/7, xa_o2_mlin_safe_read_push/7, xa_o2_join_arg_walk/6, xa_o2_join_form_step/6, xa_o2_join_cond/5, xa_o2_join_case/4, xa_o2_join_let/3, xa_o2_join_bnds_ok_p/2, xa_o2_join_butlast/2, xa_o2_mlin_self_arg_k/4, xa_o2_mlin_loop/6, xa_o2_check_mlin_body/7, xa_o2_mlin_init_flags/11, xa_o2_mlin_merge_ext/5, xa_o2_mlin_merge_self/7, xa_o2_mlin_record_call/7, xa_o2_mlin_scan_loop/4, xa_o2_mlin_scan_defuns/3, xa_o2_rlin_ops_shadowed_p/1, xa_o2_rlin_other_args/4, xa_o2_rlin_rev_of_p/3, xa_o2_rlin_values_split/5, xa_o2_rlin_safe_pred_p/4, xa_o2_rlin_loop/5, xa_o2_check_rlin_body/6, xa_o2_rlin_count_sym/3, xa_o2_rlin_init_flags/10, xa_o2_rlin_push_rhss3/4, xa_o2_rlin_push_cond3/4, xa_o2_rlin_push_case3/4, xa_o2_rlin_scan_letstar/4, xa_o2_rlin_self_pass_p/3, xa_o2_rlin_self_checks/4, xa_o2_rlin_merge_self/7, xa_o2_rlin_record_call/7, xa_o2_rlin_scan_loop/4, xa_o2_rlin_scan_defuns/3, xa_o2_has_raw_struct_loop/1, xa_air_r1_uses_blks/4, xa_air_r1_pure_sink_op_p/1, xa_air_r1_no_val_args_p/2, xa_air_r1_pinned_inst_p/1, xa_air_r1_pinned_uses_var_p/4, xa_air_r1_blk_pinned_uses_p/3, xa_air_r1_prepend_list/2, xa_air_r1_prepend_vec/5, xa_air_r1_sink_apply/7, xa_air_opt_r1_sink_cold_fn/1, xa_air_opt_r1_bce_win_fn/1, xa_air_v_attr_eq_p/3, xa_air_r1_seed_m8_guards/8, xa_air_r1_lt_rec/9, xa_air_r1_lt_imm_ok_p/3, xa_air_opt_sf_edge_lt_ex/8, xa_air_opt_tag0_lim_p/3, xa_air_opt_l_af_bmask_info/5, xa_air_opt_l_af_bmask_emit/8, xa_air_uiv2_sub_hiv/5, xa_air_uiv2_hoist_inv_cmp/12, xa_air_uiv2_collect_fix_ops/4]).
+-export([xa_o2_lin_push_seq/5, xa_o2_lin_push_all_nontail/4, xa_o2_lin_push_cond/5, xa_o2_lin_push_case/5, xa_o2_lin_find_cdr_alias/4, xa_o2_lin_other_rhss/4, xa_o2_lin_let/5, xa_o2_lin_letstar/5, xa_o2_lin_self_arg_k/3, xa_o2_lin_push_other_args/6, xa_o2_lin_loop/5, xa_o2_lin_if/9, xa_o2_lin_safe_read_p/4, xa_o2_check_linear_body/6, xa_o2_lin_reads_unshadowed_p/1, xa_o2_lin_init_flags/11, xa_o2_body_mentions_spine/3, xa_o2_body_mentions_tbl_loop/2, xa_o2_fbip_body_mask_loop/3, xa_o2_fresh_spine_p/3, xa_o2_lin_merge_ext/5, xa_o2_lin_record_call/6, xa_o2_lin_scan_loop/4, xa_o2_lin_scan_defuns/3, xa_o2_lin_ops_shadowed_p/1, xa_o2_lin_collect_names/3, xa_o2_lin_finalize/4, xa_o2_fresh_vec_p/3, xa_o2_vlin_push_cond/5, xa_o2_vlin_let_bnds_ok_p/1, xa_o2_vlin_letstar_step/6, xa_o2_vlin_safe_read_push/6, xa_o2_vlin_self_arg_k/4, xa_o2_vlin_loop/6, xa_o2_check_vlin_body/7, xa_o2_vlin_init_flags/11, xa_o2_vlin_merge_ext/5, xa_o2_vlin_merge_self/7, xa_o2_vlin_record_call/7, xa_o2_vlin_scan_loop/4, xa_o2_vlin_scan_defuns/3, xa_lintbl_cons/1, xa_lintbl_vec/1, xa_lintbl_map/1, xa_lintbl_rev/1, xa_lintbl_noalloc/1, xa_lintbl_total/1, xa_lintbl_bce/1, xa_o2_fresh_map_p/3, xa_o2_mlin_push_seq/6, xa_o2_mlin_push_nontail/5, xa_o2_mlin_push_values/5, xa_o2_mlin_push_other_args/6, xa_o2_mlin_push_cond/6, xa_o2_mlin_push_case/6, xa_o2_mlin_letstar_step/7, xa_o2_mlin_safe_read_push/7, xa_o2_join_arg_walk/6, xa_o2_join_form_step/6, xa_o2_join_cond/5, xa_o2_join_case/4, xa_o2_join_let/3, xa_o2_join_bnds_ok_p/2, xa_o2_join_butlast/2, xa_o2_mlin_self_arg_k/4, xa_o2_mlin_loop/6, xa_o2_check_mlin_body/7, xa_o2_mlin_init_flags/11, xa_o2_mlin_merge_ext/5, xa_o2_mlin_merge_self/7, xa_o2_mlin_record_call/7, xa_o2_mlin_scan_loop/4, xa_o2_mlin_scan_defuns/3, xa_o2_rlin_ops_shadowed_p/1, xa_o2_rlin_other_args/4, xa_o2_rlin_rev_of_p/3, xa_o2_rlin_values_split/5, xa_o2_rlin_safe_pred_p/4, xa_o2_rlin_loop/5, xa_o2_check_rlin_body/6, xa_o2_rlin_count_sym/3, xa_o2_rlin_init_flags/10, xa_o2_rlin_push_rhss3/4, xa_o2_rlin_push_cond3/4, xa_o2_rlin_push_case3/4, xa_o2_rlin_scan_letstar/4, xa_o2_rlin_self_pass_p/3, xa_o2_rlin_self_checks/4, xa_o2_rlin_merge_self/7, xa_o2_rlin_record_call/7, xa_o2_rlin_scan_loop/4, xa_o2_rlin_scan_defuns/3, xa_o2_has_raw_struct_loop/1, xa_air_r1_uses_blks/4, xa_air_r1_pure_sink_op_p/1, xa_air_r1_no_val_args_p/2, xa_air_r1_pinned_inst_p/1, xa_air_r1_pinned_uses_var_p/4, xa_air_r1_blk_pinned_uses_p/3, xa_air_r1_prepend_list/2, xa_air_r1_prepend_vec/5, xa_air_r1_sink_apply/7, xa_air_opt_r1_sink_cold_fn/1, xa_air_opt_r1_bce_win_fn/1, xa_air_v_attr_eq_p/3, xa_air_r1_seed_m8_guards/8, xa_air_r1_lt_rec/9, xa_air_r1_lt_imm_ok_p/3, xa_air_opt_sf_edge_lt_ex/8, xa_air_opt_tag0_lim_p/3, xa_air_opt_l_af_bmask_info/5, xa_air_opt_l_af_bmask_emit/8, xa_air_uiv2_sub_hiv/5, xa_air_uiv2_hoist_inv_cmp/12, xa_air_uiv2_collect_fix_ops/4, xa_o2_let_bnd_counts/2, xa_o2_simplify_let_fast/9]).
 
 %% Pushes a sequence onto the FBIP linear-spine verifier stack, passing `tail` only to the final expression.
 xa_o2_lin_push_seq(Xs, Tail, Active, Shad, Stk) ->
@@ -5023,6 +5023,1096 @@ xa_air_uiv2_collect_fix_ops(Iv, I, N, M) ->
             end
     end.
 
+%% Count occurrences of each bound variable name in parallel `let` binding list `bnds` in O(N).
+% !unique: M: !map, -> !map
+% -spec xa_o2_let_bnd_counts(any(), map()) -> map().
+xa_o2_let_bnd_counts(Bnds, M) ->
+    case (Bnds =:= nil orelse Bnds =:= []) of
+        true -> M;
+        false ->
+            B0 = al_car(Bnds),
+            case (al_null((is_list(B0) andalso B0 =/= [])) orelse
+                al_null(al_pairp(al_cdr(B0))) orelse
+                al_null(is_atom(xa_mac_bnd_var(B0)))) of
+                true -> xa_o2_let_bnd_counts(al_cdr(Bnds), M);
+                false ->
+                    Bnm = al_str(xa_mac_bnd_var(B0)),
+                    C = maps:get(Bnm, M, nil),
+                    xa_o2_let_bnd_counts(
+                        al_cdr(Bnds),
+                        al_put(M, Bnm, case (C =:= nil orelse C =:= []) of
+                            true -> 1;
+                            false -> al_wrap((C + 1))
+                        end)
+                    )
+            end
+    end.
+
+%% True when `nm` occurs more than once in `bcnt`, or occurs at all when `nm != self`.
+% local
+xa_o2_let_other_in_bcnt_p(Bcnt, Self, Nm) ->
+    C = maps:get(Nm, Bcnt, nil),
+    case (not (C =:= nil orelse C =:= [])) of
+        true ->
+            case (Nm =:= Self) of
+                true -> (C > 1);
+                false -> true
+            end;
+        false -> nil
+    end.
+
+%% True when no watched variable in `ws` (other than `self`) is bound by the enclosing parallel `let` (`bcnt`).
+% local
+xa_o2_let_watched_clean_p(Ws, Self, Bcnt) ->
+    case (Ws =:= nil orelse Ws =:= []) of
+        true -> true;
+        false -> case al_truthy(xa_o2_let_other_in_bcnt_p(Bcnt, Self, al_car(Ws))) of
+            true -> nil;
+            false -> xa_o2_let_watched_clean_p(al_cdr(Ws), Self, Bcnt)
+        end
+    end.
+
+%% Build forward list of booleans `spure[k]` (true when every binding RHS strictly after `k` is trap-free pure).
+% local
+xa_o2_let_suffix_pure(Rbnds, CurPure, Shad, Acc) ->
+    case (Rbnds =:= nil orelse Rbnds =:= []) of
+        true -> Acc;
+        false ->
+            Rhs = al_nth(1, al_car(Rbnds)),
+            P1 = case al_truthy(CurPure) of true -> xa_o2_trapfree_pure_p(Rhs, Shad); false -> nil end,
+            xa_o2_let_suffix_pure(al_cdr(Rbnds), P1, Shad, al_cons(CurPure, Acc))
+    end.
+
+%% Single-pass O(N) collector building `(avail . cpenv)` for parallel `let` top-down body copy-prop and CSE.
+% local
+xa_o2_let_td_scan(Bnds, Sffi, Cex, Bcnt, Avail, Cpenv, Mset, Globs, Shad, Otenv, Ctxinfo) ->
+    case (Bnds =:= nil orelse Bnds =:= []) of
+        true -> al_cons(Avail, Cpenv);
+        false ->
+            B = al_car(Bnds),
+            Bnm = al_str(xa_mac_bnd_var(B)),
+            Rhs = al_nth(1, B),
+            Keep = case al_pairp(al_car(B)) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xa_o2_let_other_in_bcnt_p(Bcnt, Bnm, Bnm)
+            end,
+            Rnm = case al_truthy(Keep) of
+                true -> nil;
+                false -> xa_o2_copy_prop_sym_name(Rhs)
+            end,
+            CpOk = case (Keep =:= nil orelse Keep =:= []) of
+                true ->
+                    case al_null(xa_o2_uniq_sym_p(Rhs, Ctxinfo)) of
+                        true ->
+                            case al_null(xa_sb_has_p(Bnm, Mset)) of
+                                true ->
+                                    case al_truthy(xa_o2_copy_prop_rhs_p(Rhs, Bnm, Mset, Globs, xa_sb_has_p("t", Shad), Shad)) of
+                                        true ->
+                                            ((Rnm =:= nil orelse Rnm =:= []) orelse
+                                                (not al_truthy(xa_o2_let_other_in_bcnt_p(Bcnt, Bnm, Rnm))));
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            Cpenv1 = case al_truthy(CpOk) of
+                true -> al_put(Cpenv, Bnm, al_vec([Rhs, 0, Rnm, 0]));
+                false -> Cpenv
+            end,
+            Ck = case (al_truthy(Keep) orelse al_truthy(CpOk) orelse (al_len(Cex) =:= 0)) of
+                true -> nil;
+                false -> xa_o2_cse_flat_key(Rhs)
+            end,
+            Watched = case ((Ck =:= nil orelse Ck =:= []) orelse
+                (not maps:is_key(Ck, Cex)) orelse
+                maps:is_key(Ck, Avail) orelse
+                (Bnm =:= "nil") orelse
+                (Bnm =:= "t") orelse
+                (not al_null(xa_sb_has_p(Bnm, Mset))) orelse
+                (not al_null(xa_sb_get(string:lowercase(Bnm), Globs)))) of
+                true -> nil;
+                false ->
+                    Opname = al_str(al_car(Rhs)),
+                    Args = al_cdr(Rhs),
+                    Argc = xa_list_len(Args),
+                    case ((Opname =:= Bnm) orelse
+                        al_null(xa_o2_cse_op_ok_p(Opname, Args, Argc, Shad, Otenv, Mset, Ctxinfo)) orelse
+                        ((not (Ctxinfo =:= nil orelse Ctxinfo =:= [])) andalso
+                            (not al_null(xa_sb_get_val(Opname, al_nth(1, Ctxinfo)))) andalso
+                            ((Sffi =:= nil orelse Sffi =:= []) orelse al_truthy(al_car(Sffi))))) of
+                        true -> nil;
+                        false ->
+                            Ai = xa_o2_cse_args_info(Args, Bnm, Otenv, Shad, Mset, Globs, [Bnm, Opname]),
+                            case ((not (Ai =:= nil orelse Ai =:= [])) andalso
+                                al_truthy(xa_o2_let_watched_clean_p(al_cdr(Ai), Bnm, Bcnt))) of
+                                true -> al_cdr(Ai);
+                                false -> nil
+                            end
+                    end
+            end,
+            xa_o2_let_td_scan(
+                al_cdr(Bnds),
+                case (Sffi =:= nil orelse Sffi =:= []) of
+                    true -> nil;
+                    false -> al_cdr(Sffi)
+                end,
+                Cex,
+                Bcnt,
+                case (Watched =:= nil orelse Watched =:= []) of
+                    true -> Avail;
+                    false -> al_put(Avail, Ck, [Bnm, Rhs, xa_o2_cse_td_snap(Watched, #{}, nil)])
+                end,
+                Cpenv1,
+                Mset,
+                Globs,
+                Shad,
+                Otenv,
+                Ctxinfo
+            )
+    end.
+
+%% Explicit-stack symbol collector building an O(1)-lookup `!map` of all existing symbols in scope for batch SRA.
+% local
+xa_o2_sra_used_map_loop(Stk, Acc) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> Acc;
+        false ->
+            X = al_car(Stk),
+            Rem = al_cdr(Stk),
+            case is_atom(X) of
+                true -> xa_o2_sra_used_map_loop(Rem, al_put(Acc, al_str(X), true));
+                false -> case (is_list(X) andalso X =/= []) of
+                    true -> xa_o2_sra_used_map_loop([al_car(X) | al_cons(al_cdr(X), Rem)], Acc);
+                    false -> xa_o2_sra_used_map_loop(Rem, Acc)
+                end
+            end
+    end.
+
+%% Allocates a fresh `__sra_<ctr>` temporary symbol disjoint from `used` (`!map`), `eshad`, `funs`, and `globs`.
+% local
+% -spec xa_o2_sra_fresh_sym_m(integer(), any(), any(), any(), any()) -> any().
+xa_o2_sra_fresh_sym_m(Ctr, Used, Eshad, Funs, Globs) ->
+    Nm = ("__sra_" ++ al_str(Ctr)),
+    case (maps:is_key(Nm, Used) orelse
+        (not al_null(xa_sb_has_p(Nm, Eshad))) orelse
+        (not al_null(xa_sb_get(Nm, Funs))) orelse
+        (not al_null(xa_sb_get(Nm, Globs))) orelse
+        (not al_null(xa_sb_get(string:lowercase(Nm), Globs)))) of
+        true -> xa_o2_sra_fresh_sym_m(al_wrap((Ctr + 1)), Used, Eshad, Funs, Globs);
+        false -> [al_sym(Nm) | al_cons(al_wrap((Ctr + 1)), al_put(Used, Nm, true))]
+    end.
+
+%% Allocates one `__sra_<n>` binding per element in `elems`, threading `(ctr, used)` monotonically in O(1) amortized.
+% local
+% -spec xa_o2_sra_mk_syms_m(any(), integer(), any(), any(), any(), any(), any(), any()) -> any().
+xa_o2_sra_mk_syms_m(Elems, Ctr, Used, Eshad, Funs, Globs, SymsAcc, RevBnds) ->
+    case (Elems =:= nil orelse Elems =:= []) of
+        true -> [lists:reverse(SymsAcc), RevBnds, Ctr, Used];
+        false ->
+            Fr = xa_o2_sra_fresh_sym_m(Ctr, Used, Eshad, Funs, Globs),
+            S = al_car(Fr),
+            Nctr = al_car(al_cdr(Fr)),
+            Nused = al_cdr(al_cdr(Fr)),
+            xa_o2_sra_mk_syms_m(
+                al_cdr(Elems),
+                Nctr,
+                Nused,
+                Eshad,
+                Funs,
+                Globs,
+                al_cons(S, SymsAcc),
+                al_cons([S, al_car(Elems)], RevBnds)
+            )
+    end.
+
+%% Single-pass O(|body|) non-escape validator for all parallel-`let` SRA candidates in `cands` (`vname -> spec`).
+% local
+xa_o2_sra_batch_check(Stk, Cands) ->
+    case ((Stk =:= nil orelse Stk =:= []) orelse (al_len(Cands) =:= 0)) of
+        true -> Cands;
+        false ->
+            It = al_car(Stk),
+            Rem = al_cdr(Stk),
+            Expr = al_nth(0, It),
+            Imm = al_nth(1, It),
+            Op = al_nth(2, It),
+            InLam = al_nth(3, It),
+            case is_atom(Expr) of
+                true -> Nm = al_str(Expr),
+                xa_o2_sra_batch_check(
+                    Rem,
+                    case (maps:is_key(Nm, Cands) andalso al_null(xa_sb_has_p(Nm, Imm))) of
+                        true -> maps:remove(Nm, Cands);
+                        false -> Cands
+                    end
+                );
+                false -> case al_null((is_list(Expr) andalso Expr =/= [])) of
+                    true -> xa_o2_sra_batch_check(Rem, Cands);
+                    false -> Hd = al_car(Expr),
+                    Args = al_cdr(Expr),
+                    case al_null(is_atom(Hd)) of
+                        true -> xa_o2_sra_batch_check(xa_o2_tf_push_xs(Expr, Imm, Op, InLam, Rem), Cands);
+                        false ->
+                            Hn = al_str(Hd),
+                            case ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit")) of
+                                true -> xa_o2_sra_batch_check(Rem, Cands);
+                                false -> case (maps:is_key(Hn, Cands) andalso al_null(xa_sb_has_p(Hn, Imm))) of
+                                    true -> xa_o2_sra_batch_check(xa_o2_tf_push_xs(Args, Imm, Op, InLam, Rem), maps:remove(Hn, Cands));
+                                    false -> case (Hn =:= "lambda") of
+                                        true -> case (al_null((is_list(Args) andalso Args =/= [])) orelse al_null(xa_o2_sc_all_syms_p(al_car(Args)))) of
+                                            true -> #{};
+                                            false ->
+                                                Nimm = xa_sym_set_add_list(al_car(Args), Imm),
+                                                Nop = xa_sym_set_add_list(al_car(Args), Op),
+                                                xa_o2_sra_batch_check(xa_o2_tf_push_xs(al_cdr(Args), Nimm, Nop, true, Rem), Cands)
+                                        end;
+                                        false -> case (Hn =:= "let") of
+                                            true -> case (al_null((is_list(Args) andalso Args =/= [])) orelse
+                                                al_null(al_pairp(al_cdr(Args))) orelse
+                                                al_null(xa_o2_sc_let_bnds_ok_p(al_car(Args)))) of
+                                                true -> #{};
+                                                false ->
+                                                    Bnds = al_car(Args),
+                                                    Bnames = xa_cap_let_names(Bnds, nil),
+                                                    Nimm_1 = xa_sym_set_add_list(Bnames, Imm),
+                                                    Nop_1 = xa_sym_set_add_list(Bnames, Op),
+                                                    S1 = xa_o2_tf_push_xs(al_cdr(Args), Nimm_1, Nop_1, InLam, Rem),
+                                                    xa_o2_sra_batch_check(xa_o2_tf_push_xs(xa_o2_collect_rhss(Bnds, nil), Imm, Op, InLam, S1), Cands)
+                                            end;
+                                            false -> case (Hn =:= "let*") of
+                                                true -> case (al_null((is_list(Args) andalso Args =/= [])) orelse al_null(al_pairp(al_cdr(Args)))) of
+                                                    true -> #{};
+                                                    false ->
+                                                        Lr = xa_o2_sra_letstar_chk(al_car(Args), al_cdr(Args), Imm, Op, InLam, Rem),
+                                                        case (Lr =:= nil orelse Lr =:= []) of
+                                                            true -> #{};
+                                                            false -> xa_o2_sra_batch_check(al_cdr(Lr), Cands)
+                                                        end
+                                                end;
+                                                false -> case (Hn =:= "mv-let") of
+                                                    true -> case (al_null((is_list(Args) andalso Args =/= [])) orelse
+                                                        al_null(al_pairp(al_cdr(Args))) orelse
+                                                        al_null(al_pairp(al_cdr(al_cdr(Args)))) orelse
+                                                        al_null(xa_o2_sc_all_syms_p(al_car(Args)))) of
+                                                        true -> #{};
+                                                        false ->
+                                                            Nimm_2 = xa_sym_set_add_list(al_car(Args), Imm),
+                                                            Nop_2 = xa_sym_set_add_list(al_car(Args), Op),
+                                                            S1_1 = xa_o2_tf_push_xs(al_cdr(al_cdr(Args)), Nimm_2, Nop_2, InLam, Rem),
+                                                            xa_o2_sra_batch_check(al_cons([al_nth(1, Args), Imm, Op, InLam], S1_1), Cands)
+                                                    end;
+                                                    false -> case (Hn =:= "cond") of
+                                                        true -> xa_o2_sra_batch_check(xa_o2_sra_push_cond_chk(Args, Imm, Op, InLam, Rem), Cands);
+                                                        false -> case (Hn =:= "case") of
+                                                            true -> case (al_null((is_list(Args) andalso Args =/= [])) orelse al_null(al_pairp(al_cdr(Args)))) of
+                                                                true -> #{};
+                                                                false ->
+                                                                    xa_o2_sra_batch_check(
+                                                                        al_cons([al_car(Args), Imm, Op, InLam], xa_o2_sra_push_case_chk(al_cdr(Args), Imm, Op, InLam, Rem)),
+                                                                        Cands
+                                                                    )
+                                                            end;
+                                                            false -> case (Hn =:= "__xa_setq") of
+                                                                true -> case (al_null((is_list(Args) andalso Args =/= [])) orelse
+                                                                    al_null(is_atom(al_car(Args))) orelse
+                                                                    al_null(al_pairp(al_cdr(Args)))) of
+                                                                    true -> #{};
+                                                                    false ->
+                                                                        Sn = al_str(al_car(Args)),
+                                                                        C1 = case (maps:is_key(Sn, Cands) andalso al_null(xa_sb_has_p(Sn, Imm))) of
+                                                                            true -> maps:remove(Sn, Cands);
+                                                                            false -> Cands
+                                                                        end,
+                                                                        xa_o2_sra_batch_check(xa_o2_tf_push_xs(al_cdr(Args), Imm, Op, InLam, Rem), C1)
+                                                                end;
+                                                                false -> Argc = xa_list_len(Args),
+                                                                A0 = case (is_list(Args) andalso Args =/= []) of
+                                                                    true -> al_car(Args);
+                                                                    false -> nil
+                                                                end,
+                                                                A0n = case is_atom(A0) of
+                                                                    true -> al_str(A0);
+                                                                    false -> nil
+                                                                end,
+                                                                Sp = case ((not (A0n =:= nil orelse A0n =:= [])) andalso
+                                                                    (InLam =:= nil orelse InLam =:= []) andalso
+                                                                    al_null(xa_sb_has_p(A0n, Imm))) of
+                                                                    true -> maps:get(A0n, Cands, nil);
+                                                                    false -> nil
+                                                                end,
+                                                                case ((not (Sp =:= nil orelse Sp =:= [])) andalso
+                                                                    (Hn =:= "if") andalso
+                                                                    ((Argc =:= 2) orelse (Argc =:= 3))) of
+                                                                    true -> xa_o2_sra_batch_check(xa_o2_tf_push_xs(al_cdr(Args), Imm, Op, InLam, Rem), Cands);
+                                                                    false -> case ((not (Sp =:= nil orelse Sp =:= [])) andalso
+                                                                        al_null(xa_o2_shadowed_p(Hn, Op)) andalso
+                                                                        al_truthy(xa_o2_sra_valid_read_p(al_nth(0, Sp), al_nth(1, Sp), al_nth(2, Sp), al_nth(2, Sp), Hn, Args, Argc))) of
+                                                                        true -> xa_o2_sra_batch_check(Rem, Cands);
+                                                                        false -> xa_o2_sra_batch_check(xa_o2_tf_push_xs(Args, Imm, Op, InLam, Rem), Cands)
+                                                                    end
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                    end
+                end
+            end
+    end.
+
+%% Explicit-stack list driver for single-pass batch SRA rewriting across `sra-env` (`vname -> (kind minidx nlen syms)`).
+% local
+xa_o2_sra_batch_rw_list(Xs, Imm, Op, Kstk, SraEnv) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> xa_o2_sra_batch_rw_cont(nil, Kstk, SraEnv);
+        false -> xa_o2_sra_batch_rw_eval(al_car(Xs), Imm, Op, al_cons([0, nil, al_cdr(Xs), Imm, Op], Kstk), SraEnv)
+    end.
+
+%% Explicit-stack batch SRA rewriter processing `case` clause bodies.
+% local
+xa_o2_sra_batch_rw_clauses(Cls, Imm, Op, Kstk, SraEnv) ->
+    case (Cls =:= nil orelse Cls =:= []) of
+        true -> xa_o2_sra_batch_rw_cont(nil, Kstk, SraEnv);
+        false ->
+            Cl0 = al_car(Cls),
+            xa_o2_sra_batch_rw_list(
+                al_cdr(Cl0),
+                Imm,
+                Op,
+                al_cons([4, nil, al_cdr(Cls), al_car(Cl0), Imm, Op], Kstk),
+                SraEnv
+            )
+    end.
+
+%% Explicit-stack batch SRA rewriter threading shadow sets across `let*` bindings and body.
+% local
+xa_o2_sra_batch_rw_letstar(Bnds, Body, Imm, Op, Kstk, SraEnv) ->
+    case (Bnds =:= nil orelse Bnds =:= []) of
+        true -> xa_o2_sra_batch_rw_list(Body, Imm, Op, al_cons([1, ['let*', nil]], Kstk), SraEnv);
+        false ->
+            B0 = al_car(Bnds),
+            xa_o2_sra_batch_rw_eval(
+                al_nth(1, B0),
+                Imm,
+                Op,
+                al_cons([2, 'let*', nil, al_cdr(Bnds), Body, al_car(B0), Imm, Op, true], Kstk),
+                SraEnv
+            )
+    end.
+
+%% Single-pass O(|body|) batch SRA AST rewriter replacing field reads and `(if v ...)` tests for all `sra-env` vars.
+% local
+xa_o2_sra_batch_rw_eval(Expr, Imm, Op, Kstk, SraEnv) ->
+    case al_null((is_list(Expr) andalso Expr =/= [])) of
+        true -> xa_o2_sra_batch_rw_cont(Expr, Kstk, SraEnv);
+        false ->
+            Hd = al_car(Expr),
+            Args = al_cdr(Expr),
+            case al_null(is_atom(Hd)) of
+                true -> xa_o2_sra_batch_rw_list(Expr, Imm, Op, Kstk, SraEnv);
+                false ->
+                    Hn = al_str(Hd),
+                    case ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit")) of
+                        true -> xa_o2_sra_batch_rw_cont(Expr, Kstk, SraEnv);
+                        false ->
+                            Argc = xa_list_len(Args),
+                            A0 = case (is_list(Args) andalso Args =/= []) of
+                                true -> al_car(Args);
+                                false -> nil
+                            end,
+                            A0n = case is_atom(A0) of
+                                true -> al_str(A0);
+                                false -> nil
+                            end,
+                            Ent = case ((not (A0n =:= nil orelse A0n =:= [])) andalso al_null(xa_sb_has_p(A0n, Imm))) of
+                                true -> maps:get(A0n, SraEnv, nil);
+                                false -> nil
+                            end,
+                            case ((not (Ent =:= nil orelse Ent =:= [])) andalso
+                                al_null(xa_o2_shadowed_p(Hn, Op)) andalso
+                                al_truthy(xa_o2_sra_valid_read_p(
+                                    al_nth(0, Ent),
+                                    al_nth(1, Ent),
+                                    al_nth(2, Ent),
+                                    al_nth(2, Ent),
+                                    Hn,
+                                    Args,
+                                    Argc
+                                ))) of
+                                true -> xa_o2_sra_batch_rw_cont(
+                                    xa_o2_sra_repl_val(Hn, Args, al_nth(0, Ent), al_nth(2, Ent), al_nth(3, Ent)),
+                                    Kstk,
+                                    SraEnv
+                                );
+                                false -> case ((not (Ent =:= nil orelse Ent =:= [])) andalso
+                                    (Hn =:= "if") andalso
+                                    ((Argc =:= 2) orelse (Argc =:= 3))) of
+                                    true -> xa_o2_sra_batch_rw_list(al_cdr(Args), Imm, Op, al_cons([1, ['if', [quote, true]]], Kstk), SraEnv);
+                                    false -> case (Hn =:= "let") of
+                                        true -> Bnds = al_car(Args),
+                                        case (Bnds =:= nil orelse Bnds =:= []) of
+                                            true -> xa_o2_sra_batch_rw_list(al_cdr(Args), Imm, Op, al_cons([1, [Hd, nil]], Kstk), SraEnv);
+                                            false ->
+                                                B0 = al_car(Bnds),
+                                                xa_o2_sra_batch_rw_eval(
+                                                    al_nth(1, B0),
+                                                    Imm,
+                                                    Op,
+                                                    al_cons([2, Hd, nil, al_cdr(Bnds), al_cdr(Args), al_car(B0), Imm, Op, nil], Kstk),
+                                                    SraEnv
+                                                )
+                                        end;
+                                        false -> case (Hn =:= "let*") of
+                                            true -> xa_o2_sra_batch_rw_letstar(al_car(Args), al_cdr(Args), Imm, Op, Kstk, SraEnv);
+                                            false -> case (Hn =:= "cond") of
+                                                true -> case (Args =:= nil orelse Args =:= []) of
+                                                    true -> xa_o2_sra_batch_rw_cont([Hd], Kstk, SraEnv);
+                                                    false ->
+                                                        xa_o2_sra_batch_rw_list(
+                                                            al_car(Args),
+                                                            Imm,
+                                                            Op,
+                                                            [[3, nil, al_cdr(Args), Imm, Op] | al_cons([1, [Hd]], Kstk)],
+                                                            SraEnv
+                                                        )
+                                                end;
+                                                false -> case (Hn =:= "case") of
+                                                    true -> xa_o2_sra_batch_rw_eval(
+                                                        al_car(Args),
+                                                        Imm,
+                                                        Op,
+                                                        al_cons([5, Hd, al_cdr(Args), Imm, Op], Kstk),
+                                                        SraEnv
+                                                    );
+                                                    false -> case (Hn =:= "mv-let") of
+                                                        true -> Vars = al_car(Args),
+                                                        Nimm = xa_sym_set_add_list(Vars, Imm),
+                                                        Nop = xa_sym_set_add_list(Vars, Op),
+                                                        xa_o2_sra_batch_rw_eval(
+                                                            al_nth(1, Args),
+                                                            Imm,
+                                                            Op,
+                                                            al_cons([8, Vars, al_cdr(al_cdr(Args)), Nimm, Nop], Kstk),
+                                                            SraEnv
+                                                        );
+                                                        false -> case (Hn =:= "lambda") of
+                                                            true -> Nimm_1 = xa_sym_set_add_list(al_car(Args), Imm),
+                                                            Nop_1 = xa_sym_set_add_list(al_car(Args), Op),
+                                                            xa_o2_sra_batch_rw_list(al_cdr(Args), Nimm_1, Nop_1, al_cons([1, [Hd, al_car(Args)]], Kstk), SraEnv);
+                                                            false -> case (Hn =:= "__xa_setq") of
+                                                                true -> xa_o2_sra_batch_rw_list(al_cdr(Args), Imm, Op, al_cons([1, [Hd, al_car(Args)]], Kstk), SraEnv);
+                                                                false -> xa_o2_sra_batch_rw_list(Args, Imm, Op, al_cons([1, [Hd]], Kstk), SraEnv)
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                    end
+            end
+    end.
+
+%% Continuation handler for `xa-o2-sra-batch-rw-eval` rebuilding rewritten forms after batch scalar replacement.
+% local
+xa_o2_sra_batch_rw_cont(Val, Kstk, SraEnv) ->
+    case (Kstk =:= nil orelse Kstk =:= []) of
+        true -> Val;
+        false ->
+            Fr = al_car(Kstk),
+            Rem = al_cdr(Kstk),
+            Fk = al_car(Fr),
+            case (Fk =:= 0) of
+                true -> Ndone = al_cons(Val, al_nth(1, Fr)),
+                Todo = al_nth(2, Fr),
+                case (Todo =:= nil orelse Todo =:= []) of
+                    true -> xa_o2_sra_batch_rw_cont(lists:reverse(Ndone), Rem, SraEnv);
+                    false ->
+                        xa_o2_sra_batch_rw_eval(
+                            al_car(Todo),
+                            al_nth(3, Fr),
+                            al_nth(4, Fr),
+                            al_cons([0, Ndone, al_cdr(Todo), al_nth(3, Fr), al_nth(4, Fr)], Rem),
+                            SraEnv
+                        )
+                end;
+                false -> case (Fk =:= 1) of
+                    true -> xa_o2_sra_batch_rw_cont(xa_append_fast(al_nth(1, Fr), Val), Rem, SraEnv);
+                    false -> case (Fk =:= 2) of
+                        true -> Hd = al_nth(1, Fr),
+                        Vsym = al_nth(5, Fr),
+                        Ndone_1 = al_cons([Vsym, Val], al_nth(2, Fr)),
+                        Btodo = al_nth(3, Fr),
+                        Body = al_nth(4, Fr),
+                        Cimm = al_nth(6, Fr),
+                        Cop = al_nth(7, Fr),
+                        Isstar = al_nth(8, Fr),
+                        Bnm = al_str(xa_mac_bnd_var([Vsym, nil])),
+                        Nimm = case al_truthy(Isstar) of
+                            true -> xa_avl_put(Bnm, true, Cimm);
+                            false -> Cimm
+                        end,
+                        Nop = case al_truthy(Isstar) of
+                            true -> xa_avl_put(Bnm, true, Cop);
+                            false -> Cop
+                        end,
+                        case (Btodo =:= nil orelse Btodo =:= []) of
+                            true ->
+                                Rbnds = lists:reverse(Ndone_1),
+                                Bnames = xa_cap_let_names(Rbnds, nil),
+                                Fimm = case al_truthy(Isstar) of
+                                    true -> Nimm;
+                                    false -> xa_sym_set_add_list(Bnames, Cimm)
+                                end,
+                                Fop = case al_truthy(Isstar) of
+                                    true -> Nop;
+                                    false -> xa_sym_set_add_list(Bnames, Cop)
+                                end,
+                                xa_o2_sra_batch_rw_list(Body, Fimm, Fop, al_cons([1, [Hd, Rbnds]], Rem), SraEnv);
+                            false ->
+                                Bn = al_car(Btodo),
+                                xa_o2_sra_batch_rw_eval(
+                                    al_nth(1, Bn),
+                                    Nimm,
+                                    Nop,
+                                    al_cons([2, Hd, Ndone_1, al_cdr(Btodo), Body, al_car(Bn), Nimm, Nop, Isstar], Rem),
+                                    SraEnv
+                                )
+                        end;
+                        false -> case (Fk =:= 3) of
+                            true -> Ndone_2 = al_cons(Val, al_nth(1, Fr)),
+                            Todo_1 = al_nth(2, Fr),
+                            case (Todo_1 =:= nil orelse Todo_1 =:= []) of
+                                true -> xa_o2_sra_batch_rw_cont(lists:reverse(Ndone_2), Rem, SraEnv);
+                                false ->
+                                    xa_o2_sra_batch_rw_list(
+                                        al_car(Todo_1),
+                                        al_nth(3, Fr),
+                                        al_nth(4, Fr),
+                                        al_cons([3, Ndone_2, al_cdr(Todo_1), al_nth(3, Fr), al_nth(4, Fr)], Rem),
+                                        SraEnv
+                                    )
+                            end;
+                            false -> case (Fk =:= 4) of
+                                true -> Ndone_3 = al_cons(al_cons(al_nth(3, Fr), Val), al_nth(1, Fr)),
+                                Todo_2 = al_nth(2, Fr),
+                                case (Todo_2 =:= nil orelse Todo_2 =:= []) of
+                                    true -> xa_o2_sra_batch_rw_cont(lists:reverse(Ndone_3), Rem, SraEnv);
+                                    false ->
+                                        Nxt = al_car(Todo_2),
+                                        xa_o2_sra_batch_rw_list(
+                                            al_cdr(Nxt),
+                                            al_nth(4, Fr),
+                                            al_nth(5, Fr),
+                                            al_cons([4, Ndone_3, al_cdr(Todo_2), al_car(Nxt), al_nth(4, Fr), al_nth(5, Fr)], Rem),
+                                            SraEnv
+                                        )
+                                end;
+                                false -> case (Fk =:= 5) of
+                                    true -> xa_o2_sra_batch_rw_clauses(
+                                        al_nth(2, Fr),
+                                        al_nth(3, Fr),
+                                        al_nth(4, Fr),
+                                        al_cons([1, [al_nth(1, Fr), Val]], Rem),
+                                        SraEnv
+                                    );
+                                    false -> xa_o2_sra_batch_rw_list(
+                                        al_nth(2, Fr),
+                                        al_nth(3, Fr),
+                                        al_nth(4, Fr),
+                                        al_cons([1, ['mv-let', al_nth(1, Fr), Val]], Rem),
+                                        SraEnv
+                                    )
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Single-pass O(N) pre-filter: drops unused trap-free pure/copy-prop bindings BEFORE SRA and collects SRA candidates.
+% local
+xa_o2_let_filter_cands(Bnds, Bcnt, Fvs, Mset, Globs, Shad, Otenv, Osf, Ctxinfo, Kept, LiveCands, DeadSra) ->
+    case (Bnds =:= nil orelse Bnds =:= []) of
+        true -> [lists:reverse(Kept), LiveCands, DeadSra];
+        false ->
+            B = al_car(Bnds),
+            Vname = al_str(xa_mac_bnd_var(B)),
+            Rhs = al_nth(1, B),
+            Keep = case al_pairp(al_car(B)) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xa_o2_let_other_in_bcnt_p(Bcnt, Vname, Vname)
+            end,
+            UsedP = maps:is_key(Vname, Fvs),
+            MutP = (not al_null(xa_sb_has_p(Vname, Mset))),
+            Rnm = case (al_truthy(Keep) orelse al_truthy(UsedP) orelse al_truthy(MutP)) of
+                true -> nil;
+                false -> xa_o2_copy_prop_sym_name(Rhs)
+            end,
+            DeadPure = case (Keep =:= nil orelse Keep =:= []) of
+                true ->
+                    case (not al_truthy(UsedP)) of
+                        true ->
+                            case (not al_truthy(MutP)) of
+                                true ->
+                                    case case al_null(xa_o2_uniq_sym_p(Rhs, Ctxinfo)) of
+                                        true ->
+                                            case al_truthy(xa_o2_copy_prop_rhs_p(Rhs, Vname, Mset, Globs, xa_sb_has_p("t", Shad), Shad)) of
+                                                true ->
+                                                    ((Rnm =:= nil orelse Rnm =:= []) orelse
+                                                        (not al_truthy(xa_o2_let_other_in_bcnt_p(Bcnt, Vname, Rnm))));
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end of
+                                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                        _ ->
+                                            xa_o2_tf_pure_in_p(Rhs, Shad, Otenv, Osf, Mset, Ctxinfo)
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            case al_truthy(DeadPure) of
+                true ->
+                    xa_o2_let_filter_cands(
+                        al_cdr(Bnds),
+                        Bcnt,
+                        Fvs,
+                        Mset,
+                        Globs,
+                        Shad,
+                        Otenv,
+                        Osf,
+                        Ctxinfo,
+                        Kept,
+                        LiveCands,
+                        DeadSra
+                    );
+                false ->
+                    Sp = case (al_truthy(Keep) orelse al_truthy(MutP)) of
+                        true -> nil;
+                        false -> xa_o2_sra_rhs_spec(Rhs, Shad, Otenv, Mset, Ctxinfo)
+                    end,
+                    case (Sp =:= nil orelse Sp =:= []) of
+                        true -> xa_o2_let_filter_cands(
+                            al_cdr(Bnds),
+                            Bcnt,
+                            Fvs,
+                            Mset,
+                            Globs,
+                            Shad,
+                            Otenv,
+                            Osf,
+                            Ctxinfo,
+                            al_cons(B, Kept),
+                            LiveCands,
+                            DeadSra
+                        );
+                        false -> case al_truthy(UsedP) of
+                            true -> xa_o2_let_filter_cands(
+                                al_cdr(Bnds),
+                                Bcnt,
+                                Fvs,
+                                Mset,
+                                Globs,
+                                Shad,
+                                Otenv,
+                                Osf,
+                                Ctxinfo,
+                                al_cons(B, Kept),
+                                al_put(LiveCands, Vname, Sp),
+                                DeadSra
+                            );
+                            false -> xa_o2_let_filter_cands(
+                                al_cdr(Bnds),
+                                Bcnt,
+                                Fvs,
+                                Mset,
+                                Globs,
+                                Shad,
+                                Otenv,
+                                Osf,
+                                Ctxinfo,
+                                al_cons(B, Kept),
+                                LiveCands,
+                                al_put(DeadSra, Vname, Sp)
+                            )
+                        end
+                    end
+            end
+    end.
+
+%% Single-pass O(N) binder expansion replacing approved SRA candidates with monotonically fresh `__sra_*` bindings.
+% local
+% -spec xa_o2_let_expand_sra(any(), any(), any(), integer(), any(), any(), any(), any(), any(), any()) -> any().
+xa_o2_let_expand_sra(Bnds, OkLive, DeadSra, Ctr, Used, Bshad, Funs, Globs, SraEnv, Kept) ->
+    case (Bnds =:= nil orelse Bnds =:= []) of
+        true -> al_cons(lists:reverse(Kept), SraEnv);
+        false ->
+            B = al_car(Bnds),
+            Vname = al_str(xa_mac_bnd_var(B)),
+            Lsp = maps:get(Vname, OkLive, nil),
+            Dsp = case (Lsp =:= nil orelse Lsp =:= []) of
+                true -> maps:get(Vname, DeadSra, nil);
+                false -> nil
+            end,
+            Sp = case (not (Lsp =:= nil orelse Lsp =:= [])) of
+                true -> Lsp;
+                false -> Dsp
+            end,
+            case (Sp =:= nil orelse Sp =:= []) of
+                true ->
+                    xa_o2_let_expand_sra(
+                        al_cdr(Bnds),
+                        OkLive,
+                        DeadSra,
+                        Ctr,
+                        Used,
+                        Bshad,
+                        Funs,
+                        Globs,
+                        SraEnv,
+                        al_cons(B, Kept)
+                    );
+                false ->
+                    Mk = xa_o2_sra_mk_syms_m(al_nth(3, Sp), Ctr, Used, Bshad, Funs, Globs, nil, nil),
+                    Syms = al_nth(0, Mk),
+                    RevBnds = al_nth(1, Mk),
+                    Nctr = al_nth(2, Mk),
+                    Nused = al_nth(3, Mk),
+                    Env1 = case (Lsp =:= nil orelse Lsp =:= []) of
+                        true -> SraEnv;
+                        false -> al_put(SraEnv, Vname, [al_nth(0, Sp), al_nth(1, Sp), al_nth(2, Sp), Syms])
+                    end,
+                    xa_o2_let_expand_sra(
+                        al_cdr(Bnds),
+                        OkLive,
+                        DeadSra,
+                        Nctr,
+                        Nused,
+                        Bshad,
+                        Funs,
+                        Globs,
+                        Env1,
+                        xa_append_fast(RevBnds, Kept)
+                    )
+            end
+    end.
+
+%% O(N + |body|) pre-DCE + batched parallel-`let` SRA driver reusing one occupied-name `!map` and monotonic counter.
+% local
+xa_o2_let_pre_dce_sra(Bnds, Bcnt, Fvs, Mset, Globs, Shad, Bshad, Otenv, Osf, Ctxinfo, Body) ->
+    Fl = xa_o2_let_filter_cands(Bnds, Bcnt, Fvs, Mset, Globs, Shad, Otenv, Osf, Ctxinfo, nil, #{}, #{}),
+    Kbnds = al_nth(0, Fl),
+    LiveCands = al_nth(1, Fl),
+    DeadSra = al_nth(2, Fl),
+    case ((al_len(LiveCands) =:= 0) andalso (al_len(DeadSra) =:= 0)) of
+        true -> [Kbnds, Body, nil];
+        false ->
+            OkLive = case (al_len(LiveCands) =:= 0) of
+                true -> #{};
+                false -> xa_o2_sra_batch_check(xa_o2_tf_push_xs(Body, nil, Bshad, nil, nil), LiveCands)
+            end,
+            case ((al_len(OkLive) =:= 0) andalso (al_len(DeadSra) =:= 0)) of
+                true -> [Kbnds, Body, nil];
+                false ->
+                    Used = xa_o2_sra_used_map_loop([Body, Bnds], #{}),
+                    Funs = case (Ctxinfo =:= nil orelse Ctxinfo =:= []) of
+                        true -> nil;
+                        false -> al_nth(1, Ctxinfo)
+                    end,
+                    Ex = xa_o2_let_expand_sra(Kbnds, OkLive, DeadSra, 0, Used, Bshad, Funs, Globs, #{}, nil),
+                    Nbnds = al_car(Ex),
+                    SraEnv = al_cdr(Ex),
+                    Nbody = case (al_len(SraEnv) =:= 0) of
+                        true -> Body;
+                        false -> xa_o2_sra_batch_rw_list(Body, nil, Bshad, nil, SraEnv)
+                    end,
+                    [Nbnds, Nbody, true]
+            end
+    end.
+
+%% O(N) binding-level simplification loop for large parallel `let` blocks using pre-DCE, incremental `fvs`/`cex`/`bcnt`/`spure`,
+%% and a constant budget `fb-rem` on per-binding body-scanning fallbacks (slice-sinking, fallback copy-prop, fallback CSE).
+% local
+% -spec xa_o2_simplify_let_fast_loop(any(), any(), integer(), any(), any(), any(), any(), any(), integer(), any(), any(), any(), any(), any(), any(), any(), any()) -> any().
+xa_o2_simplify_let_fast_loop(Bnds, Allb, Idx, Spure, Body, Bcnt, Fvs, Cex, FbRem, Mset, Globs, Shad, Bshad, Otenv, Osf, Ctxinfo, Kept) ->
+    case (Bnds =:= nil orelse Bnds =:= []) of
+        true ->
+            Rk = lists:reverse(Kept),
+            case (Rk =:= nil orelse Rk =:= []) of
+                true -> xa_mac_mk_progn(Body);
+                false -> ['let' | al_cons(Rk, Body)]
+            end;
+        false ->
+            B = al_car(Bnds),
+            Vname = al_str(xa_mac_bnd_var(B)),
+            Rhs = al_nth(1, B),
+            Keep = case al_pairp(al_car(B)) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xa_o2_let_other_in_bcnt_p(Bcnt, Vname, Vname)
+            end,
+            UsedP = maps:is_key(Vname, Fvs),
+            Rnm = case al_truthy(Keep) of
+                true -> nil;
+                false -> xa_o2_copy_prop_sym_name(Rhs)
+            end,
+            CpOk = case (Keep =:= nil orelse Keep =:= []) of
+                true ->
+                    case al_null(xa_o2_uniq_sym_p(Rhs, Ctxinfo)) of
+                        true ->
+                            case al_null(xa_sb_has_p(Vname, Mset)) of
+                                true ->
+                                    case al_truthy(xa_o2_copy_prop_rhs_p(Rhs, Vname, Mset, Globs, xa_sb_has_p("t", Shad), Shad)) of
+                                        true ->
+                                            ((Rnm =:= nil orelse Rnm =:= []) orelse
+                                                (not al_truthy(xa_o2_let_other_in_bcnt_p(Bcnt, Vname, Rnm))));
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            case (al_truthy(CpOk) andalso (not al_truthy(UsedP))) of
+                true -> xa_o2_simplify_let_fast_loop(
+                    al_cdr(Bnds),
+                    Allb,
+                    al_wrap((Idx + 1)),
+                    al_cdr(Spure),
+                    Body,
+                    Bcnt,
+                    Fvs,
+                    Cex,
+                    FbRem,
+                    Mset,
+                    Globs,
+                    Shad,
+                    Bshad,
+                    Otenv,
+                    Osf,
+                    Ctxinfo,
+                    Kept
+                );
+                false -> case ((Keep =:= nil orelse Keep =:= []) andalso
+                    (not al_truthy(UsedP)) andalso
+                    al_null(xa_sb_has_p(Vname, Mset)) andalso
+                    al_truthy(xa_o2_tf_pure_in_p(Rhs, Shad, Otenv, Osf, Mset, Ctxinfo))) of
+                    true -> xa_o2_simplify_let_fast_loop(
+                        al_cdr(Bnds),
+                        Allb,
+                        al_wrap((Idx + 1)),
+                        al_cdr(Spure),
+                        Body,
+                        Bcnt,
+                        Fvs,
+                        Cex,
+                        FbRem,
+                        Mset,
+                        Globs,
+                        Shad,
+                        Bshad,
+                        Otenv,
+                        Osf,
+                        Ctxinfo,
+                        Kept
+                    );
+                    false -> Sl = case ((FbRem > 0) andalso (Keep =:= nil orelse Keep =:= []) andalso al_truthy(al_car(Spure))) of
+                        true -> xa_o2_slice_call_p(Rhs);
+                        false -> nil
+                    end,
+                    TrySl = ((not (Sl =:= nil orelse Sl =:= [])) andalso
+                        (not al_truthy(xa_o2_let_other_in_bcnt_p(Bcnt, Vname, xa_o2_imm_name(al_nth(0, Sl))))) andalso
+                        (not al_truthy(xa_o2_let_other_in_bcnt_p(Bcnt, Vname, xa_o2_imm_name(al_nth(1, Sl))))) andalso
+                        (not al_truthy(xa_o2_let_other_in_bcnt_p(Bcnt, Vname, xa_o2_imm_name(al_nth(2, Sl)))))),
+                    Rw = case al_truthy(TrySl) of
+                        true -> xa_o2_try_sink_slice(Vname, Rhs, Body, Mset, Globs, Shad, Bshad);
+                        false -> nil
+                    end,
+                    Fb1 = case al_truthy(TrySl) of
+                        true -> al_wrap((FbRem - 1));
+                        false -> FbRem
+                    end,
+                    TryCp = case (Rw =:= nil orelse Rw =:= []) of
+                        true ->
+                            case (Fb1 > 0) of
+                                true ->
+                                    case al_truthy(CpOk) of true -> UsedP; false -> nil end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end,
+                    Cp = case al_truthy(TryCp) of
+                        true -> xa_o2_try_copy_prop_let(Vname, Rhs, Allb, Idx, Body, Mset, Globs, xa_sb_has_p("t", Shad), Shad);
+                        false -> nil
+                    end,
+                    Fb2 = case al_truthy(TryCp) of
+                        true -> al_wrap((Fb1 - 1));
+                        false -> Fb1
+                    end,
+                    Ck = case ((not (Rw =:= nil orelse Rw =:= [])) orelse
+                        (not (Cp =:= nil orelse Cp =:= [])) orelse
+                        al_truthy(CpOk) orelse
+                        al_truthy(Keep) orelse
+                        (Fb2 =< 0)) of
+                        true -> nil;
+                        false -> xa_o2_cse_flat_key(Rhs)
+                    end,
+                    TryCse = ((not (Ck =:= nil orelse Ck =:= [])) andalso maps:is_key(Ck, Cex)),
+                    Cse = case al_truthy(TryCse) of
+                        true -> xa_o2_try_cse_in(Vname, Rhs, Body, Allb, Idx, nil, Shad, Otenv, Mset, Globs, Ctxinfo);
+                        false -> nil
+                    end,
+                    Fb3 = case al_truthy(TryCse) of
+                        true -> al_wrap((Fb2 - 1));
+                        false -> Fb2
+                    end,
+                    case ((not (Rw =:= nil orelse Rw =:= [])) orelse
+                        (not (Cp =:= nil orelse Cp =:= [])) orelse
+                        (not (Cse =:= nil orelse Cse =:= []))) of
+                        true ->
+                            Nb = case (not (Rw =:= nil orelse Rw =:= [])) of
+                                true -> Rw;
+                                false -> case (not (Cp =:= nil orelse Cp =:= [])) of
+                                    true -> al_cdr(Cp);
+                                    false -> Cse
+                                end
+                            end,
+                            Nk = case (not (Cse =:= nil orelse Cse =:= [])) of
+                                true -> al_cons(B, Kept);
+                                false -> Kept
+                            end,
+                            xa_o2_simplify_let_fast_loop(
+                                al_cdr(Bnds),
+                                Allb,
+                                al_wrap((Idx + 1)),
+                                al_cdr(Spure),
+                                Nb,
+                                Bcnt,
+                                xa_o2_fv_add(xa_push_exprs_with(nil, nil, Nb), #{}),
+                                xa_o2_cex_scan(Nb, #{}, #{}, nil),
+                                Fb3,
+                                Mset,
+                                Globs,
+                                Shad,
+                                Bshad,
+                                Otenv,
+                                Osf,
+                                Ctxinfo,
+                                Nk
+                            );
+                        false ->
+                            xa_o2_simplify_let_fast_loop(
+                                al_cdr(Bnds),
+                                Allb,
+                                al_wrap((Idx + 1)),
+                                al_cdr(Spure),
+                                Body,
+                                Bcnt,
+                                Fvs,
+                                Cex,
+                                Fb3,
+                                Mset,
+                                Globs,
+                                Shad,
+                                Bshad,
+                                Otenv,
+                                Osf,
+                                Ctxinfo,
+                                al_cons(B, Kept)
+                            )
+                    end
+                end
+            end
+    end.
+
+%% Single-pass O(N + |body|) top-down parallel-`let` copy-prop/CSE step returning `(body' fvs' cex' bcnt rbnds)`.
+% local
+xa_o2_let_td_pass(Bnds, Body, Mset, Globs, Shad, Otenv, Ctxinfo) ->
+    Bcnt = xa_o2_let_bnd_counts(Bnds, #{}),
+    Rbnds = lists:reverse(Bnds),
+    Cex0 = xa_o2_cex_scan(Body, #{}, #{}, nil),
+    Funs = case (Ctxinfo =:= nil orelse Ctxinfo =:= []) of
+        true -> nil;
+        false -> al_nth(1, Ctxinfo)
+    end,
+    Sffi = case ((al_len(Cex0) > 0) andalso (not (Funs =:= nil orelse Funs =:= []))) of
+        true -> xa_o2_letstar_suffix_ffi(Rbnds, xa_o2_cse_scope_has_ffi_p(Body, Funs, Ctxinfo), Funs, Ctxinfo, nil);
+        false -> nil
+    end,
+    Td = xa_o2_let_td_scan(Bnds, Sffi, Cex0, Bcnt, #{}, #{}, Mset, Globs, Shad, Otenv, Ctxinfo),
+    Avail = al_car(Td),
+    Cpenv = al_cdr(Td),
+    Body1 = case ((al_len(Avail) =:= 0) andalso (al_len(Cpenv) =:= 0)) of
+        true -> Body;
+        false -> xa_o2_cse_td_list(Body, Avail, Cpenv, #{}, nil)
+    end,
+    Fvs1 = xa_o2_fv_add(xa_push_exprs_with(nil, nil, Body1), #{}),
+    Cex1 = case (Body1 =:= Body) of
+        true -> Cex0;
+        false -> xa_o2_cex_scan(Body1, #{}, #{}, nil)
+    end,
+    [Body1, Fvs1, Cex1, Bcnt, Rbnds].
+
+%% Fast O(N) `-O2` optimizer for large parallel `let` blocks (`>= 5` bindings): runs single-pass top-down copy-prop/CSE,
+%% pre-DCE + batched O(N + |body|) SRA with one shared occupied-name set, post-SRA top-down copy-prop, and bounded fallback.
+xa_o2_simplify_let_fast(Bnds, Body, Mset, Globs, Shad, Bshad, Otenv, Osf, Ctxinfo) ->
+    P1 = xa_o2_let_td_pass(Bnds, Body, Mset, Globs, Shad, Otenv, Ctxinfo),
+    Body1 = al_nth(0, P1),
+    Fvs1 = al_nth(1, P1),
+    Cex1 = al_nth(2, P1),
+    Bcnt1 = al_nth(3, P1),
+    Sr = xa_o2_let_pre_dce_sra(Bnds, Bcnt1, Fvs1, Mset, Globs, Shad, Bshad, Otenv, Osf, Ctxinfo, Body1),
+    Bnds2 = al_nth(0, Sr),
+    Body2 = al_nth(1, Sr),
+    SraFired = al_nth(2, Sr),
+    case (Bnds2 =:= nil orelse Bnds2 =:= []) of
+        true -> xa_mac_mk_progn(Body2);
+        false ->
+            P2 = case al_truthy(SraFired) of
+                true -> xa_o2_let_td_pass(Bnds2, Body2, Mset, Globs, Shad, Otenv, Ctxinfo);
+                false -> [Body2, Fvs1, Cex1, Bcnt1, lists:reverse(Bnds2)]
+            end,
+            Spure = xa_o2_let_suffix_pure(al_nth(4, P2), true, Shad, nil),
+            xa_o2_simplify_let_fast_loop(
+                Bnds2,
+                Bnds2,
+                0,
+                Spure,
+                al_nth(0, P2),
+                al_nth(3, P2),
+                al_nth(1, P2),
+                al_nth(2, P2),
+                16,
+                Mset,
+                Globs,
+                Shad,
+                Bshad,
+                Otenv,
+                Osf,
+                Ctxinfo,
+                nil
+            )
+    end.
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
@@ -5047,6 +6137,8 @@ al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_vec(Xs) -> {al_vec, Xs}.
 
 al_at(nil, _) -> nil;
 al_at({al_vec, L}, I) ->
@@ -5092,6 +6184,9 @@ al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
 al_str(X) when is_atom(X) -> atom_to_list(X);
 al_str(X) when is_list(X) -> X;
 al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_sym(S) when is_list(S) -> list_to_atom(S);
+al_sym(A) when is_atom(A) -> A.
 
 al_pairp([_ | _]) -> true;
 al_pairp(_) -> false.

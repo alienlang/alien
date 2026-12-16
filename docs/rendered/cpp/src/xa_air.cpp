@@ -4762,8 +4762,9 @@ template <typename A = AlVal>
 }
 
 /// Intersects all processed predecessors' dominator chains to compute a block's new immediate dominator.
+/// Entry block 0 is the unique root of the dominator tree over reachable blocks, so `cur-idom == 0` is absorbing.
 [[nodiscard]] AlVal xa_air_v_chk_merge_preds(auto preds, auto cur_idom, auto idom, auto rpo_num) {
-  if (al_is_null(preds)) {
+  if (al_is_null(preds) || (cur_idom == int64_t{0})) {
     return cur_idom;
   } else {
     const auto p = al_head(preds);

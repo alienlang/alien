@@ -1374,7 +1374,20 @@ private func xaO2BceBindLetFacts(_ bnds: Any?, _ allb: Any?, _ outerBenv: Any?, 
             return xaO2BceBindLetFacts(bnds.1, allb, outerBenv, curBenv, tstate, funs, mset)
         } else {
             let vn = String(xaMacBndVar(b0))
-            let nb = (xaO2BceCountBnd(allb, vn, 0) > 1 ? curBenv : xaO2BceBindOneFact(vn, nth(1, b0), outerBenv, curBenv, tstate, funs, mset))
+            let nb = ({
+                if ({
+                    if mapp(allb) {
+                        let c = allb[vn]
+                        return (c != nil && c > 1)
+                    } else {
+                        return xaO2BceCountBnd(allb, vn, 0) > 1
+                    }
+                }()) {
+                    return curBenv
+                } else {
+                    return xaO2BceBindOneFact(vn, nth(1, b0), outerBenv, curBenv, tstate, funs, mset)
+                }
+            }())
             return xaO2BceBindLetFacts(bnds.1, allb, outerBenv, nb, tstate, funs, mset)
         }
     }
@@ -1856,7 +1869,7 @@ private func xaO2BceScanLoop(_ stk: Any?, _ curfn: Any?, _ mode: Any?, _ tstate:
                         let bnds = args.0
                         let bnames = xaCapLetNames(bnds, nil)
                         let b1 = xaO2BceShadowNamesBenv(bnames, mset, benv)
-                        let nb0 = xaO2BceBindLetFacts(bnds, bnds, benv, b1, tstate, funs, mset)
+                        let nb0 = xaO2BceBindLetFacts(bnds, xaO2LetBndCounts(bnds, [:]), benv, b1, tstate, funs, mset)
                         let nb = xaO2BcePurgeTargetsBenv(bnames, nb0)
                         let s1 = xaO2BcePushListTbl(args.1, nb, xaSymSetAddList(bnames, pshad), tbl, rem)
                         return xaO2BceScanLoop(

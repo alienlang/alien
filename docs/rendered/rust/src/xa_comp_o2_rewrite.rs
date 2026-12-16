@@ -575,18 +575,31 @@ pub fn xa_o2_rw_vec_elem_types(rhs: Val, shad: Val, tenv: Val, mset: Val, ctxinf
 }
 
 /// Extends `cvenv` across parallel `let` bindings with sound `(vec ...)` element types for unmutated, non-duplicate bindings.
-pub fn xa_o2_rw_bind_let_cvenv(rbnds: Val, allb: Val, oshad: Val, otenv: Val, ocv: Val, mset: Val, ctxinfo: Val, acc: Val) -> Val {
+/// `bcnt` is either a precomputed O(1) binding-count map (`xa-o2-let-bnd-counts`) or the raw `allb` list.
+pub fn xa_o2_rw_bind_let_cvenv(rbnds: Val, bcnt: Val, oshad: Val, otenv: Val, ocv: Val, mset: Val, ctxinfo: Val, acc: Val) -> Val {
     if rbnds.is_none() {
         acc
     } else {
         let b = head(rbnds);
         let bnm = xa_mac_bnd_var(b).to_string();
-        let cv = if ((!((xa_sb_has_p(bnm, mset)).is_none())) || (xa_o2_bce_count_bnd(allb, bnm, 0) > 1)) {
+        let dup = if mapp(bcnt) {
+            ({
+                let c = bcnt.get(bnm);
+                if c.is_none() {
+                    0
+                } else {
+                    c
+                }
+            } > 1)
+        } else {
+            (xa_o2_bce_count_bnd(bcnt, bnm, 0) > 1)
+        };
+        let cv = if ((!((xa_sb_has_p(bnm, mset)).is_none())) || al_truthy(&(dup))) {
             None
         } else {
             xa_o2_rw_vec_elem_types(nth(1, b), oshad, otenv, mset, ctxinfo)
         };
-        xa_o2_rw_bind_let_cvenv(tail(rbnds), allb, oshad, otenv, ocv, mset, ctxinfo, xa_avl_put(bnm, cv, acc))
+        xa_o2_rw_bind_let_cvenv(tail(rbnds), bcnt, oshad, otenv, ocv, mset, ctxinfo, xa_avl_put(bnm, cv, acc))
     }
 }
 
@@ -607,18 +620,31 @@ pub fn xa_o2_rw_bind_let_tenv(rbnds: Val, otenv: Val, mset: Val, ctxinfo: Val, a
 }
 
 /// Extends `sfenv` across parallel `let` bindings with strict-fixnum proofs for unmutated, non-duplicate bindings.
-pub fn xa_o2_rw_bind_let_sfenv(rbnds: Val, allb: Val, oshad: Val, otenv: Val, osf: Val, mset: Val, ctxinfo: Val, acc: Val) -> Val {
+/// `bcnt` is either a precomputed O(1) binding-count map (`xa-o2-let-bnd-counts`) or the raw `allb` list.
+pub fn xa_o2_rw_bind_let_sfenv(rbnds: Val, bcnt: Val, oshad: Val, otenv: Val, osf: Val, mset: Val, ctxinfo: Val, acc: Val) -> Val {
     if rbnds.is_none() {
         acc
     } else {
         let b = head(rbnds);
         let bnm = xa_mac_bnd_var(b).to_string();
-        let ok = if ((!((xa_sb_has_p(bnm, mset)).is_none())) || (xa_o2_bce_count_bnd(allb, bnm, 0) > 1)) {
+        let dup = if mapp(bcnt) {
+            ({
+                let c = bcnt.get(bnm);
+                if c.is_none() {
+                    0
+                } else {
+                    c
+                }
+            } > 1)
+        } else {
+            (xa_o2_bce_count_bnd(bcnt, bnm, 0) > 1)
+        };
+        let ok = if ((!((xa_sb_has_p(bnm, mset)).is_none())) || al_truthy(&(dup))) {
             None
         } else {
             xa_o2_rw_strict_fixnum_p(nth(1, b), osf, oshad, otenv, mset, ctxinfo)
         };
-        xa_o2_rw_bind_let_sfenv(tail(rbnds), allb, oshad, otenv, osf, mset, ctxinfo, xa_avl_put(bnm, (if al_truthy(&(ok)) { true } else { None }), acc))
+        xa_o2_rw_bind_let_sfenv(tail(rbnds), bcnt, oshad, otenv, osf, mset, ctxinfo, xa_avl_put(bnm, (if al_truthy(&(ok)) { true } else { None }), acc))
     }
 }
 
@@ -880,7 +906,15 @@ pub fn xa_o2_simplify_let_with(hd: Val, bnds: Val, rbnds: Val, renvs: Val, body:
         }
     } else {
         let bshad = xa_sym_set_add_list(xa_cap_let_names(bnds, None), shad);
-        xa_o2_simplify_let_loop(bnds, bnds, 0, body, mset, globs, shad, bshad, otenv, osf, ctxinfo, None)
+        if (pairp(bnds) &&
+            pairp(tail(bnds)) &&
+            pairp(tail(tail(bnds))) &&
+            pairp(tail(tail(tail(bnds)))) &&
+            pairp(tail(tail(tail(tail(bnds)))))) {
+            xa_o2_simplify_let_fast(bnds, body, mset, globs, shad, bshad, otenv, osf, ctxinfo)
+        } else {
+            xa_o2_simplify_let_loop(bnds, bnds, 0, body, mset, globs, shad, bshad, otenv, osf, ctxinfo, None)
+        }
     }
 }
 
@@ -1101,6 +1135,7 @@ pub fn xa_o2_rw_cont(val: Val, kstk: Val, mset: Val, globs: Val, ctxinfo: Val) -
                 };
                 if btodo.is_none() {
                     let rbnds = (if al_truthy(&(isstar)) { None } else { reverse(ndone) });
+                    let bcnt = (if al_truthy(&(isstar)) { None } else { xa_o2_let_bnd_counts(rbnds, HashMap::new()) });
                     let fshad = if al_truthy(&(isstar)) {
                         nshad
                     } else {
@@ -1114,12 +1149,12 @@ pub fn xa_o2_rw_cont(val: Val, kstk: Val, mset: Val, globs: Val, ctxinfo: Val) -
                     let fsf = if al_truthy(&(isstar)) {
                         nsf
                     } else {
-                        xa_o2_rw_bind_let_sfenv(rbnds, rbnds, oshad, otenv, osf, mset, ctxinfo, osf)
+                        xa_o2_rw_bind_let_sfenv(rbnds, bcnt, oshad, otenv, osf, mset, ctxinfo, osf)
                     };
                     let fcv = if al_truthy(&(isstar)) {
                         ncv
                     } else {
-                        xa_o2_rw_bind_let_cvenv(rbnds, rbnds, oshad, otenv, ocv, mset, ctxinfo, ocv)
+                        xa_o2_rw_bind_let_cvenv(rbnds, bcnt, oshad, otenv, ocv, mset, ctxinfo, ocv)
                     };
                     xa_o2_rw_list(body, fshad, ftenv, fsf, fcv, cons(vec![9, hd, rbnds, oshad, otenv, osf, ndone, nrenvs], rem), mset, globs, ctxinfo)
                 } else {

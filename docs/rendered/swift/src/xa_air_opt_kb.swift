@@ -3304,9 +3304,10 @@ func xaAirOptLUnswitchFn(_ fn: Any?) -> Any? {
             let pri = xaAirOptBlksPri(blocks, blkidx)
             let rpo = nth(1, pri)
             let idom = nth(2, pri)
+            let dom = (nb > 4 ? xaAirVDomEuler(idom, nb) : idom)
             let rpoPos = xaAirOptBuildRpoNum(rpo, 0, [:])
             let s = xaAirOptUsLca(bids.1, bids.0, idom, rpoPos, nb + 2)
-            let regM = (s <= 0 ? nil : xaAirOptUsDomSet(blocks, 0, nb, s, idom, [:]))
+            let regM = (s <= 0 ? nil : xaAirOptUsDomSet(blocks, 0, nb, s, dom, [:]))
             if (regM == nil || Int64(regM.count) > 80) {
                 return fn
             } else {
@@ -4410,8 +4411,8 @@ private func xaAirCsBlkAexitP(_ iv: [Any], _ i: Int64, _ n: Int64) -> Any? {
     }
 }
 
-/// Walks blocks in reverse RPO, sinking eligible pure instructions toward their user-block LCA.
-private func xaAirCsRrpo(_ rrpo: Any?, _ blocks: [Any], _ valtbl: Any?, _ nomv: Any?, _ hasAexit: Any?, _ idom: Any?, _ rpoPos: Any?, _ dm: Any?, _ frefs: Any?, _ ubM: Any?, _ sunkM: Any?, _ keepM: Any?, _ chg: Any?) -> Any? {
+/// Walks blocks in reverse RPO, sinking eligible pure instructions toward their user-block LCA (`dom` = Euler or `idom`).
+private func xaAirCsRrpo(_ rrpo: Any?, _ blocks: [Any], _ valtbl: Any?, _ nomv: Any?, _ hasAexit: Any?, _ idom: Any?, _ dom: Any?, _ rpoPos: Any?, _ dm: Any?, _ frefs: Any?, _ ubM: Any?, _ sunkM: Any?, _ keepM: Any?, _ chg: Any?) -> Any? {
     if rrpo == nil {
         return [sunkM, keepM, chg]
     } else {
@@ -4436,6 +4437,7 @@ private func xaAirCsRrpo(_ rrpo: Any?, _ blocks: [Any], _ valtbl: Any?, _ nomv: 
             nomv,
             hasAexit,
             idom,
+            dom,
             rpoPos,
             dm,
             frefs,
@@ -4451,6 +4453,7 @@ private func xaAirCsRrpo(_ rrpo: Any?, _ blocks: [Any], _ valtbl: Any?, _ nomv: 
             nomv,
             hasAexit,
             idom,
+            dom,
             rpoPos,
             dm,
             frefs,
@@ -4463,7 +4466,7 @@ private func xaAirCsRrpo(_ rrpo: Any?, _ blocks: [Any], _ valtbl: Any?, _ nomv: 
 }
 
 /// Scans block `b` backward and sinks pure single-result instructions into dominated colder/lower-depth blocks.
-private func xaAirCsScanBlk(_ iv: [Any], _ i: Int64, _ b: Int64, _ db: Int64, _ blocks: [Any], _ valtbl: Any?, _ nomv: Any?, _ hasAexit: Any?, _ idom: Any?, _ rpoPos: Any?, _ dm: Any?, _ frefs: Any?, _ ubM: Any?, _ sunkM: Any?, _ kept: Any?, _ bchg: Any?) -> Any? {
+private func xaAirCsScanBlk(_ iv: [Any], _ i: Int64, _ b: Int64, _ db: Int64, _ blocks: [Any], _ valtbl: Any?, _ nomv: Any?, _ hasAexit: Any?, _ idom: Any?, _ dom: Any?, _ rpoPos: Any?, _ dm: Any?, _ frefs: Any?, _ ubM: Any?, _ sunkM: Any?, _ kept: Any?, _ bchg: Any?) -> Any? {
     if i < 0 {
         return [ubM, sunkM, kept, bchg]
     } else {
@@ -4503,7 +4506,7 @@ private func xaAirCsScanBlk(_ iv: [Any], _ i: Int64, _ b: Int64, _ db: Int64, _ 
         let ok = (tgt != nil &&
             !(tgt == b) &&
             dt <= db &&
-            (xaAirVDomP(b, tgt, idom)) != nil &&
+            (xaAirVDomP(b, tgt, dom)) != nil &&
             (nomv != nil || dt < db || !(dty == "val")) &&
             !((xaAirVHasAttrP(tattrs, "handler")) != nil) &&
             !((xaAirR1BlkPinnedUsesP(blocks, tgt, d0)) != nil) &&
@@ -4524,6 +4527,7 @@ private func xaAirCsScanBlk(_ iv: [Any], _ i: Int64, _ b: Int64, _ db: Int64, _ 
                 nomv,
                 hasAexit,
                 idom,
+                dom,
                 rpoPos,
                 dm,
                 frefs,
@@ -4543,6 +4547,7 @@ private func xaAirCsScanBlk(_ iv: [Any], _ i: Int64, _ b: Int64, _ db: Int64, _ 
                 nomv,
                 hasAexit,
                 idom,
+                dom,
                 rpoPos,
                 dm,
                 frefs,
@@ -4608,7 +4613,8 @@ func xaAirOptLColdSinkFn(_ fn: Any?) -> Any? {
             return fn
         } else {
             let rpoPos = xaAirOptBuildRpoNum(rpo, 0, [:])
-            let beM = xaAirCsBackEdges(rpo, blocks, blkidx, idom, [:])
+            let dom = (nb > 4 ? xaAirVDomEuler(idom, nb) : idom)
+            let beM = xaAirCsBackEdges(rpo, blocks, blkidx, dom, [:])
             let dm = xaAirCsLoopDepths(mapKeys(beM), beM, predsM, [:])
             let frefs = xaAirUivFactRefs(fn, blocks, 0, nb, xaAirDbpMarkPfacts(xaAirFnParams(fn), [:]))
             let ubM = xaAirCsBuildUb(rpo, blocks, [:])
@@ -4621,6 +4627,7 @@ func xaAirOptLColdSinkFn(_ fn: Any?) -> Any? {
                 nomv,
                 hasAexit,
                 idom,
+                dom,
                 rpoPos,
                 dm,
                 frefs,

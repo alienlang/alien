@@ -1363,7 +1363,9 @@ def xa_air_h2l_fp_ev_bad(us, mat, r1, blocks, nb, blkidx, bpm, er, subst, cands,
     ncap = xa_air_l_rcc_name_set(map_keys(pdef), xa_air_l_rcc_name_set(map_keys(cands), {}))
     cb = xa_air_h2l_fp_cand_blks(blocks, 0, nb, cands, er, xa_air_h2l_merge_maps(map_keys(pdef), pdef, {}), {})
     anc = xa_air_h2l_fp_anc_map(xa_air_h2l_fp_evs_of(us, mat, r1, None), xa_air_h2l_fp_rdeps(es, bpm, er, cands, ncap, mat, {}), {})
-    al = xa_air_h2l_fp_al_fix(es, bpm, er, cands, ncap, head(cb), blkidx, nth(2, xa_air_opt_blks_pri(blocks, blkidx)), {})
+    id0 = nth(2, xa_air_opt_blks_pri(blocks, blkidx))
+    dom = (xa_air_v_dom_euler(id0, nb) if ((nb > 4) and mapp(id0)) else id0)
+    al = xa_air_h2l_fp_al_fix(es, bpm, er, cands, ncap, head(cb), blkidx, dom, {})
     return xa_air_h2l_fp_mat_bad(us, mat, r1, anc, al, cands, tail(cb), blocks, blkidx, er, cons(bad, {}))
 
 # Scan every block for candidate uses, returning `(bad deps rets mat r1)`: `rets` holds the candidates a single-value

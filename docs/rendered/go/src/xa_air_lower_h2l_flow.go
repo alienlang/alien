@@ -2211,17 +2211,9 @@ func xaAirH2lFpEvBad(us any, mat any, r1 any, blocks any, nb any, blkidx any, bp
 		xaAirH2lFpRdeps(es, bpm, er, cands, ncap, mat, map[any]any{}),
 		map[any]any{},
 	)
-	al := xaAirH2lFpAlFix(
-		es,
-		bpm,
-		er,
-		cands,
-		ncap,
-		alHead(cb),
-		blkidx,
-		nth(2, xaAirOptBlksPri(blocks, blkidx)),
-		map[any]any{},
-	)
+	id0 := nth(2, xaAirOptBlksPri(blocks, blkidx))
+	dom := func() any { if ((nb > 4) && mapp(id0)) { return xaAirVDomEuler(id0, nb) }; return id0 }()
+	al := xaAirH2lFpAlFix(es, bpm, er, cands, ncap, alHead(cb), blkidx, dom, map[any]any{})
 	return xaAirH2lFpMatBad(
 		us,
 		mat,

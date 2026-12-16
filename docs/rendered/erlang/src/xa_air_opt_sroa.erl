@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 309 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 314 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_sroa_key/2, xa_air_sroa_imm_int/1, xa_air_sroa_imm_type/1, xa_air_sroa_dst1/1, xa_air_sroa_cfg_loop/5, xa_air_sroa_seed_alias/2, xa_air_sroa_fold_i64/3, xa_air_sroa_succ_names/2, xa_air_sroa_mark_bad/2, xa_air_sroa_any_in_p/2, xa_air_sroa_resolve/3, xa_air_sroa_subst_ops/3, xa_air_sroa_rw_blocks/7, xa_air_sroa_blkidx/4, xa_air_sroa_cv_scan/4, xa_air_sroa_defs_insts/4, xa_air_sroa_defs_dsts/2, xa_air_sroa_defnames/4, xa_air_sroa_inc_src/4, xa_air_sroa_lab_init/3, xa_air_sroa_gx_feed/3, xa_air_sroa_ve_subargs/4, xa_air_sroa_fn_map/2, xa_air_sroa_clo_attrs_ok/1, xa_air_sroa_lam_ok_p/1, xa_air_sroa_cap_params/5, xa_air_sroa_env_fn/3, xa_air_sroa_self_scan/4, xa_air_sroa_clo_alias_ps/3, xa_air_sroa_drop_nth/3, xa_air_sroa_param_vars/2, xa_air_sroa_clo_fns_loop/6, xa_air_sroa_clo_fns/2, xa_air_opt_sroa_fn/1, xa_air_opt_sroa_inl_kinds_pack/1, xa_air_opt_sroa_inl_kinds_fast/3, xa_air_opt_sroa_inl_kinds/2, xa_air_opt_sroa_inl_rt_p/2, xa_air_opt_sroa_fn_dk/2, xa_air_opt_h_fn_dk/2, xa_air_opt_h_fn_dk_lit/3, xa_air_bsw_op/1, xa_air_opt_l_bswap_fn/1, xa_air_opt_dp_keep_ptr_inv2/1, xa_air_opt_dp_track_rel/6, xa_air_opt_dp_eval_rel_ult/3, xa_air_uiv2_edges/6, xa_air_sroa_inc_pos/3, xa_air_opt_uiv2_fn_ex/1, xa_air_opt_uiv2_one_fn_ex/3, xa_air_r8_cnt_load3/4, xa_air_r8_len_root_cse_fn/2]).
+-export([xa_air_sroa_key/2, xa_air_sroa_imm_int/1, xa_air_sroa_imm_type/1, xa_air_sroa_dst1/1, xa_air_sroa_cfg_loop/5, xa_air_sroa_seed_alias/2, xa_air_sroa_fold_i64/3, xa_air_sroa_succ_names/2, xa_air_sroa_mark_bad/2, xa_air_sroa_any_in_p/2, xa_air_sroa_resolve/3, xa_air_sroa_subst_ops/3, xa_air_sroa_rw_blocks/7, xa_air_sroa_blkidx/4, xa_air_sroa_cv_scan/4, xa_air_sroa_defs_insts/4, xa_air_sroa_defs_dsts/2, xa_air_sroa_defnames/4, xa_air_sroa_inc_src/4, xa_air_sroa_lab_init/3, xa_air_sroa_gx_feed/3, xa_air_sroa_ve_subargs/4, xa_air_sroa_fn_map/2, xa_air_sroa_clo_attrs_ok/1, xa_air_sroa_lam_ok_p/1, xa_air_sroa_cap_params/5, xa_air_sroa_env_fn/3, xa_air_sroa_self_scan/4, xa_air_sroa_clo_alias_ps/3, xa_air_sroa_drop_nth/3, xa_air_sroa_param_vars/2, xa_air_sroa_clo_fns_loop/6, xa_air_sroa_clo_fns/2, xa_air_opt_sroa_fn/1, xa_air_opt_sroa_inl_kinds_pack/1, xa_air_opt_sroa_inl_kinds_fast/3, xa_air_opt_sroa_inl_kinds/2, xa_air_opt_sroa_inl_rt_p/2, xa_air_opt_sroa_fn_dk/2, xa_air_opt_h_fn_dk/2, xa_air_opt_h_fn_dk_lit/3, xa_air_bsw_op/1, xa_air_opt_l_bswap_fn/1, xa_air_opt_dp_vol_put/3, xa_air_opt_dp_ov_get/3, xa_air_opt_dp_ov_put_inv/4, xa_air_opt_dp_ov_put_vol/4, xa_air_opt_dp_ov_clear/1, xa_air_opt_dp_add_inv_p/1, xa_air_opt_dp_put_add_ov/4, xa_air_opt_dp_track_rel/6, xa_air_opt_dp_eval_rel_ult/3, xa_air_uiv2_edges/6, xa_air_sroa_inc_pos/3, xa_air_opt_uiv2_fn_ex/1, xa_air_opt_uiv2_one_fn_ex/3, xa_air_r8_cnt_load3/4, xa_air_r8_len_root_cse_fn/2]).
 
 %% Integer key of instruction `i` of block `b` in the per-function action maps.
 xa_air_sroa_key(B, I) ->
@@ -5954,94 +5954,59 @@ xa_air_opt_l_bswap_fn(Fn) ->
             end
     end.
 
-%% Keep GC-/call-invariant dom-prop `ptr-m` keys across calls and merges (incl. immutable length & `ult` facts).
-%% First-byte dispatched invariant-key test for `xa-air-opt-dp-keep-ptr-inv2`.
-% local
-% -spec xa_air_opt_dp_ptr_inv_key_p(any()) -> boolean().
-xa_air_opt_dp_ptr_inv_key_p(K) ->
-    case (not is_list(K)) of
-        true -> nil;
-        false ->
-            N = al_len(K),
-            case (N < 3) of
-                true -> nil;
-                false ->
-                    C0 = al_at(K, 0),
-                    case (C0 =:= 108) of
-                        true -> case string_eq_at(K, 0, "lv:") of
-                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                            _ ->
-                                case string_eq_at(K, 0, "lb:") of
-                                    AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                                    _ ->
-                                        case (N >= 4) of
-                                            true ->
-                                                case string_eq_at(K, 0, "ls3:") of
-                                                    AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
-                                                    _ ->
-                                                        case string_eq_at(K, 0, "lb8:") of
-                                                            AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
-                                                            _ ->
-                                                                string_eq_at(K, 0, "lbv:")
-                                                        end
-                                                end;
-                                            false -> nil
-                                        end
-                                end
-                        end;
-                        false -> case (C0 =:= 117) of
-                            true -> case string_eq_at(K, 0, "ul:") of
-                                AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
-                                _ ->
-                                    case string_eq_at(K, 0, "um:") of
-                                        AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
-                                        _ ->
-                                            case case (N >= 4) of true -> string_eq_at(K, 0, "ubv:"); false -> nil end of
-                                                AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
-                                                _ ->
-                                                    case (N >= 5) of true -> string_eq_at(K, 0, "ub8v:"); false -> nil end
-                                            end
-                                    end
-                            end;
-                            false -> case (C0 =:= 115) of
-                                true -> case (N >= 5) of
-                                    true ->
-                                        case string_eq_at(K, 0, "s104:") of
-                                            AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
-                                            _ ->
-                                                string_eq_at(K, 0, "shl3:")
-                                        end;
-                                    false -> nil
-                                end;
-                                false -> case (C0 =:= 114) of
-                                    true -> case (N >= 4) of true -> string_eq_at(K, 0, "ref:"); false -> nil end;
-                                    false -> case (C0 =:= 97) of
-                                        true -> string_eq_at(K, 0, "ak:");
-                                        false -> case (C0 =:= 112) of
-                                            true -> string_eq_at(K, 0, "pv:");
-                                            false -> nil
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-            end
+%% Insert key `k -> v` into volatile overlay map `vm` (allocating `(map)` lazily when `vm` is nil).
+xa_air_opt_dp_vol_put(Vm, K, V) ->
+    al_put(case (Vm =:= nil orelse Vm =:= []) of
+    true -> #{};
+    false -> Vm
+end, K, V).
+
+%% Lookup `k` across invariant map `inv` and volatile overlay `vol` (`vol` shadows `inv` when present).
+xa_air_opt_dp_ov_get(Inv, Vol, K) ->
+    case ((not (Vol =:= nil orelse Vol =:= [])) andalso maps:is_key(K, Vol)) of
+        true -> maps:get(K, Vol, nil);
+        false -> maps:get(K, Inv, nil)
     end.
 
-xa_air_opt_dp_keep_ptr_inv2(PtrM) ->
-    case (al_len(PtrM) =:= 0) of
-        true -> PtrM;
-        false -> case al_truthy(al_map_fold(fun(Ok, K, _V) -> case al_truthy(Ok) of
-                true -> xa_air_opt_dp_ptr_inv_key_p(K);
+%% Insert invariant key `k -> v` into `(inv . vol)`, removing any shadowed volatile entry for `k`.
+xa_air_opt_dp_ov_put_inv(Inv, Vol, K, V) ->
+    al_cons(al_put(Inv, K, V), case ((not (Vol =:= nil orelse Vol =:= [])) andalso maps:is_key(K, Vol)) of
+    true -> maps:remove(K, Vol);
+    false -> Vol
+end).
+
+%% Insert volatile key `k -> v` into `(inv . vol)` without touching invariant map `inv`.
+xa_air_opt_dp_ov_put_vol(Inv, Vol, K, V) ->
+    al_cons(Inv, xa_air_opt_dp_vol_put(Vol, K, V)).
+
+%% Drop all volatile facts in strict O(1) by discarding the volatile overlay root (`vol -> nil`).
+xa_air_opt_dp_ov_clear(Ov) ->
+    case al_null(al_cdr(Ov)) of
+        true -> Ov;
+        false -> [al_car(Ov)]
+    end.
+
+%% True when dom-prop `add-m` key `k` is GC-/call-invariant (`"vl:"` or `"vb:"`).
+xa_air_opt_dp_add_inv_p(K) ->
+    case is_list(K) of
+        true ->
+            case (al_len(K) >= 3) of
+                true ->
+                    case string_eq_at(K, 0, "vl:") of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            string_eq_at(K, 0, "vb:")
+                    end;
                 false -> nil
-            end end, true, PtrM)) of
-            true -> PtrM;
-            false -> al_map_fold(fun(Out, K_1, V) -> case al_truthy(xa_air_opt_dp_ptr_inv_key_p(K_1)) of
-        true -> al_put(Out, K_1, V);
-        false -> Out
-    end end, #{}, PtrM)
-        end
+            end;
+        false -> nil
+    end.
+
+%% Route key `k -> v` into invariant `add-m` (`"vl:"`/`"vb:"`) or volatile overlay `vadd-m`.
+xa_air_opt_dp_put_add_ov(Inv, Vol, K, V) ->
+    case al_truthy(xa_air_opt_dp_add_inv_p(K)) of
+        true -> xa_air_opt_dp_ov_put_inv(Inv, Vol, K, V);
+        false -> xa_air_opt_dp_ov_put_vol(Inv, Vol, K, V)
     end.
 
 %% Track immutable string/packed-vec length (`lv:`/`ls3:`/`lb:`/`lb8:`/`lbv:`), derived bounds (`ubv:`/`ub8v:`), and `ak:`.
@@ -8030,10 +7995,6 @@ al_at(L, I) when is_list(L) ->
     Len = length(L),
     K = case I < 0 of true -> Len + I; false -> I end,
     lists:nth(K + 1, L).
-
-al_map_fold(Fn, Init, M) when is_function(Fn, 3), is_map(M) ->
-    maps:fold(fun(K, V, Acc) -> Fn(Acc, K, V) end, Init, M);
-al_map_fold(_, _, _) -> erlang:error(badarg).
 
 al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
 al_put({al_vec, L}, I, V) ->

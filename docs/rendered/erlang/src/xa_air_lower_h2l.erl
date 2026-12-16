@@ -3778,20 +3778,24 @@ xa_air_opt_idom_pv_loop(PredsM, B, Nb, Pv) ->
 xa_air_opt_idom_d_inter2(F1, F2, R1, R2, Idv, Rnv) ->
     case (F1 =:= F2) of
         true -> i64_vec_set(Idv, al_wrap((al_len(Idv) - 1)), F1);
-        false -> case (R1 > R2) of
-            true -> Nf1 = al_at(Idv, F1),
-            xa_air_opt_idom_d_inter2(Nf1, F2, al_at(Rnv, Nf1), R2, Idv, Rnv);
-            false -> Nf2 = al_at(Idv, F2),
-            xa_air_opt_idom_d_inter2(F1, Nf2, R1, al_at(Rnv, Nf2), Idv, Rnv)
+        false -> case ((F1 =:= 0) orelse (F2 =:= 0)) of
+            true -> i64_vec_set(Idv, al_wrap((al_len(Idv) - 1)), 0);
+            false -> case (R1 > R2) of
+                true -> Nf1 = al_at(Idv, F1),
+                xa_air_opt_idom_d_inter2(Nf1, F2, al_at(Rnv, Nf1), R2, Idv, Rnv);
+                false -> Nf2 = al_at(Idv, F2),
+                xa_air_opt_idom_d_inter2(F1, Nf2, R1, al_at(Rnv, Nf2), Idv, Rnv)
+            end
         end
     end.
 
 %% Intersect remaining processed predecessors in `ps` into `cur`, storing result in `idv[nb + 1]` (zero borrows/allocs).
+%% Entry block 0 is the unique root of the dominator tree over reachable blocks, so `cur == 0` is absorbing.
 % local
 % !unique: Idv: !i64-vec, -> !i64-vec
 % -spec xa_air_opt_idom_d_merge(any(), integer(), list(integer()), list(integer()), integer()) -> list(integer()).
 xa_air_opt_idom_d_merge(Ps, Cur, Idv, Rnv, Nb) ->
-    case (Ps =:= nil orelse Ps =:= []) of
+    case ((Ps =:= nil orelse Ps =:= []) orelse (Cur =:= 0)) of
         true -> i64_vec_set(Idv, al_wrap((Nb + 1)), Cur);
         false ->
             P = al_car(Ps),

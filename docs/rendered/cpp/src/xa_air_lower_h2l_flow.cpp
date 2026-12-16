@@ -357,6 +357,11 @@ template <typename T> inline bool al_is_f64(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_f64(*x);
   else { (void)x; return false; }
 }
+template <typename T> inline bool al_is_map(const T& x) {
+  if constexpr (requires { typename std::decay_t<T>::mapped_type; }) { (void)x; return true; }
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_map(*x);
+  else { (void)x; return false; }
+}
 template <typename T> inline int64_t al_int(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) return static_cast<int64_t>(x);
@@ -2935,17 +2940,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     xa_air_h2l_fp_rdeps(es, bpm, er, cands, ncap, mat, AlMap{}),
     AlMap{}
   );
-  const auto al = xa_air_h2l_fp_al_fix(
-    es,
-    bpm,
-    er,
-    cands,
-    ncap,
-    al_head(cb),
-    blkidx,
-    al_nth(int64_t{2}, xa_air_opt_blks_pri(blocks, blkidx)),
-    AlMap{}
-  );
+  const auto id0 = al_nth(int64_t{2}, xa_air_opt_blks_pri(blocks, blkidx));
+  const auto dom = al_if(((nb > int64_t{4}) && al_is_map(id0)), [&]() { return xa_air_v_dom_euler(id0, nb); }, [&]() { return id0; });
+  const auto al = xa_air_h2l_fp_al_fix(es, bpm, er, cands, ncap, al_head(cb), blkidx, dom, AlMap{});
   return xa_air_h2l_fp_mat_bad(
     us,
     mat,

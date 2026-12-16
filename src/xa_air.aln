@@ -2223,8 +2223,9 @@
     (t (cons (car preds) (cdr preds)))))
 
 ;; Intersects all processed predecessors' dominator chains to compute a block's new immediate dominator.
+;; Entry block 0 is the unique root of the dominator tree over reachable blocks, so `cur-idom == 0` is absorbing.
 (def xa-air-v-chk-merge-preds (preds cur-idom idom rpo-num)
-  (if (null preds)
+  (if (or (null preds) (fx= cur-idom 0))
     cur-idom
     (let ((p (car preds)))
       (if (not (xa-sb-has-p p idom))

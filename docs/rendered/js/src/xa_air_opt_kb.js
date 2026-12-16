@@ -3472,9 +3472,10 @@ function xaAirOptLUnswitchFn(fn) {
       const pri = xaAirOptBlksPri(blocks, blkidx);
       const rpo = nth(1n, pri);
       const idom = nth(2n, pri);
+      const dom = ((nb > 4n) ? xaAirVDomEuler(idom, nb) : idom);
       const rpoPos = xaAirOptBuildRpoNum(rpo, 0n, new Map());
       const s = xaAirOptUsLca(tail(bids), head(bids), idom, rpoPos, al_wrap((nb + 2n)));
-      const regM = ((s <= 0n) ? null : xaAirOptUsDomSet(blocks, 0n, nb, s, idom, new Map()));
+      const regM = ((s <= 0n) ? null : xaAirOptUsDomSet(blocks, 0n, nb, s, dom, new Map()));
       if (((regM === null) || (al_len(regM) > 80n))) {
         return fn;
       } else {
@@ -4648,10 +4649,10 @@ function xaAirCsBlkAexitP(iv, i, n) {
   }
 }
 
-/** Walks blocks in reverse RPO, sinking eligible pure instructions toward their user-block LCA. */
+/** Walks blocks in reverse RPO, sinking eligible pure instructions toward their user-block LCA (`dom` = Euler or `idom`). */
 // local
 /** @param {readonly unknown[]} blocks */
-function xaAirCsRrpo(rrpo, blocks, valtbl, nomv, hasAexit, idom, rpoPos, dm, frefs, ubM, sunkM, keepM, chg) {
+function xaAirCsRrpo(rrpo, blocks, valtbl, nomv, hasAexit, idom, dom, rpoPos, dm, frefs, ubM, sunkM, keepM, chg) {
   if ((rrpo === null)) {
     return [sunkM, keepM, chg];
   } else {
@@ -4666,15 +4667,15 @@ function xaAirCsRrpo(rrpo, blocks, valtbl, nomv, hasAexit, idom, rpoPos, dm, fre
         return v;
       }
     })();
-    const r = xaAirCsScanBlk(iv, al_wrap((al_len(iv) - 1n)), b, db, blocks, valtbl, nomv, hasAexit, idom, rpoPos, dm, frefs, ubM, sunkM, null, null);
-    return xaAirCsRrpo(tail(rrpo), blocks, valtbl, nomv, hasAexit, idom, rpoPos, dm, frefs, nth(0n, r), nth(1n, r), (al_truthy(nth(3n, r)) ? mapPut(keepM, b, nth(2n, r)) : keepM), (al_truthy(chg) ? chg : nth(3n, r)));
+    const r = xaAirCsScanBlk(iv, al_wrap((al_len(iv) - 1n)), b, db, blocks, valtbl, nomv, hasAexit, idom, dom, rpoPos, dm, frefs, ubM, sunkM, null, null);
+    return xaAirCsRrpo(tail(rrpo), blocks, valtbl, nomv, hasAexit, idom, dom, rpoPos, dm, frefs, nth(0n, r), nth(1n, r), (al_truthy(nth(3n, r)) ? mapPut(keepM, b, nth(2n, r)) : keepM), (al_truthy(chg) ? chg : nth(3n, r)));
   }
 }
 
 /** Scans block `b` backward and sinks pure single-result instructions into dominated colder/lower-depth blocks. */
 // local
 /** @param {readonly unknown[]} iv @param {bigint} i @param {bigint} b @param {bigint} db @param {readonly unknown[]} blocks */
-function xaAirCsScanBlk(iv, i, b, db, blocks, valtbl, nomv, hasAexit, idom, rpoPos, dm, frefs, ubM, sunkM, kept, bchg) {
+function xaAirCsScanBlk(iv, i, b, db, blocks, valtbl, nomv, hasAexit, idom, dom, rpoPos, dm, frefs, ubM, sunkM, kept, bchg) {
   if ((i < 0n)) {
     return [ubM, sunkM, kept, bchg];
   } else {
@@ -4738,7 +4739,7 @@ function xaAirCsScanBlk(iv, i, b, db, blocks, valtbl, nomv, hasAexit, idom, rpoP
             ? (
               (dt <= db)
                 ? (
-                  al_truthy(xaAirVDomP(b, tgt, idom))
+                  al_truthy(xaAirVDomP(b, tgt, dom))
                     ? (
                       al_truthy((al_truthy(nomv) ? nomv : (al_bool((dt < db)) || al_bool((!(al_equal(dty, "val")))))))
                         ? (
@@ -4771,9 +4772,9 @@ function xaAirCsScanBlk(iv, i, b, db, blocks, valtbl, nomv, hasAexit, idom, rpoP
     if (al_truthy(ok)) {
       const ub1 = xaAirCsAddOps(as, tgt, 1n, xaAirCsAddOps(as, b, -1n, ubM));
       const sm1 = mapPut(sunkM, tgt, cons(ins, (sunkM.get(tgt) ?? null)));
-      return xaAirCsScanBlk(iv, al_wrap((i - 1n)), b, db, blocks, valtbl, nomv, hasAexit, idom, rpoPos, dm, frefs, ub1, sm1, kept, true);
+      return xaAirCsScanBlk(iv, al_wrap((i - 1n)), b, db, blocks, valtbl, nomv, hasAexit, idom, dom, rpoPos, dm, frefs, ub1, sm1, kept, true);
     } else {
-      return xaAirCsScanBlk(iv, al_wrap((i - 1n)), b, db, blocks, valtbl, nomv, hasAexit, idom, rpoPos, dm, frefs, ubM, sunkM, cons(ins, kept), bchg);
+      return xaAirCsScanBlk(iv, al_wrap((i - 1n)), b, db, blocks, valtbl, nomv, hasAexit, idom, dom, rpoPos, dm, frefs, ubM, sunkM, cons(ins, kept), bchg);
     }
   }
 }
@@ -4826,13 +4827,14 @@ function xaAirOptLColdSinkFn(fn) {
       return fn;
     } else {
       const rpoPos = xaAirOptBuildRpoNum(rpo, 0n, new Map());
-      const beM = xaAirCsBackEdges(rpo, blocks, blkidx, idom, new Map());
+      const dom = ((nb > 4n) ? xaAirVDomEuler(idom, nb) : idom);
+      const beM = xaAirCsBackEdges(rpo, blocks, blkidx, dom, new Map());
       const dm = xaAirCsLoopDepths(mapKeys(beM), beM, predsM, new Map());
       const frefs = xaAirUivFactRefs(fn, blocks, 0n, nb, xaAirDbpMarkPfacts(xaAirFnParams(fn), new Map()));
       const ubM = xaAirCsBuildUb(rpo, blocks, new Map());
       const nomv = xaAirVHasAttrP(xaAirFnAttrs(fn), "sv-nomv");
       const hasAexit = xaAirCsHasAexitP(blocks, 0n, nb);
-      const r = xaAirCsRrpo(reverse(rpo), blocks, xaAirFnValtbl(fn), nomv, hasAexit, idom, rpoPos, dm, frefs, ubM, new Map(), new Map(), null);
+      const r = xaAirCsRrpo(reverse(rpo), blocks, xaAirFnValtbl(fn), nomv, hasAexit, idom, dom, rpoPos, dm, frefs, ubM, new Map(), new Map(), null);
       if ((!(al_truthy(nth(2n, r))))) {
         return fn;
       } else {

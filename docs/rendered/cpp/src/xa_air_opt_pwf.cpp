@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 267 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 265 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -187,6 +187,13 @@ template <typename T> inline bool al_is_null(const T& x) {
   else if constexpr (requires { x.has_value(); }) return !x.has_value();
   else if constexpr (std::is_pointer_v<std::remove_cv_t<std::remove_reference_t<T>>>) return x == nullptr;
   else { (void)x; return false; }
+}
+template <typename T> inline bool al_list_empty(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (requires { x.has_value(); *x; }) return !x.has_value() || al_list_empty(*x);
+  else if constexpr (!std::is_same_v<D, std::string> &&
+                     requires { typename D::value_type; x.empty(); std::declval<D&>().push_back(std::declval<typename D::value_type>()); }) return x.empty();
+  else return al_is_null(x);
 }
 template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
 template <typename R, typename T> inline R al_narrow(T&& x) {
@@ -1472,7 +1479,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when every edge state of `sts` maps key `k` to proof `pv`.
-// local
 [[nodiscard]] AlVal xa_air_pwf_all_same_p(auto sts, auto k, auto pv) {
   if (al_is_null(sts)) {
     return true;
@@ -1480,22 +1486,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return xa_air_pwf_all_same_p(al_tail(sts), k, pv);
   } else {
     return nullptr;
-  }
-}
-
-/// Keys of `ks` whose proof in `st0` is identical in every other edge state `sts`, added to `acc`.
-// local
-[[nodiscard]] AlVal xa_air_pwf_meet_keys(auto ks, auto st0, auto sts, auto acc) {
-  if (al_is_null(ks)) {
-    return acc;
-  } else {
-    const auto k = al_head(ks);
-    return xa_air_pwf_meet_keys(
-      al_tail(ks),
-      st0,
-      sts,
-      al_if(al_truthy(xa_air_pwf_all_same_p(sts, k, al_get(st0, k))), [&]() { return al_put(acc, k, al_get(st0, k)); }, [&]() { return acc; })
-    );
   }
 }
 
@@ -1604,48 +1594,62 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Proofs of the parameters `params` (from index `j`) of join `b` added to `st`, creating flags as needed: `(st . fl)`.
-/// A parameter without a proof on every edge loses any proof of its name (it is bound anew here).
+/// Proofs of the parameters `params` (from index `j`) of join `b` (RPO rank `rb`) added to `st`, creating flags only
+/// for live parameters (`xa-air-pwf-live-at-p`): `(st . fl)`.
 // local
-[[nodiscard]] AlVal xa_air_pwf_join_params(auto b, auto params, auto j, auto es, auto sts, auto st, auto fl, auto hdr) {
+[[nodiscard]] AlVal xa_air_pwf_join_params(auto b, auto rb, auto params, auto j, auto es, auto sts, auto st, auto fl, auto hdr, auto da) {
   if (al_is_null(params)) {
     return al_cons(st, fl);
   } else {
     const auto q = al_head(params);
-    const auto mode = al_if(al_equal(al_str(xa_air_v_param_type(q)), "val"), [&]() { return xa_air_pwf_hdr_mode(xa_air_pwf_param_mode(es, sts, j, nullptr, true, nullptr), hdr); }, [&]() { return nullptr; });
+    const auto qn = xa_air_v_param_name(q);
+    const auto mode = [&]() -> AlVal {
+      if (al_equal(al_str(xa_air_v_param_type(q)), "val") &&
+        al_truthy(xa_air_pwf_live_at_p(qn, rb, da))) {
+        return xa_air_pwf_hdr_mode(xa_air_pwf_param_mode(es, sts, j, nullptr, true, nullptr), hdr);
+      } else {
+        return nullptr;
+      }
+    }();
     if (al_is_null(mode)) {
       return xa_air_pwf_join_params(
         b,
+        rb,
         al_tail(params),
         al_fx_add(j, int64_t{1}),
         es,
         sts,
-        xa_air_pwf_kill(st, xa_air_v_param_name(q)),
+        xa_air_pwf_kill(st, qn),
         fl,
-        hdr
+        hdr,
+        da
       );
     } else if (al_eq(al_head(mode), al_sym("yes"))) {
       return xa_air_pwf_join_params(
         b,
+        rb,
         al_tail(params),
         al_fx_add(j, int64_t{1}),
         es,
         sts,
-        al_put(st, xa_air_v_param_name(q), al_cons(al_nth(int64_t{1}, mode), true)),
+        al_put(st, qn, al_cons(al_nth(int64_t{1}, mode), true)),
         fl,
-        hdr
+        hdr,
+        da
       );
     } else {
       const auto nf = xa_air_pwf_new_flag(b, j, mode, es, sts, fl);
       return xa_air_pwf_join_params(
         b,
+        rb,
         al_tail(params),
         al_fx_add(j, int64_t{1}),
         es,
         sts,
-        al_put(st, xa_air_v_param_name(q), al_cons(al_nth(int64_t{1}, mode), al_head(nf))),
+        al_put(st, qn, al_cons(al_nth(int64_t{1}, mode), al_head(nf))),
         al_tail(nf),
-        hdr
+        hdr,
+        da
       );
     }
   }
@@ -1703,42 +1707,57 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Keys of the edge states `sts` missing from `base` (the values whose proofs differ between the edges).
+/// Entry proofs of the non-barrier join `b` (RPO rank `rb`, in-edges `es`) and the flags it creates: `(st . fl)`.
+/// Prunes SSA names dead after `rb` (`da`, `xa-air-pwf-dead-after`) so chained FBIP diamonds stay O(N) instead of O(N^2).
 // local
-[[nodiscard]] AlVal xa_air_pwf_cand_keys(auto sts, auto base, auto acc) {
-  if (al_is_null(sts)) {
-    return acc;
-  } else {
-    return xa_air_pwf_cand_keys(
-      al_tail(sts),
-      base,
-      xa_air_opt_licm_optional_loop(al_map_keys(al_head(sts)), base, acc)
-    );
-  }
-}
-
-/// Entry proofs of the non-barrier join `b` (in-edges `es`) and the flags it creates: `(st . fl)`. A value proven
-/// identically on every edge keeps its proof; one proven or flagged on only some edges, and every container
-/// parameter with a proof on some edge, gets a flag instead. At a cycle header (`hdr`, the second walk's dominance
-/// data) every proof is a flag, since a back edge's state is the first walk's exit state of its source block, and only
-/// a value defined in a block that strictly dominates `b` keeps one: a parameter of `b` is bound anew by each edge and
-/// a value defined inside the cycle is defined anew on each trip, so their back-edge proofs describe stale values.
-// local
-[[nodiscard]] AlVal xa_air_pwf_join(auto b, auto params, auto es, auto exits, auto wsite, auto fl, auto hdr) {
+[[nodiscard]] AlVal xa_air_pwf_join(auto b, auto rb, auto params, auto es, auto exits, auto wsite, auto fl, auto hdr, auto da) {
   const auto sts = xa_air_pwf_edge_sts(es, exits, wsite, nullptr);
   const auto st0 = al_head(sts);
-  const auto base = al_if(al_truthy(hdr), [&]() { return AlMap{}; }, [&]() { return xa_air_pwf_meet_keys(al_map_keys(st0), st0, al_tail(sts), AlMap{}); });
-  const auto ks = al_map_keys(xa_air_pwf_cand_keys(sts, base, AlMap{}));
-  const auto vr = xa_air_pwf_join_vals(
-    b,
-    al_if(al_truthy(hdr), [&]() { return xa_air_pwf_outer_keys(ks, b, hdr, nullptr); }, [&]() { return ks; }),
-    es,
-    sts,
-    base,
-    fl,
-    hdr
-  );
-  return xa_air_pwf_join_params(b, params, int64_t{0}, es, sts, al_head(vr), al_tail(vr), hdr);
+  if ((!al_truthy(hdr)) && al_is_null(al_tail(sts))) {
+    return xa_air_pwf_join_params(
+      b,
+      rb,
+      params,
+      int64_t{0},
+      es,
+      sts,
+      xa_air_pwf_prune_st(st0, rb, da),
+      fl,
+      hdr,
+      da
+    );
+  } else {
+    const auto base = al_if(al_truthy(hdr), [&]() { return AlMap{}; }, [&]() { return xa_air_pwf_meet_live(st0, al_tail(sts), rb, da); });
+    const auto cm = xa_air_pwf_cand_live(sts, base, rb, da, AlMap{});
+    const auto ks = al_if((al_len(cm) == int64_t{0}), [&]() { return nullptr; }, [&]() { return al_map_keys(cm); });
+    const auto vr = [&]() -> AlVal {
+      if (al_list_empty(ks)) {
+        return al_cons(base, fl);
+      } else {
+        return xa_air_pwf_join_vals(
+          b,
+          al_if(al_truthy(hdr), [&]() { return xa_air_pwf_outer_keys(ks, b, hdr, nullptr); }, [&]() { return ks; }),
+          es,
+          sts,
+          base,
+          fl,
+          hdr
+        );
+      }
+    }();
+    return xa_air_pwf_join_params(
+      b,
+      rb,
+      params,
+      int64_t{0},
+      es,
+      sts,
+      al_head(vr),
+      al_tail(vr),
+      hdr,
+      da
+    );
+  }
 }
 
 /// The names of `ks` defined in a block that strictly dominates block `b` (`dom` = `(def-blocks . idom)`), consed onto
@@ -2087,20 +2106,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// exits seeded into `exits` (every block's own entry is rewritten before a later block reads it, so only back edges see
 /// a seeded state).
 // local
-[[nodiscard]] AlVal xa_air_pwf_walk(auto rpo, auto blocks, auto preds, auto irr, auto rn, auto wsite, auto exits, auto fl, auto pass2, auto hdrs, auto ev, auto ro_fns) {
+[[nodiscard]] AlVal xa_air_pwf_walk(auto rpo, auto blocks, auto preds, auto irr, auto rn, auto wsite, auto exits, auto fl, auto pass2, auto hdrs, auto ev, auto ro_fns, auto da) {
   if (al_is_null(rpo)) {
     return al_list(exits, fl, hdrs);
   } else {
     const auto b = al_head(rpo);
     const auto blk = al_vec_ref(blocks, b);
     const auto es = al_get(preds, b);
+    const auto rb = xa_air_opt_rn_get(rn, b);
     const auto hard = xa_air_pwf_barrier_p(b, blk, es, irr, rn);
-    const auto cyc = al_and(
-      (!al_truthy(hard)),
-      [&]() -> AlVal {
-        return xa_air_pwf_retreat_p(es, xa_air_opt_rn_get(rn, b), rn);
-      }
-    );
+    const auto cyc = al_and((!al_truthy(hard)), [&]() -> AlVal { return xa_air_pwf_retreat_p(es, rb, rn); });
     const auto carry = al_and(cyc, [&]() -> AlVal { return xa_air_pwf_carry_ok_p(blk, b, es, blocks, ev); });
     const auto jr = [&]() -> AlVal {
       if (al_truthy(hard) || (al_truthy(cyc) && (!(al_truthy(pass2) && al_truthy(carry))))) {
@@ -2108,12 +2123,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       } else {
         return xa_air_pwf_join(
           b,
+          rb,
           xa_air_blk_params(blk),
           es,
           exits,
           wsite,
           fl,
-          al_if(al_truthy(cyc), [&]() { return pass2; }, [&]() { return nullptr; })
+          al_if(al_truthy(cyc), [&]() { return pass2; }, [&]() { return nullptr; }),
+          da
         );
       }
     }();
@@ -2131,7 +2148,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       pass2,
       al_if(al_truthy(carry), [&]() { return al_put(hdrs, b, true); }, [&]() { return hdrs; }),
       ev,
-      ro_fns
+      ro_fns,
+      da
     );
   }
 }
@@ -2544,6 +2562,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// instead of resetting it to 0 (any unsafe op still kills proofs to 0). Returns `(exits fl hdrs)`.
 // local
 [[nodiscard]] AlVal xa_air_pwf_walks(auto rr, auto blocks, auto preds, auto irr, auto wsite, auto fl0, auto sites, auto ro_fns) {
+  const auto da = xa_air_pwf_dead_after(al_head(rr), preds, al_tail(rr), sites);
   const auto ev = xa_air_pwf_every_hdrs(
     al_head(rr),
     blocks,
@@ -2565,7 +2584,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     nullptr,
     AlMap{},
     ev,
-    ro_fns
+    ro_fns,
+    da
   );
   if (al_len(al_nth(int64_t{2}, w1)) == int64_t{0}) {
     return w1;
@@ -2590,7 +2610,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       dom,
       AlMap{},
       ev,
-      ro_fns
+      ro_fns,
+      da
     );
     const auto fl2 = al_nth(int64_t{1}, w2);
     if (al_is_null(al_nth(int64_t{1}, fl2))) {
@@ -2614,7 +2635,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         dom,
         AlMap{},
         ev,
-        ro_fns
+        ro_fns,
+        da
       );
     }
   }

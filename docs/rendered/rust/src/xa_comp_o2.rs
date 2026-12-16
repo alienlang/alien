@@ -2008,7 +2008,8 @@ pub fn xa_o2_sf_eval(expr: Val, sfenv: Val, lex: Val, tenv: Val, kstk: Val, sfct
                     let b0 = head(bnds);
                     let v0 = xa_mac_bnd_var(b0).to_string();
                     let rhs0 = nth(1, b0);
-                    xa_o2_sf_eval(rhs0, sfenv, lex, tenv, cons(vec![1, v0, rhs0, tail(bnds), bnds, lastb, sfenv, lex, tenv, sfenv, lex, tenv], kstk), sfctx)
+                    let bcnt = xa_o2_let_bnd_counts(bnds, HashMap::new());
+                    xa_o2_sf_eval(rhs0, sfenv, lex, tenv, cons(vec![1, v0, rhs0, tail(bnds), bcnt, lastb, sfenv, lex, tenv, sfenv, lex, tenv], kstk), sfctx)
                 }
             }
         } else if (hn == "let*") {
@@ -2117,7 +2118,14 @@ pub fn xa_o2_sf_cont(val: Val, kstk: Val, sfctx: Val) -> Val {
                 let osf = nth(6, fr);
                 let olex = nth(7, fr);
                 let otenv = nth(8, fr);
-                let dupp = (xa_o2_bce_count_bnd(allb, vn, 0) > 1);
+                let dupp = if mapp(allb) {
+                    {
+                        let c = allb.get(vn);
+                        ((!c.is_none()) && (c > 1))
+                    }
+                } else {
+                    (xa_o2_bce_count_bnd(allb, vn, 0) > 1)
+                };
                 let ismut = (!((xa_sb_has_p(vn, mset)).is_none()));
                 let nsf = xa_avl_put(
                     vn,
@@ -2339,7 +2347,14 @@ pub fn xa_o2_tf_bind_let(bnds: Val, allb: Val, olex: Val, otenv: Val, osf: Val, 
             let vn = xa_mac_bnd_var(b0).to_string();
             let rhs = nth(1, b0);
             let ismut = (!((xa_sb_has_p(vn, mset)).is_none()));
-            let isdup = (xa_o2_bce_count_bnd(allb, vn, 0) > 1);
+            let isdup = if mapp(allb) {
+                {
+                    let c = allb.get(vn);
+                    ((!c.is_none()) && (c > 1))
+                }
+            } else {
+                (xa_o2_bce_count_bnd(allb, vn, 0) > 1)
+            };
             let vt = (if al_truthy(&(ismut)) { 0 } else { xa_typ_infer_val(rhs, otenv, tstate) });
             let vsf = if (al_truthy(&(ismut)) || al_truthy(&(isdup))) {
                 None
@@ -2441,7 +2456,7 @@ pub fn xa_o2_tf_loop(stk: Val, totalset: Val, tstate: Val, funs: Val, ftypes: Va
                 if (pairp(args).is_none() || xa_asm_proper_list_p(head(args)).is_none()) {
                     None
                 } else {
-                    let lr = xa_o2_tf_bind_let(head(args), head(args), lex, tenv, sfenv, lex, tenv, sfenv, tstate, mset, totalset, globs, rem);
+                    let lr = xa_o2_tf_bind_let(head(args), xa_o2_let_bnd_counts(head(args), HashMap::new()), lex, tenv, sfenv, lex, tenv, sfenv, tstate, mset, totalset, globs, rem);
                     if lr.is_none() {
                         None
                     } else {
@@ -3094,8 +3109,7 @@ fn xa_o2_cse_case_exprs(clauses: Val, acc: Val) -> Val {
 
 /// Explicit-stack check returning `t` when `stk` contains any `!ffi`, `extern-c`, indirect, or impure user call that
 /// could alter external host state (such as revoking an `ext-bytes` mapping), invalidating pure user-fn CSE.
-// local
-fn xa_o2_cse_scope_has_ffi_p(stk: Val, funs: Val, ctxinfo: Val) -> Val {
+pub fn xa_o2_cse_scope_has_ffi_p(stk: Val, funs: Val, ctxinfo: Val) -> Val {
     if stk.is_none() {
         None
     } else {
@@ -3409,8 +3423,7 @@ fn xa_o2_cse_td_bump_xs(xs: Val, vers: Val) -> Val {
 }
 
 /// Snapshots `(nm . ver)` pairs for every watched name in `watched` against current `vers`.
-// local
-fn xa_o2_cse_td_snap(watched: Val, vers: Val, acc: Val) -> Val {
+pub fn xa_o2_cse_td_snap(watched: Val, vers: Val, acc: Val) -> Val {
     if watched.is_none() {
         acc
     } else {
@@ -3464,8 +3477,7 @@ fn xa_o2_cse_td_avail_hit(k: Val, expr: Val, avail: Val, vers: Val) -> Val {
 }
 
 /// Explicit-stack list driver for top-down versioned CSE and copy-prop substitution.
-// local
-fn xa_o2_cse_td_list(xs: Val, avail: Val, cpenv: Val, vers: Val, kstk: Val) -> Val {
+pub fn xa_o2_cse_td_list(xs: Val, avail: Val, cpenv: Val, vers: Val, kstk: Val) -> Val {
     if xs.is_none() {
         xa_o2_cse_td_cont(None, kstk)
     } else if ((avail.len() == 0) && (cpenv.len() == 0)) {
@@ -3680,8 +3692,7 @@ fn xa_o2_letstar_has_cp_p(rbnds: Val) -> Val {
 }
 
 /// Builds forward list of booleans `suffix-has-ffi[k]` (true when any later binding RHS or `curbody` has FFI/impure calls).
-// local
-fn xa_o2_letstar_suffix_ffi(rbnds: Val, cur_ffi: Val, funs: Val, ctxinfo: Val, acc: Val) -> Val {
+pub fn xa_o2_letstar_suffix_ffi(rbnds: Val, cur_ffi: Val, funs: Val, ctxinfo: Val, acc: Val) -> Val {
     if rbnds.is_none() {
         acc
     } else {

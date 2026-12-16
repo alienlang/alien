@@ -1410,7 +1410,14 @@ fn xa_o2_bce_bind_let_facts(bnds: Val, allb: Val, outer_benv: Val, cur_benv: Val
             xa_o2_bce_bind_let_facts(tail(bnds), allb, outer_benv, cur_benv, tstate, funs, mset)
         } else {
             let vn = xa_mac_bnd_var(b0).to_string();
-            let nb = if (xa_o2_bce_count_bnd(allb, vn, 0) > 1) {
+            let nb = if al_truthy(&(if mapp(allb) {
+                    {
+                        let c = allb.get(vn);
+                        ((!c.is_none()) && (c > 1))
+                    }
+                } else {
+                    (xa_o2_bce_count_bnd(allb, vn, 0) > 1)
+                })) {
                 cur_benv
             } else {
                 xa_o2_bce_bind_one_fact(vn, nth(1, b0), outer_benv, cur_benv, tstate, funs, mset)
@@ -1874,7 +1881,7 @@ fn xa_o2_bce_scan_loop(stk: Val, curfn: Val, mode: Val, tstate: Val, funs: Val, 
                         let bnds = head(args);
                         let bnames = xa_cap_let_names(bnds, None);
                         let b1 = xa_o2_bce_shadow_names_benv(bnames, mset, benv);
-                        let nb0 = xa_o2_bce_bind_let_facts(bnds, bnds, benv, b1, tstate, funs, mset);
+                        let nb0 = xa_o2_bce_bind_let_facts(bnds, xa_o2_let_bnd_counts(bnds, HashMap::new()), benv, b1, tstate, funs, mset);
                         let nb = xa_o2_bce_purge_targets_benv(bnames, nb0);
                         let s1 = xa_o2_bce_push_list_tbl(tail(args), nb, xa_sym_set_add_list(bnames, pshad), tbl, rem);
                         xa_o2_bce_scan_loop(xa_o2_bce_push_list_tbl(xa_o2_collect_rhss(bnds, None), benv, pshad, tbl, s1), curfn, mode, tstate, funs, globs, mset, finfo, tbl)

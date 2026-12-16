@@ -4325,6 +4325,8 @@ func xaAirOptIdomPvLoop(predsM any, b int64, nb int64, pv []any) []any {
 func xaAirOptIdomDInter2(f1 int64, f2 int64, r1 int64, r2 int64, idv []int64, rnv []int64) []int64 {
 	if (f1 == f2) {
 		return i64VecSet(idv, alWrap((alLen(idv) - 1)), f1)
+	} else if ((f1 == 0) || (f2 == 0)) {
+		return i64VecSet(idv, alWrap((alLen(idv) - 1)), 0)
 	} else if (r1 > r2) {
 		nf1 := alVecRef(idv, f1)
 		return xaAirOptIdomDInter2(nf1, f2, alVecRef(rnv, nf1), r2, idv, rnv)
@@ -4335,10 +4337,11 @@ func xaAirOptIdomDInter2(f1 int64, f2 int64, r1 int64, r2 int64, idv []int64, rn
 }
 
 // Intersect remaining processed predecessors in `ps` into `cur`, storing result in `idv[nb + 1]` (zero borrows/allocs).
+// Entry block 0 is the unique root of the dominator tree over reachable blocks, so `cur == 0` is absorbing.
 // local
 // !unique: idv: !i64-vec, -> !i64-vec
 func xaAirOptIdomDMerge(ps any, cur int64, idv []int64, rnv []int64, nb int64) []int64 {
-	if (ps == nil) {
+	if ((ps == nil) || (cur == 0)) {
 		return i64VecSet(idv, alWrap((nb + 1)), cur)
 	} else {
 		p := alHead(ps)

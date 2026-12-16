@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 309 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 314 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -49,13 +49,6 @@ function al_vec_ref(v: any, i: any): any { // negative i counts from the end; ou
   const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
   if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
   return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
-}
-function al_map_fold(fn: any, init: any, m: any): any { // unordered fold calling fn(acc, k, v) for each entry
-  if (typeof fn !== "function") throw new TypeError("map-fold: expected function");
-  if (!(m instanceof Map)) throw new TypeError("map-fold: expected map");
-  let acc = init;
-  for (const [k, v] of m.entries()) acc = fn(acc, k, v);
-  return acc;
 }
 function al_div(a: any, b: any): any { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
   if (typeof a === "bigint" && typeof b === "bigint") {
@@ -4908,80 +4901,54 @@ export function xaAirOptLBswapFn(fn: unknown): unknown {
   }
 }
 
-/**
- * Keep GC-/call-invariant dom-prop `ptr-m` keys across calls and merges (incl. immutable length & `ult` facts).
- * First-byte dispatched invariant-key test for `xa-air-opt-dp-keep-ptr-inv2`.
- */
-// local
-function xaAirOptDpPtrInvKeyP(k: unknown): boolean {
-  if ((!stringp(k))) {
-    return null;
+/** Insert key `k -> v` into volatile overlay map `vm` (allocating `(map)` lazily when `vm` is nil). */
+export function xaAirOptDpVolPut(vm: unknown, k: unknown, v: unknown): unknown {
+  return mapPut(((vm === null) ? new Map() : vm), k, v);
+}
+
+/** Lookup `k` across invariant map `inv` and volatile overlay `vol` (`vol` shadows `inv` when present). */
+export function xaAirOptDpOvGet(inv: unknown, vol: unknown, k: unknown): unknown {
+  if (((!(vol === null)) && vol.has(k))) {
+    return (vol.get(k) ?? null);
   } else {
-    const n = al_len(k);
-    if ((n < 3n)) {
-      return null;
-    } else {
-      const c0 = al_at(k, 0n);
-      if ((c0 === 108n)) {
-        return al_or(
-          stringEqAt(k, 0n, "lv:"),
-          () => al_or(
-            stringEqAt(k, 0n, "lb:"),
-            () => (
-              (n >= 4n)
-                ? al_or(
-                  stringEqAt(k, 0n, "ls3:"),
-                  () => al_or(stringEqAt(k, 0n, "lb8:"), () => stringEqAt(k, 0n, "lbv:"))
-                )
-                : null
-            )
-          )
-        );
-      } else if ((c0 === 117n)) {
-        return al_or(
-          stringEqAt(k, 0n, "ul:"),
-          () => al_or(
-            stringEqAt(k, 0n, "um:"),
-            () => al_or(
-              ((n >= 4n) ? stringEqAt(k, 0n, "ubv:") : null),
-              () => ((n >= 5n) ? stringEqAt(k, 0n, "ub8v:") : null)
-            )
-          )
-        );
-      } else if ((c0 === 115n)) {
-        return ((n >= 5n) ? al_or(stringEqAt(k, 0n, "s104:"), () => stringEqAt(k, 0n, "shl3:")) : null);
-      } else if ((c0 === 114n)) {
-        return ((n >= 4n) ? stringEqAt(k, 0n, "ref:") : null);
-      } else if ((c0 === 97n)) {
-        return stringEqAt(k, 0n, "ak:");
-      } else if ((c0 === 112n)) {
-        return stringEqAt(k, 0n, "pv:");
-      } else {
-        return null;
-      }
-    }
+    return (inv.get(k) ?? null);
   }
 }
 
-export function xaAirOptDpKeepPtrInv2(ptrM: unknown): unknown {
-  if ((al_len(ptrM) === 0n)) {
-    return ptrM;
-  } else if (al_truthy(al_map_fold(((ok, k, _v) => {
-    if (al_truthy(ok)) {
-      return xaAirOptDpPtrInvKeyP(k);
-    } else {
-      return null;
-    }
-  }), true, ptrM))) {
-    return ptrM;
+/** Insert invariant key `k -> v` into `(inv . vol)`, removing any shadowed volatile entry for `k`. */
+export function xaAirOptDpOvPutInv(inv: unknown, vol: unknown, k: unknown, v: unknown): unknown {
+  return cons(mapPut(inv, k, v), (((!(vol === null)) && vol.has(k)) ? mapDel(vol, k) : vol));
+}
+
+/** Insert volatile key `k -> v` into `(inv . vol)` without touching invariant map `inv`. */
+export function xaAirOptDpOvPutVol(inv: unknown, vol: unknown, k: unknown, v: unknown): unknown {
+  return cons(inv, xaAirOptDpVolPut(vol, k, v));
+}
+
+/** Drop all volatile facts in strict O(1) by discarding the volatile overlay root (`vol -> nil`). */
+export function xaAirOptDpOvClear(ov: unknown): unknown {
+  if ((tail(ov) === null)) {
+    return ov;
   } else {
-    return al_map_fold(((out, k, v) => {
-      if (al_truthy(xaAirOptDpPtrInvKeyP(k))) {
-        return mapPut(out, k, v);
-      } else {
-        return out;
-      }
-    }), new Map(), ptrM);
+    return cons(head(ov), null);
+  }
+}
+
+/** True when dom-prop `add-m` key `k` is GC-/call-invariant (`"vl:"` or `"vb:"`). */
+export function xaAirOptDpAddInvP(k: unknown): unknown {
+  return (
+    stringp(k)
+      ? ((al_len(k) >= 3n) ? al_or(stringEqAt(k, 0n, "vl:"), () => stringEqAt(k, 0n, "vb:")) : null)
+      : null
+  );
+}
+
+/** Route key `k -> v` into invariant `add-m` (`"vl:"`/`"vb:"`) or volatile overlay `vadd-m`. */
+export function xaAirOptDpPutAddOv(inv: unknown, vol: unknown, k: unknown, v: unknown): unknown {
+  if (al_truthy(xaAirOptDpAddInvP(k))) {
+    return xaAirOptDpOvPutInv(inv, vol, k, v);
+  } else {
+    return xaAirOptDpOvPutVol(inv, vol, k, v);
   }
 }
 

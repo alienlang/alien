@@ -1466,7 +1466,14 @@ function xaO2BceBindLetFacts(bnds: unknown, allb: unknown, outerBenv: unknown, c
     } else {
       const vn = al_str(xaMacBndVar(b0));
       const nb = (
-        (xaO2BceCountBnd(allb, vn, 0n) > 1n)
+        al_truthy((
+          mapp(allb)
+            ? (() => {
+              const c = (allb.get(vn) ?? null);
+              return (al_bool((!(c === null))) && al_bool((c > 1n)));
+            })()
+            : al_bool((xaO2BceCountBnd(allb, vn, 0n) > 1n))
+        ))
           ? curBenv
           : xaO2BceBindOneFact(vn, nth(1n, b0), outerBenv, curBenv, tstate, funs, mset)
       );
@@ -1949,7 +1956,7 @@ function xaO2BceScanLoop(stk: unknown, curfn: unknown, mode: unknown, tstate: un
               const bnds = head(args);
               const bnames = xaCapLetNames(bnds, null);
               const b1 = xaO2BceShadowNamesBenv(bnames, mset, benv);
-              const nb0 = xaO2BceBindLetFacts(bnds, bnds, benv, b1, tstate, funs, mset);
+              const nb0 = xaO2BceBindLetFacts(bnds, xaO2LetBndCounts(bnds, new Map()), benv, b1, tstate, funs, mset);
               const nb = xaO2BcePurgeTargetsBenv(bnames, nb0);
               const s1 = xaO2BcePushListTbl(tail(args), nb, xaSymSetAddList(bnames, pshad), tbl, rem);
               return xaO2BceScanLoop(xaO2BcePushListTbl(xaO2CollectRhss(bnds, null), benv, pshad, tbl, s1), curfn, mode, tstate, funs, globs, mset, finfo, tbl);

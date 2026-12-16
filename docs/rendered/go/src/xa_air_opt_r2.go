@@ -3771,7 +3771,7 @@ func xaAirR2gExprKey(op any, args any, allowAddSel any) any {
 // Dom-prop fast-sub hook extending AIR-L GVN to `l.mul`, `l.xor`, `l.or`, `l.shr` (commutative canonicalized).
 // Leaves `l.shl`/`l.sar`/`l.and` intact for pre-R2 `uiv2`/`r1-bce-win`/`r2-post-dom` pattern matchers; all 7 ops
 // (`l.mul`, `l.xor`, `l.shr`, `l.shl`, `l.or`, `l.and`, `l.sar`) are GVN'd post-`uiv2` by `xa-air-opt-r2-gvn-fn`.
-func xaAirOptR2DpBwMulSub(op any, args any, valtbl any, addM0 any) any {
+func xaAirOptR2DpBwMulSub(op any, args any, valtbl any, addM any, vaddM any) any {
 	if (!(alEqual(op, "l.mul") || alEqual(op, "l.xor") || alEqual(op, "l.or") || alEqual(op, "l.shr"))) {
 		return nil
 	} else {
@@ -3779,7 +3779,7 @@ func xaAirOptR2DpBwMulSub(op any, args any, valtbl any, addM0 any) any {
 		if (k == nil) {
 			return nil
 		} else {
-			hit := alGet(addM0, k)
+			hit := xaAirOptDpOvGet(addM, vaddM, k)
 			if (hit == nil) {
 				return alCons(alSym("rec"), k)
 			} else {

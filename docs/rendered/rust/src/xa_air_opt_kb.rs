@@ -3373,9 +3373,10 @@ pub fn xa_air_opt_l_unswitch_fn(fn_: Val) -> Val {
             let pri = xa_air_opt_blks_pri(blocks, blkidx);
             let rpo = nth(1, pri);
             let idom = nth(2, pri);
+            let dom = (if (nb > 4) { xa_air_v_dom_euler(idom, nb) } else { idom });
             let rpo_pos = xa_air_opt_build_rpo_num(rpo, 0, HashMap::new());
             let s = xa_air_opt_us_lca(tail(bids), head(bids), idom, rpo_pos, al_wrap((nb + 2)));
-            let reg_m = (if (s <= 0) { None } else { xa_air_opt_us_dom_set(blocks, 0, nb, s, idom, HashMap::new()) });
+            let reg_m = (if (s <= 0) { None } else { xa_air_opt_us_dom_set(blocks, 0, nb, s, dom, HashMap::new()) });
             if (reg_m.is_none() || (reg_m.len() > 80)) {
                 fn_
             } else {
@@ -4540,9 +4541,9 @@ fn xa_air_cs_blk_aexit_p(iv: Vec<Val>, i: i64, n: i64) -> Val {
     }
 }
 
-/// Walks blocks in reverse RPO, sinking eligible pure instructions toward their user-block LCA.
+/// Walks blocks in reverse RPO, sinking eligible pure instructions toward their user-block LCA (`dom` = Euler or `idom`).
 // local
-fn xa_air_cs_rrpo(rrpo: Val, blocks: Vec<Val>, valtbl: Val, nomv: Val, has_aexit: Val, idom: Val, rpo_pos: Val, dm: Val, frefs: Val, ub_m: Val, sunk_m: Val, keep_m: Val, chg: Val) -> Val {
+fn xa_air_cs_rrpo(rrpo: Val, blocks: Vec<Val>, valtbl: Val, nomv: Val, has_aexit: Val, idom: Val, dom: Val, rpo_pos: Val, dm: Val, frefs: Val, ub_m: Val, sunk_m: Val, keep_m: Val, chg: Val) -> Val {
     if rrpo.is_none() {
         vec![sunk_m, keep_m, chg]
     } else {
@@ -4557,14 +4558,14 @@ fn xa_air_cs_rrpo(rrpo: Val, blocks: Vec<Val>, valtbl: Val, nomv: Val, has_aexit
                 v
             }
         };
-        let r = xa_air_cs_scan_blk(iv, al_wrap((iv.len() - 1)), b, db, blocks, valtbl, nomv, has_aexit, idom, rpo_pos, dm, frefs, ub_m, sunk_m, None, None);
-        xa_air_cs_rrpo(tail(rrpo), blocks, valtbl, nomv, has_aexit, idom, rpo_pos, dm, frefs, nth(0, r), nth(1, r), (if al_truthy(&(nth(3, r))) { map_put(keep_m, b, nth(2, r)) } else { keep_m }), (if al_truthy(&(chg)) { chg } else { nth(3, r) }))
+        let r = xa_air_cs_scan_blk(iv, al_wrap((iv.len() - 1)), b, db, blocks, valtbl, nomv, has_aexit, idom, dom, rpo_pos, dm, frefs, ub_m, sunk_m, None, None);
+        xa_air_cs_rrpo(tail(rrpo), blocks, valtbl, nomv, has_aexit, idom, dom, rpo_pos, dm, frefs, nth(0, r), nth(1, r), (if al_truthy(&(nth(3, r))) { map_put(keep_m, b, nth(2, r)) } else { keep_m }), (if al_truthy(&(chg)) { chg } else { nth(3, r) }))
     }
 }
 
 /// Scans block `b` backward and sinks pure single-result instructions into dominated colder/lower-depth blocks.
 // local
-fn xa_air_cs_scan_blk(iv: Vec<Val>, i: i64, b: i64, db: i64, blocks: Vec<Val>, valtbl: Val, nomv: Val, has_aexit: Val, idom: Val, rpo_pos: Val, dm: Val, frefs: Val, ub_m: Val, sunk_m: Val, kept: Val, bchg: Val) -> Val {
+fn xa_air_cs_scan_blk(iv: Vec<Val>, i: i64, b: i64, db: i64, blocks: Vec<Val>, valtbl: Val, nomv: Val, has_aexit: Val, idom: Val, dom: Val, rpo_pos: Val, dm: Val, frefs: Val, ub_m: Val, sunk_m: Val, kept: Val, bchg: Val) -> Val {
     if (i < 0) {
         vec![ub_m, sunk_m, kept, bchg]
     } else {
@@ -4628,7 +4629,7 @@ fn xa_air_cs_scan_blk(iv: Vec<Val>, i: i64, b: i64, db: i64, blocks: Vec<Val>, v
         let ok = if (!tgt.is_none()) {
             if (!(tgt == b)) {
                 if (dt <= db) {
-                    if al_truthy(&(xa_air_v_dom_p(b, tgt, idom))) {
+                    if al_truthy(&(xa_air_v_dom_p(b, tgt, dom))) {
                         if al_truthy(&((if al_truthy(&(nomv)) { nomv } else { ((dt < db) || (!(dty == "val"))) }))) {
                             if (!(al_truthy(&(xa_air_v_has_attr_p(tattrs, "handler"))))) {
                                 if (!(al_truthy(&(xa_air_r1_blk_pinned_uses_p(blocks, tgt, d0))))) {
@@ -4665,9 +4666,9 @@ fn xa_air_cs_scan_blk(iv: Vec<Val>, i: i64, b: i64, db: i64, blocks: Vec<Val>, v
         if al_truthy(&(ok)) {
             let ub1 = xa_air_cs_add_ops(as_, tgt, 1, xa_air_cs_add_ops(as_, b, -1, ub_m));
             let sm1 = map_put(sunk_m, tgt, cons(ins, sunk_m.get(tgt)));
-            xa_air_cs_scan_blk(iv, al_wrap((i - 1)), b, db, blocks, valtbl, nomv, has_aexit, idom, rpo_pos, dm, frefs, ub1, sm1, kept, true)
+            xa_air_cs_scan_blk(iv, al_wrap((i - 1)), b, db, blocks, valtbl, nomv, has_aexit, idom, dom, rpo_pos, dm, frefs, ub1, sm1, kept, true)
         } else {
-            xa_air_cs_scan_blk(iv, al_wrap((i - 1)), b, db, blocks, valtbl, nomv, has_aexit, idom, rpo_pos, dm, frefs, ub_m, sunk_m, cons(ins, kept), bchg)
+            xa_air_cs_scan_blk(iv, al_wrap((i - 1)), b, db, blocks, valtbl, nomv, has_aexit, idom, dom, rpo_pos, dm, frefs, ub_m, sunk_m, cons(ins, kept), bchg)
         }
     }
 }
@@ -4726,7 +4727,8 @@ pub fn xa_air_opt_l_cold_sink_fn(fn_: Val) -> Val {
             fn_
         } else {
             let rpo_pos = xa_air_opt_build_rpo_num(rpo, 0, HashMap::new());
-            let be_m = xa_air_cs_back_edges(rpo, blocks, blkidx, idom, HashMap::new());
+            let dom = (if (nb > 4) { xa_air_v_dom_euler(idom, nb) } else { idom });
+            let be_m = xa_air_cs_back_edges(rpo, blocks, blkidx, dom, HashMap::new());
             let dm = xa_air_cs_loop_depths(map_keys(be_m), be_m, preds_m, HashMap::new());
             let frefs = xa_air_uiv_fact_refs(
                 fn_,
@@ -4738,7 +4740,7 @@ pub fn xa_air_opt_l_cold_sink_fn(fn_: Val) -> Val {
             let ub_m = xa_air_cs_build_ub(rpo, blocks, HashMap::new());
             let nomv = xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "sv-nomv");
             let has_aexit = xa_air_cs_has_aexit_p(blocks, 0, nb);
-            let r = xa_air_cs_rrpo(reverse(rpo), blocks, xa_air_fn_valtbl(fn_), nomv, has_aexit, idom, rpo_pos, dm, frefs, ub_m, HashMap::new(), HashMap::new(), None);
+            let r = xa_air_cs_rrpo(reverse(rpo), blocks, xa_air_fn_valtbl(fn_), nomv, has_aexit, idom, dom, rpo_pos, dm, frefs, ub_m, HashMap::new(), HashMap::new(), None);
             if (!(al_truthy(&(nth(2, r))))) {
                 fn_
             } else {

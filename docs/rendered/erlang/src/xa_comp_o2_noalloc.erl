@@ -1599,7 +1599,12 @@ xa_o2_bce_bind_let_facts(Bnds, Allb, OuterBenv, CurBenv, Tstate, Funs, Mset) ->
                 true -> xa_o2_bce_bind_let_facts(al_cdr(Bnds), Allb, OuterBenv, CurBenv, Tstate, Funs, Mset);
                 false ->
                     Vn = al_str(xa_mac_bnd_var(B0)),
-                    Nb = case (xa_o2_bce_count_bnd(Allb, Vn, 0) > 1) of
+                    Nb = case al_truthy(case is_map(Allb) of
+                        true ->
+                            C = maps:get(Vn, Allb, nil),
+                            ((not (C =:= nil orelse C =:= [])) andalso (C > 1));
+                        false -> (xa_o2_bce_count_bnd(Allb, Vn, 0) > 1)
+                    end) of
                         true -> CurBenv;
                         false -> xa_o2_bce_bind_one_fact(Vn, al_nth(1, B0), OuterBenv, CurBenv, Tstate, Funs, Mset)
                     end,
@@ -2174,7 +2179,7 @@ xa_o2_bce_scan_loop(Stk, Curfn, Mode, Tstate, Funs, Globs, Mset, Finfo, Tbl) ->
                                         Bnds = al_car(Args),
                                         Bnames = xa_cap_let_names(Bnds, nil),
                                         B1 = xa_o2_bce_shadow_names_benv(Bnames, Mset, Benv),
-                                        Nb0 = xa_o2_bce_bind_let_facts(Bnds, Bnds, Benv, B1, Tstate, Funs, Mset),
+                                        Nb0 = xa_o2_bce_bind_let_facts(Bnds, xa_o2_let_bnd_counts(Bnds, #{}), Benv, B1, Tstate, Funs, Mset),
                                         Nb = xa_o2_bce_purge_targets_benv(Bnames, Nb0),
                                         S1_2 = xa_o2_bce_push_list_tbl(al_cdr(Args), Nb, xa_sym_set_add_list(Bnames, Pshad), Tbl, Rem),
                                         xa_o2_bce_scan_loop(

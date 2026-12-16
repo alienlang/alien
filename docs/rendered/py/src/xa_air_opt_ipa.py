@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 221 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 235 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3244,8 +3244,8 @@ def xa_air_opt_dp_cmp_shl3_lazy(op, a0, a1, attrs, ptr_m, blocks, shl3_bad):
 def xa_air_opt_dp_cmp_shl3(op, a0, a1, attrs, ptr_m, blocks):
     return tail(xa_air_opt_dp_cmp_shl3_lazy(op, a0, a1, attrs, ptr_m, blocks, sym("unset")))
 
-# Tracks `hdr:`, `sub:`, `shl3:` keys in dom-prop `ptr-m` and `val`-typed length-load `[0, 2^60-1]` intervals in `srng`.
-def xa_air_opt_dp_track_i64(d0, op, args, valtbl, ptr_m, srng):
+# Tracks volatile `hdr:`/`sub:` keys in `vptr-m`, invariant `shl3:` in `ptr-m`, and length-load `[0, 2^60-1]` intervals in `srng`.
+def xa_air_opt_dp_track_i64(d0, op, args, valtbl, ptr_m, vptr_m, srng):
     if (al_equal(op, "l.load") and
         pairp(args) and
         pairp(tail(args)) and
@@ -3260,26 +3260,26 @@ def xa_air_opt_dp_track_i64(d0, op, args, valtbl, ptr_m, srng):
         if (not al_truthy(xa_air_v_type_is_p(xa_air_v_val_type(v, valtbl), "val"))):
             return None
         elif al_equal(off, -5):
-            return cons(map_put(ptr_m, ("hdr:" + d0), rv), srng)
+            return [ptr_m, xa_air_opt_dp_vol_put(vptr_m, ("hdr:" + d0), rv), srng]
         elif (al_equal(off, 3) and
             (((al_len(ptr_m) > 0) and ((("s104:" + v) in ptr_m) or (("s104:" + rv) in ptr_m))) or
                 al_truthy(xa_air_opt_l_sr_len_load_fit61_p(args, valtbl)))):
-            return cons(ptr_m, map_put(srng, d0, cons(0, 1152921504606846975)))
+            return [ptr_m, vptr_m, map_put(srng, d0, cons(0, 1152921504606846975))]
         elif (al_equal(off, 6) and al_truthy(xa_air_opt_l_sr_len_load_fit61_p(args, valtbl))):
-            return cons(ptr_m, map_put(srng, d0, cons(0, 1152921504606846975)))
+            return [ptr_m, vptr_m, map_put(srng, d0, cons(0, 1152921504606846975))]
         else:
             return None
-    elif (al_equal(op, "l.and") and (al_len(ptr_m) > 0) and pairp(args) and pairp(tail(args))):
+    elif (al_equal(op, "l.and") and (not (vptr_m is None)) and pairp(args) and pairp(tail(args))):
         a = head(args)
         b = head(tail(args))
         ta = xa_air_v_op_tag(a)
         tb = xa_air_v_op_tag(b)
         hn = (xa_air_v_op_arg1(a) if (al_eq(ta, sym("var")) and al_eq(tb, sym("imm-i")) and al_equal(xa_air_v_op_arg1(b), 248)) else (xa_air_v_op_arg1(b) if (al_eq(tb, sym("var")) and al_eq(ta, sym("imm-i")) and al_equal(xa_air_v_op_arg1(a), 248)) else None))
-        v = (None if (hn is None) else ptr_m.get(("hdr:" + hn)))
+        v = (None if (hn is None) else vptr_m.get(("hdr:" + hn)))
         if (v is None):
             return None
         else:
-            return cons(map_put(ptr_m, ("sub:" + d0), v), srng)
+            return [ptr_m, xa_air_opt_dp_vol_put(vptr_m, ("sub:" + d0), v), srng]
     elif (al_equal(op, "l.shl") and
         pairp(args) and
         pairp(tail(args)) and
@@ -3287,13 +3287,13 @@ def xa_air_opt_dp_track_i64(d0, op, args, valtbl, ptr_m, srng):
         al_eq(xa_air_v_op_tag(head(tail(args))), sym("imm-i")) and
         al_equal(xa_air_v_op_arg1(head(tail(args))), 3) and
         al_truthy(xa_air_opt_dp_srng_fit61_p(xa_air_v_op_arg1(head(args)), srng))):
-        return cons(map_put(ptr_m, ("shl3:" + d0), xa_air_v_op_arg1(head(args))), srng)
+        return [map_put(ptr_m, ("shl3:" + d0), xa_air_v_op_arg1(head(args))), vptr_m, srng]
     else:
         return None
 
-# Records `s104:<v>` in dom-prop `ptr-m` along the edge where `(hdr & 248)` equals a fixed-length vector subtag.
-def xa_air_opt_dp_sub104_edge(cinfo, ptr_m):
-    if (al_num_eq(al_len(ptr_m), 0) or (not pairp(cinfo))):
+# Records `s104:<v>` in invariant dom-prop `ptr-m` along the edge where volatile `(hdr & 248)` equals a vector subtag.
+def xa_air_opt_dp_sub104_edge(cinfo, ptr_m, vptr_m):
+    if ((vptr_m is None) or (not pairp(cinfo))):
         return ptr_m
     else:
         a = nth(1, cinfo)
@@ -3305,7 +3305,7 @@ def xa_air_opt_dp_sub104_edge(cinfo, ptr_m):
             al_truthy(xa_air_opt_dp_vec_subtag_p(xa_air_v_op_arg1(b)))) else (xa_air_v_op_arg1(b) if (al_eq(tb, sym("var")) and
             al_eq(ta, sym("imm-i")) and
             al_truthy(xa_air_opt_dp_vec_subtag_p(xa_air_v_op_arg1(a)))) else None))
-        v = (None if (sn is None) else ptr_m.get(("sub:" + sn)))
+        v = (None if (sn is None) else vptr_m.get(("sub:" + sn)))
         if (v is None):
             return ptr_m
         else:
@@ -4382,4 +4382,152 @@ def xa_air_ipa_spec_fixnum(funcs):
         r = xa_air_ipa_fix_fns_loop(funcs, cands, [{}, fm, None, 0], None, None)
         out = (funcs if (not al_truthy(nth(2, r))) else xa_append_fast(nth(0, r), reverse(nth(2, nth(1, r)))))
         return xa_air_ipa_mark_sv_nomv(out)
+
+# Fill `eff[i..hi] = val` in place.
+# local
+# !unique: eff: !i64-vec, -> !i64-vec
+def xa_air_pwf_da_fill(eff: list[int], i: int, hi: int, val: int) -> list[int]:
+    if (i > hi):
+        return eff
+    else:
+        return xa_air_pwf_da_fill(i64_vec_set(eff, i, val), al_wrap((i + 1)), hi, val)
+
+# Sweep `max-r[0..nr)` left-to-right merging overlapping retreating-edge intervals `[L, R]` into `eff[L..R] = R`.
+# local
+# !unique: eff: !i64-vec, -> !i64-vec
+def xa_air_pwf_da_sweep(max_r: list[int], eff: list[int], r: int, nr: int, l: int, cur: int) -> list[int]:
+    if (r >= nr):
+        return eff
+    else:
+        mr = al_vec_ref(max_r, r)
+        c1 = (mr if (mr > cur) else cur)
+        if al_num_eq(c1, r):
+            return xa_air_pwf_da_sweep(max_r, xa_air_pwf_da_fill(eff, l, r, r), al_wrap((r + 1)), nr, al_wrap((r + 1)), al_wrap((r + 1)))
+        else:
+            return xa_air_pwf_da_sweep(max_r, eff, al_wrap((r + 1)), nr, l, c1)
+
+# Record every retreating edge `p -> b` (`rb <= rp`) from `es` into `max-r[rb] = max(max-r[rb], rp)`.
+# local
+# !unique: max_r: !i64-vec, -> !i64-vec
+def xa_air_pwf_da_ret_es(es, rb: int, rn, max_r: list[int]) -> list[int]:
+    if (es is None):
+        return max_r
+    else:
+        rp = xa_air_opt_rn_get(rn, nth(0, head(es)))
+        return xa_air_pwf_da_ret_es(tail(es), rb, rn, (
+            i64_vec_set(max_r, rb, rp)
+            if ((not (rp is None)) and (rb <= rp) and (rp > al_vec_ref(max_r, rb)))
+            else max_r
+        ))
+
+# Walk `rpo` recording retreating-edge right endpoints into `max-r`.
+# local
+# !unique: max_r: !i64-vec, -> !i64-vec
+def xa_air_pwf_da_ret_rpo(rpo, preds, rn, max_r: list[int]) -> list[int]:
+    if (rpo is None):
+        return max_r
+    else:
+        b = head(rpo)
+        rb = xa_air_opt_rn_get(rn, b)
+        es = preds.get(b)
+        return xa_air_pwf_da_ret_rpo(tail(rpo), preds, rn, (max_r if ((rb is None) or (es is None)) else xa_air_pwf_da_ret_es(es, rb, rn, max_r)))
+
+# Bump `da[k]` to `max(da[k], r)` in place.
+# local
+# !unique: da: !map, -> !map
+def xa_air_pwf_da_bump(da: dict[Any, Any], k, r: int) -> dict[Any, Any]:
+    old = da.get(k)
+    if ((old is None) or (r > old)):
+        return map_put(da, k, r)
+    else:
+        return da
+
+# Bump `dead-after` for every `(var v)` argument in `ops` to `ep`.
+# local
+# !unique: da: !map, -> !map
+def xa_air_pwf_da_ops(ops, ep: int, da: dict[Any, Any]) -> dict[Any, Any]:
+    if (ops is None):
+        return da
+    else:
+        vn = xa_air_pwf_var(head(ops))
+        return xa_air_pwf_da_ops(tail(ops), ep, (da if (vn is None) else xa_air_pwf_da_bump(da, vn, ep)))
+
+# Bump `dead-after` for every incoming edge in `es` using predecessor effective RPO rank `eff[rn[p]]`.
+# local
+# !unique: da: !map, -> !map
+def xa_air_pwf_da_es(es, rn, eff: list[int], da: dict[Any, Any]) -> dict[Any, Any]:
+    if (es is None):
+        return da
+    else:
+        e = head(es)
+        rp = xa_air_opt_rn_get(rn, nth(0, e))
+        return xa_air_pwf_da_es(tail(es), rn, eff, (da if (rp is None) else xa_air_pwf_da_ops(nth(2, e), al_vec_ref(eff, rp), da)))
+
+# Bump `dead-after` for every PWF site container `(nth 4 s)` at its check block `(nth 0 s)`.
+# local
+# !unique: da: !map, -> !map
+def xa_air_pwf_da_sites(sites, rn, eff: list[int], da: dict[Any, Any]) -> dict[Any, Any]:
+    if (sites is None):
+        return da
+    else:
+        s = head(sites)
+        rh = xa_air_opt_rn_get(rn, nth(0, s))
+        return xa_air_pwf_da_sites(tail(sites), rn, eff, (da if (rh is None) else xa_air_pwf_da_bump(da, nth(4, s), al_vec_ref(eff, rh))))
+
+# Walk `rpo` collecting edge-argument `dead-after` bounds into `da`.
+# local
+# !unique: da: !map, -> !map
+def xa_air_pwf_da_rpo(rpo, preds, rn, eff: list[int], da: dict[Any, Any]) -> dict[Any, Any]:
+    if (rpo is None):
+        return da
+    else:
+        es = preds.get(head(rpo))
+        return xa_air_pwf_da_rpo(tail(rpo), preds, rn, eff, (da if (es is None) else xa_air_pwf_da_es(es, rn, eff, da)))
+
+# Compute exact `O(B + E)` map `ssa-name -> max-eff-rpo` such that no PWF site or edge argument can consume `v`
+# at or after any block `b` with `rn[b] > dead-after[v]`.
+def xa_air_pwf_dead_after(rpo, preds, rn, sites):
+    nr = xa_air_opt_rn_count(rn)
+    mr1 = xa_air_pwf_da_ret_rpo(rpo, preds, rn, ([0] * nr))
+    eff = xa_air_pwf_da_sweep(mr1, ([0] * nr), 0, nr, 0, 0)
+    return xa_air_pwf_da_rpo(rpo, preds, rn, eff, xa_air_pwf_da_sites(sites, rn, eff, {}))
+
+# True when SSA name `k` can still be read by a PWF site or edge argument at or after RPO rank `rb`.
+def xa_air_pwf_live_at_p(k, rb: int, da):
+    lim = da.get(k)
+    return (al_bool((not (lim is None))) and al_bool((rb <= lim)))
+
+# Prune dead keys from single-predecessor proof map `st` at RPO rank `rb` without sorting keys.
+def xa_air_pwf_prune_st(st, rb: int, da):
+    if al_num_eq(al_len(st), 0):
+        return st
+    else:
+        return al_map_fold((lambda acc, k, v: (map_put(acc, k, v) if al_truthy(xa_air_pwf_live_at_p(k, rb, da)) else acc)), {}, st)
+
+# Live keys of `st0` whose proof is identical across every other edge state in `sts`.
+def xa_air_pwf_meet_live(st0, sts, rb: int, da):
+    if al_num_eq(al_len(st0), 0):
+        return {}
+    else:
+        return al_map_fold((lambda acc, k, v: (
+            map_put(acc, k, v)
+            if (al_truthy(xa_air_pwf_live_at_p(k, rb, da)) and al_truthy(xa_air_pwf_all_same_p(sts, k, v)))
+            else acc
+        )), {}, st0)
+
+# Live keys across edge states `sts` missing from `base` (differing proofs).
+def xa_air_pwf_cand_live(sts, base, rb: int, da, acc):
+    if (sts is None):
+        return acc
+    else:
+        s = head(sts)
+        return xa_air_pwf_cand_live(tail(sts), base, rb, da, (
+            acc
+            if al_num_eq(al_len(s), 0)
+            else al_map_fold((lambda m, k, _v: (
+                map_put(m, k, True)
+                if ((not (k in base)) and al_truthy(xa_air_pwf_live_at_p(k, rb, da)))
+                else m
+            )), acc, s)
+        ))
 

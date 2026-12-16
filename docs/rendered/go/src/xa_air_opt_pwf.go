@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 267 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 265 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1031,7 +1031,6 @@ func xaAirPwfEdgeSts(es any, exits any, wsite any, acc any) any {
 }
 
 // True when every edge state of `sts` maps key `k` to proof `pv`.
-// local
 func xaAirPwfAllSameP(sts any, k any, pv any) any {
 	if (sts == nil) {
 		return true
@@ -1039,22 +1038,6 @@ func xaAirPwfAllSameP(sts any, k any, pv any) any {
 		return xaAirPwfAllSameP(alTail(sts), k, pv)
 	} else {
 		return nil
-	}
-}
-
-// Keys of `ks` whose proof in `st0` is identical in every other edge state `sts`, added to `acc`.
-// local
-func xaAirPwfMeetKeys(ks any, st0 any, sts any, acc any) any {
-	if (ks == nil) {
-		return acc
-	} else {
-		k := alHead(ks)
-		return xaAirPwfMeetKeys(
-			alTail(ks),
-			st0,
-			sts,
-			func() any { if alTruthy(xaAirPwfAllSameP(sts, k, alGet(st0, k))) { return alPut(acc, k, alGet(st0, k)) }; return acc }(),
-		)
 	}
 }
 
@@ -1162,48 +1145,55 @@ func xaAirPwfHdrMode(mode any, hdr any) any {
 	}
 }
 
-// Proofs of the parameters `params` (from index `j`) of join `b` added to `st`, creating flags as needed: `(st . fl)`.
-// A parameter without a proof on every edge loses any proof of its name (it is bound anew here).
+// Proofs of the parameters `params` (from index `j`) of join `b` (RPO rank `rb`) added to `st`, creating flags only
+// for live parameters (`xa-air-pwf-live-at-p`): `(st . fl)`.
 // local
-func xaAirPwfJoinParams(b any, params any, j any, es any, sts any, st any, fl any, hdr any) any {
+func xaAirPwfJoinParams(b any, rb any, params any, j any, es any, sts any, st any, fl any, hdr any, da any) any {
 	if (params == nil) {
 		return alCons(st, fl)
 	} else {
 		q := alHead(params)
-		mode := func() any { if alEqual(alStr(xaAirVParamType(q)), "val") { return xaAirPwfHdrMode(xaAirPwfParamMode(es, sts, j, nil, true, nil), hdr) }; return nil }()
+		qn := xaAirVParamName(q)
+		mode := func() any { if (alEqual(alStr(xaAirVParamType(q)), "val") && alTruthy(xaAirPwfLiveAtP(qn, rb, da))) { return xaAirPwfHdrMode(xaAirPwfParamMode(es, sts, j, nil, true, nil), hdr) }; return nil }()
 		if (mode == nil) {
 			return xaAirPwfJoinParams(
 				b,
+				rb,
 				alTail(params),
 				alWrap((j + 1)),
 				es,
 				sts,
-				xaAirPwfKill(st, xaAirVParamName(q)),
+				xaAirPwfKill(st, qn),
 				fl,
 				hdr,
+				da,
 			)
 		} else if alEq(alHead(mode), alSym("yes")) {
 			return xaAirPwfJoinParams(
 				b,
+				rb,
 				alTail(params),
 				alWrap((j + 1)),
 				es,
 				sts,
-				alPut(st, xaAirVParamName(q), alCons(nth(1, mode), true)),
+				alPut(st, qn, alCons(nth(1, mode), true)),
 				fl,
 				hdr,
+				da,
 			)
 		} else {
 			nf := xaAirPwfNewFlag(b, j, mode, es, sts, fl)
 			return xaAirPwfJoinParams(
 				b,
+				rb,
 				alTail(params),
 				alWrap((j + 1)),
 				es,
 				sts,
-				alPut(st, xaAirVParamName(q), alCons(nth(1, mode), alHead(nf))),
+				alPut(st, qn, alCons(nth(1, mode), alHead(nf))),
 				alTail(nf),
 				hdr,
+				da,
 			)
 		}
 	}
@@ -1253,38 +1243,35 @@ func xaAirPwfJoinVals(b any, ks any, es any, sts any, st any, fl any, hdr any) a
 	}
 }
 
-// Keys of the edge states `sts` missing from `base` (the values whose proofs differ between the edges).
+// Entry proofs of the non-barrier join `b` (RPO rank `rb`, in-edges `es`) and the flags it creates: `(st . fl)`.
+// Prunes SSA names dead after `rb` (`da`, `xa-air-pwf-dead-after`) so chained FBIP diamonds stay O(N) instead of O(N^2).
 // local
-func xaAirPwfCandKeys(sts any, base any, acc any) any {
-	if (sts == nil) {
-		return acc
-	} else {
-		return xaAirPwfCandKeys(alTail(sts), base, xaAirOptLicmOptionalLoop(mapKeys(alHead(sts)), base, acc))
-	}
-}
-
-// Entry proofs of the non-barrier join `b` (in-edges `es`) and the flags it creates: `(st . fl)`. A value proven
-// identically on every edge keeps its proof; one proven or flagged on only some edges, and every container
-// parameter with a proof on some edge, gets a flag instead. At a cycle header (`hdr`, the second walk's dominance
-// data) every proof is a flag, since a back edge's state is the first walk's exit state of its source block, and only
-// a value defined in a block that strictly dominates `b` keeps one: a parameter of `b` is bound anew by each edge and
-// a value defined inside the cycle is defined anew on each trip, so their back-edge proofs describe stale values.
-// local
-func xaAirPwfJoin(b any, params any, es any, exits any, wsite any, fl any, hdr any) any {
+func xaAirPwfJoin(b any, rb any, params any, es any, exits any, wsite any, fl any, hdr any, da any) any {
 	sts := xaAirPwfEdgeSts(es, exits, wsite, nil)
 	st0 := alHead(sts)
-	base := func() any { if alTruthy(hdr) { return map[any]any{} }; return xaAirPwfMeetKeys(mapKeys(st0), st0, alTail(sts), map[any]any{}) }()
-	ks := mapKeys(xaAirPwfCandKeys(sts, base, map[any]any{}))
-	vr := xaAirPwfJoinVals(
-		b,
-		func() any { if alTruthy(hdr) { return xaAirPwfOuterKeys(ks, b, hdr, nil) }; return ks }(),
-		es,
-		sts,
-		base,
-		fl,
-		hdr,
-	)
-	return xaAirPwfJoinParams(b, params, 0, es, sts, alHead(vr), alTail(vr), hdr)
+	if ((!alTruthy(hdr)) && (alTail(sts) == nil)) {
+		return xaAirPwfJoinParams(b, rb, params, 0, es, sts, xaAirPwfPruneSt(st0, rb, da), fl, hdr, da)
+	} else {
+		base := func() any { if alTruthy(hdr) { return map[any]any{} }; return xaAirPwfMeetLive(st0, alTail(sts), rb, da) }()
+		cm := xaAirPwfCandLive(sts, base, rb, da, map[any]any{})
+		ks := func() any { if (alLen(cm) == 0) { return nil }; return mapKeys(cm) }()
+		vr := func() any {
+			if (ks == nil) {
+				return alCons(base, fl)
+			} else {
+				return xaAirPwfJoinVals(
+					b,
+					func() any { if alTruthy(hdr) { return xaAirPwfOuterKeys(ks, b, hdr, nil) }; return ks }(),
+					es,
+					sts,
+					base,
+					fl,
+					hdr,
+				)
+			}
+		}()
+		return xaAirPwfJoinParams(b, rb, params, 0, es, sts, alHead(vr), alTail(vr), hdr, da)
+	}
 }
 
 // The names of `ks` defined in a block that strictly dominates block `b` (`dom` = `(def-blocks . idom)`), consed onto
@@ -1609,15 +1596,16 @@ func xaAirPwfEveryHdrs(rpo any, blocks any, preds any, rn any, hs any, succ any,
 // exits seeded into `exits` (every block's own entry is rewritten before a later block reads it, so only back edges see
 // a seeded state).
 // local
-func xaAirPwfWalk(rpo any, blocks any, preds any, irr any, rn any, wsite any, exits any, fl any, pass2 any, hdrs any, ev any, roFns any) any {
+func xaAirPwfWalk(rpo any, blocks any, preds any, irr any, rn any, wsite any, exits any, fl any, pass2 any, hdrs any, ev any, roFns any, da any) any {
 	if (rpo == nil) {
 		return []any{exits, fl, hdrs}
 	} else {
 		b := alHead(rpo)
 		blk := alVecRef(blocks, b)
 		es := alGet(preds, b)
+		rb := xaAirOptRnGet(rn, b)
 		hard := xaAirPwfBarrierP(b, blk, es, irr, rn)
-		cyc := alAnd((!alTruthy(hard)), func() any { return xaAirPwfRetreatP(es, xaAirOptRnGet(rn, b), rn) })
+		cyc := alAnd((!alTruthy(hard)), func() any { return xaAirPwfRetreatP(es, rb, rn) })
 		carry := alAnd(cyc, func() any { return xaAirPwfCarryOkP(blk, b, es, blocks, ev) })
 		jr := func() any {
 			if (alTruthy(hard) || (alTruthy(cyc) && (!(alTruthy(pass2) && alTruthy(carry))))) {
@@ -1625,12 +1613,14 @@ func xaAirPwfWalk(rpo any, blocks any, preds any, irr any, rn any, wsite any, ex
 			} else {
 				return xaAirPwfJoin(
 					b,
+					rb,
 					xaAirBlkParams(blk),
 					es,
 					exits,
 					wsite,
 					fl,
 					func() any { if alTruthy(cyc) { return pass2 }; return nil }(),
+					da,
 				)
 			}
 		}()
@@ -1649,6 +1639,7 @@ func xaAirPwfWalk(rpo any, blocks any, preds any, irr any, rn any, wsite any, ex
 			func() any { if alTruthy(carry) { return alPut(hdrs, b, true) }; return hdrs }(),
 			ev,
 			roFns,
+			da,
 		)
 	}
 }
@@ -2022,6 +2013,7 @@ func xaAirPwfAssemble(bv any, i any, nb any, hmap any, extra any, acc any) any {
 // instead of resetting it to 0 (any unsafe op still kills proofs to 0). Returns `(exits fl hdrs)`.
 // local
 func xaAirPwfWalks(rr any, blocks any, preds any, irr any, wsite any, fl0 any, sites any, roFns any) any {
+	da := xaAirPwfDeadAfter(alHead(rr), preds, alTail(rr), sites)
 	ev := xaAirPwfEveryHdrs(
 		alHead(rr),
 		blocks,
@@ -2044,6 +2036,7 @@ func xaAirPwfWalks(rr any, blocks any, preds any, irr any, wsite any, fl0 any, s
 		map[any]any{},
 		ev,
 		roFns,
+		da,
 	)
 	if (alLen(nth(2, w1)) == 0) {
 		return w1
@@ -2063,6 +2056,7 @@ func xaAirPwfWalks(rr any, blocks any, preds any, irr any, wsite any, fl0 any, s
 			map[any]any{},
 			ev,
 			roFns,
+			da,
 		)
 		fl2 := nth(1, w2)
 		if (nth(1, fl2) == nil) {
@@ -2081,6 +2075,7 @@ func xaAirPwfWalks(rr any, blocks any, preds any, irr any, wsite any, fl0 any, s
 				map[any]any{},
 				ev,
 				roFns,
+				da,
 			)
 		}
 	}
