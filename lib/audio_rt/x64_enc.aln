@@ -42,7 +42,7 @@
     x-vblendv256-rr x-vblendv256-rm x-vblendv256-rsib x-vblendv256-rip
     x-vint256-rr x-vint256-rm x-vint256-rip
     x-vbroadcastss256 x-vbroadcastss256-rm x-vbroadcastss256-rip
-    x-vextractf128-rr x-vinsertf128-rr x-vpermilps256 x-vperm2f128 x-vpalignr256 x-vblendps256
+    x-vextractf128-rr x-vinsertf128-rr x-vpermilps256 x-vperm2f128 x-vshufps256 x-vpalignr256 x-vblendps256
     ;; Baseline SSE2-only encoders (for section 2.1 fallback dispatcher/wrapper ONLY)
     x-sse-stmxcsr-m x-sse-ldmxcsr-m x-sse-ldmxcsr-rip
     x-cpuid x-xgetbv x-mov-r32-rip x-mov-rip-r32 x-call-sym x-jmp-sym
@@ -888,6 +888,10 @@
   ;; Emit `vperm2f128 ymm_dst, ymm_s1, ymm_s2, imm8` (`VEX.256.66.0F3A.W0 06`).
   (def x-vperm2f128 ((b X64Buf) (dst i64) (s1 i64) (s2 i64) (imm i64)) -> X64Buf
     (b1 (modrm-rr (b1 (emit-vex-l b 3 0 1 1 dst s1 0 s2) 6) dst s2) (fxand imm 255)))
+
+  ;; Emit 256-bit `vshufps ymm_dst, ymm_s1, ymm_s2, imm8` (`VEX.256.0F.WIG C6`).
+  (def x-vshufps256 ((b X64Buf) (dst i64) (s1 i64) (s2 i64) (imm i64)) -> X64Buf
+    (b1 (modrm-rr (b1 (emit-vex-l b 1 0 1 0 dst s1 0 s2) 198) dst s2) (fxand imm 255)))
 
   ;; Emit 256-bit `vpalignr ymm_dst, ymm_s1, ymm_s2, imm8` (`VEX.256.66.0F3A.WIG 0F`).
   (def x-vpalignr256 ((b X64Buf) (dst i64) (s1 i64) (s2 i64) (imm i64)) -> X64Buf
