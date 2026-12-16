@@ -1288,11 +1288,7 @@ xa_air_rt_w1d_slice_part_05() ->
                                 ['$x16', ['>=', span, 7], "rt_w1d_sfind_tail8", hp, np, nxt, lim, nlen],
                                 [tailcall, "rt_w1d_sfind_tail", hp, np, nxt, lim, nlen]
                             ],
-                            [
-                                portable,
-                                ['$x16', ['>=', span, 7], "rt_w1d_sfind_swar", hp, np, nxt, lim, nlen],
-                                [tailcall, "rt_w1d_sfind_tail", hp, np, nxt, lim, nlen]
-                            ]
+                            [portable, [tailcall, "rt_w1d_sfind_swar", hp, np, nxt, lim, nlen]]
                         ]
                     ]
                 ]
@@ -1648,111 +1644,118 @@ xa_air_rt_w1d_slice_part_06b() ->
             val,
             [
                 '$x8',
+                [c0, [zext, i64, [load, i8, np, 0]], swar_lim, ['-', lim, 7], pos, si],
                 [
-                    last_idx,
-                    ['-', nlen, 1],
-                    c0,
-                    [zext, i64, [load, i8, np, 0]],
-                    clast,
-                    ['$x5', np, last_idx],
-                    ones,
-                    72340172838076673,
-                    highs,
-                    -9187201950435737472,
-                    pat0,
-                    ['*', c0, ones],
-                    patl,
-                    ['*', clast, ones],
-                    swar_lim,
-                    ['-', lim, 7],
-                    pos,
-                    si,
-                    work,
-                    0
-                ],
-                [
-                    while,
+                    'if',
                     ['<=', pos, swar_lim],
                     [
                         '$x8',
                         [
-                            x0,
-                            ['xor', [load, i64, hp, pos], pat0],
-                            hz0,
-                            ['and', ['and', ['-', x0, ones], ['xor', x0, -1]], highs]
+                            last_idx,
+                            ['-', nlen, 1],
+                            clast,
+                            ['$x5', np, last_idx],
+                            ones,
+                            72340172838076673,
+                            highs,
+                            -9187201950435737472,
+                            pat0,
+                            ['*', c0, ones],
+                            patl,
+                            ['*', clast, ones],
+                            work,
+                            0
                         ],
                         [
-                            '$x12',
-                            hz0,
+                            while,
+                            ['==', 1, 1],
                             [
                                 '$x8',
                                 [
-                                    x1,
-                                    ['xor', [load, i64, hp, ['+', pos, last_idx]], patl],
-                                    hz,
-                                    ['and', hz0, ['and', ['and', ['-', x1, ones], ['xor', x1, -1]], highs]]
+                                    x0,
+                                    ['xor', [load, i64, hp, pos], pat0],
+                                    hz0,
+                                    ['and', ['and', ['-', x0, ones], ['xor', x0, -1]], highs]
                                 ],
                                 [
-                                    while,
-                                    ['!=', hz, 0],
+                                    '$x12',
+                                    hz0,
                                     [
                                         '$x8',
-                                        [off, [shr, [ctz, hz], 3], cand, ['+', pos, off]],
                                         [
-                                            'if',
-                                            ['and', ['==', ['$x5', hp, cand], c0], ['==', ['$x5', hp, ['+', cand, last_idx]], clast]],
+                                            x1,
+                                            ['xor', [load, i64, hp, ['+', pos, last_idx]], patl],
+                                            hz,
+                                            ['and', hz0, ['and', ['and', ['-', x1, ones], ['xor', x1, -1]], highs]]
+                                        ],
+                                        [
+                                            while,
+                                            ['!=', hz, 0],
                                             [
-                                                '$x9',
-                                                [ok, 1, k, 1],
-                                                ['if', ['==', nlen, 2], [ret, ['fix-word', [shl, cand, 3]]]],
-                                                [
-                                                    while,
-                                                    ['<=', ['+', k, 8], last_idx],
-                                                    [
-                                                        'if',
-                                                        ['!=', [load, i64, hp, ['+', cand, k]], [load, i64, np, k]],
-                                                        [progn, ['set!', ok, 0], [break]]
-                                                    ],
-                                                    ['set!', k, ['+', k, 8]]
-                                                ],
+                                                'let*',
+                                                [[cand, i64, ['+', pos, [shr, [ctz, hz], 3]]], [cp, ptr, ['ptr+', hp, cand]]],
                                                 [
                                                     'if',
-                                                    ['!=', ok, 0],
+                                                    ['and', ['==', ['$x5', cp, 0], c0], ['==', ['$x5', cp, last_idx], clast]],
                                                     [
-                                                        while,
-                                                        ['<', k, last_idx],
+                                                        '$x9',
+                                                        [k, 1],
                                                         [
-                                                            'if',
-                                                            ['!=', [zext, i64, [load, i8, hp, ['+', cand, k]]], [zext, i64, [load, i8, np, k]]],
-                                                            [progn, ['set!', ok, 0], [break]]
+                                                            while,
+                                                            ['<=', ['+', k, 8], last_idx],
+                                                            ['if', ['!=', [load, i64, cp, k], [load, i64, np, k]], [break]],
+                                                            ['set!', k, ['+', k, 8]]
                                                         ],
-                                                        ['set!', k, ['+', k, 1]]
+                                                        [
+                                                            while,
+                                                            ['<', k, last_idx],
+                                                            ['if', ['!=', [load, i8, cp, k], [load, i8, np, k]], [break]],
+                                                            ['set!', k, ['+', k, 1]]
+                                                        ],
+                                                        ['$x14', ['==', k, last_idx], ['fix-word', [shl, cand, 3]]],
+                                                        ['set!', work, ['+', work, k]],
+                                                        [
+                                                            '$x9',
+                                                            [adv, ['-', pos, si]],
+                                                            [
+                                                                '$x16',
+                                                                ['and', ['>', work, [select, ['>', adv, 64], [shl, adv, 2], 256]], ['<', cand, lim]],
+                                                                "rt_w1d_sfind_twoway",
+                                                                hp,
+                                                                np,
+                                                                ['+', cand, 1],
+                                                                lim,
+                                                                nlen
+                                                            ]
+                                                        ]
                                                     ]
-                                                ],
-                                                ['if', ['!=', ok, 0], [ret, ['fix-word', [shl, cand, 3]]]],
-                                                ['set!', work, ['+', work, k]],
-                                                [
-                                                    '$x16',
-                                                    ['>', work, [select, ['>', ['-', pos, si], 64], [shl, ['-', pos, si], 2], 256]],
-                                                    "rt_w1d_sfind_twoway",
-                                                    hp,
-                                                    np,
-                                                    ['+', cand, 1],
-                                                    lim,
-                                                    nlen
                                                 ]
-                                            ]
+                                            ],
+                                            ['set!', hz, ['and', hz, ['-', hz, 1]]]
                                         ]
-                                    ],
-                                    ['set!', hz, ['and', hz, ['-', hz, 1]]]
+                                    ]
                                 ]
-                            ]
+                            ],
+                            ['set!', pos, ['+', pos, 8]],
+                            ['if', ['>', pos, swar_lim], [break]]
+                        ]
+                    ]
+                ],
+                [
+                    while,
+                    ['<=', pos, lim],
+                    [
+                        'if',
+                        ['==', ['$x5', hp, pos], c0],
+                        [
+                            '$x14',
+                            ['!=', [call, "rt_w1d_eq_bytes", ['+', ['ptr->i64', hp], pos], ['ptr->i64', np], nlen], 0],
+                            ['fix-word', [shl, pos, 3]]
                         ]
                     ],
-                    ['set!', pos, ['+', pos, 8]]
+                    ['set!', pos, ['+', pos, 1]]
                 ],
-                ['if', ['>', pos, lim], [ret, ['i64->val', -8]]],
-                [tailcall, "rt_w1d_sfind_tail", hp, np, pos, lim, nlen]
+                [ret, ['i64->val', -8]]
             ]
         ]
     ].
@@ -1764,11 +1767,11 @@ xa_air_rt_w1d_slice_part_07a() ->
         [
             routine,
             "rt_w1d_string_find_dispatch",
-            [['$x7', wh, wn, si, nlen]],
+            [['$x7', wh, wn, si, nlen, hlen]],
             val,
             [
-                '$x8',
-                [hlen, [load, i64, ['i64->ptr', wh], 6], lim, ['-', hlen, nlen]],
+                '$x9',
+                [lim, ['-', hlen, nlen]],
                 ['if', ['>', si, lim], [ret, ['i64->val', -8]]],
                 [
                     'let',
@@ -1905,14 +1908,13 @@ xa_air_rt_w1d_slice_part_07b() ->
                 ],
                 [
                     '$x9',
-                    [si, [sar, ws, 3], nlen, [load, i64, ['i64->ptr', wn], 6]],
+                    [si, [sar, ws, 3], nlen, [load, i64, ['i64->ptr', wn], 6], hlen, [load, i64, ['i64->ptr', wh], 6]],
                     ['if', ['<', si, 0], ['set!', si, 0]],
                     [
                         'if',
                         ['==', nlen, 1],
                         [
-                            '$x9',
-                            [hlen, [load, i64, ['i64->ptr', wh], 6]],
+                            progn,
                             ['if', ['>=', si, hlen], [ret, ['i64->val', -8]]],
                             [
                                 tailcall,
@@ -1924,12 +1926,28 @@ xa_air_rt_w1d_slice_part_07b() ->
                             ]
                         ]
                     ],
+                    ['$x14', ['==', nlen, 0], ['if', ['>', si, hlen], ['i64->val', -8], ['fix-word', [shl, si, 3]]]],
                     [
-                        '$x14',
-                        ['==', nlen, 0],
-                        ['if', ['>', si, [load, i64, ['i64->ptr', wh], 6]], ['i64->val', -8], ['fix-word', [shl, si, 3]]]
-                    ],
-                    [tailcall, "rt_w1d_string_find_dispatch", wh, wn, si, nlen]
+                        impl,
+                        [
+                            wasm32,
+                            [
+                                '$x9',
+                                [lim, ['-', hlen, nlen]],
+                                ['if', ['>', si, lim], [ret, ['i64->val', -8]]],
+                                [
+                                    tailcall,
+                                    "rt_w1d_sfind_swar",
+                                    ['i64->ptr', ['+', wh, 14]],
+                                    ['i64->ptr', ['+', wn, 14]],
+                                    si,
+                                    lim,
+                                    nlen
+                                ]
+                            ]
+                        ],
+                        [portable, [tailcall, "rt_w1d_string_find_dispatch", wh, wn, si, nlen, hlen]]
+                    ]
                 ]
             ]
         ]
