@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 188 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 189 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5925,14 +5925,14 @@ func xaAirOptLAfEqWalk(nid any, scrut any, blks any, blkidx any, ic any, fdef an
 			(!(alEqual(nth(0, eb), scrut))) ||
 			alHas(keys, nth(1, eb)) ||
 			(!(nth(2, nth(2, eb)) == nil)) ||
-			(!(nth(2, nth(3, eb)) == nil))) {
+			alTruthy(xaAirUiv2OpsHasP(nth(2, nth(3, eb)), nth(4, eb)))) {
 			return []any{arms, cids, []any{alSym("blk-ref"), xaAirBlkName(blk), nil}}
 		} else {
 			nref := nth(3, eb)
 			arms1 := alCons(alCons(nth(1, eb), nth(2, eb)), arms)
 			cids1 := alPut(cids, nid, true)
 			keys1 := alPut(keys, nth(1, eb), true)
-			nxt := alGet(blkidx, nth(1, nref))
+			nxt := func() any { if (nth(2, nref) == nil) { return alGet(blkidx, nth(1, nref)) }; return nil }()
 			if (nxt == nil) {
 				return []any{arms1, cids1, nref}
 			} else {
@@ -6186,7 +6186,7 @@ func xaAirOptLAfBtWl(wl any, scrut any, dref any, src any, nbid any, vk any, bk 
 	}
 }
 
-// Try 4A.5 balanced binary search tree conversion on linear `>= 5`-arm `l.eq` chain rooted at `b`.
+// Try 4A.5 bitmask fold (`>= 3`-arm same-target `span < 64`) or balanced binary tree (`>= 5`-arm) on `l.eq` chain rooted at `b`.
 // local
 func xaAirOptLAfBsearchScan(blks any, b any, nb any, blkidx any, ic any, fdef any, vt any, ublk any) any {
 	if (b >= nb) {
@@ -6217,8 +6217,14 @@ func xaAirOptLAfBsearchScan(blks any, b any, nb any, blkidx any, ic any, fdef an
 				arms := nth(0, wk)
 				cids := nth(1, wk)
 				dref := nth(2, wk)
-				if ((xaListLen(arms) >= 5) && alTruthy(xaAirOptLAfTargetsSafeP(arms, dref, cids, blkidx))) {
-					return []any{b, nth(0, eb), xaAirOptLAfSortArms(arms, nil), dref}
+				na := xaListLen(arms)
+				safe := alAnd((na >= 3), func() any { return xaAirOptLAfTargetsSafeP(arms, dref, cids, blkidx) })
+				sarms := func() any { if alTruthy(safe) { return xaAirOptLAfSortArms(arms, nil) }; return nil }()
+				bm := func() any { if alTruthy(safe) { return xaAirOptLAfBmaskInfo(sarms, dref, nth(0, eb), fdef, vt) }; return nil }()
+				if (!(bm == nil)) {
+					return []any{b, nth(0, eb), sarms, dref, bm}
+				} else if (alTruthy(safe) && (na >= 5)) {
+					return []any{b, nth(0, eb), sarms, dref, nil}
 				} else {
 					return xaAirOptLAfBsearchScan(blks, alWrap((b + 1)), nb, blkidx, ic, fdef, vt, ublk)
 				}
@@ -6227,11 +6233,12 @@ func xaAirOptLAfBsearchScan(blks any, b any, nb any, blkidx any, ic any, fdef an
 	}
 }
 
+// Iterate 4A.5 bitmask / binary-tree chain lowering up to `left` hits per function.
 // local
-func xaAirOptLAfBsearchFn(fn any) any {
+func xaAirOptLAfBsearchIter(fn any, left int64) any {
 	blks := xaAirFnBlocks(fn)
 	nb := alLen(blks)
-	if (nb < 6) {
+	if ((left <= 0) || (nb < 4)) {
 		return fn
 	} else {
 		bi := xaAirFnBlkidx(fn)
@@ -6245,22 +6252,32 @@ func xaAirOptLAfBsearchFn(fn any) any {
 		} else {
 			b0 := nth(0, hit)
 			blk := alVecRef(blks, b0)
-			bt := xaAirOptLAfBtWl(
-				[]any{[]any{true, b0, xaAirBlkName(blk), nth(2, hit)}},
-				nth(1, hit),
-				nth(3, hit),
-				xaAirTermSrc(xaAirBlkTerm(blk)),
-				nb,
-				0,
-				0,
-				vt,
-				bi,
-				map[any]any{},
-				map[any]any{},
-				nil,
-				nil,
-				nil,
-			)
+			src := xaAirTermSrc(xaAirBlkTerm(blk))
+			bm := nth(4, hit)
+			fa := xaAirFnAttrs(fn)
+			x64P := ((!(alTruthy(xaAirVHasAttrP(fa, "tgt-a64")))) && (!(alTruthy(xaAirVHasAttrP(fa, "tgt-wasm")))))
+			bt := func() any {
+				if (!(bm == nil)) {
+					return xaAirOptLAfBmaskEmit(nth(1, hit), bm, nth(3, hit), src, vt, bi, nb, x64P)
+				} else {
+					return xaAirOptLAfBtWl(
+						[]any{[]any{true, b0, xaAirBlkName(blk), nth(2, hit)}},
+						nth(1, hit),
+						nth(3, hit),
+						src,
+						nb,
+						0,
+						0,
+						vt,
+						bi,
+						map[any]any{},
+						map[any]any{},
+						nil,
+						nil,
+						nil,
+					)
+				}
+			}()
 			bi0 := xaAirBlkInsts(blk)
 			ni0 := xaAirListToVec(xaAppendFast(reverse(xaAirLSmallVecPush(bi0, 0, alLen(bi0), nil)), nth(0, bt)))
 			nblk0 := xaAirMkBlk(
@@ -6272,10 +6289,17 @@ func xaAirOptLAfBsearchFn(fn any) any {
 				xaAirBlkAttrs(blk),
 			)
 			base := xaAirOptHMergeBlks(blks, 0, nb, alPut(map[any]any{}, b0, nblk0), nil)
-			allB := xaAirListToVec(xaAppendFast(reverse(xaAirLSmallVecPush(base, 0, alLen(base), nil)), reverse(nth(2, bt))))
-			return xaAirOptDceFn(xaAirOptPruneUnreachable(xaAirOptRebuildFn(fn, allB)))
+			allB := func() any { if (nth(2, bt) == nil) { return base }; return xaAirListToVec(xaAppendFast(reverse(xaAirLSmallVecPush(base, 0, alLen(base), nil)), reverse(nth(2, bt)))) }()
+			fn1 := xaAirOptDceFn(xaAirOptPruneUnreachable(xaAirOptRebuildFn(fn, allB)))
+			return xaAirOptLAfBsearchIter(fn1, alWrap((left - 1)))
 		}
 	}
+}
+
+// Entry point for 4A.5 bitmask and binary-tree `l.eq` chain lowering.
+// local
+func xaAirOptLAfBsearchFn(fn any) any {
+	return xaAirOptLAfBsearchIter(fn, 8)
 }
 
 // Sink single-use `br` comparison `cn` to the end of `blk` past pure intervening instructions (restores cmp+jcc fusion).

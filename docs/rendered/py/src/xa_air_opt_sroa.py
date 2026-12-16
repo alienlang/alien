@@ -4842,26 +4842,64 @@ def xa_air_uiv2_apply_hdr(fn, blocks: list[Any], hbid: int, hname, body_ks, sel,
     tm_m = nth(1, er)
     tid0 = nth(2, er)
     pre_b = idom.get(hbid)
-    hiv = xa_air_blk_insts(al_vec_ref(blocks, hbid))
+    hblk = al_vec_ref(blocks, hbid)
+    hiv = xa_air_blk_insts(hblk)
     hr = (
-        xa_air_uiv2_hoist_inv_fix(hiv, 0, al_len(hiv), pre_b, hbid, valtbl, idom, shl_by_p, tid0, None, {}, {})
+        xa_air_uiv2_hoist_inv_fix(hiv, 0, al_len(hiv), pre_b, hbid, valtbl, idom, shl_by_p, xa_air_uiv2_collect_fix_ops(hiv, 0, al_len(hiv), {}), tid0, None, {}, {})
         if ((not (body_ks is None)) and (not (pre_b is None)) and (not al_num_eq(pre_b, hbid)))
         else [None, {}, {}, tid0]
     )
+    hc = (
+        xa_air_uiv2_hoist_inv_cmp(
+            hiv,
+            0,
+            al_len(hiv),
+            pre_b,
+            hbid,
+            valtbl,
+            idom,
+            shl_by_p,
+            nth(3, hr),
+            nth(0, hr),
+            {},
+            nth(1, hr)
+        )
+        if ((not (body_ks is None)) and (not (pre_b is None)) and (not al_num_eq(pre_b, hbid)))
+        else [nth(0, hr), {}, nth(3, hr)]
+    )
+    hsub = nth(1, hc)
+    blks0 = (
+        blocks
+        if al_num_eq(al_len(hsub), 0)
+        else xa_air_r2_apply_edits(
+            blocks,
+            0,
+            nb,
+            map_put({}, hbid, xa_air_mk_blk(
+                hbid,
+                xa_air_blk_name(hblk),
+                xa_air_blk_params(hblk),
+                xa_air_uiv2_sub_hiv(hiv, 0, al_len(hiv), hsub, None),
+                xa_air_blk_term(hblk),
+                xa_air_blk_attrs(hblk)
+            )),
+            None
+        )
+    )
     add_m = (
         add_m0
-        if (nth(0, hr) is None)
-        else map_put(add_m0, pre_b, xa_append_fast(add_m0.get(pre_b), reverse(nth(0, hr))))
+        if (nth(0, hc) is None)
+        else map_put(add_m0, pre_b, xa_append_fast(add_m0.get(pre_b), reverse(nth(0, hc))))
     )
-    br = xa_air_uiv2_rw_blks(blocks, 0, nb, hbid, sel_pos, sel_nm, shl_by_p, prep, add_m, tm_m, valtbl, nth(3, hr), nth(1, hr), None)
+    br = xa_air_uiv2_rw_blks(blks0, 0, nb, hbid, sel_pos, sel_nm, shl_by_p, prep, add_m, tm_m, valtbl, nth(2, hc), nth(1, hr), None)
     bv0 = head(br)
     sub = tail(br)
     bv = (bv0 if al_num_eq(al_len(sub), 0) else xa_air_opt_apply_subst_blks(bv0, 0, nb, sub, None))
     return cons(xa_air_opt_rebuild_fn_bi(fn, bv, xa_air_fn_blkidx(fn)), f60_1)
 
-# Hoists loop-invariant `(l.val.bits q)` (`q` a dominating `val (fix)`) from `H` to `pre-b` for cmp untagging.
+# Hoists loop-invariant `(l.val.bits q)` (`q` a dominating `val (fix)` or `(attr k0/k1 "fix")` operand) from `H` to `pre-b`.
 # local
-def xa_air_uiv2_hoist_inv_fix(iv: list[Any], i: int, n: int, pre_b: int, hbid: int, valtbl, idom, shl_by_p, tid: int, adds, sub, qseen):
+def xa_air_uiv2_hoist_inv_fix(iv: list[Any], i: int, n: int, pre_b: int, hbid: int, valtbl, idom, shl_by_p, fix_ops, tid: int, adds, sub, qseen):
     if (i >= n):
         return [adds, sub, qseen, tid]
     else:
@@ -4889,28 +4927,31 @@ def xa_air_uiv2_hoist_inv_fix(iv: list[Any], i: int, n: int, pre_b: int, hbid: i
             )
         )
         if (not al_truthy(ok)):
-            return xa_air_uiv2_hoist_inv_fix(iv, al_wrap((i + 1)), n, pre_b, hbid, valtbl, idom, shl_by_p, tid, adds, sub, qseen)
+            return xa_air_uiv2_hoist_inv_fix(iv, al_wrap((i + 1)), n, pre_b, hbid, valtbl, idom, shl_by_p, fix_ops, tid, adds, sub, qseen)
         else:
             qn = xa_air_v_op_arg1(head(as_))
             dn = xa_air_v_dst_name(head(ds))
             prev = qseen.get(qn)
             if (not (prev is None)):
-                return xa_air_uiv2_hoist_inv_fix(iv, al_wrap((i + 1)), n, pre_b, hbid, valtbl, idom, shl_by_p, tid, adds, map_put(sub, dn, [sym("var"), prev]), qseen)
+                return xa_air_uiv2_hoist_inv_fix(iv, al_wrap((i + 1)), n, pre_b, hbid, valtbl, idom, shl_by_p, fix_ops, tid, adds, map_put(sub, dn, [sym("var"), prev]), qseen)
             else:
-                qfs = xa_air_v_val_facts(qn, valtbl)
                 qe = xa_air_v_val_entry(qn, valtbl)
                 qdef = (nth(3, qe) if pairp(qe) else None)
                 inv = (
                     (
-                        (xa_air_v_dom_p(qdef, pre_b, idom) if (not al_num_eq(qdef, hbid)) else None)
-                        if numberp(qdef)
+                        (
+                            (True if (dn in fix_ops) else xa_air_v_has_fact_p(xa_air_v_val_facts(qn, valtbl), "fix"))
+                            if al_truthy(xa_air_v_dom_p(qdef, pre_b, idom))
+                            else None
+                        )
+                        if (not al_num_eq(qdef, hbid))
                         else None
                     )
-                    if al_truthy(xa_air_v_has_fact_p(qfs, "fix"))
+                    if numberp(qdef)
                     else None
                 )
                 if (not al_truthy(inv)):
-                    return xa_air_uiv2_hoist_inv_fix(iv, al_wrap((i + 1)), n, pre_b, hbid, valtbl, idom, shl_by_p, tid, adds, sub, qseen)
+                    return xa_air_uiv2_hoist_inv_fix(iv, al_wrap((i + 1)), n, pre_b, hbid, valtbl, idom, shl_by_p, fix_ops, tid, adds, sub, qseen)
                 else:
                     f1 = xa_air_opt_fresh_var("uiv2ib_", tid, valtbl)
                     bn = head(f1)
@@ -4921,7 +4962,7 @@ def xa_air_uiv2_hoist_inv_fix(iv: list[Any], i: int, n: int, pre_b: int, hbid: i
                     i1 = xa_air_mk_inst([[bn, "i64"]], "l.val.bits", [[sym("var"), qn]], None, None, None)
                     i2 = xa_air_mk_inst([[un, "i64"]], "l.sar", [[sym("var"), bn], [sym("imm-i"), 3]], None, None, None)
                     i3 = xa_air_mk_inst([[sn, "i64"]], "l.shl", [[sym("var"), un], [sym("imm-i"), 3]], None, None, None)
-                    return xa_air_uiv2_hoist_inv_fix(iv, al_wrap((i + 1)), n, pre_b, hbid, valtbl, idom, shl_by_p, tail(f3), cons(i3, cons(i2, cons(i1, adds))), map_put(sub, dn, [sym("var"), sn]), map_put(qseen, qn, sn))
+                    return xa_air_uiv2_hoist_inv_fix(iv, al_wrap((i + 1)), n, pre_b, hbid, valtbl, idom, shl_by_p, fix_ops, tail(f3), cons(i3, cons(i2, cons(i1, adds))), map_put(sub, dn, [sym("var"), sn]), map_put(qseen, qn, sn))
 
 # Builds parameter-rewrite tables, header `l.shl` pre-instructions, and proven `fit60` seeds for `sel`.
 # local

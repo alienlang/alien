@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 259 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 258 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -561,7 +561,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] AlVal xa_air_opt_loop_all_in_p(auto ns, auto g, auto lp, auto fx);
 [[nodiscard]] AlVal xa_air_opt_loop_bce_n(auto fn, auto fx, auto lp, auto iv, int64_t mn);
 [[nodiscard]] AlVal xa_air_opt_loop_region(auto lp, auto fx);
-[[nodiscard]] AlVal xa_air_opt_loop_domtree(auto rpo, auto h, auto fx, auto set, auto rev, int64_t ni);
+[[nodiscard]] AlVal xa_air_opt_loop_domtree(auto rpo, auto h, auto body, auto fx, auto set, auto rev, int64_t ni);
 [[nodiscard]] AlVal xa_air_opt_loop_sinks(auto bids, auto lp, auto fx, auto set, auto rev, int64_t nrev);
 [[nodiscard]] AlVal xa_air_opt_loop_sinks_refs(auto refs, auto lp, auto fx, auto set, auto rev, int64_t nrev);
 [[nodiscard]] AlVal xa_air_opt_loop_iv_sar_cinsts(std::vector<AlVal> insts, int64_t i, int64_t n, auto ivp, auto ivx, int64_t c, auto bits_m, auto add_m);
@@ -3451,13 +3451,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// True when a read-only loop (`wf` nil) merits a low short-trip cutoff (`mt = 2`): constant-length LUT checks
-/// where eliminating invariant string checks also unlocks LICM hoisting of the LUT decode chain.
-// local
-[[nodiscard]] AlVal xa_air_opt_loop_low_mt_p(auto cks, auto wf, [[maybe_unused]] auto lp, [[maybe_unused]] auto iv, [[maybe_unused]] auto fx) {
-  return al_and(al_is_null(wf), [&]() -> AlVal { return xa_air_opt_loop_has_clen_p(cks); });
-}
-
 /// Emit pure unsigned remainder `rd mod c` (`c > 1`, non-power-of-two) via Granlund-Montgomery `l.umulh`+shifts so
 /// exact strided BCE works on every function regardless of whether its effect set carries `div`.
 // local
@@ -3558,19 +3551,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   const auto c = al_at_c<5>(iv);
   const auto b0 = xa_air_opt_loop_b0_lp(lp, iv, dk, xa_air_opt_loop_ms(al_at_c<3>(dk)), fx);
   const auto ml = xa_air_opt_loop_mat(al_at_c<4>(iv), lp, fx, am, al_tail(b0), int64_t{0});
-  const auto mt = [&]() -> AlVal {
-    if ((!al_is_null(wf)) && al_is_null(cks) && al_is_null(fcks)) {
-      return int64_t{1};
-    } else if (!al_is_null(wf)) {
-      return int64_t{2};
-    } else if (xa_list_len(cks) >= int64_t{4}) {
-      return int64_t{3};
-    } else if (al_truthy(xa_air_opt_loop_low_mt_p(cks, wf, lp, iv, fx))) {
-      return int64_t{2};
-    } else {
-      return int64_t{8};
-    }
-  }();
+  const auto mt = (((!al_is_null(wf)) && al_is_null(cks) && al_is_null(fcks)) ? int64_t{1} : int64_t{2});
   const auto le = [&]() -> AlVal {
     if (al_is_null(ml)) {
       return nullptr;
@@ -3661,9 +3642,15 @@ template <typename C> inline auto al_reverse(const C& xs) {
       if (al_is_int(lv)) {
         return (al_mod(lv, int64_t{8}) == int64_t{0});
       } else {
-        return xa_air_opt_tag0_i64_p(al_at_c<4>(iv), fx);
+        return xa_air_opt_tag0_lim_p(al_at_c<4>(iv), al_at_c<12>(iv), fx);
       }
     }();
+    const auto b0_t0 = al_or(
+      al_equal(al_head(b0), al_list(al_sym("imm-i"), int64_t{0})),
+      [&]() -> AlVal {
+        return xa_air_opt_tags_has_p(xa_air_opt_licm_facts_of(al_at_c<1>(iv), al_at_c<2>(fx)), "fix");
+      }
+    );
     const auto t0_s8 = al_and(
       pval,
       [&]() -> AlVal {
@@ -3676,12 +3663,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
                 return al_and(
                   (al_at_c<14>(iv) == int64_t{0}),
                   [&]() -> AlVal {
-                    return al_and(
-                      al_equal(al_head(b0), al_list(al_sym("imm-i"), int64_t{0})),
-                      [&]() -> AlVal {
-                        return lim_t0;
-                      }
-                    );
+                    return al_and(b0_t0, [&]() -> AlVal { return lim_t0; });
                   }
                 );
               }
@@ -4503,12 +4485,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Versioned region (set . ids): every block the header dominates when that subtree is small (its values are used
-/// nowhere else, so cloning it needs no SSA repair), else the loop body plus the terminal exits entered only from it.
+/// Versioned region (set . ids): every block the header dominates when that subtree is small and contains no outside
+/// loop header or prior BCE clone (so cloning needs no SSA repair and never duplicates another loop), else body + sinks.
 [[nodiscard]] AlVal xa_air_opt_loop_region(auto lp, auto fx) {
   const auto dt = xa_air_opt_loop_domtree(
     al_at_c<4>(fx),
     al_at_c<0>(lp),
+    al_at_c<1>(lp),
     fx,
     AlMap{},
     nullptr,
@@ -4528,24 +4511,37 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Blocks of `rpo` dominated by `h` as (set . ids), or nil above 40 blocks or 400 instructions.
+/// Blocks of `rpo` dominated by `h` as (set . ids), or nil above 40 blocks / 400 insns or if an outside loop is hit.
 // local
-[[nodiscard]] AlVal xa_air_opt_loop_domtree(auto rpo, auto h, auto fx, auto set, auto rev, int64_t ni) {
+[[nodiscard]] AlVal xa_air_opt_loop_domtree(auto rpo, auto h, auto body, auto fx, auto set, auto rev, int64_t ni) {
   if ((xa_list_len(rev) > int64_t{40}) || (ni > int64_t{400})) {
     return nullptr;
   } else if (al_is_null(rpo)) {
     return al_cons(set, al_reverse(rev));
   } else if (al_truthy(xa_air_v_dom_p(h, al_head(rpo), al_at_c<5>(fx)))) {
-    return xa_air_opt_loop_domtree(
-      al_tail(rpo),
-      h,
-      fx,
-      al_put(set, al_head(rpo), true),
-      al_cons(al_head(rpo), rev),
-      al_fx_add(ni, al_len(xa_air_blk_insts(al_vec_ref(al_at_c<0>(fx), al_head(rpo)))))
-    );
+    const auto b = al_head(rpo);
+    const auto blk = al_vec_ref(al_at_c<0>(fx), b);
+    const auto at = xa_air_blk_attrs(blk);
+    if ((!(al_has(body, b))) &&
+      (al_has(al_at_c<6>(fx), b) ||
+        al_truthy(xa_air_v_has_attr_p(at, "loop-header")) ||
+        al_truthy(xa_air_v_has_attr_p(at, "lv-bce-fh")) ||
+        al_truthy(xa_air_v_has_attr_p(at, "lv-wfh")) ||
+        al_truthy(xa_air_v_has_attr_p(at, "lv-wdisp")))) {
+      return nullptr;
+    } else {
+      return xa_air_opt_loop_domtree(
+        al_tail(rpo),
+        h,
+        body,
+        fx,
+        al_put(set, b, true),
+        al_cons(b, rev),
+        al_fx_add(ni, al_len(xa_air_blk_insts(blk)))
+      );
+    }
   } else {
-    return xa_air_opt_loop_domtree(al_tail(rpo), h, fx, set, rev, ni);
+    return xa_air_opt_loop_domtree(al_tail(rpo), h, body, fx, set, rev, ni);
   }
 }
 
@@ -7172,7 +7168,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
     return nullptr;
   } else {
     const auto h = al_head(hdrs);
-    const auto hn = xa_air_blk_name(al_vec_ref(al_at_c<0>(fx), h));
+    const auto hblk = al_vec_ref(al_at_c<0>(fx), h);
+    const auto hn = xa_air_blk_name(hblk);
+    const auto hat = xa_air_blk_attrs(hblk);
     const auto bi = al_at_c<1>(fx);
     const auto key = al_cat(al_str(kind), al_cat(":", hn));
     const auto bce = (al_eq(kind, al_sym("bce")) || al_eq(kind, al_sym("mbce")) || al_eq(kind, al_sym("wbce")));
@@ -7183,7 +7181,27 @@ template <typename C> inline auto al_reverse(const C& xs) {
           al_and(
             bce,
             [&]() -> AlVal {
-              return (al_has(bi, al_cat(hn, "_lf0")) || al_has(bi, al_cat(hn, "_lve0")));
+              return al_or(
+                al_has(bi, al_cat(hn, "_lf0")),
+                [&]() -> AlVal {
+                  return al_or(
+                    al_has(bi, al_cat(hn, "_lve0")),
+                    [&]() -> AlVal {
+                      return al_or(
+                        xa_air_v_has_attr_p(hat, "lv-bce-fh"),
+                        [&]() -> AlVal {
+                          return al_or(
+                            xa_air_v_has_attr_p(hat, "lv-wfh"),
+                            [&]() -> AlVal {
+                              return xa_air_v_has_attr_p(hat, "r3mlb-done");
+                            }
+                          );
+                        }
+                      );
+                    }
+                  );
+                }
+              );
             }
           ),
           [&]() -> AlVal {

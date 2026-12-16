@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 109 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 116 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3078,18 +3078,6 @@ function xaBeA64LhIndex(v, i, n, lpos, jcnt) {
   }
 }
 
-/** Find the last backedge index `j > h` targeting `lbl`, or -1. */
-// local
-/** @param {bigint} i @param {bigint} n @param {bigint} best */
-function xaBeA64LhLastBe(v, i, n, lbl, best) {
-  if ((i >= n)) {
-    return best;
-  } else {
-    const tgt = xaBeA64LhJmpTgt(al_vec_ref(v, i));
-    return xaBeA64LhLastBe(v, al_wrap((i + 1n)), n, lbl, (al_equal(tgt, lbl) ? i : best));
-  }
-}
-
 /** Return live-in GPR bitmask at label `lbl` using `lbl-m` and `lin-m` (dense `i64-vec` or map), failing closed to all-live. */
 function xaBeA64LhLiveAt(lbl, lblM, linM) {
   if ((!lblM.has(lbl))) {
@@ -3115,26 +3103,202 @@ function xaBeA64LhIndexPub(v, i, n, lpos, jcnt) {
   return xaBeA64LhIndex(v, i, n, lpos, jcnt);
 }
 
-/** Scan natural loop slice `v[h..be]`: verify call-free, single-entry (or pure cold diamonds), collect `(def-m touch-m exit-live cands)`. */
+/**
+ * Partition `[h..be]` into basic blocks and return `(cons p2b cyc-blks)` where `cyc-blks` is the set of block ids
+ * in `[h..be]` that can reach any branch targeting `hlbl`, or nil if `[h..be]` exceeds 64 blocks.
+ */
 // local
-/** @param {bigint} i @param {bigint} h @param {bigint} be @param {bigint} n @param {bigint} defM @param {bigint} tchM @param {bigint} exM */
-function xaBeA64LhScanLoop(v, i, h, be, n, lpos, jcnt, jsrc, lblM, linM, callUseM, singleRetP, rawMvP, defM, tchM, exM, inJcnt, llist, cands) {
+/** @param {bigint} i @param {bigint} be @param {bigint} bid @param {bigint} bstart */
+function xaBeA64LhSplitSlice(v, i, be, bid, bstart, p2b, bends) {
+  if ((bid > 64n)) {
+    return null;
+  } else if ((i > be)) {
+    if ((bstart <= be)) {
+      return cons(p2b, mapPut(bends, bid, cons(bstart, be)));
+    } else {
+      return cons(p2b, bends);
+    }
+  } else {
+    const op = head(al_vec_ref(v, i));
+    const isLbl = al_eq(op, sym("lbl"));
+    const isEnd = (() => {
+      switch (op) {
+        case sym("b"):
+        case sym("b-far"):
+        case sym("bcond"):
+        case sym("bcond-far"):
+        case sym("cbz"):
+        case sym("cbz-far"):
+        case sym("cbnz"):
+        case sym("cbnz-far"):
+        case sym("tbz"):
+        case sym("tbz-far"):
+        case sym("tbnz"):
+        case sym("tbnz-far"):
+        case sym("ret"):
+        case sym("br"):
+        case sym("brk"):
+        {
+          return true;
+        }
+        default:
+        {
+          return null;
+        }
+      }
+    })();
+    if ((al_truthy(isLbl) && (i > bstart))) {
+      return xaBeA64LhSplitSlice(v, i, be, al_wrap((bid + 1n)), i, p2b, mapPut(bends, bid, cons(bstart, al_wrap((i - 1n)))));
+    } else if (al_truthy(isEnd)) {
+      return xaBeA64LhSplitSlice(v, al_wrap((i + 1n)), be, al_wrap((bid + 1n)), al_wrap((i + 1n)), mapPut(p2b, i, bid), mapPut(bends, bid, cons(bstart, i)));
+    } else {
+      return xaBeA64LhSplitSlice(v, al_wrap((i + 1n)), be, bid, bstart, mapPut(p2b, i, bid), bends);
+    }
+  }
+}
+
+/** Build reverse intra-slice CFG edges `preds-m` (`tbid -> list of pred bids`) and seed worklist of blocks targeting `hlbl`. */
+// local
+/** @param {bigint} bid @param {bigint} nb @param {bigint} h @param {bigint} be */
+function xaBeA64LhSlicePreds(v, bid, nb, h, be, hlbl, lpos, p2b, bends, predsM, wl) {
+  if ((bid >= nb)) {
+    return cons(predsM, wl);
+  } else {
+    const rg = (bends.get(bid) ?? null);
+    const e = tail(rg);
+    const ins = al_vec_ref(v, e);
+    const op = head(ins);
+    const uncond = (() => {
+      switch (op) {
+        case sym("b"):
+        case sym("b-far"):
+        case sym("ret"):
+        case sym("br"):
+        case sym("brk"):
+        {
+          return true;
+        }
+        default:
+        {
+          return null;
+        }
+      }
+    })();
+    const p1 = (
+      ((!al_truthy(uncond)) && (al_wrap((bid + 1n)) < nb))
+        ? mapPut(predsM, al_wrap((bid + 1n)), cons(bid, (predsM.has(al_wrap((bid + 1n))) ? (predsM.get(al_wrap((bid + 1n))) ?? null) : null)))
+        : predsM
+    );
+    const tgt = xaBeA64LhJmpTgt(ins);
+    const tpos = (((!(tgt === null)) && lpos.has(tgt)) ? (lpos.get(tgt) ?? null) : -1n);
+    const inT = (al_bool((tpos >= h)) && al_bool((tpos <= be)));
+    const p2 = (
+      al_truthy(inT)
+        ? (() => {
+          const tb = (p2b.get(tpos) ?? null);
+          return mapPut(p1, tb, cons(bid, (p1.has(tb) ? (p1.get(tb) ?? null) : null)));
+        })()
+        : p1
+    );
+    const wl1 = (al_equal(tgt, hlbl) ? cons(bid, wl) : wl);
+    return xaBeA64LhSlicePreds(v, al_wrap((bid + 1n)), nb, h, be, hlbl, lpos, p2b, bends, p2, wl1);
+  }
+}
+
+/** Backward BFS over intra-slice predecessors returning set of block ids that can reach a backedge to `hlbl`. */
+// local
+function xaBeA64LhCycBfs(wl, predsM, seen) {
+  if ((wl === null)) {
+    return seen;
+  } else {
+    const b = head(wl);
+    if (seen.has(b)) {
+      return xaBeA64LhCycBfs(tail(wl), predsM, seen);
+    } else {
+      return xaBeA64LhCycBfs(xaAppendFast((predsM.has(b) ? (predsM.get(b) ?? null) : null), tail(wl)), predsM, mapPut(seen, b, true));
+    }
+  }
+}
+
+/** Compute `(cons p2b cyc-blks)` for `[h..be]` so early-exit-only `ret` blocks do not poison loop-cycle `def-m`. */
+// local
+/** @param {bigint} h @param {bigint} be */
+function xaBeA64LhCycleInfo(v, h, be, hlbl, lpos) {
+  const sp = xaBeA64LhSplitSlice(v, h, be, 0n, h, new Map(), new Map());
+  if ((sp === null)) {
+    return null;
+  } else {
+    const p2b = head(sp);
+    const bends = tail(sp);
+    const nb = al_len(bends);
+    const pr = xaBeA64LhSlicePreds(v, 0n, nb, h, be, hlbl, lpos, p2b, bends, new Map(), null);
+    return cons(p2b, xaBeA64LhCycBfs(tail(pr), head(pr), new Map()));
+  }
+}
+
+/** True when every label in `llist` receives 100% of its jumps from inside `[h..be]`, except optional `ex-lbl` which has +1. */
+// local
+function xaBeA64LhEntriesOkP(llist, jcnt, inJcnt, exLbl) {
+  if ((llist === null)) {
+    return true;
+  } else if (al_truthy((() => {
+    const l = head(llist);
+    const tot = (jcnt.has(l) ? (jcnt.get(l) ?? null) : 0n);
+    const in_ = (inJcnt.has(l) ? (inJcnt.get(l) ?? null) : 0n);
+    const want = (((!(exLbl === null)) && al_equal(l, exLbl)) ? al_wrap((in_ + 1n)) : in_);
+    return al_bool((tot === want));
+  })())) {
+    return xaBeA64LhEntriesOkP(tail(llist), jcnt, inJcnt, exLbl);
+  } else {
+    return null;
+  }
+}
+
+/** Find the unique jump index in `xs` outside `[h..be]`, or -1. */
+// local
+/** @param {bigint} h @param {bigint} be @param {bigint} found */
+function xaBeA64LhFindOutJsrc(xs, h, be, found) {
+  if ((xs === null)) {
+    return found;
+  } else {
+    const p = head(xs);
+    if (((p >= h) && (p <= be))) {
+      return xaBeA64LhFindOutJsrc(tail(xs), h, be, found);
+    } else if ((found >= 0n)) {
+      return -1n;
+    } else {
+      return xaBeA64LhFindOutJsrc(tail(xs), h, be, p);
+    }
+  }
+}
+
+/**
+ * Scan natural loop slice `v[h..be]`: verify call-free, allow early-exit `ret` blocks outside the cycle,
+ * verify single-entry (fallthrough, rotated `b L_test`, single outside jump, or pure cold diamonds),
+ * and return `(list def-m touch-m exit-live cands)` (using `all-def-m` whenever the cold-diamond fallback is taken).
+ */
+// local
+/** @param {bigint} i @param {bigint} h @param {bigint} be @param {bigint} n @param {bigint} defM @param {bigint} allDefM @param {bigint} tchM @param {bigint} exM */
+function xaBeA64LhScanLoop(v, i, h, be, n, lpos, jcnt, jsrc, lblM, linM, callUseM, singleRetP, rawMvP, p2b, cycM, exLbl, allowCd, defM, allDefM, tchM, exM, inJcnt, llist, cands) {
   if ((i > be)) {
     if ((!pairp(cands))) {
       return null;
-    } else if (al_truthy(xaBeA64LhSingleEntryP(llist, jcnt, inJcnt))) {
+    } else if (al_truthy(xaBeA64LhEntriesOkP(llist, jcnt, inJcnt, exLbl))) {
       return [defM, tchM, exM, cands];
-    } else {
+    } else if (al_truthy(allowCd)) {
       const cd = xaBeA64LhCheckEntries(v, llist, n, h, be, jcnt, jsrc, lblM, linM, 0n, 0n, 0n);
       if ((cd === null)) {
         return null;
       } else {
-        return [(defM | nth(1n, cd)), (tchM | (nth(0n, cd) | nth(1n, cd))), (exM | nth(2n, cd)), cands];
+        return [(allDefM | nth(1n, cd)), (tchM | (nth(0n, cd) | nth(1n, cd))), (exM | nth(2n, cd)), cands];
       }
+    } else {
+      return null;
     }
   } else {
     const ins = al_vec_ref(v, i);
     const op = head(ins);
+    const inCyc = al_bool(cycM.has((p2b.get(i) ?? null)));
     if (al_truthy((() => {
       switch (op) {
         case sym("bl"):
@@ -3142,7 +3306,6 @@ function xaBeA64LhScanLoop(v, i, h, be, n, lpos, jcnt, jsrc, lblM, linM, callUse
         case sym("svc"):
         case sym("brk"):
         case sym("br"):
-        case sym("ret"):
         case sym("adr-lbl"):
         case sym("adr-lbl-add"):
         case sym("adr-ldr-x"):
@@ -3158,6 +3321,13 @@ function xaBeA64LhScanLoop(v, i, h, be, n, lpos, jcnt, jsrc, lblM, linM, callUse
       }
     })())) {
       return null;
+    } else if (al_eq(op, sym("ret"))) {
+      if (al_truthy(inCyc)) {
+        return null;
+      } else {
+        const rl = ((al_truthy(singleRetP) && (!al_truthy(rawMvP))) ? 1n : 255n);
+        return xaBeA64LhScanLoop(v, al_wrap((i + 1n)), h, be, n, lpos, jcnt, jsrc, lblM, linM, callUseM, singleRetP, rawMvP, p2b, cycM, exLbl, allowCd, defM, allDefM, tchM, (exM | rl), inJcnt, llist, cands);
+      }
     } else {
       const ud = xaBeA64PeepLiveUd(ins, 0n, 0n, null);
       const u = (ud & 536870911n);
@@ -3170,7 +3340,8 @@ function xaBeA64LhScanLoop(v, i, h, be, n, lpos, jcnt, jsrc, lblM, linM, callUse
       if ((ud === 536870911n)) {
         return null;
       } else {
-        const dm1 = (defM | d);
+        const dm1 = (al_truthy(inCyc) ? (defM | d) : defM);
+        const adm1 = (allDefM | d);
         const tm1 = (tchM | (u | d));
         const ll1 = (al_eq(op, sym("lbl")) ? cons(head(tail(ins)), llist) : llist);
         const tgt = xaBeA64LhJmpTgt(ins);
@@ -3183,7 +3354,8 @@ function xaBeA64LhScanLoop(v, i, h, be, n, lpos, jcnt, jsrc, lblM, linM, callUse
         );
         const ex1 = (((!(tgt === null)) && (!al_truthy(inTgt))) ? (exM | xaBeA64LhLiveAt(tgt, lblM, linM)) : exM);
         const c1 = (
-          ((al_eq(op, sym("add-i")) || al_eq(op, sym("sub-i"))) &&
+          (al_truthy(inCyc) &&
+            (al_eq(op, sym("add-i")) || al_eq(op, sym("sub-i"))) &&
             al_equal(nth(1n, ins), 16n) &&
             (nth(2n, ins) < 29n) &&
             (!(nth(2n, ins) === 16n)) &&
@@ -3241,31 +3413,16 @@ function xaBeA64LhScanLoop(v, i, h, be, n, lpos, jcnt, jsrc, lblM, linM, callUse
             ? cons([i, op, nth(2n, ins), nth(3n, ins)], cands)
             : cands
         );
-        return xaBeA64LhScanLoop(v, al_wrap((i + 1n)), h, be, n, lpos, jcnt, jsrc, lblM, linM, callUseM, singleRetP, rawMvP, dm1, tm1, ex1, ij1, ll1, c1);
+        return xaBeA64LhScanLoop(v, al_wrap((i + 1n)), h, be, n, lpos, jcnt, jsrc, lblM, linM, callUseM, singleRetP, rawMvP, p2b, cycM, exLbl, allowCd, dm1, adm1, tm1, ex1, ij1, ll1, c1);
       }
     }
-  }
-}
-
-/** True when every label inside `[h..be]` receives 100% of its incoming jumps from inside `[h..be]` (single-entry loop). */
-// local
-function xaBeA64LhSingleEntryP(llist, jcnt, inJcnt) {
-  if ((llist === null)) {
-    return true;
-  } else if (al_truthy((() => {
-    const l = head(llist);
-    return al_bool(((jcnt.has(l) ? (jcnt.get(l) ?? null) : 0n) === (inJcnt.has(l) ? (inJcnt.get(l) ?? null) : 0n)));
-  })())) {
-    return xaBeA64LhSingleEntryP(tail(llist), jcnt, inJcnt);
-  } else {
-    return null;
   }
 }
 
 /** Build `(key -> reg)` and preheader insns for loop-invariant `(op base disp)` pairs using dead caller-saved GPRs. */
 // local
 /** @param {bigint} r @param {bigint} lim */
-function xaBeA64LhAssign(cands, defM, hLin, busyM, tail_2, lblM, linM, callUseM, singleRetP, rawMvP, r, lim, km, pins) {
+function xaBeA64LhAssign(cands, defM, hLin, busyM, tail_2, jtail, lblM, linM, callUseM, singleRetP, rawMvP, r, lim, km, pins) {
   if (((cands === null) || (lim <= 0n) || (r >= 16n))) {
     return cons(km, reverse(pins));
   } else {
@@ -3277,104 +3434,133 @@ function xaBeA64LhAssign(cands, defM, hLin, busyM, tail_2, lblM, linM, callUseM,
     if (((!((defM & al_wrap((1n << (base & 63n)))) === 0n)) ||
       ((hLin & al_wrap((1n << (base & 63n)))) === 0n) ||
       km.has(k))) {
-      return xaBeA64LhAssign(tail(cands), defM, hLin, busyM, tail_2, lblM, linM, callUseM, singleRetP, rawMvP, r, lim, km, pins);
+      return xaBeA64LhAssign(tail(cands), defM, hLin, busyM, tail_2, jtail, lblM, linM, callUseM, singleRetP, rawMvP, r, lim, km, pins);
     } else {
-      const fr = xaBeA64LhFindFree(r, busyM, tail_2, lblM, linM, callUseM, singleRetP, rawMvP);
+      const fr = xaBeA64LhFindFree(r, busyM, tail_2, jtail, lblM, linM, callUseM, singleRetP, rawMvP);
       if ((fr < 0n)) {
         return cons(km, reverse(pins));
       } else {
-        return xaBeA64LhAssign(tail(cands), defM, hLin, (busyM | al_wrap((1n << (fr & 63n)))), tail_2, lblM, linM, callUseM, singleRetP, rawMvP, al_wrap((fr + 1n)), al_wrap((lim - 1n)), mapPut(km, k, fr), cons([op, fr, base, disp], pins));
+        return xaBeA64LhAssign(tail(cands), defM, hLin, (busyM | al_wrap((1n << (fr & 63n)))), tail_2, jtail, lblM, linM, callUseM, singleRetP, rawMvP, al_wrap((fr + 1n)), al_wrap((lim - 1n)), mapPut(km, k, fr), cons([op, fr, base, disp], pins));
       }
     }
   }
 }
 
-/** Find next free caller-saved GPR `r in [r0..15]` not in `busy-m` and proven dead at loop fallthrough `tail`. */
+/** Find next free caller-saved GPR `r in [r0..15]` not in `busy-m` and proven dead at loop fallthrough `tail` and `jtail`. */
 // local
 /** @param {bigint} r @param {bigint} busyM */
-function xaBeA64LhFindFree(r, busyM, tail_2, lblM, linM, callUseM, singleRetP, rawMvP) {
+function xaBeA64LhFindFree(r, busyM, tail_2, jtail, lblM, linM, callUseM, singleRetP, rawMvP) {
   if ((r >= 16n)) {
     return -1n;
   } else if ((((busyM & al_wrap((1n << (r & 63n)))) === 0n) &&
     ((tail_2 === null) ||
-      al_truthy(xaBeA64PpDeadAfterP(r, tail_2, lblM, linM, callUseM, singleRetP, singleRetP, rawMvP, 32n))))) {
+      al_truthy(xaBeA64PpDeadAfterP(r, tail_2, lblM, linM, callUseM, singleRetP, singleRetP, rawMvP, 32n))) &&
+    ((jtail === null) ||
+      al_truthy(xaBeA64PpDeadAfterP(r, jtail, lblM, linM, callUseM, singleRetP, singleRetP, rawMvP, 32n))))) {
     return r;
   } else {
-    return xaBeA64LhFindFree(al_wrap((r + 1n)), busyM, tail_2, lblM, linM, callUseM, singleRetP, rawMvP);
+    return xaBeA64LhFindFree(al_wrap((r + 1n)), busyM, tail_2, jtail, lblM, linM, callUseM, singleRetP, rawMvP);
   }
 }
 
-/** Rewrite loop slice `v[i..be]` replacing hoisted `(add-i/sub-i 16 base disp); (ldr/str-r* rt 16 rm sbit)` in `pos-m` with `xT`. */
+/** Record `(cand-pos -> hoisted-reg)` entries in `rw-m` for all candidates whose key was assigned in `km`. */
 // local
-/** @param {bigint} i @param {bigint} be */
-function xaBeA64LhRwSlice(v, i, be, km, posM, acc) {
-  if ((i > be)) {
-    return acc;
+function xaBeA64LhRecordRw(cands, km, rwM) {
+  if ((cands === null)) {
+    return rwM;
   } else {
-    const ins = al_vec_ref(v, i);
-    const op = head(ins);
-    if ((posM.has(i) && (i < be))) {
-      const k = ((al_eq(op, sym("add-i")) ? "+" : "-") + (al_str(nth(2n, ins)) + (":" + al_str(nth(3n, ins)))));
-      const nx = al_vec_ref(v, al_wrap((i + 1n)));
-      if (km.has(k)) {
-        return xaBeA64LhRwSlice(v, al_wrap((i + 2n)), be, km, posM, cons([head(nx), nth(1n, nx), (km.get(k) ?? null), nth(3n, nx), nth(4n, nx)], acc));
-      } else {
-        return xaBeA64LhRwSlice(v, al_wrap((i + 1n)), be, km, posM, cons(ins, acc));
-      }
-    } else {
-      return xaBeA64LhRwSlice(v, al_wrap((i + 1n)), be, km, posM, cons(ins, acc));
-    }
+    const c = head(cands);
+    const k = ((al_eq(nth(1n, c), sym("add-i")) ? "+" : "-") + (al_str(nth(2n, c)) + (":" + al_str(nth(3n, c)))));
+    return xaBeA64LhRecordRw(tail(cands), km, (km.has(k) ? mapPut(rwM, nth(0n, c), (km.get(k) ?? null)) : rwM));
   }
 }
 
-/** Walk AArch64 IR vector `v`, hoisting loop-invariant `add/sub x16, base, #disp` out of call-free single-entry loops. */
+/** Classify loop entry shape for header `i` (`(lbl lbl)`) with backedge `be`: returns `(list ins-pos entry-lbl ex-lbl allow-cd jpos)` or nil. */
 // local
-/** @param {bigint} i @param {bigint} n */
-function xaBeA64LhWalk(v, i, n, lpos, jcnt, jsrc, lblM, linM, callUseM, singleRetP, rawMvP, acc, chg) {
-  if ((i >= n)) {
-    if (al_truthy(chg)) {
-      return reverse(acc);
+/** @param {bigint} i @param {bigint} be @param {bigint} minPos */
+function xaBeA64LhEntryPlan(v, i, be, minPos, lbl, lpos, jsrc) {
+  const prev = al_vec_ref(v, al_wrap((i - 1n)));
+  const pop = head(prev);
+  const prevUncond = (() => {
+    switch (pop) {
+      case sym("b"):
+      case sym("b-far"):
+      case sym("ret"):
+      case sym("br"):
+      case sym("brk"):
+      {
+        return true;
+      }
+      default:
+      {
+        return null;
+      }
+    }
+  })();
+  if ((!al_truthy(prevUncond))) {
+    return [i, lbl, null, true, -1n];
+  } else if ((al_eq(pop, sym("b")) &&
+    lpos.has(head(tail(prev))) &&
+    al_truthy((() => {
+      const tp = (lpos.get(head(tail(prev))) ?? null);
+      return (al_bool((tp > i)) && al_bool((tp <= be)));
+    })()) &&
+    (al_wrap((i - 1n)) >= minPos))) {
+    return [al_wrap((i - 1n)), head(tail(prev)), head(tail(prev)), null, -1n];
+  } else {
+    const jp = (jsrc.has(lbl) ? xaBeA64LhFindOutJsrc((jsrc.get(lbl) ?? null), i, be, -1n) : -1n);
+    if (((jp >= minPos) && (jp < i))) {
+      return [jp, lbl, lbl, null, jp];
     } else {
       return null;
     }
+  }
+}
+
+/** Find the maximum backedge jump index `p > h` from pre-indexed jump source list `xs`, or -1 in O(deg(lbl)). */
+// local
+/** @param {bigint} h @param {bigint} best */
+function xaBeA64LhMaxBe(xs, h, best) {
+  if ((xs === null)) {
+    return best;
+  } else {
+    const p = head(xs);
+    return xaBeA64LhMaxBe(tail(xs), h, (((p > h) && (p > best)) ? p : best));
+  }
+}
+
+/** Walk AArch64 IR vector `v`, planning hoisted `(ins-pos -> pins)` and `(cand-pos -> reg)` rewrites for single-entry loops. */
+// local
+/** @param {bigint} i @param {bigint} n @param {bigint} minPos */
+function xaBeA64LhWalk(v, i, n, minPos, lpos, jcnt, jsrc, lblM, linM, callUseM, singleRetP, rawMvP, preM, rwM) {
+  if ((i >= n)) {
+    return cons(preM, rwM);
   } else {
     const ins = al_vec_ref(v, i);
     const op = head(ins);
-    if ((al_eq(op, sym("lbl")) &&
-      (i > 0n) &&
-      jcnt.has(head(tail(ins))) &&
-      (!(al_truthy((() => {
-        switch (head(al_vec_ref(v, al_wrap((i - 1n))))) {
-          case sym("b"):
-          case sym("b-far"):
-          case sym("ret"):
-          case sym("br"):
-          case sym("brk"):
-          {
-            return true;
-          }
-          default:
-          {
-            return null;
-          }
-        }
-      })()))))) {
+    if ((al_eq(op, sym("lbl")) && (i > 0n) && jcnt.has(head(tail(ins))))) {
       const lbl = head(tail(ins));
-      const be = xaBeA64LhLastBe(v, al_wrap((i + 1n)), n, lbl, -1n);
+      const be = (jsrc.has(lbl) ? xaBeA64LhMaxBe((jsrc.get(lbl) ?? null), i, -1n) : -1n);
+      const ep = ((be > i) ? xaBeA64LhEntryPlan(v, i, be, minPos, lbl, lpos, jsrc) : null);
+      const ci = ((ep === null) ? null : xaBeA64LhCycleInfo(v, i, be, lbl, lpos));
       const sc = (
-        (be > i)
-          ? xaBeA64LhScanLoop(v, i, i, be, n, lpos, jcnt, jsrc, lblM, linM, callUseM, singleRetP, rawMvP, 0n, 0n, 0n, new Map(), null, null)
-          : null
+        (ci === null)
+          ? null
+          : xaBeA64LhScanLoop(v, i, i, be, n, lpos, jcnt, jsrc, lblM, linM, callUseM, singleRetP, rawMvP, head(ci), tail(ci), nth(2n, ep), nth(3n, ep), 0n, 0n, 0n, 0n, new Map(), null, null)
       );
       if ((sc === null)) {
-        return xaBeA64LhWalk(v, al_wrap((i + 1n)), n, lpos, jcnt, jsrc, lblM, linM, callUseM, singleRetP, rawMvP, cons(ins, acc), chg);
+        return xaBeA64LhWalk(v, al_wrap((i + 1n)), n, minPos, lpos, jcnt, jsrc, lblM, linM, callUseM, singleRetP, rawMvP, preM, rwM);
       } else {
+        const insPos = nth(0n, ep);
+        const entryLbl = nth(1n, ep);
+        const jpos = nth(4n, ep);
         const defM = nth(0n, sc);
         const tchM = nth(1n, sc);
         const exM = nth(2n, sc);
         const cands = nth(3n, sc);
-        const hLin = xaBeA64LhLiveAt(lbl, lblM, linM);
-        const busyM = (hLin | (tchM | exM));
+        const hLin = xaBeA64LhLiveAt(entryLbl, lblM, linM);
+        const ju = ((jpos >= 0n) ? (xaBeA64PeepLiveUd(al_vec_ref(v, jpos), 0n, 0n, null) & 536870911n) : 0n);
+        const busyM = (hLin | (tchM | (exM | ju)));
         const ftP = al_bool((!(al_eq(head(al_vec_ref(v, be)), sym("b")))));
         const tail_2 = (
           (al_truthy(ftP) && (al_wrap((be + 1n)) < n))
@@ -3386,19 +3572,44 @@ function xaBeA64LhWalk(v, i, n, lpos, jcnt, jsrc, lblM, linM, callUseM, singleRe
             )
             : null
         );
-        const as = xaBeA64LhAssign(reverse(cands), defM, hLin, busyM, tail_2, lblM, linM, callUseM, singleRetP, rawMvP, 0n, 4n, new Map(), null);
+        const jtail = (
+          ((jpos >= 0n) && (!(al_eq(head(al_vec_ref(v, jpos)), sym("b")))) && (al_wrap((jpos + 1n)) < n))
+            ? xaAirOptLvVecToList(
+              v,
+              al_wrap((jpos + 1n)),
+              ((al_wrap((jpos + 36n)) < n) ? al_wrap((jpos + 36n)) : n),
+              null
+            )
+            : null
+        );
+        const as = xaBeA64LhAssign(reverse(cands), defM, hLin, busyM, tail_2, jtail, lblM, linM, callUseM, singleRetP, rawMvP, 0n, 4n, new Map(), null);
         const km = head(as);
         const pins = tail(as);
-        if ((pins === null)) {
-          return xaBeA64LhWalk(v, al_wrap((i + 1n)), n, lpos, jcnt, jsrc, lblM, linM, callUseM, singleRetP, rawMvP, cons(ins, acc), chg);
+        if (((pins === null) || preM.has(insPos))) {
+          return xaBeA64LhWalk(v, al_wrap((i + 1n)), n, minPos, lpos, jcnt, jsrc, lblM, linM, callUseM, singleRetP, rawMvP, preM, rwM);
         } else {
-          const acc1 = xaRevPrepend(pins, acc);
-          const acc2 = xaBeA64LhRwSlice(v, i, be, km, xaAirSroaDefsDsts(cands, new Map()), acc1);
-          return xaBeA64LhWalk(v, al_wrap((be + 1n)), n, lpos, jcnt, jsrc, lblM, linM, callUseM, singleRetP, rawMvP, acc2, true);
+          return xaBeA64LhWalk(v, al_wrap((be + 1n)), n, al_wrap((be + 1n)), lpos, jcnt, jsrc, lblM, linM, callUseM, singleRetP, rawMvP, mapPut(preM, insPos, pins), xaBeA64LhRecordRw(cands, km, rwM));
         }
       }
     } else {
-      return xaBeA64LhWalk(v, al_wrap((i + 1n)), n, lpos, jcnt, jsrc, lblM, linM, callUseM, singleRetP, rawMvP, cons(ins, acc), chg);
+      return xaBeA64LhWalk(v, al_wrap((i + 1n)), n, minPos, lpos, jcnt, jsrc, lblM, linM, callUseM, singleRetP, rawMvP, preM, rwM);
+    }
+  }
+}
+
+/** Emit rewritten AArch64 IR inserting hoisted `pre-m[i]` insns before `v[i]` and rewriting `rw-m[i]` loads/stores. */
+// local
+/** @param {bigint} i @param {bigint} n */
+function xaBeA64LhApply(v, i, n, preM, rwM, acc) {
+  if ((i >= n)) {
+    return reverse(acc);
+  } else {
+    const acc1 = (preM.has(i) ? xaRevPrepend((preM.get(i) ?? null), acc) : acc);
+    if ((rwM.has(i) && (al_wrap((i + 1n)) < n))) {
+      const nx = al_vec_ref(v, al_wrap((i + 1n)));
+      return xaBeA64LhApply(v, al_wrap((i + 2n)), n, preM, rwM, cons([head(nx), nth(1n, nx), (rwM.get(i) ?? null), nth(3n, nx), nth(4n, nx)], acc1));
+    } else {
+      return xaBeA64LhApply(v, al_wrap((i + 1n)), n, preM, rwM, cons(al_vec_ref(v, i), acc1));
     }
   }
 }
@@ -3412,11 +3623,11 @@ function xaBeA64PpHoistBaseOff(ir, lblM, linM, callUseM, singleRetP, rawMvP) {
   } else {
     const ix = xaBeA64LhIndex(v, 0n, n, new Map(), new Map());
     const jsrc = xaBeA64CdJsrc(v, 0n, n, new Map());
-    const rw = xaBeA64LhWalk(v, 0n, n, head(ix), tail(ix), jsrc, lblM, linM, callUseM, singleRetP, rawMvP, null, null);
-    if ((rw === null)) {
+    const pl = xaBeA64LhWalk(v, 0n, n, 0n, head(ix), tail(ix), jsrc, lblM, linM, callUseM, singleRetP, rawMvP, new Map(), new Map());
+    if ((al_len(head(pl)) === 0n)) {
       return ir;
     } else {
-      return rw;
+      return xaBeA64LhApply(v, 0n, n, head(pl), tail(pl), null);
     }
   }
 }

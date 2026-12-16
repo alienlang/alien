@@ -5608,27 +5608,65 @@ function xaAirUiv2ApplyHdr(fn: unknown, blocks: readonly unknown[], hbid: bigint
   const tmM = nth(1n, er);
   const tid0 = nth(2n, er);
   const preB = (idom.get(hbid) ?? null);
-  const hiv = xaAirBlkInsts(al_vec_ref(blocks, hbid));
+  const hblk = al_vec_ref(blocks, hbid);
+  const hiv = xaAirBlkInsts(hblk);
   const hr = (
     ((!(bodyKs === null)) && (!(preB === null)) && (!(preB === hbid)))
-      ? xaAirUiv2HoistInvFix(hiv, 0n, al_len(hiv), preB, hbid, valtbl, idom, shlByP, tid0, null, new Map(), new Map())
+      ? xaAirUiv2HoistInvFix(hiv, 0n, al_len(hiv), preB, hbid, valtbl, idom, shlByP, xaAirUiv2CollectFixOps(hiv, 0n, al_len(hiv), new Map()), tid0, null, new Map(), new Map())
       : [null, new Map(), new Map(), tid0]
   );
-  const addM = (
-    (nth(0n, hr) === null)
-      ? addM0
-      : mapPut(addM0, preB, xaAppendFast((addM0.get(preB) ?? null), reverse(nth(0n, hr))))
+  const hc = (
+    ((!(bodyKs === null)) && (!(preB === null)) && (!(preB === hbid)))
+      ? xaAirUiv2HoistInvCmp(
+        hiv,
+        0n,
+        al_len(hiv),
+        preB,
+        hbid,
+        valtbl,
+        idom,
+        shlByP,
+        nth(3n, hr),
+        nth(0n, hr),
+        new Map(),
+        nth(1n, hr)
+      )
+      : [nth(0n, hr), new Map(), nth(3n, hr)]
   );
-  const br = xaAirUiv2RwBlks(blocks, 0n, nb, hbid, selPos, selNm, shlByP, prep, addM, tmM, valtbl, nth(3n, hr), nth(1n, hr), null);
+  const hsub = nth(1n, hc);
+  const blks0 = (
+    (al_len(hsub) === 0n)
+      ? blocks
+      : xaAirR2ApplyEdits(
+        blocks,
+        0n,
+        nb,
+        mapPut(new Map(), hbid, xaAirMkBlk(
+          hbid,
+          xaAirBlkName(hblk),
+          xaAirBlkParams(hblk),
+          xaAirUiv2SubHiv(hiv, 0n, al_len(hiv), hsub, null),
+          xaAirBlkTerm(hblk),
+          xaAirBlkAttrs(hblk)
+        )),
+        null
+      )
+  );
+  const addM = (
+    (nth(0n, hc) === null)
+      ? addM0
+      : mapPut(addM0, preB, xaAppendFast((addM0.get(preB) ?? null), reverse(nth(0n, hc))))
+  );
+  const br = xaAirUiv2RwBlks(blks0, 0n, nb, hbid, selPos, selNm, shlByP, prep, addM, tmM, valtbl, nth(2n, hc), nth(1n, hr), null);
   const bv0 = head(br);
   const sub = tail(br);
   const bv = ((al_len(sub) === 0n) ? bv0 : xaAirOptApplySubstBlks(bv0, 0n, nb, sub, null));
   return cons(xaAirOptRebuildFnBi(fn, bv, xaAirFnBlkidx(fn)), f601);
 }
 
-/** Hoists loop-invariant `(l.val.bits q)` (`q` a dominating `val (fix)`) from `H` to `pre-b` for cmp untagging. */
+/** Hoists loop-invariant `(l.val.bits q)` (`q` a dominating `val (fix)` or `(attr k0/k1 "fix")` operand) from `H` to `pre-b`. */
 // local
-function xaAirUiv2HoistInvFix(iv: readonly unknown[], i: bigint, n: bigint, preB: bigint, hbid: bigint, valtbl: unknown, idom: unknown, shlByP: unknown, tid: bigint, adds: unknown, sub: unknown, qseen: unknown): unknown {
+function xaAirUiv2HoistInvFix(iv: readonly unknown[], i: bigint, n: bigint, preB: bigint, hbid: bigint, valtbl: unknown, idom: unknown, shlByP: unknown, fixOps: unknown, tid: bigint, adds: unknown, sub: unknown, qseen: unknown): unknown {
   if ((i >= n)) {
     return [adds, sub, qseen, tid];
   } else {
@@ -5653,24 +5691,31 @@ function xaAirUiv2HoistInvFix(iv: readonly unknown[], i: bigint, n: bigint, preB
       )
     );
     if ((!al_truthy(ok))) {
-      return xaAirUiv2HoistInvFix(iv, al_wrap((i + 1n)), n, preB, hbid, valtbl, idom, shlByP, tid, adds, sub, qseen);
+      return xaAirUiv2HoistInvFix(iv, al_wrap((i + 1n)), n, preB, hbid, valtbl, idom, shlByP, fixOps, tid, adds, sub, qseen);
     } else {
       const qn = xaAirVOpArg1(head(as));
       const dn = xaAirVDstName(head(ds));
       const prev = (qseen.get(qn) ?? null);
       if ((!(prev === null))) {
-        return xaAirUiv2HoistInvFix(iv, al_wrap((i + 1n)), n, preB, hbid, valtbl, idom, shlByP, tid, adds, mapPut(sub, dn, [sym("var"), prev]), qseen);
+        return xaAirUiv2HoistInvFix(iv, al_wrap((i + 1n)), n, preB, hbid, valtbl, idom, shlByP, fixOps, tid, adds, mapPut(sub, dn, [sym("var"), prev]), qseen);
       } else {
-        const qfs = xaAirVValFacts(qn, valtbl);
         const qe = xaAirVValEntry(qn, valtbl);
         const qdef = (pairp(qe) ? nth(3n, qe) : null);
         const inv = (
-          al_truthy(xaAirVHasFactP(qfs, "fix"))
-            ? (numberp(qdef) ? ((!(qdef === hbid)) ? xaAirVDomP(qdef, preB, idom) : null) : null)
+          numberp(qdef)
+            ? (
+              (!(qdef === hbid))
+                ? (
+                  al_truthy(xaAirVDomP(qdef, preB, idom))
+                    ? (fixOps.has(dn) ? true : xaAirVHasFactP(xaAirVValFacts(qn, valtbl), "fix"))
+                    : null
+                )
+                : null
+            )
             : null
         );
         if ((!al_truthy(inv))) {
-          return xaAirUiv2HoistInvFix(iv, al_wrap((i + 1n)), n, preB, hbid, valtbl, idom, shlByP, tid, adds, sub, qseen);
+          return xaAirUiv2HoistInvFix(iv, al_wrap((i + 1n)), n, preB, hbid, valtbl, idom, shlByP, fixOps, tid, adds, sub, qseen);
         } else {
           const f1 = xaAirOptFreshVar("uiv2ib_", tid, valtbl);
           const bn = head(f1);
@@ -5681,7 +5726,7 @@ function xaAirUiv2HoistInvFix(iv: readonly unknown[], i: bigint, n: bigint, preB
           const i1 = xaAirMkInst([[bn, "i64"]], "l.val.bits", [[sym("var"), qn]], null, null, null);
           const i2 = xaAirMkInst([[un, "i64"]], "l.sar", [[sym("var"), bn], [sym("imm-i"), 3n]], null, null, null);
           const i3 = xaAirMkInst([[sn, "i64"]], "l.shl", [[sym("var"), un], [sym("imm-i"), 3n]], null, null, null);
-          return xaAirUiv2HoistInvFix(iv, al_wrap((i + 1n)), n, preB, hbid, valtbl, idom, shlByP, tail(f3), cons(i3, cons(i2, cons(i1, adds))), mapPut(sub, dn, [sym("var"), sn]), mapPut(qseen, qn, sn));
+          return xaAirUiv2HoistInvFix(iv, al_wrap((i + 1n)), n, preB, hbid, valtbl, idom, shlByP, fixOps, tail(f3), cons(i3, cons(i2, cons(i1, adds))), mapPut(sub, dn, [sym("var"), sn]), mapPut(qseen, qn, sn));
         }
       }
     }

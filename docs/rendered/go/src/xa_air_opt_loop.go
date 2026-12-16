@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 259 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 258 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2667,13 +2667,6 @@ func xaAirOptLoopHasClenP(cks any) any {
 	}
 }
 
-// True when a read-only loop (`wf` nil) merits a low short-trip cutoff (`mt = 2`): constant-length LUT checks
-// where eliminating invariant string checks also unlocks LICM hoisting of the LUT decode chain.
-// local
-func xaAirOptLoopLowMtP(cks any, wf any, lp any, iv any, fx any) any {
-	return alAnd((wf == nil), func() any { return xaAirOptLoopHasClenP(cks) })
-}
-
 // Emit pure unsigned remainder `rd mod c` (`c > 1`, non-power-of-two) via Granlund-Montgomery `l.umulh`+shifts so
 // exact strided BCE works on every function regardless of whether its effect set carries `div`.
 // local
@@ -2746,19 +2739,7 @@ func xaAirOptLoopBceCondEx(cks any, fcks any, wf any, lp any, iv any, fx any, dk
 	c := alVecRef(iv, 5)
 	b0 := xaAirOptLoopB0Lp(lp, iv, dk, xaAirOptLoopMs(alVecRef(dk, 3)), fx)
 	ml := xaAirOptLoopMat(alVecRef(iv, 4), lp, fx, am, alTail(b0), 0)
-	mt := func() any {
-		if ((!(wf == nil)) && (cks == nil) && (fcks == nil)) {
-			return 1
-		} else if (!(wf == nil)) {
-			return 2
-		} else if (xaListLen(cks) >= 4) {
-			return 3
-		} else if alTruthy(xaAirOptLoopLowMtP(cks, wf, lp, iv, fx)) {
-			return 2
-		} else {
-			return 8
-		}
-	}()
+	mt := func() any { if ((!(wf == nil)) && (cks == nil) && (fcks == nil)) { return 1 }; return 2 }()
 	le := func() any { if (ml == nil) { return nil }; return xaAirOptLoopLeff(iv, alHead(ml), []any{nil, nil, alTail(ml)}, fx, nil) }()
 	if ((le == nil) || alTruthy(xaAirOptLoopShortTripP(alHead(le), iv, fx, c, mt))) {
 		return nil
@@ -2810,9 +2791,15 @@ func xaAirOptLoopBceCondEx(cks any, fcks any, wf any, lp any, iv any, fx any, dk
 			if numberp(lv) {
 				return (alMod(lv, 8) == 0)
 			} else {
-				return xaAirOptTag0I64P(alVecRef(iv, 4), fx)
+				return xaAirOptTag0LimP(alVecRef(iv, 4), alVecRef(iv, 12), fx)
 			}
 		}()
+		b0T0 := alOr(
+			alEqual(alHead(b0), []any{alSym("imm-i"), 0}),
+			func() any {
+				return xaAirOptTagsHasP(xaAirOptLicmFactsOf(alVecRef(iv, 1), alVecRef(fx, 2)), "fix")
+			},
+		)
 		t0S8 := alAnd(
 			pval,
 			func() any {
@@ -2822,12 +2809,7 @@ func xaAirOptLoopBceCondEx(cks any, fcks any, wf any, lp any, iv any, fx any, dk
 						return alAnd(
 							(!(alTruthy(alVecRef(iv, 13)))),
 							func() any {
-								return alAnd(
-									(alVecRef(iv, 14) == 0),
-									func() any {
-										return alAnd(alEqual(alHead(b0), []any{alSym("imm-i"), 0}), func() any { return limT0 })
-									},
-								)
+								return alAnd((alVecRef(iv, 14) == 0), func() any { return alAnd(b0T0, func() any { return limT0 }) })
 							},
 						)
 					},
@@ -3496,10 +3478,18 @@ func xaAirOptLoopBceN(fn any, fx any, lp any, iv any, mn int64) any {
 	}
 }
 
-// Versioned region (set . ids): every block the header dominates when that subtree is small (its values are used
-// nowhere else, so cloning it needs no SSA repair), else the loop body plus the terminal exits entered only from it.
+// Versioned region (set . ids): every block the header dominates when that subtree is small and contains no outside
+// loop header or prior BCE clone (so cloning needs no SSA repair and never duplicates another loop), else body + sinks.
 func xaAirOptLoopRegion(lp any, fx any) any {
-	dt := xaAirOptLoopDomtree(alVecRef(fx, 4), alVecRef(lp, 0), fx, map[any]any{}, nil, 0)
+	dt := xaAirOptLoopDomtree(
+		alVecRef(fx, 4),
+		alVecRef(lp, 0),
+		alVecRef(lp, 1),
+		fx,
+		map[any]any{},
+		nil,
+		0,
+	)
 	if pairp(dt) {
 		return dt
 	} else {
@@ -3514,24 +3504,37 @@ func xaAirOptLoopRegion(lp any, fx any) any {
 	}
 }
 
-// Blocks of `rpo` dominated by `h` as (set . ids), or nil above 40 blocks or 400 instructions.
+// Blocks of `rpo` dominated by `h` as (set . ids), or nil above 40 blocks / 400 insns or if an outside loop is hit.
 // local
-func xaAirOptLoopDomtree(rpo any, h any, fx any, set any, rev any, ni int64) any {
+func xaAirOptLoopDomtree(rpo any, h any, body any, fx any, set any, rev any, ni int64) any {
 	if ((xaListLen(rev) > 40) || (ni > 400)) {
 		return nil
 	} else if (rpo == nil) {
 		return alCons(set, reverse(rev))
 	} else if alTruthy(xaAirVDomP(h, alHead(rpo), alVecRef(fx, 5))) {
-		return xaAirOptLoopDomtree(
-			alTail(rpo),
-			h,
-			fx,
-			alPut(set, alHead(rpo), true),
-			alCons(alHead(rpo), rev),
-			alWrap((ni + alLen(xaAirBlkInsts(alVecRef(alVecRef(fx, 0), alHead(rpo)))))),
-		)
+		b := alHead(rpo)
+		blk := alVecRef(alVecRef(fx, 0), b)
+		at := xaAirBlkAttrs(blk)
+		if ((!(alHas(body, b))) &&
+			(alHas(alVecRef(fx, 6), b) ||
+				alTruthy(xaAirVHasAttrP(at, "loop-header")) ||
+				alTruthy(xaAirVHasAttrP(at, "lv-bce-fh")) ||
+				alTruthy(xaAirVHasAttrP(at, "lv-wfh")) ||
+				alTruthy(xaAirVHasAttrP(at, "lv-wdisp")))) {
+			return nil
+		} else {
+			return xaAirOptLoopDomtree(
+				alTail(rpo),
+				h,
+				body,
+				fx,
+				alPut(set, b, true),
+				alCons(b, rev),
+				alWrap((ni + alLen(xaAirBlkInsts(blk)))),
+			)
+		}
 	} else {
-		return xaAirOptLoopDomtree(alTail(rpo), h, fx, set, rev, ni)
+		return xaAirOptLoopDomtree(alTail(rpo), h, body, fx, set, rev, ni)
 	}
 }
 
@@ -5662,7 +5665,9 @@ func xaAirOptLoopTry(kind any, hdrs any, fn any, fx any, done any) any {
 		return nil
 	} else {
 		h := alHead(hdrs)
-		hn := xaAirBlkName(alVecRef(alVecRef(fx, 0), h))
+		hblk := alVecRef(alVecRef(fx, 0), h)
+		hn := xaAirBlkName(hblk)
+		hat := xaAirBlkAttrs(hblk)
 		bi := alVecRef(fx, 1)
 		key := alCat(alStr(kind), alCat(":", hn))
 		bce := (alEq(kind, alSym("bce")) || alEq(kind, alSym("mbce")) || alEq(kind, alSym("wbce")))
@@ -5673,7 +5678,22 @@ func xaAirOptLoopTry(kind any, hdrs any, fn any, fx any, done any) any {
 					alAnd(
 						bce,
 						func() any {
-							return (alHas(bi, alCat(hn, "_lf0")) || alHas(bi, alCat(hn, "_lve0")))
+							return alOr(
+								alHas(bi, alCat(hn, "_lf0")),
+								func() any {
+									return alOr(
+										alHas(bi, alCat(hn, "_lve0")),
+										func() any {
+											return alOr(
+												xaAirVHasAttrP(hat, "lv-bce-fh"),
+												func() any {
+													return alOr(xaAirVHasAttrP(hat, "lv-wfh"), func() any { return xaAirVHasAttrP(hat, "r3mlb-done") })
+												},
+											)
+										},
+									)
+								},
+							)
 						},
 					),
 					func() any {

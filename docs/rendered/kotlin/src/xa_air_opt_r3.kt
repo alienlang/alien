@@ -9146,6 +9146,10 @@ private fun xaAirR3mbVerHdrs(hdrs: Any?, fn: Any?, blocks: List<Any?>, nb: Long,
                 !(outs.first == h) &&
                 (xaAirVHasAttrP(hat, "loop-header")) != null &&
                 !((xaAirVHasAttrP(hat, "r3mlb-done")) != null) &&
+                !((xaAirVHasAttrP(hat, "lv-bce-fh")) != null) &&
+                !((xaAirVHasAttrP(hat, "lv-wfh")) != null) &&
+                !(bi.containsKey(hnm + "_lf0")) &&
+                !(bi.containsKey(hnm + "_lve0")) &&
                 !((xaAirVHasAttrP(hat, "cold")) != null) &&
                 !((xaAirVHasAttrP(hat, "handler")) != null) &&
                 !it.containsKey(hnm) &&

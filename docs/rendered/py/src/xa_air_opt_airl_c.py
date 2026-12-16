@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 188 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 189 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4441,14 +4441,14 @@ def xa_air_opt_l_af_eq_walk(nid, scrut, blks, blkidx, ic, fdef, valtbl, ublk, ke
             (not al_equal(nth(0, eb), scrut)) or
             (nth(1, eb) in keys) or
             (not (nth(2, nth(2, eb)) is None)) or
-            (not (nth(2, nth(3, eb)) is None))):
+            al_truthy(xa_air_uiv2_ops_has_p(nth(2, nth(3, eb)), nth(4, eb)))):
             return [arms, cids, [sym("blk-ref"), xa_air_blk_name(blk), None]]
         else:
             nref = nth(3, eb)
             arms1 = cons(cons(nth(1, eb), nth(2, eb)), arms)
             cids1 = map_put(cids, nid, True)
             keys1 = map_put(keys, nth(1, eb), True)
-            nxt = blkidx.get(nth(1, nref))
+            nxt = (blkidx.get(nth(1, nref)) if (nth(2, nref) is None) else None)
             if (nxt is None):
                 return [arms1, cids1, nref]
             else:
@@ -4587,7 +4587,7 @@ def xa_air_opt_l_af_bt_wl(wl, scrut, dref, src, nbid, vk, bk, vt, blkidx, vused,
                 nb = xa_air_mk_blk(bid, bnm, None, xa_air_list_to_vec([ic]), tm, None)
                 return xa_air_opt_l_af_bt_wl(wl1, scrut, dref, src, al_wrap((nbid + 2)), nth(1, fc), nth(1, rb), vt, blkidx, nth(2, fc), nth(2, rb), r_insts, r_term, cons(nb, blks_acc))
 
-# Try 4A.5 balanced binary search tree conversion on linear `>= 5`-arm `l.eq` chain rooted at `b`.
+# Try 4A.5 bitmask fold (`>= 3`-arm same-target `span < 64`) or balanced binary tree (`>= 5`-arm) on `l.eq` chain rooted at `b`.
 # local
 def xa_air_opt_l_af_bsearch_scan(blks, b, nb, blkidx, ic, fdef, vt, ublk):
     if (b >= nb):
@@ -4606,17 +4606,23 @@ def xa_air_opt_l_af_bsearch_scan(blks, b, nb, blkidx, ic, fdef, vt, ublk):
                 arms = nth(0, wk)
                 cids = nth(1, wk)
                 dref = nth(2, wk)
-                if ((xa_list_len(arms) >= 5) and
-                    al_truthy(xa_air_opt_l_af_targets_safe_p(arms, dref, cids, blkidx))):
-                    return [b, nth(0, eb), xa_air_opt_l_af_sort_arms(arms, None), dref]
+                na = xa_list_len(arms)
+                safe = (xa_air_opt_l_af_targets_safe_p(arms, dref, cids, blkidx) if (na >= 3) else None)
+                sarms = (xa_air_opt_l_af_sort_arms(arms, None) if al_truthy(safe) else None)
+                bm = (xa_air_opt_l_af_bmask_info(sarms, dref, nth(0, eb), fdef, vt) if al_truthy(safe) else None)
+                if (not (bm is None)):
+                    return [b, nth(0, eb), sarms, dref, bm]
+                elif (al_truthy(safe) and (na >= 5)):
+                    return [b, nth(0, eb), sarms, dref, None]
                 else:
                     return xa_air_opt_l_af_bsearch_scan(blks, al_wrap((b + 1)), nb, blkidx, ic, fdef, vt, ublk)
 
+# Iterate 4A.5 bitmask / binary-tree chain lowering up to `left` hits per function.
 # local
-def xa_air_opt_l_af_bsearch_fn(fn):
+def xa_air_opt_l_af_bsearch_iter(fn, left: int):
     blks = xa_air_fn_blocks(fn)
     nb = al_len(blks)
-    if (nb < 6):
+    if ((left <= 0) or (nb < 4)):
         return fn
     else:
         bi = xa_air_fn_blkidx(fn)
@@ -4630,7 +4636,18 @@ def xa_air_opt_l_af_bsearch_fn(fn):
         else:
             b0 = nth(0, hit)
             blk = al_vec_ref(blks, b0)
-            bt = xa_air_opt_l_af_bt_wl([[True, b0, xa_air_blk_name(blk), nth(2, hit)]], nth(1, hit), nth(3, hit), xa_air_term_src(xa_air_blk_term(blk)), nb, 0, 0, vt, bi, {}, {}, None, None, None)
+            src = xa_air_term_src(xa_air_blk_term(blk))
+            bm = nth(4, hit)
+            fa = xa_air_fn_attrs(fn)
+            x64_p = (
+                al_bool((not al_truthy(xa_air_v_has_attr_p(fa, "tgt-a64")))) and
+                al_bool((not al_truthy(xa_air_v_has_attr_p(fa, "tgt-wasm"))))
+            )
+            bt = (
+                xa_air_opt_l_af_bmask_emit(nth(1, hit), bm, nth(3, hit), src, vt, bi, nb, x64_p)
+                if (not (bm is None))
+                else xa_air_opt_l_af_bt_wl([[True, b0, xa_air_blk_name(blk), nth(2, hit)]], nth(1, hit), nth(3, hit), src, nb, 0, 0, vt, bi, {}, {}, None, None, None)
+            )
             bi0 = xa_air_blk_insts(blk)
             ni0 = xa_air_list_to_vec(xa_append_fast(reverse(xa_air_l_small_vec_push(bi0, 0, al_len(bi0), None)), nth(0, bt)))
             nblk0 = xa_air_mk_blk(
@@ -4642,8 +4659,18 @@ def xa_air_opt_l_af_bsearch_fn(fn):
                 xa_air_blk_attrs(blk)
             )
             base = xa_air_opt_h_merge_blks(blks, 0, nb, map_put({}, b0, nblk0), None)
-            all_b = xa_air_list_to_vec(xa_append_fast(reverse(xa_air_l_small_vec_push(base, 0, al_len(base), None)), reverse(nth(2, bt))))
-            return xa_air_opt_dce_fn(xa_air_opt_prune_unreachable(xa_air_opt_rebuild_fn(fn, all_b)))
+            all_b = (
+                base
+                if (nth(2, bt) is None)
+                else xa_air_list_to_vec(xa_append_fast(reverse(xa_air_l_small_vec_push(base, 0, al_len(base), None)), reverse(nth(2, bt))))
+            )
+            fn1 = xa_air_opt_dce_fn(xa_air_opt_prune_unreachable(xa_air_opt_rebuild_fn(fn, all_b)))
+            return xa_air_opt_l_af_bsearch_iter(fn1, al_wrap((left - 1)))
+
+# Entry point for 4A.5 bitmask and binary-tree `l.eq` chain lowering.
+# local
+def xa_air_opt_l_af_bsearch_fn(fn):
+    return xa_air_opt_l_af_bsearch_iter(fn, 8)
 
 # Sink single-use `br` comparison `cn` to the end of `blk` past pure intervening instructions (restores cmp+jcc fusion).
 # local

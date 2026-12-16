@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 109 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 116 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2599,17 +2599,6 @@ fn xa_be_a64_lh_index(v: Val, i: i64, n: i64, lpos: Val, jcnt: Val) -> Val {
     }
 }
 
-/// Find the last backedge index `j > h` targeting `lbl`, or -1.
-// local
-fn xa_be_a64_lh_last_be(v: Val, i: i64, n: i64, lbl: Val, best: i64) -> Val {
-    if (i >= n) {
-        best
-    } else {
-        let tgt = xa_be_a64_lh_jmp_tgt(al_vec_ref(v, i));
-        xa_be_a64_lh_last_be(v, al_wrap((i + 1)), n, lbl, (if (tgt == lbl) { i } else { best }))
-    }
-}
-
 /// Return live-in GPR bitmask at label `lbl` using `lbl-m` and `lin-m` (dense `i64-vec` or map), failing closed to all-live.
 pub fn xa_be_a64_lh_live_at(lbl: Val, lbl_m: Val, lin_m: Val) -> Val {
     if (!lbl_m.contains_key(lbl)) {
@@ -2635,34 +2624,186 @@ pub fn xa_be_a64_lh_index_pub(v: Val, i: Val, n: Val, lpos: Val, jcnt: Val) -> V
     xa_be_a64_lh_index(v, i, n, lpos, jcnt)
 }
 
-/// Scan natural loop slice `v[h..be]`: verify call-free, single-entry (or pure cold diamonds), collect `(def-m touch-m exit-live cands)`.
+/// Partition `[h..be]` into basic blocks and return `(cons p2b cyc-blks)` where `cyc-blks` is the set of block ids
+/// in `[h..be]` that can reach any branch targeting `hlbl`, or nil if `[h..be]` exceeds 64 blocks.
 // local
-fn xa_be_a64_lh_scan_loop(v: Val, i: i64, h: i64, be: i64, n: i64, lpos: Val, jcnt: Val, jsrc: Val, lbl_m: Val, lin_m: Val, call_use_m: Val, single_ret_p: Val, raw_mv_p: Val, def_m: i64, tch_m: i64, ex_m: i64, in_jcnt: Val, llist: Val, cands: Val) -> Val {
+fn xa_be_a64_lh_split_slice(v: Val, i: i64, be: i64, bid: i64, bstart: i64, p2b: Val, bends: Val) -> Val {
+    if (bid > 64) {
+        None
+    } else if (i > be) {
+        if (bstart <= be) {
+            cons(p2b, map_put(bends, bid, cons(bstart, be)))
+        } else {
+            cons(p2b, bends)
+        }
+    } else {
+        let op = head(al_vec_ref(v, i));
+        let is_lbl = al_eq(op, sym("lbl"));
+        let is_end = {
+            let __xar_case_k = op;
+            if __xar_case_k == sym("b") || __xar_case_k == sym("b-far") || __xar_case_k == sym("bcond") || __xar_case_k == sym("bcond-far") || __xar_case_k == sym("cbz") || __xar_case_k == sym("cbz-far") || __xar_case_k == sym("cbnz") || __xar_case_k == sym("cbnz-far") || __xar_case_k == sym("tbz") || __xar_case_k == sym("tbz-far") || __xar_case_k == sym("tbnz") || __xar_case_k == sym("tbnz-far") || __xar_case_k == sym("ret") || __xar_case_k == sym("br") || __xar_case_k == sym("brk") {
+                true
+            } else {
+                None
+            }
+        };
+        if (al_truthy(&(is_lbl)) && (i > bstart)) {
+            xa_be_a64_lh_split_slice(v, i, be, al_wrap((bid + 1)), i, p2b, map_put(bends, bid, cons(bstart, al_wrap((i - 1)))))
+        } else if al_truthy(&(is_end)) {
+            xa_be_a64_lh_split_slice(v, al_wrap((i + 1)), be, al_wrap((bid + 1)), al_wrap((i + 1)), map_put(p2b, i, bid), map_put(bends, bid, cons(bstart, i)))
+        } else {
+            xa_be_a64_lh_split_slice(v, al_wrap((i + 1)), be, bid, bstart, map_put(p2b, i, bid), bends)
+        }
+    }
+}
+
+/// Build reverse intra-slice CFG edges `preds-m` (`tbid -> list of pred bids`) and seed worklist of blocks targeting `hlbl`.
+// local
+fn xa_be_a64_lh_slice_preds(v: Val, bid: i64, nb: i64, h: i64, be: i64, hlbl: Val, lpos: Val, p2b: Val, bends: Val, preds_m: Val, wl: Val) -> Val {
+    if (bid >= nb) {
+        cons(preds_m, wl)
+    } else {
+        let rg = bends.get(bid);
+        let e = tail(rg);
+        let ins = al_vec_ref(v, e);
+        let op = head(ins);
+        let uncond = {
+            let __xar_case_k = op;
+            if __xar_case_k == sym("b") || __xar_case_k == sym("b-far") || __xar_case_k == sym("ret") || __xar_case_k == sym("br") || __xar_case_k == sym("brk") {
+                true
+            } else {
+                None
+            }
+        };
+        let p1 = if ((!al_truthy(&(uncond))) && (al_wrap((bid + 1)) < nb)) {
+            map_put(preds_m, al_wrap((bid + 1)), cons(
+                bid,
+                (if preds_m.contains_key(al_wrap((bid + 1))) { preds_m.get(al_wrap((bid + 1))) } else { None })
+            ))
+        } else {
+            preds_m
+        };
+        let tgt = xa_be_a64_lh_jmp_tgt(ins);
+        let tpos = (if ((!tgt.is_none()) && lpos.contains_key(tgt)) { lpos.get(tgt) } else { -1 });
+        let in_t = ((tpos >= h) && (tpos <= be));
+        let p2 = if al_truthy(&(in_t)) {
+            {
+                let tb = p2b.get(tpos);
+                map_put(p1, tb, cons(bid, (if p1.contains_key(tb) { p1.get(tb) } else { None })))
+            }
+        } else {
+            p1
+        };
+        let wl1 = (if (tgt == hlbl) { cons(bid, wl) } else { wl });
+        xa_be_a64_lh_slice_preds(v, al_wrap((bid + 1)), nb, h, be, hlbl, lpos, p2b, bends, p2, wl1)
+    }
+}
+
+/// Backward BFS over intra-slice predecessors returning set of block ids that can reach a backedge to `hlbl`.
+// local
+fn xa_be_a64_lh_cyc_bfs(wl: Val, preds_m: Val, seen: Val) -> Val {
+    if wl.is_none() {
+        seen
+    } else {
+        let b = head(wl);
+        if seen.contains_key(b) {
+            xa_be_a64_lh_cyc_bfs(tail(wl), preds_m, seen)
+        } else {
+            xa_be_a64_lh_cyc_bfs(xa_append_fast((if preds_m.contains_key(b) { preds_m.get(b) } else { None }), tail(wl)), preds_m, map_put(seen, b, true))
+        }
+    }
+}
+
+/// Compute `(cons p2b cyc-blks)` for `[h..be]` so early-exit-only `ret` blocks do not poison loop-cycle `def-m`.
+// local
+fn xa_be_a64_lh_cycle_info(v: Val, h: i64, be: i64, hlbl: Val, lpos: Val) -> Val {
+    let sp = xa_be_a64_lh_split_slice(v, h, be, 0, h, HashMap::new(), HashMap::new());
+    if sp.is_none() {
+        None
+    } else {
+        let p2b = head(sp);
+        let bends = tail(sp);
+        let nb = bends.len();
+        let pr = xa_be_a64_lh_slice_preds(v, 0, nb, h, be, hlbl, lpos, p2b, bends, HashMap::new(), None);
+        cons(p2b, xa_be_a64_lh_cyc_bfs(tail(pr), head(pr), HashMap::new()))
+    }
+}
+
+/// True when every label in `llist` receives 100% of its jumps from inside `[h..be]`, except optional `ex-lbl` which has +1.
+// local
+fn xa_be_a64_lh_entries_ok_p(llist: Val, jcnt: Val, in_jcnt: Val, ex_lbl: Val) -> Val {
+    if llist.is_none() {
+        true
+    } else if al_truthy(&({
+        let l = head(llist);
+        let tot = (if jcnt.contains_key(l) { jcnt.get(l) } else { 0 });
+        let in_ = (if in_jcnt.contains_key(l) { in_jcnt.get(l) } else { 0 });
+        let want = (if ((!ex_lbl.is_none()) && (l == ex_lbl)) { al_wrap((in_ + 1)) } else { in_ });
+        (tot == want)
+    })) {
+        xa_be_a64_lh_entries_ok_p(tail(llist), jcnt, in_jcnt, ex_lbl)
+    } else {
+        None
+    }
+}
+
+/// Find the unique jump index in `xs` outside `[h..be]`, or -1.
+// local
+fn xa_be_a64_lh_find_out_jsrc(xs: Val, h: i64, be: i64, found: i64) -> Val {
+    if xs.is_none() {
+        found
+    } else {
+        let p = head(xs);
+        if ((p >= h) && (p <= be)) {
+            xa_be_a64_lh_find_out_jsrc(tail(xs), h, be, found)
+        } else if (found >= 0) {
+            -1
+        } else {
+            xa_be_a64_lh_find_out_jsrc(tail(xs), h, be, p)
+        }
+    }
+}
+
+/// Scan natural loop slice `v[h..be]`: verify call-free, allow early-exit `ret` blocks outside the cycle,
+/// verify single-entry (fallthrough, rotated `b L_test`, single outside jump, or pure cold diamonds),
+/// and return `(list def-m touch-m exit-live cands)` (using `all-def-m` whenever the cold-diamond fallback is taken).
+// local
+fn xa_be_a64_lh_scan_loop(v: Val, i: i64, h: i64, be: i64, n: i64, lpos: Val, jcnt: Val, jsrc: Val, lbl_m: Val, lin_m: Val, call_use_m: Val, single_ret_p: Val, raw_mv_p: Val, p2b: Val, cyc_m: Val, ex_lbl: Val, allow_cd: Val, def_m: i64, all_def_m: i64, tch_m: i64, ex_m: i64, in_jcnt: Val, llist: Val, cands: Val) -> Val {
     if (i > be) {
         if (!pairp(cands)) {
             None
-        } else if al_truthy(&(xa_be_a64_lh_single_entry_p(llist, jcnt, in_jcnt))) {
+        } else if al_truthy(&(xa_be_a64_lh_entries_ok_p(llist, jcnt, in_jcnt, ex_lbl))) {
             vec![def_m, tch_m, ex_m, cands]
-        } else {
+        } else if al_truthy(&(allow_cd)) {
             let cd = xa_be_a64_lh_check_entries(v, llist, n, h, be, jcnt, jsrc, lbl_m, lin_m, 0, 0, 0);
             if cd.is_none() {
                 None
             } else {
-                vec![(def_m | nth(1, cd)), (tch_m | (nth(0, cd) | nth(1, cd))), (ex_m | nth(2, cd)), cands]
+                vec![(all_def_m | nth(1, cd)), (tch_m | (nth(0, cd) | nth(1, cd))), (ex_m | nth(2, cd)), cands]
             }
+        } else {
+            None
         }
     } else {
         let ins = al_vec_ref(v, i);
         let op = head(ins);
+        let in_cyc = cyc_m.contains_key(p2b.get(i));
         if al_truthy(&({
             let __xar_case_k = op;
-            if __xar_case_k == sym("bl") || __xar_case_k == sym("blr") || __xar_case_k == sym("svc") || __xar_case_k == sym("brk") || __xar_case_k == sym("br") || __xar_case_k == sym("ret") || __xar_case_k == sym("adr-lbl") || __xar_case_k == sym("adr-lbl-add") || __xar_case_k == sym("adr-ldr-x") || __xar_case_k == sym("adr-str-x") || __xar_case_k == sym("b-far") {
+            if __xar_case_k == sym("bl") || __xar_case_k == sym("blr") || __xar_case_k == sym("svc") || __xar_case_k == sym("brk") || __xar_case_k == sym("br") || __xar_case_k == sym("adr-lbl") || __xar_case_k == sym("adr-lbl-add") || __xar_case_k == sym("adr-ldr-x") || __xar_case_k == sym("adr-str-x") || __xar_case_k == sym("b-far") {
                 true
             } else {
                 None
             }
         })) {
             None
+        } else if al_eq(op, sym("ret")) {
+            if al_truthy(&(in_cyc)) {
+                None
+            } else {
+                let rl = (if (al_truthy(&(single_ret_p)) && (!al_truthy(&(raw_mv_p)))) { 1 } else { 255 });
+                xa_be_a64_lh_scan_loop(v, al_wrap((i + 1)), h, be, n, lpos, jcnt, jsrc, lbl_m, lin_m, call_use_m, single_ret_p, raw_mv_p, p2b, cyc_m, ex_lbl, allow_cd, def_m, all_def_m, tch_m, (ex_m | rl), in_jcnt, llist, cands)
+            }
         } else {
             let ud = xa_be_a64_peep_live_ud(ins, 0, 0, None);
             let u = (ud & 536870911);
@@ -2675,7 +2816,8 @@ fn xa_be_a64_lh_scan_loop(v: Val, i: i64, h: i64, be: i64, n: i64, lpos: Val, jc
             if (ud == 536870911) {
                 None
             } else {
-                let dm1 = (def_m | d);
+                let dm1 = (if al_truthy(&(in_cyc)) { (def_m | d) } else { def_m });
+                let adm1 = (all_def_m | d);
                 let tm1 = (tch_m | (u | d));
                 let ll1 = (if al_eq(op, sym("lbl")) { cons(head(tail(ins)), llist) } else { llist });
                 let tgt = xa_be_a64_lh_jmp_tgt(ins);
@@ -2691,7 +2833,8 @@ fn xa_be_a64_lh_scan_loop(v: Val, i: i64, h: i64, be: i64, n: i64, lpos: Val, jc
                 } else {
                     ex_m
                 };
-                let c1 = if ((al_eq(op, sym("add-i")) || al_eq(op, sym("sub-i"))) &&
+                let c1 = if (al_truthy(&(in_cyc)) &&
+                        (al_eq(op, sym("add-i")) || al_eq(op, sym("sub-i"))) &&
                         (nth(1, ins) == 16) &&
                         (nth(2, ins) < 29) &&
                         (!(nth(2, ins) == 16)) &&
@@ -2750,30 +2893,15 @@ fn xa_be_a64_lh_scan_loop(v: Val, i: i64, h: i64, be: i64, n: i64, lpos: Val, jc
                 } else {
                     cands
                 };
-                xa_be_a64_lh_scan_loop(v, al_wrap((i + 1)), h, be, n, lpos, jcnt, jsrc, lbl_m, lin_m, call_use_m, single_ret_p, raw_mv_p, dm1, tm1, ex1, ij1, ll1, c1)
+                xa_be_a64_lh_scan_loop(v, al_wrap((i + 1)), h, be, n, lpos, jcnt, jsrc, lbl_m, lin_m, call_use_m, single_ret_p, raw_mv_p, p2b, cyc_m, ex_lbl, allow_cd, dm1, adm1, tm1, ex1, ij1, ll1, c1)
             }
         }
     }
 }
 
-/// True when every label inside `[h..be]` receives 100% of its incoming jumps from inside `[h..be]` (single-entry loop).
-// local
-fn xa_be_a64_lh_single_entry_p(llist: Val, jcnt: Val, in_jcnt: Val) -> Val {
-    if llist.is_none() {
-        true
-    } else if al_truthy(&({
-        let l = head(llist);
-        ((if jcnt.contains_key(l) { jcnt.get(l) } else { 0 }) == (if in_jcnt.contains_key(l) { in_jcnt.get(l) } else { 0 }))
-    })) {
-        xa_be_a64_lh_single_entry_p(tail(llist), jcnt, in_jcnt)
-    } else {
-        None
-    }
-}
-
 /// Build `(key -> reg)` and preheader insns for loop-invariant `(op base disp)` pairs using dead caller-saved GPRs.
 // local
-fn xa_be_a64_lh_assign(cands: Val, def_m: Val, h_lin: Val, busy_m: Val, tail_2: Val, lbl_m: Val, lin_m: Val, call_use_m: Val, single_ret_p: Val, raw_mv_p: Val, r: i64, lim: i64, km: Val, pins: Val) -> Val {
+fn xa_be_a64_lh_assign(cands: Val, def_m: Val, h_lin: Val, busy_m: Val, tail_2: Val, jtail: Val, lbl_m: Val, lin_m: Val, call_use_m: Val, single_ret_p: Val, raw_mv_p: Val, r: i64, lim: i64, km: Val, pins: Val) -> Val {
     if (cands.is_none() || (lim <= 0) || (r >= 16)) {
         cons(km, reverse(pins))
     } else {
@@ -2785,21 +2913,21 @@ fn xa_be_a64_lh_assign(cands: Val, def_m: Val, h_lin: Val, busy_m: Val, tail_2: 
         if ((!((def_m & al_wrap((1 << (base & 63)))) == 0)) ||
             ((h_lin & al_wrap((1 << (base & 63)))) == 0) ||
             km.contains_key(k)) {
-            xa_be_a64_lh_assign(tail(cands), def_m, h_lin, busy_m, tail_2, lbl_m, lin_m, call_use_m, single_ret_p, raw_mv_p, r, lim, km, pins)
+            xa_be_a64_lh_assign(tail(cands), def_m, h_lin, busy_m, tail_2, jtail, lbl_m, lin_m, call_use_m, single_ret_p, raw_mv_p, r, lim, km, pins)
         } else {
-            let fr = xa_be_a64_lh_find_free(r, busy_m, tail_2, lbl_m, lin_m, call_use_m, single_ret_p, raw_mv_p);
+            let fr = xa_be_a64_lh_find_free(r, busy_m, tail_2, jtail, lbl_m, lin_m, call_use_m, single_ret_p, raw_mv_p);
             if (fr < 0) {
                 cons(km, reverse(pins))
             } else {
-                xa_be_a64_lh_assign(tail(cands), def_m, h_lin, (busy_m | al_wrap((1 << (fr & 63)))), tail_2, lbl_m, lin_m, call_use_m, single_ret_p, raw_mv_p, al_wrap((fr + 1)), al_wrap((lim - 1)), map_put(km, k, fr), cons(vec![op, fr, base, disp], pins))
+                xa_be_a64_lh_assign(tail(cands), def_m, h_lin, (busy_m | al_wrap((1 << (fr & 63)))), tail_2, jtail, lbl_m, lin_m, call_use_m, single_ret_p, raw_mv_p, al_wrap((fr + 1)), al_wrap((lim - 1)), map_put(km, k, fr), cons(vec![op, fr, base, disp], pins))
             }
         }
     }
 }
 
-/// Find next free caller-saved GPR `r in [r0..15]` not in `busy-m` and proven dead at loop fallthrough `tail`.
+/// Find next free caller-saved GPR `r in [r0..15]` not in `busy-m` and proven dead at loop fallthrough `tail` and `jtail`.
 // local
-fn xa_be_a64_lh_find_free(r: i64, busy_m: i64, tail_2: Val, lbl_m: Val, lin_m: Val, call_use_m: Val, single_ret_p: Val, raw_mv_p: Val) -> Val {
+fn xa_be_a64_lh_find_free(r: i64, busy_m: i64, tail_2: Val, jtail: Val, lbl_m: Val, lin_m: Val, call_use_m: Val, single_ret_p: Val, raw_mv_p: Val) -> Val {
     if (r >= 16) {
         -1
     } else if (((busy_m & al_wrap((1 << (r & 63)))) == 0) &&
@@ -2814,74 +2942,116 @@ fn xa_be_a64_lh_find_free(r: i64, busy_m: i64, tail_2: Val, lbl_m: Val, lin_m: V
                 single_ret_p,
                 raw_mv_p,
                 32
+            )))) &&
+        (jtail.is_none() ||
+            al_truthy(&(xa_be_a64_pp_dead_after_p(
+                r,
+                jtail,
+                lbl_m,
+                lin_m,
+                call_use_m,
+                single_ret_p,
+                single_ret_p,
+                raw_mv_p,
+                32
             ))))) {
         r
     } else {
-        xa_be_a64_lh_find_free(al_wrap((r + 1)), busy_m, tail_2, lbl_m, lin_m, call_use_m, single_ret_p, raw_mv_p)
+        xa_be_a64_lh_find_free(al_wrap((r + 1)), busy_m, tail_2, jtail, lbl_m, lin_m, call_use_m, single_ret_p, raw_mv_p)
     }
 }
 
-/// Rewrite loop slice `v[i..be]` replacing hoisted `(add-i/sub-i 16 base disp); (ldr/str-r* rt 16 rm sbit)` in `pos-m` with `xT`.
+/// Record `(cand-pos -> hoisted-reg)` entries in `rw-m` for all candidates whose key was assigned in `km`.
 // local
-fn xa_be_a64_lh_rw_slice(v: Val, i: i64, be: i64, km: Val, pos_m: Val, acc: Val) -> Val {
-    if (i > be) {
-        acc
+fn xa_be_a64_lh_record_rw(cands: Val, km: Val, rw_m: Val) -> Val {
+    if cands.is_none() {
+        rw_m
     } else {
-        let ins = al_vec_ref(v, i);
-        let op = head(ins);
-        if (pos_m.contains_key(i) && (i < be)) {
-            let k = concat((if al_eq(op, sym("add-i")) { "+" } else { "-" }), concat((nth(2, ins)).to_string(), concat(":", (nth(3, ins)).to_string())));
-            let nx = al_vec_ref(v, al_wrap((i + 1)));
-            if km.contains_key(k) {
-                xa_be_a64_lh_rw_slice(v, al_wrap((i + 2)), be, km, pos_m, cons(vec![head(nx), nth(1, nx), km.get(k), nth(3, nx), nth(4, nx)], acc))
-            } else {
-                xa_be_a64_lh_rw_slice(v, al_wrap((i + 1)), be, km, pos_m, cons(ins, acc))
-            }
-        } else {
-            xa_be_a64_lh_rw_slice(v, al_wrap((i + 1)), be, km, pos_m, cons(ins, acc))
-        }
+        let c = head(cands);
+        let k = concat((if al_eq(nth(1, c), sym("add-i")) { "+" } else { "-" }), concat((nth(2, c)).to_string(), concat(":", (nth(3, c)).to_string())));
+        xa_be_a64_lh_record_rw(tail(cands), km, (if km.contains_key(k) { map_put(rw_m, nth(0, c), km.get(k)) } else { rw_m }))
     }
 }
 
-/// Walk AArch64 IR vector `v`, hoisting loop-invariant `add/sub x16, base, #disp` out of call-free single-entry loops.
+/// Classify loop entry shape for header `i` (`(lbl lbl)`) with backedge `be`: returns `(list ins-pos entry-lbl ex-lbl allow-cd jpos)` or nil.
 // local
-fn xa_be_a64_lh_walk(v: Val, i: i64, n: i64, lpos: Val, jcnt: Val, jsrc: Val, lbl_m: Val, lin_m: Val, call_use_m: Val, single_ret_p: Val, raw_mv_p: Val, acc: Val, chg: Val) -> Val {
-    if (i >= n) {
-        if al_truthy(&(chg)) {
-            reverse(acc)
+fn xa_be_a64_lh_entry_plan(v: Val, i: i64, be: i64, min_pos: i64, lbl: Val, lpos: Val, jsrc: Val) -> Val {
+    let prev = al_vec_ref(v, al_wrap((i - 1)));
+    let pop = head(prev);
+    let prev_uncond = {
+        let __xar_case_k = pop;
+        if __xar_case_k == sym("b") || __xar_case_k == sym("b-far") || __xar_case_k == sym("ret") || __xar_case_k == sym("br") || __xar_case_k == sym("brk") {
+            true
         } else {
             None
         }
+    };
+    if (!al_truthy(&(prev_uncond))) {
+        vec![i, lbl, None, true, -1]
+    } else if (al_eq(pop, sym("b")) &&
+        lpos.contains_key(head(tail(prev))) &&
+        al_truthy(&({
+            let tp = lpos.get(head(tail(prev)));
+            ((tp > i) && (tp <= be))
+        })) &&
+        (al_wrap((i - 1)) >= min_pos)) {
+        vec![al_wrap((i - 1)), head(tail(prev)), head(tail(prev)), None, -1]
+    } else {
+        let jp = (if jsrc.contains_key(lbl) { xa_be_a64_lh_find_out_jsrc(jsrc.get(lbl), i, be, -1) } else { -1 });
+        if ((jp >= min_pos) && (jp < i)) {
+            vec![jp, lbl, lbl, None, jp]
+        } else {
+            None
+        }
+    }
+}
+
+/// Find the maximum backedge jump index `p > h` from pre-indexed jump source list `xs`, or -1 in O(deg(lbl)).
+// local
+fn xa_be_a64_lh_max_be(xs: Val, h: i64, best: i64) -> Val {
+    if xs.is_none() {
+        best
+    } else {
+        let p = head(xs);
+        xa_be_a64_lh_max_be(tail(xs), h, (if ((p > h) && (p > best)) { p } else { best }))
+    }
+}
+
+/// Walk AArch64 IR vector `v`, planning hoisted `(ins-pos -> pins)` and `(cand-pos -> reg)` rewrites for single-entry loops.
+// local
+fn xa_be_a64_lh_walk(v: Val, i: i64, n: i64, min_pos: i64, lpos: Val, jcnt: Val, jsrc: Val, lbl_m: Val, lin_m: Val, call_use_m: Val, single_ret_p: Val, raw_mv_p: Val, pre_m: Val, rw_m: Val) -> Val {
+    if (i >= n) {
+        cons(pre_m, rw_m)
     } else {
         let ins = al_vec_ref(v, i);
         let op = head(ins);
-        if (al_eq(op, sym("lbl")) &&
-            (i > 0) &&
-            jcnt.contains_key(head(tail(ins))) &&
-            (!(al_truthy(&({
-                let __xar_case_k = head(al_vec_ref(v, al_wrap((i - 1))));
-                if __xar_case_k == sym("b") || __xar_case_k == sym("b-far") || __xar_case_k == sym("ret") || __xar_case_k == sym("br") || __xar_case_k == sym("brk") {
-                    true
-                } else {
-                    None
-                }
-            }))))) {
+        if (al_eq(op, sym("lbl")) && (i > 0) && jcnt.contains_key(head(tail(ins)))) {
             let lbl = head(tail(ins));
-            let be = xa_be_a64_lh_last_be(v, al_wrap((i + 1)), n, lbl, -1);
-            let sc = if (be > i) {
-                xa_be_a64_lh_scan_loop(v, i, i, be, n, lpos, jcnt, jsrc, lbl_m, lin_m, call_use_m, single_ret_p, raw_mv_p, 0, 0, 0, HashMap::new(), None, None)
-            } else {
+            let be = (if jsrc.contains_key(lbl) { xa_be_a64_lh_max_be(jsrc.get(lbl), i, -1) } else { -1 });
+            let ep = (if (be > i) { xa_be_a64_lh_entry_plan(v, i, be, min_pos, lbl, lpos, jsrc) } else { None });
+            let ci = (if ep.is_none() { None } else { xa_be_a64_lh_cycle_info(v, i, be, lbl, lpos) });
+            let sc = if ci.is_none() {
                 None
+            } else {
+                xa_be_a64_lh_scan_loop(v, i, i, be, n, lpos, jcnt, jsrc, lbl_m, lin_m, call_use_m, single_ret_p, raw_mv_p, head(ci), tail(ci), nth(2, ep), nth(3, ep), 0, 0, 0, 0, HashMap::new(), None, None)
             };
             if sc.is_none() {
-                xa_be_a64_lh_walk(v, al_wrap((i + 1)), n, lpos, jcnt, jsrc, lbl_m, lin_m, call_use_m, single_ret_p, raw_mv_p, cons(ins, acc), chg)
+                xa_be_a64_lh_walk(v, al_wrap((i + 1)), n, min_pos, lpos, jcnt, jsrc, lbl_m, lin_m, call_use_m, single_ret_p, raw_mv_p, pre_m, rw_m)
             } else {
+                let ins_pos = nth(0, ep);
+                let entry_lbl = nth(1, ep);
+                let jpos = nth(4, ep);
                 let def_m = nth(0, sc);
                 let tch_m = nth(1, sc);
                 let ex_m = nth(2, sc);
                 let cands = nth(3, sc);
-                let h_lin = xa_be_a64_lh_live_at(lbl, lbl_m, lin_m);
-                let busy_m = (h_lin | (tch_m | ex_m));
+                let h_lin = xa_be_a64_lh_live_at(entry_lbl, lbl_m, lin_m);
+                let ju = if (jpos >= 0) {
+                    (xa_be_a64_peep_live_ud(al_vec_ref(v, jpos), 0, 0, None) & 536870911)
+                } else {
+                    0
+                };
+                let busy_m = (h_lin | (tch_m | (ex_m | ju)));
                 let ft_p = (!(al_eq(head(al_vec_ref(v, be)), sym("b"))));
                 let tail_2 = if (al_truthy(&(ft_p)) && (al_wrap((be + 1)) < n)) {
                     xa_air_opt_lv_vec_to_list(
@@ -2893,19 +3063,43 @@ fn xa_be_a64_lh_walk(v: Val, i: i64, n: i64, lpos: Val, jcnt: Val, jsrc: Val, lb
                 } else {
                     None
                 };
-                let as_ = xa_be_a64_lh_assign(reverse(cands), def_m, h_lin, busy_m, tail_2, lbl_m, lin_m, call_use_m, single_ret_p, raw_mv_p, 0, 4, HashMap::new(), None);
+                let jtail = if ((jpos >= 0) && (!(al_eq(head(al_vec_ref(v, jpos)), sym("b")))) && (al_wrap((jpos + 1)) < n)) {
+                    xa_air_opt_lv_vec_to_list(
+                        v,
+                        al_wrap((jpos + 1)),
+                        (if (al_wrap((jpos + 36)) < n) { al_wrap((jpos + 36)) } else { n }),
+                        None
+                    )
+                } else {
+                    None
+                };
+                let as_ = xa_be_a64_lh_assign(reverse(cands), def_m, h_lin, busy_m, tail_2, jtail, lbl_m, lin_m, call_use_m, single_ret_p, raw_mv_p, 0, 4, HashMap::new(), None);
                 let km = head(as_);
                 let pins = tail(as_);
-                if pins.is_none() {
-                    xa_be_a64_lh_walk(v, al_wrap((i + 1)), n, lpos, jcnt, jsrc, lbl_m, lin_m, call_use_m, single_ret_p, raw_mv_p, cons(ins, acc), chg)
+                if (pins.is_none() || pre_m.contains_key(ins_pos)) {
+                    xa_be_a64_lh_walk(v, al_wrap((i + 1)), n, min_pos, lpos, jcnt, jsrc, lbl_m, lin_m, call_use_m, single_ret_p, raw_mv_p, pre_m, rw_m)
                 } else {
-                    let acc1 = xa_rev_prepend(pins, acc);
-                    let acc2 = xa_be_a64_lh_rw_slice(v, i, be, km, xa_air_sroa_defs_dsts(cands, HashMap::new()), acc1);
-                    xa_be_a64_lh_walk(v, al_wrap((be + 1)), n, lpos, jcnt, jsrc, lbl_m, lin_m, call_use_m, single_ret_p, raw_mv_p, acc2, true)
+                    xa_be_a64_lh_walk(v, al_wrap((be + 1)), n, al_wrap((be + 1)), lpos, jcnt, jsrc, lbl_m, lin_m, call_use_m, single_ret_p, raw_mv_p, map_put(pre_m, ins_pos, pins), xa_be_a64_lh_record_rw(cands, km, rw_m))
                 }
             }
         } else {
-            xa_be_a64_lh_walk(v, al_wrap((i + 1)), n, lpos, jcnt, jsrc, lbl_m, lin_m, call_use_m, single_ret_p, raw_mv_p, cons(ins, acc), chg)
+            xa_be_a64_lh_walk(v, al_wrap((i + 1)), n, min_pos, lpos, jcnt, jsrc, lbl_m, lin_m, call_use_m, single_ret_p, raw_mv_p, pre_m, rw_m)
+        }
+    }
+}
+
+/// Emit rewritten AArch64 IR inserting hoisted `pre-m[i]` insns before `v[i]` and rewriting `rw-m[i]` loads/stores.
+// local
+fn xa_be_a64_lh_apply(v: Val, i: i64, n: i64, pre_m: Val, rw_m: Val, acc: Val) -> Val {
+    if (i >= n) {
+        reverse(acc)
+    } else {
+        let acc1 = (if pre_m.contains_key(i) { xa_rev_prepend(pre_m.get(i), acc) } else { acc });
+        if (rw_m.contains_key(i) && (al_wrap((i + 1)) < n)) {
+            let nx = al_vec_ref(v, al_wrap((i + 1)));
+            xa_be_a64_lh_apply(v, al_wrap((i + 2)), n, pre_m, rw_m, cons(vec![head(nx), nth(1, nx), rw_m.get(i), nth(3, nx), nth(4, nx)], acc1))
+        } else {
+            xa_be_a64_lh_apply(v, al_wrap((i + 1)), n, pre_m, rw_m, cons(al_vec_ref(v, i), acc1))
         }
     }
 }
@@ -2919,11 +3113,11 @@ pub fn xa_be_a64_pp_hoist_base_off(ir: Val, lbl_m: Val, lin_m: Val, call_use_m: 
     } else {
         let ix = xa_be_a64_lh_index(v, 0, n, HashMap::new(), HashMap::new());
         let jsrc = xa_be_a64_cd_jsrc(v, 0, n, HashMap::new());
-        let rw = xa_be_a64_lh_walk(v, 0, n, head(ix), tail(ix), jsrc, lbl_m, lin_m, call_use_m, single_ret_p, raw_mv_p, None, None);
-        if rw.is_none() {
+        let pl = xa_be_a64_lh_walk(v, 0, n, 0, head(ix), tail(ix), jsrc, lbl_m, lin_m, call_use_m, single_ret_p, raw_mv_p, HashMap::new(), HashMap::new());
+        if (head(pl).len() == 0) {
             ir
         } else {
-            rw
+            xa_be_a64_lh_apply(v, 0, n, head(pl), tail(pl), None)
         }
     }
 }
