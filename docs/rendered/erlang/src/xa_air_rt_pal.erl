@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 49 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 50 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_pal_open_flag_bit/1, xa_air_rt_pal_zeros/2, xa_air_rt_pal_concat_rev/2, xa_air_rt_pal_concat/1, xa_air_rt_pal_u64_bytes/3, xa_air_rt_pal_u64s_bytes/2, xa_air_rt_pal_data/0, xa_air_rt_pal_ext_names_loop/2, xa_air_rt_pal_import_names/0, xa_air_rt_pal_core_routines/0, xa_air_rt_pal_sync_net_routines/0, xa_air_rt_pal_compat_routines/0, xa_air_rt_pal_a64_pthread_tramp_ir/0, xa_air_rt_pal_x64_pthread_tramp_ir/0, xa_air_rt_pal_drop_fallback_tramp/2, xa_air_rt_pal_routines/0, xa_air_rt_pal_routines_lazy/0]).
+-export([xa_pal_open_flag_bit/1, xa_air_rt_pal_zeros/2, xa_air_rt_pal_concat_rev/2, xa_air_rt_pal_concat/1, xa_air_rt_pal_u64_bytes/3, xa_air_rt_pal_u64s_bytes/2, xa_air_rt_pal_data/0, xa_air_rt_pal_ext_names_loop/2, xa_air_rt_pal_import_names/0, xa_air_rt_pal_core_routines/0, xa_air_rt_pal_sync_net_routines/0, xa_air_rt_pal_compat_routines/0, xa_air_rt_pal_a64_pthread_tramp_ir/0, xa_air_rt_pal_x64_pthread_tramp_ir/0, xa_air_rt_pal_drop_fallback_tramp/2, xa_air_rt_pal_sys_routines/0, xa_air_rt_pal_routines/0, xa_air_rt_pal_routines_lazy/0]).
 
 %% Return the canonical PAL open-flag bit for the named flag (for cross-target translation).
 xa_pal_open_flag_bit(Name) ->
@@ -5985,6 +5985,25 @@ xa_air_rt_pal_ffi_buf_vecs() ->
             ]
         ]
     ])]).
+
+%% Return OS/PAL syscall-bridge, threading, and --lib lifecycle routines (eagerly expanded, excluding foreign-memory
+%% FFI/mut-bytes helpers whose AIR references core/w1d data and routines).
+xa_air_rt_pal_sys_routines() ->
+    xa_air_rt_pal_concat(
+        [
+            xa_air_rt_w1n_expand_list(xa_air_rt_pal_vdso_resolver(), nil, xa_air_rt_w1n_stmpl(), nil),
+            xa_air_rt_w1n_expand_list(xa_air_rt_pal_vdso_clock(), nil, xa_air_rt_w1n_stmpl(), nil),
+            xa_air_rt_pal_core_routines(),
+            xa_air_rt_pal_fs_routines(),
+            xa_air_rt_pal_sync_net_routines(),
+            xa_air_rt_pal_compat_routines(),
+            xa_air_rt_pal_darwin_reuse_routines(),
+            xa_air_rt_w1n_expand_list(xa_air_rt_pal_lib_trim_routines(), nil, xa_air_rt_w1n_stmpl(), nil),
+            xa_air_rt_w1n_expand_list(xa_air_rt_pal_lib_exit_trim_routines(), nil, xa_air_rt_w1n_stmpl(), nil),
+            xa_air_rt_w1n_expand_list(xa_air_rt_pal_lib_fast_routines(), nil, xa_air_rt_w1n_stmpl(), nil),
+            xa_air_rt_pal_lib_routines()
+        ]
+    ).
 
 %% Return the complete list of Alien-S v2 PAL, FFI, and --lib lifecycle runtime routines (eagerly expanded).
 xa_air_rt_pal_routines() ->

@@ -5,7 +5,7 @@
 ;;;   (B) Compile-time --gc-size propagation into --out-elf executables (x86-64 & AArch64) and bounded old-gen
 ;;;       MAP_NORESERVE VA reservation (VmPeak < 32 MiB on --gc-size 65536, ALIEN_OLD_VA_CAP, RLIMIT_AS, live growth);
 ;;;   (C) --gc-size through --xao-cache builds (whose runtime globals sit past the first RW page on x86-64 and keep the
-;;;       unsplit layout on AArch64), and full runtime .bss in objects built without --lib.
+;;;       unsplit layout on AArch64), and runtime .bss shaking + live linking in objects built without --lib.
 
 (import sh :as sh)
 (import str :as s)
@@ -340,15 +340,23 @@
                          (cat "VmPeak=" (str vma1) " kB vs 1GiB-cap=" (str vma2) " kB (saved " (str delta) " kB)")))))
         f6))))
 
-;; Part C: `--gc-size` must reach XAO-linked executables (x86-64 natively, AArch64 under qemu) instead of failing the
-;; build, and objects built without `--lib` keep the full runtime `.bss` (tree-shaking is a `--lib` layout).
+;; Part C: `--gc-size` must reach XAO-linked executables (x86-64 natively, AArch64 under qemu), and non-`--lib`
+;; `--out-obj` builds shake unreferenced `.bss` tables (0 B for trivial `main`) while retaining referenced ones.
 (def- test-part-c ((dir str)) -> i64 (!io !fs !exec)
   (let* ((gc-src (sh/path-join dir "gc_vm.aln"))
          (obj-src (sh/path-join dir "plain_main.aln"))
+         (ux-src (sh/path-join dir "ux_main.aln"))
          (obj-x64 (sh/path-join dir "plain_main_x64.o"))
+         (ux-x64 (sh/path-join dir "ux_main_x64.o"))
          (bin-x64 (sh/path-join dir "gc_xao_x64"))
          (bin-a64 (sh/path-join dir "gc_xao_a64"))
+         (sock-p (sh/path-join dir "ux_nonlib.sock"))
          (_ (write-file obj-src "(def main () -> i64 0)\n"))
+         (_ (write-file ux-src
+              (cat "(def xa-cli-main () -> i64 !net\n"
+                   "  (let ((fd (unix-listen \"" sock-p "\")))\n"
+                   "    (unix-close fd)\n"
+                   "    (if (>= fd 0) 0 1)))\n")))
          (b1 (run-cmd (list "./build/alien" "--file" gc-src "--gc-size" "65536"
                             "--xao-cache" (sh/path-join dir "xao_x64") "--out-elf" bin-x64)))
          (r1 (if (= (at b1 0) 0) (run-cmd (list bin-x64 "--call" "run-gc" "--gc-stats")) b1))
@@ -356,20 +364,37 @@
          (maj1 (parse-metric (at r1 2) "MAJOR="))
          (b2 (run-cmd (list "./build/alien" "--file" obj-src "--out-obj" obj-x64)))
          (bss2 (if (= (at b2 0) 0) (elf-bss-size obj-x64) -1))
+         (b2u (run-cmd (list "./build/alien" "--file" ux-src "--out-obj" ux-x64)))
+         (bss2u (if (= (at b2u 0) 0) (elf-bss-size ux-x64) -1))
+         (cc (find-cc))
          (f0 (check "x86-64 --xao-cache --gc-size 65536 builds and honors 64 KiB nursery"
                (and (= (at r1 0) 0) (>= min1 10) (>= maj1 1))
                (cat "rc=" (str (at b1 0)) "/" (str (at r1 0)) ", MINOR=" (str min1) ", MAJOR=" (str maj1))))
-         (f1 (+ f0 (check "x86-64 --out-obj without --lib keeps runtime .bss (>= 51,000 B)"
-                     (>= bss2 51000) (cat "bss=" (str bss2) " B"))))
+         (f1 (+ f0 (check "x86-64 --out-obj without --lib shakes unreferenced runtime .bss (0 B)"
+                     (= bss2 0) (cat "bss=" (str bss2) " B"))))
+         (f2 (+ f1 (check "x86-64 --out-obj without --lib retains referenced rt_unix_fd_tab and shakes unused .bss"
+                     (and (>= bss2u 32768) (< bss2u 51000)) (cat "bss=" (str bss2u) " B"))))
+         (f3 (if (null cc)
+               (progn (print "  [SKIP] non-lib --out-obj live link: C compiler not found") f2)
+               (let* ((e-plain (sh/path-join dir "plain_main_bin"))
+                      (e-ux (sh/path-join dir "ux_main_bin"))
+                      (lp (run-cmd (list cc "-O2" "-pthread" obj-x64 "-o" e-plain)))
+                      (xp (if (= (at lp 0) 0) (run-cmd (list e-plain)) lp))
+                      (lu (run-cmd (list cc "-O2" "-pthread" ux-x64 "-o" e-ux)))
+                      (xu (if (= (at lu 0) 0) (run-cmd (list e-ux)) lu))
+                      (_rm (sys-exec (list "rm" "-f" sock-p) "")))
+                 (+ f2 (check "non-lib --out-obj (plain + AF_UNIX) links and executes cleanly"
+                         (and (= (at xp 0) 0) (= (at xu 0) 0))
+                         (cat "plain=" (str (at xp 0)) ", ux=" (str (at xu 0))))))))
          (qemu (find-qemu)))
     (if (null qemu)
-      (progn (print "  [SKIP] AArch64 QEMU --xao-cache --gc-size: qemu-aarch64 not found") f1)
+      (progn (print "  [SKIP] AArch64 QEMU --xao-cache --gc-size: qemu-aarch64 not found") f3)
       (let* ((b3 (run-cmd (list "./build/alien" "--file" gc-src "--target" "aarch64-linux" "--gc-size" "65536"
                                 "--xao-cache" (sh/path-join dir "xao_a64") "--out-elf" bin-a64)))
              (r3 (if (= (at b3 0) 0) (run-cmd (list qemu bin-a64 "--call" "run-gc" "--gc-stats")) b3))
              (min3 (parse-metric (at r3 2) "MINOR="))
              (maj3 (parse-metric (at r3 2) "MAJOR=")))
-        (+ f1 (check "AArch64 --xao-cache --gc-size 65536 builds and honors 64 KiB nursery"
+        (+ f3 (check "AArch64 --xao-cache --gc-size 65536 builds and honors 64 KiB nursery"
                 (and (= (at r3 0) 0) (>= min3 10) (>= maj3 1))
                 (cat "rc=" (str (at b3 0)) "/" (str (at r3 0)) ", MINOR=" (str min3) ", MAJOR=" (str maj3))))))))
 
