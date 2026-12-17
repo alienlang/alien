@@ -3102,7 +3102,6 @@ xa_ffi_cstr_emit_tramp(CSym, Flbl, Params, RetTy, TcR15P, OnErr, LCl0, Clones) -
             [16, 10, "rt_lib_err_active"],
             [25, 11, 10],
             [16, 10, "rt_lib_init_errbuf"],
-            [31, 10, 255],
             [25, 11, 10]
         ],
         nil

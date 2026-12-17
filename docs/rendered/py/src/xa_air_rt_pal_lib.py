@@ -99,7 +99,12 @@ def xa_air_rt_pal_lib_lifecycle_state():
                                 ]
                             ]
                         ],
-                        [sym("$x4"), [sym("i64->ptr"), [sym("+"), sym("dst"), sym("i")]], 0, 0]
+                        [
+                            sym("if"),
+                            [sym("=="), sym("i"), 0],
+                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("dst")], 0, 0],
+                            [sym("$x4"), [sym("i64->ptr"), [sym("+"), sym("dst"), sym("i")]], 0, 0]
+                        ]
                     ]
                 ]
             ]
@@ -1091,13 +1096,7 @@ def xa_air_rt_pal_lib_init_and_attach():
                                                     sym("progn"),
                                                     [sym("$x48"), [sym("sym-addr"), "rt_const_frozen"], 0, 1],
                                                     [sym("$x48"), [sym("sym-addr"), "rt_multicore_active"], 0, 1],
-                                                    [
-                                                        sym("store"),
-                                                        sym("i8"),
-                                                        [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_init_errbuf"]],
-                                                        0,
-                                                        [sym("trunc"), sym("i8"), 0]
-                                                    ],
+                                                    [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_init_errbuf"]], 0, 0],
                                                     [sym("$x48"), sym("ist"), 0, 1]
                                                 ],
                                                 [sym("$x48"), sym("ist"), 0, [sym("if"), [sym("=="), sym("rc"), -4], 0, sym("rc")]]

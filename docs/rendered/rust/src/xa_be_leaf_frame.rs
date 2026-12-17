@@ -3608,16 +3608,12 @@ pub fn xa_be_x64_leaf_emit_tramp3(c_sym: Val, alien_fn: Val, params: Val, ret_ty
         let __th_3 = cons(vec![16, 0, "rt_lib_err_active"], __th_2);
         let __th_4 = cons(vec![25, 11, 0], __th_3);
         let __th_5 = cons(vec![16, 10, "rt_lib_init_errbuf"], __th_4);
-        let __th_6 = cons(vec![31, 10, 255], __th_5);
-        let __th_7 = cons(vec![25, 11, 10], __th_6);
-        cons(vec![5, "ne", l_slow], __th_7)
+        let __th_6 = cons(vec![25, 11, 10], __th_5);
+        cons(vec![5, "ne", l_slow], __th_6)
     };
     let g2 = (if al_truthy(&(raw_p)) { g1 } else { (if (!stk_cls.is_none()) { xa_be_x64_leaf_tag_cls(stk_cls, tags, win64_p, g1) } else { xa_be_x64_leaf_tag_args_td(eps, 0, 0, 0, win64_p, g1) }) });
     if (head(slow0) == vec![0, c_sym]) {
-        xa_rev_prepend(
-            g2,
-            cons(vec![51], xa_append_fast(cl[1], cons(vec![51], cons(vec![0, l_slow], tail(slow0)))))
-        )
+        xa_rev_prepend(g2, xa_append_fast(cl[1], cons(vec![51], cons(vec![0, l_slow], tail(slow0)))))
     } else {
         panic!("{}", concat("xa-be-x64-leaf-emit-tramp3: general trampoline must start at its C symbol: ", c_sym));
     }
@@ -4198,7 +4194,6 @@ pub fn xa_be_x64_leaf_zc_tramp_try(d: Val, flbl: Val, idx: Val, td: Val) -> Val 
         let g1 = vec![
             vec![5, "ne", l_slow],
             vec![25, 11, 10],
-            vec![31, 10, 255],
             vec![16, 10, "rt_lib_init_errbuf"],
             vec![25, 11, 0],
             vec![16, 0, "rt_lib_err_active"],
@@ -4209,10 +4204,7 @@ pub fn xa_be_x64_leaf_zc_tramp_try(d: Val, flbl: Val, idx: Val, td: Val) -> Val 
         ];
         let fast = xa_be_x64_leaf_zc_fast_body(c_sym, head(m), tail(m));
         if (head(slow0) == vec![0, c_sym]) {
-            xa_rev_prepend(
-                g1,
-                cons(vec![51], xa_append_fast(fast, cons(vec![51], cons(vec![0, l_slow], tail(slow0)))))
-            )
+            xa_rev_prepend(g1, xa_append_fast(fast, cons(vec![51], cons(vec![0, l_slow], tail(slow0)))))
         } else {
             panic!("{}", concat("xa-be-x64-leaf-zc-tramp-try: general trampoline must start at its C symbol: ", c_sym));
         }

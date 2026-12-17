@@ -288,10 +288,21 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
               )
             ),
             sexp(
-              al_sym("$x4"),
-              sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("dst"), al_sym("i"))),
-              int64_t{0},
-              int64_t{0}
+              al_sym("if"),
+              sexp(al_sym("=="), al_sym("i"), int64_t{0}),
+              sexp(
+                al_sym("store"),
+                al_sym("i64"),
+                sexp(al_sym("i64->ptr"), al_sym("dst")),
+                int64_t{0},
+                int64_t{0}
+              ),
+              sexp(
+                al_sym("$x4"),
+                sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("dst"), al_sym("i"))),
+                int64_t{0},
+                int64_t{0}
+              )
             )
           )
         )
@@ -1972,10 +1983,10 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
                           ),
                           sexp(
                             al_sym("store"),
-                            al_sym("i8"),
+                            al_sym("i64"),
                             sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_lib_init_errbuf")),
                             int64_t{0},
-                            sexp(al_sym("trunc"), al_sym("i8"), int64_t{0})
+                            int64_t{0}
                           ),
                           sexp(al_sym("$x48"), al_sym("ist"), int64_t{0}, int64_t{1})
                         ),

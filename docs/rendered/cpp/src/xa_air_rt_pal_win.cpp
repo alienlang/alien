@@ -5165,10 +5165,10 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
       ),
       sexp(
         al_sym("store"),
-        al_sym("i8"),
+        al_sym("i64"),
         sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_lib_init_errbuf")),
         int64_t{0},
-        sexp(al_sym("trunc"), al_sym("i8"), int64_t{0})
+        int64_t{0}
       ),
       sexp(
         al_sym("store-rel"),

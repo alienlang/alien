@@ -4428,9 +4428,8 @@ xa_be_x64_leaf_emit_tramp3(CSym, AlienFn, Params, RetTy, OnErr, Cl, Td, Tags) ->
         _Th3 = al_cons([16, 0, "rt_lib_err_active"], _Th2),
         _Th4 = al_cons([25, 11, 0], _Th3),
         _Th5 = al_cons([16, 10, "rt_lib_init_errbuf"], _Th4),
-        _Th6 = al_cons([31, 10, 255], _Th5),
-        _Th7 = al_cons([25, 11, 10], _Th6),
-        al_cons([5, "ne", LSlow], _Th7)
+        _Th6 = al_cons([25, 11, 10], _Th5),
+        al_cons([5, "ne", LSlow], _Th6)
     end,
     G2 = case al_truthy(RawP) of
         true -> G1;
@@ -4440,11 +4439,7 @@ xa_be_x64_leaf_emit_tramp3(CSym, AlienFn, Params, RetTy, OnErr, Cl, Td, Tags) ->
         end
     end,
     case (al_car(Slow0) =:= [0, CSym]) of
-        true ->
-            xa_rev_prepend(
-                G2,
-                al_cons([51], xa_append_fast(al_at(Cl, 1), [[51] | al_cons([0, LSlow], al_cdr(Slow0))]))
-            );
+        true -> xa_rev_prepend(G2, xa_append_fast(al_at(Cl, 1), [[51] | al_cons([0, LSlow], al_cdr(Slow0))]));
         false -> error(("xa-be-x64-leaf-emit-tramp3: general trampoline must start at its C symbol: " ++ CSym))
     end.
 
@@ -5017,7 +5012,6 @@ xa_be_x64_leaf_zc_tramp_try(D, Flbl, Idx, Td) ->
             G1 = [
                 [5, "ne", LSlow],
                 [25, 11, 10],
-                [31, 10, 255],
                 [16, 10, "rt_lib_init_errbuf"],
                 [25, 11, 0],
                 [16, 0, "rt_lib_err_active"],
@@ -5028,7 +5022,7 @@ xa_be_x64_leaf_zc_tramp_try(D, Flbl, Idx, Td) ->
             ],
             Fast = xa_be_x64_leaf_zc_fast_body(CSym, al_car(M), al_cdr(M)),
             case (al_car(Slow0) =:= [0, CSym]) of
-                true -> xa_rev_prepend(G1, al_cons([51], xa_append_fast(Fast, [[51] | al_cons([0, LSlow], al_cdr(Slow0))])));
+                true -> xa_rev_prepend(G1, xa_append_fast(Fast, [[51] | al_cons([0, LSlow], al_cdr(Slow0))]));
                 false -> error(("xa-be-x64-leaf-zc-tramp-try: general trampoline must start at its C symbol: " ++ CSym))
             end
     end.
