@@ -8,9 +8,7 @@
 
 ;; Materialize `sp + off` into GPR rd (using `add rd, sp, #0` for off 0 since `mov` from sp needs the add form).
 (def- xa-be-a64-emit-sp-addr (rd off st)
-  (if (fx= off 0)
-    (xa-be-a64-emit (list 'add-i rd 31 0) st)
-    (xa-be-a64-emit-add-off rd 31 off 17 st)))
+  (if (fx= off 0) (xa-be-a64-emit (list 'add-i rd 31 0) st) (xa-be-a64-emit-add-off rd 31 off 17 st)))
 
 ;; Normalize an FFI type token (symbol/string/c-fn AST) to a lowercase string or the c-fn AST itself.
 (def- xa-be-a64-ffi-norm-ty (ty)
@@ -104,11 +102,7 @@
                            (xa-be-a64-load-op-fpr-typed op "f32" 30 loc-map vmap fr data-map)
                            (xa-be-a64-emit-store-off 's 30 31 off 17))))
                       (t
-                       (let ((wk (cond
-                                   ((not apple-p) 'x)
-                                   ((fx= sz 1) 'b)
-                                   ((fx= sz 4) 'w)
-                                   (t 'x))))
+                       (let ((wk (cond ((not apple-p) 'x) ((fx= sz 1) 'b) ((fx= sz 4) 'w) (t 'x))))
                          (->> st
                            (xa-be-a64-load-op-gpr op 16 loc-map vmap fr nil data-map)
                            (xa-be-a64-emit-store-off wk 16 31 off 17)))))))
@@ -135,8 +129,7 @@
                  (cons (cons dst-reg loc0) reg-pairs) imm-regs))
              (xa-be-a64-ext-reg-pairs-loop (cdr cls-list) cargs vmap loc-map
                reg-pairs (cons (cons dst-reg op) imm-regs)))))
-        (t
-         (xa-be-a64-ext-reg-pairs-loop (cdr cls-list) cargs vmap loc-map reg-pairs imm-regs))))))
+        (t (xa-be-a64-ext-reg-pairs-loop (cdr cls-list) cargs vmap loc-map reg-pairs imm-regs))))))
 
 ;; Load register-classified C-ABI arguments into `x0..x7` / `d0..d7` via parallel copy.
 (def- xa-be-a64-emit-ext-reg-args (cls-list cargs loc-map vmap fr data-map st)
@@ -169,9 +162,7 @@
          (fp-seg-bytes (if raw-p 0 16))
          (total-frame (fx+ spill-bytes fp-seg-bytes))
          ;; 1. Allocate one combined 16-byte-aligned frame: [sp..sp+spill) args, [sp+spill..sp+total) FP-segment node.
-         (st1 (if (fx> total-frame 0)
-                (xa-be-a64-emit-add-off 31 31 (fx- 0 total-frame) 17 st)
-                st))
+         (st1 (if (fx> total-frame 0) (xa-be-a64-emit-add-off 31 31 (fx- 0 total-frame) 17 st) st))
          ;; 2. For call.ext: write FP-segment node {prev=[x28+70056], outer_fp=x29} at [sp + spill-bytes] and flush hp/hl.
          ;; Share one `add x17, x28, #17, lsl #12` (`69632`) across offsets 70016 (+384), 70024 (+392), and 70056 (+424).
          (st2 (cond
@@ -214,9 +205,7 @@
                    (xa-be-a64-emit-load-off 'x 16 31 spill-bytes 17)
                    (xa-be-a64-emit-store-off 'x 16 28 70056 17)))))
          ;; 5. Reclaim the combined frame.
-         (st5 (if (fx> total-frame 0)
-                (xa-be-a64-emit-add-off 31 31 total-frame 17 st4)
-                st4)))
+         (st5 (if (fx> total-frame 0) (xa-be-a64-emit-add-off 31 31 total-frame 17 st4) st4)))
     ;; 6. Store optional single raw return value from x0 or d0
     (if (null dsts)
       st5
@@ -232,8 +221,7 @@
   (if (null locs)
     st
     (let ((xloc (xa-be-a64-resolve-loc (car locs) fr)))
-      (xa-be-a64-emit-scrub-list (cdr locs) fr
-        (xa-be-a64-store-const-xloc xloc (list 'imm-nil) nil nil st)))))
+      (xa-be-a64-emit-scrub-list (cdr locs) fr (xa-be-a64-store-const-xloc xloc (list 'imm-nil) nil nil st)))))
 
 ;; Copy evacuated multi-value results from GC staging slots into `h.arena.exit` destinations.
 (def- xa-be-a64-move-stage-to-dsts (dsts idx argc fr loc-map vmap st)
@@ -262,13 +250,7 @@
       ;; Multi-value arena exit: stage results in GC slots, scrub, call rt_arena_exit_mv
       (let ((argc (xa-list-len args)))
         (->> st
-          (xa-be-a64-stage-args-loop args
-            0
-            (xa-be-a64-fr-stage-start fr)
-            loc-map
-            vmap
-            fr
-            data-map)
+          (xa-be-a64-stage-args-loop args 0 (xa-be-a64-fr-stage-start fr) loc-map vmap fr data-map)
           (xa-be-a64-emit-scrub-list slocs fr)
           (xa-be-a64-emit (list 'bl "rt_arena_exit_mv"))
           (xa-be-a64-move-stage-to-dsts dsts 0 argc fr loc-map vmap)
@@ -320,27 +302,18 @@
          (bx (if (null b-xloc) -1 (xa-be-a64-op-fpr-id b-xloc)))
          (r-d (if (fx>= dx 0) dx 30))
          (same-ab (and (fx>= ax 0) (fx>= bx 0) (fx= ax bx) (eq (xa-air-v-op-tag op-a) 'var)))
-         (ra
-           (cond
-             ((and (fx>= ax 0) (not f32-p)) ax)
-             ((fx= r-d 30) 31)
-             (t 30)))
+         (ra (cond ((and (fx>= ax 0) (not f32-p)) ax) ((fx= r-d 30) 31) (t 30)))
          (s0 (if (and (fx>= ax 0) (not f32-p))
                st
                (xa-be-a64-load-op-fpr-typed op-a ety ra loc-map vmap fr data-map st)))
-         (rb (cond
-               (same-ab ra)
-               ((and (fx>= bx 0) (not f32-p)) bx)
-               (t (if (fx= ra 31) 30 31))))
+         (rb (cond (same-ab ra) ((and (fx>= bx 0) (not f32-p)) bx) (t (if (fx= ra 31) 30 31))))
          (s1 (if (or same-ab (and (fx>= bx 0) (not f32-p)))
                s0
                (xa-be-a64-load-op-fpr-typed op-b ety rb loc-map vmap fr data-map s0)))
          (s2 (if f32-p
                (let* ((s1a (xa-be-a64-emit (list 'fcvt-ds ra ra) s1))
                       (s1b (if same-ab s1a (xa-be-a64-emit (list 'fcvt-ds rb rb) s1a))))
-                 (->> s1b
-                   (xa-be-a64-emit (list ff-op r-d ra rb))
-                   (xa-be-a64-emit (list 'fcvt-sd r-d r-d))))
+                 (->> s1b (xa-be-a64-emit (list ff-op r-d ra rb)) (xa-be-a64-emit (list 'fcvt-sd r-d r-d))))
                (xa-be-a64-emit (list ff-op r-d ra rb) s1))))
     (xa-be-a64-store-fpr dst-xloc r-d fr s2)))
 
@@ -355,22 +328,14 @@
 (def- xa-be-a64-emit-fma-op (sub-p dst-xloc d0-ty op-a op-b op-c loc-map vmap fr data-map st)
   (let* ((f32-p (equal (str d0-ty) "f32"))
          (ety (if f32-p "f32" "f64"))
-         (opc (cond
-                ((and sub-p f32-p) 'fmsub-s)
-                (sub-p 'fmsub-d)
-                (f32-p 'fmadd-s)
-                (t 'fmadd-d)))
+         (opc (cond ((and sub-p f32-p) 'fmsub-s) (sub-p 'fmsub-d) (f32-p 'fmadd-s) (t 'fmadd-d)))
          (dx (xa-be-a64-op-fpr-id dst-xloc))
          (ax (xa-be-a64-op-fpr-reg op-a loc-map vmap fr))
          (bx (xa-be-a64-op-fpr-reg op-b loc-map vmap fr))
          (cx (xa-be-a64-op-fpr-reg op-c loc-map vmap fr))
          (r-d (if (fx>= dx 0) dx 30))
          (ra (if (fx>= ax 0) ax 30))
-         (rb
-           (cond
-             ((fx>= bx 0) bx)
-             ((fx< ax 0) 31)
-             (t 30)))
+         (rb (cond ((fx>= bx 0) bx) ((fx< ax 0) 31) (t 30)))
          (borrow-p (and (fx< cx 0) (fx< ax 0) (fx< bx 0) (fx< dx 0)))
          (rc (cond
                ((fx>= cx 0) cx)
@@ -456,9 +421,7 @@
          (s1 (if (fx= rb 31)
                (xa-be-a64-load-op-fpr-typed op-b (if f32-p "f32" "f64") 31 loc-map vmap fr data-map s0b)
                s0b)))
-    (->> (if f32-p (xa-be-a64-emit (list 'fcvt-ds 31 31) s1) s1)
-      (xa-be-a64-emit (list 'fcmp-d la rb))
-      (cons pred))))
+    (->> (if f32-p (xa-be-a64-emit (list 'fcvt-ds 31 31) s1) s1) (xa-be-a64-emit (list 'fcmp-d la rb)) (cons pred))))
 
 ;; Map IEEE-754 float predicates representable by a single ARMv8 condition code after `fcmp-d` (all except `ueq`/`one`).
 (def xa-be-a64-fcmp-single-cc (pred)
@@ -476,8 +439,7 @@
          (r-d (if (fx>= dg 0) dg 16))
          (cc1 (xa-be-a64-fcmp-single-cc pred))
          (s1 (cond
-               ((not (null cc1))
-                (xa-be-a64-emit (list 'cset r-d cc1) s0))
+               ((not (null cc1)) (xa-be-a64-emit (list 'cset r-d cc1) s0))
                ((equal pred "ueq")
                 (->> s0
                   (xa-be-a64-emit (list 'cset 17 "eq"))
@@ -513,12 +475,9 @@
     mo
     (let ((strict-c (if (pairp mo) (xa-nth-safe 7 mo) nil))
           (dp-mode (if (pairp mo) (xa-nth-safe 8 mo) nil))
-          (base (list (if (pairp mo) (xa-nth-safe 0 mo) nil)
-                      (if (pairp mo) (xa-nth-safe 1 mo) nil)
-                      (if (pairp mo) (xa-nth-safe 2 mo) nil)
-                      (if (pairp mo) (xa-nth-safe 3 mo) "")
-                      (if (pairp mo) (xa-nth-safe 4 mo) 0)
-                      (if (pairp mo) (xa-nth-safe 5 mo) 0)
+          (base (list (if (pairp mo) (xa-nth-safe 0 mo) nil) (if (pairp mo) (xa-nth-safe 1 mo) nil)
+                      (if (pairp mo) (xa-nth-safe 2 mo) nil) (if (pairp mo) (xa-nth-safe 3 mo) "")
+                      (if (pairp mo) (xa-nth-safe 4 mo) 0) (if (pairp mo) (xa-nth-safe 5 mo) 0)
                       (if (eq lse-mode 'off) 'off 'on))))
       (cond ((not (null dp-mode)) (xa-append-fast base (list strict-c dp-mode)))
             ((null strict-c) base)
@@ -528,14 +487,10 @@
 (def xa-be-a64-mt-opts-with-dotprod (mo dp-mode)
   (if (null dp-mode)
     mo
-    (list (if (pairp mo) (xa-nth-safe 0 mo) nil)
-          (if (pairp mo) (xa-nth-safe 1 mo) nil)
-          (if (pairp mo) (xa-nth-safe 2 mo) nil)
-          (if (pairp mo) (xa-nth-safe 3 mo) "")
-          (if (pairp mo) (xa-nth-safe 4 mo) 0)
-          (if (pairp mo) (xa-nth-safe 5 mo) 0)
-          (if (pairp mo) (xa-nth-safe 6 mo) nil)
-          (if (pairp mo) (xa-nth-safe 7 mo) nil)
+    (list (if (pairp mo) (xa-nth-safe 0 mo) nil) (if (pairp mo) (xa-nth-safe 1 mo) nil)
+          (if (pairp mo) (xa-nth-safe 2 mo) nil) (if (pairp mo) (xa-nth-safe 3 mo) "")
+          (if (pairp mo) (xa-nth-safe 4 mo) 0) (if (pairp mo) (xa-nth-safe 5 mo) 0)
+          (if (pairp mo) (xa-nth-safe 6 mo) nil) (if (pairp mo) (xa-nth-safe 7 mo) nil)
           (if (eq dp-mode 'off) 'off 'on))))
 
 ;; Return `cmod` with ARMv8.2-A `+dotprod` override (`'on`/`'off`) stored in `mt-opts` slot 8 when `dp-mode` is non-nil.
@@ -572,8 +527,7 @@
              (let ((os (xa-tgt-os td)))
                (cond
                  ((or (equal os "darwin") (equal os "ios-sim")) t)
-                 ((equal os "ios")
-                  (fx>= (xa-be-a64-minos-major (if (pairp mo) (xa-nth-safe 4 mo) nil)) 26))
+                 ((equal os "ios") (fx>= (xa-be-a64-minos-major (if (pairp mo) (xa-nth-safe 4 mo) nil)) 26))
                  (t nil))))))))))
 
 ;; Scan argv tail after `--` for `--a64-lse` (`'on`) / `--no-a64-lse` (`'off`), skipping value-taking object flags;
@@ -584,17 +538,13 @@
     (let ((a (car argv))
           (rest (cdr argv)))
       (cond
-        ((equal a "--a64-lse")
-         (xa-be-a64-cli-lse-after-dd-p rest 'on))
-        ((equal a "--no-a64-lse")
-         (xa-be-a64-cli-lse-after-dd-p rest 'off))
-        ((xa-ffi-cli-obj-val-flag-p a)
-         (if (pairp rest) (xa-be-a64-cli-lse-after-dd-p (cdr rest) mode) mode))
+        ((equal a "--a64-lse") (xa-be-a64-cli-lse-after-dd-p rest 'on))
+        ((equal a "--no-a64-lse") (xa-be-a64-cli-lse-after-dd-p rest 'off))
+        ((xa-ffi-cli-obj-val-flag-p a) (if (pairp rest) (xa-be-a64-cli-lse-after-dd-p (cdr rest) mode) mode))
         (t (xa-be-a64-cli-lse-after-dd-p rest mode))))))
 
 ;; Return `'on`, `'off`, or `nil` based on `--a64-lse` / `--no-a64-lse` after `--` in compiler process argv.
-(def xa-be-a64-cli-lse-p () (!io !try)
-  (xa-be-a64-cli-lse-after-dd-p (xa-cli-argv-after-dd) nil))
+(def xa-be-a64-cli-lse-p () (!io !try) (xa-be-a64-cli-lse-after-dd-p (xa-cli-argv-after-dd) nil))
 
 ;; Scan delimited post-`--` argv for `--a64-dotprod` (`'on`) / `--no-a64-dotprod` (`'off`), skipping value flags.
 (def- xa-be-a64-cli-dp-after-dd-p (argv mode)
@@ -608,8 +558,7 @@
         (t (xa-be-a64-cli-dp-after-dd-p rest mode))))))
 
 ;; Return `'on`, `'off`, or `nil` based on `--a64-dotprod` / `--no-a64-dotprod` after `--` in compiler process argv.
-(def xa-be-a64-cli-dotprod-p () (!io !try)
-  (xa-be-a64-cli-dp-after-dd-p (xa-cli-argv-after-dd) nil))
+(def xa-be-a64-cli-dotprod-p () (!io !try) (xa-be-a64-cli-dp-after-dd-p (xa-cli-argv-after-dd) nil))
 
 ;; Return true when AArch64 ARMv8.2-A `+dotprod` `sdot` should be emitted (pure: OFF by default on every AArch64
 ;; target, including Apple iOS/macOS, enabled only when explicit `--a64-dotprod` sets `mt-opts` slot 8).
@@ -717,21 +666,15 @@
                  (xa-be-a64-emit (list 'dmb-ish))
                  (xa-be-a64-emit (list 'cmp-r 16 t1))
                  (xa-be-a64-emit (list 'cset 17 "eq")))
-               (->> s3
-                 (xa-be-a64-emit (list lse-op t0 16 t2))
-                 (xa-be-a64-emit (list 'dmb-ish)))))
-         (s5a (->> s4
-                (xa-be-a64-emit (list 'mov-rr t2 16))
-                (xa-be-a64-emit-store-off 'x t2 29 tmp3 16)))
+               (->> s3 (xa-be-a64-emit (list lse-op t0 16 t2)) (xa-be-a64-emit (list 'dmb-ish)))))
+         (s5a (->> s4 (xa-be-a64-emit (list 'mov-rr t2 16)) (xa-be-a64-emit-store-off 'x t2 29 tmp3 16)))
          (s5b (if is-cas
                 (->> s5a
                   (xa-be-a64-emit (list 'mov-rr t2 17))
                   (xa-be-a64-emit-load-off 'x t0 29 tmp0 17)
                   (xa-be-a64-emit-store-off 'x t2 29 tmp0 17))
                 (xa-be-a64-emit-load-off 'x t0 29 tmp0 17 s5a)))
-         (s5 (->> s5b
-               (xa-be-a64-emit-load-off 'x t1 29 tmp1 17)
-               (xa-be-a64-emit-load-off 'x t2 29 tmp2 17)))
+         (s5 (->> s5b (xa-be-a64-emit-load-off 'x t1 29 tmp1 17) (xa-be-a64-emit-load-off 'x t2 29 tmp2 17)))
          (s6 (if (null d0-xloc)
                s5
                (let ((sr (xa-be-a64-emit-load-off 'x 16 29 tmp3 17 s5)))
@@ -744,11 +687,7 @@
                     (->> sr
                       (xa-be-a64-wrap-reg-width 16 mty (not (equal mty "b1")))
                       (xa-be-a64-store-gpr d0-xloc 16))))))))
-    (if (null d1-xloc)
-      s6
-      (->> s6
-        (xa-be-a64-emit-load-off 'x 16 29 tmp0 17)
-        (xa-be-a64-store-gpr d1-xloc 16)))))
+    (if (null d1-xloc) s6 (->> s6 (xa-be-a64-emit-load-off 'x 16 29 tmp0 17) (xa-be-a64-store-gpr d1-xloc 16)))))
 
 ;; Atomic ops (<64b or 64b via ARMv8.1-A LSE when active, else baseline ARMv8.0 ldaxr/stlxr).
 (def xa-be-a64-emit-atomic (kind mty dsts args loc-map vmap fr data-map st)
@@ -847,10 +786,8 @@
                   (xa-be-a64-emit (list 'cmp-r 16 t1))
                   (xa-be-a64-emit (list 'bcond "ne" lfail))
                   (xa-be-a64-emit (list 'mov-rr 17 t0))))
-               (is-xadd
-                (xa-be-a64-emit (list 'add-r 17 16 t0) s3))
-               (t
-                (xa-be-a64-emit (list 'mov-rr 17 t0) s3))))
+               (is-xadd (xa-be-a64-emit (list 'add-r 17 16 t0) s3))
+               (t (xa-be-a64-emit (list 'mov-rr 17 t0) s3))))
          (s5 (->> s4
                (xa-be-a64-emit (list stlxr-op t3 17 t2))
                (xa-be-a64-emit (list 'cbnz t3 lloop))
@@ -880,11 +817,7 @@
                     (->> sr
                       (xa-be-a64-wrap-reg-width 16 mty (not (equal mty "b1")))
                       (xa-be-a64-store-gpr d0-xloc 16))))))))
-    (if (null d1-xloc)
-      s6
-      (->> s6
-        (xa-be-a64-emit-load-off 'x 16 29 tmp0 17)
-        (xa-be-a64-store-gpr d1-xloc 16))))))
+    (if (null d1-xloc) s6 (->> s6 (xa-be-a64-emit-load-off 'x 16 29 tmp0 17) (xa-be-a64-store-gpr d1-xloc 16))))))
 
 ;; NEON arrangement of an AIR vector type: the Q form for vectors over 8 bytes, the 64-bit form otherwise (i64/f64
 ;; lanes are always 2D, whose second lane a narrower vector ignores).
@@ -906,14 +839,10 @@
 ;; V register holding a vector operand: its allocated register, else `scratch` after loading it. Returns (reg . st).
 (def- xa-be-a64-v-src (op scratch loc-map vmap fr data-map st)
   (let ((r (xa-be-a64-op-fpr-reg op loc-map vmap fr)))
-    (if (fx>= r 0)
-      (cons r st)
-      (cons scratch (xa-be-a64-load-op-fpr op scratch loc-map vmap fr data-map st)))))
+    (if (fx>= r 0) (cons r st) (cons scratch (xa-be-a64-load-op-fpr op scratch loc-map vmap fr data-map st)))))
 
 ;; Register a vector result is computed into: its allocated V register, else `scratch` (see xa-be-a64-v-put).
-(def- xa-be-a64-v-dst-reg (d0-xloc scratch)
-  (let ((dx (xa-be-a64-op-fpr-id d0-xloc)))
-    (if (fx>= dx 0) dx scratch)))
+(def- xa-be-a64-v-dst-reg (d0-xloc scratch) (let ((dx (xa-be-a64-op-fpr-id d0-xloc))) (if (fx>= dx 0) dx scratch)))
 
 ;; Move a result computed in V register `reg` to its destination unless it already is that register.
 (def- xa-be-a64-v-put (d0-xloc reg fr st)
@@ -1012,9 +941,7 @@
                (xa-be-a64-emit-load-off 'x t0 29 (fx+ tmp1 off) 17)
                (xa-be-a64-emit (list 'mul 16 16 t0))))
          (s2 (if (equal opstr "v.fma")
-               (->> s1
-                 (xa-be-a64-emit-load-off 'x t0 29 (fx+ tmp2 off) 17)
-                 (xa-be-a64-emit (list 'add-r 16 16 t0)))
+               (->> s1 (xa-be-a64-emit-load-off 'x t0 29 (fx+ tmp2 off) 17) (xa-be-a64-emit (list 'add-r 16 16 t0)))
                s1)))
     (xa-be-a64-emit-store-off 'x 16 29 d-a 17 s2)))
 
@@ -1090,8 +1017,7 @@
 (def- xa-be-a64-emit-v-lane-op (opstr d0-xloc vty op-a op-b op-c loc-map vmap fr data-map st)
   (let* ((vi (xa-be-x64-vec-info vty))
          (ety (nth 0 vi))
-         (chk (if (equal ety "i64")
-                t (error (cat "xa_be_a64: no lane emulation for " opstr " on " ety))))
+         (chk (if (equal ety "i64") t (error (cat "xa_be_a64: no lane emulation for " opstr " on " ety))))
          (tmp0 (xa-be-a64-fr-tmp0 fr))
          (tmp1 (xa-be-a64-fr-tmp1 fr))
          (tmp2 (xa-be-a64-fr-tmp2 fr))
@@ -1123,8 +1049,7 @@
     t))
 
 ;; Whether an AIR type is a vector wider than 16 bytes.
-(def xa-be-a64-v-wide-ty-p (ty)
-  (and (pairp ty) (eq (car ty) 'vec) (fx> (nth 3 (xa-be-x64-vec-info ty)) 16)))
+(def xa-be-a64-v-wide-ty-p (ty) (and (pairp ty) (eq (car ty) 'vec) (fx> (nth 3 (xa-be-x64-vec-info ty)) 16)))
 
 ;; Whether any operand is a vector wider than 16 bytes (an `imm-type` payload or a variable's declared type).
 (def xa-be-a64-v-wide-ops-p (ops valtbl)
@@ -1190,9 +1115,7 @@
                (xa-be-a64-emit (if min-p (list cmp-mn arr rm rb ra) (list cmp-mn arr rm ra rb)))
                (xa-be-a64-emit (list 'v-bsl barr rm ra rb))
                (xa-be-a64-v-put d0-xloc rm fr))))
-    (if borrow
-      (->> s1 (xa-be-a64-emit (list 'ldr-q rm 31 0)) (xa-be-a64-emit (list 'add-i 31 31 16)))
-      s1)))
+    (if borrow (->> s1 (xa-be-a64-emit (list 'ldr-q rm 31 0)) (xa-be-a64-emit (list 'add-i 31 31 16))) s1)))
 
 ;; Lower `v.add`/`v.mul`/`v.cmpeq`/`v.or` as one NEON instruction vD = vA op vB (float lanes keep the a op b order,
 ;; so NaN-payload selection matches the scalar FADD/FMUL path); spilled operands stage in v30/v31.
@@ -1239,9 +1162,7 @@
                    (t (xa-be-a64-load-op-fpr acc rc loc-map vmap fr data-map s0))))
          (s2 (xa-be-a64-emit (list 'v-sdot-s4 rc ra rb) s1))
          (s3 (if in-dst s2 (xa-be-a64-v-put dst rc fr s2))))
-    (if borrow
-      (->> s3 (xa-be-a64-emit (list 'ldr-q rc 31 0)) (xa-be-a64-emit (list 'add-i 31 31 16)))
-      s3)))
+    (if borrow (->> s3 (xa-be-a64-emit (list 'ldr-q rc 31 0)) (xa-be-a64-emit (list 'add-i 31 31 16))) s3)))
 
 ;; Lower signed byte or halfword dots: uses ARMv8.2-A `sdot` when `+dotprod` is enabled, else baseline NEON.
 (def- xa-be-a64-emit-vsdot (dst args valtbl loc-map vmap fr data-map st)
@@ -1255,8 +1176,7 @@
              (avoid (list rd (car pa) (car pb) (xa-be-a64-op-fpr-reg acc loc-map vmap fr)))
              (r0 (xa-be-a64-pick-fpr-temp avoid))
              (r1 (xa-be-a64-pick-fpr-temp (cons r0 avoid)))
-             (s0 (->> (cdr pb) (xa-be-a64-emit (list 'sub-i 31 31 32))
-                   (xa-be-a64-emit (list 'stp-q-off r0 r1 31 0))))
+             (s0 (->> (cdr pb) (xa-be-a64-emit (list 'sub-i 31 31 32)) (xa-be-a64-emit (list 'stp-q-off r0 r1 31 0))))
              (s1 (xa-be-a64-vsdot-partials byte-p r0 r1 (car pa) (car pb) s0))
              (pc (xa-be-a64-v-src acc 31 loc-map vmap fr data-map s1)))
         (->> (cdr pc)
@@ -1294,9 +1214,7 @@
                   (xa-be-a64-load-op-fpr op-b tf loc-map vmap fr data-map)))
                (t (xa-be-a64-load-op-fpr op-b 30 loc-map vmap fr data-map s1))))
          (s3 (xa-be-a64-emit (list mn arr acc ra rb) s2))
-         (s4 (if borrow
-               (->> s3 (xa-be-a64-emit (list 'ldr-q tf 31 0)) (xa-be-a64-emit (list 'add-i 31 31 16)))
-               s3)))
+         (s4 (if borrow (->> s3 (xa-be-a64-emit (list 'ldr-q tf 31 0)) (xa-be-a64-emit (list 'add-i 31 31 16))) s3)))
     (xa-be-a64-v-put d0-xloc acc fr s4)))
 
 ;; Widen the selected half with baseline NEON, including exact subnormals and quieted NaN payloads.
@@ -1304,8 +1222,7 @@
   (let* ((hi-p (fx= (xa-air-v-op-arg1 (nth 1 args)) 1))
          (ps (xa-be-a64-v-src (car args) 30 loc-map vmap fr data-map st))
          (rd (xa-be-a64-v-dst-reg dst 30)))
-    (xa-be-a64-v-put dst rd fr
-      (xa-be-a64-emit (list (if hi-p 'v-fcvtl2-h 'v-fcvtl-h) rd (car ps)) (cdr ps)))))
+    (xa-be-a64-v-put dst rd fr (xa-be-a64-emit (list (if hi-p 'v-fcvtl2-h 'v-fcvtl-h) rd (car ps)) (cdr ps)))))
 
 ;; After IEEE half conversion, a lane is NaN iff its sign-cleared bits exceed +infinity.
 ;; Classifying the packed result handles both halves with one mask and preserves signed zero and infinity.
@@ -1332,13 +1249,9 @@
          (s0 (->> (cdr hi)
                (xa-be-a64-emit (list 'v-fcvtn-h 30 (car lo)))
                (xa-be-a64-emit (list 'v-fcvtn2-h 30 (car hi)))))
-         (s1 (if spill-p
-               (->> s0 (xa-be-a64-emit (list 'sub-i 31 31 16)) (xa-be-a64-emit (list 'str-q rc 31 0)))
-               s0))
+         (s1 (if spill-p (->> s0 (xa-be-a64-emit (list 'sub-i 31 31 16)) (xa-be-a64-emit (list 'str-q rc 31 0))) s0))
          (s2 (xa-be-a64-vf16-narrow-nan rc s1))
-         (s3 (if spill-p
-               (->> s2 (xa-be-a64-emit (list 'ldr-q rc 31 0)) (xa-be-a64-emit (list 'add-i 31 31 16)))
-               s2)))
+         (s3 (if spill-p (->> s2 (xa-be-a64-emit (list 'ldr-q rc 31 0)) (xa-be-a64-emit (list 'add-i 31 31 16))) s2)))
     (xa-be-a64-v-put dst 31 fr s3)))
 
 ;; Lower `v.widen` of the low lanes: f32 -> f64 exactly with FCVTL, i32 -> i64 sign-extended with SXTL.
@@ -1390,9 +1303,7 @@
               (dg (xa-be-x64-op-gpr-id d0-xloc))
               (rd (if (fx>= dg 0) dg 16))
               (mn (cond ((fx= eb 1) 'v-smov-b) ((fx= eb 2) 'v-smov-h) ((fx= eb 4) 'v-smov-s) (t 'v-umov-d))))
-         (->> (cdr ps)
-           (xa-be-a64-emit (list mn rd (car ps) k))
-           (xa-be-a64-store-gpr d0-xloc rd)))))))
+         (->> (cdr ps) (xa-be-a64-emit (list mn rd (car ps) k)) (xa-be-a64-store-gpr d0-xloc rd)))))))
 
 ;; Fold movemask bits in v31: each step merges adjacent s-byte lanes (each holding s/eb mask bits in its low bits)
 ;; into 2s-byte lanes with USRA by 8s - s/eb, until each 64-bit lane holds its lanes' bits in its low byte.
@@ -1401,8 +1312,7 @@
     st
     (let* ((s2 (fx* s 2))
            (arr (cond ((fx= s2 8) 'd2) ((fx= s2 4) (if q 's4 's2)) (t (if q 'h8 'h4)))))
-      (xa-be-a64-v-mask-fold-loop s2 eb q
-        (xa-be-a64-emit (list 'v-usra arr 31 31 (fx- (fx* 8 s) (/ s eb))) st)))))
+      (xa-be-a64-v-mask-fold-loop s2 eb q (xa-be-a64-emit (list 'v-usra arr 31 31 (fx- (fx* 8 s) (/ s eb))) st)))))
 
 ;; Lower `v.movemask` (lane sign bits packed into the low bits of a GPR): USHR isolates each sign bit, USRA folds
 ;; lane pairs, then the low bytes of the two 64-bit halves are joined (masked to the vector's lane count).
@@ -1422,9 +1332,7 @@
                (xa-be-a64-v-mask-fold-loop eb eb q)
                (xa-be-a64-emit (list 'v-umov-b rd 31 0))))
          (s1 (if q
-               (->> s0
-                 (xa-be-a64-emit (list 'v-umov-b 17 31 8))
-                 (xa-be-a64-emit (list 'add-r-lsl rd rd 17 half)))
+               (->> s0 (xa-be-a64-emit (list 'v-umov-b 17 31 8)) (xa-be-a64-emit (list 'add-r-lsl rd rd 17 half)))
                s0))
          (s2 (if (fx< lanes all) (xa-be-a64-emit-bitm 'and-bm 'and-r rd rd (fx- (fxshl 1 lanes) 1) 17 s1) s1)))
     (xa-be-a64-store-gpr d0-xloc rd s2)))
@@ -1478,9 +1386,7 @@
            (let* ((dg (xa-be-x64-op-gpr-id d0-xloc))
                   (rd (if (fx>= dg 0) dg 16))
                   (r1 (if (fx= rd 16) 17 16))
-                  (s1 (->> s0
-                        (xa-be-a64-emit (list 'v-umov-d rd rs 0))
-                        (xa-be-a64-emit (list 'v-umov-d r1 rs 1))))
+                  (s1 (->> s0 (xa-be-a64-emit (list 'v-umov-d rd rs 0)) (xa-be-a64-emit (list 'v-umov-d r1 rs 1))))
                   (s2 (cond
                         ((equal rop "mul") (xa-be-a64-emit (list 'mul rd rd r1) s1))
                         ((equal rop "and") (xa-be-a64-emit (list 'and-r rd rd r1) s1))
@@ -1495,9 +1401,7 @@
           ((eq kind 'f64-mul)
            (let ((rd (xa-be-a64-v-dst-reg d0-xloc 31)))
              (xa-be-a64-v-put d0-xloc rd fr
-               (->> s0
-                 (xa-be-a64-emit (list 'v-dup-d 31 rs 1))
-                 (xa-be-a64-emit (list 'fmul-d rd rs 31))))))
+               (->> s0 (xa-be-a64-emit (list 'v-dup-d 31 rs 1)) (xa-be-a64-emit (list 'fmul-d rd rs 31))))))
           (t
            (let ((rd (xa-be-a64-v-dst-reg d0-xloc 31)))
              (xa-be-a64-v-put d0-xloc rd fr
@@ -1643,35 +1547,26 @@
 
 ;; Emit branchless conditional select (`cset`, `csinc`, `csinv`, `csneg`, or `csel`) into GPR `dg` after NZCV flags are set.
 (def xa-be-a64-emit-select-csel (dg cc kt kf op-t op-f loc-map vmap fr data-map st)
-  (let* ((t-imm (if (and (eq (xa-air-v-op-tag op-t) 'imm-i)
-                         (numberp (xa-air-v-op-arg1 op-t))
+  (let* ((t-imm (if (and (eq (xa-air-v-op-tag op-t) 'imm-i) (numberp (xa-air-v-op-arg1 op-t))
                          (not (f64p (xa-air-v-op-arg1 op-t))))
                   (xa-air-v-op-arg1 op-t)
                   nil))
-         (f-imm (if (and (eq (xa-air-v-op-tag op-f) 'imm-i)
-                         (numberp (xa-air-v-op-arg1 op-f))
+         (f-imm (if (and (eq (xa-air-v-op-tag op-f) 'imm-i) (numberp (xa-air-v-op-arg1 op-f))
                          (not (f64p (xa-air-v-op-arg1 op-f))))
                   (xa-air-v-op-arg1 op-f)
                   nil)))
     (cond
-      ((equal op-t op-f)
-       (xa-be-a64-load-op-gpr op-t dg loc-map vmap fr nil data-map st))
-      ((and (equal t-imm 1) (equal f-imm 0))
-       (xa-be-a64-emit (list 'cset dg cc) st))
-      ((and (equal t-imm 0) (equal f-imm 1))
-       (xa-be-a64-emit (list 'cset dg (xa-be-a64-invert-cc cc)) st))
-      ((and (equal t-imm -1) (equal f-imm 0))
-       (xa-be-a64-emit (list 'csinv dg 31 31 (xa-be-a64-invert-cc cc)) st))
-      ((and (equal t-imm 0) (equal f-imm -1))
-       (xa-be-a64-emit (list 'csinv dg 31 31 cc) st))
+      ((equal op-t op-f) (xa-be-a64-load-op-gpr op-t dg loc-map vmap fr nil data-map st))
+      ((and (equal t-imm 1) (equal f-imm 0)) (xa-be-a64-emit (list 'cset dg cc) st))
+      ((and (equal t-imm 0) (equal f-imm 1)) (xa-be-a64-emit (list 'cset dg (xa-be-a64-invert-cc cc)) st))
+      ((and (equal t-imm -1) (equal f-imm 0)) (xa-be-a64-emit (list 'csinv dg 31 31 (xa-be-a64-invert-cc cc)) st))
+      ((and (equal t-imm 0) (equal f-imm -1)) (xa-be-a64-emit (list 'csinv dg 31 31 cc) st))
       ((and (equal t-imm 1) (eq (car kf) 'gpr))
        (xa-be-a64-emit (list 'csinc dg (cdr kf) 31 (xa-be-a64-invert-cc cc)) st))
-      ((and (equal f-imm 1) (eq (car kt) 'gpr))
-       (xa-be-a64-emit (list 'csinc dg (cdr kt) 31 cc) st))
+      ((and (equal f-imm 1) (eq (car kt) 'gpr)) (xa-be-a64-emit (list 'csinc dg (cdr kt) 31 cc) st))
       ((and (equal t-imm -1) (eq (car kf) 'gpr))
        (xa-be-a64-emit (list 'csinv dg (cdr kf) 31 (xa-be-a64-invert-cc cc)) st))
-      ((and (equal f-imm -1) (eq (car kt) 'gpr))
-       (xa-be-a64-emit (list 'csinv dg (cdr kt) 31 cc) st))
+      ((and (equal f-imm -1) (eq (car kt) 'gpr)) (xa-be-a64-emit (list 'csinv dg (cdr kt) 31 cc) st))
       (t
        (let ((ip (xa-be-a64-try-select-imm-pair dg cc t-imm f-imm st)))
          (if (not (null ip))
@@ -1718,8 +1613,7 @@
          ((eq (car xloc) 'gpr) (cons 'gpr (cdr xloc)))
          ((and (eq (car xloc) 'mem) (xa-be-a64-off-direct-p (cdr xloc) 8)) (cons 'dmem nil))
          (t (cons 'mem nil)))))
-    ((and (eq (xa-air-v-op-tag op) 'imm-i) (equal (xa-air-v-op-arg1 op) 0))
-     (cons 'zero 31))
+    ((and (eq (xa-air-v-op-tag op) 'imm-i) (equal (xa-air-v-op-arg1 op) 0)) (cons 'zero 31))
     (t (cons 'imm nil))))
 
 ;; Emit a load-all-before-store copy for constant `l.memcpy` <= 32B (using only x0..x3/x16/x17 already clobbered by
@@ -1778,12 +1672,9 @@
 ;; Fold an immediate integer truncation to Alien's canonical signed sub-64-bit / b1 representation.
 (def- xa-be-a64-fold-trunc-imm (v wty)
   (cond
-    ((equal wty "i8")
-     (let ((b (fxand v 255))) (if (fx>= b 128) (fx- b 256) b)))
-    ((equal wty "i16")
-     (let ((h (fxand v 65535))) (if (fx>= h 32768) (fx- h 65536) h)))
-    ((equal wty "i32")
-     (let ((w (fxand v 4294967295))) (if (fx>= w 2147483648) (fx- w 4294967296) w)))
+    ((equal wty "i8") (let ((b (fxand v 255))) (if (fx>= b 128) (fx- b 256) b)))
+    ((equal wty "i16") (let ((h (fxand v 65535))) (if (fx>= h 32768) (fx- h 65536) h)))
+    ((equal wty "i32") (let ((w (fxand v 4294967295))) (if (fx>= w 2147483648) (fx- w 4294967296) w)))
     ((equal wty "b1") (fxand v 1))
     (t v)))
 
@@ -1823,20 +1714,14 @@
       ((fx= c0 99) (xa-be-a64-lower-inst-op-c ins air-fn ctx st opstr args dsts valtbl)) ;; 'c': call, call.u, call.rt, call.clo
       ((fx= c0 104) ;; 'h': h.const, h.refine, h.mv.call, h.clo.new, h.arena.*, h.catch.*
        (cond
-         ((equal opstr "h.const")
-          (xa-be-a64-store-const-xloc d0-xloc (car args) t data-map st))
-         ((equal opstr "h.refine")
-          (xa-be-a64-move-op-to-xloc d0-xloc (car args) loc-map vmap fr nil data-map st))
+         ((equal opstr "h.const") (xa-be-a64-store-const-xloc d0-xloc (car args) t data-map st))
+         ((equal opstr "h.refine") (xa-be-a64-move-op-to-xloc d0-xloc (car args) loc-map vmap fr nil data-map st))
          ((equal opstr "h.mv.call")
           (xa-be-a64-emit-call-clo-ex dsts args loc-map vmap fr valtbl data-map (at ctx 8) st))
-         ((equal opstr "h.clo.new")
-          (xa-be-a64-emit-clo-new d0-xloc args fn-lbl-map loc-map vmap fr data-map st))
-         ((equal opstr "h.arena.enter")
-          (xa-be-a64-emit (list 'bl "rt_arena_enter") st))
-         ((equal opstr "h.arena.exit")
-          (xa-be-a64-emit-arena-exit dsts args ipos ra-res loc-map vmap fr data-map st))
-         ((equal opstr "h.catch.enter")
-          (xa-be-a64-emit-catch-enter args blk-lbl-map bmap st))
+         ((equal opstr "h.clo.new") (xa-be-a64-emit-clo-new d0-xloc args fn-lbl-map loc-map vmap fr data-map st))
+         ((equal opstr "h.arena.enter") (xa-be-a64-emit (list 'bl "rt_arena_enter") st))
+         ((equal opstr "h.arena.exit") (xa-be-a64-emit-arena-exit dsts args ipos ra-res loc-map vmap fr data-map st))
+         ((equal opstr "h.catch.enter") (xa-be-a64-emit-catch-enter args blk-lbl-map bmap st))
          ((equal opstr "h.catch.exit")
           (->> st
             (xa-be-a64-emit (list 'ldr-x 16 28 208))
@@ -1870,14 +1755,11 @@
               (t (xa-be-a64-emit-v-lane-op opstr d0-xloc vty op-a op-b nil loc-map vmap fr data-map st)))))
          ((equal opstr "v.sqrt")
           (xa-be-a64-emit-v-neon-un 'v-fsqrt (xa-be-a64-v-arr-of d0-ty) d0-xloc (car args) loc-map vmap fr data-map st))
-         ((equal opstr "v.sdot")
-          (xa-be-a64-emit-vsdot d0-xloc args valtbl loc-map vmap fr data-map st))
+         ((equal opstr "v.sdot") (xa-be-a64-emit-vsdot d0-xloc args valtbl loc-map vmap fr data-map st))
          ((or (equal opstr "v.umulhs") (equal opstr "v.shr") (equal opstr "v.shl"))
           (xa-be-a64-emit-v-i32-ext opstr d0-xloc d0-ty args loc-map vmap fr data-map st))
-         ((equal opstr "v.f16.widen")
-          (xa-be-a64-emit-vf16-widen d0-xloc args loc-map vmap fr data-map st))
-         ((equal opstr "v.f16.narrow")
-          (xa-be-a64-emit-vf16-narrow d0-xloc args loc-map vmap fr data-map st))
+         ((equal opstr "v.f16.widen") (xa-be-a64-emit-vf16-widen d0-xloc args loc-map vmap fr data-map st))
+         ((equal opstr "v.f16.narrow") (xa-be-a64-emit-vf16-narrow d0-xloc args loc-map vmap fr data-map st))
          ((equal opstr "v.fma")
           (let* ((op-a (nth 0 args))
                  (op-b (nth 1 args))
@@ -1920,15 +1802,13 @@
   (case (if (fx> (len opstr) 2) (char-code-at opstr 2) 0)
     (108 ;; 'l': load*, lt, le
      (cond
-       ((equal opstr "l.load")
-        (xa-be-a64-emit-load d0-xloc args d0-ty nil loc-map vmap fr data-map st))
+       ((equal opstr "l.load") (xa-be-a64-emit-load d0-xloc args d0-ty nil loc-map vmap fr data-map st))
        ((or (equal opstr "l.load.imm") (equal opstr "l.load.vol")
             (equal opstr "l.load.acq") (equal opstr "l.load.sc"))
         (xa-be-a64-emit-load d0-xloc args d0-ty
           (or (equal opstr "l.load.acq") (equal opstr "l.load.sc"))
           loc-map vmap fr data-map st))
-       ((equal opstr "l.loadx")
-        (xa-be-a64-emit-loadx d0-xloc args d0-ty loc-map vmap fr data-map st))
+       ((equal opstr "l.loadx") (xa-be-a64-emit-loadx d0-xloc args d0-ty loc-map vmap fr data-map st))
        ((equal opstr "l.lt")
         (xa-be-a64-emit-cmp-b1 "lt" d0-xloc (nth 0 args) (nth 1 args) loc-map vmap fr data-map st))
        ((equal opstr "l.le")
@@ -1942,10 +1822,8 @@
         (xa-be-a64-emit-alu-gpr 'sub-r 'sub d0-xloc (nth 0 args) (nth 1 args) d0-ty loc-map vmap fr data-map st))
        ((or (equal opstr "l.store.rel") (equal opstr "l.store.sc"))
         (xa-be-a64-emit-store args t loc-map vmap fr data-map st))
-       ((equal opstr "l.storex")
-        (xa-be-a64-emit-storex args valtbl loc-map vmap fr data-map st))
-       ((equal opstr "l.store.wb")
-        (xa-be-a64-emit-store-wb args loc-map vmap fr data-map st))
+       ((equal opstr "l.storex") (xa-be-a64-emit-storex args valtbl loc-map vmap fr data-map st))
+       ((equal opstr "l.store.wb") (xa-be-a64-emit-store-wb args loc-map vmap fr data-map st))
        ((equal opstr "l.shl")
         (xa-be-a64-emit-shift "shl" (str d0-ty) d0-xloc (nth 0 args) (nth 1 args) loc-map vmap fr data-map st))
        ((equal opstr "l.shr")
@@ -1978,8 +1856,7 @@
                (kt (if gpr-ok (xa-be-a64-sel-arm-kind op-t loc-map vmap fr) nil))
                (kf (if gpr-ok (xa-be-a64-sel-arm-kind op-f loc-map vmap fr) nil)))
           (cond
-            ((equal op-t op-f)
-             (xa-be-a64-move-op-to-xloc d0-xloc op-t loc-map vmap fr nil data-map st))
+            ((equal op-t op-f) (xa-be-a64-move-op-to-xloc d0-xloc op-t loc-map vmap fr nil data-map st))
             ((and gpr-ok (not (and (eq (car kt) 'mem) (eq (car kf) 'mem))))
              (let* ((cg (if (eq (xa-air-v-op-tag op-c) 'var)
                           (xa-be-x64-op-gpr-id (xa-be-a64-vreg-loc (xa-air-v-op-arg1 op-c) loc-map vmap fr))
@@ -2019,9 +1896,7 @@
         (let* ((lbl (str (xa-air-v-op-arg1 (nth 0 args))))
                (dg (xa-be-x64-op-gpr-id d0-xloc))
                (r-d (if (fx>= dg 0) dg 16)))
-          (->> st
-            (xa-be-a64-emit (list 'adr-lbl r-d lbl))
-            (xa-be-a64-store-gpr d0-xloc r-d))))
+          (->> st (xa-be-a64-emit (list 'adr-lbl r-d lbl)) (xa-be-a64-store-gpr d0-xloc r-d))))
        ((equal opstr "l.sys")
         (let* ((cmod-c (if (fx> (vec-len ctx) 13) (at ctx 13) nil))
                (td (if (null cmod-c) nil (xa-cmod-target-desc cmod-c))))
@@ -2046,8 +1921,7 @@
                 (xa-be-a64-load-imm-typed-args (cdr sp) loc-map vmap fr data-map)
                 (xa-be-a64-emit (list 'svc 0))
                 (xa-be-a64-store-gpr d0-xloc 0))))))
-       ((equal opstr "l.spin-hint")
-        (xa-be-a64-emit (list 'yield) st))
+       ((equal opstr "l.spin-hint") (xa-be-a64-emit (list 'yield) st))
        (t (error (cat "Unsupported AIR-L instruction in xa_be_a64: " opstr)))))
     (else (xa-be-a64-lower-inst-op-g2 ins ipos ctx st opstr args dsts data-map loc-map vmap fr valtbl d0 d0-ty d0-xloc))))
 
@@ -2145,9 +2019,7 @@
                (rb (if (fx>= bg 0) bg 17))
                (st1 (if (fx>= ag 0) st (xa-be-a64-load-op-gpr op-a 16 loc-map vmap fr nil data-map st)))
                (st2 (if (fx>= bg 0) st1 (xa-be-a64-load-op-gpr op-b 17 loc-map vmap fr nil data-map st1))))
-          (->> st2
-            (xa-be-a64-emit (list 'umulh r-d ra rb))
-            (xa-be-a64-store-gpr d0-xloc r-d))))
+          (->> st2 (xa-be-a64-emit (list 'umulh r-d ra rb)) (xa-be-a64-store-gpr d0-xloc r-d))))
        (t (error (cat "Unsupported AIR-L instruction in xa_be_a64: " opstr)))))
     (118 ;; 'v': val.bits, val.from.i64
      (if (or (equal opstr "l.val.bits") (equal opstr "l.val.from.i64"))
@@ -2157,8 +2029,7 @@
      (cond
        ((equal opstr "l.ptr.add")
         (xa-be-a64-emit-alu-gpr 'add-r 'add d0-xloc (nth 0 args) (nth 1 args) "i64" loc-map vmap fr data-map st))
-       ((equal opstr "l.ptr.to.i64")
-        (xa-be-a64-move-op-to-xloc d0-xloc (car args) loc-map vmap fr nil data-map st))
+       ((equal opstr "l.ptr.to.i64") (xa-be-a64-move-op-to-xloc d0-xloc (car args) loc-map vmap fr nil data-map st))
        ((equal opstr "l.popcnt")
         (let* ((r-d (if (fx>= (xa-be-x64-op-gpr-id d0-xloc) 0) (xa-be-x64-op-gpr-id d0-xloc) 16))
                (dty (str d0-ty))
@@ -2194,10 +2065,8 @@
         (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
                (src-op (if has-ty (nth 1 args) (car args)))
                (wty (str d0-ty)))
-          (if (and (eq (xa-air-v-op-tag src-op) 'imm-i)
-                   (numberp (xa-air-v-op-arg1 src-op))
-                   (not (f64p (xa-air-v-op-arg1 src-op)))
-                   (xa-be-a64-fixnum-fits (xa-air-v-op-arg1 src-op)))
+          (if (and (eq (xa-air-v-op-tag src-op) 'imm-i) (numberp (xa-air-v-op-arg1 src-op))
+                   (not (f64p (xa-air-v-op-arg1 src-op))) (xa-be-a64-fixnum-fits (xa-air-v-op-arg1 src-op)))
             (xa-be-a64-store-const-xloc d0-xloc
               (list 'imm-i (xa-be-a64-fold-trunc-imm (xa-air-v-op-arg1 src-op) wty)) nil data-map st)
             (let ((r-d (if (fx>= (xa-be-x64-op-gpr-id d0-xloc) 0) (xa-be-x64-op-gpr-id d0-xloc) 16)))
@@ -2243,8 +2112,7 @@
        (t (error (cat "Unsupported AIR-L instruction in xa_be_a64: " opstr)))))
     (105 ;; 'i': i64.to.ptr, icache.flush, isa
      (cond
-       ((equal opstr "l.i64.to.ptr")
-        (xa-be-a64-move-op-to-xloc d0-xloc (car args) loc-map vmap fr nil data-map st))
+       ((equal opstr "l.i64.to.ptr") (xa-be-a64-move-op-to-xloc d0-xloc (car args) loc-map vmap fr nil data-map st))
        ((equal opstr "l.isa") (xa-be-a64-lower-isa ins dsts args loc-map vmap fr data-map st))
        ((equal opstr "l.icache.flush")
         (let* ((ldc-r (xa-be-a64-new-lbl ".La_icdc_" st))
@@ -2348,25 +2216,16 @@
                 (dx (xa-be-a64-op-fpr-id d0-xloc))
                 (tx (if (fx>= dx 0) dx 30)))
            (->> st
-             (xa-be-a64-load-op-fpr-typed (car args)
-               "f64"
-               tx
-               loc-map
-               vmap
-               fr
-               data-map)
+             (xa-be-a64-load-op-fpr-typed (car args) "f64" tx loc-map vmap fr data-map)
              (xa-be-a64-emit (list aop tx tx))
              (xa-be-a64-store-fpr d0-xloc tx fr))))
         ((equal opstr "l.fma")
          (xa-be-a64-emit-fma d0-xloc d0-ty (nth 0 args) (nth 1 args) (nth 2 args) loc-map vmap fr data-map st))
         ((equal opstr "l.fmsub")
          (xa-be-a64-emit-fma-op t d0-xloc d0-ty (nth 0 args) (nth 1 args) (nth 2 args) loc-map vmap fr data-map st))
-        ((equal opstr "l.f16.widen")
-         (xa-be-a64-emit-f16-widen d0-xloc (car args) loc-map vmap fr data-map st))
-        ((equal opstr "l.f16.narrow")
-         (xa-be-a64-emit-f16-narrow d0-xloc (car args) loc-map vmap fr data-map st))
-        ((equal opstr "l.fcmp")
-         (xa-be-a64-emit-fcmp d0-xloc args valtbl loc-map vmap fr data-map st))
+        ((equal opstr "l.f16.widen") (xa-be-a64-emit-f16-widen d0-xloc (car args) loc-map vmap fr data-map st))
+        ((equal opstr "l.f16.narrow") (xa-be-a64-emit-f16-narrow d0-xloc (car args) loc-map vmap fr data-map st))
+        ((equal opstr "l.fcmp") (xa-be-a64-emit-fcmp d0-xloc args valtbl loc-map vmap fr data-map st))
         ((or (equal opstr "l.fmin") (equal opstr "l.fmax"))
          (xa-be-a64-emit-fminmax opstr d0-xloc (nth 0 args) (nth 1 args) loc-map vmap fr data-map st))
         ((equal opstr "l.fence")
@@ -2378,9 +2237,7 @@
              (t
               (let ((ord (let ((h (xa-air-v-get-attr (xa-air-inst-attrs ins) "ord")))
                            (if (null h) "sc" (str (cdr h))))))
-                (if (or (equal ord "sc") (equal ord "acqrel"))
-                  (xa-be-a64-emit (list 'dmb-ish) st)
-                  st))))))
+                (if (or (equal ord "sc") (equal ord "acqrel")) (xa-be-a64-emit (list 'dmb-ish) st) st))))))
         (t (error (cat "Unsupported AIR-L instruction in xa_be_a64: " opstr)))))
     (122 ;; 'z': l.zext
      (if (equal opstr "l.zext")
@@ -2425,13 +2282,10 @@
                (rb (if (fx>= bg 0) bg 17))
                (st1 (if (fx>= ag 0) st (xa-be-a64-load-op-gpr op-a 16 loc-map vmap fr nil data-map st)))
                (st2 (if (fx>= bg 0) st1 (xa-be-a64-load-op-gpr op-b 17 loc-map vmap fr nil data-map st1))))
-          (->> st2
-            (xa-be-a64-emit (list 'smulh r-d ra rb))
-            (xa-be-a64-store-gpr d0-xloc r-d))))
+          (->> st2 (xa-be-a64-emit (list 'smulh r-d ra rb)) (xa-be-a64-store-gpr d0-xloc r-d))))
        ((equal opstr "l.memcpy")
         (let* ((op-len (nth 2 args))
-               (imm-p (and (eq (xa-air-v-op-tag op-len) 'imm-i)
-                           (numberp (xa-air-v-op-arg1 op-len))
+               (imm-p (and (eq (xa-air-v-op-tag op-len) 'imm-i) (numberp (xa-air-v-op-arg1 op-len))
                            (not (f64p (xa-air-v-op-arg1 op-len)))))
                (imm-n (if imm-p (xa-air-v-op-arg1 op-len) -1)))
           (cond
@@ -2579,18 +2433,14 @@
                      (xa-be-x64-op-gpr-id (xa-be-a64-vreg-loc (xa-air-v-op-arg1 a0) loc-map vmap fr))
                      -1)))
           (if (fx>= ag 0)
-            (->> st
-              (xa-be-a64-emit (list 'clz r-d ag))
-              (xa-be-a64-store-gpr d0-xloc r-d))
+            (->> st (xa-be-a64-emit (list 'clz r-d ag)) (xa-be-a64-store-gpr d0-xloc r-d))
             (->> st
               (xa-be-a64-load-op-gpr a0 r-d loc-map vmap fr nil data-map)
               (xa-be-a64-emit (list 'clz r-d r-d))
               (xa-be-a64-store-gpr d0-xloc r-d)))))
        ((equal opstr "l.cycles")
         (let ((r-d (if (fx>= (xa-be-x64-op-gpr-id d0-xloc) 0) (xa-be-x64-op-gpr-id d0-xloc) 16)))
-          (->> st
-            (xa-be-a64-emit (list 'mrs-cntvct r-d))
-            (xa-be-a64-store-gpr d0-xloc r-d))))
+          (->> st (xa-be-a64-emit (list 'mrs-cntvct r-d)) (xa-be-a64-store-gpr d0-xloc r-d))))
        ((equal opstr "l.cpu.has")
         (let* ((a0 (if (pairp args) (car args) nil))
                (raw (if (and (not (null a0)) (stringp (xa-air-v-op-arg1 a0)))
@@ -2641,9 +2491,7 @@
                         (xa-be-a64-emit (list 'ubfm r-d r-d 48 63))
                         (xa-be-a64-wrap-reg-width r-d "i16" t)))
                      ((equal dty "i32")
-                      (->> s0
-                        (xa-be-a64-emit (list 'rev32 r-d r-d))
-                        (xa-be-a64-wrap-reg-width r-d "i32" t)))
+                      (->> s0 (xa-be-a64-emit (list 'rev32 r-d r-d)) (xa-be-a64-wrap-reg-width r-d "i32" t)))
                      (t (xa-be-a64-emit (list 'rev r-d r-d) s0)))))
           (xa-be-a64-store-gpr d0-xloc r-d s1)))
        (t (error (cat "Unsupported AIR-L instruction in xa_be_a64: " opstr)))))
@@ -2690,10 +2538,7 @@
   (if (not mat-flag-p)
     (cons cc st)
     (let ((r-flg (if (fx>= fg 0) fg 16)))
-      (cons cc
-        (->> st
-          (xa-be-a64-emit (list 'cset r-flg cc))
-          (xa-be-a64-store-gpr d-flag r-flg))))))
+      (cons cc (->> st (xa-be-a64-emit (list 'cset r-flg cc)) (xa-be-a64-store-gpr d-flag r-flg))))))
 
 ;; Emit zero-flag / constant-zero overflow result for `l.mul.ovf` by `0` or `1` without touching `smulh`/`x11`.
 ;; Returns `("never" . st)` when `mat-flag-p` is nil so fused `br` jumps/falls through directly to the non-overflow block.
@@ -2701,10 +2546,7 @@
   (if (not mat-flag-p)
     (cons "never" st)
     (let ((r-flg (if (fx>= fg 0) fg 16)))
-      (cons "ne"
-        (->> st
-          (xa-be-a64-emit (list 'movz r-flg 0 0))
-          (xa-be-a64-store-gpr d-flag r-flg))))))
+      (cons "ne" (->> st (xa-be-a64-emit (list 'movz r-flg 0 0)) (xa-be-a64-store-gpr d-flag r-flg))))))
 
 ;; Strength-reduce `l.mul.ovf` by `0`, `1`, `-1` (`negs` + `vs`), or `2^k` (`ubfm` + `cmp-r-asr`), or return nil.
 (def- xa-be-a64-emit-mul-ovf-imm (d-res d-flag mat-flag-p dg fg lhs ag c loc-map vmap fr data-map st)
