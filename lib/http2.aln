@@ -221,6 +221,13 @@
     (plen i64)
     (need i64))
 
+  ;; Two-stack FIFO queue of unacknowledged local SETTINGS with O(1) monoidal settings-max and O(1) newest-entry access.
+  ;; Each stack entry pairs (settings . suffix-max) over that entry and every entry below it in the same stack.
+  (struct H2PendQ
+    (front (list (pair H2Settings H2Settings)))
+    (back (list (pair H2Settings H2Settings)))
+    (newest (? H2Settings)))
+
   ;; Connection state. phase: 0 awaiting the client preface, 1 awaiting the peer's first SETTINGS, 2 open, 3 closed.
   ;; local holds the most permissive of the acknowledged and pending local settings (what the peer may already use).
   (struct H2Conn
@@ -229,7 +236,7 @@
     (buf H2In)
     (local H2Settings)
     (acked H2Settings)
-    (pending (list H2Settings))
+    (pending H2PendQ)
     (remote H2Settings)
     (limits H2Limits)
     (enc hp/HpackEncoder)
@@ -264,9 +271,49 @@
                      (max-or-unlimited (h2settings-max-header-list-size a) (h2settings-max-header-list-size b))
                      (_cu/imax (h2settings-enable-connect-protocol a) (h2settings-enable-connect-protocol b))))
 
-  ;; Most permissive combination of base and every pending settings value.
-  (def- settings-fold ((base H2Settings) (ps (list H2Settings))) -> H2Settings
-    (if (null ps) base (settings-fold (settings-max base (car ps)) (cdr ps))))
+  ;; Queue containing one initial pending SETTINGS frame.
+  (def- pendq-single ((s H2Settings)) -> H2PendQ
+    (make-h2pendq (list (cons s s)) nil s))
+
+  ;; True when no local SETTINGS frames are awaiting acknowledgement.
+  (def- pendq-empty? ((q H2PendQ)) -> bool
+    (and (null (h2pendq-front q)) (null (h2pendq-back q))))
+
+  ;; Enqueues newly announced settings s onto the back stack in O(1), maintaining its suffix-max summary.
+  (def- pendq-push ((q H2PendQ) (s H2Settings)) -> H2PendQ
+    (let* ((bk (h2pendq-back q))
+           (bmax (if (null bk) s (settings-max (cdr (car bk)) s))))
+      (make-h2pendq (h2pendq-front q) (cons (cons s bmax) bk) s)))
+
+  ;; Reverses back stack onto front stack while computing front suffix-maxes in one linear pass (amortized O(1) per pop).
+  (def- pendq-rev-back ((bk (list (pair H2Settings H2Settings))) (acc (list (pair H2Settings H2Settings))))
+    -> (list (pair H2Settings H2Settings))
+    (if (null bk)
+      acc
+      (let* ((s (car (car bk)))
+             (fmax (if (null acc) s (settings-max (cdr (car acc)) s))))
+        (pendq-rev-back (cdr bk) (cons (cons s fmax) acc)))))
+
+  ;; Dequeues the oldest pending SETTINGS value in amortized O(1); caller checks (not (pendq-empty? q)).
+  (def- pendq-pop ((q H2PendQ)) -> (values H2Settings H2PendQ)
+    (let ((fr (h2pendq-front q)) (bk (h2pendq-back q)))
+      (if (pairp fr)
+        (let* ((s (car (car fr)))
+               (fr1 (cdr fr))
+               (nw (if (and (null fr1) (null bk)) nil (h2pendq-newest q))))
+          (values s (make-h2pendq fr1 bk nw)))
+        (let* ((fr0 (pendq-rev-back bk nil))
+               (s (car (car fr0)))
+               (fr1 (cdr fr0))
+               (nw (if (null fr1) nil (h2pendq-newest q))))
+          (values s (make-h2pendq fr1 nil nw))))))
+
+  ;; Most permissive combination of base and every pending settings value in O(1).
+  (def- pendq-fold ((base H2Settings) (q H2PendQ)) -> H2Settings
+    (let* ((fr (h2pendq-front q))
+           (bk (h2pendq-back q))
+           (m1 (if (null fr) base (settings-max base (cdr (car fr))))))
+      (if (null bk) m1 (settings-max m1 (cdr (car bk))))))
 
   ;; Adds (id . v) to acc when v differs from the protocol default d (and is not unlimited).
   (def- param-if ((id i64) (v i64) (d i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
@@ -361,7 +408,7 @@
            (cw (h2limits-conn-window lim))
            (dec0 (hp/hpack-decoder-new-limits (dec-limits eff lim)))
            (dec (hp/hpack-decoder-set-max-table-size dec0 (h2settings-header-table-size eff)))
-           (c (make-h2conn server (if server 0 1) (in-empty) eff acked (list s) proto lim (hp/hpack-encoder-new) dec (map)
+           (c (make-h2conn server (if server 0 1) (in-empty) eff acked (pendq-single s) proto lim (hp/hpack-encoder-new) dec (map)
                            (make-h2win 65535 cw 0) (make-h2ids 0 (if server 2 1) 0 0 0 2147483647 2147483647 0 0 0 0 0 0)
                            (no-block) 0))
            (out (cat (if server "" (fr/h2-preface)) (fr/h2-encode-settings (h2-settings-params s server))
@@ -978,11 +1025,11 @@
                                   (h2conn-win c) (h2conn-ids c) (h2conn-hb c) (h2conn-goaway c))))
             (values c1 (cons (EvSettings rs) ev) (cons (fr/h2-encode-settings-ack) out)))))))
 
-  ;; Re-derives the effective local settings from acked + pending, shifting stream receive windows and updating the
+  ;; Re-derives the effective local settings from acked + pending in O(1), shifting stream receive windows and updating the
   ;; HPACK decoder (table size and list limits).
-  (def- refresh-local ((c H2Conn) (acked H2Settings) (pending (list H2Settings))) -> H2Conn
+  (def- refresh-local ((c H2Conn) (acked H2Settings) (pending H2PendQ)) -> H2Conn
     (let* ((old (h2conn-local c))
-           (eff (settings-fold acked pending))
+           (eff (pendq-fold acked pending))
            (d (fx- (h2settings-initial-window-size eff) (h2settings-initial-window-size old)))
            (dec1 (hp/hpack-decoder-set-max-table-size (h2conn-dec c) (h2settings-header-table-size eff)))
            (dec2 (hp/hpack-decoder-with-limits dec1 (dec-limits eff (h2conn-limits c)))))
@@ -994,9 +1041,10 @@
   ;; SETTINGS ACK: the oldest pending local settings become acknowledged.
   (def- on-settings-ack ((c H2Conn) (ev (list H2Event)) (out (list str))) -> Step
     (let ((pend (h2conn-pending c)))
-      (if (null pend)
+      (if (pendq-empty? pend)
         (fail c 1 "http2: SETTINGS ACK without pending SETTINGS" ev out)
-        (values (refresh-local c (car pend) (cdr pend)) (cons (EvSettingsAck) ev) out))))
+        (bind ((acked H2Settings) (pend2 H2PendQ)) (pendq-pop pend)
+          (values (refresh-local c acked pend2) (cons (EvSettingsAck) ev) out)))))
 
   ;; WINDOW_UPDATE on the connection or a stream (overflow past 2^31-1 is a FLOW_CONTROL_ERROR; idle and reserved
   ;; (remote) streams are a PROTOCOL_ERROR, peer streams above the last-stream id of our GOAWAY are ignored).
@@ -1474,10 +1522,10 @@
                   (cons (h2conn-with-limits (set-stream c1 sid s2) lim)
                         (cond ((null out2) "") ((null (cdr out2)) (car out2)) (t (bytes-concat (reverse out2)))))))))))))
 
-  ;; The local settings last announced (the newest pending value, else the acknowledged one).
+  ;; The local settings last announced in O(1) (the newest pending value, else the acknowledged one).
   (def- last-sent ((c H2Conn)) -> H2Settings
-    (let ((p (h2conn-pending c)))
-      (if (null p) (h2conn-acked c) (car (reverse p)))))
+    (let ((nw (h2pendq-newest (h2conn-pending c))))
+      (if (null nw) (h2conn-acked c) nw)))
 
   ;; Announces new local settings: every value that differs from the last announcement is sent (returns to protocol
   ;; defaults included), and SETTINGS_ENABLE_CONNECT_PROTOCOL never goes back from 1 to 0. They take effect
@@ -1488,7 +1536,7 @@
       (let* ((prev (last-sent c))
              (s1 (settings-sane s0))
              (s (h2settings-with-enable-connect-protocol s1 (_cu/imax (h2settings-enable-connect-protocol s1) (h2settings-enable-connect-protocol prev))))
-             (pend (append (h2conn-pending c) (list s))))
+             (pend (pendq-push (h2conn-pending c) s)))
         (cons (refresh-local c (h2conn-acked c) pend) (fr/h2-encode-settings (settings-diff prev s (h2conn-server c)))))))
 
   ;; Server push: promises stream `promised` (the next even identifier) on peer stream sid with request fields
