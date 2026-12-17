@@ -1,0 +1,16 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Regression test: user shadowing of `at` must not corrupt local `let` binders inside
+;; embedded stdlib helpers such as `xa-std-cmp-pair` invoked by `xa-std-sort-keys` on
+;; pair keys sharing a car.
+
+;; User override of `at` returning -444.
+(def at (v i)
+  -444)
+
+;; Verify user `(at ...)` calls invoke the override while `xa-std-sort-keys` sorts same-car pairs accurately.
+(def main ()
+  (list (at #(7 8 9) 1)
+        (xa-std-sort-keys (list (cons 1 10) (cons 1 20) (cons 1 30)))
+        (xa-std-sort-keys (list (cons 1 30) (cons 1 20) (cons 1 10)))
+        (xa-std-sort-keys (list (cons 1 "a") (cons 1 "b") (cons 1 "c")))
+        (xa-std-sort-keys (list (cons 1 "c") (cons 1 "a") (cons 1 "b")))))

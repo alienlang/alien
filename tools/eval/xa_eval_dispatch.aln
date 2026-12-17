@@ -53,6 +53,7 @@
     (list-head-or (xae-b-list-head-or arg-vals genv))
     (try-parse-lisp (xae-b-try-parse-lisp arg-vals genv))
     (xa-std-parse-lisp-try (xae-b-xa-std-parse-lisp-try arg-vals genv))
+    (xa-std-sort-keys (xae-b-xa-std-sort-keys arg-vals genv))
     (futurep (xae-b-futurep arg-vals genv))
     ((vec-append vec-push vec-sub vec-take vec-drop vec-tail)
      (xae-t21-dispatch bname arg-vals genv))
@@ -568,7 +569,7 @@
                  f64 f64->int f64->str f64p f64+ f64- f64* f64/ f64sqrt f64-floor f64-ceil f64-trunc f64< f64> f64=
                  f64-fma f32-fma f16-bits->f32 f32->f16-bits
                  pvec-empty pvecp pvec-len pvec-ref pvec-set pvec-push
-                 xa-pvec-ok-p xa-pvec-len xa-pvec-ref xa-std-parse-lisp-try
+                 xa-pvec-ok-p xa-pvec-len xa-pvec-ref xa-std-parse-lisp-try xa-std-sort-keys
                  map len at put str sym int cat sub byte xa-try get has del
                  map-get-or get-or vec-get-or pvec-get-or list-head-or try-parse-lisp
                  ffi-null-ptr ffi-ptr-null?

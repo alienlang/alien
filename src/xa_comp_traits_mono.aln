@@ -1941,11 +1941,10 @@
         (xa-prep-shadow-names (cdr forms) acc)))))
 
 ;; Tests whether the byte following a candidate builtin name in stdlib source text is a Lisp token delimiter.
-(def- xa-prep-delim-p (txt e)
+(def xa-prep-delim-p (txt e)
   (if (>= e (len txt))
     t
-    (let ((c (char-code-at txt e)))
-      (or (equal c 32) (equal c 10) (equal c 41) (equal c 9)))))
+    (xa-std-is-delim (char-code-at txt e))))
 
 ;; Rewrites all call-position occurrences of `(<builtin>` in embedded-stdlib source text to `(__xa_b_<builtin>`.
 (def- xa-prep-rename-loop (txt pat pos acc)
@@ -1979,13 +1978,15 @@
 (def xa-extern-c-p (nm st)
   (and (not (null st)) (xa-sb-has-p " ?has_extern_c" st) (xa-sb-has-p (cat " ?extern_c:" nm) st)))
 
-;; Literal substring replacement loop used to rewrite `(apply vec ` to `(apply __xa_b_vec ` in embedded stdlib text.
-(def- xa-prep-rename-sub-loop (txt pat rep pos acc)
+;; Delimiter-checked substring replacement loop used to rewrite `(apply vec` (space or `(`) to `(apply __xa_b_vec` in embedded stdlib text.
+(def xa-prep-rename-sub-loop (txt pat rep pos acc)
   (let ((p (string-find txt pat pos)))
     (if (< p 0)
       (xa-join-rev (cons (sub txt pos (len txt)) acc))
       (let ((e (+ p (len pat))))
-        (xa-prep-rename-sub-loop txt pat rep e (cons rep (cons (sub txt pos p) acc)))))))
+        (if (xa-prep-delim-p txt e)
+          (xa-prep-rename-sub-loop txt pat rep e (cons rep (cons (sub txt pos p) acc)))
+          (xa-prep-rename-sub-loop txt pat rep e (cons (sub txt pos e) acc)))))))
 
 ;; Returns parsed embedded-stdlib forms, reparsing with `__xa_b_` aliases only when user code shadows a builtin.
 (def xa-prep-std-forms (expanded)
@@ -1998,7 +1999,7 @@
              (xa-std-embedded-forms)
              (let* ((txt0 (xa-std-embedded-text))
                     (txt1 (if (xa-str-in-list-p "vec" names)
-                            (xa-prep-rename-sub-loop txt0 "(apply vec " "(apply __xa_b_vec " 0 nil)
+                            (xa-prep-rename-sub-loop txt0 "(apply vec" "(apply __xa_b_vec" 0 nil)
                             txt0)))
                (xa-std-parse-lisp (xa-prep-rename-all txt1 names))))))
     (cons (list '__xa_std_begin) (xa-append-fast std0 (list (list '__xa_std_end))))))
