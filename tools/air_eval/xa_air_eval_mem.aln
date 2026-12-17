@@ -1861,6 +1861,10 @@
        (let ((iv (f64->int fv)))
          (values t (list (if (xaire-fixnum-p iv) iv (xaire-wrap-arena iv astk)))))))))
 
+;; Host wrapper for `rt_w1d_u8_vec_make_uninit(n)`: allocates zero-filled u8-vec (equivalent after proven overwrite).
+(def- xaire-u8-vec-make-uninit (n)
+  (u8-vec-make n 0))
+
 ;; Resolve packed-vector, slice and builder entries to the trusted host builtins and their arities.
 (def xaire-packed-rt-spec ((rname str))
   (case rname
@@ -1904,6 +1908,7 @@
     ("rt_b_i32_vec_add" (cons 2 i32-vec-add))
     ("rt_b_u8_vec_from_list" (cons 1 u8-vec-from-list))
     ("rt_b_u8_vec_make" (cons 2 u8-vec-make))
+    ("rt_w1d_u8_vec_make_uninit" (cons 1 xaire-u8-vec-make-uninit))
     ("rt_b_u8_vecp" (cons 1 u8-vecp))
     ("rt_b_u8_vec_len" (cons 1 u8-vec-len))
     ("rt_b_u8_vec_ref" (cons 2 u8-vec-ref))
