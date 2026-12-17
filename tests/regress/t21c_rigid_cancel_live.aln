@@ -616,6 +616,81 @@
       (rej-p "sort_rev" sort-sys "length mismatch: (+ a b) vs 5")
       (rej-p "z0_bud" z0-sys "length mismatch"))))
 
+;; Pins opposite-sign proportional duplicate deduplication and order-invariant handling of
+;; declared lengths whose partially substituted constant exceeds `2^20` (unification, absorption, invariant
+;; container equality, union replay, and underdetermined diagnostics).
+(def- run-over-budget-and-sign-pins () -> (list bool) (!io !fs !exec)
+  (let* ((pn-r "(e0 (i64-vec (+ (* 10 a0) (* 9 a1))))")
+         (pn-k "(e1 (i64-vec (- 10000 (+ (* 10000 a0) (* 9000 a1)))))")
+         (an-r "(i64-vec-make 10 0)")
+         (an-k "(i64-vec-make 0 0)")
+         (mk-ob-sys
+           (lambda ((xb-first bool) (bval str) (xval str)) -> str
+             (let ((fps (if xb-first "(ua (i64-vec a)) (ub (i64-vec b)) (xb (i64-vec b)) (x (i64-vec (- (+ 2 (* 2 b)) (* 2 a))))"
+                          "(ua (i64-vec a)) (ub (i64-vec b)) (x (i64-vec (- (+ 2 (* 2 b)) (* 2 a)))) (xb (i64-vec b))"))
+                   (cas (if xb-first (cat "ua ub (i64-vec-make " bval " 0) (i64-vec-make " xval " 0)")
+                          (cat "ua ub (i64-vec-make " xval " 0) (i64-vec-make " bval " 0)"))))
+               (cat "(def- (f a b) (" fps ") -> i64 (i64-vec-len x))\n"
+                 "(def- go (ua ub) -> i64 (f " cas "))\n(def main () -> i64 0)\n"))))
+         (mk-abs
+           (lambda ((xb-first bool)) -> str
+             (let ((fps (if xb-first
+                          "(xb (i64-vec b)) (ux (pair (i64-vec (- (+ 2 (* 2 b)) (* 2 a))) i64)) (py (pair (i64-vec (+ a c)) i64))"
+                          "(ux (pair (i64-vec (- (+ 2 (* 2 b)) (* 2 a))) i64)) (xb (i64-vec b)) (py (pair (i64-vec (+ a c)) i64))"))
+                   (cas (if xb-first "(i64-vec-make 600000 0) ux (cons (i64-vec-make 700000 0) 0)"
+                          "ux (i64-vec-make 600000 0) (cons (i64-vec-make 700000 0) 0)")))
+               (cat "(def- (f a b c) (" fps ") -> i64 (cdr py))\n"
+                 "(def- go (ux) -> i64 (f " cas "))\n(def main () -> i64 0)\n"))))
+         (mk-inv-pid
+           (lambda ((len2 str)) -> str
+             (cat "(def- (same X) ((p (pid X)) (q (pid X))) -> i64 0)\n"
+               "(def- (h a b) ((ua (i64-vec a)) (xb (i64-vec b))"
+               " (f (fn ((pid (i64-vec (- (+ 2 (* 2 b)) (* 2 a)))) (pid (i64-vec " len2 "))) i64))) -> i64 0)\n"
+               "(def- go (ua) -> i64 (h ua (i64-vec-make 600000 0) same))\n(def main () -> i64 0)\n")))
+         (ud-src
+           (cat "(def- (f a b c) ((xb (i64-vec b))"
+             " (p (pair (i64-vec (- (+ 2 (* 2 b)) (+ (* 2 a) (* 2 c)))) i64))) -> i64 (cdr p))\n"
+             "(def main () -> i64 (f (i64-vec-make 600000 0) (cons (i64-vec-make 0 0) 0)))\n"))
+         (replay-src
+           (cat "(def- (same2 X) ((x X) (y X)) -> i64 0)\n"
+             "(def- (f a b c) ((ua (i64-vec a)) (xb (i64-vec b))"
+             " (g (or (pair (fn ((i64-vec (- (+ 2 (* 2 b)) (* 2 a))) (i64-vec (- (+ 2 (* 2 b)) (* 2 a)))) i64) (i64-vec c))"
+             " (pair (fn ((i64-vec c) (i64-vec c)) i64) (i64-vec (+ c 5))))) (xc (i64-vec c))) -> i64 0)\n"
+             "(def- go (ua) -> i64 (f ua (i64-vec-make 600000 0) (cons same2 (i64-vec-make 10 0)) (i64-vec-make 10 0)))\n"
+             "(def main () -> i64 0)\n"))
+         (same2-ne-src
+           (cat "(def- (same2 X) ((x X) (y X)) -> i64 0)\n"
+             "(def- (f a b) ((ua (i64-vec a)) (xb (i64-vec b))"
+             " (g (fn ((i64-vec (- (+ 2 (* 2 b)) (* 2 a))) (i64-vec (- (+ 4 (* 2 b)) (* 2 a)))) i64))) -> i64 0)\n"
+             "(def- go (ua) -> i64 (f ua (i64-vec-make 600000 0) same2))\n(def main () -> i64 0)\n"))
+         (mk-nilopt
+           (lambda ((xb-first bool)) -> str
+             (let ((fps (if xb-first
+                          "(xb (i64-vec b)) (o (pair (? (i64-vec (- (+ 2 (* 2 b)) (* 2 a)))) i64)) (p (pair (i64-vec (+ a c)) i64))"
+                          "(o (pair (? (i64-vec (- (+ 2 (* 2 b)) (* 2 a)))) i64)) (xb (i64-vec b)) (p (pair (i64-vec (+ a c)) i64))"))
+                   (cas (if xb-first "(i64-vec-make 600000 0) (cons nil 0) (cons (i64-vec-make 700000 0) 0)"
+                          "(cons nil 0) (i64-vec-make 600000 0) (cons (i64-vec-make 700000 0) 0)")))
+               (cat "(def- (f a b c) (" fps ") -> i64 (cdr p))\n"
+                 "(def main () -> i64 (f " cas "))\n")))))
+    (list
+      (rej-p "pdup_neg_rf" (mk-pdup-sys (cat pn-r " " pn-k) (cat an-r " " an-k)) "length mismatch")
+      (rej-p "pdup_neg_kf" (mk-pdup-sys (cat pn-k " " pn-r) (cat an-k " " an-r)) "length mismatch")
+      (chk-ok-p "ob_ok_xb_x" (funcall mk-ob-sys t "600000" "0"))
+      (chk-ok-p "ob_ok_x_xb" (funcall mk-ob-sys nil "600000" "0"))
+      (rej-p "ob_odd_xb_x" (funcall mk-ob-sys t "600000" "1") "length mismatch")
+      (rej-p "ob_odd_x_xb" (funcall mk-ob-sys nil "600000" "1") "length mismatch")
+      (rej-p "ob_sol_xb_x" (funcall mk-ob-sys t "1048576" "0") "exceeds the length budget")
+      (rej-p "ob_sol_x_xb" (funcall mk-ob-sys nil "1048576" "0") "exceeds the length budget")
+      (chk-ok-p "ob_abs_xb_ux" (funcall mk-abs t))
+      (chk-ok-p "ob_abs_ux_xb" (funcall mk-abs nil))
+      (chk-ok-p "ob_pid_same" (funcall mk-inv-pid "(- (+ 2 (* 2 b)) (* 2 a))"))
+      (rej-p "ob_pid_diff" (funcall mk-inv-pid "(- (+ 4 (* 2 b)) (* 2 a))") "argument to h expected")
+      (rej-p "ob_underdet" ud-src "cannot solve (- (+ 2 (* 2 b)) (+ (* 2 a) (* 2 c))) = 0")
+      (chk-ok-p "ob_replay_eq" replay-src)
+      (rej-p "ob_same2_ne" same2-ne-src "length mismatch")
+      (chk-ok-p "ob_nilopt_xb" (funcall mk-nilopt t))
+      (chk-ok-p "ob_nilopt_o" (funcall mk-nilopt nil)))))
+
 ;; Pins argument-order independence past 16 components/pivots, >8 bound components, shared-rigid ordering,
 ;; valid 20-component and 67/100-var open-chain systems, unit-2 odd-cycle rejection, and dense 64-pivot budget cap.
 (def- run-budget-and-order-checks () -> (list bool) (!io !fs !exec)
@@ -640,7 +715,8 @@
       (rej-p "dcfirst" (mk-m1-dense-cycle 140 t)   "length mismatch"))
     (append (run-perm-and-overflow-checks)
       (append (run-seal-and-subkids-checks)
-        (append (run-cap-hub-z0-and-walker-checks) (run-prop-dup-and-mutant-pins))))))
+        (append (run-cap-hub-z0-and-walker-checks)
+          (append (run-prop-dup-and-mutant-pins) (run-over-budget-and-sign-pins)))))))
 
 ;; Entry point pinning all rigid-cancellation contradictions and a consistent caller-symbolic case.
 (def main () -> (list bool) (!io !fs !exec)
