@@ -869,23 +869,7 @@
 
 ;; Return the exact signature allowlist matching every (routine ...) in xa-acr-par-forms.
 (def xa-acr-par-expected-sigs ()
-  (list
-    (list "rt_acr_par_spawn_green" (list "val") (list "i64"))
-    (list "rt_acr_par_fut_worker" nil (list "val"))
-    (list "rt_acr_par_owner_key" nil (list "i64"))
-    (list "rt_acr_par_can_cache" (list "i64" "i64") (list "i64"))
-    (list "rt_acr_par_cache_and_free" (list "val" "val" "i64" "i64") (list "val"))
-    (list "rt_acr_par_run_chunk_entry" nil (list "val"))
-    (list "rt_acr_par_slice_vec" (list "val" "i64" "i64") (list "val"))
-    (list "rt_acr_future" (list "val") (list "val"))
-    (list "rt_acr_force" (list "val") (list "val"))
-    (list "rt_acr_pmap_vec" (list "val" "val") (list "val"))
-    (list "rt_acr_pmap" (list "val" "val") (list "val"))
-    (list "rt_acr_pfold" (list "val" "val" "val" "val") (list "val"))
-    (list "rt_acr_pfold_par" (list "val" "val" "val" "val" "i64" "i64") (list "val"))
-    (list "rt_acr_pfold_group_entry" nil (list "val"))
-    (list "rt_acr_pfold_chunk_inline" (list "val" "val" "val" "val" "i64" "i64" "i64") (list "val"))
-    (list "rt_acr_par_run" (list "val") (list "val"))))
+  (xa-acr-parse-sigs "rt_acr_par_spawn_green:v:i rt_acr_par_fut_worker::v rt_acr_par_owner_key::i rt_acr_par_can_cache:ii:i rt_acr_par_cache_and_free:vvii:v rt_acr_par_run_chunk_entry::v rt_acr_par_slice_vec:vii:v rt_acr_future:v:v rt_acr_force:v:v rt_acr_pmap_vec:vv:v rt_acr_pmap:vv:v rt_acr_pfold:vvvv:v rt_acr_pfold_par:vvvvii:v rt_acr_pfold_group_entry::v rt_acr_pfold_chunk_inline:vvvviii:v rt_acr_par_run:v:v"))
 
 ;;; ============================================================================
 ;;; 4. Builtin Closure Map & Self-Test Export

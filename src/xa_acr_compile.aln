@@ -1471,27 +1471,7 @@
 
 ;; Return the exact signature allowlist matching xa-acr-lib-forms.
 (def xa-acr-lib-expected-sigs ()
-  (list
-    (list "rt_acr_lib_spawn_tc" (list "i64" "i64" "i64" "i64") (list "i64"))
-    (list "rt_acr_lib_thr_forget" nil nil)
-    (list "rt_acr_lib_track" (list "i64" "i64") nil)
-    (list "rt_acr_lib_bump_wake" (list "i64") nil)
-    (list "rt_acr_lib_wake_all" nil nil)
-    (list "rt_acr_lib_stop_threads" nil (list "i64"))
-    (list "rt_acr_lib_free_shards" (list "i64" "i64") nil)
-    (list "rt_acr_lib_free_reactor" nil nil)
-    (list "rt_acr_lib_zero_words" (list "i64" "i64") nil)
-    (list "rt_acr_lib_drain_cap_list" (list "i64") nil)
-    (list "rt_acr_lib_drain_old_mags" (list "i64") nil)
-    (list "rt_acr_lib_drain_nur_mags" (list "i64") nil)
-    (list "rt_acr_lib_free_sched" nil nil)
-    (list "rt_acr_lib_reset_sched" nil nil)
-    (list "rt_acr_lib_precheck" nil (list "i64"))
-    (list "rt_acr_lib_teardown" nil (list "i64"))
-    (list "rt_acr_lib_live_p" nil (list "i64"))
-    (list "rt_acr_lib_init_rollback" (list "i64") (list "i64"))
-    (list "rt_acr_lib_shutdown_poisoned" nil (list "i64"))
-    (list "rt_acr_lib_shutdown" nil (list "i64"))))
+  (xa-acr-parse-sigs "rt_acr_lib_spawn_tc:iiii:i rt_acr_lib_thr_forget:: rt_acr_lib_track:ii: rt_acr_lib_bump_wake:i: rt_acr_lib_wake_all:: rt_acr_lib_stop_threads::i rt_acr_lib_free_shards:ii: rt_acr_lib_free_reactor:: rt_acr_lib_zero_words:ii: rt_acr_lib_drain_cap_list:i: rt_acr_lib_drain_old_mags:i: rt_acr_lib_drain_nur_mags:i: rt_acr_lib_free_sched:: rt_acr_lib_reset_sched:: rt_acr_lib_precheck::i rt_acr_lib_teardown::i rt_acr_lib_live_p::i rt_acr_lib_init_rollback:i:i rt_acr_lib_shutdown_poisoned::i rt_acr_lib_shutdown::i"))
 
 ;; Object td: x86-64-linux and aarch64-linux ACR objects use the tc-r15/pthread runtime; library objects lead with "acr-lib".
 (def xa-acr-lib-td (td lib-p)
