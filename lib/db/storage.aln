@@ -618,8 +618,7 @@
                           (st/dbengine-history eng0))
                     nil))
            (min-ret (if has-leases (st/dbengine-min-retained-tx eng0) ntx))
-           (eng-c (st/make-dbengine pub-snap hist1 min-ret leases (st/dbengine-next-lease-id eng0) nil maxr))
-           (eng1 (if has-leases (st/db-prune-history eng-c) eng-c))
+           (eng1 (st/make-dbengine pub-snap hist1 min-ret leases (st/dbengine-next-lease-id eng0) nil maxr))
            (mode (diskdb-mode ddb)))
       (match mode
         (DurableMemory (DiskTxnOk (ddb-with ddb eng1 (diskdb-epoch ddb) 0 (NO-FD)) t))
