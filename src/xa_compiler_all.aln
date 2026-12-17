@@ -220192,30 +220192,33 @@ BJ U2 ^ !BJ0 xA8w
          ((or (fx= op 18) (fx= op 20)) (xa-be-x64-r2s-prologue (cdr xs) t (fx+ off 8)))
          ((and (fx= op 12) (equal (nth 1 ins) 4) (numberp (nth 2 ins)) (fx> (nth 2 ins) 0))
           (xa-be-x64-r2s-prologue (cdr xs) t (fx+ off (nth 2 ins))))
-         ((or (and (fx= op 3) (equal (nth 1 ins) 4))
-              (and (fx= op 4) (not (equal (nth 1 ins) 4)) (not (equal (nth 1 ins) 5))))
+         ((or (and (fx= op 3) (equal (nth 1 ins) 4)) (and (fx= op 4) (not (equal (nth 1 ins) 4)) (not (equal (nth 1 ins) 5)))
+              (and (fx= op 0) (stringp (nth 1 ins)) (fx>= (len (nth 1 ins)) 5) (string-eq-at (nth 1 ins) 0 "xdbg_")))
           (xa-be-x64-r2s-prologue (cdr xs) t off))
          (t (if (fx> off 128) (cons off xs) nil)))))))
 
+;; Skip zero-byte `xdbg_*` statement marker labels inserted under `-g` so `-O2` and `-O2 -g` codegen match.
+(def- xa-be-x64-r2s-skip-dbg (xs)
+  (if (and (pairp xs) (pairp (car xs)) (fx= (car (car xs)) 0) (stringp (nth 1 (car xs)))
+           (fx>= (len (nth 1 (car xs))) 5) (string-eq-at (nth 1 (car xs)) 0 "xdbg_"))
+    (xa-be-x64-r2s-skip-dbg (cdr xs)) xs))
 ;; True when `body` preserves `rsp == rbp - frame-off` and never writes `rbp` (5) or `rsp` (4) outside
 ;; balanced same-block `sub/add rsp, K` call-arg windows and verified epilogues `(1 4 5); (19 5); (ret|ext-jmp)`.
 (def- xa-be-x64-r2s-body-ok (xs (delta i64))
   (if (null xs) (fx= delta 0)
     (let* ((ins (car xs)) (op (if (pairp ins) (car ins) -1)))
       (cond
-        ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60))
-         (if (fx= delta 0) (xa-be-x64-r2s-body-ok (cdr xs) 0) nil))
+        ((and (fx= op 0) (stringp (nth 1 ins)) (fx>= (len (nth 1 ins)) 5) (string-eq-at (nth 1 ins) 0 "xdbg_")) (xa-be-x64-r2s-body-ok (cdr xs) delta))
+        ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60)) (if (fx= delta 0) (xa-be-x64-r2s-body-ok (cdr xs) 0) nil))
         ((and (fx= op 9) (or (not (stringp (nth 1 ins))) (xa-be-x64-peep-local-lbl-p (nth 1 ins)))) nil)
         ((equal ins '(1 4 5))
-         (let* ((r1 (cdr xs)) (r2 (if (pairp r1) (cdr r1) nil))
+         (let* ((r1 (xa-be-x64-r2s-skip-dbg (cdr xs))) (r2 (if (pairp r1) (xa-be-x64-r2s-skip-dbg (cdr r1)) nil))
                 (t2 (if (pairp r2) (car r2) nil)) (op2 (if (pairp t2) (car t2) -1)))
            (if (and (fx= delta 0) (pairp r1) (equal (car r1) '(19 5))
                     (or (fx= op2 21) (and (or (fx= op2 7) (fx= op2 8)) (stringp (nth 1 t2)) (not (xa-be-x64-peep-local-lbl-p (nth 1 t2))))))
              (xa-be-x64-r2s-body-ok (cdr r2) 0) nil)))
-        ((and (fx= op 12) (equal (nth 1 ins) 4) (numberp (nth 2 ins)) (fx> (nth 2 ins) 0))
-         (xa-be-x64-r2s-body-ok (cdr xs) (fx+ delta (nth 2 ins))))
-        ((and (fx= op 11) (equal (nth 1 ins) 4) (numberp (nth 2 ins)) (fx> (nth 2 ins) 0) (fx>= delta (nth 2 ins)))
-         (xa-be-x64-r2s-body-ok (cdr xs) (fx- delta (nth 2 ins))))
+        ((and (fx= op 12) (equal (nth 1 ins) 4) (numberp (nth 2 ins)) (fx> (nth 2 ins) 0)) (xa-be-x64-r2s-body-ok (cdr xs) (fx+ delta (nth 2 ins))))
+        ((and (fx= op 11) (equal (nth 1 ins) 4) (numberp (nth 2 ins)) (fx> (nth 2 ins) 0) (fx>= delta (nth 2 ins))) (xa-be-x64-r2s-body-ok (cdr xs) (fx- delta (nth 2 ins))))
         ((or (fx= op 18) (fx= op 19) (fx= op 20) (fx= op 72) (fx= op 183) (fx= op 184) (fx= op 268)) nil)
         ((and (pairp (cdr ins)) (or (equal (nth 1 ins) 4) (equal (nth 1 ins) 5))
               (not (or (fx= op 3) (fx= op 10) (fx= op 13) (fx= op 22) (fx= op 28) (fx= op 39)
@@ -220253,8 +220256,7 @@ BJ U2 ^ !BJ0 xA8w
   (if (or (xa-be-x64-fr-frameless-p fr) (fx<= (xa-be-x64-fr-tot-bytes fr) 128)) ir
     (let ((pr (xa-be-x64-r2s-prologue ir nil 0)))
       (if (or (null pr) (fx<= (car pr) 128) (not (xa-be-x64-r2s-body-ok (cdr pr) 0))) ir
-        (let ((rw (xa-be-x64-r2s-rw (cdr pr) (car pr) 0 nil nil)))
-          (if (cdr rw) (xa-be-x64-r2s-join ir (cdr pr) (car rw) nil) ir))))))
+        (let ((rw (xa-be-x64-r2s-rw (cdr pr) (car pr) 0 nil nil))) (if (cdr rw) (xa-be-x64-r2s-join ir (cdr pr) (car rw) nil) ir))))))
 
 ;; Track the lowest negative `[rbp + disp]` offset referenced by `ins` (starting from `cur <= limit0`),
 ;; returning `'bail` if `ins` computes an address below `limit0` (`lea`), has a non-numeric `rbp` disp, or uses `[rbp + idx]`.
@@ -224327,18 +224329,16 @@ BJ U2 ^ !BJ0 xA8w
                              (and noguard-p (xa-be-x64-fn-has-vol-p blks 0 (xa-air-v-nblks blks))))))
                (if (and noguard-p (not (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "opt-size")))
                  (xa-be-x64-align-backedge-loops (xa-be-x64-tail-merge-mov-tramp (xa-be-x64-strip-dead-push-pop ir-pp)))
-                 ir-pp)))))
-    (xa-dws-x64-finish-fn
-      (let ((ir-fin (xa-be-x64-guard-sink ir-clean (cdr fx-res))))
-        (if (or isr-p leaf-cabi-p) ir-fin
-          (let ((ir-pk (xa-be-x64-pack-nil-runs ir-fin)))
-            (if (xa-air-ra-blocks-have-handler-p blks 0 (xa-air-v-nblks blks))
-              ir-pk
-              (xa-be-x64-rbp-to-rsp-disp8 ir-pk fr)))))
-      dbg-m fn-lbl air-l-fn loc-map vmap fr
-      (not (eq ir-rcs ir-peep))
-      (and (not (xa-be-x64-fr-counted-p fr)) (not (xa-be-x64-fr-frameless-p fr)) (not (eq ir-clean0 ir-dead)))
-      (cdr fx-res))))
+                 ir-pp))))
+         (ir-fin (xa-be-x64-guard-sink ir-clean (cdr fx-res)))
+         (ir-pk (if (or isr-p leaf-cabi-p) ir-fin (xa-be-x64-pack-nil-runs ir-fin)))
+         (dws (xa-dws-x64-finish-fn ir-pk dbg-m fn-lbl air-l-fn loc-map vmap fr
+                (not (eq ir-rcs ir-peep))
+                (and (not (xa-be-x64-fr-counted-p fr)) (not (xa-be-x64-fr-frameless-p fr)) (not (eq ir-clean0 ir-dead)))
+                (cdr fx-res))))
+    (if (or isr-p leaf-cabi-p (xa-air-ra-blocks-have-handler-p blks 0 (xa-air-v-nblks blks)))
+      dws
+      (cons (xa-be-x64-rbp-to-rsp-disp8 (car dws) fr) (cdr dws)))))
 
 ;; Split a counted frame's IR at the end of its prologue: entry labels, optional stack guard, push rbp,
 ;; mov rbp, rsp, push-i N-TOT, the saved-root pushes ROOTS, exactly N-TOT - |ROOTS| nil pushes, then an optional
@@ -467408,29 +467408,29 @@ BJ U2 ^ !BJ0 xA8w
 ;; Parse contiguous x86-64 canonical prologue starting at `(18 5) (1 5 4)` with NO interior labels.
 ;; Records exact `[rbp + off]` save slot per callee-saved register; forbids any `push` after `sub rsp, N`
 ;; and requires every prologue store strictly below saved `rbp` (`off <= -8`) and disjoint from prior slots.
-(def- xa-obj-fs-x64-parse-prol-saves (xs slot-m s-offs push-off sub-seen)
+(def- xa-obj-fs-x64-parse-prol-saves (xs slot-m s-offs push-off sub-seen (foff i64))
   (if (null xs)
-    (list slot-m s-offs nil)
+    (list slot-m s-offs nil foff)
     (let* ((ins (car xs)) (op (if (pairp ins) (car ins) -1)))
       (cond
         ((and (not sub-seen) (fx= op 20) (not (xa-obj-fs-off-hits-slot-p push-off s-offs)))
-         (xa-obj-fs-x64-parse-prol-saves (cdr xs) slot-m (cons push-off s-offs) (fx- push-off 8) nil))
+         (xa-obj-fs-x64-parse-prol-saves (cdr xs) slot-m (cons push-off s-offs) (fx- push-off 8) nil (fx+ foff 8)))
         ((and (not sub-seen) (fx= op 18) (not (xa-obj-fs-off-hits-slot-p push-off s-offs)))
          (xa-obj-fs-x64-parse-prol-saves (cdr xs) (put slot-m (nth 1 ins) push-off)
-           (cons push-off s-offs) (fx- push-off 8) nil))
-        ((and (fx= op 12) (equal (nth 1 ins) 4))
-         (xa-obj-fs-x64-parse-prol-saves (cdr xs) slot-m s-offs push-off t))
+           (cons push-off s-offs) (fx- push-off 8) nil (fx+ foff 8)))
+        ((and (fx= op 12) (equal (nth 1 ins) 4) (numberp (nth 2 ins)) (fx> (nth 2 ins) 0))
+         (xa-obj-fs-x64-parse-prol-saves (cdr xs) slot-m s-offs push-off t (fx+ foff (nth 2 ins))))
         ((and (fx= op 3) (equal (nth 1 ins) 5) (xa-obj-fs-x64-csave-p (nth 3 ins))
               (numberp (nth 2 ins)) (fx<= (nth 2 ins) -8)
               (not (xa-obj-fs-off-hits-slot-p (nth 2 ins) s-offs)))
          (xa-obj-fs-x64-parse-prol-saves (cdr xs) (put slot-m (nth 3 ins) (nth 2 ins))
-           (cons (nth 2 ins) s-offs) push-off sub-seen))
-        (t (list slot-m s-offs xs))))))
+           (cons (nth 2 ins) s-offs) push-off sub-seen foff))
+        (t (list slot-m s-offs xs foff))))))
 
 (def- xa-obj-fs-x64-parse-prol (fr)
   (if (and (pairp fr) (pairp (cdr fr))
            (equal (car fr) (list 18 5)) (equal (nth 1 fr) (list 1 5 4)))
-    (xa-obj-fs-x64-parse-prol-saves (cdr (cdr fr)) (map) nil -8 nil)
+    (xa-obj-fs-x64-parse-prol-saves (cdr (cdr fr)) (map) nil -8 nil 0)
     nil))
 
 ;; Walk backwards from epilogue teardown; first-seen (last-before-ret) load per register is its final architectural value.
@@ -467481,15 +467481,15 @@ BJ U2 ^ !BJ0 xA8w
 ;; 2-state CFG frame proof for x86-64 helpers: every reachable block has a unique frame state (`'pre` or `'framed`).
 ;; Pre-frame blocks may not write callee-saved GPRs or call; entering canonical prologue transitions `'pre -> 'framed`;
 ;; framed blocks preserve `rbp` and saved `[rbp+off]` slots immutably, allow `call` only to `need`, and restore exact slots on exit.
-(def- xa-obj-fs-x64-blk-step (xs st slot-m s-offs code-ok need prev succs)
+(def- xa-obj-fs-x64-blk-step (xs st slot-m s-offs (foff i64) code-ok need prev succs)
   (if (null xs)
-    (list t st slot-m s-offs succs)
+    (list t st slot-m s-offs succs foff)
     (let* ((ins (car xs)) (op (if (pairp ins) (car ins) -1)))
       (if (and (eq st 'pre) (equal ins (list 18 5)))
         (let ((pr (xa-obj-fs-x64-parse-prol xs)))
           (if (null pr)
             (list nil "non-canonical x86-64 prologue")
-            (xa-obj-fs-x64-blk-step (nth 2 pr) 'framed (nth 0 pr) (nth 1 pr) code-ok need nil succs)))
+            (xa-obj-fs-x64-blk-step (nth 2 pr) 'framed (nth 0 pr) (nth 1 pr) (nth 3 pr) code-ok need nil succs)))
         (let* ((ctl (xa-obj-fs-x64-ctl-target ins))
                (dat (xa-obj-fs-x64-data-target ins))
                (dst (xa-obj-fs-x64-dst-reg ins))
@@ -467499,11 +467499,18 @@ BJ U2 ^ !BJ0 xA8w
                (is-tail (and is-jmp (stringp ctl) (has need ctl)))
                (is-exit (or (fx= op 21) is-tail))
                (is-store (or (fx= op 3) (fx= op 39) (fx= op 142) (fx= op 144)))
-               ;; Pure-scalar helpers may ONLY store to local `[rbp + off]` spill slots strictly below saved `rbp`/`rip` and disjoint from `s-offs`.
+               ;; Pure-scalar helpers may ONLY store to local `[rbp+off]` (`off <= -8`) or fixed-rsp `[rsp+disp]`
+               ;; (`0 <= disp`, resolved to `[rbp + disp - foff] <= -8`) spill slots disjoint from `s-offs`.
+               (eff-off (if (and is-store (eq st 'framed) (numberp (nth 2 ins)))
+                          (cond
+                            ((equal (nth 1 ins) 5) (nth 2 ins))
+                            ((and (equal (nth 1 ins) 4) (fx> foff 0) (fx>= (nth 2 ins) 0))
+                             (fx- (nth 2 ins) foff))
+                            (t nil))
+                          nil))
                (bad-store (and is-store
-                               (or (not (eq st 'framed)) (not (equal (nth 1 ins) 5))
-                                   (not (numberp (nth 2 ins))) (fx> (nth 2 ins) -8)
-                                   (xa-obj-fs-off-hits-slot-p (nth 2 ins) s-offs))))
+                               (or (null eff-off) (fx> eff-off -8)
+                                   (xa-obj-fs-off-hits-slot-p eff-off s-offs))))
                (is-epil-mov-rsp (and (eq st 'framed) (equal ins (list 1 4 5)) (pairp (cdr xs))
                                      (equal (car (cdr xs)) (list 19 5))))
                (is-epil-pop (and (eq st 'framed) (equal ins (list 19 5)) (pairp (cdr xs))
@@ -467534,27 +467541,27 @@ BJ U2 ^ !BJ0 xA8w
                       (t nil))))
           (cond
             ((not (null err)) (list nil (cat err " in " (str ins))))
-            (is-exit (list t st slot-m s-offs succs))
-            ((and is-jmp (not (null ctl))) (list t st slot-m s-offs (cons (list ctl st slot-m s-offs) succs)))
+            (is-exit (list t st slot-m s-offs succs foff))
+            ((and is-jmp (not (null ctl))) (list t st slot-m s-offs (cons (list ctl st slot-m s-offs foff) succs) foff))
             ((and is-jcc (not (null ctl)))
-             (xa-obj-fs-x64-blk-step (cdr xs) st slot-m s-offs code-ok need (cons ins prev)
-               (cons (list ctl st slot-m s-offs) succs)))
-            (t (xa-obj-fs-x64-blk-step (cdr xs) st slot-m s-offs code-ok need (cons ins prev) succs))))))))
+             (xa-obj-fs-x64-blk-step (cdr xs) st slot-m s-offs foff code-ok need (cons ins prev)
+               (cons (list ctl st slot-m s-offs foff) succs)))
+            (t (xa-obj-fs-x64-blk-step (cdr xs) st slot-m s-offs foff code-ok need (cons ins prev) succs))))))))
 
 (def- xa-obj-fs-x64-cfg-audit (wl bmap nmap code-ok need seen)
   (if (null wl)
     (cons t seen)
-    (let* ((it (car wl)) (lbl (nth 0 it)) (st (nth 1 it)) (sm (nth 2 it)) (so (nth 3 it))
+    (let* ((it (car wl)) (lbl (nth 0 it)) (st (nth 1 it)) (sm (nth 2 it)) (so (nth 3 it)) (fo (nth 4 it))
            (prev (get seen lbl)))
       (cond
         ((not (null prev))
-         (if (and (eq (nth 0 prev) st) (equal (nth 1 prev) sm) (equal (nth 2 prev) so))
+         (if (and (eq (nth 0 prev) st) (equal (nth 1 prev) sm) (equal (nth 2 prev) so) (fx= (nth 3 prev) fo))
            (xa-obj-fs-x64-cfg-audit (cdr wl) bmap nmap code-ok need seen)
            (cons nil (cat "frame-state conflict at block " (str lbl)))))
         ((not (has bmap lbl)) (cons nil (cat "missing local block " (str lbl))))
         (t
          (let* ((ins (get bmap lbl))
-                (r (xa-obj-fs-x64-blk-step ins st sm so code-ok need nil nil)))
+                (r (xa-obj-fs-x64-blk-step ins st sm so fo code-ok need nil nil)))
            (if (null (car r))
              (cons nil (nth 1 r))
              (let* ((ft-p (let ((rv (reverse ins)))
@@ -467562,9 +467569,9 @@ BJ U2 ^ !BJ0 xA8w
                                 (let ((op (if (pairp (car rv)) (car (car rv)) -1)))
                                   (and (not (fx= op 21)) (not (fx= op 7)) (not (fx= op 8)))))))
                     (nxt (if ft-p (get nmap lbl) nil))
-                    (wl1 (if (null nxt) (cdr wl) (cons (list nxt (nth 1 r) (nth 2 r) (nth 3 r)) (cdr wl)))))
+                    (wl1 (if (null nxt) (cdr wl) (cons (list nxt (nth 1 r) (nth 2 r) (nth 3 r) (nth 5 r)) (cdr wl)))))
                (xa-obj-fs-x64-cfg-audit (xa-append-fast (nth 4 r) wl1) bmap nmap code-ok need
-                 (put seen lbl (list st sm so)))))))))))
+                 (put seen lbl (list st sm so fo)))))))))))
 
 (def- xa-obj-fs-x64-strip-loop (xs acc)
   (cond
@@ -467584,8 +467591,12 @@ BJ U2 ^ !BJ0 xA8w
            (bmap (xa-be-x64-leaf-blk-map blks (map)))
            (nmap (xa-be-x64-leaf-next-map blks (map)))
            (ar (if (null b1) (cons nil "empty body")
-                 (xa-obj-fs-x64-cfg-audit (list (list flbl 'pre (map) nil)) bmap nmap code-ok need (map)))))
+                 (xa-obj-fs-x64-cfg-audit (list (list flbl 'pre (map) nil 0)) bmap nmap code-ok need (map)))))
       (if (car ar) (cons t (xa-obj-fs-keep-seen-blks blks (cdr ar) nil nil)) ar))))
+
+;; Public entry point for freestanding helper CFG/store audit tests on synthetic x86-64 MIR.
+(def xa-obj-fs-x64-audit-ir (ir)
+  (car (xa-obj-fs-x64-strip-fn ir (map))))
 
 (def- xa-obj-fs-x64-ext-refs (insts def-m acc)
   (if (null insts)
@@ -485344,7 +485355,7 @@ BJ U2 ^ !BJ0 xA8w
     (let* ((sl (car xs))
            (hit (if a64
                   (xa-dwl-a64-fp-store-p w sl x16o x17o nil)
-                  (xa-dwl-x64-fp-store-p s i end sl nil))))
+                  (xa-dwl-x64-fp-store-p s i end sl nil 0))))
       (xa-dwl-slot-kill-inst (cdr xs) s i end w x16o x17o a64 (if hit acc (cons sl acc))))))
 
 ;; Intersect two ascending integer lists `a` and `b`.
@@ -485787,9 +485798,9 @@ BJ U2 ^ !BJ0 xA8w
         (t (vec i 0 f2f3))))))
 
 ;; True when x86-64 instruction `[i, end)` of `s` may store to frame slot `[rbp + val, rbp + val + 8)`.
-;; When `def-p` is nil (clobber check), unknown/VEX/indexed stores fail closed as t; when `def-p` is t
-;; (defining-store check), only proven overlapping stores to `[rbp + disp]` return t.
-(def xa-dwl-x64-fp-store-p (s i end val def-p)
+;; When `def-p` is nil (clobber check), unknown/VEX/indexed/untracked-`[rsp]` stores fail closed as t; when `def-p` is t
+;; (defining-store check), only proven overlapping stores to `[rbp + disp]` or fixed-rsp `[rsp + disp]` return t.
+(def xa-dwl-x64-fp-store-p (s i end val def-p foff)
   (let* ((pf (xa-dwl-x64-pfx s i end nil))
          (oi (at pf 0))
          (rex (at pf 1))
@@ -485817,7 +485828,7 @@ BJ U2 ^ !BJ0 xA8w
                                     (and (fx= op2 17) (not f2f3)))
                               16
                               8)))
-                   (if is-w (xa-dwl-x64-rbp-hit-p s mi end m rex val sz def-p) nil))))))
+                   (if is-w (xa-dwl-x64-rbp-hit-p s mi end m rex val sz def-p foff) nil))))))
           (t
            (if (fx>= (fx+ oi 1) end)
              nil
@@ -485832,10 +485843,10 @@ BJ U2 ^ !BJ0 xA8w
                               (and (fx>= op 208) (fx<= op 211))
                               (and (or (fx= op 246) (fx= op 247)) (or (fx= g 2) (fx= g 3)))
                               (and (or (fx= op 254) (fx= op 255)) (fx< g 2)))))
-               (if is-w (xa-dwl-x64-rbp-hit-p s mi end m rex val 8 def-p) nil)))))))))
+               (if is-w (xa-dwl-x64-rbp-hit-p s mi end m rex val 8 def-p foff) nil)))))))))
 
-;; True when ModRM `m` at `mi` targets `[rbp + disp]` overlapping `[rbp + val, rbp + val + 8)` with store width `sz`.
-(def xa-dwl-x64-rbp-hit-p (s mi end m rex val sz def-p)
+;; True when ModRM `m` at `mi` targets `[rbp + disp]` or fixed-rsp `[rsp + disp]` overlapping `[rbp + val, rbp + val + 8)`.
+(def xa-dwl-x64-rbp-hit-p (s mi end m rex val sz def-p foff)
   (let ((md (fxshr m 6))
         (rm (fxand m 7)))
     (cond
@@ -485849,18 +485860,34 @@ BJ U2 ^ !BJ0 xA8w
           (let ((d (xa-dwl-s32 s (fx+ mi 1))))
             (and (fx< d (fx+ val 8)) (fx> (fx+ d sz) val))))
          (t nil)))
-      ((and (fx= rm 4) (or (fx= md 1) (fx= md 2)) (fx< (fx+ mi 1) end))
-       (let ((sib (char-code-at s (fx+ mi 1))))
+      ((and (fx= rm 4) (fx< md 3) (fx< (fx+ mi 1) end))
+       (let* ((sib (char-code-at s (fx+ mi 1)))
+              (base (fxand sib 7))
+              (no-idx (and (fx= (fxand rex 2) 0) (fx= (fxand (fxshr sib 3) 7) 4))))
          (cond
-           ((not (fx= (fxand sib 7) 5)) nil)
-           ((not (and (fx= (fxand rex 2) 0) (fx= (fxand (fxshr sib 3) 7) 4)))
-            (not def-p))
-           ((and (fx= md 1) (fx< (fx+ mi 2) end))
-            (let ((d (xa-dwl-s8 (char-code-at s (fx+ mi 2)))))
-              (and (fx< d (fx+ val 8)) (fx> (fx+ d sz) val))))
-           ((and (fx= md 2) (fx< (fx+ mi 5) end))
-            (let ((d (xa-dwl-s32 s (fx+ mi 2))))
-              (and (fx< d (fx+ val 8)) (fx> (fx+ d sz) val))))
+           ((fx= base 5)
+            (cond
+              ((not no-idx) (not def-p))
+              ((and (fx= md 1) (fx< (fx+ mi 2) end))
+               (let ((d (xa-dwl-s8 (char-code-at s (fx+ mi 2)))))
+                 (and (fx< d (fx+ val 8)) (fx> (fx+ d sz) val))))
+              ((and (fx= md 2) (fx< (fx+ mi 5) end))
+               (let ((d (xa-dwl-s32 s (fx+ mi 2))))
+                 (and (fx< d (fx+ val 8)) (fx> (fx+ d sz) val))))
+              (t nil)))
+           ((fx= base 4)
+            (cond
+              ((or (not no-idx) (fx<= foff 0)) (not def-p))
+              ((fx= md 0)
+               (let ((eff (fx- 0 foff)))
+                 (and (fx< eff (fx+ val 8)) (fx> (fx+ eff sz) val))))
+              ((and (fx= md 1) (fx< (fx+ mi 2) end))
+               (let ((eff (fx- (xa-dwl-s8 (char-code-at s (fx+ mi 2))) foff)))
+                 (and (fx< eff (fx+ val 8)) (fx> (fx+ eff sz) val))))
+              ((and (fx= md 2) (fx< (fx+ mi 5) end))
+               (let ((eff (fx- (xa-dwl-s32 s (fx+ mi 2)) foff)))
+                 (and (fx< eff (fx+ val 8)) (fx> (fx+ eff sz) val))))
+              (t (not def-p))))
            (t nil))))
       (t nil))))
 
@@ -486072,9 +486099,85 @@ BJ U2 ^ !BJ0 xA8w
       (or (fx= kind 5) (fx= kind 6) (fx= kind 7) (fx= kind 14) (fx= kind 15) (fx= kind 17)
           (and (fx= kind 2) (fx= (xa-dwc-pk-arg pk) 5))))))
 
+;; Compute `(pro-foff . delta-map)` for a fixed-rsp x86-64 function from its decoded CFI stream `decs` (`(0 . nil)` if not fixed-rsp).
+(def- xa-dwl-x64-rsp-body (decs tcnt fnlen pro delta fmap)
+  (if (null decs)
+    (if (fx= delta 0) (cons pro fmap) (cons 0 nil))
+    (let* ((it (car decs)) (rel (car it)) (pk (cdr it))
+           (k (xa-dwc-pk-kind pk)) (a (xa-dwc-pk-arg pk))
+           (tgt-p (and (mapp tcnt) (has tcnt rel))))
+      (cond
+        ((and tgt-p (not (fx= delta 0))) (cons 0 nil))
+        ((and (fx= k 3) (fx> a 0))
+         (xa-dwl-x64-rsp-body (cdr decs) tcnt fnlen pro (fx+ delta a) fmap))
+        ((and (fx= k 4) (fx> a 0) (fx>= delta a))
+         (xa-dwl-x64-rsp-body (cdr decs) tcnt fnlen pro (fx- delta a) fmap))
+        ((fx= k 7)
+         (let* ((r1 (cdr decs))
+                (p1 (if (pairp r1) (cdr (car r1)) 0))
+                (k1 (xa-dwc-pk-kind p1)))
+           (if (and (fx= delta 0) (pairp r1)
+                    (or (fx= k1 8)
+                        (and (fx= k1 9)
+                             (let ((t1 (fx+ (fx+ (car (car r1)) (xa-dwc-pk-len p1)) (xa-dwc-pk-arg p1))))
+                               (or (fx< t1 0) (fx>= t1 fnlen))))))
+             (xa-dwl-x64-rsp-body (cdr r1) tcnt fnlen pro 0 fmap)
+             (cons 0 nil))))
+        ((fx= k 6)
+         (let* ((r1 (cdr decs)) (r2 (if (pairp r1) (cdr r1) nil))
+                (p1 (if (pairp r1) (cdr (car r1)) 0)) (p2 (if (pairp r2) (cdr (car r2)) 0))
+                (k2 (xa-dwc-pk-kind p2)))
+           (if (and (fx= delta 0) (pairp r2) (fx= (xa-dwc-pk-kind p1) 2) (fx= (xa-dwc-pk-arg p1) 5)
+                    (or (fx= k2 8)
+                        (and (fx= k2 9)
+                             (let ((t2 (fx+ (fx+ (car (car r2)) (xa-dwc-pk-len p2)) (xa-dwc-pk-arg p2))))
+                               (or (fx< t2 0) (fx>= t2 fnlen))))))
+             (xa-dwl-x64-rsp-body (cdr r2) tcnt fnlen pro 0 fmap)
+             (cons 0 nil))))
+        ((or (fx= k 8) (fx= k 9) (fx= k 10) (fx= k 11))
+         (if (fx= delta 0) (xa-dwl-x64-rsp-body (cdr decs) tcnt fnlen pro 0 fmap) (cons 0 nil)))
+        ((fx= k 18)
+         (let ((tgt (fx+ (fx+ rel (xa-dwc-pk-len pk)) a)))
+           (if (and (fx>= tgt 0) (fx< tgt fnlen))
+             (cons 0 nil)
+             (xa-dwl-x64-rsp-body (cdr decs) tcnt fnlen pro delta (if (fx= delta 0) fmap (put fmap rel (fx+ pro delta)))))))
+        ((or (fx= k 0) (fx= k 12) (fx= k 23))
+         (xa-dwl-x64-rsp-body (cdr decs) tcnt fnlen pro delta (if (fx= delta 0) fmap (put fmap rel (fx+ pro delta)))))
+        (t (cons 0 nil))))))
+
+(def- xa-dwl-x64-rsp-pro (decs tcnt fnlen seen-fp off)
+  (if (null decs)
+    (cons 0 nil)
+    (let* ((it (car decs)) (rel (car it)) (pk (cdr it))
+           (k (xa-dwc-pk-kind pk)) (a (xa-dwc-pk-arg pk)))
+      (cond
+        ((not seen-fp)
+         (cond
+           ((fx= k 5) (xa-dwl-x64-rsp-pro (cdr decs) tcnt fnlen t 0))
+           ((or (fx= k 9) (fx= k 10))
+            (let ((tgt (fx+ (fx+ rel (xa-dwc-pk-len pk)) a)))
+              (if (and (fx>= tgt 0) (fx< tgt fnlen))
+                (cons 0 nil)
+                (xa-dwl-x64-rsp-pro (cdr decs) tcnt fnlen nil 0))))
+           ((or (fx= k 0) (fx= k 1) (fx= k 3) (fx= k 4) (fx= k 12))
+            (xa-dwl-x64-rsp-pro (cdr decs) tcnt fnlen nil 0))
+           (t (cons 0 nil))))
+        ((and (mapp tcnt) (has tcnt rel))
+         (if (fx> off 0) (xa-dwl-x64-rsp-body decs tcnt fnlen off 0 (map)) (cons 0 nil)))
+        ((fx= k 1) (xa-dwl-x64-rsp-pro (cdr decs) tcnt fnlen t (fx+ off 8)))
+        ((and (fx= k 3) (fx> a 0)) (xa-dwl-x64-rsp-pro (cdr decs) tcnt fnlen t (fx+ off a)))
+        (t (if (fx> off 0) (xa-dwl-x64-rsp-body decs tcnt fnlen off 0 (map)) (cons 0 nil)))))))
+
+;; Look up exact `rbp - rsp` offset at instruction offset `rel`, or `0` if unknown.
+(def- xa-dwl-x64-foff-at (rsp-info rel)
+  (if (or (null rsp-info) (fx<= (car rsp-info) 0))
+    0
+    (let ((fm (cdr rsp-info)))
+      (if (and (mapp fm) (has fm rel)) (get fm rel) (car rsp-info)))))
+
 ;; Walk final machine code `[off + i, off + fnlen)` to find the sound end offset of a local variable at `xloc`,
 ;; stopping at overwrites (GPR/FPR/frame-slot), calls, frame teardown, unknown ops, terminators, and branch targets.
-(def xa-dwl-local-end-off (s off fnlen i start-off tcnt xloc x16o x17o a64)
+(def xa-dwl-local-end-off (s off fnlen i start-off tcnt xloc x16o x17o rsp-info a64)
   (if (or (fx>= i fnlen) (and (fx> i start-off) (mapp tcnt) (has tcnt i)))
     i
     (let ((pk (if a64 (xa-dwa-decode s (fx+ off i) (fx+ off fnlen)) (xa-dwc-decode s (fx+ off i) (fx+ off fnlen)))))
@@ -486093,12 +486196,12 @@ BJ U2 ^ !BJ0 xA8w
                  ((fx= k 0) nxt)
                  ((if a64
                     (xa-dwl-a64-fp-store-p w (cdr xloc) x16o x17o nil)
-                    (xa-dwl-x64-fp-store-p s (fx+ off i) (fx+ off nxt) (cdr xloc) nil))
+                    (xa-dwl-x64-fp-store-p s (fx+ off i) (fx+ off nxt) (cdr xloc) nil (xa-dwl-x64-foff-at rsp-info i)))
                   i)
                  (t
                   (let ((nx (if a64 (xa-dwl-a64-track-x1617 w eff x16o x17o) nil)))
                     (xa-dwl-local-end-off s off fnlen nxt start-off tcnt xloc
-                      (if a64 (car nx) nil) (if a64 (cdr nx) nil) a64))))))
+                      (if a64 (car nx) nil) (if a64 (cdr nx) nil) rsp-info a64))))))
             ((fx= k 4) i)
             ((fx= k 0) nxt)
             ((eq tag 'gpr)
@@ -486109,7 +486212,7 @@ BJ U2 ^ !BJ0 xA8w
                  ((and (fx= k 3) (not cs)) i)
                  ((and (fx= k 1) (not (fx= (fxand (cadr eff) bit) 0))) i)
                  ((and (fx= k 2) (fx= (cadr eff) r)) i)
-                 (t (xa-dwl-local-end-off s off fnlen nxt start-off tcnt xloc x16o x17o a64)))))
+                 (t (xa-dwl-local-end-off s off fnlen nxt start-off tcnt xloc x16o x17o rsp-info a64)))))
             (t
              (let* ((r (cdr xloc))
                     (cs-fp (and a64 (fx>= r 8) (fx<= r 15)))
@@ -486117,7 +486220,7 @@ BJ U2 ^ !BJ0 xA8w
                (cond
                  ((and (fx= k 3) (not cs-fp)) i)
                  ((or (fx< fpm 0) (not (fx= (fxand fpm (fxshl 1 r)) 0))) i)
-                 (t (xa-dwl-local-end-off s off fnlen nxt start-off tcnt xloc x16o x17o a64)))))))))))
+                 (t (xa-dwl-local-end-off s off fnlen nxt start-off tcnt xloc x16o x17o rsp-info a64)))))))))))
 
 ;; Recover `(x16o . x17o)` offsets relative to `x29` from up to two straight-line AArch64 instructions before `rel`.
 (def xa-dwl-a64-prev-x1617 (s off rel tcnt nofall pmap)
@@ -486138,7 +486241,7 @@ BJ U2 ^ !BJ0 xA8w
 
 ;; True when a proven straight-line store to frame slot `[fp + val, fp + val + 8)` precedes `cur` within `steps`
 ;; instructions without crossing a branch target, call, frame teardown, or unknown instruction.
-(def xa-dwl-mem-written-p (s off fnlen cur soff val tcnt nofall pmap a64 steps)
+(def xa-dwl-mem-written-p (s off fnlen cur soff val tcnt nofall pmap rsp-info a64 steps)
   (if (or (fx<= steps 0)
           (and (fx< cur soff) (or (and (mapp tcnt) (has tcnt cur)) (and (mapp nofall) (has nofall cur)))))
     nil
@@ -486158,9 +486261,9 @@ BJ U2 ^ !BJ0 xA8w
                 ((if a64
                    (let ((xo (xa-dwl-a64-prev-x1617 s off prel tcnt nofall pmap)))
                      (xa-dwl-a64-fp-store-p w val (car xo) (cdr xo) t))
-                   (xa-dwl-x64-fp-store-p s (fx+ off prel) (fx+ off cur) val t))
+                   (xa-dwl-x64-fp-store-p s (fx+ off prel) (fx+ off cur) val t (xa-dwl-x64-foff-at rsp-info prel)))
                  t)
-                (t (xa-dwl-mem-written-p s off fnlen prel soff val tcnt nofall pmap a64 (fx- steps 1)))))))))))
+                (t (xa-dwl-mem-written-p s off fnlen prel soff val tcnt nofall pmap rsp-info a64 (fx- steps 1)))))))))))
 
 ;; Find the first label in `lbls` that has an entry in `m`, returning `(lbl . val)` or nil.
 (def xa-dwl-find-fn-entry (lbls m)
@@ -486178,7 +486281,7 @@ BJ U2 ^ !BJ0 xA8w
 
 ;; Validate one local record `rec` at its `xdbg_vs_*` start address, verifying branch-target, no-fall-through, and
 ;; preceding-instruction register/frame-slot write checks; returns `#(nm file line vty saddr eaddr expr nil)` or nil.
-(def xa-dwl-try-one-var (rec fstarts flo fhi img vb tcnt nofall pmap a64)
+(def xa-dwl-try-one-var (rec fstarts flo fhi img vb tcnt nofall pmap rsp-info a64)
   (let* ((idx (at rec 0))
          (saddr (if (mapp fstarts) (get fstarts idx) nil)))
     (if (or (not (numberp saddr)) (fx< saddr flo) (fx>= saddr fhi))
@@ -486191,11 +486294,11 @@ BJ U2 ^ !BJ0 xA8w
                  (fnlen (fx- fhi flo))
                  (prel (if (mapp pmap) (get pmap soff) nil))
                  (w-ok (if (eq (car xloc) 'mem)
-                         (xa-dwl-mem-written-p img off fnlen soff soff (cdr xloc) tcnt nofall pmap a64 4)
+                         (xa-dwl-mem-written-p img off fnlen soff soff (cdr xloc) tcnt nofall pmap rsp-info a64 4)
                          (and (numberp prel) (xa-dwl-inst-writes-loc-p img (fx+ off prel) (fx+ off soff) xloc a64)))))
             (if (not w-ok)
               nil
-              (let* ((eoff (xa-dwl-local-end-off img off fnlen soff soff tcnt xloc nil nil a64))
+              (let* ((eoff (xa-dwl-local-end-off img off fnlen soff soff tcnt xloc nil nil rsp-info a64))
                      (eaddr (fx+ flo eoff))
                      (expr (xa-dwl-local-expr (at rec 4) xloc a64)))
                 (if (or (fx<= eaddr saddr) (fx> eaddr fhi) (fx= (string-length expr) 0))
@@ -486204,19 +486307,19 @@ BJ U2 ^ !BJ0 xA8w
 
 ;; Collect raw local variable records for one function, falling back to the boxed `val` record (slot 7) if an
 ;; unboxed candidate fails machine-byte verification.
-(def xa-dwl-collect-raw-vars (recs fstarts flo fhi img vb tcnt nofall pmap a64 acc)
+(def xa-dwl-collect-raw-vars (recs fstarts flo fhi img vb tcnt nofall pmap rsp-info a64 acc)
   (if (null recs)
     (reverse acc)
     (let* ((rec (car recs))
-           (hit0 (xa-dwl-try-one-var rec fstarts flo fhi img vb tcnt nofall pmap a64))
+           (hit0 (xa-dwl-try-one-var rec fstarts flo fhi img vb tcnt nofall pmap rsp-info a64))
            (fb (if (and (null hit0) (fx> (vec-len rec) 7)) (at rec 7) nil))
            (hit
              (cond
                ((not (null hit0)) hit0)
                ((vecp fb)
-                (xa-dwl-try-one-var fb fstarts flo fhi img vb tcnt nofall pmap a64))
+                (xa-dwl-try-one-var fb fstarts flo fhi img vb tcnt nofall pmap rsp-info a64))
                (t nil))))
-      (xa-dwl-collect-raw-vars (cdr recs) fstarts flo fhi img vb tcnt nofall pmap a64
+      (xa-dwl-collect-raw-vars (cdr recs) fstarts flo fhi img vb tcnt nofall pmap rsp-info a64
         (if (null hit) acc (cons hit acc))))))
 
 ;; Clip any earlier local record in `done` with the same name as `nm` that overlaps `[inner-s, inner-e)`.
@@ -486273,7 +486376,8 @@ BJ U2 ^ !BJ0 xA8w
              (tcnt (xa-dwl-add-jt-targets jts flo fhi tcnt0))
              (nofall (xa-dwl-nofall-set img off decs (map) a64))
              (pmap (xa-dwl-prev-map img off fnlen 0 (map) a64))
-             (raws (xa-dwl-collect-raw-vars recs fstarts flo fhi img vb tcnt nofall pmap a64 nil))
+             (rsp-info (if a64 nil (xa-dwl-x64-rsp-pro decs tcnt fnlen nil 0)))
+             (raws (xa-dwl-collect-raw-vars recs fstarts flo fhi img vb tcnt nofall pmap rsp-info a64 nil))
              (resolved (xa-dwl-resolve-shadows raws (map) nil)))
         (xa-dwl-emit-var-locs resolved pos loc rels rel1 acc)))))
 

@@ -2076,7 +2076,7 @@
 
 ;; Return target local block ID when `ins` takes the address of a local label (`(15 dst lbl)` on x64,
 ;; `(adr-lbl dst lbl)` / `(adr-lbl-add dst lbl ...)` on AArch64), or `-1` otherwise.
-(def- xav-t2-inst-addr-blk ((arch str) ins l2b) -> i64
+(def xav-t2-inst-addr-blk ((arch str) ins l2b) -> i64
   (cond
     ((not (and (pairp ins) (fx>= (xav-list-len ins) 3))) -1)
     ((equal arch "a64")
@@ -2571,15 +2571,6 @@
            (xav-t2-raw-mv-val-bits (cdr rreps) (fx+ gi 1) (fxor vm bit) has-raw)))
         (t (xav-t2-raw-mv-val-bits (cdr rreps) (fx+ gi 1) vm t))))))
 
-;; Bitmask of the first `nv` x86-64 GPR return registers (`rax=0, rdx=2, rcx=1, r8=8`).
-(def- xav-t2-x64-ret-mask ((nv i64)) -> i64
-  (cond
-    ((fx<= nv 0) 0)
-    ((fx= nv 1) 1)
-    ((fx= nv 2) 5)
-    ((fx= nv 3) 7)
-    (t 263)))
-
 ;; Bitmask of incoming x86-64 GPR argument registers for `ng` GPR parameters (`rdi=7, rsi=6, rdx=2, rcx=1, r8=8, r9=9`).
 (def- xav-t2-x64-entry-gpr-mask (preps (gi i64) (acc i64)) -> i64
   (cond
@@ -2588,55 +2579,64 @@
      (xav-t2-x64-entry-gpr-mask (cdr preps) gi acc))
     (t (xav-t2-x64-entry-gpr-mask (cdr preps) (fx+ gi 1) (fxor acc (fxshl 1 (xav-t2-x64-gpr-arg gi)))))))
 
-;; Intersect two frame-slot sets (`disp -> t`).
-(def- xav-t2-set-inter (a b)
-  (if (or (fx= (map-len a) 0) (fx= (map-len b) 0))
-    (map)
-    (map-fold (lambda (acc k _v) (if (has b k) (put acc k t) acc)) (map) a)))
-
-;; Update must-defined GPR bitmask `defs` across x86-64 direct call `(9 tgt)` using `cand`, `mvmin`, and `(rax-only . cca-set)`.
-(def- xav-t2-x64-call-defs (tgt (defs i64) cand mvmin rt-p) -> i64
-  (cond
-    ((equal tgt "rt_x64_wr_slow")
-     (fxand defs 63487))
-    ((and (stringp tgt) (has (car rt-p) tgt))
-     (fxor defs 1))
-    ((and (stringp tgt) (has (cdr rt-p) tgt))
-     (fxor (fxand defs 65465) 1))
-    ((and (stringp tgt) (xav-str-ends-with-p tgt "$f64"))
-     (fxand defs 61480))
-    (t
-     (let* ((ntgt (if (stringp tgt) (xav-norm-callee-fn tgt) nil))
-            (c1 (if (and (stringp ntgt) (has cand ntgt)) (get cand ntgt) 1))
-            (c2 (if (and (stringp ntgt) (has mvmin ntgt)) (get mvmin ntgt) 1))
-            (cnv (if (fx> c1 c2) c1 c2)))
-       (fxor (fxand defs 61480) (xav-t2-x64-ret-mask cnv))))))
-
 ;; Step must-defined GPR bitmask `defs` and must-written `[rbp+disp]` frame-slot set `slots` through x86-64 basic
 ;; block `[i, end)` under candidate `raw-mv` map `cand` and already-verified `mvmin`. Returns `(values ok out-defs out-slots)`.
-(def- xav-t2-cfg-blk-step (imap (i i64) (end i64) (need i64) (defs i64) slots cand mvmin rt-p) -> (values bool i64 map)
+(def- xav-t2-cfg-blk-step (imap (i i64) (end i64) (need i64) (defs i64) slots (rsp-off i64) cand mvmin rt-p) -> (values bool i64 map i64)
   (if (fx>= i end)
-    (values t defs slots)
+    (values t defs slots rsp-off)
     (let* ((ins (vec-ref imap i))
            (op (if (pairp ins) (car ins) -1)))
       (cond
         ((equal op 21)
          (if (fx= (fxand defs need) need)
-           (xav-t2-cfg-blk-step imap (fx+ i 1) end need defs slots cand mvmin rt-p)
-           (values nil defs slots)))
+           (xav-t2-cfg-blk-step imap (fx+ i 1) end need defs slots rsp-off cand mvmin rt-p)
+           (values nil defs slots rsp-off)))
+        ((equal ins '(1 5 4))
+         (xav-t2-cfg-blk-step imap (fx+ i 1) end need (fxor defs 32) (map) 0 cand mvmin rt-p))
+        ((equal ins '(1 4 5))
+         (xav-t2-cfg-blk-step imap (fx+ i 1) end need defs slots (if (fx<= rsp-off 0) 0 1) cand mvmin rt-p))
+        ((equal op 20)
+         (let* ((nr (if (fx<= rsp-off 0) (fx- rsp-off 8) 1))
+                (s1 (if (fx<= rsp-off 0) (put slots nr t) (map))))
+           (xav-t2-cfg-blk-step imap (fx+ i 1) end need defs s1 nr cand mvmin rt-p)))
+        ((equal op 18)
+         (let* ((src (if (pairp (cdr ins)) (nth 1 ins) -1))
+                (known (fxand (fxor defs 12304) 65535))
+                (src-ok (and (fixnump src) (fx>= src 0) (fx< src 16) (not (fx= (fxand known (fxshl 1 src)) 0))))
+                (nr (if (fx<= rsp-off 0) (fx- rsp-off 8) 1))
+                (s1 (cond ((fx> rsp-off 0) (map)) (src-ok (put slots nr t)) (t (del slots nr)))))
+           (xav-t2-cfg-blk-step imap (fx+ i 1) end need defs s1 nr cand mvmin rt-p)))
+        ((equal op 19)
+         (let ((dst (if (pairp (cdr ins)) (nth 1 ins) -1)))
+           (if (not (and (fixnump dst) (fx>= dst 0) (fx< dst 16)))
+             (xav-t2-cfg-blk-step imap (fx+ i 1) end need 0 (map) 1 cand mvmin rt-p)
+             (let* ((bit (fxshl 1 dst))
+                    (ok-p (and (fx<= rsp-off 0) (not (fx= dst 4)) (has slots rsp-off)))
+                    (d1 (if ok-p (fxor defs bit) (fxand defs (fxxor bit 65535))))
+                    (s1 (cond ((fx= dst 5) (map)) ((fx<= rsp-off 0) (del slots rsp-off)) (t slots)))
+                    (nr (if (and (not (fx= dst 4)) (not (fx= dst 5)) (fx<= rsp-off 0) (fx<= (fx+ rsp-off 8) 0))
+                          (fx+ rsp-off 8) 1)))
+               (xav-t2-cfg-blk-step imap (fx+ i 1) end need d1 s1 nr cand mvmin rt-p)))))
+        ((and (equal op 12) (fx>= (xav-list-len ins) 3) (equal (nth 1 ins) 4) (fixnump (nth 2 ins)) (fx> (nth 2 ins) 0))
+         (xav-t2-cfg-blk-step imap (fx+ i 1) end need defs slots (if (fx<= rsp-off 0) (fx- rsp-off (nth 2 ins)) 1) cand mvmin rt-p))
+        ((and (equal op 11) (fx>= (xav-list-len ins) 3) (equal (nth 1 ins) 4) (fixnump (nth 2 ins)) (fx> (nth 2 ins) 0))
+         (let* ((nr (if (and (fx<= rsp-off 0) (fx<= (fx+ rsp-off (nth 2 ins)) 0)) (fx+ rsp-off (nth 2 ins)) 1))
+                (s1 (if (fx<= nr 0) (xav-t2-slots-ge slots nr) (map))))
+           (xav-t2-cfg-blk-step imap (fx+ i 1) end need defs s1 nr cand mvmin rt-p)))
         ((equal op 9)
          (let* ((tgt (if (and (pairp (cdr ins)) (stringp (nth 1 ins))) (nth 1 ins) nil))
                 (d1 (xav-t2-x64-call-defs tgt defs cand mvmin rt-p)))
-           (xav-t2-cfg-blk-step imap (fx+ i 1) end need d1 slots cand mvmin rt-p)))
+           (xav-t2-cfg-blk-step imap (fx+ i 1) end need d1 slots rsp-off cand mvmin rt-p)))
         ((equal op 59)
-         (xav-t2-cfg-blk-step imap (fx+ i 1) end need (fxor (fxand defs 61480) 1) slots cand mvmin rt-p))
+         (xav-t2-cfg-blk-step imap (fx+ i 1) end need (fxor (fxand defs 61480) 1) slots rsp-off cand mvmin rt-p))
         ((and (equal op 141) (fx>= (xav-list-len ins) 2) (fixnump (nth 1 ins)) (fx> i 0)
               (let ((prev (vec-ref imap (fx- i 1))))
                 (and (pairp prev) (equal (car prev) 140) (fx>= (xav-list-len prev) 3)
                      (equal (nth 2 prev) (nth 1 ins)))))
          (let* ((dst (nth 1 ins))
                 (d1 (fxor defs (fxshl 1 dst))))
-           (xav-t2-cfg-blk-step imap (fx+ i 1) end need d1 (if (fx= dst 5) (map) slots) cand mvmin rt-p)))
+           (xav-t2-cfg-blk-step imap (fx+ i 1) end need d1 (if (fx= dst 5) (map) slots)
+             (if (or (fx= dst 4) (fx= dst 5)) 1 rsp-off) cand mvmin rt-p)))
         ((and (equal op 76) (fx>= (xav-list-len ins) 4) (equal (nth 1 ins) "le")
               (fixnump (nth 2 ins)) (fixnump (nth 3 ins)) (fx> i 0))
          (let* ((dst (nth 2 ins))
@@ -2646,26 +2646,49 @@
                 (mv-cmov (and (fx> mv-k 0) (equal prev (list 10 11 mv-k))
                               (not (fx= (fxand defs (fxshl 1 src)) 0))))
                 (d1 (if mv-cmov (fxor defs (fxshl 1 dst)) defs)))
-           (xav-t2-cfg-blk-step imap (fx+ i 1) end need d1 slots cand mvmin rt-p)))
-        ;; mov [rbp+disp], src (3 5 disp src): track must-written frame slot when src is defined
-        ((and (equal op 3) (fx>= (xav-list-len ins) 4) (equal (nth 1 ins) 5) (fixnump (nth 2 ins)) (fixnump (nth 3 ins)))
-         (let* ((disp (nth 2 ins))
+           (xav-t2-cfg-blk-step imap (fx+ i 1) end need d1 slots (if (or (fx= dst 4) (fx= dst 5)) 1 rsp-off) cand mvmin rt-p)))
+        ;; mov [rbp+disp]|[rsp+disp], src: track must-written frame slot when src is defined
+        ((and (equal op 3) (fx>= (xav-list-len ins) 4) (or (equal (nth 1 ins) 5) (equal (nth 1 ins) 4))
+              (fixnump (nth 2 ins)) (fixnump (nth 3 ins)))
+         (let* ((b (nth 1 ins))
+                (disp (nth 2 ins))
+                (eff
+                  (cond
+                    ((fx= b 5) disp)
+                    ((and (fx<= rsp-off 0) (fx>= disp 0)) (fx+ rsp-off disp))
+                    (t 1)))
                 (src (nth 3 ins))
                 (known (fxand (fxor defs 12304) 65535))
                 (src-ok (not (fx= (fxand known (fxshl 1 src)) 0)))
-                (s1 (if src-ok (put slots disp t) (del slots disp))))
-           (xav-t2-cfg-blk-step imap (fx+ i 1) end need defs s1 cand mvmin rt-p)))
-        ;; mov qword [rbp+disp], imm32 (142 5 disp imm): marks frame slot written
-        ((and (equal op 142) (fx>= (xav-list-len ins) 4) (equal (nth 1 ins) 5) (fixnump (nth 2 ins)))
-         (xav-t2-cfg-blk-step imap (fx+ i 1) end need defs (put slots (nth 2 ins) t) cand mvmin rt-p))
-        ;; mov dst, [rbp+disp] (2 dst 5 disp): defines dst ONLY when disp is in must-written frame slots;
-        ;; clear tracked frame slots if dst is rbp (5).
-        ((and (equal op 2) (fx>= (xav-list-len ins) 4) (fixnump (nth 1 ins)) (equal (nth 2 ins) 5) (fixnump (nth 3 ins)))
+                (s1 (cond ((fx= eff 1) (if src-ok slots (map))) (src-ok (put slots eff t)) (t (del slots eff)))))
+           (xav-t2-cfg-blk-step imap (fx+ i 1) end need defs s1 rsp-off cand mvmin rt-p)))
+        ;; mov qword [rbp+disp]|[rsp+disp], imm32: marks frame slot written
+        ((and (equal op 142) (fx>= (xav-list-len ins) 4) (or (equal (nth 1 ins) 5) (equal (nth 1 ins) 4))
+              (fixnump (nth 2 ins)))
+         (let* ((b (nth 1 ins))
+                (disp (nth 2 ins))
+                (eff
+                  (cond
+                    ((fx= b 5) disp)
+                    ((and (fx<= rsp-off 0) (fx>= disp 0)) (fx+ rsp-off disp))
+                    (t 1))))
+           (xav-t2-cfg-blk-step imap (fx+ i 1) end need defs (if (fx= eff 1) slots (put slots eff t)) rsp-off cand mvmin rt-p)))
+        ;; mov dst, [rbp+disp]|[rsp+disp]: defines dst ONLY when resolved frame slot is in must-written slots;
+        ;; clear tracked frame slots if dst is rbp (5) and rsp-off if dst is rsp (4) or rbp (5).
+        ((and (equal op 2) (fx>= (xav-list-len ins) 4) (fixnump (nth 1 ins))
+              (or (equal (nth 2 ins) 5) (equal (nth 2 ins) 4)) (fixnump (nth 3 ins)))
          (let* ((dst (nth 1 ins))
+                (b (nth 2 ins))
                 (disp (nth 3 ins))
+                (eff
+                  (cond
+                    ((fx= b 5) disp)
+                    ((and (fx<= rsp-off 0) (fx>= disp 0)) (fx+ rsp-off disp))
+                    (t 1)))
                 (bit (fxshl 1 dst))
-                (d1 (if (has slots disp) (fxor defs bit) (fxand defs (fxxor bit 65535)))))
-           (xav-t2-cfg-blk-step imap (fx+ i 1) end need d1 (if (fx= dst 5) (map) slots) cand mvmin rt-p)))
+                (d1 (if (and (not (fx= eff 1)) (has slots eff)) (fxor defs bit) (fxand defs (fxxor bit 65535)))))
+           (xav-t2-cfg-blk-step imap (fx+ i 1) end need d1 (if (fx= dst 5) (map) slots)
+             (if (or (fx= dst 4) (fx= dst 5)) 1 rsp-off) cand mvmin rt-p)))
         (t
          (bind (rm wm _xr _xw) (xav-amir-rw-masks ins)
            (let* ((full-w (not (or (equal op 76) (equal op 140) (equal op 78) (equal op 139) (equal op 53))))
@@ -2677,24 +2700,9 @@
                         ((and full-w (fx= undef-r 0)) (fxor defs wm16))
                         ((not (fx= undef-r 0)) (fxand defs (fxxor wm16 65535)))
                         (t defs)))
-                  (s1 (if (not (fx= (fxand wm 32) 0)) (map) slots)))
-             (xav-t2-cfg-blk-step imap (fx+ i 1) end need d1 s1 cand mvmin rt-p))))))))
-
-;; Propagate `(out-defs . out-slots)` to every CFG successor in `succs` using must-def meet, returning `(values in-m wl)`.
-(def- xav-t2-cfg-meet-succs (succs (out-defs i64) out-slots in-m wl)
-  (if (not (pairp succs))
-    (values in-m wl)
-    (let ((s (car succs)))
-      (if (not (has in-m s))
-        (xav-t2-cfg-meet-succs (cdr succs) out-defs out-slots (put in-m s (cons out-defs out-slots)) (cons s wl))
-        (let* ((old (get in-m s))
-               (od (car old))
-               (os (cdr old))
-               (nd (fxand od out-defs))
-               (ns (xav-t2-set-inter os out-slots)))
-          (if (and (fx= nd od) (fx= (map-len ns) (map-len os)))
-            (xav-t2-cfg-meet-succs (cdr succs) out-defs out-slots in-m wl)
-            (xav-t2-cfg-meet-succs (cdr succs) out-defs out-slots (put in-m s (cons nd ns)) (cons s wl))))))))
+                  (s1 (if (not (fx= (fxand wm 32) 0)) (map) slots))
+                  (nr (if (not (fx= (fxand wm 48) 0)) 1 rsp-off)))
+             (xav-t2-cfg-blk-step imap (fx+ i 1) end need d1 s1 nr cand mvmin rt-p))))))))
 
 ;; Forward must-def CFG worklist checking that every reachable `ret` defines all bits in `need`.
 (def- xav-t2-cfg-wl (wl in-m (need i64) (nb i64) bmap imap llist l2b (fn-name str) (has-jtbl bool) jmap cand mvmin rt-p
@@ -2706,26 +2714,16 @@
      (let* ((b (car wl))
             (br (at bmap b))
             (st0 (get in-m b)))
-       (bind (ok out-d out-s) (xav-t2-cfg-blk-step imap (car br) (cdr br) need (car st0) (cdr st0) cand mvmin rt-p)
+       (bind (ok out-d out-s out-r)
+         (xav-t2-cfg-blk-step imap (car br) (cdr br) need (at st0 0) (at st0 1) (at st0 2) cand mvmin rt-p)
          (if (not ok)
            nil
            (bind (succs _ij err _dt) (xav-amir-block-succs b nb bmap imap llist l2b fn-name has-jtbl jmap)
              (if (not (null err))
                nil
-               (bind (in-m1 wl1) (xav-t2-cfg-meet-succs succs out-d out-s in-m (cdr wl))
+               (bind (in-m1 wl1) (xav-t2-cfg-meet-succs succs out-d out-s out-r in-m (cdr wl))
                  (xav-t2-cfg-wl wl1 in-m1 need nb bmap imap llist l2b fn-name has-jtbl jmap cand mvmin rt-p
                    (fx- fuel 1)))))))))))
-
-;; Seed every address-taken local label block `(15 dst lbl)` in `imap[i..n)` with zero must-def state `(0 . {})`
-;; into `(values in-m wl)` so catch handlers and their post-join successors are checked by `xav-t2-cfg-wl`.
-(def- xav-t2-seed-x64-addr-blks (imap (i i64) (n i64) l2b in-m wl)
-  (if (fx>= i n)
-    (values in-m wl)
-    (let* ((ins (vec-ref imap i))
-           (hb (xav-t2-inst-addr-blk "x64" ins l2b)))
-      (if (and (fx>= hb 0) (not (has in-m hb)))
-        (xav-t2-seed-x64-addr-blks imap (fx+ i 1) n l2b (put in-m hb (cons 0 (map))) (cons hb wl))
-        (xav-t2-seed-x64-addr-blks imap (fx+ i 1) n l2b in-m wl)))))
 
 ;; Path-sensitive CFG must-def check for x86-64 MIR entry `fe`: every path to every `ret` must define all `nv` GPR
 ;; return registers (`rax`, `rdx`, `rcx`, `r8`). Fails closed on missing `icache`, unresolved CFG edges, or fuel limit.
@@ -2746,7 +2744,7 @@
         (if (fx<= nb 0)
           nil
           (bind (in-m0 wl0)
-            (xav-t2-seed-x64-addr-blks imap 0 (vec-len imap) l2b (put (map) 0 (cons entry-m (map))) (list 0))
+            (xav-t2-seed-x64-addr-blks imap 0 (vec-len imap) l2b (put (map) 0 (vec entry-m (map) 1)) (list 0))
             (xav-t2-cfg-wl wl0 in-m0 need nb bmap imap llist l2b fn-name has-jtbl jmap
               cand mvmin rt-p (fx+ 64 (fx* nb 16)))))))))
 

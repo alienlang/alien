@@ -1169,29 +1169,29 @@
 ;; Parse contiguous x86-64 canonical prologue starting at `(18 5) (1 5 4)` with NO interior labels.
 ;; Records exact `[rbp + off]` save slot per callee-saved register; forbids any `push` after `sub rsp, N`
 ;; and requires every prologue store strictly below saved `rbp` (`off <= -8`) and disjoint from prior slots.
-(def- xa-obj-fs-x64-parse-prol-saves (xs slot-m s-offs push-off sub-seen)
+(def- xa-obj-fs-x64-parse-prol-saves (xs slot-m s-offs push-off sub-seen (foff i64))
   (if (null xs)
-    (list slot-m s-offs nil)
+    (list slot-m s-offs nil foff)
     (let* ((ins (car xs)) (op (if (pairp ins) (car ins) -1)))
       (cond
         ((and (not sub-seen) (fx= op 20) (not (xa-obj-fs-off-hits-slot-p push-off s-offs)))
-         (xa-obj-fs-x64-parse-prol-saves (cdr xs) slot-m (cons push-off s-offs) (fx- push-off 8) nil))
+         (xa-obj-fs-x64-parse-prol-saves (cdr xs) slot-m (cons push-off s-offs) (fx- push-off 8) nil (fx+ foff 8)))
         ((and (not sub-seen) (fx= op 18) (not (xa-obj-fs-off-hits-slot-p push-off s-offs)))
          (xa-obj-fs-x64-parse-prol-saves (cdr xs) (put slot-m (nth 1 ins) push-off)
-           (cons push-off s-offs) (fx- push-off 8) nil))
-        ((and (fx= op 12) (equal (nth 1 ins) 4))
-         (xa-obj-fs-x64-parse-prol-saves (cdr xs) slot-m s-offs push-off t))
+           (cons push-off s-offs) (fx- push-off 8) nil (fx+ foff 8)))
+        ((and (fx= op 12) (equal (nth 1 ins) 4) (numberp (nth 2 ins)) (fx> (nth 2 ins) 0))
+         (xa-obj-fs-x64-parse-prol-saves (cdr xs) slot-m s-offs push-off t (fx+ foff (nth 2 ins))))
         ((and (fx= op 3) (equal (nth 1 ins) 5) (xa-obj-fs-x64-csave-p (nth 3 ins))
               (numberp (nth 2 ins)) (fx<= (nth 2 ins) -8)
               (not (xa-obj-fs-off-hits-slot-p (nth 2 ins) s-offs)))
          (xa-obj-fs-x64-parse-prol-saves (cdr xs) (put slot-m (nth 3 ins) (nth 2 ins))
-           (cons (nth 2 ins) s-offs) push-off sub-seen))
-        (t (list slot-m s-offs xs))))))
+           (cons (nth 2 ins) s-offs) push-off sub-seen foff))
+        (t (list slot-m s-offs xs foff))))))
 
 (def- xa-obj-fs-x64-parse-prol (fr)
   (if (and (pairp fr) (pairp (cdr fr))
            (equal (car fr) (list 18 5)) (equal (nth 1 fr) (list 1 5 4)))
-    (xa-obj-fs-x64-parse-prol-saves (cdr (cdr fr)) (map) nil -8 nil)
+    (xa-obj-fs-x64-parse-prol-saves (cdr (cdr fr)) (map) nil -8 nil 0)
     nil))
 
 ;; Walk backwards from epilogue teardown; first-seen (last-before-ret) load per register is its final architectural value.
@@ -1242,15 +1242,15 @@
 ;; 2-state CFG frame proof for x86-64 helpers: every reachable block has a unique frame state (`'pre` or `'framed`).
 ;; Pre-frame blocks may not write callee-saved GPRs or call; entering canonical prologue transitions `'pre -> 'framed`;
 ;; framed blocks preserve `rbp` and saved `[rbp+off]` slots immutably, allow `call` only to `need`, and restore exact slots on exit.
-(def- xa-obj-fs-x64-blk-step (xs st slot-m s-offs code-ok need prev succs)
+(def- xa-obj-fs-x64-blk-step (xs st slot-m s-offs (foff i64) code-ok need prev succs)
   (if (null xs)
-    (list t st slot-m s-offs succs)
+    (list t st slot-m s-offs succs foff)
     (let* ((ins (car xs)) (op (if (pairp ins) (car ins) -1)))
       (if (and (eq st 'pre) (equal ins (list 18 5)))
         (let ((pr (xa-obj-fs-x64-parse-prol xs)))
           (if (null pr)
             (list nil "non-canonical x86-64 prologue")
-            (xa-obj-fs-x64-blk-step (nth 2 pr) 'framed (nth 0 pr) (nth 1 pr) code-ok need nil succs)))
+            (xa-obj-fs-x64-blk-step (nth 2 pr) 'framed (nth 0 pr) (nth 1 pr) (nth 3 pr) code-ok need nil succs)))
         (let* ((ctl (xa-obj-fs-x64-ctl-target ins))
                (dat (xa-obj-fs-x64-data-target ins))
                (dst (xa-obj-fs-x64-dst-reg ins))
@@ -1260,11 +1260,18 @@
                (is-tail (and is-jmp (stringp ctl) (has need ctl)))
                (is-exit (or (fx= op 21) is-tail))
                (is-store (or (fx= op 3) (fx= op 39) (fx= op 142) (fx= op 144)))
-               ;; Pure-scalar helpers may ONLY store to local `[rbp + off]` spill slots strictly below saved `rbp`/`rip` and disjoint from `s-offs`.
+               ;; Pure-scalar helpers may ONLY store to local `[rbp+off]` (`off <= -8`) or fixed-rsp `[rsp+disp]`
+               ;; (`0 <= disp`, resolved to `[rbp + disp - foff] <= -8`) spill slots disjoint from `s-offs`.
+               (eff-off (if (and is-store (eq st 'framed) (numberp (nth 2 ins)))
+                          (cond
+                            ((equal (nth 1 ins) 5) (nth 2 ins))
+                            ((and (equal (nth 1 ins) 4) (fx> foff 0) (fx>= (nth 2 ins) 0))
+                             (fx- (nth 2 ins) foff))
+                            (t nil))
+                          nil))
                (bad-store (and is-store
-                               (or (not (eq st 'framed)) (not (equal (nth 1 ins) 5))
-                                   (not (numberp (nth 2 ins))) (fx> (nth 2 ins) -8)
-                                   (xa-obj-fs-off-hits-slot-p (nth 2 ins) s-offs))))
+                               (or (null eff-off) (fx> eff-off -8)
+                                   (xa-obj-fs-off-hits-slot-p eff-off s-offs))))
                (is-epil-mov-rsp (and (eq st 'framed) (equal ins (list 1 4 5)) (pairp (cdr xs))
                                      (equal (car (cdr xs)) (list 19 5))))
                (is-epil-pop (and (eq st 'framed) (equal ins (list 19 5)) (pairp (cdr xs))
@@ -1295,27 +1302,27 @@
                       (t nil))))
           (cond
             ((not (null err)) (list nil (cat err " in " (str ins))))
-            (is-exit (list t st slot-m s-offs succs))
-            ((and is-jmp (not (null ctl))) (list t st slot-m s-offs (cons (list ctl st slot-m s-offs) succs)))
+            (is-exit (list t st slot-m s-offs succs foff))
+            ((and is-jmp (not (null ctl))) (list t st slot-m s-offs (cons (list ctl st slot-m s-offs foff) succs) foff))
             ((and is-jcc (not (null ctl)))
-             (xa-obj-fs-x64-blk-step (cdr xs) st slot-m s-offs code-ok need (cons ins prev)
-               (cons (list ctl st slot-m s-offs) succs)))
-            (t (xa-obj-fs-x64-blk-step (cdr xs) st slot-m s-offs code-ok need (cons ins prev) succs))))))))
+             (xa-obj-fs-x64-blk-step (cdr xs) st slot-m s-offs foff code-ok need (cons ins prev)
+               (cons (list ctl st slot-m s-offs foff) succs)))
+            (t (xa-obj-fs-x64-blk-step (cdr xs) st slot-m s-offs foff code-ok need (cons ins prev) succs))))))))
 
 (def- xa-obj-fs-x64-cfg-audit (wl bmap nmap code-ok need seen)
   (if (null wl)
     (cons t seen)
-    (let* ((it (car wl)) (lbl (nth 0 it)) (st (nth 1 it)) (sm (nth 2 it)) (so (nth 3 it))
+    (let* ((it (car wl)) (lbl (nth 0 it)) (st (nth 1 it)) (sm (nth 2 it)) (so (nth 3 it)) (fo (nth 4 it))
            (prev (get seen lbl)))
       (cond
         ((not (null prev))
-         (if (and (eq (nth 0 prev) st) (equal (nth 1 prev) sm) (equal (nth 2 prev) so))
+         (if (and (eq (nth 0 prev) st) (equal (nth 1 prev) sm) (equal (nth 2 prev) so) (fx= (nth 3 prev) fo))
            (xa-obj-fs-x64-cfg-audit (cdr wl) bmap nmap code-ok need seen)
            (cons nil (cat "frame-state conflict at block " (str lbl)))))
         ((not (has bmap lbl)) (cons nil (cat "missing local block " (str lbl))))
         (t
          (let* ((ins (get bmap lbl))
-                (r (xa-obj-fs-x64-blk-step ins st sm so code-ok need nil nil)))
+                (r (xa-obj-fs-x64-blk-step ins st sm so fo code-ok need nil nil)))
            (if (null (car r))
              (cons nil (nth 1 r))
              (let* ((ft-p (let ((rv (reverse ins)))
@@ -1323,9 +1330,9 @@
                                 (let ((op (if (pairp (car rv)) (car (car rv)) -1)))
                                   (and (not (fx= op 21)) (not (fx= op 7)) (not (fx= op 8)))))))
                     (nxt (if ft-p (get nmap lbl) nil))
-                    (wl1 (if (null nxt) (cdr wl) (cons (list nxt (nth 1 r) (nth 2 r) (nth 3 r)) (cdr wl)))))
+                    (wl1 (if (null nxt) (cdr wl) (cons (list nxt (nth 1 r) (nth 2 r) (nth 3 r) (nth 5 r)) (cdr wl)))))
                (xa-obj-fs-x64-cfg-audit (xa-append-fast (nth 4 r) wl1) bmap nmap code-ok need
-                 (put seen lbl (list st sm so)))))))))))
+                 (put seen lbl (list st sm so fo)))))))))))
 
 (def- xa-obj-fs-x64-strip-loop (xs acc)
   (cond
@@ -1345,8 +1352,12 @@
            (bmap (xa-be-x64-leaf-blk-map blks (map)))
            (nmap (xa-be-x64-leaf-next-map blks (map)))
            (ar (if (null b1) (cons nil "empty body")
-                 (xa-obj-fs-x64-cfg-audit (list (list flbl 'pre (map) nil)) bmap nmap code-ok need (map)))))
+                 (xa-obj-fs-x64-cfg-audit (list (list flbl 'pre (map) nil 0)) bmap nmap code-ok need (map)))))
       (if (car ar) (cons t (xa-obj-fs-keep-seen-blks blks (cdr ar) nil nil)) ar))))
+
+;; Public entry point for freestanding helper CFG/store audit tests on synthetic x86-64 MIR.
+(def xa-obj-fs-x64-audit-ir (ir)
+  (car (xa-obj-fs-x64-strip-fn ir (map))))
 
 (def- xa-obj-fs-x64-ext-refs (insts def-m acc)
   (if (null insts)

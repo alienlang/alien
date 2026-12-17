@@ -253,6 +253,11 @@
       (bin-win v cfg (fx+ off 3) stop (f64+ gl (f64-vec-ref v off))
         (f64+ hl (f64-vec-ref v (fx+ off 1))) (f64+ cnt (f64-vec-ref v (fx+ off 2))))))
 
+  ;; Computes algebraic pruning threshold from score gap, guarding against subnormal division rounding.
+  (defmacro reg-ke (gap s cdiv)
+    `(let ((_rkq (if (f64> ,gap 0.0) (f64/ ,gap ,s) 0.0)))
+       (if (f64> _rkq 1e-290) (f64- (f64* _rkq 0.999998) ,cdiv) -1.0)))
+
   ;; Zero-divsd algebra-reduced exact regression scan (5 GPRs, 9 XMMs): tracks exact integer count c
   ;; so boundary tests (c > maxc / c < minl) match scan-reg-exact bit-for-bit for any fractional lambda2,
   ;; while exact identity score = G^2/S + S*(ng - mu*nd)^2/(nd*dr) with relative+AM-GM cushion skips ~99% of divsd.
@@ -276,9 +281,7 @@
                        (if (and (f64> score best) (f64= (f64- score score) 0.0))
                          (let* ((base0 (f64-vec-ref cfg 6)) (cdiv (f64-vec-ref cfg 7))
                                 (gap (f64- (f64- score base0) (f64* 8e-15 score)))
-                                (nk (if (f64> gap 0.0)
-                                      (f64- (f64* (f64/ gap s) 0.999998) cdiv)
-                                      -1.0)))
+                                (nk (reg-ke gap s cdiv)))
                            (scan-reg-exact-fast v cfg next end off ng c score nk s mu lam minl maxc))
                          (scan-reg-exact-fast v cfg next end best-off ng c best k-eff s mu lam minl maxc)))
                      (scan-reg-exact-fast v cfg next end best-off ng c best k-eff s mu lam minl maxc))))))))))
@@ -332,11 +335,11 @@
                        (cond
                          ((and (f64> score best) (f64= (f64- score score) 0.0))
                           (let* ((gap (f64- (f64- best base0) (f64* 8e-15 best)))
-                                 (nk (if (f64> gap 0.0) (f64- (f64* (f64/ gap s) 0.999998) cdiv) -1.0)))
+                                 (nk (reg-ke gap s cdiv)))
                             (scan-reg-cert-fast v cfg next end off best-off ng c score best nk s mu lam minl maxc)))
                          ((and (f64> score runner) (f64= (f64- score score) 0.0))
                           (let* ((gap (f64- (f64- score base0) (f64* 8e-15 score)))
-                                 (nk (if (f64> gap 0.0) (f64- (f64* (f64/ gap s) 0.999998) cdiv) -1.0)))
+                                 (nk (reg-ke gap s cdiv)))
                             (scan-reg-cert-fast v cfg next end best-off off ng c best score nk s mu lam minl maxc)))
                          (t (scan-reg-cert-fast v cfg next end best-off run-off ng c best runner k-eff s mu lam minl maxc))))
                      (scan-reg-cert-fast v cfg next end best-off run-off ng c best runner k-eff s mu lam minl maxc))))))))))
@@ -380,7 +383,7 @@
                             (let* ((s (f64+ size (f64+ lam lam))) (mu (f64/ g s))
                                    (base0 (f64-vec-ref cfg 6)) (cdiv (f64-vec-ref cfg 7))
                                    (gap (f64- (f64- ru0 base0) (f64* 8e-15 ru0)))
-                                   (ke (if (f64> gap 0.0) (f64- (f64* (f64/ gap s) 0.999998) cdiv) -1.0)))
+                                   (ke (reg-ke gap s cdiv)))
                               (scan-reg-cert-fast v cfg off end -1 -1 0.0 0.0 gain ru0 ke s mu lam minl maxc))
                             (scan-reg-cert v off end -1 -1 0.0 0.0 gain ru0 g size lam minl)))
                   (bo (fx- (fxshr packed 24) 1)) (ro (fx- (fxand packed 16777215) 1))
@@ -401,7 +404,7 @@
                         (let* ((s (f64+ size (f64+ lam lam))) (mu (f64/ g s))
                                (base0 (f64-vec-ref cfg 6)) (cdiv (f64-vec-ref cfg 7))
                                (gap (f64- (f64- gain base0) (f64* 8e-15 gain)))
-                               (ke (if (f64> gap 0.0) (f64- (f64* (f64/ gap s) 0.999998) cdiv) -1.0)))
+                               (ke (reg-ke gap s cdiv)))
                           (scan-reg-exact-fast v cfg off end -1 0.0 0.0 gain ke s mu lam minl maxc))
                         (scan-reg-exact v off end -1 0.0 0.0 gain g size lam minl maxc)))
                   (next (if (fx>= bo 0)
