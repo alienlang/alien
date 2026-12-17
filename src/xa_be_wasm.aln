@@ -1052,7 +1052,7 @@
   (and (equal (str (xa-air-inst-op ins)) "call.rt")
        (let ((cn (xa-air-v-callee-name (xa-air-inst-args ins))))
          (and (stringp cn)
-              (xa-set-has cn " rt_ffi_val_to_i64 rt_ffi_val_to_u64 rt_ffi_val_to_i32 rt_ffi_val_to_u32 rt_ffi_val_to_bool rt_ffi_val_to_f64 rt_ffi_i64_to_val rt_ffi_u64_to_val rt_ffi_box_f64 rt_b_cons rt_alloc_vec1_wasm rt_alloc_vec2_wasm rt_alloc_vec3_wasm rt_alloc_vec4_wasm rt_alloc_vec5_wasm rt_alloc_vec6_wasm rt_alloc_vec7_wasm rt_alloc_vec8_wasm rt_b_i64_vec_ref rt_fbip_f64_vec_set rt_fbip_i32_vec_set rt_fbip_u8_vec_set rt_fbip_i64_vec_set ")))))
+              (xa-set-has cn " rt_ffi_val_to_i64 rt_ffi_val_to_u64 rt_ffi_val_to_i32 rt_ffi_val_to_u32 rt_ffi_val_to_bool rt_ffi_val_to_f64 rt_ffi_i64_to_val rt_ffi_u64_to_val rt_ffi_box_f64 rt_b_cons rt_b_vec_make rt_alloc_vec1_wasm rt_alloc_vec2_wasm rt_alloc_vec3_wasm rt_alloc_vec4_wasm rt_alloc_vec5_wasm rt_alloc_vec6_wasm rt_alloc_vec7_wasm rt_alloc_vec8_wasm rt_b_i64_vec_ref rt_fbip_f64_vec_set rt_fbip_i32_vec_set rt_fbip_u8_vec_set rt_fbip_i64_vec_set ")))))
 
 ;; Sync set after instruction ins at across key k with explicit `fn-cmp`: spilling `xs` invalidates any different
 ;; variable sharing a slot with `xs` (including on inline `l.alloc` / inline-call slow branches), adds `xs` on

@@ -118,7 +118,29 @@
                                      (list (xa-obj-wasm-pp-rec (list 210 3 26)) (xa-obj-wasm-pp-rec (list 16 1))
                                            (xa-obj-wasm-pp-rec (list 16 0)))
                                      1 (list 1)))))
-                  (list 210 2 26)))
+                  (list 210 2 26))
+            ;; Narrow sign-extend peepholes: drop before truncating store/wrap, skip redundant extend after load32_s.
+            (list "drop-ext32-store32" (xa-obj-wasm-pp-run (list 32 0 32 1 196 62 2 0) nil)
+                  (list 32 0 32 1 62 2 0))
+            (list "drop-ext8-store8" (xa-obj-wasm-pp-run (list 32 0 32 1 194 60 0 0) nil)
+                  (list 32 0 32 1 60 0 0))
+            (list "drop-ext32-wrap" (xa-obj-wasm-pp-run (list 32 0 196 167 26) nil)
+                  (list 32 0 167 26))
+            (list "skip-ext32-after-ld32s" (xa-obj-wasm-pp-run (list 32 0 52 2 0 196 26) nil)
+                  (list 32 0 52 2 0 26))
+            ;; Immutable i64 param i32.wrap_i64 hoisting (>= 7 reads) into unused scratch i32 local + mutable negative.
+            (list "wrap-hoist-immut-param"
+                  (let* ((locs '(126 126 126 124 124 125 125 127 126 126 126 126 126 126 126 126 126))
+                         (body '(32 0 167 26 32 0 167 26 32 0 167 26 32 0 167 26 32 0 167 26 32 0 167 26 32 0 167 26))
+                         (r (xa-obj-wasm-pp-body-rw body 1 locs nil 7)))
+                    (xa-obj-wasm-pp-fix (car r) (xa-obj-wasm-pp-imp-map 0 16 (map)) (map) nil))
+                  '(32 0 167 33 8 32 8 26 32 8 26 32 8 26 32 8 26 32 8 26 32 8 26 32 8 26))
+            (list "wrap-hoist-neg-mut-param"
+                  (let* ((locs '(126 126 126 124 124 125 125 127 126 126 126 126 126 126 126 126 126))
+                         (body '(66 1 33 0 32 0 167 26 32 0 167 26 32 0 167 26 32 0 167 26 32 0 167 26 32 0 167 26 32 0 167 26))
+                         (r (xa-obj-wasm-pp-body-rw body 1 locs nil 7)))
+                    (xa-obj-wasm-pp-fix (car r) (xa-obj-wasm-pp-imp-map 0 16 (map)) (map) nil))
+                  '(66 1 34 0 167 26 32 0 167 26 32 0 167 26 32 0 167 26 32 0 167 26 32 0 167 26 32 0 167 26)))
       nil)))
 
 ;; Inspect copy rewrites before local renumbering so test bodies can refer to stable local indices.
@@ -176,7 +198,7 @@
   (let ((bad (xa-append-fast (xa-obj-wasm-pp-selftest)
                (xa-append-fast (xa-obj-wasm-pp-copy-selftest) (xa-obj-wasm-mem-import-selftest)))))
     (if (null bad)
-      (progn (print "[PASS] wasm body post-pass self-test (38 cases)") 0)
+      (progn (print "[PASS] wasm body post-pass self-test (44 cases)") 0)
       (error (cat "wasm body post-pass self-test failed: " (format-sexp bad))))))
 
 ;; Compatibility wrapper over `xa-be-wasm-compile-mod-opts-v` with `check-p = nil`.
@@ -2267,8 +2289,27 @@
                      (equal (xa-be-wasm-peep-stub-loads tag-seq sm 'rt) tag-seq)
                      (equal (xa-be-wasm-peep-stub-loads vwr-seq sm 'rt) '(16 21 11))
                      (equal (xa-be-wasm-peep-stub-loads tag-seq sm t) '(16 10 11))
-                     (equal (xa-be-wasm-peep-stub-loads vwr-seq sm t) '(16 21 11)))))
-    (and ok-med ok-ov-hot ok-ofp ok-pp)))
+                     (equal (xa-be-wasm-peep-stub-loads vwr-seq sm t) '(16 21 11))))
+         ;; 5. `l.trunc` to `b1` on 64-bit BigInt immediates (outside 61-bit fixnum range) folds via `pconst-wrap`
+         ;; without crashing `fxand` (`-2^63 -> 0`, `2^63 - 1 -> 1`).
+         (tr-parsed (xa-air-parse-mod
+                      '(air-module WasmTruncB1
+                         (func trunc_b1_min () -> (b1)
+                           (block entry () (= (r b1) (l.trunc (type b1) (i -9223372036854775808))) (ret r)))
+                         (func trunc_b1_max () -> (b1)
+                           (block entry () (= (r b1) (l.trunc (type b1) (i 9223372036854775807))) (ret r))))))
+         (tr-fns (if (xa-air-err-p tr-parsed) nil (xa-air-mod-funcs (cdr tr-parsed))))
+         (tr-mc (put (put (map) "nogc" (map)) "fns" (map)))
+         (tr-f0 (if (pairp tr-fns) (nth 0 tr-fns) nil))
+         (tr-f1 (if (pairp tr-fns) (nth 1 tr-fns) nil))
+         (tr-i0 (if (null tr-f0) nil (xa-air-v-inst-at (xa-air-blk-insts (xa-air-v-blk-at (xa-air-fn-blocks tr-f0) 0)) 0)))
+         (tr-i1 (if (null tr-f1) nil (xa-air-v-inst-at (xa-air-blk-insts (xa-air-v-blk-at (xa-air-fn-blocks tr-f1) 0)) 0)))
+         (tr-e0 (if (null tr-i0) nil (reverse (car (xa-be-wasm-emit-unary tr-i0 "l.trunc" (xa-be-wasm-mk-fx tr-f0 nil nil nil tr-mc) tr-mc nil)))))
+         (tr-e1 (if (null tr-i1) nil (reverse (car (xa-be-wasm-emit-unary tr-i1 "l.trunc" (xa-be-wasm-mk-fx tr-f1 nil nil nil tr-mc) tr-mc nil)))))
+         (ok-tb1 (and (pairp tr-e0) (pairp tr-e1)
+                      (equal (car tr-e0) 65) (equal (nth 1 tr-e0) 0)
+                      (equal (car tr-e1) 65) (equal (nth 1 tr-e1) 1))))
+    (and ok-med ok-ov-hot ok-ofp ok-pp ok-tb1)))
 
 ;; CLI self-test (`--call xa-be-wasm-linear-alloc-cf-selftest-cli`) verifying direct O(M + S log S + V log V)
 ;; shadow-slot linear-scan allocation, skew-heap subtree retention (M07), hybrid <=/> 2^20 threshold dispatch,
