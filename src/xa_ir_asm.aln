@@ -492,11 +492,12 @@
     (label ".Lrt_sse42_noavx_key") (ascii "ALIEN_NO_AVX2=")))
 
 ;; Emit `rt_x64_detect_avx2_fma()` and `rt_x64_detect_avx512vl_dq()`: probe CPUID + OSXSAVE + XGETBV(0) + F16C + AVX2
-;; and AVX-512F+DQ+VL for C-hosted `--out-obj`/`--lib`/ACR/Win64 binaries. Preserves rbx, rsi, rdi (SysV & Win64 safe).
+;; and AVX-512F+DQ+VL for C-hosted `--out-obj`/`--lib`/ACR/Win64 binaries. Non-faulting startup leaf: saves rbx in
+;; volatile r11 (no stack frame or Win64 .pdata/.xdata); preserves rbx, rsi, rdi, rbp, rsp, r12..r15 (SysV & Win64).
 (def xa-rt-x64-detect-avx2-onto (acc)
   (xa-asm acc
     (label "rt_x64_detect_avx2_fma")
-    (push 3) (xor-rr 0 0) (mov-ripr "rt_has_avx512vl_dq" 0)
+    (mov-rr 11 3) (xor-rr 0 0) (mov-ripr "rt_has_avx512vl_dq" 0)
     (cpuid) (mov-rr 8 0) (cmp-ri 8 1) (jcc "b" ".Lrt_det_avx2_done")
     (mov-ri 0 1) (cpuid) (mov-rr 9 1) (mov-rr 10 9)
     (and-ri 10 939524096) (cmp-ri 10 939524096) (jcc "ne" ".Lrt_det_chk_avx2")
@@ -508,14 +509,14 @@
     (xor-rr 1 1) (xgetbv) (and-ri 0 6) (cmp-ri 0 6) (jcc "ne" ".Lrt_det_avx2_done")
     (mov-ri 0 7) (xor-rr 1 1) (cpuid) (test-ri 3 32) (jcc "e" ".Lrt_det_avx2_done")
     (mov-ri 0 1) (mov-ripr "rt_has_avx2_fma" 0)
-    (label ".Lrt_det_avx2_done") (pop 3) (ret)
+    (label ".Lrt_det_avx2_done") (mov-rr 3 11) (ret)
     (label "rt_x64_detect_avx512vl_dq")
-    (push 3) (mov-rrip 0 "rt_has_avx2_fma") (cmp-ri 0 0) (jcc "e" ".Lrt_det_a512_done")
+    (mov-rr 11 3) (mov-rrip 0 "rt_has_avx2_fma") (cmp-ri 0 0) (jcc "e" ".Lrt_det_a512_done")
     (mov-ri 0 7) (xor-rr 1 1) (cpuid)
     (shr-ri 3 16) (and-ri 3 32771) (cmp-ri 3 32771) (jcc "ne" ".Lrt_det_a512_done")
     (xor-rr 1 1) (xgetbv) (and-ri 0 230) (cmp-ri 0 230) (jcc "ne" ".Lrt_det_a512_done")
     (mov-ri 0 1) (mov-ripr "rt_has_avx512vl_dq" 0)
-    (label ".Lrt_det_a512_done") (pop 3) (ret)))
+    (label ".Lrt_det_a512_done") (mov-rr 3 11) (ret)))
 
 ;; Emit EVEX `vmovdqu64` load (opc=111) or store (opc=127) for `zmm16..24` at `[base + disp]` (`disp` in 0/64/128/192).
 (def- xa-rt-zmm-m (opc z base disp acc)
@@ -540,11 +541,33 @@
     (movdqu-xm 0 6 0) (movdqu-xm 1 6 16) (movdqu-xm 2 6 32) (movdqu-xm 3 6 48)
     (movdqu-mx 7 0 0) (movdqu-mx 7 16 1) (movdqu-mx 7 32 2) (movdqu-mx 7 48 3) (ret)
     (label ".Lrcf_ne64") (jcc "b" ".Lrcf_lt64")
-    (mov-rrip 0 "rt_has_avx512vl_dq") (test-rr 0 0) (jcc "e" ".Lrcf_sse_lp")))
+    (mov-rrip 0 "rt_has_avx512vl_dq") (test-rr 0 0) (jcc "e" ".Lrcf_no512")))
 
-;; Emit cold `1..63 B` and non-AVX-512 `>64 B` SSE2 fallback tails of `rt_x64_u8_copy_fast`.
-(def- xa-rt-x64-u8-copy-fast-tail (acc)
+;; Emit non-AVX-512 `>64 B` 32-byte AVX2 path (ymm0..ymm3 only, vzeroupper on every exit; SysV & Win64 safe)
+;; with SSE2 fallback when `rt_has_avx2_fma == 0`.
+(def- xa-rt-x64-u8-copy-avx2-onto (acc)
   (xa-asm acc
+    (label ".Lrcf_no512") (mov-rrip 0 "rt_has_avx2_fma") (test-rr 0 0) (jcc "e" ".Lrcf_sse_lp")
+    (cmp-ri 2 128) (jcc "a" ".Lrcf_a2_gt128")
+    (xa-rt-lea 8 6 2 -64) (xa-rt-lea 9 7 2 -64)
+    (vmovdqu-ym 0 6 0) (vmovdqu-ym 1 6 32) (vmovdqu-ym 2 8 0) (vmovdqu-ym 3 8 32)
+    (vmovdqu-my 7 0 0) (vmovdqu-my 7 32 1) (vmovdqu-my 9 0 2) (vmovdqu-my 9 32 3) (vzeroupper) (ret)
+    (label ".Lrcf_a2_gt128") (xa-rt-lea 9 6 2 -128) (xa-rt-lea 8 7 2 -128)
+    (test-ri 7 31) (jcc "e" ".Lrcf_a2_lp")
+    (vmovdqu-ym 0 6 0) (vmovdqu-my 7 0 0)
+    (mov-rr 1 7) (or-ri 7 31) (add-ri 7 1) (sub-rr 6 1) (add-rr 6 7)
+    (cmp-rr 8 7) (jcc "be" ".Lrcf_a2_tail")
+    (align16) (label ".Lrcf_a2_lp")
+    (vmovdqu-ym 0 6 0) (vmovdqu-ym 1 6 32) (vmovdqu-ym 2 6 64) (vmovdqu-ym 3 6 96)
+    (vmovdqu-my 7 0 0) (vmovdqu-my 7 32 1) (vmovdqu-my 7 64 2) (vmovdqu-my 7 96 3)
+    (add-ri 6 128) (add-ri 7 128) (cmp-rr 8 7) (jcc "a" ".Lrcf_a2_lp")
+    (label ".Lrcf_a2_tail")
+    (vmovdqu-ym 0 9 0) (vmovdqu-ym 1 9 32) (vmovdqu-ym 2 9 64) (vmovdqu-ym 3 9 96)
+    (vmovdqu-my 8 0 0) (vmovdqu-my 8 32 1) (vmovdqu-my 8 64 2) (vmovdqu-my 8 96 3) (vzeroupper) (ret)))
+
+;; Emit cold `1..63 B` and non-AVX-512 `>64 B` AVX2/SSE2 fallback tails of `rt_x64_u8_copy_fast`.
+(def- xa-rt-x64-u8-copy-fast-tail (acc)
+  (xa-asm (xa-rt-x64-u8-copy-avx2-onto acc)
     (label ".Lrcf_lt64") (cmp-ri 2 32) (jcc "a" ".Lrcf_33_63")
     (cmp-ri 2 16) (jcc "a" ".Lrcf_17_32") (jcc "e" ".Lrcf_16")
     (cmp-ri 2 8) (jcc "ae" ".Lrcf_8_15") (cmp-ri 2 4) (jcc "ae" ".Lrcf_4_7") (cmp-ri 2 2) (jcc "ae" ".Lrcf_2_3")
