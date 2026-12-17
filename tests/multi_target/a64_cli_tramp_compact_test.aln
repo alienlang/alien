@@ -1,0 +1,278 @@
+#!/usr/bin/env alien-run
+;;; Regression suite for compacted AArch64 CLI startup and runtime trampolines
+;;; (`ldr-rx`/`str-rx`/`ldr-rb` indexed loads/stores and `cbz`/`cbnz` zero-compare branches):
+;;;   1. Pure-Alien ELF64 parser checks that `examples/crypto_ct_verified.aln` (`-O2 --target aarch64-linux`)
+;;;      has exactly 1 nonempty RW `PT_LOAD` and total RW page-union `dirty_pages <= 6`, locates `_start`'s
+;;;      exact symbol extent from the paired `-g` ELF64 `.symtab`/`.strtab` (verifying byte-identical `_start`
+;;;      in stripped vs `-g`), and decodes strictly `_start` for scaled `ldr [xB, xI, lsl #3]`, `ldrb [xB, xI]`,
+;;;      64-bit `cbz`/`cbnz`, and zero `cmp #0 ; b.eq/b.ne`.
+;;;   2. Live qemu-aarch64 verification of CLI stub flag dispatch (`--gc-size`, `-s`, `--call`, `--arg`,
+;;;      `--int-arg`, `--args`, `--raw`, `--gc-stats`, `--bench`, `--` user argv, `--out`, error exits)
+;;;      plus `xa-cli-main` non-zero/zero exit code return (`.La_cli_exit_ret`).
+;;;   3. Live qemu-aarch64 verification of runtime trampolines (>8-arg `rt_call_clo`, runtime >16-arg fixed
+;;;      and variadic `rt_call_clo_vec` `.La_ccv_xlp`/`.La_ccv_vlp`, `xa-try`, `catch-return`/`rt_unwind_return`
+;;;      both with and without active `with-arena`, and `spawn`/`send`/`recv`).
+
+(import str :as s)
+(import sh :as sh)
+
+(def- chk ((name str) (ok bool)) -> bool (!io !try)
+  (if ok
+    (progn (print (cat "  [PASS] " name)) t)
+    (error (cat "FAIL: " name))))
+
+(def- run-ok ((argv (list str))) -> str (!io !exec !try)
+  (let* ((r (sh/exec-cmd argv ""))
+         (rc (at r 0)))
+    (if (fx= rc 0)
+      (at r 1)
+      (error (cat "cmd failed (" (str rc) "): " (string-join argv " ") "\n" (at r 1) "\n" (at r 2))))))
+
+(def- u16-le ((b str) (o i64)) -> i64
+  (fxor (char-code-at b o) (fxshl (char-code-at b (fx+ o 1)) 8)))
+
+(def- u32-le ((b str) (o i64)) -> i64
+  (fxor (u16-le b o) (fxshl (u16-le b (fx+ o 2)) 16)))
+
+(def- u64-le ((b str) (o i64)) -> i64
+  (fxor (u32-le b o) (fxshl (u32-le b (fx+ o 4)) 32)))
+
+(def- add-page-range ((pm (map i64 bool)) (p i64) (p1 i64)) -> (map i64 bool)
+  (if (fx>= p p1)
+    pm
+    (add-page-range (map-put pm p t) (fx+ p 1) p1)))
+
+;;; Scan ELF64 program headers: returns `(list rw-pages-union rw-nonempty-cnt rx-off rx-va rx-fsz)`.
+(def- elf-scan-phdrs ((b str) (phoff i64) (phent i64) (phnum i64) (entry i64) (i i64)
+                      (rw-pm (map i64 bool)) (rw-cnt i64)
+                      (rx-off i64) (rx-va i64) (rx-fsz i64)) -> (list i64)
+  (if (fx>= i phnum)
+    (list (len rw-pm) rw-cnt rx-off rx-va rx-fsz)
+    (let* ((o (fx+ phoff (fx* i phent)))
+           (pty (u32-le b o))
+           (pflg (u32-le b (fx+ o 4)))
+           (poff (u64-le b (fx+ o 8)))
+           (pva (u64-le b (fx+ o 16)))
+           (pfsz (u64-le b (fx+ o 32)))
+           (pmsz (u64-le b (fx+ o 40)))
+           (is-rw (and (fx= pty 1) (not (fx= (fxand pflg 2) 0)) (fx> pmsz 0)))
+           (is-rx (and (fx= pty 1) (not (fx= (fxand pflg 1) 0))
+                       (fx>= entry pva) (fx< entry (fx+ pva pfsz))))
+           (npm (if is-rw
+                  (add-page-range rw-pm (fxshr pva 12) (fxshr (fx+ (fx+ pva pmsz) 4095) 12))
+                  rw-pm))
+           (ncnt (if is-rw (fx+ rw-cnt 1) rw-cnt)))
+      (elf-scan-phdrs b phoff phent phnum entry (fx+ i 1) npm ncnt
+        (if is-rx poff rx-off) (if is-rx pva rx-va) (if is-rx pfsz rx-fsz)))))
+
+(def- cstr-eq-at ((b str) (off i64) (want str) (i i64)) -> bool
+  (if (fx>= i (len want))
+    (and (fx< (fx+ off i) (len b)) (fx= (char-code-at b (fx+ off i)) 0))
+    (and (fx< (fx+ off i) (len b))
+         (fx= (char-code-at b (fx+ off i)) (char-code-at want i))
+         (cstr-eq-at b off want (fx+ i 1)))))
+
+;;; Locate `.symtab` (`sh_type == 2`) in an ELF64 section header table: returns `(list off sz entsz link)`.
+(def- elf-find-symtab ((b str) (shoff i64) (shent i64) (shnum i64) (i i64)) -> (list i64)
+  (if (fx>= i shnum)
+    (list -1 0 0 -1)
+    (let* ((o (fx+ shoff (fx* i shent)))
+           (sty (u32-le b (fx+ o 4))))
+      (if (fx= sty 2)
+        (list (u64-le b (fx+ o 24)) (u64-le b (fx+ o 32))
+              (u64-le b (fx+ o 56)) (u32-le b (fx+ o 40)))
+        (elf-find-symtab b shoff shent shnum (fx+ i 1))))))
+
+;;; Find symbol `name` in `.symtab`/`.strtab`: returns `(list st-value st-size)` or `(list -1 0)`.
+(def- elf-find-sym ((b str) (off i64) (end i64) (entsz i64) (stroff i64) (name str)) -> (list i64)
+  (if (or (fx<= entsz 0) (fx> (fx+ off entsz) end))
+    (list -1 0)
+    (let ((no (u32-le b off)))
+      (if (cstr-eq-at b (fx+ stroff no) name 0)
+        (list (u64-le b (fx+ off 8)) (u64-le b (fx+ off 16)))
+        (elf-find-sym b (fx+ off entsz) end entsz stroff name)))))
+
+;;; Return exact `(list st-value st-size)` of `name` from a `-g` ELF64 binary.
+(def- elf-sym-extent ((b str) (name str)) -> (list i64)
+  (let* ((shoff (u64-le b 40))
+         (shent (u16-le b 58))
+         (shnum (u16-le b 60))
+         (st (if (and (fx> shoff 0) (fx> shent 0) (fx> shnum 0))
+               (elf-find-symtab b shoff shent shnum 0)
+               (list -1 0 0 -1)))
+         (sym-off (nth 0 st))
+         (sym-sz (nth 1 st))
+         (sym-ent (nth 2 st))
+         (str-idx (nth 3 st)))
+    (if (or (fx< sym-off 0) (fx< str-idx 0) (fx>= str-idx shnum))
+      (list -1 0)
+      (let ((str-off (u64-le b (fx+ (fx+ shoff (fx* str-idx shent)) 24))))
+        (elf-find-sym b sym-off (fx+ sym-off sym-sz) sym-ent str-off name)))))
+
+(def- bytes-eq-range ((a str) (oa i64) (b str) (ob i64) (n i64) (i i64)) -> bool
+  (if (fx>= i n)
+    t
+    (and (fx= (char-code-at a (fx+ oa i)) (char-code-at b (fx+ ob i)))
+         (bytes-eq-range a oa b ob n (fx+ i 1)))))
+
+;;; Decode 32-bit LE AArch64 words strictly within `[off, end)` (exact `_start` symbol extent):
+;;; returns `(list word-count ldr-rx-count ldr-rb-count cbz-nz-count cmp0-beq-count)`.
+(def- scan-start-words ((b str) (off i64) (end i64) (nw i64)
+                        (n-lrx i64) (n-lrb i64) (n-cbz i64) (n-cmp0 i64)
+                        (prev-cmp0 bool)) -> (list i64)
+  (if (fx> (fx+ off 4) end)
+    (list nw n-lrx n-lrb n-cbz n-cmp0)
+    (let* ((w (u32-le b off))
+           (is-lrx (fx= (fxand w 4292934656) 4167071744))  ;; (w & 0xFFE0FC00) == 0xF8607800
+           (is-lrb (fx= (fxand w 4292934656) 945842176))   ;; (w & 0xFFE0FC00) == 0x38606800
+           (is-cbz (fx= (fxand w 4261412864) 3019898880))  ;; (w & 0xFE000000) == 0xB4000000
+           (is-beq (fx= (fxand w 4278190110) 1409286144))  ;; (w & 0xFF00001E) == 0x54000000 (b.eq/b.ne)
+           (is-cmp (fx= (fxand w 4294966303) 4043309087))  ;; (w & 0xFFFFFC1F) == 0xF100001F (cmp Xn, #0)
+           (hit-c0 (and prev-cmp0 is-beq)))
+      (scan-start-words b (fx+ off 4) end (fx+ nw 1)
+        (if is-lrx (fx+ n-lrx 1) n-lrx)
+        (if is-lrb (fx+ n-lrb 1) n-lrb)
+        (if is-cbz (fx+ n-cbz 1) n-cbz)
+        (if hit-c0 (fx+ n-cmp0 1) n-cmp0)
+        is-cmp))))
+
+(def- fixture-src () -> str
+  (cat "(def echo-cli (a b c d) (list a b c d))\n"
+       "(def raw-str () \"hello-raw\")\n"
+       "(def add2 (a b) (+ a b))\n"
+       "(def sum10 (a b c d e f g h i j) (+ a b c d e f g h i j))\n"
+       "(def- sum-list (xs acc) (if (null xs) acc (sum-list (cdr xs) (+ acc (car xs)))))\n"
+       "(def sum-var (&rest xs) (sum-list xs 0))\n"
+       "(def- make-seq (n base acc)\n"
+       "  (if (<= n 0) acc (make-seq (- n 1) base (cons (+ base n) acc))))\n"
+       "(def- apply-dyn (f xs) (apply f xs))\n"
+       "(def cli-tail () (!io) (cli-args))\n"
+       "(def thr-worker (dst) (!actors) (send dst 99))\n"
+       "(def- ret-helper (x) (if (> x 0) (return-val 77) 0))\n"
+       "(def- ret-early-arena (x) (catch-return (progn (with-arena (ret-helper x)) 0)))\n"
+       "(def- ret-early-plain (x) (catch-return (progn (ret-helper x) 0)))\n"
+       "(def tramp-suite () (!io !try !actors)\n"
+       "  (let* ((f10 (lambda (a b c d e f g h i j) (+ a b c d e f g h i j)))\n"
+       "         (f18 (lambda (a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 b0 b1 b2 b3 b4 b5 b6 b7)\n"
+       "                (+ (+ (+ (+ a0 a1) (+ a2 a3)) (+ (+ a4 a5) (+ a6 a7)))\n"
+       "                   (+ (+ (+ a8 a9) (+ b0 b1)) (+ (+ b2 b3) (+ b4 b5)))\n"
+       "                   (+ b6 b7))))\n"
+       "         (xs10 '(1 2 3 4 5 6 7 8 9 10))\n"
+       "         (xs18 (make-seq 18 100 nil))\n"
+       "         (xs20 (make-seq 20 0 nil))\n"
+       "         (r1 (apply f10 xs10))\n"
+       "         (r2 (apply sum10 '(10 20 30 40 50 60 70 80 90 100)))\n"
+       "         (r3 (apply sum-var '(2 4 6 8 10 12 14 16 18 20)))\n"
+       "         (r4 (apply-dyn f18 xs18))\n"
+       "         (r5 (apply-dyn + xs20))\n"
+       "         (t-ok (xa-try (lambda () (+ 40 2))))\n"
+       "         (t-err (xa-try (lambda () (error \"boom\"))))\n"
+       "         (cr1 (ret-early-arena 1))\n"
+       "         (cr2 (ret-early-plain 1))\n"
+       "         (post (with-arena (sum-list (make-seq 32 0 nil) 0)))\n"
+       "         (me (self))\n"
+       "         (_ (spawn thr-worker (list me)))\n"
+       "         (r-thr (recv)))\n"
+       "    (list r1 r2 r3 r4 r5 (at t-ok 0) (at t-ok 1) (at t-err 0) cr1 cr2 post r-thr)))\n"))
+
+(def- exit-fixture-src () -> str
+  (cat "(def xa-cli-main () -> i64 (!io)\n"
+       "  (if (null (cli-args)) 42 0))\n"))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((env-b (sh/getenv "BUILD"))
+         (build (if (and (stringp env-b) (fx> (len env-b) 0)) env-b "build"))
+         (alien (cat (sh/abs-path build) "/alien"))
+         (qemu (sh/find-qemu-aarch64))
+         (dir (sh/mktemp-dir "a64-cli-tramp-compact"))
+         (src (cat dir "/a64_cli_tramp.aln"))
+         (bin (cat dir "/a64_cli_tramp"))
+         (esrc (cat dir "/a64_cli_exit.aln"))
+         (ebin (cat dir "/a64_cli_exit"))
+         (outf (cat dir "/raw_out.txt"))
+         (cbin (cat dir "/app_crypto_a64"))
+         (cbin-g (cat dir "/app_crypto_a64_g")))
+    (print "=== AArch64 Compacted CLI Startup & Runtime Trampoline Suite ===")
+    (write-file src (fixture-src))
+    (write-file esrc (exit-fixture-src))
+    (run-ok (list alien "--target" "aarch64-linux" "-O2" "--lib-dir" "lib" "--file" src "--bin" bin))
+    (run-ok (list alien "--target" "aarch64-linux" "-O2" "--lib-dir" "lib" "--file" esrc "--bin" ebin))
+    (run-ok (list alien "--target" "aarch64-linux" "-O2" "--lib-dir" "lib"
+                  "--file" "examples/crypto_ct_verified.aln" "--bin" cbin))
+    (run-ok (list alien "--target" "aarch64-linux" "-O2" "-g" "--lib-dir" "lib"
+                  "--file" "examples/crypto_ct_verified.aln" "--bin" cbin-g))
+    (let* ((cb (read-file cbin))
+           (cbg (read-file cbin-g))
+           (entry (u64-le cb 24))
+           (ph (elf-scan-phdrs cb (u64-le cb 32) (u16-le cb 54) (u16-le cb 56) entry 0 (map) 0 -1 -1 0))
+           (dp (nth 0 ph))
+           (rw-cnt (nth 1 ph))
+           (rx-off (nth 2 ph))
+           (rx-va (nth 3 ph))
+           (rx-fsz (nth 4 ph))
+           (entry-g (u64-le cbg 24))
+           (ph-g (elf-scan-phdrs cbg (u64-le cbg 32) (u16-le cbg 54) (u16-le cbg 56) entry-g 0 (map) 0 -1 -1 0))
+           (sym (elf-sym-extent cbg "_start"))
+           (st-va (nth 0 sym))
+           (st-sz (nth 1 sym))
+           (st-off (if (and (fx>= rx-off 0) (fx= st-va entry)) (fx+ rx-off (fx- st-va rx-va)) -1))
+           (st-off-g (if (and (fx>= (nth 2 ph-g) 0) (fx= st-va entry-g))
+                       (fx+ (nth 2 ph-g) (fx- st-va (nth 3 ph-g))) -1))
+           (extent-ok (and (fx> st-sz 0) (fx= (fxand st-sz 3) 0)
+                           (fx>= st-off 0) (fx<= (fx+ st-off st-sz) (fx+ rx-off rx-fsz))
+                           (fx>= st-off-g 0) (fx<= (fx+ st-off-g st-sz) (len cbg))
+                           (bytes-eq-range cb st-off cbg st-off-g st-sz 0)))
+           (st (if extent-ok
+                 (scan-start-words cb st-off (fx+ st-off st-sz) 0 0 0 0 0 nil)
+                 (list 0 0 0 0 99)))
+           (nw (nth 0 st))
+           (n-lrx (nth 1 st))
+           (n-lrb (nth 2 st))
+           (n-cbz (nth 3 st))
+           (n-cmp0 (nth 4 st)))
+      (chk (cat "crypto_ct_verified aarch64-linux -O2 RW page-union dirty_pages <= 6 (got "
+                (str dp) ", rw_segs=" (str rw-cnt) ")")
+        (and (fx= rw-cnt 1) (fx> dp 0) (fx<= dp 6)))
+      (chk (cat "exact _start symbol extent matched stripped vs -g (" (str st-sz) " B = " (str nw) " insns)")
+        extent-ok)
+      (chk (cat "_start decoded directly (" (str nw) " insns): ldr-rx=" (str n-lrx)
+                " ldr-rb=" (str n-lrb) " cbz/cbnz=" (str n-cbz))
+        (and (fx> nw 500) (fx>= n-lrx 40) (fx>= n-lrb 1) (fx>= n-cbz 40)))
+      (chk (cat "_start has zero redundant cmp #0 ; b.eq/b.ne pairs (got " (str n-cmp0) ")")
+        (fx= n-cmp0 0)))
+    (if (null qemu)
+      (progn (print "  [SKIP] qemu-aarch64 live CLI/trampoline checks (no qemu-aarch64)") t)
+      (let* ((r-echo (sh/exec-cmd (list qemu bin "--gc-size" "65536" "--call" "echo-cli"
+                                        "--arg" "hi" "--int-arg" "42" "--args" "(10 20)") ""))
+             (r-raw (sh/exec-cmd (list qemu bin "--raw" "--out" outf "--call" "raw-str") ""))
+             (r-sum (sh/exec-cmd (list qemu bin "-s" "65536" "--gc-stats" "--call" "sum10"
+                                       "--args" "(1 2 3 4 5 6 7 8 9 10)") ""))
+             (r-dd (sh/exec-cmd (list qemu bin "--call" "cli-tail" "--" "--alpha" "--beta") ""))
+             (r-bn (sh/exec-cmd (list qemu bin "--bench" "2" "--call" "add2" "--args" "(3 7)") ""))
+             (r-tr (sh/exec-cmd (list qemu bin "--call" "tramp-suite") ""))
+             (r-bad (sh/exec-cmd (list qemu bin "--call") ""))
+             (r-unk (sh/exec-cmd (list qemu bin "--call" "no_such_fn") ""))
+             (r-ex42 (sh/exec-cmd (list qemu ebin) ""))
+             (r-ex0 (sh/exec-cmd (list qemu ebin "--" "ok") ""))
+             (r-cr (sh/exec-cmd (list qemu cbin) "")))
+        (chk "AArch64 CLI stub (--gc-size, --call, --arg, --int-arg, --args)"
+          (and (fx= (at r-echo 0) 0) (equal (s/trim (at r-echo 1)) "(\"hi\" 42 10 20)")))
+        (chk "AArch64 CLI stub (--raw --out file emit)"
+          (and (fx= (at r-raw 0) 0) (equal (read-file outf) "hello-raw")))
+        (chk "AArch64 CLI stub (-s, --gc-stats, 10-arg --call)"
+          (and (fx= (at r-sum 0) 0) (equal (s/trim (at r-sum 1)) "55") (s/contains (at r-sum 2) "GC_COLLECTIONS=")))
+        (chk "AArch64 CLI stub (-- user argv scan)"
+          (and (fx= (at r-dd 0) 0) (equal (s/trim (at r-dd 1)) "(\"--alpha\" \"--beta\")")))
+        (chk "AArch64 CLI stub (--bench loop & stderr report)"
+          (and (fx= (at r-bn 0) 0) (equal (s/trim (at r-bn 1)) "10") (s/contains (at r-bn 2) "BENCH_MS=")))
+        (chk "AArch64 trampolines (>8-arg rt_call_clo, >16-arg fixed+var rt_call_clo_vec, xa-try, catch-return, spawn)"
+          (and (fx= (at r-tr 0) 0) (equal (s/trim (at r-tr 1)) "(55 550 110 1971 210 ok 42 err 77 77 528 99)")))
+        (chk "AArch64 CLI stub error exits (--call missing value=2, unknown export=1)"
+          (and (fx= (at r-bad 0) 2) (fx= (at r-unk 0) 1)))
+        (chk "AArch64 xa-cli-main non-zero/zero exit code (.La_cli_exit_ret: 42 and 0)"
+          (and (fx= (at r-ex42 0) 42) (fx= (at r-ex0 0) 0)))
+        (chk "AArch64 -O2 crypto_ct_verified executes cleanly under qemu-aarch64"
+          (fx= (at r-cr 0) 0))))
+    (sh/rm-rf dir)
+    (print "=== a64_cli_tramp_compact_test: ALL PASSED ===")
+    0))
