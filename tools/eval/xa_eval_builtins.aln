@@ -203,24 +203,66 @@
     stk
     (xae-push-eq-vec a b (fx- i 1) nd (cons (cons nd (cons (at a i) (at b i))) stk))))
 
-;; Scans map keys for one structurally equal to k via xae-equal, only comparing pairs where at least one side
-;; contains a raw-struct wrapper (all other keys were already resolved with AOT depth-probing parity by native HAMT).
-(def xae-map-find-eq-key-loop ((m map) k (k-has-raw bool) (ks (list any)))
+;; Tests whether value v contains any raw-struct wrapper, short-circuiting scalars in O(1).
+(def- xae-val-has-raw-p (v) -> bool
   (cond
-    ((null ks) nil)
-    ((and (or k-has-raw (xae-val-has-raw-loop (list (car ks)) (xae-eqt-new)))
-          (xae-equal (car ks) k))
-     (cons t (car ks)))
-    (t (xae-map-find-eq-key-loop m k k-has-raw (cdr ks)))))
+    ((xae-raw-struct-p v) t)
+    ((xae-nan-map-p v)
+     (if (not (null (xae-nan-map-ridx v))) t (xae-val-has-raw-loop (list v) (xae-eqt-new))))
+    ((or (pairp v) (vecp v) (mapp v)) (xae-val-has-raw-loop (list v) (xae-eqt-new)))
+    (t nil)))
 
-;; Scans map keys for one structurally equal to k via xae-equal when either k or a key in m wraps a raw struct.
-(def xae-map-find-eq-key ((m map) k (ks (list any)))
-  (if (null ks)
+;; Finds the first key in a canonical raw-index bucket structurally equal to k via xae-equal.
+(def- xae-ridx-find-eq (bkt k)
+  (cond
+    ((null bkt) nil)
+    ((xae-equal (car bkt) k) (cons t (car bkt)))
+    (t (xae-ridx-find-eq (cdr bkt) k))))
+
+;; Removes the key host-equal to orig from a canonical raw-index bucket.
+(def- xae-ridx-rem-eq (bkt orig acc)
+  (cond
+    ((null bkt) (reverse acc))
+    ((or (eq (car bkt) orig) (equal (car bkt) orig)) (append (reverse acc) (cdr bkt)))
+    (t (xae-ridx-rem-eq (cdr bkt) orig (cons (car bkt) acc)))))
+
+;; Adds orig under canonical unwrapped key ck in the raw-key index map.
+(def- xae-ridx-add (ridx ck orig) -> map
+  (let* ((m (if (null ridx) (map) ridx))
+         (bkt (get-or m ck nil)))
+    (put m ck (cons orig bkt))))
+
+;; Removes orig under canonical unwrapped key ck from ridx, returning nil when empty.
+(def- xae-ridx-del (ridx ck orig)
+  (if (null ridx)
     nil
-    (let ((k-raw (xae-val-has-raw-loop (list k) (xae-eqt-new))))
-      (if (or k-raw (xae-val-has-raw-loop ks (xae-eqt-new)))
-        (xae-map-find-eq-key-loop m k k-raw ks)
-        nil))))
+    (let ((bkt (get-or ridx ck nil)))
+      (if (null bkt)
+        ridx
+        (let* ((nb (xae-ridx-rem-eq bkt orig nil))
+               (nm (if (null nb) (del ridx ck) (put ridx ck nb))))
+          (if (fx= (len nm) 0) nil nm))))))
+
+;; Wraps base with metadata only when at least one NaN key, NaN value, or raw-struct key is present.
+(def- xae-wrap-ext-map ((base map) nans (nvc i64) ridx)
+  (if (and (null nans) (fx= nvc 0) (null ridx))
+    base
+    (xae-make-ext-map base nans nvc ridx)))
+
+;; Rebuilds nvc and ridx from a wire-unpacked base map in a single pass.
+(def- xae-rebuild-ext-loop ((base map) ks (nvc i64) ridx)
+  (if (null ks)
+    (values nvc ridx)
+    (let* ((k (car ks))
+           (v (get base k))
+           (nvc2 (if (xae-has-nan-p v) (fx+ nvc 1) nvc))
+           (ridx2 (if (xae-val-has-raw-p k) (xae-ridx-add ridx (xae-unwrap-raw-deep k) k) ridx)))
+      (xae-rebuild-ext-loop base (cdr ks) nvc2 ridx2))))
+
+;; Reconstructs an extended map after actor wire unpacking with exact nvc and ridx metadata.
+(def xae-rebuild-ext-map ((base map) nans)
+  (bind (nvc ridx) (xae-rebuild-ext-loop base (map-keys base) 0 nil)
+    (xae-wrap-ext-map base nans nvc ridx)))
 
 ;; Tests whether any element of an f64-vec is IEEE NaN.
 (def xae-f64-vec-has-nan-p ((v f64-vec) (i i64) (n i64)) -> bool
@@ -245,7 +287,8 @@
       (cond
         ((f64p item)
          (if (not (f64= item item)) t (xae-has-nan-loop rem seen)))
-        ((xae-nan-map-p item) t)
+        ((xae-nan-map-p item)
+         (if (xae-map-has-nan-p item) t (xae-has-nan-loop rem seen)))
         ((f64-vecp item)
          (if (xae-f64-vec-has-nan-p item 0 (f64-vec-len item))
            t
@@ -267,6 +310,13 @@
                (xae-has-nan-loop (xae-push-vec-work item (fx- (len item) 1) rem) ns)))))
         (t (xae-has-nan-loop rem seen))))))
 
+;; Tests whether any f64 payload field (indices 1..n-1) of a raw-f64 struct inner vector is IEEE NaN.
+(def- xae-raw-f64-has-nan-p ((iv vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((let ((x (at iv i))) (and (f64p x) (not (f64= x x)))) t)
+    (t (xae-raw-f64-has-nan-p iv (fx+ i 1) n))))
+
 ;; The root of the walk has no pending siblings. Peel unary spines without building an identity table;
 ;; a real fork still uses the DAG-aware worklist so repeated branches are not expanded exponentially.
 (def- xae-has-nan-p (v) -> bool
@@ -275,106 +325,124 @@
          (i64-vecp v) (i32-vecp v) (u8-vecp v) (functionp v))
      nil)
     ((f64p v) (not (f64= v v)))
+    ((xae-raw-struct-p v)
+     (if (eq (xae-raw-struct-rkind v) 'raw-i64)
+       nil
+       (let ((iv (xae-raw-struct-inner v)))
+         (xae-raw-f64-has-nan-p iv 1 (len iv)))))
     ((and (pairp v) (null (cdr v))) (xae-has-nan-p (car v)))
     ((and (vecp v) (fx= (len v) 1)) (xae-has-nan-p (at v 0)))
     ((and (vecp v) (fx= (len v) 2) (numberp (at v 1))) (xae-has-nan-p (at v 0)))
-    ((xae-nan-map-p v) t)
+    ((xae-nan-map-p v) (xae-map-has-nan-p v))
     (t (xae-has-nan-loop (list v) (xae-eqt-new)))))
 
-;; Checks whether any value in host map m contains an IEEE NaN (base keys are guaranteed NaN-free).
-(def xae-host-map-vals-have-nan-p ((m map) (ks (list any))) -> bool
-  (cond
-    ((null ks) nil)
-    ((xae-has-nan-p (get m (car ks))) t)
-    (t (xae-host-map-vals-have-nan-p m (cdr ks)))))
-
-;; Looks up non-NaN key k in a host map m with raw-struct-vs-vec structural key parity, returning default on miss.
-(def xae-host-map-get-eq ((m map) k default (plain bool))
-  (let ((hit (get-or m k xae-unbound-sentinel)))
+;; Looks up non-NaN key k in base/ridx in O(1) HAMT ops with raw-struct-vs-vec structural key parity.
+(def- xae-ext-get-eq ((base map) ridx k default (plain bool))
+  (let ((hit (get-or base k xae-unbound-sentinel)))
     (cond
       ((not (eq hit xae-unbound-sentinel)) hit)
-      (plain default)
-      ((xae-raw-struct-p k)
-       (let ((h2 (get-or m (xae-raw-struct-inner k) xae-unbound-sentinel)))
-         (if (not (eq h2 xae-unbound-sentinel))
-           h2
-           default)))
-      ((or (vecp k) (pairp k) (mapp k))
-       (let ((found (xae-map-find-eq-key m k (map-keys m))))
-         (if found (get m (cdr found)) default)))
-      (t default))))
+      ((or plain (not (or (pairp k) (vecp k) (mapp k)))) default)
+      (t
+       (let* ((k-raw (xae-val-has-raw-p k))
+              (ck (if k-raw (xae-unwrap-raw-deep k) k))
+              (h2 (if k-raw (get-or base ck xae-unbound-sentinel) xae-unbound-sentinel)))
+         (cond
+           ((not (eq h2 xae-unbound-sentinel)) h2)
+           ((null ridx) default)
+           (t
+            (let* ((bkt (get-or ridx ck nil))
+                   (found (if (null bkt) nil (xae-ridx-find-eq bkt k))))
+              (if found (get base (cdr found)) default)))))))))
 
-;; Looks up key k in map m (host map or nan-map) with raw-struct-vs-vec and IEEE NaN key parity.
+;; Looks up key k in map m (plain host map or wrapped extended map) in O(1) HAMT ops.
 (def xae-map-get-eq (m k default (plain bool))
-  (if (xae-has-nan-p k)
-    default
-    (xae-host-map-get-eq (if (xae-nan-map-p m) (xae-nan-map-base m) m) k default plain)))
+  (cond
+    ((xae-has-nan-p k) default)
+    ((xae-nan-map-p m)
+     (xae-ext-get-eq (xae-nan-map-base m) (xae-nan-map-ridx m) k default plain))
+    (t (xae-ext-get-eq m nil k default plain))))
 
 ;; Tests whether map m contains any key structurally equal to k (including raw-struct/vec pairs).
 (def xae-map-has-eq (m k (plain bool)) -> bool
   (not (eq (xae-map-get-eq m k xae-unbound-sentinel plain) xae-unbound-sentinel)))
 
-;; Inserts non-NaN key k -> v into host map m while replacing any existing key structurally equal to k.
-(def xae-host-map-put-eq ((m map) k v (plain bool)) -> map
-  (cond
-    ((or plain (not (or (pairp k) (vecp k) (mapp k)))) (put m k v))
-    ((has m k) (put m k v))
-    ((xae-raw-struct-p k)
-     (let ((iv (xae-raw-struct-inner k)))
-       (if (has m iv) (put (del m iv) k v) (put m k v))))
-    ((or (vecp k) (pairp k) (mapp k))
-     (let ((found (xae-map-find-eq-key m k (map-keys m))))
-       (if found (put (del m (cdr found)) k v) (put m k v))))
-    (t (put m k v))))
+;; Updates base/nvc/ridx for a non-NaN compound key k -> v in O(1) HAMT ops when raw structs exist.
+(def- xae-map-put-compound ((base map) nans (nvc i64) ridx k v)
+  (let* ((k-raw (xae-val-has-raw-p k))
+         (ck (if k-raw (xae-unwrap-raw-deep k) k))
+         (hit-k (has base k))
+         (hit-ck (and (not hit-k) k-raw (has base ck)))
+         (bkt (if (or hit-k hit-ck (null ridx)) nil (get-or ridx ck nil)))
+         (hit-r (if (null bkt) nil (xae-ridx-find-eq bkt k)))
+         (has-old (or hit-k hit-ck (not (null hit-r))))
+         (orig (cond (hit-k k) (hit-ck ck) (hit-r (cdr hit-r)) (t k)))
+         (was-raw (or (and hit-k k-raw) (not (null hit-r))))
+         (old-nan (and has-old (fx> nvc 0) (xae-has-nan-p (get base orig))))
+         (new-nan (xae-has-nan-p v))
+         (nvc2 (fx+ nvc (fx- (if new-nan 1 0) (if old-nan 1 0))))
+         (base2 (if (and has-old (not (eq orig k))) (put (del base orig) k v) (put base k v)))
+         (ridx1 (if (and was-raw (not (eq orig k))) (xae-ridx-del ridx ck orig) ridx))
+         (ridx2 (if (and k-raw (not (and was-raw (eq orig k)))) (xae-ridx-add ridx1 ck k) ridx1)))
+    (xae-wrap-ext-map base2 nans nvc2 ridx2)))
 
-;; Inserts k -> v into map m, maintaining the invariant that a map is a nan-map iff it contains any NaN key or value.
+;; Inserts k -> v into map m in O(1) HAMT ops while maintaining exact NaN and raw-struct invariants.
 (def xae-map-put-eq (m k v (plain bool))
-  (cond
-    ((xae-has-nan-p k)
-     (if (xae-nan-map-p m)
-       (xae-make-nan-map (xae-nan-map-base m) (cons (cons k v) (xae-nan-map-entries m)))
-       (xae-make-nan-map m (list (cons k v)))))
-    ((xae-nan-map-p m)
-     (let* ((nbase (xae-host-map-put-eq (xae-nan-map-base m) k v plain))
-            (entries (xae-nan-map-entries m)))
-       (if (or (not (null entries)) (xae-has-nan-p v) (xae-host-map-vals-have-nan-p nbase (map-keys nbase)))
-         (xae-make-nan-map nbase entries)
-         nbase)))
-    ((xae-has-nan-p v)
-     (xae-make-nan-map (xae-host-map-put-eq m k v plain) nil))
-    (t (xae-host-map-put-eq m k v plain))))
+  (let* ((w (xae-nan-map-p m))
+         (base (if w (xae-nan-map-base m) m))
+         (nans (if w (xae-nan-map-entries m) nil))
+         (nvc (if w (xae-nan-map-nvc m) 0))
+         (ridx (if w (xae-nan-map-ridx m) nil)))
+    (cond
+      ((xae-has-nan-p k)
+       (xae-make-ext-map base (cons (cons k v) nans) nvc ridx))
+      ((or plain (not (or (pairp k) (vecp k) (mapp k))))
+       (let* ((old-nan (and (fx> nvc 0)
+                            (let ((old (get-or base k xae-unbound-sentinel)))
+                              (and (not (eq old xae-unbound-sentinel)) (xae-has-nan-p old)))))
+              (new-nan (xae-has-nan-p v))
+              (nvc2 (fx+ nvc (fx- (if new-nan 1 0) (if old-nan 1 0)))))
+         (xae-wrap-ext-map (put base k v) nans nvc2 ridx)))
+      (t (xae-map-put-compound base nans nvc ridx k v)))))
 
-;; Removes any key structurally equal to non-NaN key k from host map m.
-(def xae-host-map-del-eq ((m map) k (plain bool)) -> map
-  (cond
-    ((or plain (not (or (pairp k) (vecp k) (mapp k)))) (del m k))
-    ((has m k) (del m k))
-    ((xae-raw-struct-p k)
-     (let ((iv (xae-raw-struct-inner k)))
-       (if (has m iv) (del m iv) m)))
-    ((or (vecp k) (pairp k) (mapp k))
-     (let ((found (xae-map-find-eq-key m k (map-keys m))))
-       (if found (del m (cdr found)) m)))
-    (t m)))
+;; Deletes a non-NaN compound key k from base/nvc/ridx in O(1) HAMT ops when raw structs exist.
+(def- xae-map-del-compound (m (base map) nans (nvc i64) ridx k)
+  (let* ((k-raw (xae-val-has-raw-p k))
+         (ck (if k-raw (xae-unwrap-raw-deep k) k))
+         (hit-k (has base k))
+         (hit-ck (and (not hit-k) k-raw (has base ck)))
+         (bkt (if (or hit-k hit-ck (null ridx)) nil (get-or ridx ck nil)))
+         (hit-r (if (null bkt) nil (xae-ridx-find-eq bkt k))))
+    (if (not (or hit-k hit-ck hit-r))
+      m
+      (let* ((orig (cond (hit-k k) (hit-ck ck) (t (cdr hit-r))))
+             (was-raw (or (and hit-k k-raw) (not (null hit-r))))
+             (old-nan (and (fx> nvc 0) (xae-has-nan-p (get base orig))))
+             (nvc2 (if old-nan (fx- nvc 1) nvc))
+             (ridx2 (if was-raw (xae-ridx-del ridx ck orig) ridx)))
+        (xae-wrap-ext-map (del base orig) nans nvc2 ridx2)))))
 
-;; Removes any key structurally equal to k from map m, unwrapping a value-only nan-map if no NaN values remain.
+;; Removes any key structurally equal to k from map m in O(1) HAMT ops, unwrapping when plain again.
 (def xae-map-del-eq (m k (plain bool))
-  (cond
-    ((xae-has-nan-p k) m)
-    ((xae-nan-map-p m)
-     (let* ((base (xae-nan-map-base m))
-            (entries (xae-nan-map-entries m))
-            (nbase (xae-host-map-del-eq base k plain)))
-       (cond
-         ((eq nbase base) m)
-         ((or (not (null entries)) (xae-host-map-vals-have-nan-p nbase (map-keys nbase)))
-          (xae-make-nan-map nbase entries))
-         (t nbase))))
-    (t (xae-host-map-del-eq m k plain))))
+  (if (xae-has-nan-p k)
+    m
+    (let* ((w (xae-nan-map-p m))
+           (base (if w (xae-nan-map-base m) m))
+           (nans (if w (xae-nan-map-entries m) nil))
+           (nvc (if w (xae-nan-map-nvc m) 0))
+           (ridx (if w (xae-nan-map-ridx m) nil)))
+      (if (or plain (not (or (pairp k) (vecp k) (mapp k))))
+        (if (fx= nvc 0)
+          (let ((base2 (del base k)))
+            (if (eq base2 base) m (xae-wrap-ext-map base2 nans 0 ridx)))
+          (let ((old (get-or base k xae-unbound-sentinel)))
+            (if (eq old xae-unbound-sentinel)
+              m
+              (let ((nvc2 (if (xae-has-nan-p old) (fx- nvc 1) nvc)))
+                (xae-wrap-ext-map (del base k) nans nvc2 ridx)))))
+        (xae-map-del-compound m base nans nvc ridx k)))))
 
-;; Matches key k of a map entry in host map mb for map equality: (v) when found, nil when absent. In plain mode
-;; (no raw structs in the program), uses a direct native HAMT lookup without scanning for NaN or raw structs.
-(def xae-equal-map-get ((mb map) k (plain bool))
+;; Matches key k of a map entry in map mb (host or raw-indexed) for map equality: (v) when found, nil when absent.
+(def xae-equal-map-get (mb k (plain bool))
   (let ((v (if plain
              (get-or mb k xae-unbound-sentinel)
              (xae-map-get-eq mb k xae-unbound-sentinel nil))))
@@ -388,10 +456,10 @@
     ((or (pairp (car ks)) (vecp (car ks)) (mapp (car ks))) (xae-equal-map-key-order (cdr ks) sc (cons (car ks) cp)))
     (t (xae-equal-map-key-order (cdr ks) (cons (car ks) sc) cp))))
 
-;; Decides the entries of two non-identical equal-size host maps like AOT rt_w1d_hnode_subset, whatever the entry order:
+;; Decides the entries of two non-identical equal-size NaN-free maps like AOT rt_w1d_hnode_subset, whatever the entry order:
 ;; nil as soon as a key is absent or a value pair is unequal, else 'undec when a value comparison (probe mode at depth
 ;; nd) hit the depth cap, else t; threads ok-self/ok-cnt so shared NaN-free DAG values are not rescanned per entry.
-(def xae-equal-map-entries ((ma map) (mb map) (ks (list any)) (nd i64) (undec bool) (ok-self (list any)) (ok-cnt i64) (plain bool))
+(def xae-equal-map-entries ((ma map) mb ks (nd i64) (undec bool) ok-self (ok-cnt i64) (plain bool))
   (if (null ks)
     (values (if undec 'undec t) ok-self ok-cnt)
     (let* ((k (car ks))
@@ -437,7 +505,7 @@
            ((xae-has-nan-p a) (values nil ok-self ok-cnt))
            ((fx< ok-cnt 1024) (xae-equal-loop rem (cons a ok-self) (fx+ ok-cnt 1) probe plain))
            (t (xae-equal-loop rem ok-self ok-cnt probe plain))))
-        ((or (xae-nan-map-p a) (xae-nan-map-p b))
+        ((or (xae-map-has-nan-p a) (xae-map-has-nan-p b))
          (if (and (fx>= d 512) (xae-mapp a) (xae-mapp b) (fx= (xae-map-len-val a) (xae-map-len-val b)))
            (values (xae-equal-depth-hit probe) ok-self ok-cnt)
            (values nil ok-self ok-cnt)))
@@ -454,24 +522,28 @@
                   (cons (cons (fx+ d 1) (cons (car aa) (car bb)))
                         (cons (cons d (cons (cdr aa) (cdr bb))) rem))
                   ok-self ok-cnt probe plain)))
+             ((or (xae-mapp aa) (xae-mapp bb))
+              (if (not (and (xae-mapp aa) (xae-mapp bb)))
+                (values nil ok-self ok-cnt)
+                (let ((ba (if (xae-nan-map-p aa) (xae-nan-map-base aa) aa)))
+                  (cond
+                    ((not (fx= (len ba) (xae-map-len-val bb))) (values nil ok-self ok-cnt))
+                    ((fx= (len ba) 0) (xae-equal-loop rem ok-self ok-cnt probe plain))
+                    ((fx>= d 512) (values (xae-equal-depth-hit probe) ok-self ok-cnt))
+                    (t
+                     (bind (r ok2 cnt2)
+                       (xae-equal-map-entries ba bb (xae-equal-map-key-order (map-keys ba) nil nil) (fx+ d 1) nil ok-self ok-cnt
+                                              (and plain (not (xae-nan-map-p bb))))
+                       (cond
+                         ((null r) (values nil ok2 cnt2))
+                         ((eq r t) (xae-equal-loop rem ok2 cnt2 probe plain))
+                         (t (values (xae-equal-depth-hit probe) ok2 cnt2)))))))))
              ((and (vecp aa) (vecp bb))
               (cond
                 ((not (fx= (len aa) (len bb))) (values nil ok-self ok-cnt))
                 ((fx= (len aa) 0) (xae-equal-loop rem ok-self ok-cnt probe plain))
                 ((fx>= d 512) (values (xae-equal-depth-hit probe) ok-self ok-cnt))
                 (t (xae-equal-loop (xae-push-eq-vec aa bb (fx- (len aa) 1) (fx+ d 1) rem) ok-self ok-cnt probe plain))))
-             ((and (mapp aa) (mapp bb))
-              (cond
-                ((not (fx= (len aa) (len bb))) (values nil ok-self ok-cnt))
-                ((fx= (len aa) 0) (xae-equal-loop rem ok-self ok-cnt probe plain))
-                ((fx>= d 512) (values (xae-equal-depth-hit probe) ok-self ok-cnt))
-                (t
-                 (bind (r ok2 cnt2)
-                   (xae-equal-map-entries aa bb (xae-equal-map-key-order (map-keys aa) nil nil) (fx+ d 1) nil ok-self ok-cnt plain)
-                   (cond
-                     ((null r) (values nil ok2 cnt2))
-                     ((eq r t) (xae-equal-loop rem ok2 cnt2 probe plain))
-                     (t (values (xae-equal-depth-hit probe) ok2 cnt2)))))))
              ((equal aa bb) (xae-equal-loop rem ok-self ok-cnt probe plain))
              (t (values nil ok-self ok-cnt)))))))))
 
@@ -1151,8 +1223,10 @@
 
 ;; Recursively unwraps raw-struct wrappers to their inner boxed vectors for canonical sort comparison only.
 (def xae-unwrap-raw-deep (v)
-  (bind (res _m) (xae-unwrap-raw-go v (xae-eqt-new))
-    res))
+  (if (xae-raw-struct-p v)
+    (xae-raw-struct-inner v)
+    (bind (res _m) (xae-unwrap-raw-go v (xae-eqt-new))
+      res)))
 
 ;; Decorates each key with (xa-std-deco (xae-unwrap-raw-deep k)) while retaining original key identity.
 (def xae-deco-keys-loop ((ks (list any)) (acc (list any))) -> (list any)
@@ -1201,17 +1275,15 @@
     acc
     (xae-prepend-entry-keys (cdr entries) (cons (car (car entries)) acc))))
 
-;; Returns map keys in canonical AOT order, handling nan-maps and sorting raw-struct keys by unwrapped vector form.
-(def xae-map-keys (m (plain bool)) -> (list any)
+;; Returns map keys in canonical AOT order, sorting only when NaN keys or raw-struct keys are present.
+(def xae-map-keys (m (plain bool))
   (if (xae-nan-map-p m)
-    (let ((ks (xae-prepend-entry-keys (xae-nan-map-entries m) (map-keys (xae-nan-map-base m)))))
-      (if (or (null ks) (null (cdr ks)))
+    (let* ((ents (xae-nan-map-entries m))
+           (ks (xae-prepend-entry-keys ents (map-keys (xae-nan-map-base m)))))
+      (if (or (null ks) (null (cdr ks)) (and (null ents) (null (xae-nan-map-ridx m))))
         ks
         (xae-raw-ms-loop (xae-raw-singles (xae-deco-keys-loop ks nil) nil))))
-    (let ((ks (map-keys m)))
-      (if (or plain (null ks) (null (cdr ks)) (not (xae-val-has-raw-loop ks (xae-eqt-new))))
-        ks
-        (xae-raw-ms-loop (xae-raw-singles (xae-deco-keys-loop ks nil) nil))))))
+    (map-keys m)))
 
 ;; Returns native canonical keys directly if no raw wrapper can change their order.
 (def- xae-b-map-keys (args (genv vec)) -> (list any)

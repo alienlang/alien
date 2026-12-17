@@ -91,21 +91,37 @@
 (def xae-raw-struct-inner ((v vec)) -> vec
   (at v 2))
 
+;; Wraps a base host map with NaN-key entries, NaN-value count, and optional raw-struct key index.
+(def xae-make-ext-map ((base map) nans (nvc i64) ridx) -> vec
+  (vec xae-nan-map-tag base nans nvc ridx))
+
 ;; Wraps a base host map and a non-empty list of (key . val) entries whose keys contain IEEE NaN.
-(def xae-make-nan-map ((base map) (nans (list any))) -> vec
-  (vec xae-nan-map-tag base nans))
+(def xae-make-nan-map ((base map) nans) -> vec
+  (xae-make-ext-map base nans 0 nil))
 
-;; Recognizes wrapped maps carrying NaN-containing keys without matching user-forged boxed vectors.
+;; Recognizes wrapped extended maps (NaN keys/values or raw-struct keys) without matching user-forged vectors.
 (def xae-nan-map-p (v) -> bool
-  (and (vecp v) (fx= (len v) 3) (eq (at v 0) xae-nan-map-tag)))
+  (and (vecp v) (fx= (len v) 5) (eq (at v 0) xae-nan-map-tag)))
 
-;; Returns the non-NaN host map inside a wrapped nan-map.
+;; Returns the non-NaN host map inside a wrapped extended map.
 (def xae-nan-map-base ((v vec)) -> map
   (at v 1))
 
-;; Returns the (key . val) list of NaN-key entries inside a wrapped nan-map.
-(def xae-nan-map-entries ((v vec)) -> (list any)
+;; Returns the (key . val) list of NaN-key entries inside a wrapped extended map.
+(def xae-nan-map-entries ((v vec))
   (at v 2))
+
+;; Returns the count of base-map entries whose value contains an IEEE NaN.
+(def xae-nan-map-nvc ((v vec)) -> i64
+  (at v 3))
+
+;; Returns the canonical unwrapped-key -> original-raw-key bucket map, or nil when no base key has a raw struct.
+(def xae-nan-map-ridx ((v vec))
+  (at v 4))
+
+;; True iff v is a wrapped map that actually carries at least one NaN key or NaN value.
+(def xae-map-has-nan-p (v) -> bool
+  (and (xae-nan-map-p v) (or (pairp (at v 2)) (fx> (at v 3) 0))))
 
 ;; Recognizes any user map value (native host map or wrapped nan-map).
 (def xae-mapp (v) -> bool
@@ -1290,8 +1306,8 @@
                 ((fx= tag 1) (cons (xae-dag-resolve (at nd 1) tbl) (xae-dag-resolve (at nd 2) tbl)))
                 ((fx= tag 2) (apply vec (xae-dag-resolve-list (at nd 1) tbl nil)))
                 ((fx= tag 3) (xae-dag-resolve-map (at nd 1) tbl (map)))
-                (t (xae-make-nan-map (xae-dag-resolve-map (at nd 1) tbl (map))
-                                     (xae-dag-resolve-entries (at nd 2) tbl nil))))))
+                (t (xae-rebuild-ext-map (xae-dag-resolve-map (at nd 1) tbl (map))
+                                        (xae-dag-resolve-entries (at nd 2) tbl nil))))))
       (xae-wire-unpack-dag-loop nodes (fx+ i 1) n (vec-set tbl i v)))))
 
 ;; Decodes a wire-packed DAG payload back into live evaluator values with an O(1) root check when unpacked.

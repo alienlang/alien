@@ -814,7 +814,47 @@
 ;; S8: Live Compiled Native build/alien-pkg CLI End-to-End Test (anchors -> build -> release -> verify + sig tamper)
 ;; ---------------------------------------------------------------------------
 
-(def- test-s8-native-alien-pkg ((root str) (td str)) -> bool (!io !fs !fs-ro !exec)
+;; Finds the first stat-able block device (S_IFBLK=24576) from candidates, or "" if none exists.
+(def- find-blk-dev ((ps (list str))) -> str (!fs-ro !try)
+  (if (null ps) ""
+    (let* ((p (car ps))
+           (r (xa-try (lambda () (sys-lstat p))))
+           (st (if (eq (at r 0) 'ok) (at r 1) nil)))
+      (if (and (not (null st)) (fx= (fxand (at st 2) 61440) 24576))
+        p
+        (find-blk-dev (cdr ps))))))
+
+;; Verifies alien-pkg refuses non-regular --out leaves (FIFO, AF_UNIX socket, /dev/null char dev, block dev) with "--out is invalid".
+(def- test-s8-special-out ((pkg str) (td str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((fifo-out (sh/path-join td "out.fifo"))
+         (_mkf (sh/exec-cmd (list "mkfifo" "--" fifo-out) ""))
+         (r-fifo (sh/exec-cmd (list pkg "anchors" "--epoch" "1" "--device-class" "1" "--pin" "zero" "--thr" "1,1,0,0"
+                                    "--key" "demo:1:1" "--key" "demo:2:2" "--out" fifo-out) ""))
+         (fifo-st (sys-lstat fifo-out))
+         (sock-out (sh/path-join td "out.sock"))
+         (lfd (unix-listen sock-out))
+         (r-sock (sh/exec-cmd (list pkg "anchors" "--epoch" "1" "--device-class" "1" "--pin" "zero" "--thr" "1,1,0,0"
+                                    "--key" "demo:1:1" "--key" "demo:2:2" "--out" sock-out) ""))
+         (sock-st (sys-lstat sock-out))
+         (_cl (unix-close lfd))
+         (r-dev (sh/exec-cmd (list pkg "anchors" "--epoch" "1" "--device-class" "1" "--pin" "zero" "--thr" "1,1,0,0"
+                                   "--key" "demo:1:1" "--key" "demo:2:2" "--out" "/dev/null") ""))
+         (blk-p (find-blk-dev (list "/dev/loop0" "/dev/vda" "/dev/sda" "/dev/nvme0n1")))
+         (blk-ok (if (fx= (len blk-p) 0) t
+                   (let ((r-blk (sh/exec-cmd (list pkg "anchors" "--epoch" "1" "--device-class" "1" "--pin" "zero" "--thr" "1,1,0,0"
+                                                   "--key" "demo:1:1" "--key" "demo:2:2" "--out" blk-p) "")))
+                     (and (fx= (at r-blk 0) 1) (s/contains (at r-blk 2) "--out is invalid"))))))
+    (chk (and (fx= (at r-fifo 0) 1) (s/contains (at r-fifo 2) "--out is invalid")
+              (not (null fifo-st)) (fx= (fxand (at fifo-st 2) 61440) 4096)
+              (fx= (at r-sock 0) 1) (s/contains (at r-sock 2) "--out is invalid")
+              (not (null sock-st)) (fx= (fxand (at sock-st 2) 61440) 49152)
+              (fx= (at r-dev 0) 1) (s/contains (at r-dev 2) "--out is invalid")
+              blk-ok)
+         (cat "S8b: alien-pkg --out rejects FIFO/socket/chr/blk special leaves (rfifo="
+              (str (at r-fifo 0)) " rsock=" (str (at r-sock 0)) " rdev=" (str (at r-dev 0))
+              " blk=" (if (fx= (len blk-p) 0) "none" blk-p) ")") t)))
+
+(def- test-s8-native-alien-pkg ((root str) (td str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let ((pkg (sh/path-join root "build/alien-pkg")))
     (if (not (sh/exec-p pkg))
         (chk nil "S8: build/alien-pkg native binary not found (run make build/alien-pkg)" t)
@@ -905,7 +945,7 @@
                               (str (at r1 0)) " r4=" (str (at r4 0)) " r6=" (str (at r6 0))
                               " r7=" (str (at r7 0)) " r8=" (str (at r8 0)) " r9=" (str (at r9 0))
                               " r9b=" (str (at r9b 0)) " r9c=" (str (at r9c 0)) ")") t)))
-        (and s8-ok (test-s9-bq-rot pkg td) (test-s9-ota-iv pkg td aost sb bad-slot ent)
+        (and s8-ok (test-s8-special-out pkg td) (test-s9-bq-rot pkg td) (test-s9-ota-iv pkg td aost sb bad-slot ent)
              (test-s9e-postv1-inspect pkg td sb))))))
 
 ;; Build n valid AOSH1 AUTH time rows (when collide-last=t, row n reuses row 1's case/dot-folded host on a distinct operator).
@@ -991,7 +1031,7 @@
               (fx= (bp/bpk-policy-critical-chain-ms pcyc) -1))
          "S11: 64 KiB AOSH1/AOSP1 O(N log N) decode & O(V+E) 2000-node critical-chain + cycle check" t)))
 
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((cwd0 (sh/cwd)) (root (if (null cwd0) "." cwd0))
          (td0 (sh/mktemp-dir "bpk-m3-spine")) (td (if (null td0) nil (sh/realpath-existing td0))))
     (if (null td) (progn (print-err "[FAIL] run_os_bpk_spine_test: mktemp-dir failed") 1)
