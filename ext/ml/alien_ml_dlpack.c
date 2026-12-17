@@ -369,13 +369,15 @@ static bool dlp_cg_detach_buffers(RtState *st, RtCompiledPlan *pl, uint64_t *reg
         if (is_out[i] || !reg_h[i]) continue;
         RtSlot *rs = rt_lookup_handle(st, reg_h[i]);
         if (rs) {
-            if (pl->cg_n_scratch < RT_PLAN_MAX_CG_BUFS) {
-                pl->cg_scratch_bufs[pl->cg_n_scratch].dev_ptr = rs->dev_ptr;
-                pl->cg_scratch_bufs[pl->cg_n_scratch].alloc_bytes = rs->alloc_bytes;
-                pl->cg_n_scratch++;
-                rs->dev_ptr = 0; rs->alloc_bytes = 0; rs->nbytes = 0;
-            } else {
-                overflow = true;
+            if (!rs->is_external && rs->dev_ptr != 0) {
+                if (pl->cg_n_scratch < RT_PLAN_MAX_CG_BUFS) {
+                    pl->cg_scratch_bufs[pl->cg_n_scratch].dev_ptr = rs->dev_ptr;
+                    pl->cg_scratch_bufs[pl->cg_n_scratch].alloc_bytes = rs->alloc_bytes;
+                    pl->cg_n_scratch++;
+                    rs->dev_ptr = 0; rs->alloc_bytes = 0; rs->nbytes = 0;
+                } else {
+                    overflow = true;
+                }
             }
             rt_free_slot_idx(st, rt_handle_slot(reg_h[i]));
         }
@@ -492,7 +494,7 @@ static int32_t dlp_cg_capture_and_run(RtState *st, RtCompiledPlan *pl, CUstream 
             if (warm_reg_h[i]) { rt_free_slot_idx(st, rt_handle_slot(warm_reg_h[i])); warm_reg_h[i] = 0; }
         }
         st->plan_pool_limit = 0;
-        if (!warm_ok || st->poisoned) prep_ok = false;
+        if (!warm_ok || st->poisoned || !rt_plan_zero_once_reset(st, pl)) prep_ok = false;
     }
     if (!prep_ok) {
         dlp_restore_pool(st, saved_pool, saved_pool_len, saved_pool_bytes, true);
@@ -1151,15 +1153,20 @@ RT_FFI_API int32_t alien_ml_dlpack_plan_run_ptrs(RtFfiState *handle, int64_t pla
         pl->cg_patch_enable = true;
         pl->cg_patch_release = !(ren && strcmp(ren, "0") == 0);
     }
-    bool use_cg = st->is_cuda && st->cu.loaded && pl->cgraph_enable && !pl->cg_disabled &&
+    bool use_cg = st->is_cuda && st->cu.loaded && !st->cu.is_capturing && pl->cgraph_enable && !pl->cg_disabled &&
                   st->plan_cgraph_mode >= 0 &&
                   !(run_flags & RT_DLPACK_RUN_NO_CGRAPH) && rt_cgraph_plan_supported(st) &&
                   pl->n_ops <= RT_MAX_POOL && !rt_plan_input_aliases_update(st, pl, in_ptrs, n_in);
     if (use_cg) {
+        bool dirty_zo = rt_plan_has_dirty_zero_once(pl);
+        if (dirty_zo && (pl->cg_exec || pl->cg_captured)) {
+            if (!rt_plan_cg_destroy(st, pl))
+                return ffi_leave(ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED join before dirty ZERO_ONCE reset failed"));
+        }
         bool sig_ok = rt_plan_cg_sig_match(st, pl, in_ptrs, n_in);
         bool bind_cap = rt_plan_cg_bind_moves(st, pl, in_ptrs, n_in) && sig_ok;
         bool fallback = false;
-        if (sig_ok && pl->cg_captured && rt_plan_ref_handles_live(st, pl) &&
+        if (sig_ok && pl->cg_captured && !dirty_zo && rt_plan_ref_handles_live(st, pl) &&
             rt_plan_cg_bind_gate(st, pl, in_ptrs, n_in, &bind_cap)) {
             rc = dlp_cg_replay(st, pl, caller_stream, in_ptrs, n_out, outputs, out_nbytes,
                                (run_flags & RT_DLPACK_RUN_ASYNC) != 0, &fallback);
