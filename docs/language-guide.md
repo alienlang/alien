@@ -1671,11 +1671,16 @@ to its base type, and every binder annotated with it gains the predicate as a co
   (`(vec (list Port))`, `(? (list (? Port)))`), an inline element spec (`(list (i64 q (> q 10)))`) or a container
   alias, chained or nullable (`(type Ports (vec Port))`, `(type MorePorts Ports)`, `(type OptPorts (? (vec Port)))`),
   checks every element in each of the positions above, through a tail-recursive all-elements loop the desugaring
-  appends (`__xa_ref_all_list`, `__xa_ref_all_vec`, `__xa_ref_all_pvec`, `__xa_ref_all_map`). A write into a binder
-  whose declared type is such a container (`vec-set`, `put`, `map-put`, `pvec-set`, `pvec-push`, `map-merge`, also
-  through `funcall`, on a parameter, a typed `let` / `lambda` binder or an untyped `let` alias of one, named
-  directly or through `progn`) checks the written element and key the same way; a value written through any
-  other receiver expression is checked at the next refined boundary it reaches. The check runs on
+  appends (`__xa_ref_all_list`, `__xa_ref_all_vec`, `__xa_ref_all_pvec`, `__xa_ref_all_map`). A write into a tracked
+  refined container or record (`vec-set`, `vec-push`, `vec-append`, `put`, `map-put`, `pvec-set`, `pvec-push`,
+  `map-merge`, also through `funcall`) checks the written element and key the same way on parameters, typed
+  `let` / `lambda` / `bind` binders, untyped `let` aliases, chained container/record updates (`del`, `map-del`,
+  `vec-take`, `vec-drop`, `vec-sub`, `vec-tail`, `reverse`, `cdr`), element/field reads (`at`, `vec-ref`,
+  `vec-get-or`, `pvec-ref`, `pvec-get-or`, `get`, `get-or`, `map-get`, `map-get-or`, `car`, `list-head-or`,
+  `nth`), and control-flow or binding receivers (`progn`, `with-arena`, `if`, `cond`, `case`, `match`, `or`, `and`,
+  `when`, `unless`, `let`, `let*`, `par-let`, `bind`, `mv-let`, `if-some`, `when-some`, `if-match`, `when-match`)
+  whose non-bottom branches agree on the refined type; a value written through any other receiver expression is
+  checked at the next refined boundary it reaches. The check runs on
   every call, self-recursive calls included, so a recursive walk over a refined list costs quadratic time under
   `--check-contracts`. A refined element inside a unique `(!vec Port)` / `(!map K Port)` is rejected.
 - **Trait methods**: a refinement on a required `(m ((x T) ...) -> R)` or default `(def m ...)` trait method
