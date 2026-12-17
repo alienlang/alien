@@ -2953,3 +2953,48 @@
                       (or (equal pty "i64") (and aval (xa-air-opt-loop-fix-param-p pn lp fx)))
                       (or (and t-is-a (not f-is-a)) (and f-is-a (not t-is-a)))))
           nil (list cop (nth 0 ca) (nth 1 ca) (if f-is-a ta fa) f-is-a aidx aval pn))))))
+
+;; In-place `!vec` predecessor-edge builder for `xa-air-opt-gvn-preds-v`; returns `nil` on `h.case`.
+(def- xa-air-opt-gvn-preds-vu (rpo (blocks vec) (nblks i64) blkidx scan-insts-p (b i64) targs insts (i i64) (ni i64) ab-args (preds !vec))
+  (cond
+    ((pairp targs)
+     (let* ((a (car targs))
+            (tag (if (pairp a) (car a) nil))
+            (s (cond
+                 ((eq tag 'blk-ref) (get blkidx (nth 1 a)))
+                 ((eq tag 'sw-arm)
+                  (let ((bref (nth 2 a)))
+                    (if (and (pairp bref) (eq (car bref) 'blk-ref)) (get blkidx (nth 1 bref)) nil)))
+                 (t nil)))
+            (ok (and (numberp s) (fx>= s 0) (fx< s nblks)))
+            (prev (if ok (vec-ref preds s) nil))
+            (skip (or (not ok) (eq prev 'handler) (and (pairp prev) (fx= (car prev) b)))))
+       (xa-air-opt-gvn-preds-vu rpo blocks nblks blkidx scan-insts-p b (cdr targs) insts i ni nil
+         (if skip preds (vec-set preds s (cons b prev))))))
+    ((pairp ab-args)
+     (let* ((a (car ab-args))
+            (ref (if (eq (xa-air-v-op-tag a) 'sw-arm) (nth 2 a) a))
+            (s (if (eq (xa-air-v-op-tag ref) 'blk-ref) (get blkidx (nth 1 ref)) nil)))
+       (xa-air-opt-gvn-preds-vu rpo blocks nblks blkidx scan-insts-p b nil insts i ni (cdr ab-args)
+         (if (and (numberp s) (fx>= s 0) (fx< s nblks)) (vec-set preds s 'handler) preds))))
+    ((fx< i ni)
+     (let* ((ins (vec-ref insts i))
+            (op (xa-air-inst-op ins)))
+       (cond
+         ((or (equal op "h.case") (eq op 'h.case)) nil)
+         ((or (equal op "h.catch.enter") (eq op 'h.catch.enter))
+          (xa-air-opt-gvn-preds-vu rpo blocks nblks blkidx scan-insts-p b nil insts (fx+ i 1) ni (xa-air-inst-args ins) preds))
+         (t (xa-air-opt-gvn-preds-vu rpo blocks nblks blkidx scan-insts-p b nil insts (fx+ i 1) ni nil preds)))))
+    ((null rpo) preds)
+    (t
+     (let* ((nb (car rpo))
+            (blk (vec-ref blocks nb))
+            (term (xa-air-blk-term blk))
+            (is (if scan-insts-p (xa-air-blk-insts blk) nil)))
+       (xa-air-opt-gvn-preds-vu (cdr rpo) blocks nblks blkidx scan-insts-p nb
+         (if (null term) nil (xa-air-term-args term)) is 0 (if (null is) 0 (vec-len is)) nil preds)))))
+
+;; Builds a dense block-indexed predecessor vector from reachable blocks; returns `nil` on `h.case`.
+(def xa-air-opt-gvn-preds-v (rpo (blocks vec) blkidx scan-insts-p)
+  (let ((nblks (vec-len blocks)))
+    (xa-air-opt-gvn-preds-vu rpo blocks nblks blkidx scan-insts-p 0 nil nil 0 0 nil (xa-air-mk-vec-fill nblks nil))))
