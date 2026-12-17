@@ -2456,27 +2456,30 @@ Run `./tests/ml/run_ml_tests.aln m14` (also included in `./tests/ml/run_ml_tests
   - [`examples/ml/train_minigpt.aln`](../examples/ml/train_minigpt.aln), [`examples/ml/train_ddp_minigpt.aln`](../examples/ml/train_ddp_minigpt.aln), [`examples/ml/gpt2_lora_demo.aln`](../examples/ml/gpt2_lora_demo.aln), [`examples/ml/train_dlrm.aln`](../examples/ml/train_dlrm.aln).
   - [`serve_llm.aln` HTTP/SSE self-test](../examples/ml/serve_llm.aln): runs via `./build/alien --acr -O1 --lib-dir lib --file examples/ml/serve_llm.aln --run xa-cli-main`.
 - **Standalone Test, Benchmark & Utility Runners**: [`tests/ml/run_ml_tests.aln`](../tests/ml/run_ml_tests.aln), [`bench/ml/run_bench.aln`](../bench/ml/run_bench.aln), and the opt-in native checkpoint/scorecard/recommender CLIs and batching model server in [`tools/aln/`](../tools/aln/README.md) (`make build-aln-tools`).
-- **Library Modules (`lib/ml/`, 324 `.aln` modules total; 195 primary domain modules highlighted below)**:
+- **Library Modules (`lib/ml/`, 325 `.aln` modules total; 196 primary domain modules highlighted below)**:
   - **Numeric substrate & formal proofs (14)**:
     - Core: `num.aln`, `math_pure.aln`, `bin_codec.aln`, `philox.aln`, `shape.aln`.
     - Extracted proofs: `verify_num.aln`, `verify_pytree.aln`, `verify_gpu.aln`, `verify_fusion_laws.aln`, `verify_paged_kv.aln`, `verify_infer.aln`, `verify_mem_plan.aln`, `verify_checkpoint.aln`, `verify_tbe_hstu.aln` (209 extracted + 391 hand-modeled in `bench/verify/ml/*.lean` = 600 total, `0 sorry`).
   - **Alien-S-GPU, certifying tile DSL & codegen backends (19)**:
     - IR & DSL: `gpu_ir.aln`, `gpu_fe.aln`, `gpu_verify.aln`, `gpu_bank_check.aln`, `defkernel.aln`, `air_ptx.aln`, `flash_attn.aln`, `triton.aln`, `triton_autotune.aln`, `triton_emit.aln`, `triton_pat.aln`.
     - Simulators & codegen: `simt_sim.aln`, `ptx_emit.aln`, `ptx_parse.aln`, `ptx_interp.aln`, `cpu_emit.aln`, `cpu_lower.aln`, `kernels.aln`, `tensor_kernels.aln`.
-  - **CUDA, Apple Metal & Vulkan accelerators (58)**:
+  - **CUDA, Apple Metal & Vulkan accelerators (59)**:
     - CUDA ops & quant: `cuda_ops.aln`, `cuda_cublaslt.aln`, `cuda_flash_attn.aln`, `cuda_xform_ops.aln`, `cuda_paged_attn.aln`, `cuda_quant.aln`, `cuda_quant_w4_turbo.aln`, `cuda_quant_mlp.aln` (W8A16/W4A16 rowwise-quantized dense serving MLP), `cuda_kv_quant.aln` (FP8/INT8 KV-quant), `cuda_fp8_quant_fused.aln` (fused FP8 E4M3FN quant/amax/transpose/dequant), `cuda_tbe_quant.aln` (INT4/INT8 rowwise-dequantizing TBE lookup), `cuda_lora.aln` (LoRA/QLoRA).
-    - CUDA Conv / SDPA / RoPE / Pad dispatch (`cuda_pr1_ops.aln`, `cuda_pr1_ptx_elem.aln`, `cuda_pr1_ptx_tc.aln`):
+    - CUDA Conv / SDPA / RoPE / Pad dispatch (`cuda_pr1_ops.aln`, `cuda_pr1_ptx_elem.aln`, `cuda_pr1_ptx_f32.aln`, `cuda_pr1_ptx_tc.aln`):
       - **Kernels:** 31 Pure-Alien PTX kernels covering Conv1D, Conv2D, ConvTranspose2D, interleaved RoPE, Pad-1D/2D, fused additive-bias SDPA, zero-LSE BF16 SDPA, and strict-IEEE FP32 causal SDPA.
       - **Safety:** Fail-closed host-side `SLOT_INFO` bounds, cross-stage aliasing, and shape validation (zero GPU syncs, CUDA Graph capture-safe).
       - **A100 scorecard:** [`bench/ml/results_a100_pr1_ops.json`](../bench/ml/results_a100_pr1_ops.json) under matched `K=10` CUDA Graphs vs PyTorch `2.8.0+cu128` (`torch.compile max-autotune-no-cudagraphs` + auto-SDPA).
-      - **Geomean vs PyTorch best:** `1.266x`.
-      - **Geomean vs PyTorch eager CG:** `1.710x`.
-      - **Peak speedup:** `5.145x` on `conv2d_patch_bf16`.
-      - **Verdict (3% tie rule):** `17` wins, `6` ties, `1` active WIP.
-      - **Raw latency wins:** `21/24` cells faster than PyTorch best.
-      - **Sole active WIP:** `sdpa_causal_f32` at `0.966x` (strict IEEE FP32).
+      - **Geomean vs PyTorch best:** `1.252x`.
+      - **Geomean vs PyTorch eager CG:** `1.694x`.
+      - **Peak speedup:** `5.043x` on `conv2d_patch_bf16`.
+      - **Wins (3% tie rule):** `16/24` cells (`>= 1.03x`).
+      - **Ties (3% tie rule):** `8/24` cells (`0.97x-1.03x`).
+      - **Active WIP (`< 0.97x`):** `0/24` cells (`24/24` win-or-tie).
+      - **Raw latency wins:** `20/24` cells faster than PyTorch best.
+      - **Strict IEEE FP32 SDPA:** `sdpa_causal_f32` at `0.988x` (`0` `.approx`/`.ftz`/`.tf32`).
       - **Parity:** `24/24` strict float64 parity (`active_handles == 0`).
       - **5-arch PTX hygiene:** `155/155` `ptxas -v` (`0` spills/`0` stack/`0` warnings).
+      - **Edge repros:** `29/29` live GPU 0 edge repros.
       - **Sanitizers:** `3/3` `compute-sanitizer` (`0/0/0`).
       - **Edge repros:** `25/25` live GPU 0 edge repros.
     - CUDA runtime & planning: `cuda_sampling.aln`, `cuda_optim.aln`, `cuda_optim_ffi.aln`, `cuda_recsys_adamw_fused.aln` (multi-tensor fused AdamW), `cuda_graph.aln`, `cuda_streams.aln`, `cuda_mem_plan.aln`, `cuda_mem_slots.aln`, `cuda_checkpoint.aln`, `cuda_fuse_lower.aln`.
