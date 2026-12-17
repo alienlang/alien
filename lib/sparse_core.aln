@@ -327,8 +327,19 @@
             (vec (unshift cur nm) out-i out-v))
           (transpose-scatter p ind dat cur out-i out-v m1 k (i32-vec-ref p (fx+ m1 1)))))))
 
-  ;; Checks every minor index of ind[k..n) lies in [0, lim1 + 1) using 8-lane dominating-BCE sign-bit checks.
-  (def- minor-in-range-loop ((ind i32-vec) (k i64) (n i64) (lim1 i64)) -> bool
+  ;; 1-pass AVX2 chunked range check verifying every ind[i..n) lies in [0, lim1] (<= 32 KiB bitmask per 262,144 lanes).
+  (def- minor-in-range-avx ((ind i32-vec) (i i64) (n i64) (lim1 i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let* ((e (if (fx< (fx+ i 266240) n) (fx+ i 262144) n))
+             (cnt (fx- e i))
+             (m (i32-vec-mask-range ind i e 0 lim1))
+             (nb (fxshr cnt 3)) (rem (fxand cnt 7))
+             (want (fx+ (fx* nb 255) (if (fx= rem 0) 0 (fx- (fxshl 1 rem) 1)))))
+        (if (fx= (u8-vec-sum m) want) (minor-in-range-avx ind e n lim1) nil))))
+
+  ;; Scalar tail check verifying every minor index of ind[k..n) lies in [0, lim1] via 8-lane dominating-BCE sign checks.
+  (def- minor-in-range-scalar ((ind i32-vec) (k i64) (n i64) (lim1 i64)) -> bool
     (cond
       ((fx<= (fx+ k 8) n)
        (let ((j7 (i32-vec-ref ind (fx+ k 7))) (j6 (i32-vec-ref ind (fx+ k 6)))
@@ -339,12 +350,21 @@
                                (fxor (fxor j2 (fx- lim1 j2)) (fxor j3 (fx- lim1 j3))))
                          (fxor (fxor (fxor j4 (fx- lim1 j4)) (fxor j5 (fx- lim1 j5)))
                                (fxor (fxor j6 (fx- lim1 j6)) (fxor j7 (fx- lim1 j7))))) 0)
-           (minor-in-range-loop ind (fx+ k 8) n lim1)
+           (minor-in-range-scalar ind (fx+ k 8) n lim1)
            nil)))
       ((fx< k n)
        (let ((j (i32-vec-ref ind k)))
-         (if (fx< (fxor j (fx- lim1 j)) 0) nil (minor-in-range-loop ind (fx+ k 1) n lim1))))
+         (if (fx< (fxor j (fx- lim1 j)) 0) nil (minor-in-range-scalar ind (fx+ k 1) n lim1))))
       (t t)))
+
+  ;; Checks every minor index of ind[k..n) lies in [0, lim1 + 1): dispatches to 1-pass AVX2 mask+sum when n - k >= 256
+  ;; (clamping lim1 to INT32_MAX so i32-vec-mask-range never raises when lim1 exceeds 32-bit signed max).
+  (def- minor-in-range-loop ((ind i32-vec) (k i64) (n i64) (lim1 i64)) -> bool
+    (cond
+      ((fx>= k n) t)
+      ((fx< lim1 0) nil)
+      ((fx>= (fx- n k) 256) (minor-in-range-avx ind k n (if (fx> lim1 2147483647) 2147483647 lim1)))
+      (t (minor-in-range-scalar ind k n lim1))))
 
   ;; Checks every minor index of compressed lanes lies in [0, lim).
   (def- minor-in-range ((ind i32-vec) (k i64) (n i64) (lim i64)) -> bool
@@ -1324,7 +1344,7 @@
     (if (fx>= idx 8)
       y
       (let* ((b (fxshl idx 1)) (r0 (i32-vec-ref st b)) (r1 (i32-vec-ref st (fx+ b 1))))
-        (merge-plan-strips-u parts st (fx+ idx 1) (f64-prefix-at (vec-ref parts idx) y r0 0 (fx- r1 r0))))))
+        (merge-plan-strips-u parts st (fx+ idx 1) (f64-prefix-at y r0 (vec-ref parts idx) 0 (fx- r1 r0))))))
 
   ;; Computes generic CSR y = A x; always re-checks structure and column bounds (no closure-seal trust).
   (def csr-spmv ((a CsrMatrix) (x f64-vec)) -> (res/Result f64-vec str)
@@ -1360,9 +1380,9 @@
              (r1c (if (fx< r1 prev) prev r1)))
         (strip-ranges p n nnz (fx+ idx 1) nb r1c (cons (cons prev r1c) acc)))))
 
-  ;; Copies src[0..cnt) into dst[off..off+cnt) in an affine loop that auto-vectorizes to AVX2.
-  (def- f64-prefix-at ((src &f64-vec) (dst !f64-vec) (off i64) (k i64) (cnt i64)) -> !f64-vec
-    (if (fx>= k cnt) dst (f64-prefix-at src (f64-vec-set dst (fx+ off k) (f64-vec-ref src k)) off (fx+ k 1) cnt)))
+  ;; Copies src[0..cnt) into dst[off..off+cnt) in an affine AVX2 loop (dst FIRST -> __pwf!).
+  (def- f64-prefix-at ((dst !f64-vec) (off i64) (src &f64-vec) (k i64) (cnt i64)) -> !f64-vec
+    (if (fx>= k cnt) dst (f64-prefix-at (f64-vec-set dst (fx+ off k) (f64-vec-ref src k)) off src (fx+ k 1) cnt)))
 
   ;; Checks all 8 planned strip outputs succeeded (length matches r1 - r0; empty signals non-finite when r1 > r0).
   (def- strips-ok-p ((parts (vec f64-vec)) (st i32-vec) (idx i64)) -> bool
@@ -1378,7 +1398,7 @@
     (if (fx>= idx 8)
       y
       (let* ((b (fxshl idx 1)) (r0 (i32-vec-ref st b)) (r1 (i32-vec-ref st (fx+ b 1))))
-        (merge-plan-strips parts st (fx+ idx 1) (f64-prefix-at (vec-ref parts idx) y r0 0 (fx- r1 r0))))))
+        (merge-plan-strips parts st (fx+ idx 1) (f64-prefix-at y r0 (vec-ref parts idx) 0 (fx- r1 r0))))))
 
   ;; Computes generic CSR y = A x across 8 nnz-balanced row strips with pmap-vec; every row sums in the same order
   ;; as csr-spmv, so the result is bit-identical (validates each strip's indptr and column bounds in parallel; no seal trust).
