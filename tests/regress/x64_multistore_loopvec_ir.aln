@@ -1,0 +1,109 @@
+;; regress: modes=o1,noa64
+;; Structural AIR-L vectorization assertions for multi-store AVX2/SSE2 loop vectorization (positive + negative controls)
+;; and prox_pdhg 4-row strip wavefront `-O1 == -O2` differential + duality-oracle verification (`rows % 4 == 1`, `2`, tol > 0, tol == 0).
+
+;; Slice the AIR-L text for function `fn-name` from `(func <fn-name> ` to the next `(func ` or EOF.
+(def- slice-fn ((txt str) (fn-name str)) -> str
+  (let* ((pat (cat "(func " fn-name " "))
+         (p0 (string-find txt pat 0)))
+    (if (fx< p0 0) ""
+      (let ((p1 (string-find txt "\n  (func " (fx+ p0 (len pat)))))
+        (if (fx< p1 0) (sub txt p0 (len txt)) (sub txt p0 p1))))))
+
+;; True when `needle` occurs in `s`.
+(def- has-sub ((s str) (needle str)) -> bool
+  (fx>= (string-find s needle 0) 0))
+
+;; Count non-overlapping occurrences of `needle` in `s` starting at `pos`.
+(def- count-sub ((s str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((p (string-find s needle pos)))
+    (if (fx< p 0) acc (count-sub s needle (fx+ p (len needle)) (fx+ acc 1)))))
+
+;; Emit AIR-L for `tests/regress/x64_multistore_loopvec_alias.aln` at `-O2` and check all vectorization & guard invariants.
+(def- check-ir () -> bool (!io !fs !exec)
+  (let* ((o (cat "/tmp/alien_ms_ir_" (str (sys-time-ns)) ".airl"))
+         (res (sys-exec (list "./build/alien" "--file" "tests/regress/x64_multistore_loopvec_alias.aln" "-O2" "--emit-air-l" "--out" o) ""))
+         (txt (if (fx= (car res) 0) (read-file o) ""))
+         (_u (if (fx= (car res) 0) (sys-unlink o) nil))
+         (f-dst (slice-fn txt "__air_lam_two-dst-f64_rmv"))
+         (f-s2 (slice-fn txt "same2-f64"))
+         (f-s2e (slice-fn txt "same2-early-f64"))
+         (f-s3 (slice-fn txt "same3-f64"))
+         (f-s4 (slice-fn txt "same4-f64"))
+         (f-c1 (slice-fn txt "same2-c1"))
+         (f-c2 (slice-fn txt "same2-c2"))
+         (f-c3 (slice-fn txt "same2-c3"))
+         (f-c4 (slice-fn txt "same2-c4"))
+         (f-i64 (slice-fn txt "same2-i64"))
+         (f-i32 (slice-fn txt "same2-i32"))
+         (f-u8 (slice-fn txt "same2-u8")))
+    (and (fx= (car res) 0)
+         (has-sub f-dst "(v.store (type (v f64 4))") (has-sub f-dst "lv_dj_lv")
+         (has-sub f-s2 "(v.store (type (v f64 4))") (has-sub f-s2 "(l.uge lv_nm_lv0 (i 63))")
+         (has-sub f-s2e "(v.store (type (v f64 4))") (has-sub f-s2e "(l.uge lv_nm_lv0 (i 63))")
+         (has-sub f-s3 "(v.store (type (v f64 4))") (fx= (count-sub f-s3 "(i 63))" 0 0) 3)
+         (has-sub f-s4 "(v.store (type (v f64 4))") (fx= (count-sub f-s4 "(i 63))" 0 0) 6)
+         (not (has-sub f-c1 "(v.store"))
+         (has-sub f-c2 "(v.store (type (v f64 2))") (not (has-sub f-c2 "(v.store (type (v f64 4))"))
+         (has-sub f-c3 "(v.store (type (v f64 2))") (not (has-sub f-c3 "(v.store (type (v f64 4))"))
+         (has-sub f-c4 "(v.store (type (v f64 4))")
+         (has-sub f-i64 "(v.store (type (v i64 4))") (has-sub f-i64 "(i 63))")
+         (has-sub f-i32 "(v.store (type (v i32 8))") (has-sub f-i32 "(i 63))")
+         (has-sub f-u8 "(v.store (type (v i8 32))") (has-sub f-u8 "(i 63))"))))
+
+;; Build source for prox_pdhg wavefront differential & duality-oracle check (`257x64` rows%4==1, `130x130` rows%4==2, tol>0 & tol==0).
+(def- wf-probe-src () -> str
+  (cat
+    "(import result :as r)\n(import prox_ops :as po)\n(import prox_pdhg :as pp)\n"
+    "(def- fill-img ((v !f64-vec) (i i64) (n i64) (w i64)) -> !f64-vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (let* ((col (fxmod i w)) (s (if (fx>= (fxshl col 1) w) 1.0 0.0))\n"
+    "           (noise (f64* 0.125 (f64 (fx- (fxmod (fx* i 37) 17) 8)))))\n"
+    "      (fill-img (f64-vec-set v i (f64+ s noise)) (fx+ i 1) n w))))\n"
+    "(def- hash-f ((v &f64-vec) (i i64) (n i64) (h int)) -> int\n"
+    "  (if (fx>= i n) h (hash-f v (fx+ i 1) n (u64+ (u64* (u64-xor h (u64 (f64->bits (f64-vec-ref v i)))) 11400714819323198485) (u64 (fx+ i 1))))))\n"
+    "(def- rof-oracle ((y &f64-vec) (x &f64-vec) (p &f64-vec) (w i64) (n i64) (lam f64) (i i64) (pr f64) (du f64) (bad f64)) -> (values f64 f64)\n"
+    "  (if (fx>= i n) (values (f64- pr du) bad)\n"
+    "    (let* ((col (fxmod i w)) (down (fx+ i w)) (v (f64-vec-ref x i)) (p1 (f64-vec-ref p i)) (p2 (f64-vec-ref p (fx+ n i)))\n"
+    "           (a (if (fx= (fx+ col 1) w) 0.0 (f64- (f64-vec-ref x (fx+ i 1)) v)))\n"
+    "           (b (if (fx>= down n) 0.0 (f64- (f64-vec-ref x down) v)))\n"
+    "           (tv (f64sqrt (f64+ (f64* a a) (f64* b b)))) (nrm (f64sqrt (f64+ (f64* p1 p1) (f64* p2 p2))))\n"
+    "           (div (f64- (f64+ p1 p2) (f64+ (if (fx= col 0) 0.0 (f64-vec-ref p (fx- i 1))) (if (fx< i w) 0.0 (f64-vec-ref p (fx+ n (fx- i w)))))))\n"
+    "           (dy (f64- v (f64-vec-ref y i))) (inf (f64- nrm lam)))\n"
+    "      (rof-oracle y x p w n lam (fx+ i 1)\n"
+    "        (f64+ pr (f64+ (f64* 0.5 (f64* dy dy)) (f64* lam tv)))\n"
+    "        (f64+ du (f64- (f64* (f64- 0.0 div) (f64-vec-ref y i)) (f64* 0.5 (f64* div div))))\n"
+    "        (if (f64> inf bad) inf bad)))))\n"
+    "(def- one ((rows i64) (cols i64) (tol f64) (steps i64)) -> list\n"
+    "  (let* ((n (fx* rows cols)) (y (fill-img (f64-vec-make n 0.0) 0 n cols)) (lam 0.15))\n"
+    "    (match (po/prox-limits 1048576 4096) ((r/Err _) (list nil 0)) ((r/Ok lim)\n"
+    "      (match (if (f64> tol 0.0) (pp/prox-rof-tv2d y rows cols lam t tol steps lim) (pp/prox-rof-tv2d-fixed y rows cols lam t steps lim))\n"
+    "        ((r/Err _) (list nil 0))\n"
+    "        ((r/Ok fit)\n"
+    "         (let ((u (pp/roffit-u fit)) (p (pp/roffit-dual fit)) (rep (pp/roffit-gap fit)))\n"
+    "           (bind (gap infeas) (rof-oracle y u p cols n lam 0 0.0 0.0 0.0)\n"
+    "             (let ((ok (and (fx= (f64-vec-len u) n) (fx= (f64-vec-len p) (fxshl n 1)) (not (f64< gap 0.0)) (not (f64> infeas 0.0))\n"
+    "                            (f64< (let ((d (f64- gap rep))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1.0e-7)\n"
+    "                            (or (f64= tol 0.0) (f64< rep tol)))))\n"
+    "               (list ok (hash-f p 0 (fxshl n 1) (hash-f u 0 n 14695981039346656037))))))))))))\n"
+    "(def main () (list (one 257 64 0.0 24) (one 257 64 250.0 100) (one 130 130 0.0 20) (one 130 130 250.0 100)))\n"))
+
+;; Compile and run the wavefront ROF probe at `-O1` and `-O2 --verify-ir` and assert bit-exact parity + duality oracle pass.
+(def- check-wf-parity () -> bool (!io !fs !exec)
+  (let* ((pfx (cat "/tmp/alien_ms_wf_" (str (sys-time-ns))))
+         (src (cat pfx ".aln")) (b1 (cat pfx "_o1")) (b2 (cat pfx "_o2"))
+         (_w (write-file src (wf-probe-src)))
+         (c1 (sys-exec (list "./build/alien" "-O1" "--lib-dir" "lib" "--file" src "--bin" b1) ""))
+         (c2 (sys-exec (list "./build/alien" "-O2" "--verify-ir" "--lib-dir" "lib" "--file" src "--bin" b2) ""))
+         (r1 (if (fx= (car c1) 0) (sys-exec (list b1 "--call" "main") "") (list 1 "" "")))
+         (r2 (if (fx= (car c2) 0) (sys-exec (list b2 "--call" "main") "") (list 1 "" "")))
+         (_u1 (sys-unlink src))
+         (_u2 (if (fx= (car c1) 0) (sys-unlink b1) nil))
+         (_u3 (if (fx= (car c2) 0) (sys-unlink b2) nil)))
+    (and (fx= (car c1) 0) (fx= (car c2) 0) (fx= (car r1) 0) (fx= (car r2) 0)
+         (equal (cadr r1) (cadr r2))
+         (not (has-sub (cadr r1) "nil")))))
+
+;; Entry point returning `(t t)` when structural IR invariants and wavefront `-O1 == -O2` duality oracle both pass.
+(def main () -> list (!io !fs !exec)
+  (list (check-ir) (check-wf-parity)))
