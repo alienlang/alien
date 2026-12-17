@@ -1,0 +1,32 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Regression test: user shadows of builtins (including `vec`, `vec-ref`, `cons`) must not hijack
+;; minified embedded-stdlib call sites such as `(vec-ref(vec-ref ...))`, `(apply vec(reverse ...))`,
+;; or `(cons(car ...))` where `(` immediately follows the builtin name without whitespace.
+
+;; User override of `vec` returning -111 (tests `(apply vec(` rewriting in `xa-std-close-frame`/`xa-std-close-vec`).
+(def vec (x)
+  -111)
+
+;; User override of `vec-ref` returning -222 (tests `(vec-ref(vec-ref ...))` in `xa-pvec-ref-in-bounds`).
+(def vec-ref (v i)
+  -222)
+
+;; User override of `cons` returning -333 (tests `(cons(car ...))` in embedded stdlib list/reader helpers).
+(def cons (a b)
+  -333)
+
+;; Push integers i..n-1 onto persistent vector pv.
+(def build-pv (pv i n)
+  (if (>= i n)
+    pv
+    (build-pv (pvec-push pv i) (+ i 1) n)))
+
+;; Verify user shadows work at user call sites while embedded stdlib `parse-lisp`/`pvec-*`/`format-sexp` stay intact.
+(def main ()
+  (let* ((pv0 (build-pv (pvec-empty) 0 40))
+         (pv1 (pvec-set pv0 38 3800))
+         (parsed (try-parse-lisp "#(10 20 30)"))
+         (user-res (list (vec 1) (vec-ref #(9) 0) (cons 1 2)))
+         (pvec-res (list (pvec-ref pv1 38) (pvec-get-or pv1 39 -1)))
+         (parse-res (list (at parsed 0) (format-sexp (at parsed 1)))))
+    (list user-res pvec-res parse-res)))
