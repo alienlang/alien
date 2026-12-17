@@ -792,7 +792,7 @@
                    ("has-u8v" ("u8_vec") " rt_b_bytes_from_tvec rt_b_fd_pread_u8 ")
                    ("has-slice" ("slice") nil) ("has-ext-bytes" ("ext_bytes") nil) ("has-mut-bytes" ("mut_bytes") nil)
                    ("has-map" ("_map" "parse_lisp" "wire_dec") " rt_b_make_map ")
-                   ("has-vec" ("_vec" "vecx" "parse_lisp" "wire_dec") " rt_b_xa_try ")
+                   ("has-vec" ("_vec" "vecx" "parse_lisp" "wire_dec") " rt_b_xa_try rt_wasm_vref1 ")
                    ("uses-try" nil " rt_b_xa_try ")
                    ("has-pid" nil " rt_b_spawn rt_b_self rt_b_make_pid ")
                    ("has-big" ("big" "rt_b_u64" "parse_lisp" "wire_dec" "i64_vec")
