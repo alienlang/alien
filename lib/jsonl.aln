@@ -42,10 +42,10 @@
              (next (if (fx< nl 0) n (fx+ nl 1))))
         (if (or (fx>= pos end) (and (fx<= (byte s pos) 32) (blank-line-p s pos end)))
           (parse-lines-loop s next n (fx+ line-no 1) acc)
-          (let (((pr (pair bool v)) (json/parse-range s pos end)))
-            (if (car pr)
-              (parse-lines-loop s next n (fx+ line-no 1) (cons (cdr pr) acc))
-              (cons nil (jsonl-node (cat "JSONL parse error at line " (str line-no) ": " (jsonl-node (cdr pr)))))))))))
+          (bind ((ok bool) (val v)) (json/parse-range-vals s pos end)
+            (if ok
+              (parse-lines-loop s next n (fx+ line-no 1) (cons val acc))
+              (cons nil (jsonl-node (cat "JSONL parse error at line " (str line-no) ": " (jsonl-node val))))))))))
 
   ;; Parses each raw line slice in place, returning the raw final tail when the last line has no LF and fails to parse.
   (def- (parse-lines-recover-loop v r) ((s str) (pos i64) (n i64) (line-no i64) (acc (ValueList v)))
@@ -57,11 +57,11 @@
              (next (if (fx< nl 0) n (fx+ nl 1))))
         (if (or (fx>= pos end) (and (fx<= (byte s pos) 32) (blank-line-p s pos end)))
           (parse-lines-recover-loop s next n (fx+ line-no 1) acc)
-          (let (((pr (pair bool v)) (json/parse-range s pos end)))
+          (bind ((ok bool) (val v)) (json/parse-range-vals s pos end)
             (cond
-              ((car pr) (parse-lines-recover-loop s next n (fx+ line-no 1) (cons (cdr pr) acc)))
+              (ok (parse-lines-recover-loop s next n (fx+ line-no 1) (cons val acc)))
               ((fx< nl 0) (values (cons t (jsonl-node (reverse acc))) (sub s pos end)))
-              (t (values (cons nil (jsonl-node (cat "JSONL parse error at line " (str line-no) ": " (jsonl-node (cdr pr))))) nil))))))))
+              (t (values (cons nil (jsonl-node (cat "JSONL parse error at line " (str line-no) ": " (jsonl-node val)))) nil))))))))
 
   ;; Parses JSONL, reporting errors by 1-based physical line and zero-based byte offset in that line when available.
   (def (parse-lines r) ((text str)) -> (ParseResult r)
@@ -81,10 +81,10 @@
              (next (if (fx< nl 0) n (fx+ nl 1))))
         (if (or (fx>= pos end) (and (fx<= (byte s pos) 32) (blank-line-p s pos end)))
           (fold-lines-loop s next n (fx+ line-no 1) acc f)
-          (let (((pr (pair bool v)) (json/parse-range s pos end)))
-            (if (car pr)
-              (fold-lines-loop s next n (fx+ line-no 1) (funcall f acc (cdr pr) line-no) f)
-              (cons nil (jsonl-node (cat "JSONL parse error at line " (str line-no) ": " (jsonl-node (cdr pr)))))))))))
+          (bind ((ok bool) (val v)) (json/parse-range-vals s pos end)
+            (if ok
+              (fold-lines-loop s next n (fx+ line-no 1) (funcall f acc val line-no) f)
+              (cons nil (jsonl-node (cat "JSONL parse error at line " (str line-no) ": " (jsonl-node val))))))))))
 
   ;; Folds f over the JSON value of every non-blank line in order, as (f acc value line-no) with 1-based physical
   ;; line numbers: `(t . acc)`, or `(nil . err-msg)` with parse-lines' message for the first malformed line (f never
@@ -135,22 +135,21 @@
              (next (if (fx< nl 0) n (fx+ nl 1))))
         (if (or (fx>= pos end) (and (fx<= (byte s pos) 32) (blank-line-p s pos end)))
           (filter-encode-loop s next n (fx+ line-no 1) pred have-shape shape out)
-          (let (((pr (pair bool v)) (json/parse-range s pos end)))
-            (if (car pr)
-              (let ((val (cdr pr)))
-                (if (funcall pred val line-no)
-                  (if have-shape
-                    (let (((o1 !strbuf) (json/try-stringify-line-into val shape out)))
-                      (if (fx= (strbuf-len o1) 1)
-                        (encode-err o1)
-                        (filter-encode-loop s next n (fx+ line-no 1) pred t shape o1)))
-                    (let* ((s1 (json/stringify-shape val))
-                           ((o1 !strbuf) (json/try-stringify-line-into val s1 out)))
-                      (if (fx= (strbuf-len o1) 1)
-                        (encode-err o1)
-                        (filter-encode-loop s next n (fx+ line-no 1) pred t (jsonl-node s1) o1))))
-                  (filter-encode-loop s next n (fx+ line-no 1) pred have-shape shape out)))
-              (cons nil (cat "JSONL parse error at line " (str line-no) ": " (jsonl-node (cdr pr))))))))))
+          (bind ((ok bool) (val v)) (json/parse-range-vals s pos end)
+            (if ok
+              (if (funcall pred val line-no)
+                (if have-shape
+                  (let (((o1 !strbuf) (json/try-stringify-line-trusted val shape out)))
+                    (if (fx= (strbuf-len o1) 1)
+                      (encode-err o1)
+                      (filter-encode-loop s next n (fx+ line-no 1) pred t shape o1)))
+                  (let* ((s1 (json/stringify-shape val))
+                         ((o1 !strbuf) (json/try-stringify-line-trusted val s1 out)))
+                    (if (fx= (strbuf-len o1) 1)
+                      (encode-err o1)
+                      (filter-encode-loop s next n (fx+ line-no 1) pred t (jsonl-node s1) o1))))
+                (filter-encode-loop s next n (fx+ line-no 1) pred have-shape shape out))
+              (cons nil (cat "JSONL parse error at line " (str line-no) ": " (jsonl-node val)))))))))
 
   ;; Streams non-blank JSONL lines through pred and encodes kept values directly into one LF-terminated string
   ;; without retaining a record list on the heap.
