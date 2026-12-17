@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k
+;; pfold closes growing accumulator types instead of discarding step-2+ returns.
+(struct (Wrap a) (v a))
+
+(def main () -> i64
+  (let* ((xs (vec 1 2))
+         (r (pfold (lambda (x) x)
+                   (lambda (acc v) (make-Wrap acc))
+                   42
+                   xs)))
+    (if (Wrap-p r) (+ (Wrap-v r) 1) r)))

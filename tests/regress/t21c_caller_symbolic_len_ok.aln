@@ -1,0 +1,45 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Linear vector-length consistency checking skips caller-symbolic (rigid) multi-variable equations so valid calls pass.
+
+;; 3-parameter length-indexed helper with two multi-variable linear length constraints.
+(def (f3 n m k)
+  ((u1 (i64-vec n)) (u2 (i64-vec m)) (u3 (i64-vec k))
+   (a (i64-vec (+ n m))) (b (i64-vec (+ n m k))))
+  -> i64
+  (+ (i64-vec-len a) (i64-vec-len b)))
+
+;; Caller with symbolic lengths r and s whose difference s - r is non-negative at runtime.
+(def (caller r s) (u1 u2 u3 (v1 (i64-vec r)) (v2 (i64-vec s))) -> i64
+  (f3 u1 u2 u3 v1 v2))
+
+;; 3-parameter helper where Gaussian elimination over rigid lengths would yield m = s - r.
+(def (f3-lin n m k)
+  ((u1 (i64-vec n)) (u2 (i64-vec m)) (u3 (i64-vec k))
+   (a (i64-vec (+ n m))) (b (i64-vec (+ n (* 2 m)))))
+  -> i64
+  (+ (i64-vec-len a) (+ (i64-vec-len b) (i64-vec-len u3))))
+
+;; Caller invoking f3-lin with symbolic lengths r and s.
+(def (caller-lin r s) (u1 u2 u3 (v1 (i64-vec r)) (v2 (i64-vec s))) -> i64
+  (f3-lin u1 u2 u3 v1 v2))
+
+;; 3-parameter helper with underdetermined overlapping sums n+m and m+k.
+(def (f3-sym n m k)
+  ((u1 (i64-vec n)) (u2 (i64-vec m)) (u3 (i64-vec k))
+   (a (i64-vec (+ n m))) (b (i64-vec (+ m k))))
+  -> i64
+  (+ (i64-vec-len a) (i64-vec-len b)))
+
+;; Caller passing symbolic r and s into underdetermined f3-sym.
+(def (caller-sym r s) (u1 u2 u3 (v1 (i64-vec r)) (v2 (i64-vec s))) -> i64
+  (f3-sym u1 u2 u3 v1 v2))
+
+;; Entry point invoking all three caller-symbolic length call patterns with valid runtime lengths.
+(def main () -> i64
+  (let* ((c1 (caller (i64-vec-make 1 0) (i64-vec-make 1 0) (i64-vec-make 3 0)
+               (i64-vec-make 2 10) (i64-vec-make 5 20)))
+         (c2 (caller-lin (i64-vec-make 2 0) (i64-vec-make 1 0) (i64-vec-make 4 0)
+               (i64-vec-make 3 10) (i64-vec-make 4 20)))
+         (c3 (caller-sym (i64-vec-make 1 0) (i64-vec-make 2 0) (i64-vec-make 3 0)
+               (i64-vec-make 3 10) (i64-vec-make 5 20))))
+    (+ c1 (+ c2 c3))))

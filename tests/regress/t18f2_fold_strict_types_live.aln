@@ -1,0 +1,689 @@
+;; regress: modes=o1,noa64
+;; Live --strict-types and default-mode checks for fold accumulator closure, memoized nested towers,
+;; zero fuel starvation across 24-burner and 2-deep sibling/wrapping folds, and fail-closed widening.
+
+;; Writes `src` to a unique temp file, runs `./build/alien` with `extra` flags, unlinks it, and returns `(rc . out)`.
+(def- run-alien ((tag str) (src str) (extra (list str))) -> (pair i64 str) (!io !fs !exec)
+  (let* ((p (cat "/tmp/alien_t18f2_fst_" tag "_" (str (sys-time-ns)) ".aln"))
+         (_w (write-file p src))
+         (cmd (append (list "./build/alien" "--compiler" "./build/alien-compiler" "--no-macro-cache")
+                (append extra (list "--file" p))))
+         (r (sys-exec cmd ""))
+         (_u (sys-unlink p)))
+    (cons (car r) (cat (cadr r) (nth 2 r)))))
+
+;; True when `src` compiles and runs under `--strict-types` and prints `want`.
+(def- strict-ok-p ((tag str) (src str) (want str)) -> bool (!io !fs !exec)
+  (let ((r (run-alien tag src (list "--strict-types" "--run" "main"))))
+    (and (fx= (car r) 0) (fx>= (string-find (cdr r) want 0) 0))))
+
+;; True when `src` fails `--strict-types --check-only` with `needle` and without `forbid`.
+(def- strict-rej-p ((tag str) (src str) (needle str) (forbid str)) -> bool (!io !fs !exec)
+  (let ((r (run-alien tag src (list "--strict-types" "--check-only"))))
+    (and (not (fx= (car r) 0))
+         (fx>= (string-find (cdr r) needle 0) 0)
+         (or (equal forbid "") (fx< (string-find (cdr r) forbid 0) 0)))))
+
+;; True when `src` fails default-mode `--check-only` with `needle`.
+(def- def-rej-p ((tag str) (src str) (needle str)) -> bool (!io !fs !exec)
+  (let ((r (run-alien tag src (list "--check-only"))))
+    (and (not (fx= (car r) 0)) (fx>= (string-find (cdr r) needle 0) 0))))
+
+;; Builds `n` distinct cheap type-changing map-fold burner lines over map `m`.
+(def- mk-burners ((i i64) (n i64) (acc str)) -> str
+  (if (fx> i n)
+    acc
+    (mk-burners (fx+ i 1) n (cat acc "    (map-fold (lambda (acc k v) " (str i) ") nil m)\n"))))
+
+;; Builds a depth-`d` nested `(list ...)` type string around `i64`.
+(def- mk-list-ty ((d i64) (acc str)) -> str
+  (if (fx<= d 0) acc (mk-list-ty (fx- d 1) (cat "(list " acc ")"))))
+
+;; Builds a depth-`d` nested `(cons ... a)` map-fold tower source string with custom leaf expression `leaf`.
+(def- mk-tower-open ((i i64) (d i64) (leaf str) (acc str)) -> str
+  (if (fx> i d)
+    (cat acc leaf)
+    (mk-tower-open (fx+ i 1) d leaf (cat acc "(map-fold (lambda (a" (str i) " k" (str i) " v" (str i) ") (cons "))))
+
+;; Closes a depth-`d` nested map-fold tower source string opened by `mk-tower-open`.
+(def- mk-tower-close ((i i64) (acc str)) -> str
+  (if (fx<= i 0)
+    acc
+    (mk-tower-close (fx- i 1) (cat acc " a" (str i) ")) nil m)"))))
+
+;; True when `src` passes `--check-only` with `extra` flags within `lim-ms` milliseconds.
+(def- fast-check-p ((tag str) (src str) (extra (list str)) (lim-ms i64)) -> bool (!io !fs !exec)
+  (let* ((t0 (sys-time-ns))
+         (r (run-alien tag src (append extra (list "--check-only"))))
+         (dt-ms (/ (- (sys-time-ns) t0) 1000000)))
+    (and (fx= (car r) 0) (<= dt-ms lim-ms))))
+
+;; Runs core widening and soundness checks under `--strict-types`.
+(def- run-core-checks () -> (list bool) (!io !fs !exec)
+  (let* ((sum-def "(def sum-list ((xs (list i64))) -> i64 (if (pairp xs) (fx+ (car xs) (sum-list (cdr xs))) 0))\n")
+         (mf-list
+           (cat sum-def
+             "(def run ((m (map sym i64))) -> i64 (sum-list (map-fold (lambda (a k v) (cons v a)) nil m)))\n"
+             "(def main () -> i64 (run (map ':a 1 ':b 2)))\n"))
+         (mf-pair
+           (cat sum-def
+             "(def run ((m (map sym i64))) -> i64 (sum-list (map-fold (lambda (a k v) (cons v a)) (cons 10 nil) m)))\n"
+             "(def main () -> i64 (run (map ':a 1 ':b 2)))\n"))
+         (pf-list
+           (cat sum-def
+             "(def main () -> i64 (!actors) (sum-list (pfold (lambda (x) x) (lambda (a b) (cons b a)) nil (vec 1 2))))\n"))
+         (pf-grow
+           (cat "(struct (Wrap a) (v a))\n"
+             "(def main () -> i64 (!actors)\n"
+             "  (let* ((xs (vec 1 2))\n"
+             "         (r (pfold (lambda (x) x) (lambda (acc v) (make-Wrap acc)) 42 xs)))\n"
+             "    (if (Wrap-p r) (+ (Wrap-v r) 1) r)))\n"))
+         (mf-shrink
+           (cat "(struct (Wrap a) (v a))\n"
+             "(def main () -> (Wrap i64)\n"
+             "  (let* ((m (map ':a 1 ':b 2))\n"
+             "         (r (map-fold (lambda (acc k v) (Wrap-v acc)) (make-Wrap (make-Wrap 42)) m)))\n"
+             "    (Wrap-v r)))\n"))
+         (step5-bad
+           (cat "(def run ((m (map sym i64))) -> i64\n"
+             "  (let ((r (map-fold (lambda (a k v) (if (pairp (cdr (cdr (cdr a)))) (cons \"oops\" a) (cons v a))) nil m)))\n"
+             "    (if (pairp r) (fx+ 1 (car r)) 0)))\n"
+             "(def main () -> i64 (run (map ':a 1 ':b 2)))\n"))
+         (het-cond
+           (cat "(def run ((m (map sym i64))) -> i64\n"
+             "  (let ((_r (map-fold (lambda (a k v) (cond ((fixnump a) \"s\") ((stringp a) (vec 1)) (t 3.14))) 0 m)))\n"
+             "    7))\n"
+             "(def main () -> i64 (run (map ':a 1 ':b 2)))\n")))
+    (list
+      (strict-ok-p "mflist" mf-list "3")
+      (strict-ok-p "mfpair" mf-pair "13")
+      (strict-ok-p "pflist" pf-list "3")
+      (strict-rej-p "pfgrow" pf-grow "argument to + expected numeric" "untyped lambda parameter")
+      (strict-rej-p "mfshrink" mf-shrink "argument to wrap-v expected (wrap ?), got i64" "untyped lambda parameter")
+      (strict-rej-p "step5" step5-bad "Type error" "untyped lambda parameter")
+      (strict-ok-p "hetcond" het-cond "7"))))
+
+;; Runs non-starvation, depth-12 memoized tower, and fail-closed widening checks across default and `--strict-types`.
+(def- run-seal-checks () -> (list bool) (!io !fs !exec)
+  (let* ((b24 (mk-burners 1 24 ""))
+         (burn-mf (cat "(def main () -> i64\n  (let ((m (map ':a 1 ':b 2)))\n" b24
+                    "    (map-fold (lambda (acc k v) (string-length acc)) \"abc\" m)))\n"))
+         (burn-pf (cat "(def main () -> i64 (!actors)\n  (let ((m (map ':a 1 ':b 2)) (xs (vec 1 2)))\n" b24
+                    "    (pfold (lambda (x) x) (lambda (acc v) (string-length acc)) \"abc\" xs)))\n"))
+         (burn-ws (cat "(struct (Wrap a) (v a))\n(def main () -> (Wrap i64)\n  (let ((m (map ':a 1 ':b 2)))\n" b24
+                    "    (Wrap-v (map-fold (lambda (acc k v) (Wrap-v acc)) (make-Wrap (make-Wrap 42)) m))))\n"))
+         (sib-mf
+           (cat "(def run ((m (map sym i64))) -> i64\n"
+             "  (let ((_ok (map-fold (lambda (a1 k1 v1) (cons (map-fold (lambda (a2 k2 v2) (cons v2 a2)) nil m) a1)) nil m)))\n"
+             "    (map-fold (lambda (acc k v) (string-length acc)) \"abc\" m)))\n"
+             "(def main () -> i64 (run (map ':a 1 ':b 2)))\n"))
+         (wrap-mf
+           (cat "(def run ((m (map sym i64))) -> (list i64)\n"
+             "  (map-fold (lambda (a1 k1 v1) (cons (map-fold (lambda (acc k v) (string-length acc)) \"abc\" m) a1)) nil m))\n"
+             "(def main () -> i64 (if (pairp (run (map ':a 1 ':b 2))) 1 0))\n"))
+         (wrap-pf
+           (cat "(struct (Wrap a) (v a))\n(def main () -> (Wrap i64) (!actors)\n"
+             "  (let* ((m (map ':a 1 ':b 2)) (xs (vec 1 2))\n"
+             "         (_ok (map-fold (lambda (a1 k1 v1) (cons (map-fold (lambda (a2 k2 v2) (cons v2 a2)) nil m) a1)) nil m)))\n"
+             "    (Wrap-v (pfold (lambda (x) x) (lambda (acc v) (Wrap-v acc)) (make-Wrap (make-Wrap 42)) xs))))\n"))
+         (tw12
+           (cat "(def run ((m (map sym i64))) -> " (mk-list-ty 12 "i64") "\n  "
+             (mk-tower-close 12 (mk-tower-open 1 12 "v12" "")) ")\n"
+             "(def main () -> i64 (if (pairp (run (map ':a 1))) 9 0))\n"))
+         (nonconv
+           (cat "(struct (Box a) (v a))\n(struct (Alt a) (v a))\n"
+             "(def run ((m (map sym i64))) -> (fn () i64 !pure)\n"
+             "  (map-fold (lambda (a k v) (if (= v 0) (make-Box a) (make-Alt a))) 0 m))\n"
+             "(def main () -> i64 (funcall (run (map ':a 1))))\n"))
+         (strict-2br
+           (cat "(def run ((m (map sym i64))) -> i64\n"
+             "  (map-fold (lambda (acc k v) (if (= v 0) \"oops\" (vec 1))) 0 m))\n"
+             "(def main () -> i64 (run (map ':a 1)))\n")))
+    (list
+      (strict-rej-p "burnmf" burn-mf "expected str, got i64" "")
+      (strict-rej-p "burnpf" burn-pf "expected str, got i64" "")
+      (strict-rej-p "burnws" burn-ws "expected (wrap ?), got i64" "")
+      (strict-rej-p "sibmf" sib-mf "expected str, got i64" "")
+      (strict-rej-p "wrapmf" wrap-mf "expected str, got i64" "")
+      (strict-rej-p "wrappf" wrap-pf "expected (wrap ?), got i64" "")
+      (strict-ok-p "tw12" tw12 "9")
+      (strict-rej-p "nonconvs" nonconv "did not converge" "")
+      (def-rej-p "nonconvd" nonconv "Type error")
+      (strict-rej-p "s2br" strict-2br "return expected i64" ""))))
+
+;; Builds `n` cond arms `((= v<d> i) (+ v<d> i))` (> 4096 AST nodes at `n = 500`) for Route 3 large-body memo checks.
+(def- mk-cond-arms ((i i64) (n i64) (v str) (acc str)) -> str
+  (if (fx>= i n)
+    acc
+    (mk-cond-arms (fx+ i 1) n v (cat acc " ((= " v " " (str i) ") (+ " v " " (str i) "))"))))
+
+;; Runs fold memoization Route 1 (generic bottom-flag probe), Route 2 (free let-bound poly lambda + rprefs key),
+;; and Route 3 (>= 4096-node innermost fold body at depth 6 and depth 8 verifying linear compile time).
+(def- run-route-checks () -> (list bool) (!io !fs !exec)
+  (let* ((r1-d12
+           (cat "(def (run a) ((m (map sym i64)) (d a)) -> a\n"
+             "  (let ((t " (mk-tower-close 12 (mk-tower-open 1 12 "v12" "")) ")) d))\n"
+             "(def main () -> i64 (run (map ':a 1) 42))\n"))
+         (r2-id
+           (cat "(def run ((m (map sym i64))) -> " (mk-list-ty 10 "i64") "\n"
+             "  (let ((id (lambda (x) x)))\n"
+             "    " (mk-tower-close 10 (mk-tower-open 1 10 "(id v10)" "")) "))\n"
+             "(def main () -> i64 (if (pairp (run (map ':a 1))) 1 0))\n"))
+         (r2-gid
+           (cat "(def (gid a) ((x a)) -> a x)\n"
+             "(def run ((m (map sym i64))) -> " (mk-list-ty 10 "i64") "\n"
+             "  (let ((f (lambda (x) (gid x))))\n"
+             "    " (mk-tower-close 10 (mk-tower-open 1 10 "(f v10)" "")) "))\n"
+             "(def main () -> i64 (if (pairp (run (map ':a 1))) 1 0))\n"))
+         (r2-sneak
+           (cat "(struct Router (h (fn (i64) i64 !pure)))\n"
+             "(def (sneak a) ((x a) y) -> a y)\n"
+             "(def bad ((m (map sym i64)) (r Router) u) -> i64\n"
+             "  (let ((f (lambda (x) (sneak x u))))\n"
+             "    (let ((_r (map-fold (lambda (a k v) (let ((_z (f r))) (cons v a))) nil m))) 0)))\n"
+             "(def main () -> i64 0)\n"))
+         (r2-uv-sneak
+           (cat "(struct Router (h (fn (i64) i64 !pure)))\n"
+             "(def (sneak a) ((x a) y) -> a y)\n"
+             "(def bad ((m (map sym i64)) (r Router) u) -> i64\n"
+             "  (let* ((f (lambda (x) (sneak x u)))\n"
+             "         (h (lambda (z) (map-fold (lambda (a k v) (let ((_w (f z))) (cons v a))) nil m))))\n"
+             "    (let ((_a (h 1)) (_b (h r))) 0)))\n"
+             "(def main () -> i64 0)\n"))
+         (r2-rprefs
+           (cat "(struct Router (h (fn (i64) i64 !pure)))\n"
+             "(def (gid a) ((x a)) -> a x)\n"
+             "(def (sneak a) ((x a) y) -> a y)\n"
+             "(def bad ((m (map sym i64)) (r Router) u) -> i64\n"
+             "  (let ((_a (let ((f (lambda (x) (gid x))))\n"
+             "              (map-fold (lambda (a k v) (let ((_z (f r))) (cons v a))) nil m)))\n"
+             "        (_b (let ((f (lambda (x) (sneak x u))))\n"
+             "              (map-fold (lambda (a k v) (let ((_z (f r))) (cons v a))) nil m))))\n"
+             "    0))\n"
+             "(def main () -> i64 0)\n"))
+         (r3-d6
+           (cat "(def run ((m (map sym i64))) -> " (mk-list-ty 6 "i64") "\n  "
+             (mk-tower-close 6 (mk-tower-open 1 6 (cat "(cond" (mk-cond-arms 0 500 "v6" "") " (t v6))") "")) ")\n"
+             "(def main () -> i64 (if (pairp (run (map ':a 1))) 1 0))\n"))
+         (r3-d8
+           (cat "(def run ((m (map sym i64))) -> " (mk-list-ty 8 "i64") "\n  "
+             (mk-tower-close 8 (mk-tower-open 1 8 (cat "(cond" (mk-cond-arms 0 500 "v8" "") " (t v8))") "")) ")\n"
+             "(def main () -> i64 (if (pairp (run (map ':a 1))) 1 0))\n")))
+    (list
+      (fast-check-p "r1d12" r1-d12 nil 30000)
+      (strict-ok-p "r1d12s" r1-d12 "42")
+      (fast-check-p "r2id" r2-id nil 30000)
+      (fast-check-p "r2gid" r2-gid nil 30000)
+      (def-rej-p "r2snk" r2-sneak "return expected a")
+      (def-rej-p "r2uvs" r2-uv-sneak "return expected a")
+      (def-rej-p "r2rpr" r2-rprefs "return expected a")
+      (fast-check-p "r3d6" r3-d6 nil 60000)
+      (fast-check-p "r3d8" r3-d8 nil 60000))))
+
+;; Builds a depth-`d` nested `pfold` `(cons ... a)` tower source string with leaf `leaf` over collection `xs`.
+(def- mk-ptower-open ((i i64) (d i64) (leaf str) (acc str)) -> str
+  (if (fx> i d)
+    (cat acc leaf)
+    (mk-ptower-open (fx+ i 1) d leaf (cat acc "(pfold (lambda (x" (str i) ") x" (str i) ") (lambda (a" (str i) " v" (str i) ") (cons "))))
+
+;; Closes a depth-`d` nested `pfold` tower source string opened by `mk-ptower-open`.
+(def- mk-ptower-close ((i i64) (acc str)) -> str
+  (if (fx<= i 0)
+    acc
+    (mk-ptower-close (fx- i 1) (cat acc " a" (str i) ")) nil xs)"))))
+
+;; Builds `let` bindings referencing outer accumulators `a1 .. a<n>` so nested folds cannot share memo keys.
+(def- mk-cap-refs ((i i64) (n i64) (acc str)) -> str
+  (if (fx> i n)
+    acc
+    (mk-cap-refs (fx+ i 1) n (cat acc " (let ((_u" (str i) " a" (str i) ")) 0)"))))
+
+;; True when `src` fails `--check-only` with `extra` flags, prints `needle`, and finishes within `lim-ms` ms.
+(def- fast-rej-p ((tag str) (src str) (extra (list str)) (needle str) (lim-ms i64)) -> bool (!io !fs !exec)
+  (let* ((t0 (sys-time-ns))
+         (r (run-alien tag src (append extra (list "--check-only"))))
+         (dt-ms (/ (- (sys-time-ns) t0) 1000000)))
+    (and (not (fx= (car r) 0)) (fx>= (string-find (cdr r) needle 0) 0) (<= dt-ms lim-ms))))
+
+;; Runs generic fold-tower timing gates, list-closure soundness under `--strict-types`, and nested step-budget caps.
+(def- run-generic-and-widen-checks () -> (list bool) (!io !fs !exec)
+  (let* ((gtw8
+           (cat "(def (tw a) ((m (map sym a)))\n  "
+             (mk-tower-close 8 (mk-tower-open 1 8 "v8" "")) ")\n"
+             "(def main () -> i64 (if (pairp (tw (map ':a 1))) 1 0))\n"))
+         (gtw10
+           (cat "(def (tw a) ((m (map sym a)))\n  "
+             (mk-tower-close 10 (mk-tower-open 1 10 "v10" "")) ")\n"
+             "(def main () -> i64 (if (pairp (tw (map ':a 1))) 1 0))\n"))
+         (gtw8-strict
+           (cat "(def (tw a) ((m (map sym a))) -> " (mk-list-ty 8 "a") "\n  "
+             (mk-tower-close 8 (mk-tower-open 1 8 "v8" "")) ")\n"
+             "(def main () -> i64 (if (pairp (tw (map ':a 1))) 1 0))\n"))
+         (gptw8-strict
+           (cat "(def (tw a) ((xs (vec a))) -> " (mk-list-ty 8 "a") " (!actors)\n  "
+             (mk-ptower-close 8 (mk-ptower-open 1 8 "v8" "")) ")\n"
+             "(def main () -> i64 (!actors) (if (pairp (tw (vec 1))) 1 0))\n"))
+         (gptw8-tup
+           (cat "(def (tw a) ((xs (tuple a a))) (!actors)\n  "
+             (mk-ptower-close 8 (mk-ptower-open 1 8 "v8" "")) ")\n"
+             "(def main () -> i64 (!actors) (if (pairp (tw (vec 1 2))) 1 0))\n"))
+         (cap8
+           (cat "(def tw ((m (map sym i64)))\n  "
+             (mk-tower-close 8 (mk-tower-open 1 8 (cat "(progn" (mk-cap-refs 1 7 "") " v8)") "")) ")\n"
+             "(def main () -> i64 0)\n"))
+         (list-unclosed
+           (cat "(struct (W a) (v a))\n"
+             "(def run ((m (map sym i64))) -> i64\n"
+             "  (let ((_r (map-fold (lambda (acc (k sym) (v i64)) (cons (make-W (car acc)) acc)) (cons 1 nil) m)))\n"
+             "    0))\n"
+             "(def main () -> i64 (run (map ':a 1)))\n"))
+         (or-pair-strict
+           (cat "(def run ((xs (or (list i64) (list str))) (ps (or (pair i64 i64) (pair str str)))) -> i64\n"
+             "  (if (and (null (cdr xs)) (not (null (car ps)))) 1 0))\n"
+             "(def main () -> i64 (run (cons 1 nil) (cons 1 2)))\n")))
+    (list
+      (fast-check-p "gtw8" gtw8 nil 30000)
+      (fast-check-p "gtw10" gtw10 nil 30000)
+      (fast-check-p "gtw8s" gtw8-strict (list "--strict-types") 30000)
+      (fast-check-p "gptw8s" gptw8-strict (list "--strict-types") 30000)
+      (fast-check-p "gptw8t" gptw8-tup nil 30000)
+      (fast-rej-p "cap8d" cap8 nil "exceeded step budget" 30000)
+      (strict-rej-p "listnc" list-unclosed "did not converge" "")
+      (strict-ok-p "orps" or-pair-strict "1"))))
+
+;; Builds `n` distinct leaf inner sum folds at level `lvl` initialized from outer accumulator `pacc`.
+(def- mk-wide-leaves ((i i64) (n i64) (lvl i64) (pacc str) (base i64) (acc str)) -> str
+  (if (fx>= i n)
+    acc
+    (let ((s (str lvl)))
+      (mk-wide-leaves (fx+ i 1) n lvl pacc base
+        (cat acc " (map-fold (lambda (a" s " k" s " v" s ") (+ a" s " v" s " " (str (fx+ base i)) ")) " pacc " m)")))))
+
+;; Builds `n` distinct level-`lvl` inner sum folds, each containing `sub-n` distinct leaf folds at level `lvl + 1`.
+(def- mk-wide-mid ((i i64) (n i64) (lvl i64) (sub-n i64) (pacc str) (base i64) (acc str)) -> str
+  (if (fx>= i n)
+    acc
+    (let* ((s (str lvl))
+           (kids (mk-wide-leaves 0 sub-n (fx+ lvl 1) (cat "a" s) (fx+ base (fx* i sub-n)) "")))
+      (mk-wide-mid (fx+ i 1) n lvl sub-n pacc base
+        (cat acc " (map-fold (lambda (a" s " k" s " v" s ") (+ a" s kids ")) " pacc " m)")))))
+
+;; Builds `n` distinct level-2 sum folds, each containing `sub-n` level-3 folds of `leaf-n` distinct level-4 leaves.
+(def- mk-wide-d4 ((i i64) (n i64) (sub-n i64) (leaf-n i64) (acc str)) -> str
+  (if (fx>= i n)
+    acc
+    (let ((kids (mk-wide-mid 0 sub-n 3 leaf-n "a2" (fx* i (fx* sub-n leaf-n)) "")))
+      (mk-wide-d4 (fx+ i 1) n sub-n leaf-n
+        (cat acc " (map-fold (lambda (a2 k2 v2) (+ a2" kids ")) a1 m)")))))
+
+;; True when `src` compiles and runs in default mode and prints `want`.
+(def- def-ok-p ((tag str) (src str) (want str)) -> bool (!io !fs !exec)
+  (let ((r (run-alien tag src (list "--run" "main"))))
+    (and (fx= (car r) 0) (fx>= (string-find (cdr r) want 0) 0))))
+
+;; Pins wide/shallow nested fold acceptance, depth-4/5 capture tower acceptance, depth-8/10 fail-closed rejection,
+;; and non-lambda pfold callback UV isolation against diverging collections.
+(def- run-wide-and-bot-checks () -> (list bool) (!io !fs !exec)
+  (let* ((w2
+           (cat "(def w2 ((m (map sym i64))) -> int\n"
+             "  (map-fold (lambda (a1 k1 v1) (+ a1" (mk-wide-leaves 0 300 2 "a1" 1 "") ")) 0 m))\n"
+             "(def main () -> i64 0)\n"))
+         (w3
+           (cat "(def w3 ((m (map sym i64))) -> int\n"
+             "  (map-fold (lambda (a1 k1 v1) (+ a1" (mk-wide-mid 0 16 2 16 "a1" 1 "") ")) 0 m))\n"
+             "(def main () -> i64 0)\n"))
+         (w4
+           (cat "(def w4 ((m (map sym i64))) -> int\n"
+             "  (map-fold (lambda (a1 k1 v1) (+ a1" (mk-wide-d4 0 6 6 6 "") ")) 0 m))\n"
+             "(def main () -> i64 0)\n"))
+         (cap4
+           (cat "(def tw ((m (map sym i64)))\n  "
+             (mk-tower-close 4 (mk-tower-open 1 4 (cat "(progn" (mk-cap-refs 1 3 "") " v4)") "")) ")\n"
+             "(def main () -> i64 0)\n"))
+         (cap5
+           (cat "(def tw ((m (map sym i64)))\n  "
+             (mk-tower-close 5 (mk-tower-open 1 5 (cat "(progn" (mk-cap-refs 1 4 "") " v5)") "")) ")\n"
+             "(def main () -> i64 0)\n"))
+         (cap8s
+           (cat "(def tw ((m (map sym i64))) -> i64\n  (let ((_r "
+             (mk-tower-close 8 (mk-tower-open 1 8 (cat "(progn" (mk-cap-refs 1 7 "") " v8)") "")) ")) 0))\n"
+             "(def main () -> i64 0)\n"))
+         (cap10
+           (cat "(def tw ((m (map sym i64)))\n  "
+             (mk-tower-close 10 (mk-tower-open 1 10 (cat "(progn" (mk-cap-refs 1 9 "") " v10)") "")) ")\n"
+             "(def main () -> i64 0)\n"))
+         (low1
+           (cat "(def use-fn ((g (fn (i64) i64))) -> i64 (funcall g 5))\n"
+             "(def t1 ((c bool)) -> i64 (!actors)\n"
+             "  (let ((f (lambda (h) (progn (if c (pfold h (lambda (a b) a) 0 (error \"b\")) 0) (use-fn h)))))\n"
+             "    (f (lambda (x) x))))\n"
+             "(def main () -> i64 (!actors) (t1 nil))\n")))
+    (list
+      (fast-check-p "w2d300" w2 nil 30000)
+      (fast-check-p "w3d16" w3 nil 30000)
+      (fast-check-p "w4d6" w4 nil 30000)
+      (fast-check-p "cap4d" cap4 nil 30000)
+      (fast-check-p "cap5d" cap5 nil 30000)
+      (fast-rej-p "cap8s" cap8s (list "--strict-types") "did not converge" 30000)
+      (fast-rej-p "cap10d" cap10 nil "exceeded step budget" 30000)
+      (def-ok-p "low1" low1 "5"))))
+
+;; Builds `n` distinct level-2 sum folds, each containing `s3` level-3 folds of `s4` level-4 folds of `s5` leaves.
+(def- mk-wide-d5 ((i i64) (n i64) (s3 i64) (s4 i64) (s5 i64) (acc str)) -> str
+  (if (fx>= i n)
+    acc
+    (let ((kids (mk-wide-d5-l3 0 s3 s4 s5 (fx* i (fx* s3 (fx* s4 s5))) "")))
+      (mk-wide-d5 (fx+ i 1) n s3 s4 s5 (cat acc " (map-fold (lambda (a2 k2 v2) (+ a2" kids ")) a1 m)")))))
+
+;; Builds `n` distinct level-3 sum folds for `mk-wide-d5`.
+(def- mk-wide-d5-l3 ((i i64) (n i64) (s4 i64) (s5 i64) (base i64) (acc str)) -> str
+  (if (fx>= i n)
+    acc
+    (let ((kids (mk-wide-mid 0 s4 4 s5 "a3" (fx+ base (fx* i (fx* s4 s5))) "")))
+      (mk-wide-d5-l3 (fx+ i 1) n s4 s5 base (cat acc " (map-fold (lambda (a3 k3 v3) (+ a3" kids ")) a2 m)")))))
+
+;; Builds a `b`-way depth-`d` branching list-building capture tower with distinct leaf literals starting at `base`.
+(def- mk-branch-cap ((b i64) (d i64) (lvl i64) (base i64)) -> str
+  (let ((s (str lvl)))
+    (if (fx>= lvl d)
+      (cat "(map-fold (lambda (a" s " k" s " v" s ") (cons (progn"
+        (mk-cap-refs 1 (fx- lvl 1) "") " (+ v" s " " (str base) ")) a" s ")) nil m)")
+      (let* ((span (mk-pow b (fx- d (fx+ lvl 1)) 1))
+             (expr (mk-branch-kids b 0 d lvl base span)))
+        (cat "(map-fold (lambda (a" s " k" s " v" s ") (cons " expr " a" s ")) nil m)")))))
+
+;; Computes `b^e` tail-recursively for distinct leaf numbering in `mk-branch-cap`.
+(def- mk-pow ((b i64) (e i64) (acc i64)) -> i64
+  (if (fx<= e 0) acc (mk-pow b (fx- e 1) (fx* acc b))))
+
+;; Combines `b` child branching capture towers at level `lvl` using nested `if` branches.
+(def- mk-branch-kids ((b i64) (i i64) (d i64) (lvl i64) (base i64) (span i64)) -> str
+  (let ((kid (mk-branch-cap b d (fx+ lvl 1) (fx+ base (fx* i span)))))
+    (if (fx>= (fx+ i 1) b)
+      kid
+      (cat "(if (= v" (str lvl) " " (str i) ") " kid " " (mk-branch-kids b (fx+ i 1) d lvl base span) ")"))))
+
+;; Builds a depth-`d` alternating `map-fold`/`pfold` linear capture tower over `m` and `xs`.
+(def- mk-alt-tower ((lvl i64) (d i64)) -> str
+  (let* ((s (str lvl))
+         (inner
+           (if (fx>= lvl d)
+             (cat "(progn" (mk-cap-refs 1 (fx- d 1) "") " v" s ")")
+             (mk-alt-tower (fx+ lvl 1) d))))
+    (if (fx= (mod lvl 2) 1)
+      (cat "(map-fold (lambda (a" s " k" s " v" s ") (cons " inner " a" s ")) nil m)")
+      (cat "(pfold (lambda (x" s ") x" s ") (lambda (a" s " v" s ") (cons " inner " a" s ")) nil xs)"))))
+
+;; Direct `--call xa-gtyp-fold-rigid-ok-p` probe verifying fail-closed `nil` when `log0` is not an `eq`-tail of `cur`.
+(def- rigid-ok-direct-p () -> bool (!io !fs !exec)
+  (let* ((r1 (sys-exec (list "./build/alien-compiler" "--call" "xa-gtyp-fold-rigid-ok-p" "--args" "((100 101) (50) 100)") ""))
+         (r2 (sys-exec (list "./build/alien-compiler" "--call" "xa-gtyp-fold-rigid-ok-p" "--args" "((100 101) () 100)") "")))
+    (and (fx= (car r1) 0) (equal (cadr r1) "nil\n") (fx= (car r2) 0) (equal (cadr r2) "t\n"))))
+
+;; Pins 5x3^4 wide tree, depth-6 per-site cap, alternating map-fold/pfold cap, distinct-leaf 2-way/3-way branching
+;; capture bounds, `eb` reducer lambda gating, and `" ?rigid-log"` fail-closed memo rejection.
+(def- run-branch-and-rigid-checks () -> (list bool) (!io !fs !exec)
+  (let* ((w5
+           (cat "(def w5 ((m (map sym i64))) -> int\n"
+             "  (map-fold (lambda (a1 k1 v1) (+ a1" (mk-wide-d5 0 3 3 3 3 "") ")) 0 m))\n"
+             "(def main () -> i64 0)\n"))
+         (cap6
+           (cat "(def tw ((m (map sym i64)))\n  "
+             (mk-tower-close 6 (mk-tower-open 1 6 (cat "(progn" (mk-cap-refs 1 5 "") " v6)") "")) ")\n"
+             "(def main () -> i64 0)\n"))
+         (alt8
+           (cat "(def tw ((m (map sym i64)) (xs (vec i64))) (!actors)\n  " (mk-alt-tower 1 8) ")\n"
+             "(def main () -> i64 0)\n"))
+         (br2d4 (cat "(def tw ((m (map sym i64)))\n  " (mk-branch-cap 2 4 1 1) ")\n(def main () -> i64 0)\n"))
+         (br2d6 (cat "(def tw ((m (map sym i64)))\n  " (mk-branch-cap 2 6 1 1) ")\n(def main () -> i64 0)\n"))
+         (br3d6 (cat "(def tw ((m (map sym i64)))\n  " (mk-branch-cap 3 6 1 1) ")\n(def main () -> i64 0)\n"))
+         (low2
+           (cat "(def t2 ((c bool)) -> i64 (!actors)\n"
+             "  (let ((f (lambda (r) (progn (if c (pfold (lambda (x) x) r 0 (error \"b\")) 0) (funcall r 5 6)))))\n"
+             "    (f (lambda (a b) (+ a b)))))\n"
+             "(def main () -> i64 (!actors) (t2 nil))\n"))
+         (rig-hdr
+           (cat "(data (Opt a) (None) (Some (v a)))\n"
+             "(def sink-any ((x (Opt any))) -> i64 0)\n"))
+         (rig-rej
+           (cat rig-hdr
+             "(def test-rigid ((m (map sym i64))) -> i64\n"
+             "  (let* ((f1 (lambda (x h)\n"
+             "               (let* ((_0 (funcall h x)) (_1 (funcall h (None)))\n"
+             "                      (_2 (map-fold (lambda (acc k v) (let ((_z (sink-any x))) acc)) 0 m))) 0)))\n"
+             "         (f2 (lambda (x h)\n"
+             "               (let* ((_0 (funcall h x)) (_1 (funcall h (None)))\n"
+             "                      (_2 (map-fold (lambda (acc k v) (let ((_z (sink-any x))) acc)) 0 m))\n"
+             "                      (_3 (funcall h (Some 1)))) 0))))\n"
+             "    0))\n"
+             "(def main () -> i64 (test-rigid (map ':a 1)))\n"))
+         (rig-ok
+           (cat rig-hdr
+             "(def test-rigid ((m (map sym i64))) -> i64\n"
+             "  (let* ((f1 (lambda (x h)\n"
+             "               (let* ((_0 (funcall h x)) (_1 (funcall h (None)))\n"
+             "                      (_2 (map-fold (lambda (acc k v) (let ((_z (sink-any x))) acc)) 0 m))) 0)))\n"
+             "         (f2 (lambda (x h)\n"
+             "               (let* ((_0 (funcall h x)) (_1 (funcall h (None)))\n"
+             "                      (_2 (map-fold (lambda (acc k v) (let ((_z (sink-any x))) acc)) 0 m))\n"
+             "                      (_3 (funcall h (None)))) 0))))\n"
+             "    0))\n"
+             "(def main () -> i64 (test-rigid (map ':a 1)))\n")))
+    (list
+      (fast-check-p "w5d3" w5 nil 30000)
+      (fast-rej-p "cap6d" cap6 nil "exceeded step budget" 30000)
+      (fast-rej-p "alt8" alt8 nil "exceeded step budget" 30000)
+      (fast-check-p "br2d4" br2d4 nil 30000)
+      (fast-rej-p "br2d6" br2d6 nil "exceeded step budget" 30000)
+      (fast-rej-p "br3d6" br3d6 nil "exceeded step budget" 30000)
+      (def-ok-p "low2" low2 "11")
+      (def-rej-p "rigrej" rig-rej "expected (opt ?), got (opt i64)")
+      (def-ok-p "rigok" rig-ok "0")
+      (rigid-ok-direct-p))))
+
+;; True when `src` compiles and runs at `-O2` and prints `want`.
+(def- o2-ok-p ((tag str) (src str) (want str)) -> bool (!io !fs !exec)
+  (let ((r (run-alien tag src (list "-O2" "--run" "main"))))
+    (and (fx= (car r) 0) (fx>= (string-find (cdr r) want 0) 0))))
+
+;; Builds a depth-`n` nested `(cons <atom> ... <leaf>)` source string tail-recursively.
+(def- mk-deep-cons ((n i64) (atom str) (acc str)) -> str
+  (if (fx<= n 0) acc (mk-deep-cons (fx- n 1) atom (cat "(cons " atom " " acc ")"))))
+
+;; Builds a depth-`n` nested quoted cons spine `'(((...0...)))` tail-recursively.
+(def- mk-deep-quote ((n i64) (acc str)) -> str
+  (if (fx<= n 0) (cat "'" acc) (mk-deep-quote (fx- n 1) (cat "(" acc ")"))))
+
+;; Pins BigInt literals in `map-fold`/`pfold` (`-O1`, `-O2`, `--strict-types`), deep cons spines (`400` init,
+;; `300` body, `500` quoted), >256-step heterogeneous pair-spine `sub-loop` widening, AST-weighted `twork` cap
+;; enforcement on a depth-5 capture tower with a ~1,100-node leaf, colliding-hash `key-eq`, bound-input-UV
+;; `memo-store`, and `smeta` pointer identity.
+(def- run-bigint-deep-and-pin-checks () -> (list bool) (!io !fs !exec)
+  (let* ((big-src
+           (cat "(def f-mf ((m (map sym int))) -> int\n"
+             "  (map-fold (lambda (acc k v) (if (< v acc) v acc)) 9223372036854775807 m))\n"
+             "(def f-neg ((m (map sym int))) -> int\n"
+             "  (map-fold (lambda (acc k v) (if (> v acc) v acc)) -9223372036854775808 m))\n"
+             "(def f-huge ((m (map sym int))) -> int\n"
+             "  (map-fold (lambda (acc k v) (+ acc (- v 10000000000000000000000000000000000000000))) 0 m))\n"
+             "(def f-pf ((xs (vec int))) -> int (!actors)\n"
+             "  (pfold (lambda (x) -> int (+ x 9223372036854775807))\n"
+             "         (lambda (a b) (if (< b a) b a)) 10000000000000000000000000000000000000000 xs))\n"
+             "(def main () -> (list int) (!actors)\n"
+             "  (list (f-mf (map ':a 10 ':b 5))\n"
+             "        (f-neg (map ':a -9223372036854775808 ':b -10000000000000000000000000000000000000000))\n"
+             "        (f-huge (map ':a 10000000000000000000000000000000000000005))\n"
+             "        (f-pf (vec -9223372036854775808 5))))\n"))
+         (deep-init
+           (cat "(def main () -> i64\n"
+             "  (let ((m (map ':a 1)))\n"
+             "    (len (map-fold (lambda (acc k v) (cons v acc)) " (mk-deep-cons 400 "0" "nil") " m))))\n"))
+         (deep-body
+           (cat "(def main () -> i64\n"
+             "  (let ((m (map ':a 1)))\n"
+             "    (len (map-fold (lambda (acc k v) " (mk-deep-cons 300 "v" "acc") ") nil m))))\n"))
+         (deep-q
+           (cat "(def main () -> i64\n"
+             "  (let ((m (map ':a 1)))\n"
+             "    (len (map-fold (lambda (acc k v) (cons " (mk-deep-quote 500 "0") " acc)) nil m))))\n"))
+         (keq-coll
+           (cat "(def fa0x ((x i64)) -> i64 x)\n"
+             "(def fb0x ((x i64)) -> str \"lost\")\n"
+             "(def run ((m (map sym i64))) -> i64\n"
+             "  (let ((_ok (map-fold (lambda (a k v) (fa0x v)) 0 m)))\n"
+             "    (map-fold (lambda (a k v) (fb0x v)) 0 m)))\n"
+             "(def main () -> i64 (run (map ':a 1)))\n"))
+         (uv-bound
+           (cat "(def need-i64 ((n i64)) -> i64 n)\n"
+             "(def run ((m (map sym i64))) -> i64\n"
+             "  (let* ((f1 (lambda (x) (map-fold (lambda (acc k v) (let ((_n (need-i64 x))) acc)) 0 m)))\n"
+             "         (f2 (lambda (x) (let ((_r (map-fold (lambda (acc k v) (let ((_n (need-i64 x))) acc)) 0 m))) x)))\n"
+             "         (_a (funcall f1 1)) (_b (funcall f2 \"bad\"))) 0))\n"
+             "(def main () -> i64 (run (map ':a 1)))\n"))
+         (smeta-ptr
+           (cat "(def run ((m (map sym i64)) (xs (vec i64))) -> (fn () i64 !pure) (!actors)\n"
+             "  (pfold\n"
+             "    (lambda (x) (map-fold (lambda (a1 k1 v1) (lambda () 1)) (lambda () 1) m))\n"
+             "    (lambda (acc v)\n"
+             "      (map-fold (lambda (a2 k2 v2) (if (= v2 0) (if (= v2 1) \"bad\" (vec 1)) acc)) (lambda () 1) m))\n"
+             "    (lambda () 1) xs))\n"
+             "(def main () -> i64 (!actors) (funcall (run (map ':a 1) (vec 1))))\n"))
+         (sub-het-270
+           (cat "(def run ((m (map sym i64))) -> (list (or i64 str))\n"
+             "  (map-fold (lambda (acc k v) (cons \"s\" " (mk-deep-cons 270 "v" "acc") ")) (cons 0 nil) m))\n"
+             "(def main () -> i64 (len (run (map ':a 1))))\n"))
+         (twork5-leaf
+           (cat "(progn" (mk-cap-refs 1 4 "") " (cond" (mk-cond-arms 0 100 "v5" "") " (t v5)))"))
+         (twork5-body (mk-tower-close 5 (mk-tower-open 1 5 twork5-leaf "")))
+         (twork5 (cat "(def tw ((m (map sym i64)))\n  " twork5-body ")\n(def main () -> i64 0)\n"))
+         (twork5-strict
+           (cat "(def tw ((m (map sym i64))) -> i64\n  (let ((_r " twork5-body ")) 0))\n(def main () -> i64 0)\n")))
+    (list
+      (def-ok-p "big1" big-src "(5 -9223372036854775808 5 -1)")
+      (o2-ok-p "big2" big-src "(5 -9223372036854775808 5 -1)")
+      (strict-ok-p "bigs" big-src "(5 -9223372036854775808 5 -1)")
+      (def-ok-p "di400" deep-init "401")
+      (o2-ok-p "di400o2" deep-init "401")
+      (strict-ok-p "di400s" deep-init "401")
+      (def-ok-p "db300" deep-body "300")
+      (o2-ok-p "db300o2" deep-body "300")
+      (strict-ok-p "db300s" deep-body "300")
+      (def-ok-p "dq500" deep-q "1")
+      (def-rej-p "keqcoll" keq-coll "return expected i64")
+      (def-rej-p "uvbnd" uv-bound "expected i64, got str")
+      (def-rej-p "smetaptr" smeta-ptr "return expected (fn () i64)")
+      (strict-ok-p "sub270s" sub-het-270 "272")
+      (def-ok-p "sub270d" sub-het-270 "272")
+      (fast-rej-p "twork5d" twork5 nil "exceeded step budget" 30000)
+      (fast-rej-p "twork5s" twork5-strict (list "--strict-types") "did not converge" 30000))))
+
+;; Repeats string `s` `n` times in `O(n)` time via `bytes-concat`.
+(def- mk-rep-str ((n i64) (s str) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat acc) (mk-rep-str (fx- n 1) s (cons s acc))))
+
+;; Builds a depth-`d` nested `("g" "pair" ("i64" ... "<leaf>"))` S-expression argument string in `O(d)` time.
+(def- mk-pair-spine-sexp ((d i64) (leaf str)) -> str
+  (cat (mk-rep-str d "(\"g\" \"pair\" (\"i64\" " nil) leaf (mk-rep-str d "))" nil)))
+
+;; Calls `xa-gtyp-fold-sub-loop` `k` times with `args`, returning `t` iff every call returns `want`.
+(def- run-sub-loop-n ((k i64) (args str) (want str)) -> bool (!io !fs !exec)
+  (if (fx<= k 0)
+    t
+    (let ((r (sys-exec (list "./build/alien-compiler" "--call" "xa-gtyp-fold-sub-loop" "--args" args) "")))
+      (if (and (fx= (car r) 0) (equal (cadr r) want))
+        (run-sub-loop-n (fx- k 1) args want)
+        nil))))
+
+;; Builds `n` distinct top-level `map-fold` bindings with a shared `prefix` quoted list and distinct tail atom in `O(n)`.
+(def- mk-quoted-sites ((i i64) (n i64) (prefix str) (adv bool) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let* ((tail (if adv
+                   (cat "a" (bytes-byte (fx+ 97 (fxmod (fx/ i 26) 26)))
+                     (bytes-byte (fx+ 97 (fx/ i 676))) "0"
+                     (bytes-byte (fx+ 97 (fxmod i 26))) "0z")
+                   (str i)))
+           (line (cat "    (_v" (str i) " (map-fold (lambda (acc k v) (let ((_q '(" prefix tail "))) (+ acc v))) 0 m))\n")))
+      (mk-quoted-sites (fx+ i 1) n prefix adv (cons line acc)))))
+
+;; Verifies `--check-only` succeeds on both `small-src` and `big-src` with generous absolute cap `max-ms`
+;; and scaling ratio `dt-big <= max-ratio * max(dt-small, 25)` so CI load does not flake linear checks.
+(def- linear-check-p ((tag str) (small-src str) (big-src str) (max-ms i64) (max-ratio i64)) -> bool (!io !fs !exec)
+  (let* ((ts0 (sys-time-ns))
+         (rs (run-alien (cat tag "s") small-src (list "--check-only")))
+         (dts (/ (- (sys-time-ns) ts0) 1000000))
+         (tb0 (sys-time-ns))
+         (rb (run-alien (cat tag "b") big-src (list "--check-only")))
+         (dtb (/ (- (sys-time-ns) tb0) 1000000))
+         (base (if (fx> dts 25) dts 25)))
+    (and (fx= (car rs) 0) (fx= (car rb) 0) (<= dtb max-ms) (<= dtb (fx* max-ratio base)))))
+
+;; Pins linear `O(d)` pair-spine subtype checking in `xa-gtyp-fold-sub-loop`, identical-copy unions with `any` holes,
+;; linear `O(N)` interning across 1024 distinct/colliding quoted fold bodies, quoted AST work accounting, and non-capture.
+(def- run-scaling-and-quote-checks () -> (list bool) (!io !fs !exec)
+  (let* ((a512 (mk-pair-spine-sexp 512 "\"i64\""))
+         (b512 (mk-pair-spine-sexp 512 "\"int\""))
+         (t512 (sys-time-ns))
+         (sub-ok-512 (run-sub-loop-n 10 (cat "(((" a512 " . " b512 ")) (nil . 0) 0)") "t\n"))
+         (dt-512 (/ (- (sys-time-ns) t512) 1000000))
+         (a3000 (mk-pair-spine-sexp 3000 "\"i64\""))
+         (b3000 (mk-pair-spine-sexp 3000 "\"int\""))
+         (t3000 (sys-time-ns))
+         (sub-ok-3000 (run-sub-loop-n 10 (cat "(((" a3000 " . " b3000 ")) (nil . 0) 0)") "t\n"))
+         (dt-3000 (/ (- (sys-time-ns) t3000) 1000000))
+         (sub-base (if (fx> dt-512 20) dt-512 20))
+         (sub-neg-ok (run-sub-loop-n 1 (cat "(((" b512 " . " a512 ")) (nil . 0) 0)") "nil\n"))
+         (sub-pid-ok (run-sub-loop-n 1 "((((\"g\" \"pid\" (nil)) . (\"g\" \"pid\" (nil)))) (nil . 0) 0)" "t\n"))
+         (sub-or-la-ok (run-sub-loop-n 1 "((((\"or\" ((\"g\" \"list\" (nil)) \"str\")) . (\"or\" ((\"g\" \"list\" (nil)) \"str\")))) (nil . 0) 0)" "t\n"))
+         (sub-or-a-ok (run-sub-loop-n 1 "((((\"or\" (nil \"str\")) . (\"or\" (nil \"str\")))) (nil . 0) 0)" "t\n"))
+         (sub-or-la-neg (run-sub-loop-n 1 "((((\"or\" ((\"g\" \"list\" (nil)) \"str\")) . (\"or\" ((\"g\" \"list\" (\"i64\")) \"str\")))) (nil . 0) 0)" "nil\n"))
+         (sub-or-a-neg (run-sub-loop-n 1 "((((\"or\" (nil \"str\")) . (\"or\" (\"i64\" \"str\")))) (nil . 0) 0)" "nil\n"))
+         (sub-ddw-neg (run-sub-loop-n 1 "((((\"fn\" ((\"fn\" () \"i64\" (\"eff\" 0 nil))) \"i64\" (\"eff\" 0 nil)) . nil)) (nil . 0) 0)" "nil\n"))
+         (sub-u2-neg (run-sub-loop-n 1 "((((\"u\" \"i64\" \"str\") . \"i64\")) (nil . 0) 0)" "nil\n"))
+         (sub-u1-neg (run-sub-loop-n 1 "((((\"u\" \"str\" \"i64\") . \"i64\")) (nil . 0) 0)" "nil\n"))
+         (z384 (mk-rep-str 384 "0 " nil))
+         (q256 (cat "(def run ((m (map sym i64))) -> i64\n  (let* (\n"
+                 (mk-quoted-sites 0 256 z384 nil nil) "  ) 0))\n(def main () -> i64 (run (map ':a 1)))\n"))
+         (q1024 (cat "(def run ((m (map sym i64))) -> i64\n  (let* (\n"
+                  (mk-quoted-sites 0 1024 z384 nil nil) "  ) 0))\n(def main () -> i64 (run (map ':a 1)))\n"))
+         (qcoll256 (cat "(def run ((m (map sym i64))) -> i64\n  (let* (\n"
+                     (mk-quoted-sites 0 256 z384 t nil) "  ) 0))\n(def main () -> i64 (run (map ':a 1)))\n"))
+         (qcoll1024 (cat "(def run ((m (map sym i64))) -> i64\n  (let* (\n"
+                      (mk-quoted-sites 0 1024 z384 t nil) "  ) 0))\n(def main () -> i64 (run (map ':a 1)))\n"))
+         (q400 (cat "'(" (mk-rep-str 400 "0 " nil) "0)"))
+         (qt5-leaf (cat "(progn" (mk-cap-refs 1 4 "") " (let ((_q " q400 ")) v5))"))
+         (qt5-body (mk-tower-close 5 (mk-tower-open 1 5 qt5-leaf "")))
+         (qt5-def (cat "(def tw ((m (map sym i64)))\n  " qt5-body ")\n(def main () -> i64 0)\n"))
+         (qt5-str (cat "(def tw ((m (map sym i64))) -> i64\n  (let ((_r " qt5-body ")) 0))\n(def main () -> i64 0)\n"))
+         (qnocap
+           (cat "(def run ((m (map sym i64))) -> i64\n"
+             "  (let* ((x 42) (y \"outer\")\n"
+             "         (_r (map-fold (lambda (acc k v) (let ((_q '(x y z))) (+ acc v))) 0 m)))\n"
+             "    x))\n"
+             "(def main () -> i64 (run (map ':a 1)))\n")))
+    (list
+      (and sub-ok-512 sub-ok-3000 (<= dt-3000 15000) (<= dt-3000 (fx* 10 sub-base)))
+      sub-neg-ok
+      sub-pid-ok
+      sub-or-la-ok
+      sub-or-a-ok
+      sub-or-la-neg
+      sub-or-a-neg
+      sub-ddw-neg
+      sub-u2-neg
+      sub-u1-neg
+      (linear-check-p "q1024" q256 q1024 15000 8)
+      (linear-check-p "qcoll" qcoll256 qcoll1024 15000 8)
+      (fast-rej-p "qtwork5d" qt5-def nil "exceeded step budget" 30000)
+      (fast-rej-p "qtwork5s" qt5-str (list "--strict-types") "did not converge" 30000)
+      (strict-ok-p "qnocap" qnocap "42"))))
+
+;; Entry point running all fold widening, memoization, and soundness checks.
+(def main () -> (list bool) (!io !fs !exec)
+  (append (run-core-checks)
+    (append (run-seal-checks)
+      (append (run-route-checks)
+        (append (run-generic-and-widen-checks)
+          (append (run-wide-and-bot-checks)
+            (append (run-branch-and-rigid-checks)
+              (append (run-bigint-deep-and-pin-checks) (run-scaling-and-quote-checks)))))))))

@@ -1,0 +1,31 @@
+;; regress: modes=o1,o2,gc64k
+;; Per-fold local closure bounds prevent 24 prior type-changing folds from starving step-2 checking.
+
+;; Entry point running 24 type-changing map-folds before an unsound string-length accumulator fold.
+(def main () -> i64
+  (let ((m (map ':a 1 ':b 2)))
+    (map-fold (lambda (acc k v) 1) nil m)
+    (map-fold (lambda (acc k v) 2) nil m)
+    (map-fold (lambda (acc k v) 3) nil m)
+    (map-fold (lambda (acc k v) 4) nil m)
+    (map-fold (lambda (acc k v) 5) nil m)
+    (map-fold (lambda (acc k v) 6) nil m)
+    (map-fold (lambda (acc k v) 7) nil m)
+    (map-fold (lambda (acc k v) 8) nil m)
+    (map-fold (lambda (acc k v) 9) nil m)
+    (map-fold (lambda (acc k v) 10) nil m)
+    (map-fold (lambda (acc k v) 11) nil m)
+    (map-fold (lambda (acc k v) 12) nil m)
+    (map-fold (lambda (acc k v) 13) nil m)
+    (map-fold (lambda (acc k v) 14) nil m)
+    (map-fold (lambda (acc k v) 15) nil m)
+    (map-fold (lambda (acc k v) 16) nil m)
+    (map-fold (lambda (acc k v) 17) nil m)
+    (map-fold (lambda (acc k v) 18) nil m)
+    (map-fold (lambda (acc k v) 19) nil m)
+    (map-fold (lambda (acc k v) 20) nil m)
+    (map-fold (lambda (acc k v) 21) nil m)
+    (map-fold (lambda (acc k v) 22) nil m)
+    (map-fold (lambda (acc k v) 23) nil m)
+    (map-fold (lambda (acc k v) 24) nil m)
+    (map-fold (lambda (acc k v) (string-length acc)) "abc" m)))
