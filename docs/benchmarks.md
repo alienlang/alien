@@ -820,26 +820,66 @@ Measured on `4x NVIDIA A100-SXM4-40GB` over PCIe Gen4 x16 (`PHB`, `BF16`, 3 runs
 
 **Single-GPU A100-SXM4-80GB BF16 / INT8 / FP8 PagedAttention Flash-Decode (`27/27` decisive wins vs PyTorch `2.8.0+cu128` SDPA `FLASH_ATTENTION` CUDA Graph; raw JSON: [`bench/ml/results_a100_kv_quant_decode.json`](../bench/ml/results_a100_kv_quant_decode.json)):**
 - GQA `Hq=32, Hkv=8, D=128` across `9` shapes (`B=1 x Tkv in {2048, 8192, 16384, 32768}`, `B=4 x {2048, 8192, 16384}`, `B=8 x {2048, 8192}`; 3-pass median GPU CUDA-event timing inside 100x CUDA Graph, non-constant `FILL_RAND` KV pools, explicit output zeroing).
-- **2-warp D-split `D=128` BF16 (`73` regs, `1.5 KB` SMEM, `12 CTAs/SM`, `0` spills on `sm_80/86/89/90/100`):** **`9/9` decisive wins (`1.051x-1.808x`)**, up to **1,591.2 GB/s**:
-  - `B1_T2048`: **11.88 us** (**1.808x** vs PyTorch CG `21.48 us`).
-  - `B1_T8192`: **23.87 us** (**1.540x** vs `36.77 us`, **1,405.7 GB/s**).
-  - `B1_T32768`: **92.58 us** (**1.131x** vs `104.70 us`, **1,449.8 GB/s**).
-  - `B4_T8192`: **91.01 us** (**1.051x** vs `95.67 us`, **1,474.8 GB/s**).
-  - `B4_T16384`: **168.70 us** (**1.058x** vs `178.48 us`, **1,591.2 GB/s**).
-  - `B8_T2048`: **51.70 us** (**1.065x** vs `55.08 us`, **1,298.0 GB/s**).
-  - `B8_T8192`: **168.76 us** (**1.053x** vs `177.73 us`, **1,590.6 GB/s**).
-- **2-warp D-split `D=128` INT8 (`57-61` regs, `3.5 KB` SMEM, `16 CTAs/SM`, `max(1.01 ULP, 1e-4)` vs quantize/dequantize reference):** **`9/9` wins (`1.58x-2.07x`)** vs dense BF16 PyTorch CG, `cos >= 0.99999`:
-  - `B1_T2048`: **10.36 us** (**2.07x** vs PyTorch CG `21.48 us`).
-  - `B1_T32768`: **56.98 us** (**1.84x** vs `104.70 us`, **1,196.2 GB/s**).
-  - `B4_T16384`: **101.61 us** (**1.76x** vs `178.48 us`, **1,341.6 GB/s**).
-  - `B8_T2048`: **31.72 us** (**1.74x** vs `55.08 us`, **1,074.4 GB/s**).
-  - `B8_T8192`: **101.89 us** (**1.74x** vs `177.73 us`, **1,337.9 GB/s**).
-- **2-warp D-split `D=128` FP8-E4M3FN (`57-61` regs, `3.5 KB` SMEM, `16 CTAs/SM`, `max(1.01 ULP, 1e-4)` vs quantize/dequantize reference):** **`9/9` wins (`1.50x-2.02x`)** vs dense BF16 PyTorch CG, `cos >= 0.99964`:
-  - `B1_T2048`: **10.66 us** (**2.02x** vs PyTorch CG `21.48 us`).
-  - `B1_T32768`: **57.18 us** (**1.83x** vs `104.70 us`, **1,192.0 GB/s**).
-  - `B4_T16384`: **102.78 us** (**1.74x** vs `178.48 us`, **1,326.3 GB/s**).
-  - `B8_T2048`: **31.95 us** (**1.72x** vs `55.08 us`, **1,066.6 GB/s**).
-  - `B8_T8192`: **103.28 us** (**1.72x** vs `177.73 us`, **1,319.9 GB/s**).
+- **2-warp D-split `D=128` BF16:**
+  - **Speedup vs PyTorch SDPA CUDA Graph:** **1.051x-1.808x** (`9/9` decisive wins).
+  - **Peak bandwidth:** **1,591.2 GB/s** on `B4_T16384`.
+  - **Registers (`sm_80/86/89`, `ptxas 12.8.93`):** `74` regs.
+  - **Registers (`sm_90/100`, `ptxas 12.8.93`):** `78` regs.
+  - **Shared memory:** `1.5 KB` SMEM.
+  - **Occupancy:** `12 CTAs/SM`.
+  - **Spills (`sm_80/86/89/90/100`):** `0` spills.
+  - **`B1_T2048` speedup:** **1.808x** vs PyTorch CG (**11.88 us** vs `21.48 us`).
+  - **`B1_T8192` speedup:** **1.540x** vs PyTorch CG (**23.87 us** vs `36.77 us`).
+  - **`B1_T8192` bandwidth:** **1,405.7 GB/s**.
+  - **`B1_T32768` speedup:** **1.131x** vs PyTorch CG (**92.58 us** vs `104.70 us`).
+  - **`B1_T32768` bandwidth:** **1,449.8 GB/s**.
+  - **`B4_T8192` speedup:** **1.051x** vs PyTorch CG (**91.01 us** vs `95.67 us`).
+  - **`B4_T8192` bandwidth:** **1,474.8 GB/s**.
+  - **`B4_T16384` speedup:** **1.058x** vs PyTorch CG (**168.70 us** vs `178.48 us`).
+  - **`B4_T16384` bandwidth:** **1,591.2 GB/s**.
+  - **`B8_T2048` speedup:** **1.065x** vs PyTorch CG (**51.70 us** vs `55.08 us`).
+  - **`B8_T2048` bandwidth:** **1,298.0 GB/s**.
+  - **`B8_T8192` speedup:** **1.053x** vs PyTorch CG (**168.76 us** vs `177.73 us`).
+  - **`B8_T8192` bandwidth:** **1,590.6 GB/s**.
+- **2-warp D-split `D=128` INT8:**
+  - **Speedup vs dense BF16 PyTorch CG:** **1.58x-2.07x** (`9/9` wins).
+  - **Peak bandwidth:** **1,341.6 GB/s** on `B4_T16384`.
+  - **Registers (`sm_80`, `ptxas 12.8.93`, `f16` scales):** `62` regs.
+  - **Registers (`sm_80`, `ptxas 12.8.93`, `f32` scales):** `61` regs.
+  - **Registers (5-arch range, `ptxas 12.8.93`):** `58-64` regs across `sm_80/86/89/90/100`.
+  - **Shared memory:** `3.5 KB` SMEM.
+  - **Occupancy:** `16 CTAs/SM`.
+  - **Spills (`sm_80/86/89/90/100`):** `0` spills.
+  - **Accuracy:** `cos >= 0.99999` vs full BF16 reference.
+  - **Quantized parity:** within `max(1.01 ULP, 1e-4)` vs BF16-rounded quantize/dequantize reference.
+  - **`B1_T2048` speedup:** **2.07x** vs PyTorch CG (**10.36 us** vs `21.48 us`).
+  - **`B1_T32768` speedup:** **1.84x** vs PyTorch CG (**56.98 us** vs `104.70 us`).
+  - **`B1_T32768` bandwidth:** **1,196.2 GB/s**.
+  - **`B4_T16384` speedup:** **1.76x** vs PyTorch CG (**101.61 us** vs `178.48 us`).
+  - **`B4_T16384` bandwidth:** **1,341.6 GB/s**.
+  - **`B8_T2048` speedup:** **1.74x** vs PyTorch CG (**31.72 us** vs `55.08 us`).
+  - **`B8_T2048` bandwidth:** **1,074.4 GB/s**.
+  - **`B8_T8192` speedup:** **1.74x** vs PyTorch CG (**101.89 us** vs `177.73 us`).
+  - **`B8_T8192` bandwidth:** **1,337.9 GB/s**.
+- **2-warp D-split `D=128` FP8-E4M3FN:**
+  - **Speedup vs dense BF16 PyTorch CG:** **1.50x-2.02x** (`9/9` wins).
+  - **Peak bandwidth:** **1,326.3 GB/s** on `B4_T16384`.
+  - **Registers (`sm_80`, `ptxas 12.8.93`):** `58` regs.
+  - **Registers (5-arch range, `ptxas 12.8.93`):** `56-61` regs across `sm_80/86/89/90/100`.
+  - **Shared memory:** `3.5 KB` SMEM.
+  - **Occupancy:** `16 CTAs/SM`.
+  - **Spills (`sm_80/86/89/90/100`):** `0` spills.
+  - **Accuracy:** `cos >= 0.99964` vs full BF16 reference.
+  - **Quantized parity:** within `max(1.01 ULP, 1e-4)` vs BF16-rounded quantize/dequantize reference.
+  - **`B1_T2048` speedup:** **2.02x** vs PyTorch CG (**10.66 us** vs `21.48 us`).
+  - **`B1_T32768` speedup:** **1.83x** vs PyTorch CG (**57.18 us** vs `104.70 us`).
+  - **`B1_T32768` bandwidth:** **1,192.0 GB/s**.
+  - **`B4_T16384` speedup:** **1.74x** vs PyTorch CG (**102.78 us** vs `178.48 us`).
+  - **`B4_T16384` bandwidth:** **1,326.3 GB/s**.
+  - **`B8_T2048` speedup:** **1.72x** vs PyTorch CG (**31.95 us** vs `55.08 us`).
+  - **`B8_T2048` bandwidth:** **1,066.6 GB/s**.
+  - **`B8_T8192` speedup:** **1.72x** vs PyTorch CG (**103.28 us** vs `177.73 us`).
+  - **`B8_T8192` bandwidth:** **1,319.9 GB/s**.
 
 ### 5.4 NVIDIA A100 RecSys & 16-Bit Sequence-Op Benchmarks
 
@@ -1045,12 +1085,19 @@ Overall across `43` cells (`3.0%` tie rule; faster in raw latency on all `43/43`
     - **Geomean vs PyTorch eager CG:** `1.694x`.
     - **Peak speedup:** `5.043x` on `conv2d_patch_bf16`.
     - **Wins (3% tie rule):** `16/24` cells (`>= 1.03x`).
-    - **Ties (3% tie rule):** `8/24` cells (`0.97x-1.03x`; both Pad-1D cells match the live HBM2e `cudaMemcpyAsync` D2D floor).
+    - **Ties (3% tie rule):** `8/24` cells (`0.97x-1.03x`).
+    - **Pad-1D hardware ceiling:** both Pad-1D cells match the live HBM2e `cudaMemcpyAsync` D2D floor.
+    - **`lt_acc_grad_f32`:** `1.007x` (tie within the 3% threshold).
     - **Strict IEEE FP32 SDPA:** `sdpa_causal_f32` reaches `0.988x` (`0` `.approx`/`.ftz`/`.tf32`).
     - **Raw latency wins:** `20/24` cells faster than PyTorch best.
-    - **Active WIP (`< 0.97x`):** `0/24` cells (`24/24` win-or-tie).
-    - **Parity:** `24/24` strict float64 parity (`active_handles == 0`).
-    - **5-arch PTX hygiene:** `155/155` `ptxas -v` (`0` spills/`0` stack/`0` warnings).
+    - **Active WIP (`< 0.97x`):** `0/24` cells.
+    - **Win-or-tie coverage:** `24/24` cells.
+    - **Parity:** `24/24` strict float64 parity.
+    - **Handle hygiene:** `0` leaked runtime handles (`active_handles == 0`).
+    - **5-arch `ptxas -v` pass rate:** `155/155` builds pass.
+    - **5-arch register spills:** `0` spills across all 155 builds.
+    - **5-arch stack frames:** `0` bytes stack usage across all 155 builds.
+    - **5-arch `ptxas` warnings:** `0` warnings across all 155 builds.
     - **Sanitizers:** `3/3` `compute-sanitizer` (`0/0/0`).
     - **Edge repros:** `29/29` live GPU 0 edge repros.
 - **4xA100-80GB TP4 Llama-3.3-70B Online RL (Zero-Copy DPO/GRPO & Long-CoT Reasoning RL):**

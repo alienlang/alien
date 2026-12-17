@@ -47109,9 +47109,13 @@ static inline int rt_cuda_jag_dim_idx(int head_dim) {
 
 static inline void rt_cuda_jag_bmm_attn_free(RtState *st, RtJagBmmAttnState *js) {
     if (!js) return;
-    if (st && st->cu.loaded && st->cu.cuModuleUnload) {
+    bool cap_blocked = st && (st->cu.is_capturing || st->cu.capture_stuck);
+    if (st && st->cu.loaded && !st->poisoned && !cap_blocked && st->cu.cuModuleUnload) {
         if (js->mod_sm89) (void)st->cu.cuModuleUnload(js->mod_sm89);
         if (js->mod_sm80) (void)st->cu.cuModuleUnload(js->mod_sm80);
+    } else if (cap_blocked) {
+        if (js->mod_sm89) (void)rt_cublas_defer_stuck_handle((void *)js->mod_sm89);
+        if (js->mod_sm80) (void)rt_cublas_defer_stuck_handle((void *)js->mod_sm80);
     }
     memset(js, 0, sizeof(*js));
 }

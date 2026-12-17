@@ -21,6 +21,8 @@
  * ------------------------------------------------------------------------- */
 
 #define RT_MAX_STREAMS 16
+_Static_assert(RT_CG_MAX_CAP_STREAMS >= RT_MAX_STREAMS + 4,
+               "RT_CG_MAX_CAP_STREAMS must cover all user streams plus default/comm/aux");
 #define RT_MAX_EVENTS 64
 #define RT_MAX_BUCKET_TENSORS 512
 #define RT_BUCKET_RING 16
@@ -110,6 +112,25 @@ typedef struct {
     int ev_cap_src_idx[RT_MAX_EVENTS];
     uint64_t ev_cap_rec_seq[RT_MAX_EVENTS];
 } RtCudaStreamsState;
+
+static CUresult rt_cuda_paged_attn_on_stream_free(RtState *st, CUstream stream); /* rt_cuda_paged_attn.h */
+static CUresult rt_cuda_kv_quant_on_stream_free(RtState *st, CUstream stream);   /* rt_cuda_kv_quant.h */
+
+/* True while stream s can still receive work or holds a saved origin reference: the session stream,
+ * DLPack saved stream, auxiliary/saved-origin streams, S11 default/comm streams, or a live user stream. */
+static inline bool rt_stream_is_live(const RtState *st, CUstream s) {
+    if (!st) return false;
+    if (s == st->cu.stream) return true;
+    if (st->dlpack_stream_active && s == st->dlpack_saved_stream) return true;
+    if (s && (s == st->cu.aux_stream || s == st->cu.aux_saved_stream || s == st->cu.cap_origin_stream)) return true;
+    const RtCudaStreamsState *ss = (const RtCudaStreamsState *)st->streams_state;
+    if (!ss) return false;
+    if (s == ss->default_stream || (ss->has_comm_stream && s == ss->comm_stream)) return true;
+    for (int i = 0; i < RT_MAX_STREAMS; ++i) {
+        if (ss->stream_used[i] && ss->streams[i] == s) return true;
+    }
+    return false;
+}
 
 static RtDistGroup *g_rt_comm_abort_owner;
 static bool g_rt_join_expired;
@@ -551,6 +572,7 @@ static bool rt_streams_sync_copy(RtState *st) {
 
 /* Drains async collectives and copy streams before a group or session is destroyed. */
 static void rt_cuda_streams_sync_comm(RtState *st) {
+    if (!st || st->cu.is_capturing || st->cu.capture_stuck) return;
     (void)rt_streams_wait_comm(st, true);
     (void)rt_streams_sync_copy(st);
 }
@@ -574,7 +596,7 @@ static bool rt_streams_sync_local(RtState *st) {
 /* Frees parked pool-full blocks; only call once every stream is known to be idle. */
 static void rt_streams_free_parked(RtState *st) {
     RtCudaStreamsState *ss = (RtCudaStreamsState *)st->streams_state;
-    if (!ss || st->cu.is_capturing || !st->cu.cuMemFree_v2) return;
+    if (!ss || st->cu.is_capturing || st->cu.capture_stuck || !st->cu.cuMemFree_v2) return;
     for (int i = 0; i < ss->n_parked; ++i) {
         if (ss->parked[i]) (void)st->cu.cuMemFree_v2(ss->parked[i]);
         ss->parked[i] = 0;
@@ -666,6 +688,14 @@ static void rt_streams_rejoin_one(RtState *st, CUstream s, CUstream origin,
     (void)wait_fn(origin, st->cu.cap_rejoin_ev, 0u);
 }
 
+static void rt_streams_add_unique(CUstream *arr, int *n, int cap, CUstream s) {
+    if (!s || *n >= cap) return;
+    for (int i = 0; i < *n; ++i) {
+        if (arr[i] == s) return;
+    }
+    arr[(*n)++] = s;
+}
+
 /* Rejoins every forked side stream back to cap_origin_stream and restores active_sid,
  * st->cu.stream, cuBLAS stream, and ts_cap so abort/forced-end never triggers CUDA error 904
  * (UNJOINED) or poisons the session. */
@@ -675,22 +705,29 @@ static void rt_streams_rejoin_captured(RtState *st) {
     RtCudaStreamsState *ss = (RtCudaStreamsState *)st->streams_state;
     CUresult (*wait_fn)(CUstream, CUevent, unsigned int) =
         st->cu.cuStreamWaitEvent ? st->cu.cuStreamWaitEvent : (ss ? ss->cuStreamWaitEvent : NULL);
+    CUstream other[RT_MAX_STREAMS + 4];
+    int n_other = 0;
+    const int cap_other = (int)(sizeof(other) / sizeof(other[0]));
     if (st->cu.stream && st->cu.stream != origin) {
-        rt_streams_rejoin_one(st, st->cu.stream, origin, wait_fn);
+        rt_streams_add_unique(other, &n_other, cap_other, st->cu.stream);
     }
     if (ss) {
+        if (ss->default_stream && ss->default_stream != origin) {
+            rt_streams_add_unique(other, &n_other, cap_other, ss->default_stream);
+        }
         for (int i = 1; i < RT_MAX_STREAMS; ++i) {
-            if (ss->stream_used[i] && ss->streams[i] && ss->streams[i] != origin &&
-                ss->streams[i] != st->cu.stream) {
-                rt_streams_rejoin_one(st, ss->streams[i], origin, wait_fn);
+            if (ss->stream_used[i] && ss->streams[i] && ss->streams[i] != origin) {
+                rt_streams_add_unique(other, &n_other, cap_other, ss->streams[i]);
             }
         }
-        if (ss->has_comm_stream && ss->comm_stream && ss->comm_stream != origin &&
-            ss->comm_stream != st->cu.stream) {
-            rt_streams_rejoin_one(st, ss->comm_stream, origin, wait_fn);
+        if (ss->has_comm_stream && ss->comm_stream && ss->comm_stream != origin) {
+            rt_streams_add_unique(other, &n_other, cap_other, ss->comm_stream);
         }
-        ss->active_sid = st->cu.cap_origin_sid;
     }
+    for (int i = 0; i < n_other; ++i) {
+        rt_streams_rejoin_one(st, other[i], origin, wait_fn);
+    }
+    if (ss) ss->active_sid = st->cu.cap_origin_sid;
     st->cu.stream = origin;
     st->cu.ts_cap = 0u;
     if (st->cublas.loaded && st->cublas.handle && st->cublas.cublasSetStream_v2) {
@@ -699,21 +736,32 @@ static void rt_streams_rejoin_captured(RtState *st) {
 }
 
 /* Ends any stray active/invalidated capture left on a side stream after an unjoined CGRAPH_END
- * and returns true iff any stream still reports non-NONE capture status (forcing fail-closed poison). */
+ * and returns true iff any stream still reports non-NONE capture status or capture status
+ * cannot be verified (forcing fail-closed poison/capture_stuck). */
 static bool rt_streams_cleanup_unjoined(RtState *st, CUstream origin) {
-    if (!st || st->cu.is_mock || !st->cu.cuStreamGetCaptureInfo_v2) return false;
+    if (!st || !st->cu.cuStreamGetCaptureInfo_v2) return true;
     RtCudaStreamsState *ss = (RtCudaStreamsState *)st->streams_state;
-    CUstream check[RT_MAX_STREAMS + 2];
+    CUstream check[RT_MAX_STREAMS + RT_MAX_DIST_GROUPS + 8];
     int n = 0;
-    if (origin) check[n++] = origin;
+    const int cap = (int)(sizeof(check) / sizeof(check[0]));
+    rt_streams_add_unique(check, &n, cap, origin);
+    rt_streams_add_unique(check, &n, cap, st->cu.stream);
+    rt_streams_add_unique(check, &n, cap, st->cu.aux_stream);
+    rt_streams_add_unique(check, &n, cap, st->cu.nvfp4_aux_stream);
     if (ss) {
+        rt_streams_add_unique(check, &n, cap, ss->default_stream);
         for (int i = 1; i < RT_MAX_STREAMS; ++i) {
-            if (ss->stream_used[i] && ss->streams[i] && ss->streams[i] != origin) {
-                check[n++] = ss->streams[i];
+            if (ss->stream_used[i]) {
+                rt_streams_add_unique(check, &n, cap, ss->streams[i]);
             }
         }
-        if (ss->has_comm_stream && ss->comm_stream && ss->comm_stream != origin) {
-            check[n++] = ss->comm_stream;
+        if (ss->has_comm_stream) {
+            rt_streams_add_unique(check, &n, cap, ss->comm_stream);
+        }
+        rt_streams_add_unique(check, &n, cap, ss->h2d_stream);
+        rt_streams_add_unique(check, &n, cap, ss->d2h_stream);
+        for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
+            rt_streams_add_unique(check, &n, cap, ss->lanes[i].stream);
         }
         ss->active_sid = st->cu.cap_origin_sid;
     }
@@ -724,11 +772,14 @@ static bool rt_streams_cleanup_unjoined(RtState *st, CUstream origin) {
         }
     }
     st->cu.ts_cap = 0u;
+    if (n == 0) return true;
     bool any_stuck = false;
     for (int i = 0; i < n; ++i) {
         int cap_st = 0;
-        if (st->cu.cuStreamGetCaptureInfo_v2(check[i], &cap_st, NULL, NULL, NULL, NULL) == CUDA_SUCCESS &&
-            cap_st != 0) {
+        CUresult ir = st->cu.cuStreamGetCaptureInfo_v2(check[i], &cap_st, NULL, NULL, NULL, NULL);
+        if (ir != CUDA_SUCCESS) {
+            any_stuck = true;
+        } else if (cap_st != 0) {
             CUgraph dummy = NULL;
             if (st->cu.cuStreamEndCapture) {
                 (void)st->cu.cuStreamEndCapture(check[i], &dummy);
@@ -839,8 +890,10 @@ static void rt_cuda_streams_shutdown(RtState *st) {
         if (blas_unbound) {
             /* The handle may still be bound to a side stream destroyed below: drain all work,
              * then destroy cuBLAS first (rt_cuda_shutdown's later rt_cublas_shutdown is a no-op). */
-            (void)rt_dist_sync_comm_streams(st, true, false, NULL, NULL, 0);
-            if (!st->poisoned && st->cu.cuStreamSynchronize) {
+            if (!st->cu.is_capturing && !st->cu.capture_stuck) {
+                (void)rt_dist_sync_comm_streams(st, true, false, NULL, NULL, 0);
+            }
+            if (!st->poisoned && !st->cu.is_capturing && !st->cu.capture_stuck && st->cu.cuStreamSynchronize) {
                 if (ss->has_comm_stream && ss->comm_stream && st->cu.cuStreamSynchronize(ss->comm_stream) != CUDA_SUCCESS) {
                     st->poisoned = true;
                 }
@@ -858,108 +911,84 @@ static void rt_cuda_streams_shutdown(RtState *st) {
         /* Drain comm stream and user streams */
         for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
             if (ss->lanes[i].stream && ss->lanes[i].stream != ss->comm_stream) {
-                if (!st->poisoned && st->cu.cuStreamSynchronize &&
+                if (!st->poisoned && !st->cu.is_capturing && !st->cu.capture_stuck && st->cu.cuStreamSynchronize &&
                     st->cu.cuStreamSynchronize(ss->lanes[i].stream) != CUDA_SUCCESS) {
                     st->poisoned = true;
                 }
-                if (st->cu.cuStreamDestroy_v2) (void)st->cu.cuStreamDestroy_v2(ss->lanes[i].stream);
+                rt_cuda_destroy_stream_safe(st, &ss->lanes[i].stream);
             }
             ss->lanes[i].stream = NULL;
             ss->lanes[i].seq = 0;
-            if (ss->lane_join_ev[i] && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(ss->lane_join_ev[i]);
-            ss->lane_join_ev[i] = NULL;
+            rt_cuda_destroy_event_safe(st, &ss->lane_join_ev[i]);
         }
-        if (ss->range_pre_ev && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(ss->range_pre_ev);
-        ss->range_pre_ev = NULL;
-        if (ss->range_post_ev && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(ss->range_post_ev);
-        ss->range_post_ev = NULL;
+        rt_cuda_destroy_event_safe(st, &ss->range_pre_ev);
+        rt_cuda_destroy_event_safe(st, &ss->range_post_ev);
         if (ss->has_comm_stream && ss->comm_stream) {
-            if (!st->poisoned && st->cu.cuStreamSynchronize &&
+            if (!st->poisoned && !st->cu.is_capturing && !st->cu.capture_stuck && st->cu.cuStreamSynchronize &&
                 st->cu.cuStreamSynchronize(ss->comm_stream) != CUDA_SUCCESS) {
                 st->poisoned = true;
             }
-            if (st->cu.cuStreamDestroy_v2) {
-                (void)st->cu.cuStreamDestroy_v2(ss->comm_stream);
-            }
-            ss->comm_stream = NULL;
+            rt_cuda_destroy_stream_safe(st, &ss->comm_stream);
             ss->has_comm_stream = false;
         }
         for (int i = 1; i < RT_MAX_STREAMS; ++i) {
             if (ss->stream_used[i] && ss->streams[i]) {
-                if (!st->poisoned && st->cu.cuStreamSynchronize &&
+                if (!st->poisoned && !st->cu.is_capturing && !st->cu.capture_stuck && st->cu.cuStreamSynchronize &&
                     st->cu.cuStreamSynchronize(ss->streams[i]) != CUDA_SUCCESS) {
                     st->poisoned = true;
                 }
-                if (st->cu.cuStreamDestroy_v2) {
-                    (void)st->cu.cuStreamDestroy_v2(ss->streams[i]);
-                }
-                ss->streams[i] = NULL;
+                rt_cuda_destroy_stream_safe(st, &ss->streams[i]);
                 ss->stream_used[i] = false;
             }
         }
         /* Drain and destroy dedicated H2D/D2H copy streams and handoff events */
         if (ss->h2d_stream) {
-            if (!st->poisoned && st->cu.cuStreamSynchronize &&
+            if (!st->poisoned && !st->cu.is_capturing && !st->cu.capture_stuck && st->cu.cuStreamSynchronize &&
                 st->cu.cuStreamSynchronize(ss->h2d_stream) != CUDA_SUCCESS) {
                 st->poisoned = true;
             }
-            if (st->cu.cuStreamDestroy_v2) (void)st->cu.cuStreamDestroy_v2(ss->h2d_stream);
-            ss->h2d_stream = NULL;
+            rt_cuda_destroy_stream_safe(st, &ss->h2d_stream);
         }
         if (ss->d2h_stream) {
-            if (!st->poisoned && st->cu.cuStreamSynchronize &&
+            if (!st->poisoned && !st->cu.is_capturing && !st->cu.capture_stuck && st->cu.cuStreamSynchronize &&
                 st->cu.cuStreamSynchronize(ss->d2h_stream) != CUDA_SUCCESS) {
                 st->poisoned = true;
             }
-            if (st->cu.cuStreamDestroy_v2) (void)st->cu.cuStreamDestroy_v2(ss->d2h_stream);
-            ss->d2h_stream = NULL;
+            rt_cuda_destroy_stream_safe(st, &ss->d2h_stream);
         }
-        if (ss->h2d_done_ev && st->cu.cuEventDestroy_v2) {
-            (void)st->cu.cuEventDestroy_v2(ss->h2d_done_ev);
-            ss->h2d_done_ev = NULL;
-        }
-        if (ss->d2h_ready_ev && st->cu.cuEventDestroy_v2) {
-            (void)st->cu.cuEventDestroy_v2(ss->d2h_ready_ev);
-            ss->d2h_ready_ev = NULL;
-        }
-        if (ss->d2h_done_ev && st->cu.cuEventDestroy_v2) {
-            (void)st->cu.cuEventDestroy_v2(ss->d2h_done_ev);
-            ss->d2h_done_ev = NULL;
-        }
-        if (ss->comp_done_ev && st->cu.cuEventDestroy_v2) {
-            (void)st->cu.cuEventDestroy_v2(ss->comp_done_ev);
-            ss->comp_done_ev = NULL;
-        }
+        rt_cuda_destroy_event_safe(st, &ss->h2d_done_ev);
+        rt_cuda_destroy_event_safe(st, &ss->d2h_ready_ev);
+        rt_cuda_destroy_event_safe(st, &ss->d2h_done_ev);
+        rt_cuda_destroy_event_safe(st, &ss->comp_done_ev);
         ss->has_copy_streams = false;
 
         /* Every stream was drained above (a failed sync poisons: then keep the blocks). */
-        if (!st->poisoned && ss->default_stream && st->cu.cuStreamSynchronize &&
+        if (!st->poisoned && !st->cu.is_capturing && !st->cu.capture_stuck &&
+            ss->default_stream && st->cu.cuStreamSynchronize &&
             st->cu.cuStreamSynchronize(ss->default_stream) != CUDA_SUCCESS) {
             st->poisoned = true;
         }
-        if (!st->poisoned) rt_streams_free_parked(st);
+        if (!st->poisoned && !st->cu.is_capturing && !st->cu.capture_stuck) rt_streams_free_parked(st);
         for (int i = 1; i < RT_MAX_EVENTS; ++i) {
             if (ss->event_used[i] && ss->events[i]) {
-                if (st->cu.cuEventDestroy_v2) {
-                    (void)st->cu.cuEventDestroy_v2(ss->events[i]);
-                }
-                ss->events[i] = NULL;
+                rt_cuda_destroy_event_safe(st, &ss->events[i]);
                 ss->event_used[i] = false;
                 ss->event_recorded[i] = false;
             }
         }
         for (int i = 0; i < RT_BUCKET_RING; ++i) {
-            if (ss->meta_ev[i] && st->cu.cuEventDestroy_v2) {
-                (void)st->cu.cuEventDestroy_v2(ss->meta_ev[i]);
-                ss->meta_ev[i] = NULL;
-            }
-            if (ss->dev_meta[i] && st->cu.cuMemFree_v2) {
+            rt_cuda_destroy_event_safe(st, &ss->meta_ev[i]);
+            if (ss->dev_meta[i] && st->cu.cuMemFree_v2 && !st->cu.is_capturing && !st->cu.capture_stuck) {
                 (void)st->cu.cuMemFree_v2(ss->dev_meta[i]);
-                ss->dev_meta[i] = 0;
             }
+            ss->dev_meta[i] = 0;
             if (ss->pinned_meta[i]) {
-                if (ss->meta_is_pinned[i] && ss->cuMemFreeHost) {
-                    (void)ss->cuMemFreeHost(ss->pinned_meta[i]);
+                if (ss->meta_is_pinned[i]) {
+                    if (ss->cuMemFreeHost && !st->cu.is_capturing && !st->cu.capture_stuck) {
+                        (void)ss->cuMemFreeHost(ss->pinned_meta[i]);
+                    } else if (st->cu.is_capturing || st->cu.capture_stuck) {
+                        (void)rt_cublas_defer_stuck_handle(ss->pinned_meta[i]);
+                    }
                 } else {
                     free(ss->pinned_meta[i]);
                 }
@@ -969,13 +998,17 @@ static void rt_cuda_streams_shutdown(RtState *st) {
             ss->meta_in_flight[i] = false;
         }
         ss->meta_ready = false;
-        if (ss->flat_buf && st->cu.cuMemFree_v2) {
+        if (ss->flat_buf && st->cu.cuMemFree_v2 && !st->cu.is_capturing && !st->cu.capture_stuck) {
             (void)st->cu.cuMemFree_v2(ss->flat_buf);
-            ss->flat_buf = 0;
-            ss->flat_cap_bytes = 0;
         }
-        if (ss->bucket_mod && st->cu.cuModuleUnload) {
-            (void)st->cu.cuModuleUnload(ss->bucket_mod);
+        ss->flat_buf = 0;
+        ss->flat_cap_bytes = 0;
+        if (ss->bucket_mod) {
+            if (!st->cu.is_capturing && !st->cu.capture_stuck && st->cu.cuModuleUnload) {
+                (void)st->cu.cuModuleUnload(ss->bucket_mod);
+            } else if (st->cu.is_capturing || st->cu.capture_stuck) {
+                (void)rt_cublas_defer_stuck_handle((void *)ss->bucket_mod);
+            }
             ss->bucket_mod = NULL;
         }
     } else {
@@ -2168,16 +2201,26 @@ static int rt_cuda_streams_try_dispatch(RtState *st, const char *verb, char **to
             st->cu.stream = ss->default_stream;
             ss->active_sid = 0;
         }
-        /* Synced above: detach its cuBLASLt buffers and P2P stream tracking before CUstream address reuse. */
-        rt_p2p_ar_on_stream_free(ss->streams[sid]);
-        rt_cublaslt_on_stream_free(st, ss->streams[sid]);
-        if (st->cu.fp8_lt_on_stream_free) st->cu.fp8_lt_on_stream_free(st, ss->streams[sid]);
-        CUresult dr = st->cu.cuStreamDestroy_v2(ss->streams[sid]);
+        /* Synced above: detach per-stream workspaces and tracking before cuStreamDestroy_v2
+         * frees the CUstream object (avoiding indeterminate pointer comparison or address reuse). */
+        CUstream destroyed_stream = ss->streams[sid];
+        rt_p2p_ar_on_stream_free(destroyed_stream);
+        rt_cublaslt_on_stream_free(st, destroyed_stream);
+        if (st->cu.fp8_lt_on_stream_free) st->cu.fp8_lt_on_stream_free(st, destroyed_stream);
+        CUresult pa_r = st->cu.paged_attn ? rt_cuda_paged_attn_on_stream_free(st, destroyed_stream) : CUDA_SUCCESS;
+        CUresult kv_r = st->cu.kv_quant ? rt_cuda_kv_quant_on_stream_free(st, destroyed_stream) : CUDA_SUCCESS;
+        CUresult dr = st->cu.cuStreamDestroy_v2(destroyed_stream);
         ss->streams[sid] = NULL;
         ss->stream_used[sid] = false;
         if (dr != CUDA_SUCCESS) {
             strcpy(errcode, "ERR_CUDA");
             snprintf(errbuf, errsz, "cuStreamDestroy_v2 failed: %d", dr);
+            return -1;
+        }
+        if (pa_r != CUDA_SUCCESS || kv_r != CUDA_SUCCESS) {
+            CUresult ws_r = (pa_r != CUDA_SUCCESS) ? pa_r : kv_r;
+            strcpy(errcode, "ERR_CUDA");
+            snprintf(errbuf, errsz, "stream workspace cuMemFree_v2 failed: %d", ws_r);
             return -1;
         }
         return 1;

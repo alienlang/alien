@@ -4016,7 +4016,14 @@ static bool rt_sym_gemm_ensure(RtState *st, RtSymGemm *sg) {
 
 /* Releases the module at cuBLASLt shutdown. */
 static void rt_sym_gemm_unload(RtState *st, RtSymGemm *sg) {
-    if (sg->mod && st->cu.cuModuleUnload) st->cu.cuModuleUnload(sg->mod);
+    bool cap_blocked = st && (st->cu.is_capturing || st->cu.capture_stuck);
+    if (sg->mod) {
+        if (st && st->cu.loaded && !cap_blocked && st->cu.cuModuleUnload) {
+            (void)st->cu.cuModuleUnload(sg->mod);
+        } else if (cap_blocked) {
+            (void)rt_cublas_defer_stuck_handle((void *)sg->mod);
+        }
+    }
     sg->mod = NULL;
     sg->state = 0;
 }

@@ -22539,8 +22539,13 @@ static void rt_vd_teardown(void *vst) {
     if (!vd) return;
     for (int i = 0; i < RT_VD_PLANS && st->cublaslt; ++i)
         if (vd->plans[i].used) rt_vd_plan_free(st->cublaslt, &vd->plans[i]);
-    if (vd->scratch) st->cu.cuMemFree_v2(vd->scratch);
-    if (vd->mod) st->cu.cuModuleUnload(vd->mod);
+    bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
+    bool cu_ok = st->cu.loaded && !st->poisoned && !cap_blocked;
+    if (cu_ok && vd->scratch && st->cu.cuMemFree_v2) (void)st->cu.cuMemFree_v2(vd->scratch);
+    if (vd->mod) {
+        if (cu_ok && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(vd->mod);
+        else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)vd->mod);
+    }
     free(vd);
     st->cu.vdit = NULL;
     st->cu.vdit_teardown = NULL;

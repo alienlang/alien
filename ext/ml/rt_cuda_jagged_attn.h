@@ -153820,15 +153820,19 @@ static void rt_jag_teardown(void *vst) {
     RtState *st = (RtState *)vst;
     RtJagState *js = (RtJagState *)st->cu.jagged;
     if (!js) return;
-    if (st->cu.loaded) {
+    bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
+    if (st->cu.loaded && !st->poisoned && !cap_blocked) {
         for (int g = 0; g < RT_JAG_NGROUPS; ++g)
-            if (js->mod[g]) st->cu.cuModuleUnload(js->mod[g]);
+            if (js->mod[g] && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(js->mod[g]);
         if (st->cu.cuMemFree_v2) {
             for (int i = 0; i < js->n_ws; ++i)
-                if (js->ws[i].ptr) st->cu.cuMemFree_v2(js->ws[i].ptr);
+                if (js->ws[i].ptr) (void)st->cu.cuMemFree_v2(js->ws[i].ptr);
             for (int i = 0; i < js->n_retired; ++i)
-                if (js->retired[i]) st->cu.cuMemFree_v2(js->retired[i]);
+                if (js->retired[i]) (void)st->cu.cuMemFree_v2(js->retired[i]);
         }
+    } else if (cap_blocked) {
+        for (int g = 0; g < RT_JAG_NGROUPS; ++g)
+            if (js->mod[g]) (void)rt_cublas_defer_stuck_handle((void *)js->mod[g]);
     }
     free(js);
     st->cu.jagged = NULL;

@@ -10273,11 +10273,14 @@ static void rt_qs_teardown(void *vst) {
     RtState *st = (RtState *)vst;
     if (!st || !st->cu.qs_state) return;
     RtQsState *qs = (RtQsState *)st->cu.qs_state;
-    if (st->is_cuda && st->cu.loaded && !st->cu.is_mock) {
+    bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
+    if (st->is_cuda && st->cu.loaded && !st->cu.is_mock && !st->poisoned && !cap_blocked) {
         if (qs->scratch_a && st->cu.cuMemFree_v2) (void)st->cu.cuMemFree_v2(qs->scratch_a);
         if (qs->scratch_b && st->cu.cuMemFree_v2) (void)st->cu.cuMemFree_v2(qs->scratch_b);
         if (qs->small_dev && st->cu.cuMemFree_v2) (void)st->cu.cuMemFree_v2(qs->small_dev);
         if (qs->mod && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(qs->mod);
+    } else if (cap_blocked && qs->mod) {
+        (void)rt_cublas_defer_stuck_handle((void *)qs->mod);
     }
     free(qs);
     st->cu.qs_state = NULL;

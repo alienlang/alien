@@ -3310,15 +3310,21 @@ RT_ST_UNUSED static void rt_safetensors_teardown(RtState *st) {
     if (!s) return;
     for (int i = 0; i < RT_ST_MAX_FILES; ++i) rt_st_close_file(&s->files[i]);
     for (int i = 0; i < RT_ST_MAX_WRITERS; ++i) rt_st_writer_reset(&s->writers[i]);
-    if (st->cu.loaded) {
+    if (st->cu.loaded && !st->poisoned && !st->cu.is_capturing && !st->cu.capture_stuck) {
         /* Pending convert / quantize kernels may still reference the module. */
-        if (st->cu.stream && !st->poisoned && !st->cu.is_capturing) (void)rt_cuda_sync(st);
+        if (st->cu.stream) (void)rt_cuda_sync(st);
         for (int b = 0; b < 2; ++b) {
-            if (s->ev_pending[b] && s->ev[b]) (void)st->cu.cuEventSynchronize(s->ev[b]);
-            if (s->ev[b]) st->cu.cuEventDestroy_v2(s->ev[b]);
-            if (s->pinned[b] && s->cuMemFreeHost) s->cuMemFreeHost(s->pinned[b]);
+            if (s->ev_pending[b] && s->ev[b] && st->cu.cuEventSynchronize)
+                (void)st->cu.cuEventSynchronize(s->ev[b]);
+            if (s->ev[b] && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(s->ev[b]);
+            if (s->pinned[b] && s->cuMemFreeHost) (void)s->cuMemFreeHost(s->pinned[b]);
         }
-        if (s->mod) st->cu.cuModuleUnload(s->mod);
+        if (s->mod && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(s->mod);
+    } else if (st->cu.is_capturing || st->cu.capture_stuck) {
+        for (int b = 0; b < 2; ++b) {
+            if (s->pinned[b]) (void)rt_cublas_defer_stuck_handle(s->pinned[b]);
+        }
+        if (s->mod) (void)rt_cublas_defer_stuck_handle((void *)s->mod);
     }
     free(s);
 }

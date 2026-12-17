@@ -4603,7 +4603,8 @@ typedef struct RtCudaScratch {
 
 static void rt_cuda_scratch_release(RtState *st, RtCudaScratch *sc) {
     if (!sc) return;
-    if (sc->ptr && st && st->is_cuda && st->cu.loaded && st->cu.cuMemFree_v2) {
+    if (sc->ptr && st && st->is_cuda && st->cu.loaded &&
+        !st->cu.is_capturing && !st->cu.capture_stuck && st->cu.cuMemFree_v2) {
         (void)st->cu.cuMemFree_v2(sc->ptr);
     }
     sc->ptr = 0;

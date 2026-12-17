@@ -155,8 +155,10 @@ static void ffi_pinned_cleanup_session(RtState *st, uint64_t sid) {
         }
         return;
     }
+    bool cap_blocked = st != NULL && (st->cu.is_capturing || st->cu.capture_stuck);
     CUresult (*fn_free_host)(void *) = NULL;
-    if (st != NULL && st->is_cuda && st->cu.loaded && st->cu.dl_handle != NULL && !g_ffi_bind_failed) {
+    if (st != NULL && st->is_cuda && st->cu.loaded && st->cu.dl_handle != NULL &&
+        !g_ffi_bind_failed && !cap_blocked) {
         rt_cuda_load_opt_sym(st->cu.dl_handle, "cuMemFreeHost", &fn_free_host);
     }
     size_t keep = 0;
@@ -166,7 +168,11 @@ static void ffi_pinned_cleanup_session(RtState *st, uint64_t sid) {
             continue;
         }
         if (g_ffi_pinned[i].is_cu_host) {
-            if (fn_free_host != NULL) (void)fn_free_host(g_ffi_pinned[i].ptr);
+            if (fn_free_host != NULL) {
+                (void)fn_free_host(g_ffi_pinned[i].ptr);
+            } else if (cap_blocked) {
+                (void)rt_cublas_defer_stuck_handle(g_ffi_pinned[i].ptr);
+            }
         } else {
             free(g_ffi_pinned[i].ptr);
         }
@@ -1018,10 +1024,15 @@ RT_FFI_API int32_t alien_ml_ffi_destroy(RtFfiState *handle) {
     if (rc != RT_FFI_OK) return rc;
     FfiCtxSlot *slot = g_ffi_active_slot;
     (void)rt_cgraph_abort_capture(st); /* a departed client cannot finish its capture, as in main() */
-    rt_cu_aux_force_join(st);
+    if (!st->cu.is_capturing && !st->cu.capture_stuck) {
+        rt_cu_aux_force_join(st);
+    }
     ffi_dw_destroy_session_locked(st, slot);
     if (st->is_cuda && st->dlpack_stream_active) {
-        if (st->cu.loaded && st->cu.cuStreamSynchronize) (void)st->cu.cuStreamSynchronize(st->cu.stream);
+        if (st->cu.loaded && st->cu.cuStreamSynchronize &&
+            !st->cu.is_capturing && !st->cu.capture_stuck) {
+            (void)st->cu.cuStreamSynchronize(st->cu.stream);
+        }
         st->cu.stream = st->dlpack_saved_stream;
         st->dlpack_stream_active = false;
     }
@@ -1035,7 +1046,7 @@ RT_FFI_API int32_t alien_ml_ffi_destroy(RtFfiState *handle) {
     if (prev_known) keep = ffi_cuda_keep(st);
     if (g_ffi_bind_failed) {
         ffi_cuda_abandon(st);
-    } else if (st->is_cuda && st->cu.loaded && !st->cu.is_capturing) {
+    } else if (st->is_cuda && st->cu.loaded && !st->cu.is_capturing && !st->cu.capture_stuck) {
         (void)rt_plan_join_async_all(st);
         (void)rt_cuda_sync(st);
     }
@@ -1045,10 +1056,11 @@ RT_FFI_API int32_t alien_ml_ffi_destroy(RtFfiState *handle) {
         rt_cgraph_shutdown_all_prepare(st);
         rt_cgraph_shutdown_all(st);
     }
+    bool cuda_abandon = g_ffi_bind_failed || st->cu.is_capturing || st->cu.capture_stuck;
     ffi_pinned_cleanup_session(st, slot->session_id);
-    ffi_shampoo_cleanup_session(st, slot->session_id, g_ffi_bind_failed || st->poisoned);
-    ffi_swish_ln_cleanup_session(st, slot->session_id, g_ffi_bind_failed);
-    ffi_wgmma_cleanup_session(st, slot->session_id, g_ffi_bind_failed);
+    ffi_shampoo_cleanup_session(st, slot->session_id, cuda_abandon || st->poisoned);
+    ffi_swish_ln_cleanup_session(st, slot->session_id, cuda_abandon);
+    ffi_wgmma_cleanup_session(st, slot->session_id, cuda_abandon);
     if (g_ffi_bind_failed) ffi_fp8_lt_abandon_session(st);
     bool was_singleton = slot->is_singleton;
     bool is_last = (g_ffi_live_count <= 1);
@@ -2621,7 +2633,7 @@ RT_FFI_API int32_t alien_ml_ffi_pinned_free(RtFfiState *handle, void *ptr) {
         if (g_ffi_pinned[i].ptr == ptr && g_ffi_pinned[i].sid == sid) {
             bool is_cu_host = g_ffi_pinned[i].is_cu_host;
             if (is_cu_host) {
-                if (st->is_cuda && st->cu.is_capturing) {
+                if (st->is_cuda && (st->cu.is_capturing || st->cu.capture_stuck)) {
                     return ffi_leave(
                         ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_CAPTURE pinned_free not allowed during capture"));
                 }
@@ -5783,6 +5795,7 @@ typedef void *(*StCreateFn)(const char *, int32_t);
 typedef int32_t (*StDestroyFn)(void *);
 typedef int32_t (*StRpcFn)(void *, const char *, uint64_t, char *, uint64_t, uint64_t *);
 typedef int32_t (*StDownloadFn)(void *, uint64_t, void *, uint64_t, uint64_t *);
+typedef int32_t (*StPinnedAllocFn)(void *, uint64_t, void **);
 
 /* Through a dlopen'ed library: maps a 64-float file, truncates it, and checks that a typed download reports
  * the caught SIGBUS (RT_FFI_E_RPC "ERR_IO ...") instead of dying. */
@@ -5833,17 +5846,97 @@ static int st_dlclose_live(const char *lib_path) {
     return !installed + !restored + !child_ok;
 }
 
+/* Isolated child checks for DSO dlclose unload vs stuck-capture RTLD_NODELETE pin. */
+static int st_dlclose_clean_unload(const char *lib_path) {
+    signal(SIGBUS, SIG_DFL);
+    void *lib = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
+    StCreateFn create = lib ? (StCreateFn)dlsym(lib, "alien_ml_ffi_create") : NULL;
+    StDestroyFn destroy = lib ? (StDestroyFn)dlsym(lib, "alien_ml_ffi_destroy") : NULL;
+    void *st = (create && destroy) ? create("cpu", 1) : NULL;
+    bool ok = (st != NULL && destroy(st) == RT_FFI_OK);
+    if (lib) dlclose(lib);
+    void *still = dlopen(lib_path, RTLD_LAZY | RTLD_NOLOAD);
+    if (still) dlclose(still);
+    ok = ok && (still == NULL);
+    printf("%s dlopen host: clean 0-stuck dlclose unloads DSO (RTLD_NOLOAD == NULL)\n", ok ? "[PASS]" : "[FAIL]");
+    return ok ? 0 : 1;
+}
+
+static int st_dlclose_stuck_pin(const char *lib_path) {
+    signal(SIGBUS, SIG_DFL);
+    void *lib = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
+    StCreateFn create = lib ? (StCreateFn)dlsym(lib, "alien_ml_ffi_create") : NULL;
+    StDestroyFn destroy = lib ? (StDestroyFn)dlsym(lib, "alien_ml_ffi_destroy") : NULL;
+    StRpcFn rpc = lib ? (StRpcFn)dlsym(lib, "alien_ml_ffi_rpc") : NULL;
+    StPinnedAllocFn palloc = lib ? (StPinnedAllocFn)dlsym(lib, "alien_ml_ffi_pinned_alloc") : NULL;
+    void *st = (create && destroy && rpc && palloc) ? create("cuda", 0) : NULL;
+    void *pinned = NULL;
+    char out[512];
+    uint64_t n = 0;
+    bool ok = (st != NULL && palloc(st, 4096u, &pinned) == RT_FFI_OK && pinned != NULL);
+    if (ok) {
+        /* Graph A stays live (its exec must stay owned through the stuck shutdown), then capture B. */
+        const char *a1 = "V1 11 CGRAPH_BEGIN";
+        const char *a2 = "V1 12 CGRAPH_END";
+        ok = rpc(st, a1, strlen(a1), out, sizeof(out) - 1, &n) == RT_FFI_OK &&
+             (out[n] = '\0', strncmp(out, "OK 11", 5) == 0) &&
+             rpc(st, a2, strlen(a2), out, sizeof(out) - 1, &n) == RT_FFI_OK &&
+             (out[n] = '\0', strncmp(out, "OK 12", 5) == 0);
+    }
+    if (ok) {
+        const char *c1 = "V1 1 CGRAPH_BEGIN";
+        ok = rpc(st, c1, strlen(c1), out, sizeof(out) - 1, &n) == RT_FFI_OK &&
+             (out[n] = '\0', strncmp(out, "OK 1", 4) == 0);
+    }
+    if (ok) {
+        setenv("ALIEN_ML_MOCK_CUDA_STUCK_END_RC", "908", 1);
+        const char *c2 = "V1 2 CGRAPH_END";
+        ok = rpc(st, c2, strlen(c2), out, sizeof(out) - 1, &n) == RT_FFI_OK &&
+             (out[n] = '\0', strstr(out, "ERR_SESSION_POISONED") != NULL);
+    }
+    if (st) ok = (destroy(st) == RT_FFI_OK) && ok;
+    unsetenv("ALIEN_ML_MOCK_CUDA_STUCK_END_RC");
+    if (lib) dlclose(lib);
+    void *still = dlopen(lib_path, RTLD_LAZY | RTLD_NOLOAD);
+    bool pinned_dso = (still != NULL);
+    if (still) dlclose(still);
+    ok = ok && pinned_dso;
+    printf("%s dlopen host: live Graph A + stuck-capture CGRAPH_END 908 dlclose keeps DSO pinned (RTLD_NOLOAD != NULL)\n",
+           ok ? "[PASS]" : "[FAIL]");
+    return ok ? 0 : 1;
+}
+
 /* --dlopen mode: the same SIGBUS sequence against a built libalien_ml_rt.so, then dlclose, then a host
  * fault (a dangling runtime handler would turn it into SIGSEGV). Uses only the library's C ABI. */
 static int st_dlopen_host(const char *lib_path) {
     setvbuf(stdout, NULL, _IONBF, 0);
+    int fails = 0;
+    /* Run clean-unload and stuck-pin DSO checks in isolated children before SIGBUS chaining. */
+    {
+        fflush(stdout);
+        pid_t cpid = fork();
+        if (cpid == 0) _exit(st_dlclose_clean_unload(lib_path));
+        int cstatus = st_wait_child(cpid);
+        if (!(WIFEXITED(cstatus) && WEXITSTATUS(cstatus) == 0)) fails++;
+    }
+    {
+        const char *cl = getenv("ALIEN_ML_CUDA_LIB");
+        if (cl && cl[0] != '\0') {
+            fflush(stdout);
+            pid_t spid = fork();
+            if (spid == 0) _exit(st_dlclose_stuck_pin(lib_path));
+            int sstatus = st_wait_child(spid);
+            if (!(WIFEXITED(sstatus) && WEXITSTATUS(sstatus) == 0)) fails++;
+        } else {
+            printf("[SKIP] dlopen host: stuck-capture RTLD_NODELETE pin check (ALIEN_ML_CUDA_LIB not set)\n");
+        }
+    }
     struct sigaction host;
     memset(&host, 0, sizeof(host));
     host.sa_sigaction = st_host_bus_handler;
     host.sa_flags = SA_SIGINFO;
     sigemptyset(&host.sa_mask);
     sigaction(SIGBUS, &host, NULL);
-    int fails = 0;
     /* Run st_dlclose_live in an isolated fresh subprocess BEFORE this process pins the DSO on
      * chained-host-handler destroy, so dlclose-without-destroy exercises an unpinned fresh copy. */
     {
@@ -6254,10 +6347,14 @@ static CUresult (*g_st_q_orig_alloc)(CUdeviceptr *, size_t) = NULL;
 static CUresult (*g_st_q_orig_free)(CUdeviceptr) = NULL;
 static CUresult (*g_st_q_orig_ginst)(CUgraphExec *, CUgraph, unsigned long long) = NULL;
 static CUresult (*g_st_q_orig_gexec_free)(CUgraphExec) = NULL;
+static CUresult (*g_st_q_orig_mod_load)(CUmodule *, const void *, unsigned int, CUjit_option *, void **) = NULL;
+static CUresult (*g_st_q_orig_mod_unload)(CUmodule) = NULL;
 static CUdeviceptr g_st_q_dev[ST_Q_MAX];
 static int g_st_q_dev_n = 0;
 static CUgraphExec g_st_q_exec[ST_Q_MAX];
 static int g_st_q_exec_n = 0;
+static CUmodule g_st_q_mod[ST_Q_MAX];
+static int g_st_q_mod_n = 0;
 static bool g_st_q_overflow = false;
 
 static CUresult st_q_hook_alloc(CUdeviceptr *p, size_t n) {
@@ -6302,9 +6399,32 @@ static CUresult st_q_hook_gexec_free(CUgraphExec e) {
     return g_st_q_orig_gexec_free(e);
 }
 
+static CUresult st_q_hook_mod_load(CUmodule *m, const void *img, unsigned int nopt,
+                                   CUjit_option *opts, void **vals) {
+    CUresult r = g_st_q_orig_mod_load(m, img, nopt, opts, vals);
+    if (r == CUDA_SUCCESS && m && *m != NULL) {
+        if (g_st_q_mod_n < ST_Q_MAX) g_st_q_mod[g_st_q_mod_n++] = *m;
+        else g_st_q_overflow = true;
+    }
+    return r;
+}
+
+static CUresult st_q_hook_mod_unload(CUmodule m) {
+    if (m != NULL) {
+        for (int i = 0; i < g_st_q_mod_n; ++i) {
+            if (g_st_q_mod[i] == m) {
+                g_st_q_mod[i] = g_st_q_mod[--g_st_q_mod_n];
+                break;
+            }
+        }
+    }
+    return g_st_q_orig_mod_unload(m);
+}
+
 static void st_psn_track_install(RtFfiState *st) {
     g_st_q_dev_n = 0;
     g_st_q_exec_n = 0;
+    g_st_q_mod_n = 0;
     g_st_q_overflow = false;
     ffi_lock();
     RtState *rt = ffi_find_slot(st) ? ffi_find_slot(st)->st : NULL;
@@ -6313,15 +6433,19 @@ static void st_psn_track_install(RtFfiState *st) {
         g_st_q_orig_free = rt->cu.cuMemFree_v2;
         g_st_q_orig_ginst = rt->cu.cuGraphInstantiateWithFlags;
         g_st_q_orig_gexec_free = rt->cu.cuGraphExecDestroy;
+        g_st_q_orig_mod_load = rt->cu.cuModuleLoadDataEx;
+        g_st_q_orig_mod_unload = rt->cu.cuModuleUnload;
         if (g_st_q_orig_alloc) rt->cu.cuMemAlloc_v2 = st_q_hook_alloc;
         if (g_st_q_orig_free) rt->cu.cuMemFree_v2 = st_q_hook_free;
         if (g_st_q_orig_ginst) rt->cu.cuGraphInstantiateWithFlags = st_q_hook_ginst;
         if (g_st_q_orig_gexec_free) rt->cu.cuGraphExecDestroy = st_q_hook_gexec_free;
+        if (g_st_q_orig_mod_load) rt->cu.cuModuleLoadDataEx = st_q_hook_mod_load;
+        if (g_st_q_orig_mod_unload) rt->cu.cuModuleUnload = st_q_hook_mod_unload;
     }
     ffi_unlock();
 }
 
-/* Verifies that a destroyed poisoned session quarantined its mock device allocations/graph execs
+/* Verifies that a destroyed poisoned session quarantined its mock device allocations/graph execs/modules
  * without freeing them, then reclaims those mock-owned allocations through the driver library so
  * both LeakSanitizer and Valgrind report zero leaks. */
 static void st_psn_track_reclaim(void *drv, bool expect_exec, const char *label) {
@@ -6332,6 +6456,7 @@ static void st_psn_track_reclaim(void *drv, bool expect_exec, const char *label)
         CUresult (*set_ctx)(CUcontext) = NULL;
         CUresult (*mem_free)(CUdeviceptr) = NULL;
         CUresult (*gexec_free)(CUgraphExec) = NULL;
+        CUresult (*mod_unload)(CUmodule) = NULL;
         void *sym = NULL;
         sym = dlsym(drv, "cuDevicePrimaryCtxRetain");
         if (sym) memcpy(&retain_fn, &sym, sizeof(retain_fn));
@@ -6344,6 +6469,8 @@ static void st_psn_track_reclaim(void *drv, bool expect_exec, const char *label)
         if (sym) memcpy(&mem_free, &sym, sizeof(mem_free));
         sym = dlsym(drv, "cuGraphExecDestroy");
         if (sym) memcpy(&gexec_free, &sym, sizeof(gexec_free));
+        sym = dlsym(drv, "cuModuleUnload");
+        if (sym) memcpy(&mod_unload, &sym, sizeof(mod_unload));
         CUcontext ctx = NULL;
         bool retained = retain_fn && release_fn && retain_fn(&ctx, 0) == CUDA_SUCCESS;
         bool bound = retained && set_ctx && set_ctx(ctx) == CUDA_SUCCESS;
@@ -6353,11 +6480,5421 @@ static void st_psn_track_reclaim(void *drv, bool expect_exec, const char *label)
         if (bound && mem_free) {
             for (int i = 0; i < g_st_q_dev_n; ++i) (void)mem_free(g_st_q_dev[i]);
         }
+        if (mod_unload) {
+            for (int i = 0; i < g_st_q_mod_n; ++i) (void)mod_unload(g_st_q_mod[i]);
+        }
         if (bound) (void)set_ctx(NULL);
         if (retained) (void)release_fn(0);
     }
     g_st_q_dev_n = 0;
     g_st_q_exec_n = 0;
+    g_st_q_mod_n = 0;
+}
+
+/* White-box C11 allocation tracker for Seal 1 & Seal 2 CUDA-mock selftests (PA + KVQ). */
+typedef struct {
+    CUdeviceptr ptr;
+    bool live;
+    int free_calls;
+} StW31dAllocRec;
+
+static CUresult (*g_st_w31d_orig_alloc)(CUdeviceptr *, size_t) = NULL;
+static CUresult (*g_st_w31d_orig_free)(CUdeviceptr) = NULL;
+static CUresult (*g_st_w31d_orig_exch_mode)(CUstreamCaptureMode *) = NULL;
+static CUresult (*g_st_w31d_orig_end_cap)(CUstream, CUgraph *) = NULL;
+static CUresult (*g_st_w31d_orig_get_cap)(CUstream, int *, uint64_t *, void **, void *const **, size_t *) = NULL;
+static RtState *g_st_w31d_active_rt = NULL;
+static StW31dAllocRec g_st_w31d_recs[512];
+static int g_st_w31d_nrecs = 0;
+static int g_st_w31d_live_allocs = 0;
+static int g_st_w31d_double_frees = 0;
+static int g_st_w31d_midcap_frees = 0;
+static int g_st_w31d_alloc_calls = 0;
+static int g_st_w31d_fail_allocs = 0;
+static CUdeviceptr g_st_w31d_fail_free_ptr = 0;
+static bool g_st_w31d_withhold_free = false;
+static CUdeviceptr g_st_w31d_withheld[128];
+static int g_st_w31d_n_withheld = 0;
+static int g_st_w31d_exch_calls = 0;
+static int g_st_w31d_exch_fail_on = 0;
+static int g_st_w31d_stream_sync_calls = 0;
+static int g_st_w31d_event_sync_calls = 0;
+static int g_st_w31d_post_endcap_frees = 0;
+static int g_st_w31d_post_endcap_syncs = 0;
+static int g_st_w31d_fail_launch_in_cap = 0;
+static CUresult (*g_st_w31d_orig_stream_sync)(CUstream) = NULL;
+static CUresult (*g_st_w31d_orig_event_sync)(CUevent) = NULL;
+static CUresult (*g_st_w31d_orig_launch)(CUfunction, unsigned int, unsigned int, unsigned int,
+                                         unsigned int, unsigned int, unsigned int,
+                                         unsigned int, CUstream, void **, void **) = NULL;
+/* Synthetic non-malloc allocator & stuck-capture mock hooks for M1 selftests (0 Valgrind noise). */
+static uint64_t g_st_w31d_synth_next = 0;
+static int g_st_w31d_synth_free_calls = 0;
+static int g_st_w31d_exec_destroy_calls = 0;
+static int g_st_w31d_end_cap_mode = 0; /* 1=WRONG_THREAD stuck, 2=UNJOINED stuck, 3=UNJOINED clean */
+static int g_st_w31d_end_cap_calls = 0;
+static int g_st_w31d_cap_info_status = 1;
+static CUstream g_st_w31d_cap_stuck_stream = NULL;
+static CUresult g_st_w31d_cap_info_rc = CUDA_SUCCESS;
+static CUstream g_st_w31d_rejoined_streams[32];
+static int g_st_w31d_n_rejoined = 0;
+static CUresult (*g_st_w31d_orig_ev_record)(CUevent, CUstream) = NULL;
+static int g_st_w31d_nccl_ag_calls = 0;
+static int g_st_w31d_nccl_abort_calls = 0;
+static int g_st_w31d_nccl_destroy_calls = 0;
+static int32_t g_st_w31d_nccl_ag_op = 0;
+/* Production rt_lora_qlora TC/SIMT capture mock state for capture-scratch pins. */
+static CUdeviceptr g_st_w31d_lora_dequant_scratch = 0;
+static CUdeviceptr g_st_w31d_lora_gemm_scratch = 0;
+static CUdeviceptr g_st_w31d_lora_last_ws = 0;
+static int g_st_w31d_lora_gemm_calls = 0;
+static int g_st_w31d_lora_simt_launches = 0;
+static int g_st_w31d_lora_tc_launches = 0;
+static CUfunction g_st_w31d_lora_fn_dequant = NULL;
+static CUfunction g_st_w31d_lora_fn_project = NULL;
+static CUfunction g_st_w31d_lora_fn_linear = NULL;
+static CUresult (*g_st_w31d_orig_stream_destroy)(CUstream) = NULL;
+static RtPagedAttnState *g_st_w31d_destroy_check_pa = NULL;
+static RtKvQuantState *g_st_w31d_destroy_check_kv = NULL;
+static int g_st_w31d_destroy_calls = 0;
+static int g_st_w31d_destroy_pa_nsws = -1;
+static int g_st_w31d_destroy_kv_nsws = -1;
+
+static CUresult st_w31d_check_stream_destroy(CUstream s) {
+    g_st_w31d_destroy_calls++;
+    g_st_w31d_destroy_pa_nsws = g_st_w31d_destroy_check_pa ? g_st_w31d_destroy_check_pa->n_sws : -1;
+    g_st_w31d_destroy_kv_nsws = g_st_w31d_destroy_check_kv ? g_st_w31d_destroy_check_kv->n_sws : -1;
+    return g_st_w31d_orig_stream_destroy ? g_st_w31d_orig_stream_destroy(s) : CUDA_SUCCESS;
+}
+
+static int g_st_w31d_staging_calls = 0;
+static CUresult st_w31d_count_htod_async(CUdeviceptr dst, const void *src, size_t n, CUstream s) {
+    (void)dst; (void)src; (void)n; (void)s;
+    g_st_w31d_staging_calls++;
+    return CUDA_SUCCESS;
+}
+static CUresult st_w31d_count_htod(CUdeviceptr dst, const void *src, size_t n) {
+    (void)dst; (void)src; (void)n;
+    g_st_w31d_staging_calls++;
+    return CUDA_SUCCESS;
+}
+static int g_st_w31d_cublas_destroy_calls = 0;
+static cublasStatus_t st_w31d_mock_cublas_destroy(cublasHandle_t h) {
+    (void)h;
+    g_st_w31d_cublas_destroy_calls++;
+    return CUBLAS_STATUS_SUCCESS;
+}
+static int g_st_w31d_cublaslt_destroy_calls = 0;
+static cublasStatus_t st_w31d_mock_cublaslt_destroy(RtLtHandle h) {
+    (void)h;
+    g_st_w31d_cublaslt_destroy_calls++;
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+static void st_w31d_track_reset(RtState *rt) {
+    memset(g_st_w31d_recs, 0, sizeof(g_st_w31d_recs));
+    g_st_w31d_active_rt = rt;
+    g_st_w31d_nrecs = 0;
+    g_st_w31d_live_allocs = 0;
+    g_st_w31d_double_frees = 0;
+    g_st_w31d_midcap_frees = 0;
+    g_st_w31d_alloc_calls = 0;
+    g_st_w31d_fail_allocs = 0;
+    g_st_w31d_fail_free_ptr = 0;
+    g_st_w31d_withhold_free = false;
+    g_st_w31d_exch_calls = 0;
+    g_st_w31d_exch_fail_on = 0;
+    g_st_w31d_stream_sync_calls = 0;
+    g_st_w31d_event_sync_calls = 0;
+    g_st_w31d_post_endcap_frees = 0;
+    g_st_w31d_post_endcap_syncs = 0;
+    g_st_w31d_fail_launch_in_cap = 0;
+}
+
+static CUresult st_w31d_fail_launch_cap(CUfunction f, unsigned int gx, unsigned int gy, unsigned int gz,
+                                        unsigned int bx, unsigned int by, unsigned int bz,
+                                        unsigned int smem, CUstream s, void **args, void **extra) {
+    if (g_st_w31d_fail_launch_in_cap > 0 && g_st_w31d_active_rt && g_st_w31d_active_rt->cu.is_capturing) {
+        g_st_w31d_fail_launch_in_cap--;
+        return CUDA_ERROR_UNKNOWN;
+    }
+    return g_st_w31d_orig_launch ? g_st_w31d_orig_launch(f, gx, gy, gz, bx, by, bz, smem, s, args, extra)
+                                 : CUDA_SUCCESS;
+}
+
+static void st_w31d_withhold_remaining_live(void) {
+    for (int i = 0; i < g_st_w31d_nrecs; ++i) {
+        if (g_st_w31d_recs[i].live && g_st_w31d_recs[i].ptr) {
+            if (g_st_w31d_n_withheld < (int)(sizeof(g_st_w31d_withheld) / sizeof(g_st_w31d_withheld[0]))) {
+                g_st_w31d_withheld[g_st_w31d_n_withheld++] = g_st_w31d_recs[i].ptr;
+            }
+            g_st_w31d_recs[i].live = false;
+            if (g_st_w31d_live_allocs > 0) g_st_w31d_live_allocs--;
+        }
+    }
+}
+
+static CUresult st_w31d_count_stream_sync(CUstream s) {
+    g_st_w31d_stream_sync_calls++;
+    if (g_st_w31d_end_cap_calls > 0) g_st_w31d_post_endcap_syncs++;
+    return g_st_w31d_orig_stream_sync ? g_st_w31d_orig_stream_sync(s) : CUDA_SUCCESS;
+}
+
+static CUresult st_w31d_count_event_sync(CUevent e) {
+    g_st_w31d_event_sync_calls++;
+    return g_st_w31d_orig_event_sync ? g_st_w31d_orig_event_sync(e) : CUDA_SUCCESS;
+}
+
+static CUresult st_w31d_synth_alloc(CUdeviceptr *p, size_t bytes) {
+    (void)bytes;
+    g_st_w31d_synth_next += 0x100u;
+    if (p) *p = (CUdeviceptr)(0x570C0000ULL + g_st_w31d_synth_next);
+    return CUDA_SUCCESS;
+}
+
+static CUresult st_w31d_synth_free(CUdeviceptr p) {
+    (void)p;
+    g_st_w31d_synth_free_calls++;
+    return CUDA_SUCCESS;
+}
+
+static CUresult st_w31d_synth_exec_destroy(CUgraphExec e) {
+    (void)e;
+    g_st_w31d_exec_destroy_calls++;
+    return CUDA_SUCCESS;
+}
+
+static CUresult st_w31d_mock_event_record_rejoin(CUevent ev, CUstream s) {
+    if (g_st_w31d_n_rejoined < (int)(sizeof(g_st_w31d_rejoined_streams) / sizeof(g_st_w31d_rejoined_streams[0]))) {
+        g_st_w31d_rejoined_streams[g_st_w31d_n_rejoined++] = s;
+    }
+    return g_st_w31d_orig_ev_record ? g_st_w31d_orig_ev_record(ev, s) : CUDA_SUCCESS;
+}
+
+static ncclResult_t st_w31d_mock_nccl_allgather(const void *sb, void *rb, size_t count,
+                                                ncclDataType_t dt, ncclComm_t comm, CUstream s) {
+    (void)dt; (void)comm; (void)s;
+    g_st_w31d_nccl_ag_calls++;
+    if (sb && count >= sizeof(DistPreflight)) {
+        DistPreflight pf;
+        memcpy(&pf, sb, sizeof(pf));
+        g_st_w31d_nccl_ag_op = pf.op_code;
+    }
+    if (sb && rb && count > 0) {
+        memcpy(rb, sb, count);
+        memcpy((uint8_t *)rb + count, sb, count);
+    }
+    return ncclSuccess;
+}
+
+static ncclResult_t st_w31d_mock_nccl_abort(ncclComm_t comm) {
+    (void)comm;
+    g_st_w31d_nccl_abort_calls++;
+    return ncclSuccess;
+}
+
+static ncclResult_t st_w31d_mock_nccl_destroy(ncclComm_t comm) {
+    (void)comm;
+    g_st_w31d_nccl_destroy_calls++;
+    return ncclSuccess;
+}
+
+static int g_st_w31d_host_unreg_calls = 0;
+static int g_st_w31d_host_free_calls = 0;
+static int g_st_w31d_mod_unload_calls = 0;
+static int g_st_w31d_ev_destroy_calls = 0;
+static int g_st_w31d_stream_destroy_calls = 0;
+
+static CUresult st_w31d_mock_host_unreg(void *p) {
+    (void)p;
+    g_st_w31d_host_unreg_calls++;
+    return CUDA_SUCCESS;
+}
+
+static CUresult st_w31d_mock_host_free(void *p) {
+    (void)p;
+    g_st_w31d_host_free_calls++;
+    return CUDA_SUCCESS;
+}
+
+static CUresult st_w31d_mock_mod_unload(CUmodule m) {
+    (void)m;
+    g_st_w31d_mod_unload_calls++;
+    return CUDA_SUCCESS;
+}
+
+static CUresult st_w31d_mock_ev_destroy(CUevent e) {
+    (void)e;
+    g_st_w31d_ev_destroy_calls++;
+    return CUDA_SUCCESS;
+}
+
+static CUresult st_w31d_mock_stream_destroy(CUstream s) {
+    (void)s;
+    g_st_w31d_stream_destroy_calls++;
+    return CUDA_SUCCESS;
+}
+
+static CUresult st_w31d_mock_end_cap(CUstream s, CUgraph *phGraph) {
+    g_st_w31d_end_cap_calls++;
+    if (phGraph) *phGraph = NULL;
+    if (g_st_w31d_end_cap_mode == 1) {
+        return (CUresult)908; /* CUDA_ERROR_STREAM_CAPTURE_WRONG_THREAD */
+    }
+    if (g_st_w31d_end_cap_mode == 2) {
+        return (CUresult)904; /* CUDA_ERROR_STREAM_CAPTURE_UNJOINED (stays stuck) */
+    }
+    if (g_st_w31d_end_cap_mode == 3) {
+        if (g_st_w31d_end_cap_calls == 1) {
+            return (CUresult)904; /* trigger rt_streams_cleanup_unjoined */
+        }
+        g_st_w31d_cap_info_status = 0;
+        if (g_st_w31d_orig_end_cap) return g_st_w31d_orig_end_cap(s, phGraph);
+        return CUDA_SUCCESS;
+    }
+    return g_st_w31d_orig_end_cap ? g_st_w31d_orig_end_cap(s, phGraph) : CUDA_SUCCESS;
+}
+
+static CUresult st_w31d_mock_get_cap_info(CUstream s, int *status, uint64_t *id,
+                                          void **graph, void *const **deps, size_t *ndeps) {
+    (void)graph; (void)deps; (void)ndeps;
+    if (g_st_w31d_cap_info_rc != CUDA_SUCCESS) return g_st_w31d_cap_info_rc;
+    if (status) {
+        if (g_st_w31d_cap_stuck_stream != NULL) {
+            *status = (s == g_st_w31d_cap_stuck_stream) ? 1 : 0;
+        } else {
+            *status = g_st_w31d_cap_info_status;
+        }
+    }
+    if (id) *id = 1u;
+    return CUDA_SUCCESS;
+}
+
+static cublasStatus_t st_w31d_mock_set_math(cublasHandle_t h, cublasMath_t mode) {
+    (void)h; (void)mode;
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+static cublasStatus_t st_w31d_mock_set_ws(cublasHandle_t h, void *ws, size_t bytes) {
+    (void)h; (void)bytes;
+    g_st_w31d_lora_last_ws = (CUdeviceptr)(uintptr_t)ws;
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+static cublasStatus_t st_w31d_mock_gemm_ex(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb,
+                                           int m, int n, int k, const void *alpha,
+                                           const void *A, cudaDataType_t Atype, int lda,
+                                           const void *B, cudaDataType_t Btype, int ldb,
+                                           const void *beta, void *C, cudaDataType_t Ctype, int ldc,
+                                           cublasComputeType_t computeType, cublasGemmAlgo_t algo) {
+    (void)h; (void)ta; (void)tb; (void)m; (void)n; (void)k; (void)alpha;
+    (void)Atype; (void)lda; (void)B; (void)Btype; (void)ldb;
+    (void)beta; (void)C; (void)Ctype; (void)ldc; (void)computeType; (void)algo;
+    if (g_st_w31d_lora_gemm_calls == 0) {
+        g_st_w31d_lora_gemm_scratch = (CUdeviceptr)(uintptr_t)A;
+    }
+    g_st_w31d_lora_gemm_calls++;
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+static CUresult st_w31d_mock_lora_launch(CUfunction f, unsigned int gx, unsigned int gy, unsigned int gz,
+                                         unsigned int bx, unsigned int by, unsigned int bz,
+                                         unsigned int smem, CUstream s, void **args, void **extra) {
+    (void)gx; (void)gy; (void)gz; (void)bx; (void)by; (void)bz; (void)smem; (void)s; (void)extra;
+    if (f == g_st_w31d_lora_fn_dequant && args && args[3]) {
+        g_st_w31d_lora_dequant_scratch = *(CUdeviceptr *)args[3];
+        g_st_w31d_lora_tc_launches++;
+    } else if (f == g_st_w31d_lora_fn_project || f == g_st_w31d_lora_fn_linear) {
+        g_st_w31d_lora_simt_launches++;
+    } else {
+        g_st_w31d_lora_tc_launches++;
+    }
+    return CUDA_SUCCESS;
+}
+
+static int st_w31d_free_calls(CUdeviceptr p) {
+    for (int i = 0; i < g_st_w31d_nrecs; ++i) {
+        if (g_st_w31d_recs[i].ptr == p) return g_st_w31d_recs[i].free_calls;
+    }
+    return -1;
+}
+
+static bool st_w31d_is_live(CUdeviceptr p) {
+    for (int i = 0; i < g_st_w31d_nrecs; ++i) {
+        if (g_st_w31d_recs[i].ptr == p) return g_st_w31d_recs[i].live;
+    }
+    return false;
+}
+
+static CUresult st_w31d_exch_mode(CUstreamCaptureMode *mode) {
+    g_st_w31d_exch_calls++;
+    if (g_st_w31d_exch_fail_on > 0 && g_st_w31d_exch_calls == g_st_w31d_exch_fail_on) {
+        return 999;
+    }
+    return g_st_w31d_orig_exch_mode ? g_st_w31d_orig_exch_mode(mode) : CUDA_SUCCESS;
+}
+
+static CUresult st_w31d_mem_alloc(CUdeviceptr *p, size_t bytes) {
+    g_st_w31d_alloc_calls++;
+    if (g_st_w31d_fail_allocs > 0) {
+        g_st_w31d_fail_allocs--;
+        if (p) *p = 0;
+        return 2; /* CUDA_ERROR_OUT_OF_MEMORY */
+    }
+    CUresult r = g_st_w31d_orig_alloc ? g_st_w31d_orig_alloc(p, bytes) : 999;
+    if (r == CUDA_SUCCESS && p && *p) {
+        int slot = -1;
+        for (int i = 0; i < g_st_w31d_nrecs; ++i) {
+            if (g_st_w31d_recs[i].ptr == *p) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot < 0 && g_st_w31d_nrecs < (int)(sizeof(g_st_w31d_recs) / sizeof(g_st_w31d_recs[0]))) {
+            slot = g_st_w31d_nrecs++;
+            g_st_w31d_recs[slot].ptr = *p;
+        }
+        if (slot >= 0) {
+            g_st_w31d_recs[slot].live = true;
+            g_st_w31d_recs[slot].free_calls = 0;
+            g_st_w31d_live_allocs++;
+        }
+    }
+    return r;
+}
+
+static CUresult st_w31d_mem_free(CUdeviceptr p) {
+    if (g_st_w31d_end_cap_calls > 0) g_st_w31d_post_endcap_frees++;
+    if (g_st_w31d_active_rt && g_st_w31d_active_rt->cu.is_capturing) {
+        g_st_w31d_midcap_frees++;
+    }
+    bool inject_err = (p != 0 && g_st_w31d_fail_free_ptr != 0 && p == g_st_w31d_fail_free_ptr);
+    if (p) {
+        for (int i = 0; i < g_st_w31d_nrecs; ++i) {
+            if (g_st_w31d_recs[i].ptr == p) {
+                g_st_w31d_recs[i].free_calls++;
+                if (inject_err && g_st_w31d_withhold_free) {
+                    /* Withhold underlying free to prove failed pointers are never retried; release at end. */
+                    if (g_st_w31d_recs[i].free_calls == 1 &&
+                        g_st_w31d_n_withheld < (int)(sizeof(g_st_w31d_withheld) / sizeof(g_st_w31d_withheld[0]))) {
+                        g_st_w31d_withheld[g_st_w31d_n_withheld++] = p;
+                    }
+                    return 999;
+                }
+                if (g_st_w31d_recs[i].live) {
+                    g_st_w31d_recs[i].live = false;
+                    g_st_w31d_live_allocs--;
+                } else {
+                    g_st_w31d_double_frees++;
+                }
+                break;
+            }
+        }
+    }
+    CUresult r = g_st_w31d_orig_free ? g_st_w31d_orig_free(p) : CUDA_SUCCESS;
+    return inject_err ? 999 : r;
+}
+
+static RtState *st_w31d_find_rt(RtFfiState *st) {
+    for (int ci = 0; ci < RT_FFI_MAX_CONTEXTS; ++ci) {
+        if (g_ffi_ctxs[ci].in_use && g_ffi_ctxs[ci].handle == st) return g_ffi_ctxs[ci].st;
+    }
+    return NULL;
+}
+
+/* Seal 1 & Seal 2 deterministic CUDA-mock invariants for PA, KVQ & LoRA:
+ *   1. Same-graph parallel STREAM_CAP_SET branches receive strictly disjoint capture scratch (PA, KVQ, LoRA).
+ *   2. Sequential captures on the same (gid, stream) reuse or grow cleanly; >RT_CG_MAX_CAP_STREAMS
+ *      distinct capture streams fall back to fresh private blocks without aliasing.
+ *   3. CGRAPH_FREE A during active capture of Graph B defers private_ws with 0 mid-capture cuMemFree_v2
+ *      calls and drains cleanly after CGRAPH_END; outside-capture private_ws free failure returns non-zero
+ *      error, poisons session, frees healthy siblings, and never retries the failed pointer.
+ *   4. rt_cuda_mem_alloc_cap_safe restore-mode failure poisons session, defers any allocated block (0
+ *      mid-capture frees), and drains cleanly on shutdown.
+ *   5. STREAM_FREE deterministically reclaims eager PA & KVQ workspaces and propagates both PA and KVQ
+ *      cuMemFree_v2 failures without retrying failed pointers or leaking healthy siblings.
+ *   6. aux_stream, aux_saved_stream, cap_origin_stream, and dlpack_saved_stream are treated as live. */
+static void st_w31d_cuda_ws_invariants(void) {
+    g_st_w31d_n_withheld = 0;
+    RtFfiState *st = alien_ml_ffi_create("cuda", 0);
+    st_check(st != NULL, "W31D ws invariants create cuda session");
+    if (!st) return;
+
+    RtState *rt_st = NULL;
+    ffi_lock();
+    rt_st = st_w31d_find_rt(st);
+    st_w31d_track_reset(rt_st);
+    if (rt_st) {
+        g_st_w31d_orig_alloc = rt_st->cu.cuMemAlloc_v2;
+        g_st_w31d_orig_free = rt_st->cu.cuMemFree_v2;
+        rt_st->cu.cuMemAlloc_v2 = st_w31d_mem_alloc;
+        rt_st->cu.cuMemFree_v2 = st_w31d_mem_free;
+    }
+    ffi_unlock();
+    st_check(rt_st != NULL && g_st_w31d_orig_alloc != NULL && g_st_w31d_orig_free != NULL,
+             "W31D ws invariants installed tracked cuMemAlloc/cuMemFree hooks");
+    if (!rt_st) {
+        alien_ml_ffi_destroy(st);
+        return;
+    }
+
+    char resp[256], cmd[128], ec[64] = {0}, eb[256] = {0};
+    size_t rlen = 0;
+
+    /* Pre-initialize PA and KVQ outside capture (matching production usage). */
+    RtPagedAttnState *pa = NULL;
+    RtKvQuantState *kv = NULL;
+    ffi_lock();
+    if (ffi_bind_cuda(rt_st) == RT_FFI_OK) {
+        pa = rt_pa_ensure(rt_st, ec, eb, sizeof(eb));
+        kv = rt_kvq_ensure(rt_st, ec, eb, sizeof(eb));
+        ffi_unbind_cuda(rt_st);
+    }
+    ffi_unlock();
+    st_check(pa != NULL && kv != NULL, "W31D pre-initialized PA and KVQ states outside capture");
+    if (!pa || !kv) {
+        alien_ml_ffi_destroy(st);
+        return;
+    }
+
+    /* Create two user streams and two events for real STREAM_CAP_SET fork/join capture. */
+    int sid1 = 0, sid2 = 0, ev_fork = 0, ev_join = 0;
+    st_check(st_rpc(st, "V1 1 STREAM_CREATE 0", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                 sscanf(resp, "OK %*s %d", &sid1) == 1 && sid1 > 0,
+             "W31D STREAM_CREATE sid1");
+    st_check(st_rpc(st, "V1 1 STREAM_CREATE 0", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                 sscanf(resp, "OK %*s %d", &sid2) == 1 && sid2 > 0 && sid2 != sid1,
+             "W31D STREAM_CREATE sid2");
+    st_check(st_rpc(st, "V1 1 EVENT_CREATE 0", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                 sscanf(resp, "OK %*s %d", &ev_fork) == 1 && ev_fork > 0,
+             "W31D EVENT_CREATE ev_fork");
+    st_check(st_rpc(st, "V1 1 EVENT_CREATE 0", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                 sscanf(resp, "OK %*s %d", &ev_join) == 1 && ev_join > 0,
+             "W31D EVENT_CREATE ev_join");
+
+    /* --- Part A: Same-graph parallel-branch capture isolation (PA, KVQ & LoRA) --- */
+    snprintf(cmd, sizeof(cmd), "V1 1 STREAM_SET %d", sid1);
+    st_check(st_rpc(st, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK && strncmp(resp, "OK ", 3) == 0,
+             "W31D STREAM_SET sid1");
+    st_check(st_rpc(st, "V1 1 CGRAPH_BEGIN", resp, sizeof(resp), &rlen) == RT_FFI_OK && strncmp(resp, "OK ", 3) == 0,
+             "W31D CGRAPH_BEGIN gid1");
+
+    CUdeviceptr pa_s0 = 0, pa_s0_reuse = 0, pa_s0_grow = 0, pa_s1 = 0, pa_s1_reuse = 0;
+    CUdeviceptr kv_s0 = 0, kv_s0_reuse = 0, kv_s0_grow = 0, kv_s1 = 0, kv_s1_reuse = 0;
+    CUdeviceptr lr_s0 = 0, lr_s0_reuse = 0, lr_s0_grow = 0, lr_s1 = 0, lr_s1_reuse = 0;
+    CUstream cap_s0 = NULL, cap_s1 = NULL;
+    ffi_lock();
+    if (ffi_bind_cuda(rt_st) == RT_FFI_OK) {
+        int cg_slot = rt_st->cu.capturing_gid;
+        cap_s0 = rt_st->cu.stream;
+        pa_s0 = rt_pa_ensure_ws(rt_st, pa, 65536u, ec, eb, sizeof(eb));
+        pa_s0_reuse = rt_pa_ensure_ws(rt_st, pa, 65536u, ec, eb, sizeof(eb));
+        pa_s0_grow = rt_pa_ensure_ws(rt_st, pa, (size_t)2u << 20, ec, eb, sizeof(eb));
+        kv_s0 = rt_kvq_ensure_ws(rt_st, kv, 65536u, ec, eb, sizeof(eb));
+        kv_s0_reuse = rt_kvq_ensure_ws(rt_st, kv, 65536u, ec, eb, sizeof(eb));
+        kv_s0_grow = rt_kvq_ensure_ws(rt_st, kv, (size_t)2u << 20, ec, eb, sizeof(eb));
+        lr_s0 = rt_cg_capture_stream_ws(rt_st, cg_slot, &rt_st->cgraphs[cg_slot].lora_ws, rt_st->cu.stream, 65536u);
+        lr_s0_reuse = rt_cg_capture_stream_ws(rt_st, cg_slot, &rt_st->cgraphs[cg_slot].lora_ws, rt_st->cu.stream, 65536u);
+        lr_s0_grow = rt_cg_capture_stream_ws(rt_st, cg_slot, &rt_st->cgraphs[cg_slot].lora_ws, rt_st->cu.stream, (size_t)2u << 20);
+        ffi_unbind_cuda(rt_st);
+    }
+    ffi_unlock();
+    st_check(pa_s0 != 0 && pa_s0_reuse == pa_s0 && pa_s0_grow != 0 && pa_s0_grow != pa_s0,
+             "W31D PA same-(gid,stream) sequential reuse and clean growth");
+    st_check(kv_s0 != 0 && kv_s0_reuse == kv_s0 && kv_s0_grow != 0 && kv_s0_grow != kv_s0,
+             "W31D KVQ same-(gid,stream) sequential reuse and clean growth");
+    st_check(lr_s0 != 0 && lr_s0_reuse == lr_s0 && lr_s0_grow != 0 && lr_s0_grow != lr_s0,
+             "W31D LoRA same-(gid,stream) sequential reuse and clean growth");
+
+    /* Fork to sid2 inside the SAME graph via EVENT_RECORD + STREAM_WAIT_EVENT + STREAM_CAP_SET. */
+    snprintf(cmd, sizeof(cmd), "V1 1 EVENT_RECORD %d %d", ev_fork, sid1);
+    st_check(st_rpc(st, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK && strncmp(resp, "OK ", 3) == 0,
+             "W31D EVENT_RECORD ev_fork on sid1");
+    snprintf(cmd, sizeof(cmd), "V1 1 STREAM_WAIT_EVENT %d %d", sid2, ev_fork);
+    st_check(st_rpc(st, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK && strncmp(resp, "OK ", 3) == 0,
+             "W31D STREAM_WAIT_EVENT sid2 ev_fork");
+    snprintf(cmd, sizeof(cmd), "V1 1 STREAM_CAP_SET %d", sid2);
+    st_check(st_rpc(st, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK && strncmp(resp, "OK ", 3) == 0,
+             "W31D STREAM_CAP_SET sid2 inside gid1");
+
+    /* Capture on sid2 + exercise >RT_CG_MAX_CAP_STREAMS overflow fallback (22 distinct streams) for PA, KVQ & LoRA. */
+    bool ovf_pa_disjoint = true, ovf_kv_disjoint = true, ovf_lr_disjoint = true;
+    CUdeviceptr ovf_pa[RT_CG_MAX_CAP_STREAMS + 2];
+    CUdeviceptr ovf_kv[RT_CG_MAX_CAP_STREAMS + 2];
+    CUdeviceptr ovf_lr[RT_CG_MAX_CAP_STREAMS + 2];
+    memset(ovf_pa, 0, sizeof(ovf_pa));
+    memset(ovf_kv, 0, sizeof(ovf_kv));
+    memset(ovf_lr, 0, sizeof(ovf_lr));
+    ffi_lock();
+    if (ffi_bind_cuda(rt_st) == RT_FFI_OK) {
+        int cg_slot = rt_st->cu.capturing_gid;
+        cap_s1 = rt_st->cu.stream;
+        pa_s1 = rt_pa_ensure_ws(rt_st, pa, 65536u, ec, eb, sizeof(eb));
+        pa_s1_reuse = rt_pa_ensure_ws(rt_st, pa, 65536u, ec, eb, sizeof(eb));
+        kv_s1 = rt_kvq_ensure_ws(rt_st, kv, 65536u, ec, eb, sizeof(eb));
+        kv_s1_reuse = rt_kvq_ensure_ws(rt_st, kv, 65536u, ec, eb, sizeof(eb));
+        lr_s1 = rt_cg_capture_stream_ws(rt_st, cg_slot, &rt_st->cgraphs[cg_slot].lora_ws, rt_st->cu.stream, 65536u);
+        lr_s1_reuse = rt_cg_capture_stream_ws(rt_st, cg_slot, &rt_st->cgraphs[cg_slot].lora_ws, rt_st->cu.stream, 65536u);
+        /* Verify >RT_CG_MAX_CAP_STREAMS distinct capture streams allocate fresh private non-aliasing blocks. */
+        CUstream saved_s = rt_st->cu.stream;
+        for (int k = 0; k < RT_CG_MAX_CAP_STREAMS + 2; ++k) {
+            rt_st->cu.stream = (CUstream)(uintptr_t)(0x70000u + (uintptr_t)(k + 1) * 16u);
+            ovf_pa[k] = rt_pa_ensure_ws(rt_st, pa, 65536u, ec, eb, sizeof(eb));
+            ovf_kv[k] = rt_kvq_ensure_ws(rt_st, kv, 65536u, ec, eb, sizeof(eb));
+            ovf_lr[k] = rt_cg_capture_stream_ws(rt_st, cg_slot, &rt_st->cgraphs[cg_slot].lora_ws, rt_st->cu.stream, 65536u);
+            if (!ovf_pa[k] || ovf_pa[k] == pa_s0 || ovf_pa[k] == pa_s0_grow || ovf_pa[k] == pa_s1)
+                ovf_pa_disjoint = false;
+            if (!ovf_kv[k] || ovf_kv[k] == kv_s0 || ovf_kv[k] == kv_s0_grow || ovf_kv[k] == kv_s1)
+                ovf_kv_disjoint = false;
+            if (!ovf_lr[k] || ovf_lr[k] == lr_s0 || ovf_lr[k] == lr_s0_grow || ovf_lr[k] == lr_s1)
+                ovf_lr_disjoint = false;
+            for (int j = 0; j < k; ++j) {
+                if (ovf_pa[k] == ovf_pa[j]) ovf_pa_disjoint = false;
+                if (ovf_kv[k] == ovf_kv[j]) ovf_kv_disjoint = false;
+                if (ovf_lr[k] == ovf_lr[j]) ovf_lr_disjoint = false;
+            }
+        }
+        rt_st->cu.stream = saved_s;
+        ffi_unbind_cuda(rt_st);
+    }
+    ffi_unlock();
+    st_check(cap_s0 != cap_s1 && pa_s1 != 0 && pa_s1_reuse == pa_s1 &&
+                 pa_s1 != pa_s0 && pa_s1 != pa_s0_grow,
+             "W31D PA same-graph STREAM_CAP_SET parallel branch gets strictly disjoint scratch");
+    st_check(kv_s1 != 0 && kv_s1_reuse == kv_s1 && kv_s1 != kv_s0 && kv_s1 != kv_s0_grow,
+             "W31D KVQ same-graph STREAM_CAP_SET parallel branch gets strictly disjoint scratch");
+    st_check(lr_s1 != 0 && lr_s1_reuse == lr_s1 && lr_s1 != lr_s0 && lr_s1 != lr_s0_grow,
+             "W31D LoRA same-graph STREAM_CAP_SET parallel branch gets strictly disjoint scratch");
+    st_check(ovf_pa_disjoint && ovf_kv_disjoint && ovf_lr_disjoint,
+             "W31D PA, KVQ & LoRA >RT_CG_MAX_CAP_STREAMS fallback allocates strictly disjoint private scratch");
+
+    /* Join sid2 back onto sid1 and finish gid1. */
+    snprintf(cmd, sizeof(cmd), "V1 1 EVENT_RECORD %d %d", ev_join, sid2);
+    st_check(st_rpc(st, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK && strncmp(resp, "OK ", 3) == 0,
+             "W31D EVENT_RECORD ev_join on sid2");
+    snprintf(cmd, sizeof(cmd), "V1 1 STREAM_CAP_SET %d", sid1);
+    st_check(st_rpc(st, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK && strncmp(resp, "OK ", 3) == 0,
+             "W31D STREAM_CAP_SET back to sid1");
+    snprintf(cmd, sizeof(cmd), "V1 1 STREAM_WAIT_EVENT %d %d", sid1, ev_join);
+    st_check(st_rpc(st, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK && strncmp(resp, "OK ", 3) == 0,
+             "W31D STREAM_WAIT_EVENT sid1 ev_join");
+    int gid1 = 0;
+    st_check(st_rpc(st, "V1 1 CGRAPH_END", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                 sscanf(resp, "OK %*s %d", &gid1) == 1 && gid1 > 0,
+             "W31D CGRAPH_END gid1");
+
+    /* Capture distinct graph gid2 on sid1: must get disjoint pointers from gid1,
+     * store them in cg->private_ws (not cg->pinned_pool), and roll back cleanly on OOM. */
+    st_check(st_rpc(st, "V1 1 CGRAPH_BEGIN", resp, sizeof(resp), &rlen) == RT_FFI_OK && strncmp(resp, "OK ", 3) == 0,
+             "W31D CGRAPH_BEGIN gid2");
+    CUdeviceptr pa_g2 = 0, kv_g2 = 0, pa_oom = 1;
+    bool oom_rollback_ok = false, private_only_ok = false;
+    ffi_lock();
+    if (ffi_bind_cuda(rt_st) == RT_FFI_OK) {
+        pa_g2 = rt_pa_ensure_ws(rt_st, pa, 65536u, ec, eb, sizeof(eb));
+        kv_g2 = rt_kvq_ensure_ws(rt_st, kv, 65536u, ec, eb, sizeof(eb));
+        int cap_slot = rt_st->cu.capturing_gid;
+        RtCudaGraph *cg2 = (cap_slot > 0 && cap_slot < RT_MAX_CGRAPHS) ? &rt_st->cgraphs[cap_slot] : NULL;
+        int n_priv_before = (cg2 && cg2->private_ws) ? cg2->private_ws->count : -1;
+        int tbl_cnt_before = cg2 ? cg2->paged_attn_ws.count : -1;
+        private_only_ok = (cg2 != NULL && cg2->n_pinned_pool == 0 &&
+                           cg2->private_ws != NULL && cg2->private_ws->count == 2);
+        /* Inject OOM across both capacity and exact fallback allocations inside rt_cg_capture_ws_entry. */
+        CUstream saved_s2 = rt_st->cu.stream;
+        rt_st->cu.stream = (CUstream)(uintptr_t)0x81000u;
+        g_st_w31d_fail_allocs = 2;
+        pa_oom = rt_pa_ensure_ws(rt_st, pa, 65536u, ec, eb, sizeof(eb));
+        rt_st->cu.stream = saved_s2;
+        bool no_zero_priv = true;
+        for (int pi = 0; cg2 && cg2->private_ws && pi < cg2->private_ws->count; ++pi) {
+            if (cg2->private_ws->ptrs[pi] == 0) no_zero_priv = false;
+        }
+        oom_rollback_ok = (pa_oom == 0 && g_st_w31d_fail_allocs == 0 && cg2 != NULL &&
+                           cg2->private_ws != NULL && cg2->private_ws->count == n_priv_before &&
+                           cg2->paged_attn_ws.count == tbl_cnt_before && no_zero_priv);
+        ffi_unbind_cuda(rt_st);
+    }
+    ffi_unlock();
+    st_check(private_only_ok && oom_rollback_ok,
+             "W31D private_ws bypasses pinned_pool and rolls back n_private_ws cleanly on cuMemAlloc OOM");
+    int gid2 = 0;
+    st_check(st_rpc(st, "V1 1 CGRAPH_END", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                 sscanf(resp, "OK %*s %d", &gid2) == 1 && gid2 > 0 && gid2 != gid1,
+             "W31D CGRAPH_END gid2");
+    st_check(pa_g2 != 0 && pa_g2 != pa_s0 && pa_g2 != pa_s0_grow && pa_g2 != pa_s1 &&
+                 kv_g2 != 0 && kv_g2 != kv_s0 && kv_g2 != kv_s0_grow && kv_g2 != kv_s1,
+             "W31D distinct graphs gid1 != gid2 receive strictly disjoint PA & KVQ scratch");
+
+    /* Capture abort / CGRAPH_END failure path must release all private capture scratch cleanly. */
+    st_check(st_rpc(st, "V1 1 CGRAPH_BEGIN", resp, sizeof(resp), &rlen) == RT_FFI_OK && strncmp(resp, "OK ", 3) == 0,
+             "W31D CGRAPH_BEGIN gid3 (abort test)");
+    CUdeviceptr pa_g3 = 0, kv_g3 = 0;
+    ffi_lock();
+    if (ffi_bind_cuda(rt_st) == RT_FFI_OK) {
+        pa_g3 = rt_pa_ensure_ws(rt_st, pa, 65536u, ec, eb, sizeof(eb));
+        kv_g3 = rt_kvq_ensure_ws(rt_st, kv, 65536u, ec, eb, sizeof(eb));
+        rt_cgraph_mark_failed(rt_st);
+        ffi_unbind_cuda(rt_st);
+    }
+    ffi_unlock();
+    st_check(pa_g3 != 0 && kv_g3 != 0, "W31D gid3 allocated PA & KVQ capture scratch before abort");
+    st_check(st_rpc(st, "V1 1 CGRAPH_END", resp, sizeof(resp), &rlen) == RT_FFI_OK && strncmp(resp, "ERR ", 4) == 0,
+             "W31D CGRAPH_END on failed gid3 cleanly aborts and releases private scratch");
+
+    /* Free gid1 and gid2: private_ws frees directly in O(n_private_ws) with 0 live allocations immediately. */
+    snprintf(cmd, sizeof(cmd), "V1 1 CGRAPH_FREE %d", gid1);
+    st_check(st_rpc(st, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK && strncmp(resp, "OK ", 3) == 0,
+             "W31D CGRAPH_FREE gid1");
+    snprintf(cmd, sizeof(cmd), "V1 1 CGRAPH_FREE %d", gid2);
+    st_check(st_rpc(st, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK && strncmp(resp, "OK ", 3) == 0,
+             "W31D CGRAPH_FREE gid2");
+    ffi_lock();
+    int live_after_cg = g_st_w31d_live_allocs;
+    int df_after_cg = g_st_w31d_double_frees;
+    ffi_unlock();
+    st_check(live_after_cg == 0 && df_after_cg == 0,
+             "W31D CGRAPH_FREE + failed-capture abort free private_ws immediately (live_allocs == 0, double_frees == 0)");
+
+    /* --- Part A2 (M4): CGRAPH_FREE A1/A2/A3 during active capture of Graph B splices owned
+     * RtDeferredWsChunk pointers in strict O(1) (0 realloc, 0 copy, 0 mid-capture cuMemFree_v2) --- */
+    int gid_a[3] = {0, 0, 0};
+    CUdeviceptr a_ptrs[3][3];
+    RtDeferredWsChunk *ch_a[3] = {NULL, NULL, NULL};
+    memset(a_ptrs, 0, sizeof(a_ptrs));
+    for (int gi = 0; gi < 3; ++gi) {
+        st_check(st_rpc(st, "V1 1 CGRAPH_BEGIN", resp, sizeof(resp), &rlen) == RT_FFI_OK && strncmp(resp, "OK ", 3) == 0,
+                 "W31D M4 chunk-splice: CGRAPH_BEGIN Graph Ai");
+        ffi_lock();
+        if (ffi_bind_cuda(rt_st) == RT_FFI_OK) {
+            int s_a = rt_st->cu.capturing_gid;
+            a_ptrs[gi][0] = rt_pa_ensure_ws(rt_st, pa, 65536u, ec, eb, sizeof(eb));
+            a_ptrs[gi][1] = rt_kvq_ensure_ws(rt_st, kv, 65536u, ec, eb, sizeof(eb));
+            a_ptrs[gi][2] = rt_cg_capture_stream_ws(rt_st, s_a, &rt_st->cgraphs[s_a].lora_ws, rt_st->cu.stream, 65536u);
+            ch_a[gi] = rt_st->cgraphs[s_a].private_ws;
+            ffi_unbind_cuda(rt_st);
+        }
+        ffi_unlock();
+        st_check(a_ptrs[gi][0] != 0 && a_ptrs[gi][1] != 0 && a_ptrs[gi][2] != 0 && ch_a[gi] != NULL &&
+                     st_rpc(st, "V1 1 CGRAPH_END", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                     sscanf(resp, "OK %*s %d", &gid_a[gi]) == 1 && gid_a[gi] > 0,
+                 "W31D M4 chunk-splice: CGRAPH_END Graph Ai (3 private_ws blocks)");
+    }
+
+    st_check(st_rpc(st, "V1 1 CGRAPH_BEGIN", resp, sizeof(resp), &rlen) == RT_FFI_OK && strncmp(resp, "OK ", 3) == 0,
+             "W31D M4 chunk-splice: CGRAPH_BEGIN Graph B");
+    CUdeviceptr b_pa = 0, b_kv = 0, b_lr = 0;
+    ffi_lock();
+    g_st_w31d_midcap_frees = 0;
+    if (ffi_bind_cuda(rt_st) == RT_FFI_OK) {
+        int s_b = rt_st->cu.capturing_gid;
+        b_pa = rt_pa_ensure_ws(rt_st, pa, 65536u, ec, eb, sizeof(eb));
+        b_kv = rt_kvq_ensure_ws(rt_st, kv, 65536u, ec, eb, sizeof(eb));
+        b_lr = rt_cg_capture_stream_ws(rt_st, s_b, &rt_st->cgraphs[s_b].lora_ws, rt_st->cu.stream, 65536u);
+        ffi_unbind_cuda(rt_st);
+    }
+    ffi_unlock();
+    bool free_all_ok = true;
+    for (int gi = 0; gi < 3; ++gi) {
+        if (alien_ml_ffi_cgraph_free(st, (int32_t)gid_a[gi]) != RT_FFI_OK) free_all_ok = false;
+    }
+    ffi_lock();
+    int midcap_f = g_st_w31d_midcap_frees;
+    bool poison_mid = rt_st->poisoned;
+    bool splice_chain_ok = (rt_st->cu.deferred_private_ws_head == ch_a[0] &&
+                            ch_a[0]->next == ch_a[1] &&
+                            ch_a[1]->next == ch_a[2] &&
+                            ch_a[2]->next == NULL &&
+                            rt_st->cu.deferred_private_ws_tail == ch_a[2]);
+    ffi_unlock();
+    st_check(b_pa != 0 && b_kv != 0 && b_lr != 0 && free_all_ok &&
+                 midcap_f == 0 && !poison_mid && splice_chain_ok,
+             "W31D M4 CGRAPH_FREE A1..A3 during Graph B capture splices exact RtDeferredWsChunk pointers in O(1) with 0 mid-cap frees");
+
+    int gid_b = 0;
+    st_check(st_rpc(st, "V1 1 CGRAPH_END", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                 sscanf(resp, "OK %*s %d", &gid_b) == 1 && gid_b > 0,
+             "W31D Graph B CGRAPH_END succeeds after mid-capture CGRAPH_FREE A1..A3");
+    ffi_lock();
+    bool queue_empty = (rt_st->cu.deferred_private_ws_head == NULL && rt_st->cu.deferred_private_ws_tail == NULL);
+    bool a_freed_once = true;
+    for (int gi = 0; gi < 3; ++gi) {
+        for (int pi = 0; pi < 3; ++pi) {
+            if (st_w31d_free_calls(a_ptrs[gi][pi]) != 1 || st_w31d_is_live(a_ptrs[gi][pi])) a_freed_once = false;
+        }
+    }
+    bool b_still_live = (st_w31d_is_live(b_pa) && st_w31d_is_live(b_kv) && st_w31d_is_live(b_lr));
+    ffi_unlock();
+    st_check(queue_empty && a_freed_once && b_still_live,
+             "W31D Graph A1..A3 deferred private_ws chunks drained cleanly right after Graph B CGRAPH_END");
+    st_check(alien_ml_ffi_cgraph_free(st, (int32_t)gid_b) == RT_FFI_OK &&
+                 g_st_w31d_live_allocs == 0 && g_st_w31d_double_frees == 0,
+             "W31D Graph B CGRAPH_FREE leaves live_allocs == 0, double_frees == 0");
+
+    /* --- Part B: Deterministic STREAM_FREE eager reclaim + aux_stream / saved-origin liveness --- */
+    CUdeviceptr e_pa_s1 = 0, e_kv_s1 = 0, e_pa_aux = 0, e_kv_aux = 0, e_pa_s2 = 0, e_kv_s2 = 0;
+    bool aux_live_ok = false, saved_origin_live_ok = false, cap_origin_live_ok = false;
+    int live_after_s1 = -1, live_after_aux = -1, live_after_s2 = -1;
+    ffi_lock();
+    if (ffi_bind_cuda(rt_st) == RT_FFI_OK) {
+        /* 1. Eager PA & KVQ scratch on sid1. */
+        e_pa_s1 = rt_pa_ensure_ws(rt_st, pa, 65536u, ec, eb, sizeof(eb));
+        e_kv_s1 = rt_kvq_ensure_ws(rt_st, kv, 65536u, ec, eb, sizeof(eb));
+        live_after_s1 = g_st_w31d_live_allocs;
+        /* 2. Create aux_stream, simulate aux fork (aux_stream + aux_saved_stream live), allocate eager PA & KVQ. */
+        bool aux_ok = (rt_st->cu.cuStreamCreate &&
+                       rt_st->cu.cuStreamCreate(&rt_st->cu.aux_stream, 1u) == CUDA_SUCCESS &&
+                       rt_st->cu.aux_stream != NULL);
+        if (aux_ok) {
+            CUstream prev_s = rt_st->cu.stream;
+            rt_st->cu.aux_saved_stream = prev_s;
+            rt_st->cu.aux_forked = true;
+            rt_st->cu.stream = rt_st->cu.aux_stream;
+            e_pa_aux = rt_pa_ensure_ws(rt_st, pa, 65536u, ec, eb, sizeof(eb));
+            e_kv_aux = rt_kvq_ensure_ws(rt_st, kv, 65536u, ec, eb, sizeof(eb));
+            aux_live_ok = rt_stream_is_live(rt_st, rt_st->cu.aux_stream);
+            saved_origin_live_ok = rt_stream_is_live(rt_st, rt_st->cu.aux_saved_stream);
+            rt_st->cu.stream = prev_s;
+            rt_st->cu.aux_saved_stream = NULL;
+            rt_st->cu.aux_forked = false;
+        }
+        live_after_aux = g_st_w31d_live_allocs;
+        /* 3. Verify cap_origin_stream and dlpack_saved_stream liveness (even with streams_state == NULL). */
+        CUstream fake_origin = (CUstream)(uintptr_t)0x90001u;
+        rt_st->cu.cap_origin_stream = fake_origin;
+        cap_origin_live_ok = rt_stream_is_live(rt_st, fake_origin);
+        rt_st->cu.cap_origin_stream = NULL;
+        void *saved_ss = rt_st->streams_state;
+        CUstream fake_dl_s = (CUstream)(uintptr_t)0x90002u;
+        rt_st->streams_state = NULL;
+        rt_st->dlpack_saved_stream = fake_dl_s;
+        rt_st->dlpack_stream_active = true;
+        bool dl_active_live = rt_stream_is_live(rt_st, fake_dl_s);
+        rt_st->dlpack_stream_active = false;
+        bool dl_inactive_dead = !rt_stream_is_live(rt_st, fake_dl_s);
+        rt_st->dlpack_saved_stream = NULL;
+        rt_st->streams_state = saved_ss;
+        cap_origin_live_ok = cap_origin_live_ok && dl_active_live && dl_inactive_dead;
+        ffi_unbind_cuda(rt_st);
+    }
+    ffi_unlock();
+    st_check(e_pa_s1 != 0 && e_kv_s1 != 0 && live_after_s1 == 2 &&
+                 e_pa_aux != 0 && e_kv_aux != 0 && e_pa_aux != e_pa_s1 && e_kv_aux != e_kv_s1 &&
+                 live_after_aux == 4 && aux_live_ok && saved_origin_live_ok && cap_origin_live_ok,
+             "W31D eager PA & KVQ on sid1 + aux_stream allocated cleanly and aux/saved-origin/cap_origin report live");
+
+    /* Switch to sid2 and trigger cache-miss path: aux_stream's workspaces MUST NOT be prematurely reclaimed! */
+    snprintf(cmd, sizeof(cmd), "V1 1 STREAM_SET %d", sid2);
+    st_check(st_rpc(st, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK && strncmp(resp, "OK ", 3) == 0,
+             "W31D STREAM_SET sid2");
+    ffi_lock();
+    if (ffi_bind_cuda(rt_st) == RT_FFI_OK) {
+        e_pa_s2 = rt_pa_ensure_ws(rt_st, pa, 65536u, ec, eb, sizeof(eb));
+        e_kv_s2 = rt_kvq_ensure_ws(rt_st, kv, 65536u, ec, eb, sizeof(eb));
+        live_after_s2 = g_st_w31d_live_allocs;
+        ffi_unbind_cuda(rt_st);
+    }
+    int pa_n_before_free = pa->n_sws, kv_n_before_free = kv->n_sws;
+    ffi_unlock();
+    st_check(e_pa_s2 != 0 && e_kv_s2 != 0 && live_after_s2 == 6 && pa_n_before_free == 3 && kv_n_before_free == 3,
+             "W31D cache miss on sid2 preserves live aux_stream PA & KVQ workspaces (live_allocs == 6)");
+
+    /* Deterministic STREAM_FREE(sid1) MUST immediately release sid1's PA & KVQ workspaces (6 -> 4). */
+    snprintf(cmd, sizeof(cmd), "V1 1 STREAM_FREE %d", sid1);
+    st_check(st_rpc(st, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK && strncmp(resp, "OK ", 3) == 0,
+             "W31D STREAM_FREE sid1");
+    ffi_lock();
+    int live_after_free_s1 = g_st_w31d_live_allocs;
+    int df_after_free_s1 = g_st_w31d_double_frees;
+    int pa_n_after_s1 = pa->n_sws, kv_n_after_s1 = kv->n_sws;
+    ffi_unlock();
+    st_check(live_after_free_s1 == 4 && df_after_free_s1 == 0 && pa_n_after_s1 == 2 && kv_n_after_s1 == 2,
+             "W31D STREAM_FREE(sid1) immediately reclaims sid1 PA & KVQ eager scratch (live_allocs 6->4, double_frees == 0)");
+
+    /* Deterministic STREAM_FREE(sid2) MUST immediately release sid2's PA & KVQ workspaces (4 -> 2). */
+    snprintf(cmd, sizeof(cmd), "V1 1 STREAM_FREE %d", sid2);
+    st_check(st_rpc(st, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK && strncmp(resp, "OK ", 3) == 0,
+             "W31D STREAM_FREE sid2");
+    ffi_lock();
+    int live_after_free_s2 = g_st_w31d_live_allocs;
+    int df_after_free_s2 = g_st_w31d_double_frees;
+    int pa_n_after_s2 = pa->n_sws, kv_n_after_s2 = kv->n_sws;
+    ffi_unlock();
+    st_check(live_after_free_s2 == 2 && df_after_free_s2 == 0 && pa_n_after_s2 == 1 && kv_n_after_s2 == 1,
+             "W31D STREAM_FREE(sid2) immediately reclaims sid2 PA & KVQ eager scratch (live_allocs 4->2, aux_stream intact)");
+
+    /* Capture a live graph with PA & KVQ private_ws and destroy session WITHOUT CGRAPH_FREE
+     * to verify rt_cgraph_shutdown_all frees cg->private_ws cleanly (live_allocs == 0, double_frees == 0). */
+    st_check(st_rpc(st, "V1 1 CGRAPH_BEGIN", resp, sizeof(resp), &rlen) == RT_FFI_OK && strncmp(resp, "OK ", 3) == 0,
+             "W31D CGRAPH_BEGIN live graph before shutdown");
+    CUdeviceptr pa_live = 0, kv_live = 0;
+    ffi_lock();
+    if (ffi_bind_cuda(rt_st) == RT_FFI_OK) {
+        pa_live = rt_pa_ensure_ws(rt_st, pa, 65536u, ec, eb, sizeof(eb));
+        kv_live = rt_kvq_ensure_ws(rt_st, kv, 65536u, ec, eb, sizeof(eb));
+        ffi_unbind_cuda(rt_st);
+    }
+    ffi_unlock();
+    int gid_live = 0;
+    st_check(pa_live != 0 && kv_live != 0 &&
+                 st_rpc(st, "V1 1 CGRAPH_END", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                 sscanf(resp, "OK %*s %d", &gid_live) == 1 && gid_live > 0 && g_st_w31d_live_allocs == 4,
+             "W31D live captured graph populated cg->private_ws before destroy (live_allocs == 4)");
+
+    /* Session teardown must release aux_stream's 2 eager workspaces + gid_live's 2 private_ws allocations. */
+    st_check(alien_ml_ffi_destroy(st) == RT_FFI_OK, "W31D destroy cuda session with live captured graph");
+    st_check(g_st_w31d_live_allocs == 0 && g_st_w31d_double_frees == 0,
+             "W31D teardown releases live graph private_ws + eager workspaces (live_allocs == 0, double_frees == 0)");
+
+    /* --- Part C: STREAM_FREE cuMemFree_v2 error propagation for BOTH PA and KVQ (withheld free, 0 retries) --- */
+    for (int which = 0; which < 2; ++which) {
+        RtFfiState *st2 = alien_ml_ffi_create("cuda", 0);
+        st_check(st2 != NULL, which == 0 ? "W31D STREAM_FREE PA-fail create session" : "W31D STREAM_FREE KVQ-fail create session");
+        if (!st2) continue;
+        RtState *rt_st2 = NULL;
+        RtPagedAttnState *pa2 = NULL;
+        RtKvQuantState *kv2 = NULL;
+        ffi_lock();
+        rt_st2 = st_w31d_find_rt(st2);
+        st_w31d_track_reset(rt_st2);
+        if (rt_st2) {
+            g_st_w31d_orig_alloc = rt_st2->cu.cuMemAlloc_v2;
+            g_st_w31d_orig_free = rt_st2->cu.cuMemFree_v2;
+            rt_st2->cu.cuMemAlloc_v2 = st_w31d_mem_alloc;
+            rt_st2->cu.cuMemFree_v2 = st_w31d_mem_free;
+            if (ffi_bind_cuda(rt_st2) == RT_FFI_OK) {
+                pa2 = rt_pa_ensure(rt_st2, ec, eb, sizeof(eb));
+                kv2 = rt_kvq_ensure(rt_st2, ec, eb, sizeof(eb));
+                ffi_unbind_cuda(rt_st2);
+            }
+        }
+        ffi_unlock();
+        int sid_err = 0;
+        st_check(rt_st2 != NULL && pa2 != NULL && kv2 != NULL &&
+                     st_rpc(st2, "V1 1 STREAM_CREATE 0", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                     sscanf(resp, "OK %*s %d", &sid_err) == 1 && sid_err > 0,
+                 which == 0 ? "W31D STREAM_FREE PA-fail created stream" : "W31D STREAM_FREE KVQ-fail created stream");
+        snprintf(cmd, sizeof(cmd), "V1 1 STREAM_SET %d", sid_err);
+        st_check(st_rpc(st2, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK && strncmp(resp, "OK ", 3) == 0,
+                 which == 0 ? "W31D STREAM_FREE PA-fail selected stream" : "W31D STREAM_FREE KVQ-fail selected stream");
+        CUdeviceptr p_pa2 = 0, p_kv2 = 0;
+        ffi_lock();
+        if (rt_st2 && pa2 && kv2 && ffi_bind_cuda(rt_st2) == RT_FFI_OK) {
+            p_pa2 = rt_pa_ensure_ws(rt_st2, pa2, 65536u, ec, eb, sizeof(eb));
+            p_kv2 = rt_kvq_ensure_ws(rt_st2, kv2, 65536u, ec, eb, sizeof(eb));
+            g_st_w31d_fail_free_ptr = (which == 0) ? p_pa2 : p_kv2;
+            g_st_w31d_withhold_free = true;
+            ffi_unbind_cuda(rt_st2);
+        }
+        ffi_unlock();
+        snprintf(cmd, sizeof(cmd), "V1 1 STREAM_FREE %d", sid_err);
+        st_check(p_pa2 != 0 && p_kv2 != 0 &&
+                     st_rpc(st2, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                     strncmp(resp, "ERR ", 4) == 0 &&
+                     strstr(resp, "ERR_SESSION_POISONED") != NULL &&
+                     strstr(resp, "stream workspace cuMemFree_v2 failed") != NULL,
+                 which == 0 ? "W31D STREAM_FREE propagates PA cuMemFree_v2 failure as ERR (not OK)"
+                            : "W31D STREAM_FREE propagates KVQ cuMemFree_v2 failure as ERR (not OK)");
+        CUdeviceptr failed_p = (which == 0) ? p_pa2 : p_kv2;
+        CUdeviceptr sibling_p = (which == 0) ? p_kv2 : p_pa2;
+        ffi_lock();
+        bool poisoned2 = rt_st2 && rt_st2->poisoned;
+        bool both_detached = pa2 && kv2 && pa2->n_sws == 0 && kv2->n_sws == 0;
+        bool sib_freed = (st_w31d_free_calls(sibling_p) == 1 && !st_w31d_is_live(sibling_p));
+        int fail_calls_pre = st_w31d_free_calls(failed_p);
+        ffi_unlock();
+        st_check(poisoned2 && both_detached && sib_freed && fail_calls_pre == 1,
+                 which == 0 ? "W31D PA STREAM_FREE failure poisons session, frees healthy KVQ sibling, detaches PA"
+                            : "W31D KVQ STREAM_FREE failure poisons session, frees healthy PA sibling, detaches KVQ");
+        st_check(alien_ml_ffi_destroy(st2) == RT_FFI_OK && st_w31d_free_calls(failed_p) == 1 &&
+                     g_st_w31d_double_frees == 0,
+                 which == 0 ? "W31D PA STREAM_FREE failed pointer never retried through session teardown"
+                            : "W31D KVQ STREAM_FREE failed pointer never retried through session teardown");
+    }
+
+    /* --- Part D: Outside-capture CGRAPH_FREE private_ws cuMemFree_v2 failure returns error (not 0),
+     * poisons session, frees healthy sibling private_ws blocks, and never retries failed pointer --- */
+    {
+        RtFfiState *st3 = alien_ml_ffi_create("cuda", 0);
+        st_check(st3 != NULL, "W31D CGRAPH_FREE private_ws fail create session");
+        if (st3) {
+            RtState *rt_st3 = NULL;
+            RtPagedAttnState *pa3 = NULL;
+            RtKvQuantState *kv3 = NULL;
+            ffi_lock();
+            rt_st3 = st_w31d_find_rt(st3);
+            st_w31d_track_reset(rt_st3);
+            if (rt_st3) {
+                g_st_w31d_orig_alloc = rt_st3->cu.cuMemAlloc_v2;
+                g_st_w31d_orig_free = rt_st3->cu.cuMemFree_v2;
+                rt_st3->cu.cuMemAlloc_v2 = st_w31d_mem_alloc;
+                rt_st3->cu.cuMemFree_v2 = st_w31d_mem_free;
+                if (ffi_bind_cuda(rt_st3) == RT_FFI_OK) {
+                    pa3 = rt_pa_ensure(rt_st3, ec, eb, sizeof(eb));
+                    kv3 = rt_kvq_ensure(rt_st3, ec, eb, sizeof(eb));
+                    ffi_unbind_cuda(rt_st3);
+                }
+            }
+            ffi_unlock();
+            st_check(rt_st3 != NULL && pa3 != NULL && kv3 != NULL &&
+                         st_rpc(st3, "V1 1 CGRAPH_BEGIN", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                         strncmp(resp, "OK ", 3) == 0,
+                     "W31D CGRAPH_FREE private_ws fail CGRAPH_BEGIN");
+            CUdeviceptr f_pa = 0, f_kv = 0, f_lr = 0;
+            ffi_lock();
+            if (rt_st3 && pa3 && kv3 && ffi_bind_cuda(rt_st3) == RT_FFI_OK) {
+                int s3 = rt_st3->cu.capturing_gid;
+                f_pa = rt_pa_ensure_ws(rt_st3, pa3, 65536u, ec, eb, sizeof(eb));
+                f_kv = rt_kvq_ensure_ws(rt_st3, kv3, 65536u, ec, eb, sizeof(eb));
+                f_lr = rt_cg_capture_stream_ws(rt_st3, s3, &rt_st3->cgraphs[s3].lora_ws, rt_st3->cu.stream, 65536u);
+                ffi_unbind_cuda(rt_st3);
+            }
+            ffi_unlock();
+            int gid_f = 0;
+            st_check(f_pa != 0 && f_kv != 0 && f_lr != 0 &&
+                         st_rpc(st3, "V1 1 CGRAPH_END", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                         sscanf(resp, "OK %*s %d", &gid_f) == 1 && gid_f > 0,
+                     "W31D CGRAPH_FREE private_ws fail CGRAPH_END");
+            ffi_lock();
+            g_st_w31d_fail_free_ptr = f_kv;
+            g_st_w31d_withhold_free = true;
+            ffi_unlock();
+            int32_t rc_f = alien_ml_ffi_cgraph_free(st3, (int32_t)gid_f);
+            ffi_lock();
+            bool poisoned3 = rt_st3 && rt_st3->poisoned;
+            bool sibs_ok = (st_w31d_free_calls(f_pa) == 1 && !st_w31d_is_live(f_pa) &&
+                            st_w31d_free_calls(f_lr) == 1 && !st_w31d_is_live(f_lr));
+            int kv_calls_pre = st_w31d_free_calls(f_kv);
+            ffi_unlock();
+            st_check(rc_f != RT_FFI_OK && poisoned3 && sibs_ok && kv_calls_pre == 1,
+                     "W31D CGRAPH_FREE private_ws cuMemFree_v2 failure returns non-zero error, poisons session, frees healthy siblings");
+            st_check(alien_ml_ffi_destroy(st3) == RT_FFI_OK && st_w31d_free_calls(f_kv) == 1 &&
+                         g_st_w31d_double_frees == 0,
+                     "W31D CGRAPH_FREE failed private_ws pointer never retried through session teardown");
+        }
+    }
+
+    /* --- Part E (M2): rt_cuda_mem_alloc_cap_safe allocation-free restore-mode failure quarantine
+     * + poisoned short-circuit (0 cuMemAlloc_v2 calls) --- */
+    {
+        RtFfiState *st4 = alien_ml_ffi_create("cuda", 0);
+        st_check(st4 != NULL, "W31D M2 restore-mode failure create session");
+        if (st4) {
+            RtState *rt_st4 = NULL;
+            RtPagedAttnState *pa4 = NULL;
+            ffi_lock();
+            rt_st4 = st_w31d_find_rt(st4);
+            st_w31d_track_reset(rt_st4);
+            if (rt_st4) {
+                g_st_w31d_orig_alloc = rt_st4->cu.cuMemAlloc_v2;
+                g_st_w31d_orig_free = rt_st4->cu.cuMemFree_v2;
+                g_st_w31d_orig_exch_mode = rt_st4->cu.cuThreadExchangeStreamCaptureMode;
+                rt_st4->cu.cuMemAlloc_v2 = st_w31d_mem_alloc;
+                rt_st4->cu.cuMemFree_v2 = st_w31d_mem_free;
+                if (ffi_bind_cuda(rt_st4) == RT_FFI_OK) {
+                    pa4 = rt_pa_ensure(rt_st4, ec, eb, sizeof(eb));
+                    ffi_unbind_cuda(rt_st4);
+                }
+            }
+            ffi_unlock();
+            st_check(rt_st4 != NULL && pa4 != NULL &&
+                         st_rpc(st4, "V1 1 CGRAPH_BEGIN", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                         strncmp(resp, "OK ", 3) == 0,
+                     "W31D M2 restore-mode failure CGRAPH_BEGIN");
+            CUdeviceptr pa_warm = 0, p_q = (CUdeviceptr)0x1234u, p_short = 0;
+            CUresult r_fail = CUDA_SUCCESS, r_short = CUDA_SUCCESS;
+            RtDeferredWsChunk *pre_q = NULL;
+            bool slot_consumed_ok = false, poisoned_r = false, short_circuit_ok = false;
+            int mid_f_r = -1;
+            ffi_lock();
+            if (rt_st4 && pa4 && ffi_bind_cuda(rt_st4) == RT_FFI_OK) {
+                /* First healthy alloc populates restore_quarantine_slot. */
+                pa_warm = rt_pa_ensure_ws(rt_st4, pa4, 65536u, ec, eb, sizeof(eb));
+                pre_q = rt_st4->cu.restore_quarantine_slot;
+                rt_st4->cu.cuThreadExchangeStreamCaptureMode = st_w31d_exch_mode;
+                g_st_w31d_exch_calls = 0;
+                g_st_w31d_exch_fail_on = 2; /* call 1 enters RELAXED, call 2 fails restore */
+                g_st_w31d_midcap_frees = 0;
+                r_fail = rt_cuda_mem_alloc_cap_safe(rt_st4, &p_q, 65536u);
+                rt_st4->cu.cuThreadExchangeStreamCaptureMode = g_st_w31d_orig_exch_mode;
+                mid_f_r = g_st_w31d_midcap_frees;
+                poisoned_r = rt_st4->poisoned;
+                slot_consumed_ok = (pre_q != NULL &&
+                                    rt_st4->cu.restore_quarantine_slot == NULL &&
+                                    rt_st4->cu.deferred_private_ws_head == pre_q &&
+                                    rt_st4->cu.deferred_private_ws_tail == pre_q &&
+                                    pre_q->count == 1 && pre_q->ptrs[0] != 0);
+                /* Poisoned rt_cuda_mem_alloc_cap_safe must short-circuit with 0 cuMemAlloc_v2 calls. */
+                int allocs_before = g_st_w31d_alloc_calls;
+                r_short = rt_cuda_mem_alloc_cap_safe(rt_st4, &p_short, 65536u);
+                short_circuit_ok = (r_short != CUDA_SUCCESS && p_short == 0 &&
+                                    g_st_w31d_alloc_calls == allocs_before);
+                ffi_unbind_cuda(rt_st4);
+            }
+            ffi_unlock();
+            st_check(pa_warm != 0 && r_fail != CUDA_SUCCESS && p_q == 0 && poisoned_r &&
+                         mid_f_r == 0 && slot_consumed_ok && short_circuit_ok && g_st_w31d_live_allocs == 2,
+                     "W31D M2 restore failure consumes pre-reserved quarantine slot (0 alloc, 0 mid-cap free) & poisoned short-circuits");
+            st_check(alien_ml_ffi_destroy(st4) == RT_FFI_OK && g_st_w31d_live_allocs == 0 && g_st_w31d_double_frees == 0,
+                     "W31D M2 restore-mode failure deferred block freed cleanly on shutdown (0 leaks, 0 double-frees)");
+        }
+    }
+
+    /* --- Part F (M1): Stuck capture exit (WRONG_THREAD 908 + stuck UNJOINED 904 + clean UNJOINED 904) --- */
+    {
+        /* F1: WRONG_THREAD (908) with capture still active (cap_st=1): 0 cuMemFree_v2 across
+         * rt_cgraph_end, rt_cgraph_abort_capture, rt_cgraph_shutdown_all, AND alien_ml_ffi_destroy! */
+        RtFfiState *st5 = alien_ml_ffi_create("cuda", 0);
+        st_check(st5 != NULL, "W31D M1 WRONG_THREAD create session");
+        if (st5) {
+            RtState *rt_st5 = NULL;
+            RtPagedAttnState *pa5 = NULL;
+            RtKvQuantState *kv5 = NULL;
+            ffi_lock();
+            rt_st5 = st_w31d_find_rt(st5);
+            g_st_w31d_synth_next = 0;
+            g_st_w31d_synth_free_calls = 0;
+            if (rt_st5) {
+                rt_st5->cu.cuMemAlloc_v2 = st_w31d_synth_alloc;
+                rt_st5->cu.cuMemFree_v2 = st_w31d_synth_free;
+                if (ffi_bind_cuda(rt_st5) == RT_FFI_OK) {
+                    pa5 = rt_pa_ensure(rt_st5, ec, eb, sizeof(eb));
+                    kv5 = rt_kvq_ensure(rt_st5, ec, eb, sizeof(eb));
+                    if (pa5) (void)rt_pa_ensure_ws(rt_st5, pa5, 65536u, ec, eb, sizeof(eb));
+                    if (kv5) (void)rt_kvq_ensure_ws(rt_st5, kv5, 65536u, ec, eb, sizeof(eb));
+                    ffi_unbind_cuda(rt_st5);
+                }
+            }
+            ffi_unlock();
+            /* Graph A with synthetic private_ws, then freed mid-capture of Graph B to populate deferred queue. */
+            st_check(rt_st5 != NULL && pa5 != NULL && kv5 != NULL &&
+                         st_rpc(st5, "V1 1 CGRAPH_BEGIN", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                         strncmp(resp, "OK ", 3) == 0,
+                     "W31D M1 WRONG_THREAD CGRAPH_BEGIN A");
+            ffi_lock();
+            if (rt_st5 && pa5 && kv5 && ffi_bind_cuda(rt_st5) == RT_FFI_OK) {
+                (void)rt_pa_ensure_ws(rt_st5, pa5, 65536u, ec, eb, sizeof(eb));
+                (void)rt_kvq_ensure_ws(rt_st5, kv5, 65536u, ec, eb, sizeof(eb));
+                ffi_unbind_cuda(rt_st5);
+            }
+            ffi_unlock();
+            int gid_5a = 0;
+            st_check(st_rpc(st5, "V1 1 CGRAPH_END", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                         sscanf(resp, "OK %*s %d", &gid_5a) == 1 && gid_5a > 0,
+                     "W31D M1 WRONG_THREAD CGRAPH_END A");
+            st_check(st_rpc(st5, "V1 1 CGRAPH_BEGIN", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                         strncmp(resp, "OK ", 3) == 0,
+                     "W31D M1 WRONG_THREAD CGRAPH_BEGIN B");
+            ffi_lock();
+            if (rt_st5 && pa5 && kv5 && ffi_bind_cuda(rt_st5) == RT_FFI_OK) {
+                (void)rt_pa_ensure_ws(rt_st5, pa5, 65536u, ec, eb, sizeof(eb));
+                (void)rt_kvq_ensure_ws(rt_st5, kv5, 65536u, ec, eb, sizeof(eb));
+                ffi_unbind_cuda(rt_st5);
+            }
+            ffi_unlock();
+            st_check(alien_ml_ffi_cgraph_free(st5, (int32_t)gid_5a) == RT_FFI_OK,
+                     "W31D M1 WRONG_THREAD mid-capture CGRAPH_FREE A defers chunk");
+            int end_rc = 0;
+            bool abort_rc = true, stuck_after_end = false, still_cap = false, pois5 = false;
+            int frees_after_end = -1, frees_after_abort = -1;
+            ec[0] = '\0'; eb[0] = '\0';
+            ffi_lock();
+            if (rt_st5 && ffi_bind_cuda(rt_st5) == RT_FFI_OK) {
+                g_st_w31d_orig_end_cap = rt_st5->cu.cuStreamEndCapture;
+                g_st_w31d_orig_get_cap = rt_st5->cu.cuStreamGetCaptureInfo_v2;
+                g_st_w31d_end_cap_mode = 1;
+                g_st_w31d_end_cap_calls = 0;
+                g_st_w31d_cap_info_status = 1;
+                rt_st5->cu.cuStreamEndCapture = st_w31d_mock_end_cap;
+                rt_st5->cu.cuStreamGetCaptureInfo_v2 = st_w31d_mock_get_cap_info;
+                g_st_w31d_synth_free_calls = 0;
+                end_rc = rt_cgraph_end(rt_st5, ec, eb, sizeof(eb));
+                stuck_after_end = rt_st5->cu.capture_stuck;
+                still_cap = rt_st5->cu.is_capturing;
+                pois5 = rt_st5->poisoned;
+                frees_after_end = g_st_w31d_synth_free_calls;
+                abort_rc = rt_cgraph_abort_capture(rt_st5);
+                frees_after_abort = g_st_w31d_synth_free_calls;
+                /* End underlying mock capture cleanly so mock_libcuda frees its internal CUgraph
+                 * host struct while rt_st5 stays capture_stuck=true/is_capturing=true through destroy. */
+                if (g_st_w31d_orig_end_cap) {
+                    CUgraph mg = NULL;
+                    (void)g_st_w31d_orig_end_cap(rt_st5->cu.stream, &mg);
+                    if (mg && rt_st5->cu.cuGraphDestroy) (void)rt_st5->cu.cuGraphDestroy(mg);
+                }
+                ffi_unbind_cuda(rt_st5);
+            }
+            ffi_unlock();
+            st_check(end_rc == -1 && strcmp(ec, "ERR_SESSION_POISONED") == 0 &&
+                         stuck_after_end && still_cap && pois5 && !abort_rc &&
+                         frees_after_end == 0 && frees_after_abort == 0,
+                     "W31D M1 WRONG_THREAD(908) keeps is_capturing=true, sets capture_stuck/poisoned, 0 cuMemFree_v2");
+            st_check(alien_ml_ffi_destroy(st5) == RT_FFI_OK && g_st_w31d_synth_free_calls == 0,
+                     "W31D M1 WRONG_THREAD(908) teardown skips all cuMemFree_v2 while freeing host chunks cleanly");
+        }
+
+        /* F2: Stuck UNJOINED (904) (cap_st stays 1): capture_stuck=true, poisoned=true, 0 cuMemFree_v2. */
+        RtFfiState *st6 = alien_ml_ffi_create("cuda", 0);
+        st_check(st6 != NULL, "W31D M1 stuck UNJOINED create session");
+        if (st6) {
+            RtState *rt_st6 = NULL;
+            RtPagedAttnState *pa6 = NULL;
+            ffi_lock();
+            rt_st6 = st_w31d_find_rt(st6);
+            g_st_w31d_synth_next = 0;
+            g_st_w31d_synth_free_calls = 0;
+            if (rt_st6) {
+                rt_st6->cu.cuMemAlloc_v2 = st_w31d_synth_alloc;
+                rt_st6->cu.cuMemFree_v2 = st_w31d_synth_free;
+                if (ffi_bind_cuda(rt_st6) == RT_FFI_OK) {
+                    pa6 = rt_pa_ensure(rt_st6, ec, eb, sizeof(eb));
+                    ffi_unbind_cuda(rt_st6);
+                }
+            }
+            ffi_unlock();
+            st_check(rt_st6 != NULL && pa6 != NULL &&
+                         st_rpc(st6, "V1 1 CGRAPH_BEGIN", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                         strncmp(resp, "OK ", 3) == 0,
+                     "W31D M1 stuck UNJOINED CGRAPH_BEGIN");
+            int end_rc6 = 0;
+            bool stuck6 = false, cap6 = false, pois6 = false;
+            int frees6 = -1;
+            ec[0] = '\0'; eb[0] = '\0';
+            ffi_lock();
+            if (rt_st6 && pa6 && ffi_bind_cuda(rt_st6) == RT_FFI_OK) {
+                (void)rt_pa_ensure_ws(rt_st6, pa6, 65536u, ec, eb, sizeof(eb));
+                g_st_w31d_orig_end_cap = rt_st6->cu.cuStreamEndCapture;
+                g_st_w31d_orig_get_cap = rt_st6->cu.cuStreamGetCaptureInfo_v2;
+                g_st_w31d_end_cap_mode = 2;
+                g_st_w31d_end_cap_calls = 0;
+                g_st_w31d_cap_info_status = 1;
+                rt_st6->cu.cuStreamEndCapture = st_w31d_mock_end_cap;
+                rt_st6->cu.cuStreamGetCaptureInfo_v2 = st_w31d_mock_get_cap_info;
+                g_st_w31d_synth_free_calls = 0;
+                end_rc6 = rt_cgraph_end(rt_st6, ec, eb, sizeof(eb));
+                stuck6 = rt_st6->cu.capture_stuck;
+                cap6 = rt_st6->cu.is_capturing;
+                pois6 = rt_st6->poisoned;
+                frees6 = g_st_w31d_synth_free_calls;
+                if (g_st_w31d_orig_end_cap) {
+                    CUgraph mg = NULL;
+                    (void)g_st_w31d_orig_end_cap(rt_st6->cu.stream, &mg);
+                    if (mg && rt_st6->cu.cuGraphDestroy) (void)rt_st6->cu.cuGraphDestroy(mg);
+                }
+                ffi_unbind_cuda(rt_st6);
+            }
+            ffi_unlock();
+            st_check(end_rc6 == -1 && strcmp(ec, "ERR_SESSION_POISONED") == 0 &&
+                         stuck6 && cap6 && pois6 && frees6 == 0,
+                     "W31D M1 stuck UNJOINED(904) sets capture_stuck/poisoned with 0 cuMemFree_v2");
+            st_check(alien_ml_ffi_destroy(st6) == RT_FFI_OK && g_st_w31d_synth_free_calls == 0,
+                     "W31D M1 stuck UNJOINED(904) teardown skips all cuMemFree_v2 with 0 host leaks");
+        }
+
+        /* F3: Clean UNJOINED (904) (cleanup clears side stream to cap_after=0): !capture_stuck,
+         * !is_capturing, !poisoned, and all private_ws blocks freed cleanly. */
+        RtFfiState *st7 = alien_ml_ffi_create("cuda", 0);
+        st_check(st7 != NULL, "W31D M1 clean UNJOINED create session");
+        if (st7) {
+            RtState *rt_st7 = NULL;
+            RtPagedAttnState *pa7 = NULL;
+            RtKvQuantState *kv7 = NULL;
+            ffi_lock();
+            rt_st7 = st_w31d_find_rt(st7);
+            st_w31d_track_reset(rt_st7);
+            if (rt_st7) {
+                g_st_w31d_orig_alloc = rt_st7->cu.cuMemAlloc_v2;
+                g_st_w31d_orig_free = rt_st7->cu.cuMemFree_v2;
+                rt_st7->cu.cuMemAlloc_v2 = st_w31d_mem_alloc;
+                rt_st7->cu.cuMemFree_v2 = st_w31d_mem_free;
+                if (ffi_bind_cuda(rt_st7) == RT_FFI_OK) {
+                    pa7 = rt_pa_ensure(rt_st7, ec, eb, sizeof(eb));
+                    kv7 = rt_kvq_ensure(rt_st7, ec, eb, sizeof(eb));
+                    ffi_unbind_cuda(rt_st7);
+                }
+            }
+            ffi_unlock();
+            st_check(rt_st7 != NULL && pa7 != NULL && kv7 != NULL &&
+                         st_rpc(st7, "V1 1 CGRAPH_BEGIN", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                         strncmp(resp, "OK ", 3) == 0,
+                     "W31D M1 clean UNJOINED CGRAPH_BEGIN");
+            int end_rc7 = 0;
+            bool stuck7 = true, cap7 = true, pois7 = true;
+            CUdeviceptr p7_pa = 0, p7_kv = 0;
+            ec[0] = '\0'; eb[0] = '\0';
+            ffi_lock();
+            if (rt_st7 && pa7 && kv7 && ffi_bind_cuda(rt_st7) == RT_FFI_OK) {
+                p7_pa = rt_pa_ensure_ws(rt_st7, pa7, 65536u, ec, eb, sizeof(eb));
+                p7_kv = rt_kvq_ensure_ws(rt_st7, kv7, 65536u, ec, eb, sizeof(eb));
+                g_st_w31d_orig_end_cap = rt_st7->cu.cuStreamEndCapture;
+                g_st_w31d_orig_get_cap = rt_st7->cu.cuStreamGetCaptureInfo_v2;
+                g_st_w31d_end_cap_mode = 3;
+                g_st_w31d_end_cap_calls = 0;
+                g_st_w31d_cap_info_status = 1;
+                rt_st7->cu.cuStreamEndCapture = st_w31d_mock_end_cap;
+                rt_st7->cu.cuStreamGetCaptureInfo_v2 = st_w31d_mock_get_cap_info;
+                end_rc7 = rt_cgraph_end(rt_st7, ec, eb, sizeof(eb));
+                rt_st7->cu.cuStreamEndCapture = g_st_w31d_orig_end_cap;
+                rt_st7->cu.cuStreamGetCaptureInfo_v2 = g_st_w31d_orig_get_cap;
+                stuck7 = rt_st7->cu.capture_stuck;
+                cap7 = rt_st7->cu.is_capturing;
+                pois7 = rt_st7->poisoned;
+                ffi_unbind_cuda(rt_st7);
+            }
+            ffi_unlock();
+            st_check(p7_pa != 0 && p7_kv != 0 && end_rc7 == -1 && strcmp(ec, "ERR_CUDA") == 0 &&
+                         !stuck7 && !cap7 && !pois7 && g_st_w31d_live_allocs == 0 && g_st_w31d_double_frees == 0,
+                     "W31D M1 clean UNJOINED(904) clears is_capturing/capture_stuck, stays !poisoned, frees blocks");
+            st_check(alien_ml_ffi_destroy(st7) == RT_FFI_OK && g_st_w31d_live_allocs == 0 && g_st_w31d_double_frees == 0,
+                     "W31D M1 clean UNJOINED(904) session destroy clean");
+        }
+    }
+
+    /* --- Part G (deferred-free agreement): Distributed CGRAPH_END agreement on deferred-free failure --- */
+    {
+        RtFfiState *st8 = alien_ml_ffi_create("cuda", 0);
+        st_check(st8 != NULL, "W31D M3 distributed CGRAPH_END drain-fail create session");
+        if (st8) {
+            RtState *rt_st8 = NULL;
+            RtPagedAttnState *pa8 = NULL;
+            RtKvQuantState *kv8 = NULL;
+            ffi_lock();
+            rt_st8 = st_w31d_find_rt(st8);
+            st_w31d_track_reset(rt_st8);
+            if (rt_st8) {
+                g_st_w31d_orig_alloc = rt_st8->cu.cuMemAlloc_v2;
+                g_st_w31d_orig_free = rt_st8->cu.cuMemFree_v2;
+                rt_st8->cu.cuMemAlloc_v2 = st_w31d_mem_alloc;
+                rt_st8->cu.cuMemFree_v2 = st_w31d_mem_free;
+                if (ffi_bind_cuda(rt_st8) == RT_FFI_OK) {
+                    pa8 = rt_pa_ensure(rt_st8, ec, eb, sizeof(eb));
+                    kv8 = rt_kvq_ensure(rt_st8, ec, eb, sizeof(eb));
+                    ffi_unbind_cuda(rt_st8);
+                }
+            }
+            ffi_unlock();
+            /* Graph A with 2 private_ws blocks. */
+            st_check(rt_st8 != NULL && pa8 != NULL && kv8 != NULL &&
+                         st_rpc(st8, "V1 1 CGRAPH_BEGIN", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                         strncmp(resp, "OK ", 3) == 0,
+                     "W31D M3 CGRAPH_BEGIN A");
+            CUdeviceptr da_pa = 0, da_kv = 0, db_pa = 0;
+            ffi_lock();
+            if (rt_st8 && pa8 && kv8 && ffi_bind_cuda(rt_st8) == RT_FFI_OK) {
+                da_pa = rt_pa_ensure_ws(rt_st8, pa8, 65536u, ec, eb, sizeof(eb));
+                da_kv = rt_kvq_ensure_ws(rt_st8, kv8, 65536u, ec, eb, sizeof(eb));
+                ffi_unbind_cuda(rt_st8);
+            }
+            ffi_unlock();
+            int gid_8a = 0;
+            st_check(da_pa != 0 && da_kv != 0 &&
+                         st_rpc(st8, "V1 1 CGRAPH_END", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                         sscanf(resp, "OK %*s %d", &gid_8a) == 1 && gid_8a > 0,
+                     "W31D M3 CGRAPH_END A");
+
+            /* Capture Graph B, defer Graph A mid-capture, declare distributed group 0 (graph_seq=42),
+             * inject withholding cuMemFree_v2 failure on da_kv, and call rt_cgraph_end directly. */
+            st_check(st_rpc(st8, "V1 1 CGRAPH_BEGIN", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                         strncmp(resp, "OK ", 3) == 0,
+                     "W31D M3 CGRAPH_BEGIN B");
+            ffi_lock();
+            if (rt_st8 && pa8 && ffi_bind_cuda(rt_st8) == RT_FFI_OK) {
+                db_pa = rt_pa_ensure_ws(rt_st8, pa8, 65536u, ec, eb, sizeof(eb));
+                ffi_unbind_cuda(rt_st8);
+            }
+            ffi_unlock();
+            st_check(db_pa != 0 && alien_ml_ffi_cgraph_free(st8, (int32_t)gid_8a) == RT_FFI_OK,
+                     "W31D M3 deferred Graph A mid-capture of Graph B");
+
+            int end_rc8 = 0, b_slot = 0;
+            int64_t seq_after = -1;
+            bool pois8 = false, b_discarded = false, healthy_freed = false;
+            int kv_calls_after_end = -1;
+            ec[0] = '\0'; eb[0] = '\0';
+            ffi_lock();
+            if (rt_st8 && ffi_bind_cuda(rt_st8) == RT_FFI_OK) {
+                const void *saved_owner = g_rt_reg_owner;
+                RtDistGroup saved_pg = g_dist_groups[0];
+                RtDistGraphPending saved_pend = g_dg_pending;
+                b_slot = rt_st8->cu.capturing_gid;
+                RtDistGraph saved_dg = g_dgraph[b_slot];
+
+                g_rt_reg_owner = rt_st8;
+                memset(&g_dist_groups[0], 0, sizeof(g_dist_groups[0]));
+                g_dist_groups[0].active = true;
+                g_dist_groups[0].is_nccl = true;
+                g_dist_groups[0].owner = rt_st8;
+                g_dist_groups[0].world_size = 1;
+                g_dist_groups[0].rank = 0;
+                g_dist_groups[0].nccl_comm = (ncclComm_t)(uintptr_t)0x1;
+                g_dist_groups[0].graph_seq = 42;
+                rt_dist_graph_declare(b_slot, 0);
+
+                g_st_w31d_fail_free_ptr = da_kv;
+                g_st_w31d_withhold_free = true;
+                end_rc8 = rt_cgraph_end(rt_st8, ec, eb, sizeof(eb));
+                seq_after = g_dist_groups[0].graph_seq;
+                pois8 = rt_st8->poisoned;
+                b_discarded = !rt_st8->cgraphs[b_slot].in_use;
+                healthy_freed = (st_w31d_free_calls(da_pa) == 1 && !st_w31d_is_live(da_pa) &&
+                                 st_w31d_free_calls(db_pa) == 1 && !st_w31d_is_live(db_pa));
+                kv_calls_after_end = st_w31d_free_calls(da_kv);
+
+                g_dgraph[b_slot] = saved_dg;
+                g_dg_pending = saved_pend;
+                g_dist_groups[0] = saved_pg;
+                g_rt_reg_owner = saved_owner;
+                ffi_unbind_cuda(rt_st8);
+            }
+            ffi_unlock();
+            st_check(end_rc8 == -1 && strcmp(ec, "ERR_SESSION_POISONED") == 0 &&
+                         pois8 && seq_after == 42 && b_discarded && healthy_freed && kv_calls_after_end == 1,
+                     "W31D M3+L2b deferred drain fail aborts distributed CGRAPH_END (graph_seq==42), poisons session, discards B, frees healthy siblings");
+            st_check(alien_ml_ffi_destroy(st8) == RT_FFI_OK && st_w31d_free_calls(da_kv) == 1 &&
+                         g_st_w31d_double_frees == 0,
+                     "W31D M3 failed deferred pointer never retried through session teardown");
+        }
+    }
+
+    /* --- Part H (capture-scratch isolation): Production rt_lora_qlora dispatch on two streams
+     * + restore-mode poison aborts without falling through to SIMT --- */
+    {
+        RtFfiState *st9 = alien_ml_ffi_create("cuda", 0);
+        st_check(st9 != NULL, "W31D L1+L6 production rt_lora_qlora create session");
+        if (st9) {
+            RtState *rt_st9 = NULL;
+            ffi_lock();
+            rt_st9 = st_w31d_find_rt(st9);
+            st_w31d_track_reset(rt_st9);
+            if (rt_st9) {
+                g_st_w31d_orig_alloc = rt_st9->cu.cuMemAlloc_v2;
+                g_st_w31d_orig_free = rt_st9->cu.cuMemFree_v2;
+                g_st_w31d_orig_exch_mode = rt_st9->cu.cuThreadExchangeStreamCaptureMode;
+                rt_st9->cu.cuMemAlloc_v2 = st_w31d_mem_alloc;
+                rt_st9->cu.cuMemFree_v2 = st_w31d_mem_free;
+            }
+            ffi_unlock();
+            int sid_l1 = 0, sid_l2 = 0, ev_lf = 0, ev_lj = 0;
+            st_check(rt_st9 != NULL &&
+                         st_rpc(st9, "V1 1 STREAM_CREATE 0", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                         sscanf(resp, "OK %*s %d", &sid_l1) == 1 && sid_l1 > 0 &&
+                         st_rpc(st9, "V1 1 STREAM_CREATE 0", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                         sscanf(resp, "OK %*s %d", &sid_l2) == 1 && sid_l2 > 0 && sid_l2 != sid_l1 &&
+                         st_rpc(st9, "V1 1 EVENT_CREATE 0", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                         sscanf(resp, "OK %*s %d", &ev_lf) == 1 && ev_lf > 0 &&
+                         st_rpc(st9, "V1 1 EVENT_CREATE 0", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                         sscanf(resp, "OK %*s %d", &ev_lj) == 1 && ev_lj > 0,
+                     "W31D L1+L6 created streams & events for production rt_lora_qlora test");
+
+            /* Allocate 8 distinct CUDA slots matching M=16, N=32, K=32, group=32, rank=8, BF16. */
+            uint64_t hl[8] = {0};
+            const char *l_alloc_cmds[8] = {
+                "V1 1 ALLOC bf16 512", /* x: M*K */
+                "V1 1 ALLOC u32 128",  /* w: N*K/8 */
+                "V1 1 ALLOC f32 32",   /* s: N*groups */
+                "V1 1 ALLOC f32 32",   /* z: N*groups */
+                "V1 1 ALLOC bf16 256", /* a: r*K */
+                "V1 1 ALLOC bf16 256", /* b: N*r */
+                "V1 1 ALLOC f32 128",  /* h: M*r */
+                "V1 1 ALLOC bf16 512"  /* y: M*N */
+            };
+            bool allocs_ok = true;
+            for (int li = 0; li < 8; ++li) {
+                if (st_rpc(st9, l_alloc_cmds[li], resp, sizeof(resp), &rlen) != RT_FFI_OK ||
+                    sscanf(resp, "OK %*s %" SCNu64, &hl[li]) != 1 || hl[li] == 0) {
+                    allocs_ok = false;
+                }
+            }
+            st_check(allocs_ok, "W31D L1+L6 allocated 8 QLoRA device tensor slots");
+
+            char hbuf[8][32];
+            for (int li = 0; li < 8; ++li) snprintf(hbuf[li], sizeof(hbuf[li]), "%" PRIu64, hl[li]);
+            char *qlora_args[14] = {
+                hbuf[0], hbuf[1], hbuf[2], hbuf[3], hbuf[4], hbuf[5], hbuf[6], hbuf[7],
+                "16", "32", "32", "32", "8", "1.0"
+            };
+
+            snprintf(cmd, sizeof(cmd), "V1 1 STREAM_SET %d", sid_l1);
+            st_check(st_rpc(st9, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK && strncmp(resp, "OK ", 3) == 0,
+                     "W31D L1+L6 STREAM_SET sid_l1");
+            st_check(st_rpc(st9, "V1 1 CGRAPH_BEGIN", resp, sizeof(resp), &rlen) == RT_FFI_OK && strncmp(resp, "OK ", 3) == 0,
+                     "W31D L1+L6 CGRAPH_BEGIN");
+
+            CUstream ls1 = NULL, ls2 = NULL;
+            CUdeviceptr sc_s1 = 0, gm_s1 = 0, sc_s2 = 0, gm_s2 = 0, sc_s1_again = 0;
+            int rc_s1 = 0, rc_s2 = 0, rc_s1_again = 0, rc_pois = 0;
+            int simt_after_pois = -1, lora_tbl_cnt = -1;
+            CUstream tbl_s0 = NULL, tbl_s1 = NULL;
+            bool pois9 = false;
+            char ec_p[64] = {0}, eb_p[256] = {0};
+
+            /* Capture stream handles for sid_l1 and sid_l2 and invoke production rt_lora_qlora. */
+            ffi_lock();
+            if (rt_st9 && ffi_bind_cuda(rt_st9) == RT_FFI_OK) {
+                RtCudaStreamsState *ss9 = (RtCudaStreamsState *)rt_st9->streams_state;
+                ls1 = rt_st9->cu.stream;
+                ls2 = (ss9 && sid_l2 > 0 && sid_l2 < RT_MAX_STREAMS) ? ss9->streams[sid_l2] : NULL;
+
+                CublasApi saved_cb = rt_st9->cublas;
+                struct RtCublasLt *saved_lt = rt_st9->cublaslt;
+                CUmodule saved_lmod0 = rt_st9->cu.lora_mod[0];
+                CUfunction saved_lfn[RT_LORA_FN_COUNT];
+                memcpy(saved_lfn, rt_st9->cu.lora_fn, sizeof(saved_lfn));
+                CUresult (*saved_launch)(CUfunction, unsigned int, unsigned int, unsigned int,
+                                         unsigned int, unsigned int, unsigned int,
+                                         unsigned int, CUstream, void **, void **) = rt_st9->cu.cuLaunchKernel;
+
+                struct RtCublasLt mock_lt;
+                memset(&mock_lt, 0, sizeof(mock_lt));
+                mock_lt.spare_graph_ws[0] = (CUdeviceptr)0xA10000ULL;
+                mock_lt.spare_graph_ws[1] = (CUdeviceptr)0xA20000ULL;
+                mock_lt.spare_graph_ws[2] = (CUdeviceptr)0xA30000ULL;
+                mock_lt.n_spare_graph_ws = 3;
+
+                memset(&rt_st9->cublas, 0, sizeof(rt_st9->cublas));
+                rt_st9->cublas.loaded = true;
+                rt_st9->cublas.handle = (cublasHandle_t)(uintptr_t)0xC0B1A5ULL;
+                rt_st9->cublas.cublasSetMathMode = st_w31d_mock_set_math;
+                rt_st9->cublas.cublasSetWorkspace_v2 = st_w31d_mock_set_ws;
+                rt_st9->cublas.cublasGemmEx = st_w31d_mock_gemm_ex;
+                rt_st9->cublas.ws[0].stream = ls1;
+                rt_st9->cublas.ws[0].ptr = (CUdeviceptr)0xB10000ULL;
+                rt_st9->cublas.ws[1].stream = ls2;
+                rt_st9->cublas.ws[1].ptr = (CUdeviceptr)0xB20000ULL;
+                CUstream ls3 = (CUstream)(uintptr_t)0x993300ULL;
+                rt_st9->cublas.ws[2].stream = ls3;
+                rt_st9->cublas.ws[2].ptr = (CUdeviceptr)0xB30000ULL;
+                rt_st9->cublas.n_ws = 3;
+                rt_st9->cublaslt = &mock_lt;
+
+                rt_st9->cu.lora_mod[0] = (CUmodule)(uintptr_t)0x1;
+                for (int fi = 0; fi < RT_LORA_FN_COUNT; ++fi) {
+                    rt_st9->cu.lora_fn[fi] = (CUfunction)(uintptr_t)(0x500 + fi);
+                }
+                g_st_w31d_lora_fn_dequant = rt_st9->cu.lora_fn[RT_LORA_DEQUANT_FN];
+                g_st_w31d_lora_fn_project = rt_st9->cu.lora_fn[RT_LORA_PROJECT_FN];
+                g_st_w31d_lora_fn_linear = rt_st9->cu.lora_fn[RT_LORA_LINEAR_FN];
+                rt_st9->cu.cuLaunchKernel = st_w31d_mock_lora_launch;
+
+                /* Call 1 on ls1 */
+                g_st_w31d_lora_dequant_scratch = 0;
+                g_st_w31d_lora_gemm_scratch = 0;
+                g_st_w31d_lora_gemm_calls = 0;
+                g_st_w31d_lora_simt_launches = 0;
+                g_st_w31d_lora_tc_launches = 0;
+                rc_s1 = rt_lora_qlora(rt_st9, qlora_args, 14, false, ec, eb, sizeof(eb));
+                sc_s1 = g_st_w31d_lora_dequant_scratch;
+                gm_s1 = g_st_w31d_lora_gemm_scratch;
+
+                /* Call 2 on ls2 */
+                rt_st9->cu.stream = ls2;
+                g_st_w31d_lora_dequant_scratch = 0;
+                g_st_w31d_lora_gemm_scratch = 0;
+                g_st_w31d_lora_gemm_calls = 0;
+                rc_s2 = rt_lora_qlora(rt_st9, qlora_args, 14, false, ec, eb, sizeof(eb));
+                sc_s2 = g_st_w31d_lora_dequant_scratch;
+                gm_s2 = g_st_w31d_lora_gemm_scratch;
+
+                /* Call 3 back on ls1: must reuse sc_s1! */
+                rt_st9->cu.stream = ls1;
+                g_st_w31d_lora_dequant_scratch = 0;
+                g_st_w31d_lora_gemm_calls = 0;
+                rc_s1_again = rt_lora_qlora(rt_st9, qlora_args, 14, false, ec, eb, sizeof(eb));
+                sc_s1_again = g_st_w31d_lora_dequant_scratch;
+
+                int cg9 = rt_st9->cu.capturing_gid;
+                lora_tbl_cnt = rt_st9->cgraphs[cg9].lora_ws.count;
+                tbl_s0 = rt_st9->cgraphs[cg9].lora_ws.entries[0].stream;
+                tbl_s1 = rt_st9->cgraphs[cg9].lora_ws.entries[1].stream;
+
+                /* Call 4 on ls3 with injected restore-mode failure: must return -1, ERR_SESSION_POISONED,
+                 * st->poisoned == true, and 0 SIMT fallback kernel launches! */
+                rt_st9->cu.stream = ls3;
+                rt_st9->cu.cuThreadExchangeStreamCaptureMode = st_w31d_exch_mode;
+                g_st_w31d_exch_calls = 0;
+                g_st_w31d_exch_fail_on = 2;
+                g_st_w31d_lora_simt_launches = 0;
+                rc_pois = rt_lora_qlora(rt_st9, qlora_args, 14, false, ec_p, eb_p, sizeof(eb_p));
+                rt_st9->cu.cuThreadExchangeStreamCaptureMode = g_st_w31d_orig_exch_mode;
+                simt_after_pois = g_st_w31d_lora_simt_launches;
+                pois9 = rt_st9->poisoned;
+
+                /* Restore stream & mocked state before teardown. */
+                rt_st9->cu.stream = ls1;
+                rt_st9->cublas = saved_cb;
+                rt_st9->cublaslt = saved_lt;
+                rt_st9->cu.lora_mod[0] = saved_lmod0;
+                memcpy(rt_st9->cu.lora_fn, saved_lfn, sizeof(saved_lfn));
+                rt_st9->cu.cuLaunchKernel = saved_launch;
+                ffi_unbind_cuda(rt_st9);
+            }
+            ffi_unlock();
+            st_check(ls1 != NULL && ls2 != NULL && ls1 != ls2 &&
+                         rc_s1 > 0 && rc_s2 > 0 && rc_s1_again > 0 &&
+                         lora_tbl_cnt == 2 && tbl_s0 == ls1 && tbl_s1 == ls2 &&
+                         sc_s1 != 0 && sc_s2 != 0 && sc_s1 != sc_s2 &&
+                         gm_s1 == sc_s1 && gm_s2 == sc_s2 && sc_s1_again == sc_s1 &&
+                         g_st_w31d_lora_tc_launches > 0 && g_st_w31d_lora_last_ws == (CUdeviceptr)0xB10000ULL,
+                     "W31D L1+L6 production rt_lora_qlora keys lora_ws by real stream (s1!=s2), launches TC on disjoint scratch, reuses s1");
+            st_check(rc_pois == -1 && strcmp(ec_p, "ERR_SESSION_POISONED") == 0 &&
+                         pois9 && simt_after_pois == 0,
+                     "W31D Part-H production rt_lora_qlora aborts with ERR_SESSION_POISONED and 0 SIMT launches on restore-mode poison");
+            st_check(alien_ml_ffi_destroy(st9) == RT_FFI_OK && g_st_w31d_live_allocs == 0 && g_st_w31d_double_frees == 0,
+                     "W31D L1+L6 production rt_lora_qlora session destroy clean (0 leaks, 0 double-frees)");
+        }
+    }
+
+    /* --- Part I (R5 seals & mutant killers: M09, M13, M14, M15, M19, M20, M21, M26, M27) --- */
+    {
+        /* I1 (unjoined default stream): 904 with unjoined ss->default_stream (sid=0) +
+         * rt_streams_rejoin_captured default_stream pin + n==0 fail-closed pin. */
+        RtFfiState *st10 = alien_ml_ffi_create("cuda", 0);
+        st_check(st10 != NULL, "W31D R5-I1 default_stream 904 create session");
+        if (st10) {
+            RtState *rt10 = NULL;
+            RtPagedAttnState *pa10 = NULL;
+            ffi_lock();
+            rt10 = st_w31d_find_rt(st10);
+            g_st_w31d_synth_next = 0;
+            g_st_w31d_synth_free_calls = 0;
+            if (rt10) {
+                rt10->cu.cuMemAlloc_v2 = st_w31d_synth_alloc;
+                rt10->cu.cuMemFree_v2 = st_w31d_synth_free;
+                if (ffi_bind_cuda(rt10) == RT_FFI_OK) {
+                    pa10 = rt_pa_ensure(rt10, ec, eb, sizeof(eb));
+                    ffi_unbind_cuda(rt10);
+                }
+            }
+            ffi_unlock();
+            int sid10 = 0, ev10 = 0;
+            st_check(rt10 != NULL && pa10 != NULL &&
+                         st_rpc(st10, "V1 1 STREAM_CREATE 0", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                         sscanf(resp, "OK %*s %d", &sid10) == 1 && sid10 > 0 &&
+                         st_rpc(st10, "V1 1 EVENT_CREATE 0", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                         sscanf(resp, "OK %*s %d", &ev10) == 1 && ev10 > 0,
+                     "W31D R5-I1 created sid10 and ev10");
+            snprintf(cmd, sizeof(cmd), "V1 1 STREAM_SET %d", sid10);
+            st_check(st_rpc(st10, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK && strncmp(resp, "OK ", 3) == 0,
+                     "W31D R5-I1 STREAM_SET sid10");
+            st_check(st_rpc(st10, "V1 1 CGRAPH_BEGIN", resp, sizeof(resp), &rlen) == RT_FFI_OK && strncmp(resp, "OK ", 3) == 0,
+                     "W31D R5-I1 CGRAPH_BEGIN on sid10");
+            snprintf(cmd, sizeof(cmd), "V1 1 EVENT_RECORD %d %d", ev10, sid10);
+            st_check(st_rpc(st10, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK && strncmp(resp, "OK ", 3) == 0,
+                     "W31D R5-I1 EVENT_RECORD ev10 on sid10");
+            snprintf(cmd, sizeof(cmd), "V1 1 STREAM_WAIT_EVENT 0 %d", ev10);
+            st_check(st_rpc(st10, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK && strncmp(resp, "OK ", 3) == 0,
+                     "W31D R5-I1 STREAM_WAIT_EVENT default_stream(0) on ev10");
+            st_check(st_rpc(st10, "V1 1 STREAM_CAP_SET 0", resp, sizeof(resp), &rlen) == RT_FFI_OK && strncmp(resp, "OK ", 3) == 0,
+                     "W31D R5-I1 STREAM_CAP_SET 0");
+            snprintf(cmd, sizeof(cmd), "V1 1 STREAM_CAP_SET %d", sid10);
+            st_check(st_rpc(st10, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK && strncmp(resp, "OK ", 3) == 0,
+                     "W31D R5-I1 STREAM_CAP_SET back to sid10");
+
+            bool rejoin_saw_default = false, n0_fail_closed = false;
+            int end_rc10 = 0, cap_st10 = 0, frees10 = -1;
+            bool stuck10 = false, is_cap10 = false, pois10 = false;
+            ec[0] = '\0'; eb[0] = '\0';
+            ffi_lock();
+            if (rt10 && pa10 && ffi_bind_cuda(rt10) == RT_FFI_OK) {
+                (void)rt_pa_ensure_ws(rt10, pa10, 65536u, ec, eb, sizeof(eb));
+                RtCudaStreamsState *ss10 = (RtCudaStreamsState *)rt10->streams_state;
+                /* Pin 1a: rt_streams_rejoin_captured MUST rejoin ss->default_stream when origin == sid10. */
+                g_st_w31d_n_rejoined = 0;
+                g_st_w31d_orig_ev_record = rt10->cu.cuEventRecord;
+                rt10->cu.cuEventRecord = st_w31d_mock_event_record_rejoin;
+                rt_streams_rejoin_captured(rt10);
+                rt10->cu.cuEventRecord = g_st_w31d_orig_ev_record;
+                for (int ri = 0; ss10 && ri < g_st_w31d_n_rejoined; ++ri) {
+                    if (g_st_w31d_rejoined_streams[ri] == ss10->default_stream) rejoin_saw_default = true;
+                }
+                /* Pin 2 (I2): rt_streams_cleanup_unjoined(st, NULL) with 0 inspectable streams fails closed. */
+                {
+                    CUresult (*sv_get_cap)(CUstream, int *, uint64_t *, void **, void *const **, size_t *) =
+                        rt10->cu.cuStreamGetCaptureInfo_v2;
+                    void *sv_ss = rt10->streams_state;
+                    CUstream sv_s = rt10->cu.stream;
+                    CUstream sv_aux = rt10->cu.aux_stream;
+                    CUstream sv_nv = rt10->cu.nvfp4_aux_stream;
+                    g_st_w31d_cap_info_rc = CUDA_SUCCESS;
+                    g_st_w31d_cap_stuck_stream = NULL;
+                    g_st_w31d_cap_info_status = 0;
+                    rt10->cu.cuStreamGetCaptureInfo_v2 = st_w31d_mock_get_cap_info;
+                    rt10->streams_state = NULL;
+                    rt10->cu.stream = NULL;
+                    rt10->cu.aux_stream = NULL;
+                    rt10->cu.nvfp4_aux_stream = NULL;
+                    n0_fail_closed = rt_streams_cleanup_unjoined(rt10, NULL);
+                    rt10->cu.cuStreamGetCaptureInfo_v2 = sv_get_cap;
+                    rt10->streams_state = sv_ss;
+                    rt10->cu.stream = sv_s;
+                    rt10->cu.aux_stream = sv_aux;
+                    rt10->cu.nvfp4_aux_stream = sv_nv;
+                }
+                /* Pin 1b: 904 with cap_st(default_stream)==1 and cap_st(origin)==0 MUST fail closed. */
+                g_st_w31d_orig_end_cap = rt10->cu.cuStreamEndCapture;
+                g_st_w31d_orig_get_cap = rt10->cu.cuStreamGetCaptureInfo_v2;
+                g_st_w31d_end_cap_mode = 2;
+                g_st_w31d_end_cap_calls = 0;
+                g_st_w31d_cap_info_rc = CUDA_SUCCESS;
+                g_st_w31d_cap_stuck_stream = ss10 ? ss10->default_stream : NULL;
+                rt10->cu.cuStreamEndCapture = st_w31d_mock_end_cap;
+                rt10->cu.cuStreamGetCaptureInfo_v2 = st_w31d_mock_get_cap_info;
+                g_st_w31d_synth_free_calls = 0;
+                end_rc10 = rt_cgraph_end(rt10, ec, eb, sizeof(eb));
+                stuck10 = rt10->cu.capture_stuck;
+                is_cap10 = rt10->cu.is_capturing;
+                pois10 = rt10->poisoned;
+                cap_st10 = rt_cuda_capture_state(rt10);
+                frees10 = g_st_w31d_synth_free_calls;
+                g_st_w31d_cap_stuck_stream = NULL;
+                if (g_st_w31d_orig_end_cap) {
+                    CUgraph mg = NULL;
+                    (void)g_st_w31d_orig_end_cap(rt10->cu.stream, &mg);
+                    if (mg && rt10->cu.cuGraphDestroy) (void)rt10->cu.cuGraphDestroy(mg);
+                }
+                ffi_unbind_cuda(rt10);
+            }
+            ffi_unlock();
+            st_check(rejoin_saw_default && n0_fail_closed,
+                     "W31D R5-I1/I2 rt_streams_rejoin_captured rejoins default_stream and cleanup_unjoined(n==0) fails closed");
+            st_check(end_rc10 == -1 && is_cap10 && stuck10 && pois10 && cap_st10 == 1 && frees10 == 0,
+                     "W31D R5-I1 904 with unjoined default_stream(sid=0) sets capture_stuck/is_capturing/poisoned, 0 frees");
+            st_check(alien_ml_ffi_destroy(st10) == RT_FFI_OK && g_st_w31d_synth_free_calls == 0,
+                     "W31D R5-I1 default_stream stuck teardown invokes 0 cuMemFree_v2");
+        }
+
+        /* I3 (M13, M14, M15): UNJOINED(904) with aux_stream capturing, cuStreamGetCaptureInfo_v2
+         * error, and cuStreamGetCaptureInfo_v2 == NULL all fail closed with 0 frees. */
+        for (int m_case = 0; m_case < 3; ++m_case) {
+            RtFfiState *st11 = alien_ml_ffi_create("cuda", 0);
+            st_check(st11 != NULL, "W31D R5-I3 M13/M14/M15 create session");
+            if (!st11) continue;
+            RtState *rt11 = NULL;
+            RtPagedAttnState *pa11 = NULL;
+            ffi_lock();
+            rt11 = st_w31d_find_rt(st11);
+            g_st_w31d_synth_next = 0;
+            g_st_w31d_synth_free_calls = 0;
+            if (rt11) {
+                rt11->cu.cuMemAlloc_v2 = st_w31d_synth_alloc;
+                rt11->cu.cuMemFree_v2 = st_w31d_synth_free;
+                if (ffi_bind_cuda(rt11) == RT_FFI_OK) {
+                    pa11 = rt_pa_ensure(rt11, ec, eb, sizeof(eb));
+                    if (m_case == 0 && rt11->cu.cuStreamCreate) {
+                        (void)rt11->cu.cuStreamCreate(&rt11->cu.aux_stream, 1u);
+                    }
+                    ffi_unbind_cuda(rt11);
+                }
+            }
+            ffi_unlock();
+            st_check(rt11 != NULL && pa11 != NULL &&
+                         st_rpc(st11, "V1 1 CGRAPH_BEGIN", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                         strncmp(resp, "OK ", 3) == 0,
+                     "W31D R5-I3 CGRAPH_BEGIN");
+            int end_rc11 = 0, frees11 = -1;
+            bool stuck11 = false, is_cap11 = false, pois11 = false;
+            ec[0] = '\0'; eb[0] = '\0';
+            ffi_lock();
+            if (rt11 && pa11 && ffi_bind_cuda(rt11) == RT_FFI_OK) {
+                (void)rt_pa_ensure_ws(rt11, pa11, 65536u, ec, eb, sizeof(eb));
+                g_st_w31d_orig_end_cap = rt11->cu.cuStreamEndCapture;
+                g_st_w31d_orig_get_cap = rt11->cu.cuStreamGetCaptureInfo_v2;
+                g_st_w31d_end_cap_mode = 2;
+                g_st_w31d_end_cap_calls = 0;
+                g_st_w31d_cap_stuck_stream = (m_case == 0) ? rt11->cu.aux_stream : NULL;
+                g_st_w31d_cap_info_rc = (m_case == 1) ? (CUresult)999 : CUDA_SUCCESS;
+                g_st_w31d_cap_info_status = 0;
+                rt11->cu.cuStreamEndCapture = st_w31d_mock_end_cap;
+                rt11->cu.cuStreamGetCaptureInfo_v2 = (m_case == 2) ? NULL : st_w31d_mock_get_cap_info;
+                g_st_w31d_synth_free_calls = 0;
+                end_rc11 = rt_cgraph_end(rt11, ec, eb, sizeof(eb));
+                stuck11 = rt11->cu.capture_stuck;
+                is_cap11 = rt11->cu.is_capturing;
+                pois11 = rt11->poisoned;
+                frees11 = g_st_w31d_synth_free_calls;
+                g_st_w31d_cap_stuck_stream = NULL;
+                g_st_w31d_cap_info_rc = CUDA_SUCCESS;
+                if (g_st_w31d_orig_end_cap) {
+                    CUgraph mg = NULL;
+                    (void)g_st_w31d_orig_end_cap(rt11->cu.stream, &mg);
+                    if (mg && rt11->cu.cuGraphDestroy) (void)rt11->cu.cuGraphDestroy(mg);
+                }
+                ffi_unbind_cuda(rt11);
+            }
+            ffi_unlock();
+            st_check(end_rc11 == -1 && stuck11 && is_cap11 && pois11 && frees11 == 0,
+                     m_case == 0 ? "W31D R5-I3 M13 UNJOINED with aux_stream still capturing fails closed (0 frees)"
+                                 : (m_case == 1 ? "W31D R5-I3 M14 UNJOINED with cuStreamGetCaptureInfo_v2 error fails closed (0 frees)"
+                                                : "W31D R5-I3 M15 UNJOINED with cuStreamGetCaptureInfo_v2==NULL fails closed (0 frees)"));
+            st_check(alien_ml_ffi_destroy(st11) == RT_FFI_OK && g_st_w31d_synth_free_calls == 0,
+                     "W31D R5-I3 M13/M14/M15 stuck teardown invokes 0 cuMemFree_v2");
+        }
+
+        /* I4 (M27): Direct rt_cgraph_abort_capture on WRONG_THREAD (908) fails closed with 0 frees. */
+        {
+            RtFfiState *st12 = alien_ml_ffi_create("cuda", 0);
+            st_check(st12 != NULL, "W31D R5-I4 M27 abort WRONG_THREAD create session");
+            if (st12) {
+                RtState *rt12 = NULL;
+                RtPagedAttnState *pa12 = NULL;
+                ffi_lock();
+                rt12 = st_w31d_find_rt(st12);
+                g_st_w31d_synth_next = 0;
+                g_st_w31d_synth_free_calls = 0;
+                if (rt12) {
+                    rt12->cu.cuMemAlloc_v2 = st_w31d_synth_alloc;
+                    rt12->cu.cuMemFree_v2 = st_w31d_synth_free;
+                    if (ffi_bind_cuda(rt12) == RT_FFI_OK) {
+                        pa12 = rt_pa_ensure(rt12, ec, eb, sizeof(eb));
+                        ffi_unbind_cuda(rt12);
+                    }
+                }
+                ffi_unlock();
+                st_check(rt12 != NULL && pa12 != NULL &&
+                             st_rpc(st12, "V1 1 CGRAPH_BEGIN", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                             strncmp(resp, "OK ", 3) == 0,
+                         "W31D R5-I4 CGRAPH_BEGIN");
+                bool ab12 = true, stuck12 = false, is_cap12 = false, pois12 = false;
+                int frees12 = -1;
+                ffi_lock();
+                if (rt12 && pa12 && ffi_bind_cuda(rt12) == RT_FFI_OK) {
+                    (void)rt_pa_ensure_ws(rt12, pa12, 65536u, ec, eb, sizeof(eb));
+                    g_st_w31d_orig_end_cap = rt12->cu.cuStreamEndCapture;
+                    g_st_w31d_orig_get_cap = rt12->cu.cuStreamGetCaptureInfo_v2;
+                    g_st_w31d_end_cap_mode = 1;
+                    g_st_w31d_end_cap_calls = 0;
+                    g_st_w31d_cap_stuck_stream = NULL;
+                    g_st_w31d_cap_info_rc = CUDA_SUCCESS;
+                    g_st_w31d_cap_info_status = 1;
+                    rt12->cu.cuStreamEndCapture = st_w31d_mock_end_cap;
+                    rt12->cu.cuStreamGetCaptureInfo_v2 = st_w31d_mock_get_cap_info;
+                    g_st_w31d_synth_free_calls = 0;
+                    ab12 = rt_cgraph_abort_capture(rt12);
+                    stuck12 = rt12->cu.capture_stuck;
+                    is_cap12 = rt12->cu.is_capturing;
+                    pois12 = rt12->poisoned;
+                    frees12 = g_st_w31d_synth_free_calls;
+                    if (g_st_w31d_orig_end_cap) {
+                        CUgraph mg = NULL;
+                        (void)g_st_w31d_orig_end_cap(rt12->cu.stream, &mg);
+                        if (mg && rt12->cu.cuGraphDestroy) (void)rt12->cu.cuGraphDestroy(mg);
+                    }
+                    ffi_unbind_cuda(rt12);
+                }
+                ffi_unlock();
+                st_check(!ab12 && stuck12 && is_cap12 && pois12 && frees12 == 0,
+                         "W31D R5-I4 M27 direct rt_cgraph_abort_capture(WRONG_THREAD 908) returns false, sets stuck/poison, 0 frees");
+                st_check(alien_ml_ffi_destroy(st12) == RT_FFI_OK && g_st_w31d_synth_free_calls == 0,
+                         "W31D R5-I4 M27 teardown invokes 0 cuMemFree_v2");
+            }
+        }
+
+        /* I5 (stuck-capture teardown): Full capture_stuck teardown across cublas, cublaslt,
+         * interact_bmm, colred, streams, lora, cgraphs, and plans invokes 0 cuMemFree_v2 and 0 cuGraphExecDestroy. */
+        {
+            RtFfiState *st13 = alien_ml_ffi_create("cuda", 0);
+            st_check(st13 != NULL, "W31D R5-I5 full capture_stuck teardown create session");
+            if (st13) {
+                int sid13 = 0;
+                st_check(st_rpc(st13, "V1 1 STREAM_CREATE 0", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                             sscanf(resp, "OK %*s %d", &sid13) == 1 && sid13 > 0,
+                         "W31D R5-I5 STREAM_CREATE for streams_state");
+                ffi_lock();
+                RtState *rt13 = st_w31d_find_rt(st13);
+                g_st_w31d_synth_free_calls = 0;
+                g_st_w31d_exec_destroy_calls = 0;
+                if (rt13 && ffi_bind_cuda(rt13) == RT_FFI_OK) {
+                    (void)rt_kvq_ensure(rt13, ec, eb, sizeof(eb));
+                    rt13->cu.cuMemFree_v2 = st_w31d_synth_free;
+                    rt13->cu.cuGraphExecDestroy = st_w31d_synth_exec_destroy;
+                    /* Populate live device handles across all teardown subsystems with non-malloc synthetic addrs. */
+                    rt13->cublas.ws[0].ptr = (CUdeviceptr)0x570C2001ULL;
+                    rt13->cublas.n_ws = 1;
+                    struct RtCublasLt *lt13 = (struct RtCublasLt *)calloc(1, sizeof(*lt13));
+                    if (lt13) {
+                        lt13->spare_graph_ws[0] = (CUdeviceptr)0x570C2002ULL;
+                        lt13->n_spare_graph_ws = 1;
+                        lt13->plan_ws = (CUdeviceptr)0x570C2003ULL;
+                        rt13->cublaslt = lt13;
+                    }
+                    RtInteractBmmState *bs13 = (RtInteractBmmState *)calloc(1, sizeof(*bs13));
+                    if (bs13) {
+                        bs13->scratch_ptr = (CUdeviceptr)0x570C2004ULL;
+                        bs13->scratch_bytes = 4096u;
+                        rt13->cu.interact_bmm = bs13;
+                        rt13->cu.interact_bmm_teardown = rt_cuda_interact_bmm_teardown;
+                    }
+                    rt13->colred_eager_ws = (CUdeviceptr)0x570C2005ULL;
+                    RtCudaStreamsState *ss13 = (RtCudaStreamsState *)rt13->streams_state;
+                    if (ss13) {
+                        ss13->dev_meta[0] = (CUdeviceptr)0x570C2006ULL;
+                        ss13->flat_buf = (CUdeviceptr)0x570C2007ULL;
+                    }
+                    rt13->cu.lora_scratch = (CUdeviceptr)0x570C2008ULL;
+                    rt13->cgraphs[1].in_use = true;
+                    rt13->cgraphs[1].id = 1;
+                    rt13->cgraphs[1].exec = (CUgraphExec)(uintptr_t)0x570C2009ULL;
+                    rt13->live_cgraph_count = 1;
+                    RtCompiledPlan *pl13 = (RtCompiledPlan *)calloc(1, sizeof(*pl13));
+                    if (pl13) {
+                        pl13->id = 1;
+                        pl13->cg_exec = (CUgraphExec)(uintptr_t)0x570C200AULL;
+                        rt13->plans[1] = pl13;
+                    }
+                    RtLlama3Model *m13 = (RtLlama3Model *)calloc(1, sizeof(*m13));
+                    if (m13) {
+                        m13->control = (CUgraphExec)(uintptr_t)0x570C200BULL;
+                        rt13->llama3_model = m13;
+                    }
+                    rt13->cu.is_capturing = true;
+                    rt13->cu.capture_stuck = true;
+                    rt13->poisoned = true;
+                    ffi_unbind_cuda(rt13);
+                }
+                ffi_unlock();
+                st_check(alien_ml_ffi_destroy(st13) == RT_FFI_OK &&
+                             g_st_w31d_synth_free_calls == 0 && g_st_w31d_exec_destroy_calls == 0,
+                         "W31D R5-I5 full capture_stuck teardown invokes 0 cuMemFree_v2 and 0 cuGraphExecDestroy across all subsystems");
+            }
+        }
+
+        /* I6 (M19, M20, M26): Direct teardown-guard checks while capture_stuck==1 (before shutdown_all_prepare). */
+        {
+            RtFfiState *st14 = alien_ml_ffi_create("cuda", 0);
+            st_check(st14 != NULL, "W31D R5-I6 direct teardown guards create session");
+            if (st14) {
+                int sid14 = 0;
+                st_check(st_rpc(st14, "V1 1 STREAM_CREATE 0", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                             sscanf(resp, "OK %*s %d", &sid14) == 1 && sid14 > 0,
+                         "W31D R5-I6 STREAM_CREATE");
+                int f_lora = -1, f_bmm = -1, f_ss = -1, f_dev = -1;
+                ffi_lock();
+                RtState *rt14 = st_w31d_find_rt(st14);
+                if (rt14 && ffi_bind_cuda(rt14) == RT_FFI_OK) {
+                    rt14->cu.cuMemFree_v2 = st_w31d_synth_free;
+                    rt14->cu.is_capturing = false;
+                    rt14->cu.capture_stuck = true;
+                    rt14->poisoned = true;
+                    /* Direct rt_cuda_lora_teardown (M19) */
+                    g_st_w31d_synth_free_calls = 0;
+                    rt14->cu.lora_scratch = (CUdeviceptr)0x570C3001ULL;
+                    rt_cuda_lora_teardown(rt14);
+                    f_lora = g_st_w31d_synth_free_calls;
+                    /* Direct rt_cuda_interact_bmm_teardown */
+                    g_st_w31d_synth_free_calls = 0;
+                    RtInteractBmmState *bs14 = (RtInteractBmmState *)calloc(1, sizeof(*bs14));
+                    if (bs14) {
+                        bs14->scratch_ptr = (CUdeviceptr)0x570C3002ULL;
+                        rt14->cu.interact_bmm = bs14;
+                        rt14->cu.interact_bmm_teardown = rt_cuda_interact_bmm_teardown;
+                        rt_cuda_interact_bmm_teardown(rt14);
+                    }
+                    f_bmm = g_st_w31d_synth_free_calls;
+                    /* Direct rt_cuda_streams_shutdown (M20) */
+                    g_st_w31d_synth_free_calls = 0;
+                    RtCudaStreamsState *ss14 = (RtCudaStreamsState *)rt14->streams_state;
+                    if (ss14) {
+                        ss14->dev_meta[0] = (CUdeviceptr)0x570C3003ULL;
+                        ss14->flat_buf = (CUdeviceptr)0x570C3004ULL;
+                        rt_cuda_streams_shutdown(rt14);
+                    }
+                    f_ss = g_st_w31d_synth_free_calls;
+                    /* Direct rt_cuda_free_dev with full pool (M26) */
+                    g_st_w31d_synth_free_calls = 0;
+                    int sv_plen = rt14->cu_pool_len;
+                    rt14->cu_pool_len = RT_MAX_POOL;
+                    rt14->poisoned = false; /* isolate capture_stuck guard from poisoned guard */
+                    rt_cuda_free_dev(rt14, (CUdeviceptr)0x570C3005ULL, 4096u);
+                    rt14->cu_pool_len = sv_plen;
+                    rt14->poisoned = true;
+                    f_dev = g_st_w31d_synth_free_calls;
+                    ffi_unbind_cuda(rt14);
+                }
+                ffi_unlock();
+                st_check(f_lora == 0 && f_bmm == 0 && f_ss == 0 && f_dev == 0,
+                         "W31D R5-I6 direct lora/interact_bmm/streams/free_dev guards invoke 0 cuMemFree_v2 under capture_stuck");
+                st_check(alien_ml_ffi_destroy(st14) == RT_FFI_OK && g_st_w31d_synth_free_calls == 0,
+                         "W31D R5-I6 session destroy clean");
+            }
+        }
+
+        /* I7 (non-FX distributed CGRAPH_END): 2-rank non-FX distributed CGRAPH_END with deferred drain
+         * failure allocates preflight slot cleanly, broadcasts rec.op=-1 over ncclAllGather with
+         * 0 ncclCommAbort calls, preserves graph_seq==42, and poisons session immediately after. */
+        {
+            RtFfiState *st15 = alien_ml_ffi_create("cuda", 0);
+            st_check(st15 != NULL, "W31D R5-I7 2-rank non-FX CGRAPH_END drain-fail create session");
+            if (st15) {
+                RtState *rt15 = NULL;
+                RtPagedAttnState *pa15 = NULL;
+                RtKvQuantState *kv15 = NULL;
+                ffi_lock();
+                rt15 = st_w31d_find_rt(st15);
+                st_w31d_track_reset(rt15);
+                if (rt15) {
+                    g_st_w31d_orig_alloc = rt15->cu.cuMemAlloc_v2;
+                    g_st_w31d_orig_free = rt15->cu.cuMemFree_v2;
+                    rt15->cu.cuMemAlloc_v2 = st_w31d_mem_alloc;
+                    rt15->cu.cuMemFree_v2 = st_w31d_mem_free;
+                    if (ffi_bind_cuda(rt15) == RT_FFI_OK) {
+                        pa15 = rt_pa_ensure(rt15, ec, eb, sizeof(eb));
+                        kv15 = rt_kvq_ensure(rt15, ec, eb, sizeof(eb));
+                        ffi_unbind_cuda(rt15);
+                    }
+                }
+                ffi_unlock();
+                st_check(rt15 != NULL && pa15 != NULL && kv15 != NULL &&
+                             st_rpc(st15, "V1 1 CGRAPH_BEGIN", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                             strncmp(resp, "OK ", 3) == 0,
+                         "W31D R5-I7 CGRAPH_BEGIN A");
+                CUdeviceptr d2_pa = 0, d2_kv = 0, d2_b = 0;
+                ffi_lock();
+                if (rt15 && pa15 && kv15 && ffi_bind_cuda(rt15) == RT_FFI_OK) {
+                    d2_pa = rt_pa_ensure_ws(rt15, pa15, 65536u, ec, eb, sizeof(eb));
+                    d2_kv = rt_kvq_ensure_ws(rt15, kv15, 65536u, ec, eb, sizeof(eb));
+                    ffi_unbind_cuda(rt15);
+                }
+                ffi_unlock();
+                int gid15a = 0;
+                st_check(d2_pa != 0 && d2_kv != 0 &&
+                             st_rpc(st15, "V1 1 CGRAPH_END", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                             sscanf(resp, "OK %*s %d", &gid15a) == 1 && gid15a > 0,
+                         "W31D R5-I7 CGRAPH_END A");
+                st_check(st_rpc(st15, "V1 1 CGRAPH_BEGIN", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                             strncmp(resp, "OK ", 3) == 0,
+                         "W31D R5-I7 CGRAPH_BEGIN B");
+                ffi_lock();
+                if (rt15 && pa15 && ffi_bind_cuda(rt15) == RT_FFI_OK) {
+                    d2_b = rt_pa_ensure_ws(rt15, pa15, 65536u, ec, eb, sizeof(eb));
+                    ffi_unbind_cuda(rt15);
+                }
+                ffi_unlock();
+                st_check(d2_b != 0 && alien_ml_ffi_cgraph_free(st15, (int32_t)gid15a) == RT_FFI_OK,
+                         "W31D R5-I7 deferred Graph A mid-capture of Graph B");
+
+                const char *prev_fx = getenv("ALIEN_ML_DIST_FAST_EXCHANGE");
+                char prev_fx_buf[64] = {0};
+                bool had_prev_fx = (prev_fx != NULL);
+                if (had_prev_fx) snprintf(prev_fx_buf, sizeof(prev_fx_buf), "%s", prev_fx);
+                setenv("ALIEN_ML_DIST_FAST_EXCHANGE", "0", 1);
+
+                int end_rc15 = 0, b_slot15 = 0;
+                int64_t seq15 = -1;
+                bool pois15 = false, b_disc15 = false;
+                ec[0] = '\0'; eb[0] = '\0';
+                ffi_lock();
+                if (rt15 && ffi_bind_cuda(rt15) == RT_FFI_OK) {
+                    const void *sv_owner = g_rt_reg_owner;
+                    RtDistGroup sv_pg = g_dist_groups[0];
+                    RtDistGraphPending sv_pend = g_dg_pending;
+                    b_slot15 = rt15->cu.capturing_gid;
+                    RtDistGraph sv_dg = g_dgraph[b_slot15];
+                    RtNcclApi sv_nccl = g_nccl;
+                    RtNcclP2pApi sv_p2p = g_nccl_p2p;
+
+                    g_rt_reg_owner = rt15;
+                    memset(&g_dist_groups[0], 0, sizeof(g_dist_groups[0]));
+                    g_dist_groups[0].active = true;
+                    g_dist_groups[0].is_nccl = true;
+                    g_dist_groups[0].owner = rt15;
+                    g_dist_groups[0].world_size = 2;
+                    g_dist_groups[0].rank = 0;
+                    g_dist_groups[0].nccl_comm = (ncclComm_t)(uintptr_t)0x1;
+                    g_dist_groups[0].graph_seq = 42;
+                    g_nccl.loaded = true;
+                    g_nccl.ncclAllGather = st_w31d_mock_nccl_allgather;
+                    g_nccl.ncclCommAbort = st_w31d_mock_nccl_abort;
+                    g_nccl_p2p.tried = true;
+                    g_nccl_p2p.cu_tried = true;
+                    g_nccl_p2p.cu_dl_handle = rt15->cu.dl_handle;
+                    g_nccl_p2p.ncclCommAbort = st_w31d_mock_nccl_abort;
+                    g_nccl_p2p.cuStreamQuery = NULL;
+                    rt_dist_graph_declare(b_slot15, 0);
+
+                    g_st_w31d_nccl_ag_calls = 0;
+                    g_st_w31d_nccl_abort_calls = 0;
+                    g_st_w31d_nccl_ag_op = 0;
+                    g_st_w31d_fail_free_ptr = d2_kv;
+                    g_st_w31d_withhold_free = true;
+                    end_rc15 = rt_cgraph_end(rt15, ec, eb, sizeof(eb));
+                    seq15 = g_dist_groups[0].graph_seq;
+                    pois15 = rt15->poisoned;
+                    b_disc15 = !rt15->cgraphs[b_slot15].in_use;
+
+                    g_nccl_p2p = sv_p2p;
+                    g_nccl = sv_nccl;
+                    g_dgraph[b_slot15] = sv_dg;
+                    g_dg_pending = sv_pend;
+                    g_dist_groups[0] = sv_pg;
+                    g_rt_reg_owner = sv_owner;
+                    ffi_unbind_cuda(rt15);
+                }
+                ffi_unlock();
+                if (had_prev_fx) setenv("ALIEN_ML_DIST_FAST_EXCHANGE", prev_fx_buf, 1);
+                else unsetenv("ALIEN_ML_DIST_FAST_EXCHANGE");
+
+                st_check(end_rc15 < 0 && strcmp(ec, "ERR_SESSION_POISONED") == 0 &&
+                             seq15 == 42 && g_st_w31d_nccl_ag_calls == 1 && g_st_w31d_nccl_ag_op == -1 &&
+                             g_st_w31d_nccl_abort_calls == 0 && pois15 && b_disc15,
+                         "W31D R5-I7 2-rank non-FX CGRAPH_END broadcasts op=-1 (ag==1, abort==0, graph_seq==42, poisoned==1)");
+                st_check(alien_ml_ffi_destroy(st15) == RT_FFI_OK && st_w31d_free_calls(d2_kv) == 1 &&
+                             g_st_w31d_double_frees == 0,
+                         "W31D R5-I7 2-rank non-FX destroy clean with 0 retries on failed deferred pointer");
+            }
+        }
+
+        /* I8 (M21): rt_cuda_interact_bmm_graph_scratch poisoned no-retry check (0 retry allocs,
+         * ERR_SESSION_POISONED, and errbuf keeps initial 1 MiB size rather than retrying 65536). */
+        {
+            RtFfiState *st16 = alien_ml_ffi_create("cuda", 0);
+            st_check(st16 != NULL, "W31D R5-I8 M21 interact_bmm poisoned no-retry create session");
+            if (st16) {
+                RtState *rt16 = NULL;
+                ffi_lock();
+                rt16 = st_w31d_find_rt(st16);
+                st_w31d_track_reset(rt16);
+                if (rt16) {
+                    g_st_w31d_orig_alloc = rt16->cu.cuMemAlloc_v2;
+                    g_st_w31d_orig_free = rt16->cu.cuMemFree_v2;
+                    g_st_w31d_orig_exch_mode = rt16->cu.cuThreadExchangeStreamCaptureMode;
+                    rt16->cu.cuMemAlloc_v2 = st_w31d_mem_alloc;
+                    rt16->cu.cuMemFree_v2 = st_w31d_mem_free;
+                }
+                ffi_unlock();
+                st_check(rt16 != NULL &&
+                             st_rpc(st16, "V1 1 CGRAPH_BEGIN", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                             strncmp(resp, "OK ", 3) == 0,
+                         "W31D R5-I8 M21 CGRAPH_BEGIN");
+                bool ok16 = true, pois16 = false;
+                int allocs16 = -1;
+                CUdeviceptr out16 = 0;
+                ec[0] = '\0'; eb[0] = '\0';
+                ffi_lock();
+                if (rt16 && ffi_bind_cuda(rt16) == RT_FFI_OK) {
+                    RtInteractBmmState bs16;
+                    memset(&bs16, 0, sizeof(bs16));
+                    rt16->cu.cuThreadExchangeStreamCaptureMode = st_w31d_exch_mode;
+                    g_st_w31d_exch_calls = 0;
+                    g_st_w31d_exch_fail_on = 2; /* call 1 enters RELAXED, alloc succeeds, call 2 fails restore -> poisons */
+                    g_st_w31d_alloc_calls = 0;
+                    ok16 = rt_cuda_interact_bmm_graph_scratch(rt16, &bs16, 65536u, &out16, ec, eb, sizeof(eb));
+                    rt16->cu.cuThreadExchangeStreamCaptureMode = g_st_w31d_orig_exch_mode;
+                    allocs16 = g_st_w31d_alloc_calls;
+                    pois16 = rt16->poisoned;
+                    ffi_unbind_cuda(rt16);
+                }
+                ffi_unlock();
+                st_check(!ok16 && out16 == 0 && pois16 && strcmp(ec, "ERR_SESSION_POISONED") == 0 &&
+                             allocs16 == 1 && strstr(eb, "1048576 bytes") != NULL,
+                         "W31D R5-I8 M21 interact_bmm_graph_scratch skips retry when poisoned (allocs==1, ERR_SESSION_POISONED)");
+                st_check(alien_ml_ffi_destroy(st16) == RT_FFI_OK && g_st_w31d_live_allocs == 0 && g_st_w31d_double_frees == 0,
+                         "W31D R5-I8 M21 destroy frees quarantined block cleanly (0 leaks, 0 double-frees)");
+            }
+        }
+    }
+
+    /* --- Part J (W31D R6 seals & mutant killers: plan capture, adopted stream, PA/KVQ, aux streams) --- */
+    {
+        /* J1 (handle-plan capture): Handle-plan PLAN_RUN normal capture end (904) AND mid-capture plan_failed (908). */
+        for (int j1_case = 0; j1_case < 2; ++j1_case) {
+            RtFfiState *st_j1 = alien_ml_ffi_create("cuda", 0);
+            st_check(st_j1 != NULL, j1_case == 0 ? "W31D R6-J1a handle-plan 904 create session"
+                                                 : "W31D R6-J1b handle-plan plan_failed 908 create session");
+            if (!st_j1) continue;
+            RtState *rt_j1 = NULL;
+            ffi_lock();
+            rt_j1 = st_w31d_find_rt(st_j1);
+            st_w31d_track_reset(rt_j1);
+            if (rt_j1) {
+                g_st_w31d_orig_alloc = rt_j1->cu.cuMemAlloc_v2;
+                g_st_w31d_orig_free = rt_j1->cu.cuMemFree_v2;
+                g_st_w31d_orig_end_cap = rt_j1->cu.cuStreamEndCapture;
+                g_st_w31d_orig_get_cap = rt_j1->cu.cuStreamGetCaptureInfo_v2;
+                g_st_w31d_orig_stream_sync = rt_j1->cu.cuStreamSynchronize;
+                g_st_w31d_orig_launch = rt_j1->cu.cuLaunchKernel;
+                rt_j1->cu.cuMemAlloc_v2 = st_w31d_mem_alloc;
+                rt_j1->cu.cuMemFree_v2 = st_w31d_mem_free;
+            }
+            ffi_unlock();
+            const float j1_in[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+            uint64_t hj1 = 0;
+            st_check(alien_ml_ffi_upload(st_j1, RT_FFI_F32, j1_in, 4, &hj1) == RT_FFI_OK && hj1 > 0,
+                     "W31D R6-J1 upload input");
+            const char *prev_pcg = getenv("ALIEN_ML_PLAN_CGRAPH");
+            char prev_pcg_buf[32] = {0};
+            bool had_pcg = (prev_pcg != NULL);
+            if (had_pcg) snprintf(prev_pcg_buf, sizeof(prev_pcg_buf), "%s", prev_pcg);
+            setenv("ALIEN_ML_PLAN_CGRAPH", "1", 1);
+            uint64_t pid_j1 = st_op(
+                st_j1,
+                "V1 1 PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 1;NOPS 2;ALLOC f32 4 ZERO_ONCE;EW_BINARY add p:0 r:0");
+            st_check(pid_j1 > 0, "W31D R6-J1 PLAN_CREATE_INLINE 2-op ZERO_ONCE+EW_BINARY");
+            ffi_lock();
+            if (rt_j1) {
+                g_st_w31d_end_cap_mode = (j1_case == 0) ? 2 : 1; /* 904 stuck vs 908 stuck */
+                g_st_w31d_end_cap_calls = 0;
+                g_st_w31d_cap_info_status = 1;
+                g_st_w31d_cap_stuck_stream = NULL;
+                g_st_w31d_cap_info_rc = CUDA_SUCCESS;
+                g_st_w31d_post_endcap_frees = 0;
+                g_st_w31d_post_endcap_syncs = 0;
+                g_st_w31d_fail_launch_in_cap = (j1_case == 1) ? 1 : 0;
+                rt_j1->cu.cuStreamEndCapture = st_w31d_mock_end_cap;
+                rt_j1->cu.cuStreamGetCaptureInfo_v2 = st_w31d_mock_get_cap_info;
+                rt_j1->cu.cuStreamSynchronize = st_w31d_count_stream_sync;
+                rt_j1->cu.cuLaunchKernel = st_w31d_fail_launch_cap;
+            }
+            ffi_unlock();
+            snprintf(cmd, sizeof(cmd), "V1 1 PLAN_RUN %" PRIu64 " 1 %" PRIu64 " 0", pid_j1, hj1);
+            int32_t j1_rc = st_rpc(st_j1, cmd, resp, sizeof(resp), &rlen);
+            if (had_pcg) setenv("ALIEN_ML_PLAN_CGRAPH", prev_pcg_buf, 1);
+            else unsetenv("ALIEN_ML_PLAN_CGRAPH");
+            bool j1_cap = false, j1_stuck = false, j1_pois = false, j1_dis = false;
+            uint64_t j1_caps = 99u;
+            int j1_frees = -1, j1_syncs = -1, j1_ecalls = 0;
+            ffi_lock();
+            if (rt_j1) {
+                RtCompiledPlan *pl_j1 = rt_plan_lookup(rt_j1, (int)pid_j1);
+                j1_cap = rt_j1->cu.is_capturing;
+                j1_stuck = rt_j1->cu.capture_stuck;
+                j1_pois = rt_j1->poisoned;
+                j1_dis = pl_j1 ? pl_j1->cg_disabled : false;
+                j1_caps = pl_j1 ? pl_j1->cg_captures : 99u;
+                j1_frees = g_st_w31d_post_endcap_frees;
+                j1_syncs = g_st_w31d_post_endcap_syncs;
+                j1_ecalls = g_st_w31d_end_cap_calls;
+                /* Cleanly release underlying mock driver CUgraph host struct while keeping stuck flags. */
+                if (ffi_bind_cuda(rt_j1) == RT_FFI_OK) {
+                    if (g_st_w31d_orig_end_cap) {
+                        CUgraph mg = NULL;
+                        (void)g_st_w31d_orig_end_cap(rt_j1->cu.stream, &mg);
+                        if (mg && rt_j1->cu.cuGraphDestroy) (void)rt_j1->cu.cuGraphDestroy(mg);
+                    }
+                    ffi_unbind_cuda(rt_j1);
+                }
+            }
+            ffi_unlock();
+            st_check(j1_rc == RT_FFI_OK && strstr(resp, "ERR_SESSION_POISONED") != NULL &&
+                         j1_ecalls >= 1 && j1_cap && j1_stuck && j1_pois && j1_dis && j1_caps == 0u &&
+                         j1_frees == 0 && j1_syncs == 0,
+                     j1_case == 0 ? "W31D R6-J1a PLAN_RUN 904 poisons, sets is_capturing/capture_stuck, 0 frees, 0 syncs, 0 eager fallback"
+                                  : "W31D R6-J1b PLAN_RUN plan_failed 908 poisons, sets is_capturing/capture_stuck, 0 frees, 0 syncs, 0 eager fallback");
+            st_check(alien_ml_ffi_destroy(st_j1) == RT_FFI_OK &&
+                         g_st_w31d_post_endcap_frees == 0 && g_st_w31d_post_endcap_syncs == 0,
+                     "W31D R6-J1 stuck handle-plan destroy invokes 0 cuMemFree_v2 and 0 cuStreamSynchronize");
+            st_w31d_withhold_remaining_live();
+        }
+
+        /* J2 (DLPack plan capture): DLPack pointer-plan capture exit confirmation on 904 & 908. */
+        for (int j2_case = 0; j2_case < 2; ++j2_case) {
+            RtFfiState *st_j2 = alien_ml_ffi_create("cuda", 0);
+            st_check(st_j2 != NULL, "W31D R6-J2 DLPack pointer-plan stuck exit create session");
+            if (!st_j2) continue;
+            RtState *rt_j2 = NULL;
+            ffi_lock();
+            rt_j2 = st_w31d_find_rt(st_j2);
+            st_w31d_track_reset(rt_j2);
+            if (rt_j2) {
+                g_st_w31d_orig_alloc = rt_j2->cu.cuMemAlloc_v2;
+                g_st_w31d_orig_free = rt_j2->cu.cuMemFree_v2;
+                g_st_w31d_orig_end_cap = rt_j2->cu.cuStreamEndCapture;
+                g_st_w31d_orig_get_cap = rt_j2->cu.cuStreamGetCaptureInfo_v2;
+                g_st_w31d_orig_stream_sync = rt_j2->cu.cuStreamSynchronize;
+                rt_j2->cu.cuMemAlloc_v2 = st_w31d_mem_alloc;
+                rt_j2->cu.cuMemFree_v2 = st_w31d_mem_free;
+            }
+            ffi_unlock();
+            uint64_t ha2 = st_op(st_j2, "V1 1 ALLOC f32 4");
+            uint64_t hb2 = st_op(st_j2, "V1 1 ALLOC f32 4");
+            uint64_t ho2 = st_op(st_j2, "V1 1 ALLOC f32 4");
+            uint64_t pid_j2 = st_op(st_j2, "V1 1 PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 0;NOPS 1;EW_BINARY add p:0 p:1");
+            int sid_j2 = 0;
+            if (j2_case == 1) {
+                st_check(st_rpc(st_j2, "V1 1 STREAM_CREATE 0", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                             sscanf(resp, "OK %*s %d", &sid_j2) == 1 && sid_j2 > 0,
+                         "W31D R6-J2b STREAM_CREATE distinct caller stream");
+            }
+            CUdeviceptr pa2 = 0, pb2 = 0, po2 = 0;
+            CUstream j2_saved_stream = NULL;
+            CUstream j2_cap_stream = NULL;
+            ffi_lock();
+            if (rt_j2) {
+                RtSlot *sa2 = rt_lookup_handle(rt_j2, ha2);
+                RtSlot *sb2 = rt_lookup_handle(rt_j2, hb2);
+                RtSlot *so2 = rt_lookup_handle(rt_j2, ho2);
+                if (sa2) pa2 = sa2->dev_ptr;
+                if (sb2) pb2 = sb2->dev_ptr;
+                if (so2) po2 = so2->dev_ptr;
+                j2_saved_stream = rt_j2->cu.stream;
+                j2_cap_stream = j2_saved_stream;
+                if (j2_case == 1 && sid_j2 > 0 && rt_j2->streams_state) {
+                    RtCudaStreamsState *ss_j2 = (RtCudaStreamsState *)rt_j2->streams_state;
+                    j2_cap_stream = ss_j2->streams[sid_j2];
+                }
+                g_st_w31d_end_cap_mode = (j2_case == 0) ? 2 : 1; /* 904 stuck vs 908 stuck */
+                g_st_w31d_end_cap_calls = 0;
+                g_st_w31d_cap_info_status = 1;
+                g_st_w31d_cap_stuck_stream = NULL;
+                g_st_w31d_cap_info_rc = CUDA_SUCCESS;
+                g_st_w31d_post_endcap_frees = 0;
+                g_st_w31d_post_endcap_syncs = 0;
+                rt_j2->cu.cuStreamEndCapture = st_w31d_mock_end_cap;
+                rt_j2->cu.cuStreamGetCaptureInfo_v2 = st_w31d_mock_get_cap_info;
+                rt_j2->cu.cuStreamSynchronize = st_w31d_count_stream_sync;
+            }
+            ffi_unlock();
+            RtDlPtrArg d_in[2] = {
+                {(uint64_t)pa2, 4, RT_FFI_F32, 0u},
+                {(uint64_t)pb2, 4, RT_FFI_F32, 0u},
+            };
+            RtDlPtrArg d_out[1] = {{(uint64_t)po2, 4, RT_FFI_F32, 0u}};
+            const char *prev_pcg = getenv("ALIEN_ML_PLAN_CGRAPH");
+            char prev_pcg_buf[32] = {0};
+            bool had_pcg = (prev_pcg != NULL);
+            if (had_pcg) snprintf(prev_pcg_buf, sizeof(prev_pcg_buf), "%s", prev_pcg);
+            setenv("ALIEN_ML_PLAN_CGRAPH", "1", 1);
+            int32_t drc = alien_ml_dlpack_plan_run_ptrs(
+                st_j2, (int64_t)pid_j2, (uint64_t)(uintptr_t)j2_cap_stream, 2, d_in, 1, d_out, 0u);
+            if (had_pcg) setenv("ALIEN_ML_PLAN_CGRAPH", prev_pcg_buf, 1);
+            else unsetenv("ALIEN_ML_PLAN_CGRAPH");
+            bool j2_cap = false, j2_stuck = false, j2_pois = false, j2_dis = false, j2_srest = false;
+            int j2_frees = -1, j2_syncs = -1, j2_ecalls = 0;
+            ffi_lock();
+            if (rt_j2) {
+                RtCompiledPlan *pl_j2 = rt_plan_lookup(rt_j2, (int)pid_j2);
+                j2_cap = rt_j2->cu.is_capturing;
+                j2_stuck = rt_j2->cu.capture_stuck;
+                j2_pois = rt_j2->poisoned;
+                j2_dis = pl_j2 ? pl_j2->cg_disabled : false;
+                j2_srest = (rt_j2->cu.stream == j2_saved_stream) &&
+                           (j2_case == 0 || (j2_cap_stream != NULL && j2_cap_stream != j2_saved_stream));
+                j2_frees = g_st_w31d_post_endcap_frees;
+                j2_syncs = g_st_w31d_post_endcap_syncs;
+                j2_ecalls = g_st_w31d_end_cap_calls;
+                if (ffi_bind_cuda(rt_j2) == RT_FFI_OK) {
+                    if (g_st_w31d_orig_end_cap) {
+                        CUgraph mg = NULL;
+                        (void)g_st_w31d_orig_end_cap(j2_saved_stream, &mg);
+                        if (!mg && j2_cap_stream != j2_saved_stream) {
+                            (void)g_st_w31d_orig_end_cap(j2_cap_stream, &mg);
+                        }
+                        if (mg && rt_j2->cu.cuGraphDestroy) (void)rt_j2->cu.cuGraphDestroy(mg);
+                    }
+                    ffi_unbind_cuda(rt_j2);
+                }
+            }
+            ffi_unlock();
+            st_check(pid_j2 > 0 && drc == RT_FFI_E_POISONED && j2_ecalls >= 1 &&
+                         j2_cap && j2_stuck && j2_pois && j2_dis && j2_srest &&
+                         j2_frees == 0 && j2_syncs == 0,
+                     j2_case == 0 ? "W31D R6-J2a DLPack plan_run_ptrs 904 returns RT_FFI_E_POISONED, stuck/cap/poisoned, 0 frees, 0 syncs"
+                                  : "W31D R6-J2b DLPack plan_run_ptrs 908 on distinct caller stream restores saved_stream, 0 frees, 0 syncs");
+            st_check(alien_ml_ffi_destroy(st_j2) == RT_FFI_OK &&
+                         g_st_w31d_post_endcap_frees == 0 && g_st_w31d_post_endcap_syncs == 0,
+                     "W31D R6-J2 stuck DLPack plan destroy invokes 0 cuMemFree_v2 and 0 cuStreamSynchronize");
+            st_w31d_withhold_remaining_live();
+        }
+
+        /* J3 (adopted stream 908): Adopted caller stream + 908 + colred_ev_pending + dlpack_pool_ev_pending ->
+         * alien_ml_ffi_destroy invokes 0 cuMemFree_v2, 0 cuGraphExecDestroy, 0 cuStreamSynchronize, 0 cuEventSynchronize;
+         * plus direct rt_cuda_colred_teardown under capture_stuck invokes 0 cuEventSynchronize and 0 cuMemFree_v2. */
+        {
+            RtFfiState *st_j3 = alien_ml_ffi_create("cuda", 0);
+            st_check(st_j3 != NULL, "W31D R6-J3a adopted-stream 908 destroy create session");
+            if (st_j3) {
+                int sid_j3 = 0;
+                st_check(st_rpc(st_j3, "V1 1 STREAM_CREATE 0", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                             sscanf(resp, "OK %*s %d", &sid_j3) == 1 && sid_j3 > 0,
+                         "W31D R6-J3a STREAM_CREATE for adoptable stream");
+                CUstream adopt_s = NULL;
+                ffi_lock();
+                RtState *rt_j3 = st_w31d_find_rt(st_j3);
+                if (rt_j3 && rt_j3->streams_state) {
+                    RtCudaStreamsState *ss_j3 = (RtCudaStreamsState *)rt_j3->streams_state;
+                    adopt_s = ss_j3->streams[sid_j3];
+                }
+                ffi_unlock();
+                st_check(adopt_s != NULL &&
+                             alien_ml_dlpack_set_stream(st_j3, (uint64_t)(uintptr_t)adopt_s) == RT_FFI_OK,
+                         "W31D R6-J3a adopted live caller stream via alien_ml_dlpack_set_stream");
+                st_check(st_rpc(st_j3, "V1 1 CGRAPH_BEGIN", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                             strncmp(resp, "OK ", 3) == 0,
+                         "W31D R6-J3a CGRAPH_BEGIN on adopted stream");
+                ffi_lock();
+                if (rt_j3 && ffi_bind_cuda(rt_j3) == RT_FFI_OK) {
+                    /* Release mock driver's internal capture graph struct now so teardown leaks 0 host bytes. */
+                    if (rt_j3->cu.cuStreamEndCapture) {
+                        CUgraph mg = NULL;
+                        (void)rt_j3->cu.cuStreamEndCapture(adopt_s, &mg);
+                        if (mg && rt_j3->cu.cuGraphDestroy) (void)rt_j3->cu.cuGraphDestroy(mg);
+                    }
+                    if (!rt_j3->colred_ev && rt_j3->cu.cuEventCreate) {
+                        (void)rt_j3->cu.cuEventCreate(&rt_j3->colred_ev, 2u);
+                    }
+                    rt_j3->colred_ev_pending = true;
+                    rt_j3->colred_eager_ws = (CUdeviceptr)0x570C4001ULL;
+                    if (!rt_j3->dlpack_pool_ev && rt_j3->cu.cuEventCreate) {
+                        (void)rt_j3->cu.cuEventCreate(&rt_j3->dlpack_pool_ev, 2u);
+                    }
+                    rt_j3->dlpack_pool_ev_pending = true;
+                    rt_j3->cgraphs[1].exec = (CUgraphExec)(uintptr_t)0x570C4002ULL;
+
+                    g_st_w31d_synth_free_calls = 0;
+                    g_st_w31d_exec_destroy_calls = 0;
+                    g_st_w31d_stream_sync_calls = 0;
+                    g_st_w31d_event_sync_calls = 0;
+                    g_st_w31d_orig_stream_sync = NULL;
+                    g_st_w31d_orig_event_sync = NULL;
+                    g_st_w31d_end_cap_mode = 1; /* 908 WRONG_THREAD stuck */
+                    g_st_w31d_end_cap_calls = 0;
+                    g_st_w31d_cap_info_status = 1;
+                    g_st_w31d_cap_stuck_stream = NULL;
+                    g_st_w31d_cap_info_rc = CUDA_SUCCESS;
+
+                    rt_j3->cu.cuMemFree_v2 = st_w31d_synth_free;
+                    rt_j3->cu.cuGraphExecDestroy = st_w31d_synth_exec_destroy;
+                    rt_j3->cu.cuStreamSynchronize = st_w31d_count_stream_sync;
+                    rt_j3->cu.cuEventSynchronize = st_w31d_count_event_sync;
+                    rt_j3->cu.cuStreamEndCapture = st_w31d_mock_end_cap;
+                    rt_j3->cu.cuStreamGetCaptureInfo_v2 = st_w31d_mock_get_cap_info;
+                    ffi_unbind_cuda(rt_j3);
+                }
+                ffi_unlock();
+                st_check(alien_ml_ffi_destroy(st_j3) == RT_FFI_OK &&
+                             g_st_w31d_synth_free_calls == 0 && g_st_w31d_exec_destroy_calls == 0 &&
+                             g_st_w31d_stream_sync_calls == 0 && g_st_w31d_event_sync_calls == 0,
+                         "W31D R6-J3a adopted-stream 908 destroy invokes 0 free, 0 exec_destroy, 0 stream_sync, 0 event_sync");
+            }
+
+            /* J3b: Direct rt_cuda_colred_teardown under capture_stuck (before shutdown_all_prepare). */
+            RtFfiState *st_j3b = alien_ml_ffi_create("cuda", 0);
+            st_check(st_j3b != NULL, "W31D R6-J3b direct colred_teardown create session");
+            if (st_j3b) {
+                int ev_syncs_cr = -1, frees_cr = -1;
+                ffi_lock();
+                RtState *rt_j3b = st_w31d_find_rt(st_j3b);
+                if (rt_j3b && ffi_bind_cuda(rt_j3b) == RT_FFI_OK) {
+                    if (!rt_j3b->colred_ev && rt_j3b->cu.cuEventCreate) {
+                        (void)rt_j3b->cu.cuEventCreate(&rt_j3b->colred_ev, 2u);
+                    }
+                    rt_j3b->colred_ev_pending = true;
+                    rt_j3b->colred_eager_ws = (CUdeviceptr)0x570C4003ULL;
+                    rt_j3b->cu.is_capturing = false;
+                    rt_j3b->cu.capture_stuck = true;
+                    g_st_w31d_synth_free_calls = 0;
+                    g_st_w31d_event_sync_calls = 0;
+                    g_st_w31d_orig_event_sync = NULL;
+                    rt_j3b->cu.cuMemFree_v2 = st_w31d_synth_free;
+                    rt_j3b->cu.cuEventSynchronize = st_w31d_count_event_sync;
+                    rt_cuda_colred_teardown(rt_j3b);
+                    ev_syncs_cr = g_st_w31d_event_sync_calls;
+                    frees_cr = g_st_w31d_synth_free_calls;
+                    ffi_unbind_cuda(rt_j3b);
+                }
+                ffi_unlock();
+                st_check(ev_syncs_cr == 0 && frees_cr == 0,
+                         "W31D R6-J3b direct rt_cuda_colred_teardown under capture_stuck invokes 0 cuEventSynchronize and 0 cuMemFree_v2");
+                st_check(alien_ml_ffi_destroy(st_j3b) == RT_FFI_OK, "W31D R6-J3b destroy clean");
+            }
+        }
+
+        /* J4 (dead-stream reclaim): PA/KVQ reclaim_dead_streams detach-before-free on cuMemFree_v2 error
+         * AND PA/KVQ ensure_ws exact ERR_SESSION_POISONED when poisoned during capture. */
+        {
+            RtFfiState *st_j4 = alien_ml_ffi_create("cuda", 0);
+            st_check(st_j4 != NULL, "W31D R6-J4a PA/KVQ reclaim_dead_streams create session");
+            if (st_j4) {
+                RtState *rt_j4 = NULL;
+                RtPagedAttnState *pa_j4 = NULL;
+                RtKvQuantState *kv_j4 = NULL;
+                CUdeviceptr p_pa_dead = 0, p_kv_dead = 0;
+                bool pa_rec_rc = true, kv_rec_rc = true;
+                int pa_n_before = -1, pa_n_after = -1, kv_n_before = -1, kv_n_after = -1;
+                ffi_lock();
+                rt_j4 = st_w31d_find_rt(st_j4);
+                st_w31d_track_reset(rt_j4);
+                if (rt_j4 && ffi_bind_cuda(rt_j4) == RT_FFI_OK) {
+                    g_st_w31d_orig_alloc = rt_j4->cu.cuMemAlloc_v2;
+                    g_st_w31d_orig_free = rt_j4->cu.cuMemFree_v2;
+                    rt_j4->cu.cuMemAlloc_v2 = st_w31d_mem_alloc;
+                    rt_j4->cu.cuMemFree_v2 = st_w31d_mem_free;
+                    pa_j4 = rt_pa_ensure(rt_j4, ec, eb, sizeof(eb));
+                    kv_j4 = rt_kvq_ensure(rt_j4, ec, eb, sizeof(eb));
+                    CUstream dead_s = (CUstream)(uintptr_t)0xDEAD1000ULL;
+                    if (pa_j4 && kv_j4 &&
+                        rt_j4->cu.cuMemAlloc_v2(&p_pa_dead, 65536u) == CUDA_SUCCESS &&
+                        rt_j4->cu.cuMemAlloc_v2(&p_kv_dead, 65536u) == CUDA_SUCCESS) {
+                        pa_j4->sws[pa_j4->n_sws++] = (RtPaStreamWs){ .stream = dead_s, .ws = p_pa_dead, .ws_bytes = 65536u };
+                        kv_j4->sws[kv_j4->n_sws++] = (RtKvqStreamWs){ .stream = dead_s, .ws = p_kv_dead, .ws_bytes = 65536u };
+                        pa_n_before = pa_j4->n_sws;
+                        kv_n_before = kv_j4->n_sws;
+
+                        g_st_w31d_fail_free_ptr = p_pa_dead;
+                        g_st_w31d_withhold_free = true;
+                        pa_rec_rc = rt_pa_reclaim_dead_streams(rt_j4, pa_j4);
+                        pa_n_after = pa_j4->n_sws;
+
+                        g_st_w31d_fail_free_ptr = p_kv_dead;
+                        g_st_w31d_withhold_free = true;
+                        kv_rec_rc = rt_kvq_reclaim_dead_streams(rt_j4, kv_j4);
+                        kv_n_after = kv_j4->n_sws;
+
+                        g_st_w31d_fail_free_ptr = 0;
+                        g_st_w31d_withhold_free = false;
+                    }
+                    ffi_unbind_cuda(rt_j4);
+                }
+                ffi_unlock();
+                st_check(!pa_rec_rc && pa_n_after == pa_n_before - 1 && st_w31d_free_calls(p_pa_dead) == 1 &&
+                             !kv_rec_rc && kv_n_after == kv_n_before - 1 && st_w31d_free_calls(p_kv_dead) == 1,
+                         "W31D R6-J4a PA & KVQ reclaim_dead_streams detach entry BEFORE failed cuMemFree_v2");
+                st_check(alien_ml_ffi_destroy(st_j4) == RT_FFI_OK &&
+                             st_w31d_free_calls(p_pa_dead) == 1 && st_w31d_free_calls(p_kv_dead) == 1 &&
+                             g_st_w31d_double_frees == 0,
+                         "W31D R6-J4a teardown sees 0 retries on failed PA/KVQ dead-stream pointers");
+            }
+
+            /* J4b (poisoned workspace): rt_pa_ensure_ws & rt_kvq_ensure_ws exact ERR_SESSION_POISONED when poisoned. */
+            RtFfiState *st_j4b = alien_ml_ffi_create("cuda", 0);
+            st_check(st_j4b != NULL, "W31D R6-J4b PA/KVQ poisoned ERR_SESSION_POISONED create session");
+            if (st_j4b) {
+                RtState *rt_j4b = NULL;
+                RtPagedAttnState *pa_j4b = NULL;
+                RtKvQuantState *kv_j4b = NULL;
+                ffi_lock();
+                rt_j4b = st_w31d_find_rt(st_j4b);
+                if (rt_j4b && ffi_bind_cuda(rt_j4b) == RT_FFI_OK) {
+                    pa_j4b = rt_pa_ensure(rt_j4b, ec, eb, sizeof(eb));
+                    kv_j4b = rt_kvq_ensure(rt_j4b, ec, eb, sizeof(eb));
+                    ffi_unbind_cuda(rt_j4b);
+                }
+                ffi_unlock();
+                st_check(rt_j4b != NULL && pa_j4b != NULL && kv_j4b != NULL &&
+                             st_rpc(st_j4b, "V1 1 CGRAPH_BEGIN", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                             strncmp(resp, "OK ", 3) == 0,
+                         "W31D R6-J4b CGRAPH_BEGIN");
+                CUdeviceptr p_pa_p = 1, p_kv_p = 1;
+                char ec_pa[64] = {0}, ec_kv[64] = {0};
+                ffi_lock();
+                if (rt_j4b && pa_j4b && kv_j4b && ffi_bind_cuda(rt_j4b) == RT_FFI_OK) {
+                    rt_j4b->poisoned = true;
+                    p_pa_p = rt_pa_ensure_ws(rt_j4b, pa_j4b, 65536u, ec_pa, eb, sizeof(eb));
+                    p_kv_p = rt_kvq_ensure_ws(rt_j4b, kv_j4b, 65536u, ec_kv, eb, sizeof(eb));
+                    rt_j4b->poisoned = false;
+                    ffi_unbind_cuda(rt_j4b);
+                }
+                ffi_unlock();
+                st_check(p_pa_p == 0 && strcmp(ec_pa, "ERR_SESSION_POISONED") == 0 &&
+                             p_kv_p == 0 && strcmp(ec_kv, "ERR_SESSION_POISONED") == 0,
+                         "W31D R6-J4b rt_pa_ensure_ws & rt_kvq_ensure_ws return exact ERR_SESSION_POISONED when poisoned");
+                st_check(alien_ml_ffi_destroy(st_j4b) == RT_FFI_OK, "W31D R6-J4b destroy clean");
+            }
+        }
+
+        /* J5 (unjoined streams & aux sync): Wider rt_streams_cleanup_unjoined (5 stream slots), multi-stream
+         * rt_streams_rejoin_captured (2+ side streams + active_sid restore), and rt_cuda_shutdown stuck-sync gate. */
+        {
+            RtFfiState *st_j5 = alien_ml_ffi_create("cuda", 0);
+            st_check(st_j5 != NULL, "W31D R6-J5a/b streams cleanup & multi-stream rejoin create session");
+            if (st_j5) {
+                int sid_a = 0, sid_b = 0, sid_c = 0, ev_f1 = 0, ev_f2 = 0;
+                st_check(st_rpc(st_j5, "V1 1 STREAM_CREATE 0", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                             sscanf(resp, "OK %*s %d", &sid_a) == 1 && sid_a > 0 &&
+                             st_rpc(st_j5, "V1 1 STREAM_CREATE 0", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                             sscanf(resp, "OK %*s %d", &sid_b) == 1 && sid_b > 0 &&
+                             st_rpc(st_j5, "V1 1 STREAM_CREATE 0", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                             sscanf(resp, "OK %*s %d", &sid_c) == 1 && sid_c > 0 &&
+                             st_rpc(st_j5, "V1 1 EVENT_CREATE 0", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                             sscanf(resp, "OK %*s %d", &ev_f1) == 1 && ev_f1 > 0 &&
+                             st_rpc(st_j5, "V1 1 EVENT_CREATE 0", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                             sscanf(resp, "OK %*s %d", &ev_f2) == 1 && ev_f2 > 0,
+                         "W31D R6-J5 created 3 streams and 2 events");
+                /* J5a: Wider rt_streams_cleanup_unjoined across st->cu.stream, nvfp4_aux_stream, h2d, d2h, lanes[0]. */
+                bool all5_caught = true, clean_ok = false;
+                ffi_lock();
+                RtState *rt_j5 = st_w31d_find_rt(st_j5);
+                if (rt_j5 && rt_j5->streams_state && ffi_bind_cuda(rt_j5) == RT_FFI_OK) {
+                    RtCudaStreamsState *ss5 = (RtCudaStreamsState *)rt_j5->streams_state;
+                    CUresult (*sv_get)(CUstream, int *, uint64_t *, void **, void *const **, size_t *) =
+                        rt_j5->cu.cuStreamGetCaptureInfo_v2;
+                    CUresult (*sv_end)(CUstream, CUgraph *) = rt_j5->cu.cuStreamEndCapture;
+                    CUstream sv_cur = rt_j5->cu.stream;
+                    CUstream sv_nv = rt_j5->cu.nvfp4_aux_stream;
+                    CUstream sv_h2d = ss5->h2d_stream;
+                    CUstream sv_d2h = ss5->d2h_stream;
+                    CUstream sv_l0 = ss5->lanes[0].stream;
+
+                    CUstream s_cur = (CUstream)(uintptr_t)0xA0100ULL;
+                    CUstream s_nv = (CUstream)(uintptr_t)0xA0200ULL;
+                    CUstream s_h2d = (CUstream)(uintptr_t)0xA0300ULL;
+                    CUstream s_d2h = (CUstream)(uintptr_t)0xA0400ULL;
+                    CUstream s_l0 = (CUstream)(uintptr_t)0xA0500ULL;
+                    CUstream targets[5] = {s_cur, s_nv, s_h2d, s_d2h, s_l0};
+
+                    rt_j5->cu.nvfp4_aux_stream = s_nv;
+                    ss5->h2d_stream = s_h2d;
+                    ss5->d2h_stream = s_d2h;
+                    ss5->lanes[0].stream = s_l0;
+                    rt_j5->cu.cuStreamGetCaptureInfo_v2 = st_w31d_mock_get_cap_info;
+                    rt_j5->cu.cuStreamEndCapture = st_w31d_mock_end_cap;
+                    g_st_w31d_end_cap_mode = 2;
+                    g_st_w31d_cap_info_rc = CUDA_SUCCESS;
+
+                    for (int ti = 0; ti < 5; ++ti) {
+                        rt_j5->cu.stream = s_cur;
+                        g_st_w31d_cap_stuck_stream = targets[ti];
+                        if (!rt_streams_cleanup_unjoined(rt_j5, sv_cur)) all5_caught = false;
+                    }
+                    rt_j5->cu.stream = s_cur;
+                    g_st_w31d_cap_stuck_stream = NULL;
+                    g_st_w31d_cap_info_status = 0;
+                    clean_ok = !rt_streams_cleanup_unjoined(rt_j5, sv_cur);
+
+                    rt_j5->cu.stream = sv_cur;
+                    rt_j5->cu.nvfp4_aux_stream = sv_nv;
+                    ss5->h2d_stream = sv_h2d;
+                    ss5->d2h_stream = sv_d2h;
+                    ss5->lanes[0].stream = sv_l0;
+                    rt_j5->cu.cuStreamGetCaptureInfo_v2 = sv_get;
+                    rt_j5->cu.cuStreamEndCapture = sv_end;
+                    ffi_unbind_cuda(rt_j5);
+                }
+                ffi_unlock();
+                st_check(all5_caught && clean_ok,
+                         "W31D R6-J5a rt_streams_cleanup_unjoined inspects st->cu.stream, nvfp4_aux_stream, h2d, d2h, lanes[0]");
+
+                /* J5b: Multi-stream rt_streams_rejoin_captured (sid_b + sid_c) restores active_sid == sid_a. */
+                snprintf(cmd, sizeof(cmd), "V1 1 STREAM_SET %d", sid_a);
+                st_check(st_rpc(st_j5, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK && strncmp(resp, "OK ", 3) == 0,
+                         "W31D R6-J5b STREAM_SET sid_a");
+                st_check(st_rpc(st_j5, "V1 1 CGRAPH_BEGIN", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                             strncmp(resp, "OK ", 3) == 0,
+                         "W31D R6-J5b CGRAPH_BEGIN on sid_a");
+                snprintf(cmd, sizeof(cmd), "V1 1 EVENT_RECORD %d %d", ev_f1, sid_a);
+                st_check(st_rpc(st_j5, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK, "W31D R6-J5b fork ev_f1");
+                snprintf(cmd, sizeof(cmd), "V1 1 STREAM_WAIT_EVENT %d %d", sid_b, ev_f1);
+                st_check(st_rpc(st_j5, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK, "W31D R6-J5b wait sid_b");
+                snprintf(cmd, sizeof(cmd), "V1 1 STREAM_CAP_SET %d", sid_b);
+                st_check(st_rpc(st_j5, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK, "W31D R6-J5b CAP_SET sid_b");
+                snprintf(cmd, sizeof(cmd), "V1 1 EVENT_RECORD %d %d", ev_f2, sid_a);
+                st_check(st_rpc(st_j5, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK, "W31D R6-J5b fork ev_f2");
+                snprintf(cmd, sizeof(cmd), "V1 1 STREAM_WAIT_EVENT %d %d", sid_c, ev_f2);
+                st_check(st_rpc(st_j5, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK, "W31D R6-J5b wait sid_c");
+                snprintf(cmd, sizeof(cmd), "V1 1 STREAM_CAP_SET %d", sid_c);
+                st_check(st_rpc(st_j5, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK, "W31D R6-J5b CAP_SET sid_c");
+
+                bool saw_b = false, saw_c = false, sid_restored = false, stream_restored = false;
+                ffi_lock();
+                if (rt_j5 && rt_j5->streams_state && ffi_bind_cuda(rt_j5) == RT_FFI_OK) {
+                    RtCudaStreamsState *ss5 = (RtCudaStreamsState *)rt_j5->streams_state;
+                    g_st_w31d_n_rejoined = 0;
+                    g_st_w31d_orig_ev_record = rt_j5->cu.cuEventRecord;
+                    rt_j5->cu.cuEventRecord = st_w31d_mock_event_record_rejoin;
+                    rt_streams_rejoin_captured(rt_j5);
+                    rt_j5->cu.cuEventRecord = g_st_w31d_orig_ev_record;
+                    for (int ri = 0; ri < g_st_w31d_n_rejoined; ++ri) {
+                        if (g_st_w31d_rejoined_streams[ri] == ss5->streams[sid_b]) saw_b = true;
+                        if (g_st_w31d_rejoined_streams[ri] == ss5->streams[sid_c]) saw_c = true;
+                    }
+                    sid_restored = (ss5->active_sid == sid_a);
+                    stream_restored = (rt_j5->cu.stream == ss5->streams[sid_a]);
+                    ffi_unbind_cuda(rt_j5);
+                }
+                ffi_unlock();
+                st_check(saw_b && saw_c && sid_restored && stream_restored,
+                         "W31D R6-J5b rt_streams_rejoin_captured rejoins 2+ side streams and restores active_sid==cap_origin_sid");
+                st_check(alien_ml_ffi_destroy(st_j5) == RT_FFI_OK, "W31D R6-J5a/b destroy clean");
+            }
+
+            /* J5c (aux sync guard): rt_cuda_shutdown invokes 0 syncs on aux_stream, nvfp4_aux_stream, and dlpack_pool_ev under capture_stuck. */
+            RtFfiState *st_j5c = alien_ml_ffi_create("cuda", 0);
+            st_check(st_j5c != NULL, "W31D R6-J5c rt_cuda_shutdown stuck-sync create session");
+            if (st_j5c) {
+                ffi_lock();
+                RtState *rt_j5c = st_w31d_find_rt(st_j5c);
+                if (rt_j5c && ffi_bind_cuda(rt_j5c) == RT_FFI_OK) {
+                    if (!rt_j5c->cu.aux_stream && rt_j5c->cu.cuStreamCreate) {
+                        (void)rt_j5c->cu.cuStreamCreate(&rt_j5c->cu.aux_stream, 1u);
+                    }
+                    if (!rt_j5c->cu.nvfp4_aux_stream && rt_j5c->cu.cuStreamCreate) {
+                        (void)rt_j5c->cu.cuStreamCreate(&rt_j5c->cu.nvfp4_aux_stream, 1u);
+                    }
+                    if (!rt_j5c->dlpack_pool_ev && rt_j5c->cu.cuEventCreate) {
+                        (void)rt_j5c->cu.cuEventCreate(&rt_j5c->dlpack_pool_ev, 2u);
+                    }
+                    rt_j5c->dlpack_pool_ev_pending = true;
+                    rt_j5c->poisoned = false;
+                    rt_j5c->cu.is_capturing = false;
+                    rt_j5c->cu.capture_stuck = true;
+                    g_st_w31d_stream_sync_calls = 0;
+                    g_st_w31d_event_sync_calls = 0;
+                    g_st_w31d_orig_stream_sync = NULL;
+                    g_st_w31d_orig_event_sync = NULL;
+                    rt_j5c->cu.cuStreamSynchronize = st_w31d_count_stream_sync;
+                    rt_j5c->cu.cuEventSynchronize = st_w31d_count_event_sync;
+                    ffi_unbind_cuda(rt_j5c);
+                }
+                ffi_unlock();
+                st_check(alien_ml_ffi_destroy(st_j5c) == RT_FFI_OK &&
+                             g_st_w31d_stream_sync_calls == 0 && g_st_w31d_event_sync_calls == 0,
+                         "W31D R6-J5c rt_cuda_shutdown invokes 0 syncs on aux_stream, nvfp4_aux_stream, and dlpack_pool_ev under capture_stuck");
+            }
+        }
+    }
+
+    /* --- Part K (R7 seals & mutant killers: clean904, daemon908, AUD_PINNED) --- */
+    {
+        /* K1a: PLAN_RUN clean 904 on non-default user stream preserves ss->active_sid & clears cap_origin. */
+        {
+            RtFfiState *st_k1a = alien_ml_ffi_create("cuda", 0);
+            st_check(st_k1a != NULL, "W31D R7-K1a PLAN_RUN clean-904 create session");
+            if (st_k1a) {
+                int sid_k1a = 0;
+                st_check(st_rpc(st_k1a, "V1 1 STREAM_CREATE 0", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                             sscanf(resp, "OK %*s %d", &sid_k1a) == 1 && sid_k1a == 1,
+                         "W31D R7-K1a STREAM_CREATE 0 -> sid 1");
+                snprintf(cmd, sizeof(cmd), "V1 1 STREAM_SET %d", sid_k1a);
+                st_check(st_rpc(st_k1a, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                             strncmp(resp, "OK ", 3) == 0,
+                         "W31D R7-K1a STREAM_SET 1");
+                const float k1a_in[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+                uint64_t hk1a = 0;
+                st_check(alien_ml_ffi_upload(st_k1a, RT_FFI_F32, k1a_in, 4, &hk1a) == RT_FFI_OK && hk1a > 0,
+                         "W31D R7-K1a upload input");
+                const char *prev_pcg = getenv("ALIEN_ML_PLAN_CGRAPH");
+                char prev_pcg_buf[32] = {0};
+                bool had_pcg = (prev_pcg != NULL);
+                if (had_pcg) snprintf(prev_pcg_buf, sizeof(prev_pcg_buf), "%s", prev_pcg);
+                setenv("ALIEN_ML_PLAN_CGRAPH", "1", 1);
+                uint64_t pid_k1a = st_op(
+                    st_k1a,
+                    "V1 1 PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 1;NOPS 2;ALLOC f32 4 ZERO_ONCE;EW_BINARY add p:0 r:0");
+                st_check(pid_k1a > 0, "W31D R7-K1a PLAN_CREATE_INLINE");
+                RtState *rt_k1a = NULL;
+                ffi_lock();
+                rt_k1a = st_w31d_find_rt(st_k1a);
+                if (rt_k1a) {
+                    g_st_w31d_orig_end_cap = rt_k1a->cu.cuStreamEndCapture;
+                    g_st_w31d_orig_get_cap = rt_k1a->cu.cuStreamGetCaptureInfo_v2;
+                    g_st_w31d_end_cap_mode = 3; /* clean 904: 904 on call 1, real end on retry */
+                    g_st_w31d_end_cap_calls = 0;
+                    g_st_w31d_cap_info_status = 1;
+                    g_st_w31d_cap_stuck_stream = NULL;
+                    g_st_w31d_cap_info_rc = CUDA_SUCCESS;
+                    rt_k1a->cu.cuStreamEndCapture = st_w31d_mock_end_cap;
+                    rt_k1a->cu.cuStreamGetCaptureInfo_v2 = st_w31d_mock_get_cap_info;
+                }
+                ffi_unlock();
+                snprintf(cmd, sizeof(cmd), "V1 1 PLAN_RUN %" PRIu64 " 1 %" PRIu64 " 0", pid_k1a, hk1a);
+                int32_t k1a_rc = st_rpc(st_k1a, cmd, resp, sizeof(resp), &rlen);
+                if (had_pcg) setenv("ALIEN_ML_PLAN_CGRAPH", prev_pcg_buf, 1);
+                else unsetenv("ALIEN_ML_PLAN_CGRAPH");
+                bool k1a_state_ok = false;
+                ffi_lock();
+                if (rt_k1a && rt_k1a->streams_state) {
+                    RtCudaStreamsState *ss1a = (RtCudaStreamsState *)rt_k1a->streams_state;
+                    rt_k1a->cu.cuStreamEndCapture = g_st_w31d_orig_end_cap;
+                    rt_k1a->cu.cuStreamGetCaptureInfo_v2 = g_st_w31d_orig_get_cap;
+                    k1a_state_ok = (g_st_w31d_end_cap_calls >= 2) &&
+                                   !rt_k1a->poisoned && !rt_k1a->cu.is_capturing && !rt_k1a->cu.capture_stuck &&
+                                   (ss1a->active_sid == sid_k1a) &&
+                                   (rt_k1a->cu.stream == ss1a->streams[sid_k1a]) &&
+                                   (rt_k1a->cu.cap_origin_stream == NULL) &&
+                                   (rt_k1a->cu.cap_origin_sid == 0);
+                }
+                ffi_unlock();
+                int got_sid_1a = -1;
+                int32_t sg_rc_1a = st_rpc(st_k1a, "V1 1 STREAM_GET", resp, sizeof(resp), &rlen);
+                if (sg_rc_1a == RT_FFI_OK) (void)sscanf(resp, "OK %*s %d", &got_sid_1a);
+                st_check(k1a_rc == RT_FFI_OK && got_sid_1a == sid_k1a && k1a_state_ok,
+                         "W31D R7-K1a PLAN_RUN clean 904 preserves active_sid==1, cu.stream==streams[1], clears cap_origin");
+                snprintf(cmd, sizeof(cmd), "V1 1 STREAM_FREE %d", sid_k1a);
+                int32_t sf_rc_1a = st_rpc(st_k1a, cmd, resp, sizeof(resp), &rlen);
+                bool sf_ok_1a = (sf_rc_1a == RT_FFI_OK && strncmp(resp, "OK ", 3) == 0);
+                bool reset_def_1a = false;
+                ffi_lock();
+                if (rt_k1a && rt_k1a->streams_state) {
+                    RtCudaStreamsState *ss1a = (RtCudaStreamsState *)rt_k1a->streams_state;
+                    reset_def_1a = (ss1a->active_sid == 0) && (rt_k1a->cu.stream == ss1a->default_stream);
+                }
+                ffi_unlock();
+                int32_t sync_rc_1a = st_rpc(st_k1a, "V1 1 SYNC", resp, sizeof(resp), &rlen);
+                st_check(sf_ok_1a && reset_def_1a && sync_rc_1a == RT_FFI_OK && strncmp(resp, "OK ", 3) == 0,
+                         "W31D R7-K1a STREAM_FREE 1 resets stream to default_stream and SYNC succeeds with OK");
+                st_check(alien_ml_ffi_destroy(st_k1a) == RT_FFI_OK, "W31D R7-K1a destroy clean");
+            }
+        }
+
+        /* K1b: DLPack alien_ml_dlpack_plan_run_ptrs clean 904 on non-default user stream preserves ss->active_sid. */
+        {
+            RtFfiState *st_k1b = alien_ml_ffi_create("cuda", 0);
+            st_check(st_k1b != NULL, "W31D R7-K1b DLPack clean-904 create session");
+            if (st_k1b) {
+                int sid_k1b = 0;
+                st_check(st_rpc(st_k1b, "V1 1 STREAM_CREATE 0", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                             sscanf(resp, "OK %*s %d", &sid_k1b) == 1 && sid_k1b == 1,
+                         "W31D R7-K1b STREAM_CREATE 0 -> sid 1");
+                snprintf(cmd, sizeof(cmd), "V1 1 STREAM_SET %d", sid_k1b);
+                st_check(st_rpc(st_k1b, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                             strncmp(resp, "OK ", 3) == 0,
+                         "W31D R7-K1b STREAM_SET 1");
+                uint64_t ha1b = st_op(st_k1b, "V1 1 ALLOC f32 4");
+                uint64_t hb1b = st_op(st_k1b, "V1 1 ALLOC f32 4");
+                uint64_t ho1b = st_op(st_k1b, "V1 1 ALLOC f32 4");
+                uint64_t pid_k1b = st_op(st_k1b, "V1 1 PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 0;NOPS 1;EW_BINARY add p:0 p:1");
+                CUdeviceptr pa1b = 0, pb1b = 0, po1b = 0;
+                CUstream k1b_stream = NULL;
+                RtState *rt_k1b = NULL;
+                ffi_lock();
+                rt_k1b = st_w31d_find_rt(st_k1b);
+                if (rt_k1b) {
+                    RtSlot *sa = rt_lookup_handle(rt_k1b, ha1b);
+                    RtSlot *sb = rt_lookup_handle(rt_k1b, hb1b);
+                    RtSlot *so = rt_lookup_handle(rt_k1b, ho1b);
+                    if (sa) pa1b = sa->dev_ptr;
+                    if (sb) pb1b = sb->dev_ptr;
+                    if (so) po1b = so->dev_ptr;
+                    k1b_stream = rt_k1b->cu.stream;
+                    g_st_w31d_orig_end_cap = rt_k1b->cu.cuStreamEndCapture;
+                    g_st_w31d_orig_get_cap = rt_k1b->cu.cuStreamGetCaptureInfo_v2;
+                    g_st_w31d_end_cap_mode = 3;
+                    g_st_w31d_end_cap_calls = 0;
+                    g_st_w31d_cap_info_status = 1;
+                    g_st_w31d_cap_stuck_stream = NULL;
+                    g_st_w31d_cap_info_rc = CUDA_SUCCESS;
+                    rt_k1b->cu.cuStreamEndCapture = st_w31d_mock_end_cap;
+                    rt_k1b->cu.cuStreamGetCaptureInfo_v2 = st_w31d_mock_get_cap_info;
+                }
+                ffi_unlock();
+                RtDlPtrArg d_in[2] = {
+                    {(uint64_t)pa1b, 4, RT_FFI_F32, 0u},
+                    {(uint64_t)pb1b, 4, RT_FFI_F32, 0u},
+                };
+                RtDlPtrArg d_out[1] = {{(uint64_t)po1b, 4, RT_FFI_F32, 0u}};
+                const char *prev_pcg = getenv("ALIEN_ML_PLAN_CGRAPH");
+                char prev_pcg_buf[32] = {0};
+                bool had_pcg = (prev_pcg != NULL);
+                if (had_pcg) snprintf(prev_pcg_buf, sizeof(prev_pcg_buf), "%s", prev_pcg);
+                setenv("ALIEN_ML_PLAN_CGRAPH", "1", 1);
+                int32_t drc_1b = alien_ml_dlpack_plan_run_ptrs(
+                    st_k1b, (int64_t)pid_k1b, (uint64_t)(uintptr_t)k1b_stream, 2, d_in, 1, d_out, 0u);
+                if (had_pcg) setenv("ALIEN_ML_PLAN_CGRAPH", prev_pcg_buf, 1);
+                else unsetenv("ALIEN_ML_PLAN_CGRAPH");
+                bool k1b_state_ok = false;
+                ffi_lock();
+                if (rt_k1b && rt_k1b->streams_state) {
+                    RtCudaStreamsState *ss1b = (RtCudaStreamsState *)rt_k1b->streams_state;
+                    rt_k1b->cu.cuStreamEndCapture = g_st_w31d_orig_end_cap;
+                    rt_k1b->cu.cuStreamGetCaptureInfo_v2 = g_st_w31d_orig_get_cap;
+                    k1b_state_ok = (g_st_w31d_end_cap_calls >= 2) &&
+                                   !rt_k1b->poisoned && !rt_k1b->cu.is_capturing && !rt_k1b->cu.capture_stuck &&
+                                   (ss1b->active_sid == sid_k1b) &&
+                                   (rt_k1b->cu.stream == ss1b->streams[sid_k1b]) &&
+                                   (rt_k1b->cu.cap_origin_stream == NULL) &&
+                                   (rt_k1b->cu.cap_origin_sid == 0);
+                }
+                ffi_unlock();
+                int got_sid_1b = -1;
+                int32_t sg_rc_1b = st_rpc(st_k1b, "V1 1 STREAM_GET", resp, sizeof(resp), &rlen);
+                if (sg_rc_1b == RT_FFI_OK) (void)sscanf(resp, "OK %*s %d", &got_sid_1b);
+                st_check(pid_k1b > 0 && drc_1b == RT_FFI_OK && got_sid_1b == sid_k1b && k1b_state_ok,
+                         "W31D R7-K1b DLPack plan_run_ptrs clean 904 falls back eagerly, preserves active_sid==1 & cu.stream==streams[1]");
+                snprintf(cmd, sizeof(cmd), "V1 1 STREAM_FREE %d", sid_k1b);
+                int32_t sf_rc_1b = st_rpc(st_k1b, cmd, resp, sizeof(resp), &rlen);
+                bool sf_ok_1b = (sf_rc_1b == RT_FFI_OK && strncmp(resp, "OK ", 3) == 0);
+                bool reset_def_1b = false;
+                ffi_lock();
+                if (rt_k1b && rt_k1b->streams_state) {
+                    RtCudaStreamsState *ss1b = (RtCudaStreamsState *)rt_k1b->streams_state;
+                    reset_def_1b = (ss1b->active_sid == 0) && (rt_k1b->cu.stream == ss1b->default_stream);
+                }
+                ffi_unlock();
+                int32_t sync_rc_1b = st_rpc(st_k1b, "V1 1 SYNC", resp, sizeof(resp), &rlen);
+                st_check(sf_ok_1b && reset_def_1b && sync_rc_1b == RT_FFI_OK && strncmp(resp, "OK ", 3) == 0,
+                         "W31D R7-K1b STREAM_FREE 1 resets stream to default_stream and SYNC succeeds with OK");
+                st_check(alien_ml_ffi_destroy(st_k1b) == RT_FFI_OK, "W31D R7-K1b destroy clean");
+            }
+        }
+
+        /* K2: Direct rt_cuda_streams_sync_comm AND daemon teardown rt_cleanup_all_ex after stuck 908
+         * with h2d_stream/d2h_stream initialized invoke 0 syncs, 0 event syncs, 0 frees, 0 exec destroys. */
+        {
+            RtState *dst = (RtState *)calloc(1, sizeof(*dst));
+            st_check(dst != NULL, "W31D R7-K2 alloc standalone daemon RtState");
+            if (dst) {
+                dst->dir_fd = -1;
+                dst->lock_fd = -1;
+                eb[0] = '\0';
+                RtCudaInitStatus cu_rc = rt_cuda_init_ex(dst, true, 0, eb, sizeof(eb));
+                CUstream h2d_s = NULL, d2h_s = NULL;
+                bool copy_ok = (cu_rc == RT_CUDA_INIT_OK) &&
+                               rt_streams_ensure_copy(dst, &h2d_s, &d2h_s, NULL, NULL, NULL, NULL) &&
+                               h2d_s != NULL && d2h_s != NULL;
+                ec[0] = '\0'; eb[0] = '\0';
+                bool beg_ok = copy_ok && rt_cgraph_begin(dst, ec, eb, sizeof(eb));
+                if (beg_ok && dst->cu.cuStreamEndCapture) {
+                    /* Release underlying mock driver CUgraph so teardown leaks 0 host bytes. */
+                    CUgraph mg = NULL;
+                    (void)dst->cu.cuStreamEndCapture(dst->cu.stream, &mg);
+                    if (mg && dst->cu.cuGraphDestroy) (void)dst->cu.cuGraphDestroy(mg);
+                }
+                int end_rc = 0;
+                bool k2_stuck = false;
+                int direct_comm_syncs = -1;
+                if (beg_ok) {
+                    g_st_w31d_orig_end_cap = NULL;
+                    g_st_w31d_end_cap_mode = 1; /* 908 WRONG_THREAD stuck */
+                    g_st_w31d_end_cap_calls = 0;
+                    g_st_w31d_cap_info_status = 1;
+                    g_st_w31d_cap_stuck_stream = NULL;
+                    g_st_w31d_cap_info_rc = CUDA_SUCCESS;
+                    dst->cu.cuStreamEndCapture = st_w31d_mock_end_cap;
+                    dst->cu.cuStreamGetCaptureInfo_v2 = st_w31d_mock_get_cap_info;
+                    end_rc = rt_cgraph_end(dst, ec, eb, sizeof(eb));
+                    k2_stuck = dst->cu.capture_stuck && dst->cu.is_capturing && dst->poisoned;
+                    if (!dst->colred_ev && dst->cu.cuEventCreate) {
+                        (void)dst->cu.cuEventCreate(&dst->colred_ev, 2u);
+                    }
+                    dst->colred_ev_pending = true;
+                    dst->colred_eager_ws = (CUdeviceptr)0x570C7001ULL;
+                    dst->cgraphs[1].exec = (CUgraphExec)(uintptr_t)0x570C7002ULL;
+                    g_st_w31d_stream_sync_calls = 0;
+                    g_st_w31d_event_sync_calls = 0;
+                    g_st_w31d_synth_free_calls = 0;
+                    g_st_w31d_exec_destroy_calls = 0;
+                    g_st_w31d_orig_stream_sync = NULL;
+                    g_st_w31d_orig_event_sync = NULL;
+                    dst->cu.cuStreamSynchronize = st_w31d_count_stream_sync;
+                    dst->cu.cuEventSynchronize = st_w31d_count_event_sync;
+                    dst->cu.cuMemFree_v2 = st_w31d_synth_free;
+                    dst->cu.cuGraphExecDestroy = st_w31d_synth_exec_destroy;
+                    rt_cuda_streams_sync_comm(dst);
+                    direct_comm_syncs = g_st_w31d_stream_sync_calls;
+                    g_st_w31d_stream_sync_calls = 0;
+                }
+                rt_cleanup_all_ex(dst, -1, -1, false);
+                free(dst);
+                st_check(cu_rc == RT_CUDA_INIT_OK && copy_ok && beg_ok && end_rc == -1 &&
+                             k2_stuck && direct_comm_syncs == 0,
+                         "W31D R7-K2a direct rt_cuda_streams_sync_comm under stuck 908 invokes 0 cuStreamSynchronize");
+                st_check(g_st_w31d_stream_sync_calls == 0 && g_st_w31d_event_sync_calls == 0 &&
+                             g_st_w31d_synth_free_calls == 0 && g_st_w31d_exec_destroy_calls == 0,
+                         "W31D R7-K2b daemon rt_cleanup_all_ex after stuck 908 invokes 0 stream_sync, 0 event_sync, 0 free, 0 exec_destroy");
+            }
+        }
+
+        /* K3: ffi_pinned_cleanup_session under stuck 908 invokes 0 cuMemFreeHost and leaves 0 table leaks. */
+        {
+            RtFfiState *st_k3 = alien_ml_ffi_create("cuda", 0);
+            st_check(st_k3 != NULL, "W31D R7-K3 pinned stuck-908 create session");
+            if (st_k3) {
+                void *pinned = NULL;
+                int32_t pa_rc = alien_ml_ffi_pinned_alloc(st_k3, 4096u, &pinned);
+                st_check(pa_rc == RT_FFI_OK && pinned != NULL, "W31D R7-K3 alien_ml_ffi_pinned_alloc(4096)");
+                st_check(st_rpc(st_k3, "V1 1 CGRAPH_BEGIN", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                             strncmp(resp, "OK ", 3) == 0,
+                         "W31D R7-K3 CGRAPH_BEGIN");
+                RtState *rt_k3 = NULL;
+                ffi_lock();
+                rt_k3 = st_w31d_find_rt(st_k3);
+                if (rt_k3 && ffi_bind_cuda(rt_k3) == RT_FFI_OK) {
+                    if (rt_k3->cu.cuStreamEndCapture) {
+                        CUgraph mg = NULL;
+                        (void)rt_k3->cu.cuStreamEndCapture(rt_k3->cu.stream, &mg);
+                        if (mg && rt_k3->cu.cuGraphDestroy) (void)rt_k3->cu.cuGraphDestroy(mg);
+                    }
+                    g_st_w31d_orig_end_cap = NULL;
+                    g_st_w31d_end_cap_mode = 1; /* 908 WRONG_THREAD stuck */
+                    g_st_w31d_end_cap_calls = 0;
+                    g_st_w31d_cap_info_status = 1;
+                    g_st_w31d_cap_stuck_stream = NULL;
+                    g_st_w31d_cap_info_rc = CUDA_SUCCESS;
+                    rt_k3->cu.cuStreamEndCapture = st_w31d_mock_end_cap;
+                    rt_k3->cu.cuStreamGetCaptureInfo_v2 = st_w31d_mock_get_cap_info;
+                    ffi_unbind_cuda(rt_k3);
+                }
+                ffi_unlock();
+                int32_t ce_rc = st_rpc(st_k3, "V1 1 CGRAPH_END", resp, sizeof(resp), &rlen);
+                st_check(ce_rc == RT_FFI_OK && strstr(resp, "ERR_SESSION_POISONED") != NULL,
+                         "W31D R7-K3 CGRAPH_END stuck 908 poisons session");
+                char log_path[] = "/tmp/alien_ml_w31d_k3_XXXXXX";
+                int log_fd = mkstemp(log_path);
+                st_check(log_fd >= 0, "W31D R7-K3 mkstemp mock log");
+                if (log_fd >= 0) close(log_fd);
+                const char *prev_log = getenv("ALIEN_ML_MOCK_CUDA_LOG");
+                char prev_log_buf[256] = {0};
+                bool had_log = (prev_log != NULL);
+                if (had_log) snprintf(prev_log_buf, sizeof(prev_log_buf), "%s", prev_log);
+                if (log_fd >= 0) setenv("ALIEN_ML_MOCK_CUDA_LOG", log_path, 1);
+                size_t before_k3 = rt_cublas_stuck_handle_count();
+                int32_t d_rc = alien_ml_ffi_destroy(st_k3);
+                size_t after_k3 = rt_cublas_stuck_handle_count();
+                if (had_log) setenv("ALIEN_ML_MOCK_CUDA_LOG", prev_log_buf, 1);
+                else unsetenv("ALIEN_ML_MOCK_CUDA_LOG");
+                int free_host_lines = 0;
+                if (log_fd >= 0) {
+                    FILE *lf = fopen(log_path, "r");
+                    if (lf) {
+                        char lbuf[256];
+                        while (fgets(lbuf, sizeof(lbuf), lf)) {
+                            if (strstr(lbuf, "cuMemFreeHost") != NULL) free_host_lines++;
+                        }
+                        fclose(lf);
+                    }
+                    unlink(log_path);
+                }
+                bool pinned_table_clean = false;
+                ffi_lock();
+                pinned_table_clean = (g_ffi_pinned_len == 0 && g_ffi_pinned == NULL);
+                ffi_unlock();
+                bool found_k3 = false;
+                for (size_t idx = before_k3; idx < after_k3; ++idx) {
+                    if (rt_cublas_stuck_handle_at(idx) == pinned) {
+                        found_k3 = true;
+                        break;
+                    }
+                }
+                st_check(d_rc == RT_FFI_OK && free_host_lines == 0 && pinned_table_clean &&
+                             after_k3 > before_k3 && found_k3,
+                         "W31D R7-K3 alien_ml_ffi_destroy under stuck 908 invokes 0 cuMemFreeHost, clears pinned table, and defers pinned buffer");
+            }
+        }
+
+        /* K4 (shutdown sync no-op): Direct rt_cgraph_shutdown_all_prepare sync no-op installation pin
+         * AND alien_ml_ffi_destroy aux_forked guard under capture_stuck (0 rt_cu_aux_force_join calls). */
+        {
+            RtFfiState *st_k4 = alien_ml_ffi_create("cuda", 0);
+            st_check(st_k4 != NULL, "W31D R7-K4 shutdown_all_prepare sync no-op & aux_forked guard create session");
+            if (st_k4) {
+                CUresult sr_k4 = (CUresult)1, er_k4 = (CUresult)1;
+                int s_syncs_k4 = -1, e_syncs_k4 = -1;
+                ffi_lock();
+                RtState *rt_k4 = st_w31d_find_rt(st_k4);
+                if (rt_k4 && ffi_bind_cuda(rt_k4) == RT_FFI_OK) {
+                    CUevent ev_k4 = NULL;
+                    if (rt_k4->cu.cuEventCreate) (void)rt_k4->cu.cuEventCreate(&ev_k4, 2u);
+                    if (!rt_k4->cu.aux_stream && rt_k4->cu.cuStreamCreate) {
+                        (void)rt_k4->cu.cuStreamCreate(&rt_k4->cu.aux_stream, 1u);
+                    }
+                    if (!rt_k4->cu.aux_ev_join && rt_k4->cu.cuEventCreate) {
+                        (void)rt_k4->cu.cuEventCreate(&rt_k4->cu.aux_ev_join, 2u);
+                    }
+                    rt_k4->cu.aux_saved_stream = rt_k4->cu.stream;
+                    rt_k4->cu.aux_forked = true;
+                    rt_k4->cu.is_capturing = false;
+                    rt_k4->cu.capture_stuck = true;
+                    g_st_w31d_stream_sync_calls = 0;
+                    g_st_w31d_event_sync_calls = 0;
+                    g_st_w31d_orig_stream_sync = NULL;
+                    g_st_w31d_orig_event_sync = NULL;
+                    g_st_w31d_n_rejoined = 0;
+                    g_st_w31d_orig_ev_record = NULL;
+                    rt_k4->cu.cuStreamSynchronize = st_w31d_count_stream_sync;
+                    rt_k4->cu.cuEventSynchronize = st_w31d_count_event_sync;
+                    rt_k4->cu.cuEventRecord = st_w31d_mock_event_record_rejoin;
+
+                    rt_cgraph_shutdown_all_prepare(rt_k4);
+                    sr_k4 = rt_k4->cu.cuStreamSynchronize(rt_k4->cu.stream);
+                    er_k4 = rt_k4->cu.cuEventSynchronize(ev_k4);
+                    s_syncs_k4 = g_st_w31d_stream_sync_calls;
+                    e_syncs_k4 = g_st_w31d_event_sync_calls;
+                    if (ev_k4 && rt_k4->cu.cuEventDestroy_v2) (void)rt_k4->cu.cuEventDestroy_v2(ev_k4);
+                    ffi_unbind_cuda(rt_k4);
+                }
+                ffi_unlock();
+                st_check(sr_k4 == CUDA_SUCCESS && er_k4 == CUDA_SUCCESS &&
+                             s_syncs_k4 == 0 && e_syncs_k4 == 0,
+                         "W31D R7-K4a rt_cgraph_shutdown_all_prepare installs cuStreamSynchronize & cuEventSynchronize no-ops");
+                st_check(alien_ml_ffi_destroy(st_k4) == RT_FFI_OK && g_st_w31d_n_rejoined == 0,
+                         "W31D R7-K4b alien_ml_ffi_destroy skips rt_cu_aux_force_join when aux_forked && capture_stuck");
+            }
+        }
+
+        /* --- Part L (W31D R8: stuck-capture rollback, peer abort & STREAM_FREE hook pins) --- */
+
+        /* L1a (layer capture rollback): rt_llama3_capture stuck 908 + immediate rt_llama3_close rollback BEFORE
+         * rt_cgraph_shutdown_all_prepare must perform 0 cuStreamSynchronize, 0 cuMemFree_v2,
+         * and 0 cuGraphExecDestroy calls while freeing host state cleanly. */
+        {
+            RtFfiState *st_l1a = alien_ml_ffi_create("cuda", 0);
+            st_check(st_l1a != NULL, "W31D R8-L1a rt_llama3_capture stuck rollback create session");
+            if (st_l1a) {
+                bool cap_ok = true, pois = false, is_cap = false, stuck = false, model_cleared = false;
+                int syncs = -1, frees = -1, exec_destroys = -1;
+                ec[0] = '\0'; eb[0] = '\0';
+                ffi_lock();
+                RtState *rt_l1a = st_w31d_find_rt(st_l1a);
+                if (rt_l1a && ffi_bind_cuda(rt_l1a) == RT_FFI_OK) {
+                    RtLlama3Model *m = (RtLlama3Model *)calloc(1, sizeof(*m));
+                    CUstream ov_s = NULL;
+                    if (m && rt_l1a->cu.cuStreamCreate &&
+                        rt_l1a->cu.cuStreamCreate(&ov_s, 1u) == CUDA_SUCCESS && ov_s) {
+                        m->world = 1;
+                        m->batch = 1;
+                        m->shape.layers = 1;
+                        m->shape.heads = 1;
+                        m->shape.kv = 1;
+                        m->shape.dh = 1;
+                        m->shape.dim = 9000; /* > 8192: rt_llama3_norm fails cleanly before any kernel launch */
+                        m->shape.vocab = 1;
+                        m->layer[0].norm[0] = (CUdeviceptr)0x570C1000ULL;
+                        m->x = (CUdeviceptr)0x570C2000ULL;
+                        m->layer[0].compute[0] = (CUgraphExec)(uintptr_t)0x570C3000ULL;
+                        m->control = (CUgraphExec)(uintptr_t)0x570C4000ULL;
+                        m->ov_stream = ov_s;
+                        rt_l1a->llama3_model = m;
+
+                        g_st_w31d_orig_end_cap = rt_l1a->cu.cuStreamEndCapture;
+                        g_st_w31d_end_cap_mode = 1; /* 908 WRONG_THREAD stuck */
+                        g_st_w31d_end_cap_calls = 0;
+                        g_st_w31d_cap_info_rc = CUDA_SUCCESS;
+                        g_st_w31d_cap_info_status = 1;
+                        g_st_w31d_cap_stuck_stream = NULL;
+                        g_st_w31d_orig_stream_sync = NULL;
+                        g_st_w31d_stream_sync_calls = 0;
+                        g_st_w31d_synth_free_calls = 0;
+                        g_st_w31d_exec_destroy_calls = 0;
+                        rt_l1a->cu.cuStreamEndCapture = st_w31d_mock_end_cap;
+                        rt_l1a->cu.cuStreamGetCaptureInfo_v2 = st_w31d_mock_get_cap_info;
+                        rt_l1a->cu.cuStreamSynchronize = st_w31d_count_stream_sync;
+                        rt_l1a->cu.cuMemFree_v2 = st_w31d_synth_free;
+                        rt_l1a->cu.cuGraphExecDestroy = st_w31d_synth_exec_destroy;
+
+                        RtLlama3Call l3c = { rt_l1a, ec, eb, sizeof(eb) };
+                        cap_ok = rt_llama3_capture(l3c, m, 0, L3_ATTN);
+                        pois = rt_l1a->poisoned;
+                        is_cap = rt_l1a->cu.is_capturing;
+                        stuck = rt_l1a->cu.capture_stuck;
+
+                        /* Immediate LLAMA3_INIT-style rollback BEFORE rt_cgraph_shutdown_all_prepare. */
+                        rt_llama3_close(rt_l1a);
+                        model_cleared = (rt_l1a->llama3_model == NULL);
+                        syncs = g_st_w31d_stream_sync_calls;
+                        frees = g_st_w31d_synth_free_calls;
+                        exec_destroys = g_st_w31d_exec_destroy_calls;
+                        if (g_st_w31d_orig_end_cap) {
+                            CUgraph mg = NULL;
+                            (void)g_st_w31d_orig_end_cap(rt_l1a->cu.stream, &mg);
+                            if (mg && rt_l1a->cu.cuGraphDestroy) (void)rt_l1a->cu.cuGraphDestroy(mg);
+                        }
+                    } else {
+                        if (ov_s && rt_l1a->cu.cuStreamDestroy_v2) (void)rt_l1a->cu.cuStreamDestroy_v2(ov_s);
+                        free(m);
+                    }
+                    ffi_unbind_cuda(rt_l1a);
+                }
+                ffi_unlock();
+                st_check(!cap_ok && strcmp(ec, "ERR_SESSION_POISONED") == 0 &&
+                             pois && is_cap && stuck && model_cleared &&
+                             syncs == 0 && frees == 0 && exec_destroys == 0,
+                         "W31D R8-L1a rt_llama3_capture stuck 908 + immediate rt_llama3_close: 0 syncs, 0 frees, 0 exec destroys");
+                st_check(alien_ml_ffi_destroy(st_l1a) == RT_FFI_OK,
+                         "W31D R8-L1a destroy clean");
+            }
+        }
+
+        /* L1b (control capture rollback): rt_llama3_capture_control stuck 908 + immediate rt_llama3_close rollback
+         * (including live logits_handle slot cleanup) performs 0 syncs, 0 frees, 0 exec destroys. */
+        {
+            RtFfiState *st_l1b = alien_ml_ffi_create("cuda", 0);
+            st_check(st_l1b != NULL, "W31D R8-L1b rt_llama3_capture_control stuck rollback create session");
+            if (st_l1b) {
+                float one_f = 1.0f;
+                uint64_t logits_h = 0;
+                st_check(alien_ml_ffi_upload_f32(st_l1b, &one_f, 1, &logits_h) == RT_FFI_OK && logits_h != 0,
+                         "W31D R8-L1b upload logits slot");
+                bool cap_ok = true, pois = false, is_cap = false, stuck = false, model_cleared = false;
+                int syncs = -1, frees = -1, exec_destroys = -1;
+                ec[0] = '\0'; eb[0] = '\0';
+                ffi_lock();
+                RtState *rt_l1b = st_w31d_find_rt(st_l1b);
+                if (rt_l1b && ffi_bind_cuda(rt_l1b) == RT_FFI_OK) {
+                    RtSlot *lslot = rt_lookup_handle(rt_l1b, logits_h);
+                    if (lslot && lslot->dev_ptr &&
+                        g_st_w31d_n_withheld < (int)(sizeof(g_st_w31d_withheld) / sizeof(g_st_w31d_withheld[0]))) {
+                        g_st_w31d_withheld[g_st_w31d_n_withheld++] = lslot->dev_ptr;
+                    }
+                    RtLlama3Model *m = (RtLlama3Model *)calloc(1, sizeof(*m));
+                    CUstream ov_s = NULL;
+                    if (m && lslot && rt_l1b->cu.cuStreamCreate &&
+                        rt_l1b->cu.cuStreamCreate(&ov_s, 1u) == CUDA_SUCCESS && ov_s) {
+                        m->world = 1;
+                        m->batch = 0; /* rt_llama3_embed rejects grid=0 cleanly before any kernel launch */
+                        m->shape.layers = 1;
+                        m->shape.heads = 1;
+                        m->shape.kv = 1;
+                        m->shape.dh = 1;
+                        m->shape.dim = 0;
+                        m->shape.vocab = 1;
+                        m->logits_handle = logits_h;
+                        m->layer[0].norm[0] = (CUdeviceptr)0x570C5000ULL;
+                        m->x = (CUdeviceptr)0x570C6000ULL;
+                        m->layer[0].compute[0] = (CUgraphExec)(uintptr_t)0x570C7000ULL;
+                        m->control = (CUgraphExec)(uintptr_t)0x570C8000ULL;
+                        m->ov_stream = ov_s;
+                        rt_l1b->llama3_model = m;
+
+                        g_st_w31d_orig_end_cap = rt_l1b->cu.cuStreamEndCapture;
+                        g_st_w31d_end_cap_mode = 1; /* 908 WRONG_THREAD stuck */
+                        g_st_w31d_end_cap_calls = 0;
+                        g_st_w31d_cap_info_rc = CUDA_SUCCESS;
+                        g_st_w31d_cap_info_status = 1;
+                        g_st_w31d_cap_stuck_stream = NULL;
+                        g_st_w31d_orig_stream_sync = NULL;
+                        g_st_w31d_stream_sync_calls = 0;
+                        g_st_w31d_synth_free_calls = 0;
+                        g_st_w31d_exec_destroy_calls = 0;
+                        rt_l1b->cu.cuStreamEndCapture = st_w31d_mock_end_cap;
+                        rt_l1b->cu.cuStreamGetCaptureInfo_v2 = st_w31d_mock_get_cap_info;
+                        rt_l1b->cu.cuStreamSynchronize = st_w31d_count_stream_sync;
+                        rt_l1b->cu.cuMemFree_v2 = st_w31d_synth_free;
+                        rt_l1b->cu.cuGraphExecDestroy = st_w31d_synth_exec_destroy;
+
+                        RtLlama3Call l3c = { rt_l1b, ec, eb, sizeof(eb) };
+                        cap_ok = rt_llama3_capture_control(l3c, m);
+                        pois = rt_l1b->poisoned;
+                        is_cap = rt_l1b->cu.is_capturing;
+                        stuck = rt_l1b->cu.capture_stuck;
+
+                        /* Immediate LLAMA3_INIT-style rollback BEFORE rt_cgraph_shutdown_all_prepare. */
+                        rt_llama3_close(rt_l1b);
+                        model_cleared = (rt_l1b->llama3_model == NULL);
+                        syncs = g_st_w31d_stream_sync_calls;
+                        frees = g_st_w31d_synth_free_calls;
+                        exec_destroys = g_st_w31d_exec_destroy_calls;
+                        if (g_st_w31d_orig_end_cap) {
+                            CUgraph mg = NULL;
+                            (void)g_st_w31d_orig_end_cap(rt_l1b->cu.stream, &mg);
+                            if (mg && rt_l1b->cu.cuGraphDestroy) (void)rt_l1b->cu.cuGraphDestroy(mg);
+                        }
+                    } else {
+                        if (ov_s && rt_l1b->cu.cuStreamDestroy_v2) (void)rt_l1b->cu.cuStreamDestroy_v2(ov_s);
+                        free(m);
+                    }
+                    ffi_unbind_cuda(rt_l1b);
+                }
+                ffi_unlock();
+                st_check(!cap_ok && strcmp(ec, "ERR_SESSION_POISONED") == 0 &&
+                             pois && is_cap && stuck && model_cleared &&
+                             syncs == 0 && frees == 0 && exec_destroys == 0,
+                         "W31D R8-L1b rt_llama3_capture_control stuck 908 + immediate rt_llama3_close: 0 syncs, 0 frees, 0 exec destroys");
+                st_check(alien_ml_ffi_destroy(st_l1b) == RT_FFI_OK,
+                         "W31D R8-L1b destroy clean");
+            }
+        }
+
+        /* L2 (distributed peer abort): Stuck 2-rank declared distributed CGRAPH_END and rt_cgraph_abort_capture
+         * immediately abort the NCCL communicator via host-only ncclCommAbort (0 allgather, 0 syncs,
+         * 0 frees, g_dg_pending.on == false, pg->aborted == true, pg->nccl_comm == NULL). */
+        for (int l2_mode = 0; l2_mode < 2; ++l2_mode) {
+            RtFfiState *st_l2 = alien_ml_ffi_create("cuda", 0);
+            st_check(st_l2 != NULL, l2_mode == 0 ? "W31D R8-L2a stuck dist CGRAPH_END create session"
+                                                 : "W31D R8-L2b stuck dist rt_cgraph_abort_capture create session");
+            if (st_l2) {
+                bool beg_ok = false, failed_ok = false, pois = false, stuck = false;
+                bool pend_on = true, pg_aborted = false, comm_null = false;
+                int ag_calls = -1, abort_calls = -1, syncs = -1, frees = -1;
+                ec[0] = '\0'; eb[0] = '\0';
+                ffi_lock();
+                RtState *rt_l2 = st_w31d_find_rt(st_l2);
+                if (rt_l2 && ffi_bind_cuda(rt_l2) == RT_FFI_OK) {
+                    const void *sv_owner = g_rt_reg_owner;
+                    RtDistGroup sv_pg = g_dist_groups[0];
+                    RtDistGraphPending sv_pend = g_dg_pending;
+                    RtNcclApi sv_nccl = g_nccl;
+                    RtNcclP2pApi sv_p2p = g_nccl_p2p;
+
+                    g_rt_reg_owner = rt_l2;
+                    memset(&g_dist_groups[0], 0, sizeof(g_dist_groups[0]));
+                    g_dist_groups[0].active = true;
+                    g_dist_groups[0].is_nccl = true;
+                    g_dist_groups[0].owner = rt_l2;
+                    g_dist_groups[0].world_size = 2;
+                    g_dist_groups[0].rank = 0;
+                    g_dist_groups[0].send_fd = -1;
+                    g_dist_groups[0].recv_fd = -1;
+                    g_dist_groups[0].nccl_comm = (ncclComm_t)(uintptr_t)0x1;
+                    g_dist_groups[0].graph_seq = 77;
+                    g_nccl.loaded = true;
+                    g_nccl.ncclAllGather = st_w31d_mock_nccl_allgather;
+                    g_nccl.ncclCommAbort = st_w31d_mock_nccl_abort;
+                    g_nccl_p2p.tried = true;
+                    g_nccl_p2p.cu_tried = true;
+                    g_nccl_p2p.cu_dl_handle = rt_l2->cu.dl_handle;
+                    g_nccl_p2p.ncclCommAbort = st_w31d_mock_nccl_abort;
+                    g_nccl_p2p.cuStreamQuery = NULL;
+
+                    beg_ok = rt_cgraph_begin_decl(rt_l2, 0, ec, eb, sizeof(eb));
+                    if (beg_ok) {
+                        g_st_w31d_orig_end_cap = rt_l2->cu.cuStreamEndCapture;
+                        g_st_w31d_end_cap_mode = 1; /* 908 WRONG_THREAD stuck */
+                        g_st_w31d_end_cap_calls = 0;
+                        g_st_w31d_cap_info_rc = CUDA_SUCCESS;
+                        g_st_w31d_cap_info_status = 1;
+                        g_st_w31d_cap_stuck_stream = NULL;
+                        g_st_w31d_orig_stream_sync = NULL;
+                        g_st_w31d_stream_sync_calls = 0;
+                        g_st_w31d_synth_free_calls = 0;
+                        g_st_w31d_nccl_ag_calls = 0;
+                        g_st_w31d_nccl_abort_calls = 0;
+                        rt_l2->cu.cuStreamEndCapture = st_w31d_mock_end_cap;
+                        rt_l2->cu.cuStreamGetCaptureInfo_v2 = st_w31d_mock_get_cap_info;
+                        rt_l2->cu.cuStreamSynchronize = st_w31d_count_stream_sync;
+                        rt_l2->cu.cuMemFree_v2 = st_w31d_synth_free;
+
+                        if (l2_mode == 0) {
+                            int end_rc = rt_cgraph_end(rt_l2, ec, eb, sizeof(eb));
+                            failed_ok = (end_rc < 0 && strcmp(ec, "ERR_SESSION_POISONED") == 0);
+                        } else {
+                            bool ab_rc = rt_cgraph_abort_capture(rt_l2);
+                            failed_ok = (!ab_rc);
+                        }
+                        pois = rt_l2->poisoned;
+                        stuck = rt_l2->cu.capture_stuck;
+                        pend_on = g_dg_pending.on;
+                        pg_aborted = g_dist_groups[0].aborted;
+                        comm_null = (g_dist_groups[0].nccl_comm == NULL);
+                        ag_calls = g_st_w31d_nccl_ag_calls;
+                        abort_calls = g_st_w31d_nccl_abort_calls;
+                        syncs = g_st_w31d_stream_sync_calls;
+                        frees = g_st_w31d_synth_free_calls;
+                        if (g_st_w31d_orig_end_cap) {
+                            CUgraph mg = NULL;
+                            (void)g_st_w31d_orig_end_cap(rt_l2->cu.stream, &mg);
+                            if (mg && rt_l2->cu.cuGraphDestroy) (void)rt_l2->cu.cuGraphDestroy(mg);
+                        }
+                    }
+
+                    g_nccl_p2p = sv_p2p;
+                    g_nccl = sv_nccl;
+                    g_dg_pending = sv_pend;
+                    g_dist_groups[0] = sv_pg;
+                    g_rt_reg_owner = sv_owner;
+                    ffi_unbind_cuda(rt_l2);
+                }
+                ffi_unlock();
+                st_check(beg_ok && failed_ok && pois && stuck && !pend_on &&
+                             ag_calls == 0 && abort_calls == 1 && pg_aborted && comm_null &&
+                             syncs == 0 && frees == 0,
+                         l2_mode == 0
+                             ? "W31D R8-L2a stuck 2-rank declared CGRAPH_END aborts comm (ag==0, abort==1, pending==0, syncs==0, frees==0)"
+                             : "W31D R8-L2b stuck 2-rank declared rt_cgraph_abort_capture aborts comm (ag==0, abort==1, pending==0, syncs==0, frees==0)");
+                st_check(alien_ml_ffi_destroy(st_l2) == RT_FFI_OK,
+                         l2_mode == 0 ? "W31D R8-L2a destroy clean" : "W31D R8-L2b destroy clean");
+            }
+        }
+
+        /* L3 (STREAM_FREE ordering): STREAM_FREE runs PA and KVQ on_stream_free hooks BEFORE cuStreamDestroy_v2
+         * frees the CUstream object (verified directly inside cuStreamDestroy_v2 hook: n_sws == 0). */
+        {
+            RtFfiState *st_l3 = alien_ml_ffi_create("cuda", 0);
+            st_check(st_l3 != NULL, "W31D R8-L3 STREAM_FREE ordering create session");
+            if (st_l3) {
+                int sid_l3 = 0;
+                st_check(st_rpc(st_l3, "V1 1 STREAM_CREATE 0", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                             sscanf(resp, "OK %*s %d", &sid_l3) == 1 && sid_l3 > 0,
+                         "W31D R8-L3 STREAM_CREATE");
+                snprintf(cmd, sizeof(cmd), "V1 1 STREAM_SET %d", sid_l3);
+                st_check(st_rpc(st_l3, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                             strncmp(resp, "OK ", 3) == 0,
+                         "W31D R8-L3 STREAM_SET");
+                bool ws_ok = false;
+                ffi_lock();
+                RtState *rt_l3 = st_w31d_find_rt(st_l3);
+                if (rt_l3 && ffi_bind_cuda(rt_l3) == RT_FFI_OK) {
+                    RtPagedAttnState *pa_l3 = rt_pa_ensure(rt_l3, ec, eb, sizeof(eb));
+                    RtKvQuantState *kv_l3 = rt_kvq_ensure(rt_l3, ec, eb, sizeof(eb));
+                    CUdeviceptr p_pa = pa_l3 ? rt_pa_ensure_ws(rt_l3, pa_l3, 65536u, ec, eb, sizeof(eb)) : 0;
+                    CUdeviceptr p_kv = kv_l3 ? rt_kvq_ensure_ws(rt_l3, kv_l3, 65536u, ec, eb, sizeof(eb)) : 0;
+                    ws_ok = (pa_l3 && kv_l3 && p_pa != 0 && p_kv != 0 &&
+                             pa_l3->n_sws == 1 && kv_l3->n_sws == 1);
+                    if (ws_ok) {
+                        g_st_w31d_orig_stream_destroy = rt_l3->cu.cuStreamDestroy_v2;
+                        g_st_w31d_destroy_check_pa = pa_l3;
+                        g_st_w31d_destroy_check_kv = kv_l3;
+                        g_st_w31d_destroy_calls = 0;
+                        g_st_w31d_destroy_pa_nsws = -1;
+                        g_st_w31d_destroy_kv_nsws = -1;
+                        rt_l3->cu.cuStreamDestroy_v2 = st_w31d_check_stream_destroy;
+                    }
+                    ffi_unbind_cuda(rt_l3);
+                }
+                ffi_unlock();
+                snprintf(cmd, sizeof(cmd), "V1 1 STREAM_FREE %d", sid_l3);
+                bool sf_ok = (ws_ok &&
+                              st_rpc(st_l3, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                              strncmp(resp, "OK ", 3) == 0);
+                ffi_lock();
+                if (rt_l3 && g_st_w31d_orig_stream_destroy) {
+                    rt_l3->cu.cuStreamDestroy_v2 = g_st_w31d_orig_stream_destroy;
+                }
+                g_st_w31d_destroy_check_pa = NULL;
+                g_st_w31d_destroy_check_kv = NULL;
+                ffi_unlock();
+                st_check(sf_ok && g_st_w31d_destroy_calls == 1 &&
+                             g_st_w31d_destroy_pa_nsws == 0 && g_st_w31d_destroy_kv_nsws == 0,
+                         "W31D R8-L3 STREAM_FREE cleans PA & KVQ workspaces BEFORE cuStreamDestroy_v2");
+                st_check(alien_ml_ffi_destroy(st_l3) == RT_FFI_OK,
+                         "W31D R8-L3 destroy clean");
+            }
+        }
+
+        /* --- Part M (W31D R9: LLAMA3_INIT short-circuit, deferred cuBLAS owner, O(1) kernel HT, dist-graph pins) --- */
+
+        /* M1a (control capture agree): LLAMA3_INIT control-capture stuck 908 -> rt_llama3_agree short-circuit
+         * submits 0 CUDA staging ops, 0 NCCL all-gathers, aborts comm (ncclCommAbort == 1,
+         * pg->aborted == true, pg->nccl_comm == NULL, g_dg_pending.on == false), and rolls back
+         * via rt_llama3_close with 0 syncs, 0 device frees, 0 graph-exec destroys. */
+        {
+            RtFfiState *st_m1a = alien_ml_ffi_create("cuda", 0);
+            st_check(st_m1a != NULL, "W31D R9-M1a control-capture stuck agree create session");
+            if (st_m1a) {
+                float one_f = 1.0f;
+                uint64_t logits_h = 0;
+                st_check(alien_ml_ffi_upload_f32(st_m1a, &one_f, 1, &logits_h) == RT_FFI_OK && logits_h != 0,
+                         "W31D R9-M1a upload logits slot");
+                bool fx_on = false, cap_ok = true, agree_ok = true, step = true;
+                bool pois = false, is_cap = false, stuck = false, model_cleared = false;
+                bool pend_on = true, pg_aborted = false, comm_null = false;
+                int staging = -1, ag_calls = -1, abort_calls = -1;
+                int syncs = -1, frees = -1, exec_destroys = -1;
+                ec[0] = '\0'; eb[0] = '\0';
+                ffi_lock();
+                RtState *rt_m1a = st_w31d_find_rt(st_m1a);
+                if (rt_m1a && ffi_bind_cuda(rt_m1a) == RT_FFI_OK) {
+                    const void *sv_owner = g_rt_reg_owner;
+                    RtDistGroup sv_pg = g_dist_groups[0];
+                    RtDistGraphPending sv_pend = g_dg_pending;
+                    RtNcclApi sv_nccl = g_nccl;
+                    RtNcclP2pApi sv_p2p = g_nccl_p2p;
+                    RtFxState sv_fx = g_fx;
+                    bool sv_is_mock = rt_m1a->cu.is_mock;
+
+                    RtSlot *lslot = rt_lookup_handle(rt_m1a, logits_h);
+                    if (lslot && lslot->dev_ptr &&
+                        g_st_w31d_n_withheld < (int)(sizeof(g_st_w31d_withheld) / sizeof(g_st_w31d_withheld[0]))) {
+                        g_st_w31d_withheld[g_st_w31d_n_withheld++] = lslot->dev_ptr;
+                    }
+                    RtLlama3Model *m = (RtLlama3Model *)calloc(1, sizeof(*m));
+                    CUstream ov_s = NULL;
+                    if (m && lslot && rt_m1a->cu.cuStreamCreate &&
+                        rt_m1a->cu.cuStreamCreate(&ov_s, 1u) == CUDA_SUCCESS && ov_s) {
+                        g_rt_reg_owner = rt_m1a;
+                        memset(&g_dist_groups[0], 0, sizeof(g_dist_groups[0]));
+                        g_dist_groups[0].active = true;
+                        g_dist_groups[0].is_nccl = true;
+                        g_dist_groups[0].pg_id = 0;
+                        g_dist_groups[0].owner = rt_m1a;
+                        g_dist_groups[0].world_size = 2;
+                        g_dist_groups[0].rank = 0;
+                        g_dist_groups[0].send_fd = -1;
+                        g_dist_groups[0].recv_fd = -1;
+                        g_dist_groups[0].nccl_comm = (ncclComm_t)(uintptr_t)0x1;
+                        g_dg_pending.on = true;
+                        g_dg_pending.pg = 0;
+                        g_dg_pending.gen = g_dist_close_gen[0];
+                        g_nccl.loaded = true;
+                        g_nccl.ncclAllGather = st_w31d_mock_nccl_allgather;
+                        g_nccl.ncclCommAbort = st_w31d_mock_nccl_abort;
+                        g_nccl_p2p.tried = true;
+                        g_nccl_p2p.cu_tried = true;
+                        g_nccl_p2p.cu_dl_handle = rt_m1a->cu.dl_handle;
+                        g_nccl_p2p.ncclCommAbort = st_w31d_mock_nccl_abort;
+                        g_nccl_p2p.cuStreamQuery = NULL;
+                        rt_m1a->cu.is_mock = false;
+                        g_fx.enabled = 1;
+                        fx_on = rt_fx_enabled(rt_m1a);
+
+                        m->pg_id = 0;
+                        m->world = 2;
+                        m->batch = 0;
+                        m->shape.layers = 1;
+                        m->shape.heads = 1;
+                        m->shape.kv = 1;
+                        m->shape.dh = 1;
+                        m->shape.dim = 0;
+                        m->shape.vocab = 2;
+                        m->logits_handle = logits_h;
+                        m->layer[0].norm[0] = (CUdeviceptr)0x570CB000ULL;
+                        m->x = (CUdeviceptr)0x570CB100ULL;
+                        m->layer[0].compute[0] = (CUgraphExec)(uintptr_t)0x570CB200ULL;
+                        m->control = (CUgraphExec)(uintptr_t)0x570CB300ULL;
+                        m->ov_stream = ov_s;
+                        rt_m1a->llama3_model = m;
+
+                        g_st_w31d_orig_end_cap = rt_m1a->cu.cuStreamEndCapture;
+                        g_st_w31d_end_cap_mode = 1; /* 908 WRONG_THREAD stuck */
+                        g_st_w31d_end_cap_calls = 0;
+                        g_st_w31d_cap_info_rc = CUDA_SUCCESS;
+                        g_st_w31d_cap_info_status = 1;
+                        g_st_w31d_cap_stuck_stream = NULL;
+                        g_st_w31d_orig_stream_sync = NULL;
+                        g_st_w31d_stream_sync_calls = 0;
+                        g_st_w31d_synth_free_calls = 0;
+                        g_st_w31d_exec_destroy_calls = 0;
+                        g_st_w31d_staging_calls = 0;
+                        g_st_w31d_nccl_ag_calls = 0;
+                        g_st_w31d_nccl_abort_calls = 0;
+                        rt_m1a->cu.cuStreamEndCapture = st_w31d_mock_end_cap;
+                        rt_m1a->cu.cuStreamGetCaptureInfo_v2 = st_w31d_mock_get_cap_info;
+                        rt_m1a->cu.cuMemcpyHtoDAsync_v2 = st_w31d_count_htod_async;
+                        rt_m1a->cu.cuMemcpyHtoD_v2 = st_w31d_count_htod;
+                        rt_m1a->cu.cuStreamSynchronize = st_w31d_count_stream_sync;
+                        rt_m1a->cu.cuMemFree_v2 = st_w31d_synth_free;
+                        rt_m1a->cu.cuGraphExecDestroy = st_w31d_synth_exec_destroy;
+
+                        RtLlama3Call l3c = { rt_m1a, ec, eb, sizeof(eb) };
+                        cap_ok = rt_llama3_capture_control(l3c, m);
+                        pois = rt_m1a->poisoned;
+                        is_cap = rt_m1a->cu.is_capturing;
+                        stuck = rt_m1a->cu.capture_stuck;
+
+                        /* Direct rt_llama3_agree guard: must abort comm before any staging/allgather. */
+                        agree_ok = rt_llama3_agree(l3c, m, &g_dist_groups[0], 1, cap_ok, true, &step);
+                        pend_on = g_dg_pending.on;
+                        pg_aborted = g_dist_groups[0].aborted;
+                        comm_null = (g_dist_groups[0].nccl_comm == NULL);
+                        staging = g_st_w31d_staging_calls;
+                        ag_calls = g_st_w31d_nccl_ag_calls;
+                        abort_calls = g_st_w31d_nccl_abort_calls;
+                        rt_dist_graph_abort_pg_stuck(0, g_dist_close_gen[0]); /* idempotency check */
+                        if (g_st_w31d_nccl_abort_calls != abort_calls) abort_calls = -1;
+
+                        rt_llama3_close(rt_m1a);
+                        model_cleared = (rt_m1a->llama3_model == NULL);
+                        syncs = g_st_w31d_stream_sync_calls;
+                        frees = g_st_w31d_synth_free_calls;
+                        exec_destroys = g_st_w31d_exec_destroy_calls;
+                        if (g_st_w31d_orig_end_cap) {
+                            CUgraph mg = NULL;
+                            (void)g_st_w31d_orig_end_cap(rt_m1a->cu.stream, &mg);
+                            if (mg && rt_m1a->cu.cuGraphDestroy) (void)rt_m1a->cu.cuGraphDestroy(mg);
+                        }
+                    } else {
+                        if (ov_s && rt_m1a->cu.cuStreamDestroy_v2) (void)rt_m1a->cu.cuStreamDestroy_v2(ov_s);
+                        free(m);
+                    }
+
+                    rt_m1a->cu.is_mock = sv_is_mock;
+                    g_fx = sv_fx;
+                    g_nccl_p2p = sv_p2p;
+                    g_nccl = sv_nccl;
+                    g_dg_pending = sv_pend;
+                    g_dist_groups[0] = sv_pg;
+                    g_rt_reg_owner = sv_owner;
+                    ffi_unbind_cuda(rt_m1a);
+                }
+                ffi_unlock();
+                st_check(fx_on && !cap_ok && !agree_ok && !step && pois && is_cap && stuck &&
+                             !pend_on && pg_aborted && comm_null &&
+                             staging == 0 && ag_calls == 0 && abort_calls == 1 &&
+                             model_cleared && syncs == 0 && frees == 0 && exec_destroys == 0,
+                         "W31D R9-M1a stuck control capture -> rt_llama3_agree aborts comm (0 staging, 0 ag, 1 abort, 0 sync/free/exec)");
+                st_check(alien_ml_ffi_destroy(st_m1a) == RT_FFI_OK,
+                         "W31D R9-M1a destroy clean");
+            }
+        }
+
+        /* M1b (layer capture commit): LLAMA3_INIT layer-capture stuck 908 -> rt_llama3_commit short-circuit
+         * submits 0 CUDA staging ops, 0 NCCL all-gathers, aborts comm (ncclCommAbort == 1,
+         * pg->aborted == true, pg->nccl_comm == NULL, g_dg_pending.on == false), and rolls back
+         * via rt_llama3_close with 0 syncs, 0 device frees, 0 graph-exec destroys. */
+        {
+            RtFfiState *st_m1b = alien_ml_ffi_create("cuda", 0);
+            st_check(st_m1b != NULL, "W31D R9-M1b layer-capture stuck commit create session");
+            if (st_m1b) {
+                bool fx_on = false, cap_ok = true, commit_ok = true;
+                bool pois = false, is_cap = false, stuck = false, model_cleared = false;
+                bool pend_on = true, pg_aborted = false, comm_null = false;
+                int staging = -1, ag_calls = -1, abort_calls = -1;
+                int syncs = -1, frees = -1, exec_destroys = -1;
+                ec[0] = '\0'; eb[0] = '\0';
+                ffi_lock();
+                RtState *rt_m1b = st_w31d_find_rt(st_m1b);
+                if (rt_m1b && ffi_bind_cuda(rt_m1b) == RT_FFI_OK) {
+                    const void *sv_owner = g_rt_reg_owner;
+                    RtDistGroup sv_pg = g_dist_groups[0];
+                    RtDistGraphPending sv_pend = g_dg_pending;
+                    RtNcclApi sv_nccl = g_nccl;
+                    RtNcclP2pApi sv_p2p = g_nccl_p2p;
+                    RtFxState sv_fx = g_fx;
+                    bool sv_is_mock = rt_m1b->cu.is_mock;
+
+                    RtLlama3Model *m = (RtLlama3Model *)calloc(1, sizeof(*m));
+                    CUstream ov_s = NULL;
+                    if (m && rt_m1b->cu.cuStreamCreate &&
+                        rt_m1b->cu.cuStreamCreate(&ov_s, 1u) == CUDA_SUCCESS && ov_s) {
+                        g_rt_reg_owner = rt_m1b;
+                        memset(&g_dist_groups[0], 0, sizeof(g_dist_groups[0]));
+                        g_dist_groups[0].active = true;
+                        g_dist_groups[0].is_nccl = true;
+                        g_dist_groups[0].pg_id = 0;
+                        g_dist_groups[0].owner = rt_m1b;
+                        g_dist_groups[0].world_size = 2;
+                        g_dist_groups[0].rank = 0;
+                        g_dist_groups[0].send_fd = -1;
+                        g_dist_groups[0].recv_fd = -1;
+                        g_dist_groups[0].nccl_comm = (ncclComm_t)(uintptr_t)0x1;
+                        g_dg_pending.on = true;
+                        g_dg_pending.pg = 0;
+                        g_dg_pending.gen = g_dist_close_gen[0];
+                        g_nccl.loaded = true;
+                        g_nccl.ncclAllGather = st_w31d_mock_nccl_allgather;
+                        g_nccl.ncclCommAbort = st_w31d_mock_nccl_abort;
+                        g_nccl_p2p.tried = true;
+                        g_nccl_p2p.cu_tried = true;
+                        g_nccl_p2p.cu_dl_handle = rt_m1b->cu.dl_handle;
+                        g_nccl_p2p.ncclCommAbort = st_w31d_mock_nccl_abort;
+                        g_nccl_p2p.cuStreamQuery = NULL;
+                        rt_m1b->cu.is_mock = false;
+                        g_fx.enabled = 1;
+                        fx_on = rt_fx_enabled(rt_m1b);
+
+                        m->pg_id = 0;
+                        m->world = 2;
+                        m->batch = 1;
+                        m->shape.layers = 1;
+                        m->shape.heads = 1;
+                        m->shape.kv = 1;
+                        m->shape.dh = 1;
+                        m->shape.dim = 9000; /* > 8192: rt_llama3_norm fails before any launch */
+                        m->shape.vocab = 2;
+                        m->layer[0].norm[0] = (CUdeviceptr)0x570CC000ULL;
+                        m->x = (CUdeviceptr)0x570CC100ULL;
+                        m->layer[0].compute[0] = (CUgraphExec)(uintptr_t)0x570CC200ULL;
+                        m->control = (CUgraphExec)(uintptr_t)0x570CC300ULL;
+                        m->ov_stream = ov_s;
+                        rt_m1b->llama3_model = m;
+
+                        g_st_w31d_orig_end_cap = rt_m1b->cu.cuStreamEndCapture;
+                        g_st_w31d_end_cap_mode = 1; /* 908 WRONG_THREAD stuck */
+                        g_st_w31d_end_cap_calls = 0;
+                        g_st_w31d_cap_info_rc = CUDA_SUCCESS;
+                        g_st_w31d_cap_info_status = 1;
+                        g_st_w31d_cap_stuck_stream = NULL;
+                        g_st_w31d_orig_stream_sync = NULL;
+                        g_st_w31d_stream_sync_calls = 0;
+                        g_st_w31d_synth_free_calls = 0;
+                        g_st_w31d_exec_destroy_calls = 0;
+                        g_st_w31d_staging_calls = 0;
+                        g_st_w31d_nccl_ag_calls = 0;
+                        g_st_w31d_nccl_abort_calls = 0;
+                        rt_m1b->cu.cuStreamEndCapture = st_w31d_mock_end_cap;
+                        rt_m1b->cu.cuStreamGetCaptureInfo_v2 = st_w31d_mock_get_cap_info;
+                        rt_m1b->cu.cuMemcpyHtoDAsync_v2 = st_w31d_count_htod_async;
+                        rt_m1b->cu.cuMemcpyHtoD_v2 = st_w31d_count_htod;
+                        rt_m1b->cu.cuStreamSynchronize = st_w31d_count_stream_sync;
+                        rt_m1b->cu.cuMemFree_v2 = st_w31d_synth_free;
+                        rt_m1b->cu.cuGraphExecDestroy = st_w31d_synth_exec_destroy;
+
+                        RtLlama3Call l3c = { rt_m1b, ec, eb, sizeof(eb) };
+                        cap_ok = rt_llama3_capture(l3c, m, 0, L3_ATTN);
+                        pois = rt_m1b->poisoned;
+                        is_cap = rt_m1b->cu.is_capturing;
+                        stuck = rt_m1b->cu.capture_stuck;
+
+                        /* Direct rt_llama3_commit guard + rollback close. */
+                        commit_ok = rt_llama3_commit(l3c, &g_dist_groups[0], cap_ok);
+                        pend_on = g_dg_pending.on;
+                        pg_aborted = g_dist_groups[0].aborted;
+                        comm_null = (g_dist_groups[0].nccl_comm == NULL);
+                        staging = g_st_w31d_staging_calls;
+                        ag_calls = g_st_w31d_nccl_ag_calls;
+                        abort_calls = g_st_w31d_nccl_abort_calls;
+
+                        rt_llama3_close(rt_m1b);
+                        model_cleared = (rt_m1b->llama3_model == NULL);
+                        syncs = g_st_w31d_stream_sync_calls;
+                        frees = g_st_w31d_synth_free_calls;
+                        exec_destroys = g_st_w31d_exec_destroy_calls;
+                        if (g_st_w31d_orig_end_cap) {
+                            CUgraph mg = NULL;
+                            (void)g_st_w31d_orig_end_cap(rt_m1b->cu.stream, &mg);
+                            if (mg && rt_m1b->cu.cuGraphDestroy) (void)rt_m1b->cu.cuGraphDestroy(mg);
+                        }
+                    } else {
+                        if (ov_s && rt_m1b->cu.cuStreamDestroy_v2) (void)rt_m1b->cu.cuStreamDestroy_v2(ov_s);
+                        free(m);
+                    }
+
+                    rt_m1b->cu.is_mock = sv_is_mock;
+                    g_fx = sv_fx;
+                    g_nccl_p2p = sv_p2p;
+                    g_nccl = sv_nccl;
+                    g_dg_pending = sv_pend;
+                    g_dist_groups[0] = sv_pg;
+                    g_rt_reg_owner = sv_owner;
+                    ffi_unbind_cuda(rt_m1b);
+                }
+                ffi_unlock();
+                st_check(fx_on && !cap_ok && !commit_ok && pois && is_cap && stuck &&
+                             !pend_on && pg_aborted && comm_null &&
+                             staging == 0 && ag_calls == 0 && abort_calls == 1 &&
+                             model_cleared && syncs == 0 && frees == 0 && exec_destroys == 0,
+                         "W31D R9-M1b stuck layer capture -> rt_llama3_commit aborts comm (0 staging, 0 ag, 1 abort, 0 sync/free/exec)");
+                st_check(alien_ml_ffi_destroy(st_m1b) == RT_FFI_OK,
+                         "W31D R9-M1b destroy clean");
+            }
+        }
+
+        /* M2 (deferred cuBLAS/cuBLASLt owner): alien_ml_ffi_destroy under stuck capture skips cublasDestroy_v2 and
+         * cublasLtDestroy (0 calls each), defers both handles into the process-lifetime owner
+         * (rooted for 0 Valgrind/LSan lost bytes), and still destroys normally when not stuck. */
+        {
+            RtFfiState *st_m2 = alien_ml_ffi_create("cuda", 0);
+            st_check(st_m2 != NULL, "W31D R9-M2 stuck cuBLAS/cuBLASLt deferral create session");
+            if (st_m2) {
+                void *fake_cb = calloc(1, 32u);
+                void *fake_lt = calloc(1, 32u);
+                size_t before_cnt = rt_cublas_stuck_handle_count();
+                bool armed = false;
+                ffi_lock();
+                RtState *rt_m2 = st_w31d_find_rt(st_m2);
+                if (rt_m2 && fake_cb && fake_lt && ffi_bind_cuda(rt_m2) == RT_FFI_OK) {
+                    struct RtCublasLt *lt_m2 = (struct RtCublasLt *)calloc(1, sizeof(*lt_m2));
+                    if (lt_m2) {
+                        if (rt_m2->cublas.loaded && rt_m2->cublas.handle && rt_m2->cublas.cublasDestroy_v2) {
+                            (void)rt_m2->cublas.cublasDestroy_v2(rt_m2->cublas.handle);
+                        }
+                        rt_m2->cublas.loaded = true;
+                        rt_m2->cublas.handle = (cublasHandle_t)fake_cb;
+                        rt_m2->cublas.cublasDestroy_v2 = st_w31d_mock_cublas_destroy;
+                        rt_m2->cublas.ws[0].ptr = (CUdeviceptr)0x570CD001ULL;
+                        rt_m2->cublas.n_ws = 1;
+                        lt_m2->handle = (RtLtHandle)fake_lt;
+                        lt_m2->destroy = st_w31d_mock_cublaslt_destroy;
+                        lt_m2->plan_ws = (CUdeviceptr)0x570CD002ULL;
+                        rt_m2->cublaslt = lt_m2;
+                        g_st_w31d_cublas_destroy_calls = 0;
+                        g_st_w31d_cublaslt_destroy_calls = 0;
+                        g_st_w31d_synth_free_calls = 0;
+                        rt_m2->cu.cuMemFree_v2 = st_w31d_synth_free;
+                        rt_m2->cu.is_capturing = true;
+                        rt_m2->cu.capture_stuck = true;
+                        rt_m2->poisoned = true;
+                        armed = true;
+                    }
+                    ffi_unbind_cuda(rt_m2);
+                }
+                ffi_unlock();
+                int32_t d_rc = alien_ml_ffi_destroy(st_m2);
+                if (!armed) {
+                    free(fake_cb);
+                    free(fake_lt);
+                }
+                size_t after_cnt = rt_cublas_stuck_handle_count();
+                bool found_cb = false, found_lt = false;
+                for (size_t idx = before_cnt; idx < after_cnt; ++idx) {
+                    void *h = rt_cublas_stuck_handle_at(idx);
+                    if (h == fake_cb) found_cb = true;
+                    if (h == fake_lt) found_lt = true;
+                }
+                st_check(armed && d_rc == RT_FFI_OK &&
+                             g_st_w31d_cublas_destroy_calls == 0 &&
+                             g_st_w31d_cublaslt_destroy_calls == 0 &&
+                             g_st_w31d_synth_free_calls == 0 &&
+                             after_cnt >= before_cnt + 2u &&
+                             found_cb && found_lt,
+                         "W31D R9-M2a stuck alien_ml_ffi_destroy skips cublasDestroy_v2 & cublasLtDestroy and defers both handles");
+            }
+            /* M2b: non-stuck sanity check still invokes both destroy callbacks with 0 deferrals. */
+            RtFfiState *st_m2b = alien_ml_ffi_create("cuda", 0);
+            st_check(st_m2b != NULL, "W31D R9-M2b non-stuck cuBLAS/cuBLASLt destroy create session");
+            if (st_m2b) {
+                int dummy_cb = 1, dummy_lt = 2;
+                size_t before_cnt = rt_cublas_stuck_handle_count();
+                bool armed = false;
+                ffi_lock();
+                RtState *rt_m2b = st_w31d_find_rt(st_m2b);
+                if (rt_m2b && ffi_bind_cuda(rt_m2b) == RT_FFI_OK) {
+                    struct RtCublasLt *lt_m2b = (struct RtCublasLt *)calloc(1, sizeof(*lt_m2b));
+                    if (lt_m2b) {
+                        if (rt_m2b->cublas.loaded && rt_m2b->cublas.handle && rt_m2b->cublas.cublasDestroy_v2) {
+                            (void)rt_m2b->cublas.cublasDestroy_v2(rt_m2b->cublas.handle);
+                        }
+                        rt_m2b->cublas.loaded = true;
+                        rt_m2b->cublas.handle = (cublasHandle_t)&dummy_cb;
+                        rt_m2b->cublas.cublasDestroy_v2 = st_w31d_mock_cublas_destroy;
+                        lt_m2b->handle = (RtLtHandle)&dummy_lt;
+                        lt_m2b->destroy = st_w31d_mock_cublaslt_destroy;
+                        rt_m2b->cublaslt = lt_m2b;
+                        g_st_w31d_cublas_destroy_calls = 0;
+                        g_st_w31d_cublaslt_destroy_calls = 0;
+                        armed = true;
+                    }
+                    ffi_unbind_cuda(rt_m2b);
+                }
+                ffi_unlock();
+                int32_t d_rc = alien_ml_ffi_destroy(st_m2b);
+                st_check(armed && d_rc == RT_FFI_OK &&
+                             g_st_w31d_cublas_destroy_calls == 1 &&
+                             g_st_w31d_cublaslt_destroy_calls == 1 &&
+                             rt_cublas_stuck_handle_count() == before_cnt,
+                         "W31D R9-M2b non-stuck alien_ml_ffi_destroy invokes cublasDestroy_v2 & cublasLtDestroy cleanly");
+            }
+        }
+
+        /* M3 (O(1) kernel HT removal): Strict O(1) kernel hash removal via ht_pos_plus1 + O(N) CPU-only bulk cleanup
+         * under 256 same-bucket hash collisions (0 probes on remove, 0 tombstones after CPU-only clear). */
+        {
+            RtFfiState *st_m3 = alien_ml_ffi_create("cpu", 0);
+            st_check(st_m3 != NULL, "W31D R9-M3 kernel hash O(1) remove create session");
+            if (st_m3) {
+                bool all_collided = true, pos_exact = true, o1_direct_ok = false;
+                bool bulk_ok = false;
+                ffi_lock();
+                RtState *rt_m3 = st_w31d_find_rt(st_m3);
+                if (rt_m3) {
+                    const uint32_t target_bkt = 17u;
+                    for (int i = 1; i <= 256; ++i) {
+                        RtKernel *k = &rt_m3->kernels[i];
+                        memset(k, 0, sizeof(*k));
+                        k->in_use = true;
+                        k->id = i;
+                        k->is_ptx = false;
+                        snprintf(k->name, sizeof(k->name), "m3");
+                        k->bx = (uint32_t)i;
+                        k->by = 1u;
+                        k->bz = 1u;
+                        memset(k->code_sha, '0', 64u);
+                        k->code_sha[64] = '\0';
+                        /* Pre-hash prefix through code_sha[0..61], then solve 2-byte suffix in O(1) expected steps. */
+                        uint64_t hp = 14695981039346656037ULL;
+                        uint8_t ptx_b = 0u;
+                        hp = rt_fnv1a_bytes(hp, &ptx_b, sizeof(ptx_b));
+                        hp = rt_fnv1a_bytes(hp, k->name, strlen(k->name) + 1u);
+                        hp = rt_fnv1a_bytes(hp, &k->bx, sizeof(k->bx));
+                        hp = rt_fnv1a_bytes(hp, &k->by, sizeof(k->by));
+                        hp = rt_fnv1a_bytes(hp, &k->bz, sizeof(k->bz));
+                        hp = rt_fnv1a_bytes(hp, &k->smem_bytes, sizeof(k->smem_bytes));
+                        hp = rt_fnv1a_bytes(hp, &k->naliases, sizeof(k->naliases));
+                        hp = rt_fnv1a_bytes(hp, k->code_sha, 62u);
+                        bool found_suf = false;
+                        for (uint32_t s = 0; s < 65536u; ++s) {
+                            uint8_t b0 = (uint8_t)(s & 0xffu), b1 = (uint8_t)((s >> 8) & 0xffu);
+                            if (b0 == 0u || b1 == 0u) continue;
+                            uint64_t h = (hp ^ b0) * 1099511628211ULL;
+                            h = (h ^ b1) * 1099511628211ULL;
+                            if (((uint32_t)h & RT_KERNEL_HASH_MASK) == target_bkt) {
+                                k->code_sha[62] = (char)b0;
+                                k->code_sha[63] = (char)b1;
+                                found_suf = true;
+                                break;
+                            }
+                        }
+                        if (!found_suf) {
+                            all_collided = false;
+                            break;
+                        }
+                        uint64_t full_h = rt_kernel_identity_hash(false, k->name, k->bx, k->by, k->bz,
+                                                                  k->smem_bytes, 0, NULL, k->code_sha);
+                        if (((uint32_t)full_h & RT_KERNEL_HASH_MASK) != target_bkt) {
+                            all_collided = false;
+                            break;
+                        }
+                        rt_kernel_ht_insert(rt_m3, i);
+                        uint32_t exp_pos = (target_bkt + (uint32_t)(i - 1)) & RT_KERNEL_HASH_MASK;
+                        if (k->ht_pos_plus1 != (uint16_t)(exp_pos + 1u) ||
+                            rt_m3->kernel_ht[exp_pos] != (int16_t)i) {
+                            pos_exact = false;
+                        }
+                    }
+                    if (all_collided && pos_exact) {
+                        /* Break head bucket with RT_KERNEL_HT_EMPTY: only O(1) ht_pos_plus1 removal
+                         * can tombstone slot 256 at the tail of the 256-entry collision chain. */
+                        uint32_t tail_pos = (target_bkt + 255u) & RT_KERNEL_HASH_MASK;
+                        rt_m3->kernel_ht[target_bkt] = RT_KERNEL_HT_EMPTY;
+                        rt_kernel_ht_remove(rt_m3, 256);
+                        o1_direct_ok = (rt_m3->kernel_ht[tail_pos] == RT_KERNEL_HT_TOMB &&
+                                        rt_m3->kernels[256].ht_pos_plus1 == 0u);
+                        rt_m3->kernel_ht[target_bkt] = 1;
+                        rt_m3->kernels[256].in_use = false;
+
+                        /* CPU-only bulk cleanup via rt_kernels_cleanup (0 PTX survivors): O(table_size) direct clear, 0 tombstones. */
+                        for (int i = 2; i <= 128; ++i) {
+                            rt_kernel_ht_remove(rt_m3, i);
+                            rt_m3->kernels[i].in_use = false;
+                        }
+                        bool dl_ok = true;
+                        for (int i = 1; i <= 255; ++i) {
+                            if (!rt_m3->kernels[i].in_use) continue;
+                            rt_m3->kernels[i].dl_handle = dlopen(NULL, RTLD_LAZY);
+                            if (!rt_m3->kernels[i].dl_handle) dl_ok = false;
+                        }
+
+                        rt_kernels_cleanup(rt_m3);
+
+                        int tombs = 0, live_cpu = 0;
+                        for (uint32_t b = 0; b < RT_KERNEL_HASH_SIZE; ++b) {
+                            if (rt_m3->kernel_ht[b] == RT_KERNEL_HT_TOMB) tombs++;
+                        }
+                        for (int i = 1; i <= 255; ++i) {
+                            if (rt_m3->kernels[i].in_use || rt_m3->kernels[i].ht_pos_plus1 != 0u) live_cpu++;
+                        }
+                        bulk_ok = dl_ok && tombs == 0 && live_cpu == 0 &&
+                                  rt_m3->kernel_count == 0 && rt_m3->kernel_ht_used == 0;
+                    }
+                }
+                ffi_unlock();
+                st_check(all_collided && pos_exact && o1_direct_ok && bulk_ok,
+                         "W31D R9-M3 O(1) ht_pos_plus1 removal under 256 same-bucket collisions + O(N) CPU-only bulk cleanup (0 tombstones)");
+                st_check(alien_ml_ffi_destroy(st_m3) == RT_FFI_OK,
+                         "W31D R9-M3 destroy clean");
+            }
+        }
+
+        /* M4 (step_graph & dist-graph pins): T3 (step_graph cap_blocked), D5 (stale gen), D6 (used multi-group),
+         * and D7 (undeclared try_pg) regression & mutation-kill pins. */
+        {
+            /* T3: rt_llama3_close with live m->step_graph while cap_blocked invokes 0 exch_mode & 0 exec_destroy. */
+            RtFfiState *st_t3 = alien_ml_ffi_create("cuda", 0);
+            st_check(st_t3 != NULL, "W31D R9-M4-T3 create session");
+            if (st_t3) {
+                bool t3_ok = false;
+                ffi_lock();
+                RtState *rt_t3 = st_w31d_find_rt(st_t3);
+                if (rt_t3 && ffi_bind_cuda(rt_t3) == RT_FFI_OK) {
+                    RtLlama3Model *m = (RtLlama3Model *)calloc(1, sizeof(*m));
+                    if (m) {
+                        rt_t3->cgraphs[1].in_use = true;
+                        rt_t3->cgraphs[1].id = 1;
+                        rt_t3->cgraphs[1].engine_owned = true;
+                        rt_t3->cgraphs[1].exec = (CUgraphExec)(uintptr_t)0x570CE001ULL;
+                        rt_t3->live_cgraph_count = 1;
+                        m->step_graph = 1;
+                        rt_t3->llama3_model = m;
+                        g_st_w31d_orig_exch_mode = rt_t3->cu.cuThreadExchangeStreamCaptureMode;
+                        g_st_w31d_exch_calls = 0;
+                        g_st_w31d_exch_fail_on = 0;
+                        g_st_w31d_exec_destroy_calls = 0;
+                        rt_t3->cu.cuThreadExchangeStreamCaptureMode = st_w31d_exch_mode;
+                        rt_t3->cu.cuGraphExecDestroy = st_w31d_synth_exec_destroy;
+                        rt_t3->cu.is_capturing = true;
+                        rt_t3->cu.capture_stuck = true;
+                        rt_t3->poisoned = true;
+
+                        rt_llama3_close(rt_t3);
+                        t3_ok = (rt_t3->llama3_model == NULL &&
+                                 g_st_w31d_exch_calls == 0 &&
+                                 g_st_w31d_exec_destroy_calls == 0);
+                    }
+                    ffi_unbind_cuda(rt_t3);
+                }
+                ffi_unlock();
+                st_check(t3_ok && alien_ml_ffi_destroy(st_t3) == RT_FFI_OK &&
+                             g_st_w31d_exec_destroy_calls == 0,
+                         "W31D R9-M4-T3 rt_llama3_close with live step_graph under cap_blocked: 0 exch_mode, 0 exec_destroy");
+            }
+
+            /* D5, D6, D7: rt_dist_graph_abort_stuck stale-gen, multi-group used mask, and undeclared try_pg. */
+            {
+                RtDistGroup sv_pg0 = g_dist_groups[0], sv_pg1 = g_dist_groups[1];
+                uint64_t sv_gen0 = g_dist_close_gen[0], sv_gen1 = g_dist_close_gen[1];
+                RtDistGraph sv_dg = g_dgraph[1];
+                RtDistGraphPending sv_pend = g_dg_pending;
+                RtNcclApi sv_nccl = g_nccl;
+                RtNcclP2pApi sv_p2p = g_nccl_p2p;
+
+                g_nccl.loaded = true;
+                g_nccl.ncclCommAbort = st_w31d_mock_nccl_abort;
+                g_nccl_p2p.tried = true;
+                g_nccl_p2p.ncclCommAbort = st_w31d_mock_nccl_abort;
+
+                /* D5: stale gen must NOT abort recycled group 0. */
+                memset(&g_dist_groups[0], 0, sizeof(g_dist_groups[0]));
+                g_dist_groups[0].active = true;
+                g_dist_groups[0].is_nccl = true;
+                g_dist_groups[0].pg_id = 0;
+                g_dist_groups[0].send_fd = -1;
+                g_dist_groups[0].recv_fd = -1;
+                g_dist_groups[0].nccl_comm = (ncclComm_t)(uintptr_t)0x11;
+                g_dist_close_gen[0] = sv_gen0 + 5u;
+                memset(&g_dgraph[1], 0, sizeof(g_dgraph[1]));
+                g_dgraph[1].pg = 0;
+                g_dgraph[1].gen = sv_gen0 + 4u; /* stale */
+                g_dgraph[1].declared = true;
+                g_dgraph[1].n = 1;
+                g_dgraph[1].try_pg = -1;
+                g_st_w31d_nccl_abort_calls = 0;
+                rt_dist_graph_abort_stuck(1);
+                bool d5_ok = (!g_dist_groups[0].aborted &&
+                              g_dist_groups[0].nccl_comm == (ncclComm_t)(uintptr_t)0x11 &&
+                              g_st_w31d_nccl_abort_calls == 0);
+
+                /* D6: dg->used multi-group bitmask aborts BOTH distinct live groups. */
+                memset(&g_dist_groups[0], 0, sizeof(g_dist_groups[0]));
+                memset(&g_dist_groups[1], 0, sizeof(g_dist_groups[1]));
+                g_dist_groups[0].active = true;
+                g_dist_groups[0].is_nccl = true;
+                g_dist_groups[0].pg_id = 0;
+                g_dist_groups[0].send_fd = -1;
+                g_dist_groups[0].recv_fd = -1;
+                g_dist_groups[0].nccl_comm = (ncclComm_t)(uintptr_t)0x21;
+                g_dist_groups[1].active = true;
+                g_dist_groups[1].is_nccl = true;
+                g_dist_groups[1].pg_id = 1;
+                g_dist_groups[1].send_fd = -1;
+                g_dist_groups[1].recv_fd = -1;
+                g_dist_groups[1].nccl_comm = (ncclComm_t)(uintptr_t)0x22;
+                g_dist_close_gen[0] = sv_gen0 + 7u;
+                g_dist_close_gen[1] = sv_gen1 + 9u;
+                memset(&g_dgraph[1], 0, sizeof(g_dgraph[1]));
+                g_dgraph[1].pg = -1;
+                g_dgraph[1].try_pg = -1;
+                g_dgraph[1].used = (1u << 0) | (1u << 1);
+                g_dgraph[1].used_gen[0] = g_dist_close_gen[0];
+                g_dgraph[1].used_gen[1] = g_dist_close_gen[1];
+                g_st_w31d_nccl_abort_calls = 0;
+                rt_dist_graph_abort_stuck(1);
+                bool d6_ok = (g_dist_groups[0].aborted && g_dist_groups[0].nccl_comm == NULL &&
+                              g_dist_groups[1].aborted && g_dist_groups[1].nccl_comm == NULL &&
+                              g_st_w31d_nccl_abort_calls == 2);
+
+                /* D7: undeclared dg->try_pg (pg == -1, declared == false) aborts try_pg. */
+                memset(&g_dist_groups[0], 0, sizeof(g_dist_groups[0]));
+                g_dist_groups[0].active = true;
+                g_dist_groups[0].is_nccl = true;
+                g_dist_groups[0].pg_id = 0;
+                g_dist_groups[0].send_fd = -1;
+                g_dist_groups[0].recv_fd = -1;
+                g_dist_groups[0].nccl_comm = (ncclComm_t)(uintptr_t)0x31;
+                g_dist_close_gen[0] = sv_gen0 + 11u;
+                memset(&g_dgraph[1], 0, sizeof(g_dgraph[1]));
+                g_dgraph[1].pg = -1;
+                g_dgraph[1].declared = false;
+                g_dgraph[1].n = 0;
+                g_dgraph[1].used = 0;
+                g_dgraph[1].try_pg = 0;
+                g_dgraph[1].try_gen = g_dist_close_gen[0];
+                g_st_w31d_nccl_abort_calls = 0;
+                rt_dist_graph_abort_stuck(1);
+                bool d7_ok = (g_dist_groups[0].aborted && g_dist_groups[0].nccl_comm == NULL &&
+                              g_st_w31d_nccl_abort_calls == 1);
+
+                g_nccl_p2p = sv_p2p;
+                g_nccl = sv_nccl;
+                g_dg_pending = sv_pend;
+                g_dgraph[1] = sv_dg;
+                g_dist_close_gen[1] = sv_gen1;
+                g_dist_close_gen[0] = sv_gen0;
+                g_dist_groups[1] = sv_pg1;
+                g_dist_groups[0] = sv_pg0;
+
+                st_check(d5_ok, "W31D R9-M4-D5 rt_dist_graph_abort_stuck ignores stale dg->gen");
+                st_check(d6_ok, "W31D R9-M4-D6 rt_dist_graph_abort_stuck aborts all groups in dg->used bitmask");
+                st_check(d7_ok, "W31D R9-M4-D7 rt_dist_graph_abort_stuck aborts undeclared dg->try_pg");
+            }
+        }
+
+        /* --- Part N (W31D R10: stuck-capture NCCL teardown, O(N) mixed kernel cleanup,
+         * growable deferred handle owner, and tombstone-reuse ht_pos_plus1 pins) --- */
+        {
+            /* N1a: Unrelated live NCCL group during stuck-capture alien_ml_ffi_destroy (is_last=true ->
+             * rt_dist_cleanup_all) must NEVER call blocking ncclCommDestroy; uses ncclCommAbort instead. */
+            RtFfiState *st_n1a = alien_ml_ffi_create("cuda", 0);
+            st_check(st_n1a != NULL, "W31D R10-N1a create session");
+            if (st_n1a) {
+                RtDistGroup sv_pg0 = g_dist_groups[0];
+                uint64_t sv_gen0 = g_dist_close_gen[0];
+                RtNcclApi sv_nccl = g_nccl;
+                RtNcclP2pApi sv_p2p = g_nccl_p2p;
+                bool armed = false;
+                ffi_lock();
+                RtState *rt_n1a = st_w31d_find_rt(st_n1a);
+                if (rt_n1a && ffi_bind_cuda(rt_n1a) == RT_FFI_OK) {
+                    memset(&g_dist_groups[0], 0, sizeof(g_dist_groups[0]));
+                    g_dist_groups[0].active = true;
+                    g_dist_groups[0].owner = rt_n1a;
+                    g_dist_groups[0].pg_id = 0;
+                    g_dist_groups[0].is_nccl = true;
+                    g_dist_groups[0].aborted = false;
+                    g_dist_groups[0].send_fd = -1;
+                    g_dist_groups[0].recv_fd = -1;
+                    g_dist_groups[0].nccl_comm = (ncclComm_t)(uintptr_t)0x570CE101ULL;
+                    g_nccl.loaded = true;
+                    g_nccl.ncclCommDestroy = st_w31d_mock_nccl_destroy;
+                    g_nccl.ncclCommAbort = st_w31d_mock_nccl_abort;
+                    g_nccl_p2p.tried = true;
+                    g_nccl_p2p.ncclCommAbort = st_w31d_mock_nccl_abort;
+                    g_st_w31d_nccl_destroy_calls = 0;
+                    g_st_w31d_nccl_abort_calls = 0;
+                    rt_n1a->cu.is_capturing = true;
+                    rt_n1a->cu.capture_stuck = true;
+                    rt_n1a->poisoned = true;
+                    armed = true;
+                    ffi_unbind_cuda(rt_n1a);
+                }
+                ffi_unlock();
+                int32_t d_rc = alien_ml_ffi_destroy(st_n1a);
+                bool n1a_ok = armed && d_rc == RT_FFI_OK &&
+                              g_st_w31d_nccl_destroy_calls == 0 &&
+                              g_st_w31d_nccl_abort_calls == 1 &&
+                              !g_dist_groups[0].active &&
+                              g_dist_groups[0].nccl_comm == NULL;
+                g_nccl_p2p = sv_p2p;
+                g_nccl = sv_nccl;
+                g_dist_close_gen[0] = sv_gen0;
+                g_dist_groups[0] = sv_pg0;
+                st_check(n1a_ok,
+                         "W31D R10-N1a stuck-capture alien_ml_ffi_destroy aborts unrelated live NCCL group (0 ncclCommDestroy, 1 ncclCommAbort)");
+            }
+
+            /* N1b: Fallback when ncclCommAbort == NULL under stuck-capture alien_ml_ffi_destroy
+             * (with live sibling -> rt_dist_cleanup_owner): 0 ncclCommDestroy, communicator quarantined
+             * into process-lifetime deferred owner (0 Valgrind lost bytes). */
+            RtFfiState *st_sib = alien_ml_ffi_gpu_create("cpu", 0, 0);
+            RtFfiState *st_n1b = alien_ml_ffi_gpu_create("cuda", 0, 0);
+            st_check(st_sib != NULL && st_n1b != NULL, "W31D R10-N1b create sibling + cuda sessions");
+            if (st_sib && st_n1b) {
+                RtDistGroup sv_pg0 = g_dist_groups[0];
+                uint64_t sv_gen0 = g_dist_close_gen[0];
+                RtNcclApi sv_nccl = g_nccl;
+                RtNcclP2pApi sv_p2p = g_nccl_p2p;
+                void *mock_comm = calloc(1, 32u);
+                size_t before_cnt = rt_cublas_stuck_handle_count();
+                bool armed = false;
+                ffi_lock();
+                RtState *rt_n1b = st_w31d_find_rt(st_n1b);
+                if (rt_n1b && mock_comm && ffi_bind_cuda(rt_n1b) == RT_FFI_OK) {
+                    memset(&g_dist_groups[0], 0, sizeof(g_dist_groups[0]));
+                    g_dist_groups[0].active = true;
+                    g_dist_groups[0].owner = rt_n1b;
+                    g_dist_groups[0].pg_id = 0;
+                    g_dist_groups[0].is_nccl = true;
+                    g_dist_groups[0].aborted = false;
+                    g_dist_groups[0].send_fd = -1;
+                    g_dist_groups[0].recv_fd = -1;
+                    g_dist_groups[0].nccl_comm = (ncclComm_t)mock_comm;
+                    g_nccl.loaded = true;
+                    g_nccl.ncclCommDestroy = st_w31d_mock_nccl_destroy;
+                    g_nccl.ncclCommAbort = NULL;
+                    g_nccl_p2p.tried = true;
+                    g_nccl_p2p.ncclCommAbort = NULL;
+                    g_st_w31d_nccl_destroy_calls = 0;
+                    g_st_w31d_nccl_abort_calls = 0;
+                    rt_n1b->cu.is_capturing = true;
+                    rt_n1b->cu.capture_stuck = true;
+                    rt_n1b->poisoned = true;
+                    armed = true;
+                    ffi_unbind_cuda(rt_n1b);
+                }
+                ffi_unlock();
+                int32_t d_rc = alien_ml_ffi_destroy(st_n1b);
+                if (!armed) free(mock_comm);
+                size_t after_cnt = rt_cublas_stuck_handle_count();
+                bool found_comm = false;
+                for (size_t idx = before_cnt; idx < after_cnt; ++idx) {
+                    if (rt_cublas_stuck_handle_at(idx) == mock_comm) {
+                        found_comm = true;
+                        break;
+                    }
+                }
+                bool n1b_ok = armed && d_rc == RT_FFI_OK &&
+                              g_st_w31d_nccl_destroy_calls == 0 &&
+                              g_st_w31d_nccl_abort_calls == 0 &&
+                              !g_dist_groups[0].active &&
+                              g_dist_groups[0].nccl_comm == NULL &&
+                              after_cnt >= before_cnt + 1u &&
+                              found_comm;
+                g_nccl_p2p = sv_p2p;
+                g_nccl = sv_nccl;
+                g_dist_close_gen[0] = sv_gen0;
+                g_dist_groups[0] = sv_pg0;
+                st_check(n1b_ok,
+                         "W31D R10-N1b stuck-capture alien_ml_ffi_destroy with ncclCommAbort==NULL skips ncclCommDestroy and quarantines comm");
+                st_check(alien_ml_ffi_destroy(st_sib) == RT_FFI_OK,
+                         "W31D R10-N1b sibling destroy clean");
+            } else {
+                if (st_n1b) (void)alien_ml_ffi_destroy(st_n1b);
+                if (st_sib) (void)alien_ml_ffi_destroy(st_sib);
+            }
+
+            /* N2: Mixed 256 same-bucket colliding PTX survivors + 4 CPU slots in rt_kernels_cleanup:
+             * 0 rehashes (CPU buckets remain RT_KERNEL_HT_TOMB, all 256 PTX slots keep exact ht_pos_plus1). */
+            RtFfiState *st_n2 = alien_ml_ffi_create("cpu", 0);
+            st_check(st_n2 != NULL, "W31D R10-N2 mixed PTX+CPU cleanup create session");
+            if (st_n2) {
+                bool setup_ok = true, tomb_ok = true, ptx_ok = true;
+                ffi_lock();
+                RtState *rt_n2 = st_w31d_find_rt(st_n2);
+                if (rt_n2) {
+                    const uint32_t target_bkt = 23u;
+                    uint16_t orig_p1[261];
+                    memset(orig_p1, 0, sizeof(orig_p1));
+                    for (int i = 1; i <= 260; ++i) {
+                        bool is_ptx = (i >= 5);
+                        RtKernel *k = &rt_n2->kernels[i];
+                        memset(k, 0, sizeof(*k));
+                        k->in_use = true;
+                        k->id = i;
+                        k->is_ptx = is_ptx;
+                        snprintf(k->name, sizeof(k->name), "n2");
+                        k->bx = (uint32_t)i;
+                        k->by = 1u;
+                        k->bz = 1u;
+                        memset(k->code_sha, '1', 64u);
+                        k->code_sha[64] = '\0';
+                        uint64_t hp = 14695981039346656037ULL;
+                        uint8_t ptx_b = is_ptx ? 1u : 0u;
+                        hp = rt_fnv1a_bytes(hp, &ptx_b, sizeof(ptx_b));
+                        hp = rt_fnv1a_bytes(hp, k->name, strlen(k->name) + 1u);
+                        hp = rt_fnv1a_bytes(hp, &k->bx, sizeof(k->bx));
+                        hp = rt_fnv1a_bytes(hp, &k->by, sizeof(k->by));
+                        hp = rt_fnv1a_bytes(hp, &k->bz, sizeof(k->bz));
+                        hp = rt_fnv1a_bytes(hp, &k->smem_bytes, sizeof(k->smem_bytes));
+                        hp = rt_fnv1a_bytes(hp, &k->naliases, sizeof(k->naliases));
+                        hp = rt_fnv1a_bytes(hp, k->code_sha, 62u);
+                        bool found_suf = false;
+                        for (uint32_t s = 0; s < 65536u; ++s) {
+                            uint8_t b0 = (uint8_t)(s & 0xffu), b1 = (uint8_t)((s >> 8) & 0xffu);
+                            if (b0 == 0u || b1 == 0u) continue;
+                            uint64_t h = (hp ^ b0) * 1099511628211ULL;
+                            h = (h ^ b1) * 1099511628211ULL;
+                            if (((uint32_t)h & RT_KERNEL_HASH_MASK) == target_bkt) {
+                                k->code_sha[62] = (char)b0;
+                                k->code_sha[63] = (char)b1;
+                                found_suf = true;
+                                break;
+                            }
+                        }
+                        if (!found_suf) { setup_ok = false; break; }
+                        if (!is_ptx) {
+                            k->dl_handle = dlopen(NULL, RTLD_LAZY);
+                            if (!k->dl_handle) { setup_ok = false; break; }
+                        }
+                        rt_kernel_ht_insert(rt_n2, i);
+                        orig_p1[i] = k->ht_pos_plus1;
+                        uint32_t exp_pos = (target_bkt + (uint32_t)(i - 1)) & RT_KERNEL_HASH_MASK;
+                        if (k->ht_pos_plus1 != (uint16_t)(exp_pos + 1u) ||
+                            rt_n2->kernel_ht[exp_pos] != (int16_t)i) {
+                            setup_ok = false;
+                            break;
+                        }
+                    }
+                    if (setup_ok) {
+                        rt_kernels_cleanup(rt_n2);
+                        for (int i = 1; i <= 4; ++i) {
+                            uint32_t pos = (target_bkt + (uint32_t)(i - 1)) & RT_KERNEL_HASH_MASK;
+                            if (rt_n2->kernels[i].in_use || rt_n2->kernels[i].dl_handle != NULL ||
+                                rt_n2->kernels[i].ht_pos_plus1 != 0u ||
+                                rt_n2->kernel_ht[pos] != RT_KERNEL_HT_TOMB) {
+                                tomb_ok = false;
+                            }
+                        }
+                        for (int i = 5; i <= 260; ++i) {
+                            RtKernel *k = &rt_n2->kernels[i];
+                            uint64_t kh = rt_kernel_identity_hash(true, k->name, k->bx, k->by, k->bz,
+                                                                  0u, 0, NULL, k->code_sha);
+                            int hit = rt_kernel_ht_find(rt_n2, kh, true, k->name, k->bx, k->by, k->bz,
+                                                        0u, 0, NULL, k->code_sha);
+                            if (!k->in_use || k->ht_pos_plus1 != orig_p1[i] ||
+                                rt_n2->kernel_ht[orig_p1[i] - 1u] != (int16_t)i || hit != i) {
+                                ptx_ok = false;
+                            }
+                        }
+                        if (rt_n2->kernel_count != 256) ptx_ok = false;
+                    }
+                    for (int i = 1; i <= 260; ++i) {
+                        if (!rt_n2->kernels[i].is_ptx && rt_n2->kernels[i].dl_handle) {
+                            dlclose(rt_n2->kernels[i].dl_handle);
+                        }
+                        memset(&rt_n2->kernels[i], 0, sizeof(rt_n2->kernels[i]));
+                    }
+                    rt_kernel_ht_rehash(rt_n2);
+                    rt_kernel_free_rebuild(rt_n2);
+                } else {
+                    setup_ok = false;
+                }
+                ffi_unlock();
+                st_check(setup_ok && tomb_ok && ptx_ok,
+                         "W31D R10-N2 mixed 256 colliding PTX survivors + 4 CPU slots in rt_kernels_cleanup: 0 rehashes, exact ht_pos_plus1 preserved");
+                st_check(alien_ml_ffi_destroy(st_n2) == RT_FFI_OK,
+                         "W31D R10-N2 destroy clean");
+            }
+
+            /* N3: Unbounded growable deferred stuck-handle owner (> 256 handles, 0 silent drops). */
+            {
+                size_t before = rt_cublas_stuck_handle_count();
+                size_t drop_before = rt_cublas_stuck_handle_dropped();
+                bool all_ok = true;
+                for (size_t i = 0; i < 260u; ++i) {
+                    void *sentinel = (void *)(uintptr_t)(0x10000u + i * 8u);
+                    if (!rt_cublas_defer_stuck_handle(sentinel)) all_ok = false;
+                }
+                size_t after = rt_cublas_stuck_handle_count();
+                bool n3_ok = all_ok &&
+                             after == before + 260u &&
+                             rt_cublas_stuck_handle_dropped() == drop_before &&
+                             rt_cublas_stuck_handle_at(before) == (void *)(uintptr_t)0x10000u &&
+                             rt_cublas_stuck_handle_at(before + 255u) == (void *)(uintptr_t)(0x10000u + 255u * 8u) &&
+                             rt_cublas_stuck_handle_at(before + 259u) == (void *)(uintptr_t)(0x10000u + 259u * 8u) &&
+                             rt_cublas_stuck_handle_at(before + 260u) == NULL;
+                st_check(n3_ok,
+                         "W31D R10-N3 growable deferred stuck-handle owner retains 260+ handles with 0 silent drops");
+            }
+
+            /* N4: Tombstone-reuse ht_pos_plus1 recording in rt_kernel_ht_insert + subsequent O(1) remove. */
+            RtFfiState *st_n4 = alien_ml_ffi_create("cpu", 0);
+            st_check(st_n4 != NULL, "W31D R10-N4 tombstone-reuse create session");
+            if (st_n4) {
+                bool n4_ok = false;
+                ffi_lock();
+                RtState *rt_n4 = st_w31d_find_rt(st_n4);
+                if (rt_n4) {
+                    const uint32_t bkt = 31u;
+                    bool prep_ok = true;
+                    for (int i = 1; i <= 2; ++i) {
+                        RtKernel *k = &rt_n4->kernels[i];
+                        memset(k, 0, sizeof(*k));
+                        k->in_use = true;
+                        k->id = i;
+                        k->is_ptx = false;
+                        snprintf(k->name, sizeof(k->name), "n4");
+                        k->bx = (uint32_t)i;
+                        k->by = 1u;
+                        k->bz = 1u;
+                        memset(k->code_sha, '2', 64u);
+                        k->code_sha[64] = '\0';
+                        uint64_t hp = 14695981039346656037ULL;
+                        uint8_t ptx_b = 0u;
+                        hp = rt_fnv1a_bytes(hp, &ptx_b, sizeof(ptx_b));
+                        hp = rt_fnv1a_bytes(hp, k->name, strlen(k->name) + 1u);
+                        hp = rt_fnv1a_bytes(hp, &k->bx, sizeof(k->bx));
+                        hp = rt_fnv1a_bytes(hp, &k->by, sizeof(k->by));
+                        hp = rt_fnv1a_bytes(hp, &k->bz, sizeof(k->bz));
+                        hp = rt_fnv1a_bytes(hp, &k->smem_bytes, sizeof(k->smem_bytes));
+                        hp = rt_fnv1a_bytes(hp, &k->naliases, sizeof(k->naliases));
+                        hp = rt_fnv1a_bytes(hp, k->code_sha, 62u);
+                        bool found = false;
+                        for (uint32_t s = 0; s < 65536u; ++s) {
+                            uint8_t b0 = (uint8_t)(s & 0xffu), b1 = (uint8_t)((s >> 8) & 0xffu);
+                            if (b0 == 0u || b1 == 0u) continue;
+                            uint64_t h = (hp ^ b0) * 1099511628211ULL;
+                            h = (h ^ b1) * 1099511628211ULL;
+                            if (((uint32_t)h & RT_KERNEL_HASH_MASK) == bkt) {
+                                k->code_sha[62] = (char)b0;
+                                k->code_sha[63] = (char)b1;
+                                found = true;
+                                break;
+                            }
+                        }
+                        if (!found) { prep_ok = false; break; }
+                    }
+                    if (prep_ok) {
+                        rt_kernel_ht_insert(rt_n4, 1);
+                        bool step1 = (rt_n4->kernels[1].ht_pos_plus1 == (uint16_t)(bkt + 1u) &&
+                                      rt_n4->kernel_ht[bkt] == 1);
+                        rt_kernel_ht_remove(rt_n4, 1);
+                        bool step2 = (rt_n4->kernel_ht[bkt] == RT_KERNEL_HT_TOMB &&
+                                      rt_n4->kernels[1].ht_pos_plus1 == 0u);
+                        rt_n4->kernels[1].in_use = false;
+                        rt_kernel_ht_insert(rt_n4, 2);
+                        bool step3 = (rt_n4->kernels[2].ht_pos_plus1 == (uint16_t)(bkt + 1u) &&
+                                      rt_n4->kernel_ht[bkt] == 2);
+                        rt_kernel_ht_remove(rt_n4, 2);
+                        bool step4 = (rt_n4->kernel_ht[bkt] == RT_KERNEL_HT_TOMB &&
+                                      rt_n4->kernels[2].ht_pos_plus1 == 0u);
+                        rt_n4->kernels[2].in_use = false;
+                        n4_ok = step1 && step2 && step3 && step4;
+                    }
+                    memset(&rt_n4->kernels[1], 0, sizeof(rt_n4->kernels[1]));
+                    memset(&rt_n4->kernels[2], 0, sizeof(rt_n4->kernels[2]));
+                    rt_kernel_ht_rehash(rt_n4);
+                    rt_kernel_free_rebuild(rt_n4);
+                }
+                ffi_unlock();
+                st_check(n4_ok,
+                         "W31D R10-N4 tombstone-reuse records exact ht_pos_plus1 and supports subsequent O(1) remove");
+                st_check(alien_ml_ffi_destroy(st_n4) == RT_FFI_OK,
+                         "W31D R10-N4 destroy clean");
+            }
+        }
+
+        /* --- Part O (W31D R11: exhaustive stuck-capture shutdown guards, aborted-group fallback,
+         * and multi-handle deferral scanning) --- */
+        {
+            /* O1: rt_hr_free, rt_dma_cp_free, rt_dma_free, rt_dma_cap_free via alien_ml_ffi_destroy ->
+             * rt_dist_cleanup_owner -> rt_dist_close_group_ex(pg, true) with poisoned==false:
+             * 0 cuMemHostUnregister, 0 cuMemFreeHost, 0 cuModuleUnload, 0 ncclCommDestroy, 1 ncclCommAbort. */
+            RtFfiState *st_o1_sib = alien_ml_ffi_gpu_create("cpu", 0, 0);
+            RtFfiState *st_o1 = alien_ml_ffi_gpu_create("cuda", 0, 0);
+            st_check(st_o1_sib != NULL && st_o1 != NULL, "W31D R11-O1 create sibling + cuda sessions");
+            if (st_o1_sib && st_o1) {
+                RtDistGroup sv_pg0 = g_dist_groups[0];
+                uint64_t sv_gen0 = g_dist_close_gen[0];
+                RtNcclApi sv_nccl = g_nccl;
+                RtNcclP2pApi sv_p2p = g_nccl_p2p;
+                RtOsState sv_osg = g_osg;
+                RtHrChan sv_hr0 = g_hr[0];
+                RtDmaChan sv_dma0 = g_dma[0];
+                RtDmaCap sv_dcap0 = g_dma_cap[0];
+
+                void *hr_map = mmap(NULL, 4096u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                void *dma_map = mmap(NULL, RT_DMA_CTL_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                void *dma_cp_map = mmap(NULL, 4096u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                void *dcap_map = mmap(NULL, RT_DMA_CAP_CTL_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                bool maps_ok = (hr_map != MAP_FAILED && dma_map != MAP_FAILED &&
+                                dma_cp_map != MAP_FAILED && dcap_map != MAP_FAILED);
+                bool armed = false;
+                if (maps_ok) {
+                    ffi_lock();
+                    RtState *rt_o1 = st_w31d_find_rt(st_o1);
+                    if (rt_o1 && ffi_bind_cuda(rt_o1) == RT_FFI_OK) {
+                        memset(&g_dist_groups[0], 0, sizeof(g_dist_groups[0]));
+                        g_dist_groups[0].active = true;
+                        g_dist_groups[0].owner = rt_o1;
+                        g_dist_groups[0].pg_id = 0;
+                        g_dist_groups[0].is_nccl = true;
+                        g_dist_groups[0].aborted = false;
+                        g_dist_groups[0].send_fd = -1;
+                        g_dist_groups[0].recv_fd = -1;
+                        g_dist_groups[0].nccl_comm = (ncclComm_t)(uintptr_t)0x570CF010ULL;
+
+                        memset(&g_hr[0], 0, sizeof(g_hr[0]));
+                        g_hr[0].st = rt_o1;
+                        g_hr[0].state = RT_HR_READY;
+                        g_hr[0].map = (uint8_t *)hr_map;
+                        g_hr[0].bytes = 4096u;
+                        g_hr[0].reg = true;
+                        g_hr[0].stage = (void *)(uintptr_t)0x570CF011ULL;
+
+                        memset(&g_dma[0], 0, sizeof(g_dma[0]));
+                        g_dma[0].st = rt_o1;
+                        g_dma[0].state = RT_DMA_READY;
+                        g_dma[0].rank = 0;
+                        g_dma[0].map = (uint8_t *)dma_map;
+                        g_dma[0].bytes = RT_DMA_CTL_BYTES;
+                        g_dma[0].reg = true;
+                        g_dma[0].stage = (void *)(uintptr_t)0x570CF012ULL;
+                        g_dma[0].cp_state = RT_DMA_READY;
+                        g_dma[0].cp_map = (uint8_t *)dma_cp_map;
+                        g_dma[0].cp_bytes = 4096u;
+                        g_dma[0].cp_reg = true;
+
+                        memset(&g_dma_cap[0], 0, sizeof(g_dma_cap[0]));
+                        g_dma_cap[0].st = rt_o1;
+                        g_dma_cap[0].state = RT_DMA_READY;
+                        g_dma_cap[0].map = (uint8_t *)dcap_map;
+                        g_dma_cap[0].bytes = RT_DMA_CAP_CTL_BYTES;
+                        g_dma_cap[0].reg = true;
+                        g_dma_cap[0].mod = (CUmodule)(uintptr_t)0x570CF013ULL;
+
+                        g_osg.cuMemHostUnregister = st_w31d_mock_host_unreg;
+                        g_osg.cuMemFreeHost = st_w31d_mock_host_free;
+                        g_nccl.loaded = true;
+                        g_nccl.ncclCommDestroy = st_w31d_mock_nccl_destroy;
+                        g_nccl.ncclCommAbort = st_w31d_mock_nccl_abort;
+                        g_nccl_p2p.tried = true;
+                        g_nccl_p2p.ncclCommAbort = st_w31d_mock_nccl_abort;
+
+                        g_st_w31d_host_unreg_calls = 0;
+                        g_st_w31d_host_free_calls = 0;
+                        g_st_w31d_mod_unload_calls = 0;
+                        g_st_w31d_nccl_destroy_calls = 0;
+                        g_st_w31d_nccl_abort_calls = 0;
+
+                        rt_o1->cu.cuModuleUnload = st_w31d_mock_mod_unload;
+                        rt_o1->cu.is_capturing = true;
+                        rt_o1->cu.capture_stuck = true;
+                        rt_o1->poisoned = false; /* isolate capture_stuck from poisoned */
+                        armed = true;
+                        ffi_unbind_cuda(rt_o1);
+                    }
+                    ffi_unlock();
+                }
+                int32_t d_rc = alien_ml_ffi_destroy(st_o1);
+                /* Verify still-CUDA-registered host mappings stayed mapped under cap_blocked, then release test VMAs. */
+                bool maps_kept = false;
+                if (armed) {
+                    uint8_t touch = ((volatile uint8_t *)hr_map)[0] ^ ((volatile uint8_t *)dma_map)[0] ^
+                                    ((volatile uint8_t *)dma_cp_map)[0] ^ ((volatile uint8_t *)dcap_map)[0];
+                    (void)touch;
+                    maps_kept = true;
+                }
+                if (hr_map != MAP_FAILED) munmap(hr_map, 4096u);
+                if (dma_map != MAP_FAILED) munmap(dma_map, RT_DMA_CTL_BYTES);
+                if (dma_cp_map != MAP_FAILED) munmap(dma_cp_map, 4096u);
+                if (dcap_map != MAP_FAILED) munmap(dcap_map, RT_DMA_CAP_CTL_BYTES);
+                bool o1_ok = armed && maps_kept && d_rc == RT_FFI_OK &&
+                             g_st_w31d_host_unreg_calls == 0 &&
+                             g_st_w31d_host_free_calls == 0 &&
+                             g_st_w31d_mod_unload_calls == 0 &&
+                             g_st_w31d_nccl_destroy_calls == 0 &&
+                             g_st_w31d_nccl_abort_calls == 1 &&
+                             g_hr[0].map == NULL &&
+                             g_dma[0].map == NULL &&
+                             g_dma[0].cp_map == NULL &&
+                             g_dma_cap[0].map == NULL;
+                g_dma_cap[0] = sv_dcap0;
+                g_dma[0] = sv_dma0;
+                g_hr[0] = sv_hr0;
+                g_osg = sv_osg;
+                g_nccl_p2p = sv_p2p;
+                g_nccl = sv_nccl;
+                g_dist_close_gen[0] = sv_gen0;
+                g_dist_groups[0] = sv_pg0;
+                st_check(o1_ok,
+                         "W31D R11-O1 stuck-capture rt_hr_free/rt_dma_cp_free/rt_dma_free/rt_dma_cap_free invoke 0 cuMemHostUnregister/cuMemFreeHost/cuModuleUnload/ncclCommDestroy and 1 ncclCommAbort");
+                st_check(alien_ml_ffi_destroy(st_o1_sib) == RT_FFI_OK,
+                         "W31D R11-O1 sibling destroy clean");
+            } else {
+                if (st_o1) (void)alien_ml_ffi_destroy(st_o1);
+                if (st_o1_sib) (void)alien_ml_ffi_destroy(st_o1_sib);
+            }
+
+            /* O2: rt_nccl_opt_shutdown / g_nccl_pack under capture_stuck (poisoned==false):
+             * 0 cuMemFreeHost, 0 cuModuleUnload, 0 cuMemFree_v2, state cleanly cleared. */
+            RtFfiState *st_o2 = alien_ml_ffi_create("cuda", 0);
+            st_check(st_o2 != NULL, "W31D R11-O2 create session");
+            if (st_o2) {
+                RtNcclPackState sv_pk = g_nccl_pack;
+                bool armed = false;
+                ffi_lock();
+                RtState *rt_o2 = st_w31d_find_rt(st_o2);
+                if (rt_o2 && ffi_bind_cuda(rt_o2) == RT_FFI_OK) {
+                    memset(&g_nccl_pack, 0, sizeof(g_nccl_pack));
+                    g_nccl_pack.tried = true;
+                    g_nccl_pack.unsafe = false;
+                    g_nccl_pack.dev_desc = (CUdeviceptr)0x570CF101ULL;
+                    g_nccl_pack.host_desc = (void *)(uintptr_t)0x570CF102ULL;
+                    g_nccl_pack.host_pinned = true;
+                    g_nccl_pack.mod = (CUmodule)(uintptr_t)0x570CF103ULL;
+                    g_nccl_pack.cuMemFreeHost = st_w31d_mock_host_free;
+                    g_st_w31d_host_free_calls = 0;
+                    g_st_w31d_mod_unload_calls = 0;
+                    g_st_w31d_synth_free_calls = 0;
+                    rt_o2->cu.cuModuleUnload = st_w31d_mock_mod_unload;
+                    rt_o2->cu.cuMemFree_v2 = st_w31d_synth_free;
+                    rt_o2->cu.is_capturing = true;
+                    rt_o2->cu.capture_stuck = true;
+                    rt_o2->poisoned = false;
+                    armed = true;
+                    ffi_unbind_cuda(rt_o2);
+                }
+                ffi_unlock();
+                int32_t d_rc = alien_ml_ffi_destroy(st_o2);
+                bool o2_ok = armed && d_rc == RT_FFI_OK &&
+                             g_st_w31d_host_free_calls == 0 &&
+                             g_st_w31d_mod_unload_calls == 0 &&
+                             g_st_w31d_synth_free_calls == 0 &&
+                             g_nccl_pack.host_desc == NULL &&
+                             g_nccl_pack.mod == NULL &&
+                             g_nccl_pack.dev_desc == 0;
+                g_nccl_pack = sv_pk;
+                st_check(o2_ok,
+                         "W31D R11-O2 stuck-capture rt_nccl_opt_shutdown invokes 0 cuMemFreeHost, 0 cuModuleUnload, 0 cuMemFree_v2");
+            }
+
+            /* O3: rt_fx_shutdown + rt_cuda_cast_unbind under capture_stuck (poisoned==false):
+             * 0 cuMemFreeHost, 0 cuModuleUnload, 0 cuMemFree_v2, entries cleanly cleared. */
+            RtFfiState *st_o3 = alien_ml_ffi_create("cuda", 0);
+            st_check(st_o3 != NULL, "W31D R11-O3 create session");
+            if (st_o3) {
+                RtFxState sv_fx = g_fx;
+                bool armed = false;
+                RtState *rt_o3_ptr = NULL;
+                int cast_slot = -1;
+                ffi_lock();
+                RtState *rt_o3 = st_w31d_find_rt(st_o3);
+                if (rt_o3 && ffi_bind_cuda(rt_o3) == RT_FFI_OK) {
+                    rt_o3_ptr = rt_o3;
+                    memset(&g_fx, 0, sizeof(g_fx));
+                    g_fx.dbuf = (CUdeviceptr)0x570CF201ULL;
+                    g_fx.vd_host = (void *)(uintptr_t)0x570CF202ULL;
+                    g_fx.hbuf = (void *)(uintptr_t)0x570CF203ULL;
+                    g_fx.hbuf_pinned = true;
+                    g_fx.mod = (CUmodule)(uintptr_t)0x570CF204ULL;
+                    g_fx.cuMemFreeHost = st_w31d_mock_host_free;
+                    pthread_mutex_lock(&g_rt_cuda_cast_mu);
+                    for (int ci = 0; ci < RT_CUDA_CAST_ENTS; ++ci) {
+                        if (g_rt_cuda_cast[ci].st == rt_o3 && g_rt_cuda_cast[ci].mod != NULL) {
+                            cast_slot = ci;
+                            break;
+                        }
+                    }
+                    if (cast_slot < 0) {
+                        for (int ci = 0; ci < RT_CUDA_CAST_ENTS; ++ci) {
+                            if (g_rt_cuda_cast[ci].st == NULL) {
+                                g_rt_cuda_cast[ci].st = rt_o3;
+                                g_rt_cuda_cast[ci].ctx = rt_o3->cu.ctx;
+                                g_rt_cuda_cast[ci].mod = (CUmodule)(uintptr_t)0x570CF205ULL;
+                                cast_slot = ci;
+                                break;
+                            }
+                        }
+                    }
+                    pthread_mutex_unlock(&g_rt_cuda_cast_mu);
+                    g_st_w31d_host_free_calls = 0;
+                    g_st_w31d_mod_unload_calls = 0;
+                    g_st_w31d_synth_free_calls = 0;
+                    rt_o3->cu.cuModuleUnload = st_w31d_mock_mod_unload;
+                    rt_o3->cu.cuMemFree_v2 = st_w31d_synth_free;
+                    rt_o3->cu.is_capturing = true;
+                    rt_o3->cu.capture_stuck = true;
+                    rt_o3->poisoned = false;
+                    armed = (cast_slot >= 0);
+                    ffi_unbind_cuda(rt_o3);
+                }
+                ffi_unlock();
+                int32_t d_rc = alien_ml_ffi_destroy(st_o3);
+                bool cast_cleared = false;
+                if (cast_slot >= 0) {
+                    pthread_mutex_lock(&g_rt_cuda_cast_mu);
+                    cast_cleared = (g_rt_cuda_cast[cast_slot].st != rt_o3_ptr &&
+                                    g_rt_cuda_cast[cast_slot].mod == NULL);
+                    pthread_mutex_unlock(&g_rt_cuda_cast_mu);
+                }
+                bool o3_ok = armed && d_rc == RT_FFI_OK &&
+                             g_st_w31d_host_free_calls == 0 &&
+                             g_st_w31d_mod_unload_calls == 0 &&
+                             g_st_w31d_synth_free_calls == 0 &&
+                             g_fx.vd_host == NULL &&
+                             g_fx.hbuf == NULL &&
+                             g_fx.mod == NULL &&
+                             cast_cleared;
+                g_fx = sv_fx;
+                st_check(o3_ok,
+                         "W31D R11-O3 stuck-capture rt_fx_shutdown + rt_cuda_cast_unbind invoke 0 cuMemFreeHost, 0 cuModuleUnload, 0 cuMemFree_v2");
+            }
+
+            /* O4: rt_dist_close_group_ex(pg, false) with pg->aborted==true and g_nccl.ncclCommAbort==NULL:
+             * (a) fallback abort unavailable -> 0 ncclCommDestroy, quarantines comm into deferred owner;
+             * (b) fallback abort available -> 1 ncclCommAbort, 0 ncclCommDestroy. */
+            {
+                RtDistGroup sv_pg0 = g_dist_groups[0];
+                uint64_t sv_gen0 = g_dist_close_gen[0];
+                RtNcclApi sv_nccl = g_nccl;
+                RtNcclP2pApi sv_p2p = g_nccl_p2p;
+
+                void *comm_a = calloc(1, 32u);
+                size_t before_a = rt_cublas_stuck_handle_count();
+                memset(&g_dist_groups[0], 0, sizeof(g_dist_groups[0]));
+                g_dist_groups[0].active = true;
+                g_dist_groups[0].is_nccl = true;
+                g_dist_groups[0].aborted = true;
+                g_dist_groups[0].send_fd = -1;
+                g_dist_groups[0].recv_fd = -1;
+                g_dist_groups[0].nccl_comm = (ncclComm_t)comm_a;
+                g_nccl.loaded = true;
+                g_nccl.ncclCommDestroy = st_w31d_mock_nccl_destroy;
+                g_nccl.ncclCommAbort = NULL;
+                g_nccl_p2p.tried = true;
+                g_nccl_p2p.ncclCommAbort = NULL;
+                g_st_w31d_nccl_destroy_calls = 0;
+                g_st_w31d_nccl_abort_calls = 0;
+                if (comm_a) rt_dist_close_group_ex(&g_dist_groups[0], false);
+                size_t after_a = rt_cublas_stuck_handle_count();
+                bool found_a = false;
+                for (size_t idx = before_a; idx < after_a; ++idx) {
+                    if (rt_cublas_stuck_handle_at(idx) == comm_a) {
+                        found_a = true;
+                        break;
+                    }
+                }
+                bool o4a_ok = comm_a != NULL &&
+                              g_st_w31d_nccl_destroy_calls == 0 &&
+                              g_st_w31d_nccl_abort_calls == 0 &&
+                              !g_dist_groups[0].active &&
+                              g_dist_groups[0].nccl_comm == NULL &&
+                              found_a;
+
+                memset(&g_dist_groups[0], 0, sizeof(g_dist_groups[0]));
+                g_dist_groups[0].active = true;
+                g_dist_groups[0].is_nccl = true;
+                g_dist_groups[0].aborted = true;
+                g_dist_groups[0].send_fd = -1;
+                g_dist_groups[0].recv_fd = -1;
+                g_dist_groups[0].nccl_comm = (ncclComm_t)(uintptr_t)0x570CF302ULL;
+                g_nccl.loaded = true;
+                g_nccl.ncclCommDestroy = st_w31d_mock_nccl_destroy;
+                g_nccl.ncclCommAbort = NULL;
+                g_nccl_p2p.tried = true;
+                g_nccl_p2p.ncclCommAbort = st_w31d_mock_nccl_abort;
+                g_st_w31d_nccl_destroy_calls = 0;
+                g_st_w31d_nccl_abort_calls = 0;
+                rt_dist_close_group_ex(&g_dist_groups[0], false);
+                bool o4b_ok = g_st_w31d_nccl_destroy_calls == 0 &&
+                              g_st_w31d_nccl_abort_calls == 1 &&
+                              !g_dist_groups[0].active &&
+                              g_dist_groups[0].nccl_comm == NULL;
+
+                /* O4c: lazy rt_nccl_p2p_abort_fn lookup with tried==false invokes rt_nccl_p2p_resolve(NULL). */
+                void *self_dl = dlopen(NULL, RTLD_LAZY);
+                void *comm_c = calloc(1, 32u);
+                size_t before_c = rt_cublas_stuck_handle_count();
+                memset(&g_dist_groups[0], 0, sizeof(g_dist_groups[0]));
+                g_dist_groups[0].active = true;
+                g_dist_groups[0].is_nccl = true;
+                g_dist_groups[0].aborted = true;
+                g_dist_groups[0].send_fd = -1;
+                g_dist_groups[0].recv_fd = -1;
+                g_dist_groups[0].nccl_comm = (ncclComm_t)comm_c;
+                g_nccl.loaded = true;
+                g_nccl.dl_handle = self_dl;
+                g_nccl.ncclCommDestroy = st_w31d_mock_nccl_destroy;
+                g_nccl.ncclCommAbort = NULL;
+                memset(&g_nccl_p2p, 0, sizeof(g_nccl_p2p));
+                g_nccl_p2p.tried = false;
+                g_st_w31d_nccl_destroy_calls = 0;
+                g_st_w31d_nccl_abort_calls = 0;
+                if (comm_c && self_dl) rt_dist_close_group_ex(&g_dist_groups[0], false);
+                size_t after_c = rt_cublas_stuck_handle_count();
+                bool found_c = false;
+                for (size_t idx = before_c; idx < after_c; ++idx) {
+                    if (rt_cublas_stuck_handle_at(idx) == comm_c) {
+                        found_c = true;
+                        break;
+                    }
+                }
+                bool o4c_ok = comm_c != NULL && self_dl != NULL &&
+                              g_nccl_p2p.tried == true &&
+                              g_st_w31d_nccl_destroy_calls == 0 &&
+                              !g_dist_groups[0].active &&
+                              g_dist_groups[0].nccl_comm == NULL &&
+                              found_c;
+                if (self_dl) dlclose(self_dl);
+
+                g_nccl_p2p = sv_p2p;
+                g_nccl = sv_nccl;
+                g_dist_close_gen[0] = sv_gen0;
+                g_dist_groups[0] = sv_pg0;
+                st_check(o4a_ok && o4b_ok && o4c_ok,
+                         "W31D R11-O4 rt_dist_close_group_ex(pg,false) with pg->aborted==true never calls ncclCommDestroy (lazy resolve + fallback abort or quarantine)");
+            }
+
+            /* O5: rt_p2p_ar_unload_mod with bf16_cast_mod!=NULL + simultaneous cuBLAS handle & NCCL comm
+             * under capture_stuck (poisoned==false): 0 cuModuleUnload, 0 cublasDestroy_v2, 0 ncclCommDestroy,
+             * and both comm + cuBLAS handle present in [before, after). */
+            RtFfiState *st_o5 = alien_ml_ffi_create("cuda", 0);
+            st_check(st_o5 != NULL, "W31D R11-O5 create session");
+            if (st_o5) {
+                RtDistGroup sv_pg0 = g_dist_groups[0];
+                uint64_t sv_gen0 = g_dist_close_gen[0];
+                RtNcclApi sv_nccl = g_nccl;
+                RtNcclP2pApi sv_p2p = g_nccl_p2p;
+                void *comm_o5 = calloc(1, 32u);
+                void *cb_o5 = calloc(1, 32u);
+                size_t before_o5 = rt_cublas_stuck_handle_count();
+                bool armed = false;
+                ffi_lock();
+                RtState *rt_o5 = st_w31d_find_rt(st_o5);
+                if (rt_o5 && comm_o5 && cb_o5 && ffi_bind_cuda(rt_o5) == RT_FFI_OK) {
+                    memset(&g_dist_groups[0], 0, sizeof(g_dist_groups[0]));
+                    g_dist_groups[0].active = true;
+                    g_dist_groups[0].owner = rt_o5;
+                    g_dist_groups[0].pg_id = 0;
+                    g_dist_groups[0].is_nccl = true;
+                    g_dist_groups[0].aborted = false;
+                    g_dist_groups[0].send_fd = -1;
+                    g_dist_groups[0].recv_fd = -1;
+                    g_dist_groups[0].nccl_comm = (ncclComm_t)comm_o5;
+                    g_nccl.loaded = true;
+                    g_nccl.ncclCommDestroy = st_w31d_mock_nccl_destroy;
+                    g_nccl.ncclCommAbort = NULL;
+                    g_nccl_p2p.tried = true;
+                    g_nccl_p2p.ncclCommAbort = NULL;
+                    g_nccl_p2p.p2p_mod = (CUmodule)(uintptr_t)0x570CF401ULL;
+                    g_nccl_p2p.bf16_cast_mod = (CUmodule)(uintptr_t)0x570CF402ULL;
+                    if (rt_o5->cublas.loaded && rt_o5->cublas.handle && rt_o5->cublas.cublasDestroy_v2) {
+                        (void)rt_o5->cublas.cublasDestroy_v2(rt_o5->cublas.handle);
+                    }
+                    rt_o5->cublas.loaded = true;
+                    rt_o5->cublas.handle = (cublasHandle_t)cb_o5;
+                    rt_o5->cublas.cublasDestroy_v2 = st_w31d_mock_cublas_destroy;
+                    rt_o5->cu.cuModuleUnload = st_w31d_mock_mod_unload;
+                    g_st_w31d_mod_unload_calls = 0;
+                    g_st_w31d_nccl_destroy_calls = 0;
+                    g_st_w31d_cublas_destroy_calls = 0;
+                    rt_o5->cu.is_capturing = true;
+                    rt_o5->cu.capture_stuck = true;
+                    rt_o5->poisoned = false;
+                    armed = true;
+                    ffi_unbind_cuda(rt_o5);
+                }
+                ffi_unlock();
+                int32_t d_rc = alien_ml_ffi_destroy(st_o5);
+                if (!armed) {
+                    free(comm_o5);
+                    free(cb_o5);
+                }
+                size_t after_o5 = rt_cublas_stuck_handle_count();
+                bool found_comm5 = false, found_cb5 = false;
+                for (size_t idx = before_o5; idx < after_o5; ++idx) {
+                    void *h = rt_cublas_stuck_handle_at(idx);
+                    if (h == comm_o5) found_comm5 = true;
+                    if (h == cb_o5) found_cb5 = true;
+                }
+                bool o5_ok = armed && d_rc == RT_FFI_OK &&
+                             g_st_w31d_mod_unload_calls == 0 &&
+                             g_st_w31d_nccl_destroy_calls == 0 &&
+                             g_st_w31d_cublas_destroy_calls == 0 &&
+                             g_nccl_p2p.p2p_mod == NULL &&
+                             g_nccl_p2p.bf16_cast_mod == NULL &&
+                             found_comm5 && found_cb5;
+                g_nccl_p2p = sv_p2p;
+                g_nccl = sv_nccl;
+                g_dist_close_gen[0] = sv_gen0;
+                g_dist_groups[0] = sv_pg0;
+                st_check(o5_ok,
+                         "W31D R11-O5 rt_p2p_ar_unload_mod bf16_cast_mod + simultaneous cuBLAS/NCCL deferral under capture_stuck");
+            }
+
+            /* O6: rt_llama3_kernels_destroy + rt_l3pp_close + rt_llama3_close (direct rollback AND
+             * alien_ml_ffi_destroy paths) under stuck capture: 0 cuModuleUnload, 0 cuMemFree_v2,
+             * 0 cuEventDestroy_v2, 0 cuStreamDestroy_v2, and modules deferred. */
+            {
+                for (int pass = 0; pass < 2; ++pass) {
+                    RtFfiState *st_o6 = alien_ml_ffi_create("cuda", 0);
+                    st_check(st_o6 != NULL, pass == 0 ? "W31D R12-O6a create session (rollback)"
+                                                      : "W31D R12-O6b create session (destroy)");
+                    if (!st_o6) continue;
+                    void *kmod = calloc(1, 32u);
+                    void *pmod = calloc(1, 32u);
+                    void *pev0 = calloc(1, 32u);
+                    void *tev0 = calloc(1, 32u);
+                    void *cev0 = calloc(1, 32u);
+                    void *ovs = calloc(1, 32u);
+                    void *ove0 = calloc(1, 32u);
+                    void *ctl0 = calloc(1, 32u);
+                    void *cmp0 = calloc(1, 32u);
+                    RtLlama3Model *lm = (RtLlama3Model *)calloc(1, sizeof(*lm));
+                    RtL3pp *pp = (RtL3pp *)calloc(1, sizeof(*pp));
+                    size_t before_o6 = rt_cublas_stuck_handle_count();
+                    bool armed = false;
+                    int mu_calls = -1, mf_calls = -1, ev_calls = -1, st_calls = -1, ed_calls = -1;
+                    ffi_lock();
+                    RtState *rt_o6 = st_w31d_find_rt(st_o6);
+                    if (rt_o6 && kmod && pmod && pev0 && tev0 && cev0 && ovs && ove0 && ctl0 && cmp0 && lm && pp &&
+                        ffi_bind_cuda(rt_o6) == RT_FFI_OK) {
+                        lm->shape.layers = 1;
+                        lm->control = (CUgraphExec)ctl0;
+                        lm->layer[0].compute[0] = (CUgraphExec)cmp0;
+                        lm->kernels.mod = (CUmodule)kmod;
+                        lm->final_norm = (CUdeviceptr)0x570CF601ULL;
+                        lm->timing[0][0] = (CUevent)tev0;
+                        lm->control_ev[0] = (CUevent)cev0;
+                        lm->ov_stream = (CUstream)ovs;
+                        lm->ov_ev[0] = (CUevent)ove0;
+                        pp->W = 1;
+                        pp->per = 0;
+                        pp->part = (CUdeviceptr)0x570CF602ULL;
+                        pp->ev[0] = (CUevent)pev0;
+                        pp->mod = (CUmodule)pmod;
+                        lm->pp = pp;
+                        rt_o6->llama3_model = lm;
+                        rt_o6->cu.cuModuleUnload = st_w31d_mock_mod_unload;
+                        rt_o6->cu.cuMemFree_v2 = st_w31d_synth_free;
+                        rt_o6->cu.cuEventDestroy_v2 = st_w31d_mock_ev_destroy;
+                        rt_o6->cu.cuStreamDestroy_v2 = st_w31d_mock_stream_destroy;
+                        rt_o6->cu.cuGraphExecDestroy = st_w31d_synth_exec_destroy;
+                        rt_o6->poisoned = true;
+                        rt_o6->cu.is_capturing = true;
+                        rt_o6->cu.capture_stuck = true;
+                        g_st_w31d_mod_unload_calls = 0;
+                        g_st_w31d_synth_free_calls = 0;
+                        g_st_w31d_ev_destroy_calls = 0;
+                        g_st_w31d_stream_destroy_calls = 0;
+                        g_st_w31d_exec_destroy_calls = 0;
+                        armed = true;
+                        if (pass == 0) {
+                            rt_llama3_close(rt_o6);
+                            mu_calls = g_st_w31d_mod_unload_calls;
+                            mf_calls = g_st_w31d_synth_free_calls;
+                            ev_calls = g_st_w31d_ev_destroy_calls;
+                            st_calls = g_st_w31d_stream_destroy_calls;
+                            ed_calls = g_st_w31d_exec_destroy_calls;
+                        }
+                        ffi_unbind_cuda(rt_o6);
+                    }
+                    ffi_unlock();
+                    int32_t d_rc = alien_ml_ffi_destroy(st_o6);
+                    if (pass == 1 && armed) {
+                        mu_calls = g_st_w31d_mod_unload_calls;
+                        mf_calls = g_st_w31d_synth_free_calls;
+                        ev_calls = g_st_w31d_ev_destroy_calls;
+                        st_calls = g_st_w31d_stream_destroy_calls;
+                        ed_calls = g_st_w31d_exec_destroy_calls;
+                    }
+                    if (!armed) {
+                        free(pp); free(lm); free(kmod); free(pmod);
+                        free(pev0); free(tev0); free(cev0); free(ovs); free(ove0); free(ctl0); free(cmp0);
+                    }
+                    size_t after_o6 = rt_cublas_stuck_handle_count();
+                    bool fk = false, fp = false, fpe = false, fte = false, fce = false, fos = false, foe = false;
+                    bool fctl = false, fcmp = false;
+                    for (size_t idx = before_o6; idx < after_o6; ++idx) {
+                        void *h = rt_cublas_stuck_handle_at(idx);
+                        if (h == ctl0) fctl = true;
+                        if (h == cmp0) fcmp = true;
+                        if (h == kmod) fk = true;
+                        if (h == pmod) fp = true;
+                        if (h == pev0) fpe = true;
+                        if (h == tev0) fte = true;
+                        if (h == cev0) fce = true;
+                        if (h == ovs) fos = true;
+                        if (h == ove0) foe = true;
+                    }
+                    st_check(armed && d_rc == RT_FFI_OK &&
+                                 mu_calls == 0 && mf_calls == 0 && ev_calls == 0 && st_calls == 0 && ed_calls == 0 &&
+                                 fk && fp && fpe && fte && fce && fos && foe && fctl && fcmp,
+                             pass == 0 ? "W31D R12-O6a direct rt_llama3_close rollback under stuck capture invokes 0 unload/free/destroy and defers modules+events+stream+graph execs"
+                                       : "W31D R12-O6b alien_ml_ffi_destroy llama3 under stuck capture invokes 0 unload/free/destroy and defers modules+events+stream+graph execs");
+                }
+            }
+
+            /* O7: PLAN_FREE + rt_plan_free_with_cg under poisoned==false, capture_stuck==true:
+             * PLAN_FREE rejects with ERR_CAPTURE; rt_plan_free_with_cg returns false with
+             * 0 cuGraphExecDestroy, 0 cuMemFree_v2, 0 cuStreamSynchronize, 0 cuEventDestroy_v2. */
+            {
+                RtFfiState *st_o7 = alien_ml_ffi_create("cuda", 0);
+                st_check(st_o7 != NULL, "W31D R12-O7 create session");
+                if (st_o7) {
+                    uint64_t pid7 = st_op(st_o7, "V1 1 PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 0;NOPS 1;EW_BINARY add p:0 p:1");
+                    void *exec7 = calloc(1, 32u);
+                    void *aev7 = calloc(1, 32u);
+                    RtCudaScratch *dsc7 = (RtCudaScratch *)calloc(1, sizeof(*dsc7));
+                    size_t before_o7 = rt_cublas_stuck_handle_count();
+                    bool armed = false, rpc_rejected = false, free_clean = true;
+                    int ed_calls = -1, mf_calls = -1, ss_calls = -1, ev_calls = -1;
+                    ffi_lock();
+                    RtState *rt_o7 = st_w31d_find_rt(st_o7);
+                    RtCompiledPlan *pl7 = (rt_o7 && pid7 > 0) ? rt_plan_lookup(rt_o7, (int)pid7) : NULL;
+                    if (rt_o7 && pl7 && exec7 && aev7 && dsc7 && ffi_bind_cuda(rt_o7) == RT_FFI_OK) {
+                        rt_plan_cg_set_exec(rt_o7, pl7, (CUgraphExec)exec7);
+                        pl7->cg_async_ev = (CUevent)aev7;
+                        pl7->cg_async_pending = true;
+                        pl7->cg_async_stream = rt_o7->cu.stream;
+                        pl7->cg_n_in = 1;
+                        pl7->cg_in_bufs[0].dev_ptr = (CUdeviceptr)0x570CF701ULL;
+                        dsc7->ptr = (CUdeviceptr)0x570CF702ULL;
+                        dsc7->bytes = 256u;
+                        pl7->ops[0].dscratch = dsc7;
+                        rt_o7->poisoned = false;
+                        rt_o7->cu.is_capturing = false;
+                        rt_o7->cu.capture_stuck = true;
+                        armed = true;
+                        ffi_unbind_cuda(rt_o7);
+                    }
+                    ffi_unlock();
+                    if (armed) {
+                        char pf_cmd[64];
+                        snprintf(pf_cmd, sizeof(pf_cmd), "V1 2 PLAN_FREE %llu", (unsigned long long)pid7);
+                        rpc_rejected = (st_rpc(st_o7, pf_cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                                        strstr(resp, "ERR_CAPTURE") != NULL);
+                        ffi_lock();
+                        rt_o7 = st_w31d_find_rt(st_o7);
+                        pl7 = rt_o7 ? rt_plan_lookup(rt_o7, (int)pid7) : NULL;
+                        if (rt_o7 && pl7 && ffi_bind_cuda(rt_o7) == RT_FFI_OK) {
+                            rt_o7->plans[(int)pid7 & (RT_MAX_PLANS - 1)] = NULL;
+                            rt_o7->cu.cuGraphExecDestroy = st_w31d_synth_exec_destroy;
+                            rt_o7->cu.cuMemFree_v2 = st_w31d_synth_free;
+                            rt_o7->cu.cuStreamSynchronize = st_w31d_count_stream_sync;
+                            rt_o7->cu.cuEventDestroy_v2 = st_w31d_mock_ev_destroy;
+                            g_st_w31d_orig_stream_sync = NULL;
+                            g_st_w31d_exec_destroy_calls = 0;
+                            g_st_w31d_synth_free_calls = 0;
+                            g_st_w31d_stream_sync_calls = 0;
+                            g_st_w31d_ev_destroy_calls = 0;
+                            rt_o7->poisoned = false;
+                            rt_o7->cu.is_capturing = true;
+                            rt_o7->cu.capture_stuck = true;
+                            free_clean = rt_plan_free_with_cg(rt_o7, pl7);
+                            ed_calls = g_st_w31d_exec_destroy_calls;
+                            mf_calls = g_st_w31d_synth_free_calls;
+                            ss_calls = g_st_w31d_stream_sync_calls;
+                            ev_calls = g_st_w31d_ev_destroy_calls;
+                            ffi_unbind_cuda(rt_o7);
+                        }
+                        ffi_unlock();
+                    }
+                    int32_t d_rc = alien_ml_ffi_destroy(st_o7);
+                    if (!armed) {
+                        free(exec7); free(aev7); free(dsc7);
+                    }
+                    size_t after_o7 = rt_cublas_stuck_handle_count();
+                    bool fex = false, fev = false;
+                    for (size_t idx = before_o7; idx < after_o7; ++idx) {
+                        void *h = rt_cublas_stuck_handle_at(idx);
+                        if (h == exec7) fex = true;
+                        if (h == aev7) fev = true;
+                    }
+                    st_check(armed && rpc_rejected && !free_clean && d_rc == RT_FFI_OK &&
+                                 ed_calls == 0 && mf_calls == 0 && ss_calls == 0 && ev_calls == 0 &&
+                                 fex && fev,
+                             "W31D R12-O7 PLAN_FREE + rt_plan_free_with_cg under poisoned=false capture_stuck=true invokes 0 exec_destroy/memfree/sync/ev_destroy");
+                }
+            }
+
+            /* O8: direct rt_cuda_unload_mod_safe under capture_stuck + rt_cuda_shutdown ev/stream guards. */
+            {
+                RtFfiState *st_o8 = alien_ml_ffi_create("cuda", 0);
+                st_check(st_o8 != NULL, "W31D R12-O8 create session");
+                if (st_o8) {
+                    void *mod8 = calloc(1, 32u);
+                    void *evs8 = calloc(1, 32u);
+                    void *evp8 = calloc(1, 32u);
+                    void *evr8 = calloc(1, 32u);
+                    void *nv_ev8 = calloc(1, 32u);
+                    void *nv_st8 = calloc(1, 32u);
+                    size_t before_o8 = rt_cublas_stuck_handle_count();
+                    bool armed = false, mod_cleared = false;
+                    int direct_mu = -1, shut_mu = -1, shut_ev = -1, shut_st = -1, shut_mf = -1;
+                    CUstream orig_st8 = NULL;
+                    void *dlh8 = NULL;
+                    ffi_lock();
+                    RtState *rt_o8 = st_w31d_find_rt(st_o8);
+                    if (rt_o8 && mod8 && evs8 && evp8 && evr8 && nv_ev8 && nv_st8 &&
+                        ffi_bind_cuda(rt_o8) == RT_FFI_OK) {
+                        if (rt_o8->cu.ev_start && rt_o8->cu.cuEventDestroy_v2) {
+                            (void)rt_o8->cu.cuEventDestroy_v2(rt_o8->cu.ev_start);
+                            rt_o8->cu.ev_start = NULL;
+                        }
+                        if (rt_o8->cu.ev_stop && rt_o8->cu.cuEventDestroy_v2) {
+                            (void)rt_o8->cu.cuEventDestroy_v2(rt_o8->cu.ev_stop);
+                            rt_o8->cu.ev_stop = NULL;
+                        }
+                        rt_o8->cu.ev_start = (CUevent)evs8;
+                        rt_o8->cu.ev_stop = (CUevent)evp8;
+                        rt_o8->cu.cap_rejoin_ev = (CUevent)evr8;
+                        rt_o8->cu.nvfp4_deq_done[0] = (CUevent)nv_ev8;
+                        rt_o8->cu.nvfp4_aux_stream = (CUstream)nv_st8;
+                        orig_st8 = rt_o8->cu.stream;
+                        dlh8 = rt_o8->cu.dl_handle;
+                        rt_o8->cu.cuModuleUnload = st_w31d_mock_mod_unload;
+                        rt_o8->cu.cuEventDestroy_v2 = st_w31d_mock_ev_destroy;
+                        rt_o8->cu.cuStreamDestroy_v2 = st_w31d_mock_stream_destroy;
+                        rt_o8->cu.cuMemFree_v2 = st_w31d_synth_free;
+                        rt_o8->cu.is_capturing = true;
+                        rt_o8->cu.capture_stuck = true;
+                        rt_o8->poisoned = false;
+                        g_st_w31d_mod_unload_calls = 0;
+                        CUmodule mtmp = (CUmodule)mod8;
+                        rt_cuda_unload_mod_safe(rt_o8, &mtmp);
+                        mod_cleared = (mtmp == NULL);
+                        direct_mu = g_st_w31d_mod_unload_calls;
+                        g_st_w31d_mod_unload_calls = 0;
+                        g_st_w31d_ev_destroy_calls = 0;
+                        g_st_w31d_stream_destroy_calls = 0;
+                        g_st_w31d_synth_free_calls = 0;
+                        armed = true;
+                        ffi_unbind_cuda(rt_o8);
+                    }
+                    ffi_unlock();
+                    int32_t d_rc = alien_ml_ffi_destroy(st_o8);
+                    if (armed) {
+                        shut_mu = g_st_w31d_mod_unload_calls;
+                        shut_ev = g_st_w31d_ev_destroy_calls;
+                        shut_st = g_st_w31d_stream_destroy_calls;
+                        shut_mf = g_st_w31d_synth_free_calls;
+                    } else {
+                        free(mod8); free(evs8); free(evp8); free(evr8); free(nv_ev8); free(nv_st8);
+                    }
+                    size_t after_o8 = rt_cublas_stuck_handle_count();
+                    bool fm = false, fs = false, fp = false, fr = false, fnve = false, fnvs = false, fmain = false;
+                    bool fdl = false;
+                    for (size_t idx = before_o8; idx < after_o8; ++idx) {
+                        void *h = rt_cublas_stuck_handle_at(idx);
+                        if (dlh8 && h == dlh8) fdl = true;
+                        if (h == mod8) fm = true;
+                        if (h == evs8) fs = true;
+                        if (h == evp8) fp = true;
+                        if (h == evr8) fr = true;
+                        if (h == nv_ev8) fnve = true;
+                        if (h == nv_st8) fnvs = true;
+                        if (h == (void *)orig_st8) fmain = true;
+                    }
+                    st_check(armed && mod_cleared && d_rc == RT_FFI_OK &&
+                                 direct_mu == 0 && shut_mu == 0 && shut_ev == 0 && shut_st == 0 && shut_mf == 0 &&
+                                 fm && fs && fp && fr && fnve && fnvs && fmain && dlh8 != NULL && fdl,
+                             "W31D R12-O8 rt_cuda_unload_mod_safe + rt_cuda_shutdown ev/stream guards under capture_stuck invoke 0 unload/destroy/free and defer handles + the libcuda dl_handle");
+                }
+            }
+        }
+
+        /* --- Part P (W31D R13: resource-free PLAN_FREE mid-capture, live graph exec ownership at stuck
+         * shutdown, Llama-3 graph exec deferral, P2P order event + registered SHM under stuck capture) --- */
+        {
+            /* P1: a plan holding no CUDA resource is released mid-capture (healthy and stuck) without
+             * poisoning the session or aborting the capture; a plan holding CUDA resources still guards. */
+            RtFfiState *st_p1 = alien_ml_ffi_create("cuda", 0);
+            st_check(st_p1 != NULL, "W31D R13-P1 create session");
+            if (st_p1) {
+                const char *pc = "V1 1 PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 0;NOPS 1;EW_BINARY add p:0 p:1";
+                uint64_t pid_h = st_op(st_p1, pc);
+                uint64_t pid_s = st_op(st_p1, pc);
+                uint64_t pid_c = st_op(st_p1, pc);
+                uint64_t pid_d = st_op(st_p1, pc);
+                void *exec_c = calloc(1, 32u), *aev_c = calloc(1, 32u);
+                void *exec_d = calloc(1, 32u), *aev_d = calloc(1, 32u);
+                RtCudaScratch *dsc_d = (RtCudaScratch *)calloc(1, sizeof(*dsc_d));
+                bool host_only = false, armed = false;
+                ffi_lock();
+                RtState *rt_p1 = st_w31d_find_rt(st_p1);
+                RtCompiledPlan *pl_h = (rt_p1 && pid_h) ? rt_plan_lookup(rt_p1, (int)pid_h) : NULL;
+                RtCompiledPlan *pl_s = (rt_p1 && pid_s) ? rt_plan_lookup(rt_p1, (int)pid_s) : NULL;
+                RtCompiledPlan *pl_c = (rt_p1 && pid_c) ? rt_plan_lookup(rt_p1, (int)pid_c) : NULL;
+                RtCompiledPlan *pl_d = (rt_p1 && pid_d) ? rt_plan_lookup(rt_p1, (int)pid_d) : NULL;
+                if (pl_h && pl_s && pl_c && pl_d && exec_c && aev_c && exec_d && aev_d && dsc_d &&
+                    ffi_bind_cuda(rt_p1) == RT_FFI_OK) {
+                    host_only = !rt_plan_holds_cuda(pl_h) && !rt_plan_holds_cuda(pl_s) &&
+                                !rt_plan_holds_cuda(pl_c) && !rt_plan_holds_cuda(pl_d);
+                    rt_plan_cg_set_exec(rt_p1, pl_c, (CUgraphExec)exec_c);
+                    pl_c->cg_async_ev = (CUevent)aev_c;
+                    rt_plan_cg_set_exec(rt_p1, pl_d, (CUgraphExec)exec_d);
+                    pl_d->cg_async_ev = (CUevent)aev_d;
+                    pl_d->cg_n_in = 1;
+                    pl_d->cg_in_bufs[0].dev_ptr = (CUdeviceptr)0x570CFD01ULL;
+                    dsc_d->ptr = (CUdeviceptr)0x570CFD02ULL;
+                    dsc_d->bytes = 256u;
+                    pl_d->ops[0].dscratch = dsc_d;
+                    armed = rt_plan_holds_cuda(pl_c) && rt_plan_holds_cuda(pl_d);
+                    ffi_unbind_cuda(rt_p1);
+                }
+                ffi_unlock();
+                size_t before_p1 = rt_cublas_stuck_handle_count();
+                char pcmd[96];
+                /* P1a: healthy capture + PLAN_FREE of the resource-free plan replies OK; the capture survives. */
+                bool begin_ok = armed && st_rpc(st_p1, "V1 2 CGRAPH_BEGIN", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                                strncmp(resp, "OK ", 3) == 0;
+                snprintf(pcmd, sizeof(pcmd), "V1 3 PLAN_FREE %llu", (unsigned long long)pid_h);
+                bool free_ok = begin_ok && st_rpc(st_p1, pcmd, resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                               strncmp(resp, "OK ", 3) == 0;
+                bool cap_alive = false;
+                /* P1b: direct rt_plan_free_with_cg of a resource-holding plan inside the same healthy capture
+                 * keeps the guard: returns false, 0 driver destroy/free/sync calls, exec and event deferred. */
+                bool d_clean = true, d_unpoisoned = false;
+                int d_ed = -1, d_mf = -1, d_ss = -1, d_ev = -1;
+                ffi_lock();
+                rt_p1 = st_w31d_find_rt(st_p1);
+                if (rt_p1 && free_ok && ffi_bind_cuda(rt_p1) == RT_FFI_OK) {
+                    cap_alive = rt_p1->cu.is_capturing && !rt_p1->cu.capture_stuck && !rt_p1->poisoned &&
+                                rt_plan_lookup(rt_p1, (int)pid_h) == NULL;
+                    CUresult (*sv_ed)(CUgraphExec) = rt_p1->cu.cuGraphExecDestroy;
+                    CUresult (*sv_mf)(CUdeviceptr) = rt_p1->cu.cuMemFree_v2;
+                    CUresult (*sv_ss)(CUstream) = rt_p1->cu.cuStreamSynchronize;
+                    CUresult (*sv_ev)(CUevent) = rt_p1->cu.cuEventDestroy_v2;
+                    rt_p1->cu.cuGraphExecDestroy = st_w31d_synth_exec_destroy;
+                    rt_p1->cu.cuMemFree_v2 = st_w31d_synth_free;
+                    g_st_w31d_orig_stream_sync = NULL;
+                    rt_p1->cu.cuStreamSynchronize = st_w31d_count_stream_sync;
+                    rt_p1->cu.cuEventDestroy_v2 = st_w31d_mock_ev_destroy;
+                    g_st_w31d_exec_destroy_calls = 0;
+                    g_st_w31d_synth_free_calls = 0;
+                    g_st_w31d_stream_sync_calls = 0;
+                    g_st_w31d_ev_destroy_calls = 0;
+                    rt_p1->plans[(int)pid_d & (RT_MAX_PLANS - 1)] = NULL;
+                    rt_p1->plan_mmap[(int)pid_d & (RT_MAX_PLANS - 1)].plan_id = 0;
+                    d_clean = rt_plan_free_with_cg(rt_p1, pl_d);
+                    pl_d = NULL;
+                    d_ed = g_st_w31d_exec_destroy_calls;
+                    d_mf = g_st_w31d_synth_free_calls;
+                    d_ss = g_st_w31d_stream_sync_calls;
+                    d_ev = g_st_w31d_ev_destroy_calls;
+                    d_unpoisoned = !rt_p1->poisoned && rt_p1->cu.is_capturing && !rt_p1->cu.capture_stuck;
+                    rt_p1->cu.cuGraphExecDestroy = sv_ed;
+                    rt_p1->cu.cuMemFree_v2 = sv_mf;
+                    rt_p1->cu.cuStreamSynchronize = sv_ss;
+                    rt_p1->cu.cuEventDestroy_v2 = sv_ev;
+                    ffi_unbind_cuda(rt_p1);
+                }
+                ffi_unlock();
+                int gid_p1 = 0;
+                bool end_ok = begin_ok && st_rpc(st_p1, "V1 5 CGRAPH_END", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                              sscanf(resp, "OK %*s %d", &gid_p1) == 1 && gid_p1 > 0;
+                bool after_end_ok = false;
+                ffi_lock();
+                rt_p1 = st_w31d_find_rt(st_p1);
+                if (rt_p1) after_end_ok = !rt_p1->poisoned && !rt_p1->cu.is_capturing && !rt_p1->cu.capture_stuck;
+                ffi_unlock();
+                /* Any error reply aborts an active capture, so PLAN_INFO of the freed id is asked after END. */
+                snprintf(pcmd, sizeof(pcmd), "V1 4 PLAN_INFO %llu", (unsigned long long)pid_h);
+                bool info_unknown = st_rpc(st_p1, pcmd, resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                                    strstr(resp, "ERR_INVALID_ARG") != NULL && strstr(resp, "unknown plan_id") != NULL;
+                if (gid_p1 > 0) (void)alien_ml_ffi_cgraph_free(st_p1, (int32_t)gid_p1);
+                size_t after_p1 = rt_cublas_stuck_handle_count();
+                bool fexd = false, fevd = false;
+                for (size_t idx = before_p1; idx < after_p1; ++idx) {
+                    void *h = rt_cublas_stuck_handle_at(idx);
+                    if (h == exec_d) fexd = true;
+                    if (h == aev_d) fevd = true;
+                }
+                st_check(host_only && armed && begin_ok && free_ok && info_unknown && cap_alive && end_ok && after_end_ok,
+                         "W31D R13-P1a PLAN_FREE of a resource-free plan mid-capture replies OK, PLAN_INFO unknown, CGRAPH_END clean (not poisoned)");
+                st_check(!d_clean && d_unpoisoned && d_ed == 0 && d_mf == 0 && d_ss == 0 && d_ev == 0 && fexd && fevd,
+                         "W31D R13-P1b rt_plan_free_with_cg of a CUDA-holding plan in a healthy capture guards: 0 exec_destroy/memfree/sync/ev_destroy, exec+event deferred");
+
+                /* P1c: wire PLAN_FREE of a CUDA-holding plan mid-capture is still refused (ERR_CAPTURE) and the
+                 * plan keeps its exec and event untouched. */
+                bool begin2 = armed && st_rpc(st_p1, "V1 6 CGRAPH_BEGIN", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                              strncmp(resp, "OK ", 3) == 0;
+                snprintf(pcmd, sizeof(pcmd), "V1 7 PLAN_FREE %llu", (unsigned long long)pid_c);
+                bool c_rejected = begin2 && st_rpc(st_p1, pcmd, resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                                  strstr(resp, "ERR_CAPTURE") != NULL;
+                bool c_kept = false;
+                ffi_lock();
+                rt_p1 = st_w31d_find_rt(st_p1);
+                if (rt_p1) {
+                    RtCompiledPlan *pc2 = rt_plan_lookup(rt_p1, (int)pid_c);
+                    c_kept = pc2 == pl_c && pc2 && pc2->cg_exec == (CUgraphExec)exec_c && pc2->cg_async_ev == (CUevent)aev_c;
+                    if (pc2) {
+                        /* Drop the synthetic handles before teardown so no driver call ever sees them. */
+                        rt_plan_cg_set_exec(rt_p1, pc2, NULL);
+                        pc2->cg_async_ev = NULL;
+                    }
+                }
+                ffi_unlock();
+                st_check(c_rejected && c_kept,
+                         "W31D R13-P1c wire PLAN_FREE of a CUDA-holding plan mid-capture is refused (ERR_CAPTURE) and keeps its exec+event");
+
+                /* P1d: stuck capture (poisoned==false, then poisoned==true): the resource-free plan is released
+                 * cleanly by the wire verb and by rt_plan_free_with_cg with 0 driver calls. */
+                bool s_wire = false, s_direct = false, s_flags = false;
+                int s_ed = -1, s_mf = -1, s_ss = -1, s_ev = -1;
+                uint64_t pid_s2 = st_op(st_p1, pc);
+                ffi_lock();
+                rt_p1 = st_w31d_find_rt(st_p1);
+                RtCompiledPlan *pl_s2 = (rt_p1 && pid_s2) ? rt_plan_lookup(rt_p1, (int)pid_s2) : NULL;
+                bool s_armed = rt_p1 && pl_s && pl_s2 && !rt_p1->cu.is_capturing && !rt_p1->poisoned &&
+                               rt_plan_lookup(rt_p1, (int)pid_s) == pl_s;
+                CUresult (*sv_ed2)(CUgraphExec) = NULL;
+                CUresult (*sv_mf2)(CUdeviceptr) = NULL;
+                CUresult (*sv_ss2)(CUstream) = NULL;
+                CUresult (*sv_ev2)(CUevent) = NULL;
+                if (s_armed) {
+                    sv_ed2 = rt_p1->cu.cuGraphExecDestroy;
+                    sv_mf2 = rt_p1->cu.cuMemFree_v2;
+                    sv_ss2 = rt_p1->cu.cuStreamSynchronize;
+                    sv_ev2 = rt_p1->cu.cuEventDestroy_v2;
+                    rt_p1->cu.cuGraphExecDestroy = st_w31d_synth_exec_destroy;
+                    rt_p1->cu.cuMemFree_v2 = st_w31d_synth_free;
+                    g_st_w31d_orig_stream_sync = NULL;
+                    rt_p1->cu.cuStreamSynchronize = st_w31d_count_stream_sync;
+                    rt_p1->cu.cuEventDestroy_v2 = st_w31d_mock_ev_destroy;
+                    g_st_w31d_exec_destroy_calls = 0;
+                    g_st_w31d_synth_free_calls = 0;
+                    g_st_w31d_stream_sync_calls = 0;
+                    g_st_w31d_ev_destroy_calls = 0;
+                    rt_p1->poisoned = false;
+                    rt_p1->cu.is_capturing = false;
+                    rt_p1->cu.capture_stuck = true;
+                }
+                ffi_unlock();
+                if (s_armed) {
+                    snprintf(pcmd, sizeof(pcmd), "V1 8 PLAN_FREE %llu", (unsigned long long)pid_s);
+                    s_wire = st_rpc(st_p1, pcmd, resp, sizeof(resp), &rlen) == RT_FFI_OK && strncmp(resp, "OK ", 3) == 0;
+                    ffi_lock();
+                    rt_p1 = st_w31d_find_rt(st_p1);
+                    if (rt_p1) {
+                        s_wire = s_wire && rt_plan_lookup(rt_p1, (int)pid_s) == NULL;
+                        rt_p1->plans[(int)pid_s2 & (RT_MAX_PLANS - 1)] = NULL;
+                        rt_p1->plan_mmap[(int)pid_s2 & (RT_MAX_PLANS - 1)].plan_id = 0;
+                        rt_p1->poisoned = true;
+                        rt_p1->cu.is_capturing = true;
+                        rt_p1->cu.capture_stuck = true;
+                        s_direct = rt_plan_free_with_cg(rt_p1, pl_s2);
+                        s_flags = rt_p1->poisoned && rt_p1->cu.is_capturing && rt_p1->cu.capture_stuck;
+                        s_ed = g_st_w31d_exec_destroy_calls;
+                        s_mf = g_st_w31d_synth_free_calls;
+                        s_ss = g_st_w31d_stream_sync_calls;
+                        s_ev = g_st_w31d_ev_destroy_calls;
+                        /* The mock never entered capture here: restore a healthy session for teardown. */
+                        rt_p1->poisoned = false;
+                        rt_p1->cu.is_capturing = false;
+                        rt_p1->cu.capture_stuck = false;
+                        rt_p1->cu.cuGraphExecDestroy = sv_ed2;
+                        rt_p1->cu.cuMemFree_v2 = sv_mf2;
+                        rt_p1->cu.cuStreamSynchronize = sv_ss2;
+                        rt_p1->cu.cuEventDestroy_v2 = sv_ev2;
+                    }
+                    ffi_unlock();
+                }
+                st_check(s_armed && s_wire && s_direct && s_flags && s_ed == 0 && s_mf == 0 && s_ss == 0 && s_ev == 0,
+                         "W31D R13-P1d resource-free plan free under stuck capture (wire PLAN_FREE OK + rt_plan_free_with_cg true) with 0 driver calls");
+                bool d_ran = (pl_d == NULL);
+                if (pl_d) {
+                    /* P1b never ran: drop the synthetic handles so teardown never passes them to the driver. */
+                    ffi_lock();
+                    rt_p1 = st_w31d_find_rt(st_p1);
+                    if (rt_p1 && rt_plan_lookup(rt_p1, (int)pid_d) == pl_d) {
+                        rt_plan_cg_set_exec(rt_p1, pl_d, NULL);
+                        pl_d->cg_async_ev = NULL;
+                        pl_d->cg_n_in = 0;
+                        pl_d->cg_in_bufs[0].dev_ptr = 0;
+                        dsc_d->ptr = 0;
+                    }
+                    ffi_unlock();
+                }
+                st_check(alien_ml_ffi_destroy(st_p1) == RT_FFI_OK, "W31D R13-P1 destroy session");
+                free(exec_c);
+                free(aev_c);
+                if (!d_ran || !fexd) free(exec_d);
+                if (!d_ran || !fevd) free(aev_d);
+                if (!armed) free(dsc_d);
+            }
+
+            /* P2: rt_cgraph_shutdown_all under stuck capture keeps ownership of a live graph exec:
+             * Graph A stays live, capture B ends WRONG_THREAD (908), destroy defers A's exec. */
+            RtFfiState *st_p2 = alien_ml_ffi_create("cuda", 0);
+            st_check(st_p2 != NULL, "W31D R13-P2 create session");
+            if (st_p2) {
+                int gid_a = 0, end_rc = 0;
+                bool stuck = false;
+                void *exec_a = NULL;
+                st_check(st_rpc(st_p2, "V1 1 CGRAPH_BEGIN", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                             strncmp(resp, "OK ", 3) == 0 &&
+                             st_rpc(st_p2, "V1 2 CGRAPH_END", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                             sscanf(resp, "OK %*s %d", &gid_a) == 1 && gid_a > 0 &&
+                             st_rpc(st_p2, "V1 3 CGRAPH_BEGIN", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                             strncmp(resp, "OK ", 3) == 0,
+                         "W31D R13-P2 Graph A live + capture B begun");
+                size_t before_p2 = rt_cublas_stuck_handle_count();
+                ec[0] = '\0'; eb[0] = '\0';
+                ffi_lock();
+                RtState *rt_p2 = st_w31d_find_rt(st_p2);
+                int slot_a = (rt_p2 && gid_a > 0) ? rt_cgraph_lookup(rt_p2, gid_a) : 0;
+                if (rt_p2 && slot_a > 0 && rt_p2->cgraphs[slot_a].exec && ffi_bind_cuda(rt_p2) == RT_FFI_OK) {
+                    exec_a = (void *)rt_p2->cgraphs[slot_a].exec;
+                    g_st_w31d_orig_end_cap = rt_p2->cu.cuStreamEndCapture;
+                    g_st_w31d_orig_get_cap = rt_p2->cu.cuStreamGetCaptureInfo_v2;
+                    g_st_w31d_end_cap_mode = 1;
+                    g_st_w31d_end_cap_calls = 0;
+                    g_st_w31d_cap_info_status = 1;
+                    rt_p2->cu.cuStreamEndCapture = st_w31d_mock_end_cap;
+                    rt_p2->cu.cuStreamGetCaptureInfo_v2 = st_w31d_mock_get_cap_info;
+                    end_rc = rt_cgraph_end(rt_p2, ec, eb, sizeof(eb));
+                    stuck = rt_p2->cu.capture_stuck && rt_p2->cu.is_capturing && rt_p2->poisoned &&
+                            rt_p2->cgraphs[slot_a].exec == (CUgraphExec)exec_a;
+                    /* End the mock's own capture so it frees its CUgraph; the session stays capture_stuck. */
+                    if (g_st_w31d_orig_end_cap) {
+                        CUgraph mg = NULL;
+                        (void)g_st_w31d_orig_end_cap(rt_p2->cu.stream, &mg);
+                        if (mg && rt_p2->cu.cuGraphDestroy) (void)rt_p2->cu.cuGraphDestroy(mg);
+                    }
+                    g_st_w31d_end_cap_mode = 0;
+                    ffi_unbind_cuda(rt_p2);
+                }
+                ffi_unlock();
+                int32_t d_rc = alien_ml_ffi_destroy(st_p2);
+                size_t after_p2 = rt_cublas_stuck_handle_count();
+                bool fexa = false;
+                for (size_t idx = before_p2; idx < after_p2; ++idx) {
+                    if (exec_a && rt_cublas_stuck_handle_at(idx) == exec_a) fexa = true;
+                }
+                st_check(exec_a != NULL && end_rc == -1 && strcmp(ec, "ERR_SESSION_POISONED") == 0 && stuck &&
+                             d_rc == RT_FFI_OK && fexa,
+                         "W31D R13-P2 stuck-capture shutdown defers the live Graph A exec instead of dropping it");
+            }
+
+            /* P3: direct rt_p2p_ar_teardown with a registered SHM mapping and an order event: under stuck
+             * capture (poisoned==false) 0 cuMemHostUnregister/cuEventDestroy, the mapping stays mapped and
+             * the event is deferred; outside capture both run once and the mapping is unmapped. */
+            RtFfiState *st_p3 = alien_ml_ffi_create("cuda", 0);
+            st_check(st_p3 != NULL, "W31D R13-P3 create session");
+            if (st_p3) {
+                RtNcclP2pApi sv_p2p = g_nccl_p2p;
+                void *shm_s = mmap(NULL, 4096u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                void *shm_c = mmap(NULL, 4096u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                void *oev_s = calloc(1, 32u), *oev_c = calloc(1, 32u);
+                RtDistGroup *pg_s = (RtDistGroup *)calloc(1, sizeof(*pg_s));
+                RtDistGroup *pg_c = (RtDistGroup *)calloc(1, sizeof(*pg_c));
+                size_t before_p3 = rt_cublas_stuck_handle_count();
+                bool armed = false, s_cleared = false, c_cleared = false;
+                int s_unreg = -1, s_evd = -1, c_unreg = -1, c_evd = -1;
+                ffi_lock();
+                RtState *rt_p3 = st_w31d_find_rt(st_p3);
+                if (rt_p3 && shm_s != MAP_FAILED && shm_c != MAP_FAILED && oev_s && oev_c && pg_s && pg_c &&
+                    ffi_bind_cuda(rt_p3) == RT_FFI_OK) {
+                    RtDistGroup *pgs[2] = {pg_s, pg_c};
+                    void *maps[2] = {shm_s, shm_c};
+                    void *evs[2] = {oev_s, oev_c};
+                    for (int k = 0; k < 2; ++k) {
+                        pgs[k]->pg_id = 0;
+                        pgs[k]->send_fd = -1;
+                        pgs[k]->recv_fd = -1;
+                        pgs[k]->p2p_ar_ready = true;
+                        pgs[k]->p2p_is_shm = true;
+                        pgs[k]->p2p_shm_host = maps[k];
+                        pgs[k]->p2p_shm_bytes = 4096u;
+                        pgs[k]->p2p_self_ptr = (CUdeviceptr)(0x570CFE01ULL + (unsigned)k);
+                        pgs[k]->p2p_peer_ptrs[0] = pgs[k]->p2p_self_ptr;
+                        pgs[k]->p2p_order_ev = (CUevent)evs[k];
+                    }
+                    g_nccl_p2p.tried = true;
+                    g_nccl_p2p.ctrl_host[0] = NULL;
+                    g_nccl_p2p.dev_gen[0] = 0;
+                    g_nccl_p2p.cuMemHostUnregister = st_w31d_mock_host_unreg;
+                    CUresult (*sv_evd)(CUevent) = rt_p3->cu.cuEventDestroy_v2;
+                    rt_p3->cu.cuEventDestroy_v2 = st_w31d_mock_ev_destroy;
+                    rt_p3->poisoned = false;
+                    rt_p3->cu.is_capturing = true;
+                    rt_p3->cu.capture_stuck = true;
+                    g_st_w31d_host_unreg_calls = 0;
+                    g_st_w31d_ev_destroy_calls = 0;
+                    rt_p2p_ar_teardown(rt_p3, pg_s);
+                    s_unreg = g_st_w31d_host_unreg_calls;
+                    s_evd = g_st_w31d_ev_destroy_calls;
+                    s_cleared = pg_s->p2p_shm_host == NULL && pg_s->p2p_order_ev == NULL && !pg_s->p2p_ar_ready;
+                    rt_p3->cu.is_capturing = false;
+                    rt_p3->cu.capture_stuck = false;
+                    g_st_w31d_host_unreg_calls = 0;
+                    g_st_w31d_ev_destroy_calls = 0;
+                    rt_p2p_ar_teardown(rt_p3, pg_c);
+                    c_unreg = g_st_w31d_host_unreg_calls;
+                    c_evd = g_st_w31d_ev_destroy_calls;
+                    c_cleared = pg_c->p2p_shm_host == NULL && pg_c->p2p_order_ev == NULL && !pg_c->p2p_ar_ready;
+                    rt_p3->cu.cuEventDestroy_v2 = sv_evd;
+                    armed = true;
+                    ffi_unbind_cuda(rt_p3);
+                }
+                ffi_unlock();
+                g_nccl_p2p = sv_p2p;
+                /* mincore reports ENOMEM for an unmapped page without touching it. */
+                unsigned char mc_vec = 0;
+                bool s_mapped = armed && mincore(shm_s, 4096u, &mc_vec) == 0;
+                errno = 0;
+                bool c_unmapped = armed && mincore(shm_c, 4096u, &mc_vec) != 0 && errno == ENOMEM;
+                size_t after_p3 = rt_cublas_stuck_handle_count();
+                bool fev_s = false, fev_c = false;
+                for (size_t idx = before_p3; idx < after_p3; ++idx) {
+                    void *h = rt_cublas_stuck_handle_at(idx);
+                    if (h == oev_s) fev_s = true;
+                    if (h == oev_c) fev_c = true;
+                }
+                if (shm_s != MAP_FAILED) munmap(shm_s, 4096u);
+                if (shm_c != MAP_FAILED && !c_unmapped) munmap(shm_c, 4096u);
+                if (!armed || !fev_s) free(oev_s);
+                if (!fev_c) free(oev_c);
+                free(pg_s);
+                free(pg_c);
+                st_check(armed && s_cleared && s_unreg == 0 && s_evd == 0 && s_mapped && fev_s,
+                         "W31D R13-P3a stuck rt_p2p_ar_teardown keeps the registered SHM mapped (0 unregister) and defers the order event");
+                st_check(armed && c_cleared && c_unreg == 1 && c_evd == 1 && c_unmapped && !fev_c,
+                         "W31D R13-P3b clean rt_p2p_ar_teardown unregisters + unmaps the SHM and destroys the order event");
+                st_check(alien_ml_ffi_destroy(st_p3) == RT_FFI_OK, "W31D R13-P3 destroy session");
+            }
+        }
+    }
+
+    /* Cleanly release all intentionally withheld mock allocations under a validly bound CUDA context
+     * so leak checkers see 0 leaked bytes and alien_mock_unbound_calls() stays 0. */
+    if (g_st_w31d_n_withheld > 0) {
+        RtFfiState *st_cln = alien_ml_ffi_create("cuda", 0);
+        if (st_cln) {
+            ffi_lock();
+            RtState *rt_cln = st_w31d_find_rt(st_cln);
+            if (rt_cln && ffi_bind_cuda(rt_cln) == RT_FFI_OK) {
+                for (int wi = 0; wi < g_st_w31d_n_withheld; ++wi) {
+                    if (g_st_w31d_withheld[wi] && rt_cln->cu.cuMemFree_v2) {
+                        (void)rt_cln->cu.cuMemFree_v2(g_st_w31d_withheld[wi]);
+                    }
+                }
+                ffi_unbind_cuda(rt_cln);
+            }
+            g_st_w31d_n_withheld = 0;
+            ffi_unlock();
+            (void)alien_ml_ffi_destroy(st_cln);
+        }
+    }
+    g_st_w31d_active_rt = NULL;
 }
 
 static void st_cuda_mock(void) {
@@ -6836,14 +12373,19 @@ static void st_cuda_mock(void) {
                          "W31C O(1) free+reinsert across tombstone reuses freed slot");
                 ffi_lock();
                 if (rt_st && kd4 > 0) (void)rt_kernel_free_slot(rt_st, kd4);
-                /* Full table stress + tombstone rehash verification up to RT_MAX_KERNELS - 1 */
+                /* Seal 3: strict O(1) free-ID stack, full-table ERR_LIMIT + full-table dedup hit,
+                 * tombstone chain re-lookup, automatic rehash trigger, and exact count/stack cleanup. */
                 int stress_slots[RT_MAX_KERNELS];
+                char stress_names[RT_MAX_KERNELS][32];
                 int n_stress = 0;
-                bool stress_ok = true;
-                if (rt_st) {
+                int base_count = rt_st ? rt_st->kernel_count : -1;
+                bool stress_ok = (rt_st != NULL && base_count >= 0 &&
+                                  rt_st->kernel_count + rt_st->kernel_free_top == rt_st->kernel_bump);
+                bool rehash_observed = false;
+                if (rt_st && stress_ok) {
                     char ec[64] = {0}, eb[128] = {0};
                     for (int si = 0; si < RT_MAX_KERNELS; ++si) {
-                        char knm[64], kptx[256];
+                        char knm[32], kptx[256];
                         snprintf(knm, sizeof(knm), "w31c_fill_%d", si);
                         snprintf(kptx, sizeof(kptx),
                                  ".version 8.0\n.target sm_80\n.address_size 64\n"
@@ -6852,43 +12394,99 @@ static void st_cuda_mock(void) {
                         int sid = rt_kernel_load(rt_st, true, knm, 32, 1, 1, 0, 0, 0, NULL,
                                                  (const uint8_t *)kptx, strlen(kptx), ec, eb, sizeof(eb));
                         if (sid > 0) {
-                            stress_slots[n_stress++] = sid;
-                            /* Dedup hit check on every 64th entry during fill */
+                            stress_slots[n_stress] = sid;
+                            snprintf(stress_names[n_stress], sizeof(stress_names[n_stress]), "%s", knm);
+                            n_stress++;
+                            if (rt_st->kernel_count + rt_st->kernel_free_top != rt_st->kernel_bump) stress_ok = false;
                             if ((si & 63) == 0) {
                                 int dup = rt_kernel_load(rt_st, true, knm, 32, 1, 1, 0, 0, 0, NULL,
                                                          (const uint8_t *)kptx, strlen(kptx), ec, eb, sizeof(eb));
                                 if (dup != sid) stress_ok = false;
                             }
                         } else {
-                            if (strcmp(ec, "ERR_LIMIT") != 0) stress_ok = false;
+                            if (strcmp(ec, "ERR_LIMIT") != 0 || rt_st->kernel_count != RT_MAX_KERNELS - 1 ||
+                                rt_st->kernel_free_top != 0)
+                                stress_ok = false;
                             break;
                         }
                     }
-                    /* Free half, re-insert half (forcing tombstone chain & rehash), then free all */
-                    int half = n_stress / 2;
-                    for (int i = 0; i < half; ++i) {
-                        if (!rt_kernel_free_slot(rt_st, stress_slots[i])) stress_ok = false;
-                        stress_slots[i] = 0;
-                    }
-                    for (int i = 0; i < half; ++i) {
-                        char knm[64], kptx[256];
-                        snprintf(knm, sizeof(knm), "w31c_refill_%d", i);
+                    /* While completely full (4095 live), dedup lookup MUST still hit and new key MUST hit O(1) ERR_LIMIT. */
+                    if (n_stress > 0) {
+                        char kptx[256];
                         snprintf(kptx, sizeof(kptx),
                                  ".version 8.0\n.target sm_80\n.address_size 64\n"
                                  ".visible .entry %s(.param .u64 p0) { ret; }\n",
-                                 knm);
-                        int sid = rt_kernel_load(rt_st, true, knm, 32, 1, 1, 0, 0, 0, NULL,
-                                                 (const uint8_t *)kptx, strlen(kptx), ec, eb, sizeof(eb));
-                        if (sid <= 0) { stress_ok = false; break; }
-                        stress_slots[i] = sid;
+                                 stress_names[0]);
+                        int full_dup = rt_kernel_load(rt_st, true, stress_names[0], 32, 1, 1, 0, 0, 0, NULL,
+                                                      (const uint8_t *)kptx, strlen(kptx), ec, eb, sizeof(eb));
+                        if (full_dup != stress_slots[0]) stress_ok = false;
+                        ec[0] = '\0';
+                        const char *ovf_ptx = ".version 8.0\n.target sm_80\n.address_size 64\n"
+                                              ".visible .entry w31d_ovf(.param .u64 p0) { ret; }\n";
+                        int ovf = rt_kernel_load(rt_st, true, "w31d_ovf", 32, 1, 1, 0, 0, 0, NULL,
+                                                 (const uint8_t *)ovf_ptx, strlen(ovf_ptx), ec, eb, sizeof(eb));
+                        if (ovf != -1 || strcmp(ec, "ERR_LIMIT") != 0) stress_ok = false;
+                    }
+                    /* Multi-wave half-free -> surviving re-lookup across tombstones -> refill to force auto-rehash. */
+                    int half = n_stress / 2;
+                    for (int wave = 0; wave < 3 && stress_ok; ++wave) {
+                        for (int i = 0; i < half; ++i) {
+                            if (!rt_kernel_free_slot(rt_st, stress_slots[i])) stress_ok = false;
+                            stress_slots[i] = 0;
+                        }
+                        if (rt_st->kernel_free_top != half ||
+                            rt_st->kernel_count + rt_st->kernel_free_top != rt_st->kernel_bump ||
+                            rt_st->kernel_ht_used < rt_st->kernel_count)
+                            stress_ok = false;
+                        /* Re-lookup surviving upper-half entries across tombstone chains. */
+                        for (int i = half; i < n_stress; i += 17) {
+                            char kptx[256];
+                            snprintf(kptx, sizeof(kptx),
+                                     ".version 8.0\n.target sm_80\n.address_size 64\n"
+                                     ".visible .entry %s(.param .u64 p0) { ret; }\n",
+                                     stress_names[i]);
+                            int hit = rt_kernel_load(rt_st, true, stress_names[i], 32, 1, 1, 0, 0, 0, NULL,
+                                                     (const uint8_t *)kptx, strlen(kptx), ec, eb, sizeof(eb));
+                            if (hit != stress_slots[i]) stress_ok = false;
+                        }
+                        /* Refill freed slots with brand-new names; pushes kernel_ht_used past 3/4 to trigger rehash. */
+                        for (int i = 0; i < half; ++i) {
+                            char knm[32], kptx[256];
+                            snprintf(knm, sizeof(knm), "w31d_w%d_%d", wave, i);
+                            snprintf(kptx, sizeof(kptx),
+                                     ".version 8.0\n.target sm_80\n.address_size 64\n"
+                                     ".visible .entry %s(.param .u64 p0) { ret; }\n",
+                                     knm);
+                            int prev_used = rt_st->kernel_ht_used;
+                            int sid = rt_kernel_load(rt_st, true, knm, 32, 1, 1, 0, 0, 0, NULL,
+                                                     (const uint8_t *)kptx, strlen(kptx), ec, eb, sizeof(eb));
+                            if (sid <= 0) {
+                                stress_ok = false;
+                                break;
+                            }
+                            if (rt_st->kernel_ht_used < prev_used) rehash_observed = true;
+                            stress_slots[i] = sid;
+                            snprintf(stress_names[i], sizeof(stress_names[i]), "%s", knm);
+                        }
+                        /* Table is full again: confirm O(1) ERR_LIMIT after tombstone refill/rehash. */
+                        ec[0] = '\0';
+                        const char *ovf2_ptx = ".version 8.0\n.target sm_80\n.address_size 64\n"
+                                               ".visible .entry w31d_ovf2(.param .u64 p0) { ret; }\n";
+                        int ovf2 = rt_kernel_load(rt_st, true, "w31d_ovf2", 32, 1, 1, 0, 0, 0, NULL,
+                                                  (const uint8_t *)ovf2_ptx, strlen(ovf2_ptx), ec, eb, sizeof(eb));
+                        if (ovf2 != -1 || strcmp(ec, "ERR_LIMIT") != 0 || rt_st->kernel_free_top != 0)
+                            stress_ok = false;
                     }
                     for (int i = 0; i < n_stress; ++i) {
                         if (stress_slots[i] > 0 && !rt_kernel_free_slot(rt_st, stress_slots[i])) stress_ok = false;
                     }
+                    if (rt_st->kernel_count != base_count ||
+                        rt_st->kernel_count + rt_st->kernel_free_top != rt_st->kernel_bump)
+                        stress_ok = false;
                 }
                 ffi_unlock();
-                st_check(stress_ok && n_stress > 4000,
-                         "W31C O(1) kernel dedup table full-fill, tombstone refill & cleanup passed");
+                st_check(stress_ok && rehash_observed && n_stress > 4000,
+                         "W31D O(1) kernel free-ID stack, full ERR_LIMIT, tombstone re-lookup, auto-rehash & cleanup passed");
             }
             /* Failed PLAN_CREATE (ALLOC ZERO_ONCE output) must not mutate earlier KERNEL_LAUNCH SMEM attributes. */
             static const char MOCK_SIDE_PTX[] =
@@ -7394,6 +12992,7 @@ static void st_cuda_mock(void) {
     }
     free(src);
     st_cuda_ctx_lifecycle(drv, ctx_set, ctx_get, unbound);
+    st_w31d_cuda_ws_invariants();
     dlclose(drv);
 }
 
