@@ -55,7 +55,10 @@
                       (cons "b.aln" "(type PrivPort (Port q (<= q 1023)))\n(type MyPort Port)\n")
                       (cons "c.aln" (t18x-c)))))
          (rev (t18x-review root))
-         (_rm (xa-try (lambda () (sys-exec (list "/bin/sh" "-c" (cat "rm -rf -- " root)) "")))))
+         (_rm (xa-try (lambda ()
+                        (if (fx= (string-find root "/tmp/alien_t18d_xunit_" 0) 0)
+                          (sys-exec (list "/bin/rm" "-rf" "--" root) "")
+                          nil)))))
     (list (t18x-has out "(80 rej 22 rej rej rej 2 rej rej)") rev)))
 
 ;; Review regressions: a predicate calling a helper of the declaring unit (its stub and extern travel with the

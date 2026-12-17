@@ -5,6 +5,7 @@
 ;;; missing-witness-map seam (which needs no `lean` and always runs).
 
 (import crypto :as crypto)
+(import sh :as sh)
 
 ;; True iff haystack contains needle at or after byte 0.
 (def- str-has ((hay str) (needle str)) -> bool
@@ -104,13 +105,15 @@
          (out (str-trim (at r 1))))
     (if (and (fx= (at r 0) 0) (fx> (len out) 0)) out nil)))
 
-;; Remove a temporary directory recursively.
-(def- rm-rf ((dir str)) -> i64 !exec
-  (at (run-sh (cat "rm -rf -- '" dir "'")) 0))
+;; Remove a temporary directory recursively via sh/rm-rf (refuses roots, shared temp dirs, $HOME, $TMPDIR, cwd, and symlinks).
+(def- rm-rf ((dir str)) -> i64 (!fs-ro !exec)
+  (if (sh/rm-rf dir) 0 1))
 
-;; Create a directory path via `mkdir -p`.
+;; Create a directory path via `mkdir -p --` without shell interpolation.
 (def- mkdir-p ((dir str)) -> i64 !exec
-  (at (run-sh (cat "mkdir -p -- '" dir "'")) 0))
+  (if (fx= (len dir) 0)
+    1
+    (car (sys-exec (list "mkdir" "-p" "--" dir) ""))))
 
 ;; Populate a private scratch mirror root containing canonical relative Wave 8 paths.
 (def- setup-mirror ((dir str) (lean-txt str) (pins-txt (? str)) (vecs-txt str)) -> bool (!fs !exec)
@@ -134,7 +137,7 @@
 
 ;; Execute one negative mirror test case: assert non-zero exit AND exact expected rejection substring.
 (def- check-neg-case ((root str) (name str) (lean-txt str) (pins-opt (? str)) (vecs-txt str)
-                      (repin bool) (want-substr str) (alt-rel (? str))) -> bool (!io !fs !exec)
+                      (repin bool) (want-substr str) (alt-rel (? str))) -> bool (!io !fs !fs-ro !exec)
   (let ((tmp (mktemp-dir "w8_neg_mirror")))
     (if (null tmp)
       (progn (print-err (cat "[FAIL] " name ": mktemp-dir failed")) nil)

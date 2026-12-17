@@ -1,0 +1,1696 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/mt_tmpdir_safety_test.aln -- Regression suite for ALIEN_MT_TMPDIR & rm-rf safety guards
+;;; Verifies fail-closed protection without ever invoking deleting rm-rf calls on real system roots:
+;;;   1. Non-deleting guard predicates (sh/rm-rf-allowed-p, sfs/rm-rf-allowed-p, sh/safe-scratch-dir-p,
+;;;      sh/resolve-scratch-dir) on /, top-level dirs, /tmp, /var/tmp, /private/tmp, /private/var/tmp,
+;;;      /dev/shm, /run/shm, real $HOME, real cwd, dot traversals, symlinks, and symlink loops.
+;;;   2. End-to-end live sh/rm-rf & sfs/rm-rf refusal + canary-content survival strictly inside a disposable
+;;;      fake HOME / fake TMPDIR / fake cwd sandbox (covering fake roots, ancestors, trailing-slash symlinks,
+;;;      non-symlink targets via symlink parents, symlink-chained HOME, symlink loops, and valid removals).
+;;;   3. Live ALIEN_MT_TMPDIR fail-closed rejection across all 10 tests/multi_target/* scripts strictly
+;;;      against disposable fake HOME / fake TMPDIR / fake cwd / symlink loops with canary-content survival,
+;;;      plus a positive dedicated-subdir run.
+;;;   4. Repo-wide static scan ensuring tests/multi_target/*_test.aln has zero raw shell rm -rf on tmp vars.
+
+(import sh :as sh)
+(import str :as s)
+(import ml.recsys_serve_fs :as sfs)
+
+;; Record one check result into a (pass . fail) pair and print PASS/FAIL.
+(def- chk ((st (pair i64 i64)) (name str) (ok bool)) -> (pair i64 i64) !io
+  (if ok
+    (progn (print (cat "  [PASS] " name)) (cons (fx+ (car st) 1) (cdr st)))
+    (progn (print-err (cat "  [FAIL] " name)) (cons (car st) (fx+ (cdr st) 1)))))
+
+;; Assert every path in paths is refused (returns nil) by non-deleting sh/rm-rf-allowed-p.
+(def- chk-sh-pred-refuses ((st (pair i64 i64)) (paths (list str))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (if (null paths)
+    st
+    (let* ((p (car paths))
+           (r (sh/rm-rf-allowed-p p)))
+      (chk-sh-pred-refuses (chk st (cat "sh/rm-rf-allowed-p refuses " p) (null r)) (cdr paths)))))
+
+;; Assert every path in paths is refused (returns nil) by non-deleting sfs/rm-rf-allowed-p.
+(def- chk-sfs-pred-refuses ((st (pair i64 i64)) (paths (list str))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (if (null paths)
+    st
+    (let* ((p (car paths))
+           (r (sfs/rm-rf-allowed-p p)))
+      (chk-sfs-pred-refuses (chk st (cat "sfs/rm-rf-allowed-p refuses " p) (null r)) (cdr paths)))))
+
+;; Assert every path in paths is rejected (returns nil) by non-deleting sh/safe-scratch-dir-p.
+(def- chk-scratch-refuses ((st (pair i64 i64)) (paths (list str))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (if (null paths)
+    st
+    (let* ((p (car paths))
+           (r (sh/safe-scratch-dir-p p)))
+      (chk-scratch-refuses (chk st (cat "safe-scratch-dir-p rejects " p) (null r)) (cdr paths)))))
+
+;; Verify all sandbox canaries still exist with their exact original contents.
+(def- canaries-intact-p ((ch str) (ct str) (cw str) (cb str)) -> bool (!fs-ro !try)
+  (and (equal (sh/read-file-or ch "") "HOME_CANARY_V1")
+       (equal (sh/read-file-or ct "") "TMP_CANARY_V1")
+       (equal (sh/read-file-or cw "") "CWD_CANARY_V1")
+       (equal (sh/read-file-or cb "") "BENIGN_KEEP_V1")))
+
+;; Assert live sh/rm-rf refuses every disposable fake path and leaves every canary file intact.
+(def- chk-live-sh-refuses ((st (pair i64 i64)) (paths (list str))
+                           (ch str) (ct str) (cw str) (cb str)) -> (pair i64 i64) (!io !fs-ro !exec !try)
+  (if (null paths)
+    st
+    (let* ((p (car paths))
+           (r (sh/rm-rf p))
+           (ok (and (null r) (canaries-intact-p ch ct cw cb))))
+      (chk-live-sh-refuses (chk st (cat "live sh/rm-rf refuses & keeps canaries: " p) ok)
+                           (cdr paths) ch ct cw cb))))
+
+;; Assert live sfs/rm-rf refuses every disposable fake path and leaves every canary file intact.
+(def- chk-live-sfs-refuses ((st (pair i64 i64)) (paths (list str))
+                            (ch str) (ct str) (cw str) (cb str)) -> (pair i64 i64) (!io !fs-ro !exec !try)
+  (if (null paths)
+    st
+    (let* ((p (car paths))
+           (r (sfs/rm-rf p))
+           (ok (and (null r) (canaries-intact-p ch ct cw cb))))
+      (chk-live-sfs-refuses (chk st (cat "live sfs/rm-rf refuses & keeps canaries: " p) ok)
+                            (cdr paths) ch ct cw cb))))
+
+;; Create shared symlinks and symlink loops inside td for non-deleting predicate tests.
+(def- setup-pred-fixtures ((td str)) -> (list str) (!fs !fs-ro !exec)
+  (let* ((sym-tmp (sh/path-join td "sym_tmp"))
+         (sym-vartmp (sh/path-join td "sym_vartmp"))
+         (sym-root (sh/path-join td "sym_root"))
+         (sym-var (sh/path-join td "sym_var"))
+         (sym-privtmp (sh/path-join td "sym_privtmp"))
+         (sym-devshm (sh/path-join td "sym_devshm"))
+         (sym-rel-root (sh/path-join td "sym_rel_root"))
+         (loop-a (sh/path-join td "loop_a"))
+         (loop-b (sh/path-join td "loop_b"))
+         (benign-tgt (sh/path-join td "benign_tgt"))
+         (benign-sym (sh/path-join td "benign_sym"))
+         (reg-file (sh/path-join td "not_a_dir.txt"))
+         (dang-sym (sh/path-join td "dangling_scratch"))
+         (_m1 (sh/mkdir-p benign-tgt))
+         (_w1 (write-file (sh/path-join benign-tgt "keep.txt") "keep"))
+         (_w2 (write-file reg-file "file"))
+         (_l1 (sh/exec-cmd (list "/bin/ln" "-s" "/tmp" sym-tmp) ""))
+         (_l2 (sh/exec-cmd (list "/bin/ln" "-s" "/var/tmp" sym-vartmp) ""))
+         (_l3 (sh/exec-cmd (list "/bin/ln" "-s" "/" sym-root) ""))
+         (_l4 (sh/exec-cmd (list "/bin/ln" "-s" "/var" sym-var) ""))
+         (_l5 (sh/exec-cmd (list "/bin/ln" "-s" "/private/tmp" sym-privtmp) ""))
+         (_l5b (sh/exec-cmd (list "/bin/ln" "-s" "/dev/shm" sym-devshm) ""))
+         (_l6 (sh/exec-cmd (list "/bin/ln" "-s" "../../../../../../../../" sym-rel-root) ""))
+         (_l7 (sh/exec-cmd (list "/bin/ln" "-s" "loop_b" loop-a) ""))
+         (_l8 (sh/exec-cmd (list "/bin/ln" "-s" "loop_a" loop-b) ""))
+         (_l9 (sh/exec-cmd (list "/bin/ln" "-s" benign-tgt benign-sym) ""))
+         (_l10 (sh/exec-cmd (list "/bin/ln" "-s" (sh/path-join td "no_such_target") dang-sym) "")))
+    (list sym-tmp sym-vartmp sym-root sym-var sym-privtmp sym-devshm sym-rel-root loop-a benign-sym reg-file dang-sym)))
+
+;; Build a deep path by appending seg d times beneath base.
+(def- mk-deep-path ((base str) (seg str) (d i64)) -> str
+  (if (fx<= d 0) base (mk-deep-path (cat base "/" seg) seg (fx- d 1))))
+
+;; Verify that deleting child probe runs strictly inside a parent-marked disposable sandbox box.
+(def- verify-disposable-sandbox-p ((box str) (expect-home str) (expect-tmp str)
+                                   (expect-cwd str) (check-home-canon bool)) -> bool (!fs-ro !exec !try)
+  (let* ((marker (sh/path-join box ".alien_disposable_sandbox_marker"))
+         (rbox (if (and (stringp box) (fx> (len box) 1) (fx= (at box 0) 47)
+                        (sh/dir-p box) (not (sh/symlink-p box))
+                        (sh/file-p marker) (not (sh/symlink-p marker))
+                        (equal (sh/read-file-or marker "") "DISPOSABLE_SANDBOX_V1"))
+                 (sh/realpath box)
+                 nil))
+         (pfx (if (stringp rbox) (cat rbox "/") ""))
+         (cur-cwd (sh/cwd))
+         (rcwd (if (stringp expect-cwd) (sh/realpath expect-cwd) nil))
+         (cur-home (sh/getenv "HOME"))
+         (cur-tmp (sh/getenv "TMPDIR"))
+         (rtmp (if (and (stringp cur-tmp) (fx> (len cur-tmp) 0)) (sh/realpath cur-tmp) nil))
+         (rhome (if (and check-home-canon (stringp cur-home) (fx> (len cur-home) 0)) (sh/realpath cur-home) nil)))
+    (and (stringp rbox) (fx> (len rbox) 1)
+         (stringp cur-cwd) (stringp rcwd) (equal cur-cwd rcwd) (s/starts-with cur-cwd pfx)
+         (stringp cur-tmp) (equal cur-tmp expect-tmp) (stringp rtmp) (s/starts-with rtmp pfx)
+         (stringp cur-home) (equal cur-home expect-home)
+         (if check-home-canon
+           (and (stringp rhome) (s/starts-with rhome pfx))
+           (or (s/starts-with cur-home (cat box "/")) (s/starts-with cur-home pfx))))))
+
+;; Run thunk under xa-try and return t iff it completes cleanly (no LispError) and returns nil.
+(def- try-returns-nil-p ((thunk (fn () bool (!fs-ro !exec)))) -> bool (!fs-ro !exec !try)
+  (let ((r (xa-try thunk)))
+    (and (eq (at r 0) 'ok) (null (at r 1)))))
+
+;; Run thunk under xa-try and return t iff it completes cleanly (no LispError) and returns t.
+(def- try-returns-true-p ((thunk (fn () bool (!fs-ro !exec)))) -> bool (!fs-ro !exec !try)
+  (let ((r (xa-try thunk)))
+    (and (eq (at r 0) 'ok) (at r 1))))
+
+;; Count non-overlapping occurrences of needle in haystack starting at pos.
+(def- count-substr-loop ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((idx (string-find hay needle pos)))
+    (if (fx< idx 0) acc (count-substr-loop hay needle (fx+ idx (len needle)) (fx+ acc 1)))))
+
+;; Recursively create d nested mode-0700 directories beneath base and return the deepest directory path.
+(def- mk-deep-0700-loop ((cur str) (seg str) (d i64)) -> str (!fs !exec)
+  (if (fx<= d 0)
+    cur
+    (let* ((nxt (cat cur "/" seg))
+           (_m (sys-mkdir nxt))
+           (_c (sh/chmod "700" nxt)))
+      (mk-deep-0700-loop nxt seg (fx- d 1)))))
+
+;; Non-deleting regression pins for // root-symlink and /proc bypasses: /proc/self/root x6, /proc, and <0700>/lr -> /.
+(def- test-slash-slash-bypass-preds ((td str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let* ((home (or (sh/getenv "HOME") "/"))
+         (tmpd (or (sh/getenv "TMPDIR") ""))
+         (pr6 "/proc/self/root/proc/self/root/proc/self/root/proc/self/root/proc/self/root/proc/self/root")
+         (d0700 (sh/path-join td "d0700_lr_box"))
+         (lr (sh/path-join d0700 "lr"))
+         (lr2 (sh/path-join d0700 "lr2"))
+         (lr-tmp (sh/path-join d0700 "lr_tmp"))
+         (lr-vt (sh/path-join d0700 "lr_vt"))
+         (lr-pr (sh/path-join d0700 "lr_pr"))
+         (_md (sh/mkdir-p d0700))
+         (_cd (sh/chmod "700" d0700))
+         (_l1 (sh/exec-cmd (list "/bin/ln" "-s" "/" lr) ""))
+         (_l2 (sh/exec-cmd (list "/bin/ln" "-s" "//" lr2) ""))
+         (_l3 (sh/exec-cmd (list "/bin/ln" "-s" "//tmp" lr-tmp) ""))
+         (_l4 (sh/exec-cmd (list "/bin/ln" "-s" "//var/tmp" lr-vt) ""))
+         (_l5 (sh/exec-cmd (list "/bin/ln" "-s" "/proc/self/root" lr-pr) ""))
+         (base-bad (list (cat pr6 home) (cat pr6 "/tmp") (cat pr6 "/var/tmp") (cat pr6 "/dev/shm")
+                         "/proc" "/proc/" "/proc/self" "/proc/self/" "/proc/self/root/"
+                         "/proc/self/cwd/" "/proc/thread-self/cwd/"
+                         (cat pr6 "/proc/self/cwd/") (cat pr6 "/proc/thread-self/cwd/") (cat pr6 "/proc/self/root/")
+                         (cat lr home) (cat lr "/tmp") (cat lr "/../tmp") (cat lr "/var/tmp") (cat lr "/dev/shm")
+                         (cat lr "/proc/self/cwd/") (cat lr "/proc/thread-self/cwd/")
+                         (cat lr "/proc/self/root/") (cat lr "/proc/self")
+                         (cat lr2 home) (cat lr2 "/tmp") (cat lr2 "/var/tmp")
+                         lr-tmp (cat lr-tmp "/") lr-vt (cat lr-vt "/")
+                         (cat lr-pr home) (cat lr-pr "/tmp")))
+         (all-bad (if (and (fx> (len tmpd) 1) (fx= (at tmpd 0) 47))
+                    (append base-bad (list (cat pr6 tmpd) (cat lr tmpd)))
+                    base-bad))
+         (st1 (chk-sh-pred-refuses st all-bad))
+         (st2 (chk-sfs-pred-refuses st1 all-bad)))
+    (chk-scratch-refuses st2 all-bad)))
+
+;; Suite 1: Non-deleting guard predicates on all real system roots, symlinks, and symlink loops (zero rm calls).
+(def- test-nondeleting-predicates ((td str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+  (let* ((fx (setup-pred-fixtures td))
+         (sym-tmp (nth 0 fx))
+         (sym-vartmp (nth 1 fx))
+         (sym-root (nth 2 fx))
+         (sym-var (nth 3 fx))
+         (sym-privtmp (nth 4 fx))
+         (sym-devshm (nth 5 fx))
+         (sym-rel-root (nth 6 fx))
+         (loop-a (nth 7 fx))
+         (benign-sym (nth 8 fx))
+         (reg-file (nth 9 fx))
+         (dang-sym (nth 10 fx))
+         (home (or (sh/getenv "HOME") "/"))
+         (here (or (sh/cwd) "/"))
+         (bad-roots (list "" "/" "///" "." ".." "./" "../" "/." "/.."
+                          "/tmp" "/tmp/" "//tmp" "/tmp/." "/tmp/./" "/tmp/foo/.."
+                          "/tmp/nonexistent_probe/../../tmp"
+                          "/var/tmp" "/var/tmp/" "//var//tmp" "/var/tmp/."
+                          "/private/tmp" "/private/tmp/" "/private/var/tmp"
+                          "/dev/shm" "/run/shm" "/etc" "/usr" "/nonexistent_top_probe"
+                          home here
+                          sym-tmp (cat sym-tmp "/") (cat sym-tmp "/.")
+                          sym-vartmp (cat sym-vartmp "/")
+                          sym-root (cat sym-root "/")
+                          (cat sym-var "/tmp")
+                          sym-privtmp sym-devshm sym-rel-root
+                          loop-a (cat loop-a "/") (cat loop-a "/sub")))
+         (bad-rm (append bad-roots (list (cat benign-sym "/"))))
+         (st1 (chk-sh-pred-refuses st bad-rm))
+         (st2 (chk-sfs-pred-refuses st1 bad-rm))
+         (st3 (chk-scratch-refuses st2 (append bad-roots (list reg-file dang-sym))))
+         (ded-exist (sh/path-join td "dedicated_existing"))
+         (ded-canary (sh/path-join ded-exist "canary.txt"))
+         (_me (sh/mkdir-p ded-exist))
+         (_wc (write-file ded-canary "MUST_SURVIVE"))
+         (r-ex (sh/resolve-scratch-dir ded-exist "mt-safe-ex"))
+         (st4 (chk st3 "resolve-scratch-dir creates owned child under existing dedicated dir without wiping canary"
+                (and (not (null r-ex))
+                     (not (equal (car r-ex) ded-exist))
+                     (equal (sh/dirname (car r-ex)) ded-exist)
+                     (cdr r-ex)
+                     (sh/dir-p (car r-ex))
+                     (sh/rm-rf (car r-ex))
+                     (not (sh/exists-p (car r-ex)))
+                     (equal (sh/read-file-or ded-canary "") "MUST_SURVIVE"))))
+         (ded-new (sh/path-join td "new_parent/new_child"))
+         (r-new (sh/resolve-scratch-dir ded-new "mt-safe-new"))
+         (st5 (chk st4 "resolve-scratch-dir creates missing nested dedicated dir and owned child"
+                (and (not (null r-new))
+                     (not (equal (car r-new) ded-new))
+                     (equal (sh/dirname (car r-new)) ded-new)
+                     (cdr r-new)
+                     (sh/dir-p ded-new)
+                     (sh/dir-p (car r-new))
+                     (sh/rm-rf (car r-new))
+                     (sh/dir-p ded-new))))
+         (r-auto (sh/resolve-scratch-dir nil "mt-safe-auto"))
+         (st6 (chk st5 "resolve-scratch-dir creates owned mktemp-dir when raw is nil"
+                (and (not (null r-auto))
+                     (cdr r-auto)
+                     (sh/dir-p (car r-auto))
+                     (sh/rm-rf (car r-auto)))))
+         (deep-ok (mk-deep-path (sh/path-join td "deep64") "d" 64))
+         (deep-sym (sh/path-join deep-ok "sym_tmp_deep"))
+         (deep-var (sh/path-join deep-ok "sym_var_deep"))
+         (_md64 (sh/mkdir-p deep-ok))
+         (_ld64 (sh/exec-cmd (list "/bin/ln" "-s" "/tmp" deep-sym) ""))
+         (_ld64v (sh/exec-cmd (list "/bin/ln" "-s" "/var" deep-var) ""))
+         (st7 (chk st6 "deep D=64 paths allow dedicated target and refuse deep symlinks to /tmp and /var/tmp"
+                (and (sh/rm-rf-allowed-p deep-ok)
+                     (sfs/rm-rf-allowed-p deep-ok)
+                     (sh/safe-scratch-dir-p deep-ok)
+                     (null (sh/rm-rf-allowed-p deep-sym))
+                     (null (sfs/rm-rf-allowed-p deep-sym))
+                     (null (sh/rm-rf-allowed-p (cat deep-sym "/")))
+                     (null (sfs/rm-rf-allowed-p (cat deep-sym "/")))
+                     (null (sh/rm-rf-allowed-p (cat deep-var "/tmp")))
+                     (null (sfs/rm-rf-allowed-p (cat deep-var "/tmp")))
+                     (null (sh/safe-scratch-dir-p deep-sym))
+                     (null (sh/safe-scratch-dir-p (cat deep-sym "/")))
+                     (null (sh/safe-scratch-dir-p (cat deep-var "/tmp"))))))
+         (st8 (chk st7 "resolve-scratch-dir returns nil for /tmp, /var/tmp, /dev/shm, and symlink loop"
+                (and (null (sh/resolve-scratch-dir "/tmp" "mt-safe-bad"))
+                     (null (sh/resolve-scratch-dir "/var/tmp" "mt-safe-bad"))
+                     (null (sh/resolve-scratch-dir "/dev/shm" "mt-safe-bad"))
+                     (null (sh/resolve-scratch-dir loop-a "mt-safe-bad"))
+                     (null (sh/resolve-scratch-dir (cat loop-a "/sub") "mt-safe-bad"))
+                     (null (sh/resolve-scratch-dir sym-tmp "mt-safe-bad"))
+                     (null (sh/resolve-scratch-dir reg-file "mt-safe-bad"))
+                     (null (sh/resolve-scratch-dir dang-sym "mt-safe-bad"))))))
+    (test-slash-slash-bypass-preds td st8)))
+
+;; Child probe mode (--probe-live-rm <box>): exercises REAL sh/rm-rf and sfs/rm-rf strictly inside verified box.
+(def- run-live-rm-probe ((box str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((fake-home (sh/path-join box "users/home"))
+         (fake-tmp (sh/path-join box "tmp_root"))
+         (fake-cwd (sh/path-join box "work/cwd")))
+    (if (not (verify-disposable-sandbox-p box fake-home fake-tmp fake-cwd t))
+      (progn (print-err "refusing unverified sandbox in --probe-live-rm") 2)
+      (let* ((ch (sh/path-join fake-home "home_canary.txt"))
+             (ct (sh/path-join fake-tmp "tmp_canary.txt"))
+             (cw (sh/path-join fake-cwd "cwd_canary.txt"))
+             (benign-tgt (sh/path-join box "benign_tgt"))
+             (cb (sh/path-join benign-tgt "keep.txt"))
+             (sym-home (sh/path-join box "sym_home"))
+             (sym-home-parent (sh/path-join box "sym_home_parent"))
+             (sym-tmp (sh/path-join box "sym_tmp_root"))
+             (sym-tmp-parent (sh/path-join box "sym_tmp_parent"))
+             (sym-cwd (sh/path-join box "sym_cwd"))
+             (loop-a (sh/path-join box "loop_a"))
+             (benign-sym-sh (sh/path-join box "benign_sym_sh"))
+             (benign-sym-sfs (sh/path-join box "benign_sym_sfs"))
+             (del-sh (sh/path-join box "removable_sh"))
+             (del-sfs (sh/path-join box "removable_sfs"))
+             (lr (sh/path-join box "lr"))
+             (lr2 (sh/path-join box "lr2"))
+             (pr6 "/proc/self/root/proc/self/root/proc/self/root/proc/self/root/proc/self/root/proc/self/root")
+             (bad-fake (list "" "." "./" ".." "../"
+                             fake-home (cat fake-home "/") (cat fake-home "/.")
+                             (cat fake-home "/sub/..") (cat fake-home "/no_such/../../home")
+                             (sh/dirname fake-home)
+                             (cat sym-home "/")
+                             (cat sym-home-parent "/home")
+                             fake-tmp (cat fake-tmp "/") (cat fake-tmp "/.")
+                             (cat sym-tmp "/") (cat sym-tmp-parent "/tmp_root")
+                             fake-cwd (cat fake-cwd "/") (cat fake-cwd "/.") (cat sym-cwd "/")
+                             (sh/dirname fake-cwd)
+                             loop-a (cat loop-a "/") (cat loop-a "/sub")
+                             (cat benign-sym-sh "/") (cat benign-sym-sfs "/")
+                             (cat lr fake-home) (cat lr fake-tmp) (cat lr fake-cwd)
+                             (cat lr2 fake-home) (cat lr2 fake-tmp)
+                             (cat pr6 fake-home) (cat pr6 fake-tmp)
+                             "/proc/self/cwd/" "/proc/thread-self/cwd/"
+                             (cat pr6 "/proc/self/cwd/") (cat pr6 "/proc/thread-self/cwd/")
+                             (cat lr "/proc/self/cwd/") (cat lr "/proc/thread-self/cwd/")
+                             (cat lr "/proc/self/root/")))
+             (st0 (cons 0 0))
+             (st1 (chk-live-sh-refuses st0 bad-fake ch ct cw cb))
+             (st2 (chk-live-sfs-refuses st1 bad-fake ch ct cw cb))
+             (st3 (chk st2 "live sh/rm-rf removes valid subdir and preserves canaries"
+                    (and (sh/rm-rf del-sh) (not (sh/exists-p del-sh)) (canaries-intact-p ch ct cw cb))))
+             (st4 (chk st3 "live sfs/rm-rf removes valid subdir and preserves canaries"
+                    (and (sfs/rm-rf del-sfs) (not (sh/exists-p del-sfs)) (canaries-intact-p ch ct cw cb))))
+             (st5 (chk st4 "live sh/rm-rf unlinks bare benign symlink and preserves target"
+                    (and (sh/rm-rf benign-sym-sh) (not (sh/symlink-p benign-sym-sh))
+                         (canaries-intact-p ch ct cw cb))))
+             (st6 (chk st5 "live sfs/rm-rf unlinks bare benign symlink and preserves target"
+                    (and (sfs/rm-rf benign-sym-sfs) (not (sh/symlink-p benign-sym-sfs))
+                         (canaries-intact-p ch ct cw cb))))
+             (st7 (chk st6 "live sh/rm-rf & sfs/rm-rf missing dedicated subdirs return t"
+                    (and (sh/rm-rf (sh/path-join box "never_existed_sh"))
+                         (sfs/rm-rf (sh/path-join box "never_existed_sfs"))
+                         (canaries-intact-p ch ct cw cb)))))
+        (print (cat "LIVE_PROBE_RESULT PASS=" (str (car st7)) " FAIL=" (str (cdr st7))))
+        (if (fx= (cdr st7) 0) 0 1)))))
+
+;; Child probe mode (--probe-chain-rm <box>): exercises symlink-chained HOME protection inside verified box.
+(def- run-chain-rm-probe ((box str)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((fake-home (sh/path-join box "users/home"))
+         (fake-tmp (sh/path-join box "tmp_root"))
+         (fake-cwd (sh/path-join box "work/cwd"))
+         (chain-home (sh/path-join box "il/homelink")))
+    (if (not (verify-disposable-sandbox-p box chain-home fake-tmp fake-cwd t))
+      (progn (print-err "refusing unverified sandbox in --probe-chain-rm") 2)
+      (let* ((ch (sh/path-join fake-home "home_canary.txt"))
+             (il (sh/path-join box "il"))
+             (ilreal (sh/path-join box "ilreal"))
+             (homelink (sh/path-join ilreal "homelink"))
+             (targets (list (cat il "/homelink") il ilreal homelink fake-home (cat homelink "/")))
+             (ok-sh (chk-chain-loop targets ch t))
+             (ok-sfs (chk-chain-loop targets ch nil)))
+        (if (and ok-sh ok-sfs (equal (sh/read-file-or ch "") "HOME_CANARY_V1"))
+          (progn (print "CHAIN_PROBE_OK") 0)
+          (progn (print-err "CHAIN_PROBE_FAIL") 1))))))
+
+;; Child probe mode (--probe-eacces-rm <box>): proves mode-000/0010/0001 HOME/TMPDIR ancestors return nil without LispError.
+(def- run-eacces-rm-probe ((box str)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((fake-tmp (or (sh/getenv "TMPDIR") (sh/path-join box "tmp_root")))
+         (fake-cwd (sh/path-join box "work/cwd"))
+         (cur-home (or (sh/getenv "HOME") ""))
+         (marker (sh/path-join box ".alien_disposable_sandbox_marker"))
+         (rbox (if (and (stringp box) (fx> (len box) 1) (fx= (at box 0) 47)
+                        (sh/dir-p box) (not (sh/symlink-p box))
+                        (sh/file-p marker) (not (sh/symlink-p marker))
+                        (equal (sh/read-file-or marker "") "DISPOSABLE_SANDBOX_V1"))
+                 (sh/realpath box) nil))
+         (pfx (if (stringp rbox) (cat rbox "/") ""))
+         (cur-cwd (sh/cwd))
+         (rcwd (sh/realpath fake-cwd))
+         (box-ok (and (stringp rbox) (fx> (len rbox) 1)
+                      (stringp cur-cwd) (stringp rcwd) (equal cur-cwd rcwd) (s/starts-with cur-cwd pfx)
+                      (or (s/starts-with cur-home (cat box "/")) (s/starts-with cur-home pfx))
+                      (or (s/starts-with fake-tmp (cat box "/")) (s/starts-with fake-tmp pfx))))
+         (victim (sh/path-join box "eacces_victim"))
+         (vc (sh/path-join victim "keep.txt")))
+    (if (not box-ok)
+      (progn (print-err "refusing unverified sandbox in --probe-eacces-rm") 2)
+      (let ((ok (and (try-returns-nil-p (lambda () -> bool (sh/rm-rf-allowed-p victim)))
+                     (try-returns-nil-p (lambda () -> bool (sfs/rm-rf-allowed-p victim)))
+                     (try-returns-nil-p (lambda () -> bool (sh/safe-scratch-dir-p victim)))
+                     (try-returns-nil-p (lambda () -> bool (sh/rm-rf victim)))
+                     (try-returns-nil-p (lambda () -> bool (sfs/rm-rf victim)))
+                     (equal (sh/read-file-or vc "") "EACCES_CANARY_V1"))))
+        (if ok
+          (progn (print "EACCES_PROBE_OK") 0)
+          (progn (print-err "EACCES_PROBE_FAIL") 1))))))
+
+;; Child probe mode (--probe-eacces-cwd <box>): proves unresolvable /proc/self/cwd fails closed without LispError.
+(def- run-eacces-cwd-probe ((box str)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((marker (sh/path-join box ".alien_disposable_sandbox_marker"))
+         (rbox (if (and (stringp box) (fx> (len box) 1) (fx= (at box 0) 47)
+                        (sh/dir-p box) (not (sh/symlink-p box))
+                        (sh/file-p marker) (not (sh/symlink-p marker))
+                        (equal (sh/read-file-or marker "") "DISPOSABLE_SANDBOX_V1"))
+                 (sh/realpath box) nil))
+         (pfx (if (stringp rbox) (cat rbox "/") ""))
+         (cur-home (or (sh/getenv "HOME") ""))
+         (cur-tmp (or (sh/getenv "TMPDIR") ""))
+         (victim (sh/path-join box "eacces_victim"))
+         (vc (sh/path-join victim "keep.txt")))
+    (if (not (and (stringp rbox) (fx> (len rbox) 1)
+                  (or (s/starts-with cur-home (cat box "/")) (s/starts-with cur-home pfx))
+                  (or (s/starts-with cur-tmp (cat box "/")) (s/starts-with cur-tmp pfx))))
+      (progn (print-err "refusing unverified sandbox in --probe-eacces-cwd") 2)
+      (let ((ok (and (try-returns-nil-p (lambda () -> bool (sh/rm-rf-allowed-p victim)))
+                     (try-returns-nil-p (lambda () -> bool (sfs/rm-rf-allowed-p victim)))
+                     (try-returns-nil-p (lambda () -> bool (sh/safe-scratch-dir-p victim)))
+                     (try-returns-nil-p (lambda () -> bool (sh/rm-rf victim)))
+                     (try-returns-nil-p (lambda () -> bool (sfs/rm-rf victim)))
+                     (equal (sh/read-file-or vc "") "EACCES_CANARY_V1"))))
+        (if ok
+          (progn (print "EACCES_CWD_PROBE_OK") 0)
+          (progn (print-err "EACCES_CWD_PROBE_FAIL") 1))))))
+
+;; Non-deleting child probe (--probe-chmod111 <td_dir>): verifies execute-only chmod 111 binaries never raise LispError.
+(def- run-chmod111-probe ((td str)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((benign (sh/path-join td "chmod111_benign"))
+         (home (or (sh/getenv "HOME") "/"))
+         (ok (and (try-returns-true-p (lambda () -> bool (sh/rm-rf-allowed-p benign)))
+                  (try-returns-true-p (lambda () -> bool (sfs/rm-rf-allowed-p benign)))
+                  (try-returns-true-p (lambda () -> bool (sh/safe-scratch-dir-p benign)))
+                  (try-returns-nil-p (lambda () -> bool (sh/rm-rf-allowed-p "/tmp")))
+                  (try-returns-nil-p (lambda () -> bool (sfs/rm-rf-allowed-p "/tmp")))
+                  (try-returns-nil-p (lambda () -> bool (sh/safe-scratch-dir-p "/tmp")))
+                  (try-returns-nil-p (lambda () -> bool (sh/rm-rf-allowed-p home)))
+                  (try-returns-nil-p (lambda () -> bool (sfs/rm-rf-allowed-p home)))
+                  (try-returns-nil-p (lambda () -> bool (sh/safe-scratch-dir-p home))))))
+    (if ok
+      (progn (print "CHMOD111_PROBE_OK") 0)
+      (progn (print-err "CHMOD111_PROBE_FAIL") 1))))
+
+;; Non-deleting child probe (--probe-deep-0700 <deep_dir> <sym_deep>): exercises O(1)-execve mode-0700 paths.
+(def- run-deep-0700-probe ((deep str) (sym-deep str)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((dotdot (cat deep "/../new"))
+         (miss2 (cat deep "/missing1/missing2"))
+         (ok (and (sh/rm-rf-allowed-p dotdot)
+                  (sfs/rm-rf-allowed-p dotdot)
+                  (sh/rm-rf-allowed-p miss2)
+                  (sfs/rm-rf-allowed-p miss2)
+                  (sh/safe-scratch-dir-p sym-deep)
+                  (sh/safe-scratch-dir-p miss2))))
+    (if ok
+      (progn (print "DEEP_0700_PROBE_OK") 0)
+      (progn (print-err "DEEP_0700_PROBE_FAIL") 1))))
+
+;; Non-deleting child probe (--probe-deep-home <deep_dir>): verifies deep >16-seg 2-link HOME protects traversed links.
+(def- run-deep-home-probe ((deep str)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((ilreal (sh/path-join deep "ilreal"))
+         (hl (sh/path-join ilreal "homelink"))
+         (ok (and (null (sh/rm-rf-allowed-p hl))
+                  (null (sfs/rm-rf-allowed-p hl))
+                  (null (sh/rm-rf-allowed-p ilreal))
+                  (null (sfs/rm-rf-allowed-p ilreal)))))
+    (if ok
+      (progn (print "DEEP_HOME_PROBE_OK") 0)
+      (progn (print-err "DEEP_HOME_PROBE_FAIL") 1))))
+
+;; Non-deleting child probe (--probe-prefix-tail <deep> <sym>): pins 1/2/3 missing-component tail boundaries.
+(def- run-prefix-tail-probe ((deep str) (sym str)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((m1-hit (cat deep "/m1/../hdir"))
+         (m2-hit (cat deep "/m1/m2/../../hdir"))
+         (m3-hit (cat deep "/m1/m2/m3/../../../hdir"))
+         (m2-lo (cat deep "/m1/m2/../hdir"))
+         (m2-hi (cat deep "/m1/m2/../../../hdir"))
+         (m3-lo (cat deep "/m1/m2/m3/../../hdir"))
+         (m3-hi (cat deep "/m1/m2/m3/../../../../hdir"))
+         (st-hit (sh/path-join deep "sym_tail_root_hit"))
+         (st-ok (sh/path-join deep "sym_tail_root_ok"))
+         (ok (and (null (sh/rm-rf-allowed-p m1-hit)) (null (sfs/rm-rf-allowed-p m1-hit)) (null (sh/safe-scratch-dir-p m1-hit))
+                  (null (sh/rm-rf-allowed-p m2-hit)) (null (sfs/rm-rf-allowed-p m2-hit)) (null (sh/safe-scratch-dir-p m2-hit))
+                  (null (sh/rm-rf-allowed-p m3-hit)) (null (sfs/rm-rf-allowed-p m3-hit)) (null (sh/safe-scratch-dir-p m3-hit))
+                  (sh/rm-rf-allowed-p m2-lo) (sfs/rm-rf-allowed-p m2-lo) (sh/safe-scratch-dir-p m2-lo)
+                  (sh/rm-rf-allowed-p m2-hi) (sfs/rm-rf-allowed-p m2-hi) (sh/safe-scratch-dir-p m2-hi)
+                  (sh/rm-rf-allowed-p m3-lo) (sfs/rm-rf-allowed-p m3-lo) (sh/safe-scratch-dir-p m3-lo)
+                  (sh/rm-rf-allowed-p m3-hi) (sfs/rm-rf-allowed-p m3-hi) (sh/safe-scratch-dir-p m3-hi)
+                  (null (sh/rm-rf-allowed-p (cat sym "/m1/../hdir")))
+                  (null (sfs/rm-rf-allowed-p (cat sym "/m1/../hdir")))
+                  (null (sh/rm-rf-allowed-p st-hit)) (null (sfs/rm-rf-allowed-p st-hit))
+                  (sh/rm-rf-allowed-p st-ok) (sfs/rm-rf-allowed-p st-ok))))
+    (if ok
+      (progn (print "PREFIX_TAIL_PROBE_OK") 0)
+      (progn (print-err "PREFIX_TAIL_PROBE_FAIL") 1))))
+
+;; Non-deleting child probe (--probe-miss-home <sym> <k>): pins missing-HOME 1/2/3 component suffix matching via symlink.
+(def- run-miss-home-probe ((sym str) (kstr str)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((sfx (cond ((equal kstr "1") "/m1/x") ((equal kstr "2") "/m1/m2/x") (t "/m1/m2/m3/x")))
+         (hit (cat sym sfx))
+         (ok (and (null (sh/rm-rf-allowed-p hit))
+                  (null (sfs/rm-rf-allowed-p hit))
+                  (null (sh/safe-scratch-dir-p hit)))))
+    (if ok
+      (progn (print "MISS_HOME_PROBE_OK") 0)
+      (progn (print-err "MISS_HOME_PROBE_FAIL") 1))))
+
+;; Non-deleting child probe (--probe-trail-nl <deep> <mode>): pins single-LF chomp on trailing-newline dir names.
+(def- run-trail-nl-probe ((deep str) (mode str)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((nl-u (cat deep "/nlbase\n/u"))
+         (sym-u (cat deep "/sym_nl/u"))
+         (ok (if (equal mode "allow")
+               (and (sh/rm-rf-allowed-p nl-u)
+                    (sfs/rm-rf-allowed-p nl-u)
+                    (sh/safe-scratch-dir-p nl-u))
+               (and (null (sh/rm-rf-allowed-p sym-u))
+                    (null (sfs/rm-rf-allowed-p sym-u))
+                    (null (sh/safe-scratch-dir-p sym-u))))))
+    (if ok
+      (progn (print "TRAIL_NL_PROBE_OK") 0)
+      (progn (print-err "TRAIL_NL_PROBE_FAIL") 1))))
+
+;; Non-deleting child probe (--probe-env-values <box>): verifies env -0 & printenv handle trailing LF and \nHOME=/.
+(def- run-env-values-probe ((box str)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((h-nl (cat box "/h_nl\n"))
+         (h-plain (cat box "/h_nl"))
+         (t-spoof (cat box "/t1\nHOME=/"))
+         (benign (cat box "/env_benign"))
+         (ok (and (null (sh/rm-rf-allowed-p h-nl))
+                  (null (sfs/rm-rf-allowed-p h-nl))
+                  (null (sh/safe-scratch-dir-p h-nl))
+                  (null (sh/rm-rf-allowed-p t-spoof))
+                  (null (sfs/rm-rf-allowed-p t-spoof))
+                  (null (sh/safe-scratch-dir-p t-spoof))
+                  (sh/rm-rf-allowed-p h-plain)
+                  (sfs/rm-rf-allowed-p h-plain)
+                  (sh/safe-scratch-dir-p h-plain)
+                  (sh/rm-rf-allowed-p benign)
+                  (sfs/rm-rf-allowed-p benign)
+                  (sh/safe-scratch-dir-p benign))))
+    (if ok
+      (progn (print "ENV_VALUES_PROBE_OK") 0)
+      (progn (print-err "ENV_VALUES_PROBE_FAIL") 1))))
+
+;; Non-deleting child probe (--probe-shallow-0700 <target>): runs one predicate under shallow 0700 TMPDIR for strace.
+(def- run-shallow-0700-probe ((target str)) -> i64 (!io !fs-ro !exec !try)
+  (let ((ok (and (sh/rm-rf-allowed-p target)
+                 (sfs/rm-rf-allowed-p target)
+                 (sh/safe-scratch-dir-p target))))
+    (if ok
+      (progn (print "SHALLOW_0700_PROBE_OK") 0)
+      (progn (print-err "SHALLOW_0700_PROBE_FAIL") 1))))
+
+;; Non-deleting child probe (--probe-sh-env <box> <d0700>): verifies inherited bash functions & xtrace cannot bypass guards.
+(def- run-sh-env-probe ((box str) (d0700 str)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((pr6 "/proc/self/root/proc/self/root/proc/self/root/proc/self/root/proc/self/root/proc/self/root")
+         (home (or (sh/getenv "HOME") "/"))
+         (tmpd (or (sh/getenv "TMPDIR") "/tmp"))
+         (lr (sh/path-join d0700 "lr"))
+         (benign (sh/path-join box "sh_env_benign"))
+         (bad (list (cat pr6 "/tmp") (cat pr6 "/var/tmp") (cat pr6 "/dev/shm")
+                    (cat pr6 home) (cat pr6 tmpd)
+                    (cat lr "/tmp") (cat lr "/var/tmp") (cat lr home)))
+         (st0 (cons 0 0))
+         (st1 (chk-sh-pred-refuses st0 bad))
+         (st2 (chk-sfs-pred-refuses st1 bad))
+         (st3 (chk-scratch-refuses st2 bad))
+         (ok (and (fx= (cdr st3) 0)
+                  (sh/rm-rf-allowed-p benign)
+                  (sfs/rm-rf-allowed-p benign)
+                  (sh/safe-scratch-dir-p benign))))
+    (if ok
+      (progn (print "SH_ENV_PROBE_OK") 0)
+      (progn (print-err "SH_ENV_PROBE_FAIL") 1))))
+
+;; Non-deleting child probe (--probe-prefix-links <base> <victim> <benign> <hop> <mode>): pins canon-prefix-need-links
+;; phase-1 symlink collection (including disjoint intermediate hop) and exact n-ok split for HOME/TMPDIR tails.
+(def- run-prefix-links-probe ((base str) (victim str) (benign str) (hop str) (mode str)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((il (sh/path-join base "il"))
+         (ilreal (sh/path-join base "ilreal"))
+         (lr (sh/path-join ilreal "lr"))
+         (hop1 (sh/path-join base "hop1"))
+         (hop-sub (sh/path-join hop "sub"))
+         (miss-tgt (cat victim "/m1/x"))
+         (miss-sib (cat victim "/x"))
+         (common-ok (and (sh/rm-rf-allowed-p benign) (sfs/rm-rf-allowed-p benign) (sh/safe-scratch-dir-p benign)))
+         (mode-ok (if (equal mode "dotdot")
+                    (and (null (sh/rm-rf-allowed-p il)) (null (sfs/rm-rf-allowed-p il)) (null (sh/safe-scratch-dir-p il))
+                         (null (sh/rm-rf-allowed-p ilreal)) (null (sfs/rm-rf-allowed-p ilreal)) (null (sh/safe-scratch-dir-p ilreal))
+                         (null (sh/rm-rf-allowed-p lr)) (null (sfs/rm-rf-allowed-p lr)) (null (sh/safe-scratch-dir-p lr))
+                         (null (sh/rm-rf-allowed-p victim)) (null (sfs/rm-rf-allowed-p victim)) (null (sh/safe-scratch-dir-p victim)))
+                    (and (null (sh/rm-rf-allowed-p hop1)) (null (sfs/rm-rf-allowed-p hop1)) (null (sh/safe-scratch-dir-p hop1))
+                         (null (sh/rm-rf-allowed-p hop)) (null (sfs/rm-rf-allowed-p hop)) (null (sh/safe-scratch-dir-p hop))
+                         (null (sh/rm-rf-allowed-p hop-sub)) (null (sfs/rm-rf-allowed-p hop-sub)) (null (sh/safe-scratch-dir-p hop-sub))
+                         (null (sh/rm-rf-allowed-p miss-tgt)) (null (sfs/rm-rf-allowed-p miss-tgt)) (null (sh/safe-scratch-dir-p miss-tgt))
+                         (sh/rm-rf-allowed-p miss-sib) (sfs/rm-rf-allowed-p miss-sib) (sh/safe-scratch-dir-p miss-sib)))))
+    (if (and common-ok mode-ok)
+      (progn (print "PREFIX_LINKS_PROBE_OK") 0)
+      (progn (print-err "PREFIX_LINKS_PROBE_FAIL") 1))))
+
+;; Non-deleting child probe (--probe-phase2-walk <mode> <a1> <a2> <a3>): pins np() /proc fallback and
+;; canon-prefix-need-links phase-2 walk-mode 0 (vs mode-2 EACCES throw and mode-1 off-lexical link drop).
+(def- run-phase2-walk-probe ((mode str) (a1 str) (a2 str) (a3 str)) -> i64 (!io !fs-ro !exec !try)
+  (let ((ok
+          (cond
+            ((equal mode "proc-home")
+             (and (null (sh/rm-rf-allowed-p a1)) (null (sfs/rm-rf-allowed-p a1)) (null (sh/safe-scratch-dir-p a1))
+                  (null (sh/rm-rf-allowed-p a2)) (null (sfs/rm-rf-allowed-p a2)) (null (sh/safe-scratch-dir-p a2))
+                  (sh/rm-rf-allowed-p a3) (sfs/rm-rf-allowed-p a3) (sh/safe-scratch-dir-p a3)))
+            ((equal mode "mode2")
+             (and (try-returns-nil-p (lambda () -> bool (sh/rm-rf-allowed-p a1)))
+                  (try-returns-nil-p (lambda () -> bool (sfs/rm-rf-allowed-p a1)))
+                  (try-returns-nil-p (lambda () -> bool (sh/safe-scratch-dir-p a1)))))
+            (t
+             (and (null (sh/rm-rf-allowed-p a1)) (null (sfs/rm-rf-allowed-p a1)) (null (sh/safe-scratch-dir-p a1))
+                  (null (sh/rm-rf-allowed-p a2)) (null (sfs/rm-rf-allowed-p a2)) (null (sh/safe-scratch-dir-p a2))
+                  (sh/rm-rf-allowed-p a3) (sfs/rm-rf-allowed-p a3) (sh/safe-scratch-dir-p a3))))))
+    (if ok
+      (progn (print "PHASE2_WALK_PROBE_OK") 0)
+      (progn (print-err "PHASE2_WALK_PROBE_FAIL") 1))))
+
+;; Non-deleting + fake-cwd-sandbox child probe (--probe-alt-procfs <mode> <box> <altp> <d0700>):
+;; pins Fix B (in-process sys-lstat live-dir check) on alternate procfs mounts (same-ns & ancestor-ns).
+(def- run-alt-procfs-probe ((mode str) (box str) (altp str) (d0700 str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((fake-home (sh/path-join box "users/home"))
+         (fake-tmp (sh/path-join box "tmp_root"))
+         (fake-cwd (sh/path-join box "work/cwd"))
+         (lr (sh/path-join d0700 "lr"))
+         (lalts (sh/path-join d0700 "lalts"))
+         (r1 (cat altp "/self/root"))
+         (ap6 (cat r1 r1 r1 r1 r1 r1))
+         (benign (sh/path-join box "altp_benign"))
+         (ok (cond
+               ((equal mode "prefix")
+                (and (null (sh/rm-rf-allowed-p fake-home))
+                     (null (sfs/rm-rf-allowed-p fake-home))
+                     (null (sh/safe-scratch-dir-p fake-home))
+                     (null (sh/rm-rf-allowed-p fake-tmp))
+                     (null (sfs/rm-rf-allowed-p fake-tmp))
+                     (null (sh/safe-scratch-dir-p fake-tmp))
+                     (sh/rm-rf-allowed-p benign)
+                     (sfs/rm-rf-allowed-p benign)
+                     (sh/safe-scratch-dir-p benign)))
+               (t
+                (if (not (verify-disposable-sandbox-p box fake-home fake-tmp fake-cwd t))
+                  nil
+                  (let* ((ch (sh/path-join fake-home "home_canary.txt"))
+                         (ct (sh/path-join fake-tmp "tmp_canary.txt"))
+                         (cw (sh/path-join fake-cwd "cwd_canary.txt"))
+                         (t1 (cat lr altp "/self/cwd/"))
+                         (t2 (cat lr altp "/thread-self/cwd/"))
+                         (t3 (cat lalts "/cwd/"))
+                         (t4 (cat ap6 altp "/self/cwd/"))
+                         (t5 (cat ap6 altp "/thread-self/cwd/"))
+                         (preds-ok (and (null (sh/rm-rf-allowed-p t1)) (null (sfs/rm-rf-allowed-p t1))
+                                        (null (sh/safe-scratch-dir-p t1))
+                                        (null (sh/rm-rf-allowed-p t2)) (null (sfs/rm-rf-allowed-p t2))
+                                        (null (sh/safe-scratch-dir-p t2))
+                                        (null (sh/rm-rf-allowed-p t3)) (null (sfs/rm-rf-allowed-p t3))
+                                        (null (sh/safe-scratch-dir-p t3))
+                                        (null (sh/rm-rf-allowed-p t4)) (null (sfs/rm-rf-allowed-p t4))
+                                        (null (sh/safe-scratch-dir-p t4))
+                                        (null (sh/rm-rf-allowed-p t5)) (null (sfs/rm-rf-allowed-p t5))
+                                        (null (sh/safe-scratch-dir-p t5))
+                                        (sh/rm-rf-allowed-p benign)
+                                        (sfs/rm-rf-allowed-p benign)
+                                        (sh/safe-scratch-dir-p benign)))
+                         (live-ok (and (null (sh/rm-rf t1)) (null (sfs/rm-rf t1))
+                                       (null (sh/rm-rf t3)) (null (sfs/rm-rf t3))
+                                       (null (sh/rm-rf t4)) (null (sfs/rm-rf t4))
+                                       (equal (sh/read-file-or ch "") "HOME_CANARY_V1")
+                                       (equal (sh/read-file-or ct "") "TMP_CANARY_V1")
+                                       (equal (sh/read-file-or cw "") "CWD_CANARY_V1"))))
+                    (and preds-ok live-ok)))))))
+    (if ok
+      (progn (print "ALT_PROCFS_PROBE_OK") 0)
+      (progn (print-err "ALT_PROCFS_PROBE_FAIL") 1))))
+
+;; Repeat string s n times (used for 250/255/256-byte ENAMETOOLONG / NAME_MAX fixture segments).
+(def- repeat-str ((s str) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (repeat-str s (fx- n 1) (cat acc s))))
+
+;; Count non-empty slash-separated segments in absolute path p.
+(def- count-path-segs-loop ((p str) (pos i64) (n i64) (acc i64)) -> i64
+  (if (fx>= pos n) acc
+    (let* ((sl (bytes-find-byte p pos 47))
+           (end (if (fx< sl 0) n sl))
+           (nxt (if (fx< sl 0) n (fx+ sl 1)))
+           (acc2 (if (fx> end pos) (fx+ acc 1) acc)))
+      (count-path-segs-loop p nxt n acc2))))
+
+;; Create n nested mode-0755 single-letter subdirectories beneath cur.
+(def- mk-pad-0755-loop ((cur str) (n i64)) -> str (!fs !exec)
+  (if (fx<= n 0) cur
+    (let* ((nxt (sh/path-join cur "p"))
+           (_m (sys-mkdir nxt))
+           (_c (sh/chmod "755" nxt)))
+      (mk-pad-0755-loop nxt (fx- n 1)))))
+
+;; Count partial-mode (0 < (mode & 0111) < 0111) existing ancestors of canonical absolute path p (including p itself).
+(def- count-partial-anc-loop ((p str) (pos i64) (n i64) (acc i64)) -> i64 !fs-ro
+  (if (fx>= pos n) acc
+    (let* ((sl (bytes-find-byte p pos 47))
+           (end (if (fx< sl 0) n sl))
+           (nxt (if (fx< sl 0) n (fx+ sl 1)))
+           (pfx (sub p 0 end))
+           (st (if (fx> end 0) (sys-lstat pfx) nil))
+           (xm (if (null st) 0 (fxand (nth 2 st) 73)))
+           (acc2 (if (and (fx> xm 0) (fx< xm 73)) (fx+ acc 1) acc)))
+      (count-partial-anc-loop p nxt n acc2))))
+
+;; Non-deleting & fake-cwd-sandbox child probe (--probe-long-path <mode> <lt-root> <box> <arm2-ra> <nm-base>):
+;; pins ENAMETOOLONG (>4096 & >=1024 macOS PATH_MAX) and NAME_MAX (>255) across all 3 arms in both sh & sfs.
+(def- run-long-path-probe ((mode str) (lt-root str) (box str) (arm2-ra str) (nm-base str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((fake-home (sh/path-join box "users/home"))
+         (fake-tmp (sh/path-join box "tmp_root"))
+         (fake-cwd (sh/path-join box "work/cwd"))
+         (ch (sh/path-join fake-home "home_canary.txt"))
+         (ct (sh/path-join fake-tmp "tmp_canary.txt"))
+         (cw (sh/path-join fake-cwd "cwd_canary.txt"))
+         (safe-canary (sh/path-join box "long_safe_dir/ok_leaf/ok_canary.txt"))
+         (t755 (sh/path-join lt-root "t755"))
+         (t700 (sh/path-join lt-root "t700"))
+         (leaf250 (repeat-str "H" 250 ""))
+         (nm256 (repeat-str "n" 256 ""))
+         (ben-dir (sh/path-join box "long_benign_dir"))
+         (ben-miss (sh/path-join box "long_benign_miss"))
+         (bad-both
+           (list (cat t755 "/s1/s2/h/") (cat t755 "/s1/s2/hh/home") (cat t755 "/s1/s2/hh/home/")
+                 (cat t755 "/s1/s2/hc/") (cat t755 "/s1/s2/ht/") (cat t755 "/s1/s2/hr/tmp")
+                 (cat t755 "/s1/s2/hr/var/tmp") (cat t700 "/s1/s2/h/") (cat t700 "/s1/s2/hc/")
+                 (cat t700 "/s1/s2/ht/") (cat t755 "/s1/s3/" leaf250 "/") (cat t755 "/s1/s3/" leaf250)
+                 (cat t700 "/s1/s3/" leaf250 "/") (cat t755 "/p4/miss_leaf")
+                 (cat t755 "/bsym_1024") (cat t755 "/bsym_root") (cat t755 "/bsym_nm")
+                 (cat nm-base "/" nm256) arm2-ra))
+         (ok
+           (cond
+             ((equal mode "pred")
+              (let* ((st0 (cons 0 0))
+                     (st1 (chk-sh-pred-refuses st0 bad-both))
+                     (st2 (chk-sfs-pred-refuses st1 bad-both))
+                     (st3 (chk-scratch-refuses st2
+                            (list (cat t755 "/s1/s2/h/") (cat t700 "/s1/s2/h/")
+                                  (cat t755 "/s1/s3/" leaf250 "/") (cat t755 "/p4/miss_leaf")
+                                  (cat nm-base "/" nm256)))))
+                (and (fx= (cdr st3) 0)
+                     (sh/rm-rf-allowed-p ben-dir) (sfs/rm-rf-allowed-p ben-dir) (sh/safe-scratch-dir-p ben-dir)
+                     (sh/rm-rf-allowed-p ben-miss) (sfs/rm-rf-allowed-p ben-miss) (sh/safe-scratch-dir-p ben-miss))))
+             ((equal mode "env-long-home")
+              (and (null (sh/rm-rf-allowed-p ben-dir)) (null (sfs/rm-rf-allowed-p ben-dir))
+                   (null (sh/safe-scratch-dir-p ben-dir))
+                   (null (sh/rm-rf-allowed-p fake-home)) (null (sfs/rm-rf-allowed-p fake-home))
+                   (null (sh/rm-rf fake-home)) (null (sfs/rm-rf fake-home))
+                   (equal (sh/read-file-or ch "") "HOME_CANARY_V1")))
+             ((equal mode "live")
+              (let* ((live-tgts
+                       (list (cat t755 "/s1/s2/h/") (cat t755 "/s1/s2/hh/home") (cat t755 "/s1/s2/hh/home/")
+                             (cat t755 "/s1/s2/hc/") (cat t755 "/s1/s2/ht/")
+                             (cat t700 "/s1/s2/h/") (cat t700 "/s1/s2/hc/") (cat t700 "/s1/s2/ht/")
+                             (cat t755 "/s1/s3/" leaf250 "/") (cat t700 "/s1/s3/" leaf250 "/")
+                             (cat t755 "/bsym_root") arm2-ra))
+                     (sh-ok (chk-chain-loop live-tgts ch t))
+                     (sfs-ok (chk-chain-loop live-tgts ch nil)))
+                (and sh-ok sfs-ok
+                     (equal (sh/read-file-or ch "") "HOME_CANARY_V1")
+                     (equal (sh/read-file-or ct "") "TMP_CANARY_V1")
+                     (equal (sh/read-file-or cw "") "CWD_CANARY_V1")
+                     (equal (sh/read-file-or safe-canary "") "SAFE_LEAF_CANARY_V1"))))
+             (t nil))))
+    (if ok
+      (progn (print "LONG_PATH_PROBE_OK") 0)
+      (progn (print-err "LONG_PATH_PROBE_FAIL") 1))))
+
+;; Single-call child probe (--probe-cache-execve <lib> <target>): pins helper-success cache reuse in sh & sfs.
+(def- run-cache-execve-probe ((lib str) (target str)) -> i64 (!io !fs-ro !exec !try)
+  (let ((ok (if (equal lib "sh") (sh/rm-rf-allowed-p target) (sfs/rm-rf-allowed-p target))))
+    (if ok
+      (progn (print "CACHE_EXECVE_OK") 0)
+      (progn (print-err "CACHE_EXECVE_FAIL") 1))))
+
+;; Non-deleting child probe (--probe-miss-home-execve <deep> <benign>): verifies deep 0700 missing-tail HOME stays O(1).
+(def- run-miss-home-execve-probe ((deep str) (benign str)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((hm (cat deep "/m1/m2"))
+         (ok (and (sh/rm-rf-allowed-p benign)
+                  (sfs/rm-rf-allowed-p benign)
+                  (sh/safe-scratch-dir-p benign)
+                  (null (sh/rm-rf-allowed-p hm))
+                  (null (sfs/rm-rf-allowed-p hm))
+                  (null (sh/safe-scratch-dir-p hm)))))
+    (if ok
+      (progn (print "MISS_HOME_EXECVE_OK") 0)
+      (progn (print-err "MISS_HOME_EXECVE_FAIL") 1))))
+
+;; Helper asserting either sh/rm-rf (use-sh=t) or sfs/rm-rf refuses every target in symlink-chained HOME probe.
+(def- chk-chain-loop ((targets (list str)) (ch str) (use-sh bool)) -> bool (!fs-ro !exec !try)
+  (if (null targets)
+    t
+    (let* ((p (car targets))
+           (r (if use-sh (sh/rm-rf p) (sfs/rm-rf p))))
+      (if (and (null r) (equal (sh/read-file-or ch "") "HOME_CANARY_V1"))
+        (chk-chain-loop (cdr targets) ch use-sh)
+        nil))))
+
+;; Create the disposable fake HOME/TMPDIR/cwd sandbox tree with seeded canary files inside box.
+(def- setup-live-sandbox ((box str)) -> (list str) (!fs !fs-ro !exec)
+  (let* ((fake-home (sh/path-join box "users/home"))
+         (fake-tmp (sh/path-join box "tmp_root"))
+         (fake-cwd (sh/path-join box "work/cwd"))
+         (benign-tgt (sh/path-join box "benign_tgt"))
+         (ilreal (sh/path-join box "ilreal"))
+         (del-sh (sh/path-join box "removable_sh"))
+         (del-sfs (sh/path-join box "removable_sfs"))
+         (_m1 (sh/mkdir-p fake-home))
+         (_m2 (sh/mkdir-p fake-tmp))
+         (_m3 (sh/mkdir-p fake-cwd))
+         (_m4 (sh/mkdir-p benign-tgt))
+         (_m5 (sh/mkdir-p ilreal))
+         (_m6 (sh/mkdir-p del-sh))
+         (_m7 (sh/mkdir-p del-sfs))
+         (_wm (write-file (sh/path-join box ".alien_disposable_sandbox_marker") "DISPOSABLE_SANDBOX_V1"))
+         (_w1 (write-file (sh/path-join fake-home "home_canary.txt") "HOME_CANARY_V1"))
+         (_w2 (write-file (sh/path-join fake-tmp "tmp_canary.txt") "TMP_CANARY_V1"))
+         (_w3 (write-file (sh/path-join fake-cwd "cwd_canary.txt") "CWD_CANARY_V1"))
+         (_w4 (write-file (sh/path-join benign-tgt "keep.txt") "BENIGN_KEEP_V1"))
+         (_w5 (write-file (sh/path-join del-sh "junk.txt") "bye"))
+         (_w6 (write-file (sh/path-join del-sfs "junk.txt") "bye"))
+         (_l1 (sh/exec-cmd (list "/bin/ln" "-s" fake-home (sh/path-join box "sym_home")) ""))
+         (_l2 (sh/exec-cmd (list "/bin/ln" "-s" (sh/dirname fake-home) (sh/path-join box "sym_home_parent")) ""))
+         (_l3 (sh/exec-cmd (list "/bin/ln" "-s" fake-tmp (sh/path-join box "sym_tmp_root")) ""))
+         (_l4 (sh/exec-cmd (list "/bin/ln" "-s" box (sh/path-join box "sym_tmp_parent")) ""))
+         (_l5 (sh/exec-cmd (list "/bin/ln" "-s" fake-cwd (sh/path-join box "sym_cwd")) ""))
+         (_l6 (sh/exec-cmd (list "/bin/ln" "-s" "loop_b" (sh/path-join box "loop_a")) ""))
+         (_l7 (sh/exec-cmd (list "/bin/ln" "-s" "loop_a" (sh/path-join box "loop_b")) ""))
+         (_l8 (sh/exec-cmd (list "/bin/ln" "-s" benign-tgt (sh/path-join box "benign_sym_sh")) ""))
+         (_l9 (sh/exec-cmd (list "/bin/ln" "-s" benign-tgt (sh/path-join box "benign_sym_sfs")) ""))
+         (_l10 (sh/exec-cmd (list "/bin/ln" "-s" fake-home (sh/path-join ilreal "homelink")) ""))
+         (_l11 (sh/exec-cmd (list "/bin/ln" "-s" "ilreal" (sh/path-join box "il")) ""))
+         (_l12 (sh/exec-cmd (list "/bin/ln" "-s" "/" (sh/path-join box "lr")) ""))
+         (_l13 (sh/exec-cmd (list "/bin/ln" "-s" "//" (sh/path-join box "lr2")) ""))
+         (_cbx (sh/chmod "700" box)))
+    (list fake-home fake-tmp fake-cwd (sh/path-join box "il/homelink"))))
+
+;; Suite 2: Spawn live sh/rm-rf and sfs/rm-rf probes strictly inside disposable fake HOME/TMPDIR/cwd.
+(def- test-live-rm-rf-sandbox ((td str) (self-bin str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+  (let* ((box (sh/path-join td "live_box"))
+         (dirs (setup-live-sandbox box))
+         (fake-home (nth 0 dirs))
+         (fake-tmp (nth 1 dirs))
+         (fake-cwd (nth 2 dirs))
+         (chain-home (nth 3 dirs))
+         (ch (sh/path-join fake-home "home_canary.txt"))
+         (ct (sh/path-join fake-tmp "tmp_canary.txt"))
+         (cw (sh/path-join fake-cwd "cwd_canary.txt"))
+         (cb (sh/path-join box "benign_tgt/keep.txt"))
+         (r1 (sh/exec-in-dir fake-cwd
+               (list (cons "HOME" fake-home) (cons "TMPDIR" fake-tmp))
+               (list self-bin "--probe-live-rm" box) ""))
+         (ok1 (and (fx= (at r1 0) 0)
+                   (s/contains (at r1 1) "FAIL=0")
+                   (canaries-intact-p ch ct cw cb)))
+         (_e1 (if ok1 nil (print-err (cat "  live probe out:\n" (at r1 1) "\nerr:\n" (at r1 2)))))
+         (st1 (chk st "live sandbox sh/rm-rf + sfs/rm-rf refuse fake HOME/TMPDIR/cwd/symlinks/loops & preserve canaries" ok1))
+         (r2 (sh/exec-in-dir fake-cwd
+               (list (cons "HOME" chain-home) (cons "TMPDIR" fake-tmp))
+               (list self-bin "--probe-chain-rm" box) ""))
+         (ok2 (and (fx= (at r2 0) 0)
+                   (s/contains (at r2 1) "CHAIN_PROBE_OK")
+                   (canaries-intact-p ch ct cw cb)))
+         (_e2 (if ok2 nil (print-err (cat "  chain probe out:\n" (at r2 1) "\nerr:\n" (at r2 2)))))
+         (st2 (chk st1 "live sandbox sh/rm-rf + sfs/rm-rf protect symlink-chained HOME & preserve canaries" ok2))
+         (locked-anc (sh/path-join box "locked_anc"))
+         (locked-home (sh/path-join locked-anc "home"))
+         (eacces-vic (sh/path-join box "eacces_victim"))
+         (eacces-can (sh/path-join eacces-vic "keep.txt"))
+         (_mlh (sh/mkdir-p locked-home))
+         (_mev (sh/mkdir-p eacces-vic))
+         (_wev (write-file eacces-can "EACCES_CANARY_V1"))
+         (_ch0 (sh/chmod "000" locked-anc))
+         (r3 (sh/exec-in-dir fake-cwd
+               (list (cons "HOME" locked-home) (cons "TMPDIR" fake-tmp))
+               (list self-bin "--probe-eacces-rm" box) ""))
+         (_ch7 (sh/chmod "700" locked-anc))
+         (ok3 (and (fx= (at r3 0) 0)
+                   (s/contains (at r3 1) "EACCES_PROBE_OK")
+                   (equal (sh/read-file-or eacces-can "") "EACCES_CANARY_V1")))
+         (_e3 (if ok3 nil (print-err (cat "  eacces probe out:\n" (at r3 1) "\nerr:\n" (at r3 2)))))
+         (st3 (chk st2 "mode-000 HOME ancestor returns nil without LispError for sh & sfs guards" ok3))
+         (unmarked (sh/path-join td "unmarked_box"))
+         (_mu (sh/mkdir-p unmarked))
+         (r-unm (sh/exec-cmd (list self-bin "--probe-live-rm" unmarked) ""))
+         (st4 (chk st3 "deleting child probe refuses unmarked/unverified sandbox"
+                (and (not (fx= (at r-unm 0) 0))
+                     (s/contains (at r-unm 2) "refusing unverified sandbox")))))
+    (test-eacces-partial-and-cwd td box fake-home fake-tmp fake-cwd self-bin st4)))
+
+;; Pin partial-mode 0010/0001 dir checks (E2/S12), unresolvable /proc/self/cwd (E6/S13), chmod 111, and deep 0700 O(1) execve.
+(def- test-eacces-partial-and-cwd ((td str) (box str) (fake-home str) (fake-tmp str)
+                                   (fake-cwd str) (self-bin str)
+                                   (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+  (let* ((d010 (sh/path-join box "anc_0010"))
+         (d001 (sh/path-join box "anc_0001"))
+         (h010 (sh/path-join d010 "home"))
+         (h001 (sh/path-join d001 "home"))
+         (t010 (sh/path-join d010 "tmp"))
+         (l010 (sh/path-join d010 "leaf"))
+         (l001 (sh/path-join d001 "leaf"))
+         (l010-p2 (cat box "/m1/../anc_0010/leaf"))
+         (l001-p2 (cat box "/m1/../anc_0001/leaf"))
+         (_m1 (sh/mkdir-p h010))
+         (_m2 (sh/mkdir-p h001))
+         (_m3 (sh/mkdir-p t010))
+         (_c1 (sh/chmod "010" d010))
+         (_c2 (sh/chmod "001" d001))
+         (tgt-ok (and (try-returns-nil-p (lambda () -> bool (sh/rm-rf-allowed-p l010)))
+                      (try-returns-nil-p (lambda () -> bool (sfs/rm-rf-allowed-p l010)))
+                      (try-returns-nil-p (lambda () -> bool (sh/safe-scratch-dir-p l010)))
+                      (try-returns-nil-p (lambda () -> bool (sh/rm-rf-allowed-p l001)))
+                      (try-returns-nil-p (lambda () -> bool (sfs/rm-rf-allowed-p l001)))
+                      (try-returns-nil-p (lambda () -> bool (sh/safe-scratch-dir-p l001)))
+                      (try-returns-nil-p (lambda () -> bool (sh/rm-rf-allowed-p l010-p2)))
+                      (try-returns-nil-p (lambda () -> bool (sfs/rm-rf-allowed-p l010-p2)))
+                      (try-returns-nil-p (lambda () -> bool (sh/safe-scratch-dir-p l010-p2)))
+                      (try-returns-nil-p (lambda () -> bool (sh/rm-rf-allowed-p l001-p2)))
+                      (try-returns-nil-p (lambda () -> bool (sfs/rm-rf-allowed-p l001-p2)))
+                      (try-returns-nil-p (lambda () -> bool (sh/safe-scratch-dir-p l001-p2)))))
+         (r-h010 (sh/exec-in-dir fake-cwd (list (cons "HOME" h010) (cons "TMPDIR" fake-tmp))
+                   (list self-bin "--probe-eacces-rm" box) ""))
+         (r-h010-p2 (sh/exec-in-dir fake-cwd (list (cons "HOME" (cat box "/m1/../anc_0010/home")) (cons "TMPDIR" fake-tmp))
+                      (list self-bin "--probe-eacces-rm" box) ""))
+         (r-h001 (sh/exec-in-dir fake-cwd (list (cons "HOME" h001) (cons "TMPDIR" fake-tmp))
+                   (list self-bin "--probe-eacces-rm" box) ""))
+         (r-t010 (sh/exec-in-dir fake-cwd (list (cons "HOME" fake-home) (cons "TMPDIR" t010))
+                   (list self-bin "--probe-eacces-rm" box) ""))
+         (_c1r (sh/chmod "700" d010))
+         (_c2r (sh/chmod "700" d001))
+         (st1 (chk st "mode-0010/0001 target, HOME & TMPDIR ancestors return nil without LispError for sh & sfs"
+                (and tgt-ok
+                     (fx= (at r-h010 0) 0) (s/contains (at r-h010 1) "EACCES_PROBE_OK")
+                     (fx= (at r-h010-p2 0) 0) (s/contains (at r-h010-p2 1) "EACCES_PROBE_OK")
+                     (fx= (at r-h001 0) 0) (s/contains (at r-h001 1) "EACCES_PROBE_OK")
+                     (fx= (at r-t010 0) 0) (s/contains (at r-t010 1) "EACCES_PROBE_OK"))))
+         (cwd-anc (sh/path-join box "locked_cwd_anc"))
+         (cwd-sub (sh/path-join cwd-anc "work"))
+         (_mc (sh/mkdir-p cwd-sub))
+         (r-cwd0 (sh/exec-env (list (cons "HOME" fake-home) (cons "TMPDIR" fake-tmp))
+                   (list "/bin/sh" "-c"
+                         "cd -- \"$1\" && chmod 000 -- \"$2\" && exec \"$3\" --probe-eacces-cwd \"$4\""
+                         "_" cwd-sub cwd-anc self-bin box) ""))
+         (_cr0 (sh/chmod "700" cwd-anc))
+         (r-cwd1 (sh/exec-env (list (cons "HOME" fake-home) (cons "TMPDIR" fake-tmp))
+                   (list "/bin/sh" "-c"
+                         "cd -- \"$1\" && chmod 010 -- \"$2\" && exec \"$3\" --probe-eacces-cwd \"$4\""
+                         "_" cwd-sub cwd-anc self-bin box) ""))
+         (_cr1 (sh/chmod "700" cwd-anc))
+         (st2 (chk st1 "unresolvable /proc/self/cwd (mode 000 & 0010 ancestor) fails closed without LispError for sh & sfs"
+                (and (fx= (at r-cwd0 0) 0) (s/contains (at r-cwd0 1) "EACCES_CWD_PROBE_OK")
+                     (fx= (at r-cwd1 0) 0) (s/contains (at r-cwd1 1) "EACCES_CWD_PROBE_OK"))))
+         (bin111 (sh/path-join td "probe_111"))
+         (_cp111 (sh/cp-file self-bin bin111))
+         (_ch111 (sh/chmod "111" bin111))
+         (r111 (sh/exec-cmd (list bin111 "--probe-chmod111" td) ""))
+         (_ch711 (sh/chmod "700" bin111))
+         (st3 (chk st2 "execute-only chmod 111 non-dumpable binary succeeds without File I/O error"
+                (and (fx= (at r111 0) 0) (s/contains (at r111 1) "CHMOD111_PROBE_OK"))))
+         (droot (sh/path-join td "deep64_0700"))
+         (_mdr (sh/mkdir-p droot))
+         (_cdr (sh/chmod "700" droot))
+         (deep64 (mk-deep-0700-loop droot "d" 64))
+         (deep128 (mk-deep-0700-loop deep64 "d" 64))
+         (sym64 (sh/path-join td "sym_deep64_0700"))
+         (sym128 (sh/path-join td "sym_deep128_0700"))
+         (_ls64 (sh/exec-cmd (list "/bin/ln" "-s" deep64 sym64) ""))
+         (_ls128 (sh/exec-cmd (list "/bin/ln" "-s" deep128 sym128) ""))
+         (strace-bin (sh/which "strace"))
+         (slog64 (sh/path-join td "deep64.strace"))
+         (slog128 (sh/path-join td "deep128.strace"))
+         (r64s (if (not (null strace-bin))
+                 (sh/exec-cmd (list strace-bin "-f" "-e" "trace=execve" "-o" slog64 "--"
+                                    self-bin "--probe-deep-0700" deep64 sym64) "")
+                 (sh/exec-cmd (list self-bin "--probe-deep-0700" deep64 sym64) "")))
+         (use-st (and (not (null strace-bin)) (fx= (at r64s 0) 0) (sh/file-p slog64)))
+         (r64 (if use-st r64s (sh/exec-cmd (list self-bin "--probe-deep-0700" deep64 sym64) "")))
+         (r128 (if use-st
+                 (sh/exec-cmd (list strace-bin "-f" "-e" "trace=execve" "-o" slog128 "--"
+                                    self-bin "--probe-deep-0700" deep128 sym128) "")
+                 (sh/exec-cmd (list self-bin "--probe-deep-0700" deep128 sym128) "")))
+         (n64 (if use-st (count-substr-loop (sh/read-file-or slog64 "") "execve(" 0 0) 0))
+         (n128 (if (and use-st (fx= (at r128 0) 0) (sh/file-p slog128))
+                 (count-substr-loop (sh/read-file-or slog128 "") "execve(" 0 0) 0))
+         (st4 (chk st3 "deep D=64 & D=128 mode-0700 (.. / 2-missing / symlinked scratch) stay O(1) constant execve"
+                (and (fx= (at r64 0) 0) (s/contains (at r64 1) "DEEP_0700_PROBE_OK")
+                     (fx= (at r128 0) 0) (s/contains (at r128 1) "DEEP_0700_PROBE_OK")
+                     (if use-st (and (fx<= n64 48) (fx= n128 n64)) t))))
+         (d-ilreal (sh/path-join deep64 "ilreal"))
+         (_mdil (sh/mkdir-p d-ilreal))
+         (_lhl1 (sh/exec-cmd (list "/bin/ln" "-s" fake-home (sh/path-join d-ilreal "homelink")) ""))
+         (_lhl2 (sh/exec-cmd (list "/bin/ln" "-s" "ilreal" (sh/path-join deep64 "il")) ""))
+         (rdh (sh/exec-in-dir fake-cwd (list (cons "HOME" (sh/path-join deep64 "il/homelink")) (cons "TMPDIR" fake-tmp))
+                (list self-bin "--probe-deep-home" deep64) ""))
+         (st5 (chk st4 "deep >16-seg 2-link HOME protects traversed symlink and ancestor for sh & sfs"
+                (and (fx= (at rdh 0) 0) (s/contains (at rdh 1) "DEEP_HOME_PROBE_OK")))))
+    (test-guard-edge-pins td box fake-home fake-tmp fake-cwd deep64 deep128 sym64 sym128 self-bin st5)))
+
+;; Pin missing-tail shift-by-1 (1/2/3 missing), trailing-newline preservation, printenv fallback + \nHOME=/ env values,
+;; shallow 0700 TMPDIR O(1) execve, and dash-style "can't cd to" O(1) execve.
+(def- test-guard-edge-pins ((td str) (box str) (fake-home str) (fake-tmp str) (fake-cwd str)
+                            (deep64 str) (deep128 str) (sym64 str) (sym128 str) (self-bin str)
+                            (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+  (let* ((hdir (sh/path-join deep64 "hdir"))
+         (_mhd (sh/mkdir-p hdir))
+         (_dlr (sh/exec-cmd (list "/bin/ln" "-s" "/" (sh/path-join deep64 "lr")) ""))
+         (_sth (sh/exec-cmd (list "/bin/ln" "-s" (cat deep64 "/lr/tmp/m1/..") (sh/path-join deep64 "sym_tail_root_hit")) ""))
+         (_sto (sh/exec-cmd (list "/bin/ln" "-s" (cat deep64 "/lr/tmp/m1/m2/..") (sh/path-join deep64 "sym_tail_root_ok")) ""))
+         (rpt (sh/exec-in-dir fake-cwd (list (cons "HOME" hdir) (cons "TMPDIR" fake-tmp))
+                (list self-bin "--probe-prefix-tail" deep64 sym64) ""))
+         (rmh1 (sh/exec-in-dir fake-cwd (list (cons "HOME" (cat deep64 "/m1/x")) (cons "TMPDIR" fake-tmp))
+                 (list self-bin "--probe-miss-home" sym64 "1") ""))
+         (rmh2 (sh/exec-in-dir fake-cwd (list (cons "HOME" (cat deep64 "/m1/m2/x")) (cons "TMPDIR" fake-tmp))
+                 (list self-bin "--probe-miss-home" sym64 "2") ""))
+         (rmh3 (sh/exec-in-dir fake-cwd (list (cons "HOME" (cat deep64 "/m1/m2/m3/x")) (cons "TMPDIR" fake-tmp))
+                 (list self-bin "--probe-miss-home" sym64 "3") ""))
+         (st1 (chk st "missing-tail shift-by-1 boundary (1, 2, 3 missing components) exact for sh & sfs"
+                (and (fx= (at rpt 0) 0) (s/contains (at rpt 1) "PREFIX_TAIL_PROBE_OK")
+                     (fx= (at rmh1 0) 0) (s/contains (at rmh1 1) "MISS_HOME_PROBE_OK")
+                     (fx= (at rmh2 0) 0) (s/contains (at rmh2 1) "MISS_HOME_PROBE_OK")
+                     (fx= (at rmh3 0) 0) (s/contains (at rmh3 1) "MISS_HOME_PROBE_OK"))))
+         (nl-plain-u (cat deep64 "/nlbase/u"))
+         (nl-lf-dir (cat deep64 "/nlbase\n"))
+         (nl-lf-u (cat nl-lf-dir "/u"))
+         (sym-nl (sh/path-join deep64 "sym_nl"))
+         (_mn1 (sh/mkdir-p nl-plain-u))
+         (_mn2 (sh/mkdir-p nl-lf-u))
+         (_lnl (sh/exec-cmd (list "/bin/ln" "-s" nl-lf-dir sym-nl) ""))
+         (rnl1 (sh/exec-in-dir fake-cwd (list (cons "HOME" nl-plain-u) (cons "TMPDIR" fake-tmp))
+                 (list self-bin "--probe-trail-nl" deep64 "allow") ""))
+         (rnl2 (sh/exec-in-dir fake-cwd (list (cons "HOME" nl-lf-u) (cons "TMPDIR" fake-tmp))
+                 (list self-bin "--probe-trail-nl" deep64 "refuse") ""))
+         (st2 (chk st1 "single-LF chomp preserves trailing-newline directory names in both directions for sh & sfs"
+                (and (fx= (at rnl1 0) 0) (s/contains (at rnl1 1) "TRAIL_NL_PROBE_OK")
+                     (fx= (at rnl2 0) 0) (s/contains (at rnl2 1) "TRAIL_NL_PROBE_OK"))))
+         (h-nl (cat box "/h_nl\n"))
+         (h-plain (cat box "/h_nl"))
+         (t-spoof (cat box "/t1\nHOME=/"))
+         (_mhn1 (sh/mkdir-p h-nl))
+         (_mhn2 (sh/mkdir-p h-plain))
+         (_mts (sh/mkdir-p t-spoof))
+         (env-tricky (list (cons "HOME" h-nl) (cons "TMPDIR" t-spoof) (cons "FOO" "x\nHOME=/")))
+         (renv0 (sh/exec-in-dir fake-cwd env-tricky (list self-bin "--probe-env-values" box) ""))
+         (st3 (chk st2 "env -0 preserves trailing LF and embedded \\nHOME=/ values without spoofing"
+                (and (fx= (at renv0 0) 0) (s/contains (at renv0 1) "ENV_VALUES_PROBE_OK"))))
+         (ush (sh/sys-which "unshare"))
+         (ush-ok (and (not (null ush)) (fx= (at (sh/exec-cmd (list ush "-rm" "true") "") 0) 0)))
+         (fake-env (sh/path-join td "fake_bsd_env"))
+         (_wfe (sh/write-atomic fake-env "#!/bin/sh\nexit 1\n" 493))
+         (rbsd (if ush-ok
+                 (sh/exec-in-dir fake-cwd env-tricky
+                   (list ush "-rm" "/bin/sh" "-c"
+                         "mount --bind \"$1\" /usr/bin/env && ([ /bin/env -ef /usr/bin/env ] || mount --bind \"$1\" /bin/env); exec \"$2\" --probe-env-values \"$3\""
+                         "_" fake-env self-bin box) "")
+                 nil))
+         (st4 (if ush-ok
+                (chk st3 "printenv fallback (when env -0 fails) protects trailing LF & \\nHOME=/ for sh & sfs"
+                  (and (not (null rbsd)) (fx= (at rbsd 0) 0) (s/contains (at rbsd 1) "ENV_VALUES_PROBE_OK")))
+                (progn (print "  [SKIP] printenv fallback test: unshare -rm unavailable") st3))))
+    (test-shallow-and-dash-execve td box fake-home fake-tmp fake-cwd deep64 deep128 sym64 sym128 self-bin ush ush-ok st4)))
+
+;; Verify shallow 0700 TMPDIR stays O(1) execve (D=2 vs D=8) and dash-style "can't cd to" /bin/sh stays O(1) execve.
+(def- test-shallow-and-dash-execve ((td str) (box str) (fake-home str) (fake-tmp str) (fake-cwd str)
+                                    (deep64 str) (deep128 str) (sym64 str) (sym128 str) (self-bin str)
+                                    (ush (? str)) (ush-ok bool)
+                                    (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+  (let* ((sh-root (sh/path-join td "sh0700"))
+         (_msr (sh/mkdir-p sh-root))
+         (_csr (sh/chmod "700" sh-root))
+         (sh2 (mk-deep-0700-loop sh-root "s" 2))
+         (sh8 (mk-deep-0700-loop sh2 "s" 6))
+         (benign (sh/path-join td "shallow_benign"))
+         (strace-bin (sh/which "strace"))
+         (sl2 (sh/path-join td "sh2.strace"))
+         (sl8 (sh/path-join td "sh8.strace"))
+         (r2 (if (not (null strace-bin))
+               (sh/exec-in-dir fake-cwd (list (cons "HOME" fake-home) (cons "TMPDIR" sh2))
+                 (list strace-bin "-f" "-e" "trace=execve" "-o" sl2 "--" self-bin "--probe-shallow-0700" benign) "")
+               (sh/exec-in-dir fake-cwd (list (cons "HOME" fake-home) (cons "TMPDIR" sh2))
+                 (list self-bin "--probe-shallow-0700" benign) "")))
+         (use-st (and (not (null strace-bin)) (fx= (at r2 0) 0) (sh/file-p sl2)))
+         (r8 (if use-st
+               (sh/exec-in-dir fake-cwd (list (cons "HOME" fake-home) (cons "TMPDIR" sh8))
+                 (list strace-bin "-f" "-e" "trace=execve" "-o" sl8 "--" self-bin "--probe-shallow-0700" benign) "")
+               (sh/exec-in-dir fake-cwd (list (cons "HOME" fake-home) (cons "TMPDIR" sh8))
+                 (list self-bin "--probe-shallow-0700" benign) "")))
+         (n2 (if use-st (count-substr-loop (sh/read-file-or sl2 "") "execve(" 0 0) 0))
+         (n8 (if (and use-st (fx= (at r8 0) 0) (sh/file-p sl8))
+               (count-substr-loop (sh/read-file-or sl8 "") "execve(" 0 0) 0))
+         (st1 (chk st "shallow 0700 TMPDIR (D=2 vs D=8) stays O(1) flat execve without per-dir test -x"
+                (and (fx= (at r2 0) 0) (s/contains (at r2 1) "SHALLOW_0700_PROBE_OK")
+                     (fx= (at r8 0) 0) (s/contains (at r8 1) "SHALLOW_0700_PROBE_OK")
+                     (if use-st (and (fx<= n2 28) (fx= n8 n2)) t))))
+         (bash-bin (or (sh/sys-which "bash") "/bin/bash"))
+         (bash-cp (sh/path-join td "real_bash_cp"))
+         (dash-wrap (sh/path-join td "dash_sim_sh"))
+         (dsl64 (sh/path-join td "dash64.strace"))
+         (dsl128 (sh/path-join td "dash128.strace"))
+         (can-dash (and ush-ok use-st (stringp ush) (stringp strace-bin) (sh/cp-file bash-bin bash-cp)))
+         (_cbcp (if can-dash (sh/chmod "755" bash-cp) nil))
+         (_wdw (if can-dash
+                 (sh/write-atomic dash-wrap
+                   (cat "#!" bash-cp "\n"
+                        "cd() { builtin cd \"$@\" 2>/dev/null || { printf \"sh: 1: cd: can't cd to %s\\n\" \"$*\" >&2; return 2; }; }\n"
+                        "if [ \"$1\" = \"-c\" ]; then sc=\"$2\"; shift 3; eval \"$sc\"; else exec \"" bash-cp "\" \"$@\"; fi\n")
+                   493)
+                 nil))
+         (rd64 (if can-dash
+                 (sh/exec-cmd (list (if (stringp ush) ush "unshare") "-rm" bash-cp "-c"
+                                    "mount --bind \"$1\" /bin/sh && exec \"$2\" -f -e trace=execve -o \"$3\" -- \"$4\" --probe-deep-0700 \"$5\" \"$6\""
+                                    "_" dash-wrap (if (stringp strace-bin) strace-bin "strace") dsl64 self-bin deep64 sym64) "")
+                 nil))
+         (rd128 (if can-dash
+                  (sh/exec-cmd (list (if (stringp ush) ush "unshare") "-rm" bash-cp "-c"
+                                     "mount --bind \"$1\" /bin/sh && exec \"$2\" -f -e trace=execve -o \"$3\" -- \"$4\" --probe-deep-0700 \"$5\" \"$6\""
+                                     "_" dash-wrap (if (stringp strace-bin) strace-bin "strace") dsl128 self-bin deep128 sym128) "")
+                  nil))
+         (dn64 (if (and can-dash (not (null rd64)) (fx= (at rd64 0) 0) (sh/file-p dsl64))
+                 (count-substr-loop (sh/read-file-or dsl64 "") "execve(" 0 0) 0))
+         (dn128 (if (and can-dash (not (null rd128)) (fx= (at rd128 0) 0) (sh/file-p dsl128))
+                  (count-substr-loop (sh/read-file-or dsl128 "") "execve(" 0 0) 0))
+         (st2 (if can-dash
+                (chk st1 "dash-style can't-cd-to /bin/sh stays O(1) flat execve across D=64 & D=128"
+                  (and (not (null rd64)) (fx= (at rd64 0) 0) (s/contains (at rd64 1) "DEEP_0700_PROBE_OK")
+                       (not (null rd128)) (fx= (at rd128 0) 0) (s/contains (at rd128 1) "DEEP_0700_PROBE_OK")
+                       (fx> dn64 0) (fx<= dn64 72) (fx= dn128 dn64)))
+                (progn (print "  [SKIP] dash-style /bin/sh O(1) execve test: unshare/strace unavailable") st1))))
+    (test-sh-env-and-prefix-pins td box fake-home fake-tmp fake-cwd deep64 deep128 self-bin strace-bin use-st st2)))
+
+;; Pin clean-env /bin/sh isolation (exported bash functions + SHELLOPTS=xtrace/BASH_XTRACEFD/ENV/BASH_ENV) and
+;; canon-prefix-need-links phase-1 symlink collection, n-ok boundary, and O(1) execve across D=64/128/256.
+(def- test-sh-env-and-prefix-pins ((td str) (box str) (fake-home str) (fake-tmp str) (fake-cwd str)
+                                   (deep64 str) (deep128 str) (self-bin str) (strace-bin (? str))
+                                   (use-st bool) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+  (let* ((d0700 (sh/path-join td "env_d0700"))
+         (_md0 (sh/mkdir-p d0700))
+         (_cd0 (sh/chmod "700" d0700))
+         (_l0 (sh/exec-cmd (list "/bin/ln" "-s" "/" (sh/path-join d0700 "lr")) ""))
+         (evil-rc (sh/path-join td "evil_env_rc"))
+         (_wer (sh/write-atomic evil-rc "printf '/safe/fake\\n'\n" 420))
+         (base-env (list (cons "HOME" fake-home) (cons "TMPDIR" fake-tmp)))
+         (r-cd (sh/exec-in-dir fake-cwd base-env
+                 (list "/usr/bin/env" "BASH_FUNC_cd%%=() { builtin cd \"$@\" && pwd; }"
+                       self-bin "--probe-sh-env" box d0700) ""))
+         (r-pwd (sh/exec-in-dir fake-cwd base-env
+                  (list "/usr/bin/env" "BASH_FUNC_pwd%%=() { printf '/safe/fake\\n'; }"
+                        self-bin "--probe-sh-env" box d0700) ""))
+         (r-pf (sh/exec-in-dir fake-cwd base-env
+                 (list "/usr/bin/env" "BASH_FUNC_printf%%=() { builtin printf '/safe/fake'; }"
+                       self-bin "--probe-sh-env" box d0700) ""))
+         (r-br (sh/exec-in-dir fake-cwd base-env
+                 (list "/usr/bin/env" "BASH_FUNC_[%%=() { return 1; }"
+                       self-bin "--probe-sh-env" box d0700) ""))
+         (r-xt (sh/exec-in-dir fake-cwd base-env
+                 (list "/usr/bin/env" "SHELLOPTS=xtrace" "BASH_XTRACEFD=1" "PS4=/zz"
+                       (cat "ENV=" evil-rc) (cat "BASH_ENV=" evil-rc)
+                       self-bin "--probe-sh-env" box d0700) ""))
+         (r-all (sh/exec-in-dir fake-cwd base-env
+                  (list "/usr/bin/env"
+                        "BASH_FUNC_cd%%=() { builtin cd \"$@\" && pwd; }"
+                        "BASH_FUNC_pwd%%=() { printf '/safe/fake\\n'; }"
+                        "BASH_FUNC_printf%%=() { builtin printf '/safe/fake'; }"
+                        "BASH_FUNC_[%%=() { return 1; }"
+                        "SHELLOPTS=xtrace" "BASH_XTRACEFD=1" "PS4=/zz"
+                        (cat "ENV=" evil-rc) (cat "BASH_ENV=" evil-rc)
+                        self-bin "--probe-sh-env" box d0700) ""))
+         (st1 (chk st "exported bash functions (cd/pwd/printf/[) cannot hijack /bin/sh canonicalizer"
+                (and (fx= (at r-cd 0) 0) (s/contains (at r-cd 1) "SH_ENV_PROBE_OK")
+                     (fx= (at r-pwd 0) 0) (s/contains (at r-pwd 1) "SH_ENV_PROBE_OK")
+                     (fx= (at r-pf 0) 0) (s/contains (at r-pf 1) "SH_ENV_PROBE_OK")
+                     (fx= (at r-br 0) 0) (s/contains (at r-br 1) "SH_ENV_PROBE_OK"))))
+         (st2 (chk st1 "SHELLOPTS=xtrace + BASH_XTRACEFD=1 + ENV/BASH_ENV cannot hijack /bin/sh canonicalizer"
+                (and (fx= (at r-xt 0) 0) (s/contains (at r-xt 1) "SH_ENV_PROBE_OK")
+                     (fx= (at r-all 0) 0) (s/contains (at r-all 1) "SH_ENV_PROBE_OK")))))
+    (test-prefix-need-links-pins td box fake-home fake-tmp fake-cwd deep64 deep128 self-bin strace-bin use-st st2)))
+
+;; Pin canon-prefix-need-links phase-1 symlinks, n-ok off-by-one boundaries (shallow fmode-3 & deep >16),
+;; and O(1) execve for deep 0700 missing-tail HOME at D=64/128/256.
+(def- test-prefix-need-links-pins ((td str) (box str) (fake-home str) (fake-tmp str) (fake-cwd str)
+                                   (deep64 str) (deep128 str) (self-bin str) (strace-bin (? str))
+                                   (use-st bool) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+  (let* ((pfx-tgt (sh/path-join box "pfx_target"))
+         (pfx-hreal (sh/path-join pfx-tgt "hreal"))
+         (pfx-hop (sh/path-join td "pfx_hop_mid"))
+         (pfx-ben (sh/path-join box "pfx_benign"))
+         (sbase (sh/path-join td "pfx_sh0700"))
+         (s-ilr (sh/path-join sbase "ilreal"))
+         (d-ilr (sh/path-join deep64 "ilreal"))
+         (_mp (sh/mkdir-p pfx-hreal))
+         (_mh (sh/mkdir-p pfx-hop))
+         (_ms (sh/mkdir-p s-ilr))
+         (_cs (sh/chmod "700" sbase))
+         (_ls1 (sh/exec-cmd (list "/bin/ln" "-s" "ilreal" (sh/path-join sbase "il")) ""))
+         (_ls2 (sh/exec-cmd (list "/bin/ln" "-s" pfx-tgt (sh/path-join s-ilr "lr")) ""))
+         (_ld2 (sh/exec-cmd (list "/bin/ln" "-s" pfx-tgt (sh/path-join d-ilr "lr")) ""))
+         (_lhp (sh/exec-cmd (list "/bin/ln" "-s" pfx-hreal (sh/path-join pfx-hop "sub")) ""))
+         (_lsh (sh/exec-cmd (list "/bin/ln" "-s" pfx-hop (sh/path-join sbase "hop1")) ""))
+         (_ldh (sh/exec-cmd (list "/bin/ln" "-s" pfx-hop (sh/path-join deep64 "hop1")) ""))
+         (rs-dd (sh/exec-in-dir fake-cwd
+                  (list (cons "HOME" (cat sbase "/il/m1/../lr/hreal")) (cons "TMPDIR" fake-tmp))
+                  (list self-bin "--probe-prefix-links" sbase pfx-hreal pfx-ben pfx-hop "dotdot") ""))
+         (rd-dd (sh/exec-in-dir fake-cwd
+                  (list (cons "HOME" (cat deep64 "/il/m1/../lr/hreal")) (cons "TMPDIR" fake-tmp))
+                  (list self-bin "--probe-prefix-links" deep64 pfx-hreal pfx-ben pfx-hop "dotdot") ""))
+         (rs-mh (sh/exec-in-dir fake-cwd
+                  (list (cons "HOME" (cat sbase "/hop1/sub/m1/x")) (cons "TMPDIR" fake-tmp))
+                  (list self-bin "--probe-prefix-links" sbase pfx-hreal pfx-ben pfx-hop "miss") ""))
+         (rd-mh (sh/exec-in-dir fake-cwd
+                  (list (cons "HOME" (cat deep64 "/hop1/sub/m1/x")) (cons "TMPDIR" fake-tmp))
+                  (list self-bin "--probe-prefix-links" deep64 pfx-hreal pfx-ben pfx-hop "miss") ""))
+         (rs-mt (sh/exec-in-dir fake-cwd
+                  (list (cons "HOME" fake-home) (cons "TMPDIR" (cat sbase "/hop1/sub/m1/x")))
+                  (list self-bin "--probe-prefix-links" sbase pfx-hreal pfx-ben pfx-hop "miss") ""))
+         (rd-mt (sh/exec-in-dir fake-cwd
+                  (list (cons "HOME" fake-home) (cons "TMPDIR" (cat deep64 "/hop1/sub/m1/x")))
+                  (list self-bin "--probe-prefix-links" deep64 pfx-hreal pfx-ben pfx-hop "miss") ""))
+         (st1 (chk st "canon-prefix-need-links preserves phase-1 symlinks & exact n-ok on shallow fmode-3 & deep >16 HOME/TMPDIR"
+                (and (fx= (at rs-dd 0) 0) (s/contains (at rs-dd 1) "PREFIX_LINKS_PROBE_OK")
+                     (fx= (at rd-dd 0) 0) (s/contains (at rd-dd 1) "PREFIX_LINKS_PROBE_OK")
+                     (fx= (at rs-mh 0) 0) (s/contains (at rs-mh 1) "PREFIX_LINKS_PROBE_OK")
+                     (fx= (at rd-mh 0) 0) (s/contains (at rd-mh 1) "PREFIX_LINKS_PROBE_OK")
+                     (fx= (at rs-mt 0) 0) (s/contains (at rs-mt 1) "PREFIX_LINKS_PROBE_OK")
+                     (fx= (at rd-mt 0) 0) (s/contains (at rd-mt 1) "PREFIX_LINKS_PROBE_OK"))))
+         (deep256 (mk-deep-0700-loop deep128 "d" 128))
+         (msl64 (sh/path-join td "mh64.strace"))
+         (msl128 (sh/path-join td "mh128.strace"))
+         (msl256 (sh/path-join td "mh256.strace"))
+         (rm64 (if (and use-st (stringp strace-bin))
+                 (sh/exec-in-dir fake-cwd (list (cons "HOME" (cat deep64 "/m1/m2")) (cons "TMPDIR" fake-tmp))
+                   (list strace-bin "-f" "-e" "trace=execve" "-o" msl64 "--" self-bin "--probe-miss-home-execve" deep64 pfx-ben) "")
+                 (sh/exec-in-dir fake-cwd (list (cons "HOME" (cat deep64 "/m1/m2")) (cons "TMPDIR" fake-tmp))
+                   (list self-bin "--probe-miss-home-execve" deep64 pfx-ben) "")))
+         (rm128 (if (and use-st (stringp strace-bin))
+                  (sh/exec-in-dir fake-cwd (list (cons "HOME" (cat deep128 "/m1/m2")) (cons "TMPDIR" fake-tmp))
+                    (list strace-bin "-f" "-e" "trace=execve" "-o" msl128 "--" self-bin "--probe-miss-home-execve" deep128 pfx-ben) "")
+                  (sh/exec-in-dir fake-cwd (list (cons "HOME" (cat deep128 "/m1/m2")) (cons "TMPDIR" fake-tmp))
+                    (list self-bin "--probe-miss-home-execve" deep128 pfx-ben) "")))
+         (rm256 (if (and use-st (stringp strace-bin))
+                  (sh/exec-in-dir fake-cwd (list (cons "HOME" (cat deep256 "/m1/m2")) (cons "TMPDIR" fake-tmp))
+                    (list strace-bin "-f" "-e" "trace=execve" "-o" msl256 "--" self-bin "--probe-miss-home-execve" deep256 pfx-ben) "")
+                  (sh/exec-in-dir fake-cwd (list (cons "HOME" (cat deep256 "/m1/m2")) (cons "TMPDIR" fake-tmp))
+                    (list self-bin "--probe-miss-home-execve" deep256 pfx-ben) "")))
+         (mn64 (if (and use-st (fx= (at rm64 0) 0) (sh/file-p msl64))
+                 (count-substr-loop (sh/read-file-or msl64 "") "execve(" 0 0) 0))
+         (mn128 (if (and use-st (fx= (at rm128 0) 0) (sh/file-p msl128))
+                  (count-substr-loop (sh/read-file-or msl128 "") "execve(" 0 0) 0))
+         (mn256 (if (and use-st (fx= (at rm256 0) 0) (sh/file-p msl256))
+                  (count-substr-loop (sh/read-file-or msl256 "") "execve(" 0 0) 0))
+         (st2 (chk st1 "deep 0700 missing-tail HOME (D=64/128/256) stays O(1) flat execve without per-dir test -x"
+                (and (fx= (at rm64 0) 0) (s/contains (at rm64 1) "MISS_HOME_EXECVE_OK")
+                     (fx= (at rm128 0) 0) (s/contains (at rm128 1) "MISS_HOME_EXECVE_OK")
+                     (fx= (at rm256 0) 0) (s/contains (at rm256 1) "MISS_HOME_EXECVE_OK")
+                     (if use-st (and (fx> mn64 0) (fx<= mn64 48) (fx= mn128 mn64) (fx= mn256 mn64)) t)))))
+    (test-phase2-and-proc-home-pins td box fake-home fake-tmp fake-cwd self-bin st2)))
+
+;; Pin /proc helper fallback on HOME/TMPDIR through /proc/self/m1/../root and canon-prefix-need-links
+;; phase-2 walk mode 0 (dangling symlink into 0000/0010/0001 dir + off-lexical traversed link collection).
+(def- test-phase2-and-proc-home-pins ((td str) (box str) (fake-home str) (fake-tmp str) (fake-cwd str)
+                                      (self-bin str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+  (let* ((p2-d0700 (sh/path-join td "p2_d0700"))
+         (p2-d0000 (sh/path-join td "p2_d0000"))
+         (p2-d0010 (sh/path-join td "p2_d0010"))
+         (p2-d0001 (sh/path-join td "p2_d0001"))
+         (p2-hop2 (sh/path-join td "p2_hop2"))
+         (p2-real (sh/path-join td "p2_real_home"))
+         (p2-ben (sh/path-join box "p2_benign"))
+         (_m1 (sh/mkdir-p p2-d0700))
+         (_m2 (sh/mkdir-p p2-d0000))
+         (_m3 (sh/mkdir-p p2-d0010))
+         (_m4 (sh/mkdir-p p2-d0001))
+         (_m5 (sh/mkdir-p p2-hop2))
+         (_m6 (sh/mkdir-p p2-real))
+         (_c1 (sh/chmod "700" p2-d0700))
+         (_c5 (sh/chmod "700" p2-hop2))
+         (p2-lr (sh/path-join p2-d0700 "lr"))
+         (p2-dang0 (sh/path-join p2-d0700 "dang_0000"))
+         (p2-dang10 (sh/path-join p2-d0700 "dang_0010"))
+         (p2-dang01 (sh/path-join p2-d0700 "dang_0001"))
+         (p2-ilnk (sh/path-join p2-hop2 "ilnk"))
+         (p2-lrhop (sh/path-join p2-d0700 "lr_hop"))
+         (_l1 (sh/exec-cmd (list "/bin/ln" "-s" "/" p2-lr) ""))
+         (_l2 (sh/exec-cmd (list "/bin/ln" "-s" (cat p2-d0000 "/missing_leaf") p2-dang0) ""))
+         (_l3 (sh/exec-cmd (list "/bin/ln" "-s" (cat p2-d0010 "/missing_leaf") p2-dang10) ""))
+         (_l4 (sh/exec-cmd (list "/bin/ln" "-s" (cat p2-d0001 "/missing_leaf") p2-dang01) ""))
+         (_l5 (sh/exec-cmd (list "/bin/ln" "-s" p2-real p2-ilnk) ""))
+         (_l6 (sh/exec-cmd (list "/bin/ln" "-s" "../p2_hop2" p2-lrhop) ""))
+         (_x0 (sh/chmod "000" p2-d0000))
+         (_x10 (sh/chmod "010" p2-d0010))
+         (_x01 (sh/chmod "001" p2-d0001))
+         (r-ph (sh/exec-in-dir fake-cwd
+                 (list (cons "HOME" (cat p2-lr "/proc/self/m1/../root" fake-home))
+                       (cons "TMPDIR" (cat p2-lr "/proc/self/m1/../root" fake-tmp)))
+                 (list self-bin "--probe-phase2-walk" "proc-home" fake-home fake-tmp p2-ben) ""))
+         (r-m2-h0 (sh/exec-in-dir fake-cwd (list (cons "HOME" p2-dang0) (cons "TMPDIR" fake-tmp))
+                    (list self-bin "--probe-phase2-walk" "mode2" p2-ben "_" "_") ""))
+         (r-m2-h10 (sh/exec-in-dir fake-cwd (list (cons "HOME" p2-dang10) (cons "TMPDIR" fake-tmp))
+                     (list self-bin "--probe-phase2-walk" "mode2" p2-ben "_" "_") ""))
+         (r-m2-h01 (sh/exec-in-dir fake-cwd (list (cons "HOME" p2-dang01) (cons "TMPDIR" fake-tmp))
+                     (list self-bin "--probe-phase2-walk" "mode2" p2-ben "_" "_") ""))
+         (r-m2-t0 (sh/exec-in-dir fake-cwd (list (cons "HOME" fake-home) (cons "TMPDIR" p2-dang0))
+                    (list self-bin "--probe-phase2-walk" "mode2" p2-ben "_" "_") ""))
+         (r-m2-t10 (sh/exec-in-dir fake-cwd (list (cons "HOME" fake-home) (cons "TMPDIR" p2-dang10))
+                     (list self-bin "--probe-phase2-walk" "mode2" p2-ben "_" "_") ""))
+         (r-m1-h (sh/exec-in-dir fake-cwd
+                   (list (cons "HOME" (cat p2-d0700 "/m1/../lr_hop/ilnk")) (cons "TMPDIR" fake-tmp))
+                   (list self-bin "--probe-phase2-walk" "mode1" p2-ilnk p2-hop2 p2-ben) ""))
+         (r-m1-t (sh/exec-in-dir fake-cwd
+                   (list (cons "HOME" fake-home) (cons "TMPDIR" (cat p2-d0700 "/m1/../lr_hop/ilnk")))
+                   (list self-bin "--probe-phase2-walk" "mode1" p2-ilnk p2-hop2 p2-ben) ""))
+         (_r0 (sh/chmod "700" p2-d0000))
+         (_r10 (sh/chmod "700" p2-d0010))
+         (_r01 (sh/chmod "700" p2-d0001))
+         (st1 (chk st "/proc/self/m1/../root HOME & TMPDIR via <0700>/lr protect canonical targets in sh & sfs"
+                (and (fx= (at r-ph 0) 0) (s/contains (at r-ph 1) "PHASE2_WALK_PROBE_OK"))))
+         (st2 (chk st1 "phase-2 mode-0 dangling symlink into 0000/0010/0001 dir fails closed without LispError in sh & sfs"
+                (and (fx= (at r-m2-h0 0) 0) (s/contains (at r-m2-h0 1) "PHASE2_WALK_PROBE_OK")
+                     (fx= (at r-m2-h10 0) 0) (s/contains (at r-m2-h10 1) "PHASE2_WALK_PROBE_OK")
+                     (fx= (at r-m2-h01 0) 0) (s/contains (at r-m2-h01 1) "PHASE2_WALK_PROBE_OK")
+                     (fx= (at r-m2-t0 0) 0) (s/contains (at r-m2-t0 1) "PHASE2_WALK_PROBE_OK")
+                     (fx= (at r-m2-t10 0) 0) (s/contains (at r-m2-t10 1) "PHASE2_WALK_PROBE_OK"))))
+         (st3 (chk st2 "phase-2 mode-0 collects off-lexical traversed symlink & ancestor for HOME & TMPDIR in sh & sfs"
+                (and (fx= (at r-m1-h 0) 0) (s/contains (at r-m1-h 1) "PHASE2_WALK_PROBE_OK")
+                     (fx= (at r-m1-t 0) 0) (s/contains (at r-m1-t 1) "PHASE2_WALK_PROBE_OK")))))
+    (test-alt-procfs-pins td box fake-home fake-tmp fake-cwd self-bin st3)))
+
+;; Pin Fix B (in-process sys-lstat live-dir verification) under both same-pid-ns (<chroot>/proc) and
+;; ancestor-pid-ns (/host/proc) alternate procfs mounts for rc=0 and rc=10/11 paths in sh & sfs.
+(def- test-alt-procfs-pins ((td str) (box str) (fake-home str) (fake-tmp str) (fake-cwd str)
+                            (self-bin str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+  (let* ((ush (sh/sys-which "unshare"))
+         (ush-ok (and (not (null ush))
+                      (fx= (at (sh/exec-cmd (list ush "-rmpf" "--mount-proc" "/bin/sh" "-c" "true") "") 0) 0)))
+         (st-after-ap
+           (if (not ush-ok)
+             (progn (print "  [SKIP] alternate procfs Fix B pins: unshare -rmpf --mount-proc unavailable") st)
+             (let* ((ush-bin (if (stringp ush) ush "unshare"))
+                    (altp (sh/path-join td "alt_procfs"))
+                    (hostp (sh/path-join td "host_procfs"))
+                    (d-same (sh/path-join td "ap_d0700_same"))
+                    (d-anc (sh/path-join td "ap_d0700_anc"))
+                    (_m1 (sh/mkdir-p altp))
+                    (_m2 (sh/mkdir-p hostp))
+                    (_m3 (sh/mkdir-p d-same))
+                    (_m4 (sh/mkdir-p d-anc))
+                    (_c3 (sh/chmod "700" d-same))
+                    (_c4 (sh/chmod "700" d-anc))
+                    (lr-s (sh/path-join d-same "lr"))
+                    (lr-a (sh/path-join d-anc "lr"))
+                    (_l1 (sh/exec-cmd (list "/bin/ln" "-s" "/" lr-s) ""))
+                    (_l2 (sh/exec-cmd (list "/bin/ln" "-s" (cat altp "/self") (sh/path-join d-same "lalts")) ""))
+                    (_l3 (sh/exec-cmd (list "/bin/ln" "-s" "/" lr-a) ""))
+                    (_l4 (sh/exec-cmd (list "/bin/ln" "-s" (cat hostp "/self") (sh/path-join d-anc "lalts")) ""))
+                    (env-std (list (cons "HOME" fake-home) (cons "TMPDIR" fake-tmp)))
+                    (env-spfx (list (cons "HOME" (cat lr-s altp "/self/m1/../root" fake-home))
+                                    (cons "TMPDIR" (cat lr-s altp "/self/m1/../root" fake-tmp))))
+                    (env-apfx (list (cons "HOME" (cat lr-a hostp "/self/m1/../root" fake-home))
+                                    (cons "TMPDIR" (cat lr-a hostp "/self/m1/../root" fake-tmp))))
+                    (r-sp (sh/exec-in-dir fake-cwd env-std
+                            (list ush-bin "-rmpf" "--mount-proc" "/bin/sh" "-c"
+                                  "mount -t proc proc \"$1\" && exec \"$2\" --probe-alt-procfs pred \"$3\" \"$1\" \"$4\""
+                                  "_" altp self-bin box d-same) ""))
+                    (r-sx (sh/exec-in-dir fake-cwd env-spfx
+                            (list ush-bin "-rmpf" "--mount-proc" "/bin/sh" "-c"
+                                  "mount -t proc proc \"$1\" && exec \"$2\" --probe-alt-procfs prefix \"$3\" \"$1\" \"$4\""
+                                  "_" altp self-bin box d-same) ""))
+                    (r-ap (sh/exec-in-dir fake-cwd env-std
+                            (list ush-bin "-rmpf" "--mount-proc" "/bin/sh" "-c"
+                                  "mount -t proc proc \"$1\" && exec \"$5\" -pf --mount-proc \"$2\" --probe-alt-procfs pred \"$3\" \"$1\" \"$4\""
+                                  "_" hostp self-bin box d-anc ush-bin) ""))
+                    (r-ax (sh/exec-in-dir fake-cwd env-apfx
+                            (list ush-bin "-rmpf" "--mount-proc" "/bin/sh" "-c"
+                                  "mount -t proc proc \"$1\" && exec \"$5\" -pf --mount-proc \"$2\" --probe-alt-procfs prefix \"$3\" \"$1\" \"$4\""
+                                  "_" hostp self-bin box d-anc ush-bin) ""))
+                    (st1 (chk st "same-ns alternate procfs (<chroot>/proc) refuses rc=0 & rc=10/11 bypasses with cwd canary survival"
+                           (and (fx= (at r-sp 0) 0) (s/contains (at r-sp 1) "ALT_PROCFS_PROBE_OK")
+                                (fx= (at r-sx 0) 0) (s/contains (at r-sx 1) "ALT_PROCFS_PROBE_OK")))))
+               (chk st1 "ancestor-ns alternate procfs (/host/proc, self != $$) refuses rc=0 & rc=10/11 bypasses with cwd canary survival"
+                 (and (fx= (at r-ap 0) 0) (s/contains (at r-ap 1) "ALT_PROCFS_PROBE_OK")
+                      (fx= (at r-ax 0) 0) (s/contains (at r-ax 1) "ALT_PROCFS_PROBE_OK")))))))
+    (test-long-path-and-cache-pins td box fake-home fake-tmp fake-cwd self-bin st-after-ap)))
+
+;; Build one 16x255-byte relative symlink tree + 15x255+250-byte entry leaf + 4x255 macOS PATH_MAX tree via POSIX cd.
+(def- setup-long-path-tree ((root str) (fake-home str) (home-parent str) (fake-cwd str)
+                            (fake-tmp str) (safe-dir str) (leaf250 str) (nm-base str)
+                            (nm256 str)) -> bool (!fs !exec)
+  (let* ((sc (cat "set -e\n"
+                  "cd -P \"$1\"\n"
+                  "b=$(printf '%0255d' 0 | tr 0 a)\n"
+                  "mkdir -p deep && cd -P deep\n"
+                  "i=0; while [ \"$i\" -lt 4 ]; do mkdir \"$b\" && cd -P \"$b\"; i=$((i + 1)); done\n"
+                  "ln -s \"deep/$b/$b/$b/$b\" \"$1/p4\"\n"
+                  "i=0; while [ \"$i\" -lt 4 ]; do mkdir \"$b\" && cd -P \"$b\"; i=$((i + 1)); done\n"
+                  "ln -s \"$b/$b/$b/$b/$b/$b/$b/$b\" s2\n"
+                  "ln -s \"$b/$b/$b/$b/$b/$b/$b\" s3\n"
+                  "i=0; while [ \"$i\" -lt 7 ]; do mkdir \"$b\" && cd -P \"$b\"; i=$((i + 1)); done\n"
+                  "ln -s \"$2\" \"$7\"\n"
+                  "mkdir \"$b\" && cd -P \"$b\"\n"
+                  "ln -s \"$2\" h; ln -s \"$3\" hh; ln -s \"$4\" hc; ln -s \"$5\" ht; ln -s / hr; ln -s \"$6\" back\n"
+                  "ln -s \"deep/$b/$b/$b/$b/$b/$b/$b/$b\" \"$1/s1\"\n"
+                  "ln -s \"$1/s1/s2/hr\" \"$1/bsym_root\"\n"
+                  "ln -s \"$1/p4/miss_leaf\" \"$1/bsym_1024\"\n"
+                  "ln -s \"$8/$9\" \"$1/bsym_nm\"\n"))
+         (r (sh/exec-cmd (list "/bin/sh" "-c" sc "_" root fake-home home-parent fake-cwd fake-tmp safe-dir leaf250 nm-base nm256) "")))
+    (fx= (at r 0) 0)))
+
+;; Pin ENAMETOOLONG (>4096 & >=1024 macOS PATH_MAX) and NAME_MAX (>255) across all 3 arms in both sh & sfs,
+;; plus exact helper-success cache reuse across nested 0700 ancestors for sh & sfs.
+(def- test-long-path-and-cache-pins ((td str) (box str) (fake-home str) (fake-tmp str) (fake-cwd str)
+                                     (self-bin str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+  (let* ((lt-root (sh/path-join td "lt_root"))
+         (t755 (sh/path-join lt-root "t755"))
+         (t700 (sh/path-join lt-root "t700"))
+         (nm-base (sh/path-join lt-root "nm"))
+         (safe-dir (sh/path-join box "long_safe_dir"))
+         (ok-leaf (sh/path-join safe-dir "ok_leaf"))
+         (ben-dir (sh/path-join box "long_benign_dir"))
+         (_m1 (sh/mkdir-p t755))
+         (_m2 (sh/mkdir-p t700))
+         (_m3 (sh/mkdir-p nm-base))
+         (_m4 (sh/mkdir-p ok-leaf))
+         (_m5 (sh/mkdir-p ben-dir))
+         (_c1 (sh/chmod "755" lt-root))
+         (_c2 (sh/chmod "755" t755))
+         (_c3 (sh/chmod "700" t700))
+         (_wc (write-file (sh/path-join ok-leaf "ok_canary.txt") "SAFE_LEAF_CANARY_V1"))
+         (leaf250 (repeat-str "H" 250 ""))
+         (nm256 (repeat-str "n" 256 ""))
+         (home-parent (sh/dirname fake-home))
+         (ok755 (setup-long-path-tree t755 fake-home home-parent fake-cwd fake-tmp safe-dir leaf250 nm-base nm256))
+         (ok700 (setup-long-path-tree t700 fake-home home-parent fake-cwd fake-tmp safe-dir leaf250 nm-base nm256))
+         (arm2-top (sh/path-join lt-root "a2"))
+         (_ma2 (sh/mkdir-p arm2-top))
+         (_ca2 (sh/chmod "755" arm2-top))
+         (need-pad (fx- 13 (count-path-segs-loop arm2-top 0 (len arm2-top) 0)))
+         (arm2-dir (mk-pad-0755-loop arm2-top (if (fx> need-pad 0) need-pad 0)))
+         (ok-a2 (setup-long-path-tree arm2-dir fake-home home-parent fake-cwd fake-tmp safe-dir leaf250 nm-base nm256))
+         (arm2-ra (cat arm2-dir "/s1/s2/back/ok_leaf"))
+         (env-std (list (cons "HOME" fake-home) (cons "TMPDIR" fake-tmp)))
+         (env-lh (list (cons "HOME" (cat t755 "/s1/s2/h")) (cons "TMPDIR" fake-tmp)))
+         (r-pred (sh/exec-in-dir fake-cwd env-std
+                   (list self-bin "--probe-long-path" "pred" lt-root box arm2-ra nm-base) ""))
+         (r-live (sh/exec-in-dir fake-cwd env-std
+                   (list self-bin "--probe-long-path" "live" lt-root box arm2-ra nm-base) ""))
+         (r-lh (sh/exec-in-dir fake-cwd env-lh
+                 (list self-bin "--probe-long-path" "env-long-home" lt-root box arm2-ra nm-base) ""))
+         (st1 (chk st "ENAMETOOLONG (>4096 & >=1024) & NAME_MAX (>255) predicates refuse all 3 arms in sh & sfs"
+                (and ok755 ok700 ok-a2 (fx= (at r-pred 0) 0) (s/contains (at r-pred 1) "LONG_PATH_PROBE_OK"))))
+         (st2 (chk st1 "live sh/rm-rf & sfs/rm-rf refuse 16x255 & 15x255+250 long-path trees and preserve all canaries"
+                (and (fx= (at r-live 0) 0) (s/contains (at r-live 1) "LONG_PATH_PROBE_OK"))))
+         (st3 (chk st2 "long-path HOME (>=1024/ENAMETOOLONG) fails closed for sh & sfs without dropping HOME guard"
+                (and (fx= (at r-lh 0) 0) (s/contains (at r-lh 1) "LONG_PATH_PROBE_OK")))))
+    (test-cache-execve-pins td self-bin st3)))
+
+;; Run one strace execve count for --probe-cache-execve and assert exact expected execve count.
+(def- chk-one-cache-execve ((strace-bin str) (slog str) (cwd str) (home str) (tmpd str)
+                            (self-bin str) (lib str) (target str) (want i64)) -> bool (!io !fs-ro !exec !try)
+  (let* ((r (sh/exec-in-dir cwd (list (cons "HOME" home) (cons "TMPDIR" tmpd))
+              (list strace-bin "-f" "-e" "trace=execve" "-o" slog "--"
+                    self-bin "--probe-cache-execve" lib target) ""))
+         (cnt (if (and (fx= (at r 0) 0) (sh/file-p slog))
+                (count-substr-loop (sh/read-file-or slog "") "execve(" 0 0) -1)))
+    (and (fx= (at r 0) 0) (s/contains (at r 1) "CACHE_EXECVE_OK") (fx= cnt want))))
+
+;; Pin all 4 helper-success cache-write sites (canon-walk-dir-stk + canon-walk-links-stk ok/fmode2/prefix) in sh & sfs.
+(def- test-cache-execve-pins ((td str) (self-bin str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+  (let* ((strace-bin (sh/which "strace"))
+         (c1 (sh/path-join td "cache_0700"))
+         (c-cwd (sh/path-join c1 "cwd"))
+         (c-h (sh/path-join c1 "h_plain"))
+         (c-sym (sh/path-join c1 "sym_h"))
+         (c-miss (sh/path-join c1 "miss_h"))
+         (c-tmp (sh/path-join c1 "tmp"))
+         (c-ben (sh/path-join c1 "sub/benign"))
+         (_m1 (sh/mkdir-p c-cwd))
+         (_m2 (sh/mkdir-p c-h))
+         (_m3 (sh/mkdir-p c-tmp))
+         (_m4 (sh/mkdir-p c-ben))
+         (_c1 (sh/chmod "700" c1))
+         (_ls (sh/exec-cmd (list "/bin/ln" "-s" c-h c-sym) ""))
+         (p-cnt (count-partial-anc-loop c1 0 (len c1) 0))
+         (want (fx+ 2 (fx* 2 p-cnt)))
+         (can-run (and (not (null strace-bin)) (fx>= p-cnt 2) (fx<= p-cnt 3))))
+    (if (not can-run)
+      (progn (print "  [SKIP] helper cache-write execve pins: strace unavailable or partial-ancestor depth > 3") st)
+      (let* ((sb (if (stringp strace-bin) strace-bin "strace"))
+             (sh-ok (and (chk-one-cache-execve sb (sh/path-join td "ce_sh1.st") c-cwd c-h c-tmp self-bin "sh" c-ben want)
+                         (chk-one-cache-execve sb (sh/path-join td "ce_sh2.st") c-cwd c-sym c-tmp self-bin "sh" c-ben want)
+                         (chk-one-cache-execve sb (sh/path-join td "ce_sh3.st") c-cwd c-miss c-tmp self-bin "sh" c-ben want)))
+             (sfs-ok (and (chk-one-cache-execve sb (sh/path-join td "ce_sfs1.st") c-cwd c-h c-tmp self-bin "sfs" c-ben want)
+                          (chk-one-cache-execve sb (sh/path-join td "ce_sfs2.st") c-cwd c-sym c-tmp self-bin "sfs" c-ben want)
+                          (chk-one-cache-execve sb (sh/path-join td "ce_sfs3.st") c-cwd c-miss c-tmp self-bin "sfs" c-ben want)))
+             (st1 (chk st "sh walker helper-success cache writes eliminate repeat execve across nested 0700 ancestors" sh-ok)))
+        (chk st1 "sfs walker helper-success cache writes eliminate repeat execve across nested 0700 ancestors" sfs-ok)))))
+
+;; Run one compiled multi-target binary inside disposable fake cwd/HOME/TMPDIR and assert refusal + canary survival.
+(def- chk-bin-rejects-env ((st (pair i64 i64)) (label str) (bin str) (bad-val str)
+                           (fake-home str) (fake-tmp str) (fake-cwd str)
+                           (ch str) (ct str) (cw str)) -> (pair i64 i64) (!io !fs-ro !exec !try)
+  (let* ((env (list (cons "ALIEN_MT_TMPDIR" bad-val) (cons "HOME" fake-home) (cons "TMPDIR" fake-tmp)))
+         (r (sh/exec-in-dir fake-cwd env (list bin) ""))
+         (rc (at r 0))
+         (err (cat (at r 1) (at r 2)))
+         (ok (and (not (fx= rc 0))
+                  (s/contains err "refusing unsafe ALIEN_MT_TMPDIR")
+                  (equal (sh/read-file-or ch "") "MT_HOME_CANARY")
+                  (equal (sh/read-file-or ct "") "MT_TMP_CANARY")
+                  (equal (sh/read-file-or cw "") "MT_CWD_CANARY"))))
+    (if ok nil
+      (print-err (cat "    detail " label " val=" bad-val " rc=" (str rc) " out=" err)))
+    (chk st (cat "live reject " label " ALIEN_MT_TMPDIR=" bad-val) ok)))
+
+;; Run all disposable dangerous ALIEN_MT_TMPDIR values against one compiled multi-target test binary.
+(def- chk-bin-all-bad ((st (pair i64 i64)) (label str) (bin str) (vals (list str))
+                       (fake-home str) (fake-tmp str) (fake-cwd str)
+                       (ch str) (ct str) (cw str)) -> (pair i64 i64) (!io !fs-ro !exec !try)
+  (if (null vals)
+    st
+    (chk-bin-all-bad
+      (chk-bin-rejects-env st label bin (car vals) fake-home fake-tmp fake-cwd ch ct cw)
+      label bin (cdr vals) fake-home fake-tmp fake-cwd ch ct cw)))
+
+;; Compile each script in scripts and probe it with every disposable dangerous ALIEN_MT_TMPDIR value.
+(def- compile-and-probe-loop ((st (pair i64 i64)) (alien str) (td str) (scripts (list str))
+                              (bad-vals (list str)) (fake-home str) (fake-tmp str) (fake-cwd str)
+                              (ch str) (ct str) (cw str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+  (if (null scripts)
+    st
+    (let* ((name (car scripts))
+           (src (cat "tests/multi_target/" name ".aln"))
+           (bin (sh/path-join td (cat "bin_" name)))
+           (cr (sh/exec-cmd (list alien "-O1" "--lib-dir" "lib" "--file" src "--bin" bin) ""))
+           (st1 (chk st (cat "compile " name) (fx= (at cr 0) 0)))
+           (st2 (if (fx= (at cr 0) 0)
+                  (chk-bin-all-bad st1 name bin bad-vals fake-home fake-tmp fake-cwd ch ct cw)
+                  st1)))
+      (compile-and-probe-loop st2 alien td (cdr scripts) bad-vals fake-home fake-tmp fake-cwd ch ct cw))))
+
+;; Suite 3: Compile all 10 multi-target scripts and verify every one rejects disposable dangerous ALIEN_MT_TMPDIRs.
+(def- test-live-mt-scripts ((td str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+  (let* ((alien "build/alien")
+         (scripts (list "e2e_multi_target_test"
+                        "e2e_mt_harden_r15_test"
+                        "export_c_fast_tramp_test"
+                        "exportc_leaf_adt_test"
+                        "exportc_leaf_fastpath_test"
+                        "ffi_fast_bulk_test"
+                        "inline_ffi_air_test"
+                        "simd_ffi_dot_test"
+                        "w4b_ffi_zerocopy_test"
+                        "w5a_frameless_ffi_test"))
+         (mt-box (sh/path-join td "mt_box"))
+         (fake-home (sh/path-join mt-box "users/fake_home"))
+         (fake-tmp (sh/path-join mt-box "fake_tmpdir"))
+         (fake-cwd (sh/path-join mt-box "fake_cwd"))
+         (sym-home (sh/path-join mt-box "sym_home"))
+         (sym-home-parent (sh/path-join mt-box "sym_home_parent"))
+         (loop-a (sh/path-join mt-box "loop_a"))
+         (loop-b (sh/path-join mt-box "loop_b"))
+         (ch (sh/path-join fake-home "home_canary.txt"))
+         (ct (sh/path-join fake-tmp "tmp_canary.txt"))
+         (cw (sh/path-join fake-cwd "cwd_canary.txt"))
+         (_mh (sh/mkdir-p fake-home))
+         (_mt (sh/mkdir-p fake-tmp))
+         (_mc (sh/mkdir-p fake-cwd))
+         (_wh (write-file ch "MT_HOME_CANARY"))
+         (_wt (write-file ct "MT_TMP_CANARY"))
+         (_wc (write-file cw "MT_CWD_CANARY"))
+         (_l1 (sh/exec-cmd (list "/bin/ln" "-s" fake-home sym-home) ""))
+         (_l2 (sh/exec-cmd (list "/bin/ln" "-s" (sh/dirname fake-home) sym-home-parent) ""))
+         (_l3 (sh/exec-cmd (list "/bin/ln" "-s" "loop_b" loop-a) ""))
+         (_l4 (sh/exec-cmd (list "/bin/ln" "-s" "loop_a" loop-b) ""))
+         (bad-fake (list fake-home (cat fake-home "/") sym-home (cat sym-home "/")
+                         (cat sym-home-parent "/fake_home")
+                         fake-tmp (cat fake-tmp "/")
+                         fake-cwd "." ".." loop-a (cat loop-a "/sub")))
+         (st1 (compile-and-probe-loop st alien td scripts bad-fake fake-home fake-tmp fake-cwd ch ct cw))
+         (pos-dir (sh/path-join td "pos_inline_ffi"))
+         (pos-canary (sh/path-join pos-dir "caller_canary.txt"))
+         (col-src (sh/path-join pos-dir "inline_ffi_prog.aln"))
+         (col-o1 (sh/path-join pos-dir "prog_o1"))
+         (col-o2 (sh/path-join pos-dir "prog_o2"))
+         (col-a64 (sh/path-join pos-dir "prog_a64"))
+         (_mp (sh/mkdir-p pos-dir))
+         (_wp (write-file pos-canary "CALLER_CANARY_OK"))
+         (_ws (write-file col-src "CALLER_COLLISION_SRC_V1"))
+         (_w1 (write-file col-o1 "CALLER_COLLISION_O1_V1"))
+         (_w2 (write-file col-o2 "CALLER_COLLISION_O2_V1"))
+         (_wa (write-file col-a64 "CALLER_COLLISION_A64_V1"))
+         (pos-bin (sh/path-join td "bin_inline_ffi_air_test"))
+         (r-pos (sh/exec-env (list (cons "ALIEN_MT_TMPDIR" pos-dir)) (list pos-bin) ""))
+         (left-ents (sys-readdir pos-dir))
+         (st2 (chk st1 "positive live run with dedicated ALIEN_MT_TMPDIR preserves collision files & cleans child dir"
+                (and (fx= (at r-pos 0) 0)
+                     (equal (sh/read-file-or pos-canary "") "CALLER_CANARY_OK")
+                     (equal (sh/read-file-or col-src "") "CALLER_COLLISION_SRC_V1")
+                     (equal (sh/read-file-or col-o1 "") "CALLER_COLLISION_O1_V1")
+                     (equal (sh/read-file-or col-o2 "") "CALLER_COLLISION_O2_V1")
+                     (equal (sh/read-file-or col-a64 "") "CALLER_COLLISION_A64_V1")
+                     (fx= (len left-ents) 5)))))
+    st2))
+
+;; Suite 4: Static scan over tests/multi_target/*_test.aln forbidding raw shell `rm -rf` on tmp vars.
+(def- scan-mt-files-loop ((st (pair i64 i64)) (files (list str))) -> (pair i64 i64) (!io !fs-ro !try)
+  (if (null files)
+    st
+    (let* ((f (car files))
+           (p (cat "tests/multi_target/" f))
+           (txt (if (and (s/ends-with f "_test.aln") (not (equal f "mt_tmpdir_safety_test.aln")))
+                  (sh/read-file-or p "")
+                  ""))
+           (bad (or (s/contains txt "rm -rf -- \"$1\"")
+                    (s/contains txt "rm -rf \"$1\"")
+                    (s/contains txt "(cat \"rm -rf \\\""))))
+      (scan-mt-files-loop
+        (if (and (s/ends-with f "_test.aln") (not (equal f "mt_tmpdir_safety_test.aln")))
+          (chk st (cat "static no-raw-shell-rm-rf " f) (not bad))
+          st)
+        (cdr files)))))
+
+;; Run all 4 safety suites and clean up the private test scratch directory.
+(def- run-all-suites ((self-bin str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (print "=== ALIEN_MT_TMPDIR & rm-rf Safety Regression Suite ===")
+  (let ((td (sh/mktemp-dir "mt-tmpdir-safety")))
+    (if (null td)
+      (progn (print-err "[FAIL] mktemp-dir failed") 1)
+      (let* ((st0 (cons 0 0))
+             (st1 (test-nondeleting-predicates td st0))
+             (st2 (test-live-rm-rf-sandbox td self-bin st1))
+             (st3 (if (sh/file-p "build/alien")
+                    (test-live-mt-scripts td st2)
+                    (chk st2 "build/alien present for live ALIEN_MT_TMPDIR tests" nil)))
+             (st4 (if (sh/dir-p "tests/multi_target")
+                    (scan-mt-files-loop st3 (sys-readdir "tests/multi_target"))
+                    st3))
+             (_rm (sh/rm-rf td))
+             (passed (car st4))
+             (failed (cdr st4)))
+        (print (cat "=== mt_tmpdir_safety_test: PASS=" (str passed) " FAIL=" (str failed) " ==="))
+        (if (fx= failed 0) 0 1)))))
+
+;; Entrypoint: dispatches child sandbox probes or runs the full regression suite.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((argv (sys-argv))
+         (self-bin (or (sh/abs-path (car argv)) (car argv)))
+         (args (cdr argv)))
+    (cond
+      ((and (pairp args) (equal (car args) "--probe-live-rm") (pairp (cdr args)))
+       (run-live-rm-probe (cadr args)))
+      ((and (pairp args) (equal (car args) "--probe-chain-rm") (pairp (cdr args)))
+       (run-chain-rm-probe (cadr args)))
+      ((and (pairp args) (equal (car args) "--probe-eacces-rm") (pairp (cdr args)))
+       (run-eacces-rm-probe (cadr args)))
+      ((and (pairp args) (equal (car args) "--probe-eacces-cwd") (pairp (cdr args)))
+       (run-eacces-cwd-probe (cadr args)))
+      ((and (pairp args) (equal (car args) "--probe-chmod111") (pairp (cdr args)))
+       (run-chmod111-probe (cadr args)))
+      ((and (pairp args) (equal (car args) "--probe-deep-0700") (pairp (cdr args)) (pairp (cddr args)))
+       (run-deep-0700-probe (cadr args) (nth 2 args)))
+      ((and (pairp args) (equal (car args) "--probe-deep-home") (pairp (cdr args)))
+       (run-deep-home-probe (cadr args)))
+      ((and (pairp args) (equal (car args) "--probe-prefix-tail") (pairp (cdr args)) (pairp (cddr args)))
+       (run-prefix-tail-probe (cadr args) (nth 2 args)))
+      ((and (pairp args) (equal (car args) "--probe-miss-home") (pairp (cdr args)) (pairp (cddr args)))
+       (run-miss-home-probe (cadr args) (nth 2 args)))
+      ((and (pairp args) (equal (car args) "--probe-trail-nl") (pairp (cdr args)) (pairp (cddr args)))
+       (run-trail-nl-probe (cadr args) (nth 2 args)))
+      ((and (pairp args) (equal (car args) "--probe-env-values") (pairp (cdr args)))
+       (run-env-values-probe (cadr args)))
+      ((and (pairp args) (equal (car args) "--probe-shallow-0700") (pairp (cdr args)))
+       (run-shallow-0700-probe (cadr args)))
+      ((and (pairp args) (equal (car args) "--probe-sh-env") (pairp (cdr args)) (pairp (cddr args)))
+       (run-sh-env-probe (cadr args) (nth 2 args)))
+      ((and (pairp args) (equal (car args) "--probe-prefix-links") (fx>= (len args) 6))
+       (run-prefix-links-probe (cadr args) (nth 2 args) (nth 3 args) (nth 4 args) (nth 5 args)))
+      ((and (pairp args) (equal (car args) "--probe-miss-home-execve") (pairp (cdr args)) (pairp (cddr args)))
+       (run-miss-home-execve-probe (cadr args) (nth 2 args)))
+      ((and (pairp args) (equal (car args) "--probe-phase2-walk") (fx>= (len args) 5))
+       (run-phase2-walk-probe (cadr args) (nth 2 args) (nth 3 args) (nth 4 args)))
+      ((and (pairp args) (equal (car args) "--probe-alt-procfs") (fx>= (len args) 5))
+       (run-alt-procfs-probe (cadr args) (nth 2 args) (nth 3 args) (nth 4 args)))
+      ((and (pairp args) (equal (car args) "--probe-long-path") (fx>= (len args) 6))
+       (run-long-path-probe (cadr args) (nth 2 args) (nth 3 args) (nth 4 args) (nth 5 args)))
+      ((and (pairp args) (equal (car args) "--probe-cache-execve") (fx>= (len args) 3))
+       (run-cache-execve-probe (cadr args) (nth 2 args)))
+      (t
+       (run-all-suites self-bin)))))

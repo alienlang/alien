@@ -5,6 +5,7 @@
 ;;; elision, full user backtrace preservation, ELF + Mach-O encoding, edge-case QEMU execution, and -O2 vs -O1
 ;;; instruction-count reductions.
 
+(import sh :as sh)
 (import str :as s)
 (import testkit :as tk)
 
@@ -482,11 +483,11 @@
   (let* ((no-skip (p10-no-skip-p (cli-args)))
          (od (p10-find-objdump))
          (qemu (p10-find-qemu))
-         (tmp (s/trim (nth 1 (p10-sh "mktemp -d /tmp/p10_a64_w2.XXXXXX")))))
+         (tmp (sh/mktemp-dir "p10_a64_w2")))
     (print "=== P10-C3: AArch64 Codegen Parity Wave 2 Suite ===")
     (let* ((s0 (list 0 0 0))
            (s1 (p10-test-air-kernels s0 od qemu tmp no-skip))
            (s2 (p10-test-alien-and-darwin s1 od qemu tmp no-skip))
-           (_rm (p10-sh (cat "rm -rf \"" tmp "\""))))
+           (_rm (sh/rm-rf tmp)))
       (print (cat "=== SUMMARY: PASS=" (str (nth 0 s2)) " FAIL=" (str (nth 1 s2)) " SKIP=" (str (nth 2 s2)) " ==="))
       (if (fx> (nth 1 s2) 0) 1 0))))

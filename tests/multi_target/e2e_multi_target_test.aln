@@ -370,226 +370,232 @@
   (let ((v (sh/getenv "ALIEN_MT_TMPDIR")))
     (if (and (stringp v) (fx> (len v) 0)) v nil)))
 
-;; Return this run's scratch directory: $ALIEN_MT_TMPDIR when set, else a fresh time-suffixed directory under /tmp,
-;; so concurrent runs (and other agents) never share or delete each other's artifacts.
-(def e2e-tmp-dir () -> str (!io !exec)
-  (let ((v (e2e-user-tmp-dir)))
-    (if (null v) (cat "/tmp/alien_e2e_mt_" (str (sys-time-ns))) v)))
+;; Run Phase 1 checks: rich x86-64 Linux .o/.h + -O2 parity, .so dlopen/dlclose, dual staticlibs, standalone exe,
+;; negative caps/elf rejections, and AArch64 Linux ELF64 .o inspection.
+(def- e2e-run-phase1 ((alien str) (tmp str) (st0 (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec !try)
+  (let* ((rich-aln (cat tmp "/rich.aln"))
+         (rich-o (cat tmp "/rich.o"))
+         (rich-h (cat tmp "/rich.h"))
+         (rich-c (cat tmp "/rich_main.c"))
+         (rich-cpp (cat tmp "/rich_hdr_check.cpp"))
+         (rich-exe (cat tmp "/rich_exe"))
+         (_w1 (write-file rich-aln (e2e-rich-lib-src)))
+         (r-comp (e2e-must-ok "x64-rich-obj"
+                   (list alien "--target" "x86-64-linux" "--out-obj" rich-o "--lib" "--emit-header" rich-h "--file" rich-aln)))
+         (_w2 (write-file rich-c (e2e-rich-c-harness rich-h)))
+         (r-gcc (e2e-must-ok "x64-rich-gcc"
+                  (list "gcc" "-std=c99" "-O2" "-fomit-frame-pointer" "-Wall" "-Wextra" "-Werror"
+                        rich-c rich-o "-lm" "-pthread" "-o" rich-exe)))
+         (r-run (e2e-must-ok "x64-rich-run" (list rich-exe)))
+         (_w3 (write-file rich-cpp (cat "#include \"" rich-h "\"\nint main(void) { return 0; }\n")))
+         (r-gxx (e2e-must-ok "x64-hdr-g++"
+                  (list "g++" "-Wall" "-Wextra" "-Werror" "-c" rich-cpp "-o" (cat tmp "/rich_hdr_check.o"))))
+         (rich-hdr-txt (read-file rich-h))
+         ;; --- 1b. Compile & run rich library at -O2 and assert exact parity ---
+         (rich-o2-o (cat tmp "/rich_o2.o"))
+         (rich-o2-exe (cat tmp "/rich_o2_exe"))
+         (r-comp-o2 (e2e-must-ok "x64-rich-obj-o2"
+                      (list alien "--target" "x86-64-linux" "-O2" "--out-obj" rich-o2-o "--lib" "--file" rich-aln)))
+         (r-gcc-o2 (e2e-must-ok "x64-rich-gcc-o2"
+                     (list "gcc" "-std=c99" "-O2" "-fomit-frame-pointer" "-Wall" "-Wextra" "-Werror"
+                           rich-c rich-o2-o "-lm" "-pthread" "-o" rich-o2-exe)))
+         (r-run-o2 (e2e-must-ok "x64-rich-run-o2" (list rich-o2-exe)))
+         (st1 (e2e-check st0 "P1-x64-compile-rich-obj" (and (fx= (nth 0 r-comp) 0) (e2e-file-nonempty-p rich-o))))
+         (st2 (e2e-check st1 "P1-x64-header-c99-and-live-run"
+                (and (fx= (nth 0 r-gcc) 0) (fx= (nth 0 r-run) 0)
+                     (s/contains (nth 1 r-run) "ALL_RICH_X64_CHECKS_OK"))))
+         (st2b (e2e-check st2 "P1-x64-rich-O2-parity"
+                 (and (fx= (nth 0 r-comp-o2) 0) (fx= (nth 0 r-gcc-o2) 0) (fx= (nth 0 r-run-o2) 0)
+                      (s/contains (nth 1 r-run-o2) "ALL_RICH_X64_CHECKS_OK"))))
+         (st2c (e2e-check st2b "RT2-L4-header-param-dedup"
+                 (and (s/contains rich-hdr-txt "foo_bar") (s/contains rich-hdr-txt "foo_bar_1"))))
+         (st3 (e2e-check st2c "P1-x64-header-g++-strict" (fx= (nth 0 r-gxx) 0)))
+         ;; --- 2. Shared .so + dlopen/dlclose 3x cycles with 8 concurrent pthreads ---
+         (so-aln (cat tmp "/dl_lib.aln"))
+         (so-path (cat tmp "/libdl_alien.so"))
+         (dl-c (cat tmp "/dl_main.c"))
+         (dl-exe (cat tmp "/dl_exe"))
+         (_ws (write-file so-aln
+                (cat "(def f-add ((a i64) (b i64)) -> i64 (+ a b))\n"
+                     "(def f-gc-lp ((n i64) (acc (list i64))) -> i64 (if (<= n 0) (length acc) (f-gc-lp (- n 1) (cons n acc))))\n"
+                     "(def f-gc ((n i64)) -> i64 (f-gc-lp n nil))\n"
+                     "(export-c \"al_add_i64\" f-add ((a i64) (b i64)) -> i64)\n"
+                     "(export-c \"al_gc_stress\" f-gc ((n i64)) -> i64)\n")))
+         (r-so (e2e-must-ok "x64-link-shared"
+                 (list alien "--target" "x86-64-linux" "--link-shared" so-path "--lib" "--file" so-aln)))
+         (_wd (write-file dl-c (e2e-dlopen-c-harness)))
+         (r-dlc (e2e-must-ok "x64-dlopen-gcc"
+                  (list "gcc" "-O2" "-Wall" "-Wextra" "-Werror" dl-c "-ldl" "-pthread" "-o" dl-exe)))
+         (r-dlr (e2e-must-ok "x64-dlopen-run" (list dl-exe so-path)))
+         (st4 (e2e-check st3 "P1-x64-so-dlopen-dlclose-8threads"
+                (and (fx= (nth 0 r-so) 0) (fx= (nth 0 r-dlc) 0) (fx= (nth 0 r-dlr) 0)
+                     (s/contains (nth 1 r-dlr) "DLOPEN_CYCLES_OK"))))
+         ;; --- 3. Dual independent .a libraries (--lib-prefix lib1_ + lib2_) ---
+         (l1-aln (cat tmp "/lib1.aln"))
+         (l2-aln (cat tmp "/lib2.aln"))
+         (l1-a (cat tmp "/lib1.a"))
+         (l2-a (cat tmp "/lib2.a"))
+         (l1-h (cat tmp "/lib1.h"))
+         (l2-h (cat tmp "/lib2.h"))
+         (dual-c (cat tmp "/dual.c"))
+         (dual-exe (cat tmp "/dual_exe"))
+         (_w1 (write-file l1-aln "(def c1 ((x i64)) -> i64 (+ x 1))\n(export-c \"lib1_calc\" c1 ((x i64)) -> i64)\n"))
+         (_w2 (write-file l2-aln "(def c2 ((x i64)) -> i64 (* x 2))\n(export-c \"lib2_calc\" c2 ((x i64)) -> i64)\n"))
+         (r-a1 (e2e-must-ok "x64-lib1-a"
+                 (list alien "--target" "x86-64-linux" "--link-staticlib" l1-a "--lib" "--lib-prefix" "lib1_" "--emit-header" l1-h "--file" l1-aln)))
+         (r-a2 (e2e-must-ok "x64-lib2-a"
+                 (list alien "--target" "x86-64-linux" "--link-staticlib" l2-a "--lib" "--lib-prefix" "lib2_" "--emit-header" l2-h "--file" l2-aln)))
+         (_w3 (write-file dual-c (e2e-dual-lib-c-harness l1-h l2-h)))
+         (r-dc (e2e-must-ok "x64-dual-gcc"
+                 (list "gcc" "-std=c99" "-O2" "-Wall" "-Wextra" "-Werror" dual-c l1-a l2-a "-pthread" "-o" dual-exe)))
+         (r-dr (e2e-must-ok "x64-dual-run" (list dual-exe)))
+         (st5 (e2e-check st4 "P1-x64-dual-staticlib-prefix-isolation"
+                (and (fx= (nth 0 r-a1) 0) (fx= (nth 0 r-a2) 0) (fx= (nth 0 r-dc) 0)
+                     (fx= (nth 0 r-dr) 0) (s/contains (nth 1 r-dr) "DUAL_LIB_OK"))))
+         ;; --- 4. Standalone x86-64-linux --link-exe ---
+         (exe-aln (cat tmp "/standalone.aln"))
+         (exe-bin (cat tmp "/standalone_bin"))
+         (_we (write-file exe-aln
+                "(def main () -> i64 !io (progn (print \"STANDALONE_X64_OK\") 0))\n"))
+         (r-ex (e2e-must-ok "x64-link-exe"
+                 (list alien "--target" "x86-64-linux" "--link-exe" exe-bin "--file" exe-aln)))
+         (r-exr (e2e-must-ok "x64-link-exe-run" (list exe-bin)))
+         (st6 (e2e-check st5 "P1-x64-standalone-link-exe"
+                (and (fx= (nth 0 r-ex) 0) (fx= (nth 0 r-exr) 0)
+                     (s/contains (nth 1 r-exr) "STANDALONE_X64_OK"))))
+         ;; --- 5. Negative security checks: --caps none & static --out-elf fail closed on !ffi/extern-c ---
+         (neg-aln (cat tmp "/neg_ffi.aln"))
+         (_wn (write-file neg-aln
+                "(extern-c c-abs \"abs\" ((x i32)) -> i32)\n(def f ((x i32)) -> i32 !ffi (c-abs x))\n(export-c \"neg_f\" f ((x i32)) -> i32)\n"))
+         (r-ncaps (e2e-run (list alien "--target" "x86-64-linux" "--out-obj" (cat tmp "/neg1.o") "--lib" "--caps" "none" "--file" neg-aln)))
+         (r-nelf (e2e-run (list alien "--out-elf" (cat tmp "/neg.elf") "--file" neg-aln)))
+         (st7 (e2e-check st6 "P1-neg-caps-none-rejects-ffi" (not (fx= (nth 0 r-ncaps) 0))))
+         (st8 (e2e-check st7 "P1-neg-static-elf-rejects-extern-c" (not (fx= (nth 0 r-nelf) 0))))
+         ;; --- 6. Phase 1 AArch64 Linux ELF64 .o inspection (readelf + llvm-objdump) ---
+         (a64-o (cat tmp "/rich_a64.o"))
+         (r-a64 (e2e-must-ok "a64-linux-obj"
+                  (list alien "--target" "aarch64-linux" "--out-obj" a64-o "--lib" "--file" rich-aln)))
+         (r-re (e2e-must-ok "a64-readelf" (list "readelf" "-a" a64-o)))
+         (r-od (e2e-must-ok "a64-llvm-objdump" (list (e2e-llvm "llvm-objdump") "-d" "-r" a64-o)))
+         (re-out (nth 1 r-re))
+         (od-out (nth 1 r-od)))
+    (e2e-check st8 "P1-a64-linux-elf64-obj-valid"
+      (and (fx= (nth 0 r-a64) 0) (fx= (nth 0 r-re) 0) (fx= (nth 0 r-od) 0)
+           (s/contains re-out "AArch64")
+           (s/contains re-out ".note.GNU-stack")
+           (not (s/contains re-out "TEXTREL"))
+           (s/contains od-out "R_AARCH64_")
+           (not (s/contains od-out "<unknown>"))))))
+
+;; Run Phase 2 checks: Apple Silicon Mach-O .o/.a (darwin/ios/iossim), negative iOS jit/exec, and RT2 unit checks.
+(def- e2e-run-phase2 ((alien str) (tmp str) (st9 (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec !try)
+  (let* ((rich-aln (cat tmp "/rich.aln"))
+         (ap-main-aln (cat tmp "/apple_main.aln"))
+         (ap-dar-main-o (cat tmp "/apple_darwin_main.o"))
+         (ap-dar-lib-o (cat tmp "/apple_darwin_lib.o"))
+         (ap-dar-h (cat tmp "/apple_darwin.h"))
+         (ap-dar-a (cat tmp "/libapple_darwin.a"))
+         (ap-ios-o (cat tmp "/apple_ios.o"))
+         (ap-sim-o (cat tmp "/apple_iossim.o"))
+         (_wm (write-file ap-main-aln
+                (cat "(extern-c c-hypot \"hypot\" ((x f64) (y f64)) -> f64)\n"
+                     "(def main () -> i64 (!io !ffi)\n"
+                     "  (progn (print (str (c-hypot 3.0 4.0))) 0))\n")))
+         (r-dm (e2e-must-ok "apple-darwin-main"
+                 (list alien "--target" "aarch64-apple-darwin" "--out-obj" ap-dar-main-o "--minos" "14.2" "--sdk-version" "14.5" "--file" ap-main-aln)))
+         (r-dl (e2e-must-ok "apple-darwin-lib"
+                 (list alien "--target" "aarch64-apple-darwin" "--out-obj" ap-dar-lib-o "--lib" "--emit-header" ap-dar-h "--file" rich-aln)))
+         (r-io (e2e-must-ok "apple-ios-lib"
+                 (list alien "--target" "aarch64-apple-ios" "--out-obj" ap-ios-o "--lib" "--minos" "17.0" "--file" rich-aln)))
+         (r-sm (e2e-must-ok "apple-iossim-lib"
+                 (list alien "--target" "aarch64-apple-ios-sim" "--out-obj" ap-sim-o "--lib" "--minos" "17.2" "--file" rich-aln)))
+         (r-ar (e2e-must-ok "apple-llvm-ar"
+                 (list (e2e-llvm "llvm-ar") "rcs" ap-dar-a ap-dar-lib-o)))
+         (r-nm (e2e-must-ok "apple-llvm-nm"
+                 (list (e2e-llvm "llvm-nm") ap-dar-a)))
+         (r-ro (e2e-must-ok "apple-llvm-readobj"
+                 (list (e2e-llvm "llvm-readobj") "--file-headers" "--sections" "--relocations" "--symbols" "--macho-segment" "--macho-version-min"
+                       ap-dar-main-o ap-dar-lib-o ap-ios-o ap-sim-o)))
+         (r-od1 (e2e-must-ok "apple-objdump-darwin-main" (list (e2e-llvm "llvm-objdump") "-d" "-r" ap-dar-main-o)))
+         (r-od2 (e2e-must-ok "apple-objdump-darwin-lib" (list (e2e-llvm "llvm-objdump") "-d" "-r" ap-dar-lib-o)))
+         (r-od3 (e2e-must-ok "apple-objdump-ios" (list (e2e-llvm "llvm-objdump") "-d" "-r" ap-ios-o)))
+         (ro-out (nth 1 r-ro))
+         (od1-out (nth 1 r-od1))
+         (od2-out (nth 1 r-od2))
+         (od3-out (nth 1 r-od3))
+         (nm-out (nth 1 r-nm))
+         (st10 (e2e-check st9 "P2-apple-darwin-ios-iossim-macho-build"
+                 (and (fx= (nth 0 r-dm) 0) (fx= (nth 0 r-dl) 0)
+                      (fx= (nth 0 r-io) 0) (fx= (nth 0 r-sm) 0)
+                      (e2e-file-nonempty-p ap-dar-h))))
+         (st11 (e2e-check st10 "P2-apple-macho-platforms-and-relocs"
+                 (and (s/contains ro-out "Platform: macos")
+                      (s/contains ro-out "Platform: ios")
+                      (s/contains ro-out "Platform: iossimulator")
+                      (s/contains ro-out "ARM64_RELOC_BRANCH26")
+                      (s/contains ro-out "ARM64_RELOC_PAGE21")
+                      (s/contains ro-out "ARM64_RELOC_PAGEOFF12"))))
+         (st12 (e2e-check st11 "P2-apple-zero-svc-and-zero-unknown-opcodes"
+                 (and (not (s/contains od1-out "\tsvc\t"))
+                      (not (s/contains od2-out "\tsvc\t"))
+                      (not (s/contains od3-out "\tsvc\t"))
+                      (not (s/contains od1-out "<unknown>"))
+                      (not (s/contains od2-out "<unknown>"))
+                      (not (s/contains od3-out "<unknown>")))))
+         (st13 (e2e-check st12 "P2-apple-llvm-ar-and-nm-exports"
+                 (and (fx= (nth 0 r-ar) 0) (fx= (nth 0 r-nm) 0)
+                      (s/contains nm-out "_al_add_i64")
+                      (s/contains nm-out "_alien_lib_init")
+                      (s/contains nm-out "_alien_abi_version"))))
+         ;; --- 8. Negative Apple iOS tests: !jit and !exec fail closed ---
+         (ios-jit-aln (cat tmp "/ios_jit.aln"))
+         (ios-exec-aln (cat tmp "/ios_exec.aln"))
+         (_wj (write-file ios-jit-aln "(def f () -> i64 !jit (progn (xa-jit-call nil \"x\" nil) 0))\n(export-c \"bad_j\" f () -> void)\n"))
+         (_wx (write-file ios-exec-aln "(def f () -> i64 !exec (progn (sys-exec (list \"true\") \"\") 0))\n(export-c \"bad_x\" f () -> void)\n"))
+         (r-ij (e2e-run (list alien "--target" "aarch64-apple-ios" "--out-obj" (cat tmp "/ij.o") "--lib" "--file" ios-jit-aln)))
+         (r-ix (e2e-run (list alien "--target" "aarch64-apple-ios" "--out-obj" (cat tmp "/ix.o") "--lib" "--file" ios-exec-aln)))
+         (st14 (e2e-check st13 "P2-neg-ios-rejects-jit" (not (fx= (nth 0 r-ij) 0))))
+         (st15 (e2e-check st14 "P2-neg-ios-rejects-exec" (not (fx= (nth 0 r-ix) 0))))
+         ;; --- 9. Unit regression checks: RT2-M1 (local x64-plt32 offset) & RT2-M2 (Apple svc fail-closed) ---
+         (unit-src (cat tmp "/rt2_unit.aln"))
+         (unit-bin (cat tmp "/rt2_unit_bin"))
+         (_wu (write-file unit-src
+                (cat (read-file "src/xa_compiler_all.aln")
+                     "\n(def main () (!io !try)\n"
+                     "  (let* ((local-m (put (map) \"loc_fn\" (xa-obj-mk-sym \"loc_fn\" 'text 64 0 'func)))\n"
+                     "         (r (xa-obj-mk-treloc 8 'x64-plt32 'text \"loc_fn\" 0 12))\n"
+                     "         (bs (reverse (xa-obj-elf-emit-x64-treloc r 128 local-m (map) nil)))\n"
+                     "         (add0 (nth 16 bs))\n"
+                     "         (_ok1 (if (fx= add0 60) t (error (cat \"RT2-M1 bad local plt32 addend: \" (str add0)))))\n"
+                     "         (td (xa-tgt-lookup \"aarch64-apple-darwin\"))\n"
+                     "         (tr (xa-try (lambda () (xa-be-a64-emit-obj-bundle (list (list 'lbl \"f\") (list 'svc 0)) nil 0 nil nil td nil))))\n"
+                     "         (_ok2 (if (and (eq (at tr 0) 'err) (fx>= (string-find (str (at tr 1)) \"svc\" 0) 0)) t\n"
+                     "                 (error (cat \"RT2-M2 expected Apple svc reject, got: \" (str tr))))))\n"
+                     "    (progn (print \"RT2_UNIT_CHECKS_OK\") 0)))\n")))
+         (r-uc (e2e-must-ok "rt2-unit-compile"
+                 (list alien "--no-typecheck" "--out-elf" unit-bin "--file" unit-src)))
+         (r-ur (e2e-must-ok "rt2-unit-run" (list unit-bin "--call" "main"))))
+    (e2e-check st15 "RT2-M1-local-plt32-and-RT2-M2-apple-svc-reject"
+      (and (fx= (nth 0 r-uc) 0) (fx= (nth 0 r-ur) 0)
+           (s/contains (nth 1 r-ur) "RT2_UNIT_CHECKS_OK")))))
 
 ;; Run all Phase 1 (x86-64 Linux live + AArch64 Linux ELF64 .o) and Phase 2 (Apple Mach-O) E2E tests.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
-  (let* ((tmp (e2e-tmp-dir))
-         (_mk (sys-exec (list "sh" "-c" "rm -rf -- \"$1\" && mkdir -p -- \"$1\"" "sh" tmp) ""))
-         (alien "build/alien")
-         (st0 (cons 0 0)))
-    (print "=== Wave 2 Live Multi-Target E2E Verification ===")
-
-    ;; --- 1. Rich x86-64 Linux .o + .h + live C host (-O2 -fomit-frame-pointer -pthread) ---
-    (let* ((rich-aln (cat tmp "/rich.aln"))
-           (rich-o (cat tmp "/rich.o"))
-           (rich-h (cat tmp "/rich.h"))
-           (rich-c (cat tmp "/rich_main.c"))
-           (rich-cpp (cat tmp "/rich_hdr_check.cpp"))
-           (rich-exe (cat tmp "/rich_exe"))
-           (_w1 (write-file rich-aln (e2e-rich-lib-src)))
-           (r-comp (e2e-must-ok "x64-rich-obj"
-                     (list alien "--target" "x86-64-linux" "--out-obj" rich-o "--lib" "--emit-header" rich-h "--file" rich-aln)))
-           (_w2 (write-file rich-c (e2e-rich-c-harness rich-h)))
-           (r-gcc (e2e-must-ok "x64-rich-gcc"
-                    (list "gcc" "-std=c99" "-O2" "-fomit-frame-pointer" "-Wall" "-Wextra" "-Werror"
-                          rich-c rich-o "-lm" "-pthread" "-o" rich-exe)))
-           (r-run (e2e-must-ok "x64-rich-run" (list rich-exe)))
-           (_w3 (write-file rich-cpp (cat "#include \"" rich-h "\"\nint main(void) { return 0; }\n")))
-           (r-gxx (e2e-must-ok "x64-hdr-g++"
-                    (list "g++" "-Wall" "-Wextra" "-Werror" "-c" rich-cpp "-o" (cat tmp "/rich_hdr_check.o"))))
-           (rich-hdr-txt (read-file rich-h))
-           ;; --- 1b. Compile & run rich library at -O2 and assert exact parity ---
-           (rich-o2-o (cat tmp "/rich_o2.o"))
-           (rich-o2-exe (cat tmp "/rich_o2_exe"))
-           (r-comp-o2 (e2e-must-ok "x64-rich-obj-o2"
-                        (list alien "--target" "x86-64-linux" "-O2" "--out-obj" rich-o2-o "--lib" "--file" rich-aln)))
-           (r-gcc-o2 (e2e-must-ok "x64-rich-gcc-o2"
-                       (list "gcc" "-std=c99" "-O2" "-fomit-frame-pointer" "-Wall" "-Wextra" "-Werror"
-                             rich-c rich-o2-o "-lm" "-pthread" "-o" rich-o2-exe)))
-           (r-run-o2 (e2e-must-ok "x64-rich-run-o2" (list rich-o2-exe)))
-           (st1 (e2e-check st0 "P1-x64-compile-rich-obj" (and (fx= (nth 0 r-comp) 0) (e2e-file-nonempty-p rich-o))))
-           (st2 (e2e-check st1 "P1-x64-header-c99-and-live-run"
-                  (and (fx= (nth 0 r-gcc) 0) (fx= (nth 0 r-run) 0)
-                       (s/contains (nth 1 r-run) "ALL_RICH_X64_CHECKS_OK"))))
-           (st2b (e2e-check st2 "P1-x64-rich-O2-parity"
-                   (and (fx= (nth 0 r-comp-o2) 0) (fx= (nth 0 r-gcc-o2) 0) (fx= (nth 0 r-run-o2) 0)
-                        (s/contains (nth 1 r-run-o2) "ALL_RICH_X64_CHECKS_OK"))))
-           (st2c (e2e-check st2b "RT2-L4-header-param-dedup"
-                   (and (s/contains rich-hdr-txt "foo_bar") (s/contains rich-hdr-txt "foo_bar_1"))))
-           (st3 (e2e-check st2c "P1-x64-header-g++-strict" (fx= (nth 0 r-gxx) 0)))
-           ;; --- 2. Shared .so + dlopen/dlclose 3x cycles with 8 concurrent pthreads ---
-           (so-aln (cat tmp "/dl_lib.aln"))
-           (so-path (cat tmp "/libdl_alien.so"))
-           (dl-c (cat tmp "/dl_main.c"))
-           (dl-exe (cat tmp "/dl_exe"))
-           (_ws (write-file so-aln
-                  (cat "(def f-add ((a i64) (b i64)) -> i64 (+ a b))\n"
-                       "(def f-gc-lp ((n i64) (acc any)) -> i64 (if (<= n 0) (length acc) (f-gc-lp (- n 1) (cons n acc))))\n"
-                       "(def f-gc ((n i64)) -> i64 (f-gc-lp n nil))\n"
-                       "(export-c \"al_add_i64\" f-add ((a i64) (b i64)) -> i64)\n"
-                       "(export-c \"al_gc_stress\" f-gc ((n i64)) -> i64)\n")))
-           (r-so (e2e-must-ok "x64-link-shared"
-                   (list alien "--target" "x86-64-linux" "--link-shared" so-path "--lib" "--file" so-aln)))
-           (_wd (write-file dl-c (e2e-dlopen-c-harness)))
-           (r-dlc (e2e-must-ok "x64-dlopen-gcc"
-                    (list "gcc" "-O2" "-Wall" "-Wextra" "-Werror" dl-c "-ldl" "-pthread" "-o" dl-exe)))
-           (r-dlr (e2e-must-ok "x64-dlopen-run" (list dl-exe so-path)))
-           (st4 (e2e-check st3 "P1-x64-so-dlopen-dlclose-8threads"
-                  (and (fx= (nth 0 r-so) 0) (fx= (nth 0 r-dlc) 0) (fx= (nth 0 r-dlr) 0)
-                       (s/contains (nth 1 r-dlr) "DLOPEN_CYCLES_OK"))))
-           ;; --- 3. Dual independent .a libraries (--lib-prefix lib1_ + lib2_) ---
-           (l1-aln (cat tmp "/lib1.aln"))
-           (l2-aln (cat tmp "/lib2.aln"))
-           (l1-a (cat tmp "/lib1.a"))
-           (l2-a (cat tmp "/lib2.a"))
-           (l1-h (cat tmp "/lib1.h"))
-           (l2-h (cat tmp "/lib2.h"))
-           (dual-c (cat tmp "/dual.c"))
-           (dual-exe (cat tmp "/dual_exe"))
-           (_w1 (write-file l1-aln "(def c1 ((x i64)) -> i64 (+ x 1))\n(export-c \"lib1_calc\" c1 ((x i64)) -> i64)\n"))
-           (_w2 (write-file l2-aln "(def c2 ((x i64)) -> i64 (* x 2))\n(export-c \"lib2_calc\" c2 ((x i64)) -> i64)\n"))
-           (r-a1 (e2e-must-ok "x64-lib1-a"
-                   (list alien "--target" "x86-64-linux" "--link-staticlib" l1-a "--lib" "--lib-prefix" "lib1_" "--emit-header" l1-h "--file" l1-aln)))
-           (r-a2 (e2e-must-ok "x64-lib2-a"
-                   (list alien "--target" "x86-64-linux" "--link-staticlib" l2-a "--lib" "--lib-prefix" "lib2_" "--emit-header" l2-h "--file" l2-aln)))
-           (_w3 (write-file dual-c (e2e-dual-lib-c-harness l1-h l2-h)))
-           (r-dc (e2e-must-ok "x64-dual-gcc"
-                   (list "gcc" "-std=c99" "-O2" "-Wall" "-Wextra" "-Werror" dual-c l1-a l2-a "-pthread" "-o" dual-exe)))
-           (r-dr (e2e-must-ok "x64-dual-run" (list dual-exe)))
-           (st5 (e2e-check st4 "P1-x64-dual-staticlib-prefix-isolation"
-                  (and (fx= (nth 0 r-a1) 0) (fx= (nth 0 r-a2) 0) (fx= (nth 0 r-dc) 0)
-                       (fx= (nth 0 r-dr) 0) (s/contains (nth 1 r-dr) "DUAL_LIB_OK"))))
-           ;; --- 4. Standalone x86-64-linux --link-exe ---
-           (exe-aln (cat tmp "/standalone.aln"))
-           (exe-bin (cat tmp "/standalone_bin"))
-           (_we (write-file exe-aln
-                  "(def main () -> i64 !io (progn (print \"STANDALONE_X64_OK\") 0))\n"))
-           (r-ex (e2e-must-ok "x64-link-exe"
-                   (list alien "--target" "x86-64-linux" "--link-exe" exe-bin "--file" exe-aln)))
-           (r-exr (e2e-must-ok "x64-link-exe-run" (list exe-bin)))
-           (st6 (e2e-check st5 "P1-x64-standalone-link-exe"
-                  (and (fx= (nth 0 r-ex) 0) (fx= (nth 0 r-exr) 0)
-                       (s/contains (nth 1 r-exr) "STANDALONE_X64_OK"))))
-           ;; --- 5. Negative security checks: --caps none & static --out-elf fail closed on !ffi/extern-c ---
-           (neg-aln (cat tmp "/neg_ffi.aln"))
-           (_wn (write-file neg-aln
-                  "(extern-c c-abs \"abs\" ((x i32)) -> i32)\n(def f ((x i32)) -> i32 !ffi (c-abs x))\n(export-c \"neg_f\" f ((x i32)) -> i32)\n"))
-           (r-ncaps (e2e-run (list alien "--target" "x86-64-linux" "--out-obj" (cat tmp "/neg1.o") "--lib" "--caps" "none" "--file" neg-aln)))
-           (r-nelf (e2e-run (list alien "--out-elf" (cat tmp "/neg.elf") "--file" neg-aln)))
-           (st7 (e2e-check st6 "P1-neg-caps-none-rejects-ffi" (not (fx= (nth 0 r-ncaps) 0))))
-           (st8 (e2e-check st7 "P1-neg-static-elf-rejects-extern-c" (not (fx= (nth 0 r-nelf) 0))))
-           ;; --- 6. Phase 1 AArch64 Linux ELF64 .o inspection (readelf + llvm-objdump) ---
-           (a64-o (cat tmp "/rich_a64.o"))
-           (r-a64 (e2e-must-ok "a64-linux-obj"
-                    (list alien "--target" "aarch64-linux" "--out-obj" a64-o "--lib" "--file" rich-aln)))
-           (r-re (e2e-must-ok "a64-readelf" (list "readelf" "-a" a64-o)))
-           (r-od (e2e-must-ok "a64-llvm-objdump" (list (e2e-llvm "llvm-objdump") "-d" "-r" a64-o)))
-           (re-out (nth 1 r-re))
-           (od-out (nth 1 r-od))
-           (st9 (e2e-check st8 "P1-a64-linux-elf64-obj-valid"
-                  (and (fx= (nth 0 r-a64) 0) (fx= (nth 0 r-re) 0) (fx= (nth 0 r-od) 0)
-                       (s/contains re-out "AArch64")
-                       (s/contains re-out ".note.GNU-stack")
-                       (not (s/contains re-out "TEXTREL"))
-                       (s/contains od-out "R_AARCH64_")
-                       (not (s/contains od-out "<unknown>")))))
-           ;; --- 7. Phase 2 Apple Silicon Mach-O .o & .a (darwin standalone + darwin/ios/ios-sim --lib) ---
-           (ap-main-aln (cat tmp "/apple_main.aln"))
-           (ap-dar-main-o (cat tmp "/apple_darwin_main.o"))
-           (ap-dar-lib-o (cat tmp "/apple_darwin_lib.o"))
-           (ap-dar-h (cat tmp "/apple_darwin.h"))
-           (ap-dar-a (cat tmp "/libapple_darwin.a"))
-           (ap-ios-o (cat tmp "/apple_ios.o"))
-           (ap-sim-o (cat tmp "/apple_iossim.o"))
-           (_wm (write-file ap-main-aln
-                  (cat "(extern-c c-hypot \"hypot\" ((x f64) (y f64)) -> f64)\n"
-                       "(def main () -> i64 (!io !ffi)\n"
-                       "  (progn (print (str (c-hypot 3.0 4.0))) 0))\n")))
-           (r-dm (e2e-must-ok "apple-darwin-main"
-                   (list alien "--target" "aarch64-apple-darwin" "--out-obj" ap-dar-main-o "--minos" "14.2" "--sdk-version" "14.5" "--file" ap-main-aln)))
-           (r-dl (e2e-must-ok "apple-darwin-lib"
-                   (list alien "--target" "aarch64-apple-darwin" "--out-obj" ap-dar-lib-o "--lib" "--emit-header" ap-dar-h "--file" rich-aln)))
-           (r-io (e2e-must-ok "apple-ios-lib"
-                   (list alien "--target" "aarch64-apple-ios" "--out-obj" ap-ios-o "--lib" "--minos" "17.0" "--file" rich-aln)))
-           (r-sm (e2e-must-ok "apple-iossim-lib"
-                   (list alien "--target" "aarch64-apple-ios-sim" "--out-obj" ap-sim-o "--lib" "--minos" "17.2" "--file" rich-aln)))
-           (r-ar (e2e-must-ok "apple-llvm-ar"
-                   (list (e2e-llvm "llvm-ar") "rcs" ap-dar-a ap-dar-lib-o)))
-           (r-nm (e2e-must-ok "apple-llvm-nm"
-                   (list (e2e-llvm "llvm-nm") ap-dar-a)))
-           (r-ro (e2e-must-ok "apple-llvm-readobj"
-                   (list (e2e-llvm "llvm-readobj") "--file-headers" "--sections" "--relocations" "--symbols" "--macho-segment" "--macho-version-min"
-                         ap-dar-main-o ap-dar-lib-o ap-ios-o ap-sim-o)))
-           (r-od1 (e2e-must-ok "apple-objdump-darwin-main" (list (e2e-llvm "llvm-objdump") "-d" "-r" ap-dar-main-o)))
-           (r-od2 (e2e-must-ok "apple-objdump-darwin-lib" (list (e2e-llvm "llvm-objdump") "-d" "-r" ap-dar-lib-o)))
-           (r-od3 (e2e-must-ok "apple-objdump-ios" (list (e2e-llvm "llvm-objdump") "-d" "-r" ap-ios-o)))
-           (ro-out (nth 1 r-ro))
-           (od1-out (nth 1 r-od1))
-           (od2-out (nth 1 r-od2))
-           (od3-out (nth 1 r-od3))
-           (nm-out (nth 1 r-nm))
-           (st10 (e2e-check st9 "P2-apple-darwin-ios-iossim-macho-build"
-                   (and (fx= (nth 0 r-dm) 0) (fx= (nth 0 r-dl) 0)
-                        (fx= (nth 0 r-io) 0) (fx= (nth 0 r-sm) 0)
-                        (e2e-file-nonempty-p ap-dar-h))))
-           (st11 (e2e-check st10 "P2-apple-macho-platforms-and-relocs"
-                   (and (s/contains ro-out "Platform: macos")
-                        (s/contains ro-out "Platform: ios")
-                        (s/contains ro-out "Platform: iossimulator")
-                        (s/contains ro-out "ARM64_RELOC_BRANCH26")
-                        (s/contains ro-out "ARM64_RELOC_PAGE21")
-                        (s/contains ro-out "ARM64_RELOC_PAGEOFF12"))))
-           (st12 (e2e-check st11 "P2-apple-zero-svc-and-zero-unknown-opcodes"
-                   (and (not (s/contains od1-out "\tsvc\t"))
-                        (not (s/contains od2-out "\tsvc\t"))
-                        (not (s/contains od3-out "\tsvc\t"))
-                        (not (s/contains od1-out "<unknown>"))
-                        (not (s/contains od2-out "<unknown>"))
-                        (not (s/contains od3-out "<unknown>")))))
-           (st13 (e2e-check st12 "P2-apple-llvm-ar-and-nm-exports"
-                   (and (fx= (nth 0 r-ar) 0) (fx= (nth 0 r-nm) 0)
-                        (s/contains nm-out "_al_add_i64")
-                        (s/contains nm-out "_alien_lib_init")
-                        (s/contains nm-out "_alien_abi_version"))))
-           ;; --- 8. Negative Apple iOS tests: !jit and !exec fail closed ---
-           (ios-jit-aln (cat tmp "/ios_jit.aln"))
-           (ios-exec-aln (cat tmp "/ios_exec.aln"))
-           (_wj (write-file ios-jit-aln "(def f () -> any !jit (xa-jit-call nil \"x\" nil))\n(export-c \"bad_j\" f () -> void)\n"))
-           (_wx (write-file ios-exec-aln "(def f () -> any !exec (sys-exec (list \"true\") \"\"))\n(export-c \"bad_x\" f () -> void)\n"))
-           (r-ij (e2e-run (list alien "--target" "aarch64-apple-ios" "--out-obj" (cat tmp "/ij.o") "--lib" "--file" ios-jit-aln)))
-           (r-ix (e2e-run (list alien "--target" "aarch64-apple-ios" "--out-obj" (cat tmp "/ix.o") "--lib" "--file" ios-exec-aln)))
-           (st14 (e2e-check st13 "P2-neg-ios-rejects-jit" (not (fx= (nth 0 r-ij) 0))))
-           (st15 (e2e-check st14 "P2-neg-ios-rejects-exec" (not (fx= (nth 0 r-ix) 0))))
-           ;; --- 9. Unit regression checks: RT2-M1 (local x64-plt32 offset) & RT2-M2 (Apple svc fail-closed) ---
-           (unit-src (cat tmp "/rt2_unit.aln"))
-           (unit-bin (cat tmp "/rt2_unit_bin"))
-           (_wu (write-file unit-src
-                  (cat (read-file "src/xa_compiler_all.aln")
-                       "\n(def main () (!io !try)\n"
-                       "  (let* ((local-m (put (map) \"loc_fn\" (xa-obj-mk-sym \"loc_fn\" 'text 64 0 'func)))\n"
-                       "         (r (xa-obj-mk-treloc 8 'x64-plt32 'text \"loc_fn\" 0 12))\n"
-                       "         (bs (reverse (xa-obj-elf-emit-x64-treloc r 128 local-m (map) nil)))\n"
-                       "         (add0 (nth 16 bs))\n"
-                       "         (_ok1 (if (fx= add0 60) t (error (cat \"RT2-M1 bad local plt32 addend: \" (str add0)))))\n"
-                       "         (td (xa-tgt-lookup \"aarch64-apple-darwin\"))\n"
-                       "         (tr (xa-try (lambda () (xa-be-a64-emit-obj-bundle (list (list 'lbl \"f\") (list 'svc 0)) nil 0 nil nil td nil))))\n"
-                       "         (_ok2 (if (and (eq (at tr 0) 'err) (fx>= (string-find (str (at tr 1)) \"svc\" 0) 0)) t\n"
-                       "                 (error (cat \"RT2-M2 expected Apple svc reject, got: \" (str tr))))))\n"
-                       "    (progn (print \"RT2_UNIT_CHECKS_OK\") 0)))\n")))
-           (r-uc (e2e-must-ok "rt2-unit-compile"
-                   (list alien "--no-typecheck" "--out-elf" unit-bin "--file" unit-src)))
-           (r-ur (e2e-must-ok "rt2-unit-run" (list unit-bin "--call" "main")))
-           (st16 (e2e-check st15 "RT2-M1-local-plt32-and-RT2-M2-apple-svc-reject"
-                   (and (fx= (nth 0 r-uc) 0) (fx= (nth 0 r-ur) 0)
-                        (s/contains (nth 1 r-ur) "RT2_UNIT_CHECKS_OK"))))
-           (rc (e2e-summary "e2e_multi_target_test" st16)))
-      ;; Keep the artifacts after a failure (or in a caller-chosen $ALIEN_MT_TMPDIR); drop a passing run's own dir.
-      (if (and (fx= rc 0) (null (e2e-user-tmp-dir)))
-        (sys-exec (list "rm" "-rf" "--" tmp) "")
-        nil)
-      rc)))
+  (let* ((user-tmp (e2e-user-tmp-dir))
+         (resolved (sh/resolve-scratch-dir user-tmp "alien_e2e_mt")))
+    (if (null resolved)
+      (progn
+        (print-err (cat "[FAIL] refusing unsafe ALIEN_MT_TMPDIR: " (if (null user-tmp) "<mktemp-failed>" user-tmp)))
+        1)
+      (let* ((tmp (car resolved))
+             (own (cdr resolved))
+             (alien "build/alien"))
+        (print "=== Wave 2 Live Multi-Target E2E Verification ===")
+        (let* ((st9 (e2e-run-phase1 alien tmp (cons 0 0)))
+               (st16 (e2e-run-phase2 alien tmp st9))
+               (rc (e2e-summary "e2e_multi_target_test" st16)))
+          ;; Keep the run's child dir after a failure; drop a passing run's own child dir.
+          (if (and (fx= rc 0) own)
+            (sh/rm-rf tmp)
+            nil)
+          rc)))))
