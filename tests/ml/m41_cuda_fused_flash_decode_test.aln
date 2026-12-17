@@ -1083,6 +1083,18 @@
                               (put (init-mem) (gkey p-bt 0) 131072) 0 4000 nil t nil)))
       (assert-true "tc2wf_paged phys_blk=1 traps" (eq (at r-o1 0) 'trap))
       (assert-true "tc2wf_paged 64-bit exact offset 1 TiB" (and (pairp (at r-64 0)) (eq (car (at r-64 0)) 'kload) (num/u64-eq (cdr (at r-64 0)) (num/u64-make 0 256)))))
+    ;; Paged TC full usable K/V extent wrap guards (1 block fits, full 4-block pool wraps; 0 pages traps)
+    (let* ((tcp (parse-body-lp (st/split-str (tc/ffd-tc-ptx "sm_80" 'bf16 t) "\n") nil (map) nil))
+           (n4 (num/u64-from-fixnum 8192))
+           (wrap3 (put (put (put tp0 "n1" n4) "n2" n4) "p1" (num/u64-make 4294955008 4294967295)))
+           (fit5 (put (put (put tp0 "n1" n4) "n2" n4) "p1" (num/u64-make 4294946816 4294967295)))
+           (nblk0 (put tp0 "n1" (num/u64-from-fixnum 2047))))
+      (chk-guard! "tcp_full_extent_wrap_trap" tcp wrap3 1 1 1 128 1 1 'trap t)
+      (chk-guard! "tcp_full_extent_fit_ok" tcp fit5 1 1 1 128 1 1 'gload t)
+      (chk-guard! "tcp_zero_pages_trap" tcp nblk0 1 1 1 128 1 1 'trap t)
+      (chk-guard! "tc2p_full_extent_wrap_trap" tc2p wrap3 1 1 1 64 1 1 'trap t)
+      (chk-guard! "tc2p_full_extent_fit_ok" tc2p fit5 1 1 1 64 1 1 'gload t)
+      (chk-guard! "tc2p_zero_pages_trap" tc2p nblk0 1 1 1 64 1 1 'trap t))
     ;; 8w TC reduce: valid D=128 passes; ntid=128, D=64, S=0, S=65, B=0, and 64-bit address wrap on p0/p1/p2/p3 all trap
     (chk-guard! "rtc_valid" rtc r128 1 1 1 256 1 1 'gload t)
     (chk-guard! "rtc_ntid128_trap" rtc r128 1 1 1 128 1 1 'trap t)
@@ -1108,7 +1120,7 @@
     (run-gate-1d-tc-g4-guards! tc-c tc-p g4-p)
     (run-gate-1d-fast-guards!)
     (run-gate-1d-body! sp rd tc-c tc-p)
-    (print "[PASS] Gate 1d: CPU PTX semantic oracle (100 prologue guards across split/reduce/tc/tcf/tc2wf/reduce_tc/gqa4 + 64-bit contig/paged K/V + paged OOB + empty-split/NaN/-Inf)\n")
+    (print "[PASS] Gate 1d: CPU PTX semantic oracle (106 prologue guards across split/reduce/tc/tcf/tc2wf/reduce_tc/gqa4 + 64-bit contig/paged K/V + paged OOB + empty-split/NaN/-Inf)\n")
     t))
 
 ;; ---------------------------------------------------------------------------
