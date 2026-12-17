@@ -189,27 +189,47 @@
            (and (fx= (len tl) 2) (equal (nth 0 tl) "0")))
           (t nil)))))
 
-  ;; Inserts every key in ks into map dst.
-  (def- map-add-keys ((ks (list str)) (dst (map str bool))) -> (map str bool)
-    (if (null ks) dst (map-add-keys (cdr ks) (put dst (car ks) t))))
-
-  ;; Removes every variable name bound by a match pattern from map m.
-  (def- del-pat-vars ((pat any) (m (map str bool))) -> (map str bool)
+  ;; Collects variable names bound by a match pattern into acc (skipping constructor heads and "_").
+  (def- collect-pat-vars ((pat any) (acc (list str))) -> (list str)
     (cond
-      ((and (stringp pat) (not (equal pat "_"))) (del m pat))
-      ((pairp pat) (del-pat-list (cdr pat) m))
-      (t m)))
+      ((and (stringp pat) (not (equal pat "_"))) (cons pat acc))
+      ((pairp pat) (collect-pat-list (cdr pat) acc))
+      (t acc)))
 
-  ;; Removes pattern variables across a constructor argument list from map m.
-  (def- del-pat-list ((ps (list any)) (m (map str bool))) -> (map str bool)
-    (if (null ps) m (del-pat-list (cdr ps) (del-pat-vars (car ps) m))))
+  ;; Collects pattern variable names across a constructor argument list into acc.
+  (def- collect-pat-list ((ps (list any)) (acc (list str))) -> (list str)
+    (if (null ps) acc (collect-pat-list (cdr ps) (collect-pat-vars (car ps) acc))))
 
-  ;; Removes every binding lhs name from map m.
-  (def- del-bind-names ((binds (list any)) (m (map str bool))) -> (map str bool)
+  ;; Collects variable names from a let/let* binding list ((lhs rhs) ...) into acc.
+  (def- let-bind-names ((binds (list any)) (acc (list str))) -> (list str)
     (if (null binds)
-      m
+      acc
       (let* ((b (car binds)) (nm (if (pairp b) (bind-name (car b)) "_")))
-        (del-bind-names (cdr binds) (if (equal nm "_") m (del m nm))))))
+        (let-bind-names (cdr binds) (if (equal nm "_") acc (cons nm acc))))))
+
+  ;; Collects variable names from a flat bind/lambda parameter list into acc.
+  (def- flat-var-names ((vars (list any)) (acc (list str))) -> (list str)
+    (if (null vars)
+      acc
+      (let ((nm (bind-name (car vars))))
+        (flat-var-names (cdr vars) (if (equal nm "_") acc (cons nm acc))))))
+
+  ;; Saves current membership of each name in acc (LIFO) and deletes it before walking a shadowed scope.
+  (def- save-and-del-vars ((names (list str)) (acc (map str bool))
+                           (saved (list (pair str bool)))) -> (pair (map str bool) (list (pair str bool)))
+    (if (null names)
+      (cons acc saved)
+      (let ((nm (car names)))
+        (if (equal nm "_")
+          (save-and-del-vars (cdr names) acc saved)
+          (save-and-del-vars (cdr names) (del acc nm) (cons (cons nm (has acc nm)) saved))))))
+
+  ;; Restores saved membership entries in LIFO order back into acc after exiting a shadowed scope.
+  (def- restore-vars ((saved (list (pair str bool))) (acc (map str bool))) -> (map str bool)
+    (if (null saved)
+      acc
+      (let ((p (car saved)))
+        (restore-vars (cdr saved) (if (cdr p) (put acc (car p) t) (del acc (car p)))))))
 
   ;; Collects live free variables in short-circuiting or/and operands up to dead-sym.
   (def- collect-live-vars-sc ((xs (list any)) (dead-sym sym) (acc (map str bool))) -> (map str bool)
@@ -232,15 +252,17 @@
           ((eq ct 'true) (collect-live-vars-seq body a1))
           (t (collect-live-vars-cond (cdr clauses) (collect-live-vars-seq body a1)))))))
 
-  ;; Collects live free variables across match arms, removing pattern-bound variables per arm.
+  ;; Collects live free variables across match arms in-place on acc, saving/restoring pattern vars in O(|pat|).
   (def- collect-live-vars-match ((arms (list any)) (acc (map str bool))) -> (map str bool)
     (if (null arms)
       acc
       (let* ((arm (car arms))
              (pat (if (pairp arm) (car arm) nil))
              (body (if (pairp arm) (cdr arm) nil))
-             (m0 (del-pat-vars pat (collect-live-vars-seq body (map)))))
-        (collect-live-vars-match (cdr arms) (map-add-keys (map-keys m0) acc)))))
+             (sd (save-and-del-vars (collect-pat-vars pat nil) acc nil))
+             (a1 (collect-live-vars-seq body (car sd)))
+             (a2 (restore-vars (cdr sd) a1)))
+        (collect-live-vars-match (cdr arms) a2))))
 
   ;; Collects live free variables from the final expression of sequence xs.
   (def- collect-live-vars-seq ((xs (list any)) (acc (map str bool))) -> (map str bool)
@@ -260,40 +282,62 @@
       (let ((nm (bind-name (car vars))))
         (if (and (not (equal nm "_")) (has live nm)) t (any-bind-live? (cdr vars) live)))))
 
-  ;; Single-pass O(V+E) backward liveness over reversed let* bindings; returns (outer-live-map . forward-flags).
-  (def- letstar-liveness-step ((rev-binds (list any)) (live (map str bool))
-                               (flags (list bool))) -> (pair (map str bool) (list bool))
-    (if (null rev-binds)
-      (cons live flags)
-      (let* ((b (car rev-binds))
-             (lhs (if (pairp b) (bind-name (car b)) "_"))
-             (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil))
-             (is-live (and (not (equal lhs "_")) (has live lhs)))
-             (live1 (if (equal lhs "_") live (del live lhs)))
-             (live2 (if is-live (collect-live-vars-expr rhs live1) live1)))
-        (letstar-liveness-step (cdr rev-binds) live2 (cons is-live flags)))))
-
-  ;; Single-pass O(V+E) liveness over parallel let bindings; returns (rhs-live-map . forward-flags) with each live RHS visited once.
-  (def- let-liveness-step ((binds (list any)) (body-live (map str bool))
-                          (rhs-live (map str bool)) (flags (list bool))) -> (pair (map str bool) (list bool))
+  ;; Computes forward liveness flags for parallel let bindings against body-acc without copying maps.
+  (def- let-bind-flags ((binds (list any)) (body-acc (map str bool)) (acc (list bool))) -> (list bool)
     (if (null binds)
-      (cons rhs-live (reverse flags))
+      (reverse acc)
+      (let* ((b (car binds))
+             (lhs (if (pairp b) (bind-name (car b)) "_"))
+             (is-live (and (not (equal lhs "_")) (has body-acc lhs))))
+        (let-bind-flags (cdr binds) body-acc (cons is-live acc)))))
+
+  ;; Walks live parallel-let RHS expressions directly into acc in O(total AST size) with zero set copies.
+  (def- collect-live-let-rhss ((binds (list any)) (flags (list bool)) (acc (map str bool))) -> (map str bool)
+    (if (or (null binds) (null flags))
+      acc
+      (let* ((b (car binds))
+             (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil))
+             (a1 (if (car flags) (collect-live-vars-expr rhs acc) acc)))
+        (collect-live-let-rhss (cdr binds) (cdr flags) a1))))
+
+  ;; Single-accumulator O(N) liveness for parallel let into outer acc; returns (updated-acc . forward-flags).
+  (def- let-liveness-into ((binds (list any)) (body (list any))
+                           (acc (map str bool))) -> (pair (map str bool) (list bool))
+    (let* ((sd (save-and-del-vars (let-bind-names binds nil) acc nil))
+           (a1 (collect-live-vars-seq body (car sd)))
+           (flags (let-bind-flags binds a1 nil))
+           (a2 (restore-vars (cdr sd) a1))
+           (a3 (collect-live-let-rhss binds flags a2)))
+      (cons a3 flags)))
+
+  ;; Single-accumulator O(N) liveness for sequential let* into outer acc; returns (updated-acc . forward-flags).
+  (def- letstar-liveness-into ((binds (list any)) (body (list any))
+                               (acc (map str bool))) -> (pair (map str bool) (list bool))
+    (if (null binds)
+      (cons (collect-live-vars-seq body acc) nil)
       (let* ((b (car binds))
              (lhs (if (pairp b) (bind-name (car b)) "_"))
              (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil))
-             (is-live (and (not (equal lhs "_")) (has body-live lhs)))
-             (rl1 (if is-live (collect-live-vars-expr rhs rhs-live) rhs-live)))
-        (let-liveness-step (cdr binds) body-live rl1 (cons is-live flags)))))
+             (had (and (not (equal lhs "_")) (has acc lhs)))
+             (a0 (if (equal lhs "_") acc (del acc lhs)))
+             (r (letstar-liveness-into (cdr binds) body a0))
+             (a1 (car r))
+             (is-live (and (not (equal lhs "_")) (has a1 lhs)))
+             (a2
+               (cond
+                 ((equal lhs "_") a1)
+                 (had (put a1 lhs t))
+                 (t (del a1 lhs))))
+             (a3 (if is-live (collect-live-vars-expr rhs a2) a2)))
+        (cons a3 (cons is-live (cdr r))))))
 
-  ;; Computes (outer-live-map . forward-binding-liveness-flags) in single-pass O(V+E) for a let or let* form.
+  ;; Computes (outer-live-map . forward-binding-liveness-flags) in single-accumulator O(N) for a let or let* form.
   (def binds-liveness ((binds (list any)) (body (list any)) (is-star bool)) -> (pair (map str bool) (list bool))
-    (let ((body-live (collect-live-vars-seq body (map))))
-      (if is-star
-        (letstar-liveness-step (reverse binds) body-live nil)
-        (let ((r (let-liveness-step binds body-live (map) nil)))
-          (cons (map-add-keys (map-keys (car r)) (del-bind-names binds body-live)) (cdr r))))))
+    (if is-star
+      (letstar-liveness-into binds body (map))
+      (let-liveness-into binds body (map))))
 
-  ;; Collects into acc all free variables appearing in live non-discarded controlling positions of AST e in O(V+E).
+  ;; Collects into acc all free variables appearing in live non-discarded controlling positions of AST e in O(N).
   (def- collect-live-vars-expr ((e any) (acc (map str bool))) -> (map str bool)
     (cond
       ((stringp e) (put acc e t))
@@ -315,21 +359,22 @@
                   ((equal t-br e-br) (collect-live-vars-expr t-br acc))
                   (t (collect-live-vars-expr e-br (collect-live-vars-expr t-br (collect-live-vars-expr test acc)))))))
              ((and (stringp hd) (equal hd "cond")) (collect-live-vars-cond tl acc))
-             ((and (stringp hd) (or (equal hd "let") (equal hd "let*")))
-              (let ((r (binds-liveness (car tl) (cdr tl) (equal hd "let*"))))
-                (map-add-keys (map-keys (car r)) acc)))
+             ((and (stringp hd) (equal hd "let")) (car (let-liveness-into (car tl) (cdr tl) acc)))
+             ((and (stringp hd) (equal hd "let*")) (car (letstar-liveness-into (car tl) (cdr tl) acc)))
              ((and (stringp hd) (equal hd "bind") (pairp tl) (pairp (cdr tl)))
               (let* ((vars (car tl))
                      (rhs (car (cdr tl)))
-                     (lb (collect-live-vars-seq (cdr (cdr tl)) (map)))
-                     (a1 (if (any-bind-live? vars lb) (collect-live-vars-expr rhs acc) acc))
-                     (lb2 (del-bind-names vars lb)))
-                (map-add-keys (map-keys lb2) a1)))
+                     (sd (save-and-del-vars (flat-var-names vars nil) acc nil))
+                     (a1 (collect-live-vars-seq (cdr (cdr tl)) (car sd)))
+                     (live? (any-bind-live? vars a1))
+                     (a2 (restore-vars (cdr sd) a1)))
+                (if live? (collect-live-vars-expr rhs a2) a2)))
              ((and (stringp hd) (equal hd "match") (pairp tl))
               (collect-live-vars-match (cdr tl) (collect-live-vars-expr (car tl) acc)))
              ((and (stringp hd) (equal hd "lambda") (pairp tl))
-              (let ((lb (del-bind-names (car tl) (collect-live-vars-seq (cdr tl) (map)))))
-                (map-add-keys (map-keys lb) acc)))
+              (let* ((sd (save-and-del-vars (flat-var-names (car tl) nil) acc nil))
+                     (a1 (collect-live-vars-seq (cdr tl) (car sd))))
+                (restore-vars (cdr sd) a1)))
              ((and (stringp hd) (equal hd "progn")) (collect-live-vars-seq tl acc))
              (t (collect-live-vars-list tl acc)))))))
 
@@ -1079,11 +1124,16 @@
              ((and (stringp hd) (equal hd "let"))
               (and (not (binds-shadow-prot? (car tl) prot))
                    (exact-guard-prov-seq? (cdr tl) pat prot prov req-err)))
-             ((and (stringp hd) (equal hd "cond")) (exact-guard-prov-cond? tl pat prot prov req-err))
+             ((and (stringp hd) (equal hd "cond")) (exact-guard-prov-cond? tl pat prot prov req-err nil))
              ((and (stringp hd) (equal hd "if") (fx>= (len tl) 3))
-              (let ((ct (const-truth (nth 0 tl))))
-                (or (and (not (eq ct 'false)) (exact-guard-prov? (nth 1 tl) pat prot prov req-err))
-                    (and (not (eq ct 'true)) (exact-guard-prov? (nth 2 tl) pat prot prov req-err)))))
+              (let* ((ct (const-truth (nth 0 tl)))
+                     (b1 (nth 1 tl))
+                     (b2 (nth 2 tl))
+                     (w1 (and (not (eq ct 'false)) (exact-guard-prov? b1 pat prot prov req-err)))
+                     (w2 (and (not (eq ct 'true)) (exact-guard-prov? b2 pat prot prov req-err)))
+                     (ok1 (or (eq ct 'false) (err-expr? b1) w1))
+                     (ok2 (or (eq ct 'true) (err-expr? b2) w2)))
+                (and ok1 ok2 (or w1 w2))))
              ((and (stringp hd) (equal hd "progn")) (exact-guard-prov-seq? tl pat prot prov req-err))
              (t nil))))))
 
@@ -1104,18 +1154,21 @@
              nil))
           (t (exact-guard-prov-binds? (cdr binds) body pat prot prov req-err))))))
 
-  ;; Cond helper for exact-guard-prov?.
+  ;; Universal cond helper for exact-guard-prov?: every reachable clause must return Err or reach prov+guard.
   (def- exact-guard-prov-cond? ((clauses (list any)) (pat any) (prot (list str))
-                                 (prov (list any)) (req-err sym)) -> bool
+                                 (prov (list any)) (req-err sym) (seen bool)) -> bool
     (if (null clauses)
-      nil
+      seen
       (let* ((cl (car clauses)) (test (if (pairp cl) (car cl) nil))
              (body (if (pairp cl) (cdr cl) nil)) (ct (const-truth test)))
         (cond
-          ((eq ct 'false) (exact-guard-prov-cond? (cdr clauses) pat prot prov req-err))
-          ((eq ct 'true) (exact-guard-prov-seq? body pat prot prov req-err))
-          (t (or (exact-guard-prov-seq? body pat prot prov req-err)
-                 (exact-guard-prov-cond? (cdr clauses) pat prot prov req-err)))))))
+          ((eq ct 'false) (exact-guard-prov-cond? (cdr clauses) pat prot prov req-err seen))
+          ((eq ct 'true)
+           (let ((w (exact-guard-prov-seq? body pat prot prov req-err)))
+             (and (or (err-expr? (last-elem body)) w) (or seen w))))
+          (t (let ((w (exact-guard-prov-seq? body pat prot prov req-err)))
+               (and (or (err-expr? (last-elem body)) w)
+                    (exact-guard-prov-cond? (cdr clauses) pat prot prov req-err (or seen w)))))))))
 
   ;; Sequence helper for exact-guard-prov?.
   (def- exact-guard-prov-seq? ((xs (list any)) (pat any) (prot (list str))
