@@ -1554,43 +1554,23 @@
       (let ((now i64 (call "rt_w1s_now_ns")))
         (if (< now 0) (ret -1))
         (let-mv ((dl i64) (ovf b1)) (add-ovf now (* tmo 1000000)) (ret (if ovf 9223372036854775807 dl)))))
-    (routine "rt_w1s_shm_call_begin" ((h val) (req val) (timeout_ms val))
-      ->
-      (i64)
-      (call-void "rt_w1s_shm_sb_chk")
-      ($x9
-        (hw (val->i64 h) rw (val->i64 req) tw (val->i64 timeout_ms))
-        (if (or (!= (and hw 7) 0) (!= (and tw 7) 0)) (progn (call-void "rt_err_not_num") (ret -1)))
-        ($x11 (!= (and rw 7) 2) (call-void "rt_err_not_str") (ret -1))
-        ($x9
-          (hi (sar hw 3) tmo (sar tw 3) ro (- rw 2))
-          (if (or (< hi 32) (< tmo 0) (> tmo 3600000)) (ret -1))
-          ($x9
-            (idx (and hi 31) rlen ($x6 ro 8) base 0 reqw 0)
-            (call-void "rt_w1s_ux_lock")
-            (let
-              ((sp ptr (i64->ptr (+ (sym-addr "rt_shm_tab") (shl idx 6)))))
-              ($x11 (or (!= (load i64 sp 0) hi) (!= (load i64 sp 24) 0)) (call-void "rt_w1s_ux_unlock") (ret -1))
-              (set! reqw (load i64 sp 32))
-              ($x11 (u> rlen (shr reqw 32)) (call-void "rt_w1s_ux_unlock") (ret -1))
-              (store i64 sp 24 2)
-              (set! base (load i64 sp 8))
-              (call-void "rt_w1s_ux_unlock")
-              (let*
-                ((bp ptr (i64->ptr base))
-                  ($x2 cur_req (zext i64 (load-acq i32 bp 32)) rs (zext i64 (load-acq i32 bp 44))))
-                ($x11
-                  (or (!= (and (zext i64 (load-acq i32 bp 12)) 1) 0) (u> cur_req 2147483647) (!= rs cur_req))
-                  (call-void "rt_w1s_shm_release" idx 1)
-                  (ret -1))
-                (if (> rlen 0) (memcpy (i64->ptr (+ base (and reqw 4294967295))) (i64->ptr (+ ro 16)) rlen))
-                (store-rel i32 bp 36 (trunc i32 rlen))
-                ($x9 (new_req (and (+ cur_req 1) 2147483647))
-                  (store i64 sp 56 new_req)
-                  (store-rel i32 bp 32 (trunc i32 new_req))
-                  (fence)
-                  ($x12 (zext i64 (load-acq i32 bp 40)) (sys-void futex (+ base 32) 1 1 0 0 0))
-                  (ret idx))))))))
+    (parse-s "rt_w1s_shm_call_begin" ((h val) (req val) (timeout_ms val)) (i64) nil
+      "(routine \"rt_w1s_shm_call_begin\" ((h val) (req val) (timeout_ms val)) -> (i64)
+      (call-void \"rt_w1s_shm_sb_chk\") ($x9 (hw (val->i64 h) rw (val->i64 req) tw (val->i64 timeout_ms))
+      (if (or (!= (and hw 7) 0) (!= (and tw 7) 0)) (progn (call-void \"rt_err_not_num\") (ret -1)))
+      ($x11 (!= (and rw 7) 2) (call-void \"rt_err_not_str\") (ret -1)) ($x9 (hi (sar hw 3) tmo (sar tw 3) ro (- rw 2))
+      (if (or (< hi 32) (< tmo 0) (> tmo 3600000)) (ret -1)) ($x9 (idx (and hi 31) rlen ($x6 ro 8) base 0 reqw 0)
+      (call-void \"rt_w1s_ux_lock\") (let ((sp ptr (i64->ptr (+ (sym-addr \"rt_shm_tab\") (shl idx 6)))))
+      ($x11 (or (!= (load i64 sp 0) hi) (!= (load i64 sp 24) 0)) (call-void \"rt_w1s_ux_unlock\") (ret -1))
+      (set! reqw (load i64 sp 32)) ($x11 (u> rlen (shr reqw 32)) (call-void \"rt_w1s_ux_unlock\") (ret -1))
+      (store i64 sp 24 2) (set! base (load i64 sp 8)) (call-void \"rt_w1s_ux_unlock\") (let*
+      ((bp ptr (i64->ptr base)) ($x2 cur_req (zext i64 (load-acq i32 bp 32)) rs (zext i64 (load-acq i32 bp 44))))
+      ($x11 (or (!= (and (zext i64 (load-acq i32 bp 12)) 1) 0) (u> cur_req 2147483647) (!= rs cur_req))
+      (call-void \"rt_w1s_shm_release\" idx 1) (ret -1))
+      (if (> rlen 0) (memcpy (i64->ptr (+ base (and reqw 4294967295))) (i64->ptr (+ ro 16)) rlen))
+      (store-rel i32 bp 36 (trunc i32 rlen)) ($x9 (new_req (and (+ cur_req 1) 2147483647)) (store i64 sp 56 new_req)
+      (store-rel i32 bp 32 (trunc i32 new_req)) (fence)
+      ($x12 (zext i64 (load-acq i32 bp 40)) (sys-void futex (+ base 32) 1 1 0 0 0)) (ret idx))))))))")
     (routine "rt_w1s_shm_call_wait" (($x7 idx spin_iters deadline_ns))
       i64
       (let*

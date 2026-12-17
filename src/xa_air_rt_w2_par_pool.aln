@@ -13,34 +13,17 @@
 ;; Compact Wave 2 parallel work-stealing pool routines (part 5).
 (def- xa-air-rt-w2p-pool-g-5 ()
   '(
-    (routine "rt_w2p_count_allowed_cpus" nil i64
-      ($x9
-        (fd (sys openat -100 (val->i64 (data "rt_d_w2p_thread_status")) 0 0))
-        (if (< fd 0) (ret 0))
-        (let*
-          ((buf ptr (alloca 4096)) ($x2 nr (sys read fd (ptr->i64 buf) 4096) i 0))
-          (sys-void close fd)
-          (while (<= (+ i 13) nr)
-            (let ((p ptr (ptr+ buf i)))
-              (if
-                (and (== (load i64 p 0) 7812726516167831619)
-                  (== (zext i64 (load i32 p 8)) 1684371311)
-                  (== ($x5 p 12) 58))
-                (let ((cnt i64 0))
-                  ($x23 i 13)
-                  (while (< i nr)
-                    ($x8 (c ($x5 buf i) lc (or c 32))
-                      (if (== c 10) (ret cnt))
-                      (if (and (>= c 48) (<= c 57))
-                        ($x23 cnt (popcnt (- c 48)))
-                        (if (and (>= lc 97) (<= lc 102))
-                        ($x23 cnt (popcnt (- lc 87)))
-                        (if (and (!= c 44) (!= c 9) (!= c 32)) (ret 0))))
-                      (set! i (+ i 1))))
-                  (ret 0))))
-            (while (and (< i nr) (!= ($x5 buf i) 10)) (set! i (+ i 1)))
-            (set! i (+ i 1)))
-          (ret 0))))
+    (parse-s "rt_w2p_count_allowed_cpus" nil (i64) (attrs noguard)
+      "(routine \"rt_w2p_count_allowed_cpus\" () -> (i64) (attrs noguard) ($x9
+      (fd (sys openat -100 (val->i64 (data \"rt_d_w2p_thread_status\")) 0 0)) (if (< fd 0) (ret 0)) (let*
+      ((buf ptr (alloca 4096)) ($x2 nr (sys read fd (ptr->i64 buf) 4096) i 0)) (sys-void close fd)
+      (while (<= (+ i 13) nr) (let ((p ptr (ptr+ buf i))) (if
+      (and (== (load i64 p 0) 7812726516167831619) (== (zext i64 (load i32 p 8)) 1684371311) (== ($x5 p 12) 58))
+      (let ((cnt i64 0)) ($x23 i 13) (while (< i nr) ($x8 (c ($x5 buf i) lc (or c 32)) (if (== c 10) (ret cnt))
+      (if (and (>= c 48) (<= c 57)) ($x23 cnt (popcnt (- c 48)))
+      (if (and (>= lc 97) (<= lc 102)) ($x23 cnt (popcnt (- lc 87))) (if (and (!= c 44) (!= c 9) (!= c 32)) (ret 0))))
+      (set! i (+ i 1)))) (ret 0)))) (while (and (< i nr) (!= ($x5 buf i) 10)) (set! i (+ i 1))) (set! i (+ i 1)))
+      (ret 0))))")
     (routine "rt_w2p_count_online_cpus" nil i64
       ($x9
         (fd (sys openat -100 (val->i64 (data "rt_d_w2p_cpu_online")) 0 0))
@@ -104,46 +87,26 @@
           (and (== (load i64 (i64->ptr (sym-addr "rt_opt_sbworker")) 0) 0) (!= (call "rt_w1s_rlim_ge2" -1) 0))
           (ret wsz 16418))
         (ret wsz 34)))
-    (routine "rt_w2p_pool_alloc_scratch" nil i64
-      ($x9 (sc (call "rt_perm_alloc" 2688))
-        (if (== sc 0) (ret 0))
-        (let-mv ((ssz0 i64) (mfl0 i64))
-          (call "rt_w2p_pool_nursery_sz")
-          ($x8
-            (ssz ssz0 mfl mfl0 ns (sys mmap 0 ssz 3 mfl -1 0))
-            ($x11
-              (and (or (<= ns 0) (u> ns -4096)) (!= mfl 34))
-              ($x10 ssz 16777216 mfl 34 ns (sys mmap 0 ssz 3 34 -1 0)))
-            (if (or (<= ns 0) (u> ns -4096)) (ret 0))
-            (if (== mfl 16418) (call-void "rt_w1s_thp_hint" ns ssz 0))
-            ($x9 (os 0 oe 0)
-              (if (== mfl 16418)
-                ($x8
-                  (osz (shl ssz 1) om (sys mmap 0 osz 3 16418 -1 0))
-                  ($x11 (and (> om 0) (u<= om -4096)) ($x10 os om oe (+ om osz)))))
-              (let ((sp ptr (i64->ptr sc)))
-                ($x3 sp 0 ns 8 (+ ns ssz) 16 ssz 24 os 32 oe 40 os 48 0 56 0 64 ssz 72 (+ sc 80))
-                ($x45 (+ sc 2128) 0 0)
-                ($x45 (+ sc 2136) 0 0)
-                ($x45 (+ sc 2144) 0 0)
-                ($x45 (+ sc 2152) 0 0)
-                ($x45 (+ sc 2672) 0 0)
-                ($x45 (+ sc 2680) 0 0)
-                (ret sc)))))))))
+    (parse-s "rt_w2p_pool_alloc_scratch" nil (i64) (attrs noguard)
+      "(routine \"rt_w2p_pool_alloc_scratch\" () -> (i64) (attrs noguard) ($x9 (sc (call \"rt_perm_alloc\" 2688))
+      (if (== sc 0) (ret 0)) (let-mv ((ssz0 i64) (mfl0 i64)) (call \"rt_w2p_pool_nursery_sz\") ($x8
+      (ssz ssz0 mfl mfl0 ns (sys mmap 0 ssz 3 mfl -1 0))
+      ($x11 (and (or (<= ns 0) (u> ns -4096)) (!= mfl 34)) ($x10 ssz 16777216 mfl 34 ns (sys mmap 0 ssz 3 34 -1 0)))
+      (if (or (<= ns 0) (u> ns -4096)) (ret 0)) (if (== mfl 16418) (call-void \"rt_w1s_thp_hint\" ns ssz 0))
+      ($x9 (os 0 oe 0) (if (== mfl 16418) ($x8 (osz (shl ssz 1) om (sys mmap 0 osz 3 16418 -1 0))
+      ($x11 (and (> om 0) (u<= om -4096)) ($x10 os om oe (+ om osz))))) (let ((sp ptr (i64->ptr sc)))
+      ($x3 sp 0 ns 8 (+ ns ssz) 16 ssz 24 os 32 oe 40 os 48 0 56 0 64 ssz 72 (+ sc 80)) ($x45 (+ sc 2128) 0 0)
+      ($x45 (+ sc 2136) 0 0) ($x45 (+ sc 2144) 0 0) ($x45 (+ sc 2152) 0 0) ($x45 (+ sc 2672) 0 0) ($x45 (+ sc 2680) 0 0)
+      (ret sc)))))))")))
 
 ;; Compact Wave 2 parallel work-stealing pool routines (part 12).
 (def- xa-air-rt-w2p-pool-g-12 ()
   '(
-    (routine "rt_w2p_pool_wake" ((cnt i64))
-      ->
-      nil
-      (attrs noguard)
-      (let*
-        ((wp ptr (i64->ptr (sym-addr "rt_pool_wake_seq"))) (cur i64 (load-acq i64 wp 0)))
-        (if (== (shr cur 32) 0) (ret))
-        (let ((prev i64 (xadd i64 wp 0 1)))
-          (if (== (and prev 4294967295) 4294967295) (xadd i64 wp 0 -4294967296))
-          (if (and (!= (shr prev 32) 0) (> cnt 0)) (sys-void futex (sym-addr "rt_pool_wake_seq") 129 cnt 0 0 0)))))
+    (parse-s "rt_w2p_pool_wake" ((cnt i64)) nil (attrs noguard)
+      "(routine \"rt_w2p_pool_wake\" ((cnt i64)) -> () (attrs noguard) (let*
+      ((wp ptr (i64->ptr (sym-addr \"rt_pool_wake_seq\"))) (cur i64 (load-acq i64 wp 0))) (if (== (shr cur 32) 0) (ret))
+      (let ((prev i64 (xadd i64 wp 0 1))) (if (== (and prev 4294967295) 4294967295) (xadd i64 wp 0 -4294967296))
+      (if (and (!= (shr prev 32) 0) (> cnt 0)) (sys-void futex (sym-addr \"rt_pool_wake_seq\") 129 cnt 0 0 0)))))")
     (routine "rt_w2p_pool_has_work" ((gen i64))
       ->
       (i64)

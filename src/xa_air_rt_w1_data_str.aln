@@ -619,134 +619,60 @@
               (vzeroupper)
               (ret (i64->val -8)))))
         (portable (tailcall "rt_w1d_sfind_tail" hp np si lim nlen))))
-    (routine "rt_w1d_sfind_neon" ((hp ptr) (np ptr) ($x7 si lim nlen))
-      val
-      (impl
-        (aarch64
-          (if (< (- lim si) 15) (tailcall "rt_w1d_sfind_tail" hp np si lim nlen))
-          (let*
-            ((cur0 ptr (ptr+ hp si)) (cur1 ptr (ptr+ cur0 (- nlen 1)))
-              (end0 i64 (+ (ptr->i64 hp) (- lim 15)))
-              (vc0 (vec i8 16) (vbcast (vec i8 16) (zext i64 (load i8 np 0))))
-              (vcl (vec i8 16) (vbcast (vec i8 16) (zext i64 (load i8 np (- nlen 1))))))
-            (while (u<= (ptr->i64 cur0) end0)
-              (let
-                ((e0 (vec i8 16) (veq (vload (vec i8 16) cur0 0) vc0)))
-                ($x12 (vred min e0)
-                  ($x9
-                    (m (and (vmask e0) (vmask (veq (vload (vec i8 16) cur1 0) vcl))))
-                    ($x12 m
-                      ($x9 (pos (- (ptr->i64 cur0) (ptr->i64 hp)))
-                        (if (== nlen 2) (ret (fix-word (shl (+ pos (ctz m)) 3))))
-                        (tailcall "rt_w1d_sfind_verify_resume" hp np pos lim nlen m 16))))))
-              ($x10 cur0 (ptr+ cur0 16) cur1 (ptr+ cur1 16)))
-            ($x9 (pos (- (ptr->i64 cur0) (ptr->i64 hp)))
-              (if (> pos lim) (ret (i64->val -8)))
-              (tailcall "rt_w1d_sfind_tail" hp np pos lim nlen))))
-        (portable (tailcall "rt_w1d_sfind_tail" hp np si lim nlen))))
-    (routine "rt_w1d_sfind_swar" ((hp ptr) (np ptr) ($x7 si lim nlen))
-      val
-      ($x8
-        (c0 (zext i64 (load i8 np 0))
-          swar_lim (- lim 7)
-          pos si)
-        (if (<= pos swar_lim)
-          ($x8
-            (last_idx (- nlen 1)
-              clast ($x5 np last_idx)
-              ones 72340172838076673
-              highs -9187201950435737472
-              pat0 (* c0 ones)
-              patl (* clast ones)
-              work 0)
-            (while (== 1 1)
-              ($x8
-                (x0 (xor (load i64 hp pos) pat0) hz0 (and (and (- x0 ones) (xor x0 -1)) highs))
-                ($x12 hz0
-                  ($x8
-                    (x1 (xor (load i64 hp (+ pos last_idx)) patl) hz (and hz0 (and (and (- x1 ones) (xor x1 -1)) highs)))
-                    (while (!= hz 0)
-                      (let* ((cand i64 (+ pos (shr (ctz hz) 3)))
-                             (cp ptr (ptr+ hp cand)))
-                        (if (and (== ($x5 cp 0) c0) (== ($x5 cp last_idx) clast))
-                          ($x9 (k 1)
-                            (while (<= (+ k 8) last_idx)
-                              (if (!= (load i64 cp k) (load i64 np k)) (break))
-                              (set! k (+ k 8)))
-                            (while (< k last_idx)
-                              (if (!= (load i8 cp k) (load i8 np k)) (break))
-                              (set! k (+ k 1)))
-                            ($x14 (== k last_idx) (fix-word (shl cand 3)))
-                            (set! work (+ work k))
-                            ($x9 (adv (- pos si))
-                              ($x16 (and (> work (select (> adv 64) (shl adv 2) 256)) (< cand lim))
-                                "rt_w1d_sfind_twoway" hp np (+ cand 1) lim nlen)))))
-                      (set! hz (and hz (- hz 1)))))))
-              (set! pos (+ pos 8))
-              (if (> pos swar_lim) (break)))))
-        ($x9 (hpi (ptr->i64 hp) npi (ptr->i64 np))
-          (while (<= pos lim)
-            (if (== ($x5 (i64->ptr hpi) pos) c0)
-              ($x14 (!= (call "rt_w1d_eq_bytes" (+ hpi pos) npi nlen) 0)
-                (fix-word (shl pos 3))))
-            (set! pos (+ pos 1))))
-        (ret (i64->val -8))))))
+    (parse-s "rt_w1d_sfind_neon" ((hp ptr) (np ptr) ($x7 si lim nlen)) (val) (attrs noguard)
+      "(routine \"rt_w1d_sfind_neon\" ((hp ptr) (np ptr) ($x7 si lim nlen)) -> (val) (attrs noguard) (impl
+      (aarch64 (if (< (- lim si) 15) (tailcall \"rt_w1d_sfind_tail\" hp np si lim nlen)) (let*
+      ((cur0 ptr (ptr+ hp si)) (cur1 ptr (ptr+ cur0 (- nlen 1))) (end0 i64 (+ (ptr->i64 hp) (- lim 15)))
+      (vc0 (vec i8 16) (vbcast (vec i8 16) (zext i64 (load i8 np 0))))
+      (vcl (vec i8 16) (vbcast (vec i8 16) (zext i64 (load i8 np (- nlen 1)))))) (while (u<= (ptr->i64 cur0) end0)
+      (let ((e0 (vec i8 16) (veq (vload (vec i8 16) cur0 0) vc0))) ($x12 (vred min e0) ($x9
+      (m (and (vmask e0) (vmask (veq (vload (vec i8 16) cur1 0) vcl)))) ($x12 m ($x9
+      (pos (- (ptr->i64 cur0) (ptr->i64 hp))) (if (== nlen 2) (ret (fix-word (shl (+ pos (ctz m)) 3))))
+      (tailcall \"rt_w1d_sfind_verify_resume\" hp np pos lim nlen m 16))))))
+      ($x10 cur0 (ptr+ cur0 16) cur1 (ptr+ cur1 16))) ($x9 (pos (- (ptr->i64 cur0) (ptr->i64 hp)))
+      (if (> pos lim) (ret (i64->val -8))) (tailcall \"rt_w1d_sfind_tail\" hp np pos lim nlen))))
+      (portable (tailcall \"rt_w1d_sfind_tail\" hp np si lim nlen))))")
+    (parse-s "rt_w1d_sfind_swar" ((hp ptr) (np ptr) ($x7 si lim nlen)) (val) (attrs noguard)
+      "(routine \"rt_w1d_sfind_swar\" ((hp ptr) (np ptr) ($x7 si lim nlen)) -> (val) (attrs noguard) ($x8
+      (c0 (zext i64 (load i8 np 0)) swar_lim (- lim 7) pos si) (if (<= pos swar_lim) ($x8 (last_idx (- nlen 1)
+      clast ($x5 np last_idx) ones 72340172838076673 highs -9187201950435737472 pat0 (* c0 ones) patl (* clast ones)
+      work 0) (while (== 1 1) ($x8 (x0 (xor (load i64 hp pos) pat0) hz0 (and (and (- x0 ones) (xor x0 -1)) highs))
+      ($x12 hz0 ($x8
+      (x1 (xor (load i64 hp (+ pos last_idx)) patl) hz (and hz0 (and (and (- x1 ones) (xor x1 -1)) highs)))
+      (while (!= hz 0) (let* ((cand i64 (+ pos (shr (ctz hz) 3))) (cp ptr (ptr+ hp cand))) (if
+      (and (== ($x5 cp 0) c0) (== ($x5 cp last_idx) clast)) ($x9 (k 1)
+      (while (<= (+ k 8) last_idx) (if (!= (load i64 cp k) (load i64 np k)) (break)) (set! k (+ k 8)))
+      (while (< k last_idx) (if (!= (load i8 cp k) (load i8 np k)) (break)) (set! k (+ k 1)))
+      ($x14 (== k last_idx) (fix-word (shl cand 3))) (set! work (+ work k)) ($x9 (adv (- pos si)) ($x16
+      (and (> work (select (> adv 64) (shl adv 2) 256)) (< cand lim)) \"rt_w1d_sfind_twoway\" hp np (+ cand 1) lim
+      nlen))))) (set! hz (and hz (- hz 1))))))) (set! pos (+ pos 8)) (if (> pos swar_lim) (break))))) ($x9
+      (hpi (ptr->i64 hp) npi (ptr->i64 np)) (while (<= pos lim) (if (== ($x5 (i64->ptr hpi) pos) c0)
+      ($x14 (!= (call \"rt_w1d_eq_bytes\" (+ hpi pos) npi nlen) 0) (fix-word (shl pos 3)))) (set! pos (+ pos 1))))
+      (ret (i64->val -8))))")))
 
 ;; Part 7a of the Group C slice/string routine bundle: `rt_w1d_string_find_dispatch`.
 (def- xa-air-rt-w1d-slice-part-07a ()
   '(
-    (routine "rt_w1d_string_find_dispatch" (($x7 wh wn si nlen hlen))
-      val
-      ($x9
-        (lim (- hlen nlen))
-        (if (> si lim) (ret (i64->val -8)))
-        (let
-          ((hp ptr (i64->ptr (+ wh 14))) (np ptr (i64->ptr (+ wn 14))) (span i64 (- lim si)))
-          (impl
-            (x86-64
-              ($x16
-                (and (>= span 31) (!= (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0) 0))
-                "rt_w1d_sfind_avx2"
-                hp
-                np
-                si
-                lim
-                nlen)
-              ($x16 (>= span 15) "rt_w1d_sfind_sse2" hp np si lim nlen)
-              (if (>= lim 15)
-                (let*
-                  ((last0 i64 (- lim 15))
-                    (vc0 (vec i8 16) (vbcast (vec i8 16) (zext i64 (load i8 np 0))))
-                    (vcl (vec i8 16) (vbcast (vec i8 16) (zext i64 (load i8 np (- nlen 1)))))
-                    (m i64
-                      (shr
-                        (and
-                        (vmask (veq (vload (vec i8 16) hp last0) vc0))
-                        (vmask (veq (vload (vec i8 16) hp (+ last0 (- nlen 1))) vcl)))
-                        (- si last0))))
-                  (if (== m 0) (ret (i64->val -8)))
-                  ($x14 (== nlen 2) (fix-word (shl (+ si (ctz m)) 3)))
-                  ($x11 (<= nlen 16)
-                    (while (!= m 0)
-                      (let ((cand ptr (ptr+ hp (+ si (ctz m)))))
-                        ($x14
-                        (if (== nlen 3)
-                        (== ($x5 cand 1) ($x5 np 1))
-                        (if (<= nlen 7)
-                        (and (== ($x29 cand 0) ($x29 np 0)) (== ($x29 cand (- nlen 4)) ($x29 np (- nlen 4))))
-                        (and (== (load i64 cand 0) (load i64 np 0))
-                        (== (load i64 cand (- nlen 8)) (load i64 np (- nlen 8))))))
-                        (fix-word (shl (- (ptr->i64 cand) (ptr->i64 hp)) 3))))
-                      (set! m (and m (- m 1))))
-                    (ret (i64->val -8)))
-                  (tailcall "rt_w1d_sfind_verify_resume" hp np si lim nlen m 16)))
-              ($x16 (>= span 7) "rt_w1d_sfind_tail8" hp np si lim nlen)
-              (tailcall "rt_w1d_sfind_tail" hp np si lim nlen))
-            (aarch64
-              ($x16 (>= span 15) "rt_w1d_sfind_neon" hp np si lim nlen)
-              ($x16 (>= span 7) "rt_w1d_sfind_tail8" hp np si lim nlen)
-              (tailcall "rt_w1d_sfind_tail" hp np si lim nlen))
-            (portable (tailcall "rt_w1d_sfind_swar" hp np si lim nlen))))))))
+    (parse-s "rt_w1d_string_find_dispatch" (($x7 wh wn si nlen hlen)) (val) (attrs noguard)
+      "(routine \"rt_w1d_string_find_dispatch\" (($x7 wh wn si nlen hlen)) -> (val) (attrs noguard)
+      ($x9 (lim (- hlen nlen)) (if (> si lim) (ret (i64->val -8))) (let
+      ((hp ptr (i64->ptr (+ wh 14))) (np ptr (i64->ptr (+ wn 14))) (span i64 (- lim si))) (impl (x86-64 ($x16
+      (and (>= span 31) (!= (load i64 (i64->ptr (sym-addr \"rt_has_avx2_fma\")) 0) 0)) \"rt_w1d_sfind_avx2\" hp np si
+      lim nlen) ($x16 (>= span 15) \"rt_w1d_sfind_sse2\" hp np si lim nlen) (if (>= lim 15) (let*
+      ((last0 i64 (- lim 15)) (vc0 (vec i8 16) (vbcast (vec i8 16) (zext i64 (load i8 np 0))))
+      (vcl (vec i8 16) (vbcast (vec i8 16) (zext i64 (load i8 np (- nlen 1))))) (m i64 (shr
+      (and (vmask (veq (vload (vec i8 16) hp last0) vc0)) (vmask (veq (vload (vec i8 16) hp (+ last0 (- nlen 1))) vcl)))
+      (- si last0)))) (if (== m 0) (ret (i64->val -8))) ($x14 (== nlen 2) (fix-word (shl (+ si (ctz m)) 3)))
+      ($x11 (<= nlen 16) (while (!= m 0) (let ((cand ptr (ptr+ hp (+ si (ctz m))))) ($x14 (if (== nlen 3)
+      (== ($x5 cand 1) ($x5 np 1)) (if (<= nlen 7)
+      (and (== ($x29 cand 0) ($x29 np 0)) (== ($x29 cand (- nlen 4)) ($x29 np (- nlen 4))))
+      (and (== (load i64 cand 0) (load i64 np 0)) (== (load i64 cand (- nlen 8)) (load i64 np (- nlen 8))))))
+      (fix-word (shl (- (ptr->i64 cand) (ptr->i64 hp)) 3)))) (set! m (and m (- m 1)))) (ret (i64->val -8)))
+      (tailcall \"rt_w1d_sfind_verify_resume\" hp np si lim nlen m 16)))
+      ($x16 (>= span 7) \"rt_w1d_sfind_tail8\" hp np si lim nlen) (tailcall \"rt_w1d_sfind_tail\" hp np si lim nlen))
+      (aarch64 ($x16 (>= span 15) \"rt_w1d_sfind_neon\" hp np si lim nlen)
+      ($x16 (>= span 7) \"rt_w1d_sfind_tail8\" hp np si lim nlen) (tailcall \"rt_w1d_sfind_tail\" hp np si lim nlen))
+      (portable (tailcall \"rt_w1d_sfind_swar\" hp np si lim nlen))))))")))
 
 ;; Part 7b of the Group C slice/string routine bundle: `rt_b_string_find`.
 (def- xa-air-rt-w1d-slice-part-07b ()
@@ -835,51 +761,28 @@
       (attrs noguard no-tc)
       (memcpy st (i64->ptr (val->i64 (data "rt_d_sha_h0"))) 32)
       (store i64 st 32 0))
-    (routine "rt_w1d_sha_update" ((st ptr) ($x7 buf n))
-      ->
-      ()
-      (attrs noguard no-tc)
-      ($x8
-        (tot0 (load i64 st 32) fill (and tot0 63) pos 0 sbuf (+ (ptr->i64 st) 40))
-        (store i64 st 32 (+ tot0 n))
-        (if (and (> fill 0) (>= (+ fill n) 64))
-          (let ((need i64 (- 64 fill)))
-            (memcpy (i64->ptr (+ sbuf fill)) (i64->ptr buf) need)
-            (call-void "rt_w1d_sha256_block" st sbuf)
-            ($x10 pos need fill 0)))
-        (if (> n pos)
-          ($x9 (rem_b (shr (- n pos) 6))
-            (if (> rem_b 0)
-              ($x9 (end_p (+ pos (shl rem_b 6)))
-                ($x12 (call "rt_w1d_sha256_hw_flag")
-                  (call-void "rt_sha256_blocks_shani" st (+ buf pos) rem_b)
-                  (call-void "rt_w1d_sha256_blocks_scalar" st (+ buf pos) rem_b))
-                (set! pos end_p)))))
-        ($x9 (rem (- n pos)) (if (> rem 0) (memcpy (i64->ptr (+ sbuf fill)) (i64->ptr (+ buf pos)) rem)))))
-    (routine "rt_w1d_sha_final" ((st ptr) (out32 i64))
-      ->
-      ()
-      (attrs noguard no-tc)
-      (let*
-        (($x2 tot (load i64 st 32) fill (and tot 63) sbuf (+ (ptr->i64 st) 40)) (sptr ptr (i64->ptr sbuf)))
-        (store i8 sptr fill (trunc i8 128))
-        ($x23 fill 1)
-        ($x11 (> fill 56)
-          (if (< fill 64) (memset (i64->ptr (+ sbuf fill)) (trunc i8 0) (- 64 fill)))
-          (call-void "rt_w1d_sha256_block" st sbuf)
-          (set! fill 0))
-        (if (< fill 56) (memset (i64->ptr (+ sbuf fill)) (trunc i8 0) (- 56 fill)))
-        (store i64 sptr 56 (bswap64 (shl tot 3)))
-        (call-void "rt_w1d_sha256_block" st sbuf)
-        (let ((op ptr (i64->ptr out32)))
-          (store i32 op 0 (bswap32 (load i32 st 0)))
-          (store i32 op 4 (bswap32 (load i32 st 4)))
-          (store i32 op 8 (bswap32 (load i32 st 8)))
-          (store i32 op 12 (bswap32 (load i32 st 12)))
-          (store i32 op 16 (bswap32 (load i32 st 16)))
-          (store i32 op 20 (bswap32 (load i32 st 20)))
-          (store i32 op 24 (bswap32 (load i32 st 24)))
-          (store i32 op 28 (bswap32 (load i32 st 28))))))))
+    (parse-s "rt_w1d_sha_update" ((st ptr) ($x7 buf n)) nil (attrs noguard no-tc)
+      "(routine \"rt_w1d_sha_update\" ((st ptr) ($x7 buf n)) -> () (attrs noguard no-tc) ($x8
+      (tot0 (load i64 st 32) fill (and tot0 63) pos 0 sbuf (+ (ptr->i64 st) 40)) (store i64 st 32 (+ tot0 n))
+      (if (and (> fill 0) (>= (+ fill n) 64)) (let ((need i64 (- 64 fill)))
+      (memcpy (i64->ptr (+ sbuf fill)) (i64->ptr buf) need) (call-void \"rt_w1d_sha256_block\" st sbuf)
+      ($x10 pos need fill 0))) (if (> n pos) ($x9 (rem_b (shr (- n pos) 6)) (if (> rem_b 0) ($x9
+      (end_p (+ pos (shl rem_b 6))) ($x12 (call \"rt_w1d_sha256_hw_flag\")
+      (call-void \"rt_sha256_blocks_shani\" st (+ buf pos) rem_b)
+      (call-void \"rt_w1d_sha256_blocks_scalar\" st (+ buf pos) rem_b)) (set! pos end_p)))))
+      ($x9 (rem (- n pos)) (if (> rem 0) (memcpy (i64->ptr (+ sbuf fill)) (i64->ptr (+ buf pos)) rem)))))")
+    (parse-s "rt_w1d_sha_final" ((st ptr) (out32 i64)) nil (attrs noguard no-tc)
+      "(routine \"rt_w1d_sha_final\" ((st ptr) (out32 i64)) -> () (attrs noguard no-tc) (let*
+      (($x2 tot (load i64 st 32) fill (and tot 63) sbuf (+ (ptr->i64 st) 40)) (sptr ptr (i64->ptr sbuf)))
+      (store i8 sptr fill (trunc i8 128)) ($x23 fill 1) ($x11 (> fill 56)
+      (if (< fill 64) (memset (i64->ptr (+ sbuf fill)) (trunc i8 0) (- 64 fill)))
+      (call-void \"rt_w1d_sha256_block\" st sbuf) (set! fill 0))
+      (if (< fill 56) (memset (i64->ptr (+ sbuf fill)) (trunc i8 0) (- 56 fill)))
+      (store i64 sptr 56 (bswap64 (shl tot 3))) (call-void \"rt_w1d_sha256_block\" st sbuf) (let
+      ((op ptr (i64->ptr out32))) (store i32 op 0 (bswap32 (load i32 st 0))) (store i32 op 4 (bswap32 (load i32 st 4)))
+      (store i32 op 8 (bswap32 (load i32 st 8))) (store i32 op 12 (bswap32 (load i32 st 12)))
+      (store i32 op 16 (bswap32 (load i32 st 16))) (store i32 op 20 (bswap32 (load i32 st 20)))
+      (store i32 op 24 (bswap32 (load i32 st 24))) (store i32 op 28 (bswap32 (load i32 st 28))))))")))
 
 ;; Part 2 of the Group F SHA-256/HMAC routine bundle assembled by xa-air-rt-w1d-crypto-routines:
 ;; `rt_sha256_raw` .. `rt_b_sha256` (2 routines), verbatim in template order.
@@ -1569,61 +1472,28 @@
         ($x13 (call "rt_w1d_code_rows_chk" c m_v st_v cnt_v out) (ret 0))
         ($x11 (> (sar (val->i64 m_v) 3) (shr ($x6 wl 3) 8)) (call-void "rt_prim_oob") (ret 0))
         (ret 1)))
-    (routine "rt_w1d_ham_run" (($x7 qp cp nb st cnt op))
-      ->
-      ()
-      (attrs noguard)
-      (let
-        ((o ptr (i64->ptr op)) ($x2 lim32 (and nb -32) lim8 (and nb -8) rp (+ cp (* st nb)) i 0))
-        (while (< i cnt)
-          ($x9 (j 0 d0 0 d1 0 d2 0 d3 0)
-            (while (< j lim32)
-              (let
-                ((q ptr (i64->ptr (+ qp j))) (r ptr (i64->ptr (+ rp j))))
-                ($x23 d0 (popcnt (xor (load i64 q 0) (load i64 r 0))))
-                ($x23 d1 (popcnt (xor (load i64 q 8) (load i64 r 8))))
-                ($x23 d2 (popcnt (xor (load i64 q 16) (load i64 r 16))))
-                ($x23 d3 (popcnt (xor (load i64 q 24) (load i64 r 24)))))
-              ($x23 j 32))
-            ($x9 (d (+ (+ d0 d1) (+ d2 d3)))
-              (while (< j lim8) ($x23 d (popcnt (xor ($x6 (+ qp j) 0) ($x6 (+ rp j) 0)))) (set! j (+ j 8)))
-              (while (< j nb)
-                ($x23 d (popcnt (xor ($x5 (i64->ptr (+ qp j)) 0) ($x5 (i64->ptr (+ rp j)) 0))))
-                (set! j (+ j 1)))
-              (storex f64 o i 8 0 (i64->f64 d))))
-          ($x23 rp nb)
-          (set! i (+ i 1)))
-        (ret)))
-    (routine "rt_w1d_adc_run" (($x7 cp m lp st cnt op))
-      ->
-      ()
-      (attrs noguard)
-      (let
-        ((o ptr (i64->ptr op)) (l ptr (i64->ptr lp)) ($x2 rp (+ cp (* st m)) i 0))
-        (while (< i cnt)
-          (let
-            ((r ptr (i64->ptr rp)) (j i64 0) (s0 f64 (f 0.0)) (s1 f64 (f 0.0)) (s2 f64 (f 0.0)) (s3 f64 (f 0.0)))
-            (while (<= (+ j 4) m)
-              ($x10 s0
-                (fadd s0 (loadx f64 l (+ (shl j 8) (zext i64 (loadx i8 r j 1 0))) 8 0))
-                s1
-                (fadd s1 (loadx f64 l (+ (shl (+ j 1) 8) (zext i64 (loadx i8 r (+ j 1) 1 0))) 8 0))
-                s2
-                (fadd s2 (loadx f64 l (+ (shl (+ j 2) 8) (zext i64 (loadx i8 r (+ j 2) 1 0))) 8 0))
-                s3
-                (fadd s3 (loadx f64 l (+ (shl (+ j 3) 8) (zext i64 (loadx i8 r (+ j 3) 1 0))) 8 0)))
-              (set! j (+ j 4)))
-            ($x15 (< j m) s0 (fadd s0 (loadx f64 l (+ (shl j 8) (zext i64 (loadx i8 r j 1 0))) 8 0)))
-            ($x15 (< (+ j 1) m)
-              s1
-              (fadd s1 (loadx f64 l (+ (shl (+ j 1) 8) (zext i64 (loadx i8 r (+ j 1) 1 0))) 8 0)))
-            ($x15 (< (+ j 2) m)
-              s2
-              (fadd s2 (loadx f64 l (+ (shl (+ j 2) 8) (zext i64 (loadx i8 r (+ j 2) 1 0))) 8 0)))
-            (storex f64 o i 8 0 (fadd (fadd s0 s1) (fadd s2 s3))))
-          ($x23 rp m)
-          (set! i (+ i 1)))
-        (ret)))))
+    (parse-s "rt_w1d_ham_run" (($x7 qp cp nb st cnt op)) nil (attrs noguard)
+      "(routine \"rt_w1d_ham_run\" (($x7 qp cp nb st cnt op)) -> () (attrs noguard) (let
+      ((o ptr (i64->ptr op)) ($x2 lim32 (and nb -32) lim8 (and nb -8) rp (+ cp (* st nb)) i 0)) (while (< i cnt)
+      ($x9 (j 0 d0 0 d1 0 d2 0 d3 0) (while (< j lim32) (let ((q ptr (i64->ptr (+ qp j))) (r ptr (i64->ptr (+ rp j))))
+      ($x23 d0 (popcnt (xor (load i64 q 0) (load i64 r 0)))) ($x23 d1 (popcnt (xor (load i64 q 8) (load i64 r 8))))
+      ($x23 d2 (popcnt (xor (load i64 q 16) (load i64 r 16)))) ($x23 d3 (popcnt (xor (load i64 q 24) (load i64 r 24)))))
+      ($x23 j 32)) ($x9 (d (+ (+ d0 d1) (+ d2 d3)))
+      (while (< j lim8) ($x23 d (popcnt (xor ($x6 (+ qp j) 0) ($x6 (+ rp j) 0)))) (set! j (+ j 8)))
+      (while (< j nb) ($x23 d (popcnt (xor ($x5 (i64->ptr (+ qp j)) 0) ($x5 (i64->ptr (+ rp j)) 0)))) (set! j (+ j 1)))
+      (storex f64 o i 8 0 (i64->f64 d)))) ($x23 rp nb) (set! i (+ i 1))) (ret)))")
+    (parse-s "rt_w1d_adc_run" (($x7 cp m lp st cnt op)) nil (attrs noguard)
+      "(routine \"rt_w1d_adc_run\" (($x7 cp m lp st cnt op)) -> () (attrs noguard) (let
+      ((o ptr (i64->ptr op)) (l ptr (i64->ptr lp)) ($x2 rp (+ cp (* st m)) i 0)) (while (< i cnt) (let
+      ((r ptr (i64->ptr rp)) (j i64 0) (s0 f64 (f 0.0)) (s1 f64 (f 0.0)) (s2 f64 (f 0.0)) (s3 f64 (f 0.0)))
+      (while (<= (+ j 4) m) ($x10 s0 (fadd s0 (loadx f64 l (+ (shl j 8) (zext i64 (loadx i8 r j 1 0))) 8 0)) s1
+      (fadd s1 (loadx f64 l (+ (shl (+ j 1) 8) (zext i64 (loadx i8 r (+ j 1) 1 0))) 8 0)) s2
+      (fadd s2 (loadx f64 l (+ (shl (+ j 2) 8) (zext i64 (loadx i8 r (+ j 2) 1 0))) 8 0)) s3
+      (fadd s3 (loadx f64 l (+ (shl (+ j 3) 8) (zext i64 (loadx i8 r (+ j 3) 1 0))) 8 0))) (set! j (+ j 4)))
+      ($x15 (< j m) s0 (fadd s0 (loadx f64 l (+ (shl j 8) (zext i64 (loadx i8 r j 1 0))) 8 0)))
+      ($x15 (< (+ j 1) m) s1 (fadd s1 (loadx f64 l (+ (shl (+ j 1) 8) (zext i64 (loadx i8 r (+ j 1) 1 0))) 8 0)))
+      ($x15 (< (+ j 2) m) s2 (fadd s2 (loadx f64 l (+ (shl (+ j 2) 8) (zext i64 (loadx i8 r (+ j 2) 1 0))) 8 0)))
+      (storex f64 o i 8 0 (fadd (fadd s0 s1) (fadd s2 s3)))) ($x23 rp m) (set! i (+ i 1))) (ret)))")))
 
 ;; Public code row scan builtins: copying (rt_b_*) and in-place FBIP (rt_fbip_*, unique out) forms.
 (def- xa-air-rt-w1d-code-scan-b ()
@@ -1686,30 +1556,17 @@
       (if (or (== a 0) (== b 0)) (ret 0))
       ($x14 (u> a (udiv 4611686018427387904 b)) 4611686018427387904)
       (ret (* a b)))
-    (routine "rt_w1d_u8_move" (($x7 d s n))
-      ->
-      ()
-      (attrs noguard)
-      (if (or (== d s) (== n 0)) (ret))
-      ($x11 (or (u<= (+ s n) d) (u<= (+ d n) s)) (memcpy (i64->ptr d) (i64->ptr s) n) (ret))
-      (if (u< d s)
-        ($x9 (gap (- s d) i 0)
-          (if (u>= gap 64)
-            (while (u< i n)
-              ($x9 (k (if (u< gap (- n i)) gap (- n i)))
-                (memcpy (i64->ptr (+ d i)) (i64->ptr (+ s i)) k)
-                (set! i (+ i k))))
-            (progn
-              (while (u<= (+ i 8) n) (store i64 (i64->ptr (+ d i)) 0 ($x6 (+ s i) 0)) (set! i (+ i 8)))
-              (while (u< i n) (store i8 (i64->ptr (+ d i)) 0 (load i8 (i64->ptr (+ s i)) 0)) (set! i (+ i 1))))))
-        ($x9 (gap (- d s) j n)
-          (if (u>= gap 64)
-            (while (u> j 0)
-              ($x9 (k (if (u< gap j) gap j)) ($x24 j k) (memcpy (i64->ptr (+ d j)) (i64->ptr (+ s j)) k)))
-            (progn
-              (while (u>= j 8) ($x24 j 8) (store i64 (i64->ptr (+ d j)) 0 ($x6 (+ s j) 0)))
-              (while (u> j 0) (set! j (- j 1)) (store i8 (i64->ptr (+ d j)) 0 (load i8 (i64->ptr (+ s j)) 0)))))))
-      (ret))
+    (parse-s "rt_w1d_u8_move" (($x7 d s n)) nil (attrs noguard)
+      "(routine \"rt_w1d_u8_move\" (($x7 d s n)) -> () (attrs noguard) (if (or (== d s) (== n 0)) (ret))
+      ($x11 (or (u<= (+ s n) d) (u<= (+ d n) s)) (memcpy (i64->ptr d) (i64->ptr s) n) (ret)) (if (u< d s)
+      ($x9 (gap (- s d) i 0) (if (u>= gap 64) (while (u< i n)
+      ($x9 (k (if (u< gap (- n i)) gap (- n i))) (memcpy (i64->ptr (+ d i)) (i64->ptr (+ s i)) k) (set! i (+ i k))))
+      (progn (while (u<= (+ i 8) n) (store i64 (i64->ptr (+ d i)) 0 ($x6 (+ s i) 0)) (set! i (+ i 8)))
+      (while (u< i n) (store i8 (i64->ptr (+ d i)) 0 (load i8 (i64->ptr (+ s i)) 0)) (set! i (+ i 1))))))
+      ($x9 (gap (- d s) j n) (if (u>= gap 64)
+      (while (u> j 0) ($x9 (k (if (u< gap j) gap j)) ($x24 j k) (memcpy (i64->ptr (+ d j)) (i64->ptr (+ s j)) k)))
+      (progn (while (u>= j 8) ($x24 j 8) (store i64 (i64->ptr (+ d j)) 0 ($x6 (+ s j) 0)))
+      (while (u> j 0) (set! j (- j 1)) (store i8 (i64->ptr (+ d j)) 0 (load i8 (i64->ptr (+ s j)) 0))))))) (ret))")
     (routine "rt_w1d_blit2d_rows" (($x7 dp dst sp sst w rows))
       ->
       ()
@@ -1876,6 +1733,8 @@
 ;;; ----------------------------------------------------------------------------
 
 ;; Diversity-pruning neighbor selection (the HNSW/NSG/Vamana heuristic) and its builtin forms.
+;; Raw bundle contract: returned entries may include unexpanded `(parse-s ...)` shells; callers must pass the list
+;; through `xa-air-rt-w1n-expand-list` (eager) or `xa-air-rt-w1n-lazy-list` (lazy) before AIR lowering.
 (def xa-air-rt-w1d-rng ()
   '(
     ;; Checks of (f32-vec-rng-select g ob mt s b qadd fl dim rs mc): g an i32-vec with ob >= 0 and ob + mt < len(g),
@@ -1933,48 +1792,25 @@
     ;; w*<x, y> over rows of dim+1 lanes (vector, weighted norm n): (w, c_x) = (2, n_x) for L2, (1, 1) cosine, (1, 0)
     ;; inner product, rows rs lanes apart. Kept ids go to g[ob+1..], their count to g[ob]. Returns 0 after raising on a
     ;; bad row.
-    (routine "rt_w1d_rng_run" ((wg i64) (ob i64) (mt i64) (ws i64) (b i64) (qadd f64) (wf i64) (dim i64) (rs i64) (mc i64))
-        -> (i64)
-      (let* ((sp ptr (i64->ptr (+ ws 11)))
-             (k i64 (f64->i64 (loadx f64 sp b 8 0)))
-             (rp ptr (i64->ptr (+ (+ ws 11) (shl (+ b 4) 3))))
-             (gp ptr (i64->ptr (+ wg 11)))
-             (fp i64 (+ wf 11))
-             (nf i64 (load i64 (i64->ptr wf) 3))
-             (mx0 i64 (udiv (- nf (+ dim 1)) rs))
-             (maxx i64 (if (> mx0 2147483647) 2147483647 mx0))
-             (rb4 i64 (shl rs 2))
-             (wgt f64 (if (== mc 0) (f 2.0) (f 1.0)))
-             (buf ptr (alloca 4096))
-             (nbuf ptr (alloca 4096))
-             (nsel i64 0)
-             (i i64 0))
-        (while (and (< i k) (< nsel mt))
-          (let ((key f64 (loadx f64 rp i 16 0)))
-            (if (f< key (f 1.0e299))
-              (let* ((xf f64 (loadx f64 rp i 16 8))
-                     (x i64 (f64->i64 xf))
-                     (dq f64 (fadd key qadd))
-                     (keep i64 1))
-                (if (or (!= (f64->bits (i64->f64 x)) (f64->bits xf)) (< x 0) (> x maxx))
-                  (progn (call-void "rt_prim_oob") (ret 0)))
-                ;; The norm lane of x is read once here and cached in nbuf when x is kept, so the inner loop never
-                ;; touches the (often uncached) norm line of a kept row again.
-                (let ((nx f64 (f32->f64 (load f32 (i64->ptr (+ fp (+ (* x rb4) (shl dim 2)))) 0))))
-                  (if (> nsel 0)
-                    (let ((cx f64 (if (== mc 0) nx (if (== mc 1) (f 1.0) (f 0.0)))))
-                      (call-void "rt_w1d_f32_dots" (+ fp (* x rb4)) fp dim rs (+ (ptr->i64 gp) (shl (+ ob 1) 2)) 0 nsel
-                        (ptr->i64 buf))
-                      (set! keep (call "rt_w1d_rng_keep" (ptr->i64 buf) (ptr->i64 nbuf) nsel cx wgt dq))))
-                  (if (!= keep 0) (storex f64 nbuf nsel 8 0 nx)))
-                (if (!= keep 0)
-                  (progn
-                    (storex i32 gp (+ (+ ob 1) nsel) 4 0 (trunc i32 x))
-                    (set! nsel (+ nsel 1))))
-                (set! i (+ i 1)))
-              (set! i k))))
-        (storex i32 gp ob 4 0 (trunc i32 nsel))
-        (ret 1)))
+    (parse-s "rt_w1d_rng_run"
+      ((wg i64) (ob i64) (mt i64) (ws i64) (b i64) (qadd f64) (wf i64) (dim i64) (rs i64) (mc i64)) (i64) nil
+      "(routine \"rt_w1d_rng_run\"
+      ((wg i64) (ob i64) (mt i64) (ws i64) (b i64) (qadd f64) (wf i64) (dim i64) (rs i64) (mc i64)) -> (i64)
+      (let* ((sp ptr (i64->ptr (+ ws 11))) (k i64 (f64->i64 (loadx f64 sp b 8 0)))
+      (rp ptr (i64->ptr (+ (+ ws 11) (shl (+ b 4) 3)))) (gp ptr (i64->ptr (+ wg 11))) (fp i64 (+ wf 11))
+      (nf i64 (load i64 (i64->ptr wf) 3)) (mx0 i64 (udiv (- nf (+ dim 1)) rs))
+      (maxx i64 (if (> mx0 2147483647) 2147483647 mx0)) (rb4 i64 (shl rs 2)) (wgt f64 (if (== mc 0) (f 2.0) (f 1.0)))
+      (buf ptr (alloca 4096)) (nbuf ptr (alloca 4096)) (nsel i64 0) (i i64 0)) (while (and (< i k) (< nsel mt))
+      (let ((key f64 (loadx f64 rp i 16 0))) (if (f< key (f 1.0e299)) (let*
+      ((xf f64 (loadx f64 rp i 16 8)) (x i64 (f64->i64 xf)) (dq f64 (fadd key qadd)) (keep i64 1)) (if
+      (or (!= (f64->bits (i64->f64 x)) (f64->bits xf)) (< x 0) (> x maxx)) (progn (call-void \"rt_prim_oob\") (ret 0)))
+      (let ((nx f64 (f32->f64 (load f32 (i64->ptr (+ fp (+ (* x rb4) (shl dim 2)))) 0)))) (if (> nsel 0) (let
+      ((cx f64 (if (== mc 0) nx (if (== mc 1) (f 1.0) (f 0.0))))) (call-void \"rt_w1d_f32_dots\" (+ fp (* x rb4)) fp dim
+      rs (+ (ptr->i64 gp) (shl (+ ob 1) 2)) 0 nsel (ptr->i64 buf))
+      (set! keep (call \"rt_w1d_rng_keep\" (ptr->i64 buf) (ptr->i64 nbuf) nsel cx wgt dq))))
+      (if (!= keep 0) (storex f64 nbuf nsel 8 0 nx)))
+      (if (!= keep 0) (progn (storex i32 gp (+ (+ ob 1) nsel) 4 0 (trunc i32 x)) (set! nsel (+ nsel 1))))
+      (set! i (+ i 1))) (set! i k)))) (storex i32 gp ob 4 0 (trunc i32 nsel)) (ret 1)))")
 
     ;; (f32-vec-rng-select g ob mt s b qadd fl dim rs mc) on a fresh copy of g.
     (routine "rt_b_f32_vec_rng_select" ((g val) (ob_v val) (mt_v val) (s val) (b_v val) (qadd val) (fl val) (dim_v val)
@@ -2012,6 +1848,8 @@
 
 ;; `rt_fbip_strbuf_to_str`, which AIR lowering selects for the `strbuf-to-str` of a uniquely owned builder that is dead
 ;; after the call (xa-air-sbf-fn turns every other site back into the copying `rt_b_strbuf_to_str`).
+;; Raw bundle contract: returned entries may include unexpanded `(parse-s ...)` shells; callers must pass the list
+;; through `xa-air-rt-w1n-expand-list` (eager) or `xa-air-rt-w1n-lazy-list` (lazy) before AIR lowering.
 (def xa-air-rt-w1d-strbuf-freeze-routines ()
   '(
     ;; Retag the consumed builder's block [header n cap bytes ...] in place as an 8-byte pointer-free filler, the
@@ -2025,42 +1863,21 @@
     ;; change, so no write barrier is needed, and the block's start keeps a valid header for whole-object remembered-set
     ;; entries.
     ;; Cold old-gen fallback for rt_fbip_strbuf_to_str so the common young-nursery freeze stays 100% frameless.
-    (routine "rt_w1d_fbip_strbuf_to_str_old" ((sb val)) -> (val)
-      (attrs noguard)
-      (let* ((w i64 (val->i64 sb))
-             (mode i64 (tc-load sandbox))
-             (p ptr (i64->ptr w))
-             (hdr i64 (load i64 p -5))
-             (n i64 (load i64 p 3))
-             (wa i64 (and n -8))
-             (obj i64 (- w 5))
-             (end i64 (+ obj (shr hdr 8)))
-             (send i64 (+ obj (+ wa 32)))
-             (ab i64 (tc-load arena-base)))
-        (if (and (or (== mode 0) (== mode 3))
-                 (u>= obj (tc-load old-start)) (u< obj (tc-load old-bump)))
-          (let ((old_ok i64 0))
-            (if (and (== ab 0) (== (tc-load arena-depth) 0))
-              (set! old_ok 1)
-              (let ((ep i64 (tc-load arena-epoch)))
-                (if (and (!= ep 0) (u>= (- end obj) (+ (load i64 p 11) 33))
-                         (== (load i64 (i64->ptr (- end 8)) 0) ep))
-                  (set! old_ok 1))))
-            (if (!= old_ok 0)
-              (let ((tail i64 (- end send))
-                    (at_ob i64 (if (and (== end (tc-load old-bump))
-                                        (or (!= (and (tc-load old-alt-start) 1) 0) (== (tc-load non-main) 2)))
-                                 1 0)))
-                (if (and (== at_ob 0) (u> tail 4096) (u< n tail)) (tailcall "rt_b_strbuf_to_str" sb))
-                (store i64 p (+ wa 19) (and (load i64 p (+ wa 19)) (- (shl 1 (shl (and n 7) 3)) 1)))
-                (store i64 p 11 n)
-                (store i64 p 3 (or (shl (+ wa 24) 8) 16))
-                (store i64 p -5 2064)
-                (if (!= at_ob 0)
-                  (tc-store old-bump send)
-                  (if (!= tail 0) (store i64 (i64->ptr send) 0 (or (shl tail 8) 16))))
-                (ret (i64->val (+ w 5)))))))
-        (tailcall "rt_b_strbuf_to_str" sb)))
+    (parse-s "rt_w1d_fbip_strbuf_to_str_old" ((sb val)) (val) (attrs noguard)
+      "(routine \"rt_w1d_fbip_strbuf_to_str_old\" ((sb val)) -> (val) (attrs noguard) (let*
+      ((w i64 (val->i64 sb)) (mode i64 (tc-load sandbox)) (p ptr (i64->ptr w)) (hdr i64 (load i64 p -5))
+      (n i64 (load i64 p 3)) (wa i64 (and n -8)) (obj i64 (- w 5)) (end i64 (+ obj (shr hdr 8)))
+      (send i64 (+ obj (+ wa 32))) (ab i64 (tc-load arena-base))) (if
+      (and (or (== mode 0) (== mode 3)) (u>= obj (tc-load old-start)) (u< obj (tc-load old-bump))) (let ((old_ok i64 0))
+      (if (and (== ab 0) (== (tc-load arena-depth) 0)) (set! old_ok 1) (let ((ep i64 (tc-load arena-epoch))) (if
+      (and (!= ep 0) (u>= (- end obj) (+ (load i64 p 11) 33)) (== (load i64 (i64->ptr (- end 8)) 0) ep))
+      (set! old_ok 1)))) (if (!= old_ok 0) (let ((tail i64 (- end send)) (at_ob i64
+      (if (and (== end (tc-load old-bump)) (or (!= (and (tc-load old-alt-start) 1) 0) (== (tc-load non-main) 2))) 1 0)))
+      (if (and (== at_ob 0) (u> tail 4096) (u< n tail)) (tailcall \"rt_b_strbuf_to_str\" sb))
+      (store i64 p (+ wa 19) (and (load i64 p (+ wa 19)) (- (shl 1 (shl (and n 7) 3)) 1))) (store i64 p 11 n)
+      (store i64 p 3 (or (shl (+ wa 24) 8) 16)) (store i64 p -5 2064)
+      (if (!= at_ob 0) (tc-store old-bump send) (if (!= tail 0) (store i64 (i64->ptr send) 0 (or (shl tail 8) 16))))
+      (ret (i64->val (+ w 5))))))) (tailcall \"rt_b_strbuf_to_str\" sb)))")
 
     ;; Frameless young-nursery in-place strbuf freeze; old-gen/arena-old builders tailcall rt_w1d_fbip_strbuf_to_str_old.
     ;; Retires end/tail and header writes before masking the trailing NUL word at send - 8 so peak live GPRs <= 6.
