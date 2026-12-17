@@ -408,85 +408,123 @@
   (def- dummy-table-cols ((nm str) (cns (pvec str))) -> c/DwTable
     (c/dw-table-from-stripes (s/make-dwschema nm (dummy-cols-lp cns 0 (pvec-len cns) (pvec-empty)) (pvec-empty) 0) (pvec-empty)))
 
-  (def- win-out-names ((specs (pvec p/DwWinSpec)) (i i64) (n i64) (acc (pvec str))) -> (pvec str)
-    (if (fx>= i n) acc (win-out-names specs (fx+ i 1) n (pvec-push acc (p/dwwinspec-alias (pvec-ref specs i))))))
+  ;; Append window output column aliases onto cols and ucols in O(|specs|) via persistent pvec-push.
+  (def- push-win-cols ((specs (pvec p/DwWinSpec)) (i i64) (n i64)
+                       (cols (pvec str)) (ucols (pvec ColRef))) -> (pair (pvec str) (pvec ColRef))
+    (if (fx>= i n) (cons cols ucols)
+      (let ((al (p/dwwinspec-alias (pvec-ref specs i))))
+        (push-win-cols specs (fx+ i 1) n (pvec-push cols al) (pvec-push ucols (make-colref "" al))))))
 
-  ;; Pick a unique output alias base_k not present in used (case-insensitive).
-  (def- disambig-name ((base str) (used (map str bool)) (k i64)) -> str
-    (let ((cand (cat base "_" (str k))))
-      (if (map-has used (string-downcase cand)) (disambig-name base used (fx+ k 1)) cand)))
+  ;; Return true iff two string pvecs have identical elements over [i..n).
+  (def- pvec-str-eq-lp ((a (pvec str)) (b (pvec str)) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((equal (pvec-ref a i) (pvec-ref b i)) (pvec-str-eq-lp a b (fx+ i 1) n))
+      (t nil)))
 
-  ;; Deduplicate column names into acc, appending _1/_2/... on collision and updating used.
+  ;; Render a parenthesized CTE column list " (c0, c1, ...)" with quoted identifiers.
+  (def- render-cte-cols-lp ((cns (pvec str)) (i i64) (n i64) (acc (list str))) -> (res/Result str s/DwErr)
+    (if (fx>= i n) (res/Ok (cat " (" (bytes-concat (reverse acc)) ")"))
+      (match (sql-quote-ident (pvec-ref cns i))
+        ((res/Err e) (res/Err e))
+        ((res/Ok qn)
+         (render-cte-cols-lp cns (fx+ i 1) n (cons (cat (if (fx> i 0) ", " "") qn) acc))))))
+
+  ;; Pick a unique output alias base_k not present in used (case-insensitive), returning (pair alias next-k).
+  (def- disambig-name ((base str) (lo str) (used (map str bool)) (k i64)) -> (pair str i64)
+    (let ((cand-lo (cat lo "_" (str k))))
+      (if (map-has used cand-lo)
+        (disambig-name base lo used (fx+ k 1))
+        (cons (cat base "_" (str k)) (fx+ k 1)))))
+
+  ;; State for amortized O(C) column-name deduplication across join outputs.
+  (struct DedupSt
+    (acc (pvec str))
+    (used (map str bool))
+    (next-k (map str i64)))
+
+  ;; Deduplicate column names into acc, appending _1/_2/... on collision in amortized O(N).
   (def- dedup-names-lp ((src (pvec str)) (i i64) (n i64) (used (map str bool))
-                        (acc (pvec str))) -> (pair (pvec str) (map str bool))
-    (if (fx>= i n) (cons acc used)
+                        (next-k (map str i64)) (acc (pvec str))) -> DedupSt
+    (if (fx>= i n) (make-dedupst acc used next-k)
       (let* ((raw (pvec-ref src i))
-             (lo (string-downcase raw))
-             (out (if (map-has used lo) (disambig-name raw used 1) raw)))
-        (dedup-names-lp src (fx+ i 1) n (map-put used (string-downcase out) t) (pvec-push acc out)))))
+             (lo (string-downcase raw)))
+        (if (not (map-has used lo))
+          (dedup-names-lp src (fx+ i 1) n (map-put used lo t) next-k (pvec-push acc raw))
+          (let* ((k0 (map-get next-k lo))
+                 (pr (disambig-name raw lo used (if (null k0) 1 k0)))
+                 (out (car pr))
+                 (nk (cdr pr)))
+            (dedup-names-lp src (fx+ i 1) n
+                            (map-put used (cat lo "_" (str (fx- nk 1))) t)
+                            (map-put next-k lo nk)
+                            (pvec-push acc out)))))))
 
   ;; Compute unique output column names for inner/left joins matching the explicit aliased select list.
   (def- join-out-names ((lcs (pvec str)) (rcs (pvec str))) -> (pvec str)
-    (let* ((p1 (dedup-names-lp lcs 0 (pvec-len lcs) (make-map) (pvec-empty)))
-           (p2 (dedup-names-lp rcs 0 (pvec-len rcs) (cdr p1) (car p1))))
-      (car p2)))
+    (let* ((s1 (dedup-names-lp lcs 0 (pvec-len lcs) (make-map) (make-map) (pvec-empty)))
+           (s2 (dedup-names-lp rcs 0 (pvec-len rcs) (dedupst-used s1) (dedupst-next-k s1) (dedupst-acc s1))))
+      (dedupst-acc s2)))
 
-  ;; Explicit continuation frames for O(1)-stack plan-out-cols traversal (Wasm32 --wasm-compact safe).
-  (data PocFrame
-    (PocAgg (gcs (pvec i64)) (aggs (pvec p/DwAggSpec)))
-    (PocJoinR (tabs (map str c/DwTable)) (r p/DwPlan))
-    (PocJoinFin (lc (pvec str)))
-    (PocWin (specs (pvec p/DwWinSpec))))
+  ;; O(1) SQL fragment rope avoiding O(D^2) string copying across nested plan subqueries.
+  (data SqlRope
+    (SrStr (s str))
+    (SrCat (l SqlRope) (r SqlRope)))
 
-  ;; Strictly self-tail-recursive output column-name resolver over nested DwPlan trees.
-  (def- plan-out-cols-lp ((tabs (map str c/DwTable)) (cur (? p/DwPlan)) (done (? (pvec str)))
-                          (frames (list PocFrame))) -> (res/Result (pvec str) s/DwErr)
-    (if (not (null cur))
-      (match cur
-        ((p/PlanScan tn proj _)
-         (let ((all-cs (cols-from-table tabs tn)))
-           (if (fx= (pvec-len proj) 0)
-             (plan-out-cols-lp tabs nil all-cs frames)
-             (match (proj-cols-names all-cs proj 0 (pvec-len proj) (pvec-empty))
-               ((res/Err e) (res/Err e))
-               ((res/Ok cs) (plan-out-cols-lp tabs nil cs frames))))))
-        ((p/PlanFilter inp _) (plan-out-cols-lp tabs inp nil frames))
-        ((p/PlanProject _ _ nms) (plan-out-cols-lp tabs nil nms frames))
-        ((p/PlanHashAgg inp gcs aggs) (plan-out-cols-lp tabs inp nil (cons (PocAgg gcs aggs) frames)))
-        ((p/PlanHashJoin jk l r _ _ _ _)
-         (match jk
-           ((p/JoinSemi) (plan-out-cols-lp tabs l nil frames))
-           ((p/JoinAnti) (plan-out-cols-lp tabs l nil frames))
-           ((p/JoinNullAwareAnti) (plan-out-cols-lp tabs l nil frames))
-           (_ (plan-out-cols-lp tabs l nil (cons (PocJoinR tabs r) frames)))))
-        ((p/PlanTopN inp _ _ _) (plan-out-cols-lp tabs inp nil frames))
-        ((p/PlanSort inp _) (plan-out-cols-lp tabs inp nil frames))
-        ((p/PlanLimit inp _ _) (plan-out-cols-lp tabs inp nil frames))
-        ((p/PlanDistinct inp) (plan-out-cols-lp tabs inp nil frames))
-        ((p/PlanSetOp _ l _) (plan-out-cols-lp tabs l nil frames))
-        ((p/PlanWindow inp specs) (plan-out-cols-lp tabs inp nil (cons (PocWin specs) frames)))
-        ((p/PlanWith nm cns _ body) (plan-out-cols-lp (map-put tabs nm (dummy-table-cols nm cns)) body nil frames))
-        (_ (plan-out-cols-lp tabs nil (pvec-empty) frames)))
-      (let ((cs (if (null done) (pvec-empty) done)))
-        (if (null frames)
-          (res/Ok cs)
-          (let ((rest (cdr frames)))
-            (match (car frames)
-              ((PocAgg gcs aggs)
-               (match (agg-out-names cs gcs aggs 0 (pvec-len gcs) 0 (pvec-len aggs) (pvec-empty))
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok acs) (plan-out-cols-lp tabs nil acs rest))))
-              ((PocJoinR jtabs r) (plan-out-cols-lp jtabs r nil (cons (PocJoinFin cs) rest)))
-              ((PocJoinFin lc) (plan-out-cols-lp tabs nil (join-out-names lc cs) rest))
-              ((PocWin specs)
-               (plan-out-cols-lp tabs nil (concat-pvec cs (win-out-names specs 0 (pvec-len specs) (pvec-empty)) 0) rest))))))))
+  ;; Bottom-up plan output carrying O(1) SQL rope, resolved column names + cached ColRefs, and bind-param state.
+  (struct PlanOut
+    (rope SqlRope)
+    (cols (pvec str))
+    (ucols (pvec ColRef))
+    (next-idx i64)
+    (params (list s/DwVal)))
 
-  ;; Compute output column names of a DwPlan in O(1) stack; fails closed on OOB column references.
-  (def- plan-out-cols ((tabs (map str c/DwTable)) (pl p/DwPlan)) -> (res/Result (pvec str) s/DwErr)
-    (plan-out-cols-lp tabs pl nil nil))
+  ;; Concatenate two SqlRopes in O(1).
+  (def- sr-cat ((a SqlRope) (b SqlRope)) -> SqlRope
+    (SrCat a b))
 
-  (def- concat-pvec ((a (pvec str)) (b (pvec str)) (i i64)) -> (pvec str)
-    (if (fx>= i (pvec-len b)) a (concat-pvec (pvec-push a (pvec-ref b i)) b (fx+ i 1))))
+  ;; Wrap rope r with literal prefix and suffix in O(1).
+  (def- sr-wrap ((pre str) (r SqlRope) (suf str)) -> SqlRope
+    (SrCat (SrStr pre) (SrCat r (SrStr suf))))
+
+  ;; Concatenate a reversed list of SqlRopes left-to-right into one rope in O(K).
+  (def- sr-cat-rev ((rs (list SqlRope)) (acc (? SqlRope))) -> SqlRope
+    (if (null rs)
+      (if (null acc) (SrStr "") acc)
+      (let ((cur (car rs)))
+        (sr-cat-rev (cdr rs) (if (null acc) cur (SrCat cur acc))))))
+
+  ;; Iterative O(1)-stack traversal pushing all SqlRope leaf strings onto rev-acc in O(N).
+  (def- sr-collect-lp ((stk (list SqlRope)) (rev-acc (list str))) -> (list str)
+    (if (null stk)
+      rev-acc
+      (let ((rest (cdr stk)))
+        (match (car stk)
+          ((SrStr s) (sr-collect-lp rest (if (fx= (len s) 0) rev-acc (cons s rev-acc))))
+          ((SrCat l r) (sr-collect-lp (cons l (cons r rest)) rev-acc))))))
+
+  ;; Flatten a SqlRope into one string in O(N) time and O(1) call stack.
+  (def- sr-to-str ((r SqlRope)) -> str
+    (bytes-concat (reverse (sr-collect-lp (list r) nil))))
+
+  ;; Build synthetic column names, unqualified ColRefs, and SELECT list for PlanEmpty(n) (1 <= n <= 4096).
+  (def- empty-cols-lp ((i i64) (n i64) (cols (pvec str)) (ucols (pvec ColRef))
+                       (frags (list str))) -> (tuple (pvec str) (pvec ColRef) str)
+    (if (fx>= i n)
+      (vec cols ucols (bytes-concat (reverse (cons " WHERE FALSE" frags))))
+      (let ((nm (cat "_e" (str i))))
+        (empty-cols-lp (fx+ i 1) n (pvec-push cols nm) (pvec-push ucols (make-colref "" nm))
+                       (cons (cat (if (fx> i 0) ", " "SELECT ") "NULL AS " nm) frags)))))
+
+  ;; Render a PlanEmpty(n) leaf node (fail-closed above 4096 and on PostgreSQL where untyped NULL resolves to text).
+  (def- render-empty-leaf ((d SqlDialect) (n i64) (idx i64) (ps (list s/DwVal))) -> (res/Result PlanOut s/DwErr)
+    (cond
+      ((fx> n 4096) (res/Err (s/DwErrCorrupt "sql_render: PlanEmpty column count exceeds limit")))
+      ((match d ((DialectPostgres) t) (_ nil))
+       (res/Err (s/DwErrUnsupported "sql_render: PostgreSQL export does not support untyped PlanEmpty")))
+      ((fx<= n 0) (res/Ok (make-planout (SrStr "SELECT 1 WHERE FALSE") (pvec-empty) (pvec-empty) idx ps)))
+      (t (let ((t3 (empty-cols-lp 0 n (pvec-empty) (pvec-empty) nil)))
+           (res/Ok (make-planout (SrStr (vec-ref t3 2)) (vec-ref t3 0) (vec-ref t3 1) idx ps))))))
 
   ;; Compute output column names of PlanHashAgg; fails closed on OOB group column index.
   (def- agg-out-names ((ics (pvec str)) (gcs (pvec i64)) (aggs (pvec p/DwAggSpec))
@@ -593,9 +631,9 @@
             (render-join-side-sel pfx src out out-off (fx+ i 1) n t
                                   (cons (cat (if has-prev ", " "") pfx qs " AS " qo) acc))))))))
 
-  ;; Render explicit aliased SELECT list for inner/left joins matching join-out-names.
-  (def- render-join-select ((lcs (pvec str)) (rcs (pvec str))) -> (res/Result str s/DwErr)
-    (let ((out (join-out-names lcs rcs)) (nl (pvec-len lcs)) (nr (pvec-len rcs)))
+  ;; Render explicit aliased SELECT list for inner/left joins using precomputed deduplicated output names `out`.
+  (def- render-join-select ((lcs (pvec str)) (rcs (pvec str)) (out (pvec str))) -> (res/Result str s/DwErr)
+    (let ((nl (pvec-len lcs)) (nr (pvec-len rcs)))
       (if (and (fx= nl 0) (fx= nr 0))
         (res/Ok "*")
         (match (render-join-side-sel "_l." lcs out 0 0 nl nil nil)
@@ -676,164 +714,164 @@
           (_ (cat " LIMIT ALL" off-s)))
         (cat " LIMIT " (str cl) off-s))))
 
-  ;; Finalize SQL for a PlanHashJoin once both child RenderSt values (sl, sr) have been rendered.
-  (def- finish-hash-join ((d SqlDialect) (tabs (map str c/DwTable)) (jk p/DwJoinKind)
-                          (l p/DwPlan) (r p/DwPlan) (lk (pvec i64)) (rk (pvec i64)) (resid (? p/DwPred))
-                          (sl RenderSt) (sr RenderSt)) -> (res/Result RenderSt s/DwErr)
-    (match (plan-out-cols tabs l)
-      ((res/Err e) (res/Err e))
-      ((res/Ok lcs)
-       (match (plan-out-cols tabs r)
-         ((res/Err e) (res/Err e))
-         ((res/Ok rcs)
-          (match (render-join-keys (unqual-cols lcs) (unqual-cols rcs) lk rk 0 (pvec-len lk) nil)
-            ((res/Err e) (res/Err e))
-            ((res/Ok on-eq)
-             (let ((ex-res (if (null resid)
-                             (res/Ok (make-renderst on-eq (renderst-next-idx sr) (renderst-params sr)))
-                             (match (render-pred d (qual-join-cols lcs rcs) resid (renderst-next-idx sr) (renderst-params sr))
-                               ((res/Err e) (res/Err e))
-                               ((res/Ok sres) (res/Ok (make-renderst (cat "(" on-eq " AND " (renderst-sql sres) ")")
-                                                                     (renderst-next-idx sres) (renderst-params sres))))))))
-               (match ex-res
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok cond-st)
-                  (match jk
-                    ((p/JoinSemi)
-                     (res/Ok (make-renderst (cat "SELECT _l.* FROM (" (renderst-sql sl) ") AS _l WHERE EXISTS (SELECT 1 FROM ("
-                                                 (renderst-sql sr) ") AS _r WHERE " (renderst-sql cond-st) ")")
-                                            (renderst-next-idx cond-st) (renderst-params cond-st))))
-                    ((p/JoinAnti)
-                     (res/Ok (make-renderst (cat "SELECT _l.* FROM (" (renderst-sql sl) ") AS _l WHERE NOT EXISTS (SELECT 1 FROM ("
-                                                 (renderst-sql sr) ") AS _r WHERE " (renderst-sql cond-st) ")")
-                                            (renderst-next-idx cond-st) (renderst-params cond-st))))
-                    (_
-                     (match (render-join-select lcs rcs)
+  ;; Finalize SQL for a PlanHashJoin once both child PlanOut values (sl, sr) have been rendered (O(1) rope + cached ucols).
+  (def- finish-hash-join ((d SqlDialect) (jk p/DwJoinKind)
+                          (lk (pvec i64)) (rk (pvec i64)) (resid (? p/DwPred))
+                          (sl PlanOut) (sr PlanOut)) -> (res/Result PlanOut s/DwErr)
+    (let ((lcs (planout-cols sl)) (rcs (planout-cols sr)))
+      (match (render-join-keys (planout-ucols sl) (planout-ucols sr) lk rk 0 (pvec-len lk) nil)
+        ((res/Err e) (res/Err e))
+        ((res/Ok on-eq)
+         (let ((ex-res (if (null resid)
+                         (res/Ok (make-renderst on-eq (planout-next-idx sr) (planout-params sr)))
+                         (match (render-pred d (qual-join-cols lcs rcs) resid (planout-next-idx sr) (planout-params sr))
+                           ((res/Err e) (res/Err e))
+                           ((res/Ok sres) (res/Ok (make-renderst (cat "(" on-eq " AND " (renderst-sql sres) ")")
+                                                                 (renderst-next-idx sres) (renderst-params sres))))))))
+           (match ex-res
+             ((res/Err e) (res/Err e))
+             ((res/Ok cond-st)
+              (let ((c-sql (renderst-sql cond-st))
+                    (c-idx (renderst-next-idx cond-st))
+                    (c-ps (renderst-params cond-st)))
+                (match jk
+                  ((p/JoinSemi)
+                   (res/Ok (make-planout
+                             (sr-cat (sr-wrap "SELECT _l.* FROM (" (planout-rope sl) ") AS _l WHERE EXISTS (SELECT 1 FROM (")
+                                     (sr-cat (planout-rope sr) (SrStr (cat ") AS _r WHERE " c-sql ")"))))
+                             lcs (planout-ucols sl) c-idx c-ps)))
+                  ((p/JoinAnti)
+                   (res/Ok (make-planout
+                             (sr-cat (sr-wrap "SELECT _l.* FROM (" (planout-rope sl) ") AS _l WHERE NOT EXISTS (SELECT 1 FROM (")
+                                     (sr-cat (planout-rope sr) (SrStr (cat ") AS _r WHERE " c-sql ")"))))
+                             lcs (planout-ucols sl) c-idx c-ps)))
+                  (_
+                   (let ((jout (join-out-names lcs rcs)))
+                     (match (render-join-select lcs rcs jout)
                        ((res/Err e) (res/Err e))
                        ((res/Ok jsel)
                         (let ((jkw (match jk ((p/JoinLeft) "LEFT JOIN") (_ "INNER JOIN"))))
-                          (res/Ok (make-renderst (cat "SELECT " jsel " FROM (" (renderst-sql sl) ") AS _l " jkw " (" (renderst-sql sr)
-                                                      ") AS _r ON " (renderst-sql cond-st))
-                                                 (renderst-next-idx cond-st) (renderst-params cond-st))))))))))))))))))
+                          (res/Ok (make-planout
+                                    (sr-cat (sr-wrap (cat "SELECT " jsel " FROM (") (planout-rope sl) (cat ") AS _l " jkw " ("))
+                                            (sr-cat (planout-rope sr) (SrStr (cat ") AS _r ON " c-sql))))
+                                    jout (unqual-cols jout) c-idx c-ps))))))))))))))))
 
-  ;; Render a PlanScan leaf node directly without recursion.
+  ;; Render a PlanScan leaf node directly without recursion, returning SQL rope and cached output ColRefs.
   (def- render-scan-leaf ((d SqlDialect) (tabs (map str c/DwTable)) (tn str) (proj (pvec i64))
-                          (pp (? p/DwPred)) (idx i64) (ps (list s/DwVal))) -> (res/Result RenderSt s/DwErr)
+                          (pp (? p/DwPred)) (idx i64) (ps (list s/DwVal))) -> (res/Result PlanOut s/DwErr)
     (match (sql-quote-ident tn)
       ((res/Err e) (res/Err e))
       ((res/Ok qt)
-       (let ((all-cs (unqual-cols (cols-from-table tabs tn))))
+       (let* ((raw-cs (cols-from-table tabs tn))
+              (all-cs (unqual-cols raw-cs)))
          (match (render-scan-proj all-cs proj 0 (pvec-len proj) nil)
            ((res/Err e) (res/Err e))
            ((res/Ok psel)
-            (if (null pp)
-              (res/Ok (make-renderst (cat "SELECT " psel " FROM " qt) idx ps))
-              (match (render-pred d all-cs pp idx ps)
+            (let ((out-res (if (fx= (pvec-len proj) 0)
+                             (res/Ok (cons raw-cs all-cs))
+                             (match (proj-cols-names raw-cs proj 0 (pvec-len proj) (pvec-empty))
+                               ((res/Err e) (res/Err e))
+                               ((res/Ok ocs) (res/Ok (cons ocs (unqual-cols ocs))))))))
+              (match out-res
                 ((res/Err e) (res/Err e))
-                ((res/Ok wst) (res/Ok (make-renderst (cat "SELECT " psel " FROM " qt " WHERE " (renderst-sql wst))
-                                                     (renderst-next-idx wst) (renderst-params wst))))))))))))
+                ((res/Ok opr)
+                 (if (null pp)
+                   (res/Ok (make-planout (SrStr (cat "SELECT " psel " FROM " qt)) (car opr) (cdr opr) idx ps))
+                   (match (render-pred d all-cs pp idx ps)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok wst) (res/Ok (make-planout (SrStr (cat "SELECT " psel " FROM " qt " WHERE " (renderst-sql wst)))
+                                                         (car opr) (cdr opr) (renderst-next-idx wst) (renderst-params wst)))))))))))))))
 
-  ;; Explicit continuation frames for O(1)-stack plan rendering on Wasm32 --wasm-compact.
+  ;; Explicit continuation frames for O(1)-stack, strict O(D)-time plan rendering on Wasm32 --wasm-compact.
   (data PlanFrame
-    (PfFilter (tabs (map str c/DwTable)) (inp p/DwPlan) (pr p/DwPred))
-    (PfProject (tabs (map str c/DwTable)) (inp p/DwPlan) (es (pvec p/DwExpr)) (nms (pvec str)))
-    (PfHashAgg (tabs (map str c/DwTable)) (inp p/DwPlan) (gcs (pvec i64)) (aggs (pvec p/DwAggSpec)))
-    (PfJoinR (tabs (map str c/DwTable)) (jk p/DwJoinKind) (l p/DwPlan) (r p/DwPlan)
+    (PfFilter (pr p/DwPred))
+    (PfProject (es (pvec p/DwExpr)) (nms (pvec str)))
+    (PfHashAgg (gcs (pvec i64)) (aggs (pvec p/DwAggSpec)))
+    (PfJoinR (tabs (map str c/DwTable)) (jk p/DwJoinKind) (r p/DwPlan)
              (lk (pvec i64)) (rk (pvec i64)) (resid (? p/DwPred)))
-    (PfJoinFin (tabs (map str c/DwTable)) (jk p/DwJoinKind) (l p/DwPlan) (r p/DwPlan)
-               (lk (pvec i64)) (rk (pvec i64)) (resid (? p/DwPred)) (sl RenderSt))
-    (PfTopN (tabs (map str c/DwTable)) (inp p/DwPlan) (ks (pvec p/DwSortKey)) (lim i64) (off i64))
-    (PfSort (tabs (map str c/DwTable)) (inp p/DwPlan) (ks (pvec p/DwSortKey)))
+    (PfJoinFin (jk p/DwJoinKind) (lk (pvec i64)) (rk (pvec i64)) (resid (? p/DwPred)) (sl PlanOut))
+    (PfTopN (ks (pvec p/DwSortKey)) (lim i64) (off i64))
+    (PfSort (ks (pvec p/DwSortKey)))
     (PfLimit (lim i64) (off i64))
     (PfDistinct)
     (PfSetOpR (tabs (map str c/DwTable)) (op p/DwSetOp) (r p/DwPlan))
-    (PfSetOpFin (op p/DwSetOp) (sl RenderSt))
-    (PfWindow (tabs (map str c/DwTable)) (inp p/DwPlan) (specs (pvec p/DwWinSpec)))
-    (PfWithCte (tabs (map str c/DwTable)) (nm str) (qnm str) (cns (pvec str)) (body p/DwPlan) (ctes (list str)))
-    (PfWithBody (ctes (list str))))
+    (PfSetOpFin (op p/DwSetOp) (sl PlanOut))
+    (PfWindow (specs (pvec p/DwWinSpec)))
+    (PfWithCte (tabs (map str c/DwTable)) (nm str) (qnm str) (cns (pvec str)) (body p/DwPlan) (ctes (list SqlRope)))
+    (PfWithBody (ctes (list SqlRope))))
 
   ;; One non-recursive transition returned by step-plan-frame so render-plan-lp stays strictly self-tail-recursive.
-  (struct PlanStep (tabs (map str c/DwTable)) (cur (? p/DwPlan)) (done (? RenderSt))
+  (struct PlanStep (tabs (map str c/DwTable)) (cur (? p/DwPlan)) (done (? PlanOut))
                    (idx i64) (ps (list s/DwVal)) (frames (list PlanFrame)))
 
-  ;; Reduce one completed child RenderSt `s0` against the top PlanFrame.
-  (def- step-plan-frame ((d SqlDialect) (fr PlanFrame) (s0 RenderSt) (rest (list PlanFrame))) -> (res/Result PlanStep s/DwErr)
-    (let ((nx (renderst-next-idx s0)) (np (renderst-params s0)) (em (make-map)))
+  ;; Reduce one completed child PlanOut `s0` against the top PlanFrame in O(1) rope + cached ColRef propagation.
+  (def- step-plan-frame ((d SqlDialect) (fr PlanFrame) (s0 PlanOut) (rest (list PlanFrame))) -> (res/Result PlanStep s/DwErr)
+    (let ((nx (planout-next-idx s0)) (np (planout-params s0)) (r0 (planout-rope s0))
+          (ics0 (planout-cols s0)) (u0 (planout-ucols s0)) (em (make-map)))
       (match fr
-        ((PfFilter tabs inp pr)
-         (match (plan-out-cols tabs inp)
+        ((PfFilter pr)
+         (match (render-pred d u0 pr nx np)
            ((res/Err e) (res/Err e))
-           ((res/Ok ics)
-            (match (render-pred d (unqual-cols ics) pr nx np)
-              ((res/Err e) (res/Err e))
-              ((res/Ok s1)
-               (res/Ok (make-planstep tabs nil
-                         (make-renderst (cat "SELECT * FROM (" (renderst-sql s0) ") AS _f WHERE " (renderst-sql s1))
-                                        (renderst-next-idx s1) (renderst-params s1))
-                         nx np rest)))))))
-        ((PfProject tabs inp es nms)
+           ((res/Ok s1)
+            (res/Ok (make-planstep em nil
+                      (make-planout (sr-wrap "SELECT * FROM (" r0 (cat ") AS _f WHERE " (renderst-sql s1)))
+                                    ics0 u0 (renderst-next-idx s1) (renderst-params s1))
+                      (renderst-next-idx s1) (renderst-params s1) rest)))))
+        ((PfProject es nms)
          (if (not (fx= (pvec-len es) (pvec-len nms)))
            (res/Err (s/DwErrCorrupt "sql_render: project expr/alias count mismatch"))
-           (match (plan-out-cols tabs inp)
+           (match (render-proj-list d u0 es nms 0 (pvec-len es) nx np nil)
              ((res/Err e) (res/Err e))
-             ((res/Ok ics)
-              (match (render-proj-list d (unqual-cols ics) es nms 0 (pvec-len es) nx np nil)
+             ((res/Ok s1)
+              (res/Ok (make-planstep em nil
+                        (make-planout (sr-wrap (cat "SELECT " (renderst-sql s1) " FROM (") r0 ") AS _p")
+                                      nms (unqual-cols nms) (renderst-next-idx s1) (renderst-params s1))
+                        (renderst-next-idx s1) (renderst-params s1) rest))))))
+        ((PfHashAgg gcs aggs)
+         (let ((ng (pvec-len gcs)))
+           (match (render-group-cols u0 gcs 0 ng nil)
+             ((res/Err e) (res/Err e))
+             ((res/Ok gsql)
+              (match (render-aggs d u0 aggs 0 (pvec-len aggs) (fx> ng 0) nx np nil)
                 ((res/Err e) (res/Err e))
                 ((res/Ok s1)
-                 (res/Ok (make-planstep tabs nil
-                           (make-renderst (cat "SELECT " (renderst-sql s1) " FROM (" (renderst-sql s0) ") AS _p")
-                                          (renderst-next-idx s1) (renderst-params s1))
-                           nx np rest))))))))
-        ((PfHashAgg tabs inp gcs aggs)
-         (match (plan-out-cols tabs inp)
-           ((res/Err e) (res/Err e))
-           ((res/Ok ics0)
-            (let ((ics (unqual-cols ics0)) (ng (pvec-len gcs)))
-              (match (render-group-cols ics gcs 0 ng nil)
-                ((res/Err e) (res/Err e))
-                ((res/Ok gsql)
-                 (match (render-aggs d ics aggs 0 (pvec-len aggs) (fx> ng 0) nx np nil)
+                 (match (agg-out-names ics0 gcs aggs 0 ng 0 (pvec-len aggs) (pvec-empty))
                    ((res/Err e) (res/Err e))
-                   ((res/Ok s1)
-                    (res/Ok (make-planstep tabs nil
-                              (make-renderst (cat "SELECT " gsql (renderst-sql s1) " FROM (" (renderst-sql s0) ") AS _a"
-                                                  (if (fx> ng 0) (cat " GROUP BY " gsql) ""))
-                                             (renderst-next-idx s1) (renderst-params s1))
-                              nx np rest))))))))))
-        ((PfJoinR tabs jk l r lk rk resid)
-         (res/Ok (make-planstep tabs r nil nx np (cons (PfJoinFin tabs jk l r lk rk resid s0) rest))))
-        ((PfJoinFin tabs jk l r lk rk resid sl)
-         (match (finish-hash-join d tabs jk l r lk rk resid sl s0)
+                   ((res/Ok acs)
+                    (res/Ok (make-planstep em nil
+                              (make-planout (sr-wrap (cat "SELECT " gsql (renderst-sql s1) " FROM (") r0
+                                                     (cat ") AS _a" (if (fx> ng 0) (cat " GROUP BY " gsql) "")))
+                                            acs (unqual-cols acs) (renderst-next-idx s1) (renderst-params s1))
+                              (renderst-next-idx s1) (renderst-params s1) rest))))))))))
+        ((PfJoinR tabs jk r lk rk resid)
+         (res/Ok (make-planstep tabs r nil nx np (cons (PfJoinFin jk lk rk resid s0) rest))))
+        ((PfJoinFin jk lk rk resid sl)
+         (match (finish-hash-join d jk lk rk resid sl s0)
            ((res/Err e) (res/Err e))
-           ((res/Ok sj) (res/Ok (make-planstep tabs nil sj (renderst-next-idx sj) (renderst-params sj) rest)))))
-        ((PfTopN tabs inp ks lim off)
-         (match (plan-out-cols tabs inp)
+           ((res/Ok sj) (res/Ok (make-planstep em nil sj (planout-next-idx sj) (planout-params sj) rest)))))
+        ((PfTopN ks lim off)
+         (match (render-order-keys u0 ks 0 (pvec-len ks) nil)
            ((res/Err e) (res/Err e))
-           ((res/Ok ocs)
-            (match (render-order-keys (unqual-cols ocs) ks 0 (pvec-len ks) nil)
-              ((res/Err e) (res/Err e))
-              ((res/Ok osql)
-               (res/Ok (make-planstep tabs nil
-                         (make-renderst (cat "SELECT * FROM (" (renderst-sql s0) ") AS _t ORDER BY " osql
-                                             (render-limit-clause d lim off)) nx np)
-                         nx np rest)))))))
-        ((PfSort tabs inp ks)
-         (match (plan-out-cols tabs inp)
+           ((res/Ok osql)
+            (res/Ok (make-planstep em nil
+                      (make-planout (sr-wrap "SELECT * FROM (" r0
+                                             (cat ") AS _t ORDER BY " osql (render-limit-clause d lim off)))
+                                    ics0 u0 nx np)
+                      nx np rest)))))
+        ((PfSort ks)
+         (match (render-order-keys u0 ks 0 (pvec-len ks) nil)
            ((res/Err e) (res/Err e))
-           ((res/Ok ocs)
-            (match (render-order-keys (unqual-cols ocs) ks 0 (pvec-len ks) nil)
-              ((res/Err e) (res/Err e))
-              ((res/Ok osql)
-               (res/Ok (make-planstep tabs nil
-                         (make-renderst (cat "SELECT * FROM (" (renderst-sql s0) ") AS _s ORDER BY " osql) nx np)
-                         nx np rest)))))))
+           ((res/Ok osql)
+            (res/Ok (make-planstep em nil
+                      (make-planout (sr-wrap "SELECT * FROM (" r0 (cat ") AS _s ORDER BY " osql)) ics0 u0 nx np)
+                      nx np rest)))))
         ((PfLimit lim off)
          (res/Ok (make-planstep em nil
-                   (make-renderst (cat "SELECT * FROM (" (renderst-sql s0) ") AS _m" (render-limit-clause d lim off)) nx np)
+                   (make-planout (sr-wrap "SELECT * FROM (" r0 (cat ") AS _m" (render-limit-clause d lim off))) ics0 u0 nx np)
                    nx np rest)))
         (PfDistinct
          (res/Ok (make-planstep em nil
-                   (make-renderst (cat "SELECT DISTINCT * FROM (" (renderst-sql s0) ") AS _d") nx np)
+                   (make-planout (sr-wrap "SELECT DISTINCT * FROM (" r0 ") AS _d") ics0 u0 nx np)
                    nx np rest)))
         ((PfSetOpR tabs op r)
          (res/Ok (make-planstep tabs r nil nx np (cons (PfSetOpFin op s0) rest))))
@@ -841,66 +879,75 @@
          (let ((kw (match op (p/SetUnion " UNION ") (p/SetUnionAll " UNION ALL ")
                              (p/SetIntersect " INTERSECT ") (p/SetExcept " EXCEPT "))))
            (res/Ok (make-planstep em nil
-                     (make-renderst (cat "SELECT * FROM (" (renderst-sql sl) ") AS _sl" kw
-                                         "SELECT * FROM (" (renderst-sql s0) ") AS _sr") nx np)
+                     (make-planout (sr-cat (sr-wrap "SELECT * FROM (" (planout-rope sl) (cat ") AS _sl" kw "SELECT * FROM ("))
+                                           (sr-cat r0 (SrStr ") AS _sr")))
+                                   (planout-cols sl) (planout-ucols sl) nx np)
                      nx np rest))))
-        ((PfWindow tabs inp specs)
-         (match (plan-out-cols tabs inp)
+        ((PfWindow specs)
+         (match (render-win-specs d u0 specs 0 (pvec-len specs) nx np nil)
            ((res/Err e) (res/Err e))
-           ((res/Ok ics)
-            (match (render-win-specs d (unqual-cols ics) specs 0 (pvec-len specs) nx np nil)
-              ((res/Err e) (res/Err e))
-              ((res/Ok sw)
-               (res/Ok (make-planstep tabs nil
-                         (make-renderst (cat "SELECT _w.*" (renderst-sql sw) " FROM (" (renderst-sql s0) ") AS _w")
-                                        (renderst-next-idx sw) (renderst-params sw))
-                         nx np rest)))))))
+           ((res/Ok sw)
+            (let ((wpr (push-win-cols specs 0 (pvec-len specs) ics0 u0)))
+              (res/Ok (make-planstep em nil
+                        (make-planout (sr-wrap (cat "SELECT _w.*" (renderst-sql sw) " FROM (") r0 ") AS _w")
+                                      (car wpr) (cdr wpr) (renderst-next-idx sw) (renderst-params sw))
+                        (renderst-next-idx sw) (renderst-params sw) rest))))))
         ((PfWithCte tabs nm qnm cns body ctes)
-         (let* ((ntabs (map-put tabs nm (dummy-table-cols nm cns)))
-                (nctes (cons (cat (if (null ctes) "" ", ") qnm " AS (" (renderst-sql s0) ")") ctes)))
-           (match body
-             ((p/PlanWith nm2 cns2 cte2 body2)
-              (match (sql-quote-ident nm2)
-                ((res/Err e) (res/Err e))
-                ((res/Ok qnm2)
-                 (res/Ok (make-planstep ntabs cte2 nil nx np (cons (PfWithCte ntabs nm2 qnm2 cns2 body2 nctes) rest))))))
-             (_ (res/Ok (make-planstep ntabs body nil nx np (cons (PfWithBody nctes) rest)))))))
+         (let* ((nc (pvec-len cns))
+                (dcns (dedupst-acc (dedup-names-lp cns 0 nc (make-map) (make-map) (pvec-empty))))
+                (need-cols (and (fx> nc 0) (fx= nc (pvec-len ics0)) (not (pvec-str-eq-lp dcns ics0 0 nc)))))
+           (match (if need-cols (render-cte-cols-lp dcns 0 nc nil) (res/Ok ""))
+             ((res/Err e) (res/Err e))
+             ((res/Ok col-s)
+              (let* ((ntabs (map-put tabs nm (dummy-table-cols nm dcns)))
+                     (nctes (cons (sr-wrap (cat (if (null ctes) "" ", ") qnm col-s " AS (") r0 ")") ctes)))
+                (match body
+                  ((p/PlanWith nm2 cns2 cte2 body2)
+                   (match (sql-quote-ident nm2)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok qnm2)
+                      (res/Ok (make-planstep ntabs cte2 nil nx np (cons (PfWithCte ntabs nm2 qnm2 cns2 body2 nctes) rest))))))
+                  (_ (res/Ok (make-planstep ntabs body nil nx np (cons (PfWithBody nctes) rest))))))))))
         ((PfWithBody ctes)
          (res/Ok (make-planstep em nil
-                   (make-renderst (cat "WITH " (bytes-concat (reverse ctes)) " " (renderst-sql s0)) nx np)
+                   (make-planout (sr-cat (SrStr "WITH ") (sr-cat (sr-cat-rev ctes nil) (sr-cat (SrStr " ") r0)))
+                                 ics0 u0 nx np)
                    nx np rest))))))
 
-  ;; Strictly self-tail-recursive DwPlan SQL renderer running in O(1) Wasm32 shadow stack.
-  (def- render-plan-lp ((d SqlDialect) (tabs (map str c/DwTable)) (cur (? p/DwPlan)) (done (? RenderSt))
-                        (idx i64) (ps (list s/DwVal)) (frames (list PlanFrame))) -> (res/Result RenderSt s/DwErr)
+  ;; Strictly self-tail-recursive DwPlan SQL renderer running in O(N) time and O(1) Wasm32 shadow stack.
+  (def- render-plan-lp ((d SqlDialect) (tabs (map str c/DwTable)) (cur (? p/DwPlan)) (done (? PlanOut))
+                        (idx i64) (ps (list s/DwVal)) (frames (list PlanFrame))) -> (res/Result PlanOut s/DwErr)
     (if (not (null cur))
       (match cur
         ((p/PlanScan tn proj pp)
          (match (render-scan-leaf d tabs tn proj pp idx ps)
            ((res/Err e) (res/Err e))
            ((res/Ok st) (render-plan-lp d tabs nil st idx ps frames))))
-        ((p/PlanFilter inp pr) (render-plan-lp d tabs inp nil idx ps (cons (PfFilter tabs inp pr) frames)))
-        ((p/PlanProject inp es nms) (render-plan-lp d tabs inp nil idx ps (cons (PfProject tabs inp es nms) frames)))
-        ((p/PlanHashAgg inp gcs aggs) (render-plan-lp d tabs inp nil idx ps (cons (PfHashAgg tabs inp gcs aggs) frames)))
+        ((p/PlanFilter inp pr) (render-plan-lp d tabs inp nil idx ps (cons (PfFilter pr) frames)))
+        ((p/PlanProject inp es nms) (render-plan-lp d tabs inp nil idx ps (cons (PfProject es nms) frames)))
+        ((p/PlanHashAgg inp gcs aggs) (render-plan-lp d tabs inp nil idx ps (cons (PfHashAgg gcs aggs) frames)))
         ((p/PlanHashJoin jk l r lk rk resid _)
          (match jk
            ((p/JoinNullAwareAnti) (res/Err (s/DwErrUnsupported "sql_render: NULL-AWARE ANTI JOIN export unsupported")))
            (_ (if (or (fx= (pvec-len lk) 0) (not (fx= (pvec-len lk) (pvec-len rk))))
                 (res/Err (s/DwErrCorrupt "sql_render: invalid join key count"))
-                (render-plan-lp d tabs l nil idx ps (cons (PfJoinR tabs jk l r lk rk resid) frames))))))
-        ((p/PlanTopN inp ks lim off) (render-plan-lp d tabs inp nil idx ps (cons (PfTopN tabs inp ks lim off) frames)))
-        ((p/PlanSort inp ks) (render-plan-lp d tabs inp nil idx ps (cons (PfSort tabs inp ks) frames)))
+                (render-plan-lp d tabs l nil idx ps (cons (PfJoinR tabs jk r lk rk resid) frames))))))
+        ((p/PlanTopN inp ks lim off) (render-plan-lp d tabs inp nil idx ps (cons (PfTopN ks lim off) frames)))
+        ((p/PlanSort inp ks) (render-plan-lp d tabs inp nil idx ps (cons (PfSort ks) frames)))
         ((p/PlanLimit inp lim off) (render-plan-lp d tabs inp nil idx ps (cons (PfLimit lim off) frames)))
         ((p/PlanDistinct inp) (render-plan-lp d tabs inp nil idx ps (cons (PfDistinct) frames)))
         ((p/PlanSetOp op l r) (render-plan-lp d tabs l nil idx ps (cons (PfSetOpR tabs op r) frames)))
-        ((p/PlanWindow inp specs) (render-plan-lp d tabs inp nil idx ps (cons (PfWindow tabs inp specs) frames)))
+        ((p/PlanWindow inp specs) (render-plan-lp d tabs inp nil idx ps (cons (PfWindow specs) frames)))
         ((p/PlanWith nm cns cte body)
          (match (sql-quote-ident nm)
            ((res/Err e) (res/Err e))
            ((res/Ok qnm) (render-plan-lp d tabs cte nil idx ps (cons (PfWithCte tabs nm qnm cns body nil) frames)))))
-        ((p/PlanEmpty _) (render-plan-lp d tabs nil (make-renderst "SELECT 1 WHERE FALSE" idx ps) idx ps frames))
+        ((p/PlanEmpty n)
+         (match (render-empty-leaf d n idx ps)
+           ((res/Err e) (res/Err e))
+           ((res/Ok st) (render-plan-lp d tabs nil st idx ps frames))))
         (_ (res/Err (s/DwErrUnsupported "sql_render: unsupported plan node (e.g. ASOF JOIN)"))))
-      (let ((s0 (if (null done) (make-renderst "" idx ps) done)))
+      (let ((s0 (if (null done) (make-planout (SrStr "") (pvec-empty) (pvec-empty) idx ps) done)))
         (if (null frames)
           (res/Ok s0)
           (match (step-plan-frame d (car frames) s0 (cdr frames))
@@ -911,9 +958,9 @@
 
   ;; Render a typed AlienQL `DwPlan` into a SQLi-immune parameterized SQL string for external DB export.
   (def dw-render-query ((dialect SqlDialect) (tabs (map str c/DwTable)) (pl p/DwPlan)) -> (res/Result RenderedSql s/DwErr)
-    (match (render-plan-lp dialect tabs (p/dw-optimize-plan pl) nil 1 nil nil)
+    (match (render-plan-lp dialect tabs (p/dw-optimize-plan-keep-schema pl) nil 1 nil nil)
       ((res/Err e) (res/Err e))
-      ((res/Ok st) (res/Ok (make-renderedsql (renderst-sql st) (reverse (renderst-params st)))))))
+      ((res/Ok st) (res/Ok (make-renderedsql (sr-to-str (planout-rope st)) (reverse (planout-params st)))))))
 
   ;; Worklist step for O(1)-stack EXPLAIN formatting (Wasm32 --wasm-compact safe).
   (data ExplainWork
