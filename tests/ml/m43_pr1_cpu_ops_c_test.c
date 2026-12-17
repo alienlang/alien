@@ -989,26 +989,28 @@ static void test_istft_hardening_and_determinism(void) {
         CHECK(alien_ml_ffi_free(st, him) == RT_FFI_OK);
         CHECK(alien_ml_ffi_free(st, hw) == RT_FFI_OK);
 
-        /* 8-frame (nf=8) AVX-512 batch8 spread-trigger alignment pin at 0x1p449:
-         * frame 3 carries [0.5, 0, 2^457, 0, -2^458], others carry 0 -> AVX-512 Pass 1 must detect spread! */
-        double re_b8[8 * 5] = {0}, im_b8[8 * 5] = {0}, out_b8[8 * 8] = {0};
-        for (int k = 0; k < 5; ++k) re_b8[3 * 5 + k] = re_a[k];
-        CHECK(alien_ml_ffi_upload(st, RT_FFI_F64, re_b8, 40, &hre) == RT_FFI_OK);
-        CHECK(alien_ml_ffi_upload(st, RT_FFI_F64, im_b8, 40, &him) == RT_FFI_OK);
-        CHECK(alien_ml_ffi_upload(st, RT_FFI_F64, w8, 8, &hw) == RT_FFI_OK);
-        snprintf(cmd, sizeof(cmd), "CPU_ISTFT_F64 %llu %llu %llu 8 8 0 0",
+        /* 8-frame (nf=8) AVX-512 batch8 spread-trigger pin at n_fft=32 (M=16 -> genuinely runs AVX-512 M>=16 path!)
+         * with exact boundary spectrum [0.5, 0, ..., 2^448 at bin 8, ..., -2^449 at bin 16] -> exact 0.5/32 = 0.015625! */
+        double re_b8[8 * 17] = {0}, im_b8[8 * 17] = {0}, w32[32], out_b8[8 * 32] = {0};
+        for (int i = 0; i < 32; ++i) w32[i] = 1.0;
+        re_b8[3 * 17 + 0] = 0.5;
+        re_b8[3 * 17 + 8] = ldexp(1.0, 448);
+        re_b8[3 * 17 + 16] = -ldexp(1.0, 449);
+        CHECK(alien_ml_ffi_upload(st, RT_FFI_F64, re_b8, 8 * 17, &hre) == RT_FFI_OK);
+        CHECK(alien_ml_ffi_upload(st, RT_FFI_F64, im_b8, 8 * 17, &him) == RT_FFI_OK);
+        CHECK(alien_ml_ffi_upload(st, RT_FFI_F64, w32, 32, &hw) == RT_FFI_OK);
+        snprintf(cmd, sizeof(cmd), "CPU_ISTFT_F64 %llu %llu %llu 32 32 0 0",
                  (unsigned long long)hre, (unsigned long long)him, (unsigned long long)hw);
         ho = rpc_ok_u64(st, cmd);
-        download_f64(st, ho, out_b8, 64);
-        CHECK(fabs(out_b8[24] - 0.0625) <= 1e-15 && fabs(out_b8[28] - 0.0625) <= 1e-15);
+        download_f64(st, ho, out_b8, 8 * 32);
+        CHECK(fabs(out_b8[3 * 32 + 0] - 0.015625) <= 1e-15 && fabs(out_b8[3 * 32 + 4] - 0.015625) <= 1e-15);
         CHECK(alien_ml_ffi_free(st, ho) == RT_FFI_OK);
         CHECK(alien_ml_ffi_free(st, hre) == RT_FFI_OK);
         CHECK(alien_ml_ffi_free(st, him) == RT_FFI_OK);
         CHECK(alien_ml_ffi_free(st, hw) == RT_FFI_OK);
 
         /* Real bin-1 (k=1) fast-path test at n_fft=16 exercising j=1 non-trivial stage twiddle (M=8, q=2, j=1):
-         * X[1] = 1.0 + i*1.0 (normal scale, stays on fast path) -> x[n] = (2/16)*(cos(2*pi*n/16) - sin(2*pi*n/16));
-         * at n=0: +0.125, at n=4: -0.125, at n=8: -0.125, at n=12: +0.125! */
+         * X[1] = 1.0 + i*1.0 (normal scale, stays on fast path) -> check ALL 16 samples against (cos - sin)/8! */
         double re16c[9] = { 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
         double im16c[9] = { 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
         double w16c[16], out16[16] = {0};
@@ -1020,8 +1022,11 @@ static void test_istft_hardening_and_determinism(void) {
                  (unsigned long long)hre, (unsigned long long)him, (unsigned long long)hw);
         ho = rpc_ok_u64(st, cmd);
         download_f64(st, ho, out16, 16);
-        CHECK(fabs(out16[0] - 0.125) <= 1e-14 && fabs(out16[4] + 0.125) <= 1e-14 &&
-              fabs(out16[8] + 0.125) <= 1e-14 && fabs(out16[12] - 0.125) <= 1e-14);
+        for (int n = 0; n < 16; ++n) {
+            double th = 2.0 * 3.14159265358979323846 * (double)n / 16.0;
+            double exp_n = (cos(th) - sin(th)) / 8.0;
+            CHECK(fabs(out16[n] - exp_n) <= 1e-14);
+        }
         CHECK(alien_ml_ffi_free(st, ho) == RT_FFI_OK);
         CHECK(alien_ml_ffi_free(st, hre) == RT_FFI_OK);
         CHECK(alien_ml_ffi_free(st, him) == RT_FFI_OK);
