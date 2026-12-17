@@ -39,7 +39,7 @@
         (cons (xa-be-x64-tramp-dec-ins spec i end nil) acc)))))
 
 ;; Append constant x86-64 IR instructions encoded in `spec` onto reversed accumulator `acc`.
-(def- xa-be-x64-tramp-emit-const (spec acc)
+(def xa-be-x64-tramp-emit-const (spec acc)
   (xa-be-x64-tramp-emit-const-loop spec 0 (len spec) acc))
 
 ;; Emit nil-fill (tagged 7) for all M counted GC slots [rbp-16 .. rbp-8*(M+1)] in one non-allocating block.

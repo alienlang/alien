@@ -1714,7 +1714,7 @@
 ;; Fused single-dispatch hint classification for a single-def instruction: 4 for pure re-typing copies (when 1 use),
 ;; 1 for `l.fix.word` (a move or an in-place tag mask on both targets) and x86-64 unary in-place ops, the AArch64
 ;; preferences of xa-air-ra-a64-hint-kind, 2 for x86-64 commutative ALU ops, 3 for x86-64 l.mul, else 0.
-(def xa-air-ra-op-hint-kind (op x64-p one-use-p)
+(def- xa-air-ra-op-hint-kind (op x64-p one-use-p)
   (let ((n (len op)))
     (if (or (fx< n 4) (not (fx= (char-code-at op 0) 108)) (not (fx= (char-code-at op 1) 46)))
       0
@@ -2914,7 +2914,7 @@
       (cons ow (vec-ref sm 2)) nil)))
 
 ;; Fallback step of `xa-air-ra-lx-find-evict` checking `'many` conflicts before advancing to `(cdr cands)`.
-(def- xa-air-ra-lx-find-evict-rest (ent i cands active rs s cm hot-end iv-len iv-d iv-w weight-m best best-w best-end)
+(def xa-air-ra-lx-find-evict-rest (ent i cands active rs s cm hot-end iv-len iv-d iv-w weight-m best best-w best-end)
   (let ((sc (if (eq ent 'many) (xa-air-ra-evict-many (vec-ref active i) rs s hot-end iv-d iv-w weight-m) nil)))
     (if (and (not (null sc)) (or (fx< best 0) (fx< (car sc) best-w) (and (fx= (car sc) best-w) (fx> (cdr sc) best-end))))
       (xa-air-ra-lx-find-evict (cdr cands) active rs s cm hot-end iv-len iv-d iv-w weight-m i (car sc) (cdr sc))

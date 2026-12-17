@@ -3,7 +3,7 @@
 
 ;; Rewrite a closure call with more than 1030 arguments (past the register + 1024-qword call ABI) into
 ;; `(apply f (list a...))`, spelled with the shadow-proof `__xa_b_` builtin aliases.
-(def xa-air-l-wide-call-form (fexpr args)
+(def- xa-air-l-wide-call-form (fexpr args)
   (list (string-to-symbol "__xa_b_apply") fexpr (cons (string-to-symbol "__xa_b_list") args)))
 
 ;; Lower list expressions, sending special forms and ordinary calls through separate dispatchers.
@@ -25,7 +25,7 @@
 
 ;; Lower literals, lambdas and internal forms before falling through to region/planned calls.
 ;; Preserves the original `expr` cons identity for `__xa_vec_lit` data-label deduplication.
-(def xa-air-l-eval-call-literal (expr hd argc args env fn-sigs in-tail want-mv kstk st)
+(def- xa-air-l-eval-call-literal (expr hd argc args env fn-sigs in-tail want-mv kstk st)
   (cond
     ((eq hd 'quote)
      (if (not (fx= argc 1))
@@ -134,7 +134,7 @@
     (t (xa-air-l-eval-call-region hd argc args env fn-sigs in-tail want-mv kstk st))))
 
 ;; Lower lexical bindings, branches, sequencing and multiple-value forms via pointer-`eq` symbol dispatch.
-(def xa-air-l-eval-call-control (expr hd argc args env fn-sigs in-tail want-mv kstk st)
+(def- xa-air-l-eval-call-control (expr hd argc args env fn-sigs in-tail want-mv kstk st)
   (cond
     ((eq hd 'if)
      (if (or (fx< argc 2) (fx> argc 3))
@@ -259,7 +259,7 @@
     (t (xa-air-l-eval-call-literal expr hd argc args env fn-sigs in-tail want-mv kstk st))))
 
 ;; Lower regions and nonlocal returns, preserving ordinary call precedence when no special form matches.
-(def xa-air-l-eval-call-region (hd argc args env fn-sigs in-tail want-mv kstk st)
+(def- xa-air-l-eval-call-region (hd argc args env fn-sigs in-tail want-mv kstk st)
   (cond
     ((eq hd 'with-arena)
      (if (null args)
@@ -452,13 +452,13 @@
 
 ;; Packed vector kind ("i64-vec" or "f64-vec") of a uniquely owned `send` message, else nil. Only stock-inert
 ;; metadata: the `send-move` attr it yields is read solely by the opt-in ACR pass (`rt_acr_send_move`).
-(def xa-air-l-send-move-kind (e env st)
+(def- xa-air-l-send-move-kind (e env st)
   (let ((ub (xa-air-l-uniq-expr-base e env st)))
     (if (or (equal ub "i64-vec") (equal ub "f64-vec")) ub nil)))
 
 ;; Test whether symbol expression `arg-expr` resolves in `env` to an unshadowed FBIP linear-ownership parameter
 ;; in slot `kind-idx` (0=rlin, 1=mlin) of the current function's FBIP table.
-(def xa-air-l-fbip-var-p (kind-idx arg-expr env st)
+(def- xa-air-l-fbip-var-p (kind-idx arg-expr env st)
   (let ((fb (xa-air-l-st-fbip st)))
     (if (or (null fb) (not (symbolp arg-expr)))
       nil
@@ -491,7 +491,7 @@
 
 ;; Record that the `__xa_uniq` (`!T` let initializer) result `v` owns a container of `base` at the current arena
 ;; depth; the binding that receives it (`xa-air-l-uniq-bind`) claims the ownership.
-(def xa-air-l-uniq-pend (st v base)
+(def- xa-air-l-uniq-pend (st v base)
   (let ((pm (xa-air-l-nth-or-nil (xa-air-l-st-fbip st) 4)))
     (xa-air-l-st-set-fbip-at st 4 (xa-sb-put v (cons base (xa-air-l-st-adepth st)) (if (null pm) (map) pm)))))
 
@@ -681,7 +681,7 @@
       (t (cat "rt_fbip_" (cat (sub bn 0 (fx- (len bn) 8)) "_vec_set"))))))
 
 ;; Map a list of certified FBIP parameter names through the function's entry environment into SSA-name lookup maps.
-(def xa-air-l-fbip-bind-map (pnames env acc)
+(def- xa-air-l-fbip-bind-map (pnames env acc)
   (if (null pnames)
     acc
     (let ((vh (xa-sb-get-val (car pnames) env)))
@@ -701,11 +701,11 @@
 
 ;; Desugar of a tail (apply f p1..pk L) with runtime list L. f/p/L are evaluated once, in order.
 ;; Synthesize a numbered temporary symbol (`pfx + i`) used in tail `apply` desugaring.
-(def xa-air-l-ap-sym (pfx i)
+(def- xa-air-l-ap-sym (pfx i)
   (string-to-symbol (cat pfx (number-to-string i))))
 
 ;; Generate a list of `n` numbered temporary parameter symbols for tail `apply` prefix arguments.
-(def xa-air-l-ap-names (pfx i n acc)
+(def- xa-air-l-ap-names (pfx i n acc)
   (if (fx>= i n)
     (reverse acc)
     (xa-air-l-ap-names pfx (fx+ i 1) n (cons (xa-air-l-ap-sym pfx i) acc))))
@@ -718,27 +718,27 @@
 
 ;; (cdr^i lv)
 ;; Build nested `__xa_b_cdr` calls indexing the i-th tail of a runtime `apply` argument list.
-(def xa-air-l-ap-tail-expr (lv i)
+(def- xa-air-l-ap-tail-expr (lv i)
   (if (fx= i 0)
     lv
     (xa-air-l-ap-tail-expr (list (string-to-symbol "__xa_b_cdr") lv) (fx- i 1))))
 
 ;; Build `(__xa_b_car (cdr^i lv))` extraction forms for elements `0..n-1` of a runtime `apply` list.
-(def xa-air-l-ap-elems (lv i n acc)
+(def- xa-air-l-ap-elems (lv i n acc)
   (if (fx>= i n)
     (reverse acc)
     (xa-air-l-ap-elems lv (fx+ i 1) n
       (cons (list (string-to-symbol "__xa_b_car") (xa-air-l-ap-tail-expr lv i)) acc))))
 
 ;; Build `(__xa_b_pairp (cdr^i lv))` guards verifying a runtime `apply` list has at least `n` cons cells.
-(def xa-air-l-ap-pairs (lv i n acc)
+(def- xa-air-l-ap-pairs (lv i n acc)
   (if (fx>= i n)
     (reverse acc)
     (xa-air-l-ap-pairs lv (fx+ i 1) n
       (cons (list (string-to-symbol "__xa_b_pairp") (xa-air-l-ap-tail-expr lv i)) acc))))
 
 ;; Construct one `cond` branch matching an exact `n`-element runtime list and tail-calling via `__xa_b_funcall`.
-(def xa-air-l-ap-clause (fv pnames lv n)
+(def- xa-air-l-ap-clause (fv pnames lv n)
   (list
     (cons (string-to-symbol "and")
       (append (xa-air-l-ap-pairs lv 0 n nil)
@@ -747,14 +747,14 @@
       (cons fv (append pnames (xa-air-l-ap-elems lv 0 n nil))))))
 
 ;; Generate `cond` dispatch clauses for runtime `apply` list lengths from `n` up to `max`.
-(def xa-air-l-ap-clauses (fv pnames lv n max acc)
+(def- xa-air-l-ap-clauses (fv pnames lv n max acc)
   (if (fx> n max)
     (reverse acc)
     (xa-air-l-ap-clauses fv pnames lv (fx+ n 1) max (cons (xa-air-l-ap-clause fv pnames lv n) acc))))
 
 ;; Desugar a tail `(apply f p1..pk L)` into a `let*` + `cond` dispatching list lengths up to 6 total args
 ;; to guaranteed tail `__xa_b_funcall` calls.
-(def xa-air-l-apply-dispatch (args env fn-sigs)
+(def- xa-air-l-apply-dispatch (args env fn-sigs)
   (let* ((f (car args))
          (k (fx- (xa-list-len args) 2))
          (ps (cdr (reverse (cdr (reverse args)))))
@@ -774,7 +774,7 @@
       (cons (string-to-symbol "cond") (append clauses (list fallback))))))
 
 ;; (apply f p... (list e...)) whose last argument is a literal (list ...) call of the builtin list
-(def xa-air-l-apply-spread-p (args env fn-sigs)
+(def- xa-air-l-apply-spread-p (args env fn-sigs)
   (and (pairp args) (pairp (cdr args))
        (xa-air-proper-list-p args)
        (let ((l (car (reverse args))))
@@ -785,13 +785,13 @@
               (fx<= (fx+ (xa-list-len args) (xa-list-len (cdr l))) 1031)))))
 
 ;; Splice the trailing literal `(list ...)` elements directly into the preceding `apply` argument list.
-(def xa-air-l-apply-spread-args (args acc)
+(def- xa-air-l-apply-spread-args (args acc)
   (if (null (cdr args))
     (append (reverse acc) (cdr (car args)))
     (xa-air-l-apply-spread-args (cdr args) (cons (car args) acc))))
 
 ;; Populate a `name -> retcnt` map by iterating over all keys of the module function signature table.
-(def xa-air-l-fnsigs-retmap-keys (ks fn-sigs m)
+(def- xa-air-l-fnsigs-retmap-keys (ks fn-sigs m)
   (if (null ks)
     m
     (let* ((k (car ks))
@@ -889,7 +889,7 @@
 
 ;; Identify continuation frame tags that simply propagate an already-terminated (`term`) control-flow
 ;; result upward without emitting dead code.
-(def xa-air-l-cont-term-pass-p (tag)
+(def- xa-air-l-cont-term-pass-p (tag)
   (or (eq tag 'seq)
       (eq tag 'args-next)
       (eq tag 'thread-step)
@@ -921,7 +921,7 @@
 ;; Lower `__xa_plain_vec_p`: return `t` iff `v` is a tag-5 boxed vector with subtag 104 (excluding raw structs
 ;; 120/152). The vec-family test uses `h.is` and the subtag read goes through an `h.refine (kind vec)` justified
 ;; by it, so the `-5` header offset stays inside a verified AIR-H kind window.
-(def xa-air-l-emit-plain-vec-p (v in-tail want-mv rem st)
+(def- xa-air-l-emit-plain-vec-p (v in-tail want-mv rem st)
   (let* ((kr (xa-air-l-emit1 "pvk" "b1" "h.is" (list (list 'imm-kind "vec") (list 'var v)) st))
          (bh (xa-air-l-fresh-blk "pvh_" (cdr kr)))
          (bok (xa-air-l-fresh-blk "pvo_" (cdr bh)))
@@ -952,7 +952,7 @@
 ;; (`8 * (nf + 2)` bytes, i.e. `nf + 1` slots) and slot-0 tag checks, reading the object directly; returns `t` or `nil`.
 ;; The header and slot reads go through an `h.refine` justified by the kind test just branched on, so their negative
 ;; and positive offsets stay in bounds for `xa-air-verify-mod` even when `v` still carries a disjoint static kind.
-(def xa-air-l-emit-raw-struct-p (v sub nf tag-sym in-tail want-mv rem st)
+(def- xa-air-l-emit-raw-struct-p (v sub nf tag-sym in-tail want-mv rem st)
   (let* ((kind-str (if (fx= sub 120) "raw-f64-struct" "raw-i64-struct"))
          (kr (xa-air-l-emit1 "rk" "b1" "h.is" (list (list 'imm-kind kind-str) (list 'var v)) st))
          (bl (xa-air-l-fresh-blk "rsl_" (cdr kr)))
@@ -2024,14 +2024,14 @@
 
 ;; True when some parameter carries an imported `f64` fact (a closed-world elided guard); such a function keeps a
 ;; separate `body_0` self-tail-call header so the loop-carried f64 stays an unboxable block parameter.
-(def xa-air-l-params-have-facts-p (params)
+(def- xa-air-l-params-have-facts-p (params)
   (cond
     ((null params) nil)
     ((xa-air-v-in-list-p (list "kind" "f64") (nth 2 (car params))) t)
     (t (xa-air-l-params-have-facts-p (cdr params)))))
 
 ;; Copy each function parameter's imported facts (closed-world elided guards) onto the matching `body_0` parameter.
-(def xa-air-l-copy-param-facts (bparams params acc)
+(def- xa-air-l-copy-param-facts (bparams params acc)
   (if (null bparams)
     (reverse acc)
     (let* ((bp (car bparams))
@@ -2040,7 +2040,7 @@
         (cons (if (null pf) bp (list (nth 0 bp) (nth 1 bp) pf)) acc)))))
 
 ;; Parameter specs with each raw-`f64` position (per `ptys`) retyped `f64` (facts dropped: the value is raw).
-(def xa-air-l-rcc-param-specs (params ptys acc)
+(def- xa-air-l-rcc-param-specs (params ptys acc)
   (if (null params)
     (reverse acc)
     (let ((p (car params)))
@@ -2048,7 +2048,7 @@
         (cons (if (and (pairp ptys) (equal (car ptys) "f64")) (list (nth 0 p) "f64" nil) p) acc)))))
 
 ;; `body_0` parameter specs under the original `bp_*` names (the bound names differ for raw positions).
-(def xa-air-l-rcc-bp-specs (bpnames bspecs acc)
+(def- xa-air-l-rcc-bp-specs (bpnames bspecs acc)
   (if (null bpnames)
     (reverse acc)
     (xa-air-l-rcc-bp-specs (cdr bpnames) (if (pairp bspecs) (cdr bspecs) nil)
@@ -2056,7 +2056,7 @@
 
 ;; Names the body binds to `body_0` parameters: a fresh `pb_*` box name for each raw-`f64` position, else the
 ;; parameter itself. Returns `(names . st)`.
-(def xa-air-l-rcc-box-names (bpnames ptys st acc)
+(def- xa-air-l-rcc-box-names (bpnames ptys st acc)
   (cond
     ((null bpnames) (cons (reverse acc) st))
     ((and (pairp ptys) (equal (car ptys) "f64"))
@@ -2065,7 +2065,7 @@
     (t (xa-air-l-rcc-box-names (cdr bpnames) (if (pairp ptys) (cdr ptys) nil) st (cons (car bpnames) acc)))))
 
 ;; Box each raw-`f64` `body_0` parameter into its bound name at the top of `body_0` (a known boxed f64).
-(def xa-air-l-rcc-emit-boxes (bpnames bxnames ptys st)
+(def- xa-air-l-rcc-emit-boxes (bpnames bxnames ptys st)
   (cond
     ((null bpnames) st)
     ((and (pairp ptys) (equal (car ptys) "f64"))
@@ -2187,7 +2187,7 @@
 
 ;; Function attributes of a lowered definition: `var-results` for a callee-forwarded return arity, and `loop-opt`
 ;; (plus `no-loop-vec` for a `'no-vec` mark, `acr-preempt` under preemptive ACR) when `-O2` marked field 14.
-(def xa-air-l-def-fn-attrs (def-item retcnt)
+(def- xa-air-l-def-fn-attrs (def-item retcnt)
   (let* ((tag (if (fx> (xa-list-len def-item) 14) (nth 14 def-item) nil))
          (fast (and (pairp tag) (eq (car tag) 'fp-contract-fast)))
          (lo1 (if fast (cdr tag) tag))
@@ -2229,11 +2229,11 @@
 ;;; guards. The first call still runs every guard, so traps are unchanged and the loop keeps constant stack.
 
 ;; True for the failure arm every synthesized parameter guard ends in.
-(def xa-air-l-s1-err-p (e)
+(def- xa-air-l-s1-err-p (e)
   (equal e (list '__xa_b_error "Runtime type error\n")))
 
 ;; Push the initializer of each `(name init)` binding of a synthesized guard `let` onto worklist `stk`.
-(def xa-air-l-s1-push-binds (bs stk)
+(def- xa-air-l-s1-push-binds (bs stk)
   (cond
     ((not (pairp bs)) stk)
     ((and (pairp (car bs)) (pairp (cdr (car bs)))) (xa-air-l-s1-push-binds (cdr bs) (cons (nth 1 (car bs)) stk)))
@@ -2272,38 +2272,38 @@
     (t (xa-air-l-s1-mentions-p (cdr stk) sym))))
 
 ;; Peel the synthesized guard chain off a body form: `(guards-outermost-first . core)`.
-(def xa-air-l-s1-peel (e acc)
+(def- xa-air-l-s1-peel (e acc)
   (if (and (pairp e) (xa-air-proper-list-p e) (fx= (xa-list-len e) 4) (eq (car e) 'if) (xa-air-l-s1-err-p (nth 3 e)))
     (xa-air-l-s1-peel (nth 2 e) (cons (nth 1 e) acc))
     (cons (reverse acc) e)))
 
 ;; Rewrap guards (innermost first) around `core` exactly as the parameter guard synthesis nests them.
-(def xa-air-l-s1-wrap (rgs core)
+(def- xa-air-l-s1-wrap (rgs core)
   (if (null rgs)
     core
     (xa-air-l-s1-wrap (cdr rgs) (list 'if (car rgs) core (list '__xa_b_error "Runtime type error\n")))))
 
 ;; Per-parameter flags: the parameter's name occurs in some guard.
-(def xa-air-l-s1-mask (names gs acc)
+(def- xa-air-l-s1-mask (names gs acc)
   (if (null names)
     (reverse acc)
     (xa-air-l-s1-mask (cdr names) gs (cons (xa-air-l-s1-mentions-p gs (string-to-symbol (car names))) acc))))
 
 ;; Elements of `xs` at the positions `mask` leaves unset (`xs` may be shorter: missing elements read as nil).
-(def xa-air-l-s1-pick (xs mask acc)
+(def- xa-air-l-s1-pick (xs mask acc)
   (cond
     ((null mask) (reverse acc))
     ((car mask) (xa-air-l-s1-pick (if (pairp xs) (cdr xs) nil) (cdr mask) acc))
     (t (xa-air-l-s1-pick (if (pairp xs) (cdr xs) nil) (cdr mask) (cons (if (pairp xs) (car xs) nil) acc)))))
 
 ;; Source names of a definition's parameters (the environment keys): the raw names when complete, else the SSA names.
-(def xa-air-l-s1-names (params raw-pnames)
+(def- xa-air-l-s1-names (params raw-pnames)
   (if (and (pairp raw-pnames) (fx= (xa-list-len raw-pnames) (xa-list-len params)))
     raw-pnames
     (xa-air-l-s1-col params 0 nil)))
 
 ;; Column `i` of a list of parameter specs `(name type facts)` (nil where absent).
-(def xa-air-l-s1-col (ps i acc)
+(def- xa-air-l-s1-col (ps i acc)
   (if (null ps)
     (reverse acc)
     (xa-air-l-s1-col (cdr ps) i (cons (xa-air-l-nth-or-nil (car ps) i) acc))))
@@ -2331,14 +2331,14 @@
                 (list 'self1 imask names ptys (xa-air-l-s1-col params 2 nil) nil nil nil)))))))
 
 ;; SSA values the environment binds to `names`, or `'bad` when one is unbound or a mutable cell.
-(def xa-air-l-s1-env-vals (names env acc)
+(def- xa-air-l-s1-env-vals (names env acc)
   (if (null names)
     (reverse acc)
     (let ((v (xa-sb-get-val (car names) env)))
       (if (stringp v) (xa-air-l-s1-env-vals (cdr names) env (cons v acc)) 'bad))))
 
 ;; `s1_*` block parameter specs: raw `f64` positions typed `f64`, the others `val` with the parameter's imported facts.
-(def xa-air-l-s1-specs (names ptys facts acc)
+(def- xa-air-l-s1-specs (names ptys facts acc)
   (if (null names)
     (reverse acc)
     (xa-air-l-s1-specs (cdr names) (if (pairp ptys) (cdr ptys) nil) (if (pairp facts) (cdr facts) nil)
@@ -2355,7 +2355,7 @@
 
 ;; Carry every ownership and known-struct fact of the unguarded parameters' incoming values onto the header's values:
 ;; the header receives exactly the values `body_0` receives (the same calls feed both), so the facts hold there too.
-(def xa-air-l-s1-own-copy (names olds news st)
+(def- xa-air-l-s1-own-copy (names olds news st)
   (if (or (null names) (null olds) (null news))
     st
     (xa-air-l-s1-own-copy (cdr names) (cdr olds) (cdr news)
@@ -2365,7 +2365,7 @@
 ;; unboxed, as `body_0` takes them), rebind those, record the guarded parameters' SSA values in the plan, and lower `core`
 ;; in tail position there. Without an installed plan, outside a constant-stack tail position, or for a second marker,
 ;; `core` lowers in place.
-(def xa-air-l-s1-open (x env in-tail want-mv kstk st)
+(def- xa-air-l-s1-open (x env in-tail want-mv kstk st)
   (let* ((plan (xa-air-l-st-self1 st))
          (vals (if (null plan) 'bad (xa-air-l-s1-env-vals (nth 2 plan) env nil))))
     (if (or (eq vals 'bad) (not in-tail) (fx> (xa-air-l-st-adepth st) 0) (not (null (xa-air-l-st-cstack st)))
@@ -2388,13 +2388,13 @@
           (xa-air-l-st-set-self1 st3 (list 'self1 gm (nth 2 plan) (nth 3 plan) (nth 4 plan) (car br) gvals nil)))))))
 
 ;; Elements of `xs` at the positions `mask` sets, nil at the others.
-(def xa-air-l-s1-pick-set (xs mask acc)
+(def- xa-air-l-s1-pick-set (xs mask acc)
   (if (null mask)
     (reverse acc)
     (xa-air-l-s1-pick-set (if (pairp xs) (cdr xs) nil) (cdr mask) (cons (if (and (car mask) (pairp xs)) (car xs) nil) acc))))
 
 ;; True when the argument SSA names `vnames` repeat the recorded guarded values at every guarded position.
-(def xa-air-l-s1-verbatim-p (vnames gvals mask)
+(def- xa-air-l-s1-verbatim-p (vnames gvals mask)
   (cond
     ((null mask) t)
     ((not (pairp vnames)) nil)
@@ -2414,13 +2414,13 @@
         (xa-air-l-st-set-loophdr st)))))
 
 ;; Raw blocks with `loop-header` added to the plan's `s1_*` header once some self tail call jumped to it.
-(def xa-air-l-s1-mark-hdr (raw-blks plan)
+(def- xa-air-l-s1-mark-hdr (raw-blks plan)
   (if (or (null plan) (not (nth 7 plan)))
     raw-blks
     (xa-air-l-s1-mark-loop raw-blks (nth 5 plan) nil)))
 
 ;; Worker of `xa-air-l-s1-mark-hdr` over raw `(name params insts term attrs)` blocks.
-(def xa-air-l-s1-mark-loop (bs nm acc)
+(def- xa-air-l-s1-mark-loop (bs nm acc)
   (if (null bs)
     (reverse acc)
     (let ((b (car bs)))
@@ -2436,7 +2436,7 @@
 ;; self-recursion divergence bit 64) and record intra-module callees.
 ;; Read the effect attribute once: `call.rt`/`tailcall.rt` honor an explicit override only when
 ;; `priv-p` is true, matching `xa-air-v-check-op-caps-eff`.
-(def xa-air-l-op-local-eff (op args attrs fn-name fn-map priv-p acc-eff callees)
+(def- xa-air-l-op-local-eff (op args attrs fn-name fn-map priv-p acc-eff callees)
   (let* ((opstr (str op))
          (info (xa-air-op-info op))
          (op-eff (xa-air-v-op-eff info))
@@ -2465,7 +2465,7 @@
        (cons (fxor (fxor (fxor acc-eff op-eff) attr-eff) rg-trap) callees)))))
 
 ;; Scan a block's instruction vector to aggregate local effects and intra-module call targets.
-(def xa-air-l-scan-insts-eff (insts i n fn-name fn-map priv-p eff callees)
+(def- xa-air-l-scan-insts-eff (insts i n fn-name fn-map priv-p eff callees)
   (if (fx>= i n)
     (cons eff callees)
     (let* ((ins (vec-ref insts i))
@@ -2474,7 +2474,7 @@
       (xa-air-l-scan-insts-eff insts (fx+ i 1) n fn-name fn-map priv-p (car r) (cdr r)))))
 
 ;; Scan all blocks and terminators of a function to collect its local effect bitmask and intra-module callee list.
-(def xa-air-l-scan-blks-eff (blocks b nb fn-name fn-map priv-p eff callees)
+(def- xa-air-l-scan-blks-eff (blocks b nb fn-name fn-map priv-p eff callees)
   (if (fx>= b nb)
     (cons eff callees)
     (let* ((blk (vec-ref blocks b))
@@ -2488,7 +2488,7 @@
       (xa-air-l-scan-blks-eff blocks (fx+ b 1) nb fn-name fn-map priv-p (car r2) (cdr r2)))))
 
 ;; Extract successor block indices referenced by `blk-ref` and `sw-arm` operands of a block terminator.
-(def xa-air-l-term-succs (args blkidx acc)
+(def- xa-air-l-term-succs (args blkidx acc)
   (if (null args)
     acc
     (let* ((a (car args))
@@ -2507,7 +2507,7 @@
 
 ;; Extract exceptional CFG successors from `h.catch.enter` instructions in a block.
 ;; It is the only instruction that carries the catch-entry flag used by the opcode table.
-(def xa-air-l-catch-succs (insts i n blkidx acc)
+(def- xa-air-l-catch-succs (insts i n blkidx acc)
   (if (fx>= i n)
     acc
     (let* ((inst (vec-ref insts i))
@@ -2522,7 +2522,7 @@
         (xa-air-l-catch-succs insts (fx+ i 1) n blkidx acc)))))
 
 ;; Collect all CFG successor block indices of a block from both `h.catch.enter` handlers and its terminator.
-(def xa-air-l-blk-succs (blk blkidx)
+(def- xa-air-l-blk-succs (blk blkidx)
   (let* ((insts (xa-air-blk-insts blk))
          (term (xa-air-blk-term blk))
          (acc0 (xa-air-l-catch-succs insts 0 (vec-len insts) blkidx nil)))
@@ -2531,7 +2531,7 @@
       (xa-air-l-term-succs (xa-air-term-args term) blkidx acc0))))
 
 ;; Iterative DFS over a function's CFG detecting any cycle/back-edge (which implies potential divergence).
-(def xa-air-l-has-back-edge-dfs (stk vis on-stk blocks blkidx)
+(def- xa-air-l-has-back-edge-dfs (stk vis on-stk blocks blkidx)
   (if (null stk)
     nil
     (let* ((top (car stk))
@@ -2552,7 +2552,7 @@
             (t (xa-air-l-has-back-edge-dfs nstk vis on-stk blocks blkidx))))))))
 
 ;; Test whether a function's CFG reachable from block 0 contains a loop back-edge.
-(def xa-air-l-has-back-edge-fast-p (blocks blkidx)
+(def- xa-air-l-has-back-edge-fast-p (blocks blkidx)
   (let ((s0 (xa-air-l-blk-succs (vec-ref blocks 0) blkidx)))
     (if (null s0)
       nil
@@ -2564,7 +2564,7 @@
 
 ;; Compute `(fn-name local-eff callees)` for one AIR function, adding divergence bit 64 when its CFG has
 ;; a back-edge.
-(def xa-air-l-fn-local-info (fn fn-map priv-p)
+(def- xa-air-l-fn-local-info (fn fn-map priv-p)
   (let* ((fname (xa-air-fn-name fn))
          (blocks (xa-air-fn-blocks fn))
          (nb (vec-len blocks))
@@ -2586,14 +2586,14 @@
       (xa-air-l-build-fn-map (cdr fns) (xa-sb-put (xa-air-fn-name fn) fn m)))))
 
 ;; Compute local effect masks and callee lists for every function in the module.
-(def xa-air-l-collect-local-infos (fns fn-map priv-p info-acc)
+(def- xa-air-l-collect-local-infos (fns fn-map priv-p info-acc)
   (if (null fns)
     (reverse info-acc)
     (xa-air-l-collect-local-infos (cdr fns) fn-map priv-p
       (cons (xa-air-l-fn-local-info (car fns) fn-map priv-p) info-acc))))
 
 ;; Split per-function local info records into separate `name -> local-eff` and call-graph adjacency maps.
-(def xa-air-l-build-leff-adj (infos leff-m adj-m)
+(def- xa-air-l-build-leff-adj (infos leff-m adj-m)
   (if (null infos)
     (cons leff-m adj-m)
     (let ((info (car infos)))
@@ -2602,14 +2602,14 @@
         (xa-sb-put (nth 0 info) (nth 2 info) adj-m)))))
 
 ;; Linear membership test for a string in a callee list (used to detect direct self-recursion cycles).
-(def xa-air-l-has-str-p ((xs xa-air-l-str-list) (target str)) -> bool
+(def- xa-air-l-has-str-p ((xs xa-air-l-str-list) (target str)) -> bool
   (cond
     ((null xs) nil)
     ((equal (car xs) target) t)
     (t (xa-air-l-has-str-p (cdr xs) target))))
 
 ;; Pop nodes off Tarjan's SCC stack down to the component root and remove them from the on-stack set.
-(def xa-air-l-tarjan-pop-scc ((scc-stk xa-air-l-str-list) (on-scc xa-air-l-str-set) (root str) (scc-acc xa-air-l-str-list)) -> list
+(def- xa-air-l-tarjan-pop-scc ((scc-stk xa-air-l-str-list) (on-scc xa-air-l-str-set) (root str) (scc-acc xa-air-l-str-list)) -> list
   (if (null scc-stk)
     (list scc-acc nil on-scc)
     (let* ((x (car scc-stk))
@@ -2621,7 +2621,7 @@
         (xa-air-l-tarjan-pop-scc rem-stk on1 root acc1)))))
 
 ;; Bitwise-OR the already-solved effect summaries of all outgoing callees from a node in an SCC.
-(def xa-air-l-scc-callees-eff ((callees xa-air-l-str-list) (eff-m xa-air-l-eff-map) (acc i64)) -> i64
+(def- xa-air-l-scc-callees-eff ((callees xa-air-l-str-list) (eff-m xa-air-l-eff-map) (acc i64)) -> i64
   (if (null callees)
     acc
     (let ((e (xa-sb-get-val (car callees) eff-m)))
@@ -2629,7 +2629,7 @@
 
 ;; Compute the combined effect bitmask for an entire strongly connected component from its local effects
 ;; and outgoing callee summaries.
-(def xa-air-l-scc-compute-eff (nodes leff-m adj-m eff-m acc)
+(def- xa-air-l-scc-compute-eff (nodes leff-m adj-m eff-m acc)
   (if (null nodes)
     acc
     (let* ((u (car nodes))
@@ -2647,7 +2647,7 @@
 
 ;; Iterative Tarjan's SCC traversal over the call graph, solving effect summaries bottom-up and marking
 ;; cyclic SCCs with divergence bit 64.
-(def xa-air-l-tarjan-dfs (dfs-stk leff-m adj-m idx-m low-m next-idx scc-stk on-scc eff-m)
+(def- xa-air-l-tarjan-dfs (dfs-stk leff-m adj-m idx-m low-m next-idx scc-stk on-scc eff-m)
   (if (null dfs-stk)
     (list idx-m low-m next-idx scc-stk on-scc eff-m)
     (let* ((top (car dfs-stk))
@@ -2699,7 +2699,7 @@
               (xa-air-l-tarjan-dfs rem-dfs leff-m adj-m idx-m low1 next-idx scc-stk1 on-scc1 eff-m1))))))))
 
 ;; Drive Tarjan's SCC effect propagation across all unvisited functions in the module.
-(def xa-air-l-tarjan-outer (infos leff-m adj-m idx-m low-m next-idx scc-stk on-scc eff-m)
+(def- xa-air-l-tarjan-outer (infos leff-m adj-m idx-m low-m next-idx scc-stk on-scc eff-m)
   (if (null infos)
     eff-m
     (let ((u (nth 0 (car infos))))
@@ -2720,7 +2720,7 @@
             (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st) (nth 4 st) (nth 5 st)))))))
 
 ;; Rebuild each AIR function record with its converged interprocedural effect summary bitmask.
-(def xa-air-l-apply-effs (fns eff-m acc)
+(def- xa-air-l-apply-effs (fns eff-m acc)
   (if (null fns)
     (reverse acc)
     (let* ((fn (car fns))
@@ -2746,7 +2746,7 @@
 ;;; ============================================================================
 
 ;; Marshal one evaluated Alien `val` argument into its raw C-ABI AIR scalar for `call.ext`.
-(def xa-air-l-ext-marshal-one (v ty st)
+(def- xa-air-l-ext-marshal-one (v ty st)
   (cond
     ((equal ty "i64")
      (xa-air-l-emit1 "fa" "i64" "call.rt" (list (list 'imm-sym "rt_ffi_val_to_i64") (list 'var v)) st))
@@ -2773,7 +2773,7 @@
 
 ;; Lower a canonical `(__xa_ffi_cb "afn" "names" "sig")` form, behind the Tier-1 gate, to the address of its static C-ABI
 ;; trampoline label (`l.sym.addr`, privileged) boxed as a `c-ptr` value; the label comes from the module callback table.
-(def xa-air-l-lower-ffi-cb (expr in-tail want-mv kstk st)
+(def- xa-air-l-lower-ffi-cb (expr in-tail want-mv kstk st)
   (if (not (xa-ffi-cb-canon-p expr))
     (xa-air-l-cont (list 'err "air-lower: malformed internal ffi-callback form") kstk st)
     (let* ((cb (xa-ffi-cb-decode expr))
@@ -2787,7 +2787,7 @@
           (xa-air-l-return (list 'ok (car rv)) in-tail want-mv kstk (cdr rv)))))))
 
 ;; Seed a lowering data table with `"CB:<sig-key>" -> "__alien_cb_<N>_<fn>"` entries from a callback key map.
-(def xa-air-l-seed-cb-tbl (ks cb-map tbl)
+(def- xa-air-l-seed-cb-tbl (ks cb-map tbl)
   (if (null ks)
     tbl
     (xa-air-l-seed-cb-tbl (cdr ks) cb-map (put tbl (cat "CB:" (car ks)) (get cb-map (car ks))))))
@@ -2858,7 +2858,7 @@
     (t (xa-air-l-emit-nil st))))
 
 ;; Test whether any signature entry in `fn-sigs` represents an `(extern-c ...)` declaration.
-(def xa-air-l-has-extern-c-sigs-loop (ks fn-sigs)
+(def- xa-air-l-has-extern-c-sigs-loop (ks fn-sigs)
   (if (null ks)
     nil
     (let ((sig (xa-sb-get-val (car ks) fn-sigs)))

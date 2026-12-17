@@ -100,7 +100,7 @@
            (xa-gtyp-any-neg-p (xa-nth-safe 3 t1) subst))))
 
 ;; Worker of `xa-gtyp-erase-neg-p` over the type arguments `args` of `name` from position `idx`.
-(def xa-gtyp-erase-neg-args-p (name mode args idx subst)
+(def- xa-gtyp-erase-neg-args-p (name mode args idx subst)
   (if (null (pairp args))
     nil
     (let ((m (xa-gtyp-inv-mode-at name mode idx subst)))
@@ -289,7 +289,7 @@
       (xa-gtyp-chk-any-args-loop hn args state dyn))))
 
 ;; Worker of `xa-gtyp-chk-any-args` raising the direct call's type error on the first obligated actual.
-(def xa-gtyp-chk-any-args-loop (hn args state dyn)
+(def- xa-gtyp-chk-any-args-loop (hn args state dyn)
   (if (null args)
     dyn
     (let ((ta (car args)))
@@ -320,7 +320,7 @@
 
 ;; Adds one member to a join-synthesized `any` accumulator `(rev-members . non-nil-count)` capped at `xa-gtyp-or-lim`;
 ;; explicit `("ea")` promotes to `'ea`, inferred `nil` poisons to `'any`, and exceeding the budget marks `'over`.
-(def xa-gtyp-ja-add (m acc)
+(def- xa-gtyp-ja-add (m acc)
   (cond
     ((eq acc 'ea) 'ea)
     ((xa-gtyp-ea-p m) 'ea)
@@ -340,7 +340,7 @@
     (t (cons (cons m (car acc)) (+ (cdr acc) 1)))))
 
 ;; Folds a member list into a join-synthesized `any` accumulator.
-(def xa-gtyp-ja-add-list (ms acc)
+(def- xa-gtyp-ja-add-list (ms acc)
   (if (null ms)
     acc
     (xa-gtyp-ja-add-list (cdr ms) (xa-gtyp-ja-add (car ms) acc))))
@@ -362,10 +362,10 @@
 
 ;; Deep-size cap (cons cells, nested join provenance included) of the member list one `("ja" ms)` may carry; a larger
 ;; list collapses to the fail-closed `("ja" 'over)`, so `"ja"` (one node in the size budget) never hides growth.
-(def xa-gtyp-ja-deep-lim () 256)
+(def- xa-gtyp-ja-deep-lim () 256)
 
 ;; Counts the cons cells of the trees on worklist `stk`, stopping once the count passes `lim`.
-(def xa-gtyp-sexp-n (stk n lim)
+(def- xa-gtyp-sexp-n (stk n lim)
   (cond
     ((null stk) n)
     ((> n lim) n)

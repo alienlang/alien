@@ -1,7 +1,7 @@
 ;;; src/xa_be_x64_opts_a2.aln -- Contiguous companion shard split from src/xa_be_x64_opts_a.aln.
 
 ;; Extract a 1..4-instruction straight-line stub body followed by `(7 tgt)`, returning `(cons body tgt)` or nil.
-(def xa-be-x64-stub-body (xs k acc)
+(def- xa-be-x64-stub-body (xs k acc)
   (if (null xs)
     nil
     (let* ((ins (car xs))
@@ -47,11 +47,11 @@
         (xa-be-x64-stub-collect (cdr cands) ref-cnt fall-m bad-m drop-m redir-m splice-m used-m)))))
 
 ;; Skip a dropped stub's instructions up through its terminating `(7 tgt)`.
-(def xa-be-x64-stub-skip (xs)
+(def- xa-be-x64-stub-skip (xs)
   (cond ((null xs) nil) ((fx= (car (car xs)) 7) (cdr xs)) (t (xa-be-x64-stub-skip (cdr xs)))))
 
 ;; Apply single-predecessor stub hoisting: drop hoisted stubs, redirect branches to `L_tgt`, and splice body at `L_tgt`.
-(def xa-be-x64-stub-rewrite (xs drop-m redir-m splice-m acc)
+(def- xa-be-x64-stub-rewrite (xs drop-m redir-m splice-m acc)
   (if (null xs) (reverse acc)
     (let* ((ins (car xs)) (op (car ins)))
       (cond
@@ -150,7 +150,7 @@
     (t (xa-be-x64-ddb-seed-bits (cdr ks) sb lo hi))))
 
 ;; Check none of `candidates` occur in the referenced set of xa-be-x64-ddb-index-bs (`sb` for `lo..hi`, else `refs`).
-(def xa-be-x64-ddb-unreferenced-bs-p (candidates refs sb lo hi)
+(def- xa-be-x64-ddb-unreferenced-bs-p (candidates refs sb lo hi)
   (cond
     ((null candidates) nil)
     ((let ((c (car candidates)))
@@ -159,7 +159,7 @@
     (t (xa-be-x64-ddb-unreferenced-bs-p (cdr candidates) refs sb lo hi))))
 
 ;; True if any label in `lbls` is non-local or present in `root-m` (jump-table target or address-taken handler).
-(def xa-be-x64-ddb-root-lbls-p (lbls root-m)
+(def- xa-be-x64-ddb-root-lbls-p (lbls root-m)
   (cond
     ((null lbls) nil)
     ((let ((l (nth 1 (car lbls)))) (or (not (xa-be-x64-peep-local-lbl-p l)) (has root-m l))) t)
@@ -167,7 +167,7 @@
 
 ;; Seed BFS worklist and reachable `!map` with entry block 0 plus all non-local/data-ref/address-taken root blocks,
 ;; then run `xa-be-x64-ddb-bfs` directly to keep `reach` uniquely owned (`!map`).
-(def xa-be-x64-ddb-seed (blks i nb root-m l2b work (reach !map))
+(def- xa-be-x64-ddb-seed (blks i nb root-m l2b work (reach !map))
   (cond
     ((fx>= i nb) (xa-be-x64-ddb-bfs blks nb l2b work reach))
     ((or (fx= i 0) (xa-be-x64-ddb-root-lbls-p (at (vec-ref blks i) 1) root-m))
@@ -175,7 +175,7 @@
     (t (xa-be-x64-ddb-seed blks (fx+ i 1) nb root-m l2b work reach))))
 
 ;; Iterative BFS over local CFG edges computing the exact `!map` of reachable block ids.
-(def xa-be-x64-ddb-bfs (blks nb l2b work (reach !map))
+(def- xa-be-x64-ddb-bfs (blks nb l2b work (reach !map))
   (if (null work) reach
     (let* ((bid (car work)) (b (vec-ref blks bid)))
       (xa-be-x64-ddb-bfs-ins (at b 2) (at b 3) (fx+ bid 1) blks nb l2b (cdr work) reach))))
@@ -195,7 +195,7 @@
 
 ;; Emit reachable blocks back into a flat x86-64 IR list, keeping any bare `(51)` alignment directive
 ;; that `lv-split` separated immediately before a reachable block header.
-(def xa-be-x64-ddb-emit (blks i nb reach acc)
+(def- xa-be-x64-ddb-emit (blks i nb reach acc)
   (cond
     ((fx>= i nb) (reverse acc))
     ((has reach i)
@@ -218,14 +218,14 @@
       (xa-be-x64-ddb-prune-tramps (cdr labels) root-m (if (has root-m l) (del tramps l) tramps)))))
 
 ;; Resolve local trampoline chain `L -> tramp-m[L] -> ...` with bounded fuel (safe on cycles).
-(def xa-be-x64-ddb-resolve (lbl tramp-m fuel)
+(def- xa-be-x64-ddb-resolve (lbl tramp-m fuel)
   (if (or (fx<= fuel 0) (not (has tramp-m lbl)))
     lbl
     (let ((nxt (get tramp-m lbl)))
       (if (equal nxt lbl) lbl (xa-be-x64-ddb-resolve nxt tramp-m (fx- fuel 1))))))
 
 ;; Rewrite `(5/6 cc L)` and `(7/8 L)` through `tramp-m`, returning `(cons rewritten-ir changed-p)`.
-(def xa-be-x64-ddb-apply-tramps (xs tramp-m chg acc)
+(def- xa-be-x64-ddb-apply-tramps (xs tramp-m chg acc)
   (if (null xs)
     (cons (reverse acc) chg)
     (let* ((ins (car xs))
@@ -296,7 +296,7 @@
     (xa-be-x64-drop-dead-blks ir2 (if (null keep-lbl) ref0 (put (if (null ref0) (map) ref0) keep-lbl t)))))
 
 ;; Mark an 8-byte aligned range `[off .. off + n - 8]` in `used-m` for dead stack-slot store analysis.
-(def xa-be-x64-dss-mark-span (off n used-m)
+(def- xa-be-x64-dss-mark-span (off n used-m)
   (if (fx<= n 0)
     used-m
     (xa-be-x64-dss-mark-span (fx+ off 8) (fx- n 8) (if (has used-m off) used-m (put used-m off t)))))
@@ -641,7 +641,7 @@
             (xa-be-x64-dss-cfg ir1 gc-floor safe-slot-min used-m pin-m)))))))
 
 ;; True when some store of `xs` is one `xa-be-x64-dss-filter` drops (so a function without any keeps its list).
-(def xa-be-x64-dss-any-dead-p (xs gc-floor safe-slot-min used-m)
+(def- xa-be-x64-dss-any-dead-p (xs gc-floor safe-slot-min used-m)
   (cond
     ((null xs) nil)
     ((let* ((ins (car xs))
@@ -820,7 +820,7 @@
               (xa-be-x64-nts-rw ir safe-m 0 nil))))))))
 
 ;; Drop every lea fact `(d . (s . disp))` of alist `lm` that defines or reads register `r`.
-(def xa-be-x64-lcse-kill (lm r acc)
+(def- xa-be-x64-lcse-kill (lm r acc)
   (cond
     ((null lm) acc)
     ((or (fx= (car (car lm)) r) (fx= (car (cdr (car lm))) r)) (xa-be-x64-lcse-kill (cdr lm) r acc))
@@ -895,7 +895,7 @@
 
 ;; True for straight-line ops a moved or duplicated loop test or return block may contain: anything but a label,
 ;; branch, call, return, pause, syscall, data or alignment directive.
-(def xa-be-x64-rot-plain-op-p (op)
+(def- xa-be-x64-rot-plain-op-p (op)
   (case op
     ((0 5 6 7 8 9 21 46 47 48 49 50 51 191 267 53 59 60 75 186) nil)
     (else t)))
@@ -903,7 +903,7 @@
 ;; Parse a loop-header test right after its label: 1..12 straight-line instructions, one `(5 cc E)` exit with an
 ;; invertible integer cc to a local label, then the body's local label `(0 B1)`. Returns
 ;; `(list rev-code cc E B1 rest)` (rest follows the `(0 B1)`), or nil.
-(def xa-be-x64-rot-hdr (xs k acc)
+(def- xa-be-x64-rot-hdr (xs k acc)
   (if (or (null xs) (fx> k 12))
     nil
     (let* ((ins (car xs))
@@ -920,7 +920,7 @@
 
 ;; Scan the hot remainder `xs` (stopping at `cold-first`) for the LAST unconditional back edge `(7 h)`, counting
 ;; calls before it. Returns `(list idx calls-before)` for that jump, or nil when there is none.
-(def xa-be-x64-rot-last-back (xs h cold-first i calls best)
+(def- xa-be-x64-rot-last-back (xs h cold-first i calls best)
   (if (or (null xs) (and (pairp cold-first) (eq (car (car xs)) (car cold-first)) (equal (car xs) cold-first)))
     best
     (let* ((ins (car xs))
@@ -933,7 +933,7 @@
         (t (xa-be-x64-rot-last-back (cdr xs) h cold-first (fx+ i 1) calls best))))))
 
 ;; True when the last emitted instruction `(car acc)` can fall through into what follows it.
-(def xa-be-x64-rot-falls-p (acc)
+(def- xa-be-x64-rot-falls-p (acc)
   (if (null acc)
     t
     (let ((op (car (car acc))))
@@ -942,7 +942,7 @@
 ;; Turn the reversed loop body `rev` into forward order, replacing every other latch `(7 h)` by the inverted test copy
 ;; `test; j!cc B1; jmp E` (`rtest` is the reversed test code), so no iteration pays a jump to the bottom test plus the
 ;; jump back.
-(def xa-be-x64-rot-latches (rev h rtest inv-cc b1 e-lbl acc)
+(def- xa-be-x64-rot-latches (rev h rtest inv-cc b1 e-lbl acc)
   (cond
     ((null rev) acc)
     ((and (fx= (car (car rev)) 7) (equal (nth 1 (car rev)) h))
@@ -958,7 +958,7 @@
 ;; their own copy of a test of at most 6 instructions (`test; j!cc B1; jmp E`). Loops whose body (up to the last back
 ;; edge) contains a call are not rotated and lose their alignment padding, which only costs NOPs there. Only the hot
 ;; region (before `cold-first`) is searched for back edges. Returns `(cons ir referenced-label-map)`.
-(def xa-be-x64-rotate-loops (xs ref cold-first acc)
+(def- xa-be-x64-rotate-loops (xs ref cold-first acc)
   (cond
     ((null xs) (cons (reverse acc) ref))
     ((and (fx= (car (car xs)) 51) (pairp (cdr xs)) (fx= (car (car (cdr xs))) 0)
@@ -1008,7 +1008,7 @@
 
 ;; Replace each hot back-edge `jmp H` to a collected unaligned loop header by a copy of H's test that branches back
 ;; into the body: `H-test; j!cc B1; jmp E` (loop inversion by duplication), aligning tight `B1` bodies to 16 bytes.
-(def xa-be-x64-dup-back-edges (xs hdrs seen cold-first in-cold acc ref)
+(def- xa-be-x64-dup-back-edges (xs hdrs seen cold-first in-cold acc ref)
   (if (null xs)
     (cons (reverse acc) ref)
     (let* ((ins (car xs))
@@ -1072,7 +1072,7 @@
       (xa-be-x64-rets-for-tgts (cdr ks) rets jm (if (has jm k) (put m k (get rets k)) m)))))
 
 ;; Return the forward code of a return block body (up to and including `ret`, at most 4 plain instructions), or nil.
-(def xa-be-x64-ret-body (xs k acc)
+(def- xa-be-x64-ret-body (xs k acc)
   (cond
     ((or (null xs) (fx> k 4)) nil)
     ((fx= (car (car xs)) 21) (reverse (cons (car xs) acc)))
@@ -1108,14 +1108,14 @@
         (else (xa-be-x64-collect-ref-lbls (cdr xs) m))))))
 
 ;; Collect the labels targeted by an unconditional `(7 L)` into map `m`.
-(def xa-be-x64-jmp-tgts (xs (m !map)) -> !map
+(def- xa-be-x64-jmp-tgts (xs (m !map)) -> !map
   (cond
     ((null xs) m)
     ((fx= (car (car xs)) 7) (xa-be-x64-jmp-tgts (cdr xs) (put m (nth 1 (car xs)) t)))
     (t (xa-be-x64-jmp-tgts (cdr xs) m))))
 
 ;; Add the exit label E of every collected header (`label -> (list rev-code cc E B1)`) to map `m`.
-(def xa-be-x64-hdr-exits (ks hdrs m)
+(def- xa-be-x64-hdr-exits (ks hdrs m)
   (if (null ks) m (xa-be-x64-hdr-exits (cdr ks) hdrs (put m (nth 2 (get hdrs (car ks))) t))))
 
 ;; Loop layout and exit cleanup between the forward passes and liveness: rotate aligned loops, invert small unaligned
@@ -2244,7 +2244,7 @@
 
 ;; Eliminate a block-local emergency scratch save/restore `(3 5 off r) <mid> (2 r 5 off)` using a dead caller-saved GPR.
 ;; Returns `(list nlive new-out new-lives)` or nil.
-(def xa-be-x64-lv-elim-emg-sc (ins out out-lives local-slot-m lbl-to-bid live-in-m call-arity-m ret-mask)
+(def- xa-be-x64-lv-elim-emg-sc (ins out out-lives local-slot-m lbl-to-bid live-in-m call-arity-m ret-mask)
   (let ((off (nth 2 ins)) (r (nth 3 ins)))
     (if (or (null local-slot-m) (not (fx= (nth 1 ins) 5)) (not (xa-be-x64-lv-caller-gpr-p r))
             (not (has local-slot-m off)))
@@ -2283,7 +2283,7 @@
 
 ;; Fold `(4 s imm32)` + `(22/23/24/25/26/27 dst s)` into immediate ALU/cmp, or `(4 s imm32)` + `(3 5 off s)`
 ;; into `(142 5 off imm32)` (`movq $imm32, off(%rbp)`) when `s` is dead in `l0`.
-(def xa-be-x64-lv-fold-imm-alu (ins rem o0 l0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
+(def- xa-be-x64-lv-fold-imm-alu (ins rem o0 l0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
   (let* ((s (nth 1 ins)) (imm (nth 2 ins)) (o0-op (car o0))
          (nop (case o0-op (22 10) (23 11) (24 12) (25 32) (26 31) (27 33) (else 0))))
     (cond
@@ -2318,7 +2318,7 @@
       (t nil))))
 
 ;; Drop `(145 w dst src)` (`movsx`, including `dst == src`) right before a narrow store consuming `dst` when `dst` dies.
-(def xa-be-x64-lv-fold-sext-store (ins rem o0 l0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
+(def- xa-be-x64-lv-fold-sext-store (ins rem o0 l0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
   (let ((w (nth 1 ins)) (dst (nth 2 ins)) (src (nth 3 ins)))
     (if (and (or (fx= w 8) (fx= w 16) (fx= w 32))
              (not (fx= dst 4)) (not (fx= dst 5)) (not (fx= src 4)) (not (fx= src 5))
@@ -2332,7 +2332,7 @@
 ;; Unscale tagged-shift roundtrips right after a 32-bit or narrower load (`movslq`/`movl`/`movzbl`/`movzwl`):
 ;; `(shl r 3; add/sub r 8*K; sar r 3)` -> `(add/sub r K)`, `(shl r 3; lea d [r+8*K]; sar d 3)` -> `(lea d [r+K])`,
 ;; and `(mov s r; shl s 3; lea d [s+8*K]; sar d 3)` -> `(mov s r; shl s 3; lea d [r+K])`.
-(def xa-be-x64-lv-unscale-narrow (ins rem out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
+(def- xa-be-x64-lv-unscale-narrow (ins rem out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
   (let ((r (nth 1 ins)))
     (if (or (fx= r 4) (fx= r 5) (null (cdr out)) (null (cdr (cdr out))))
       nil
@@ -2406,7 +2406,7 @@
 
 ;; Distribute `(shl r1 k) ... (shl r2 k); (or/and/xor d s)` into `... (or/and/xor d s); (shl d k)` when `s` and flags die,
 ;; cascading once on the newly produced `(shl d k)` so 4-way bit-packed trees collapse to a single trailing shift.
-(def xa-be-x64-lv-fold-shl-dist (ins rem out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
+(def- xa-be-x64-lv-fold-shl-dist (ins rem out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
   (let ((r1 (nth 1 ins)) (k (nth 2 ins)))
     (if (or (not (numberp k)) (fx< k 1) (fx> k 63) (fx= r1 4) (fx= r1 5))
       nil

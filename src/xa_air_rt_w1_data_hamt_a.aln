@@ -105,7 +105,7 @@
 
 ;; Wraps a `(routine name params -> rets (attrs ...) stmts...)` form's statements as the portable arm of an
 ;; `(impl ...)` with `x86-64` and optional `aarch64` arms.
-(def xa-air-rt-w1d-with-arch-arms (rform x86-stmts a64-stmts)
+(def- xa-air-rt-w1d-with-arch-arms (rform x86-stmts a64-stmts)
   (let ((rest (cdr (cdr (cdr (cdr (cdr (cdr rform))))))))
     (append (list (nth 0 rform) (nth 1 rform) (nth 2 rform) (nth 3 rform) (nth 4 rform) (nth 5 rform))
       (list (if a64-stmts

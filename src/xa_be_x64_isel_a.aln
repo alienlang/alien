@@ -8,20 +8,20 @@
 
 ;; Emit prologue + entry parameter setup
 ;; Push `cnt` tagged-nil (7) qwords in a counted prologue to zero-initialize GC spill/staging slots.
-(def xa-be-x64-push-nil-slots (cnt st)
+(def- xa-be-x64-push-nil-slots (cnt st)
   (if (fx<= cnt 0)
     st
     (xa-be-x64-push-nil-slots (fx- cnt 1) (xa-be-x64-emit (list 20 7) st))))
 
 ;; Push callee-saved root GPRs directly into the counted GC frame area so GC scans and updates them.
-(def xa-be-x64-push-roots (regs st)
+(def- xa-be-x64-push-roots (regs st)
   (if (null regs)
     st
     (xa-be-x64-push-roots (cdr regs)
       (xa-be-x64-emit (list 18 (xa-be-x64-gpr-id (car regs))) st))))
 
 ;; Save callee-saved GPRs to their raw rbp-relative slots in uncounted (non-GC) frames.
-(def xa-be-x64-save-raw-roots (pairs st)
+(def- xa-be-x64-save-raw-roots (pairs st)
   (if (null pairs)
     st
     (let* ((p (car pairs))
@@ -40,7 +40,7 @@
         (xa-be-x64-emit (list 2 rid 5 off) st)))))
 
 ;; Reload callee-saved GPRs from their raw rbp-relative save slots in uncounted epilogues.
-(def xa-be-x64-restore-roots-raw (pairs st)
+(def- xa-be-x64-restore-roots-raw (pairs st)
   (if (null pairs)
     st
     (let* ((p (car pairs))
@@ -50,7 +50,7 @@
         (xa-be-x64-emit (list 2 rid 5 off) st)))))
 
 ;; When (prof-fid N) is set, increment call counter xpc_N_c and record entry RDTSC into the frame.
-(def xa-be-x64-emit-prof-entry (fr st)
+(def- xa-be-x64-emit-prof-entry (fr st)
   (let ((fid (xa-be-x64-fr-prof-fid fr)))
     (if (null fid)
       st
@@ -114,7 +114,7 @@
         (xa-be-x64-fn-entry-aliases (cdr attrs) acc)))))
 
 ;; Emit label definitions for all extra function entry aliases at the function's start address.
-(def xa-be-x64-emit-entry-aliases (aliases st)
+(def- xa-be-x64-emit-entry-aliases (aliases st)
   (if (null aliases)
     st
     (xa-be-x64-emit-entry-aliases (cdr aliases) (xa-be-x64-emit (list 0 (car aliases)) st))))
@@ -340,7 +340,7 @@
       (xa-be-x64-emit (list 150 200 0)))))
 
 ;; Emit per-slot loads from the thread-context extra-args buffer into allocated GPR/XMM/stack locations.
-(def xa-be-x64-load-extra-params-loop (extras fr st)
+(def- xa-be-x64-load-extra-params-loop (extras fr st)
   (if (null extras)
     st
     (let* ((it (car extras))
@@ -419,14 +419,14 @@
     (t 0)))
 
 ;; Count trailing zero bits of a positive integer to compute log2 for power-of-two shift lowering, or -1 if non-power-of-two.
-(def xa-be-x64-pow2-shift-loop (n sh)
+(def- xa-be-x64-pow2-shift-loop (n sh)
   (cond
     ((fx= n 1) sh)
     ((fx= (fxand n 1) 1) -1)
     (t (xa-be-x64-pow2-shift-loop (fxshr n 1) (fx+ sh 1)))))
 
 ;; Return log2(imm) when `imm >= 2` is an exact power of two for shift strength reduction, or -1 otherwise.
-(def xa-be-x64-pow2-shift (imm)
+(def- xa-be-x64-pow2-shift (imm)
   (if (and (fx>= imm 2) (fx= (fxand imm (fx- imm 1)) 0))
     (xa-be-x64-pow2-shift-loop imm 0)
     -1))
@@ -628,7 +628,7 @@
   (xa-be-x64-emit-alu-ovf-core rr-op cc d-res d-flag t op-a op-b loc-map vmap fr data-map st))
 
 ;; Map zero-comparison condition codes to flag predicates valid after `test r, r` (identical ZF/SF/OF=0/CF=0 to `cmp r, 0`).
-(def xa-be-x64-test0-cc (cc)
+(def- xa-be-x64-test0-cc (cc)
   (cond
     ((or (equal cc "e") (equal cc "ne") (equal cc "le") (equal cc "g")) cc)
     ((equal cc "l") "s")
@@ -982,7 +982,7 @@
            (xa-be-x64-emit (list 2 t0 5 tmp1))))))))
 
 ;; Single-copy atomic 16-bit load via 8B-aligned qword read (for l.load.acq / l.load.sc)
-(def xa-be-x64-load-i16-atomic (dst-xloc op-base op-off zext-p loc-map vmap fr data-map st)
+(def- xa-be-x64-load-i16-atomic (dst-xloc op-base op-off zext-p loc-map vmap fr data-map st)
   (let* ((dg (xa-be-x64-op-gpr-id dst-xloc))
          (need-save-rcx (not (fx= dg 1)))
          (t0 (if (and (fx>= dg 0) (not (fx= dg 1))) dg (xa-be-x64-pick-gpr-temp (list 1))))
@@ -1096,7 +1096,7 @@
   (xa-be-x64-emit-load-ex dst-xloc args dty atom-p nil loc-map vmap fr data-map st))
 
 ;; Emit a sequentially-consistent memory barrier via locked `xchg [rbp+tmp2], r11`.
-(def xa-be-x64-emit-sc-fence (fr st)
+(def- xa-be-x64-emit-sc-fence (fr st)
   (->> st
     (xa-be-x64-emit (list 4 11 0))
     (xa-be-x64-emit (list 73 5 (xa-be-x64-fr-tmp2 fr) 11))))

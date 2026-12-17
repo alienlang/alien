@@ -424,7 +424,7 @@
                             (xa-be-x64-collect-dead-gc k-roots n-gc live1 wr-m nil))))))))))))))))
 
 ;; Copy evacuated multi-value results out of GC staging slots into h.arena.exit destinations.
-(def xa-be-x64-move-stage-to-dsts (dsts idx argc fr loc-map vmap st)
+(def- xa-be-x64-move-stage-to-dsts (dsts idx argc fr loc-map vmap st)
   (if (null dsts)
     st
     (let* ((d (car dsts))
@@ -711,7 +711,7 @@
 
 ;; Emit a runtime CPUID feature-bit probe (preserving rbx, checking max leaf and optional
 ;; OSXSAVE/XGETBV YMM state) returning 0/1.
-(def xa-be-x64-emit-cpuid-bit (leaf subleaf reg-id mask need-xgetbv d0-xloc fr st)
+(def- xa-be-x64-emit-cpuid-bit (leaf subleaf reg-id mask need-xgetbv d0-xloc fr st)
   (let* ((tmp0 (xa-be-x64-fr-tmp0 fr))
          (lfail-r (xa-be-x64-new-lbl ".Lcpf_" st))
          (lfail (car lfail-r))
@@ -820,7 +820,7 @@
           (xa-be-x64-emit (list 2 areg 5 tmp0)))))))
 
 ;; Emit a direct store into thread-context slot `[gs:off]` from a GPR, XMM register, i32 immediate, or materialized operand.
-(def xa-be-x64-emit-tc-store-direct (off op-v loc-map vmap fr data-map st)
+(def- xa-be-x64-emit-tc-store-direct (off op-v loc-map vmap fr data-map st)
   (let* ((v-var-p (eq (xa-air-v-op-tag op-v) 'var))
          (vxloc (if v-var-p (xa-be-x64-vreg-loc (xa-air-v-op-arg1 op-v) loc-map vmap fr) nil))
          (vg (if v-var-p (xa-be-x64-op-gpr-id vxloc) -1))
@@ -869,7 +869,7 @@
               (xa-be-x64-emit (list 2 areg 5 tmp0)))))))))
 
 ;; Return the lane bitmask (0xff, 0xffff, or 0xffffffff) for sub-64-bit atomic emulation.
-(def xa-be-x64-sub64-mask (mty)
+(def- xa-be-x64-sub64-mask (mty)
   (cond ((or (equal mty "b1") (equal mty "i8")) 255) ((equal mty "i16") 65535) (t 4294967295)))
 
 ;; Atomic CAS retry loop for <64b widths (i8, i16, i32, f32) mapped onto aligned 64-bit qword
@@ -1070,7 +1070,7 @@
 
 ;; Precompute the 64-bit replicated lane pattern for a compile-time integer v.broadcast constant (i8/i16/i32/i64).
 ;; Returns a signed two's-complement i64 suitable for opcode 4 (mov-ri / movabs), or nil for non-integer lanes.
-(def xa-be-x64-const-bcast-rep64 (ety imm)
+(def- xa-be-x64-const-bcast-rep64 (ety imm)
   (cond
     ((equal ety "i8")
      (let ((c (mod imm 256)))
@@ -1177,7 +1177,7 @@
 
 ;; Emit scalar emulation for one SIMD lane (f32, f64 or integer i8/i16/i32/i64) operating in tmp0/tmp1/tmp2; an op
 ;; the lane type has no emulation for fails closed instead of falling into another op's sequence.
-(def xa-be-x64-simd-lane-step (opstr ety off tmp0 tmp1 tmp2 tx t2 st)
+(def- xa-be-x64-simd-lane-step (opstr ety off tmp0 tmp1 tmp2 tx t2 st)
   (let ((d-a (fx+ tmp0 off))
         (d-b (fx+ tmp1 off))
         (d-c (fx+ tmp2 off))
@@ -1276,7 +1276,7 @@
            (t (xa-be-x64-emit (list 3 5 d-a 0) s3))))))))
 
 ;; Unroll scalar lane-by-lane emulation for SIMD ops without a baseline SSE2 instruction (e.g. v.cmpeq f64, i32/f32 ops).
-(def xa-be-x64-simd-lane-loop (opstr ety idx lanes eb tmp0 tmp1 tmp2 tx t2 st)
+(def- xa-be-x64-simd-lane-loop (opstr ety idx lanes eb tmp0 tmp1 tmp2 tx t2 st)
   (if (fx>= idx lanes)
     st
     (let* ((off (fx* idx eb))
@@ -1361,7 +1361,7 @@
       (xa-be-x64-emit-v-lane-op opstr d0-xloc vty op-a op-b nil loc-map vmap fr data-map st))))
 
 ;; Find an allocated XMM operand, or report that it needs materialization.
-(def xa-be-x64-op-xmm-reg (op loc-map vmap fr)
+(def- xa-be-x64-op-xmm-reg (op loc-map vmap fr)
   (if (eq (xa-air-v-op-tag op) 'var)
     (xa-be-x64-op-xmm-id (xa-be-x64-vreg-loc (xa-air-v-op-arg1 op) loc-map vmap fr))
     -1))
@@ -1488,7 +1488,7 @@
       (t (xa-be-x64-emit-v-lane-op "v.fma" d0-xloc vty op-a op-b op-c loc-map vmap fr data-map st)))))
 
 ;; Extract the high-byte sign bit of each multi-byte lane from a pmovmskb result into consecutive low bits.
-(def xa-be-x64-pack-movemask-loop (idx lanes eb rd tmp0 st)
+(def- xa-be-x64-pack-movemask-loop (idx lanes eb rd tmp0 st)
   (if (fx>= idx lanes)
     st
     (let ((st1 (->> st
@@ -1528,7 +1528,7 @@
     (if (fx< dg 0) (xa-be-x64-emit (list 2 t0 5 tmp1) s3) s3)))
 
 ;; Emit one horizontal floating-point reduction step (add, mul, or NaN-propagating min/max) on XMM accumulators.
-(def xa-be-x64-simd-red-float-step (rop ety d-x tx t2 st)
+(def- xa-be-x64-simd-red-float-step (rop ety d-x tx t2 st)
   (let* ((s0 (if (equal ety "f32")
                (->> st (xa-be-x64-emit (list 114 t2 5 d-x)) (xa-be-x64-emit (list 116 t2 t2)))
                (xa-be-x64-emit (list 95 t2 5 d-x) st))))
@@ -1553,14 +1553,14 @@
       (t (xa-be-x64-emit (list 86 tx t2) s0)))))
 
 ;; Unroll horizontal floating-point vector reduction across lanes 1..N-1.
-(def xa-be-x64-simd-red-float-loop (rop ety idx lanes eb tmp0 tx t2 st)
+(def- xa-be-x64-simd-red-float-loop (rop ety idx lanes eb tmp0 tx t2 st)
   (if (fx>= idx lanes)
     st
     (xa-be-x64-simd-red-float-loop rop ety (fx+ idx 1) lanes eb tmp0 tx t2
       (xa-be-x64-simd-red-float-step rop ety (fx+ tmp0 (fx* idx eb)) tx t2 st))))
 
 ;; Unroll horizontal integer vector reduction (add/mul/and/or/xor/signed min/max) across lanes 1..N-1.
-(def xa-be-x64-simd-red-int-loop (rop ety idx lanes eb tmp0 r-acc st)
+(def- xa-be-x64-simd-red-int-loop (rop ety idx lanes eb tmp0 r-acc st)
   (if (fx>= idx lanes)
     st
     (let* ((d-x (fx+ tmp0 (fx* idx eb)))
@@ -1706,7 +1706,7 @@
     (xa-be-x64-load-const-reg op reg nil data-map st)))
 
 ;; Emit the minimal branchless `cmovcc` sequence given RFLAGS set from the select condition and aliasing info.
-(def xa-be-x64-emit-sel-cmov (dg op-t tg op-f fg data-map st)
+(def- xa-be-x64-emit-sel-cmov (dg op-t tg op-f fg data-map st)
   (cond
     ((and (fx= dg tg) (fx= dg fg)) st)
     ((fx= dg tg)
@@ -1780,7 +1780,7 @@
            (xa-be-x64-store-gpr d0-xloc 11)))))))
 
 ;; Fallback lowering for l.select (uses branchless cmovcc for all scalar selects; triggers framed retry when tmp0..2 needed).
-(def xa-be-x64-emit-sel-branch (d0-xloc op-c op-t op-f loc-map vmap fr data-map st)
+(def- xa-be-x64-emit-sel-branch (d0-xloc op-c op-t op-f loc-map vmap fr data-map st)
   (if (and (xa-be-x64-sel-scalar-xloc-p d0-xloc)
            (xa-be-x64-sel-scalar-op-p op-t loc-map vmap fr)
            (xa-be-x64-sel-scalar-op-p op-f loc-map vmap fr))
@@ -1841,7 +1841,7 @@
           (t (xa-be-x64-emit-sel-branch d0-xloc op-c op-t op-f loc-map vmap fr data-map st)))))))
 
 ;; Emit unrolled 8-byte load/store pairs (rsi -> rdi via r11) for small constant-length l.memcpy.
-(def xa-be-x64-emit-memcpy-imm-qwords (off rem st)
+(def- xa-be-x64-emit-memcpy-imm-qwords (off rem st)
   (if (fx< rem 8)
     (cons off st)
     (xa-be-x64-emit-memcpy-imm-qwords (fx+ off 8) (fx- rem 8)
@@ -1850,7 +1850,7 @@
         (xa-be-x64-emit (list 3 7 off 11))))))
 
 ;; Emit unrolled 1-byte load/store pairs for trailing bytes (<4) of a constant-length l.memcpy.
-(def xa-be-x64-emit-memcpy-imm-bytes (off rem st)
+(def- xa-be-x64-emit-memcpy-imm-bytes (off rem st)
   (if (fx<= rem 0)
     st
     (xa-be-x64-emit-memcpy-imm-bytes (fx+ off 1) (fx- rem 1)
@@ -1991,7 +1991,7 @@
 ;; `a op b` in place when dst = a, after a register copy when dst is distinct, and commuted for integer lanes or the
 ;; bitwise `v.or` when dst = b (float arithmetic keeps the `a op b` operand order, so NaN-payload selection matches
 ;; the scalar path).
-(def xa-be-x64-v-fast-binop (opstr args d0-xloc d0-ty valtbl loc-map vmap fr st)
+(def- xa-be-x64-v-fast-binop (opstr args d0-xloc d0-ty valtbl loc-map vmap fr st)
   (let* ((op-a (nth 0 args))
          (op-b (nth 1 args))
          (vty (xa-air-v-op-type op-a valtbl))
@@ -2026,7 +2026,7 @@
       (t (xa-be-x64-emit (list opc dx ax) st)))))
 
 ;; Whether a vector lane element type is floating point.
-(def xa-be-x64-v-float-p (ety) (or (equal ety "f64") (equal ety "f32")))
+(def- xa-be-x64-v-float-p (ety) (or (equal ety "f64") (equal ety "f32")))
 
 ;; Register-resident 32-byte `v.fma` (dst = a*b + c) as `vfmadd231` accumulating into the addend's register: the RA
 ;; ties dst to c, otherwise c is first copied into a distinct dst. The 231 form keeps the operand order of the
@@ -2056,7 +2056,7 @@
 ;; then vbroadcastss/vbroadcastsd, which copy the low lane bits unchanged; a 16-byte i8 splat multiplies the low byte by
 ;; 0x01010101 in r11 and pshufd-replicates the dword; a 16-byte f64 splat is unpcklpd. Other forms return nil
 ;; (xa-be-x64-wide-bcast-bad-p mirrors the 32-byte cases).
-(def xa-be-x64-v-fast-broadcast (src-op d0-xloc d0-ty loc-map vmap fr st)
+(def- xa-be-x64-v-fast-broadcast (src-op d0-xloc d0-ty loc-map vmap fr st)
   (let* ((vi (xa-be-x64-vec-info d0-ty))
          (ety (nth 0 vi))
          (tb (nth 3 vi))
@@ -2183,7 +2183,7 @@
 ;; Register-resident `v.extract`: the high 16-byte half of a 32-byte vector is vextractf128 (the low half is the
 ;; register itself, copied with a VEX move); f64 lane k is half k/2 then unpckhpd for odd k; f32 lane k is half k/4
 ;; then pshufd. Copies of 16-byte sources stay legacy-SSE (valid on SSE2-only hosts). Other forms return nil.
-(def xa-be-x64-v-fast-extract (src-op k d0-xloc d0-ty valtbl loc-map vmap fr st)
+(def- xa-be-x64-v-fast-extract (src-op k d0-xloc d0-ty valtbl loc-map vmap fr st)
   (let* ((sty (xa-air-v-op-type src-op valtbl))
          (sb (xa-be-x64-v-bytes sty))
          (ety (nth 0 (xa-be-x64-vec-info sty)))
@@ -2279,7 +2279,7 @@
       (xa-be-x64-emit (list 11 4 16)))))
 
 ;; Converts staged lanes k..lanes-1 of `xa-be-x64-emit-v-widen-mem` (4-byte sources in tmp0, 8-byte results in tmp1).
-(def xa-be-x64-emit-v-widen-lanes (k lanes fl-p tmp0 tmp1 tx st)
+(def- xa-be-x64-emit-v-widen-lanes (k lanes fl-p tmp0 tmp1 tx st)
   (if (fx>= k lanes)
     st
     (xa-be-x64-emit-v-widen-lanes (fx+ k 1) lanes fl-p tmp0 tmp1 tx
@@ -2296,7 +2296,7 @@
 
 ;; Register-resident 32-byte AVX2 lowering for `v.umulhs` (u32*u32 >> (32+s)), `v.shr` (`vpsrld`), and `v.shl` (`vpslld`).
 ;; Uses native AVX2 ops (`251`/`255`/`274`/`275`/`276`), scratch `t0` (spilled only if live), and a saved `t1` when `ax != bx` and `dx` aliases `ax`/`bx`.
-(def xa-be-x64-v-fast-i32-ext (opstr args d0-xloc d0-ty loc-map vmap fr st)
+(def- xa-be-x64-v-fast-i32-ext (opstr args d0-xloc d0-ty loc-map vmap fr st)
   (let* ((vi (xa-be-x64-vec-info d0-ty)) (ety (nth 0 vi)) (tb (nth 3 vi))
          (um-p (equal opstr "v.umulhs"))
          (dx (xa-be-x64-op-xmm-id d0-xloc))
@@ -2338,7 +2338,7 @@
          (if f0 s5 (xa-be-x64-emit (list 127 t0 5 tmp3) s5)))))))
 
 ;; Lane loop for 128-bit staged fallback of `v.umulhs`, `v.shr`, and `v.shl` over `i32` lanes.
-(def xa-be-x64-v-i32-ext-loop (opstr k idx lanes tmp0 tmp1 st)
+(def- xa-be-x64-v-i32-ext-loop (opstr k idx lanes tmp0 tmp1 st)
   (if (fx>= idx lanes)
     st
     (let* ((d-a (fx+ tmp0 (fx* idx 4)))

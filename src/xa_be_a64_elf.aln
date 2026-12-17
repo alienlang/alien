@@ -33,7 +33,7 @@
           (t 536870911))))))
 
 ;; Populate `lin-m` with conservative `ALL29` for every block when fixed-point iteration hits its cap.
-(def xa-be-a64-peep-live-all29 (rev-blks lin-m)
+(def- xa-be-a64-peep-live-all29 (rev-blks lin-m)
   (if (null rev-blks)
     lin-m
     (xa-be-a64-peep-live-all29 (cdr rev-blks) (put lin-m (nth 0 (car rev-blks)) 536870911))))
@@ -128,7 +128,7 @@
       (xa-be-a64-peep-live-solve-fast lsums rev-blks lin-m iters))))
 
 ;; Check whether an instruction is a control-flow or call barrier that cross-insn retargeting must not cross.
-(def xa-be-a64-peep-retgt-barrier-p (op)
+(def- xa-be-a64-peep-retgt-barrier-p (op)
   (case op
     ((lbl b b-far bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far
       bl blr br ret svc brk)
@@ -136,7 +136,7 @@
     (else nil)))
 
 ;; Adjust prefix live masks when splicing out `(mov-rr rd2 d)` and retargeting producer from `d` to `rd2`.
-(def xa-be-a64-peep-fix-lout (pref-lout dbit rd2bit acc)
+(def- xa-be-a64-peep-fix-lout (pref-lout dbit rd2bit acc)
   (if (null pref-lout)
     acc
     (let ((m (car pref-lout)))
@@ -144,7 +144,7 @@
         (cons (fxor (fxand m (fxxor 536870911 dbit)) rd2bit) acc)))))
 
 ;; Zero-alloc read-only check whether a candidate `(mov-rr rd2 d)` exists within `fuel` steps before a barrier.
-(def xa-be-a64-peep-has-retgt-mov-p (d out fuel)
+(def- xa-be-a64-peep-has-retgt-mov-p (d out fuel)
   (if (or (null out) (fx<= fuel 0))
     nil
     (let* ((cand (car out))
@@ -156,7 +156,7 @@
 
 ;; Search up to `fuel` non-interfering instructions in `out` for `(mov-rr rd2 d)` with `d` dead after it.
 ;; Returns `(rd2 new-out new-lout)` or nil.
-(def xa-be-a64-peep-find-retgt-mov (d dbit out lout bl-use trap-live call-use-m fuel pref-out pref-lout)
+(def- xa-be-a64-peep-find-retgt-mov (d dbit out lout bl-use trap-live call-use-m fuel pref-out pref-lout)
   (if (or (null out) (fx<= fuel 0))
     nil
     (let* ((cand (car out))
@@ -183,7 +183,7 @@
                (cons cand pref-out) (cons clive pref-lout)))))))))
 
 ;; Verify no instruction in `rev-pref` reads or writes GPR bit `rbit`.
-(def xa-be-a64-peep-pref-no-touch-p (rev-pref rbit bl-use trap-live call-use-m)
+(def- xa-be-a64-peep-pref-no-touch-p (rev-pref rbit bl-use trap-live call-use-m)
   (if (null rev-pref)
     t
     (let* ((ud (xa-be-a64-peep-live-ud (car rev-pref) bl-use trap-live call-use-m))
@@ -203,7 +203,7 @@
       (t nil))))
 
 ;; Map `add-i`/`sub-i` + following load/store with dead address temp into a single folded offset load/store.
-(def xa-be-a64-peep-bwd-fold-add-mem (ins ins1 d-dead1)
+(def- xa-be-a64-peep-bwd-fold-add-mem (ins ins1 d-dead1)
   (let* ((op (car ins))
          (d (nth 1 ins))
          (base (nth 2 ins))
@@ -241,14 +241,14 @@
 
 ;; True when condition `cc` ignores the carry flag (every code except cs/cc/hi/ls), so its outcome is the same after
 ;; `cmp x, #0` (C=1, V=0) and after `tst`/`ands` (C=0, V=0) of operands with equal N and Z.
-(def xa-be-a64-peep-c-free-cc-p (cc)
+(def- xa-be-a64-peep-c-free-cc-p (cc)
   (let ((code (xa-be-a64-cc-code cc)))
     (not (or (fx= code 2) (fx= code 3) (fx= code 8) (fx= code 9)))))
 
 ;; Scan up to `fuel` instructions after a `cmp x, #0` that would become `tst`, proving every NZCV reader before the
 ;; next flag sink uses a carry-free condition and no control transfer carries the flags to an unknown reader
 ;; (local targets must be in `flag-m`; falling off the block end needs `ft-fdead`). nil when unsure.
-(def xa-be-a64-peep-c-free-readers-p (rest flag-m ft-fdead fuel)
+(def- xa-be-a64-peep-c-free-readers-p (rest flag-m ft-fdead fuel)
   (cond
     ((null rest) ft-fdead)
     ((fx<= fuel 0) nil)
@@ -290,7 +290,7 @@
 
 ;; Attempt 2-instruction backward dead-temp fusion between `ins` and `ins1` (`(car out)`), given `d-dead1`; `rest`
 ;; (the instructions after `ins1`), `flag-m` and `ft-fdead` let flag-changing folds prove the readers unaffected.
-(def xa-be-a64-peep-bwd-fuse2 (ins ins1 d-dead1 rest flag-m ft-fdead)
+(def- xa-be-a64-peep-bwd-fuse2 (ins ins1 d-dead1 rest flag-m ft-fdead)
   (let* ((op (car ins))
          (op1 (car ins1))
          (d (nth 1 ins)))
@@ -690,7 +690,7 @@
     (else nil)))
 
 ;; Return the highest zero-extended bit index for a narrow zero-extending load opcode (`ldr-b/h/w`), or -1.
-(def xa-be-a64-peep-zload-top (op)
+(def- xa-be-a64-peep-zload-top (op)
   (case op
     ((ldr-b ldur-b ldr-rb) 7)
     ((ldr-h ldur-h ldr-rh) 15)
@@ -1014,13 +1014,13 @@
                                 (xa-be-a64-peep-next-dmov op dmov) bcfg)))))))))))))))))
 
 ;; Backward single-block pass performing dead pure-def/dead-cmp elimination, dead-temp fusion, and 0..4-insn retargeting.
-(def xa-be-a64-peep-bwd-blk (rev-insns live out lout bl-use trap-live call-use-m flag-m ft-fdead)
+(def- xa-be-a64-peep-bwd-blk (rev-insns live out lout bl-use trap-live call-use-m flag-m ft-fdead)
   (xa-be-a64-peep-bwd-blk-fast rev-insns live out lout
     (if (null out) 5 (xa-be-a64-peep-mov-dist out 0))
     (vec bl-use trap-live call-use-m flag-m ft-fdead)))
 
 ;; Rewrite every basic block in `rev-blks` using solved `lin-m` and concatenate blocks back into forward IR order.
-(def xa-be-a64-peep-bwd-all (rev-blks lbl-m lin-m bl-use trap-live call-use-m flag-m acc)
+(def- xa-be-a64-peep-bwd-all (rev-blks lbl-m lin-m bl-use trap-live call-use-m flag-m acc)
   (if (null rev-blks)
     acc
     (let* ((blk (car rev-blks))
@@ -1045,7 +1045,7 @@
       (xa-be-a64-peep-sink-bad-lbls (cdr ks) lbl-m (put seen b t) bad1))))
 
 ;; Count local branch references, mark fallthrough targets, and detect indirect `br` across `rev-blks` for `sink-movz`.
-(def xa-be-a64-peep-sink-scan (rev-blks ref-cnt fall-m has-br)
+(def- xa-be-a64-peep-sink-scan (rev-blks ref-cnt fall-m has-br)
   (if (null rev-blks)
     (list ref-cnt fall-m has-br)
     (let* ((blk (car rev-blks))
@@ -1064,7 +1064,7 @@
 
 ;; Search up to `fuel` instructions before a conditional branch in reversed block `rem` for a dead-on-fallthrough
 ;; `(movz/movn d imm hw)` (`0 <= d <= 25`) safe to sink into unique target `tbid`; returns `(cons mov-ins new-rem)` or nil.
-(def xa-be-a64-peep-sink-find (rem br-read ft-live tgt-live bl-use trap-live call-use-m fuel mids-touch skipped-rev)
+(def- xa-be-a64-peep-sink-find (rem br-read ft-live tgt-live bl-use trap-live call-use-m fuel mids-touch skipped-rev)
   (if (or (null rem) (fx<= fuel 0))
     nil
     (let* ((ins (car rem))
@@ -1088,14 +1088,14 @@
         (t nil)))))
 
 ;; Splice `mov-ins` right after the single leading `(lbl ...)` of forward list `fwd`, returning reversed block instructions.
-(def xa-be-a64-peep-splice-fwd (fwd mov-ins acc)
+(def- xa-be-a64-peep-splice-fwd (fwd mov-ins acc)
   (if (and (pairp fwd) (eq (car (car fwd)) 'lbl))
     (xa-rev-prepend (cdr fwd) (cons mov-ins (cons (car fwd) acc)))
     (xa-rev-prepend fwd (cons mov-ins acc))))
 
 ;; First pass of `sink-movz`: strip sinkable `movz`/`movn` from source blocks and collect `tbid -> mov-ins` in `splice-m`.
 ;; Refuses entry block 0, fallthrough targets, multi-label/non-local blocks (`fall-m`), and blocks with no fallthrough successor.
-(def xa-be-a64-peep-sink-collect (rev-blks max-bid lbl-m lin-m ref-cnt fall-m bl-use trap-live call-use-m splice-m acc)
+(def- xa-be-a64-peep-sink-collect (rev-blks max-bid lbl-m lin-m ref-cnt fall-m bl-use trap-live call-use-m splice-m acc)
   (if (null rev-blks)
     (cons (reverse acc) splice-m)
     (let* ((blk (car rev-blks))
@@ -1122,7 +1122,7 @@
         (xa-be-a64-peep-sink-collect (cdr rev-blks) max-bid lbl-m lin-m ref-cnt fall-m bl-use trap-live call-use-m splice-m (cons blk acc))))))
 
 ;; Second pass of `sink-movz`: insert each sunk `movz`/`movn` at the entry of its unique target block.
-(def xa-be-a64-peep-sink-apply (rev-blks splice-m acc)
+(def- xa-be-a64-peep-sink-apply (rev-blks splice-m acc)
   (if (null rev-blks)
     (reverse acc)
     (let* ((blk (car rev-blks))
@@ -1134,7 +1134,7 @@
         (xa-be-a64-peep-sink-apply (cdr rev-blks) splice-m (cons blk acc))))))
 
 ;; Sink dead-on-fallthrough `movz`/`movn` across `0..2` pure ops + conditional branch into single-label unique-pred targets.
-(def xa-be-a64-peep-sink-movz (rev-blks lbl-m lin-m bl-use trap-live call-use-m)
+(def- xa-be-a64-peep-sink-movz (rev-blks lbl-m lin-m bl-use trap-live call-use-m)
   (if (null rev-blks)
     rev-blks
     (let* ((max-bid (nth 0 (car rev-blks)))
@@ -1169,7 +1169,7 @@
          (xa-be-a64-peep-bwd-all rblks1 lbl-m lin-m bl-use trap-live call-use-m flag-m nil))))))
 
 ;; Fast pre-scan for `[x28+224]` MV-marker CFG pass: returns `(cons has-clr-p x28-escaped-p)`.
-(def xa-be-a64-mv-prescan (xs has-clr)
+(def- xa-be-a64-mv-prescan (xs has-clr)
   (if (null xs)
     (cons has-clr nil)
     (let* ((ins (car xs))
@@ -1189,7 +1189,7 @@
 
 ;; Split IR into basic blocks `(bid fwd-insns succ-lbls ft-p term-kind)` + `(lbl-m . bad-in-m)` for MV-clear CFG analysis.
 ;; `term-kind`: `'normal`, `'ret`, `'ext-jmp`, `'brk`, `'br`.
-(def xa-be-a64-mv-split (xs bid cur-rev cur-nonlbl lbl-m bad-m acc)
+(def- xa-be-a64-mv-split (xs bid cur-rev cur-nonlbl lbl-m bad-m acc)
   (if (null xs)
     (let ((acc1 (if (null cur-rev) acc (cons (list bid (reverse cur-rev) nil nil 'ext-jmp) acc))))
       (list (reverse acc1) lbl-m bad-m))
@@ -1231,7 +1231,7 @@
          (xa-be-a64-mv-split r1 bid (cons ins cur-rev) t lbl-m bad-m acc))))))
 
 ;; Check whether `ins` is a non-frame store that conservatively clears forward `mvclr`.
-(def xa-be-a64-mv-nonfp-store-p (ins)
+(def- xa-be-a64-mv-nonfp-store-p (ins)
   (let ((op (car ins)))
     (case op
       ((str-x stur-x str-w stur-w str-h stur-h str-b stur-b str-d stur-d str-s stur-s str-q stur-q
@@ -1242,21 +1242,21 @@
       (else nil))))
 
 ;; Check whether any leading `(lbl ...)` of `fwd` is marked in `bad-m`.
-(def xa-be-a64-mv-leading-bad-p (fwd bad-m)
+(def- xa-be-a64-mv-leading-bad-p (fwd bad-m)
   (cond
     ((or (null fwd) (not (eq (car (car fwd)) 'lbl))) nil)
     ((has bad-m (nth 1 (car fwd))) t)
     (t (xa-be-a64-mv-leading-bad-p (cdr fwd) bad-m))))
 
 ;; Check whether all predecessors of `bid` currently have `out[pred] == t`.
-(def xa-be-a64-mv-all-preds-t-p (ps out-m)
+(def- xa-be-a64-mv-all-preds-t-p (ps out-m)
   (cond
     ((null ps) t)
     ((not (get out-m (car ps))) nil)
     (t (xa-be-a64-mv-all-preds-t-p (cdr ps) out-m))))
 
 ;; Initialize forward `mvclr` in/out maps optimistically (`t` for non-entry blocks with >=1 pred, else `nil`).
-(def xa-be-a64-mv-fwd-init (sums preds-m bad-bids in-m out-m)
+(def- xa-be-a64-mv-fwd-init (sums preds-m bad-bids in-m out-m)
   (if (null sums)
     (cons in-m out-m)
     (let* ((s (car sums))
@@ -1266,7 +1266,7 @@
       (xa-be-a64-mv-fwd-init (cdr sums) preds-m bad-bids (put in-m bid v-in) (put out-m bid v-out)))))
 
 ;; One forward monotone sweep updating `in-m` and `out-m`, returning `(list changed-p in-m out-m)`.
-(def xa-be-a64-mv-fwd-sweep (sums preds-m bad-bids in-m out-m chg)
+(def- xa-be-a64-mv-fwd-sweep (sums preds-m bad-bids in-m out-m chg)
   (if (null sums)
     (list chg in-m out-m)
     (let* ((s (car sums))
@@ -1282,7 +1282,7 @@
         (xa-be-a64-mv-fwd-sweep (cdr sums) preds-m bad-bids (put in-m bid new-in) (put out-m bid new-out) t)))))
 
 ;; Iterate forward `mvclr` fixpoint up to `iters` sweeps, falling back safely to all-nil on non-convergence.
-(def xa-be-a64-mv-fwd-solve (sums preds-m bad-bids in-m out-m iters)
+(def- xa-be-a64-mv-fwd-solve (sums preds-m bad-bids in-m out-m iters)
   (if (fx<= iters 0)
     (map)
     (let ((r (xa-be-a64-mv-fwd-sweep sums preds-m bad-bids in-m out-m nil)))
@@ -1291,7 +1291,7 @@
         (xa-be-a64-mv-fwd-solve sums preds-m bad-bids (nth 1 r) (nth 2 r) (fx- iters 1))))))
 
 ;; Backward `[x28+224]` liveness transfer across one reversed instruction list; drops dead `(str-x 31 28 224)` when `rewrite-p`.
-(def xa-be-a64-mv-bwd-blk (rev-insns live sv-m rewrite-p out)
+(def- xa-be-a64-mv-bwd-blk (rev-insns live sv-m rewrite-p out)
   (if (null rev-insns)
     (cons live out)
     (let* ((ins (car rev-insns))
@@ -1330,7 +1330,7 @@
     (and (fx>= bid 0) (fx< bid (i64-vec-len lin-tbl)) (not (fx= (i64-vec-ref lin-tbl bid) 0)))))
 
 ;; Compute backward `[x28+224]` `live-out` for one block.
-(def xa-be-a64-mv-bwd-lout (blk lbl-m lin-m)
+(def- xa-be-a64-mv-bwd-lout (blk lbl-m lin-m)
   (let ((tk (nth 4 blk)))
     (cond
       ((eq tk 'brk) nil)
@@ -1630,7 +1630,7 @@
               (xa-be-a64-mv-bwd-emit-rev rev-blks1 lbl-m lin-m sv-m nil))))))))
 
 ;; Recognize a short, side-effect-free loop test followed by the fallthrough body label.
-(def xa-be-a64-peep-loop-test (xs fuel rev-test)
+(def- xa-be-a64-peep-loop-test (xs fuel rev-test)
   (if (null xs)
     nil
     (let* ((ins (car xs))
@@ -1647,7 +1647,7 @@
         (t nil)))))
 
 ;; Find a nearby backedge to the test whose new fallthrough is the original exit.
-(def xa-be-a64-peep-loop-latch (xs hdr exit-lbl fuel rev-body)
+(def- xa-be-a64-peep-loop-latch (xs hdr exit-lbl fuel rev-body)
   (if (or (null xs) (fx<= fuel 0))
     nil
     (let* ((ins (car xs))
@@ -1937,7 +1937,7 @@
   (list start-pos (if (null seed-gtbl) (map) seed-gtbl) nil nil 0 nil))
 
 ;; Collect string labels defined inside a single function so inter-function branches can be identified.
-(def xa-be-a64-fn-collect-str-lbls (forms tbl)
+(def- xa-be-a64-fn-collect-str-lbls (forms tbl)
   (if (null forms)
     tbl
     (let ((f (car forms)))
@@ -1946,7 +1946,7 @@
         (xa-be-a64-fn-collect-str-lbls (cdr forms) tbl)))))
 
 ;; Check whether any conditional branch targets an external string label outside `fn-str-lbls`.
-(def xa-be-a64-fn-has-ext-br-p (forms fn-str-lbls)
+(def- xa-be-a64-fn-has-ext-br-p (forms fn-str-lbls)
   (if (null forms)
     nil
     (let* ((f (car forms))
@@ -1963,7 +1963,7 @@
         (t (xa-be-a64-fn-has-ext-br-p (cdr forms) fn-str-lbls))))))
 
 ;; Pre-widen conditional branches targeting external string labels to `*-far` so chunk linking only needs 26-bit relocs.
-(def xa-be-a64-fn-widen-ext-br-loop (forms fn-str-lbls acc)
+(def- xa-be-a64-fn-widen-ext-br-loop (forms fn-str-lbls acc)
   (if (null forms)
     (reverse acc)
     (let* ((f (car forms))
@@ -1984,13 +1984,13 @@
       (xa-be-a64-fn-widen-ext-br-loop (cdr forms) fn-str-lbls (cons nf acc)))))
 
 ;; Pre-widen external conditional branches only when present, avoiding list copying on leaf/noguard functions.
-(def xa-be-a64-fn-widen-ext-br (forms fn-str-lbls acc)
+(def- xa-be-a64-fn-widen-ext-br (forms fn-str-lbls acc)
   (if (and (null acc) (not (xa-be-a64-fn-has-ext-br-p forms fn-str-lbls)))
     forms
     (xa-be-a64-fn-widen-ext-br-loop forms fn-str-lbls acc)))
 
 ;; Bind numeric labels into function-local `ltbl` and string labels into chunk `fn-gtbl` + export `sdefs`.
-(def xa-be-a64-fn-bind-pending (pending pos vbase ltbl fn-gtbl sdefs)
+(def- xa-be-a64-fn-bind-pending (pending pos vbase ltbl fn-gtbl sdefs)
   (if (null pending)
     (list ltbl fn-gtbl sdefs)
     (let ((nm (car pending))
@@ -2103,7 +2103,7 @@
                    (nth 0 bs) (nth 1 bs) (nth 2 bs)))))))))))
 
 ;; Check whether any function-local `tbz`/`tbnz` exceeds ±32 KiB during streaming function layout.
-(def xa-be-a64-fn-has-oob-tbz-p (forms pos vbase ltbl fn-gtbl)
+(def- xa-be-a64-fn-has-oob-tbz-p (forms pos vbase ltbl fn-gtbl)
   (if (null forms)
     nil
     (let* ((form (car forms))
@@ -2120,7 +2120,7 @@
         (xa-be-a64-fn-has-oob-tbz-p (cdr forms) (+ pos sz) vbase ltbl fn-gtbl)))))
 
 ;; Widen out-of-range function-local `bcond`/`cbz`/`cbnz`/`tbz`/`tbnz` to `*-far` in streaming assembly.
-(def xa-be-a64-fn-widen-bcond-loop (forms pos vbase ltbl fn-gtbl changed acc)
+(def- xa-be-a64-fn-widen-bcond-loop (forms pos vbase ltbl fn-gtbl changed acc)
   (if (null forms)
     (cons changed (reverse acc))
     (let* ((form (car forms))
@@ -2173,7 +2173,7 @@
            (list end-pos ltbl fn-gtbl sdefs1 forms)))))))
 
 ;; Encode a `B`/`BL` immediately when its target is already known, else emit a placeholder + `'b26` relocation.
-(def xa-be-a64-fn-enc-rel-br (base lbl pc-vaddr ltbl gtbl widx acc rels)
+(def- xa-be-a64-fn-enc-rel-br (base lbl pc-vaddr ltbl gtbl widx acc rels)
   (let* ((is-num (numberp lbl))
          (tbl (if is-num ltbl gtbl)))
     (if (or is-num (has tbl lbl))
@@ -2427,7 +2427,7 @@
     (list cpos pvec rels sdefs)))
 
 ;; Shift a chunk's relative string label offsets by its final virtual base address into the global symbol table.
-(def xa-be-a64-shift-sdefs (sdefs cvbase gtbl)
+(def- xa-be-a64-shift-sdefs (sdefs cvbase gtbl)
   (if (null sdefs)
     gtbl
     (let* ((ent (car sdefs))
@@ -2438,7 +2438,7 @@
         (xa-be-a64-shift-sdefs (cdr sdefs) cvbase (put gtbl nm (cons vaddr t)))))))
 
 ;; Place all parallel-compiled packed code chunks contiguously starting at `code-off` and build the global symbol table.
-(def xa-be-a64-shift-chunks-loop (chunks pos vbase gtbl rev-placed)
+(def- xa-be-a64-shift-chunks-loop (chunks pos vbase gtbl rev-placed)
   (if (null chunks)
     (list pos gtbl (reverse rev-placed))
     (let* ((ch (car chunks))
@@ -2459,7 +2459,7 @@
 
 ;; Resolve a chunk's `'b26`, `'qs-chk`, `'adrp2`, and `'adrp2-off` relocations into `(word-idx, patched-u32)` pairs.
 ;; Fails closed if a `'qs-chk` targets a non-static quote or is unpaired, or if any static quote ref is unguarded.
-(def xa-be-a64-resolve-rels-loop (rels cvbase tbl3 qs-set prev-qs racc)
+(def- xa-be-a64-resolve-rels-loop (rels cvbase tbl3 qs-set prev-qs racc)
   (if (null rels)
     (let ((_u (xa-be-a64-qs-chk-unpaired prev-qs)))
       (i64-vec-from-list (reverse racc)))
@@ -2550,7 +2550,7 @@
                       (cons (xa-pk-u32 (car ws)) (cons widx racc))))))))))))))
 
 ;; Attach each placed code chunk's resolved relocation patch vector for streaming ELF emission (avoids cloning `tbl3`).
-(def xa-be-a64-push-resolved-chunks (placed tbl3 qs-set acc)
+(def- xa-be-a64-push-resolved-chunks (placed tbl3 qs-set acc)
   (if (null placed)
     acc
     (let* ((pl (car placed))
@@ -2577,7 +2577,7 @@
 
 ;; Linker body of `xa-be-a64-par-merge-packed-bss`: `#(elf labels code-end data-off data-size data-memsize
 ;; jit-note-p data-vaddr)`, elf being the packed `(total-bytes . chunks)` image; `-g` builds read the layout from it.
-(def xa-be-a64-par-merge-packed-parts (code-chunks data-forms bss-size jit-note-p rt-bss-size rt-bss-labels)
+(def- xa-be-a64-par-merge-packed-parts (code-chunks data-forms bss-size jit-note-p rt-bss-size rt-bss-labels)
   (let* ((vbase 4194304)
          (code-off (if jit-note-p (xa-elf-air-jit-code-off) (xa-elf-code-off)))
          (sh (xa-be-a64-shift-chunks-loop code-chunks code-off vbase (map) nil))

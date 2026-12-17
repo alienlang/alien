@@ -2846,7 +2846,7 @@
 (def- xa-air-opt-h-u8f-s (x) (if (stringp x) x (str x)))
 
 ;; True when `ins` is `(h.fx.and _ mask)` with constant integer `mask`.
-(def xa-air-opt-h-u8f-mask-p (ins (mask i64) ci-m)
+(def- xa-air-opt-h-u8f-mask-p (ins (mask i64) ci-m)
   (and (not (null ins)) (equal (xa-air-opt-h-u8f-s (xa-air-inst-op ins)) "h.fx.and")
        (let* ((as (xa-air-inst-args ins))
               (c1 (if (fx= (xa-list-len as) 2) (xa-air-opt-h-u8f-ci (nth 1 as) ci-m) nil)))
@@ -2889,7 +2889,7 @@
 
 ;; Verifies `rt_fbip_u8_vec_png_unfilter_row 10 13 v 0 ... wsubm` totally overwrites `v` of length `n-op` in O(1),
 ;; lazily building the function-wide `[0, 7]` map `m7` at most once per function; returns `(cons ok m7)`.
-(def xa-air-opt-h-u8f-nv12-p (blocks dm ra n-op ci-m m7)
+(def- xa-air-opt-h-u8f-nv12-p (blocks dm ra n-op ci-m m7)
   (let* ((f0 (xa-air-opt-h-u8f-ci (nth 0 ra) ci-m)) (b0 (xa-air-opt-h-u8f-ci (nth 1 ra) ci-m))
          (d0 (xa-air-opt-h-u8f-ci (nth 3 ra) ci-m)) (ws (nth 8 ra)))
     (if (not (and (numberp f0) (fx= f0 10) (numberp b0) (fx= b0 13) (numberp d0) (fx= d0 0)

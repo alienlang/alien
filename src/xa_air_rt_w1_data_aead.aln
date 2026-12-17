@@ -98,14 +98,14 @@
       (cons (list (car os) 'i64 (xa-air-rt-w1d-aes-bp-sym (sym (cat "s" (str (- 7 i)))))) acc))))
 
 ;; Build an Alien-S `(let* ...)` evaluating the Boyar-Peralta AES S-box over 8 bit-planes `ins` -> `outs`.
-(def xa-air-rt-w1d-aes-bp-sbox (ones ins outs body)
+(def- xa-air-rt-w1d-aes-bp-sbox (ones ins outs body)
   (let* ((b1 (xa-air-rt-w1d-aes-bp-in 0 ins nil))
          (b2 (xa-air-rt-w1d-aes-bp-emit ones (xa-air-rt-w1d-aes-bp-gates) b1))
          (b3 (xa-air-rt-w1d-aes-bp-out 0 outs b2)))
     (list 'let* (reverse b3) body)))
 
 ;; 4-lane 64-bit ShiftRows AST on one bit-plane `p` (each 16-bit lane stores byte (r,c) at bit 4r+c).
-(def xa-air-rt-w1d-aes-sr (p)
+(def- xa-air-rt-w1d-aes-sr (p)
   (list 'or
     (list 'or (list 'or (list 'and p 4222189076152335) (list 'and (list 'shr p 1) 31525678435270768))
               (list 'or (list 'and (list 'shl p 3) 36029346783166592) (list 'and (list 'shr p 2) 216176080698999552)))
@@ -113,7 +113,7 @@
               (list 'and (list 'shl p 1) -2305596714850918400))))
 
 ;; 4-lane 64-bit InvShiftRows AST on one bit-plane `p`.
-(def xa-air-rt-w1d-aes-isr (p)
+(def- xa-air-rt-w1d-aes-isr (p)
   (list 'or
     (list 'or (list 'or (list 'and p 4222189076152335) (list 'and (list 'shl p 1) 63051356870541536))
               (list 'or (list 'and (list 'shr p 3) 4503668347895824) (list 'and (list 'shr p 2) 216176080698999552)))
@@ -121,11 +121,11 @@
               (list 'and (list 'shl p 3) -9223231297218904064))))
 
 ;; 4-lane 64-bit column row-rotation by 1 AST on one bit-plane `p`.
-(def xa-air-rt-w1d-aes-rr1 (p)
+(def- xa-air-rt-w1d-aes-rr1 (p)
   (list 'or (list 'and (list 'shr p 4) 1152657617789587455) (list 'and (list 'shl p 12) -1152657617789587456)))
 
 ;; 4-lane 64-bit column row-rotation by 2 AST on one bit-plane `p`.
-(def xa-air-rt-w1d-aes-rr2 (p)
+(def- xa-air-rt-w1d-aes-rr2 (p)
   (list 'or (list 'and (list 'shr p 8) 71777214294589695) (list 'and (list 'shl p 8) -71777214294589696)))
 
 ;; Shared constant-time bitsliced Boyar-Peralta AES S-box over 8 bit-planes in `pl[0..56]` with XNOR mask `m`.
@@ -758,7 +758,7 @@
 ;;; ----------------------------------------------------------------------------
 
 ;; FIPS 202 iota round constants RC[0..23] as (low32 high32) halves, so Stage-0 never builds a 64-bit literal.
-(def xa-air-rt-w1d-kk-rc-halves ()
+(def- xa-air-rt-w1d-kk-rc-halves ()
   '((1 0) (32898 0) (32906 2147483648) (2147516416 2147483648) (32907 0) (2147483649 0)
     (2147516545 2147483648) (32777 2147483648) (138 0) (136 0) (2147516425 0) (2147483658 0)
     (2147516555 0) (139 2147483648) (32905 2147483648) (32771 2147483648) (32770 2147483648)
@@ -766,7 +766,7 @@
     (2147483649 0) (2147516424 2147483648)))
 
 ;; Flatten (low high) round-constant halves into the little-endian byte list of the `rt_d_keccak_rc` table.
-(def xa-air-rt-w1d-kk-rc-bytes (hs acc)
+(def- xa-air-rt-w1d-kk-rc-bytes (hs acc)
   (if (null hs)
     (reverse acc)
     (xa-air-rt-w1d-kk-rc-bytes (cdr hs)
@@ -777,28 +777,28 @@
   '(0 1 62 28 27 36 44 6 55 20 3 10 43 25 39 41 45 15 21 8 18 2 61 56 14))
 
 ;; Local variable symbol `<p><i>` of the generated permutation.
-(def xa-air-rt-w1d-kk-v (p i)
+(def- xa-air-rt-w1d-kk-v (p i)
   (sym (cat p (str i))))
 
 ;; 64-bit left rotation of variable v by n (0..63) in the shl/shr/or idiom the backends fuse into one rotate.
-(def xa-air-rt-w1d-kk-rotl (v n)
+(def- xa-air-rt-w1d-kk-rotl (v n)
   (if (= n 0) v (list 'or (list 'shl v n) (list 'shr v (- 64 n)))))
 
 ;; Lane loads `(kaI i64 (load i64 st 8I))` for I in i..24, appended to the reversed list acc.
-(def xa-air-rt-w1d-kk-loads (i acc)
+(def- xa-air-rt-w1d-kk-loads (i acc)
   (if (>= i 25)
     (reverse acc)
     (xa-air-rt-w1d-kk-loads (+ i 1)
       (cons (list (xa-air-rt-w1d-kk-v "ka" i) 'i64 (list 'load 'i64 'st (* 8 i))) acc))))
 
 ;; Lane stores `(store i64 st 8I kaI)` for I in i..24.
-(def xa-air-rt-w1d-kk-stores (i acc)
+(def- xa-air-rt-w1d-kk-stores (i acc)
   (if (>= i 25)
     (reverse acc)
     (xa-air-rt-w1d-kk-stores (+ i 1) (cons (list 'store 'i64 'st (* 8 i) (xa-air-rt-w1d-kk-v "ka" i)) acc))))
 
 ;; Theta bindings: column parities kcX, then kdX = kc(X-1) ^ rotl(kc(X+1), 1), for X in x..4.
-(def xa-air-rt-w1d-kk-theta (x cs ds)
+(def- xa-air-rt-w1d-kk-theta (x cs ds)
   (if (>= x 5)
     (xa-append-fast (reverse cs) (reverse ds))
     (let ((col (list 'xor (xa-air-rt-w1d-kk-v "ka" x) (xa-air-rt-w1d-kk-v "ka" (+ x 5))
@@ -810,7 +810,7 @@
         (cons (list (xa-air-rt-w1d-kk-v "kd" x) 'i64 dx) ds)))))
 
 ;; Theta-apply plus rho and pi bindings: keI = kaI ^ kdX, then kbJ = rotl(keI, rho[I]) at J = y + 5((2x + 3y) mod 5).
-(def xa-air-rt-w1d-kk-rhopi (i rho acc)
+(def- xa-air-rt-w1d-kk-rhopi (i rho acc)
   (if (>= i 25)
     (reverse acc)
     (let* ((x (fxmod i 5))
@@ -822,7 +822,7 @@
         (cons be (cons (list e 'i64 (list 'xor (xa-air-rt-w1d-kk-v "ka" i) (xa-air-rt-w1d-kk-v "kd" x))) acc))))))
 
 ;; Chi updates `(set! kaI (xor kbI (and (xor kb(I+1) -1) kb(I+2))))` within each row of 5 lanes.
-(def xa-air-rt-w1d-kk-chi (i acc)
+(def- xa-air-rt-w1d-kk-chi (i acc)
   (if (>= i 25)
     (reverse acc)
     (let* ((x (fxmod i 5))
@@ -836,7 +836,7 @@
 
 ;; Constant-time portable `rt_w1d_keccak_f1600_sw(stp)`: 24 Keccak-f[1600] rounds in place over the 25
 ;; little-endian lanes at address stp, one generated round per loop iteration with iota read from `rt_d_keccak_rc`.
-(def xa-air-rt-w1d-keccak-f1600-routine ()
+(def- xa-air-rt-w1d-keccak-f1600-routine ()
   (list 'routine "rt_w1d_keccak_f1600_sw" '((stp i64)) '-> '()
     '(attrs noguard)
     (list 'let '((st ptr (i64->ptr stp)))
@@ -1096,7 +1096,7 @@
         (xa-append-fast (xa-air-rt-w1d-keccak4-sw) (xa-air-rt-w1d-keccak4-builtins))))))
 
 ;; Complete Keccak routine list merged into `xa-air-rt-w1d-aead-routines` (eagerly expanded).
-(def xa-air-rt-w1d-keccak-routines ()
+(def- xa-air-rt-w1d-keccak-routines ()
   (xa-air-rt-w1n-expand-list (xa-air-rt-w1d-keccak-raw) nil (xa-air-rt-w1n-stmpl) nil))
 
 ;;; ----------------------------------------------------------------------------
@@ -1104,7 +1104,7 @@
 ;;; ----------------------------------------------------------------------------
 
 ;; FIPS 204 centered Montgomery twiddles 1753^BitRev8(i) * 2^32 mod q (index 0 unused), as in crypto_mldsa_ntt.
-(def xa-air-rt-w1d-pq-mldsa-zetas ()
+(def- xa-air-rt-w1d-pq-mldsa-zetas ()
   '(-4186625 25847 -2608894 -518909 237124 -777960 -876248 466468 1826347 2353451 -359251 -2091905 3119733
     -2884855 3111497 2680103 2725464 1024112 -1079900 3585928 -549488 -1119584 2619752 -2108549 -2118186 -3859737
     -1399561 -3277672 1757237 -19422 4010497 280005 2706023 95776 3077325 3530437 -1661693 -3592148 -2537516
@@ -1127,7 +1127,7 @@
     183443 -976891 1612842 -3545687 -554416 3919660 -48306 -1362209 3937738 1400424 -846154 1976782))
 
 ;; FIPS 203 centered Montgomery twiddles 17^BitRev7(i) * 2^16 mod q, as in crypto_mlkem_ntt.
-(def xa-air-rt-w1d-pq-mlkem-zetas ()
+(def- xa-air-rt-w1d-pq-mlkem-zetas ()
   '(-1044 -758 -359 -1517 1493 1422 287 202 -171 622 1577 182 962 -1202 -1474 1468 573 -1325 264 383 -829
     1458 -1602 -130 -681 1017 732 608 -1542 411 -205 -1571 1223 652 -552 1015 -1293 1491 -282 -1544 516 -8
     -320 -666 -1618 -1162 126 1469 -853 -90 -271 830 107 -1421 -247 -951 -398 961 -1508 -725 448 -1065 677
@@ -1137,24 +1137,24 @@
     1628))
 
 ;; Little-endian i32 bytes of the signed integers xs, appended to the reversed byte list acc.
-(def xa-air-rt-w1d-pq-i32-bytes (xs acc)
+(def- xa-air-rt-w1d-pq-i32-bytes (xs acc)
   (if (null xs)
     (reverse acc)
     (xa-air-rt-w1d-pq-i32-bytes (cdr xs)
       (xa-macho-push-u32 (if (< (car xs) 0) (+ (car xs) 4294967296) (car xs)) acc))))
 
 ;; The four twiddles (z0, z1, z2, z3) of one AVX2 small-step vector, appended reversed to acc.
-(def xa-air-rt-w1d-pq-aux4 (z0 z1 z2 z3 acc)
+(def- xa-air-rt-w1d-pq-aux4 (z0 z1 z2 z3 acc)
   (cons z3 (cons z2 (cons z1 (cons z0 acc)))))
 
 ;; Signed twiddle s * zs[k] of the table zs.
-(def xa-air-rt-w1d-pq-zs (zs k s)
+(def- xa-air-rt-w1d-pq-zs (zs k s)
   (* s (nth k zs)))
 
 ;; One 32-vector AVX2 small-step twiddle table (reversed onto acc): kind 0 = step 2 forward ([k k k+1 k+1] with
 ;; k = 64 + 2m), 1 = step 1 forward ([k k+2 k+1 k+3], k = 128 + 4m), 2 = step 1 inverse ([k k-2 k-1 k-3], k = 255 - 4m),
 ;; 3 = step 2 inverse ([k k k-1 k-1], k = 127 - 2m); s is the sign applied to every twiddle.
-(def xa-air-rt-w1d-pq-aux-tbl (zs kind s m acc)
+(def- xa-air-rt-w1d-pq-aux-tbl (zs kind s m acc)
   (if (>= m 32)
     acc
     (xa-air-rt-w1d-pq-aux-tbl zs kind s (+ m 1)
@@ -1178,7 +1178,7 @@
 
 ;; The six 512-byte AVX2 small-step twiddle tables of `rt_ntt_avx2`, as i32 values in order: ML-DSA forward step 2
 ;; and step 1, ML-DSA inverse step 1 and step 2 (negated twiddles), ML-KEM forward step 2 and inverse step 2.
-(def xa-air-rt-w1d-pq-aux-vals ()
+(def- xa-air-rt-w1d-pq-aux-vals ()
   (let* ((d (xa-air-rt-w1d-pq-mldsa-zetas))
          (k (xa-air-rt-w1d-pq-mlkem-zetas)))
     (->> nil
@@ -1192,7 +1192,7 @@
 
 ;; The AVX2 ML-KEM BaseCaseMultiply twiddles (reversed onto acc): for each 4-coefficient vector v (pairs 2v, 2v + 1)
 ;; the lanes [z 0 -z 0] with z = zetas[64 + v].
-(def xa-air-rt-w1d-pq-mul-zetas (zs v acc)
+(def- xa-air-rt-w1d-pq-mul-zetas (zs v acc)
   (if (>= v 64)
     acc
     (xa-air-rt-w1d-pq-mul-zetas zs (+ v 1)
@@ -1597,7 +1597,7 @@
         (xa-append-fast (xa-air-rt-w1d-pqmul-sw) (xa-air-rt-w1d-pqmul-builtins))))))
 
 ;; Complete NTT and NTT-domain product routine list merged into `xa-air-rt-w1d-aead-routines` (eagerly expanded).
-(def xa-air-rt-w1d-pq-ntt-routines ()
+(def- xa-air-rt-w1d-pq-ntt-routines ()
   (xa-air-rt-w1n-expand-list (xa-air-rt-w1d-pq-ntt-raw) nil (xa-air-rt-w1n-stmpl) nil))
 
 ;;; ----------------------------------------------------------------------------
@@ -1608,7 +1608,7 @@
 ;;; AT_HWCAP bit 21 is set, x86-64 BMI2) takes whole blocks unless `ALIEN_NO_HW_SHA=1`. State: 8 host-order u64 words.
 
 ;; FIPS 180-4 SHA-512 round constants K[0..79] as (low32 high32) halves (Stage-0 never builds a 64-bit literal).
-(def xa-air-rt-w1d-sha512-k-halves ()
+(def- xa-air-rt-w1d-sha512-k-halves ()
   '((3609767458 1116352408) (602891725 1899447441) (3964484399 3049323471) (2173295548 3921009573) (4081628472 961987163)
     (3053834265 1508970993) (2937671579 2453635748) (3664609560 2870763221) (2734883394 3624381080) (1164996542 310598401)
     (1323610764 607225278) (3590304994 1426881987) (4068182383 1925078388) (991336113 2162078206) (633803317 2614888103)
@@ -1632,7 +1632,7 @@
     (725511199 2600822924) (4215389547 528734635) (327033209 1541459225)))
 
 ;; SHA-384 initial hash value H(0) as (low32 high32) halves.
-(def xa-air-rt-w1d-sha384-iv-halves ()
+(def- xa-air-rt-w1d-sha384-iv-halves ()
   '((3238371032 3418070365) (914150663 1654270250) (812702999 2438529370) (4144912697 355462360) (4290775857 1731405415)
     (1750603025 2394180231) (1694076839 3675008525) (3204075428 1203062813)))
 
@@ -1643,14 +1643,10 @@
         (list 'data "rt_d_sha384_iv" "raw" (xa-air-rt-w1d-kk-rc-bytes (xa-air-rt-w1d-sha384-iv-halves) nil))
         '(data "rt_d_sha512_hw_flags" "raw" (0 0 0 0 0 0 0 0))))
 
-;; 64-bit rotate right of the expression `x` by the constant `n`.
-(def xa-air-rt-w1d-rotr64 (x n)
-  (list 'or (list 'shr x n) (list 'shl x (- 64 n))))
-
 ;; Portable `rt_w1d_sha512_block_sw(st, blk, kp)`: expands W[0..79] into a wiped 712-byte stack schedule+spill
 ;; buffer (keeping all 8 working words `a..h` and `t1` inside `wbuf[640..711]` in two small live-set phases so zero
 ;; secret state spills to RA slots), then runs an 80-round CT loop with round constants at `kp` and wipes all 712 bytes.
-(def xa-air-rt-w1d-sha512-block-routine ()
+(def- xa-air-rt-w1d-sha512-block-routine ()
   (car (xa-std-parse-lisp
 "(routine \"rt_w1d_sha512_block_sw\" ((st ptr) (blk i64) (kp0 ptr)) -> () (attrs noguard)
 (let ((wbuf ptr (alloca 712)) (bp ptr (i64->ptr blk)) (kp ptr kp0) (woff i64 0))
@@ -1740,7 +1736,7 @@
   (cons (xa-air-rt-w1d-sha512-block-routine) (xa-air-rt-w1d-sha512-drivers)))
 
 ;; Complete SHA-512 / SHA-384 routine list merged into `xa-air-rt-w1d-aead-routines` (eagerly expanded).
-(def xa-air-rt-w1d-sha512-routines ()
+(def- xa-air-rt-w1d-sha512-routines ()
   (xa-air-rt-w1n-expand-list (xa-air-rt-w1d-sha512-raw) nil (xa-air-rt-w1n-stmpl) nil))
 
 ;;; ----------------------------------------------------------------------------
@@ -2435,7 +2431,7 @@
               (xa-append-fast (xa-air-rt-w1d-ecc-inv-pub) (xa-air-rt-w1d-ecc-straus)))))))))
 
 ;; Core 256-bit field VM routine list merged into `xa-air-rt-w1d-aead-routines` (eagerly expanded).
-(def xa-air-rt-w1d-ecc-routines ()
+(def- xa-air-rt-w1d-ecc-routines ()
   (xa-air-rt-w1n-expand-list (xa-air-rt-w1d-ecc-raw) nil (xa-air-rt-w1n-stmpl) nil))
 
 ;; Take the first `n` items of `xs` for HW leaf stub parameter lists (Stage-0 safe, zero `sym`).

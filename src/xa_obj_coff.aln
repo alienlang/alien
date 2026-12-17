@@ -2,11 +2,11 @@
 ;;; Stage-0 compliant, pure Alien, zero external assembler/linker dependencies.
 
 ;; Return byte length of a raw section payload (list of byte ints or binary string).
-(def xa-obj-coff-payload-len (payload)
+(def- xa-obj-coff-payload-len (payload)
   (if (stringp payload) (len payload) (xa-list-len payload)))
 
 ;; Record a little-endian 32-bit inline relocation patch into byte patch-map m at offset off.
-(def xa-obj-coff-patch-u32 (m off val)
+(def- xa-obj-coff-patch-u32 (m off val)
   (let* ((u (if (< val 0) (+ val 4294967296) val))
          (m0 (put m off (fxand u 255)))
          (m1 (put m0 (fx+ off 1) (fxand (fxshr u 8) 255)))
@@ -14,7 +14,7 @@
     (put m2 (fx+ off 3) (fxand (fxshr u 24) 255))))
 
 ;; Record a little-endian 64-bit inline relocation patch into byte patch-map m at offset off.
-(def xa-obj-coff-patch-u64 (m off val)
+(def- xa-obj-coff-patch-u64 (m off val)
   (let* ((u (if (< val 0) (+ val 18446744073709551616) val))
          (lo (mod u 4294967296))
          (hi (mod (/ (- u lo) 4294967296) 4294967296))
@@ -22,34 +22,34 @@
     (xa-obj-coff-patch-u32 m1 (fx+ off 4) hi)))
 
 ;; Stream list-of-ints payload onto reversed byte accumulator, applying inline patches from patch-m.
-(def xa-obj-coff-push-list-patched (xs i patch-m acc)
+(def- xa-obj-coff-push-list-patched (xs i patch-m acc)
   (if (null xs)
     acc
     (let ((b (if (has patch-m i) (get patch-m i) (fxand (car xs) 255))))
       (xa-obj-coff-push-list-patched (cdr xs) (fx+ i 1) patch-m (cons b acc)))))
 
 ;; Stream binary string payload onto reversed byte accumulator, applying inline patches from patch-m.
-(def xa-obj-coff-push-str-patched (s i n patch-m acc)
+(def- xa-obj-coff-push-str-patched (s i n patch-m acc)
   (if (fx>= i n)
     acc
     (let ((b (if (has patch-m i) (get patch-m i) (char-code-at s i))))
       (xa-obj-coff-push-str-patched s (fx+ i 1) n patch-m (cons b acc)))))
 
 ;; Stream section payload (list or string) onto reversed byte accumulator with inline reloc patches applied.
-(def xa-obj-coff-push-payload-patched (payload patch-m acc)
+(def- xa-obj-coff-push-payload-patched (payload patch-m acc)
   (if (stringp payload)
     (xa-obj-coff-push-str-patched payload 0 (len payload) patch-m acc)
     (xa-obj-coff-push-list-patched payload 0 patch-m acc)))
 
 ;; Push an 8-byte NUL-padded ASCII section or short symbol name onto reversed byte accumulator.
-(def xa-obj-coff-push-name8 (s acc)
+(def- xa-obj-coff-push-name8 (s acc)
   (let* ((n (len s))
          (k (if (fx> n 8) 8 n))
          (a1 (xa-obj-unpack-str s 0 k acc)))
     (xa-gcd-zeros (fx- 8 k) a1)))
 
 ;; Intern symbol name into COFF string table if len > 8, returning (inline-p off str-rev str-off).
-(def xa-obj-coff-intern-str (name str-rev str-off)
+(def- xa-obj-coff-intern-str (name str-rev str-off)
   (if (fx<= (len name) 8)
     (list t 0 str-rev str-off)
     (let* ((n (len name))
@@ -57,7 +57,7 @@
       (list nil str-off s1 (fx+ str-off (fx+ n 1))))))
 
 ;; Push one 18-byte COFF symbol table entry onto reversed byte accumulator.
-(def xa-obj-coff-push-sym (name val sec-num sym-type sclass naux str-rev str-off acc)
+(def- xa-obj-coff-push-sym (name val sec-num sym-type sclass naux str-rev str-off acc)
   (let* ((_nchk (if (xa-obj-sym-name-valid-p name)
                   t
                   (error "xa-obj-coff-emit: symbol name must be non-empty and contain no NUL bytes")))
@@ -76,7 +76,7 @@
     (list a5 nstr-rev nstr-off)))
 
 ;; Push one 18-byte COFF Auxiliary Section Definition record (IMAGE_AUX_SYMBOL_SECTION).
-(def xa-obj-coff-push-aux-sec (sec-len nrelocs sec-num acc)
+(def- xa-obj-coff-push-aux-sec (sec-len nrelocs sec-num acc)
   (let ((nr16 (if (fx>= nrelocs 65535) 65535 nrelocs)))
     (->> acc
       (xa-obj-elf-push-u32 sec-len)
@@ -87,13 +87,13 @@
       (xa-gcd-zeros 4))))
 
 ;; Push one 10-byte COFF relocation entry (VirtualAddress:u32, SymbolTableIndex:u32, Type:u16).
-(def xa-obj-coff-push-reloc (vaddr sym-idx rtype acc)
+(def- xa-obj-coff-push-reloc (vaddr sym-idx rtype acc)
   (xa-obj-elf-push-u16 rtype
     (xa-obj-elf-push-u32 sym-idx
       (xa-obj-elf-push-u32 vaddr acc))))
 
 ;; Push a 20-byte COFF File Header (IMAGE_FILE_MACHINE_AMD64 = 0x8664, TimeDateStamp = 0).
-(def xa-obj-coff-push-fhdr (nsec sym-off nsyms acc)
+(def- xa-obj-coff-push-fhdr (nsec sym-off nsyms acc)
   (->> acc
     (xa-obj-elf-push-u16 34404)
     (xa-obj-elf-push-u16 nsec)
@@ -104,7 +104,7 @@
     (xa-obj-elf-push-u16 0)))
 
 ;; Push a 40-byte COFF Section Header, setting IMAGE_SCN_LNK_NRELOC_OVFL when nrelocs >= 65535.
-(def xa-obj-coff-push-shdr (name raw-sz raw-ptr rel-ptr nrelocs chars acc)
+(def- xa-obj-coff-push-shdr (name raw-sz raw-ptr rel-ptr nrelocs chars acc)
   (let* ((ovfl-p (fx>= nrelocs 65535))
          (nr16 (if ovfl-p 65535 nrelocs))
          (ch (if ovfl-p (+ chars 16777216) chars)))
@@ -131,7 +131,7 @@
         (t (xa-obj-coff-has-post-fp-rsp-p (cdr ops) seen-fp))))))
 
 ;; Extract (frame-reg . frame-off) from ops-asc if set-fpreg is unambiguous, else (0 . 0).
-(def xa-obj-coff-pick-fpreg-loop (ops)
+(def- xa-obj-coff-pick-fpreg-loop (ops)
   (if (null ops)
     (cons 0 0)
     (let ((op (car ops)))
@@ -190,20 +190,20 @@
       (t slots-rev))))
 
 ;; Encode descending-offset prologue ops into forward list of 16-bit UNWIND_CODE slots.
-(def xa-obj-coff-encode-uops-loop (ops-desc use-fp-p slots-rev)
+(def- xa-obj-coff-encode-uops-loop (ops-desc use-fp-p slots-rev)
   (if (null ops-desc)
     (reverse slots-rev)
     (xa-obj-coff-encode-uops-loop (cdr ops-desc) use-fp-p
       (xa-obj-coff-encode-uop (car ops-desc) use-fp-p slots-rev))))
 
 ;; Push a list of 16-bit UNWIND_CODE slots onto reversed byte accumulator.
-(def xa-obj-coff-push-u16-list (xs acc)
+(def- xa-obj-coff-push-u16-list (xs acc)
   (if (null xs)
     acc
     (xa-obj-coff-push-u16-list (cdr xs) (xa-obj-elf-push-u16 (car xs) acc))))
 
 ;; True when every prologue op of `ops` sits at an offset inside the prolog `[0, pro-sz]` (an UNWIND_CODE offset byte).
-(def xa-obj-coff-uop-offs-ok-p (ops pro-sz)
+(def- xa-obj-coff-uop-offs-ok-p (ops pro-sz)
   (cond
     ((null ops) t)
     ((let ((o (nth 1 (car ops)))) (and (numberp o) (fx>= o 0) (fx<= o pro-sz))) (xa-obj-coff-uop-offs-ok-p (cdr ops) pro-sz))
@@ -212,7 +212,7 @@
 ;; Fail closed unless the Win64 unwind entries describe ascending, disjoint, non-empty `.text` ranges whose prolog
 ;; (size, op offsets and UNWIND_CODE count) fits the one-byte UNWIND_INFO fields; returns t. A corrupt entry would
 ;; otherwise make the OS unwinder misread every frame of that function.
-(def xa-obj-coff-check-unwind (entries prev-end text-sz)
+(def- xa-obj-coff-check-unwind (entries prev-end text-sz)
   (if (null entries)
     t
     (let* ((e (car entries))
@@ -270,7 +270,7 @@
           (fx+ poff 12))))))
 
 ;; Map logical section symbol (text/rodata/data/bss) to COFF section number (1=.text, 2=.rdata, 3=.data, 4=.bss).
-(def xa-obj-coff-sec-num (sec)
+(def- xa-obj-coff-sec-num (sec)
   (cond
     ((or (eq sec 'text) (equal sec "text")) 1)
     ((or (eq sec 'rodata) (equal sec "rodata")) 2)
@@ -279,7 +279,7 @@
     (t (error (cat "xa-obj-coff-emit: unknown section kind: " (str sec))))))
 
 ;; Map logical section symbol (text/rodata/data/bss) to its COFF section symbol table index (0, 2, 4, 6).
-(def xa-obj-coff-sec-sym-idx (sec)
+(def- xa-obj-coff-sec-sym-idx (sec)
   (cond
     ((or (eq sec 'text) (equal sec "text")) 0)
     ((or (eq sec 'rodata) (equal sec "rodata")) 2)
@@ -317,14 +317,8 @@
          (error (cat "xa-obj-coff-emit: symbol out of section bounds: " nm)))
         (t (xa-obj-coff-check-syms (cdr syms) text-sz ro-sz data-sz bss-sz dup-p (if dup-p (put seen nm t) seen)))))))
 
-;; Build a map of symbol-name -> t from global symbol definition records.
-(def xa-obj-coff-global-set (gdefs m)
-  (if (null gdefs)
-    m
-    (xa-obj-coff-global-set (cdr gdefs) (put m (xa-obj-sym-name (car gdefs)) t))))
-
 ;; Index local symbol definitions (name -> (sec-sym-idx . offset)) for resolving internal relocations.
-(def xa-obj-coff-index-locals (locals m)
+(def- xa-obj-coff-index-locals (locals m)
   (if (null locals)
     m
     (let* ((s (car locals))
@@ -334,7 +328,7 @@
       (xa-obj-coff-index-locals (cdr locals) (put m nm (cons sidx off))))))
 
 ;; Filter local non-dot symbols that are not already in gset.
-(def xa-obj-coff-filter-locals (locals gset acc)
+(def- xa-obj-coff-filter-locals (locals gset acc)
   (if (null locals)
     (reverse acc)
     (let* ((s (car locals))
@@ -344,7 +338,7 @@
         (xa-obj-coff-filter-locals (cdr locals) gset (cons s acc))))))
 
 ;; Emit symbol table entries for a list of defined symbols (locals or globals).
-(def xa-obj-coff-emit-def-syms (syms sclass idx str-rev str-off acc)
+(def- xa-obj-coff-emit-def-syms (syms sclass idx str-rev str-off acc)
   (if (null syms)
     (list idx str-rev str-off acc)
     (let* ((s (car syms))
@@ -357,7 +351,7 @@
       (xa-obj-coff-emit-def-syms (cdr syms) sclass (fx+ idx 1) (nth 1 r) (nth 2 r) (nth 0 r)))))
 
 ;; Emit symbol table entries for external undefined symbols and populate ext-idx-m (name -> sym-idx).
-(def xa-obj-coff-emit-ext-syms (exts idx ext-m str-rev str-off acc)
+(def- xa-obj-coff-emit-ext-syms (exts idx ext-m str-rev str-off acc)
   (if (null exts)
     (list idx ext-m str-rev str-off acc)
     (let* ((nm (car exts)))
@@ -412,7 +406,7 @@
                          (cons (list off sidx rtype) acc))))))))))))))
 
 ;; Resolve .data 64-bit relocations into (relocs . patch-map) for inline COFF ADDR64 patching.
-(def xa-obj-coff-proc-drelocs (drelocs data-sz local-m ext-m patch-m acc)
+(def- xa-obj-coff-proc-drelocs (drelocs data-sz local-m ext-m patch-m acc)
   (if (null drelocs)
     (cons (reverse acc) patch-m)
     (let* ((r (car drelocs))
@@ -444,7 +438,7 @@
                      (cons (list off sidx 1) acc))))))))))))
 
 ;; Emit a COFF relocation table (prepending NRELOC_OVFL sentinel when count >= 65535).
-(def xa-obj-coff-push-relocs-loop (rels acc)
+(def- xa-obj-coff-push-relocs-loop (rels acc)
   (if (null rels)
     acc
     (let ((r (car rels)))
@@ -452,14 +446,14 @@
         (xa-obj-coff-push-reloc (nth 0 r) (nth 1 r) (nth 2 r) acc)))))
 
 ;; Emit a full COFF section relocation table with NRELOC_OVFL support.
-(def xa-obj-coff-push-reloc-tbl (rels nrels acc)
+(def- xa-obj-coff-push-reloc-tbl (rels nrels acc)
   (let ((a1 (if (fx>= nrels 65535)
               (xa-obj-coff-push-reloc (fx+ nrels 1) 0 0 acc)
               acc)))
     (xa-obj-coff-push-relocs-loop rels a1)))
 
 ;; Return total byte size of a COFF relocation table (including optional NRELOC_OVFL sentinel).
-(def xa-obj-coff-reloc-tbl-sz (nrels)
+(def- xa-obj-coff-reloc-tbl-sz (nrels)
   (if (fx= nrels 0)
     0
     (fx* (if (fx>= nrels 65535) (fx+ nrels 1) nrels) 10)))
@@ -608,7 +602,7 @@
 ;; `lock cmpxchg` + `pause` spinwait, zero `gs:` TLS accesses, zero Linux syscalls, preserving RFLAGS and every
 ;; register. Both `xa_qs_chk` and `xa_qs_slow` open with `push rbp; mov rbp, rsp` (which leaves RFLAGS untouched)
 ;; so the SEH unwind collector emits exact `SET_FPREG` + `PUSH_NONVOL` records; `xa_qs_fix` is a frameless leaf.
-(def xa-obj-coff-qs-routines-ir ()
+(def- xa-obj-coff-qs-routines-ir ()
   (let* ((pushfq (bytes-byte 156))
          (popfq (bytes-byte 157))
          (a0 (xa-asm nil
@@ -919,7 +913,7 @@
         (t nil)))))
 
 ;; Return the argument GPRs holding tagged fixnums after leaf-entry packing and tagging (skipping `f64` params).
-(def xa-be-x64-leaf-fix-regs-td (params regs gi acc)
+(def- xa-be-x64-leaf-fix-regs-td (params regs gi acc)
   (if (null params)
     acc
     (let ((fty (xa-be-x64-param-fty (car params))))
@@ -1086,7 +1080,7 @@
   (xa-be-x64-leaf-emit-tramp-tags c-sym alien-fn params ret-ty on-err clone td nil))
 
 ;; Tag-aware x86-64 `--lib` leaf-entry trampoline (see `xa-be-x64-leaf-emit-tramp-td`).
-(def xa-be-x64-leaf-emit-tramp-tags (c-sym alien-fn params ret-ty on-err clone td tags)
+(def- xa-be-x64-leaf-emit-tramp-tags (c-sym alien-fn params ret-ty on-err clone td tags)
   (let* ((eps (xa-be-leaf-entry-params params tags))
          (win64-p (and (not (null td)) (xa-tgt-win64-abi-p td)))
          (tc-r15-p (and (not (null td)) (xa-tgt-tc-r15-p td)))
@@ -1107,7 +1101,7 @@
 ;; `(clone . tags)` (tags nil for the int-only paths, the representation tags of a unified AIR-L clone otherwise), or
 ;; nil. Unified clones holding a `(trap "leaf_bail")` decline here: lowering it needs the explicit internal clone
 ;; context of the framed Tier-2 codegen (Section 3.5), never the `no-tc` attribute alone.
-(def xa-be-x64-leaf-clone-try-tags (d flbl idx td)
+(def- xa-be-x64-leaf-clone-try-tags (d flbl idx td)
   (let* ((params (xa-ffi-exp-params d))
          (ret-ty (str (xa-ffi-exp-ret d)))
          (c-sym (xa-ffi-exp-c-sym d))
@@ -1151,7 +1145,7 @@
 
 ;; Compile a unified AIR-L clone with MIR `ret-conv = nil` (the converted value is already in rax/xmm0) and the
 ;; tagged-argument registers taken from the representation tags.
-(def xa-be-x64-leaf-compile-clone-tags (lfn flbl c-sym params tags win64-p td)
+(def- xa-be-x64-leaf-compile-clone-tags (lfn flbl c-sym params tags win64-p td)
   (let* ((ra-tgt (if win64-p (xa-be-x64-leaf-ra-tgt-win64) (xa-be-x64-leaf-ra-tgt-sysv)))
          (fm (put (map) (xa-air-fn-name lfn) (list flbl "")))
          (cr (xa-be-x64-compile-fn-ra-sv-td-nhr lfn fm (map) (xa-cmod-new) nil t ra-tgt (map) td nil nil)))
@@ -1184,7 +1178,7 @@
       (t nil))))
 
 ;; Tail-recursive worklist walk proving GPR `r` is never read before being defined on any path in `wl`.
-(def xa-be-x64-leaf-r11-dead-wl (wl r tails seen)
+(def- xa-be-x64-leaf-r11-dead-wl (wl r tails seen)
   (if (null wl)
     t
     (let ((xs (car wl))
@@ -1222,7 +1216,7 @@
 
 ;; Compile an unboxed, untagged, or Win64-volatile AIR-L leaf candidate `lfn` into x86-64 MIR and verify/clone it; nil on reject.
 ;; When `untag-p` is true, parameter registers hold raw untagged `i64` values, so `fixr` MUST be `nil` (never strip user `test r, 7`).
-(def xa-be-x64-leaf-compile-clone-opts (lfn flbl c-sym params ret-ty win64-p td untag-p)
+(def- xa-be-x64-leaf-compile-clone-opts (lfn flbl c-sym params ret-ty win64-p td untag-p)
   (let* ((ra-tgt (if win64-p (xa-be-x64-leaf-ra-tgt-win64) (xa-be-x64-leaf-ra-tgt-sysv)))
          (fm (put (map) (xa-air-fn-name lfn) (list flbl "")))
          (cr (xa-be-x64-compile-fn-ra-sv-td-nhr lfn fm (map) (xa-cmod-new) nil t ra-tgt (map) td nil nil)))
@@ -1259,7 +1253,7 @@
 
 ;; Compile an unboxed or untagged AArch64 AIR-L leaf candidate `lfn` and verify/clone it; returns nil on any rejection.
 ;; When `untag-p` is true, parameter registers hold raw untagged `i64` values, so `fixr` MUST be `nil` (never strip user `tst xN, #7`).
-(def xa-be-a64-leaf-compile-clone-opts (lfn flbl c-sym ps rt untag-p)
+(def- xa-be-a64-leaf-compile-clone-opts (lfn flbl c-sym ps rt untag-p)
   (let* ((fm (put (map) (xa-air-fn-name lfn) (list flbl "")))
          (cr (xa-be-a64-compile-fn-with-tgt-sv-nhr lfn fm (map) (xa-cmod-new) nil t (xa-be-a64-leaf-ra-tgt) (map) nil)))
     (if (xa-air-err-p cr)
@@ -1345,7 +1339,7 @@
           (xa-be-leaf-ut-reach (xa-be-leaf-ut-term-succs tm blkidx rest) blks blkidx (put seen b t) (cons b ord)))))))
 
 ;; True when no terminator operand in `ops` targets block name `bnm`.
-(def- xa-be-leaf-ut-ops-no-tgt-p (ops bnm)
+(def xa-be-leaf-ut-ops-no-tgt-p (ops bnm)
   (if (null ops)
     t
     (let* ((o (car ops)) (tg (xa-air-v-op-tag o)))
@@ -1355,7 +1349,7 @@
         (t (xa-be-leaf-ut-ops-no-tgt-p (cdr ops) bnm))))))
 
 ;; Verify reachable blocks have no non-entry block params, no `trap`/`switch` terminators, and no back-edges to `body-bid`.
-(def xa-be-leaf-ut-cfg-ok-p (ord body-bid blks)
+(def- xa-be-leaf-ut-cfg-ok-p (ord body-bid blks)
   (if (null ord)
     t
     (let* ((b (car ord)) (blk (vec-ref blks b)) (tm (xa-air-blk-term blk))
@@ -1379,7 +1373,7 @@
         ((eq tg 'blk-ref) (xa-be-leaf-ut-add-uc (xa-append-fast (nth 2 o) (cdr ops)) uc))
         (t (xa-be-leaf-ut-add-uc (cdr ops) uc))))))
 
-(def- xa-be-leaf-ut-scan-insts (insts i n fdef uc)
+(def xa-be-leaf-ut-scan-insts (insts i n fdef uc)
   (if (fx>= i n)
     (cons fdef uc)
     (let* ((ins (vec-ref insts i)) (ds (xa-air-inst-dsts ins))

@@ -37,7 +37,7 @@
 
 ;; Runtime descriptor prefix of a length-indexed vector kind, the locked `xa-norm-type` contract shared with
 ;; the AIR lowering and evaluator guards (`(f64-vec 16)` -> `"f64vn:16"`).
-(def xa-vecn-desc-pfx (kind)
+(def- xa-vecn-desc-pfx (kind)
   (cond
     ((equal kind "vec") "vecn:")
     ((equal kind "f64-vec") "f64vn:")
@@ -87,7 +87,7 @@
 
 ;; Byte code of the marker that opens a symbolic length suffix, chosen because `#` can never begin the
 ;; decimal count a Wave-T9B literal descriptor carries.
-(def xa-vecn-sym-mark () 35)
+(def- xa-vecn-sym-mark () 35)
 
 ;; Encodes a declared length parameter name as the descriptor suffix `"#name"`.
 (def xa-vecn-sym-suffix (nm)
@@ -117,7 +117,7 @@
         (t s)))))
 
 ;; Tests whether a parsed length argument is a symbolic parameter rather than an integer literal.
-(def xa-vecn-len-sym-p (x)
+(def- xa-vecn-len-sym-p (x)
   (not (null (xa-vecn-len-sym-name x))))
 
 ;; Tests whether a type argument may sit in a vector length slot at all, the shape test `xa-vecn-parse`
@@ -184,7 +184,7 @@
 
 ;; Validates the length argument of a parsed length-indexed vector type, raising a compile-time error for a
 ;; negative or over-budget `N`.
-(def xa-vecn-check-len (pr typ)
+(def- xa-vecn-check-len (pr typ)
   (let ((n (nth 2 pr)))
     (if (xa-vecn-len-ok-p n)
       n
@@ -217,7 +217,7 @@
 
 ;; Explicit-stack walk over a signature's type expressions collecting, into two sets, the declared parameter
 ;; names used as vector lengths and those used as ordinary value types. Returns `(lens . vals)`.
-(def xa-vecn-roles-loop (stk tpset lens vals)
+(def- xa-vecn-roles-loop (stk tpset lens vals)
   (if (null stk)
     (cons lens vals)
     (let* ((it (car stk))
@@ -250,7 +250,7 @@
     (t (xa-vecn-roles-clash (cdr names) vals))))
 
 ;; Collects the declared type annotations of a `def` parameter list, skipping untyped parameters.
-(def xa-vecn-sig-param-types (ps acc)
+(def- xa-vecn-sig-param-types (ps acc)
   (cond
     ((null ps) acc)
     ((and (pairp (car ps)) (xa-asm-proper-list-p (car ps)) (>= (xa-list-len (car ps)) 2))
@@ -258,7 +258,7 @@
     (t (xa-vecn-sig-param-types (cdr ps) acc))))
 
 ;; Collects the `-> RetType` annotations written in a `def` body so the return type joins the role scan.
-(def xa-vecn-sig-ret-types (xs acc)
+(def- xa-vecn-sig-ret-types (xs acc)
   (cond
     ((null xs) acc)
     ((and (symbolp (car xs)) (equal (str (car xs)) "->") (pairp (cdr xs)))
@@ -360,7 +360,7 @@
 
 ;; Diagnostic for a rejected length pairing, naming the parameter or compound expression when one
 ;; side is symbolic/linear and the two concrete counts otherwise.
-(def xa-vecn-len-mismatch-msg (l1 l2 subst)
+(def- xa-vecn-len-mismatch-msg (l1 l2 subst)
   (let ((d1 (xa-vecn-deref-len l1 subst))
         (d2 (xa-vecn-deref-len l2 subst)))
     (if (or (xa-vecn-len-rigid-p d1) (xa-vecn-len-rigid-p d2) (xa-vlin-p d1) (xa-vlin-p d2))
@@ -447,7 +447,7 @@
 
 ;; Constant index of an indexing call on a DECLARED length-indexed vector; a length merely inferred from a
 ;; `*-make` call yields `nil` so such a call keeps the runtime trap its `xa-try` callers expect.
-(def xa-gtyp-vecn-decl-idx (t0 args_orig)
+(def- xa-gtyp-vecn-decl-idx (t0 args_orig)
   (if (xa-gtyp-vn-inferred-p t0) nil (nth 1 args_orig)))
 
 ;; Rejects a compile-time constant index that provably traps on a length-indexed vector, accepting the
@@ -466,7 +466,7 @@
 
 ;; Names the length-indexed vector kind a packed builtin operates on (`"f64-vec-ref"` -> `"f64-vec"`), or
 ;; `nil` when `hn` is not one of the packed `*-ref` / `*-set` / `*-make` operations at that arity.
-(def xa-gtyp-packed-bi-kind (hn argc)
+(def- xa-gtyp-packed-bi-kind (hn argc)
   (let ((n (len hn)))
     (cond
       ((and (equal argc 2) (> n 4) (equal (sub hn (- n 4) n) "-ref")) (xa-gtyp-packed-kind-or-nil (sub hn 0 (- n 4))))
@@ -475,12 +475,12 @@
       (t nil))))
 
 ;; Returns `k` when it names a packed flat vector kind, else `nil`.
-(def xa-gtyp-packed-kind-or-nil (k)
+(def- xa-gtyp-packed-kind-or-nil (k)
   (if (xa-vecn-packed-kind-p k) k nil))
 
 ;; Names the packed vector kind CONSTRUCTED by a 1-argument `*-from-list` builtin, which is the only way
 ;; `f64-vec` values are built, so `(f64-vec N)` stays an inhabitable type rather than a dead annotation.
-(def xa-gtyp-packed-fromlist-kind (hn argc)
+(def- xa-gtyp-packed-fromlist-kind (hn argc)
   (let ((n (len hn)))
     (if (and (equal argc 1) (> n 10) (equal (sub hn (- n 10) n) "-from-list"))
       (xa-gtyp-packed-kind-or-nil (sub hn 0 (- n 10)))
@@ -489,7 +489,7 @@
 ;; Names the packed vector kind of a LENGTH-PRESERVING elementwise builtin (`f64-vec-add`, `f64-vec-mul`,
 ;; `f64-vec-scale`, `f32-vec-add`, `f32-vec-scale`, `i32-vec-add`), whose result has exactly the length of
 ;; its first argument; `*-set` keeps its length through `xa-gtyp-eval-packed-vecn`'s 3-argument path.
-(def xa-gtyp-packed-keeplen-kind (hn argc)
+(def- xa-gtyp-packed-keeplen-kind (hn argc)
   (cond
     ((not (equal argc 2)) nil)
     ((xa-str-in hn "f64-vec-add" "f64-vec-mul" "f64-vec-scale") "f64-vec")
@@ -551,7 +551,7 @@
 ;; `*-from-list` of a literal list of length `N` infers `(kind N)`, and an elementwise op inherits the
 ;; length index of its first argument. Lengths inferred here stay marked `'inf`, so they type-check as
 ;; `(f64-vec N)` without ever turning a runtime bounds trap into a compile-time rejection.
-(def xa-gtyp-eval-packed-vecn-ext (hn argc args_orig arg_vals env state dyn)
+(def- xa-gtyp-eval-packed-vecn-ext (hn argc args_orig arg_vals env state dyn)
   (let ((fk (xa-gtyp-packed-fromlist-kind hn argc)))
     (if (not (null fk))
       (let ((nlit (xa-gtyp-lit-list-len (car args_orig) env state))
@@ -617,7 +617,7 @@
 ;; Source-level entry guard asserting that two values sharing one symbolic length are equally long. It is
 ;; emitted with the other parameter guards, so it holds across `-O1`, `-O2`, GC64K, `--no-typecheck` and
 ;; every backend.
-(def xa-vecn-len-eq-guard (psym anchor)
+(def- xa-vecn-len-eq-guard (psym anchor)
   (list '__xa_b_fx= (list '__xa_b_len psym) (list '__xa_b_len anchor)))
 
 ;; True when a normalized parameter or return type is the nullable `(? ...)` form, whose value may be `nil`
@@ -626,7 +626,7 @@
   (and (stringp pt) (> (len pt) 4) (equal (sub pt 0 4) "opt:")))
 
 ;; True when `popt` or any peer of the group is nullable, the case that needs the pairwise form.
-(def xa-vecn-peers-any-opt-p (popt peers)
+(def- xa-vecn-peers-any-opt-p (popt peers)
   (cond
     ((not (null popt)) t)
     ((null peers) nil)
@@ -653,17 +653,11 @@
 
 ;; Conjunction of the pairwise checks of `psym` against every peer, which is exactly "all present values of
 ;; the group have the same length" once every parameter of the group carries its own conjunction.
-(def xa-vecn-len-conj (psym popt peers acc)
+(def- xa-vecn-len-conj (psym popt peers acc)
   (if (null peers)
     (xa-vecn-conj-list (reverse acc))
     (xa-vecn-len-conj psym popt (cdr peers)
       (cons (xa-vecn-len-pair-guard psym popt (car (car peers)) (cdr (car peers))) acc))))
-
-;; Length guard of one value against the parameters sharing its symbolic length: the plain equality against
-;; the leftmost peer when no nullable parameter takes part (the shape every non-nullable signature already
-;; emitted), and the nil-tolerant pairwise conjunction otherwise.
-(def xa-vecn-len-guard-of (psym pt peers)
-  (xa-vecn-len-guard-opt psym (xa-vecn-ptype-opt-p pt) peers))
 
 ;; `xa-vecn-len-guard-of` for a value (a parameter symbol or a pure record field read) whose nullability `popt`
 ;; the caller already knows.
@@ -692,7 +686,7 @@
     (xa-vecn-prefix-occs (cdr rparams) (cdr rptypes) (xa-append-fast (xa-vecn-occs-of (car rparams) (car rptypes)) acc))))
 
 ;; Peer cells `(expr . nullable)` of the earlier occurrences sharing name `nm`, in source order, without `self`.
-(def xa-vecn-occ-peers (occs nm self acc)
+(def- xa-vecn-occ-peers (occs nm self acc)
   (cond
     ((null occs) (reverse acc))
     ((and (equal (nth 1 (car occs)) nm) (not (equal (nth 0 (car occs)) self)))

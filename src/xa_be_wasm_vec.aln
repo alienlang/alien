@@ -1,7 +1,7 @@
 ;;; wasm32 SIMD128 lowering for mixed-lane numeric operations.
 
 ;; Select the exact fused helper at the AIR precision; subtraction is a distinct operation, not a negation.
-(def- xa-be-wasm-fma-helper (f32p sub-p)
+(def xa-be-wasm-fma-helper (f32p sub-p)
   (cond
     (sub-p (if f32p "rt_fmsub_soft_f32" "rt_fmsub_soft_f64"))
     (f32p "rt_fma_soft_f32")
@@ -206,7 +206,7 @@
 ;; Whole 64 KiB pages the runtime maps above the static image while it starts (rt_init_main_tc + rt_init_syms_wasm):
 ;; the --gc-size nursery (when uses-heap), the symbol table (4 KiB under --wasm-embedded, 135168 B otherwise, when
 ;; uses-syms), and the page-rounded startup permanent symbol slab.
-(def xa-be-wasm-init-heap-pages (mc)
+(def- xa-be-wasm-init-heap-pages (mc)
   (let* ((caps (get mc "caps"))
          (use-h (or (null caps) (not (null (get caps "uses-heap")))))
          (use-s (or (null caps) (not (null (get caps "uses-syms")))))
@@ -227,7 +227,7 @@
     (fx+ nur-p (fx+ sym-p slab-p))))
 
 ;; True when an import entry of `imps` (`(module field ...)`) is `env.<field>`.
-(def xa-be-wasm-env-import-p (imps field)
+(def- xa-be-wasm-env-import-p (imps field)
   (cond
     ((null imps) nil)
     ((and (equal (nth 0 (car imps)) "env") (equal (nth 1 (car imps)) field)) t)
@@ -239,7 +239,7 @@
 
 ;; Scan one forward unresolved Wasm body for direct call/ref targets (`call`/`return_call`/`ref.func`/`tbr`),
 ;; data-label placeholders (`a32`/`a64`), and lazy thunk-slot placeholders (`tslot`).
-(def xa-be-wasm-scan-rec-body (xs oob-fidx tgs refs tns)
+(def- xa-be-wasm-scan-rec-body (xs oob-fidx tgs refs tns)
   (cond
     ((null xs) (list tgs refs tns))
     ((pairp (car xs))
@@ -258,7 +258,7 @@
     (t (xa-be-wasm-scan-rec-body (car (xa-obj-wasm-pp-copy-imm (car xs) (cdr xs) nil)) oob-fidx tgs refs tns))))
 
 ;; Scan all pre-finished records starting at index `idx`, building `(list callmap refmap tslotmap)`.
-(def xa-be-wasm-scan-recs (recs idx oob-fidx cmap rmap tmap)
+(def- xa-be-wasm-scan-recs (recs idx oob-fidx cmap rmap tmap)
   (if (null recs)
     (list cmap rmap tmap)
     (let ((sr (xa-be-wasm-scan-rec-body (reverse (nth 4 (car recs))) oob-fidx nil nil nil)))
@@ -351,7 +351,7 @@
         (if (xa-be-wasm-blk-live-p (car b) ref) (xa-be-wasm-collect-data-refs (nth 1 b) ref) ref)))))
 
 ;; Flatten instructions of all live blocks in `blks` in original emission order.
-(def xa-be-wasm-flatten-live-blks (blks ref acc)
+(def- xa-be-wasm-flatten-live-blks (blks ref acc)
   (if (null blks)
     (reverse acc)
     (let ((b (car blks)))
@@ -1188,7 +1188,7 @@
 ;;; ============================================================================
 
 ;; Wrap integer `v` to signed two's-complement width of AIR type `ty` (`0`/`1` for `b1`), or nil for other types.
-(def- xa-be-wasm-pconst-wrap (v ty)
+(def xa-be-wasm-pconst-wrap (v ty)
   (cond
     ((equal ty "b1") (if (= (mod v 2) 0) 0 1))
     ((equal ty "i8")
@@ -1697,7 +1697,7 @@
   (cond ((null ps) t) ((xa-be-wasm-mcu-int-ty-p (cdr (car ps))) (xa-be-wasm-mcu-int-params-ok-p (cdr ps))) (t nil)))
 
 ;; True when scalar-only FFI type `ty` needs no host-memory exchange pointer (`alien_wasm_alloc`).
-(def- xa-be-wasm-mcu-scalar-ty-p (ty)
+(def xa-be-wasm-mcu-scalar-ty-p (ty)
   (let ((s (str ty))) (or (xa-be-wasm-mcu-int-ty-p s) (equal s "f64") (equal s "f32"))))
 
 ;; True when every export parameter in `ps` is pure scalar (no `c-ptr`, `c-str`, `c-bytes`).
@@ -1705,7 +1705,7 @@
   (cond ((null ps) t) ((xa-be-wasm-mcu-scalar-ty-p (cdr (car ps))) (xa-be-wasm-mcu-params-ok-p (cdr ps))) (t nil)))
 
 ;; True when every export in `exps` uses only scalar params and scalar/void return.
-(def xa-be-wasm-exps-scalar-only-p (exps)
+(def- xa-be-wasm-exps-scalar-only-p (exps)
   (if (null exps) t
     (let* ((d (car exps)) (rt (str (xa-ffi-exp-ret d))))
       (if (and (xa-be-wasm-mcu-params-ok-p (xa-ffi-exp-params d)) (or (equal rt "void") (xa-be-wasm-mcu-scalar-ty-p rt)))
@@ -1735,7 +1735,7 @@
       (if (xa-be-wasm-mcu-insts-ok-p insts 0 (xa-air-v-ninsts insts)) (xa-be-wasm-mcu-blks-ok-p blks (fx+ bi 1) nb) nil))))
 
 ;; Verify every AIR-L function in `fns` never touches TC offset >= 4096 nor `rt_wasm_ffi_*`.
-(def xa-be-wasm-fns-no-high-tc-p (fns)
+(def- xa-be-wasm-fns-no-high-tc-p (fns)
   (if (null fns) t
     (let ((blks (xa-air-fn-blocks (car fns))))
       (if (xa-be-wasm-mcu-blks-ok-p blks 0 (xa-air-v-nblks blks)) (xa-be-wasm-fns-no-high-tc-p (cdr fns)) nil))))
@@ -1785,7 +1785,7 @@
       (t (xa-be-wasm-ffi-in ty mc (xa-obj-wasm-local-get i acc))))))
 
 ;; Directly marshal scalar export-c params `i..` onto the Wasm operand stack (no shadow-stack frame, for nogc MCU exports).
-(def xa-be-wasm-mcu-exp-params (ps i mc acc)
+(def- xa-be-wasm-mcu-exp-params (ps i mc acc)
   (if (null ps)
     acc
     (xa-be-wasm-mcu-exp-params (cdr ps) (fx+ i 1) mc
@@ -1992,7 +1992,7 @@
                     (xa-be-wasm-dt-scan blks (fx+ b 1) nb blkidx ic fdef vt ublk)))))))))))
 
 ;; Convert dense `l.lt`/`l.eq` decision trees in `fn` into O(1) `switch` (`br_table`) for Wasm32.
-(def xa-be-wasm-dtree-to-switch-fn (fn)
+(def- xa-be-wasm-dtree-to-switch-fn (fn)
   (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
     (if (or (fx< nb 5) (xa-air-opt-has-handler-p blks 0 nb) (xa-air-opt-l-ic-has-hcase-p blks 0 nb))
       fn
@@ -2617,7 +2617,7 @@
           (if tm-ok (xa-be-wasm-ctc-blks-ok blks (fx+ bi 1) nb tcv1) nil))))))
 
 ;; Verify every AIR-L function in `fns` obeys the compact 4 KiB TC invariant (skipping `rt_w1s_gc_scan_all_roots` when specialized).
-(def xa-be-wasm-fns-compact-tc-ok-p (fns)
+(def- xa-be-wasm-fns-compact-tc-ok-p (fns)
   (if (null fns) t
     (let* ((f (car fns)) (blks (xa-air-fn-blocks f)))
       (if (or (equal (str (xa-air-fn-name f)) "rt_w1s_gc_scan_all_roots")

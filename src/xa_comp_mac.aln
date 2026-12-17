@@ -246,7 +246,7 @@
   (xa-cmod-set-o2 mod (list (xa-cmod-o2-p mod) (xa-cmod-lintbl mod) (xa-cmod-typtbl mod) cflags (xa-cmod-retguard mod) (xa-cmod-extra mod))))
 
 ;; Updates the extended analysis tuple `(utbl fncaps)` in slot 5 of `xcmo2`.
-(def xa-cmod-set-extra (mod extra)
+(def- xa-cmod-set-extra (mod extra)
   (xa-cmod-set-o2 mod (list (xa-cmod-o2-p mod) (xa-cmod-lintbl mod) (xa-cmod-typtbl mod) (xa-cmod-cflags mod) (xa-cmod-retguard mod) extra)))
 
 ;; Extracts the affine/linear uniqueness (`!T`) ownership table from the module's extra payload.
@@ -344,7 +344,7 @@
     (t (xa-upd-assoc-get k (cdr al)))))
 
 ;; Validates keyword/value pairs for record-update macros, rejecting odd counts, unknown fields, and duplicates.
-(def xa-upd-parse-kvs (kvs fields seen)
+(def- xa-upd-parse-kvs (kvs fields seen)
   (cond
     ((null kvs) seen)
     ((null (pairp (cdr kvs)))
@@ -362,7 +362,7 @@
           (xa-upd-parse-kvs (cdr (cdr kvs)) fields (cons (cons kn (car (cdr kvs))) seen))))))))
 
 ;; Builds the positional constructor argument list for a record-update macro, keeping unchanged fields via getters.
-(def xa-upd-build-args (fields mvar kvmap acc)
+(def- xa-upd-build-args (fields mvar kvmap acc)
   (if (null fields)
     (reverse acc)
     (let* ((f (car fields))
@@ -371,7 +371,7 @@
       (xa-upd-build-args (cdr fields) mvar kvmap (cons expr acc)))))
 
 ;; Canonical ordered keyword-to-accessor table for all 27 `xa-cmod` fields, driving `xa-cmod-upd`.
-(def xa-cmod-fields-alist ()
+(def- xa-cmod-fields-alist ()
   (list
     (cons ":code" 'xa-cmod-xcmcode) (cons ":cold" 'xa-cmod-xcmcold)
     (cons ":id" 'xa-cmod-xcmid) (cons ":funs" 'xa-cmod-xcmfuns)
@@ -388,7 +388,7 @@
     (cons ":o2" 'xa-cmod-xcmo2) (cons ":qlbls" 'xa-cmod-xcmqlbls) (cons ":dbg" 'xa-cmod-xcmdbg)))
 
 ;; Canonical ordered keyword-to-accessor table for all 14 `xa-fnctx` fields, driving `xa-fnctx-upd`.
-(def xa-fnctx-fields-alist ()
+(def- xa-fnctx-fields-alist ()
   (list
     (cons ":fn" 'xa-fnctx-xfcfn) (cons ":bodylbl" 'xa-fnctx-xfcbodylbl)
     (cons ":env" 'xa-fnctx-xfcenv) (cons ":parlocs" 'xa-fnctx-xfcparlocs)
@@ -627,27 +627,27 @@
   (or (xa-bi-tbl name " byte:2:char_code_at bytes-byte:1 bytes-u32:1 bytes-u64:1 bytes-concat:1 bytes-patch-u32:3 bytes-write-file:3 bytes-u32-at:2 bytes-u64-at:2 bytes-skip-ws:2 bytes-scan-atom:2 bytes-find-byte:3 bytes-find-non-ascii:2 bytes-find-html-special:2 bytes-find-byte-in:4 bytes-find-json-special:3 bytes-skip-json-ws:3 bytes-span-eq:3:string_eq_at bytes-crc32c:3 bytes-to-i64-vec:3 bytes-to-f64-vec:3 bytes-to-i32-vec:3 bytes-to-f32-vec:3 bytes-from-tvec:3 bytes-i64-at:2 ") (xa-word-builtin-info name)))
 
 ;; Builtin table partition (`c*`): cons/list/char/cli primitives mapped to `(arity direct-rt-label closure-rt-label)`.
-(def xa-builtin-info-c (name)
+(def- xa-builtin-info-c (name)
   (or (xa-bi-tbl name " cat:-1:string_append cons:2 car:1 cdr:1 cadr:1 cddr:1 caar:1 cdar:1 char-code:1 char-code-at:2 cli-args:0 crc32c-u8-vec:4 crc32c-str:4 crc32-ieee-u8-vec:4 crc32-ieee-str:4 ") (xa-word-builtin-info name)))
 
 ;; Builtin table partition (`e*`): equality, element access, and error mapped to runtime labels.
-(def xa-builtin-info-e (name)
+(def- xa-builtin-info-e (name)
   (xa-bi-tbl name " eq:2 equal:2 elt:2 error:-1 ext-bytes-p:1:rt_ext_bytes_p:rt_clo_ext_bytes_p ext-bytes-from-str:1:rt_ext_bytes_from_str:rt_clo_ext_bytes_from_str ext-bytes-len:1:rt_ext_bytes_len:rt_clo_ext_bytes_len ext-bytes-u8-at:2:rt_ext_bytes_u8_at:rt_clo_ext_bytes_u8_at ext-bytes-u16-at:2:rt_ext_bytes_u16_at:rt_clo_ext_bytes_u16_at ext-bytes-u32-at:2:rt_ext_bytes_u32_at:rt_clo_ext_bytes_u32_at ext-bytes-i64-at:2:rt_ext_bytes_i64_at:rt_clo_ext_bytes_i64_at ext-bytes-u64-at:2:rt_ext_bytes_u64_at:rt_clo_ext_bytes_u64_at ext-bytes-slice:3:rt_ext_bytes_slice:rt_clo_ext_bytes_slice ext-bytes-to-str:3:rt_ext_bytes_to_str:rt_clo_ext_bytes_to_str ext-bytes-crc32c:4:rt_ext_bytes_crc32c:rt_clo_ext_bytes_crc32c ext-bytes-eq:2:rt_ext_bytes_eq:rt_clo_ext_bytes_eq ext-bytes-eq-str-at:3:rt_ext_bytes_eq_str_at:rt_clo_ext_bytes_eq_str_at ext-bytes-cmp-str-range:4:rt_ext_bytes_cmp_str_range:rt_clo_ext_bytes_cmp_str_range ext-bytes-f32-dot-at:4:rt_ext_bytes_f32_dot_at:rt_clo_ext_bytes_f32_dot_at ext-bytes-f32-l2-at:4:rt_ext_bytes_f32_l2_at:rt_clo_ext_bytes_f32_l2_at ext-bytes-f32-dot-batch:9 ext-bytes-f32-certify-slab:5 ext-bytes-f32-beam-search:4 "))
 
 ;; Builtin table partition (`fx*`): tagged fixnum arithmetic, comparisons, and bitwise ops.
-(def xa-builtin-info-fx (name)
+(def- xa-builtin-info-fx (name)
   (or (xa-bi-tbl name " fx+:2:fx_add fx-:-1:rt_b_fx_sub_v:rt_clo_fx_sub fx*:2:fx_mul fx/:2:fx_div fxmod:2:fx_mod fx<:2:fx_lt fx>:2:fx_gt fx<=:2:fx_le fx>=:2:fx_ge fx=:2:fx_eq fxand:2 fxor:2 fxxor:2 fxshl:2 fxshr:2 ") (xa-word-builtin-info name)))
 
 ;; Builtin table partition (`f64*`): scalar f64 math and unboxed f64-vec SIMD/vector ops.
-(def xa-builtin-info-f64 (name)
+(def- xa-builtin-info-f64 (name)
   (or (xa-bi-tbl name " f64-vec-from-list:1 f64-vec-len:1 f64-vec-ref:2 f64-vec-dot:2 f64-vec-add:2 f64-vec-mul:2 f64-vec-scale:2 f64-vec-sum:1 f64:1 f64->int:1 f64->str:1 f64p:1 f64+:2:f64_add f64-:2:f64_sub f64*:2:f64_mul f64/:2:f64_div f64sqrt:1:f64_sqrt f64-floor:1 f64-ceil:1 f64-trunc:1 f64-fma:3 f64<:2:f64_lt f64>:2:f64_gt f64=:2:f64_eq f64-vec-axpy:3 f64-vec-set:3 f64-vecp:1 f64-vec-filter-sel:5 f64-vec-scatter-add:5 f64-vec-mul-add1:3 f64-vec-scatter-add2:6 f64-vec-dot-sel:3 f64-vec-mask-filter:6 f64-vec-mask-dot:4 f64-beam-reset:4 f64-beam-merge:7 f64-beam-pop:2 f64-beam-sort:3 ") (xa-word-builtin-info name)))
 
 ;; Builtin table partition (`f32*`): binary32 arithmetic and unboxed vector operations.
-(def xa-builtin-info-f32 (name)
+(def- xa-builtin-info-f32 (name)
   (or (xa-bi-tbl name " f32-fma:3 f32-vec-make:2 f32-vec-from-list:1 f32-vecp:1 f32-vec-len:1 f32-vec-ref:2 f32-vec-set:3 f32-vec-dot:2 f32-vec-add:2 f32-vec-scale:2 f32-vec-sum:1 f32-vec-dot-batch:8 f32-vec-dot-rows:7 f32-vec-dot-at:5 f32-beam-step:10 f32-beam-search:10 f32-vec-rng-select:10 ") (xa-word-builtin-info name)))
 
 ;; Builtin table partition (`ffi-*`): foreign memory and null-pointer primitives.
-(def xa-builtin-info-ffi (name)
+(def- xa-builtin-info-ffi (name)
   (if (or (not (stringp name)) (fx< (len name) 5) (not (string-eq-at name 0 "ffi-"))
           (fx>= (string-find name " " 0) 0) (fx>= (string-find name ":" 0) 0))
     nil
@@ -664,7 +664,7 @@
               (list (car d) rtn (cat "rt_clo_ffi_" (sub rtn 10 (len rtn)))))))))))
 
 ;; Second-char dispatcher for `f*` builtins (`fx*`, `f64*`, `f32*`, `ffi-*`, function/future/format/force).
-(def xa-builtin-info-f (name)
+(def- xa-builtin-info-f (name)
   (if (fx< (len name) 2)
     nil
     (case (at name 1)
@@ -692,39 +692,39 @@
       (else nil))))
 
 ;; Builtin table partition for `fd-*` file descriptor I/O builtins.
-(def xa-builtin-info-fd (name)
+(def- xa-builtin-info-fd (name)
   (xa-bi-tbl name " fd-open:3 fd-close:1 fd-size:1 fd-pread:3 fd-pwrite:3 fd-write-append:2 fd-pread-u8:3 fd-pwrite-u8:5 fd-pwrite-u8-slice:5:rt_b_fd_pwrite_u8:rt_clo_fd_pwrite_u8_slice fd-fdatasync:1 fd-ftruncate:2 fd-fallocate:3 fd-fallocate-keep-size:3 fd-fsync-dir:1 fd-flock:2 fd-mmap-ro:3 fd-munmap:1 fd-mmap-len:1 fd-mmap-read-u8:3 fd-mmap-read-i64:2 fd-mmap-read-i64-vec:3 fd-mmap-read-f64-vec:3 fd-mmap-read-i32-vec:3 fd-mmap-read-f32-vec:3 "))
 
 ;; Builtin table partition (`m*`): HAMT map, actor monitor, mmap, and list member ops.
-(def xa-builtin-info-m (name)
+(def- xa-builtin-info-m (name)
   (xa-bi-tbl name " mod:2:rt_mod2:rt_clo_mod member:2 make-map:0 map:-1:rt_b_map_new:rt_clo_map make-pid:2 map-get:2 map-put:3 map-has:2 map-del:2 map-len:1 mut-bytes-p:1:rt_mut_bytes_p:rt_clo_mut_bytes_p mut-bytes-len:1:rt_mut_bytes_len:rt_clo_mut_bytes_len mut-bytes-u8-at:2:rt_mut_bytes_u8_at:rt_clo_mut_bytes_u8_at mut-bytes-u16-at:2:rt_mut_bytes_u16_at:rt_clo_mut_bytes_u16_at mut-bytes-u32-at:2:rt_mut_bytes_u32_at:rt_clo_mut_bytes_u32_at mut-bytes-i64-at:2:rt_mut_bytes_i64_at:rt_clo_mut_bytes_i64_at mut-bytes-set-u8!:3:rt_mut_bytes_set_u8:rt_clo_mut_bytes_set_u8 mut-bytes-set-u16!:3:rt_mut_bytes_set_u16:rt_clo_mut_bytes_set_u16 mut-bytes-set-u32!:3:rt_mut_bytes_set_u32:rt_clo_mut_bytes_set_u32 mut-bytes-set-i64!:3:rt_mut_bytes_set_i64:rt_clo_mut_bytes_set_i64 mut-bytes-fill!:4:rt_mut_bytes_fill:rt_clo_mut_bytes_fill mut-bytes-copy-from!:5:rt_mut_bytes_copy_from:rt_clo_mut_bytes_copy_from mut-bytes-swizzle4!:6:rt_mut_bytes_swizzle4:rt_clo_mut_bytes_swizzle4 mut-bytes-color-conv!:9:rt_mut_bytes_color_conv:rt_clo_mut_bytes_color_conv mut-bytes-png-unfilter-row!:9:rt_mut_bytes_png_unfilter:rt_clo_mut_bytes_png_unfilter mut-bytes-yuv420-to-rgba!:9:rt_mut_bytes_yuv420_to_rgba:rt_clo_mut_bytes_yuv420_to_rgba map-keys:1 mapp:1 map-from-pairs:1 map-merge:2 map-fold:3 monitor:1 mmap-file:1 "))
 
 ;; Builtin table partition (`n*`): null/not/number predicates, nth, and distributed node ops.
-(def xa-builtin-info-n (name)
+(def- xa-builtin-info-n (name)
   (xa-bi-tbl name " null:1 not:1 numberp:1 nth:2 number-to-string:1 node-listen:2 node-connect:3 "))
 
 ;; Builtin table partition (`p*`): pair/pid predicates, I/O print, parallel map/fold, and Lisp parser.
-(def xa-builtin-info-p (name)
+(def- xa-builtin-info-p (name)
   (xa-bi-tbl name " put:3 pairp:1 print:-1 print-err:-1 pidp:1 pmap:2 pmap-vec:2 pfold:4 parse-lisp:1 proc-spawn:1 proc-write:2 proc-read-line:1 proc-wait:1 "))
 
 ;; Builtin table partition (`r*`): list reverse, file/stdin reads, and actor mailbox recv.
-(def xa-builtin-info-r (name)
+(def- xa-builtin-info-r (name)
   (xa-bi-tbl name " reverse:1 read-file:1 read-line:0 recv:0 recv-timeout:1 "))
 
 ;; Builtin table partition (`st*`): string inspection, search, join, and conversion primitives.
-(def xa-builtin-info-st (name)
+(def- xa-builtin-info-st (name)
   (or (xa-bi-tbl name " strbuf-new:1 strbufp:1 strbuf-len:1 strbuf-push-byte!:2 strbuf-push-str!:2 strbuf-push-slice!:4 strbuf-push-backref!:3 strbuf-push-i64!:2 strbuf-to-str:1 strbuf-clear!:1 str:1 stringp:1 string-length:1 string-ref:2 string-append:-1 string-downcase:1 string-to-symbol:1 string-to-number:1 string-eq-at:3 string-find:3 string-join:2 ") (xa-word-builtin-info name)))
 
 ;; Builtin table partition (`sy*`): symbol conversions and Linux filesystem/process syscalls.
-(def xa-builtin-info-sy (name)
+(def- xa-builtin-info-sy (name)
   (xa-bi-tbl name " sym:1 symbolp:1 symbol-to-string:1 sys-argv:0 sys-stat:1 sys-random-bytes:1 sys-lstat:1 sys-readlink:1 sys-getcwd:0 sys-mkdir:1 sys-rename:2 sys-unlink:1 sys-time-ns:0 sys-wall-seconds:0 sys-readdir:1 sys-exec:2 sys-fd-read-ptr:3 sys-fd-read-exact-ptr:3 sys-fd-write-ptr:3 sys-fd-read-bytes:2 sys-fd-write-bytes:4 "))
 
 ;; Builtin table partition (`sl*`): zero-copy string slice primitives.
-(def xa-builtin-info-sl (name)
+(def- xa-builtin-info-sl (name)
   (xa-bi-tbl name " slice:3 slicep:1 slice-len:1 slice-ref:2 slice-to-string:1 slice-to-symbol:1 slice-eq:2 "))
 
 ;; Second-char dispatcher for `s*` builtins (`st*`, `sy*`, `sl*`, `sha256`, `shm-ring-*`, `sub`, `spawn`, `self`, `send`).
-(def xa-builtin-info-s (name)
+(def- xa-builtin-info-s (name)
   (if (fx< (len name) 2)
     nil
     (case (at name 1)
@@ -752,24 +752,24 @@
   (or (xa-bi-tbl name " vec:-1 vec-ref:2 vec-set:3 vec-len:1 vecp:1 vec-append:2:vecx_append vec-push:2:vecx_push vec-sub:3:vecx_sub vec-take:2:vecx_take vec-drop:2:vecx_drop vec-tail:1:vecx_tail ") (xa-word-builtin-info name)))
 
 ;; Builtin table partition (`i32*`): unboxed i32-vec constructors, element ops, and reductions.
-(def xa-builtin-info-i32 (name)
+(def- xa-builtin-info-i32 (name)
   (xa-bi-tbl name " i32-vec-make:2 i32-vec-from-list:1 i32-vecp:1 i32-vec-len:1 i32-vec-ref:2 i32-vec-set:3 i32-vec-add:2 i32-vec-dot:2 i32-vec-sum:1 i32-vec-filter-range:5 i32-vec-hist:4 i32-vec-pack-cond:7 i32-vec-filter-sel:4 i32-vec-mask-range:5 i32-vec-argon2-fill-block:7 i32-vec-vp8l-xform:6 i32-vec-jpeg-idct8x8:5 i32-vec-simd-batch:5 i32-vec-cms3-add:5 i32-vec-cms3-sum:4 "))
 
 ;; Builtin table partition (`i*`): `int` conversion, the exact-integer predicate, unboxed `i64-vec*`, and fallback to `i32-vec*`.
-(def xa-builtin-info-i (name)
+(def- xa-builtin-info-i (name)
   (or (xa-bi-tbl name " int:1 integerp:1:numberp i64-vec-make:2 i64-vec-from-list:1 i64-vec-len:1 i64-vec-ref:2 i64-vec-set:3 i64-vec-sum:1 i64-vecp:1 i64-vec-radix-part8:4 i64-vec-count-distinct-sel:2 i64-vec-hash-sum:4 i64-vec-ntt:4 i64-vec-pqmul:4 i64-vec-ecc:4 i64-vec-jpeg-fdct8x8:7 i64-popcnt:1 i64-ctz:1 i64-clz:1 ") (xa-builtin-info-i32 name)))
 
 ;; Builtin table partition (`u8*`): unboxed byte-vector (`u8-vec`) constructors, indexing, byte and 2D rectangle
 ;; copies, find, sum, and the compact-code row scans.
-(def xa-builtin-info-u8 (name)
+(def- xa-builtin-info-u8 (name)
   (or (xa-bi-tbl name " u8-vec-make:2 u8-vec-from-list:1 u8-vecp:1 u8-vec-len:1 u8-vec-ref:2 u8-vec-set:3 u8-vec-copy-str:3 u8-vec-copy-str-2d:5 u8-vec-blit-2d:8 u8-vec-u16-at:2 u8-vec-u32-at:2 u8-vec-u56-at:2 u8-vec-set-u16:3 u8-vec-set-u32:3 u8-vec-set-u56:3 u8-vec-copy:5 u8-vec-fill:4 u8-vec-eq-range:5 u8-vec-byte-op:8 u8-vec-lut256:6 u8-vec-swizzle4:6 u8-vec-deinterleave:7 u8-vec-interleave:7 u8-vec-macc-u8:8 u8-vec-resample-h:8 u8-vec-resample-v16:8 u8-vec-png-unfilter-row:9 u8-vec-vp8-lpf:6 u8-vec-find:3 u8-vec-sum:1 u8-vec-hamming-rows:6 u8-vec-adc-rows:6 ") (xa-word-builtin-info name)))
 
 ;; Builtin table partition (`u*`): Unix-domain socket I/O primitives with fallback to `u8-vec*`.
-(def xa-builtin-info-u (name)
+(def- xa-builtin-info-u (name)
   (or (xa-bi-tbl name " unix-listen:1 unix-accept:1 unix-connect:1 unix-read-line:1 unix-read-line-bounded:3 unix-write:2 unix-write-bounded:3 unix-close:1 uring-probe:0 uring-batch-pwrite-sync:4 uring-batch-pread-u8:3 uring-open:1 uring-close:1 uring-ring-pwrite-sync:5 uring-ring-pread-u8:4 ") (xa-builtin-info-u8 name)))
 
 ;; Builtin table partition (`__*`): internal compiler runtime hooks for `recv-match`, `par-let`, and `future`.
-(def xa-builtin-info-under (name)
+(def- xa-builtin-info-under (name)
   (xa-bi-tbl name " __xa_recv_stash_take:0:recv_stash_take __xa_recv_stash_put:1:recv_stash_put __xa_recv_deadline:1:recv_deadline __xa_recv_mbox_raw:1:recv_mbox_raw __xa_par_run:1:par_run __xa_par_vec:-1:vec __xa_par_ref:2:vec_ref __xa_future:1:future "))
 
 ;; First-character indexed lookup for the 142+ runtime builtins returning `(arity direct-label closure-label)` or nil.
@@ -857,7 +857,7 @@
     (t (cons 0 -1))))
 
 ;; Formats and raises a compile-time arity mismatch error from an `(min . max)` range and actual count.
-(def xa-arity-error (name rng argc)
+(def- xa-arity-error (name rng argc)
   (error
     (cat "Arity mismatch: "
       (cat name
@@ -1000,7 +1000,7 @@
       (null (xa-tdecl-any-p s stbl)))))
 
 ;; Tail-recursive scan locating the final `/` in a qualified name to separate module prefix from local name.
-(def xa-split-mod-prefix-loop ((s str) (i i64) (last i64)) -> xa-comp-ana-str-pair
+(def- xa-split-mod-prefix-loop ((s str) (i i64) (last i64)) -> xa-comp-ana-str-pair
   (if (>= i (len s))
     (if (< last 0)
       (cons "" s)
@@ -1018,7 +1018,7 @@
 ;; Validates the parameters of a `struct`/`data`/`type` header in declaration order, accepting generic type
 ;; parameters and `!e` effect parameters (kept with their `!` prefix) while rejecting `/`-qualified names,
 ;; builtin type names, concrete capabilities such as `!io` as binders, and duplicates in either namespace.
-(def xa-parse-tparams-ord-loop (ps nstr seen_tp seen_eff acc)
+(def- xa-parse-tparams-ord-loop (ps nstr seen_tp seen_eff acc)
   (if (null ps)
     (reverse acc)
     (let ((p (car ps)))
@@ -1084,7 +1084,7 @@
     (t (error (cat errpfx ": expected type name")))))
 
 ;; Tests whether a `(a Trait1 Trait2)` constraint list names only plain trait symbols.
-(def xa-tr-cnames-ok-p (xs)
+(def- xa-tr-cnames-ok-p (xs)
   (cond
     ((null xs) t)
     ((null (pairp xs)) nil)
@@ -1094,7 +1094,7 @@
 
 ;; Unwraps a trait-constrained header parameter `(a Ord)` to its bare type-parameter symbol so every
 ;; existing header consumer keeps seeing a plain parameter list; plain parameters pass through.
-(def xa-tr-hdr-param-sym (p nstr)
+(def- xa-tr-hdr-param-sym (p nstr)
   (cond
     ((null (pairp p)) p)
     ((and (xa-asm-proper-list-p p) (symbolp (car p)) (null (null (car p)))
@@ -1106,7 +1106,7 @@
 ;; Wave-T15 keyword hardening of one header element: nil for an ordinary element, `'where` for the `:where` marker
 ;; that starts a non-empty constraint tail, and an error for an empty `:where` or any other keyword, which is never a
 ;; type parameter (zero uses in the repository).
-(def xa-hdr-kw-class (ps)
+(def- xa-hdr-kw-class (ps)
   (let ((p (car ps)))
     (cond
       ((null (and (symbolp p) (not (null p)) (> (len (str p)) 0) (equal (at (str p) 0) 58))) nil)
@@ -1163,7 +1163,7 @@
     (t (error (cat errpfx ": expected function name")))))
 
 ;; Checks whether every element of an effect-spec list `(!c1 !e1 ...)` is a syntactically valid capability or effect var.
-(def xa-fn-eff-list-syntax-p (xs)
+(def- xa-fn-eff-list-syntax-p (xs)
   (cond
     ((null xs) t)
     ((null (pairp xs)) nil)
@@ -1211,7 +1211,7 @@
     (t nil)))
 
 ;; Parses a non-empty list of `!cap`/`!e` items inside `(fn (A ...) R (!c ...))` into `("eff" mask evars)`.
-(def xa-parse-fn-type-eff-list (xs effset check-scope mask seen evs)
+(def- xa-parse-fn-type-eff-list (xs effset check-scope mask seen evs)
   (if (null xs)
     (list "eff" mask (reverse evs))
     (let ((it (car xs)))
@@ -1258,7 +1258,7 @@
 
 ;; Trait arity of an associated type name `hs` in macro-expansion `stbl` (before Pass B), or nil.
 ;; Always nil when `isstypes` is true so post-Pass-B typechecking never defers unnormalized projections.
-(def xa-mac-assoc-arity (hs stbl isstypes)
+(def- xa-mac-assoc-arity (hs stbl isstypes)
   (if (or isstypes (null stbl))
     nil
     (let ((at (xa-avl-get "__assoc_types" stbl)))
@@ -1286,7 +1286,7 @@
 
 ;; Non-nil members of a closed union's member list, in order. A `nil` member spells nullability, so
 ;; `(or nil T ...)` is exactly `(? (or T ...))`; only the other members are type arguments.
-(def xa-or-nonnil-args (xs acc)
+(def- xa-or-nonnil-args (xs acc)
   (cond
     ((null (pairp xs)) (reverse acc))
     ((null (car xs)) (xa-or-nonnil-args (cdr xs) acc))
@@ -1324,7 +1324,7 @@
   (and (xa-all-tparams-has-p low stbl isstypes) (null (xa-tparam-shadowed-p low stbl isstypes))))
 
 ;; Explicit-stack walk checking whether an expression contains an unquoted reference to `result`.
-(def xa-ret-mentions-result-loop (stk)
+(def- xa-ret-mentions-result-loop (stk)
   (if (null stk)
     nil
     (let* ((expr (car stk))
@@ -1696,7 +1696,7 @@
 
 ;; Prepends one normalized member to a union accumulator `(reversed-members . nullable-flag)`, flattening
 ;; nested `(or ...)` / `(opt ...)` descriptors, hoisting `"opt:<inner>"` nullability, and skipping duplicates.
-(def xa-norm-or-add (c acc)
+(def- xa-norm-or-add (c acc)
   (cond
     ((xa-norm-or-desc-p c) (xa-norm-or-add-list (cdr c) acc))
     ((and (pairp c) (eq (car c) 'opt)) (xa-norm-or-add (cdr c) (cons (car acc) t)))
@@ -1705,14 +1705,14 @@
     (t (cons (cons c (car acc)) (cdr acc)))))
 
 ;; Folds a member list into a deduplicated union accumulator.
-(def xa-norm-or-add-list (ms acc)
+(def- xa-norm-or-add-list (ms acc)
   (if (null ms)
     acc
     (xa-norm-or-add-list (cdr ms) (xa-norm-or-add (car ms) acc))))
 
 ;; Finalizes normalized union members into a runtime descriptor, keeping the legacy `"opt:<inner>"` string
 ;; form for a single nullable member so existing guard emitters stay unchanged.
-(def xa-norm-or-fin (rs optp)
+(def- xa-norm-or-fin (rs optp)
   (cond
     ((null rs) 0)
     ((and (null (cdr rs)) (null optp)) (car rs))
@@ -1728,7 +1728,7 @@
 ;; Normalizes `(or T1 T2 ...)` to its runtime descriptor: `0` when any member is trivial (`any`/`bool`),
 ;; otherwise the deduplicated, nullability-hoisted `(or ...)` / `(opt or ...)` descriptor (a `nil` member
 ;; only marks the union nullable).
-(def xa-norm-or-members (ms stbl isstypes tpset allow_alltp acc)
+(def- xa-norm-or-members (ms stbl isstypes tpset allow_alltp acc)
   (cond
     ((null ms) (xa-norm-or-fin (reverse (car acc)) (cdr acc)))
     ((null (car ms)) (xa-norm-or-members (cdr ms) stbl isstypes tpset allow_alltp (cons (car acc) t)))
@@ -1740,13 +1740,13 @@
 
 ;; Normalizes a closed union type expression's member list to one runtime descriptor, rejecting a repeated
 ;; singleton symbol member first so an unreachable arm never reaches `case` exhaustiveness.
-(def xa-norm-or-type-in (ms stbl isstypes tpset allow_alltp)
+(def- xa-norm-or-type-in (ms stbl isstypes tpset allow_alltp)
   (let ((_d (xa-sym-chk-union-dups ms)))
     (xa-norm-or-members ms stbl isstypes tpset allow_alltp (cons nil nil))))
 
 ;; Tests whether a raw type is a bare symbol naming one of the enclosing header's own type parameters, which a
 ;; same-named newtype must not capture inside that header's scope.
-(def xa-norm-own-tparam-p (typ tpset)
+(def- xa-norm-own-tparam-p (typ tpset)
   (and (symbolp typ) (not (null typ)) (not (null tpset)) (not (null (xa-sb-has-p (string-downcase (str typ)) tpset)))))
 
 ;; Normalizes a type annotation to internal representation (`0`=any, `1`=i64, or canonical string), erasing type vars.
@@ -1851,14 +1851,14 @@
     (t "any")))
 
 ;; Formats a compound runtime type descriptor (`(or m ...)`, `(or-inf m ...)`, `(opt . inner)`) for diagnostics.
-(def xa-typ-desc-name (typ)
+(def- xa-typ-desc-name (typ)
   (cond
     ((or (eq (car typ) 'or) (eq (car typ) 'or-inf)) (cat "(or" (cat (xa-typ-name-join (cdr typ) "") ")")))
     ((eq (car typ) 'opt) (cat "(? " (cat (xa-typ-name (cdr typ)) ")")))
     (t "any")))
 
 ;; Appends space-separated displayable names of every union member onto `acc`.
-(def xa-typ-name-join (xs acc)
+(def- xa-typ-name-join (xs acc)
   (if (null xs)
     acc
     (xa-typ-name-join (cdr xs) (cat acc (cat " " (xa-typ-name (car xs)))))))
@@ -1883,7 +1883,7 @@
 ;; Exact-integer and numeric widening of the mono pass's descriptors: `i64 <: int <: num` and `f64 <: num`
 ;; hold one way only; signed 62..64-bit integer literals (`"i64b"`) widen to `i64`, `int`, and `num` (matching
 ;; the `allowbig` codegen path) without matching non-numeric types or nominal newtypes.
-(def xa-typ-num-widen-ok-p (t1 t2)
+(def- xa-typ-num-widen-ok-p (t1 t2)
   (cond
     ((equal t2 "num") (or (equal t1 1) (equal t1 "i64b") (equal t1 "int") (equal t1 "f64") (equal t1 "num")))
     ((equal t2 "int") (or (equal t1 1) (equal t1 "i64b") (equal t1 "int")))
@@ -1929,7 +1929,7 @@
     (t (xa-typ-compat-core-p t1 t2))))
 
 ;; Looks up a struct's `(field-count . field-types)` entry in `stypes`, adding `"struct:"` prefix if bare.
-(def xa-typ-struct-rec (sname mod)
+(def- xa-typ-struct-rec (sname mod)
   (let ((tt (xa-cmod-typtbl mod)))
     (if (null tt)
       nil
@@ -1970,7 +1970,7 @@
       (t (car rec)))))
 
 ;; Verifies a struct has 1–6 fields and all are `f64`, qualifying it for unboxed raw-f64 layout.
-(def xa-typ-all-f64-fields-loop (ftypes cnt)
+(def- xa-typ-all-f64-fields-loop (ftypes cnt)
   (cond
     ((null ftypes) (and (> cnt 0) (<= cnt 6)))
     ((or (equal (car ftypes) "f64") (and (xa-nt-code-p (car ftypes)) (equal (xa-nt-code-cls (car ftypes)) "f")))
@@ -1992,7 +1992,7 @@
       (and (not (null hit)) (> (car hit) 0)))))
 
 ;; Reports whether a named struct/ADT in the module is parameterized, blocking raw unboxed struct lowering.
-(def xa-typ-struct-generic-p (sname mod)
+(def- xa-typ-struct-generic-p (sname mod)
   (let ((tt (xa-cmod-typtbl mod)))
     (if (null tt)
       nil
@@ -2009,7 +2009,7 @@
         (t (xa-typ-all-f64-fields-p (cdr rec)))))))
 
 ;; Verifies a struct has 1–6 fields and all are `i64`, qualifying it for unboxed raw-i64 layout.
-(def xa-typ-all-i64-fields-loop (ftypes cnt)
+(def- xa-typ-all-i64-fields-loop (ftypes cnt)
   (cond
     ((null ftypes) (and (> cnt 0) (<= cnt 6)))
     ((or (equal (car ftypes) 1) (equal (car ftypes) "i64")
@@ -2056,13 +2056,13 @@
     (t 0)))
 
 ;; Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity.
-(def xa-typ-builtin-ret-bool (hname argc)
+(def- xa-typ-builtin-ret-bool (hname argc)
   (if (xa-typ-arity-ok-p (xa-kv-code hname " bytes-span-eq:3 ffi-span-eq:3 ext-bytes-eq-str-at:3 ffi-memeq:5 ext-bytes-f32-certify-slab:5 null:1 not:1 pairp:1 numberp:1 integerp:1 fixnump:1 stringp:1 symbolp:1 vecp:1 pvecp:1 mapp:1 pidp:1 slicep:1 f64p:1 i64-vecp:1 f64-vecp:1 f32-vecp:1 i32-vecp:1 u8-vecp:1 strbufp:1 ext-bytes-p:1 mut-bytes-p:1 functionp:1 futurep:1 unix-close:1 ffi-ptr-null?:1 shm-ring-close:1 secret-slot-live-p:1 eq:2 equal:2 map-has:2 has:2 slice-eq:2 ext-bytes-eq:2 unix-write:2 fx<:2 fx>:2 fx<=:2 fx>=:2 fx=:2 f64<:2 f64>:2 f64=:2 <:2 >:2 <=:2 >=:2 =:2 u8-vec-eq-range:5 ") argc)
     "bool"
     0))
 
 ;; Builtin gradual-type return table partition for string (`"str"`) primitives by arity.
-(def xa-typ-builtin-ret-str (hname argc)
+(def- xa-typ-builtin-ret-str (hname argc)
   (let ((c (xa-kv-code hname " string-append:* cat:* string-downcase:1 number-to-string:1 sha256:1 symbol-to-string:1 slice-to-string:1 f64->str:1 bytes-concat:1 str:1 mmap-file:1 strbuf-to-str:1 hmac-sha256:2 string-ref:2 ffi-read-str:2 substring:3 sub:3 bytes-from-tvec:3 ext-bytes-to-str:3 ")))
     (if (or (fx= c 42) (xa-typ-arity-ok-p c argc)) "str" 0)))
 
@@ -2107,7 +2107,7 @@
     (else 0)))
 
 ;; Flat table lookup for non-fix/bool/str gradual builtin return types (`hname:AT` entries).
-(def xa-typ-builtin-ret-other (hname argc)
+(def- xa-typ-builtin-ret-other (hname argc)
   (if (xa-strbuf-update-p hname argc)
     "strbuf"
     (let* ((tbl " ffi-read-u64:2a ffi-read-u64-be:2a ext-bytes-i64-at:2a ext-bytes-u64-at:2a mut-bytes-i64-at:2a ffi-xxh64:3a ext-bytes-from-str:1b ffi-ext-bytes-wrap:1b ext-bytes-slice:3b mut-bytes-set-u8!:3c mut-bytes-set-u16!:3c mut-bytes-set-u32!:3c mut-bytes-set-i64!:3c mut-bytes-fill!:4c mut-bytes-copy-from!:5c mut-bytes-swizzle4!:6c mut-bytes-color-conv!:9c mut-bytes-png-unfilter-row!:9c mut-bytes-yuv420-to-rgba!:9c strbuf-new:1d strbuf-clear!:1d f64:1e f64sqrt:1e f64-floor:1e f64-ceil:1e f64-trunc:1e f64-vec-sum:1e f32-vec-sum:1e f64+:2e f64-:2e f64*:2e f64/:2e f64-vec-ref:2e f64-vec-dot:2e f32-vec-ref:2e f32-vec-dot:2e ffi-read-f64:2e ffi-read-f32:2e ffi-f64-dot-ptr:3e f64-vec-dot-sel:3e f64-vec-mask-dot:4e ext-bytes-f32-dot-at:4e ext-bytes-f32-l2-at:4e f32-vec-dot-at:5e f64-vec-from-list:1f f64-vec-add:2f f64-vec-mul:2f f64-vec-scale:2f ffi-read-f64-vec:2f f64-vec-axpy:3f f64-vec-set:3f f64-vec-mul-add1:3f ffi-read-f64-vec-into!:3f fd-mmap-read-f64-vec:3f bytes-to-f64-vec:3f f64-vec-scatter-add:5f f32-vec-dot-batch:8f ext-bytes-f32-dot-batch:9f f32-vec-dot-rows:7f f64-beam-merge:7f f32-beam-step:af f32-beam-search:af u8-vec-hamming-rows:6f u8-vec-adc-rows:6f f64-beam-reset:4f ext-bytes-f32-beam-search:4f f64-beam-pop:2f f64-beam-sort:3f f32-vec-from-list:1g f32-vec-make:2g f32-vec-add:2g f32-vec-scale:2g f32-vec-set:3g fd-mmap-read-f32-vec:3g bytes-to-f32-vec:3g i64-vec-make:2h i64-vec-from-list:1h ffi-read-i64-vec:2h i64-vec-set:3h fd-mmap-read-i64-vec:3h bytes-to-i64-vec:3h i32-vec-hist:4h i64-vec-ntt:4h i64-vec-pqmul:4h i64-vec-ecc:4h i64-vec-jpeg-fdct8x8:7h i32-vec-from-list:1i i32-vec-make:2i i32-vec-add:2i ffi-read-i32-vec:2i i32-vec-set:3i ffi-read-i32-vec-into!:3i fd-mmap-read-i32-vec:3i bytes-to-i32-vec:3i i32-vec-filter-sel:4i i32-vec-filter-range:5i f64-vec-filter-sel:5i i32-vec-jpeg-idct8x8:5i i32-vec-simd-batch:5i i32-vec-cms3-add:5i i32-vec-vp8l-xform:6i i32-vec-pack-cond:7i i32-vec-argon2-fill-block:7i u8-vec-resample-h:8i f32-vec-rng-select:ai u8-vec-from-list:1j u8-vec-make:2j ffi-read-bytes:2j sys-fd-read-bytes:2j u8-vec-set:3j u8-vec-set-u16:3j u8-vec-set-u32:3j u8-vec-set-u56:3j ffi-read-bytes-into!:3j fd-mmap-read-u8:3j u8-vec-fill:4j i32-vec-mask-range:5j u8-vec-copy-str-2d:5j u8-vec-copy:5j f64-vec-mask-filter:6j u8-vec-lut256:6j u8-vec-swizzle4:6j u8-vec-vp8-lpf:6j u8-vec-deinterleave:7j u8-vec-interleave:7j u8-vec-blit-2d:8j u8-vec-byte-op:8j u8-vec-macc-u8:8j u8-vec-resample-v16:8j u8-vec-png-unfilter-row:9j ffi-read-cstr:2k string-to-symbol:1l slice-to-symbol:1l sym:1l slice:3m make-map:0n map-from-pairs:1n map-del:2n del:2n map-merge:2n map-put:3n pvec-empty:0o pvec-push:2o pvec-set:3o vec:*p __xa_par_vec:*p xa-jit-sandbox:*p xa-jit-sandbox-stats:*p xa-jit-sandbox-isolated:*p try-parse-lisp:1p pmap-vec:2p __xa_par_run:1p vec-set:3p self:0q spawn:2q make-pid:2q ")

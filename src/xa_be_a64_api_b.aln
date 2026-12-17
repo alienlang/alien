@@ -63,7 +63,7 @@
 
 ;; Emit rewritten hoisted prefix, shared `.Lsw_*` / `.Lswp_*` direct, split, 2-way, inverted-split, and framed stubs.
 ;; Identical framed/split/inv-split prologue stubs share one `.Lswp_` (or `fall-lbl` on `pro` when targeting `rem-lbl`).
-(def xa-be-a64-sw-rewrite-pfx (xs pro rem-lbl fall-lbl fall-restores full-rest stub-lbl-m href-m cmod pfx-acc stubs-acc)
+(def- xa-be-a64-sw-rewrite-pfx (xs pro rem-lbl fall-lbl fall-restores full-rest stub-lbl-m href-m cmod pfx-acc stubs-acc)
   (if (null xs)
     (list (reverse pfx-acc) (reverse stubs-acc) href-m cmod)
     (let ((it (car xs)))
@@ -137,7 +137,7 @@
         (xa-be-a64-sw-rewrite-pfx (cdr xs) pro rem-lbl fall-lbl fall-restores full-rest stub-lbl-m href-m cmod (cons it pfx-acc) stubs-acc)))))
 
 ;; Build the set of original exit labels rendered completely dead after hoisting (all refs hoisted, no fall-in, no inner lbl).
-(def xa-be-a64-sw-dead-lbls (ks href-m ref-m fall-m clean-m acc)
+(def- xa-be-a64-sw-dead-lbls (ks href-m ref-m fall-m clean-m acc)
   (if (null ks)
     acc
     (let* ((l (car ks))
@@ -155,7 +155,7 @@
           acc)))))
 
 ;; Strip completely dead single-block exit bodies for labels in `dead-m` from `rem`, stopping before any other `(lbl ...)`.
-(def xa-be-a64-sw-drop-dead-exits (xs dead-m skipping acc)
+(def- xa-be-a64-sw-drop-dead-exits (xs dead-m skipping acc)
   (if (null xs)
     (reverse acc)
     (let* ((ins (car xs))
@@ -174,7 +174,7 @@
 
 ;; Scan a pure entry loop starting at `(lbl hdr)` up to `(b hdr)` (<= 32 pure ops, zero `x16`/`x17`/`x19..x28`),
 ;; returning `(list loop-insns int-lbl-m br-tgts)` or nil.
-(def xa-be-a64-sw-scan-pure-loop (xs hdr k int-m tgts acc)
+(def- xa-be-a64-sw-scan-pure-loop (xs hdr k int-m tgts acc)
   (if (or (null xs) (fx> k 32))
     nil
     (let* ((ins (car xs))
@@ -201,7 +201,7 @@
              nil)))))))
 
 ;; Find the instruction list immediately following `(lbl tgt)` in `xs`, or nil.
-(def xa-be-a64-sw-find-lbl-tail (xs tgt)
+(def- xa-be-a64-sw-find-lbl-tail (xs tgt)
   (cond
     ((null xs) nil)
     ((and (eq (car (car xs)) 'lbl) (equal (nth 1 (car xs)) tgt)) (cdr xs))
@@ -209,7 +209,7 @@
 
 ;; Classify every branch target of a pure entry loop into internal, frameless exit (direct, `'exit2`, or `'inv-split`),
 ;; or framed target (`<= 2`); returns `(list ok-p exit-stubs-m framed-lbls)` or nil.
-(def xa-be-a64-sw-classify-loop-tgts (tgts int-m ex2-m full-rest x16-ok x17-ok exit-m fr-m fr-cnt)
+(def- xa-be-a64-sw-classify-loop-tgts (tgts int-m ex2-m full-rest x16-ok x17-ok exit-m fr-m fr-cnt)
   (if (null tgts)
     (if (and (fx>= (map-len exit-m) 1) (fx<= fr-cnt 2))
       (list t exit-m fr-m)
@@ -238,7 +238,7 @@
              (t nil))))))))
 
 ;; Allocate fresh `.Lswl_*`/`.Lsw_*`/`.Lswp_*` labels for a cloned pure entry loop.
-(def xa-be-a64-sw-alloc-lbl-map (ks pfx cmod m)
+(def- xa-be-a64-sw-alloc-lbl-map (ks pfx cmod m)
   (if (null ks)
     (cons m cmod)
     (let* ((lp (xa-cmod-label pfx cmod))
@@ -246,7 +246,7 @@
       (xa-be-a64-sw-alloc-lbl-map (cdr ks) pfx (cdr lp) (put m (car ks) nl)))))
 
 ;; Rewrite labels and branch targets inside a cloned pure entry loop using `lmap`.
-(def xa-be-a64-sw-clone-loop-insns (xs lmap acc)
+(def- xa-be-a64-sw-clone-loop-insns (xs lmap acc)
   (if (null xs)
     (reverse acc)
     (let* ((ins (car xs))
@@ -262,7 +262,7 @@
         (t (xa-be-a64-sw-clone-loop-insns (cdr xs) lmap (cons ins acc)))))))
 
 ;; Emit frameless exit stubs (flat, `'exit2`, or `'inv-split`) for a cloned pure entry loop; returns `(cons insns cmod)`.
-(def xa-be-a64-sw-emit-loop-exits (ks exit-m lmap pro cmod acc)
+(def- xa-be-a64-sw-emit-loop-exits (ks exit-m lmap pro cmod acc)
   (if (null ks)
     (cons (reverse acc) cmod)
     (let* ((k (car ks))
@@ -309,7 +309,7 @@
            (xa-rev-prepend stub (cons (list 'lbl slbl) acc))))))))
 
 ;; Emit framed transition stubs `<pro>; (b L_fr)` for a cloned pure entry loop.
-(def xa-be-a64-sw-emit-loop-frs (ks pro lmap acc)
+(def- xa-be-a64-sw-emit-loop-frs (ks pro lmap acc)
   (if (null ks)
     (reverse acc)
     (let ((k (car ks)))
@@ -318,7 +318,7 @@
 
 ;; Pure entry-loop frameless shrink-wrap (for flat-list loops like `bm-count-list`): clones a pure caller-saved-only
 ;; entry loop before `pro`, exiting framelessly on base cases and materializing `pro` lazily on the first framed branch.
-(def xa-be-a64-sw-try-pure-loop (pre-pro pro rest ex2-m x16-ok x17-ok cmod)
+(def- xa-be-a64-sw-try-pure-loop (pre-pro pro rest ex2-m x16-ok x17-ok cmod)
   (if (or (null rest) (not (eq (car (car rest)) 'lbl))
           (not (xa-be-x64-peep-local-lbl-p (nth 1 (car rest))))
           (fx> (xa-list-len pro) 16))
@@ -347,7 +347,7 @@
 
 ;; Verify a framed function has no escaping `x29` addresses, no `[sp, ...]` outgoing arg stores, and at least one SV `bl`
 ;; candidate for sibling tail-call optimization.
-(def xa-be-a64-tco-fn-ok-p (xs sv-m has-cand)
+(def- xa-be-a64-tco-fn-ok-p (xs sv-m has-cand)
   (if (null xs)
     has-cand
     (let* ((ins (car xs))
@@ -382,7 +382,7 @@
 
 ;; Parse a canonical framed epilogue `[optional str xzr,[x28,#224]]; 0..8 cs restores; mov sp,x29; ldp x29,x30; ret`
 ;; (or 1-hop `b L_epi` via `epi-m`), returning `(cons forward-epi-without-ret-or-mvclr tail)` or nil.
-(def xa-be-a64-tco-match-epi (xs nrest seen-clr epi-m acc)
+(def- xa-be-a64-tco-match-epi (xs nrest seen-clr epi-m acc)
   (if (null xs)
     nil
     (let* ((ins (car xs))
@@ -410,7 +410,7 @@
         (t nil)))))
 
 ;; Collect local shared-epilogue labels (`L -> forward-epi-insns`) for sibling TCO.
-(def xa-be-a64-tco-collect-epis (xs m)
+(def- xa-be-a64-tco-collect-epis (xs m)
   (if (null xs)
     m
     (let ((ins (car xs)))
@@ -420,7 +420,7 @@
         (xa-be-a64-tco-collect-epis (cdr xs) m)))))
 
 ;; Rewrite `bl sv-callee; [str xzr,[x28,#224]]; <epi>; ret` into `<epi>; b sv-callee`.
-(def xa-be-a64-tco-rewrite (xs sv-m epi-m acc)
+(def- xa-be-a64-tco-rewrite (xs sv-m epi-m acc)
   (if (null xs)
     (reverse acc)
     (let ((ins (car xs)))
@@ -449,7 +449,7 @@
        (xa-be-a64-tco-rewrite ir sv-m epi-m nil)))))
 
 ;; Identify cold slow-path runtime helpers eligible for cold-call frameless hot-path shrink-wrapping.
-(def xa-be-a64-ccsw-cold-callee-p (lbl)
+(def- xa-be-a64-ccsw-cold-callee-p (lbl)
   (and (stringp lbl) (fx>= (len lbl) 6) (fx= (at lbl 0) 114) (fx= (at lbl 1) 116) (fx= (at lbl 2) 95)
        (xa-set-has lbl " rt_b_char_code_at rt_b_vec_ref rt_b_string_ref rt_alloc rt_alloc_slow rt_alloc_big rt_add2 rt_sub2 rt_mul2 rt_div2 rt_add2_fold rt_sub2_fold rt_mul2_fold rt_mod2 rt_neg rt_cmp rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_at rt_rem_slot rt_b_bytes_skip_ws rt_b_bytes_scan_atom rt_b_bytes_find_byte rt_b_bytes_find_byte_in rt_b_bytes_find_html_special rt_b_error rt_b_error_str rt_i64_to_val rt_u64_to_val rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_read_u32_be rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_read_u64_be rt_ffi_write_i32 rt_ffi_write_i64 rt_ffi_write_u32_be rt_ffi_write_u64_be rt_ffi_read_f64 rt_ffi_read_f32 rt_ffi_write_f64 rt_ffi_write_f32 rt_ffi_ptr_add rt_ffi_crc32 rt_ffi_crc32c ")))
 
@@ -491,7 +491,7 @@
   (xa-be-a64-peep-flag-reader-p (car ins)))
 
 ;; Check whether straight-line `xs` reads `x16` or `x17` before defining it, or reads NZCV before defining it.
-(def xa-be-a64-ccsw-setup-ok-p (xs d16 d17 df)
+(def- xa-be-a64-ccsw-setup-ok-p (xs d16 d17 df)
   (if (null xs)
     t
     (let* ((ins (car xs))
@@ -510,7 +510,7 @@
 ;; - `(list 'trap lbl setup callee rest-after bl-ins)` for noreturn trap blocks, or
 ;; - `(list 'cold lbl setup callee post term-ins uses-fp-p rest-after bl-ins)` for single cold-call blocks, or nil
 ;; (`bl-ins` the original call instruction, re-emitted as the same object; `callee` is it while parsing).
-(def xa-be-a64-ccsw-parse-cold-blk (lbl xs seen-bl setup-rev callee post-rev uses-fp k)
+(def- xa-be-a64-ccsw-parse-cold-blk (lbl xs seen-bl setup-rev callee post-rev uses-fp k)
   (if (or (null xs) (fx> k 26))
     nil
     (let* ((ins (car xs))
@@ -575,7 +575,7 @@
 
 ;; Skip a canonical framed hot epilogue `0..8 cs restores; mov sp,x29; ldp x29,x30; (ret | b ext)`,
 ;; returning `(cons term-ins tail)` or nil.
-(def xa-be-a64-ccsw-match-hot-epi (xs nrest)
+(def- xa-be-a64-ccsw-match-hot-epi (xs nrest)
   (if (null xs)
     nil
     (let* ((ins (car xs))
@@ -597,7 +597,7 @@
 
 ;; Partition `rest` into hot items (ordinary insns + `'epi-term` stripped epilogues + `'cold-blk` specs),
 ;; returning `(list ok-p items-rev n-cold any-cold-fp)` or `(list nil nil 0 nil)`.
-(def xa-be-a64-ccsw-partition (xs prev-term n-cold any-fp acc)
+(def- xa-be-a64-ccsw-partition (xs prev-term n-cold any-fp acc)
   (if (null xs)
     (list (and (fx>= n-cold 1) (fx<= n-cold 12)) (reverse acc) n-cold any-fp)
     (let* ((ins (car xs))
@@ -630,7 +630,7 @@
            (xa-be-a64-ccsw-partition r1 pt n-cold any-fp (cons ins acc))))))))
 
 ;; Return the exact argument GPR bitmask for known cold slow-path runtime helpers, defaulting conservatively to 255 (`x0..x7`).
-(def xa-be-a64-ccsw-rt-arg-mask (lbl)
+(def- xa-be-a64-ccsw-rt-arg-mask (lbl)
   (let ((v (xa-kv-uint lbl " rt_neg:1 rt_i64_to_val:1 rt_u64_to_val:1 rt_b_char_code_at:3 rt_b_vec_ref:3 rt_b_string_ref:3 rt_add2:3 rt_sub2:3 rt_mul2:3 rt_div2:3 rt_mod2:3 rt_add2_fold:3 rt_sub2_fold:3 rt_mul2_fold:3 rt_cmp:3 rt_b_lt:3 rt_b_gt:3 rt_b_le:3 rt_b_ge:3 rt_b_num_eq:3 rt_b_at:3 rt_b_bytes_find_html_special:3 rt_ffi_read_u8:3 rt_ffi_read_i32:3 rt_ffi_read_u32:3 rt_ffi_read_u32_be:3 rt_ffi_read_i64:3 rt_ffi_read_i64_fx:3 rt_ffi_read_u64_be:3 rt_ffi_read_f64:3 rt_ffi_read_f32:3 rt_ffi_ptr_add:3 rt_ffi_crc32c:3 rt_b_bytes_skip_ws:7 rt_b_bytes_scan_atom:7 rt_ffi_write_u8:7 rt_ffi_write_i32:7 rt_ffi_write_i64:7 rt_ffi_write_u32_be:7 rt_ffi_write_u64_be:7 rt_ffi_write_f64:7 rt_ffi_write_f32:7 rt_ffi_crc32:7 rt_b_bytes_find_byte:15 rt_b_bytes_find_byte_in:15 ")))
     (if (fx>= v 0) v 255)))
 
@@ -644,7 +644,7 @@
     0))
 
 ;; Collect the 29-bit mask of all GPRs touched across partitioned items (including call and tail-call argument masks).
-(def xa-be-a64-ccsw-items-mask (items call-use-m mask)
+(def- xa-be-a64-ccsw-items-mask (items call-use-m mask)
   (if (null items)
     mask
     (let* ((it (car items))
@@ -670,7 +670,7 @@
            (xa-be-a64-ccsw-items-mask (cdr items) call-use-m m1)))))))
 
 ;; Accumulate 29-bit touched GPR mask over a flat instruction list (including external tail-call argument masks).
-(def xa-be-a64-ccsw-insns-mask (xs call-use-m mask)
+(def- xa-be-a64-ccsw-insns-mask (xs call-use-m mask)
   (if (null xs)
     mask
     (let* ((ins (car xs))
@@ -680,7 +680,7 @@
 
 ;; Collect leading entry copies `(mov-rr cs arg_r)` (stopping on duplicate `cs`) at start of
 ;; `items`, returning `(cons entry-copy-alist remaining-items)`.
-(def xa-be-a64-ccsw-entry-copies (items acc)
+(def- xa-be-a64-ccsw-entry-copies (items acc)
   (if (null items)
     (cons (reverse acc) nil)
     (let ((it (car items)))
@@ -691,7 +691,7 @@
         (cons (reverse acc) items)))))
 
 ;; Extract sorted list of callee-saved GPR ids `19..25` present in 29-bit mask `m`.
-(def xa-be-a64-ccsw-cs-list (m r acc)
+(def- xa-be-a64-ccsw-cs-list (m r acc)
   (cond
     ((fx> r 25) (reverse acc))
     ((not (fx= (fxand m (fxshl 1 r)) 0)) (xa-be-a64-ccsw-cs-list m (fx+ r 1) (cons r acc)))
@@ -723,13 +723,13 @@
 
 ;; Assign distinct unused caller-saved GPRs (`x9..x15, x8..x1`, never `x0`) to each `cs` in `cs-list`,
 ;; coalescing self-moves first and keeping fallback targets disjoint from entry-copy source regs. Returns `remap-m` or nil.
-(def xa-be-a64-ccsw-assign (cs-list ec-al rest-mask used-m remap-m)
+(def- xa-be-a64-ccsw-assign (cs-list ec-al rest-mask used-m remap-m)
   (let ((p1 (xa-be-a64-ccsw-assign-prefs cs-list ec-al rest-mask used-m remap-m)))
     (xa-be-a64-ccsw-assign-rest cs-list (fxor rest-mask (xa-be-a64-ccsw-ec-src-mask ec-al 0)) (car p1) (cdr p1))))
 
 ;; Compute `live_after_bl` for every cold block label in `rest` via exact 29-bit liveness; returns `cold-live-m` or nil
 ;; if any callee-saved reg is live at entry or any caller-saved `x1..x17` is live across a cold `bl`.
-(def xa-be-a64-ccsw-solve-cold-lives (rest cs-mask cs-off-m cold-lbl-m call-use-m raw-mv-p)
+(def- xa-be-a64-ccsw-solve-cold-lives (rest cs-mask cs-off-m cold-lbl-m call-use-m raw-mv-p)
   (let* ((ir-m (xa-be-a64-rcs-mask-sr rest cs-off-m nil))
          (sp (xa-be-a64-rcs-split-blks-ex ir-m 0 nil nil nil 0 0 cs-mask call-use-m raw-mv-p (map) nil))
          (rev-blks (car sp))
@@ -745,7 +745,7 @@
               (xa-be-a64-ccsw-extract-bl-lives rev-blks lbl-m lin-m cs-mask cold-lbl-m call-use-m (map)))))))))
 
 ;; Walk one reversed cold block backward from `lout` to find the exact 29-bit mask live immediately after its `bl`.
-(def xa-be-a64-ccsw-find-bl-live (rev-insns live call-use-m)
+(def- xa-be-a64-ccsw-find-bl-live (rev-insns live call-use-m)
   (if (null rev-insns)
     nil
     (let* ((ins (car rev-insns))
@@ -760,7 +760,7 @@
            (xa-be-a64-ccsw-find-bl-live (cdr rev-insns) nlive call-use-m)))))))
 
 ;; Extract `L_cold -> live_after_bl` for all cold call blocks, failing closed if any `x1..x17` (`262142`) is live after `bl`.
-(def xa-be-a64-ccsw-extract-bl-lives (rev-blks lbl-m lin-m cs-mask cold-lbl-m call-use-m acc)
+(def- xa-be-a64-ccsw-extract-bl-lives (rev-blks lbl-m lin-m cs-mask cold-lbl-m call-use-m acc)
   (if (null rev-blks)
     acc
     (let* ((blk (car rev-blks))
@@ -778,14 +778,14 @@
         (xa-be-a64-ccsw-extract-bl-lives (cdr rev-blks) lbl-m lin-m cs-mask cold-lbl-m call-use-m acc)))))
 
 ;; Collect local labels of all `'cold` specs into a lookup set.
-(def xa-be-a64-ccsw-cold-lbl-set (items m)
+(def- xa-be-a64-ccsw-cold-lbl-set (items m)
   (if (null items)
     m
     (let ((it (car items)))
       (xa-be-a64-ccsw-cold-lbl-set (cdr items) (if (eq (car it) 'cold) (put m (nth 1 it) t) m)))))
 
 ;; Build a list of `(cons remapped-reg slot-off)` for live regs in `cs-list` starting at `off0` (stepping by -8).
-(def xa-be-a64-ccsw-slot-pairs (cs-list live-m remap-m off acc)
+(def- xa-be-a64-ccsw-slot-pairs (cs-list live-m remap-m off acc)
   (if (null cs-list)
     (cons (reverse acc) off)
     (let ((r (car cs-list)))
@@ -794,27 +794,27 @@
         (xa-be-a64-ccsw-slot-pairs (cdr cs-list) live-m remap-m off acc)))))
 
 ;; Emit `(stur-x r 29 off)` for every `(r . off)` pair onto reversed accumulator `acc`.
-(def xa-be-a64-ccsw-emit-saves (pairs acc)
+(def- xa-be-a64-ccsw-emit-saves (pairs acc)
   (if (null pairs)
     acc
     (let ((p (car pairs)))
       (xa-be-a64-ccsw-emit-saves (cdr pairs) (cons (list 'stur-x (car p) 29 (cdr p)) acc)))))
 
 ;; Emit `(ldur-x r 29 off)` for every `(r . off)` pair onto reversed accumulator `acc`.
-(def xa-be-a64-ccsw-emit-loads (pairs acc)
+(def- xa-be-a64-ccsw-emit-loads (pairs acc)
   (if (null pairs)
     acc
     (let ((p (car pairs)))
       (xa-be-a64-ccsw-emit-loads (cdr pairs) (cons (list 'ldur-x (car p) 29 (cdr p)) acc)))))
 
 ;; Emit `k` nil initializations `(stur-x 16 29 off)` ascending by +8 from `off` (deepest slot up to -16) onto reversed `acc`.
-(def xa-be-a64-ccsw-emit-nils (k off acc)
+(def- xa-be-a64-ccsw-emit-nils (k off acc)
   (if (fx<= k 0)
     acc
     (xa-be-a64-ccsw-emit-nils (fx- k 1) (fx+ off 8) (cons (list 'stur-x 16 29 off) acc))))
 
 ;; Substitute `remap-m` across a forward instruction list onto reversed accumulator `acc` (dropping self-moves).
-(def xa-be-a64-ccsw-subst-list (xs remap-m acc)
+(def- xa-be-a64-ccsw-subst-list (xs remap-m acc)
   (if (null xs)
     acc
     (let ((rw (xa-be-a64-rcs-subst-ins (car xs) remap-m)))
@@ -829,7 +829,7 @@
     (cons term acc)))
 
 ;; Emit one Case-A cold-call bridge block (with counted GC header/nil-fills when `counted-p`) onto reversed `acc`.
-(def xa-be-a64-ccsw-emit-bridge-a (cb fr cs-gc cs-raw remap-m live-after acc)
+(def- xa-be-a64-ccsw-emit-bridge-a (cb fr cs-gc cs-raw remap-m live-after acc)
   (let* ((lbl (nth 1 cb))
          (setup (nth 2 cb))
          (callee (nth 3 cb))
@@ -871,12 +871,12 @@
 
 ;; The call instruction of cold-block spec `cb`: its original object (element `k`) when kept, else a fresh
 ;; `bl callee` (the dump evidence binds calls by object identity).
-(def xa-be-a64-ccsw-bl (cb k)
+(def- xa-be-a64-ccsw-bl (cb k)
   (let ((o (if (fx> (xa-list-len cb) k) (nth k cb) nil)))
     (if (pairp o) o (list 'bl (nth 3 cb)))))
 
 ;; Emit all partitioned hot items and cold bridges onto reversed accumulator `acc`.
-(def xa-be-a64-ccsw-emit-items (items fr pro any-fp cs-gc cs-raw remap-m cold-live-m acc)
+(def- xa-be-a64-ccsw-emit-items (items fr pro any-fp cs-gc cs-raw remap-m cold-live-m acc)
   (if (null items)
     (reverse acc)
     (let* ((it (car items))
@@ -1087,7 +1087,7 @@
                                   (cons ir1 cmod1))))))))))))))))))
 
 ;; Allocate one direct string alias label (`xjtb_*`) for an edge-copy-free jump-table target block.
-(def xa-be-a64-jtbl-reg-bref (bref0 air-fn ctx0 jmap cmod)
+(def- xa-be-a64-jtbl-reg-bref (bref0 air-fn ctx0 jmap cmod)
   (let* ((bjoin-m (at ctx0 9))
          (bref (if (null bjoin-m) bref0 (xa-be-x64-resolve-bref bref0 bjoin-m 6)))
          (dst-bid (get (at ctx0 7) (xa-air-v-op-arg1 bref))))
@@ -1101,14 +1101,14 @@
         (cons (put jmap dst-bid lbl) cm1)))))
 
 ;; Register direct jump-table block labels for all arms of one dense switch.
-(def xa-be-a64-jtbl-reg-arms (arms air-fn ctx0 jmap cmod)
+(def- xa-be-a64-jtbl-reg-arms (arms air-fn ctx0 jmap cmod)
   (if (null arms)
     (cons jmap cmod)
     (let ((r (xa-be-a64-jtbl-reg-bref (xa-air-v-op-arg2 (car arms)) air-fn ctx0 jmap cmod)))
       (xa-be-a64-jtbl-reg-arms (cdr arms) air-fn ctx0 (car r) (cdr r)))))
 
 ;; Scan a function's blocks once to assign direct string labels to edge-copy-free jump-table target blocks.
-(def xa-be-a64-collect-jtbl-blks (blks i n air-fn ctx0 jmap cmod)
+(def- xa-be-a64-collect-jtbl-blks (blks i n air-fn ctx0 jmap cmod)
   (if (fx>= i n)
     (cons jmap cmod)
     (let* ((blk (xa-air-v-blk-at blks i))
@@ -1124,7 +1124,7 @@
 
 ;; Scan emitted block order for cold single-GPR 0-FP `ret` blocks that can share a framed epilogue
 ;; without adding branches to any hot return path. Returns `(host-bid . cold-map)` or nil.
-(def xa-be-a64-find-shared-epi (ord blks rets valtbl hot-bid first-cold cold-m)
+(def- xa-be-a64-find-shared-epi (ord blks rets valtbl hot-bid first-cold cold-m)
   (if (null ord)
     (let ((host (if (not (null hot-bid)) hot-bid first-cold))
           (nc (map-len cold-m)))
@@ -1214,7 +1214,7 @@
 
 ;; Initial optimistic scan over `funcs`, returning `(cons sv-map dep-alist)` for greatest-fixpoint single-value pruning.
 ;; `raw-mv`, `sv-nomv*`, multi-value, `var-results`, and `noreturn`/0-exit functions never enter `sv-m`.
-(def xa-be-a64-sv-init-loop (funcs fn-lbl-map sv-m deps)
+(def- xa-be-a64-sv-init-loop (funcs fn-lbl-map sv-m deps)
   (if (null funcs)
     (cons sv-m deps)
     (let* ((fn (car funcs))
@@ -1747,7 +1747,7 @@
     (xa-be-a64-ipra-patch-cuse-loop (map-keys cuse) cuse ipra-lbl-m cuse)))
 
 ;; True when GPR `r` is dead at label `lbl` using `lbl-m` and `lin-m` (dense `i64-vec` or map) from AArch64 liveness.
-(def- xa-be-a64-pp-dead-at-lbl-p (r lbl lbl-m lin-m)
+(def xa-be-a64-pp-dead-at-lbl-p (r lbl lbl-m lin-m)
   (and (has lbl-m lbl)
     (let* ((bid (get lbl-m lbl))
            (lm
@@ -2255,7 +2255,7 @@
         (if (xa-air-ra-remat-better-p ra0 ra1) (list fn1 mir1 ra1) (list air-fn mir0 ra0))))))
 
 ;; `xa-be-a64-compile-fn-with-tgt-sv` with no-heap-regs facts `nhr` and optional module IPRA state `ipra`.
-(def xa-be-a64-compile-fn-with-tgt-sv-nhr-ipra (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nhr ipra)
+(def- xa-be-a64-compile-fn-with-tgt-sv-nhr-ipra (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nhr ipra)
   (let ((fattrs (xa-air-fn-attrs air-l-fn0)))
     (cond
       ((xa-air-v-has-attr-p fattrs "a64-aead-hw")
@@ -2294,7 +2294,7 @@
   (xa-be-a64-compile-fn-with-tgt-sv-nhr-ipra air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nhr nil))
 
 ;; Compile one AIR-L function to peephole-optimized AArch64 IR using a prebuilt RA target, optional `sv-m`, and optional IPRA state.
-(def xa-be-a64-compile-fn-with-tgt-ipra (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m ipra)
+(def- xa-be-a64-compile-fn-with-tgt-ipra (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m ipra)
   (xa-be-a64-compile-fn-with-tgt-sv-nhr-ipra air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nil ipra))
 
 ;; Zero-alloc prescan checking whether `xs` has a fallthrough `(b L)` / `(b-far L)` immediately before `(lbl L)`.
@@ -2466,7 +2466,7 @@
             (cons (xa-be-a64-ipra-align fn-ir fn ipra) acc)))))))
 
 ;; Compile a list of AIR-L functions sequentially with a hoisted RA target while threading `cmod`.
-(def xa-be-a64-compile-mod-loop-with-tgt (funcs fn-lbl-map data-map cmod fast-ra-p check-p target acc)
+(def- xa-be-a64-compile-mod-loop-with-tgt (funcs fn-lbl-map data-map cmod fast-ra-p check-p target acc)
   (xa-be-a64-compile-mod-loop-ipra funcs fn-lbl-map data-map cmod fast-ra-p check-p target
     (xa-be-a64-ipra-init funcs) acc))
 
@@ -2565,7 +2565,7 @@
             (xa-append-fast cdata data)))))))
 
 ;; True when `iv[j, lim)` reaches `(lbl tgt)` after at least one non-label instruction (`seen`).
-(def xa-be-a64-ev-has-body-lbl-p (iv j lim tgt seen)
+(def- xa-be-a64-ev-has-body-lbl-p (iv j lim tgt seen)
   (cond
     ((fx>= j lim) nil)
     ((eq (car (at iv j)) 'lbl)
@@ -2573,7 +2573,7 @@
     (t (xa-be-a64-ev-has-body-lbl-p iv (fx+ j 1) lim tgt t))))
 
 ;; Scan straight-line shrink-wrap prologue/restore instructions from `j` to `lim` for `(b blbl) (lbl lh) ... (lbl blbl)`.
-(def xa-be-a64-ev-sw-join-scan (iv j lim n)
+(def- xa-be-a64-ev-sw-join-scan (iv j lim n)
   (if (fx>= j lim)
     nil
     (let* ((ins (at iv j))

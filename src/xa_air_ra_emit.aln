@@ -7,14 +7,14 @@
 ;;; ============================================================================
 
 ;; Marks all vregs participating in a block's edge copies as cross-block so the fast allocator assigns them slots.
-(def xa-air-ra-fast-mark-ecs (ecs cross-m)
+(def- xa-air-ra-fast-mark-ecs (ecs cross-m)
   (if (null ecs)
     cross-m
     (let ((pairs (nth 1 (car ecs))))
       (xa-air-ra-fast-mark-ecs (cdr ecs) (xa-air-ra-fast-mark-ec-pairs pairs cross-m)))))
 
 ;; Adds both destination and source vregs of edge-copy pairs into the cross-block spill map.
-(def xa-air-ra-fast-mark-ec-pairs (pairs cross-m)
+(def- xa-air-ra-fast-mark-ec-pairs (pairs cross-m)
   (if (null pairs)
     cross-m
     (let* ((p (car pairs))
@@ -22,7 +22,7 @@
       (xa-air-ra-fast-mark-ec-pairs (cdr pairs) cm1))))
 
 ;; Single-pass O(N) use scanner detecting cross-block, safepoint-crossing, and call-crossing vregs without liveness fixpoint.
-(def xa-air-ra-fast-scan-uses (uses ipos bid sp-cnt call-cnt def-blk cross-m sp-cross-m call-cross-m def-sp-m def-call-m fixed-m spans)
+(def- xa-air-ra-fast-scan-uses (uses ipos bid sp-cnt call-cnt def-blk cross-m sp-cross-m call-cross-m def-sp-m def-call-m fixed-m spans)
   (if (null uses)
     (list cross-m sp-cross-m call-cross-m fixed-m spans)
     (let* ((u (car uses))
@@ -43,7 +43,7 @@
         (cdr uses) ipos bid sp-cnt call-cnt def-blk cm1 spm1 clm1 def-sp-m def-call-m fm1 sp1))))
 
 ;; Single-pass O(N) def scanner recording defining block, safepoint/call counters, arena region, and non-SSA redefinitions.
-(def xa-air-ra-fast-scan-defs (defs ipos bid sp-cnt call-cnt cur-rid def-blk cross-m def-sp-m def-call-m arena-m fixed-m spans)
+(def- xa-air-ra-fast-scan-defs (defs ipos bid sp-cnt call-cnt cur-rid def-blk cross-m def-sp-m def-call-m arena-m fixed-m spans)
   (if (null defs)
     (list def-blk cross-m def-sp-m def-call-m arena-m fixed-m spans)
     (let* ((d (car defs))
@@ -64,7 +64,7 @@
         (cdr defs) ipos bid sp-cnt call-cnt cur-rid db1 cm1 dsp1 dc1 am1 fm1 sp1))))
 
 ;; Scans one block's instructions in O(N) to gather spans, crossing flags, flag ranges, safepoints, calls, and arena exits.
-(def xa-air-ra-fast-scan-insts (minsts i n blk-start bid id-map sp-cnt call-cnt astk flag-open
+(def- xa-air-ra-fast-scan-insts (minsts i n blk-start bid id-map sp-cnt call-cnt astk flag-open
                                  def-blk cross-m sp-cross-m call-cross-m def-sp-m def-call-m arena-m fixed-m spans
                                  fr-acc sp-acc call-acc clob-acc ae-acc fclob-acc)
   (if (fx>= i n)
@@ -122,7 +122,7 @@
         fr-acc1 sp-acc1 call-acc1 clob-acc1 ae-acc1 fclob-acc1))))
 
 ;; Marks block parameters as cross-block (forcing dedicated slots) and records their entry spans and arena region.
-(def xa-air-ra-fast-scan-params (params bid sp-cnt call-cnt blk-start in-rid def-blk cross-m def-sp-m def-call-m arena-m spans)
+(def- xa-air-ra-fast-scan-params (params bid sp-cnt call-cnt blk-start in-rid def-blk cross-m def-sp-m def-call-m arena-m spans)
   (if (null params)
     (list def-blk cross-m def-sp-m def-call-m arena-m spans)
     (let* ((vid (car params))
@@ -137,7 +137,7 @@
         sp1))))
 
 ;; Walks blocks in RPO order to collect all single-pass metadata needed by the O(N) fast allocator.
-(def xa-air-ra-fast-scan-blks (blks ord id-map arena-in cur-pos
+(def- xa-air-ra-fast-scan-blks (blks ord id-map arena-in cur-pos
                                def-blk cross-m sp-cross-m call-cross-m def-sp-m def-call-m arena-m fixed-m spans
                                fr-acc sp-acc call-acc clob-acc ae-acc fclob-acc blk-spans)
   (if (null ord)
@@ -166,7 +166,7 @@
         (nth 10 ir) (nth 11 ir) (nth 12 ir) (nth 13 ir) (nth 14 ir) (nth 15 ir) bs1))))
 
 ;; Pops the next unclobbered local scratch/FP register from a block's per-block register pool.
-(def xa-air-ra-fast-pick-local (pool s e clob-map)
+(def- xa-air-ra-fast-pick-local (pool s e clob-map)
   (if (null pool)
     nil
     (let ((r (car pool)))
@@ -175,7 +175,7 @@
         (cons r (cdr pool))))))
 
 ;; Assigns dedicated spill slots to cross-block/safepoint/call vregs and unique per-block scratch/FP regs to block-local vregs.
-(def xa-air-ra-fast-assign-safe (vregs i n target cross-m sp-cross-m call-cross-m arena-m fixed-m spans def-blk clob-map
+(def- xa-air-ra-fast-assign-safe (vregs i n target cross-m sp-cross-m call-cross-m arena-m fixed-m spans def-blk clob-map
                                  allow-gc-p loc-map gc-next raw-next raw-sizes iv-acc blk-pools)
   (if (fx>= i n)
     (list loc-map gc-next raw-next raw-sizes (reverse iv-acc))
@@ -283,7 +283,7 @@
 
 ;; Note: val in raw-slot is ONLY permitted when (not counted-p) (leaf/noalloc with zero safepoints & zero catch)
 ;; Raw values (raw-int/fp/simd) crossing EITHER safepoint OR call may NEVER use scratch or fp!
-(def xa-air-ra-chk-loc-allowed-p (rk cross-sp cross-call counted-p loc target)
+(def- xa-air-ra-chk-loc-allowed-p (rk cross-sp cross-call counted-p loc target)
   (cond
     ((eq rk 'val)
      (cond
@@ -330,7 +330,7 @@
     (t nil)))
 
 ;; Builds a set map of physical register names listed in `saved-roots` (unwrapping `(slot . reg)` pairs when counted).
-(def xa-air-ra-chk-saved-roots-set (saved-roots counted-p m)
+(def- xa-air-ra-chk-saved-roots-set (saved-roots counted-p m)
   (if (null saved-roots)
     m
     (let* ((it (car saved-roots))
@@ -338,7 +338,7 @@
       (xa-air-ra-chk-saved-roots-set (cdr saved-roots) counted-p (put m r t)))))
 
 ;; Verifies that every required callee-saved register (e.g. under `has-catch`) is present in the result's saved set.
-(def xa-air-ra-chk-all-present (regs saved-m label errs)
+(def- xa-air-ra-chk-all-present (regs saved-m label errs)
   (if (null regs)
     errs
     (let ((r (car regs)))
@@ -348,7 +348,7 @@
         (xa-air-ra-chk-all-present (cdr regs) saved-m label errs)))))
 
 ;; Verifies exact element-by-element agreement between the result's `loc-vec` and `loc-map`.
-(def xa-air-ra-chk-loc-vec (vregs i n loc-vec loc-map errs)
+(def- xa-air-ra-chk-loc-vec (vregs i n loc-vec loc-map errs)
   (if (fx>= i n)
     errs
     (let* ((vid (vec-ref (vec-ref vregs i) 0))
@@ -360,7 +360,7 @@
           (cons (cat "loc-vec mismatch at index " (str i)) errs))))))
 
 ;; Audits every interval for completeness, R1/R2 legality, must-spill, R4 callee-save/GC-slot bounds, clobbers, and overlap buckets.
-(def xa-air-ra-chk-ivs-loop (ivs loc-map target counted-p k-roots n-gc-slots saved-root-m saved-raw-m saved-fp-m clob-map buckets raw-sizes errs)
+(def- xa-air-ra-chk-ivs-loop (ivs loc-map target counted-p k-roots n-gc-slots saved-root-m saved-raw-m saved-fp-m clob-map buckets raw-sizes errs)
   (if (null ivs)
     (list buckets raw-sizes errs)
     (let* ((iv (car ivs))
@@ -458,28 +458,28 @@
       (xa-air-ra-chk-bucket-sorted (cdr sorted-ivs) (cons cur act1) loc adj-m ccm errs1))))
 
 ;; Collects `(param . source)` pairs of every block's edge copies (self-copies skipped).
-(def xa-air-ra-chk-adj-pairs (pairs m)
+(def- xa-air-ra-chk-adj-pairs (pairs m)
   (cond ((null pairs) m)
         ((fx= (car (car pairs)) (cdr (car pairs))) (xa-air-ra-chk-adj-pairs (cdr pairs) m))
         (t (xa-air-ra-chk-adj-pairs (cdr pairs) (put m (cons (car (car pairs)) (cdr (car pairs))) t)))))
 
 ;; Builds the `(param . source)` edge-copy pair set over all blocks.
-(def xa-air-ra-chk-adj-blks (blks i n m)
+(def- xa-air-ra-chk-adj-blks (blks i n m)
   (if (fx>= i n) m (xa-air-ra-chk-adj-blks blks (fx+ i 1) n (xa-air-ra-chk-adj-ecs (vec-ref (vec-ref blks i) 6) m))))
 
 ;; Adds one block's edge-copy lists to the pair set.
-(def xa-air-ra-chk-adj-ecs (ecs m)
+(def- xa-air-ra-chk-adj-ecs (ecs m)
   (if (null ecs) m (xa-air-ra-chk-adj-ecs (cdr ecs) (xa-air-ra-chk-adj-pairs (nth 1 (car ecs)) m))))
 
 ;; Runs non-overlap verification across every physical register and stack slot bucket.
-(def xa-air-ra-chk-all-buckets (keys buckets adj-m ccm errs)
+(def- xa-air-ra-chk-all-buckets (keys buckets adj-m ccm errs)
   (if (null keys) errs
     (let* ((loc (car keys)) (sorted (xa-air-ra-sort (get buckets loc) 'iv-start)))
       (xa-air-ra-chk-all-buckets (cdr keys) buckets adj-m ccm
         (xa-air-ra-chk-bucket-sorted sorted nil loc adj-m ccm errs)))))
 
 ;; Verifies that counted-frame `saved-roots` occupy contiguous GC slot indices `0..k-1` in order.
-(def xa-air-ra-chk-saved-root-slots-order (saved-roots idx errs)
+(def- xa-air-ra-chk-saved-root-slots-order (saved-roots idx errs)
   (if (null saved-roots)
     errs
     (let ((it (car saved-roots)))
@@ -489,7 +489,7 @@
           (cons (cat "R4 violation: saved-root slot mismatch at index " (str idx)) errs))))))
 
 ;; Verifies that every pre/post move emitted inside a live hardware condition-flag range is marked `mov-noflags`.
-(def xa-air-ra-chk-moves-flags (moves flag-ranges errs)
+(def- xa-air-ra-chk-moves-flags (moves flag-ranges errs)
   (if (null moves)
     errs
     (let* ((mv (car moves))
@@ -507,14 +507,14 @@
         (xa-air-ra-chk-moves-flags (cdr moves) flag-ranges errs)))))
 
 ;; Reports any MIR instruction recorded as illegally clobbering hardware flags inside an open flag-live range.
-(def xa-air-ra-chk-flag-clobs (fclobs errs)
+(def- xa-air-ra-chk-flag-clobs (fclobs errs)
   (if (null fclobs)
     errs
     (xa-air-ra-chk-flag-clobs (cdr fclobs)
       (cons (cat "flag-clobbering MIR op inside flag-live range at pos " (str (car fclobs))) errs))))
 
 ;; Index moves by (list pos vid kind) for O(1) lookup of fixup-in / fixup-out / tied-copy
-(def xa-air-ra-chk-index-moves (moves m)
+(def- xa-air-ra-chk-index-moves (moves m)
   (if (null moves)
     m
     (let* ((mv (car moves))
@@ -522,7 +522,7 @@
       (xa-air-ra-chk-index-moves (cdr moves) (put m k mv)))))
 
 ;; Verifies that every fixed-register use constraint is either directly satisfied or backed by a matching `fixup-in` move.
-(def xa-air-ra-chk-inst-uses-con (uses ipos loc-map mv-map errs)
+(def- xa-air-ra-chk-inst-uses-con (uses ipos loc-map mv-map errs)
   (if (null uses)
     errs
     (let* ((u (car uses))
@@ -543,7 +543,7 @@
         (xa-air-ra-chk-inst-uses-con (cdr uses) ipos loc-map mv-map errs)))))
 
 ;; Verifies that every fixed or tied def constraint is either directly satisfied or backed by a matching `fixup-out`/`tied-copy` move.
-(def xa-air-ra-chk-inst-defs-con (defs uses ipos loc-map mv-map errs)
+(def- xa-air-ra-chk-inst-defs-con (defs uses ipos loc-map mv-map errs)
   (if (null defs)
     errs
     (let* ((d (car defs))
@@ -581,7 +581,7 @@
         (t (xa-air-ra-chk-inst-defs-con (cdr defs) uses ipos loc-map mv-map errs))))))
 
 ;; Audits operand constraint satisfaction across every instruction in one basic block.
-(def xa-air-ra-chk-constraints-insts (minsts i n bstart loc-map mv-map errs)
+(def- xa-air-ra-chk-constraints-insts (minsts i n bstart loc-map mv-map errs)
   (if (fx>= i n)
     errs
     (let* ((ipos (fx+ bstart (fx* 2 (fx+ i 1))))
@@ -599,7 +599,7 @@
           mv-map)))))
 
 ;; Audits operand constraint lowering across all blocks in RPO order.
-(def xa-air-ra-chk-constraints-blks (blks ord blk-spans loc-map mv-map errs)
+(def- xa-air-ra-chk-constraints-blks (blks ord blk-spans loc-map mv-map errs)
   (if (null ord)
     errs
     (let* ((bid (car ord))
@@ -619,7 +619,7 @@
     (t (xa-air-ra-chk-ae-find ae-pos (cdr scrub-plan)))))
 
 ;; Reports any dead arena-born root location omitted from an `h.arena.exit` scrub list.
-(def xa-air-ra-chk-ae-missing (expected scrub-m ae-pos errs)
+(def- xa-air-ra-chk-ae-missing (expected scrub-m ae-pos errs)
   (if (null expected)
     errs
     (let ((loc (car expected)))
@@ -629,7 +629,7 @@
         (xa-air-ra-chk-ae-missing (cdr expected) scrub-m ae-pos errs)))))
 
 ;; Reports any `h.arena.exit` scrub entry that would erroneously overwrite a value still live across the exit.
-(def xa-air-ra-chk-ae-live (scrub-locs live-locs ae-pos errs)
+(def- xa-air-ra-chk-ae-live (scrub-locs live-locs ae-pos errs)
   (if (null scrub-locs)
     errs
     (let ((loc (car scrub-locs)))
@@ -639,7 +639,7 @@
         (xa-air-ra-chk-ae-live (cdr scrub-locs) live-locs ae-pos errs)))))
 
 ;; Verifies each `h.catch.enter` handler edge from `bid` agrees with the handler block's entry arena stack.
-(def xa-air-ra-chk-arena-h-edges (h-edges bid nblks arena-in errs)
+(def- xa-air-ra-chk-arena-h-edges (h-edges bid nblks arena-in errs)
   (if (null h-edges)
     errs
     (let* ((he (car h-edges))
@@ -653,7 +653,7 @@
 
 ;; Verifies every normal successor edge from `bid` (xa-air-ra-mblk-norm-succs) agrees with `out-stk` on its target's
 ;; entry arena stack, a jump into a handler included; abnormal catch edges are left to xa-air-ra-chk-arena-h-edges.
-(def xa-air-ra-chk-arena-succ-edges (succs bid out-stk nblks arena-in errs)
+(def- xa-air-ra-chk-arena-succ-edges (succs bid out-stk nblks arena-in errs)
   (if (null succs)
     errs
     (let ((s (car succs)))
@@ -665,7 +665,7 @@
         (xa-air-ra-chk-arena-succ-edges (cdr succs) bid out-stk nblks arena-in errs)))))
 
 ;; Walks reachable blocks in `ord` to confirm every normal and `h.catch.enter` edge agrees on arena-region stacks.
-(def xa-air-ra-chk-arena-cfg-blks (ord blks nblks id-map arena-in cstk-in errs)
+(def- xa-air-ra-chk-arena-cfg-blks (ord blks nblks id-map arena-in cstk-in errs)
   (if (null ord)
     errs
     (let ((bid (car ord)))
@@ -683,7 +683,7 @@
 ;; Independent region-based scrub verification
 ;; Recomputes expected arena-exit scrub sets from the checker's precise live locations (`ae-m`: ae-pos -> locations of
 ;; val vregs live across it) and checks every exit for missing scrubs and live-value clobbers.
-(def xa-air-ra-chk-arena-exits (ae-list scrub-plan ivs loc-map target ae-m errs)
+(def- xa-air-ra-chk-arena-exits (ae-list scrub-plan ivs loc-map target ae-m errs)
   (if (null ae-list)
     errs
     (let* ((ae (car ae-list))
@@ -710,7 +710,7 @@
               ae-m)))))))
 
 ;; Verifies that a sequentialized parallel-copy move list contains zero illegal memory-to-memory moves.
-(def xa-air-ra-chk-parcopy-movs (movs errs)
+(def- xa-air-ra-chk-parcopy-movs (movs errs)
   (if (null movs)
     errs
     (let ((m (car movs)))
@@ -721,7 +721,7 @@
         (xa-air-ra-chk-parcopy-movs (cdr movs) errs)))))
 
 ;; Audits all resolved edge parallel copies for resolver errors and forbidden memory-to-memory moves.
-(def xa-air-ra-chk-parcopies (pcs errs)
+(def- xa-air-ra-chk-parcopies (pcs errs)
   (if (null pcs)
     errs
     (let ((movs (nth 2 (car pcs))))
@@ -730,7 +730,7 @@
         (xa-air-ra-chk-parcopies (cdr pcs) (xa-air-ra-chk-parcopy-movs movs errs))))))
 
 ;; Tallies 16-byte SIMD vs 8-byte scalar raw slots observed by the checker to independently validate `raw-bytes`.
-(def xa-air-ra-chk-sum-raw-sizes ((keys xa-air-ra-iset) (raw-sizes xa-air-ra-int-map) (n16 i64) (n8 i64)) -> xa-air-ra-int-pair
+(def- xa-air-ra-chk-sum-raw-sizes ((keys xa-air-ra-iset) (raw-sizes xa-air-ra-int-map) (n16 i64) (n8 i64)) -> xa-air-ra-int-pair
   (if (null keys)
     (cons n16 n8)
     (let ((sz (get raw-sizes (car keys))))
@@ -739,7 +739,7 @@
         (xa-air-ra-chk-sum-raw-sizes (cdr keys) raw-sizes n16 (fx+ n8 1))))))
 
 ;; True when save-plan entries `ents` hold a `(loc save-loc rk)` pair saving register `loc` with kind `rk`.
-(def xa-air-ra-chk-plan-has-p (ents loc rk)
+(def- xa-air-ra-chk-plan-has-p (ents loc rk)
   (cond
     ((null ents) nil)
     ((and (equal (nth 0 (car ents)) loc) (eq (nth 2 (car ents)) rk)) t)
@@ -790,7 +790,7 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Checker definition counts: adds one definition to the count of every operand vreg in `opnds`.
-(def xa-air-ra-chk-cc-count-opnds (opnds m)
+(def- xa-air-ra-chk-cc-count-opnds (opnds m)
   (if (null opnds)
     m
     (let* ((v (vec-ref (car opnds) 1))
@@ -805,7 +805,7 @@
       (xa-air-ra-chk-cc-count-vids (cdr vids) (put m (car vids) (if (null c) 1 (fx+ c 1)))))))
 
 ;; Definition counts of minsts[i..n).
-(def xa-air-ra-chk-cc-count-insts (minsts i n m)
+(def- xa-air-ra-chk-cc-count-insts (minsts i n m)
   (if (fx>= i n)
     m
     (xa-air-ra-chk-cc-count-insts minsts (fx+ i 1) n
@@ -813,7 +813,7 @@
 
 ;; Checker copy classes, computed independently of the allocator: definition counts over the blocks of the linear
 ;; order `ord` (the blocks the allocator numbers).
-(def xa-air-ra-chk-cc-count (ord blks m)
+(def- xa-air-ra-chk-cc-count (ord blks m)
   (if (null ord)
     m
     (let ((blk (vec-ref blks (car ord))))
@@ -822,7 +822,7 @@
           (xa-air-ra-chk-cc-count-vids (vec-ref blk 3) m))))))
 
 ;; Direct sources `d -> u` of the pure copies (one def, one use, both vregs defined exactly once) in minsts[i..n).
-(def xa-air-ra-chk-cc-src-insts (minsts i n cnt m)
+(def- xa-air-ra-chk-cc-src-insts (minsts i n cnt m)
   (if (fx>= i n)
     m
     (let* ((mi (vec-ref minsts i))
@@ -837,7 +837,7 @@
           m)))))
 
 ;; Direct copy sources over the blocks of `ord`.
-(def xa-air-ra-chk-cc-src (ord blks cnt m)
+(def- xa-air-ra-chk-cc-src (ord blks cnt m)
   (if (null ord)
     m
     (let ((minsts (vec-ref (vec-ref blks (car ord)) 4)))
@@ -852,13 +852,13 @@
       (t (xa-air-ra-chk-cc-follow v0 u src (fx- k 1))))))
 
 ;; Root map `vid -> root` for every copy in `ds`.
-(def xa-air-ra-chk-cc-roots-loop (ds src m)
+(def- xa-air-ra-chk-cc-roots-loop (ds src m)
   (if (null ds)
     m
     (xa-air-ra-chk-cc-roots-loop (cdr ds) src (put m (car ds) (xa-air-ra-chk-cc-follow (car ds) (car ds) src 64)))))
 
 ;; The checker's copy-class root map of `mfn` over its linear block order `ord`.
-(def xa-air-ra-chk-cc-roots (mfn ord)
+(def- xa-air-ra-chk-cc-roots (mfn ord)
   (let* ((blks (vec-ref mfn 3))
          (src (xa-air-ra-chk-cc-src ord blks (xa-air-ra-chk-cc-count ord blks (map)) (map))))
     (xa-air-ra-chk-cc-roots-loop (map-keys src) src (map))))
@@ -868,7 +868,7 @@
   (let ((r (get ccm v))) (if (null r) v r)))
 
 ;; A vreg among `ws` other than `v` that is live, not defined by the instruction and of another copy class, or nil.
-(def xa-air-ra-chk-occ-foe (ws v cls live dset ccm)
+(def- xa-air-ra-chk-occ-foe (ws v cls live dset ccm)
   (cond
     ((null ws) nil)
     ((and (not (fx= (car ws) v)) (has live (car ws)) (not (has dset (car ws)))
@@ -877,7 +877,7 @@
     (t (xa-air-ra-chk-occ-foe (cdr ws) v cls live dset ccm))))
 
 ;; Number of live vregs among `ws`.
-(def xa-air-ra-chk-live-count (ws live k)
+(def- xa-air-ra-chk-live-count (ws live k)
   (cond
     ((null ws) k)
     ((has live (car ws)) (xa-air-ra-chk-live-count (cdr ws) live (fx+ k 1)))
@@ -885,7 +885,7 @@
 
 ;; Reports defs whose location holds another vreg (of another copy class) live after the instruction, or another def's
 ;; location.
-(def xa-air-ra-chk-def-interf (defs dset live occ loc-map ccm seen ipos errs)
+(def- xa-air-ra-chk-def-interf (defs dset live occ loc-map ccm seen ipos errs)
   (if (null defs)
     errs
     (let* ((d (vec-ref (car defs) 1))
@@ -903,7 +903,7 @@
       (xa-air-ra-chk-def-interf (cdr defs) dset live occ loc-map ccm (if (null loc) seen (put seen loc t)) ipos errs1))))
 
 ;; Reports an early-clobber def sharing the location of another vreg the same instruction reads.
-(def xa-air-ra-chk-early-uses (d dloc uses loc-map ipos errs)
+(def- xa-air-ra-chk-early-uses (d dloc uses loc-map ipos errs)
   (cond
     ((null uses) errs)
     ((and (not (fx= (vec-ref (car uses) 1) d)) (equal (get loc-map (vec-ref (car uses) 1)) dloc))
@@ -913,7 +913,7 @@
     (t (xa-air-ra-chk-early-uses d dloc (cdr uses) loc-map ipos errs))))
 
 ;; Applies xa-air-ra-chk-early-uses to every early-clobber def.
-(def xa-air-ra-chk-early-interf (defs uses loc-map ipos errs)
+(def- xa-air-ra-chk-early-interf (defs uses loc-map ipos errs)
   (if (null defs)
     errs
     (xa-air-ra-chk-early-interf (cdr defs) uses loc-map ipos
@@ -923,7 +923,7 @@
         errs))))
 
 ;; Removes defs from the location occupancy map (going backward a def ends its vreg's liveness).
-(def xa-air-ra-chk-occ-kill (defs occ loc-map)
+(def- xa-air-ra-chk-occ-kill (defs occ loc-map)
   (if (null defs)
     occ
     (let* ((d (vec-ref (car defs) 1))
@@ -938,7 +938,7 @@
 
 ;; Adds the vregs of `vids` (now live) to the occupancy map, reporting a location already held by a live vreg of another
 ;; copy class; returns `(occ . errs)`.
-(def xa-air-ra-chk-occ-gen (vids live occ loc-map ccm ipos errs)
+(def- xa-air-ra-chk-occ-gen (vids live occ loc-map ccm ipos errs)
   (if (null vids)
     (cons occ errs)
     (let* ((v (car vids))
@@ -956,7 +956,7 @@
                     errs))))))))
 
 ;; Reports block parameters sharing a location with each other or with another vreg live at the block start.
-(def xa-air-ra-chk-param-interf (params live occ loc-map ccm seen bstart errs)
+(def- xa-air-ra-chk-param-interf (params live occ loc-map ccm seen bstart errs)
   (if (null params)
     errs
     (let* ((p (car params))
@@ -992,7 +992,7 @@
 
 ;; Checks one cold safepoint's save entries `((reg save-loc rk) ...)`: each register saved once and holding exactly one
 ;; vreg live across the instruction (live after, not defined by it), of kind `rk`, so no save slot gets a stale value.
-(def xa-air-ra-chk-plan-ents (ents dset live occ vrep-m seen ipos errs)
+(def- xa-air-ra-chk-plan-ents (ents dset live occ vrep-m seen ipos errs)
   (if (null ents)
     errs
     (let* ((reg (nth 0 (car ents)))
@@ -1026,7 +1026,7 @@
 ;; caller-saved register; `plan-m` maps cold-safepoint positions to their save entries), precise interference, the
 ;; save entries, and recording `ae-pos -> live val locations` at arena exits (using `abn-ctx` for exact suffix
 ;; liveness when the block carries abnormal catch edges). Returns `(vec errs live occ ae-m)`.
-(def xa-air-ra-chk-precise-insts (minsts i blk-start live occ loc-map vrep-m target counted-p all-caller plan-m ccm ae-m
+(def- xa-air-ra-chk-precise-insts (minsts i blk-start live occ loc-map vrep-m target counted-p all-caller plan-m ccm ae-m
                                   abn-ctx errs)
   (if (fx< i 0)
     (vec errs live occ ae-m)
@@ -1071,7 +1071,7 @@
 
 ;; Independent hole-aware crossing and interference check over every block (live-in/live-out sets from the shared
 ;; liveness solver and `cstk-in` for exact post-arena-exit suffix liveness); returns `(errs . ae-m)`.
-(def xa-air-ra-chk-precise-blks (ord blks blk-spans live-in live-out cstk-in loc-map vrep-m target counted-p plan-m ccm
+(def- xa-air-ra-chk-precise-blks (ord blks blk-spans live-in live-out cstk-in loc-map vrep-m target counted-p plan-m ccm
                                  ae-m errs)
   (if (null ord)
     (cons errs ae-m)
@@ -1094,7 +1094,7 @@
             plan-m ccm (vec-ref r 3) errs1))))))
 
 ;; Map each cold-safepoint instruction position in block `minsts` to `t` if GC-capable (bit 1 set) or `nil` if nogc.
-(def xa-air-ra-chk-csp-insts (minsts i n blk-start m)
+(def- xa-air-ra-chk-csp-insts (minsts i n blk-start m)
   (if (fx>= i n)
     m
     (let ((fl (vec-ref (vec-ref minsts i) 4)))
@@ -1104,7 +1104,7 @@
           (put m (fx+ blk-start (fx* 2 (fx+ i 1))) (not (fx= (fxand fl 1) 0))))))))
 
 ;; Build `pos -> gc-capable-p` map over all cold-safepoint instructions of `mfn`.
-(def xa-air-ra-chk-csp-map (ord blks blk-spans m)
+(def- xa-air-ra-chk-csp-map (ord blks blk-spans m)
   (if (null ord)
     m
     (let* ((bid (car ord))
@@ -1115,7 +1115,7 @@
 
 ;; True when a cold safepoint at a position of `ps` may GC (`csp-m`, see xa-air-ra-chk-csp-map): it needs a counted
 ;; frame even when the MIR summary (mfn slot 4) misses it; a nogc one (flag 256 alone) does not.
-(def xa-air-ra-chk-gc-csp-p (ps csp-m)
+(def- xa-air-ra-chk-gc-csp-p (ps csp-m)
   (cond
     ((null ps) nil)
     ((get csp-m (car ps)) t)
@@ -1124,7 +1124,7 @@
 ;; Save plan sanity: positions ascending, unique and cold safepoints (`csp-m`), every save slot a dedicated location
 ;; (a GC slot at or above `gc-floor` and below `n-gc-slots`, or a non-negative raw slot no vreg owns) never shared by
 ;; two saves of one position, every saved register caller-saved.
-(def xa-air-ra-chk-save-plan (plan prev csp-m gc-floor n-gc-slots owned-m target errs)
+(def- xa-air-ra-chk-save-plan (plan prev csp-m gc-floor n-gc-slots owned-m target errs)
   (if (null plan)
     errs
     (let* ((ent (car plan))
@@ -1145,7 +1145,7 @@
         (xa-air-ra-chk-save-plan (cdr plan) pos csp-m gc-floor n-gc-slots owned-m target)))))
 
 ;; Checks one position's `(reg save-loc rk)` pairs (see xa-air-ra-chk-save-plan).
-(def xa-air-ra-chk-save-slots (pairs gc-floor n-gc-slots gc-cap-p owned-m target seen pos errs)
+(def- xa-air-ra-chk-save-slots (pairs gc-floor n-gc-slots gc-cap-p owned-m target seen pos errs)
   (if (null pairs)
     errs
     (let* ((reg (nth 0 (car pairs)))
@@ -1168,11 +1168,11 @@
 
 ;; Adds the raw save slots of a save plan (8 bytes each) to the checker's raw slot size map so the raw area must
 ;; cover them too.
-(def xa-air-ra-chk-plan-raw-sizes (plan m)
+(def- xa-air-ra-chk-plan-raw-sizes (plan m)
   (if (null plan) m (xa-air-ra-chk-plan-raw-sizes (cdr plan) (xa-air-ra-chk-pairs-raw-sizes (cdr (car plan)) m))))
 
 ;; Adds one position's raw save slots to the raw slot size map (see xa-air-ra-chk-plan-raw-sizes).
-(def xa-air-ra-chk-pairs-raw-sizes (pairs m)
+(def- xa-air-ra-chk-pairs-raw-sizes (pairs m)
   (cond
     ((null pairs) m)
     ((and (xa-air-ra-raw-slot-p (nth 1 (car pairs))) (not (has m (nth 1 (nth 1 (car pairs))))))
@@ -1180,14 +1180,14 @@
     (t (xa-air-ra-chk-pairs-raw-sizes (cdr pairs) m))))
 
 ;; Collects every stack slot location assigned to a vreg.
-(def xa-air-ra-chk-owned-slots (vregs i n loc-map m)
+(def- xa-air-ra-chk-owned-slots (vregs i n loc-map m)
   (if (fx>= i n)
     m
     (let ((loc (get loc-map (vec-ref (vec-ref vregs i) 0))))
       (xa-air-ra-chk-owned-slots vregs (fx+ i 1) n loc-map (if (xa-air-ra-any-slot-p loc) (put m loc t) m)))))
 
 ;; One past the highest GC slot index any vreg owns, and at least `floor` (the first free GC save slot index).
-(def xa-air-ra-chk-gc-floor (vregs i n loc-map floor)
+(def- xa-air-ra-chk-gc-floor (vregs i n loc-map floor)
   (if (fx>= i n)
     floor
     (let ((loc (get loc-map (vec-ref (vec-ref vregs i) 0))))
@@ -1205,7 +1205,7 @@
       (list nil (list (cat "arena-cfg ambiguous region stack at block " (str bid)))))))
 
 ;; Full post-RA soundness check of one allocation, reached once the arena region CFG probe `pr` is unambiguous.
-(def xa-air-ra-check-result-core (mfn target res pr)
+(def- xa-air-ra-check-result-core (mfn target res pr)
   (let* ((order (xa-air-ra-lin-order mfn))
          (liv (xa-air-ra-liveness mfn order 0))
          (errs0 (if (not (null (nth 3 liv))) (list "liveness worklist truncated before fixpoint") nil))
@@ -1333,7 +1333,7 @@
 ;; AArch64 cold-safepoint kinds (W13-A): every MIR flag-256 instruction of blocks [i, n) is a flag-257 `l.alloc` or a
 ;; clobber-free `call` / `call.u` / `call.rt` that kept its safepoint and call bits (never `call.clo`, `call.ext*`, a
 ;; `nogc` or NHR-demoted call), and a plan holding a GC save slot needs a counted frame.
-(def xa-air-ra-chk-a64-csp-blks (blks i n counted-p plan errs)
+(def- xa-air-ra-chk-a64-csp-blks (blks i n counted-p plan errs)
   (if (fx>= i n)
     (if (and (not counted-p) (xa-air-ra-chk-plan-has-gc-p plan))
       (cons "A64 cold-safepoint save plan holds a GC save slot in an uncounted frame" errs)
@@ -1343,7 +1343,7 @@
         (xa-air-ra-chk-a64-csp-insts ms 0 (vec-len ms) errs)))))
 
 ;; Per-instruction body of xa-air-ra-chk-a64-csp-blks over minsts[i, n).
-(def xa-air-ra-chk-a64-csp-insts (ms i n errs)
+(def- xa-air-ra-chk-a64-csp-insts (ms i n errs)
   (if (fx>= i n)
     errs
     (let* ((mi (vec-ref ms i))
@@ -1358,7 +1358,7 @@
         (if bad (cons (cat "A64 cold safepoint on an ineligible instruction: " (str op)) errs) errs)))))
 
 ;; True when a save plan `((pos (reg save-loc rk) ...) ...)` uses a GC save slot.
-(def xa-air-ra-chk-plan-has-gc-p (plan)
+(def- xa-air-ra-chk-plan-has-gc-p (plan)
   (cond
     ((null plan) nil)
     ((xa-air-ra-chk-ents-have-gc-p (cdr (car plan))) t)
@@ -1962,7 +1962,7 @@
       (xa-air-opt-lv-u8m-mask (cdr items) (fxor m (cond ((eq kd 'sum0) 1) ((eq kd 'sum1) 2) ((eq kd 'p00) 5) ((eq kd 'p11) 10) (t 19)))))))
 
 ;; Build strip-mined chunk header, 16-wide `v.sdot` body, and chunk exit blocks for multi-acc `u8-vec` reduction.
-(def- xa-air-opt-lv-u8m-blocks (lp iv fx items mask ta tb same-off vb v1 vz lim-v vch-nm vh-nm vb-nm ve-nm tk1)
+(def- xa-air-opt-lv-u8m-blocks ((lp vec) (iv vec) (fx vec) items mask ta tb same-off vb v1 vz lim-v vch-nm vh-nm vb-nm ve-nm tk1)
   (let* ((pval (vec-ref iv 2)) (vbty (list 'vec "i8" 16)) (vty (list 'vec "i32" 4))
          (hps (xa-air-blk-params (vec-ref (vec-ref fx 0) (vec-ref lp 0))))
          (ep (xa-air-opt-lv-u8m-eps mask 0 vty "lv_va" fx tk1 (map) nil))
@@ -2008,7 +2008,7 @@
     (list ch-blk vh-blk vb-blk ve-blk)))
 
 ;; Try 16-wide `v.sdot` vectorization of 1..5 unsigned `u8-vec` sum/square/dot accumulators over 1..2 sources.
-(def xa-air-opt-lv-try-u8-mred (fn fx lp iv)
+(def xa-air-opt-lv-try-u8-mred (fn (fx vec) (lp vec) (iv vec))
   (let* ((blocks (vec-ref fx 0)) (tbid (get (vec-ref fx 1) (nth 1 (vec-ref iv 6))))
          (tblk (if (numberp tbid) (vec-ref blocks tbid) nil))
          (mc (if (null tblk) nil (xa-air-opt-lv-mem-counts (xa-air-blk-insts tblk) 0 (vec-len (xa-air-blk-insts tblk)) 0 0)))

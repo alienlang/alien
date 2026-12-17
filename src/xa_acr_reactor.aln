@@ -288,82 +288,26 @@
 
 ;; Emit forward AArch64 ASM IR for raw Linux epoll/eventfd2/getsockname/getpeername/sendmsg syscalls.
 ;; Linux AArch64 numbers: epoll_create1=20, epoll_ctl=21, epoll_pwait=22, eventfd2=19, getsockname=204, getpeername=205,
-;; sendmsg=211, sendfile=71, splice=76, io_uring setup/enter/register=425/426/427, epoll_pwait2=441.
-;; On AArch64 Linux syscall ABI, arguments 0..5 are already in x0..x5.
+;; Build AArch64 Linux syscall stubs `(lbl name) (movz 8 nr 0) (svc 0) (ret)` from `(name nr)` pairs.
+(def- xa-acr-reactor-a64-stubs-l (xs acc)
+  (if (null xs)
+    (reverse acc)
+    (let ((p (car xs)))
+      (xa-acr-reactor-a64-stubs-l (cdr xs)
+        (cons (list 'ret) (cons (list 'svc 0) (cons (list 'movz 8 (cadr p) 0)
+          (cons (list 'lbl (cat "rt_acr_sys_" (car p))) acc))))))))
+
+;; Emit Linux AArch64 reactor syscall stubs: epoll_create1=20, epoll_ctl=21, epoll_pwait=22, eventfd2=19,
+;; getsockname=204, getpeername=205, sendmsg=211, recvmsg=212, sendfile=71, splice=76,
+;; io_uring setup/enter/register=425/426/427, epoll_pwait2=441, recvmmsg=243, sendmmsg=269, membarrier=283.
 (def xa-acr-reactor-a64-asm-ir ()
-  (list
-    (list 'lbl "rt_acr_sys_epoll_create1")
-    (list 'movz 8 20 0)
-    (list 'svc 0)
-    (list 'ret)
-    (list 'lbl "rt_acr_sys_epoll_ctl")
-    (list 'movz 8 21 0)
-    (list 'svc 0)
-    (list 'ret)
-    (list 'lbl "rt_acr_sys_epoll_pwait")
-    (list 'movz 8 22 0)
-    (list 'svc 0)
-    (list 'ret)
-    (list 'lbl "rt_acr_sys_eventfd2")
-    (list 'movz 8 19 0)
-    (list 'svc 0)
-    (list 'ret)
-    (list 'lbl "rt_acr_sys_getsockname")
-    (list 'movz 8 204 0)
-    (list 'svc 0)
-    (list 'ret)
-    (list 'lbl "rt_acr_sys_getpeername")
-    (list 'movz 8 205 0)
-    (list 'svc 0)
-    (list 'ret)
-    (list 'lbl "rt_acr_sys_sendmsg")
-    (list 'movz 8 211 0)
-    (list 'svc 0)
-    (list 'ret)
-    (list 'lbl "rt_acr_sys_recvmsg")
-    (list 'movz 8 212 0)
-    (list 'svc 0)
-    (list 'ret)
-    (list 'lbl "rt_acr_sys_sendfile")
-    (list 'movz 8 71 0)
-    (list 'svc 0)
-    (list 'ret)
-    (list 'lbl "rt_acr_sys_splice")
-    (list 'movz 8 76 0)
-    (list 'svc 0)
-    (list 'ret)
-    (list 'lbl "rt_acr_sys_io_uring_setup")
-    (list 'movz 8 425 0)
-    (list 'svc 0)
-    (list 'ret)
-    (list 'lbl "rt_acr_sys_io_uring_enter")
-    (list 'movz 8 426 0)
-    (list 'svc 0)
-    (list 'ret)
-    (list 'lbl "rt_acr_sys_io_uring_register")
-    (list 'movz 8 427 0)
-    (list 'svc 0)
-    (list 'ret)
-    (list 'lbl "rt_acr_sys_epoll_pwait2")
-    (list 'movz 8 441 0)
-    (list 'svc 0)
-    (list 'ret)
-    (list 'lbl "rt_acr_sys_recvmmsg")
-    (list 'movz 8 243 0)
-    (list 'svc 0)
-    (list 'ret)
-    (list 'lbl "rt_acr_sys_sendmmsg")
-    (list 'movz 8 269 0)
-    (list 'svc 0)
-    (list 'ret)
-    (list 'lbl "rt_acr_sys_membarrier")
-    (list 'movz 8 283 0)
-    (list 'svc 0)
-    (list 'ret)))
+  (xa-acr-reactor-a64-stubs-l
+    (xa-std-parse-lisp "(\"epoll_create1\" 20) (\"epoll_ctl\" 21) (\"epoll_pwait\" 22) (\"eventfd2\" 19) (\"getsockname\" 204) (\"getpeername\" 205) (\"sendmsg\" 211) (\"recvmsg\" 212) (\"sendfile\" 71) (\"splice\" 76) (\"io_uring_setup\" 425) (\"io_uring_enter\" 426) (\"io_uring_register\" 427) (\"epoll_pwait2\" 441) (\"recvmmsg\" 243) (\"sendmmsg\" 269) (\"membarrier\" 283)")
+    nil))
 
 ;; True for the raw syscall stubs Android app seccomp policy kills with SIGSYS (io_uring setup/enter/register on every
 ;; release, epoll_pwait2 before Android 15, membarrier on older policies); Android objects return -ENOSYS instead.
-(def xa-acr-android-blocked-stub-p (lbl)
+(def- xa-acr-android-blocked-stub-p (lbl)
   (or (equal lbl "rt_acr_sys_io_uring_setup") (equal lbl "rt_acr_sys_io_uring_enter")
       (equal lbl "rt_acr_sys_io_uring_register") (equal lbl "rt_acr_sys_epoll_pwait2")
       (equal lbl "rt_acr_sys_membarrier")))
@@ -408,27 +352,24 @@
 (def xa-acr-reactor-a64-asm-ir-android ()
   (xa-acr-a64-android-stub-loop (xa-acr-reactor-a64-asm-ir) nil))
 
+;; Build `n` copies of `"i64"` onto `acc`.
+(def- xa-acr-i64-n ((n i64) acc)
+  (if (fx<= n 0) acc (xa-acr-i64-n (fx- n 1) (cons "i64" acc))))
+
+;; Build handwritten ASM root signature entries from `(suffix arity)` pairs.
+(def- xa-acr-reactor-roots-l (xs acc)
+  (if (null xs)
+    (reverse acc)
+    (let ((p (car xs)))
+      (xa-acr-reactor-roots-l (cdr xs)
+        (cons (list (cat "rt_acr_sys_" (car p)) (xa-acr-i64-n (cadr p) nil) (list "i64")) acc)))))
+
 ;; Declare handwritten ASM root signatures; only Linux x86-64 supplies its own signal restorer.
 (def xa-acr-reactor-asm-roots (x64-p)
-  (xa-append-fast (if x64-p (list (list "rt_acr_signal_return" nil nil)) nil)
-    (list
-      (list "rt_acr_sys_epoll_create1" (list "i64") (list "i64"))
-      (list "rt_acr_sys_epoll_ctl" (list "i64" "i64" "i64" "i64") (list "i64"))
-      (list "rt_acr_sys_epoll_pwait" (list "i64" "i64" "i64" "i64" "i64" "i64") (list "i64"))
-      (list "rt_acr_sys_eventfd2" (list "i64" "i64") (list "i64"))
-      (list "rt_acr_sys_getsockname" (list "i64" "i64" "i64") (list "i64"))
-      (list "rt_acr_sys_getpeername" (list "i64" "i64" "i64") (list "i64"))
-      (list "rt_acr_sys_sendmsg" (list "i64" "i64" "i64") (list "i64"))
-      (list "rt_acr_sys_recvmsg" (list "i64" "i64" "i64") (list "i64"))
-      (list "rt_acr_sys_sendfile" (list "i64" "i64" "i64" "i64") (list "i64"))
-      (list "rt_acr_sys_splice" (list "i64" "i64" "i64" "i64" "i64" "i64") (list "i64"))
-      (list "rt_acr_sys_io_uring_setup" (list "i64" "i64") (list "i64"))
-      (list "rt_acr_sys_io_uring_enter" (list "i64" "i64" "i64" "i64" "i64" "i64") (list "i64"))
-      (list "rt_acr_sys_io_uring_register" (list "i64" "i64" "i64" "i64") (list "i64"))
-      (list "rt_acr_sys_epoll_pwait2" (list "i64" "i64" "i64" "i64" "i64" "i64") (list "i64"))
-      (list "rt_acr_sys_recvmmsg" (list "i64" "i64" "i64" "i64" "i64") (list "i64"))
-      (list "rt_acr_sys_sendmmsg" (list "i64" "i64" "i64" "i64") (list "i64"))
-      (list "rt_acr_sys_membarrier" (list "i64" "i64") (list "i64")))))
+  (let ((rs (xa-acr-reactor-roots-l
+              (xa-std-parse-lisp "(\"epoll_create1\" 1) (\"epoll_ctl\" 4) (\"epoll_pwait\" 6) (\"eventfd2\" 2) (\"getsockname\" 3) (\"getpeername\" 3) (\"sendmsg\" 3) (\"recvmsg\" 3) (\"sendfile\" 4) (\"splice\" 6) (\"io_uring_setup\" 2) (\"io_uring_enter\" 6) (\"io_uring_register\" 4) (\"epoll_pwait2\" 6) (\"recvmmsg\" 5) (\"sendmmsg\" 4) (\"membarrier\" 2)")
+              nil)))
+    (if x64-p (cons (list "rt_acr_signal_return" nil nil) rs) rs)))
 
 ;;; ============================================================================
 ;;; 4. Trusted Alien-S v2 Reactor Core Routines
@@ -655,7 +596,7 @@
     nil (xa-air-rt-w1n-stmpl) nil))
 
 ;; Return the signature allowlist for xa-acr-reactor-apple-routines (Apple manifests only).
-(def xa-acr-reactor-apple-expected-sigs ()
+(def- xa-acr-reactor-apple-expected-sigs ()
   (xa-acr-parse-sigs "rt_acr_kqueue_pack_ev:iiiiii: rt_acr_kqueue_apply:iii:i rt_acr_reactor_arm_fd:iiiii:i rt_acr_kqueue_del_fd:ii:i rt_acr_kqueue_wake:i: rt_acr_sys_epoll_create1:i:i rt_acr_sys_epoll_ctl:iiii:i rt_acr_sys_epoll_pwait:iiiiii:i rt_acr_sys_epoll_pwait2:iiiiii:i rt_acr_sys_getsockname:iii:i rt_acr_sys_getpeername:iii:i rt_acr_sys_sendmsg:iii:i rt_acr_sys_recvmsg:iii:i rt_acr_sys_sendfile:iiii:i rt_acr_sys_splice:iiiiii:i rt_acr_sys_io_uring_setup:ii:i rt_acr_sys_io_uring_enter:iiiiii:i rt_acr_sys_io_uring_register:iiii:i rt_acr_sys_recvmmsg:iiiii:i rt_acr_sys_sendmmsg:iiii:i rt_acr_sys_membarrier:ii:i"))
 
 ;; Return the Apple-only reactor forms (kqueue shims) for target descriptor td, or nil for non-Apple targets.
