@@ -496,6 +496,55 @@
          (chk "pq8 rerank=0 q=(2^41,0) x=(0,2^30) exact f64 L2" (and (= (len p0) 2) (qres-match-l2 p0 data q qn 1.0e-12)))
          (chk "pq8 rerank=2 q=(2^41,0) x=(0,2^30) exact f64 L2" (and (= (len p2) 2) (qres-match-l2 p2 data q qn 1.0e-12))))))
 
+;; Build n vectors of dim 65536 (row 250 uses v1, others v0) to exercise >64 MiB BQ1 slab construction & encode guard.
+(def- mk-bq-big ((i i64) (n i64) (v0 f32-vec) (v1 f32-vec) (out (!vec f32-vec))) -> (vec f32-vec)
+  (if (fx>= i n) out (mk-bq-big (fx+ i 1) n v0 v1 (vec-set out i (if (fx= i 250) v1 v0)))))
+
+;; Regression: bq1-build >64 MiB slab without string-cap crash, plus fail-closed "" from bq1-encode/pq8-encode >64 MiB.
+(def- test-quant-64mib-caps () -> bool
+  (let* ((v0 (f32-vec-set (f32-vec-make 65536 0.0) 0 1.0))
+         (v1 (f32-vec-set (f32-vec-make 65536 0.0) 0 9.0))
+         (data (mk-bq-big 0 260 v0 v1 (vec-make 260 v0)))
+         (bq (vq/bq1-build (vec/VecDistL2) 65536 (i64-vec-make 0 0) data 1 1 8))
+         (br (vq/bq1-search bq v1 1))
+         (vpq (f32-vec-set (f32-vec-make 65528 0.0) 0 1.0))
+         (pq (vq/pq8-build (vec/VecDistL2) 65528 1 (i64-vec-make 0 0) (vec vpq) 0 0)))
+    (and (chk "bq1-build >64 MiB slab succeeds" (fx= (vq/bq1-count bq) 260))
+         (chk "bq1-search >64 MiB slab top-1 == 250" (and (fx= (len br) 1) (fx= (car (car br)) 250)))
+         (chk "bq1-encode >64 MiB returns empty string" (equal (vq/bq1-encode bq) ""))
+         (chk "pq8-build 64 MiB codebook succeeds" (fx= (vq/pq8-count pq) 1))
+         (chk "pq8-encode >64 MiB returns empty string" (equal (vq/pq8-encode pq) "")))))
+
+;; Exact 64 MiB wire boundaries (fit + round-trip vs minimal over-cap ""), slab-cap build guards, and PQ8 rerank=0 symmetry.
+(def- test-quant-exact-caps () -> bool
+  (let* ((vb1 (f32-vec-set (f32-vec-make 18713 0.0) 0 1.0))
+         (bq1 (vq/bq1-build (vec/VecDistL2) 18713 (i64-vec-make 0 0) (vec-make 868 vb1) 1 1 8))
+         (be1 (vq/bq1-encode bq1))
+         (bd1 (match (vq/bq1-decode be1) ((res/Ok ix) (fx= (vq/bq1-count ix) 868)) ((res/Err _) nil)))
+         (vb2 (f32-vec-set (f32-vec-make 56881 0.0) 0 1.0))
+         (bq2 (vq/bq1-build (vec/VecDistL2) 56881 (i64-vec-make 0 0) (vec-make 285 vb2) 1 1 8))
+         (vp1 (f32-vec-set (f32-vec-make 52432 0.0) 0 1.0))
+         (pq1 (vq/pq8-build (vec/VecDistL2) 52432 52 (i64-vec-make 0 0) (vec-make 62 vp1) 0 1))
+         (pe1 (vq/pq8-encode pq1))
+         (pd1 (match (vq/pq8-decode pe1) ((res/Ok ix) (fx= (vq/pq8-count ix) 62)) ((res/Err _) nil)))
+         (vp2 (f32-vec-set (f32-vec-make 63464 0.0) 0 1.0))
+         (pq2 (vq/pq8-build (vec/VecDistL2) 63464 55 (i64-vec-make 0 0) (vec-make 7 vp2) 0 1))
+         (v64k (f32-vec-set (f32-vec-make 65536 0.0) 0 1.0))
+         (bq-ov (vq/bq1-build (vec/VecDistL2) 65536 (i64-vec-make 0 0) (vec-make 2048 v64k) 1 1 8))
+         (vpq-ov (f32-vec-set (f32-vec-make 65528 0.0) 0 1.0))
+         (pq-ov (vq/pq8-build (vec/VecDistL2) 65528 1 (i64-vec-make 0 0) (vec-make 2049 vpq-ov) 0 1))
+         (v64 (f32-vec-set (f32-vec-make 64 0.0) 0 1.0))
+         (pq0 (vq/pq8-build (vec/VecDistL2) 64 8 (i64-vec-make 0 0) (vec-make 240000 v64) 0 0))
+         (pe0 (vq/pq8-encode pq0))
+         (pd0 (match (vq/pq8-decode pe0) ((res/Ok ix) (fx= (vq/pq8-count ix) 240000)) ((res/Err _) nil))))
+    (and (chk "bq1-encode exact 67,108,864 B round-trip" (and (fx= (len be1) 67108864) bd1))
+         (chk "bq1-encode +3 B over 64 MiB returns empty" (and (fx= (vq/bq1-count bq2) 285) (equal (vq/bq1-encode bq2) "")))
+         (chk "pq8-encode exact 67,108,864 B round-trip" (and (fx= (len pe1) 67108864) pd1))
+         (chk "pq8-encode +49 B over 64 MiB returns empty" (and (fx= (vq/pq8-count pq2) 7) (equal (vq/pq8-encode pq2) "")))
+         (chk "bq1-build over 134M slab cap returns empty" (fx= (vq/bq1-count bq-ov) 0))
+         (chk "pq8-build over 134M slab cap returns empty" (fx= (vq/pq8-count pq-ov) 0))
+         (chk "pq8 rerank=0 n=240000 encode/decode round-trip" (and (fx= (len pe0) 3971128) pd0)))))
+
 ;; Index (1-based) of the first failing group, or 0.
 (def- first-fail ((oks (list bool)) (i i64)) -> i64
   (cond ((null oks) 0) ((car oks) (first-fail (cdr oks) (+ i 1))) (t i)))
@@ -505,7 +554,8 @@
   (let* ((r (first-fail (list (test-bq1) (test-bq1-codec) (test-pq8) (test-builtins)
                               (test-acr) (test-traps) (test-codec-adv) (test-acr-ties)
                               (test-large-batch-o1-stack) (test-l2-large-query-quant)
-                              (test-l2-large-product-quant) (test-l2-prescale-norm-weight-quant))
+                              (test-l2-large-product-quant) (test-l2-prescale-norm-weight-quant)
+                              (test-quant-64mib-caps) (test-quant-exact-caps))
               1)))
     (print (if (= r 0) "All vector W6 tests PASSED\n" (cat "vector W6 test group failed: " (str r) "\n")))
     r))

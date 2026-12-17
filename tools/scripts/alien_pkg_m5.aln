@@ -19,6 +19,13 @@
     bq-spec-keys bq-bool-ok-p bq-print-failures canon-path map-canon out-path-safe-p
     verify-entry-files-p verify-resource-files-p run-ota-stage inspect-postv1-bytes)
 
+  ;; Run argv under xa-try; true iff exit status is 0.
+  (def- cmd-ok-p ((args (list str))) -> bool (!exec !try)
+    (let ((r (xa-try (lambda () (at (sh/exec-cmd args "") 0))))) (and (eq (at r 0) 'ok) (fx= (at r 1) 0))))
+  ;; Probe sys-lstat file type bits under xa-try: -2 on error (fail-closed), -1 if absent, else S_IFMT bits.
+  (def- lstat-fmt ((p str)) -> i64 (!fs-ro !try)
+    (let ((r (xa-try (lambda () (sys-lstat p)))))
+      (cond ((not (eq (at r 0) 'ok)) -2) ((null (at r 1)) (if (fx< (len p) 1024) -1 -2)) (t (fxand (at (at r 1) 2) 61440)))))
   ;; Open path with O_RDONLY|O_NONBLOCK|O_NOCTTY|O_CLOEXEC + kernel AT_EMPTY_PATH S_IFREG check (zero /proc dep),
   ;; read exact sz bytes (supports exact 64 MiB), and probe 1 EOF byte at offset sz.
   (def- read-fd ((path str) (cap i64)) -> (? str) (!fs-ro !fs !try)
@@ -33,7 +40,6 @@
           (if (and (eq (at rd 0) 'ok) (eq (at eof 0) 'ok) (fx= closed 0)
                    (fx= (len (at rd 1)) sz) (fx= (len (at eof 1)) 0))
               (at rd 1) nil)))))
-
   ;; Pre-check S_IFREG + size <= cap before open (avoids side-effectful device opens), then open non-blocking REGONLY.
   (def read-capped ((path str) (cap i64)) -> (? str) (!fs-ro !fs !try)
     (let* ((lim (if (fx> cap (bc/BPK-STR-CAP)) (bc/BPK-STR-CAP) cap))
@@ -41,56 +47,37 @@
       (if (and (eq (at st 0) 'ok) (not (null (at st 1))) (fx= (fxand (at (at st 1) 2) 61440) 32768)
                (fx>= (at (at st 1) 0) 0) (fx<= (at (at st 1) 0) lim))
           (read-fd path lim) nil)))
-
   ;; True when v is within unsigned 32-bit range [0, 4294967295].
   (def u32-ok-p ((v i64)) -> bool (and (fx>= v 0) (fx<= v 4294967295)))
-
   ;; True when v is within the 52-bit release_seq range [0, 4503599627370495].
   (def seq52-ok-p ((v i64)) -> bool (and (fx>= v 0) (fx<= v 4503599627370495)))
-
   ;; True when path p exists (including dangling/looping symlinks) via no-follow sys-lstat; fails closed (t) on error.
-  (def path-occupied-p ((p str)) -> bool (!fs-ro !try)
-    (let ((st (xa-try (lambda () (sys-lstat p))))) (or (not (eq (at st 0) 'ok)) (not (null (at st 1))))))
-
+  (def path-occupied-p ((p str)) -> bool (!fs-ro !try) (not (fx= (lstat-fmt p) -1)))
   ;; Query "dev:ino\n" of path p without following symlinks via coreutils stat, or "" on error.
   (def- path-dev-ino ((p str)) -> str (!exec !try)
     (let ((r (xa-try (lambda () (sh/exec-cmd (list "stat" "-c" "%d:%i" "--" p) "")))))
       (if (and (eq (at r 0) 'ok) (fx= (at (at r 1) 0) 0)) (at (at r 1) 1) "")))
-
   ;; True when dst exists (no symlink follow) with the exact same (st_dev, st_ino) as staged file src.
   (def same-inode-p ((src str) (dst str)) -> bool (!exec !try)
     (let ((a (path-dev-ino src)) (b (path-dev-ino dst))) (and (fx> (len a) 0) (equal a b))))
-
+  ;; Unlink regular file p; when src is non-empty, require matching (st_dev, st_ino) before unlink.
+  (def- unlink-reg-file ((p str) (src str)) -> i64 (!fs-ro !exec !try)
+    (let ((fmt (lstat-fmt p)) (owned (fx> (len src) 0)))
+      (cond ((fx= fmt -1) 0) ((not (fx= fmt 32768)) 1) ((and owned (not (same-inode-p src p))) 1)
+            ((and (cmd-ok-p (list "rm" "-f" "--" p))
+                  (if owned (not (same-inode-p src p)) (fx= (lstat-fmt p) -1))) 0)
+            (t 1))))
   ;; Safely unlink a staging regular file inside our lock directory (verifies S_IFREG via sys-lstat).
-  (def unlink-created-file ((p str)) -> i64 (!fs-ro !exec !try)
-    (let ((r (xa-try (lambda ()
-                       (let ((st (sys-lstat p)))
-                         (cond ((null st) 0) ((not (fx= (fxand (at st 2) 61440) 32768)) 1)
-                               ((and (fx= (at (sh/exec-cmd (list "rm" "-f" "--" p) "") 0) 0) (null (sys-lstat p))) 0)
-                               (t 1)))))))
-      (if (eq (at r 0) 'ok) (at r 1) 1)))
-
+  (def unlink-created-file ((p str)) -> i64 (!fs-ro !exec !try) (unlink-reg-file p ""))
   ;; Safely unlink dst ONLY if it still matches exact (st_dev, st_ino) of staged hardlink src; never removes another writer's file.
-  (def unlink-owned-file ((dst str) (src str)) -> i64 (!fs-ro !exec !try)
-    (let ((r (xa-try (lambda ()
-                       (let ((st (sys-lstat dst)))
-                         (cond ((null st) 0) ((not (fx= (fxand (at st 2) 61440) 32768)) 1)
-                               ((not (same-inode-p src dst)) 1)
-                               ((and (fx= (at (sh/exec-cmd (list "rm" "-f" "--" dst) "") 0) 0) (not (same-inode-p src dst))) 0)
-                               (t 1)))))))
-      (if (eq (at r 0) 'ok) (at r 1) 1)))
-
+  (def unlink-owned-file ((dst str) (src str)) -> i64 (!fs-ro !exec !try) (if (fx= (len src) 0) 1 (unlink-reg-file dst src)))
   ;; Non-recursive exact-destination no-clobber link (`ln -T`: EEXIST on any file, dir, or symlink-to-dir).
   (def link-noclobber-p ((src str) (dst str)) -> bool !exec
     (fx= (at (sh/exec-cmd (list "ln" "-T" "--" src dst) "") 0) 0))
-
   ;; Cleanup staged temp files inside our exclusive lock directory and remove the empty lock directory inside xa-try.
   (def cleanup-rot-lock ((lck str) (s1 str) (s2 str) (s3 str) (s4 str)) -> i64 (!fs-ro !exec !try)
-    (progn
-      (unlink-created-file s1) (unlink-created-file s2) (unlink-created-file s3) (unlink-created-file s4)
-      (let ((r (xa-try (lambda () (at (sh/exec-cmd (list "rmdir" "--" lck) "") 0)))))
-        (if (eq (at r 0) 'ok) (at r 1) 1))))
-
+    (progn (unlink-created-file s1) (unlink-created-file s2) (unlink-created-file s3) (unlink-created-file s4)
+           (if (cmd-ok-p (list "rmdir" "--" lck)) 0 1)))
   ;; Roll back (dst . staged-src) pairs created by this invocation, verifying exact (dev, ino) before unlink.
   (def rot-rollback-msg ((failed-dst str) (created (list (pair str str))) (ok-cnt i64) (fail-cnt i64)) -> str (!fs-ro !exec !try)
     (cond
@@ -101,11 +88,10 @@
       ((fx= (unlink-owned-file (car (car created)) (cdr (car created))) 0)
        (rot-rollback-msg failed-dst (cdr created) (fx+ ok-cnt 1) fail-cnt))
       (t (rot-rollback-msg failed-dst (cdr created) ok-cnt (fx+ fail-cnt 1)))))
-
   ;; Publish the 4 rotation bundle files under an exclusive mkdir lock (<out>.lck) via no-clobber `ln -T` and inode-verified rollback.
   (def write-rot-bundle ((lck str) (p1 str) (b1 str) (p2 str) (b2 str) (p3 str) (b3 str) (p4 str) (b4 str))
       -> str (!fs !fs-ro !exec !try)
-    (if (not (fx= (at (sh/exec-cmd (list "mkdir" "--" lck) "") 0) 0))
+    (if (not (cmd-ok-p (list "mkdir" "--" lck)))
         "cannot publish AOSPR1 output files (exclusive lock mkdir failed)"
       (let* ((s1 (sh/path-join lck "1")) (s2 (sh/path-join lck "2"))
              (s3 (sh/path-join lck "3")) (s4 (sh/path-join lck "4"))
@@ -119,22 +105,21 @@
                     ((not (link-noclobber-p s4 p4)) (rot-rollback-msg p4 (list (cons p3 s3) (cons p2 s2) (cons p1 s1)) 0 0))
                     (t ""))))
         (progn (cleanup-rot-lock lck s1 s2 s3 s4) err))))
-
+  ;; Append common atomic-abort suffix for pre-commit `--history-out` publication failures.
+  (def- hist-fail ((msg str)) -> str (cat msg "; neither slot nor history was written"))
   ;; Roll back `ho` via inode-checked unlink and format exact complete vs incomplete rollback diagnostic.
   (def- hist-rollback-err ((base str) (ho str) (shf str)) -> str (!fs-ro !exec !try)
     (if (fx= (unlink-owned-file ho shf) 0) (cat base "; rolled back --history-out")
       (cat base "; INCOMPLETE rollback: --history-out could not be removed")))
-
   ;; Publish slot-only output under the same cooperative `<out>.lck` mkdir lock used by `--history-out` releases
   ;; so a slot-only release can never race or rename over a concurrent `--history-out` publication targeting `<out>`.
   (def publish-release-slot ((out str) (img str)) -> str (!fs !fs-ro !exec !try)
     (let ((lck (cat out ".lck")))
-      (if (not (fx= (at (sh/exec-cmd (list "mkdir" "--" lck) "") 0) 0))
+      (if (not (cmd-ok-p (list "mkdir" "--" lck)))
           "cannot lock --out (exclusive mkdir lock failed); nothing was written"
         (let ((ok (sh/write-atomic out img nil)))
-          (progn (xa-try (lambda () (sh/exec-cmd (list "rmdir" "--" lck) "")))
+          (progn (cmd-ok-p (list "rmdir" "--" lck))
                  (if ok "" "cannot write the slot output (a link, a directory or an I/O error)"))))))
-
   ;; Atomically stage slot `out` and history `ho` under ordered exclusive locks `<out>.lck` + `<ho>.lck`, link `ho`
   ;; via no-clobber `ln -T`, verify `out != ho` by inode, commit `out` with `sys-rename`, and report rollback status.
   (def publish-release-with-history ((out str) (img str) (ho str) (htext str)) -> str (!fs !fs-ro !exec !try)
@@ -145,30 +130,25 @@
                                        (not (sh/exists-p s-out)) (not (sh/symlink-p s-out))))))
            (out-ok (and (eq (at pr 0) 'ok) (at pr 1))))
       (cond
-        ((equal lck-o lck-h) "--history-out names the slot output; neither slot nor history was written")
-        ((path-occupied-p ho) "--history-out already exists (or is a link); neither slot nor history was written")
-        ((not out-ok) "cannot write the slot output (a link, a directory or missing parent); neither slot nor history was written")
-        ((not (fx= (at (sh/exec-cmd (list "mkdir" "--" l1) "") 0) 0))
-         "cannot lock output paths (exclusive mkdir lock failed); neither slot nor history was written")
-        ((not (fx= (at (sh/exec-cmd (list "mkdir" "--" l2) "") 0) 0))
-         (progn (xa-try (lambda () (sh/exec-cmd (list "rmdir" "--" l1) "")))
-                "cannot lock output paths (exclusive mkdir lock failed); neither slot nor history was written"))
+        ((equal lck-o lck-h) (hist-fail "--history-out names the slot output"))
+        ((path-occupied-p ho) (hist-fail "--history-out already exists (or is a link)"))
+        ((not out-ok) (hist-fail "cannot write the slot output (a link, a directory or missing parent)"))
+        ((not (cmd-ok-p (list "mkdir" "--" l1))) (hist-fail "cannot lock output paths (exclusive mkdir lock failed)"))
+        ((not (cmd-ok-p (list "mkdir" "--" l2)))
+         (progn (cmd-ok-p (list "rmdir" "--" l1)) (hist-fail "cannot lock output paths (exclusive mkdir lock failed)")))
         (t
          (let* ((shf (sh/path-join lck-h "h")) (w-out (xa-try (lambda () (bytes-write-file img s-out 420))))
                 (err (cond
-                       ((not (eq (at w-out 0) 'ok)) "cannot stage the slot output (I/O error); neither slot nor history was written")
-                       ((not (sh/write-atomic shf htext nil)) "cannot stage --history-out; neither slot nor history was written")
-                       ((not (link-noclobber-p shf ho))
-                        "--history-out already exists or cannot be published atomically (ln -T); neither slot nor history was written")
+                       ((not (eq (at w-out 0) 'ok)) (hist-fail "cannot stage the slot output (I/O error)"))
+                       ((not (sh/write-atomic shf htext nil)) (hist-fail "cannot stage --history-out"))
+                       ((not (link-noclobber-p shf ho)) (hist-fail "--history-out already exists or cannot be published atomically (ln -T)"))
                        ((same-inode-p shf out) (hist-rollback-err "--history-out names the slot output through a link" ho shf))
                        ((let ((sr (xa-try (lambda () (and (not (sh/symlink-p out)) (sys-rename s-out out))))))
                           (or (not (eq (at sr 0) 'ok)) (not (at sr 1))))
                         (hist-rollback-err "cannot publish the slot output (rename failed)" ho shf))
                        (t ""))))
            (progn (xa-try (lambda () (if (sh/exists-p s-out) (sys-unlink s-out) nil))) (unlink-created-file shf)
-                  (xa-try (lambda () (sh/exec-cmd (list "rmdir" "--" l2) "")))
-                  (xa-try (lambda () (sh/exec-cmd (list "rmdir" "--" l1) ""))) err))))))
-
+                  (cmd-ok-p (list "rmdir" "--" l2)) (cmd-ok-p (list "rmdir" "--" l1)) err))))))
   ;; All 25 required keys of a `board-qual --spec <file>` report (zero aliased or hardcoded fields).
   (def bq-spec-keys () -> (list str)
     (list "board_id" "fw_ver" "s1_ver" "tpm_profile" "qual_mode" "worst_case_boot_ms" "wdt_budget_ms"
@@ -176,130 +156,88 @@
           "tpm_atomic_nv_ok" "nv_writes_per_boot" "max_boots" "unlock_install_nv_budget" "tpm_nv_endurance"
           "all_resets_via_stage1" "secondary_cpu_reset_ok" "dma_reset_qualified" "tcg_mor_locked"
           "s3_ph_disabled" "crb_retire_ok" "nor_readback_ok" "vb_enforced"))
-
   ;; True when integer spec flag v is strictly 0 or 1.
   (def bq-bool-ok-p ((v i64)) -> bool (or (fx= v 0) (fx= v 1)))
-
   ;; Print each failing board qualification gate diagnostic to stderr.
   (def bq-print-failures ((fs (list str))) -> i64 !io
     (if (null fs) 0 (progn (print-err (cat "  - " (car fs))) (bq-print-failures (cdr fs)))))
-
   ;; Split path p on '/' into non-empty segments in order.
   (def- split-segs ((p str) (i i64) (n i64) (acc (list str))) -> (list str)
     (if (fx>= i n) (reverse acc)
       (let ((sl (bytes-find-byte p i 47)))
-        (cond
-          ((fx< sl 0) (reverse (cons (sub p i n) acc)))
-          ((fx= sl i) (split-segs p (fx+ sl 1) n acc))
-          (t (split-segs p (fx+ sl 1) n (cons (sub p i sl) acc)))))))
-
+        (cond ((fx< sl 0) (reverse (cons (sub p i n) acc)))
+              ((fx= sl i) (split-segs p (fx+ sl 1) n acc))
+              (t (split-segs p (fx+ sl 1) n (cons (sub p i sl) acc)))))))
   ;; Join one path segment onto an absolute directory without duplicating '/'.
   (def- join-child ((dir str) (seg str)) -> str (if (equal dir "/") (cat "/" seg) (cat dir "/" seg)))
-
-  ;; Probe sys-lstat under xa-try; returns 'err on stat failure so path checks fail closed.
-  (def- lstat-safe ((p str)) -> any (!fs-ro !try)
-    (let ((r (xa-try (lambda () (sys-lstat p))))) (if (eq (at r 0) 'ok) (at r 1) 'err)))
-
   ;; True when p contains any ASCII control byte (< 32 or 127, including NUL/LF/CR).
   (def- bad-ctrl-p ((p str) (i i64) (n i64)) -> bool
     (cond ((fx>= i n) nil) ((let ((c (byte p i))) (or (fx< c 32) (fx= c 127))) t) (t (bad-ctrl-p p (fx+ i 1) n))))
-
   ;; Anchor p onto sys-getcwd when relative, returning "" on error.
   (def- abs-of ((p str)) -> str (!fs-ro !try)
     (if (fx= (byte p 0) 47) p
       (let ((wd (xa-try (lambda () (sys-getcwd)))))
         (if (and (eq (at wd 0) 'ok) (stringp (at wd 1)) (fx> (len (at wd 1)) 0) (fx= (byte (at wd 1) 0) 47))
           (join-child (at wd 1) p) ""))))
-
-  ;; Walk every lexical prefix of an output path via sys-lstat, rejecting any symlink ancestor/leaf, directory/special leaf, or missing parent.
-  (def- safe-pfx-loop ((stk (list str)) (segs (list str))) -> bool (!fs-ro !try)
-    (if (null segs) t
-      (let ((seg (car segs)) (rem (cdr segs)))
-        (cond
-          ((or (equal seg "") (equal seg ".")) (safe-pfx-loop stk rem))
-          ((equal seg "..") (safe-pfx-loop (if (null (cdr stk)) stk (cdr stk)) rem))
-          (t (let* ((full (join-child (car stk) seg)) (st (lstat-safe full)))
-               (cond
-                 ((eq st 'err) nil)
-                 ((null st) (null rem))
-                 (t (let ((fmt (fxand (at st 2) 61440)))
-                      (cond
-                        ((fx= fmt 16384) (and (not (null rem)) (safe-pfx-loop (cons full stk) rem)))
-                        ((fx= fmt 32768) (null rem))
-                        (t nil)))))))))))
-
-  ;; True when output path p is non-empty, control-byte-free, has no trailing '/' or '.'/'..' leaf, and traverses zero symlinks.
-  (def out-path-safe-p ((p str)) -> bool (!fs-ro !try)
-    (let ((n (len p)))
-      (if (or (fx= n 0) (fx= (byte p (fx- n 1)) 47) (bad-ctrl-p p 0 n)
-              (equal p ".") (equal p "..")
-              (and (fx>= n 2) (equal (sub p (fx- n 2) n) "/."))
-              (and (fx>= n 3) (equal (sub p (fx- n 3) n) "/..")))
-        nil
-        (let ((ap (abs-of p))) (and (fx> (len ap) 0) (safe-pfx-loop (list "/") (split-segs ap 0 (len ap) nil)))))))
-
-  ;; Zero-fork symlink-resolving canonicalizer matching `readlink -f` (follows <=40 symlinks, final component may be missing).
-  (def- canon-loop ((stk (list str)) (segs (list str)) (hops i64) (want-dir bool)) -> str (!fs-ro !try)
+  ;; Walk path segments via sys-lstat: with follow=t resolves <=40 symlinks (`readlink -f`); with follow=nil rejects symlinks & dir/special leaves.
+  (def- walk-path ((stk (list str)) (segs (list str)) (hops i64) (want-dir bool) (follow bool)) -> str (!fs-ro !try)
     (if (null segs) (car stk)
       (let ((seg (car segs)) (rem (cdr segs)))
         (cond
-          ((or (equal seg "") (equal seg ".")) (canon-loop stk rem hops want-dir))
-          ((equal seg "..") (canon-loop (if (null (cdr stk)) stk (cdr stk)) rem hops want-dir))
-          (t (let* ((full (join-child (car stk) seg)) (st (lstat-safe full)))
+          ((or (equal seg "") (equal seg ".")) (walk-path stk rem hops want-dir follow))
+          ((equal seg "..") (walk-path (if (null (cdr stk)) stk (cdr stk)) rem hops want-dir follow))
+          (t (let* ((full (join-child (car stk) seg)) (fmt (lstat-fmt full)))
                (cond
-                 ((eq st 'err) "")
-                 ((null st) (if (and (null rem) (not want-dir)) full ""))
-                 (t (let ((fmt (fxand (at st 2) 61440)))
-                      (cond
-                        ((fx= fmt 40960)
-                         (if (fx>= hops 40) ""
-                           (let ((rl (xa-try (lambda () (sys-readlink full)))))
-                             (if (not (and (eq (at rl 0) 'ok) (stringp (at rl 1)) (fx> (len (at rl 1)) 0))) ""
-                               (let* ((tgt (at rl 1)) (tlen (len tgt))
-                                      (t-dir (and (null rem) (fx> tlen 1) (fx= (byte tgt (fx- tlen 1)) 47))))
-                                 (canon-loop (if (fx= (byte tgt 0) 47) (list "/") stk)
-                                             (append (split-segs tgt 0 tlen nil) rem) (fx+ hops 1) (or want-dir t-dir)))))))
-                        ((fx= fmt 16384) (canon-loop (cons full stk) rem hops want-dir))
-                        ((and (null rem) (not want-dir)) full)
-                        (t "")))))))))))
-
+                 ((fx= fmt -2) "")
+                 ((fx= fmt 16384)
+                  (if (and (not follow) (null rem)) "" (walk-path (cons full stk) rem hops want-dir follow)))
+                 ((fx= fmt 40960)
+                  (if (or (not follow) (fx>= hops 40)) ""
+                    (let ((rl (xa-try (lambda () (sys-readlink full)))))
+                      (if (not (and (eq (at rl 0) 'ok) (stringp (at rl 1)) (fx> (len (at rl 1)) 0))) ""
+                        (let* ((tgt (at rl 1)) (tlen (len tgt))
+                               (t-dir (and (null rem) (fx> tlen 1) (fx= (byte tgt (fx- tlen 1)) 47))))
+                          (walk-path (if (fx= (byte tgt 0) 47) (list "/") stk)
+                                     (append (split-segs tgt 0 tlen nil) rem) (fx+ hops 1) (or want-dir t-dir) t))))))
+                 ((and (null rem) (not want-dir) (or follow (fx= fmt -1) (fx= fmt 32768))) full)
+                 (t ""))))))))
+  ;; True when output path p is non-empty, control-byte-free, has no trailing '/' or '.'/'..' leaf, and traverses zero symlinks.
+  (def out-path-safe-p ((p str)) -> bool (!fs-ro !try)
+    (let ((n (len p)))
+      (if (or (fx= n 0) (fx= (byte p (fx- n 1)) 47) (bad-ctrl-p p 0 n) (equal p ".") (equal p "..")
+              (and (fx>= n 2) (equal (sub p (fx- n 2) n) "/."))
+              (and (fx>= n 3) (equal (sub p (fx- n 3) n) "/..")))
+        nil
+        (let ((ap (abs-of p)))
+          (and (fx> (len ap) 0) (fx> (len (walk-path (list "/") (split-segs ap 0 (len ap) nil) 0 nil nil)) 0))))))
   ;; Zero-fork canonical path resolver (`readlink -f` semantics), returning "" on empty/NUL/ELOOP/missing-parent errors.
   (def canon-path ((p str)) -> str (!fs-ro !try)
     (let ((n (len p)))
       (if (or (fx= n 0) (fx>= (bytes-find-byte p 0 0) 0)) ""
         (let ((ap (abs-of p)) (wd (and (fx> n 1) (fx= (byte p (fx- n 1)) 47))))
-          (if (fx= (len ap) 0) "" (canon-loop (list "/") (split-segs ap 0 (len ap) nil) 0 wd))))))
-
+          (if (fx= (len ap) 0) "" (walk-path (list "/") (split-segs ap 0 (len ap) nil) 0 wd t))))))
   ;; Canonicalize unique paths in ps with zero subprocess forks, deduplicating repeated raw paths in O(1).
   (def map-canon ((ps (list str)) (seen (map str bool)) (acc (list str))) -> (list str) (!fs-ro !try)
     (if (null ps) acc
       (let ((p (car ps)))
         (if (has seen p) (map-canon (cdr ps) seen acc)
           (map-canon (cdr ps) (put seen p t) (cons (canon-path p) acc))))))
-
   ;; Print diagnostic to stderr and return exit code 1.
   (def- fail1 ((msg str)) -> i64 !io (progn (print-err (cat "alien-pkg: " msg)) 1))
-
+  ;; Verify one capped file against exact declared byte size and BlobRef CID.
+  (def- check-blob-file-p ((path str) (sz i64) (cid str) (csz i64)) -> bool (!fs-ro !try !fs)
+    (let ((raw (read-capped path 67108864)))
+      (and (not (null raw)) (fx= (len raw) sz) (res/ok-p (bb/bpk-blob-check raw cid csz)))))
   ;; Verify every manifest AppEntry payload against its positional --entry file (exact byte size and BlobRef CID).
   (def verify-entry-files-p ((es (list bc/AppEntry)) (paths (list str)) (csz i64)) -> bool (!fs-ro !try !fs)
-    (cond
-      ((and (null es) (null paths)) t)
-      ((or (null es) (null paths)) nil)
-      (t (let* ((e (car es)) (raw (read-capped (car paths) 67108864)))
-           (and (not (null raw)) (fx= (len raw) (bc/appentry-size e))
-                (res/ok-p (bb/bpk-blob-check raw (bc/appentry-cid e) csz))
-                (verify-entry-files-p (cdr es) (cdr paths) csz))))))
-
+    (cond ((and (null es) (null paths)) t) ((or (null es) (null paths)) nil)
+          (t (and (check-blob-file-p (car paths) (bc/appentry-size (car es)) (bc/appentry-cid (car es)) csz)
+                  (verify-entry-files-p (cdr es) (cdr paths) csz)))))
   ;; Verify every manifest AppResource payload against its positional --resource file (exact byte size and BlobRef CID).
   (def verify-resource-files-p ((rs (list bc/AppResource)) (paths (list str)) (csz i64)) -> bool (!fs-ro !try !fs)
-    (cond
-      ((and (null rs) (null paths)) t)
-      ((or (null rs) (null paths)) nil)
-      (t (let* ((r (car rs)) (raw (read-capped (car paths) 67108864)))
-           (and (not (null raw)) (fx= (len raw) (bc/appresource-size r))
-                (res/ok-p (bb/bpk-blob-check raw (bc/appresource-cid r) csz))
-                (verify-resource-files-p (cdr rs) (cdr paths) csz))))))
-
+    (cond ((and (null rs) (null paths)) t) ((or (null rs) (null paths)) nil)
+          (t (and (check-blob-file-p (car paths) (bc/appresource-size (car rs)) (bc/appresource-cid (car rs)) csz)
+                  (verify-resource-files-p (cdr rs) (cdr paths) csz)))))
   ;; Run offline preflight AOSUPD1 staging validation via ops-ota-stage-aosupd1, binding device_class to AOST1.
   (def run-ota-stage ((ota-w str) (anc-w str) (dcls i64) (tier i64) (s1v i64) (sf i64) (rf i64)
                       (msvn i64) (rseq i64) (rsvn i64) (rscm i64) (aosh1 str) (rrec i64)) -> i64 !io
@@ -314,7 +252,6 @@
                  (if (res/err-p st) (fail1 (res/err-err st))
                    (let ((su (res/ok-val st)))
                      (print (cat "ota-stage OK rel_seq=" (str (ops2/otastagedupdate-rel-seq su)) " rel_svn=" (str (ops2/otastagedupdate-rel-svn su)) " aosu1_dig=" (bc/bpk-hex (ops2/otastagedupdate-aosu1-dig su)))) 0)))))))))
-
   ;; Inspect an AOSPR1 publisher rotation certificate.
   (def- inspect-aospr1 ((b str)) -> i64 !io
     (let ((r (pi/pkg-aospr1-decode b)))
@@ -323,20 +260,15 @@
           (print (cat "AOSPR1 app_id " (pi/pubrotationcert-app-id c) " rot_seq " (str (pi/pubrotationcert-rot-seq c))
                       " device_class " (str (pi/pubrotationcert-device-class c)) " lineage " (bc/bpk-hex (pi/pubrotationcert-lineage-id c))
                       " old_pin " (bc/bpk-hex (pi/pubrotationcert-old-pub-dig c)) " new_pin " (bc/bpk-hex (pi/pubrotationcert-new-pub-dig c)))) 0))))
-
   ;; Inspect an AOSUPD1 OTA update container (system slot + optional recovery slot) within partition cap.
   (def- inspect-aosupd1 ((b str) (cap i64)) -> i64 !io
     (let* ((lim (if (fx> cap 0) cap (len b))) (ur (bc/bpk-update-split b lim lim)))
       (if (res/err-p ur) (fail1 (res/err-err ur))
-        (let* ((sys-s (car (res/ok-val ur))) (rec-s (cdr (res/ok-val ur)))
-               (sf-r (bc/bpk-slot-split sys-s lim))
+        (let* ((sys-s (car (res/ok-val ur))) (rec-s (cdr (res/ok-val ur))) (sf-r (bc/bpk-slot-split sys-s lim))
                (rf-r (if (fx= (len rec-s) 0) (res/Ok nil) (let ((rr (bc/bpk-slot-split rec-s lim))) (if (res/err-p rr) (res/Err (res/err-err rr)) (res/Ok t))))))
-          (cond
-            ((res/err-p sf-r) (fail1 (res/err-err sf-r)))
-            ((res/err-p rf-r) (fail1 (res/err-err rf-r)))
-            (t (progn (print (cat "AOSUPD1 " (str (len b)) " B sys_slot " (str (len sys-s)) " B rec_slot " (str (len rec-s))
-                                  " B sys_aosu1 " (bc/bpk-hex (sha256 (bc/slotframe-aosu1-wire (res/ok-val sf-r)))))) 0)))))))
-
+          (cond ((res/err-p sf-r) (fail1 (res/err-err sf-r))) ((res/err-p rf-r) (fail1 (res/err-err rf-r)))
+                (t (progn (print (cat "AOSUPD1 " (str (len b)) " B sys_slot " (str (len sys-s)) " B rec_slot " (str (len rec-s))
+                                      " B sys_aosu1 " (bc/bpk-hex (sha256 (bc/slotframe-aosu1-wire (res/ok-val sf-r)))))) 0)))))))
   ;; Inspect a 160-byte AOSUF1 UnlockMeta envelope header (MAC verification requires hardware FK).
   (def- inspect-aosuf1 ((b str)) -> i64 !io
     (if (or (not (fx= (len b) 160)) (not (fx= (byte b 7) 1))) (fail1 "AOSUF1 invalid version or length (must be 160 B, ver 1)")
@@ -350,21 +282,16 @@
           (progn (print (cat "AOSUF1 160 B uuid " (bc/bpk-hex (sub b 8 24)) " gen " (str gen) " user_epoch " (str uep)
                              " fails " (str fails) "/" (str mf) " backoff " (str bms) ".." (str cms) "ms"
                              " enrolled " (str enr) " wipe " (str wipe) " argon2=" (str mk) "KiB/" (str ps) "p/" (str ln) "l (MAC unverified: requires hardware FK)")) 0)))))
-
   ;; Inspect an AOSKW1 T3-Wasm OPFS envelope header (AEAD verification requires origin WebCrypto seed).
   (def- inspect-aoskw1 ((b str)) -> i64 !io
     (if (or (fx< (len b) 44) (not (fx= (byte b 7) 1))) (fail1 "AOSKW1 invalid version or length (must be >= 44 B, ver 1)")
       (let ((gen (bc/bpk-rd-u64 b 8)))
         (if (or (fx< gen 1) (not (seq52-ok-p gen))) (fail1 "AOSKW1 wire generation out of 52-bit range (>= 1 required)")
           (progn (print (cat "AOSKW1 " (str (len b)) " B gen " (str gen) " nonce 12 B ct " (str (fx- (len b) 28)) " B (AEAD unverified: requires origin WebCrypto seed)")) 0)))))
-
   ;; Dispatch post-v1 artifact magic (AOSPR1, AOSUPD1, AOSUF1, AOSKW1); returns -1 if magic is not post-v1.
   (def inspect-postv1-bytes ((b str) (cap i64)) -> i64 !io
     (let ((m7 (if (fx>= (len b) 7) (sub b 0 7) "")))
-      (cond
-        ((equal m7 (cat "AOSPR1" (bc/bpk-u8 0))) (inspect-aospr1 b))
-        ((equal m7 "AOSUPD1") (inspect-aosupd1 b cap))
-        ((equal m7 (cat "AOSUF1" (bc/bpk-u8 0))) (inspect-aosuf1 b))
-        ((equal m7 (cat "AOSKW1" (bc/bpk-u8 0))) (inspect-aoskw1 b))
-        (t -1))))
+      (cond ((equal m7 (cat "AOSPR1" (bc/bpk-u8 0))) (inspect-aospr1 b)) ((equal m7 "AOSUPD1") (inspect-aosupd1 b cap))
+            ((equal m7 (cat "AOSUF1" (bc/bpk-u8 0))) (inspect-aosuf1 b)) ((equal m7 (cat "AOSKW1" (bc/bpk-u8 0))) (inspect-aoskw1 b))
+            (t -1))))
 )
