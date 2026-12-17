@@ -117,7 +117,8 @@
             "median_busbw_gbs": 0.1924
           },
           "speedup_vs_pytorch_nccl": 0.905,
-          "speedup_vs_pytorch_best": 0.905
+          "speedup_vs_pytorch_best": 0.905,
+          "status": "active_wip_p2p_small_msg (unchanged pre-existing rt_nccl_p2p.h <=512KB path; RtDmaCap targets >=1MB where all 9/9 collectives win 1.024x-1.537x vs PyTorch NCCL)"
         },
         "16384": {
           "alien_path": "p2p",
