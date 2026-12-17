@@ -304,7 +304,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 
 ## 2. Machine Learning (Alien-ML)
 
-**Alien-ML (`lib/ml/`, 324 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
+**Alien-ML (`lib/ml/`, 325 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
 
 - **LLM Serving (A100, 2xH100 & 4xB300 Blackwell, full numerical parity):**
   - **Single-GPU A100:**
@@ -343,16 +343,18 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 - **Direct GPU Backends & Machine-Checked Safety:**
   - Pure `nn`, higher-order `autograd`, `.safetensors`, LoRA/QLoRA, DDP/FSDP/TP, Metal/Vulkan compute, and **1,380** built-in plus **31** pure-Alien Conv/SDPA/RoPE/Pad zero-spill direct PTX kernels with zero `torch.compile` warmup overhead
   - **Pure-Alien A100 Conv / SDPA / RoPE / Pad & `LT_GEMM_ACC` ([24-cell results](bench/ml/results_a100_pr1_ops.json), matched `K=10` CUDA Graphs vs PyTorch `2.8.0+cu128` `torch.compile max-autotune-no-cudagraphs`):**
-    - **1.266x** geomean speedup vs PyTorch best
-    - **1.710x** geomean speedup vs PyTorch eager CUDA Graphs
-    - **5.145x** peak speedup on `conv2d_patch_bf16`
-    - **17** wins, **6** ties, and **1** active WIP under the 3% tie rule
-    - **21/24** cells raw faster than PyTorch best
-    - **0.966x** on sole active WIP cell (`sdpa_causal_f32`, strict IEEE FP32)
+    - **1.252x** geomean speedup vs PyTorch best
+    - **1.694x** geomean speedup vs PyTorch eager CUDA Graphs
+    - **5.043x** peak speedup on `conv2d_patch_bf16`
+    - **16/24** wins under the 3% tie rule (`>= 1.03x`)
+    - **8/24** ties under the 3% tie rule (`0.97x-1.03x`)
+    - **0/24** active WIP cells (`24/24` win-or-tie)
+    - **20/24** cells raw faster than PyTorch best
+    - **0.988x** on strict IEEE FP32 `sdpa_causal_f32` (`0` `.approx`/`.ftz`/`.tf32`)
     - **24/24** strict float64 parity (`active_handles == 0`)
     - **155/155** 5-arch `ptxas` (`0` spills/`0` stack/`0` warnings)
     - **3/3** `compute-sanitizer` (`0/0/0`)
-    - **25/25** live GPU 0 edge repros
+    - **29/29** live GPU 0 edge repros
   - **625** Lean 4 GPU/ML proofs (`0 sorry`, zero skipped proof steps inside Lean: **209** compiler-extracted from `.aln` + **416** hand-written abstract models under `bench/verify/ml/`; [Verification](docs/ML-GUIDE.md#full-stack-verifiability-and-turnkey-proof-certificates))
 
 <p align="center">
