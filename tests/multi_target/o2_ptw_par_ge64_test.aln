@@ -193,6 +193,14 @@
               (ck twin-ok (cat tag ": __pwf twin " tw " has 0 %gs:0x140 ownership probes") d-tw))
          (ck sl-ok (cat tag ": standalone s-loop is not wrapped with a twin") d-sl))))
 
+;; Find the symbol-header position of `needle` (`" <name"`) ending with `">:"` in `objdump -d` output, or -1.
+(def- find-sym-hdr ((s str) (needle str) (off i64)) -> i64
+  (let ((p (string-find s needle off)))
+    (if (fx< p 0) -1
+      (let ((nl (string-find s "\n" p)))
+        (if (and (fx> nl p) (equal (sub s (fx- nl 2) nl) ">:")) p
+          (find-sym-hdr s needle (fx+ p (len needle))))))))
+
 ;; Checks uncaught OOB backtrace accuracy, `--profile` call preservation, and >32-fn/chunk streaming parity.
 (def- check-bt-prof-stream ((alien str) (comp str) (dir str)) -> i64 (!io !fs-ro !fs !exec)
   (let* ((bt-p (join-path dir "bt_err.aln"))
@@ -215,6 +223,18 @@
          (btg-ok (and (not (fx= (at rbg 0) 0)) (s/contains ebg "at ptw-mid") (s/contains ebg "at ptw-outer")
                       (s/contains ebg "at bt-main") (not (s/contains ebg "at pad-fn-"))
                       (not (s/contains ebg "__pwf")) (not (s/contains ebg ".lambda"))))
+         (re (sh/which "readelf"))
+         (objd (sh/which "objdump"))
+         (has-cfi-tools (and (stringp re) (fx> (len re) 0) (stringp objd) (fx> (len objd) 0)))
+         (fr (if (and has-cfi-tools (fx= (at cbg 0) 0)) (sh/exec-cmd (list re "--debug-dump=frames-interp" bbg) "") (vec 1 "" "compile failed")))
+         (ds (if (and has-cfi-tools (fx= (at cbg 0) 0)) (sh/exec-cmd (list objd "-d" bbg) "") (vec 1 "" "compile failed")))
+         (pm-hdr (find-sym-hdr (at ds 1) " <ptw-mid.lambda" 0))
+         (pm-addr (if (fx>= pm-hdr 16) (sub (at ds 1) (fx- pm-hdr 16) pm-hdr) ""))
+         (fde-pos (if (fx> (len pm-addr) 0) (string-find (at fr 1) (cat "pc=" pm-addr "..") 0) -1))
+         (fde-end (if (fx>= fde-pos 0) (string-find (at fr 1) "\n\n" fde-pos) -1))
+         (pm-fde (if (fx>= fde-pos 0) (sub (at fr 1) fde-pos (if (fx>= fde-end 0) fde-end (len (at fr 1)))) ""))
+         (cfi-ok (and (fx= (at cbg 0) 0) (fx= (at fr 0) 0) (fx> (len pm-fde) 0)
+                      (s/contains pm-fde "rbp+16") (not (s/contains pm-fde "rbp+8"))))
          (bp (join-path dir "prof_o2"))
          (cp (sh/exec-cmd (list alien "--compiler" comp "-O2" "--profile" "--file" (join-path dir "inlined_full.aln") "--bin" bp) ""))
          (rp (if (fx= (at cp 0) 0) (sh/exec-cmd (list bp "--profile") "") (vec 1 "" (at cp 2))))
@@ -229,9 +249,11 @@
          (cs2 (sh/exec-cmd (list alien "--compiler" comp "-O2" "-g" "--file" sp "--bin" bs2) ""))
          (rs1 (if (fx= (at cs1 0) 0) (run-bin (list bs1)) (cons nil (at cs1 2))))
          (rs2 (if (fx= (at cs2 0) 0) (run-bin (list bs2)) (cons nil (at cs2 2))))
-         (objd (sh/which "objdump"))
          (f0 (fx+ (fx+ (ck bt-ok "backtrace -O2: exact ptw-mid/ptw-outer/bt-main frames (0 pad-fn-*/__pwf/.lambda)" eb)
-                       (ck btg-ok "backtrace -O2 -g: exact ptw-mid/ptw-outer/bt-main frames (0 pad-fn-*/__pwf/.lambda)" ebg))
+                       (fx+ (ck btg-ok "backtrace -O2 -g: exact ptw-mid/ptw-outer/bt-main frames (0 pad-fn-*/__pwf/.lambda)" ebg)
+                            (if has-cfi-tools
+                              (ck cfi-ok "backtrace -O2 -g: ptw-mid CRF cold-trap FDE has rbp+16 & 0 rbp+8" (cat pm-addr "\n" pm-fde))
+                              (progn (print "[SKIP] ptw-mid DWARF FDE check: readelf/objdump missing") 0))))
                   (fx+ (ck pr-ok "profile -O2 --profile: retains ptw-outer/ptw-mid/ptw-leaf counts" pe)
                        (ck (and (car rs1) (car rs2) (equal (cdr rs1) (cdr rs2)) (s/contains (cdr rs2) "|856,71,15|"))
                            "stream-loop (>32 fns/chunk, 600+ fns) + rs-mid__pwf/rs-outer__pwf (856,71,15) parity"

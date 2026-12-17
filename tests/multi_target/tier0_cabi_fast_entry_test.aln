@@ -265,6 +265,21 @@
       (let ((e (string-find dis "\n\n" p)))
         (if (fx< e 0) (sub dis p (len dis)) (sub dis p e))))))
 
+;; True when `sym` falls directly through into its adjacent TC-free leaf fast path `<xa_lf_fast_sym>` with zero TC/TLS touches.
+(def- leaf-fast-ok-p ((dis str) (sym str)) -> bool
+  (let* ((e-nd (cat "<" sym ">:"))
+         (f-nd (cat "<xa_lf_fast_" sym ">:"))
+         (ep (string-find dis e-nd 0))
+         (fp (if (fx>= ep 0) (string-find dis f-nd ep) -1))
+         (e (dis-section dis sym))
+         (f (dis-section dis (cat "xa_lf_fast_" sym))))
+    (and (fx>= ep 0) (fx> fp ep) (fx<= (fx- fp (fx+ ep (len e))) 24)
+         (fx> (len e) 0) (fx> (len f) 0)
+         (not (s/contains e "rt_lib_enter")) (not (s/contains e "%gs:")) (not (s/contains e "%r15"))
+         (not (s/contains e "\tjmp")) (not (s/contains e "\tret"))
+         (not (s/contains f "rt_lib_enter")) (not (s/contains f "%gs:")) (not (s/contains f "%r15"))
+         (s/contains f "\tret"))))
+
 ;; Run structural, cross-target `--verify-ir`, and 8-thread live C-host checks.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
   (let ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
@@ -318,22 +333,22 @@
                            (s/contains (dis-section d-gs "t0_memset") "<xa_cz_t0_memset_0>")
                            (s/contains (dis-section d-gs "t0_memeq") "<xa_cz_t0_memeq_0>")
                            (s/contains (dis-section d-gs "t0_crc32") "<xa_cz_t0_crc32_0>")
-                           (s/contains (dis-section d-gs "t0_ascii_valid") "<xa_cz_t0_ascii_valid_0>")
+                           (leaf-fast-ok-p d-gs "t0_ascii_valid")
                            (s/contains (dis-section d-gs "t0_cbytes_len") "<xa_cz_t0_cbytes_len_0>")
                            (s/contains (dis-section d-gs "t0_cstr_len") "<xa_cz_t0_cstr_len_0>")
-                           (s/contains (dis-section d-gs "t0_lit_byte") "<xa_cz_t0_lit_byte_0>"))
-                   "default %gs selects TC-free shallow/borrowed fast entry for byte_scan, small_copy, memset, memeq, crc32, ascii_valid, cbytes, cstr, lit_byte"
+                           (leaf-fast-ok-p d-gs "t0_lit_byte"))
+                   "default %gs selects TC-free leaf or shallow/borrowed fast entry for byte_scan, small_copy, memset, memeq, crc32, ascii_valid, cbytes, cstr, lit_byte"
                    "")
                  (chk (and (s/contains (dis-section d-r15 "t0_byte_scan") "<xa_cz_t0_byte_scan_0>")
                            (s/contains (dis-section d-r15 "t0_small_copy") "<xa_cz_t0_small_copy_0>")
                            (s/contains (dis-section d-r15 "t0_memset") "<xa_cz_t0_memset_0>")
                            (s/contains (dis-section d-r15 "t0_memeq") "<xa_cz_t0_memeq_0>")
                            (s/contains (dis-section d-r15 "t0_crc32") "<xa_cz_t0_crc32_0>")
-                           (s/contains (dis-section d-r15 "t0_ascii_valid") "<xa_cz_t0_ascii_valid_0>")
+                           (leaf-fast-ok-p d-r15 "t0_ascii_valid")
                            (s/contains (dis-section d-r15 "t0_cbytes_len") "<xa_cz_t0_cbytes_len_0>")
                            (s/contains (dis-section d-r15 "t0_cstr_len") "<xa_cz_t0_cstr_len_0>")
-                           (s/contains (dis-section d-r15 "t0_lit_byte") "<xa_cz_t0_lit_byte_0>"))
-                   "--lib-tc=r15 selects TC-free shallow/borrowed fast entry for byte_scan, small_copy, memset, memeq, crc32, ascii_valid, cbytes, cstr, lit_byte"
+                           (leaf-fast-ok-p d-r15 "t0_lit_byte"))
+                   "--lib-tc=r15 selects TC-free leaf or shallow/borrowed fast entry for byte_scan, small_copy, memset, memeq, crc32, ascii_valid, cbytes, cstr, lit_byte"
                    "")
                  (chk (let ((sw-gs (dis-section d-gs "rt_crc32c_sw"))
                             (raw-gs (dis-section d-gs "rt_crc32c_raw"))

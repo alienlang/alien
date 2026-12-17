@@ -2542,10 +2542,8 @@
                 (xa-be-x64-crf-all-tail-p (cdr (xa-be-x64-crf-match-epi (cdr xs) saves)) saves))))
         (t (xa-be-x64-crf-all-tail-p (cdr xs) saves))))))
 
-;; Rewrite the validated IR replacing the rbp prologue and every matched epilogue with push/pop / sub-rsp.
-;; When `pad-traps` is true (zero returning calls, even push count), emit `(12 4 8)` immediately before each cold
-;; noreturn trap `call` so SysV 16-byte stack alignment holds at every call with zero hot-path overhead.
-;; When `tail-opt` is true (`kept == nil` and every returning call is a tail call), emit `(7 tgt)` with no stack pad.
+;; Rewrite validated IR replacing rbp prologue/epilogues with push/pop (or tail jmp); on `pad-traps` cold noreturn
+;; traps after prologue, unwind `epi-rev` and push a minimal `rbp` frame for 16B stack alignment and exact backtraces.
 (def- xa-be-x64-crf-rewrite (xs saves pro-rev epi-rev pad-traps tail-opt done-pro acc)
   (cond
     ((null xs) (reverse acc))
@@ -2560,9 +2558,10 @@
      (let ((em (xa-be-x64-crf-match-epi xs saves)))
        (xa-be-x64-crf-rewrite (cdr em) saves pro-rev epi-rev pad-traps tail-opt done-pro
          (cons '(21) (append epi-rev acc)))))
-    ((and pad-traps (fx= (car (car xs)) 9) (xa-be-x64-noreturn-rt-p (nth 1 (car xs))))
+    ((and pad-traps done-pro (fx= (car (car xs)) 9) (xa-be-x64-noreturn-rt-p (nth 1 (car xs)))
+          (not (and (pairp acc) (fx= (car (car acc)) 9) (xa-be-x64-noreturn-rt-p (nth 1 (car acc))))))
      (xa-be-x64-crf-rewrite (cdr xs) saves pro-rev epi-rev pad-traps tail-opt done-pro
-       (cons (car xs) (cons '(12 4 8) acc))))
+       (cons (car xs) (cons '(1 5 4) (cons '(18 5) (append epi-rev acc))))))
     (t (xa-be-x64-crf-rewrite (cdr xs) saves pro-rev epi-rev pad-traps tail-opt done-pro (cons (car xs) acc)))))
 
 ;; Build a map from label -> remaining instruction tail for O(1) dead-register checks at branch targets.
