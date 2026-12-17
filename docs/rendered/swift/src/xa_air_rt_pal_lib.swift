@@ -78,7 +78,12 @@ private func xaAirRtPalLibLifecycleState() -> Any? {
                                 ]
                             ]
                         ],
-                        ["$x4", ["i64->ptr", ["+", "dst", "i"]], 0, 0]
+                        [
+                            "if",
+                            ["==", "i", 0],
+                            ["store", "i64", ["i64->ptr", "dst"], 0, 0],
+                            ["$x4", ["i64->ptr", ["+", "dst", "i"]], 0, 0]
+                        ]
                     ]
                 ]
             ]
@@ -946,7 +951,7 @@ private func xaAirRtPalLibInitAndAttach() -> Any? {
                                                     "progn",
                                                     ["$x48", ["sym-addr", "rt_const_frozen"], 0, 1],
                                                     ["$x48", ["sym-addr", "rt_multicore_active"], 0, 1],
-                                                    ["store", "i8", ["i64->ptr", ["sym-addr", "rt_lib_init_errbuf"]], 0, ["trunc", "i8", 0]],
+                                                    ["store", "i64", ["i64->ptr", ["sym-addr", "rt_lib_init_errbuf"]], 0, 0],
                                                     ["$x48", "ist", 0, 1]
                                                 ],
                                                 ["$x48", "ist", 0, ["if", ["==", "rc", -4], 0, "rc"]]

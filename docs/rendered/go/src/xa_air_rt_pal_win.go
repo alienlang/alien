@@ -4079,10 +4079,10 @@ func xaAirRtPalWinInitAndAttach() any {
 			},
 			[]any{
 				alSym("store"),
-				alSym("i8"),
+				alSym("i64"),
 				[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_lib_init_errbuf"}},
 				0,
-				[]any{alSym("trunc"), alSym("i8"), 0},
+				0,
 			},
 			[]any{
 				alSym("store-rel"),

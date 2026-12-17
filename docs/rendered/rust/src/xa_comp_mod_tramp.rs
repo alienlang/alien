@@ -2991,7 +2991,6 @@ fn xa_ffi_cstr_emit_tramp(c_sym: Val, flbl: Val, params: Val, ret_ty: Val, tc_r1
             vec![16, 10, "rt_lib_err_active"],
             vec![25, 11, 10],
             vec![16, 10, "rt_lib_init_errbuf"],
-            vec![31, 10, 255],
             vec![25, 11, 10]
         ],
         None

@@ -9864,7 +9864,6 @@
                (cons (list 16 10 "rt_lib_err_active"))
                (cons (list 25 11 10))
                (cons (list 16 10 "rt_lib_init_errbuf"))
-               (cons (list 31 10 255))
                (cons (list 25 11 10))))
          (g1 (cons (list 5 "ne" l-slow) (xa-be-x64-leaf-chk-args-td eps win64-p g0)))
          (g2 (xa-be-x64-leaf-tag-args-td eps 0 0 0 win64-p g1)))
@@ -71475,7 +71474,9 @@
                   ($x13 (zext i64 b) (break))
                   (store i8 (i64->ptr (+ dst i)) 0 b)
                   (set! i (+ i 1)))))
-            ($x4 (i64->ptr (+ dst i)) 0 0)))))
+            (if (== i 0)
+              (store i64 (i64->ptr dst) 0 0)
+              ($x4 (i64->ptr (+ dst i)) 0 0))))))
     (routine "rt_lib_free_perm_slabs" ()
       ->
       ()
@@ -71855,7 +71856,7 @@
                         (progn
                         ($x48 (sym-addr "rt_const_frozen") 0 1)
                         ($x48 (sym-addr "rt_multicore_active") 0 1)
-                        (store i8 (i64->ptr (sym-addr "rt_lib_init_errbuf")) 0 (trunc i8 0))
+                        (store i64 (i64->ptr (sym-addr "rt_lib_init_errbuf")) 0 0)
                         ($x48 ist 0 1))
                         ($x48 ist 0 (if (== rc -4) 0 rc)))
                       (call-void "rt_lib_lock_release")
@@ -74941,7 +74942,7 @@
         (store i64 (i64->ptr (sym-addr "rt_lib_tc_key")) 0 tidx))
       (store-rel i64 (i64->ptr (sym-addr "rt_const_frozen")) 0 1)
       (store-rel i64 (i64->ptr (sym-addr "rt_multicore_active")) 0 1)
-      (store i8 (i64->ptr (sym-addr "rt_lib_init_errbuf")) 0 (trunc i8 0))
+      (store i64 (i64->ptr (sym-addr "rt_lib_init_errbuf")) 0 0)
       (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 1)
       (ret 0))
     (routine "rt_lib_init" ()
@@ -253273,7 +253274,6 @@ AJ U2 ^ !AJ0 #SA
                (cons (list 16 0 "rt_lib_err_active"))
                (cons (list 25 11 0))
                (cons (list 16 10 "rt_lib_init_errbuf"))
-               (cons (list 31 10 255))
                (cons (list 25 11 10))
                (cons (list 5 "ne" l-slow))))
          (g2 (cond
@@ -253281,7 +253281,7 @@ AJ U2 ^ !AJ0 #SA
                ((not (null stk-cls)) (xa-be-x64-leaf-tag-cls stk-cls tags win64-p g1))
                (t (xa-be-x64-leaf-tag-args-td eps 0 0 0 win64-p g1)))))
     (if (equal (car slow0) (list 0 c-sym))
-      (xa-rev-prepend g2 (cons (list 51) (xa-append-fast (vec-ref cl 1) (cons (list 51) (cons (list 0 l-slow) (cdr slow0))))))
+      (xa-rev-prepend g2 (xa-append-fast (vec-ref cl 1) (cons (list 51) (cons (list 0 l-slow) (cdr slow0)))))
       (error (cat "xa-be-x64-leaf-emit-tramp3: general trampoline must start at its C symbol: " c-sym)))))
 
 ;; The reversed entry-check stream rcode with every check's final `or r11, rax` / `or r11, r9` (each check's result is
@@ -253520,11 +253520,11 @@ AJ U2 ^ !AJ0 #SA
       (let* ((c-sym (xa-ffi-exp-c-sym d)) (l-slow (xa-be-leaf-slow-lbl c-sym))
              (slow0 (xa-be-x64-emit-export-c-tramp-sysv-v2-err c-sym flbl (xa-ffi-exp-params d)
                       (str (xa-ffi-exp-ret d)) (xa-tgt-tc-r15-p td0) (xa-ffi-exp-on-error d)))
-             (g1 (list (list 5 "ne" l-slow) '(25 11 10) '(31 10 255) '(16 10 "rt_lib_init_errbuf")
+             (g1 (list (list 5 "ne" l-slow) '(25 11 10) '(16 10 "rt_lib_init_errbuf")
                        '(25 11 0) '(16 0 "rt_lib_err_active") '(33 11 1) '(16 11 "rt_lib_init_state") '(51) (list 0 c-sym)))
              (fast (xa-be-x64-leaf-zc-fast-body c-sym (car m) (cdr m))))
         (if (equal (car slow0) (list 0 c-sym))
-          (xa-rev-prepend g1 (cons '(51) (xa-append-fast fast (cons '(51) (cons (list 0 l-slow) (cdr slow0))))))
+          (xa-rev-prepend g1 (xa-append-fast fast (cons '(51) (cons (list 0 l-slow) (cdr slow0)))))
           (error (cat "xa-be-x64-leaf-zc-tramp-try: general trampoline must start at its C symbol: " c-sym)))))))
 
 ;;; src/xa_be_leaf_mir.aln -- Wave 4A-1 Part B independent leaf MIR verifier (docs/ALIEN-LEAF-CABI-DESIGN.md
@@ -455996,7 +455996,7 @@ AJ U2 ^ !AJ0 #SA
          (g0 (xa-rev-prepend
                (list (list 0 c-sym) (list 16 11 "rt_lib_init_state") (list 33 11 1)
                      (list 16 10 "rt_lib_err_active") (list 25 11 10)
-                     (list 16 10 "rt_lib_init_errbuf") (list 31 10 255) (list 25 11 10))
+                     (list 16 10 "rt_lib_init_errbuf") (list 25 11 10))
                nil))
          (g1 (xa-ffi-cstr-arg-chks params 0 l-slow c-sym (cons (list 5 "ne" l-slow) g0)))
          (g1b (xa-ffi-cstr-save-args ng one-cstr 0 (cons (list 12 4 w) g1)))
