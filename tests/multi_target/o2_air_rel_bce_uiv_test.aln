@@ -350,6 +350,32 @@
                (progn (print (cat "[SKIP] alien-eval parity: " (cat ev " not found"))) 0))))
     (fx+ fa (fx+ fwn (fx+ fwb fe)))))
 
+;; Verifies `xa-air-r1-sole-entries` excludes `(attrs handler)` blocks while preserving non-handler loop-header folds.
+(def- check-r1-sole-handler () -> i64 (!io !fs-ro !exec)
+  (let ((st (env-or "SELFTEST_COMPILER" "build/alien-compiler-selftest")))
+    (if (not (sh/exec-p st))
+      (progn (print (cat "[SKIP] r1 sole-entry handler regression: " (cat st " not found"))) 0)
+      (let* ((neg-ir (cat "(air-module m (func f ((x i64)) -> (i64) "
+                          "(attrs (effects read write alloc move hp trap) loop-opt) "
+                          "(block entry ((x i64)) (= (sx i64) (l.sar x (i 3))) (= (sh i64) (l.shl sx (i 3))) "
+                          "(= (c b1) (l.lt sx (i 10))) (h.catch.enter (blk h)) (br c h ex)) "
+                          "(block h () (attrs handler) (= (a i64) (l.add sh (i 8))) (= (r i64) (l.sar a (i 3))) (ret r)) "
+                          "(block ex () (h.catch.exit) (ret sx))))"))
+             (pos-ir (cat "(air-module m (func f ((x i64) (n i64)) -> (i64) (attrs (effects read) loop-opt) "
+                          "(block entry ((x i64) (n i64)) (= (sx i64) (l.sar x (i 3))) (= (sh i64) (l.shl sx (i 3))) "
+                          "(= (c b1) (l.lt sx (i 10))) (br c (hdr n) ex)) "
+                          "(block hdr ((k i64)) (= (a i64) (l.add sh (i 8))) (= (r i64) (l.sar a (i 3))) "
+                          "(= (k1 i64) (l.sub k (i 1))) (= (d b1) (l.gt k1 (i 0))) (br d (hdr k1) (done r))) "
+                          "(block done ((rv i64)) (ret rv)) (block ex () (ret sx))))"))
+             (rn (sh/exec-cmd (list st "--call" "xa-air-opt-r1-sar3-text" "--args" (cat "(\"" neg-ir "\")")) ""))
+             (rp (sh/exec-cmd (list st "--call" "xa-air-opt-r1-sar3-text" "--args" (cat "(\"" pos-ir "\")")) ""))
+             (on (at rn 1)) (op (at rp 1))
+             (neg-ok (and (fx= (at rn 0) 0) (s/contains on "(l.add sh (i 8))") (s/contains on "(l.sar a (i 3))")
+                          (not (s/contains on "(l.add sx (i 1))"))))
+             (pos-ok (and (fx= (at rp 0) 0) (s/contains op "(l.add sx (i 1))") (not (s/contains op "(l.shl sx (i 3))")))))
+        (fx+ (ck neg-ok "AIR-L: xa-air-r1-sole-entries excludes (attrs handler) block from br-only < facts" (cat on (at rn 2)))
+             (ck pos-ok "AIR-L: xa-air-r1-sole-entries still folds non-handler sole-entry loop header" (cat op (at rp 2))))))))
+
 ;; CLI entrypoint.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((args (cli-args))
@@ -365,7 +391,8 @@
     (write-file pure-p (pure-src))
     (let* ((r1 (check-x64 alien comp irv dir full-p pure-p))
            (f2 (check-other alien comp ev dir full-p pure-p (cdr r1)))
-           (fails (fx+ (car r1) f2)))
+           (f3 (check-r1-sole-handler))
+           (fails (fx+ (fx+ (car r1) f2) f3)))
       (if own (sh/rm-rf dir) nil)
       (if (fx= fails 0)
         (progn (print "[OK] o2_air_rel_bce_uiv_test: ALL PASSED") 0)

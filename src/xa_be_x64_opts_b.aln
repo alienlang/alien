@@ -2552,16 +2552,16 @@
        (xa-be-x64-crf-rewrite (cdr pm) saves pro-rev epi-rev pad-traps tail-opt t (append pro-rev acc))))
     ((and tail-opt (fx= (car (car xs)) 9) (not (xa-be-x64-noreturn-rt-p (nth 1 (car xs)))))
      (let ((em (xa-be-x64-crf-match-epi (cdr xs) saves)))
-       (xa-be-x64-crf-rewrite (cdr em) saves pro-rev epi-rev pad-traps tail-opt done-pro
-         (cons (list 7 (nth 1 (car xs))) acc))))
+       (xa-be-x64-crf-rewrite (cdr em) saves pro-rev epi-rev pad-traps tail-opt done-pro (cons (list 7 (nth 1 (car xs))) acc))))
     ((let ((em (xa-be-x64-crf-match-epi xs saves))) (not (null em)))
      (let ((em (xa-be-x64-crf-match-epi xs saves)))
-       (xa-be-x64-crf-rewrite (cdr em) saves pro-rev epi-rev pad-traps tail-opt done-pro
-         (cons '(21) (append epi-rev acc)))))
+       (xa-be-x64-crf-rewrite (cdr em) saves pro-rev epi-rev pad-traps tail-opt done-pro (cons '(21) (append epi-rev acc)))))
     ((and pad-traps done-pro (fx= (car (car xs)) 9) (xa-be-x64-noreturn-rt-p (nth 1 (car xs)))
           (not (and (pairp acc) (fx= (car (car acc)) 9) (xa-be-x64-noreturn-rt-p (nth 1 (car acc))))))
-     (xa-be-x64-crf-rewrite (cdr xs) saves pro-rev epi-rev pad-traps tail-opt done-pro
-       (cons (car xs) (cons '(1 5 4) (cons '(18 5) (append epi-rev acc))))))
+     (let ((nx (if (and (pairp (cdr xs)) (equal (cadr xs) '(75))) (cddr xs) (cdr xs))))
+       (if (and (pairp nx) (fx= (car (car nx)) 0) (pairp (cdr nx)) (equal (cadr nx) (car xs)))
+         (xa-be-x64-crf-rewrite nx saves pro-rev epi-rev pad-traps tail-opt done-pro acc)
+         (xa-be-x64-crf-rewrite (cdr xs) saves pro-rev epi-rev pad-traps tail-opt done-pro (cons (car xs) (cons '(1 5 4) (cons '(18 5) (append epi-rev acc))))))))
     (t (xa-be-x64-crf-rewrite (cdr xs) saves pro-rev epi-rev pad-traps tail-opt done-pro (cons (car xs) acc)))))
 
 ;; Build a map from label -> remaining instruction tail for O(1) dead-register checks at branch targets.
