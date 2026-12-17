@@ -604,8 +604,8 @@
           (if (and sz cnt) (cons (car cnt) (car sz)) nil))
         (s2-sec-count-and-size (cdr secs) target-id)))))
 
-;; Compile the wasm32 --lib driver as plain, --wasm-strip (debug-only), --wasm-compact (outlined, no ICF),
-;; and --wasm-strip --wasm-compact (release build with 2-pass ICF gated on compact+strip in xa_be_wasm.aln).
+;; Compile the wasm32 --lib driver as plain, --wasm-strip (debug-only), --wasm-compact (outlined + 2-pass ICF),
+;; and --wasm-strip --wasm-compact (release build with non-custom parity vs --wasm-compact and custom name stripped).
 (def- s2-build-wasm32 ((base str)) -> (tuple str str str str) (!fs !fs-ro !exec)
   (let* ((dir (cat base "/s2_wasm")) (_m (sys-exec (list "mkdir" "-p" dir) ""))
          (aln (cat dir "/driver.aln")) (wasm (cat dir "/driver.wasm"))
@@ -631,23 +631,36 @@
          (_okr (if (fx= (at rel 0) 0) t (error (cat "s2 wasm32 --wasm-strip --wasm-compact compile failed: " (at rel 2))))))
     (vec wasm stripped compact relbin)))
 
-;; Verify --wasm-strip --wasm-compact drops debug sections AND proves 2-pass ICF folded functions vs --wasm-compact alone.
+;; Keep only non-custom sections (id != 0) from parsed section list `secs`.
+(def- s2-non-custom ((secs (list str)) (acc (list str))) -> (list str)
+  (if (null secs) (reverse acc)
+    (let ((s (car secs)))
+      (s2-non-custom (cdr secs) (if (fx= (byte s 0) 0) acc (cons s acc))))))
+
+;; Verify --wasm-strip --wasm-compact drops custom/debug sections, keeps exact non-custom byte parity with
+;; --wasm-compact, and proves compact+ICF shrinks code & total binary size vs --wasm-strip alone.
 (def- s2-check-compact-icf ((plain str) (stripped str) (compact str) (rel str) (tal Tally)) -> Tally !io
-  (let* ((cs (s2-sections compact 8 nil))
+  (let* ((ss (s2-sections stripped 8 nil))
+         (cs (s2-sections compact 8 nil))
          (rs (s2-sections rel 8 nil))
+         (sfn (if ss (s2-sec-count-and-size ss 3) nil))
+         (scode (if ss (s2-sec-count-and-size ss 10) nil))
          (cfn (if cs (s2-sec-count-and-size cs 3) nil))
          (ccode (if cs (s2-sec-count-and-size cs 10) nil))
          (rfn (if rs (s2-sec-count-and-size rs 3) nil))
          (rcode (if rs (s2-sec-count-and-size rs 10) nil))
-         (ok (and (not (null cs)) (not (null rs))
+         (ok (and (not (null ss)) (not (null cs)) (not (null rs))
+                  (not (null sfn)) (not (null scode))
                   (not (null cfn)) (not (null ccode)) (not (null rfn)) (not (null rcode))
                   (equal (sub plain 0 8) (sub rel 0 8))
                   (s2-no-debug? rs)
+                  (equal (s2-non-custom cs nil) (s2-non-custom rs nil))
                   (fx< (len rel) (len compact))
                   (fx< (len rel) (len stripped))
                   (fx= (car rfn) (car rcode))
-                  (fx< (car rfn) (car cfn))
-                  (fx< (cdr rcode) (cdr ccode)))))
+                  (fx= (car rfn) (car cfn))
+                  (fx= (cdr rcode) (cdr ccode))
+                  (fx< (cdr rcode) (cdr scode)))))
     (tally-add tal ok "s2-wasm-compact-icf")))
 
 ;; Run the natively stripped driver's 200 wasm32 trials in Node.

@@ -153,8 +153,8 @@
     "  (print (sweep-i ia ib ks 0 \"\")) (print (sweep-i ia ib ks 1 \"\")) (print (sweep-i ia ib ks 3 \"\"))\n"
     "  (print (edge-f)) (print (edge-i)))\n"))
 
-;; Conditional-store corpus (review rp11c1): a map whose store runs only under an in-loop condition must stay scalar,
-;; so lanes the condition skips keep their old `dst` values (`-O1 == -O2` on every target, swept over trip counts).
+;; Conditional-store & early-exit corpus: a map whose store runs only under an in-loop condition or whose body can
+;; return early must stay scalar so skipped or post-exit lanes keep their old `dst` values (`-O1 == -O2` on every target).
 (def- corpus-cond () -> str
   (cat
     "(def cond-clamp-f64-join ((dst !f64-vec) (a f64-vec) (lo f64) (hi f64) (i i64) (n i64)) -> !f64-vec\n"
@@ -169,14 +169,30 @@
     "  (if (fx>= i n) dst\n"
     "    (let ((x (f64-vec-ref a i)))\n"
     "      (cond-add-f64 (if (f64> x 0.0) (f64-vec-set dst i (f64+ x (f64-vec-ref b i))) dst) a b (fx+ i 1) n))))\n"
+    "(def i32-minc-early ((dst !i32-vec) (a i32-vec) (c i64) (i i64) (n i64)) -> !i32-vec\n"
+    "  (if (fx< i n)\n"
+    "    (let ((x (i32-vec-ref a i)))\n"
+    "      (if (fx= x 777) dst\n"
+    "        (i32-minc-early (i32-vec-set dst i (if (fx< x c) x c)) a c (fx+ i 1) n)))\n"
+    "    dst))\n"
+    "(def i32-maxm-early ((dst !i32-vec) (a i32-vec) (b i32-vec) (i i64) (n i64)) -> !i32-vec\n"
+    "  (if (fx< i n)\n"
+    "    (let ((x (i32-vec-ref a i)) (y (i32-vec-ref b i)))\n"
+    "      (if (fx= x 777) dst\n"
+    "        (i32-maxm-early (i32-vec-set dst i (if (fx> x y) x y)) a b (fx+ i 1) n)))\n"
+    "    dst))\n"
     "(def- cf64-l ((v f64-vec) (i i64) (acc (list any))) -> (list any)\n"
     "  (if (fx< i (f64-vec-len v)) (cf64-l v (fx+ i 1) (cons (f64->bits (f64-vec-ref v i)) acc)) (reverse acc)))\n"
     "(def- cf32-l ((v f32-vec) (i i64) (acc (list any))) -> (list any)\n"
     "  (if (fx< i (f32-vec-len v)) (cf32-l v (fx+ i 1) (cons (f64->bits (f32-vec-ref v i)) acc)) (reverse acc)))\n"
+    "(def- ci32-ck ((v i32-vec) (i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx< i n) (ci32-ck v (fx+ i 1) n (fxxor (fx* (fxand acc 1048575) 31) (i32-vec-ref v i))) acc))\n"
     "(def- cfill ((v !f64-vec) (i i64) (n i64)) -> !f64-vec\n"
     "  (if (fx< i n) (cfill (f64-vec-set v i (f64* (f64 (fx- (fxand (fx* i 7) 15) 7)) 0.75)) (fx+ i 1) n) v))\n"
     "(def- cfill32 ((v !f32-vec) (i i64) (n i64)) -> !f32-vec\n"
     "  (if (fx< i n) (cfill32 (f32-vec-set v i (f64* (f64 (fx- (fxand (fx* i 5) 15) 8)) 0.5)) (fx+ i 1) n) v))\n"
+    "(def- cfilli ((v !i32-vec) (i i64) (n i64) (m i64)) -> !i32-vec\n"
+    "  (if (fx< i n) (cfilli (i32-vec-set v i (fx- (fx* (fxand (fx* i 11) 63) m) 100)) (fx+ i 1) n m) v))\n"
     "(def- csweep ((a f64-vec) (s f32-vec) (b f64-vec) (ks (list i64)) (i0 i64)) -> i64 !io\n"
     "  (if (null ks) 0\n"
     "    (let ((n (car ks)))\n"
@@ -184,12 +200,23 @@
     "      (print (list n i0 (cf32-l (cond-clamp-f32-join (f32-vec-make 70 99.0) s 0.0 3.0 i0 n) 0 nil)))\n"
     "      (print (list n i0 (cf64-l (cond-add-f64 (f64-vec-make 70 99.0) a b i0 n) 0 nil)))\n"
     "      (csweep a s b (cdr ks) i0))))\n"
+    "(def- esweep ((ia i32-vec) (ib i32-vec) (ps (list i64))) -> i64 !io\n"
+    "  (if (null ps) 0\n"
+    "    (let* ((p (car ps))\n"
+    "           (a2 (if (fx< p 200) (i32-vec-set ia p 777) ia))\n"
+    "           (r1 (i32-minc-early (i32-vec-make 200 -9999) a2 50 0 200))\n"
+    "           (r2 (i32-maxm-early (i32-vec-make 200 -9999) a2 ib 0 200)))\n"
+    "      (print (list 'early p (ci32-ck r1 0 200 0) (ci32-ck r2 0 200 0)\n"
+    "                   (if (fx< p 200) (i32-vec-ref r1 p) -1) (if (fx< p 199) (i32-vec-ref r2 (fx+ p 1)) -1)))\n"
+    "      (esweep ia ib (cdr ps)))))\n"
     "(let* ((t0 (f64-vec-set (f64-vec-set (f64-vec-make 70 99.0) 0 -5.0) 1 5.0))\n"
     "       (r0 (cond-clamp-f64-join (f64-vec-make 70 99.0) t0 0.0 3.0 0 2))\n"
     "       (a (cfill (f64-vec-make 70 0.0) 0 70)) (s (cfill32 (f32-vec-make 70 0.0) 0 70))\n"
-    "       (b (cfill (f64-vec-make 70 0.0) 3 70)) (ks (list 0 1 2 3 4 5 7 8 9 16 17 63 64 65 70)))\n"
+    "       (b (cfill (f64-vec-make 70 0.0) 3 70)) (ks (list 0 1 2 3 4 5 7 8 9 16 17 63 64 65 70))\n"
+    "       (ia (cfilli (i32-vec-make 200 0) 0 200 5)) (ib (cfilli (i32-vec-make 200 0) 0 200 7))\n"
+    "       (ps (list 0 1 2 3 4 5 7 8 9 15 16 17 31 32 33 63 64 65 99 100 127 128 198 199 200)))\n"
     "  (print (list 'trigger (f64-vec-ref r0 0) (f64-vec-ref r0 1)))\n"
-    "  (csweep a s b ks 0) (csweep a s b ks 1))\n"))
+    "  (csweep a s b ks 0) (csweep a s b ks 1) (esweep ia ib ps))\n"))
 
 ;; Conditional-store parity: x86-64 -O1 baseline (with the exact review trigger value), then x86-64 -O2, AArch64
 ;; -O1/-O2 (qemu-aarch64) and wasm32-wasi -O1/-O2 (node), each against that baseline.
@@ -202,7 +229,9 @@
                "cond-store x86-64 -O1 baseline keeps dst[0] = 99.0"))
          (air-f (join-path work "cond_o2.air"))
          (ea (sh/exec-cmd (list alien "--file" src "-O2" "--emit-air-l" "--out" air-f) ""))
-         (fs (if (fx= (vec-ref ea 0) 0) (check-scalar (read-file air-f) (list "cond-clamp-f64-join" "cond-clamp-f32-join" "cond-add-f64") 0)
+         (fs (if (fx= (vec-ref ea 0) 0)
+               (check-scalar (read-file air-f)
+                 (list "cond-clamp-f64-join" "cond-clamp-f32-join" "cond-add-f64" "i32-minc-early" "i32-maxm-early") 0)
                (report nil (cat "cond-store --emit-air-l: " (vec-ref ea 2)))))
          (f1 (cmp-run "cond-store x86-64 -O2 == -O1"
                (build-and-run alien src (join-path work "cond_o2") (list "-O2" "--out-elf") nil) base))

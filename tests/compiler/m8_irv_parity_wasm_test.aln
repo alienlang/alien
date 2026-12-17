@@ -78,21 +78,37 @@
                      (cat "rc=" (str (vec-ref rnat 0)) " err=" (vec-ref rnat 2)))))
     (fx+ f1 f2)))
 
-;; Verify Wasm32 R5 decode-only symbol isolation and no-HW fallback parity for x86-64-only modes 13..17.
+;; Verify Wasm32 R5 decode-only symbol isolation, no-HW fallback parity, and per-mode OOB argument validation for modes 13..17.
 (def- check-r5-noop-isolation ((alien str) (tdir str) (node (or str nil))) -> i64 (!io !fs !exec !try)
   (let* ((fp (sh/path-join tdir "r5_noop.aln"))
          (src (string-join
                 (list
-                  "(def xa-cli-main () -> i64 !io"
+                  "(def- chk-err ((f fn)) -> str !try"
+                  "  (let ((r (xa-try f))) (if (eq (vec-ref r 0) 'err) (if (fx>= (string-find (vec-ref r 1) \"Index out of bounds\" 0) 0) \"OOB\" (vec-ref r 1)) \"OK\")))"
+                  "(def xa-cli-main () -> i64 (!io !try)"
                   "  (let* ((orig (u8-vec-set (u8-vec-make 64 0) 56 77))"
+                  "         (sh13 (u8-vec-set (u8-vec-make 328 0) 320 55))"
+                  "         (d13b (u8-vec-png-unfilter-row 13 0 sh13 288 \"01234567\" 8 (u8-vec-make 16384 0) 0 0))"
                   "         (d13 (u8-vec-png-unfilter-row 13 0 (u8-vec-set (u8-vec-make 328 0) 320 99) 288 \"01234567\" 8 (u8-vec-make 16384 0) 0 0))"
                   "         (d14 (u8-vec-png-unfilter-row 14 0 (u8-vec-set (u8-vec-make 64 0) 56 99) 0 (i32-vec-make 4 0) 0 (u8-vec-make 4096 0) 0 4))"
                   "         (d15 (u8-vec-png-unfilter-row 15 0 orig 16 (u8-vec-make 128 0) 0 (u8-vec-make 6144 0) 0 1))"
                   "         (d16 (u8-vec-png-unfilter-row 16 0 (u8-vec-set (u8-vec-set (u8-vec-make 512 0) 432 99) 440 88) 16 (u8-vec-make 16 0) 16 (u8-vec-make 19456 0) 384 1))"
-                  "         (d17 (u8-vec-png-unfilter-row 17 0 (u8-vec-set (u8-vec-make 128 0) 72 99) 0 \"0123456789abcdef\" 16 (u8-vec-make 128 0) 0 0)))"
-                  "    (print (cat \"R5NOOP:\" (str (u8-vec-ref orig 56)) \":\" (str (u8-vec-ref d13 320)) \":\" (str (u8-vec-ref d14 56)) \":\""
+                  "         (d17 (u8-vec-png-unfilter-row 17 0 (u8-vec-set (u8-vec-make 128 0) 72 99) 0 \"0123456789abcdef\" 16 (u8-vec-make 128 0) 0 0))"
+                  "         (e13 (chk-err (lambda () (u8-vec-png-unfilter-row 13 1 (u8-vec-make 328 0) 288 \"01234567\" 8 (u8-vec-make 16384 0) 0 0))))"
+                  "         (e13p (chk-err (lambda () (u8-vec-png-unfilter-row 13 0 (u8-vec-make 328 0) 288 \"01234567\" 8 (u8-vec-make 64 0) 0 0))))"
+                  "         (e14 (chk-err (lambda () (u8-vec-png-unfilter-row 14 0 (u8-vec-make 64 0) 1 (i32-vec-make 4 0) 0 (u8-vec-make 4096 0) 0 4))))"
+                  "         (e14p (chk-err (lambda () (u8-vec-png-unfilter-row 14 0 (u8-vec-make 64 0) 0 (i32-vec-make 4 0) 0 (u8-vec-make 64 0) 0 4))))"
+                  "         (e15 (chk-err (lambda () (u8-vec-png-unfilter-row 15 2 (u8-vec-make 64 0) 16 (u8-vec-make 128 0) 0 (u8-vec-make 6144 0) 0 1))))"
+                  "         (e15p (chk-err (lambda () (u8-vec-png-unfilter-row 15 0 (u8-vec-make 64 0) 16 (u8-vec-make 128 0) 0 (u8-vec-make 64 0) 0 1))))"
+                  "         (e16 (chk-err (lambda () (u8-vec-png-unfilter-row 16 10 (u8-vec-make 512 0) 16 (u8-vec-make 16 0) 16 (u8-vec-make 19456 0) 384 1))))"
+                  "         (e16p (chk-err (lambda () (u8-vec-png-unfilter-row 16 0 (u8-vec-make 512 0) 16 (u8-vec-make 16 0) 16 (u8-vec-make 64 0) 384 1))))"
+                  "         (e17 (chk-err (lambda () (u8-vec-png-unfilter-row 17 0 (u8-vec-make 128 0) 0 \"01234567\" 8 (u8-vec-make 128 0) 0 0))))"
+                  "         (e17p (chk-err (lambda () (u8-vec-png-unfilter-row 17 0 (u8-vec-make 128 0) 0 \"0123456789abcdef\" 16 (u8-vec-make 128 0) 129 0)))))"
+                  "    (print (cat \"R5NOOP:\" (str (u8-vec-ref orig 56)) \":\" (str (u8-vec-ref sh13 320)) \":\" (str (u8-vec-ref d13b 320)) \":\""
+                  "                (str (u8-vec-ref d13 320)) \":\" (str (u8-vec-ref d14 56)) \":\""
                   "                (str (u8-vec-ref d15 56)) \":\" (str (u8-vec-ref d15 60)) \":\" (str (u8-vec-ref d16 432)) \":\""
-                  "                (str (u8-vec-ref d16 440)) \":\" (str (u8-vec-ref d17 72)))) 0))")
+                  "                (str (u8-vec-ref d16 440)) \":\" (str (u8-vec-ref d17 72)) \":\""
+                  "                e13 \":\" e13p \":\" e14 \":\" e14p \":\" e15 \":\" e15p \":\" e16 \":\" e16p \":\" e17 \":\" e17p)) 0))")
                 "\n"))
          (_w (write-file fp src))
          (bw (sh/path-join tdir "r5_noop.wasm"))
@@ -100,8 +116,11 @@
          (r1 (sh/exec-cmd (list alien "--target" "wasm32-wasi" "-O2" "--verify-ir" "--file" fp "--out-obj" bw) ""))
          (r2 (sh/exec-cmd (list alien "--target" "wasm32-wasi" "-O2" "--wasm-compact" "--verify-ir" "--file" fp "--out-obj" bwc) ""))
          (raw (if (sh/file-p bw) (read-file bw) ""))
+         (rawc (if (sh/file-p bwc) (read-file bwc) ""))
          (clean (and (fx> (len raw) 0)
                      (s/contains raw "rt_w1r5_wasm_noop_ext")
+                     (s/contains rawc "rt_b_r5_inflate_ext")
+                     (s/contains rawc "rt_fbip_r5_inflate_ext")
                      (not (s/contains raw "rt_w1r5_jpeg_enc_row_ext"))
                      (not (s/contains raw "rt_w1r5_jpeg_emit_ext"))
                      (not (s/contains raw "rt_w1r5_inflate_ext"))
@@ -120,8 +139,8 @@
                        (o1 (s/trim (vec-ref n1 1)))
                        (o2 (s/trim (vec-ref n2 1))))
                   (report (and (fx= (vec-ref n1 0) 0) (fx= (vec-ref n2 0) 0)
-                               (equal o1 "R5NOOP:77:0:0:0:0:0:0:0") (equal o2 o1))
-                          "wasm32 R5 noop modes 13..17 exact COW + status-zeroing under Node WASI (default & compact)"
+                               (equal o1 "R5NOOP:77:55:0:0:0:0:0:0:0:0:OOB:OOB:OOB:OOB:OOB:OOB:OOB:OOB:OOB:OOB") (equal o2 o1))
+                          "wasm32 R5 noop modes 13..17 exact COW + status-zeroing + OOB traps under Node WASI (default & compact)"
                           (cat "o1=" o1 " o2=" o2)))))))
     (fx+ f1 f2)))
 
