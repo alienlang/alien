@@ -442,10 +442,11 @@
               "  sub.u64 %rd30, %rd27, 1; and.b64 %rd30, %rd27, %rd30; setp.ne.u64 %p0, %rd30, 0; @%p0 bra L_DV_NB;"
               "  bfind.u64 %r46, %rd27; shr.u64 %rd28, %rd28, %r46; bra L_DV_NBD;"
               "L_DV_NB: div.u64 %rd28, %rd28, %rd27;"
-              "L_DV_NBD: min.u64 %rd28, %rd28, 4294967295; cvt.u32.u64 %r51, %rd28;")
+              "L_DV_NBD: min.u64 %rd28, %rd28, 4294967295; cvt.u32.u64 %r51, %rd28;"
+              "  setp.eq.u32 %p0, %r51, 0; @%p0 trap; mul.lo.u64 %rd28, %rd28, %rd27;")
             (chk-buf "%rd6" "%rd7" "%rd26" 3 2)
-            (chk-buf "%rd2" "%rd3" "%rd27" 15 1)
-            (chk-buf "%rd4" "%rd5" "%rd27" 15 1))
+            (chk-buf "%rd2" "%rd3" "%rd28" 15 1)
+            (chk-buf "%rd4" "%rd5" "%rd28" 15 1))
           (append
             (list "  mul.wide.u32 %rd26, %r1, %r3; cvt.u64.u32 %rd27, %r5; mul.lo.u64 %rd26, %rd26, %rd27; shl.b64 %rd26, %rd26, 7;")
             (chk-buf "%rd2" "%rd3" "%rd26" 15 1)
@@ -655,7 +656,7 @@
   (def ffd-tc2w-ptx ((arch str) (dt sym) (paged bool)) -> str
     (emit-tc-ptx arch dt paged 1 nil))
 
-  ;; Emit 2-warp 1-pair 80-reg full-tile fast TensorCore Flash-Decode PTX (11 CTAs/SM contig, 1188 CTAs/wave).
+  ;; Emit 2-warp 1-pair 80-reg full-tile fast TensorCore Flash-Decode PTX (12 CTAs/SM contig, 1296 CTAs/wave).
   (def ffd-tc2w-fast-ptx ((arch str) (dt sym) (paged bool)) -> str
     (emit-tc-ptx arch dt paged 1 t))
 
