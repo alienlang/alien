@@ -6,9 +6,8 @@
 ;;; 1. Basic Utilities & Integer/Path Helpers
 ;;; ============================================================================
 
-;; Counts cons cells along the proper spine of xs (stops cleanly on dotted tails, matching C list_len).
 (def- bm-list-len-loop (xs (acc i64)) -> i64
-  (if (not (pairp xs))
+  (if (null xs)
     acc
     (bm-list-len-loop (cdr xs) (fx+ acc 1))))
 
@@ -184,22 +183,22 @@
 ;; Returns (values end fwd-list) normally, or (values (- dot-end) fwd-prefix) at '.'.
 (def- bm-parse-list-rev ((s str) (idx i64) (n i64) acc)
   (let* ((i0 (bytes-skip-ws s idx))
-         (i (if (and (fx< i0 n) (fx= (byte s i0) 59)) (bm-skip-ws-comment s i0 n) i0)))
-    (if (fx>= i n)
+         (i (if (and (< i0 n) (= (byte s i0) 59)) (bm-skip-ws-comment s i0 n) i0)))
+    (if (>= i n)
       (error "Unclosed form or dangling quote")
       (let ((cc (byte s i)))
         (cond
-          ((fx> cc 41)
+          ((> cc 41)
            (let* ((end0 (bytes-scan-atom s (fx+ i 1)))
-                  (end (if (and (fx< end0 n) (fx>= (byte s end0) 44)) (bm-scan-atom-cont s end0 n) end0)))
-             (if (and (fx= cc 46) (fx= (fx- end i) 1) (pairp acc))
+                  (end (if (and (< end0 n) (>= (byte s end0) 44)) (bm-scan-atom-cont s end0 n) end0)))
+             (if (and (= cc 46) (= (fx- end i) 1) (pairp acc))
                (values (fx- 0 end) (reverse acc))
                (bm-parse-list-rev s end n (cons (bm-parse-atom-nil s i end) acc)))))
-          ((fx= cc 41) (values (fx+ i 1) (reverse acc)))
-          ((fx= cc 40)
+          ((= cc 41) (values (fx+ i 1) (reverse acc)))
+          ((= cc 40)
            (bind (nidx sub) (bm-parse-list s (fx+ i 1) n)
              (bm-parse-list-rev s nidx n (cons sub acc))))
-          ((fx= cc 34)
+          ((= cc 34)
            (bind (nidx sval) (bm-scan-str-fast s (fx+ i 1) n)
              (bm-parse-list-rev s nidx n (cons sval acc))))
           (t
@@ -312,21 +311,15 @@
          (bm-count-vec v (fx+ i 1) n (bm-count-vec el 0 (len el) (fx+ acc 1))))
         (t (bm-count-vec v (fx+ i 1) n (fx+ acc 1)))))))
 
-;; Counts every AST node in a list spine; tail-calls the last child so right-spine descent uses O(1) frames.
 (def- bm-count-list (cur (acc i64)) -> i64
   (cond
     ((pairp cur)
-     (let ((el (car cur))
-           (tl (cdr cur)))
+     (let ((el (car cur)))
        (cond
-         ((null tl)
-          (cond
-            ((pairp el) (bm-count-list el (fx+ acc 1)))
-            ((vecp el) (bm-count-vec el 0 (len el) (fx+ acc 1)))
-            (t (fx+ acc 1))))
-         ((pairp el) (bm-count-list tl (bm-count-list el (fx+ acc 1))))
-         ((vecp el) (bm-count-list tl (bm-count-vec el 0 (len el) (fx+ acc 1))))
-         (t (bm-count-list tl (fx+ acc 1))))))
+         ((pairp el) (bm-count-list (cdr cur) (bm-count-list el (fx+ acc 1))))
+         ((vecp el)
+          (bm-count-list (cdr cur) (bm-count-vec el 0 (len el) (fx+ acc 1))))
+         (t (bm-count-list (cdr cur) (fx+ acc 1))))))
     ((null cur) acc)
     ((vecp cur) (bm-count-vec cur 0 (len cur) (fx+ acc 1)))
     (t (fx+ acc 1))))
@@ -449,183 +442,102 @@
              (bm-audit-scan-top (cdr forms) symkind defuns (fx+ nforms 1) nn))))
         (bm-audit-scan-top (cdr forms) symkind defuns (fx+ nforms 1) nn)))))
 
-;; 4x-unrolled eq membership scan over lexical scope list.
+;; Deduped lexical scope list helpers (zero-alloc on rebinding existing local).
 (def- bm-memq (sym xs) -> bool
   (cond
     ((null xs) nil)
     ((eq (car xs) sym) t)
-    (t
-     (let ((x1 (cdr xs)))
-       (cond
-         ((null x1) nil)
-         ((eq (car x1) sym) t)
-         (t
-          (let ((x2 (cdr x1)))
-            (cond
-              ((null x2) nil)
-              ((eq (car x2) sym) t)
-              (t
-               (let ((x3 (cdr x2)))
-                 (cond
-                   ((null x3) nil)
-                   ((eq (car x3) sym) t)
-                   (t (bm-memq sym (cdr x3))))))))))))))
+    (t (bm-memq sym (cdr xs)))))
 
-;; Deduped scope binding: maintains parallel `shad` list of only locals that appear in symkind
-;; (empty on 95%+ of functions, so call-head shadow checks skip bm-memq in 1 instruction).
-(def- bm-bind-sym (sym bound shad (symkind map))
+(def- bm-bind-sym (sym bound)
   (if (and (pairp bound) (or (eq (car bound) sym) (bm-memq sym (cdr bound))))
-    (values bound shad)
-    (let ((b2 (cons sym bound)))
-      (if (null (get symkind sym))
-        (values b2 shad)
-        (values b2 (cons sym shad))))))
+    bound
+    (cons sym bound)))
 
-;; Binds every symbol along the proper spine of syms into (bound, shad), stopping cleanly on dotted tails.
-(def- bm-bind-list (syms bound shad (symkind map))
-  (if (not (pairp syms))
-    (values bound shad)
-    (let ((s (car syms)))
-      (if (symbolp s)
-        (bind (b2 sh2) (bm-bind-sym s bound shad symkind)
-          (bm-bind-list (cdr syms) b2 sh2 symkind))
-        (bm-bind-list (cdr syms) bound shad symkind)))))
+(def- bm-bind-list (syms bound)
+  (if (null syms)
+    bound
+    (bm-bind-list (cdr syms) (bm-bind-sym (car syms) bound))))
 
-;; Inline symbol audit macro: checks head of bound in 1 cycle before bm-memq/symkind lookup.
-(defmacro bm-audit-sym! (sym bound issues symkind)
-  `(let ((s# ,sym) (b# ,bound) (iss# ,issues))
-     (if (or (and (pairp b#) (eq (car b#) s#))
-             (eq s# 't)
-             (and (pairp b#) (bm-memq s# (cdr b#))))
-       iss#
-       (let ((k# (get ,symkind s#)))
-         (if (and (not (null k#)) (or (fx>= k# 0) (fx<= k# -100)))
-           iss#
-           (fx+ iss# 1))))))
-
-;; Audits each element of xs, handling symbol atoms inline and tail-calling the last compound element.
-(def- bm-audit-list (xs bound shad (issues i64) (symkind map)) -> i64
-  (cond
-    ((pairp xs)
-     (let ((el (car xs))
-           (tl (cdr xs)))
-       (cond
-         ((null tl)
-          (cond
-            ((pairp el) (bm-audit-expr el bound shad issues symkind))
-            ((symbolp el) (bm-audit-sym! el bound issues symkind))
-            ((vecp el) (bm-audit-vec el 0 (len el) bound shad issues symkind))
-            (t issues)))
-         ((pairp el) (bm-audit-list tl bound shad (bm-audit-expr el bound shad issues symkind) symkind))
-         ((symbolp el) (bm-audit-list tl bound shad (bm-audit-sym! el bound issues symkind) symkind))
-         ((vecp el) (bm-audit-list tl bound shad (bm-audit-vec el 0 (len el) bound shad issues symkind) symkind))
-         (t (bm-audit-list tl bound shad issues symkind)))))
-    ((symbolp xs) (bm-audit-sym! xs bound issues symkind))
-    ((vecp xs) (bm-audit-vec xs 0 (len xs) bound shad issues symkind))
-    (t issues)))
-
-;; Single-pass argument audit + defun arity check (avoids a separate bm-list-len walk over args).
-(def- bm-audit-list-arity (xs bound shad (issues i64) (symkind map) (rem i64)) -> i64
+(def- bm-audit-list (xs bound (issues i64) (symkind map)) -> i64
   (cond
     ((pairp xs)
      (let* ((el (car xs))
-            (iss2 (cond
-                    ((pairp el) (bm-audit-expr el bound shad issues symkind))
-                    ((symbolp el) (bm-audit-sym! el bound issues symkind))
-                    ((vecp el) (bm-audit-vec el 0 (len el) bound shad issues symkind))
-                    (t issues)))
+            (iss2 (if (or (pairp el) (symbolp el) (vecp el))
+                    (bm-audit-expr el bound issues symkind)
+                    issues))
             (tl (cdr xs)))
        (if (null tl)
-         (if (fx= rem 1) iss2 (fx+ iss2 1))
-         (bm-audit-list-arity tl bound shad iss2 symkind (fx- rem 1)))))
-    ((null xs) (if (fx= rem 0) issues (fx+ issues 1)))
-    ((symbolp xs) (let ((iss2 (bm-audit-sym! xs bound issues symkind))) (if (fx= rem 0) iss2 (fx+ iss2 1))))
-    ((vecp xs) (let ((iss2 (bm-audit-vec xs 0 (len xs) bound shad issues symkind))) (if (fx= rem 0) iss2 (fx+ iss2 1))))
-    (t (if (fx= rem 0) issues (fx+ issues 1)))))
+         iss2
+         (bm-audit-list tl bound iss2 symkind))))
+    ((or (symbolp xs) (vecp xs)) (bm-audit-expr xs bound issues symkind))
+    (t issues)))
 
-;; Audits a form body list, short-circuiting single-expression bodies directly to bm-audit-expr.
-(def- bm-audit-body (body bound shad (issues i64) (symkind map)) -> i64
+(def- bm-audit-body (body bound (issues i64) (symkind map)) -> i64
   (if (and (pairp body) (null (cdr body)))
-    (bm-audit-expr (car body) bound shad issues symkind)
-    (bm-audit-list body bound shad issues symkind)))
+    (bm-audit-expr (car body) bound issues symkind)
+    (bm-audit-list body bound issues symkind)))
 
-;; Audits every element of a vector literal against the active lexical scope.
-(def- bm-audit-vec ((v vec) (i i64) (n i64) bound shad (issues i64) (symkind map)) -> i64
+(def- bm-audit-vec ((v vec) (i i64) (n i64) bound (issues i64) (symkind map)) -> i64
   (if (>= i n)
     issues
     (let* ((el (at v i))
            (iss2 (if (or (pairp el) (symbolp el) (vecp el))
-                   (bm-audit-expr el bound shad issues symkind)
+                   (bm-audit-expr el bound issues symkind)
                    issues)))
-      (bm-audit-vec v (fx+ i 1) n bound shad iss2 symkind))))
+      (bm-audit-vec v (fx+ i 1) n bound iss2 symkind))))
 
-;; Audits parallel let bindings against old-b/old-sh while extending new-b/new-sh for the body.
-(def- bm-audit-let (bnds old-b old-sh new-b new-sh (issues i64) (symkind map))
+(def- bm-audit-let (bnds old-b new-b (issues i64) (symkind map))
   (if (not (pairp bnds))
-    (values new-b new-sh issues)
+    (values new-b issues)
     (let ((b (car bnds)))
-      (cond
-        ((pairp b)
-         (let ((iss2 (if (pairp (cdr b))
+      (if (pairp b)
+        (let* ((iss2 (if (pairp (cdr b))
                        (let ((rhs (cadr b)))
                          (if (or (pairp rhs) (symbolp rhs) (vecp rhs))
-                           (bm-audit-expr rhs old-b old-sh issues symkind)
+                           (bm-audit-expr rhs old-b issues symkind)
                            issues))
-                       issues)))
-           (if (symbolp (car b))
-             (bind (nb2 nsh2) (bm-bind-sym (car b) new-b new-sh symkind)
-               (bm-audit-let (cdr bnds) old-b old-sh nb2 nsh2 iss2 symkind))
-             (bm-audit-let (cdr bnds) old-b old-sh new-b new-sh iss2 symkind))))
-        ((symbolp b)
-         (bind (nb2 nsh2) (bm-bind-sym b new-b new-sh symkind)
-           (bm-audit-let (cdr bnds) old-b old-sh nb2 nsh2 issues symkind)))
-        (t (bm-audit-let (cdr bnds) old-b old-sh new-b new-sh issues symkind))))))
+                       issues))
+               (nb2 (if (symbolp (car b)) (bm-bind-sym (car b) new-b) new-b)))
+          (bm-audit-let (cdr bnds) old-b nb2 iss2 symkind))
+        (let ((nb2 (if (symbolp b) (bm-bind-sym b new-b) new-b)))
+          (bm-audit-let (cdr bnds) old-b nb2 issues symkind))))))
 
-;; Audits sequential let* bindings, extending cur-b/cur-sh after each initializer.
-(def- bm-audit-letstar (bnds cur-b cur-sh (issues i64) (symkind map))
+(def- bm-audit-letstar (bnds cur-b (issues i64) (symkind map))
   (if (not (pairp bnds))
-    (values cur-b cur-sh issues)
+    (values cur-b issues)
     (let ((b (car bnds)))
-      (cond
-        ((pairp b)
-         (let ((iss2 (if (pairp (cdr b))
+      (if (pairp b)
+        (let* ((iss2 (if (pairp (cdr b))
                        (let ((rhs (cadr b)))
                          (if (or (pairp rhs) (symbolp rhs) (vecp rhs))
-                           (bm-audit-expr rhs cur-b cur-sh issues symkind)
+                           (bm-audit-expr rhs cur-b issues symkind)
                            issues))
-                       issues)))
-           (if (symbolp (car b))
-             (bind (cb2 csh2) (bm-bind-sym (car b) cur-b cur-sh symkind)
-               (bm-audit-letstar (cdr bnds) cb2 csh2 iss2 symkind))
-             (bm-audit-letstar (cdr bnds) cur-b cur-sh iss2 symkind))))
-        ((symbolp b)
-         (bind (cb2 csh2) (bm-bind-sym b cur-b cur-sh symkind)
-           (bm-audit-letstar (cdr bnds) cb2 csh2 issues symkind)))
-        (t (bm-audit-letstar (cdr bnds) cur-b cur-sh issues symkind))))))
+                       issues))
+               (cb2 (if (symbolp (car b)) (bm-bind-sym (car b) cur-b) cur-b)))
+          (bm-audit-letstar (cdr bnds) cb2 iss2 symkind))
+        (let ((cb2 (if (symbolp b) (bm-bind-sym b cur-b) cur-b)))
+          (bm-audit-letstar (cdr bnds) cb2 issues symkind))))))
 
-;; Audits each cond clause (stopping cleanly on dotted clause spines, matching C).
-(def- bm-audit-cond (cls bound shad (issues i64) (symkind map)) -> i64
-  (if (not (pairp cls))
+(def- bm-audit-cond (cls bound (issues i64) (symkind map)) -> i64
+  (if (null cls)
     issues
-    (let ((iss2 (bm-audit-list (car cls) bound shad issues symkind)))
-      (bm-audit-cond (cdr cls) bound shad iss2 symkind))))
+    (let ((iss2 (bm-audit-list (car cls) bound issues symkind)))
+      (bm-audit-cond (cdr cls) bound iss2 symkind))))
 
-;; Audits each case clause body after skipping its datum key (stopping cleanly on dotted spines).
-(def- bm-audit-case (cls bound shad (issues i64) (symkind map)) -> i64
-  (if (not (pairp cls))
+(def- bm-audit-case (cls bound (issues i64) (symkind map)) -> i64
+  (if (null cls)
     issues
-    (let* ((cl (car cls))
-           (iss2 (if (pairp cl) (bm-audit-list (cdr cl) bound shad issues symkind) issues)))
-      (bm-audit-case (cdr cls) bound shad iss2 symkind))))
+    (let ((iss2 (bm-audit-list (cdr (car cls)) bound issues symkind)))
+      (bm-audit-case (cdr cls) bound iss2 symkind))))
 
-;; Audits an AST expression against lexical scope (bound/shad) and top-level symkind, returning total issues.
-(def- bm-audit-expr (expr bound shad (issues i64) (symkind map)) -> i64
+(def- bm-audit-expr (expr bound (issues i64) (symkind map)) -> i64
   (cond
     ((pairp expr)
      (let ((hd (car expr))
            (args (cdr expr)))
        (cond
-         ((not (symbolp hd)) (bm-audit-list expr bound shad issues symkind))
+         ((not (symbolp hd)) (bm-audit-list expr bound issues symkind))
          ((eq hd 'let)
           (if (not (pairp args))
             issues
@@ -633,72 +545,80 @@
                   (body (cdr args)))
               (if (and (pairp bnds) (null (cdr bnds)))
                 (let ((b (car bnds)))
-                  (cond
-                    ((pairp b)
-                     (let ((iss1 (if (pairp (cdr b))
+                  (if (pairp b)
+                    (let* ((iss1 (if (pairp (cdr b))
                                    (let ((rhs (cadr b)))
                                      (if (or (pairp rhs) (symbolp rhs) (vecp rhs))
-                                       (bm-audit-expr rhs bound shad issues symkind)
+                                       (bm-audit-expr rhs bound issues symkind)
                                        issues))
-                                   issues)))
-                       (if (symbolp (car b))
-                         (bind (nb nsh) (bm-bind-sym (car b) bound shad symkind)
-                           (bm-audit-body body nb nsh iss1 symkind))
-                         (bm-audit-body body bound shad iss1 symkind))))
-                    ((symbolp b)
-                     (bind (nb nsh) (bm-bind-sym b bound shad symkind)
-                       (bm-audit-body body nb nsh issues symkind)))
-                    (t (bm-audit-body body bound shad issues symkind))))
-                (bind (nb nsh iss1) (bm-audit-let bnds bound shad bound shad issues symkind)
-                  (bm-audit-body body nb nsh iss1 symkind))))))
+                                   issues))
+                           (nb (if (symbolp (car b)) (bm-bind-sym (car b) bound) bound)))
+                      (bm-audit-body body nb iss1 symkind))
+                    (let ((nb (if (symbolp b) (bm-bind-sym b bound) bound)))
+                      (bm-audit-body body nb issues symkind))))
+                (bind (nb iss1) (bm-audit-let bnds bound bound issues symkind)
+                  (bm-audit-body body nb iss1 symkind))))))
          ((or (eq hd 'if) (eq hd 'and) (eq hd 'or) (eq hd 'progn))
-          (bm-audit-list args bound shad issues symkind))
-         ((eq hd 'let*)
-          (if (not (pairp args))
-            issues
-            (bind (nb nsh iss1) (bm-audit-letstar (car args) bound shad issues symkind)
-              (bm-audit-body (cdr args) nb nsh iss1 symkind))))
-         ((eq hd 'cond)
-          (bm-audit-cond args bound shad issues symkind))
+          (bm-audit-list args bound issues symkind))
          ((eq hd 'quote) issues)
          (t
           (let ((k (get symkind hd)))
             (cond
-              ((null k) (bm-audit-list args bound shad (fx+ issues 1) symkind))
+              ((null k) (bm-audit-list args bound (fx+ issues 1) symkind))
               ((fx>= k 0)
-               (if (and (pairp shad) (or (eq (car shad) hd) (bm-memq hd (cdr shad))))
-                 (bm-audit-list args bound shad (fx+ issues 1) symkind)
-                 (bm-audit-list-arity args bound shad issues symkind k)))
-              ((fx>= k -8)
-               (case (fx- 0 k)
-                 (4 ;; lambda
-                  (bind (nb nsh) (bm-bind-list (car args) bound shad symkind)
-                    (bm-audit-body (cdr args) nb nsh issues symkind)))
-                 (5 ;; mv-let / bind
-                  (let ((iss1 (bm-audit-expr (cadr args) bound shad issues symkind)))
-                    (bind (nb nsh) (bm-bind-list (car args) bound shad symkind)
-                      (bm-audit-body (cddr args) nb nsh iss1 symkind))))
-                 (7 ;; case
-                  (let ((iss1 (bm-audit-expr (car args) bound shad issues symkind)))
-                    (bm-audit-case (cdr args) bound shad iss1 symkind)))
-                 (else ;; setq, while, etc.
-                  (bm-audit-list args bound shad issues symkind))))
-              (t
-               (let ((iss1 (if (or (fx= k -101)
-                                   (and (pairp shad) (or (eq (car shad) hd) (bm-memq hd (cdr shad)))))
+               (let ((iss1 (if (or (and (pairp bound) (or (eq (car bound) hd) (bm-memq hd (cdr bound))))
+                                   (not (fx= (bm-list-len args) k)))
                              (fx+ issues 1)
                              issues)))
-                 (bm-audit-list args bound shad iss1 symkind)))))))))
-    ((symbolp expr) (bm-audit-sym! expr bound issues symkind))
-    ((vecp expr) (bm-audit-vec expr 0 (len expr) bound shad issues symkind))
+                 (bm-audit-list args bound iss1 symkind)))
+              ((fx>= k -8)
+               (case (fx- 0 k)
+                 (1 ;; let
+                  (bind (nb iss1) (bm-audit-let (car args) bound bound issues symkind)
+                    (bm-audit-body (cdr args) nb iss1 symkind)))
+                 (2 ;; quote
+                  issues)
+                 (3 ;; let*
+                  (bind (nb iss1) (bm-audit-letstar (car args) bound issues symkind)
+                    (bm-audit-body (cdr args) nb iss1 symkind)))
+                 (4 ;; lambda
+                  (bm-audit-body (cdr args) (bm-bind-list (car args) bound) issues symkind))
+                 (5 ;; mv-let / bind
+                  (let* ((iss1 (bm-audit-expr (cadr args) bound issues symkind))
+                         (nb (bm-bind-list (car args) bound)))
+                    (bm-audit-body (cddr args) nb iss1 symkind)))
+                 (6 ;; cond
+                  (bm-audit-cond args bound issues symkind))
+                 (7 ;; case
+                  (let ((iss1 (bm-audit-expr (car args) bound issues symkind)))
+                    (bm-audit-case (cdr args) bound iss1 symkind)))
+                 (else ;; setq, while, etc.
+                  (bm-audit-list args bound issues symkind))))
+              (t
+               (let ((iss1 (if (or (fx= k -101)
+                                   (and (pairp bound) (or (eq (car bound) hd) (bm-memq hd (cdr bound)))))
+                             (fx+ issues 1)
+                             issues)))
+                 (bm-audit-list args bound iss1 symkind)))))))))
+    ((symbolp expr)
+     (if (or (and (pairp bound) (eq (car bound) expr))
+             (eq expr 't)
+             (and (pairp bound) (bm-memq expr (cdr bound))))
+       issues
+       (let ((k (get symkind expr)))
+         (if (and (not (null k)) (or (fx>= k 0) (fx<= k -100)))
+           issues
+           (fx+ issues 1)))))
+    ((vecp expr) (bm-audit-vec expr 0 (len expr) bound issues symkind))
     (t issues)))
 
 (def- bm-audit-defuns (defuns (issues i64) (symkind map)) -> i64
   (if (null defuns)
     issues
-    (let ((d (car defuns)))
-      (bind (b sh) (bm-bind-list (car d) nil nil symkind)
-        (bm-audit-defuns (cdr defuns) (bm-audit-body (cdr d) b sh issues symkind) symkind)))))
+    (let* ((d (car defuns))
+           (b (bm-bind-list (car d) nil))
+           (iss2 (bm-audit-body (cdr d) b issues symkind)))
+      (bm-audit-defuns (cdr defuns) iss2 symkind))))
 
 (def- bm-cmd-parse-audit ((path str)) -> i64 (!io !fs-ro)
   (let ((src (mmap-file path)))
