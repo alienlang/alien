@@ -1914,6 +1914,16 @@
 ;; lane type without a native form (the lane-emulation lowering handles it).
 (def xa-be-x64-v-binop-opc (opstr ety tb)
   (cond
+    ((fx= tb 64)
+     (cond
+       ((not (equal ety "f64")) nil)
+       ((equal opstr "v.add") 296)
+       ((equal opstr "v.sub") 297)
+       ((equal opstr "v.mul") 298)
+       ((equal opstr "v.div") 299)
+       ((equal opstr "v.min") 301)
+       ((equal opstr "v.max") 302)
+       (t nil)))
     ((fx= tb 32)
      (cond
        ((equal opstr "v.add")
@@ -2009,6 +2019,7 @@
       ((and (fx= tb 16) (equal ety "i32") (or (equal opstr "v.min") (equal opstr "v.max")))
        (xa-be-x64-v-fast-i32-minmax (equal opstr "v.min") dx ax bx fr st))
       ((null opc) nil)
+      ((fx= tb 64) (xa-be-x64-emit (list opc dx ax bx) st))
       ((fx= tb 32)
        (cond
          ((eq opc 'vcmpeqpd) (xa-be-x64-emit (list 270 dx ax bx 0) st))
@@ -2028,7 +2039,7 @@
 ;; Whether a vector lane element type is floating point.
 (def- xa-be-x64-v-float-p (ety) (or (equal ety "f64") (equal ety "f32")))
 
-;; Register-resident 32-byte `v.fma` (dst = a*b + c) as `vfmadd231` accumulating into the addend's register: the RA
+;; Register-resident 32/64-byte `v.fma` (dst = a*b + c) as `vfmadd231` accumulating into the addend's register: the RA
 ;; ties dst to c, otherwise c is first copied into a distinct dst. The 231 form keeps the operand order of the
 ;; reference kernels (and of their NaN-payload selection). When the RA gives dst a dying multiplicand's register
 ;; instead (c stays live), `vfmadd213` computes the same single-rounding a*b + c in place.
@@ -2036,8 +2047,11 @@
   (let* ((vi (xa-be-x64-vec-info d0-ty))
          (ety (nth 0 vi))
          (tb (nth 3 vi))
-         (opc (if (fx= tb 32) (cond ((equal ety "f64") 110) ((equal ety "f32") 125) (t nil)) nil))
-         (opc213 (if (equal ety "f64") 175 176))
+         (opc (cond ((and (fx= tb 64) (equal ety "f64")) 303)
+                    ((fx= tb 32) (cond ((equal ety "f64") 110) ((equal ety "f32") 125) (t nil)))
+                    (t nil)))
+         (opc213 (cond ((fx= tb 64) 304) ((equal ety "f64") 175) (t 176)))
+         (mov-op (if (fx= tb 64) 295 164))
          (dx (xa-be-x64-op-xmm-id d0-xloc))
          (ax (xa-be-x64-v-op-xid (nth 0 args) loc-map vmap fr))
          (bx (xa-be-x64-v-op-xid (nth 1 args) loc-map vmap fr))
@@ -2048,7 +2062,7 @@
       ;; vfmadd213 d, y1, y2: d = y1*d + y2
       ((fx= dx ax) (xa-be-x64-emit (list opc213 dx bx cx) st))
       ((fx= dx bx) (xa-be-x64-emit (list opc213 dx ax cx) st))
-      (t (->> st (xa-be-x64-emit (list 164 dx cx)) (xa-be-x64-emit (list opc dx ax bx)))))))
+      (t (->> st (xa-be-x64-emit (list mov-op dx cx)) (xa-be-x64-emit (list opc dx ax bx)))))))
 
 ;; Register-resident `v.broadcast`: a zero splat is the xor idiom; 32-byte f64/f32/i8 splats are AVX2
 ;; vbroadcastsd/vbroadcastss/vpbroadcastb from a register (a spilled f64/f32 scalar is first loaded into the
@@ -2068,18 +2082,19 @@
       ((fx< dx 0) nil)
       (zero-p
        (cond
-         ((fx= tb 32) (xa-be-x64-emit (list 113 dx dx dx) st))
+         ((or (fx= tb 32) (fx= tb 64)) (xa-be-x64-emit (list 113 dx dx dx) st))
          ((fx= tb 16) (xa-be-x64-emit (list 168 dx dx) st))
          (t nil)))
-      ((and (fx= tb 32) (or (equal ety "f64") (equal ety "f32")))
+      ((or (and (fx= tb 64) (equal ety "f64")) (and (fx= tb 32) (or (equal ety "f64") (equal ety "f32"))))
        (let ((sx (xa-be-x64-v-op-xid src-op loc-map vmap fr))
-             (opc (if (equal ety "f64") 165 166))
+             (opc (cond ((fx= tb 64) 293) ((equal ety "f64") 165) (t 166)))
+             (mopc (if (fx= tb 64) 294 111))
              (sl (if (eq tag 'var) (xa-be-x64-vreg-loc (xa-air-v-op-arg1 src-op) loc-map vmap fr) nil)))
          (cond
            ((fx>= sx 0) (xa-be-x64-emit (list opc dx sx) st))
-           ;; A spilled f64 scalar splats straight from its slot with VEX `vbroadcastsd ymm, qword ptr [rbp + off]`
-           ;; (MIR 111), so no legacy-SSE load runs inside a 256-bit region.
-           ((and (equal ety "f64") (pairp sl) (eq (car sl) 'mem)) (xa-be-x64-emit (list 111 dx 5 (cdr sl)) st))
+           ;; A spilled f64 scalar splats straight from its slot with VEX/EVEX `vbroadcastsd ymm/zmm, qword ptr [rbp + off]`
+           ;; (MIR 111 / 294), so no legacy-SSE load runs inside a 256/512-bit region.
+           ((and (equal ety "f64") (pairp sl) (eq (car sl) 'mem)) (xa-be-x64-emit (list mopc dx 5 (cdr sl)) st))
            ;; Win64 passes a fifth f64 argument on the stack and allocates only xmm0..xmm5, so the scalar may be
            ;; spilled: splat it from the destination register after loading it there (no scratch register).
            ((eq tag 'var)
@@ -2123,7 +2138,8 @@
               (fl (xa-be-x64-v-float-p (nth 0 vi)))
               (tb (nth 3 vi))
               (dx (xa-be-x64-op-xmm-id d0-xloc))
-              (opc (cond ((fx= tb 32) (if fl 106 127)) ((fx= tb 16) (if fl 97 81)) (t nil))))
+              (opc (cond ((and (fx= tb 64) (equal (nth 0 vi) "f64")) 291)
+                         ((fx= tb 32) (if fl 106 127)) ((fx= tb 16) (if fl 97 81)) (t nil))))
          (if (or (null opc) (fx< dx 0))
            nil
            (let ((ad (xa-be-x64-v-mem-addr (nth 0 rem) (nth 1 rem) (cdr (cdr rem)) loc-map vmap fr st)))
@@ -2134,7 +2150,8 @@
               (fl (xa-be-x64-v-float-p (nth 0 vi)))
               (tb (xa-be-x64-v-bytes vty))
               (sx (xa-be-x64-v-op-xid (nth 2 rem) loc-map vmap fr))
-              (opc (cond ((fx= tb 32) (if fl 107 128)) ((fx= tb 16) (if fl 98 151)) (t nil))))
+              (opc (cond ((and (fx= tb 64) (equal (nth 0 vi) "f64")) 292)
+                         ((fx= tb 32) (if fl 107 128)) ((fx= tb 16) (if fl 98 151)) (t nil))))
          (if (or (null opc) (fx< sx 0))
            nil
            (let ((ad (xa-be-x64-v-mem-addr (nth 0 rem) (nth 1 rem) (cdr (cdr (cdr rem))) loc-map vmap fr st)))
