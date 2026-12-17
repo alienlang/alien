@@ -152,7 +152,7 @@
          (set! oe (+ m init_osz))))
     '(if (and (== os 0) (!= ns 0) (== maj_req 0))
        (let* ((init0 i64 (if (and (!= (tc-load sandbox) 2) (u>= nsz 1048576))
-                           (if (u> nsz 4194304) 8388608 (shl nsz 1))
+                           (if (and (u> nsz 4194304) (== (call "rt_w1s_ring_ok" ns) 0)) 8388608 (shl nsz 1))
                            (if (u< nsz 65536) 65536 nsz)))
               (mcap i64 (call "rt_w1s_max_heap_cap")) (init_osz i64 (if (and (> mcap 0) (u> init0 mcap)) mcap init0))
               (m i64 (sys mmap 0 init_osz 3 34 -1 0)))
