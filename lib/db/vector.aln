@@ -66,14 +66,6 @@
   ;; search results do not depend on the lane order, so the scan can skip the scalar tail).
   (def- flat-width ((dim i64)) -> i64 (fxand (fx+ dim 8) -8))
 
-  ;; Augmented slab row of a prepared vector (dim lanes, the weighted norm ns*||x||^2, zero padding) as raw bytes.
-  (def- row-bytes ((mc i64) (v f32-vec) (dim i64) (rw i64)) -> str
-    (bytes-concat (list (bytes-from-tvec v 0 dim) (bytes-from-tvec (f32-vec-make 1 (f64* (metric-ns mc) (f32-vec-dot v v))) 0 1)
-                        (pad-bytes (fx- rw (fx+ dim 1))))))
-
-  ;; Zero bytes for n slab lanes.
-  (def- pad-bytes ((n i64)) -> str (bytes-from-tvec (f32-vec-make (imax n 0) 0.0) 0 (imax n 0)))
-
   ;; Copy `dim` lanes of `v` into `dst` starting at `off` (tail-rec, zero intermediate strings).
   (def- slab-copy-row ((v f32-vec) (i i64) (dim i64) (off i64) (dst !f32-vec)) -> !f32-vec
     (if (fx>= i dim)
@@ -111,10 +103,9 @@
            ((d2 !f32-vec) (slab-copy-row v 0 dim off d1)))
       (if (f64= nv 0.0) d2 (f32-vec-set d2 (fx+ off dim) nv))))
 
-  ;; Copy of slab fl (n live rows of width rw) grown to cap rows.
+  ;; Copy of slab fl (n live rows of width rw) grown to cap rows (zero strings; no 64 MiB limit).
   (def- slab-grow ((fl f32-vec) (rw i64) (n i64) (cap i64)) -> f32-vec
-    (bytes-to-f32-vec (bytes-concat (list (bytes-from-tvec fl 0 (fx* n rw)) (pad-bytes (fx* (fx- cap n) rw))))
-      0 (fx* cap rw)))
+    (f32-copy-loop fl 0 (fx* n rw) (f32-vec-make (fx* cap rw) 0.0)))
 
   ;; Fill scaled query lanes `src[src-off .. src-off+dim)` directly into affine `!f32-vec` `dst` (zero strings).
   (def- qform-fill-at ((src f32-vec) (src-off i64) (i i64) (dim i64) (neg-ds f64) (dst !f32-vec)) -> !f32-vec
@@ -167,27 +158,17 @@
       (let* ((qi (vec-ref qs i)))
         (qforms-search mc qs dim rw (fx- i 1) (cons (qform-search mc qi dim rw (query-scale qi)) acc)))))
 
-  ;; Copy the first n lanes of src into dst starting at lane 0.
-  (def- f64-copy-loop ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> !f64-vec
-    (if (fx>= i n) dst (f64-copy-loop src (fx+ i 1) n (f64-vec-set dst i (f64-vec-ref src i)))))
+  ;; Copy n lanes of src starting at lane 0 into dst starting at off.
+  (def- f64-copy-at ((src f64-vec) (i i64) (n i64) (off i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= i n) dst (f64-copy-at src (fx+ i 1) n off (f64-vec-set dst (fx+ off i) (f64-vec-ref src i)))))
 
   ;; Copy the first n lanes of v into a fresh zeroed f64-vec of length cap.
   (def- f64-vec-grow ((v f64-vec) (n i64) (cap i64)) -> f64-vec
-    (f64-copy-loop v 0 n (f64-zeros cap)))
+    (f64-copy-at v 0 n 0 (f64-zeros cap)))
 
-  ;; Copy the first n lanes of src into dst starting at lane 0.
-  (def- i64-copy-loop ((src i64-vec) (i i64) (n i64) (dst !i64-vec)) -> !i64-vec
-    (if (fx>= i n) dst (i64-copy-loop src (fx+ i 1) n (i64-vec-set dst i (i64-vec-ref src i)))))
-
-  ;; Fill lanes i..n-1 of dst with their slot indices 0..n-1.
-  (def- i64-iota-loop ((i i64) (n i64) (dst !i64-vec)) -> !i64-vec
-    (if (fx>= i n) dst (i64-iota-loop (fx+ i 1) n (i64-vec-set dst i i))))
-
-  ;; Copy the first n lanes of v into a fresh zeroed i64-vec of length cap, materializing implicit 0..n-1 ids when v is empty.
-  (def- i64-vec-grow-ids ((v i64-vec) (n i64) (cap i64)) -> i64-vec
-    (if (fx= (i64-vec-len v) 0)
-      (i64-iota-loop 0 n (i64-vec-make cap 0))
-      (i64-copy-loop v 0 n (i64-vec-make cap 0))))
+  ;; Copy n lanes of src starting at lane 0 into dst starting at off.
+  (def- i64-copy-at ((src i64-vec) (i i64) (n i64) (off i64) (dst !i64-vec)) -> !i64-vec
+    (if (fx>= i n) dst (i64-copy-at src (fx+ i 1) n off (i64-vec-set dst (fx+ off i) (i64-vec-ref src i)))))
 
   ;; Copy the first n lanes of src into dst starting at lane 0.
   (def- i32-copy-loop ((src i32-vec) (i i64) (n i64) (dst !i32-vec)) -> !i32-vec
@@ -301,126 +282,180 @@
         (rows-merge (f64-beam-merge s1 0 ids (fx+ pbase start) cnt b skip) q fl rw ids pbase (fx+ start cnt) n b
           skip))))
 
-  ;; Sorted results j..k-1 of the beam at lane b as an ascending (id . dist) list: payloads map through ext
-  ;; (identity when empty) and distances unscale qform-search keys by ds / sc before adding qc.
-  (def- beam-results ((s f64-vec) (b i64) (ext i64-vec) (mc i64) (qc f64) (sc f64) (j i64) (k i64)
+  ;; Sorted results j..k-1 of the beam at lane b as an ascending (id . dist) list for FlatVecIndex ix.
+  (def- beam-results ((s f64-vec) (b i64) (ix FlatVecIndex) (mc i64) (qc f64) (sc f64) (j i64) (k i64)
                       (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
     (let* ((o (fx+ b (fx+ 4 (fx* 2 j)))))
       (if (or (fx>= j k) (not (f64< (f64-vec-ref s o) 1.0e299))) (reverse acc)
         (let* ((p (f64->int (f64-vec-ref s (fx+ o 1)))))
-          (beam-results s b ext mc qc sc (fx+ j 1) k
-            (cons (cons (if (fx= (i64-vec-len ext) 0) p (i64-vec-ref ext p))
+          (beam-results s b ix mc qc sc (fx+ j 1) k
+            (cons (cons (flat-ext-id ix p)
                         (report-dist mc (f64+ (f64* (metric-ds mc) (f64/ (f64-vec-ref s o) sc)) qc)))
                   acc))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; 3. Flat Vector Index (Exact Brute-Force with SIMD)
+  ;; 3. Flat Vector Index (Exact Brute-Force with SIMD + O(log n) Persistent Append Overlay)
   ;; ---------------------------------------------------------------------------
 
-  ;; Exact brute-force index over a contiguous augmented slab: n live rows of cap, cached norms and external ids.
-  (struct FlatVecIndex
+  ;; Contiguous slab chunk of 32 * 2^j rows appended to a FlatVecIndex (binary-counter persistent overlay).
+  (struct FlatChunk (n i64) (flat f32-vec) (norms f64-vec) (ids i64-vec))
+
+  ;; Exact brute-force index: base slab (bn rows) plus O(log n) amortized persistent chunked append overlay.
+  (struct FlatVecCore
     (metric VecDist) (dim i64) (mc i64) (ns f64) (ds f64) (n i64) (cap i64)
-    (flat f32-vec) (norms f64-vec) (ids i64-vec))
+    (flat f32-vec) (norms f64-vec) (ids i64-vec)
+    (bn i64) (chunks (list FlatChunk)) (cn i64) (pn i64) (pend (list (tuple f32-vec f64 i64))))
+
+  ;; Public FlatVecIndex type alias preserving exact make-flatvecindex and flatvecindex-p API compatibility.
+  (type FlatVecIndex FlatVecCore)
+
+  ;; Construct a FlatVecIndex from its 10 base fields with an empty persistent append overlay.
+  (def make-flatvecindex ((metric VecDist) (dim i64) (mc i64) (ns f64) (ds f64) (n i64) (cap i64)
+                          (flat f32-vec) (norms f64-vec) (ids i64-vec)) -> FlatVecIndex
+    (make-flatveccore metric dim mc ns ds n cap flat norms ids n nil 0 0 nil))
+
+  ;; True when x is a FlatVecIndex value.
+  (def (flatvecindex-p a) ((x a)) -> bool (flatveccore-p x))
 
   ;; O(1) structural guard for FlatVecIndex preventing OOB crashes on forged make-flatvecindex values.
   (def- flat-index-ok? ((idx FlatVecIndex)) -> bool
-    (let* ((dim (flatvecindex-dim idx))
-           (mc (flatvecindex-mc idx))
-           (n (flatvecindex-n idx))
-           (cap (flatvecindex-cap idx))
-           (fw (flat-width dim))
-           (idn (i64-vec-len (flatvecindex-ids idx))))
+    (let* ((dim (flatveccore-dim idx)) (mc (flatveccore-mc idx)) (n (flatveccore-n idx))
+           (cap (flatveccore-cap idx)) (bn (flatveccore-bn idx)) (cn (flatveccore-cn idx)) (pn (flatveccore-pn idx))
+           (fw (flat-width dim)) (idn (i64-vec-len (flatveccore-ids idx))))
       (and (fx>= dim 1) (fx<= fw (avec-max-lanes)) (fx>= mc 0) (fx<= mc 2)
-           (fx>= n 0) (fx>= cap n) (fx<= n (fx/ (avec-max-lanes) fw))
-           (fx>= (f32-vec-len (flatvecindex-flat idx)) (fx* n fw))
-           (fx>= (f64-vec-len (flatvecindex-norms idx)) n)
-           (or (fx= idn 0) (fx>= idn n)))))
+           (fx>= bn 0) (fx>= cn 0) (fx>= pn 0) (fx= n (fx+ bn (fx+ cn pn)))
+           (fx>= cap bn) (fx<= n (fx/ (avec-max-lanes) fw))
+           (fx>= (f32-vec-len (flatveccore-flat idx)) (fx* bn fw))
+           (fx>= (f64-vec-len (flatveccore-norms idx)) bn)
+           (or (fx= idn 0) (fx>= idn bn)))))
 
   ;; Create an empty flat index for vectors of given dimensionality (non-positive dim clamps to 0).
   (def flat-vec-new ((metric VecDist) (dim i64)) -> FlatVecIndex
-    (let* ((mc (metric-code metric))
-           (d (if (fx< dim 0) 0 dim)))
+    (let* ((mc (metric-code metric)) (d (if (fx< dim 0) 0 dim)))
       (make-flatvecindex metric d mc (metric-ns mc) (metric-ds mc) 0 0
         (f32-vec-make 0 0.0) (f64-zeros 0) (i64-vec-make 0 0))))
 
   ;; Bulk-build a flat index in O(n): slot i holds data[i] with external id ids[i].
   ;; Returns an empty index on invalid dim, vector dimension mismatch, or short non-empty ids.
   (def flat-vec-build ((metric VecDist) (dim i64) (ids i64-vec) (data (vec f32-vec))) -> FlatVecIndex
-    (let* ((n (len data))
-           (fw (if (fx>= dim 1) (flat-width dim) 0))
-           (idn (i64-vec-len ids)))
+    (let* ((n (len data)) (fw (if (fx>= dim 1) (flat-width dim) 0)) (idn (i64-vec-len ids)))
       (if (or (fx< dim 1) (fx> fw (avec-max-lanes)) (fx> n (fx/ (avec-max-lanes) fw))
               (and (fx> idn 0) (fx< idn n)) (not (all-dim-ok data dim 0 n)))
         (flat-vec-new metric dim)
-        (let* ((mc (metric-code metric))
-               (vs (metric-prep-all mc data)))
+        (let* ((mc (metric-code metric)) (vs (metric-prep-all mc data)))
           (make-flatvecindex metric dim mc (metric-ns mc) (metric-ds mc) n n
             (slab-of mc vs dim fw n) (metric-norms mc vs n) ids)))))
 
   ;; True when every vector in qs[i..n) has exact dimensionality dim.
   (def- all-dim-ok ((qs (vec f32-vec)) (dim i64) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((not (fx= (f32-vec-len (vec-ref qs i)) dim)) nil)
-      (t (all-dim-ok qs dim (fx+ i 1) n))))
+    (cond ((fx>= i n) t) ((not (fx= (f32-vec-len (vec-ref qs i)) dim)) nil) (t (all-dim-ok qs dim (fx+ i 1) n))))
 
-  ;; Insert a vector with the given external id (persistent; capacity doubles when full; ignores wrong-dim or full indexes).
+  ;; Pack newest-first pending rows into one chronological FlatChunk in one affine pass.
+  (def- flat-pack-pend ((mc i64) (dim i64) (fw i64) (xs (list (tuple f32-vec f64 i64))) (i i64)
+                        (fl !f32-vec) (ns !f64-vec) (ids !i64-vec)) -> FlatChunk
+    (if (null xs)
+      (make-flatchunk (i64-vec-len ids) fl ns ids)
+      (let* ((t0 (car xs)) (nv (at t0 1)) (off (fx* i fw))
+             ((f1 !f32-vec) (slab-copy-row (at t0 0) 0 dim off fl))
+             ((f2 !f32-vec) (if (fx= mc 0) (f32-vec-set f1 (fx+ off dim) nv) f1)))
+        (flat-pack-pend mc dim fw (cdr xs) (fx- i 1) f2 (f64-vec-set ns i nv) (i64-vec-set ids i (at t0 2))))))
+
+  ;; Concatenate older FlatChunk a followed by newer FlatChunk b into one contiguous FlatChunk (zero string cap).
+  (def- flat-concat-chunks ((a FlatChunk) (b FlatChunk)) -> FlatChunk
+    (let* ((fa (flatchunk-flat a)) (fb (flatchunk-flat b)) (la (f32-vec-len fa)) (lb (f32-vec-len fb))
+           (n1 (flatchunk-n a)) (n2 (flatchunk-n b)) (nt (fx+ n1 n2)))
+      (make-flatchunk nt
+        (slab-copy-row fb 0 lb la (slab-copy-row fa 0 la 0 (f32-vec-make (fx+ la lb) 0.0)))
+        (f64-copy-at (flatchunk-norms b) 0 n2 n1 (f64-copy-at (flatchunk-norms a) 0 n1 0 (f64-zeros nt)))
+        (i64-copy-at (flatchunk-ids b) 0 n2 n1 (i64-copy-at (flatchunk-ids a) 0 n1 0 (i64-vec-make nt 0))))))
+
+  ;; Push a sealed chunk merging equal-size neighbors like a binary counter (O(log n) amortized copies).
+  (def- flat-push-chunk ((chunks (list FlatChunk)) (ch FlatChunk)) -> (list FlatChunk)
+    (if (and (not (null chunks)) (fx= (flatchunk-n (car chunks)) (flatchunk-n ch)))
+      (flat-push-chunk (cdr chunks) (flat-concat-chunks (car chunks) ch))
+      (cons ch chunks)))
+
+  ;; All overlay chunks (including any <32-row pending tail packed once) in chronological oldest-first order.
+  (def- flat-all-chunks ((ix FlatVecIndex)) -> (list FlatChunk)
+    (let* ((cs (flatveccore-chunks ix)) (pn (flatveccore-pn ix)) (fw (flat-width (flatveccore-dim ix))))
+      (reverse (if (fx> pn 0)
+                 (cons (flat-pack-pend (flatveccore-mc ix) (flatveccore-dim ix) fw (flatveccore-pend ix) (fx- pn 1)
+                         (f32-vec-make (fx* pn fw) 0.0) (f64-zeros pn) (i64-vec-make pn 0)) cs)
+                 cs))))
+
+  ;; Resolve external id of slot r (< hi) in newest-first chunks ending at hi.
+  (def- flat-chunk-id ((chunks (list FlatChunk)) (r i64) (hi i64)) -> i64
+    (let* ((ch (car chunks)) (lo (fx- hi (flatchunk-n ch))))
+      (if (fx>= r lo) (i64-vec-ref (flatchunk-ids ch) (fx- r lo)) (flat-chunk-id (cdr chunks) r lo))))
+
+  ;; Resolve external id of step-th item in newest-first pending list.
+  (def- flat-pend-id ((pend (list (tuple f32-vec f64 i64))) (steps i64)) -> i64
+    (if (fx<= steps 0) (at (car pend) 2) (flat-pend-id (cdr pend) (fx- steps 1))))
+
+  ;; Resolve external id of logical slot p in [0, n) across base slab, binary-counter chunks, and pending tail.
+  (def- flat-ext-id ((ix FlatVecIndex) (p i64)) -> i64
+    (let ((bn (flatveccore-bn ix)))
+      (if (fx< p bn)
+        (let ((ids (flatveccore-ids ix))) (if (fx= (i64-vec-len ids) 0) p (i64-vec-ref ids p)))
+        (let ((r (fx- p bn)) (cn (flatveccore-cn ix)))
+          (if (fx< r cn)
+            (flat-chunk-id (flatveccore-chunks ix) r cn)
+            (flat-pend-id (flatveccore-pend ix) (fx- (fx- (flatveccore-pn ix) 1) (fx- r cn))))))))
+
+  ;; Insert a vector with external id (persistent; O(log n) amortized via 32-row tail + binary-counter chunks).
   (def flat-vec-insert ((idx FlatVecIndex) (id i64) (v f32-vec)) -> FlatVecIndex
-    (if (or (not (flat-index-ok? idx)) (not (fx= (f32-vec-len v) (flatvecindex-dim idx))))
+    (if (or (not (flat-index-ok? idx)) (not (fx= (f32-vec-len v) (flatveccore-dim idx))))
       idx
-      (let* ((dim (flatvecindex-dim idx))
-             (fw (flat-width dim))
-             (max-n (fx/ (avec-max-lanes) fw))
-             (n (flatvecindex-n idx)))
-        (if (fx>= n max-n)
+      (let* ((dim (flatveccore-dim idx)) (fw (flat-width dim)) (n (flatveccore-n idx)))
+        (if (fx>= n (fx/ (avec-max-lanes) fw))
           idx
-          (let* ((cap (imin max-n
-                        (if (fx< n (flatvecindex-cap idx))
-                          (flatvecindex-cap idx)
-                          (imax 16 (fx* 2 (flatvecindex-cap idx))))))
-                 (mc (flatvecindex-mc idx))
-                 (pv (metric-prep mc v)))
-            (make-flatvecindex (flatvecindex-metric idx) dim mc
-              (flatvecindex-ns idx) (flatvecindex-ds idx) (fx+ n 1) cap
-              (slab-push mc (flatvecindex-flat idx) dim fw n cap pv)
-              (f64-vec-set (f64-vec-grow (flatvecindex-norms idx) n cap) n (metric-norm mc pv))
-              (i64-vec-set (i64-vec-grow-ids (flatvecindex-ids idx) n cap) n id)))))))
+          (let* ((mc (flatveccore-mc idx)) (pv (metric-prep mc v))
+                 (pend1 (cons (vec pv (metric-norm mc pv) id) (flatveccore-pend idx)))
+                 (pn1 (fx+ (flatveccore-pn idx) 1)) (flush (fx>= pn1 32))
+                 (cs1 (if flush
+                        (flat-push-chunk (flatveccore-chunks idx)
+                          (flat-pack-pend mc dim fw pend1 (fx- pn1 1) (f32-vec-make (fx* pn1 fw) 0.0) (f64-zeros pn1) (i64-vec-make pn1 0)))
+                        (flatveccore-chunks idx))))
+            (make-flatveccore (flatveccore-metric idx) dim mc (flatveccore-ns idx) (flatveccore-ds idx)
+              (fx+ n 1) (flatveccore-cap idx) (flatveccore-flat idx) (flatveccore-norms idx) (flatveccore-ids idx)
+              (flatveccore-bn idx) cs1 (if flush (fx+ (flatveccore-cn idx) pn1) (flatveccore-cn idx))
+              (if flush 0 pn1) (if flush nil pend1)))))))
 
   ;; Return the number of vectors in the flat index.
-  (def flat-vec-count ((idx FlatVecIndex)) -> i64
-    (flatvecindex-n idx))
+  (def flat-vec-count ((idx FlatVecIndex)) -> i64 (flatveccore-n idx))
 
-  ;; Exact top-k of query form q into a reusable scratch: 512-row gather-dot chunks merged natively, then sorted.
+  ;; Merge chronological overlay chunks into beam at 520, numbering slots from pbase.
+  (def- flat-merge-chunks ((s !f64-vec) (q f32-vec) (fw i64) (chunks (list FlatChunk)) (pbase i64)) -> !f64-vec
+    (if (null chunks) s
+      (let ((ch (car chunks)))
+        (flat-merge-chunks (rows-merge s q (flatchunk-flat ch) fw (i32-vec-make 0 0) pbase 0 (flatchunk-n ch) 520 (u8-vec-make 0 0))
+          q fw (cdr chunks) (fx+ pbase (flatchunk-n ch))))))
+
+  ;; Exact top-k of query form q into a reusable scratch across base slab and overlay chunks.
   (def- flat-topk ((ix FlatVecIndex) (s !f64-vec) (q f32-vec) (k i64)) -> !f64-vec
-    (let* ((e (i32-vec-make 0 0))
-           ((s1 !f64-vec) (rows-merge (f64-beam-reset s 520 k 0) q (flatvecindex-flat ix) (flat-width (flatvecindex-dim ix))
-                            e 0 0 (flatvecindex-n ix) 520 (u8-vec-make 0 0))))
-      (f64-beam-sort s1 520 k)))
+    (let* ((fw (flat-width (flatveccore-dim ix))) (bn (flatveccore-bn ix))
+           ((s0 !f64-vec) (f64-beam-reset s 520 k 0))
+           ((s1 !f64-vec) (if (fx> bn 0) (rows-merge s0 q (flatveccore-flat ix) fw (i32-vec-make 0 0) 0 0 bn 520 (u8-vec-make 0 0)) s0))
+           ((s2 !f64-vec) (if (and (null (flatveccore-chunks ix)) (fx= (flatveccore-pn ix) 0)) s1 (flat-merge-chunks s1 q fw (flat-all-chunks ix) bn))))
+      (f64-beam-sort s2 520 k)))
 
   ;; Scan all slots with the SIMD gather-dot; return top-k (id . dist) ascending by distance (nil on dim mismatch).
   (def flat-vec-search ((idx FlatVecIndex) (query f32-vec) (k i64)) -> (list (pair i64 f64))
-    (if (or (not (flat-index-ok? idx)) (fx<= k 0) (fx= (flatvecindex-n idx) 0)
-            (not (fx= (f32-vec-len query) (flatvecindex-dim idx))))
+    (if (or (not (flat-index-ok? idx)) (fx<= k 0) (fx= (flatveccore-n idx) 0) (not (fx= (f32-vec-len query) (flatveccore-dim idx))))
       nil
-      (let* ((mc (flatvecindex-mc idx))
-             (q (metric-prep mc query))
-             (sc (query-scale q))
-             (kk (imin k (flatvecindex-n idx)))
-             (s (flat-topk idx (f64-zeros (fx+ 524 (fx* 2 kk))) (qform-search mc q (flatvecindex-dim idx) (flat-width (flatvecindex-dim idx)) sc) kk)))
-        (beam-results s 520 (flatvecindex-ids idx) mc (metric-qc mc (f32-vec-dot q q)) sc 0 kk nil))))
+      (let* ((mc (flatveccore-mc idx)) (q (metric-prep mc query)) (sc (query-scale q)) (kk (imin k (flatveccore-n idx)))
+             (s (flat-topk idx (f64-zeros (fx+ 524 (fx* 2 kk))) (qform-search mc q (flatveccore-dim idx) (flat-width (flatveccore-dim idx)) sc) kk)))
+        (beam-results s 520 idx mc (metric-qc mc (f32-vec-dot q q)) sc 0 kk nil))))
 
   ;; Batch exact search: nq*k external ids (row-major, -1 padded). Queries run in blocks of 64 that share each
   ;; 512-row slab chunk while it is cache resident (one beam block per query in a single reusable scratch).
   (def flat-vec-search-batch ((idx FlatVecIndex) (qs (vec f32-vec)) (k i64)) -> i64-vec
-    (let* ((kk (imax 0 k))
-           (ok (flat-index-ok? idx))
-           (nk (if ok (imin kk (flatvecindex-n idx)) 0))
-           (mc (flatvecindex-mc idx))
-           (nq (len qs)))
-      (if (or (not ok) (fx= nk 0) (not (all-dim-ok qs (flatvecindex-dim idx) 0 nq)))
+    (let* ((kk (imax 0 k)) (ok (flat-index-ok? idx)) (nk (if ok (imin kk (flatveccore-n idx)) 0))
+           (mc (flatveccore-mc idx)) (nq (len qs)))
+      (if (or (not ok) (fx= nk 0) (not (all-dim-ok qs (flatveccore-dim idx) 0 nq)))
         (i64-vec-make (batch-lanes nq kk) -1)
-        (flat-blocks idx (f64-zeros (fx+ 520 (fx* 64 (fx+ 4 (fx* 2 nk)))))
-          (qforms-search mc (metric-prep-all mc qs) (flatvecindex-dim idx) (flat-width (flatvecindex-dim idx)) (fx- nq 1) nil) kk nk 0
+        (flat-blocks idx (flat-all-chunks idx) (f64-zeros (fx+ 520 (fx* 64 (fx+ 4 (fx* 2 nk)))))
+          (qforms-search mc (metric-prep-all mc qs) (flatveccore-dim idx) (flat-width (flatveccore-dim idx)) (fx- nq 1) nil) kk nk 0
           (i64-vec-make (batch-lanes nq kk) -1)))))
 
   ;; Lanes of an nq x k batch result: nq * k, or one past the packed-vector ceiling when that product passes it, so the
@@ -434,33 +469,44 @@
       (flat-sort-beams (f64-beam-sort s (fx+ 520 (fx* i (fx+ 4 (fx* 2 nk)))) nk) nk (fx+ i 1) nb)))
 
   ;; Run the query block starting at q0 (up to 64 queries), then the next block (strictly self-tail, O(1) stack).
-  (def- flat-blocks ((ix FlatVecIndex) (s !f64-vec) (qs (vec f32-vec)) (k i64) (nk i64) (q0 i64) (r !i64-vec)) -> i64-vec
+  (def- flat-blocks ((ix FlatVecIndex) (ocs (list FlatChunk)) (s !f64-vec) (qs (vec f32-vec)) (k i64) (nk i64)
+                     (q0 i64) (r !i64-vec)) -> i64-vec
     (if (fx>= q0 (len qs)) r
-      (let* ((nb (imin 64 (fx- (len qs) q0)))
-             ((s1 !f64-vec) (flat-chunks ix (flat-resets s nk 0 nb) qs nk q0 nb 0))
-             ((s2 !f64-vec) (flat-sort-beams s1 nk 0 nb))
-             ((r2 !i64-vec) (flat-emit ix s2 k nk q0 nb 0 0 r)))
-        (flat-blocks ix s2 qs k nk (fx+ q0 nb) r2))))
+      (let* ((nb (imin 64 (fx- (len qs) q0))) (fw (flat-width (flatveccore-dim ix))) (bn (flatveccore-bn ix))
+             ((s0 !f64-vec) (flat-resets s nk 0 nb))
+             ((s1 !f64-vec) (if (fx> bn 0) (flat-chunks (flatveccore-flat ix) fw bn 0 s0 qs nk q0 nb 0) s0))
+             ((s2 !f64-vec) (flat-batch-ocs ocs fw bn s1 qs nk q0 nb))
+             ((s3 !f64-vec) (flat-sort-beams s2 nk 0 nb))
+             ((r2 !i64-vec) (flat-emit ix s3 k nk q0 nb 0 0 r)))
+        (flat-blocks ix ocs s3 qs k nk (fx+ q0 nb) r2))))
+
+  ;; Score chronological overlay chunks ocs against the active query block starting at slot pbase.
+  (def- flat-batch-ocs ((ocs (list FlatChunk)) (fw i64) (pbase i64) (s !f64-vec) (qs (vec f32-vec))
+                        (nk i64) (q0 i64) (nb i64)) -> !f64-vec
+    (if (null ocs) s
+      (let* ((ch (car ocs)) (cn (flatchunk-n ch)))
+        (flat-batch-ocs (cdr ocs) fw (fx+ pbase cn)
+          (flat-chunks (flatchunk-flat ch) fw cn pbase s qs nk q0 nb 0) qs nk q0 nb))))
 
   ;; Reset the beam blocks of queries i..nb-1 of a block (block i at 520 + i*(4+2nk), nk results, no candidates).
   (def- flat-resets ((s !f64-vec) (nk i64) (i i64) (nb i64)) -> !f64-vec
     (if (fx>= i nb) s (flat-resets (f64-beam-reset s (fx+ 520 (fx* i (fx+ 4 (fx* 2 nk)))) nk 0) nk (fx+ i 1) nb)))
 
-  ;; Score slab chunk start.. (512 rows) for every query of the block, then the next chunk.
-  (def- flat-chunks ((ix FlatVecIndex) (s !f64-vec) (qs (vec f32-vec)) (nk i64) (q0 i64) (nb i64) (start i64)) -> !f64-vec
-    (if (fx>= start (flatvecindex-n ix)) s
-      (flat-chunks ix (flat-qloop ix s qs nk q0 nb start (imin 512 (fx- (flatvecindex-n ix) start)) 0) qs nk q0 nb
-        (fx+ start 512))))
+  ;; Score slab fl[0..nrows) in 512-row chunks for every query of the block, numbering slots from pbase.
+  (def- flat-chunks ((fl f32-vec) (rw i64) (nrows i64) (pbase i64) (s !f64-vec) (qs (vec f32-vec))
+                     (nk i64) (q0 i64) (nb i64) (start i64)) -> !f64-vec
+    (if (fx>= start nrows) s
+      (flat-chunks fl rw nrows pbase (flat-qloop fl rw pbase s qs nk q0 nb start (imin 512 (fx- nrows start)) 0)
+        qs nk q0 nb (fx+ start 512))))
 
   ;; Gather-dot the chunk against query q0+i and merge it into that query's beam block, for i < nb.
-  (def- flat-qloop ((ix FlatVecIndex) (s !f64-vec) (qs (vec f32-vec)) (nk i64) (q0 i64) (nb i64) (start i64) (cnt i64)
-                    (i i64)) -> !f64-vec
+  (def- flat-qloop ((fl f32-vec) (rw i64) (pbase i64) (s !f64-vec) (qs (vec f32-vec)) (nk i64) (q0 i64) (nb i64)
+                    (start i64) (cnt i64) (i i64)) -> !f64-vec
     (if (fx>= i nb) s
-      (let* ((rw (flat-width (flatvecindex-dim ix)))
-             ((s1 !f64-vec) (f32-vec-dot-rows (vec-ref qs (fx+ q0 i)) (flatvecindex-flat ix) rw rw start cnt s))
-             ((s2 !f64-vec) (f64-beam-merge s1 0 (i32-vec-make 0 0) start cnt (fx+ 520 (fx* i (fx+ 4 (fx* 2 nk))))
-                              (u8-vec-make 0 0))))
-        (flat-qloop ix s2 qs nk q0 nb start cnt (fx+ i 1)))))
+      (let* (((s1 !f64-vec) (f32-vec-dot-rows (vec-ref qs (fx+ q0 i)) fl rw rw start cnt s))
+             ((s2 !f64-vec) (f64-beam-merge s1 0 (i32-vec-make 0 0) (fx+ pbase start) cnt
+                              (fx+ 520 (fx* i (fx+ 4 (fx* 2 nk)))) (u8-vec-make 0 0))))
+        (flat-qloop fl rw pbase s2 qs nk q0 nb start cnt (fx+ i 1)))))
 
   ;; Copy sorted external ids from borrowed beams s into r without calling back into flat-blocks.
   (def- flat-emit ((ix FlatVecIndex) (s &f64-vec) (k i64) (nk i64) (q0 i64) (nb i64) (i i64) (j i64)
@@ -472,10 +518,9 @@
        (let* ((o (fx+ 520 (fx+ (fx* i (fx+ 4 (fx* 2 nk))) (fx+ 4 (fx* 2 j))))))
          (if (not (f64< (f64-vec-ref s o) 1.0e299))
            (flat-emit ix s k nk q0 nb (fx+ i 1) 0 r)
-           (let* ((p (f64->int (f64-vec-ref s (fx+ o 1))))
-                  (ids (flatvecindex-ids ix))
-                  (id (if (fx= (i64-vec-len ids) 0) p (i64-vec-ref ids p))))
-             (flat-emit ix s k nk q0 nb i (fx+ j 1) (i64-vec-set r (fx+ (fx* (fx+ q0 i) k) j) id))))))))
+           (let* ((p (f64->int (f64-vec-ref s (fx+ o 1)))))
+             (flat-emit ix s k nk q0 nb i (fx+ j 1)
+               (i64-vec-set r (fx+ (fx* (fx+ q0 i) k) j) (flat-ext-id ix p)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. HNSW Index: augmented vector slab + flat adjacency slab
@@ -1361,58 +1406,23 @@
   ;; True when x is an IvfSq8Index value.
   (def (ivfsq8index-p a) ((x a)) -> bool (ivfsq8core-p x))
 
-  ;; Internal field accessors for IvfSq8Index.
-  (def- ivfsq8index-metric ((ix IvfSq8Index)) -> VecDist (ivfsq8core-metric ix))
-  ;; Vector dimensionality of ix.
-  (def- ivfsq8index-dim ((ix IvfSq8Index)) -> i64 (ivfsq8core-dim ix))
-  ;; Coarse list count of ix.
-  (def- ivfsq8index-nlist ((ix IvfSq8Index)) -> i64 (ivfsq8core-nlist ix))
-  ;; Branch-free metric code of ix.
-  (def- ivfsq8index-mc ((ix IvfSq8Index)) -> i64 (ivfsq8core-mc ix))
-  ;; Norm scale factor of ix.
-  (def- ivfsq8index-ns ((ix IvfSq8Index)) -> f64 (ivfsq8core-ns ix))
-  ;; Dot-product scale factor of ix.
-  (def- ivfsq8index-ds ((ix IvfSq8Index)) -> f64 (ivfsq8core-ds ix))
-  ;; Total stored vector count of ix.
-  (def- ivfsq8index-n ((ix IvfSq8Index)) -> i64 (ivfsq8core-n ix))
-  ;; Coarse centroids vector of ix.
-  (def- ivfsq8index-cents ((ix IvfSq8Index)) -> (vec f32-vec) (ivfsq8core-cents ix))
-  ;; Coarse centroid norms of ix.
-  (def- ivfsq8index-cnorms ((ix IvfSq8Index)) -> f64-vec (ivfsq8core-cnorms ix))
-  ;; Coarse centroid slab of ix.
-  (def- ivfsq8index-cflat ((ix IvfSq8Index)) -> f32-vec (ivfsq8core-cflat ix))
-  ;; Base per-list slabs of ix.
-  (def- ivfsq8index-lflat ((ix IvfSq8Index)) -> (vec f32-vec) (ivfsq8core-lflat ix))
-  ;; Base per-list cached norms of ix.
-  (def- ivfsq8index-lnorms ((ix IvfSq8Index)) -> (vec f64-vec) (ivfsq8core-lnorms ix))
-  ;; Base per-list external ids of ix.
-  (def- ivfsq8index-lids ((ix IvfSq8Index)) -> (vec i64-vec) (ivfsq8core-lids ix))
-  ;; Base per-list SQ8 codes of ix.
-  (def- ivfsq8index-lcodes ((ix IvfSq8Index)) -> (vec (vec u8-vec)) (ivfsq8core-lcodes ix))
-  ;; Per-dimension SQ8 lower bounds of ix.
-  (def- ivfsq8index-sq-lo ((ix IvfSq8Index)) -> f32-vec (ivfsq8core-sq-lo ix))
-  ;; Per-dimension SQ8 step widths of ix.
-  (def- ivfsq8index-sq-step ((ix IvfSq8Index)) -> f32-vec (ivfsq8core-sq-step ix))
-  ;; Per-list persistent chunked append overlays of ix.
-  (def- ivfsq8index-tails ((ix IvfSq8Index)) -> (pvec IvfTail) (ivfsq8core-tails ix))
-
   ;; O(1) structural guard for IvfSq8Index preventing OOB crashes on forged make-ivfsq8index values.
   (def- ivf-index-ok? ((idx IvfSq8Index)) -> bool
-    (let* ((dim (ivfsq8index-dim idx)) (mc (ivfsq8index-mc idx))
-           (nl (ivfsq8index-nlist idx)) (n (ivfsq8index-n idx))
+    (let* ((dim (ivfsq8core-dim idx)) (mc (ivfsq8core-mc idx))
+           (nl (ivfsq8core-nlist idx)) (n (ivfsq8core-n idx))
            (rw (if (fx>= dim 1) (row-width dim) 0)))
       (and (fx>= dim 1) (fx<= rw (avec-max-lanes)) (fx>= mc 0) (fx<= mc 2)
            (fx>= nl 1) (fx<= nl (fx/ (avec-max-lanes) rw)) (fx>= n 0)
-           (fx>= (len (ivfsq8index-cents idx)) nl)
-           (fx>= (f64-vec-len (ivfsq8index-cnorms idx)) nl)
-           (fx>= (f32-vec-len (ivfsq8index-cflat idx)) (fx* nl rw))
-           (fx>= (len (ivfsq8index-lflat idx)) nl)
-           (fx>= (len (ivfsq8index-lnorms idx)) nl)
-           (fx>= (len (ivfsq8index-lids idx)) nl)
-           (fx>= (len (ivfsq8index-lcodes idx)) nl)
-           (fx>= (pvec-len (ivfsq8index-tails idx)) nl)
-           (fx>= (f32-vec-len (ivfsq8index-sq-lo idx)) dim)
-           (fx>= (f32-vec-len (ivfsq8index-sq-step idx)) dim))))
+           (fx>= (len (ivfsq8core-cents idx)) nl)
+           (fx>= (f64-vec-len (ivfsq8core-cnorms idx)) nl)
+           (fx>= (f32-vec-len (ivfsq8core-cflat idx)) (fx* nl rw))
+           (fx>= (len (ivfsq8core-lflat idx)) nl)
+           (fx>= (len (ivfsq8core-lnorms idx)) nl)
+           (fx>= (len (ivfsq8core-lids idx)) nl)
+           (fx>= (len (ivfsq8core-lcodes idx)) nl)
+           (fx>= (pvec-len (ivfsq8core-tails idx)) nl)
+           (fx>= (f32-vec-len (ivfsq8core-sq-lo idx)) dim)
+           (fx>= (f32-vec-len (ivfsq8core-sq-step idx)) dim))))
 
   ;; Empty IVF-SQ8 shell for invalid dim or mismatched build arguments.
   (def- ivfsq8-empty ((metric VecDist) (dim i64)) -> IvfSq8Index
@@ -1576,27 +1586,19 @@
              (m (if (fx= c 0) (vec-ref cs i) (metric-prep mc (f32-vec-scale (vec-ref sums i) (f64/ 1.0 (f64 c)))))))
         (km-means mc cs sums cnt (fx+ i 1) (cons m acc)))))
 
-  ;; Slab row bytes of prepared vector v, bit-identical to the slab-fill-rows row (norm lane ns*<v,v>, else 0).
-  (def- slab-row-bytes ((mc i64) (v f32-vec) (dim i64) (rw i64)) -> str
-    (let* ((ns (metric-ns mc))
-           (nv (if (f64= ns 0.0) 0.0 (f64* ns (f32-vec-dot v v)))))
-      (bytes-concat (list (bytes-from-tvec v 0 dim) (bytes-from-tvec (f32-vec-make 1 (if (f64= nv 0.0) 0.0 nv)) 0 1)
-                          (pad-bytes (fx- rw (fx+ dim 1)))))))
-
   ;; Seal a full 64-row staged tail (slab fl, id vector ids, newest-first side lists) into one IvfChunk.
   (def- ivf-flush-chunk ((fl f32-vec) (ns (list f64)) (ids i64-vec) (codes (list u8-vec))) -> IvfChunk
     (make-ivfchunk fl (f64-vec-from-list (reverse ns)) ids (apply vec (reverse codes))))
 
-  ;; One chunk holding the rows of older chunk a followed by the rows of newer chunk b.
+  ;; One chunk holding the rows of older chunk a followed by the rows of newer chunk b (zero string cap).
   (def- ivf-concat-chunks ((a IvfChunk) (b IvfChunk)) -> IvfChunk
     (let* ((fa (ivfchunk-flat a)) (fb (ivfchunk-flat b)) (la (f32-vec-len fa)) (lb (f32-vec-len fb))
-           (na (ivfchunk-norms a)) (nb (ivfchunk-norms b)) (ia (ivfchunk-ids a)) (ib (ivfchunk-ids b)))
+           (na (ivfchunk-norms a)) (nb (ivfchunk-norms b)) (n1 (f64-vec-len na)) (n2 (f64-vec-len nb))
+           (ia (ivfchunk-ids a)) (ib (ivfchunk-ids b)) (i1 (i64-vec-len ia)) (i2 (i64-vec-len ib)))
       (make-ivfchunk
-        (bytes-to-f32-vec (bytes-concat (list (bytes-from-tvec fa 0 la) (bytes-from-tvec fb 0 lb))) 0 (fx+ la lb))
-        (bytes-to-f64-vec (bytes-concat (list (bytes-from-tvec na 0 (f64-vec-len na)) (bytes-from-tvec nb 0 (f64-vec-len nb))))
-          0 (fx+ (f64-vec-len na) (f64-vec-len nb)))
-        (bytes-to-i64-vec (bytes-concat (list (bytes-from-tvec ia 0 (i64-vec-len ia)) (bytes-from-tvec ib 0 (i64-vec-len ib))))
-          0 (fx+ (i64-vec-len ia) (i64-vec-len ib)))
+        (slab-copy-row fb 0 lb la (slab-copy-row fa 0 la 0 (f32-vec-make (fx+ la lb) 0.0)))
+        (f64-copy-at nb 0 n2 n1 (f64-copy-at na 0 n1 0 (f64-zeros (fx+ n1 n2))))
+        (i64-copy-at ib 0 i2 i1 (i64-copy-at ia 0 i1 0 (i64-vec-make (fx+ i1 i2) 0)))
         (vec-append (ivfchunk-codes a) (ivfchunk-codes b)))))
 
   ;; Push a sealed chunk after merging it with each newest chunk of equal size (binary counter: O(log n) chunks).
@@ -1608,41 +1610,37 @@
   ;; Add a vector with given id to the IVF-SQ8 index (persistent; O(log n) amortized row copies via a staged tail
   ;; slab sealed every 64 rows into binary-counter chunks). A list already holding 2^24 rows ignores further adds.
   (def ivfsq8-add ((idx IvfSq8Index) (id i64) (v f32-vec)) -> IvfSq8Index
-    (if (or (not (ivf-index-ok? idx)) (not (fx= (f32-vec-len v) (ivfsq8index-dim idx))))
+    (if (or (not (ivf-index-ok? idx)) (not (fx= (f32-vec-len v) (ivfsq8core-dim idx))))
       idx
-      (let* ((mc (ivfsq8index-mc idx))
-             (dim (ivfsq8index-dim idx))
-             (nl (ivfsq8index-nlist idx))
+      (let* ((mc (ivfsq8core-mc idx))
+             (dim (ivfsq8core-dim idx))
+             (nl (ivfsq8core-nlist idx))
              (pv (metric-prep mc v))
-             (c (km-assign-n mc (ivfsq8index-cents idx) (ivfsq8index-cnorms idx) nl pv))
-             (tails (ivfsq8index-tails idx))
+             (c (km-assign-n mc (ivfsq8core-cents idx) (ivfsq8core-cnorms idx) nl pv))
+             (tails (ivfsq8core-tails idx))
              (tl (pvec-ref tails c))
-             (base-n (i64-vec-len (vec-ref (ivfsq8index-lids idx) c)))
+             (base-n (i64-vec-len (vec-ref (ivfsq8core-lids idx) c)))
              (tlen (ivftail-t-len tl))
              (cur-n (fx+ base-n (fx+ (ivftail-c-rows tl) tlen))))
         (if (fx>= cur-n 16777216)
           idx
-          (let* ((code (sq-encode pv (ivfsq8index-sq-lo idx) (ivfsq8index-sq-step idx) 0
+          (let* ((code (sq-encode pv (ivfsq8core-sq-lo idx) (ivfsq8core-sq-step idx) 0
                          (u8-vec-make (f32-vec-len pv) 0)))
                  (rw (row-width dim))
                  (tlen1 (fx+ tlen 1))
-                 (fl1 (bytes-to-f32-vec (bytes-concat (list (bytes-from-tvec (ivftail-t-flat tl) 0 (fx* tlen rw))
-                                                            (slab-row-bytes mc pv dim rw)))
-                        0 (fx* tlen1 rw)))
+                 (fl1 (slab-push mc (ivftail-t-flat tl) dim rw tlen tlen1 pv))
                  (ns1 (cons (metric-norm mc pv) (ivftail-t-norms tl)))
-                 (ids1 (bytes-to-i64-vec (bytes-concat (list (bytes-from-tvec (ivftail-t-ids tl) 0 tlen)
-                                                             (bytes-from-tvec (i64-vec-make 1 id) 0 1)))
-                         0 tlen1))
+                 (ids1 (i64-vec-set (i64-copy-at (ivftail-t-ids tl) 0 tlen 0 (i64-vec-make tlen1 0)) tlen id))
                  (cs1 (cons code (ivftail-t-codes tl)))
                  (tl1 (if (fx< tlen1 64)
                         (make-ivftail (ivftail-chunks tl) (ivftail-c-rows tl) fl1 ns1 ids1 cs1 tlen1)
                         (make-ivftail (ivf-push-chunk (ivftail-chunks tl) (ivf-flush-chunk fl1 ns1 ids1 cs1))
                                       (fx+ (ivftail-c-rows tl) 64) (f32-vec-make 0 0.0) nil (i64-vec-make 0 0) nil 0))))
-            (make-ivfsq8core (ivfsq8index-metric idx) dim (ivfsq8index-nlist idx) mc
-              (ivfsq8index-ns idx) (ivfsq8index-ds idx) (fx+ (ivfsq8index-n idx) 1)
-              (ivfsq8index-cents idx) (ivfsq8index-cnorms idx) (ivfsq8index-cflat idx)
-              (ivfsq8index-lflat idx) (ivfsq8index-lnorms idx) (ivfsq8index-lids idx) (ivfsq8index-lcodes idx)
-              (ivfsq8index-sq-lo idx) (ivfsq8index-sq-step idx) (pvec-set tails c tl1)))))))
+            (make-ivfsq8core (ivfsq8core-metric idx) dim (ivfsq8core-nlist idx) mc
+              (ivfsq8core-ns idx) (ivfsq8core-ds idx) (fx+ (ivfsq8core-n idx) 1)
+              (ivfsq8core-cents idx) (ivfsq8core-cnorms idx) (ivfsq8core-cflat idx)
+              (ivfsq8core-lflat idx) (ivfsq8core-lnorms idx) (ivfsq8core-lids idx) (ivfsq8core-lcodes idx)
+              (ivfsq8core-sq-lo idx) (ivfsq8core-sq-step idx) (pvec-set tails c tl1)))))))
 
   ;; Bulk-build: train, then route every vector to its list in one O(n) pass.
   ;; Returns empty shell on invalid dim, vector dim mismatch, or short ids.
@@ -1654,23 +1652,23 @@
         (let* ((t0 (ivfsq8-train-vec metric dim nlist data n-iter)))
           (if (not (ivf-index-ok? t0))
             t0
-            (let* ((mc (ivfsq8index-mc t0))
+            (let* ((mc (ivfsq8core-mc t0))
                    (vs (metric-prep-all mc data))
-                   (nc (ivfsq8index-nlist t0))
+                   (nc (ivfsq8core-nlist t0))
                    (groups (ivf-group mc t0 vs (fx- (len vs) 1) (vec-make nc nil))))
-              (make-ivfsq8index metric dim nc mc (ivfsq8index-ns t0) (ivfsq8index-ds t0) (len vs)
-                (ivfsq8index-cents t0) (ivfsq8index-cnorms t0) (ivfsq8index-cflat t0)
+              (make-ivfsq8index metric dim nc mc (ivfsq8core-ns t0) (ivfsq8core-ds t0) (len vs)
+                (ivfsq8core-cents t0) (ivfsq8core-cnorms t0) (ivfsq8core-cflat t0)
                 (apply vec (grp-map-v mc vs dim groups 0 nil))
                 (apply vec (grp-map-n mc vs groups 0 nil))
                 (apply vec (grp-map-i ids groups 0 nil))
                 (apply vec (grp-map-c t0 vs groups 0 nil))
-                (ivfsq8index-sq-lo t0) (ivfsq8index-sq-step t0))))))))
+                (ivfsq8core-sq-lo t0) (ivfsq8core-sq-step t0))))))))
 
   ;; Prepend slots i..0 to their nearest list in place (so every list ends up in ascending slot order).
   (def- ivf-group ((mc i64) (ix IvfSq8Index) (vs (vec f32-vec)) (i i64) (g (!vec (list i64))))
       -> (vec (list i64))
     (if (fx< i 0) g
-      (let* ((c (km-assign mc (ivfsq8index-cents ix) (ivfsq8index-cnorms ix) (vec-ref vs i))))
+      (let* ((c (km-assign mc (ivfsq8core-cents ix) (ivfsq8core-cnorms ix) (vec-ref vs i))))
         (ivf-group mc ix vs (fx- i 1) (vec-set g c (cons i (vec-ref g c)))))))
 
   ;; Member vectors of each list as one contiguous slab.
@@ -1716,21 +1714,21 @@
     (if (null xs) (reverse acc)
       (let* ((v (vec-ref vs (car xs))))
         (slots->codes ix vs (cdr xs)
-          (cons (sq-encode v (ivfsq8index-sq-lo ix) (ivfsq8index-sq-step ix) 0 (u8-vec-make (f32-vec-len v) 0))
+          (cons (sq-encode v (ivfsq8core-sq-lo ix) (ivfsq8core-sq-step ix) 0 (u8-vec-make (f32-vec-len v) 0))
                 acc)))))
 
   ;; Return number of vectors in IVF-SQ8 index.
-  (def ivfsq8-count ((idx IvfSq8Index)) -> i64 (ivfsq8index-n idx))
+  (def ivfsq8-count ((idx IvfSq8Index)) -> i64 (ivfsq8core-n idx))
 
   ;; Top-k of one query form into a reusable scratch: rank the centroid slab into the np-result probe beam at
   ;; pb = 524 + 2k, then merge every probed list slab into the k-result beam at 520 under payload c*2^24 + row.
   (def- ivf-topk ((ix IvfSq8Index) (s !f64-vec) (q f32-vec) (k i64) (np i64)) -> !f64-vec
     (let* ((pb (fx+ 524 (fx* 2 k)))
-           (rw (row-width (ivfsq8index-dim ix)))
+           (rw (row-width (ivfsq8core-dim ix)))
            (e (i32-vec-make 0 0))
            (sk (u8-vec-make 0 0))
            ((s1 !f64-vec) (f64-beam-reset (f64-beam-reset s 520 k 0) pb np 0))
-           ((s2 !f64-vec) (rows-merge s1 q (ivfsq8index-cflat ix) rw e 0 0 (ivfsq8index-nlist ix) pb sk)))
+           ((s2 !f64-vec) (rows-merge s1 q (ivfsq8core-cflat ix) rw e 0 0 (ivfsq8core-nlist ix) pb sk)))
       (f64-beam-sort (ivf-lists (f64-beam-sort s2 pb np) ix q 0 pb np k) 520 k)))
 
   ;; Merge chunks (oldest first) of one list into the result beam at 520, numbering their rows from pbase.
@@ -1744,14 +1742,14 @@
 
   ;; Merge base slab, chunks, and the <64-row staged tail slab of list c into the result beam.
   (def- ivf-merge-one-list ((s !f64-vec) (ix IvfSq8Index) (q f32-vec) (c i64)) -> !f64-vec
-    (let* ((rw (row-width (ivfsq8index-dim ix)))
-           (bn (i64-vec-len (vec-ref (ivfsq8index-lids ix) c)))
+    (let* ((rw (row-width (ivfsq8core-dim ix)))
+           (bn (i64-vec-len (vec-ref (ivfsq8core-lids ix) c)))
            (pbase0 (fx* c 16777216))
            ((s1 !f64-vec) (if (fx> bn 0)
-                            (rows-merge s q (vec-ref (ivfsq8index-lflat ix) c) rw (i32-vec-make 0 0)
+                            (rows-merge s q (vec-ref (ivfsq8core-lflat ix) c) rw (i32-vec-make 0 0)
                               pbase0 0 bn 520 (u8-vec-make 0 0))
                             s))
-           (tl (pvec-ref (ivfsq8index-tails ix) c))
+           (tl (pvec-ref (ivfsq8core-tails ix) c))
            (crows (ivftail-c-rows tl))
            ((s2 !f64-vec) (if (fx> crows 0)
                             (ivf-merge-chunks s1 q rw (reverse (ivftail-chunks tl)) (fx+ pbase0 bn))
@@ -1774,11 +1772,11 @@
   (def- ivf-ext ((ix IvfSq8Index) (p i64)) -> i64
     (let* ((c (fxshr p 24))
            (row (fxand p 16777215))
-           (bids (vec-ref (ivfsq8index-lids ix) c))
+           (bids (vec-ref (ivfsq8core-lids ix) c))
            (bn (i64-vec-len bids)))
       (if (fx< row bn)
         (i64-vec-ref bids row)
-        (let* ((tl (pvec-ref (ivfsq8index-tails ix) c))
+        (let* ((tl (pvec-ref (ivfsq8core-tails ix) c))
                (r (fx- row bn))
                (cr (ivftail-c-rows tl)))
           (if (fx>= r cr)
@@ -1793,7 +1791,7 @@
 
   ;; Number of lists probed for a requested nprobe.
   (def- ivf-np ((ix IvfSq8Index) (nprobe i64)) -> i64
-    (imax 1 (imin nprobe (ivfsq8index-nlist ix))))
+    (imax 1 (imin nprobe (ivfsq8core-nlist ix))))
 
   ;; Sorted IVF results j..k-1 as ascending (external id . dist) pairs (unscaling qform-search keys by ds / sc before adding qc).
   (def- ivf-results ((ix IvfSq8Index) (s f64-vec) (qc f64) (sc f64) (j i64) (k i64) (acc (list (pair i64 f64))))
@@ -1802,20 +1800,20 @@
       (if (or (fx>= j k) (not (f64< (f64-vec-ref s o) 1.0e299))) (reverse acc)
         (ivf-results ix s qc sc (fx+ j 1) k
           (cons (cons (ivf-ext ix (f64->int (f64-vec-ref s (fx+ o 1))))
-                      (report-dist (ivfsq8index-mc ix) (f64+ (f64* (ivfsq8index-ds ix) (f64/ (f64-vec-ref s o) sc)) qc)))
+                      (report-dist (ivfsq8core-mc ix) (f64+ (f64* (ivfsq8core-ds ix) (f64/ (f64-vec-ref s o) sc)) qc)))
                 acc)))))
 
   ;; Probe the nprobe nearest lists and scan them with the SIMD gather-dot; top-k ascending (nil on dim mismatch or forged index).
   (def ivfsq8-search ((idx IvfSq8Index) (query f32-vec) (k i64) (nprobe i64)) -> (list (pair i64 f64))
-    (if (or (not (ivf-index-ok? idx)) (fx<= k 0) (fx= (ivfsq8index-n idx) 0)
-            (not (fx= (f32-vec-len query) (ivfsq8index-dim idx))))
+    (if (or (not (ivf-index-ok? idx)) (fx<= k 0) (fx= (ivfsq8core-n idx) 0)
+            (not (fx= (f32-vec-len query) (ivfsq8core-dim idx))))
       nil
       (let* ((np (ivf-np idx nprobe))
-             (kk (imin k (ivfsq8index-n idx)))
-             (mc (ivfsq8index-mc idx))
+             (kk (imin k (ivfsq8core-n idx)))
+             (mc (ivfsq8core-mc idx))
              (q (metric-prep mc query))
              (sc (query-scale q))
-             (s (ivf-topk idx (f64-zeros (fx+ 528 (fx* 2 (fx+ kk np)))) (qform-search mc q (ivfsq8index-dim idx) (row-width (ivfsq8index-dim idx)) sc) kk np)))
+             (s (ivf-topk idx (f64-zeros (fx+ 528 (fx* 2 (fx+ kk np)))) (qform-search mc q (ivfsq8core-dim idx) (row-width (ivfsq8core-dim idx)) sc) kk np)))
         (ivf-results idx s (metric-qc mc (f32-vec-dot q q)) sc 0 kk nil))))
 
   ;; Batch IVF search sharing one scratch: nq*k external ids (row-major, -1 padded). At most n results exist per query,
@@ -1823,13 +1821,13 @@
   (def ivfsq8-search-batch ((idx IvfSq8Index) (qs (vec f32-vec)) (k i64) (nprobe i64)) -> i64-vec
     (let* ((kk (imax 0 k))
            (ok (ivf-index-ok? idx))
-           (nk (if ok (imin kk (ivfsq8index-n idx)) 0))
+           (nk (if ok (imin kk (ivfsq8core-n idx)) 0))
            (np (if ok (ivf-np idx nprobe) 1))
-           (mc (ivfsq8index-mc idx)))
-      (if (or (not ok) (fx= nk 0) (fx= (len qs) 0) (not (all-dim-ok qs (ivfsq8index-dim idx) 0 (len qs))))
+           (mc (ivfsq8core-mc idx)))
+      (if (or (not ok) (fx= nk 0) (fx= (len qs) 0) (not (all-dim-ok qs (ivfsq8core-dim idx) 0 (len qs))))
         (i64-vec-make (batch-lanes (len qs) kk) -1)
         (ivf-batch idx (f64-zeros (fx+ 528 (fx* 2 (fx+ nk np))))
-          (qforms-search mc (metric-prep-all mc qs) (ivfsq8index-dim idx) (row-width (ivfsq8index-dim idx)) (fx- (len qs) 1) nil) kk nk np 0
+          (qforms-search mc (metric-prep-all mc qs) (ivfsq8core-dim idx) (row-width (ivfsq8core-dim idx)) (fx- (len qs) 1) nil) kk nk np 0
           (i64-vec-make (batch-lanes (len qs) kk) -1)))))
 
   ;; Search query form i of an IVF batch (nk results) into the shared scratch, then emit its ids into a row of stride k.
@@ -1857,15 +1855,27 @@
   ;; Largest slab a decoded index may hold, in f32 lanes (the runtime packed-vector ceiling).
   (def- avec-max-lanes () -> i64 33554432)
 
+  ;; Collect slab, norm, and id byte chunks across chronological overlay chunks for AVEC v2 serialization.
+  (def- flat-enc-ocs ((ocs (list FlatChunk)) (fw i64) (fl (list str)) (nl (list str)) (il (list str)))
+      -> (tuple (list str) (list str) (list str))
+    (if (null ocs) (vec (reverse fl) (reverse nl) (reverse il))
+      (let* ((ch (car ocs)) (cn (flatchunk-n ch)))
+        (flat-enc-ocs (cdr ocs) fw
+          (cons (bytes-from-tvec (flatchunk-flat ch) 0 (fx* cn fw)) fl)
+          (cons (bytes-from-tvec (flatchunk-norms ch) 0 cn) nl)
+          (cons (avec-ids (flatchunk-ids ch) 0 cn (strbuf-new (fx* 8 cn))) il)))))
+
   ;; Encode a flat vector index (header, slab rows, cached norms, external ids) with magic and CRC32C ("" on forged index).
   (def vec-index-encode ((idx FlatVecIndex)) -> str
     (if (not (flat-index-ok? idx)) ""
-      (let* ((n (flatvecindex-n idx))
+      (let* ((n (flatveccore-n idx)) (bn (flatveccore-bn idx)) (fw (flat-width (flatveccore-dim idx)))
+             (fp0 (if (fx> bn 0) (list (bytes-from-tvec (flatveccore-flat idx) 0 (fx* bn fw))) nil))
+             (np0 (if (fx> bn 0) (list (bytes-from-tvec (flatveccore-norms idx) 0 bn)) nil))
+             (ip0 (if (fx> bn 0) (list (avec-ids (flatveccore-ids idx) 0 bn (strbuf-new (fx* 8 bn)))) nil))
+             (parts (flat-enc-ocs (flat-all-chunks idx) fw fp0 np0 ip0))
              (body (bytes-concat
-                     (list "AVEC" (dbt/enc-u32 2) (dbt/enc-u32 (flatvecindex-mc idx)) (dbt/enc-u32 (flatvecindex-dim idx))
-                           (dbt/enc-u32 n) (bytes-from-tvec (flatvecindex-flat idx) 0 (fx* n (flat-width (flatvecindex-dim idx))))
-                           (bytes-from-tvec (flatvecindex-norms idx) 0 n)
-                           (avec-ids (flatvecindex-ids idx) 0 n (strbuf-new (fx* 8 n)))))))
+                     (list "AVEC" (dbt/enc-u32 2) (dbt/enc-u32 (flatveccore-mc idx)) (dbt/enc-u32 (flatveccore-dim idx))
+                           (dbt/enc-u32 n) (bytes-concat (at parts 0)) (bytes-concat (at parts 1)) (bytes-concat (at parts 2))))))
         (cat body (dbt/enc-u32 (dbt/crc32c body))))))
 
   ;; External ids of slots i..n-1 as 8-byte two's-complement words (an empty id vector maps each slot to itself).
