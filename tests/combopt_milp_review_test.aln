@@ -342,10 +342,10 @@
   (let* ((a (r15-dos-a)) (b (r15-dos-b)) (c (f64-vec-make 16 1.0))
          (lo (vec-make 16 nil)) (hi (vec-make 16 nil)) (ig (u8-vec-make 16 0))
          (ones (f64-vec-make 17 1.0))
-         (ctx (ex/make-farkasctx a b lo hi ones ones))
+         (ctx (ex/make-farkasctx a b lo hi ones ones nil))
          (a2 (fill-r15-cap-a (f64-vec-make 272 0.0) 0 0 17))
          (b2 (put (f64-vec-make 17 1.0) 16 -17.0))
-         (ctx2 (ex/make-farkasctx a2 b2 lo hi ones ones)))
+         (ctx2 (ex/make-farkasctx a2 b2 lo hi ones ones nil)))
     (and
       (unbounded-or-invalid? (m/milp-solve a b c lo hi ig (lim/opt-limits)))
       (eq (ex/farkas-original-status ctx ones) 'spread-cap)
