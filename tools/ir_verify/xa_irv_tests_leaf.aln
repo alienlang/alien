@@ -225,9 +225,140 @@
       (list "a64-vmk-neg-addr-swapped" nil
         (funcall mk-gc "xfn_vmkn20" '((movz 2 16 0) (add-r 16 2 27) (mov-rr 5 16) (add-i 0 5 5))) err-r1))))
 
+;; Build a v2 AArch64 MIR dump exercising A-CSP sibling tail-call verification (direct or `.Ltm_*` tail-merged).
+(def- xav-a64-tm-mk-csp ((fnm str) (call-op sym) (callee str) (blk1-ir list) (epilogue-ir list)) -> list
+  (let* ((pre (list (list 'lbl fnm) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
+                    '(movz 16 3 0) '(stp-off 19 16 29 -2) '(movz 16 7 0) '(stp-off 16 20 29 -4)
+                    '(mov-rr 19 0)))
+         (b0 '((cmp-i 0 7) (bcond "eq" 1)))
+         (b2 (append '((mov-rr 0 19)) epilogue-ir))
+         (b1 (append '((lbl 1) (mov-rr 0 19)) blk1-ir))
+         (s0 (xav-list-len pre))
+         (e0 (fx+ s0 (xav-list-len b0)))
+         (e2 (fx+ e0 (xav-list-len b2)))
+         (e1 (fx+ e2 (xav-list-len b1)))
+         (call-f1 (if (eq call-op 'call.rt)
+                    (list '= '(r1 val) (list 'call.rt '(attr safepoint t) (list 'sym (string-to-symbol callee)) 'x))
+                    (list '= '(r1 val) (list call-op '(attr safepoint t) (list 'sym (string-to-symbol callee)) 'x))))
+         (call-f2 (if (eq call-op 'call.rt)
+                    (list '= '(r2 val) (list 'call.rt '(attr safepoint t) (list 'sym (string-to-symbol callee)) 'x))
+                    (list '= '(r2 val) (list call-op '(attr safepoint t) (list 'sym (string-to-symbol callee)) 'x))))
+         (air (list 'air-module 'tm_csp
+                (list 'func 'xfn_tgt '((x val)) '-> '(val)
+                  '(attrs (effects read write alloc move hp trap))
+                  '(block entry ((x val)) (ret x)))
+                (list 'func 'xfn_other '((x val)) '-> '(val)
+                  '(attrs (effects read write alloc move hp trap))
+                  '(block entry ((x val)) (ret x)))
+                (list 'func (string-to-symbol fnm) '((x val)) '-> '(val)
+                  '(attrs (effects read write alloc move hp trap))
+                  '(block entry ((x val)) (= (w i64) (l.val.bits x)) (= (c b1) (l.eq w (i 7))) (br c b1 b2))
+                  (list 'block 'b1 '() '(attrs cold) call-f1 '(ret r1))
+                  (list 'block 'b2 '() '(attrs cold) call-f2 '(ret r2)))))
+         (ir (append pre (append b0 (append b2 b1))))
+         (imap (list 'imap (list 'fn fnm)
+                 (list 0 0 'main s0 s0) (list 0 1 'main s0 s0) (list 0 2 'main s0 e0)
+                 (list 2 0 'main e0 e2) (list 2 1 'main e2 e2)
+                 (list 1 0 'main e2 e1) (list 1 1 'main e1 e1)))
+         (tgt-fent (list "xfn_tgt" 0 0 nil '((lbl "xfn_tgt") (ret)) nil
+                         '(ev 1 (csp-v1 0 -1 (imap (fn "xfn_tgt") (0 0 main 1 2)) (def ("x" ((main -2 0)) "x0")) (use) (calls))
+                              (air-fn "xfn_tgt")
+                              (tier2-v1 (sig (params val) (rets val) legacy) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))))
+         (oth-fent (list "xfn_other" 0 0 nil '((lbl "xfn_other") (ret)) nil
+                         '(ev 1 (csp-v1 0 -1 (imap (fn "xfn_other") (0 0 main 1 2)) (def ("x" ((main -2 0)) "x0")) (use) (calls))
+                              (air-fn "xfn_other")
+                              (tier2-v1 (sig (params val) (rets val) legacy) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))))
+         (fn-fent (list fnm 3 64 nil ir nil
+                        (list 'ev 1
+                          (list 'csp-v1 3 7 imap '(def ("x" ((main -2 0)) "x19")) '(use) '(calls))
+                          (list 'air-fn fnm)
+                          '(tier2-v1 (sig (params val) (rets val) legacy) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))))
+    (list 'xa-air-a64-mir-dump-v2 "tm-csp" nil air (list tgt-fent oth-fent fn-fent))))
+
+;; Positive A-CSP fixtures for `.Ltm_*` tail-merged sibling tail calls (core, dual MV-clear, deep, call.u, x17 deep).
+(def- xav-a64-tm-pos-cases () -> list
+  (list
+    (list "a64-tm-pos-core" nil
+      (xav-a64-tm-mk-csp "xfn_tmp0" 'call "xfn_tgt"
+        '((b ".Ltm_xfn_tmp0_0"))
+        '((lbl ".Ltm_xfn_tmp0_0") (ldp-off 20 19 29 -3) (mov-rr 31 29) (ldp-post 29 30 31 2) (b "xfn_tgt"))))
+    (list "a64-tm-pos-dual" nil
+      (xav-a64-tm-mk-csp "xfn_tmp1" 'call "xfn_tgt"
+        '((b ".Ltm_xfn_tmp1_0"))
+        '((lbl ".Ltm_xfn_tmp1_0") (str-x 31 28 224) (lbl ".Ltm_xfn_tmp1_1")
+          (ldp-off 20 19 29 -3) (mov-rr 31 29) (ldp-post 29 30 31 2) (b "xfn_tgt"))))
+    (list "a64-tm-pos-deep" nil
+      (xav-a64-tm-mk-csp "xfn_tmp2" 'call "xfn_tgt"
+        '((b ".Ltm_xfn_tmp2_0"))
+        '((lbl ".Ltm_xfn_tmp2_0") (sub-i 19 29 16) (ldr-x 19 19 0) (ldur-x 20 29 -24)
+          (mov-rr 31 29) (ldp-post 29 30 31 2) (b "xfn_tgt"))))
+    (list "a64-tm-pos-callu" nil
+      (xav-a64-tm-mk-csp "xfn_tmp3" 'call.u "xfn_tgt"
+        '((b ".Ltm_xfn_tmp3_0"))
+        '((lbl ".Ltm_xfn_tmp3_0") (ldp-off 20 19 29 -3) (mov-rr 31 29) (ldp-post 29 30 31 2) (b "xfn_tgt"))))
+    (list "a64-tm-pos-deep-x17" nil
+      (xav-a64-tm-mk-csp "xfn_tmp4" 'call "xfn_tgt"
+        '((b ".Ltm_xfn_tmp4_0"))
+        '((lbl ".Ltm_xfn_tmp4_0") (sub-i 17 29 24) (ldr-x 20 17 0) (ldur-x 19 29 -16)
+          (mov-rr 31 29) (ldp-post 29 30 31 2) (b "xfn_tgt"))))))
+
+;; Negative A-CSP fixtures pinning `.Ltm_*` tail-merge soundness and sibling tail-call callee matching.
+(def- xav-a64-tm-neg-cases () -> list
+  (let* ((err-miss "at (1 0) has no main call record")
+         (epi '((ldp-off 20 19 29 -3) (mov-rr 31 29) (ldp-post 29 30 31 2) (b "xfn_tgt")))
+         (mk-bad (lambda ((nm str) (fnm str) (lbl str) (bad list)) -> list
+                   (list nm nil (xav-a64-tm-mk-csp fnm 'call "xfn_tgt" (list (list 'b lbl))
+                                  (cons (list 'lbl lbl) (append bad epi))) err-miss))))
+    (list
+      (list "a64-tm-neg-ret" nil
+        (xav-a64-tm-mk-csp "xfn_tmn0" 'call "xfn_tgt"
+          '((b ".Ltm_xfn_tmn0_0"))
+          '((lbl ".Ltm_xfn_tmn0_0") (ldp-off 20 19 29 -3) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))) err-miss)
+      (list "a64-tm-neg-wrong-callee" nil
+        (xav-a64-tm-mk-csp "xfn_tmn1" 'call "xfn_tgt"
+          '((b ".Ltm_xfn_tmn1_0"))
+          '((lbl ".Ltm_xfn_tmn1_0") (ldp-off 20 19 29 -3) (mov-rr 31 29) (ldp-post 29 30 31 2) (b "xfn_other"))) err-miss)
+      (list "a64-tm-neg-direct-wrong-callee" nil
+        (xav-a64-tm-mk-csp "xfn_tmn2" 'call "xfn_tgt"
+          '((ldp-off 20 19 29 -3) (mov-rr 31 29) (ldp-post 29 30 31 2) (b "xfn_other")) epi) err-miss)
+      (list "a64-tm-neg-direct-rt-for-call" nil
+        (xav-a64-tm-mk-csp "xfn_tmn3" 'call "xfn_tgt"
+          '((ldp-off 20 19 29 -3) (mov-rr 31 29) (ldp-post 29 30 31 2) (b "rt_b_str")) epi) err-miss)
+      (list "a64-tm-neg-call-rt-mismatch" nil
+        (xav-a64-tm-mk-csp "xfn_tmn4" 'call.rt "rt_b_str"
+          '((b ".Ltm_xfn_tmn4_0"))
+          '((lbl ".Ltm_xfn_tmn4_0") (ldp-off 20 19 29 -3) (mov-rr 31 29) (ldp-post 29 30 31 2) (b "rt_b_len"))) err-miss)
+      (list "a64-tm-neg-non-tm-lbl" nil
+        (xav-a64-tm-mk-csp "xfn_tmn5" 'call "xfn_tgt"
+          '((b ".Lother_0")) (cons '(lbl ".Lother_0") epi)) err-miss)
+      (funcall mk-bad "a64-tm-neg-chain" "xfn_tmn6" ".Ltm_xfn_tmn6_0" '((b ".Ltm_xfn_tmn6_1") (lbl ".Ltm_xfn_tmn6_1")))
+      (funcall mk-bad "a64-tm-neg-branch" "xfn_tmn7" ".Ltm_xfn_tmn7_0" '((cbz 0 1)))
+      (funcall mk-bad "a64-tm-neg-bad-ldur-reg" "xfn_tmn8" ".Ltm_xfn_tmn8_0" '((ldur-x 0 29 -16)))
+      (funcall mk-bad "a64-tm-neg-bad-op" "xfn_tmn9" ".Ltm_xfn_tmn9_0" '((movz 0 0 0)))
+      (funcall mk-bad "a64-tm-neg-dangling-sub" "xfn_tmn10" ".Ltm_xfn_tmn10_0" '((sub-i 19 29 16)))
+      (funcall mk-bad "a64-tm-neg-non-tm-fallthru" "xfn_tmn11" ".Ltm_xfn_tmn11_0" '((lbl 99)))
+      (funcall mk-bad "a64-tm-neg-wrong-base-ldur" "xfn_tmn12" ".Ltm_xfn_tmn12_0" '((ldur-x 19 28 0)))
+      (funcall mk-bad "a64-tm-neg-deep-wrong-reg" "xfn_tmn13" ".Ltm_xfn_tmn13_0" '((sub-i 17 29 16) (ldr-x 0 17 0)))
+      (funcall mk-bad "a64-tm-neg-mv-count" "xfn_tmn14" ".Ltm_xfn_tmn14_0" '((str-x 31 28 216)))
+      (funcall mk-bad "a64-tm-neg-addi-x1" "xfn_tmn15" ".Ltm_xfn_tmn15_0" '((add-i 1 31 0)))
+      (funcall mk-bad "a64-tm-neg-ldp-base-x0" "xfn_tmn16" ".Ltm_xfn_tmn16_0" '((ldp-off 19 20 0 0)))
+      (funcall mk-bad "a64-tm-neg-ldp-x0" "xfn_tmn17" ".Ltm_xfn_tmn17_0" '((ldp-off 0 19 29 -3)))
+      (funcall mk-bad "a64-tm-neg-ldp-r2-x0" "xfn_tmn18" ".Ltm_xfn_tmn18_0" '((ldp-off 19 0 29 -3)))
+      (funcall mk-bad "a64-tm-neg-ldurd-d0" "xfn_tmn19" ".Ltm_xfn_tmn19_0" '((ldur-d 0 29 -16)))
+      (funcall mk-bad "a64-tm-neg-deep-off" "xfn_tmn20" ".Ltm_xfn_tmn20_0" '((sub-i 19 29 16) (ldr-x 19 19 8)))
+      (funcall mk-bad "a64-tm-neg-deep-base" "xfn_tmn21" ".Ltm_xfn_tmn21_0" '((sub-i 19 29 16) (ldr-x 19 20 0)))
+      (funcall mk-bad "a64-tm-neg-deep-x1" "xfn_tmn22" ".Ltm_xfn_tmn22_0" '((sub-i 1 29 16) (ldr-x 19 1 0)))
+      (funcall mk-bad "a64-tm-neg-deep-src" "xfn_tmn23" ".Ltm_xfn_tmn23_0" '((sub-i 19 0 16) (ldr-x 19 19 0)))
+      (funcall mk-bad "a64-tm-neg-deep-d1" "xfn_tmn24" ".Ltm_xfn_tmn24_0" '((sub-i 17 29 16) (ldr-d 1 17 0)))
+      (funcall mk-bad "a64-tm-neg-str-lbl" "xfn_tmn25" ".Ltm_xfn_tmn25_0" '((lbl ".Lfoo")))
+      (list "a64-tm-neg-dup-lbl" nil
+        (xav-a64-tm-mk-csp "xfn_tmn26" 'call "xfn_tgt"
+          '((b ".Ltm_xfn_tmn26_0"))
+          (append (cons '(lbl ".Ltm_xfn_tmn26_0") epi) (cons '(lbl ".Ltm_xfn_tmn26_0") epi))) err-miss))))
+
 ;; Real-compile AArch64 `-O1` and `-O2` `--strict-binding` fixtures for inline `vec-make` live across `rt_alloc`
 ;; cold-path GC-slot saves, consecutive bumps inside `with-arena`, epilogue-merge `.Ltm_*` label preservation,
-;; loop/merge-rotated `(dup 1)` cold entry, and root-register liveness across safepoints.
+;; 3-way sibling tail-call `.Ltm_*` epilogue merging, loop/merge-rotated `(dup 1)` cold entry, and root liveness.
 (def xav-a64-vmk-run-real ((comp str) (td str) (rt-a list)) (!fs !exec !try)
   (let* ((src (cat
                 "(def- chk ((v vec) (i i64) (n i64) e) -> bool\n"
@@ -256,10 +387,22 @@
                 "(def dup-cold (xs) -> vec\n"
                 "  (let ((n (len xs)))\n"
                 "    (dup-fill xs (fx- n 1) (vec-make n (car xs)))))\n"
+                "(struct TmBox (v i64) (msg str))\n"
+                "(def- tail-merge-3 ((k i64) a b c) -> i64\n"
+                "  (let ((h1 (helper k)))\n"
+                "    (if (fx= h1 0) (tmbox-v a)\n"
+                "      (let ((h2 (helper (fx- k 1))))\n"
+                "        (if (fx= h2 0) (tmbox-v b)\n"
+                "          (let ((h3 (helper (fx- k 2)))) (if (fx= h3 0) (tmbox-v c) 0)))))))\n"
                 "(def main () -> i64\n"
-                "  (if (and (two-bump 5 42) (fx= (car (live-save 12 7)) 12)\n"
-                "           (fx= (vec-len (epi-merge 1 4 0 9)) 4)\n"
-                "           (fx= (vec-len (dup-cold (list 1 2 3))) 3)) 0 1))\n"))
+                "  (let ((b1 (make-tmbox 10 \"a\")) (b2 (make-tmbox 20 \"b\")) (b3 (make-tmbox 30 \"c\")) (f tmbox-v))\n"
+                "    (if (and (two-bump 5 42) (fx= (car (live-save 12 7)) 12)\n"
+                "             (fx= (vec-len (epi-merge 1 4 0 9)) 4)\n"
+                "             (fx= (vec-len (dup-cold (list 1 2 3))) 3)\n"
+                "             (fx= (funcall f b1) 10)\n"
+                "             (fx= (tail-merge-3 0 b1 b2 b3) 10)\n"
+                "             (fx= (tail-merge-3 1 b1 b2 b3) 20)\n"
+                "             (fx= (tail-merge-3 2 b1 b2 b3) 30)) 0 1)))\n"))
          (d1 (xav-a64-csp-real-dump comp td "a64_vmk_real_o1" src nil))
          (d2 (xav-a64-csp-real-dump comp td "a64_vmk_real_o2" src t)))
     (cond
@@ -269,8 +412,11 @@
        (let ((stbls (xav-a64-csp-strict-tbls rt-a))
              (ltbls (xav-a64-csp-legacy-tbls rt-a)))
          (bind (okp np errp)
-           (xav-a64-run-pos-loop (list (list "a64-vmk-real-o1" nil d1) (list "a64-vmk-real-o2" nil d2)) stbls rt-a 0)
+           (xav-a64-run-pos-loop
+             (append (list (list "a64-vmk-real-o1" nil d1) (list "a64-vmk-real-o2" nil d2)) (xav-a64-tm-pos-cases))
+             stbls rt-a 0)
            (if (null okp)
              errp
-             (bind (okn nn errn) (xav-a64-run-neg-loop (xav-a64-vmk-neg-cases) ltbls ltbls 0)
+             (bind (okn nn errn)
+               (xav-a64-run-neg-loop (append (xav-a64-vmk-neg-cases) (xav-a64-tm-neg-cases)) ltbls ltbls 0)
                (if (null okn) errn (fx+ np nn))))))))))
