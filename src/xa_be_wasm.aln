@@ -2787,7 +2787,7 @@
          (gi (xa-be-wasm-gen-init-program-diet top-fn all-pre-air mc2p))
          (mc3 (cdr gi))
          (rti (xa-be-wasm-gen-rt-init mc3))
-         (exp-recs (xa-be-wasm-gen-exports exps (xa-be-wasm-mput "exp-uf-nl" (xa-be-wasm-exp-unframed-nl all-air-fns ufns mc3) (xa-be-wasm-mput "wleaf-recs" (xa-be-wasm-index-wleaf-recs (car cu) (map)) mc3)) nil))
+         (exp-recs (xa-be-wasm-gen-exports exps (xa-be-wasm-mput "exp-uf-nl" (xa-be-wasm-exp-unframed-nl all-air-fns ufns all-pre-air mc3) (xa-be-wasm-mput "wleaf-recs" (xa-be-wasm-index-wleaf-recs (car cu) (map)) mc3)) nil))
          (gens (if lib-p
                  exp-recs
                  (cons (xa-be-wasm-gen-main (xa-be-wasm-entry-name mc3) mc3) exp-recs)))
