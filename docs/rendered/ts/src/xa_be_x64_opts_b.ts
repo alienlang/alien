@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 161 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 162 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -645,14 +645,28 @@ export function xaBeX64PeepholeSvEx2(irList: unknown, fr: unknown, hasJtblP: unk
   }
 }
 
-/** Check whether any instruction in `ir` addresses `[rbp + disp]` with `disp < limit` (O(1) jump-table dispatch). */
-export function xaBeX64InsRbpBelowP(ins: unknown, limit: unknown): unknown {
+/**
+ * Track the lowest negative `[rbp + disp]` offset referenced by `ins` (starting from `cur <= limit0`),
+ * returning `'bail` if `ins` computes an address below `limit0` (`lea`), has a non-numeric `rbp` disp, or uses `[rbp + idx]`.
+ */
+export function xaBeX64InsRbpMinOff(ins: unknown, cur: unknown, limit0: unknown): unknown {
   if ((!pairp(ins))) {
-    return null;
+    return cur;
   } else {
     switch (head(ins)) {
-      case 2n:
       case 14n:
+      {
+        if (al_equal(nth(2n, ins), 5n)) {
+          if ((numberp(nth(3n, ins)) && (nth(3n, ins) >= limit0))) {
+            return cur;
+          } else {
+            return sym("bail");
+          }
+        } else {
+          return cur;
+        }
+      }
+      case 2n:
       case 38n:
       case 81n:
       case 95n:
@@ -670,7 +684,18 @@ export function xaBeX64InsRbpBelowP(ins: unknown, limit: unknown): unknown {
       case 261n:
       case 171n:
       {
-        return (al_equal(nth(2n, ins), 5n) && (numberp(nth(3n, ins)) && al_bool((nth(3n, ins) < limit))));
+        if (al_equal(nth(2n, ins), 5n)) {
+          const d = nth(3n, ins);
+          if ((!numberp(d))) {
+            return sym("bail");
+          } else if ((d < cur)) {
+            return d;
+          } else {
+            return cur;
+          }
+        } else {
+          return cur;
+        }
       }
       case 3n:
       case 39n:
@@ -688,7 +713,18 @@ export function xaBeX64InsRbpBelowP(ins: unknown, limit: unknown): unknown {
       case 144n:
       case 151n:
       {
-        return (al_equal(nth(1n, ins), 5n) && (numberp(nth(2n, ins)) && al_bool((nth(2n, ins) < limit))));
+        if (al_equal(nth(1n, ins), 5n)) {
+          const d = nth(2n, ins);
+          if ((!numberp(d))) {
+            return sym("bail");
+          } else if ((d < cur)) {
+            return d;
+          } else {
+            return cur;
+          }
+        } else {
+          return cur;
+        }
       }
       case 148n:
       case 40n:
@@ -702,7 +738,11 @@ export function xaBeX64InsRbpBelowP(ins: unknown, limit: unknown): unknown {
       case 246n:
       case 247n:
       {
-        return (al_equal(nth(2n, ins), 5n) || al_equal(nth(3n, ins), 5n));
+        if ((al_equal(nth(2n, ins), 5n) || al_equal(nth(3n, ins), 5n))) {
+          return sym("bail");
+        } else {
+          return cur;
+        }
       }
       case 41n:
       case 43n:
@@ -712,24 +752,37 @@ export function xaBeX64InsRbpBelowP(ins: unknown, limit: unknown): unknown {
       case 211n:
       case 248n:
       {
-        return (al_equal(nth(1n, ins), 5n) || al_equal(nth(2n, ins), 5n));
+        if ((al_equal(nth(1n, ins), 5n) || al_equal(nth(2n, ins), 5n))) {
+          return sym("bail");
+        } else {
+          return cur;
+        }
       }
       default:
       {
-        return null;
+        return cur;
       }
     }
   }
 }
 
-/** Return true if any instruction in an x86-64 IR list accesses `[rbp + disp]` below `limit`. */
-export function xaBeX64IrUsesRbpBelowP(ir: unknown, limit: unknown): unknown {
+/** Check whether an x86-64 IR instruction accesses `[rbp + disp]` below `limit` (or computes dynamic/unknown `rbp` offsets). */
+export function xaBeX64InsRbpBelowP(ins: unknown, limit: unknown): unknown {
+  const r = xaBeX64InsRbpMinOff(ins, limit, limit);
+  return (al_eq(r, sym("bail")) || al_bool((r < limit)));
+}
+
+/** Single-pass O(n) scan returning the lowest `[rbp + disp]` offset referenced in `ir` (capped at `cur`), or `'bail`. */
+export function xaBeX64IrMinRbpOff(ir: unknown, cur: unknown, limit0: unknown): unknown {
   if ((ir === null)) {
-    return null;
-  } else if (al_truthy(xaBeX64InsRbpBelowP(head(ir), limit))) {
-    return true;
+    return cur;
   } else {
-    return xaBeX64IrUsesRbpBelowP(tail(ir), limit);
+    const nx = xaBeX64InsRbpMinOff(head(ir), cur, limit0);
+    if (al_eq(nx, sym("bail"))) {
+      return sym("bail");
+    } else {
+      return xaBeX64IrMinRbpOff(tail(ir), nx, limit0);
+    }
   }
 }
 
@@ -758,7 +811,10 @@ export function xaBeX64PatchPrologueSub(xs: unknown, oldSub: unknown, newSub: un
   }
 }
 
-/** Shrink a framed function's prologue `sub rsp` when scratch slots below `pos-after-prof` were never referenced. */
+/**
+ * Shrink a framed function's prologue `sub rsp` to the deepest referenced scratch slot (trims unused `tmp0..tmp3`
+ * regions individually by 16/32/48/64 B in one O(n) pass when `alloca` and Tier-2 outgoing args are absent).
+ */
 export function xaBeX64TrimFrame(irList: unknown, fr: unknown): unknown {
   const posProf = xaBeX64FrPosAfterProf(fr);
   const topUsed = xaBeX64FrTopUsed(fr);
@@ -770,14 +826,18 @@ export function xaBeX64TrimFrame(irList: unknown, fr: unknown): unknown {
     return irList;
   } else {
     const oldRawSub = xaBeX64FrRawSub(fr);
-    const newTot = xaBeX64AlignUp(posProf, 16n);
-    const newRawSub = al_wrap((newTot - topUsed));
-    if (((newRawSub >= 0n) &&
-      (newRawSub < oldRawSub) &&
-      (!(al_truthy(xaBeX64IrUsesRbpBelowP(irList, al_wrap((0n - posProf)))))))) {
-      return xaBeX64PatchPrologueSub(irList, oldRawSub, newRawSub, null, null);
-    } else {
+    const limit0 = al_wrap((0n - posProf));
+    const minOff = xaBeX64IrMinRbpOff(irList, limit0, limit0);
+    if (al_eq(minOff, sym("bail"))) {
       return irList;
+    } else {
+      const newTot = xaBeX64AlignUp(al_wrap((0n - minOff)), 16n);
+      const newRawSub = al_wrap((newTot - topUsed));
+      if (((newRawSub >= 0n) && (newRawSub < oldRawSub))) {
+        return xaBeX64PatchPrologueSub(irList, oldRawSub, newRawSub, null, null);
+      } else {
+        return irList;
+      }
     }
   }
 }

@@ -2625,6 +2625,12 @@ func xacPreludeThmP(tname string) bool {
 		alEqual(tname, "aU8VecLenTyped_set") ||
 		alEqual(tname, "aF32VecLenTyped_set") ||
 		alEqual(tname, "aF32VecLenTyped_scale") ||
+		alEqual(tname, "aFxWrap_of_bounds") ||
+		alEqual(tname, "aFxWrap_aFxAddInt") ||
+		alEqual(tname, "aFxWrap_aFxSubInt") ||
+		alEqual(tname, "aFxWrap_aFxMulInt") ||
+		alEqual(tname, "aFxWrap_aFxDivInt") ||
+		alEqual(tname, "aFxMulInt_of_small") ||
 		alTruthy(xacStrStartsWithP(tname, "__xal_inv_")) ||
 		alTruthy(xacPreludeT18AP(tname)) ||
 		alTruthy(xacPreludeT18BP(tname)) ||

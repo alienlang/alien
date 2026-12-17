@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 161 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 162 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1108,16 +1108,28 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Check whether any instruction in `ir` addresses `[rbp + disp]` with `disp < limit` (O(1) jump-table dispatch).
-[[nodiscard]] AlVal xa_be_x64_ins_rbp_below_p(auto ins, auto limit) {
+/// Track the lowest negative `[rbp + disp]` offset referenced by `ins` (starting from `cur <= limit0`),
+/// returning `'bail` if `ins` computes an address below `limit0` (`lea`), has a non-numeric `rbp` disp, or uses `[rbp + idx]`.
+[[nodiscard]] AlVal xa_be_x64_ins_rbp_min_off(auto ins, auto cur, auto limit0) {
   if (!al_is_pair(ins)) {
-    return nullptr;
+    return cur;
   } else {
     const auto xar_case_k = al_head(ins);
     if (al_is_int(xar_case_k)) {
       switch (al_int(xar_case_k)) {
-        case int64_t{2}:
         case int64_t{14}:
+        {
+          if (al_equal(al_nth(int64_t{2}, ins), int64_t{5})) {
+            if (al_is_int(al_nth(int64_t{3}, ins)) && (al_nth(int64_t{3}, ins) >= limit0)) {
+              return cur;
+            } else {
+              return al_sym("bail");
+            }
+          } else {
+            return cur;
+          }
+        }
+        case int64_t{2}:
         case int64_t{38}:
         case int64_t{81}:
         case int64_t{95}:
@@ -1135,9 +1147,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         case int64_t{261}:
         case int64_t{171}:
         {
-          return (al_equal(al_nth(int64_t{2}, ins), int64_t{5}) &&
-            al_is_int(al_nth(int64_t{3}, ins)) &&
-            (al_nth(int64_t{3}, ins) < limit));
+          if (al_equal(al_nth(int64_t{2}, ins), int64_t{5})) {
+            const auto d = al_nth(int64_t{3}, ins);
+            if (!al_is_int(d)) {
+              return al_sym("bail");
+            } else if (d < cur) {
+              return d;
+            } else {
+              return cur;
+            }
+          } else {
+            return cur;
+          }
         }
         case int64_t{3}:
         case int64_t{39}:
@@ -1155,9 +1176,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         case int64_t{144}:
         case int64_t{151}:
         {
-          return (al_equal(al_nth(int64_t{1}, ins), int64_t{5}) &&
-            al_is_int(al_nth(int64_t{2}, ins)) &&
-            (al_nth(int64_t{2}, ins) < limit));
+          if (al_equal(al_nth(int64_t{1}, ins), int64_t{5})) {
+            const auto d = al_nth(int64_t{2}, ins);
+            if (!al_is_int(d)) {
+              return al_sym("bail");
+            } else if (d < cur) {
+              return d;
+            } else {
+              return cur;
+            }
+          } else {
+            return cur;
+          }
         }
         case int64_t{148}:
         case int64_t{40}:
@@ -1171,8 +1201,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         case int64_t{246}:
         case int64_t{247}:
         {
-          return (al_equal(al_nth(int64_t{2}, ins), int64_t{5}) ||
-            al_equal(al_nth(int64_t{3}, ins), int64_t{5}));
+          if (al_equal(al_nth(int64_t{2}, ins), int64_t{5}) ||
+            al_equal(al_nth(int64_t{3}, ins), int64_t{5})) {
+            return al_sym("bail");
+          } else {
+            return cur;
+          }
         }
         case int64_t{41}:
         case int64_t{43}:
@@ -1182,24 +1216,37 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         case int64_t{211}:
         case int64_t{248}:
         {
-          return (al_equal(al_nth(int64_t{1}, ins), int64_t{5}) ||
-            al_equal(al_nth(int64_t{2}, ins), int64_t{5}));
+          if (al_equal(al_nth(int64_t{1}, ins), int64_t{5}) ||
+            al_equal(al_nth(int64_t{2}, ins), int64_t{5})) {
+            return al_sym("bail");
+          } else {
+            return cur;
+          }
         }
         default: break;
       }
     }
-    return nullptr;
+    return cur;
   }
 }
 
-/// Return true if any instruction in an x86-64 IR list accesses `[rbp + disp]` below `limit`.
-[[nodiscard]] AlVal xa_be_x64_ir_uses_rbp_below_p(auto ir, auto limit) {
+/// Check whether an x86-64 IR instruction accesses `[rbp + disp]` below `limit` (or computes dynamic/unknown `rbp` offsets).
+[[nodiscard]] AlVal xa_be_x64_ins_rbp_below_p(auto ins, auto limit) {
+  const auto r = xa_be_x64_ins_rbp_min_off(ins, limit, limit);
+  return (al_eq(r, al_sym("bail")) || (r < limit));
+}
+
+/// Single-pass O(n) scan returning the lowest `[rbp + disp]` offset referenced in `ir` (capped at `cur`), or `'bail`.
+[[nodiscard]] AlVal xa_be_x64_ir_min_rbp_off(auto ir, auto cur, auto limit0) {
   if (al_is_null(ir)) {
-    return nullptr;
-  } else if (al_truthy(xa_be_x64_ins_rbp_below_p(al_head(ir), limit))) {
-    return true;
+    return cur;
   } else {
-    return xa_be_x64_ir_uses_rbp_below_p(al_tail(ir), limit);
+    const auto nx = xa_be_x64_ins_rbp_min_off(al_head(ir), cur, limit0);
+    if (al_eq(nx, al_sym("bail"))) {
+      return al_sym("bail");
+    } else {
+      return xa_be_x64_ir_min_rbp_off(al_tail(ir), nx, limit0);
+    }
   }
 }
 
@@ -1240,7 +1287,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Shrink a framed function's prologue `sub rsp` when scratch slots below `pos-after-prof` were never referenced.
+/// Shrink a framed function's prologue `sub rsp` to the deepest referenced scratch slot (trims unused `tmp0..tmp3`
+/// regions individually by 16/32/48/64 B in one O(n) pass when `alloca` and Tier-2 outgoing args are absent).
 [[nodiscard]] AlVal xa_be_x64_trim_frame(auto ir_list, auto fr) {
   const auto pos_prof = xa_be_x64_fr_pos_after_prof(fr);
   const auto top_used = xa_be_x64_fr_top_used(fr);
@@ -1252,14 +1300,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return ir_list;
   } else {
     const auto old_raw_sub = xa_be_x64_fr_raw_sub(fr);
-    const auto new_tot = xa_be_x64_align_up(pos_prof, int64_t{16});
-    const auto new_raw_sub = al_fx_sub(new_tot, top_used);
-    if ((new_raw_sub >= int64_t{0}) &&
-      (new_raw_sub < old_raw_sub) &&
-      (!(al_truthy(xa_be_x64_ir_uses_rbp_below_p(ir_list, al_fx_sub(int64_t{0}, pos_prof)))))) {
-      return xa_be_x64_patch_prologue_sub(ir_list, old_raw_sub, new_raw_sub, nullptr, nullptr);
-    } else {
+    const auto limit0 = al_fx_sub(int64_t{0}, pos_prof);
+    const auto min_off = xa_be_x64_ir_min_rbp_off(ir_list, limit0, limit0);
+    if (al_eq(min_off, al_sym("bail"))) {
       return ir_list;
+    } else {
+      const auto new_tot = xa_be_x64_align_up(al_fx_sub(int64_t{0}, min_off), int64_t{16});
+      const auto new_raw_sub = al_fx_sub(new_tot, top_used);
+      if ((new_raw_sub >= int64_t{0}) && (new_raw_sub < old_raw_sub)) {
+        return xa_be_x64_patch_prologue_sub(ir_list, old_raw_sub, new_raw_sub, nullptr, nullptr);
+      } else {
+        return ir_list;
+      }
     }
   }
 }

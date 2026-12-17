@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 161 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 162 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -517,39 +517,90 @@ pub fn xa_be_x64_peephole_sv_ex2(ir_list: Val, fr: Val, has_jtbl_p: Val, has_fp_
     }
 }
 
-/// Check whether any instruction in `ir` addresses `[rbp + disp]` with `disp < limit` (O(1) jump-table dispatch).
-pub fn xa_be_x64_ins_rbp_below_p(ins: Val, limit: Val) -> Val {
+/// Track the lowest negative `[rbp + disp]` offset referenced by `ins` (starting from `cur <= limit0`),
+/// returning `'bail` if `ins` computes an address below `limit0` (`lea`), has a non-numeric `rbp` disp, or uses `[rbp + idx]`.
+pub fn xa_be_x64_ins_rbp_min_off(ins: Val, cur: Val, limit0: Val) -> Val {
     if (!pairp(ins)) {
-        None
+        cur
     } else {
         match head(ins) {
-            2 | 14 | 38 | 81 | 95 | 97 | 106 | 111 | 114 | 121 | 126 | 127 | 134 | 135 | 143 | 245 | 261 | 171 => {
-                ((nth(2, ins) == 5) && (numberp(nth(3, ins)) && (nth(3, ins) < limit)))
+            14 => {
+                if (nth(2, ins) == 5) {
+                    if (numberp(nth(3, ins)) && (nth(3, ins) >= limit0)) {
+                        cur
+                    } else {
+                        sym("bail")
+                    }
+                } else {
+                    cur
+                }
+            }
+            2 | 38 | 81 | 95 | 97 | 106 | 111 | 114 | 121 | 126 | 127 | 134 | 135 | 143 | 245 | 261 | 171 => {
+                if (nth(2, ins) == 5) {
+                    let d = nth(3, ins);
+                    if (!numberp(d)) {
+                        sym("bail")
+                    } else if (d < cur) {
+                        d
+                    } else {
+                        cur
+                    }
+                } else {
+                    cur
+                }
             }
             3 | 39 | 72 | 73 | 74 | 96 | 98 | 107 | 115 | 122 | 128 | 136 | 142 | 144 | 151 => {
-                ((nth(1, ins) == 5) && (numberp(nth(2, ins)) && (nth(2, ins) < limit)))
+                if (nth(1, ins) == 5) {
+                    let d = nth(2, ins);
+                    if (!numberp(d)) {
+                        sym("bail")
+                    } else if (d < cur) {
+                        d
+                    } else {
+                        cur
+                    }
+                } else {
+                    cur
+                }
             }
             148 | 40 | 42 | 44 | 187 | 196 | 197 | 210 | 120 | 246 | 247 => {
-                ((nth(2, ins) == 5) || (nth(3, ins) == 5))
+                if ((nth(2, ins) == 5) || (nth(3, ins) == 5)) {
+                    sym("bail")
+                } else {
+                    cur
+                }
             }
             41 | 43 | 45 | 188 | 190 | 211 | 248 => {
-                ((nth(1, ins) == 5) || (nth(2, ins) == 5))
+                if ((nth(1, ins) == 5) || (nth(2, ins) == 5)) {
+                    sym("bail")
+                } else {
+                    cur
+                }
             }
             _ => {
-                None
+                cur
             }
         }
     }
 }
 
-/// Return true if any instruction in an x86-64 IR list accesses `[rbp + disp]` below `limit`.
-pub fn xa_be_x64_ir_uses_rbp_below_p(ir: Val, limit: Val) -> Val {
+/// Check whether an x86-64 IR instruction accesses `[rbp + disp]` below `limit` (or computes dynamic/unknown `rbp` offsets).
+pub fn xa_be_x64_ins_rbp_below_p(ins: Val, limit: Val) -> Val {
+    let r = xa_be_x64_ins_rbp_min_off(ins, limit, limit);
+    (al_eq(r, sym("bail")) || (r < limit))
+}
+
+/// Single-pass O(n) scan returning the lowest `[rbp + disp]` offset referenced in `ir` (capped at `cur`), or `'bail`.
+pub fn xa_be_x64_ir_min_rbp_off(ir: Val, cur: Val, limit0: Val) -> Val {
     if ir.is_none() {
-        None
-    } else if al_truthy(&(xa_be_x64_ins_rbp_below_p(head(ir), limit))) {
-        true
+        cur
     } else {
-        xa_be_x64_ir_uses_rbp_below_p(tail(ir), limit)
+        let nx = xa_be_x64_ins_rbp_min_off(head(ir), cur, limit0);
+        if al_eq(nx, sym("bail")) {
+            sym("bail")
+        } else {
+            xa_be_x64_ir_min_rbp_off(tail(ir), nx, limit0)
+        }
     }
 }
 
@@ -578,7 +629,8 @@ pub fn xa_be_x64_patch_prologue_sub(xs: Val, old_sub: Val, new_sub: Val, seen_pr
     }
 }
 
-/// Shrink a framed function's prologue `sub rsp` when scratch slots below `pos-after-prof` were never referenced.
+/// Shrink a framed function's prologue `sub rsp` to the deepest referenced scratch slot (trims unused `tmp0..tmp3`
+/// regions individually by 16/32/48/64 B in one O(n) pass when `alloca` and Tier-2 outgoing args are absent).
 pub fn xa_be_x64_trim_frame(ir_list: Val, fr: Val) -> Val {
     let pos_prof = xa_be_x64_fr_pos_after_prof(fr);
     let top_used = xa_be_x64_fr_top_used(fr);
@@ -590,14 +642,18 @@ pub fn xa_be_x64_trim_frame(ir_list: Val, fr: Val) -> Val {
         ir_list
     } else {
         let old_raw_sub = xa_be_x64_fr_raw_sub(fr);
-        let new_tot = xa_be_x64_align_up(pos_prof, 16);
-        let new_raw_sub = al_wrap((new_tot - top_used));
-        if ((new_raw_sub >= 0) &&
-            (new_raw_sub < old_raw_sub) &&
-            (!(al_truthy(&(xa_be_x64_ir_uses_rbp_below_p(ir_list, al_wrap((0 - pos_prof)))))))) {
-            xa_be_x64_patch_prologue_sub(ir_list, old_raw_sub, new_raw_sub, None, None)
-        } else {
+        let limit0 = al_wrap((0 - pos_prof));
+        let min_off = xa_be_x64_ir_min_rbp_off(ir_list, limit0, limit0);
+        if al_eq(min_off, sym("bail")) {
             ir_list
+        } else {
+            let new_tot = xa_be_x64_align_up(al_wrap((0 - min_off)), 16);
+            let new_raw_sub = al_wrap((new_tot - top_used));
+            if ((new_raw_sub >= 0) && (new_raw_sub < old_raw_sub)) {
+                xa_be_x64_patch_prologue_sub(ir_list, old_raw_sub, new_raw_sub, None, None)
+            } else {
+                ir_list
+            }
         }
     }
 }
