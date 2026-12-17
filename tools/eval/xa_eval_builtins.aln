@@ -1922,7 +1922,8 @@
                            (sc (xae-mod-scan-body outer-types mod-exptyps (cddr f) mname nil (map) local-types (map)))
                            (exps (xae-mod-add-trait-exports (at sc 0) (xae-mod-trait-exp-map (cddr f) mname (map)) nil))
                            (expmap (xae-mod-verify-exports exps (at sc 1) mname (map)))
-                           (mrec (vec expmap (at sc 1) (at sc 2) (at sc 3) (xae-mod-macro-names (cddr f) (map)))))
+                           (mrec (vec expmap (at sc 1) (at sc 2) (at sc 3) (xae-mod-macro-names (cddr f) (map))
+                                   (xae-t21a-mod-nt-carriers (cddr f) (map)))))
                       (xae-mod-collect-loop outer-types mod-exptyps (cdr forms) (put modmap mname mrec) topdefs toptypes topadt)))))))
             ((or (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local"))
              (if (pairp (cdr f))
@@ -2138,7 +2139,429 @@
 ;; Returns a copy of a module rewrite env with its active function type-parameter set replaced on slot 11.
 (def xae-mod-env-with-tpset ((env vec) (tpset xae-str-set)) -> vec
   (vec (at env 0) (at env 1) (at env 2) (at env 3) (at env 4) (at env 5)
-       (at env 6) (at env 7) (at env 8) (at env 9) (at env 10) tpset (vec-get-or env 12 (map))))
+       (at env 6) (at env 7) (at env 8) (at env 9) (at env 10) tpset
+       (vec-get-or env 12 (map)) (vec-get-or env 13 (map))))
+
+;; Pushes elements of proper or improper list `xs` onto reference-scan worklist `stk`.
+(def xae-mfl-push-xs (xs stk)
+  (if (pairp xs) (xae-mfl-push-xs (cdr xs) (cons (car xs) stk)) stk))
+
+;; Adds parameter names (bare symbols, typed `(name T)` pairs, or dotted rest tails) into `lex`.
+(def xae-mfl-add-params (ps lex)
+  (cond
+    ((null ps) lex)
+    ((symbolp ps)
+     (let ((sn (string-downcase (str ps))))
+       (if (or (equal sn "_") (equal sn "&rest")) lex (put lex sn t))))
+    ((null (pairp ps)) lex)
+    (t
+     (let* ((p (car ps))
+            (s (if (pairp p) (car p) p))
+            (nlex (if (and (symbolp s) (not (null s)))
+                    (let ((sn (string-downcase (str s))))
+                      (if (or (equal sn "_") (equal sn "&rest")) lex (put lex sn t)))
+                    lex)))
+       (xae-mfl-add-params (cdr ps) nlex)))))
+
+;; Adds `let`/`let*`/`par-let` binding variable names into `lex`.
+(def xae-mfl-add-bnds (bnds lex)
+  (if (null (pairp bnds))
+    lex
+    (let* ((b (car bnds))
+           (lhs (if (pairp b) (car b) nil))
+           (s (if (pairp lhs) (car lhs) lhs))
+           (nlex (if (and (symbolp s) (not (null s)) (not (equal (string-downcase (str s)) "_")))
+                   (put lex (string-downcase (str s)) t)
+                   lex)))
+      (xae-mfl-add-bnds (cdr bnds) nlex))))
+
+;; Builds reversed `(bnd . lex)` pairs for sequential `let*`/`if-some` bindings together with the final body `lex`.
+(def xae-mfl-letstar-prep (bnds lex rev)
+  (if (null (pairp bnds))
+    (cons rev lex)
+    (let* ((b (car bnds))
+           (lhs (if (pairp b) (car b) nil))
+           (s (if (pairp lhs) (car lhs) lhs))
+           (nlex (if (and (symbolp s) (not (null s)) (not (equal (string-downcase (str s)) "_")))
+                   (put lex (string-downcase (str s)) t)
+                   lex)))
+      (xae-mfl-letstar-prep (cdr bnds) nlex (cons (cons b lex) rev)))))
+
+;; Walks reversed `(bnd . lex)` pairs right-to-left, propagating flow when `bfl` holds and the binder is in `fv`.
+(def xae-mfl-letstar-bnds (rbnds bfl rvfl fv acc)
+  (if (null rbnds)
+    acc
+    (let* ((pr (car rbnds))
+           (b (car pr))
+           (blex (cdr pr))
+           (nacc (if (and (pairp b) (pairp (cdr b)))
+                   (xae-mfl-sub (nth 1 b)
+                     (and bfl (xae-mfl-name-in-p (if (pairp (car b)) (car (car b)) (car b)) fv))
+                     rvfl blex fv acc)
+                   acc)))
+      (xae-mfl-letstar-bnds (cdr rbnds) (or bfl (not (eq nacc acc))) rvfl fv nacc))))
+
+;; Propagates flow into arguments of an immediately-invoked lambda according to which parameters are in `fv`.
+(def xae-mfl-app-args (ps args fl rvfl lex fv acc)
+  (cond
+    ((null (pairp args)) acc)
+    ((symbolp ps)
+     (xae-mfl-list args (and fl (xae-mfl-name-in-p ps fv)) rvfl lex fv acc))
+    ((null (pairp ps)) (xae-mfl-list args fl rvfl lex fv acc))
+    (t
+     (let* ((p (car ps))
+            (s (if (pairp p) (car p) p)))
+       (if (and (symbolp s) (not (null s)) (equal (string-downcase (str s)) "&rest"))
+         (let ((rs (if (pairp (cdr ps)) (car (cdr ps)) nil)))
+           (xae-mfl-list args (and fl (xae-mfl-name-in-p rs fv)) rvfl lex fv acc))
+         (xae-mfl-app-args (cdr ps) (cdr args) fl rvfl lex fv
+           (xae-mfl-sub (car args) (and fl (xae-mfl-name-in-p s fv)) rvfl lex fv acc)))))))
+
+;; Propagates flow across `match`/`recv-match` clauses, extending `lex` with each clause's pattern binders.
+(def xae-mfl-match-clauses (cls isrecv fl rvfl lex fv acc)
+  (if (null (pairp cls))
+    acc
+    (let ((cl (car cls)))
+      (xae-mfl-match-clauses (cdr cls) isrecv fl rvfl lex fv
+        (cond
+          ((null (pairp cl)) acc)
+          ((and isrecv (pairp (car cl)) (symbolp (car (car cl)))
+                (equal (string-downcase (str (car (car cl)))) ":after")
+                (pairp (cdr (car cl))))
+           (xae-mfl-list (cdr cl) fl rvfl lex fv (xae-mfl-sub (nth 1 (car cl)) nil rvfl lex fv acc)))
+          (t (xae-mfl-list (cdr cl) fl rvfl (xae-mtp-pat-syms (list (car cl)) lex) fv acc)))))))
+
+;; Pushes elements of proper or improper list `xs` tagged with `caught` onto worklist `stk`.
+(def xae-mfl-push-rv (xs caught stk)
+  (if (pairp xs) (xae-mfl-push-rv (cdr xs) caught (cons (cons caught (car xs)) stk)) stk))
+
+;; True when any list node reachable from `stk` (outside `quote`/`__xa_vec_lit`) calls an uncaught `return-val`.
+(def xae-mfl-has-rv-p (stk)
+  (if (null stk)
+    nil
+    (let* ((top (car stk))
+           (caught (car top))
+           (e (cdr top))
+           (rem (cdr stk)))
+      (cond
+        ((null (pairp e)) (xae-mfl-has-rv-p rem))
+        ((and (symbolp (car e)) (not (null (car e))))
+         (let ((hn (string-downcase (str (car e)))))
+           (cond
+             ((equal hn "return-val")
+              (if (null caught) t (xae-mfl-has-rv-p (xae-mfl-push-rv (cdr e) t rem))))
+             ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (xae-mfl-has-rv-p rem))
+             ((equal hn "catch-return") (xae-mfl-has-rv-p (xae-mfl-push-rv (cdr e) t rem)))
+             ((equal hn "lambda") (xae-mfl-has-rv-p (xae-mfl-push-rv (cdr e) nil rem)))
+             (t (xae-mfl-has-rv-p (xae-mfl-push-rv (cdr e) caught rem))))))
+        (t (xae-mfl-has-rv-p (xae-mfl-push-rv e caught rem)))))))
+
+;; Pushes elements of list `xs` tagged with `(caught lex expr)` onto indirect-call worklist `stk`.
+(def xae-mfl-push-ind (xs caught lex stk)
+  (if (pairp xs) (xae-mfl-push-ind (cdr xs) caught lex (cons (list caught lex (car xs)) stk)) stk))
+
+;; Pushes `let`/`let*`/`if-some` binding RHSes onto indirect-call worklist `stk` and returns `(final-lex . nstk)`.
+(def xae-mfl-push-let-ind (bnds caught lex isstar stk)
+  (if (null (pairp bnds))
+    (cons lex stk)
+    (let* ((b (car bnds))
+           (lhs (if (pairp b) (car b) nil))
+           (s (if (pairp lhs) (car lhs) lhs))
+           (nlex (if (and (symbolp s) (not (null s)) (not (equal (string-downcase (str s)) "_")))
+                   (put lex (string-downcase (str s)) t)
+                   lex))
+           (nstk (if (and (pairp b) (pairp (cdr b)))
+                   (cons (list caught lex (nth 1 b)) stk)
+                   stk)))
+      (xae-mfl-push-let-ind (cdr bnds) caught (if isstar nlex lex) isstar nstk))))
+
+;; Pushes `match` clause bodies with per-clause pattern scopes onto indirect-call worklist `stk`.
+(def xae-mfl-push-mcls-ind (cls caught lex stk)
+  (if (null (pairp cls))
+    stk
+    (let ((cl (car cls)))
+      (xae-mfl-push-mcls-ind (cdr cls) caught lex
+        (if (pairp cl)
+          (xae-mfl-push-ind (cdr cl) caught (xae-mtp-pat-syms (list (car cl)) lex) stk)
+          stk)))))
+
+;; True when any form reachable from `stk` executes an uncaught indirect call (`funcall`/`apply`/local/computed head).
+(def xae-mfl-has-ind-p (stk)
+  (if (null stk)
+    nil
+    (let* ((fr (car stk))
+           (caught (nth 0 fr))
+           (lex (nth 1 fr))
+           (e (nth 2 fr))
+           (rem (cdr stk)))
+      (if (null (pairp e))
+        (xae-mfl-has-ind-p rem)
+        (let ((hd (car e))
+              (tl (cdr e)))
+          (cond
+            ((null (symbolp hd))
+             (cond
+               ((and (pairp hd) (symbolp (car hd)) (not (null (car hd)))
+                     (equal (string-downcase (str (car hd))) "lambda"))
+                (xae-mfl-has-ind-p (xae-mfl-push-ind e caught lex rem)))
+               ((null caught) t)
+               (t (xae-mfl-has-ind-p (xae-mfl-push-ind e t lex rem)))))
+            ((null hd)
+             (xae-mfl-has-ind-p (xae-mfl-push-ind tl caught lex rem)))
+            (t
+             (let ((hn (string-downcase (str hd))))
+               (cond
+                 ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (xae-mfl-has-ind-p rem))
+                 ((equal hn "catch-return") (xae-mfl-has-ind-p (xae-mfl-push-ind tl t lex rem)))
+                 ((equal hn "lambda")
+                  (xae-mfl-has-ind-p
+                    (if (pairp tl) (xae-mfl-push-ind (cdr tl) nil (xae-mfl-add-params (car tl) lex) rem) rem)))
+                 ((or (equal hn "let") (equal hn "let*") (equal hn "par-let"))
+                  (if (pairp tl)
+                    (let* ((isstar (equal hn "let*"))
+                           (pr (xae-mfl-push-let-ind (car tl) caught lex isstar rem))
+                           (blex (if isstar (car pr) (xae-mfl-add-bnds (car tl) lex))))
+                      (xae-mfl-has-ind-p (xae-mfl-push-ind (cdr tl) caught blex (cdr pr))))
+                    (xae-mfl-has-ind-p rem)))
+                 ((or (equal hn "if-some") (equal hn "when-some"))
+                  (if (pairp tl)
+                    (let* ((spec (car tl))
+                           (bnds (if (and (pairp spec) (symbolp (car spec))) (list spec) spec))
+                           (pr (xae-mfl-push-let-ind bnds caught lex t rem)))
+                      (xae-mfl-has-ind-p (xae-mfl-push-ind (cdr tl) caught (car pr) (cdr pr))))
+                    (xae-mfl-has-ind-p rem)))
+                 ((or (equal hn "bind") (equal hn "mv-let"))
+                  (if (and (pairp tl) (pairp (cdr tl)))
+                    (xae-mfl-has-ind-p
+                      (xae-mfl-push-ind (cdr (cdr tl)) caught (xae-mfl-add-params (car tl) lex)
+                        (cons (list caught lex (nth 1 tl)) rem)))
+                    (xae-mfl-has-ind-p rem)))
+                 ((or (equal hn "if-match") (equal hn "when-match"))
+                  (if (and (pairp tl) (pairp (cdr tl)))
+                    (xae-mfl-has-ind-p
+                      (xae-mfl-push-ind (cdr (cdr tl)) caught (xae-mtp-pat-syms (list (car tl)) lex)
+                        (cons (list caught lex (nth 1 tl)) rem)))
+                    (xae-mfl-has-ind-p rem)))
+                 ((equal hn "match")
+                  (if (pairp tl)
+                    (xae-mfl-has-ind-p
+                      (xae-mfl-push-mcls-ind (cdr tl) caught lex (cons (list caught lex (car tl)) rem)))
+                    (xae-mfl-has-ind-p rem)))
+                 ((or (equal hn "funcall") (equal hn "apply") (has lex hn))
+                  (if (null caught) t (xae-mfl-has-ind-p (xae-mfl-push-ind tl t lex rem))))
+                 (t (xae-mfl-has-ind-p (xae-mfl-push-ind tl caught lex rem))))))))))))
+
+;; Collects distinct module helper names in `hmap` referenced anywhere in `stk` outside `quote`/`__xa_vec_lit`.
+(def xae-mfl-collect-refs (stk hmap seen acc)
+  (if (null stk)
+    acc
+    (let ((e (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((and (symbolp e) (not (null e)))
+         (let ((sn (string-downcase (str e))))
+           (if (and (has hmap sn) (not (has seen sn)))
+             (xae-mfl-collect-refs rem hmap (put seen sn t) (cons sn acc))
+             (xae-mfl-collect-refs rem hmap seen acc))))
+        ((pairp e)
+         (if (and (symbolp (car e)) (not (null (car e)))
+                  (let ((hn (string-downcase (str (car e)))))
+                    (or (equal hn "quote") (equal hn "__xa_vec_lit"))))
+           (xae-mfl-collect-refs rem hmap seen acc)
+           (xae-mfl-collect-refs (xae-mfl-push-xs e rem) hmap seen acc)))
+        (t (xae-mfl-collect-refs rem hmap seen acc))))))
+
+;; Records reverse reference edge `v -> u` for every helper `v` in `refs` into `rev`.
+(def xae-mfl-add-rev (u refs rev)
+  (if (null refs)
+    rev
+    (let ((v (car refs)))
+      (xae-mfl-add-rev u (cdr refs)
+        (if (equal v u) rev (put rev v (cons u (get rev v))))))))
+
+;; Builds the reverse helper-reference graph across all helper specs in `specs`.
+(def xae-mfl-rev-edges (specs hmap rev)
+  (if (null specs)
+    rev
+    (let ((sp (car specs)))
+      (xae-mfl-rev-edges (cdr specs) hmap
+        (if (nth 0 sp)
+          rev
+          (xae-mfl-add-rev (nth 1 sp) (xae-mfl-collect-refs (nth 2 sp) hmap (map) nil) rev))))))
+
+;; Enqueues unvisited callers from `us` into `rset` and BFS queue `q`.
+(def xae-mfl-rv-enq (us rset q)
+  (if (null us)
+    (cons rset q)
+    (let ((u (car us)))
+      (if (not (has rset u))
+        (xae-mfl-rv-enq (cdr us) (put rset u t) (cons u q))
+        (xae-mfl-rv-enq (cdr us) rset q)))))
+
+;; Reverse-edge BFS closing the return-val-reachable helper set `rset`.
+(def xae-mfl-rv-bfs (q rev rset)
+  (if (null q)
+    rset
+    (let ((st (xae-mfl-rv-enq (get rev (car q)) rset (cdr q))))
+      (xae-mfl-rv-bfs (cdr st) rev (car st)))))
+
+;; Collects helper names whose body directly executes an uncaught `return-val`.
+(def xae-mfl-direct-rv (specs rset q)
+  (if (null specs)
+    (cons rset q)
+    (let ((sp (car specs)))
+      (if (and (null (nth 0 sp))
+               (not (has rset (nth 1 sp)))
+               (xae-mfl-has-rv-p (xae-mfl-push-rv (nth 2 sp) nil nil)))
+        (xae-mfl-direct-rv (cdr specs) (put rset (nth 1 sp) t) (cons (nth 1 sp) q))
+        (xae-mfl-direct-rv (cdr specs) rset q)))))
+
+;; Adds helpers executing uncaught indirect calls into `rset`/`q` when the module has any `return-val` helper.
+(def xae-mfl-ind-rv (specs rset q)
+  (if (null specs)
+    (cons rset q)
+    (let ((sp (car specs)))
+      (if (and (null (nth 0 sp))
+               (not (has rset (nth 1 sp)))
+               (xae-mfl-has-ind-p (xae-mfl-push-ind (nth 2 sp) nil (xae-mfl-add-params (nth 3 sp) (map)) nil)))
+        (xae-mfl-ind-rv (cdr specs) (put rset (nth 1 sp) t) (cons (nth 1 sp) q))
+        (xae-mfl-ind-rv (cdr specs) rset q)))))
+
+;; Builds the per-body seed carrying the return-val-reachable helper set under reserved key `" rvh"`.
+(def xae-mfl-rv-seed (specs hmap)
+  (let ((st0 (xae-mfl-direct-rv specs (map) nil)))
+    (if (null (cdr st0))
+      (map)
+      (let* ((st1 (xae-mfl-ind-rv specs (car st0) (cdr st0)))
+             (rev (xae-mfl-rev-edges specs hmap (map)))
+             (rset (xae-mfl-rv-bfs (cdr st1) rev (car st1))))
+        (put (map) " rvh" rset)))))
+
+;; Maps each helper function name defined in `specs` to the list of its `(body . params)` entries.
+(def xae-mfl-helper-bodies (specs acc)
+  (if (null specs)
+    acc
+    (let ((sp (car specs)))
+      (xae-mfl-helper-bodies (cdr specs)
+        (if (nth 0 sp)
+          acc
+          (let ((nm (nth 1 sp)))
+            (put acc nm (cons (cons (nth 2 sp) (nth 3 sp)) (get acc nm)))))))))
+
+;; Collects all macro `(body . params)` entries from `specs` to seed the helper-flow worklist.
+(def xae-mfl-macro-bodies (specs acc)
+  (if (null specs)
+    acc
+    (let ((sp (car specs)))
+      (xae-mfl-macro-bodies (cdr specs)
+        (if (nth 0 sp) (cons (cons (nth 2 sp) (nth 3 sp)) acc) acc)))))
+
+;; Iterates per-body local flow fixpoint for `body` under initial parameter scope `lex`.
+(def xae-mfl-spec-fix-loop (body lex lv)
+  (let* ((acc (xae-mfl-body-loop body lex lv nil))
+         (nlv (xae-mfl-grow acc lv)))
+    (if (eq nlv lv)
+      (cons lv (xae-mfl-nodes acc nil))
+      (xae-mfl-spec-fix-loop body lex nlv))))
+
+;; Runs a per-function/macro local fixpoint over `(body . params)` so local variable names never bleed across macros.
+(def xae-mfl-spec-fix (item lv)
+  (xae-mfl-spec-fix-loop (car item) (xae-mfl-add-params (cdr item) (map)) lv))
+
+;; Promotes newly reached helper names from `ks` into `hfv` and enqueues each helper's bodies onto `wl` once.
+(def xae-mfl-enqueue-helpers (ks hmap hfv wl)
+  (if (null ks)
+    (cons hfv wl)
+    (let* ((k (car ks))
+           (hb (get hmap k)))
+      (if (and (not (null hb)) (null (get hfv k)))
+        (xae-mfl-enqueue-helpers (cdr ks) hmap (put hfv k t) (xae-mtp-rev-onto hb wl))
+        (xae-mfl-enqueue-helpers (cdr ks) hmap hfv wl)))))
+
+;; Worklist closure analyzing each macro body and each reachable helper body at most once.
+(def xae-mfl-wl (wl hmap seed hfv nodes)
+  (if (null wl)
+    (cons hfv nodes)
+    (let* ((sr (xae-mfl-spec-fix (car wl) seed))
+           (st (xae-mfl-enqueue-helpers (map-keys (car sr)) hmap hfv (cdr wl))))
+      (xae-mfl-wl (cdr st) hmap seed (car st) (xae-mtp-rev-onto (cdr sr) nodes)))))
+
+;; Merges hole-pattern binder names from `ks` into `sc`, excluding nullary ADT variants and qualified names.
+(def xae-mtp-add-hole-binders (ks sc env)
+  (if (null ks)
+    sc
+    (let ((sn (car ks)))
+      (xae-mtp-add-hole-binders (cdr ks)
+        (if (or (fx>= (xae-mod-last-slash sn 0 -1) 0)
+                (xae-mod-is-adt-ctor-p sn (at env 4) env))
+          sc
+          (put sc sn t))
+        env))))
+
+;; Computes the clause-body scope for a hole-carrying template pattern without letting nullary variants shadow.
+(def xae-mtp-hole-pat-scope (pat sc env)
+  (xae-mtp-add-hole-binders (map-keys (xae-mtp-pat-syms (list pat) (map))) sc env))
+
+;; Rewrites a list of sub-patterns inside a hole-carrying template pattern, preserving improper and hole tails.
+(def xae-mtp-hole-pat-list (xs sc mlex env acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((null (pairp xs)) (xae-mtp-rev-onto acc xs))
+    ((xae-mtp-hole-p xs) (xae-mtp-rev-onto acc (xae-mtp-hole xs mlex env)))
+    (t (xae-mtp-hole-pat-list (cdr xs) sc mlex env (cons (xae-mtp-hole-pat (car xs) sc mlex env) acc)))))
+
+;; Rewrites field specs inside a hole-carrying template `(record ...)` pattern.
+(def xae-mtp-hole-pat-rec (xs sc mlex env acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((null (pairp xs)) (xae-mtp-rev-onto acc xs))
+    ((xae-mtp-hole-p xs) (xae-mtp-rev-onto acc (xae-mtp-hole xs mlex env)))
+    (t
+     (let* ((sp (car xs))
+            (nsp
+              (cond
+                ((xae-mtp-hole-p sp) (xae-mtp-hole sp mlex env))
+                ((and (pairp sp) (symbolp (car sp)) (fx> (len (str (car sp))) 1) (fx= (at (str (car sp)) 0) 58))
+                 (cond
+                   ((null (cdr sp)) sp)
+                   ((and (pairp (cdr sp)) (symbolp (nth 1 sp))
+                         (equal (string-downcase (str (nth 1 sp))) ":opt") (pairp (cddr sp)))
+                    (cons (car sp) (cons (nth 1 sp) (cons (xae-mtp-hole-pat (nth 2 sp) sc mlex env)
+                                                      (xae-mtp-list (cdr (cddr sp)) sc mlex env)))))
+                   (t (cons (car sp) (xae-mtp-hole-pat-list (cdr sp) sc mlex env nil)))))
+                (t (xae-mtp-opaque sp mlex env)))))
+       (xae-mtp-hole-pat-rec (cdr xs) sc mlex env (cons nsp acc))))))
+
+;; Rewrites a hole-carrying template pattern: qualifies struct/ADT constructor heads, nullary variants, typed
+;; pattern types, and record defaults while keeping pattern binders untouched and rewriting unquote holes.
+(def xae-mtp-hole-pat (pat sc mlex env)
+  (cond
+    ((xae-mtp-hole-p pat) (xae-mtp-hole pat mlex env))
+    ((symbolp pat)
+     (let ((sn (string-downcase (str pat))))
+       (if (and (not (null pat)) (not (or (equal sn "_") (equal sn "nil") (equal sn "t")))
+                (or (fx>= (xae-mod-last-slash sn 0 -1) 0)
+                    (xae-mod-is-adt-ctor-p sn (at env 4) env)))
+         (xae-mtp-sym pat (map) env)
+         pat)))
+    ((null (pairp pat)) pat)
+    (t
+     (let ((hd (car pat)))
+       (cond
+         ((xae-mtp-hole-p hd)
+          (cons (xae-mtp-hole hd mlex env) (xae-mtp-hole-pat-list (cdr pat) sc mlex env nil)))
+         ((and (symbolp hd) (not (null hd)))
+          (let ((hn (string-downcase (str hd))))
+            (cond
+              ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (xae-mtp-opaque pat mlex env))
+              ((and (equal hn ":") (pairp (cdr pat)) (pairp (cddr pat)) (null (cdr (cddr pat))))
+               (list hd (car (xae-mtp-hole-pat-list (list (nth 1 pat)) sc mlex env nil))
+                 (xae-mtp-rw-type (nth 2 pat) mlex env)))
+              ((equal hn "record") (cons hd (xae-mtp-hole-pat-rec (cdr pat) sc mlex env nil)))
+              ((or (equal hn "cons") (equal hn "vec") (equal hn "list") (equal hn "or"))
+               (cons hd (xae-mtp-hole-pat-list (cdr pat) sc mlex env nil)))
+              (t (cons (xae-mtp-sym hd (map) env) (xae-mtp-hole-pat-list (cdr pat) sc mlex env nil))))))
+         (t (xae-mtp-opaque pat mlex env)))))))
 
 ;; Qualifies user-defined struct/data/alias type names inside a type expression while leaving ! types, effects, and generics intact.
 ;; A singleton type and a refinement's binder and predicates are not type references, so only a refinement's base is qualified.
