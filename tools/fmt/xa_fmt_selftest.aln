@@ -2971,5 +2971,5 @@
            (xaf-run-wave-t21-self-tests)
            (xaf-run-wave-t21a-self-tests))))
     (if ok
-      (progn (print "[PASS] alien-fmt self-test: 312/312 cases passed") 0)
+      (progn (print "[PASS] alien-fmt self-test: 319/319 cases passed") 0)
       (progn (print "[FAIL] alien-fmt self-test failed") (error "alien-fmt self-test failed")))))
