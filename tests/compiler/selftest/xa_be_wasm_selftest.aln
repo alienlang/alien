@@ -2207,6 +2207,69 @@
          (ok-am (xa-be-wasm-st-alias-mvn-checks f-null)))
     (and ok-ent ok-mv ok-ipa ok-am)))
 
+;; Verify medium-module (`2500 < tot <= 12000`, `0 < hot <= 2500`) call-graph hot gating, per-function `fn-compact`
+;; frame/slot-stub discipline, and `xa-be-wasm-peep-stub-loads` `outl-p` (`nil` / `'rt` / `t`) filtering.
+(def- xa-be-wasm-st-wc-hot-med-checks ()
+  (let* (;; 1. Medium module: 2600-inst cold setup + 20-inst cold helper + 120-inst hot loop calling 150-inst callee.
+         ;; Total = 2890 > 2500, hot = 270 <= 2500 -> hot fns stay -O2, ALL cold fns (even 20-inst!) get opt-size.
+         (cold-big (xa-be-wasm-st-wc-mk-fn "med_cold_big"
+                     (list (xa-air-mk-blk 0 "entry" nil (xa-air-list-to-vec (xa-be-wasm-st-wc-pad 2600 nil))
+                             (xa-air-mk-term "ret" '((imm-i 0)) nil nil) nil))
+                     (put (map) "entry" 0)))
+         (cold-sm (xa-be-wasm-st-wc-mk-fn "med_cold_sm"
+                    (list (xa-air-mk-blk 0 "entry" nil (xa-air-list-to-vec (xa-be-wasm-st-wc-pad 20 nil))
+                            (xa-air-mk-term "ret" '((imm-i 0)) nil nil) nil))
+                    (put (map) "entry" 0)))
+         (hot-lp (xa-be-wasm-st-wc-mk-fn "med_hot_lp"
+                   (list (xa-air-mk-blk 0 "entry" nil
+                           (xa-air-list-to-vec (cons (xa-be-wasm-st-wc-call "med_hot_sub")
+                                                 (xa-be-wasm-st-wc-pad 119 nil)))
+                           (xa-air-mk-term "jump" '((blk-ref "entry" nil)) nil nil) nil))
+                   (put (map) "entry" 0)))
+         (hot-sub (xa-be-wasm-st-wc-mk-branchy "med_hot_sub"))
+         (m-med (xa-air-mod-funcs
+                  (xa-obj-wasm-compact-o2-mod
+                    (xa-air-mk-mod "m_med" nil (list cold-big cold-sm hot-lp hot-sub) nil))))
+         (ok-med (and (xa-be-wasm-st-wc-has-attr m-med "med_cold_big" "opt-size")
+                      (xa-be-wasm-st-wc-has-attr m-med "med_cold_sm" "opt-size")
+                      (not (xa-be-wasm-st-wc-has-attr m-med "med_hot_lp" "opt-size"))
+                      (not (xa-be-wasm-st-wc-has-attr m-med "med_hot_lp" "wasm-compact"))
+                      (not (xa-be-wasm-st-wc-has-attr m-med "med_hot_sub" "opt-size"))
+                      (not (xa-be-wasm-st-wc-has-attr m-med "med_hot_sub" "wasm-compact"))))
+         ;; 2. Over-budget hot set (`hot = 2600 > 2500`): falls back to module-wide `"wasm-compact"`.
+         (hot-ov (xa-be-wasm-st-wc-mk-fn "hot_over"
+                   (list (xa-air-mk-blk 0 "entry" nil (xa-air-list-to-vec (xa-be-wasm-st-wc-pad 2600 nil))
+                           (xa-air-mk-term "jump" '((blk-ref "entry" nil)) nil nil) nil))
+                   (put (map) "entry" 0)))
+         (m-ov (xa-air-mod-funcs (xa-obj-wasm-compact-o2-mod (xa-air-mk-mod "m_ov" nil (list hot-ov) nil))))
+         (ok-ov-hot (xa-be-wasm-st-wc-has-attr m-ov "hot_over" "wasm-compact"))
+         ;; 3. `xa-be-wasm-outlined-frame-p`: hot non-compact user fn under `--wasm-compact` returns nil (inline frame);
+         ;; cold `fn-compact` / `rt-p` / non-compact `-O2` return t.
+         (fns-m (->> (map) (xa-be-wasm-mput "__wasm_epi" '(1)) (xa-be-wasm-mput "__wasm_epi1" '(2))
+                  (xa-be-wasm-mput "__wasm_pro" '(3)) (xa-be-wasm-mput "__wasm_pro0" '(4))))
+         (mc-cmp (put (put (map) "fns" fns-m) "wo" (put (map) "compact" t)))
+         (mc-std (put (map) "fns" fns-m))
+         (fx-hot (->> (map) (xa-be-wasm-mput "valtbl" (map)) (xa-be-wasm-mput "fn-compact" nil) (xa-be-wasm-mput "rt-p" nil)))
+         (fx-cmp (put fx-hot "fn-compact" t))
+         (fx-rt (put fx-hot "rt-p" t))
+         (ok-ofp (and (not (xa-be-wasm-outlined-frame-p fx-hot mc-cmp))
+                      (xa-be-wasm-outlined-frame-p fx-cmp mc-cmp)
+                      (xa-be-wasm-outlined-frame-p fx-rt mc-cmp)
+                      (xa-be-wasm-outlined-frame-p fx-hot mc-std)))
+         ;; 4. `xa-be-wasm-peep-stub-loads`: `outl-p=nil` skips tag-chk AND vec-wr; `'rt` keeps vec-wr; `t` runs both.
+         (sm (->> (map) (xa-be-wasm-mput 't1n 10) (xa-be-wasm-mput 't1e 11) (xa-be-wasm-mput 't5n 12)
+               (xa-be-wasm-mput 't5e 13) (xa-be-wasm-mput 't2n 14) (xa-be-wasm-mput 't2e 15)
+               (xa-be-wasm-mput 'vec-wr (cons 20 21))))
+         (tag-seq '(66 7 131 66 1 82 11))
+         (vwr-seq '(66 5 125 16 20 11))
+         (ok-pp (and (equal (xa-be-wasm-peep-stub-loads tag-seq sm nil) tag-seq)
+                     (equal (xa-be-wasm-peep-stub-loads vwr-seq sm nil) vwr-seq)
+                     (equal (xa-be-wasm-peep-stub-loads tag-seq sm 'rt) tag-seq)
+                     (equal (xa-be-wasm-peep-stub-loads vwr-seq sm 'rt) '(16 21 11))
+                     (equal (xa-be-wasm-peep-stub-loads tag-seq sm t) '(16 10 11))
+                     (equal (xa-be-wasm-peep-stub-loads vwr-seq sm t) '(16 21 11)))))
+    (and ok-med ok-ov-hot ok-ofp ok-pp)))
+
 ;; CLI self-test (`--call xa-be-wasm-linear-alloc-cf-selftest-cli`) verifying direct O(M + S log S + V log V)
 ;; shadow-slot linear-scan allocation, skew-heap subtree retention (M07), hybrid <=/> 2^20 threshold dispatch,
 ;; O(N) reverse-indexed copy forwarding including multi-copy invalidation (M13), O(min(|a|,|b|)) set-union,
@@ -2275,8 +2338,9 @@
          (ok-hof (xa-be-wasm-st-wc-rt-hof-checks))
          (ok-vsn (xa-be-wasm-st-vshadow-norm-checks))
          (ok-emi (xa-be-wasm-st-entry-mv-ipa-checks))
+         (ok-med (xa-be-wasm-st-wc-hot-med-checks))
          (ok (and ok-ov ok-mh ok-pa ok-sh ok-bnd ok-lo ok-hi ok-sc
-                  ok-cfa ok-cfb ok-cfc ok-cfd ok-cfm1 ok-cfm2 ok-cfw ok-su ok-li ok-wc ok-hof ok-vsn ok-emi)))
+                  ok-cfa ok-cfb ok-cfc ok-cfd ok-cfm1 ok-cfm2 ok-cfw ok-su ok-li ok-wc ok-hof ok-vsn ok-emi ok-med)))
     (if ok
       (progn
         (print (cat "[PASS] xa-be-wasm-linear-alloc-cf-selftest-cli (slot-ms=" (str dt-sc-ms) " cf-ms=" (str dt-cf-ms) ")"))
@@ -2288,6 +2352,6 @@
                     " cfa=" (str ok-cfa) " cfb=" (str ok-cfb) " cfc=" (str ok-cfc) " cfd=" (str ok-cfd)
                     " cfm1=" (str ok-cfm1) " cfm2=" (str ok-cfm2) " cfw=" (str ok-cfw)
                     " su=" (str ok-su) " li=" (str ok-li) " wc=" (str ok-wc)
-                    " hof=" (str ok-hof) " vsn=" (str ok-vsn) " emi=" (str ok-emi)
+                    " hof=" (str ok-hof) " vsn=" (str ok-vsn) " emi=" (str ok-emi) " med=" (str ok-med)
                     " slot-ms=" (str dt-sc-ms) " cf-ms=" (str dt-cf-ms)))
         1))))
