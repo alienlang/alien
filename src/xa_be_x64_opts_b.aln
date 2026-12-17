@@ -262,30 +262,33 @@
          ((or (fx= op 18) (fx= op 20)) (xa-be-x64-r2s-prologue (cdr xs) t (fx+ off 8)))
          ((and (fx= op 12) (equal (nth 1 ins) 4) (numberp (nth 2 ins)) (fx> (nth 2 ins) 0))
           (xa-be-x64-r2s-prologue (cdr xs) t (fx+ off (nth 2 ins))))
-         ((or (and (fx= op 3) (equal (nth 1 ins) 4))
-              (and (fx= op 4) (not (equal (nth 1 ins) 4)) (not (equal (nth 1 ins) 5))))
+         ((or (and (fx= op 3) (equal (nth 1 ins) 4)) (and (fx= op 4) (not (equal (nth 1 ins) 4)) (not (equal (nth 1 ins) 5)))
+              (and (fx= op 0) (stringp (nth 1 ins)) (fx>= (len (nth 1 ins)) 5) (string-eq-at (nth 1 ins) 0 "xdbg_")))
           (xa-be-x64-r2s-prologue (cdr xs) t off))
          (t (if (fx> off 128) (cons off xs) nil)))))))
 
+;; Skip zero-byte `xdbg_*` statement marker labels inserted under `-g` so `-O2` and `-O2 -g` codegen match.
+(def- xa-be-x64-r2s-skip-dbg (xs)
+  (if (and (pairp xs) (pairp (car xs)) (fx= (car (car xs)) 0) (stringp (nth 1 (car xs)))
+           (fx>= (len (nth 1 (car xs))) 5) (string-eq-at (nth 1 (car xs)) 0 "xdbg_"))
+    (xa-be-x64-r2s-skip-dbg (cdr xs)) xs))
 ;; True when `body` preserves `rsp == rbp - frame-off` and never writes `rbp` (5) or `rsp` (4) outside
 ;; balanced same-block `sub/add rsp, K` call-arg windows and verified epilogues `(1 4 5); (19 5); (ret|ext-jmp)`.
 (def- xa-be-x64-r2s-body-ok (xs (delta i64))
   (if (null xs) (fx= delta 0)
     (let* ((ins (car xs)) (op (if (pairp ins) (car ins) -1)))
       (cond
-        ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60))
-         (if (fx= delta 0) (xa-be-x64-r2s-body-ok (cdr xs) 0) nil))
+        ((and (fx= op 0) (stringp (nth 1 ins)) (fx>= (len (nth 1 ins)) 5) (string-eq-at (nth 1 ins) 0 "xdbg_")) (xa-be-x64-r2s-body-ok (cdr xs) delta))
+        ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60)) (if (fx= delta 0) (xa-be-x64-r2s-body-ok (cdr xs) 0) nil))
         ((and (fx= op 9) (or (not (stringp (nth 1 ins))) (xa-be-x64-peep-local-lbl-p (nth 1 ins)))) nil)
         ((equal ins '(1 4 5))
-         (let* ((r1 (cdr xs)) (r2 (if (pairp r1) (cdr r1) nil))
+         (let* ((r1 (xa-be-x64-r2s-skip-dbg (cdr xs))) (r2 (if (pairp r1) (xa-be-x64-r2s-skip-dbg (cdr r1)) nil))
                 (t2 (if (pairp r2) (car r2) nil)) (op2 (if (pairp t2) (car t2) -1)))
            (if (and (fx= delta 0) (pairp r1) (equal (car r1) '(19 5))
                     (or (fx= op2 21) (and (or (fx= op2 7) (fx= op2 8)) (stringp (nth 1 t2)) (not (xa-be-x64-peep-local-lbl-p (nth 1 t2))))))
              (xa-be-x64-r2s-body-ok (cdr r2) 0) nil)))
-        ((and (fx= op 12) (equal (nth 1 ins) 4) (numberp (nth 2 ins)) (fx> (nth 2 ins) 0))
-         (xa-be-x64-r2s-body-ok (cdr xs) (fx+ delta (nth 2 ins))))
-        ((and (fx= op 11) (equal (nth 1 ins) 4) (numberp (nth 2 ins)) (fx> (nth 2 ins) 0) (fx>= delta (nth 2 ins)))
-         (xa-be-x64-r2s-body-ok (cdr xs) (fx- delta (nth 2 ins))))
+        ((and (fx= op 12) (equal (nth 1 ins) 4) (numberp (nth 2 ins)) (fx> (nth 2 ins) 0)) (xa-be-x64-r2s-body-ok (cdr xs) (fx+ delta (nth 2 ins))))
+        ((and (fx= op 11) (equal (nth 1 ins) 4) (numberp (nth 2 ins)) (fx> (nth 2 ins) 0) (fx>= delta (nth 2 ins))) (xa-be-x64-r2s-body-ok (cdr xs) (fx- delta (nth 2 ins))))
         ((or (fx= op 18) (fx= op 19) (fx= op 20) (fx= op 72) (fx= op 183) (fx= op 184) (fx= op 268)) nil)
         ((and (pairp (cdr ins)) (or (equal (nth 1 ins) 4) (equal (nth 1 ins) 5))
               (not (or (fx= op 3) (fx= op 10) (fx= op 13) (fx= op 22) (fx= op 28) (fx= op 39)
@@ -323,8 +326,7 @@
   (if (or (xa-be-x64-fr-frameless-p fr) (fx<= (xa-be-x64-fr-tot-bytes fr) 128)) ir
     (let ((pr (xa-be-x64-r2s-prologue ir nil 0)))
       (if (or (null pr) (fx<= (car pr) 128) (not (xa-be-x64-r2s-body-ok (cdr pr) 0))) ir
-        (let ((rw (xa-be-x64-r2s-rw (cdr pr) (car pr) 0 nil nil)))
-          (if (cdr rw) (xa-be-x64-r2s-join ir (cdr pr) (car rw) nil) ir))))))
+        (let ((rw (xa-be-x64-r2s-rw (cdr pr) (car pr) 0 nil nil))) (if (cdr rw) (xa-be-x64-r2s-join ir (cdr pr) (car rw) nil) ir))))))
 
 ;; Track the lowest negative `[rbp + disp]` offset referenced by `ins` (starting from `cur <= limit0`),
 ;; returning `'bail` if `ins` computes an address below `limit0` (`lea`), has a non-numeric `rbp` disp, or uses `[rbp + idx]`.
