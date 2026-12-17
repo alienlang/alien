@@ -5,7 +5,7 @@
   (import result :as res)
   (import browser.verify_sec :as vs)
   (export JTok jtok-kind jtok-val jtok-nl
-          js-small? js-num-to-str js-rem js-array-index js-prop-forbidden? check-forbidden-tokens tok-at lex-loop parse-js-num dom-attr-allowed? tok-sym tok-name
+          js-small? js-num-to-str js-rem js-array-index js-prop-forbidden? check-forbidden-tokens tok-at lex-loop parse-js-num parse-js-num-lit dom-attr-allowed? tok-sym tok-name
           jws? skip-jws str-to-num dom-class-has? class-tok-valid? class-update dom-node-matches-sel? listener-key total-listeners-go
           jarr-slice-go jarr-to-list jarr-join-go jarr-index-of-go array-mutator? array-mutate
           toks-src skip-expr parse-params arrow-paren? incdec-at? skip-semi match-close strip-markup elem-attr-key vm-global? body-end skip-block try-shape-err for-header-scan for-clause-ok?
@@ -165,29 +165,138 @@
   (def- scan-ident ((s str) (i i64) (n i64)) -> i64
     (if (and (< i n) (or (jalpha? (byte s i)) (jdigit? (byte s i)))) (scan-ident s (+ i 1) n) i))
 
-  ;; Find the end of a decimal token.
-  (def- scan-num ((s str) (i i64) (n i64)) -> i64
-    (if (and (< i n) (or (jdigit? (byte s i)) (= (byte s i) 46))) (scan-num s (+ i 1) n) i))
+  ;; Byte width of an ECMA-262 LineTerminatorSequence at s[i, n) (LF, CRLF, CR, U+2028, U+2029), or 0.
+  (def- line-term-len ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) 0
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 10) 1)
+          ((fx= b 13) (if (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 10)) 2 1))
+          ((and (fx= b 226) (fx<= (fx+ i 3) n) (fx= (byte s (fx+ i 1)) 128)
+                (or (fx= (byte s (fx+ i 2)) 168) (fx= (byte s (fx+ i 2)) 169))) 3)
+          (t 0)))))
 
-  ;; Find the closing quote, skipping escaped bytes.
+  ;; Hex digit value 0..15, or -1.
+  (def- hex-dig ((b i64)) -> i64
+    (cond ((fg-dig? b) (fx- b 48))
+          ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+          ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+          (t -1)))
+
+  ;; Scan `\u{H...}` after `{`: returns `(cp . index-after-brace)` or `(-1 . -1)` on invalid/overflow.
+  (def- scan-u-brace ((s str) (i i64) (n i64) (acc i64) (got bool)) -> (pair i64 i64)
+    (if (fx>= i n)
+      (cons -1 -1)
+      (let ((b (byte s i)))
+        (if (fx= b 125)
+          (if got (cons acc (fx+ i 1)) (cons -1 -1))
+          (let ((d (hex-dig b)))
+            (if (fx< d 0)
+              (cons -1 -1)
+              (let ((a1 (fx+ (fxshl acc 4) d)))
+                (if (fx> a1 1114111) (cons -1 -1) (scan-u-brace s (fx+ i 1) n a1 t)))))))))
+
+  ;; Decode `\uHHHH` or `\u{H...}` starting right after `\u`: `(cp . next-i)` or `(-1 . -1)`.
+  (def- decode-u-esc ((s str) (i i64) (n i64)) -> (pair i64 i64)
+    (if (and (fx< i n) (fx= (byte s i) 123))
+      (scan-u-brace s (fx+ i 1) n 0 nil)
+      (let ((u (hex4 s i n 0 0))) (if (fx< u 0) (cons -1 -1) (cons u (fx+ i 4))))))
+
+  ;; Decode `\u...` combining an immediately following `\u...` low surrogate into an astral code point.
+  (def- decode-u-pair ((s str) (i i64) (n i64)) -> (pair i64 i64)
+    (let* ((p1 (decode-u-esc s i n)) (hi (car p1)) (j (cdr p1)))
+      (if (and (fx>= hi 55296) (fx<= hi 56319) (fx< (fx+ j 1) n)
+               (fx= (byte s j) 92) (fx= (byte s (fx+ j 1)) 117))
+        (let* ((p2 (decode-u-esc s (fx+ j 2) n)) (lo (car p2)))
+          (if (and (fx>= lo 56320) (fx<= lo 57343))
+            (cons (fx+ 65536 (fx+ (fxshl (fx- hi 55296) 10) (fx- lo 56320))) (cdr p2))
+            p1))
+        p1)))
+
+  ;; True when all bytes of s[i, end) are octal digits '0'..'7'.
+  (def- all-octal? ((s str) (i i64) (end i64)) -> bool
+    (cond ((fx>= i end) t)
+          ((and (fx>= (byte s i) 48) (fx<= (byte s i) 55)) (all-octal? s (fx+ i 1) end))
+          (t nil)))
+
+  ;; End of a radix-r digit run of s from i.
+  (def- radix-digits-end ((s str) (i i64) (n i64) (r i64)) -> i64
+    (if (and (fx< i n) (fx>= (radix-dig (byte s i) r) 0)) (radix-digits-end s (fx+ i 1) n r) i))
+
+  ;; Scan an ECMA-262 numeric literal (hex/bin/oct/decimal/exponent/legacy-octal); -1 on malformed token.
+  (def- scan-num-strict ((s str) (i i64) (n i64)) -> i64
+    (let ((b0 (byte s i))
+          (b1 (if (fx< (fx+ i 1) n) (byte s (fx+ i 1)) 0)))
+      (if (and (fx= b0 48) (or (fx= b1 120) (fx= b1 88) (fx= b1 98) (fx= b1 66) (fx= b1 111) (fx= b1 79)))
+        (let* ((r (cond ((or (fx= b1 120) (fx= b1 88)) 16) ((or (fx= b1 98) (fx= b1 66)) 2) (t 8)))
+               (e (radix-digits-end s (fx+ i 2) n r)))
+          (if (or (fx= e (fx+ i 2)) (and (fx< e n) (or (jalpha? (byte s e)) (jdigit? (byte s e))))) -1 e))
+        (let* ((ie (digits-end s i n))
+               (lead0? (and (fx= b0 48) (fx> ie (fx+ i 1))))
+               (loct? (and lead0? (all-octal? s i ie)))
+               (dot? (and (fx< ie n) (fx= (byte s ie) 46)))
+               (fe (if dot? (digits-end s (fx+ ie 1) n) ie))
+               (exp? (and (fx< fe n) (or (fx= (byte s fe) 101) (fx= (byte s fe) 69))))
+               (es
+                 (cond
+                   ((and exp? (fx< (fx+ fe 1) n) (or (fx= (byte s (fx+ fe 1)) 43) (fx= (byte s (fx+ fe 1)) 45)))
+                    (fx+ fe 2))
+                   (exp? (fx+ fe 1))
+                   (t fe)))
+               (ee (if exp? (digits-end s es n) fe))
+               (end (if exp? ee fe)))
+          (cond
+            ((and loct? (or dot? exp?)) -1)
+            ((and exp? (fx= ee es)) -1)
+            ((and (fx< end n) (or (jalpha? (byte s end)) (jdigit? (byte s end)))) -1)
+            ((and dot? (fx< end n) (fx= (byte s end) 46) (fx< (fx+ end 1) n) (jdigit? (byte s (fx+ end 1)))) -1)
+            (t end))))))
+
+  ;; Find the closing quote, skipping escaped bytes (including CRLF/LS/PS continuations) and rejecting raw LF/CR.
   (def- scan-str-end ((s str) (i i64) (n i64) (q i64)) -> i64
     (cond
-      ((>= i n) -1)
-      ((= (byte s i) 92) (scan-str-end s (+ i 2) n q))
-      ((= (byte s i) q) i)
-      (t (scan-str-end s (+ i 1) n q))))
+      ((fx>= i n) -1)
+      ((fx= (byte s i) 92)
+       (if (fx>= (fx+ i 1) n) -1
+         (let ((lt (line-term-len s (fx+ i 1) n)))
+           (scan-str-end s (fx+ i (fx+ 1 (if (fx> lt 0) lt 1))) n q))))
+      ((or (fx= (byte s i) 10) (fx= (byte s i) 13)) -1)
+      ((fx= (byte s i) q) i)
+      (t (scan-str-end s (fx+ i 1) n q))))
 
-  ;; Build the decoded string literal from its source bytes.
-  (def- unescape-js-str ((s str) (i i64) (end i64) (sb !strbuf)) -> str
+  ;; Decode an ECMA-262 JS string literal body (escapes, \xHH, \uHHHH, \u{H...}, surrogate pairs, octal, continuations); nil on invalid escape.
+  (def- unescape-js-str ((s str) (i i64) (end i64) (sb !strbuf)) -> (? str)
     (if (fx>= i end)
       (strbuf-to-str sb)
       (let ((b (byte s i)))
-        (if (and (fx= b 92) (fx< (fx+ i 1) end))
-          (let* ((nx (byte s (fx+ i 1)))
-                 (out (cond ((fx= nx 110) 10) ((fx= nx 116) 9) ((fx= nx 114) 13)
-                            ((fx= nx 98) 8) ((fx= nx 102) 12) ((fx= nx 118) 11) ((fx= nx 48) 0) (t nx))))
-            (unescape-js-str s (fx+ i 2) end (strbuf-push-byte! sb out)))
-          (unescape-js-str s (fx+ i 1) end (strbuf-push-byte! sb b))))))
+        (cond
+          ((not (fx= b 92))
+           (unescape-js-str s (fx+ i 1) end (strbuf-push-byte! sb b)))
+          ((fx>= (fx+ i 1) end) nil)
+          (t
+           (let* ((j (fx+ i 1)) (nx (byte s j)) (lt (line-term-len s j end)))
+             (cond
+               ((fx> lt 0) (unescape-js-str s (fx+ j lt) end sb))
+               ((fx= nx 120)
+                (let ((u (hex4 s (fx+ j 1) end 2 0)))
+                  (if (fx< u 0) nil (unescape-js-str s (fx+ j 3) end (push-cp sb u)))))
+               ((fx= nx 117)
+                (let ((p (decode-u-pair s (fx+ j 1) end)))
+                  (if (fx< (car p) 0) nil (unescape-js-str s (cdr p) end (push-cp sb (car p))))))
+               ((and (fx>= nx 48) (fx<= nx 55))
+                (let* ((d0 (fx- nx 48)) (j1 (fx+ j 1))
+                       (has1 (and (fx< j1 end) (fx>= (byte s j1) 48) (fx<= (byte s j1) 55))))
+                  (if (not has1)
+                    (unescape-js-str s j1 end (push-cp sb d0))
+                    (let* ((v1 (fx+ (fxshl d0 3) (fx- (byte s j1) 48))) (j2 (fx+ j1 1))
+                           (has2 (and (fx<= d0 3) (fx< j2 end) (fx>= (byte s j2) 48) (fx<= (byte s j2) 55))))
+                      (if has2
+                        (unescape-js-str s (fx+ j2 1) end (push-cp sb (fx+ (fxshl v1 3) (fx- (byte s j2) 48))))
+                        (unescape-js-str s j2 end (push-cp sb v1)))))))
+               (t
+                (let ((out (cond ((fx= nx 110) 10) ((fx= nx 116) 9) ((fx= nx 114) 13)
+                                 ((fx= nx 98) 8) ((fx= nx 102) 12) ((fx= nx 118) 11) (t nx))))
+                  (unescape-js-str s (fx+ j 1) end (strbuf-push-byte! sb out)))))))))))
 
   ;; True when s[i, i + k) equals op.
   (def- op-at? ((s str) (i i64) (n i64) (op str)) -> bool
@@ -218,15 +327,25 @@
           ((or (fx= (byte s i) 10) (fx= (byte s i) 13)) t)
           (t (span-has-nl? s (fx+ i 1) end))))
 
-  ;; Find a raw template segment's closing backtick or `${`, skipping escaped bytes.
+  ;; Find a raw template segment's closing backtick or `${`, validating ECMA-262 template escapes.
   (def template-piece-end ((s str) (i i64) (n i64)) -> i64
-    (cond ((>= i n) -1)
-          ((= (byte s i) 92)
-           (let ((k (template-hex-width s (+ i 1) n)))
-             (if (or (= k 0) (>= (hex4 s (+ i 2) n (- 4 k) 0) 0))
-               (template-piece-end s (+ i 2 k) n) -1)))
-          ((or (= (byte s i) 96) (and (= (byte s i) 36) (< (+ i 1) n) (= (byte s (+ i 1)) 123))) i)
-          (t (template-piece-end s (+ i 1) n))))
+    (cond ((fx>= i n) -1)
+          ((fx= (byte s i) 92)
+           (if (fx>= (fx+ i 1) n) -1
+             (let ((nx (byte s (fx+ i 1))))
+               (cond
+                 ((fx= nx 117)
+                  (let ((p (decode-u-esc s (fx+ i 2) n)))
+                    (if (fx< (car p) 0) -1 (template-piece-end s (cdr p) n))))
+                 ((fx= nx 120)
+                  (if (fx< (hex4 s (fx+ i 2) n 2 0) 0) -1 (template-piece-end s (fx+ i 4) n)))
+                 ((fx= nx 48)
+                  (if (and (fx< (fx+ i 2) n) (jdigit? (byte s (fx+ i 2)))) -1 (template-piece-end s (fx+ i 2) n)))
+                 ((and (fx>= nx 49) (fx<= nx 57)) -1)
+                 (t (let ((lt (line-term-len s (fx+ i 1) n)))
+                      (template-piece-end s (fx+ i (fx+ 1 (if (fx> lt 0) lt 1))) n)))))))
+          ((or (fx= (byte s i) 96) (and (fx= (byte s i) 36) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 123))) i)
+          (t (template-piece-end s (fx+ i 1) n))))
 
   ;; Find the byte past a template's closing backtick; -1 on malformed or too-deep syntax.
   (def template-end ((s str) (i i64) (n i64) (depth i64)) -> i64
@@ -267,34 +386,31 @@
                     ((res/Err err) (res/Err err))
                     ((res/Ok _) (check-template s (+ b 1) n web)))))))))))
 
-  ;; Width of a fixed-width hex escape, or zero for ordinary template escapes.
-  (def- template-hex-width ((s str) (i i64) (n i64)) -> i64
-    (let ((b (if (< i n) (byte s i) 0)))
-      (cond ((= b 117) 4) ((= b 120) 2) (t 0))))
-
-  ;; Decode a cooked segment within cap, normalizing CRLF and eliding escaped line continuations.
+  ;; Decode a cooked template segment within cap, normalizing CRLF, eliding line continuations, and rejecting octal escapes.
   (def decode-template ((s str) (i i64) (end i64) (cap i64) (sb !strbuf)) -> (? str)
     (cond
-      ((> (strbuf-len sb) cap) nil)
-      ((>= i end) (strbuf-to-str sb))
-      (t (let* ((b (byte s i)) (j (+ i 1)) (next (if (< j end) (byte s j) 0)))
+      ((fx> (strbuf-len sb) cap) nil)
+      ((fx>= i end) (strbuf-to-str sb))
+      (t (let* ((b (byte s i)) (j (fx+ i 1)) (next (if (fx< j end) (byte s j) 0)))
            (cond
-             ((= b 13) (decode-template s (if (= next 10) (+ j 1) j) end cap (strbuf-push-byte! sb 10)))
-             ((and (= b 92) (< j end))
-              (cond ((= next 10) (decode-template s (+ j 1) end cap sb))
-                    ((= next 13) (decode-template s (if (and (< (+ j 1) end) (= (byte s (+ j 1)) 10)) (+ j 2) (+ j 1)) end cap sb))
-                    ((or (= next 117) (= next 120))
-                     (let* ((k (template-hex-width s j end)) (a (+ j 1 k))
-                            (u (hex4 s (+ j 1) end (- 4 k) 0))
-                            (lo (json-low-surrogate s a end u))
-                            (paired (and (= k 4) (>= lo 56320) (<= lo 57343))))
-                       (if (< u 0) nil
-                         (decode-template s (if paired (+ a 6) a) end cap
-                           (push-cp sb (if paired (+ 65536 (* (- u 55296) 1024) (- lo 56320)) u))))))
-                    (t (decode-template s (+ j 1) end cap
-                         (strbuf-push-byte! sb (cond ((= next 110) 10) ((= next 116) 9) ((= next 114) 13)
-                                                   ((= next 98) 8) ((= next 102) 12) ((= next 118) 11) ((= next 48) 0)
-                                                   (t next)))))))
+             ((fx= b 13) (decode-template s (if (fx= next 10) (fx+ j 1) j) end cap (strbuf-push-byte! sb 10)))
+             ((and (fx= b 92) (fx< j end))
+              (let ((lt (line-term-len s j end)))
+                (cond
+                  ((fx> lt 0) (decode-template s (fx+ j lt) end cap sb))
+                  ((fx= next 117)
+                   (let ((p (decode-u-pair s (fx+ j 1) end)))
+                     (if (fx< (car p) 0) nil (decode-template s (cdr p) end cap (push-cp sb (car p))))))
+                  ((fx= next 120)
+                   (let ((u (hex4 s (fx+ j 1) end 2 0)))
+                     (if (fx< u 0) nil (decode-template s (fx+ j 3) end cap (push-cp sb u)))))
+                  ((fx= next 48)
+                   (if (and (fx< (fx+ j 1) end) (jdigit? (byte s (fx+ j 1)))) nil
+                     (decode-template s (fx+ j 1) end cap (strbuf-push-byte! sb 0))))
+                  ((and (fx>= next 49) (fx<= next 57)) nil)
+                  (t (decode-template s (fx+ j 1) end cap
+                       (strbuf-push-byte! sb (cond ((fx= next 110) 10) ((fx= next 116) 9) ((fx= next 114) 13)
+                                                   ((fx= next 98) 8) ((fx= next 102) 12) ((fx= next 118) 11) (t next))))))))
              (t (decode-template s j end cap (strbuf-push-byte! sb b))))))))
 
   ;; Tokenize ES subset source with token-count cap; nl records a line break since the previous token.
@@ -318,13 +434,17 @@
          (if (< end 0)
            (res/Err "SyntaxError: unterminated JS string")
            (let ((sv (unescape-js-str s (+ i 1) end (strbuf-new (- end (+ i 1))))))
-             (lex-loop s (+ end 1) n (+ cnt 1) max-toks (cons (make-jtok "str" sv nl) acc) nil)))))
+             (if (null sv)
+               (res/Err "SyntaxError: invalid escape sequence in JS string")
+               (lex-loop s (+ end 1) n (+ cnt 1) max-toks (cons (make-jtok "str" sv nl) acc) nil))))))
       ((jalpha? (byte s i))
        (let ((end (scan-ident s i n)))
          (lex-loop s end n (+ cnt 1) max-toks (cons (make-jtok "id" (sub s i end) nl) acc) nil)))
       ((or (jdigit? (byte s i)) (and (= (byte s i) 46) (< (+ i 1) n) (jdigit? (byte s (+ i 1)))))
-       (let ((end (scan-num s i n)))
-         (lex-loop s end n (+ cnt 1) max-toks (cons (make-jtok "num" (sub s i end) nl) acc) nil)))
+       (let ((end (scan-num-strict s i n)))
+         (if (< end 0)
+           (res/Err "SyntaxError: invalid numeric literal")
+           (lex-loop s end n (+ cnt 1) max-toks (cons (make-jtok "num" (sub s i end) nl) acc) nil))))
       (t
        (let ((k (op-len s i n)))
          (lex-loop s (+ i k) n (+ cnt 1) max-toks (cons (make-jtok (if (= k 1) "punc" "op") (sub s i (+ i k)) nl) acc)
@@ -373,6 +493,21 @@
            (if (fx= end 0) 0.0 (f64 (sub s 0 end)))))
         ((fx= (fxand r 31) 0) (f64 (fxshr r 5)))
         (t (f64/ (f64 (fxshr r 5)) (pow10 (fxand r 31) 1.0))))))
+
+  ;; Value of a full ECMA-262 numeric literal token (0x/0b/0o, legacy octal, scientific notation, or decimal).
+  (def parse-js-num-lit ((s str)) -> f64
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) 0.0)
+        ((and (fx>= n 2) (fx= (byte s 0) 48)
+              (let ((b1 (byte s 1)))
+                (or (fx= b1 120) (fx= b1 88) (fx= b1 98) (fx= b1 66) (fx= b1 111) (fx= b1 79))))
+         (car (radix-literal s)))
+        ((and (fx>= n 2) (fx= (byte s 0) 48) (all-octal? s 0 n))
+         (car (radix-run s 1 n 8 0 0)))
+        ((or (fx>= (find-byte-pos s 0 n 101) 0) (fx>= (find-byte-pos s 0 n 69) 0))
+         (car (num-prefix s 0 n)))
+        (t (parse-js-num s)))))
 
   ;; Closed safe HTML attribute allowlist for mediated DOM setAttribute.
   (def dom-attr-allowed? ((k str)) -> bool
@@ -1057,15 +1192,25 @@
   (def relative-index ((x (? f64)) (fallback i64) (n i64)) -> i64
     (let ((i (bounded-index x fallback (- 0 n) n))) (if (< i 0) (+ n i) i)))
 
+  ;; ECMA-262 ToUint32 for String.prototype.split limit (capped to 4096).
+  (def- split-limit ((x (? f64))) -> i64
+    (cond
+      ((null x) 4096)
+      ((or (not (f64= x x)) (f64= x 0.0) (f64> x 1.7976931348623157e308) (f64< x -1.7976931348623157e308)) 0)
+      (t (let* ((ax (if (f64< x 0.0) (f64- 0.0 x) x))
+                (m (js-rem (nat-floor ax) 4294967296.0))
+                (u (if (and (f64< x 0.0) (f64> m 0.0)) (f64- 4294967296.0 m) m)))
+           (if (f64< u 4096.0) (int u) 4096)))))
+
   ;; String offsets (including charCodeAt) are UTF-8 byte offsets, like length and bracket indexing.
   ;; Report capped growth as Oversize.
   (def string-method ((s str) (m str) (a0 str) (a1 str) (x0 (? f64)) (x1 (? f64)) (missing0 bool) (missing1 bool))
       -> (? StringResult)
     (let ((n (len s)))
       (cond
-        ((equal m "trim") (Text (fg-trim s)))
-        ((equal m "trimStart") (Text (sub s (fg-skip-ws s 0 n) n)))
-        ((equal m "trimEnd") (Text (sub s 0 (fg-trim-r s n 0))))
+        ((equal m "trim") (let ((a (js-skip-ws s 0 n))) (Text (sub s a (js-trim-r s n a)))))
+        ((equal m "trimStart") (Text (sub s (js-skip-ws s 0 n) n)))
+        ((equal m "trimEnd") (Text (sub s 0 (js-trim-r s n 0))))
         ((equal m "toLowerCase") (Text (bytes-ascii-downcase s)))
         ((equal m "toUpperCase") (Text (bytes-ascii-upcase s)))
         ((or (equal m "includes") (equal m "indexOf"))
@@ -1086,7 +1231,7 @@
         ((equal m "charCodeAt")
          (let ((i (bounded-index x0 0 -1 n))) (Count (if (and (>= i 0) (< i n)) (byte s i) -1))))
         ((equal m "split")
-         (let ((limit (bounded-index x1 4096 0 4096)))
+         (let ((limit (split-limit x1)))
            (Texts (cond ((= limit 0) nil) (missing0 (list s)) (t (js-split s a0 0 nil limit))))))
         ((or (equal m "replace") (equal m "replaceAll"))
          (let ((o (str-replace s a0 a1 (equal m "replaceAll") (+ n 65536)))) (if (null o) (Oversize) (Text o))))
