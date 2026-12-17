@@ -2310,6 +2310,9 @@
       (run-main-cli-test-env repo-dir alien tmp-dir "m14_gap6_multigpu_dlpack_multigpu"
         "tests/ml/m14_gap6_multigpu_dlpack_test.aln" (list "--require-gpu") env-rt-bin
         "M14_GAP6_MULTIGPU_DLPACK_PASSED")
+      (run-main-cli-test-env repo-dir alien tmp-dir "m14_dma_cap_audit_multigpu"
+        "tests/ml/m14_dma_cap_audit_test.aln" (list "--require-gpu") env-rt-bin
+        "M14_DMA_CAP_AUDIT_PASSED")
       (run-main-cli-test-env repo-dir alien tmp-dir "m11_llama3_70b_tp4_multigpu"
         "tests/ml/m11_llama3_70b_tp4_test.aln"
         (if (and (stringp rt-bin) (fx> (len rt-bin) 0)) (list "--runtime" rt-bin) nil)
