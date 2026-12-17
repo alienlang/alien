@@ -2354,7 +2354,18 @@
          (ctg-zhi (ini/init-topo-order (list (funcall mk 0 nil) (funcall mk 1 (list 2)))))
          (ctg-dup3 (ini/init-topo-order (list (funcall mk 10 (list 11 11 11)) (funcall mk 11 nil))))
          (ctg-pcyc (ini/init-topo-order (list (funcall mk 10 nil) (funcall mk 11 (list 12)) (funcall mk 12 (list 11)))))
-         (ctg-max (ini/init-topo-order (list (funcall mk 67100000 nil) (funcall mk 67100001 (list 67100000))))))
+         (ctg-max (ini/init-topo-order (list (funcall mk 67100000 nil) (funcall mk 67100001 (list 67100000)))))
+         ;; 7) Bit-packed 4-edge boundary, fan-out=5 overflow fallback, duplicate-req=2, and reversed chain on 64-svc path
+         (ctg-fo4 (ini/init-topo-order
+                    (list (funcall mk 10 nil) (funcall mk 11 (list 10)) (funcall mk 12 (list 10))
+                          (funcall mk 13 (list 10)) (funcall mk 14 (list 10)))))
+         (ctg-fo5 (ini/init-topo-order
+                    (list (funcall mk 10 nil) (funcall mk 11 (list 10)) (funcall mk 12 (list 10))
+                          (funcall mk 13 (list 10)) (funcall mk 14 (list 10)) (funcall mk 15 (list 10)))))
+         (ctg-dup2 (ini/init-topo-order (list (funcall mk 10 (list 11 11)) (funcall mk 11 nil))))
+         (ctg-rev6 (ini/init-topo-order
+                     (list (funcall mk 10 (list 11 12)) (funcall mk 11 (list 12 13)) (funcall mk 12 (list 13 14))
+                           (funcall mk 13 (list 14 15)) (funcall mk 14 (list 15)) (funcall mk 15 nil)))))
     (and (chk (and (res/ok-p emp) (null (res/ok-val emp))) "M1 Kahn empty graph" t)
          (chk (and (res/ok-p sng) (equal (res/ok-val sng) (list 42))) "M1 Kahn singleton graph" t)
          (chk (and (res/ok-p uns) (equal (res/ok-val uns) (list 3 5 7 10))) "M1 Kahn unsorted diamond tie-break" t)
@@ -2385,7 +2396,11 @@
          (chk (res/err-p ctg-zhi) "M10 Kahn contiguous rejects lo=0 req=n overflow" t)
          (chk (and (res/ok-p ctg-dup3) (equal (res/ok-val ctg-dup3) (list 11 10))) "M10 Kahn contiguous handles triple duplicate reqs" t)
          (chk (res/err-p ctg-pcyc) "M10 Kahn contiguous rejects partial cycle with ready root" t)
-         (chk (and (res/ok-p ctg-max) (equal (res/ok-val ctg-max) (list 67100000 67100001))) "M10 Kahn lo=67100000 max contiguous boundary" t))))
+         (chk (and (res/ok-p ctg-max) (equal (res/ok-val ctg-max) (list 67100000 67100001))) "M10 Kahn lo=67100000 max contiguous boundary" t)
+         (chk (and (res/ok-p ctg-fo4) (equal (res/ok-val ctg-fo4) (list 10 11 12 13 14))) "Kahn64 bit-packed fan-out=4 exact boundary" t)
+         (chk (and (res/ok-p ctg-fo5) (equal (res/ok-val ctg-fo5) (list 10 11 12 13 14 15))) "Kahn64 fan-out=5 seamless fallback to dense Kahn" t)
+         (chk (and (res/ok-p ctg-dup2) (equal (res/ok-val ctg-dup2) (list 11 10))) "Kahn64 contiguous duplicate req (r0==r1)" t)
+         (chk (and (res/ok-p ctg-rev6) (equal (res/ok-val ctg-rev6) (list 15 14 13 12 11 10))) "Kahn64 reversed 6-service contiguous DAG" t))))
 
 ;; Build list of ascending prerequisite dom_ids [10+lo .. 10+hi-1].
 (def- mk-scale-reqs ((j i64) (hi i64) (acc (list i64))) -> (list i64)

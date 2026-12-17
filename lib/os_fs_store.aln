@@ -664,16 +664,16 @@
   ;; Direct zero-HAMT ancestor walk against DomainState map for os-fs-make-ctx-for.
   (def- store-anc-alive-loop ((table (map i64 acc/CapRecord)) (child acc/CapRecord) (live-boot i64) (doms (map i64 acc/DomainState)) (now-ms i64) (left i64)) -> i64
     (if (fx<= left 0) 1
-      (let ((pid (acc/caprecord-parent-slot-id child)))
-        (if (not (has table pid)) 0
-          (let* ((par (get table pid)) (od (acc/caprecord-owner-dom par)))
-            (if (and (acc/caprecord-active par) (fx= (acc/caprecord-slot-epoch par) (acc/caprecord-parent-slot-epoch child))
-                     (fx= (acc/caprecord-boot-id par) live-boot) (has doms od) (fx= (acc/caprecord-owner-gen par) (acc/domainstate-gen (get doms od)))
+      (let ((par (get-or table (acc/caprecord-parent-slot-id child) nil)))
+        (if (null par) 0
+          (let ((dm (get-or doms (acc/caprecord-owner-dom par) nil)))
+            (if (and (not (null dm)) (acc/caprecord-active par) (fx= (acc/caprecord-slot-epoch par) (acc/caprecord-parent-slot-epoch child))
+                     (fx= (acc/caprecord-boot-id par) live-boot) (fx= (acc/caprecord-owner-gen par) (acc/domainstate-gen dm))
                      (acc/os-acc-lease-ok now-ms (acc/caprecord-lease-exp par)))
               (store-anc-alive-loop table par live-boot doms now-ms (fx- left 1)) 0))))))
   (def os-fs-make-ctx-for ((st FsStore) (cap acc/CapRecord) (now-ms i64) (obj-ep i64)) -> acc/AccCtx
-    (let* ((sid (acc/caprecord-space-id cap)) (d (acc/caprecord-depth cap))
-           (rev (and (has (fsstore-spaces st) sid) (spacestate-op-revoked (get (fsstore-spaces st) sid))))
+    (let* ((sp (get-or (fsstore-spaces st) (acc/caprecord-space-id cap) nil)) (d (acc/caprecord-depth cap))
+           (rev (and (not (null sp)) (spacestate-op-revoked sp)))
            (aa (cond ((or (fx< d 0) (fx> d 8)) 0) ((fx= d 0) 1)
                      (t (store-anc-alive-loop (fsstore-cap-table st) cap (fsstore-boot-id st) (fsstore-domains st) now-ms d)))))
       (acc/make-accctx (fsstore-boot-id st) now-ms (if rev 0 obj-ep) aa)))
@@ -744,19 +744,19 @@
     (if (null cids) (vec m nil (res/Ok (cons start-off (map))))
       (stream-blobs-loop be m cids gn enc-cids start-off start-off "" ls le pu mpl start-seq (map) nil)))
 
+  ;; Non-capturing fold callback summing (used+snap) and max-ckpt bytes across Spaces (zero map-keys/closure alloc).
+  (def- prosp-ub-sum-f ((a (pair i64 i64)) (k i64) (sp SpaceState)) -> (pair i64 i64)
+    (cons (fx+ (car a) (fx+ (spacestate-used-bytes sp) (spacestate-snap-bytes sp))) (fx+ (cdr a) (spacestate-max-ckpt-bytes sp))))
+
   ;; Sound O(1)-in-objects upper bound on prospective compaction blocks (includes worst-case P1/P2 wrap & alignment padding).
   (def- prosp-ub-blks ((st FsStore) (spaces (map i64 SpaceState)) (n-cids i64) (include-esec bool)) -> i64
     (let* ((sb (fsstore-sb st)) (eb (superblock-erase-block-size sb)) (pu (superblock-prog-unit sb)) (mpl (superblock-max-rec-payload sb)) (tier (fsstore-tier st))
-           (sums (if (fx= (len spaces) 1)
-                   (let ((sp (get spaces (car (map-keys spaces))))) (cons (fx+ (spacestate-used-bytes sp) (spacestate-snap-bytes sp)) (spacestate-max-ckpt-bytes sp)))
-                   (map-fold (lambda ((a (pair i64 i64)) (k i64) (sp SpaceState)) -> (pair i64 i64)
-                               (cons (fx+ (car a) (fx+ (spacestate-used-bytes sp) (spacestate-snap-bytes sp))) (fx+ (cdr a) (spacestate-max-ckpt-bytes sp))))
-                             (cons 0 0) spaces)))
+           (sums (map-fold prosp-ub-sum-f (cons 0 0) spaces))
            (sum-b (car sums)) (ck-b (fx+ (cdr sums) (os-fs-security-reserve-min (os-fs-profile-max-spaces tier))))
            (wpad1 (fx+ (os-fs-profile-max-chunk tier) 101))
            (ck-f (fx+ ck-b 48)) (mpl-f (fx+ mpl 32)) (wpad2 (fx+ (if (fx< ck-f mpl-f) ck-f mpl-f) 32))
-           (apads (fx* 2 (fx+ pu 32)))
-           (p1 (fx+ (fx* 2 sum-b) (fx+ (fx* n-cids (fx+ 97 pu)) wpad1)))
+           (apads (fxshl (fx+ pu 32) 1))
+           (p1 (fx+ (fxshl sum-b 1) (fx+ (fx* n-cids (fx+ 97 pu)) wpad1)))
            (p2 (fx+ ck-b (fx+ (fx* (fx+ (fx/ ck-b (if (fx> mpl 16) (fx- mpl 16) 1)) 2) (fx+ 48 pu)) wpad2)))
            (es (if include-esec (os-fs-emergency-sec-reserve eb pu) 0)))
       (fx+ 2 (fx/ (fx+ (fx+ p1 (fx+ p2 (fx+ apads es))) (fx- eb 1)) eb))))
