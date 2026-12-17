@@ -1192,14 +1192,14 @@
                  (pm (xa-be-leaf-iv-imp-pidx-of st p))
                  ;; Evaluate every guard against immutable `e1` so `map-fold` is strictly order-independent & deterministic.
                  (r (map-fold (lambda (acc rk _v) (if (car acc) acc
-                                  (let ((av (if (has im rk) nil (xa-be-leaf-iv-opv-env st e1 (list 'var rk))))) (cond
+                                  (let ((av (if (has im rk) nil (xa-be-leaf-iv-opv-env st e1 (xa-air-vop rk))))) (cond
                                       ((eq av 'bot) (cons t (cdr acc))) ((and av (> (xa-be-leaf-iv-lo av) 0))
                                        (let* ((par (xa-be-leaf-iv-imp-chain-parent cfg st p pm e1 im rk 4))
                                               (nxt (if par (xa-be-leaf-iv-apply-imp-ps st (get im par) (cdr acc)) (cdr acc))))
                                          (if (eq nxt 'bot) (cons t (cdr acc)) (cons nil nxt)))) (t acc)))))
                       (cons nil e1) e1))) (if (car r) 'bot (cdr r))))))))
 (def- xa-be-leaf-iv-apply-imp-ks (st im ks e0)
-  (if (or (null ks) (eq e0 'bot)) e0 (let ((av (xa-be-leaf-iv-opv-env st e0 (list 'var (car ks))))) (cond
+  (if (or (null ks) (eq e0 'bot)) e0 (let ((av (xa-be-leaf-iv-opv-env st e0 (xa-air-vop (car ks))))) (cond
         ((eq av 'bot) 'bot) ((> (xa-be-leaf-iv-lo av) 0)
          (xa-be-leaf-iv-apply-imp-ks st im (cdr ks) (xa-be-leaf-iv-apply-imp-ps st (get im (car ks)) e0)))
         (t (xa-be-leaf-iv-apply-imp-ks st im (cdr ks) e0))))))
@@ -1210,7 +1210,7 @@
            (let ((par (xa-be-leaf-iv-imp-sub-src cfg st e0 nk))) (if (and par (not (equal par nk)))
                (xa-be-leaf-iv-imp-chain-parent cfg st p pm e0 im par (fx- fuel 1)) nil)) nil)))))
 (def- xa-be-leaf-iv-apply-imp-ps (st pks e0)
-  (if (or (null pks) (eq e0 'bot)) e0 (let* ((pk (car pks)) (av (xa-be-leaf-iv-opv-env st e0 (list 'var pk)))
+  (if (or (null pks) (eq e0 'bot)) e0 (let* ((pk (car pks)) (av (xa-be-leaf-iv-opv-env st e0 (xa-air-vop pk)))
            (nv (cond ((eq av 'bot) 'bot) ((>= (xa-be-leaf-iv-lo av) 8) av)
                      (t (xa-be-leaf-iv-cs av nil 8 (xa-be-leaf-iv-smax)))))) (cond ((eq nv 'bot) 'bot)
             ((xa-be-leaf-iv-eqv nv av) (xa-be-leaf-iv-apply-imp-ps st (cdr pks) e0))
@@ -1335,8 +1335,8 @@
     ((xa-be-leaf-iv-imp-edge-ok-p st pm (car frs) n pk) (xa-be-leaf-iv-imp-holds-p st pm (cdr frs) n pk)) (t nil)))
 (def- xa-be-leaf-iv-imp-edge-ok-p (st pm e n pk)
   (let* ((cfg (get st "cfg")) (src (nth 0 e)) (args (nth 2 e)) (eenv (nth 3 e))
-         (on (if (has pm n) (let ((j (get pm n))) (if (vecp args) (if (fx< j (vec-len args)) (vec-ref args j) nil) (nth j args))) (list 'var n)))
-         (op (if (has pm pk) (let ((j (get pm pk))) (if (vecp args) (if (fx< j (vec-len args)) (vec-ref args j) nil) (nth j args))) (list 'var pk)))
+         (on (if (has pm n) (let ((j (get pm n))) (if (vecp args) (if (fx< j (vec-len args)) (vec-ref args j) nil) (nth j args))) (xa-air-vop n)))
+         (op (if (has pm pk) (let ((j (get pm pk))) (if (vecp args) (if (fx< j (vec-len args)) (vec-ref args j) nil) (nth j args))) (xa-air-vop pk)))
          (avn (xa-be-leaf-iv-opv-env st eenv on)) (avp (xa-be-leaf-iv-opv-env st eenv op)))
     (or (eq avn 'bot) (eq avp 'bot) (<= (xa-be-leaf-iv-hi avn) 0) (>= (xa-be-leaf-iv-lo avp) 8)
         (and (pairp on) (eq (car on) 'var) (pairp op) (eq (car op) 'var)
@@ -1802,9 +1802,9 @@
 (def- xa-be-leaf-iv-gstep-latches (st env ps acc)
   (if (null ps) (if (eq acc 'bot) nil acc) (let* ((it (car ps)) (lb (car it)) (sv (cdr it)))
       (if (not (has (get st "reach") lb)) nil (let ((av (cond
-                    ((stringp sv) (xa-be-leaf-iv-opv-env st (xa-be-leaf-iv-env st lb) (list 'var sv)))
+                    ((stringp sv) (xa-be-leaf-iv-opv-env st (xa-be-leaf-iv-env st lb) (xa-air-vop sv)))
                     ((and (pairp sv) (eq (car sv) 'imm)) (xa-be-leaf-iv-const (cdr sv)))
-                    ((and (pairp sv) (eq (car sv) 'var)) (xa-be-leaf-iv-opv-env st env (list 'var (cdr sv))))
+                    ((and (pairp sv) (eq (car sv) 'var)) (xa-be-leaf-iv-opv-env st env (xa-air-vop (cdr sv))))
                     (t (xa-be-leaf-iv-top)))))
           (xa-be-leaf-iv-gstep-latches st env (cdr ps) (xa-be-leaf-iv-join acc av)))))))
 
@@ -1812,7 +1812,7 @@
 (def xa-be-leaf-iv-gvals (st b ents env ps lp fr gl acc)
   (if (null gl) (reverse acc) (let* ((g (car gl)) (sp (nth 2 g)) (gsp (eq (car sp) 'gstep)) (cav (cond
                   ((eq (car sp) 'imm) (xa-be-leaf-iv-const (cdr sp))) (gsp (xa-be-leaf-iv-const (nth 1 sp)))
-                  ((eq (car sp) 'var) (xa-be-leaf-iv-opv-env st env (list 'var (cdr sp))))
+                  ((eq (car sp) 'var) (xa-be-leaf-iv-opv-env st env (xa-air-vop (cdr sp))))
                   ((eq (car sp) 'latches) (xa-be-leaf-iv-gstep-latches st env (cdr sp) 'bot)) (t nil)))
            (qh (xa-be-leaf-iv-hull (xa-be-leaf-iv-pcontribs st b ents (nth 0 g) ps) 'bot))
            (gok (or (not gsp) (and (not (eq qh 'bot)) (>= (xa-be-leaf-iv-lo qh) (nth 2 sp)))))

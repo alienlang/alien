@@ -621,10 +621,6 @@
   (let ((lt (xa-air-rt-w1n-form-lazy-tag f)))
     (if (null lt) (cons f cache) (xa-air-rt-w1n-expand-lazy-tag-cached lt cache))))
 
-;; If `f` is a lazy compact routine form, expand it into full AIR; otherwise return `f` unchanged.
-(def xa-air-rt-w1n-expand-if-lazy (f)
-  (car (xa-air-rt-w1n-expand-if-lazy-cached f nil)))
-
 ;; Cached variant of `xa-air-rt-w1n-expand-lazy-body`: returns `(expanded-body . updated-cache)`.
 (def xa-air-rt-w1n-expand-lazy-body-cached (b cache)
   (if (and (pairp b) (pairp (car b)) (eq (car (car b)) 'xa-lazy-rt))
@@ -2071,7 +2067,7 @@
             (tailcall "rt_w1n_ryu_diet_emit" vr (+ e10 removed) sign buf)))))))
 
 ;; Combined numeric template table for w1_num routines (shared with lazy on-demand expansion).
-(def xa-air-rt-w1n-ntbl ()
+(def- xa-air-rt-w1n-ntbl ()
   (append (xa-air-rt-w1n-ntmpl-1)
     (xa-air-rt-w1n-ntmpl-2)))
 

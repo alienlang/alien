@@ -19,20 +19,20 @@
               (fxor (fxshl (char-code-at s (fx+ i 2)) 16) (fxshl (char-code-at s (fx+ i 3)) 24)))))
 
 ;; Sign-extend the low `n` bits of `v`.
-(def xa-dwa-sext (v n)
+(def- xa-dwa-sext (v n)
   (let ((m (fxshl 1 (fx- n 1))))
     (if (fx= (fxand v m) 0) v (fx- v (fxshl m 1)))))
 
 ;; Branch record of kind `k` whose `n`-bit word offset field starts at bit `lo` of `w`.
-(def xa-dwa-branch (w k lo n)
+(def- xa-dwa-branch (w k lo n)
   (xa-dwc-pk 4 k (fx- (fx* 4 (xa-dwa-sext (fxand (fxshr w lo) (fx- (fxshl 1 n) 1)) n)) 4)))
 
 ;; Amount of an `add`/`sub` (immediate) word: imm12, shifted left 12 when bit 22 is set.
-(def xa-dwa-addsub-imm (w)
+(def- xa-dwa-addsub-imm (w)
   (let ((imm (fxand (fxshr w 10) 4095))) (if (fx= (fxand w 4194304) 0) imm (fxshl imm 12))))
 
 ;; Classify a branch, exception or system word, or nil when it is none of them.
-(def xa-dwa-cls-branch (w)
+(def- xa-dwa-cls-branch (w)
   (cond
     ((fx= (fxand w 4227858432) 335544320) (xa-dwa-branch w 9 0 26))
     ((fx= (fxand w 4227858432) 2483027968) (xa-dwa-branch w 18 0 26))
@@ -48,7 +48,7 @@
 
 ;; Classify an `add`/`sub` (immediate) or logical (immediate) word that may name sp: the tracked frame forms, any
 ;; other write to sp (kind 13) or to x29 (kind 14), or nil.
-(def xa-dwa-cls-imm (w)
+(def- xa-dwa-cls-imm (w)
   (let ((rd (fxand w 31)))
     (cond
       ((fx= w 2432697341) (xa-dwc-pk 4 5 0))
@@ -62,7 +62,7 @@
       (t nil))))
 
 ;; True when load/store word `w` (paired when `pair`) writes back to its base register `Rn` (GPR, FP, or `ldraa!`).
-(def xa-dwa-ldst-wb-p (w pair)
+(def- xa-dwa-ldst-wb-p (w pair)
   (if pair
     (and (not (fx= (fxand w 25165824) 16777216)) (not (fx= (fxand w 25165824) 0)))
     (or (and (fx= (fxand w 989855744) 939524096) (fx= (fxand w 2097152) 0) (fx= (fxand w 1024) 1024))
@@ -70,7 +70,7 @@
 
 ;; True when AArch64 load/store word `w` (`pair` for paired forms) writes GPR `x29` (excludes FP/SIMD `V=1`
 ;; accesses, covers unsigned/signed single-reg loads, PC-relative literals, `ldraa`/`ldrab`, and exclusive/atomic ops).
-(def xa-dwa-ldst-writes-x29-p (w pair)
+(def- xa-dwa-ldst-writes-x29-p (w pair)
   (let ((rt (fxand w 31))
         (rt2 (fxand (fxshr w 10) 31))
         (rs (fxand (fxshr w 16) 31))
@@ -96,7 +96,7 @@
 
 ;; True when FP/SIMD data-processing word `w` writes a general register: FP-to-integer and FP-to-fixed-point
 ;; conversions, `fmov` to a general register, `fjcvtzs`, and Advanced SIMD `smov`/`umov` (all other forms write V regs).
-(def xa-dwa-fp-writes-gpr-p (w)
+(def- xa-dwa-fp-writes-gpr-p (w)
   (let ((opc (fxand (fxshr w 16) 7)))
     (cond
       ((fx= (fxand w 1595997184) 505413632) (or (fx< opc 2) (fx= opc 4) (fx= opc 5) (fx= opc 6)))
@@ -175,11 +175,11 @@
 ;; store offset for the shared CFA dataflow.
 
 ;; True for an AArch64 callee-saved GPR tracked in `.debug_frame` (x19..x28).
-(def xa-dwa-cs-reg-p (r) (and (fx>= r 19) (fx<= r 28)))
+(def- xa-dwa-cs-reg-p (r) (and (fx>= r 19) (fx<= r 28)))
 
 ;; True when every instruction in `[off, off + end)` leaves x19..x28 untouched and makes no calls (safe for
 ;; shrink-wrapped fast paths before `stp x29, x30, [sp, #-N]!`).
-(def xa-dwa-pre-clean-p (s off i end)
+(def- xa-dwa-pre-clean-p (s off i end)
   (if (fx>= i end)
     t
     (let* ((eff (xa-dwl-effect-a64 (xa-dwa-word s (fx+ off i))))
@@ -192,7 +192,7 @@
 
 ;; First prologue `stp x29, x30, [sp, #-N]!` event in `evs` with positive 8-byte-aligned frame push `N`
 ;; (skipping closed `stp; bl; ldp` call brackets marked with kind 22), or nil.
-(def xa-dwa-find-stp (evs)
+(def- xa-dwa-find-stp (evs)
   (cond
     ((null evs) nil)
     ((let ((pk (cdr (car evs))))
@@ -208,7 +208,7 @@
     (t (xa-dwa-find-stp (cdr evs)))))
 
 ;; True when CFA slot `slot` already holds a recorded callee-saved register in `acc`.
-(def xa-dwa-cs-slot-used-p (acc slot)
+(def- xa-dwa-cs-slot-used-p (acc slot)
   (cond
     ((null acc) nil)
     ((fx= (cdr (car acc)) slot) t)
@@ -216,7 +216,7 @@
 
 ;; Record `(r . slot)` into `#(seen acc last-p)` when `r` is an unseen, unmodified x19..x28 register at a positive
 ;; 8-aligned slot; returns `'clobber` if the store overwrites an already-recorded save slot.
-(def xa-dwa-cs-rec (r slot p dirty st)
+(def- xa-dwa-cs-rec (r slot p dirty st)
   (if (eq st 'clobber)
     'clobber
     (let ((seen (at st 0))
@@ -252,7 +252,7 @@
 
 ;; Walk up to `left` straight-line prologue instructions from offset `p` collecting callee-saved x19..x28 slot saves,
 ;; tracking `dirty` (x19..x28 bits overwritten so far) and stopping at any branch, call, unknown op, or frame change.
-(def xa-dwa-cs-walk (s off fnlen p fp-d sp-d tgts left dirty st)
+(def- xa-dwa-cs-walk (s off fnlen p fp-d sp-d tgts left dirty st)
   (if (or (fx>= p fnlen) (fx<= left 0) (xa-dwc-cs-target-in-p tgts p))
     (if (null (at st 1)) nil (cons (reverse (at st 1)) (at st 2)))
     (let* ((w (xa-dwa-word s (fx+ off p)))
@@ -313,7 +313,7 @@
 
 ;; Scan AArch64 `[off + p, off + fnlen)` for the C-ABI trampoline prologue `sub sp, sp, #frame_sz` (`frame_sz >= 416`)
 ;; followed by sequential `stp`/`str` saves of x29, x30, x19..x28 and d8..d15. Returns `#(p frame-sz saves)` or nil.
-(def xa-dwa-ffi-find-pro (s off fnlen p)
+(def- xa-dwa-ffi-find-pro (s off fnlen p)
   (if (fx> (fx+ p 44) fnlen)
     nil
     (let ((w (xa-dwa-word s (fx+ off p))))
@@ -326,14 +326,14 @@
         (xa-dwa-ffi-find-pro s off fnlen (fx+ p 4))))))
 
 ;; True when `r` is a C callee-saved AArch64 GPR (`x19..x28`, `x29`, `x30`).
-(def xa-dwa-ffi-gpr-p (r) (and (fx>= r 19) (fx<= r 30)))
+(def- xa-dwa-ffi-gpr-p (r) (and (fx>= r 19) (fx<= r 30)))
 
 ;; True when `r` is a C callee-saved AArch64 FPR (`d8..d15`).
-(def xa-dwa-ffi-fpr-p (r) (and (fx>= r 8) (fx<= r 15)))
+(def- xa-dwa-ffi-fpr-p (r) (and (fx>= r 8) (fx<= r 15)))
 
 ;; Collect sequential 64-bit `stp`/`str` saves of C callee-saved regs (`x19..x30`, `d8..d15`) into `[sp, #off]`.
 ;; Returns ascending `(after-off . (dwreg . cfa-slot))` list once all 12 GPRs and 8 FPRs are seen, else nil.
-(def xa-dwa-ffi-scan-saves (s off fnlen p fsz gmask fmask acc)
+(def- xa-dwa-ffi-scan-saves (s off fnlen p fsz gmask fmask acc)
   (cond
     ((and (fx= gmask 4095) (fx= fmask 255)) (reverse acc))
     ((fx>= (fx+ p 4) fnlen) nil)
@@ -378,7 +378,7 @@
 
 ;; Scan backward from `p` (just before `add sp, sp, #fsz; ret`) for sequential `ldp`/`ldr` restores from `[sp, #off]`.
 ;; Returns ascending `(after-off . dwreg)` list or nil.
-(def xa-dwa-ffi-scan-loads (s off p acc)
+(def- xa-dwa-ffi-scan-loads (s off p acc)
   (if (fx< p 0)
     acc
     (let* ((w (xa-dwa-word s (fx+ off p)))
@@ -399,20 +399,20 @@
         (t acc)))))
 
 ;; Emit `DW_CFA_offset` (reg < 64) or `DW_CFA_offset_extended` (reg >= 64) onto reversed `ops`.
-(def xa-dwa-ffi-emit-off (r slot ops)
+(def- xa-dwa-ffi-emit-off (r slot ops)
   (let ((f (fx/ slot 8)))
     (if (fx< r 64)
       (xa-dwc-uleb f (cons (fxor 128 r) ops))
       (xa-dwc-uleb f (xa-dwc-uleb r (cons 5 ops))))))
 
 ;; Emit `DW_CFA_restore` (reg < 64) or `DW_CFA_restore_extended` (reg >= 64) onto reversed `ops`.
-(def xa-dwa-ffi-emit-res (r ops)
+(def- xa-dwa-ffi-emit-res (r ops)
   (if (fx< r 64)
     (cons (fxor 192 r) ops)
     (xa-dwc-uleb r (cons 6 ops))))
 
 ;; Emit save rows `(off . (dwreg . slot))` onto `(loc . ops)`.
-(def xa-dwa-ffi-emit-saves (saves loc ops)
+(def- xa-dwa-ffi-emit-saves (saves loc ops)
   (if (null saves)
     (cons loc ops)
     (let* ((sv (car saves))
@@ -422,7 +422,7 @@
       (xa-dwa-ffi-emit-saves (cdr saves) p ops1))))
 
 ;; Emit restore rows `(off . dwreg)` onto `(loc . ops)`.
-(def xa-dwa-ffi-emit-loads (loads loc ops)
+(def- xa-dwa-ffi-emit-loads (loads loc ops)
   (if (null loads)
     (cons loc ops)
     (let* ((ld (car loads))

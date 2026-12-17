@@ -18,31 +18,31 @@
   (xa-dwo-rd-loop b off (fx- n 1) 0))
 
 ;; Accumulate bytes from the most significant one down.
-(def xa-dwo-rd-loop (b off k acc)
+(def- xa-dwo-rd-loop (b off k acc)
   (if (fx< k 0) acc (xa-dwo-rd-loop b off (fx- k 1) (fx+ (fx* acc 256) (char-code-at b (fx+ off k))))))
 
 ;; NUL-terminated string of `b` at `off`.
-(def xa-dwo-cstr-at (b off)
+(def- xa-dwo-cstr-at (b off)
   (let ((e (string-find b (bytes-byte 0) off)))
     (substring b off (if (fx< e 0) (string-length b) e))))
 
 ;; Section header `i` as `#(name type flags addr off size link info align entsize)` (name is the shstrtab offset).
-(def xa-dwo-shdr (b shoff i)
+(def- xa-dwo-shdr (b shoff i)
   (let ((h (fx+ shoff (fx* i 64))))
     (vec (xa-dwo-rd b h 4) (xa-dwo-rd b (fx+ h 4) 4) (xa-dwo-rd b (fx+ h 8) 8) (xa-dwo-rd b (fx+ h 16) 8)
          (xa-dwo-rd b (fx+ h 24) 8) (xa-dwo-rd b (fx+ h 32) 8) (xa-dwo-rd b (fx+ h 40) 4) (xa-dwo-rd b (fx+ h 44) 4)
          (xa-dwo-rd b (fx+ h 48) 8) (xa-dwo-rd b (fx+ h 56) 8))))
 
 ;; All section headers of the object, in index order.
-(def xa-dwo-shdrs (b shoff i n acc)
+(def- xa-dwo-shdrs (b shoff i n acc)
   (if (fx>= i n) (reverse acc) (xa-dwo-shdrs b shoff (fx+ i 1) n (cons (xa-dwo-shdr b shoff i) acc))))
 
 ;; Contents of a section header record ("" for SHT_NOBITS).
-(def xa-dwo-sec-data (b h)
+(def- xa-dwo-sec-data (b h)
   (if (fx= (at h 1) 8) "" (substring b (at h 4) (fx+ (at h 4) (at h 5)))))
 
 ;; Names of the sections, resolved through `.shstrtab`.
-(def xa-dwo-sec-names (b hs stroff acc)
+(def- xa-dwo-sec-names (b hs stroff acc)
   (if (null hs) (reverse acc) (xa-dwo-sec-names b (cdr hs) stroff (cons (xa-dwo-cstr-at b (fx+ stroff (at (car hs) 0))) acc))))
 
 ;; True when `names` matches the Alien ELF64 object layout with or without `.rodata` (index 4) and `.note.alien.leaf`.
@@ -57,7 +57,7 @@
              (equal names b1) (equal names (xa-append-fast b1 (list ".note.alien.leaf")))))))
 
 ;; Symbols of `.symtab` as `#(name info other shndx value size)` records, in index order.
-(def xa-dwo-syms (st strs off acc)
+(def- xa-dwo-syms (st strs off acc)
   (if (fx> (fx+ off 24) (string-length st))
     (reverse acc)
     (xa-dwo-syms st strs (fx+ off 24)
@@ -70,7 +70,7 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Address -> labels map of the `.text` function symbols (jump-table landing and dot labels excluded).
-(def xa-dwo-code-labels (syms m)
+(def- xa-dwo-code-labels (syms m)
   (if (null syms)
     m
     (let ((s (car syms)))
@@ -80,7 +80,7 @@
           m)))))
 
 ;; fid -> source name map from the `xen_<fid>` name strings in `.data` (shndx 2) or `.rodata` (shndx 4 when present).
-(def xa-dwo-fid-names (syms data rodata m)
+(def- xa-dwo-fid-names (syms data rodata m)
   (if (null syms)
     m
     (let* ((s (car syms))
@@ -91,7 +91,7 @@
         (if (and fid (fx< (at s 4) (string-length buf))) (put m fid (xa-dwo-cstr-at buf (at s 4))) m)))))
 
 ;; Names of all symbols, for the lambda-owner scan.
-(def xa-dwo-sym-names (syms acc)
+(def- xa-dwo-sym-names (syms acc)
   (if (null syms) acc (xa-dwo-sym-names (cdr syms) (cons (at (car syms) 0) acc))))
 
 ;; ---------------------------------------------------------------------------
@@ -104,7 +104,7 @@
 
 ;; Split `xdbg_*` debug labels out of an ObjBundle's `locals` symbol list: returns `(clean-bundle . xdbg-tbl)`
 ;; where `xdbg-tbl` maps each `xdbg_*` label name to its `.text` offset. Non-`-g` bundles have no `xdbg_*` labels.
-(def xa-dwo-split-xdbg-locals (locals keep tbl)
+(def- xa-dwo-split-xdbg-locals (locals keep tbl)
   (if (null locals)
     (cons (reverse keep) tbl)
     (let* ((s (car locals))
@@ -122,7 +122,7 @@
 
 ;; Parameter DIEs with `DW_FORM_strp` and optional `.debug_loc` / `.debug_str` relocations (`elf-rel` true for
 ;; ELF64/COFF, nil for Mach-O 64): returns `#(bytes st1 rels1)`.
-(def xa-dwo-param-dies (ps ty-map pos elf-rel st acc rel)
+(def- xa-dwo-param-dies (ps ty-map pos elf-rel st acc rel)
   (if (null ps)
     (vec (xa-dw-join (reverse acc)) st rel)
     (let* ((p (car ps))
@@ -141,7 +141,7 @@
 
 ;; Local variable DIEs with `DW_FORM_strp`, optional `.debug_loc`, `.debug_str`, and `DW_TAG_lexical_block`
 ;; `low_pc` relocations: returns `#(bytes st1 rels1)`.
-(def xa-dwo-var-dies (vs ty-map pos elf-rel mrel1 st acc rel)
+(def- xa-dwo-var-dies (vs ty-map pos elf-rel mrel1 st acc rel)
   (if (null vs)
     (vec (xa-dw-join (reverse acc)) st rel)
     (let* ((v (car vs))
@@ -172,11 +172,11 @@
       (xa-dwo-var-dies (cdr vs) ty-map (fx+ pos (string-length die)) elf-rel mrel1 (cdr sr) (cons die acc) rel2))))
 
 ;; Mutual helper for nested `DW_TAG_inlined_subroutine` DIEs with relocations (`mrel1` non-nil for Mach-O 64).
-(def xa-dwo-inl-dies-kids (kids abs-map pos mrel1 rel)
+(def- xa-dwo-inl-dies-kids (kids abs-map pos mrel1 rel)
   (xa-dwo-inl-dies kids abs-map pos mrel1 nil rel))
 
 ;; `DW_TAG_inlined_subroutine` DIEs with `DW_AT_low_pc` relocations (ELF64 when `mrel1` is nil, Mach-O 64 otherwise).
-(def xa-dwo-inl-dies (nodes abs-map pos mrel1 acc rel)
+(def- xa-dwo-inl-dies (nodes abs-map pos mrel1 acc rel)
   (if (null nodes)
     (cons (xa-dw-join (reverse acc)) rel)
     (let* ((nd (car nodes))
@@ -200,7 +200,7 @@
 
 ;; Subprogram DIEs of the records from DIE offset `pos` with optional children (`pm`, `vm`, `inlm`), threading
 ;; `.debug_str` builder `st`: returns `#(bytes-list st1 rels1)`.
-(def xa-dwo-dies (fs pm vm inlm ty-map abs-map pos mrel1 st parts rel)
+(def- xa-dwo-dies (fs pm vm inlm ty-map abs-map pos mrel1 st parts rel)
   (if (null fs)
     (vec (reverse parts) st rel)
     (let* ((f (car fs))
@@ -285,7 +285,7 @@
 
 ;; Line-program rows with relocations: like `xa-dw-line-rows`, tracking byte position `pos` so every sequence
 ;; start's address operand gets a `.text` relocation, and emitting statement rows `ss` when present.
-(def xa-dwo-line-rows (fs ss st pos acc rel)
+(def- xa-dwo-line-rows (fs ss st pos acc rel)
   (cond
     ((and (null fs) (null st)) (cons acc rel))
     ((or (null fs) (fx= (at (car fs) 5) 0) (and (pairp st) (not (fx= (nth 3 st) (at (car fs) 0)))))
@@ -321,7 +321,7 @@
         (cons (list (fx+ base 6) 10 'info cu-off) (xa-dwo-aranges-rel runs (fx+ base 16) nil))))
 
 ;; `.text` relocations of the aranges tuple addresses from offset `pos`.
-(def xa-dwo-aranges-rel (runs pos acc)
+(def- xa-dwo-aranges-rel (runs pos acc)
   (if (null runs) acc (xa-dwo-aranges-rel (cdr runs) (fx+ pos 16) (cons (list pos 1 'text (car (car runs))) acc))))
 
 ;; Relocations of `.debug_frame` from the builder's `(field-offset . code-offset)` list: each FDE's CIE pointer
@@ -338,7 +338,7 @@
 (def xa-dwo-bytes (p)
   (let ((s (car p))) (if (stringp s) s "")))
 
-(def xa-dwo-debug-sections (ufs uss uext usrcs rfs rsrcs comp-dir rt-comp-dir)
+(def- xa-dwo-debug-sections (ufs uss uext usrcs rfs rsrcs comp-dir rt-comp-dir)
   (let* ((l1 (xa-dwo-line ufs usrcs uss 0))
          (l1b (xa-dwo-bytes l1))
          (l2 (xa-dwo-line rfs rsrcs nil (string-length l1b)))
@@ -363,16 +363,16 @@
 ;; Bytes of `s` with every relocated field zeroed (8 bytes for R_X86_64_64, 4 for R_X86_64_32): the value lives in
 ;; the RELA addend only, as assemblers write it, so linkers that add the field's contents to the addend agree with
 ;; those that do not.
-(def xa-dwo-zero (s rels)
+(def- xa-dwo-zero (s rels)
   (let ((m (xa-dwo-field-map rels (map))))
     (xa-dwo-zero-loop s (xa-dwc-isort (map-keys m)) m 0 nil)))
 
 ;; Offset -> field size map of relocations.
-(def xa-dwo-field-map (rels m)
+(def- xa-dwo-field-map (rels m)
   (if (null rels) m (xa-dwo-field-map (cdr rels) (put m (nth 0 (car rels)) (if (fx= (nth 1 (car rels)) 1) 8 4)))))
 
 ;; Copy `s` from `pos`, replacing the field at each ascending offset of `offs` with zeros.
-(def xa-dwo-zero-loop (s offs m pos acc)
+(def- xa-dwo-zero-loop (s offs m pos acc)
   (if (null offs)
     (xa-dw-join (reverse (cons (substring s pos (string-length s)) acc)))
     (let ((o (car offs)))
@@ -393,18 +393,18 @@
 ;; and the object's symbols from index 4 on move up by 6.
 
 ;; New index of the object's symbol `i` (`ro-d = 1` when `.rodata` is section 4, else `0`).
-(def xa-dwo-sym-index (i ro-d)
+(def- xa-dwo-sym-index (i ro-d)
   (cond ((fx< i 1) i) ((fx< i (fx+ 4 ro-d)) (fx+ i 1)) (t (fx+ i 8))))
 
 ;; Symbol index of a relocation target key (`ro-d = 1` when `.rodata` adds a section symbol before debug section syms).
-(def xa-dwo-target-sym (k ro-d)
+(def- xa-dwo-target-sym (k ro-d)
   (cond ((eq k 'text) 2) ((eq k 'abbrev) (fx+ 5 ro-d)) ((eq k 'info) (fx+ 6 ro-d)) ((eq k 'line) (fx+ 7 ro-d))
         ((eq k 'ranges) (fx+ 8 ro-d)) ((eq k 'frame) (fx+ 9 ro-d)) ((eq k 'loc) (fx+ 10 ro-d)) ((eq k 'str) (fx+ 11 ro-d))
         (t (xa-dwo-sym-index k ro-d))))
 
 ;; `.rela` bytes of relocations `(offset type target addend)`, type 1 (64-bit absolute), 2 (32-bit PC-relative),
 ;; or 10 (32-bit absolute), written as R_X86_64_64/PC32/32, or R_AARCH64_ABS64/PREL32/ABS32 (257/261/258) when `a64`.
-(def xa-dwo-rela (rels acc a64 ro-d)
+(def- xa-dwo-rela (rels acc a64 ro-d)
   (if (null rels)
     (xa-dw-join (reverse acc))
     (let* ((r (car rels))
@@ -417,7 +417,7 @@
         a64 ro-d))))
 
 ;; Existing `.rela` bytes with every symbol index renumbered by `xa-dwo-sym-index`.
-(def xa-dwo-shift-rela (r off ro-d acc)
+(def- xa-dwo-shift-rela (r off ro-d acc)
   (if (fx> (fx+ off 24) (string-length r))
     (xa-dw-join (reverse acc))
     (let ((sym (xa-dwo-rd r (fx+ off 12) 4)))
@@ -428,7 +428,7 @@
 
 ;; Source name for a local `xfn_*` function symbol (nil to keep the name): the record at its address when that
 ;; record is user code.
-(def xa-dwo-new-name (s recs)
+(def- xa-dwo-new-name (s recs)
   (if (and (fx= (fxand (at s 1) 15) 2) (fx= (fxshr (at s 1) 4) 0) (xa-dw-prefix-p (at s 0) "xfn"))
     (let ((f (get recs (at s 4))))
       (if (and f (at f 3)) (at f 2) nil))
@@ -436,7 +436,7 @@
 
 ;; New `.symtab` and `.strtab`: null symbol, STT_FILE symbol named `file`, original section symbols (3, or 4 with
 ;; `.rodata`), seven debug section symbols (including `.debug_str`), then renamed local/global symbols.
-(def xa-dwo-symtab (st strs syms recs file ro-d)
+(def- xa-dwo-symtab (st strs syms recs file ro-d)
   (let* ((sec (lambda (shndx) (xa-dw-join (list (xa-dw-u32 0) (xa-dw-u8 3) (xa-dw-u8 0) (xa-dw-u16 shndx) (xa-dw-u64 0) (xa-dw-u64 0)))))
          (fsym (xa-dw-join (list (xa-dw-u32 (string-length strs)) (xa-dw-u8 4) (xa-dw-u8 0) (xa-dw-u16 65521) (xa-dw-u64 0)
                                  (xa-dw-u64 0))))
@@ -452,7 +452,7 @@
     (cons (string-append head (car rest)) (xa-dw-join (list strs (xa-dw-cstr file) (cdr rest))))))
 
 ;; Copy symbol entries from offset `off`, renaming user functions with names appended at `.strtab` offset `spos`.
-(def xa-dwo-symtab-rest (st syms off recs spos parts names)
+(def- xa-dwo-symtab-rest (st syms off recs spos parts names)
   (if (null syms)
     (cons (xa-dw-join (reverse parts)) (xa-dw-join (reverse names)))
     (let ((nn (xa-dwo-new-name (car syms) recs))
@@ -463,11 +463,11 @@
           (cons (string-append (xa-dw-u32 spos) (substring ent 4 24)) parts) (cons (xa-dw-cstr nn) names))))))
 
 ;; Address -> record map of the function records.
-(def xa-dwo-rec-map (fs m)
+(def- xa-dwo-rec-map (fs m)
   (if (null fs) m (xa-dwo-rec-map (cdr fs) (put m (at (car fs) 0) (car fs)))))
 
 ;; The original section `h` (named `nm`) as a section record carrying data `d` (nil for SHT_NOBITS).
-(def xa-dwo-keep (h nm d)
+(def- xa-dwo-keep (h nm d)
   (xa-dw-sec nm (at h 1) (at h 2) (at h 3) 0 (at h 5) (at h 6) (at h 7) (at h 8) (at h 9) d))
 
 ;; Section records of the rewritten object (`.shstrtab` data filled in by `xa-dwo-assemble`).
@@ -509,7 +509,7 @@
 
 ;; Lay the sections out after the original ELF header `ehdr`, put `.bss` right after `.data`, append the section
 ;; header table and point the header at it.
-(def xa-dwo-assemble (ehdr secs0 ro-d)
+(def- xa-dwo-assemble (ehdr secs0 ro-d)
   (let* ((sh-shstr (fx+ 8 ro-d))
          (names (xa-dw-shstrtab secs0 0 nil nil))
          (secs1 (xa-be-leaf-md-set-nth secs0 sh-shstr (xa-dw-set-data (nth sh-shstr secs0) (car names)) 0 nil))
@@ -526,7 +526,7 @@
     (xa-dw-join (list (xa-dw-patch-ehdr-n ehdr shoff (length secs2) sh-shstr) (car pl) pad (xa-dw-shdrs secs2 (cdr names) nil)))))
 
 ;; ELF header bytes with e_shoff, e_shnum and e_shstrndx replaced (e_shentsize kept).
-(def xa-dw-patch-ehdr-n (h shoff shnum shstrndx)
+(def- xa-dw-patch-ehdr-n (h shoff shnum shstrndx)
   (xa-dw-join (list (substring h 0 40) (xa-dw-u64 shoff) (substring h 48 60) (xa-dw-u16 shnum) (xa-dw-u16 shstrndx))))
 
 ;; Build `uext` (`#(pm vm inlm lmap loc-bytes loc-rels structs)`) and statement rows `uss` for an object when
@@ -566,7 +566,7 @@
 
 ;; `xa-dwarf-obj-add` once the layout is known (`a64` for an AArch64 object, `ro-d` 1 when `.rodata` is section 4):
 ;; function model, CFI, DWARF, symbol table and the rewritten object.
-(def xa-dwo-add-checked (b hs ro-d dbg a64 extra) (!fs-ro !try)
+(def- xa-dwo-add-checked (b hs ro-d dbg a64 extra) (!fs-ro !try)
   (let* ((text (xa-dwo-sec-data b (nth 1 hs)))
          (data (xa-dwo-sec-data b (nth 2 hs)))
          (rodata (if (fx= ro-d 1) (xa-dwo-sec-data b (nth 4 hs)) ""))
@@ -608,7 +608,7 @@
 ;; `_<source-name>` in place whenever that name does not collide with any existing symbol.
 
 ;; Load-command shift from optional `__TEXT,__const` at section index 1 (0 relocations): 80 when present, else 0.
-(def xa-dwo-m-ro-d (b)
+(def- xa-dwo-m-ro-d (b)
   (if (and (fx>= (string-length b) 560)
            (equal (substring b 184 200) (xa-dwo-m-name16 "__const"))
            (equal (substring b 200 216) (xa-dwo-m-name16 "__TEXT"))
@@ -650,11 +650,11 @@
       0)))
 
 ;; 16-byte NUL-padded Mach-O section or segment name field of s.
-(def xa-dwo-m-name16 (s) (xa-macho-blist-str-loop (reverse (xa-macho-push-fixed-str s 16 nil)) nil 0 nil))
+(def- xa-dwo-m-name16 (s) (xa-macho-blist-str-loop (reverse (xa-macho-push-fixed-str s 16 nil)) nil 0 nil))
 
 ;; Parse `n` `nlist_64` records starting at `off` in `b`, resolving names through `strtab`, into a list of
 ;; `#(name n_type n_sect n_desc n_value)` records.
-(def xa-dwo-m-nlists (b off i n strtab acc)
+(def- xa-dwo-m-nlists (b off i n strtab acc)
   (if (fx>= i n)
     (reverse acc)
     (let* ((p (fx+ off (fx* i 16)))
@@ -667,7 +667,7 @@
 
 ;; Pack `r_word1` of a section-relative `ARM64_RELOC_UNSIGNED` (type 0, length 3 = 8-byte, extern = 0, pcrel = 0)
 ;; targeting 1-based section ordinal `sect-ord` (1 = `__TEXT,__text`), matching `llvm-mc`.
-(def xa-dwo-m-rel1 (sect-ord)
+(def- xa-dwo-m-rel1 (sect-ord)
   (fxor (fxand sect-ord 16777215) 100663296))
 
 ;; Build `lmap` (`offset -> label-list`), `fidn` (`fid -> source-name`) and `all-names` from ObjBundle `locals`/`globals`,
@@ -702,7 +702,7 @@
           (t m))))))
 
 ;; Build fallback `lmap` from Mach-O `LC_SYMTAB` `__text` symbols when called without ObjBundle metadata.
-(def xa-dwo-m-symtab-lmap (syms m)
+(def- xa-dwo-m-symtab-lmap (syms m)
   (if (null syms)
     m
     (let* ((s (car syms))
@@ -718,7 +718,7 @@
 
 ;; One Mach-O compile unit at `__debug_info` offset `base`, threading `.debug_str` builder `st`: returns
 ;; `#(bytes st1 relocs)`. Cross-section offsets are in-place; CU `DW_AT_low_pc` is unrelocated 0.
-(def xa-dwo-m-cu-info (fs name comp-dir ranges-off line-off base rel1 uext st)
+(def- xa-dwo-m-cu-info (fs name comp-dir ranges-off line-off base rel1 uext st)
   (let* ((sp0 (xa-dw-strtab-add (xa-dw-producer) st))
          (sp1 (xa-dw-strtab-add name (cdr sp0)))
          (sp2 (xa-dw-strtab-add comp-dir (cdr sp1)))
@@ -751,7 +751,7 @@
          (at dies 1) (at dies 2))))
 
 ;; Mach-O line-program rows with section-relative `ARM64_RELOC_UNSIGNED` (`rel1`) and optional statement rows `ss`.
-(def xa-dwo-m-line-rows (fs ss st pos rel1 acc rel)
+(def- xa-dwo-m-line-rows (fs ss st pos rel1 acc rel)
   (cond
     ((and (null fs) (null st)) (cons acc rel))
     ((or (null fs) (fx= (at (car fs) 5) 0) (and (pairp st) (not (fx= (nth 3 st) (at (car fs) 0)))))
@@ -773,7 +773,7 @@
          (if (fx> (string-length sbytes) 0) (cons sbytes (cons row acc)) (cons row acc)) rel2)))))
 
 ;; One Mach-O line program at `__debug_line` offset `base`: `(bytes . relocs)`.
-(def xa-dwo-m-line (fs paths ss base rel1)
+(def- xa-dwo-m-line (fs paths ss base rel1)
   (let* ((fixed (xa-dwc-bytes (reverse (list 1 1 1 251 14 13 0 1 1 1 1 0 0 0 1 0 0 1 0))))
          (hrest (string-append fixed (xa-dw-line-files paths nil)))
          (rows (xa-dwo-m-line-rows fs ss nil (fx+ (fx+ base 10) (string-length hrest)) rel1 nil nil))
@@ -782,7 +782,7 @@
     (cons (string-append (xa-dw-u32 (string-length after-len)) after-len) (cdr rows))))
 
 ;; One Mach-O `__debug_ranges` list from offset `pos`: `(bytes . relocs)`, with `ARM64_RELOC_UNSIGNED` on every entry.
-(def xa-dwo-m-ranges (runs pos rel1 acc rel)
+(def- xa-dwo-m-ranges (runs pos rel1 acc rel)
   (if (null runs)
     (cons (xa-dw-join (reverse (cons (xa-dw-u64 0) (cons (xa-dw-u64 0) acc)))) rel)
     (let ((r (car runs)))
@@ -791,14 +791,14 @@
         (cons (cons (fx+ pos 8) rel1) (cons (cons pos rel1) rel))))))
 
 ;; One Mach-O `__debug_aranges` set at offset `base` for CU at `cu-off`: `(bytes . relocs)`.
-(def xa-dwo-m-aranges (runs cu-off base rel1)
+(def- xa-dwo-m-aranges (runs cu-off base rel1)
   (let* ((tr (xa-dwo-m-aranges-tuples runs (fx+ base 16) rel1 nil nil))
          (body (xa-dw-join (list (xa-dw-u16 2) (xa-dw-u32 cu-off) (xa-dw-u8 8) (xa-dw-u8 0) (xa-dw-u32 0) (car tr)
                                  (xa-dw-u64 0) (xa-dw-u64 0)))))
     (cons (string-append (xa-dw-u32 (string-length body)) body) (cdr tr))))
 
 ;; Mach-O aranges `(addr, len)` tuple bytes and `ARM64_RELOC_UNSIGNED` relocations from offset `pos`.
-(def xa-dwo-m-aranges-tuples (runs pos rel1 acc rel)
+(def- xa-dwo-m-aranges-tuples (runs pos rel1 acc rel)
   (if (null runs)
     (cons (xa-dw-join (reverse acc)) rel)
     (let ((r (car runs)))
@@ -807,12 +807,12 @@
         (cons (cons pos rel1) rel)))))
 
 ;; Collect Mach-O `ARM64_RELOC_UNSIGNED` relocation pairs for FDE initial locations (addresses already in place).
-(def xa-dwo-m-frame-rels (locs rel1 acc)
+(def- xa-dwo-m-frame-rels (locs rel1 acc)
   (if (null locs) acc (xa-dwo-m-frame-rels (cdr locs) rel1 (cons (cons (car (car locs)) rel1) acc))))
 
 ;; Build all Mach-O `__DWARF` sections and their `ARM64_RELOC_UNSIGNED` relocation lists:
 ;; `#(info info-rel line line-rel ranges ranges-rel aranges aranges-rel loc loc-rel str)`.
-(def xa-dwo-m-debug-sections (ufs uss uext usrcs rfs rsrcs comp-dir rt-comp-dir rel1)
+(def- xa-dwo-m-debug-sections (ufs uss uext usrcs rfs rsrcs comp-dir rt-comp-dir rel1)
   (let* ((l1 (xa-dwo-m-line ufs usrcs uss 0 rel1))
          (l1b (xa-dwo-bytes l1))
          (l2 (xa-dwo-m-line rfs rsrcs nil (string-length l1b) rel1))
@@ -837,7 +837,7 @@
          (xa-dw-strtab-bytes (at i2 1)))))
 
 ;; Collect the set of all existing symbol names in parsed `syms` to prevent rename collisions.
-(def xa-dwo-m-sym-name-set (syms m)
+(def- xa-dwo-m-sym-name-set (syms m)
   (if (null syms) m (xa-dwo-m-sym-name-set (cdr syms) (put m (at (car syms) 0) t))))
 
 ;; Map local symbol index -> `"_<source-name>"` for local `xfn_*` user functions, skipping any candidate name that
@@ -859,7 +859,7 @@
         (if ok (put m (fx+ n-anc i) cand) m)))))
 
 ;; Shift `n_value` of every defined `__DATA,__bss` (`n_sect == bss-ord`, `N_SECT`, non-STAB) symbol by `delta`.
-(def xa-dwo-m-shift-bss-syms (sym-list bss-ord delta acc)
+(def- xa-dwo-m-shift-bss-syms (sym-list bss-ord delta acc)
   (cond
     ((fx= delta 0) sym-list)
     ((null sym-list) (reverse acc))
@@ -873,7 +873,7 @@
 
 ;; Convert parsed `#(name n_type n_sect n_desc n_value)` records to `(name n_type n_sect n_desc n_value)` for
 ;; `xa-macho-build-strtab`, applying local symbol renames from `rmap` without changing any index.
-(def xa-dwo-m-syms-to-list (syms i rmap acc)
+(def- xa-dwo-m-syms-to-list (syms i rmap acc)
   (if (null syms)
     (reverse acc)
     (let* ((s (car syms))
@@ -883,13 +883,13 @@
         (cons (list nm (at s 1) (at s 2) (at s 3) (at s 4)) acc)))))
 
 ;; Sort and serialize a Mach-O relocation list `(r_address . r_word1)` into `(count . flat-bytes)`.
-(def xa-dwo-m-enc-rel (rels)
+(def- xa-dwo-m-enc-rel (rels)
   (let ((sorted (xa-macho-sort-relocs-desc rels)))
     (cons (xa-list-len sorted) (xa-macho-relocs-str-loop sorted nil 0 nil))))
 
 ;; Emit the Mach-O 64 header and load commands (`LC_SEGMENT_64` with 11 sections, or 12 with `__ALIEN,__leaf`,
 ;; `LC_BUILD_VERSION`, `LC_SYMTAB`, `LC_DYSYMTAB`, 8-byte pad): `hsz` bytes, 1120 or 1200.
-(def xa-dwo-m-header (mh-flags lc-bver lc-dysym vmsize filesize sects sym-off nsyms str-off str-sz hsz)
+(def- xa-dwo-m-header (mh-flags lc-bver lc-dysym vmsize filesize sects sym-off nsyms str-off str-sz hsz)
   (let* ((a0 (->> nil
                (xa-macho-push-u32 4277009103)
                (xa-macho-push-u32 16777228)
@@ -925,7 +925,7 @@
     (bytes-concat (list head lc-bver symcmd lc-dysym (xa-dw-zeros 8)))))
 
 ;; Push a list of 11 (or 12) section descriptors `#(sect seg addr sz off align reloff nreloc flags)` onto byte accumulator `acc`.
-(def xa-dwo-m-push-sects (sects acc)
+(def- xa-dwo-m-push-sects (sects acc)
   (if (null sects)
     acc
     (let ((s (car sects)))
@@ -935,7 +935,7 @@
 ;; Assemble the rewritten Mach-O 64 object with untouched `__text`/[`__const`]/`__data` bytes, 8 `__DWARF` sections,
 ;; relocations, renamed `LC_SYMTAB` and `strtab`. `orig` carries `#(mh-flags lc-bver lc-dysym text data bss-addr
 ;; bss-sz text-pad data-addr trel-n trel-bytes drel-n drel-bytes leaf ro)` where `ro` is nil or `#(ro-addr ro-bytes ro-pad)`.
-(def xa-dwo-m-assemble (orig dw sym-list)
+(def xa-dwo-m-assemble ((orig vec) (dw vec) sym-list)
   (let* ((leaf (at orig 13))
          (ro (at orig 14))
          (eh (if (fx> (len dw) 14) (at dw 14) ""))
@@ -1137,7 +1137,7 @@
           (reverse (get opts "debug-map")) (get opts "debug-rt-root"))))
 
 ;; True for an Apple Mach-O 64 target triple supported by `-g`.
-(def xa-dwo-apple-target-p (tgt)
+(def- xa-dwo-apple-target-p (tgt)
   (or (equal tgt "aarch64-apple-darwin") (equal tgt "aarch64-apple-ios") (equal tgt "aarch64-apple-ios-sim")))
 
 ;; Options of `xa-compile-air-obj-cli` beyond its own table: the `-g` source description (`--debug-comp-dir <dir>`,

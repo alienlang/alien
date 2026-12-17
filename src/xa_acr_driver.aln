@@ -18,7 +18,7 @@
 (def xa-acr-man-rt-forms (m) (nth 1 m))
 
 ;; Return the manifest's exact-signature allowlist entries: ((name param-types ret-types) ...).
-(def xa-acr-man-expected-sigs (m) (nth 2 m))
+(def- xa-acr-man-expected-sigs (m) (nth 2 m))
 
 ;; Return the manifest's user-to-runtime bridge entries: ((user-fn rt-target arity) ...).
 (def xa-acr-man-bridge-map (m) (nth 3 m))
@@ -63,13 +63,13 @@
   (xa-acr-parse-sigs-loop s 0 (len s) nil))
 
 ;; Return the manifest's forward x86-64 static .data IR list.
-(def xa-acr-man-extra-data-ir (m) (nth 6 m))
+(def- xa-acr-man-extra-data-ir (m) (nth 6 m))
 
 ;; Return the manifest's declared static .data label list.
 (def xa-acr-man-data-labels (m) (nth 7 m))
 
 ;; Return the manifest's declared quad-label relocation target list.
-(def xa-acr-man-reloc-targets (m) (nth 8 m))
+(def- xa-acr-man-reloc-targets (m) (nth 8 m))
 
 ;;; ============================================================================
 ;;; 2. Small Stage-0 Validation Helpers
@@ -85,14 +85,14 @@
 (def xa-acr-ok-p (r) (and (pairp r) (not (null (car r)))))
 
 ;; True iff every element of a type-name list equals "val".
-(def xa-acr-all-val-types-p (tys)
+(def- xa-acr-all-val-types-p (tys)
   (cond
     ((null tys) t)
     ((not (equal (car tys) "val")) nil)
     (t (xa-acr-all-val-types-p (cdr tys)))))
 
 ;; Collect (entry ...) alias strings from parsed Alien-S v2 routine attrs.
-(def xa-acr-collect-entry-aliases (attrs acc)
+(def- xa-acr-collect-entry-aliases (attrs acc)
   (if (null attrs)
     (reverse acc)
     (let ((a (car attrs)))
@@ -101,7 +101,7 @@
         (xa-acr-collect-entry-aliases (cdr attrs) acc)))))
 
 ;; Merge all key-value pairs from map src into map dst (tail-recursive over src keys).
-(def xa-acr-merge-map-keys (ks src dst)
+(def- xa-acr-merge-map-keys (ks src dst)
   (if (null ks)
     dst
     (let* ((k (car ks))
@@ -129,7 +129,7 @@
   (car (xa-acr-prepare-manifest man)))
 
 ;; Index expected signature allowlist ((name ptypes rtypes) ...) into a map; fail closed on duplicates.
-(def xa-acr-index-expected-sigs (xs seen)
+(def- xa-acr-index-expected-sigs (xs seen)
   (if (null xs)
     (xa-acr-ok seen)
     (let ((it (car xs)))
@@ -143,7 +143,7 @@
 
 ;; Scan normalized x86-64 IR instructions for (label name) [opcode 0] and (quad-label name) [opcode 47].
 ;; Returns (cons label-map reloc-list) or (xa-acr-err ...) on duplicate label definitions.
-(def xa-acr-scan-asm-ir (insts lbls relocs)
+(def- xa-acr-scan-asm-ir (insts lbls relocs)
   (if (null insts)
     (xa-acr-ok (cons lbls (reverse relocs)))
     (let* ((ins (car insts))
@@ -168,7 +168,7 @@
 ;;; ============================================================================
 
 ;; Register and validate (entry ...) aliases for one optional routine against stock and seen sets.
-(def xa-acr-val-aliases (aliases arity stock-rt stock-data opt-lbls seen-syms)
+(def- xa-acr-val-aliases (aliases arity stock-rt stock-data opt-lbls seen-syms)
   (if (null aliases)
     (xa-acr-ok (cons opt-lbls seen-syms))
     (let ((al (car aliases)))
@@ -185,7 +185,7 @@
              (xa-sb-put al t seen-syms)))))))
 
 ;; Validate trusted Alien-S v2 (data ...) and (routine ...) forms against stock symbols and expected-sigs.
-(def xa-acr-val-rt-forms (forms exp-sigs stock-rt stock-data data-rev rforms-rev opt-sigs opt-lbls seen-syms matched-sigs rt-ptypes)
+(def- xa-acr-val-rt-forms (forms exp-sigs stock-rt stock-data data-rev rforms-rev opt-sigs opt-lbls seen-syms matched-sigs rt-ptypes)
   (if (null forms)
     (xa-acr-ok (list (reverse data-rev) (reverse rforms-rev) opt-sigs opt-lbls seen-syms matched-sigs rt-ptypes))
     (let ((f (car forms)))
@@ -246,7 +246,7 @@
             (t (xa-acr-err (cat "acr-manifest: unsupported form kind in rt-forms: " kw)))))))))
 
 ;; Ensure every allowlisted entry in expected-sigs corresponded to an actual routine in rt-forms.
-(def xa-acr-check-all-sigs-matched (ks matched)
+(def- xa-acr-check-all-sigs-matched (ks matched)
   (cond
     ((null ks) (xa-acr-ok t))
     ((null (xa-sb-get (car ks) matched))
@@ -254,7 +254,7 @@
     (t (xa-acr-check-all-sigs-matched (cdr ks) matched))))
 
 ;; Ensure no label defined in extra-asm-ir collides with any stock runtime or stock data symbol.
-(def xa-acr-check-asm-no-stock-coll (ks stock-rt stock-data)
+(def- xa-acr-check-asm-no-stock-coll (ks stock-rt stock-data)
   (cond
     ((null ks) (xa-acr-ok t))
     ((or (equal (car ks) "_start") (equal (car ks) "xa_bss_base"))
@@ -266,7 +266,7 @@
     (t (xa-acr-check-asm-no-stock-coll (cdr ks) stock-rt stock-data))))
 
 ;; Add every assembler definition to the combined text/data namespace, not only callable roots.
-(def xa-acr-join-asm-names (ks seen)
+(def- xa-acr-join-asm-names (ks seen)
   (cond
     ((null ks) (xa-acr-ok seen))
     ((not (null (xa-sb-get (car ks) seen)))
@@ -274,7 +274,7 @@
     (t (xa-acr-join-asm-names (cdr ks) (xa-sb-put (car ks) t seen)))))
 
 ;; Validate declared handwritten ASM roots against normalized extra-asm-ir labels and stock symbols.
-(def xa-acr-val-asm-roots (roots asm-lbls stock-rt stock-data opt-sigs opt-lbls seen-syms)
+(def- xa-acr-val-asm-roots (roots asm-lbls stock-rt stock-data opt-sigs opt-lbls seen-syms)
   (if (null roots)
     (xa-acr-ok (list opt-sigs opt-lbls seen-syms))
     (let ((it (car roots)))
@@ -299,7 +299,7 @@
                  (xa-sb-put nm t seen-syms)))))))))
 
 ;; Validate declared static .data labels against extra-data-ir definitions and stock symbols.
-(def xa-acr-val-data-labels (dlbls ir-lbls stock-rt stock-data seen-syms decl-map)
+(def- xa-acr-val-data-labels (dlbls ir-lbls stock-rt stock-data seen-syms decl-map)
   (if (null dlbls)
     (xa-acr-ok (cons seen-syms decl-map))
     (let ((nm (car dlbls)))
@@ -320,7 +320,7 @@
              (xa-sb-put nm t decl-map)))))))
 
 ;; Ensure every (label ...) emitted in extra-data-ir is explicitly listed in data-labels.
-(def xa-acr-check-no-undeclared-data-lbls (ks decl-map)
+(def- xa-acr-check-no-undeclared-data-lbls (ks decl-map)
   (cond
     ((null ks) (xa-acr-ok t))
     ((null (xa-sb-get (car ks) decl-map))
@@ -328,7 +328,7 @@
     (t (xa-acr-check-no-undeclared-data-lbls (cdr ks) decl-map))))
 
 ;; Build a membership map of declared relocation targets and verify each resolves to a known optional symbol.
-(def xa-acr-val-reloc-targets (targets known-syms acc)
+(def- xa-acr-val-reloc-targets (targets known-syms acc)
   (if (null targets)
     (xa-acr-ok acc)
     (let ((tgt (car targets)))
@@ -339,7 +339,7 @@
         (t (xa-acr-val-reloc-targets (cdr targets) known-syms (xa-sb-put tgt t acc)))))))
 
 ;; Ensure every (quad-label ...) found in extra-data-ir is declared in reloc-targets and resolves.
-(def xa-acr-check-ir-relocs (ir-relocs decl-relocs known-syms)
+(def- xa-acr-check-ir-relocs (ir-relocs decl-relocs known-syms)
   (if (null ir-relocs)
     (xa-acr-ok t)
     (let ((tgt (car ir-relocs)))
@@ -351,7 +351,7 @@
         (t (xa-acr-check-ir-relocs (cdr ir-relocs) decl-relocs known-syms))))))
 
 ;; Validate bridge-map entries ((user-fn rt-target arity) ...) against optional routines only.
-(def xa-acr-val-bridge-map (bmap rt-ptypes seen-users)
+(def- xa-acr-val-bridge-map (bmap rt-ptypes seen-users)
   (if (null bmap)
     (xa-acr-ok seen-users)
     (let ((it (car bmap)))
@@ -459,7 +459,7 @@
     (xa-acr-index-asm-roots (cdr roots) (xa-sb-put (car (car roots)) (car roots) acc))))
 
 ;; Check explicit native ABI argument types, including the exact count.
-(def xa-acr-asm-args-match (args types table)
+(def- xa-acr-asm-args-match (args types table)
   (cond
     ((null args) (null types))
     ((null types) nil)
@@ -497,7 +497,7 @@
         (xa-acr-check-asm-blocks bs (fx+ i 1) n table rets roots-m pfx)))))
 
 ;; Walk every lowered optional routine against the indexed handwritten ASM root map with error prefix pfx.
-(def xa-acr-check-asm-calls-m (fs roots-m pfx)
+(def- xa-acr-check-asm-calls-m (fs roots-m pfx)
   (if (null fs)
     t
     (let* ((f (car fs)) (bs (xa-air-fn-blocks f)))

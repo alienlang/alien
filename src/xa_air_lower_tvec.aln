@@ -658,7 +658,7 @@
       (xa-air-wproof-scan-subst-blks blocks (fx+ b 1) nb (xa-air-wproof-subst-insts insts 0 (vec-len insts) subst)))))
 
 ;; `lenof` over every block of `blocks` from index `b` using precomputed substitution `subst`.
-(def- xa-air-wproof-scan-lenof-blks (blocks b nb valtbl subst lenof)
+(def xa-air-wproof-scan-lenof-blks (blocks b nb valtbl subst lenof)
   (if (fx>= b nb)
     lenof
     (let ((insts (xa-air-blk-insts (vec-ref blocks b))))
@@ -1127,13 +1127,6 @@
     ((null ss) nil)
     ((has tw (vec-ref (car ss) 2)) t)
     (t (xa-air-wproof-sites-hit-tw-p (cdr ss) tw))))
-
-;; Retargeted sites of one body: map `"b:i"` -> `(twin wits)` for each site of `ss` whose callee has a twin
-;; (`tw`: callee -> entry facts) and whose witnessed facts (W1/W2, plus the W3 facts of a twin body with entry facts
-;; `gefs` and parameters `cps`, only when the entry reaches the site kill-free in the twin's record `fi`) contain every entry fact of that
-;; twin, a `shape` entry fact by containment of its atoms.
-(def- xa-air-wproof-retarget (ss tw gefs cps subst fi acc)
-  (xa-air-wproof-retarget-fn-opt ss tw gefs cps subst fi nil acc))
 
 ;; `xa-air-wproof-retarget` with lazy `shape-raw` fallback via `fn` if a W3 twin carries a shape fact for a non-`nm` callee.
 (def- xa-air-wproof-retarget-fn-opt (ss tw gefs cps subst fi fn acc)
@@ -2491,7 +2484,7 @@
       (xa-air-wproof-succ-add-v (cdr ps) x (vec-set sm p (cons x (vec-ref sm p)))))))
 
 ;; Builds a dense successor vector (length `nb`) once from predecessor map `preds`.
-(def- xa-air-wproof-succs-v (preds (b i64) (nb i64) (sm !vec)) -> !vec
+(def xa-air-wproof-succs-v (preds (b i64) (nb i64) (sm !vec)) -> !vec
   (if (fx>= b nb)
     sm
     (xa-air-wproof-succs-v preds (fx+ b 1) nb (xa-air-wproof-succ-add-v (get preds b) b sm))))

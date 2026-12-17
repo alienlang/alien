@@ -9,7 +9,7 @@
 ;; Track the lowest negative `[x29, #off]` offset referenced by `ins` (starting from `cur <= limit0`),
 ;; returning `'bail` if `ins` computes an address below `limit0` (`sub-i`/`sub-i12`), has a non-numeric `x29` disp,
 ;; or uses dynamic/extended `x29` offsets.
-(def xa-be-a64-ins-fp-min-off (ins cur limit0)
+(def- xa-be-a64-ins-fp-min-off (ins cur limit0)
   (if (not (pairp ins))
     cur
     (let ((op (car ins)))
@@ -54,14 +54,14 @@
     (or (eq r 'bail) (fx< r limit))))
 
 ;; Single-pass O(n) scan returning the lowest `[x29, #off]` offset referenced in `ir` (capped at `cur`), or `'bail`.
-(def xa-be-a64-ir-min-fp-off (ir cur limit0)
+(def- xa-be-a64-ir-min-fp-off (ir cur limit0)
   (if (null ir)
     cur
     (let ((nx (xa-be-a64-ins-fp-min-off (car ir) cur limit0)))
       (if (eq nx 'bail) 'bail (xa-be-a64-ir-min-fp-off (cdr ir) nx limit0)))))
 
 ;; Rewrite (or drop when 0) the prologue `sub sp, sp, old-tot` instruction before the first body block label.
-(def xa-be-a64-patch-prologue-sub-sp (xs old-tot new-tot seen-fp acc)
+(def- xa-be-a64-patch-prologue-sub-sp (xs old-tot new-tot seen-fp acc)
   (if (null xs)
     (reverse acc)
     (let* ((ins (car xs))
@@ -102,7 +102,7 @@
     (put cm lbl (if (null old) mask (fxor old mask)))))
 
 ;; Fast GPR argument counter avoiding `norm-rep`/`rep-kind` on common `"val"`/`"i64"`/`"ptr"` operands.
-(def xa-be-a64-count-gpr-args-fast (args g valtbl)
+(def- xa-be-a64-count-gpr-args-fast (args g valtbl)
   (if (or (null args) (fx>= g 8))
     g
     (let ((oty (xa-air-v-op-type (car args) valtbl)))
@@ -116,7 +116,7 @@
   (fx- (fxshl 1 (xa-be-a64-count-gpr-args-fast args 0 valtbl)) 1))
 
 ;; Scan `ir` for every `[x29, #off]` stack slot read and candidate non-GC store offsets; returns `'bail` if `x29` escapes.
-(def xa-be-a64-dss-scan (xs gc-floor safe-slot-min used-m cands)
+(def- xa-be-a64-dss-scan (xs gc-floor safe-slot-min used-m cands)
   (if (null xs)
     (cons used-m cands)
     (let* ((ins (car xs))
@@ -163,7 +163,7 @@
         (else (xa-be-a64-dss-scan (cdr xs) gc-floor safe-slot-min used-m cands))))))
 
 ;; Check whether any candidate non-GC store offset recorded by `dss-scan` is absent from `used-m`.
-(def xa-be-a64-dss-any-dead-p (cands used-m)
+(def- xa-be-a64-dss-any-dead-p (cands used-m)
   (if (null cands)
     nil
     (let ((c (car cands)))
@@ -177,7 +177,7 @@
         (t (xa-be-a64-dss-any-dead-p (cdr cands) used-m))))))
 
 ;; Filter out single-slot stores to non-GC raw/scratch stack slots (`off < gc-floor`, `off >= safe-slot-min`) with zero reads.
-(def xa-be-a64-dss-filter (xs gc-floor safe-slot-min used-m acc)
+(def- xa-be-a64-dss-filter (xs gc-floor safe-slot-min used-m acc)
   (if (null xs)
     (reverse acc)
     (let* ((ins (car xs))
@@ -264,7 +264,7 @@
 
 ;; Verify every reference to a candidate callee-saved slot is strictly its canonical save/restore and check for
 ;; catch-handler `adr-lbl`, escaping `x29`, syscalls, or unknown ops; returns `(cons ok-p has-real-call-p)`.
-(def xa-be-a64-rcs-check (xs cs-off-m has-call)
+(def- xa-be-a64-rcs-check (xs cs-off-m has-call)
   (if (null xs)
     (cons t has-call)
     (let* ((ins (car xs))
@@ -440,7 +440,7 @@
           (t (fxor m0 (fxand 536870911 (fxxor 536870911 cs-mask)))))))))
 
 ;; Perform one backward sweep updating `lin-m` for callee-saved interference liveness.
-(def xa-be-a64-rcs-live-sweep (rev-blks lbl-m lin-m cs-mask call-use-m changed)
+(def- xa-be-a64-rcs-live-sweep (rev-blks lbl-m lin-m cs-mask call-use-m changed)
   (if (null rev-blks)
     (cons changed lin-m)
     (let* ((blk (car rev-blks))
@@ -464,7 +464,7 @@
         (xa-be-a64-rcs-live-solve rev-blks lbl-m (cdr r) cs-mask call-use-m (fx- iters 1))))))
 
 ;; Mark any callee-saved GPR unexpectedly live at function entry as non-remappable (`536870911`).
-(def xa-be-a64-rcs-ban-entry-live (cs-list entry-in interf)
+(def- xa-be-a64-rcs-ban-entry-live (cs-list entry-in interf)
   (if (null cs-list)
     interf
     (let ((cs (car (car cs-list))))
@@ -474,7 +474,7 @@
           interf)))))
 
 ;; Update 29-bit GPR interference masks for each candidate `cs` at one instruction (allowing clean `mov-rr` coalescing).
-(def xa-be-a64-rcs-upd-interf (cs-list ins def-m use-m live nlive interf)
+(def- xa-be-a64-rcs-upd-interf (cs-list ins def-m use-m live nlive interf)
   (if (null cs-list)
     interf
     (let* ((cs (car (car cs-list)))
@@ -495,7 +495,7 @@
             (put interf cs (fxor (if (null cur) 0 cur) add-m))))))))
 
 ;; Walk one block's reversed instructions backward accumulating exact 29-bit GPR interference for `cs-list`.
-(def xa-be-a64-rcs-interf-blk (rev-insns live cs-list call-use-m interf)
+(def- xa-be-a64-rcs-interf-blk (rev-insns live cs-list call-use-m interf)
   (if (null rev-insns)
     interf
     (let* ((ins (car rev-insns))
@@ -508,7 +508,7 @@
       (xa-be-a64-rcs-interf-blk (cdr rev-insns) nlive cs-list call-use-m i1))))
 
 ;; Accumulate exact 29-bit GPR interference across all blocks in `rev-blks`.
-(def xa-be-a64-rcs-interf-blks (rev-blks lbl-m lin-m cs-list cs-mask call-use-m interf)
+(def- xa-be-a64-rcs-interf-blks (rev-blks lbl-m lin-m cs-list cs-mask call-use-m interf)
   (if (null rev-blks)
     interf
     (let* ((blk (car rev-blks))
@@ -525,7 +525,7 @@
     (t (xa-be-a64-rcs-pick-free im (cdr cands)))))
 
 ;; Greedily assign distinct free caller-saved GPRs from `x9..x15, x8..x0` to non-interfering callee-saved GPRs.
-(def xa-be-a64-rcs-assign (cs-list interf used-t remap-m drop-off-m)
+(def- xa-be-a64-rcs-assign (cs-list interf used-t remap-m drop-off-m)
   (if (null cs-list)
     (cons remap-m drop-off-m)
     (let* ((p (car cs-list))
@@ -608,7 +608,7 @@
       (else ins))))
 
 ;; Rewrite IR applying `remap-m`, dropping saves/restores in `drop-off-m`, and splitting mixed `stp-off`/`ldp-off` pairs.
-(def xa-be-a64-rcs-rewrite (xs remap-m drop-off-m acc)
+(def- xa-be-a64-rcs-rewrite (xs remap-m drop-off-m acc)
   (if (null xs)
     (reverse acc)
     (let* ((ins (car xs))
@@ -692,7 +692,7 @@
       (else t))))
 
 ;; Advance past optional canonical `sub sp` instructions `(sub-i|sub-i12 31 31 _)` right after `(mov-rr 29 31)`.
-(def xa-be-a64-rcs-skip-subsp (xs)
+(def- xa-be-a64-rcs-skip-subsp (xs)
   (cond
     ((and (pairp xs) (eq (car (car xs)) 'sub-i12) (equal (nth 1 (car xs)) 31) (equal (nth 2 (car xs)) 31))
      (let ((r1 (cdr xs)))
@@ -728,7 +728,7 @@
         (t (xa-be-a64-rcs-can-strip-frame-p (cdr xs) seen-pro))))))
 
 ;; Strip canonical uncounted prologue/epilogues, adding minimal `(stp-pre 29 30 31 -2) (mov-rr 29 31)` before any cold trap `bl`.
-(def xa-be-a64-rcs-strip-frame (xs seen-pro acc)
+(def- xa-be-a64-rcs-strip-frame (xs seen-pro acc)
   (if (null xs)
     (reverse acc)
     (let ((ins (car xs)))
@@ -942,7 +942,7 @@
         (t (xa-be-a64-tc-ovf-rewrite r1 slot-m (cons ins acc)))))))
 
 ;; Eliminate eager `[x28+512..] -> [x29-k]` prologue copies in acyclic call-free uncounted AArch64 leaves.
-(def xa-be-a64-tc-ovf-leaf-fwd (ir)
+(def- xa-be-a64-tc-ovf-leaf-fwd (ir)
   (if (null ir)
     ir
     (let ((sc (xa-be-a64-tc-ovf-scan ir (map) (map) (map) (map) nil)))
@@ -1232,13 +1232,13 @@
                                 ir-rw))))))))))))))))
 
 ;; Recognize a v31 pair store used only immediately after the canonical prologue's nil broadcast.
-(def xa-be-a64-sw-nil-quad-p (ins)
+(def- xa-be-a64-sw-nil-quad-p (ins)
   (and (eq (car ins) 'stp-q-off) (equal (nth 1 ins) 31) (equal (nth 2 ins) 31)
        (equal (nth 3 ins) 29) (fx< (nth 4 ins) 0)))
 
 ;; Verify a contiguous `(movk 16 ...)` tail terminates in a prologue `[x29, #-off]` store of `x16`.
 ;; Verify that a prologue `movz`/`movk x16` (or `movz x17, #7`) feeds an immediate frame store or vector nil broadcast.
-(def xa-be-a64-sw-x16-pro-store-p (xs)
+(def- xa-be-a64-sw-x16-pro-store-p (xs)
   (if (null xs)
     nil
     (let* ((nx (car xs))
@@ -1257,7 +1257,7 @@
         (t nil)))))
 
 ;; Absorb a contiguous run of vector nil stores into the same prologue as its broadcast.
-(def xa-be-a64-sw-take-nil-quads (xs acc)
+(def- xa-be-a64-sw-take-nil-quads (xs acc)
   (if (and (pairp xs) (xa-be-a64-sw-nil-quad-p (car xs)))
     (xa-be-a64-sw-take-nil-quads (cdr xs) (cons (car xs) acc))
     (cons acc xs)))
@@ -1379,7 +1379,7 @@
         (else nil)))))
 
 ;; Return true for integer local labels or in-function jump-table target labels (`xjtb_*`).
-(def xa-be-a64-sw-in-fn-lbl-p (l)
+(def- xa-be-a64-sw-in-fn-lbl-p (l)
   (or (xa-be-x64-peep-local-lbl-p l)
       (and (stringp l) (fx>= (len l) 5) (equal (sub l 0 5) "xjtb_"))))
 
@@ -1397,7 +1397,7 @@
       (else nil))))
 
 ;; Map source GPR `r` through active shrink-wrap rename map `ren-m`, falling back to `cs-copy-m`, else unchanged.
-(def xa-be-a64-sw-map-src (r cs-copy-m ren-m)
+(def- xa-be-a64-sw-map-src (r cs-copy-m ren-m)
   (cond
     ((and (not (null ren-m)) (has ren-m r)) (get ren-m r))
     ((and (not (null cs-copy-m)) (has cs-copy-m r)) (get cs-copy-m r))
@@ -1405,7 +1405,7 @@
 
 ;; Substitute source GPRs in a pure or conditional-branch instruction via `(cs-copy-m, ren-m)` and optionally override
 ;; its destination GPR with `dst-ov` (`>= 0`). Returns `'drop` for a no-op `mov-rr d d`.
-(def xa-be-a64-sw-subst-r6 (ins cs-copy-m ren-m dst-ov)
+(def- xa-be-a64-sw-subst-r6 (ins cs-copy-m ren-m dst-ov)
   (let ((op (car ins)))
     (case op
       ((movz movn cset adr-ldr-x adr-lbl adr-lbl-add)
@@ -1443,7 +1443,7 @@
       (else ins))))
 
 ;; Check that every bit set in `rmask` within `x19..x25` (`66584576`) has a mapping in `cs-copy-m` or `ren-m`.
-(def xa-be-a64-sw-cs-reads-ok-r6 (rmask cs-copy-m ren-m r)
+(def- xa-be-a64-sw-cs-reads-ok-r6 (rmask cs-copy-m ren-m r)
   (cond
     ((fx> r 25) t)
     ((and (not (fx= (fxand rmask (fxshl 1 r)) 0))
@@ -1453,14 +1453,14 @@
     (t (xa-be-a64-sw-cs-reads-ok-r6 rmask cs-copy-m ren-m (fx+ r 1)))))
 
 ;; Pick the first free guaranteed-dead entry scratch GPR from `pool` (`10..15, 8`) not set in `used-m`.
-(def xa-be-a64-sw-pick-ren (pool used-m)
+(def- xa-be-a64-sw-pick-ren (pool used-m)
   (cond
     ((null pool) -1)
     ((fx= (fxand used-m (fxshl 1 (car pool))) 0) (car pool))
     (t (xa-be-a64-sw-pick-ren (cdr pool) used-m))))
 
 ;; Build `(mov-rr orig-d temp-r)` restore moves for every renamed entry in `ren-m` (for framed transitions after `sunk-movs`).
-(def xa-be-a64-sw-ren-restores (ks ren-m acc)
+(def- xa-be-a64-sw-ren-restores (ks ren-m acc)
   (if (null ks)
     (reverse acc)
     (let ((d (car ks)))
@@ -1535,7 +1535,7 @@
 
 ;; Parse a clean framed epilogue tail (optional inner `lbl`, optional `str xzr, [x28,#224]`, 0..8 callee restores,
 ;; `mov sp, x29; ldp x29, x30; ret | b ext`, or 1-hop `b L_epi`); returns `(list kind arg mvclr has-inner)` or nil.
-(def xa-be-a64-sw-parse-epi (xs nrest mvclr has-inner epi-lbl-m)
+(def- xa-be-a64-sw-parse-epi (xs nrest mvclr has-inner epi-lbl-m)
   (if (null xs)
     nil
     (let* ((ins (car xs))
@@ -1585,7 +1585,7 @@
 
 ;; Parse a clean early-exit block body (0..6 pure ops + epilogue `ret`/`tail`, or 0..3 pure ops + noreturn trap `bl; brk`).
 ;; Returns `(list kind body arg mvclr has-inner)` or nil.
-(def xa-be-a64-sw-parse-exit-body (xs k acc epi-lbl-m)
+(def- xa-be-a64-sw-parse-exit-body (xs k acc epi-lbl-m)
   (let ((epi (xa-be-a64-sw-parse-epi xs 0 nil nil epi-lbl-m)))
     (cond
       ((not (null epi))
@@ -1604,7 +1604,7 @@
            nil))))))
 
 ;; Strictly single-block proof that scratch `r` (`x16`/`x17`) is overwritten before being read in `xs` (direct `bl` never reads `x16`/`x17`).
-(def xa-be-a64-sw-scratch-dead-bl-p (xs r fuel)
+(def- xa-be-a64-sw-scratch-dead-bl-p (xs r fuel)
   (cond
     ((or (null xs) (fx<= fuel 0)) nil)
     (t
@@ -1629,7 +1629,7 @@
 
 ;; Parse a 1-hop split early-exit block (`0..3` pure ops + conditional branch to local `L_framed` where `x16`/`x17` are
 ;; dead + clean `ret`/`tail` exit), returning `(list 'split chk-body br-ins lfrm eb)` or nil.
-(def xa-be-a64-sw-parse-split-exit (xs k acc epi-lbl-m full-rest)
+(def- xa-be-a64-sw-parse-split-exit (xs k acc epi-lbl-m full-rest)
   (if (null xs)
     nil
     (let* ((ins (car xs))
@@ -1667,7 +1667,7 @@
 
 ;; Parse a pure 2-way all-exit block (`1..2` pure guard-and-branch steps targeting clean `'ret`/`'tail` exits in
 ;; `all-exit-m`, followed by a clean `'ret`/`'tail` fallthrough, tolerating a leading label before the fallthrough).
-(def xa-be-a64-sw-parse-exit2 (xs k cur-acc steps nsteps all-exit-m epi-lbl-m)
+(def- xa-be-a64-sw-parse-exit2 (xs k cur-acc steps nsteps all-exit-m epi-lbl-m)
   (if (null xs)
     nil
     (let* ((xs-ft (if (and (fx> nsteps 0) (eq (car (car xs)) 'lbl)) (cdr xs) xs))
@@ -1764,7 +1764,7 @@
         (xa-be-a64-sw-scan-exits (cdr xs) full-rest cand-m epi-lbl-m ex2-m allow-split-p x16-ok x17-ok (if (eq op 'lbl) nil is-term) clean-m ref-m1 fall-m)))))
 
 ;; Verify no register read by `rmask` maps through `(cs-copy-m, ren-m)` to a physical register already overwritten in `written`.
-(def xa-be-a64-sw-srcs-unclob-r6 (rmask cs-copy-m ren-m written r)
+(def- xa-be-a64-sw-srcs-unclob-r6 (rmask cs-copy-m ren-m written r)
   (cond
     ((fx> r 25) t)
     ((not (fx= (fxand rmask (fxshl 1 r)) 0))
@@ -1775,7 +1775,7 @@
     (t (xa-be-a64-sw-srcs-unclob-r6 rmask cs-copy-m ren-m written (fx+ r 1)))))
 
 ;; Emit `(mov-rr d tr)` restores for every remaining renamed ABI arg/return reg (`x0` when `only-x0-p`, else `x0..x7`).
-(def xa-be-a64-sw-exit-ren-restores (ks ren-m only-x0-p acc)
+(def- xa-be-a64-sw-exit-ren-restores (ks ren-m only-x0-p acc)
   (if (null ks)
     (reverse acc)
     (let ((d (car ks)))
@@ -1784,7 +1784,7 @@
         (xa-be-a64-sw-exit-ren-restores (cdr ks) ren-m only-x0-p acc)))))
 
 ;; Remove overwritten destination register(s) of `ins` from `ren-m` when `wm != 0`.
-(def xa-be-a64-sw-ren-del-dst (ins wm ren-m)
+(def- xa-be-a64-sw-ren-del-dst (ins wm ren-m)
   (cond
     ((or (fx= wm 0) (null ren-m) (fx= (map-len ren-m) 0)) ren-m)
     ((eq (car ins) 'ldp-off)
@@ -1795,7 +1795,7 @@
 
 ;; Forward-substitute `(cs-copy-m, ren-m)` into a pure body while enforcing `forbid-wm` and `def1617`,
 ;; returning `(list ok-p rewritten-body written-mask def1617-out ren-m-out)`.
-(def xa-be-a64-sw-subst-body-r6 (body cs-copy-m ren-m written forbid-wm def1617 acc)
+(def- xa-be-a64-sw-subst-body-r6 (body cs-copy-m ren-m written forbid-wm def1617 acc)
   (if (null body)
     (list t (reverse acc) written (xa-be-a64-sw-d1617 def1617) ren-m)
     (let* ((ins (car body))
@@ -1842,7 +1842,7 @@
           (else nil))))))
 
 ;; Validate and substitute flat `steps` (each targeting a direct exit) under `(cs-copy-m, ren-m, def1617)`.
-(def xa-be-a64-sw-build-flat-steps (steps cs-copy-m ren-m def1617 acc)
+(def- xa-be-a64-sw-build-flat-steps (steps cs-copy-m ren-m def1617 acc)
   (if (null steps)
     (reverse acc)
     (let* ((st (car steps))
@@ -1869,7 +1869,7 @@
                   (cons (list (nth 1 sb) br-rw tstub) acc))))))))))
 
 ;; Validate and substitute `steps` of an `'inv-split` spec (targeting direct or `'exit2` exits) under `(cs-copy-m, ren-m, def1617)`.
-(def xa-be-a64-sw-build-steps (steps cs-copy-m ren-m def1617 acc)
+(def- xa-be-a64-sw-build-steps (steps cs-copy-m ren-m def1617 acc)
   (if (null steps)
     (reverse acc)
     (let* ((st (car steps))
@@ -1941,7 +1941,7 @@
       (t (xa-be-a64-sw-build-direct-stub eb cs-copy-m ren-m 0 def1617)))))
 
 ;; Strictly single-block proof that scratch `r` (`x16`/`x17`) is overwritten before being read in `xs` (never crosses labels/branches).
-(def xa-be-a64-sw-scratch-dead-p (xs r fuel)
+(def- xa-be-a64-sw-scratch-dead-p (xs r fuel)
   (cond
     ((or (null xs) (fx<= fuel 0)) nil)
     (t
@@ -2063,7 +2063,7 @@
                  (t best))))))))))
 
 ;; Emit flat guard-branch steps `(list chk-rw br-rw direct-stub)` for an `'exit2` block (strictly tail-recursive).
-(def xa-be-a64-sw-emit-flat-steps (steps cmod body-acc stubs-acc)
+(def- xa-be-a64-sw-emit-flat-steps (steps cmod body-acc stubs-acc)
   (if (null steps)
     (list body-acc stubs-acc cmod)
     (let* ((st (car steps))
@@ -2833,7 +2833,7 @@
         (xa-air-opt-rebuild-fn fn (xa-air-list-to-vec (xa-be-a64-w256-out-blks blocks bmap 0 nb nil)))))))
 
 ;; True when `tgt` is a zero-argument noreturn AArch64 runtime trap symbol safe for per-function cold stub dedup.
-(def xa-be-a64-zero-arg-trap-p (tgt)
+(def- xa-be-a64-zero-arg-trap-p (tgt)
   (and (stringp tgt) (fx>= (len tgt) 9) (string-eq-at tgt 0 "rt_")
        (xa-set-has tgt
          " rt_err_type rt_err_pair rt_err_not_num rt_err_not_str rt_err_not_vec rt_err_notfn rt_prim_oob rt_div_zero rt_err_arity rt_err_i64raw_ovf rt_sb_cap_err rt_sb_stack_err rt_err_match_arity rt_err_match_fail rt_sandbox_fuel_err rt_gc_oom ")))

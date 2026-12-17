@@ -44,7 +44,7 @@
       (xa-be-x64-fn-has-jtbl-or-fp-p blks (fx+ i 1) n sw1 fp1))))
 
 ;; Return true if any instruction in a block is `l.fp.get`, which may alias stack slots via raw frame pointers.
-(def xa-be-x64-blk-has-fp-get-p (insts i n)
+(def- xa-be-x64-blk-has-fp-get-p (insts i n)
   (cond
     ((fx>= i n) nil)
     ((let ((op (xa-air-inst-op (xa-air-v-inst-at insts i))))
@@ -63,7 +63,7 @@
         (xa-be-x64-peep-collect-data-lbls (cdr d-new) d-old ref-m)))))
 
 ;; Scan a block's instructions for direct user calls and record `flbl -> declared-arity` (0..5) in `m`.
-(def xa-be-x64-collect-blk-arities (insts i n fn-lbl-map m)
+(def- xa-be-x64-collect-blk-arities (insts i n fn-lbl-map m)
   (if (fx>= i n)
     m
     (let* ((ins (xa-air-v-inst-at insts i))
@@ -1591,7 +1591,7 @@
 
 ;; True when `xs` has zero direct `jcc`/`jmp` edges targeting `"rt_prim_oob"` and every `(9 "rt_prim_oob")` call is
 ;; immediately followed by `(75)` (`pause` unreachable trap tail).
-(def xa-be-x64-trap-call-only-p (xs)
+(def- xa-be-x64-trap-call-only-p (xs)
   (if (null xs)
     t
     (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
@@ -1686,7 +1686,7 @@
         (t (xa-be-x64-avx-half-rs (cdr (cdr rs)) (cons (car rs) acc)))))
 
 ;; Compute `D / 2` for an invariant affine tuple `d = (nil pos neg imm)`, or nil if not structurally even.
-(def xa-be-x64-avx-aff-half (d)
+(def- xa-be-x64-avx-aff-half (d)
   (if (or (null d) (not (null (nth 0 d))) (not (fx= (fxand (nth 3 d) 1) 0))) nil
     (let* ((hp (xa-be-x64-avx-half-rs (xa-be-x64-avx-sort-ints (nth 1 d) nil) nil))
            (hn (if (car hp) (xa-be-x64-avx-half-rs (xa-be-x64-avx-sort-ints (nth 2 d) nil) nil) (cons nil nil))))
@@ -2009,7 +2009,7 @@
       (xa-be-x64-avx-reg-masks nodes (fx+ i 1) n (cons m acc)))))
 
 ;; Combine two affine expressions `a` and `b` (`sign = 1` for add, `-1` for sub) if i32-safe and <= 12 terms.
-(def xa-be-x64-avx-aff-comb (a b (sign i64))
+(def- xa-be-x64-avx-aff-comb (a b (sign i64))
   (if (or (null a) (null b))
     nil
     (let ((ba (nth 0 a)) (bb (nth 0 b)))

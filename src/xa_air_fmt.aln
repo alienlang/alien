@@ -2753,3 +2753,43 @@
                      (blks1 (xa-air-r2-apply-edits blocks 0 nb (put (map) fbid nfblk) nil)))
                 (xa-air-opt-l-fn-core (xa-air-opt-rebuild-fn fn (xa-air-opt-l-append-blks blks1 0 nb clones nil)))))))))))
 
+;;; ============================================================================
+;;; Shared Compact AIR-L Operand, Instruction, and Block Constructors
+;;; ============================================================================
+
+;; Construct an AIR-L variable operand `(var v)`.
+(def xa-air-vop (v) (list 'var v))
+
+;; Construct an AIR-L integer immediate operand `(imm-i k)`.
+(def xa-air-iop (k) (list 'imm-i k))
+
+;; Construct an AIR-L type immediate operand `(imm-type ty)`.
+(def xa-air-top (ty) (list 'imm-type ty))
+
+;; Construct an AIR-L block-reference operand `(blk-ref bn args)`.
+(def xa-air-bref (bn args) (list 'blk-ref bn args))
+
+;; Construct a zero-argument AIR-L block-reference operand `(blk-ref bn nil)`.
+(def xa-air-bref0 (bn) (list 'blk-ref bn nil))
+
+;; Construct a zero-result AIR-L instruction with empty facts, source, and attrs.
+(def xa-air-mk-i0 (op args) (xa-air-mk-inst nil op args nil nil nil))
+
+;; Construct a single-result AIR-L instruction with empty facts, source, and attrs.
+(def xa-air-mk-i1 (dst ty op args) (xa-air-mk-inst (list (list dst ty)) op args nil nil nil))
+
+;; Construct a single-result 1-operand AIR-L instruction with empty facts, source, and attrs.
+(def xa-air-mk-u1 (dst ty op a) (xa-air-mk-inst (list (list dst ty)) op (list a) nil nil nil))
+
+;; Construct a single-result 2-operand AIR-L instruction with empty facts, source, and attrs.
+(def xa-air-mk-i2 (dst ty op a b) (xa-air-mk-inst (list (list dst ty)) op (list a b) nil nil nil))
+
+;; Construct a conditional branch terminator branching on variable `cond-v` to `t-bref` or `f-bref`.
+(def xa-air-mk-br (cond-v t-bref f-bref) (xa-air-mk-term "br" (list (list 'var cond-v) t-bref f-bref) nil nil))
+
+;; Construct an unconditional jump terminator to `bref`.
+(def xa-air-mk-jmp (bref) (xa-air-mk-term "jump" (list bref) nil nil))
+
+;; Construct an unnumbered AIR-L basic block from a list of instructions `is-list`.
+(def xa-air-mk-blkl (bn ps is-list term attrs)
+  (xa-air-mk-blk 0 bn ps (xa-air-list-to-vec is-list) term attrs))

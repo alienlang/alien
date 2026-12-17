@@ -46,54 +46,29 @@
     ((xa-air-rt-cli-min-u-ref-ok-p (car refs)) (xa-air-rt-cli-min-u-refs-ok-p (cdr refs)))
     (t nil)))
 
+;; Push `(name . tgt)` aliases for every name in `nms` onto `acc`.
+(def- xa-air-rt-push-alt-names (nms tgt acc)
+  (if (null nms) acc (xa-air-rt-push-alt-names (cdr nms) tgt (cons (cons (car nms) tgt) acc))))
+
+;; Table-driven worker for `xa-air-rt-append-sub-elf-alts` and `xa-air-rt-append-sub-obj-alts`.
+(def- xa-air-rt-append-sub-alts-l (specs bits elf-p acc)
+  (if (null specs)
+    acc
+    (let ((sp (car specs)))
+      (xa-air-rt-append-sub-alts-l (cdr specs) bits elf-p
+        (if (fx= (fxand bits (car sp)) 0)
+          (xa-air-rt-push-alt-names (cddr sp) (if elf-p (cadr sp) "rt_err_type") acc)
+          acc)))))
+
 ;; Append closed-world subtype and pool-kind aliases whose capability bit is clear in `bits` onto `acc`.
+(def- xa-air-rt-append-sub-alts (bits elf-p acc)
+  (xa-air-rt-append-sub-alts-l
+    (xa-std-parse-lisp "(4 \"rt_lib_free_perm_slabs\" \"rt_b_f64_vec_len\" \"rt_b_f64_vec_ref\" \"rt_b_f64_vec_set\") (8 \"rt_lib_release_msgs\" \"rt_b_f32_vec_len\" \"rt_b_f32_vec_ref\" \"rt_b_f32_vec_set\") (16 \"rt_lib_free_orphans_raw\" \"rt_b_i64_vec_len\" \"rt_b_i64_vec_ref\" \"rt_b_i64_vec_set\") (32 \"rt_lib_wake_actors\" \"rt_b_i32_vec_len\" \"rt_b_i32_vec_ref\" \"rt_b_i32_vec_set\") (64 \"rt_lib_evict_handshakes\" \"rt_b_u8_vec_len\" \"rt_b_u8_vec_ref\" \"rt_b_u8_vec_set\") (128 \"rt_lib_reap_all\" \"rt_b_slice_to_symbol\" \"rt_b_slice_to_string\" \"rt_b_slice_ref\") (256 \"rt_lib_stop_pool\" \"rt_w1d_eq_cross_struct\" \"rt_w1d_raws_at\") (512 \"rt_lib_thr_key_set\" \"rt_b_pvec_len\" \"rt_b_pvec_set\" \"rt_b_pvec_get\") (1024 \"rt_lib_thr_key_clear\" \"rt_w1d_hash_hnode\" \"rt_w1d_hnode_eq\" \"rt_w1d_map_put_unchecked\") (2048 \"rt_lib_attach_tc\" \"rt_w2p_pfold_chunk_entry\") (4096 \"rt_lib_thread_detach\" \"rt_w2p_pmap_chunk_entry\")")
+    bits elf-p acc))
+
+;; Append closed-world subtype and pool-kind ELF aliases whose capability bit is clear in `bits` onto `acc`.
 (def- xa-air-rt-append-sub-elf-alts (bits acc)
-  (let* ((a0 (if (fx= (fxand bits 4) 0)
-               (cons '("rt_b_f64_vec_set" . "rt_lib_free_perm_slabs")
-                 (cons '("rt_b_f64_vec_ref" . "rt_lib_free_perm_slabs")
-                   (cons '("rt_b_f64_vec_len" . "rt_lib_free_perm_slabs") acc)))
-               acc))
-         (a1 (if (fx= (fxand bits 8) 0)
-               (cons '("rt_b_f32_vec_set" . "rt_lib_release_msgs")
-                 (cons '("rt_b_f32_vec_ref" . "rt_lib_release_msgs")
-                   (cons '("rt_b_f32_vec_len" . "rt_lib_release_msgs") a0)))
-               a0))
-         (a2 (if (fx= (fxand bits 16) 0)
-               (cons '("rt_b_i64_vec_set" . "rt_lib_free_orphans_raw")
-                 (cons '("rt_b_i64_vec_ref" . "rt_lib_free_orphans_raw")
-                   (cons '("rt_b_i64_vec_len" . "rt_lib_free_orphans_raw") a1)))
-               a1))
-         (a3 (if (fx= (fxand bits 32) 0)
-               (cons '("rt_b_i32_vec_set" . "rt_lib_wake_actors")
-                 (cons '("rt_b_i32_vec_ref" . "rt_lib_wake_actors")
-                   (cons '("rt_b_i32_vec_len" . "rt_lib_wake_actors") a2)))
-               a2))
-         (a4 (if (fx= (fxand bits 64) 0)
-               (cons '("rt_b_u8_vec_set" . "rt_lib_evict_handshakes")
-                 (cons '("rt_b_u8_vec_ref" . "rt_lib_evict_handshakes")
-                   (cons '("rt_b_u8_vec_len" . "rt_lib_evict_handshakes") a3)))
-               a3))
-         (a5 (if (fx= (fxand bits 128) 0)
-               (cons '("rt_b_slice_ref" . "rt_lib_reap_all")
-                 (cons '("rt_b_slice_to_string" . "rt_lib_reap_all")
-                   (cons '("rt_b_slice_to_symbol" . "rt_lib_reap_all") a4)))
-               a4))
-         (a6 (if (fx= (fxand bits 256) 0)
-               (cons '("rt_w1d_raws_at" . "rt_lib_stop_pool")
-                 (cons '("rt_w1d_eq_cross_struct" . "rt_lib_stop_pool") a5))
-               a5))
-         (a7 (if (fx= (fxand bits 512) 0)
-               (cons '("rt_b_pvec_get" . "rt_lib_thr_key_set")
-                 (cons '("rt_b_pvec_set" . "rt_lib_thr_key_set")
-                   (cons '("rt_b_pvec_len" . "rt_lib_thr_key_set") a6)))
-               a6))
-         (a8 (if (fx= (fxand bits 1024) 0)
-               (cons '("rt_w1d_map_put_unchecked" . "rt_lib_thr_key_clear")
-                 (cons '("rt_w1d_hnode_eq" . "rt_lib_thr_key_clear")
-                   (cons '("rt_w1d_hash_hnode" . "rt_lib_thr_key_clear") a7)))
-               a7))
-         (a9 (if (fx= (fxand bits 2048) 0) (cons '("rt_w2p_pfold_chunk_entry" . "rt_lib_attach_tc") a8) a8)))
-    (if (fx= (fxand bits 4096) 0) (cons '("rt_w2p_pmap_chunk_entry" . "rt_lib_thread_detach") a9) a9)))
+  (xa-air-rt-append-sub-alts bits t acc))
 
 ;; True when any symbol in `refs` invokes `xa-try` (`rt_b_xa_try` / `rt_clo_xa_try`).
 (def xa-air-rt-refs-use-try-p (refs)
@@ -105,7 +80,7 @@
     (t (xa-air-rt-refs-use-try-p (cdr refs)))))
 
 ;; True when any symbol in `refs` interns or decodes symbols beyond static `t`.
-(def xa-air-rt-refs-use-sym-p (refs)
+(def- xa-air-rt-refs-use-sym-p (refs)
   (cond
     ((null refs) nil)
     ((let ((nm (car refs)))
@@ -387,46 +362,10 @@
 ;; Append closed-world subtype and pool-kind aliases onto `acc` for relocatable `.o`/`.obj` builds (routes dead
 ;; branches directly to `rt_err_type` rather than static-only `rt_lib_*` stubs).
 (def- xa-air-rt-append-sub-obj-alts (bits acc)
-  (let* ((a0 (if (fx= (fxand bits 4) 0)
-               (cons '("rt_b_f64_vec_set" . "rt_err_type")
-                 (cons '("rt_b_f64_vec_ref" . "rt_err_type") (cons '("rt_b_f64_vec_len" . "rt_err_type") acc)))
-               acc))
-         (a1 (if (fx= (fxand bits 8) 0)
-               (cons '("rt_b_f32_vec_set" . "rt_err_type")
-                 (cons '("rt_b_f32_vec_ref" . "rt_err_type") (cons '("rt_b_f32_vec_len" . "rt_err_type") a0)))
-               a0))
-         (a2 (if (fx= (fxand bits 16) 0)
-               (cons '("rt_b_i64_vec_set" . "rt_err_type")
-                 (cons '("rt_b_i64_vec_ref" . "rt_err_type") (cons '("rt_b_i64_vec_len" . "rt_err_type") a1)))
-               a1))
-         (a3 (if (fx= (fxand bits 32) 0)
-               (cons '("rt_b_i32_vec_set" . "rt_err_type")
-                 (cons '("rt_b_i32_vec_ref" . "rt_err_type") (cons '("rt_b_i32_vec_len" . "rt_err_type") a2)))
-               a2))
-         (a4 (if (fx= (fxand bits 64) 0)
-               (cons '("rt_b_u8_vec_set" . "rt_err_type")
-                 (cons '("rt_b_u8_vec_ref" . "rt_err_type") (cons '("rt_b_u8_vec_len" . "rt_err_type") a3)))
-               a3))
-         (a5 (if (fx= (fxand bits 128) 0)
-               (cons '("rt_b_slice_ref" . "rt_err_type")
-                 (cons '("rt_b_slice_to_string" . "rt_err_type") (cons '("rt_b_slice_to_symbol" . "rt_err_type") a4)))
-               a4))
-         (a6 (if (fx= (fxand bits 256) 0)
-               (cons '("rt_w1d_raws_at" . "rt_err_type") (cons '("rt_w1d_eq_cross_struct" . "rt_err_type") a5))
-               a5))
-         (a7 (if (fx= (fxand bits 512) 0)
-               (cons '("rt_b_pvec_get" . "rt_err_type")
-                 (cons '("rt_b_pvec_set" . "rt_err_type") (cons '("rt_b_pvec_len" . "rt_err_type") a6)))
-               a6))
-         (a8 (if (fx= (fxand bits 1024) 0)
-               (cons '("rt_w1d_map_put_unchecked" . "rt_err_type")
-                 (cons '("rt_w1d_hnode_eq" . "rt_err_type") (cons '("rt_w1d_hash_hnode" . "rt_err_type") a7)))
-               a7))
-         (a9 (if (fx= (fxand bits 2048) 0) (cons '("rt_w2p_pfold_chunk_entry" . "rt_err_type") a8) a8)))
-    (if (fx= (fxand bits 4096) 0) (cons '("rt_w2p_pmap_chunk_entry" . "rt_err_type") a9) a9)))
+  (xa-air-rt-append-sub-alts bits nil acc))
 
 ;; True when any symbol in `refs` enters an arena (`rt_arena_enter`).
-(def- xa-air-rt-refs-use-arena-p (refs)
+(def xa-air-rt-refs-use-arena-p (refs)
   (cond
     ((null refs) nil)
     ((equal (car refs) "rt_arena_enter") t)
@@ -708,7 +647,7 @@
 
 ;; Folds per-function builtin-closure lists (in module function order) into a global (seen . acc-rev) pair,
 ;; matching a sequential `xa-air-rt-collect-fns-bclos` scan of the same functions.
-(def xa-air-rt-merge-fn-bclo-lists (lists seen acc)
+(def- xa-air-rt-merge-fn-bclo-lists (lists seen acc)
   (if (null lists)
     (cons seen acc)
     (let ((m (xa-air-rt-merge-bclo-list (car lists) seen acc)))
@@ -735,7 +674,7 @@
   (xa-air-rt-shaken-mod-and-lbl-map-mode target user-lmod extra-roots fix-eff-p nil))
 
 ;; Deduplicates runtime symbol names while preserving stable export order for the JIT symbol table.
-(def xa-air-rt-jit-syms-dedup (xs seen acc)
+(def- xa-air-rt-jit-syms-dedup (xs seen acc)
   (if (null xs)
     (reverse acc)
     (let ((s (car xs)))
@@ -943,7 +882,7 @@
 
 ;; Raw-pointer FD builtins (`sys-fd-read-ptr`, `sys-fd-read-exact-ptr`, `sys-fd-write-ptr`, which need `io` + `ffi`):
 ;; their entry routines and builtin closures.
-(def xa-air-rt-raw-fd-ptr-sym-p (s)
+(def- xa-air-rt-raw-fd-ptr-sym-p (s)
   (or (equal s "rt_b_sys_fd_read_ptr") (equal s "rt_b_sys_fd_read_exact_ptr") (equal s "rt_b_sys_fd_write_ptr")
       (equal s "rt_clo_sys_fd_read_ptr") (equal s "rt_clo_sys_fd_read_exact_ptr") (equal s "rt_clo_sys_fd_write_ptr")))
 
@@ -962,7 +901,7 @@
            (equal s "rt_init_main_tc"))))
 
 ;; Tail-recursively filters out --lib/PAL/FFI symbols from the static JIT symbol list.
-(def xa-air-rt-jit-filter-keys (xs acc)
+(def- xa-air-rt-jit-filter-keys (xs acc)
   (if (null xs)
     (reverse acc)
     (let ((x (car xs)))
@@ -1073,7 +1012,7 @@
     (t (xa-air-rt-find-fn (cdr fns) nm))))
 
 ;; Index each named routine once: keep its first position and last definition, and retain unnamed forms in place.
-(def xa-air-rt-index-routine-groups (groups forms by-name order)
+(def- xa-air-rt-index-routine-groups (groups forms by-name order)
   (cond
     ((not (null forms))
      (let* ((f (car forms))
@@ -1086,7 +1025,7 @@
     (t (xa-air-rt-index-routine-groups (cdr groups) (car groups) by-name order))))
 
 ;; Resolve names in declaration order without rescanning earlier waves; boxed unnamed forms bypass lookup.
-(def xa-air-rt-emit-routine-groups (order by-name acc)
+(def- xa-air-rt-emit-routine-groups (order by-name acc)
   (if (null order)
     acc
     (let* ((item (car order))
@@ -1134,7 +1073,7 @@
                    (xa-air-rt-raw-worklist-indexed-loop next visited1 alias-m body-m target bclo-tbl index cache exp-m)))))))))))
 
 ;; Indexed worklist returning `(visited . (exp-m . cache))` so kept lazy routines are never expanded twice.
-(def xa-air-rt-raw-worklist-indexed-exp (wl visited alias-m body-m target bclo-tbl index)
+(def- xa-air-rt-raw-worklist-indexed-exp (wl visited alias-m body-m target bclo-tbl index)
   (xa-air-rt-raw-worklist-indexed-loop wl visited alias-m body-m target bclo-tbl index nil (map)))
 
 ;; Indexed variant of `xa-air-rt-raw-worklist`: uses template deps when available and scans raw bodies otherwise.
@@ -1212,14 +1151,14 @@
     (xa-air-rt-names-to-forms rforms (xa-air-rt-index-forms-by-name (xa-air-rt-full-merged-forms-lazy) (map)) nil)))
 
 ;; Index the merged raw routine forms by routine name.
-(def xa-air-rt-index-forms-by-name (forms m)
+(def- xa-air-rt-index-forms-by-name (forms m)
   (if (null forms)
     m
     (let ((nm (xa-air-rt-routine-name (car forms))))
       (xa-air-rt-index-forms-by-name (cdr forms) (if (stringp nm) (xa-sb-put nm (car forms) m) m)))))
 
 ;; Look every name up in the form index, raising on a name that is not a runtime routine.
-(def xa-air-rt-names-to-forms (names m acc)
+(def- xa-air-rt-names-to-forms (names m acc)
   (if (null names)
     (reverse acc)
     (let ((f (xa-sb-get-val (car names) m)))
