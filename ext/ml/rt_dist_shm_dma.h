@@ -4283,21 +4283,32 @@ static const char RT_DMA_CAP_PTX[] =
     ") {\n"
     "  .shared .align 4 .f32 s_warp[8];\n"
     "  .shared .align 4 .f32 s_inv;\n"
+    "  .shared .align 4 .u32 s_fb_ab;\n"
     "  .shared .align 16 .b8 s_row[32768];\n"
     "  .reg .pred %p<6>;\n"
     "  .reg .u32 %r<16>;\n"
     "  .reg .b32 %w<8>;\n"
     "  .reg .f32 %a<8>, %b<8>, %ss, %inv, %eps, %ft<4>;\n"
     "  .reg .u64 %rd<24>;\n"
+    "  mov.u32 %r0, %tid.x;\n"
     "  ld.param.u64 %rd20, [p_abort];\n"
     "  ld.param.u32 %r14, [p_abort_exp];\n"
     "  setp.eq.u64 %p0, %rd20, 0;\n"
     "  @%p0 bra L_fb_go;\n"
+    /* Sample host-mapped or GPU-local abort word ONCE per CTA (thread 0) and broadcast uniformly
+     * via s_fb_ab so an asynchronous host abort can never split warps inside the reduction. */
+    "  setp.ne.u32 %p0, %r0, 0;\n"
+    "  @%p0 bra L_fb_ab_bar;\n"
     "  ld.acquire.sys.global.u32 %r15, [%rd20];\n"
-    "  setp.ne.u32 %p0, %r15, %r14;\n"
+    "  setp.ne.u32 %p1, %r15, %r14;\n"
+    "  selp.u32 %r15, 1, 0, %p1;\n"
+    "  st.shared.u32 [s_fb_ab], %r15;\n"
+    "L_fb_ab_bar:\n"
+    "  bar.sync 0;\n"
+    "  ld.shared.u32 %r15, [s_fb_ab];\n"
+    "  setp.ne.u32 %p0, %r15, 0;\n"
     "  @%p0 bra L_fb_done;\n"
     "L_fb_go:\n"
-    "  mov.u32 %r0, %tid.x;\n"
     "  mov.u32 %r1, %ctaid.x;\n"
     "  mov.u32 %r2, %nctaid.x;\n"
     "  ld.param.u64 %rd0, [p_in];\n"
@@ -5132,14 +5143,18 @@ static bool rt_dma_rmsnorm_ensure_fn(RtState *st) {
     return true;
 }
 
-/* Pre-warms per-RtState fallback RMSNorm module prior to cuStreamBeginCapture_v2 only when a dist group is active. */
+/* Pre-warms per-RtState fallback RMSNorm module prior to cuStreamBeginCapture_v2 only when THIS context
+ * owns an active distributed process group (never triggers DMA JIT on unrelated single-GPU contexts). */
 static void rt_dma_rmsnorm_prepare_capture(RtState *st) {
     if (!st || st->cu.dma_rmsnorm_fn || st->cu.dma_rmsnorm_failed) return;
-    bool has_dist = false;
+    bool has_own_dist = false;
     for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
-        if (g_dist_groups[i].active) { has_dist = true; break; }
+        if (g_dist_groups[i].active && g_dist_groups[i].owner == (const void *)st) {
+            has_own_dist = true;
+            break;
+        }
     }
-    if (!has_dist) return;
+    if (!has_own_dist) return;
     (void)rt_dma_rmsnorm_ensure_fn(st);
 }
 
