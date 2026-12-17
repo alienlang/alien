@@ -492,9 +492,19 @@ def run_colls(comm: CommBackend, rank: int, world: int, out_metrics: Dict[str, A
             del g, inp, out
 
     for rows, cols, warmup, iters in ar_rn_shapes:
-        # Honest zero-extra-copy PyTorch baseline: in-place NCCL all_reduce + in-place residual add
-        # + F.rms_norm, with 10x unrolled inside ONE CUDA Graph to eliminate Python replay overhead.
-        # Non-constant per-rank/per-element inputs verify parity against an FP32 reference prior to timing.
+        # Fail closed on the native copy+inplace fallback unless ALIEN_ML_PT_ALLOW_COPY_AR=1 is explicitly
+        # set, so published benchmarks NEVER silently time a copy-weakened baseline under default flags.
+        if not comm.oop_ar_backend().startswith("libnccl_oop_") and os.environ.get("ALIEN_ML_PT_ALLOW_COPY_AR") != "1":
+            if rank == 0:
+                print(
+                    f"[SKIP] ar_rmsnorm w={world} shape={rows}x{cols}: zero-copy libnccl OOP requires "
+                    "ALIEN_ML_PT_FORCE_DIRECT_NCCL=1 or ALIEN_ML_NCCL_LIB "
+                    "(set ALIEN_ML_PT_ALLOW_COPY_AR=1 to time copy+inplace fallback)",
+                    flush=True,
+                )
+            continue
+        # Out-of-place NCCL all_reduce(send -> recv) + in-place residual add + F.rms_norm,
+        # 10 distinct buffer tuples inside ONE CUDA Graph. Non-constant inputs verify FP32 parity.
         nbytes = rows * cols * 2
         idx = torch.arange(rows * cols, device=dev, dtype=torch.float32).reshape(rows, cols)
         inp_ref = (((idx % 17.0) - 8.0) * 0.125 + float(rank) * 0.25).to(torch.bfloat16)
