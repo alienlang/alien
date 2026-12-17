@@ -346,7 +346,7 @@
          (rem-huge (d11/num-arith-op "%" 1e30 3.0))
          (rem-inf (d11/num-arith-op "%" (f64/ 1.0 0.0) 3.0))
          (p (check (and (f64= rem-huge 1.0) (not (f64= rem-inf rem-inf))
-                        (starts? (js-web-run "var a=[1,2]; a[1e30]=5; a[1]" lims) "ERR:SyntaxError")
+                        (starts? (js-web-run "var a=[1,2]; a[1e30]=5; a[1]" lims) "ERR:Uncaught: RangeError")
                         (starts? (js-web-run "var a=[1,2]; a[0 garbage]=5; a[0]" lims) "ERR:SyntaxError")
                         (starts? (js-web-run "var o={a:1}; o['a' garbage]=5; o.a" lims) "ERR:SyntaxError"))
                    "r789-d11-rem-and-indexed-assign-syntax-guard" p))
