@@ -2438,6 +2438,11 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "DYN_SMEM opt-in requires a PTX kernel");
         return -1;
     }
+    if (is_ptx && st->cu.is_capturing) {
+        if (errcode) strcpy(errcode, "ERR_CAPTURE");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cannot load PTX during capture");
+        return -1;
+    }
 
     RtSha256 code_ctx;
     rt_sha256_init(&code_ctx);
