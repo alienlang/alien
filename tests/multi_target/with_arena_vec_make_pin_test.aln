@@ -1,82 +1,165 @@
-#!/usr/bin/env -S build/alien-run --lib-dir lib --caps all
-;; Verify with-arena + (vec-make n init) fast-path disassembly pins, -Os call-only lowering, and --gc-size 65536 soundness.
-;; 1. Compiles bench/awfy/fairness/StorageArena.aln to an x86-64 object (-O2 and -Os) and (when objdump is present) verifies:
-;;    - rt_b_vec_make is frameless (zero `push %rbp`) and gates arena-depth (%gs:0xffd8) behind heap-tag check,
-;;    - -O2 build-tree inline-allocates small immediate-init (vec-make n nil) with cold fallback to rt_b_vec_make,
-;;    - -Os build-tree keeps a single call to rt_b_vec_make without inlining the fill loop.
-;; 2. Compiles and runs tests/regress/with_arena_vec_make_fastpath.aln at -O2 and with --gc-size 65536.
+#!/usr/bin/env alien-run
+;; Disassembly & execution pin for with-arena + rt_b_vec_make immediate-init fast path
+;; and inline x86-64 / AArch64 small-n vec-make bump allocation with static fact elision.
+;; Pins:
+;;   1. x86-64 rt_b_vec_make stays frameless (no `push %rbp`) and gates `%gs:0xffd8` behind heap-tag check.
+;;   2. x86-64 & AArch64 -O2 StorageArena build-tree inline bump + static fact elision + cold rt_b_vec_make.
+;;   3. x86-64 & AArch64 -Os and --acr StorageArena build-tree keep call-only rt_b_vec_make lowering.
+;;   4. tests/regress/with_arena_vec_make_fastpath.aln passes at -O2, --gc-size 65536, --acr, and AArch64.
 
-;; Assert cond or return 1 with msg.
-(def- assert-ok ((cond bool) (msg str)) -> i64 !io
-  (if cond 0 (progn (print (cat "FAIL: " msg)) 1)))
+;; Execute `argv` via `sys-exec` and return `(exit-code . combined-stdout-stderr)`.
+(def- run-cmd ((argv list)) -> (pair i64 str) (!exec)
+  (let ((r (sys-exec argv "")))
+    (cons (nth 0 r) (cat (nth 1 r) (nth 2 r)))))
 
-;; Extract disassembly of one symbol from objdump output.
-(def- extract-sym-disasm ((txt str) (sym str)) -> str
+;; Print `[FAIL] msg` and return 1 when `cond` is false, else return 0.
+(def- assert-ok ((cond bool) (msg str)) -> i64 (!io)
+  (if cond 0 (progn (print (cat "[FAIL] " msg)) 1)))
+
+;; Extract the disassembly block starting at `<sym>:` up to the next blank line (or empty string if absent).
+(def- extract-sym-disasm ((dis str) (sym str)) -> str
   (let* ((hdr (cat "<" (cat sym ">:")))
-         (p0 (string-find txt hdr 0)))
+         (p0 (string-find dis hdr 0)))
     (if (fx< p0 0)
       ""
-      (let ((p1 (string-find txt "\n\n" p0)))
-        (if (fx< p1 0) (sub txt p0 (len txt)) (sub txt p0 p1))))))
+      (let* ((s1 (fx+ p0 (len hdr)))
+             (p1 (string-find dis "\n\n" s1)))
+        (if (fx< p1 0) (sub dis p0 (len dis)) (sub dis p0 p1))))))
 
-;; Run command, returning `(code . stdout+stderr)`.
-(def- run-cmd ((argv (list str))) -> (pair i64 str) (!exec !io)
-  (let ((r (sys-exec argv "")))
-    (cons (at r 0) (cat (at r 1) (at r 2)))))
+;; Best-effort removal of temporary files in `ps`.
+(def- cleanup-paths ((ps list)) -> i64 (!exec)
+  (progn (sys-exec (cons "rm" (cons "-f" ps)) "") 0))
 
-;; Remove temporary artifacts cleanly (ignoring missing files).
-(def- cleanup-paths ((ps (list str))) -> i64 (!fs !try)
-  (if (null ps)
-    0
-    (let ((_ (xa-try (lambda () (sys-unlink (car ps))))))
-      (cleanup-paths (cdr ps)))))
+;; Probe an existing disassembler binary `bin` for BFD format `bfd-fmt`: returns `(ok-rc . supports-fmt)`.
+(def- probe-objdump-fmt ((bin str) (bfd-fmt str)) -> (pair i64 bool) (!exec)
+  (let ((r (run-cmd (list bin "-i"))))
+    (if (not (fx= (car r) 0))
+      (cons 1 nil)
+      (cons 0 (fx>= (string-find (cdr r) bfd-fmt 0) 0)))))
 
-;; Entrypoint: pin rt_b_vec_make + build-tree disassembly (-O2 and -Os) and verify O2 & --gc-size 65536 runs.
-(def xa-cli-main () -> i64 (!exec !fs !io !try)
+;; Discover an absolute objdump executable supporting `bfd-fmt` from `cands`: returns `(err-rc . bin-or-empty)`.
+;; Distinguishes missing tools (err-rc=0, bin="") from broken probe exits (err-rc=1) without relying on `which`.
+(def- find-objdump-for ((cands list) (bfd-fmt str)) -> (pair i64 str) (!exec)
+  (if (null cands)
+    (cons 0 "")
+    (let* ((cand (car cands))
+           (exists-p (fx= (car (run-cmd (list "/usr/bin/test" "-x" cand))) 0)))
+      (if (not exists-p)
+        (find-objdump-for (cdr cands) bfd-fmt)
+        (let ((pr (probe-objdump-fmt cand bfd-fmt)))
+          (cond
+            ((not (fx= (car pr) 0)) (cons 1 cand))
+            ((cdr pr) (cons 0 cand))
+            (t (find-objdump-for (cdr cands) bfd-fmt))))))))
+
+;; Pin x86-64 disassembly: frameless rt_b_vec_make, gated %gs:0xffd8, -O2 inline bump + fact elision, -Os/--acr call-only.
+(def- pin-x64-disasm ((obj str) (obj-os str) (obj-acr str)) -> i64 (!exec !io)
+  (let ((fd (find-objdump-for (list "/usr/local/bin/objdump" "/usr/bin/objdump") "elf64-x86-64")))
+    (cond
+      ((not (fx= (car fd) 0)) (assert-ok nil (cat "x86-64 objdump -i probe failed: " (cdr fd))))
+      ((fx= (len (cdr fd)) 0)
+       (progn (print "[SKIP] x86-64 objdump unavailable; skipping x86-64 disassembly pin") 0))
+      (t
+       (let* ((od-bin (cdr fd))
+              (od-raw (run-cmd (list od-bin "-d" obj)))
+              (od-os-raw (run-cmd (list od-bin "-d" obj-os)))
+              (od-acr-raw (run-cmd (list od-bin "-d" obj-acr)))
+              (rt-d (extract-sym-disasm (cdr od-raw) "rt_b_vec_make"))
+              (bt-d (extract-sym-disasm (cdr od-raw) "xfn_lam_0"))
+              (bt-os (extract-sym-disasm (cdr od-os-raw) "xfn_lam_0"))
+              (bt-acr (extract-sym-disasm (cdr od-acr-raw) "xfn_lam_0"))
+              (has-rt (fx> (len rt-d) 0))
+              (frameless (fx< (string-find rt-d "push   %rbp" 0) 0))
+              (pos-tag (string-find rt-d "$0x6," 0))
+              (pos-arena (string-find rt-d "%gs:0xffd8" 0))
+              (arena-gated (and (fx>= pos-tag 0) (fx>= pos-arena 0) (fx< pos-tag pos-arena)))
+              (bt-has-bump (fx>= (string-find bt-d "$0x68," 0) 0))
+              (bt-has-slow (fx>= (string-find bt-d "<rt_b_vec_make>" 0) 0))
+              (bt-elided (and (fx< (string-find bt-d "test   $0x7,%dil" 0) 0)
+                              (fx< (string-find bt-d "cmp    $0x6,%rcx" 0) 0)))
+              (os-call-only (and (fx< (string-find bt-os "$0x68," 0) 0)
+                                 (fx>= (string-find bt-os "<rt_b_vec_make>" 0) 0)))
+              (acr-call-only (and (fx< (string-find bt-acr "$0x68," 0) 0)
+                                  (fx>= (string-find bt-acr "<rt_b_vec_make>" 0) 0))))
+         (fx+ (assert-ok (fx= (car od-raw) 0) "x86-64 objdump -O2 failed")
+           (fx+ (assert-ok (fx= (car od-os-raw) 0) "x86-64 objdump -Os failed")
+             (fx+ (assert-ok (fx= (car od-acr-raw) 0) "x86-64 objdump --acr failed")
+               (fx+ (assert-ok has-rt "rt_b_vec_make symbol missing")
+                 (fx+ (assert-ok frameless "rt_b_vec_make must stay frameless (no push %rbp)")
+                   (fx+ (assert-ok arena-gated "rt_b_vec_make must gate %gs:0xffd8 behind heap-tag check")
+                     (fx+ (assert-ok (and bt-has-bump bt-has-slow) "x86-64 -O2 build-tree must inline small vec-make bump with cold rt_b_vec_make fallback")
+                       (fx+ (assert-ok bt-elided "x86-64 -O2 build-tree must elide static fixnum/immediate tag checks")
+                         (fx+ (assert-ok os-call-only "x86-64 -Os build-tree must keep call-only rt_b_vec_make lowering")
+                           (assert-ok acr-call-only "x86-64 --acr build-tree must keep call-only rt_b_vec_make lowering")))))))))))))))
+
+;; Pin AArch64 disassembly: -O2 inline bump + static fact elision, -Os and --acr call-only.
+(def- pin-a64-disasm ((obj-a64 str) (obj-a64-os str) (obj-a64-acr str)) -> i64 (!exec !io)
+  (let ((fd (find-objdump-for (list "/usr/local/bin/objdump" "/usr/bin/objdump" "/usr/bin/aarch64-linux-gnu-objdump" "/usr/local/bin/aarch64-linux-gnu-objdump") "elf64-littleaarch64")))
+    (cond
+      ((not (fx= (car fd) 0)) (assert-ok nil (cat "aarch64 objdump -i probe failed: " (cdr fd))))
+      ((fx= (len (cdr fd)) 0)
+       (progn (print "[SKIP] aarch64 objdump unavailable; skipping aarch64 disassembly pin") 0))
+      (t
+       (let* ((od-bin (cdr fd))
+              (od-raw (run-cmd (list od-bin "-d" obj-a64)))
+              (od-os-raw (run-cmd (list od-bin "-d" obj-a64-os)))
+              (od-acr-raw (run-cmd (list od-bin "-d" obj-a64-acr)))
+              (bt-d (extract-sym-disasm (cdr od-raw) "xfn_lam_0"))
+              (bt-os (extract-sym-disasm (cdr od-os-raw) "xfn_lam_0"))
+              (bt-acr (extract-sym-disasm (cdr od-acr-raw) "xfn_lam_0"))
+              (bt-has-bump (and (fx>= (string-find bt-d "#0xc0" 0) 0)
+                                (fx>= (string-find bt-d "#0x68" 0) 0)
+                                (fx>= (string-find bt-d "<rt_b_vec_make>" 0) 0)))
+              (bt-elided (and (fx< (string-find bt-d "tst\tx0, #0x7" 0) 0)
+                              (fx< (string-find bt-d "cmp\tx2, #0x6" 0) 0)))
+              (os-call-only (and (fx< (string-find bt-os "#0x68" 0) 0)
+                                 (fx>= (string-find bt-os "<rt_b_vec_make>" 0) 0)))
+              (acr-call-only (and (fx< (string-find bt-acr "#0x68" 0) 0)
+                                  (fx>= (string-find bt-acr "<rt_b_vec_make>" 0) 0))))
+         (fx+ (assert-ok (fx= (car od-raw) 0) "aarch64 objdump -O2 failed")
+           (fx+ (assert-ok (fx= (car od-os-raw) 0) "aarch64 objdump -Os failed")
+             (fx+ (assert-ok (fx= (car od-acr-raw) 0) "aarch64 objdump --acr failed")
+               (fx+ (assert-ok bt-has-bump "aarch64 -O2 build-tree must inline small vec-make bump with cold rt_b_vec_make fallback")
+                 (fx+ (assert-ok bt-elided "aarch64 -O2 build-tree must elide static fixnum/immediate tag checks")
+                   (fx+ (assert-ok os-call-only "aarch64 -Os build-tree must keep call-only rt_b_vec_make lowering")
+                     (assert-ok acr-call-only "aarch64 --acr build-tree must keep call-only rt_b_vec_make lowering"))))))))))))
+
+;; Compile a single fixture with `argv`, cleaning `all-tmp` and raising an error on failure.
+(def- must-compile ((argv list) (label str) (all-tmp list)) -> i64 (!exec)
+  (let ((r (run-cmd argv)))
+    (if (fx= (car r) 0) 0 (progn (cleanup-paths all-tmp) (error (cat "FAIL compile " (cat label (cat ": " (cdr r)))))))))
+
+;; Entry point: compile x64/a64 objects + regression binaries, run disassembly pins and runtime checks.
+(def xa-cli-main () -> i64 (!exec !io)
   (let* ((pfx (cat "/tmp/alien_wam_" (str (sys-time-ns))))
          (obj (cat pfx "_o2.o"))
          (obj-os (cat pfx "_os.o"))
+         (obj-acr (cat pfx "_acr.o"))
+         (obj-a64 (cat pfx "_a64_o2.o"))
+         (obj-a64-os (cat pfx "_a64_os.o"))
+         (obj-a64-acr (cat pfx "_a64_acr.o"))
          (bin (cat pfx "_reg"))
          (bin-gc (cat pfx "_gc64k"))
          (bin-acr (cat pfx "_acr"))
          (bin-a64 (cat pfx "_a64"))
-         (all-tmp (list obj obj-os bin bin-gc bin-acr bin-a64))
-         (c1 (run-cmd (list "build/alien" "--target" "x86-64-linux" "-O2" "--file" "bench/awfy/fairness/StorageArena.aln" "--out-obj" obj)))
-         (_ (if (not (fx= (car c1) 0)) (progn (cleanup-paths all-tmp) (error (cat "FAIL compile -O2 obj: " (cdr c1)))) 0))
-         (c1s (run-cmd (list "build/alien" "--target" "x86-64-linux" "-Os" "--file" "bench/awfy/fairness/StorageArena.aln" "--out-obj" obj-os)))
-         (_ (if (not (fx= (car c1s) 0)) (progn (cleanup-paths all-tmp) (error (cat "FAIL compile -Os obj: " (cdr c1s)))) 0))
-         (od-i (run-cmd (list "objdump" "-i")))
-         (od-x64 (and (fx= (car od-i) 0) (fx>= (string-find (cdr od-i) "elf64-x86-64" 0) 0)))
-         (rc-od (if (not od-x64)
-                  (progn (print "[SKIP] x86-64 objdump unavailable; skipping disassembly pin") 0)
-                  (let* ((od-raw (run-cmd (list "objdump" "-d" obj)))
-                         (od-os-raw (run-cmd (list "objdump" "-d" obj-os)))
-                         (rt-d (extract-sym-disasm (cdr od-raw) "rt_b_vec_make"))
-                         (bt-d (extract-sym-disasm (cdr od-raw) "xfn_lam_0"))
-                         (bt-os (extract-sym-disasm (cdr od-os-raw) "xfn_lam_0"))
-                         (has-rt (fx> (len rt-d) 0))
-                         (frameless (fx< (string-find rt-d "push   %rbp" 0) 0))
-                         (pos-tag (string-find rt-d "$0x6," 0))
-                         (pos-arena (string-find rt-d "%gs:0xffd8" 0))
-                         (arena-gated (and (fx>= pos-tag 0) (fx>= pos-arena 0) (fx< pos-tag pos-arena)))
-                         (bt-has-bump (fx>= (string-find bt-d "$0x68," 0) 0))
-                         (bt-has-slow (fx>= (string-find bt-d "<rt_b_vec_make>" 0) 0))
-                         (os-call-only (and (fx< (string-find bt-os "$0x68," 0) 0)
-                                            (fx>= (string-find bt-os "<rt_b_vec_make>" 0) 0))))
-                    (fx+ (assert-ok (fx= (car od-raw) 0) "objdump -O2 failed")
-                      (fx+ (assert-ok (fx= (car od-os-raw) 0) "objdump -Os failed")
-                        (fx+ (assert-ok has-rt "rt_b_vec_make symbol missing")
-                          (fx+ (assert-ok frameless "rt_b_vec_make must stay frameless (no push %rbp)")
-                            (fx+ (assert-ok arena-gated "rt_b_vec_make must gate %gs:0xffd8 behind heap-tag check")
-                              (fx+ (assert-ok (and bt-has-bump bt-has-slow) "-O2 build-tree must inline small vec-make bump with cold rt_b_vec_make fallback")
-                                (assert-ok os-call-only "-Os build-tree must keep call-only rt_b_vec_make lowering"))))))))))
-         (c2 (run-cmd (list "build/alien" "-O2" "--file" "tests/regress/with_arena_vec_make_fastpath.aln" "--out-elf" bin)))
+         (all-tmp (list obj obj-os obj-acr obj-a64 obj-a64-os obj-a64-acr bin bin-gc bin-acr bin-a64))
+         (sa "bench/awfy/fairness/StorageArena.aln")
+         (_ (must-compile (list "build/alien" "--target" "x86-64-linux" "-O2" "--file" sa "--out-obj" obj) "x64 -O2" all-tmp))
+         (_ (must-compile (list "build/alien" "--target" "x86-64-linux" "-Os" "--file" sa "--out-obj" obj-os) "x64 -Os" all-tmp))
+         (_ (must-compile (list "build/alien" "--target" "x86-64-linux" "-O2" "--acr" "--file" sa "--out-obj" obj-acr) "x64 --acr" all-tmp))
+         (_ (must-compile (list "build/alien" "--target" "aarch64-linux" "-O2" "--file" sa "--out-obj" obj-a64) "a64 -O2" all-tmp))
+         (_ (must-compile (list "build/alien" "--target" "aarch64-linux" "-Os" "--file" sa "--out-obj" obj-a64-os) "a64 -Os" all-tmp))
+         (_ (must-compile (list "build/alien" "--target" "aarch64-linux" "-O2" "--acr" "--file" sa "--out-obj" obj-a64-acr) "a64 --acr" all-tmp))
+         (rc-x64 (pin-x64-disasm obj obj-os obj-acr))
+         (rc-a64 (pin-a64-disasm obj-a64 obj-a64-os obj-a64-acr))
+         (reg "tests/regress/with_arena_vec_make_fastpath.aln")
+         (c2 (run-cmd (list "build/alien" "-O2" "--file" reg "--out-elf" bin)))
          (r1 (if (fx= (car c2) 0) (run-cmd (list bin)) (cons 1 (cdr c2))))
-         (c3 (run-cmd (list "build/alien" "-O2" "--gc-size" "65536" "--file" "tests/regress/with_arena_vec_make_fastpath.aln" "--out-elf" bin-gc)))
+         (c3 (run-cmd (list "build/alien" "-O2" "--gc-size" "65536" "--file" reg "--out-elf" bin-gc)))
          (r2 (if (fx= (car c3) 0) (run-cmd (list bin-gc)) (cons 1 (cdr c3))))
-         (c3a (run-cmd (list "build/alien" "-O2" "--acr" "--file" "tests/regress/with_arena_vec_make_fastpath.aln" "--out-elf" bin-acr)))
+         (c3a (run-cmd (list "build/alien" "-O2" "--acr" "--file" reg "--out-elf" bin-acr)))
          (r2a (if (fx= (car c3a) 0) (run-cmd (list bin-acr)) (cons 1 (cdr c3a))))
-         (c4 (run-cmd (list "build/alien" "--target" "aarch64-linux" "-O2" "--file" "tests/regress/with_arena_vec_make_fastpath.aln" "--out-elf" bin-a64)))
+         (c4 (run-cmd (list "build/alien" "--target" "aarch64-linux" "-O2" "--file" reg "--out-elf" bin-a64)))
          (unm (run-cmd (list "uname" "-m")))
          (q-chk (run-cmd (list "which" "qemu-aarch64")))
          (a64-native (and (fx= (car unm) 0) (fx>= (string-find (cdr unm) "aarch64" 0) 0)))
@@ -87,11 +170,12 @@
                (t (progn (print "[SKIP] aarch64 runtime unavailable (no native aarch64 or qemu-aarch64); compile-only verified")
                          (cons 0 "PASS: a64-compile-only")))))
          (_ (cleanup-paths all-tmp))
-         (rc (fx+ rc-od
-               (fx+ (assert-ok (and (fx= (car r1) 0) (fx>= (string-find (cdr r1) "PASS:" 0) 0)) (cat "O2 regress failed: " (cdr r1)))
-                 (fx+ (assert-ok (and (fx= (car r2) 0) (fx>= (string-find (cdr r2) "PASS:" 0) 0)) (cat "gc64k regress failed: " (cdr r2)))
-                   (fx+ (assert-ok (and (fx= (car r2a) 0) (fx>= (string-find (cdr r2a) "PASS:" 0) 0)) (cat "acr regress failed: " (cdr r2a)))
-                     (assert-ok (and (fx= (car r3) 0) (fx>= (string-find (cdr r3) "PASS:" 0) 0)) (cat "aarch64 regress failed: " (cdr r3)))))))))
+         (rc (fx+ rc-x64
+               (fx+ rc-a64
+                 (fx+ (assert-ok (and (fx= (car r1) 0) (fx>= (string-find (cdr r1) "PASS:" 0) 0)) (cat "O2 regress failed: " (cdr r1)))
+                   (fx+ (assert-ok (and (fx= (car r2) 0) (fx>= (string-find (cdr r2) "PASS:" 0) 0)) (cat "gc64k regress failed: " (cdr r2)))
+                     (fx+ (assert-ok (and (fx= (car r2a) 0) (fx>= (string-find (cdr r2a) "PASS:" 0) 0)) (cat "acr regress failed: " (cdr r2a)))
+                       (assert-ok (and (fx= (car r3) 0) (fx>= (string-find (cdr r3) "PASS:" 0) 0)) (cat "aarch64 regress failed: " (cdr r3))))))))))
     (if (fx= rc 0)
-      (progn (print "[PASS] with_arena_vec_make_pin_test: frameless rt_b_vec_make + gated arena-depth + O2 inline bump + Os/ACR call-only + x64/gc64k/acr/a64 OK") 0)
+      (progn (print "[PASS] with_arena_vec_make_pin_test: x64+a64 inline bump + fact elision + Os/ACR call-only + frameless rt_b_vec_make OK") 0)
       1)))

@@ -2449,9 +2449,23 @@
                   (not (xa-be-a64-ir-has-op-p pp-cneg 'cset))
                   (xa-be-a64-ir-has-exact-op-p pp-ubw '(stur-w 0 1 32))
                   (not (xa-be-a64-ir-has-op-p pp-ubw 'ubfm))
-                  (xa-be-a64-ir-has-op-p pp-ubw-mv 'ubfm))))
+                  (xa-be-a64-ir-has-op-p pp-ubw-mv 'ubfm)
+                  (xa-be-a64-selftest-cold-vecmake-ok))))
     (if ok
       t
       (error (cat "a64 opt-codegen selftest failed: "
                (format-sexp (list 'm8 ir-m8 'mm1 ir-mm1 'm3 ir-m3 'rv ir-rv 'ven ven-ok 'rot rot-ir
                                   'ubf p-ubf 'm17 p-m17 'epi p-epi 'xq p-xq 'cneg pp-cneg 'ubw pp-ubw 'mv pp-ubw-mv)))))))
+
+;; Pin that an AArch64 flag-256 cold-safepoint `call.rt rt_b_vec_make` with an empty save plan stays call-only.
+(def- xa-be-a64-selftest-cold-vecmake-ok ()
+  (let* ((fn (car (xa-air-mod-funcs
+                    (xa-air-parse
+                      "(module cold_vmk (func cold_vmk ((n val) (v0 val)) -> (val) (attrs (effects read write alloc hp trap)) (block entry ((n val) (v0 val)) (jump (slow))) (block slow () (attrs cold) (= (r val) (call.rt (sym rt_b_vec_make) n v0)) (ret r))))"))))
+         (cm (xa-cmod-new))
+         (mf (xa-be-a64-air-fn-to-mir-ex fn (map) cm nil nil nil))
+         (fl (xa-air-ra-minst-flags (vec-ref (vec-ref (vec-ref (xa-air-ra-mfn-blks mf) 1) 4) 0)))
+         (ir (car (xa-be-a64-compile-fn fn (map) (map) cm))))
+    (and (not (fx= (fxand fl 256) 0))
+         (xa-be-a64-ir-has-exact-op-p ir '(bl "rt_b_vec_make"))
+         (not (xa-be-a64-ir-has-exact-op-p ir '(add-i 3 3 104))))))
