@@ -183,8 +183,48 @@
                                     "(export-c \"g\" g ((n i64)) -> i64)") "\n"))
          (mr-js "const fs=require('fs');const ex=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2])),{}).exports;const r0=ex.g(0n);let tr=false;try{ex.g(3n);}catch(_){tr=true;}if(r0!==5n||!tr)process.exit(1);console.log('trapped=true');")
          (a7 (run-audit-case "fixret_mutrec_o1" "-O1" mr-src (list "--lib" "--wasm-embedded") mr-js has-node))
-         (a8 (run-audit-case "fixret_mutrec_o2" "-O2" mr-src (list "--lib" "--wasm-embedded") mr-js has-node)))
-    (if (and (fx= a1 0) (fx= a2 0) (fx= a3 0) (fx= a4 0) (fx= a5 0) (fx= a6 0) (fx= a7 0) (fx= a8 0)) 0 1)))
+         (a8 (run-audit-case "fixret_mutrec_o2" "-O2" mr-src (list "--lib" "--wasm-embedded") mr-js has-node))
+         (a9 (run-audit-case "arena_vec_make_gc_stress" "-O2"
+               (string-join (list "(def- ar-work ((n i64)) -> i64"
+                                  "  (with-arena"
+                                  "    (let* ((v0 (vec-make 0 9)) (v1 (vec-make 1 n)) (v2 (vec-make 2 nil)) (v3 (vec-make 3 (fx+ n 1)))"
+                                  "           (v4 (vec-make 4 (fx+ n 2))) (v7 (vec-make 7 (fx+ n 3))) (v30 (vec-make 30 (fx+ n 4)))"
+                                  "           (hv (vec-make 5 (cons n (cat \"a\" (str n)))))"
+                                  "           (hp (vec-ref hv 4)))"
+                                  "      (if (and (fx= (len v0) 0) (null (vec-ref v2 1)) (equal (cdr hp) (cat \"a\" (str n))))"
+                                  "        (fx+ (fx+ (vec-ref v1 0) (vec-ref v3 2)) (fx+ (fx+ (vec-ref v4 3) (vec-ref v7 6)) (fx+ (vec-ref v30 29) (car hp)))) -1))))"
+                                  "(export-c \"ar_work\" ar-work ((n i64)) -> i64)") "\n")
+               (list "--lib" "--wasm-embedded")
+               "const fs=require('fs');const ex=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2])),{}).exports;const r0=ex.ar_work(10n);ex.alien_wasm_gc_stress(1);const r1=ex.ar_work(10n);if(r0!==70n||r1!==70n)process.exit(1);console.log('r0='+r0+' r1='+r1);"
+               has-node))
+         (a10 (run-audit-case "small_obj_gc_copy" "-O2"
+                (string-join (list "(def- churn ((k i64) (acc any)) -> any (if (fx<= k 0) acc (churn (fx- k 1) (cons (vec k (fx+ k 1)) acc))))"
+                                   "(def- sum-v ((v (vec i64)) (i i64) (acc i64)) -> i64 (if (fx>= i (len v)) acc (sum-v v (fx+ i 1) (fx+ acc (vec-ref v i)))))"
+                                   "(def xa-cli-main () -> i64"
+                                   "  (let* ((f 3.5) (p (cons 11 22)) (v0 (vec-make 0 0)) (v1 (vec-make 1 3)) (v2 (vec-make 2 4))"
+                                   "         (v3 (vec-make 3 5)) (v4 (vec-make 4 6)) (v5 (vec-make 5 7)) (v9 (vec-make 9 8))"
+                                   "         (v10 (vec-make 10 9)) (v30 (vec-make 30 2))"
+                                   "         (_ (churn 8000 nil))"
+                                   "         (tot (fx+ (fx+ (car p) (cdr p)) (fx+ (fx+ (sum-v v1 0 0) (sum-v v2 0 0))"
+                                   "                (fx+ (fx+ (sum-v v3 0 0) (sum-v v4 0 0)) (fx+ (fx+ (sum-v v5 0 0) (sum-v v9 0 0))"
+                                   "                  (fx+ (sum-v v10 0 0) (sum-v v30 0 0))))))))"
+                                   "    (if (and (f64= f 3.5) (fx= (len v0) 0) (fx= tot 340)) 0 1)))") "\n")
+                (list "--wasm-embedded")
+                "const fs=require('fs');const ex=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2])),{}).exports;if(ex.main()!==0)process.exit(1);console.log('copy_ok=1');"
+                has-node))
+         (a11 (run-audit-case "large_nursery_lazy_old" "-O2"
+                (string-join (list "(def- mk-keep ((n i64) (acc any)) -> any (if (fx<= n 0) acc (mk-keep (fx- n 1) (cons n acc))))"
+                                   "(def- burn ((k i64) (acc i64)) -> i64 (if (fx<= k 0) acc (let ((v (vec-make 16 k))) (burn (fx- k 1) (fx+ acc (vec-ref v 0))))))"
+                                   "(def- sum-lst ((xs any) (acc i64)) -> i64 (if (null xs) acc (sum-lst (cdr xs) (fx+ acc (car xs)))))"
+                                   "(def xa-cli-main () -> i64"
+                                   "  (let* ((kept (mk-keep 2000 nil))"
+                                   "         (b (burn 80000 0))"
+                                   "         (s (sum-lst kept 0)))"
+                                   "    (if (and (fx= s 2001000) (fx> b 0)) 0 1)))") "\n")
+                (list "--wasm-embedded" "--gc-size" "6291456" "--wasm-max-pages" "136")
+                "const fs=require('fs');const ex=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2])),{}).exports;if(ex.main()!==0)process.exit(1);const p=ex.memory.buffer.byteLength>>16;if(p>128)process.exit(1);console.log('pages='+p);"
+                has-node)))
+    (if (and (fx= a1 0) (fx= a2 0) (fx= a3 0) (fx= a4 0) (fx= a5 0) (fx= a6 0) (fx= a7 0) (fx= a8 0) (fx= a9 0) (fx= a10 0) (fx= a11 0)) 0 1)))
 
 (def xa-cli-main () -> i64 (!io !fs-ro !fs-rw !exec !try)
   (let* ((has-node (fx= (at (sh/exec-cmd (list "node" "-v") "") 0) 0))
