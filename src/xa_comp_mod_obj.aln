@@ -150,7 +150,7 @@
     (xa-append-fast ir-refs (xa-obj-rt-extra-roots-opts lib-p has-ffi-p exact-ffi-p bclo-flbls))))
 
 ;; Option-taking `xa-obj-rt-roots-for` accepting exact scanned IR `rt_*` refs and `f64-p` (`t` on x86-64, `nil` on AArch64).
-(def- xa-obj-rt-roots-for-opts (cmod lib-p has-ffi-p exact-ffi-p f64-p ir-refs bclo-flbls)
+(def xa-obj-rt-roots-for-opts (cmod lib-p has-ffi-p exact-ffi-p f64-p ir-refs bclo-flbls)
   (xa-obj-rt-roots-for-opts-qs cmod lib-p has-ffi-p exact-ffi-p f64-p nil ir-refs bclo-flbls))
 
 ;; Build the set of legitimate external symbols of a relocatable object: every libc/libSystem symbol the runtime
@@ -658,7 +658,7 @@
         (xa-obj-a64-ir-rt-refs (cdr forms) seen acc)))))
 
 ;; Collect distinct `rt_*` symbol references across a list of AArch64 IR lists.
-(def- xa-obj-a64-irs-rt-refs (irs seen acc)
+(def xa-obj-a64-irs-rt-refs (irs seen acc)
   (if (null irs)
     acc
     (let ((r (xa-obj-a64-ir-rt-refs (car irs) seen acc)))
@@ -1329,7 +1329,7 @@
 ;; Shaker roots for a JIT host object: the JIT CLI entry points, every `rt_jit_symtab` candidate and the target of
 ;; every builtin closure (all `rt_clo_*` are emitted), so JIT-compiled units, which link against the host runtime by
 ;; name, find the full runtime, matching the `--out-elf` JIT build.
-(def- xa-obj-a64-jit-roots (uses-jit-p roots)
+(def xa-obj-a64-jit-roots (uses-jit-p roots)
   (if uses-jit-p
     (let ((bclo-tbl (xa-air-rt-bclo-table)))
       (cons "rt_sandbox_worker_main"
@@ -1344,7 +1344,7 @@
 
 ;; `rt_jit_symtab` entries for a JIT host object: every JIT candidate symbol defined by the runtime trampolines, runtime
 ;; code, runtime data or .bss (the `--out-elf` rule), or nil for non-JIT objects, which keep the empty `(0, 0)` table.
-(def- xa-obj-a64-jit-syms (uses-jit-p rt-lbl-map tramp-ir rt-irs rt-data0)
+(def xa-obj-a64-jit-syms (uses-jit-p rt-lbl-map tramp-ir rt-irs rt-data0)
   (if uses-jit-p
     (let ((def-lbls (->> (put (map) "xa_bss_base" t)
                       (xa-obj-a64-label-set tramp-ir)
@@ -1802,15 +1802,16 @@
                        (mattrs (list "target-independent")))
                   (xa-air-ok (xa-air-mk-mod "module" (cdr (cdr mr)) fns mattrs)))))))))))
 
-;; `xa-obj-prep-lmod` with explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for `--` CLI fallback).
-(def xa-obj-prep-lmod-fpc (forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash fp-contract) (!io !fs-ro !try !jit)
+;; `xa-obj-prep-lmod` with explicit `--fp-contract` override and optional pre-built `cmod0-pre` (avoids double prep on fallback).
+(def- xa-obj-prep-lmod-fpc-pre (forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash fp-contract cmod0-pre) (!io !fs-ro !try !jit)
   (let* ((fs-p (and (pairp o2) (eq (car o2) 'fs)))
          (o2-real (if fs-p (cdr o2) o2))
          (o0-p (eq o2-real 'o0))
-         (mt-opts (xa-mt-opts-mk-cli td t lib-p pfx minos sdk (xa-be-a64-cli-lse-p)))
-         (cmod0a (xa-xao-cmod-fp-contract-mode
-                   (xa-air-prep-cmod-mt-stash forms caps-str shk (if o0-p nil o2-real) contracts tc-mode mt-opts allow-stash)
-                   fp-contract))
+         (cmod0a (if (not (null cmod0-pre)) cmod0-pre
+                   (let ((mt-opts (xa-mt-opts-mk-cli td t lib-p pfx minos sdk (xa-be-a64-cli-lse-p))))
+                     (xa-xao-cmod-fp-contract-mode
+                       (xa-air-prep-cmod-mt-stash forms caps-str shk (if o0-p nil o2-real) contracts tc-mode mt-opts allow-stash)
+                       fp-contract))))
          (wdbg (if (and (xa-tgt-wasm-p td) (not (null (nth 8 td)))) (get (nth 8 td) "dbg") nil))
          (odbg (if (and (pairp td) (not (xa-tgt-wasm-p td))) (nth 8 td) nil))
          (dctx (cond ((not (null wdbg)) (xa-dws-ctx (nth 1 wdbg)))
@@ -1858,6 +1859,10 @@
          (cmod0b (xa-cmod-upd cmod0 :data lam-dacc))
          (cmod0p (xa-air-preintern-data-loop (xa-air-mod-data lmod) cmod0b)))
     (list cmod0p lmod top-fn fn-lbl-map data-map exps exts)))
+
+;; `xa-obj-prep-lmod` with explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for `--` CLI fallback).
+(def xa-obj-prep-lmod-fpc (forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash fp-contract) (!io !fs-ro !try !jit)
+  (xa-obj-prep-lmod-fpc-pre forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash fp-contract nil))
 
 ;; Build an O(1) lookup set of lowercase user function names in `fns`.
 (def- xa-obj-wc-fn-set (fns m)
@@ -2249,12 +2254,16 @@
                   (error "Target error: --emit-modulemap requires --emit-header <path>")
                   t))
          (pfx (if (stringp lib-pfx) lib-pfx ""))
-         (prep (xa-obj-prep-lmod-fpc forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash fp-contract))
-         (ffi (if has-hdr (cons (nth 5 prep) (nth 6 prep)) nil))
-         (fs-p (xa-air-v-has-attr-p (xa-air-mod-attrs (nth 1 prep)) "freestanding"))
+         (fr (xa-be-a64-obj-try-fused forms td lib-p (or has-hdr has-mm) pfx minos sdk caps-str shk o2 contracts tc-mode nursery-bytes allow-stash check-p fp-contract))
+         (fused-p (and (pairp fr) (eq (car fr) 'ok)))
+         (prep (if fused-p nil
+                 (xa-obj-prep-lmod-fpc-pre forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash fp-contract
+                   (if (and (pairp fr) (eq (car fr) 'cmod)) (cdr fr) nil))))
+         (ffi (if (and has-hdr (not (null prep))) (cons (nth 5 prep) (nth 6 prep)) nil))
+         (fs-p (and (not (null prep)) (xa-air-v-has-attr-p (xa-air-mod-attrs (nth 1 prep)) "freestanding")))
          (has-eb (and (xa-ffi-tgt-has-eb-host-p td) (not fs-p)))
-         (_verify (if check-p (xa-air-m4b-verify-user (nth 1 prep)) t))
-         (obj-bytes (xa-obj-finish-isa prep td lib-p pfx minos sdk nursery-bytes check-p shk))
+         (_verify (if (and check-p (not (null prep))) (xa-air-m4b-verify-user (nth 1 prep)) t))
+         (obj-bytes (if fused-p (cdr fr) (xa-obj-finish-isa prep td lib-p pfx minos sdk nursery-bytes check-p shk)))
          (hdr-text (if has-hdr (xa-ffi-emit-header-for-tgt-opts (car ffi) (cdr ffi) pfx td has-eb) nil))
          (mm-text (if has-mm
                     (xa-ffi-emit-modulemap (xa-obj-modmap-name pfx hdr-path)

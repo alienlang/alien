@@ -2295,7 +2295,7 @@
         (xa-be-a64-shift-sdefs (cdr sdefs) cvbase (put gtbl nm (cons vaddr t)))))))
 
 ;; Place all parallel-compiled packed code chunks contiguously starting at `code-off` and build the global symbol table.
-(def- xa-be-a64-shift-chunks-loop (chunks pos vbase gtbl rev-placed)
+(def xa-be-a64-shift-chunks-loop (chunks pos vbase gtbl rev-placed)
   (if (null chunks)
     (list pos gtbl (reverse rev-placed))
     (let* ((ch (car chunks))
@@ -2308,7 +2308,7 @@
       (xa-be-a64-shift-chunks-loop (cdr chunks) (+ pos cpos) vbase gtbl1 (cons (list pvec rels cvbase) rev-placed)))))
 
 ;; Fail closed when a `'qs-chk` guard relocation was not immediately paired with its static quote load.
-(def- xa-be-a64-qs-chk-unpaired (prev-qs)
+(def xa-be-a64-qs-chk-unpaired (prev-qs)
   (if (not (null prev-qs))
     (error (cat "xa-be-a64-resolve-rels: unpaired qs-chk guard for: " (str (cdr prev-qs))))
     nil))
