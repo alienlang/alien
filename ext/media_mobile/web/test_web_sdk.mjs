@@ -7,6 +7,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   AMM_OK,
   AMM_ERR_INVALID_ARG,
@@ -111,16 +112,29 @@ function injectJpegExif(jpegBytes, ori) {
   return out;
 }
 
-// Helper to verify exact export allowlist & 0 imports.
+// Helper to verify exact export allowlist, export kinds, alien_gc_stats signature & 0 imports.
 function testModuleSurface(bytes, expectedList, expectedProfile) {
   const mod = new WebAssembly.Module(bytes);
   assert.equal(WebAssembly.Module.imports(mod).length, 0, 'must have 0 Wasm imports');
-  const got = WebAssembly.Module.exports(mod).map((e) => e.name).sort();
+  const exps = WebAssembly.Module.exports(mod);
+  for (const ex of exps) {
+    const wantKind = ex.name === 'memory' ? 'memory' : 'function';
+    assert.equal(ex.kind, wantKind, `export ${ex.name} must have kind ${wantKind}`);
+  }
+  const got = exps.map((e) => e.name).sort();
   const want = [...expectedList].sort();
   assert.deepEqual(got, want, `export allowlist mismatch for profile ${expectedProfile}`);
   const inst = new WebAssembly.Instance(mod, {});
   assert.equal(Number(inst.exports.alien_lib_init()), 0);
   assert.equal(Number(inst.exports.amm_profile_level()), expectedProfile);
+  // Independently pin alien_gc_stats(out_ptr: i32) -> i32 signature & live bounds behavior
+  assert.equal(typeof inst.exports.alien_gc_stats, 'function');
+  assert.equal(inst.exports.alien_gc_stats.length, 1, 'alien_gc_stats must take 1 i32 arg');
+  const stPtr = Number(inst.exports.alien_wasm_alloc(128)) >>> 0;
+  const stRc = inst.exports.alien_gc_stats(stPtr);
+  assert.equal(typeof stRc, 'number', 'alien_gc_stats must return i32');
+  assert.equal(stRc, 0, 'alien_gc_stats must succeed on valid 128-byte buffer');
+  assert.notEqual(inst.exports.alien_gc_stats(0), 0, 'alien_gc_stats must reject null ptr');
   return inst;
 }
 
@@ -513,9 +527,41 @@ assert.ok(jpegFixture.length > 20 && jpegFixture[0] === 0xff && jpegFixture[1] =
       'camera_grade live OOB must fail closed with 0 trap sentinel',
     );
     assert.equal(
-      e.amm_wasm_last_error_copy(oobPtr, 2n),
+      e.amm_wasm_last_error_copy(outPtr, 0n),
       0n,
-      'last_error_copy live OOB must fail closed with 0 trap sentinel',
+      'last_error_copy valid 0-cap copy must return 0n (distinct from -8n trap sentinel)',
+    );
+    assert.equal(
+      e.amm_wasm_last_error_copy(oobPtr, 2n),
+      BigInt(-AMM_ERR_TRAPPED),
+      'last_error_copy live OOB must fail closed with -8n trap sentinel',
+    );
+  }
+
+  // 2h-decode. Raw decode-profile live OOB trap checks (ensures decode Wasm carries explicit :on-error sentinels)
+  {
+    const dInst = new WebAssembly.Instance(new WebAssembly.Module(decodeBytes), {});
+    const de = dInst.exports;
+    assert.equal(Number(de.alien_lib_init()), 0);
+    const dLim = Number(de.alien_wasm_alloc(56)) >>> 0;
+    const dMeta = Number(de.alien_wasm_alloc(24)) >>> 0;
+    const dOut = Number(de.alien_wasm_alloc(1024)) >>> 0;
+    new Uint8Array(de.memory.buffer, dLim, 56).set(encodeWireLimits());
+    const dOob = de.memory.buffer.byteLength - 1;
+    // Empty error after init returns 0n; valid 0-cap returns 0n; live OOB returns -8n.
+    assert.equal(de.amm_wasm_last_error_copy(dOut, 64n), 0n, 'decode empty last_error_copy must return 0n');
+    assert.equal(de.amm_wasm_last_error_copy(dOut, 0n), 0n, 'decode 0-cap last_error_copy must return 0n');
+    assert.equal(de.amm_wasm_exif_orient(dOob, 2n), 0n, 'decode exif_orient live OOB must return 0n');
+    new Uint8Array(de.memory.buffer, dMeta, 24).fill(0x77);
+    assert.equal(de.amm_wasm_decode(dOob, 2n, dLim, dOut, 1024n, dMeta), 0n, 'decode live OOB must return 0n');
+    assert.ok(
+      new Uint8Array(de.memory.buffer, dMeta, 24).every((b) => b === 0x77),
+      'decode live OOB must perform ZERO writes to meta_ptr',
+    );
+    assert.equal(
+      de.amm_wasm_last_error_copy(dOob, 2n),
+      BigInt(-AMM_ERR_TRAPPED),
+      'decode last_error_copy live OOB must return -8n trap sentinel',
     );
   }
 
@@ -1312,7 +1358,114 @@ assert.ok(jpegFixture.length > 20 && jpegFixture[0] === 0xff && jpegFixture[1] =
       (err) => err instanceof AlienMediaError && err.code === AMM_ERR_PROFILE_DISABLED,
     );
     mW12.dispose();
+
+    // Negative test 1: pre-alien_gc_stats 26-export W12 module must fail closed
+    const preGcFnNames = fnNames.filter((nm) => nm !== 'alien_gc_stats');
+    const preGcFuncTypes = preGcFnNames.map((nm) =>
+      nm === 'amm_profile_level' || nm === 'alien_lib_thread_trim'
+        ? 1
+        : nm === 'alien_wasm_alloc'
+          ? 2
+          : 0,
+    );
+    const preGcFuncSec = sec(3, [...encUleb(preGcFuncTypes.length), ...preGcFuncTypes]);
+    const preGcExpBody = [...encUleb(preGcFnNames.length + 1)];
+    const memNameB = [...'memory'].map((c) => c.charCodeAt(0));
+    preGcExpBody.push(...encUleb(memNameB.length), ...memNameB, 0x02, 0x00);
+    for (let i = 0; i < preGcFnNames.length; i++) {
+      const nb = [...preGcFnNames[i]].map((c) => c.charCodeAt(0));
+      preGcExpBody.push(...encUleb(nb.length), ...nb, 0x00, ...encUleb(i));
+    }
+    const preGcBodies = preGcFnNames.map((nm) => {
+      if (nm === 'amm_profile_level') return [4, 0, 0x42, 0x01, 0x0b];
+      if (nm === 'alien_lib_thread_trim') return [4, 0, 0x42, 0x00, 0x0b];
+      if (nm === 'alien_wasm_alloc') return [4, 0, 0x41, 0x00, 0x0b];
+      return [4, 0, 0x41, 0x00, 0x0b];
+    });
+    const preGcBytes = new Uint8Array([
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+      ...typeSec, ...preGcFuncSec, ...memSec, ...globSec,
+      ...sec(7, preGcExpBody), ...sec(10, [...encUleb(preGcBodies.length), ...preGcBodies.flat()]),
+    ]);
+    assert.throws(
+      () => new AlienMediaWasm(preGcBytes, { expectedProfile: 1 }),
+      (err) => err instanceof AlienMediaError && err.code === AMM_ERR_INVALID_ARG,
+      'pre-alien_gc_stats 26-export W12 binary must fail closed',
+    );
+
+    // Negative test 2: wrong export kind (alien_gc_stats exported as memory instead of function) must fail closed
+    const badKindExpBody = [...encUleb(fnNames.length + 1)];
+    badKindExpBody.push(...encUleb(memNameB.length), ...memNameB, 0x02, 0x00);
+    for (let i = 0; i < fnNames.length; i++) {
+      const nb = [...fnNames[i]].map((c) => c.charCodeAt(0));
+      const kindByte = fnNames[i] === 'alien_gc_stats' ? 0x02 : 0x00;
+      const idx = fnNames[i] === 'alien_gc_stats' ? 0 : i;
+      badKindExpBody.push(...encUleb(nb.length), ...nb, kindByte, ...encUleb(idx));
+    }
+    const badKindBytes = new Uint8Array([
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+      ...typeSec, ...funcSec, ...memSec, ...globSec,
+      ...sec(7, badKindExpBody), ...codeSec,
+    ]);
+    assert.throws(
+      () => new AlienMediaWasm(badKindBytes, { expectedProfile: 1 }),
+      (err) => err instanceof AlienMediaError && err.code === AMM_ERR_INVALID_ARG,
+      'wrong export kind for alien_gc_stats must fail closed',
+    );
+
+    // Negative test 3: O(1) length reject on huge export list (2000 exports) without sorting
+    const manyCount = 2000;
+    const manyTypeSec = sec(1, [1, 0x60, 0, 0]);
+    const manyFuncSec = sec(3, [1, 0]);
+    const manyExpBody = [...encUleb(manyCount)];
+    for (let i = 0; i < manyCount; i++) {
+      const nm = `x${i}`;
+      const nb = [...nm].map((c) => c.charCodeAt(0));
+      manyExpBody.push(...encUleb(nb.length), ...nb, 0x00, 0x00);
+    }
+    const manyCodeSec = sec(10, [1, 2, 0, 0x0b]);
+    const manyBytes = new Uint8Array([
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+      ...manyTypeSec, ...manyFuncSec, ...sec(7, manyExpBody), ...manyCodeSec,
+    ]);
+    assert.throws(
+      () => new AlienMediaWasm(manyBytes),
+      (err) => err instanceof AlienMediaError && err.code === AMM_ERR_INVALID_ARG,
+      'oversized export list must fail closed in O(1)',
+    );
   }
+}
+
+// Source-level :on-error contract lint across all 4 lib/media_ffi_* files (prevents silent drift under --strict-c-abi).
+{
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+  const ffiFiles = [
+    'lib/media_ffi_decode_wasm.aln',
+    'lib/media_ffi_full_wasm.aln',
+    'lib/media_ffi_decode_native.aln',
+    'lib/media_ffi_full_native.aln',
+  ];
+  let checked = 0;
+  for (const rel of ffiFiles) {
+    const abs = path.join(repoRoot, rel);
+    if (!fs.existsSync(abs)) continue;
+    const src = fs.readFileSync(abs, 'utf8');
+    const declRe = /\(export-c\s+"(amm_[^"]+)"[\s\S]*?->\s+i64([^)]*)\)/g;
+    let m;
+    while ((m = declRe.exec(src)) !== null) {
+      const name = m[1];
+      const tail = m[2].trim();
+      checked++;
+      if (name === 'amm_profile_level' || name === 'amm_wasm_last_error_len') {
+        assert.equal(tail, '', `${rel}: ${name} must omit :on-error (uses strict -1 default)`);
+      } else if (name === 'amm_wasm_last_error_copy') {
+        assert.equal(tail, ':on-error -8', `${rel}: ${name} must declare :on-error -8`);
+      } else {
+        assert.equal(tail, ':on-error 0', `${rel}: ${name} must declare :on-error 0`);
+      }
+    }
+  }
+  assert.equal(checked, 28, `expected 28 amm_* export-c declarations across 4 FFI files, got ${checked}`);
 }
 
 // Verify frozen format constants 1..7
