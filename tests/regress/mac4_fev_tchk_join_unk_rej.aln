@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Direct host macro evaluator must preserve `unk` when joining polymorphic lambda parameters with concrete types.
+(def- hs ((v str)) -> i64 (len v))
+
+;; Helper passing the result of a polymorphic `or` lambda to a `str` sink in a dead branch.
+(def- bad ((xs (list i64)) (b bool)) -> i64
+  (if (fx= (len xs) 999) (let ((f (lambda (a) (or a b)))) (hs (f 1))) 0))
+
+;; Macro invoking `bad`.
+(defmacro m () (list 'quote (bad nil t)))
+
+;; Entry point.
+(def main () (m))

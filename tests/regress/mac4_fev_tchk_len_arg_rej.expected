@@ -1,0 +1,1 @@
+COMPILE-ERROR: Type error in bad: argument to len expected str, vec, map, slice, or list, got i64

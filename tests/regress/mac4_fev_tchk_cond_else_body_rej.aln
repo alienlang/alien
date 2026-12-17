@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Direct host macro evaluator must join the body type of the first `else` default `cond` clause.
+(def- hl ((ys list)) -> i64 (len ys))
+
+;; Helper passing `(cond (else 1))` to a list-taking helper in a dead branch.
+(def- bad ((xs (list i64))) -> i64
+  (if (fx= (len xs) 999) (hl (cond (else 1))) 0))
+
+;; Macro invoking `bad`.
+(defmacro m () (bad nil))
+
+;; Entry point.
+(def main () (m))

@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Direct host macro evaluator must preserve `qunk` taint across branch joins.
+(def- bad ((xs (list i64)) (b bool) (s str)) -> i64
+  (if (fx= (len xs) 999) (fx+ (if b (car `(,s ,s)) "t") 1) 0))
+
+;; Macro invoking `bad`.
+(defmacro m () (list 'quote (bad nil t "a")))
+
+;; Entry point.
+(def main () (m))
