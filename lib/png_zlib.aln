@@ -290,6 +290,20 @@
     (InfCDynOk (si i64) (pos i64) (bb i64) (bc i64) (lt i64-vec) (dt i64-vec))
     (InfCDynErr (msg str)))
 
+  ;; Returns true iff at least need payload bytes remain across buffered bytes acc and unread slices from (si, pos).
+  (def- slices-has-at-least? ((cx CCtx) (si i64) (pos i64) (acc i64) (need i64)) -> bool
+    (cond
+      ((fx>= acc need) t)
+      ((fx>= si (cctx-ns cx)) nil)
+      (t (let* ((e (i64-vec-ref (cctx-ends cx) si))
+                (d (fx- e pos))
+                (acc1 (if (fx> d 0) (fx+ acc d) acc))
+                (nsi (fx+ si 1)))
+           (cond
+             ((fx>= acc1 need) t)
+             ((fx>= nsi (cctx-ns cx)) nil)
+             (t (slices-has-at-least? cx nsi (i64-vec-ref (cctx-starts cx) nsi) acc1 need)))))))
+
   ;; Reads stored block header straight out of the aligned bit buffer; returns (values status si pos bb bc ln).
   ;; status: 0=ok, 1=truncated, 2=invalid length, 3=output limit.
   (def- infc-stored-hdr ((src str) (cx CCtx) (si i64) (pos i64) (bb i64) (bc i64) (olen i64) (lim i64))
@@ -306,6 +320,7 @@
                 (c2 (fx- c1 32)))
             (cond
               ((not (fx= ln (fxxor nl 65535))) (values 2 s1 p1 b2 c2 0))
+              ((not (slices-has-at-least? cx s1 p1 (fxshr c2 3) ln)) (values 1 s1 p1 b2 c2 0))
               ((fx> (fx+ olen ln) lim) (values 3 s1 p1 b2 c2 0))
               (t (values 0 s1 p1 b2 c2 ln))))))))
 
@@ -347,7 +362,7 @@
   (def- infc-match-err ((code i64)) -> InfCRes
     (cond
       ((fx= code 1) (InfCFail "deflate: invalid literal/length code"))
-      ((fx= code 2) (InfCFail "deflate: truncated input"))
+      ((fx= code 2) (InfCFail "deflate: unexpected end of stream"))
       ((fx= code 3) (InfCFail "deflate: invalid distance code"))
       ((fx= code 4) (InfCFail "deflate: invalid distance too far back"))
       (t (InfCFail "deflate: output exceeds limit"))))
@@ -356,7 +371,7 @@
   (def- infc-dyn ((src str) (cx CCtx) (si i64) (pos i64) (bb i64) (bc i64)) -> InfCDyn
     (bind ((s1 i64) (p1 i64) (b1 i64) (c1 i64)) (refill-s src cx si pos bb bc)
       (if (fx< c1 14)
-        (InfCDynErr "deflate: truncated input")
+        (InfCDynErr "deflate: unexpected end of stream")
         (let ((nlen (fx+ (fxand b1 31) 257))
               (ndist (fx+ (fxand (fxshr b1 5) 31) 1))
               (ncl (fx+ (fxand (fxshr b1 10) 15) 4)))
@@ -373,7 +388,7 @@
         ((HOk ct) (infc-lens src cx si pos bb bc nlen ndist ct (i64-vec-make (fx+ nlen ndist) 0) 0)))
       (bind ((s1 i64) (p1 i64) (b1 i64) (c1 i64)) (refill-s src cx si pos bb bc)
         (if (fx< c1 3)
-          (InfCDynErr "deflate: truncated input")
+          (InfCDynErr "deflate: unexpected end of stream")
           (infc-cl src cx s1 p1 (fxshr b1 3) (fx- c1 3) nlen ndist ncl (fx+ i 1)
                    (i64-vec-set cl (vec-ref (cl-order) i) (fxand b1 7)))))))
 
@@ -386,7 +401,7 @@
         (let* ((e (hd-sym ct 127 b1))
                (l (fxand e 15)))
           (if (or (fx< e 0) (fx> l c1))
-            (InfCDynErr "deflate: truncated input")
+            (InfCDynErr "deflate: unexpected end of stream")
             (let ((sym (fxshr e 4))
                   (b2 (fxshr b1 l))
                   (c2 (fx- c1 l)))
@@ -396,7 +411,7 @@
                        (rep (fx+ (if (fx= sym 18) 11 3) (fxand b2 (fx- (fxshl 1 xb) 1))))
                        (v (cond ((fx> sym 16) 0) ((fx= i 0) -1) (t (i64-vec-ref lens (fx- i 1))))))
                   (cond
-                    ((fx> xb c2) (InfCDynErr "deflate: truncated input"))
+                    ((fx> xb c2) (InfCDynErr "deflate: unexpected end of stream"))
                     ((or (fx< v 0) (fx> (fx+ i rep) (fx+ nlen ndist))) (InfCDynErr "deflate: invalid code length repeat"))
                     (t (infc-lens src cx s1 p1 (fxshr b2 xb) (fx- c2 xb) nlen ndist ct
                                   (fill-lens lens i rep v) (fx+ i rep))))))))))))
@@ -424,7 +439,7 @@
       ((fx= mode 0)
        (bind ((s1 i64) (p1 i64) (b1 i64) (c1 i64)) (refill-s src cx si pos bb bc)
          (if (fx< c1 3)
-           (InfCFail "deflate: truncated input")
+           (InfCFail "deflate: unexpected end of stream")
            (let ((bfin (fx= (fxand b1 1) 1)) (ty (fxand (fxshr b1 1) 3))
                  (b2 (fxshr b1 3)) (c2 (fx- c1 3)))
              (cond
@@ -433,7 +448,7 @@
                       (infc-stored-hdr src cx s1 p1 b2 c2 olen lim)
                   (if (fx= st 0)
                     (infc-codes src s2 p2 b3 c3 pg cx done olen adler lim 1 ln lt dt bfin)
-                    (InfCFail (cond ((fx= st 1) "deflate: truncated input")
+                    (InfCFail (cond ((fx= st 1) "deflate: unexpected end of stream")
                                     ((fx= st 2) "deflate: invalid stored block lengths")
                                     (t "deflate: output exceeds limit"))))))
                ((fx= ty 1)
@@ -458,7 +473,7 @@
               (bind (cx2 d2 ad1) (infc-roll (freeze-u8 (u8-vec-set pg 32767 bv)) cx done adler)
                 (infc-codes src si pos nb nc (u8-vec-make 32768 0) cx2 d2 (fx+ olen 1) ad1 lim 1 (fx- rem 1) lt dt fin))
               (infc-codes src si pos nb nc (u8-vec-set pg po bv) cx done (fx+ olen 1) adler lim 1 (fx- rem 1) lt dt fin))))
-         ((fx>= si (cctx-ns cx)) (InfCFail "deflate: truncated input"))
+         ((fx>= si (cctx-ns cx)) (InfCFail "deflate: unexpected end of stream"))
          (t (let* ((e (i64-vec-ref (cctx-ends cx) si)) (avail (fx- e pos)))
               (if (fx<= avail 0)
                 (let* ((nsi (fx+ si 1))
@@ -475,7 +490,7 @@
          (let* ((e (hd-sym lt 1023 b1)) (l (fxand e 15)))
            (cond
              ((fx< e 0) (InfCFail "deflate: invalid literal/length code"))
-             ((fx> l c1) (InfCFail "deflate: truncated input"))
+             ((fx> l c1) (InfCFail "deflate: unexpected end of stream"))
              (t (let ((sym (fxshr e 4)) (b2 (fxshr b1 l)) (c2 (fx- c1 l)))
                   (cond
                     ((fx< sym 256)
@@ -823,7 +838,7 @@
     (let ((left (hb-left c 1 1)))
       (if (and (fx>= left 0) (or (fx= left 0) (fx<= (hb-maxlen c 15) 1))) left -1)))
 
-  ;; Outcome of direct-to-u8-vec R5 inflate attempt (falls back cleanly to deflate/zlib-decompress-range on R5Fallback).
+  ;; Outcome of direct-to-u8-vec R5 inflate attempt (falls back cleanly to internal chunked inflate on R5InfFallback).
   (data R5InfRes
     (R5InfOk (out u8-vec))
     (R5InfFallback))
@@ -1665,14 +1680,6 @@
       (res/Err "")
       (zlib-inflate-stream-core src slices tot-idat w h 1 ptab 4 pn (fx* h (fx* w 4)) 65536)))
 
-  ;; Copies chunked 32 KiB u8-vec pages into a single flat affine !u8-vec (used on <= 64 MiB fallback).
-  (def- chunks-to-u8 ((chunks (vec u8-vec)) (ci i64) (n i64) (off i64) (dst !u8-vec)) -> !u8-vec
-    (if (fx>= ci n)
-      dst
-      (let* ((pg (vec-ref chunks ci))
-             (plen (u8-vec-len pg)))
-        (chunks-to-u8 chunks (fx+ ci 1) n (fx+ off plen) (u8-vec-copy dst off pg 0 plen)))))
-
   ;; Inflates a single contiguous zlib range s[st..en) on the one-shot <= 64 MiB path (R5 direct with internal chunked fallback).
   (def- zlib-inflate-oneshot ((s str) (st i64) (en i64) (expected i64)) -> (res/Result PngInflated str)
     (match (zlib-inflate-u8-r5 s st en expected)
@@ -1683,11 +1690,7 @@
          ((res/Ok inf)
           (match inf
             ((PngInfChunks olen chunks)
-             (let ((nc (vec-len chunks)))
-               (cond
-                 ((fx= nc 0) (res/Ok (PngInfU8 (u8-vec-make 0 0) 0)))
-                 ((fx= nc 1) (res/Ok (PngInfU8 (vec-ref chunks 0) olen)))
-                 (t (res/Ok (PngInfU8 (freeze-u8 (chunks-to-u8 chunks 0 nc 0 (u8-vec-make olen 0))) olen))))))
+             (res/Ok (PngInfStr (chunks-to-str chunks 0 (vec-len chunks) (strbuf-new olen)))))
             (_ (res/Ok inf))))))))
 
   ;; Parameterized IDAT slice inflater (enforces range/total/expected checks before routing and packed-span cap on large path).
@@ -1711,8 +1714,8 @@
             (t (zlib-inflate-slices-large-with src slices ne expected span-cap))))))))
 
   ;; Inflates single or multi-IDAT PNG zlib stream across slice spans bounded strictly by expected bytes.
-  ;; Uses one-shot R5 inflate (falling back to deflate/zlib-decompress-range) when both combined IDAT and
-  ;; expected output fit in <= 64 MiB, or 32 KiB u8-vec chunked inflate across slices when either exceeds 64 MiB.
+  ;; Uses one-shot R5 inflate with internal 32 KiB chunked fallback when both combined IDAT and expected
+  ;; output fit in <= 64 MiB, or 32 KiB u8-vec chunked inflate across slices when either exceeds 64 MiB.
   (def zlib-inflate-png-slices ((src str) (slices (list (pair i64 i64))) (tot-idat i64)
                                 (expected i64)) -> (res/Result PngInflated str)
     (zlib-inflate-png-slices-with src slices tot-idat expected 67108864 33554432))
@@ -1728,7 +1731,7 @@
        (zlib-inflate-oneshot src start end expected))
       (t (zlib-inflate-png-slices src (list (cons start end)) (fx- end start) expected))))
 
-  ;; Reassembles inflated chunks into a flat string for small self-check verification.
+  ;; Reassembles inflated 32 KiB u8-vec chunks into a flat string (used by <= 64 MiB fallback and selftest).
   (def- chunks-to-str ((chunks (vec u8-vec)) (ci i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= ci n)
       (strbuf-to-str sb)
