@@ -1121,14 +1121,122 @@
         (xat-ms-check-all root want (cdr srcs))
         (cat rel " (" (cdr (car srcs)) "): " d)))))
 
-;; Extract the substring of `txt` for `(routine "<rname>" ...` up to the next `(routine "` or EOF.
+;; Advance past ASCII whitespace (' ', '\t', '\n', '\r') and `;` line comments starting at index `i` in `s[i..n)`.
+(def- xat-r2-skip-ws-cmt (s i n)
+  (if (fx>= i n)
+    n
+    (let ((c (byte s i)))
+      (cond
+        ((or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13))
+         (xat-r2-skip-ws-cmt s (fx+ i 1) n))
+        ((fx= c 59)
+         (let ((nl (bytes-find-byte s (fx+ i 1) 10)))
+           (if (fx< nl 0) n (xat-r2-skip-ws-cmt s (fx+ nl 1) n))))
+        (t i)))))
+
+;; Advance past a delimited literal (`"` = 34 or `|` = 124) starting at `pos` (after opening delim), respecting `\` escapes.
+(def- xat-r2-skip-delim (txt pos n delim)
+  (if (fx>= pos n)
+    n
+    (let ((c (byte txt pos)))
+      (cond
+        ((fx= c 92) (xat-r2-skip-delim txt (fx+ pos 2) n delim))
+        ((fx= c delim) (fx+ pos 1))
+        (t (xat-r2-skip-delim txt (fx+ pos 1) n delim))))))
+
+;; Skip a `|...|` bar-quoted symbol starting at opening `|` index `pos`, plus any immediately adjacent `|...|` symbols.
+(def- xat-r2-skip-bars (txt pos n)
+  (let ((nxt (xat-r2-skip-delim txt (fx+ pos 1) n 124)))
+    (if (and (fx< nxt n) (fx= (byte txt nxt) 124))
+      (xat-r2-skip-bars txt nxt n)
+      nxt)))
+
+;; True when a `|` byte at index `i` begins a `|...|` bar-quoted symbol (matching xa-std-parse-lisp / stage0_vm.c:
+;; start of text, after whitespace or a single-byte reader delimiter, or after `,@` unquote-splicing).
+(def- xat-r2-bar-start-p (s i)
+  (or (fx= i 0)
+      (let ((p (byte s (fx- i 1))))
+        (or (fx= p 32) (fx= p 9) (fx= p 10) (fx= p 13)
+            (fx= p 40) (fx= p 41) (fx= p 34) (fx= p 39)
+            (fx= p 96) (fx= p 44) (fx= p 59)
+            (and (fx= p 64) (fx>= i 2) (fx= (byte s (fx- i 2)) 44))))))
+
+;; Find the next `(` at or after `pos` in `txt[pos..n)` outside `;...\n` comments, `"..."` strings, and `|...|` bar symbols.
+(def- xat-r2-next-code-lp (txt pos n)
+  (if (fx>= pos n)
+    -1
+    (let ((c (byte txt pos)))
+      (cond
+        ((fx= c 40) pos)
+        ((fx= c 59)
+         (let ((nl (bytes-find-byte txt (fx+ pos 1) 10)))
+           (if (fx< nl 0) -1 (xat-r2-next-code-lp txt (fx+ nl 1) n))))
+        ((fx= c 34)
+         (xat-r2-next-code-lp txt (xat-r2-skip-delim txt (fx+ pos 1) n 34) n))
+        ((and (fx= c 124) (xat-r2-bar-start-p txt pos))
+         (xat-r2-next-code-lp txt (xat-r2-skip-bars txt pos n) n))
+        (t (xat-r2-next-code-lp txt (fx+ pos 1) n))))))
+
+;; Strip `;...\n` line comments and replace `|...|` bar-quoted symbols with `" _ "` outside `"..."` strings
+;; from `s[i..n)` so neither comments nor bar symbols can spoof markers or glue adjacent tokens together.
+(def- xat-r2-strip-cmt-loop (s i n seg acc)
+  (if (fx>= i n)
+    (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+      (string-join (reverse acc2) ""))
+    (let ((c (byte s i)))
+      (cond
+        ((fx= c 34) (xat-r2-strip-cmt-loop s (xat-r2-skip-delim s (fx+ i 1) n 34) n seg acc))
+        ((and (fx= c 124) (xat-r2-bar-start-p s i))
+         (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc))
+               (nxt (xat-r2-skip-bars s i n)))
+           (xat-r2-strip-cmt-loop s nxt n nxt (cons " _ " acc2))))
+        ((fx= c 59)
+         (let* ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc))
+                (nl (bytes-find-byte s (fx+ i 1) 10)))
+           (if (fx< nl 0)
+             (string-join (reverse acc2) "")
+             (xat-r2-strip-cmt-loop s nl n nl acc2))))
+        (t (xat-r2-strip-cmt-loop s (fx+ i 1) n seg acc))))))
+
+;; Find the earliest `(\s*(routine|parse-s)\s+"` header at or after `pos` in `txt` outside `;` comments and strings,
+;; optionally matching `rname` when non-nil. Returns `(cons start after-header)` or `nil`.
+(def- xat-r2-find-routine-hdr (txt pos n rname)
+  (let ((lp (xat-r2-next-code-lp txt pos n)))
+    (if (fx< lp 0)
+      nil
+      (let* ((k0 (xat-r2-skip-ws-cmt txt (fx+ lp 1) n))
+             (kw-end (fx+ k0 7))
+             (is-kw (and (fx< kw-end n)
+                         (or (string-eq-at txt k0 "routine")
+                             (string-eq-at txt k0 "parse-s"))
+                         (let ((b (byte txt kw-end)))
+                           (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 59) (fx= b 34))))))
+        (if (not is-kw)
+          (xat-r2-find-routine-hdr txt (fx+ lp 1) n rname)
+          (let ((q0 (xat-r2-skip-ws-cmt txt kw-end n)))
+            (cond
+              ((or (fx>= q0 n) (not (fx= (byte txt q0) 34)))
+               (xat-r2-find-routine-hdr txt (fx+ lp 1) n rname))
+              ((null rname) (cons lp (fx+ q0 1)))
+              (t
+               (let* ((rn (len rname))
+                      (q1 (fx+ (fx+ q0 1) rn)))
+                 (if (and (fx< q1 n)
+                          (string-eq-at txt (fx+ q0 1) rname)
+                          (fx= (byte txt q1) 34))
+                   (cons lp (fx+ q1 1))
+                   (xat-r2-find-routine-hdr txt (fx+ lp 1) n rname)))))))))))
+
+;; Extract the comment-stripped substring of `txt` for `(\s*(routine|parse-s)\s+"<rname>" ...` up to the earliest
+;; subsequent `(\s*(routine|parse-s)\s+"` boundary (or EOF), so a routine slice never swallows a neighbor shell or comment.
 (def- xat-r2-routine-slice (txt rname)
-  (let* ((needle (cat "(routine \"" (cat rname "\"")))
-         (s (string-find txt needle 0)))
-    (if (fx< s 0)
+  (let* ((n (len txt))
+         (st (xat-r2-find-routine-hdr txt 0 n rname)))
+    (if (null st)
       ""
-      (let ((e (string-find txt "(routine \"" (fx+ s (len needle)))))
-        (if (fx< e 0) (sub txt s (len txt)) (sub txt s e))))))
+      (let* ((nx (xat-r2-find-routine-hdr txt (cdr st) n nil))
+             (raw (if (null nx) (sub txt (car st) n) (sub txt (car st) (car nx)))))
+        (xat-r2-strip-cmt-loop raw 0 (len raw) 0 nil)))))
 
 ;; Parse a non-negative decimal integer starting at index `i` in `s`, returning `(val . next-i)` or `nil`.
 (def- xat-r2-parse-nat (s i acc any)
@@ -1141,16 +1249,46 @@
         (any (cons acc i))
         (t nil)))))
 
-;; Scan all `(+ tc <N>)` raw offsets in `txt` and fail if any 8-byte access overlaps TC+73728..73759.
+;; Advance past ASCII whitespace (' ', '\t', '\n', '\r') and two-char string-literal whitespace escapes
+;; (`\n`, `\r`, `\t`) starting at index `i` in `s[i..n)`.
+(def- xat-r2-skip-ws (s i n)
+  (if (fx>= i n)
+    i
+    (let ((c (byte s i)))
+      (cond
+        ((or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13))
+         (xat-r2-skip-ws s (fx+ i 1) n))
+        ((and (fx= c 92) (fx< (fx+ i 1) n)
+              (let ((c1 (byte s (fx+ i 1))))
+                (or (fx= c1 110) (fx= c1 114) (fx= c1 116))))
+         (xat-r2-skip-ws s (fx+ i 2) n))
+        (t i)))))
+
+;; Scan all `(\s*+\s+tc\s+<N>)` raw offsets (tolerating whitespace/newlines and `\n`/`\r`/`\t` string escapes)
+;; and fail on overlap with TC+73728..73759.
 (def- xat-r2-scan-raw-tc-offs (rel txt pos)
-  (let ((hit (string-find txt "(+ tc " pos)))
+  (let ((hit (bytes-find-byte txt pos 40)))
     (if (fx< hit 0)
       nil
-      (let* ((p0 (fx+ hit 6))
-             (pr (xat-r2-parse-nat txt p0 0 nil)))
-        (if (and (not (null pr)) (fx>= (car pr) 73721) (fx<= (car pr) 73759))
-          (cat rel ": raw (+ tc " (cat (str (car pr)) ") overlaps TC+73728..73759 (ext-bytes slots)"))
-          (xat-r2-scan-raw-tc-offs rel txt p0))))))
+      (let* ((n (len txt))
+             (p0 (xat-r2-skip-ws txt (fx+ hit 1) n))
+             (err (if (and (fx< p0 n) (fx= (byte txt p0) 43))
+                    (let* ((p1 (fx+ p0 1))
+                           (p2 (xat-r2-skip-ws txt p1 n)))
+                      (if (and (fx> p2 p1)
+                               (fx<= (fx+ p2 3) n)
+                               (fx= (byte txt p2) 116)
+                               (fx= (byte txt (fx+ p2 1)) 99))
+                        (let ((p3 (xat-r2-skip-ws txt (fx+ p2 2) n)))
+                          (if (fx> p3 (fx+ p2 2))
+                            (let ((pr (xat-r2-parse-nat txt p3 0 nil)))
+                              (if (and (not (null pr)) (fx>= (car pr) 73721) (fx<= (car pr) 73759))
+                                (cat rel ": raw (+ tc " (cat (str (car pr)) ") overlaps TC+73728..73759 (ext-bytes slots)"))
+                                nil))
+                            nil))
+                        nil))
+                    nil)))
+        (if (null err) (xat-r2-scan-raw-tc-offs rel txt (fx+ hit 1)) err)))))
 
 ;; Check one file for stale pre-R2 bitmasks and (optionally) forbidden raw `(+ tc N)` overlaps.
 (def- xat-r2-kind64-check-file (root rel chk-tc) !fs-ro
@@ -1209,22 +1347,67 @@
                  "src/xa_air_rt_w1_data_hamt_a.aln" "src/xa_air_rt_w1_data_poly.aln")
            t)))))
 
+;; Pure self-check pinning reader-accurate `|...|` bar-symbol boundaries and comment/bar stripping.
+(def- xat-r2-selfcheck ()
+  (let* ((s-audit "(routine \"r\" ((audit@| i64 0) (|ignored (== sub 64) x| i64 0)) (== sub 65))")
+         (s-qbar "(routine \"r\" ((q@|x i64)) (== sub 65))\n; | (== sub 64)\n(parse-s \"n\" () () () \"(== sub 64)\")")
+         (s-glue "(routine \"r\" () (== |foo|sub 64))")
+         (s-hdr "'|(routine \"r\" (== sub 64))| (routine \"r\" () (== sub 65))")
+         (s-adj "|a||(routine \"r\" (== sub 64))|")
+         (s-unqs ",@|(routine \"r\" (== sub 64))|")
+         (t-adj "(== |a||(== sub 64)| 65)")
+         (t-unqs "(== ,@|(== sub 64)| 65)")
+         (s-dbl "(routine \"r\" ((a||b i64 0)) (== sub 64))")
+         (s-ok "(routine \"r\" ((a||b i64 0) (q@|x i64 0) (audit@| i64 0) (pa|ram i64 0)) (== sub 64))")
+         (r-audit (xat-r2-routine-slice s-audit "r"))
+         (r-qbar (xat-r2-routine-slice s-qbar "r"))
+         (r-glue (xat-r2-routine-slice s-glue "r"))
+         (r-hdr (xat-r2-routine-slice s-hdr "r"))
+         (r-dbl (xat-r2-routine-slice s-dbl "r")))
+    (xat-first-err
+      (list
+        (if (not (xat-r2-bar-start-p "@|" 1))
+          nil "r2-lint selfcheck: leading @| falsely treated as bar start")
+        (if (and (fx> (len r-audit) 0) (not (xat-contains r-audit "(== sub 64)")))
+          nil "r2-lint selfcheck: bare @| spoofed bar-quoted marker")
+        (if (and (fx> (len r-qbar) 0) (not (xat-contains r-qbar "(== sub 64)")))
+          nil "r2-lint selfcheck: bare @| swallowed comment or next shell boundary")
+        (if (and (fx> (len r-glue) 0) (not (xat-contains r-glue "(== sub 64)")))
+          nil "r2-lint selfcheck: stripped bar symbol glued neighbors into (== sub 64)")
+        (if (and (fx> (len r-hdr) 0) (not (xat-contains r-hdr "(== sub 64)")))
+          nil "r2-lint selfcheck: quoted bar symbol spoofed routine header")
+        (if (fx= (xat-r2-next-code-lp s-adj 0 (len s-adj)) -1)
+          nil "r2-lint selfcheck: adjacent |a||b| bar symbols not skipped")
+        (if (fx= (xat-r2-next-code-lp s-unqs 0 (len s-unqs)) -1)
+          nil "r2-lint selfcheck: ,@|...| bar symbol not skipped")
+        (if (not (xat-contains (xat-r2-strip-cmt-loop t-adj 0 (len t-adj) 0 nil) "(== sub 64)"))
+          nil "r2-lint selfcheck: adjacent |a||b| leaked marker in strip-cmt")
+        (if (not (xat-contains (xat-r2-strip-cmt-loop t-unqs 0 (len t-unqs) 0 nil) "(== sub 64)"))
+          nil "r2-lint selfcheck: ,@|...| leaked marker in strip-cmt")
+        (if (and (xat-contains r-dbl "a||b") (xat-contains r-dbl "(== sub 64)"))
+          nil "r2-lint selfcheck: bare a||b broke routine slice")
+        (if (xat-contains (xat-r2-routine-slice s-ok "r") "(== sub 64)")
+          nil "r2-lint selfcheck: bare mid-atom | symbols broke valid marker")))))
+
 ;; Combined Phase 0 R2 lint returning nil on success or an error message.
 (def xat-phase0-r2-lint (root) !fs-ro
-  (let ((rerr (xat-r2-check-routines root
-                (list (list "src/xa_air_rt_core.aln" "rt_gc_scan_obj" "38306088")
-                      (list "src/xa_air_rt_w1_sys_gc_b.aln" "rt_w1s_gc_scan_obj_2gen" "(== sub 64)")
-                      (list "src/xa_air_rt_w1_sys_gc.aln" "rt_w1s_evac_slots" "(== sub 64)")
-                      (list "src/xa_air_rt_w1_sys_gc.aln" "rt_w1s_remset_ptr_obj_p" "(== sub 64)")
-                      (list "src/xa_air_rt_w1_sys_gc_b.aln" "rt_w1s_gc_scan_obj_minor" "(== sub 64)")
-                      (list "src/xa_air_rt_w1_sys_gc_b.aln" "rt_w1s_freeze_copy_nolock" "577282362")
-                      (list "src/xa_air_rt_w1_sys_gc_b.aln" "rt_w1s_fwd_obj" "38306088")
-                      (list "src/xa_air_rt_w2_par_tcp.aln" "rt_w2p_xf_fields" "(== sub 64)")
-                      (list "src/xa_air_rt_w2_par_tcp.aln" "rt_w2p_xf_reloc_range" "(== sub 64)")
-                      (list "src/xa_air_rt_w2_sb_iso.aln" "rt_w2s_jev_rec" "(== sub 64)")
-                      (list "src/xa_air_rt_w2_sb.aln" "rt_w2s_iso_enc_val" "(== sub 64)")
-                      (list "src/xa_air_rt_w1_data_siv.aln" "rt_ext_bytes_prescan_no_host_chk" "(== sub 64)")))))
-    (if (null rerr) (xat-r2-tc-overlap-check root) rerr)))
+  (let ((sc (xat-r2-selfcheck)))
+    (if (not (null sc))
+      sc
+      (let ((rerr (xat-r2-check-routines root
+                    (list (list "src/xa_air_rt_core.aln" "rt_gc_scan_obj" "38306088")
+                          (list "src/xa_air_rt_w1_sys_gc_b.aln" "rt_w1s_gc_scan_obj_2gen" "(== sub 64)")
+                          (list "src/xa_air_rt_w1_sys_gc.aln" "rt_w1s_evac_slots" "(== sub 64)")
+                          (list "src/xa_air_rt_w1_sys_gc.aln" "rt_w1s_remset_ptr_obj_p" "(== sub 64)")
+                          (list "src/xa_air_rt_w1_sys_gc_b.aln" "rt_w1s_gc_scan_obj_minor" "(== sub 64)")
+                          (list "src/xa_air_rt_w1_sys_gc_b.aln" "rt_w1s_freeze_copy_nolock" "577282362")
+                          (list "src/xa_air_rt_w1_sys_gc_b.aln" "rt_w1s_fwd_obj" "38306088")
+                          (list "src/xa_air_rt_w2_par_tcp.aln" "rt_w2p_xf_fields" "(== sub 64)")
+                          (list "src/xa_air_rt_w2_par_tcp.aln" "rt_w2p_xf_reloc_range" "(== sub 64)")
+                          (list "src/xa_air_rt_w2_sb_iso.aln" "rt_w2s_jev_rec" "(== sub 64)")
+                          (list "src/xa_air_rt_w2_sb.aln" "rt_w2s_iso_enc_val" "(== sub 64)")
+                          (list "src/xa_air_rt_w1_data_siv.aln" "rt_ext_bytes_prescan_no_host_chk" "(== sub 64)")))))
+        (if (null rerr) (xat-r2-tc-overlap-check root) rerr)))))
 
 ;; True when non-comment line txt[pos..end) contains a bare (non-`$(...)`/`${...}`) occurrence of `var-name`.
 ;; Only lines whose first non-whitespace byte is `#` are treated as comments, so mid-line `\#$(eval ...)` is scanned.

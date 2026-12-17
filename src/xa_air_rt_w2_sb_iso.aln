@@ -29,111 +29,45 @@
 ;; Compact Wave 2 sandbox guard routines (part 1).
 (def- xa-air-rt-w2s-guard-g-1 ()
   '(
-    (routine "rt_sb_unlock_locks" ((msg val))
-      ->
-      nil
-      (attrs noguard)
-      ($x8
-        (tc (tc-load base) locks (load i64 (i64->ptr (+ tc 432)) 0))
-        ($x12 locks
-          (progn
-            ($x12 (and locks 1) ($x48 (sym-addr "rt_perm_lock") 0 0))
-            ($x12 (and locks 2) ($x48 (sym-addr "rt_sym_lock") 0 0))
-            ($x12 (and locks 4) ($x48 (sym-addr "rt_pool_l0_lock") 0 0))
-            ($x12 (and locks 8) ($x48 (sym-addr "rt_pool_l1_lock") 0 0))
-            ($x12 (and locks 16) ($x48 (sym-addr "rt_ux_fd_lock") 0 0))
-            ($x12 (and locks 32) ($x48 (sym-addr "rt_pool_fut_lock") 0 0))
-            ($x12 (and locks 64) ($x48 (sym-addr "rt_peer_lock") 0 0))))
-        ($x45 (+ tc 432) 0 0)
-        ($x45 (+ tc 440) 0 0)
-        ($x45 (+ tc 448) 0 0)
-        ($x45 (+ tc 456) 0 0)
-        ($x45 (+ tc 464) 0 0)
-        ($x45 (+ tc 472) 0 0)
-        ($x45 (+ tc 496) 0 0)
-        ($x45 (+ tc 504) 0 0)
-        ($x45 (+ tc 63400) 0 0)
-        ($x45 (+ tc 65528) 0 0)
-        ($x9
-          (jht ($x6 (+ tc 69728) 0) jhsz ($x6 (+ tc 69736) 0))
-          ($x45 (+ tc 69728) 0 0)
-          ($x45 (+ tc 69736) 0 0)
-          ($x50 (+ tc 69744) 0 (nil))
-          ($x12 jht (sys-void munmap jht jhsz)))
-        (tc-store is-major 0)
-        (tc-store mv-count 0)
-        (let ((mv ptr (i64->ptr (+ tc 232))))
-          (store val mv 0 (nil))
-          (store val mv 8 (nil))
-          (store val mv 16 (nil))
-          (store val mv 24 (nil)))
-        (if (== (tc-load sandbox) 3)
-          ($x9 (stop_node ($x6 (+ tc 63408) 0))
-            (while (== 1 1)
-              (let
-                ((node i64 (load i64 (i64->ptr (+ tc 400)) 0)))
-                (if (or (== node 0) (== node stop_node)) (break))
-                (if (!= (load i64 (i64->ptr (+ node 33554352)) 0) 1) (break))
-                ($x45 (+ tc 280) 0 ($x6 (+ node 33554360) 0))
-                ($x45 (+ tc 288) 0 ($x6 (+ node 33554368) 0))
-                ($x45 (+ tc 296) 0 (load i64 (i64->ptr (+ node 33554376)) 0))
-                ($x45 (+ tc 304) 0 ($x6 (+ node 33554384) 0))
-                ($x45 (+ tc 480) 0 ($x6 (+ node 33554392) 0))
-                ($x45 (+ tc 488) 0 ($x6 (+ node 33554400) 0))
-                ($x9
-                  (nxt (load i64 (i64->ptr (+ node 33554424)) 0))
-                  ($x45 (+ tc 400) 0 nxt)
-                  (sys-void munmap node 33554432))))))
-        ($x9
-          (maddr ($x6 (+ tc 88) 0) msz ($x6 (+ tc 312) 0))
-          ($x12 maddr
-            (progn ($x45 (+ tc 88) 0 0)
-              ($x45 (+ tc 312) 0 0)
-              (sys-void munmap maddr msz))))
-        ($x9
-          (ebuf ($x6 (+ tc 65504) 0) esz ($x6 (+ tc 65512) 0))
-          ($x45 (+ tc 65504) 0 0)
-          ($x45 (+ tc 65512) 0 0)
-          ($x12 ebuf (sys-void munmap ebuf esz)))
-        ($x9 (fdp1 ($x6 (+ tc 65520) 0))
-          ($x12 fdp1 (progn ($x45 (+ tc 65520) 0 0) (sys-void close (- fdp1 1)))))
-        ($x9
-          (pjob ($x6 (+ tc 69656) 0)
-            pmbytes
-            ($x6 (+ tc 69664) 0)
-            pout
-            ($x6 (+ tc 69672) 0)
-            pcnt
-            ($x6 (+ tc 69680) 0)
-            pidx
-            ($x6 (+ tc 69688) 0))
-          ($x45 (+ tc 69656) 0 0)
-          ($x45 (+ tc 69664) 0 0)
-          ($x45 (+ tc 69672) 0 0)
-          ($x45 (+ tc 69680) 0 0)
-          ($x45 (+ tc 69688) 0 0)
-          ($x12 pout
-            ($x9 (i pidx)
-              (while (< i pcnt)
-                ($x9 (e (loadx i64 (i64->ptr pout) i 8 0))
-                  (if (or (== (and e 7) 1) (== (and e 7) 3)) (call-void "rt_w2p_msg_free" (and e -8))))
-                (set! i (+ i 1)))))
-          (if (and (!= pjob 0) (!= pmbytes 0)) (sys-void munmap pjob pmbytes)))
-        ($x9
-          (fblk (load i64 (i64->ptr (+ tc 69696)) 0))
-          ($x45 (+ tc 69696) 0 0)
-          (while (!= fblk 0)
-            ($x9
-              (nxt_fblk ($x6 fblk 72) fenv ($x6 fblk 32))
-              ($x45 fblk 72 0)
-              ($x12 fenv (progn ($x45 fblk 32 0) (call-void "rt_w2p_msg_free" fenv)))
-              (let-mv ((fenc i64) (fok i64))
-                (call "rt_w2p_pool_try_enc" msg 1)
-                ($x48 fblk 40 fenc))
-              ($x48 fblk 0 3)
-              (sys-void futex fblk 129 2147483647 0 0 0)
-              (call-void "rt_w2p_fut_release_blk" fblk)
-              (set! fblk nxt_fblk))))))))
+    (parse-s "rt_sb_unlock_locks" ((msg val)) nil (attrs noguard)
+      "(routine \"rt_sb_unlock_locks\" ((msg val)) -> () (attrs noguard) ($x8
+      (tc (tc-load base) locks (load i64 (i64->ptr (+ tc 432)) 0)) ($x12 locks (progn
+      ($x12 (and locks 1) ($x48 (sym-addr \"rt_perm_lock\") 0 0))
+      ($x12 (and locks 2) ($x48 (sym-addr \"rt_sym_lock\") 0 0))
+      ($x12 (and locks 4) ($x48 (sym-addr \"rt_pool_l0_lock\") 0 0))
+      ($x12 (and locks 8) ($x48 (sym-addr \"rt_pool_l1_lock\") 0 0))
+      ($x12 (and locks 16) ($x48 (sym-addr \"rt_ux_fd_lock\") 0 0))
+      ($x12 (and locks 32) ($x48 (sym-addr \"rt_pool_fut_lock\") 0 0))
+      ($x12 (and locks 64) ($x48 (sym-addr \"rt_peer_lock\") 0 0)))) ($x45 (+ tc 432) 0 0) ($x45 (+ tc 440) 0 0)
+      ($x45 (+ tc 448) 0 0) ($x45 (+ tc 456) 0 0) ($x45 (+ tc 464) 0 0) ($x45 (+ tc 472) 0 0) ($x45 (+ tc 496) 0 0)
+      ($x45 (+ tc 504) 0 0) ($x45 (+ tc 63400) 0 0) ($x45 (+ tc 65528) 0 0) ($x9
+      (jht ($x6 (+ tc 69728) 0) jhsz ($x6 (+ tc 69736) 0)) ($x45 (+ tc 69728) 0 0) ($x45 (+ tc 69736) 0 0)
+      ($x50 (+ tc 69744) 0 (nil)) ($x12 jht (sys-void munmap jht jhsz))) (tc-store is-major 0) (tc-store mv-count 0)
+      (let ((mv ptr (i64->ptr (+ tc 232)))) (store val mv 0 (nil)) (store val mv 8 (nil)) (store val mv 16 (nil))
+      (store val mv 24 (nil))) (if (== (tc-load sandbox) 3) ($x9 (stop_node ($x6 (+ tc 63408) 0)) (while (== 1 1)
+      (let ((node i64 (load i64 (i64->ptr (+ tc 400)) 0))) (if (or (== node 0) (== node stop_node)) (break))
+      (if (!= (load i64 (i64->ptr (+ node 33554352)) 0) 1) (break)) ($x45 (+ tc 280) 0 ($x6 (+ node 33554360) 0))
+      ($x45 (+ tc 288) 0 ($x6 (+ node 33554368) 0)) ($x45 (+ tc 296) 0 (load i64 (i64->ptr (+ node 33554376)) 0))
+      ($x45 (+ tc 304) 0 ($x6 (+ node 33554384) 0)) ($x45 (+ tc 480) 0 ($x6 (+ node 33554392) 0))
+      ($x45 (+ tc 488) 0 ($x6 (+ node 33554400) 0))
+      ($x9 (nxt (load i64 (i64->ptr (+ node 33554424)) 0)) ($x45 (+ tc 400) 0 nxt) (sys-void munmap node 33554432))))))
+      ($x9 (maddr ($x6 (+ tc 88) 0) msz ($x6 (+ tc 312) 0))
+      ($x12 maddr (progn ($x45 (+ tc 88) 0 0) ($x45 (+ tc 312) 0 0) (sys-void munmap maddr msz)))) ($x9
+      (ebuf ($x6 (+ tc 65504) 0) esz ($x6 (+ tc 65512) 0)) ($x45 (+ tc 65504) 0 0) ($x45 (+ tc 65512) 0 0)
+      ($x12 ebuf (sys-void munmap ebuf esz)))
+      ($x9 (fdp1 ($x6 (+ tc 65520) 0)) ($x12 fdp1 (progn ($x45 (+ tc 65520) 0 0) (sys-void close (- fdp1 1)))))
+      ($x9 (pjob ($x6 (+ tc 69656) 0) pmbytes ($x6 (+ tc 69664) 0) pout ($x6 (+ tc 69672) 0) pcnt ($x6 (+ tc 69680) 0)
+      pidx ($x6 (+ tc 69688) 0)) ($x45 (+ tc 69656) 0 0) ($x45 (+ tc 69664) 0 0) ($x45 (+ tc 69672) 0 0)
+      ($x45 (+ tc 69680) 0 0) ($x45 (+ tc 69688) 0 0) ($x12 pout ($x9 (i pidx) (while (< i pcnt) ($x9
+      (e (loadx i64 (i64->ptr pout) i 8 0))
+      (if (or (== (and e 7) 1) (== (and e 7) 3)) (call-void \"rt_w2p_msg_free\" (and e -8)))) (set! i (+ i 1)))))
+      (if (and (!= pjob 0) (!= pmbytes 0)) (sys-void munmap pjob pmbytes))) ($x9
+      (fblk (load i64 (i64->ptr (+ tc 69696)) 0)) ($x45 (+ tc 69696) 0 0) (while (!= fblk 0) ($x9
+      (nxt_fblk ($x6 fblk 72) fenv ($x6 fblk 32)) ($x45 fblk 72 0)
+      ($x12 fenv (progn ($x45 fblk 32 0) (call-void \"rt_w2p_msg_free\" fenv)))
+      (let-mv ((fenc i64) (fok i64)) (call \"rt_w2p_pool_try_enc\" msg 1) ($x48 fblk 40 fenc)) ($x48 fblk 0 3)
+      (sys-void futex fblk 129 2147483647 0 0 0) (call-void \"rt_w2p_fut_release_blk\" fblk)
+      (set! fblk nxt_fblk))))))")))
 
 ;; Compact Wave 2 sandbox guard routines (part 2).
 (def- xa-air-rt-w2s-guard-g-2 ()
@@ -506,142 +440,62 @@
         ($x45 (+ tc 69736) 0 0)
         ($x50 (+ tc 69744) 0 (nil))
         (if (!= ht 0) (sys-void munmap ht hbytes))))
-    (routine "rt_w2s_jev_memo_sync" ((ht i64))
-      ->
-      nil
-      (attrs noguard)
-      ($x9
-        (ep (+ (tc-load gc-minor-cnt) (tc-load gc-major-cnt)))
-        (if (== ep ($x6 ht 32)) (ret))
-        (let*
-          (($x2 tc (tc-load base) cap ($x6 ht 0) vlen ($x6 ht 16) slots (+ ht 48) mask (- cap 1))
-            (vv val (load val (i64->ptr (+ tc 69744)) 0))
-            ($x2 vv_p (- (val->i64 vv) 5) i 0))
-          (memset (i64->ptr slots) 0 (shl cap 4))
-          (while (< i vlen)
-            (let*
-              ((orig val (loadx val (i64->ptr vv_p) (shl i 1) 8 16))
-                ($x2 ek (val->i64 orig) k (shr ek 3) j (and (* (xor k (shr k 30)) -7046029254386353131) mask)))
-              (while (!= ($x6 slots (shl j 4)) 0) (set! j (and (+ j 1) mask)))
-              ($x9 (off (shl j 4)) ($x3 (i64->ptr slots) off ek (+ off 8) (+ i 1))))
-            (set! i (+ i 1)))
-          ($x45 ht 32 ep))))
-    (routine "rt_w2s_jev_memo_get" ((src_val val))
-      ->
-      (val i64)
-      (attrs noguard)
-      ($x8
-        (tc (tc-load base) ht ($x6 (+ tc 69728) 0))
-        ($x13 ht (ret (nil) 0))
-        (call-void "rt_w2s_jev_memo_sync" ht)
-        ($x8
-          (key (val->i64 src_val)
-            cap
-            ($x6 ht 0)
-            mask
-            (- cap 1)
-            k
-            (shr key 3)
-            idx
-            (and (* (xor k (shr k 30)) -7046029254386353131) mask)
-            slots
-            (+ ht 48))
-          (while (== 1 1)
-            ($x8 (off (shl idx 4) ek ($x6 slots off))
-              (if (== ek 0) (ret (nil) 0))
-              (if (== ek key)
-                (let*
-                  ((sidx i64 (- ($x6 slots (+ off 8)) 1)) (vv val (load val (i64->ptr (+ tc 69744)) 0)))
-                  (ret (loadx val (i64->ptr (- (val->i64 vv) 5)) (+ (shl sidx 1) 1) 8 16) 1)))
-              (set! idx (and (+ idx 1) mask))))
-          (ret (nil) 0))))))
+    (parse-s "rt_w2s_jev_memo_sync" ((ht i64)) nil (attrs noguard)
+      "(routine \"rt_w2s_jev_memo_sync\" ((ht i64)) -> () (attrs noguard) ($x9
+      (ep (+ (tc-load gc-minor-cnt) (tc-load gc-major-cnt))) (if (== ep ($x6 ht 32)) (ret)) (let*
+      (($x2 tc (tc-load base) cap ($x6 ht 0) vlen ($x6 ht 16) slots (+ ht 48) mask (- cap 1))
+      (vv val (load val (i64->ptr (+ tc 69744)) 0)) ($x2 vv_p (- (val->i64 vv) 5) i 0))
+      (memset (i64->ptr slots) 0 (shl cap 4)) (while (< i vlen) (let*
+      ((orig val (loadx val (i64->ptr vv_p) (shl i 1) 8 16))
+      ($x2 ek (val->i64 orig) k (shr ek 3) j (and (* (xor k (shr k 30)) -7046029254386353131) mask)))
+      (while (!= ($x6 slots (shl j 4)) 0) (set! j (and (+ j 1) mask)))
+      ($x9 (off (shl j 4)) ($x3 (i64->ptr slots) off ek (+ off 8) (+ i 1)))) (set! i (+ i 1))) ($x45 ht 32 ep))))")
+    (parse-s "rt_w2s_jev_memo_get" ((src_val val)) (val i64) (attrs noguard)
+      "(routine \"rt_w2s_jev_memo_get\" ((src_val val)) -> (val i64) (attrs noguard) ($x8
+      (tc (tc-load base) ht ($x6 (+ tc 69728) 0)) ($x13 ht (ret (nil) 0)) (call-void \"rt_w2s_jev_memo_sync\" ht)
+      ($x8 (key (val->i64 src_val) cap ($x6 ht 0) mask (- cap 1) k (shr key 3)
+      idx (and (* (xor k (shr k 30)) -7046029254386353131) mask) slots (+ ht 48)) (while (== 1 1) ($x8
+      (off (shl idx 4) ek ($x6 slots off)) (if (== ek 0) (ret (nil) 0)) (if (== ek key) (let*
+      ((sidx i64 (- ($x6 slots (+ off 8)) 1)) (vv val (load val (i64->ptr (+ tc 69744)) 0)))
+      (ret (loadx val (i64->ptr (- (val->i64 vv) 5)) (+ (shl sidx 1) 1) 8 16) 1))) (set! idx (and (+ idx 1) mask))))
+      (ret (nil) 0))))")))
 
 ;; Compact Wave 2 sandbox JEV routines (part 2).
 (def- xa-air-rt-w2s-jev-g-2 ()
   '(
-    (routine "rt_w2s_jev_memo_put" ((src_val val) (ev_val val))
-      ->
-      nil
-      ($x8
-        (tc (tc-load base) ht ($x6 (+ tc 69728) 0))
-        ($x13 ht
-          (let ((m i64 (sys mmap 0 4096 3 34 -1 0)))
-            (if (or (<= m 0) (u> m -4096)) (progn (call-void "rt_gc_oom") (ret)))
-            ($x3 (i64->ptr m) 0 128 8 0 16 0 24 64 32 (+ (tc-load gc-minor-cnt) (tc-load gc-major-cnt)) 40 0)
-            ($x45 (+ tc 69728) 0 m)
-            ($x45 (+ tc 69736) 0 4096)
-            (set! ht m)
-            (let*
-              ((vp i64 (call "rt_alloc" 1040)) (vpp ptr (i64->ptr vp)) (i i64 0))
-              ($x3 vpp 0 ($x28 1040 8 104) 8 128)
-              (while (< i 128) (storex val vpp i 8 16 (nil)) (set! i (+ i 1)))
-              ($x50 (+ tc 69744) 0 (i64->val (or vp 5))))))
-        ($x9
-          (cap ($x6 ht 0) cnt ($x6 ht 8) vlen ($x6 ht 16) vcap ($x6 ht 24))
-          (if (>= vlen vcap)
-            (let*
-              (($x2 nvcap (shl vcap 1) nlen (shl nvcap 1) ntot (+ 16 (shl nvcap 4)) nvp (call "rt_alloc" ntot))
-                (nvpp ptr (i64->ptr nvp))
-                (old_vv val (load val (i64->ptr (+ tc 69744)) 0))
-                ($x2 old_p (- (val->i64 old_vv) 5) copy_cnt (shl vlen 1) i 0))
-              ($x3 nvpp 0 (or (shl ntot 8) 104) 8 nlen)
-              (while (< i nlen) (storex val nvpp i 8 16 (nil)) (set! i (+ i 1)))
-              (set! i 0)
-              (while (< i copy_cnt)
-                (call-void "rt_rem_slot" (+ nvp (+ 16 (shl i 3))) (val->i64 (loadx val (i64->ptr old_p) i 8 16)))
-                (set! i (+ i 1)))
-              ($x50 (+ tc 69744) 0 (i64->val (or nvp 5)))
-              ($x45 ht 24 nvcap)))
-          (call-void "rt_w2s_jev_memo_sync" ht)
-          (if (>= (shl cnt 1) cap)
-            ($x8
-              (old_bytes ($x6 (+ tc 69736) 0)
-                new_bytes
-                (shl old_bytes 1)
-                new_cap
-                (shl cap 1)
-                nmask
-                (- new_cap 1)
-                nht
-                (sys mmap 0 new_bytes 3 34 -1 0))
-              ($x11 (or (<= nht 0) (u> nht -4096)) (call-void "rt_w2s_jev_memo_end") (call-void "rt_gc_oom") (ret))
-              ($x3 (i64->ptr nht) 0 new_cap 8 cnt 16 vlen 24 ($x6 ht 24) 32 ($x6 ht 32) 40 0)
-              ($x9 (oslots (+ ht 48) nslots (+ nht 48) i 0)
-                (while (< i cap)
-                  ($x8 (off (shl i 4) ek ($x6 oslots off))
-                    ($x12 ek
-                      ($x8
-                        (ev ($x6 oslots (+ off 8))
-                        k
-                        (shr ek 3)
-                        j
-                        (and (* (xor k (shr k 30)) -7046029254386353131) nmask))
-                        (while (!= ($x6 nslots (shl j 4)) 0) (set! j (and (+ j 1) nmask)))
-                        ($x9 (noff (shl j 4)) ($x3 (i64->ptr nslots) noff ek (+ noff 8) ev)))))
-                  (set! i (+ i 1))))
-              (sys-void munmap ht old_bytes)
-              ($x45 (+ tc 69728) 0 nht)
-              ($x45 (+ tc 69736) 0 new_bytes)
-              ($x10 ht nht cap new_cap)))
-          (let*
-            (($x2 sk (val->i64 src_val) mask (- cap 1) k (shr sk 3) idx (and (* (xor k (shr k 30)) -7046029254386353131) mask) slots (+ ht 48))
-              (vv val (load val (i64->ptr (+ tc 69744)) 0))
-              (vp i64 (- (val->i64 vv) 5)))
-            (while (== 1 1)
-              ($x8 (off (shl idx 4) ek ($x6 slots off))
-                (if (== ek sk)
-                  (let ((sidx i64 (- ($x6 slots (+ off 8)) 1)))
-                    (call-void "rt_rem_slot" (+ vp (+ 24 (shl sidx 4))) (val->i64 ev_val))
-                    (ret)))
-                ($x13 ek
-                  (progn
-                    (call-void "rt_rem_slot" (+ vp (+ 16 (shl vlen 4))) sk)
-                    (call-void "rt_rem_slot" (+ vp (+ 24 (shl vlen 4))) (val->i64 ev_val))
-                    ($x45 ht 16 (+ vlen 1))
-                    ($x3 (i64->ptr slots) off sk (+ off 8) (+ vlen 1))
-                    ($x45 ht 8 (+ cnt 1))
-                    (ret)))
-                (set! idx (and (+ idx 1) mask))))))))
+    (parse-s "rt_w2s_jev_memo_put" ((src_val val) (ev_val val)) nil nil
+      "(routine \"rt_w2s_jev_memo_put\" ((src_val val) (ev_val val)) -> () ($x8
+      (tc (tc-load base) ht ($x6 (+ tc 69728) 0)) ($x13 ht (let ((m i64 (sys mmap 0 4096 3 34 -1 0)))
+      (if (or (<= m 0) (u> m -4096)) (progn (call-void \"rt_gc_oom\") (ret)))
+      ($x3 (i64->ptr m) 0 128 8 0 16 0 24 64 32 (+ (tc-load gc-minor-cnt) (tc-load gc-major-cnt)) 40 0)
+      ($x45 (+ tc 69728) 0 m) ($x45 (+ tc 69736) 0 4096) (set! ht m) (let*
+      ((vp i64 (call \"rt_alloc\" 1040)) (vpp ptr (i64->ptr vp)) (i i64 0)) ($x3 vpp 0 ($x28 1040 8 104) 8 128)
+      (while (< i 128) (storex val vpp i 8 16 (nil)) (set! i (+ i 1))) ($x50 (+ tc 69744) 0 (i64->val (or vp 5))))))
+      ($x9 (cap ($x6 ht 0) cnt ($x6 ht 8) vlen ($x6 ht 16) vcap ($x6 ht 24)) (if (>= vlen vcap) (let*
+      (($x2 nvcap (shl vcap 1) nlen (shl nvcap 1) ntot (+ 16 (shl nvcap 4)) nvp (call \"rt_alloc\" ntot))
+      (nvpp ptr (i64->ptr nvp)) (old_vv val (load val (i64->ptr (+ tc 69744)) 0))
+      ($x2 old_p (- (val->i64 old_vv) 5) copy_cnt (shl vlen 1) i 0)) ($x3 nvpp 0 (or (shl ntot 8) 104) 8 nlen)
+      (while (< i nlen) (storex val nvpp i 8 16 (nil)) (set! i (+ i 1))) (set! i 0) (while (< i copy_cnt)
+      (call-void \"rt_rem_slot\" (+ nvp (+ 16 (shl i 3))) (val->i64 (loadx val (i64->ptr old_p) i 8 16)))
+      (set! i (+ i 1))) ($x50 (+ tc 69744) 0 (i64->val (or nvp 5))) ($x45 ht 24 nvcap)))
+      (call-void \"rt_w2s_jev_memo_sync\" ht) (if (>= (shl cnt 1) cap) ($x8 (old_bytes ($x6 (+ tc 69736) 0)
+      new_bytes (shl old_bytes 1) new_cap (shl cap 1) nmask (- new_cap 1) nht (sys mmap 0 new_bytes 3 34 -1 0))
+      ($x11 (or (<= nht 0) (u> nht -4096)) (call-void \"rt_w2s_jev_memo_end\") (call-void \"rt_gc_oom\") (ret))
+      ($x3 (i64->ptr nht) 0 new_cap 8 cnt 16 vlen 24 ($x6 ht 24) 32 ($x6 ht 32) 40 0) ($x9
+      (oslots (+ ht 48) nslots (+ nht 48) i 0) (while (< i cap) ($x8 (off (shl i 4) ek ($x6 oslots off)) ($x12 ek
+      ($x8 (ev ($x6 oslots (+ off 8)) k (shr ek 3) j (and (* (xor k (shr k 30)) -7046029254386353131) nmask))
+      (while (!= ($x6 nslots (shl j 4)) 0) (set! j (and (+ j 1) nmask)))
+      ($x9 (noff (shl j 4)) ($x3 (i64->ptr nslots) noff ek (+ noff 8) ev))))) (set! i (+ i 1))))
+      (sys-void munmap ht old_bytes) ($x45 (+ tc 69728) 0 nht) ($x45 (+ tc 69736) 0 new_bytes)
+      ($x10 ht nht cap new_cap))) (let*
+      (($x2 sk (val->i64 src_val) mask (- cap 1) k (shr sk 3) idx (and (* (xor k (shr k 30)) -7046029254386353131) mask)
+      slots (+ ht 48)) (vv val (load val (i64->ptr (+ tc 69744)) 0)) (vp i64 (- (val->i64 vv) 5))) (while (== 1 1)
+      ($x8 (off (shl idx 4) ek ($x6 slots off)) (if (== ek sk) (let ((sidx i64 (- ($x6 slots (+ off 8)) 1)))
+      (call-void \"rt_rem_slot\" (+ vp (+ 24 (shl sidx 4))) (val->i64 ev_val)) (ret))) ($x13 ek (progn
+      (call-void \"rt_rem_slot\" (+ vp (+ 16 (shl vlen 4))) sk)
+      (call-void \"rt_rem_slot\" (+ vp (+ 24 (shl vlen 4))) (val->i64 ev_val)) ($x45 ht 16 (+ vlen 1))
+      ($x3 (i64->ptr slots) off sk (+ off 8) (+ vlen 1)) ($x45 ht 8 (+ cnt 1)) (ret)))
+      (set! idx (and (+ idx 1) mask))))))))")
     (routine "rt_w2s_jev_rawbox" ((v val) ($x7 lo hi))
       ->
       (val)
@@ -1039,50 +893,20 @@
 ;; Compact Wave 2 sandbox core routines (part 1).
 (def- xa-air-rt-w2s-sb-g-1 ()
   '(
-    (routine "rt_sb_parse_cap_tok" (($x7 buf n))
-      i64
-      (let ((p ptr (i64->ptr buf)))
-        (if (== n 2)
-          ($x9
-            (c0 (zext i64 (load i8 p 0)) c1 (zext i64 (load i8 p 1)))
-            (if (and (== c0 105) (== c1 111)) (ret 1))
-            (if (and (== c0 102) (== c1 115)) (ret 6))
-            (ret 0)))
-        (if (== n 3)
-          ($x9
-            (c0 (zext i64 (load i8 p 0)) c1 (zext i64 (load i8 p 1)) c2 ($x5 p 2))
-            (if (and (== c0 110) (== c1 101) (== c2 116)) (ret 8))
-            (if (and (== c0 106) (== c1 105) (== c2 116)) (ret 0))
-            (if (and (== c0 102) (== c1 102) (== c2 105)) (ret 0))
-            (if (and (== c0 116) (== c1 114) (== c2 121)) (ret 128))
-            (if (and (== c0 100) (== c1 121) (== c2 110)) (ret 256))
-            (ret 0)))
-        (if (== n 4)
-          (if
-            (and (== (zext i64 (load i8 p 0)) 101)
-              (== (zext i64 (load i8 p 1)) 120)
-              (== ($x5 p 2) 101)
-              (== ($x5 p 3) 99))
-            (ret 16)
-            (ret 0)))
-        ($x11 (== n 5)
-          (if
-            (and (== (zext i64 (load i8 p 0)) 102)
-              (== (zext i64 (load i8 p 1)) 115)
-              (== ($x5 p 2) 45)
-              (== ($x5 p 3) 114))
-            ($x9 (c4 ($x5 p 4)) (if (== c4 111) (ret 2)) (if (== c4 119) (ret 6))))
-          (ret 0))
-        (if (== n 6)
-          ($x14
-            (and (== (zext i64 (load i8 p 0)) 97)
-              (== (zext i64 (load i8 p 1)) 99)
-              (== ($x5 p 2) 116)
-              (== ($x5 p 3) 111)
-              (== ($x5 p 4) 114)
-              (== ($x5 p 5) 115))
-            32))
-        (ret 0)))
+    (parse-s "rt_sb_parse_cap_tok" (($x7 buf n)) (i64) (attrs noguard)
+      "(routine \"rt_sb_parse_cap_tok\" (($x7 buf n)) -> (i64) (attrs noguard) (let ((p ptr (i64->ptr buf)))
+      (if (== n 2) ($x9 (c0 (zext i64 (load i8 p 0)) c1 (zext i64 (load i8 p 1)))
+      (if (and (== c0 105) (== c1 111)) (ret 1)) (if (and (== c0 102) (== c1 115)) (ret 6)) (ret 0))) (if (== n 3)
+      ($x9 (c0 (zext i64 (load i8 p 0)) c1 (zext i64 (load i8 p 1)) c2 ($x5 p 2))
+      (if (and (== c0 110) (== c1 101) (== c2 116)) (ret 8)) (if (and (== c0 106) (== c1 105) (== c2 116)) (ret 0))
+      (if (and (== c0 102) (== c1 102) (== c2 105)) (ret 0)) (if (and (== c0 116) (== c1 114) (== c2 121)) (ret 128))
+      (if (and (== c0 100) (== c1 121) (== c2 110)) (ret 256)) (ret 0))) (if (== n 4) (if
+      (and (== (zext i64 (load i8 p 0)) 101) (== (zext i64 (load i8 p 1)) 120) (== ($x5 p 2) 101) (== ($x5 p 3) 99))
+      (ret 16) (ret 0))) ($x11 (== n 5) (if
+      (and (== (zext i64 (load i8 p 0)) 102) (== (zext i64 (load i8 p 1)) 115) (== ($x5 p 2) 45) (== ($x5 p 3) 114))
+      ($x9 (c4 ($x5 p 4)) (if (== c4 111) (ret 2)) (if (== c4 119) (ret 6)))) (ret 0)) (if (== n 6) ($x14 (and
+      (== (zext i64 (load i8 p 0)) 97) (== (zext i64 (load i8 p 1)) 99) (== ($x5 p 2) 116) (== ($x5 p 3) 111)
+      (== ($x5 p 4) 114) (== ($x5 p 5) 115)) 32)) (ret 0)))")
     (routine "rt_w2s_sb_is_all_str" ((s val))
       i64
       (let*
@@ -1150,57 +974,26 @@
 ;; Compact Wave 2 sandbox core routines (part 2).
 (def- xa-air-rt-w2s-sb-g-2 ()
   '(
-    (routine "rt_sb_unlock_locks_nopar" ((msg val))
-      ->
-      nil
-      (attrs noguard)
-      ($x8
-        (tc (tc-load base) locks (load i64 (i64->ptr (+ tc 432)) 0))
-        ($x12 locks
-          (progn
-            ($x12 (and locks 1) ($x48 (sym-addr "rt_perm_lock") 0 0))
-            ($x12 (and locks 2) ($x48 (sym-addr "rt_sym_lock") 0 0))
-            ($x12 (and locks 4) ($x48 (sym-addr "rt_pool_l0_lock") 0 0))
-            ($x12 (and locks 8) ($x48 (sym-addr "rt_pool_l1_lock") 0 0))
-            ($x12 (and locks 16) ($x48 (sym-addr "rt_ux_fd_lock") 0 0))
-            ($x12 (and locks 32) ($x48 (sym-addr "rt_pool_fut_lock") 0 0))
-            ($x12 (and locks 64) ($x48 (sym-addr "rt_peer_lock") 0 0))))
-        ($x45 (+ tc 432) 0 0)
-        ($x45 (+ tc 440) 0 0)
-        ($x45 (+ tc 448) 0 0)
-        ($x45 (+ tc 456) 0 0)
-        ($x45 (+ tc 464) 0 0)
-        ($x45 (+ tc 472) 0 0)
-        ($x45 (+ tc 496) 0 0)
-        ($x45 (+ tc 504) 0 0)
-        ($x45 (+ tc 63400) 0 0)
-        ($x45 (+ tc 65528) 0 0)
-        ($x9
-          (jht ($x6 (+ tc 69728) 0) jhsz ($x6 (+ tc 69736) 0))
-          ($x45 (+ tc 69728) 0 0)
-          ($x45 (+ tc 69736) 0 0)
-          ($x50 (+ tc 69744) 0 (nil))
-          ($x12 jht (sys-void munmap jht jhsz)))
-        (tc-store is-major 0)
-        (tc-store mv-count 0)
-        (let ((mv ptr (i64->ptr (+ tc 232))))
-          (store val mv 0 (nil))
-          (store val mv 8 (nil))
-          (store val mv 16 (nil))
-          (store val mv 24 (nil)))
-        ($x9
-          (maddr ($x6 (+ tc 88) 0) msz ($x6 (+ tc 312) 0))
-          ($x12 maddr
-            (progn ($x45 (+ tc 88) 0 0)
-              ($x45 (+ tc 312) 0 0)
-              (sys-void munmap maddr msz))))
-        ($x9
-          (ebuf ($x6 (+ tc 65504) 0) esz ($x6 (+ tc 65512) 0))
-          ($x45 (+ tc 65504) 0 0)
-          ($x45 (+ tc 65512) 0 0)
-          ($x12 ebuf (sys-void munmap ebuf esz)))
-        ($x9 (fdp1 ($x6 (+ tc 65520) 0))
-          ($x12 fdp1 (progn ($x45 (+ tc 65520) 0 0) (sys-void close (- fdp1 1)))))))))
+    (parse-s "rt_sb_unlock_locks_nopar" ((msg val)) nil (attrs noguard)
+      "(routine \"rt_sb_unlock_locks_nopar\" ((msg val)) -> () (attrs noguard) ($x8
+      (tc (tc-load base) locks (load i64 (i64->ptr (+ tc 432)) 0)) ($x12 locks (progn
+      ($x12 (and locks 1) ($x48 (sym-addr \"rt_perm_lock\") 0 0))
+      ($x12 (and locks 2) ($x48 (sym-addr \"rt_sym_lock\") 0 0))
+      ($x12 (and locks 4) ($x48 (sym-addr \"rt_pool_l0_lock\") 0 0))
+      ($x12 (and locks 8) ($x48 (sym-addr \"rt_pool_l1_lock\") 0 0))
+      ($x12 (and locks 16) ($x48 (sym-addr \"rt_ux_fd_lock\") 0 0))
+      ($x12 (and locks 32) ($x48 (sym-addr \"rt_pool_fut_lock\") 0 0))
+      ($x12 (and locks 64) ($x48 (sym-addr \"rt_peer_lock\") 0 0)))) ($x45 (+ tc 432) 0 0) ($x45 (+ tc 440) 0 0)
+      ($x45 (+ tc 448) 0 0) ($x45 (+ tc 456) 0 0) ($x45 (+ tc 464) 0 0) ($x45 (+ tc 472) 0 0) ($x45 (+ tc 496) 0 0)
+      ($x45 (+ tc 504) 0 0) ($x45 (+ tc 63400) 0 0) ($x45 (+ tc 65528) 0 0) ($x9
+      (jht ($x6 (+ tc 69728) 0) jhsz ($x6 (+ tc 69736) 0)) ($x45 (+ tc 69728) 0 0) ($x45 (+ tc 69736) 0 0)
+      ($x50 (+ tc 69744) 0 (nil)) ($x12 jht (sys-void munmap jht jhsz))) (tc-store is-major 0) (tc-store mv-count 0)
+      (let ((mv ptr (i64->ptr (+ tc 232)))) (store val mv 0 (nil)) (store val mv 8 (nil)) (store val mv 16 (nil))
+      (store val mv 24 (nil))) ($x9 (maddr ($x6 (+ tc 88) 0) msz ($x6 (+ tc 312) 0))
+      ($x12 maddr (progn ($x45 (+ tc 88) 0 0) ($x45 (+ tc 312) 0 0) (sys-void munmap maddr msz)))) ($x9
+      (ebuf ($x6 (+ tc 65504) 0) esz ($x6 (+ tc 65512) 0)) ($x45 (+ tc 65504) 0 0) ($x45 (+ tc 65512) 0 0)
+      ($x12 ebuf (sys-void munmap ebuf esz)))
+      ($x9 (fdp1 ($x6 (+ tc 65520) 0)) ($x12 fdp1 (progn ($x45 (+ tc 65520) 0 0) (sys-void close (- fdp1 1)))))))")))
 
 ;; Compact Wave 2 sandbox core routines (part 3).
 (def- xa-air-rt-w2s-sb-g-3 ()
@@ -1418,134 +1211,57 @@
                       (call-void "rt_fatal_str" (data "rt_d_w2s_msg_notfound"))
                       (ret (nil))))
                   (let ((raw_res val (call "rt_apply_list" fn_clo call_args))) (ret raw_res)))))))))
-    (routine "rt_w2s_capture_sb_stats" ((stats_ptr i64))
-      ->
-      nil
-      (attrs noguard)
-      (let*
-        ((sp ptr (i64->ptr stats_ptr)) ($x2 now (call "rt_w2s_now_ns") t0 (load i64 sp 0) ns_el (- now t0)))
-        ($x15 (< ns_el 0) ns_el 0)
-        (store i64 sp 40 ns_el)
-        ($x13 (load i64 sp 8) (progn ($x3 sp 24 0 32 0 16 1) (ret)))
-        ($x8
-          (tc (tc-load base) max_s (load i64 sp 56) rem_s (load i64 (i64->ptr (+ tc 328)) 0) st_used (- max_s rem_s))
-          ($x15 (< st_used 0) st_used 0)
-          ($x15 (> st_used max_s) st_used max_s)
-          (store i64 sp 24 st_used)
-          ($x9
-            (mem_b (load i64 sp 64) oom_f ($x6 (+ tc 424) 0))
-            ($x12 oom_f (store i64 sp 32 mem_b)
-              ($x8
-                (hwm ($x6 (+ tc 416) 0)
-                  sbhp
-                  (load i64 (i64->ptr (+ tc 408)) 0)
-                  rem_m
-                  (load i64 (i64->ptr (+ tc 336)) 0)
-                  cur_used
-                  (if (u> hwm sbhp) (- hwm sbhp) 0)
-                  m_used
-                  (- mem_b (- rem_m cur_used)))
-                ($x15 (< m_used 0) m_used 0)
-                ($x15 (> m_used mem_b) m_used mem_b)
-                (store i64 sp 32 m_used))))
-          (store i64 sp 16 1))))))
+    (parse-s "rt_w2s_capture_sb_stats" ((stats_ptr i64)) nil (attrs noguard)
+      "(routine \"rt_w2s_capture_sb_stats\" ((stats_ptr i64)) -> () (attrs noguard) (let*
+      ((sp ptr (i64->ptr stats_ptr)) ($x2 now (call \"rt_w2s_now_ns\") t0 (load i64 sp 0) ns_el (- now t0)))
+      ($x15 (< ns_el 0) ns_el 0) (store i64 sp 40 ns_el) ($x13 (load i64 sp 8) (progn ($x3 sp 24 0 32 0 16 1) (ret)))
+      ($x8 (tc (tc-load base) max_s (load i64 sp 56) rem_s (load i64 (i64->ptr (+ tc 328)) 0) st_used (- max_s rem_s))
+      ($x15 (< st_used 0) st_used 0) ($x15 (> st_used max_s) st_used max_s) (store i64 sp 24 st_used) ($x9
+      (mem_b (load i64 sp 64) oom_f ($x6 (+ tc 424) 0)) ($x12 oom_f (store i64 sp 32 mem_b) ($x8 (hwm ($x6 (+ tc 416) 0)
+      sbhp (load i64 (i64->ptr (+ tc 408)) 0) rem_m (load i64 (i64->ptr (+ tc 336)) 0)
+      cur_used (if (u> hwm sbhp) (- hwm sbhp) 0) m_used (- mem_b (- rem_m cur_used))) ($x15 (< m_used 0) m_used 0)
+      ($x15 (> m_used mem_b) m_used mem_b) (store i64 sp 32 m_used)))) (store i64 sp 16 1))))")))
 
 ;; Compact Wave 2 sandbox core routines (part 5).
 (def- xa-air-rt-w2s-sb-g-5 ()
   '(
-    (routine "rt_w2s_sb_runner" ((req val) (stats_ptr i64))
-      ->
-      (val)
-      (let*
-        ((rp ptr (i64->ptr (- (val->i64 req) 5))) (forms val (load val rp 16))
-          (fn_name val (load val rp 24))
-          (fn_args val (load val rp 32))
-          (caps val (load val rp 40))
-          (sp ptr (i64->ptr stats_ptr))
-          ($x2 want_stats (load i64 sp 48)
-            max_steps
-            (load i64 sp 56)
-            mem_bytes
-            (load i64 sp 64)
-            caps_mask
-            (load i64 sp 72)
-            tc
-            (tc-load base)
-            saved_chain
-            (load i64 (i64->ptr (+ tc 400)) 0)))
-        ($x12 want_stats ($x45 stats_ptr 0 (call "rt_w2s_now_ns")))
-        ($x9 (jit_buf (call "rt_w2s_jit_mmap"))
-          ($x11 (<= jit_buf 0) (call-void "rt_fatal_str" (data "rt_d_w2s_msg_jit_oom")) (ret (nil)))
-          ($x45 (+ jit_buf 33554376) 0 (load i64 (i64->ptr (+ tc 296)) 0))
-          ($x45 (+ jit_buf 33554408) 0 0)
-          ($x45 (+ jit_buf 33554416) 0 0)
-          ($x45 (+ jit_buf 33554424) 0 saved_chain)
-          ($x45 (+ tc 400) 0 jit_buf)
-          (let*
-            ((symalist val (call "rt_build_jit_symalist"))
-              (cargs val
-                (call "rt_b_cons" forms
-                  (call "rt_b_cons" symalist
-                    (call "rt_b_cons" (i64->val (shl jit_buf 3)) (call "rt_b_cons" caps (nil))))))
-              (comp_clo val (call "rt_w2s_host_export_cached" 16 (+ (- (val->i64 (data "rt_d_w2s_jit_sb")) 2) 16))))
-            ($x11 (== (val->i64 comp_clo) 0) (call-void "rt_fatal_str" (data "rt_d_w2s_msg_nojit")) (ret (nil)))
-            (let
-              ((pkg val (call "rt_apply_list" comp_clo cargs)))
-              (let-mv
-                ((init_fn i64) (jit_exp i64) (r_start i64) (r_end i64))
-                (call "rt_w2s_install_jit" jit_buf pkg)
-                ($x13 init_fn (progn (call-void "rt_fatal_str" (data "rt_d_w2s_msg_jit_oom")) (ret (nil))))
-                ($x13 (load i64 (i64->ptr (+ tc 480)) 0)
-                  (progn
-                    ($x45 (+ tc 480) 0 (load i64 (i64->ptr (+ tc 280)) 0))
-                    ($x45 (+ tc 488) 0 (load i64 (i64->ptr (+ tc 288)) 0))))
-                ($x45 (+ tc 280) 0 r_start)
-                ($x45 (+ tc 288) 0 r_end)
-                ($x45 (+ tc 296) 0 jit_exp)
-                ($x45 (+ tc 304) 0 init_fn)
-                ($x9
-                  (cur_hp (hp-get) cur_hl (call "rt_w1s_nursery_unsoft"))
-                  ($x45 (+ tc 328) 0 max_steps)
-                  ($x45 (+ tc 336) 0 mem_bytes)
-                  ($x45 (+ tc 368) 0 cur_hl)
-                  ($x45 (+ tc 408) 0 cur_hp)
-                  ($x45 (+ tc 416) 0 cur_hp)
-                  ($x45 (+ tc 424) 0 0)
-                  ($x45 (+ tc 496) 0 caps_mask)
-                  (if (u< mem_bytes (- cur_hl cur_hp)) (hl-set (+ cur_hp mem_bytes))))
-                ($x45 stats_ptr 8 1)
-                ($x12 want_stats ($x45 stats_ptr 0 (call "rt_w2s_now_ns")))
-                (tc-store sandbox 2)
-                (let
-                  ((_init_ign val (call-rt "rt_jit_invoke_tramp" init_fn 0 0 0 0 0 0)))
-                  (let
-                    ((fn_clo val (call "rt_find_export" jit_exp (+ (- (val->i64 fn_name) 2) 16))))
-                    ($x13 (val->i64 fn_clo)
-                      (progn (call-void "rt_fatal_str" (data "rt_d_w2s_msg_notfound")) (ret (nil))))
-                    (let
-                      ((raw_res val (call "rt_apply_list" fn_clo fn_args)))
-                      ($x45 (+ tc 416) 0 (hp-get))
-                      (hl-set (load i64 (i64->ptr (+ tc 368)) 0))
-                      (tc-store caps-mask 0)
-                      (tc-store sandbox 1)
-                      ($x45 stats_ptr 16 0)
-                      ($x45 (+ tc 448) 0 0)
-                      ($x8
-                        (bud0 (shr mem_bytes 3)
-                        bud1
-                        (if (u< bud0 65536) 65536 bud0)
-                        bud2
-                        (if (u> bud1 4194304) 4194304 bud1))
-                        ($x45 (+ tc 472) 0 bud2))
-                      ($x9
-                        (cap_b (if (u< mem_bytes 16777216) mem_bytes 16777216))
-                        ($x45 (+ tc 65528) 0 (+ cap_b 1)))
-                      (let
-                        ((ev_res val (call "rt_jit_evacuate_val" raw_res jit_buf (+ jit_buf 33554432))))
-                        ($x45 (+ tc 472) 0 0)
-                        ($x45 (+ tc 65528) 0 0)
-                        ($x12 want_stats (call-void "rt_w2s_capture_sb_stats" stats_ptr))
-                        (ret ev_res)))))))))))
+    (parse-s "rt_w2s_sb_runner" ((req val) (stats_ptr i64)) (val) nil
+      "(routine \"rt_w2s_sb_runner\" ((req val) (stats_ptr i64)) -> (val) (let*
+      ((rp ptr (i64->ptr (- (val->i64 req) 5))) (forms val (load val rp 16)) (fn_name val (load val rp 24))
+      (fn_args val (load val rp 32)) (caps val (load val rp 40)) (sp ptr (i64->ptr stats_ptr)) ($x2 want_stats
+      (load i64 sp 48) max_steps (load i64 sp 56) mem_bytes (load i64 sp 64) caps_mask (load i64 sp 72) tc
+      (tc-load base) saved_chain (load i64 (i64->ptr (+ tc 400)) 0)))
+      ($x12 want_stats ($x45 stats_ptr 0 (call \"rt_w2s_now_ns\"))) ($x9 (jit_buf (call \"rt_w2s_jit_mmap\"))
+      ($x11 (<= jit_buf 0) (call-void \"rt_fatal_str\" (data \"rt_d_w2s_msg_jit_oom\")) (ret (nil)))
+      ($x45 (+ jit_buf 33554376) 0 (load i64 (i64->ptr (+ tc 296)) 0)) ($x45 (+ jit_buf 33554408) 0 0)
+      ($x45 (+ jit_buf 33554416) 0 0) ($x45 (+ jit_buf 33554424) 0 saved_chain) ($x45 (+ tc 400) 0 jit_buf)
+      (let* ((symalist val (call \"rt_build_jit_symalist\")) (cargs val (call \"rt_b_cons\" forms
+      (call \"rt_b_cons\" symalist (call \"rt_b_cons\" (i64->val (shl jit_buf 3)) (call \"rt_b_cons\" caps (nil))))))
+      (comp_clo val (call \"rt_w2s_host_export_cached\" 16 (+ (- (val->i64 (data \"rt_d_w2s_jit_sb\")) 2) 16))))
+      ($x11 (== (val->i64 comp_clo) 0) (call-void \"rt_fatal_str\" (data \"rt_d_w2s_msg_nojit\")) (ret (nil)))
+      (let ((pkg val (call \"rt_apply_list\" comp_clo cargs))) (let-mv
+      ((init_fn i64) (jit_exp i64) (r_start i64) (r_end i64)) (call \"rt_w2s_install_jit\" jit_buf pkg)
+      ($x13 init_fn (progn (call-void \"rt_fatal_str\" (data \"rt_d_w2s_msg_jit_oom\")) (ret (nil)))) ($x13
+      (load i64 (i64->ptr (+ tc 480)) 0) (progn ($x45 (+ tc 480) 0 (load i64 (i64->ptr (+ tc 280)) 0))
+      ($x45 (+ tc 488) 0 (load i64 (i64->ptr (+ tc 288)) 0)))) ($x45 (+ tc 280) 0 r_start) ($x45 (+ tc 288) 0 r_end)
+      ($x45 (+ tc 296) 0 jit_exp) ($x45 (+ tc 304) 0 init_fn) ($x9
+      (cur_hp (hp-get) cur_hl (call \"rt_w1s_nursery_unsoft\")) ($x45 (+ tc 328) 0 max_steps)
+      ($x45 (+ tc 336) 0 mem_bytes) ($x45 (+ tc 368) 0 cur_hl) ($x45 (+ tc 408) 0 cur_hp) ($x45 (+ tc 416) 0 cur_hp)
+      ($x45 (+ tc 424) 0 0) ($x45 (+ tc 496) 0 caps_mask)
+      (if (u< mem_bytes (- cur_hl cur_hp)) (hl-set (+ cur_hp mem_bytes)))) ($x45 stats_ptr 8 1)
+      ($x12 want_stats ($x45 stats_ptr 0 (call \"rt_w2s_now_ns\"))) (tc-store sandbox 2) (let
+      ((_init_ign val (call-rt \"rt_jit_invoke_tramp\" init_fn 0 0 0 0 0 0))) (let
+      ((fn_clo val (call \"rt_find_export\" jit_exp (+ (- (val->i64 fn_name) 2) 16))))
+      ($x13 (val->i64 fn_clo) (progn (call-void \"rt_fatal_str\" (data \"rt_d_w2s_msg_notfound\")) (ret (nil))))
+      (let ((raw_res val (call \"rt_apply_list\" fn_clo fn_args))) ($x45 (+ tc 416) 0 (hp-get))
+      (hl-set (load i64 (i64->ptr (+ tc 368)) 0)) (tc-store caps-mask 0) (tc-store sandbox 1) ($x45 stats_ptr 16 0)
+      ($x45 (+ tc 448) 0 0) ($x8
+      (bud0 (shr mem_bytes 3) bud1 (if (u< bud0 65536) 65536 bud0) bud2 (if (u> bud1 4194304) 4194304 bud1))
+      ($x45 (+ tc 472) 0 bud2))
+      ($x9 (cap_b (if (u< mem_bytes 16777216) mem_bytes 16777216)) ($x45 (+ tc 65528) 0 (+ cap_b 1))) (let
+      ((ev_res val (call \"rt_jit_evacuate_val\" raw_res jit_buf (+ jit_buf 33554432)))) ($x45 (+ tc 472) 0 0)
+      ($x45 (+ tc 65528) 0 0) ($x12 want_stats (call-void \"rt_w2s_capture_sb_stats\" stats_ptr))
+      (ret ev_res)))))))))))")
     (routine "rt_w2s_sb_early_err" ((msg val) ($x7 want_stats t0))
       ->
       (val)
