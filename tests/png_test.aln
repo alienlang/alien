@@ -1888,6 +1888,81 @@
          (err-eq? (png/png-decode rgb16-trns-plte) "png: PLTE chunk after tRNS")
          (ok-any? (png/png-decode rgb-plte-trns)))))
 
+;; Re-headers a raw zlib stream z with CM=8, given cinfo (0..8), FDICT=0, and exact RFC 1950 FCHECK.
+(def- reheader-cinfo ((z str) (cinfo i64)) -> str
+  (let* ((cmf (fxor (fxshl cinfo 4) 8)) (rem (fxmod (fx* cmf 256) 31)) (flg (if (fx= rem 0) 0 (fx- 31 rem))))
+    (cat (bytes-byte cmf) (bytes-byte flg) (sub z 2 (len z)))))
+
+;; Builds a 3-chunk PNG (IHDR + single IDAT with zlib bytes z + IEND) for 8-bit RGBA w x h.
+(def- mk-3chunk-rgba-z ((w i64) (h i64) (z str)) -> str
+  (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr w h 8 6 0)) (mk-chunk "IDAT" z) (mk-chunk "IEND" "")))
+
+;; Appends ramp bytes (i & 255) for i in [k..n) into sb.
+(def- fill-ramp ((sb !strbuf) (k i64) (n i64)) -> !strbuf
+  (if (fx>= k n) sb (fill-ramp (strbuf-push-byte! sb (fxand k 255)) (fx+ k 1) n)))
+
+;; Builds a 316-byte zlib stream (stored 300B + fixed match len=16 dist=300+extra) with given cinfo (0..7).
+(def- mk-dist300-zlib ((cinfo i64) (extra i64)) -> str
+  (let* ((want (strbuf-to-str (fill-ramp (fill-ramp (strbuf-new 316) 0 300) 0 16)))
+         (ad (adler32-update 1 want 0 316))
+         (body (cat (bytes-of (list 0 44 1 211 254) (strbuf-new 5)) (sub want 0 300)
+                    (bytes-of (list 67 15 (fx+ 43 extra) 0 (fxand (fxshr ad 24) 255) (fxand (fxshr ad 16) 255)
+                                    (fxand (fxshr ad 8) 255) (fxand ad 255)) (strbuf-new 8)))))
+    (reheader-cinfo (cat "xx" body) cinfo)))
+
+;; Appends filter-0 RGBA8 scanlines y..h-1 of row-bytes rb into sb.
+(def- mk-raw-rgba-rows ((y i64) (h i64) (rb i64) (sb !strbuf)) -> str
+  (if (fx>= y h) (strbuf-to-str sb) (mk-raw-rgba-rows (fx+ y 1) h rb (fill-ramp (strbuf-push-byte! sb 0) y (fx+ y rb)))))
+
+;; True iff 3-chunk 32x32 RGBA8 PNG with re-headered cinfo decodes identically to ref32.
+(def- icon32-cinfo-ok? ((z32 str) (ref32 u8-vec) (cinfo i64)) -> bool
+  (match (png/png-decode-image (mk-3chunk-rgba-z 32 32 (reheader-cinfo z32 cinfo)))
+    ((res/Ok im) (u8-vec-eq-range (img/image-bytes im) 0 ref32 0 4096)) ((res/Err _) nil)))
+
+;; Verifies RFC 1950 CINFO=0..7 admission, window-bound fallback, invalid-distance rejection, and 3-chunk CINFO=5 icons.
+(def- test-cinfo-and-icon-r5 () -> bool
+  (let* ((raw32 (strbuf-to-str (fill-ramp (strbuf-new 4128) 0 4128)))
+         (z32 (z/zlib-compress (mk-raw-rgba-rows 0 32 128 (strbuf-new 4128))))
+         (ref32 (match (png/png-decode-image (mk-3chunk-rgba-z 32 32 z32)) ((res/Ok im) (img/image-bytes im)) ((res/Err _) (u8-vec-make 0 0))))
+         (z9 (z/zlib-compress (mk-raw-rgba-rows 0 9 32 (strbuf-new 297))))
+         (zd0 (mk-dist300-zlib 0 0)) (zd1 (mk-dist300-zlib 1 0))
+         (zd0-bad (mk-dist300-zlib 0 1)) (zd1-bad (mk-dist300-zlib 1 1))
+         (z32r (reheader-cinfo (z/zlib-compress raw32) 5))
+         (z32-bad-adler (cat (sub z32r 0 (fx- (len z32r) 1)) (bytes-byte (fxxor (byte z32r (fx- (len z32r) 1)) 1))))
+         (ok-d0-fb (match (pz/zlib-inflate-png zd0 0 (len zd0) 316)
+                     ((res/Ok inf) (match inf ((pz/PngInfStr s) (and (fx= (len s) 316) (fx= (byte s 300) 0) (fx= (byte s 315) 15)))
+                                     ((pz/PngInfU8 _ _) nil) ((pz/PngInfChunks _ _) nil))) ((res/Err _) nil)))
+         (ok-d1 (match (pz/zlib-inflate-png zd1 0 (len zd1) 316)
+                  ((res/Ok inf) (match inf ((pz/PngInfU8 uv n) (and (fx= n 316) (fx= (u8-vec-ref uv 300) 0) (fx= (u8-vec-ref uv 315) 15)))
+                                  ((pz/PngInfStr s) (and (fx= (len s) 316) (fx= (byte s 300) 0) (fx= (byte s 315) 15)))
+                                  ((pz/PngInfChunks _ _) nil))) ((res/Err _) nil)))
+         (ok-r5-c5 (match (pz/zlib-inflate-png z32r 0 (len z32r) 4128)
+                     ((res/Ok inf) (match inf ((pz/PngInfU8 uv n) (and (fx= n 4128) (equal (bytes-from-tvec uv 0 n) raw32)))
+                                     ((pz/PngInfStr s) (equal s raw32)) ((pz/PngInfChunks _ _) nil))) ((res/Err _) nil))))
+    (and (fx= (u8-vec-len ref32) 4096) (icon32-cinfo-ok? z32 ref32 5) (icon32-cinfo-ok? z32 ref32 6) (icon32-cinfo-ok? z32 ref32 7)
+         (err-eq? (png/png-decode-image (mk-3chunk-rgba-z 32 32 (reheader-cinfo z32 8))) "png: zlib: invalid window size")
+         (ok-any? (png/png-decode-image (mk-3chunk-rgba-z 8 9 (reheader-cinfo z9 0))))
+         (ok-any? (png/png-decode-image (mk-3chunk-rgba-z 8 9 (reheader-cinfo z9 1))))
+         (ok-any? (png/png-decode-image (mk-3chunk-rgba-z 8 9 (reheader-cinfo z9 4))))
+         ok-d0-fb ok-d1 ok-r5-c5
+         (err-eq? (pz/zlib-inflate-png zd1-bad 0 (len zd1-bad) 316) "deflate: invalid distance too far back")
+         (err-eq? (pz/zlib-inflate-png zd0-bad 0 (len zd0-bad) 316) "deflate: invalid distance too far back")
+         (err-eq? (png/png-decode-image (mk-3chunk-rgba-z 32 32 z32-bad-adler)) "png: zlib: adler-32 mismatch"))))
+
+;; Verifies truncated single-IDAT PNG with valid continuation/EOB in 4-byte CRC trailer and corrupt 2 KiB 1024x512 RGBA8 IDAT.
+(def- test-r5-trunc-crc-and-bad2m () -> bool
+  (let* ((zt (cat (bytes-of (list 120 1 99 96 98 96) (strbuf-new 6)) (bytes-from-tvec (u8-vec-make 293 96) 0 293)))
+         (crc (pz/crc32-range 0 (cat "IDAT" zt) 0 303))
+         (ad (adler32-update 1 (u8-vec-set (u8-vec-make 297 0) 1 2) 0 297))
+         (zfull (cat zt (bytes-of (list 0 0) (strbuf-new 2)) (strbuf-to-str (push-be32 (strbuf-new 4) ad))))
+         (z-bad2m (cat (bytes-of (list 120 156 5 0) (strbuf-new 4)) (bytes-from-tvec (u8-vec-make 2044 255) 0 2044))))
+    (and (fx= (fxand (fxshr crc 24) 255) 0) (fx= (fxand (fxshr crc 16) 3) 0)
+         (ok-any? (pz/zlib-inflate-png zfull 0 305 297))
+         (err-eq? (pz/zlib-inflate-png zfull 0 299 297) "deflate: unexpected end of stream")
+         (err-eq? (png/png-decode-image (mk-3chunk-rgba-z 8 9 zt)) "png: deflate: unexpected end of stream")
+         (err-eq? (png/png-decode-image (mk-3chunk-rgba-z 1024 512 z-bad2m))
+                  "png: deflate: invalid code length code lengths"))))
+
 ;; Runs all png pure tests.
 (def main () -> str
   (cond
@@ -1919,4 +1994,6 @@
     ((not (test-plte-rgb-final-pixel)) "FAIL: test-plte-rgb-final-pixel")
     ((not (test-a7-pal8-strip-oob)) "FAIL: test-a7-pal8-strip-oob")
     ((not (test-plte-spec-rules)) "FAIL: test-plte-spec-rules")
+    ((not (test-cinfo-and-icon-r5)) "FAIL: test-cinfo-and-icon-r5")
+    ((not (test-r5-trunc-crc-and-bad2m)) "FAIL: test-r5-trunc-crc-and-bad2m")
     (t "ALL_TESTS_PASSED")))
