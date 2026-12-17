@@ -1461,6 +1461,8 @@ static void rt_pin_cublas_libs_nodelete(const RtState *st) {
 static void rt_pin_cublas_libs_nodelete(const RtState *st) { (void)st; }
 #endif
 
+static void rt_kernel_ht_rehash(RtState *st);
+
 static void rt_cuda_shutdown(RtState *st) {
     if (!st->cu.loaded && !st->cu.dl_handle) return;
 
@@ -1709,6 +1711,9 @@ static void rt_cuda_shutdown(RtState *st) {
                 st->kernels[i].in_use = false;
             }
         }
+        /* Rebuild kernel dedup hash table to drop unloaded PTX entries cleanly (retaining any CPU entries). */
+        rt_kernel_ht_rehash(st);
+        st->kernel_next_free = 1;
         (void)rt_dlpack_pool_sync(st);
         if (st->dlpack_pool_ev && st->cu.cuEventDestroy_v2) {
             (void)st->cu.cuEventDestroy_v2(st->dlpack_pool_ev);
@@ -2268,8 +2273,152 @@ static void rt_c11_cache_key(const RtIsaFingerprint *fp, bool use_fma,
 static bool rt_cuda_kernel_prepare_smem(RtState *st, RtKernel *k, uint32_t smem_bytes,
                                         char *errcode, char *errbuf, size_t errsz);
 
-static bool rt_cuda_kernel_prepare_smem(RtState *st, RtKernel *k, uint32_t smem_bytes,
-                                        char *errcode, char *errbuf, size_t errsz);
+static inline uint64_t rt_fnv1a_bytes(uint64_t h, const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+/* Identity hash for kernel dedup (omits dyn_smem_bytes so reloads with higher dyn_smem upgrade in place). */
+static uint64_t rt_kernel_identity_hash(bool is_ptx, const char *name,
+                                        uint32_t bx, uint32_t by, uint32_t bz, uint32_t smem_bytes,
+                                        int naliases, const RtAlias *aliases, const char code_sha[65]) {
+    uint64_t h = 14695981039346656037ULL;
+    uint8_t ptx_b = is_ptx ? 1u : 0u;
+    h = rt_fnv1a_bytes(h, &ptx_b, sizeof(ptx_b));
+    h = rt_fnv1a_bytes(h, name, strlen(name) + 1u);
+    h = rt_fnv1a_bytes(h, &bx, sizeof(bx));
+    h = rt_fnv1a_bytes(h, &by, sizeof(by));
+    h = rt_fnv1a_bytes(h, &bz, sizeof(bz));
+    h = rt_fnv1a_bytes(h, &smem_bytes, sizeof(smem_bytes));
+    h = rt_fnv1a_bytes(h, &naliases, sizeof(naliases));
+    if (naliases > 0 && aliases) {
+        h = rt_fnv1a_bytes(h, aliases, (size_t)naliases * sizeof(RtAlias));
+    }
+    h = rt_fnv1a_bytes(h, code_sha, 64u);
+    return h;
+}
+
+static bool rt_kernel_identity_eq(const RtKernel *ek, bool is_ptx, const char *name,
+                                  uint32_t bx, uint32_t by, uint32_t bz, uint32_t smem_bytes,
+                                  int naliases, const RtAlias *aliases, const char code_sha[65]) {
+    if (!ek->in_use || ek->is_ptx != is_ptx ||
+        ek->bx != bx || ek->by != by || ek->bz != bz ||
+        ek->smem_bytes != smem_bytes || ek->naliases != naliases ||
+        strcmp(ek->name, name) != 0 || strcmp(ek->code_sha, code_sha) != 0) {
+        return false;
+    }
+    for (int a = 0; a < naliases; ++a) {
+        if (!aliases ||
+            ek->aliases[a].ro_idx != aliases[a].ro_idx ||
+            ek->aliases[a].mut_idx != aliases[a].mut_idx) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void rt_kernel_ht_rehash(RtState *st) {
+    memset(st->kernel_ht, 0, sizeof(st->kernel_ht));
+    st->kernel_ht_used = 0;
+    for (int i = 1; i < RT_MAX_KERNELS; ++i) {
+        const RtKernel *ek = &st->kernels[i];
+        if (!ek->in_use) continue;
+        uint64_t h = rt_kernel_identity_hash(ek->is_ptx, ek->name, ek->bx, ek->by, ek->bz,
+                                             ek->smem_bytes, ek->naliases, ek->aliases, ek->code_sha);
+        uint32_t pos = (uint32_t)h & RT_KERNEL_HASH_MASK;
+        for (uint32_t step = 0; step < RT_KERNEL_HASH_SIZE; ++step) {
+            if (st->kernel_ht[pos] == RT_KERNEL_HT_EMPTY) {
+                st->kernel_ht[pos] = (int16_t)i;
+                st->kernel_ht_used++;
+                break;
+            }
+            pos = (pos + 1u) & RT_KERNEL_HASH_MASK;
+        }
+    }
+}
+
+static int rt_kernel_ht_find(RtState *st, uint64_t h, bool is_ptx, const char *name,
+                             uint32_t bx, uint32_t by, uint32_t bz, uint32_t smem_bytes,
+                             int naliases, const RtAlias *aliases, const char code_sha[65]) {
+    uint32_t pos = (uint32_t)h & RT_KERNEL_HASH_MASK;
+    for (uint32_t step = 0; step < RT_KERNEL_HASH_SIZE; ++step) {
+        int16_t s = st->kernel_ht[pos];
+        if (s == RT_KERNEL_HT_EMPTY) return 0;
+        if (s > 0 && s < RT_MAX_KERNELS &&
+            rt_kernel_identity_eq(&st->kernels[s], is_ptx, name, bx, by, bz, smem_bytes,
+                                  naliases, aliases, code_sha)) {
+            return (int)s;
+        }
+        pos = (pos + 1u) & RT_KERNEL_HASH_MASK;
+    }
+    return 0;
+}
+
+static void rt_kernel_ht_insert(RtState *st, int slot) {
+    if (st->kernel_ht_used >= (RT_KERNEL_HASH_SIZE * 3) / 4) {
+        rt_kernel_ht_rehash(st);
+    }
+    const RtKernel *k = &st->kernels[slot];
+    uint64_t h = rt_kernel_identity_hash(k->is_ptx, k->name, k->bx, k->by, k->bz,
+                                         k->smem_bytes, k->naliases, k->aliases, k->code_sha);
+    uint32_t pos = (uint32_t)h & RT_KERNEL_HASH_MASK;
+    int32_t first_tomb = -1;
+    for (uint32_t step = 0; step < RT_KERNEL_HASH_SIZE; ++step) {
+        int16_t s = st->kernel_ht[pos];
+        if (s == (int16_t)slot) return;
+        if (s == RT_KERNEL_HT_TOMB && first_tomb < 0) {
+            first_tomb = (int32_t)pos;
+        } else if (s == RT_KERNEL_HT_EMPTY) {
+            if (first_tomb >= 0) {
+                st->kernel_ht[first_tomb] = (int16_t)slot;
+            } else {
+                st->kernel_ht[pos] = (int16_t)slot;
+                st->kernel_ht_used++;
+            }
+            return;
+        }
+        pos = (pos + 1u) & RT_KERNEL_HASH_MASK;
+    }
+    if (first_tomb >= 0) {
+        st->kernel_ht[first_tomb] = (int16_t)slot;
+    }
+}
+
+static void rt_kernel_ht_remove(RtState *st, int slot) {
+    if (slot <= 0 || slot >= RT_MAX_KERNELS) return;
+    const RtKernel *k = &st->kernels[slot];
+    uint64_t h = rt_kernel_identity_hash(k->is_ptx, k->name, k->bx, k->by, k->bz,
+                                         k->smem_bytes, k->naliases, k->aliases, k->code_sha);
+    uint32_t pos = (uint32_t)h & RT_KERNEL_HASH_MASK;
+    for (uint32_t step = 0; step < RT_KERNEL_HASH_SIZE; ++step) {
+        int16_t s = st->kernel_ht[pos];
+        if (s == RT_KERNEL_HT_EMPTY) return;
+        if (s == (int16_t)slot) {
+            st->kernel_ht[pos] = RT_KERNEL_HT_TOMB;
+            return;
+        }
+        pos = (pos + 1u) & RT_KERNEL_HASH_MASK;
+    }
+}
+
+/* Frees one kernel slot, releasing its CUDA module or dlopen handle and tombstoning its dedup entry. */
+static inline bool rt_kernel_free_slot(RtState *st, int slot) {
+    if (!st || slot <= 0 || slot >= RT_MAX_KERNELS || !st->kernels[slot].in_use) return false;
+    RtKernel *k = &st->kernels[slot];
+    rt_kernel_ht_remove(st, slot);
+    if (k->is_ptx && k->cu_mod && st->cu.loaded && st->cu.cuModuleUnload) {
+        (void)st->cu.cuModuleUnload(k->cu_mod);
+    } else if (!k->is_ptx && k->dl_handle) {
+        dlclose(k->dl_handle);
+    }
+    memset(k, 0, sizeof(*k));
+    st->kernel_next_free = slot;
+    return true;
+}
 
 static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
                           uint32_t bx, uint32_t by, uint32_t bz, uint32_t smem_bytes,
@@ -2298,41 +2447,26 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
     char code_sha[65];
     rt_sha256_hex(&code_ctx, code_sha);
 
-    /* Deduplicate identical kernels before allocating a slot or compiling */
-    for (int i = 1; i < RT_MAX_KERNELS; ++i) {
-        RtKernel *ek = &st->kernels[i];
-        if (!ek->in_use) continue;
-        if (ek->is_ptx != is_ptx ||
-            ek->bx != bx || ek->by != by || ek->bz != bz ||
-            ek->smem_bytes != smem_bytes ||
-            ek->naliases != naliases ||
-            strcmp(ek->name, name) != 0 ||
-            strcmp(ek->code_sha, code_sha) != 0) {
-            continue;
-        }
-        bool aliases_match = true;
-        for (int a = 0; a < naliases; ++a) {
-            if (!aliases ||
-                ek->aliases[a].ro_idx != aliases[a].ro_idx ||
-                ek->aliases[a].mut_idx != aliases[a].mut_idx) {
-                aliases_match = false;
-                break;
+    /* O(1) amortized dedup lookup via per-session open-addressed hash table */
+    uint64_t kh = rt_kernel_identity_hash(is_ptx, name, bx, by, bz, smem_bytes, naliases, aliases, code_sha);
+    int hit = rt_kernel_ht_find(st, kh, is_ptx, name, bx, by, bz, smem_bytes, naliases, aliases, code_sha);
+    if (hit > 0) {
+        if (is_ptx && dyn_smem_bytes > 0u) {
+            if (!rt_cuda_kernel_prepare_smem(st, &st->kernels[hit], dyn_smem_bytes, errcode, errbuf, errsz)) {
+                return -1;
             }
         }
-        if (aliases_match) {
-            if (is_ptx && dyn_smem_bytes > 0u) {
-                if (!rt_cuda_kernel_prepare_smem(st, ek, dyn_smem_bytes, errcode, errbuf, errsz)) {
-                    return -1;
-                }
-            }
-            return i;
-        }
+        return hit;
     }
 
+    /* O(1) amortized slot allocation via cyclic free-slot cursor */
     int slot = -1;
-    for (int i = 1; i < RT_MAX_KERNELS; ++i) {
-        if (!st->kernels[i].in_use) {
-            slot = i;
+    int cur = (st->kernel_next_free >= 1 && st->kernel_next_free < RT_MAX_KERNELS) ? st->kernel_next_free : 1;
+    for (int off = 0; off < RT_MAX_KERNELS - 1; ++off) {
+        int cand = 1 + ((cur - 1 + off) % (RT_MAX_KERNELS - 1));
+        if (!st->kernels[cand].in_use) {
+            slot = cand;
+            st->kernel_next_free = (cand + 1 < RT_MAX_KERNELS) ? (cand + 1) : 1;
             break;
         }
     }
@@ -2641,6 +2775,7 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
     if (naliases > 0 && aliases) {
         memcpy(k->aliases, aliases, (size_t)naliases * sizeof(RtAlias));
     }
+    rt_kernel_ht_insert(st, slot);
     return slot;
 }
 
@@ -3041,6 +3176,7 @@ static bool rt_kernel_launch(RtState *st, int kid,
 static void rt_kernels_cleanup(RtState *st) {
     for (int i = 1; i < RT_MAX_KERNELS; ++i) {
         if (st->kernels[i].in_use && !st->kernels[i].is_ptx && st->kernels[i].dl_handle) {
+            rt_kernel_ht_remove(st, i);
             dlclose(st->kernels[i].dl_handle);
             st->kernels[i].dl_handle = NULL;
             st->kernels[i].cpu_fn = NULL;
