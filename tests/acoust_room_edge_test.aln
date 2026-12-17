@@ -182,11 +182,25 @@
          (exact-qwave-pole? 873854933390215.1 320.95019856830214 1.6500184821628736e-08 lim)
          (subnormal-freq-ok? lim)
          (r/err-p (duct/acoust-input-impedance q-oo 'closed 0.0 0.0)))))
-;; Verify exact quarter-wave pole invariance across densities, near-integer RIR peak accuracy, O(1) duct re-entry, mixed cascades, and MUSIC scaling.
+;; Verify forged DuctSegments with numeric kind=0.0/1.0 are rejected and never bypass geometry, area, b=0, or loss validation.
+(def- vec-set-forged-duct-ok? ((lim room/AcoustLimits)) -> bool
+  (let* ((f-loss (car (parse-lisp "#(__struct_acoust_duct/ductsegment 0.0 1.0 0.01 0.0 5.0)")))
+         (f-neg-a (car (parse-lisp "#(__struct_acoust_duct/ductsegment 0.0 1.0 -0.01 0.0 0.0)")))
+         (f-big-l (car (parse-lisp "#(__struct_acoust_duct/ductsegment 0.0 1e20 0.01 0.0 0.0)")))
+         (f-nz-b (car (parse-lisp "#(__struct_acoust_duct/ductsegment 0.0 1.0 0.01 7.0 0.0)")))
+         (f-tiny-a (car (parse-lisp "#(__struct_acoust_duct/ductsegment 0.0 1.0 1e-300 0.0 0.0)")))
+         (f-st-a (car (parse-lisp "#(__struct_acoust_duct/ductsegment 1.0 1.0 -0.01 0.0 0.0)"))))
+    (and (r/err-p (duct/acoust-duct-tmm (vec f-loss) 100.0 1.2 343.0 lim))
+         (r/err-p (duct/acoust-duct-tmm (vec f-neg-a) 100.0 1.2 343.0 lim))
+         (r/err-p (duct/acoust-duct-tmm (vec f-big-l) 1e-9 1.2 343.0 lim))
+         (r/err-p (duct/acoust-duct-tmm (vec f-nz-b) 100.0 1.2 343.0 lim))
+         (r/err-p (duct/acoust-duct-tmm (vec f-tiny-a) 100.0 1.2 343.0 lim))
+         (r/err-p (duct/acoust-duct-tmm (vec f-st-a) 100.0 1.2 343.0 lim)))))
+;; Verify exact quarter-wave pole invariance across densities, near-integer RIR peak accuracy, O(1) duct re-entry, mixed cascades, vec-set forgeries, and MUSIC scaling.
 (def- audit-regressions? ((lim room/AcoustLimits)) -> bool
   (and (qwave-pole-ok? 1.0 lim) (qwave-pole-ok? 1.2 lim) (qwave-pole-ok? 1.21 lim)
        (qwave-pole-ok? 1.225 lim) (qwave-pole-ok? 0.9 lim)
-       (high-mode-poles-ok? lim)
+       (high-mode-poles-ok? lim) (vec-set-forged-duct-ok? lim)
        (near-int-rir-ok? 7.999999999999998 8 lim) (near-int-rir-ok? 99.99999999999999 100 lim)
        (duct-slow-reenter-ok? lim) (duct-mixed-cascade-ok? lim) (music-snapshot-scale-ok? lim)))
 ;; The marker is emitted only after all checks have succeeded under the current heap configuration.
