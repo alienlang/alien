@@ -4,6 +4,7 @@
 ;;; bytecode limit, and atomic eject security test suite for Backends #5 & #6.
 
 (import touch.aot_native_common :as nc)
+(import touch.aot_native_features :as nf)
 (import touch.codec :as codec)
 (import result :as res)
 (import touch.aot_c11 :as c11)
@@ -1458,7 +1459,11 @@
        "          (default-style) nil)\n"
        "        (if (= (State-push s) 1)\n"
        "          (view-tree root (make-present 1 1 \"Detail\" (v-node 5 20 (vec (make-prop 100 \"Sc\")) (vec (make-bind 2 9)) nil (default-style) nil)))\n"
-       "          root)))))\n"
+       "          (if (= (State-push s) 2)\n"
+       "            (view-tree root (make-present 2 2 \"Sheet\" (v-node 4 21 (vec (make-prop 100 \"Sh\")) nil nil (default-style) nil)))\n"
+       "            (if (= (State-push s) 3)\n"
+       "              (view-tree root (make-present 3 3 \"Alert\" (v-node 4 22 (vec (make-prop 100 \"Al\")) nil nil (default-style) nil)))\n"
+       "              root)))))))\n"
        "(def render-row ((s State) (lid i64) (idx i64)) -> VNode (v-node 4 (+ 100 idx) (vec (make-prop 100 \"r\")) nil nil (default-style) nil))\n"))
 
 ;; Find the first byte index of non-empty needle in hay, or -1 if absent.
@@ -1988,7 +1993,7 @@
          (_ (need (str-contains? ui-src "val pL = if (padRtl) s.padRightQ4 else s.padLeftQ4") "compose asymmetric RTL padding swap (Sol M2 / Neon L4)"))
          (_ (need (str-contains? ui-src "val fp = KtRegSlideFloatSpec(d, curve)") "compose FADE honors curve + durMs (Sol M6)"))
          (_ (need (str-contains? ui-src "rememberModalBottomSheetState(skipPartiallyExpanded = true)") "compose full-expanded sheet"))
-         (_ (need (str-contains? ui-src "if (curJumpSeq > 0L && holder.shouldApplyLazyJump(vn.listId, curJumpSeq)) return@collect") "compose scroll collector survives jump"))
+         (_ (need (str-contains? ui-src "if (jumpSeq > 0L && holder.shouldApplyLazyJump(listId, jumpSeq)) return@LaunchedEffect") "compose scroll observer survives jump"))
          (_ (need (str-contains? ui-src "Bitmap.Config.ARGB_8888") "compose ImageLoader ARGB_8888 decode"))
          (_ (need (str-contains? ui-src "if (!stored) { bmp.recycle(); return null }") "compose ImageLoader fail-closed budget"))
          (_ (need (str-contains? ui-src "rtl: Boolean = false") "compose explicit RTL layout flag"))
@@ -2379,16 +2384,442 @@
          ") (v-vstack " (str lv) " (default-style) (vec " (mk-chain-kids 0 k) "))))\n"
          (mk-chain-fns (- lv 1) k))))
 
-;; Verify memoized presentation analysis stays linear on a 7-level x 32-call let* chain.
+;; Verify memoized presentation analysis stays linear on a 7-level x 32-call let* chain (< 2000 ms budget).
 (def- check-mf-chain-memo () -> i64 (!io)
   (let* ((src (cat "(struct State (x i64))\n(def init () -> State (make-State 0))\n"
                    "(def update ((s State) (ev Event)) -> (pair State (list Effect)) (cons s nil))\n"
                    "(def h7 ((s State)) (v-text 1 (default-style) \"x\"))\n"
                    (mk-chain-fns 6 32)
                    "(def view ((s State)) (h1 s))\n"))
+         (mir (fe/fe-ok-mir (fe/fe-compile src)))
+         (t0 (sys-time-ns))
+         (mf (nf/analyze-mir-features mir))
+         (dt (/ (- (sys-time-ns) t0) 1000000))
+         (_ (need (< dt 2000) (cat "mf chain memo exceeded 2s budget: " (str dt) " ms")))
+         (_ (need (not (nf/mirfeatures-has-present mf)) "mf chain memo: no false presentation in MirFeatures"))
          (ui (find-kt-content (kt/kotlin-ok-files (kt/aot-compile-kotlin-src src (nc/make-kotlinemitopts "MemoChain" "com.shake.mc" t nil 2 63))) "MemoChainUi.kt"))
          (_ (need (not (str-contains? ui "ModalBottomSheet(")) "mf chain memo: no false presentation"))
          (_ (need (str-contains? ui "MemoChainFlexBox(") "mf chain memo: retains VStack FlexBox")))
+    0))
+
+;; Verify Wave-2 fail-closed M2 custom-hook rejection, full store contract, IME soundness, and layout/a11y parity.
+(def- check-wave2-m2-probes ((d str) (swiftc str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((pf-src (read-file "examples/touch/pulse_feed.aln"))
+         ;; 1. Kotlin JVM: noop-update PulseFeed public contract, frozen schemaDesc, and M2 rejection
+         (kd (cat d "/kt_w2_m2"))
+         (_ (run-ok (list "mkdir" "-p" (cat kd "/src")) "mkdir kt_w2_m2"))
+         (pf-kt (kt/kotlin-ok-files (kt/aot-compile-kotlin-src pf-src (nc/make-kotlinemitopts "PfM2" "com.shake.pfm2" t nil 2 63))))
+         (pf-ui (find-kt-content pf-kt "PfM2Ui.kt"))
+         (sa (str-find-idx pf-ui "public data class PfM2EffectReceipt" 0))
+         (sb (str-find-idx pf-ui "public typealias PfM2NativeViewSlot" 0))
+         (sc (str-find-idx pf-ui "public class PfM2StateHolder(" 0))
+         (sd (str-find-idx pf-ui "public class PfM2ViewModel" 0))
+         (_ (need (and (> sa 0) (> sb sa) (> sc sb) (> sd sc)) "pf m2 shim bounds"))
+         (pf-shim (cat "package com.shake.pfm2\nimport java.util.concurrent.atomic.AtomicLong\n"
+                       "public interface MutableState<T> { var value: T }\n"
+                       "public fun <T> mutableStateOf(v: T): MutableState<T> = object : MutableState<T> { override var value: T = v }\n"
+                       "public interface StateFlow<out T> { val value: T }\n"
+                       "public class MutableStateFlow<T>(override var value: T) : StateFlow<T>\n"
+                       "public fun <T> MutableStateFlow<T>.asStateFlow(): StateFlow<T> = this\n"
+                       (sub pf-ui sa sb) "\n" (sub pf-ui sc sd) "\n"))
+         (_ (write-file (cat kd "/src/PfM2HolderShim.kt") pf-shim))
+         (non-ui (write-kt-except (cat kd "/src") pf-kt "PfM2Ui.kt"))
+         (pf-drv (cat "package com.shake.pfm2\nfun main() {\n"
+                      "  val b = PfM2Kernel.callbacks()\n"
+                      "  val mutDesc = b.schemaDesc.copyOf(); val mutPool = b.strPool.copyOf()\n"
+                      "  val mutCb = PfM2Runtime.KernelCallbacks(b.capMask, mutDesc, b.schemaHash, mutPool, b.entryInit, b.entryUpdate, b.entryView, null, b.entryRenderRow)\n"
+                      "  var a0 = ByteArray(0)\n"
+                      "  PfM2StateHolder(cb = mutCb).use { ok ->\n"
+                      "    check(ok.snapshot.value.revision == 1L && ok.snapshot.value.lastError == null && ok.renderRow(42L, 0L, 1L).first == 0)\n"
+                      "    a0 = ok.snapshot.value.stateAmst; check(a0.isNotEmpty())\n"
+                      "    mutDesc.fill(0)\n"
+                      "    check(ok.snapshot.value.stateAmst.contentEquals(a0))\n"
+                      "    val ext = a0.copyOf()\n"
+                      "    val pubSnap = PfM2RevisionSnapshot(1L, 1L, 1L, 1L, 1L, 0L, 1L, ok.snapshot.value.tree, ext, emptyList(), null)\n"
+                      "    ext[0] = (ext[0].toInt() xor 0xFF).toByte()\n"
+                      "    check(pubSnap.stateAmst.contentEquals(a0))\n"
+                      "    check(ok.resetStore() == 0 && ok.snapshot.value.revision == 2L)\n"
+                      "    check(ok.migrateFromSnapshot(a0) == 0 && ok.snapshot.value.revision == 3L)\n"
+                      "    check(ok.migrateFromSnapshot(ByteArray(4)) != 0 && ok.snapshot.value.revision == 3L)\n"
+                      "  }\n"
+                      "  val badUpd = PfM2Runtime.KernelCallbacks(b.capMask, b.schemaDesc, b.schemaHash, b.strPool, b.entryInit, { c, s, e -> b.entryUpdate(c, s, e) }, b.entryView, null, b.entryRenderRow)\n"
+                      "  PfM2StateHolder(cb = badUpd).use { h ->\n"
+                      "    check(h.snapshot.value.revision == 0L && h.snapshot.value.lastError == PfM2Runtime.AmStatus.ERR_INVALID)\n"
+                      "    check(h.resetStore() == PfM2Runtime.AmStatus.ERR_INVALID && h.snapshot.value.revision == 0L)\n"
+                      "    check(h.migrateFromSnapshot(a0) == PfM2Runtime.AmStatus.ERR_INVALID && h.snapshot.value.revision == 0L)\n"
+                      "    check(h.renderRow(42L, 0L, 0L).first == PfM2Runtime.AmStatus.ERR_INVALID)\n"
+                      "  }\n"
+                      "  val badMig = PfM2Runtime.KernelCallbacks(b.capMask, b.schemaDesc, b.schemaHash, b.strPool, b.entryInit, b.entryUpdate, b.entryView, { _, _, _ -> PfM2Runtime.AlienVal.NilVal }, b.entryRenderRow)\n"
+                      "  PfM2StateHolder(cb = badMig).use { h ->\n"
+                      "    check(h.snapshot.value.revision == 0L && h.snapshot.value.lastError == PfM2Runtime.AmStatus.ERR_INVALID)\n"
+                      "    check(h.resetStore() == PfM2Runtime.AmStatus.ERR_INVALID && h.migrateFromSnapshot(a0) == PfM2Runtime.AmStatus.ERR_INVALID)\n"
+                      "  }\n"
+                      "  val badJump = PfM2Runtime.KernelCallbacks(b.capMask, b.schemaDesc, b.schemaHash, b.strPool, b.entryInit, b.entryUpdate, { _, _ -> PfM2Runtime.AlienVal.VNodeVal(PfM2Runtime.AlienVNode(9, 1L, PfM2Runtime.AmLayoutStyle(), emptyArray(), emptyArray(), emptyArray(), 0L, 42L, 10L, 640, 1, 2, true, 160L, 1L)) }, null, b.entryRenderRow)\n"
+                      "  PfM2StateHolder(cb = badJump).use { h -> check(h.snapshot.value.revision == 0L && h.snapshot.value.lastError == PfM2Runtime.AmStatus.ERR_INVALID) }\n"
+                      "}\n"))
+         (_ (write-file (cat kd "/src/PfM2Main.kt") pf-drv))
+         (jar (cat kd "/pfm2.jar"))
+         (_ (run-ok (append (list kotlinc "-include-runtime" "-d" jar (cat kd "/src/PfM2HolderShim.kt") (cat kd "/src/PfM2Main.kt")) non-ui) "kotlinc Wave-2 noop-update M2 rejection"))
+         (_ (run-ok (list java-bin "-jar" jar) "run kotlinc Wave-2 noop-update M2 rejection"))
+         ;; 2. Swift 6: real Observation tracking, cached stateAmst, public snapshot/slot parity, and unforgeable M2 rejection
+         (pf-sw (sw/swift-ok-src (sw/aot-compile-swift-src pf-src (nc/make-swiftemitopts "PfM2Sw" t nil 2 63))))
+         (sw-a (str-find-idx pf-sw "\n#if canImport(SwiftUI)" 0))
+         (sw-b (str-find-idx pf-sw "\n@MainActor\npublic final class PfM2SwStore:" 0))
+         (sw-c (str-find-idx pf-sw "\npublic struct PfM2SwRootView<" 0))
+         (_ (need (and (> sw-a 0) (> sw-b sw-a) (> sw-c sw-b)) "pf sw m2 shim bounds"))
+         (_ (need (str-contains? pf-sw "func makeNativeView(kind: Swift.String, config: Swift.String") "noop sw NativeViewSlot signature parity"))
+         (_ (need (str-contains? pf-sw "public let effectId: Swift.UInt32") "noop sw EffectReceipt parity"))
+         (_ (need (str-contains? pf-sw "alignment: .topLeading") "noop sw LazyVStack row alignment parity"))
+         (pf-sw-drv (cat (sub pf-sw 0 sw-a)
+                         "\n#if canImport(Foundation)\nimport Foundation\n#endif\nimport Observation\n"
+                         "public struct PfM2SwEffectReceipt: Swift.Sendable, Swift.Hashable { public let storeInstanceId: Swift.UInt64; public let receiptGen: Swift.UInt64; public let codeEpoch: Swift.UInt32; public let effectId: Swift.UInt32; public let completionKind: Swift.UInt8 }\n"
+                         (sub pf-sw sw-b sw-c)
+                         "\nfinal class ObsBox: @unchecked Sendable { var hits = 0 }\n"
+                         "@main struct PfM2SwMain {\n  @MainActor static func main() {\n"
+                         "    let ok = PfM2SwStore()\n"
+                         "    precondition(ok.initError == 0 && ok.snapshot.revision == 1 && ok.snapshot.mainRoot?.vnode.kind == 9 && ok.snapshot.screens.isEmpty)\n"
+                         "    precondition(ok.renderRow(listId: 42, rowIndex: 0)?.kind == 4)\n"
+                         "    var a0 = ok.snapshot.stateAmst; precondition(!a0.isEmpty)\n"
+                         "    let orig0 = a0[0]; a0[0] ^= 0xFF\n"
+                         "    precondition(ok.snapshot.stateAmst[0] == orig0)\n"
+                         "    let validAmst = ok.snapshot.stateAmst\n"
+                         "    let ob1 = ObsBox()\n"
+                         "    withObservationTracking({ _ = ok.snapshot }, onChange: { ob1.hits += 1 })\n"
+                         "    precondition(ok.resetStore() == 0 && ok.snapshot.revision == 2 && ob1.hits == 1)\n"
+                         "    let ob2 = ObsBox()\n"
+                         "    withObservationTracking({ _ = ok.snapshot }, onChange: { ob2.hits += 1 })\n"
+                         "    precondition(ok.migrateFromSnapshot(validAmst) == 0 && ok.snapshot.revision == 3 && ob2.hits == 1)\n"
+                         "    precondition(ok.migrateFromSnapshot([1, 2, 3]) != 0 && ok.snapshot.revision == 3)\n"
+                         "    let b = PfM2SwKernel.defaultHooks()\n"
+                         "    let badUpd = PfM2SwRuntime.KernelHooks(profile: b.profile, policyMask: b.policyMask, moduleCapMask: b.moduleCapMask, schemaDesc: b.schemaDesc, schemaHash: b.schemaHash, strPool: b.strPool, hasMigrate: false, hasRenderRow: true, fnInit: b.fnInit, fnUpdate: b.fnUpdate, fnView: b.fnView, fnMigrate: nil, fnRenderRow: b.fnRenderRow)\n"
+                         "    let sBad = PfM2SwStore(hooks: badUpd)\n"
+                         "    precondition(sBad.initError == PfM2SwRuntime.AmStatus.errInvalid && sBad.snapshot.revision == 0 && sBad.resetStore() == PfM2SwRuntime.AmStatus.errInvalid && sBad.migrateFromSnapshot(validAmst) == PfM2SwRuntime.AmStatus.errInvalid)\n"
+                         "  }\n}\n"))
+         (_ (write-file (cat d "/pf_m2_sw.swift") pf-sw-drv))
+         (_ (run-ok (list swiftc "-parse-as-library" "-swift-version" "6" "-strict-concurrency=complete" (cat d "/pf_m2_sw.swift") "-o" (cat d "/pf_m2_sw_bin")) "swiftc Wave-2 noop-update M2 rejection"))
+         (_ (run-ok (list (cat d "/pf_m2_sw_bin")) "run swiftc Wave-2 noop-update M2 rejection"))
+         ;; 3. Interprocedural style-flow helper probe + exact 3-bit pres-mask & IME soundness & StaticDash parity
+         (st-no-flow (cat "(struct State (x i64))\n(def init () -> State (make-State 0))\n"
+                          "(def update ((s State) (ev Event)) (cons (make-State (+ (State-x s) 1)) nil))\n"
+                          "(def my-st ((h i64)) (make-style -1 h 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 1 0 255))\n"
+                          "(def view ((s State)) (v-vstack 1 (my-st 640) (vec (v-text 2 (default-style) \"ok\"))))\n"))
+         (st-yes-flow (cat "(struct State (x i64))\n(def init () -> State (make-State 0))\n"
+                           "(def update ((s State) (ev Event)) (cons (make-State (+ (State-x s) 1)) nil))\n"
+                           "(def my-st ((h i64)) (make-style -1 h 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 1 0 255 1))\n"
+                           "(def view ((s State)) (v-vstack 1 (my-st 640) (vec (v-text 2 (default-style) \"ok\"))))\n"))
+         (mf-nf (nf/analyze-mir-features (fe/fe-ok-mir (fe/fe-compile st-no-flow))))
+         (mf-yf (nf/analyze-mir-features (fe/fe-ok-mir (fe/fe-compile st-yes-flow))))
+         (_ (need (not (nf/mf-has-flow? mf-nf)) "interprocedural 17-arg style helper has-flow == nil"))
+         (_ (need (nf/mf-has-flow? mf-yf) "interprocedural 18-arg wrap style helper has-flow == t"))
+         (ime-src (cat "(struct State (n i64))\n(def init () -> State (make-State 0))\n"
+                       "(def update ((s State) (e Event)) (if (= (ev-kind e) 13) (cons (make-State (ev-arg4 e)) nil) (cons s nil)))\n"
+                       "(def view ((s State)) (v-text 1 (default-style) (int->str (State-n s))))\n"))
+         (ime-ui (find-kt-content (kt/kotlin-ok-files (kt/aot-compile-kotlin-src ime-src (nc/make-kotlinemitopts "ImePrb" "com.shake.ime" t nil 2 63))) "ImePrbUi.kt"))
+         (_ (need (str-contains? ime-ui "WindowInsets.ime") "interactive app retains WindowInsets.ime for host INSETS/native slots"))
+         (_ (need (str-contains? ime-ui "LocalViewModelStoreOwner.current") "interactive AppEntry checks LocalViewModelStoreOwner"))
+         (_ (need (str-contains? ime-ui "DisposableEffect(fallback)") "ownerless AppEntry fallback disposes holder"))
+         (sd-src (cat "(struct State (n i64))\n(def init () -> State (make-State 7))\n"
+                      "(def update ((s State) (e Event)) (cons s nil))\n"
+                      "(def view ((s State)) (v-node 1 1 (vec (make-prop 1 -1) (make-prop 5 128) (make-prop 104 \"header\")) nil (vec (v-text 2 (default-style) \"H\")) (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 1) nil))\n"))
+         (sd-ui (find-kt-content (kt/kotlin-ok-files (kt/aot-compile-kotlin-src sd-src (nc/make-kotlinemitopts "SdPar" "com.shake.sd" t nil 2 63))) "SdParUi.kt"))
+         (sd-sw (sw/swift-ok-src (sw/aot-compile-swift-src sd-src (nc/make-swiftemitopts "SdPar" t nil 2 63))))
+         (_ (need (str-contains? sd-ui "if ((wmV == 1 || wmV == 2) && vn.style.hQ4 >= 0)") "noop kt FlowBox guards auto-height"))
+         (_ (need (str-contains? sd-ui "if (rad > 0 || SdParFindI32Prop(vn, 12, 0) != 0)") "noop kt clips corner radius"))
+         (_ (need (str-contains? sd-ui "arole == \"header\"") "noop kt preserves header heading"))
+         (_ (need (str-contains? sd-ui "WindowInsets.systemBars") "noop kt preserves safe-area insets"))
+         (_ (need (str-contains? sd-sw "@Environment(\\.layoutDirection)") "noop sw preserves system RTL"))
+         (_ (need (str-contains? sd-sw "let childTightW =") "noop sw preserves flex/overlay tightW"))
+         (_ (need (str-contains? sd-sw "arole == \"header\"") "noop sw preserves full accessibility traits"))
+         ;; 4. NAV-only omits ModalBottomSheet/AlertDialog & rejects PRES_SHEET/PRES_ALERT via SUPPORTED_FEATURE_FLAGS
+         (nav-src (cat "(struct State (n i64))\n(def init () -> State (make-State 0))\n"
+                       "(def update ((s State) (ev Event)) (cons (make-State (+ (State-n s) 1)) nil))\n"
+                       "(def view ((s State)) (if (> (State-n s) 0) (view-tree (v-button 1 (default-style) \"G\" 1) (make-present 1 1 \"D\" (v-text 2 (default-style) \"N\"))) (v-button 1 (default-style) \"G\" 1)))\n"))
+         (nav-ui (find-kt-content (kt/kotlin-ok-files (kt/aot-compile-kotlin-src nav-src (nc/make-kotlinemitopts "NavOnly" "com.shake.no" t nil 2 63))) "NavOnlyUi.kt"))
+         (_ (need (str-contains? nav-ui "NavOnlyNavStackHost(") "NAV-only retains NavStackHost"))
+         (_ (need (not (str-contains? nav-ui "ModalBottomSheet(")) "NAV-only omits ModalBottomSheet"))
+         (_ (need (not (str-contains? nav-ui "AlertDialog(")) "NAV-only omits AlertDialog"))
+         (_ (need (not (str-contains? nav-ui "NavOnlyRenderDoubleTapButton(")) "NAV-only omits DoubleTapButton"))
+         (_ (need (str-contains? pf-ui "key(mountEpoch, vn.listId)") "noop kt LazyColumn keyed by (mountEpoch, listId)"))
+         (_ (need (str-contains? pf-sw "PfM2SwRowViewId(mountEpoch: me, listId: lid, rowIndex: Swift.UInt32(idx))") "noop sw LazyVStack keyed by RowViewId"))
+         (_ (need (str-contains? pf-sw ".id(Swift.String(me) + \":\" + Swift.String(lid))") "noop sw ScrollView keyed by (mountEpoch, listId)")))
+    0))
+
+;; Verify Wave-2 Round-5 guarantees: Swift noop bounded visible+overscan row validation pre-commit
+;; (rollback on row overflow + errViewportRows + viewport rollback) and Kotlin noop viewport boundaries + dispatchUI validation.
+(def- check-wave2-r5-probes ((d str) (swiftc str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* (;; 1. Swift noop Store: 2-row list migrating to row layout overflow returns errOverflow, stays at rev 1, retains valid row 0
+         (row-src (cat "(struct State (bad i64))\n(def init () -> State (make-State 0))\n"
+                       "(def update ((s State) (e Event)) (cons s nil))\n"
+                       "(def view ((s State)) (v-vstack 1 (default-style) (vec (v-lazy-list 2 (make-style -1 3200 0 536870911 0 536870911 0 0 0 0 0 1 1 -1 0 0 255 0) 42 2 640 2 4 0 0 0))))\n"
+                       "(def render-row ((s State) (lid i64) (idx i64))\n"
+                       "  (if (= (State-bad s) 1)\n"
+                       "    (v-vstack (+ 100 idx) (default-style) (vec\n"
+                       "      (v-box 201 (make-style 160 300000000 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255 0) nil)\n"
+                       "      (v-box 202 (make-style 160 236870912 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255 0) nil)))\n"
+                       "    (v-text (+ 100 idx) (default-style) \"ok\")))\n"))
+         (row-sw (sw/swift-ok-src (sw/aot-compile-swift-src row-src (nc/make-swiftemitopts "RowRoll" t nil 2 63))))
+         (ra (str-find-idx row-sw "\n#if canImport(SwiftUI)" 0))
+         (rb (str-find-idx row-sw "\n@MainActor\npublic final class RowRollStore:" 0))
+         (rc (str-find-idx row-sw "\npublic struct RowRollRootView<" 0))
+         (_ (need (and (> ra 0) (> rb ra) (> rc rb)) "row roll sw bounds"))
+         (row-drv (cat (sub row-sw 0 ra)
+                       "\n#if canImport(Foundation)\nimport Foundation\n#endif\nimport Observation\n"
+                       "public struct RowRollEffectReceipt: Swift.Sendable, Swift.Hashable { public let storeInstanceId: Swift.UInt64; public let receiptGen: Swift.UInt64; public let codeEpoch: Swift.UInt32; public let effectId: Swift.UInt32; public let completionKind: Swift.UInt8 }\n"
+                       (sub row-sw rb rc)
+                       "\n@main struct RowRollMain {\n  @MainActor static func main() {\n"
+                       "    let st = RowRollStore()\n"
+                       "    precondition(st.initError == 0 && st.snapshot.revision == 1 && st.renderRow(listId: 42, rowIndex: 0)?.kind == 4)\n"
+                       "    let base = RowRollKernel.defaultHooks()\n"
+                       "    let ctx = RowRollRuntime.ExecCtx(profile: base.profile, effectiveCapMask: base.moduleCapMask & base.policyMask, strPool: base.strPool)\n"
+                       "    guard case .structVal(let st0) = try! base.fnInit(ctx) else { fatalError() }\n"
+                       "    let badAmst = try! RowRollRuntime.amstEncode(ctx, .structVal(RowRollRuntime.AlienStruct(tag: st0.tag, fields: [.intVal(1)])), base.schemaDesc)\n"
+                       "    precondition(st.migrateFromSnapshot(badAmst) == RowRollRuntime.AmStatus.errOverflow)\n"
+                       "    precondition(st.snapshot.revision == 1 && st.renderRow(listId: 42, rowIndex: 0)?.kind == 4)\n"
+                       "  }\n}\n"))
+         (_ (write-file (cat d "/row_roll.swift") row-drv))
+         (_ (run-ok (list swiftc "-parse-as-library" "-swift-version" "6" "-strict-concurrency=complete" (cat d "/row_roll.swift") "-o" (cat d "/row_roll_bin")) "swiftc noop visible row overflow rollback"))
+         (_ (run-ok (list (cat d "/row_roll_bin")) "run noop visible row overflow rollback"))
+         ;; 2. Swift noop Store: itemH=16 inside default 12016 Q4 frame rejects with errViewportRows (-11)
+         (vpr-src (cat "(struct State (n i64))\n(def init () -> State (make-State 0))\n"
+                       "(def update ((s State) (e Event)) (cons s nil))\n"
+                       "(def view ((s State)) (v-vstack 1 (default-style) (vec (v-lazy-list 2 (make-style -1 12000 0 536870911 0 536870911 0 0 0 0 0 0 0 -1 0 0 255 0) 7 1000 16 2 4 0 0 0))))\n"
+                       "(def render-row ((s State) (lid i64) (idx i64)) (v-text (+ 10 idx) (default-style) \"r\"))\n"))
+         (vpr-sw (sw/swift-ok-src (sw/aot-compile-swift-src vpr-src (nc/make-swiftemitopts "VpRows" t nil 2 63))))
+         (va (str-find-idx vpr-sw "\n#if canImport(SwiftUI)" 0))
+         (vb (str-find-idx vpr-sw "\n@MainActor\npublic final class VpRowsStore:" 0))
+         (vc (str-find-idx vpr-sw "\npublic struct VpRowsRootView<" 0))
+         (_ (need (and (> va 0) (> vb va) (> vc vb)) "vp rows sw bounds"))
+         (vpr-drv (cat (sub vpr-sw 0 va)
+                       "\n#if canImport(Foundation)\nimport Foundation\n#endif\nimport Observation\n"
+                       "public struct VpRowsEffectReceipt: Swift.Sendable, Swift.Hashable { public let storeInstanceId: Swift.UInt64; public let receiptGen: Swift.UInt64; public let codeEpoch: Swift.UInt32; public let effectId: Swift.UInt32; public let completionKind: Swift.UInt8 }\n"
+                       (sub vpr-sw vb vc)
+                       "\n@main struct VpRowsMain {\n  @MainActor static func main() {\n"
+                       "    let st = VpRowsStore()\n"
+                       "    precondition(st.initError == VpRowsRuntime.AmStatus.errViewportRows && st.snapshot.revision == 0)\n"
+                       "  }\n}\n"))
+         (_ (write-file (cat d "/vp_rows.swift") vpr-drv))
+         (_ (run-ok (list swiftc "-parse-as-library" "-swift-version" "6" "-strict-concurrency=complete" (cat d "/vp_rows.swift") "-o" (cat d "/vp_rows_bin")) "swiftc noop errViewportRows"))
+         (_ (run-ok (list (cat d "/vp_rows_bin")) "run noop errViewportRows")))
+    0))
+
+;; Verify Wave-2 Round-4 guarantees: atomic Observation commit (zero mixed revision), iterative O(1)-amortized FIFO
+;; migration queue, wrapped HStack + child-position layout overflow parity, and Kotlin noop receipt/viewport parity.
+(def- check-wave2-r4-probes ((d str) (swiftc str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((_ (check-wave2-r5-probes d swiftc kotlinc java-bin));; 1. Swift noop wrapped HStack exact limit (536870911 ok), overflow (536870912 errOverflow), and VStack child-pos overflow
+         (wrap-src (cat "(struct State (mode i64))\n(def init () -> State (make-State 0))\n"
+                        "(def update ((s State) (e Event)) (cons s nil))\n"
+                        "(def view ((s State))\n"
+                        "  (if (= (State-mode s) 2)\n"
+                        "    (v-vstack 1 (make-style -1 100 0 536870911 0 536870911 300000000 0 0 0 0 0 0 -1 0 0 255 0) (vec\n"
+                        "      (v-box 2 (make-style 160 300000000 0 536870911 300000000 536870911 0 0 0 0 0 0 1 -1 0 0 255 0) nil)\n"
+                        "      (v-box 3 (make-style 160 300000000 0 536870911 300000000 536870911 0 0 0 0 0 0 1 -1 0 0 255 0) nil)))\n"
+                        "    (v-hstack 1 (make-style 1600 -1 0 536870911 0 536870911 0 0 0 0 0 0 0 -1 0 0 255 1) (vec\n"
+                        "      (v-box 2 (make-style 4000 300000000 0 536870911 0 536870911 0 0 0 0 0 0 0 -1 0 0 255 0) nil)\n"
+                        "      (v-box 3 (make-style 4000 (if (= (State-mode s) 0) 236870911 236870912) 0 536870911 0 536870911 0 0 0 0 0 0 0 -1 0 0 255 0) nil)))))\n"))
+         (wrap-sw (sw/swift-ok-src (sw/aot-compile-swift-src wrap-src (nc/make-swiftemitopts "WrapOvf" t nil 2 63))))
+         (wa (str-find-idx wrap-sw "\n#if canImport(SwiftUI)" 0))
+         (wb (str-find-idx wrap-sw "\n@MainActor\npublic final class WrapOvfStore:" 0))
+         (wc (str-find-idx wrap-sw "\npublic struct WrapOvfRootView<" 0))
+         (_ (need (and (> wa 0) (> wb wa) (> wc wb)) "wrap ovf sw bounds"))
+         (wrap-drv (cat (sub wrap-sw 0 wa)
+                        "\n#if canImport(Foundation)\nimport Foundation\n#endif\nimport Observation\n"
+                        "public struct WrapOvfEffectReceipt: Swift.Sendable, Swift.Hashable { public let storeInstanceId: Swift.UInt64; public let receiptGen: Swift.UInt64; public let codeEpoch: Swift.UInt32; public let effectId: Swift.UInt32; public let completionKind: Swift.UInt8 }\n"
+                        (sub wrap-sw wb wc)
+                        "\n@main struct WrapOvfMain {\n  @MainActor static func main() {\n"
+                        "    let st = WrapOvfStore()\n"
+                        "    precondition(st.initError == 0 && st.snapshot.revision == 1)\n"
+                        "    let base = WrapOvfKernel.defaultHooks()\n"
+                        "    let ctx = WrapOvfRuntime.ExecCtx(profile: base.profile, effectiveCapMask: base.moduleCapMask & base.policyMask, strPool: base.strPool)\n"
+                        "    guard case .structVal(let st0) = try! base.fnInit(ctx) else { fatalError() }\n"
+                        "    let m1 = try! WrapOvfRuntime.amstEncode(ctx, .structVal(WrapOvfRuntime.AlienStruct(tag: st0.tag, fields: [.intVal(1)])), base.schemaDesc)\n"
+                        "    let m2 = try! WrapOvfRuntime.amstEncode(ctx, .structVal(WrapOvfRuntime.AlienStruct(tag: st0.tag, fields: [.intVal(2)])), base.schemaDesc)\n"
+                        "    precondition(st.migrateFromSnapshot(m1) == WrapOvfRuntime.AmStatus.errOverflow && st.snapshot.revision == 1)\n"
+                        "    precondition(st.migrateFromSnapshot(m2) == WrapOvfRuntime.AmStatus.errOverflow && st.snapshot.revision == 1)\n"
+                        "  }\n}\n"))
+         (_ (write-file (cat d "/wrap_ovf.swift") wrap-drv))
+         (_ (run-ok (list swiftc "-parse-as-library" "-swift-version" "6" "-strict-concurrency=complete" (cat d "/wrap_ovf.swift") "-o" (cat d "/wrap_ovf_bin")) "swiftc wrapped HStack + child-pos overflow"))
+         (_ (run-ok (list (cat d "/wrap_ovf_bin")) "run wrapped HStack + child-pos overflow"))
+         ;; 2. Swift noop Observation atomic commit (no mixed revision) + iterative O(1)-amortized FIFO drain (3 + 200 items)
+         (obs-src (cat "(struct State (rows i64))\n(def init () -> State (make-State 2))\n"
+                       "(def update ((s State) (e Event)) (cons s nil))\n"
+                       "(def view ((s State)) (v-vstack 1 (default-style) (vec (v-lazy-list 2 (default-style) 42 (State-rows s) 640 2 4 0 0 0))))\n"
+                       "(def render-row ((s State) (lid i64) (idx i64)) (v-text (+ 100 idx) (default-style) \"row\"))\n"))
+         (obs-sw (sw/swift-ok-src (sw/aot-compile-swift-src obs-src (nc/make-swiftemitopts "ObsAtom" t nil 2 63))))
+         (oa (str-find-idx obs-sw "\n#if canImport(SwiftUI)" 0))
+         (ob (str-find-idx obs-sw "\n@MainActor\npublic final class ObsAtomStore:" 0))
+         (oc (str-find-idx obs-sw "\npublic struct ObsAtomRootView<" 0))
+         (_ (need (and (> oa 0) (> ob oa) (> oc ob)) "obs atom sw bounds"))
+         (obs-drv (cat (sub obs-sw 0 oa)
+                       "\n#if canImport(Foundation)\nimport Foundation\n#endif\nimport Observation\n"
+                       "public struct ObsAtomEffectReceipt: Swift.Sendable, Swift.Hashable { public let storeInstanceId: Swift.UInt64; public let receiptGen: Swift.UInt64; public let codeEpoch: Swift.UInt32; public let effectId: Swift.UInt32; public let completionKind: Swift.UInt8 }\n"
+                       (sub obs-sw ob oc)
+                       "\nfinal class ObsBox: @unchecked Sendable { var log: [String] = []; var rowInChangeNil = true; var revInChange: UInt64 = 0; var r1: Int32 = 0; var r2: Int32 = 0 }\n"
+                       "@main struct ObsAtomMain {\n  @MainActor static func main() {\n"
+                       "    let st = ObsAtomStore()\n"
+                       "    precondition(st.initError == 0 && st.snapshot.revision == 1 && st.renderRow(listId: 42, rowIndex: 1) != nil)\n"
+                       "    let base = ObsAtomKernel.defaultHooks()\n"
+                       "    let ctx = ObsAtomRuntime.ExecCtx(profile: base.profile, effectiveCapMask: base.moduleCapMask & base.policyMask, strPool: base.strPool)\n"
+                       "    guard case .structVal(let st0) = try! base.fnInit(ctx) else { fatalError() }\n"
+                       "    let oneRow = try! ObsAtomRuntime.amstEncode(ctx, .structVal(ObsAtomRuntime.AlienStruct(tag: st0.tag, fields: [.intVal(1)])), base.schemaDesc)\n"
+                       "    let box = ObsBox()\n"
+                       "    withObservationTracking({ _ = st.snapshot }, onChange: {\n"
+                       "      MainActor.assumeIsolated {\n"
+                       "        box.revInChange = st.snapshot.revision\n"
+                       "        box.rowInChangeNil = (st.renderRow(listId: 42, rowIndex: 1) == nil)\n"
+                       "        box.r1 = st.resetStore(); box.r2 = st.migrateFromSnapshot(oneRow)\n"
+                       "        for k in 1...3 { st.enqueueMigration(oneRow) { rc in box.log.append(\"\\(k):\\(rc):\\(st.snapshot.revision)\") } }\n"
+                       "      }\n"
+                       "    })\n"
+                       "    precondition(st.migrateFromSnapshot(oneRow) == ObsAtomRuntime.AmStatus.ok)\n"
+                       "    precondition(box.revInChange == 1 && !box.rowInChangeNil)\n"
+                       "    precondition(box.r1 == ObsAtomRuntime.AmStatus.errBusy && box.r2 == ObsAtomRuntime.AmStatus.errBusy)\n"
+                       "    precondition(box.log == [\"1:0:3\", \"2:0:4\", \"3:0:5\"] && st.snapshot.revision == 5)\n"
+                       "    precondition(st.renderRow(listId: 42, rowIndex: 1) == nil)\n"
+                       "    let box2 = ObsBox()\n"
+                       "    withObservationTracking({ _ = st.snapshot }, onChange: {\n"
+                       "      MainActor.assumeIsolated { st.enqueueMigration(oneRow) { rc in box2.log.append(\"B:\\(rc):\\(st.snapshot.revision)\") } }\n"
+                       "    })\n"
+                       "    st.enqueueMigration(oneRow) { rc in box2.log.append(\"A:\\(rc):\\(st.snapshot.revision)\") }\n"
+                       "    precondition(box2.log == [\"A:0:6\", \"B:0:7\"])\n"
+                       "    let box3 = ObsBox()\n"
+                       "    withObservationTracking({ _ = st.snapshot }, onChange: {\n"
+                       "      MainActor.assumeIsolated { for i in 0..<200 { st.enqueueMigration(oneRow) { _ in box3.log.append(\"\\(i)\") } } }\n"
+                       "    })\n"
+                       "    precondition(st.resetStore() == ObsAtomRuntime.AmStatus.ok)\n"
+                       "    precondition(box3.log.count == 200 && box3.log.first == \"0\" && box3.log.last == \"199\")\n"
+                       "  }\n}\n"))
+         (_ (write-file (cat d "/obs_atom.swift") obs-drv))
+         (_ (run-ok (list swiftc "-parse-as-library" "-swift-version" "6" "-strict-concurrency=complete" (cat d "/obs_atom.swift") "-o" (cat d "/obs_atom_bin")) "swiftc atomic Observation + FIFO drain"))
+         (_ (run-ok (list (cat d "/obs_atom_bin")) "run atomic Observation + FIFO drain"))
+         ;; 3. Kotlin noop StateHolder live JVM 21 receipt validation & viewport inset clamping parity
+         (pf-src (read-file "examples/touch/pulse_feed.aln"))
+         (kd (cat d "/kt_r4"))
+         (_ (run-ok (list "mkdir" "-p" (cat kd "/src")) "mkdir kt_r4"))
+         (kt-fs (kt/kotlin-ok-files (kt/aot-compile-kotlin-src pf-src (nc/make-kotlinemitopts "PfR4Kt" "com.shake.pfr4" t nil 2 63))))
+         (ui-src (find-kt-content kt-fs "PfR4KtUi.kt"))
+         (ka (str-find-idx ui-src "public data class PfR4KtEffectReceipt" 0))
+         (kb (str-find-idx ui-src "public typealias PfR4KtNativeViewSlot" 0))
+         (kc (str-find-idx ui-src "public class PfR4KtStateHolder(" 0))
+         (kd-end (str-find-idx ui-src "public class PfR4KtViewModel" 0))
+         (_ (need (and (> ka 0) (> kb ka) (> kc kb) (> kd-end kc)) "kt r4 shim bounds"))
+         (kshim (cat "package com.shake.pfr4\nimport java.util.concurrent.atomic.AtomicLong\n"
+                     "public interface MutableState<T> { var value: T }\n"
+                     "public fun <T> mutableStateOf(v: T): MutableState<T> = object : MutableState<T> { override var value: T = v }\n"
+                     "public interface StateFlow<out T> { val value: T }\n"
+                     "public class MutableStateFlow<T>(override var value: T) : StateFlow<T>\n"
+                     "public fun <T> MutableStateFlow<T>.asStateFlow(): StateFlow<T> = this\n"
+                     (sub ui-src ka kb) "\n" (sub ui-src kc kd-end) "\n"))
+         (_ (write-file (cat kd "/src/PfR4KtShim.kt") kshim))
+         (non-ui (write-kt-except (cat kd "/src") kt-fs "PfR4KtUi.kt"))
+         (kdrv (cat "package com.shake.pfr4\nfun main() {\n"
+                    "  PfR4KtStateHolder().use { h ->\n"
+                    "    val badTimer = PfR4KtEffectReceipt(h.storeInstanceId, 1L, 1L, 1L, 9)\n"
+                    "    val okTimer = PfR4KtEffectReceipt(h.storeInstanceId, 1L, 1L, 1L, 8)\n"
+                    "    check(h.fireTimer(badTimer) == PfR4KtRuntime.AmStatus.ERR_INVALID)\n"
+                    "    check(h.fireTimer(okTimer) == PfR4KtRuntime.AmStatus.OK)\n"
+                    "    check(h.completeEffect(okTimer, 0, \"x\") == PfR4KtRuntime.AmStatus.ERR_INVALID)\n"
+                    "    check(h.completeEffect(badTimer, 0, \"\\uD800\") == PfR4KtRuntime.AmStatus.ERR_UTF8)\n"
+                    "    check(h.completeEffect(badTimer, 0, \"ok\") == PfR4KtRuntime.AmStatus.OK)\n"
+                    "    check(h.committedOfferedHeightQ4() == 12016)\n"
+                    "    h.updateViewport(390f, 0f, 2f, 0f, 0f, 0f, 0f, 0f)\n"
+                    "    check(h.committedOfferedHeightQ4() == 13504)\n"
+                    "    h.updateViewport(390f, 10f, 2f, 44f, 34f, 0f, 0f, 0f)\n"
+                    "    check(h.committedOfferedHeightQ4() == 16)\n"
+                    "    h.updateViewport(390f, 844f, 2f, 44f, 34f, 0f, 0f, 100f)\n"
+                    "    check(h.committedOfferedHeightQ4() == (844 - 44 - 100) * 16)\n"
+                    "    check(h.dispatchUI(7, 0L, 0L, text = \"extra\") == PfR4KtRuntime.AmStatus.ERR_INVALID)\n"
+                    "    check(h.dispatchUI(7, 0L, 0L) == PfR4KtRuntime.AmStatus.OK)\n"
+                    "    check(h.dispatchUI(14, 0L, 0L, text = \"\") == PfR4KtRuntime.AmStatus.ERR_INVALID)\n"
+                    "    check(h.dispatchUI(14, 0L, 0L, text = \"/home\") == PfR4KtRuntime.AmStatus.OK)\n"
+                    "  }\n}\n"))
+         (_ (write-file (cat kd "/src/PfR4KtMain.kt") kdrv))
+         (kargv (append (list kotlinc "-d" (cat kd "/pfr4.jar") "-include-runtime"
+                              (cat kd "/src/PfR4KtShim.kt") (cat kd "/src/PfR4KtMain.kt")) non-ui))
+         (_ (run-ok kargv "kotlinc R4 noop receipt & viewport parity"))
+         (_ (run-ok (list java-bin "-cp" (cat kd "/pfr4.jar") "com.shake.pfr4.PfR4KtMainKt") "java R4 noop receipt & viewport parity")))
+    0))
+
+;; Verify Wave-2 Round-3 guarantees: Swift Observation reentrancy guard, layout overflow parity,
+;; single-flight AMST memo, UI+parity-main mode cohesion, fileprivate hook witness, and host API compat.
+(def- check-wave2-r3-probes ((d str) (swiftc str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((_ (check-wave2-r4-probes d swiftc kotlinc java-bin))
+         (pf-src (read-file "examples/touch/pulse_feed.aln"))
+         ;; 1. Swift UI + parity-main combined option emits cohesive full Store + ordinary hooks (boots at rev 1)
+         (both-sw (sw/swift-ok-src (sw/aot-compile-swift-src pf-src (nc/make-swiftemitopts "PfBoth" t t 2 63))))
+         (both-drv (cat (extract-swift-store-shim both-sw "PfBoth")
+                        "\n@main struct PfBothMain {\n  @MainActor static func main() {\n"
+                        "    let s = PfBothStore(); precondition(s.snapshot.revision == 1 && s.snapshot.mainRoot != nil)\n"
+                        "  }\n}\n"))
+         (_ (write-file (cat d "/pf_both.swift") both-drv))
+         (_ (run-ok (list swiftc "-parse-as-library" "-swift-version" "6" "-strict-concurrency=complete" (cat d "/pf_both.swift") "-o" (cat d "/pf_both_bin")) "swiftc UI+parity-main cohesive Store"))
+         (_ (run-ok (list (cat d "/pf_both_bin")) "run UI+parity-main cohesive Store"))
+         ;; 2. Swift noop Store: reentrant Observation onChange returns errBusy, keeps snapshot & renderRow coherent,
+         ;;    rejects Q4 layout overflow (300000000 + 236870912 > 536870911), and exposes public host APIs.
+         (ovf-src (cat "(struct State (n i64))\n(def init () -> State (make-State 1))\n"
+                       "(def update ((s State) (e Event)) (cons s nil))\n"
+                       "(def view ((s State)) (v-vstack 1 (default-style) (vec\n"
+                       "  (v-box 2 (make-style 160 300000000 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255) nil)\n"
+                       "  (v-box 3 (make-style 160 236870912 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255) nil))))\n"))
+         (ovf-sw (sw/swift-ok-src (sw/aot-compile-swift-src ovf-src (nc/make-swiftemitopts "OvfNoop" t nil 2 63))))
+         (oa (str-find-idx ovf-sw "\n#if canImport(SwiftUI)" 0))
+         (ob (str-find-idx ovf-sw "\n@MainActor\npublic final class OvfNoopStore:" 0))
+         (oc (str-find-idx ovf-sw "\npublic struct OvfNoopRootView<" 0))
+         (_ (need (and (> oa 0) (> ob oa) (> oc ob)) "ovf sw bounds"))
+         (ovf-drv (cat (sub ovf-sw 0 oa)
+                       "\n#if canImport(Foundation)\nimport Foundation\n#endif\nimport Observation\n"
+                       "public struct OvfNoopEffectReceipt: Swift.Sendable, Swift.Hashable { public let storeInstanceId: Swift.UInt64; public let receiptGen: Swift.UInt64; public let codeEpoch: Swift.UInt32; public let effectId: Swift.UInt32; public let completionKind: Swift.UInt8 }\n"
+                       (sub ovf-sw ob oc)
+                       "\n@main struct OvfMain {\n  @MainActor static func main() {\n"
+                       "    let s = OvfNoopStore()\n"
+                       "    precondition(s.initError == OvfNoopRuntime.AmStatus.errOverflow && s.snapshot.revision == 0)\n"
+                       "  }\n}\n"))
+         (_ (write-file (cat d "/ovf_noop.swift") ovf-drv))
+         (_ (run-ok (list swiftc "-parse-as-library" "-swift-version" "6" "-strict-concurrency=complete" (cat d "/ovf_noop.swift") "-o" (cat d "/ovf_noop_bin")) "swiftc noop layout overflow"))
+         (_ (run-ok (list (cat d "/ovf_noop_bin")) "run noop layout overflow"))
+         ;; 3. Swift noop Store reentrancy + host API compat + same-target fileprivate forgery negative compile
+         (pf-sw (sw/swift-ok-src (sw/aot-compile-swift-src pf-src (nc/make-swiftemitopts "PfR3" t nil 2 63))))
+         (pa (str-find-idx pf-sw "\n#if canImport(SwiftUI)" 0))
+         (pb (str-find-idx pf-sw "\n@MainActor\npublic final class PfR3Store:" 0))
+         (pc (str-find-idx pf-sw "\npublic struct PfR3RootView<" 0))
+         (_ (need (and (> pa 0) (> pb pa) (> pc pb)) "pfr3 sw bounds"))
+         (pfr3-lib (cat (sub pf-sw 0 pa)
+                        "\n#if canImport(Foundation)\nimport Foundation\n#endif\nimport Observation\n"
+                        "public struct PfR3EffectReceipt: Swift.Sendable, Swift.Hashable { public let storeInstanceId: Swift.UInt64; public let receiptGen: Swift.UInt64; public let codeEpoch: Swift.UInt32; public let effectId: Swift.UInt32; public let completionKind: Swift.UInt8 }\n"
+                        (sub pf-sw pb pc) "\n"))
+         (pfr3-main (cat "import Observation\n"
+                         "final class ReentBox: @unchecked Sendable { var nestedRc: Int32 = 999 }\n"
+                         "@main struct PfR3Main {\n  @MainActor static func main() {\n"
+                         "    let st = PfR3Store()\n"
+                         "    precondition(st.storeInstanceId >= 1 && st.committedSheetHeightPt() > 0)\n"
+                         "    st.onEffects = { _ in }\n"
+                         "    st.updateViewport(widthPt: 390, heightPt: 844, scale: 3)\n"
+                         "    st.updateKeyboardBottom(120)\n"
+                         "    let a0 = st.snapshot.stateAmst\n"
+                         "    let rb = ReentBox()\n"
+                         "    withObservationTracking({ _ = st.snapshot }, onChange: {\n"
+                         "      MainActor.assumeIsolated { rb.nestedRc = st.resetStore() }\n"
+                         "    })\n"
+                         "    precondition(st.migrateFromSnapshot(a0) == PfR3Runtime.AmStatus.ok)\n"
+                         "    precondition(rb.nestedRc == PfR3Runtime.AmStatus.errBusy && st.snapshot.revision == 2)\n"
+                         "    precondition(st.renderRow(listId: 42, rowIndex: 0)?.kind == 4)\n"
+                         "  }\n}\n"))
+         (_ (write-file (cat d "/PfR3Lib.swift") pfr3-lib))
+         (_ (write-file (cat d "/PfR3Main.swift") pfr3-main))
+         (_ (run-ok (list swiftc "-parse-as-library" "-swift-version" "6" "-strict-concurrency=complete" (cat d "/PfR3Lib.swift") (cat d "/PfR3Main.swift") "-o" (cat d "/pfr3_bin")) "swiftc R3 reentrancy & host API"))
+         (_ (run-ok (list (cat d "/pfr3_bin")) "run R3 reentrancy & host API"))
+         ;; Negative compile: separate file in SAME Swift module cannot forge isDefaultUpdate via extension!
+         (forge-src (cat "extension PfR3Runtime.KernelHooks {\n"
+                         "  init(forged b: PfR3Runtime.KernelHooks) {\n"
+                         "    self.init(_noopWithNoCustomUpdate: (), profile: b.profile, policyMask: b.policyMask, moduleCapMask: b.moduleCapMask, schemaDesc: b.schemaDesc, schemaHash: b.schemaHash, strPool: b.strPool, hasRenderRow: true, fnInit: b.fnInit, fnView: b.fnView, fnRenderRow: b.fnRenderRow)\n"
+                         "  }\n}\n"))
+         (_ (write-file (cat d "/PfR3Forge.swift") forge-src))
+         (fg-r (sh/exec-cmd (list swiftc "-typecheck" "-parse-as-library" "-swift-version" "6" "-strict-concurrency=complete" (cat d "/PfR3Lib.swift") (cat d "/PfR3Forge.swift")) ""))
+         (_ (need (not (= (at fg-r 0) 0)) "same-target Swift extension must NOT call fileprivate _noopWithNoCustomUpdate"))
+         ;; 4. Kotlin noop host API compat (updateViewport, dispatchUI, fireTimer, completeEffect)
+         (pf-kt (kt/kotlin-ok-files (kt/aot-compile-kotlin-src pf-src (nc/make-kotlinemitopts "PfR3Kt" "com.shake.pfr3" t nil 2 63))))
+         (pf-ui (find-kt-content pf-kt "PfR3KtUi.kt"))
+         (_ (need (str-contains? pf-ui "public fun updateViewport(") "noop kt retains updateViewport"))
+         (_ (need (str-contains? pf-ui "public fun dispatchUI(") "noop kt retains dispatchUI")))
     0))
 
 ;; Verify Swift 6 M2 fail-closed custom-hook validation across init, event, migrate, and renderRow.
@@ -2518,7 +2949,8 @@
          (_ (need (str-contains? dyn-ui "DynAppAttachGestures(") "soundness: dynamic binds retains AttachGestures"))
          (_ (need (str-contains? dyn-ui "DynAppFlowBox(") "soundness: dynamic style retains FlowBox"))
          (_ (need (str-contains? dyn-ui "DynAppSlidePaneHost(") "soundness: dynamic props retains SlidePaneHost"))
-         (_ (need (str-contains? dyn-ui "ModalBottomSheet(") "soundness: helper view-tree retains ModalBottomSheet"))
+         (_ (need (str-contains? dyn-ui "DynAppNavStackHost(") "soundness: helper view-tree NAV retains NavStackHost"))
+         (_ (need (not (str-contains? dyn-ui "ModalBottomSheet(")) "precision: helper view-tree NAV omits ModalBottomSheet"))
          (_ (need (str-contains? dyn-ui ".graphicsLayer(") "soundness: dynamic props retains graphicsLayer"))
          ;; Lexical shadowing & parallel-let rebinding probes (H2 regression)
          (sh-bind-src (cat "(struct State (x i64))\n(def init () -> State (make-State 0))\n"
@@ -2575,7 +3007,9 @@
                       "(def render-row ((s State) (lid i64) (idx i64)) -> VNode (v-text (+ 100 idx) (default-style) \"row\"))\n"
                       "(def view ((s State)) (v-vstack 1 (default-style) (vec (v-button 2 (default-style) \"Go\" 1) (v-lazy-list 3 (default-style) 1 5 640 2 4 0 0 0))))\n"))
          (_ (check-swift-m2-hook-rejection d m2-src swiftc))
-         (_ (check-kotlin-m2-hook-rejection d m2-src kotlinc java-bin)))
+         (_ (check-kotlin-m2-hook-rejection d m2-src kotlinc java-bin))
+         (_ (check-wave2-m2-probes d swiftc kotlinc java-bin))
+         (_ (check-wave2-r3-probes d swiftc kotlinc java-bin)))
     0))
 
 ;; Verify whole-program MirFeatures dead-runtime & dead-UI tree-shaking across PulseFeed, AlienPic compact, and full AlienPic.
@@ -2611,7 +3045,11 @@
          (_ (need (not (str-contains? pf-ui ".graphicsLayer(")) "shake pf kt graphicsLayer"))
          (_ (need (str-contains? pf-rt "object AtobSerializer") "keep pf kt AtobSerializer for JVM oracle"))
          (_ (need (str-contains? pf-rt "class HeadlessSession") "keep pf kt HeadlessSession for JVM oracle"))
-         (_ (need (str-contains? pf-ui "PulseFeedRenderLazyList(") "keep pf kt RenderLazyList"))
+         (_ (need (str-contains? pf-ui "LazyColumn(") "keep pf kt LazyColumn"))
+         (_ (need (not (str-contains? pf-ui "snapshotFlow")) "wave2: pf kt omits snapshotFlow"))
+         (_ (need (not (str-contains? pf-ui "WindowInsets.ime")) "wave2: noop-update pf kt omits WindowInsets.ime"))
+         (_ (need (str-contains? pf-ui "WindowInsets.systemBars") "wave2: noop-update pf kt preserves safe-area WindowInsets.systemBars"))
+         (_ (need (not (str-contains? pf-ui "AlienTurnRunner")) "wave2: noop-update pf kt omits AlienTurnRunner"))
          (_ (need (not (str-contains? pf-sw "PulseFeedTextFieldView")) "shake pf sw TextFieldView"))
          (_ (need (not (str-contains? pf-sw "PulseFeedImageLoader")) "shake pf sw ImageLoader"))
          (_ (need (not (str-contains? pf-sw "PulseFeedFlowLayout")) "shake pf sw FlowLayout"))
@@ -2620,7 +3058,9 @@
          (_ (need (not (str-contains? pf-sw "PulseFeedGestureModifier")) "shake pf sw GestureModifier"))
          (_ (need (not (str-contains? pf-sw "PulseFeedSlidePaneHost")) "shake pf sw SlidePaneHost"))
          (_ (need (not (str-contains? pf-sw "runAtscScript(")) "shake pf sw runAtscScript"))
-         (_ (need (str-contains? pf-sw "renderLazyList(") "keep pf sw renderLazyList"))
+         (_ (need (not (str-contains? pf-sw "HeadlessSession")) "wave2: noop-update pf sw omits HeadlessSession"))
+         (_ (need (not (str-contains? pf-sw "HostWindowAnchor")) "wave2: noop-update pf sw omits HostWindowAnchor"))
+         (_ (need (str-contains? pf-sw "LazyVStack(") "keep pf sw LazyVStack"))
          ;; 2. Compact AlienPic (examples/touch/alienpic.aln) & Full AlienPic (examples/alienpic/alienpic.aln)
          (_ (need (not (str-contains? ap-ui "OutlinedTextField(")) "shake ap kt OutlinedTextField"))
          (_ (need (not (str-contains? ap-ui "ModalBottomSheet(")) "shake ap kt ModalBottomSheet"))
@@ -2637,6 +3077,9 @@
          (_ (need (not (str-contains? ap-sw "runAtscScript(")) "shake ap sw runAtscScript"))
          (_ (need (str-contains? ap-sw "AlienPicImageLoader") "keep ap sw ImageLoader"))
          (_ (need (not (str-contains? apf-ui "AlienPicFullRenderSwitch(")) "shake apf kt RenderSwitch"))
+         (_ (need (not (str-contains? apf-ui "AlertDialog(")) "wave2: apf kt omits AlertDialog"))
+         (_ (need (not (str-contains? apf-ui "AlienPicFullRenderDoubleTapButton(")) "wave2: apf kt omits DoubleTapButton"))
+         (_ (need (not (str-contains? apf-ui "snapshotFlow")) "wave2: apf kt omits snapshotFlow"))
          (_ (need (str-contains? apf-ui "OutlinedTextField(") "keep apf kt OutlinedTextField"))
          (_ (need (str-contains? apf-ui "ModalBottomSheet(") "keep apf kt ModalBottomSheet"))
          (_ (need (str-contains? apf-ui "PullToRefreshBox(") "keep apf kt PullToRefreshBox"))
