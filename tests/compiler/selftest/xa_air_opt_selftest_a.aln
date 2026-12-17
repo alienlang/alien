@@ -2037,6 +2037,76 @@
          (car (xa-air-verify-mod-opts (cdr r1) t))
          (car (xa-air-verify-mod-opts (cdr r2) t)))))
 
+;; Verify lazy `mut-m` construction, empty-set memoization, lockstep multi-param elimination, and `gvn-tidy` handler safety:
+;; (1) immutable `fix` scalar reaching `l.store.wb` through a 2-hop block-param chain is NOT substituted into `p1`/`p2`
+;;     and `fm1` verifies cleanly; (2) 4-param mixed lockstep elimination (var/imm-i/nontrivial/var) + empty `mut-m` reuse
+;;     (`(eq mm2 mm1)` on non-null empty map); (3) `xa-air-opt-l-sc-imm-ok-p` allows nil `mut-m` and rejects mutated `"p1"`;
+;; (4) `xa-air-opt-l-gvn-tidy` preserves `h.catch.enter` handler blocks and passes AIR verification.
+(def- xa-air-opt-st-sc-lazy-mut-p ()
+  (let* ((src-mut (cat "(air-module sc_lazy_mut (func f ((c b1) (v val)) -> (i64) (attrs (effects write trap)) "
+                       "(block entry ((c b1) (v val)) (= (k val) (h.const (i 0)) (facts fix immutable)) (jump (b1 k))) "
+                       "(block b1 ((p1 val)) (br c (b2 (i 5) p1 v) done)) "
+                       "(block b2 ((n i64) (p2 val) (w val)) (l.store.wb (type val) p2 (i 0) w) (jump done)) "
+                       "(block done () (ret (i 0)))))"))
+         (src-ok (cat "(air-module sc_lazy_ok (func f ((c b1) (x i64) (y i64)) -> (val) "
+                      "(block entry ((c b1) (x i64) (y i64)) "
+                      "(= (k0 val) (h.const (i 7)) (facts fix immutable)) "
+                      "(= (k1 val) (h.const (i 11)) (facts fix immutable)) "
+                      "(br c (b1 k0 (i 42) x k1) (b1 k0 (i 42) y k1))) "
+                      "(block b1 ((p0 val) (p1 i64) (p2 i64) (p3 val)) "
+                      "(= (s i64) (l.add p1 p2)) (jump (b2 p0 p3))) "
+                      "(block b2 ((q0 val) (q1 val)) (ret q1))))"))
+         (src-hnd (cat "(air-module sc_tidy_hnd (func f ((c b1)) -> (i64) (attrs (effects move hp trap)) "
+                       "(block entry ((c b1)) (h.catch.enter (blk ch)) (br c b1 b2)) "
+                       "(block b1 () (jump join)) (block b2 () (jump join)) "
+                       "(block join () (h.catch.exit) (ret (i 1))) "
+                       "(block ch ((e val)) (attrs handler) (ret (i 2)))))"))
+         (pm (xa-air-parse-str src-mut))
+         (fm0 (if (xa-air-err-p pm) nil (xa-air-opt-st-find-fn (cdr pm) "f")))
+         (scm (if (null fm0) nil
+                (xa-air-opt-l-simp-cfg-core (xa-air-fn-blocks fm0) (xa-air-fn-blocks fm0)
+                  (xa-air-fn-blkidx fm0) (xa-air-fn-valtbl fm0) 'no-pf nil nil)))
+         (fm1 (if (null scm) nil (xa-air-opt-rebuild-fn-bi fm0 (nth 0 scm) (nth 1 scm))))
+         (b1-id (if (null fm1) nil (get (xa-air-fn-blkidx fm1) "b1")))
+         (b1 (if (null b1-id) nil (vec-ref (xa-air-fn-blocks fm1) b1-id)))
+         (po (xa-air-parse-str src-ok))
+         (fo0 (if (xa-air-err-p po) nil (xa-air-opt-st-find-fn (cdr po) "f")))
+         (sco (if (null fo0) nil
+                (xa-air-opt-l-simp-cfg-core (xa-air-fn-blocks fo0) (xa-air-fn-blocks fo0)
+                  (xa-air-fn-blkidx fo0) (xa-air-fn-valtbl fo0) 'no-pf nil nil)))
+         (fo1 (if (null sco) nil (xa-air-opt-rebuild-fn-bi fo0 (nth 0 sco) (nth 1 sco))))
+         (fo-b1-id (if (null fo1) nil (get (xa-air-fn-blkidx fo1) "b1")))
+         (fo-b1 (if (null fo-b1-id) nil (vec-ref (xa-air-fn-blocks fo1) fo-b1-id)))
+         (ve-k (if (null fm0) nil (get (xa-air-fn-valtbl fm0) "k")))
+         (nil-ok (if (null ve-k) nil
+                   (xa-air-opt-l-sc-imm-ok-p "p1" "k" ve-k (xa-air-fn-valtbl fm0) (xa-air-fn-blocks fm0) nil)))
+         (mut-rej (if (null ve-k) t
+                    (xa-air-opt-l-sc-imm-ok-p "p1" "k" ve-k (xa-air-fn-valtbl fm0) (xa-air-fn-blocks fm0) (put (map) "p1" t))))
+         (ve-k0 (if (null fo0) nil (get (xa-air-fn-valtbl fo0) "k0")))
+         (ve-k1 (if (null fo0) nil (get (xa-air-fn-valtbl fo0) "k1")))
+         (lz1 (if (null ve-k0) nil
+                (xa-air-opt-l-sc-imm-ok-lazy "p0" "k0" ve-k0 (xa-air-fn-valtbl fo0) (xa-air-fn-blocks fo0) (map) nil)))
+         (lz2 (if (or (null lz1) (null ve-k1)) nil
+                (xa-air-opt-l-sc-imm-ok-lazy "p3" "k1" ve-k1 (xa-air-fn-valtbl fo0) (xa-air-fn-blocks fo0) (map) (cdr lz1))))
+         ;; Observable empty-cache canary: passing an already-computed empty `(map)` against `fm0` (which mutates
+         ;; `p2` via `b2`) must reuse the empty cache `(t . empty-map)` rather than rescanning `fm0`.
+         (lz-canary (if (or (null lz1) (null ve-k)) nil
+                      (xa-air-opt-l-sc-imm-ok-lazy "p2" "k" ve-k (xa-air-fn-valtbl fm0) (xa-air-fn-blocks fm0) (map) (cdr lz1))))
+         (ph (xa-air-parse-str src-hnd))
+         (fh0 (if (xa-air-err-p ph) nil (xa-air-opt-st-find-fn (cdr ph) "f")))
+         (fh1 (if (null fh0) nil (xa-air-opt-l-gvn-tidy fh0))))
+    (and fm1 b1 (pairp (xa-air-blk-params b1))
+         (car (xa-air-verify-mod-opts (xa-air-mk-mod "sc_lazy_mut" nil (list fm1) nil) t))
+         fo1 fo-b1 (fx= (xa-list-len (xa-air-blk-params fo-b1)) 1)
+         (null (get (xa-air-fn-blkidx fo1) "b2"))
+         (car (xa-air-verify-mod-opts (xa-air-mk-mod "sc_lazy_ok" nil (list fo1) nil) t))
+         nil-ok (not mut-rej)
+         lz1 (car lz1) (not (null (cdr lz1))) (fx= (map-len (cdr lz1)) 0)
+         lz2 (car lz2) (eq (cdr lz2) (cdr lz1))
+         lz-canary (car lz-canary) (fx= (map-len (cdr lz-canary)) 0)
+         fh1 (not (null (get (xa-air-fn-blkidx fh1) "ch")))
+         (car (xa-air-verify-mod-opts (xa-air-mk-mod "sc_tidy_hnd" nil (list fh1) nil) t)))))
+
 ;; Collect optimizer regressions for correctly classified runtime returns, FFI guards, and multi-value calls.
 (def- xa-air-opt-st-ffi-mv-checks ()
   (list (xa-air-opt-st-check (xa-air-opt-st-ffi-facts-p) "ffi-rt-facts")
@@ -2085,7 +2155,8 @@
         (xa-air-opt-st-check (null (xa-air-wproof-selftest)) "w13c-wproof")
         (xa-air-opt-st-check (xa-word-loop-post-selftest) "word-loop-post-sound")
         (xa-air-opt-st-check (xa-air-opt-st-s261-plog-eq-inter-p) "s261-plog-eq-inter")
-        (xa-air-opt-st-check (xa-air-opt-st-s271-sbpos-bg-fold-p) "s271-sbpos-bg-fold")))
+        (xa-air-opt-st-check (xa-air-opt-st-s271-sbpos-bg-fold-p) "s271-sbpos-bg-fold")
+        (xa-air-opt-st-check (xa-air-opt-st-sc-lazy-mut-p) "sc-lazy-mut")))
 
 ;; Run the AIR-H, AIR-L, and H-to-L optimizer regressions and report the count or failed labels.
 (def xa-air-opt-selftest ()

@@ -138601,7 +138601,7 @@ BJ U2 ^ !BJ0 xA8w
          (has-hnd (if (fx<= nb 1) nil (xa-air-opt-has-handler-p blocks0 0 nb)))
          (has-hcase (xa-air-opt-l-ic-has-hcase-p blocks0 0 nb))
          (sc (if (fx<= nb 1) (list blocks0 blkidx0 nil (if (fx= nb 1) (cons (list 0) (put (map) 0 0)) nil))
-               (xa-air-opt-l-simp-cfg-core blocks0 blocks0 blkidx0 valtbl0 nil (or has-hnd has-hcase) has-hcase)))
+               (xa-air-opt-l-simp-cfg-core blocks0 blocks0 blkidx0 valtbl0 'no-pf (or has-hnd has-hcase) has-hcase)))
          (sc-blks (nth 0 sc)) (sc-bi (nth 1 sc)) (sc-chg (nth 2 sc))
          (vr (if sc-chg (xa-air-opt-rebuild-vt-loop sc-blks 0 (vec-len sc-blks) (map) nil 0) (list valtbl0))))
     (if (null vr) fn
@@ -151926,22 +151926,10 @@ BJ U2 ^ !BJ0 xA8w
                               (sblks (if (or s1 (null cands)) s1
                                        (xa-air-opt-l-sbpos-try-split-hdr cands blocks preds in-m out-m blkidx info nb))))
                          (if (null sblks) (cons blocks nil) (cons sblks t)))))))))))))))
-;; Push every incoming `'var` argument at slot `j` across `edges` onto `(wl . m)` when not yet visited.
-(def- xa-air-opt-l-sc-push-edges (edges j wl m)
-  (if (null edges)
-    (cons wl m)
-    (let* ((ea (car edges))
-           (arg (if (fx< j (xa-list-len ea)) (nth j ea) nil)))
-      (if (and (not (null arg)) (eq (xa-air-v-op-tag arg) 'var))
-        (let ((an (xa-air-v-op-arg1 arg)))
-          (if (has m an)
-            (xa-air-opt-l-sc-push-edges (cdr edges) j wl m)
-            (xa-air-opt-l-sc-push-edges (cdr edges) j (cons an wl) (put m an t))))
-        (xa-air-opt-l-sc-push-edges (cdr edges) j wl m)))))
-;; Full O(V+E) backward worklist closure from mutating base vars across both `h.refine` origins and CFG block-param
-;; edges (`in-edges-m`), guaranteeing no single or composed substitution can feed an immutable value to `l.store.wb`,
-;; `l.memcpy`, or `l.memset`.
-(def- xa-air-opt-l-sc-mut-wl (wl m valtbl orig-blocks in-edges-m)
+;; Full O(V + E_args) backward worklist closure from mutating base vars across both `h.refine` origins and CFG
+;; block-param edges (`in-edges-m`), lazily indexing each touched block's param->incoming-var map once in lockstep so
+;; no single or composed substitution can feed an immutable value to `l.store.wb`, `l.memcpy`, or `l.memset`.
+(def- xa-air-opt-l-sc-mut-wl (wl m valtbl orig-blocks in-edges-m bp-inc-m)
   (if (null wl)
     m
     (let* ((vn (car wl))
@@ -151953,17 +151941,24 @@ BJ U2 ^ !BJ0 xA8w
            (ve (get valtbl vn)))
       (if (and (not (null ve)) (equal (str (nth 5 ve)) "param"))
         (let* ((b (nth 3 ve))
-               (edges (get in-edges-m b))
-               (j (if (null edges) -1 (xa-air-h2l-bparam-pos (xa-air-blk-params (vec-ref orig-blocks b)) vn 0)))
-               (p2 (if (fx>= j 0) (xa-air-opt-l-sc-push-edges edges j (car p1) (cdr p1)) p1)))
-          (xa-air-opt-l-sc-mut-wl (car p2) (cdr p2) valtbl orig-blocks in-edges-m))
-        (xa-air-opt-l-sc-mut-wl (car p1) (cdr p1) valtbl orig-blocks in-edges-m)))))
+               (cached (has bp-inc-m b))
+               (bm (if cached
+                     (get bp-inc-m b)
+                     (let ((edges (get in-edges-m b)))
+                       (if (null edges)
+                         (map)
+                         (xa-word-l-sc-blk-inc-map edges (xa-air-blk-params (vec-ref orig-blocks b)) (map))))))
+               (bp-inc-m1 (if cached bp-inc-m (put bp-inc-m b bm)))
+               (p2 (xa-word-l-sc-push-names (get bm vn) (car p1) (cdr p1))))
+          (xa-air-opt-l-sc-mut-wl (car p2) (cdr p2) valtbl orig-blocks in-edges-m bp-inc-m1))
+        (xa-air-opt-l-sc-mut-wl (car p1) (cdr p1) valtbl orig-blocks in-edges-m bp-inc-m)))))
 ;; Collect direct `'var` base operands of `l.store.wb`/`l.memcpy`/`l.memset` in instructions `[i, ni)` onto `(wl . m)`.
 (def- xa-air-opt-l-sc-seed-insts (insts i ni wl m)
   (if (fx>= i ni)
     (cons wl m)
     (let* ((ins (vec-ref insts i))
-           (op (str (xa-air-inst-op ins)))
+           (op0 (xa-air-inst-op ins))
+           (op (if (stringp op0) op0 (str op0)))
            (args (xa-air-inst-args ins))
            (base (cond
                    ((equal op "l.store.wb") (nth 1 (xa-air-v-mem-operands args)))
@@ -151987,20 +151982,27 @@ BJ U2 ^ !BJ0 xA8w
   (let ((seeds (xa-air-opt-l-sc-seed-blks orig-blocks 0 (vec-len orig-blocks) nil (map))))
     (if (null (car seeds))
       (cdr seeds)
-      (xa-air-opt-l-sc-mut-wl (car seeds) (cdr seeds) valtbl orig-blocks in-edges-m))))
-;; True when substituting `pname` with `root-nm` preserves AIR verifier immutability rules: always true for non-immutable
-;; values, and also true for immediate scalar constants (`fix`, `nil` tag 7, or `symbol` such as `t`) provided `pname`
-;; is not in `mut-m`.
-(def xa-air-opt-l-sc-imm-ok-p (pname root-nm ve valtbl orig-blocks mut-m)
+      (xa-air-opt-l-sc-mut-wl (car seeds) (cdr seeds) valtbl orig-blocks in-edges-m (map)))))
+;; Check whether substituting `pname` with `root-nm` preserves AIR verifier immutability rules, lazily building `mut-m`
+;; from `(orig-blocks, in-edges-m, valtbl)` only when `root-nm` is an immutable scalar (`fix`/`nil`/`symbol`).
+;; Returns `(ok . mut-m1)`.
+(def xa-air-opt-l-sc-imm-ok-lazy (pname root-nm ve valtbl orig-blocks in-edges-m mut-m)
   (if (not (xa-air-v-val-immutable-p root-nm valtbl orig-blocks))
-    t
-    (and (not (has mut-m pname))
-         (let ((vf (nth 2 ve)))
-           (or (xa-air-opt-tags-has-p vf "fix")
-               (let ((tf (xa-air-v-get-fact vf "tag")))
-                 (and (pairp tf) (equal (cdr tf) 7)))
-               (let ((kf (xa-air-v-get-fact vf "kind")))
-                 (and (pairp kf) (equal (str (cdr kf)) "symbol"))))))))
+    (cons t mut-m)
+    (let* ((vf (nth 2 ve))
+           (scalar-ok
+             (or (xa-air-opt-tags-has-p vf "fix")
+                 (let ((tf (xa-air-v-get-fact vf "tag")))
+                   (and (pairp tf) (equal (cdr tf) 7)))
+                 (let ((kf (xa-air-v-get-fact vf "kind")))
+                   (and (pairp kf) (equal (str (cdr kf)) "symbol"))))))
+      (if (not scalar-ok)
+        (cons nil mut-m)
+        (let ((mm (if (null mut-m) (xa-air-opt-l-sc-build-mut-set orig-blocks in-edges-m valtbl) mut-m)))
+          (cons (not (has mm pname)) mm))))))
+;; True when substituting `pname` with `root-nm` preserves AIR verifier immutability rules (eager `mut-m` wrapper).
+(def xa-air-opt-l-sc-imm-ok-p (pname root-nm ve valtbl orig-blocks mut-m)
+  (car (xa-air-opt-l-sc-imm-ok-lazy pname root-nm ve valtbl orig-blocks nil (if (null mut-m) (map) mut-m))))
 ;;; =====================================================================
 ;;; Wave 3 Compiler-Gap Closure Passes:
 ;;;   1. Closed-World AIR-H Proper-List (`plist`) GFP (`xa-air-ipa-plist-mod`)
@@ -179214,8 +179216,8 @@ BJ U2 ^ !BJ0 xA8w
 ;; ============================================================================
 
 ;; Records every incoming blk-ref edge count, and edge arguments only for blocks that declare block parameters.
-;; Unified in-place `!map` scan of reachable blocks in RPO collecting incoming edge lists/counts and abnormal/catch info.
-(def- xa-air-opt-l-sc-scan-u (rpo (blocks vec) blkidx scan-body-p (b i64) targs insts (i i64) (ni i64) ab-args
+;; Unified sparse `!map` scan of reachable blocks in RPO collecting incoming edge lists/counts and abnormal/catch info.
+(def- xa-air-opt-l-sc-scan-u (rpo (blocks vec) (nblks i64) blkidx scan-body-p (b i64) targs insts (i i64) (ni i64) ab-args
                               (in-edges-m !map) (in-cnt-m !map) (abnormal-m !map) (has-ce-m !map))
   (cond
     ((pairp targs)
@@ -179226,49 +179228,41 @@ BJ U2 ^ !BJ0 xA8w
                     ((and (eq tag 'sw-arm) (pairp (nth 2 a)) (eq (car (nth 2 a)) 'blk-ref)) (nth 2 a))
                     (t nil)))
             (tid (if (null bref) nil (get blkidx (nth 1 bref)))))
-       (if (null tid)
-         (xa-air-opt-l-sc-scan-u rpo blocks blkidx scan-body-p b (cdr targs) insts i ni nil in-edges-m in-cnt-m abnormal-m has-ce-m)
-         (let* ((prev-c (get in-cnt-m tid))
-                (nc (if (null prev-c) 1 (fx+ prev-c 1)))
+       (if (not (and (numberp tid) (fx>= tid 0) (fx< tid nblks)))
+         (xa-air-opt-l-sc-scan-u rpo blocks nblks blkidx scan-body-p b (cdr targs) insts i ni nil in-edges-m in-cnt-m abnormal-m has-ce-m)
+         (let* ((cur (get in-cnt-m tid))
+                (nc (if (null cur) 1 (fx+ cur 1)))
                 (has-p (pairp (xa-air-blk-params (vec-ref blocks tid)))))
-           (xa-air-opt-l-sc-scan-u rpo blocks blkidx scan-body-p b (cdr targs) insts i ni nil
+           (xa-air-opt-l-sc-scan-u rpo blocks nblks blkidx scan-body-p b (cdr targs) insts i ni nil
              (if has-p (put in-edges-m tid (cons (nth 2 bref) (get in-edges-m tid))) in-edges-m)
              (put in-cnt-m tid nc) abnormal-m has-ce-m)))))
     ((pairp ab-args)
      (let* ((a (car ab-args))
             (ref (if (eq (xa-air-v-op-tag a) 'sw-arm) (nth 2 a) a))
             (s (if (eq (xa-air-v-op-tag ref) 'blk-ref) (get blkidx (nth 1 ref)) nil)))
-       (xa-air-opt-l-sc-scan-u rpo blocks blkidx scan-body-p b nil insts i ni (cdr ab-args)
+       (xa-air-opt-l-sc-scan-u rpo blocks nblks blkidx scan-body-p b nil insts i ni (cdr ab-args)
          in-edges-m in-cnt-m (if (null s) abnormal-m (put abnormal-m s t)) has-ce-m)))
     ((fx< i ni)
      (let* ((ins (vec-ref insts i))
             (op (xa-air-inst-op ins)))
        (cond
          ((or (equal op "h.catch.enter") (eq op 'h.catch.enter))
-          (xa-air-opt-l-sc-scan-u rpo blocks blkidx scan-body-p b nil insts (fx+ i 1) ni (xa-air-inst-args ins)
+          (xa-air-opt-l-sc-scan-u rpo blocks nblks blkidx scan-body-p b nil insts (fx+ i 1) ni (xa-air-inst-args ins)
             in-edges-m in-cnt-m abnormal-m (put has-ce-m b t)))
          ((or (equal op "h.case") (eq op 'h.case))
-          (xa-air-opt-l-sc-scan-u rpo blocks blkidx scan-body-p b nil insts (fx+ i 1) ni (xa-air-inst-args ins)
+          (xa-air-opt-l-sc-scan-u rpo blocks nblks blkidx scan-body-p b nil insts (fx+ i 1) ni (xa-air-inst-args ins)
             in-edges-m in-cnt-m abnormal-m has-ce-m))
-         (t (xa-air-opt-l-sc-scan-u rpo blocks blkidx scan-body-p b nil insts (fx+ i 1) ni nil
+         (t (xa-air-opt-l-sc-scan-u rpo blocks nblks blkidx scan-body-p b nil insts (fx+ i 1) ni nil
               in-edges-m in-cnt-m abnormal-m has-ce-m)))))
-    ((null rpo) (list in-edges-m in-cnt-m abnormal-m has-ce-m))
+    ((null rpo) (list in-edges-m in-cnt-m (if (fx= (map-len abnormal-m) 0) nil abnormal-m) (if (fx= (map-len has-ce-m) 0) nil has-ce-m)))
     (t
      (let* ((nb (car rpo))
             (blk (vec-ref blocks nb))
             (term (xa-air-blk-term blk))
             (is (if scan-body-p (xa-air-blk-insts blk) nil)))
-       (xa-air-opt-l-sc-scan-u (cdr rpo) blocks blkidx scan-body-p nb
+       (xa-air-opt-l-sc-scan-u (cdr rpo) blocks nblks blkidx scan-body-p nb
          (if (null term) nil (xa-air-term-args term)) is 0 (if (null is) 0 (vec-len is)) nil
          in-edges-m in-cnt-m abnormal-m has-ce-m)))))
-
-;; Scans reachable blocks in RPO to collect exact incoming edge lists/counts and abnormal/catch metadata via `!map`.
-(def- xa-air-opt-l-sc-scan-rpo (rpo blocks blkidx scan-body-p in-edges-m in-cnt-m abnormal-m has-ce-m)
-  (xa-air-opt-l-sc-scan-u rpo blocks blkidx scan-body-p 0 nil nil 0 0 nil
-    (if (fx= (map-len in-edges-m) 0) (map) (xa-air-copy-to-umap (map-keys in-edges-m) in-edges-m (map)))
-    (if (fx= (map-len in-cnt-m) 0) (map) (xa-air-copy-to-umap (map-keys in-cnt-m) in-cnt-m (map)))
-    (if (fx= (map-len abnormal-m) 0) (map) (xa-air-copy-to-umap (map-keys abnormal-m) abnormal-m (map)))
-    (if (fx= (map-len has-ce-m) 0) (map) (xa-air-copy-to-umap (map-keys has-ce-m) has-ce-m (map)))))
 
 ;; Checks whether a single fact on a block parameter is safely preserved when substituted with `rep-facts` at AIR-L:
 ;; `"fix"` is always safe to drop; `("kind" K)` and `("tag" T)` require the exact fact on `rep-facts` (needed by atomic
@@ -179300,38 +179294,51 @@ BJ U2 ^ !BJ0 xA8w
     ((not (xa-air-opt-l-sc-droppable-fact-p (car facts))) t)
     (t (xa-air-opt-l-sc-protected-fact-p (cdr facts)))))
 
-;; Checks whether every incoming edge slot j passes either self (pname) or a single agreeing 'var name; returns rep or nil.
-(def xa-air-opt-l-sc-check-param (edges j pname rep)
+;; Checks whether every incoming edge's head argument passes either self (`pname`) or a single agreeing `'var` name.
+(def xa-air-opt-l-sc-check-param-hd (edges pname rep)
   (if (null edges)
     rep
-    (let ((arg (nth j (car edges))))
+    (let* ((ea (car edges))
+           (arg (if (pairp ea) (car ea) nil)))
       (if (not (eq (xa-air-v-op-tag arg) 'var))
         nil
         (let ((aname (xa-air-v-op-arg1 arg)))
           (cond
+            ((null aname) nil)
             ((equal aname pname)
-             (xa-air-opt-l-sc-check-param (cdr edges) j pname rep))
+             (xa-air-opt-l-sc-check-param-hd (cdr edges) pname rep))
             ((null rep)
-             (xa-air-opt-l-sc-check-param (cdr edges) j pname aname))
+             (xa-air-opt-l-sc-check-param-hd (cdr edges) pname aname))
             ((equal rep aname)
-             (xa-air-opt-l-sc-check-param (cdr edges) j pname rep))
+             (xa-air-opt-l-sc-check-param-hd (cdr edges) pname rep))
             (t nil)))))))
 
-;; Inspects one block's parameters for trivial single-pred or loop-invariant SSA definitions; returns (kept mask subst any-drop).
-;; Path-compresses rep through subst so long trivial chains always resolve in 1 hop, and guards immutable/unique/young reps.
-(def- xa-air-opt-l-sc-params-loop (bparams j edges bp-set b-rpo rpo-num valtbl orig-blocks mut-m kept-acc mask-acc subst any-drop)
+;; Advances every incoming edge argument list by one parameter slot in O(E) time (order-independent across edges).
+(def- xa-air-opt-l-sc-edges-tail (edges acc)
+  (if (null edges)
+    acc
+    (let ((ea (car edges)))
+      (xa-air-opt-l-sc-edges-tail (cdr edges) (cons (if (pairp ea) (cdr ea) nil) acc)))))
+
+;; Inspects one block's parameters in lockstep with incoming edge lists (O(E * P) total); returns (kept mask subst any-drop mut-m).
+;; Path-compresses rep through subst so long trivial chains always resolve in 1 hop, and guards immutable/unique/young reps lazily.
+(def- xa-air-opt-l-sc-params-loop (bparams edges bp-set b-rpo rpo-num valtbl orig-blocks in-edges-m mut-m kept-acc mask-acc subst any-drop)
   (if (null bparams)
-    (list (reverse kept-acc) (reverse mask-acc) subst any-drop)
+    (list (reverse kept-acc) (reverse mask-acc) subst any-drop mut-m)
     (let* ((p (car bparams))
+           (rem-p (cdr bparams))
            (pname (xa-air-v-param-name p))
            (pty (xa-air-v-param-type p))
            (pfacts (xa-air-v-param-facts p))
            (vfacts (xa-air-v-val-facts pname valtbl))
-           (root-op (xa-word-l-sc-resolve-param pname pty pfacts vfacts edges j bp-set b-rpo rpo-num valtbl orig-blocks mut-m subst)))
+           (rr (xa-word-l-sc-resolve-param pname pty pfacts vfacts edges bp-set b-rpo rpo-num valtbl orig-blocks in-edges-m mut-m subst))
+           (root-op (car rr))
+           (mut-m1 (cdr rr))
+           (next-edges (if (pairp rem-p) (xa-air-opt-l-sc-edges-tail edges nil) nil)))
       (if (not (null root-op))
-        (xa-air-opt-l-sc-params-loop (cdr bparams) (fx+ j 1) edges bp-set b-rpo rpo-num valtbl orig-blocks mut-m
+        (xa-air-opt-l-sc-params-loop rem-p next-edges bp-set b-rpo rpo-num valtbl orig-blocks in-edges-m mut-m1
           kept-acc (cons nil mask-acc) (put subst pname root-op) t)
-        (xa-air-opt-l-sc-params-loop (cdr bparams) (fx+ j 1) edges bp-set b-rpo rpo-num valtbl orig-blocks mut-m
+        (xa-air-opt-l-sc-params-loop rem-p next-edges bp-set b-rpo rpo-num valtbl orig-blocks in-edges-m mut-m1
           (cons p kept-acc) (cons t mask-acc) subst any-drop)))))
 
 ;; Collects all trivial and loop-invariant block parameters across reachable non-entry, non-handler blocks.
@@ -179341,17 +179348,17 @@ BJ U2 ^ !BJ0 xA8w
     (let* ((b (car rpo))
            (blk (vec-ref blocks b))
            (bparams (xa-air-blk-params blk)))
-      (if (or (fx= b 0) (null bparams) (has abnormal-m b)
+      (if (or (fx= b 0) (null bparams) (and (not (null abnormal-m)) (has abnormal-m b))
               (xa-air-opt-tags-has-p (xa-air-blk-attrs blk) "handler"))
         (xa-air-opt-l-sc-find-elim (cdr rpo) blocks orig-blocks in-edges-m abnormal-m rpo-num valtbl mut-m drop-m new-bp-m subst)
         (let ((edges (get in-edges-m b)))
           (if (null edges)
             (xa-air-opt-l-sc-find-elim (cdr rpo) blocks orig-blocks in-edges-m abnormal-m rpo-num valtbl mut-m drop-m new-bp-m subst)
             (let* ((bp-set (xa-be-leaf-nnz-pmap bparams (map)))
-                   (pr (xa-air-opt-l-sc-params-loop bparams 0 edges bp-set (xa-air-opt-rn-get rpo-num b) rpo-num valtbl orig-blocks mut-m nil nil subst nil)))
+                   (pr (xa-air-opt-l-sc-params-loop bparams edges bp-set (xa-air-opt-rn-get rpo-num b) rpo-num valtbl orig-blocks in-edges-m mut-m nil nil subst nil)))
               (if (null (nth 3 pr))
-                (xa-air-opt-l-sc-find-elim (cdr rpo) blocks orig-blocks in-edges-m abnormal-m rpo-num valtbl mut-m drop-m new-bp-m subst)
-                (xa-air-opt-l-sc-find-elim (cdr rpo) blocks orig-blocks in-edges-m abnormal-m rpo-num valtbl mut-m
+                (xa-air-opt-l-sc-find-elim (cdr rpo) blocks orig-blocks in-edges-m abnormal-m rpo-num valtbl (nth 4 pr) drop-m new-bp-m subst)
+                (xa-air-opt-l-sc-find-elim (cdr rpo) blocks orig-blocks in-edges-m abnormal-m rpo-num valtbl (nth 4 pr)
                   (put drop-m (xa-air-blk-name blk) (nth 1 pr))
                   (put new-bp-m b (nth 0 pr))
                   (nth 2 pr))))))))))
@@ -179449,7 +179456,8 @@ BJ U2 ^ !BJ0 xA8w
 ;; Follows a chain of single-predecessor parameterless unconditional jumps from head block b, absorbing each target.
 (def- xa-air-opt-l-sc-merge-chain (b cur-term cur-cold cur-has-ce rev-acc blocks blks-m blkidx in-cnt-m abnormal-m has-ce-m absorbed merged-any)
   (let ((tid (if cur-has-ce nil (xa-air-opt-l-sc-jump-target-id cur-term blkidx))))
-    (if (or (null tid) (fx= tid 0) (fx= tid b) (has absorbed tid) (has abnormal-m tid)
+    (if (or (null tid) (fx<= tid 0) (fx= tid b) (has absorbed tid)
+            (and (not (null abnormal-m)) (has abnormal-m tid))
             (not (equal (get in-cnt-m tid) 1)))
       (list rev-acc cur-term absorbed merged-any)
       (let* ((tblk (xa-air-opt-l-sc-blk-at tid blocks blks-m))
@@ -179468,7 +179476,8 @@ BJ U2 ^ !BJ0 xA8w
                              (let ((bi (xa-air-blk-insts (xa-air-opt-l-sc-blk-at b blocks blks-m))))
                                (xa-air-l-small-vec-push bi 0 (vec-len bi) nil))))
                  (nrev (xa-air-l-small-vec-push ti 0 (vec-len ti) base-rev)))
-            (xa-air-opt-l-sc-merge-chain b (xa-air-blk-term tblk) cur-cold (has has-ce-m tid) nrev
+            (xa-air-opt-l-sc-merge-chain b (xa-air-blk-term tblk) cur-cold
+              (and (not (null has-ce-m)) (has has-ce-m tid)) nrev
               blocks blks-m blkidx in-cnt-m abnormal-m has-ce-m (put absorbed tid t) t)))))))
 
 ;; Merges single-predecessor unconditional-jump blocks in forward RPO order (always starting at chain heads).
@@ -179480,7 +179489,8 @@ BJ U2 ^ !BJ0 xA8w
         (xa-air-opt-l-sc-merge-rpo (cdr rpo) blocks blks-m blkidx in-cnt-m abnormal-m has-ce-m merged-m absorbed)
         (let* ((blk (xa-air-opt-l-sc-blk-at b blocks blks-m))
                (cold-p (xa-air-opt-tags-has-p (xa-air-blk-attrs blk) "cold"))
-               (mc (xa-air-opt-l-sc-merge-chain b (xa-air-blk-term blk) cold-p (has has-ce-m b) nil
+               (mc (xa-air-opt-l-sc-merge-chain b (xa-air-blk-term blk) cold-p
+                     (and (not (null has-ce-m)) (has has-ce-m b)) nil
                      blocks blks-m blkidx in-cnt-m abnormal-m has-ce-m absorbed nil)))
           (if (null (nth 3 mc))
             (xa-air-opt-l-sc-merge-rpo (cdr rpo) blocks blks-m blkidx in-cnt-m abnormal-m has-ce-m merged-m absorbed)
@@ -179514,27 +179524,30 @@ BJ U2 ^ !BJ0 xA8w
     nil
     (let* ((b (car rpo))
            (blk (vec-ref blocks b)))
-      (if (and (not (fx= b 0)) (pairp (xa-air-blk-params blk)) (not (has abnormal-m b))
+      (if (and (not (fx= b 0)) (pairp (xa-air-blk-params blk))
+               (not (and (not (null abnormal-m)) (has abnormal-m b)))
                (not (xa-air-opt-tags-has-p (xa-air-blk-attrs blk) "handler"))
                (pairp (get in-edges-m b)))
         t
         (xa-air-opt-l-sc-has-elim-blk-p (cdr rpo) blocks in-edges-m abnormal-m)))))
 
 ;; Runs AIR-L trivial/loop-invariant block-parameter elimination, single-predecessor jump block merging,
-;; and unreachable-block compaction; returns (blocks blkidx changed rpo-pair).
+;; and unreachable-block compaction; returns (blocks blkidx changed rpo-pair). Passing `'no-pf` as `rr-opt` skips `pair-first`.
 (def xa-air-opt-l-simp-cfg-core (blocks orig-blocks blkidx valtbl rr-opt has-hnd has-hcase)
   (let ((nb (vec-len blocks)))
     (if (fx<= nb 1)
       (list blocks blkidx nil (if (fx= nb 1) (cons (list 0) (put (map) 0 0)) nil))
-      (let* ((rr (if (null rr-opt) (xa-air-opt-blks-rpo-opt blocks blkidx has-hnd) rr-opt))
+      (let* ((no-pf (eq rr-opt 'no-pf))
+             (rr (if (or (null rr-opt) no-pf) (xa-air-opt-blks-rpo-opt blocks blkidx has-hnd) rr-opt))
              (rpo (car rr))
              (rpo-num (cdr rr))
-             (sc (xa-air-opt-l-sc-scan-rpo rpo blocks blkidx (or has-hnd has-hcase) (map) (map) (map) (map)))
+             (sc (xa-air-opt-l-sc-scan-u rpo blocks nb blkidx (or has-hnd has-hcase) 0 nil nil 0 0 nil
+                   (map) (map) (map) (map)))
              (in-edges-m (nth 0 sc))
              (in-cnt-m (nth 1 sc))
              (abnormal-m (nth 2 sc))
              (has-ce-m (nth 3 sc))
-             (rw (if (or has-hnd has-hcase) nil (xa-air-opt-l-pair-first blocks blkidx in-cnt-m valtbl)))
+             (rw (if (or no-pf has-hnd has-hcase) nil (xa-air-opt-l-pair-first blocks blkidx in-cnt-m valtbl)))
              (bs (if (null rw) blocks (xa-air-opt-h-merge-blks blocks 0 nb rw nil)))
              (rr1 (if (null rw) rr (xa-air-opt-blks-rpo-opt bs blkidx nil)))
              (rpo1 (car rr1))
@@ -179542,8 +179555,7 @@ BJ U2 ^ !BJ0 xA8w
              (has-el (xa-air-opt-l-sc-has-elim-blk-p rpo1 bs in-edges-m abnormal-m))
              (el (if (not has-el)
                    (list (map) (map) (map))
-                   (let ((mut-m (xa-air-opt-l-sc-build-mut-set orig-blocks in-edges-m valtbl)))
-                     (xa-air-opt-l-sc-find-elim rpo1 bs orig-blocks in-edges-m abnormal-m rn1 valtbl mut-m (map) (map) (map)))))
+                   (xa-air-opt-l-sc-find-elim rpo1 bs orig-blocks in-edges-m abnormal-m rn1 valtbl nil (map) (map) (map))))
              (drop-m (nth 0 el))
              (new-bp-m (nth 1 el))
              (subst (nth 2 el))
@@ -471637,23 +471649,6 @@ BJ U2 ^ !BJ0 xA8w
                     facts isrc attrs)
                   nil)))))))))
 
-;; Check whether every incoming edge slot `j` passes either `(var pname)` or one agreeing `(imm-i K)` constant.
-;; Returns `(list 'imm-i K)` when all non-self incoming values match, or nil.
-(def xa-word-l-sc-check-imm (edges j pname rep)
-  (if (null edges)
-    rep
-    (let* ((arg (nth j (car edges)))
-           (tg (xa-air-v-op-tag arg)))
-      (cond
-        ((and (eq tg 'var) (equal (xa-air-v-op-arg1 arg) pname))
-         (xa-word-l-sc-check-imm (cdr edges) j pname rep))
-        ((eq tg 'imm-i)
-         (cond
-           ((null rep) (xa-word-l-sc-check-imm (cdr edges) j pname arg))
-           ((equal rep arg) (xa-word-l-sc-check-imm (cdr edges) j pname rep))
-           (t nil)))
-        (t nil)))))
-
 ;; Strength-reduction step for `l.umulh` inside `xa-air-opt-l-sr-insts`: folds constant pairs, 0/1 -> 0, or 2^k -> `l.shr`.
 (def xa-word-l-sr-umulh-step ((insts vec) (i i64) (n i64) valtbl blocks tag0-m ci64-m cb1-m not-b1-m
                               def-m subst ext1 tmp-id acc chg acc-keep nchg-keep d0 dsts a0 a1 ca cb
@@ -471685,12 +471680,54 @@ BJ U2 ^ !BJ0 xA8w
        (or (xa-air-opt-tags-has-p pfacts "kind") (xa-air-opt-tags-has-p pfacts "tag")
            (xa-air-opt-tags-has-p vfacts "kind") (xa-air-opt-tags-has-p vfacts "tag"))))
 
-;; Resolve one block parameter `p` to an invariant dominating `'var` or an agreeing `'imm-i` constant (for raw `i64`
-;; params without facts), or nil if non-trivial.
-(def xa-word-l-sc-resolve-param (pname pty pfacts vfacts edges j bp-set b-rpo rpo-num valtbl orig-blocks mut-m subst)
+;; Check whether every incoming edge's head argument passes either `(var pname)` or one agreeing `(imm-i K)` constant.
+(def xa-word-l-sc-check-imm-hd (edges pname rep)
+  (if (null edges)
+    rep
+    (let* ((ea (car edges))
+           (arg (if (pairp ea) (car ea) nil))
+           (tg (xa-air-v-op-tag arg)))
+      (cond
+        ((and (eq tg 'var) (equal (xa-air-v-op-arg1 arg) pname))
+         (xa-word-l-sc-check-imm-hd (cdr edges) pname rep))
+        ((eq tg 'imm-i)
+         (cond
+           ((null rep) (xa-word-l-sc-check-imm-hd (cdr edges) pname arg))
+           ((equal rep arg) (xa-word-l-sc-check-imm-hd (cdr edges) pname rep))
+           (t nil)))
+        (t nil)))))
+
+;; Lockstep-index one incoming edge's `'var` arguments into `bm` keyed by each corresponding block parameter name.
+(def- xa-word-l-sc-blk-edge-inc (ps ea bm)
+  (if (or (not (pairp ps)) (not (pairp ea)))
+    bm
+    (let ((arg (car ea)))
+      (if (and (eq (xa-air-v-op-tag arg) 'var) (not (null (xa-air-v-op-arg1 arg))))
+        (let ((pn (xa-air-v-param-name (car ps))))
+          (xa-word-l-sc-blk-edge-inc (cdr ps) (cdr ea) (put bm pn (cons (xa-air-v-op-arg1 arg) (get bm pn)))))
+        (xa-word-l-sc-blk-edge-inc (cdr ps) (cdr ea) bm)))))
+
+;; Build a block's `pname -> incoming-'var-names` index across all incoming `edges` in a single O(E_b * P_b) lockstep pass.
+(def xa-word-l-sc-blk-inc-map (edges ps bm)
+  (if (null edges)
+    bm
+    (xa-word-l-sc-blk-inc-map (cdr edges) ps (xa-word-l-sc-blk-edge-inc ps (car edges) bm))))
+
+;; Push unvisited variable names `ns` onto worklist `(wl . m)`.
+(def xa-word-l-sc-push-names (ns wl m)
+  (if (null ns)
+    (cons wl m)
+    (let ((an (car ns)))
+      (if (has m an)
+        (xa-word-l-sc-push-names (cdr ns) wl m)
+        (xa-word-l-sc-push-names (cdr ns) (cons an wl) (put m an t))))))
+
+;; Resolve one block parameter `p` (with `edges` stepped in lockstep to `p`'s argument head) to an invariant dominating
+;; `'var` or an agreeing `'imm-i` constant (for raw `i64` params without facts), or nil if non-trivial.
+(def xa-word-l-sc-resolve-param (pname pty pfacts vfacts edges bp-set b-rpo rpo-num valtbl orig-blocks in-edges-m mut-m subst)
   (if (or (xa-air-opt-l-sc-protected-fact-p pfacts) (xa-air-opt-l-sc-protected-fact-p vfacts))
-    nil
-    (let ((rep (xa-air-opt-l-sc-check-param edges j pname nil)))
+    (cons nil mut-m)
+    (let ((rep (xa-air-opt-l-sc-check-param-hd edges pname nil)))
       (cond
         ((and (not (null rep)) (not (has bp-set rep)))
          (let* ((root-op (xa-air-opt-subst-resolve (list 'var rep) subst 0))
@@ -471704,15 +471741,15 @@ BJ U2 ^ !BJ0 xA8w
                    (xa-air-opt-l-sc-facts-compat-p vfacts (nth 2 ve))
                    (not (xa-air-opt-tags-has-p (nth 2 ve) "unique"))
                    (not (xa-air-opt-tags-has-p (nth 2 ve) "young"))
-                   (not (xa-word-l-sc-hcheck-loss-p pfacts vfacts ve))
-                   (xa-air-opt-l-sc-imm-ok-p pname root-nm ve valtbl orig-blocks mut-m))
-              root-op)
+                   (not (xa-word-l-sc-hcheck-loss-p pfacts vfacts ve)))
+              (let ((ir (xa-air-opt-l-sc-imm-ok-lazy pname root-nm ve valtbl orig-blocks in-edges-m mut-m)))
+                (cons (if (car ir) root-op nil) (cdr ir))))
              ((and (pairp root-op) (eq (car root-op) 'imm-i) (equal (str pty) "i64") (null pfacts) (null vfacts))
-              root-op)
-             (t nil))))
+              (cons root-op mut-m))
+             (t (cons nil mut-m)))))
         ((and (equal (str pty) "i64") (null pfacts) (null vfacts))
-         (xa-word-l-sc-check-imm edges j pname nil))
-        (t nil)))))
+         (cons (xa-word-l-sc-check-imm-hd edges pname nil) mut-m))
+        (t (cons nil mut-m))))))
 
 ;; Track constant fixnum pass-through for `call.rt rt_b_u64` (`[0, 2^60 - 1]`) and `rt_b_u64_to_i64` in AIR-H caller
 ;; constant propagation (`xa-air-opt-kd-caller-consts`).

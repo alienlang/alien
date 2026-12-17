@@ -2931,7 +2931,7 @@
          (has-hnd (if (fx<= nb 1) nil (xa-air-opt-has-handler-p blocks0 0 nb)))
          (has-hcase (xa-air-opt-l-ic-has-hcase-p blocks0 0 nb))
          (sc (if (fx<= nb 1) (list blocks0 blkidx0 nil (if (fx= nb 1) (cons (list 0) (put (map) 0 0)) nil))
-               (xa-air-opt-l-simp-cfg-core blocks0 blocks0 blkidx0 valtbl0 nil (or has-hnd has-hcase) has-hcase)))
+               (xa-air-opt-l-simp-cfg-core blocks0 blocks0 blkidx0 valtbl0 'no-pf (or has-hnd has-hcase) has-hcase)))
          (sc-blks (nth 0 sc)) (sc-bi (nth 1 sc)) (sc-chg (nth 2 sc))
          (vr (if sc-chg (xa-air-opt-rebuild-vt-loop sc-blks 0 (vec-len sc-blks) (map) nil 0) (list valtbl0))))
     (if (null vr) fn
