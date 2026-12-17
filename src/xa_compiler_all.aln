@@ -159933,6 +159933,26 @@ BJ U2 ^ !BJ0 xA8w
      (xa-air-opt-lv-avx2-names blocks (fx+ b 1) nb (put m (xa-air-blk-name (vec-ref blocks b)) t)))
     (t (xa-air-opt-lv-avx2-names blocks (fx+ b 1) nb m))))
 
+;; One condition `no flag of fs is set` (their zero-extensions or-ed together and compared with 0) added to `conds`:
+;; returns (conds . ms).
+(def xa-air-opt-lv-u-noflags (fs ms fx conds)
+  (if (null fs) (cons conds ms)
+    (let* ((o (xa-air-opt-loop-fold "l.or" fs ms fx))
+           (e (xa-air-opt-loop-emit (cdr o) "lv_nf" "b1" "l.eq" (list (car o) (list 'imm-i 0)) fx)))
+      (cons (cons (car e) conds) (cdr e)))))
+
+;; Fresh block names #(d2 sel p4 p2 vb4 vb2 vz taken) of a dual-width rewrite of loop `lp`, `taken` extended with all.
+(def xa-air-opt-lv-u-dual-names (lp fx taken)
+  (let* ((h (vec-ref lp 5)) (bi (vec-ref fx 1))
+         (n0 (xa-air-opt-loop-fresh-blk h "_lve" 0 bi taken)) (t0 (put taken n0 t))
+         (n1 (xa-air-opt-loop-fresh-blk h "_lvx" 0 bi t0)) (t1 (put t0 n1 t))
+         (n2 (xa-air-opt-loop-fresh-blk h "_vp" 0 bi t1)) (t2 (put t1 n2 t))
+         (n3 (xa-air-opt-loop-fresh-blk h "_vp" 0 bi t2)) (t3 (put t2 n3 t))
+         (n4 (xa-air-opt-loop-fresh-blk h "_vb" 0 bi t3)) (t4 (put t3 n4 t))
+         (n5 (xa-air-opt-loop-fresh-blk h "_vb" 0 bi t4)) (t5 (put t4 n5 t))
+         (n6 (xa-air-opt-loop-fresh-blk h "_vz" 0 bi t5)))
+    (vec n0 n1 n2 n3 n4 n5 n6 (put t5 n6 t))))
+
 ;;; ============================================================================
 ;;; 1. Family 1: Byte-Equal-Count Reduction (16-wide v16i8)
 ;;; ============================================================================
@@ -162143,10 +162163,11 @@ BJ U2 ^ !BJ0 xA8w
     (cond
       ((not (and (eq (vec-ref iv 8) 'add) (or s1-p s2-p s8-p) (xa-air-opt-lv-pure-blk-p hblk))) nil)
       (s8-p
-       (if (and closed-trap
-                (xa-air-cap-allowed-p (xa-air-cap-bit "ffi") (xa-air-fn-caps fn))
-                (xa-air-opt-licm-tag-p (xa-air-blk-attrs hblk) "lv-bce-fh"))
-         (xa-air-opt-lv-try-ffi-i64-red fn fx lp iv) nil))
+       (let ((r8 (if (and closed-trap
+                          (xa-air-cap-allowed-p (xa-air-cap-bit "ffi") (xa-air-fn-caps fn))
+                          (xa-air-opt-licm-tag-p (xa-air-blk-attrs hblk) "lv-bce-fh"))
+                   (xa-air-opt-lv-try-ffi-i64-red fn fx lp iv) nil)))
+         (cond ((not (null r8)) r8) ((and closed (not no-map)) (xa-air-opt-lv-s-try fn fx lp iv)) (t nil))))
       (s2-p
        (let ((mm2 (if closed (xa-air-opt-lv-match-flt-mm lp iv fx) nil)))
          (if (not (null mm2))
@@ -166025,14 +166046,6 @@ BJ U2 ^ !BJ0 xA8w
       (list (nth 0 e) (vec (vec-ref m2 0) (vec-ref m2 1) (put (vec-ref m2 2) (if (fx= ndep 0) dn dkey) (nth 0 e)))
             (if (null (nth 1 e)) flags (cons (nth 1 e) flags)) (fx> ndep 0)))))
 
-;; One condition `no flag of fs is set` (their zero-extensions or-ed together and compared with 0) added to `conds`:
-;; returns (conds . ms).
-(def xa-air-opt-lv-u-noflags (fs ms fx conds)
-  (if (null fs) (cons conds ms)
-    (let* ((o (xa-air-opt-loop-fold "l.or" fs ms fx))
-           (e (xa-air-opt-loop-emit (cdr o) "lv_nf" "b1" "l.eq" (list (car o) (list 'imm-i 0)) fx)))
-      (cons (cons (car e) conds) (cdr e)))))
-
 ;; Structural key of main-arm operand `a`: immediates as is, outside values and parameters by name, pure ops and
 ;; length words of the main arm as (op keys...), anything else by name.
 (def- xa-air-opt-lv-sk (a cx (d i64))
@@ -166601,13 +166614,24 @@ BJ U2 ^ !BJ0 xA8w
 (def- xa-air-opt-lv-pair+ (a b ps)
   (if (or (xa-air-dual-str-mem-p (cons a b) ps) (xa-air-dual-str-mem-p (cons b a) ps)) ps (cons (cons a b) ps)))
 
-;; Same-vector runtime non-overlap guard record `('noov d-idx d-sc d-off l-idx l-sc l-off wbytes lbef)` for a single-latch
-;; `'s` load `x` reading group `gr`'s vector at a distinct root advancing `eb` bytes/iter; nil when unsupported.
+;; Same-vector runtime non-overlap guard record `('noov d-idx d-sc d-off l-idx l-sc l-off wbytes lbef-or-pad)` for a
+;; single-latch `'s` load `x` reading group `gr`'s vector at a distinct root advancing `eb` bytes/iter; nil if invalid.
 (def- xa-air-opt-lv-ms-noov (x gr (eb i64) (vf i64))
   (let* ((e (car (vec-ref gr 5))) (wbytes (fx* (fx* 2 vf) eb)))
     (if (and (fx> wbytes 0) (not (null (nth 9 e))) (not (null (nth 7 x))))
-      (list 'noov (nth 9 e) (nth 6 e) (nth 7 e) (nth 7 x) (nth 4 x) (nth 5 x) wbytes (fx< (nth 6 x) (nth 0 e)))
+      (list 'noov (nth 9 e) (nth 6 e) (nth 7 e) (nth 7 x) (nth 4 x) (nth 5 x) wbytes
+        (if (fx< (nth 6 x) (nth 0 e)) t (fx- eb 1)))
       nil)))
+
+;; True when `ps` already holds a symmetric `'noov2` non-overlap guard matching offset tuples `ea` and `xa`.
+(def- xa-air-opt-lv-noov2-has-p (ea xa ps)
+  (cond
+    ((null ps) nil)
+    ((and (pairp (car ps)) (eq (car (car ps)) 'noov2)
+          (let ((r1 (list (nth 1 (car ps)) (nth 2 (car ps)) (nth 3 (car ps))))
+                (r2 (list (nth 4 (car ps)) (nth 5 (car ps)) (nth 6 (car ps)))))
+            (or (and (equal r1 ea) (equal r2 xa)) (and (equal r1 xa) (equal r2 ea))))) t)
+    (t (xa-air-opt-lv-noov2-has-p ea xa (cdr ps)))))
 
 ;; Load leaf `x` against the lane groups `gs`: a group whose vector it reads must pass xa-air-opt-lv-ms-same-p (or emit
 ;; a `'noov` runtime offset guard on `'s`), every other group's vector is paired for a dispatch inequality test.
@@ -166615,13 +166639,15 @@ BJ U2 ^ !BJ0 xA8w
   (cond
     ((null gs) ps)
     ((equal (nth 1 x) (vec-ref (car gs) 2))
-     (cond
-       ((xa-air-opt-lv-ms-same-p x (car gs) mode u eb) (xa-air-opt-lv-ms-x x (cdr gs) mode u eb vf ps))
-       ((eq mode 's)
-        (let ((nv (xa-air-opt-lv-ms-noov x (car gs) eb vf)))
-          (if (null nv) 'no
-            (xa-air-opt-lv-ms-x x (cdr gs) mode u eb vf (if (xa-air-dual-str-mem-p nv ps) ps (cons nv ps))))))
-       (t 'no)))
+     (let ((e (car (vec-ref (car gs) 5))))
+       (cond
+         ((xa-air-opt-lv-ms-same-p x (car gs) mode u eb) (xa-air-opt-lv-ms-x x (cdr gs) mode u eb vf ps))
+         ((or (not (eq mode 's)) (equal (nth 2 x) (vec-ref (car gs) 3))) 'no)
+         ((xa-air-opt-lv-noov2-has-p (list (nth 9 e) (nth 6 e) (nth 7 e)) (list (nth 7 x) (nth 4 x) (nth 5 x)) ps)
+          (xa-air-opt-lv-ms-x x (cdr gs) mode u eb vf ps))
+         (t (let ((nv (xa-air-opt-lv-ms-noov x (car gs) eb vf)))
+              (if (null nv) 'no
+                (xa-air-opt-lv-ms-x x (cdr gs) mode u eb vf (if (xa-air-dual-str-mem-p nv ps) ps (cons nv ps)))))))))
     (t (xa-air-opt-lv-ms-x x (cdr gs) mode u eb vf
          (xa-air-opt-lv-pair+ (list 'var (nth 1 (vec-ref (car gs) 2))) (list 'var (nth 1 (nth 1 x))) ps)))))
 
@@ -166636,13 +166662,24 @@ BJ U2 ^ !BJ0 xA8w
       (if (eq p2 'no) nil (xa-air-opt-lv-ms-alias (cdr ls) gs mode cx c u eb vf chk (put poss (nth 6 x) t) p2)))))
 
 ;; Inequality pairs `ps` extended with every pair of lane-group vectors (`rest` the groups after the first of `gs`):
-;; 'no when two groups store the same vector, which a dispatch could not order.
-(def- xa-air-opt-lv-ms-gpairs (gs rest ps)
+;; same-vector single-latch groups pass statically when same-root `|dc| >= u*eb`, else emit a `'noov2` non-overlap guard.
+(def- xa-air-opt-lv-ms-gpairs (gs rest mode (u i64) (eb i64) (vf i64) ps)
   (cond
     ((null gs) ps)
-    ((null rest) (xa-air-opt-lv-ms-gpairs (cdr gs) (if (pairp (cdr gs)) (cdr (cdr gs)) nil) ps))
-    ((equal (vec-ref (car gs) 2) (vec-ref (car rest) 2)) 'no)
-    (t (xa-air-opt-lv-ms-gpairs gs (cdr rest)
+    ((null rest) (xa-air-opt-lv-ms-gpairs (cdr gs) (if (pairp (cdr gs)) (cdr (cdr gs)) nil) mode u eb vf ps))
+    ((equal (vec-ref (car gs) 2) (vec-ref (car rest) 2))
+     (let* ((g1 (car gs)) (g2 (car rest)) (dc (fx- (vec-ref g1 6) (vec-ref g2 6)))
+            (adc (if (fx< dc 0) (fx- 0 dc) dc)) (wb (fx* (fx* 2 vf) eb)))
+       (cond
+         ((not (eq mode 's)) 'no)
+         ((equal (vec-ref g1 3) (vec-ref g2 3))
+          (if (fx>= adc (fx* u eb)) (xa-air-opt-lv-ms-gpairs gs (cdr rest) mode u eb vf ps) 'no))
+         (t (let* ((e1 (car (vec-ref g1 5))) (e2 (car (vec-ref g2 5)))
+                   (nv (if (and (fx> wb 0) (not (null (nth 9 e1))) (not (null (nth 9 e2))))
+                         (list 'noov2 (nth 9 e1) (nth 6 e1) (nth 7 e1) (nth 9 e2) (nth 6 e2) (nth 7 e2) wb) nil)))
+              (if (null nv) 'no
+                (xa-air-opt-lv-ms-gpairs gs (cdr rest) mode u eb vf (if (xa-air-dual-str-mem-p nv ps) ps (cons nv ps)))))))))
+    (t (xa-air-opt-lv-ms-gpairs gs (cdr rest) mode u eb vf
          (xa-air-opt-lv-pair+ (list 'var (nth 1 (vec-ref (car gs) 2))) (list 'var (nth 1 (vec-ref (car rest) 2))) ps)))))
 
 ;; Value trees of every lane group of `gs`, collected in O(N) via `xa-rev-prepend` + `reverse`.
@@ -166692,7 +166729,7 @@ BJ U2 ^ !BJ0 xA8w
   (let* ((eb (xa-air-opt-lv-eb ety)) (vf (xa-air-opt-lv-vf ety))
          (ts (if (or (null gs) (fx<= eb 0)) nil (xa-air-opt-lv-ms-trees gs nil)))
          (lv (if (null ts) nil (xa-air-opt-lv-vt-leaves ts nil nil)))
-         (gp (if (null ts) 'no (xa-air-opt-lv-ms-gpairs gs (cdr gs) nil)))
+         (gp (if (null ts) 'no (xa-air-opt-lv-ms-gpairs gs (cdr gs) mode u eb vf nil)))
          (al (if (eq gp 'no) nil (xa-air-opt-lv-ms-alias (car lv) gs mode cx c u eb vf chk (map) gp)))
          (imeta (if (and (not (null al)) (equal ety "i32"))
                   (xa-air-opt-lv-i32-meta ts '(2147483648 1073741824 4194304 32768 1024) (car lv)) nil)))
@@ -167004,21 +167041,23 @@ BJ U2 ^ !BJ0 xA8w
                    ((fx= sc 8) (xa-air-opt-loop-emit (nth 1 ri) "lv_ns" "i64" "l.shl" (list (nth 0 ri) (list 'imm-i 3)) fx))
                    ((fx= sc 4) (xa-air-opt-loop-emit (nth 1 ri) "lv_ns" "i64" "l.shl" (list (nth 0 ri) (list 'imm-i 2)) fx))
                    (t (cons (nth 0 ri) (nth 1 ri)))))
-             (ad (xa-air-opt-loop-emit (cdr sh) "lv_no" "i64" "l.add" (list (car sh) (list 'imm-i off)) fx)))
+             (ad (if (fx= off 0) sh
+                   (xa-air-opt-loop-emit (cdr sh) "lv_no" "i64" "l.add" (list (car sh) (list 'imm-i off)) fx))))
         (list (car ad) (cdr ad) (nth 2 ri))))))
 
-;; Emit one same-vector non-overlap guard `('noov d-idx d-sc d-off l-idx l-sc l-off wbytes lbef)` at `x0`: `(conds . ms)` or nil.
+;; Emit one same-vector non-overlap guard `'noov` (store vs load) or `'noov2` (2-sided `|d1 - d2| >= wb`) at `x0`.
 (def- xa-air-opt-lv-noov-chk (rec cx x0 ms conds)
-  (let* ((fx (vec-ref cx 1)) (rd (xa-air-opt-lv-noov-off (nth 1 rec) (nth 2 rec) (nth 3 rec) cx x0 ms nil))
-         (rl (if (null rd) nil (xa-air-opt-lv-noov-off (nth 4 rec) (nth 5 rec) (nth 6 rec) cx x0 (nth 1 rd) (nth 2 rd)))))
+  (let* ((fx (vec-ref cx 1)) (so (equal (nth 3 rec) (nth 6 rec)))
+         (rd (xa-air-opt-lv-noov-off (nth 1 rec) (nth 2 rec) (if so 0 (nth 3 rec)) cx x0 ms nil))
+         (rl (if (null rd) nil (xa-air-opt-lv-noov-off (nth 4 rec) (nth 5 rec) (if so 0 (nth 6 rec)) cx x0 (nth 1 rd) (nth 2 rd)))))
     (if (null rl) nil
       (let* ((nf (xa-air-opt-lv-u-noflags (nth 2 rl) (nth 1 rl) fx conds))
              (df (xa-air-opt-loop-emit (cdr nf) "lv_nd" "i64" "l.sub" (list (nth 0 rd) (nth 0 rl)) fx))
-             (wb (nth 7 rec))
-             (ok (if (nth 8 rec)
-                   (let ((dm (xa-air-opt-loop-emit (cdr df) "lv_nm" "i64" "l.sub" (list (car df) (list 'imm-i 1)) fx)))
-                     (xa-air-opt-loop-emit (cdr dm) "lv_nk" "b1" "l.uge" (list (car dm) (list 'imm-i (fx- wb 1))) fx))
-                   (xa-air-opt-loop-emit (cdr df) "lv_nk" "b1" "l.uge" (list (car df) (list 'imm-i wb)) fx))))
+             (wb (nth 7 rec)) (k2 (eq (car rec) 'noov2))
+             (sh (cond (k2 (fx- wb 1)) ((eq (nth 8 rec) t) -1) (t (nth 8 rec))))
+             (lim (cond (k2 (fx- (fx* 2 wb) 1)) ((eq (nth 8 rec) t) (fx- wb 1)) (t (fx+ wb sh))))
+             (dv (if (fx= sh 0) df (xa-air-opt-loop-emit (cdr df) "lv_nm" "i64" "l.add" (list (car df) (list 'imm-i sh)) fx)))
+             (ok (xa-air-opt-loop-emit (cdr dv) "lv_nk" "b1" "l.uge" (list (car dv) (list 'imm-i lim)) fx)))
         (cons (cons (car ok) (car nf)) (cdr ok))))))
 
 ;; SLP dispatch extras after the hoisted checks: vector disjointness / `'noov` offset guards for `pairs`, guarded
@@ -167026,7 +167065,7 @@ BJ U2 ^ !BJ0 xA8w
 (def- xa-air-opt-lv-slp-pre (pairs invs nn cx vty x0 ms conds bm)
   (let ((fx (vec-ref cx 1)))
     (cond
-      ((and (pairp pairs) (pairp (car pairs)) (eq (car (car pairs)) 'noov))
+      ((and (pairp pairs) (pairp (car pairs)) (or (eq (car (car pairs)) 'noov) (eq (car (car pairs)) 'noov2)))
        (let ((nv (xa-air-opt-lv-noov-chk (car pairs) cx x0 ms conds)))
          (if (null nv) nil (xa-air-opt-lv-slp-pre (cdr pairs) invs nn cx vty x0 (cdr nv) (car nv) bm))))
       ((pairp pairs)
@@ -167335,18 +167374,6 @@ BJ U2 ^ !BJ0 xA8w
               (xa-air-opt-loop-jump (list 'blk-ref (nth 1 vh) (nth 1 rsel))) nil)
             (nth 1 hb) (nth 1 vh) (nth 1 vbr) (nth 2 vh) (nth 2 hb)))))
 
-;; Fresh block names #(d2 sel p4 p2 vb4 vb2 vz taken) of a dual-width rewrite of loop `lp`, `taken` extended with all.
-(def xa-air-opt-lv-u-dual-names (lp fx taken)
-  (let* ((h (vec-ref lp 5)) (bi (vec-ref fx 1))
-         (n0 (xa-air-opt-loop-fresh-blk h "_lve" 0 bi taken)) (t0 (put taken n0 t))
-         (n1 (xa-air-opt-loop-fresh-blk h "_lvx" 0 bi t0)) (t1 (put t0 n1 t))
-         (n2 (xa-air-opt-loop-fresh-blk h "_vp" 0 bi t1)) (t2 (put t1 n2 t))
-         (n3 (xa-air-opt-loop-fresh-blk h "_vp" 0 bi t2)) (t3 (put t2 n3 t))
-         (n4 (xa-air-opt-loop-fresh-blk h "_vb" 0 bi t3)) (t4 (put t3 n4 t))
-         (n5 (xa-air-opt-loop-fresh-blk h "_vb" 0 bi t4)) (t5 (put t4 n5 t))
-         (n6 (xa-air-opt-loop-fresh-blk h "_vz" 0 bi t5)))
-    (vec n0 n1 n2 n3 n4 n5 n6 (put t5 n6 t))))
-
 ;; Dual-width SLP rewrite of `plan` (128-bit, `w128` lanes) and `plan4` (256-bit, `2 * w128` lanes).
 (def- xa-air-opt-lv-u-dual (fn fx lp iv dk cx plan plan4 wa cm)
   (let* ((w128 (xa-air-opt-lv-vf (vec-ref plan 0))) (pf (xa-air-opt-lv-u-pfx fx iv dk cx wa plan 2))
@@ -167423,12 +167450,12 @@ BJ U2 ^ !BJ0 xA8w
 (def xa-air-opt-lv-w4-ety-p (ety gs)
   (cond
     ((equal ety "f64") t)
-    ((equal ety "i64") (xa-air-opt-lv-w4-ops-p (xa-air-opt-lv-ms-trees gs nil) (list "v.add" "v.xor" "v.or") (map)))
+    ((equal ety "i64") (xa-air-opt-lv-w4-ops-p (xa-air-opt-lv-ms-trees gs nil) (list "v.add" "v.sub" "v.and" "v.xor" "v.or") (map)))
     ((equal ety "f32") (xa-air-opt-lv-w4-ops-p (xa-air-opt-lv-ms-trees gs nil) (list "v.add" "v.mul" "v.fma") (map)))
     ((equal ety "i32")
      (xa-air-opt-lv-w4-ops-p (xa-air-opt-lv-ms-trees gs nil)
        (list "v.add" "v.sub" "v.mul" "v.and" "v.or" "v.xor" "v.cmpgt") (map)))
-    ((equal ety "i8") (xa-air-opt-lv-w4-ops-p (xa-air-opt-lv-ms-trees gs nil) (list "v.xor" "v.or") (map)))
+    ((equal ety "i8") (xa-air-opt-lv-w4-ops-p (xa-air-opt-lv-ms-trees gs nil) (list "v.and" "v.xor" "v.or") (map)))
     (t nil)))
 
 ;; True when every op node of the value trees/DAGs in worklist `wl` is in `allow` (memoizing `'idg` in `seen`).
@@ -167717,10 +167744,6 @@ BJ U2 ^ !BJ0 xA8w
            ((not (null r)) r) ((and (not (null plan)) (null (cdr (vec-ref plan 2)))) nil)
            ((or (null (vec-ref wa 5)) (xa-air-opt-lv-u-facc-p hps hinv (vec-ref iv 0) 0)) nil)
            (t (xa-air-opt-lv-u-build fn fx lp iv dk cx nil wa nil))))))))
-
-;;; ============================================================================
-;;; 2. Self-Test
-;;; ============================================================================
 
 ;;; ============================================================================
 ;;; 5. Counted-Loop FFI Guard Versioning (W16A)
