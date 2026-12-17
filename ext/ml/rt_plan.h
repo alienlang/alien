@@ -421,12 +421,25 @@ static bool rt_plan_async_wait_stream(RtState *st, RtCompiledPlan *pl, CUstream 
     return rt_plan_async_join(st, pl);
 }
 
+/* Single transition point for pl->cg_exec so st->live_plan_cgraph_count stays exact across
+ * both PLAN_RUN and DLPack capture/destroy/quarantine paths. */
+static inline void rt_plan_cg_set_exec(RtState *st, RtCompiledPlan *pl, CUgraphExec exec) {
+    if (!pl) return;
+    bool was = pl->cg_exec != NULL;
+    bool now = exec != NULL;
+    pl->cg_exec = exec;
+    if (st && was != now) {
+        if (now) st->live_plan_cgraph_count++;
+        else if (st->live_plan_cgraph_count > 0) st->live_plan_cgraph_count--;
+    }
+}
+
 /* Forgets every plan-owned graph buffer without freeing it: a poisoned session (or a failed join of
  * an async replay) may still have kernels touching them; the context release reclaims the memory. */
 static void rt_plan_cg_quarantine(RtState *st, RtCompiledPlan *pl) {
     rt_cgp_free(st, pl->cg_patch); /* CR11-W5: host tables and the template graph only, never the exec */
     pl->cg_patch = NULL;
-    pl->cg_exec = NULL;
+    rt_plan_cg_set_exec(st, pl, NULL);
     pl->cg_async_ev = NULL;
     pl->cg_async_ev_recorded = false;
     memset(pl->cg_in_bufs, 0, sizeof(pl->cg_in_bufs));
@@ -466,7 +479,7 @@ static bool rt_plan_cg_destroy(RtState *st, RtCompiledPlan *pl) {
                 if (pl->cg_scratch_bufs[i].dev_ptr) (void)st->cu.cuMemFree_v2(pl->cg_scratch_bufs[i].dev_ptr);
         }
     }
-    pl->cg_exec = NULL;
+    rt_plan_cg_set_exec(st, pl, NULL);
     rt_cgp_free(st, pl->cg_patch); /* CR11-W5 */
     pl->cg_patch = NULL;
     memset(pl->cg_zc_in, 0, sizeof(pl->cg_zc_in));
@@ -497,12 +510,6 @@ static bool rt_plan_cg_destroy(RtState *st, RtCompiledPlan *pl) {
     /* Retired cuBLASLt buffers of freed streams wait for the last live graph, which may be this one. */
     if (had_exec && clean) rt_cublaslt_reap_retired(st);
     return clean;
-}
-
-/* rt_cublaslt.h: true while pl holds an instantiated PLAN_RUN graph exec, which may replay a
- * captured cuBLASLt matmul against any stream's workspace (rt_lt_graphs_live). */
-static bool rt_plan_graph_live(const RtCompiledPlan *pl) {
-    return pl && pl->cg_exec != NULL;
 }
 
 /* CR1-W3 begin */
@@ -5231,7 +5238,7 @@ plan_exec:
             rt_plan_cg_destroy(st, pl); pl->cg_disabled = true;
             goto plan_failed;
         }
-        pl->cg_exec = exec;
+        rt_plan_cg_set_exec(st, pl, exec);
         /* The capture succeeded, so a later failure (the first launch, an output allocation or
          * copy) is reported as is: rerunning the plan eagerly would execute it a second time
          * (rev-1 R47 MED-1). */

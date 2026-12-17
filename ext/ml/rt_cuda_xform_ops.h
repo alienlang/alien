@@ -25081,10 +25081,13 @@ static bool rt_xf_cublas_restore_math(RtState *st, bool changed,
 }
 
 static bool rt_xf_gemm_packed(RtState *st, const XfArg *a, int64_t m, int64_t n, int64_t k, bool ta, bool tb,
-                              char *errcode, char *errbuf, size_t errsz) {
+                              bool force_ieee, char *errcode, char *errbuf, size_t errsz) {
     RtSlot x = rt_xf_gemm_slot(&a[0]), w = rt_xf_gemm_slot(&a[1]), y = rt_xf_gemm_slot(&a[2]);
+    bool saved_tf32 = st->tf32;
+    if (force_ieee && x.dtype == DT_F32) st->tf32 = false;
     bool changed = rt_xf_cublas_default_math(st);
     bool ok = rt_cublas_gemm(st, &x, &w, &y, m, n, k, ta, tb, errbuf, errsz);
+    st->tf32 = saved_tf32;
     if (!rt_xf_cublas_restore_math(st, changed, errcode, errbuf, errsz)) return false;
     if (!ok) {
         if (errcode) snprintf(errcode, 64, "%s", "ERR_CUDA");
@@ -25115,7 +25118,7 @@ static bool rt_xf_gemv_verb(RtState *st, char **toks, int ntoks,
     int sk = m > 1 ? rt_sk_gemm(st, DT_BF16, DT_BF16, A[0].ptr, A[1].ptr, A[2].ptr, m, n, k, errcode, errbuf, errsz) : 0;
     if (sk != 0) return sk > 0;
     if (m > 1 && st->cublas.loaded)
-        return rt_xf_gemm_packed(st, A, m, n, k, false, true, errcode, errbuf, errsz);
+        return rt_xf_gemm_packed(st, A, m, n, k, false, true, false, errcode, errbuf, errsz);
     return rt_xf_bf16_gemv(st, A, (unsigned)m, (unsigned)n, (unsigned)k, errcode, errbuf, errsz);
 }
 
@@ -25123,8 +25126,9 @@ static bool rt_xf_gemv_verb(RtState *st, char **toks, int ntoks,
  * Row-major C[z] = alpha * op(A[z]) @ op(B[z]) + beta * C[z]; ld/stride -1 = packed default.
  * Dtypes: f32 or f16 matching, or bf16 inputs with bf16/f32 output. */
 static bool rt_xf_gemm(RtState *st, char **toks, int ntoks, char *errcode, char *errbuf, size_t errsz) {
-    if (ntoks != 3 + 17) {
-        XF_ERR("ERR_PARSE", "XFORM_GEMM expects 17 args");
+    bool force_ieee = (ntoks == 3 + 18 && strcmp(toks[20], "ieee") == 0);
+    if (ntoks != 3 + 17 && !force_ieee) {
+        XF_ERR("ERR_PARSE", "XFORM_GEMM expects 17 args (optional 18th 'ieee')");
         return false;
     }
     XF_PARSE_ARGS(3)
@@ -25181,7 +25185,8 @@ static bool rt_xf_gemm(RtState *st, char **toks, int ntoks, char *errcode, char 
     bool bf16_decode = M <= 8 && !ta && tb && dab == DT_BF16 && dc == DT_BF16;
     /* Skinny-M (1..64) strict FP32 NN/NT, (2..8) BF16 tensor-core, and prefill plans: rt_cuda_skinny_gemm.h. */
     int sk = 0;
-    if (batch == 1 && dab == DT_F32 && dc == DT_F32 && !ta && M <= 64 && !st->tf32) {
+    bool use_tf32 = st->tf32 && !force_ieee;
+    if (batch == 1 && dab == DT_F32 && dc == DT_F32 && !ta && M <= 64 && !use_tf32) {
         sk = rt_sk_gemm_f32(st, A[0].ptr, A[1].ptr, A[2].ptr, (int)M, (int)N, (int)K, tb, (int)lda, (int)ldb,
                             (int)ldc, (float)alpha, (float)beta, true, errcode, errbuf, errsz);
     }
@@ -25208,7 +25213,7 @@ static bool rt_xf_gemm(RtState *st, char **toks, int ntoks, char *errcode, char 
         return false;
     }
     if (packed && dab == dc && (M > 8 || bf16_decode))
-        return rt_xf_gemm_packed(st, A, M, N, K, ta, tb, errcode, errbuf, errsz);
+        return rt_xf_gemm_packed(st, A, M, N, K, ta, tb, force_ieee, errcode, errbuf, errsz);
     /* Row-major -> column-major: C^T = op(B)^T op(A)^T */
     cublasOperation_t opB = tb ? CUBLAS_OP_T : CUBLAS_OP_N, opA = ta ? CUBLAS_OP_T : CUBLAS_OP_N;
     int m = (int)N, n = (int)M, k = (int)K;
@@ -25218,11 +25223,11 @@ static bool rt_xf_gemm(RtState *st, char **toks, int ntoks, char *errcode, char 
     if (dab == DT_F32) {
         const float *pA = (const float *)(uintptr_t)A[0].ptr, *pB = (const float *)(uintptr_t)A[1].ptr;
         float *pC = (float *)(uintptr_t)A[2].ptr;
-        if (st->tf32 && !st->cu.is_mock && batch == 1 && st->cublas.cublasGemmEx)
+        if (use_tf32 && !st->cu.is_mock && batch == 1 && st->cublas.cublasGemmEx)
             status = st->cublas.cublasGemmEx(st->cublas.handle, opB, opA, m, n, k, &fa, pB, CUDA_R_32F, (int)ldb,
                                              pA, CUDA_R_32F, (int)lda, &fb, pC, CUDA_R_32F, (int)ldc,
                                              CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-        else if (st->tf32 && !st->cu.is_mock && batch > 1 && st->cublas.cublasGemmStridedBatchedEx)
+        else if (use_tf32 && !st->cu.is_mock && batch > 1 && st->cublas.cublasGemmStridedBatchedEx)
             status = st->cublas.cublasGemmStridedBatchedEx(st->cublas.handle, opB, opA, m, n, k, &fa, pB, CUDA_R_32F,
                                                            (int)ldb, sB, pA, CUDA_R_32F, (int)lda, sA, &fb, pC,
                                                            CUDA_R_32F, (int)ldc, sC, (int)batch,
