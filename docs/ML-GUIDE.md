@@ -2254,11 +2254,11 @@ On `4x NVIDIA A100-SXM4-40GB` PCIe Gen4 x16 (`PHB`, `BF16`, 3 runs, PyTorch `2.1
   - 9-module Full-Stack RecSys v2 (`HSTU` + `SwiGLU` + `AdamW` in 1 CUDA Graph; [`results_a100_recsys_fullstack_v2.json`](../bench/ml/results_a100_recsys_fullstack_v2.json)): **1.82x-2.13x** faster serving (`218.0-588.0 us`, up to `217.7k req/s`) and **1.35x-1.43x** faster training (`1,235.2-2,033.4 us`, up to `2.01M cands/s`; **0** PyTorch wins across all 5 configs).
 - **Single-GPU A100 RecSys & 16-Bit Sequence Ops (in-process FFI medians; [`results_a100_recsys.json`](../bench/ml/results_a100_recsys.json), [charts](benchmarks.md#54-nvidia-a100-recsys--16-bit-sequence-op-benchmarks)):**
   - Dual scope: `33` fused/seq cells on `A100-80GB` vs best-of-6 PyTorch `2.8.0+cu128`; `10` interleaved `PLAN_RUN` cells retained from `A100-40GB` / PyTorch `2.17.0a0` (`10/10` live parity re-verified on `A100-80GB`).
-  - Overall (`43` cells, `3.0%` tie rule, `43/43` parity PASS; `seq_ln_dwdb_{bf16,f16}` PyTorch parity checks `dw`, full `dw`+`db` FP64 parity in `m13_cr13_seq_peak_test.aln`): up to **13.37x** faster (**37** Alien wins, **6** timing ties, **0** PyTorch wins; `43/43` faster in raw latency).
-  - Fused model sweeps (`23/23` wins): **1.23x-2.97x** DLRM, **1.08x-1.26x** DCN-V2, **1.04x-1.13x** MMoE, **1.09x-1.24x** Jagged HSTU, **1.23x-1.36x** Sparse MoE v2; interleaved `PLAN_RUN` (`10/10`): **1.21x-13.37x**.
-  - 16-bit sequence ops: **1.47x-1.49x** on `ln_dwdb`, **1.06x** on `seq_colsum_f16`, and **1.03x** on `seq_ln_fwd_f16` (`4/10` wins).
-    - Against logged bare zero-math PTX HBM2e floors (`32.56 / 64.68 / 92.58 / 121.45 us`), `bar_silu`/`ams_silu`/`ln_fwd` sit at `~99%-100%` of their bare HBM2e floors (`64.96/64.82`, `93.60/93.53`, `122.05/121.87 us`), and `seq_colsum_bf16` (**Active WIP**) sits `~13.4%` above bare 1R (`36.92 us`).
-  - Attribution: same-host 3-pass A/B gains are in `seq_ln_fwd` (40-reg compile-time `1/cols` + `L2::256B`), `seq_colsum` (1024-thread `v2.u32`), and `seq_bar_silu` (zero-`rem.u32` 2D grid); DCN-V2/MMoE are unchanged.
+  - Overall (`43` cells, `3.0%` tie rule, `43/43` parity PASS; `seq_ln_dwdb_{bf16,f16}` PyTorch parity checks `dw`, full `dw`+`db` FP64 parity in `m13_cr13_seq_peak_test.aln`): up to **13.37x** faster (**40** Alien wins, **3** timing ties, **0** PyTorch wins; `43/43` faster in raw latency).
+  - Fused model sweeps (`23/23` wins): **1.23x-2.96x** DLRM, **1.08x-1.26x** DCN-V2, **1.04x-1.13x** MMoE, **1.10x-1.24x** Jagged HSTU, **1.23x-1.35x** Sparse MoE v2; interleaved `PLAN_RUN` (`10/10`): **1.21x-13.37x**.
+  - 16-bit sequence ops (`7/10` wins): **1.46x-1.48x** `ln_dwdb`, **1.03x-1.07x** `seq_colsum`, **1.03x-1.06x** `seq_ln_fwd`, and **1.03x** `seq_bar_silu_bf16`.
+    - Remaining `3` narrow `1.01x-1.02x` ties (`seq_bar_silu_f16`, `seq_ams_silu_{bf16,f16}`) sit `+0.03%` to `+0.47%` above bare `host1x50` HBM2e floors (standalone `bar_silu`: `+0.08%`/`+0.01%`; `ams_silu`: `+0.40%`/`+0.31%` for `dev50`/`host1x50`).
+  - Attribution: isolated same-host 3-pass A/B shows `ml-plan-compile!` single-kernel 512-thread `pk-cs-1k` colsum lowering (`40.15 -> 39.15 us`, `+2.49%`, including workspace `FILL` vs `36.50 us` direct); the `37W/6T -> 40W/3T` shift on the 3 borderline `~1.03x` sequence cells reflects run-to-run capture variance around the `3.0%` tie band.
 
 ---
 
