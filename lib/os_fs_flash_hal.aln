@@ -641,21 +641,24 @@
   ;; Encode an ordinary AOSLD2 decision with its complete metadata tail; this path has no key actions or fences.
   (def flash-ordinary-decision ((flags i64) (v FlashSbView) (blocks (list (pair i64 i64))) (mp FlashMetaPlan))
       -> (res/Result FlashDecision str)
-    (if (not (and (ej/ej-nat-p flags 7) (fx= (len (flashsbview-transcript v)) 32) (fx<= (len blocks) 65535)
-                  (reasons-ok-p blocks -1) (ej/ej-nat-p (flashmetaplan-aosb0 mp) 2) (ej/ej-nat-p (flashmetaplan-aosb1 mp) 2)
-                  (ej/ej-nat-p (flashmetaplan-aosk-mask mp) 3) (ej/ej-nat-p (flashmetaplan-step-c mp) 3)))
-      (res/Err "ERR_CORRUPT")
-      (res/Ok (make-flashdecision 2
-                (cat "AOSLD2" (ej/ej-le flags 1) (ej/ej-le 0 1) (bytes-u64 (flashsbview-head v)) (bytes-u64 (flashsbview-tail v))
-                     (bytes-u64 (flashsbview-durable v)) (bytes-u64 (flashsbview-ckpt v)) (bytes-u32 (flashsbview-frames v))
-                     (flashsbview-transcript v) (ej/ej-le (len blocks) 2) (reason-bytes blocks "")
-                     (ej/ej-le (flashmetaplan-aosb0 mp) 1) (ej/ej-le (flashmetaplan-aosb1 mp) 1)
-                     (ej/ej-le (flashmetaplan-aosk-mask mp) 1) (ej/ej-le (flashmetaplan-step-c mp) 1)
-                     (ej/ej-le 0 2) (ej/ej-le 0 2) (ej/ej-fill-byte 0 32))))))
+    (let ((nb (len blocks)))
+      (if (not (and (ej/ej-nat-p flags 7) (fx= (len (flashsbview-transcript v)) 32) (fx<= nb 65535)
+                    (reasons-ok-p blocks -1) (ej/ej-nat-p (flashmetaplan-aosb0 mp) 2) (ej/ej-nat-p (flashmetaplan-aosb1 mp) 2)
+                    (ej/ej-nat-p (flashmetaplan-aosk-mask mp) 3) (ej/ej-nat-p (flashmetaplan-step-c mp) 3)))
+        (res/Err "ERR_CORRUPT")
+        (res/Ok (make-flashdecision 2
+                  (cat "AOSLD2" (ej/ej-le flags 1) (ej/ej-le 0 1) (bytes-u64 (flashsbview-head v)) (bytes-u64 (flashsbview-tail v))
+                       (bytes-u64 (flashsbview-durable v)) (bytes-u64 (flashsbview-ckpt v)) (bytes-u32 (flashsbview-frames v))
+                       (flashsbview-transcript v) (ej/ej-le nb 2) (reason-bytes blocks (strbuf-new (fx* nb 5)))
+                       (ej/ej-le (flashmetaplan-aosb0 mp) 1) (ej/ej-le (flashmetaplan-aosb1 mp) 1)
+                       (ej/ej-le (flashmetaplan-aosk-mask mp) 1) (ej/ej-le (flashmetaplan-step-c mp) 1)
+                       (ej/ej-le 0 2) (ej/ej-le 0 2) (ej/ej-fill-byte 0 32)))))))
 
-  ;; Encode (u32 logical_blk || u8 reason) tuples in list order.
-  (def- reason-bytes ((xs (list (pair i64 i64))) (out str)) -> str
-    (if (null xs) out (reason-bytes (cdr xs) (cat out (bytes-u32 (car (car xs))) (ej/ej-le (cdr (car xs)) 1)))))
+  ;; Encode (u32 logical_blk || u8 reason) tuples in list order into a pre-sized !strbuf in O(B).
+  (def- reason-bytes ((xs (list (pair i64 i64))) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb)
+      (let ((p (car xs)))
+        (reason-bytes (cdr xs) (strbuf-push-byte! (strbuf-push-u32! sb (car p)) (cdr p))))))
 
   ;; Ascending ring blocks with a nonzero reason mask.
   (def- reason-list ((m (map i64 i64)) (b i64) (n i64)) -> (list (pair i64 i64))
