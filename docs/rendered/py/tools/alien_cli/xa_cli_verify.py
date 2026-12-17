@@ -2354,11 +2354,35 @@ def xac_prelude_thm_p(tname: str) -> bool:
                                                                         else (
                                                                             True
                                                                             if al_equal(tname, "aF32VecLenTyped_scale")
-                                                                            else al_or(
-                                                                                xac_str_starts_with_p(tname, "__xal_inv_"),
-                                                                                lambda: al_or(
-                                                                                    xac_prelude_t18_a_p(tname),
-                                                                                    lambda: al_or(xac_prelude_t18_b_p(tname), lambda: xac_prelude_t21c_p(tname))
+                                                                            else (
+                                                                                True
+                                                                                if al_equal(tname, "aFxWrap_of_bounds")
+                                                                                else (
+                                                                                    True
+                                                                                    if al_equal(tname, "aFxWrap_aFxAddInt")
+                                                                                    else (
+                                                                                        True
+                                                                                        if al_equal(tname, "aFxWrap_aFxSubInt")
+                                                                                        else (
+                                                                                            True
+                                                                                            if al_equal(tname, "aFxWrap_aFxMulInt")
+                                                                                            else (
+                                                                                                True
+                                                                                                if al_equal(tname, "aFxWrap_aFxDivInt")
+                                                                                                else (
+                                                                                                    True
+                                                                                                    if al_equal(tname, "aFxMulInt_of_small")
+                                                                                                    else al_or(
+                                                                                                        xac_str_starts_with_p(tname, "__xal_inv_"),
+                                                                                                        lambda: al_or(
+                                                                                                            xac_prelude_t18_a_p(tname),
+                                                                                                            lambda: al_or(xac_prelude_t18_b_p(tname), lambda: xac_prelude_t21c_p(tname))
+                                                                                                        )
+                                                                                                    )
+                                                                                                )
+                                                                                            )
+                                                                                        )
+                                                                                    )
                                                                                 )
                                                                             )
                                                                         )

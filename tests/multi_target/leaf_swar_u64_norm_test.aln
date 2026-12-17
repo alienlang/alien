@@ -1,0 +1,601 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/leaf_swar_u64_norm_test.aln -- Regression suite for:
+;;;   1. SWAR u64->i64 fixnum-safe leaf promotion (norm_only=1, repro_norm_v1=2, swar_or_shr_i64=1, neg_u64_full=0)
+;;;      across x86-64 (gs + --lib-tc=r15), aarch64-linux, and win64 --win64-leaf-tier2, plus live C parity
+;;;      against an independent scalar reference, 0x5a suffix canary, and live zero-bailout assertion
+;;;      (rt_lib_tc_count stays unchanged on an unattached pthread after alien_lib_init, plus positive slow-path control).
+;;;   2. Value-level negative and boundary 'fix provenance oracle across -O1, -O2, -O2 --gc-size 65536 --gc-stats
+;;;      (asserting real GC collections with live 'fix + wide u64 values), and aarch64-linux (qemu-aarch64):
+;;;      2^60-1/2^60/2^63/-1 masks, mixed OR/XOR, shr k=3/4/-61/-60/var, in-range & wide bits->f64, and loop backedge.
+;;;   3. 15-param imported-predicate Tier-2 leaf promotion (seal_15 with ffi-aes128-gcm-seal + ffi-memcpy +
+;;;      with-arena) across all 4 targets with --verify-ir.
+;;;   4. Partial tmp0..tmp3 stack frame trimming on x86-64 + aarch64-linux (positive symbol & frame-size pins)
+;;;      plus live bounded 16 KiB PTHREAD_STACK_MIN recursive --lib execution.
+;;;   5. alien-lean --emit-prelude public export of aFxWrap_of_bounds & companions matching AlienPrelude.lean,
+;;;      fresh contracts_demo.lean extraction, and alien --verify --json 0-user-theorem prelude exclusion check.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Record one check result into (pass fail skip) counters and print PASS or FAIL.
+(def- chk ((st (list i64)) (name str) (ok bool)) -> (list i64) !io
+  (if ok
+    (progn (print (cat "  [PASS] " name)) (list (fx+ (nth 0 st) 1) (nth 1 st) (nth 2 st)))
+    (progn (print (cat "  [FAIL] " name)) (list (nth 0 st) (fx+ (nth 1 st) 1) (nth 2 st)))))
+
+(def- chk-r ((st (list i64)) (name str) (ok bool) (r (vec any))) -> (list i64) !io
+  (if ok
+    (chk st name t)
+    (progn (print (cat "    rc=" (str (at r 0)) " out=" (at r 1) " err=" (at r 2))) (chk st name nil))))
+
+;; Record one skipped optional-tool check into (pass fail skip) counters and print SKIP.
+(def- skip-chk ((st (list i64)) (name str) (reason str)) -> (list i64) !io
+  (progn
+    (print (cat "  [SKIP] " name ": " reason))
+    (list (nth 0 st) (nth 1 st) (fx+ (nth 2 st) 1))))
+
+;; Run command argv under a 120 s timeout and return #(rc stdout stderr).
+(def- run-cmd ((argv (list str))) -> (vec any) (!fs-ro !exec)
+  (sh/exec-timeout 120 nil argv ""))
+
+;; True when command exited 0.
+(def- ok-p ((r (vec any))) -> bool (fx= (at r 0) 0))
+
+;; Find tool honoring optional env override, PATH, or extra fallback dirs; returns "" when absent.
+(def- find-tool-env ((env-k str) (name str) (dirs (list str))) -> str (!fs-ro !exec)
+  (let ((ev (if (fx> (len env-k) 0) (sh/getenv env-k) nil)))
+    (if (and (stringp ev) (fx> (len ev) 0) (sh/exec-p ev))
+      ev
+      (find-tool name dirs))))
+
+;; Find tool on PATH or extra fallback dirs; returns "" when absent.
+(def- find-tool ((name str) (dirs (list str))) -> str (!fs-ro !exec)
+  (let ((w (sh/which name)))
+    (if (not (null w))
+      w
+      (find-tool-dirs name dirs))))
+
+(def- find-tool-dirs ((name str) (dirs (list str))) -> str !fs-ro
+  (cond
+    ((null dirs) "")
+    ((sh/exec-p (cat (car dirs) "/" name)) (cat (car dirs) "/" name))
+    (t (find-tool-dirs name (cdr dirs)))))
+
+;; Disassemble one symbol using llvm-objdump (preferred) or GNU objdump.
+(def- disasm-sym ((llvm-od str) (gnu-od str) (obj str) (sym str)) -> (vec any) (!fs-ro !exec)
+  (if (fx> (len llvm-od) 0)
+    (run-cmd (list llvm-od "-d" (cat "--disassemble-symbols=" sym) obj))
+    (run-cmd (list gnu-od "-d" (cat "--disassemble=" sym) obj))))
+
+;; Emit SWAR u64->i64 normalization fixture (strict bounds: reads/writes exact n bytes for 0 <= n <= 64, -1 for n > 64).
+(def- swar-src () -> str
+  (cat
+    "(def- ascii-lower-byte ((b i64)) -> i64\n"
+    "  (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))\n"
+    "(def- copy-lower-tail ((src i64) (dst i64) (i i64) (n i64)) -> i64 (!ffi)\n"
+    "  (if (fx>= i n) n\n"
+    "    (progn (ffi-write-u8 dst i (ascii-lower-byte (ffi-read-u8 src i)))\n"
+    "           (copy-lower-tail src dst (fx+ i 1) n))))\n"
+    "(def- lower-u64-word ((w int)) -> int\n"
+    "  (let* ((w7 (u64-and w 9187201950435737471))\n"
+    "         (a (u64+ w7 4557430888798830399))\n"
+    "         (b (u64+ w7 2676586395008836901))\n"
+    "         (mask (u64-and (u64-and (u64-and a (u64-xor b -1)) (u64-xor w -1)) -9187201950435737472)))\n"
+    "    (u64-or w (u64-shr mask 2))))\n"
+    "(def- wr64-dyn ((dst i64) (off i64) (w int)) -> i64 (!ffi)\n"
+    "  (progn (ffi-write-i32 dst off (u64->i64 (u64-and w 4294967295)))\n"
+    "         (ffi-write-i32 dst (fx+ off 4) (u64->i64 (u64-shr w 32)))\n"
+    "         0))\n"
+    "(def- norm-swar-chunks ((src i64) (dst i64) (off i64) (n i64) (outp i64)) -> i64 (!ffi)\n"
+    "  (if (fx>= off n)\n"
+    "    (progn (ffi-write-i64 outp 0 n) 0)\n"
+    "    (if (fx<= (fx- n off) 7)\n"
+    "      (progn (ffi-write-u8 dst off (ascii-lower-byte (ffi-read-u8 src off)))\n"
+    "             (norm-swar-chunks src dst (fx+ off 1) n outp))\n"
+    "      (let ((w (lower-u64-word (u64 (ffi-read-i64 src off)))))\n"
+    "        (progn (wr64-dyn dst off w)\n"
+    "               (norm-swar-chunks src dst (fx+ off 8) n outp))))))\n"
+    "(def- norm-slow ((src i64) (n i64) (dst i64) (dcap i64) (outp i64)) -> i64 (!ffi)\n"
+    "  (if (or (fx< n 0) (fx> n 4096) (fx< dcap n)) -1\n"
+    "    (let ((s (ffi-read-str src n)))\n"
+    "      (progn (ffi-write-i64 outp 0 (len s))\n"
+    "             (copy-lower-tail src dst 0 n)\n"
+    "             0))))\n"
+    "(def norm-only ((src int) (n int) (dst int) (dcap int) (outp int)) -> int (!ffi)\n"
+    "  (if (or (not (fixnump src)) (not (fixnump n)) (not (fixnump dst)) (not (fixnump dcap)) (not (fixnump outp))\n"
+    "          (fx<= src 0) (fx<= dst 0) (fx<= outp 0) (fx< n 0) (fx> n 64) (fx< dcap n)) -1\n"
+    "    (norm-swar-chunks src dst 0 n outp)))\n"
+    "(def repro-norm-v1 ((src int) (n int) (dst int) (dcap int) (outp int)) -> int (!ffi)\n"
+    "  (if (or (not (fixnump src)) (not (fixnump n)) (not (fixnump dst)) (not (fixnump dcap)) (not (fixnump outp))\n"
+    "          (fx<= src 0) (fx<= dst 0) (fx<= outp 0) (fx< n 0) (fx> n 4096) (fx< dcap n)) -1\n"
+    "    (if (fx<= n 64)\n"
+    "      (norm-swar-chunks src dst 0 n outp)\n"
+    "      (norm-slow src n dst dcap outp))))\n"
+    "(def swar-or-shr-i64 ((a int) (b int)) -> int\n"
+    "  (if (or (not (fixnump a)) (not (fixnump b))) -1\n"
+    "    (u64->i64 (u64-or (u64-and (u64 a) 65535) (u64-shr (u64 b) 48)))))\n"
+    "(def neg-u64-full ((x int)) -> int (u64->i64 (u64 x)))\n"
+    "(export-c \"norm_only\" norm-only ((src c-ptr) (n i64) (dst c-ptr) (dcap i64) (outp c-ptr)) -> i64 :on-error -99)\n"
+    "(export-c \"repro_norm_v1\" repro-norm-v1 ((src c-ptr) (n i64) (dst c-ptr) (dcap i64) (outp c-ptr)) -> i64 :on-error -99)\n"
+    "(export-c \"swar_or_shr_i64\" swar-or-shr-i64 ((a i64) (b i64)) -> i64 :on-error -99)\n"
+    "(export-c \"neg_u64_full\" neg-u64-full ((x i64)) -> i64 :on-error -99)\n"))
+
+;; Emit C harness verifying:
+;;  (a) after alien_lib_init() on main thread (rt_lib_tc_count == 1), an unattached worker pthread runs
+;;      repro_norm_v1 across n=0..64 with rt_lib_tc_count staying 1 (proving zero bailout to xa_lf_slow),
+;;  (b) exact byte parity against independent scalar reference + 0x5a suffix canary for n=0..64,
+;;  (c) positive detector check: calling xa_lf_slow_repro_norm_v1 on that worker bumps rt_lib_tc_count to 2,
+;;  (d) fast == slow == scalar parity + n=5000 rejection, and clean alien_lib_shutdown().
+(def- swar-host-c () -> str
+  (cat
+    "#include <pthread.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n"
+    "extern int64_t alien_lib_init(void);\n"
+    "extern int64_t alien_lib_shutdown(void);\n"
+    "extern int64_t alien_lib_thread_detach(void);\n"
+    "extern volatile int64_t rt_lib_tc_count;\n"
+    "extern int64_t repro_norm_v1(const void*, int64_t, void*, int64_t, int64_t*);\n"
+    "extern int64_t xa_lf_slow_repro_norm_v1(const void*, int64_t, void*, int64_t, int64_t*);\n"
+    "static void ref_lower(const unsigned char* s, unsigned char* d, int n) {\n"
+    "  for (int i = 0; i < n; i++) d[i] = (s[i] >= 'A' && s[i] <= 'Z') ? (unsigned char)(s[i] + 32) : s[i];\n"
+    "}\n"
+    "static const unsigned char kIn[65] = \"AbCdEfGhIjKlMnOpQrStUvWxYz0123456789!@#$%^&*()-_=+[]{}|;:,.<>?/~!\";\n"
+    "static int64_t g_tc0 = 0;\n"
+    "static void* leaf_worker(void* arg) {\n"
+    "  (void)arg;\n"
+    "  if (rt_lib_tc_count != g_tc0) return (void*)11;\n"
+    "  unsigned char dst[128], ref[128];\n"
+    "  int64_t ol = -1;\n"
+    "  /* Dedicated 16-byte SWAR check */\n"
+    "  memset(dst, 0x5a, sizeof(dst));\n"
+    "  if (repro_norm_v1(\"HelloWorld123456\", 16, dst, 128, &ol) != 0 || ol != 16) return (void*)12;\n"
+    "  if (memcmp(dst, \"helloworld123456\", 16) != 0 || dst[16] != 0x5a) return (void*)13;\n"
+    "  for (int n = 0; n <= 64; n++) {\n"
+    "    memset(dst, 0x5a, sizeof(dst));\n"
+    "    memset(ref, 0x5a, sizeof(ref));\n"
+    "    ref_lower(kIn, ref, n);\n"
+    "    ol = -1;\n"
+    "    int64_t r = repro_norm_v1(kIn, n, dst, 128, &ol);\n"
+    "    if (r != 0 || ol != n || memcmp(dst, ref, 128) != 0) return (void*)(intptr_t)(100 + n);\n"
+    "  }\n"
+    "  /* Must NOT have attached this worker thread (zero bailout to xa_lf_slow)! */\n"
+    "  if (rt_lib_tc_count != g_tc0) return (void*)14;\n"
+    "  /* Positive control: calling slow path MUST attach this worker thread (rt_lib_tc_count -> g_tc0 + 1). */\n"
+    "  memset(dst, 0x5a, sizeof(dst));\n"
+    "  if (xa_lf_slow_repro_norm_v1(\"HelloWorld123456\", 16, dst, 128, &ol) != 0 || ol != 16) return (void*)15;\n"
+    "  if (rt_lib_tc_count != g_tc0 + 1) return (void*)16;\n"
+    "  if (alien_lib_thread_detach() != 0) return (void*)17;\n"
+    "  return (void*)0;\n"
+    "}\n"
+    "int main(void) {\n"
+    "  if (alien_lib_init() != 0) return 1;\n"
+    "  g_tc0 = rt_lib_tc_count;\n"
+    "  pthread_t th;\n"
+    "  void* wrc = (void*)1;\n"
+    "  if (pthread_create(&th, NULL, leaf_worker, NULL) != 0) return 3;\n"
+    "  pthread_join(th, &wrc);\n"
+    "  if ((intptr_t)wrc != 0) { fprintf(stderr, \"worker fail %ld\\n\", (long)(intptr_t)wrc); return 4; }\n"
+    "  unsigned char df[128], ds[128], ref[128];\n"
+    "  for (int n = 0; n <= 64; n++) {\n"
+    "    memset(df, 0x5a, 128); memset(ds, 0x5a, 128); memset(ref, 0x5a, 128);\n"
+    "    ref_lower(kIn, ref, n);\n"
+    "    int64_t of = -1, os = -1;\n"
+    "    int64_t rf = repro_norm_v1(kIn, n, df, 128, &of);\n"
+    "    int64_t rs = xa_lf_slow_repro_norm_v1(kIn, n, ds, 128, &os);\n"
+    "    if (rf != 0 || rs != 0 || of != n || os != n || memcmp(df, ref, 128) != 0 || memcmp(ds, ref, 128) != 0) {\n"
+    "      fprintf(stderr, \"parity fail n=%d rf=%ld rs=%ld\\n\", n, (long)rf, (long)rs);\n"
+    "      return 5;\n"
+    "    }\n"
+    "  }\n"
+    "  int64_t o65 = -1;\n"
+    "  if (repro_norm_v1(kIn, 5000, df, 5000, &o65) != -1) return 6;\n"
+    "  if (alien_lib_thread_detach() != 0) return 7;\n"
+    "  if (alien_lib_shutdown() != 0) return 8;\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Emit value-level negative & boundary 'fix provenance oracle (kills OR/XOR/AND/SHR/loop/bits->f64 mutants).
+(def- word-oracle-src () -> str
+  (cat
+    "(def- f-and-hi ((x int)) -> int (u64->i64 (u64-and (u64 x) 1152921504606846975)))\n"
+    "(def- f-and-2p60 ((x int)) -> int (u64->i64 (u64-and (u64 x) 1152921504606846976)))\n"
+    "(def- f-and-neg1 ((x int)) -> int (u64->i64 (u64-and (u64 x) -1)))\n"
+    "(def- f-or-fix ((a int) (b int)) -> int (u64->i64 (u64-or (u64-and (u64 a) 1152921504606846975) (u64-shr (u64 b) 4))))\n"
+    "(def- f-or-mix-2p60 ((a int)) -> int (u64->i64 (u64-or (u64-and (u64 a) 1152921504606846975) 1152921504606846976)))\n"
+    "(def- f-or-mix-2p63 ((a int) (b int)) -> int (u64->i64 (u64-or (u64-and (u64 a) 65535) (u64 b))))\n"
+    "(def- f-xor-fix ((a int) (b int)) -> int (u64->i64 (u64-xor (u64-and (u64 a) 1152921504606846975) (u64-shr (u64 b) 4))))\n"
+    "(def- f-xor-mix ((a int) (b int)) -> int (u64->i64 (u64-xor (u64-and (u64 a) 65535) (u64 b))))\n"
+    "(def- f-shr3 ((x int)) -> int (u64->i64 (u64-shr (u64 x) 3)))\n"
+    "(def- f-shr4 ((x int)) -> int (u64->i64 (u64-shr (u64 x) 4)))\n"
+    "(def- f-shr-m60 ((x int)) -> int (u64->i64 (u64-shr (u64 x) -60)))\n"
+    "(def- f-shr-m61 ((x int)) -> int (u64->i64 (u64-shr (u64 x) -61)))\n"
+    "(def- f-shr-var-fix ((x int) (k int)) -> int (u64->i64 (u64-shr (u64-and (u64 x) 1152921504606846975) k)))\n"
+    "(def- f-shr-var-wide ((x int) (k int)) -> int (u64->i64 (u64-shr (u64 x) k)))\n"
+    "(def- f-bits-fix ((x int)) -> int (f64->bits (bits->f64 (u64-and (u64 x) 1148417905051631616))))\n"
+    "(def- f-bits-wide ((x int)) -> f64 (bits->f64 (u64-and (u64 x) 4607182418800017408)))\n"
+    "(def- f-loop-mix ((i int) (n int) (x int) (seed int)) -> int\n"
+    "  (if (>= i n) (u64->i64 x)\n"
+    "    (let* ((p (u64-shr (u64-xor x seed) 4))\n"
+    "           (q (u64-or p 9223372036854775808))\n"
+    "           (y (if (= (mod i 2) 0) q p)))\n"
+    "      (f-loop-mix (+ i 1) n y seed))))\n"
+    "(def- gc-churn ((n int) (lst (list (vec int)))) -> int\n"
+    "  (if (<= n 0) (len lst)\n"
+    "    (let ((v (vec n 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15)))\n"
+    "      (gc-churn (- n 1) (cons v (if (= (mod n 32) 0) nil lst))))))\n"
+    "(def- f-gc-live ((x int) (hi int)) -> int\n"
+    "  (let* ((fxv (u64-and (u64 x) 1152921504606846975))\n"
+    "         (wdv (u64-or (u64-and (u64 x) 65535) (u64 hi)))\n"
+    "         (ch (gc-churn 2000 nil)))\n"
+    "    (+ (u64->i64 fxv) (+ (u64->i64 wdv) ch))))\n"
+    "(def main () -> i64 (!io)\n"
+    "  (let* ((in (vec -1 15 3 255 9223372036854775808 0 127 128 4 64))\n"
+    "         (m1 (at in 0)) (v15 (at in 1)) (v3 (at in 2)) (v255 (at in 3))\n"
+    "         (hi63 (at in 4)) (z0 (at in 5)) (n127 (at in 6)) (n128 (at in 7))\n"
+    "         (k4 (at in 8)) (k64 (at in 9)))\n"
+    "    (progn\n"
+    "      (print (f-and-hi m1))\n"
+    "      (print (f-and-2p60 m1))\n"
+    "      (print (f-and-neg1 m1))\n"
+    "      (print (f-or-fix v15 m1))\n"
+    "      (print (f-or-mix-2p60 m1))\n"
+    "      (print (f-or-mix-2p63 v3 hi63))\n"
+    "      (print (f-or-mix-2p63 v3 m1))\n"
+    "      (print (f-xor-fix m1 m1))\n"
+    "      (print (f-xor-mix v255 m1))\n"
+    "      (print (f-shr3 m1))\n"
+    "      (print (f-shr4 m1))\n"
+    "      (print (f-shr-m60 m1))\n"
+    "      (print (f-shr-m61 m1))\n"
+    "      (print (f-shr-var-fix m1 v3))\n"
+    "      (print (f-shr-var-fix m1 k64))\n"
+    "      (print (f-shr-var-wide m1 v3))\n"
+    "      (print (f-shr-var-wide m1 k4))\n"
+    "      (print (f-bits-fix m1))\n"
+    "      (print (f-bits-wide m1))\n"
+    "      (print (f-loop-mix z0 n127 (u64 z0) (u64 m1)))\n"
+    "      (print (f-loop-mix z0 n128 (u64 z0) (u64 m1)))\n"
+    "      (print (f-gc-live m1 hi63))\n"
+    "      0)))\n"))
+
+;; Hardcoded mathematical ground truth for word-oracle-src.
+(def- word-oracle-expected () -> str
+  (cat
+    "1152921504606846975\n"
+    "1152921504606846976\n"
+    "-1\n"
+    "1152921504606846975\n"
+    "2305843009213693951\n"
+    "-9223372036854775805\n"
+    "-1\n"
+    "0\n"
+    "-256\n"
+    "2305843009213693951\n"
+    "1152921504606846975\n"
+    "1152921504606846975\n"
+    "2305843009213693951\n"
+    "144115188075855871\n"
+    "1152921504606846975\n"
+    "2305843009213693951\n"
+    "1152921504606846975\n"
+    "1148417905051631616\n"
+    "1.0\n"
+    "-8102099357864587377\n"
+    "506381209866536711\n"
+    "-8070450532247863266\n"))
+
+;; Emit 15-param imported-predicate module + caller (crypto/memcpy + with-arena slow arm).
+(def- pred15-mod-src () -> str
+  (cat
+    "(module pred15\n"
+    "  (export alg-ok key-len-for-alg)\n"
+    "  (def alg-ok ((alg i64)) -> bool (or (fx= alg 1) (fx= alg 2) (fx= alg 3)))\n"
+    "  (def key-len-for-alg ((alg i64)) -> i64 (if (fx= alg 1) 16 32)))\n"))
+
+(def- seal15-src () -> str
+  (cat
+    "(import pred15 :as p15)\n"
+    "(def seal-15 ((alg int) (kp int) (kl int) (ip int) (il int) (ap int) (al int)\n"
+    "              (pp int) (pl int) (cp int) (ccap int) (tp int) (tcap int) (mode int) (olp int)) -> int (!ffi)\n"
+    "  (if (or (not (fixnump alg)) (not (fixnump kp)) (not (fixnump kl)) (not (fixnump ip)) (not (fixnump il))\n"
+    "          (not (fixnump ap)) (not (fixnump al)) (not (fixnump pp)) (not (fixnump pl)) (not (fixnump cp))\n"
+    "          (not (fixnump ccap)) (not (fixnump tp)) (not (fixnump tcap)) (not (fixnump mode)) (not (fixnump olp)))\n"
+    "    -1\n"
+    "    (if (or (not (p15/alg-ok alg)) (not (fx= kl (p15/key-len-for-alg alg))) (not (fx= il 12))\n"
+    "            (fx<= kp 0) (fx<= ip 0) (fx<= cp 0) (fx<= tp 0) (fx<= olp 0)\n"
+    "            (fx< al 0) (fx< pl 0) (fx< ccap pl) (fx< tcap 16) (fx> pl 65536))\n"
+    "      -2\n"
+    "      (cond\n"
+    "        ((fx= mode 1)\n"
+    "         (progn (if (and (fx> pl 0) (fx> pp 0)) (ffi-memcpy cp pp pl) nil)\n"
+    "                (ffi-memset tp 0 16)\n"
+    "                (ffi-write-i64 olp 0 pl) 0))\n"
+    "        ((fx= mode 0)\n"
+    "         (let ((rc (cond ((fx= alg 1) (ffi-aes128-gcm-seal kp kl ip il ap al pp pl cp ccap tp tcap))\n"
+    "                         ((fx= alg 2) (ffi-aes256-gcm-seal kp kl ip il ap al pp pl cp ccap tp tcap))\n"
+    "                         (t (ffi-chacha20-poly1305-seal kp kl ip il ap al pp pl cp ccap tp tcap)))))\n"
+    "           (if (and (fixnump rc) (fx>= rc 0)) (progn (ffi-write-i64 olp 0 rc) 0) -3)))\n"
+    "        (t\n"
+    "         (with-arena\n"
+    "           (let* ((k (ffi-read-str kp kl)) (n (ffi-read-str ip il))\n"
+    "                  (a (ffi-read-str ap al)) (m (ffi-read-str pp pl))\n"
+    "                  (out (bytes-aes128-gcm-seal k n a m)))\n"
+    "             (progn (ffi-write-i64 olp 0 (len out)) 0))))))))\n"
+    "(export-c \"seal_15\" seal-15\n"
+    "  ((alg i32) (kp c-ptr) (kl i64) (ip c-ptr) (il i64) (ap c-ptr) (al i64)\n"
+    "   (pp c-ptr) (pl i64) (cp c-ptr) (ccap i64) (tp c-ptr) (tcap i64) (mode i32) (olp c-ptr)) -> i64 :on-error -1)\n"))
+
+;; Emit recursive --lib fixture (json/parse + recursive depth counter) for frame-trim & 16 KiB pthread check.
+(def- tight-stack-src () -> str
+  (cat
+    "(import json :as json)\n"
+    "(def json-ok ((p int) (n int)) -> int (!ffi)\n"
+    "  (if (or (not (fixnump p)) (not (fixnump n)) (<= p 0) (< n 0) (> n 65536)) -1\n"
+    "    (with-arena (if (null (json/parse (ffi-read-str p n))) 0 1))))\n"
+    "(def- rec-sum ((d int)) -> int (if (<= d 0) 0 (+ 1 (rec-sum (- d 1)))))\n"
+    "(def tight-rec ((d int)) -> int (if (or (< d 0) (> d 200)) -1 (rec-sum d)))\n"
+    "(export-c \"json_ok\" json-ok ((p c-ptr) (n i64)) -> i64 :on-error -99)\n"
+    "(export-c \"tight_rec\" tight-rec ((d i64)) -> i64 :on-error -99)\n"))
+
+;; Emit C harness executing json_ok and tight_rec on a bounded 16 KiB PTHREAD_STACK_MIN pthread.
+(def- tight-stack-host-c () -> str
+  (cat
+    "#include <limits.h>\n#include <pthread.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n"
+    "extern int64_t alien_lib_init(void);\n"
+    "extern int64_t alien_lib_shutdown(void);\n"
+    "extern int64_t json_ok(const void*, int64_t);\n"
+    "extern int64_t tight_rec(int64_t);\n"
+    "static void* tight_worker(void* arg) {\n"
+    "  (void)arg;\n"
+    "  const char* doc = \"[[[[[[[[[1,2,3]]]]]]]]]\";\n"
+    "  int64_t jr = json_ok(doc, (int64_t)strlen(doc));\n"
+    "  if (jr != 1) return (void*)(intptr_t)(200 + jr);\n"
+    "  int64_t rr = tight_rec(40);\n"
+    "  if (rr != 40) return (void*)(intptr_t)(300 + rr);\n"
+    "  return (void*)0;\n"
+    "}\n"
+    "int main(void) {\n"
+    "  if (alien_lib_init() != 0) return 1;\n"
+    "  pthread_attr_t attr;\n"
+    "  pthread_attr_init(&attr);\n"
+    "  size_t ssz = 16384;\n"
+    "#ifdef PTHREAD_STACK_MIN\n"
+    "  if ((size_t)PTHREAD_STACK_MIN > ssz) ssz = (size_t)PTHREAD_STACK_MIN;\n"
+    "#endif\n"
+    "  if (pthread_attr_setstacksize(&attr, ssz) != 0) return 2;\n"
+    "  pthread_t th;\n"
+    "  void* wrc = (void*)1;\n"
+    "  if (pthread_create(&th, &attr, tight_worker, NULL) != 0) return 3;\n"
+    "  pthread_join(th, &wrc);\n"
+    "  pthread_attr_destroy(&attr);\n"
+    "  if ((intptr_t)wrc != 0) { fprintf(stderr, \"tight_worker fail %ld\\n\", (long)(intptr_t)wrc); return 4; }\n"
+    "  if (alien_lib_shutdown() != 0) return 5;\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Check SWAR compile + verify-ir + qualify (--obj), disassembly, and live zero-bailout C parity across targets.
+(def- check-swar-target ((st (list i64)) (td str) (swar-f str) (lbl str) (tgt str) (extra (list str))
+                         (llvm-od str) (llvm-dd str) (gnu-od str) (cc str) (objcopy str) (x64-linux-p bool)) -> (list i64) (!fs-ro !fs-rw !exec !io)
+  (let* ((obj (cat td "/swar_" lbl ".o"))
+         (br (run-cmd (append (list "build/alien" "--target" tgt "-O2" "--lib" "--strict-c-abi" "--strict-types"
+                                    "--caps" "ffi" "--verify-ir" "--lib-dir" "lib" "--out-obj" obj "--file" swar-f)
+                              extra)))
+         (st1 (chk-r st (cat "SWAR compile+verify-ir " lbl) (ok-p br) br))
+         (st2 (if (not (ok-p br)) st1
+                (if (or (fx= (len llvm-od) 0) (fx= (len llvm-dd) 0))
+                  (skip-chk st1 (cat "SWAR qualify " lbl) "llvm-objdump or llvm-dwarfdump not found")
+                  (let* ((qr (run-cmd (list "/usr/bin/env" (cat "LLVM_OBJDUMP=" llvm-od) (cat "LLVM_DWARFDUMP=" llvm-dd)
+                                            "build/alien-run" "--lib-dir" "lib" "bench/leaf_cabi/qualify.aln"
+                                            "--obj" obj "norm_only=1,repro_norm_v1=2,swar_or_shr_i64=1,neg_u64_full=0")))
+                         (qok (and (ok-p qr) (s/contains (at qr 1) "FAIL=0"))))
+                    (chk-r st1 (cat "SWAR qualify " lbl " (norm_only=1, repro_norm_v1=2, swar_or_shr_i64=1, neg_u64_full=0)") qok qr)))))
+         (st3 (if (or (not (ok-p br)) (not (equal tgt "x86-64-linux")))
+                st2
+                (let* ((s-d (if (and (fx= (len llvm-od) 0) (fx= (len gnu-od) 0))
+                              (skip-chk st2 (cat "SWAR disasm " lbl) "llvm-objdump/objdump not found")
+                              (let* ((dr (disasm-sym llvm-od gnu-od obj "xa_lf_fast_repro_norm_v1"))
+                                     (dt (at dr 1))
+                                     (dok (and (ok-p dr)
+                                               (s/contains dt "<xa_lf_fast_repro_norm_v1>:")
+                                               (or (s/contains dt "0x3f3f3f3f3f3f3f3f")
+                                                   (s/contains dt "3f3f3f3f3f3f3f3f")))))
+                                (chk-r st2 (cat "SWAR hot-arm disasm " lbl " has <xa_lf_fast_repro_norm_v1>: + SWAR word op") dok dr)))))
+                  (cond
+                    ((not x64-linux-p)
+                     (skip-chk s-d (cat "SWAR live C parity+zero-bailout " lbl) "non-x86_64-Linux host"))
+                    ((fx= (len cc) 0)
+                     (skip-chk s-d (cat "SWAR live C parity+zero-bailout " lbl) "gcc/cc not found"))
+                    ((fx= (len objcopy) 0)
+                     (skip-chk s-d (cat "SWAR live C parity+zero-bailout " lbl) "objcopy not found"))
+                    (t
+                     (let* ((objg (cat td "/swar_" lbl "_g.o"))
+                            (oc (run-cmd (list objcopy
+                                               "--globalize-symbol=xa_lf_slow_repro_norm_v1"
+                                               "--globalize-symbol=rt_lib_tc_count"
+                                               obj objg)))
+                            (hc (cat td "/swar_host.c"))
+                            (_w (write-file hc (swar-host-c)))
+                            (exe (cat td "/swar_host_" lbl))
+                            (cr (if (ok-p oc) (run-cmd (list cc "-O2" "-pthread" hc objg "-o" exe "-lm")) oc))
+                            (rx (if (ok-p cr) (run-cmd (list exe)) cr)))
+                       (chk-r s-d (cat "SWAR live " lbl " scalar parity + 0x5a canary + zero-bailout (rt_lib_tc_count==1)") (ok-p rx) rx))))))))
+    st3))
+
+;; Check value-level negative & boundary 'fix provenance oracle across -O1, -O2, GC64K, and AArch64 (qemu-aarch64).
+(def- check-word-oracle ((st (list i64)) (td str) (qemu-a64 str)) -> (list i64) (!fs-ro !fs-rw !exec !io)
+  (let* ((wf (cat td "/word_oracle.aln"))
+         (_w (write-file wf (word-oracle-src)))
+         (exp (word-oracle-expected))
+         (b1 (cat td "/wo_o1"))
+         (b2 (cat td "/wo_o2"))
+         (ba (cat td "/wo_a64"))
+         (c1 (run-cmd (list "build/alien" "-O1" "--verify-ir" "--file" wf "--bin" b1)))
+         (r1 (if (ok-p c1) (run-cmd (list b1 "--call" "main")) c1))
+         (st1 (chk-r st "u64 'fix oracle -O1 exact match (22 runtime boundary/negative/bits/GC cases)"
+                     (and (ok-p r1) (equal (at r1 1) (cat exp "0\n"))) r1))
+         (c2 (run-cmd (list "build/alien" "-O2" "--verify-ir" "--file" wf "--bin" b2)))
+         (r2 (if (ok-p c2) (run-cmd (list b2 "--call" "main")) c2))
+         (st2 (chk-r st1 "u64 'fix oracle -O2 exact match (22 runtime boundary/negative/bits/GC cases)"
+                     (and (ok-p r2) (equal (at r2 1) (cat exp "0\n"))) r2))
+         (rg (if (ok-p c2) (run-cmd (list b2 "--gc-size" "65536" "--gc-stats" "--call" "main")) c2))
+         (gc-ok (and (ok-p rg)
+                     (equal (at rg 1) (cat exp "0\n"))
+                     (s/contains (at rg 2) "GC_COLLECTIONS=")
+                     (not (s/contains (at rg 2) "GC_COLLECTIONS=0 "))))
+         (st3 (chk-r st2 "u64 'fix oracle -O2 --gc-size 65536 --gc-stats exact match + GC_COLLECTIONS>0" gc-ok rg))
+         (ca (run-cmd (list "build/alien" "--target" "aarch64-linux" "-O2" "--verify-ir" "--file" wf "--bin" ba)))
+         (st4 (cond
+                ((not (ok-p ca)) (chk-r st3 "u64 'fix oracle aarch64-linux -O2 compile+run" nil ca))
+                ((fx= (len qemu-a64) 0) (skip-chk st3 "u64 'fix oracle aarch64-linux -O2 run" "qemu-aarch64 not found"))
+                (t (let ((ra (run-cmd (list qemu-a64 ba "--call" "main"))))
+                     (chk-r st3 "u64 'fix oracle aarch64-linux -O2 qemu exact match"
+                            (and (ok-p ra) (equal (at ra 1) (cat exp "0\n"))) ra))))))
+    st4))
+
+;; Check 15-param imported-predicate Tier-2 leaf promotion on one target.
+(def- check-seal15-target ((st (list i64)) (td str) (seal-f str) (lbl str) (tgt str) (extra (list str)) (llvm-od str) (llvm-dd str)) -> (list i64) (!fs-ro !fs-rw !exec !io)
+  (let* ((obj (cat td "/seal15_" lbl ".o"))
+         (br (run-cmd (append (list "build/alien" "--target" tgt "-O2" "--lib" "--strict-c-abi" "--strict-types"
+                                    "--caps" "ffi" "--verify-ir" "--lib-dir" td "--out-obj" obj "--file" seal-f)
+                              extra)))
+         (st1 (chk st (cat "15-param imported-pred compile+verify-ir (" lbl ")") (ok-p br))))
+    (if (not (ok-p br)) st1
+      (if (or (fx= (len llvm-od) 0) (fx= (len llvm-dd) 0))
+        (skip-chk st1 (cat "15-param imported-pred qualify (" lbl ")") "llvm-objdump or llvm-dwarfdump not found")
+        (let* ((qr (run-cmd (list "/usr/bin/env" (cat "LLVM_OBJDUMP=" llvm-od) (cat "LLVM_DWARFDUMP=" llvm-dd)
+                                  "build/alien-run" "--lib-dir" "lib" "bench/leaf_cabi/qualify.aln"
+                                  "--obj" obj "seal_15=2")))
+               (qok (and (ok-p qr) (s/contains (at qr 1) "FAIL=0"))))
+          (chk-r st1 (cat "15-param imported-pred seal_15=2 qualify (" lbl ")") qok qr))))))
+
+;; Check partial tmp0..tmp3 frame trimming (x86-64 + aarch64 positive pins) + live 16 KiB pthread recursive execution.
+(def- check-frame-trim-live ((st (list i64)) (td str) (llvm-od str) (gnu-od str) (cc str) (x64-linux-p bool)) -> (list i64) (!fs-ro !fs-rw !exec !io)
+  (let* ((rf (cat td "/trim_rec.aln"))
+         (_w (write-file rf (tight-stack-src)))
+         (ox (cat td "/trim_rec_x64.o"))
+         (oa (cat td "/trim_rec_a64.o"))
+         (bx (run-cmd (list "build/alien" "--target" "x86-64-linux" "-O2" "--lib" "--strict-c-abi" "--strict-types"
+                            "--caps" "ffi" "--verify-ir" "--lib-dir" "lib" "--out-obj" ox "--file" rf)))
+         (ba (run-cmd (list "build/alien" "--target" "aarch64-linux" "-O2" "--lib" "--strict-c-abi" "--strict-types"
+                            "--caps" "ffi" "--verify-ir" "--lib-dir" "lib" "--out-obj" oa "--file" rf)))
+         (st1 (chk st "tight-stack recursive --lib compiles cleanly with --verify-ir (x86-64 + aarch64)"
+                   (and (ok-p bx) (ok-p ba))))
+         (st2 (if (not (ok-p bx)) st1
+                (if (and (fx= (len llvm-od) 0) (fx= (len gnu-od) 0))
+                  (skip-chk st1 "x86-64 partial tmp0..tmp3 frame trim disasm pin" "llvm-objdump/objdump not found")
+                  (let* ((dr (disasm-sym llvm-od gnu-od ox "xfn_lam_4"))
+                         (dt (at dr 1))
+                         (ok (and (ok-p dr)
+                                  (s/contains dt "<xfn_lam_4>:")
+                                  (or (s/contains dt "$0x40, %rsp")
+                                      (s/contains dt "$0x40,%rsp")))))
+                    (chk st1 "x86-64 xfn_lam_4 partial tmp0..tmp3 trim positive pin (sub $0x40, %rsp < $0x70)" ok)))))
+         (st3 (if (not (ok-p ba)) st2
+                (if (fx= (len llvm-od) 0)
+                  (skip-chk st2 "aarch64 partial tmp0..tmp3 frame trim disasm pin" "llvm-objdump not found")
+                  (let* ((da (run-cmd (list llvm-od "-d" "--disassemble-symbols=xfn_lam_4" oa)))
+                         (atxt (at da 1))
+                         (aok (and (ok-p da)
+                                   (s/contains atxt "<xfn_lam_4>:")
+                                   (s/contains atxt "sp, sp, #0x60"))))
+                    (chk st2 "aarch64 xfn_lam_4 partial tmp0..tmp3 trim positive pin (sub sp, sp, #0x60 < #0x90)" aok)))))
+         (st4 (if (not (ok-p bx)) st3
+                (cond
+                  ((not x64-linux-p) (skip-chk st3 "live 16 KiB PTHREAD_STACK_MIN recursive --lib run" "non-x86_64-Linux host"))
+                  ((fx= (len cc) 0) (skip-chk st3 "live 16 KiB PTHREAD_STACK_MIN recursive --lib run" "gcc/cc not found"))
+                  (t
+                   (let* ((tc (cat td "/tight_host.c"))
+                          (_tw (write-file tc (tight-stack-host-c)))
+                          (te (cat td "/tight_host"))
+                          (cr (run-cmd (list cc "-O2" "-pthread" tc ox "-o" te "-lm")))
+                          (rx (if (ok-p cr) (run-cmd (list te)) cr)))
+                     (chk st3 "live 16 KiB PTHREAD_STACK_MIN recursive --lib json_ok + tight_rec execution" (ok-p rx))))))))
+    st4))
+
+;; Check alien-lean --emit-prelude public exports + AlienPrelude.lean & contracts_demo.lean freshness.
+(def- check-lean-prelude ((st (list i64)) (td str)) -> (list i64) (!fs-ro !fs-rw !exec !io)
+  (let* ((r (run-cmd (list "build/alien-lean" "--emit-prelude")))
+         (out (at r 1))
+         (disk (read-file "bench/verify/AlienPrelude.lean"))
+         (ok1 (and (ok-p r)
+                   (s/contains out "\ntheorem aFxWrap_of_bounds ")
+                   (not (s/contains out "private theorem aFxWrap_of_bounds "))
+                   (s/contains out "\ntheorem aFxWrap_aFxAddInt ")
+                   (s/contains out "\ntheorem aFxWrap_aFxSubInt ")
+                   (s/contains out "\ntheorem aFxWrap_aFxMulInt ")
+                   (s/contains out "\ntheorem aFxWrap_aFxDivInt ")
+                   (s/contains out "\ntheorem aFxMulInt_of_small ")
+                   (equal out disk)))
+         (st1 (chk st "alien-lean --emit-prelude exposes public aFxWrap_of_bounds & companions matching AlienPrelude.lean" ok1))
+         (cd-out (cat td "/contracts_demo_fresh.lean"))
+         (rcd (run-cmd (list "build/alien-lean" "--file" "bench/verify/contracts_demo.aln" "--module" "ContractsDemo" "--out" cd-out)))
+         (ok2 (and (ok-p rcd) (equal (read-file cd-out) (read-file "bench/verify/contracts_demo.lean"))))
+         (st2 (chk st1 "bench/verify/contracts_demo.lean matches fresh alien-lean extraction" ok2))
+         ;; Verify alien --verify --json excludes all 6 newly public prelude helpers (0 user theorems on 0-contract file).
+         (zt (cat td "/zero_thms.aln"))
+         (_wz (write-file zt "(def id ((x i64)) -> i64 x)\n"))
+         (lbin (cat td "/lean_stub_bin"))
+         (_md (run-cmd (list "/bin/mkdir" "-p" lbin)))
+         (lstub (cat lbin "/lean"))
+         (_ws (write-file lstub "#!/bin/sh\nawk '/^#print axioms / { printf \"\\x27%s\\x27 depends on axioms: [propext, Classical.choice, Quot.sound]\\n\", $3 }' \"$1\"\n"))
+         (_ch (run-cmd (list "/bin/chmod" "755" lstub)))
+         (old-path (let ((p (sh/getenv "PATH"))) (if (stringp p) p "/usr/bin:/bin")))
+         (rv (run-cmd (list "/usr/bin/env" (cat "PATH=" lbin ":" old-path)
+                            "build/alien" "--verify" "--json" "--file" zt)))
+         (ok3 (and (ok-p rv) (s/contains (at rv 1) "\"theorems\":0"))))
+    (chk-r st2 "alien --verify --json reports 0 user theorems on 0-contract input (6 prelude helpers excluded)" ok3 rv)))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!fs-ro !fs-rw !exec !io)
+  (let* ((td (sh/mktemp-dir "alien_swar_norm_"))
+         (swar-f (cat td "/swar_norm.aln"))
+         (pred-f (cat td "/pred15.aln"))
+         (seal-f (cat td "/seal15.aln"))
+         (_w1 (write-file swar-f (swar-src)))
+         (_w2 (write-file pred-f (pred15-mod-src)))
+         (_w3 (write-file seal-f (seal15-src)))
+         (llvm-od (find-tool-env "LLVM_OBJDUMP" "llvm-objdump" (list "/opt/llvm/bin" "/usr/bin" "/usr/local/bin")))
+         (llvm-dd (find-tool-env "LLVM_DWARFDUMP" "llvm-dwarfdump" (list "/opt/llvm/bin" "/usr/bin" "/usr/local/bin")))
+         (gnu-od (find-tool "objdump" (list "/usr/bin" "/usr/local/bin")))
+         (cc (let ((g (find-tool "gcc" (list "/usr/bin" "/usr/local/bin"))))
+               (if (fx> (len g) 0) g (find-tool "cc" (list "/usr/bin" "/usr/local/bin")))))
+         (objcopy (find-tool "objcopy" (list "/usr/bin" "/usr/local/bin")))
+         (qemu-a64 (find-tool "qemu-aarch64" (list "/usr/bin" "/usr/local/bin")))
+         (os-r (run-cmd (list "uname" "-s")))
+         (arch-r (run-cmd (list "uname" "-m")))
+         (x64-linux-p (and (ok-p os-r) (ok-p arch-r)
+                           (equal (s/trim (at os-r 1)) "Linux")
+                           (equal (s/trim (at arch-r 1)) "x86_64")))
+         (_h (print "=== leaf_swar_u64_norm_test ==="))
+         (st0 (list 0 0 0))
+         (st1 (check-swar-target st0 td swar-f "x64_gs" "x86-64-linux" nil llvm-od llvm-dd gnu-od cc objcopy x64-linux-p))
+         (st2 (check-swar-target st1 td swar-f "x64_r15" "x86-64-linux" (list "--lib-tc=r15") llvm-od llvm-dd gnu-od cc objcopy x64-linux-p))
+         (st3 (check-swar-target st2 td swar-f "a64" "aarch64-linux" nil llvm-od llvm-dd gnu-od cc objcopy x64-linux-p))
+         (st4 (check-swar-target st3 td swar-f "win64" "x86-64-pc-windows-msvc" (list "--win64-leaf-tier2") llvm-od llvm-dd gnu-od cc objcopy x64-linux-p))
+         (st5 (check-word-oracle st4 td qemu-a64))
+         (st6 (check-seal15-target st5 td seal-f "x64_gs" "x86-64-linux" nil llvm-od llvm-dd))
+         (st7 (check-seal15-target st6 td seal-f "x64_r15" "x86-64-linux" (list "--lib-tc=r15") llvm-od llvm-dd))
+         (st8 (check-seal15-target st7 td seal-f "a64" "aarch64-linux" nil llvm-od llvm-dd))
+         (st9 (check-seal15-target st8 td seal-f "win64" "x86-64-pc-windows-msvc" (list "--win64-leaf-tier2") llvm-od llvm-dd))
+         (st10 (check-frame-trim-live st9 td llvm-od gnu-od cc x64-linux-p))
+         (st11 (check-lean-prelude st10 td))
+         ;; Regression: non-executable LLVM_OBJDUMP override must fall back cleanly to resolved executable and pass qualify.
+         (st12 (if (or (fx= (len llvm-od) 0) (fx= (len llvm-dd) 0))
+                 (skip-chk st11 "stale non-executable LLVM_OBJDUMP override fallback" "llvm-objdump or llvm-dwarfdump not found")
+                 (let* ((qr (run-cmd (list "/usr/bin/env" "LLVM_OBJDUMP=/etc/hosts"
+                                           (cat "LLVM_DWARFDUMP=" llvm-dd)
+                                           "build/alien-run" "--lib-dir" "lib" "bench/leaf_cabi/qualify.aln"
+                                           "--obj" (cat td "/swar_x64_gs.o")
+                                           "norm_only=1,repro_norm_v1=2,swar_or_shr_i64=1,neg_u64_full=0")))
+                        ;; Verify our resolved-path forwarding overrides a stale parent LLVM_OBJDUMP=/etc/hosts.
+                        (qr2 (run-cmd (list "/usr/bin/env" "LLVM_OBJDUMP=/etc/hosts"
+                                            "/usr/bin/env" (cat "LLVM_OBJDUMP=" llvm-od) (cat "LLVM_DWARFDUMP=" llvm-dd)
+                                            "build/alien-run" "--lib-dir" "lib" "bench/leaf_cabi/qualify.aln"
+                                            "--obj" (cat td "/swar_x64_gs.o")
+                                            "norm_only=1,repro_norm_v1=2,swar_or_shr_i64=1,neg_u64_full=0")))
+                        (fb-ok (and (not (ok-p qr))
+                                    (ok-p qr2)
+                                    (s/contains (at qr2 1) "FAIL=0"))))
+                   (chk-r st11 "resolved LLVM_OBJDUMP/LLVM_DWARFDUMP forwarding overrides stale non-exec parent env" fb-ok qr2))))
+         (_rm (sh/rm-rf td))
+         (_sum (print (cat "PASS=" (str (nth 0 st12)) " FAIL=" (str (nth 1 st12)) " SKIP=" (str (nth 2 st12))))))
+    (if (fx= (nth 1 st12) 0) 0 1)))

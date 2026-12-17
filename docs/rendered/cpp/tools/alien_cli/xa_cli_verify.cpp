@@ -3210,6 +3210,12 @@ template <typename A = AlVal>
     al_equal(tname, "aU8VecLenTyped_set") ||
     al_equal(tname, "aF32VecLenTyped_set") ||
     al_equal(tname, "aF32VecLenTyped_scale") ||
+    al_equal(tname, "aFxWrap_of_bounds") ||
+    al_equal(tname, "aFxWrap_aFxAddInt") ||
+    al_equal(tname, "aFxWrap_aFxSubInt") ||
+    al_equal(tname, "aFxWrap_aFxMulInt") ||
+    al_equal(tname, "aFxWrap_aFxDivInt") ||
+    al_equal(tname, "aFxMulInt_of_small") ||
     xac_str_starts_with_p(tname, "__xal_inv_") ||
     xac_prelude_t18_a_p(tname) ||
     xac_prelude_t18_b_p(tname) ||

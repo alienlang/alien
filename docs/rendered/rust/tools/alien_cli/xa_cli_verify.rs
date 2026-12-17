@@ -2622,13 +2622,37 @@ pub fn xac_prelude_thm_p(tname: String) -> bool {
                                                                         if (tname == "aF32VecLenTyped_scale") {
                                                                             true
                                                                         } else {
-                                                                            al_or(
-                                                                                xac_str_starts_with_p(tname, "__xal_inv_"),
-                                                                                || al_or(
-                                                                                    xac_prelude_t18_a_p(tname),
-                                                                                    || al_or(xac_prelude_t18_b_p(tname), || xac_prelude_t21c_p(tname))
-                                                                                )
-                                                                            )
+                                                                            if (tname == "aFxWrap_of_bounds") {
+                                                                                true
+                                                                            } else {
+                                                                                if (tname == "aFxWrap_aFxAddInt") {
+                                                                                    true
+                                                                                } else {
+                                                                                    if (tname == "aFxWrap_aFxSubInt") {
+                                                                                        true
+                                                                                    } else {
+                                                                                        if (tname == "aFxWrap_aFxMulInt") {
+                                                                                            true
+                                                                                        } else {
+                                                                                            if (tname == "aFxWrap_aFxDivInt") {
+                                                                                                true
+                                                                                            } else {
+                                                                                                if (tname == "aFxMulInt_of_small") {
+                                                                                                    true
+                                                                                                } else {
+                                                                                                    al_or(
+                                                                                                        xac_str_starts_with_p(tname, "__xal_inv_"),
+                                                                                                        || al_or(
+                                                                                                            xac_prelude_t18_a_p(tname),
+                                                                                                            || al_or(xac_prelude_t18_b_p(tname), || xac_prelude_t21c_p(tname))
+                                                                                                        )
+                                                                                                    )
+                                                                                                }
+                                                                                            }
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                            }
                                                                         }
                                                                     }
                                                                 }

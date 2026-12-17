@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 155 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 156 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -179,10 +179,12 @@ func alDel(m any, k any) map[any]any {
 	return out
 }
 
-// Check whether an AArch64 IR instruction accesses frame-pointer (`x29`) offsets below `limit` (or computes dynamic `x29` offsets).
-func xaBeA64InsFpBelowP(ins any, limit any) any {
+// Track the lowest negative `[x29, #off]` offset referenced by `ins` (starting from `cur <= limit0`),
+// returning `'bail` if `ins` computes an address below `limit0` (`sub-i`/`sub-i12`), has a non-numeric `x29` disp,
+// or uses dynamic/extended `x29` offsets.
+func xaBeA64InsFpMinOff(ins any, cur any, limit0 any) any {
 	if (!pairp(ins)) {
-		return nil
+		return cur
 	} else {
 		op := alHead(ins)
 		if (alEq(op, alSym("ldur-x")) ||
@@ -202,40 +204,69 @@ func xaBeA64InsFpBelowP(ins any, limit any) any {
 			alEq(op, alSym("stur-s")) ||
 			alEq(op, alSym("ldur-q")) ||
 			alEq(op, alSym("stur-q"))) {
-			return alAnd(
-				alEqual(nth(2, ins), 29),
-				func() any {
-					return alAnd(xaBeA64ChkFxP(nth(3, ins)), func() any { return (nth(3, ins) < limit) })
-				},
-			)
+			if alEqual(nth(2, ins), 29) {
+				d := nth(3, ins)
+				if (!alTruthy(xaBeA64ChkFxP(d))) {
+					return alSym("bail")
+				} else if (d < cur) {
+					return d
+				} else {
+					return cur
+				}
+			} else {
+				return cur
+			}
 		} else if (alEq(op, alSym("stp-off")) ||
 			alEq(op, alSym("ldp-off")) ||
 			alEq(op, alSym("stp-d-off")) ||
 			alEq(op, alSym("ldp-d-off"))) {
-			return alAnd(
-				alEqual(nth(3, ins), 29),
-				func() any {
-					return alAnd(xaBeA64ChkFxP(nth(4, ins)), func() any { return (alWrap((nth(4, ins) * 8)) < limit) })
-				},
-			)
+			if alEqual(nth(3, ins), 29) {
+				d := nth(4, ins)
+				if (!alTruthy(xaBeA64ChkFxP(d))) {
+					return alSym("bail")
+				} else if (alWrap((d * 8)) < cur) {
+					return alWrap((d * 8))
+				} else {
+					return cur
+				}
+			} else {
+				return cur
+			}
 		} else if (alEq(op, alSym("stp-q-off")) || alEq(op, alSym("ldp-q-off"))) {
-			return alAnd(
-				alEqual(nth(3, ins), 29),
-				func() any {
-					return alAnd(xaBeA64ChkFxP(nth(4, ins)), func() any { return (alWrap((nth(4, ins) * 16)) < limit) })
-				},
-			)
-		} else if alEq(op, alSym("sub-i")) {
-			return alAnd(
-				alEqual(nth(2, ins), 29),
-				func() any {
-					return alAnd(xaBeA64ChkFxP(nth(3, ins)), func() any { return (alWrap((0 - nth(3, ins))) < limit) })
-				},
-			)
-		} else if alEq(op, alSym("sub-i12")) {
-			return alEqual(nth(2, ins), 29)
+			if alEqual(nth(3, ins), 29) {
+				d := nth(4, ins)
+				if (!alTruthy(xaBeA64ChkFxP(d))) {
+					return alSym("bail")
+				} else if (alWrap((d * 16)) < cur) {
+					return alWrap((d * 16))
+				} else {
+					return cur
+				}
+			} else {
+				return cur
+			}
+		} else if (alEq(op, alSym("sub-i")) || alEq(op, alSym("subs-i"))) {
+			if alEqual(nth(2, ins), 29) {
+				if (alTruthy(xaBeA64ChkFxP(nth(3, ins))) && (alWrap((0 - nth(3, ins))) >= limit0)) {
+					return cur
+				} else {
+					return alSym("bail")
+				}
+			} else {
+				return cur
+			}
+		} else if (alEq(op, alSym("sub-i12")) || alEq(op, alSym("subs-i12"))) {
+			if alEqual(nth(2, ins), 29) {
+				return alSym("bail")
+			} else {
+				return cur
+			}
 		} else if (alEq(op, alSym("sub-r")) ||
 			alEq(op, alSym("add-r")) ||
+			alEq(op, alSym("adds-r")) ||
+			alEq(op, alSym("subs-r")) ||
+			alEq(op, alSym("add-ext")) ||
+			alEq(op, alSym("sub-ext")) ||
 			alEq(op, alSym("add-r-lsl")) ||
 			alEq(op, alSym("add-r-lsr")) ||
 			alEq(op, alSym("add-r-asr")) ||
@@ -259,21 +290,34 @@ func xaBeA64InsFpBelowP(ins any, limit any) any {
 			alEq(op, alSym("str-rd")) ||
 			alEq(op, alSym("str-rs")) ||
 			alEq(op, alSym("str-rq"))) {
-			return (alEqual(nth(2, ins), 29) || alEqual(nth(3, ins), 29))
+			if (alEqual(nth(2, ins), 29) || alEqual(nth(3, ins), 29)) {
+				return alSym("bail")
+			} else {
+				return cur
+			}
 		} else {
-			return nil
+			return cur
 		}
 	}
 }
 
-// Return true if any instruction in an AArch64 IR list accesses frame-pointer (`x29`) offsets below `limit`.
-func xaBeA64IrUsesFpBelowP(ir any, limit any) any {
+// Check whether an AArch64 IR instruction accesses frame-pointer (`x29`) offsets below `limit` (or computes dynamic/unknown `x29` offsets).
+func xaBeA64InsFpBelowP(ins any, limit any) any {
+	r := xaBeA64InsFpMinOff(ins, limit, limit)
+	return (alEq(r, alSym("bail")) || (r < limit))
+}
+
+// Single-pass O(n) scan returning the lowest `[x29, #off]` offset referenced in `ir` (capped at `cur`), or `'bail`.
+func xaBeA64IrMinFpOff(ir any, cur any, limit0 any) any {
 	if (ir == nil) {
-		return nil
-	} else if alTruthy(xaBeA64InsFpBelowP(alHead(ir), limit)) {
-		return true
+		return cur
 	} else {
-		return xaBeA64IrUsesFpBelowP(alTail(ir), limit)
+		nx := xaBeA64InsFpMinOff(alHead(ir), cur, limit0)
+		if alEq(nx, alSym("bail")) {
+			return alSym("bail")
+		} else {
+			return xaBeA64IrMinFpOff(alTail(ir), nx, limit0)
+		}
 	}
 }
 
@@ -313,7 +357,8 @@ func xaBeA64PatchPrologueSubSp(xs any, oldTot any, newTot any, seenFp any, acc a
 	}
 }
 
-// Shrink a framed function's prologue `sub sp` when scratch slots below `pos-after-prof` were never referenced.
+// Shrink a framed function's prologue `sub sp` to the deepest referenced scratch slot (trims unused `tmp0..tmp3`
+// regions individually by 16/32/48/64 B in one O(n) pass when `alloca` and Tier-2 outgoing args are absent).
 func xaBeA64TrimFrame(irList any, fr any) any {
 	posProf := xaBeA64FrPosAfterProf(fr)
 	oldTot := xaBeA64FrTotBelow(fr)
@@ -324,13 +369,17 @@ func xaBeA64TrimFrame(irList any, fr any) any {
 		(oldTot > 4095)) {
 		return irList
 	} else {
-		newTot := xaBeA64AlignUp(posProf, 16)
-		if ((newTot >= 16) &&
-			(newTot < oldTot) &&
-			(!(alTruthy(xaBeA64IrUsesFpBelowP(irList, alWrap((0 - posProf))))))) {
-			return xaBeA64PatchPrologueSubSp(irList, oldTot, newTot, nil, nil)
-		} else {
+		limit0 := alWrap((0 - posProf))
+		minOff := xaBeA64IrMinFpOff(irList, limit0, limit0)
+		if alEq(minOff, alSym("bail")) {
 			return irList
+		} else {
+			newTot := xaBeA64AlignUp(alWrap((0 - minOff)), 16)
+			if ((newTot >= 16) && (newTot < oldTot)) {
+				return xaBeA64PatchPrologueSubSp(irList, oldTot, newTot, nil, nil)
+			} else {
+				return irList
+			}
 		}
 	}
 }

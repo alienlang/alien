@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 223 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 220 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4084,8 +4084,8 @@ function xaAirR5aiEbFixPs(ps, m) {
 }
 
 // local
-/** @param {readonly unknown[]} iv @param {bigint} i @param {bigint} n @param {bigint} b @param {readonly unknown[]} blks */
-function xaAirR5aiEbScanIv(iv, i, n, b, fpM, fn, blks, b0M, subM, dropM, needM) {
+/** @param {readonly unknown[]} iv @param {bigint} i @param {bigint} n @param {bigint} b */
+function xaAirR5aiEbScanIv(iv, i, n, b, fpM, frefs, b0M, subM, dropM, needM) {
   if ((i >= n)) {
     return [b0M, subM, dropM, needM];
   } else {
@@ -4102,31 +4102,29 @@ function xaAirR5aiEbScanIv(iv, i, n, b, fpM, fn, blks, b0M, subM, dropM, needM) 
       const pnm = xaAirVOpArg1(head(as));
       const b0d = (b0M.get(pnm) ?? null);
       if (((b === 0n) && (b0d === null))) {
-        return xaAirR5aiEbScanIv(iv, al_wrap((i + 1n)), n, b, fpM, fn, blks, mapPut(b0M, pnm, d), subM, dropM, needM);
-      } else if (((!(b0d === null)) && al_truthy(xaAirR2uFactsCleanP(fn, blks, mapPut(new Map(), d, true))))) {
-        return xaAirR5aiEbScanIv(iv, al_wrap((i + 1n)), n, b, fpM, fn, blks, b0M, mapPut(subM, d, [sym("var"), b0d]), mapPut(dropM, d, true), needM);
-      } else if (((b0d === null) &&
-        (b > 0n) &&
-        al_truthy(xaAirR2uFactsCleanP(fn, blks, mapPut(new Map(), d, true))))) {
-        return xaAirR5aiEbScanIv(iv, al_wrap((i + 1n)), n, b, fpM, fn, blks, b0M, subM, dropM, mapPut(needM, pnm, cons(d, (needM.get(pnm) ?? null))));
+        return xaAirR5aiEbScanIv(iv, al_wrap((i + 1n)), n, b, fpM, frefs, mapPut(b0M, pnm, d), subM, dropM, needM);
+      } else if (((!(b0d === null)) && (!frefs.has(d)))) {
+        return xaAirR5aiEbScanIv(iv, al_wrap((i + 1n)), n, b, fpM, frefs, b0M, mapPut(subM, d, [sym("var"), b0d]), mapPut(dropM, d, true), needM);
+      } else if (((b0d === null) && (b > 0n) && (!frefs.has(d)))) {
+        return xaAirR5aiEbScanIv(iv, al_wrap((i + 1n)), n, b, fpM, frefs, b0M, subM, dropM, mapPut(needM, pnm, cons(d, (needM.get(pnm) ?? null))));
       } else {
-        return xaAirR5aiEbScanIv(iv, al_wrap((i + 1n)), n, b, fpM, fn, blks, b0M, subM, dropM, needM);
+        return xaAirR5aiEbScanIv(iv, al_wrap((i + 1n)), n, b, fpM, frefs, b0M, subM, dropM, needM);
       }
     } else {
-      return xaAirR5aiEbScanIv(iv, al_wrap((i + 1n)), n, b, fpM, fn, blks, b0M, subM, dropM, needM);
+      return xaAirR5aiEbScanIv(iv, al_wrap((i + 1n)), n, b, fpM, frefs, b0M, subM, dropM, needM);
     }
   }
 }
 
 // local
 /** @param {readonly unknown[]} blks @param {bigint} b @param {bigint} nb */
-function xaAirR5aiEbScanBlks(blks, b, nb, fpM, fn, b0M, subM, dropM, needM) {
+function xaAirR5aiEbScanBlks(blks, b, nb, fpM, frefs, b0M, subM, dropM, needM) {
   if ((b >= nb)) {
     return [subM, dropM, needM];
   } else {
     const iv = xaAirBlkInsts(al_vec_ref(blks, b));
-    const r = xaAirR5aiEbScanIv(iv, 0n, al_len(iv), b, fpM, fn, blks, b0M, subM, dropM, needM);
-    return xaAirR5aiEbScanBlks(blks, al_wrap((b + 1n)), nb, fpM, fn, nth(0n, r), nth(1n, r), nth(2n, r), nth(3n, r));
+    const r = xaAirR5aiEbScanIv(iv, 0n, al_len(iv), b, fpM, frefs, b0M, subM, dropM, needM);
+    return xaAirR5aiEbScanBlks(blks, al_wrap((b + 1n)), nb, fpM, frefs, nth(0n, r), nth(1n, r), nth(2n, r), nth(3n, r));
   }
 }
 
@@ -4157,113 +4155,7 @@ function xaAirR5aiEbAddNeed(ks, needM, vt, tk, subM, dropM, hIs) {
   }
 }
 
-/**
- * Hoist any pure `(l.sar v 3)` in non-cold, non-handler blocks whose source `v` is already defined in `b0`,
- * such as `_r2s_*` untags left behind after `xa-air-r5ai-hoist-eb-fn` hoists `(l.val.bits param)` to `b0`.
- */
-// local
-/** @param {readonly unknown[]} iv @param {bigint} i @param {bigint} n */
-function xaAirR5aiEbSarIv(iv, i, n, b0Defs, seenSar, subM, dropM, hIs) {
-  if ((i >= n)) {
-    return [seenSar, subM, dropM, hIs];
-  } else {
-    const ins = al_vec_ref(iv, i);
-    const op = al_str(xaAirInstOp(ins));
-    const ds = xaAirInstDsts(ins);
-    const as = xaAirInstArgs(ins);
-    const ok = (
-      al_equal(op, "l.sar") &&
-      (
-        pairp(ds) &&
-        (
-          al_bool((tail(ds) === null)) &&
-          (
-            al_equal(al_str(xaAirVParamType(head(ds))), "i64") &&
-            (
-              al_bool((xaAirInstFacts(ins) === null)) &&
-              (
-                al_bool((xaAirInstAttrs(ins) === null)) &&
-                (
-                  al_bool((xaListLen(as) === 2n)) &&
-                  (
-                    al_eq(xaAirVOpTag(nth(0n, as)), sym("var")) &&
-                    (al_equal(nth(1n, as), [sym("imm-i"), 3n]) && al_bool(b0Defs.has(xaAirVOpArg1(nth(0n, as)))))
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-    );
-    if ((!al_truthy(ok))) {
-      return xaAirR5aiEbSarIv(iv, al_wrap((i + 1n)), n, b0Defs, seenSar, subM, dropM, hIs);
-    } else {
-      const srcv = xaAirVOpArg1(nth(0n, as));
-      const dn = xaAirVDstName(head(ds));
-      const prev = (seenSar.get(srcv) ?? null);
-      if ((!(prev === null))) {
-        return xaAirR5aiEbSarIv(iv, al_wrap((i + 1n)), n, b0Defs, seenSar, mapPut(subM, dn, [sym("var"), prev]), mapPut(dropM, dn, true), hIs);
-      } else {
-        return xaAirR5aiEbSarIv(iv, al_wrap((i + 1n)), n, b0Defs, mapPut(seenSar, srcv, dn), subM, mapPut(dropM, dn, true), cons(ins, hIs));
-      }
-    }
-  }
-}
-
-/** Walk non-entry hot blocks `b..nb-1` (skipping `cold`, `pwf-cold`, and `handler`) collecting hoistable `(l.sar b0_var 3)`. */
-// local
-/** @param {readonly unknown[]} blks @param {bigint} b @param {bigint} nb */
-function xaAirR5aiEbSarBlks(blks, b, nb, b0Defs, seenSar, subM, dropM, hIs) {
-  if ((b >= nb)) {
-    return [subM, dropM, reverse(hIs)];
-  } else {
-    const blk = al_vec_ref(blks, b);
-    const at = xaAirBlkAttrs(blk);
-    const skip = al_or(
-      xaAirVHasAttrP(at, "cold"),
-      () => al_or(xaAirVHasAttrP(at, "pwf-cold"), () => xaAirVHasAttrP(at, "handler"))
-    );
-    if (al_truthy(skip)) {
-      return xaAirR5aiEbSarBlks(blks, al_wrap((b + 1n)), nb, b0Defs, seenSar, subM, dropM, hIs);
-    } else {
-      const iv = xaAirBlkInsts(blk);
-      const r = xaAirR5aiEbSarIv(iv, 0n, al_len(iv), b0Defs, seenSar, subM, dropM, hIs);
-      return xaAirR5aiEbSarBlks(blks, al_wrap((b + 1n)), nb, b0Defs, nth(0n, r), nth(1n, r), nth(2n, r), nth(3n, r));
-    }
-  }
-}
-
-/** Collect `b0` `i64` def names and any existing `(l.sar v 3)` already present in `b0`. */
-// local
-/** @param {readonly unknown[]} iv @param {bigint} i @param {bigint} n */
-function xaAirR5aiEbB0Info(iv, i, n, defs, sars) {
-  if ((i >= n)) {
-    return cons(defs, sars);
-  } else {
-    const ins = al_vec_ref(iv, i);
-    const ds = xaAirInstDsts(ins);
-    const as = xaAirInstArgs(ins);
-    const dn = (
-      (pairp(ds) && (tail(ds) === null) && al_equal(al_str(xaAirVParamType(head(ds))), "i64"))
-        ? xaAirVDstName(head(ds))
-        : null
-    );
-    const d1 = ((dn === null) ? defs : mapPut(defs, dn, true));
-    const s1 = (
-      ((!(dn === null)) &&
-        al_equal(al_str(xaAirInstOp(ins)), "l.sar") &&
-        (xaListLen(as) === 2n) &&
-        al_eq(xaAirVOpTag(nth(0n, as)), sym("var")) &&
-        al_equal(nth(1n, as), [sym("imm-i"), 3n]))
-        ? mapPut(sars, xaAirVOpArg1(nth(0n, as)), dn)
-        : sars
-    );
-    return xaAirR5aiEbB0Info(iv, al_wrap((i + 1n)), n, d1, s1);
-  }
-}
-
-/** Hoist repeated `(l.val.bits fix_param)` and entry-sourced `(l.sar v 3)` untags into entry block `b0`. */
+/** Hoist repeated `(l.val.bits fix_param)` and `(fix)`-param `(l.sar v 3)` untags into entry block `b0`. */
 // local
 function xaAirR5aiHoistEbFn(fn) {
   const blks = xaAirFnBlocks(fn);
@@ -4289,7 +4181,8 @@ function xaAirR5aiHoistEbFn(fn) {
     if ((al_len(fpM) === 0n)) {
       return fn;
     } else {
-      const sc = xaAirR5aiEbScanBlks(blks, 0n, nb, fpM, fn, new Map(), new Map(), new Map(), new Map());
+      const frefs = xaAirUivFactRefs(fn, blks, 0n, nb, xaAirDbpMarkPfacts(xaAirFnParams(fn), new Map()));
+      const sc = xaAirR5aiEbScanBlks(blks, 0n, nb, fpM, frefs, new Map(), new Map(), new Map(), new Map());
       const ad = xaAirR5aiEbAddNeed(mapKeys(nth(2n, sc)), nth(2n, sc), xaAirFnValtbl(fn), new Map(), nth(0n, sc), nth(1n, sc), null);
       const subM = nth(0n, ad);
       const dropM = nth(1n, ad);
@@ -4330,21 +4223,18 @@ function xaAirR5aiHoistEbFn(fn) {
       const nb2 = al_len(blks2);
       const b02 = al_vec_ref(blks2, 0n);
       const iv02 = xaAirBlkInsts(b02);
-      const b0i = xaAirR5aiEbB0Info(iv02, 0n, al_len(iv02), new Map(), new Map());
-      const sr = xaAirR5aiEbSarBlks(blks2, 1n, nb2, head(b0i), tail(b0i), new Map(), new Map(), null);
+      const b0i = xaAirR5aiEbB0Info(iv02, 0n, al_len(iv02), fpM, new Map(), new Map());
+      const sr = xaAirR5aiEbSarBlks(blks2, 1n, nb2, head(b0i), tail(b0i), new Map(), new Map(), new Map());
       if (((al_len(nth(1n, sr)) === 0n) || (!(al_truthy(xaAirR2uFactsCleanP(f1, blks2, nth(0n, sr))))))) {
         return f1;
       } else {
         const b3 = xaAirR6vlRwBlks(blks2, 0n, nb2, nth(0n, sr), nth(1n, sr), null);
         const nb03 = al_vec_ref(b3, 0n);
         const iv03 = xaAirBlkInsts(nb03);
-        const niv03 = (
-          (nth(2n, sr) === null)
-            ? iv03
-            : xaAirListToVec(xaAppendFast(reverse(xaAirOptGvnPrefix(iv03, 0n, al_len(iv03), null)), nth(2n, sr)))
-        );
+        const hm = nth(2n, sr);
+        const niv03 = ((al_len(hm) === 0n) ? iv03 : xaAirR5aiEbInsSars(iv03, 0n, al_len(iv03), hm, null));
         const b4 = (
-          (nth(2n, sr) === null)
+          (al_len(hm) === 0n)
             ? b3
             : xaAirR2ApplyEdits(
               b3,
