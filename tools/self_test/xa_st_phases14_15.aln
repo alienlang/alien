@@ -259,9 +259,32 @@
            (cat "SecA7 .gitattributes was written through a hardlink/symlink or not updated: rc=" (str (car r2))
                 " err=" (xat-trunc (nth 2 r2) 100))))))))
 
+;; Decode one ASCII hex digit to 0..15, or -1 if not hex.
+(def xat-hex-digit (c)
+  (cond
+    ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+    (t -1)))
+
+;; Return t iff an exec'd /bin/sh child holds any Linux capability bit in `mask` of CapEff's low nibble
+;; (bit 1 = 2 = CAP_DAC_OVERRIDE, bit 2 = 4 = CAP_DAC_READ_SEARCH), reading /proc/self/status directly in /bin/sh
+;; (zero subshell/awk fork; build/alien carries no file caps so its exec'd CapEff matches /bin/sh).
+;; Fails closed (nil = enforce all DAC assertions) whenever /proc/self/status or CapEff is unavailable.
+(def xat-child-cap-eff-any-p (mask) !exec
+  (let* ((sh-cmd "if [ -r /proc/self/status ]; then while IFS= read -r l; do case \"$l\" in CapEff:*) printf 'C:%s\\n' \"${l#CapEff:}\"; break;; esac; done < /proc/self/status; fi")
+         (r (sys-exec (list "/bin/sh" "-c" sh-cmd) ""))
+         (out (if (fx= (car r) 0) (xat-trim (cadr r)) "")))
+    (if (and (fx> (len out) 2) (equal (sub out 0 2) "C:"))
+      (let* ((val (xat-trim (sub out 2 (len out))))
+             (n (len val))
+             (hv (if (fx> n 0) (xat-hex-digit (at val (fx- n 1))) -1)))
+        (and (fx>= hv 0) (not (fx= (fxand hv mask) 0))))
+      nil)))
+
 ;; A8: --setup-git-diff must fail (rc!=0, no "Ensured" line, no git config) when
 ;; .gitattributes cannot be written, and must preserve the original file mode.
-(def xat-sec-toolchain-a8 (cli-bin td) (!fs !exec)
+(def xat-sec-toolchain-a8 (cli-bin td) (!io !fs !exec)
   (let* ((d (xat-path-join td "a8"))
          (_m (sys-mkdir d))
          (run (cat "cli=$(readlink -f \"$1\") && cd \"$2/$3\" && git init -q . && "
@@ -276,14 +299,16 @@
          (_g3 (sys-mkdir nd))
          (script3 "cli=$(readlink -f \"$1\") && cd \"$2\" && git init -q . && chmod 555 . && \"$cli\" --setup-git-diff py --render-bin \"$cli\"; echo \"rc=$?\"; ls -a; git config diff.alien.textconv || echo NOCONFIG; chmod 755 .")
          (r3 (sys-exec (list "/bin/sh" "-c" script3 "_" cli-bin nd) ""))
-         (uid (xat-trim (cadr (sys-exec (list "/usr/bin/id" "-u") "")))))
+         (dac-bypass (xat-child-cap-eff-any-p 2)))
     (cond
       ((not (and (xat-contains (cadr r1) "rc=0") (xat-contains (cadr r1) "664")
                  (xat-contains (cadr r1) "Ensured .gitattributes")))
        (cat "SecA8 mode not preserved (want 664): " (xat-trunc (cadr r1) 200)))
+      (dac-bypass
+       (print "  [SKIP] SecA8 read-only .gitattributes/dir checks: CAP_DAC_OVERRIDE active")
+       nil)
       ((or (xat-contains (cadr r2) "Ensured") (xat-contains (cadr r2) "rc=0"))
        (cat "SecA8 read-only .gitattributes was replaced/reported ok: " (xat-trunc (cadr r2) 200)))
-      ((equal uid "0") nil)
       ((or (xat-contains (cadr r3) "Ensured") (xat-contains (cadr r3) "rc=0")
            (not (xat-contains (cadr r3) "NOCONFIG")))
        (cat "SecA8 unwritable repo dir still reported success/configured git: " (xat-trunc (cadr r3) 200)))
@@ -335,7 +360,7 @@
 
 ;; A11: --file / --file-arg accept pipes, FIFOs and /dev/stdin; directories and missing
 ;; paths still fail with a clear error; unbounded streams hit the size cap.
-(def xat-sec-toolchain-a11 (cli-bin td) (!fs !exec)
+(def xat-sec-toolchain-a11 (cli-bin td) (!io !fs !exec)
   (let* ((d (xat-path-join td "a11"))
          (_m (sys-mkdir d))
          (_w (write-file (xat-path-join d "s.aln") "(def s (x) (len x))\n"))
@@ -366,13 +391,17 @@
                          "  printf '%s' \"$res\" | grep -q '\"ok\":false' || { echo \"NO_JSON:$cmd:$res\"; exit 1; }; "
                          "  printf '%s' \"$res\" | grep -q 'Backtrace:' && { echo \"BT:$cmd:$res\"; exit 1; }; "
                          "done; echo EACCES_OK"))
-         (re (sys-exec (list "/bin/sh" "-c" eacces-sh "_" cli-bin d) "")))
+         (dac-bypass (xat-child-cap-eff-any-p 6))
+         (re (if dac-bypass nil (sys-exec (list "/bin/sh" "-c" eacces-sh "_" cli-bin d) ""))))
     (cond
       ((not (equal out (cat "42\n44\n6\n"
                             "xa_cli: error: input file not found: .\n"
                             "xa_cli: error: input file not found: /nonexistent-a11\n"
                             "xa_cli: error: input /dev/zero exceeds 16777216 byte limit\n")))
        (cat "SecA11 non-regular inputs: " (xat-trunc out 400)))
+      (dac-bypass
+       (print "  [SKIP] SecA11 unreadable EACCES --json guard: child DAC read capability active")
+       nil)
       ((not (and (fx= (car re) 0) (equal (cadr re) "EACCES_OK\n")))
        (cat "SecA11 unreadable EACCES --json guard: " (xat-trunc (cat (cadr re) (nth 2 re)) 400)))
       (t nil))))
