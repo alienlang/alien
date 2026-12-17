@@ -1077,7 +1077,7 @@
                              (t (xaf-prescan-decl src p n decls ldefs has-uq)))))
                         ((or (equal hn "defmacro") (equal hn "import") (equal hn "type")
                              (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "newtype")
-                             (equal hn "trait") (equal hn "impl"))
+                             (equal hn "macros/newtype") (equal hn "trait") (equal hn "impl"))
                          (xaf-prescan-decl src p n decls ldefs has-uq))
                         ((xaf-defun-head-p hn)
                          (let* ((hp2 (xaf-raw-skip-ws src hend n))
