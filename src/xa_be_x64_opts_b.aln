@@ -241,6 +241,91 @@
            (p4n (xa-be-x64-drop-noop-tmpsave p4x fr safe-slot-min has-fp-get-p)))
       (xa-be-x64-dead-slot-stores p4n fr safe-slot-min has-fp-get-p))))
 
+;; Parse emitted x86-64 prologue after `(1 5 4)` (`mov rbp, rsp`), returning `(frame-off . body-tail)` or nil.
+;; Pre-prologue branches (`5`/`6`) must target external non-local labels (e.g. `rt_sb_stack_err`), never local body labels.
+(def- xa-be-x64-r2s-prologue (xs (seen-fp bool) (off i64))
+  (cond
+    ((null xs) nil)
+    ((not seen-fp)
+     (let* ((ins (car xs)) (op (if (pairp ins) (car ins) -1)))
+       (cond
+         ((equal ins '(1 5 4)) (xa-be-x64-r2s-prologue (cdr xs) t 0))
+         ((and (or (fx= op 5) (fx= op 6)) (stringp (nth 2 ins)) (not (xa-be-x64-peep-local-lbl-p (nth 2 ins))))
+          (xa-be-x64-r2s-prologue (cdr xs) nil 0))
+         ((or (fx= op 0) (fx= op 14) (fx= op 18) (fx= op 22) (fx= op 70)
+              (fx= op 12) (fx= op 11) (fx= op 10) (fx= op 71) (fx= op 150))
+          (xa-be-x64-r2s-prologue (cdr xs) nil 0))
+         (t nil))))
+    (t
+     (let* ((ins (car xs)) (op (if (pairp ins) (car ins) -1)))
+       (cond
+         ((or (fx= op 18) (fx= op 20)) (xa-be-x64-r2s-prologue (cdr xs) t (fx+ off 8)))
+         ((and (fx= op 12) (equal (nth 1 ins) 4) (numberp (nth 2 ins)) (fx> (nth 2 ins) 0))
+          (xa-be-x64-r2s-prologue (cdr xs) t (fx+ off (nth 2 ins))))
+         ((or (and (fx= op 3) (equal (nth 1 ins) 4))
+              (and (fx= op 4) (not (equal (nth 1 ins) 4)) (not (equal (nth 1 ins) 5))))
+          (xa-be-x64-r2s-prologue (cdr xs) t off))
+         (t (if (fx> off 128) (cons off xs) nil)))))))
+
+;; True when `body` preserves `rsp == rbp - frame-off` and never writes `rbp` (5) or `rsp` (4) outside
+;; balanced same-block `sub/add rsp, K` call-arg windows and verified epilogues `(1 4 5); (19 5); (ret|ext-jmp)`.
+(def- xa-be-x64-r2s-body-ok (xs (delta i64))
+  (if (null xs) (fx= delta 0)
+    (let* ((ins (car xs)) (op (if (pairp ins) (car ins) -1)))
+      (cond
+        ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60))
+         (if (fx= delta 0) (xa-be-x64-r2s-body-ok (cdr xs) 0) nil))
+        ((and (fx= op 9) (or (not (stringp (nth 1 ins))) (xa-be-x64-peep-local-lbl-p (nth 1 ins)))) nil)
+        ((equal ins '(1 4 5))
+         (let* ((r1 (cdr xs)) (r2 (if (pairp r1) (cdr r1) nil))
+                (t2 (if (pairp r2) (car r2) nil)) (op2 (if (pairp t2) (car t2) -1)))
+           (if (and (fx= delta 0) (pairp r1) (equal (car r1) '(19 5))
+                    (or (fx= op2 21) (and (or (fx= op2 7) (fx= op2 8)) (stringp (nth 1 t2)) (not (xa-be-x64-peep-local-lbl-p (nth 1 t2))))))
+             (xa-be-x64-r2s-body-ok (cdr r2) 0) nil)))
+        ((and (fx= op 12) (equal (nth 1 ins) 4) (numberp (nth 2 ins)) (fx> (nth 2 ins) 0))
+         (xa-be-x64-r2s-body-ok (cdr xs) (fx+ delta (nth 2 ins))))
+        ((and (fx= op 11) (equal (nth 1 ins) 4) (numberp (nth 2 ins)) (fx> (nth 2 ins) 0) (fx>= delta (nth 2 ins)))
+         (xa-be-x64-r2s-body-ok (cdr xs) (fx- delta (nth 2 ins))))
+        ((or (fx= op 18) (fx= op 19) (fx= op 20) (fx= op 72) (fx= op 183) (fx= op 184) (fx= op 268)) nil)
+        ((and (pairp (cdr ins)) (or (equal (nth 1 ins) 4) (equal (nth 1 ins) 5))
+              (not (or (fx= op 3) (fx= op 10) (fx= op 13) (fx= op 22) (fx= op 28) (fx= op 39)
+                       (fx= op 71) (fx= op 107) (fx= op 142) (fx= op 144) (fx= op 150) (fx= op 171))))
+         nil)
+        ((and (or (fx= op 76) (fx= op 77) (fx= op 140) (fx= op 145) (fx= op 149) (fx= op 157)) (pairp (cddr ins))
+              (or (equal (nth 2 ins) 4) (equal (nth 2 ins) 5))) nil)
+        ((and (fx= op 73) (pairp (cdr (cddr ins))) (or (equal (nth 3 ins) 4) (equal (nth 3 ins) 5))) nil)
+        (t (xa-be-x64-r2s-body-ok (cdr xs) delta))))))
+
+;; Rewrite one `[rbp + disp32]` (`disp < -128`) mov-rm/mov-mr/lea to `[rsp + disp8]` when `0 <= disp + off <= 127`.
+(def- xa-be-x64-r2s-ins (ins (off i64))
+  (if (not (pairp ins)) ins
+    (let ((op (car ins)))
+      (cond
+        ((and (or (fx= op 2) (fx= op 14)) (equal (nth 2 ins) 5) (numberp (nth 3 ins)) (fx< (nth 3 ins) -128))
+         (let ((nd (fx+ (nth 3 ins) off))) (if (and (fx>= nd 0) (fx<= nd 127)) (list op (nth 1 ins) 4 nd) ins)))
+        ((and (or (fx= op 3) (fx= op 142)) (equal (nth 1 ins) 5) (numberp (nth 2 ins)) (fx< (nth 2 ins) -128))
+         (let ((nd (fx+ (nth 2 ins) off))) (if (and (fx>= nd 0) (fx<= nd 127)) (list op 4 nd (nth 3 ins)) ins)))
+        (t ins)))))
+;; Rewrite `body` `[rbp + disp32]` accesses to shorter `[rsp + disp8]` (7B -> 5B, -2B/insn) where `delta == 0`.
+(def- xa-be-x64-r2s-rw (xs (off i64) (delta i64) acc (chg bool))
+  (if (null xs) (cons (reverse acc) chg)
+    (let* ((ins (car xs)) (op (if (pairp ins) (car ins) -1))
+           (nd (cond ((and (fx= op 12) (equal (nth 1 ins) 4) (numberp (nth 2 ins))) (fx+ delta (nth 2 ins)))
+                     ((and (fx= op 11) (equal (nth 1 ins) 4) (numberp (nth 2 ins))) (fx- delta (nth 2 ins)))
+                     (t delta)))
+           (nins (if (fx= delta 0) (xa-be-x64-r2s-ins ins off) ins)))
+      (xa-be-x64-r2s-rw (cdr xs) off nd (cons nins acc) (or chg (not (eq nins ins)))))))
+;; Re-assemble prefix `ir..body` with rewritten `nbody` (zero-copy when unchanged).
+(def- xa-be-x64-r2s-join (xs stop nbody acc)
+  (if (eq xs stop) (xa-rev-prepend acc nbody) (xa-be-x64-r2s-join (cdr xs) stop nbody (cons (car xs) acc))))
+;; Rewrite `[rbp + disp32]` -> `[rsp + disp8]` for fixed-`rsp` functions with `frame-off > 128` (-2B per access).
+(def xa-be-x64-rbp-to-rsp-disp8 (ir fr)
+  (if (or (xa-be-x64-fr-frameless-p fr) (fx<= (xa-be-x64-fr-tot-bytes fr) 128)) ir
+    (let ((pr (xa-be-x64-r2s-prologue ir nil 0)))
+      (if (or (null pr) (fx<= (car pr) 128) (not (xa-be-x64-r2s-body-ok (cdr pr) 0))) ir
+        (let ((rw (xa-be-x64-r2s-rw (cdr pr) (car pr) 0 nil nil)))
+          (if (cdr rw) (xa-be-x64-r2s-join ir (cdr pr) (car rw) nil) ir))))))
+
 ;; Track the lowest negative `[rbp + disp]` offset referenced by `ins` (starting from `cur <= limit0`),
 ;; returning `'bail` if `ins` computes an address below `limit0` (`lea`), has a non-numeric `rbp` disp, or uses `[rbp + idx]`.
 (def xa-be-x64-ins-rbp-min-off (ins cur limit0)
