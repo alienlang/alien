@@ -14,14 +14,20 @@
          (>= size min-sz) (= align 16) (= (mod (bytes-u64-at obj (+ bss 24)) align) 0))))
 
 ;; Check __DATA,__bss's zero file offset and S_ZEROFILL type in the first LC_SEGMENT_64 command with at least `min-sz` bytes.
+(def- macho-bss-scan ((obj str) (off i64) (rem i64) (min-sz i64)) -> bool
+  (cond
+    ((fx<= rem 0) nil)
+    ((and (string-eq-at obj off "__bss") (string-eq-at obj (+ off 16) "__DATA"))
+     (let ((addr (bytes-u64-at obj (+ off 32))))
+       (and (>= (bytes-u64-at obj (+ off 40)) min-sz) (= (bytes-u32-at obj (+ off 48)) 0)
+            (= (bytes-u32-at obj (+ off 52)) 4) (= (mod addr 16) 0)
+            (= (fxand (bytes-u32-at obj (+ off 64)) 255) 1))))
+    (t (macho-bss-scan obj (+ off 80) (fx- rem 1) min-sz))))
+
+;; Check __DATA,__bss's zero file offset and S_ZEROFILL type across all sections of the first LC_SEGMENT_64 command.
 (def- macho-bss? ((obj str) (min-sz i64)) -> bool
-  (let* ((bss 264)
-         (addr (bytes-u64-at obj (+ bss 32))))
-    (and (= (bytes-u32-at obj 0) 4277009103) (= (bytes-u32-at obj 32) 25)
-         (string-eq-at obj bss "__bss") (string-eq-at obj (+ bss 16) "__DATA")
-         (>= (bytes-u64-at obj (+ bss 40)) min-sz) (= (bytes-u32-at obj (+ bss 48)) 0)
-         (= (bytes-u32-at obj (+ bss 52)) 4) (= (mod addr 16) 0)
-         (= (fxand (bytes-u32-at obj (+ bss 64)) 255) 1))))
+  (and (= (bytes-u32-at obj 0) 4277009103) (= (bytes-u32-at obj 32) 25)
+       (macho-bss-scan obj 104 (bytes-u32-at obj 96) min-sz)))
 
 ;; Compile a CLI object and return its binary contents for format-specific checks.
 (def- compile-obj ((alien str) (target str) (src str) (out str)) -> str (!exec !fs-ro)

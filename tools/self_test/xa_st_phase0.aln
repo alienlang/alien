@@ -2018,7 +2018,10 @@
                           (t11-sc (xat-phase0-t11-selfcheck))
                           (sl-sc (xat-phase0-size-lint-selfcheck))
                           (obj-err (if (or dups w12-sc t7-sc t9a-sc t9b-sc t9c-sc t11-sc sl-sc) nil (xat-objdump-selfcheck)))
-                          (embed-err (if (or dups w12-sc t7-sc t9a-sc t9b-sc t9c-sc t11-sc sl-sc obj-err) nil (xat-check-std-embed-parity dir)))
+                          (embed-err (if (or dups w12-sc t7-sc t9a-sc t9b-sc t9c-sc t11-sc sl-sc obj-err)
+                                       nil
+                                       (or (xat-check-std-embed-parity dir)
+                                           (xat-check-std-shadow-hardening dir comp))))
                           (rg-err (if (or dups w12-sc t7-sc t9a-sc t9b-sc t9c-sc t11-sc sl-sc obj-err embed-err)
                                     nil
                                     (xat-phase0-regress-lint (get cfg "regress-dir"))))

@@ -1856,20 +1856,27 @@
     ((not (has ys (car xs))) (car xs))
     (t (xat-first-missing (cdr xs) ys))))
 
+;; Decode the embedded stdlib chunk strings from `src/xa_stdlib_embed.aln`, returning parsed forms or nil if missing.
+(def- xat-decode-embed-forms (dir) !fs-ro
+  (let* ((emb-forms (xa-std-parse-lisp (read-file (xat-path-join dir "xa_stdlib_embed.aln"))))
+         (c1s (xat-find-def-forms-by-prefix emb-forms "xa-std-embedded-chunks" nil))
+         (c2s (xat-find-def-forms-by-prefix emb-forms "xa-std-pvec-chunks" nil)))
+    (if (or (null c1s) (null c2s))
+      nil
+      (let* ((raw (string-join (reverse (xat-collect-strs-forms c2s (xat-collect-strs-forms c1s nil))) ""))
+             (dec (xat-decode-emb raw 0 (len raw)
+                    (bytes-find-byte raw 0 96) (bytes-find-byte raw 0 36) nil)))
+        (xa-std-parse-lisp dec)))))
+
 ;; Verify `src/xa_stdlib.aln` and the decoded chunks in `src/xa_stdlib_embed.aln` define the exact same `xa-std-*` set.
 ;; Accepts a single-def layout (`xa-std-embedded-chunks` / `xa-std-pvec-chunks`) or a multi-def split where
 ;; the chunk strings are spread across any set of defs whose names start with those prefixes.
 (def xat-check-std-embed-parity (dir) !fs-ro
   (let* ((src-forms (xa-std-parse-lisp (read-file (xat-path-join dir "xa_stdlib.aln"))))
-         (emb-forms (xa-std-parse-lisp (read-file (xat-path-join dir "xa_stdlib_embed.aln"))))
-         (c1s (xat-find-def-forms-by-prefix emb-forms "xa-std-embedded-chunks" nil))
-         (c2s (xat-find-def-forms-by-prefix emb-forms "xa-std-pvec-chunks" nil)))
-    (if (or (null c1s) (null c2s))
+         (dec-forms (xat-decode-embed-forms dir)))
+    (if (null dec-forms)
       "Phase 0 embedded-stdlib parity: chunk defs not found"
-      (let* ((raw (string-join (reverse (xat-collect-strs-forms c2s (xat-collect-strs-forms c1s nil))) ""))
-             (dec (xat-decode-emb raw 0 (len raw)
-                    (bytes-find-byte raw 0 96) (bytes-find-byte raw 0 36) nil))
-             (en (xat-std-def-names (xa-std-parse-lisp dec) nil))
+      (let* ((en (xat-std-def-names dec-forms nil))
              (sn (xat-std-def-names src-forms nil))
              (m1 (xat-first-missing en (xat-map-put-list (map) sn)))
              (m2 (if (null m1) (xat-first-missing sn (xat-map-put-list (map) en)) nil)))
@@ -1879,6 +1886,151 @@
           (m2
            (cat "Phase 0 embedded-stdlib parity: " m2 " is in xa_stdlib.aln but missing from xa_stdlib_embed.aln"))
           (t nil))))))
+
+;; Record a lowercased binder symbol name (skipping lambda-list keywords starting with `&`) in `seen`.
+(def- xat-std-add-binder (s (seen (map str bool))) -> (map str bool)
+  (if (not (symbolp s))
+    seen
+    (let ((nm (string-downcase (str s))))
+      (if (or (fx= (len nm) 0) (fx= (at nm 0) 38))
+        seen
+        (put seen nm t)))))
+
+;; Record every parameter binder (plain symbol or typed `(name ty)`) from a parameter list into `seen`.
+(def- xat-std-add-params (ps (seen (map str bool))) -> (map str bool)
+  (if (not (pairp ps))
+    seen
+    (let* ((p (car ps))
+           (seen2 (cond
+                    ((symbolp p) (xat-std-add-binder p seen))
+                    ((and (pairp p) (symbolp (car p))) (xat-std-add-binder (car p) seen))
+                    (t seen))))
+      (xat-std-add-params (cdr ps) seen2))))
+
+;; Record every `let`/`let*` binder name into `seen` and push each binding's init expressions onto `stk`.
+(def- xat-std-add-let-binds (bs (seen (map str bool)) stk)
+  (if (not (pairp bs))
+    (cons seen stk)
+    (let* ((b (car bs))
+           (seen2 (if (pairp b)
+                    (let ((lhs (car b)))
+                      (cond
+                        ((symbolp lhs) (xat-std-add-binder lhs seen))
+                        ((and (pairp lhs) (symbolp (car lhs))) (xat-std-add-binder (car lhs) seen))
+                        (t seen)))
+                    seen))
+           (stk2 (if (and (pairp b) (pairp (cdr b))) (cons (cdr b) stk) stk)))
+      (xat-std-add-let-binds (cdr bs) seen2 stk2))))
+
+;; Explicit-stack O(N) walker collecting every def/lambda/let/let*/mv-let/bind binder name from parsed stdlib forms.
+(def- xat-std-collect-binders (stk (seen (map str bool))) -> (map str bool)
+  (if (null stk)
+    seen
+    (let ((f (car stk))
+          (rest (cdr stk)))
+      (if (not (pairp f))
+        (xat-std-collect-binders rest seen)
+        (let ((h (car f)))
+          (if (symbolp h)
+            (let ((hs (string-downcase (str h))))
+              (cond
+                ((equal hs "quote") (xat-std-collect-binders rest seen))
+                ((and (or (equal hs "def") (equal hs "defun") (equal hs "def-") (equal hs "defun-local"))
+                      (pairp (cdr f)) (pairp (cdr (cdr f))))
+                 (xat-std-collect-binders (cons (cdr (cdr (cdr f))) rest)
+                   (xat-std-add-params (nth 2 f) seen)))
+                ((and (or (equal hs "let") (equal hs "let*")) (pairp (cdr f)) (pairp (cadr f)))
+                 (let ((bs (xat-std-add-let-binds (cadr f) seen (cons (cdr (cdr f)) rest))))
+                   (xat-std-collect-binders (cdr bs) (car bs))))
+                ((and (equal hs "lambda") (pairp (cdr f)))
+                 (xat-std-collect-binders (cons (cdr (cdr f)) rest)
+                   (xat-std-add-params (cadr f) seen)))
+                ((and (or (equal hs "mv-let") (equal hs "bind")) (pairp (cdr f)) (pairp (cadr f)))
+                 (xat-std-collect-binders (cons (cdr (cdr f)) rest)
+                   (xat-std-add-params (cadr f) seen)))
+                (t (xat-std-collect-binders (cons (cdr f) rest) seen))))
+            (xat-std-collect-binders (cons h (cons (cdr f) rest)) seen)))))))
+
+;; Build synthetic `(def <name> () 0)` forms for a batched `xa-prep-shadow-names` collision check.
+(def- xat-std-binder-defs (names acc)
+  (if (null names)
+    acc
+    (xat-std-binder-defs (cdr names) (cons (list 'def (sym (car names)) nil 0) acc))))
+
+;; Verify `xa-prep-delim-p` returns `want` for every byte in `bytes` immediately following a token.
+(def- xat-check-prep-delim-bytes ((comp str) bytes (want str)) -> (? str) !exec
+  (if (null bytes)
+    nil
+    (let* ((c (car bytes))
+           (args (format-sexp (list (cat "x" (bytes-byte c)) 1)))
+           (r (sys-exec (list comp "--call" "xa-prep-delim-p" "--args" args) "")))
+      (if (and (fx= (nth 0 r) 0) (equal (xat-trim (nth 1 r)) want))
+        (xat-check-prep-delim-bytes comp (cdr bytes) want)
+        (cat "xa-prep-delim-p byte " (str c) ": expected " want ", got rc=" (str (nth 0 r))
+             " out=" (xat-trim (nth 1 r)))))))
+
+;; Verify `xa-prep-delim-p` returns `t` at and past end-of-text boundaries.
+(def- xat-check-prep-delim-eof ((comp str) cases) -> (? str) !exec
+  (if (null cases)
+    nil
+    (let* ((tc (car cases))
+           (r (sys-exec (list comp "--call" "xa-prep-delim-p" "--args" (format-sexp tc)) "")))
+      (if (and (fx= (nth 0 r) 0) (equal (xat-trim (nth 1 r)) "t"))
+        (xat-check-prep-delim-eof comp (cdr cases))
+        (cat "xa-prep-delim-p EOF " (format-sexp tc) ": expected t, got rc=" (str (nth 0 r))
+             " out=" (xat-trim (nth 1 r)))))))
+
+;; Verify `xa-prep-rename-sub-loop` rewrites `(apply vec` only at delimiter/EOF boundaries, never `vec-ref` or `vector`.
+(def- xat-check-prep-rename-sub ((comp str) cases) -> (? str) !exec
+  (if (null cases)
+    nil
+    (let* ((tc (car cases))
+           (inp (car tc))
+           (want (format-sexp (cdr tc)))
+           (args (format-sexp (list inp "(apply vec" "(apply __xa_b_vec" 0 nil)))
+           (r (sys-exec (list comp "--call" "xa-prep-rename-sub-loop" "--args" args) "")))
+      (if (and (fx= (nth 0 r) 0) (equal (xat-trim (nth 1 r)) want))
+        (xat-check-prep-rename-sub comp (cdr cases))
+        (cat "xa-prep-rename-sub-loop " inp ": expected " want ", got rc=" (str (nth 0 r))
+             " out=" (xat-trim (nth 1 r)))))))
+
+;; Phase 0 stdlib shadow-rename hardening check:
+;; (a) verify no binder in `src/xa_stdlib.aln` or `src/xa_stdlib_embed.aln` collides with any builtin name, and
+;; (b) unit-check `xa-prep-delim-p` (all delimiter bytes, non-delimiters, EOF) and `xa-prep-rename-sub-loop`.
+(def xat-check-std-shadow-hardening (dir comp) (!fs-ro !exec)
+  (if (not (xat-stat-exists comp))
+    nil
+    (let* ((src-forms (xa-std-parse-lisp (read-file (xat-path-join dir "xa_stdlib.aln"))))
+           (dec-forms (xat-decode-embed-forms dir))
+           (bmap (xat-std-collect-binders (list src-forms dec-forms) (map)))
+           (bdefs (xat-std-binder-defs (map-keys bmap) nil))
+           (sc (sys-exec (list comp "--call" "xa-prep-shadow-names" "--args"
+                               "(((def at () 0) (def ta () 0)) nil)") ""))
+           (chk (if (and (fx= (nth 0 sc) 0) (equal (xat-trim (nth 1 sc)) "(\"at\")"))
+                  (sys-exec (list comp "--call" "xa-prep-shadow-names" "--args"
+                                  (format-sexp (list bdefs nil))) "")
+                  nil)))
+      (cond
+        ((null chk)
+         (cat "Phase 0 stdlib shadow hardening: xa-prep-shadow-names self-check failed (rc="
+              (str (nth 0 sc)) " out=" (xat-trim (nth 1 sc)) ")"))
+        ((or (not (fx= (nth 0 chk) 0)) (not (equal (xat-trim (nth 1 chk)) "nil")))
+         (cat "Phase 0 stdlib shadow hardening: stdlib binder collides with builtin: "
+              (xat-trim (nth 1 chk))))
+        (t
+         (or (xat-check-prep-delim-bytes comp '(9 10 13 32 34 39 40 41 44 59 96) "t")
+             (xat-check-prep-delim-bytes comp '(45 97 90 48 95 63 33 43) "nil")
+             (xat-check-prep-delim-eof comp (list (list "vec" 3) (list "" 0) (list "vec" 4)))
+             (xat-check-prep-rename-sub comp
+               (list (cons "(apply vec(reverse xs))" "(apply __xa_b_vec(reverse xs))")
+                     (cons "(apply vec xs)" "(apply __xa_b_vec xs)")
+                     (cons "(apply vec)" "(apply __xa_b_vec)")
+                     (cons "(apply vec" "(apply __xa_b_vec")
+                     (cons "(apply vec-ref xs)" "(apply vec-ref xs)")
+                     (cons "(apply vector xs)" "(apply vector xs)")
+                     (cons "(apply vec_x xs)" "(apply vec_x xs)")
+                     (cons "(apply vec-ref a)(apply vec(b))(apply vector c)(apply vec d)(apply vec"
+                           "(apply vec-ref a)(apply __xa_b_vec(b))(apply vector c)(apply __xa_b_vec d)(apply __xa_b_vec")))))))))
 
 ;; Check whether assembled compiler forms contain any `defmacro` requiring pre-expansion before auditing.
 (def xat-forms-has-defmacro (forms)
