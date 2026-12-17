@@ -14,16 +14,9 @@ Alien is one pure, native, formally verifiable language across systems, database
 Its simple syntax lets AI agents write succinct, fast-compiling code without sacrificing readability for human reviewers, who can browse curated examples rendered in 9 popular syntaxes ([`docs/rendered/`](docs/rendered/README.md)) or render any `.aln` file on demand with `build/alien-render`.
 Its immutable defaults pair **compiler-extracted [Lean 4](https://lean-lang.org/) contracts** directly from pure `.aln` code (`alien --verify` / `alien-lean`) with **hand-written Lean 4 abstract protocol and state-machine models** (`0 sorry`, zero skipped proof steps inside Lean; abstract models verify design invariants rather than emitted machine code).
 
-> Learn **[Why Formal Verification?](docs/verification-and-security.md#why-formal-verification-and-why-lean-4)** and inspect **[real bugs caught in this repo](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)**.
+> Learn **[Why Formal Verification?](docs/verification-and-security.md#why-formal-verification-and-why-lean-4)**, inspect **[real bugs caught in this repo](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)**, and read **[How This Was Built & Status](docs/language-intro.md#how-this-was-built--status)**.
 
 For updates follow [@yarivs](http://x.com/yarivs).
-
-### How This Was Built & Status
-
-- **Authorship & workflow:** Alien is architected and directed by Yariv Sadan using a swarm of AI coding agents paired with independent cross-model adversarial code reviews (Claude, Gemini, and GPT) and automated compiler, differential-fuzz, and Lean 4 gates, which explains the high daily commit pace.
-- **Experimental / rapid-development status:** The stack is under active daily development with rapid API and compiler evolution. Evaluate it inside a sandbox or container before considering production use. Built-in cryptography is not externally audited or FIPS 140-3 validated ([Audit Scope](docs/CRYPTO-AUDIT-SCOPE.md)).
-- **Building from source:** A cold Stage-0 C bootstrap (`stage0_vm --bootstrap`) runs single-threaded (~24 minutes on an x86-64 host; `make -j` parallelizes the subsequent native tools build, and passing a prebuilt `BOOTSTRAP_BIN` skips Stage-0 altogether; see [Quickstart](docs/language-intro.md#quickstart)).
-- **Rendered views ([`docs/rendered/`](docs/rendered/README.md)):** Auto-generated read-only views for a small curated set of 10 flagship examples (`1.13 MiB` across 90 files); render any `.aln` file in the repo on demand via `build/alien-render`.
 
 ### The 9 Pillars at a Glance
 
