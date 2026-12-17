@@ -1035,3 +1035,405 @@
   (cond ((null cs) (cat "OK " (str n)))
         ((equal (nth 1 (car cs)) (nth 2 (car cs))) (xa-be-x64-tsc-loop (cdr cs) (fx+ n 1)))
         (t (error (cat "xa-be-x64-tsc-selftest: case " (nth 0 (car cs)) " got " (str (nth 1 (car cs))) " want " (str (nth 2 (car cs))))))))
+
+;; Selftest helper: build `n` co-live intervals on vreg ids `1..n` spanning `[0, 9]`, all assigned to GPR `reg`.
+(def- xa-be-x64-sw-mk-colive ((n i64) (reg str) ivs lm)
+  (if (fx<= n 0)
+    (cons ivs lm)
+    (xa-be-x64-sw-mk-colive (fx- n 1) reg (cons (vec n 0 0 9) ivs) (put lm n reg))))
+
+;; Selftest helper: verify `511`, `512`, and `513` co-live intervals on GPR `reg` set only `want` at bid 0 and `0` at
+;; bid 1 (zero lane overflow or cross-lane bleed).
+(def- xa-be-x64-sw-colive-512-ok-p (fs bsp2 vm fr (reg str) (want i64)) -> bool
+  (let* ((mk-ra (lambda (ivs)
+                  (vec nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil
+                    (vec nil ivs nil nil nil nil nil bsp2))))
+         (chk (lambda (pr)
+                (let ((m (xa-be-x64-sw-live-map fs (mk-ra (car pr)) (cdr pr) vm fr)))
+                  (and (pairp m) (eq (car m) 'sp) (i64-vecp (cdr m))
+                       (fx= (i64-vec-len (cdr m)) 4)
+                       (fx= (i64-vec-ref (cdr m) 0) 0) (fx= (i64-vec-ref (cdr m) 1) 1)
+                       (fx= (i64-vec-ref (cdr m) 2) want) (fx= (i64-vec-ref (cdr m) 3) 0)))))
+         (p511 (xa-be-x64-sw-mk-colive 511 reg nil (put (map) 0 "rbx")))
+         (p512 (cons (cons (vec 512 0 0 9) (car p511)) (put (cdr p511) 512 reg)))
+         (p513 (cons (cons (vec 513 0 0 9) (car p512)) (put (cdr p512) 513 reg))))
+    (and (chk p511) (chk p512) (chk p513))))
+
+;; Selftest helper: build `n` intervening intervals `[10, 18]` strictly between `sw_0 = 9` and `sw_1 = 19`.
+(def- xa-be-x64-sw-mk-intervening ((n i64) ivs lm)
+  (if (fx<= n 0)
+    (cons ivs lm)
+    (let ((r (nth (fxmod n 6) '("rax" "rcx" "rdx" "r8" "r9" "r10"))))
+      (xa-be-x64-sw-mk-intervening (fx- n 1) (cons (vec n 0 10 18) ivs) (put lm n r)))))
+
+;; Selftest helper: build `n` sorted intervening slot-14 ranges inside `[10, 18]` strictly between `sw_0 = 9` and
+;; `sw_1 = 19` for a single interval.
+(def- xa-be-x64-sw-mk-intervening-rs ((n i64) acc)
+  (if (fx<= n 0)
+    acc
+    (let* ((lo (fx+ 10 (fx/ (fx- n 1) 250)))
+           (hi (fx+ lo (fxmod n 5))))
+      (xa-be-x64-sw-mk-intervening-rs (fx- n 1) (cons (cons lo hi) acc)))))
+
+;; Selftest helper: build sorted singleton ranges `((lo . lo) .. (hi . hi))`.
+(def- xa-be-x64-sw-mk-sing-rs ((lo i64) (hi i64) (step i64) acc)
+  (if (fx< hi lo)
+    acc
+    (xa-be-x64-sw-mk-sing-rs lo (fx- hi step) step (cons (cons hi hi) acc))))
+
+;; Selftest helper: emit `n` chained jump-table switch blocks (`bid = 0..n-1`) and block spans `(10*i . 10*(i+1))`.
+(def- xa-be-x64-sw-mk-nsw-blks ((i i64) (n i64) acc) -> str
+  (if (fx>= i n)
+    (string-join (reverse acc) " ")
+    (let* ((hdr (if (fx= i 0) "(block entry ((x i64))" (cat "(block b" (cat (str i) " ()"))))
+           (nxt (if (fx= (fx+ i 1) n) "r0" (cat "b" (str (fx+ i 1)))))
+           (blk (cat hdr (cat " (switch x ((i 10) " (cat nxt " ) ((i 11) r1) ((i 12) r2) ((i 13) r3) ((i 14) r4) (default rdef)))")))))
+      (xa-be-x64-sw-mk-nsw-blks (fx+ i 1) n (cons blk acc)))))
+
+(def- xa-be-x64-sw-mk-nsw-bsp ((i i64) (n i64) m)
+  (if (fx>= i n)
+    m
+    (xa-be-x64-sw-mk-nsw-bsp (fx+ i 1) n (put m i (cons (fx* 10 i) (fx* 10 (fx+ i 1)))))))
+
+;; Selftest helper: verify dense `i64-vec` `m` matches expected bitmask `want` at switch bids in `hits` (and `0` at
+;; remaining switch bids `0..ns-1`, `-1` at `ns..nb-1`).
+(def- xa-be-x64-sw-dense-hits-ok-p ((m i64-vec) (i i64) (ns i64) (nb i64) hits (want i64)) -> bool
+  (if (fx>= i nb)
+    t
+    (let ((exp (cond
+                 ((fx>= i ns) -1)
+                 ((member i hits) want)
+                 (t 0))))
+      (and (fx= (i64-vec-ref m i) exp)
+           (xa-be-x64-sw-dense-hits-ok-p m (fx+ i 1) ns nb hits want)))))
+
+;; Selftest helper: verify galloping forward advance on a 16-switch function (consecutive adjacent fast path,
+;; multi-step exponential jumps, clamp at `nu`, intervening skips, and past-end ranges).
+(def- xa-be-x64-sw-gallop-ok-p (vm fr) -> bool
+  (let* ((mk-ra (lambda (ivs bsp)
+                  (vec nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil
+                    (vec nil ivs nil nil nil nil nil bsp))))
+         (mk-iv14 (lambda (vid s e rs)
+                    (vec vid 0 s e nil nil nil nil nil nil nil nil nil nil rs)))
+         (src16 (cat "(air-module sw16 (func f ((x i64)) -> (i64) "
+                  (cat (xa-be-x64-sw-mk-nsw-blks 0 16 nil)
+                    " (block r0 () (ret (i 0))) (block r1 () (ret (i 1))) (block r2 () (ret (i 2))) (block r3 () (ret (i 3))) (block r4 () (ret (i 4))) (block rdef () (ret (i 99)))))")))
+         (f16 (car (xa-air-mod-funcs (cdr (xa-air-parse-str src16)))))
+         (bsp16 (xa-be-x64-sw-mk-nsw-bsp 0 16 (map)))
+         (lm-rax (put (put (map) 0 "rbx") 1 "rax"))
+         (lm-rcx (put (put (map) 0 "rbx") 1 "rcx"))
+         (lm-rdx (put (put (map) 0 "rbx") 1 "rdx"))
+         (rs-mix '((9 . 9) (11 . 15) (19 . 19) (29 . 29) (49 . 49) (51 . 55) (79 . 79) (129 . 129) (159 . 159) (200 . 200)))
+         (m-mix (xa-be-x64-sw-live-map f16 (mk-ra (list (mk-iv14 1 9 200 rs-mix)) bsp16) lm-rax vm fr))
+         (rs-all (xa-be-x64-sw-mk-sing-rs 9 159 10 nil))
+         (m-all (xa-be-x64-sw-live-map f16 (mk-ra (list (mk-iv14 1 9 159 rs-all)) bsp16) lm-rcx vm fr))
+         (m-far (xa-be-x64-sw-live-map f16 (mk-ra (list (mk-iv14 1 9 159 '((9 . 9) (159 . 159)))) bsp16) lm-rdx vm fr))
+         (m-b5 (xa-be-x64-sw-live-map f16 (mk-ra (list (mk-iv14 1 9 59 '((9 . 9) (59 . 59)))) bsp16) lm-rax vm fr))
+         (m-b8 (xa-be-x64-sw-live-map f16 (mk-ra (list (mk-iv14 1 9 89 '((9 . 9) (89 . 89)))) bsp16) lm-rax vm fr))
+         (m-b15 (xa-be-x64-sw-live-map f16 (mk-ra (list (mk-iv14 1 19 59 '((19 . 19) (59 . 59)))) bsp16) lm-rcx vm fr))
+         (m-c14 (xa-be-x64-sw-live-map f16 (mk-ra (list (mk-iv14 1 9 149 '((9 . 9) (149 . 149)))) bsp16) lm-rdx vm fr))
+         (m-c14b (xa-be-x64-sw-live-map f16 (mk-ra (list (mk-iv14 1 19 149 '((19 . 19) (149 . 149)))) bsp16) lm-rax vm fr))
+         (m-c15 (xa-be-x64-sw-live-map f16 (mk-ra (list (mk-iv14 1 109 159 '((109 . 109) (159 . 159)))) bsp16) lm-rcx vm fr)))
+    (and (i64-vecp m-mix) (fx= (i64-vec-len m-mix) 22)
+         (xa-be-x64-sw-dense-hits-ok-p m-mix 0 16 22 '(0 1 2 4 7 12 15) 1)
+         (i64-vecp m-all) (fx= (i64-vec-len m-all) 22)
+         (xa-be-x64-sw-dense-hits-ok-p m-all 0 16 22 '(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) 2)
+         (i64-vecp m-far) (fx= (i64-vec-len m-far) 22)
+         (xa-be-x64-sw-dense-hits-ok-p m-far 0 16 22 '(0 15) 4)
+         (i64-vecp m-b5) (fx= (i64-vec-len m-b5) 22)
+         (xa-be-x64-sw-dense-hits-ok-p m-b5 0 16 22 '(0 5) 1)
+         (i64-vecp m-b8) (fx= (i64-vec-len m-b8) 22)
+         (xa-be-x64-sw-dense-hits-ok-p m-b8 0 16 22 '(0 8) 1)
+         (i64-vecp m-b15) (fx= (i64-vec-len m-b15) 22)
+         (xa-be-x64-sw-dense-hits-ok-p m-b15 0 16 22 '(1 5) 2)
+         (i64-vecp m-c14) (fx= (i64-vec-len m-c14) 22)
+         (xa-be-x64-sw-dense-hits-ok-p m-c14 0 16 22 '(0 14) 4)
+         (i64-vecp m-c14b) (fx= (i64-vec-len m-c14b) 22)
+         (xa-be-x64-sw-dense-hits-ok-p m-c14b 0 16 22 '(1 14) 1)
+         (i64-vecp m-c15) (fx= (i64-vec-len m-c15) 22)
+         (xa-be-x64-sw-dense-hits-ok-p m-c15 0 16 22 '(10 15) 2))))
+
+;; Selftest helper: check `max-p - 1` / `max-p` endpoints (bounds-only and slot-14), duplicate switch positions,
+;; bucket-max preservation (both forward and reversed order) across intervals/ranges and running-max sweep, cursor
+;; advance/fallback transitions, full-window early-exit, 1,000 intervening intervals & slot-14 ranges in one
+;; interval, unsorted slot-14 fallback, and 16-switch galloping forward advance.
+(def- xa-be-x64-sw-bkt-extra-ok-p (fs bsp2 vm fr) -> bool
+  (let* ((mk-ra (lambda (ivs bsp)
+                  (vec nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil
+                    (vec nil ivs nil nil nil nil nil bsp))))
+         (mk-iv14 (lambda (vid s e rs)
+                    (vec vid 0 s e nil nil nil nil nil nil nil nil nil nil rs)))
+         (chk (lambda (m w0 w1)
+                (and (pairp m) (eq (car m) 'sp) (i64-vecp (cdr m))
+                     (fx= (i64-vec-len (cdr m)) 4) (fx= (i64-vec-ref (cdr m) 0) 0)
+                     (fx= (i64-vec-ref (cdr m) 1) 1) (fx= (i64-vec-ref (cdr m) 2) w0)
+                     (fx= (i64-vec-ref (cdr m) 3) w1))))
+         (chk3 (lambda (m w0 w1 w2)
+                 (and (pairp m) (eq (car m) 'sp) (i64-vecp (cdr m))
+                      (fx= (i64-vec-len (cdr m)) 6) (fx= (i64-vec-ref (cdr m) 0) 0)
+                      (fx= (i64-vec-ref (cdr m) 1) 1) (fx= (i64-vec-ref (cdr m) 2) 2)
+                      (fx= (i64-vec-ref (cdr m) 3) w0) (fx= (i64-vec-ref (cdr m) 4) w1)
+                      (fx= (i64-vec-ref (cdr m) 5) w2))))
+         (src-s3 "(air-module sws3 (func f ((x i64)) -> (i64) (block entry ((x i64)) (switch x ((i 10) b0) ((i 11) b1) ((i 12) b2) ((i 13) b3) ((i 14) b4) (default bdef))) (block b0 () (switch x ((i 20) b1) ((i 21) b5) ((i 22) b6) ((i 23) b7) ((i 24) b8) (default bdef))) (block b1 () (switch x ((i 30) b9) ((i 31) b10) ((i 32) b11) ((i 33) b12) ((i 34) b13) (default bdef))) (block b2 () (ret (i 2))) (block b3 () (ret (i 3))) (block b4 () (ret (i 4))) (block b5 () (ret (i 5))) (block b6 () (ret (i 6))) (block b7 () (ret (i 7))) (block b8 () (ret (i 8))) (block b9 () (ret (i 9))) (block b10 () (ret (i 10))) (block b11 () (ret (i 11))) (block b12 () (ret (i 12))) (block b13 () (ret (i 13))) (block bdef () (ret (i 99)))))")
+         (fs3 (car (xa-air-mod-funcs (cdr (xa-air-parse-str src-s3)))))
+         (bsp3 (put (put (put (map) 0 (cons 0 10)) 1 (cons 10 20)) 2 (cons 20 30)))
+         (lm1 (put (put (map) 0 "rbx") 1 "rax"))
+         (lm12 (put lm1 2 "rax"))
+         (m-mp1 (xa-be-x64-sw-live-map fs (mk-ra (list (vec 1 0 0 18)) bsp2) lm1 vm fr))
+         (m-mp0 (xa-be-x64-sw-live-map fs (mk-ra (list (vec 1 0 0 19)) bsp2) lm1 vm fr))
+         (m-mp1-r (xa-be-x64-sw-live-map fs (mk-ra (list (mk-iv14 1 0 18 '((0 . 18)))) bsp2) lm1 vm fr))
+         (m-mp1-r2 (xa-be-x64-sw-live-map fs (mk-ra (list (mk-iv14 1 0 19 '((0 . 18)))) bsp2) lm1 vm fr))
+         (m-mp0-r (xa-be-x64-sw-live-map fs (mk-ra (list (mk-iv14 1 0 19 '((0 . 19)))) bsp2) lm1 vm fr))
+         (m-max-b (xa-be-x64-sw-live-map fs (mk-ra (list (vec 1 0 0 9) (vec 2 0 0 19)) bsp2) lm12 vm fr))
+         (m-max-b-rev (xa-be-x64-sw-live-map fs (mk-ra (list (vec 1 0 0 19) (vec 2 0 0 9)) bsp2) lm12 vm fr))
+         (m-max-r (xa-be-x64-sw-live-map fs
+                    (mk-ra (list (mk-iv14 1 0 9 '((0 . 9))) (mk-iv14 2 0 19 '((0 . 19)))) bsp2)
+                    lm12 vm fr))
+         (m-max-r-rev (xa-be-x64-sw-live-map fs
+                        (mk-ra (list (mk-iv14 1 0 19 '((0 . 19))) (mk-iv14 2 0 9 '((0 . 9)))) bsp2)
+                        lm12 vm fr))
+         (m-max-r1 (xa-be-x64-sw-live-map fs (mk-ra (list (mk-iv14 1 0 19 '((0 . 9) (5 . 19)))) bsp2) lm1 vm fr))
+         (m-max-r1-rev (xa-be-x64-sw-live-map fs (mk-ra (list (mk-iv14 1 0 19 '((0 . 19) (0 . 9)))) bsp2) lm1 vm fr))
+         (m-max-r3-rev (xa-be-x64-sw-live-map fs3 (mk-ra (list (mk-iv14 1 0 19 '((0 . 19) (0 . 9)))) bsp3) lm1 vm fr))
+         (m-max-fb (xa-be-x64-sw-live-map fs3
+                     (mk-ra (list (mk-iv14 1 15 19 '((15 . 19))) (mk-iv14 2 15 29 '((15 . 29)))) bsp3)
+                     lm12 vm fr))
+         (m-max-fb-rev (xa-be-x64-sw-live-map fs3
+                         (mk-ra (list (mk-iv14 1 15 29 '((15 . 29))) (mk-iv14 2 15 19 '((15 . 19)))) bsp3)
+                         lm12 vm fr))
+         (m-cur1 (xa-be-x64-sw-live-map fs3 (mk-ra (list (mk-iv14 1 12 28 '((12 . 28)))) bsp3) lm1 vm fr))
+         (m-cur2 (xa-be-x64-sw-live-map fs3 (mk-ra (list (mk-iv14 1 12 28 '((25 . 25) (12 . 28)))) bsp3) lm1 vm fr))
+         (m-cur3 (xa-be-x64-sw-live-map fs3
+                   (mk-ra (list (mk-iv14 1 12 25 '((25 . 25) (12 . 20))) (mk-iv14 2 14 29 '((25 . 25) (14 . 29)))) bsp3)
+                   lm12 vm fr))
+         (m-cur4 (xa-be-x64-sw-live-map fs (mk-ra (list (mk-iv14 1 9 12 '((9 . 12)))) bsp2) lm1 vm fr))
+         (m-cur5 (xa-be-x64-sw-live-map fs3
+                   (mk-ra (list (mk-iv14 1 0 25 '((12 . 19) (19 . 25) (0 . 9)))) bsp3)
+                   lm1 vm fr))
+         (rs-tail (xa-be-x64-sw-mk-sing-rs 30 1029 1 nil))
+         (rs-tail20 (xa-be-x64-sw-mk-sing-rs 20 1019 1 nil))
+         (m-fw1 (xa-be-x64-sw-live-map fs (mk-ra (list (mk-iv14 1 0 1029 (cons '(0 . 19) rs-tail))) bsp2) lm1 vm fr))
+         (m-fw2 (xa-be-x64-sw-live-map fs
+                  (mk-ra (list (mk-iv14 1 0 1029 (cons '(15 . 15) (cons '(0 . 19) rs-tail)))) bsp2)
+                  lm1 vm fr))
+         (m-tail (xa-be-x64-sw-live-map fs (mk-ra (list (mk-iv14 1 9 1019 (cons '(9 . 9) rs-tail20))) bsp2) lm1 vm fr))
+         (m-fb-lww (xa-be-x64-sw-live-map fs3
+                     (mk-ra (list (mk-iv14 1 15 29 '((19 . 29) (25 . 25) (15 . 19)))) bsp3)
+                     lm1 vm fr))
+         (m-fb-fw1 (xa-be-x64-sw-live-map fs
+                     (mk-ra (list (mk-iv14 1 0 19 '((0 . 9) (15 . 15) (0 . 19)))) bsp2)
+                     lm1 vm fr))
+         (m-fb-fw2 (xa-be-x64-sw-live-map fs
+                     (mk-ra (list (mk-iv14 1 0 9 '((0 . 9))) (mk-iv14 2 0 19 '((15 . 15) (0 . 19)))) bsp2)
+                     lm12 vm fr))
+         (m-cur-i0 (xa-be-x64-sw-live-map fs3
+                     (mk-ra (list (mk-iv14 1 0 29 '((15 . 15) (15 . 29) (0 . 9)))) bsp3)
+                     lm1 vm fr))
+         (m-cur-i0b (xa-be-x64-sw-live-map fs3
+                      (mk-ra (list (mk-iv14 1 0 29 '((15 . 29) (0 . 9)))) bsp3)
+                      lm1 vm fr))
+         (m-cur-mp (xa-be-x64-sw-live-map fs3
+                     (mk-ra (list (mk-iv14 1 0 29 '((0 . 28) (29 . 29)))) bsp3)
+                     lm1 vm fr))
+         (m-fb-mp (xa-be-x64-sw-live-map fs3
+                    (mk-ra (list (mk-iv14 1 0 29 '((15 . 15) (0 . 28) (29 . 29)))) bsp3)
+                    lm1 vm fr))
+         (m-fb-minp (xa-be-x64-sw-live-map fs3
+                      (mk-ra (list (mk-iv14 1 10 29 '((25 . 25) (10 . 29)))) bsp3)
+                      lm1 vm fr))
+         (m-fb-minpb (xa-be-x64-sw-live-map fs3
+                       (mk-ra (list (mk-iv14 1 10 29 '((15 . 15) (10 . 29)))) bsp3)
+                       lm1 vm fr))
+         (m-run-b (xa-be-x64-sw-live-map fs3 (mk-ra (list (vec 1 0 0 29) (vec 2 0 19 19)) bsp3) lm12 vm fr))
+         (m-run-r (xa-be-x64-sw-live-map fs3
+                    (mk-ra (list (mk-iv14 1 0 29 '((0 . 29))) (mk-iv14 2 19 19 '((19 . 19)))) bsp3)
+                    lm12 vm fr))
+         (bsp-dup (put (put (map) 0 (cons 0 10)) 1 (cons 0 10)))
+         (lm-r8 (put (put (map) 0 "rbx") 1 "r8"))
+         (m-dup (xa-be-x64-sw-live-map fs (mk-ra (list (vec 1 0 0 9)) bsp-dup) lm-r8 vm fr))
+         (iv-mid (xa-be-x64-sw-mk-intervening 1000 nil (put (map) 0 "rbx")))
+         (m-mid (xa-be-x64-sw-live-map fs (mk-ra (car iv-mid) bsp2) (cdr iv-mid) vm fr))
+         (m-mid1 (xa-be-x64-sw-live-map fs
+                   (mk-ra (list (mk-iv14 1 10 18 (xa-be-x64-sw-mk-intervening-rs 1000 nil))) bsp2)
+                   lm1 vm fr))
+         (m-uns (xa-be-x64-sw-live-map fs
+                  (mk-ra (list (mk-iv14 1 0 19 (list (cons 19 19) (cons 0 9)))) bsp2)
+                  lm1 vm fr))
+         (m-uns3 (xa-be-x64-sw-live-map fs3
+                   (mk-ra (list (mk-iv14 1 0 29 (list (cons 29 29) (cons 19 19) (cons 0 9)))) bsp3)
+                   lm1 vm fr)))
+    (and (chk m-mp1 1 0) (chk m-mp0 1 1)
+         (chk m-mp1-r 1 0) (chk m-mp1-r2 1 0) (chk m-mp0-r 1 1)
+         (chk m-max-b 1 1) (chk m-max-b-rev 1 1)
+         (chk m-max-r 1 1) (chk m-max-r-rev 1 1)
+         (chk m-max-r1 1 1) (chk m-max-r1-rev 1 1) (chk3 m-max-r3-rev 1 1 0)
+         (chk3 m-max-fb 0 1 1) (chk3 m-max-fb-rev 0 1 1)
+         (chk3 m-cur1 0 1 0) (chk3 m-cur2 0 1 0) (chk3 m-cur3 0 1 1)
+         (chk m-cur4 1 0) (chk3 m-cur5 1 1 0)
+         (chk m-fw1 1 1) (chk m-fw2 1 1) (chk m-tail 1 0)
+         (chk3 m-fb-lww 0 1 1) (chk m-fb-fw1 1 1) (chk m-fb-fw2 1 1)
+         (chk3 m-cur-i0 1 1 1) (chk3 m-cur-i0b 1 1 1)
+         (chk3 m-cur-mp 1 1 1) (chk3 m-fb-mp 1 1 1)
+         (chk3 m-fb-minp 0 1 1) (chk3 m-fb-minpb 0 1 1)
+         (chk3 m-run-b 1 1 1) (chk3 m-run-r 1 1 1)
+         (chk m-dup 256 256) (chk m-mid 0 0) (chk m-mid1 0 0)
+         (chk m-uns 1 1) (chk3 m-uns3 1 1 1)
+         (xa-be-x64-sw-gallop-ok-p vm fr))))
+
+;; Selftest helper: check `(str . expected)` cases for `xa-air-m4b-parse-pool-cap`.
+(def- xa-be-x64-sw-cap-ok-p (cases) -> bool
+  (if (null cases)
+    t
+    (let* ((c (car cases)) (s (car c)))
+      (and (fx= (xa-air-m4b-parse-pool-cap s 0 (len s) 0) (cdr c))
+           (xa-be-x64-sw-cap-ok-p (cdr cases))))))
+
+;; Selftest helper: check `(bid sw-v expected)` cases for `xa-be-x64-switch-jtbl-pick-temp`.
+(def- xa-be-x64-sw-pick-ok-p (cases fn-std mk-ctx) -> bool
+  (if (null cases)
+    t
+    (let ((c (car cases)))
+      (and (equal (xa-be-x64-switch-jtbl-pick-temp (nth 0 c) fn-std (mk-ctx (nth 1 c))) (nth 2 c))
+           (xa-be-x64-sw-pick-ok-p (cdr cases) fn-std mk-ctx)))))
+
+;; Selftest helper: emit `n` `(l.val.bits v)` alias defs and `n - 1` `l.add` uses in O(n) via `string-join`.
+(def- xa-be-x64-sw-e2e-bits ((i i64) (n i64) acc) -> str
+  (if (fx>= i n)
+    (string-join (reverse acc) " ")
+    (xa-be-x64-sw-e2e-bits (fx+ i 1) n (cons (cat "(= (a" (cat (str i) " i64) (l.val.bits v))")) acc))))
+
+(def- xa-be-x64-sw-e2e-adds ((i i64) (n i64) acc) -> str
+  (if (fx>= i n)
+    (string-join (reverse acc) " ")
+    (let ((prev (if (fx= i 1) "a0" (cat "s" (str (fx- i 1))))))
+      (xa-be-x64-sw-e2e-adds (fx+ i 1) n
+        (cons (cat "(= (s" (cat (str i) (cat " i64) (l.add " (cat prev (cat " a" (cat (str i) "))")))))) acc)))))
+
+;; Selftest helper: count intervals in `ivs` assigned to GPR `g`.
+(def- xa-be-x64-sw-cnt-gpr (ivs xm lm (g i64) (cnt i64)) -> i64
+  (if (null ivs)
+    cnt
+    (let* ((vid (vec-ref (car ivs) 0))
+           (ig (if (and (vecp xm) (fx>= vid 0) (fx< vid (vec-len xm)))
+                 (xa-be-x64-op-gpr-id (vec-ref xm vid))
+                 (let ((loc (get lm vid))) (if (stringp loc) (xa-be-x64-gpr-id loc) -1)))))
+      (xa-be-x64-sw-cnt-gpr (cdr ivs) xm lm g (if (fx= ig g) (fx+ cnt 1) cnt)))))
+
+;; Verify `xa-be-x64-sw-live-map`, `xa-be-x64-switch-jtbl-pick-temp` (sparse/dense/singleton/malformed/endpoint/
+;; needs-tmp/512-co-live-copy-classes/max-p-1/duplicates/intervening), and `xa-air-m4b-parse-pool-cap` parity.
+(def xa-be-x64-sw-live-selftest ()
+  (let* ((fr (vec 'x64-frame nil nil nil 0 0 0 nil nil nil -32 -48 -64 -80 0 0 nil nil nil nil 0 0 nil 0 0 (map) 0 0))
+         (mk-ctx (lambda (sw) (vec nil nil nil nil fr nil nil nil nil nil nil nil nil nil nil nil nil sw)))
+         (fn-std (list 'air-fn "f" nil nil 0 0 nil nil nil nil nil))
+         (sp-v (cons 'sp (i64-vec-from-list '(2 7 15 1 1799 0))))
+         (sp-odd (cons 'sp (i64-vec-from-list '(0 0 7))))
+         (big60 1152921504606846976)
+         (neg60 -1152921504606846977)
+         (sp-ok (xa-be-x64-sw-pick-ok-p
+                  (list (list 2 sp-v '(1)) (list 7 sp-v '(0 . t)) (list 15 sp-v '(0))
+                    (list 0 sp-v '(0 . t)) (list 5 sp-v '(0 . t)) (list 99 sp-v '(0 . t))
+                    (list 5 (cons 'sp (i64-vec-from-list '(0 5))) '(0 . t)) (list 0 sp-odd '(0 . t))
+                    (list 0 (cons 0 big60) '(0 . t)) (list 0 (cons 0 neg60) '(0 . t)) (list 0 (cons 0 -1) '(0 . t))
+                    (list 0 (cons 'sp (i64-vec-from-list (list big60 1))) '(0 . t))
+                    (list 0 (cons 'sp (i64-vec-from-list (list neg60 1))) '(0 . t))
+                    (list 0 (cons 'sp (i64-vec-from-list (list 0 big60))) '(0 . t))
+                    (list 0 (cons 'sp (i64-vec-from-list (list 0 neg60))) '(0 . t))
+                    (list 0 (i64-vec-from-list (list big60)) '(0 . t)) (list 0 (i64-vec-from-list (list neg60)) '(0 . t))
+                    (list 0 (vec big60) '(0 . t)) (list 0 (vec neg60) '(0 . t)))
+                  fn-std mk-ctx))
+         (src-1 "(air-module sw1 (func f ((x i64)) -> (i64) (block entry ((x i64)) (switch x ((i 10) b0) ((i 11) b1) ((i 12) b2) ((i 13) b3) ((i 14) b4) (default bdef))) (block b0 () (ret (i 0))) (block b1 () (ret (i 1))) (block b2 () (ret (i 2))) (block b3 () (ret (i 3))) (block b4 () (ret (i 4))) (block bdef () (ret (i 9)))))")
+         (src-d "(air-module swd (func f ((x i64)) -> (i64) (block entry ((x i64)) (switch x ((i 0) b0) ((i 1) b1) ((i 2) b2) ((i 3) b3) ((i 4) b4) (default bdef))) (block b0 () (ret (i 0))) (block b1 () (ret (i 1))) (block b2 () (ret (i 2))) (block b3 () (ret (i 3))) (block b4 () (ret (i 4))) (block bdef () (ret (i 9)))))")
+         (src-s "(air-module sws (func f ((x i64)) -> (i64) (block entry ((x i64)) (switch x ((i 10) b0) ((i 11) b1) ((i 12) b2) ((i 13) b3) ((i 14) b4) (default bdef))) (block b0 () (switch x ((i 20) b5) ((i 21) b6) ((i 22) b7) ((i 23) b8) ((i 24) b9) (default bdef))) (block b1 () (ret (i 1))) (block b2 () (ret (i 2))) (block b3 () (ret (i 3))) (block b4 () (ret (i 4))) (block b5 () (ret (i 5))) (block b6 () (ret (i 6))) (block b7 () (ret (i 7))) (block b8 () (ret (i 8))) (block b9 () (ret (i 9))) (block bdef () (ret (i 99)))))")
+         (src-dn "(air-module swdn (func f ((x i64)) -> (i64) (block entry ((x i64)) (switch x ((i 10) b0) ((i 11) b1) ((i 12) b2) ((i 13) b3) ((i 14) b4) (default bdef))) (block b0 () (switch x ((i 20) b1) ((i 21) b2) ((i 22) b3) ((i 23) b4) ((i 24) b5) (default bdef))) (block b1 () (ret (i 1))) (block b2 () (ret (i 2))) (block b3 () (ret (i 3))) (block b4 () (ret (i 4))) (block b5 () (ret (i 5))) (block bdef () (ret (i 99)))))")
+         (f1 (car (xa-air-mod-funcs (cdr (xa-air-parse-str src-1)))))
+         (fd (car (xa-air-mod-funcs (cdr (xa-air-parse-str src-d)))))
+         (fs (car (xa-air-mod-funcs (cdr (xa-air-parse-str src-s)))))
+         (fdn (car (xa-air-mod-funcs (cdr (xa-air-parse-str src-dn)))))
+         (mk-ra (lambda (ivs bsp)
+                  (vec nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil
+                    (vec nil ivs nil nil nil nil nil bsp))))
+         (iv8 (vec 1 0 0 8))
+         (iv9 (vec 1 0 0 9))
+         (lm (put (put (map) 0 "rcx") 1 "rax"))
+         (vm (put (map) "x" 0))
+         (bsp1 (put (map) 0 (cons 0 10)))
+         (m-e8 (xa-be-x64-sw-live-map f1 (mk-ra (list iv8) bsp1) lm vm fr))
+         (m-e9 (xa-be-x64-sw-live-map f1 (mk-ra (list iv9) bsp1) lm vm fr))
+         (m-dir (xa-be-x64-sw-live-map fd (mk-ra (list iv9) bsp1) lm vm fr))
+         (bsp2 (put (put (map) 0 (cons 0 10)) 1 (cons 10 20)))
+         (lm6 (put (put (put (put (put (put (map) 0 "rcx") 1 "rax") 2 "rdx") 3 "r8") 4 "r9") 5 "r10"))
+         (m-sp (xa-be-x64-sw-live-map fs
+                 (mk-ra (list iv9 (vec 0 0 10 19) (vec 2 0 0 9) (vec 3 0 0 19) (vec 4 0 10 19) (vec 5 0 0 9)) bsp2)
+                 lm6 vm fr))
+         (p512-dn (xa-be-x64-sw-mk-colive 512 "rax" nil (put (map) 0 "rbx")))
+         (m-dn (xa-be-x64-sw-live-map fdn (mk-ra (car p512-dn) bsp2) (cdr p512-dn) vm fr))
+         (map-ok (and (equal m-e8 '(0 . 0))
+                      (equal m-e9 '(0 . 1))
+                      (null m-dir)
+                      (pairp m-sp) (eq (car m-sp) 'sp) (i64-vecp (cdr m-sp))
+                      (fx= (i64-vec-len (cdr m-sp)) 4)
+                      (fx= (i64-vec-ref (cdr m-sp) 2) 1285)
+                      (fx= (i64-vec-ref (cdr m-sp) 3) 770)
+                      (equal (xa-be-x64-switch-jtbl-pick-temp 0 fs (mk-ctx m-sp)) '(1))
+                      (equal (xa-be-x64-switch-jtbl-pick-temp 1 fs (mk-ctx m-sp)) '(0))
+                      (i64-vecp m-dn) (fx= (i64-vec-len m-dn) 8)
+                      (fx= (i64-vec-ref m-dn 0) 1) (fx= (i64-vec-ref m-dn 1) 0)
+                      (fx= (i64-vec-ref m-dn 2) -1) (fx= (i64-vec-ref m-dn 7) -1)))
+         (iv-hole (vec 1 0 0 20 nil nil nil nil nil nil nil nil nil nil '((0 . 3) (12 . 20))))
+         (bsp13 (put (map) 0 (cons 0 13)))
+         (bsp-h2 (put (put (map) 0 (cons 0 10)) 1 (cons 10 13)))
+         (m-h2 (xa-be-x64-sw-live-map fs (mk-ra (list iv-hole) bsp-h2) lm vm fr))
+         (hole-ok (and (equal (xa-be-x64-sw-live-map f1 (mk-ra (list iv-hole) bsp1) lm vm fr) '(0 . 0))
+                       (equal (xa-be-x64-sw-live-map f1 (mk-ra (list iv-hole) bsp13) lm vm fr) '(0 . 1))
+                       (pairp m-h2) (eq (car m-h2) 'sp) (i64-vecp (cdr m-h2))
+                       (fx= (i64-vec-ref (cdr m-h2) 2) 0) (fx= (i64-vec-ref (cdr m-h2) 3) 1)))
+         (colive-ok (and (xa-be-x64-sw-colive-512-ok-p fs bsp2 vm fr "rax" 1)
+                         (xa-be-x64-sw-colive-512-ok-p fs bsp2 vm fr "rcx" 2)
+                         (xa-be-x64-sw-colive-512-ok-p fs bsp2 vm fr "rdx" 4)
+                         (xa-be-x64-sw-colive-512-ok-p fs bsp2 vm fr "r8" 256)
+                         (xa-be-x64-sw-colive-512-ok-p fs bsp2 vm fr "r9" 512)
+                         (xa-be-x64-sw-colive-512-ok-p fs bsp2 vm fr "r10" 1024)
+                         (xa-be-x64-sw-bkt-extra-ok-p fs bsp2 vm fr)))
+         (src-e2e
+           (cat "(air-module sw512 (attrs privileged) (func f512 ((x i64) (y i64)) -> (i64) (attrs (effects) (caps)) (block entry ((x i64) (y i64)) (= (u i64) (l.add x y)) (= (v val) (l.val.from.i64 u)) "
+             (cat (xa-be-x64-sw-e2e-bits 0 512 nil)
+               (cat " (switch x ((i 10) b0) ((i 11) b1) ((i 12) b2) ((i 13) b3) ((i 14) b4) (default bdef))) (block b0 () (switch x ((i 20) b5) ((i 21) b6) ((i 22) b7) ((i 23) b8) ((i 24) b9) (default bdef))) (block b1 () (ret y)) (block b2 () (ret (i 2))) (block b3 () (ret (i 3))) (block b4 () (ret (i 4))) (block b5 () (ret (i 5))) (block b6 () (ret (i 6))) (block b7 () (ret (i 7))) (block b8 () (ret (i 8))) (block b9 () (ret (i 9))) (block bdef () "
+                 (cat (xa-be-x64-sw-e2e-adds 1 512 nil) " (= (r i64) (l.add s511 y)) (ret r))))")))))
+         (mod-e2e (cdr (xa-air-parse-str src-e2e)))
+         (vr-e2e (xa-air-verify-mod-opts mod-e2e t))
+         (fn-e2e (car (xa-air-mod-funcs mod-e2e)))
+         (tgt-e2e (xa-air-ra-target-x64))
+         (mir-e2e (xa-be-x64-build-mir fn-e2e tgt-e2e))
+         (ra-e2e (xa-air-ra-allocate (nth 0 mir-e2e) tgt-e2e))
+         (lm-e2e (xa-air-ra-res-loc-map ra-e2e))
+         (vm-e2e (nth 1 mir-e2e))
+         (fr-e2e (xa-be-x64-build-frame-opts fn-e2e (nth 0 mir-e2e) ra-e2e (nth 2 mir-e2e) nil))
+         (swm-e2e (xa-be-x64-sw-live-map fn-e2e ra-e2e lm-e2e vm-e2e fr-e2e))
+         (g-e2e (xa-be-x64-op-gpr-id (xa-be-x64-vreg-loc "a0" lm-e2e vm-e2e fr-e2e)))
+         (ctx-e2e (vec nil nil nil nil fr-e2e nil nil nil nil nil nil nil nil nil nil nil nil swm-e2e))
+         (p0-e2e (xa-be-x64-switch-jtbl-pick-temp 0 fn-e2e ctx-e2e))
+         (p1-e2e (xa-be-x64-switch-jtbl-pick-temp 1 fn-e2e ctx-e2e))
+         (cf-e2e (if (car vr-e2e)
+                   (xa-be-x64-compile-fn fn-e2e (put (map) "f512" (list "xfn_f512" "xclo_f512" 2)) (map) (xa-cmod-new) nil)
+                   (cons 'err "verify")))
+         (e2e-ok (and (car vr-e2e)
+                      (or (fx= g-e2e 0) (fx= g-e2e 1) (fx= g-e2e 2) (fx= g-e2e 8) (fx= g-e2e 9) (fx= g-e2e 10))
+                      (fx>= (xa-be-x64-sw-cnt-gpr (xa-air-ra-ivinfo-ivs (xa-air-ra-res-ivinfo ra-e2e))
+                              (at fr-e2e 25) lm-e2e g-e2e 0)
+                        512)
+                      (pairp swm-e2e) (eq (car swm-e2e) 'sp) (i64-vecp (cdr swm-e2e))
+                      (not (fx= (fxand (i64-vec-ref (cdr swm-e2e) 2) (fxshl 1 g-e2e)) 0))
+                      (not (fx= (fxand (i64-vec-ref (cdr swm-e2e) 3) (fxshl 1 g-e2e)) 0))
+                      (not (equal p0-e2e (cons g-e2e nil)))
+                      (not (equal p1-e2e (cons g-e2e nil)))
+                      (not (xa-air-err-p cf-e2e))
+                      (car (xa-be-x64-check-ir (nth 0 (cdr cf-e2e)) nil 0))))
+         (cap-ok (xa-be-x64-sw-cap-ok-p
+                   '(("0" . 1) ("abc" . 1) ("-1" . 1) ("1" . 1) ("2" . 2) ("4" . 4) ("5" . 0)
+                     ("000000000000000000002" . 2) ("1152921504606846975" . 0) ("1152921504606846976" . 0)
+                     ("11529215046068469750" . 1) ("999999999999999999" . 0) ("9999999999999999999" . 1)
+                     ("9223372036854775807" . 0) ("9223372036854775808" . 1)))))
+    (if (and sp-ok map-ok hole-ok colive-ok e2e-ok cap-ok)
+      t
+      (error (cat "x64 selftest: sw-live-map: "
+               (str (list sp-ok map-ok hole-ok colive-ok e2e-ok cap-ok m-e8 m-e9 m-dir m-sp g-e2e p0-e2e p1-e2e)))))))
