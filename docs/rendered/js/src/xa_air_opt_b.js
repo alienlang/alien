@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 201 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 200 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -6150,16 +6150,6 @@ function xaAirOptLLutEmitConds(gs, am, ms, accOk, fx_2) {
       const cb = xaAirOptLoopEmit(tail(ad), "lut_c", "b1", "l.ne", [head(ad), [sym("imm-i"), 0n]], fx_2);
       return xaAirOptLLutEmitConds(tail(gs), am, tail(cb), head(cb), fx_2);
     }
-  }
-}
-
-/** Clears `lb1` across GC/arena barriers in `xa-air-opt-gvn-insts`, otherwise returns `lb1` unchanged. */
-function xaAirOptGvnLb1Next(op, attrs, lb1) {
-  if (((al_len(lb1) === 0n) ||
-    ((!(al_equal(op, "h.arena.exit"))) && (!(al_truthy(xaAirOptGvnBarrierP(op, attrs))))))) {
-    return lb1;
-  } else {
-    return new Map();
   }
 }
 
