@@ -868,24 +868,33 @@
         (let ((rt (init-rt-of sup (car reqs))))
           (and (not (null rt)) (fx= (svcrt-state rt) 2) (fx> (svcrt-ready-at-ms rt) 0) (deps-ready-p sup (cdr reqs))))))
 
-  ;; Next STOPPED service in start-order whose requires are all READY and whose ERR_LIMIT retry timer (if any) is due.
+  ;; True when every required dom in reqs is READY (state == 2) with ready-at-ms > 0 via O(1) map lookup.
+  (def- deps-ready-map-p ((rm (map i64 SvcRt)) (reqs (list i64))) -> bool
+    (or (null reqs)
+        (let ((rt (get-or rm (car reqs) nil)))
+          (and (not (null rt)) (fx= (svcrt-state rt) 2) (fx> (svcrt-ready-at-ms rt) 0) (deps-ready-map-p rm (cdr reqs))))))
+
+  ;; Next STOPPED service in start-order whose requires are all READY and whose ERR_LIMIT retry timer (if any) is due in O(V + E).
   (def init-next-startable-at ((sup InitSup) (now-ms i64)) -> i64
     (if (or (initsup-stopping sup) (initsup-failed-system sup)) -1
-      (find-startable sup (initsup-start-order sup) now-ms)))
+      (let ((ord (initsup-start-order sup)))
+        (if (null ord) -1
+          (find-startable (build-rt-map (initsup-rts sup) (map))
+                          (build-svc-map (initplan-svcs (initsup-plan sup)) (map)) ord now-ms)))))
 
   ;; Next STOPPED service in start-order whose requires are all READY and has no pending retry delay.
   (def init-next-startable ((sup InitSup)) -> i64
     (init-next-startable-at sup 0))
 
-  ;; Walk start-order for the first startable STOPPED service (excludes deliberately stopped services).
-  (def- find-startable ((sup InitSup) (ord (list i64)) (now-ms i64)) -> i64
+  ;; Walk start-order for the first startable STOPPED service in O(V + E) using prebuilt SvcRt and InitSvc maps.
+  (def- find-startable ((rm (map i64 SvcRt)) (smap (map i64 InitSvc)) (ord (list i64)) (now-ms i64)) -> i64
     (if (null ord) -1
-      (let* ((d (car ord)) (rt (init-rt-of sup d)) (sv (init-svc-of (initplan-svcs (initsup-plan sup)) d)))
+      (let* ((d (car ord)) (rt (get-or rm d nil)) (sv (get-or smap d nil)))
         (if (and (not (null rt)) (not (null sv)) (fx= (svcrt-state rt) 0) (svcrt-start-eligible rt)
                  (or (fx= (svcrt-backoff-until-ms rt) 0) (fx>= now-ms (svcrt-backoff-until-ms rt)))
-                 (deps-ready-p sup (initsvc-requires sv)))
+                 (deps-ready-map-p rm (initsvc-requires sv)))
             d
-          (find-startable sup (cdr ord) now-ms)))))
+          (find-startable rm smap (cdr ord) now-ms)))))
 
   ;; Transition a start-eligible STOPPED service to STARTING via Root 16 once dependencies are READY.
   (def init-mark-starting ((sup InitSup) (dom i64) (inst i64) (gen i64) (now-ms i64)) -> (res/Result InitSup str)
@@ -986,23 +995,24 @@
                                (initsup-meas sup) (initsup-stopping sup) (initsup-failed-system sup)
                                (initsup-notices sup) (initsup-next-conf-id sup))))))))
 
-  ;; Scan all services for ready_deadline_ms or watchdog_ms expiry at now-ms; returns (dom-id . exit-kind) list.
+  ;; Scan all services for ready_deadline_ms or watchdog_ms expiry at now-ms in O(V); returns (dom-id . exit-kind) list.
   (def init-check-timeouts ((sup InitSup) (now-ms i64)) -> (list (pair i64 i64))
-    (timeout-scan (initplan-svcs (initsup-plan sup)) (initsup-rts sup) now-ms nil))
+    (let ((svcs (initplan-svcs (initsup-plan sup))))
+      (if (null svcs) nil (timeout-scan svcs (build-rt-map (initsup-rts sup) (map)) now-ms nil))))
 
-  ;; Timeout scanner loop.
-  (def- timeout-scan ((svcs (list InitSvc)) (rts (list SvcRt)) (now i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  ;; O(V) map-backed timeout scanner loop.
+  (def- timeout-scan ((svcs (list InitSvc)) (rm (map i64 SvcRt)) (now i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
     (if (null svcs) (reverse acc)
-      (let* ((sv (car svcs)) (d (initsvc-dom-id sv)) (rt (rt-find rts d)))
+      (let* ((sv (car svcs)) (d (initsvc-dom-id sv)) (rt (get-or rm d nil)))
         (cond
-          ((null rt) (timeout-scan (cdr svcs) rts now acc))
+          ((null rt) (timeout-scan (cdr svcs) rm now acc))
           ((and (or (fx= (svcrt-state rt) 1) (and (fx= (svcrt-state rt) 2) (fx= (svcrt-ready-at-ms rt) 0)))
                 (fx> (fx- now (svcrt-start-ms rt)) (initsvc-ready-deadline-ms sv)))
-           (timeout-scan (cdr svcs) rts now (cons (cons d 2) acc)))
+           (timeout-scan (cdr svcs) rm now (cons (cons d 2) acc)))
           ((and (fx= (svcrt-state rt) 2) (fx> (initsvc-watchdog-ms sv) 0)
                 (fx> (fx- now (svcrt-last-hb-ms rt)) (initsvc-watchdog-ms sv)))
-           (timeout-scan (cdr svcs) rts now (cons (cons d 3) acc)))
-          (t (timeout-scan (cdr svcs) rts now acc))))))
+           (timeout-scan (cdr svcs) rm now (cons (cons d 3) acc)))
+          (t (timeout-scan (cdr svcs) rm now acc))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. Dependency generation invalidation, exits, KFAILED & backoff
@@ -1492,24 +1502,25 @@
                                 (initsup-next-conf-id sup))))
              (res/Ok (advance-stop-wave s1 now-ms)))))))
 
-  ;; Mark any STOPPING service past its stop deadline as kill-pending, advancing stop-now-ms; returns (sup' . kill-doms).
+  ;; Mark any STOPPING service past its stop deadline as kill-pending in O(V), advancing stop-now-ms; returns (sup' . kill-doms).
   (def init-step-stop-deadlines ((sup InitSup) (now-ms i64)) -> (pair InitSup (list i64))
     (let* ((eff (if (and (fx>= now-ms 1) (fx<= now-ms 4503599627370495)) now-ms 0))
-           (r (scan-kill-pending (initsup-rts sup) eff nil nil (initsup-notices sup)))
+           (r (scan-kill-pending (initsup-rts sup) eff nil nil nil))
            (sn0 (initsup-stop-now-ms sup)) (sn (if (fx> eff sn0) eff sn0)))
       (cons (make-initsup (initsup-plan sup) (initsup-boot-index sup) (initsup-boot-nonce sup) (initsup-choice sup)
                           (initsup-aosu1 sup) (initsup-handoff-ms sup) (initsup-c3-state sup) (initsup-reset-ran sup)
                           (initsup-reset-digest sup) (initsup-trial sup) (car (car r)) (initsup-start-order sup)
                           (initsup-health-set sup) (initsup-ready-since sup) (initsup-exits-since sup)
                           (initsup-meas sup) (initsup-stopping sup) (initsup-stop-dl-map sup)
-                          (initsup-stop-default-dl sup) sn (initsup-failed-system sup) (cdr r)
+                          (initsup-stop-default-dl sup) sn (initsup-failed-system sup)
+                          (append-rev-notices (initsup-notices sup) (cdr r))
                           (initsup-next-conf-id sup))
             (cdr (car r)))))
 
-  ;; Scan SvcRt rows for expired stop deadlines.
+  ;; Scan SvcRt rows for expired stop deadlines in O(V), accumulating new notices in reverse.
   (def- scan-kill-pending ((rts (list SvcRt)) (now i64) (acc (list SvcRt)) (kills (list i64))
-                           (ns (list InitNotice))) -> (pair (pair (list SvcRt) (list i64)) (list InitNotice))
-    (if (null rts) (cons (cons (reverse acc) (reverse kills)) ns)
+                           (rev-ns (list InitNotice))) -> (pair (pair (list SvcRt) (list i64)) (list InitNotice))
+    (if (null rts) (cons (cons (reverse acc) (reverse kills)) rev-ns)
       (let ((rt (car rts)))
         (if (and (fx= (svcrt-state rt) 6) (not (svcrt-kill-pending rt)) (not (svcrt-unprepared-resv rt))
                  (fx> (svcrt-stop-deadline-ms rt) 0) (fx>= now (svcrt-stop-deadline-ms rt)))
@@ -1519,8 +1530,8 @@
                                    (svcrt-stop-deadline-ms rt) t nil nil))
                   (nt (make-initnotice "kill-pending" (svcrt-dom-id rt) (svcrt-dom-id rt)
                                        (svcrt-inst-id rt) (svcrt-gen rt) "stop deadline exceeded")))
-              (scan-kill-pending (cdr rts) now (cons rt1 acc) (cons (svcrt-dom-id rt) kills) (append ns (list nt))))
-          (scan-kill-pending (cdr rts) now (cons rt acc) kills ns)))))
+              (scan-kill-pending (cdr rts) now (cons rt1 acc) (cons (svcrt-dom-id rt) kills) (cons nt rev-ns)))
+          (scan-kill-pending (cdr rts) now (cons rt acc) kills rev-ns)))))
 
   ;; True when every service is in STOPPED (0), QUARANTINED (4), or FAILED (5) (no active/stopping/backoff).
   (def init-all-stopped-p ((sup InitSup)) -> bool

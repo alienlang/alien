@@ -2431,6 +2431,15 @@
     ((fx<= (car xs) prev) nil)
     (t (asc-len-p (cdr xs) (car xs) (fx+ cnt 1) expected))))
 
+;; Build n SvcRt rows: either READY (with last STOPPED when running-p) or STOPPING (deadline 500).
+(def- mk-scale-rts ((i i64) (n i64) (running-p bool) (acc (list ini/SvcRt))) -> (list ini/SvcRt)
+  (if (fx>= i n) (reverse acc)
+    (let* ((d (fx+ 10 i))
+           (st (if running-p (if (fx= i (fx- n 1)) 0 2) 6))
+           (rt (ini/make-svcrt d st 1 1 1 (if (fx= st 2) 100 0) 100 100 0 0 0 0 nil 0 0 0 0
+                               (if (fx= st 6) 500 0) nil t nil)))
+      (mk-scale-rts (fx+ i 1) n running-p (cons rt acc)))))
+
 ;; Start and mark READY every service in ord sequentially.
 (def- start-all-scale ((sup ini/InitSup) (ord (list i64)) (t0 i64)) -> ini/InitSup
   (if (null ord) sup
@@ -2468,12 +2477,59 @@
                       (fx= (ini/svcrt-state (must-rt sup-c3 11)) 0)
                       (fx= (ini/svcrt-state (must-rt sup-c3 10)) 6)))
          (pol-big (bc/make-initpolicy (mk-scale-specs 0 800 20 nil) 1000 0 0 0 nil nil nil nil))
-         (cl-big (bp/bpk-premount-closure pol-big (list 809))))
+         (cl-big (bp/bpk-premount-closure pol-big (list 809)))
+         ;; O(V+E)/O(V) parity & scale pins for init-next-startable-at, init-check-timeouts, and init-step-stop-deadlines.
+         (rts-last (mk-scale-rts 0 512 t nil))
+         (sup-st0 (res/ok-val (ini/init-sup-new (ini/make-initplan (mk-scale-svcs 0 512 1 nil) 1000 5000 t t nil nil 0)
+                                                1 "" 0 z32 100 z32 0 0 "" 0)))
+         (sup-st1 (ini/make-initsup (ini/initsup-plan sup-st0) 1 "" 0 z32 100 0 0 "" 0 rts-last
+                                    (ini/initsup-start-order sup-st0) (ini/initsup-health-set sup-st0)
+                                    0 0 (ini/initsup-meas sup-st0) nil (map) 500 0 nil nil 1))
+         (start-ok (and (fx= (ini/init-next-startable-at sup-st1 200) 521)
+                        (fx= (ini/init-next-startable (res/ok-val sup-big-r)) 10)
+                        ;; M1/M2/M3: invalidated READY (ready-at-ms=0), unready dep, and active backoff timer block startable!
+                        (let* ((sv2 (list (ini/make-initsvc 10 "a" "app.a" 1 0 0 3 60000 100 1000 5000 0 63 16 16 nil)
+                                          (ini/make-initsvc 11 "b" "app.b" 1 0 0 3 60000 100 1000 5000 5000 63 16 16 (list 10))))
+                               (pl2 (ini/make-initplan sv2 1000 5000 t t nil nil 0))
+                               (sb0 (res/ok-val (ini/init-sup-new pl2 1 "" 0 z32 100 z32 0 0 "" 0)))
+                               (mk-s (lambda ((r0 ini/SvcRt) (r1 ini/SvcRt)) -> ini/InitSup
+                                       (ini/make-initsup pl2 1 "" 0 z32 100 0 0 "" 0 (list r0 r1) (list 10 11) nil
+                                                         0 0 (ini/initsup-meas sb0) nil (map) 500 0 nil nil 1)))
+                               (r-inv (ini/make-svcrt 10 2 1 1 1 0 100 100 0 0 0 0 nil 0 0 0 0 0 nil t nil))
+                               (r-rdy (ini/make-svcrt 10 2 1 1 1 100 100 100 0 0 0 0 nil 0 0 0 0 0 nil t nil))
+                               (r-st1 (ini/make-svcrt 10 1 1 1 1 0 100 100 0 0 0 0 nil 0 0 0 0 0 nil t nil))
+                               (r-stp (ini/make-svcrt 11 0 0 0 1 0 0 0 0 0 0 0 nil 0 0 0 0 0 nil t nil))
+                               (r-bko (ini/make-svcrt 11 0 0 0 1 0 0 0 900 0 0 0 nil 0 0 0 0 0 nil t nil))
+                               (s-inv (funcall mk-s r-inv r-stp))
+                               (s-dep (funcall mk-s r-st1 r-stp))
+                               (s-bko (funcall mk-s r-rdy r-bko))
+                               ;; M4/M5: watchdog=0 must not fire on READY, and ready-deadline exact boundary (now-start == dl) must not fire!
+                               (s-w0 (funcall mk-s r-rdy (ini/make-svcrt 11 1 1 1 1 0 100 100 0 0 0 0 nil 0 0 0 0 0 nil t nil))))
+                          (and (fx= (ini/init-next-startable-at s-inv 200) -1)
+                               (fx= (ini/init-next-startable-at s-dep 200) -1)
+                               (fx= (ini/init-next-startable-at s-bko 500) -1)
+                               (fx= (ini/init-next-startable-at s-bko 900) 11)
+                               (null (ini/init-check-timeouts s-w0 5100))
+                               (fx= (len (ini/init-check-timeouts s-w0 5101)) 1)))))
+         (touts-512 (ini/init-check-timeouts sup-st1 10000))
+         (tout-ok (and (fx= (len touts-512) 511) (fx= (car (car touts-512)) 10) (fx= (cdr (car touts-512)) 3)))
+         (sup-dl0 (ini/make-initsup (ini/initsup-plan sup-st0) 1 "" 0 z32 100 0 0 "" 0 (mk-scale-rts 0 512 nil nil)
+                                    (ini/initsup-start-order sup-st0) (ini/initsup-health-set sup-st0)
+                                    0 0 (ini/initsup-meas sup-st0) t (map) 500 100 nil
+                                    (list (ini/make-initnotice "prior" 10 10 1 1 "kept")) 1))
+         (dl-r (ini/init-step-stop-deadlines sup-dl0 1000))
+         (dl-ns (ini/initsup-notices (car dl-r)))
+         (dl-ok (and (asc-len-p (cdr dl-r) -1 0 512) (fx= (len dl-ns) 513)
+                     (equal (ini/initnotice-kind (car dl-ns)) "prior")
+                     (fx= (ini/initnotice-dom-id (car (cdr dl-ns))) 10)
+                     (fx= (ini/initnotice-dom-id (car (reverse dl-ns))) 521))))
     (and (chk (and (res/ok-p sup-big-r) (asc-len-p hs-big -1 0 1200) (fx= (len hd-big) 32) (fx= (len hg-big) 32))
               "I8o: os_init 1200-service/24000-edge health-set & digests run in O(V+E+V log V)" t)
          (chk stp-ok "I8o: os_init 350-service stop-wave runs in O(V+E) with exact reverse-topo gating" t)
          (chk cas-ok "I8o: os_init stop-wave BACKOFF->STOPPED cascades to unblock prerequisite in same wave" t)
-         (chk (fx= (len cl-big) 800) "I8o: os_boot_policy bpk-premount-closure 800-node/16000-edge DAG runs in O(V+E)" t))))
+         (chk (fx= (len cl-big) 800) "I8o: os_boot_policy bpk-premount-closure 800-node/16000-edge DAG runs in O(V+E)" t)
+         (chk (and start-ok tout-ok dl-ok)
+              "I8o: os_init 512-svc next-startable/check-timeouts/step-stop-deadlines O(V+E)/O(V) parity & ordering" t))))
 
 ;; I8p: Boot policy update_grant_id range & AOSD1 resident budget overflow/forged-cert guards.
 (def- test-i8p-policy-and-budget-guards () -> bool !io
