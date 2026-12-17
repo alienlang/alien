@@ -1021,17 +1021,18 @@ Overall across `43` cells (`3.0%` tie rule; faster in raw latency on all `43/43`
     - **Cross-version PyTorch `2.17` nightly ties:** `1.0224x-1.0295x` faster in raw latency on `infer_f32_b8`, `infer_f32_b32`, `train_f32_b32`, and `train_f32_b64` (within the `3%` tie band).
     - **Retained baselines:** BF16 PyTorch `2.17` nightly, JAX `0.12.1`, and ONNXRuntime `1.32.0` baselines are retained from the prior A100 capture.
   - Single-GPU A100-80GB Pure-Alien Conv / SDPA / RoPE / Pad & `LT_GEMM_ACC` (`31` PTX kernels, matched `K=10` CUDA Graphs vs PyTorch `2.8.0+cu128` `torch.compile max-autotune-no-cudagraphs` + auto-SDPA, strict IEEE FP32; [`results_a100_pr1_ops.json`](../bench/ml/results_a100_pr1_ops.json)):
-    - **Geomean vs PyTorch best:** `1.266x`.
-    - **Geomean vs PyTorch eager CG:** `1.710x`.
-    - **Peak speedup:** `5.145x` on `conv2d_patch_bf16`.
-    - **Wins (3% tie rule):** `17` of `24` cells (`>= 1.03x`).
-    - **Ties (3% tie rule):** `6` of `24` cells (`0.97x-1.03x`; both Pad-1D cells match the live HBM2e `cudaMemcpyAsync` D2D floor).
-    - **Raw latency wins:** `21/24` cells faster than PyTorch best.
-    - **Active WIP (`< 0.97x`):** `1` of `24` cells (`sdpa_causal_f32` at `0.966x`, strict IEEE FP32).
+    - **Geomean vs PyTorch best:** `1.252x`.
+    - **Geomean vs PyTorch eager CG:** `1.694x`.
+    - **Peak speedup:** `5.043x` on `conv2d_patch_bf16`.
+    - **Wins (3% tie rule):** `16/24` cells (`>= 1.03x`).
+    - **Ties (3% tie rule):** `8/24` cells (`0.97x-1.03x`; both Pad-1D cells match the live HBM2e `cudaMemcpyAsync` D2D floor).
+    - **Strict IEEE FP32 SDPA:** `sdpa_causal_f32` reaches `0.988x` (`0` `.approx`/`.ftz`/`.tf32`).
+    - **Raw latency wins:** `20/24` cells faster than PyTorch best.
+    - **Active WIP (`< 0.97x`):** `0/24` cells (`24/24` win-or-tie).
     - **Parity:** `24/24` strict float64 parity (`active_handles == 0`).
     - **5-arch PTX hygiene:** `155/155` `ptxas -v` (`0` spills/`0` stack/`0` warnings).
     - **Sanitizers:** `3/3` `compute-sanitizer` (`0/0/0`).
-    - **Edge repros:** `25/25` live GPU 0 edge repros.
+    - **Edge repros:** `29/29` live GPU 0 edge repros.
 - **4xA100-80GB TP4 Llama-3.3-70B Online RL (Zero-Copy DPO/GRPO & Long-CoT Reasoning RL):**
   - DPO & GRPO ([`results_msl_4gpu_70b_grpo_oss.json`](../bench/ml/results_msl_4gpu_70b_grpo_oss.json)): precision-matched BF16+LoRA vs PyTorch BF16+LoRA (no activation checkpointing, full TP4 LoRA AllReduce & full-vocab argmax) wins all 5 configs (**0** PyTorch wins) with **1.59x** avg GRPO speedup (`1.52x-1.63x`), **1.53x** 5-cell avg (**1.43x-1.47x** DPO), and **1.45x** lower peak VRAM (`52.70` vs `76.65 GiB/GPU`; model VRAM `35.59` vs `34.60 GiB`, `0.97x`); companion AWQ W4A16 QLoRA mode delivers **1.73x** avg GRPO (`1.63x-1.80x`) and **1.42x-1.46x** DPO at **2.81x** less model VRAM (`12.30 GiB/GPU`).
   - Long-CoT Reasoning RL ([`results_msl_4gpu_70b_reasoning_rl_oss.json`](../bench/ml/results_msl_4gpu_70b_reasoning_rl_oss.json)): **1.52x** avg speedup (**1.63x** peak, **1.78x** rollout) across all 4 configs at **2.79x** less VRAM (**0** PyTorch wins).
