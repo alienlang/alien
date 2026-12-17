@@ -985,9 +985,13 @@
                (send (h3qpackblk-reply w) (H3DecReply (h3qpackblk-tag w) nil 512))
                (h3-qpack-unblock c dec-sid dt (cdr ws) keep dack))))))))
 
-  ;; Maximum bytes buffered for one incomplete QPACK encoder stream instruction (active cap + header overhead).
+  ;; Maximum wire bytes buffered for one incomplete QPACK encoder stream instruction: accounts for RFC 7541
+  ;; Appendix B Huffman expansion (up to 30 bits/byte + 7 pad bits per string) across name and value plus framing.
   (def- h3-qpack-enc-cap ((dt qp/QpackTable)) -> i64
-    (fx+ (qp/qpacktable-cap dt) 32))
+    (let ((cap (qp/qpacktable-cap dt)))
+      (if (fx< cap 32)
+        32
+        (fx+ (fx/ (fx+ (fx* (fx- cap 32) 30) 14) 8) 32))))
 
   ;; Store residual encoder stream bytes into an H3QpackEncState, computing the next byte target or error 513.
   (def- h3-qpack-enc-store ((dt qp/QpackTable) (rest str)) -> H3QpackEncState

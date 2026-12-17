@@ -29,6 +29,7 @@
     RPC-UNAUTHENTICATED RPC-SCHEMA-MISMATCH
     rpc-code-valid-p rpc-code-name rpc-code-to-http
     ascii-lower ascii-tchar-p trim-ows valid-header-name-p valid-header-val-p valid-media-type-p forbidden-html-mime-p
+    valid-ipv6-lit-p
     req-header-get req-headers-all req-param-get req-query-get
     validate-resp-headers validate-asset-resp-headers resp-empty resp-text resp-json resp-bytes resp-html resp-html-safe resp-asset-id resp-raw-html-unsafe
     resp-with-header resp-add-header resp-status-bodyless-p resp-status-final-p
@@ -782,6 +783,63 @@
     (if (null hints)
       (reverse acc)
       (hint-pairs-loop (cdr hints) (cons (cons (EARLY-HINT-FIELD) (earlyhint-link (car hints))) acc))))
+
+  ;; True iff byte b is an ASCII hex digit [0-9A-Fa-f].
+  (def- ipv6-hex-p ((b i64)) -> bool
+    (let ((lc (fxor b 32)))
+      (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= lc 97) (fx<= lc 102)))))
+
+  ;; Single-pass strict RFC 3986 IPv4 dotted-quad validator over s[i..end) (4 octets 0..255, no leading zeros).
+  (def- ipv4-quad-scan ((s str) (i i64) (end i64) (left i64) (octet i64) (size i64)) -> bool
+    (if (fx= i end)
+      (and (fx= left 1) (fx> size 0))
+      (let* ((b (byte s i))
+             (d (fx- b 48)))
+        (cond
+          ((fx= b 46) (and (fx> left 1) (fx> size 0) (ipv4-quad-scan s (fx+ i 1) end (fx- left 1) 0 0)))
+          ((or (fx< d 0) (fx> d 9) (fx= size 3) (and (fx> size 0) (fx= octet 0))) nil)
+          (t
+           (let ((v (fx+ (fx* octet 10) d)))
+             (and (fx<= v 255) (ipv4-quad-scan s (fx+ i 1) end left v (fx+ size 1)))))))))
+
+  ;; Single-pass strict RFC 3986 Section 3.2.2 IPv6 address scanner over s[start..hi).
+  (def- ipv6-lit-scan ((s str) (start i64) (i i64) (hi i64) (sz i64) (n i64) (has-gap bool)) -> bool
+    (if (fx= i hi)
+      (cond
+        ((fx= sz 0) nil)
+        (has-gap (fx< (fx+ n 1) 8))
+        (t (fx= (fx+ n 1) 8)))
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 58)
+           (cond
+             ((or (fx= sz 0) (fx= (fx+ i 1) hi)) nil)
+             ((fx= (byte s (fx+ i 1)) 58)
+              (if has-gap
+                nil
+                (let ((next (fx+ i 2)) (n2 (fx+ n 1)))
+                  (cond
+                    ((fx= next hi) (fx< n2 8))
+                    ((fx>= n2 8) nil)
+                    (t (ipv6-lit-scan s next next hi 0 n2 t))))))
+             (t
+              (let ((next (fx+ i 1)) (n2 (fx+ n 1)))
+                (if (fx>= n2 8) nil (ipv6-lit-scan s next next hi 0 n2 has-gap))))))
+          ((fx= b 46)
+           (and (fx<= n 6) (ipv4-quad-scan s start hi 4 0 0)
+                (if has-gap (fx< (fx+ n 2) 8) (fx= (fx+ n 2) 8))))
+          ((fx= sz 4) nil)
+          ((ipv6-hex-p b) (ipv6-lit-scan s start (fx+ i 1) hi (fx+ sz 1) n has-gap))
+          (t nil)))))
+
+  ;; True iff s[lo..hi) is a strictly valid unbracketed RFC 3986 IPv6 address literal (no zone IDs, <= 8 groups).
+  (def valid-ipv6-lit-p ((s str) (lo i64) (hi i64)) -> bool
+    (let ((n (fx- hi lo)))
+      (and (fx>= lo 0) (fx<= hi (len s)) (fx>= n 2) (fx<= n 45)
+           (if (fx= (byte s lo) 58)
+             (and (fx= (byte s (fx+ lo 1)) 58)
+                  (or (fx= n 2) (ipv6-lit-scan s (fx+ lo 2) (fx+ lo 2) hi 0 0 t)))
+             (ipv6-lit-scan s lo lo hi 0 0 nil)))))
 
   ;; Opt a response into RFC 8297 103 Early Hints: H1 (HTTP/1.1 only) and H2 send the hints before the final
   ;; response; HTTP/1.0, 304, 4xx and 5xx never get them, and H3 drops them.

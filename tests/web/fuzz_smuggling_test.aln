@@ -176,6 +176,13 @@
           (cons "host-no-space-ok" (cons (cat g "Host:localhost\r\nConnection: close\r\n\r\n") 200))
           (cons "host-port-ok" (cons (cat g "Host: localhost:8080\r\nConnection: close\r\n\r\n") 200))
           (cons "host-ipv6-ok" (cons (cat g "Host: [::1]:80\r\nConnection: close\r\n\r\n") 200))
+          (cons "host-ipv6-v4mapped-ok" (cons (cat g "Host: [::ffff:127.0.0.1]:8080\r\nConnection: close\r\n\r\n") 200))
+          (cons "host-ipv6-colons-400" (cons (cat g "Host: [:::::]\r\nConnection: close\r\n\r\n") 400))
+          (cons "host-ipv6-double-gap-400" (cons (cat g "Host: [::1::1]\r\nConnection: close\r\n\r\n") 400))
+          (cons "host-ipv6-5hex-400" (cons (cat g "Host: [12345::1]\r\nConnection: close\r\n\r\n") 400))
+          (cons "host-ipv6-dots-400" (cons (cat g "Host: [1.2.3.4:5.6]\r\nConnection: close\r\n\r\n") 400))
+          (cons "host-ipv6-badv4-400" (cons (cat g "Host: [::ffff:256.0.0.1]\r\nConnection: close\r\n\r\n") 400))
+          (cons "host-ipv6-v4lead0-400" (cons (cat g "Host: [::ffff:01.0.0.1]\r\nConnection: close\r\n\r\n") 400))
           (cons "name-257-bytes" (cons (cat g h (rep-str "n" 257 (strbuf-new 257)) ": v\r\n\r\n") 400))
           (cons "value-8193-bytes" (cons (cat g h "X-A: " (rep-str "v" 8193 (strbuf-new 8193)) "\r\n\r\n") 400))
           (cons "oversize-headers-431"
