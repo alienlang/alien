@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 174 fns, 0 structs | 5 effectful]
+// [Alien pure view (go) | 173 fns, 0 structs | 5 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1958,11 +1958,6 @@ func xaStrListToSb(xs any, m any) any {
 	} else {
 		return xaStrListToSb(alTail(xs), xaSbPut(alHead(xs), true, m))
 	}
-}
-
-// Emit the 24-byte exports terminator carrying the in-bounds `BTBL` sentinel (`1112817986`) in its second qword.
-func xaEmitExportsBtblTermOnto(acc any) any {
-	return xaAsm(acc, quadData(0), quadData(1112817986), quadData(0))
 }
 
 // Parse an unsigned decimal integer from `s` starting at `i` until delimiter byte `end-ch`, returning `nil` on mismatch.

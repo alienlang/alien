@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 279 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 278 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -128,28 +128,6 @@ pub fn xa_be_leaf_iv_z(v: Val) -> Val {
 /// The top word `(top_s, top_u, Z = false)`.
 pub fn xa_be_leaf_iv_top() -> Val {
     vec![xa_be_leaf_iv_smin(), xa_be_leaf_iv_smax(), 0, xa_be_leaf_iv_umax(), None]
-}
-
-/// One bridging + Z-rounding pass: `lo >= 0 -> U := U intersect S`, `uhi <= 2^63 - 1 -> S := S intersect U` (the ONLY
-/// cross-view inference), and `Z` rounds both views inward to multiples of 8.
-pub fn xa_be_leaf_iv_bridge(lo: Val, hi: Val, ulo: Val, uhi: Val, z: Val) -> Val {
-    let p0 = (lo >= 0);
-    let u1lo = (if al_truthy(&(p0)) { (if (ulo < lo) { lo } else { ulo }) } else { ulo });
-    let u1hi = (if al_truthy(&(p0)) { (if (uhi < hi) { uhi } else { hi }) } else { uhi });
-    let smax = xa_be_leaf_iv_smax();
-    let p1 = (u1hi <= smax);
-    let s1lo = (if al_truthy(&(p1)) { (if (lo < u1lo) { u1lo } else { lo }) } else { lo });
-    let s1hi = (if al_truthy(&(p1)) { (if (hi < u1hi) { hi } else { u1hi }) } else { hi });
-    if al_truthy(&(z)) {
-        vec![
-            xa_be_leaf_iv_ceil8(s1lo),
-            xa_be_leaf_iv_floor8(s1hi),
-            xa_be_leaf_iv_ceil8(u1lo),
-            xa_be_leaf_iv_floor8(u1hi)
-        ]
-    } else {
-        vec![s1lo, s1hi, u1lo, u1hi]
-    }
 }
 
 /// Zero-cons helper for `xa-be-leaf-iv-norm`: runs 1 or 2 bridging+Z passes (skipping pass 2 when pass 1 is a fixed point).

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 174 fns, 0 structs | 5 effectful]
+# [Alien pure view (python) | 173 fns, 0 structs | 5 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1430,10 +1430,6 @@ def xa_str_list_to_sb(xs, m):
         return m
     else:
         return xa_str_list_to_sb(tail(xs), xa_sb_put(head(xs), True, m))
-
-# Emit the 24-byte exports terminator carrying the in-bounds `BTBL` sentinel (`1112817986`) in its second qword.
-def xa_emit_exports_btbl_term_onto(acc):
-    return xa_asm(acc, quad_data(0), quad_data(1112817986), quad_data(0))
 
 # Parse an unsigned decimal integer from `s` starting at `i` until delimiter byte `end-ch`, returning `nil` on mismatch.
 def xa_parse_uint_until(s, i, n, end_ch, acc, got_p):
