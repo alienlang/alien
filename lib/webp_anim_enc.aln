@@ -112,97 +112,64 @@
   (def webp-anim-enc-default-opts ((cw i64) (ch i64)) -> AnimEncOpts
     (make-animencopts cw ch 0 0 0 256 16777216 67108864 33554432 67108864 1073741824 nil t))
 
-  ;; Returns a copy of opts with bg-argb updated.
-  (def animencopts-with-bg-argb ((o AnimEncOpts) (v i64)) -> AnimEncOpts
-    (make-animencopts (animencopts-canvas-w o) (animencopts-canvas-h o) v
-                      (animencopts-loop-count o) (animencopts-vp8l-preset o)
-                      (animencopts-max-frames o) (animencopts-max-canvas-px o)
-                      (animencopts-max-cum-px o) (animencopts-max-output-bytes o)
-                      (animencopts-max-working-bytes o) (animencopts-max-work o)
-                      (animencopts-auto-crop o) (animencopts-exact o)))
-
-  ;; Returns a copy of opts with loop-count updated.
-  (def animencopts-with-loop-count ((o AnimEncOpts) (v i64)) -> AnimEncOpts
-    (make-animencopts (animencopts-canvas-w o) (animencopts-canvas-h o) (animencopts-bg-argb o)
-                      v (animencopts-vp8l-preset o) (animencopts-max-frames o)
-                      (animencopts-max-canvas-px o) (animencopts-max-cum-px o)
-                      (animencopts-max-output-bytes o) (animencopts-max-working-bytes o)
-                      (animencopts-max-work o) (animencopts-auto-crop o) (animencopts-exact o)))
-
-  ;; Returns a copy of opts with vp8l-preset updated.
-  (def animencopts-with-vp8l-preset ((o AnimEncOpts) (v i64)) -> AnimEncOpts
-    (make-animencopts (animencopts-canvas-w o) (animencopts-canvas-h o) (animencopts-bg-argb o)
-                      (animencopts-loop-count o) v (animencopts-max-frames o)
-                      (animencopts-max-canvas-px o) (animencopts-max-cum-px o)
-                      (animencopts-max-output-bytes o) (animencopts-max-working-bytes o)
-                      (animencopts-max-work o) (animencopts-auto-crop o) (animencopts-exact o)))
-
-  ;; Returns a copy of opts with max-frames updated.
-  (def animencopts-with-max-frames ((o AnimEncOpts) (v i64)) -> AnimEncOpts
-    (make-animencopts (animencopts-canvas-w o) (animencopts-canvas-h o) (animencopts-bg-argb o)
-                      (animencopts-loop-count o) (animencopts-vp8l-preset o) v
-                      (animencopts-max-canvas-px o) (animencopts-max-cum-px o)
-                      (animencopts-max-output-bytes o) (animencopts-max-working-bytes o)
-                      (animencopts-max-work o) (animencopts-auto-crop o) (animencopts-exact o)))
-
-  ;; Returns a copy of opts with max-canvas-px updated.
-  (def animencopts-with-max-canvas-px ((o AnimEncOpts) (v i64)) -> AnimEncOpts
-    (make-animencopts (animencopts-canvas-w o) (animencopts-canvas-h o) (animencopts-bg-argb o)
-                      (animencopts-loop-count o) (animencopts-vp8l-preset o)
-                      (animencopts-max-frames o) v (animencopts-max-cum-px o)
-                      (animencopts-max-output-bytes o) (animencopts-max-working-bytes o)
-                      (animencopts-max-work o) (animencopts-auto-crop o) (animencopts-exact o)))
-
-  ;; Returns a copy of opts with max-cum-px updated.
-  (def animencopts-with-max-cum-px ((o AnimEncOpts) (v i64)) -> AnimEncOpts
-    (make-animencopts (animencopts-canvas-w o) (animencopts-canvas-h o) (animencopts-bg-argb o)
-                      (animencopts-loop-count o) (animencopts-vp8l-preset o)
-                      (animencopts-max-frames o) (animencopts-max-canvas-px o) v
-                      (animencopts-max-output-bytes o) (animencopts-max-working-bytes o)
-                      (animencopts-max-work o) (animencopts-auto-crop o) (animencopts-exact o)))
-
-  ;; Returns a copy of opts with max-output-bytes updated.
-  (def animencopts-with-max-output-bytes ((o AnimEncOpts) (v i64)) -> AnimEncOpts
-    (make-animencopts (animencopts-canvas-w o) (animencopts-canvas-h o) (animencopts-bg-argb o)
-                      (animencopts-loop-count o) (animencopts-vp8l-preset o)
-                      (animencopts-max-frames o) (animencopts-max-canvas-px o)
-                      (animencopts-max-cum-px o) v (animencopts-max-working-bytes o)
-                      (animencopts-max-work o) (animencopts-auto-crop o) (animencopts-exact o)))
-
-  ;; Returns a copy of opts with max-working-bytes updated.
-  (def animencopts-with-max-working-bytes ((o AnimEncOpts) (v i64)) -> AnimEncOpts
-    (make-animencopts (animencopts-canvas-w o) (animencopts-canvas-h o) (animencopts-bg-argb o)
-                      (animencopts-loop-count o) (animencopts-vp8l-preset o)
-                      (animencopts-max-frames o) (animencopts-max-canvas-px o)
-                      (animencopts-max-cum-px o) (animencopts-max-output-bytes o) v
-                      (animencopts-max-work o) (animencopts-auto-crop o) (animencopts-exact o)))
-
-  ;; Returns a copy of opts with max-work updated.
-  (def animencopts-with-max-work ((o AnimEncOpts) (v i64)) -> AnimEncOpts
-    (make-animencopts (animencopts-canvas-w o) (animencopts-canvas-h o) (animencopts-bg-argb o)
-                      (animencopts-loop-count o) (animencopts-vp8l-preset o)
-                      (animencopts-max-frames o) (animencopts-max-canvas-px o)
-                      (animencopts-max-cum-px o) (animencopts-max-output-bytes o)
-                      (animencopts-max-working-bytes o) v (animencopts-auto-crop o)
+  ;; Updates one i64 field of AnimEncOpts by slot index (0..8) via one shared constructor.
+  (def- upd-animopts-i64 ((o AnimEncOpts) (slot i64) (v i64)) -> AnimEncOpts
+    (make-animencopts (animencopts-canvas-w o)
+                      (animencopts-canvas-h o)
+                      (if (fx= slot 0) v (animencopts-bg-argb o))
+                      (if (fx= slot 1) v (animencopts-loop-count o))
+                      (if (fx= slot 2) v (animencopts-vp8l-preset o))
+                      (if (fx= slot 3) v (animencopts-max-frames o))
+                      (if (fx= slot 4) v (animencopts-max-canvas-px o))
+                      (if (fx= slot 5) v (animencopts-max-cum-px o))
+                      (if (fx= slot 6) v (animencopts-max-output-bytes o))
+                      (if (fx= slot 7) v (animencopts-max-working-bytes o))
+                      (if (fx= slot 8) v (animencopts-max-work o))
+                      (animencopts-auto-crop o)
                       (animencopts-exact o)))
 
-  ;; Returns a copy of opts with auto-crop updated.
-  (def animencopts-with-auto-crop ((o AnimEncOpts) (v bool)) -> AnimEncOpts
+  ;; Updates one bool field of AnimEncOpts (auto-crop when is-crop is true, else exact).
+  (def- upd-animopts-bool ((o AnimEncOpts) (is-crop bool) (v bool)) -> AnimEncOpts
     (make-animencopts (animencopts-canvas-w o) (animencopts-canvas-h o) (animencopts-bg-argb o)
                       (animencopts-loop-count o) (animencopts-vp8l-preset o)
                       (animencopts-max-frames o) (animencopts-max-canvas-px o)
                       (animencopts-max-cum-px o) (animencopts-max-output-bytes o)
                       (animencopts-max-working-bytes o) (animencopts-max-work o)
-                      v (animencopts-exact o)))
+                      (if is-crop v (animencopts-auto-crop o))
+                      (if is-crop (animencopts-exact o) v)))
+
+  ;; Returns a copy of opts with bg-argb updated.
+  (def animencopts-with-bg-argb ((o AnimEncOpts) (v i64)) -> AnimEncOpts (upd-animopts-i64 o 0 v))
+
+  ;; Returns a copy of opts with loop-count updated.
+  (def animencopts-with-loop-count ((o AnimEncOpts) (v i64)) -> AnimEncOpts (upd-animopts-i64 o 1 v))
+
+  ;; Returns a copy of opts with vp8l-preset updated.
+  (def animencopts-with-vp8l-preset ((o AnimEncOpts) (v i64)) -> AnimEncOpts (upd-animopts-i64 o 2 v))
+
+  ;; Returns a copy of opts with max-frames updated.
+  (def animencopts-with-max-frames ((o AnimEncOpts) (v i64)) -> AnimEncOpts (upd-animopts-i64 o 3 v))
+
+  ;; Returns a copy of opts with max-canvas-px updated.
+  (def animencopts-with-max-canvas-px ((o AnimEncOpts) (v i64)) -> AnimEncOpts (upd-animopts-i64 o 4 v))
+
+  ;; Returns a copy of opts with max-cum-px updated.
+  (def animencopts-with-max-cum-px ((o AnimEncOpts) (v i64)) -> AnimEncOpts (upd-animopts-i64 o 5 v))
+
+  ;; Returns a copy of opts with max-output-bytes updated.
+  (def animencopts-with-max-output-bytes ((o AnimEncOpts) (v i64)) -> AnimEncOpts (upd-animopts-i64 o 6 v))
+
+  ;; Returns a copy of opts with max-working-bytes updated.
+  (def animencopts-with-max-working-bytes ((o AnimEncOpts) (v i64)) -> AnimEncOpts (upd-animopts-i64 o 7 v))
+
+  ;; Returns a copy of opts with max-work updated.
+  (def animencopts-with-max-work ((o AnimEncOpts) (v i64)) -> AnimEncOpts (upd-animopts-i64 o 8 v))
+
+  ;; Returns a copy of opts with auto-crop updated.
+  (def animencopts-with-auto-crop ((o AnimEncOpts) (v bool)) -> AnimEncOpts (upd-animopts-bool o t v))
 
   ;; Returns a copy of opts with exact updated.
-  (def animencopts-with-exact ((o AnimEncOpts) (v bool)) -> AnimEncOpts
-    (make-animencopts (animencopts-canvas-w o) (animencopts-canvas-h o) (animencopts-bg-argb o)
-                      (animencopts-loop-count o) (animencopts-vp8l-preset o)
-                      (animencopts-max-frames o) (animencopts-max-canvas-px o)
-                      (animencopts-max-cum-px o) (animencopts-max-output-bytes o)
-                      (animencopts-max-working-bytes o) (animencopts-max-work o)
-                      (animencopts-auto-crop o) v))
+  (def animencopts-with-exact ((o AnimEncOpts) (v bool)) -> AnimEncOpts (upd-animopts-bool o nil v))
 
   ;; ---------------------------------------------------------------------------
   ;; Scalar bit and size helpers
@@ -371,15 +338,6 @@
              ((c1 !u8-vec) (copy-row-to-canvas! canvas (car sr) (cdr sr) doff 0 fw ch depth cs step)))
         (copy-img-to-canvas! c1 im cw fx fy fw fh (fx+ y 1)))))
 
-  ;; Copies one RGBA8 row from source image sub-rect into affine !u8-vec dst.
-  (def- copy-img-crop-row! ((dst !u8-vec) (buf u8-vec) (soff i64) (doff i64) (x i64) (w i64)
-                            (ch i64) (depth i64) (cs sym) (step i64)) -> !u8-vec
-    (if (fx>= x w)
-      dst
-      (let ((px (read-rgba32 buf (fx+ soff (fx* x step)) ch depth cs)))
-        (copy-img-crop-row! (u8-vec-set-u32 dst (fx+ doff (fxshl x 2)) px)
-                            buf soff doff (fx+ x 1) w ch depth cs step))))
-
   ;; Extracts sub-rectangle [rx..rx+rw) x [ry..ry+rh) from im into a fresh contiguous RGBA8 u8-vec.
   (def- extract-img-crop-rgba8! ((dst !u8-vec) (im img/Image) (rx i64) (ry i64)
                                  (rw i64) (rh i64) (y i64)) -> u8-vec
@@ -393,7 +351,7 @@
              (sr (row-slice-ref im (fx+ ry y) (fx* cw step)))
              (soff (fx+ (cdr sr) (fx* rx step)))
              (doff (fxshl (fx* y rw) 2))
-             ((d1 !u8-vec) (copy-img-crop-row! dst (car sr) soff doff 0 rw ch depth cs step)))
+             ((d1 !u8-vec) (copy-row-to-canvas! dst (car sr) soff doff 0 rw ch depth cs step)))
         (extract-img-crop-rgba8! d1 im rx ry rw rh (fx+ y 1)))))
 
   ;; True iff every pixel in row of RGBA8 buffer has alpha == 255.
