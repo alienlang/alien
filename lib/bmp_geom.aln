@@ -19,12 +19,17 @@
       ((or (fx= codec 3) (fx= codec 6)) (or (fx= bits 16) (fx= bits 32)))
       (t nil)))
 
-  ;; Active palette size for an indexed BMP depth, defaulting used=0 to 2^bits, or 0 for truecolor depths.
+  ;; Active palette size for indexed BMP depths (1, 4, or 8 bpp): returns 2^bits when used=0, used when
+  ;; 1 <= used <= 2^bits, and 0 for truecolor/invalid depths or out-of-range used counts.
   (def bmp-palette-colors ((bits i64) (used i64)) -> i64
-    (cond
-      ((fx> bits 8) 0)
-      ((fx= used 0) (if (or (fx= bits 1) (fx= bits 4) (fx= bits 8)) (fxshl 1 bits) 0))
-      (t used)))
+    (if (not (or (fx= bits 1) (fx= bits 4) (fx= bits 8)))
+      0
+      (let ((cap (fxshl 1 bits)))
+        (cond
+          ((fx< used 0) 0)
+          ((fx= used 0) cap)
+          ((fx> used cap) 0)
+          (t used)))))
 
   ;; Absolute positive BMP height from a signed 32-bit biHeight, rejecting 0 and INT32_MIN (-2147483648).
   (def bmp-abs-height ((raw-h i64)) -> i64

@@ -1039,10 +1039,10 @@ def bmp_geom_bmp_supported_p_typed (__xal_var_bits : Int) (__xal_var_codec : Int
 
 /-- Alien type: (bits : Int) -> (used : Int) -> Int -/
 def bmp_geom_bmp_palette_colors (__xal_var_bits : AVal) (__xal_var_used : AVal) : AVal :=
-  (aGuard (aIn61 __xal_var_bits) (aGuard (aIn61 __xal_var_used) (aRet61 (if aTruth (aFxGt __xal_var_bits (AVal.int 8)) then (AVal.int 0) else (if aTruth (aFxEq __xal_var_used (AVal.int 0)) then (if aTruth (let __xal_or := (aFxEq __xal_var_bits (AVal.int 1)); if aTruth __xal_or then __xal_or else (let __xal_or := (aFxEq __xal_var_bits (AVal.int 4)); if aTruth __xal_or then __xal_or else (aFxEq __xal_var_bits (AVal.int 8)))) then (aFxShl (AVal.int 1) __xal_var_bits) else (AVal.int 0)) else __xal_var_used)))))
+  (aGuard (aIn61 __xal_var_bits) (aGuard (aIn61 __xal_var_used) (aRet61 (if aTruth (aNot (let __xal_or := (aFxEq __xal_var_bits (AVal.int 1)); if aTruth __xal_or then __xal_or else (let __xal_or := (aFxEq __xal_var_bits (AVal.int 4)); if aTruth __xal_or then __xal_or else (aFxEq __xal_var_bits (AVal.int 8))))) then (AVal.int 0) else (let __xal_var_cap := (aFxShl (AVal.int 1) __xal_var_bits); (if aTruth (aFxLt __xal_var_used (AVal.int 0)) then (AVal.int 0) else (if aTruth (aFxEq __xal_var_used (AVal.int 0)) then __xal_var_cap else (if aTruth (aFxGt __xal_var_used __xal_var_cap) then (AVal.int 0) else __xal_var_used))))))))
 
 @[simp] def bmp_geom_bmp_palette_colors_typed (__xal_var_bits : Int) (__xal_var_used : Int) : Int :=
-  (if _h : (aFxWrap __xal_var_bits) > (aFxWrap 8) then 0 else (if _h : (aFxWrap __xal_var_used) = (aFxWrap 0) then (if _h : (((decide ((aFxWrap __xal_var_bits) = (aFxWrap 1))) || (decide ((aFxWrap __xal_var_bits) = (aFxWrap 4)))) || (decide ((aFxWrap __xal_var_bits) = (aFxWrap 8)))) then (aFxShlInt 1 __xal_var_bits) else 0) else __xal_var_used))
+  (if _h : (!(((decide ((aFxWrap __xal_var_bits) = (aFxWrap 1))) || (decide ((aFxWrap __xal_var_bits) = (aFxWrap 4)))) || (decide ((aFxWrap __xal_var_bits) = (aFxWrap 8))))) then 0 else (let __xal_var_cap := (aFxShlInt 1 __xal_var_bits); (if _h : (aFxWrap __xal_var_used) < (aFxWrap 0) then 0 else (if _h : (aFxWrap __xal_var_used) = (aFxWrap 0) then __xal_var_cap else (if _h : (aFxWrap __xal_var_used) > (aFxWrap __xal_var_cap) then 0 else __xal_var_used)))))
 
 /-- Alien type: (raw_h : Int) -> Int -/
 def bmp_geom_bmp_abs_height (__xal_var_raw_45_h : AVal) : AVal :=

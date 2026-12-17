@@ -3,6 +3,7 @@
 (module bmp_rle
   (export decode-rle decode-rle-checked)
   (import result :as res)
+  (import bmp_geom :as bg)
 
   ;; Checked compressed stream extent, bottom-up raster geometry, and active palette size.
   (struct Rle (s str) (end i64) (w i64) (h i64) (four bool) (colors i64))
@@ -33,18 +34,20 @@
              ((fx= v 2)
               (if (fx> (fx+ q 2) (rle-end ctx))
                 (res/Err "bmp: truncated RLE delta")
-                (let* ((nx (fx+ x (byte s q))) (ny (fx+ y (byte s (fx+ q 1)))))
-                  (if (or (fx> nx (rle-w ctx)) (fx>= ny (rle-h ctx)))
+                (let ((dx (byte s q)) (dy (byte s (fx+ q 1))))
+                  (if (not (bg/bmp-rle-delta-ok? x y dx dy (rle-w ctx) (rle-h ctx)))
                     (res/Err "bmp: invalid RLE delta")
-                    (commands ctx (fx+ q 2) nx ny next out)))))
+                    (commands ctx (fx+ q 2) (fx+ x dx) (fx+ y dy) next out)))))
              (t
               (let* ((four (rle-four ctx)) (nb (if four (fxshr (fx+ v 1) 1) v))
                      (q2 (fx+ q (fx+ nb (fxand nb 1)))))
-                (if (or (fx> q2 (rle-end ctx)) (fx> v (fx- (rle-w ctx) x)))
-                  (res/Err "bmp: invalid RLE absolute run")
-                  (commands ctx q2 (fx+ x v) y next
-                            (absolute s q out (fx+ (fx* y (rle-w ctx)) x) 0 v four)))))))
-          ((or (fx>= y (rle-h ctx)) (fx> n (fx- (rle-w ctx) x)))
+                (cond
+                  ((fx> q2 (rle-end ctx)) (res/Err "bmp: invalid RLE absolute run"))
+                  ((not (bg/bmp-rle-run-ok? x y v (rle-w ctx) (rle-h ctx)))
+                   (res/Err "bmp: invalid RLE absolute run"))
+                  (t (commands ctx q2 (fx+ x v) y next
+                               (absolute s q out (fx+ (fx* y (rle-w ctx)) x) 0 v four))))))))
+          ((not (bg/bmp-rle-run-ok? x y n (rle-w ctx) (rle-h ctx)))
            (res/Err "bmp: RLE run crosses row boundary"))
           (t
            (let* ((four (rle-four ctx)) (a (if four (fxshr v 4) v)) (b (if four (fxand v 15) v)))
@@ -73,20 +76,21 @@
              ((fx= v 2)
               (if (fx> (fx+ q 2) (rle-end ctx))
                 (res/Err "bmp: truncated RLE delta")
-                (let* ((nx (fx+ x (byte s q))) (ny (fx+ y (byte s (fx+ q 1)))))
-                  (if (or (fx> nx (rle-w ctx)) (fx>= ny (rle-h ctx)))
+                (let ((dx (byte s q)) (dy (byte s (fx+ q 1))))
+                  (if (not (bg/bmp-rle-delta-ok? x y dx dy (rle-w ctx) (rle-h ctx)))
                     (res/Err "bmp: invalid RLE delta")
-                    (validate-rle ctx (fx+ q 2) nx ny next)))))
+                    (validate-rle ctx (fx+ q 2) (fx+ x dx) (fx+ y dy) next)))))
              (t
               (let* ((four (rle-four ctx)) (nb (if four (fxshr (fx+ v 1) 1) v))
                      (q2 (fx+ q (fx+ nb (fxand nb 1)))))
                 (cond
-                  ((or (fx> q2 (rle-end ctx)) (fx> v (fx- (rle-w ctx) x)))
+                  ((fx> q2 (rle-end ctx)) (res/Err "bmp: invalid RLE absolute run"))
+                  ((not (bg/bmp-rle-run-ok? x y v (rle-w ctx) (rle-h ctx)))
                    (res/Err "bmp: invalid RLE absolute run"))
                   ((not (abs-indices-ok? s q 0 v four nc))
                    (res/Err "bmp: palette index out of range"))
                   (t (validate-rle ctx q2 (fx+ x v) y next)))))))
-          ((or (fx>= y (rle-h ctx)) (fx> n (fx- (rle-w ctx) x)))
+          ((not (bg/bmp-rle-run-ok? x y n (rle-w ctx) (rle-h ctx)))
            (res/Err "bmp: RLE run crosses row boundary"))
           (t
            (let* ((four (rle-four ctx))
@@ -101,7 +105,8 @@
     (cond
       ((or (fx< p 0) (fx< end 0) (fx> end (len s)) (fx> p end) (fx< (fx- end p) 2) (fx< limit 1))
        (res/Err "bmp: missing RLE stream"))
-      ((or (fx<= w 0) (fx<= h 0) (fx> w (fx/ 8388608 h))) (res/Err "bmp: invalid RLE dimensions"))
+      ((or (fx<= w 0) (fx<= h 0) (fx> w 65535) (fx> h 65535) (fx> w (fx/ 8388608 h)))
+       (res/Err "bmp: invalid RLE dimensions"))
       ((fx<= max-colors 0) (res/Err "bmp: palette index out of range"))
       (t (let ((ctx (make-rle s end w h four max-colors)))
            (match (validate-rle ctx p 0 0 limit)
