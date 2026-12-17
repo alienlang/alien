@@ -362374,7 +362374,7 @@ BJ U2 ^ !BJ0 xA8w
                nil))
             ((equal (car a) "vn")
              (if (and (equal (nth 1 a) (nth 1 b))
-                   (equal (xa-vecn-deref-len (nth 3 a) subst) (xa-vecn-deref-len (nth 3 b) subst)))
+                   (xa-vlu-len-eq-p (nth 3 a) (nth 3 b) subst))
                (xa-gtyp-inv-eq-loop (cons (cons (nth 2 a) (nth 2 b)) rem) subst)
                nil))
             ((or (equal (car a) "g") (equal (car a) "m"))
@@ -419664,16 +419664,22 @@ BJ U2 ^ !BJ0 xA8w
 ;; in the active call length transaction instead of solving greedily, and atomic flexible variables
 ;; bind as in Wave-T12. Returns `(ok . subst)`.
 (def xa-vecn-unify-len (l1 l2 subst)
-  (let ((d1 (xa-vecn-deref-len l1 subst))
-        (d2 (xa-vecn-deref-len l2 subst)))
+  (let* ((d1 (xa-vecn-deref-len l1 subst))
+         (d2 (xa-vecn-deref-len l2 subst))
+         (w1 (if (null d1) (xa-vlu-subst-work l1 subst) nil))
+         (w2 (if (null d2) (xa-vlu-subst-work l2 subst) nil)))
     (cond
-      ((or (null d1) (null d2)) (cons nil subst))
-      ((equal d1 d2) (cons t subst))
-      ((or (xa-vlin-p l1) (xa-vlin-p l2) (xa-vlin-p d1) (xa-vlin-p d2)
+      ((or (and (null d1) (null w1)) (and (null d2) (null w2))) (cons nil subst))
+      ((and (not (null d1)) (not (null d2)) (equal d1 d2)) (cons t subst))
+      ((and (or (null d1) (null d2))
+            (equal (if (null w1) (xa-vlu-subst-work l1 subst) w1)
+                   (if (null w2) (xa-vlu-subst-work l2 subst) w2)))
+       (cons t subst))
+      ((or (null d1) (null d2) (xa-vlin-p l1) (xa-vlin-p l2) (xa-vlin-p d1) (xa-vlin-p d2)
            (and subst (not (null (get subst " ?vlrec")))
                 (or (xa-vecn-len-var-p d1) (xa-vecn-len-var-p d2))))
        (if (and subst (not (null (get subst " ?vltx"))))
-         (cons t (xa-vlu-tx-add d1 d2 subst))
+         (cons t (xa-vlu-tx-add (if (null d1) l1 d1) (if (null d2) l2 d2) subst))
          (cons nil subst)))
       ((xa-vecn-len-var-p d1) (cons t (xa-vecn-bind-len d1 d2 subst)))
       ((xa-vecn-len-var-p d2) (cons t (xa-vecn-bind-len d2 d1 subst)))
@@ -421200,8 +421206,14 @@ BJ U2 ^ !BJ0 xA8w
 
 ;; Expands a length slot under `subst` into a bounded work form `(list c0 terms)`
 ;; for solving and canonicalization; returns `nil` on budget overflow or unknown `nil`.
-(def- xa-vlu-subst-work (slot subst)
+(def xa-vlu-subst-work (slot subst)
   (xa-vlu-subst-work-n slot subst 16))
+
+;; True when two length slots expand to equal non-nil work forms under `subst` (independent of the `2^20` slot cap).
+(def xa-vlu-len-eq-p (l1 l2 subst)
+  (let ((w1 (xa-vlu-subst-work l1 subst))
+        (w2 (xa-vlu-subst-work l2 subst)))
+    (and (not (null w1)) (not (null w2)) (equal w1 w2))))
 
 ;; Depth-bounded worker of `xa-vlu-subst-work` following flexible variable chains safely.
 (def- xa-vlu-subst-work-n (slot subst depth)
@@ -421278,11 +421290,8 @@ BJ U2 ^ !BJ0 xA8w
 
 ;; Tests whether a length slot contains any unbound flexible variable with `uid >= min_gid`.
 (def xa-vlu-len-has-uv-ge-p (l min-gid subst)
-  (let ((d (xa-vlu-deref-len l subst)))
-    (cond
-      ((xa-vecn-len-var-p d) (fx>= (nth 1 d) min-gid))
-      ((xa-vlin-p d) (xa-vlu-terms-uv-p (nth 2 d) min-gid nil))
-      (t nil))))
+  (let ((w (xa-vlu-subst-work l subst)))
+    (if (null w) nil (xa-vlu-terms-uv-p (nth 1 w) min-gid nil))))
 
 ;; Tests whether a length slot mentions any flexible variable whose id string is in `uvset`.
 (def xa-vlu-len-has-uv-in-p (l uvset)
@@ -421342,7 +421351,7 @@ BJ U2 ^ !BJ0 xA8w
         ((equal (car t0) "vn")
          (if find-p t
            (xa-vlu-vn-walk (cons (nth 2 t0) rem) subst nil
-             (xa-vlu-tx-absorb-len (xa-vlu-deref-len (nth 3 t0) subst) acc) n1)))
+             (xa-vlu-tx-absorb-slot-work (nth 3 t0) subst acc) n1)))
         (t (xa-vlu-vn-walk (xa-gtyp-push-sub-kids t0 rem) subst find-p acc n1))))))
 
 ;; Tests whether a generic type term contains any `"vn"` length-indexed vector (bounded explicit stack).
@@ -421411,25 +421420,25 @@ BJ U2 ^ !BJ0 xA8w
   (let ((tx (get subst " ?vltx")))
     (xa-avl-put " ?vltx" (list (cons (list l1 l2) (nth 0 tx)) (nth 1 tx) (nth 2 tx) (nth 3 tx)) subst)))
 
-;; Marks every flexible variable inside length slot `l` as absorbed by a gradual argument.
-(def- xa-vlu-tx-absorb-len (l abs)
-  (cond
-    ((xa-vecn-len-var-p l) (xa-avl-put (xa-gtyp-uv-key (nth 1 l)) t abs))
-    ((xa-vlin-p l) (xa-vlu-tx-absorb-terms (nth 2 l) abs))
-    (t abs)))
-
-;; Worker of `xa-vlu-tx-absorb-len` over `"lin"` terms.
+;; Marks every flexible variable in work-form terms `ts` as absorbed by a gradual argument.
 (def- xa-vlu-tx-absorb-terms (ts abs)
   (if (null ts)
     abs
-    (xa-vlu-tx-absorb-terms (cdr ts) (xa-vlu-tx-absorb-len (car (car ts)) abs))))
+    (let ((v (car (car ts))))
+      (xa-vlu-tx-absorb-terms (cdr ts)
+        (if (xa-vecn-len-var-p v) (xa-avl-put (xa-gtyp-uv-key (nth 1 v)) t abs) abs)))))
+
+;; Marks every unbound flexible variable inside length slot `l` under `subst` as absorbed via work arithmetic.
+(def- xa-vlu-tx-absorb-slot-work (l subst abs)
+  (let ((w (xa-vlu-subst-work l subst)))
+    (if (null w) abs (xa-vlu-tx-absorb-terms (nth 1 w) abs))))
 
 ;; Marks flexible length variables inside a single length slot `l` as absorbed when a tx is active.
 (def xa-vlu-tx-absorb-slot (l subst)
   (let ((tx (if (null subst) nil (get subst " ?vltx"))))
     (if (null tx) subst
       (xa-avl-put " ?vltx"
-        (list (nth 0 tx) (xa-vlu-tx-absorb-len (xa-vlu-deref-len l subst) (nth 1 tx)) (nth 2 tx) (nth 3 tx))
+        (list (nth 0 tx) (xa-vlu-tx-absorb-slot-work l subst (nth 1 tx)) (nth 2 tx) (nth 3 tx))
         subst))))
 
 ;; Marks every flexible length variable in `tk` as absorbed when a length transaction is active.
@@ -422052,7 +422061,8 @@ BJ U2 ^ !BJ0 xA8w
         (let ((fl (car (xa-vlu-split-flex (nth 1 (nth 0 ed)) nil nil))))
           (if (xa-vlu-any-absorbed-p fl absorbed)
             (xa-vlu-chk-rem (cdr rem) subst absorbed)
-            (list 'underdet (nth 1 ed) (nth 2 ed) (car (nth 0 fl)) (car (nth 1 fl)))))))))
+            (list 'underdet (if (null (nth 1 ed)) (nth 0 eq0) (nth 1 ed))
+              (if (null (nth 2 ed)) (nth 1 eq0) (nth 2 ed)) (car (nth 0 fl)) (car (nth 1 fl)))))))))
 
 ;; Tests whether any union member in `ms` contains a length-indexed `"vn"` vector.
 (def xa-vlu-or-has-vn-p (ms subst)

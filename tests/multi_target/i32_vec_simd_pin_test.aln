@@ -1,3 +1,4 @@
+#!/usr/bin/env alien-run
 ;; Multi-target pin test for general-purpose `i32-vec` expression-tree SIMD auto-vectorization (`i32t`):
 ;; verifies (1) x86-64 AVX2 8-wide (`vpmulld`/`vpaddd`/`vpxor`/`vpand`) + SSE2 4-wide codegen & `--verify-ir`,
 ;; (2) AArch64 2x128-bit NEON w256 legalization & `--verify-ir`, (3) Wasm32 SIMD128 4-wide `--verify-ir`,
@@ -123,14 +124,16 @@
          (a64-w256 (pin-a64-w256-loop-p a64-bytes 0 (len a64-bytes)))
          (out (pin-run x64 nil))
          (_rm (sys-exec (list "/bin/rm" "-rf" tmp) "")))
-    (if (not (pin-contains ir "(v i32 8)"))
-      (error "i32_vec_simd_pin_test: missing 8-wide (v i32 8) AVX2 loop in AIR-L")
-      (if (not (pin-contains ir "v.mul"))
-        (error "i32_vec_simd_pin_test: missing v.mul in vectorized i32-vec AIR-L")
-        (if (or (not a64-w256) (fx< (len w32-bytes) 256))
-          (error "i32_vec_simd_pin_test: missing AArch64 2x128 NEON w256 loop window (2x mul.4s + stp.q) or wasm32 artifact")
-          (if (not (pin-contains out "OK"))
-            (error (cat "i32_vec_simd_pin_test: elementwise runtime parity failed: " out))
-            (progn
-              (print "[PASS] i32_vec_simd_pin_test: x64 AVX2/SSE2 runtime elementwise parity (0..19, s=0/2, distinct a/b) + aarch64 2x128 NEON w256 loop + wasm32 --verify-ir OK")
-              0)))))))
+    (cond
+      ((not (pin-contains ir "(v i32 8)"))
+       (error "i32_vec_simd_pin_test: missing 8-wide (v i32 8) AVX2 loop in AIR-L"))
+      ((not (pin-contains ir "v.mul"))
+       (error "i32_vec_simd_pin_test: missing v.mul in vectorized i32-vec AIR-L"))
+      ((or (not a64-w256) (fx< (len w32-bytes) 256))
+       (error "i32_vec_simd_pin_test: missing AArch64 2x128 NEON w256 loop window (2x mul.4s + stp.q) or wasm32 artifact"))
+      ((not (pin-contains out "OK"))
+       (error (cat "i32_vec_simd_pin_test: elementwise runtime parity failed: " out)))
+      (t
+       (progn
+         (print "[PASS] i32_vec_simd_pin_test: x64 AVX2/SSE2 runtime elementwise parity (0..19, s=0/2, distinct a/b) + aarch64 2x128 NEON w256 loop + wasm32 --verify-ir OK")
+         0)))))
