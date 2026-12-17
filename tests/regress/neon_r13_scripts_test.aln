@@ -855,7 +855,7 @@
 (def- r13-racy-pass ((dir str) (runner str) (script str) (rbin str) (flag str) (wrap str)) -> (list any) !exec
   (r13-sh
     (cat "cd \"$1\" && REAL_RENDER=\"$4\" RACY_FLAG=\"$7\" RACY_SRC=\"$1/src/xa_race.aln\" "
-         "\"$2\" \"$3\" --render-bin \"$8\" --out-dir \"$5\" --stamp-dir \"$6\" --langs 'py' -j 1")
+         "\"$2\" \"$3\" --all --render-bin \"$8\" --out-dir \"$5\" --stamp-dir \"$6\" --langs 'py' -j 1")
     (list dir runner script rbin (cat dir "/out") (cat dir "/stamps") flag wrap)))
 
 ;; Finding 1 race, made deterministic: the stale-digest window exists only when render-src's pre-read clock snapshot
@@ -912,7 +912,7 @@
          (_w2 (write-file (cat mini "/lib/result.aln") "(def util-id (x) x)\n"))
          ;; Cold render of 2 sources x 2 langs (py, go).
          (r-cold
-           (r13-sh "cd \"$1\" && \"$2\" \"$3\" --render-bin \"$4\" --out-dir \"$5\" --stamp-dir \"$6\" --langs 'py go' -j 2"
+           (r13-sh "cd \"$1\" && \"$2\" \"$3\" --all --render-bin \"$4\" --out-dir \"$5\" --stamp-dir \"$6\" --langs 'py go' -j 2"
              (list mini runner script rbin out-dir stamp-dir)))
          (_1 (r13-assert (and (fx= (nth 0 r-cold) 0)
                               (r13-contains (nth 1 r-cold) "updated=2 skipped=0 total=2 (2 langs)"))
@@ -926,7 +926,7 @@
                "output mismatch"))
          ;; Incremental skip run.
          (r-inc
-           (r13-sh "cd \"$1\" && \"$2\" \"$3\" --render-bin \"$4\" --out-dir \"$5\" --stamp-dir \"$6\" --langs 'py go' -j 2"
+           (r13-sh "cd \"$1\" && \"$2\" \"$3\" --all --render-bin \"$4\" --out-dir \"$5\" --stamp-dir \"$6\" --langs 'py go' -j 2"
              (list mini runner script rbin out-dir stamp-dir)))
          (_3 (r13-assert (and (fx= (nth 0 r-inc) 0)
                               (r13-contains (nth 1 r-inc) "updated=0 skipped=2 total=2 (2 langs)"))
@@ -935,7 +935,7 @@
          ;; Racy-git check: same-second, exact-same-length edit (27 bytes -> 27 bytes) MUST trigger re-render!
          (_w1b (write-file (cat mini "/src/xa_demo.aln") "(def xa-demo (x) (+ x 99))\n"))
          (r-racy
-           (r13-sh "cd \"$1\" && \"$2\" \"$3\" --render-bin \"$4\" --out-dir \"$5\" --stamp-dir \"$6\" --langs 'py go' -j 2"
+           (r13-sh "cd \"$1\" && \"$2\" \"$3\" --all --render-bin \"$4\" --out-dir \"$5\" --stamp-dir \"$6\" --langs 'py go' -j 2"
              (list mini runner script rbin out-dir stamp-dir)))
          (got-py2 (read-file (cat out-dir "/py/src/xa_demo.py")))
          (_4 (r13-assert (and (fx= (nth 0 r-racy) 0)
@@ -946,7 +946,7 @@
          ;; Prune stale rendered output and stamp after deleting lib/result.aln.
          (_del (sys-unlink (cat mini "/lib/result.aln")))
          (r-prune
-           (r13-sh "cd \"$1\" && \"$2\" \"$3\" --render-bin \"$4\" --out-dir \"$5\" --stamp-dir \"$6\" --langs 'py go' -j 2"
+           (r13-sh "cd \"$1\" && \"$2\" \"$3\" --all --render-bin \"$4\" --out-dir \"$5\" --stamp-dir \"$6\" --langs 'py go' -j 2"
              (list mini runner script rbin out-dir stamp-dir)))
          (_5 (r13-assert (and (fx= (nth 0 r-prune) 0)
                               (null (sys-lstat (cat out-dir "/py/lib/result.py")))
@@ -975,14 +975,14 @@
          (_scp (r13-exec (list "cp" rbin sp-bin)))
          (_sch1 (r13-exec (list "chmod" "755" sp-bin)))
          (r-sp-ok
-           (r13-sh "cd \"$1\" && \"$2\" \"$3\" --render-bin \"$4\" --out-dir \"$5\" --stamp-dir \"$6\" --langs 'py' -j 1"
+           (r13-sh "cd \"$1\" && \"$2\" \"$3\" --all --render-bin \"$4\" --out-dir \"$5\" --stamp-dir \"$6\" --langs 'py' -j 1"
              (list mini runner script sp-bin out-dir stamp-dir)))
          (_8 (r13-assert (fx= (nth 0 r-sp-ok) 0)
                "render-src accepts executable --render-bin in spaced directory"
                (cat (nth 1 r-sp-ok) (nth 2 r-sp-ok))))
          (_sch2 (r13-exec (list "chmod" "644" sp-bin)))
          (r-sp-no
-           (r13-sh "cd \"$1\" && \"$2\" \"$3\" --render-bin \"$4\" --out-dir \"$5\" --stamp-dir \"$6\" --langs 'py' -j 1"
+           (r13-sh "cd \"$1\" && \"$2\" \"$3\" --all --render-bin \"$4\" --out-dir \"$5\" --stamp-dir \"$6\" --langs 'py' -j 1"
              (list mini runner script sp-bin out-dir stamp-dir)))
          (_9 (r13-assert (and (fx= (nth 0 r-sp-no) 1)
                               (r13-contains (nth 2 r-sp-no) "not executable"))
@@ -1005,7 +1005,7 @@
          (_w1 (write-file (cat mini "/src/xa_mini.aln") "(def xa-mini (x) (+ x 1))\n"))
          ;; Default run with no --langs and unset RENDER_LANGS must emit all 9 language targets.
          (r-all
-           (r13-sh "cd \"$1\" && unset RENDER_LANGS && \"$2\" \"$3\" --render-bin \"$4\" --out-dir \"$5\" --stamp-dir \"$6\" -j 4"
+           (r13-sh "cd \"$1\" && unset RENDER_LANGS && \"$2\" \"$3\" --all --render-bin \"$4\" --out-dir \"$5\" --stamp-dir \"$6\" -j 4"
              (list mini runner script rbin out9 st9)))
          (_1 (r13-assert (and (fx= (nth 0 r-all) 0)
                               (r13-contains (nth 1 r-all) "updated=1 skipped=0 total=1 (9 langs)")
@@ -1022,7 +1022,7 @@
                (cat (nth 1 r-all) (nth 2 r-all))))
          ;; $RENDER_LANGS="cpp swift" overrides the 9-language default cleanly.
          (r-env
-           (r13-sh "cd \"$1\" && RENDER_LANGS='cpp swift' \"$2\" \"$3\" --render-bin \"$4\" --out-dir \"$5\" --stamp-dir \"$6\" -j 2"
+           (r13-sh "cd \"$1\" && RENDER_LANGS='cpp swift' \"$2\" \"$3\" --all --render-bin \"$4\" --out-dir \"$5\" --stamp-dir \"$6\" -j 2"
              (list mini runner script rbin out-env st-env)))
          (_2 (r13-assert (and (fx= (nth 0 r-env) 0)
                               (r13-contains (nth 1 r-env) "updated=1 skipped=0 total=1 (2 langs)")
@@ -1031,7 +1031,64 @@
                               (null (sys-lstat (cat out-env "/py/src/xa_mini.py")))
                               (null (sys-lstat (cat out-env "/kotlin/src/xa_mini.kt"))))
                "render-src honors RENDER_LANGS override"
-               (cat (nth 1 r-env) (nth 2 r-env)))))
+               (cat (nth 1 r-env) (nth 2 r-env))))
+         ;; Default curated mode (without --all) renders examples/*.aln and skips bulk src/*.aln.
+         (_de (sys-mkdir (cat mini "/examples")))
+         (_we (write-file (cat mini "/examples/hello_demo.aln") "(def hi () 42)\n"))
+         (out-def (cat mini "/out_def"))
+         (st-def (cat mini "/stamps_def"))
+         (r-def
+           (r13-sh "cd \"$1\" && \"$2\" \"$3\" --render-bin \"$4\" --out-dir \"$5\" --stamp-dir \"$6\" --langs 'py' -j 1"
+             (list mini runner script rbin out-def st-def)))
+         (_3 (r13-assert (and (fx= (nth 0 r-def) 0)
+                              (r13-contains (nth 1 r-def) "updated=1 skipped=0 total=1 (1 lang)")
+                              (not (null (sys-lstat (cat out-def "/py/examples/hello_demo.py"))))
+                              (null (sys-lstat (cat out-def "/py/src/xa_mini.py"))))
+               "render-src default mode renders only curated examples/ and skips src/"
+               (cat (nth 1 r-def) (nth 2 r-def))))
+         ;; Cross-out-dir stamp isolation: edit example, render --all into a second out-dir sharing st-def,
+         ;; then re-run default mode into out-def -> MUST re-render out-def with the edited body!
+         (_we2 (write-file (cat mini "/examples/hello_demo.aln") "(def hi () 99)\n"))
+         (out-alt (cat mini "/out_alt"))
+         (r-alt
+           (r13-sh "cd \"$1\" && \"$2\" \"$3\" --all --render-bin \"$4\" --out-dir \"$5\" --stamp-dir \"$6\" --langs 'py' -j 1"
+             (list mini runner script rbin out-alt st-def)))
+         (r-def2
+           (r13-sh "cd \"$1\" && \"$2\" \"$3\" --render-bin \"$4\" --out-dir \"$5\" --stamp-dir \"$6\" --langs 'py' -j 1"
+             (list mini runner script rbin out-def st-def)))
+         (got-def2 (read-file (cat out-def "/py/examples/hello_demo.py")))
+         (_4 (r13-assert (and (fx= (nth 0 r-alt) 0)
+                              (fx= (nth 0 r-def2) 0)
+                              (r13-contains (nth 1 r-def2) "updated=1 skipped=0 total=1 (1 lang)")
+                              (r13-contains got-def2 "99"))
+               "render-src namespaces stamps by out-dir so --all into another dir cannot skip stale showcase output"
+               (cat (nth 1 r-def2) (nth 2 r-def2) " py=" got-def2)))
+         ;; Default (--all --examples-only last-flag-wins) prunes stale src/ files from a previous --all run!
+         (r-prune-src
+           (r13-sh "cd \"$1\" && \"$2\" \"$3\" --all --examples-only --render-bin \"$4\" --out-dir \"$5\" --stamp-dir \"$6\" --langs 'py' -j 1"
+             (list mini runner script rbin out-alt st-def)))
+         (_5 (r13-assert (and (fx= (nth 0 r-prune-src) 0)
+                              (not (null (sys-lstat (cat out-alt "/py/examples/hello_demo.py"))))
+                              (null (sys-lstat (cat out-alt "/py/src/xa_mini.py"))))
+               "render-src default/--examples-only prunes stale src/ files from prior --all runs"
+               (cat (nth 1 r-prune-src) (nth 2 r-prune-src))))
+         ;; Deleting the last example still prunes stale rendered output instead of failing before pruning!
+         (_rm-ex (sys-unlink (cat mini "/examples/hello_demo.aln")))
+         (r-empty
+           (r13-sh "cd \"$1\" && \"$2\" \"$3\" --render-bin \"$4\" --out-dir \"$5\" --stamp-dir \"$6\" --langs 'py' -j 1"
+             (list mini runner script rbin out-def st-def)))
+         (_6 (r13-assert (and (fx= (nth 0 r-empty) 0)
+                              (null (sys-lstat (cat out-def "/py/examples/hello_demo.py"))))
+               "render-src prunes stale output when the last curated example is removed"
+               (cat (nth 1 r-empty) (nth 2 r-empty))))
+         ;; Refusing --all into default docs/rendered prevents accidental re-bloat!
+         (r-refuse-all
+           (r13-sh "cd \"$1\" && \"$2\" \"$3\" --all --render-bin \"$4\" --stamp-dir \"$5\" --langs 'py' -j 1"
+             (list mini runner script rbin st-def)))
+         (_7 (r13-assert (and (fx= (nth 0 r-refuse-all) 1)
+                              (r13-contains (nth 2 r-refuse-all) "refusing --all into docs/rendered"))
+               "render-src refuses --all targeting default docs/rendered"
+               (cat (nth 1 r-refuse-all) (nth 2 r-refuse-all)))))
     t))
 
 
