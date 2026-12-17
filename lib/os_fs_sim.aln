@@ -47,13 +47,6 @@
         ((fx> rem 4096) 4096)
         (t rem))))
 
-  ;; Return the exact bytes of page index pi, expanding absent entries from b4k (single lookup).
-  (def- page-bytes-at ((ps (map i64 str)) (usable i64) (pi i64) (b4k str)) -> str
-    (let ((pg (get-or ps pi "")))
-      (if (fx> (len pg) 0) pg
-        (let ((pl (page-len-at usable pi)))
-          (if (fx= pl 4096) b4k (sub b4k 0 pl))))))
-
   ;; Read multi-page range [off..off+rem) into a single pre-sized !strbuf without intermediate substrings.
   (def- read-multi-loop ((ps (map i64 str)) (usable i64) (pi i64) (off i64) (rem i64) (b4k str) (sb !strbuf)) -> str
     (if (fx<= rem 0)
@@ -90,8 +83,7 @@
           (read-multi-loop ps usable p0 off n b4k (strbuf-new n))))))
 
   ;; Splice data[doff..doff+rem) into sparse pages starting at off, deleting pages that become all-0xFF.
-  (def- splice-pages-loop ((ps (map i64 str)) (usable i64) (off i64) (data str) (doff i64) (rem i64) (b4k str))
-      -> (map i64 str)
+  (def- splice-pages-loop ((ps (map i64 str)) (usable i64) (off i64) (data str) (doff i64) (rem i64) (b4k str)) -> (map i64 str)
     (if (fx<= rem 0)
       ps
       (let* ((pi (fxshr off 12))
@@ -104,7 +96,12 @@
           (let* ((new-pg
                    (if (and (fx= lo 0) (fx= take pl))
                      (if (and (fx= doff 0) (fx= take (len data))) data (sub data doff (fx+ doff take)))
-                     (let* ((cur (page-bytes-at ps usable pi b4k))
+                     (let* ((pg0 (get-or ps pi ""))
+                            (cur
+                              (cond
+                                ((fx> (len pg0) 0) pg0)
+                                ((fx= pl 4096) b4k)
+                                (t (sub b4k 0 pl))))
                             ((sb !strbuf) (strbuf-new pl))
                             ((sb !strbuf) (strbuf-push-slice! sb cur 0 lo))
                             ((sb !strbuf) (strbuf-push-slice! sb data doff (fx+ doff take)))
@@ -280,16 +277,6 @@
        (let ((nxt (fx+ (fx+ off 2) (fxor (at pl off) (fxshl (at pl (fx+ off 1)) 8)))))
          (if (fx> nxt end) -1 (skip-wire-strs pl nxt end (fx- cnt 1)))))))
 
-  ;; Zero-alloc wire skip past one encoded ObjectMeta starting at off (94B header + label + tags + attrs).
-  (def- skip-obj-meta-wire ((pl str) (off i64) (end i64)) -> i64
-    (let ((o1 (if (fx> (fx+ off 94) end) -1 (skip-wire-strs pl (fx+ off 94) end 1))))
-      (if (or (fx< o1 0) (fx> (fx+ o1 2) end)) -1
-        (let* ((nt (fxor (at pl o1) (fxshl (at pl (fx+ o1 1)) 8)))
-               (o2 (skip-wire-strs pl (fx+ o1 2) end nt)))
-          (if (or (fx< o2 0) (fx> (fx+ o2 2) end)) -1
-            (let ((na (fxor (at pl o2) (fxshl (at pl (fx+ o2 1)) 8))))
-              (skip-wire-strs pl (fx+ o2 2) end (fxshl na 1))))))))
-
   ;; Shared zero-alloc 2:COMMIT inline-blob scanner for os_fs_log:
   ;; when `rec-off >= 0`, indexes `(cid -> [abs_off, ilen, 0])` into `locs`; when `rec-off < 0`, records `cid` in `ecm`.
   ;; Returns `(vec ok map count)` (`ok == nil` on unknown op tag or truncation so callers can fall back to full decode).
@@ -300,7 +287,12 @@
       (let ((tag (at pl off)))
         (cond
           ((fx= tag 1)
-           (let ((o1 (skip-obj-meta-wire pl (fx+ off 1) end)))
+           (let ((o1 (let* ((m0 (fx+ off 1))
+                            (s1 (if (fx> (fx+ m0 94) end) -1 (skip-wire-strs pl (fx+ m0 94) end 1))))
+                       (if (or (fx< s1 0) (fx> (fx+ s1 2) end)) -1
+                         (let ((s2 (skip-wire-strs pl (fx+ s1 2) end (bytes-u16-at pl s1))))
+                           (if (or (fx< s2 0) (fx> (fx+ s2 2) end)) -1
+                             (skip-wire-strs pl (fx+ s2 2) end (fxshl (bytes-u16-at pl s2) 1))))))))
              (if (or (fx< o1 0) (fx>= o1 end))
                (vec nil dst n)
                (let ((hi (at pl o1)))
@@ -351,11 +343,11 @@
 
   ;; Tombstone erased object ID `oid` across all SyncPeerState entries of a Space.
   (def os-fs-sim-tombstone-sync-peers ((oid i64) (peers (map str SyncPeerState))) -> (map str SyncPeerState)
-    (map-fold (lambda ((acc (map str SyncPeerState)) (k str) (sp SyncPeerState)) -> (map str SyncPeerState)
-                (let ((pr (erase-peer-map (map-keys (syncpeerstate-id-map sp)) (syncpeerstate-id-map sp)
-                                          (syncpeerstate-erased-remote-ids sp) oid (syncpeerstate-last-remote-seq sp))))
-                  (put acc k (make-syncpeerstate (syncpeerstate-peer-id sp) (syncpeerstate-remote-space-id sp)
-                                                 (syncpeerstate-last-remote-seq sp) (car pr) (cdr pr)))))
+    (map-fold (lambda ((a (map str SyncPeerState)) (k str) (v SyncPeerState)) -> (map str SyncPeerState)
+                (let ((pr (erase-peer-map (map-keys (syncpeerstate-id-map v)) (syncpeerstate-id-map v)
+                                          (syncpeerstate-erased-remote-ids v) oid (syncpeerstate-last-remote-seq v))))
+                  (put a k (make-syncpeerstate (syncpeerstate-peer-id v) (syncpeerstate-remote-space-id v)
+                                               (syncpeerstate-last-remote-seq v) (car pr) (cdr pr)))))
               peers peers))
 
   ;; Apply persisted PolicyFloor tightening onto ObjectMeta `om` when present in `flrs`.
@@ -379,9 +371,9 @@
 
   ;; Collect all object root CIDs referenced by live entries map `ents`.
   (def os-fs-sim-collect-cid-set-ents ((ents (map i64 ObjectMeta)) (acc (map str bool))) -> (map str bool)
-    (map-fold (lambda ((m (map str bool)) (k i64) (om ObjectMeta)) -> (map str bool) (put m (objectmeta-cid om) t)) acc ents))
+    (map-fold (lambda ((a (map str bool)) (k i64) (v ObjectMeta)) -> (map str bool) (put a (objectmeta-cid v) t)) acc ents))
 
   ;; Collect all object root CIDs referenced across retained snapshots `snps`.
   (def os-fs-sim-collect-cid-set-snps ((snps (map i64 SnapshotRecord)) (acc (map str bool))) -> (map str bool)
-    (map-fold (lambda ((m (map str bool)) (k i64) (sr SnapshotRecord)) -> (map str bool)
-                (os-fs-sim-collect-cid-set-ents (snapshotrecord-entries sr) m)) acc snps)))
+    (map-fold (lambda ((a (map str bool)) (k i64) (v SnapshotRecord)) -> (map str bool)
+                (os-fs-sim-collect-cid-set-ents (snapshotrecord-entries v) a)) acc snps)))
