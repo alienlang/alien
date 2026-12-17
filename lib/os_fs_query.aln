@@ -63,11 +63,6 @@
   ;; 1. Inverted Index Construction & Candidate Selection (obj_ids ONLY)
   ;; ---------------------------------------------------------------------------
 
-  ;; Append oid to the list stored at key k in a string-keyed postings map (skipping adjacent dupes).
-  (def- add-str-posting ((m (map str (list i64))) (k str) (oid i64)) -> (map str (list i64))
-    (let ((cur (get-or m k nil)))
-      (if (and (not (null cur)) (fx= (car cur) oid)) m (put m k (cons oid cur)))))
-
   ;; Append oid to the list stored at key k in an i64-keyed postings map (skipping adjacent dupes).
   (def- add-i64-posting ((m (map i64 (list i64))) (k i64) (oid i64)) -> (map i64 (list i64))
     (let ((cur (get-or m k nil)))
@@ -75,18 +70,15 @@
 
   ;; Index all tags of an object into the by-tag postings map.
   (def- index-tags ((m (map str (list i64))) (ts (list str)) (oid i64)) -> (map str (list i64))
-    (if (null ts) m (index-tags (add-str-posting m (car ts) oid) (cdr ts) oid)))
+    (if (null ts) m
+      (let* ((k (car ts)) (cur (get-or m k nil)))
+        (index-tags (if (and (not (null cur)) (fx= (car cur) oid)) m (put m k (cons oid cur))) (cdr ts) oid))))
 
   ;; Reverse every postings list in a string-keyed map once at build time so lists are strictly ascending.
-  (def- rev-str-postings ((m (map str (list i64)))) -> (map str (list i64))
-    (map-fold (lambda ((acc (map str (list i64))) (k str) (xs (list i64))) -> (map str (list i64))
-                (put acc k (reverse xs)))
-              (map) m))
-
   ;; Reverse every postings list in an i64-keyed map once at build time so lists are strictly ascending.
   (def- rev-i64-postings ((m (map i64 (list i64)))) -> (map i64 (list i64))
-    (map-fold (lambda ((acc (map i64 (list i64))) (k i64) (xs (list i64))) -> (map i64 (list i64))
-                (put acc k (reverse xs)))
+    (map-fold (lambda ((a (map i64 (list i64))) (k i64) (v (list i64))) -> (map i64 (list i64))
+                (put a k (reverse v)))
               (map) m))
 
   ;; Fold sorted object IDs of a Space into ascending, deduplicated postings maps.
@@ -95,8 +87,9 @@
                         (bc (map i64 (list i64))) (bl (map str i64)) (all (list i64)) (cnt i64)) -> QueryIndex
     (if (null ids)
       (make-queryindex (spacestate-space-id sp) (spacestate-space-gen sp)
-                       (spacestate-root-cid sp) cnt (rev-str-postings bt) (rev-i64-postings bty)
-                       (rev-i64-postings bc) bl (reverse all))
+                       (spacestate-root-cid sp) cnt
+                       (map-fold (lambda ((a (map str (list i64))) (k str) (v (list i64))) -> (map str (list i64)) (put a k (reverse v))) (map) bt)
+                       (rev-i64-postings bty) (rev-i64-postings bc) bl (reverse all))
       (let* ((oid (car ids))
              (om (os-fs-overlay-read-meta (get (spacestate-entries sp) oid) sp))
              (bt1 (index-tags bt (objectmeta-tags om) oid))
@@ -144,14 +137,6 @@
         (type-mask-loop bty tmask (fx* bit 2)
           (cond ((null p) acc) ((null acc) p) (t (merge-sorted-i64 acc p nil)))))))
 
-  ;; Resolve candidate obj_ids for type-mask (O(1) direct lookup for single-bit masks).
-  (def- type-mask-cands ((bty (map i64 (list i64))) (tmask i64)) -> (list i64)
-    (let ((tm (fxand tmask 4095)))
-      (cond
-        ((fx= tm 0) nil)
-        ((fx= (fxand tm (fx- tm 1)) 0) (get-or bty tm nil))
-        (t (type-mask-loop bty tm 1 nil)))))
-
   ;; Return sorted candidate obj_ids from QueryIndex matching spec (never authoritative).
   ;; Postings built by os-fs-query-build-index are already ascending & deduplicated (O(1) tag/single-type fast path).
   (def os-fs-query-candidates ((idx QueryIndex) (spec QuerySpec)) -> (list i64)
@@ -163,20 +148,15 @@
         ((fx<= tmask 0) c0)
         ((null c0) nil)
         (t
-         (let ((tc (type-mask-cands (queryindex-by-type idx) tmask)))
+         (let* ((tm (fxand tmask 4095)) (bty (queryindex-by-type idx))
+                (tc (cond ((fx= tm 0) nil)
+                          ((fx= (fxand tm (fx- tm 1)) 0) (get-or bty tm nil))
+                          (t (type-mask-loop bty tm 1 nil)))))
            (if (not has-tag) tc (intersect-sorted-i64 c0 tc nil)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Authoritative Filtering, Provenance Merge, Sorting & Pagination
   ;; ---------------------------------------------------------------------------
-
-  ;; True when string s begins with prefix p.
-  (def- has-prefix-p ((s str) (p str)) -> bool
-    (let ((pl (len p)))
-      (cond
-        ((fx= pl 0) t)
-        ((fx< (len s) pl) nil)
-        (t (string-eq-at s 0 p)))))
 
   ;; Apply PolicyFloor to live ObjectMeta om without redundant entries lookup or struct allocation when unchanged.
   (def- overlay-live-meta ((om ObjectMeta) (flrs (map i64 PolicyFloor))) -> ObjectMeta
@@ -194,28 +174,6 @@
                              (objectmeta-owner-dom om) (objectmeta-size om) (objectmeta-created-ms om)
                              (objectmeta-updated-ms om) (objectmeta-rev om) (objectmeta-label om)
                              (objectmeta-tags om) (objectmeta-attrs om)))))))
-
-  ;; Exact per-row Root-13 visibility predicate for QUERY (req_ops_mask = 33) once query-auth-with-p verified
-  ;; all cap/dom/boot/lease/space/op-mask invariants. For req_ops_mask = 33 (READ|QUERY), both class 2 and class 3
-  ;; require caller-dom == obj-owner (matches os-acc-visible-mode-ok & os-acc-obj-common-ok identically).
-  (def- row-visible-for-query-p ((oid i64) (om ObjectMeta) (erased i64) (cap acc/CapRecord) (d-id i64)
-                                 (has-rtag bool) (has-pcid bool)) -> bool
-    (let ((cls (objectmeta-conf-cls om)) (sld (objectmeta-sealed om)) (sks (objectmeta-allowed-sinks om))
-          (own (objectmeta-owner-dom om)) (ty (objectmeta-type-bit om)) (pep (objectmeta-policy-epoch om))
-          (cflags (acc/caprecord-flags cap)))
-      (and (fx= erased 0)
-           (fx>= oid 1) (fx<= oid 4503599627370495)
-           (fx>= pep 1) (fx<= pep 4503599627370495)
-           (fx>= own 1) (fx<= own 4503599627370495)
-           (fx>= cls 0) (fx<= cls 3) (fx<= cls (acc/caprecord-max-cls cap))
-           (or (fx= sld 0) (fx= sld 1))
-           (fx>= sks 0) (fx<= sks 63) (fx= (fxand sks 1) 1)
-           (fx>= ty 1) (fx<= ty 2048) (fx= (fxand ty (fx- ty 1)) 0)
-           (fx= (fxand (acc/caprecord-type-mask cap) ty) ty)
-           (or (fx= (fxand cflags 2) 0) (and (fx= (acc/caprecord-obj-id cap) oid) (fx= (acc/caprecord-policy-epoch cap) pep)))
-           (or (fx< cls 2) (fx= d-id own))
-           (or (not has-rtag) (not (null (member (acc/caprecord-req-tag cap) (objectmeta-tags om)))))
-           (or (not has-pcid) (equal (acc/caprecord-pinned-cid cap) (objectmeta-cid om))))))
 
   ;; Zero-alloc register-only fast loop for unscoped tag queries on Spaces without fences or extra spec filters.
   ;; Calls acc/os-acc-hwm-next directly (single source of truth for Root-9 taint merge).
@@ -267,12 +225,22 @@
                        (os-fs-overlay-read-meta om0 sp)))
                  (cap (at env 2)) (d-id (at env 3))
                  (erased (os-fs-obj-erased-bit sp oid))
-                 (vis (row-visible-for-query-p oid om erased cap d-id (at env 4) (at env 5))))
+                 (vis (let ((cls (objectmeta-conf-cls om)) (sld (objectmeta-sealed om)) (sks (objectmeta-allowed-sinks om))
+                            (own (objectmeta-owner-dom om)) (ty (objectmeta-type-bit om)) (pep (objectmeta-policy-epoch om)))
+                        (and (fx= erased 0) (fx>= oid 1) (fx<= oid 4503599627370495) (fx>= pep 1) (fx<= pep 4503599627370495)
+                             (fx>= own 1) (fx<= own 4503599627370495) (fx>= cls 0) (fx<= cls 3) (fx<= cls (acc/caprecord-max-cls cap))
+                             (or (fx= sld 0) (fx= sld 1)) (fx>= sks 0) (fx<= sks 63) (fx= (fxand sks 1) 1)
+                             (fx>= ty 1) (fx<= ty 2048) (fx= (fxand ty (fx- ty 1)) 0)
+                             (fx= (fxand (acc/caprecord-type-mask cap) ty) ty)
+                             (or (fx= (fxand (acc/caprecord-flags cap) 2) 0) (and (fx= (acc/caprecord-obj-id cap) oid) (fx= (acc/caprecord-policy-epoch cap) pep)))
+                             (or (fx< cls 2) (fx= d-id own))
+                             (or (not (at env 4)) (not (null (member (acc/caprecord-req-tag cap) (objectmeta-tags om)))))
+                             (or (not (at env 5)) (equal (acc/caprecord-pinned-cid cap) (objectmeta-cid om)))))))
             (if (not vis)
               (eval-cands-fused (cdr cands) env hwm fhwm sinks acc cnt prev-oid asc-p)
               (let* ((tag (at env 6)) (lp (at env 7)) (tm (at env 8)) (lo (at env 9)) (hi (at env 10))
                      (ok-spec (and (or (fx= (len tag) 0) (not (null (member tag (objectmeta-tags om)))))
-                                   (or (fx= (len lp) 0) (has-prefix-p (objectmeta-label om) lp))
+                                   (or (fx= (len lp) 0) (and (fx>= (len (objectmeta-label om)) (len lp)) (string-eq-at (objectmeta-label om) 0 lp)))
                                    (or (fx<= tm 0) (not (fx= (fxand tm (objectmeta-type-bit om)) 0)))
                                    (or (fx< lo 0) (fx>= (objectmeta-conf-cls om) lo))
                                    (or (fx< hi 0) (fx<= (objectmeta-conf-cls om) hi)))))
@@ -379,28 +347,9 @@
     (if (or (fx<= n 0) (null xs)) (reverse acc)
       (take-rows (cdr xs) (fx- n 1) (cons (car xs) acc))))
 
-  ;; Apply offset and limit pagination using O(N) bounded top-K when limit is small, else O(N log N) merge sort.
-  (def- sort-and-paginate-rows ((rows (list ObjectMeta)) (sb str) (offset i64) (limit i64)) -> (list ObjectMeta)
-    (let ((off (if (fx> offset 0) offset 0)))
-      (if (and (fx> limit 0) (fx>= off 0) (fx<= off 64) (fx<= limit 64) (fx<= (fx+ off limit) 64))
-        (let ((top-asc (select-top-k-tr rows (fx+ off limit) sb nil 0)))
-          (if (fx> off 0) (drop-rows top-asc off) top-asc))
-        (let* ((sorted (msort-runs-tr (make-runs-tr rows nil) sb))
-               (after-off (if (fx> off 0) (drop-rows sorted off) sorted)))
-          (if (fx> limit 0) (take-rows after-off limit nil) after-off)))))
-
   ;; ---------------------------------------------------------------------------
   ;; 3. Lock-Ordered Guard Acquisition, Auth-First Check & Execution
   ;; ---------------------------------------------------------------------------
-
-  ;; Verify all 3 query guards (DeliveryGate shared -> SpaceCommitBarrier -> DomainProvLock) are free.
-  (def- check-query-guards-err ((st FsStore) (sid i64) (did i64)) -> str
-    (let ((g (fsstore-guards st)) (hs (fsstore-held-spaces st)) (hd (fsstore-held-doms st)))
-      (cond
-        ((or (os-fs-store-quarantined-p st) (guardstate-delivery-excl g)) "ERR_STATE: DeliveryGate closed or quarantined")
-        ((and (fx> (len hs) 0) (or (has hs sid) (has hs 0))) "ERR_STATE: SpaceCommitBarrier busy for Space")
-        ((and (fx> (len hd) 0) (has hd did)) "ERR_STATE: DomainProvLock busy for domain")
-        (t ""))))
 
   ;; Record balanced acquire+release of the 3 query guards (identical GuardState to 3 enters + 3 leaves).
   (def- store-record-query-guards ((st FsStore) (caps (map i64 acc/CapRecord)) (doms (map i64 acc/DomainState))
@@ -421,15 +370,6 @@
                     (fsstore-locked-blob-cids st) (fsstore-wiped-spaces st) (fsstore-broker-resvs st)
                     (fsstore-next-resv-id st) (fsstore-held-spaces st) (fsstore-held-doms st)
                     (fsstore-active-handoffs st) (fsstore-next-handoff-id st) (fsstore-extent-cids st) (fsstore-wire-cache st))))
-
-  ;; True only when idx matches live SpaceState (space-id, space-gen, root-cid, entry-count) in O(1).
-  ;; Invariant: make-queryindex is private to os_fs_query; os-fs-query-build-index guarantees
-  ;; entry-count == (len all-ids) and strictly ascending deduplicated postings in by-tag/by-type/by-cls.
-  (def- query-index-valid-p ((idx QueryIndex) (sp SpaceState) (sid i64)) -> bool
-    (and (fx= (queryindex-space-id idx) sid)
-         (fx= (queryindex-space-gen idx) (spacestate-space-gen sp))
-         (fx= (queryindex-entry-count idx) (len (spacestate-entries sp)))
-         (equal (queryindex-root-cid idx) (spacestate-root-cid sp))))
 
   ;; Check query capability authority & all cap-level Root-13 range invariants once before the row loop.
   (def- query-auth-with-p ((st FsStore) (cap acc/CapRecord) (dom acc/DomainState) (sp SpaceState)
@@ -453,12 +393,6 @@
            (fx>= cs 0) (fx<= cs 63) (fx= (fxand cs 1) 1)
            (or (fx= (fxand cf 2) 2) (fx= (acc/caprecord-obj-id cap) 0)))))
 
-  ;; Paginate rows already verified strictly ascending by obj_id in O(offset + limit) without re-sorting.
-  (def- paginate-presorted-rows ((rows (list ObjectMeta)) (offset i64) (limit i64)) -> (list ObjectMeta)
-    (let* ((off (if (fx> offset 0) offset 0))
-           (after-off (if (fx> off 0) (drop-rows rows off) rows)))
-      (if (fx> limit 0) (take-rows after-off limit nil) after-off)))
-
   ;; Shared authoritative query core over entry map `ents` (live SpaceState or pinned ReadView).
   (def- exec-query-over-entries ((st FsStore) (cap-slot i64) (caller-dom i64) (now-ms i64)
                                  (space-id i64) (idx (? QueryIndex)) (ents-opt (? (map i64 ObjectMeta)))
@@ -475,12 +409,21 @@
                         (acc/accctx-anc-alive (os-fs-make-ctx-for st cap now-ms live-oep)))))
             (if (not (query-auth-with-p st cap dom sp anc caller-dom now-ms space-id))
               (res/Err "ERR_RIGHTS: query denied")
-              (let ((gerr (check-query-guards-err st space-id caller-dom)))
+              (let ((gerr (let ((g (fsstore-guards st)) (hs (fsstore-held-spaces st)) (hd (fsstore-held-doms st)))
+                            (cond
+                              ((or (os-fs-store-quarantined-p st) (guardstate-delivery-excl g)) "ERR_STATE: DeliveryGate closed or quarantined")
+                              ((and (fx> (len hs) 0) (or (has hs space-id) (has hs 0))) "ERR_STATE: SpaceCommitBarrier busy for Space")
+                              ((and (fx> (len hd) 0) (has hd caller-dom)) "ERR_STATE: DomainProvLock busy for domain")
+                              (t "")))))
                 (if (fx> (len gerr) 0)
                   (res/Err gerr)
                   (let* ((live-p (null ents-opt))
                          (ents (if (null ents-opt) (spacestate-entries sp) ents-opt))
-                         (cands (if (and live-p (not (null idx)) (query-index-valid-p idx sp space-id))
+                         (cands (if (and live-p (not (null idx))
+                                         (fx= (queryindex-space-id idx) space-id)
+                                         (fx= (queryindex-space-gen idx) (spacestate-space-gen sp))
+                                         (fx= (queryindex-entry-count idx) (len (spacestate-entries sp)))
+                                         (equal (queryindex-root-cid idx) (spacestate-root-cid sp)))
                                   (os-fs-query-candidates idx spec)
                                   (map-keys ents)))
                          (fcs (spacestate-fences sp))
@@ -508,8 +451,16 @@
                              (off (queryspec-offset spec)) (lim (queryspec-limit spec))
                              (paged (cond
                                       ((and (equal sb "obj_id") asc-p (fx<= off 0) (or (fx<= lim 0) (fx<= total lim))) retained)
-                                      ((and (equal sb "obj_id") asc-p) (paginate-presorted-rows retained off lim))
-                                      (t (sort-and-paginate-rows retained sb off lim))))
+                                      ((and (equal sb "obj_id") asc-p)
+                                       (let ((ao (if (fx> off 0) (drop-rows retained off) retained)))
+                                         (if (fx> lim 0) (take-rows ao lim nil) ao)))
+                                      (t (let ((o0 (if (fx> off 0) off 0)))
+                                           (if (and (fx> lim 0) (fx<= o0 64) (fx<= lim 64) (fx<= (fx+ o0 lim) 64))
+                                             (let ((ta (select-top-k-tr retained (fx+ o0 lim) sb nil 0)))
+                                               (if (fx> o0 0) (drop-rows ta o0) ta))
+                                             (let* ((sr (msort-runs-tr (make-runs-tr retained nil) sb))
+                                                    (ao (if (fx> o0 0) (drop-rows sr o0) sr)))
+                                               (if (fx> lim 0) (take-rows ao lim nil) ao)))))))
                              (qres (make-queryresult paged total hwm1 fhwm1 sks1))
                              (caps1 (if (fx= (fxand (acc/caprecord-flags cap) (acc/CAP-FLAG-ONESHOT)) 0)
                                       (fsstore-cap-table st)
