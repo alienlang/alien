@@ -332,7 +332,7 @@
 
   ;; Parses a classic "xref" section at offset p (just after the keyword); a /XRefStm entry is merged under it, unless
   ;; a newer section already read that stream (done): its entries are then all merged already.
-  (def- classic-section ((d Doc) (p i64) (done (list i64))) -> (r/Result Section str)
+  (def- classic-section ((d Doc) (p i64) (done (map i64 bool))) -> (r/Result Section str)
     (let* ((s (doc-src d)) (n (len s)) (lim (doc-limits d)))
       (bind ((m (map i64 XRef)) (tp i64)) (table-subsections s p n (map) 0 lim)
         (cond
@@ -341,7 +341,7 @@
           (t (bind ((tr po/Obj) (q i64)) (po/parse-value s tp n 0 lim)
                (match tr
                  ((po/PDict _) (let ((xs (po/dict-int tr "XRefStm" -1)) (prev (po/dict-int tr "Prev" -1)))
-                                 (if (or (fx< xs 0) (not (null (member xs done)))) (r/Ok (make-section m tr prev 0 -1))
+                                 (if (or (fx< xs 0) (has done xs)) (r/Ok (make-section m tr prev 0 -1))
                                    (bind ((res (r/Result Section str)) (w i64)) (stream-section d xs)
                                      (match res
                                        ((r/Ok sec) (r/Ok (make-section (overlay (section-entries sec) m) tr prev w xs)))
@@ -443,8 +443,8 @@
   (def- nv-loop ((xs (vec po/Obj)) (i i64) (acc (list f64))) -> (list f64)
     (if (fx>= i (len xs)) (reverse acc) (nv-loop xs (fx+ i 1) (cons (po/obj-num (at xs i) 0.0) acc))))
 
-  ;; Parses the section at offset off (classic table or xref stream); done lists the /XRefStm streams already read.
-  (def- section-at ((d Doc) (off i64) (done (list i64))) -> (r/Result Section str)
+  ;; Parses the section at offset off (classic table or xref stream); done tracks /XRefStm streams already read in O(1).
+  (def- section-at ((d Doc) (off i64) (done (map i64 bool))) -> (r/Result Section str)
     (let* ((s (doc-src d)) (n (len s)) (p (if (and (fx>= off 0) (fx< off n)) (po/skip-ws s off n) n)))
       (cond ((fx>= p n) (r/Err "pdf: startxref offset out of range"))
             ((kw-at? s p n "xref") (classic-section d (fx+ p 4) done))
@@ -466,16 +466,16 @@
     (if has-tr (po/PDict (reverse tr-rev)) (po/PNull)))
 
   ;; Follows the /Prev chain newest first, merging entries and trailers in O(total-keys) time; offsets already seen
-  ;; stop the chain, and so does cross-reference stream decoding past the total limit (used bytes so far, checked
-  ;; first so that the last section counts too; an error when strict).
-  (def- chain ((d Doc) (off i64) (seen (list i64)) (m (map i64 XRef)) (tr-rev (list (pair str po/Obj))) (has-tr bool)
-               (k i64) (strict bool) (done (list i64)) (used i64)) -> (r/Result Doc str)
+  ;; stop the chain in O(1) via hash sets, and so does cross-reference stream decoding past the total limit (used bytes
+  ;; so far, checked first so that the last section counts too; an error when strict).
+  (def- chain ((d Doc) (off i64) (seen (map i64 bool)) (m (map i64 XRef)) (tr-rev (list (pair str po/Obj))) (has-tr bool)
+               (k i64) (strict bool) (done (map i64 bool)) (used i64)) -> (r/Result Doc str)
     (cond
       ((fx> used (po/limits-max-total (doc-limits d)))
        (if strict (r/Err "pdf: decoded cross-reference streams exceed limit")
          (r/Ok (doc-with-trailer (doc-with-xref d m) (finish-trailer tr-rev has-tr)))))
       ((fx< off 0) (r/Ok (doc-with-trailer (doc-with-xref d m) (finish-trailer tr-rev has-tr))))
-      ((not (null (member off seen)))
+      ((has seen off)
        (if strict (r/Err "pdf: cyclic /Prev chain")
          (r/Ok (doc-with-trailer (doc-with-xref d m) (finish-trailer tr-rev has-tr)))))
       ((fx> k 1024) (r/Err "pdf: too many cross-reference sections"))
@@ -486,8 +486,8 @@
             (let ((m2 (fold-entries (map-keys (section-entries sec)) (section-entries sec) m (doc-limits d))))
               (if (fx> (len m2) (po/limits-max-xref (doc-limits d))) (r/Err "pdf: too many cross-reference entries")
                 (bind ((tr2 (list (pair str po/Obj))) (has2 bool)) (push-trailer tr-rev has-tr (section-trailer sec))
-                  (chain d (section-prev sec) (cons off seen) m2 tr2 has2 (fx+ k 1) strict
-                         (if (fx< (section-xstm sec) 0) done (cons (section-xstm sec) done))
+                  (chain d (section-prev sec) (put seen off t) m2 tr2 has2 (fx+ k 1) strict
+                         (if (fx< (section-xstm sec) 0) done (put done (section-xstm sec) t))
                          (fx+ used (section-decoded sec)))))))))))
 
   ;; Adds a section's entries to the merged map (older sections never override newer ones).
@@ -663,7 +663,7 @@
       (if (equal ver "") (r/Err "pdf: missing %PDF header")
         (let* ((d0 (make-doc s (map) (po/PNull) (map) lim ver nil (end-index s))) (sx (find-startxref s))
                (off (if (fx< sx 0) -1 (bind ((v i64) (_e i64)) (uint-tok s (fx+ sx 9) (len s)) v)))
-               (first (if (fx< off 0) (r/Err "pdf: startxref not found") (chain d0 off nil (map) nil nil 0 (not repair?) nil 0)))
+               (first (if (fx< off 0) (r/Err "pdf: startxref not found") (chain d0 off (map) (map) nil nil 0 (not repair?) (map) 0)))
                (opened (match first
                          ((r/Ok d) (cond ((po/dict-has? (doc-trailer d) "Root") (r/Ok d)) (repair? (repair d0)) (t (r/Err "pdf: trailer has no /Root"))))
                          ((r/Err e) (if (or (not repair?) (equal e "pdf: too many cross-reference entries")) (r/Err e) (repair d0))))))
@@ -812,6 +812,38 @@
   (def- pi-loop ((ps (vec Page)) (num i64) (i i64)) -> i64
     (cond ((fx>= i (len ps)) -1) ((fx= (page-num (at ps i)) num) i) (t (pi-loop ps num (fx+ i 1)))))
 
+  ;; Builds an O(P) object-number -> first-page-index map preserving pi-loop's first-match semantics.
+  (def- page-index-map-loop ((ps (vec Page)) (i i64) (m (map i64 i64))) -> (map i64 i64)
+    (if (fx>= i (len ps))
+      m
+      (let ((num (page-num (at ps i))))
+        (page-index-map-loop ps (fx+ i 1)
+          (if (not (has m num)) (put m num i) m)))))
+
+  ;; Returns an object-number -> page-index lookup map for ps.
+  (def- page-index-map ((ps (vec Page))) -> (map i64 i64)
+    (page-index-map-loop ps 0 (map)))
+
+  ;; Lazy page-object-number lookup state over ps: scans ps linearly while accumulating scan steps, and builds an
+  ;; O(1) first-match map once cumulative scan work reaches 32 * |ps| so early-page lookups stay O(1) per page while
+  ;; heavy lookup workloads amortize to O(P + lookups).
+  (struct PageIdx (ps-ref (vec Page)) (pmap (map i64 i64)) (has-map bool) (work i64))
+
+  ;; Empty lazy lookup state bound to ps.
+  (def- pageidx-empty ((ps (vec Page))) -> PageIdx (make-pageidx ps (map) nil 0))
+
+  ;; Looks up page object number num in pi, lazily materializing the O(1) map once cumulative scan work >= 32 * |ps|.
+  (def- pageidx-lookup ((pi PageIdx) (ps (vec Page)) (num i64)) -> (values i64 PageIdx)
+    (cond
+      ((pageidx-has-map pi) (values (get-or (pageidx-pmap pi) num -1) pi))
+      ((fx>= (pageidx-work pi) (fx* 32 (len ps)))
+       (let ((pm (page-index-map ps)))
+         (values (get-or pm num -1) (make-pageidx ps pm t (pageidx-work pi)))))
+      (t
+       (let* ((idx (page-index-of ps num))
+              (steps (if (fx>= idx 0) (fx+ idx 1) (len ps))))
+         (values idx (make-pageidx ps (pageidx-pmap pi) nil (fx+ (pageidx-work pi) steps)))))))
+
   ;; The decoded content of a page: one stream, or an array of streams joined with "\n" separators as pypdf does.
   (def page-contents ((d Doc) (p Page)) -> (r/Result str str)
     (bind ((res (r/Result str str)) (_w i64)) (page-contents-cost d p (content-cap (doc-limits d))) res))
@@ -957,18 +989,19 @@
   ;; One annotation: subtype, rectangle, URI of a /URI action ("" when none) and destination page index (-1).
   (struct Annot (subtype str) (rect (vec f64)) (uri str) (dest-page i64))
 
-  ;; Page index of an explicit destination array (its first element is a page reference or an index).
-  (def- dest-page ((d Doc) (ps (vec Page)) (dest po/Obj)) -> i64 (dest-page-k d ps dest 0))
-
-  ;; dest-page following at most 8 nested /D dictionaries (a cyclic /D chain yields -1).
-  (def- dest-page-k ((d Doc) (ps (vec Page)) (dest po/Obj) (k i64)) -> i64
-    (if (fx> k 8) -1
+  ;; Page index of an explicit destination array using lazy O(1) page-index state pi (at most 8 nested /D dicts).
+  (def- dest-page-k ((d Doc) (ps (vec Page)) (pi PageIdx) (dest po/Obj) (k i64)) -> (values i64 PageIdx)
+    (if (fx> k 8) (values -1 pi)
       (let ((r (resolve-dict d dest)))
         (match r
-          ((po/PArr xs) (if (fx= (len xs) 0) -1
-                          (match (at xs 0) ((po/PRef n _) (page-index-of ps n)) ((po/PInt i) (if (and (fx>= i 0) (fx< i (len ps))) i -1)) (_ -1))))
-          ((po/PDict _) (dest-page-k d ps (po/dict-get-or-null r "D") (fx+ k 1)))
-          (_ -1)))))
+          ((po/PArr xs)
+           (if (fx= (len xs) 0) (values -1 pi)
+             (match (at xs 0)
+               ((po/PRef n _) (pageidx-lookup pi ps n))
+               ((po/PInt i) (values (if (and (fx>= i 0) (fx< i (len ps))) i -1) pi))
+               (_ (values -1 pi)))))
+          ((po/PDict _) (dest-page-k d ps pi (po/dict-get-or-null r "D") (fx+ k 1)))
+          (_ (values -1 pi))))))
 
   ;; The annotations of a page, in /Annots order (at most max-n, clamped to 0..100000).
   (def page-annots-limit ((d Doc) (ps (vec Page)) (p Page) (max-n i64)) -> (list Annot)
@@ -976,18 +1009,19 @@
       (if (fx= cap 0)
         nil
         (match (dict-res d (page-dict p) "Annots")
-          ((po/PArr xs) (annots-loop d ps xs 0 cap nil))
+          ((po/PArr xs) (annots-loop d ps (pageidx-empty ps) xs 0 cap nil))
           (_ nil)))))
 
   ;; The annotations of a page, in /Annots order (at most 100000).
   (def page-annots ((d Doc) (ps (vec Page)) (p Page)) -> (list Annot)
     (page-annots-limit d ps p 100000))
 
-  ;; A page annotation scan: the records, the /Annots entries visited (every kind) and the document's resolution memo.
-  (struct AnnotScan (annots (list Annot)) (used i64) (memo (map i64 po/Obj)))
+  ;; A page annotation scan: the records, the /Annots entries visited (every kind), the document's resolution memo,
+  ;; and a pointer-keyed lazy O(1) page-number -> page-index lookup state reused across pages of the same document.
+  (struct AnnotScan (annots (list Annot)) (used i64) (memo (map i64 po/Obj)) (pidx PageIdx))
 
   ;; The starting scan state of a document (no records, empty memo).
-  (def annotscan-empty () -> AnnotScan (make-annotscan nil 0 (map)))
+  (def annotscan-empty () -> AnnotScan (make-annotscan nil 0 (map) (pageidx-empty (vec))))
 
   ;; Resolves o through memo m: every indirect object loads at most once per document scan (32-link chains).
   (def- mres ((d Doc) (m (map i64 po/Obj)) (o po/Obj) (k i64)) -> (values po/Obj (map i64 po/Obj))
@@ -1013,51 +1047,61 @@
            (values (vec 0.0 0.0 0.0 0.0) m1)))
         (_ (values (vec 0.0 0.0 0.0 0.0) m1)))))
 
-  ;; Memoized destination page (at most 8 nested /D dictionaries).
-  (def- dest-m ((d Doc) (ps (vec Page)) (m (map i64 po/Obj)) (dest po/Obj) (k i64)) -> (values i64 (map i64 po/Obj))
-    (if (fx> k 8) (values -1 m)
+  ;; Memoized destination page (at most 8 nested /D dictionaries) using lazy O(1) page-index state pi.
+  (def- dest-m ((d Doc) (ps (vec Page)) (pi PageIdx) (m (map i64 po/Obj)) (dest po/Obj) (k i64))
+      -> (values i64 PageIdx (map i64 po/Obj))
+    (if (fx> k 8) (values -1 pi m)
       (bind ((r po/Obj) (m1 (map i64 po/Obj))) (mres d m dest 0)
         (match r
-          ((po/PArr xs) (values (if (fx= (len xs) 0) -1
-                                  (match (at xs 0) ((po/PRef n _) (page-index-of ps n))
-                                    ((po/PInt i) (if (and (fx>= i 0) (fx< i (len ps))) i -1)) (_ -1)))
-                                m1))
-          ((po/PDict _) (dest-m d ps m1 (po/dict-get-or-null r "D") (fx+ k 1)))
-          (_ (values -1 m1))))))
+          ((po/PArr xs)
+           (if (fx= (len xs) 0) (values -1 pi m1)
+             (match (at xs 0)
+               ((po/PRef n _)
+                (bind ((pg i64) (pi2 PageIdx)) (pageidx-lookup pi ps n)
+                  (values pg pi2 m1)))
+               ((po/PInt i) (values (if (and (fx>= i 0) (fx< i (len ps))) i -1) pi m1))
+               (_ (values -1 pi m1)))))
+          ((po/PDict _) (dest-m d ps pi m1 (po/dict-get-or-null r "D") (fx+ k 1)))
+          (_ (values -1 pi m1))))))
 
   ;; Destination page of annotation a with action act.
-  (def- annot-dest ((d Doc) (ps (vec Page)) (m (map i64 po/Obj)) (a po/Obj) (act po/Obj)) -> (values i64 (map i64 po/Obj))
-    (cond ((po/dict-has? a "Dest") (dest-m d ps m (po/dict-get-or-null a "Dest") 0))
-          ((equal (po/dict-name act "S" "") "GoTo") (dest-m d ps m (po/dict-get-or-null act "D") 0))
-          (t (values -1 m))))
+  (def- annot-dest ((d Doc) (ps (vec Page)) (pi PageIdx) (m (map i64 po/Obj)) (a po/Obj) (act po/Obj))
+      -> (values i64 PageIdx (map i64 po/Obj))
+    (cond ((po/dict-has? a "Dest") (dest-m d ps pi m (po/dict-get-or-null a "Dest") 0))
+          ((equal (po/dict-name act "S" "") "GoTo") (dest-m d ps pi m (po/dict-get-or-null act "D") 0))
+          (t (values -1 pi m))))
 
   ;; Scans a page's /Annots under budget n: every visited entry is charged, an entry reference already resolved is
   ;; skipped, and every indirect object resolves at most once per document through the memo carried by prev.
   (def page-annots-scan ((d Doc) (ps (vec Page)) (p Page) (n i64) (prev AnnotScan)) -> AnnotScan
-    (let ((m (annotscan-memo prev)))
-      (if (fx<= n 0) (make-annotscan nil 0 m)
+    (let ((m (annotscan-memo prev))
+          (pi0 (annotscan-pidx prev)))
+      (if (fx<= n 0) (make-annotscan nil 0 m pi0)
         (bind ((arr po/Obj) (m1 (map i64 po/Obj))) (mres d m (po/dict-get-or-null (page-dict p) "Annots") 0)
           (match arr
-            ((po/PArr xs) (scan-loop d ps xs 0 (if (fx< n (len xs)) n (len xs)) m1 nil))
-            (_ (make-annotscan nil 0 m1)))))))
+            ((po/PArr xs)
+             (let* ((stop (if (fx< n (len xs)) n (len xs)))
+                    (pi (if (eq ps (pageidx-ps-ref pi0)) pi0 (pageidx-empty ps))))
+               (scan-loop d ps pi xs 0 stop m1 nil)))
+            (_ (make-annotscan nil 0 m1 pi0)))))))
 
   ;; Entry loop of page-annots-scan over xs[i, stop).
-  (def- scan-loop ((d Doc) (ps (vec Page)) (xs (vec po/Obj)) (i i64) (stop i64) (m (map i64 po/Obj)) (acc (list Annot)))
-      -> AnnotScan
-    (if (fx>= i stop) (make-annotscan (reverse acc) stop m)
+  (def- scan-loop ((d Doc) (ps (vec Page)) (pi PageIdx) (xs (vec po/Obj)) (i i64) (stop i64)
+                   (m (map i64 po/Obj)) (acc (list Annot))) -> AnnotScan
+    (if (fx>= i stop) (make-annotscan (reverse acc) stop m pi)
       (let ((e (at xs i)))
         (if (match e ((po/PRef num _) (has m num)) (_ nil))
-          (scan-loop d ps xs (fx+ i 1) stop m acc)
+          (scan-loop d ps pi xs (fx+ i 1) stop m acc)
           (bind ((a po/Obj) (m1 (map i64 po/Obj))) (mres d m e 0)
             (match a
               ((po/PDict _)
                (bind ((act po/Obj) (m2 (map i64 po/Obj))) (mres d m1 (po/dict-get-or-null a "A") 0)
                  (bind ((uri po/Obj) (m3 (map i64 po/Obj))) (mres d m2 (po/dict-get-or-null act "URI") 0)
                    (bind ((rc (vec f64)) (m4 (map i64 po/Obj))) (rect-m d m3 (po/dict-get-or-null a "Rect"))
-                     (bind ((dp i64) (m5 (map i64 po/Obj))) (annot-dest d ps m4 a act)
-                       (scan-loop d ps xs (fx+ i 1) stop m5
+                     (bind ((dp i64) (pi2 PageIdx) (m5 (map i64 po/Obj))) (annot-dest d ps pi m4 a act)
+                       (scan-loop d ps pi2 xs (fx+ i 1) stop m5
                                   (cons (make-annot (po/dict-name a "Subtype" "") rc (po/obj-str uri "") dp) acc)))))))
-              (_ (scan-loop d ps xs (fx+ i 1) stop m1 acc))))))))
+              (_ (scan-loop d ps pi xs (fx+ i 1) stop m1 acc))))))))
 
   ;; A page link-URI scan: non-empty /URI strings, /Annots entries visited (every kind), the document's resolution memo
   ;; and the /URI string of every indirect action already read (a shared action dictionary is scanned once).
@@ -1109,20 +1153,25 @@
                 (scan-link-uris-loop d xs (fx+ i 1) stop max-links kept m2 am2 acc)
                 (scan-link-uris-loop d xs (fx+ i 1) stop max-links (fx+ kept 1) m2 am2 (cons us acc)))))))))
 
-  ;; Builds the annotation records up to cap entries.
-  (def- annots-loop ((d Doc) (ps (vec Page)) (xs (vec po/Obj)) (i i64) (cap i64) (acc (list Annot))) -> (list Annot)
+  ;; Builds the annotation records up to cap entries using lazy O(1) page-index state pi.
+  (def- annots-loop ((d Doc) (ps (vec Page)) (pi PageIdx) (xs (vec po/Obj))
+                     (i i64) (cap i64) (acc (list Annot))) -> (list Annot)
     (if (or (fx>= i (len xs)) (fx>= i cap)) (reverse acc)
       (let ((a (resolve-dict d (at xs i))))
-        (annots-loop d ps xs (fx+ i 1) cap
-                     (match a
-                       ((po/PDict _)
-                        (let* ((act (dict-res d a "A")) (uri (dict-res d act "URI")))
-                          (cons (make-annot (po/dict-name a "Subtype" "") (rect-of d (po/dict-get-or-null a "Rect") (vec 0.0 0.0 0.0 0.0))
-                                            (po/obj-str uri "")
-                                            (if (po/dict-has? a "Dest") (dest-page d ps (po/dict-get-or-null a "Dest"))
-                                              (if (equal (po/dict-name act "S" "") "GoTo") (dest-page d ps (po/dict-get-or-null act "D")) -1)))
-                                acc)))
-                       (_ acc))))))
+        (match a
+          ((po/PDict _)
+           (let* ((act (dict-res d a "A")) (uri (dict-res d act "URI")))
+             (bind ((dp i64) (pi2 PageIdx))
+                   (cond
+                     ((po/dict-has? a "Dest") (dest-page-k d ps pi (po/dict-get-or-null a "Dest") 0))
+                     ((equal (po/dict-name act "S" "") "GoTo") (dest-page-k d ps pi (po/dict-get-or-null act "D") 0))
+                     (t (values -1 pi)))
+               (annots-loop d ps pi2 xs (fx+ i 1) cap
+                            (cons (make-annot (po/dict-name a "Subtype" "")
+                                              (rect-of d (po/dict-get-or-null a "Rect") (vec 0.0 0.0 0.0 0.0))
+                                              (po/obj-str uri "") dp)
+                                  acc)))))
+          (_ (annots-loop d ps pi xs (fx+ i 1) cap acc))))))
 
   ;; One outline (bookmark) item: decoded title, nesting level (0 for top level) and destination page index (-1).
   (struct Outline (title str) (level i64) (page i64))
@@ -1137,21 +1186,32 @@
   (struct OWork (ref po/Obj) (level i64))
 
   ;; Iterative pre-order walk of the outline tree (siblings via /Next, children via /First); revisits and more
-  ;; than 100000 items stop the walk.
-  (def- outline-walk ((d Doc) (ps (vec Page)) (ws (list OWork)) (seen (map i64 bool)) (acc (list Outline)) (cnt i64)) -> (list Outline)
+  ;; than 100000 items stop the walk. Uses lazy O(1) page-index state pi so P-page outlines resolve in O(P + B).
+  (def- outline-walk ((d Doc) (ps (vec Page)) (pi PageIdx) (ws (list OWork)) (seen (map i64 bool))
+                      (acc (list Outline)) (cnt i64)) -> (list Outline)
     (if (or (null ws) (fx> cnt 100000)) (reverse acc)
       (let* ((w (car ws)) (ref (owork-ref w)) (num (match ref ((po/PRef n _) n) (_ -1))))
-        (if (or (match ref ((po/PNull) t) (_ nil)) (and (fx>= num 0) (has seen num))) (outline-walk d ps (cdr ws) seen acc cnt)
+        (if (or (match ref ((po/PNull) t) (_ nil)) (and (fx>= num 0) (has seen num)))
+          (outline-walk d ps pi (cdr ws) seen acc cnt)
           (let* ((o (resolve-dict d ref)) (seen2 (if (fx>= num 0) (put seen num t) seen))
-                 (pg (if (po/dict-has? o "Dest") (dest-page d ps (po/dict-get-or-null o "Dest"))
-                       (let ((act (dict-res d o "A"))) (if (equal (po/dict-name act "S" "") "GoTo") (dest-page d ps (po/dict-get-or-null act "D")) -1))))
                  (rest (cons (make-owork (po/dict-get-or-null o "Next") (owork-level w)) (cdr ws)))
                  (rest2 (if (po/dict-has? o "First") (cons (make-owork (po/dict-get-or-null o "First") (fx+ (owork-level w) 1)) rest) rest)))
             (match o
-              ((po/PDict _) (outline-walk d ps rest2 seen2 (cons (make-outline (title-of d o) (owork-level w) pg) acc) (fx+ cnt 1)))
-              (_ (outline-walk d ps (cdr ws) seen2 acc cnt))))))))
+              ((po/PDict _)
+               (bind ((pg i64) (pi2 PageIdx))
+                     (if (po/dict-has? o "Dest")
+                       (dest-page-k d ps pi (po/dict-get-or-null o "Dest") 0)
+                       (let ((act (dict-res d o "A")))
+                         (if (equal (po/dict-name act "S" "") "GoTo")
+                           (dest-page-k d ps pi (po/dict-get-or-null act "D") 0)
+                           (values -1 pi))))
+                 (outline-walk d ps pi2 rest2 seen2 (cons (make-outline (title-of d o) (owork-level w) pg) acc) (fx+ cnt 1))))
+              (_ (outline-walk d ps pi (cdr ws) seen2 acc cnt))))))))
 
   ;; The document outline flattened in pre-order with levels.
   (def outlines ((d Doc) (ps (vec Page))) -> (list Outline)
-    (let ((root (dict-res d (catalog d) "Outlines")))
-      (outline-walk d ps (list (make-owork (po/dict-get-or-null root "First") 0)) (map) nil 0))))
+    (let* ((root (dict-res d (catalog d) "Outlines"))
+           (first (po/dict-get-or-null root "First")))
+      (if (match first ((po/PNull) t) (_ nil))
+        nil
+        (outline-walk d ps (pageidx-empty ps) (list (make-owork first 0)) (map) nil 0)))))
