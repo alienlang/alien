@@ -1,0 +1,102 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Regression test for order-invariant handling of declared linear vector lengths whose
+;; partially substituted constant exceeds the 2^20 slot cap (1048576) while the full
+;; equation system solves within budget, plus gradual absorption, invariant container
+;; equality, union branches, and underdetermined diagnostics.
+
+(struct (Box X) (f (fn (X) X)))
+
+;; Order-dependent case: xb binds b := 600000 before x sees (- (+ 2 (* 2 b)) (* 2 a)) -> 1200002 - 2a = 0 -> a = 600001.
+(def- (f-xb-first a b) ((ua (i64-vec a)) (ub (i64-vec b)) (xb (i64-vec b))
+                        (x (i64-vec (- (+ 2 (* 2 b)) (* 2 a))))) -> i64
+  (+ (i64-vec-len ua) (i64-vec-len ub) (i64-vec-len xb) (i64-vec-len x)))
+
+;; Swapped parameter order: x before xb.
+(def- (f-x-first a b) ((ua (i64-vec a)) (ub (i64-vec b))
+                       (x (i64-vec (- (+ 2 (* 2 b)) (* 2 a)))) (xb (i64-vec b))) -> i64
+  (+ (i64-vec-len ua) (i64-vec-len ub) (i64-vec-len xb) (i64-vec-len x)))
+
+;; Three-argument concrete call: xb binds b := 600000, x records 1200002 - 2a = 0, ya binds a := 600001.
+(def- (f-3arg a b) ((xb (i64-vec b)) (x (i64-vec (- (+ 2 (* 2 b)) (* 2 a)))) (ya (i64-vec a))) -> i64
+  (+ (i64-vec-len xb) (i64-vec-len x) (i64-vec-len ya)))
+
+;; Union parameter containing a >2^20 partially substituted length after b is bound.
+(def- (f-union a b) ((ua (i64-vec a)) (ub (i64-vec b)) (xb (i64-vec b))
+                     (x (or (i64-vec (- (+ 2 (* 2 b)) (* 2 a))) str))) -> i64
+  (i64-vec-len xb))
+
+;; Gradual absorption through an untyped argument whose declared length exceeds 2^20 after b := 600000.
+(def- (f-abs a b c) ((xb (i64-vec b))
+                     (ux (pair (i64-vec (- (+ 2 (* 2 b)) (* 2 a))) i64))
+                     (py (pair (i64-vec (+ a c)) i64))) -> i64
+  (+ (i64-vec-len xb) (i64-vec-len (car py))))
+
+;; Equal >2^20 partial lengths across two uses inside a single call (work-form equality).
+(def- (f-same-lin a b) ((ua (i64-vec a)) (xb (i64-vec b))
+                        (x1 (i64-vec (- (+ 2 (* 2 b)) (* 2 a))))
+                        (x2 (i64-vec (- (+ 2 (* 2 b)) (* 2 a))))) -> i64
+  (+ (i64-vec-len x1) (i64-vec-len x2)))
+
+;; Invariant Box with identical >2^20 partial length across both branches of an `if` after b := 600000.
+(def- (mk-box-same a b) ((ua (i64-vec a)) (xb (i64-vec b))) -> (Box (i64-vec (- (+ 2 (* 2 b)) (* 2 a))))
+  (make-Box (lambda (v) v)))
+
+(def- (id-box X) ((b (Box X))) -> (Box X) b)
+
+(def- call-xb-first (ua ub) -> i64
+  (f-xb-first ua ub (i64-vec-make 600000 0) (i64-vec-make 0 0)))
+
+(def- call-x-first (ua ub) -> i64
+  (f-x-first ua ub (i64-vec-make 0 0) (i64-vec-make 600000 0)))
+
+(def- call-union (ua ub) -> i64
+  (f-union ua ub (i64-vec-make 600000 0) (i64-vec-make 0 0)))
+
+(def- call-abs (ux) -> i64
+  (f-abs (i64-vec-make 600000 0) ux (cons (i64-vec-make 700000 0) 0)))
+
+(def- call-same-lin (ua) -> i64
+  (f-same-lin ua (i64-vec-make 600000 0) (i64-vec-make 0 0) (i64-vec-make 0 0)))
+
+(def- call-inv-same (flag ua) -> i64
+  (let* ((xb (i64-vec-make 600000 0))
+         (b1 (mk-box-same ua xb))
+         (b2 (mk-box-same ua xb))
+         (bx (id-box (if flag b1 b2))))
+    (if (null bx) 0 1)))
+
+(def- (same2 X) ((x X) (y X)) -> i64 0)
+
+;; Union disjunction replay outside `?vltx` with identical >2^20 partially substituted lengths.
+(def- (f-replay a b c) ((ua (i64-vec a)) (xb (i64-vec b))
+                        (g (or (pair (fn ((i64-vec (- (+ 2 (* 2 b)) (* 2 a)))
+                                          (i64-vec (- (+ 2 (* 2 b)) (* 2 a)))) i64)
+                                     (i64-vec c))
+                               (pair (fn ((i64-vec c) (i64-vec c)) i64)
+                                     (i64-vec (+ c 5)))))
+                        (xc (i64-vec c))) -> i64
+  (i64-vec-len xc))
+
+(def- call-replay (ua) -> i64
+  (f-replay ua (i64-vec-make 600000 0) (cons same2 (i64-vec-make 10 0)) (i64-vec-make 10 0)))
+
+(def main () -> (list bool)
+  (let* ((va (i64-vec-make 600001 0))
+         (vb (i64-vec-make 600000 0))
+         (v0 (i64-vec-make 0 0))
+         (r1 (call-xb-first va vb))
+         (r2 (call-x-first va vb))
+         (r3 (f-3arg vb v0 va))
+         (r4 (call-union va vb))
+         (r5 (call-abs (cons v0 0)))
+         (r6 (call-same-lin va))
+         (r7 (call-inv-same t va))
+         (r8 (call-replay va)))
+    (list (fx= r1 1800001)
+          (fx= r2 1800001)
+          (fx= r3 1200001)
+          (fx= r4 600000)
+          (fx= r5 1300000)
+          (fx= r6 0)
+          (fx= r7 1)
+          (fx= r8 10))))
