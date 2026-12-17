@@ -2727,7 +2727,9 @@
              ((xa-tr-needs-p modded) (xa-expand-macros-body modded 0))
              ((xa-ref-needs-p modded) (xa-expand-macros-body modded 0))
              (t modded))))
-    (if embed (xa-prep-embed-std expanded) (xa-prep-check-reserved-std expanded))))
+    (if (or embed (xa-ref-defines-p expanded "__xa_ref_all_pvec"))
+      (xa-prep-embed-std expanded)
+      (xa-prep-check-reserved-std expanded))))
 
 ;; Standard frontend pipeline running only the passes flagged by `xa-fe-scan-forms-opts`, optionally embedding the stdlib.
 (def xa-prep-forms-with (forms0 embed)

@@ -708,7 +708,7 @@
   (cond
     ((xae-t12-opt-type-p texpr)
      (let ((inner (xae-t12e-el-preds (cadr texpr) smap tpset to seen)))
-       (if (null inner) nil (list (list 'if (list 'null to) t (xae-t12-conj inner))))))
+       (if (null inner) nil (list (list 'if (list '__xae_b_null to) t (xae-t12-conj inner))))))
     ((and (symbolp texpr) (not (null texpr)) (has seen (string-downcase (str texpr)))) nil)
     (t
      (let ((r (xae-t12-refine-of texpr smap tpset)))
@@ -734,11 +734,11 @@
              (let ((rhs (at arec 1)))
                (if (xae-t12-opt-type-p rhs)
                  (let ((inner (xae-t12e-ctr-preds-for (cadr rhs) smap tpset to (put seen nm t))))
-                   (if (null inner) nil (list (list 'if (list 'null to) t (xae-t12-conj inner)))))
+                   (if (null inner) nil (list (list 'if (list '__xae_b_null to) t (xae-t12-conj inner)))))
                  (xae-t12e-ctr-preds-for rhs smap tpset to (put seen nm t)))))))))
     ((xae-t12-opt-type-p texpr)
      (let ((inner (xae-t12e-ctr-preds-for (cadr texpr) smap tpset to seen)))
-       (if (null inner) nil (list (list 'if (list 'null to) t (xae-t12-conj inner))))))
+       (if (null inner) nil (list (list 'if (list '__xae_b_null to) t (xae-t12-conj inner))))))
     (t
      (let ((parts (xae-t12e-ctr-parts texpr smap)))
        (if (null parts)
@@ -1191,7 +1191,7 @@
     (if (null ps)
       expr
       (list 'let (list (list '__xa_rv expr))
-            (list 'if (list 'if (list 'mapp '__xa_rv) (xae-t12-conj ps) t) '__xa_rv
+            (list 'if (list 'if (list '__xae_b_mapp '__xa_rv) (xae-t12-conj ps) t) '__xa_rv
                   (list '__xa_b_error (cat "Contract violation: " hs " entries merged into " (str rc) " failed refinement check")))))))
 
 ;; Collects dynamic-key record field predicates over `__xa_rk` and `__xa_rv`.
@@ -1202,7 +1202,7 @@
            (fps (xae-t12-preds-for (at f 2) smap tpset '__xa_rv)))
       (if (null fps)
         (xae-t12e-wr-rec-dyn-preds (cdr fields) smap tpset acc)
-        (let ((gp (list 'or (list 'not (list 'equal '__xa_rk (list 'quote (sym (at f 0))))) (xae-t12-conj fps))))
+        (let ((gp (list 'or (list '__xae_b_not (list '__xae_b_equal '__xa_rk (list 'quote (sym (at f 0))))) (xae-t12-conj fps))))
           (xae-t12e-wr-rec-dyn-preds (cdr fields) smap tpset (cons gp acc)))))))
 
 ;; Re-attaches an outer `funcall` head when `fhead` is non-nil.

@@ -657,9 +657,11 @@
                ((not (equal (fxand flags 4) 0)) (xa-expand-macros-body modded 0))
                ((xa-tr-needs-p modded) (xa-expand-macros-body modded 0))
                ((xa-ref-needs-p modded) (xa-expand-macros-body modded 0))
-               (t modded)))
-           (expanded (xa-mod-localize-gen-privs expanded0 pm)))
-      (cons expanded (list uforms expanded pm)))))
+               (t modded))))
+      (if (xa-ref-defines-p expanded0 "__xa_ref_all_pvec")
+        (cons (xa-mod-localize-gen-privs (xa-prep-embed-std expanded0) pm) nil)
+        (let ((expanded (xa-mod-localize-gen-privs expanded0 pm)))
+          (cons expanded (list uforms expanded pm)))))))
 
 ;; Deferred half of `xa-jit-aln-prep-fast` (nil: nothing pending): the canonical `xa-prep-forms-with`, reserved-name
 ;; check included, must reproduce the fast prelude's forms. A reserved name, or any drift between the two preludes,
