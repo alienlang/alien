@@ -229,7 +229,7 @@
                     `(let ((,dn ,d-exp)) (if (not (all-if (f64> ,dn 0.0) (fin? ,dn))) ,fail ,body))))))
       (if into? `(let ((chol_ann (f64-vec-ref ,a ,(idx (fx- n 1) (fx- n 1)))) (_ohi (f64-vec-ref co#0 ,(idx (fx- n 1) (fx- n 1))))) ,(gen gen 0))
         `(let ((chol_ann (f64-vec-ref ,a ,(idx (fx- n 1) (fx- n 1))))) ,(gen gen 0)))))
-  ;; Zero-call PWF-cloned exact 5x5 Cholesky into caller-allocated l (writes l[24] first, NEVER reads l -> 822 B zero-COW PWF clone!).
+  ;; Zero-call PWF-cloned exact 5x5 Cholesky into caller-allocated l (exact divsd for singular-boundary parity, 0 COW stubs!).
   (def- chol-5-k! ((l !f64-vec) (a &f64-vec) (g i64)) -> !f64-vec
     (if (fx< g 0) (chol-5-k! l a 0)
       (let ((_a24 (f64-vec-ref a 24)) (d0 (f64-vec-ref a 0)))
@@ -623,7 +623,11 @@
     (if (fx< j i) (whiten! d l i (fx+ j 1) (f64- v (f64* (f64-vec-ref l (ix n i j)) (f64-vec-ref out j))) out n)
       (let* ((x (f64/ v (f64-vec-ref l (ix n i i)))) (i1 (fx+ i 1)))
         (if (fx= i1 n) (f64-vec-set out i x) (whiten! d l i1 0 (f64-vec-ref d i1) (f64-vec-set out i x) n)))))
-  ;; Natural log via ml.math_pure (<= 0.51 ULP; keeps log-likelihoods bit-identical across fast and slow paths).
+  ;; 512-byte 64-entry 2^(j/64) table for degree-5 exp-neg (<= 1.25 ULP on [-708, 0], 0 FMA, ro-fn).
+  (defmacro exp64-tab () (let ((p (lambda (s xs a) (if (null xs) (bytes-concat (reverse a)) (s s (cdr xs) (cons (bytes-u64 (car xs)) a)))))) (p p '(4607182418800017408 4607231459784622177 4607281034790536564 4607331149632871368 4607381810190059791 4607433022404546978 4607484792283487057 4607537125899447776 4607590029391122811 4607643508964051829 4607697570891348394 4607752221514435798 4607807467243790904 4607863314559696093 4607919770012999393 4607976840225882891 4608034531892639509 4608092851780458239 4608151806730217931 4608211403657289719 4608271649552348194 4608332551482191402 4608394116590569773 4608456352099024080 4608519265307732519 4608582863596367015 4608647154424958850 4608712145334773722 4608777843949196329 4608844257974624584 4608911395201373573 4608979263504589349 4609047870845172685 4609117225270712879 4609187334916431732 4609258208006137801 4609329852853191047 4609402277861477986 4609475491526397459 4609549502435857133 4609624319271280859 4609699950808626998 4609776405919417829 4609853693571780176 4609931822831497360 4610010802863072613 4610090642930804061 4610171352399871423 4610252940737434541 4610335417513743867 4610418792403263047 4610503075185803730 4610588275747672732 4610674404082831691 4610761470294069353 4610849484594186620 4610938457307194503 4611028398869525125 4611119319831255903 4611211230857347062 4611304142728892634 4611398066344385063 4611493012720993600 4611588992995856600) nil)))
+  ;; Core 64-entry table + degree-5 Estrin exp(y) for y in [-708, 0] (<= 1.25 ULP, 0 FMA, ro-fn).
+  (def- exp-neg-core ((y f64)) -> f64 (let* ((tab (exp64-tab)) (s (f64+ (f64* y 92.33248261689366) 6755399441055744.0)) (k (f64- s 6755399441055744.0)) (r (f64- (f64- y (f64* k 0.01083042469326756)) (f64* k 2.9815858269852933e-12))) (ki (f64->bits s)) (idx (let ((u (u64-and ki 63))) (if (fixnump u) (fxshl u 3) 0))) (sc (bits->f64 (u64+ (bytes-u64-at tab idx) (u64-shl (u64-shr ki 6) 52)))) (r2 (f64* r r))) (f64+ (f64* sc (f64+ r (f64* r2 (f64+ (f64+ 0.5 (f64* r 0.16666666666666666)) (f64* r2 (f64+ 0.041666666666666664 (f64* r 0.008333333333333333))))))) sc)))
+  ;; Natural log via ml.math_pure (<= 0.51 ULP; 128-entry kernel already linked & faster than 16-entry FMA-free).
   (def- log-u ((x f64)) -> f64 (math/log x))
   ;; Unboxed (ll, nis) diagnostics borrowing l (zero cons alloc, single math/log for normal-scale 3x3).
   (def- diagnostics-mv ((d f64-vec) (l &f64-vec) (n i64)) -> (values f64 f64)
@@ -776,29 +780,31 @@
            ((o2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set o1 9 v14) 16 v13) 8 v13) 11 v12) 7 v12))
            ((o3 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set o2 6 v11) 20 v04) 4 v04) 15 v03) 3 v03)))
       (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set o3 10 v02) 2 v02) 5 v01) 1 v01) 0 v00)))
-  ;; Non-inlined PWF-cloned fused kinematic PP = A*P*A^T + q0*I (dispatches CV, 4D+1D sparse CT, and full CA!).
+  ;; Non-inlined PWF-cloned fused kinematic PP = A*P*A^T + q0*I (reads a[24] first for 1 bounds check!).
   (def- kin-pp-5! ((out !f64-vec) (a &f64-vec) (p &f64-vec) (g i64) (q0 f64)) -> !f64-vec
     (cond ((fx< g 0) (kin-pp-5! out a p 0 q0))
-          ((all-if (f64= (f64-vec-ref a 4) 0.0) (f64= (f64-vec-ref a 9) 0.0) (f64= (f64-vec-ref a 14) 0.0) (f64= (f64-vec-ref a 19) 0.0))
-           (if (all-if (f64= (f64-vec-ref a 3) 0.0) (f64= (f64-vec-ref a 7) 0.0) (f64= (f64-vec-ref a 13) 0.0) (f64= (f64-vec-ref a 17) 0.0) (f64= (f64-vec-ref a 12) 1.0) (f64= (f64-vec-ref a 18) 1.0))
-             (kin-pp-cv! out a p q0) (kin-pp-body out a p q0 t)))
-          (t (kin-pp-body out a p q0 nil))))
-  ;; Zero-spill in-place symmetric 5x5 Loewner update pp <- pp - K*pp[0:2,:] (rows 4..2 read pp[0..9] directly; hoists before row 1!).
+      (t (let ((_a24h (f64-vec-ref a 24)))
+           (if (all-if (f64= (f64-vec-ref a 4) 0.0) (f64= (f64-vec-ref a 9) 0.0) (f64= (f64-vec-ref a 14) 0.0) (f64= (f64-vec-ref a 19) 0.0))
+             (if (all-if (f64= (f64-vec-ref a 3) 0.0) (f64= (f64-vec-ref a 7) 0.0) (f64= (f64-vec-ref a 13) 0.0) (f64= (f64-vec-ref a 17) 0.0) (f64= (f64-vec-ref a 12) 1.0) (f64= (f64-vec-ref a 18) 1.0)) (kin-pp-cv! out a p q0) (kin-pp-body out a p q0 t))
+             (kin-pp-body out a p q0 nil))))))
+  ;; Zero-spill in-place symmetric 5x5 Loewner update pp <- pp - K*pp[0:2,:] (hoists only r1_1..r1_4 before row 1 -> 0 spills!).
   (defmacro upd5-ip-body (pp si00 si10 si11)
-    (let* ((r0 (lambda (j) (sym (cat "r0_" (str j))))) (r1 (lambda (j) (if (fx= j 0) 'r0_1 (sym (cat "r1_" (str j))))))
-           (g0 (lambda (cur j hi?) (if hi? (r0 j) `(f64-vec-ref ,cur ,j)))) (g1 (lambda (cur j hi?) (if hi? (r1 j) `(f64-vec-ref ,cur ,(fx+ 5 j)))))
+    (let* ((r1 (lambda (j) (if (fx= j 0) 'up1 (sym (cat "r1_" (str j))))))
+           (g0 (lambda (cur j hi?) (if (and hi? (fx= j 0)) 'up0 `(f64-vec-ref ,cur ,j))))
+           (g1 (lambda (cur j hi?) (if hi? (r1 j) `(f64-vec-ref ,cur ,(fx+ 5 j)))))
            (gen (lambda (self i j cur hi?)
                   (cond ((fx< i 0) cur)
                         ((fx< j i) (if (fx= i 2)
-                                     `(let ((r0_0 (f64-vec-ref ,cur 0)) (r0_1 (f64-vec-ref ,cur 1)) (r0_2 (f64-vec-ref ,cur 2)) (r0_3 (f64-vec-ref ,cur 3)) (r0_4 (f64-vec-ref ,cur 4))
-                                            (r1_1 (f64-vec-ref ,cur 6)) (r1_2 (f64-vec-ref ,cur 7)) (r1_3 (f64-vec-ref ,cur 8)) (r1_4 (f64-vec-ref ,cur 9))) ,(self self 1 4 cur t))
+                                     `(let ((r1_1 (f64-vec-ref ,cur 6)) (r1_2 (f64-vec-ref ,cur 7)) (r1_3 (f64-vec-ref ,cur 8)) (r1_4 (f64-vec-ref ,cur 9))) ,(self self 1 4 cur t))
                                      (self self (fx- i 1) 4 cur hi?)))
                         (t (let* ((ij (fx+ (fx* i 5) j)) (ji (fx+ (fx* j 5) i)) (v (sym (cat "v#" (str i) "_" (str j)))) (o1 (sym (cat "uo#" (str i) "_" (str j))))
-                                  (base (cond ((and hi? (fx= i 0)) (r0 j)) ((and hi? (fx= i 1)) (r1 j)) (t `(f64-vec-ref ,cur ,ij))))
+                                  (base (cond ((and hi? (fx= i 1)) (r1 j)) ((and hi? (fx= i 0) (fx= j 0)) 'up0) (t `(f64-vec-ref ,cur ,ij))))
                                   (expr `(f64- ,base (f64+ (f64* k0# ,(g0 cur j hi?)) (f64* k1# ,(g1 cur j hi?)))))
                                   (st (if (fx= i j) `(f64-vec-set ,cur ,ij ,v) `(f64-vec-set (f64-vec-set ,cur ,ji ,v) ,ij ,v))))
                              (cond ((and (fx= i 0) (fx= j 0)) `(let ((,v ,expr)) ,st))
-                                   ((fx= j 4) `(let* ((p0# ,(g0 cur i hi?)) (p1# ,(g1 cur i hi?)) (k0# (f64+ (f64* ,si00 p0#) (f64* ,si10 p1#))) (k1# (f64+ (f64* ,si10 p0#) (f64* ,si11 p1#)))
+                                   ((fx= j 4) `(let* ((up0 ,(if (and hi? (fx= i 0)) `(f64-vec-ref ,cur 0) (g0 cur i hi?)))
+                                                      (up1 ,(if (and hi? (fx= i 0)) `(f64-vec-ref ,cur 1) (g1 cur i hi?)))
+                                                      (k0# (f64+ (f64* ,si00 up0) (f64* ,si10 up1))) (k1# (f64+ (f64* ,si10 up0) (f64* ,si11 up1)))
                                                       (,v ,expr) ((,o1 !f64-vec) ,st)) ,(self self i 3 o1 hi?)))
                                    (t `(let* ((,v ,expr) ((,o1 !f64-vec) ,st)) ,(self self i (fx- j 1) o1 hi?))))))))))
       `(let ((_p24 (f64-vec-ref ,pp 24))) ,(gen gen 4 4 pp nil))))
@@ -842,9 +848,9 @@
   (def- fin5-slow? ((v &f64-vec)) -> bool
     (let ((a (f64-vec-ref v 0)) (b (f64-vec-ref v 1)) (c (f64-vec-ref v 2)) (d (f64-vec-ref v 3)) (e (f64-vec-ref v 4)))
       (f64= (f64+ (f64+ (f64+ (f64- a a) (f64- b b)) (f64+ (f64- c c) (f64- d d))) (f64- e e)) 0.0)))
-  ;; Fast 5-element finiteness check via single sum (4 adds + 1 sub on normal floats; exact fallback on overflow).
+  ;; Fast 5-element finiteness check reading v[4] first (1 bounds check instead of 5!; exact fallback on overflow).
   (def- fin5? ((v &f64-vec)) -> bool
-    (let ((s (f64+ (f64+ (f64+ (f64-vec-ref v 0) (f64-vec-ref v 1)) (f64+ (f64-vec-ref v 2) (f64-vec-ref v 3))) (f64-vec-ref v 4)))) (if (f64= (f64- s s) 0.0) t (fin5-slow? v))))
+    (let* ((e (f64-vec-ref v 4)) (s (f64+ (f64+ (f64+ (f64-vec-ref v 0) (f64-vec-ref v 1)) (f64+ (f64-vec-ref v 2) (f64-vec-ref v 3))) e))) (if (f64= (f64- s s) 0.0) t (fin5-slow? v))))
   ;; Cold non-inlined exact Joseph-form EKF 5D/2D finish (recomputes a00/a10/a11 so ekf-core-5-2 never spills them!).
   (def- ekf-5-2-joseph ((xp f64-vec) (pp f64-vec) (w2 f64-vec) (a &f64-vec) (riso f64) (d0 f64) (d1 f64) (g i64)) -> (r/Result NfiltFrame str)
     (let ((a00 (f64+ (f64-vec-ref pp 0) riso)) (a10 (f64-vec-ref pp 5)) (a11 (f64+ (f64-vec-ref pp 6) riso)))
@@ -893,10 +899,11 @@
   (defmacro kin-a5-ss-xmm (a)
     (let ((sq (lambda (k) `(let ((v# (f64-vec-ref ,a ,k))) (f64* v# v#)))))
       `(let ((_a24 (f64-vec-ref ,a 24))) (f64+ (f64+ (f64+ (f64+ 2.0 (f64* _a24 _a24)) (f64+ ,(sq 2) ,(sq 3))) (f64+ (f64+ ,(sq 4) ,(sq 7)) (f64+ ,(sq 8) ,(sq 9)))) (f64+ (f64+ (f64+ ,(sq 12) ,(sq 13)) (f64+ ,(sq 14) ,(sq 17))) (f64+ ,(sq 18) ,(sq 19)))))))
-  ;; Single-alloc fused kinematic 5D/2D EKF finish (receives qiso/riso in XMMs, exact SMW-Weyl wt tag, unforgeable kin-seal!).
-  (def- ekf-5-2-kin ((xp f64-vec) (a f64-vec) (p f64-vec) (g i64) (qiso f64) (riso f64) (d0 f64) (d1 f64)) -> (r/Result NfiltFrame str)
-    (if (fx< g 0) (ekf-5-2-kin xp a p 0 qiso riso d0 d1)
-      (let* (((pp !f64-vec) (kin-pp-5! (f64-vec-make 25 0.0) a p 0 qiso)) (lo-qr (min2 qiso riso))
+  ;; Single-alloc fused kinematic 5D/2D EKF finish (reads qiso/riso from qri -> 0 float boxing on entry!).
+  (def- ekf-5-2-kin ((xp f64-vec) (a f64-vec) (p f64-vec) (qri f64-vec) (g i64) (d0 f64) (d1 f64)) -> (r/Result NfiltFrame str)
+    (if (fx< g 0) (ekf-5-2-kin xp a p qri 0 d0 d1)
+      (let* ((qiso (f64-vec-ref qri 0)) (riso (f64-vec-ref qri 1))
+             ((pp !f64-vec) (kin-pp-5! (f64-vec-make 25 0.0) a p 0 qiso)) (lo-qr (min2 qiso riso))
              (p24 (f64-vec-ref pp 24)) (p00 (f64-vec-ref pp 0)) (a10 (f64-vec-ref pp 5)) (p11 (f64-vec-ref pp 6))
              (a00 (f64+ p00 riso)) (a11 (f64+ p11 riso)) (pab (f64* a00 a11)) (det (f64- pab (f64* a10 a10))))
         (if (not (all-if (f64> lo-qr 1.0e-290) (f64< p00 (f64* 32.0 riso)) (f64< p11 (f64* 32.0 riso)) (f64> a00 1.0e-10) (f64< a00 1.0e10)
@@ -905,13 +912,13 @@
           (let* ((inv (f64/ 1.0 det)) (pp-tr (f64+ (f64+ (f64+ p00 p11) (f64+ (f64-vec-ref pp 12) (f64-vec-ref pp 18))) p24)) (trp (tr5 p)))
             (if (not (all-if (f64< pp-tr (f64* 1.0e6 lo-qr)) (f64< (f64* (kin-a5-ss-xmm a) trp) (f64* 1.0e8 qiso))))
               (ekf-5-2-syl xp pp (ap-prod-5! a p 0 (f64-vec-make 25 0.0)) a qiso riso d0 d1 0)
-              (let* ((si00 (f64* a11 inv)) (si10 (f64- 0.0 (f64* a10 inv))) (si11 (f64* a00 inv))
+              (let* ((ldet (log-u det)) (si00 (f64* a11 inv)) (si10 (f64- 0.0 (f64* a10 inv))) (si11 (f64* a00 inv))
                      (q0 (f64+ (f64* si00 d0) (f64* si10 d1))) (q1 (f64+ (f64* si10 d0) (f64* si11 d1))) (nis (f64+ (f64* d0 q0) (f64* d1 q1))))
                 (if (not (all-if (fin? nis) (not (f64< nis 0.0)))) (ekf-5-2-joseph xp pp (ap-prod-5! a p 0 (f64-vec-make 25 0.0)) a riso d0 d1 0)
-                  (let* ((ll (f64* -0.5 (f64+ 3.6757541328186907 (f64+ (log-u det) nis))))
+                  (let* ((ll (f64* -0.5 (f64+ 3.6757541328186907 (f64+ ldet nis))))
                          (xpost (upd5-xpost! xp pp q0 q1 0)))
                     (if (all-if (fin? ll) (fin5? xpost))
-                      (r/Ok (mk-frame-kin xp a p qiso (mk-state-p xpost (upd5-p25-ip! pp 0 si00 si10 si11)) ll nis))
+                      (r/Ok (mk-frame-kin xp a p (f64+ qiso 0.0) (mk-state-p xpost (upd5-p25-ip! pp 0 si00 si10 si11)) ll nis))
                       (ekf-5-2-joseph xp pp (ap-prod-5! a p 0 (f64-vec-make 25 0.0)) a riso d0 d1 0)))))))))))
   ;; Zero-Cholesky 5D/2D EKF callback front-end (direct closure calls avoid rt_b_funcall; tail-calls ekf-5-2-kin).
   (def- ekf-core-5-2 ((cfg Ekf52Cfg) (x f64-vec) (p f64-vec) (y f64-vec)) -> (r/Result NfiltFrame str)
@@ -924,38 +931,32 @@
               (if (not (all-if (fin? d0) (fin? d1))) (r/Err "nfilt: invalid innovation")
                 (let* ((qri (ekf52cfg-qri cfg)) (qiso (f64-vec-ref qri 0)) (riso (f64-vec-ref qri 1)))
                   (if (all-if (f64> qiso 0.0) (f64> riso 0.0) (kin-a5? a) (h25-canonical? j))
-                    (ekf-5-2-kin xp a p 0 qiso riso d0 d1) (ekf-5-2-nonkin cfg xp a p j d0 d1 0))))))))))
+                    (ekf-5-2-kin xp a p qri 0 d0 d1) (ekf-5-2-nonkin cfg xp a p j d0 d1 0))))))))))
   ;; Checks 3 mixture weights are finite, nonnegative, and sum to 1 within 2e-14.
   (def- w3-ok? ((w0 f64) (w1 f64) (w2 f64)) -> bool
     (let ((ws (f64+ (f64+ w0 w1) w2)))
       (all-if (fin? w0) (fin? w1) (fin? w2) (not (f64< w0 0.0)) (not (f64< w1 0.0)) (not (f64< w2 0.0))
               (f64> ws 0.99999999999998) (f64< ws 1.00000000000002))))
-  ;; Non-inlined zero-trust structural validator returning 0 (bad), 1 (SPD), or 2 (Weyl-SPD); always validates posterior + diagnostics structurally and proves KinLazy prior via eq p in-cov + Frobenius bound!
+  ;; Cold non-KinLazy 5D frame validator for frame5-p-wt (keeps hot KinLazy path tiny and spill-free!).
+  (def- (frame5-p-wt-slow a) ((pr a) (cov f64-vec) (c a) (xp a) (g i64)) -> i64
+    (cond ((fx< g 0) (frame5-p-wt-slow pr cov c xp 0))
+      ((not (all-if (nfiltstate-p pr) (or (null xp) (eq xp t) (kin-xp-only? xp)) (f64-vecp c) (fx= (f64-vec-len (narrow c)) 25) (fin25? (narrow c) 0))) 0)
+      (t (let* (((rv (vec a)) (narrow pr)) (rx (at rv 1)) (rl (at rv 2)) (rcov (at rv 3))) (if (all-if (null rl) (f64-vecp rx) (fx= (f64-vec-len (narrow rx)) 5) (fin5? (narrow rx)) (f64-vecp rcov) (fx= (f64-vec-len (narrow rcov)) 25) (fx> (spd5-mir-weyl-k (narrow rcov) 0) 0)) (spd5-mir-weyl-k cov 1) 0)))))
+  ;; Non-inlined zero-trust structural validator returning 0 (bad), 1 (SPD), or 2 (Weyl-SPD); single vecp check, 0 rt_b_vec_ref!
   (def- (frame5-p-wt a) ((raw a) (in-cov (? f64-vec)) (g i64)) -> i64
-    (cond
-      ((fx< g 0) (frame5-p-wt raw in-cov 0))
-      ((not (nfiltframe-p raw)) 0)
-      (t
-       (let* (((v (vec a)) (narrow raw)) (pr (at v 1)) (po (at v 2)) (c (at v 3)) (xp (at v 4)) (ll (at v 5)) (nis (at v 6)) (xpo (or (eq xp t) (kin-xp-only? xp))))
-         (if (not (all-if (nfiltstate-p po) (f64p ll) (f64p nis) (fin? (narrow ll)) (fin? (narrow nis)) (not (f64< (narrow nis) 0.0))))
-           0
-           (let* (((pv (vec a)) (narrow po)) (x (at pv 1)) (l (at pv 2)) (cov (at pv 3)))
-             (cond
-               ((not (all-if (null l) (f64-vecp x) (fx= (f64-vec-len (narrow x)) 5) (fin5? (narrow x)) (f64-vecp cov) (fx= (f64-vec-len (narrow cov)) 25)))
-                0)
-               ((and (kin-raw? xp) (not xpo))
-                (let* (((kv (vec a)) (narrow xp)) (kxp (at kv 1)) (ka (at kv 2)) (kp (at kv 3)) (kq (at kv 4)))
-                  (if (all-if (not (null in-cov)) (eq kp (narrow in-cov)) (f64-vecp kxp) (fx= (f64-vec-len (narrow kxp)) 5) (fin5? (narrow kxp))
-                              (f64-vecp ka) (fx= (f64-vec-len (narrow ka)) 25) (kin-a5? (narrow ka))
-                              (f64p kq) (kin-bound-ok? (narrow ka) (narrow in-cov) (narrow kq)))
-                    (spd5-mir-weyl-k (narrow cov) 1) 0)))
-               ((not (all-if (nfiltstate-p pr) (or (null xp) xpo) (f64-vecp c) (fx= (f64-vec-len (narrow c)) 25) (fin25? (narrow c) 0)))
-                0)
-               (t
-                (let* (((rv (vec a)) (narrow pr)) (rx (at rv 1)) (rl (at rv 2)) (rcov (at rv 3)))
-                  (if (all-if (null rl) (f64-vecp rx) (fx= (f64-vec-len (narrow rx)) 5) (fin5? (narrow rx))
-                              (f64-vecp rcov) (fx= (f64-vec-len (narrow rcov)) 25) (fx> (spd5-mir-weyl-k (narrow rcov) 0) 0))
-                    (spd5-mir-weyl-k (narrow cov) 1) 0))))))))))
+    (cond ((fx< g 0) (frame5-p-wt raw in-cov 0)) ((not (nfiltframe-p raw)) 0)
+      (t (let* (((v (vec a)) (narrow raw)) (pr (at v 1)) (po (at v 2)) (c (at v 3)) (xp (at v 4)) (ll (at v 5)) (nis (at v 6)))
+           (if (not (all-if (nfiltstate-p po) (f64p ll) (f64p nis) (fin? (narrow ll)) (fin? (narrow nis)) (not (f64< (narrow nis) 0.0)))) 0
+             (let* (((pv (vec a)) (narrow po)) (x (at pv 1)) (l (at pv 2)) (cov (at pv 3)))
+               (cond ((not (all-if (null l) (f64-vecp x) (fx= (f64-vec-len (narrow x)) 5) (fin5? (narrow x)) (f64-vecp cov) (fx= (f64-vec-len (narrow cov)) 25))) 0)
+                 ((vecp xp)
+                  (let (((kv (vec a)) (narrow xp)))
+                    (if (and (fx= (len kv) 5) (eq (at kv 0) '__struct_nfilt_ukf/kinlazy))
+                      (let ((kxp (at kv 1)) (ka (at kv 2)) (kp (at kv 3)) (kq (at kv 4)))
+                        (cond ((and (f64p kq) (f64= (narrow kq) -1.0)) (frame5-p-wt-slow pr (narrow cov) c xp 0))
+                          ((all-if (not (null in-cov)) (eq kp (narrow in-cov)) (f64-vecp kxp) (fx= (f64-vec-len (narrow kxp)) 5) (fin5? (narrow kxp)) (f64-vecp ka) (fx= (f64-vec-len (narrow ka)) 25) (kin-a5? (narrow ka)) (f64p kq) (kin-bound-ok? (narrow ka) (narrow in-cov) (narrow kq))) (spd5-mir-weyl-k (narrow cov) 1)) (t 0)))
+                      (frame5-p-wt-slow pr (narrow cov) c xp 0))))
+                 (t (frame5-p-wt-slow pr (narrow cov) c xp 0)))))))))
   ;; Straight-line PWF-cloned 15-mul mirrored 5x5 outer product ws[off..off+24] = d*d^T (writes off+24 first -> 0 COW!).
   (def- outer5-sym! ((ws !f64-vec) (off i64) (g i64) (d0 f64) (d1 f64) (d2 f64) (d3 f64) (d4 f64)) -> !f64-vec
     (if (fx< g 0) (outer5-sym! ws off 0 d0 d1 d2 d3 d4)
@@ -1001,8 +1002,9 @@
             (if (or weyl (syl5-ok? pm 0)) (mk-state-p mx pm) nil))))))
   ;; Trace of a 5x5 covariance matrix (reads p[24] first for 1 bounds check).
   (def- tr5 ((p &f64-vec)) -> f64 (let ((p24 (f64-vec-ref p 24))) (f64+ (f64+ (f64+ (f64-vec-ref p 0) (f64-vec-ref p 6)) (f64+ (f64-vec-ref p 12) (f64-vec-ref p 18))) p24)))
-  ;; Non-inlined math/exp wrapper (keeps 3 x 3.5 KiB = 10.5 KiB of exp polynomial out of hot imm3-pipe-5d!).
-  (def- exp-k ((x f64) (g i64)) -> f64 (if (fx< g 0) (exp-k x 0) (math/exp x)))
+  ;; Non-inlined fast exp(x) wrapper for x <= 0 (0 FMA, <= 1.30 ULP across [-746, 0], math/exp for x > 0).
+  (def- exp-k ((x f64) (g i64)) -> f64
+    (cond ((fx< g 0) (exp-k x 0)) ((f64> x 0.0) (math/exp x)) ((f64< x -746.0) 0.0) ((f64< x -708.39) (f64* (exp-neg-core (f64+ x 512.0)) 4.377491037053051e-223)) (t (exp-neg-core x))))
   ;; Cold non-inlined pause-cursor constructor reading sum/ms0..2 from ws[76..79] (ZERO f64 args on polymorphic fn -> 0 float boxing!).
   (def- (imm3-pause a) ((out (list a)) (ws &f64-vec) (itk i64) (f0 (? NfiltFrame)) (f1 (? NfiltFrame)) (f2 (? NfiltFrame)) (g i64))
     -> (r/Result (tuple (list a) f64 i64 i64 (? NfiltFrame) (? NfiltFrame) (? NfiltFrame) f64 f64 f64) str)

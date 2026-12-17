@@ -224,8 +224,8 @@
            (b2 (u64-fix (u64-shr (sm-mix-u64 z2) 4))))
       (f64* (f64sqrt (f64* -2.0 (log-unit-k (bits-unif-m b1)))) (cos2pi-k (bits-unif-m b2)))))
 
-  ;; Pure __pwf loop filling out[off+i .. off+n) with standard normals (shared by rng-normal-vec, ADVI, and NUTS).
-  (def- normal-fill-at! ((out !f64-vec) (off i64) (h i64) (l i64) (i i64) (n i64)) -> !f64-vec
+  ;; Pure step-1 __pwf loop filling out[i .. n) with standard normals (5 GPRs, preserves Loop-BCE!).
+  (def- normal-fill-at! ((out !f64-vec) (h i64) (l i64) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) out
       (let* ((z1 (u64+ (hl-u64 h l) 11400714819323198485))
              (z2 (u64+ z1 11400714819323198485))
@@ -233,13 +233,13 @@
              (b1 (u64-fix (u64-shr (sm-mix-u64 z1) 4)))
              (b2 (u64-fix (u64-shr (sm-mix-u64 z2) 4)))
              (v (f64* (f64sqrt (f64* -2.0 (log-unit-k (bits-unif-m b1)))) (cos2pi-k (bits-unif-m b2)))))
-        (normal-fill-at! (f64-vec-set out (fx+ off i) v) off h2 l2 (fx+ i 1) n))))
+        (normal-fill-at! (f64-vec-set out i v) h2 l2 (fx+ i 1) n))))
 
   ;; Draws n standard normals with no per-draw allocation, advancing state by 2n words.
   (def rng-normal-vec ((s BayesRng) (n int)) -> (pair f64-vec BayesRng)
     (let* ((m0 (if (in-range? n 1 33554432) (as-fix n) 0))
            (h (bayesrng-hi s)) (l (bayesrng-lo s))
-           (out (normal-fill-at! (f64-vec-make m0 0.0) 0 h l 0 m0))
+           (out (normal-fill-at! (f64-vec-make m0 0.0) h l 0 m0))
            (end (u64+ (hl-u64 h l) (u64* (u64 (fxshl m0 1)) 11400714819323198485))))
       (cons out (make-bayesrng (u64-fix (u64-shr end 32)) (u64-fix (u64-and end 4294967295))))))
 
@@ -280,20 +280,20 @@
 
   ;; Exported zero-box __pwf standard normal filler writing n draws into pre-allocated out[0..n).
   (def normal-fill-into! ((out !f64-vec) (h i64) (l i64) (n i64)) -> !f64-vec
-    (normal-fill-at! out 0 h l 0 n))
+    (normal-fill-at! out h l 0 n))
 
   ;; Exported zero-box __pwf Gaussian proposal src[off..off+n) + scale * N(0, I) into fresh nursery out.
   (def normal-axpy-at! ((out !f64-vec) (src &f64-vec) (off i64) (scale f64) (h i64) (l i64)) -> f64-vec
     (let ((n (f64-vec-len out)))
       (normal-axpy-at-loop! out src off scale h l 0 n)))
 
-  ;; Internal __pwf copy of 2n doubles pick_q/g (11n..13n) -> lo_q/g (4n..6n) and hi_q/g (6n..8n) for NUTS.
+  ;; Internal step-1 __pwf copy of 2n doubles pick_q/g (11n..13n) -> lo_q/g (4n..6n) and hi_q/g (6n..8n) for NUTS.
   (def- nuts-copy-edges! ((ws !f64-vec) (i i64) (cnt i64) (n4 i64) (n6 i64) (n11 i64)) -> !f64-vec
     (if (fx>= i cnt) ws
       (let ((v (f64-vec-ref ws (fx+ n11 i))))
         (nuts-copy-edges! (f64-vec-set (f64-vec-set ws (fx+ n4 i) v) (fx+ n6 i) v) (fx+ i 1) cnt n4 n6 n11))))
 
-  ;; Internal zero-box __pwf NUTS transition initializer using unboxed log-unit-k + cos2pi-k in one pass;
+  ;; Internal zero-box step-1 __pwf NUTS transition initializer using unboxed log-unit-k + cos2pi-k in one pass;
   ;; expects ws[n..2n) to hold ismet = 1/sqrt(metric) so momentum is drawn as p_i = z_i * ismet_i without division.
   (def- nuts-init-loop! ((ws !f64-vec) (mb i64) (i i64) (n i64) (h i64) (l i64) (kin f64)) -> !f64-vec
     (if (fx>= i n)
