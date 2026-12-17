@@ -81,6 +81,71 @@
 (def check-rc (label res expected-rc acc) !io
   (record-check (tk/expect-rc label res expected-rc) acc))
 
+;; Copy a host executable into a temp fixture without preserving foreign uid/gid (safe in rootless user namespaces).
+(def copy-exe-fixture (src dst) !exec
+  (and (fx= (at (sh/exec-cmd (list "cp" "--" src dst) "") 0) 0)
+       (sh/chmod 493 dst)))
+
+;; Decode one ASCII hex digit to 0..15, or -1 if not hex.
+(def hex-digit-val (c)
+  (cond
+    ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+    (t -1)))
+
+;; Find the last non-whitespace byte index before end in s, or -1.
+(def rskip-ws (s i)
+  (cond
+    ((fx< i 0) -1)
+    ((or (fx= (at s i) 32) (fx= (at s i) 9) (fx= (at s i) 13)) (rskip-ws s (fx- i 1)))
+    (t i)))
+
+;; Return t iff the current process holds any Linux capability bit in `mask` of CapEff's low nibble
+;; (bit 1 = 2 = CAP_DAC_OVERRIDE, bit 2 = 4 = CAP_DAC_READ_SEARCH) in /proc/self/status.
+;; Fails closed (nil = enforce all DAC assertions) whenever /proc/self/status or CapEff is unavailable.
+(def cap-eff-any-p (mask) (!fs-ro !try)
+  (if (null (sys-stat "/proc/self/status"))
+    nil
+    (let ((tr (xa-try (lambda () (read-file "/proc/self/status")))))
+      (if (not (eq (at tr 0) 'ok))
+        nil
+        (let* ((txt (at tr 1))
+               (pos (string-find txt "CapEff:" 0)))
+          (if (fx< pos 0)
+            nil
+            (let* ((nl (string-find txt "\n" pos))
+                   (end (if (fx< nl 0) (len txt) nl))
+                   (last-i (rskip-ws txt (fx- end 1)))
+                   (hv (if (fx> last-i (fx+ pos 6)) (hex-digit-val (at txt last-i)) -1)))
+              (and (fx>= hv 0) (not (fx= (fxand hv mask) 0))))))))))
+
+;; True when kernel DAC read checks are enforced (neither CAP_DAC_OVERRIDE nor CAP_DAC_READ_SEARCH active).
+(def dac-read-enforced-p () (!fs-ro !try)
+  (not (cap-eff-any-p 6)))
+
+;; True when kernel DAC directory-write checks are enforced (CAP_DAC_OVERRIDE not active).
+(def dac-write-enforced-p () (!fs-ro !try)
+  (not (cap-eff-any-p 2)))
+
+;; Run check-eq when kernel DAC bits are enforced; otherwise emit an explicit [SKIP] line without counting as a pass.
+;; Note: chmod 000 checks still run under CAP_DAC_OVERRIDE because lib/sh.aln's readable-reg-stat rejects mode&0444==0
+;; in software before open(2), whereas chmod 044 and read-only-dir checks exercise kernel EACCES handling.
+(def check-eq-dac (dac-ok label actual expected acc) !io
+  (if dac-ok
+    (check-eq label actual expected acc)
+    (progn
+      (print (cat "[SKIP] " label ": kernel DAC checks bypassed (DAC capability active)"))
+      acc)))
+
+;; Run check-true when kernel DAC bits are enforced; otherwise emit an explicit [SKIP] line without counting as a pass.
+(def check-true-dac (dac-ok label cond-val acc) !io
+  (if dac-ok
+    (check-true label cond-val acc)
+    (progn
+      (print (cat "[SKIP] " label ": kernel DAC checks bypassed (DAC capability active)"))
+      acc)))
+
 ;; Runs a check only when its optional tool is present; otherwise prints "[SKIP] <label>: <tool> not found" and
 ;; leaves the tally unchanged (a missing tool is never counted as a pass).
 (def check-if-tool (tool-path tool label cond-val acc) !io
@@ -301,11 +366,13 @@
          (a17 (check-eq "read-file-or present" (sh/read-file-or f1 "fb") "hello-atomic\n" a16))
          (a18 (check-eq "read-file-or missing" (sh/read-file-or (sh/path-join td "no-file") "fb") "fb" a17))
          (a19 (check-eq "read-file-or dir" (sh/read-file-or td "fb-dir") "fb-dir" a18))
+         (dac-read-ok (dac-read-enforced-p))
+         (dac-write-ok (dac-write-enforced-p))
          (a20 (check-eq "read-file-or chmod 000" unr "fallback-unreadable" a19))
-         (a20b (check-eq "read-file-or chmod 044 guarded" unr-044 "fallback-044" a20))
-         (a20c (check-eq "files-equal-p chmod 044 guarded" eq-044 nil a20b))
+         (a20b (check-eq-dac dac-read-ok "read-file-or chmod 044 guarded" unr-044 "fallback-044" a20))
+         (a20c (check-eq-dac dac-read-ok "files-equal-p chmod 044 guarded" eq-044 nil a20b))
          (a20d (check-eq "read-file-or FIFO non-blocking" unr-fifo "fallback-fifo" a20c))
-         (a20e (check-eq "write-atomic read-only dir -> nil" w-ro nil a20d))
+         (a20e (check-eq-dac dac-write-ok "write-atomic read-only dir -> nil" w-ro nil a20d))
          (a20f (check-eq "write-atomic overlong filename -> nil" w-long nil a20e))
          (a21 (check-eq "mkdir-p nested exists" (sh/dir-p nested) t a20f))
          (a22 (check-true "cp-file + content equal" (and cp-ok (sh/files-equal-p f1 f4)) a21))
@@ -1070,6 +1137,7 @@
          (_mb (write-file (sh/path-join fake-repo "src/xa_b.aln") "(def b () 2)\n"))
          (_mall-ok (write-file (sh/path-join fake-repo "src/xa_compiler_all.aln") "(def a () 1)\n\n(def b () 2)\n"))
          (asm-syn-ok (tk/check-assembled fake-repo))
+         (dac-read-ok (dac-read-enforced-p))
          (_ch-unr (sh/chmod "044" (sh/path-join fake-repo "src/xa_a.aln")))
          (asm-syn-unr (tk/check-assembled fake-repo))
          (_ch-fix (sh/chmod "644" (sh/path-join fake-repo "src/xa_a.aln")))
@@ -1112,8 +1180,8 @@
          (tl2 (tk/skip-tools sk2))
          (a1 (check-eq "check-assembled live worktree" (car asm-real) t acc))
          (a2 (check-eq "check-assembled synthetic fresh (+ comments/continuations)" (car asm-syn-ok) t a1))
-         (a2b (check-true "check-assembled chmod 044 guarded -> (nil . err)"
-                          (and (null (car asm-syn-unr)) (stringp (cdr asm-syn-unr))) a2))
+         (a2b (check-true-dac dac-read-ok "check-assembled chmod 044 guarded -> (nil . err)"
+                              (and (null (car asm-syn-unr)) (stringp (cdr asm-syn-unr))) a2))
          (a3 (check-true "check-assembled synthetic stale" (and (null (car asm-syn-bad)) (stringp (cdr asm-syn-bad))) a2b))
          (a3b (check-eq "check-assembled multi-addprefix + skipped earlier continuation" (car asm-syn-multi) t a3))
          (a3c (check-true "check-assembled unclosed addprefix fails closed"
@@ -1368,8 +1436,8 @@
          (showifs (sh/path-join ifs-dir "showifs"))
          (eq-ifs (sh/path-join td "ifs=bin"))
          (pe-bin (sh/sys-which "printenv"))
-         (_w3 (if (null pe-bin) nil (sh/cp-file pe-bin showifs)))
-         (_w4 (if (null pe-bin) nil (sh/cp-file pe-bin eq-ifs)))
+         (_w3 (if (null pe-bin) nil (copy-exe-fixture pe-bin showifs)))
+         (_w4 (if (null pe-bin) nil (copy-exe-fixture pe-bin eq-ifs)))
          (ifs-path (cat ifs-dir ":/usr/bin:/bin"))
          (r-ifs1 (if (null pe-bin) nil (sh/exec-env (list (cons "IFS" "|") (cons "PATH" ifs-path)) (list "showifs" "IFS") "")))
          (r-ifs2 (if (null pe-bin) nil (sh/exec-env (list (cons "IFS" "|")) (list "printenv" "IFS") "")))
@@ -1445,7 +1513,7 @@
          ;; R1-F3: SHELLOPTS=noexec / xtrace / nounset do not break exec-in-dir, exec-ulimit-v, '='-argv, or which
          (false-bin (sh/sys-which "false"))
          (eq-false (sh/path-join td "false=bin"))
-         (_wef (if (null false-bin) nil (sh/cp-file false-bin eq-false)))
+         (_wef (if (null false-bin) nil (copy-exe-fixture false-bin eq-false)))
          (r-so-dir (if (null false-bin) nil
                      (sh/exec-in-dir td (list (cons "SHELLOPTS" "noexec")) (list false-bin) "")))
          (r-so-eq (if (null false-bin) nil
@@ -1532,7 +1600,7 @@
              (bare "-print= env'\"")
              (abs (sh/path-join td exe))
              (self-bin (car (sys-argv)))
-             (ready (and (sh/mkdir-p (sh/dirname abs)) (sh/cp-file pe abs) (sh/cp-file pe (sh/path-join td bare))))
+             (ready (and (sh/mkdir-p (sh/dirname abs)) (copy-exe-fixture pe abs) (copy-exe-fixture pe (sh/path-join td bare))))
              (out (if ready
                     (sh/exec-cmd (list "/usr/bin/env" "SHELLOPTS=noexec:nounset" "BASHOPTS=extglob:failglob"
                                        "IFS=|" "ALIEN_ROUND3=outer" self-bin "--call" "helper-equals-env"
