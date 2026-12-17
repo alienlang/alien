@@ -103,6 +103,8 @@ typedef struct {
     CUfunction fn_bf16_w4_v4;
     CUfunction fn_f32_generic;
     CUfunction fn_bf16_generic;
+    CUfunction fn_shm_f32_w2_v4;
+    CUfunction fn_shm_bf16_w2_v4;
     CUfunction fn_shm_f32_w4_v4;
     CUfunction fn_shm_bf16_w4_v4;
     CUfunction fn_shm_f32_generic;
@@ -216,7 +218,6 @@ static RtNcclP2pApi g_nccl_p2p;
     "  add.u32 %u3, %u3, 256;\n" \
     "  cvt.u64.u32 %rd10, %u3;\n" \
     "  add.u64 %rd10, %rd_peer, %rd10;\n" \
-    "  fence.acq_rel.sys;\n" \
     "  st.release.sys.global.u32 [%rd10], %u_gen;\n" \
     "  add.u32 %u3, %u2, %u1;\n" \
     "  shl.b32 %u3, %u3, 2;\n" \
@@ -245,7 +246,6 @@ static RtNcclP2pApi g_nccl_p2p;
     "  add.u32 %u3, %u3, 1536;\n" \
     "  cvt.u64.u32 %rd10, %u3;\n" \
     "  add.u64 %rd10, %rd_peer, %rd10;\n" \
-    "  fence.acq_rel.sys;\n" \
     "  st.release.sys.global.u32 [%rd10], %u_gen;\n" \
     "L_DN_END:\n" \
     "  setp.eq.u32 %p3, %u1, 0;\n" \
@@ -287,8 +287,7 @@ static RtNcclP2pApi g_nccl_p2p;
     "  shl.b32 %u_t0, " UB ", 16; mov.b32 %f2, %u_t0;\n" \
     "  and.b32 %u_t1, " UB ", 0xffff0000; mov.b32 %f3, %u_t1;\n" \
     "  add.f32 %f0, %f0, %f2; add.f32 %f1, %f1, %f3;\n" \
-    "  cvt.rn.bf16.f32 %h0, %f0; cvt.rn.bf16.f32 %h1, %f1;\n" \
-    "  mov.b32 " UOUT ", {%h0, %h1};\n"
+    "  cvt.rn.bf16x2.f32 " UOUT ", %f1, %f0;\n"
 
 #define RT_P2P_PTX_BF16_PAIR_SUM4(UA, UB, UC, UD, UOUT) \
     "  shl.b32 %u_t0, " UA ", 16; mov.b32 %f0, %u_t0;\n" \
@@ -358,7 +357,6 @@ static RtNcclP2pApi g_nccl_p2p;
     "  add.u32 %u2, %u2, 512;\n" \
     "  cvt.u64.u32 %rd10, %u2;\n" \
     "  add.u64 %rd10, %rd_shm, %rd10;\n" \
-    "  fence.acq_rel.sys;\n" \
     "  st.release.sys.global.u32 [%rd10], %u_gen;\n" \
     "L_ARR_WAIT:\n" \
     "  setp.lt.u32 %p0, %u1, %u_world;\n" \
@@ -396,7 +394,6 @@ static RtNcclP2pApi g_nccl_p2p;
     "  add.u32 %u2, %u2, 1536;\n" \
     "  cvt.u64.u32 %rd10, %u2;\n" \
     "  add.u64 %rd10, %rd_shm, %rd10;\n" \
-    "  fence.acq_rel.sys;\n" \
     "  st.release.sys.global.u32 [%rd10], %u_gen;\n" \
     "  st.global.wt.u32 [%rd_seq], %u_gen;\n" \
     "L_DN_END:\n" \
@@ -567,7 +564,8 @@ static const char RT_CUDA_P2P_AR_PTX[] =
     ") {\n"
     "  .reg .pred %p<6>;\n"
     "  .reg .s32 %r<2>;\n"
-    "  .reg .u32 %u<5>, %u_gen, %u_need, %u_rank, %u_world, %u_sh, %u_agen, %u_sp, %u_t0, %u_t1, %ua<4>, %ub<4>;\n"
+    "  .reg .u32 %u<5>, %u_gen, %u_need, %u_rank, %u_world, %u_sh, %u_agen, %u_sp, %u_t0, %u_t1;\n"
+    "  .reg .b32 %ua<4>, %ub<4>;\n"
     "  .reg .u64 %rd_in, %rd_out, %rd_p0, %rd_p1, %rd_self, %rd_peer, %rd_seq;\n"
     "  .reg .u64 %rd_ctrl, %rd_dgen, %rd_tmo, %rd_t0;\n"
     "  .reg .u64 %rd_ss, %rd_cs, %rd_nv, %rd_base, %rd_moff, %rd_d0, %rd_d1;\n"
@@ -617,7 +615,7 @@ static const char RT_CUDA_P2P_AR_PTX[] =
     "  setp.ge.u64 %p0, %rd_i, %rd_cnt; @%p0 bra L_RED_END;\n"
     "  shl.b64 %rd10, %rd_i, 4;\n"
     "  add.u64 %rd11, %rd_d0, %rd10; add.u64 %rd12, %rd_d1, %rd10;\n"
-    "  ld.global.cg.v4.u32 {%ua0, %ua1, %ua2, %ua3}, [%rd11];\n"
+    "  ld.global.v4.u32 {%ua0, %ua1, %ua2, %ua3}, [%rd11];\n"
     "  ld.global.cg.v4.u32 {%ub0, %ub1, %ub2, %ub3}, [%rd12];\n"
     RT_P2P_PTX_BF16_PAIR_SUM2("%ua0", "%ub0", "%ua0")
     RT_P2P_PTX_BF16_PAIR_SUM2("%ua1", "%ub1", "%ua1")
@@ -875,6 +873,123 @@ static const char RT_CUDA_P2P_AR_PTX[] =
     "  @!%p0 bra L_DN_END;\n"
     RT_P2P_PTX_SEL_PEER8("%rd_peer", "%u1")
     RT_P2P_PTX_DONE_TAIL
+    "}\n\n"
+    /* 6a. 2-GPU Zero-Copy Host-SHM (DDIO) FP32 128-bit vectorized one-shot SUM AllReduce (adaptive CTAs/threads, r0+r1 order) */
+    ".visible .entry alien_p2p_ar_shm_f32_w2_v4(\n"
+    "  .param .u64 p_in, .param .u64 p_out, .param .u64 p_shm,\n"
+    "  .param .u64 p_ss, .param .u64 p_cs, .param .u64 p_nv,\n"
+    "  .param .u32 p_rank, .param .u32 p_cshift,\n"
+    "  .param .u64 p_ctrl, .param .u64 p_dgen, .param .u64 p_tmo, .param .u32 p_agen\n"
+    ") {\n"
+    "  .reg .pred %p<6>;\n"
+    "  .reg .s32 %r<2>;\n"
+    "  .reg .u32 %u<5>, %u_gen, %u_need, %u_rank, %u_world, %u_sh, %u_agen, %u_sp, %ua<4>;\n"
+    "  .reg .u64 %rd_in, %rd_out, %rd_shm, %rd_seq, %rd_ctrl, %rd_dgen, %rd_tmo, %rd_t0;\n"
+    "  .reg .u64 %rd_ss, %rd_cs, %rd_nv, %rd_base, %rd_moff, %rd_nt;\n"
+    "  .reg .u64 %rd_d0, %rd_d1, %rd_chk, %rd_st, %rd_en, %rd_cnt, %rd_i, %rd10, %rd11, %rd12;\n"
+    "  .reg .f32 %f<8>;\n"
+    "  ld.param.u64 %rd_in, [p_in]; ld.param.u64 %rd_out, [p_out]; ld.param.u64 %rd_shm, [p_shm];\n"
+    "  ld.param.u64 %rd_ss, [p_ss]; ld.param.u64 %rd_cs, [p_cs]; ld.param.u64 %rd_nv, [p_nv];\n"
+    "  ld.param.u32 %u_rank, [p_rank]; ld.param.u32 %u_sh, [p_cshift];\n"
+    "  ld.param.u64 %rd_ctrl, [p_ctrl]; ld.param.u64 %rd_dgen, [p_dgen]; ld.param.u64 %rd_tmo, [p_tmo]; ld.param.u32 %u_agen, [p_agen];\n"
+    "  mov.u32 %u_world, 2;\n"
+    "  mov.u32 %u4, %ntid.x; cvt.u64.u32 %rd_nt, %u4;\n"
+    RT_P2P_PTX_ENTRY_GUARD
+    RT_P2P_SHM_WAIT_DONE
+    "  add.u64 %rd_d0, %rd_shm, %rd_moff;\n"
+    "  mov.u32 %u4, 1; shl.b32 %u4, %u4, %u_sh; sub.u32 %u4, %u4, 1; cvt.u64.u32 %rd10, %u4;\n"
+    "  add.u64 %rd_chk, %rd_nv, %rd10; shr.b64 %rd_chk, %rd_chk, %u_sh;\n"
+    "  cvt.u64.u32 %rd10, %u0; mul.lo.u64 %rd_st, %rd10, %rd_chk;\n"
+    "  add.u64 %rd_en, %rd_st, %rd_chk; min.u64 %rd_en, %rd_en, %rd_nv;\n"
+    "  setp.lt.u64 %p0, %rd_st, %rd_en; sub.u64 %rd_cnt, %rd_en, %rd_st;\n"
+    "  selp.u64 %rd_cnt, %rd_cnt, 0, %p0;\n"
+    "  cvt.u64.u32 %rd_i, %u1;\n"
+    "L_CP:\n"
+    "  setp.ge.u64 %p0, %rd_i, %rd_cnt; @%p0 bra L_CP_END;\n"
+    "  add.u64 %rd10, %rd_st, %rd_i; shl.b64 %rd10, %rd10, 4; add.u64 %rd10, %rd_in, %rd10;\n"
+    "  shl.b64 %rd11, %rd_i, 4; add.u64 %rd12, %rd_d0, %rd11;\n"
+    "  ld.global.v4.u32 {%ua0, %ua1, %ua2, %ua3}, [%rd10];\n"
+    "  st.global.wt.v4.u32 [%rd12], {%ua0, %ua1, %ua2, %ua3};\n"
+    "  add.u64 %rd_i, %rd_i, %rd_nt; bra L_CP;\n"
+    "L_CP_END:\n"
+    RT_P2P_SHM_ARRIVE
+    /* Local self reads cached L2 rd_in; remote peer reads coherent DDIO host-SHM rd_d1. */
+    "  shl.b64 %rd10, %rd_st, 4; add.u64 %rd_d0, %rd_in, %rd10;\n"
+    "  xor.b32 %u2, %u_rank, 1; cvt.u64.u32 %rd12, %u2;\n"
+    "  mad.lo.u64 %rd12, %rd12, %rd_ss, %rd_base; add.u64 %rd_d1, %rd_shm, %rd12;\n"
+    "  cvt.u64.u32 %rd_i, %u1;\n"
+    "L_RED:\n"
+    "  setp.ge.u64 %p0, %rd_i, %rd_cnt; @%p0 bra L_RED_END;\n"
+    "  shl.b64 %rd10, %rd_i, 4;\n"
+    "  add.u64 %rd11, %rd_d0, %rd10; add.u64 %rd12, %rd_d1, %rd10;\n"
+    "  ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd11];\n"
+    "  ld.global.cv.v4.f32 {%f4, %f5, %f6, %f7}, [%rd12];\n"
+    "  add.f32 %f0, %f0, %f4; add.f32 %f1, %f1, %f5; add.f32 %f2, %f2, %f6; add.f32 %f3, %f3, %f7;\n"
+    "  add.u64 %rd10, %rd_st, %rd_i; shl.b64 %rd10, %rd10, 4; add.u64 %rd10, %rd_out, %rd10;\n"
+    "  st.global.v4.f32 [%rd10], {%f0, %f1, %f2, %f3};\n"
+    "  add.u64 %rd_i, %rd_i, %rd_nt; bra L_RED;\n"
+    "L_RED_END:\n"
+    RT_P2P_SHM_DONE
+    "}\n\n"
+    /* 6b. 2-GPU Zero-Copy Host-SHM (DDIO) BF16 128-bit vectorized one-shot SUM AllReduce (adaptive CTAs/threads) */
+    ".visible .entry alien_p2p_ar_shm_bf16_w2_v4(\n"
+    "  .param .u64 p_in, .param .u64 p_out, .param .u64 p_shm,\n"
+    "  .param .u64 p_ss, .param .u64 p_cs, .param .u64 p_nv,\n"
+    "  .param .u32 p_rank, .param .u32 p_cshift,\n"
+    "  .param .u64 p_ctrl, .param .u64 p_dgen, .param .u64 p_tmo, .param .u32 p_agen\n"
+    ") {\n"
+    "  .reg .pred %p<6>;\n"
+    "  .reg .s32 %r<2>;\n"
+    "  .reg .u32 %u<5>, %u_gen, %u_need, %u_rank, %u_world, %u_sh, %u_agen, %u_sp, %u_t0, %u_t1;\n"
+    "  .reg .b32 %ua<4>, %ub<4>;\n"
+    "  .reg .u64 %rd_in, %rd_out, %rd_shm, %rd_seq, %rd_ctrl, %rd_dgen, %rd_tmo, %rd_t0;\n"
+    "  .reg .u64 %rd_ss, %rd_cs, %rd_nv, %rd_base, %rd_moff, %rd_nt;\n"
+    "  .reg .u64 %rd_d0, %rd_d1, %rd_chk, %rd_st, %rd_en, %rd_cnt, %rd_i, %rd10, %rd11, %rd12;\n"
+    "  .reg .f32 %f<4>;\n"
+    "  ld.param.u64 %rd_in, [p_in]; ld.param.u64 %rd_out, [p_out]; ld.param.u64 %rd_shm, [p_shm];\n"
+    "  ld.param.u64 %rd_ss, [p_ss]; ld.param.u64 %rd_cs, [p_cs]; ld.param.u64 %rd_nv, [p_nv];\n"
+    "  ld.param.u32 %u_rank, [p_rank]; ld.param.u32 %u_sh, [p_cshift];\n"
+    "  ld.param.u64 %rd_ctrl, [p_ctrl]; ld.param.u64 %rd_dgen, [p_dgen]; ld.param.u64 %rd_tmo, [p_tmo]; ld.param.u32 %u_agen, [p_agen];\n"
+    "  mov.u32 %u_world, 2;\n"
+    "  mov.u32 %u4, %ntid.x; cvt.u64.u32 %rd_nt, %u4;\n"
+    RT_P2P_PTX_ENTRY_GUARD
+    RT_P2P_SHM_WAIT_DONE
+    "  add.u64 %rd_d0, %rd_shm, %rd_moff;\n"
+    "  mov.u32 %u4, 1; shl.b32 %u4, %u4, %u_sh; sub.u32 %u4, %u4, 1; cvt.u64.u32 %rd10, %u4;\n"
+    "  add.u64 %rd_chk, %rd_nv, %rd10; shr.b64 %rd_chk, %rd_chk, %u_sh;\n"
+    "  cvt.u64.u32 %rd10, %u0; mul.lo.u64 %rd_st, %rd10, %rd_chk;\n"
+    "  add.u64 %rd_en, %rd_st, %rd_chk; min.u64 %rd_en, %rd_en, %rd_nv;\n"
+    "  setp.lt.u64 %p0, %rd_st, %rd_en; sub.u64 %rd_cnt, %rd_en, %rd_st;\n"
+    "  selp.u64 %rd_cnt, %rd_cnt, 0, %p0;\n"
+    "  cvt.u64.u32 %rd_i, %u1;\n"
+    "L_CP:\n"
+    "  setp.ge.u64 %p0, %rd_i, %rd_cnt; @%p0 bra L_CP_END;\n"
+    "  add.u64 %rd10, %rd_st, %rd_i; shl.b64 %rd10, %rd10, 4; add.u64 %rd10, %rd_in, %rd10;\n"
+    "  shl.b64 %rd11, %rd_i, 4; add.u64 %rd12, %rd_d0, %rd11;\n"
+    "  ld.global.v4.u32 {%ua0, %ua1, %ua2, %ua3}, [%rd10];\n"
+    "  st.global.wt.v4.u32 [%rd12], {%ua0, %ua1, %ua2, %ua3};\n"
+    "  add.u64 %rd_i, %rd_i, %rd_nt; bra L_CP;\n"
+    "L_CP_END:\n"
+    RT_P2P_SHM_ARRIVE
+    "  shl.b64 %rd10, %rd_st, 4; add.u64 %rd_d0, %rd_in, %rd10;\n"
+    "  xor.b32 %u2, %u_rank, 1; cvt.u64.u32 %rd12, %u2;\n"
+    "  mad.lo.u64 %rd12, %rd12, %rd_ss, %rd_base; add.u64 %rd_d1, %rd_shm, %rd12;\n"
+    "  cvt.u64.u32 %rd_i, %u1;\n"
+    "L_RED:\n"
+    "  setp.ge.u64 %p0, %rd_i, %rd_cnt; @%p0 bra L_RED_END;\n"
+    "  shl.b64 %rd10, %rd_i, 4;\n"
+    "  add.u64 %rd11, %rd_d0, %rd10; add.u64 %rd12, %rd_d1, %rd10;\n"
+    "  ld.global.v4.u32 {%ua0, %ua1, %ua2, %ua3}, [%rd11];\n"
+    "  ld.global.cv.v4.u32 {%ub0, %ub1, %ub2, %ub3}, [%rd12];\n"
+    RT_P2P_PTX_BF16_PAIR_SUM2("%ua0", "%ub0", "%ua0")
+    RT_P2P_PTX_BF16_PAIR_SUM2("%ua1", "%ub1", "%ua1")
+    RT_P2P_PTX_BF16_PAIR_SUM2("%ua2", "%ub2", "%ua2")
+    RT_P2P_PTX_BF16_PAIR_SUM2("%ua3", "%ub3", "%ua3")
+    "  add.u64 %rd10, %rd_st, %rd_i; shl.b64 %rd10, %rd10, 4; add.u64 %rd10, %rd_out, %rd10;\n"
+    "  st.global.v4.u32 [%rd10], {%ua0, %ua1, %ua2, %ua3};\n"
+    "  add.u64 %rd_i, %rd_i, %rd_nt; bra L_RED;\n"
+    "L_RED_END:\n"
+    RT_P2P_SHM_DONE
     "}\n\n"
     /* 7. 4-GPU Zero-Copy Host-SHM (DDIO) FP32 128-bit vectorized one-shot SUM AllReduce (fixed 0..3 order) */
     ".visible .entry alien_p2p_ar_shm_f32_w4_v4(\n"
@@ -2024,6 +2139,8 @@ static bool rt_p2p_ar_ensure_mod(RtState *st, char *errcode, char *errbuf, size_
     ok = ok && (st->cu.cuModuleGetFunction(&g_nccl_p2p.fn_bf16_w4_v4, mod, "alien_p2p_ar_bf16_w4_v4") == CUDA_SUCCESS);
     ok = ok && (st->cu.cuModuleGetFunction(&g_nccl_p2p.fn_f32_generic, mod, "alien_p2p_ar_f32_generic") == CUDA_SUCCESS);
     ok = ok && (st->cu.cuModuleGetFunction(&g_nccl_p2p.fn_bf16_generic, mod, "alien_p2p_ar_bf16_generic") == CUDA_SUCCESS);
+    ok = ok && (st->cu.cuModuleGetFunction(&g_nccl_p2p.fn_shm_f32_w2_v4, mod, "alien_p2p_ar_shm_f32_w2_v4") == CUDA_SUCCESS);
+    ok = ok && (st->cu.cuModuleGetFunction(&g_nccl_p2p.fn_shm_bf16_w2_v4, mod, "alien_p2p_ar_shm_bf16_w2_v4") == CUDA_SUCCESS);
     ok = ok && (st->cu.cuModuleGetFunction(&g_nccl_p2p.fn_shm_f32_w4_v4, mod, "alien_p2p_ar_shm_f32_w4_v4") == CUDA_SUCCESS);
     ok = ok && (st->cu.cuModuleGetFunction(&g_nccl_p2p.fn_shm_bf16_w4_v4, mod, "alien_p2p_ar_shm_bf16_w4_v4") == CUDA_SUCCESS);
     ok = ok && (st->cu.cuModuleGetFunction(&g_nccl_p2p.fn_shm_f32_generic, mod, "alien_p2p_ar_shm_f32_generic") == CUDA_SUCCESS);
@@ -2203,6 +2320,8 @@ static void rt_p2p_ar_unload_mod(RtState *st) {
     g_nccl_p2p.fn_bf16_w4_v4 = NULL;
     g_nccl_p2p.fn_f32_generic = NULL;
     g_nccl_p2p.fn_bf16_generic = NULL;
+    g_nccl_p2p.fn_shm_f32_w2_v4 = NULL;
+    g_nccl_p2p.fn_shm_bf16_w2_v4 = NULL;
     g_nccl_p2p.fn_shm_f32_w4_v4 = NULL;
     g_nccl_p2p.fn_shm_bf16_w4_v4 = NULL;
     g_nccl_p2p.fn_shm_f32_generic = NULL;
@@ -2588,22 +2707,32 @@ static bool rt_p2p_ar_init(RtState *st, int pg_id, size_t req_max_bytes,
         local_ok = 0;
     }
 
-    /* On PCIe PHB topologies (native_atomic == 0) with W >= 3 GPUs, all-to-all GPU->GPU PCIe
-     * P2P saturates the CPU root complex; Zero-Copy Host-Pinned SHM (DEVICEMAP/DDIO) gives every
-     * GPU full PCIe x16 bandwidth to L3/DRAM with a single write per rank instead of W-1. */
-    int32_t topo_mine[2] = { local_ok, local_nvlink };
-    int32_t topo_all[2 * RT_DIST_MAX_WORLD];
+    /* On PCIe PHB topologies (native_atomic == 0):
+     * - For W >= 3 GPUs, all-to-all GPU->GPU PCIe P2P saturates the CPU root complex, so
+     *   Zero-Copy Host-Pinned SHM (DEVICEMAP/DDIO) wins.
+     * - For W == 2 GPUs with cuDeviceCanAccessPeer == 1, direct PCIe IPC push (1 posted write,
+     *   0 remote reads) beats Host-SHM by 7..32 us across 4KB..512KB; fall back to SHM w2_v4 when
+     *   canAccessPeer == 0 or ALIEN_ML_P2P_SHM_W2=1 is explicitly requested. */
+    const char *env_shm_w2 = getenv("ALIEN_ML_P2P_SHM_W2");
+    int32_t local_prefer_shm = (!local_nvlink && (W >= 3 || (W == 2 && env_shm_w2 && strcmp(env_shm_w2, "1") == 0))) ? 1 : 0;
+    int32_t local_shm_ok = (!local_nvlink && W >= 2 && self_cu != 0 && rt_p2p_ar_ensure_mod(st, errcode, errbuf, errsz)) ? 1 : 0;
+    int32_t topo_mine[3] = { local_ok, local_nvlink, local_prefer_shm ? 2 : (local_shm_ok ? 1 : 0) };
+    int32_t topo_all[3 * RT_DIST_MAX_WORLD];
     memset(topo_all, 0, sizeof(topo_all));
-    if (!rt_nccl_host_allgather(st, pg, DT_I32, ncclInt32, 2, topo_mine, topo_all, errcode, errbuf, errsz)) {
+    if (!rt_nccl_host_allgather(st, pg, DT_I32, ncclInt32, 3, topo_mine, topo_all, errcode, errbuf, errsz)) {
         return false;
     }
     bool all_topo_ok = true;
     bool all_nvlink = true;
+    bool all_prefer_shm = true;
+    bool all_shm_ok = true;
     for (int p = 0; p < W; ++p) {
-        if (!topo_all[2 * p]) all_topo_ok = false;
-        if (!topo_all[2 * p + 1]) all_nvlink = false;
+        if (!topo_all[3 * p]) all_topo_ok = false;
+        if (!topo_all[3 * p + 1]) all_nvlink = false;
+        if (topo_all[3 * p + 2] < 2) all_prefer_shm = false;
+        if (topo_all[3 * p + 2] < 1) all_shm_ok = false;
     }
-    if (all_topo_ok && !all_nvlink && W >= 3) {
+    if (!all_nvlink && ((all_topo_ok && all_prefer_shm) || (!all_topo_ok && all_shm_ok))) {
         bool shm_ok = false;
         if (!rt_p2p_ar_try_init_shm(st, pg, req_max_bytes, cta_stride, sender_stride, total_bytes,
                                     &shm_ok, errcode, errbuf, errsz)) {
@@ -2772,16 +2901,19 @@ static bool rt_p2p_ar_launch_on_stream(RtState *st, RtDistGroup *pg,
 
     if (pg->p2p_is_shm) {
         CUdeviceptr shm_p = pg->p2p_self_ptr;
-        if (red_op == 0 && in->dtype == DT_F32 && (in->numel % 4) == 0 && world == 4u) {
+        unsigned int nthreads = (nctas == 1u && in->nbytes <= 16384u) ? 128u : RT_P2P_AR_THREADS;
+        if (red_op == 0 && in->dtype == DT_F32 && (in->numel % 4) == 0 && (world == 2u || world == 4u)) {
             uint64_t nv = (uint64_t)(in->numel / 4);
             void *params[12] = { &in_p, &out_p, &shm_p, &ss, &cs, &nv, &rank, &cshift, &ctrl_p, &dgen_p, &tmo_ns, &agen };
-            lr = st->cu.cuLaunchKernel(g_nccl_p2p.fn_shm_f32_w4_v4, nctas, 1u, 1u,
-                                       RT_P2P_AR_THREADS, 1u, 1u, 0, stream, params, NULL);
-        } else if (red_op == 0 && in->dtype == DT_BF16 && (in->numel % 8) == 0 && world == 4u) {
+            CUfunction fn = (world == 2u) ? g_nccl_p2p.fn_shm_f32_w2_v4 : g_nccl_p2p.fn_shm_f32_w4_v4;
+            unsigned int th = (world == 2u) ? nthreads : RT_P2P_AR_THREADS;
+            lr = st->cu.cuLaunchKernel(fn, nctas, 1u, 1u, th, 1u, 1u, 0, stream, params, NULL);
+        } else if (red_op == 0 && in->dtype == DT_BF16 && (in->numel % 8) == 0 && (world == 2u || world == 4u)) {
             uint64_t nv = (uint64_t)(in->numel / 8);
             void *params[12] = { &in_p, &out_p, &shm_p, &ss, &cs, &nv, &rank, &cshift, &ctrl_p, &dgen_p, &tmo_ns, &agen };
-            lr = st->cu.cuLaunchKernel(g_nccl_p2p.fn_shm_bf16_w4_v4, nctas, 1u, 1u,
-                                       RT_P2P_AR_THREADS, 1u, 1u, 0, stream, params, NULL);
+            CUfunction fn = (world == 2u) ? g_nccl_p2p.fn_shm_bf16_w2_v4 : g_nccl_p2p.fn_shm_bf16_w4_v4;
+            unsigned int th = (world == 2u) ? nthreads : RT_P2P_AR_THREADS;
+            lr = st->cu.cuLaunchKernel(fn, nctas, 1u, 1u, th, 1u, 1u, 0, stream, params, NULL);
         } else {
             uint64_t n = (uint64_t)in->numel;
             int32_t op32 = (int32_t)red_op;
