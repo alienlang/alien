@@ -675,7 +675,7 @@
 
 ;; Match exact compiler-generated variadic closure thunk (`xa-be-wasm-thunk-body` + `xa-be-wasm-thunk-var`):
 ;; 1 i32 local (`$tsb`), `local.get 0; global.set 4`, EXACT resolved `rt_wasm_tail_argv` address check, exact
-;; prologue constants `8208, 0, 1024` calling `__wasm_pro`, `memory.copy`, target call + `__wasm_epi`,
+;; prologue constants `0, 1024` (`rb=0, n=1024`) calling `__wasm_pro`, `memory.copy`, target call + `__wasm_epi`,
 ;; `else`, identical audited named target call, `end`, exact callee-signature-driven `thunk-ret` + `0x0b`.
 (def- wasm-match-var-thunk ((buf str) (bs i64) (be i64) (tail-addr i64) (nmap (map i64 str))
                             (ftypes (map i64 i64)) (sigs (map i64 (pair (list i64) (list i64))))) -> bool
@@ -691,9 +691,7 @@
                    (p2 (fx+ p1 3)))
               (if (not (fx= (at buf p2) 65))
                 nil
-                (let* ((ra (wasm-read-sleb buf (fx+ p2 1) be 0 1 0))
-                       (rb (if (and (not (null ra)) (fx= (car ra) 8208) (fx< (cdr ra) be) (fx= (at buf (cdr ra)) 65))
-                             (wasm-read-sleb buf (fx+ (cdr ra) 1) be 0 1 0) nil))
+                (let* ((rb (wasm-read-sleb buf (fx+ p2 1) be 0 1 0))
                        (rc (if (and (not (null rb)) (fx= (car rb) 0) (fx< (cdr rb) be) (fx= (at buf (cdr rb)) 65))
                              (wasm-read-sleb buf (fx+ (cdr rb) 1) be 0 1 0) nil)))
                   (if (or (null rc) (not (fx= (car rc) 1024)) (fx>= (cdr rc) be) (not (fx= (at buf (cdr rc)) 16)))

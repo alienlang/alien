@@ -2962,3 +2962,36 @@
           (xa-air-kd-stamp-hdr-rngs (cdr hdrs) blocks seen-m
             (if (cdr pr) (put blks-m h (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (car pr)
                                          (xa-air-blk-insts blk) (xa-air-blk-term blk) (xa-air-blk-attrs blk))) blks-m)))))))
+
+;; True when every predecessor `p` in `ps` of cold block `bn` is already in `dead` or a proven bounds/range guard failure.
+(def- xa-air-opt-lv-csb-preds-ok-p (ps bn st dead lp fx)
+  (if (null ps) t
+    (let ((p (car ps)))
+      (cond
+        ((has dead p) (xa-air-opt-lv-csb-preds-ok-p (cdr ps) bn st dead lp fx))
+        ((xa-air-opt-lv-guarded-preds-p (list p) bn st lp fx nil) (xa-air-opt-lv-csb-preds-ok-p (cdr ps) bn st dead lp fx))
+        (t nil)))))
+
+;; Fixed-point pass collecting cold blocks in `bids` reachable solely via proven bounds/range slow-guard failures.
+(def- xa-air-opt-lv-csb-step (bids sbid st dead chg lp fx)
+  (if (null bids) (cons dead chg)
+    (let* ((b (car bids)) (blk (vec-ref (vec-ref fx 0) b)) (ps (get (vec-ref fx 3) b)))
+      (if (and (not (has dead b)) (not (fx= b sbid)) (xa-air-opt-licm-tag-p (xa-air-blk-attrs blk) "cold")
+               (pairp ps) (xa-air-opt-lv-csb-preds-ok-p ps (xa-air-blk-name blk) st dead lp fx))
+        (xa-air-opt-lv-csb-step (cdr bids) sbid st (put dead b t) t lp fx)
+        (xa-air-opt-lv-csb-step (cdr bids) sbid st dead chg lp fx)))))
+
+;; Collect cold expanded-FBIP slow-path blocks (`lvw0_*`) in `bids` strictly guarded by bounds/range checks.
+(def xa-air-opt-lv-cold-slow-blks (bids st lp fx dead (rem i64))
+  (if (fx<= rem 0) dead
+    (let ((r (xa-air-opt-lv-csb-step bids (car st) st dead nil lp fx)))
+      (if (cdr r) (xa-air-opt-lv-cold-slow-blks bids st lp fx (car r) (fx- rem 1)) (car r)))))
+
+;; True when store block `sbid` is the latch `lbid` or jumps unconditionally (0 args) to param-free latch `lbid`.
+(def xa-air-opt-lv-jumps-to-latch-p ((sbid i64) (lbid i64) blocks)
+  (if (fx= sbid lbid) t
+    (let* ((sterm (xa-air-blk-term (vec-ref blocks sbid))) (sargs (if sterm (xa-air-term-args sterm) nil))
+           (lblk (vec-ref blocks lbid)))
+      (and (not (null sterm)) (equal (xa-air-opt-licm-opstr (xa-air-term-op sterm)) "jump")
+           (fx= (xa-list-len sargs) 1) (equal (nth 1 (car sargs)) (xa-air-blk-name lblk))
+           (null (nth 2 (car sargs))) (null (xa-air-blk-params lblk))))))
