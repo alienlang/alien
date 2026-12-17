@@ -1131,6 +1131,7 @@
         (or (equal hn "def") (equal hn "defun") (equal hn "def-")
             (equal hn "defun-local") (equal hn "defmacro") (equal hn "defvar")
             (equal hn "struct") (equal hn "defstruct") (equal hn "data")
+            (equal hn "newtype") (equal hn "macros/newtype")
             (equal hn "module") (equal hn "import") (equal hn "export")
             (equal hn "extern-c") (equal hn "export-c")
             (xaf-trait-impl-head-p hn) (equal hn "pack-dyn")
@@ -2679,6 +2680,8 @@
                         (xaf-xform-call-default nd items bound flags)))
                      (109
                       (cond
+                        ((equal hn "macros/newtype")
+                         (if (xaf-decl-shadowed-p hn bound) (values nil nd) (xaf-t21a-xform-newtype nd items bound flags)))
                         ((and (equal hn "module") (fx>= (xaf-list-len items) 3))
                          (xaf-xform-module-form nd items bound flags))
                         ((and (equal hn "mv-let")
@@ -2771,31 +2774,104 @@
                      ((97 111)
                       (if (and (at flags 3) (or (equal hn "and") (equal hn "or"))
                                (not (has bound hn)) (pairp (cdr items)))
-                        (bind (achg a2) (xaf-xform-items (cdr items) bound flags)
-                          (bind (fchg flat-a ftrail) (xaf-flatten-andor-items a2 hn nil nil (at nd 2) nil)
-                            (xaf-finish-list-node (or achg fchg) (cons (car items) flat-a) ftrail nd bound flags)))
+                        (xaf-xform-andor-form nd items hn bound flags)
                         (xaf-xform-call-default nd items bound flags)))
                      (else (xaf-xform-call-default nd items bound flags)))))))))))))
 
-;; Splice nested same-operator `(and ...)` or `(or ...)` children while preserving comments and skipping 0-arg forms.
-(def xaf-flatten-andor-items (items op acc acc-trail orig-trail chg)
+;; Return the maximum argument count among Tier 2 macro specs whose template root head is `op`, or 0 if none.
+(def- xaf-t2-max-args (specs op best)
+  (if (null specs)
+    best
+    (let* ((tmpl (at (car specs) 3))
+           (n (if (equal (xaf-list-head-low tmpl) op) (fx- (xaf-list-len (at tmpl 1)) 1) 0)))
+      (xaf-t2-max-args (cdr specs) op (if (fx> n best) n best)))))
+
+;; Transform operands of a nested `op` node when `op`-headed Tier 2 macros exist, tracking capped flattened arity.
+(def- xaf-xform-andor-sub-items (items op bound flags max-args acc any-chg tot)
   (if (null items)
-    (values chg (reverse acc) (xaf-append acc-trail orig-trail))
+    (values any-chg (reverse acc) tot)
     (let* ((it (car items))
+           (cnd (xaf-item-node it))
+           (lim (fx+ max-args 1)))
+      (cond
+        ((not (eq (at cnd 0) 'list))
+         (let ((ntot (fx+ tot 1)))
+           (xaf-xform-andor-sub-items (cdr items) op bound flags max-args
+             (cons it acc) any-chg (if (fx> ntot lim) lim ntot))))
+        ((and (equal (xaf-list-head-low cnd) op) (pairp (cdr (at cnd 1))))
+         (bind (cchg cnd2 clen) (xaf-xform-andor-sub cnd op bound flags max-args)
+           (let ((ntot (fx+ tot clen)))
+             (xaf-xform-andor-sub-items (cdr items) op bound flags max-args
+               (cons (if cchg (xaf-item-with-node it cnd2) it) acc)
+               (or any-chg cchg) (if (fx> ntot lim) lim ntot)))))
+        (t
+         (bind (cchg cnd2) (xaf-xform-node cnd bound flags)
+           (let ((ntot (fx+ tot 1)))
+             (xaf-xform-andor-sub-items (cdr items) op bound flags max-args
+               (cons (if cchg (xaf-item-with-node it cnd2) it) acc)
+               (or any-chg cchg) (if (fx> ntot lim) lim ntot)))))))))
+
+;; Transform the operands of a nested `op` node lazily under `--fold-macros`, deferring splicing past `max-args`.
+(def- xaf-xform-andor-sub-body (nd op bound flags max-args)
+  (let ((items (at nd 1)))
+    (bind (achg a2 tot) (xaf-xform-andor-sub-items (cdr items) op bound flags max-args nil nil 0)
+      (if (fx<= tot max-args)
+        (bind (fchg flat-a ftrail) (xaf-flatten-andor-items a2 op nil nil (at nd 2) nil)
+          (bind (rchg rnd) (xaf-finish-list-node (or achg fchg) (cons (car items) flat-a) ftrail nd bound flags)
+            (let ((still-op (and (equal (xaf-list-head-low rnd) op) (pairp (cdr (at rnd 1))))))
+              (values rchg rnd (if still-op tot 1)))))
+        (values achg (if achg (xaf-mk-list-node (cons (car items) a2) (at nd 2)) nd) tot)))))
+
+;; Transform a nested `op` node under `--fold-macros` / `--discover-macros`, honoring preorder discovery first.
+(def- xaf-xform-andor-sub (nd op bound flags max-args)
+  (if (and (at flags 5) (not (xaf-disc-skip-form-p op bound)))
+    (bind (folded res) (xaf-try-fold-t2 nd bound t)
+      (if folded
+        (values t res 1)
+        (xaf-xform-andor-sub-body nd op bound flags max-args)))
+    (xaf-xform-andor-sub-body nd op bound flags max-args)))
+
+;; Transform `(and ...)` / `(or ...)` forms in O(N): flatten top-down before transforming operands whenever no
+;; `op`-headed Tier 2 macro is in scope, and lazily defer flattening past `max-args` when one is.
+(def- xaf-xform-andor-form (nd items hn bound flags)
+  (let* ((fctx (if (at flags 4) (get bound "__xaf_fold_ctx__") nil))
+         (max-args (if (and (not (null fctx)) (pairp (at fctx 1)))
+                     (xaf-t2-max-args (at fctx 1) hn 0)
+                     0)))
+    (if (fx> max-args 0)
+      (bind (achg a2 tot) (xaf-xform-andor-sub-items (cdr items) hn bound flags max-args nil nil 0)
+        (bind (fchg flat-a ftrail) (xaf-flatten-andor-items a2 hn nil nil (at nd 2) nil)
+          (if (fx<= tot max-args)
+            (xaf-finish-list-node (or achg fchg) (cons (car items) flat-a) ftrail nd bound flags)
+            (xaf-ret-list-if (or achg fchg) (cons (car items) flat-a) ftrail nd))))
+      (bind (fchg1 flat1 trail1) (xaf-flatten-andor-items (cdr items) hn nil nil (at nd 2) nil)
+        (bind (achg a2) (xaf-xform-items flat1 bound flags)
+          (xaf-ret-list-if (or fchg1 achg) (cons (car items) a2) trail1 nd))))))
+
+;; Iterative explicit-stack O(N) flattener splicing arbitrarily deep same-operator `(and ...)` / `(or ...)` chains
+;; while preserving every comment in exact source order and never splicing 0-arg `(and)`/`(or)`.
+(def- xaf-flatten-andor-work (items op stk acc rcarry orig-trail chg)
+  (if (null items)
+    (if (null stk)
+      (values chg (reverse acc) (xaf-rev-append rcarry orig-trail))
+      (let ((fr (car stk)))
+        (xaf-flatten-andor-work (cdr fr) op (cdr stk) acc (xaf-rev-append (car fr) rcarry) orig-trail chg)))
+    (let* ((it (car items))
+           (rem (cdr items))
            (nd (xaf-item-node it)))
-      ;; Only splice child (op e1 ...) with >= 1 args (NEVER splice 0-arg (and)/(or)!)
       (if (and (equal (xaf-list-head-low nd) op)
                (pairp (cdr (at nd 1))))
         (let* ((cargs (cdr (at nd 1)))
-               (lead (xaf-append (xaf-strip-blank-triv (xaf-item-triv it) nil)
-                                 (xaf-item-extra-cmts (car (at nd 1)))))
+               (lead0 (xaf-append (xaf-strip-blank-triv (xaf-item-triv it) nil)
+                                  (xaf-item-extra-cmts (car (at nd 1)))))
+               (rcarry2 (if (null lead0) rcarry (xaf-rev-append lead0 rcarry)))
                (eol (xaf-item-eol it))
-               (cargs2 (if (null lead) cargs (cons (xaf-prepend-triv-to-item lead (car cargs)) (cdr cargs))))
                (ctrail0 (xaf-strip-blank-triv (at nd 2) nil))
-               (ctrail (if (fx> (len eol) 0) (xaf-append ctrail0 (list (cons 'cmt eol))) ctrail0))
-               (rem (cdr items)))
-          (if (and (pairp rem) (not (null ctrail)))
-            (xaf-flatten-andor-items (cons (xaf-prepend-triv-to-item ctrail (car rem)) (cdr rem))
-              op (xaf-rev-append cargs2 acc) acc-trail orig-trail t)
-            (xaf-flatten-andor-items rem op (xaf-rev-append cargs2 acc) (xaf-append acc-trail ctrail) orig-trail t)))
-        (xaf-flatten-andor-items (cdr items) op (cons it acc) acc-trail orig-trail chg)))))
+               (ctrail (if (fx> (len eol) 0) (xaf-append ctrail0 (list (cons 'cmt eol))) ctrail0)))
+          (xaf-flatten-andor-work cargs op (cons (cons ctrail rem) stk) acc rcarry2 orig-trail t))
+        (let ((it2 (if (null rcarry) it (xaf-prepend-triv-to-item (reverse rcarry) it))))
+          (xaf-flatten-andor-work rem op stk (cons it2 acc) nil orig-trail chg))))))
+
+;; Splice nested same-operator `(and ...)` or `(or ...)` children in O(N) while preserving comments and skipping 0-arg forms.
+(def xaf-flatten-andor-items (items op acc acc-trail orig-trail chg)
+  (xaf-flatten-andor-work items op nil acc (reverse acc-trail) orig-trail chg))
