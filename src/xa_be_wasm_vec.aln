@@ -2709,11 +2709,11 @@
       (equal nm "rt_w1d_in_nursery") (equal nm "rt_w1d_hash_seed")))
 
 ;; Classify one direct call/tailcall for `xa-be-wasm-nogrow-set`, scanning known runtime bodies instead of trusting `nogc`.
-(def- xa-be-wasm-grow-call (nm rt-p known gr cs)
+(def- xa-be-wasm-grow-call (nm known gr cs)
   (cond
     ((not (stringp nm)) (cons t cs))
     ((not (null (get known nm))) (cons gr (cons nm cs)))
-    ((and rt-p (xa-be-wasm-rt-nogrow-p nm)) (cons gr cs))
+    ((xa-be-wasm-rt-nogrow-p nm) (cons gr cs))
     (t (cons t cs))))
 
 ;; Scan instructions `i..n-1` of a block for `xa-be-wasm-nogrow-set` (flagging `l.sys`, `l.store.wb`, `call.ext.raw`, GC).
@@ -2724,8 +2724,15 @@
            (op (str (xa-air-inst-op ins)))
            (r (cond
                 ((or (equal op "call") (equal op "call.u") (equal op "call.rt"))
-                 (xa-be-wasm-grow-call (xa-air-v-callee-name (xa-air-inst-args ins)) (equal op "call.rt") known gr cs))
-                ((or (equal op "l.sys") (equal op "l.store.wb") (equal op "call.ext.raw")
+                 (xa-be-wasm-grow-call (xa-air-v-callee-name (xa-air-inst-args ins)) known gr cs))
+                ((equal op "l.sys")
+                 (let* ((sa (xa-air-inst-args ins))
+                        (sn (if (pairp sa) (string-downcase (str (xa-air-v-op-arg1 (car sa)))) ""))
+                        (rnm (cat "rt_wasm_sys_" sn)))
+                   (if (and (null (get known rnm)) (not (null (xa-be-wasm-sys-const sn))))
+                     (cons gr cs)
+                     (xa-be-wasm-grow-call rnm known gr cs))))
+                ((or (equal op "l.store.wb") (equal op "call.ext.raw")
                      (xa-be-wasm-safepoint-p ins (map)))
                  (cons t cs))
                 (t (cons gr cs)))))
@@ -2736,7 +2743,7 @@
   (let ((op (if (null tm) "" (str (xa-air-term-op tm)))))
     (cond
       ((or (equal op "tailcall") (equal op "tailcall.u") (equal op "tailcall.rt"))
-       (let ((r (xa-be-wasm-grow-call (xa-air-v-callee-name (xa-air-term-args tm)) (equal op "tailcall.rt") known gr cs)))
+       (let ((r (xa-be-wasm-grow-call (xa-air-v-callee-name (xa-air-term-args tm)) known gr cs)))
          (cons (or (car r) (not (null (xa-be-wasm-retguard (xa-air-term-attrs tm))))) (cdr r))))
       ((or (equal op "jump") (equal op "br") (equal op "br.cond") (equal op "switch") (equal op "trap") (equal op "unreachable"))
        (cons gr cs))
@@ -2916,3 +2923,74 @@
            (g1 (xa-be-wasm-fxr-init 2 exps fmap rev (if (null cmod) g0 (xa-be-wasm-fxr-init 4 (xa-norm-insts (xa-cmod-xcmdata cmod)) fmap rev g0))))
            (g2 (xa-be-wasm-fxr-build ufns fmap rev g1)))
       (xa-be-wasm-fxr-init 3 exps fmap (xa-be-wasm-fxr-prop (nth 1 g2) (nth 0 g2) (map)) (map)))))
+
+;; Record defining block `bi` for parameter/destination list `ps` into `dm`.
+(def- xa-be-wasm-defb-ps (ps bi dm)
+  (if (null ps) dm (xa-be-wasm-defb-ps (cdr ps) bi (put dm (str (xa-air-v-dst-name (car ps))) bi))))
+
+;; Single-pass O(I) scan of block `bi` instructions updating grow/safepoint count `gc`, `def-blk` `dm`, and `vadd` `vm`.
+(def- xa-be-wasm-scan-mta-insts (insts ii n bi ng gc dm vm)
+  (if (fx>= ii n) (list gc dm vm)
+    (let* ((ins (xa-air-v-inst-at insts ii)) (ds (xa-air-inst-dsts ins))
+           (op (str (xa-air-inst-op ins))) (args (xa-air-inst-args ins))
+           (gc1 (if (xa-be-wasm-may-grow-p ins ng) (fx+ gc 1) gc))
+           (vm1 (if (and (pairp ds) (null (cdr ds)) (xa-be-wasm-vlh-i64-ty-p (xa-air-v-param-type (car ds)))
+                         (or (equal op "l.add") (equal op "l.sub") (equal op "l.ptr.add"))
+                         (pairp args) (pairp (cdr args))
+                         (eq (xa-air-v-op-tag (nth 0 args)) 'var) (eq (xa-air-v-op-tag (nth 1 args)) 'var))
+                  (put vm (str (xa-air-v-dst-name (car ds)))
+                    (list (str (xa-air-v-op-arg1 (nth 0 args))) (str (xa-air-v-op-arg1 (nth 1 args))) (equal op "l.sub")))
+                  vm)))
+      (xa-be-wasm-scan-mta-insts insts (fx+ ii 1) n bi ng gc1 (xa-be-wasm-defb-ps ds bi dm) vm1))))
+
+;; Build `(list grow-pfx def-blk vadd)` in one O(I) scan across blocks `bi..nb-1`.
+(def xa-be-wasm-scan-mta (blks bi nb ng gc pfx dm vm)
+  (if (fx>= bi nb) (list (put pfx nb gc) dm vm)
+    (let* ((b (xa-air-v-blk-at blks bi)) (insts (xa-air-blk-insts b))
+           (r (xa-be-wasm-scan-mta-insts insts 0 (xa-air-v-ninsts insts) bi ng gc
+                (xa-be-wasm-defb-ps (xa-air-blk-params b) bi dm) vm)))
+      (xa-be-wasm-scan-mta blks (fx+ bi 1) nb ng (nth 0 r) (put pfx bi gc) (nth 1 r) (nth 2 r)))))
+
+;; Count non-skipped checked 4-byte and 1-byte accesses across blocks `bi..end-bi`.
+(def- xa-be-wasm-talt-insts (insts ii n bi skip spans valtbl c4 c1)
+  (if (fx>= ii n) (cons c4 c1)
+    (let* ((key (fx+ (fx* bi 4294967296) ii))
+           (acc (if (null (get skip key)) (xa-be-wasm-mchk-access (xa-air-v-inst-at insts ii) valtbl nil nil) nil))
+           (sp (if (or (null acc) (null spans)) nil (get spans key)))
+           (w (cond ((null acc) 0) ((not (null sp)) (cdr sp)) (t (nth 2 acc)))))
+      (xa-be-wasm-talt-insts insts (fx+ ii 1) n bi skip spans valtbl
+        (if (fx= w 4) (fx+ c4 1) c4) (if (fx= w 1) (fx+ c1 1) c1)))))
+
+;; Sum non-skipped non-cold 4-byte and 1-byte checked accesses across blocks `bi..end-bi`.
+(def- xa-be-wasm-talt-range (blks bi end-bi skip spans valtbl c4 c1)
+  (if (fx> bi end-bi) (cons c4 c1)
+    (let* ((b (xa-air-v-blk-at blks bi))
+           (r (if (xa-air-v-has-attr-p (xa-air-blk-attrs b) "cold") (cons c4 c1)
+                (let ((insts (xa-air-blk-insts b)))
+                  (xa-be-wasm-talt-insts insts 0 (xa-air-v-ninsts insts) bi skip spans valtbl c4 c1)))))
+      (xa-be-wasm-talt-range blks (fx+ bi 1) end-bi skip spans valtbl (car r) (cdr r)))))
+
+;; Mark blocks `bi..le` with hoisted alt limit width `tw` in `bm`.
+(def- xa-be-wasm-talt-mark (bi le tw bm)
+  (if (fx> bi le) bm (xa-be-wasm-talt-mark (fx+ bi 1) le tw (put bm bi tw))))
+
+;; Plan per-loop `$tprev` limit caching (`4` or `1`) across outermost no-grow loops in RPO `0..nb-1`.
+(def- xa-be-wasm-talt-loops (blks bi nb lend gpfx skip spans valtbl initm blkm)
+  (if (fx>= bi nb) (cons initm blkm)
+    (let ((le (get lend bi)))
+      (if (or (null le) (not (fx= (get gpfx (fx+ le 1)) (get gpfx bi))))
+        (xa-be-wasm-talt-loops blks (fx+ bi 1) nb lend gpfx skip spans valtbl initm blkm)
+        (let* ((r (xa-be-wasm-talt-range blks bi le skip spans valtbl 0 0))
+               (tw (cond ((and (fx= (car r) 0) (fx= (cdr r) 0)) nil) ((fx>= (car r) (cdr r)) 4) (t 1))))
+          (if (null tw) (xa-be-wasm-talt-loops blks (fx+ le 1) nb lend gpfx skip spans valtbl initm blkm)
+            (xa-be-wasm-talt-loops blks (fx+ le 1) nb lend gpfx skip spans valtbl
+              (put initm bi tw) (xa-be-wasm-talt-mark bi le tw blkm))))))))
+
+;; Plan `$tprev` hoisting of `$lim4`/`$lim1`: returns `(cons whole-fn-w (cons loop-init-map loop-blk-map))`.
+(def xa-be-wasm-tlim-alt-plan (blks nb lend gpfx skip spans valtbl)
+  (if (fx= (get gpfx nb) 0)
+    (let ((r (xa-be-wasm-talt-range blks 0 (fx- nb 1) skip spans valtbl 0 0)))
+      (if (or (fx>= (car r) 2) (fx>= (cdr r) 2)) (cons (if (fx>= (car r) (cdr r)) 4 1) nil) nil))
+    (if (fx= (map-len lend) 0) nil
+      (let ((lp (xa-be-wasm-talt-loops blks 0 nb lend gpfx skip spans valtbl (map) (map))))
+        (if (fx= (map-len (car lp)) 0) nil (cons nil lp))))))
