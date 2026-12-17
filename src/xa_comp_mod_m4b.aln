@@ -7,7 +7,7 @@
 ;;; ============================================================================
 ;;; Every quoted datum of at least `xa-qs-min-cells` cons cells whose atoms are nil, fixnums, bignums, f64s, strings
 ;;; or symbols is excluded from `xa_init_program` and structurally hash-consed into one global immutable DAG. Each
-;;; unique cell is stored compactly as 8 bytes (two 32-bit encoded fields) in `.data` (`xqp_all`), while the 24-byte
+;;; unique cell is stored compactly as 6 bytes (two 24-bit encoded fields) in `.data` (`xqp_all`), while the 24-byte
 ;;; heap-format cells (`xa_qs_cells`) live in `.bss` (zero file bytes). Each compiled instruction touching a static
 ;;; `xq_*` slot calls `xa_qs_chk`, which on first use unpacks `xqp_all` into `xa_qs_cells`, populates every `xq_*`
 ;;; root slot under a global spin lock, and sets the done flag while preserving all registers and flags.
@@ -143,7 +143,7 @@
                 (hit (if fast-p (get hc-f k) (get hc-s k))))
            (if (not (null hit))
              (xa-qs-hc-u sq roots-rev qid rem (cons (fxor (fxshl hit 3) 1) w2) mark src-m hc-f hc-s misc bytes-rev ncells)
-             (let ((_chk (if (fx>= ncells 536870912) (error "xa-qs-intern-pair: DAG cell index overflow") nil)))
+             (let ((_chk (if (fx>= ncells 2097152) (error "xa-qs-intern-pair: DAG cell index overflow") nil)))
                (xa-qs-hc-u sq roots-rev qid rem (cons (fxor (fxshl ncells 3) 1) w2) mark src-m
                  (if fast-p (put hc-f k ncells) hc-f) (if fast-p hc-s (put hc-s k ncells)) misc
                  (xa-be-wasm-qs-push-cell car-w cdr-w bytes-rev) (fx+ ncells 1))))))
@@ -151,9 +151,9 @@
          (xa-qs-hc-u sq roots-rev qid (cons (car top) (cons (cdr top) (cons mark rem))) w-stk mark src-m hc-f hc-s misc bytes-rev ncells))
         ((null top)
          (xa-qs-hc-u sq roots-rev qid rem (cons 7 w-stk) mark src-m hc-f hc-s misc bytes-rev ncells))
-        ((and (numberp top) (not (f64p top)) (>= top -268435456) (<= top 268435455))
+        ((and (numberp top) (not (f64p top)) (>= top -1048576) (<= top 1048575))
          (let ((w0 (fx* top 8)))
-           (xa-qs-hc-u sq roots-rev qid rem (cons (if (fx< w0 0) (+ w0 4294967296) w0) w-stk) mark src-m hc-f hc-s misc bytes-rev ncells)))
+           (xa-qs-hc-u sq roots-rev qid rem (cons (if (fx< w0 0) (+ w0 16777216) w0) w-stk) mark src-m hc-f hc-s misc bytes-rev ncells)))
         (t
          (let* ((info (xa-qs-atom-info top (at misc 0) (at misc 3) (at misc 4) (at misc 5)))
                 (lbl (nth 0 info))
@@ -163,7 +163,7 @@
            (if (not (null hit))
              (xa-qs-hc-u sq roots-rev qid rem (cons (fxor (fxshl hit 3) tag) w-stk) mark src-m hc-f hc-s m1 bytes-rev ncells)
              (let* ((idx (at m1 2))
-                    (_chk (if (fx>= idx 536870912) (error "xa-qs-src-word: source table index overflow") nil))
+                    (_chk (if (fx>= idx 2097152) (error "xa-qs-src-word: source table index overflow") nil))
                     ((m2 !vec) (vec-set (vec-set m1 1 (cons lbl (at m1 1))) 2 (fx+ idx 1))))
                (xa-qs-hc-u sq roots-rev qid rem (cons (fxor (fxshl idx 3) tag) w-stk) mark
                  (put src-m lbl idx) hc-f hc-s m2 bytes-rev ncells)))))))))
@@ -219,13 +219,14 @@
         (cons (list 0 "xa_qs_roots"))
         (xa-be-wasm-qs-root-items roots mod)
         (cons (list 0 "xqp_all"))
-        (cons (list 48 packed-bytes))
+        (cons (list 48 (bytes-concat (list packed-bytes (bytes-byte 0) (bytes-byte 0)))))
         (cons (list 51))
         (cons (list 0 "xa_qs_cells"))
         (cons (list 49 bss-bytes))))))
 
-;; Append one field unpack of `xa_qs_fix`: load u32 `[rdi+src-off]`, decode tag 1 (DAG cell), 2 (source slot),
-;; 4 (static string), or sign-extended small fixnum / nil (7), and store the 64-bit value at `[rdx+dst-off]`.
+;; Append one field unpack of `xa_qs_fix`: load u24 `[rdi+src-off]` (masked from u32, with 2 pad bytes at tail),
+;; decode tag 1 (DAG cell), 2 (source slot), 4 (static string), or sign-extended 24-bit small fixnum / nil (7),
+;; and store the 64-bit value at `[rdx+dst-off]`.
 (def xa-qs-fix-field-ir (src-off dst-off sfx acc)
   (let ((la (cat ".Lxa_qs_fa" sfx))
         (lb (cat ".Lxa_qs_fb" sfx))
@@ -233,6 +234,7 @@
         (le (cat ".Lxa_qs_fe" sfx)))
     (xa-asm acc
       (mov-rm32 0 7 src-off)
+      (and-ri 0 16777215)
       (mov-rr 9 0)
       (and-ri 9 7)
       (cmp-ri 9 1)
@@ -257,8 +259,8 @@
       (add-ri 0 2)
       (jmp le)
       (label lc)
-      (shl-ri 0 32)
-      (sar-ri 0 32)
+      (shl-ri 0 40)
+      (sar-ri 0 40)
       (label le)
       (mov-mr 2 dst-off 0))))
 
@@ -293,10 +295,10 @@
                (label "xa_qs_fix") (lea-rip 6 "xa_qs_cells") (mov-rr 2 6) (lea-rip 7 "xqp_all")
                (mov-rm 1 3 24) (lea-rip 8 "xa_qs_src") (mov-ri 11 6152)
                (label ".Lxa_qs_cell") (test-rr 1 1) (jcc "e" ".Lxa_qs_roots") (mov-mr 2 0 11)))
-         (a2 (xa-qs-fix-field-ir 4 16 "d" (xa-qs-fix-field-ir 0 8 "a" a1))))
+         (a2 (xa-qs-fix-field-ir 3 16 "d" (xa-qs-fix-field-ir 0 8 "a" a1))))
     (reverse
       (xa-asm a2
-        (add-ri 7 8) (add-ri 2 24) (sub-ri 1 1) (jmp ".Lxa_qs_cell")
+        (add-ri 7 6) (add-ri 2 24) (sub-ri 1 1) (jmp ".Lxa_qs_cell")
         (label ".Lxa_qs_roots") (lea-rip 7 "xa_qs_roots") (mov-rm 1 3 32)
         (label ".Lxa_qs_rloop") (test-rr 1 1) (jcc "e" ".Lxa_qs_done")
         (mov-rm 0 7 0) (add-rr 0 6) (mov-rm 9 7 8) (mov-mr 9 0 0) (add-ri 7 16) (sub-ri 1 1) (jmp ".Lxa_qs_rloop")
