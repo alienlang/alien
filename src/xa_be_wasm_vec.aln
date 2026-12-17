@@ -212,7 +212,7 @@
          (use-s (or (null caps) (not (null (get caps "uses-syms")))))
          (nb (xa-be-wasm-mg mc "nursery"))
          (h-b (if use-h (if (numberp nb) nb 4194304) 0))
-         (s-b (if use-s (if (xa-be-wasm-o mc "embedded") 4096 135168) 0))
+         (s-b (if use-s (if (xa-be-wasm-embedded-p mc) 4096 135168) 0))
          (cm (get mc "cmod"))
          (syms
            (cond
@@ -1768,10 +1768,8 @@
 ;; with zero heap/syms/arena/ffi-cleanup/imports and scalar-only exports.
 (def xa-be-wasm-mcu-cand-p (td lib-p caps exps exts bclo-flbls ufns)
   (let ((wo (nth 8 td)))
-    (and lib-p (pairp exps) (not (null wo))
-         (not (null (get wo "compact"))) (not (null (get wo "no-eh")))
-         (not (null (get wo "no-simd"))) (not (null (get wo "no-tail-call")))
-         (not (null (get wo "strip"))) (equal (get wo "min-pages") 1)
+    (and lib-p (pairp exps) (xa-obj-wasm-embedded-wo-p wo)
+         (equal (get wo "min-pages") 1)
          (null (get wo "stack-kib"))
          (null (get caps "uses-heap")) (null (get caps "uses-syms"))
          (null (get caps "uses-arena")) (null (get caps "uses-ffi-cleanup"))
@@ -2662,7 +2660,7 @@
 ;; Pre-RT compact-TC candidate gate for `--wasm-embedded` modules without explicit `--wasm-stack-size`, arenas, or FFI cleanup.
 (def xa-be-wasm-compact-tc-cand-p (td caps ufns)
   (let ((wo (nth 8 td)))
-    (and (not (null wo)) (not (null (get wo "embedded"))) (null (get wo "stack-kib"))
+    (and (xa-obj-wasm-embedded-wo-p wo) (null (get wo "stack-kib"))
          (null (get caps "uses-arena")) (null (get caps "uses-ffi-cleanup"))
          (null (get caps "has-ext-bytes")) (null (get caps "has-mut-bytes"))
          (xa-be-wasm-fns-compact-tc-ok-p ufns))))

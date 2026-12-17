@@ -1808,6 +1808,7 @@
       (xrt-cmd-job "c-bytes-view" "" (xrt-aln-script repo "tests/multi_target/c_bytes_view_test.aln" nil) env wd 180)
       (xrt-cmd-job "lib-cold-start-rss" "" (xrt-aln-script repo "tests/multi_target/lib_cold_start_rss_test.aln" nil) env wd 180)
       (xrt-cmd-job "wasm-embedded-gc-peak" "" (xrt-aln-script repo "tests/multi_target/wasm_embedded_gc_peak_test.aln" nil) env wd 180)
+      (xrt-cmd-job "wasm32-strip-embedded-parity" "" (xrt-aln-script repo "tests/multi_target/wasm32_strip_embedded_parity_test.aln" nil) env wd 180)
       (xrt-cmd-job "a64-branch-mulovf-pairing" "" (xrt-aln-script repo "tests/multi_target/a64_branch_mulovf_pairing_test.aln" nil) env wd 300)
       (xrt-cmd-job "a64-wasm32-codegen-opt" "" (xrt-aln-script repo "tests/multi_target/a64_wasm32_codegen_opt_test.aln" nil) env wd 300)
       (xrt-cmd-job "r1-u8-vec-word-copy-fill" "" (xrt-aln-script repo "tests/multi_target/r1_u8_vec_word_copy_fill_test.aln" nil) env wd 180)
