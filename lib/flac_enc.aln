@@ -736,11 +736,6 @@
           (write-channels (write-subframe b (plan-subframe x bs bps o (cond ((fx= ch 0) o0) ((fx= ch 1) o1) (t -1))) bs)
                           p o start bs (fx+ ch 1) l r o0 o1)))))
 
-  ;; Block size of frame index fi: the fixed size, or the cycled variable sizes.
-  (def- size-at ((o FlacEncOpts) (fi i64)) -> i64
-    (let ((bss (flacencopts-blocksizes o)))
-      (if (null bss) (flacencopts-blocksize o) (nth (fxmod fi (len bss)) bss))))
-
   ;; Frame record of the encoded stream: bytes, first sample and block size.
   (struct EncFrame (bytes str) (sample i64) (bs i64))
 
@@ -749,12 +744,26 @@
     (let ((bss (flacencopts-blocksizes o)))
       (and (pairp bss) (not (fx= (min-of bss 65535) (max-of bss 16))))))
 
+  ;; Frame layout loop threading cyclic cursor cur over bss in O(1) per frame (O(N) total).
+  (def- layout-loop ((fixed-bs i64) (bss (list i64)) (cur (list i64)) (variable bool) (total i64)
+                     (start i64) (fi i64) (acc (list (list i64)))) -> (list (list i64))
+    (if (fx>= start total)
+      (reverse acc)
+      (let* ((head
+               (cond
+                 ((null bss) nil)
+                 ((null cur) bss)
+                 (t cur)))
+             (bs0 (if (null head) fixed-bs (car head)))
+             (bs (if (fx> (fx+ start bs0) total) (fx- total start) bs0)))
+        (layout-loop fixed-bs bss (if (null head) nil (cdr head)) variable total
+                     (fx+ start bs) (fx+ fi 1) (cons (list start bs (if variable start fi)) acc)))))
+
   ;; Frame layout: (start bs num) for every frame from sample start (frame index fi), in order.
   (def- layout ((o FlacEncOpts) (variable bool) (total i64) (start i64) (fi i64)
                 (acc (list (list i64)))) -> (list (list i64))
-    (if (fx>= start total) (reverse acc)
-      (let* ((bs0 (size-at o fi)) (bs (if (fx> (fx+ start bs0) total) (fx- total start) bs0)))
-        (layout o variable total (fx+ start bs) (fx+ fi 1) (cons (list start bs (if variable start fi)) acc)))))
+    (let ((bss (flacencopts-blocksizes o)))
+      (layout-loop (flacencopts-blocksize o) bss bss variable total start fi acc)))
 
   ;; Encodes the frames of a layout run.
   (def- encode-run ((p pcm/Pcm) (variable bool) (cx EncCtx) (tb i64-vec) (run (list (list i64))) (acc (list EncFrame))) -> (list EncFrame)
