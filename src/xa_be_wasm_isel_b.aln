@@ -1152,7 +1152,8 @@
          (mo-set (get mc "mvn-obs")) (mvn-obs (if (null mo-set) t (not (null (get mo-set fn-nm)))))
          (tn-set (get mc "tsb-need")) (no-tsb (and (not (null tn-set)) (null (get tn-set fn-nm))))
          (sw-pro (if (not (xa-be-wasm-o mc "o2")) nil
-                   (xa-be-wasm-swp-plan fn blks infos nb scfg framed ssp-only cold-wrap has-hnd rt-p r s nat0 srm1 across (get mc "rt-safe") (cdr mchk)))))
+                   (xa-be-wasm-swp-plan fn blks infos nb scfg framed ssp-only cold-wrap has-hnd rt-p r s nat0 srm1 across (get mc "rt-safe") (cdr mchk))))
+         (hloop (xa-be-wasm-hloop-plan blks infos nb scfg k s (nth 2 scan) sw-pro rt-p mc)))
     (->> (map)
       (xa-be-wasm-mput "name" fn-nm)
       (xa-be-wasm-mput "valtbl" valtbl)
@@ -1174,7 +1175,7 @@
       (xa-be-wasm-mput "slots" (car sl)) (xa-be-wasm-mput "slot-res" srm1) (xa-be-wasm-mput "K" k) (xa-be-wasm-mput "S" s) (xa-be-wasm-mput "N" (fx+ k s))
       (xa-be-wasm-mput "R" (fx+ (xa-be-wasm-align r 16) nat)) (xa-be-wasm-mput "nat" nat) (xa-be-wasm-mput "rb-alloca" (xa-be-wasm-align r 16))
       (xa-be-wasm-mput "alloca" (nth 2 scan)) (xa-be-wasm-mput "framed" framed) (xa-be-wasm-mput "ssp-only" ssp-only)
-      (xa-be-wasm-mput "ssp384" ssp384) (xa-be-wasm-mput "mvn-obs" mvn-obs) (xa-be-wasm-mput "no-tsb" no-tsb) (xa-be-wasm-mput "sw-pro" sw-pro) (xa-be-wasm-mput "cold-wrap" cold-wrap) (xa-be-wasm-mput "has-hnd" has-hnd)
+      (xa-be-wasm-mput "ssp384" ssp384) (xa-be-wasm-mput "mvn-obs" mvn-obs) (xa-be-wasm-mput "no-tsb" no-tsb) (xa-be-wasm-mput "sw-pro" sw-pro) (xa-be-wasm-mput "hloop" hloop) (xa-be-wasm-mput "cold-wrap" cold-wrap) (xa-be-wasm-mput "has-hnd" has-hnd)
       (xa-be-wasm-mput "noguard" ng) (xa-be-wasm-mput "sv-nomv" (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "sv-nomv")) (xa-be-wasm-mput "wasm-unchecked" w-unck)
       (xa-be-wasm-mput "across" across) (xa-be-wasm-mput "ssync" (if cold-wrap (map) ssync0))
       (xa-be-wasm-mput "rskip" (if cold-wrap (map) rskip0))
@@ -1239,7 +1240,8 @@
                       (acc1 (if cw (xa-be-wasm-pro (put fx "framed" t) mc acc0) acc0))
                       (r (xa-be-wasm-lower-inst ins bi i fx mc acc1))
                       (a0 (if cw (xa-be-wasm-epi (put fx "framed" t) (cdr r) (car r)) (car r)))
-                      (a1 (if (and (get fx "use-tlim8") (xa-be-wasm-may-grow-p ins (xa-be-wasm-mc-nogrow (cdr r))))
+                      (a1 (if (and (get fx "use-tlim8") (let ((hl (get fx "hloop"))) (or (null hl) (null (get (nth 1 hl) bi))))
+                                   (xa-be-wasm-may-grow-p ins (xa-be-wasm-mc-nogrow (cdr r))))
                             (xa-obj-wasm-local-set (get fx "tlim8") (xa-obj-wasm-global-get (xa-be-wasm-g-lim 8) a0)) a0))
                       (fx2 (if (or (null pl) (null (get fx "ea-c"))) fx
                              (put fx "ea-c" (if (eq ent 'bar) nil (xa-be-wasm-ea-clobber ds (get fx "ea-c")))))))

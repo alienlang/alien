@@ -1333,6 +1333,13 @@
                              ((fx= op1 61) (let ((m (mod k 65536))) (if (>= m 32768) (- m 65536) m)))
                              (t (xa-obj-wasm-norm-i32 k)))))
              (cons (car lr) (xa-obj-wasm-pp-bsr (cdr lr) (cons st32 (xa-obj-wasm-pp-bsr d1 (xa-obj-wasm-i32-const k32 acc)))))))
+          ((and i64-p (fx= op1 134) (or (= k 32) (= k 48) (= k 56)))
+           (let* ((s2 (xa-obj-wasm-pp-skip-dbg (cdr r1) d1)) (r2 (car s2)))
+             (if (not (and (xa-obj-wasm-pp-op-p r2) (fx= (car r2) 66))) nil
+               (let* ((kr2 (xa-obj-wasm-pp-sleb (cdr r2) 0 1)) (s3 (xa-obj-wasm-pp-skip-dbg (cdr kr2) (cdr s2))) (r3 (car s3)))
+                 (if (and (= (car kr2) k) (xa-obj-wasm-pp-op-p r3) (fx= (car r3) 135))
+                   (cons (cdr r3) (cons (cond ((= k 32) 196) ((= k 48) 195) (t 194)) (xa-obj-wasm-pp-bsr (cdr s3) acc)))
+                   nil)))))
           ((and i64-p (or (fx= op1 131) (fx= op1 132) (fx= op1 133)))
            (let* ((s2 (xa-obj-wasm-pp-skip-dbg (cdr r1) d1)) (r2 (car s2)))
              (if (not (and (xa-obj-wasm-pp-op-p r2) (fx= (car r2) 167))) nil
@@ -1355,6 +1362,10 @@
                       ((fx> i32ld 0) (xa-obj-wasm-pp-o3-nld x i32ld (cdr xs) acc))
                       ((fx= x 4) (xa-obj-wasm-pp-o3-if64 (cdr xs) acc))
                       ((or (fx= x 172) (fx= x 173)) (xa-obj-wasm-pp-o3-ext (cdr xs) acc))
+                      ((fx= x 196)
+                       (let* ((s1 (xa-obj-wasm-pp-skip-dbg (cdr xs) nil)) (r1 (car s1)))
+                         (if (and (xa-obj-wasm-pp-op-p r1) (or (fx= (car r1) 62) (fx= (car r1) 167) (fx= (car r1) 196)))
+                           (cons (cdr xs) acc) nil)))
                       ((fx= x 69) (xa-obj-wasm-pp-o3-eqz (cdr xs) acc))
                       ((or (fx= x 66) (fx= x 65)) (xa-obj-wasm-pp-o3-k (fx= x 66) (cdr xs) acc))
                       (t nil))))
@@ -1362,10 +1373,51 @@
             (let ((cp (xa-obj-wasm-pp-copy-imm x (cdr xs) (cons x acc))))
               (xa-obj-wasm-pp-o3-rw (car cp) chg (cdr cp)))))))))
 
+;; True when Wasm opcode `op` produces a sign-extended 32-bit `i64` (i8/i16/i32 signed load or extend).
+(def- xa-obj-wasm-pp-s32-op-p (op)
+  (or (fx= op 172) (fx= op 52) (fx= op 50) (fx= op 48) (fx= op 196) (fx= op 195) (fx= op 194)))
+
+;; O(N) scan of post-o3 stream `xs`: collect `(list good bad has196)` for non-param locals `v >= np`.
+(def- xa-obj-wasm-pp-s32-scan (xs np ps32 good bad has196)
+  (if (null xs) (list good bad has196)
+    (let ((x (car xs)))
+      (cond
+        ((pairp x)
+         (cond
+           ((eq (car x) 'dbg) (xa-obj-wasm-pp-s32-scan (cdr xs) np ps32 good bad has196))
+           ((eq (car x) 'loc)
+            (let ((op (nth 1 x)) (v (nth 2 x)))
+              (if (fx= op 32)
+                (xa-obj-wasm-pp-s32-scan (cdr xs) np nil good bad has196)
+                (xa-obj-wasm-pp-s32-scan (cdr xs) np (and (fx= op 34) ps32)
+                  (if (and (fx>= v np) ps32) (put good v t) good)
+                  (if (and (fx>= v np) (not ps32)) (put bad v t) bad) has196))))
+           (t (xa-obj-wasm-pp-s32-scan (cdr xs) np nil good bad has196))))
+        (t (let ((cp (xa-obj-wasm-pp-copy-imm x (cdr xs) nil)))
+             (xa-obj-wasm-pp-s32-scan (car cp) np (xa-obj-wasm-pp-s32-op-p x) good bad (or has196 (fx= x 196)))))))))
+
+;; O(N) rewrite eliminating dead `i64.extend32_s` (`196`) after s32-producing ops or proven s32 locals.
+(def- xa-obj-wasm-pp-s32-rw (xs good bad ps32 acc)
+  (if (null xs) acc
+    (let ((x (car xs)))
+      (cond
+        ((pairp x)
+         (cond
+           ((eq (car x) 'dbg) (xa-obj-wasm-pp-s32-rw (cdr xs) good bad ps32 (cons x acc)))
+           ((eq (car x) 'loc)
+            (let ((op (nth 1 x)) (v (nth 2 x)))
+              (xa-obj-wasm-pp-s32-rw (cdr xs) good bad
+                (cond ((fx= op 32) (and (not (null (get good v))) (null (get bad v))))
+                      ((fx= op 34) ps32) (t nil))
+                (cons x acc))))
+           (t (xa-obj-wasm-pp-s32-rw (cdr xs) good bad nil (cons x acc)))))
+        ((and (fx= x 196) ps32) (xa-obj-wasm-pp-s32-rw (cdr xs) good bad t acc))
+        (t (let ((cp (xa-obj-wasm-pp-copy-imm x (cdr xs) (cons x acc))))
+             (xa-obj-wasm-pp-s32-rw (car cp) good bad (xa-obj-wasm-pp-s32-op-p x) (cdr cp))))))))
+
 ;; Run up to `rem` bounded O(N) Pass 3 peephole sweeps over reversed body `rev`, stopping on fixpoint.
 (def- xa-obj-wasm-pp-o3-run (rev rem)
-  (if (fx<= rem 0)
-    rev
+  (if (fx<= rem 0) rev
     (let ((r (xa-obj-wasm-pp-o3-rw (reverse rev) nil nil)))
       (if (cdr r) (xa-obj-wasm-pp-o3-run (car r) (fx- rem 1)) rev))))
 
@@ -1391,8 +1443,11 @@
                             (pf (xa-obj-wasm-pp-pc-find fwd2 0 cfg nil 0 (map) -1 -1 (map) (map) (map) (map) (map) (map))))
                        (if (fx= (map-len (car pf)) 0)
                          rev1
-                         (xa-obj-wasm-pp-pc-rw fwd2 0 (car pf) (cdr pf) nil))))))))
-    (xa-obj-wasm-pp-o3-run rev2 2)))
+                         (xa-obj-wasm-pp-pc-rw fwd2 0 (car pf) (cdr pf) nil)))))))
+         (rev3 (xa-obj-wasm-pp-o3-run rev2 2))
+         (fwd3 (reverse rev3))
+         (s32 (xa-obj-wasm-pp-s32-scan fwd3 np nil (map) (map) nil)))
+    (if (nth 2 s32) (xa-obj-wasm-pp-s32-rw fwd3 (nth 0 s32) (nth 1 s32) nil nil) rev3)))
 
 ;; Rewrite pass plus trap block wrapper of xa-obj-wasm-pp-body, running `opt2` when `o2-p` holds.
 (def xa-obj-wasm-pp-body-rw-o (body np locals rv trap-fn o2-p)
