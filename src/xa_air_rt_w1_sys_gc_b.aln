@@ -1556,6 +1556,7 @@
                   (store i64 (i64->ptr (+ tc 408)) 0 m)
                   (store i64 (i64->ptr (+ tc 416)) 0 m))))
             (progn
+              (call-void "rt_w1s_thp_hint_heap" m new_sz)
               (tc-store old-alt-start m)
               (tc-store old-alt-end (+ m new_sz))
               (call-void "rt_gc_entry"))))))

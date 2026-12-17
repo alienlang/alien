@@ -1372,6 +1372,87 @@
       (chk (check-huge-stride-case 6 6 4 4 (mres/ResizeArea) big-stride 902) "huge-stride-area-6x6-to-4x4")
       (chk (check-huge-stride-case 6 6 4 4 (mres/ResizeBilinear) big-stride 903) "huge-stride-bilin-6x6-to-4x4"))))
 
+;; Scalar BT.601 gray oracle matching rgba-to-gray-frame over n pixels.
+(def- check-gray-oracle ((rgba u8-vec) (gray u8-vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let* ((p (fxshl i 2))
+           (r (u8-vec-ref rgba p))
+           (g (u8-vec-ref rgba (fx+ p 1)))
+           (b (u8-vec-ref rgba (fx+ p 2)))
+           (exp (fxshr (fx+ (fx+ (fx* r 77) (fx* g 150)) (fx+ (fx* b 29) 128)) 8)))
+      (if (fx= (u8-vec-ref gray i) exp)
+        (check-gray-oracle rgba gray (fx+ i 1) n)
+        nil))))
+
+;; Verifies every pixel of an NV12/NV21 -> RGBA8 frame against scalar myuv/yuv-pixel-libyuv oracle.
+(def- check-nv-libyuv-oracle ((rgba u8-vec) (ybuf u8-vec) (uvbuf u8-vec) (w i64) (h i64) (nv21? bool) (y i64) (x i64)) -> bool
+  (cond
+    ((fx>= y h) t)
+    ((fx>= x w) (check-nv-libyuv-oracle rgba ybuf uvbuf w h nv21? (fx+ y 1) 0))
+    (t (let* ((yv (u8-vec-ref ybuf (fx+ (fx* y w) x)))
+              (ci (fx+ (fx* (fxshr y 1) w) (fxand x -2)))
+              (c0 (u8-vec-ref uvbuf ci))
+              (c1 (u8-vec-ref uvbuf (fx+ ci 1)))
+              (u (if nv21? c1 c0))
+              (v (if nv21? c0 c1))
+              (got (u8-vec-u32-at rgba (fxshl (fx+ (fx* y w) x) 2))))
+         (match (myuv/yuv-pixel-libyuv yv u v)
+           ((res/Err _) nil)
+           ((res/Ok exp)
+            (if (fx= got exp)
+              (check-nv-libyuv-oracle rgba ybuf uvbuf w h nv21? y (fx+ x 1))
+              nil)))))))
+
+;; Regression tests for AVX-512BW 2-row NV12/NV21, AVX-512VNNI 64px+tail RGBA->gray, and multi-row bilin32 parity.
+(def- test-m5-simd-parity ((errs (list str))) -> (list str)
+  (let* ((fl (mf/frame-default-limits))
+         (pl (mf/pipeline-default-limits))
+         (w 128) (h 6)
+         (ybuf (synth-u8 (fx* w h) 941))
+         (uvbuf (synth-u8 (fx* w (fxshr h 1)) 942))
+         (py (mf/plane-make 0 0 w 1 w h 1))
+         (puv (mf/plane-make 1 0 w 2 (fxshr w 1) (fxshr h 1) 2))
+         (bufs (vec ybuf uvbuf))
+         (pls (vec py puv))
+         (nv12-ok
+          (match (mf/frame-make w h 'nv12 bufs pls fl)
+            ((res/Err _) nil)
+            ((res/Ok f)
+             (match (myuv/yuv-to-rgba f (myuv/YuvLibyuvBt601) fl pl)
+               ((res/Err _) nil)
+               ((res/Ok o) (check-nv-libyuv-oracle (mf/frame-buffer o 0) ybuf uvbuf w h nil 0 0))))))
+         (nv21-ok
+          (match (mf/frame-make w h 'nv21 bufs pls fl)
+            ((res/Err _) nil)
+            ((res/Ok f)
+             (match (myuv/yuv-to-rgba f (myuv/YuvLibyuvBt601) fl pl)
+               ((res/Err _) nil)
+               ((res/Ok o) (check-nv-libyuv-oracle (mf/frame-buffer o 0) ybuf uvbuf w h t 0 0))))))
+         (gw 130) (gh 4)
+         (rgba-g (synth-u8 (fx* (fx* gw gh) 4) 943))
+         (gray-ok
+          (match (mf/frame-make-packed gw gh 'rgba8 rgba-g fl)
+            ((res/Err _) nil)
+            ((res/Ok f)
+             (match (mrow/rgba-to-gray-frame f fl pl)
+               ((res/Err _) nil)
+               ((res/Ok g) (check-gray-oracle rgba-g (mf/frame-buffer g 0) 0 (fx* gw gh)))))))
+         (bw 96) (bh 12)
+         (rgba-b (synth-u8 (fx* (fx* bw bh) 4) 944))
+         (bilin-ok
+          (match (mf/frame-make-packed bw bh 'rgba8 rgba-b fl)
+            ((res/Err _) nil)
+            ((res/Ok f)
+             (match (mres/resize-frame f 64 8 (mres/ResizeBilinear) fl pl)
+               ((res/Err _) nil)
+               ((res/Ok o) (check-resize-oracle rgba-b bw bh (mf/frame-buffer o 0) 64 8 4 nil 0 0 0)))))))
+    (->> errs
+      (chk nv12-ok "m5-nv12-128x6-libyuv-parity")
+      (chk nv21-ok "m5-nv21-128x6-libyuv-parity")
+      (chk gray-ok "m5-rgba-gray-130x4-macc-parity")
+      (chk bilin-ok "m5-bilin32-96x12-to-64x8-parity"))))
+
 ;; Main entry point returning MEDIA_W5_CAMERA_OK on success or FAIL list on failure.
 (def main () -> str (!io !fs-ro)
   (let* ((e0 (test-frame-and-premul nil))
@@ -1414,7 +1495,8 @@
          (e8 (test-wasm-filter-stack e7))
          (e9 (test-stream-and-fusion e8))
          (e10 (test-huge-stride-resize e9))
-         (errs (test-wide-par e10)))
+         (e11 (test-m5-simd-parity e10))
+         (errs (test-wide-par e11)))
     (if (null errs)
       "MEDIA_W5_CAMERA_OK"
       (cat "FAIL: " (string-join (reverse errs) ", ")))))

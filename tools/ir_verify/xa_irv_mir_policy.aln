@@ -351,7 +351,8 @@
       (119 (or (equal lbl "rt_w1d_in_nursery") (equal lbl "rt_w1d_vec_writable")
                (equal lbl "rt_w1d_strbuf_writable") (equal lbl "rt_w1d_hash_seed")
                (equal lbl "rt_w1d_u64_to_val") (equal lbl "rt_w1d_i64_to_val")
-               (equal lbl "rt_w1d_val_to_low_u64") (equal lbl "rt_w1f_u8_copy_fast")))
+               (equal lbl "rt_w1d_val_to_low_u64") (equal lbl "rt_w1d_u8_vec_make_uninit")
+               (equal lbl "rt_w1f_u8_copy_fast")))
       (120 (or (equal lbl "rt_x64_wr_slow") (equal lbl "rt_x64_u8_copy_fast") (equal lbl "rt_x64_sys_time_ns")))
       (else nil))))
 
@@ -1102,6 +1103,7 @@
          (equal tgt "rt_w1d_in_nursery") (equal tgt "rt_w1d_vec_writable") (equal tgt "rt_w1d_strbuf_writable")
          (equal tgt "rt_w1d_hash_seed") (equal tgt "rt_w1d_u64_to_val")
          (equal tgt "rt_w1d_i64_to_val") (equal tgt "rt_w1d_val_to_low_u64")
+         (equal tgt "rt_w1d_u8_vec_make_uninit")
          (equal tgt "rt_f64_unbox") (equal tgt "rt_f64_from_i64_u") (equal tgt "rt_i64_to_val") (equal tgt "rt_u64_to_val")
          (equal tgt "rt_val_to_i64") (equal tgt "rt_val_to_raw_i64") (equal tgt "rt_neg")
          (equal tgt "rt_f16_to_f32") (equal tgt "rt_fma_soft_v2f64") (equal tgt "rt_fma_soft_v4f32")

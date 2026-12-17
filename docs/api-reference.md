@@ -483,7 +483,7 @@ Unshadowed predicates drive **flow-sensitive type narrowing** on nullable `(? T)
   - **Signature:** `(apply f a ... xs)`
   - **Cap:** `pure` *(or `!dyn`)*
   - **Description:** Invoke `f` with leading args plus list `xs`. Accepts arbitrarily long lists for variadic `+`, `*`, `list`, `vec`, `append`, `cat`; all other callees capped at **1,030 arguments** with named arity diagnostics.
-- **[`parse-lisp`](../src/xa_air_rt_w1_sys_gc_b.aln#L2651):**
+- **[`parse-lisp`](../src/xa_air_rt_w1_sys_gc_b.aln#L2652):**
   - **Signature:** `(parse-lisp src)`
   - **Cap:** `pure`
   - **Description:** Parse string `src` into a list of S-expressions (supports `#(...)`, `|...|`, `f64` literals). Available in AOT, `--jit-aln`, and both sandbox tiers. Raises `Expected string` on non-string input, or `Unexpected ')'`, `Unclosed '(' ...`, `Dangling quote ...`, `Unterminated string literal`, or `Unterminated |symbol|` on malformed input. For pure non-trapping parsing, see [`try-parse-lisp`](#safe-container-lookups--pure-parse-embedded-stdlib-6).
@@ -491,7 +491,7 @@ Unshadowed predicates drive **flow-sensitive type narrowing** on nullable `(? T)
   - **Signature:** `(format-sexp x)`
   - **Cap:** `pure`
   - **Description:** Print `x` as a round-trippable S-expression string (Ryu shortest decimal for `f64`, `|...|` escaping for special symbols).
-- **[`format-program`](../src/xa_air_rt_w1_sys_gc_b.aln#L2831):**
+- **[`format-program`](../src/xa_air_rt_w1_sys_gc_b.aln#L2832):**
   - **Signature:** `(format-program forms)`
   - **Cap:** `pure`
   - **Description:** Pretty-print a list of top-level S-expression forms into formatted Alien source.
@@ -523,7 +523,7 @@ Unshadowed predicates drive **flow-sensitive type narrowing** on nullable `(? T)
   - **Signature:** `(write-stdout s)`
   - **Cap:** `!io`
   - **Description:** Write raw bytes of string `s` directly to stdout without S-expression escaping or a trailing newline, returning `t` (raises `Expected string` on non-string or I/O error on failure).
-- **[`cli-args`](../src/xa_air_rt_w1_sys_gc_b.aln#L2313):**
+- **[`cli-args`](../src/xa_air_rt_w1_sys_gc_b.aln#L2314):**
   - **Signature:** `(cli-args)`
   - **Cap:** `!io`
   - **Description:** Return program user arguments (after `--` or runtime flags) as a list of strings.
@@ -1152,11 +1152,11 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
 
 ### Packed 32-Wide AVX2 `u8-vec` (`19`)
 
-- **[`u8-vec-make`](../src/xa_air_rt_w1_data_pvec.aln#L1498):**
+- **[`u8-vec-make`](../src/xa_air_rt_w1_data_pvec.aln#L1503):**
   - **Signature:** `(u8-vec-make n fill)`
   - **Cap:** `pure`
   - **Description:** Allocate an `n`-byte unsigned vector initialized to `fill` (`0..255`).
-- **[`u8-vec-from-list`](../src/xa_air_rt_w1_data_pvec.aln#L1538):**
+- **[`u8-vec-from-list`](../src/xa_air_rt_w1_data_pvec.aln#L1543):**
   - **Signature:** `(u8-vec-from-list xs)`
   - **Cap:** `pure`
   - **Description:** Build a `u8-vec` from a list of byte integers.
@@ -1168,11 +1168,11 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Signature:** `(u8-vec-len v)`
   - **Cap:** `pure`
   - **Description:** Number of bytes in `v`.
-- **[`u8-vec-ref`](../src/xa_air_rt_w1_data_pvec.aln#L1540):**
+- **[`u8-vec-ref`](../src/xa_air_rt_w1_data_pvec.aln#L1545):**
   - **Signature:** `(u8-vec-ref v i)`
   - **Cap:** `pure`
   - **Description:** Read unsigned byte (`0..255`) at index `i`.
-- **[`u8-vec-set`](../src/xa_air_rt_w1_data_pvec.aln#L1550):**
+- **[`u8-vec-set`](../src/xa_air_rt_w1_data_pvec.aln#L1557):**
   - **Signature:** `(u8-vec-set v i val)`
   - **Cap:** `pure`
   - **Description:** Functional update at index `i` (in-place FBIP on `!u8-vec`).
@@ -1292,11 +1292,11 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Signature:** `(u8-vec-blit-2d dst dst-off dst-stride src src-off src-stride row-bytes rows)`
   - **Cap:** `pure`
   - **Description:** Copy a `rows` by `row-bytes` rectangle of `src` (row `r` at `src-off + r * src-stride`) into `dst` (row `r` at `dst-off + r * dst-stride`) and return the updated `dst`. Both rectangles must fit before any byte is written. `src` is read as it was before the call even when it is `dst` itself, so an affine `!u8-vec` scrolls in place when named as both.
-- **[`u8-vec-find`](../src/xa_air_rt_w1_data_pvec.aln#L1657):**
+- **[`u8-vec-find`](../src/xa_air_rt_w1_data_pvec.aln#L1664):**
   - **Signature:** `(u8-vec-find v byte start)`
   - **Cap:** `pure`
   - **Description:** 32-wide AVX2 (`vpcmpeqb`/`vpmovmskb`) scan for `byte` from `start`, or `-1` if absent.
-- **[`u8-vec-sum`](../src/xa_air_rt_w1_data_pvec.aln#L1653):**
+- **[`u8-vec-sum`](../src/xa_air_rt_w1_data_pvec.aln#L1660):**
   - **Signature:** `(u8-vec-sum v)`
   - **Cap:** `pure`
   - **Description:** Exact sum of all bytes in `v`.
@@ -2271,7 +2271,7 @@ All `xa-jit-*` builtins require the **`!jit`** capability and the embedded compi
 
 ### OS, Filesystem & Process Syscalls
 
-- **[`sys-argv`](../src/xa_air_rt_w1_sys_gc_b.aln#L2316):**
+- **[`sys-argv`](../src/xa_air_rt_w1_sys_gc_b.aln#L2317):**
   - **Signature:** `(sys-argv)`
   - **Cap:** `!io`
   - **Description:** Raw process `argv` vector from the Linux kernel as a list of strings.
@@ -2279,7 +2279,7 @@ All `xa-jit-*` builtins require the **`!jit`** capability and the embedded compi
   - **Signature:** `(sys-time-ns)`
   - **Cap:** `!io`
   - **Description:** Current monotonic/system timestamp in nanoseconds.
-- **[`sys-wall-seconds`](../src/xa_air_rt_w1_sys_gc_b.aln#L2346):**
+- **[`sys-wall-seconds`](../src/xa_air_rt_w1_sys_gc_b.aln#L2347):**
   - **Signature:** `(sys-wall-seconds)`
   - **Cap:** `!io`
   - **Description:** Current Unix epoch wall-clock time in whole seconds (`CLOCK_REALTIME`; Linux vDSO under `--acr`, OS PAL on Darwin/Windows, WASI realtime on `wasm32-wasi`), or `-1` on error (always on hostless `wasm32-unknown-unknown`, which has no wall clock).
