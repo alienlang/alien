@@ -38,13 +38,36 @@
   ;; 1. Internal Key & Receipt Pool Helpers
   ;; ---------------------------------------------------------------------------
 
-  ;; Build CloseRetireReceipt map key "<dom>:<gen>:<handle>:<handle-gen>".
-  (def- receipt-key ((dom-id i64) (dom-gen i64) (hid i64) (hgen i64)) -> str
-    (cat (str dom-id) ":" (str dom-gen) ":" (str hid) ":" (str hgen)))
+  ;; Find largest power of 10 <= non-negative 61-bit fixnum v.
+  (def- dec-pow10 ((v i64) (p i64)) -> i64
+    (if (or (fx>= p 1000000000000000000) (fx< (fx/ v 10) p)) p (dec-pow10 v (fx* p 10))))
 
-  ;; Build pre-install dispatch map key "<dom>:<gen>:<dispatch-id>".
+  ;; Push non-negative decimal digits of v starting at divisor p onto !strbuf.
+  (def- push-dec! ((sb !strbuf) (v i64) (p i64)) -> !strbuf
+    (if (fx<= p 0) sb
+      (let ((d (fx/ v p)))
+        (push-dec! (strbuf-push-byte! sb (fx+ 48 d)) (fx- v (fx* d p)) (fx/ p 10)))))
+
+  ;; Push colon-separated signed i64 fields onto !strbuf without calling (str n) (keeps rt_bss_str_cache unmapped).
+  (def- join-colon-i64s-loop ((xs (list i64)) (first bool) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (let* ((v (car xs))
+             ((sb1 !strbuf) (if first sb (strbuf-push-byte! sb 58)))
+             ((sb2 !strbuf)
+              (cond
+                ((fx>= v 0) (push-dec! sb1 v (dec-pow10 v 1)))
+                ((fx= v -1152921504606846976) (strbuf-push-str! sb1 "-1152921504606846976"))
+                (t (let ((uv (fx- 0 v))) (push-dec! (strbuf-push-byte! sb1 45) uv (dec-pow10 uv 1)))))))
+        (join-colon-i64s-loop (cdr xs) nil sb2))))
+
+  ;; Build CloseRetireReceipt map key "<dom>:<gen>:<handle>:<handle-gen>" without rt_bss_str_cache.
+  (def- receipt-key ((dom-id i64) (dom-gen i64) (hid i64) (hgen i64)) -> str
+    (join-colon-i64s-loop (list dom-id dom-gen hid hgen) t (strbuf-new 32)))
+
+  ;; Build pre-install dispatch map key "<dom>:<gen>:<dispatch-id>" without rt_bss_str_cache.
   (def- dispatch-key ((dom-id i64) (dom-gen i64) (did i64)) -> str
-    (cat (str dom-id) ":" (str dom-gen) ":" (str did)))
+    (join-colon-i64s-loop (list dom-id dom-gen did) t (strbuf-new 24)))
 
   ;; Return (reserved . active) receipt counts for domain generation (dom-id, dom-gen).
   (def- get-dom-rc ((ext cs/NetBrokerV2Ext) (dom-id i64) (dom-gen i64)) -> (pair i64 i64)
@@ -186,20 +209,6 @@
              (st1 (clear-dispatch-resv st dom gen dispatch-id dk)))
         (cs/net-call-res st1 (cs/net-outcome-clean err-code (core/net-quarantined-p st1))))))
 
-  ;; Pre-staging T1-TLS checks run BEFORE cs/net-build-staged-head and BEFORE ERR_QUOTA (Section 7.2).
-  (def- check-t1-tls-pre-stage ((st cs/NetBrokerState) (raw-url str) (method str)
-                                (headers (list (pair str str))) (body str)
-                                (redirect-limit i64)) -> str
-    (cond
-      ((not (cs/net-broker-is-t1-tls-p st)) "")
-      ((fx> redirect-limit 0) "ERR_ARG")
-      ((fx> (len body) (cs/T1-TLS-MAX-REQ-BODY-BYTES)) "ERR_SIZE")
-      (t
-       (match (cs/net-t1-tls-canonical-head-len method raw-url headers (len body))
-         ((res/Err e) e)
-         ((res/Ok hlen)
-          (if (fx> hlen (cs/T1-TLS-MAX-REQ-HEAD-BYTES)) "ERR_SIZE" ""))))))
-
   ;; Check monotonic generation-bound dispatch-id and record it; allows in-flight id from dispatch-begin.
   (def- accept-dispatch-id-p ((ext cs/NetBrokerV2Ext) (dom i64) (gen i64) (did i64)) -> bool
     (let* ((dkey (cs/net-dom-gen-key dom gen))
@@ -245,54 +254,44 @@
              ((not (fx= (cs/netcaprecord-slot-epoch slot) expected-slot-epoch))
               (net-v2-no-handle-final st caller dispatch-id "ERR_STALE"))
              (t
-              (let ((t1-err (check-t1-tls-pre-stage st raw-url method headers body redirect-limit)))
-                (if (not (equal t1-err ""))
-                  (net-v2-no-handle-final st caller dispatch-id t1-err)
-                  (let* ((sr (core/net-s0-stage-request st caller slot-id raw-url method headers body
-                                                        redirect-limit))
-                         (stg (cs/netstageresult-staged sr)))
-                    (if (or (not (cs/netstageresult-ok sr)) (null stg))
-                      (net-v2-no-handle-final st caller dispatch-id
-                                              (abi/netoutcome-code (cs/netstageresult-outcome sr)))
-                      (let* ((cp (get-dom-rc ext0 dom gen))
-                             (tot-rc (fx+ (car cp) (cdr cp))))
-                        (if (fx>= tot-rc (cs/NET-MAX-RETIRE-RECEIPTS))
-                          (net-v2-no-handle-final st caller dispatch-id "ERR_LIMIT")
-                          (let* ((ad (core/net-s0-admit-request st caller stg))
-                                 (out (cs/netcallresult-outcome ad))
-                                 (hid (abi/netoutcome-handle out))
-                                 (hgen (abi/netoutcome-handle-gen out)))
-                            (if (or (fx<= hid 0) (fx<= hgen 0))
-                              (net-v2-no-handle-final (cs/netcallresult-state ad) caller dispatch-id
-                                                      (abi/netoutcome-code out))
-                              (let* ((st1 (cs/netcallresult-state ad))
-                                     (ext1 (cs/netbrokerstate-v2-ext st1))
-                                     (rkey (receipt-key dom gen hid hgen))
-                                     (rec (cs/make-closeretirereceipt
-                                            (cs/netbrokerstate-boot-id st1) dom gen hid hgen
-                                            (cs/RECEIPT-RESERVED)))
-                                     (dinf1 (if (has (cs/netbrokerv2ext-dispatch-inflight ext1) dk)
-                                              (del (cs/netbrokerv2ext-dispatch-inflight ext1) dk)
-                                              (cs/netbrokerv2ext-dispatch-inflight ext1)))
-                                     (dres1 (if (has (cs/netbrokerv2ext-dispatch-resv ext1) dk)
-                                              (del (cs/netbrokerv2ext-dispatch-resv ext1) dk)
-                                              (cs/netbrokerv2ext-dispatch-resv ext1)))
-                                     (ext2 (cs/make-netbrokerv2ext
-                                             (put (cs/netbrokerv2ext-retire-receipts ext1) rkey rec)
-                                             (put (cs/netbrokerv2ext-dom-receipt-counts ext1) dkey
-                                                  (cons (fx+ (car cp) 1) (cdr cp)))
-                                             (put (cs/netbrokerv2ext-handle-receipts ext1) hid rkey)
-                                             (cs/netbrokerv2ext-closing-retire ext1)
-                                             (put (cs/netbrokerv2ext-handle-dispatch-ids ext1) hid dispatch-id)
-                                             (put (cs/netbrokerv2ext-dom-last-dispatch ext1) dkey dispatch-id)
-                                             dinf1 dres1
-                                             (put (cs/netbrokerv2ext-drain-redirect-handles ext1)
-                                                  hid drain-redirect-head-only)
-                                             (cs/netbrokerv2ext-tcp-slot-bindings ext1)
-                                             (cs/netbrokerv2ext-terminal-records ext1)
-                                             (cs/netbrokerv2ext-duplex-closing ext1)
-                                             (cs/netbrokerv2ext-route-epochs ext1))))
-                                (cs/net-call-res (cs/net-broker-with-v2-ext st1 ext2) out)))))))))))))))))
+              (let* ((cp (get-dom-rc ext0 dom gen))
+                     (ad (core/net-s0-stage-and-admit-v2
+                           st caller slot-id raw-url method headers body redirect-limit
+                           (fx>= (fx+ (car cp) (cdr cp)) (cs/NET-MAX-RETIRE-RECEIPTS))))
+                     (out (cs/netcallresult-outcome ad))
+                     (hid (abi/netoutcome-handle out))
+                     (hgen (abi/netoutcome-handle-gen out)))
+                (if (or (fx<= hid 0) (fx<= hgen 0))
+                  (net-v2-no-handle-final (cs/netcallresult-state ad) caller dispatch-id
+                                          (abi/netoutcome-code out))
+                  (let* ((st1 (cs/netcallresult-state ad))
+                         (ext1 (cs/netbrokerstate-v2-ext st1))
+                         (rkey (receipt-key dom gen hid hgen))
+                         (rec (cs/make-closeretirereceipt
+                                (cs/netbrokerstate-boot-id st1) dom gen hid hgen
+                                (cs/RECEIPT-RESERVED)))
+                         (dinf1 (if (has (cs/netbrokerv2ext-dispatch-inflight ext1) dk)
+                                  (del (cs/netbrokerv2ext-dispatch-inflight ext1) dk)
+                                  (cs/netbrokerv2ext-dispatch-inflight ext1)))
+                         (dres1 (if (has (cs/netbrokerv2ext-dispatch-resv ext1) dk)
+                                  (del (cs/netbrokerv2ext-dispatch-resv ext1) dk)
+                                  (cs/netbrokerv2ext-dispatch-resv ext1)))
+                         (ext2 (cs/make-netbrokerv2ext
+                                 (put (cs/netbrokerv2ext-retire-receipts ext1) rkey rec)
+                                 (put (cs/netbrokerv2ext-dom-receipt-counts ext1) dkey
+                                      (cons (fx+ (car cp) 1) (cdr cp)))
+                                 (put (cs/netbrokerv2ext-handle-receipts ext1) hid rkey)
+                                 (cs/netbrokerv2ext-closing-retire ext1)
+                                 (put (cs/netbrokerv2ext-handle-dispatch-ids ext1) hid dispatch-id)
+                                 (put (cs/netbrokerv2ext-dom-last-dispatch ext1) dkey dispatch-id)
+                                 dinf1 dres1
+                                 (put (cs/netbrokerv2ext-drain-redirect-handles ext1)
+                                      hid drain-redirect-head-only)
+                                 (cs/netbrokerv2ext-tcp-slot-bindings ext1)
+                                 (cs/netbrokerv2ext-terminal-records ext1)
+                                 (cs/netbrokerv2ext-duplex-closing ext1)
+                                 (cs/netbrokerv2ext-route-epochs ext1))))
+                    (cs/net-call-res (cs/net-broker-with-v2-ext st1 ext2) out)))))))))))
 
   ;; Query live slot-epoch for an owned slot (v2 Section 1.2; boot slots start at slot-epoch = 1).
   (def net-slot-info ((st cs/NetBrokerState) (caller cs/NetCaller) (slot-id i64)) -> cs/NetCallResult

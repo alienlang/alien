@@ -57,7 +57,7 @@
     ;; Validator rules V16..V24 & narrow V9/V11/V20/V22 helpers
     v6-validate-ipv4-gateway v6-validate-v5-interfaces
     v6-validate-listen-grants v6-validate-loopback-binds
-    v6-validate-resolvers v6-validate-ext-flags v6-validate-all
+    v6-validate-resolvers v6-validate-ext-flags v6-validate-all v6-validate-all-raw
     v6-loopback-grant-ok-p v6-loopback-grant-ok-fam-p v6-has-loopback-authority-p v6-t1-tls-ca-enabled-p)
 
   (import os_net_abi :as abi)
@@ -814,12 +814,36 @@
                (if (res/err-p v6r) v6r (v6-validate-v5-interfaces (cdr xs) allow-v6 v6-flags backend rc t)))))
           (t (res/Err "ERR_ARG: V15 v5 link_kind must be 1, 2, or 3"))))))
 
-  ;; Find domain projection by dom_id.
-  (def- find-dom-proj ((doms (list V6DomProj)) (did i64)) -> (? V6DomProj)
+  ;; True iff integer did appears in xs.
+  (def- int-in-list-p ((xs (list i64)) (did i64)) -> bool
+    (cond
+      ((null xs) nil)
+      ((fx= (car xs) did) t)
+      (t (int-in-list-p (cdr xs) did))))
+
+  ;; Collect trusted net_recv_ok=1 domain IDs from V6DomProj list in O(D) using map deduplication (first-match).
+  (def- proj-trusted-doms-loop ((doms (list V6DomProj)) (seen (map i64 bool)) (acc (list i64))) -> (list i64)
     (if (null doms)
-      nil
-      (let ((d (car doms)))
-        (if (fx= (v6domproj-dom-id d) did) d (find-dom-proj (cdr doms) did)))))
+      acc
+      (let* ((d (car doms)) (did (v6domproj-dom-id d)))
+        (if (has seen did)
+          (proj-trusted-doms-loop (cdr doms) seen acc)
+          (proj-trusted-doms-loop
+            (cdr doms) (put seen did t)
+            (if (and (not (v6domproj-untrusted d)) (v6domproj-net-recv-ok d)) (cons did acc) acc))))))
+
+  ;; Collect narrow-V9 TCP-only loopback grants (dom-id . (port-min . port-max)) from V6GrantProj list.
+  (def- proj-lo-grants-loop ((gs (list V6GrantProj)) (acc (list (pair i64 (pair i64 i64)))))
+    -> (list (pair i64 (pair i64 i64)))
+    (if (null gs)
+      acc
+      (let ((g (car gs)))
+        (proj-lo-grants-loop
+          (cdr gs)
+          (if (and (fx= (v6grantproj-zone-mask g) 1) (fx= (v6grantproj-sink-mask g) 8)
+                   (fx= (v6grantproj-scheme-mask g) 16))
+            (cons (cons (v6grantproj-dom-id g) (cons (v6grantproj-port-min g) (v6grantproj-port-max g))) acc)
+            acc)))))
 
   ;; True iff any interface forbids listeners (OWE unauthenticated AP or WWAN link_kind=2).
   (def- any-listen-forbidden-ifc-p ((ifcs (list V6IfcProj))) -> bool
@@ -844,20 +868,27 @@
       (or (listen-rows-overlap-p a (car rest))
           (listen-overlaps-any-p a (cdr rest)))))
 
-  ;; V18: validate ListenGrantSpec rows and pairwise disjointness across all rows (incl. same domain).
-  (def v6-validate-listen-grants ((xs (list ListenGrantSpec)) (v6-flags i64) (global-flags i64)
-                                  (doms (list V6DomProj)) (ifcs (list V6IfcProj))) -> (res/Result bool str)
+  ;; V18 scalar validator (zero V6DomProj/V6IfcProj wrapper allocation).
+  (def- v6-validate-listen-grants-raw ((xs (list ListenGrantSpec)) (v6-flags i64) (global-flags i64)
+                                       (trusted-doms (list i64)) (has-forbid-ifc bool)) -> (res/Result bool str)
     (cond
       ((null xs) (res/Ok t))
       ((not (fx= (fxand v6-flags (V6FLAG-ALLOW-TCP-LISTEN)) (V6FLAG-ALLOW-TCP-LISTEN)))
        (res/Err "ERR_ARG: V18 ListenGrantSpec requires allow_tcp_listen"))
-      ((any-listen-forbidden-ifc-p ifcs)
+      (has-forbid-ifc
        (res/Err "ERR_ARG: V18 listeners forbidden on OWE or WWAN interfaces"))
-      (t (validate-listen-loop xs global-flags doms))))
+      (t (validate-listen-loop xs global-flags trusted-doms))))
+
+  ;; V18: validate ListenGrantSpec rows and pairwise disjointness across all rows (incl. same domain).
+  (def v6-validate-listen-grants ((xs (list ListenGrantSpec)) (v6-flags i64) (global-flags i64)
+                                  (doms (list V6DomProj)) (ifcs (list V6IfcProj))) -> (res/Result bool str)
+    (v6-validate-listen-grants-raw xs v6-flags global-flags
+                                   (proj-trusted-doms-loop doms (map) nil)
+                                   (any-listen-forbidden-ifc-p ifcs)))
 
   ;; Recursive per-row V18 validator and pairwise overlap check.
   (def- validate-listen-loop ((xs (list ListenGrantSpec)) (gf i64)
-                              (doms (list V6DomProj))) -> (res/Result bool str)
+                              (trusted-doms (list i64))) -> (res/Result bool str)
     (if (null xs)
       (res/Ok t)
       (let* ((g (car xs))
@@ -873,10 +904,9 @@
              (sb (listengrantspec-max-syn-backlog g))
              (aq (listengrantspec-max-accept-queue g))
              (rq (listengrantspec-max-req-bytes g))
-             (rs (listengrantspec-max-resp-bytes g))
-             (drow (find-dom-proj doms did)))
+             (rs (listengrantspec-max-resp-bytes g)))
         (cond
-          ((or (null drow) (v6domproj-untrusted drow) (not (v6domproj-net-recv-ok drow)))
+          ((not (int-in-list-p trusted-doms did))
            (res/Err "ERR_ARG: V18 listener dom_id must be trusted with net_recv_ok=1"))
           ((or (fx< lid 1) (fx> lid 4294967295)) (res/Err "ERR_ARG: V18 listen_id out of range"))
           ((or (fx< fm 1) (fx> fm 3)) (res/Err "ERR_ARG: V18 family_mask out of 1..3"))
@@ -895,7 +925,7 @@
            (res/Err "ERR_ARG: V18 max_req/resp_bytes out of 1..67108864"))
           ((listen-overlaps-any-p g (cdr xs))
            (res/Err "ERR_ARG: V18 overlapping ListenGrantSpec (zone, family, port)"))
-          (t (validate-listen-loop (cdr xs) gf doms))))))
+          (t (validate-listen-loop (cdr xs) gf trusted-doms))))))
 
   ;; True iff server-dom owns a loopback TCP-capable ListenGrantSpec covering [pmin..pmax] and fmask.
   (def- server-has-tcp-loopback-listen-p ((xs (list ListenGrantSpec)) (sdom i64)
@@ -912,20 +942,15 @@
           t
           (server-has-tcp-loopback-listen-p (cdr xs) sdom pmin pmax fmask)))))
 
-  ;; True iff client-dom owns a narrow-V9 TCP-only loopback NetGrantSpec covering [pmin..pmax].
-  (def- client-has-loopback-grant-p ((gs (list V6GrantProj)) (cdom i64)
-                                     (pmin i64) (pmax i64)) -> bool
+  ;; True iff client-dom owns a narrow-V9 TCP-only loopback grant tuple covering [pmin..pmax].
+  (def- client-has-loopback-grant-raw-p ((gs (list (pair i64 (pair i64 i64)))) (cdom i64)
+                                         (pmin i64) (pmax i64)) -> bool
     (if (null gs)
       nil
       (let ((g (car gs)))
-        (if (and (fx= (v6grantproj-dom-id g) cdom)
-                 (fx= (v6grantproj-zone-mask g) 1)
-                 (fx= (v6grantproj-sink-mask g) 8)
-                 (fx= (v6grantproj-scheme-mask g) 16)
-                 (fx<= (v6grantproj-port-min g) pmin)
-                 (fx>= (v6grantproj-port-max g) pmax))
+        (if (and (fx= (car g) cdom) (fx<= (car (cdr g)) pmin) (fx>= (cdr (cdr g)) pmax))
           t
-          (client-has-loopback-grant-p (cdr gs) cdom pmin pmax)))))
+          (client-has-loopback-grant-raw-p (cdr gs) cdom pmin pmax)))))
 
   ;; True iff two LoopbackBindSpec rows overlap on (client_dom, family_bit, port).
   (def- loopback-rows-overlap-p ((a LoopbackBindSpec) (b LoopbackBindSpec)) -> bool
@@ -941,21 +966,27 @@
       (or (loopback-rows-overlap-p a (car rest))
           (loopback-overlaps-any-p a (cdr rest)))))
 
+  ;; V19 scalar/tuple validator (zero V6DomProj/V6GrantProj wrapper allocation).
+  (def- v6-validate-loopback-binds-raw ((xs (list LoopbackBindSpec)) (gf i64)
+                                        (trusted-doms (list i64)) (lg (list ListenGrantSpec))
+                                        (lo-grants (list (pair i64 (pair i64 i64))))) -> (res/Result bool str)
+    (cond
+      ((null xs) (res/Ok t))
+      ((not (fx= (fxand gf 1) 1))
+       (res/Err "ERR_ARG: V19 LoopbackBindSpec requires allow_loopback"))
+      (t (validate-loopback-loop xs trusted-doms lg lo-grants))))
+
   ;; V19: validate LoopbackBindSpec rows, TCP listener backing (rejecting HTTP-only!), V9 dial grant,
   ;; and pairwise disjointness on (client_dom, family_bit, port) including same-server rows.
   (def v6-validate-loopback-binds ((xs (list LoopbackBindSpec)) (gf i64)
                                    (doms (list V6DomProj)) (lg (list ListenGrantSpec))
                                    (gs (list V6GrantProj))) -> (res/Result bool str)
-    (cond
-      ((null xs) (res/Ok t))
-      ((not (fx= (fxand gf 1) 1))
-       (res/Err "ERR_ARG: V19 LoopbackBindSpec requires allow_loopback"))
-      (t (validate-loopback-loop xs doms lg gs))))
+    (v6-validate-loopback-binds-raw xs gf (proj-trusted-doms-loop doms (map) nil) lg (proj-lo-grants-loop gs nil)))
 
   ;; Recursive per-row V19 validator and pairwise overlap check.
-  (def- validate-loopback-loop ((xs (list LoopbackBindSpec)) (doms (list V6DomProj))
+  (def- validate-loopback-loop ((xs (list LoopbackBindSpec)) (trusted-doms (list i64))
                                 (lg (list ListenGrantSpec))
-                                (gs (list V6GrantProj))) -> (res/Result bool str)
+                                (lo-grants (list (pair i64 (pair i64 i64))))) -> (res/Result bool str)
     (if (null xs)
       (res/Ok t)
       (let* ((b (car xs))
@@ -965,13 +996,11 @@
              (pmax (loopbackbindspec-port-max b))
              (fm (loopbackbindspec-family-mask b))
              (mc (loopbackbindspec-max-conns b))
-             (fl (loopbackbindspec-flags b))
-             (crow (find-dom-proj doms cd))
-             (srow (find-dom-proj doms sd)))
+             (fl (loopbackbindspec-flags b)))
         (cond
-          ((or (null crow) (v6domproj-untrusted crow) (not (v6domproj-net-recv-ok crow)))
+          ((not (int-in-list-p trusted-doms cd))
            (res/Err "ERR_ARG: V19 client_dom must be trusted with net_recv_ok=1"))
-          ((or (null srow) (v6domproj-untrusted srow) (not (v6domproj-net-recv-ok srow)))
+          ((not (int-in-list-p trusted-doms sd))
            (res/Err "ERR_ARG: V19 server_dom must be trusted with net_recv_ok=1"))
           ((or (fx< pmin 1) (fx> pmin pmax) (fx> pmax 65535))
            (res/Err "ERR_ARG: V19 invalid loopback port range"))
@@ -980,11 +1009,11 @@
           ((not (fx= fl 0)) (res/Err "ERR_ARG: V19 loopback bind flags must be 0"))
           ((not (server-has-tcp-loopback-listen-p lg sd pmin pmax fm))
            (res/Err "ERR_ARG: V19 server_dom lacks TCP-capable loopback ListenGrantSpec"))
-          ((not (client-has-loopback-grant-p gs cd pmin pmax))
+          ((not (client-has-loopback-grant-raw-p lo-grants cd pmin pmax))
            (res/Err "ERR_ARG: V19 client_dom lacks narrow-V9 TCP loopback NetGrantSpec"))
           ((loopback-overlaps-any-p b (cdr xs))
            (res/Err "ERR_ARG: V19 overlapping LoopbackBindSpec (client_dom, family, port)"))
-          (t (validate-loopback-loop (cdr xs) doms lg gs))))))
+          (t (validate-loopback-loop (cdr xs) trusted-doms lg lo-grants))))))
 
   ;; True iff some ListenGrantSpec for server_dom backs [pmin..pmax] with overlapping family.
   (def- listen-backs-bind-p ((ls (list ListenGrantSpec)) (sdom i64) (fmask i64)
@@ -1036,37 +1065,41 @@
           t
           (loopback-bind-covers-grant-p (cdr bs) ls did fbit pmin pmax)))))
 
+  ;; V20 scalar per-row validator (scoped strictly to version == 6): DoT mode=3 and DoH mode=1 rules.
+  (def- v6-validate-resolver-row ((m i64) (tls i64) (port i64) (path str)
+                                  (v6-flags i64) (gf i64) (backend i64)) -> (res/Result bool str)
+    (let* ((allow-dot (fx= (fxand v6-flags (V6FLAG-ALLOW-DOT-RESOLVER)) (V6FLAG-ALLOW-DOT-RESOLVER)))
+           (allow-ndoh (fx= (fxand v6-flags (V6FLAG-ALLOW-NATIVE-DOH)) (V6FLAG-ALLOW-NATIVE-DOH)))
+           (allow-ntcp (fx= (fxand gf 4) 4))
+           (is-native (or (fx= backend 1) (fx= backend 4))))
+      (cond
+        ((fx= m 3)
+         (cond
+           ((not allow-dot) (res/Err "ERR_ARG: V20 DoT resolver requires allow_dot_resolver"))
+           ((not (fx= port 853)) (res/Err "ERR_ARG: V20 DoT resolver requires port 853"))
+           ((not (equal path "")) (res/Err "ERR_ARG: V20 DoT resolver requires empty path"))
+           ((or (fx< tls 1) (fx> tls 3)) (res/Err "ERR_ARG: V20 DoT requires tls_mode 1..3"))
+           (t (res/Ok t))))
+        ((fx= m 1)
+         (cond
+           ((not (fx= port 443)) (res/Err "ERR_ARG: V20 v6 DoH resolver requires port 443"))
+           ((or (fx= (len path) 0) (not (fx= (byte path 0) 47)))
+            (res/Err "ERR_ARG: V20 v6 DoH resolver requires non-empty path starting with '/'"))
+           ((and is-native (or (not allow-ndoh) (not allow-ntcp) (fx< tls 1) (fx> tls 3)))
+            (res/Err "ERR_ARG: V20 native DoH requires allow_native_doh, allow_native_tcp, tls_mode 1..3"))
+           (t (res/Ok t))))
+        (t (res/Ok t)))))
+
   ;; V20 (scoped strictly to version == 6): DoT mode=3 and DoH mode=1 strict port/path rules.
   (def v6-validate-resolvers ((rs (list V6ResolverProj)) (v6-flags i64) (gf i64)
                               (backend i64)) -> (res/Result bool str)
     (if (null rs)
       (res/Ok t)
       (let* ((r (car rs))
-             (m (v6resolverproj-mode r))
-             (tls (v6resolverproj-tls-mode r))
-             (port (v6resolverproj-port r))
-             (path (v6resolverproj-path r))
-             (allow-dot (fx= (fxand v6-flags (V6FLAG-ALLOW-DOT-RESOLVER)) (V6FLAG-ALLOW-DOT-RESOLVER)))
-             (allow-ndoh (fx= (fxand v6-flags (V6FLAG-ALLOW-NATIVE-DOH)) (V6FLAG-ALLOW-NATIVE-DOH)))
-             (allow-ntcp (fx= (fxand gf 4) 4))
-             (is-native (or (fx= backend 1) (fx= backend 4))))
-        (cond
-          ((fx= m 3)
-           (cond
-             ((not allow-dot) (res/Err "ERR_ARG: V20 DoT resolver requires allow_dot_resolver"))
-             ((not (fx= port 853)) (res/Err "ERR_ARG: V20 DoT resolver requires port 853"))
-             ((not (equal path "")) (res/Err "ERR_ARG: V20 DoT resolver requires empty path"))
-             ((or (fx< tls 1) (fx> tls 3)) (res/Err "ERR_ARG: V20 DoT requires tls_mode 1..3"))
-             (t (v6-validate-resolvers (cdr rs) v6-flags gf backend))))
-          ((fx= m 1)
-           (cond
-             ((not (fx= port 443)) (res/Err "ERR_ARG: V20 v6 DoH resolver requires port 443"))
-             ((or (fx= (len path) 0) (not (fx= (byte path 0) 47)))
-              (res/Err "ERR_ARG: V20 v6 DoH resolver requires non-empty path starting with '/'"))
-             ((and is-native (or (not allow-ndoh) (not allow-ntcp) (fx< tls 1) (fx> tls 3)))
-              (res/Err "ERR_ARG: V20 native DoH requires allow_native_doh, allow_native_tcp, tls_mode 1..3"))
-             (t (v6-validate-resolvers (cdr rs) v6-flags gf backend))))
-          (t (v6-validate-resolvers (cdr rs) v6-flags gf backend))))))
+             (rr (v6-validate-resolver-row (v6resolverproj-mode r) (v6resolverproj-tls-mode r)
+                                           (v6resolverproj-port r) (v6resolverproj-path r)
+                                           v6-flags gf backend)))
+        (if (res/err-p rr) rr (v6-validate-resolvers (cdr rs) v6-flags gf backend)))))
 
   ;; True iff any grant has HTTPS scheme bit (1) and tls_mode in 1..3 (for V22 H2 ALPN).
   (def- any-https-tls-grant-p ((gs (list V6GrantProj))) -> bool
@@ -1085,9 +1118,10 @@
         (and (or (not (fx= (v6grantproj-dom-id g) 5)) (fx= (v6grantproj-max-redirects g) 0))
              (browser-grants-zero-redir-p (cdr gs))))))
 
-  ;; V16, V21, V22, V23, V24: validate v6_ext_flags against profile, backend, CA digest, and grants.
-  (def v6-validate-ext-flags ((ext NetPolicyV6Ext) (prof i64) (back i64) (gf i64)
-                              (ca-zero bool) (gs (list V6GrantProj))) -> (res/Result bool str)
+  ;; V16, V21, V22, V23, V24 scalar validator (zero V6GrantProj wrapper allocation).
+  (def- v6-validate-ext-flags-raw ((ext NetPolicyV6Ext) (prof i64) (back i64) (gf i64)
+                                   (ca-zero bool) (any-https-tls bool)
+                                   (browser-zero-redir bool)) -> (res/Result bool str)
     (let* ((vf (netpolicyv6ext-v6-ext-flags ext))
            (allow-ca (fx= (fxand vf (V6FLAG-ALLOW-T1-TLS-CA)) (V6FLAG-ALLOW-T1-TLS-CA)))
            (allow-h2 (fx= (fxand vf (V6FLAG-ALLOW-H2-ALPN)) (V6FLAG-ALLOW-H2-ALPN)))
@@ -1103,15 +1137,51 @@
         ((and allow-ca
               (or (not (fx= prof 2)) (not allow-timed) (not allow-plan) (not allow-ntcp) ca-zero))
          (res/Err "ERR_ARG: V21 allow_t1_tls_ca requires PROFILE-T1-TLS, allow_timed, allow_plaintext_lan, allow_native_tcp, non-zero CA"))
-        ((and allow-h2 (not (any-https-tls-grant-p gs)))
+        ((and allow-h2 (not any-https-tls))
          (res/Err "ERR_ARG: V22 allow_h2_alpn requires HTTPS grant with tls_mode 1..3 (h2c forbidden)"))
         ((and allow-q (not (fx= back 2)))
          (res/Err "ERR_ARG: V22 allow_quic_h3 requires BACKEND-HOST"))
-        ((and allow-w2 (or (not (fx= prof 4)) (not (fx= back 3)) (not (browser-grants-zero-redir-p gs))))
+        ((and allow-w2 (or (not (fx= prof 4)) (not (fx= back 3)) (not browser-zero-redir)))
          (res/Err "ERR_ARG: V23 allow_wasm_tab_v2 requires T3-WASM, browser-live, and browser max_redirects=0"))
         ((and allow-hr (or (not (or (fx= prof 3) (fx= prof 5))) (not (fx= back 1))))
          (res/Err "ERR_ARG: V24 allow_hal_admin_resume requires PROFILE-T2 or PROFILE-T3-HW with BACKEND-NATIVE"))
         (t (res/Ok t)))))
+
+  ;; V16, V21, V22, V23, V24: validate v6_ext_flags against profile, backend, CA digest, and grants.
+  (def v6-validate-ext-flags ((ext NetPolicyV6Ext) (prof i64) (back i64) (gf i64)
+                              (ca-zero bool) (gs (list V6GrantProj))) -> (res/Result bool str)
+    (v6-validate-ext-flags-raw ext prof back gf ca-zero
+                               (any-https-tls-grant-p gs) (browser-grants-zero-redir-p gs)))
+
+  ;; Validate raw resolver tuples (mode . (tls . (port . path))) under V20.
+  (def- validate-res-raw-loop ((rs (list (pair i64 (pair i64 (pair i64 str)))))
+                               (v6-flags i64) (gf i64) (backend i64)) -> (res/Result bool str)
+    (if (null rs)
+      (res/Ok t)
+      (let* ((r (car rs))
+             (rr (v6-validate-resolver-row (car r) (car (cdr r)) (car (cdr (cdr r)))
+                                           (cdr (cdr (cdr r))) v6-flags gf backend)))
+        (if (res/err-p rr) rr (validate-res-raw-loop (cdr rs) v6-flags gf backend)))))
+
+  ;; Run all V16..V24 checks directly from scalar/tuple projections (zero V6*Proj struct symbols).
+  (def v6-validate-all-raw ((ext NetPolicyV6Ext) (prof i64) (back i64) (gf i64) (ca-zero bool)
+                            (trusted-doms (list i64)) (has-forbid-ifc bool)
+                            (res-rows (list (pair i64 (pair i64 (pair i64 str)))))
+                            (any-https-tls bool) (browser-zero-redir bool)
+                            (lo-grants (list (pair i64 (pair i64 i64))))) -> (res/Result bool str)
+    (let ((r1 (v6-validate-ext-flags-raw ext prof back gf ca-zero any-https-tls browser-zero-redir)))
+      (if (res/err-p r1)
+        r1
+        (let* ((vf (netpolicyv6ext-v6-ext-flags ext))
+               (r2 (validate-res-raw-loop res-rows vf gf back)))
+          (if (res/err-p r2)
+            r2
+            (let* ((lg (netpolicyv6ext-listen-grants ext))
+                   (r3 (v6-validate-listen-grants-raw lg vf gf trusted-doms has-forbid-ifc)))
+              (if (res/err-p r3)
+                r3
+                (v6-validate-loopback-binds-raw (netpolicyv6ext-loopback-binds ext)
+                                                gf trusted-doms lg lo-grants))))))))
 
   ;; Run all V16..V24 checks for a version 6 policy using acyclic row projections.
   (def v6-validate-all ((ext NetPolicyV6Ext) (prof i64) (back i64) (gf i64) (ca-zero bool)
