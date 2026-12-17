@@ -607,41 +607,40 @@
                     (xa-be-x64-emit-seq (list (list 15 11 jtbl-lbl) (list 44 11 11 sg) '(60 11)) st4))))
         (if direct-def-p st5
           (xa-be-x64-emit-jump-to-bref src-bid def-bref next-bid air-fn ctx (xa-be-x64-emit (list 0 def-target) st5))))
-      (xa-be-x64-emit-switch-jtbl-tmp src-bid op-scrut scrut-val-p mn span def-bref def-entry def-target direct-def-p
-        jtbl-lbl tramps next-bid air-fn ctx st3))))
+      (xa-be-x64-emit-switch-jtbl-tmp src-bid op-scrut scrut-val-p mn span def-bref def-entry def-target def-lbl
+        direct-def-p jtbl-lbl tramps next-bid air-fn ctx st3))))
 
-;; General jump-table dispatch: loads the scrutinee into a saved temp, untags/rebases it, bounds-checks against the
-;; span and restores the temp on both the table and default paths.
-(def xa-be-x64-emit-switch-jtbl-tmp (src-bid op-scrut scrut-val-p mn span def-bref def-entry def-target direct-def-p
-                                     jtbl-lbl tramps next-bid air-fn ctx st3)
+;; General jump-table dispatch: loads the scrutinee into a dead volatile GPR (or a saved temp when every volatile GPR
+;; is live across the switch), untags/rebases it, bounds-checks against the span, and restores when saved.
+(def xa-be-x64-emit-switch-jtbl-tmp (src-bid op-scrut scrut-val-p mn span def-bref def-entry def-target def-lbl
+                                     direct-def-p jtbl-lbl tramps next-bid air-fn ctx st3)
   (let* ((fr (at ctx 4))
-         (loc-map (at ctx 2))
-         (vmap (at ctx 3))
-         (data-map (at ctx 1))
-         (t0 (xa-be-x64-pick-gpr-temp nil))
+         (tp (xa-be-x64-switch-jtbl-pick-temp src-bid air-fn ctx))
+         (t0 (car tp))
+         (save-p (cdr tp))
          (tmp0 (xa-be-x64-fr-tmp0 fr))
-         (st4 (->> st3
-                (xa-be-x64-emit (list 3 5 tmp0 t0))
-                (xa-be-x64-load-op-gpr op-scrut t0 loc-map vmap fr nil data-map)))
+         (def-jmp
+           (cond
+             (save-p def-entry)
+             (direct-def-p def-lbl)
+             (t def-target)))
+         (st4 (->> (if save-p (xa-be-x64-emit (list 3 5 tmp0 t0) st3) st3)
+                (xa-be-x64-load-op-gpr op-scrut t0 (at ctx 2) (at ctx 3) fr nil (at ctx 1))))
          (st5 (if scrut-val-p
-                (->> st4
-                  (xa-be-x64-emit (list 13 t0 7))
-                  (xa-be-x64-emit (list 5 "ne" def-entry))
-                  (xa-be-x64-emit (list 36 t0 3)))
+                (->> st4 (xa-be-x64-emit (list 13 t0 7)) (xa-be-x64-emit (list 5 "ne" def-jmp)) (xa-be-x64-emit (list 36 t0 3)))
                 st4))
          (st6 (cond
                 ((fx= mn 0) st5)
                 ((xa-be-x64-i32-fits mn) (xa-be-x64-emit (list 12 t0 mn) st5))
-                (t (->> st5
-                     (xa-be-x64-emit (list 4 11 mn))
-                     (xa-be-x64-emit (list 24 t0 11))))))
-         (st7 (->> st6
-                (xa-be-x64-emit-seq (list (list 10 t0 span) (list 5 "ae" def-entry) (list 15 11 jtbl-lbl)
-                                          (list 44 11 11 t0) (list 2 t0 5 tmp0) '(60 11)))
-                (xa-be-x64-emit-jtbl-tramps src-bid tramps air-fn ctx)
-                (xa-be-x64-emit-seq (list (list 0 def-entry) (list 2 t0 5 tmp0)))))
-         (st8 (if direct-def-p st7 (xa-be-x64-emit (list 0 def-target) st7))))
-    (xa-be-x64-emit-jump-to-bref src-bid def-bref next-bid air-fn ctx st8)))
+                (t (->> st5 (xa-be-x64-emit (list 4 11 mn)) (xa-be-x64-emit (list 24 t0 11))))))
+         (st7a (xa-be-x64-emit-seq (list (list 10 t0 span) (list 5 "ae" def-jmp) (list 15 11 jtbl-lbl) (list 44 11 11 t0)) st6))
+         (st7b (xa-be-x64-emit '(60 11) (if save-p (xa-be-x64-emit (list 2 t0 5 tmp0) st7a) st7a)))
+         (st7 (xa-be-x64-emit-jtbl-tramps src-bid tramps air-fn ctx st7b)))
+    (if (and (not save-p) direct-def-p)
+      st7
+      (let* ((st7c (if save-p (xa-be-x64-emit-seq (list (list 0 def-entry) (list 2 t0 5 tmp0)) st7) st7))
+             (st8 (if direct-def-p st7c (xa-be-x64-emit (list 0 def-target) st7c))))
+        (if (null def-bref) st8 (xa-be-x64-emit-jump-to-bref src-bid def-bref next-bid air-fn ctx st8))))))
 
 ;; True when switch scrutinee `nm` is defined in block `bid` by `l.and` with a constant mask in [0, span), so the
 ;; table index is always in range and its bounds check is redundant.
