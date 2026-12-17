@@ -25,7 +25,7 @@ Every documentation agent must follow these rules and **update this guide whenev
   - Describe **AlienOS** and **AlienBrowser** directly by their actual architecture, verified performance, and proof counts rather than calling them "early-stage" or "aiming to become".
   - Always pair built-in **Cryptography** claims with the factual disclosure that it is not externally audited or FIPS 140-3 validated, with a link to [`CRYPTO-AUDIT-SCOPE.md`](CRYPTO-AUDIT-SCOPE.md).
 - **Explain formal verification in plain English:**
-  - Never assume readers know Lean or what `0 sorry` means.
+  - Always explain `0 sorry` on first mention as `(zero skipped proof steps inside Lean)`: never overclaim `zero unproven gaps`; and explicitly distinguish compiler-extracted contracts over shipped `.aln` source from hand-written Lean 4 abstract protocol/state-machine models. Never assume readers already know Lean or what `0 sorry` means.
   - Explain verification as effortless, machine-checked prevention of broad classes of bugs across every possible input, linking directly to [real bugs caught in this repo](verification-and-security.md#empirical-proof-real-bugs-caught-by-verification).
   - Whenever citing Lean theorem counts, distinguish **public (non-private)** from **total (including private helpers)** and keep exact counts synced with [`verification-and-security.md`](verification-and-security.md).
 
