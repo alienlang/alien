@@ -66,8 +66,7 @@
                             (vec (car xs) (car t1) (car t2) (car t3) (car t4) (car t5))
                             (let ((t7 (cdr t6)))
                               (cond
-                                ((null t7)
-                                 (vec (car xs) (car t1) (car t2) (car t3) (car t4) (car t5) (car t6)))
+                                ((null t7) (vec (car xs) (car t1) (car t2) (car t3) (car t4) (car t5) (car t6)))
                                 ((null (cdr t7))
                                  (vec (car xs) (car t1) (car t2) (car t3) (car t4) (car t5) (car t6) (car t7)))
                                 (t (xa-air-list-to-vec-long xs (cdr t7)))))))))))))))))))
@@ -115,46 +114,31 @@
 
 ;; Tail-recursively maps a unary function over a list into an accumulator, preserving order.
 (def (xa-air-map-list-loop a b) ((f (xa-air-mapper a b)) (xs (list a)) (acc (list b))) -> (list b)
-  (if (null xs)
-    (reverse acc)
-    (xa-air-map-list-loop f (cdr xs) (cons (funcall f (car xs)) acc))))
+  (if (null xs) (reverse acc) (xa-air-map-list-loop f (cdr xs) (cons (funcall f (car xs)) acc))))
 
 ;; Validates that an S-expression is nil-terminated rather than an improper dotted pair.
-(def xa-air-proper-list-p (xs) -> bool
-  (cond
-    ((null xs) t)
-    ((pairp xs) (xa-air-proper-list-p (cdr xs)))
-    (t nil)))
+(def xa-air-proper-list-p (xs) -> bool (cond ((null xs) t) ((pairp xs) (xa-air-proper-list-p (cdr xs))) (t nil)))
 
 ;; Normalizes a non-empty symbol or string into an AIR identifier string (downcasing strings).
 (def xa-air-ident-str (x)
   (cond
-    ((symbolp x)
-     (let ((s (symbol-to-string x)))
-       (if (fx> (len s) 0) s nil)))
-    ((stringp x)
-     (if (fx> (len x) 0) (string-downcase x) nil))
+    ((symbolp x) (let ((s (symbol-to-string x))) (if (fx> (len s) 0) s nil)))
+    ((stringp x) (if (fx> (len x) 0) (string-downcase x) nil))
     (t nil)))
 
 ;; Extracts a valid SSA value identifier, rejecting empty names and the reserved boolean t.
-(def xa-air-val-ident-str (x)
-  (let ((s (xa-air-ident-str x)))
-    (if (or (null s) (equal s "t")) nil s)))
+(def xa-air-val-ident-str (x) (let ((s (xa-air-ident-str x))) (if (or (null s) (equal s "t")) nil s)))
 
 ;; Formats a symbol name for canonical AIR printing, bar-escaping nil and t so they round-trip.
 (def xa-air-sym-repr (s) -> str
   (if (not (stringp s))
     (xa-std-format-sexp s)
     (let ((low (string-downcase s)))
-      (if (or (equal low "nil") (equal low "t"))
-        (xa-std-sym-bar-esc s 0 (len s) (list "|"))
-        (xa-std-sym-repr s)))))
+      (if (or (equal low "nil") (equal low "t")) (xa-std-sym-bar-esc s 0 (len s) (list "|")) (xa-std-sym-repr s)))))
 
 ;; Tests whether an ASCII byte code is a valid hexadecimal digit (0-9, a-f, A-F).
 (def- xa-air-hex-char-p ((c i64)) -> bool
-  (or (and (fx>= c 48) (fx<= c 57))
-    (and (fx>= c 97) (fx<= c 102))
-    (and (fx>= c 65) (fx<= c 70))))
+  (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102)) (and (fx>= c 65) (fx<= c 70))))
 
 ;; Tail-recursively checks that all remaining characters from the given index are hex digits.
 (def- xa-air-hex-digits-loop ((s str) (i i64) (n i64)) -> bool
@@ -170,22 +154,17 @@
       nil
       (let ((c0 (char-code-at s 0))
             (c1 (char-code-at s 1)))
-        (if (and (fx= c0 35) (or (fx= c1 120) (fx= c1 88)))
-          (xa-air-hex-digits-loop s 2 n)
-          nil)))))
+        (if (and (fx= c0 35) (or (fx= c1 120) (fx= c1 88))) (xa-air-hex-digits-loop s 2 n) nil)))))
 
 ;; Tail-recursively accumulates string tokens separated by single spaces in reverse order.
 (def- xa-air-join-sp-loop ((xs xa-air-str-list) (acc xa-air-str-list)) -> str
   (if (null xs)
     (xa-join-rev acc)
     (let ((nxt (cdr xs)))
-      (if (null nxt)
-        (xa-join-rev (cons (car xs) acc))
-        (xa-air-join-sp-loop nxt (cons " " (cons (car xs) acc)))))))
+      (if (null nxt) (xa-join-rev (cons (car xs) acc)) (xa-air-join-sp-loop nxt (cons " " (cons (car xs) acc)))))))
 
 ;; Joins a list of string tokens with single spaces for canonical AIR rendering.
-(def xa-air-join-sp ((xs xa-air-str-list)) -> str
-  (if (null xs) "" (xa-air-join-sp-loop xs nil)))
+(def xa-air-join-sp ((xs xa-air-str-list)) -> str (if (null xs) "" (xa-air-join-sp-loop xs nil)))
 
 ;;; ============================================================================
 ;;; 1. Record Constructors & Accessors (plain lists)
@@ -195,8 +174,7 @@
 ;; constant `nth` up to index 3 (a larger one calls the runtime), and a short or improper record still reads as nil.
 
 ;; Module: (list 'air-mod name data funcs attrs)
-(def xa-air-mk-mod (name data funcs attrs)
-  (list 'air-mod name data funcs attrs))
+(def xa-air-mk-mod (name data funcs attrs) (list 'air-mod name data funcs attrs))
 
 ;; Extracts the module name string from an air-mod record.
 (def xa-air-mod-name (m) (nth 1 m))
@@ -227,10 +205,7 @@
 (def xa-air-fn-effects (f) (nth 3 (if (pairp f) (cdr f) nil)))
 
 ;; Extracts the declared capability bitmask from an air-fn record.
-(def xa-air-fn-caps (f)
-  (let* ((t1 (if (pairp f) (cdr f) nil))
-         (t2 (if (pairp t1) (cdr t1) nil)))
-    (nth 3 t2)))
+(def xa-air-fn-caps (f) (let* ((t1 (if (pairp f) (cdr f) nil)) (t2 (if (pairp t1) (cdr t1) nil))) (nth 3 t2)))
 
 ;; Extracts the ordered list of air-blk basic blocks from an air-fn record.
 (def xa-air-fn-blocks (f)
@@ -278,8 +253,7 @@
     (nth 3 t7)))
 
 ;; Block: `#('air-blk id name params insts term attrs)`, flat 7-slot vector (1 GC object vs 7 cons cells, O(1) reads).
-(def xa-air-mk-blk (id name params insts term attrs)
-  (vec 'air-blk id name params insts term attrs))
+(def xa-air-mk-blk (id name params insts term attrs) (vec 'air-blk id name params insts term attrs))
 
 ;; Extracts the numeric block index from an air-blk record.
 (def xa-air-blk-id (b) (if (vecp b) (vec-ref b 1) (nth 1 b)))
@@ -294,16 +268,14 @@
 (def xa-air-blk-insts (b)
   (cond
     ((vecp b) (vec-ref b 4))
-    ((pairp b)
-     (let ((t1 (cdr b))) (if (pairp t1) (let ((t2 (cdr t1))) (if (pairp t2) (nth 2 t2) nil)) nil)))
+    ((pairp b) (let ((t1 (cdr b))) (if (pairp t1) (let ((t2 (cdr t1))) (if (pairp t2) (nth 2 t2) nil)) nil)))
     (t nil)))
 
 ;; Extracts the terminating air-term record that ends a basic block.
 (def xa-air-blk-term (b)
   (cond
     ((vecp b) (vec-ref b 5))
-    ((pairp b)
-     (let ((t1 (cdr b))) (if (pairp t1) (let ((t2 (cdr t1))) (if (pairp t2) (nth 3 t2) nil)) nil)))
+    ((pairp b) (let ((t1 (cdr b))) (if (pairp t1) (let ((t2 (cdr t1))) (if (pairp t2) (nth 3 t2) nil)) nil)))
     (t nil)))
 
 ;; Extracts the block-level attribute list from an air-blk record.
@@ -316,8 +288,7 @@
     (t nil)))
 
 ;; Inst: `#('air-inst dsts op args facts src attrs)`, flat 7-slot vector (1 GC object vs 4-7 cons cells, O(1) reads).
-(def xa-air-mk-inst (dsts op args facts src attrs)
-  (vec 'air-inst dsts op args facts src attrs))
+(def xa-air-mk-inst (dsts op args facts src attrs) (vec 'air-inst dsts op args facts src attrs))
 
 ;; Extracts the list of (name type) SSA destinations defined by an instruction.
 (def xa-air-inst-dsts (ins) (if (vecp ins) (vec-ref ins 1) (nth 1 ins)))
@@ -332,16 +303,14 @@
 (def xa-air-inst-facts (ins)
   (cond
     ((vecp ins) (vec-ref ins 4))
-    ((pairp ins)
-     (let ((t1 (cdr ins))) (if (pairp t1) (let ((t2 (cdr t1))) (if (pairp t2) (nth 2 t2) nil)) nil)))
+    ((pairp ins) (let ((t1 (cdr ins))) (if (pairp t1) (let ((t2 (cdr t1))) (if (pairp t2) (nth 2 t2) nil)) nil)))
     (t nil)))
 
 ;; Extracts the optional source-location span tag from an air-inst record.
 (def xa-air-inst-src (ins)
   (cond
     ((vecp ins) (vec-ref ins 5))
-    ((pairp ins)
-     (let ((t1 (cdr ins))) (if (pairp t1) (let ((t2 (cdr t1))) (if (pairp t2) (nth 3 t2) nil)) nil)))
+    ((pairp ins) (let ((t1 (cdr ins))) (if (pairp t1) (let ((t2 (cdr t1))) (if (pairp t2) (nth 3 t2) nil)) nil)))
     (t nil)))
 
 ;; Extracts the trailing (key value) attribute alist from an air-inst record.
@@ -354,8 +323,7 @@
     (t nil)))
 
 ;; Term: `#('air-term op args src attrs)`, flat 5-slot vector (1 GC object vs 3-5 cons cells, O(1) reads).
-(def xa-air-mk-term (op args src attrs)
-  (vec 'air-term op args src attrs))
+(def xa-air-mk-term (op args src attrs) (vec 'air-term op args src attrs))
 
 ;; Extracts the terminator mnemonic string from an air-term record.
 (def xa-air-term-op (tm) (if (vecp tm) (vec-ref tm 1) (nth 1 tm)))
@@ -396,12 +364,7 @@
 
 ;; Tests whether a scalar type is a valid SIMD vector lane element (i8..i64, f32, f64).
 (def- xa-air-vec-elem-type-p ((ty str)) -> bool
-  (or (equal ty "i64")
-      (equal ty "i32")
-      (equal ty "i16")
-      (equal ty "i8")
-      (equal ty "f64")
-      (equal ty "f32")))
+  (or (equal ty "i64") (equal ty "i32") (equal ty "i16") (equal ty "i8") (equal ty "f64") (equal ty "f32")))
 
 ;; Validates that an AIR type is a known scalar or a (vec elem lanes) with 1..65536 lanes.
 (def xa-air-type-valid-p (ty) -> bool
@@ -410,11 +373,7 @@
     ((and (pairp ty) (equal (car ty) 'vec) (pairp (cdr ty)) (pairp (cdr (cdr ty))) (null (cdr (cdr (cdr ty)))))
      (let ((elem (nth 1 ty))
            (lanes (nth 2 ty)))
-       (and (stringp elem)
-            (xa-air-vec-elem-type-p elem)
-            (numberp lanes)
-            (>= lanes 1)
-            (<= lanes 65536))))
+       (and (stringp elem) (xa-air-vec-elem-type-p elem) (numberp lanes) (>= lanes 1) (<= lanes 65536))))
     (t nil)))
 
 ;; Checks structural equality between two normalized AIR scalar or vector types.
@@ -422,22 +381,17 @@
   (cond
     ((and (stringp t1) (stringp t2)) (equal t1 t2))
     ((and (pairp t1) (pairp t2) (equal (car t1) 'vec) (equal (car t2) 'vec))
-     (and (equal (nth 1 t1) (nth 1 t2))
-          (equal (nth 2 t1) (nth 2 t2))))
+     (and (equal (nth 1 t1) (nth 1 t2)) (equal (nth 2 t1) (nth 2 t2))))
     (t nil)))
 
 ;; Computes the total storage size in bytes for a scalar or SIMD vector AIR type.
 (def xa-air-type-bytes (ty) -> i64
   (cond
-    ((stringp ty)
-     (let ((b (xa-air-scalar-type-bytes ty)))
-       (if (fx>= b 0) b 0)))
+    ((stringp ty) (let ((b (xa-air-scalar-type-bytes ty))) (if (fx>= b 0) b 0)))
     ((and (pairp ty) (equal (car ty) 'vec) (pairp (cdr ty)) (pairp (cdr (cdr ty))) (null (cdr (cdr (cdr ty)))))
      (let ((eb (if (stringp (nth 1 ty)) (xa-air-scalar-type-bytes (nth 1 ty)) -1))
            (lanes (nth 2 ty)))
-       (if (and (fx> eb 0) (numberp lanes) (>= lanes 1) (<= lanes 65536))
-         (* eb lanes)
-         0)))
+       (if (and (fx> eb 0) (numberp lanes) (>= lanes 1) (<= lanes 65536)) (* eb lanes) 0)))
     (t 0)))
 
 ;; Maps a canonical AIR effect name (read..noreturn) to its single-bit mask value.
@@ -510,29 +464,24 @@
       (equal (fxand req eff) req))))
 
 ;; Named target capability-deny bitmasks derived directly from canonical capability bits (io=1..ffi=512).
-(def- xa-tgt-cap-deny-ios () -> int
-  (fxor (xa-air-cap-bit "exec") (xa-air-cap-bit "jit")))
+(def- xa-tgt-cap-deny-ios () -> int (fxor (xa-air-cap-bit "exec") (xa-air-cap-bit "jit")))
 
 ;; Return the Windows x64 denied capability bitmask (!jit until W^X JIT support is added).
-(def- xa-tgt-cap-deny-win64 () -> int
-  (xa-air-cap-bit "jit"))
+(def- xa-tgt-cap-deny-win64 () -> int (xa-air-cap-bit "jit"))
 
 ;; Return the Android NDK denied capability bitmask (!exec | !jit): app sandboxes forbid exec and W^X JIT pages, while
 ;; actors run on Bionic pthreads (stock OS-thread actors and the --acr epoll green-actor runtime).
-(def- xa-tgt-cap-deny-android () -> int
-  (fxor (xa-air-cap-bit "exec") (xa-air-cap-bit "jit")))
+(def- xa-tgt-cap-deny-android () -> int (fxor (xa-air-cap-bit "exec") (xa-air-cap-bit "jit")))
 
 ;; Reject capabilities without a runtime implementation on browser wasm32.
 (def- xa-tgt-cap-deny-wasm-unknown () -> int
   (fxor (xa-air-cap-bit "fs-ro")
     (fxor (xa-air-cap-bit "fs-rw")
       (fxor (xa-air-cap-bit "net")
-        (fxor (xa-air-cap-bit "exec")
-          (fxor (xa-air-cap-bit "actors") (xa-air-cap-bit "jit")))))))
+        (fxor (xa-air-cap-bit "exec") (fxor (xa-air-cap-bit "actors") (xa-air-cap-bit "jit")))))))
 
 ;; WASI implements stdio, clocks, and xa-try, but not filesystem/network/exec/actors/jit.
-(def- xa-tgt-cap-deny-wasm-wasi () -> int
-  (xa-tgt-cap-deny-wasm-unknown))
+(def- xa-tgt-cap-deny-wasm-wasi () -> int (xa-tgt-cap-deny-wasm-unknown))
 
 ;; Return the freestanding denied capability bitmask covering all 10 canonical capability bits (io=1..ffi=512).
 (def xa-tgt-cap-deny-freestanding () -> int 1023)
@@ -614,8 +563,7 @@
 ;; Return true when target descriptor uses the Windows x64 ABI.
 (def xa-tgt-win64-abi-p (td) (and (xa-tgt-x64-p td) (xa-tgt-windows-p td)))
 ;; Return true when target impl-chain list contains tag string.
-(def xa-tgt-impl-has-p (xs tag)
-  (cond ((null xs) nil) ((equal (car xs) tag) t) (t (xa-tgt-impl-has-p (cdr xs) tag))))
+(def xa-tgt-impl-has-p (xs tag) (cond ((null xs) nil) ((equal (car xs) tag) t) (t (xa-tgt-impl-has-p (cdr xs) tag))))
 ;; Return true when x86-64 target pins r15 as TC instead of gs: (Win64, Android x64, or Linux --lib-tc=r15).
 (def xa-tgt-tc-r15-p (td)
   (or (xa-tgt-win64-abi-p td)
@@ -635,33 +583,17 @@
 
 ;; Validates that a trap reason name belongs to the fixed set of AIR runtime traps.
 (def xa-air-trap-valid-p ((name str)) -> bool
-  (or (equal name "type")
-      (equal name "pair")
-      (equal name "int")
-      (equal name "i64")
-      (equal name "bounds")
-      (equal name "div0")
-      (equal name "arity")
-      (equal name "overflow")
-      (equal name "cap")
-      (equal name "stack")
-      (equal name "fuel")
-      (equal name "oom")
-      (equal name "match_arity")
-      (equal name "match_fail")
+  (or (equal name "type") (equal name "pair") (equal name "int") (equal name "i64") (equal name "bounds")
+      (equal name "div0") (equal name "arity") (equal name "overflow") (equal name "cap") (equal name "stack")
+      (equal name "fuel") (equal name "oom") (equal name "match_arity") (equal name "match_fail")
       (equal name "user")))
 
 ;; Recognizes explicit hardware I/O orderings, which are valid only on l.fence.
-(def xa-air-io-ord-p (name) -> bool
-  (or (equal name "io-acq") (equal name "io-rel") (equal name "io-seq")))
+(def xa-air-io-ord-p (name) -> bool (or (equal name "io-acq") (equal name "io-rel") (equal name "io-seq")))
 
 ;; Recognizes the shared AIR ordering vocabulary; the verifier enforces per-op legality.
 (def xa-air-ord-valid-p (name) -> bool
-  (or (equal name "rlx")
-      (equal name "acq")
-      (equal name "rel")
-      (equal name "acqrel")
-      (equal name "sc")
+  (or (equal name "rlx") (equal name "acq") (equal name "rel") (equal name "acqrel") (equal name "sc")
       (xa-air-io-ord-p name)))
 
 ;;; ============================================================================
@@ -735,10 +667,7 @@
 
 ;; Identifies the small set of TC slots accessible to non-privileged AIR code (extra-args and mv slots).
 (def xa-air-tc-slot-public-p (slot)
-  (or (equal slot "extra-args")
-      (equal slot "mv-roots")
-      (equal slot "extra-argc")
-      (equal slot "mv-count")
+  (or (equal slot "extra-args") (equal slot "mv-roots") (equal slot "extra-argc") (equal slot "mv-count")
       (equal slot "mv-marker")))
 
 ;; Returns the 64-bit word count of a named TC slot for bounds-checking indexed TC accesses.
@@ -760,35 +689,25 @@
 (def xa-air-fact-valid-p (f)
   (cond
     ((stringp f)
-     (or (equal f "fix")
-         (equal f "nonzero")
-         (equal f "immutable")
-         (equal f "unique")
-         (equal f "young")
-         (equal f "noescape")
-         (equal f "nogc-imm")))
+     (or (equal f "fix") (equal f "nonzero") (equal f "immutable") (equal f "unique") (equal f "young")
+         (equal f "noescape") (equal f "nogc-imm")))
     ((and (pairp f) (xa-air-proper-list-p f))
      (let ((hd (car f))
            (n (xa-list-len f)))
        (cond
          ((and (equal hd "kind") (equal n 2))
           (and (stringp (nth 1 f)) (or (equal (nth 1 f) "list") (not (null (xa-air-kind-info (nth 1 f)))))))
-         ((and (equal hd "tag") (equal n 2))
-          (let ((tg (nth 1 f)))
-            (and (numberp tg) (>= tg 0) (<= tg 7))))
+         ((and (equal hd "tag") (equal n 2)) (let ((tg (nth 1 f))) (and (numberp tg) (>= tg 0) (<= tg 7))))
          ((and (equal hd "range") (equal n 3))
           (let ((lo (nth 1 f))
                 (hi (nth 2 f)))
             (and (numberp lo) (numberp hi) (<= lo hi))))
-         ((and (equal hd "len-of") (equal n 2))
-          (and (stringp (nth 1 f)) (fx> (len (nth 1 f)) 0)))
+         ((and (equal hd "len-of") (equal n 2)) (and (stringp (nth 1 f)) (fx> (len (nth 1 f)) 0)))
          ((and (equal hd "len-is") (equal n 2))
           (let ((k (nth 1 f))) (and (numberp k) (null (f64p k)) (>= k 0) (<= k 1048576))))
-         ((and (equal hd "len-class") (equal n 2))
-          (and (stringp (nth 1 f)) (fx> (len (nth 1 f)) 0)))
+         ((and (equal hd "len-class") (equal n 2)) (and (stringp (nth 1 f)) (fx> (len (nth 1 f)) 0)))
          ((and (equal hd "len-lin") (fx>= n 2) (fx<= n 6)) (xa-air-fact-len-lin-ok-p (nth 1 f) (cdr (cdr f))))
-         ((and (equal hd "shape") (equal n 2))
-          (and (stringp (nth 1 f)) (fx> (len (nth 1 f)) 0)))
+         ((and (equal hd "shape") (equal n 2)) (and (stringp (nth 1 f)) (fx> (len (nth 1 f)) 0)))
          (t nil))))
     (t nil)))
 
@@ -801,10 +720,8 @@
 ;; Validates the `len-lin` schema of Section 7.2: integer `K` with `|K| < 2^40` (`K >= 0` without terms) and
 ;; 0..4 well-formed peer terms.
 (def- xa-air-fact-len-lin-ok-p (k terms)
-  (and (numberp k) (null (f64p k)) (< k 1099511627776) (> k -1099511627776)
-       (or (pairp terms) (>= k 0))
-       (fx<= (xa-list-len terms) 4)
-       (xa-air-fact-len-lin-terms-ok-p terms)))
+  (and (numberp k) (null (f64p k)) (< k 1099511627776) (> k -1099511627776) (or (pairp terms) (>= k 0))
+       (fx<= (xa-list-len terms) 4) (xa-air-fact-len-lin-terms-ok-p terms)))
 
 ;; True when every element of a proper `len-lin` term list passes `xa-air-fact-len-lin-term-ok-p`.
 (def- xa-air-fact-len-lin-terms-ok-p (terms)
@@ -818,8 +735,7 @@
 ;; such facts must be dropped or renamed whenever their carrier is copied out of that function.
 (def xa-air-fact-peer-p (f)
   (and (pairp f) (xa-air-fact-valid-p f)
-       (or (equal (car f) "len-of")
-           (and (equal (car f) "len-lin") (pairp (cdr (cdr f)))))))
+       (or (equal (car f) "len-of") (and (equal (car f) "len-lin") (pairp (cdr (cdr f)))))))
 
 ;; Tests whether a valid AIR fact is dynamically checkable at runtime vs. static ownership metadata.
 (def xa-air-fact-dyn-p (f)
@@ -928,9 +844,7 @@
       (cond
         ((fx= c2 99) (xa-air-op-info-h-c op))
         ((fx= c2 102)
-         (if (and (fx>= (len op) 4) (fx= (char-code-at op 3) 120))
-           (xa-air-op-info-h-fx op)
-           (xa-air-op-info-h-am op)))
+         (if (and (fx>= (len op) 4) (fx= (char-code-at op 3) 120)) (xa-air-op-info-h-fx op) (xa-air-op-info-h-am op)))
         ((fx<= c2 109) (xa-air-op-info-h-am op))
         (t (xa-air-op-info-h-nz op))))))
 
@@ -1169,8 +1083,7 @@
   (cons (xa-air-v-err-fmt fn-name blk-name src msg) errs))
 
 ;; Returns the number of basic blocks whether stored as a vector or a plain list.
-(def xa-air-v-nblks (blocks) -> i64
-  (if (vecp blocks) (vec-len blocks) (xa-list-len blocks)))
+(def xa-air-v-nblks (blocks) -> i64 (if (vecp blocks) (vec-len blocks) (xa-list-len blocks)))
 
 ;; Indexes the i-th basic block in the compiler's vector representation or in a list fixture.
 (def xa-air-v-blk-at (blocks (i i64))
@@ -1181,8 +1094,7 @@
     (t (vec-ref blocks i))))
 
 ;; Returns the instruction count of a block whether stored as a vector or a list.
-(def xa-air-v-ninsts (insts) -> i64
-  (if (vecp insts) (vec-len insts) (xa-list-len insts)))
+(def xa-air-v-ninsts (insts) -> i64 (if (vecp insts) (vec-len insts) (xa-list-len insts)))
 
 ;; Indexes the i-th instruction in the compiler's vector representation or in a list fixture.
 (def xa-air-v-inst-at (insts (i i64))
@@ -1193,35 +1105,26 @@
     (t (vec-ref insts i))))
 
 ;; Safely extracts the SSA name from a (name type [facts]) parameter entry.
-(def xa-air-v-param-name (p)
-  (if (pairp p) (car p) nil))
+(def xa-air-v-param-name (p) (if (pairp p) (car p) nil))
 
 ;; Safely extracts the AIR type from a parameter entry.
-(def xa-air-v-param-type (p)
-  (if (and (pairp p) (pairp (cdr p))) (nth 1 p) nil))
+(def xa-air-v-param-type (p) (if (and (pairp p) (pairp (cdr p))) (nth 1 p) nil))
 
 ;; Safely extracts the refinement fact list from a parameter entry.
-(def xa-air-v-param-facts (p)
-  (if (and (pairp p) (pairp (cdr p)) (pairp (cdr (cdr p)))) (nth 2 p) nil))
+(def xa-air-v-param-facts (p) (if (and (pairp p) (pairp (cdr p)) (pairp (cdr (cdr p)))) (nth 2 p) nil))
 
 ;; Safely extracts the SSA variable name from a (name type) instruction destination.
-(def xa-air-v-dst-name (d)
-  (if (pairp d) (car d) nil))
+(def xa-air-v-dst-name (d) (if (pairp d) (car d) nil))
 
 ;; Safely extracts the leading tag symbol (var, imm-i, blk-ref, etc.) from a parsed operand.
-(def xa-air-v-op-tag (op)
-  (if (pairp op) (car op) nil))
+(def xa-air-v-op-tag (op) (if (pairp op) (car op) nil))
 
 ;; Reads the first payload field, returning nil on a short or malformed operand (inline cadr, zero `rt_b_nth` call).
-(def xa-air-v-op-arg1 (op)
-  (if (pairp op) (let ((d (cdr op))) (if (pairp d) (car d) nil)) nil))
+(def xa-air-v-op-arg1 (op) (if (pairp op) (let ((d (cdr op))) (if (pairp d) (car d) nil)) nil))
 
 ;; Reads the second payload field, returning nil on a short or malformed operand (inline caddr, zero `rt_b_nth` call).
 (def xa-air-v-op-arg2 (op)
-  (if (pairp op)
-    (let ((d (cdr op)))
-      (if (pairp d) (let ((d2 (cdr d))) (if (pairp d2) (car d2) nil)) nil))
-    nil))
+  (if (pairp op) (let ((d (cdr op))) (if (pairp d) (let ((d2 (cdr d))) (if (pairp d2) (car d2) nil)) nil)) nil))
 
 ;; Linearly tests whether a value is equal to any element of a list.
 (def (xa-air-v-in-list-p a) ((x a) (xs (list a))) -> bool
@@ -1240,8 +1143,7 @@
         (xa-air-v-dedup-ints-loop (cdr xs) seen acc)))))
 
 ;; Removes duplicate integer IDs from a list while preserving order.
-(def- xa-air-v-dedup-ints ((xs xa-air-int-list)) -> xa-air-int-list
-  (xa-air-v-dedup-ints-loop xs nil nil))
+(def- xa-air-v-dedup-ints ((xs xa-air-int-list)) -> xa-air-int-list (xa-air-v-dedup-ints-loop xs nil nil))
 
 ;; Tests bare tags and pair heads without formatting the whole pair for a normal tag key.
 (def xa-air-v-has-tag-p ((items list) (key str)) -> bool
@@ -1275,36 +1177,27 @@
         (xa-air-v-count-tag (cdr items) key acc)))))
 
 ;; Tests whether an attribute list contains a given attribute key.
-(def xa-air-v-has-attr-p ((attrs list) (key str)) -> bool
-  (xa-air-v-has-tag-p attrs key))
+(def xa-air-v-has-attr-p ((attrs list) (key str)) -> bool (xa-air-v-has-tag-p attrs key))
 
 ;; Retrieves the value associated with a key in an attribute list as (t . val) or nil.
-(def xa-air-v-get-attr ((attrs list) (key str))
-  (xa-air-v-get-tag-val attrs key))
+(def xa-air-v-get-attr ((attrs list) (key str)) (xa-air-v-get-tag-val attrs key))
 
 ;; Tests whether a refinement fact list contains a given fact name.
-(def xa-air-v-has-fact-p ((facts list) (fname str)) -> bool
-  (xa-air-v-has-tag-p facts fname))
+(def xa-air-v-has-fact-p ((facts list) (fname str)) -> bool (xa-air-v-has-tag-p facts fname))
 
 ;; Retrieves the payload of a structured refinement fact as (t . val) or nil.
-(def xa-air-v-get-fact ((facts list) (fname str))
-  (xa-air-v-get-tag-val facts fname))
+(def xa-air-v-get-fact ((facts list) (fname str)) (xa-air-v-get-tag-val facts fname))
 
 ;; Removes a key from a map-backed verifier set, treating nil as the empty set.
-(def xa-air-v-set-del (k m)
-  (if (null m) nil (del m k)))
+(def xa-air-v-set-del (k m) (if (null m) nil (del m k)))
 
 ;; Removes all block parameter SSA names from a map set (killing block-entry definitions).
 (def xa-air-v-set-del-params (params m)
-  (if (null params)
-    m
-    (xa-air-v-set-del-params (cdr params) (xa-air-v-set-del (xa-air-v-param-name (car params)) m))))
+  (if (null params) m (xa-air-v-set-del-params (cdr params) (xa-air-v-set-del (xa-air-v-param-name (car params)) m))))
 
 ;; Removes all instruction destination SSA names from a map set (killing instruction definitions).
 (def xa-air-v-set-del-dsts (dsts m)
-  (if (null dsts)
-    m
-    (xa-air-v-set-del-dsts (cdr dsts) (xa-air-v-set-del (xa-air-v-dst-name (car dsts)) m))))
+  (if (null dsts) m (xa-air-v-set-del-dsts (cdr dsts) (xa-air-v-set-del (xa-air-v-dst-name (car dsts)) m))))
 
 ;; Computes the union of two map-backed verifier sets with first-map values winning: one native unsorted `map-merge`
 ;; (m2 overwritten by m1), avoiding a redundant pre-merge subset allocation.
@@ -1340,8 +1233,7 @@
     ((or (null m2) (fx= (map-len m2) 0)) (map))
     ((fx<= (map-len m1) (map-len m2))
      (if (xa-air-v-set-keys-sub-p m1 m2) m1 (xa-air-v-set-inter-loop (map-keys m1) m1 m2 (map))))
-    (t
-     (xa-air-v-set-inter-loop (map-keys m2) m1 m2 (map)))))
+    (t (xa-air-v-set-inter-loop (map-keys m2) m1 m2 (map)))))
 
 ;; Tests set equality between two map-backed sets via cardinality and key containment.
 (def xa-air-v-set-eq-p (m1 m2 ordered-keys)
@@ -1354,14 +1246,11 @@
 
 ;; True when `new`, the xa-air-v-set-union of the set `old` (nil for empty) with another set, has more members than
 ;; `old`: a union contains `old`, so equal sizes mean equal sets and no key scan is needed.
-(def xa-air-v-set-grew-p (old new)
-  (not (fx= (if (null old) 0 (map-len old)) (if (null new) 0 (map-len new)))))
+(def xa-air-v-set-grew-p (old new) (not (fx= (if (null old) 0 (map-len old)) (if (null new) 0 (map-len new)))))
 
 ;; Pushes a block ID onto a dataflow worklist if not already queued, updating the membership map.
 (def xa-air-v-wl-push (b wl in-wl)
-  (if (not (xa-sb-has-p b in-wl))
-    (cons (cons b wl) (xa-sb-put b t in-wl))
-    (cons wl in-wl)))
+  (if (not (xa-sb-has-p b in-wl)) (cons (cons b wl) (xa-sb-put b t in-wl)) (cons wl in-wl)))
 
 ;; Enqueues a list of block IDs onto a deduplicated dataflow worklist.
 (def xa-air-v-wl-push-list (bs wl in-wl)
@@ -1428,16 +1317,13 @@
 ;;; ============================================================================
 
 ;; Looks up an SSA variable's metadata tuple (vid ty facts blk idx op) in valtbl (nil when absent or without a table).
-(def xa-air-v-val-entry (vname valtbl)
-  (if (null valtbl) nil (get valtbl vname)))
+(def xa-air-v-val-entry (vname valtbl) (if (null valtbl) nil (get valtbl vname)))
 
 ;; Looks up an SSA variable's declared AIR type from valtbl; nth already handles an absent entry.
-(def xa-air-v-val-type (vname valtbl)
-  (nth 1 (if (null valtbl) nil (get valtbl vname))))
+(def xa-air-v-val-type (vname valtbl) (nth 1 (if (null valtbl) nil (get valtbl vname))))
 
 ;; Looks up an SSA variable's declared refinement facts from valtbl.
-(def xa-air-v-val-facts (vname valtbl)
-  (nth 2 (if (null valtbl) nil (get valtbl vname))))
+(def xa-air-v-val-facts (vname valtbl) (nth 2 (if (null valtbl) nil (get valtbl vname))))
 
 ;; Infers an operand's AIR type from valtbl for SSA vars or from immediate literal tags.
 (def xa-air-v-op-type (op valtbl)
@@ -1454,15 +1340,12 @@
       (t nil))))
 
 ;; Tests whether a non-nil AIR type equals a given scalar type name.
-(def xa-air-v-type-is-p (ty name)
-  (and (not (null ty)) (equal (str ty) name)))
+(def xa-air-v-type-is-p (ty name) (and (not (null ty)) (equal (str ty) name)))
 
 ;; Checks whether a static data kind represents a tagged heap `val` constant.
 (def xa-air-v-data-kind-val-p (kind)
-  (or (equal kind "string") (equal kind "bytes") (equal kind "symbol")
-      (equal kind "bigint") (equal kind "u8-vec") (equal kind "i32-vec")
-      (equal kind "i64-vec") (equal kind "pair") (equal kind "vec")
-      (equal kind "map")))
+  (or (equal kind "string") (equal kind "bytes") (equal kind "symbol") (equal kind "bigint") (equal kind "u8-vec")
+      (equal kind "i32-vec") (equal kind "i64-vec") (equal kind "pair") (equal kind "vec") (equal kind "map")))
 
 ;; Checks whether an operand evaluates to a tagged `val`, resolving `imm-data` via the module data-kind map.
 (def xa-air-v-op-is-val-p (op valtbl data-map)
@@ -1473,25 +1356,16 @@
 
 ;; Tests whether a type is one of the unboxed raw integer types (i8, i16, i32, i64).
 (def xa-air-v-raw-int-type-p (ty)
-  (let ((s
-          (cond
-            ((stringp ty) ty)
-            ((symbolp ty) (str ty))
-            (t ""))))
+  (let ((s (cond ((stringp ty) ty) ((symbolp ty) (str ty)) (t ""))))
     (or (equal s "i64") (equal s "i32") (equal s "i16") (equal s "i8"))))
 
 ;; Tests whether a type is an unboxed scalar float type (f32 or f64).
 (def xa-air-v-float-type-p (ty)
-  (let ((s
-          (cond
-            ((stringp ty) ty)
-            ((symbolp ty) (str ty))
-            (t ""))))
+  (let ((s (cond ((stringp ty) ty) ((symbolp ty) (str ty)) (t ""))))
     (or (equal s "f64") (equal s "f32"))))
 
 ;; Tests whether a type is a structured (vec elem lanes) SIMD vector type.
-(def xa-air-v-vec-type-p (ty)
-  (and (pairp ty) (equal (car ty) 'vec) (pairp (cdr ty)) (pairp (cdr (cdr ty)))))
+(def xa-air-v-vec-type-p (ty) (and (pairp ty) (equal (car ty) 'vec) (pairp (cdr ty)) (pairp (cdr (cdr ty)))))
 
 ;; Identifies the signed-dot and FP16 conversion ops that use the W13-D operand shape checks.
 (def xa-air-v-typing-w13-op-p (opstr) -> bool
@@ -1541,9 +1415,7 @@
     (or (= nb 4) (= nb 8) (= nb 16))))
 
 ;; Tests whether a type belongs to the FP/SIMD register class (scalar float or vector).
-(def- xa-air-v-fp-type-p (ty)
-  (or (xa-air-v-float-type-p ty)
-      (xa-air-v-vec-type-p ty)))
+(def- xa-air-v-fp-type-p (ty) (or (xa-air-v-float-type-p ty) (xa-air-v-vec-type-p ty)))
 
 ;; Enforces the ABI limit of at most 8 GPR-class and 8 FP-class multi-value returns.
 (def xa-air-v-check-mv-counts (gcnt fcnt ctx fn-name blk-name src errs)
@@ -1560,8 +1432,7 @@
 (def xa-air-v-count-mv-types (tys gcnt fcnt)
   (cond
     ((null tys) (cons gcnt fcnt))
-    ((xa-air-v-fp-type-p (car tys))
-     (xa-air-v-count-mv-types (cdr tys) gcnt (fx+ fcnt 1)))
+    ((xa-air-v-fp-type-p (car tys)) (xa-air-v-count-mv-types (cdr tys) gcnt (fx+ fcnt 1)))
     (t (xa-air-v-count-mv-types (cdr tys) (fx+ gcnt 1) fcnt))))
 
 ;; Tallies GPR-class vs. FP-class return slots across the operands of a ret terminator.
@@ -1596,10 +1467,8 @@
          (if (fx< fidx 8)
            (xa-air-v-extra-qwords-params (cdr params) gidx (fx+ fidx 1) eidx)
            (xa-air-v-extra-qwords-params (cdr params) gidx (fx+ fidx 1) (fx+ eidx 1))))
-        ((fx< gidx 6)
-         (xa-air-v-extra-qwords-params (cdr params) (fx+ gidx 1) fidx eidx))
-        (t
-         (xa-air-v-extra-qwords-params (cdr params) (fx+ gidx 1) fidx (fx+ eidx 1)))))))
+        ((fx< gidx 6) (xa-air-v-extra-qwords-params (cdr params) (fx+ gidx 1) fidx eidx))
+        (t (xa-air-v-extra-qwords-params (cdr params) (fx+ gidx 1) fidx (fx+ eidx 1)))))))
 
 ;; Counts overflow qwords needed in TC extra-args for a call site's argument operands.
 (def xa-air-v-extra-qwords-ops (ops valtbl gidx fidx eidx)
@@ -1615,10 +1484,8 @@
          (if (fx< fidx 8)
            (xa-air-v-extra-qwords-ops (cdr ops) valtbl gidx (fx+ fidx 1) eidx)
            (xa-air-v-extra-qwords-ops (cdr ops) valtbl gidx (fx+ fidx 1) (fx+ eidx 1))))
-        ((fx< gidx 6)
-         (xa-air-v-extra-qwords-ops (cdr ops) valtbl (fx+ gidx 1) fidx eidx))
-        (t
-         (xa-air-v-extra-qwords-ops (cdr ops) valtbl (fx+ gidx 1) fidx (fx+ eidx 1)))))))
+        ((fx< gidx 6) (xa-air-v-extra-qwords-ops (cdr ops) valtbl (fx+ gidx 1) fidx eidx))
+        (t (xa-air-v-extra-qwords-ops (cdr ops) valtbl (fx+ gidx 1) fidx (fx+ eidx 1)))))))
 
 ;; Verifies that overflow call arguments fit within the 1024-qword TC extra-args buffer.
 (def xa-air-v-check-extra-args (eidx ctx fn-name blk-name src errs)
@@ -1645,26 +1512,17 @@
         (t (xa-air-v-collect-vars-wl rem acc))))))
 
 ;; Returns all SSA variable names read by an instruction's operands.
-(def xa-air-v-inst-vars (inst)
-  (xa-air-v-collect-vars-wl (xa-air-inst-args inst) nil))
+(def xa-air-v-inst-vars (inst) (xa-air-v-collect-vars-wl (xa-air-inst-args inst) nil))
 
 ;; Returns all SSA variable names read by a block terminator's operands and branch arguments.
-(def xa-air-v-term-vars (term)
-  (xa-air-v-collect-vars-wl (xa-air-term-args term) nil))
+(def xa-air-v-term-vars (term) (xa-air-v-collect-vars-wl (xa-air-term-args term) nil))
 
 ;; Extracts the flags bitmask (field 5) from an xa-air-op-info descriptor.
 (def xa-air-v-op-flags (info)
-  (if (pairp info)
-    (let ((t5 (cdr (cdr (cdr (cdr (cdr info)))))))
-      (if (pairp t5) (car t5) 0))
-    0))
+  (if (pairp info) (let ((t5 (cdr (cdr (cdr (cdr (cdr info))))))) (if (pairp t5) (car t5) 0)) 0))
 
 ;; Extracts the default effect bitmask (field 4) from an xa-air-op-info descriptor.
-(def xa-air-v-op-eff (info)
-  (if (pairp info)
-    (let ((t4 (cdr (cdr (cdr (cdr info))))))
-      (if (pairp t4) (car t4) 0))
-    0))
+(def xa-air-v-op-eff (info) (if (pairp info) (let ((t4 (cdr (cdr (cdr (cdr info)))))) (if (pairp t4) (car t4) 0)) 0))
 
 ;; Extracts an optional extra capability tag (field 6) from an op descriptor if present.
 (def xa-air-v-op-extra-cap (info)
@@ -1687,10 +1545,7 @@
 
 ;; Tests whether an opcode is a direct function call or tailcall (call, call.u, tailcall, tailcall.u).
 (def xa-air-v-call-op-p (opstr)
-  (or (equal opstr "call")
-      (equal opstr "call.u")
-      (equal opstr "tailcall")
-      (equal opstr "tailcall.u")))
+  (or (equal opstr "call") (equal opstr "call.u") (equal opstr "tailcall") (equal opstr "tailcall.u")))
 
 ;; Module function an op charges at its effective mask: a direct call's callee, or the module function an h.clo.new
 ;; packs (xa-air-v-clo-local) other than a (dyn Trait) thunk (whose packing charges nothing); nil for anything else.
@@ -1705,8 +1560,7 @@
 ;; True for an h.clo.new target name that never denotes a module function: a `__xa_b_*` builtin alias, which every
 ;; backend resolves to the builtin's closure first, or an `__acr_b_*` ACR builtin closure, which the ACR backends' label
 ;; map (xa-acr-all-bclo-fn-lbls) binds over any module function of that name.
-(def xa-air-v-clo-builtin-name-p (name)
-  (or (string-eq-at name 0 "__xa_b_") (string-eq-at name 0 "__acr_b_")))
+(def xa-air-v-clo-builtin-name-p (name) (or (string-eq-at name 0 "__xa_b_") (string-eq-at name 0 "__acr_b_")))
 
 ;; Module function record an h.clo.new of `name` packs, resolved as the backends' closure labels are: nil for a builtin
 ;; closure name (xa-air-v-clo-builtin-name-p), even when a module function has that name.
@@ -1722,12 +1576,10 @@
 
 ;; True when `nm` is a compiler-generated `(dyn Trait)` vtable thunk (`__xat_dyn_*`): user source cannot name it,
 ;; and packing a dyn value does not charge the thunk's capabilities (each dyn method call charges its own effects).
-(def xa-air-v-dyn-thunk-p (nm)
-  (and (stringp nm) (> (len nm) 10) (equal (sub nm 0 10) "__xat_dyn_")))
+(def xa-air-v-dyn-thunk-p (nm) (and (stringp nm) (> (len nm) 10) (equal (sub nm 0 10) "__xat_dyn_")))
 
 ;; True for a capability mask, a fixnum in 0..1023.
-(def- xa-air-v-cap-mask-p (m)
-  (and (numberp m) (>= m 0) (<= m 1023)))
+(def- xa-air-v-cap-mask-p (m) (and (numberp m) (>= m 0) (<= m 1023)))
 
 ;; Declared caps of the module function an h.clo.new charges at its effective mask (xa-air-v-eff-dep): the lowering
 ;; copies them onto the op's (cap ...) / (caps ...) attrs, so those attrs may name them too; 0 for any other op.
@@ -1746,8 +1598,7 @@
     fn-caps))
 
 ;; Bits of the mask `req` that `allowed` does not grant (fs-rw also granting fs-ro, as xa-air-cap-allowed-p reads it).
-(def xa-air-v-cap-minus (req allowed)
-  (fx- req (fxand req (if (fx= (fxand allowed 4) 0) allowed (fxor allowed 2)))))
+(def xa-air-v-cap-minus (req allowed) (fx- req (fxand req (if (fx= (fxand allowed 4) 0) allowed (fxor allowed 2)))))
 
 ;; The function map a module's functions are verified against, with an unprivileged module's effective capability masks
 ;; (xa-air-v-eff-caps-map) attached; every module-level verifier entry builds it this way, so they agree.
@@ -1802,9 +1653,7 @@
     (let* ((s (car ss))
            (old (get em (car s)))
            (new (xa-air-v-eff-deps-or (cdr (cdr s)) em old)))
-      (if (fx= new old)
-        (xa-air-v-eff-sweep (cdr ss) em chg)
-        (xa-air-v-eff-sweep (cdr ss) (put em (car s) new) t)))))
+      (if (fx= new old) (xa-air-v-eff-sweep (cdr ss) em chg) (xa-air-v-eff-sweep (cdr ss) (put em (car s) new) t)))))
 
 ;; `acc` OR'ed with the masks in `em` of the names `deps`.
 (def- xa-air-v-eff-deps-or (deps em acc)
@@ -1839,29 +1688,19 @@
 
 ;; Tests whether an instruction opcode is any non-tail call (call, call.u, call.clo, call.rt, call.ext, call.ext.raw, h.mv.call).
 (def xa-air-v-any-call-op-p (opstr)
-  (or (equal opstr "call")
-      (equal opstr "call.u")
-      (equal opstr "call.clo")
-      (equal opstr "call.rt")
-      (equal opstr "call.ext")
-      (equal opstr "call.ext.raw")
-      (equal opstr "h.mv.call")))
+  (or (equal opstr "call") (equal opstr "call.u") (equal opstr "call.clo") (equal opstr "call.rt")
+      (equal opstr "call.ext") (equal opstr "call.ext.raw") (equal opstr "h.mv.call")))
 
 ;; Tests whether a terminator opcode is any tailcall variant.
 (def xa-air-v-tailcall-op-p (opstr)
-  (or (equal opstr "tailcall")
-      (equal opstr "tailcall.u")
-      (equal opstr "tailcall.clo")
-      (equal opstr "tailcall.rt")))
+  (or (equal opstr "tailcall") (equal opstr "tailcall.u") (equal opstr "tailcall.clo") (equal opstr "tailcall.rt")))
 
 ;; Extracts and ORs numeric (eff ...)/(effects ...) override masks from an instruction's attributes.
 (def xa-air-v-attr-eff-mask (attrs acc found-p)
   (if (null attrs)
     (cons found-p acc)
     (let ((a (car attrs)))
-      (if (and (pairp a)
-               (or (equal (str (car a)) "eff") (equal (str (car a)) "effects"))
-               (pairp (cdr a)))
+      (if (and (pairp a) (or (equal (str (car a)) "eff") (equal (str (car a)) "effects")) (pairp (cdr a)))
         (let ((v (nth 1 a)))
           (if (numberp v)
             (xa-air-v-attr-eff-mask (cdr attrs) (fxor acc v) t)
@@ -1878,8 +1717,7 @@
          t
          (let ((ceff (xa-air-fn-effects callee)))
            (and (not (null ceff))
-                (or (not (fx= (fxand ceff 28) 0))
-                    (xa-air-v-has-attr-p (xa-air-inst-attrs inst) "safepoint")))))))
+                (or (not (fx= (fxand ceff 28) 0)) (xa-air-v-has-attr-p (xa-air-inst-attrs inst) "safepoint")))))))
     ((or (equal opstr "call.clo") (equal opstr "h.mv.call")) t)
     ((equal opstr "call.ext") t)
     ((equal opstr "call.ext.raw") nil)
@@ -1888,12 +1726,10 @@
        t
        (let* ((attrs (xa-air-inst-attrs inst))
               (ng (xa-air-v-get-attr attrs "nogc")))
-         (not (and (not (null ng)) (not (null (cdr ng)))
-                   (fx= (fxand (cdr (xa-air-v-attr-eff-mask attrs 0 nil)) 28) 0)
+         (not (and (not (null ng)) (not (null (cdr ng))) (fx= (fxand (cdr (xa-air-v-attr-eff-mask attrs 0 nil)) 28) 0)
                    (null (xa-air-v-has-attr-p attrs "safepoint")))))))
     ((or (equal opstr "l.alloc") (equal opstr "l.alloc.fill")) t)
-    (t (or (not (fx= (fxand flags 65) 0))
-           (equal opstr "h.arena.exit")))))
+    (t (or (not (fx= (fxand flags 65) 0)) (equal opstr "h.arena.exit")))))
 
 ;; Determines whether an instruction can trigger GC, honoring callee effects and privileged nogc attrs.
 (def xa-air-v-is-safepoint-p (inst fn-map priv-p)
@@ -1908,8 +1744,7 @@
       (equal opstr "h.rev.reuse")
       (and (not (null attrs))
            (let ((rattr (xa-air-v-get-attr attrs "reuse")))
-             (or (and (not (null rattr)) (not (null (cdr rattr))))
-                 (xa-air-v-in-list-p "reuse" attrs)
+             (or (and (not (null rattr)) (not (null (cdr rattr)))) (xa-air-v-in-list-p "reuse" attrs)
                  (xa-air-v-in-list-p 'reuse attrs))))))
 
 ;; Determines whether an instruction consumes a unique operand in place (reuse flag, op, or attr).
@@ -1984,8 +1819,7 @@
              (let ((ri (xa-air-v-refine-info vname valtbl blocks)))
                (if (null ri)
                  nil
-                 (xa-air-v-val-const-origin-loop (car ri) valtbl blocks
-                   (xa-sb-put vname t visited) (fx+ steps 1)))))
+                 (xa-air-v-val-const-origin-loop (car ri) valtbl blocks (xa-sb-put vname t visited) (fx+ steps 1)))))
             (t nil)))))))
 
 ;; Checks whether an SSA value is guaranteed immutable via an immutable fact or constant/static-data origin.
@@ -2016,14 +1850,12 @@
   (let* ((op (str (xa-air-inst-op ins)))
          (args (xa-air-inst-args ins))
          (ds (xa-air-inst-dsts ins)))
-    (if (and (or (equal op "l.shl") (equal op "l.shr"))
-             (pairp ds) (null (cdr ds)) (xa-air-type-eq-p (xa-air-v-param-type (car ds)) "i64")
-             (pairp args) (pairp (cdr args)) (null (cdr (cdr args)))
-             (eq (xa-air-v-op-tag (car args)) 'var)
-             (xa-air-type-eq-p (xa-air-v-op-type (car args) valtbl) "i64")
-             (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i)
-             (numberp (xa-air-v-op-arg1 (nth 1 args)))
-             (>= (xa-air-v-op-arg1 (nth 1 args)) 1) (<= (xa-air-v-op-arg1 (nth 1 args)) 63))
+    (if (and (or (equal op "l.shl") (equal op "l.shr")) (pairp ds) (null (cdr ds))
+             (xa-air-type-eq-p (xa-air-v-param-type (car ds)) "i64") (pairp args) (pairp (cdr args))
+             (null (cdr (cdr args))) (eq (xa-air-v-op-tag (car args)) 'var)
+             (xa-air-type-eq-p (xa-air-v-op-type (car args) valtbl) "i64") (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i)
+             (numberp (xa-air-v-op-arg1 (nth 1 args))) (>= (xa-air-v-op-arg1 (nth 1 args)) 1)
+             (<= (xa-air-v-op-arg1 (nth 1 args)) 63))
       (list (if (equal op "l.shl") 'shl 'shr) (xa-air-v-op-arg1 (car args)) (xa-air-v-op-arg1 (nth 1 args))
             (xa-air-v-dst-name (car ds)))
       nil)))
@@ -2055,9 +1887,7 @@
               (not (fx= (fx+ (nth 2 h0) (nth 2 h1)) 64)))
         nil
         (let ((d (xa-air-rot-comb (xa-air-v-inst-at insts (fx+ i 2)) (nth 3 h0) (nth 3 h1))))
-          (if (null d)
-            nil
-            (list (nth 1 h0) (nth 2 (if (eq (car h0) 'shl) h0 h1)) d (nth 3 h0) (nth 3 h1))))))))
+          (if (null d) nil (list (nth 1 h0) (nth 2 (if (eq (car h0) 'shl) h0 h1)) d (nth 3 h0) (nth 3 h1))))))))
 
 ;;; ============================================================================
 ;;; Section 4: CFG Edges, RPO, CHK Dominators, Handler Checks & Unique Edges
@@ -2074,16 +1904,14 @@
          (let ((bid (xa-sb-get-val (xa-air-v-op-arg1 a) blkidx)))
            (if (null bid)
              (xa-air-v-term-edges-loop (cdr args) blkidx acc)
-             (xa-air-v-term-edges-loop (cdr args) blkidx
-               (cons (list bid (xa-air-v-op-arg2 a) nil) acc)))))
+             (xa-air-v-term-edges-loop (cdr args) blkidx (cons (list bid (xa-air-v-op-arg2 a) nil) acc)))))
         ((eq tag 'sw-arm)
          (let ((bref (xa-air-v-op-arg2 a)))
            (if (eq (xa-air-v-op-tag bref) 'blk-ref)
              (let ((bid (xa-sb-get-val (xa-air-v-op-arg1 bref) blkidx)))
                (if (null bid)
                  (xa-air-v-term-edges-loop (cdr args) blkidx acc)
-                 (xa-air-v-term-edges-loop (cdr args) blkidx
-                   (cons (list bid (xa-air-v-op-arg2 bref) nil) acc))))
+                 (xa-air-v-term-edges-loop (cdr args) blkidx (cons (list bid (xa-air-v-op-arg2 bref) nil) acc))))
              (xa-air-v-term-edges-loop (cdr args) blkidx acc))))
         (t (xa-air-v-term-edges-loop (cdr args) blkidx acc))))))
 
@@ -2096,8 +1924,7 @@
         (let ((bid (xa-sb-get-val (xa-air-v-op-arg1 a) blkidx)))
           (if (null bid)
             (xa-air-v-inst-handler-edges-args (cdr args) blkidx acc)
-            (xa-air-v-inst-handler-edges-args (cdr args) blkidx
-              (cons (list bid (xa-air-v-op-arg2 a) t) acc))))
+            (xa-air-v-inst-handler-edges-args (cdr args) blkidx (cons (list bid (xa-air-v-op-arg2 a) t) acc))))
         (xa-air-v-inst-handler-edges-args (cdr args) blkidx acc)))))
 
 ;; Scans for the sole catch-enter opcode, collecting handler CFG edges and target IDs.
@@ -2109,8 +1936,7 @@
       (if (equal (if (stringp op) op (str op)) "h.catch.enter")
         (let* ((hes (xa-air-v-inst-handler-edges-args (xa-air-inst-args inst) blkidx nil))
                (ntm (if (pairp hes) (xa-sb-put (car (car hes)) t targets-m) targets-m)))
-          (xa-air-v-catch-edges-insts insts (fx+ i 1) n blkidx
-            (xa-rev-prepend hes acc) ntm))
+          (xa-air-v-catch-edges-insts insts (fx+ i 1) n blkidx (xa-rev-prepend hes acc) ntm))
         (xa-air-v-catch-edges-insts insts (fx+ i 1) n blkidx acc targets-m)))))
 
 ;; Projects an edge list to unique successors in first-seen order, without a map for ordinary branches.
@@ -2130,8 +1956,7 @@
     preds-map
     (let* ((to-b (car tos))
            (cur (xa-sb-get-val to-b preds-map)))
-      (xa-air-v-add-preds from-b (cdr tos)
-        (xa-sb-put to-b (cons from-b cur) preds-map)))))
+      (xa-air-v-add-preds from-b (cdr tos) (xa-sb-put to-b (cons from-b cur) preds-map)))))
 
 ;; Records outgoing edges (from-b arg-ops handler-p) into each target block's incoming-edge list.
 (def xa-air-v-add-in-edges (from-b edges in-edges-map)
@@ -2186,10 +2011,7 @@
 ;; Shares the CFG construction path while eliding the catch-edge rescan for a known catch-free function.
 (def xa-air-v-build-cfg-opts (blocks b nb blkidx edges-m succs-m preds-m in-edges-m htargets-m catch-p)
   (if (fx>= b nb)
-    (list edges-m succs-m
-          (xa-air-v-rev-map-lists 0 nb preds-m)
-          (xa-air-v-rev-map-lists 0 nb in-edges-m)
-          htargets-m)
+    (list edges-m succs-m (xa-air-v-rev-map-lists 0 nb preds-m) (xa-air-v-rev-map-lists 0 nb in-edges-m) htargets-m)
     (let* ((blk (xa-air-v-blk-at blocks b))
            (term (xa-air-blk-term blk))
            (tedges (if (null term) nil (xa-air-v-term-edges-loop (xa-air-term-args term) blkidx nil)))
@@ -2231,17 +2053,13 @@
 
 ;; Maps each reachable block ID to its 0-based RPO index for Cooper-Harvey-Kennedy dominator computation.
 (def xa-air-v-build-rpo-num (rpo idx m)
-  (if (null rpo)
-    m
-    (xa-air-v-build-rpo-num (cdr rpo) (fx+ idx 1) (xa-sb-put (car rpo) idx m))))
+  (if (null rpo) m (xa-air-v-build-rpo-num (cdr rpo) (fx+ idx 1) (xa-sb-put (car rpo) idx m))))
 
 ;; Walks a dominator-tree finger upward along idom links until its RPO index is at or before the target.
 (def- xa-air-v-chk-up (f target idom rpo-num)
   (let ((rf (xa-sb-get-val f rpo-num))
         (rt (xa-sb-get-val target rpo-num)))
-    (if (fx> rf rt)
-      (xa-air-v-chk-up (xa-sb-get-val f idom) target idom rpo-num)
-      f)))
+    (if (fx> rf rt) (xa-air-v-chk-up (xa-sb-get-val f idom) target idom rpo-num) f)))
 
 ;; Computes the nearest common dominator of two blocks using the Cooper-Harvey-Kennedy two-finger algorithm.
 (def- xa-air-v-chk-intersect (b1 b2 idom rpo-num)
@@ -2255,8 +2073,7 @@
 (def- xa-air-v-chk-first-pred (preds idom)
   (cond
     ((null preds) nil)
-    ((not (xa-sb-has-p (car preds) idom))
-     (xa-air-v-chk-first-pred (cdr preds) idom))
+    ((not (xa-sb-has-p (car preds) idom)) (xa-air-v-chk-first-pred (cdr preds) idom))
     (t (cons (car preds) (cdr preds)))))
 
 ;; Intersects all processed predecessors' dominator chains to compute a block's new immediate dominator.
@@ -2267,9 +2084,7 @@
     (let ((p (car preds)))
       (if (not (xa-sb-has-p p idom))
         (xa-air-v-chk-merge-preds (cdr preds) cur-idom idom rpo-num)
-        (xa-air-v-chk-merge-preds (cdr preds)
-          (xa-air-v-chk-intersect p cur-idom idom rpo-num)
-          idom rpo-num)))))
+        (xa-air-v-chk-merge-preds (cdr preds) (xa-air-v-chk-intersect p cur-idom idom rpo-num) idom rpo-num)))))
 
 ;; Runs one iterative Cooper-Harvey-Kennedy pass over RPO blocks, returning updated idom map and changed flag.
 (def- xa-air-v-chk-pass (rpo preds-m idom rpo-num changed)
@@ -2291,9 +2106,7 @@
 ;; Iterates CHK dominator passes until convergence to produce the exact immediate-dominator tree.
 (def xa-air-v-compute-idom-loop (rpo preds-m idom rpo-num)
   (let ((res (xa-air-v-chk-pass rpo preds-m idom rpo-num nil)))
-    (if (null (cdr res))
-      (car res)
-      (xa-air-v-compute-idom-loop rpo preds-m (car res) rpo-num))))
+    (if (null (cdr res)) (car res) (xa-air-v-compute-idom-loop rpo preds-m (car res) rpo-num))))
 
 ;; Populates dominator-tree children adjacency lists `kids[p]` for blocks `k..nb-1` from `idom`.
 (def- xa-air-v-dom-kids (idom (k i64) (nb i64) (kids !vec)) -> !vec
@@ -2306,8 +2119,7 @@
           kids)))))
 
 ;; Prepends dominator-tree child block IDs `cs` onto explicit DFS stack `stk`.
-(def- xa-air-v-dom-dfs-push (cs stk)
-  (if (null cs) stk (xa-air-v-dom-dfs-push (cdr cs) (cons (car cs) stk))))
+(def- xa-air-v-dom-dfs-push (cs stk) (if (null cs) stk (xa-air-v-dom-dfs-push (cdr cs) (cons (car cs) stk))))
 
 ;; Iterative Euler-tour DFS over dominator tree `kids`, filling flat `!i64-vec` entry/exit timestamps `(tin . tout)`.
 (def- xa-air-v-dom-dfs (stk (kids vec) (tin !i64-vec) (tout !i64-vec) (tm i64))
@@ -2316,10 +2128,8 @@
     (let ((x (car stk))
           (rest (cdr stk)))
       (cond
-        ((fx< x 0)
-         (xa-air-v-dom-dfs rest kids tin (i64-vec-set tout (fx- -1 x) tm) tm))
-        ((fx>= (i64-vec-ref tin x) 0)
-         (xa-air-v-dom-dfs rest kids tin tout tm))
+        ((fx< x 0) (xa-air-v-dom-dfs rest kids tin (i64-vec-set tout (fx- -1 x) tm) tm))
+        ((fx>= (i64-vec-ref tin x) 0) (xa-air-v-dom-dfs rest kids tin tout tm))
         (t
          (xa-air-v-dom-dfs
            (xa-air-v-dom-dfs-push (vec-ref kids x) (cons (fx- -1 x) rest))
@@ -2344,12 +2154,7 @@
          (let ((ta (i64-vec-ref tin a))
                (tb (i64-vec-ref tin b)))
            (and (fx>= ta 0) (fx>= tb 0) (fx<= ta tb) (fx< tb (i64-vec-ref tout a)))))))
-    (t
-     (let ((p (xa-sb-get-val b idom)))
-       (cond
-         ((null p) nil)
-         ((fx= p b) nil)
-         (t (xa-air-v-dom-p a p idom)))))))
+    (t (let ((p (xa-sb-get-val b idom))) (cond ((null p) nil) ((fx= p b) nil) (t (xa-air-v-dom-p a p idom)))))))
 
 ;; Verifies that every SSA variable used at (b, idx) is strictly dominated by its defining site.
 (def- xa-air-v-check-var-dom (vars b idx reachable-p valtbl idom fn-name blk-name src errs)
@@ -2364,8 +2169,7 @@
                (def-op (str (nth 5 ve)))
                (ok
                  (cond
-                   ((fx= def-blk b)
-                    (or (fx< def-idx 0) (fx< def-idx idx) (equal def-op "param")))
+                   ((fx= def-blk b) (or (fx< def-idx 0) (fx< def-idx idx) (equal def-op "param")))
                    ((null reachable-p) t)
                    (t (xa-air-v-dom-p def-blk b idom)))))
           (if ok
@@ -2478,8 +2282,7 @@
      (if (xa-air-l-small-sexp-p payload nil 128)
        (cat "QV:" (xa-std-format-sexp payload))
        (cat "QVL:" (number-to-string (vec-len payload)))))
-    ((xa-air-l-small-sexp-p payload nil 128)
-     (cat "QP:" (xa-std-format-sexp payload)))
+    ((xa-air-l-small-sexp-p payload nil 128) (cat "QP:" (xa-std-format-sexp payload)))
     ((symbolp (car payload)) (cat "QPL:S:" (symbol-to-string (car payload))))
     (t "QPL:")))
 
@@ -2525,8 +2328,7 @@
     ((or (equal kind "a64-wfi") (equal kind "a64-dsb-sy") (equal kind "a64-dsb-ish")
          (equal kind "a64-dsb-ishst") (equal kind "a64-isb"))
      '("a64" 0 0 nil))
-    ((or (equal kind "a64-dc-cvac") (equal kind "a64-dc-civac")
-         (equal kind "a64-dc-ivac") (equal kind "a64-ic-ivau"))
+    ((or (equal kind "a64-dc-cvac") (equal kind "a64-dc-civac") (equal kind "a64-dc-ivac") (equal kind "a64-ic-ivau"))
      '("a64" 1 0 nil))
     (t nil)))
 
@@ -2541,8 +2343,7 @@
       (if (fx= ua ub) (xa-air-ascii-eq-ci-loop a b (fx+ i 1) n) nil))))
 
 ;; True when string `a` equals ASCII uppercase string `b` case-insensitively.
-(def- xa-air-ascii-eq-ci (a b)
-  (and (stringp a) (fx= (len a) (len b)) (xa-air-ascii-eq-ci-loop a b 0 (len b))))
+(def- xa-air-ascii-eq-ci (a b) (and (stringp a) (fx= (len a) (len b)) (xa-air-ascii-eq-ci-loop a b 0 (len b))))
 
 ;; Returns `(enc15 access)` (`"ro"`, `"wo"`, or `"rw"`) for an allowlisted AArch64 system register, or nil.
 (def xa-air-a64-sysreg-info (name)
@@ -2618,13 +2419,11 @@
              (e4 (xa-air-v-check-isa-dsts dsts fn-name blk-name src e3))
              (sa (xa-air-v-get-attr attrs "sysreg")))
         (if (null sdir)
-          (if (null sa) e4
-            (xa-air-v-push-err e4 fn-name blk-name src (cat "l.isa unexpected sysreg attr for " kind)))
+          (if (null sa) e4 (xa-air-v-push-err e4 fn-name blk-name src (cat "l.isa unexpected sysreg attr for " kind)))
           (let* ((sname (if (and (not (null sa)) (stringp (cdr sa))) (cdr sa) nil))
                  (sinfo (if (null sname) nil (xa-air-a64-sysreg-info sname))))
             (cond
-              ((null sinfo)
-               (xa-air-v-push-err e4 fn-name blk-name src "l.isa unknown or disallowed AArch64 sysreg"))
+              ((null sinfo) (xa-air-v-push-err e4 fn-name blk-name src "l.isa unknown or disallowed AArch64 sysreg"))
               ((and (equal sdir "r") (equal (nth 1 sinfo) "wo"))
                (xa-air-v-push-err e4 fn-name blk-name src (cat "l.isa cannot read write-only sysreg " sname)))
               ((and (equal sdir "w") (equal (nth 1 sinfo) "ro"))
@@ -2643,8 +2442,7 @@
     (t (xa-air-v-bs-zero-loop bs (fx+ i 1) nw))))
 
 ;; True when bitset `bs` (single `i64` for `nw = 1`, else `i64-vec` of `nw` words) is empty.
-(def- xa-air-v-bs-empty-p (bs (nw i64)) -> bool
-  (if (fx= nw 1) (fx= bs 0) (xa-air-v-bs-zero-loop bs 0 nw)))
+(def- xa-air-v-bs-empty-p (bs (nw i64)) -> bool (if (fx= nw 1) (fx= bs 0) (xa-air-v-bs-zero-loop bs 0 nw)))
 
 ;; True when bit `bit` is set in bitset `bs`.
 (def- xa-air-v-bs-has-p (bs (bit i64) (nw i64)) -> bool
@@ -2841,8 +2639,7 @@
            (sp-p (xa-air-v-is-safepoint-p inst fn-map priv-p))
            (is-call (xa-air-v-any-call-op-p opstr))
            (callee-known (and sp-p is-call (or (equal opstr "call") (equal opstr "call.u"))
-                              (let ((cn (xa-air-v-callee-name args)))
-                                (and (not (null cn)) (xa-sb-has-p cn fn-map)))))
+                              (let ((cn (xa-air-v-callee-name args))) (and (not (null cn)) (xa-sb-has-p cn fn-map)))))
            (e2 (if (and emit-p sp-p is-call (null callee-known) (not d-empty))
                  (xa-air-v-p1-bs-chk-call ivars defd pmap nw opstr (vec-ref ctx 8) blk-name (xa-air-inst-src inst) e1)
                  e1))
@@ -2985,9 +2782,7 @@
           (xa-air-v-p1-bs-emit blocks (fx+ b 1) nb rpo-num din pin seen ctx e3))))))
 
 ;; Builds an `n`-element list repeating `v`, tail-recursively.
-(def- xa-air-rep-val ((n i64) v acc) -> list
-  (if (fx<= n 0) acc (xa-air-rep-val (fx- n 1) v (cons v acc))))
+(def- xa-air-rep-val ((n i64) v acc) -> list (if (fx<= n 0) acc (xa-air-rep-val (fx- n 1) v (cons v acc))))
 
 ;; Allocates a fresh unique `n`-element vector filled with `v` (Stage-0 safe alternative to `vec-make`).
-(def xa-air-mk-vec-fill ((n i64) v) -> !vec
-  (apply vec (xa-air-rep-val n v nil)))
+(def xa-air-mk-vec-fill ((n i64) v) -> !vec (apply vec (xa-air-rep-val n v nil)))

@@ -18,32 +18,17 @@
       (cond
         ((and (pairp x) (symbolp (car x)))
          (let ((hs (string-downcase (str (car x)))))
-           (if (or (equal hs "vec")
-                 (equal hs "list")
-                 (equal hs "pvec")
-                 (equal hs "map")
-                 (equal hs "pair")
-                 (equal hs "!vec")
-                 (equal hs "!map")
-                 (equal hs "fn")
-                 (equal hs "values")
-                 (equal hs "?")
-                 (equal hs "tuple")
-                 (equal hs "pid")
-                 (equal hs "or")
-                 (equal hs "record")
-                 (equal hs "!record")
-                 (xa-vecn-packed-head-p hs)
-                 (equal hs "future"))
+           (if (or (equal hs "vec") (equal hs "list") (equal hs "pvec") (equal hs "map") (equal hs "pair")
+                 (equal hs "!vec") (equal hs "!map") (equal hs "fn") (equal hs "values") (equal hs "?")
+                 (equal hs "tuple") (equal hs "pid") (equal hs "or") (equal hs "record") (equal hs "!record")
+                 (xa-vecn-packed-head-p hs) (equal hs "future"))
              t
              (xa-raw-type-has-param-loop (xa-ffi-push-any (cdr x) rem)))))
-        ((pairp x)
-         (xa-raw-type-has-param-loop (cons (car x) (cons (cdr x) rem))))
+        ((pairp x) (xa-raw-type-has-param-loop (cons (car x) (cons (cdr x) rem))))
         (t (xa-raw-type-has-param-loop rem))))))
 
 ;; Predicate checking whether a single raw type expression mentions a parameterized container type.
-(def- xa-raw-type-has-param-p (rawt)
-  (xa-raw-type-has-param-loop (list rawt)))
+(def- xa-raw-type-has-param-p (rawt) (xa-raw-type-has-param-loop (list rawt)))
 
 ;; Checks whether any ADT variant's raw field type list uses a parameterized container type.
 (def- xa-raw-data-vars-has-param-p (rawvars)
@@ -112,8 +97,7 @@
 (def xa-data-vars-raw-types (rawvars acc)
   (if (null rawvars)
     acc
-    (xa-data-vars-raw-types (cdr rawvars)
-      (if (pairp (car rawvars)) (xa-rev-prepend (cdr (car rawvars)) acc) acc))))
+    (xa-data-vars-raw-types (cdr rawvars) (if (pairp (car rawvars)) (xa-rev-prepend (cdr (car rawvars)) acc) acc))))
 
 ;; Registers a `__xa_data_meta` ADT into `stypes` (data record, negative-arity struct entry, variant tags,
 ;; and generic metadata).
@@ -165,8 +149,7 @@
             (xa-scan-pre-has-typed-p (xa-rev-prepend e rem))
             (let ((hn (xa-bi-name (str hd))))
               (cond
-                ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
-                 (xa-scan-pre-has-typed-p rem))
+                ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (xa-scan-pre-has-typed-p rem))
                 ((xa-rec-kw-put-p hn args) t)
                 ((and (equal hn "lambda") (pairp args))
                  (let ((lh (xa-parse-lambda-hdr args)))
@@ -186,12 +169,8 @@
     (cons nil rem)
     (let ((a (car args))
           (tl (cdr args)))
-      (if (if stop-t
-            (and (equal a 't) (null (xa-sb-has-p "t" lex)))
-            (null a))
-        (if (and (pairp tl) (xa-asm-proper-list-p tl) (xa-scan-pre-has-typed-p tl))
-          (cons t nil)
-          (cons nil rem))
+      (if (if stop-t (and (equal a 't) (null (xa-sb-has-p "t" lex))) (null a))
+        (if (and (pairp tl) (xa-asm-proper-list-p tl) (xa-scan-pre-has-typed-p tl)) (cons t nil) (cons nil rem))
         (xa-scan-pre-ho-sc tl lex stop-t (cons (cons a lex) rem))))))
 
 ;; Explicit-stack scan classifying user higher-order constructs: `3` for typed lambda/mv-let, `2` for strong HO,
@@ -212,18 +191,15 @@
           (if (null (symbolp hd))
             (let ((nb
                     (cond
-                      ((and (pairp hd) (symbolp (car hd)) (equal (str (car hd)) "lambda"))
-                       (if (< best 2) 2 best))
+                      ((and (pairp hd) (symbolp (car hd)) (equal (str (car hd)) "lambda")) (if (< best 2) 2 best))
                       ((< best 1) 1)
                       (t best))))
               (xa-scan-pre-ho-loop (cons (cons hd lex) (xa-nt-gref-push-pol args lex rem)) nb refp))
             (let ((hn (xa-bi-name (str hd))))
               (cond
-                ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
-                 (xa-scan-pre-ho-loop rem best refp))
+                ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (xa-scan-pre-ho-loop rem best refp))
                 ((xa-rec-kw-put-p hn args) 3)
-                ((equal hn "xa-try")
-                 (if (xa-scan-pre-has-typed-p args) 3 (xa-scan-pre-ho-loop rem best refp)))
+                ((equal hn "xa-try") (if (xa-scan-pre-has-typed-p args) 3 (xa-scan-pre-ho-loop rem best refp)))
                 ((or (equal hn "funcall") (equal hn "pfold") (equal hn "pmap") (equal hn "pmap-vec") (equal hn "map-fold"))
                  (xa-scan-pre-ho-loop (xa-nt-gref-push-pol args lex rem) (if (< best 2) 2 best) refp))
                 ((not (null (xa-sb-has-p (str hd) lex)))
@@ -235,11 +211,7 @@
                       (or (null (car args)) (and (equal (car args) 't) (null (xa-sb-has-p "t" lex)))))
                  (let* ((has-els (pairp (cdr (cdr args))))
                         (live (if (null (car args)) (if has-els (nth 2 args) nil) (nth 1 args)))
-                        (dead
-                          (cond
-                            ((null (car args)) (nth 1 args))
-                            (has-els (nth 2 args))
-                            (t nil)))
+                        (dead (cond ((null (car args)) (nth 1 args)) (has-els (nth 2 args)) (t nil)))
                         (has-dead (if (null (car args)) t has-els))
                         (nb (if (and (null has-els) (< best 1)) 1 best)))
                    (if (and has-dead (xa-scan-pre-has-typed-p (list dead)))
@@ -261,8 +233,7 @@
                    (xa-scan-pre-ho-let (car args) (equal hn "let*") lex lex (cdr args) rem best refp)))
                 ((equal hn "mv-let")
                  (cond
-                   ((or (null (pairp args)) (null (pairp (cdr args))))
-                    (xa-scan-pre-ho-loop rem best refp))
+                   ((or (null (pairp args)) (null (pairp (cdr args)))) (xa-scan-pre-ho-loop rem best refp))
                    ((xa-pure-typed-binder-p (car args)) 3)
                    (t
                     (let ((nlex (xa-scan-pre-add-syms (car args) lex)))
@@ -271,8 +242,7 @@
                  (if (null (pairp args))
                    (xa-scan-pre-ho-loop rem best refp)
                    (xa-scan-pre-ho-loop (cons (cons (car args) lex) (xa-scan-pre-push-case (cdr args) lex rem)) best refp)))
-                ((equal hn "cond")
-                 (xa-scan-pre-ho-loop (xa-scan-pre-push-cond args lex rem) best refp))
+                ((equal hn "cond") (xa-scan-pre-ho-loop (xa-scan-pre-push-cond args lex rem) best refp))
                 ((and (equal hn "if") (pairp args) (pairp (cdr args)) (null (cdr (cdr args))))
                  (xa-scan-pre-ho-loop (xa-nt-gref-push-pol args lex rem) (if (< best 1) 1 best) refp))
                 ((equal hn "__xa_uniq")
@@ -283,8 +253,7 @@
                  (if (pairp (cdr args))
                    (xa-scan-pre-ho-loop (cons (cons (nth 1 args) lex) rem) best refp)
                    (xa-scan-pre-ho-loop rem best refp)))
-                (t
-                 (xa-scan-pre-ho-loop (xa-nt-gref-push-pol args lex rem) best refp))))))))))
+                (t (xa-scan-pre-ho-loop (xa-nt-gref-push-pol args lex rem) best refp))))))))))
 
 ;; Adds bare or typed parameter names into an AVL lexical set for `xa-scan-pre-ho-loop`.
 (def- xa-scan-pre-add-syms (ps lex)
@@ -325,9 +294,7 @@
     stk
     (let ((p (car ps)))
       (xa-scan-pre-push-param-preds (cdr ps) lex
-        (if (and (pairp p) (pairp (cdr p)) (pairp (cdr (cdr p))))
-          (cons (cons (nth 2 p) lex) stk)
-          stk)))))
+        (if (and (pairp p) (pairp (cdr p)) (pairp (cdr (cdr p)))) (cons (cons (nth 2 p) lex) stk) stk)))))
 
 ;; Pushes an inline return refinement predicate `(T pred)` under `lex` + `result` onto `stk`.
 (def- xa-scan-pre-push-ret-pred (hdr sig st lex stk)
@@ -336,9 +303,7 @@
     (let* ((tps (if (pairp hdr) (nth 2 (xa-parse-fn-hdr hdr "Function error")) nil))
            (tpset (if (null tps) nil (xa-str-list-to-avl tps nil)))
            (sp (xa-split-ret-refinement-tp (nth 1 sig) st t tpset)))
-      (if (null (cdr sp))
-        stk
-        (cons (cons (cdr sp) (xa-avl-put "result" t lex)) stk)))))
+      (if (null (cdr sp)) stk (cons (cons (cdr sp) (xa-avl-put "result" t lex)) stk)))))
 
 ;; Classifies higher-order constructs inside a `defun`/`defun-local` body and (when `ccp` holds) its inline refinements.
 (def- xa-scan-pre-defun-ho-in (f st ccp)
@@ -395,9 +360,7 @@
 
 ;; Counts the total compiler-generated `defun`s emitted after a `__xa_data_meta` (type predicate plus per-variant ctors/preds/accessors).
 (def- xa-data-genfn-count (vmeta acc)
-  (if (null vmeta)
-    acc
-    (xa-data-genfn-count (cdr vmeta) (+ acc (+ 2 (xa-list-len (nth 2 (car vmeta))))))))
+  (if (null vmeta) acc (xa-data-genfn-count (cdr vmeta) (+ acc (+ 2 (xa-list-len (nth 2 (car vmeta))))))))
 
 ;; Tail-recursive pre-pass registering `__xa_struct_meta`/`__xa_data_meta`/`__xa_type_meta`, tracking stdlib/generated defs
 ;; under `--strict-types`, and setting `" ?has_gen"` / `" ?has_let_ann"` / `" ?has_ho"` / `" ?has_ho_strong"`.
@@ -407,10 +370,8 @@
     (let* ((f0 (car forms))
            (f (if (and (pairp f0) (equal (car f0) '__xa_mod_top) (pairp (cdr (cdr f0)))) (nth 2 f0) f0)))
       (cond
-        ((and (pairp f) (equal (car f) '__xa_std_begin))
-         (xa-scan-pre-metas-loop (cdr forms) mod t 0 strict-p))
-        ((and (pairp f) (equal (car f) '__xa_std_end))
-         (xa-scan-pre-metas-loop (cdr forms) mod nil 0 strict-p))
+        ((and (pairp f) (equal (car f) '__xa_std_begin)) (xa-scan-pre-metas-loop (cdr forms) mod t 0 strict-p))
+        ((and (pairp f) (equal (car f) '__xa_std_end)) (xa-scan-pre-metas-loop (cdr forms) mod nil 0 strict-p))
         ((and (pairp f) (equal (car f) '__xa_type_meta))
          (let ((m1 (if (and strict-p (null instd) (pairp (cdr (cdr (cdr (cdr f))))))
                      (xa-scan-pre-st-cons " ?user_taliases" (cons (nth 1 f) (nth 4 f)) mod)
@@ -453,8 +414,7 @@
                 (hasg (and (not (null st)) (xa-sb-has-p " ?has_gen" st)))
                 (hasla (and (not (null st)) (xa-sb-has-p " ?has_let_ann" st))))
            (cond
-             ((and hasg hasla)
-              (xa-scan-pre-metas-loop (cdr forms) mod1 instd ngl strict-p))
+             ((and hasg hasla) (xa-scan-pre-metas-loop (cdr forms) mod1 instd ngl strict-p))
              ((and (null hasg) (xa-scan-pre-defun-has-param-p f st))
               (let* ((mod2 (xa-scan-pre-mark-gen mod1))
                      (mod3 (if (and (null instd) (null hasla)
@@ -506,13 +466,11 @@
     (xa-cflags-keep11
      (cond
       ((not (null acr))
-       (list (xa-nth-safe 0 cf) (xa-nth-safe 1 cf) (xa-nth-safe 2 cf) (xa-nth-safe 3 cf)
-             (xa-nth-safe 4 cf) (xa-nth-safe 5 cf) (xa-nth-safe 6 cf) (xa-nth-safe 7 cf)
-             nil mt acr))
+       (list (xa-nth-safe 0 cf) (xa-nth-safe 1 cf) (xa-nth-safe 2 cf) (xa-nth-safe 3 cf) (xa-nth-safe 4 cf)
+             (xa-nth-safe 5 cf) (xa-nth-safe 6 cf) (xa-nth-safe 7 cf) nil mt acr))
       ((not (null mt))
-       (list (xa-nth-safe 0 cf) (xa-nth-safe 1 cf) (xa-nth-safe 2 cf) (xa-nth-safe 3 cf)
-             (xa-nth-safe 4 cf) (xa-nth-safe 5 cf) (xa-nth-safe 6 cf) (xa-nth-safe 7 cf)
-             nil mt))
+       (list (xa-nth-safe 0 cf) (xa-nth-safe 1 cf) (xa-nth-safe 2 cf) (xa-nth-safe 3 cf) (xa-nth-safe 4 cf)
+             (xa-nth-safe 5 cf) (xa-nth-safe 6 cf) (xa-nth-safe 7 cf) nil mt))
       (t
        (list (xa-nth-safe 0 cf) (xa-nth-safe 1 cf) (xa-nth-safe 2 cf) (xa-nth-safe 3 cf)
              (xa-nth-safe 4 cf) (xa-nth-safe 5 cf) (xa-nth-safe 6 cf) (xa-nth-safe 7 cf))))
@@ -527,14 +485,12 @@
     (xa-scan-top-raw xforms (xa-scan-pre-metas xforms mod))))
 
 ;; Whole-program compiler scan entry point expanding modules/macros and building the `xa-cmod` symbol/function tables.
-(def xa-scan-top-loop (forms mod)
-  (xa-scan-top-loop-if forms mod nil))
+(def xa-scan-top-loop (forms mod) (xa-scan-top-loop-if forms mod nil))
 
 ;; Fast entry when FORMS is already the exact output of xa-prep-forms-opts /
 ;; xa-prep-forms-with (pure-syntax, nested-modimp,
 ;; module expansion, and macro expansion have already run).
-(def xa-scan-top-loop-pre (forms mod)
-  (xa-scan-top-raw forms (xa-scan-pre-metas forms mod)))
+(def xa-scan-top-loop-pre (forms mod) (xa-scan-top-raw forms (xa-scan-pre-metas forms mod)))
 
 ;; Walks already-expanded top-level forms to register functions, exports, FFI declarations, and top-level expressions in `xa-cmod`.
 (def xa-scan-top-raw (forms mod)
@@ -542,9 +498,7 @@
     (let* ((v (cdr (cdr (cdr mod))))
            (ffi0 (xa-cmod-ffi mod))
            (mod0 (xa-cmod-with-v mod (put (put (put v 1 (reverse (at v 1))) 4 (reverse (at v 4))) 16 (reverse (at v 16)))))
-           (mod1 (if (pairp ffi0)
-                   (xa-cmod-set-ffi mod0 (cons (reverse (car ffi0)) (reverse (cdr ffi0))))
-                   mod0)))
+           (mod1 (if (pairp ffi0) (xa-cmod-set-ffi mod0 (cons (reverse (car ffi0)) (reverse (cdr ffi0)))) mod0)))
       (xa-scan-finish-pending-contracts mod1))
     (let ((rw (xa-scan-cb-rewrite-top (car forms))))
       (if (not (null (cdr rw)))
@@ -554,19 +508,13 @@
       (cond
         ((and (pairp f) (or (equal (car f) '__xa_struct_meta) (equal (car f) '__xa_type_meta) (equal (car f) '__xa_mod_priv_meta) (equal (car f) '__xa_std_begin) (equal (car f) '__xa_std_end) (equal (car f) '__xa_newtype_meta)))
          (xa-scan-top-raw rem mod))
-        ((and (pairp f) (equal (car f) '__xa_data_meta))
-         (xa-scan-top-raw rem mod))
-        ((and (pairp f) (equal (car f) '__xa_mod_top))
-         (xa-scan-top-raw (cons (nth 2 f) rem) mod))
+        ((and (pairp f) (equal (car f) '__xa_data_meta)) (xa-scan-top-raw rem mod))
+        ((and (pairp f) (equal (car f) '__xa_mod_top)) (xa-scan-top-raw (cons (nth 2 f) rem) mod))
         ((and (pairp f) (equal (car f) 'defun)) (xa-scan-defun f nil rem mod))
-        ((and (pairp f) (equal (car f) 'defun-local))
-         (xa-scan-defun f t rem mod))
-        ((and (pairp f) (equal (car f) 'export))
-         (xa-scan-export (cdr f) rem mod))
-        ((and (pairp f) (equal (car f) 'extern-c))
-         (xa-scan-extern-c f rem mod))
-        ((and (pairp f) (equal (car f) 'export-c))
-         (xa-scan-export-c f rem mod))
+        ((and (pairp f) (equal (car f) 'defun-local)) (xa-scan-defun f t rem mod))
+        ((and (pairp f) (equal (car f) 'export)) (xa-scan-export (cdr f) rem mod))
+        ((and (pairp f) (equal (car f) 'extern-c)) (xa-scan-extern-c f rem mod))
+        ((and (pairp f) (equal (car f) 'export-c)) (xa-scan-export-c f rem mod))
         ((and (pairp f) (equal (car f) 'defvar)) (xa-scan-defvar f rem mod))
         (t
          (let* ((f1 (xa-ref-lower-asserts f (xa-cmod-contracts-p mod)))
@@ -707,9 +655,7 @@
     (let ((p (car ps)))
       (cond
         ((pairp p)
-         (if (or (null (xa-asm-proper-list-p p))
-               (null (symbolp (car p)))
-               (null (pairp (cdr p))))
+         (if (or (null (xa-asm-proper-list-p p)) (null (symbolp (car p))) (null (pairp (cdr p))))
            (error "Invalid parameter specification")
            (let* ((nm (car p))
                   (rawt (nth 1 p))
@@ -734,8 +680,7 @@
          (ft (if (null tt) nil (car tt)))
          (st (if (null tt) nil (car (cdr tt)))))
     (cond
-      ((or hastyp (not (equal rtype 0)))
-       (xa-cmod-set-typtbl mod (list (xa-sb-put fname (cons ptypes rtype) ft) st)))
+      ((or hastyp (not (equal rtype 0))) (xa-cmod-set-typtbl mod (list (xa-sb-put fname (cons ptypes rtype) ft) st)))
       ((and (not (null ft)) (not (null (xa-sb-get fname ft))))
        (xa-cmod-set-typtbl mod (list (xa-sb-put fname (cons ptypes 0) ft) st)))
       (t mod))))
@@ -765,8 +710,7 @@
 ;; True when a module's struct table may hold a `" ?rest:<name>"` entry: the scanner recorded a variadic
 ;; definition (`" ?has_rest"`) or an imported variadic sibling was registered (`" ?rest_ext"`). Without either,
 ;; the `&rest` lookups are skipped, so a module without `&rest` builds no `" ?rest:"` key strings at all.
-(def xa-rest-any-p (st)
-  (or (xa-sb-has-p " ?has_rest" st) (xa-sb-has-p " ?rest_ext" st)))
+(def xa-rest-any-p (st) (or (xa-sb-has-p " ?has_rest" st) (xa-sb-has-p " ?rest_ext" st)))
 
 ;; Records un-erased raw parameter/return types under `" ?gfn:<name>"` when the module defines generic structs, ADTs, or functions.
 (def- xa-scan-record-raw-fntype (fname rawptypes rawrtype hasret mod)
@@ -819,8 +763,7 @@
 
 ;; The inferred type describes the primary value independently of its arity.
 ;; Returns the declared multi-value return count for a function from `cflags` slot 5, or nil if single/undeclared.
-(def xa-cmod-declared-retcnt (fname mod)
-  (xa-sb-get-val fname (xa-nth-safe 5 (xa-cmod-cflags mod))))
+(def xa-cmod-declared-retcnt (fname mod) (xa-sb-get-val fname (xa-nth-safe 5 (xa-cmod-cflags mod))))
 
 ;; Explicit-stack validator checking that every `(fn (A ...) R eff)` and effect-list type argument inside `stk`
 ;; only references effect variables declared in `effset`.
@@ -868,8 +811,7 @@
   (let* ((tt (xa-cmod-typtbl mod))
          (ft (if (null tt) nil (car tt))))
     (->> (if (null tt) nil (car (cdr tt)))
-      (xa-sb-put (cat " ?ffi_raw:" fname)
-        (cons rawptypes (if hasret rawrtype nil)))
+      (xa-sb-put (cat " ?ffi_raw:" fname) (cons rawptypes (if hasret rawrtype nil)))
       (list ft)
       (xa-cmod-set-typtbl mod))))
 
@@ -950,10 +892,7 @@
                (decl (xa-sb-get-val fname declarations))
                (inf-rc (xa-air-l-retcnt-capacity
                          (xa-air-l-infer-fn-retcnt real-body (xa-be-leaf-sp-ty-list params nil) counts)))
-               (retcnt (cond
-                         ((equal decl 1) 1)
-                         ((and (not (null decl)) (fx> decl inf-rc)) decl)
-                         (t inf-rc)))
+               (retcnt (cond ((equal decl 1) 1) ((and (not (null decl)) (fx> decl inf-rc)) decl) (t inf-rc)))
                (enss (nth 1 spec))
                (results (xa-contract-result-names (if (fx> retcnt 8) 8 retcnt) 0 nil))
                (copies (xa-cc-copy-binds fname params (nth 3 spec) enss real-body results state))
@@ -1071,8 +1010,7 @@
          (hascon (or (not (null reqs)) (not (null enss)) (not (null decs))))
          (decl-rc (if (car sig) (xa-air-l-ret-count-from-type rawret) nil))
          (puniq (if (cdr pu) (car pu) nil))
-         (defer-ens (and (xa-cmod-contracts-p mod) (not (null enss))
-                      (or puniq (not (equal decl-rc 1)))))
+         (defer-ens (and (xa-cmod-contracts-p mod) (not (null enss)) (or puniq (not (equal decl-rc 1)))))
          (body (if (and (xa-cmod-contracts-p mod) hascon (null defer-ens))
                  (xa-wrap-contracts-mv-uq fname reqs enss decs real-body 1 nil runiq)
                  real-body))
@@ -1106,51 +1044,32 @@
              (rec (list fid arity params body))
              (v2 (cdr (cdr (cdr mod2))))
              (nfuns (xa-sb-put fname rec (at v2 0))))
-        (->> 1
-          (at v2)
-          (cons fname)
-          (put (put v2 0 nfuns) 1)
-          (xa-cmod-with-v mod2)
-          (xa-scan-top-raw rem))))))
+        (->> 1 (at v2) (cons fname) (put (put v2 0 nfuns) 1) (xa-cmod-with-v mod2) (xa-scan-top-raw rem))))))
 
 ;; Updates the module's local-function visibility table (`xcmlocals`) for `defun` vs `defun-local`.
-(def- xa-scan-defun-locflag (fname isloc locs)
-  (if isloc (xa-sb-put fname t locs) (xa-sb-put fname nil locs)))
+(def- xa-scan-defun-locflag (fname isloc locs) (if isloc (xa-sb-put fname t locs) (xa-sb-put fname nil locs)))
 
 ;; Updates an already-registered function's arity, params, and body in place while preserving its assigned function id.
 (def- xa-scan-defun-update (fname oldrec arity params body rem mod)
   (let* ((fid (car oldrec))
          (rec (list fid arity params body))
          (v (cdr (cdr (cdr mod)))))
-    (->> 0
-      (at v)
-      (xa-sb-put fname rec)
-      (put v 0)
-      (xa-cmod-with-v mod)
-      (xa-scan-top-raw rem))))
+    (->> 0 (at v) (xa-sb-put fname rec) (put v 0) (xa-cmod-with-v mod) (xa-scan-top-raw rem))))
 
 ;; Rejects `defvar` during top-level scanning because Alien enforces strict purity.
-(def- xa-scan-defvar (f rem mod)
-  (error "Pure error: Alien is strictly pure; defvar is not supported"))
+(def- xa-scan-defvar (f rem mod) (error "Pure error: Alien is strictly pure; defvar is not supported"))
 
 ;; Inserts a list of symbols (by string name) into a lexical-binding AVL set.
 (def xa-sym-set-add-list (syms set)
-  (if (null syms)
-    set
-    (let ((nm (str (car syms))))
-      (xa-sym-set-add-list (cdr syms) (xa-avl-put nm t set)))))
+  (if (null syms) set (let ((nm (str (car syms)))) (xa-sym-set-add-list (cdr syms) (xa-avl-put nm t set)))))
 
 ;; Extracts the ordered list of variable symbols from a `let`/`let*` binding list.
 (def xa-let-bind-names (bnds acc)
-  (if (null bnds)
-    (reverse acc)
-    (let ((b (car bnds))) (xa-let-bind-names (cdr bnds) (cons (car b) acc)))))
+  (if (null bnds) (reverse acc) (let ((b (car bnds))) (xa-let-bind-names (cdr bnds) (cons (car b) acc)))))
 
 ;; Pushes expressions paired with their active lexical bound-var set onto an explicit analysis stack.
 (def xa-push-exprs-with (bnd stk xs)
-  (if (null xs)
-    stk
-    (let ((item (cons (car xs) bnd))) (xa-push-exprs-with bnd (cons item stk) (cdr xs)))))
+  (if (null xs) stk (let ((item (cons (car xs) bnd))) (xa-push-exprs-with bnd (cons item stk) (cdr xs)))))
 
 ;; Pushes `let` initializer RHS expressions paired with the outer lexical scope onto an analysis stack.
 (def xa-push-let-rhss (bnds bnd stk)
@@ -1171,12 +1090,7 @@
 
 ;; Pushes all test and body expressions of `cond` clauses onto an analysis stack under `bnd`.
 (def xa-push-cond-clauses (cls bnd stk)
-  (if (null cls)
-    stk
-    (->> cls
-      car
-      (xa-push-exprs-with bnd stk)
-      (xa-push-cond-clauses (cdr cls) bnd))))
+  (if (null cls) stk (->> cls car (xa-push-exprs-with bnd stk) (xa-push-cond-clauses (cdr cls) bnd))))
 
 ;; Explicit-stack free-variable collector returning `(free-set . ordered-free-names)` for closure capture analysis.
 (def xa-free-vars-loop (stk outer fset forder)
@@ -1187,8 +1101,7 @@
            (expr (car top))
            (bnd (cdr top)))
       (cond
-        ((symbolp expr)
-         (xa-free-var-sym (str expr) bnd rem outer fset forder))
+        ((symbolp expr) (xa-free-var-sym (str expr) bnd rem outer fset forder))
         ((null (pairp expr)) (xa-free-vars-loop rem outer fset forder))
         (t
          (let* ((hd (car expr))
@@ -1201,55 +1114,32 @@
 ;; Records a symbol as free if unbound locally (ignoring unshadowed `t`/`nil` constants) and not yet collected.
 (def- xa-free-var-sym (nm bnd rem outer fset forder)
   (cond
-    ((null (null (xa-sb-has-p nm bnd)))
-     (xa-free-vars-loop rem outer fset forder))
+    ((null (null (xa-sb-has-p nm bnd))) (xa-free-vars-loop rem outer fset forder))
     ((and (or (equal nm "t") (equal nm "nil")) (null (xa-sb-has-p nm outer)))
      (xa-free-vars-loop rem outer fset forder))
-    ((null (null (xa-sb-has-p nm fset)))
-     (xa-free-vars-loop rem outer fset forder))
-    (t
-     (let ((nfset (xa-avl-put nm t fset)))
-       (xa-free-vars-loop rem outer nfset (cons nm forder))))))
+    ((null (null (xa-sb-has-p nm fset))) (xa-free-vars-loop rem outer fset forder))
+    (t (let ((nfset (xa-avl-put nm t fset))) (xa-free-vars-loop rem outer nfset (cons nm forder))))))
 
 ;; Pushes `case` clause bodies onto the free-variable analysis stack while skipping literal keys.
 (def xa-push-case-clauses (cls bnd stk)
-  (if (null cls)
-    stk
-    (->> cls
-      car
-      cdr
-      (xa-push-exprs-with bnd stk)
-      (xa-push-case-clauses (cdr cls) bnd))))
+  (if (null cls) stk (->> cls car cdr (xa-push-exprs-with bnd stk) (xa-push-case-clauses (cdr cls) bnd))))
 
 ;; Special-form dispatcher for explicit-stack free-variable analysis across `let*`, `mv-let`, `lambda`,
 ;; `case`, and calls.
 (def- xa-free-var-form (hname args bnd rem outer fset forder)
   (cond
-    ((or (equal hname "quote") (equal hname "__xa_vec_lit"))
-     (xa-free-vars-loop rem outer fset forder))
+    ((or (equal hname "quote") (equal hname "__xa_vec_lit")) (xa-free-vars-loop rem outer fset forder))
     ((equal hname "let") (xa-free-var-let args bnd rem outer fset forder))
-    ((equal hname "let*")
-     (xa-free-var-letstar args bnd rem outer fset forder))
-    ((equal hname "mv-let")
-     (xa-free-var-mvlet args bnd rem outer fset forder))
-    ((equal hname "lambda")
-     (xa-free-var-lambda args bnd rem outer fset forder))
-    ((equal hname "cond")
-     (xa-free-vars-loop (xa-push-cond-clauses args bnd rem) outer fset forder))
+    ((equal hname "let*") (xa-free-var-letstar args bnd rem outer fset forder))
+    ((equal hname "mv-let") (xa-free-var-mvlet args bnd rem outer fset forder))
+    ((equal hname "lambda") (xa-free-var-lambda args bnd rem outer fset forder))
+    ((equal hname "cond") (xa-free-vars-loop (xa-push-cond-clauses args bnd rem) outer fset forder))
     ((equal hname "case") (xa-free-var-case args bnd rem outer fset forder))
-    ((equal hname "__xa_setq")
-     (xa-free-var-setq args bnd rem outer fset forder))
+    ((equal hname "__xa_setq") (xa-free-var-setq args bnd rem outer fset forder))
     ((equal hname "__xa_uniq")
      (xa-free-vars-loop (xa-push-exprs-with bnd rem (if (pairp (cdr args)) (list (nth 1 args)) nil)) outer fset forder))
-    ((or (equal hname "if")
-       (equal hname "and")
-       (equal hname "or")
-       (equal hname "progn")
-       (equal hname "__xa_while")
-       (equal hname "catch-return")
-       (equal hname "return-val")
-       (equal hname "values")
-       (equal hname "with-arena"))
+    ((or (equal hname "if") (equal hname "and") (equal hname "or") (equal hname "progn") (equal hname "__xa_while")
+       (equal hname "catch-return") (equal hname "return-val") (equal hname "values") (equal hname "with-arena"))
      (xa-free-vars-loop (xa-push-exprs-with bnd rem args) outer fset forder))
     (t
      (let* ((s1 (xa-push-exprs-with bnd rem args))
@@ -1394,9 +1284,7 @@
 
 ;; Pushes all binding RHS expressions of a well-formed `let` onto a flat analysis stack.
 (def xa-push-mc-rhss (bnds stk)
-  (if (null bnds)
-    stk
-    (let ((b (car bnds))) (xa-push-mc-rhss (cdr bnds) (cons (nth 1 b) stk)))))
+  (if (null bnds) stk (let ((b (car bnds))) (xa-push-mc-rhss (cdr bnds) (cons (nth 1 b) stk)))))
 
 ;; Malformed-tolerant helper pushing binding RHSs of `(var init)` pairs onto a flat analysis stack.
 (def xa-push-mc-rhss-safe (bnds stk)
@@ -1429,9 +1317,7 @@
     acc
     (let* ((tr (car stk))
            (rem (cdr stk)))
-      (if (null tr)
-        (xa-avl-keys-stk rem acc)
-        (xa-avl-keys-stk rem (xa-rev-prepend (map-keys tr) acc))))))
+      (if (null tr) (xa-avl-keys-stk rem acc) (xa-avl-keys-stk rem (xa-rev-prepend (map-keys tr) acc))))))
 
 ;; Analyzes a function body for mutations and captures, rejecting any mutated-and-captured variable
 ;; (`TAG_CELL` forbidden).
@@ -1444,9 +1330,7 @@
       (list nil cset mset)
       (let* ((ckeys (map-keys cset))
              (boxed (xa-intersect-sets ckeys mset nil)))
-        (if (null boxed)
-          (list nil cset mset)
-          (error "Pure error: TAG_CELL mutable closure box is not supported"))))))
+        (if (null boxed) (list nil cset mset) (error "Pure error: TAG_CELL mutable closure box is not supported"))))))
 
 ;; Linear string membership test used by capability allowlists and stdlib shadow detection.
 (def xa-str-in-list-p ((s str) (xs xa-comp-ana-str-list)) -> bool
@@ -1496,9 +1380,7 @@
 
 ;; Literal stdio fd test for a raw-fd byte builtin call: the first argument is the fixnum 0, 1 or 2.
 (def- xa-op-stdio-fd-lit-p (args)
-  (and (pairp args)
-    (let ((a (car args)))
-      (and (numberp a) (not (f64p a)) (or (equal a 0) (equal a 1) (equal a 2))))))
+  (and (pairp args) (let ((a (car args))) (and (numberp a) (not (f64p a)) (or (equal a 0) (equal a 1) (equal a 2))))))
 
 ;; Whether `(nm . args)` is a `sys-fd-read-bytes` / `sys-fd-write-bytes` call on a literal stdin, stdout or stderr fd.
 (def xa-op-stdio-fd-call-p (nm args)
@@ -1523,8 +1405,7 @@
 ;; literal composite token in a caller-supplied allowlist (an `xa-jit-sandbox` caps string) never grants it.
 (def xa-cap-allowed-p ((reqcap str) (allowed-list xa-comp-ana-str-list)) -> bool
   (cond
-    ((equal reqcap "io+ffi")
-     (and (xa-str-in-list-p "io" allowed-list) (xa-str-in-list-p "ffi" allowed-list)))
+    ((equal reqcap "io+ffi") (and (xa-str-in-list-p "io" allowed-list) (xa-str-in-list-p "ffi" allowed-list)))
     ((equal reqcap "io+fs-ro")
      (and (xa-str-in-list-p "io" allowed-list)
        (or (xa-str-in-list-p "fs-ro" allowed-list) (xa-str-in-list-p "fs" allowed-list)
@@ -1533,20 +1414,14 @@
      (and (xa-str-in-list-p "io" allowed-list)
        (or (xa-str-in-list-p "fs-rw" allowed-list) (xa-str-in-list-p "fs" allowed-list))))
     ((xa-str-in-list-p reqcap allowed-list) t)
-    ((equal reqcap "fs-ro")
-     (or (xa-str-in-list-p "fs" allowed-list) (xa-str-in-list-p "fs-rw" allowed-list)))
+    ((equal reqcap "fs-ro") (or (xa-str-in-list-p "fs" allowed-list) (xa-str-in-list-p "fs-rw" allowed-list)))
     ((equal reqcap "fs-rw") (xa-str-in-list-p "fs" allowed-list))
-    (t
-     (and (equal reqcap "fs")
-       (xa-str-in-list-p "fs-ro" allowed-list)
-       (xa-str-in-list-p "fs-rw" allowed-list)))))
+    (t (and (equal reqcap "fs") (xa-str-in-list-p "fs-ro" allowed-list) (xa-str-in-list-p "fs-rw" allowed-list)))))
 
 ;; Tail-recursive splitter breaking a comma-delimited `--caps` string into non-empty capability tokens.
 (def- xa-split-comma-loop ((s str) (n i64) (start i64) (i i64) (acc xa-comp-ana-str-list)) -> xa-comp-ana-str-list
   (cond
-    ((>= i n)
-     (let ((part (sub s start n)))
-       (if (> (len part) 0) (reverse (cons part acc)) (reverse acc))))
+    ((>= i n) (let ((part (sub s start n))) (if (> (len part) 0) (reverse (cons part acc)) (reverse acc))))
     ((fx= (at s i) 44)
      (let* ((part (sub s start i))
             (nacc (if (> (len part) 0) (cons part acc) acc)))
@@ -1554,8 +1429,7 @@
     (t (xa-split-comma-loop s n start (+ i 1) acc))))
 
 ;; Splits a comma-separated capability specification string into a list of capability names.
-(def xa-split-comma ((s str)) -> xa-comp-ana-str-list
-  (xa-split-comma-loop s (len s) 0 0 nil))
+(def xa-split-comma ((s str)) -> xa-comp-ana-str-list (xa-split-comma-loop s (len s) 0 0 nil))
 
 ;; Converts a list of capability symbols or strings into plain strings.
 (def- xa-caps-to-strs (xs (acc xa-comp-ana-str-list)) -> xa-comp-ana-str-list
@@ -1598,23 +1472,18 @@
         (cons t (xa-caps-drop-jit (cdr cspec) nil))))))
 
 ;; Unforgeable compiler-private sentinel closure for defmacro scratch sandbox compiles (never exported).
-(def- xa-macro-scratch-sentinel ()
-  nil)
+(def- xa-macro-scratch-sentinel () nil)
 
 ;; Returns the unforgeable compiler-private sentinel closure for defmacro scratch sandboxes: the runtime treats
 ;; non-string/non-list caps as "none" (zero capabilities), and untrusted callers cannot forge `eq` identity with it.
-(def xa-macro-scratch-caps ()
-  xa-macro-scratch-sentinel)
+(def xa-macro-scratch-caps () xa-macro-scratch-sentinel)
 
 ;; Recognizes `xa-macro-scratch-caps` by exact static closure pointer identity (`eq`).
-(def xa-macro-scratch-caps-p (caps)
-  (eq caps xa-macro-scratch-sentinel))
+(def xa-macro-scratch-caps-p (caps) (eq caps xa-macro-scratch-sentinel))
 
 ;; Extracts bound variable symbols from `let` bindings for lexical shadowing during static capability checking.
 (def xa-cap-let-names (bnds acc)
-  (if (null bnds)
-    (reverse acc)
-    (xa-cap-let-names (cdr bnds) (cons (xa-mac-bnd-var (car bnds)) acc))))
+  (if (null bnds) (reverse acc) (xa-cap-let-names (cdr bnds) (cons (xa-mac-bnd-var (car bnds)) acc))))
 
 ;; Queues `let*` initializer RHSs with incrementally shadowed lexical scope for static capability checking.
 (def- xa-cap-push-letstar (bnds bnd stk)
@@ -1629,8 +1498,7 @@
 ;; Internal builtin aliases (`__xa_b_*`) are never shadowed and always check their underlying builtin capability.
 (def- xa-cap-shadowed-p (nm bnd exts funs)
   (and (not (xa-bi-alias-p nm))
-       (or (not (null (xa-sb-has-p nm bnd)))
-           (not (null (xa-sb-has-p nm funs)))
+       (or (not (null (xa-sb-has-p nm bnd))) (not (null (xa-sb-has-p nm funs)))
            (not (null (xa-extern-c-p nm exts))))))
 
 ;; Static `--caps` checker step for `let`: checks RHSs in outer scope and body with bound names shadowing builtins.
@@ -1683,14 +1551,12 @@
 ;; Per-special-form dispatcher for static `--caps` verification; checks call heads as value/op references.
 (def- xa-cap-check-form (hd hname args bnd rem allowed exts funs fnname)
   (cond
-    ((or (equal hname "quote") (equal hname "__xa_vec_lit"))
-     (xa-cap-check-loop rem allowed exts funs fnname))
+    ((or (equal hname "quote") (equal hname "__xa_vec_lit")) (xa-cap-check-loop rem allowed exts funs fnname))
     ((equal hname "let") (xa-cap-check-let args bnd rem allowed exts funs fnname))
     ((equal hname "let*") (xa-cap-check-letstar args bnd rem allowed exts funs fnname))
     ((equal hname "mv-let") (xa-cap-check-mvlet args bnd rem allowed exts funs fnname))
     ((equal hname "lambda") (xa-cap-check-lambda args bnd rem allowed exts funs fnname))
-    ((equal hname "cond")
-     (xa-cap-check-loop (xa-push-cond-clauses args bnd rem) allowed exts funs fnname))
+    ((equal hname "cond") (xa-cap-check-loop (xa-push-cond-clauses args bnd rem) allowed exts funs fnname))
     ((equal hname "case")
      (if (null (pairp args))
        (xa-cap-check-loop rem allowed exts funs fnname)
@@ -1702,19 +1568,11 @@
        (xa-cap-check-loop rem allowed exts funs fnname)))
     ((equal hname "__xa_uniq")
      (xa-cap-check-loop (xa-push-exprs-with bnd rem (if (pairp (cdr args)) (list (nth 1 args)) nil)) allowed exts funs fnname))
-    ((or (equal hname "if")
-       (equal hname "and")
-       (equal hname "or")
-       (equal hname "progn")
-       (equal hname "__xa_while")
-       (equal hname "catch-return")
-       (equal hname "return-val")
-       (equal hname "values")
-       (equal hname "with-arena"))
+    ((or (equal hname "if") (equal hname "and") (equal hname "or") (equal hname "progn") (equal hname "__xa_while")
+       (equal hname "catch-return") (equal hname "return-val") (equal hname "values") (equal hname "with-arena"))
      (xa-cap-check-loop (xa-push-exprs-with bnd rem args) allowed exts funs fnname))
     ;; A raw-fd byte builtin on a literal stdio fd needs only `io`; any other fd falls through to `io+fs-ro` / `io+fs-rw`.
-    ((and (xa-op-stdio-fd-call-p (xa-bi-name hname) args)
-          (not (xa-cap-shadowed-p hname bnd exts funs)))
+    ((and (xa-op-stdio-fd-call-p (xa-bi-name hname) args) (not (xa-cap-shadowed-p hname bnd exts funs)))
      (if (xa-cap-allowed-p "io" allowed)
        (xa-cap-check-loop (xa-push-exprs-with bnd rem args) allowed exts funs fnname)
        (error (cat "Capability error in " (cat fnname (cat ": " (cat hname " requires capability io")))))))
@@ -1766,13 +1624,11 @@
           (if ok (xa-cap-check-funs (cdr names) funs allowed exts) nil))))))
 
 ;; Compute an allowlist of all non-denied capabilities from a target `deny-mask` (10-bit mask 0..1023).
-(def- xa-caps-from-deny-mask (deny-mask)
-  (xa-mask-to-caps (fxand 1023 (fxxor 1023 deny-mask))))
+(def- xa-caps-from-deny-mask (deny-mask) (xa-mask-to-caps (fxand 1023 (fxxor 1023 deny-mask))))
 
 ;; Return the target-level capability deny mask enforced on mod. Static zero-libc ELF builds allow PAL-backed
 ;; `!ffi` raw-buffer/FD builtins (while `extern-c` / `export-c` remain strictly gated on `--out-obj` / `--lib`).
-(def xa-caps-eff-deny-mask (mod)
-  (xa-tgt-caps-deny (xa-cmod-target-desc mod)))
+(def xa-caps-eff-deny-mask (mod) (xa-tgt-caps-deny (xa-cmod-target-desc mod)))
 
 ;; Module-level static `--caps`, target-denied capability, and FFI validation gate. Target denial walks every function
 ;; body and the top-level forms for builtin references the target denies: declared capabilities alone are not enough,
@@ -1808,21 +1664,14 @@
 
 ;; Pushes all test and body forms of `cond` clauses onto a flat analysis stack.
 (def xa-leaf-cond-push (cls stk)
-  (if (null cls)
-    stk
-    (let ((cl (car cls))) (xa-leaf-cond-push (cdr cls) (xa-rev-prepend cl stk)))))
+  (if (null cls) stk (let ((cl (car cls))) (xa-leaf-cond-push (cdr cls) (xa-rev-prepend cl stk)))))
 
 ;; Detects quoted pairs/vectors/maps whose static construction disqualifies a function from simple AST inlining.
-(def xa-inline-compound-quote-p (args)
-  (and (pairp args)
-       (or (pairp (car args)) (vecp (car args)) (mapp (car args)))))
+(def xa-inline-compound-quote-p (args) (and (pairp args) (or (pairp (car args)) (vecp (car args)) (mapp (car args)))))
 
 ;; Pushes `case` clause bodies onto the reachability/reference scan stack while skipping datum keys.
 (def xa-ref-scan-push-case (cls stk)
-  (if (null cls)
-    stk
-    (let ((cl (car cls)))
-      (xa-ref-scan-push-case (cdr cls) (xa-rev-prepend (cdr cl) stk)))))
+  (if (null cls) stk (let ((cl (car cls))) (xa-ref-scan-push-case (cdr cls) (xa-rev-prepend (cdr cl) stk)))))
 
 ;; Explicit-stack reachability scanner finding all defined functions referenced by an expression or function body.
 (def- xa-ref-scan-loop (stk funs vis work)
@@ -1840,25 +1689,19 @@
              (xa-ref-scan-loop (xa-rev-prepend expr rem) funs vis work)
              (let ((hname (str hd)))
                (cond
-                 ((or (equal hname "quote") (equal hname "__xa_vec_lit"))
-                  (xa-ref-scan-loop rem funs vis work))
+                 ((or (equal hname "quote") (equal hname "__xa_vec_lit")) (xa-ref-scan-loop rem funs vis work))
                  ((and (equal hname "__xa_ffi_cb") (pairp args) (stringp (car args)))
                   (xa-ref-scan-sym (car args) rem funs vis work))
                  ((equal hname "__xa_uniq")
                   (xa-ref-scan-loop (if (pairp (cdr args)) (cons (nth 1 args) rem) rem) funs vis work))
                  ((equal hname "case")
                   (xa-ref-scan-loop (cons (car args) (xa-ref-scan-push-case (cdr args) rem)) funs vis work))
-                 ((or (equal hname "let") (equal hname "let*"))
-                  (xa-ref-scan-let args rem funs vis work))
-                 ((equal hname "mv-let")
-                  (xa-ref-scan-loop (xa-rev-prepend (cdr args) rem) funs vis work))
+                 ((or (equal hname "let") (equal hname "let*")) (xa-ref-scan-let args rem funs vis work))
+                 ((equal hname "mv-let") (xa-ref-scan-loop (xa-rev-prepend (cdr args) rem) funs vis work))
                  ((equal hname "lambda")
                   (xa-ref-scan-loop (xa-rev-prepend (nth 4 (xa-parse-lambda-hdr args)) rem) funs vis work))
-                 ((equal hname "cond")
-                  (xa-ref-scan-loop (xa-leaf-cond-push args rem) funs vis work))
-                 (t
-                  (let ((s1 (xa-rev-prepend args rem)))
-                    (xa-ref-scan-sym hname s1 funs vis work))))))))))))
+                 ((equal hname "cond") (xa-ref-scan-loop (xa-leaf-cond-push args rem) funs vis work))
+                 (t (let ((s1 (xa-rev-prepend args rem))) (xa-ref-scan-sym hname s1 funs vis work))))))))))))
 
 ;; Queues `let`/`let*` RHSs and body forms during tree-shaking reference scanning.
 (def- xa-ref-scan-let (args rem funs vis work)
@@ -1872,9 +1715,7 @@
   (cond
     ((null (xa-sb-has-p nm funs)) (xa-ref-scan-loop rem funs vis work))
     ((xa-sb-has-p nm vis) (xa-ref-scan-loop rem funs vis work))
-    (t
-     (let ((nvis (xa-sb-put nm t vis)))
-       (xa-ref-scan-loop rem funs nvis (cons nm work))))))
+    (t (let ((nvis (xa-sb-put nm t vis))) (xa-ref-scan-loop rem funs nvis (cons nm work))))))
 
 ;; BFS reachability closure over the module call graph for dead-function elimination (tree shaking).
 (def- xa-shake-bfs-loop (work funs vis)
@@ -1895,13 +1736,9 @@
     (cons vis work)
     (let ((nm (car names)))
       (cond
-        ((null (xa-sb-has-p nm funs))
-         (xa-shake-seed-names (cdr names) funs vis work))
-        ((xa-sb-has-p nm vis)
-         (xa-shake-seed-names (cdr names) funs vis work))
-        (t
-         (let ((nvis (xa-sb-put nm t vis)))
-           (xa-shake-seed-names (cdr names) funs nvis (cons nm work))))))))
+        ((null (xa-sb-has-p nm funs)) (xa-shake-seed-names (cdr names) funs vis work))
+        ((xa-sb-has-p nm vis) (xa-shake-seed-names (cdr names) funs vis work))
+        (t (let ((nvis (xa-sb-put nm t vis))) (xa-shake-seed-names (cdr names) funs nvis (cons nm work))))))))
 
 ;; Collects all non-`defun-local` functions as default roots when no explicit `(export ...)` list is given.
 (def xa-shake-collect-pub (names locs acc)
@@ -1939,14 +1776,11 @@
              (stds (xa-append-fast (xa-tgx-keep mod) stds1))
              (r0 (xa-shake-seed-names stds funs nil nil))
              (roots exps))
-        (if (null roots)
-          (xa-shake-mod-pub mod r0)
-          (xa-shake-mod-finish mod roots r0))))))
+        (if (null roots) (xa-shake-mod-pub mod r0) (xa-shake-mod-finish mod roots r0))))))
 
 ;; Default tree-shaking entry point including mandatory stdlib runtime hooks (`parse-lisp`, `format-*`,
 ;; `sort-keys`, `f64-parse`).
-(def xa-shake-mod (mod force)
-  (xa-shake-mod-opts mod force t))
+(def xa-shake-mod (mod force) (xa-shake-mod-opts mod force t))
 
 ;; Finishes tree shaking using all public (non-local) functions as roots when no explicit exports exist.
 (def- xa-shake-mod-pub (mod r0)
@@ -1989,11 +1823,8 @@
 
 ;; Identifies runtime-invoked stdlib hook functions excluded from internal fixnum-parameter specialization.
 (def xa-fp-std-hook-p (fn)
-  (or (equal fn "xa-std-parse-lisp")
-    (equal fn "xa-std-format-sexp")
-    (equal fn "xa-std-sort-keys")
-    (equal fn "xa-std-format-program")
-    (equal fn "xa-std-f64-parse")))
+  (or (equal fn "xa-std-parse-lisp") (equal fn "xa-std-format-sexp") (equal fn "xa-std-sort-keys")
+    (equal fn "xa-std-format-program") (equal fn "xa-std-f64-parse")))
 
 ;; Decides whether a function has closed call sites (local or unexported in whole-program build) eligible
 ;; for fixparam inference.
@@ -2003,8 +1834,7 @@
     (let ((lhit (xa-sb-get fn (xa-cmod-xcmlocals mod))))
       (cond
         ((and (null (null lhit)) (cdr lhit)) t)
-        ((and hasexps (equal (len (xa-cmod-xcmobjpfx mod)) 0))
-         (if (xa-fp-std-hook-p fn) nil t))
+        ((and hasexps (equal (len (xa-cmod-xcmobjpfx mod)) 0)) (if (xa-fp-std-hook-p fn) nil t))
         (t nil)))))
 
 ;; Seeds candidate internal functions into the fixparam table with initial per-parameter flags (1 if
@@ -2036,8 +1866,7 @@
         (xa-fp-init-flags (cdr params) mset (cons 0 acc))))))
 
 ;; Checks whether a variable name is currently proven fixnum in the local `pfix` AVL map.
-(def- xa-fp-pfix-has-p (nm pfix)
-  (let ((hit (xa-avl-get nm pfix))) (and (null (null hit)) (cdr hit))))
+(def- xa-fp-pfix-has-p (nm pfix) (let ((hit (xa-avl-get nm pfix))) (and (null (null hit)) (cdr hit))))
 
 ;; Tests whether a call argument is statically a fixnum expression or a known fixnum local variable.
 (def- xa-fp-arg-fix-p (expr pfix funs)
@@ -2061,16 +1890,12 @@
              (xa-fp-merge-args (cdr args) (cdr pnames) (cdr flags) isself pfix funs (cons 1 acc)))
             ((xa-fp-arg-fix-p a0 pfix funs)
              (xa-fp-merge-args (cdr args) (cdr pnames) (cdr flags) isself pfix funs (cons 1 acc)))
-            (t
-             (xa-fp-merge-args (cdr args) (cdr pnames) (cdr flags) isself pfix funs (cons 0 acc)))))))))
+            (t (xa-fp-merge-args (cdr args) (cdr pnames) (cdr flags) isself pfix funs (cons 0 acc)))))))))
 
 ;; Marks a function as escaped (first-class value or arity mismatch) so none of its parameters are assumed fixnum.
 (def xa-fp-mark-escape (nm tbl)
   (let ((ent (xa-sb-get-val nm tbl)))
-    (if (null ent)
-      tbl
-      (let ((nent (list (car ent) 1 (nth 2 ent))))
-        (xa-sb-put nm nent tbl)))))
+    (if (null ent) tbl (let ((nent (list (car ent) 1 (nth 2 ent)))) (xa-sb-put nm nent tbl)))))
 
 ;; Records a direct call site against the fixparam table, intersecting argument fixnum proofs or marking
 ;; escape on arity mismatch.
@@ -2128,9 +1953,7 @@
     acc
     (let ((x (car xs)))
       (xa-fp-push-exprs-tbl pfix tbl
-        (if (or (pairp x) (and (symbolp x) (xa-sb-has-p (str x) tbl)))
-          (cons (cons x pfix) acc)
-          acc)
+        (if (or (pairp x) (and (symbolp x) (xa-sb-has-p (str x) tbl))) (cons (cons x pfix) acc) acc)
         (cdr xs)))))
 
 ;; Explicit-stack call-site and escape scanner driving inter-procedural fixnum-parameter inference.
@@ -2275,5 +2098,4 @@
 
 ;; Up-to-3-pass inter-procedural fixnum-parameter inference populating `xcmfixparams` (slot 17) to skip
 ;; fixnum tag checks.
-(def xa-infer-fixparams (mod)
-  (xa-infer-fixparams-with mod nil))
+(def xa-infer-fixparams (mod) (xa-infer-fixparams-with mod nil))
