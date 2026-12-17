@@ -1599,10 +1599,17 @@
     (t (xa-nt-unproj-args (cdr args) st vars (cons (car args) acc)))))
 
 ;; Module qualification of a `!`- or `&`-prefixed type symbol: the name after the prefix is qualified like any type
-;; name (`!buf` -> `!bufs/buf` for an imported newtype), while builtin `!vec` / `&vec` forms are kept.
+;; name (`!buf` -> `!bufs/buf` for an imported newtype), while builtin `!vec`/`&vec` forms, effect specifiers,
+;; effect type parameters, and record markers (`&open`, `&rest`) are preserved.
 (def xa-nt-mod-rw-prefixed (texpr tpset env)
   (let* ((s (str texpr))
+         (low (string-downcase s))
          (rest (sub s 1 (len s)))
-         (q (if (or (xa-type-fbip-base-p (string-downcase rest)) (equal (string-downcase rest) "record")) nil
+         (rlow (sub low 1 (len low)))
+         (q (if (or (xa-sb-has-p low tpset)
+                    (xa-type-fbip-base-p rlow)
+                    (xa-str-in rlow "record" "rest" "open" "pure")
+                    (xa-cap-name-valid-p rlow))
+              nil
               (xa-mod-rw-sym (sym rest) tpset t env))))
     (if (or (null q) (equal (str q) rest)) texpr (sym (cat (sub s 0 1) (str q))))))
