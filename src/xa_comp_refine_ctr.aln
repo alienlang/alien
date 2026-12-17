@@ -107,6 +107,15 @@
     (let ((r (xa-ref-type-pred etype (xa-ref-el-var) rtab tnames tpset ctx)))
       (if (null r) nil (xa-ref-el-lam-raw (cdr r))))))
 
+;; Guards a container all-elements call (`"vec"` or `"map"`) so wrong-kind values fail closed without re-evaluating `to`.
+(def- xa-ref-ctr-guard (kind to lk lv)
+  (let* ((sym-p (and (symbolp to) (not (null to))))
+         (v (if sym-p to '__xa_rt))
+         (chk (if (equal kind "vec")
+                (list 'if (list '__xa_b_vecp v) (list '__xa_ref_all_vec v lv 0 (list '__xa_b_len v)) nil)
+                (list 'if (list '__xa_b_mapp v) (list '__xa_ref_all_map v (list '__xa_b_map-keys v) lk lv) nil))))
+    (if sym-p chk (list 'let (list (list '__xa_rt to)) chk))))
+
 ;; All-elements predicate over `to` for container `parts`, or nil when unrefined (rejects refined unique containers).
 (def xa-ref-ctr-pred (parts to rtab tnames tpset ctx)
   (let* ((kind (nth 0 parts))
@@ -120,9 +129,9 @@
                   (cat ctx "; use (vec T) / (map K V)")))))
       ((and (null lk) (null lv)) nil)
       ((equal kind "list") (list '__xa_ref_all_list to lv))
-      ((equal kind "vec") (list '__xa_ref_all_vec to lv 0 (list '__xa_b_len to)))
+      ((equal kind "vec") (xa-ref-ctr-guard "vec" to lk lv))
       ((equal kind "pvec") (list '__xa_ref_all_pvec to lv))
-      (t (list '__xa_ref_all_map to (list '__xa_b_map-keys to) lk lv)))))
+      (t (xa-ref-ctr-guard "map" to lk lv)))))
 
 ;; `(base . pred)` of a container annotation with a refined element/key type, or nil.
 (def xa-ref-ctr-type-pred (rawt to rtab tnames tpset ctx)
@@ -211,7 +220,7 @@
      (list 'def- '__xa_ref_all_vec (list (list 'v (sym "&vec")) 'f 'i 'n)
        '(if (__xa_b_fx< i n) (if (__xa_b_funcall f (__xa_b_at v i)) (__xa_ref_all_vec v f (__xa_b_fx+ i 1) n) nil) t)))
     ((equal nm "__xa_ref_all_pvec")
-     '(def- __xa_ref_all_pvec (v f) (__xa_ref_all_pvec_l v f 0 (xa-pvec-len v))))
+     '(def- __xa_ref_all_pvec (v f) (if (xa-pvec-ok-p v) (__xa_ref_all_pvec_l v f 0 (xa-pvec-len v)) nil)))
     ((equal nm "__xa_ref_all_pvec_l")
      '(def- __xa_ref_all_pvec_l (v f i n)
         (if (__xa_b_fx< i n) (if (__xa_b_funcall f (xa-pvec-ref v i)) (__xa_ref_all_pvec_l v f (__xa_b_fx+ i 1) n) nil) t)))
@@ -420,7 +429,7 @@
     ((null stk) acc)
     ((pairp (car stk))
      (let ((x (car stk)))
-       (if (and (symbolp (car x)) (xa-set-has (xa-ref-low (car x)) " quote quasiquote "))
+       (if (and (symbolp (car x)) (xa-set-has (xa-ref-low (car x)) " quote quasiquote __xa_vec_lit "))
          (xa-ref-wr-used-walk (cdr stk) ratab ctab acc)
          (xa-ref-wr-used-walk (xa-ref-push-list x (cdr stk)) ratab ctab acc))))
     ((and (symbolp (car stk)) (not (null (car stk))))
@@ -451,7 +460,7 @@
                   (s3 (if (null rt) s2 (cons (cons 2 rt) s2))))
              (xa-ref-wr-used-close s3 ratab ctab (xa-avl-put x t seen) post))))
         ((pairp x)
-         (if (and (symbolp (car x)) (xa-set-has (xa-ref-low (car x)) " quote quasiquote "))
+         (if (and (symbolp (car x)) (xa-set-has (xa-ref-low (car x)) " quote quasiquote __xa_vec_lit "))
            (xa-ref-wr-used-close rem ratab ctab seen post)
            (xa-ref-wr-used-close (cons (cons 2 (car x)) (cons (cons 2 (cdr x)) rem)) ratab ctab seen post)))
         ((and (symbolp x) (not (null x)))
@@ -829,7 +838,7 @@
      (let ((ty (xa-sb-get-val (xa-ref-low x) env)))
        (xa-ref-wr-cont x (if (or (null ty) (equal ty " ?sh")) nil ty) cx kstk)))
     ((null (pairp x)) (xa-ref-wr-cont x nil cx kstk))
-    ((and (symbolp (car x)) (xa-set-has (xa-ref-low (car x)) " quote quasiquote ")) (xa-ref-wr-cont x nil cx kstk))
+    ((and (symbolp (car x)) (xa-set-has (xa-ref-low (car x)) " quote quasiquote __xa_vec_lit ")) (xa-ref-wr-cont x nil cx kstk))
     (t (xa-ref-wr-eval-pair x env cx kstk))))
 
 ;; Dispatches a pair expression onto the explicit-stack walker (syntactic special forms ignore `shadowed-p`).
@@ -1019,7 +1028,7 @@
     ((pairp (car stk))
      (let ((x (car stk)))
        (cond
-         ((and (symbolp (car x)) (xa-set-has (xa-ref-low (car x)) " quote quasiquote ")) (xa-ref-wr-binders-p (cdr stk) (+ n 1)))
+         ((and (symbolp (car x)) (xa-set-has (xa-ref-low (car x)) " quote quasiquote __xa_vec_lit ")) (xa-ref-wr-binders-p (cdr stk) (+ n 1)))
          ((and (symbolp (car x))
                (xa-set-has (xa-ref-low (car x)) " lambda let let* par-let bind mv-let if-some when-some ")) t)
          (t (xa-ref-wr-binders-p (xa-ref-push-list x (cdr stk)) (+ n 1))))))
