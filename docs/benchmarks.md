@@ -42,9 +42,10 @@ All combined and responsive Light/Dark charts plus auto-generated tables in Sect
 
 Pure Alien (zero Python) managing 230 outputs: 12 combined SVGs, 214 responsive Light/Dark per-panel SVGs, and 4 Markdown files:
 
-- **38 source benchmark JSONs**:
+- **41 source benchmark JSONs**:
   - Core, concurrency & crypto: [`bench/results.json`](../bench/results.json), [`bench/acr/conc_bench/results.json`](../bench/acr/conc_bench/results.json), [`bench/crypto/results.json`](../bench/crypto/results.json).
   - Alien-ML core & LLM: [`bench/ml/results.json`](../bench/ml/results.json), [`bench/ml/results_a100_infer.json`](../bench/ml/results_a100_infer.json), [`bench/ml/results_a100_multigpu.json`](../bench/ml/results_a100_multigpu.json), [`bench/ml/results_msl_2xh100_sm90a_oss.json`](../bench/ml/results_msl_2xh100_sm90a_oss.json), [`bench/ml/results_msl_4xgb300_blackwell_oss.json`](../bench/ml/results_msl_4xgb300_blackwell_oss.json).
+  - Alien-ML CPU audio, vision & attention ops: [`bench/ml/results_cpu_pr1_ops.json`](../bench/ml/results_cpu_pr1_ops.json).
   - Alien-ML RecSys & tabular: [`bench/ml/results_a100_recsys.json`](../bench/ml/results_a100_recsys.json), [`bench/ml/results_a100_tabular.json`](../bench/ml/results_a100_tabular.json), [`bench/ml/results_a100_recsys_cross.json`](../bench/ml/results_a100_recsys_cross.json), [`bench/ml/results_a100_gbdt_oblivious.json`](../bench/ml/results_a100_gbdt_oblivious.json), [`bench/ml/results_a100_gbdt_hist_leafwise.json`](../bench/ml/results_a100_gbdt_hist_leafwise.json), [`bench/ml/results_a100_gbdt_multitask.json`](../bench/ml/results_a100_gbdt_multitask.json), [`bench/ml/results_a100_recsys_loss.json`](../bench/ml/results_a100_recsys_loss.json), [`bench/ml/results_a100_listwise_attn.json`](../bench/ml/results_a100_listwise_attn.json), [`bench/ml/results_a100_recsys_hstu.json`](../bench/ml/results_a100_recsys_hstu.json), [`bench/ml/results_a100_recsys_realworld_e2e.json`](../bench/ml/results_a100_recsys_realworld_e2e.json).
   - Alien-ML pipelines & fused ops: [`bench/ml/results_a100_recsys_e2e.json`](../bench/ml/results_a100_recsys_e2e.json), [`bench/ml/results_a100_recsys_sparse_emb.json`](../bench/ml/results_a100_recsys_sparse_emb.json), [`bench/ml/results_a100_recsys_mmoe.json`](../bench/ml/results_a100_recsys_mmoe.json), [`bench/ml/results_a100_recsys_fullstack.json`](../bench/ml/results_a100_recsys_fullstack.json), [`bench/ml/results_a100_recsys_fullstack_v2.json`](../bench/ml/results_a100_recsys_fullstack_v2.json), [`bench/ml/results_a100_fp8_quant_fused.json`](../bench/ml/results_a100_fp8_quant_fused.json), [`bench/ml/results_a100_recsys_fused_ln.json`](../bench/ml/results_a100_recsys_fused_ln.json).
   - Alien-ML optimizer & transformer ops: [`bench/ml/results_a100_recsys_adamw_fused.json`](../bench/ml/results_a100_recsys_adamw_fused.json), [`bench/ml/results_a100_fused_swiglu.json`](../bench/ml/results_a100_fused_swiglu.json), [`bench/ml/results_a100_fused_qkv_rope.json`](../bench/ml/results_a100_fused_qkv_rope.json).
@@ -621,6 +622,14 @@ Measured on a 192-vCPU AMD EPYC-Genoa CPU host across Llama-3.2 `1B` and `3B` at
 
 - **Overall 144-cell same-precision scorecard**: **140 / 144 Alien wins (`97.2%`)** against PyTorch oneDNN and `torch.compile`.
 - **100% clean sweeps**: All `BF16` cells (`40/40`), all `Q8_VNNI` cells (`24/24`), all `Q4_G32` cells (`16/16`), and all `B=4` continuous-batching cells (`32/32`).
+- **Portable 8-Thread CPU Audio, Vision & Attention Ops vs. PyTorch CPU & SciPy** (`AMD EPYC-Genoa`, portable `ML_RT_PACK_PTX=1` build, runtime CPUID AVX-512 compute dispatch, true elementwise parity verified across all 23 cells; raw JSON: [`bench/ml/results_cpu_pr1_ops.json`](../bench/ml/results_cpu_pr1_ops.json)):
+  - Alien vs. PyTorch CPU (`2.16.0+cpu`, 8T): **1.04x to 12.97x faster** across all 23 cells (`t-istft`, `t-conv1d`, `t-conv2d`, `t-conv-transpose2d`, `t-sdpa`, `t-rope-interleaved`, `t-pad-1d`, `t-pad-2d`, and parallel-`pread` `.safetensors` load).
+  - Alien vs. SciPy `istft` (`1.18.1`, matched 8T via `scipy.fft.set_workers(8)`): **11.65x to 24.82x faster** across `n_fft = 512..4096`.
+  - Elementwise parity (`f64` iSTFT) relative L2 error: `<= 5.1e-16`.
+  - Elementwise parity (`f64` iSTFT) max absolute error: `<= 2.3e-15`.
+  - Elementwise parity (`f32` ML ops) relative L2 error: `<= 1.45e-6`.
+  - Elementwise parity (`f32` ML ops) max absolute error: `<= 1.2e-5`.
+  - Elementwise parity (pad, RoPE, and `.safetensors` snapshot load): `0.0` exact error.
 - **GGUF `Q8_0`/`Q4_0` CPU Inference vs. `llama.cpp`** (`Llama-3.2-1B-Instruct`, `llama-quantize --pure`, 5 interleaved reps; exact per-rep fractional `loadavg`, `reproduce_command`, and provenance in [`bench/ml/results_qdecode_llamacpp.json`](../bench/ml/results_qdecode_llamacpp.json)):
   - `Q8_0` decode `1T`: **1.49x** (`27.3` vs `18.4 tok/s`).
   - `Q8_0` decode `8T`: **1.32x** (`121.6` vs `92.1 tok/s`).
