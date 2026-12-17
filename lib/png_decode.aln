@@ -319,7 +319,7 @@
       ((res/Err e) (res/Err (png-err e)))
       ((res/Ok im-val) (res/Ok (make-pngdecoded im-val gamma srgb nil ct bd)))))
 
-  ;; Zero-overhead fast path for compact 3-chunk tiny icons (IHDR + single IDAT + IEND, direct 8-bit, <= 64x64 RGBA8).
+  ;; Zero-overhead fast path for compact 3-chunk tiny icons/thumbnails (IHDR + single IDAT + IEND, direct 8-bit, <= 128x128 RGBA8).
   ;; Returns (Err "") when layout or headers require the general chunk scanner so all error messages remain exact.
   (def- try-decode-3chunk ((data str) (n i64) (lim img/ImageLimits)) -> (res/Result PngDecoded str)
     (if (or (fx< n 57) (fx> n 65536))
@@ -355,7 +355,7 @@
                   ((res/Err _) (res/Err ""))
                   ((res/Ok _)
                    (let ((expected (pf/png-expected-bytes w h ct 8 0)))
-                     (if (or (fx<= expected 0) (fx> expected 16512))
+                     (if (or (fx<= expected 0) (fx> expected 65792))
                        (res/Err "")
                        (match (pz/zlib-inflate-png data 41 idat-end expected)
                          ((res/Err e) (res/Err (png-err e)))
