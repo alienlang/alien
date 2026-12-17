@@ -5,7 +5,10 @@
 ;;;   (B) Compile-time --gc-size propagation into --out-elf executables (x86-64 & AArch64) and bounded old-gen
 ;;;       MAP_NORESERVE VA reservation (VmPeak < 32 MiB on --gc-size 65536, ALIEN_OLD_VA_CAP, RLIMIT_AS, live growth);
 ;;;   (C) --gc-size through --xao-cache builds (whose runtime globals sit past the first RW page on x86-64 and keep the
-;;;       unsplit layout on AArch64), and runtime .bss shaking + live linking in objects built without --lib.
+;;;       unsplit layout on AArch64), and runtime .bss shaking + live linking in objects built without --lib;
+;;;   (D) -O1 & --mod-cache --gc-size parity;
+;;;   (E) Smooth >=512 MiB major-GC semi-size retuning (boundary & retained old-gen verification on x86-64 & AArch64,
+;;;       live >256 MiB old-gen RSS/TRUE_PEAK_LIVE regression, and non-power-of-two nursery clamping).
 
 (import sh :as sh)
 (import str :as s)
@@ -443,8 +446,600 @@
                 (and (= (at ra 0) 0) (>= mina 10) (>= maja 1))
                 (cat "rc=" (str (at ca 0)) "/" (str (at ra 0)) ", MINOR=" (str mina) ", MAJOR=" (str maja))))))))
 
-;; Run Parts A, B, C and D inside a private temporary directory and exit 0 iff all checks pass.
-(def xa-cli-main () -> i64 (!io !fs !exec)
+;; Unconditional spine step over a list of sequential statements: checks each element with `find-semi-spine` without
+;; descending into conditional/loop forms (`if`/`while`/`cond`).
+(def- find-semi-spine-list ((xs any)) -> any
+  (if (not (pairp xs))
+    nil
+    (let ((r (find-semi-spine (car xs))))
+      (if (not (null r)) r (find-semi-spine-list (cdr xs))))))
+
+;; Locate `(let* ((live_o ...) ...))` strictly on the unconditional execution spine of `rt_gc_run` Path C: descends
+;; ONLY through `routine`/`let*`/`let`/`progn` bodies (never into `if`/`while`/`cond`), so any conditional guard
+;; wrapping either `tmp_slot` or `live_o` fails extraction (`nil`).
+(def- find-semi-spine ((f any)) -> any
+  (cond
+    ((not (pairp f)) nil)
+    ((and (eq (car f) 'let*) (pairp (cdr f)) (pairp (car (cdr f)))
+          (pairp (car (car (cdr f)))) (eq (car (car (car (cdr f)))) 'live_o))
+     f)
+    ((and (eq (car f) 'routine) (pairp (cdr f)) (pairp (cdr (cdr f)))
+          (pairp (cdr (cdr (cdr f)))) (pairp (cdr (cdr (cdr (cdr f)))))
+          (pairp (cdr (cdr (cdr (cdr (cdr f)))))))
+     (find-semi-spine-list (cdr (cdr (cdr (cdr (cdr (cdr f))))))))
+    ((or (eq (car f) 'let*) (eq (car f) 'let))
+     (if (and (pairp (cdr f)) (pairp (cdr (cdr f))))
+       (find-semi-spine-list (cdr (cdr f)))
+       nil))
+    ((eq (car f) 'progn) (find-semi-spine-list (cdr f)))
+    (t nil)))
+
+;; Locate Path C's unconditional `(let* ((old_used ...)))` form directly on `rt_gc_run`'s top-level routine spine
+;; (never descending into `if`/`while`/`cond`), so Path C cannot be hidden behind a conditional branch.
+(def- find-path-c-spine-list ((xs any)) -> any
+  (if (not (pairp xs))
+    nil
+    (let ((r (find-path-c-spine (car xs))))
+      (if (not (null r)) r (find-path-c-spine-list (cdr xs))))))
+
+;; Walk `rt_gc_run`'s unconditional spine to find Path C's `(let* ((old_used ...)))` form.
+(def- find-path-c-spine ((f any)) -> any
+  (cond
+    ((not (pairp f)) nil)
+    ((and (eq (car f) 'let*) (pairp (cdr f)) (pairp (car (cdr f)))
+          (pairp (car (car (cdr f)))) (eq (car (car (car (cdr f)))) 'old_used))
+     f)
+    ((and (eq (car f) 'routine) (pairp (cdr f)) (pairp (cdr (cdr f)))
+          (pairp (cdr (cdr (cdr f)))) (pairp (cdr (cdr (cdr (cdr f)))))
+          (pairp (cdr (cdr (cdr (cdr (cdr f)))))))
+     (find-path-c-spine-list (cdr (cdr (cdr (cdr (cdr (cdr f))))))))
+    ((or (eq (car f) 'let*) (eq (car f) 'let))
+     (if (and (pairp (cdr f)) (pairp (cdr (cdr f))))
+       (find-path-c-spine-list (cdr (cdr f)))
+       nil))
+    ((eq (car f) 'progn) (find-path-c-spine-list (cdr f)))
+    (t nil)))
+
+;; Extract a named `(var type init)` binding from `rt_gc_run`'s top-level `(let* (bindings ...) ...)` header, or `nil`.
+(def- find-binding ((bs any) (vname str)) -> any
+  (cond
+    ((not (pairp bs)) nil)
+    ((and (pairp (car bs)) (equal (str (car (car bs))) vname)) (car bs))
+    (t (find-binding (cdr bs) vname))))
+
+;; Extract the `(sz0 ...)` and `(nsz ...)` initializer binding list from `rt_gc_run`'s top-level `let*`, or `nil`.
+(def- find-nsz-inits ((rg-ast any)) -> any
+  (if (and (pairp rg-ast) (eq (car rg-ast) 'routine) (pairp (cdr rg-ast))
+           (pairp (cdr (cdr rg-ast))) (pairp (cdr (cdr (cdr rg-ast))))
+           (pairp (cdr (cdr (cdr (cdr rg-ast))))) (pairp (cdr (cdr (cdr (cdr (cdr rg-ast))))))
+           (pairp (cdr (cdr (cdr (cdr (cdr (cdr rg-ast))))))))
+    (let ((body0 (car (cdr (cdr (cdr (cdr (cdr (cdr rg-ast)))))))))
+      (if (and (pairp body0) (eq (car body0) 'let*) (pairp (cdr body0)))
+        (let* ((bs (car (cdr body0)))
+               (b-sz0 (find-binding bs "sz0"))
+               (b-nsz (find-binding bs "nsz")))
+          (if (and (not (null b-sz0)) (not (null b-nsz))) (list b-sz0 b-nsz) nil))
+        nil))
+    nil))
+
+;; Locate `(routine name ...)` in a list of production Alien-S routine forms.
+(def- find-routine ((rs any) (name str)) -> any
+  (cond
+    ((not (pairp rs)) nil)
+    ((and (pairp (car rs)) (eq (car (car rs)) 'routine) (pairp (cdr (car rs)))
+          (equal (car (cdr (car rs))) name))
+     (car rs))
+    (t (find-routine (cdr rs) name))))
+
+;; Unsigned less-than over non-negative signed-i64-representable inputs (< 2^60).
+(def- nonneg-lt ((a i64) (b i64)) -> bool (< a b))
+
+;; Unsigned less-or-equal over non-negative signed-i64-representable inputs (< 2^60).
+(def- nonneg-le ((a i64) (b i64)) -> bool (<= a b))
+
+;; Unsigned greater-than over non-negative signed-i64-representable inputs (< 2^60).
+(def- nonneg-gt ((a i64) (b i64)) -> bool (> a b))
+
+;; Unsigned greater-or-equal over non-negative signed-i64-representable inputs (< 2^60).
+(def- nonneg-ge ((a i64) (b i64)) -> bool (>= a b))
+
+;; Evaluate a pure/stateful subset of Alien-S expressions used by `rt_gc_run`'s `semi-size` block and `rt_w1s_old_keep`.
+;; State map holds local i64 bindings plus special keys `__arch`, `__semi`, `__nsz`, `__sb`, `__mcap`, `__ret`, `__err`.
+;; Any unsupported op/call/tc-load/tc-store, lexical shadowing, or loop exhaustion records `__err` and aborts immediately.
+(def- eval-as-expr ((e any) (st any)) -> (vec any)
+  (cond
+    ((has st "__err") (vec -1 st))
+    ((fixnump e) (vec e st))
+    ((symbolp e)
+     (let ((k (str e)))
+       (if (has st k) (vec (get st k) st) (vec -1 (put st "__err" (cat "unbound:" k))))))
+    ((not (pairp e)) (vec -1 (put st "__err" "bad-atom")))
+    (t (let ((op (car e)) (as (cdr e)))
+         (cond
+           ((eq op 'arch-id) (vec (get st "__arch") st))
+           ((eq op 'tc-load)
+            (let ((k (str (car as))))
+              (cond ((equal k "semi-size") (vec (get st "__semi") st))
+                    ((equal k "nursery-size") (vec (get st "__nsz") st))
+                    ((equal k "sandbox") (vec (get st "__sb") st))
+                    (t (vec -1 (put st "__err" (cat "tc-load:" k)))))))
+           ((eq op 'tc-store)
+            (let* ((k (str (car as)))
+                   (r (eval-as-expr (car (cdr as)) st))
+                   (st0 (at r 1)))
+              (cond
+                ((has st0 "__err") (vec -1 st0))
+                ((equal k "semi-size")
+                 (vec (at r 0) (put (put st0 "__semi" (at r 0)) "__semi_set" 1)))
+                ((equal k "gc-bytes-live")
+                 (vec (at r 0) (put st0 "__done" 1)))
+                (t (vec -1 (put st0 "__err" (cat "tc-store:" k)))))))
+           ((eq op 'call)
+            (let ((nm (car as)))
+              (cond
+                ((equal nm "rt_w1s_max_heap_cap") (vec (get st "__mcap") st))
+                ((equal nm "rt_w1s_req_room")
+                 ;; Test inputs pass req=0 where rt_w1s_req_room(0) == 0; reject non-zero req to avoid mocking.
+                 (let ((r (eval-as-expr (car (cdr as)) st)))
+                   (cond ((has (at r 1) "__err") (vec -1 (at r 1)))
+                         ((= (at r 0) 0) (vec 0 (at r 1)))
+                         (t (vec -1 (put (at r 1) "__err" "nonzero-req"))))))
+                (t (vec -1 (put st "__err" (cat "call:" (str nm))))))))
+           ((eq op 'ret)
+            (let* ((r (eval-as-expr (car as) st)) (st0 (at r 1)))
+              (if (has st0 "__err") (vec -1 st0) (vec (at r 0) (put st0 "__ret" (at r 0))))))
+           ((eq op 'set!)
+            (let* ((nm (str (car as)))
+                   (r (eval-as-expr (car (cdr as)) st))
+                   (st0 (at r 1)))
+              (cond
+                ((has st0 "__err") (vec -1 st0))
+                ((not (has st0 nm)) (vec -1 (put st0 "__err" (cat "unbound-set:" nm))))
+                (t (vec (at r 0) (put st0 nm (at r 0)))))))
+           ((eq op 'let) (eval-as-let (car as) (cdr as) st))
+           ((eq op 'let*) (eval-as-let (car as) (cdr as) st))
+           ((eq op 'progn) (eval-as-seq as st))
+           ((eq op 'if)
+            (let* ((rc (eval-as-expr (car as) st))
+                   (st1 (at rc 1)))
+              (cond
+                ((has st1 "__err") (vec -1 st1))
+                ((at rc 0) (eval-as-expr (car (cdr as)) st1))
+                ((pairp (cdr (cdr as))) (eval-as-expr (car (cdr (cdr as))) st1))
+                (t (vec 0 st1)))))
+           ((eq op 'while) (eval-as-while (car as) (cdr as) st 0))
+           ((eq op 'and)
+            ;; Dispatch bitwise vs logical `and` from the runtime type of the first operand (i64 vs bool).
+            (let* ((r1 (eval-as-expr (car as) st)) (v1 (at r1 0)) (st1 (at r1 1)))
+              (cond
+                ((has st1 "__err") (vec -1 st1))
+                ((fixnump v1)
+                 (let* ((r2 (eval-as-expr (car (cdr as)) st1)) (st2 (at r2 1)))
+                   (if (has st2 "__err") (vec -1 st2) (vec (fxand v1 (at r2 0)) st2))))
+                (v1 (eval-as-land (cdr as) st1))
+                (t (vec nil st1)))))
+           ((eq op '+) (let* ((r1 (eval-as-expr (car as) st)) (r2 (eval-as-expr (car (cdr as)) (at r1 1))))
+                         (if (has (at r2 1) "__err") (vec -1 (at r2 1)) (vec (+ (at r1 0) (at r2 0)) (at r2 1)))))
+           ((eq op '-) (let* ((r1 (eval-as-expr (car as) st)) (r2 (eval-as-expr (car (cdr as)) (at r1 1))))
+                         (if (has (at r2 1) "__err") (vec -1 (at r2 1)) (vec (- (at r1 0) (at r2 0)) (at r2 1)))))
+           ((eq op 'shl) (let* ((r1 (eval-as-expr (car as) st)) (r2 (eval-as-expr (car (cdr as)) (at r1 1))))
+                           (if (has (at r2 1) "__err") (vec -1 (at r2 1)) (vec (fxshl (at r1 0) (at r2 0)) (at r2 1)))))
+           ((eq op '==) (let* ((r1 (eval-as-expr (car as) st)) (r2 (eval-as-expr (car (cdr as)) (at r1 1))))
+                          (if (has (at r2 1) "__err") (vec -1 (at r2 1)) (vec (= (at r1 0) (at r2 0)) (at r2 1)))))
+           ((eq op '>) (let* ((r1 (eval-as-expr (car as) st)) (r2 (eval-as-expr (car (cdr as)) (at r1 1))))
+                         (if (has (at r2 1) "__err") (vec -1 (at r2 1)) (vec (> (at r1 0) (at r2 0)) (at r2 1)))))
+           ((eq op 'u<) (let* ((r1 (eval-as-expr (car as) st)) (r2 (eval-as-expr (car (cdr as)) (at r1 1))))
+                          (if (has (at r2 1) "__err") (vec -1 (at r2 1)) (vec (nonneg-lt (at r1 0) (at r2 0)) (at r2 1)))))
+           ((eq op 'u<=) (let* ((r1 (eval-as-expr (car as) st)) (r2 (eval-as-expr (car (cdr as)) (at r1 1))))
+                           (if (has (at r2 1) "__err") (vec -1 (at r2 1)) (vec (nonneg-le (at r1 0) (at r2 0)) (at r2 1)))))
+           ((eq op 'u>) (let* ((r1 (eval-as-expr (car as) st)) (r2 (eval-as-expr (car (cdr as)) (at r1 1))))
+                          (if (has (at r2 1) "__err") (vec -1 (at r2 1)) (vec (nonneg-gt (at r1 0) (at r2 0)) (at r2 1)))))
+           ((eq op 'u>=) (let* ((r1 (eval-as-expr (car as) st)) (r2 (eval-as-expr (car (cdr as)) (at r1 1))))
+                           (if (has (at r2 1) "__err") (vec -1 (at r2 1)) (vec (nonneg-ge (at r1 0) (at r2 0)) (at r2 1)))))
+           (t (vec -1 (put st "__err" (cat "unsupported-op:" (str op))))))))))
+
+;; Logical `and` short-circuit evaluator for Alien-S boolean conditions.
+(def- eval-as-land ((es any) (st any)) -> (vec any)
+  (cond
+    ((has st "__err") (vec -1 st))
+    ((not (pairp es)) (vec t st))
+    (t (let* ((r (eval-as-expr (car es) st)) (st1 (at r 1)))
+         (cond ((has st1 "__err") (vec -1 st1))
+               ((at r 0) (eval-as-land (cdr es) st1))
+               (t (vec nil st1)))))))
+
+;; Evaluate an Alien-S `let`/`let*` binding list, rejecting lexical shadowing (so inner bindings cannot mask outer reads)
+;; and restoring inner-only bindings after the body finishes.
+(def- eval-as-let ((bs any) (body any) (st any)) -> (vec any)
+  (cond
+    ((has st "__err") (vec -1 st))
+    ((not (pairp bs)) (eval-as-seq body st))
+    (t (let* ((b (car bs))
+              (nm (str (car b))))
+         (if (has st nm)
+           (vec -1 (put st "__err" (cat "shadow:" nm)))
+           (let* ((r (eval-as-expr (car (cdr (cdr b))) st))
+                  (st1 (at r 1)))
+             (if (has st1 "__err")
+               (vec -1 st1)
+               (let* ((rb (eval-as-let (cdr bs) body (put st1 nm (at r 0))))
+                      (st2 (at rb 1)))
+                 (vec (at rb 0) (del st2 nm))))))))))
+
+;; True when Alien-S statement `s` is `(call-void "rt_gc_oom")`.
+(def- oom-call-p ((s any)) -> bool
+  (and (pairp s) (eq (car s) 'call-void) (pairp (cdr s)) (equal (car (cdr s)) "rt_gc_oom")))
+
+;; Walk a statement list counting non-OOM `(ret ...)` forms while tracking whether the previous sibling was `rt_gc_oom`.
+(def- count-non-oom-rets-seq ((xs any) (prev-oom bool)) -> i64
+  (if (not (pairp xs))
+    0
+    (let* ((s (car xs))
+           (cur (cond
+                  ((and (pairp s) (eq (car s) 'ret)) (if prev-oom 0 1))
+                  (t (count-non-oom-rets s)))))
+      (+ cur (count-non-oom-rets-seq (cdr xs) (oom-call-p s))))))
+
+;; Recursively count non-OOM `(ret ...)` forms inside Alien-S form `f`.
+(def- count-non-oom-rets ((f any)) -> i64
+  (cond
+    ((not (pairp f)) 0)
+    ((eq (car f) 'ret) 1)
+    ((eq (car f) 'progn) (count-non-oom-rets-seq (cdr f) nil))
+    ((or (eq (car f) 'let*) (eq (car f) 'let))
+     (if (and (pairp (cdr f)) (pairp (cdr (cdr f))))
+       (+ (count-non-oom-rets (car (cdr f))) (count-non-oom-rets-seq (cdr (cdr f)) nil))
+       0))
+    (t (+ (count-non-oom-rets (car f)) (count-non-oom-rets (cdr f))))))
+
+;; Locate Path C's inner `(let* ((tmp_slot ...)))` form strictly on `path-c-ast`'s unconditional spine (never descending
+;; into `if`/`while`/`cond`).
+(def- find-tmp-slot-spine-list ((xs any)) -> any
+  (if (not (pairp xs))
+    nil
+    (let ((r (find-tmp-slot-spine (car xs))))
+      (if (not (null r)) r (find-tmp-slot-spine-list (cdr xs))))))
+
+;; Walk `path-c-ast`'s unconditional spine (`let*`/`let`/`progn`) to locate Path C's inner `(let* ((tmp_slot ...)))` block.
+(def- find-tmp-slot-spine ((f any)) -> any
+  (cond
+    ((not (pairp f)) nil)
+    ((and (eq (car f) 'let*) (pairp (cdr f)) (pairp (car (cdr f)))
+          (pairp (car (car (cdr f)))) (eq (car (car (car (cdr f)))) 'tmp_slot))
+     f)
+    ((or (eq (car f) 'let*) (eq (car f) 'let))
+     (if (and (pairp (cdr f)) (pairp (cdr (cdr f))))
+       (find-tmp-slot-spine-list (cdr (cdr f)))
+       nil))
+    ((eq (car f) 'progn) (find-tmp-slot-spine-list (cdr f)))
+    (t nil)))
+
+;; Count all `(set! <var> ...)` mutations of variable `vname` recursively inside an Alien-S AST.
+(def- count-var-sets ((f any) (vname str)) -> i64
+  (cond
+    ((not (pairp f)) 0)
+    ((and (eq (car f) 'set!) (pairp (cdr f)) (equal (str (car (cdr f))) vname))
+     (+ 1 (count-var-sets (cdr (cdr f)) vname)))
+    (t (+ (count-var-sets (car f) vname) (count-var-sets (cdr f) vname)))))
+
+;; Count all `(tc-store semi-size ...)` forms recursively inside an Alien-S AST.
+(def- count-semi-stores ((f any)) -> i64
+  (cond
+    ((not (pairp f)) 0)
+    ((and (eq (car f) 'tc-store) (pairp (cdr f)) (equal (str (car (cdr f))) "semi-size"))
+     (+ 1 (count-semi-stores (cdr (cdr f)))))
+    (t (+ (count-semi-stores (car f)) (count-semi-stores (cdr f))))))
+
+;; Evaluate a sequence of Alien-S statements, aborting on `__err` or stopping at `(tc-store gc-bytes-live ...)` / `(ret ...)`.
+;; Evaluating through `gc-bytes-live` observes any preceding `semi-size` overwrite, and rejecting any `(tc-store semi-size ...)`
+;; in `(cdr body)` after `gc-bytes-live` prevents an unmodeled post-sentinel overwrite from escaping detection.
+(def- eval-as-seq ((body any) (st any)) -> (vec any)
+  (cond
+    ((has st "__err") (vec -1 st))
+    ((not (pairp body)) (vec 0 st))
+    (t (let* ((s (car body))
+              (r (eval-as-expr s st))
+              (st1 (at r 1)))
+         (cond
+           ((or (has st1 "__err") (has st1 "__ret")) r)
+           ((has st1 "__done")
+            (if (> (count-semi-stores (cdr body)) 0)
+              (vec -1 (put st1 "__err" "post-sentinel-semi-store"))
+              r))
+           (t (eval-as-seq (cdr body) st1)))))))
+
+;; Evaluate an Alien-S `while` loop with a strict step guard, propagating `__err` and `__ret` immediately.
+(def- eval-as-while ((cond-e any) (body any) (st any) (iters i64)) -> (vec any)
+  (cond
+    ((has st "__err") (vec -1 st))
+    ((has st "__ret") (vec (get st "__ret") st))
+    ((> iters 64) (vec -1 (put st "__err" "while-limit")))
+    (t (let* ((rc (eval-as-expr cond-e st)) (st1 (at rc 1)))
+         (cond
+           ((has st1 "__err") (vec -1 st1))
+           ((has st1 "__ret") (vec (get st1 "__ret") st1))
+           ((at rc 0)
+            (let* ((rb (eval-as-seq body st1)) (st2 (at rb 1)))
+              (if (or (has st2 "__err") (has st2 "__ret")) rb (eval-as-while cond-e body st2 (fx+ iters 1)))))
+           (t (vec 0 st1)))))))
+
+;; Run `rt_gc_run`'s actual `(sz0, nsz)` initializers followed by the production `semi-size` AST through
+;; `(tc-store gc-bytes-live ...)`, seeding nonzero aligned `new_old` (1 TiB), `final_to = new_old + live-o`,
+;; nonzero `ns` (2 TiB), and nonzero `live_los` (1 MiB) so address-vs-size bugs cannot hide behind a zero base.
+(def- run-prod-semi ((nsz-inits any) (semi-ast any) (live-o i64) (nsz i64)) -> i64
+  (if (or (null nsz-inits) (null semi-ast))
+    -1
+    (let* ((old-base 1099511627776)
+           (nur-base 2199023255552)
+           (st0 (put (put (put (put (put (put (put (make-map) "ns" nur-base) "ne" (+ nur-base nsz)) "__nsz" nsz)
+                                         "new_old" old-base) "final_to" (+ old-base live-o)) "live_los" 1048576) "__semi" 0))
+           (r (eval-as-let nsz-inits (list semi-ast) st0))
+           (st1 (at r 1)))
+      (if (or (has st1 "__err") (not (has st1 "__semi_set")) (not (has st1 "__done"))) -1 (get st1 "__semi")))))
+
+;; Run the production `rt_w1s_old_keep` body for `(arch-id, new-sz, live-o, nsz, semi)` and return retained bytes, or -1 on error.
+(def- run-prod-old-keep ((ok-body any) (arch i64) (new-sz i64) (live-o i64) (nsz i64) (semi i64)) -> i64
+  (let* ((st0 (put (put (put (put (put (put (put (put (put (make-map)
+                  "new_sz" new-sz) "live_o" live-o) "req" 0) "young" nsz)
+                  "__arch" arch) "__nsz" nsz) "__semi" semi) "__sb" 0) "__mcap" 0))
+         (r (eval-as-seq ok-body st0))
+         (st1 (at r 1)))
+    (if (or (has st1 "__err") (not (has st1 "__ret"))) -1 (get st1 "__ret"))))
+
+;; True when `ALIEN_HEAVY_GC_TEST=1` opts in to running the ~1 GiB live stress probes on a resource-qualified host.
+(def- heavy-gc-stress-enabled-p () -> bool (!fs-ro !exec)
+  (equal (sh/getenv-or "ALIEN_HEAVY_GC_TEST" "") "1"))
+
+;; Live x86-64 reproducer: keeps ~272 MiB of non-LOS (<256 KiB) vectors live in old-gen across major GCs while
+;; churning short-lived allocations so old-gen fills past 544 MiB and triggers subsequent major GCs without hitting
+;; a 512->1024 MiB doubling cliff; prints `OK HWM=<KiB>`.
+(def- smooth-semi-src () -> str
+  (cat
+    "(def hwm-num (s i acc)\n"
+    "  (let ((c (char-code (sub s i (+ i 1)))))\n"
+    "    (if (and (>= c 48) (<= c 57)) (hwm-num s (+ i 1) (+ (* acc 10) (- c 48))) acc)))\n"
+    "(def hwm-skip (s i)\n"
+    "  (let ((c (char-code (sub s i (+ i 1)))))\n"
+    "    (if (or (= c 32) (= c 9)) (hwm-skip s (+ i 1)) i)))\n"
+    "(def hwm-kb () !fs-ro\n"
+    "  (let* ((s (read-file \"/proc/self/status\")) (i (string-find s \"VmHWM:\" 0)))\n"
+    "    (if (< i 0) 0 (hwm-num s (hwm-skip s (+ i 6)) 0))))\n"
+    "(def build-live (n acc)\n"
+    "  (if (<= n 0) acc\n"
+    "    (let ((b (u8-vec-set (u8-vec-make 204800 0) 0 (mod n 251))))\n"
+    "      (build-live (- n 1) (cons b acc)))))\n"
+    "(def check-live (xs acc)\n"
+    "  (if (null xs) acc (check-live (cdr xs) (+ acc (u8-vec-ref (car xs) 0)))))\n"
+    "(def build-wave (n acc)\n"
+    "  (if (<= n 0) acc\n"
+    "    (let ((b (u8-vec-set (u8-vec-make 163840 0) 0 (mod n 251))))\n"
+    "      (build-wave (- n 1) (cons b acc)))))\n"
+    "(def waves (k n acc)\n"
+    "  (if (<= k 0) acc\n"
+    "    (let ((w (build-wave n nil)))\n"
+    "      (waves (- k 1) n (+ acc (check-live w 0))))))\n"
+    "(def run-272m () (!io !fs-ro)\n"
+    "  (let* ((live (build-live 1392 nil))\n"
+    "         (c (waves 35 320 0))\n"
+    "         (s (check-live live 0))\n"
+    "         (h (hwm-kb)))\n"
+    "    (print (cat \"OK SUM=\" (str s) \" CHURN=\" (str c) \" HWM=\" (str h)))))\n"
+    "(def run-200m () (!io !fs-ro)\n"
+    "  (let* ((live (build-live 1024 nil))\n"
+    "         (c (waves 4 1280 0))\n"
+    "         (s (check-live live 0))\n"
+    "         (h (hwm-kb)))\n"
+    "    (print (cat \"OK SUM=\" (str s) \" CHURN=\" (str c) \" HWM=\" (str h)))))\n"))
+
+;; Part E (helper 1b): Negative controls verifying fail-closed AST extraction (3-level conditional bypass, early-return
+;; reachability in Path C inner, input mutations, nsz-init rewrite) and evaluator strictness (shadowing, loop-limit,
+;; loop-return, unknown tc-store, unbound set!, 2nd semi-size write, post-sentinel semi-size store).
+(def- test-part-e-neg ((nsz-inits any) (path-c-ast any) (inner-ast any) (semi-ast any)) -> i64 !io
+  (let* ((m32 33554432) (m256 268435456) (m512 536870912) (m700 734003200)
+         (n-semi-stores (if path-c-ast (count-semi-stores path-c-ast) -1))
+         (n-pathc-rets (if path-c-ast (count-non-oom-rets path-c-ast) -1))
+         (n-fto-sets (if path-c-ast (count-var-sets path-c-ast "final_to") -1))
+         (n-nwo-sets (if semi-ast (count-var-sets semi-ast "new_old") -1))
+         (neg-sh (run-prod-semi nsz-inits '(let* ((s_cur i64 65536))
+                                             (let ((s_cur i64 s_cur)) (set! s_cur 536870912))
+                                             (tc-store semi-size s_cur) (tc-store gc-bytes-live 0))
+                   m256 m32))
+         (neg-lp (run-prod-semi nsz-inits '(let* ((s_cur i64 536870912))
+                                             (while (u<= s_cur 536870912) (set! s_cur 536870912))
+                                             (tc-store semi-size s_cur) (tc-store gc-bytes-live 0))
+                   m256 m32))
+         (neg-st (run-prod-semi nsz-inits '(let* ((s_cur i64 536870912))
+                                             (tc-store nursery-size 65536)
+                                             (tc-store semi-size s_cur) (tc-store gc-bytes-live 0))
+                   m256 m32))
+         (neg-ub (run-prod-semi nsz-inits '(let* ((s_cur i64 536870912))
+                                             (set! ghost 1)
+                                             (tc-store semi-size s_cur) (tc-store gc-bytes-live 0))
+                   m256 m32))
+         (neg-ov (run-prod-semi nsz-inits '(let* ((s_cur i64 536887296))
+                                             (tc-store semi-size s_cur)
+                                             (tc-store semi-size (and s_cur -32768))
+                                             (tc-store gc-bytes-live 0))
+                   (+ m256 1) m32))
+         (neg-ps (run-prod-semi nsz-inits '(let* ((live_o i64 (- final_to new_old)) (s_cur i64 536887296))
+                                             (tc-store semi-size s_cur)
+                                             (tc-store gc-bytes-live live_o)
+                                             (if (== live_o 268435457) (tc-store semi-size 536870912)))
+                   (+ m256 1) m32))
+         (neg-in (run-prod-semi '((sz0 i64 (tc-load nursery-size))
+                                  (nsz i64 (if (u>= sz0 734003200) 536870912 sz0)))
+                   semi-ast 209715200 m700))
+         (neg-by (find-semi-spine (list 'let* '((tmp_slot i64 0)) (list 'if '(u< nsz 734003200) semi-ast))))
+         (neg-bo (find-semi-spine (list 'let* '((old_used i64 0))
+                                    (list 'if '(u< nsz 734003200) (list 'let* '((tmp_slot i64 0)) semi-ast)))))
+         (neg-pc (find-path-c-spine (list 'routine "rt_gc_run" nil '-> nil '(attrs noguard)
+                                      (list 'if '(u< nsz 734003200) (list 'let* '((old_used i64 0)) semi-ast)))))
+         (neg-mw (count-var-sets (list 'let* '((old_used i64 0))
+                                   '(if (u>= nsz 734003200) (set! nsz 536870912)) semi-ast) "nsz"))
+         ;; Early-return reachability negative controls: inserting `(if (u>= nsz 734003200) (ret))` either before
+         ;; `tmp_slot` (in `old_used`) OR inside `tmp_slot` MUST be caught by `count-non-oom-rets`.
+         (neg-er1 (count-non-oom-rets (list 'let* '((old_used i64 0)) '(if (u>= nsz 734003200) (ret)) inner-ast)))
+         (neg-er2 (count-non-oom-rets (list 'let* '((tmp_slot i64 0)) '(if (u>= nsz 734003200) (ret)) semi-ast)))
+         ;; Address-vs-size negative control: using `(shl final_to 1)` instead of `s_need` in the 16 KiB rounding
+         ;; expression MUST produce a huge address-derived value (!= 512M+16K) under the nonzero 1 TiB `new_old` base.
+         (neg-ad (run-prod-semi nsz-inits '(let* ((live_o i64 (- final_to new_old))
+                                                  (s_need i64 (shl live_o 1))
+                                                  (s_cur i64 nsz))
+                                             (if (u>= s_need 536870912)
+                                               (let ((sn i64 (if (u>= s_need 2147483648) 2147483648
+                                                               (and (+ (shl final_to 1) 16383) -16384))))
+                                                 (if (u> sn s_cur) (set! s_cur sn))))
+                                             (tc-store semi-size s_cur) (tc-store gc-bytes-live live_o))
+                   (+ m256 1) m32))
+         ;; Loop-return control: `(ret 42)` inside a true loop returns 42 immediately AND skips both trailing `set!`s.
+         (lret-r (eval-as-expr '(progn (while (== 1 1) (ret 42) (set! mark 1)) (set! mark 99))
+                   (put (make-map) "mark" 7)))
+         (lret-st (at lret-r 1))
+         (lret-ok (and (not (has lret-st "__err")) (has lret-st "__ret")
+                       (= (get lret-st "__ret") 42) (= (get lret-st "mark") 7))))
+    (check "AST evaluator negative controls (1 store, 0 non-OOM Path-C rets, 0 muts, addr-vs-size, nsz-init, 3-level bypass, loop-ret, shadow/loop/tc-store/set!/2nd-write/post-sentinel)"
+      (and (= n-semi-stores 1) (= n-pathc-rets 0) (= n-fto-sets 0) (= n-nwo-sets 0)
+           (= neg-er1 1) (= neg-er2 1) (> neg-ad 2147483648) lret-ok (= neg-in m512)
+           (null neg-by) (null neg-bo) (null neg-pc) (= neg-mw 1)
+           (= neg-sh -1) (= neg-lp -1) (= neg-st -1) (= neg-ub -1) (= neg-ov m512) (= neg-ps -1))
+      (cat "n-stores=" (str n-semi-stores) " pathc-rets=" (str n-pathc-rets)
+           " er=(" (str neg-er1) "," (str neg-er2) ") addr-bug=" (str neg-ad) " lret=" (str lret-ok)
+           " init-rw=" (str neg-in) " mut-nsz=" (str neg-mw)
+           " bypass=(" (str (null neg-by)) "," (str (null neg-bo)) "," (str (null neg-pc)) ")"
+           " shadow=" (str neg-sh) " loop=" (str neg-lp) " 2nd-write=" (str neg-ov) " post-sentinel=" (str neg-ps)))))
+
+;; Part E (helper 1a): Production AST boundary sweep (semi-size & rt_w1s_old_keep on x86-64/AArch64) anchored on
+;; `rt_gc_run`'s unconditional Path C spine, delegating negative controls to `test-part-e-neg`.
+(def- test-part-e-ast () -> i64 (!io !fs !exec !try)
+  (let* ((rg (run-cmd (list "./build/alien-compiler" "--call" "xa-air-rt-w1s-rt-gc-run-form-for" "--args" "(nil)")))
+         (rb (run-cmd (list "./build/alien-compiler" "--call" "xa-air-rt-w1s-gc-arena-routines-b" "--args" "()")))
+         (rg-ast (if (= (at rg 0) 0) (car (parse-lisp (at rg 1))) nil))
+         (nsz-inits (if rg-ast (find-nsz-inits rg-ast) nil))
+         (path-c-ast (if rg-ast (find-path-c-spine rg-ast) nil))
+         (inner-ast (if path-c-ast (find-tmp-slot-spine path-c-ast) nil))
+         (semi-ast (if inner-ast (find-semi-spine inner-ast) nil))
+         (n-nsz-sets (if rg-ast (count-var-sets rg-ast "nsz") -1))
+         (ok-rt (if (= (at rb 0) 0) (find-routine (car (parse-lisp (at rb 1))) "rt_w1s_old_keep") nil))
+         (ok-body (if (pairp ok-rt) (cdr (cdr (cdr (cdr (cdr (cdr ok-rt)))))) nil))
+         (m32 33554432) (m256 268435456) (m300 314572800) (m512 536870912)
+         (m544 570425344) (m600 629145600) (m700 734003200) (m800 838860800)
+         (g1 1073741824) (g2 2147483648) (g4 4294967296)
+         (s-z64 (run-prod-semi nsz-inits semi-ast 0 65536))
+         (s-z32 (run-prod-semi nsz-inits semi-ast 0 m32))
+         (s-bm4 (run-prod-semi nsz-inits semi-ast (- m256 4096) m32))
+         (s-bm1 (run-prod-semi nsz-inits semi-ast (- m256 1) m32))
+         (s-b0  (run-prod-semi nsz-inits semi-ast m256 m32))
+         (s-bp1 (run-prod-semi nsz-inits semi-ast (+ m256 1) m32))
+         (s-g1m (run-prod-semi nsz-inits semi-ast (- g1 1) m32))
+         (s-g1  (run-prod-semi nsz-inits semi-ast g1 m32))
+         (s-g2  (run-prod-semi nsz-inits semi-ast g2 m32))
+         (s-300-100 (run-prod-semi nsz-inits semi-ast 104857600 m300))
+         (s-300-200 (run-prod-semi nsz-inits semi-ast 209715200 m300))
+         (s-300-256 (run-prod-semi nsz-inits semi-ast m256 m300))
+         (s-300-300 (run-prod-semi nsz-inits semi-ast m300 m300))
+         (s-700-200 (run-prod-semi nsz-inits semi-ast 209715200 m700))
+         (s-700-300 (run-prod-semi nsz-inits semi-ast m300 m700))
+         (s-700-400 (run-prod-semi nsz-inits semi-ast 419430400 m700))
+         (ok-x64-bm4 (if ok-body (run-prod-old-keep ok-body 0 g4 (- m256 4096) m32 s-bm4) -1))
+         (ok-a64-bm4 (if ok-body (run-prod-old-keep ok-body 1 g4 (- m256 4096) m32 s-bm4) -1))
+         (ok-x64-bm1 (if ok-body (run-prod-old-keep ok-body 0 g4 (- m256 1) m32 s-bm1) -1))
+         (ok-a64-bm1 (if ok-body (run-prod-old-keep ok-body 1 g4 (- m256 1) m32 s-bm1) -1))
+         (ok-x64-b0  (if ok-body (run-prod-old-keep ok-body 0 g4 m256 m32 s-b0) -1))
+         (ok-a64-b0  (if ok-body (run-prod-old-keep ok-body 1 g4 m256 m32 s-b0) -1))
+         (ok-x64-bp1 (if ok-body (run-prod-old-keep ok-body 0 g4 (+ m256 1) m32 s-bp1) -1))
+         (ok-a64-bp1 (if ok-body (run-prod-old-keep ok-body 1 g4 (+ m256 1) m32 s-bp1) -1))
+         (ok-x64-g1  (if ok-body (run-prod-old-keep ok-body 0 g4 g1 m32 s-g1) -1))
+         (ok-a64-g1  (if ok-body (run-prod-old-keep ok-body 1 g4 g1 m32 s-g1) -1))
+         (ok-x64-300 (if ok-body (run-prod-old-keep ok-body 0 g4 209715200 m300 s-300-200) -1))
+         (ok-a64-300 (if ok-body (run-prod-old-keep ok-body 1 g4 209715200 m300 s-300-200) -1))
+         (ok-x64-700 (if ok-body (run-prod-old-keep ok-body 0 g4 419430400 m700 s-700-400) -1))
+         (ok-a64-700 (if ok-body (run-prod-old-keep ok-body 1 g4 419430400 m700 s-700-400) -1))
+         (f0 (check "prod rt_gc_run semi-size boundary sweep (0, 256M-4K, 256M-1, 256M, 256M+1, 1G-1, 1G, 2G)"
+               (and (= n-nsz-sets 0) (= s-z64 65536) (= s-z32 m32) (= s-bm4 m512) (= s-bm1 m512) (= s-b0 m512)
+                    (= s-bp1 (+ m512 16384)) (= s-g1m g2) (= s-g1 g2) (= s-g2 g2))
+               (cat "nsz-sets=" (str n-nsz-sets) " z64=" (str s-z64) " bm4=" (str s-bm4) " bm1=" (str s-bm1)
+                    " b0=" (str s-b0) " bp1=" (str s-bp1) " g1=" (str s-g1) " g2=" (str s-g2))))
+         (f1 (+ f0 (check "prod rt_gc_run semi-size non-power-of-two nurseries (300 MiB & 700 MiB) monotonic & clamped"
+                     (and (= s-300-100 m300) (= s-300-200 m512) (= s-300-256 m512) (= s-300-300 m600)
+                          (= s-700-200 m700) (= s-700-300 m700) (= s-700-400 m800))
+                     (cat "300=(" (str s-300-100) "," (str s-300-200) "," (str s-300-256) "," (str s-300-300)
+                          ") 700=(" (str s-700-200) "," (str s-700-300) "," (str s-700-400) ")"))))
+         (f2 (+ f1 (check "prod rt_w1s_old_keep retained bytes on x86-64 (4K) & AArch64 (16K) across 256M/1G/300M/700M"
+                     (and (= ok-x64-bm4 m544) (= ok-a64-bm4 m544)
+                          (= ok-x64-bm1 (+ m544 4096)) (= ok-a64-bm1 (+ m544 16384))
+                          (= ok-x64-b0 (+ m544 4096)) (= ok-a64-b0 (+ m544 16384))
+                          (= ok-x64-bp1 (+ m544 16384)) (= ok-a64-bp1 (+ m544 16384))
+                          (= ok-x64-g1 (+ (+ g2 m32) 4096)) (= ok-a64-g1 (+ (+ g2 m32) 16384))
+                          (= ok-x64-300 (+ m512 m300)) (= ok-a64-300 (+ m512 m300))
+                          (= ok-x64-700 (+ (+ m800 m700) 4096)) (= ok-a64-700 (+ (+ m800 m700) 16384)))
+                     (cat "x64=(" (str ok-x64-bm4) "," (str ok-x64-bm1) "," (str ok-x64-b0) "," (str ok-x64-bp1) ","
+                          (str ok-x64-g1) "," (str ok-x64-300) "," (str ok-x64-700)
+                          ") a64=(" (str ok-a64-bm4) "," (str ok-a64-bm1) "," (str ok-a64-b0) "," (str ok-a64-bp1) ","
+                          (str ok-a64-g1) "," (str ok-a64-300) "," (str ok-a64-700) ")")))))
+    (+ f2 (test-part-e-neg nsz-inits path-c-ast inner-ast semi-ast))))
+
+;; Part E (helper 2): Unconditional x86-64/AArch64 (--verify-ir) builds + opt-in (`ALIEN_HEAVY_GC_TEST=1`) bounded
+;; (`ulimit -v` + `timeout`) live >256 MiB / 300 MiB stress probes for resource-qualified >=4 GiB hosts.
+(def- test-part-e-live ((dir str)) -> i64 (!io !fs !exec !try)
+  (let* ((src-p (sh/path-join dir "smooth_semi.aln"))
+         (_w (write-file src-p (smooth-semi-src)))
+         (bin-x (sh/path-join dir "smooth_semi_x64"))
+         (bin-a (sh/path-join dir "smooth_semi_a64"))
+         (cx (run-cmd (list "./build/alien" "--file" src-p "-O1" "--verify-ir" "--out-elf" bin-x)))
+         (ca (run-cmd (list "./build/alien" "--file" src-p "-O1" "--target" "aarch64-linux" "--verify-ir" "--out-elf" bin-a)))
+         (f0 (check "x86-64 & AArch64 (--verify-ir) smooth semi-size binaries build cleanly"
+               (and (= (at cx 0) 0) (> (sh/file-size bin-x) 0)
+                    (= (at ca 0) 0) (> (sh/file-size bin-a) 0))
+               (cat "x64=" (str (at cx 0)) " a64=" (str (at ca 0)) " err=" (at cx 2) (at ca 2))))
+         (qemu (find-qemu)))
+    ;; Pre-fix control on run-272m (waves 35 320): MAJOR=5, TRUE_PEAK_LIVE=1,080,283,040 (>1 GiB), HWM=1,411,860 KiB.
+    ;; Heavy ~1 GiB live probes are gated on ALIEN_HEAVY_GC_TEST=1 so ordinary parallel CI suites on bounded containers
+    ;; never trigger a cgroup/host OOM kill, while the deterministic AST sweep and cross-target builds always run.
+    (if (not (heavy-gc-stress-enabled-p))
+      (progn (print "  [SKIP] Part E live >256 MiB / 300 MiB stress probes: set ALIEN_HEAVY_GC_TEST=1 on a >=4 GiB host") f0)
+      (let* ((rx1 (run-cmd (list "/bin/sh" "-c"
+                                 "ulimit -v 1835008 && ALIEN_OLD_VA_CAP=0 exec timeout 60 \"$1\" --call run-272m --gc-stats"
+                                 "_" bin-x)))
+             (maj1 (parse-metric (at rx1 2) "MAJOR="))
+             (tpk1 (parse-metric (at rx1 2) "TRUE_PEAK_LIVE="))
+             (hwm1 (parse-metric (at rx1 1) "HWM="))
+             (rx2 (run-cmd (list "/bin/sh" "-c"
+                                 "ulimit -v 2097152 && ALIEN_OLD_VA_CAP=0 exec timeout 60 \"$1\" --gc-size 314572800 --call run-200m --gc-stats"
+                                 "_" bin-x)))
+             (maj2 (parse-metric (at rx2 2) "MAJOR="))
+             (tpk2 (parse-metric (at rx2 2) "TRUE_PEAK_LIVE="))
+             (hwm2 (parse-metric (at rx2 1) "HWM="))
+             (f1 (+ f0 (check "x86-64 live >256 MiB old-gen avoids +512 MiB cliff (exact SUM/CHURN, MAJOR in 6..20, TRUE_PEAK_LIVE<750M, VmHWM<1100 MiB)"
+                         (and (= (at rx1 0) 0) (s/contains (at rx1 1) "OK SUM=166328 CHURN=1182650 HWM=")
+                              (>= maj1 6) (<= maj1 20) (> tpk1 450000000) (< tpk1 750000000)
+                              (> hwm1 0) (< hwm1 1126400))
+                         (cat "rc=" (str (at rx1 0)) " out=" (s/trim (at rx1 1))
+                              " MAJOR=" (str maj1) " TRUE_PEAK_LIVE=" (str tpk1)))))
+             (f2 (+ f1 (check "x86-64 live non-power-of-two --gc-size 300 MiB smoke/clamp (exact SUM/CHURN, MAJOR in 1..20, TRUE_PEAK_LIVE<750M)"
+                         (and (= (at rx2 0) 0) (s/contains (at rx2 1) "OK SUM=125710 CHURN=628800 HWM=")
+                              (>= maj2 1) (<= maj2 20) (> tpk2 200000000) (< tpk2 750000000)
+                              (> hwm2 0) (< hwm2 1228800))
+                         (cat "rc=" (str (at rx2 0)) " out=" (s/trim (at rx2 1))
+                              " MAJOR=" (str maj2) " TRUE_PEAK_LIVE=" (str tpk2))))))
+        (if (null qemu)
+          (progn (print "  [SKIP] AArch64 live >256 MiB smooth semi-size check: qemu-aarch64 not found") f2)
+          (let* ((ra (run-cmd (list "/bin/sh" "-c"
+                                    "ulimit -v 2621440 && ALIEN_OLD_VA_CAP=0 exec timeout 90 \"$1\" \"$2\" --call run-272m --gc-stats"
+                                    "_" qemu bin-a)))
+                 (maja (parse-metric (at ra 2) "MAJOR="))
+                 (tpka (parse-metric (at ra 2) "TRUE_PEAK_LIVE=")))
+            (+ f2 (check "AArch64 live >256 MiB old-gen avoids +512 MiB cliff (exact SUM/CHURN, MAJOR in 6..25, TRUE_PEAK_LIVE<750M)"
+                    (and (= (at ra 0) 0) (s/contains (at ra 1) "OK SUM=166328 CHURN=1182650 HWM=")
+                         (>= maja 6) (<= maja 25) (> tpka 450000000) (< tpka 750000000))
+                    (cat "rc=" (str (at ra 0)) " out=" (s/trim (at ra 1))
+                         " MAJOR=" (str maja) " TRUE_PEAK_LIVE=" (str tpka))))))))))
+
+;; Part E driver: combines production AST sweep/controls with unconditional builds and preflighted live probes.
+(def- test-part-e ((dir str)) -> i64 (!io !fs !exec !try)
+  (+ (test-part-e-ast) (test-part-e-live dir)))
+
+;; Run Parts A, B, C, D and E inside a private temporary directory and exit 0 iff all checks pass.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((mk (run-cmd (list "/bin/sh" "-c" "mktemp -d /tmp/alien_bss_gc_XXXXXX")))
          (dir (s/trim (at mk 1))))
     (if (or (not (= (at mk 0) 0)) (fx= (len dir) 0))
@@ -457,7 +1052,9 @@
              (fc (test-part-c dir))
              (_ (print "=== Part D: -O1 & --mod-cache --gc-size Parity ==="))
              (fd (test-part-d dir))
+             (_ (print "=== Part E: Smooth >=512 MiB Major-GC semi-size Retuning ==="))
+             (fe (test-part-e dir))
              (_ (sys-exec (list "rm" "-rf" dir) ""))
-             (tot (+ (+ fa fb) (+ fc fd))))
+             (tot (+ (+ (+ fa fb) (+ fc fd)) fe)))
         (print (cat "=== lib_bss_gc_cap_test: FAIL=" (str tot) " ==="))
         (if (= tot 0) 0 1)))))
