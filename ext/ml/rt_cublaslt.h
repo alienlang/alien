@@ -131,6 +131,9 @@ typedef struct {
 #define RT_LT_SELECT_BUDGET_NS UINT64_C(200000000)
 #define RT_LT_SELECT_PRUNE_RATIO 1.20f
 #define RT_LT_SELECT_WIN_RATIO 0.97f
+/* Scoped deeper budget and tighter win margin strictly for LT_GEMM_ACC strict-IEEE FP32 algo-ID sweep. */
+#define RT_LT_ACC_F32_SWEEP_BUDGET_NS UINT64_C(1200000000)
+#define RT_LT_ACC_F32_WIN_RATIO 0.995f
 #define RT_LT_TUNE_SCRATCH_MAX_BYTES (128u * 1024u * 1024u)
 #define RT_LT_TUNE_MIN_HITS_DEFAULT 2u
 /* A plain search gets RT_LT_PLAIN_BUDGET_SCALE times the cost of timing heuristic #0, clamped
@@ -207,6 +210,21 @@ struct RtCublasLt {
     int n_graph_ws[RT_MAX_CGRAPHS];
     int total_graph_slots;
     int live_graph_ws_total;
+    int reclaimable_graph_ws;
+    int reclaimable_gids[RT_MAX_CGRAPHS];
+    uint8_t reclaimable_queued[RT_MAX_CGRAPHS];
+    int16_t reclaimable_ws_cnt[RT_MAX_CGRAPHS];
+    int n_reclaimable_gids;
+    /* O(1) size-bucketed dead-graph transpose-scratch index (bucket b = floor(log2(max_sc))). */
+    int reclaimable_graph_scratch;
+    uint64_t tbkt_mask;
+    int16_t tbkt_head[64];
+    int16_t tbkt_next[RT_MAX_CGRAPHS];
+    int16_t tbkt_prev[RT_MAX_CGRAPHS];
+    int8_t tbkt_of_gid[RT_MAX_CGRAPHS];
+    uint8_t tbkt_queued[RT_MAX_CGRAPHS];
+    int16_t reclaimable_sc_cnt[RT_MAX_CGRAPHS];
+    size_t tbkt_gid_max[RT_MAX_CGRAPHS];
     CUdeviceptr spare_graph_ws[RT_MAX_CGRAPHS * RT_LT_MAX_GRAPH_STREAMS], plan_ws;
     int n_spare_graph_ws;
     uint64_t graph_ws_recycled;
@@ -285,19 +303,10 @@ static void rt_lt_free_bufs(RtState *st, RtLtStreamBufs *bufs) {
 /* rt_cuda_graph.h marks an aborted capture so an incomplete graph cannot replay. */
 static void rt_cgraph_mark_failed(RtState *st);
 
-/* rt_plan.h: true while a compiled plan holds an instantiated PLAN_RUN CUDA Graph exec. */
-static bool rt_plan_graph_live(const RtCompiledPlan *pl);
-
-/* True while any CUDA Graph exec exists, a CGRAPH_BEGIN / CGRAPH_END graph or a plan's captured
- * PLAN_RUN graph, since a replay may use any stream's Lt buffers. */
+/* O(1) live-graph check via maintained live_cgraph_count and live_plan_cgraph_count
+ * (zero scans over RT_MAX_CGRAPHS or RT_MAX_PLANS). */
 static bool rt_lt_graphs_live(const RtState *st) {
-    for (int i = 1; i < RT_MAX_CGRAPHS; ++i) {
-        if (st->cgraphs[i].in_use) return true;
-    }
-    for (int i = 0; i < RT_MAX_PLANS; ++i) {
-        if (st->plans[i] && rt_plan_graph_live(st->plans[i])) return true;
-    }
-    return false;
+    return st && (st->live_cgraph_count > 0 || st->live_plan_cgraph_count > 0);
 }
 
 #ifdef ALIEN_ML_RT_FFI_SELFTEST
@@ -309,13 +318,166 @@ static int g_st_ws_graph_scans = 0;
 
 static CUdeviceptr rt_lt_recycle_workspace(RtState *st);
 
-/* Single-sweep O(G) reclaim after graph destruction (with O(1) steady-state fast-path):
- * refills the reserve bank (up to RT_LT_GRAPH_RESERVES) from dead graphs, frees excess
- * workspaces immediately, drains dead-graph transpose scratch slots (recycling up to
- * RT_LT_MAX_GRAPH_STREAMS largest heads into spare_transpose[]), trims excess spares
- * above RT_LT_GRAPH_RESERVES and superseded generations/retired streams once no graph
- * is live, and clears reap_pending. If called during capture (e.g. mid-capture CGRAPH_FREE),
- * defers reclaim by setting reap_pending = true for CGRAPH_END / next capture. */
+static inline int rt_lt_tbkt_of(size_t bytes) {
+    if (bytes <= 1u) return 0;
+    return 63 - __builtin_clzll((unsigned long long)bytes);
+}
+
+static void rt_lt_tbkt_remove(struct RtCublasLt *lt, int gid) {
+    if (!lt || gid <= 0 || gid >= RT_MAX_CGRAPHS || !lt->tbkt_queued[gid]) return;
+    int b = (int)lt->tbkt_of_gid[gid];
+    int16_t prev = lt->tbkt_prev[gid];
+    int16_t next = lt->tbkt_next[gid];
+    if (prev > 0) lt->tbkt_next[prev] = next;
+    else if (b >= 0 && b < 64) lt->tbkt_head[b] = next;
+    if (next > 0) lt->tbkt_prev[next] = prev;
+    lt->tbkt_prev[gid] = 0;
+    lt->tbkt_next[gid] = 0;
+    lt->tbkt_queued[gid] = 0;
+    lt->tbkt_gid_max[gid] = 0;
+    if (b >= 0 && b < 64 && lt->tbkt_head[b] == 0) {
+        lt->tbkt_mask &= ~(UINT64_C(1) << b);
+    }
+    if (lt->reclaimable_sc_cnt[gid] > 0) {
+        lt->reclaimable_graph_scratch -= lt->reclaimable_sc_cnt[gid];
+        if (lt->reclaimable_graph_scratch < 0) lt->reclaimable_graph_scratch = 0;
+        lt->reclaimable_sc_cnt[gid] = 0;
+    }
+}
+
+static void rt_lt_tbkt_push(struct RtCublasLt *lt, int gid, size_t max_bytes, int sc_cnt) {
+    if (!lt || gid <= 0 || gid >= RT_MAX_CGRAPHS || max_bytes == 0 || sc_cnt <= 0) return;
+    if (lt->tbkt_queued[gid]) rt_lt_tbkt_remove(lt, gid);
+    int b = rt_lt_tbkt_of(max_bytes);
+    int16_t old_head = lt->tbkt_head[b];
+    lt->tbkt_prev[gid] = 0;
+    lt->tbkt_next[gid] = old_head;
+    if (old_head > 0) lt->tbkt_prev[old_head] = (int16_t)gid;
+    lt->tbkt_head[b] = (int16_t)gid;
+    lt->tbkt_of_gid[gid] = (int8_t)b;
+    lt->tbkt_queued[gid] = 1;
+    lt->tbkt_gid_max[gid] = max_bytes;
+    lt->reclaimable_sc_cnt[gid] = (int16_t)sc_cnt;
+    lt->reclaimable_graph_scratch += sc_cnt;
+    lt->tbkt_mask |= (UINT64_C(1) << b);
+}
+
+/* Drains dead graph gid's leased workspaces and transpose scratch slots in strict O(1)
+ * (bounded by RT_LT_MAX_GRAPH_STREAMS == 18) with zero scan over the graph table.
+ * Refuses to reap a live graph slot (in_use == true) if gid was reused while queued. */
+static void rt_cublaslt_reap_one_gid(RtState *st, int i) {
+    struct RtCublasLt *lt = st ? st->cublaslt : NULL;
+    if (!lt || i <= 0 || i >= RT_MAX_CGRAPHS) return;
+    if (st->cgraphs[i].in_use) {
+        if (lt->reclaimable_ws_cnt[i] > 0) {
+            lt->reclaimable_graph_ws -= lt->reclaimable_ws_cnt[i];
+            if (lt->reclaimable_graph_ws < 0) lt->reclaimable_graph_ws = 0;
+            lt->reclaimable_ws_cnt[i] = 0;
+        }
+        lt->reclaimable_queued[i] = 0;
+        rt_lt_tbkt_remove(lt, i);
+        return;
+    }
+    int cnt = lt->n_graph_ws[i];
+    rt_lt_tbkt_remove(lt, i);
+    if (lt->reclaimable_ws_cnt[i] > 0) {
+        lt->reclaimable_graph_ws -= lt->reclaimable_ws_cnt[i];
+        if (lt->reclaimable_graph_ws < 0) lt->reclaimable_graph_ws = 0;
+        lt->reclaimable_ws_cnt[i] = 0;
+    }
+    lt->reclaimable_queued[i] = 0;
+    if (cnt == 0) return;
+    for (int k = 0; k < cnt; ++k) {
+        CUdeviceptr ws = lt->graph_ws[i][k].ws;
+        if (ws) {
+            lt->graph_ws[i][k].ws = 0;
+            lt->live_graph_ws_total--;
+            if (lt->n_spare_graph_ws < RT_LT_GRAPH_RESERVES) {
+                lt->spare_graph_ws[lt->n_spare_graph_ws++] = ws;
+                lt->graph_ws_recycled++;
+            } else {
+                st->cu.cuMemFree_v2(ws);
+            }
+        }
+        RtLtScratch *sc = lt->graph_ws[i][k].scratch;
+        lt->graph_ws[i][k].scratch = NULL;
+        if (!sc) continue;
+        /* Dead graph i's private scratch generations are unreferenced by any other graph. */
+        if (sc->previous) {
+            rt_lt_free_scratch(st, sc->previous);
+            sc->previous = NULL;
+        }
+        int target = -1;
+        size_t smallest = sc->bytes;
+        for (int s = 0; s < RT_LT_MAX_GRAPH_STREAMS; ++s) {
+            if (!lt->spare_transpose[s].scratch) {
+                target = s;
+                break;
+            }
+            if (lt->spare_transpose[s].scratch->bytes < smallest) {
+                smallest = lt->spare_transpose[s].scratch->bytes;
+                target = s;
+            }
+        }
+        if (target >= 0) {
+            rt_lt_free_scratch(st, lt->spare_transpose[target].scratch);
+            lt->spare_transpose[target].scratch = sc;
+        } else {
+            rt_lt_free_scratch(st, sc);
+        }
+    }
+    memset(lt->graph_ws[i], 0, (size_t)cnt * sizeof(RtLtGraphWsSlot));
+    lt->n_graph_ws[i] = 0;
+    lt->total_graph_slots -= cnt;
+}
+
+/* Records dead graph gid's leased workspaces and transpose scratch onto the O(1) indexed
+ * reclaimable_gids stack and size-bucketed tbkt list so recycle and teardown never scan the table. */
+static void rt_cublaslt_on_cgraph_free(RtState *st, int gid) {
+    struct RtCublasLt *lt = st ? st->cublaslt : NULL;
+    if (!lt || gid <= 0 || gid >= RT_MAX_CGRAPHS) return;
+    if (lt->n_graph_ws[gid] == 0) return;
+    int ws_cnt = 0, sc_cnt = 0;
+    size_t max_sc = 0;
+    for (int k = 0; k < lt->n_graph_ws[gid]; ++k) {
+        if (lt->graph_ws[gid][k].ws) ws_cnt++;
+        RtLtScratch *sc = lt->graph_ws[gid][k].scratch;
+        if (sc) {
+            sc_cnt++;
+            if (sc->bytes > max_sc) max_sc = sc->bytes;
+        }
+    }
+    if (ws_cnt > 0 && !lt->reclaimable_queued[gid] && lt->n_reclaimable_gids < RT_MAX_CGRAPHS) {
+        lt->reclaimable_gids[lt->n_reclaimable_gids++] = gid;
+        lt->reclaimable_queued[gid] = 1;
+        lt->reclaimable_ws_cnt[gid] = (int16_t)ws_cnt;
+        lt->reclaimable_graph_ws += ws_cnt;
+    }
+    if (sc_cnt > 0 && max_sc > 0) {
+        rt_lt_tbkt_push(lt, gid, max_sc, sc_cnt);
+    }
+    if (st->cu.is_capturing) lt->reap_pending = true;
+}
+
+/* Drains all queued dead graphs from reclaimable_gids and tbkt in O(k) with zero scan over
+ * 1..RT_MAX_CGRAPHS. Skips any queued gid that became in_use again without corrupting counts. */
+static void rt_cublaslt_drain_reclaimable(RtState *st) {
+    struct RtCublasLt *lt = st ? st->cublaslt : NULL;
+    if (!lt || st->cu.is_capturing) return;
+    while (lt->n_reclaimable_gids > 0) {
+        int qid = lt->reclaimable_gids[--lt->n_reclaimable_gids];
+        rt_cublaslt_reap_one_gid(st, qid);
+    }
+    while (lt->tbkt_mask != 0) {
+        int b = __builtin_ctzll(lt->tbkt_mask);
+        int qid = (int)lt->tbkt_head[b];
+        rt_cublaslt_reap_one_gid(st, qid);
+    }
+}
+
+/* Reclaims dead graph workspaces/scratch and retired stream buffers in strictly O(k) via
+ * maintained O(1) counters (live_cgraph_count, live_plan_cgraph_count) and reclaimable queues
+ * with zero full scans over RT_MAX_CGRAPHS or RT_MAX_PLANS. */
 static void rt_cublaslt_reap_retired(RtState *st) {
     struct RtCublasLt *lt = st->cublaslt;
     if (!lt) return;
@@ -323,72 +485,8 @@ static void rt_cublaslt_reap_retired(RtState *st) {
         lt->reap_pending = true;
         return;
     }
-    if (!lt->reap_pending && lt->total_graph_slots == 0 && lt->n_retired == 0 &&
-        lt->n_spare_graph_ws <= RT_LT_GRAPH_RESERVES) {
-        return;
-    }
-    RT_LT_NOTE_GRAPH_SCAN();
-    bool any_cgraph_live = false;
-    for (int i = 1; i < RT_MAX_CGRAPHS; ++i) {
-        if (st->cgraphs[i].in_use) {
-            any_cgraph_live = true;
-            continue;
-        }
-        int cnt = lt->n_graph_ws[i];
-        if (cnt == 0) continue;
-        for (int k = 0; k < cnt; ++k) {
-            CUdeviceptr ws = lt->graph_ws[i][k].ws;
-            if (ws) {
-                lt->graph_ws[i][k].ws = 0;
-                lt->live_graph_ws_total--;
-                if (lt->n_spare_graph_ws < RT_LT_GRAPH_RESERVES) {
-                    lt->spare_graph_ws[lt->n_spare_graph_ws++] = ws;
-                    lt->graph_ws_recycled++;
-                } else {
-                    st->cu.cuMemFree_v2(ws);
-                }
-            }
-            RtLtScratch *sc = lt->graph_ws[i][k].scratch;
-            lt->graph_ws[i][k].scratch = NULL;
-            if (!sc) continue;
-            /* Dead graph i's private scratch generations are unreferenced by any other graph. */
-            if (sc->previous) {
-                rt_lt_free_scratch(st, sc->previous);
-                sc->previous = NULL;
-            }
-            int target = -1;
-            size_t smallest = sc->bytes;
-            for (int s = 0; s < RT_LT_MAX_GRAPH_STREAMS; ++s) {
-                if (!lt->spare_transpose[s].scratch) {
-                    target = s;
-                    break;
-                }
-                if (lt->spare_transpose[s].scratch->bytes < smallest) {
-                    smallest = lt->spare_transpose[s].scratch->bytes;
-                    target = s;
-                }
-            }
-            if (target >= 0) {
-                rt_lt_free_scratch(st, lt->spare_transpose[target].scratch);
-                lt->spare_transpose[target].scratch = sc;
-            } else {
-                rt_lt_free_scratch(st, sc);
-            }
-        }
-        memset(lt->graph_ws[i], 0, (size_t)cnt * sizeof(RtLtGraphWsSlot));
-        lt->n_graph_ws[i] = 0;
-        lt->total_graph_slots -= cnt;
-    }
-    bool graphs_live = any_cgraph_live;
-    if (!graphs_live) {
-        for (int i = 0; i < RT_MAX_PLANS; ++i) {
-            if (st->plans[i] && rt_plan_graph_live(st->plans[i])) {
-                graphs_live = true;
-                break;
-            }
-        }
-    }
-    if (!graphs_live) {
+    rt_cublaslt_drain_reclaimable(st);
+    if (!rt_lt_graphs_live(st)) {
         while (lt->n_spare_graph_ws > RT_LT_GRAPH_RESERVES) {
             CUdeviceptr excess = lt->spare_graph_ws[--lt->n_spare_graph_ws];
             lt->spare_graph_ws[lt->n_spare_graph_ws] = 0;
@@ -891,61 +989,221 @@ static bool rt_lt_should_tune_now(RtState *st, bool prepare) {
     return st->plan_warmup_dry || rt_lt_tune_min_hits(st) <= 1u;
 }
 
+/* Reserves ~16.7% (at least 5 ms when budget >= 30 ms) of a tuning budget for confirming
+ * measured winners after exploration yields. */
+static uint64_t rt_lt_confirm_reserve_ns(uint64_t budget_ns) {
+    if (budget_ns < UINT64_C(30000000)) return 0;
+    uint64_t sixth = budget_ns / 6u;
+    return sixth > UINT64_C(5000000) ? sixth : UINT64_C(5000000);
+}
+
+/* Polls lt->tune_stop with deadline awareness via cuEventQuery (sched_yield + 50 us backoff).
+ * Checks deadline unconditionally BEFORE event_query (even when event_query == NULL) so an
+ * already-expired budget always rejects while draining the single in-flight event safely.
+ * Returns 1 when complete within deadline, 0 on deadline expiry (drained), or -1 on CUDA error. */
+static int rt_lt_wait_event_deadline(const CudaApi *cu, const struct RtCublasLt *lt, uint64_t deadline) {
+    if (deadline && !rt_lt_budget_left(deadline)) {
+        /* Drain the already-enqueued event safely so scratch_out stays valid until GPU finishes. */
+        return cu->cuEventSynchronize(lt->tune_stop) == CUDA_SUCCESS ? 0 : -1;
+    }
+    if (!deadline || !lt->event_query) {
+        if (cu->cuEventSynchronize(lt->tune_stop) != CUDA_SUCCESS) return -1;
+        return (deadline && !rt_lt_budget_left(deadline)) ? 0 : 1;
+    }
+    int spins = 0;
+    for (;;) {
+        if (!rt_lt_budget_left(deadline)) {
+            return cu->cuEventSynchronize(lt->tune_stop) == CUDA_SUCCESS ? 0 : -1;
+        }
+        CUresult q = lt->event_query(lt->tune_stop);
+        if (q == CUDA_SUCCESS) return rt_lt_budget_left(deadline) ? 1 : 0;
+        if (q != RT_LT_EVENT_NOT_READY) return -1;
+        if (spins < 64) {
+            sched_yield();
+            spins++;
+        } else {
+            struct timespec ts = {0, 50000};
+            (void)nanosleep(&ts, NULL);
+        }
+    }
+}
+
+/* Drains enqueued tuning work via event or stream sync; poisons st when completion cannot be
+ * confirmed so callers quarantine temporary scratch buffers instead of freeing live VRAM. */
+static bool rt_lt_drain_stream_or_poison(RtState *st, bool try_event) {
+    CudaApi *cu = &st->cu;
+    struct RtCublasLt *lt = st->cublaslt;
+    if (try_event && lt && lt->tune_stop && cu->cuEventRecord && cu->cuEventSynchronize &&
+        cu->cuEventRecord(lt->tune_stop, cu->stream) == CUDA_SUCCESS &&
+        cu->cuEventSynchronize(lt->tune_stop) == CUDA_SUCCESS) {
+        return true;
+    }
+    if (rt_cuda_sync(st) == CUDA_SUCCESS) return true;
+    st->poisoned = true;
+    return false;
+}
+
 /* Times one cuBLASLt candidate (or classic cuBLAS when candidate == NULL): 2 warmups + median of 5 GPU events,
- * pruning early when the first timed sample exceeds prune_ms. */
+ * pruning early when the first timed sample exceeds prune_ms or when deadline expires mid-poll.
+ * Always drains any already-enqueued warmup/sample work before returning on expiry so caller scratch stays live. */
 static float rt_lt_measure(RtState *st, const RtLtStreamBufs *bufs, const RtLtEntry *e, const RtSlot *a,
                            const RtSlot *b, const RtSlot *c_in, void *out, const RtLtHeuristic *candidate,
-                           float prune_ms) {
+                           float prune_ms, uint64_t deadline) {
     CudaApi *cu = &st->cu;
     struct RtCublasLt *lt = st->cublaslt;
     RtLtKey key = e->key;
     if (!a || !b || a->dtype != key.dtype || b->dtype != key.dtype) return INFINITY;
+    if (deadline && !rt_lt_budget_left(deadline)) return INFINITY;
     float beta = key.acc ? 1.0f : 0.0f;
     const void *first = (const void *)(uintptr_t)b->dev_ptr;
     const void *cp = (key.acc && c_in) ? (const void *)(uintptr_t)c_in->dev_ptr : out;
     RtSlot out_slot = {.in_use = true, .is_cuda = true, .dtype = key.dtype,
                        .dev_ptr = (CUdeviceptr)(uintptr_t)out,
                        .numel = (int64_t)(key.m - 1) * key.ldc + key.n};
+    bool enqueued = false;
     for (int w = 0; w < RT_LT_TUNE_WARMUPS; ++w) {
+        if (deadline && !rt_lt_budget_left(deadline)) goto expired_drain;
         cublasStatus_t s = candidate
             ? rt_lt_matmul_raw_ex(st, bufs, e, first, a, cp, out, beta, &candidate->algo, candidate->workspace_size)
             : rt_cublas_classic_gemm(st, a, b, &out_slot, key.m, key.n, key.k, key.ta, key.tb, key.lda, key.ldb, key.ldc);
         if (s != CUBLAS_STATUS_SUCCESS) goto failed;
+        enqueued = true;
     }
     float samples[RT_LT_TUNE_SAMPLES];
     for (int i = 0; i < RT_LT_TUNE_SAMPLES; ++i) {
+        if (deadline && !rt_lt_budget_left(deadline)) goto expired_drain;
         if (cu->cuEventRecord(lt->tune_start, cu->stream) != CUDA_SUCCESS) goto failed;
         cublasStatus_t s = candidate
             ? rt_lt_matmul_raw_ex(st, bufs, e, first, a, cp, out, beta, &candidate->algo, candidate->workspace_size)
             : rt_cublas_classic_gemm(st, a, b, &out_slot, key.m, key.n, key.k, key.ta, key.tb, key.lda, key.ldb, key.ldc);
         if (s != CUBLAS_STATUS_SUCCESS ||
-            cu->cuEventRecord(lt->tune_stop, cu->stream) != CUDA_SUCCESS ||
-            cu->cuEventSynchronize(lt->tune_stop) != CUDA_SUCCESS ||
-            cu->cuEventElapsedTime(&samples[i], lt->tune_start, lt->tune_stop) != CUDA_SUCCESS) goto failed;
+            cu->cuEventRecord(lt->tune_stop, cu->stream) != CUDA_SUCCESS) goto failed;
+        enqueued = true;
+        int wr = rt_lt_wait_event_deadline(cu, lt, deadline);
+        if (wr < 0) goto failed;
+        enqueued = false;
+        if (wr == 0) return INFINITY;
+        if (cu->cuEventElapsedTime(&samples[i], lt->tune_start, lt->tune_stop) != CUDA_SUCCESS) goto failed;
         if (!isfinite(samples[i]) || samples[i] <= 0.0f) goto failed;
         if (i == 0 && isfinite(prune_ms) && samples[0] > prune_ms) return INFINITY;
     }
     return rt_lt_median5(samples);
 
-failed:
-    /* A timing error can be an earlier execution fault. */
-    (void)rt_cuda_sync(st);
+expired_drain:
+    if (enqueued) (void)rt_lt_drain_stream_or_poison(st, true);
     return INFINITY;
+
+failed:
+    /* A timing or drain error can be an earlier execution fault; poison if sync fails so callers
+     * quarantine scratch_out rather than freeing VRAM with unconfirmed in-flight GPU work. */
+    (void)rt_lt_drain_stream_or_poison(st, false);
+    return INFINITY;
+}
+
+/* Sweeps cuBLASLt FP32 algo IDs (tiles/stages/splitK/swizzle) for beta=1.0 LT_GEMM_ACC when heuristics
+ * miss a faster strict-IEEE COMPUTE_32F configuration (explores up to explore_deadline, reserving time
+ * up to confirm_deadline so measured winners confirm instead of being discarded on expiry). */
+static void rt_lt_acc_sweep_f32(RtState *st, const RtLtStreamBufs *bufs, const RtLtEntry *e, const RtSlot *a,
+                                const RtSlot *b, const RtSlot *c_in, void *out, size_t available,
+                                uint64_t explore_deadline, uint64_t confirm_deadline,
+                                RtLtHeuristic *best_out, float *best_ms_io) {
+    struct RtCublasLt *lt = st->cublaslt;
+    if (!lt->lib || !lt->algo_check || !lt->algo_cfg_set || !isfinite(*best_ms_io)) return;
+    if (explore_deadline && !rt_lt_budget_left(explore_deadline)) return;
+    typedef cublasStatus_t (*LtGetIdsFn)(RtLtHandle, int, int, int, int, int, int, int, int *, int *);
+    typedef cublasStatus_t (*LtAlgoInitFn)(RtLtHandle, int, int, int, int, int, int, int, RtLtAlgo *);
+    typedef cublasStatus_t (*LtAlgoCapFn)(const RtLtAlgo *, int, void *, size_t, size_t *);
+    LtGetIdsFn get_ids = (LtGetIdsFn)dlsym(lt->lib, "cublasLtMatmulAlgoGetIds");
+    LtAlgoInitFn init = (LtAlgoInitFn)dlsym(lt->lib, "cublasLtMatmulAlgoInit");
+    LtAlgoCapFn cap = (LtAlgoCapFn)dlsym(lt->lib, "cublasLtMatmulAlgoCapGetAttribute");
+    if (!get_ids || !init || !cap) return;
+    enum { COMPUTE_32F = 68, R_32F = 0, CAP_SPLITK = 0, CAP_RED = 1, CAP_SWZ = 2, CAP_TILES = 6, CAP_STAGES = 13,
+           CFG_TILE = 1, CFG_SPLITK = 2, CFG_RED = 3, CFG_SWZ = 4, CFG_STAGES = 6 };
+    int ids[64], nids = 0;
+    if (get_ids(lt->handle, COMPUTE_32F, R_32F, R_32F, R_32F, R_32F, R_32F, 64, ids, &nids) != CUBLAS_STATUS_SUCCESS)
+        return;
+    if (nids > 64) nids = 64;
+    static const int splits[] = {1, 2, 3, 4, 6, 8};
+    RtLtHeuristic cand_best = *best_out;
+    float best_ms = *best_ms_io;
+    bool improved = false;
+    for (int ii = 0; ii < nids && !st->poisoned && (!explore_deadline || rt_lt_budget_left(explore_deadline)); ++ii) {
+        RtLtAlgo base;
+        if (init(lt->handle, COMPUTE_32F, R_32F, R_32F, R_32F, R_32F, R_32F, ids[ii], &base) != CUBLAS_STATUS_SUCCESS)
+            continue;
+        int tiles[64], stages[64], splitk = 0, swz = 0;
+        uint32_t red_mask = 0;
+        size_t sz = 0;
+        int nt = 0, ns = 0;
+        if (cap(&base, CAP_TILES, tiles, sizeof(tiles), &sz) == CUBLAS_STATUS_SUCCESS) nt = (int)(sz / sizeof(int));
+        if (cap(&base, CAP_STAGES, stages, sizeof(stages), &sz) == CUBLAS_STATUS_SUCCESS) ns = (int)(sz / sizeof(int));
+        if (nt > 64) nt = 64;
+        if (ns > 64) ns = 64;
+        if (nt <= 0) { tiles[0] = 0; nt = 1; }
+        if (ns <= 0) { stages[0] = 0; ns = 1; }
+        (void)cap(&base, CAP_SPLITK, &splitk, sizeof(splitk), &sz);
+        (void)cap(&base, CAP_SWZ, &swz, sizeof(swz), &sz);
+        (void)cap(&base, CAP_RED, &red_mask, sizeof(red_mask), &sz);
+        for (int t = nt - 1; t >= 0 && !st->poisoned && (!explore_deadline || rt_lt_budget_left(explore_deadline)); --t)
+            for (int g = 0; g < ns && !st->poisoned && (!explore_deadline || rt_lt_budget_left(explore_deadline)); ++g)
+                for (int si = 0; si < 6 && !st->poisoned && (!explore_deadline || rt_lt_budget_left(explore_deadline)); ++si)
+                    for (int sw = 0; sw <= (swz ? 1 : 0) && !st->poisoned && (!explore_deadline || rt_lt_budget_left(explore_deadline)); ++sw) {
+                        int sk = splits[si];
+                        if (sk > 1 && (!splitk || !(red_mask & 2u))) continue;
+                        uint32_t r2 = sk > 1 ? 2u : 0u;
+                        RtLtAlgo cfg = base;
+                        RtLtHeuristic chk;
+                        if (lt->algo_cfg_set(&cfg, CFG_TILE, &tiles[t], sizeof(int)) != CUBLAS_STATUS_SUCCESS ||
+                            lt->algo_cfg_set(&cfg, CFG_STAGES, &stages[g], sizeof(int)) != CUBLAS_STATUS_SUCCESS ||
+                            lt->algo_cfg_set(&cfg, CFG_SPLITK, &sk, sizeof(int)) != CUBLAS_STATUS_SUCCESS ||
+                            lt->algo_cfg_set(&cfg, CFG_SWZ, &sw, sizeof(int)) != CUBLAS_STATUS_SUCCESS ||
+                            lt->algo_cfg_set(&cfg, CFG_RED, &r2, sizeof(r2)) != CUBLAS_STATUS_SUCCESS)
+                            continue;
+                        memset(&chk, 0, sizeof(chk));
+                        if (lt->algo_check(lt->handle, e->op, e->first, e->second, e->out, e->out, &cfg, &chk) !=
+                                CUBLAS_STATUS_SUCCESS ||
+                            chk.state != CUBLAS_STATUS_SUCCESS || chk.workspace_size > available)
+                            continue;
+                        chk.algo = cfg;
+                        float ms = rt_lt_measure(st, bufs, e, a, b, c_in, out, &chk,
+                                                 best_ms * RT_LT_SELECT_PRUNE_RATIO, explore_deadline);
+                        if (isfinite(ms) && ms < best_ms) {
+                            best_ms = ms;
+                            cand_best = chk;
+                            improved = true;
+                        }
+                    }
+    }
+    if (improved && !st->poisoned && best_ms < (*best_ms_io) * RT_LT_ACC_F32_WIN_RATIO &&
+        (!confirm_deadline || rt_lt_budget_left(confirm_deadline))) {
+        float re_base = rt_lt_measure(st, bufs, e, a, b, c_in, out, best_out, INFINITY, confirm_deadline);
+        if (!st->poisoned && isfinite(re_base) && (!confirm_deadline || rt_lt_budget_left(confirm_deadline))) {
+            float re_win = rt_lt_measure(st, bufs, e, a, b, c_in, out, &cand_best, INFINITY, confirm_deadline);
+            if (isfinite(re_win) && re_win < fminf(*best_ms_io, re_base) * RT_LT_ACC_F32_WIN_RATIO) {
+                *best_out = cand_best;
+                *best_ms_io = re_win;
+            }
+        }
+    }
 }
 
 /* Epilogue prepares leave user slots untouched by using the tail of workspace or a capped temp scratch as D. */
 static int rt_lt_select_algo(RtState *st, const RtLtStreamBufs *bufs, const RtLtEntry *e, const RtSlot *a,
                              const RtSlot *b, const RtSlot *c_in, const RtLtHeuristic *candidates, int first, int count,
-                             bool *prefer_classic_out) {
+                             bool *prefer_classic_out, RtLtHeuristic *override_out, bool *has_override_out) {
     if (prefer_classic_out) *prefer_classic_out = false;
+    if (has_override_out) *has_override_out = false;
     if (st->deterministic) return first;
     RtLtKey key = e->key;
     if (!a || !b || a->dtype != key.dtype || b->dtype != key.dtype) return first;
     uint64_t output_elems = (uint64_t)key.m * key.n;
     bool try_classic = prefer_classic_out && !key.acc && key.ep == RT_LT_NONE && !key.tf32 &&
                        st->cublas.loaded && !st->cu.is_mock;
+    bool try_acc_f32_sweep = key.acc && key.dtype == DT_F32 && !key.tf32 && key.ep == RT_LT_NONE &&
+                             override_out && has_override_out;
     /* Event timing on small GEMMs is sensitive to host enqueue gaps. */
-    if ((first + 1 >= count && !try_classic) || output_elems > RT_LT_TUNE_MAX_FMA / (uint64_t)key.k ||
+    if ((first + 1 >= count && !try_classic && !try_acc_f32_sweep) ||
+        output_elems > RT_LT_TUNE_MAX_FMA / (uint64_t)key.k ||
         output_elems * key.k < RT_LT_TUNE_MIN_FMA ||
         (key.ep != RT_LT_NONE && key.ep != RT_LT_BIAS && key.ep != RT_LT_RELU_BIAS &&
          key.ep != RT_LT_GELU_BIAS && key.ep != RT_LT_SILU_BIAS && key.ep != RT_LT_RELU &&
@@ -983,38 +1241,60 @@ static int rt_lt_select_algo(RtState *st, const RtLtStreamBufs *bufs, const RtLt
         if (st->cu.aux_stream) (void)st->cu.cuStreamSynchronize(st->cu.aux_stream);
     }
     uint64_t t0 = rt_lt_monotonic_ns();
-    uint64_t deadline = t0 ? t0 + rt_lt_select_budget_ns() : 0;
-    float baseline = rt_lt_measure(st, bufs, e, a, b, c_in, out, &candidates[first], INFINITY);
+    uint64_t budget_ns = (try_acc_f32_sweep && !getenv("ALIEN_ML_LT_TUNE_BUDGET_MS"))
+                             ? RT_LT_ACC_F32_SWEEP_BUDGET_NS
+                             : rt_lt_select_budget_ns();
+    uint64_t confirm_reserve_ns = rt_lt_confirm_reserve_ns(budget_ns);
+    uint64_t deadline = t0 ? t0 + budget_ns : 0;
+    uint64_t explore_deadline = deadline ? (deadline - confirm_reserve_ns) : 0;
+    float baseline = rt_lt_measure(st, bufs, e, a, b, c_in, out, &candidates[first], INFINITY, deadline);
     float best_time = baseline;
     int best = first;
     for (int i = first + 1; i < count && !st->poisoned; ++i) {
-        if (deadline && !rt_lt_budget_left(deadline)) break;
+        if (explore_deadline && !rt_lt_budget_left(explore_deadline)) break;
         if (candidates[i].state != CUBLAS_STATUS_SUCCESS || candidates[i].workspace_size > available) continue;
         float prune = isfinite(best_time) ? best_time * RT_LT_SELECT_PRUNE_RATIO : INFINITY;
-        float ms = rt_lt_measure(st, bufs, e, a, b, c_in, out, &candidates[i], prune);
+        float ms = rt_lt_measure(st, bufs, e, a, b, c_in, out, &candidates[i], prune, explore_deadline);
         if (ms < best_time) { best = i; best_time = ms; }
     }
     float chosen_time = baseline;
     if (!st->poisoned && !isfinite(baseline) && isfinite(best_time)) {
         chosen = best;
         chosen_time = best_time;
-    } else if (!st->poisoned && isfinite(baseline) && best != first && best_time < baseline * RT_LT_SELECT_WIN_RATIO) {
-        float repeat = rt_lt_measure(st, bufs, e, a, b, c_in, out, &candidates[first], INFINITY);
-        if (isfinite(repeat) && best_time < repeat * RT_LT_SELECT_WIN_RATIO) {
-            float confirm = rt_lt_measure(st, bufs, e, a, b, c_in, out, &candidates[best], INFINITY);
+    } else if (!st->poisoned && isfinite(baseline) && best != first &&
+               best_time < baseline * RT_LT_SELECT_WIN_RATIO && (!deadline || rt_lt_budget_left(deadline))) {
+        float repeat = rt_lt_measure(st, bufs, e, a, b, c_in, out, &candidates[first], INFINITY, deadline);
+        if (isfinite(repeat) && best_time < repeat * RT_LT_SELECT_WIN_RATIO &&
+            (!deadline || rt_lt_budget_left(deadline))) {
+            float confirm = rt_lt_measure(st, bufs, e, a, b, c_in, out, &candidates[best], INFINITY, deadline);
             if (confirm < fminf(baseline, repeat) * RT_LT_SELECT_WIN_RATIO) { chosen = best; chosen_time = confirm; }
         }
     }
+    if (!st->poisoned && try_acc_f32_sweep && isfinite(chosen_time) &&
+        (!explore_deadline || rt_lt_budget_left(explore_deadline))) {
+        RtLtHeuristic ov = candidates[chosen];
+        float ov_ms = chosen_time;
+        rt_lt_acc_sweep_f32(st, bufs, e, a, b, c_in, out, available, explore_deadline, deadline, &ov, &ov_ms);
+        if (ov_ms < chosen_time) {
+            *override_out = ov;
+            *has_override_out = true;
+            chosen_time = ov_ms;
+        }
+    }
     if (!st->poisoned && try_classic && isfinite(chosen_time) && (!deadline || rt_lt_budget_left(deadline))) {
-        float cl = rt_lt_measure(st, bufs, e, a, b, c_in, out, NULL, chosen_time * RT_LT_SELECT_PRUNE_RATIO);
-        if (isfinite(cl) && cl < chosen_time * RT_LT_SELECT_WIN_RATIO) {
-            float re_lt = rt_lt_measure(st, bufs, e, a, b, c_in, out, &candidates[chosen], INFINITY);
-            float re_cl = rt_lt_measure(st, bufs, e, a, b, c_in, out, NULL, INFINITY);
+        float cl = rt_lt_measure(st, bufs, e, a, b, c_in, out, NULL,
+                                 chosen_time * RT_LT_SELECT_PRUNE_RATIO, deadline);
+        if (isfinite(cl) && cl < chosen_time * RT_LT_SELECT_WIN_RATIO && (!deadline || rt_lt_budget_left(deadline))) {
+            float re_lt = rt_lt_measure(st, bufs, e, a, b, c_in, out, &candidates[chosen], INFINITY, deadline);
+            float re_cl = rt_lt_measure(st, bufs, e, a, b, c_in, out, NULL, INFINITY, deadline);
             if (isfinite(re_lt) && isfinite(re_cl) && re_cl < fminf(chosen_time, re_lt) * RT_LT_SELECT_WIN_RATIO)
                 *prefer_classic_out = true;
         }
     }
-    if (scratch_out) st->cu.cuMemFree_v2(scratch_out);
+    if (scratch_out) {
+        /* Quarantine scratch_out when session is poisoned (unconfirmed drain may leave GPU work live). */
+        if (!st->poisoned) st->cu.cuMemFree_v2(scratch_out);
+    }
     return chosen;
 }
 
@@ -1277,7 +1557,7 @@ static bool rt_lt_entry_prepare_acc(RtState *st, const RtLtStreamBufs *bufs, RtL
     uint32_t epilogue = rt_lt_native_epilogue(key.ep);
     cublasStatus_t status = rt_lt_entry_descs(lt, &fresh, key, bias, aux, aux_ld);
 
-    RtLtHeuristic candidates[RT_LT_PREPARE_CANDIDATES];
+    RtLtHeuristic candidates[RT_LT_PLAIN_CANDIDATES];
     int count = 0;
     if (status != CUBLAS_STATUS_SUCCESS) {
         strcpy(errcode, "ERR_CUDA");
@@ -1285,23 +1565,26 @@ static bool rt_lt_entry_prepare_acc(RtState *st, const RtLtStreamBufs *bufs, RtL
         rt_lt_entry_destroy(lt, &fresh);
         return false;
     }
-    /* CR12-W2: plain GEMMs take the best heuristic (a few when FP32 reductions may drop some); epilogue prepares
-     * query up to 32 candidates (pref16 + pref for 16-bit, pref for strict f32) and autotune empirically. */
+    /* CR12-W2: plain GEMMs take the best heuristic (a few when FP32 reductions may drop some); epilogue and
+     * LT_GEMM_ACC prepares query up to 64 candidates (pref16 + pref for 16-bit, pref for strict f32) and
+     * autotune empirically. */
     bool wide = rt_lt_key_16bit(key);
-    int requested = plain_out ? (wide && rt_gemm_fp32_reduction() ? 4 : 1) : RT_LT_PREPARE_CANDIDATES;
+    int requested = plain_out ? (wide && rt_gemm_fp32_reduction() ? 4 : 1) : RT_LT_PLAIN_CANDIDATES;
     status = rt_lt_heuristics(lt, &fresh, candidates, requested, &count);
     if (status == CUBLAS_STATUS_SUCCESS) {
         for (int i = 0; i < count; ++i) {
             if (candidates[i].state == CUBLAS_STATUS_SUCCESS &&
                 candidates[i].workspace_size <= RT_LT_WORKSPACE_BYTES) {
-                bool pref_classic = false;
-                int best = plain_out ? i : rt_lt_select_algo(st, bufs, &fresh, a, b, c_in, candidates, i, count, &pref_classic);
+                bool pref_classic = false, has_ov = false;
+                RtLtHeuristic ov = {0};
+                int best = plain_out ? i
+                    : rt_lt_select_algo(st, bufs, &fresh, a, b, c_in, candidates, i, count, &pref_classic, &ov, &has_ov);
                 if (st->poisoned) break;
                 fresh.det_algo = candidates[i].algo;
                 fresh.det_workspace_size = candidates[i].workspace_size;
                 fresh.has_det_algo = true;
-                fresh.algo = candidates[best].algo;
-                fresh.workspace_size = candidates[best].workspace_size;
+                fresh.algo = has_ov ? ov.algo : candidates[best].algo;
+                fresh.workspace_size = has_ov ? ov.workspace_size : candidates[best].workspace_size;
                 fresh.prefer_classic = pref_classic;
                 fresh.tune_done = (plain_out == NULL);
                 rt_lt_cache_no_workspace(lt, &fresh, candidates, i, count);
@@ -1352,14 +1635,15 @@ static bool rt_lt_maybe_tune_hot(RtState *st, const RtLtStreamBufs *bufs, RtLtEn
     if (!force && !st->plan_warmup_dry && hit->hot_calls < rt_lt_tune_min_hits(st)) return true;
     hit->tune_done = true;
     if (rt_lt_bind_aux(lt, hit->op, bias, aux) != CUBLAS_STATUS_SUCCESS) return true;
-    RtLtHeuristic candidates[RT_LT_PREPARE_CANDIDATES];
+    RtLtHeuristic candidates[RT_LT_PLAIN_CANDIDATES];
     int count = 0;
-    if (rt_lt_heuristics(lt, hit, candidates, RT_LT_PREPARE_CANDIDATES, &count) != CUBLAS_STATUS_SUCCESS) return true;
+    if (rt_lt_heuristics(lt, hit, candidates, RT_LT_PLAIN_CANDIDATES, &count) != CUBLAS_STATUS_SUCCESS) return true;
     for (int i = 0; i < count; ++i) {
         if (candidates[i].state == CUBLAS_STATUS_SUCCESS &&
             candidates[i].workspace_size <= RT_LT_WORKSPACE_BYTES) {
-            bool pref_classic = false;
-            int best = rt_lt_select_algo(st, bufs, hit, a, b, c_in, candidates, i, count, &pref_classic);
+            bool pref_classic = false, has_ov = false;
+            RtLtHeuristic ov = {0};
+            int best = rt_lt_select_algo(st, bufs, hit, a, b, c_in, candidates, i, count, &pref_classic, &ov, &has_ov);
             if (st->poisoned) {
                 if (errcode) strcpy(errcode, "ERR_SESSION_POISONED");
                 if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA synchronization failed while tuning cuBLASLt");
@@ -1368,8 +1652,8 @@ static bool rt_lt_maybe_tune_hot(RtState *st, const RtLtStreamBufs *bufs, RtLtEn
             hit->det_algo = candidates[i].algo;
             hit->det_workspace_size = candidates[i].workspace_size;
             hit->has_det_algo = true;
-            hit->algo = candidates[best].algo;
-            hit->workspace_size = candidates[best].workspace_size;
+            hit->algo = has_ov ? ov.algo : candidates[best].algo;
+            hit->workspace_size = has_ov ? ov.workspace_size : candidates[best].workspace_size;
             hit->prefer_classic = pref_classic;
             rt_lt_cache_no_workspace(lt, hit, candidates, i, count);
             break;
@@ -1433,28 +1717,58 @@ static bool rt_lt_slot_fits(const RtSlot *s, RtDtype dtype, int64_t elems) {
 }
 
 /* Slots become reusable only after graph exec teardown and its replay drain.
- * Short-circuits in O(1) when no graph holds a workspace (live_graph_ws_total == 0). */
+ * Pops directly from the O(1) reclaimable_gids stack (zero full-table graph scans). */
 static CUdeviceptr rt_lt_recycle_workspace(RtState *st) {
     struct RtCublasLt *lt = st->cublaslt;
     if (!lt || lt->live_graph_ws_total == 0) return 0;
-    RT_LT_NOTE_GRAPH_SCAN();
-    for (int i = 1; i < RT_MAX_CGRAPHS; ++i) {
-        if (st->cgraphs[i].in_use) continue;
+    while (lt->n_reclaimable_gids > 0) {
+        int i = lt->reclaimable_gids[lt->n_reclaimable_gids - 1];
+        if (i <= 0 || i >= RT_MAX_CGRAPHS || st->cgraphs[i].in_use) {
+            if (i > 0 && i < RT_MAX_CGRAPHS) {
+                lt->reclaimable_queued[i] = 0;
+                if (lt->reclaimable_ws_cnt[i] > 0) {
+                    lt->reclaimable_graph_ws -= lt->reclaimable_ws_cnt[i];
+                    if (lt->reclaimable_graph_ws < 0) lt->reclaimable_graph_ws = 0;
+                    lt->reclaimable_ws_cnt[i] = 0;
+                }
+            }
+            lt->n_reclaimable_gids--;
+            continue;
+        }
+        CUdeviceptr found = 0;
+        bool more_ws = false;
         for (int k = lt->n_graph_ws[i] - 1; k >= 0; --k) {
             if (lt->graph_ws[i][k].ws) {
-                CUdeviceptr ws = lt->graph_ws[i][k].ws;
-                lt->graph_ws[i][k].ws = 0;
-                lt->live_graph_ws_total--;
-                lt->graph_ws_recycled++;
-                if (!lt->graph_ws[i][k].scratch) {
-                    lt->graph_ws[i][k] = lt->graph_ws[i][--lt->n_graph_ws[i]];
-                    memset(&lt->graph_ws[i][lt->n_graph_ws[i]], 0, sizeof(RtLtGraphWsSlot));
-                    lt->total_graph_slots--;
+                if (!found) {
+                    found = lt->graph_ws[i][k].ws;
+                    lt->graph_ws[i][k].ws = 0;
+                    lt->live_graph_ws_total--;
+                    if (lt->reclaimable_ws_cnt[i] > 0) lt->reclaimable_ws_cnt[i]--;
+                    if (lt->reclaimable_graph_ws > 0) lt->reclaimable_graph_ws--;
+                    lt->graph_ws_recycled++;
+                    if (!lt->graph_ws[i][k].scratch) {
+                        lt->graph_ws[i][k] = lt->graph_ws[i][--lt->n_graph_ws[i]];
+                        memset(&lt->graph_ws[i][lt->n_graph_ws[i]], 0, sizeof(RtLtGraphWsSlot));
+                        lt->total_graph_slots--;
+                    }
+                } else {
+                    more_ws = true;
+                    break;
                 }
-                return ws;
             }
         }
+        if (!more_ws) {
+            lt->reclaimable_queued[i] = 0;
+            if (lt->reclaimable_ws_cnt[i] > 0) {
+                lt->reclaimable_graph_ws -= lt->reclaimable_ws_cnt[i];
+                if (lt->reclaimable_graph_ws < 0) lt->reclaimable_graph_ws = 0;
+                lt->reclaimable_ws_cnt[i] = 0;
+            }
+            lt->n_reclaimable_gids--;
+        }
+        if (found) return found;
     }
+    lt->reclaimable_graph_ws = 0;
     return 0;
 }
 
@@ -1501,6 +1815,68 @@ static void rt_lt_warm_graph_workspace(RtState *st) {
 
 static int rt_streams_capture_count(const RtState *st); /* rt_cuda_streams.h */
 
+/* Pops one dead-graph transpose scratch >= bytes in strictly O(1) via size-bucket bitmask
+ * (bucket b = floor(log2(max_sc))). On a size miss across any number of dead graphs, exits
+ * immediately in O(1) with zero scan over the dead-graph pool. */
+static RtLtScratch *rt_lt_pop_reclaimable_transpose(RtState *st, size_t bytes) {
+    struct RtCublasLt *lt = st ? st->cublaslt : NULL;
+    if (!lt || lt->tbkt_mask == 0) return NULL;
+    int req_b = 0;
+    if (bytes > 1u) {
+        int b = rt_lt_tbkt_of(bytes);
+        if ((bytes & (bytes - 1u)) == 0u) {
+            req_b = b; /* Exact power of 2: every entry in bucket >= b is guaranteed >= bytes. */
+        } else {
+            /* Non-power-of-2: check bucket b's head once in O(1), then jump directly to >= b+1. */
+            while (lt->tbkt_head[b] > 0) {
+                int gid = (int)lt->tbkt_head[b];
+                if (st->cgraphs[gid].in_use) {
+                    rt_lt_tbkt_remove(lt, gid);
+                    continue;
+                }
+                if (lt->tbkt_gid_max[gid] >= bytes) {
+                    req_b = b;
+                    goto pop_from_req;
+                }
+                break;
+            }
+            req_b = b + 1;
+        }
+    }
+pop_from_req:
+    if (req_b >= 64) return NULL;
+    uint64_t mask_hi = ~UINT64_C(0) << req_b;
+    for (;;) {
+        uint64_t avail = lt->tbkt_mask & mask_hi;
+        if (!avail) return NULL;
+        int hb = __builtin_ctzll(avail);
+        int gid = (int)lt->tbkt_head[hb];
+        rt_lt_tbkt_remove(lt, gid);
+        if (gid <= 0 || gid >= RT_MAX_CGRAPHS || st->cgraphs[gid].in_use) continue;
+        RtLtScratch *found = NULL;
+        size_t rem_max = 0;
+        int rem_cnt = 0;
+        for (int k = lt->n_graph_ws[gid] - 1; k >= 0; --k) {
+            RtLtScratch *sc = lt->graph_ws[gid][k].scratch;
+            if (!sc) continue;
+            if (!found && sc->bytes >= bytes) {
+                found = sc;
+                lt->graph_ws[gid][k].scratch = NULL;
+                if (!lt->graph_ws[gid][k].ws) {
+                    lt->graph_ws[gid][k] = lt->graph_ws[gid][--lt->n_graph_ws[gid]];
+                    memset(&lt->graph_ws[gid][lt->n_graph_ws[gid]], 0, sizeof(RtLtGraphWsSlot));
+                    lt->total_graph_slots--;
+                }
+            } else {
+                rem_cnt++;
+                if (sc->bytes > rem_max) rem_max = sc->bytes;
+            }
+        }
+        if (rem_cnt > 0 && rem_max > 0) rt_lt_tbkt_push(lt, gid, rem_max, rem_cnt);
+        if (found) return found;
+    }
+}
+
 static bool rt_lt_prepare_graph_transposes(RtState *st, size_t bytes, char *errbuf, size_t errsz) {
     struct RtCublasLt *lt = st->cublaslt;
     if (!lt || bytes == 0) return true;
@@ -1517,30 +1893,16 @@ static bool rt_lt_prepare_graph_transposes(RtState *st, size_t bytes, char *errb
     if (have >= want) return true;
     for (int s = 0; s < RT_LT_MAX_GRAPH_STREAMS && have < want; ++s) {
         if (lt->spare_transpose[s].scratch && lt->spare_transpose[s].scratch->bytes >= bytes) continue;
-        /* Prefer recycling an idle dead-graph transpose buffer before allocating (O(1) skip when 0 slots). */
-        if (lt->total_graph_slots > 0) {
-            RT_LT_NOTE_GRAPH_SCAN();
-            for (int i = 1; i < RT_MAX_CGRAPHS; ++i) {
-                if (st->cgraphs[i].in_use) continue;
-                for (int j = lt->n_graph_ws[i] - 1; j >= 0; --j) {
-                    RtLtScratch *sc = lt->graph_ws[i][j].scratch;
-                    if (sc && sc->bytes >= bytes) {
-                        lt->graph_ws[i][j].scratch = NULL;
-                        if (!lt->graph_ws[i][j].ws) {
-                            lt->graph_ws[i][j] = lt->graph_ws[i][--lt->n_graph_ws[i]];
-                            memset(&lt->graph_ws[i][lt->n_graph_ws[i]], 0, sizeof(RtLtGraphWsSlot));
-                            lt->total_graph_slots--;
-                        }
-                        /* Dead graph i's scratch and unclaimed spare_transpose[s] are unreferenced by any live graph. */
-                        rt_lt_free_scratch(st, sc->previous);
-                        sc->previous = NULL;
-                        rt_lt_free_scratch(st, lt->spare_transpose[s].scratch);
-                        lt->spare_transpose[s].scratch = sc;
-                        have++;
-                        goto ready;
-                    }
-                }
-            }
+        /* O(1) size-bucketed recycling from dead-graph pool (zero table scan on miss). */
+        RtLtScratch *sc = rt_lt_pop_reclaimable_transpose(st, bytes);
+        if (sc) {
+            /* Dead graph's scratch and unclaimed spare_transpose[s] are unreferenced by any live graph. */
+            rt_lt_free_scratch(st, sc->previous);
+            sc->previous = NULL;
+            rt_lt_free_scratch(st, lt->spare_transpose[s].scratch);
+            lt->spare_transpose[s].scratch = sc;
+            have++;
+            continue;
         }
         if (!rt_lt_prepare_transpose(st, &lt->spare_transpose[s], bytes, errbuf, errsz)) return false;
         if (lt->spare_transpose[s].scratch && lt->spare_transpose[s].scratch->previous) {
@@ -1548,7 +1910,6 @@ static bool rt_lt_prepare_graph_transposes(RtState *st, size_t bytes, char *errb
             lt->spare_transpose[s].scratch->previous = NULL;
         }
         have++;
-    ready:;
     }
     return true;
 }
@@ -1781,39 +2142,31 @@ static RtLtScratch *rt_lt_claim_graph_transpose(RtState *st, size_t bytes) {
             return lt->graph_ws[gid][k].scratch;
         }
     }
-    RtLtScratch **source = NULL;
-    int dead_gid = -1, dead_k = -1;
+    RtLtScratch *fresh = NULL;
     for (int k = 0; k < RT_LT_MAX_GRAPH_STREAMS; ++k) {
         if (lt->spare_transpose[k].scratch && lt->spare_transpose[k].scratch->bytes >= bytes) {
-            source = &lt->spare_transpose[k].scratch;
+            fresh = lt->spare_transpose[k].scratch;
+            lt->spare_transpose[k].scratch = NULL;
             break;
         }
     }
-    if (!source && lt->total_graph_slots > 0) {
-        RT_LT_NOTE_GRAPH_SCAN();
-        for (int i = 1; i < RT_MAX_CGRAPHS && !source; ++i) {
-            if (st->cgraphs[i].in_use) continue;
-            for (int k = 0; k < lt->n_graph_ws[i]; ++k) {
-                if (lt->graph_ws[i][k].scratch && lt->graph_ws[i][k].scratch->bytes >= bytes) {
-                    source = &lt->graph_ws[i][k].scratch;
-                    dead_gid = i;
-                    dead_k = k;
-                    break;
-                }
+    if (!fresh) fresh = rt_lt_pop_reclaimable_transpose(st, bytes);
+    if (!fresh || fresh->bytes < bytes) return NULL;
+    RtLtGraphWsSlot *slot = rt_lt_find_or_add_graph_slot(lt, gid, cur);
+    if (!slot) {
+        /* Return unclaimed scratch to spare pool if adding slot failed. */
+        bool parked = false;
+        for (int k = 0; k < RT_LT_MAX_GRAPH_STREAMS; ++k) {
+            if (!lt->spare_transpose[k].scratch) {
+                lt->spare_transpose[k].scratch = fresh;
+                parked = true;
+                break;
             }
         }
+        if (!parked) rt_lt_free_scratch(st, fresh);
+        return NULL;
     }
-    if (!source || !*source || (*source)->bytes < bytes) return NULL;
-    RtLtGraphWsSlot *slot = rt_lt_find_or_add_graph_slot(lt, gid, cur);
-    if (!slot) return NULL;
     RtLtScratch *held = slot->scratch;
-    RtLtScratch *fresh = *source;
-    *source = NULL;
-    if (dead_gid > 0 && !lt->graph_ws[dead_gid][dead_k].ws) {
-        lt->graph_ws[dead_gid][dead_k] = lt->graph_ws[dead_gid][--lt->n_graph_ws[dead_gid]];
-        memset(&lt->graph_ws[dead_gid][lt->n_graph_ws[dead_gid]], 0, sizeof(RtLtGraphWsSlot));
-        lt->total_graph_slots--;
-    }
     RtLtScratch *last = fresh;
     while (last->previous) last = last->previous;
     last->previous = held;

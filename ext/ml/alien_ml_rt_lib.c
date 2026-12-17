@@ -4563,11 +4563,12 @@ static void st_lt_graph_workspace_lease_reclaim(void) {
              lt->n_spare_graph_ws == RT_LT_GRAPH_RESERVES,
              "WS-LEASE eager warmup banks exactly 4 reserves");
 
-    /* 2. Capture 24 simultaneously live graphs; every graph must lease a unique private workspace.
-     * Also verify that without rt_lt_ensure_cgraph_workspace, graph #5 gets 0 once the 4 reserves empty. */
+    /* 2. Capture 24 simultaneously live graphs; every graph must lease a unique private workspace
+     * with ZERO O(RT_MAX_CGRAPHS) scans while all captured graphs remain live (reclaimable_graph_ws == 0). */
     CUdeviceptr leased[N_GRAPHS];
     memset(leased, 0, sizeof(leased));
     bool all_unique = true;
+    int cold_scans_before = g_st_ws_graph_scans;
     for (int g = 1; g <= N_GRAPHS; ++g) {
         if (g == RT_LT_GRAPH_RESERVES + 1) {
             st->cu.is_capturing = true;
@@ -4591,15 +4592,59 @@ static void st_lt_graph_workspace_lease_reclaim(void) {
             if (leased[j] == leased[g - 1]) all_unique = false;
         }
     }
+    st_check(g_st_ws_graph_scans == cold_scans_before && lt->reclaimable_graph_ws == 0,
+             "WS-LEASE cold multi-graph capture (24 live graphs) performs 0 O(RT_MAX_CGRAPHS) scans");
     st_check(all_unique, "WS-LEASE all 24 live graphs received non-zero pairwise-distinct workspaces");
     st_check(g_st_ws_allocs == N_GRAPHS && g_st_ws_live == N_GRAPHS && lt->n_spare_graph_ws == 0,
              "WS-LEASE 24 live graphs leased exactly 24 workspaces (4 eager + 20 lazy)");
 
-    /* 3. Free all 24 graphs and reap: 20 excess workspaces freed via cuMemFree_v2, 4 reserves kept. */
-    for (int g = 1; g <= N_GRAPHS; ++g) st->cgraphs[g].in_use = false;
+    /* 2b. Direct rt_cgraph_discard -> O(1) indexed reclaimable_gids hook check during capture (deferred reap),
+     * idempotent duplicate-discard was_in_use guard, O(1) zero-scan rt_lt_recycle_workspace, and
+     * O(1) zero-scan steady-state rt_cgraph_discard outside capture. */
+    {
+        st->cu.cuGraphExecDestroy = st_fake_cg_exec_destroy;
+        st->cu.cuThreadExchangeStreamCaptureMode = st_fake_cg_xchg_mode;
+        int scans_pre = g_st_ws_graph_scans;
+        st->cu.is_capturing = true;
+        st_check(rt_cgraph_discard(st, 1), "WS-LEASE rt_cgraph_discard frees live graph 1 mid-capture");
+        st_check(rt_cgraph_discard(st, 2), "WS-LEASE rt_cgraph_discard frees live graph 2 mid-capture");
+        st_check(lt->reclaimable_graph_ws == 2 && lt->n_reclaimable_gids == 2 && g_st_ws_graph_scans == scans_pre,
+                 "WS-LEASE rt_cgraph_discard enqueues reclaimable_gids in O(1) with 0 graph scans");
+        /* Isolate was_in_use guard from reclaimable_queued: clear reclaimable_queued[1] and retry discard. */
+        lt->reclaimable_queued[1] = 0;
+        st_check(rt_cgraph_discard(st, 1) && lt->reclaimable_graph_ws == 2 && lt->n_reclaimable_gids == 2,
+                 "WS-LEASE was_in_use guard alone prevents duplicate discard even when reclaimable_queued is cleared");
+        lt->reclaimable_queued[1] = 1;
+        /* Verify reclaimable_graph_ws does not drift if a queued gid is skipped because in_use became true. */
+        st->cgraphs[2].in_use = true;
+        CUdeviceptr rec_skip = rt_lt_recycle_workspace(st);
+        st_check(rec_skip != 0 && lt->reclaimable_graph_ws == 0 && lt->n_reclaimable_gids == 0 &&
+                 g_st_ws_graph_scans == scans_pre,
+                 "WS-LEASE recycle skipping in_use queued gid decrements reclaimable_graph_ws without drift");
+        lt->spare_graph_ws[lt->n_spare_graph_ws++] = rec_skip;
+        st->cgraphs[2].in_use = false;
+        rt_cublaslt_on_cgraph_free(st, 2);
+        st->cu.is_capturing = false;
+        /* Realistic post-capture reap_pending flow WITHOUT manually clearing reap_pending:
+         * steady-state rt_cgraph_discard(st, 3) drains both queued graph 2 and graph 3 in O(1)
+         * with ZERO full-table scans and clears reap_pending. */
+        int scans_pre_steady = g_st_ws_graph_scans;
+        st_check(lt->reap_pending && rt_cgraph_discard(st, 3),
+                 "WS-LEASE rt_cgraph_discard frees live graph 3 outside capture with reap_pending still true");
+        st_check(g_st_ws_graph_scans == scans_pre_steady && !lt->reap_pending &&
+                 lt->n_graph_ws[2] == 0 && lt->n_graph_ws[3] == 0 &&
+                 lt->reclaimable_graph_ws == 0 && lt->n_reclaimable_gids == 0,
+                 "WS-LEASE post-capture discard drains queued dead graphs in O(1) with 0 graph scans and clears reap_pending");
+    }
+
+    /* 3. Free all remaining live graphs and reap: all excess workspaces freed via cuMemFree_v2, 4 reserves kept. */
+    for (int g = 1; g <= N_GRAPHS; ++g) {
+        st->cgraphs[g].in_use = false;
+        rt_cublaslt_on_cgraph_free(st, g);
+    }
     rt_cublaslt_reap_retired(st);
     st_check(g_st_ws_frees == N_GRAPHS - RT_LT_GRAPH_RESERVES && g_st_ws_live == RT_LT_GRAPH_RESERVES &&
-             lt->n_spare_graph_ws == RT_LT_GRAPH_RESERVES,
+             lt->n_spare_graph_ws == RT_LT_GRAPH_RESERVES && lt->reclaimable_graph_ws == 0,
              "WS-LEASE reap frees all 20 excess workspaces back down to 4 reserves");
 
     /* 3b. No-pool single-stream + aux_stream count, REAL rt_cublaslt_exec_ex eager BGRADB
@@ -4798,6 +4843,7 @@ static void st_lt_graph_workspace_lease_reclaim(void) {
                 lt->total_graph_slots++;
                 lt->live_graph_ws_total++;
                 st->cgraphs[5].in_use = false;
+                rt_cublaslt_on_cgraph_free(st, 5);
                 st->cgraphs[6].in_use = true;
                 st->cu.is_capturing = true;
                 st->cu.capturing_gid = 6;
@@ -4808,12 +4854,14 @@ static void st_lt_graph_workspace_lease_reclaim(void) {
                 CUdeviceptr claimed_re = rt_lt_claim_graph_workspace(st);
                 st->cu.is_capturing = false;
                 st->cu.capturing_gid = 0;
-                st_check(claimed_re == parked[0] && lt->n_graph_ws[5] == 0 && lt->live_graph_ws_total == 1,
+                st_check(claimed_re == parked[0] && lt->n_graph_ws[5] == 0 && lt->live_graph_ws_total == 1 &&
+                         lt->reclaimable_graph_ws == 0,
                          "WS-LEASE existing-slot claim recycles dead graph ws keeping live_graph_ws_total exact (1 -> 0 -> 1)");
                 st->cgraphs[6].in_use = false;
+                rt_cublaslt_on_cgraph_free(st, 6);
                 CUdeviceptr rec_back = rt_lt_recycle_workspace(st);
                 st_check(rec_back == parked[0] && lt->n_graph_ws[6] == 0 && lt->live_graph_ws_total == 0 &&
-                         lt->total_graph_slots == 0,
+                         lt->reclaimable_graph_ws == 0 && lt->total_graph_slots == 0,
                          "WS-LEASE direct recycle clears slot & decrements live_graph_ws_total to 0");
                 for (int i = 0; i < saved_spares; ++i) lt->spare_graph_ws[i] = parked[i];
                 lt->n_spare_graph_ws = saved_spares;
@@ -4839,6 +4887,7 @@ static void st_lt_graph_workspace_lease_reclaim(void) {
             st->cu.is_capturing = false;
             st->cu.capturing_gid = 0;
             st->cgraphs[1].in_use = false;
+            rt_cublaslt_on_cgraph_free(st, 1);
             /* Refill spare_graph_ws back to 4 so the while(n_spare < want) loop would NOT execute without reap_pending! */
             CUdeviceptr pad_ws = 0;
             (void)st_fake_cu_alloc(&pad_ws, RT_LT_WORKSPACE_BYTES);
@@ -4848,6 +4897,104 @@ static void st_lt_graph_workspace_lease_reclaim(void) {
             st_check(w1_drain != 0 && lt->n_graph_ws[1] == 0 && lt->live_graph_ws_total == 0 &&
                      !lt->reap_pending && lt->n_spare_graph_ws == RT_LT_GRAPH_RESERVES,
                      "WS-LEASE rt_lt_ensure_cgraph_workspace() drains reap_pending even when spares >= want");
+
+            /* Seal 1a: rt_plan_cg_set_exec maintains live_plan_cgraph_count across PLAN_RUN & DLPack paths
+             * plus destroy/quarantine transitions, and rt_cgraph_shutdown_all resets live_cgraph_count. */
+            {
+                RtCompiledPlan p1, p2;
+                memset(&p1, 0, sizeof(p1));
+                memset(&p2, 0, sizeof(p2));
+                st->live_plan_cgraph_count = 0;
+                st->live_cgraph_count = 0;
+                st_check(!rt_lt_graphs_live(st), "WS-LEASE rt_lt_graphs_live false when counts == 0");
+                rt_plan_cg_set_exec(st, &p1, (CUgraphExec)(uintptr_t)0x5101u);
+                st_check(st->live_plan_cgraph_count == 1 && rt_lt_graphs_live(st),
+                         "WS-LEASE rt_plan_cg_set_exec increments live_plan_cgraph_count (0 -> 1)");
+                rt_plan_cg_set_exec(st, &p1, (CUgraphExec)(uintptr_t)0x5102u);
+                rt_plan_cg_set_exec(st, &p2, (CUgraphExec)(uintptr_t)0x5201u);
+                st_check(st->live_plan_cgraph_count == 2 && rt_lt_graphs_live(st),
+                         "WS-LEASE rt_plan_cg_set_exec idempotent on overwrite and tracks 2 live plans");
+                rt_plan_cg_quarantine(st, &p1);
+                st_check(st->live_plan_cgraph_count == 1 && p1.cg_exec == NULL && rt_lt_graphs_live(st),
+                         "WS-LEASE rt_plan_cg_quarantine decrements live_plan_cgraph_count (2 -> 1)");
+                (void)rt_plan_cg_destroy(st, &p2);
+                st_check(st->live_plan_cgraph_count == 0 && p2.cg_exec == NULL && !rt_lt_graphs_live(st),
+                         "WS-LEASE rt_plan_cg_destroy decrements live_plan_cgraph_count (1 -> 0)");
+                char eb_sd[128] = {0}, ec_sd[64] = {0};
+                st->cu.half_mod = (CUmodule)(uintptr_t)0x1u;
+                bool ok_sd = rt_cgraph_begin(st, ec_sd, eb_sd, sizeof(eb_sd)) &&
+                             rt_cgraph_end(st, ec_sd, eb_sd, sizeof(eb_sd)) > 0;
+                st->cu.half_mod = NULL;
+                st_check(ok_sd && st->live_cgraph_count == 1 && rt_lt_graphs_live(st),
+                         "WS-LEASE real rt_cgraph_begin/end increments live_cgraph_count to 1");
+                rt_cgraph_shutdown_all(st);
+                st_check(st->live_cgraph_count == 0 && !rt_lt_graphs_live(st),
+                         "WS-LEASE rt_cgraph_shutdown_all resets live_cgraph_count to 0");
+            }
+
+            /* Seal 1b: drain_reclaimable skips a queued gid that became in_use again (ws+scratch preserved, 0 drift). */
+            {
+                CUdeviceptr qws = 0, qsc_ptr = 0;
+                (void)st_fake_cu_alloc(&qws, RT_LT_WORKSPACE_BYTES);
+                (void)st_fake_cu_alloc(&qsc_ptr, 8192u);
+                RtLtScratch *qsc = (RtLtScratch *)calloc(1, sizeof(RtLtScratch));
+                qsc->ptr = qsc_ptr;
+                qsc->bytes = 8192u;
+                lt->graph_ws[4][0].stream = st->cu.stream;
+                lt->graph_ws[4][0].ws = qws;
+                lt->graph_ws[4][0].scratch = qsc;
+                lt->n_graph_ws[4] = 1;
+                lt->total_graph_slots++;
+                lt->live_graph_ws_total++;
+                st->cgraphs[4].in_use = false;
+                rt_cublaslt_on_cgraph_free(st, 4);
+                st->cgraphs[4].in_use = true;
+                rt_cublaslt_drain_reclaimable(st);
+                st_check(lt->n_graph_ws[4] == 1 && lt->graph_ws[4][0].ws == qws &&
+                         lt->graph_ws[4][0].scratch == qsc &&
+                         lt->reclaimable_graph_ws == 0 && lt->reclaimable_graph_scratch == 0 &&
+                         lt->tbkt_mask == 0,
+                         "WS-LEASE drain_reclaimable never reaps queued gid that became in_use again (0 drift)");
+                st->cgraphs[4].in_use = false;
+                rt_cublaslt_on_cgraph_free(st, 4);
+                rt_cublaslt_drain_reclaimable(st);
+                st_check(lt->n_graph_ws[4] == 0 && lt->live_graph_ws_total == 0 && lt->total_graph_slots == 0,
+                         "WS-LEASE subsequent free + drain reaps gid=4 cleanly");
+            }
+
+            /* Seal 1c: O(1) size-bucketed transpose miss & hit across 20 small (4 KiB) + 1 large (32 KiB) dead graphs. */
+            {
+                int scans_bkt = g_st_ws_graph_scans;
+                for (int g = 10; g <= 30; ++g) {
+                    size_t bsz = (g == 30) ? 32768u : 4096u;
+                    CUdeviceptr p = 0;
+                    (void)st_fake_cu_alloc(&p, bsz);
+                    RtLtScratch *sc = (RtLtScratch *)calloc(1, sizeof(RtLtScratch));
+                    sc->ptr = p;
+                    sc->bytes = bsz;
+                    lt->graph_ws[g][0].stream = st->cu.stream;
+                    lt->graph_ws[g][0].scratch = sc;
+                    lt->n_graph_ws[g] = 1;
+                    lt->total_graph_slots++;
+                    st->cgraphs[g].in_use = false;
+                    rt_cublaslt_on_cgraph_free(st, g);
+                }
+                RtLtScratch *miss64 = rt_lt_pop_reclaimable_transpose(st, 65536u);
+                RtLtScratch *hit16 = rt_lt_pop_reclaimable_transpose(st, 16384u);
+                RtLtScratch *miss5k = rt_lt_pop_reclaimable_transpose(st, 5000u);
+                st_check(miss64 == NULL && hit16 != NULL && hit16->bytes == 32768u && miss5k == NULL &&
+                         lt->n_graph_ws[30] == 0 && lt->n_graph_ws[10] == 1 &&
+                         g_st_ws_graph_scans == scans_bkt,
+                         "WS-LEASE O(1) size-bucketed transpose reclaim handles miss (64K, 5K) and hit (16K->32K) with 0 scans");
+                if (hit16) rt_lt_free_scratch(st, hit16);
+                rt_cublaslt_drain_reclaimable(st);
+                st_check(lt->total_graph_slots == 0 && lt->tbkt_mask == 0 && lt->reclaimable_graph_scratch == 0,
+                         "WS-LEASE size-bucketed drain clears all 20 remaining dead-graph scratch slots");
+                for (int s = 0; s < RT_LT_MAX_GRAPH_STREAMS; ++s) {
+                    rt_lt_free_scratch(st, lt->spare_transpose[s].scratch);
+                    lt->spare_transpose[s].scratch = NULL;
+                }
+            }
 
             st->cu.loaded = false;
             st->cu.stream = NULL;
@@ -4915,7 +5062,7 @@ static void st_lt_graph_workspace_lease_reclaim(void) {
             }
             st_check(all_ok,
                      "WS-LEASE all 6 (3 live graphs x 2 streams) workspaces AND transpose scratch are pairwise disjoint");
-            for (int g = 1; g <= 3; ++g) st->cgraphs[g].in_use = false;
+            for (int g = 1; g <= 3; ++g) { st->cgraphs[g].in_use = false; rt_cublaslt_on_cgraph_free(st, g); }
             rt_cublaslt_reap_retired(st);
             st_check(lt->n_graph_ws[1] == 0 && lt->n_graph_ws[2] == 0 && lt->n_graph_ws[3] == 0,
                      "WS-LEASE reap drains all dead-graph .scratch slots and resets n_graph_ws to 0");
@@ -4942,6 +5089,7 @@ static void st_lt_graph_workspace_lease_reclaim(void) {
             st_check(wu1 != 0 && wu2 != 0 && wu1 != wu2 && su1 && su2 && su1 != su2 && su1->ptr != su2->ptr,
                      "WS-LEASE same-graph user streams receive disjoint ws and disjoint transpose scratch");
             st->cgraphs[1].in_use = false;
+            rt_cublaslt_on_cgraph_free(st, 1);
             rt_cublaslt_reap_retired(st);
 
             /* Phase 3a: 20 create/capture/free cycles on gid=1 with stream churn (S_1..S_20)
@@ -4967,6 +5115,7 @@ static void st_lt_graph_workspace_lease_reclaim(void) {
                 st->cu.capturing_gid = 0;
                 if (!got || got->bytes < sz) { churn_ok = false; break; }
                 st->cgraphs[1].in_use = false;
+                rt_cublaslt_on_cgraph_free(st, 1);
                 rt_cublaslt_reap_retired(st);
                 if (lt->n_graph_ws[1] != 0) { churn_ok = false; break; }
             }
@@ -4981,6 +5130,7 @@ static void st_lt_graph_workspace_lease_reclaim(void) {
             st->cu.is_capturing = false;
             st->cu.capturing_gid = 0;
             st->cgraphs[1].in_use = false;
+            rt_cublaslt_on_cgraph_free(st, 1);
             rt_cublaslt_reap_retired(st);
             st_check(churn_ok && got21 != NULL && lt->n_graph_ws[1] == 0 &&
                      g_st_ws_live <= RT_LT_GRAPH_RESERVES + RT_LT_MAX_GRAPH_STREAMS,
@@ -4994,16 +5144,20 @@ static void st_lt_graph_workspace_lease_reclaim(void) {
                 lt->spare_transpose[k].scratch = NULL;
             }
             bool steal_ok = rt_lt_prepare_graph_transposes(st, 4096, teb, sizeof(teb));
-            /* Seed gid=1 with the lone spare scratch, then mark gid=1 dead without reaping. */
+            /* Seed gid=1 with the lone spare scratch, then mark gid=1 dead without reaping (O(1) reclaimable_tgids). */
             ss->default_stream = s_def;
             st->cu.stream = s_def;
             st->cu.is_capturing = true;
             st->cu.capturing_gid = 1;
             st->cgraphs[1].in_use = true;
+            st->live_cgraph_count = 1;
             if (!rt_lt_claim_graph_transpose(st, 4096)) steal_ok = false;
             st->cu.is_capturing = false;
             st->cu.capturing_gid = 0;
             st->cgraphs[1].in_use = false;
+            st->live_cgraph_count = 0;
+            rt_cublaslt_on_cgraph_free(st, 1);
+            int scans_before_steal = g_st_ws_graph_scans;
             for (int cyc = 0; cyc < 20 && steal_ok; ++cyc) {
                 int g_src = (cyc & 1) ? 2 : 1;
                 int g_dst = (cyc & 1) ? 1 : 2;
@@ -5013,6 +5167,7 @@ static void st_lt_graph_workspace_lease_reclaim(void) {
                 st->cu.is_capturing = true;
                 st->cu.capturing_gid = g_dst;
                 st->cgraphs[g_dst].in_use = true;
+                st->live_cgraph_count = 1;
                 RtLtScratch *sc_stolen = rt_lt_claim_graph_transpose(st, 4096);
                 /* Oversized failed claim on a fresh stream must NOT leave an empty {stream, 0, NULL} slot. */
                 st->cu.stream = (CUstream)(uintptr_t)0xDEAD0001u;
@@ -5021,12 +5176,16 @@ static void st_lt_graph_workspace_lease_reclaim(void) {
                 st->cu.is_capturing = false;
                 st->cu.capturing_gid = 0;
                 st->cgraphs[g_dst].in_use = false; /* dead, no reap! */
+                st->live_cgraph_count = 0;
+                rt_cublaslt_on_cgraph_free(st, g_dst);
                 if (!sc_stolen || fail_sc != NULL || lt->n_graph_ws[g_dst] != before_n ||
                     lt->n_graph_ws[g_src] != 0) {
                     steal_ok = false;
                     break;
                 }
             }
+            st_check(g_st_ws_graph_scans == scans_before_steal,
+                     "WS-LEASE 20 transpose-scratch spare-miss steal cycles run in O(1) with 0 full-table graph scans");
             rt_cublaslt_reap_retired(st);
             st_check(steal_ok && lt->n_graph_ws[1] == 0 && lt->n_graph_ws[2] == 0,
                      "WS-LEASE 20 dead-graph steal cycles compact zombie slots & failed claims leave 0 empty slots");
@@ -6162,12 +6321,62 @@ static void st_cuda_mock(void) {
             st_check(st_rpc(st, kcmd, kresp, sizeof(kresp), &kn) == RT_FFI_OK && strncmp(kresp, "OK ", 3) == 0,
                      "R167 static+dynamic smem == optin accepted");
         }
+        /* Verify real PLAN_RUN + real DLPack plan_run_ptrs capture/free maintain live_plan_cgraph_count
+         * without manually touching counters: pid already captured via PLAN_RUN (count==1), pid_dlp
+         * captures via dlp_plan_run_cgraph -> rt_plan_cg_set_exec (count==2), and PLAN_FREE drops 2->1->0. */
+        {
+            ffi_lock();
+            int pc1 = rt_st ? rt_st->live_plan_cgraph_count : -1;
+            bool live1 = rt_lt_graphs_live(rt_st);
+            CUdeviceptr pa = 0, pb = 0, po = 0;
+            uint64_t dlp_stream = 0;
+            if (rt_st) {
+                dlp_stream = (uint64_t)(uintptr_t)rt_st->cu.stream;
+                RtSlot *sa_s = rt_lookup_handle(rt_st, ha);
+                RtSlot *sb_s = rt_lookup_handle(rt_st, hb);
+                RtSlot *so_s = rt_lookup_handle(rt_st, ho);
+                if (sa_s) pa = sa_s->dev_ptr;
+                if (sb_s) pb = sb_s->dev_ptr;
+                if (so_s) po = so_s->dev_ptr;
+            }
+            ffi_unlock();
+            st_check(pc1 == 1 && live1 && pa && pb && po,
+                     "PLAN_RUN capture sets live_plan_cgraph_count == 1 and rt_lt_graphs_live == true");
+            uint64_t pid_dlp = st_op(st, "V1 1 PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 0;NOPS 1;EW_BINARY add p:0 p:1");
+            RtDlPtrArg dlp_in[2] = {
+                {(uint64_t)pa, 4, RT_FFI_F32, 0u},
+                {(uint64_t)pb, 4, RT_FFI_F32, 0u},
+            };
+            RtDlPtrArg dlp_out[1] = {{(uint64_t)po, 4, RT_FFI_F32, 0u}};
+            setenv("ALIEN_ML_PLAN_CGRAPH", "1", 1);
+            int32_t drc1 = alien_ml_dlpack_plan_run_ptrs(st, (int64_t)pid_dlp, dlp_stream, 2, dlp_in, 1, dlp_out, 0u);
+            int32_t drc2 = alien_ml_dlpack_plan_run_ptrs(st, (int64_t)pid_dlp, dlp_stream, 2, dlp_in, 1, dlp_out, 0u);
+            unsetenv("ALIEN_ML_PLAN_CGRAPH");
+            ffi_lock();
+            int pc2 = rt_st ? rt_st->live_plan_cgraph_count : -1;
+            bool live2 = rt_lt_graphs_live(rt_st);
+            ffi_unlock();
+            st_check(pid_dlp > 0 && drc1 == RT_FFI_OK && drc2 == RT_FFI_OK && pc2 == 2 && live2,
+                     "DLPack plan_run_ptrs capture routes through rt_plan_cg_set_exec (live_plan_cgraph_count == 2)");
+            char dcmd[64];
+            snprintf(dcmd, sizeof(dcmd), "V1 1 PLAN_FREE %" PRIu64, pid_dlp);
+            st_check(st_rpc(st, dcmd, outp, sizeof(outp), &pn) == RT_FFI_OK, "DLPack mock plan free");
+            ffi_lock();
+            int pc_after_dlp = rt_st ? rt_st->live_plan_cgraph_count : -1;
+            ffi_unlock();
+            st_check(pc_after_dlp == 1, "DLPack PLAN_FREE decrements live_plan_cgraph_count (2 -> 1)");
+        }
         st_check(alien_ml_ffi_free(st, ha) == RT_FFI_OK && alien_ml_ffi_free(st, hb) == RT_FFI_OK &&
                      alien_ml_ffi_free(st, ho) == RT_FFI_OK,
                  "CR12-W4 mock free inputs/output");
         char fcmd[64];
         snprintf(fcmd, sizeof(fcmd), "V1 1 PLAN_FREE %" PRIu64, pid);
         st_check(st_rpc(st, fcmd, outp, sizeof(outp), &pn) == RT_FFI_OK, "CR12-W4 mock plan free");
+        ffi_lock();
+        int pc0 = rt_st ? rt_st->live_plan_cgraph_count : -1;
+        bool live0 = rt_lt_graphs_live(rt_st);
+        ffi_unlock();
+        st_check(pc0 == 0 && !live0, "PLAN_FREE drops live_plan_cgraph_count to 0 and rt_lt_graphs_live to false");
     }
     /* Destroy with a live CUDA export: the block outlives the session through the driver keepalive. */
     mt = NULL;
@@ -6822,6 +7031,307 @@ static void st_dma_ar_and_cp_hardening(void) {
     free(st);
 }
 
+static RtState *g_st_xf_gemm_st = NULL;
+static int g_st_xf_sgemm_calls = 0;
+static int g_st_xf_gemm_ex_calls = 0;
+static bool g_st_xf_observed_tf32 = true;
+static cublasComputeType_t g_st_xf_observed_compute = (cublasComputeType_t)0;
+
+static cublasStatus_t st_fake_cublas_set_math(cublasHandle_t h, cublasMath_t mode) {
+    (void)h; (void)mode;
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+static cublasStatus_t st_fake_cublas_sgemm(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb,
+                                           int m, int n, int k, const float *alpha, const float *a, int lda,
+                                           const float *b, int ldb, const float *beta, float *c, int ldc) {
+    (void)h; (void)ta; (void)tb; (void)m; (void)n; (void)k; (void)alpha; (void)a; (void)lda;
+    (void)b; (void)ldb; (void)beta; (void)c; (void)ldc;
+    g_st_xf_sgemm_calls++;
+    if (g_st_xf_gemm_st) g_st_xf_observed_tf32 = g_st_xf_gemm_st->tf32;
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+static cublasStatus_t st_fake_cublas_gemm_ex(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb,
+                                             int m, int n, int k, const void *alpha, const void *a,
+                                             cudaDataType_t at, int lda, const void *b, cudaDataType_t bt, int ldb,
+                                             const void *beta, void *c, cudaDataType_t ct, int ldc,
+                                             cublasComputeType_t compute, cublasGemmAlgo_t algo) {
+    (void)h; (void)ta; (void)tb; (void)m; (void)n; (void)k; (void)alpha; (void)a; (void)at; (void)lda;
+    (void)b; (void)bt; (void)ldb; (void)beta; (void)c; (void)ct; (void)ldc; (void)algo;
+    g_st_xf_gemm_ex_calls++;
+    if (g_st_xf_gemm_st) g_st_xf_observed_tf32 = g_st_xf_gemm_st->tf32;
+    g_st_xf_observed_compute = compute;
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+static int g_st_lt_ev_rec_calls = 0;
+static int g_st_lt_ev_sync_calls = 0;
+static int g_st_lt_ev_query_calls = 0;
+static int g_st_lt_matmul_calls = 0;
+static int g_st_lt_stream_sync_calls = 0;
+static int g_st_lt_quarantine_allocs = 0;
+static int g_st_lt_quarantine_frees = 0;
+static CUresult g_st_lt_ev_sync_rc = CUDA_SUCCESS;
+static CUresult g_st_lt_stream_sync_rc = CUDA_SUCCESS;
+
+static CUresult st_fake_ev_record(CUevent ev, CUstream s) {
+    (void)ev; (void)s;
+    g_st_lt_ev_rec_calls++;
+    return CUDA_SUCCESS;
+}
+
+static CUresult st_fake_ev_sync(CUevent ev) {
+    (void)ev;
+    g_st_lt_ev_sync_calls++;
+    return g_st_lt_ev_sync_rc;
+}
+
+static CUresult st_fake_stream_sync_lt(CUstream s) {
+    (void)s;
+    g_st_lt_stream_sync_calls++;
+    return g_st_lt_stream_sync_rc;
+}
+
+static CUresult st_fake_ev_query_ready(CUevent ev) {
+    (void)ev;
+    g_st_lt_ev_query_calls++;
+    return CUDA_SUCCESS;
+}
+
+static CUresult st_fake_ev_sync_slow(CUevent ev) {
+    (void)ev;
+    g_st_lt_ev_sync_calls++;
+    struct timespec ts = {0, 75000000}; /* 75 ms: completes AFTER a 50 ms deadline */
+    (void)nanosleep(&ts, NULL);
+    return CUDA_SUCCESS;
+}
+
+static CUresult st_fake_ev_query_slow(CUevent ev) {
+    (void)ev;
+    g_st_lt_ev_query_calls++;
+    struct timespec ts = {0, 75000000}; /* 75 ms: completes AFTER a 50 ms deadline */
+    (void)nanosleep(&ts, NULL);
+    return CUDA_SUCCESS;
+}
+
+static CUresult st_fake_quarantine_alloc(CUdeviceptr *p, size_t n) {
+    (void)n;
+    g_st_lt_quarantine_allocs++;
+    *p = (CUdeviceptr)(0x99000000u + (uintptr_t)g_st_lt_quarantine_allocs * 0x1000u);
+    return CUDA_SUCCESS;
+}
+
+static CUresult st_fake_quarantine_free(CUdeviceptr p) {
+    (void)p;
+    g_st_lt_quarantine_frees++;
+    return CUDA_SUCCESS;
+}
+
+static cublasStatus_t st_fake_lt_matmul_slow(RtLtHandle h, RtLtOp op, const void *al, const void *a, RtLtLayout la,
+                                             const void *b, RtLtLayout lb, const void *be, const void *c, RtLtLayout lc,
+                                             void *d, RtLtLayout ld, const RtLtAlgo *algo, void *ws, size_t wss,
+                                             CUstream s) {
+    (void)h; (void)op; (void)al; (void)a; (void)la; (void)b; (void)lb; (void)be; (void)c; (void)lc;
+    (void)d; (void)ld; (void)algo; (void)ws; (void)wss; (void)s;
+    g_st_lt_matmul_calls++;
+    struct timespec ts = {0, 75000000}; /* 75 ms so a 50 ms deadline reliably expires after warmup #1 */
+    (void)nanosleep(&ts, NULL);
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+static CUresult st_fake_ev_elapsed(float *ms, CUevent a, CUevent b) {
+    (void)a; (void)b;
+    if (ms) *ms = 1.0f;
+    return CUDA_SUCCESS;
+}
+
+static cublasStatus_t st_fake_lt_matmul_fast(RtLtHandle h, RtLtOp op, const void *al, const void *a, RtLtLayout la,
+                                             const void *b, RtLtLayout lb, const void *be, const void *c, RtLtLayout lc,
+                                             void *d, RtLtLayout ld, const RtLtAlgo *algo, void *ws, size_t wss,
+                                             CUstream s) {
+    (void)h; (void)op; (void)al; (void)a; (void)la; (void)b; (void)lb; (void)be; (void)c; (void)lc;
+    (void)d; (void)ld; (void)algo; (void)ws; (void)wss; (void)s;
+    g_st_lt_matmul_calls++;
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+/* Verifies SLOT_INFO bounds query, XFORM_GEMM 'ieee' token & packed TF32 override,
+ * deadline-aware wait/warmup drain, confirm reserve, SMEM carveout & tuning budgets. */
+static void st_pr1_runtime_invariants(void) {
+    st_check(RT_CU_CARVEOUT_MIN_SMEM_BYTES == 48640u, "SMEM carveout threshold == 48640 B");
+    st_check(RT_LT_SELECT_BUDGET_NS == UINT64_C(200000000) &&
+             RT_LT_ACC_F32_SWEEP_BUDGET_NS == UINT64_C(1200000000),
+             "global cuBLASLt budget == 200 ms and scoped FP32 ACC sweep == 1200 ms");
+    st_check(rt_lt_confirm_reserve_ns(RT_LT_SELECT_BUDGET_NS) >= UINT64_C(33000000) &&
+             rt_lt_confirm_reserve_ns(RT_LT_ACC_F32_SWEEP_BUDGET_NS) == UINT64_C(200000000) &&
+             rt_lt_confirm_reserve_ns(UINT64_C(30000000)) == UINT64_C(5000000) &&
+             rt_lt_confirm_reserve_ns(UINT64_C(10000000)) == 0,
+             "rt_lt_confirm_reserve_ns reserves non-zero confirmation slice for budgets >= 30 ms");
+    /* Verify rt_lt_wait_event_deadline rejects an already-expired deadline BEFORE accepting readiness,
+     * and rt_lt_measure drains enqueued warmup work when the deadline expires mid-warmup. */
+    {
+        RtState *dst = (RtState *)calloc(1, sizeof(RtState));
+        struct RtCublasLt *dlt = (struct RtCublasLt *)calloc(1, sizeof(struct RtCublasLt));
+        st_check(dst != NULL && dlt != NULL, "alloc mock RtState/RtCublasLt for deadline-drain checks");
+        if (dst && dlt) {
+            dst->cublaslt = dlt;
+            dst->cu.cuEventRecord = st_fake_ev_record;
+            dst->cu.cuEventSynchronize = st_fake_ev_sync;
+            dlt->event_query = st_fake_ev_query_ready;
+            dlt->matmul = st_fake_lt_matmul_slow;
+            dlt->tune_start = (CUevent)(uintptr_t)0x11u;
+            dlt->tune_stop = (CUevent)(uintptr_t)0x22u;
+            g_st_lt_ev_rec_calls = 0;
+            g_st_lt_ev_sync_calls = 0;
+            g_st_lt_ev_query_calls = 0;
+            g_st_lt_ev_sync_rc = CUDA_SUCCESS;
+            uint64_t past = rt_lt_monotonic_ns();
+            uint64_t expired_dl = past > 1u ? past - 1u : 1u;
+            int wr = rt_lt_wait_event_deadline(&dst->cu, dlt, expired_dl);
+            st_check(wr == 0 && g_st_lt_ev_query_calls == 0 && g_st_lt_ev_sync_calls == 1,
+                     "rt_lt_wait_event_deadline checks expiry before readiness and drains in-flight event");
+            dlt->event_query = NULL;
+            g_st_lt_ev_sync_calls = 0;
+            int wr_noq = rt_lt_wait_event_deadline(&dst->cu, dlt, expired_dl);
+            st_check(wr_noq == 0 && g_st_lt_ev_sync_calls == 1,
+                     "rt_lt_wait_event_deadline checks expiry unconditionally even when event_query == NULL");
+            /* Post-completion expiry recheck: event completes AFTER deadline on BOTH sync & query paths -> 0! */
+            dst->cu.cuEventSynchronize = st_fake_ev_sync_slow;
+            dlt->event_query = NULL;
+            g_st_lt_ev_sync_calls = 0;
+            int wr_post_sync = rt_lt_wait_event_deadline(&dst->cu, dlt, rt_lt_monotonic_ns() + UINT64_C(50000000));
+            st_check(wr_post_sync == 0 && g_st_lt_ev_sync_calls == 1,
+                     "rt_lt_wait_event_deadline rechecks deadline after cuEventSynchronize returns");
+            dst->cu.cuEventSynchronize = st_fake_ev_sync;
+            dlt->event_query = st_fake_ev_query_slow;
+            g_st_lt_ev_query_calls = 0;
+            int wr_post_q = rt_lt_wait_event_deadline(&dst->cu, dlt, rt_lt_monotonic_ns() + UINT64_C(50000000));
+            st_check(wr_post_q == 0 && g_st_lt_ev_query_calls == 1,
+                     "rt_lt_wait_event_deadline rechecks deadline after event_query == CUDA_SUCCESS");
+            dlt->event_query = st_fake_ev_query_ready;
+            RtLtStreamBufs bufs;
+            memset(&bufs, 0, sizeof(bufs));
+            RtLtEntry ent;
+            memset(&ent, 0, sizeof(ent));
+            ent.key.m = 64; ent.key.n = 64; ent.key.k = 64; ent.key.ldc = 64; ent.key.dtype = DT_F32;
+            RtSlot sa = {.in_use = true, .is_cuda = true, .dtype = DT_F32, .dev_ptr = 0x1000u, .numel = 4096};
+            RtSlot sb = {.in_use = true, .is_cuda = true, .dtype = DT_F32, .dev_ptr = 0x2000u, .numel = 4096};
+            RtLtHeuristic cand;
+            memset(&cand, 0, sizeof(cand));
+            g_st_lt_ev_rec_calls = 0;
+            g_st_lt_ev_sync_calls = 0;
+            g_st_lt_matmul_calls = 0;
+            uint64_t short_dl = rt_lt_monotonic_ns() + UINT64_C(50000000); /* 50 ms vs 75 ms sleep -> expires */
+            float mres = rt_lt_measure(dst, &bufs, &ent, &sa, &sb, NULL, (void *)(uintptr_t)0x3000u,
+                                       &cand, INFINITY, short_dl);
+            st_check(!isfinite(mres) && g_st_lt_matmul_calls == 1 &&
+                     g_st_lt_ev_rec_calls == 1 && g_st_lt_ev_sync_calls == 1 && !dst->poisoned,
+                     "rt_lt_measure drains enqueued warmup work on deadline expiry before returning INFINITY");
+            /* Unconfirmed drain fallback & scratch_out quarantine: cuEventSynchronize fails AND
+             * cuStreamSynchronize fails -> poisons session and NEVER calls cuMemFree_v2(scratch_out). */
+            dst->is_cuda = true;
+            dst->cu.loaded = true;
+            dst->cu.has_batch_events = true;
+            dst->cu.cuEventElapsedTime = st_fake_ev_elapsed;
+            dst->cu.stream = (CUstream)(uintptr_t)0x44u;
+            dst->cu.cuStreamSynchronize = st_fake_stream_sync_lt;
+            dst->cu.cuMemAlloc_v2 = st_fake_quarantine_alloc;
+            dst->cu.cuMemFree_v2 = st_fake_quarantine_free;
+            dlt->event_query = NULL;
+            dlt->matmul = st_fake_lt_matmul_fast;
+            g_st_lt_ev_sync_rc = (CUresult)700;
+            g_st_lt_stream_sync_rc = (CUresult)700;
+            g_st_lt_stream_sync_calls = 0;
+            g_st_lt_quarantine_allocs = 0;
+            g_st_lt_quarantine_frees = 0;
+            /* out_bytes = 4096*4096*4 = 64 MiB > RT_LT_WORKSPACE_BYTES (32 MiB) -> forces scratch_out alloc. */
+            ent.key.m = 4096; ent.key.n = 4096; ent.key.k = 128; ent.key.ldc = 4096;
+            ent.key.ep = RT_LT_NONE;
+            RtLtHeuristic cands2[2];
+            memset(cands2, 0, sizeof(cands2));
+            (void)rt_lt_select_algo(dst, &bufs, &ent, &sa, &sb, NULL, cands2, 0, 2, NULL, NULL, NULL);
+            st_check(g_st_lt_quarantine_allocs == 1 && g_st_lt_stream_sync_calls >= 1 &&
+                     dst->poisoned && g_st_lt_quarantine_frees == 0,
+                     "rt_lt_select_algo falls back to stream sync, poisons on drain failure, and quarantines scratch_out");
+            g_st_lt_ev_sync_rc = CUDA_SUCCESS;
+            g_st_lt_stream_sync_rc = CUDA_SUCCESS;
+        }
+        free(dlt);
+        free(dst);
+    }
+    RtFfiState *s = alien_ml_ffi_create("cpu", 0);
+    st_check(s != NULL, "create CPU session for SLOT_INFO + XFORM_GEMM checks");
+    if (!s) return;
+    char rb[256];
+    uint64_t out_len = 0;
+    float data[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+    uint64_t h1 = 0, h2 = 0;
+    st_check(alien_ml_ffi_upload_f32(s, data, 4, &h1) == 0 &&
+             alien_ml_ffi_upload_f32(s, data, 2, &h2) == 0 && h1 > 0 && h2 > 0,
+             "upload two f32 slots for SLOT_INFO");
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "V1 1 SLOT_INFO %" PRIu64 " %" PRIu64, h1, h2);
+    st_check(alien_ml_ffi_rpc(s, cmd, (uint64_t)strlen(cmd), rb, sizeof(rb), &out_len) == 0 &&
+             strstr(rb, "f32:4 f32:2") != NULL,
+             "SLOT_INFO reports exact dtype:numel pairs");
+    const char *stale_cmd = "V1 2 SLOT_INFO 999999999";
+    st_check(alien_ml_ffi_rpc(s, stale_cmd, (uint64_t)strlen(stale_cmd), rb, sizeof(rb), &out_len) == 0 &&
+             strstr(rb, "ERR_STALE_HANDLE") != NULL,
+             "SLOT_INFO rejects stale handle");
+    char bad[256];
+    snprintf(bad, sizeof(bad),
+             "V1 3 XFORM_GEMM %" PRIu64 " %" PRIu64 " %" PRIu64 " 1 2 2 2 0 0 -1 -1 -1 -1 -1 -1 1.0 0.0 bogus",
+             h1, h1, h1);
+    st_check(alien_ml_ffi_rpc(s, bad, (uint64_t)strlen(bad), rb, sizeof(rb), &out_len) == 0 &&
+             strstr(rb, "ERR_PARSE") != NULL,
+             "XFORM_GEMM rejects invalid 18th token");
+    /* Verify rt_xf_gemm_packed clears st->tf32 INSIDE the call when force_ieee=true (taking strict
+     * IEEE cublasSgemm_v2, NOT TF32 cublasGemmEx), restores st->tf32 afterwards, and uses TF32 when false. */
+    RtState *mst = (RtState *)calloc(1, sizeof(RtState));
+    st_check(mst != NULL, "alloc mock RtState for packed ieee tf32 override");
+    if (mst) {
+        mst->tf32 = true;
+        mst->is_cuda = true;
+        mst->cu.loaded = true;
+        mst->cu.is_mock = false;
+        mst->cublas.loaded = true;
+        mst->cublas.handle = (cublasHandle_t)(uintptr_t)0x1u;
+        mst->cublas.cublasSetMathMode = st_fake_cublas_set_math;
+        mst->cublas.cublasSgemm_v2 = st_fake_cublas_sgemm;
+        mst->cublas.cublasGemmEx = st_fake_cublas_gemm_ex;
+        XfArg args[3];
+        memset(args, 0, sizeof(args));
+        for (int i = 0; i < 3; ++i) {
+            args[i].dt = DT_F32;
+            args[i].avail = 16384;
+            args[i].ptr = (CUdeviceptr)(0x100000u + (uintptr_t)i * 0x10000u);
+        }
+        char ec[64] = {0}, eb[128] = {0};
+        g_st_xf_gemm_st = mst;
+        g_st_xf_sgemm_calls = 0;
+        g_st_xf_gemm_ex_calls = 0;
+        g_st_xf_observed_tf32 = true;
+        bool ok_ieee = rt_xf_gemm_packed(mst, args, 128, 128, 128, false, false, true, ec, eb, sizeof(eb));
+        st_check(ok_ieee && g_st_xf_sgemm_calls == 1 && g_st_xf_gemm_ex_calls == 0 &&
+                 g_st_xf_observed_tf32 == false && mst->tf32 == true,
+                 "rt_xf_gemm_packed(force_ieee=true) clears st->tf32 during GEMM, calls IEEE Sgemm, and restores st->tf32");
+        g_st_xf_sgemm_calls = 0;
+        g_st_xf_gemm_ex_calls = 0;
+        g_st_xf_observed_tf32 = false;
+        g_st_xf_observed_compute = (cublasComputeType_t)0;
+        bool ok_tf32 = rt_xf_gemm_packed(mst, args, 128, 128, 128, false, false, false, ec, eb, sizeof(eb));
+        st_check(ok_tf32 && g_st_xf_gemm_ex_calls == 1 && g_st_xf_sgemm_calls == 0 &&
+                 g_st_xf_observed_tf32 == true && g_st_xf_observed_compute == CUBLAS_COMPUTE_32F_FAST_TF32,
+                 "rt_xf_gemm_packed(force_ieee=false) preserves st->tf32 and dispatches FAST_TF32");
+        g_st_xf_gemm_st = NULL;
+        free(mst);
+    }
+    (void)alien_ml_ffi_free(s, h1);
+    (void)alien_ml_ffi_free(s, h2);
+    (void)alien_ml_ffi_destroy(s);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--dlopen") == 0) return st_dlopen_host(argv[2]);
     st_check(alien_ml_ffi_abi_version() == RT_FFI_ABI_VERSION, "ABI version");
@@ -6849,6 +7359,7 @@ int main(int argc, char **argv) {
     st_sigbus();
     st_safetensors_sigbus();
     st_lt_graph_workspace_lease_reclaim();
+    st_pr1_runtime_invariants();
     st_sigbus_race();
     st_sigbus_resethand();
     st_sigbus_async();
