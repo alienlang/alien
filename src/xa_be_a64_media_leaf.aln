@@ -330,6 +330,7 @@
     ((equal fname "rt_r4_deinterleave_hw") (xa-r4a-deinterleave-ir lbl))
     ((equal fname "rt_r4_interleave_hw") (xa-r4a-interleave-ir lbl))
     ((equal fname "rt_r4_macc_u8_hw") (xa-r4a-macc-u8-ir lbl))
+    ((equal fname "rt_r4_nv12_hw") (xa-r4a-nv12-ir lbl))
     ((equal fname "rt_r4_resample_h_hw") (xa-r4a-resample-h-ir lbl))
     ((equal fname "rt_r4_resample_v16_hw") (xa-r4a-resample-v16-ir lbl))
     (t (xa-a64-r5-media-leaf-ir fname lbl))))

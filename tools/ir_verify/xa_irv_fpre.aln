@@ -1132,7 +1132,7 @@
   (or (equal nm "rt_adler32_hw") (equal nm "rt_crc32_ieee_hw")
       (equal nm "rt_r4_byte_op_hw") (equal nm "rt_r4_swizzle4_hw")
       (equal nm "rt_r4_deinterleave_hw") (equal nm "rt_r4_interleave_hw")
-      (equal nm "rt_r4_macc_u8_hw") (equal nm "rt_r4_resample_h_hw")
+      (equal nm "rt_r4_macc_u8_hw") (equal nm "rt_r4_nv12_hw") (equal nm "rt_r4_resample_h_hw")
       (equal nm "rt_r4_resample_v16_hw") (equal nm "rt_r5_png_unfilter_hw")
       (equal nm "rt_r5_vp8l_xform_hw") (equal nm "rt_r5_idct8x8_hw")
       (equal nm "rt_r5_fdct8x8_hw") (equal nm "rt_r5_vp8_lpf_hw")))
