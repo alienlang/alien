@@ -441,47 +441,57 @@ def run_colls(comm: CommBackend, rank: int, world: int, out_metrics: Dict[str, A
             del g, inp, out
 
     for rows, cols, warmup, iters in ar_rn_shapes:
-        # Honest PyTorch baseline: in-place NCCL all_reduce on tmp (preserving inp across replays)
-        # + in-place residual add + F.rms_norm with zero extra output copy (Alien fuses AR+res+RMSNorm
-        # into 1 zero-copy kernel while PyTorch runs NCCL all_reduce + add + F.rms_norm).
+        # Honest zero-extra-copy PyTorch baseline: in-place NCCL all_reduce + in-place residual add
+        # + F.rms_norm, with 10x unrolled inside ONE CUDA Graph to eliminate Python replay overhead.
+        # Non-constant per-rank/per-element inputs verify parity against an FP32 reference prior to timing.
         nbytes = rows * cols * 2
-        inp = torch.full((rows, cols), 0.25, dtype=torch.bfloat16, device=dev)
-        res = torch.full((rows, cols), 0.5, dtype=torch.bfloat16, device=dev)
-        w = torch.full((cols,), 1.0, dtype=torch.bfloat16, device=dev)
-        tmp = torch.empty_like(inp)
-        y_ref = [None]
+        idx = torch.arange(rows * cols, device=dev, dtype=torch.float32).reshape(rows, cols)
+        inp_ref = (((idx % 17.0) - 8.0) * 0.125 + float(rank) * 0.25).to(torch.bfloat16)
+        res = (((idx % 11.0) - 5.0) * 0.125).to(torch.bfloat16)
+        w = (0.75 + (torch.arange(cols, device=dev, dtype=torch.float32) % 7.0) * 0.125).to(torch.bfloat16)
+        # Single-step non-constant parity verification against exact FP32 reference
+        t_chk = inp_ref.clone()
+        comm.all_reduce_bf16(t_chk)
+        t_chk.add_(res)
+        y_chk = F.rms_norm(t_chk, (cols,), w, 1e-5)
+        ar_expected = sum((((idx % 17.0) - 8.0) * 0.125 + float(r) * 0.25).to(torch.bfloat16).float() for r in range(world)).to(torch.bfloat16)
+        x_expected = (ar_expected + res).float()
+        rms_expected = torch.sqrt(x_expected.pow(2).mean(dim=-1, keepdim=True) + 1e-5)
+        y_expected = (x_expected / rms_expected * w.float()).to(torch.bfloat16)
+        assert float((y_chk.float() - y_expected.float()).abs().max().item()) < 0.03
+        # Timed CUDA Graph: in-place all_reduce + add_ + F.rms_norm with ZERO extra input/output copies,
+        # 10 steps captured per graph replay to amortize Python launch overhead to <0.1 us.
+        t = inp_ref.clone()
+        unroll = 10
         def _step_ar_rn():
-            tmp.copy_(inp)
-            comm.all_reduce_bf16(tmp)
-            tmp.add_(res)
-            y_ref[0] = F.rms_norm(tmp, (cols,), w, 1e-5)
+            comm.all_reduce_bf16(t)
+            t.add_(res)
+            return F.rms_norm(t, (cols,), w, 1e-5)
         for _ in range(5):
             _step_ar_rn()
         comm.barrier()
-        # Verify output parity against FP32 reference before timing
-        expected_x = float(world) * 0.25 + 0.5
-        expected_y = expected_x / math.sqrt(expected_x * expected_x + 1e-5)
-        assert float((y_ref[0].float() - expected_y).abs().max().item()) < 0.02
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g):
-            _step_ar_rn()
+            for _ in range(unroll):
+                _step_ar_rn()
         comm.barrier()
-        for _ in range(warmup):
+        for _ in range(max(2, warmup // unroll)):
             g.replay()
         comm.barrier()
+        n_rep = max(1, iters // unroll)
         t0 = time.perf_counter()
-        for _ in range(iters):
+        for _ in range(n_rep):
             g.replay()
         comm.barrier()
-        us = (time.perf_counter() - t0) * 1e6 / iters
+        us = (time.perf_counter() - t0) * 1e6 / (n_rep * unroll)
         busbw = (nbytes / (us * 1e3)) * 2.0 * (world - 1) / world
         if rank == 0:
             out_metrics[f"ar_rmsnorm_w{world}_{rows}x{cols}"] = {"us": round(us, 4), "busbw_gbs": round(busbw, 4)}
             print(
-                f"METRIC pt coll ar_rmsnorm w={world} shape={rows}x{cols} bytes={nbytes} path=nccl_inplace_plus_rmsnorm us={us:.4f} busbw_gbs={busbw:.4f}",
+                f"METRIC pt coll ar_rmsnorm w={world} shape={rows}x{cols} bytes={nbytes} path=nccl_inplace_10x_plus_rmsnorm us={us:.4f} busbw_gbs={busbw:.4f}",
                 flush=True,
             )
-        del g, inp, res, w, tmp, y_ref
+        del g, inp_ref, t_chk, y_chk, t, res, w
 
 
 def run_tp_8b(
