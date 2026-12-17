@@ -659,6 +659,24 @@
          (want (u8-vec-from-list '(0 0 1 0 1 1))))
     (equal (raw got) (raw want))))
 
+;; Fill columns for a non-circulant QC-6 code with unconnected tail columns (H1 regression helper).
+(def- qc6-unconn-cols ((v !i64-vec) (r i64) (m i64)) -> i64-vec
+  (if (fx>= r m) v
+    (let* ((o (fx* r 6))
+           ((v1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set v o r) (fx+ o 1) (fx+ r 8)) (fx+ o 2) (fx+ r 16))))
+      (qc6-unconn-cols (i64-vec-set (i64-vec-set (i64-vec-set v1 (fx+ o 3) (fx+ r 24)) (fx+ o 4) (fx+ r 32)) (fx+ o 5) (fx+ r 40))
+                       (fx+ r 1) m))))
+
+;; Verify unconnected columns with -0.0 LLR in non-circulant QC-6 decode to bit 0 after iter >= 1 (regression for H1).
+(def- ldpc-qc6-unconn-negz? ((lim rs/EccLimits)) -> bool
+  (let* ((m 8) (n 64)
+         (offs (qc6-offs (i64-vec-make (fx+ m 1) 0) 0 m))
+         (cols (qc6-unconn-cols (i64-vec-make (fx* m 6) 0) 0 m))
+         (llr (f64-vec-set (f64-vec-set (f64-vec-make n 1.0) 0 -1.0) 50 -0.0))
+         (got (must (ld/ecc-ldpc-decode-nms offs cols llr 1 0.75 0.125 lim))))
+    (and (not (ld/ldpcdecode-syndrome-zero got))
+         (fx= (u8-vec-ref (ld/ldpcdecode-bits got) 50) 0))))
+
 ;; Return a cross-platform digest only after all tested coding invariants hold.
 (def main () -> str
   (let* ((lim (rs/ecc-default-limits)) (r1 (rs-oracle 285 255 223 0 1 289 lim))
@@ -671,6 +689,7 @@
       (check (rs-ambiguity lim) "RS out-of-radius ambiguity")
       (check (ldpc-qc6-row-order? lim) "LDPC QC-6 row-order scatter parity")
       (check (ldpc-neg-zero? lim) "LDPC -0.0 posterior sign preservation")
+      (check (ldpc-qc6-unconn-negz? lim) "LDPC non-circulant QC-6 unconnected -0.0 LLR decodes as 0")
       (check (ldpc-qc6-chunked-parity? lim) "LDPC QC-6 multi-chunk AVX2 scatter bit-exact parity")
       (check (ldpc-qc6-arena-parity? lim) "LDPC QC-6 parity across sizes, beta edges, and caller with-arena")
       (check (ldpc-qc6-cap-parity? lim) "LDPC QC-6 saturated 50 - beta cap and >7-segment grow-segs parity")
