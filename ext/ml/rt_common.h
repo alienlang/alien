@@ -1408,6 +1408,8 @@ typedef struct {
     RtBlob blobs[RT_MAX_BLOBS];
     RtKernel kernels[RT_MAX_KERNELS];
     RtCudaGraph cgraphs[RT_MAX_CGRAPHS];
+    int live_cgraph_count;
+    int live_plan_cgraph_count;
     RtCompiledPlan *plans[RT_MAX_PLANS];
     RtPlanMmapCache plan_mmap[RT_MAX_PLANS];
     void *streams_state;
@@ -1563,6 +1565,22 @@ static inline size_t rt_dtype_size(RtDtype dt) {
         case DT_F16: case DT_BF16: return 2;
         case DT_BOOL: case DT_U8: return 1;
         default: return 0;
+    }
+}
+
+static inline const char *rt_dtype_name(RtDtype dt) {
+    switch (dt) {
+        case DT_F32: return "f32";
+        case DT_F64: return "f64";
+        case DT_I32: return "i32";
+        case DT_U32: return "u32";
+        case DT_I64: return "i64";
+        case DT_U64: return "u64";
+        case DT_BOOL: return "bool";
+        case DT_F16: return "f16";
+        case DT_BF16: return "bf16";
+        case DT_U8: return "u8";
+        default: return "unknown";
     }
 }
 

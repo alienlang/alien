@@ -563,7 +563,7 @@ static int32_t dlp_cg_capture_and_run(RtState *st, RtCompiledPlan *pl, CUstream 
         return st->poisoned ? ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED capture failed") : RT_FFI_OK;
     }
 
-    pl->cg_exec = exec;
+    rt_plan_cg_set_exec(st, pl, exec);
     bool scratch_overflow = !dlp_cg_detach_buffers(st, pl, reg_h, in_ptrs, n_in);
     rt_plan_cg_patch_attach(st, pl, graph); /* CR11-W5: takes the template graph, closes the log */
     /* Transfer all recycled scratch blocks from our isolated capture pool into pl->cg_scratch_bufs. */

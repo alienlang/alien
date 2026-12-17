@@ -2384,6 +2384,13 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
                 k->static_smem_bytes = (uint32_t)st_smem;
             }
         }
+        /* Kernels with >= RT_CU_CARVEOUT_MIN_SMEM_BYTES (48,640 B, e.g. 2-CTA/SM Tensor Core
+         * FlashAttention/Conv3x3) need the 100% SMEM carveout hint so SM80+ allocates >= 100 KiB
+         * SMEM per SM instead of capping occupancy at 1 CTA/SM; smaller kernels keep the default split. */
+#define RT_CU_CARVEOUT_MIN_SMEM_BYTES 48640u
+        if (k->static_smem_bytes >= RT_CU_CARVEOUT_MIN_SMEM_BYTES && st->cu.cuFuncSetAttribute) {
+            (void)st->cu.cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100);
+        }
         /* CR5-W1: only a byte-exact generated axis sum reroutes to the tiled kernel, which is
          * loaded now (never mid-capture). A user kernel sharing the name runs as loaded. */
         k->colred = rt_colred_kernel_tag(code, code_len, name, ptx_nparams, bx, by, bz, naliases);

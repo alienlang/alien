@@ -358,9 +358,25 @@ static bool rt_cgraph_discard(RtState *st, int gid) {
     cg->emb_hist_pushes = 0;
     cg->uses_static_kmajor = false;
     cg->static_kmajor_epoch = 0;
+    bool was_in_use = cg->in_use;
     cg->in_use = false;
-    if (!rt_lt_graphs_live(st) && !st->cu.is_capturing) st->cu.splitk.used_in_cgraph = false;
-    rt_cublaslt_reap_retired(st); /* rt_cublaslt.h: buffers of freed streams wait for the last graph. */
+    if (was_in_use) {
+        if (st->live_cgraph_count > 0) st->live_cgraph_count--;
+        rt_cublaslt_on_cgraph_free(st, gid);
+    }
+    if (st->cu.splitk.used_in_cgraph && !st->cu.is_capturing && !rt_lt_graphs_live(st)) {
+        st->cu.splitk.used_in_cgraph = false;
+    }
+    /* Drain newly freed graph workspaces/scratch in O(1) via reclaimable queues; only invoke
+     * rt_cublaslt_reap_retired when retired streams or excess spares require it. */
+    if (!st->cu.is_capturing && st->cublaslt) {
+        rt_cublaslt_drain_reclaimable(st);
+        if (st->cublaslt->n_retired > 0 || st->cublaslt->n_spare_graph_ws > RT_LT_GRAPH_RESERVES) {
+            rt_cublaslt_reap_retired(st);
+        } else {
+            st->cublaslt->reap_pending = false;
+        }
+    }
     return true;
 }
 
@@ -573,6 +589,7 @@ static bool rt_cgraph_begin_decl(RtState *st, int pg_id, char *errcode, char *er
     }
     memset(&st->cgraphs[slot], 0, sizeof(st->cgraphs[slot]));
     st->cgraphs[slot].in_use = true;
+    st->live_cgraph_count++;
     st->cgraphs[slot].id = serial * RT_MAX_CGRAPHS + slot;
     st->cgraphs[slot].cap_seq = atomic_fetch_add_explicit(&g_rt_cgraph_seq, 1u, memory_order_relaxed) + 1u;
     st->cu.cgraph_serial = serial + 1;
@@ -716,7 +733,14 @@ static int rt_cgraph_end(RtState *st, char *errcode, char *errbuf, size_t errsz)
         return -1;
     }
     rt_cgraph_drain_deferred_frees(st, slot);
-    if (st->cublaslt && st->cublaslt->reap_pending) rt_cublaslt_reap_retired(st);
+    if (st->cublaslt && st->cublaslt->reap_pending) {
+        rt_cublaslt_drain_reclaimable(st);
+        if (st->cublaslt->n_retired > 0 || st->cublaslt->n_spare_graph_ws > RT_LT_GRAPH_RESERVES) {
+            rt_cublaslt_reap_retired(st);
+        } else {
+            st->cublaslt->reap_pending = false;
+        }
+    }
     return id;
 }
 
@@ -930,6 +954,7 @@ static void rt_cgraph_shutdown_all(RtState *st) {
         st->deferred_frees[i].dev_ptr = 0;
     }
     st->n_deferred_frees = 0;
+    st->live_cgraph_count = 0;
 }
 
 #endif /* ALIEN_ML_RT_CUDA_GRAPH_H */
