@@ -304,7 +304,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 
 ## 2. Machine Learning (Alien-ML)
 
-**Alien-ML (`lib/ml/`, 319 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
+**Alien-ML (`lib/ml/`, 322 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
 
 - **LLM Serving (A100, 2xH100 & 4xB300 Blackwell, full numerical parity):**
   - **Single-GPU A100:**
@@ -341,7 +341,13 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
   - Llama-3 vs PyTorch: **1.07x-2.70x** faster serving (`70.0 tok/s` `Q4_G32`)
   - **3.01x** faster MiniGPT training and **2.79x** faster GPT-2 decode on CPU than PyTorch
 - **Direct GPU Backends & Machine-Checked Safety:**
-  - Pure `nn`, higher-order `autograd`, `.safetensors`, LoRA/QLoRA, DDP/FSDP/TP, Metal/Vulkan compute, and **1,380** zero-spill direct PTX kernels with zero `torch.compile` warmup overhead
+  - Pure `nn`, higher-order `autograd`, `.safetensors`, LoRA/QLoRA, DDP/FSDP/TP, Metal/Vulkan compute, and **1,380** built-in plus **31** pure-Alien PR #1 zero-spill direct PTX kernels with zero `torch.compile` warmup overhead
+  - **Pure-Alien A100 Conv / SDPA / RoPE / Pad & `LT_GEMM_ACC` ([24-cell results](bench/ml/results_a100_pr1_ops.json), matched `K=10` CUDA Graphs vs PyTorch `2.8.0+cu128` `torch.compile max-autotune-no-cudagraphs`):**
+    - **1.224x** geomean speedup vs PyTorch best (**1.648x** vs PyTorch eager CUDA Graphs; up to **4.920x** on `conv2d_patch_bf16`)
+    - **14** wins, **6** ties, and **4** active WIP (`conv1d_whisper2_bf16`, `sdpa_causal_bf16`, `sdpa_full_bf16`, `sdpa_causal_f32`) under the 3% tie rule (`18/24` raw faster)
+    - **24/24** strict float64 parity (`active_handles == 0`)
+    - **155/155** 5-arch `ptxas` (`0` spills/`0` stack/`0` warnings)
+    - **3/3** `compute-sanitizer` (`0/0/0`) and **11/11** live edge repros
   - **625** Lean 4 GPU/ML proofs (`0 sorry`, zero skipped proof steps inside Lean: **209** compiler-extracted from `.aln` + **416** hand-written abstract models under `bench/verify/ml/`; [Verification](docs/ML-GUIDE.md#full-stack-verifiability-and-turnkey-proof-certificates))
 
 <p align="center">
