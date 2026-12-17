@@ -1655,6 +1655,150 @@
     (xav-amir-neg-rt-nhr "air-mir-neg-nhr-strbuf-wr-r12" "xfn_rtp_20" "rt_w1d_strbuf_writable")
     (xav-amir-neg-rt-nhr "air-mir-neg-nhr-fx-sub-v-r12" "xfn_rtp_21" "rt_b_fx_sub_v")))
 
+;; Negative x86-64 MIR cases pinning variable-size op-148 nursery bump verification (`xav-amir-hp-*`).
+(def- xav-air-neg-vbump-cases ()
+  (list
+    ;; 1. Unaligned scale (scale=2 -> *4) with non-empty hp-pre must not seed variable bump
+    (xav-amir-neg "air-mir-neg-vbump-bad-scale" "xfn_vb_01" 0 t
+      (list 0 "xfn_vb_01") (list 18 5) (list 1 5 4) (list 20 0) (list 1 1 12) (list 4 2 2) (list 148 11 12 2 2 16)
+      (list 22 11 12) (list 5 "be" 10) (list 22 11 13) (list 5 "a" 10) (list 1 12 11)
+      (list 0 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 2. Unaligned displacement (disp=15) with non-empty hp-pre must not seed variable bump
+    (xav-amir-neg "air-mir-neg-vbump-bad-disp" "xfn_vb_02" 0 t
+      (list 0 "xfn_vb_02") (list 18 5) (list 1 5 4) (list 20 0) (list 1 1 12) (list 4 2 2) (list 148 11 12 2 3 15)
+      (list 22 11 12) (list 5 "be" 10) (list 22 11 13) (list 5 "a" 10) (list 1 12 11)
+      (list 0 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 3. Non-r12 base (rdi) with non-empty hp-pre must not seed variable bump
+    (xav-amir-neg "air-mir-neg-vbump-bad-base" "xfn_vb_03" 0 t
+      (list 0 "xfn_vb_03") (list 18 5) (list 1 5 4) (list 20 0) (list 1 1 12) (list 4 2 2) (list 148 11 7 2 3 16)
+      (list 22 11 12) (list 5 "be" 10) (list 22 11 13) (list 5 "a" 10) (list 1 12 11)
+      (list 0 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 4. Missing wrap/positivity check before r13 check must fail
+    (xav-amir-neg "air-mir-neg-vbump-no-wrap" "xfn_vb_04" 0 t
+      (list 0 "xfn_vb_04") (list 18 5) (list 1 5 4) (list 20 0) (list 4 2 2) (list 148 11 12 2 3 16)
+      (list 22 11 13) (list 5 "a" 10) (list 1 12 11)
+      (list 0 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 5. Non-strict jb (allows r11 == r12 zero-step) must fail
+    (xav-amir-neg "air-mir-neg-vbump-jb-zero" "xfn_vb_05" 0 t
+      (list 0 "xfn_vb_05") (list 18 5) (list 1 5 4) (list 20 0) (list 4 2 2) (list 148 11 12 2 3 16)
+      (list 22 11 12) (list 5 "b" 10) (list 22 11 13) (list 5 "a" 10) (list 1 12 11)
+      (list 0 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 6. Inverted wrap check polarity (ja to slow) must fail
+    (xav-amir-neg "air-mir-neg-vbump-inv-wrap" "xfn_vb_06" 0 t
+      (list 0 "xfn_vb_06") (list 18 5) (list 1 5 4) (list 20 0) (list 4 2 2) (list 148 11 12 2 3 16)
+      (list 22 11 12) (list 5 "a" 10) (list 22 11 13) (list 5 "a" 10) (list 1 12 11)
+      (list 0 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 7. Missing r13 limit check after wrap check must fail
+    (xav-amir-neg "air-mir-neg-vbump-no-limit" "xfn_vb_07" 0 t
+      (list 0 "xfn_vb_07") (list 18 5) (list 1 5 4) (list 20 0) (list 4 2 2) (list 148 11 12 2 3 16)
+      (list 22 11 12) (list 5 "be" 10) (list 1 12 11)
+      (list 0 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 8. Inverted r13 limit check (jbe to slow) must fail
+    (xav-amir-neg "air-mir-neg-vbump-inv-limit" "xfn_vb_08" 0 t
+      (list 0 "xfn_vb_08") (list 18 5) (list 1 5 4) (list 20 0) (list 4 2 2) (list 148 11 12 2 3 16)
+      (list 22 11 12) (list 5 "be" 10) (list 22 11 13) (list 5 "be" 10) (list 1 12 11)
+      (list 0 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 9. Variable-bump commit must not mint constant hp-rem for add r12, 16
+    (xav-amir-neg "air-mir-neg-vbump-const-add" "xfn_vb_09" 0 t
+      (list 0 "xfn_vb_09") (list 18 5) (list 1 5 4) (list 20 0) (list 4 2 2) (list 148 11 12 2 3 16)
+      (list 22 11 12) (list 5 "be" 10) (list 22 11 13) (list 5 "a" 10) (list 11 12 16)
+      (list 0 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 10. Swapped cmp r12, r11 with non-strict ja (allows r12 == r11) must fail
+    (xav-amir-neg "air-mir-neg-vbump-swapped-a-zero" "xfn_vb_10" 0 t
+      (list 0 "xfn_vb_10") (list 18 5) (list 1 5 4) (list 20 0) (list 4 2 2) (list 148 11 12 2 3 16)
+      (list 22 12 11) (list 5 "a" 10) (list 22 13 11) (list 5 "b" 10) (list 1 12 11)
+      (list 0 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 11. Clobbering r11 after r13 limit check must invalidate variable bump
+    (xav-amir-neg "air-mir-neg-vbump-clobber-r11" "xfn_vb_11" 0 t
+      (list 0 "xfn_vb_11") (list 18 5) (list 1 5 4) (list 20 0) (list 4 2 2) (list 148 11 12 2 3 16)
+      (list 22 11 12) (list 5 "be" 10) (list 22 11 13) (list 5 "a" 10) (list 11 11 8) (list 1 12 11)
+      (list 0 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 12. Direct op-148 write into r12 must fail
+    (xav-amir-neg "air-mir-neg-vbump-direct-r12" "xfn_vb_12" 0 t
+      (list 0 "xfn_vb_12") (list 18 5) (list 1 5 4) (list 20 0) (list 4 2 2) (list 148 12 12 2 3 16)
+      (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 13. Untracked misaligned lea [r12+1] with non-empty hp-pre must not collide with absent sentinel
+    (xav-amir-neg "air-mir-neg-vbump-forged-unaligned" "xfn_vb_13" 0 t
+      (list 0 "xfn_vb_13") (list 18 5) (list 1 5 4) (list 20 0) (list 1 1 12) (list 14 11 12 1)
+      (list 22 11 12) (list 5 "be" 10) (list 22 11 13) (list 5 "a" 10) (list 1 12 11)
+      (list 0 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 14. Arbitrary untracked parameter register (rdi) with non-empty hp-pre must fail
+    (xav-amir-neg "air-mir-neg-vbump-forged-rdi" "xfn_vb_14" 0 t
+      (list 0 "xfn_vb_14") (list 18 5) (list 1 5 4) (list 20 0) (list 1 1 12)
+      (list 22 7 12) (list 5 "be" 10) (list 22 7 13) (list 5 "a" 10) (list 1 12 7)
+      (list 0 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 15. CFG join with one forged arm (mov r11, rdi) and non-empty hp-pre must fail
+    (xav-amir-neg "air-mir-neg-vbump-forged-join" "xfn_vb_15" 0 t
+      (list 0 "xfn_vb_15") (list 18 5) (list 1 5 4) (list 20 0) (list 1 1 12) (list 4 2 2)
+      (list 28 7 7) (list 5 "e" 20) (list 148 11 12 2 3 16) (list 7 21) (list 0 20) (list 1 11 7) (list 0 21)
+      (list 22 11 12) (list 5 "be" 10) (list 22 11 13) (list 5 "a" 10) (list 1 12 11)
+      (list 0 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 16. Re-checking r11 after misaligned add r11, 3 with non-empty hp-pre must fail
+    (xav-amir-neg "air-mir-neg-vbump-forged-add3" "xfn_vb_16" 0 t
+      (list 0 "xfn_vb_16") (list 18 5) (list 1 5 4) (list 20 0) (list 1 1 12) (list 4 2 2)
+      (list 148 11 12 2 3 16) (list 11 11 3) (list 22 11 12) (list 5 "be" 10) (list 22 11 13) (list 5 "a" 10)
+      (list 1 12 11) (list 0 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 17. Swapped cmp r12, r11; jae on untracked misaligned reg with non-empty hp-pre must fail
+    (xav-amir-neg "air-mir-neg-vbump-forged-swapped" "xfn_vb_17" 0 t
+      (list 0 "xfn_vb_17") (list 18 5) (list 1 5 4) (list 20 0) (list 1 1 12) (list 14 11 12 1)
+      (list 22 12 11) (list 5 "ae" 10) (list 22 13 11) (list 5 "b" 10) (list 1 12 11)
+      (list 0 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 18. Non-strict jump-to-fast jae on cmp r11, r12 (allows r11 == r12) must fail
+    (xav-amir-neg "air-mir-neg-vbump-jae-jump-zero" "xfn_vb_18" 0 t
+      (list 0 "xfn_vb_18") (list 18 5) (list 1 5 4) (list 20 0) (list 4 2 2) (list 148 11 12 2 3 16)
+      (list 22 11 12) (list 5 "ae" 20) (list 7 10) (list 0 20) (list 22 11 13) (list 5 "a" 10) (list 1 12 11)
+      (list 0 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 19. Non-strict swapped jump-to-fast jbe on cmp r12, r11 (allows r12 == r11) must fail
+    (xav-amir-neg "air-mir-neg-vbump-jbe-jump-zero" "xfn_vb_19" 0 t
+      (list 0 "xfn_vb_19") (list 18 5) (list 1 5 4) (list 20 0) (list 4 2 2) (list 148 11 12 2 3 16)
+      (list 22 12 11) (list 5 "be" 20) (list 7 10) (list 0 20) (list 22 11 13) (list 5 "a" 10) (list 1 12 11)
+      (list 0 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 20. Degenerate jbe targeting fallthrough block on wrap check must not prove r11 >_u r12
+    (xav-amir-neg "air-mir-neg-vbump-jcc-fall-wrap" "xfn_vb_20" 0 t
+      (list 0 "xfn_vb_20") (list 18 5) (list 1 5 4) (list 20 0) (list 4 2 2) (list 148 11 12 2 3 -64)
+      (list 22 11 12) (list 5 "be" 20) (list 0 20) (list 22 11 13) (list 5 "a" 10) (list 1 12 11)
+      (list 0 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 21. Degenerate swapped jae targeting fallthrough block on wrap check must not prove r11 >_u r12
+    (xav-amir-neg "air-mir-neg-vbump-jcc-fall-swapped" "xfn_vb_21" 0 t
+      (list 0 "xfn_vb_21") (list 18 5) (list 1 5 4) (list 20 0) (list 4 2 2) (list 148 11 12 2 3 -64)
+      (list 22 12 11) (list 5 "ae" 20) (list 0 20) (list 22 13 11) (list 5 "b" 10) (list 1 12 11)
+      (list 0 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 22. Degenerate ja targeting fallthrough block on r13 check must not prove r11 <=_u r13
+    (xav-amir-neg "air-mir-neg-vbump-jcc-fall-limit" "xfn_vb_22" 0 t
+      (list 0 "xfn_vb_22") (list 18 5) (list 1 5 4) (list 20 0) (list 4 2 2) (list 148 11 12 2 3 16)
+      (list 22 11 12) (list 5 "be" 10) (list 22 11 13) (list 5 "a" 20) (list 0 20) (list 1 12 11)
+      (list 0 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 23. Joined r12b-bearing reg with wrap check only (no r13 check) must never mint hp-cand
+    (xav-amir-neg "air-mir-neg-vbump-wrap-no-limit-join" "xfn_vb_23" 0 t
+      (list 0 "xfn_vb_23") (list 18 5) (list 1 5 4) (list 20 0) (list 1 1 12)
+      (list 28 7 7) (list 5 "e" 20) (list 14 11 12 4096) (list 7 21) (list 0 20) (list 14 11 12 4104) (list 0 21)
+      (list 22 11 12) (list 5 "be" 10) (list 1 12 11)
+      (list 0 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))))
+
+;; Positive x86-64 MIR cases pinning canonical, chained/negative-disp, jump-to-fast, and swapped op-148 variable bumps.
+(def xav-air-mir-pos-vbump () -> list
+  (list
+    (xav-amir-pos "air-mir-pos-vbump-canon" "xfn_vbp_01" 0 t
+      (list 0 "xfn_vbp_01") (list 18 5) (list 1 5 4) (list 20 0) (list 4 2 2) (list 148 11 12 2 3 16)
+      (list 22 11 12) (list 5 "be" 10) (list 22 11 13) (list 5 "a" 10) (list 1 12 11)
+      (list 0 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-pos "air-mir-pos-vbump-chained-neg" "xfn_vbp_02" 0 t
+      (list 0 "xfn_vbp_02") (list 18 5) (list 1 5 4) (list 20 0) (list 1 1 12) (list 4 2 2) (list 148 11 1 2 3 -16)
+      (list 22 11 12) (list 5 "be" 10) (list 22 11 13) (list 5 "a" 10) (list 1 12 11)
+      (list 0 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-pos "air-mir-pos-vbump-jump-fast" "xfn_vbp_03" 0 t
+      (list 0 "xfn_vbp_03") (list 18 5) (list 1 5 4) (list 20 0) (list 4 2 2) (list 148 11 12 2 3 16)
+      (list 22 11 12) (list 5 "a" 20) (list 7 10) (list 0 20) (list 22 11 13) (list 5 "be" 30) (list 7 10) (list 0 30)
+      (list 1 12 11) (list 0 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-pos "air-mir-pos-vbump-swapped" "xfn_vbp_04" 0 t
+      (list 0 "xfn_vbp_04") (list 18 5) (list 1 5 4) (list 20 0) (list 4 2 2) (list 148 11 12 2 3 16)
+      (list 22 12 11) (list 5 "ae" 10) (list 22 13 11) (list 5 "b" 10) (list 1 12 11)
+      (list 0 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-pos "air-mir-pos-vbump-swapped-jump" "xfn_vbp_05" 0 t
+      (list 0 "xfn_vbp_05") (list 18 5) (list 1 5 4) (list 20 0) (list 4 2 2) (list 148 11 12 2 3 16)
+      (list 22 12 11) (list 5 "b" 20) (list 7 10) (list 0 20) (list 22 13 11) (list 5 "ae" 30) (list 7 10) (list 0 30)
+      (list 1 12 11) (list 0 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))))
+
 ;; Expected rejection reasons for `xav-air-neg-soundness-cases`, `xav-air-neg-vpack-cases`, `xav-air-neg-clo-fpx-cases`, and `xav-air-neg-rt-preserve-cases`.
 (def xav-air-neg-expected-soundness () -> xai-str-pair-list
   (list
@@ -1704,7 +1848,30 @@
     (cons "air-mir-neg-nhr-map-get-sym-r12" "xfn_rtp_18@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function")
     (cons "air-mir-neg-nhr-map-has-sym-r12" "xfn_rtp_19@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function")
     (cons "air-mir-neg-nhr-strbuf-wr-r12" "xfn_rtp_20@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function")
-    (cons "air-mir-neg-nhr-fx-sub-v-r12" "xfn_rtp_21@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function")))
+    (cons "air-mir-neg-nhr-fx-sub-v-r12" "xfn_rtp_21@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function")
+    (cons "air-mir-neg-vbump-bad-scale" "xfn_vb_01@11: unauthorized write to nursery pointer r12")
+    (cons "air-mir-neg-vbump-bad-disp" "xfn_vb_02@11: unauthorized write to nursery pointer r12")
+    (cons "air-mir-neg-vbump-bad-base" "xfn_vb_03@11: unauthorized write to nursery pointer r12")
+    (cons "air-mir-neg-vbump-no-wrap" "xfn_vb_04@8: unauthorized write to nursery pointer r12")
+    (cons "air-mir-neg-vbump-jb-zero" "xfn_vb_05@10: unauthorized write to nursery pointer r12")
+    (cons "air-mir-neg-vbump-inv-wrap" "xfn_vb_06@10: unauthorized write to nursery pointer r12")
+    (cons "air-mir-neg-vbump-no-limit" "xfn_vb_07@8: unauthorized write to nursery pointer r12")
+    (cons "air-mir-neg-vbump-inv-limit" "xfn_vb_08@10: unauthorized write to nursery pointer r12")
+    (cons "air-mir-neg-vbump-const-add" "xfn_vb_09@10: unauthorized write to nursery pointer r12")
+    (cons "air-mir-neg-vbump-swapped-a-zero" "xfn_vb_10@10: unauthorized write to nursery pointer r12")
+    (cons "air-mir-neg-vbump-clobber-r11" "xfn_vb_11@11: unauthorized write to nursery pointer r12")
+    (cons "air-mir-neg-vbump-direct-r12" "xfn_vb_12@5: unauthorized write to nursery pointer r12")
+    (cons "air-mir-neg-vbump-forged-unaligned" "xfn_vb_13@10: unauthorized write to nursery pointer r12")
+    (cons "air-mir-neg-vbump-forged-rdi" "xfn_vb_14@9: unauthorized write to nursery pointer r12")
+    (cons "air-mir-neg-vbump-forged-join" "xfn_vb_15@17: unauthorized write to nursery pointer r12")
+    (cons "air-mir-neg-vbump-forged-add3" "xfn_vb_16@12: unauthorized write to nursery pointer r12")
+    (cons "air-mir-neg-vbump-forged-swapped" "xfn_vb_17@10: unauthorized write to nursery pointer r12")
+    (cons "air-mir-neg-vbump-jae-jump-zero" "xfn_vb_18@12: unauthorized write to nursery pointer r12")
+    (cons "air-mir-neg-vbump-jbe-jump-zero" "xfn_vb_19@12: unauthorized write to nursery pointer r12")
+    (cons "air-mir-neg-vbump-jcc-fall-wrap" "xfn_vb_20@11: unauthorized write to nursery pointer r12")
+    (cons "air-mir-neg-vbump-jcc-fall-swapped" "xfn_vb_21@11: unauthorized write to nursery pointer r12")
+    (cons "air-mir-neg-vbump-jcc-fall-limit" "xfn_vb_22@11: unauthorized write to nursery pointer r12")
+    (cons "air-mir-neg-vbump-wrap-no-limit-join" "xfn_vb_23@14: unauthorized write to nursery pointer r12")))
 
 ;; Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases.
 (def xav-air-negative-tests ()
@@ -1728,5 +1895,5 @@
       (xav-air-neg-group-44) (xav-air-neg-group-45) (xav-air-neg-group-46) (xav-air-neg-group-47)
       (xav-air-negative-tests-r67-tc216) (xav-air-neg-group-48) (xav-air-neg-group-49) (xav-air-neg-group-50)
       (xav-air-neg-group-51) (xav-air-neg-u64-cases) (xav-air-neg-soundness-cases)
-      (xav-air-neg-vpack-cases) (xav-air-neg-clo-fpx-cases) (xav-air-neg-rt-preserve-cases)
+      (xav-air-neg-vpack-cases) (xav-air-neg-clo-fpx-cases) (xav-air-neg-rt-preserve-cases) (xav-air-neg-vbump-cases)
       (xav-air-neg-leaf-cases) (xav-air-neg-nilm-cases) (xav-air-neg-str-eq-cases) (xav-air-neg-or-spill-cases)) nil))

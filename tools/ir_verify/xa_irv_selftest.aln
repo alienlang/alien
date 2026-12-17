@@ -878,7 +878,7 @@
     (list (xav-air-mir-pos-group-01) (xav-air-mir-pos-group-02) (xav-air-mir-pos-group-03)
       (xav-air-mir-pos-group-04) (xav-air-mir-pos-group-05) (xav-air-mir-pos-group-06) (xav-air-mir-pos-group-07)
       (xav-air-mir-pos-group-08) (xav-air-mir-pos-group-09) (xav-air-mir-pos-group-10)
-      (xav-air-mir-pos-nilm) (xav-air-mir-pos-str-eq) (xav-air-mir-pos-or-spill)) nil))
+      (xav-air-mir-pos-nilm) (xav-air-mir-pos-str-eq) (xav-air-mir-pos-or-spill) (xav-air-mir-pos-vbump)) nil))
 
 ;; Verify every positive MIR fixture, failing on the first false rejection.
 (def xav-run-air-pos-rt-loop ((tests xai-neg-case-list) (rt-tbls list) verbose (logs-rev xai-str-list))
@@ -2297,7 +2297,7 @@
 ;; Number of positive MIR fixtures in xav-air-mir-positive-tests: raise it with every new positive. A fixture group
 ;; defined twice under one name silently runs only its later definition, which this count (and the expected-reason
 ;; check of xav-st-suite-integrity-err) turns into a self-test failure.
-(def- xav-air-mir-pos-count () -> i64 132)
+(def- xav-air-mir-pos-count () -> i64 137)
 
 ;; First string of `xs` already in `seen` (a repeated fixture name), or nil.
 (def- xav-st-first-dup ((xs list) (seen xai-str-set)) -> (? str)
