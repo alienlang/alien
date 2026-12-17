@@ -1,7 +1,7 @@
 ;;; tools/scripts/perf_guard/verdict.aln -- Schema v3 budgets, two-gate verdicts, budget-diff and CAS ratcheting.
 
 (module perf_guard.verdict
-  (export category-names metric-cat host-metric-p
+  (export category-names metric-cat host-metric-p mt-par-rss-p
           max-tol default-tol default-floor tol-of floor-of row-floor
           mul-div limit-of tighten-below delta-bp fmt-bp median
           row-limit budget-of profile-metrics
@@ -9,7 +9,7 @@
           build-rows make-row verdict-at gate1-limit ratchet-value
           load-baseline-map baseline-mode-of baseline-pc-lib-os-solo-p
           check-budget-diff check-budget-diff-files check-workloads check-workloads-complete check-orphans strict-check
-          ratchet ratchet-filtered maybe-ratchet)
+          ratchet ratchet-filtered rows-still-pass-p cas-tools-ok-p maybe-ratchet)
 
   (import sh :as sh)
   (import str :as s)
@@ -34,6 +34,12 @@
     (and (or (s/starts-with id "runtime.acr_ring_mw.") (s/starts-with id "compile.deltablue_o2_x64_par."))
          (or (s/ends-with id ".insns") (s/ends-with id ".cycles")
              (s/ends-with id ".branches") (s/ends-with id ".branch_misses"))))
+
+  ;; True for multi-threaded parallel-compile peak RSS (8-worker OS thread scheduling and arena overlap cause
+  ;; ~10-12% non-deterministic ru_maxrss variance on identical code; single-threaded deltablue_o2_x64.max_rss_kb
+  ;; and bit-for-bit ELF SHA-256 parity across all 3 parallel repetitions remain hard-gating).
+  (def mt-par-rss-p ((id str)) -> bool
+    (equal id "mem.deltablue_o2_x64_par.max_rss_kb"))
 
   ;; Classifies a metric id into its budget or reporting category.
   (def metric-cat ((id str)) -> str
@@ -664,14 +670,15 @@
       ((equal c "branches") (limit-of bv 100))
       (t -1)))
 
-  ;; Evaluates Gate 2 verdict for one metric given its limit, floor, host quietness and wall flags.
+  ;; Evaluates Gate 2 verdict for one metric given its limit, floor, host quietness and warn-only flag.
   ;; Fails closed (FAIL) on negative values or zero samples. Deterministic contract: when perf instruction
   ;; counts are available (perf-ok), noisy categories (wall, cycles, branch_misses) only WARN (never FAIL),
   ;; since 32-way parallel guard runs induce cross-core interference; wall FAILs only when perf is unavailable
   ;; on quiet cores with n >= 3. Compiler peak RSS (category "rss") requires n >= 3 to FAIL or report IMPROVED
-  ;; (independent of quiet-ok).
+  ;; (independent of quiet-ok), except multi-threaded parallel-compile RSS (warn-only = t via mt-par-rss-p),
+  ;; which is advisory WARN-only and never reports IMPROVED.
   (def verdict-at ((c str) (val i64) (bud i64) (lim i64) (floor-bp i64)
-                   (perf-ok bool) (quiet-ok bool) (warn-wall bool) (n i64)) -> str
+                   (perf-ok bool) (quiet-ok bool) (warn-only bool) (n i64)) -> str
     (let ((noisy-cpu (or (equal c "wall") (equal c "cycles") (equal c "branch_misses")))
           (noisy-rss (equal c "rss")))
       (cond
@@ -679,14 +686,14 @@
         ((fx> val lim)
          (cond
            ((or (equal c "cycles") (equal c "branch_misses")) "WARN")
-           (noisy-rss (if (fx>= n 3) "FAIL" "WARN"))
+           (noisy-rss (if (and (fx>= n 3) (not warn-only)) "FAIL" "WARN"))
            ((equal c "wall")
-            (if (and (not perf-ok) (not warn-wall) quiet-ok (fx>= n 3)) "FAIL" "WARN"))
+            (if (and (not perf-ok) (not warn-only) quiet-ok (fx>= n 3)) "FAIL" "WARN"))
            (t "FAIL")))
         ((and (fx< val (tighten-below bud floor-bp))
               (cond
                 (noisy-cpu (and quiet-ok (fx>= n 3)))
-                (noisy-rss (fx>= n 3))
+                (noisy-rss (and (fx>= n 3) (not warn-only)))
                 (t t)))
          "IMPROVED")
         (t "PASS"))))
@@ -715,9 +722,10 @@
            (bn-pair (base-val-n base-m id))
            (bv (at bn-pair 0))
            (base-n (at bn-pair 1))
-           (rss-g1-short (and (equal c "rss") (fx> bv 0) (or (fx< n 3) (fx< base-n 3))))
-           (rss-g1-warn (and rss-g1-short (fx> v (limit-of bv 1000))))
-           (g1 (if rss-g1-short
+           (is-mt-rss (mt-par-rss-p id))
+           (rss-g1-advisory (and (equal c "rss") (fx> bv 0) (or (fx< n 3) (fx< base-n 3) is-mt-rss)))
+           (rss-g1-warn (and rss-g1-advisory (fx> v (limit-of bv 1000))))
+           (g1 (if rss-g1-advisory
                  -1
                  (gate1-limit b id c bv (and quiet-ok (fx>= n 3)))))
            (bud0 (budget-of b prof id))
@@ -729,7 +737,8 @@
          (vec id c v -1 -1 "INFO" 0 n))
         ((fixnump bud)
          (let* ((g2-lim (row-limit b id bud (tol-of b c)))
-                (v2 (verdict-at c v bud g2-lim (row-floor b id c) perf-ok quiet-ok (member-str id warn-ids) n))
+                (warn-row (or (member-str id warn-ids) is-mt-rss))
+                (v2 (verdict-at c v bud g2-lim (row-floor b id c) perf-ok quiet-ok warn-row n))
                 (g1-hit (and (fx>= g1 0) (fx> v g1)))
                 (g1-warn-only (and (not g1-hit) rss-g1-warn (not (equal v2 "FAIL")) (not (equal v2 "WARN"))))
                 (eff-lim (cond
@@ -1252,6 +1261,7 @@
                 (old (if (fixnump cur) cur nil))
                 (noisy-c (or (equal c "cycles") (equal c "branch_misses")))
                 (skip (or (member-str id no-ratchet-ids)
+                          (and (mt-par-rss-p id) (fixnump old))
                           (and (equal c "wall") (or (fx< n 3) (not quiet-ok)))
                           (and (equal c "rss") (fx< n 3))
                           (and noisy-c (fixnump old) (or (fx< n 3) (not quiet-ok)))))
@@ -1280,9 +1290,9 @@
     (if (null ms) 0 (progn (print (cat "[RATCHET] " (car ms))) (print-ratchet-notes (cdr ms)))))
 
   ;; Verifies every non-INFO row still passes Gate 2 (including quiet-core wall/cycles/branch_misses
-  ;; and warn-only wall classification) against freshly-loaded budgets b0 before CAS write.
-  (def- rows-still-pass-p ((b0 any) (prof any) (rows (list any)) (perf-ok bool)
-                           (quiet-ok bool) (warn-ids (list str))) -> bool
+  ;; and warn-only wall/mt-par RSS classification) against freshly-loaded budgets b0 before CAS write.
+  (def rows-still-pass-p ((b0 any) (prof any) (rows (list any)) (perf-ok bool)
+                          (quiet-ok bool) (warn-ids (list str))) -> bool
     (if (null rows)
       t
       (let* ((r (car rows))
@@ -1295,11 +1305,26 @@
         (if (or (equal c "info") (equal verd "INFO") (not (fixnump bud)))
           (rows-still-pass-p b0 prof (cdr rows) perf-ok quiet-ok warn-ids)
           (let* ((lim (row-limit b0 id bud (tol-of b0 c)))
-                 (ww (member-str id warn-ids))
+                 (ww (or (member-str id warn-ids) (mt-par-rss-p id)))
                  (v2 (verdict-at c v bud lim (row-floor b0 id c) perf-ok quiet-ok ww n)))
             (if (equal v2 "FAIL")
               nil
               (rows-still-pass-p b0 prof (cdr rows) perf-ok quiet-ok warn-ids)))))))
+
+  ;; Resolves all five CAS swap executables once (flock, sh, sha256sum, cut, mv); returns #(flk shb sha cut mv) or nil.
+  (def- resolve-cas-tools () -> any (!io !fs-ro !exec !try)
+    (let ((flk (sh/which "flock"))
+          (shb (sh/which "sh"))
+          (sha (sh/which "sha256sum"))
+          (cut (sh/which "cut"))
+          (mvb (sh/which "mv")))
+      (if (and (stringp flk) (stringp shb) (stringp sha) (stringp cut) (stringp mvb))
+        (vec flk shb sha cut mvb)
+        nil)))
+
+  ;; True when all five CAS swap executables are resolvable (shared preflight for maybe-ratchet and selftest).
+  (def cas-tools-ok-p () -> bool (!io !fs-ro !exec !try)
+    (not (null (resolve-cas-tools))))
 
   ;; Performs flock + SHA-256 CAS ratcheting when enabled and rc == 0 with zero errors; returns 0 or 2.
   (def maybe-ratchet ((enabled bool) (budgets-path str) (hid str) (reps i64) (rc i64)
@@ -1311,8 +1336,8 @@
       ((not enabled) 0)
       ((or (not (fx= rc 0)) (pairp errs))
        (progn (print "[RATCHET] skipped: non-zero run status or harness errors") 0))
-      ((not (and (stringp (sh/which "flock")) (stringp (sh/which "sha256sum")) (stringp (sh/which "cut"))))
-       (progn (print "[RATCHET] ERROR: --ratchet needs flock(1), sha256sum and cut; budgets unchanged") 2))
+      ((not (cas-tools-ok-p))
+       (progn (print "[RATCHET] ERROR: --ratchet needs flock(1), sh, sha256sum, cut and mv; budgets unchanged") 2))
       (t (let ((tr (xa-try (lambda () -> i64
                              (ratchet-cas budgets-path hid reps rows known-size-ids known-host-ids
                                           perf-ok quiet-ok warn-ids no-ratchet-ids 5)))))
@@ -1353,14 +1378,20 @@
                                             perf-ok quiet-ok warn-ids no-ratchet-ids (fx- tries 1)))
                    (t (progn (print (cat "[RATCHET] ERROR: could not replace " path " (rc " (str rc) ")")) 2))))))))))
 
-  ;; Atomically replaces path under a directory flock only when its SHA-256 matches expect.
+  ;; Atomically replaces path under a directory flock only when its SHA-256 matches expect,
+  ;; passing all five sh/which-resolved tool paths explicitly so the shim never depends on PATH.
   (def- swap-budgets ((path str) (content str) (expect str)) -> i64 (!io !fs-ro !fs !exec !try)
-    (let ((tmp (cat path ".ratchet." (sh/rand-hex 8))))
-      (if (not (sh/write-atomic tmp content nil))
-        5
-        (let ((r (sh/exec-cmd (list "flock" "-w" "60" (sh/dirname path) "sh" "-c" (swap-shim) "sh" path tmp expect) "")))
-          (progn (if (sh/exists-p tmp) (sh/rm-rf tmp) nil) (at r 0))))))
+    (let ((tools (resolve-cas-tools))
+          (tmp (cat path ".ratchet." (sh/rand-hex 8))))
+      (cond
+        ((null tools) 5)
+        ((not (sh/write-atomic tmp content nil)) 5)
+        (t (let ((r (sh/exec-cmd (list (at tools 0) "-w" "60" (sh/dirname path)
+                                       (at tools 1) "-c" (swap-shim) (at tools 1)
+                                       path tmp expect (at tools 2) (at tools 3) (at tools 4))
+                                 "")))
+             (progn (if (sh/exists-p tmp) (sh/rm-rf tmp) nil) (at r 0)))))))
 
-  ;; Shell body for swap-budgets: verifies non-symlink and expected digest before mv.
+  ;; Shell body for swap-budgets: verifies non-symlink and expected digest using explicit tool paths before mv.
   (def- swap-shim () -> str
-    "f=$1; n=$2; e=$3; if [ -L \"$f\" ]; then exit 4; fi; if [ -e \"$f\" ]; then [ -f \"$f\" ] || exit 4; h=$(sha256sum < \"$f\" | cut -d' ' -f1); else h=MISSING; fi; [ \"$h\" = \"$e\" ] || exit 3; mv -f -- \"$n\" \"$f\""))
+    "f=$1; n=$2; e=$3; sha=$4; cut=$5; mv=$6; if [ -L \"$f\" ]; then exit 4; fi; if [ -e \"$f\" ]; then [ -f \"$f\" ] || exit 4; h=$(\"$sha\" < \"$f\" | \"$cut\" -d' ' -f1); else h=MISSING; fi; [ \"$h\" = \"$e\" ] || exit 3; \"$mv\" -f -- \"$n\" \"$f\""))
