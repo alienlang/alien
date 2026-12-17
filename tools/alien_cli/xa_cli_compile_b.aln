@@ -34,7 +34,7 @@
 ;; Ordered list of all output-affecting option keys hashed into `--mod-cache` Layer-3 keys.
 (def- xac-mc-hashed-opt-keys () -> xac-StrList
   (list "target" "o0" "o2" "opt-size" "o1-set" "shake" "no-shake" "caps" "pure" "strict-types" "no-typecheck"
-        "strict-c-abi" "win64-leaf-tier2" "check-contracts" "lib" "lib-prefix" "lib-tc" "freestanding" "minos" "sdk-version"
+        "strict-c-abi" "win64-leaf-tier2" "check-contracts" "lib" "lib-prefix" "lib-tc" "lib-shared-rt" "freestanding" "minos" "sdk-version"
         "android-api" "a64-lse" "a64-dotprod" "gc-size" "gc-max-heap" "fp-contract" "acr" "runtime-set" "acr-coop"
         "acr-rt-qos" "acr-workers" "no-actor-fastpath" "acr-fastpath" "opt" "opt-laws"
         "opt-bin" "trace" "wasm-no-eh" "wasm-no-simd" "wasm-no-tail-call" "wasm-compact"
@@ -42,7 +42,7 @@
 
 ;; Driver/routing option keys that do not alter compiled output bytes (safe to ignore in Layer-3 keys).
 (def- xac-mc-driver-opt-keys () -> xac-StrList
-  (list "file" "bin" "out-obj" "mod-cache" "lib-dir" "compiler" "json" "no-macro-cache"
+  (list "file" "bin" "out-obj" "mod-cache" "lib-dir" "compiler" "json" "no-macro-cache" "emit-lib-rt" "rt-from-rev"
         "fast" "native" "orig-file" "target-set" "_mc-dir" "_mc-comp-fp"))
 
 ;; Deny-by-default check: every active option in `opts` must be explicitly allowlisted for Layer-3 caching.
@@ -352,7 +352,27 @@
         t
         (xac-manifest-output-alias-loop text (fx+ end 1) output out-st man-dir)))))
 
-;; Check whether a proposed build output aliases the compiler, source, manifest, or manifest members, reusing cached stat tuples.
+;; Check every non-empty comma-separated path inside one `--rt-from` argument `s` against `output`/`out-st`.
+(def- xac-rt-from-csv-alias-p ((s str) (pos i64) (output str) (out-st any)) -> bool (!exec !fs-ro !try)
+  (let ((n (string-length s)))
+    (if (fx>= pos n)
+      nil
+      (let* ((c (string-find s "," pos))
+             (end (if (fx< c 0) n c))
+             (part (substring s pos end)))
+        (if (and (fx> (string-length part) 0) (xac-output-alias-st-p output out-st part))
+          t
+          (xac-rt-from-csv-alias-p s (fx+ end 1) output out-st))))))
+
+;; Scan `--rt-from` input object paths (splitting comma-separated lists identically to the compiler) so `--out-obj`
+;; cannot alias any scanned input object (requires a trusted, stable output directory).
+(def- xac-rt-from-output-alias-loop ((paths any) (output str) (out-st any)) -> bool (!exec !fs-ro !try)
+  (cond
+    ((null paths) nil)
+    ((and (stringp (car paths)) (xac-rt-from-csv-alias-p (car paths) 0 output out-st)) t)
+    (t (xac-rt-from-output-alias-loop (cdr paths) output out-st))))
+
+;; Check whether a proposed build output aliases the compiler, source, manifest, manifest members, or `--rt-from` objects, reusing cached stat tuples.
 (def- xac-build-output-alias-with-st-p ((opts xac-Opts) (output any) (compiler str) (comp-st any) (file-st any)) -> bool (!exec !fs-ro !try)
   (if (null output)
     nil
@@ -370,6 +390,7 @@
               ((null file-st) (xac-output-alias-st-p output out-st file-p))
               (t (xac-output-alias-sts-p output out-st file-p file-st)))
             (xac-output-alias-st-p output out-st manifest)
+            (xac-rt-from-output-alias-loop (get opts "rt-from-rev") output out-st)
             (and manifest
                  (let ((mr (xac-try-read-file manifest)))
                    (and (car mr)
@@ -605,9 +626,27 @@
        (xac-err-opts opts "cli" "--gc-max-heap is not supported on wasm32 targets (use --wasm-max-pages <N>)" 1 t0))
       ((and (not (null (get opts "gc-max-heap"))) (or (xac-obj-mode-p opts) (not (xac-elf-exe-target-p opts))))
        (xac-err-opts opts "cli" "--gc-max-heap applies to native ELF executables (set ALIEN_MAX_HEAP=<bytes> at runtime for libraries)" 1 t0))
-      ((and (null file-p) (null man-p))
+      ((and (get opts "lib-shared-rt") (get opts "emit-lib-rt"))
+       (xac-err-opts opts "cli" "--lib-shared-rt and --emit-lib-rt are mutually exclusive" 1 t0))
+      ((and (or (get opts "lib-shared-rt") (get opts "emit-lib-rt")) (or (not (get opts "lib")) (null (get opts "out-obj"))))
+       (xac-err-opts opts "cli" "--lib-shared-rt/--emit-lib-rt requires --lib and --out-obj <path.o>" 1 t0))
+      ((and (not (null (get opts "rt-from-rev"))) (not (get opts "emit-lib-rt")))
+       (xac-err-opts opts "cli" "--rt-from requires --emit-lib-rt" 1 t0))
+      ((and (get opts "acr") (or (get opts "lib-shared-rt") (get opts "emit-lib-rt")))
+       (xac-err-opts opts "cli" "--lib-shared-rt/--emit-lib-rt cannot be combined with --acr" 1 t0))
+      ((and (get opts "emit-lib-rt") (get opts "verify-ir"))
+       (xac-err-opts opts "cli" "--emit-lib-rt does not support --verify-ir" 1 t0))
+      ((and (get opts "emit-lib-rt") (or (get opts "debug-info") (not (null (get opts "debug-prefix-map-rev")))))
+       (xac-err-opts opts "cli" "--emit-lib-rt does not support -g or --debug-prefix-map" 1 t0))
+      ((and (get opts "emit-lib-rt") (not (null (get opts "mod-cache"))))
+       (xac-err-opts opts "cli" "--emit-lib-rt does not support --mod-cache" 1 t0))
+      ((and (get opts "emit-lib-rt") (or (not (null (get opts "emit-header"))) (not (null (get opts "emit-modulemap")))))
+       (xac-err-opts opts "cli" "--emit-lib-rt does not support --emit-header or --emit-modulemap" 1 t0))
+      ((and (get opts "emit-lib-rt") (or file-p man-p))
+       (xac-err-opts opts "cli" "--emit-lib-rt does not accept --file or --aln-manifest" 1 t0))
+      ((and (null file-p) (null man-p) (not (get opts "emit-lib-rt")))
        (xac-err-opts opts "cli"
-         "provide --file <path>, --aln-manifest <path>, --jit-aln <path>, --compile-daemon, or --assemble <dir>"
+         "provide --file <path>, --aln-manifest <path>, --emit-lib-rt, --jit-aln <path>, --compile-daemon, or --assemble <dir>"
          1 t0))
       ((and (not (null file-p)) (not (xac-stat-regular-p file-st)))
        (xac-err-opts opts "cli" (cat "input file not found: " file-p) 1 t0))

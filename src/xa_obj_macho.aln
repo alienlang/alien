@@ -610,7 +610,9 @@
            (ord (xa-macho-sec-ord sec has-ro))
            (sec-sz (xa-macho-sec-size ord sec-szs))
            (val (fx+ (xa-macho-sec-base ord sec-addrs) off))
-           (mname (cat "l_xa_" (str idx)))
+           (mname (cond ((equal nm "xa_lib_export_eh_pers") "l_xa_lib_export_eh_pers")
+                        ((and (fx>= (len nm) 12) (equal (sub nm 0 12) "__xa_exp_eh_")) (cat "l_xa_eh_" (str idx)))
+                        (t (cat "l_xa_" (str idx)))))
            (pk (xa-macho-pos-key ord off))
            (is-prim (and (xa-macho-atom-root-p ord off roots-vec (at sec-szs 0))
                          (not (has gpos pk))
@@ -653,9 +655,10 @@
         ((has glob-seen nm)
          (error (cat "xa-obj-macho-emit: duplicate global symbol: " (str nm))))
         (t
-         (xa-macho-build-globals (cdr globals) (fx+ idx 1) has-ro sec-addrs sec-szs roots-vec need-b26 pu1 os1
-           (put glob-seen nm idx)
-           (cons (list mname 15 ord ndesc val) syms-acc)))))))
+         (let ((nty (if (and (pairp (cdr (cddr (cddr d)))) (eq (nth 5 d) 'hidden)) 31 15)))
+           (xa-macho-build-globals (cdr globals) (fx+ idx 1) has-ro sec-addrs sec-szs roots-vec need-b26 pu1 os1
+             (put glob-seen nm idx)
+             (cons (list mname nty ord ndesc val) syms-acc))))))))
 
 ;; Build undefined external N_UNDF|N_EXT symbol entries (with leading '_') and name -> sym-idx map.
 (def xa-macho-build-exts (exts idx glob-seen ext-map syms-acc)
