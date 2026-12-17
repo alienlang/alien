@@ -384,24 +384,31 @@
   ;; 5. Incremental RFC 6455 Client Frame & Fragmentation Decoder
   ;; ---------------------------------------------------------------------------
 
-  ;; Sum exact byte lengths of a chunk list so forged cached lengths can never trigger OOM pre-allocation.
-  (def- sum-chunks-len ((xs (list str)) (acc i64)) -> i64
-    (if (null xs) acc (sum-chunks-len (cdr xs) (fx+ acc (len (car xs))))))
+  ;; Conservative 64 MiB per-step flatten cap so oversized chunked feeds fail closed before strbuf limits.
+  (def- max-flatten-bytes () -> i64 67108864)
+
+  ;; Sum exact byte lengths of a chunk list up to cap+1 so forged cached lengths or >64 MiB feeds never trap or overflow.
+  (def- sum-chunks-len-capped ((xs (list str)) (acc i64) (cap i64)) -> i64
+    (if (null xs) acc
+      (let ((cl (len (car xs))))
+        (if (fx> cl (fx- cap acc)) (fx+ cap 1)
+          (sum-chunks-len-capped (cdr xs) (fx+ acc cl) cap)))))
 
   ;; Push a list of ordered strings into an affine strbuf.
   (def- push-chunks-loop ((sb !strbuf) (xs (list str))) -> str
-    (if (null xs)
-      (strbuf-to-str sb)
-      (push-chunks-loop (strbuf-push-str! sb (car xs)) (cdr xs))))
+    (if (null xs) (strbuf-to-str sb) (push-chunks-loop (strbuf-push-str! sb (car xs)) (cdr xs))))
 
-  ;; Flatten a reversed list of chunks in one exact-sized O(N) allocation (zero-copy on 0/1 chunk).
-  (def- flatten-rev-chunks ((rev-chunks (list str)) (_total-len i64)) -> str
+  ;; Flatten a reversed list of chunks in one exact-sized O(N) allocation, returning Err if total exceeds 64 MiB.
+  (def- flatten-rev-chunks-checked ((rev-chunks (list str))) -> (res/Result str str)
     (cond
-      ((null rev-chunks) "")
-      ((null (cdr rev-chunks)) (car rev-chunks))
+      ((null rev-chunks) (res/Ok ""))
+      ((null (cdr rev-chunks)) (res/Ok (car rev-chunks)))
       (t
-       (let ((actual (sum-chunks-len rev-chunks 0)))
-         (if (fx<= actual 0) "" (push-chunks-loop (strbuf-new actual) (reverse rev-chunks)))))))
+       (let ((actual (sum-chunks-len-capped rev-chunks 0 (max-flatten-bytes))))
+         (cond
+           ((fx<= actual 0) (res/Ok ""))
+           ((fx> actual (max-flatten-bytes)) (res/Err (abi/net-err-proto)))
+           (t (res/Ok (push-chunks-loop (strbuf-new actual) (reverse rev-chunks)))))))))
 
   ;; Create a fresh incremental WebSocket client decoder with max-resp-bytes quota.
   (def os-net-ws-decoder-new ((max-resp-bytes i64)) -> WsDecoder
@@ -507,14 +514,16 @@
                  ((and (fx= kind (WS-OP-TEXT)) (not (os-net-ws-utf8-done-p u1)))
                   (res/Err (abi/net-err-proto)))
                  (t
-                  (let ((acc-msg (flatten-rev-chunks chunks1 tot)))
-                    (match (os-net-ws-chunk-message kind acc-msg rem-q)
-                      ((res/Err e) (res/Err e))
-                      ((res/Ok ch-pair)
-                       (let ((dec2 (make-wsdecoder (wsdecoder-buf-chunks dec) (wsdecoder-buf-len dec) 2
-                                                   nil 0 0 0 nil (os-net-ws-utf8-init)
-                                                   (fx- rem-q (cdr ch-pair)) nil)))
-                         (res/Ok (cons dec2 (WsEvAppChunks (car ch-pair) (cdr ch-pair)))))))))))))))))
+                  (match (flatten-rev-chunks-checked chunks1)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok acc-msg)
+                     (match (os-net-ws-chunk-message kind acc-msg rem-q)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok ch-pair)
+                        (let ((dec2 (make-wsdecoder (wsdecoder-buf-chunks dec) (wsdecoder-buf-len dec) 2
+                                                    nil 0 0 0 nil (os-net-ws-utf8-init)
+                                                    (fx- rem-q (cdr ch-pair)) nil)))
+                          (res/Ok (cons dec2 (WsEvAppChunks (car ch-pair) (cdr ch-pair))))))))))))))))))
 
   ;; Build decoder with updated input buffer chunks and minimum need-bytes threshold.
   (def- dec-with-buf ((dec WsDecoder) (chunks (list str)) (blen i64) (need i64)) -> WsDecoder
@@ -611,20 +620,24 @@
     (let ((blen (wsdecoder-buf-len dec))
           (need (wsdecoder-need-bytes dec)))
       (cond
+        ((or (fx< need 0) (fx> need (fx+ 10 (WS-MAX-MSG-BYTES)))) (res/Err (abi/net-err-proto)))
         ((and (wsdecoder-closed dec) (fx> blen 0)) (res/Err (abi/net-err-proto)))
         ((and (fx>= blen 0) (fx< blen need)) (res/Ok (make-wsdecodestep dec (reverse evs-rev))))
         (t
-         (let ((buf (flatten-rev-chunks (wsdecoder-buf-chunks dec) blen)))
-           (decode-buf-loop (dec-with-buf dec nil 0 2) buf 0 (len buf) evs-rev))))))
+         (match (flatten-rev-chunks-checked (wsdecoder-buf-chunks dec))
+           ((res/Err e) (res/Err e))
+           ((res/Ok buf)
+            (decode-buf-loop (dec-with-buf dec nil 0 2) buf 0 (len buf) evs-rev)))))))
 
   ;; Feed newly decrypted server bytes (or HTTP 101 plaintext spill) into WsDecoder incrementally.
   (def os-net-ws-decoder-feed ((dec WsDecoder) (bytes str)) -> (res/Result WsDecodeStep str)
-    (let ((n (len bytes)))
+    (let ((n (len bytes))
+          (prev-len (wsdecoder-buf-len dec)))
       (if (fx= n 0)
         (decode-loop dec nil)
-        (let ((dec1 (dec-with-buf dec (cons bytes (wsdecoder-buf-chunks dec))
-                                  (fx+ (wsdecoder-buf-len dec) n)
-                                  (wsdecoder-need-bytes dec))))
+        (let* ((blen (if (fx< prev-len 0) n (fx+ prev-len n)))
+               (dec1 (dec-with-buf dec (cons bytes (wsdecoder-buf-chunks dec))
+                                   blen (wsdecoder-need-bytes dec))))
           (decode-loop dec1 nil)))))
 
   ;; ---------------------------------------------------------------------------
