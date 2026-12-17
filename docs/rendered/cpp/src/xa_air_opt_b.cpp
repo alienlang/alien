@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 201 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 200 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -8817,16 +8817,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
       );
       return xa_air_opt_l_lut_emit_conds(al_tail(gs), am, al_tail(cb), al_head(cb), fx);
     }
-  }
-}
-
-/// Clears `lb1` across GC/arena barriers in `xa-air-opt-gvn-insts`, otherwise returns `lb1` unchanged.
-[[nodiscard]] AlVal xa_air_opt_gvn_lb1_next(auto op, auto attrs, auto lb1) {
-  if ((al_len(lb1) == int64_t{0}) ||
-    ((!(al_equal(op, "h.arena.exit"))) && (!(al_truthy(xa_air_opt_gvn_barrier_p(op, attrs)))))) {
-    return lb1;
-  } else {
-    return AlMap{};
   }
 }
 

@@ -2875,13 +2875,6 @@
                (cb (xa-air-opt-loop-emit (cdr ad) "lut_c" "b1" "l.ne" (list (car ad) '(imm-i 0)) fx)))
           (xa-air-opt-l-lut-emit-conds (cdr gs) am (cdr cb) (car cb) fx))))))
 
-;; Clears `lb1` across GC/arena barriers in `xa-air-opt-gvn-insts`, otherwise returns `lb1` unchanged.
-(def xa-air-opt-gvn-lb1-next (op attrs lb1)
-  (if (or (fx= (map-len lb1) 0)
-          (and (not (equal op "h.arena.exit")) (not (xa-air-opt-gvn-barrier-p op attrs))))
-    lb1
-    (map)))
-
 ;; Branch descriptor for GVN edge propagation: delegates to `xa-air-opt-gvn-branch` with block-local `lb1` fallback.
 (def xa-air-opt-gvn-branch-ex (term av tests lb1)
   (let ((b0 (xa-air-opt-gvn-branch term av tests)))

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 201 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 200 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -7395,16 +7395,6 @@ func xaAirOptLLutEmitConds(gs any, am any, ms any, accOk any, fx_2 any) any {
 			)
 			return xaAirOptLLutEmitConds(alTail(gs), am, alTail(cb), alHead(cb), fx_2)
 		}
-	}
-}
-
-// Clears `lb1` across GC/arena barriers in `xa-air-opt-gvn-insts`, otherwise returns `lb1` unchanged.
-func xaAirOptGvnLb1Next(op any, attrs any, lb1 any) any {
-	if ((alLen(lb1) == 0) ||
-		((!(alEqual(op, "h.arena.exit"))) && (!(alTruthy(xaAirOptGvnBarrierP(op, attrs)))))) {
-		return lb1
-	} else {
-		return map[any]any{}
 	}
 }
 

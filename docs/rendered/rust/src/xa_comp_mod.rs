@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 174 fns, 0 structs | 5 effectful]
+// [Alien pure view (rust) | 173 fns, 0 structs | 5 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1650,11 +1650,6 @@ fn xa_str_list_to_sb(xs: Val, m: Val) -> Val {
     } else {
         xa_str_list_to_sb(tail(xs), xa_sb_put(head(xs), true, m))
     }
-}
-
-/// Emit the 24-byte exports terminator carrying the in-bounds `BTBL` sentinel (`1112817986`) in its second qword.
-pub fn xa_emit_exports_btbl_term_onto(acc: Val) -> Val {
-    xa_asm(acc, quad_data(0), quad_data(1112817986), quad_data(0))
 }
 
 /// Parse an unsigned decimal integer from `s` starting at `i` until delimiter byte `end-ch`, returning `nil` on mismatch.

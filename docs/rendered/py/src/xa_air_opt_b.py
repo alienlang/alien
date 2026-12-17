@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 201 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 200 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -5812,14 +5812,6 @@ def xa_air_opt_l_lut_emit_conds(gs, am, ms, acc_ok, fx):
             ad = xa_air_opt_loop_emit(tail(z1), "lut_a", "i64", "l.and", [head(z0), head(z1)], fx)
             cb = xa_air_opt_loop_emit(tail(ad), "lut_c", "b1", "l.ne", [head(ad), [sym("imm-i"), 0]], fx)
             return xa_air_opt_l_lut_emit_conds(tail(gs), am, tail(cb), head(cb), fx)
-
-# Clears `lb1` across GC/arena barriers in `xa-air-opt-gvn-insts`, otherwise returns `lb1` unchanged.
-def xa_air_opt_gvn_lb1_next(op, attrs, lb1):
-    if (al_num_eq(al_len(lb1), 0) or
-        ((not al_equal(op, "h.arena.exit")) and (not al_truthy(xa_air_opt_gvn_barrier_p(op, attrs))))):
-        return lb1
-    else:
-        return {}
 
 # Branch descriptor for GVN edge propagation: delegates to `xa-air-opt-gvn-branch` with block-local `lb1` fallback.
 def xa_air_opt_gvn_branch_ex(term, av, tests, lb1):

@@ -1237,13 +1237,6 @@
 (def- xa-str-list-to-sb (xs m)
   (if (null xs) m (xa-str-list-to-sb (cdr xs) (xa-sb-put (car xs) t m))))
 
-;; Emit the 24-byte exports terminator carrying the in-bounds `BTBL` sentinel (`1112817986`) in its second qword.
-(def xa-emit-exports-btbl-term-onto (acc)
-  (xa-asm acc
-    (quad-data 0)
-    (quad-data 1112817986)
-    (quad-data 0)))
-
 ;; Parse an unsigned decimal integer from `s` starting at `i` until delimiter byte `end-ch`, returning `nil` on mismatch.
 (def xa-parse-uint-until (s i n end-ch acc got-p)
   (if (fx>= i n)

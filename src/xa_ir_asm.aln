@@ -681,82 +681,26 @@
 ;; Map x86-64 GPR number 0..15 to its 64-bit Intel/GAS register name (rax..r15).
 (def xa-reg-name ((r i64)) -> str
   (case r
-    (0 "rax")
-    (1 "rcx")
-    (2 "rdx")
-    (3 "rbx")
-    (4 "rsp")
-    (5 "rbp")
-    (6 "rsi")
-    (7 "rdi")
-    (8 "r8")
-    (9 "r9")
-    (10 "r10")
-    (11 "r11")
-    (12 "r12")
-    (13 "r13")
-    (14 "r14")
-    (else "r15")))
+    (0 "rax") (1 "rcx") (2 "rdx") (3 "rbx") (4 "rsp") (5 "rbp") (6 "rsi") (7 "rdi")
+    (8 "r8") (9 "r9") (10 "r10") (11 "r11") (12 "r12") (13 "r13") (14 "r14") (else "r15")))
 
 ;; Map x86-64 GPR number 0..15 to its low 8-bit register name (al..r15b).
 (def xa-reg8-name ((r i64)) -> str
   (case r
-    (0 "al")
-    (1 "cl")
-    (2 "dl")
-    (3 "bl")
-    (4 "spl")
-    (5 "bpl")
-    (6 "sil")
-    (7 "dil")
-    (8 "r8b")
-    (9 "r9b")
-    (10 "r10b")
-    (11 "r11b")
-    (12 "r12b")
-    (13 "r13b")
-    (14 "r14b")
-    (else "r15b")))
+    (0 "al") (1 "cl") (2 "dl") (3 "bl") (4 "spl") (5 "bpl") (6 "sil") (7 "dil")
+    (8 "r8b") (9 "r9b") (10 "r10b") (11 "r11b") (12 "r12b") (13 "r13b") (14 "r14b") (else "r15b")))
 
 ;; Map x86-64 GPR number 0..15 to its 32-bit register name (eax..r15d).
 (def xa-reg32-name ((r i64)) -> str
   (case r
-    (0 "eax")
-    (1 "ecx")
-    (2 "edx")
-    (3 "ebx")
-    (4 "esp")
-    (5 "ebp")
-    (6 "esi")
-    (7 "edi")
-    (8 "r8d")
-    (9 "r9d")
-    (10 "r10d")
-    (11 "r11d")
-    (12 "r12d")
-    (13 "r13d")
-    (14 "r14d")
-    (else "r15d")))
+    (0 "eax") (1 "ecx") (2 "edx") (3 "ebx") (4 "esp") (5 "ebp") (6 "esi") (7 "edi")
+    (8 "r8d") (9 "r9d") (10 "r10d") (11 "r11d") (12 "r12d") (13 "r13d") (14 "r14d") (else "r15d")))
 
 ;; Map x86-64 GPR number 0..15 to its 16-bit register name (ax..r15w).
 (def xa-reg16-name ((r i64)) -> str
   (case r
-    (0 "ax")
-    (1 "cx")
-    (2 "dx")
-    (3 "bx")
-    (4 "sp")
-    (5 "bp")
-    (6 "si")
-    (7 "di")
-    (8 "r8w")
-    (9 "r9w")
-    (10 "r10w")
-    (11 "r11w")
-    (12 "r12w")
-    (13 "r13w")
-    (14 "r14w")
-    (else "r15w")))
+    (0 "ax") (1 "cx") (2 "dx") (3 "bx") (4 "sp") (5 "bp") (6 "si") (7 "di")
+    (8 "r8w") (9 "r9w") (10 "r10w") (11 "r11w") (12 "r12w") (13 "r13w") (14 "r14w") (else "r15w")))
 
 ;; Format an XMM vector register index as its Intel/GAS name (xmm0..xmm15).
 (def xa-xmm-name ((r i64)) -> str (cat "xmm" (str r)))

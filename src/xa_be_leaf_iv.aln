@@ -51,20 +51,6 @@
 (def xa-be-leaf-iv-top ()
   (vec (xa-be-leaf-iv-smin) (xa-be-leaf-iv-smax) 0 (xa-be-leaf-iv-umax) nil))
 
-;; One bridging + Z-rounding pass: `lo >= 0 -> U := U intersect S`, `uhi <= 2^63 - 1 -> S := S intersect U` (the ONLY
-;; cross-view inference), and `Z` rounds both views inward to multiples of 8.
-(def xa-be-leaf-iv-bridge (lo hi ulo uhi z)
-  (let* ((p0 (>= lo 0))
-         (u1lo (if p0 (if (< ulo lo) lo ulo) ulo))
-         (u1hi (if p0 (if (< uhi hi) uhi hi) uhi))
-         (smax (xa-be-leaf-iv-smax))
-         (p1 (<= u1hi smax))
-         (s1lo (if p1 (if (< lo u1lo) u1lo lo) lo))
-         (s1hi (if p1 (if (< hi u1hi) hi u1hi) hi)))
-    (if z
-      (list (xa-be-leaf-iv-ceil8 s1lo) (xa-be-leaf-iv-floor8 s1hi) (xa-be-leaf-iv-ceil8 u1lo) (xa-be-leaf-iv-floor8 u1hi))
-      (list s1lo s1hi u1lo u1hi))))
-
 ;; Zero-cons helper for `xa-be-leaf-iv-norm`: runs 1 or 2 bridging+Z passes (skipping pass 2 when pass 1 is a fixed point).
 (def- xa-be-leaf-iv-norm-step (lo hi ulo uhi z smax pass2)
   (let* ((p0 (>= lo 0))
