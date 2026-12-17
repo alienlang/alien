@@ -190,7 +190,17 @@ public final class AlienNativeRegistries {
                 posRef[0] = i;
                 return sb.toString();
             }
-            if (c < 0x20 || (c >= 0xD800 && c <= 0xDFFF)) return null;
+            if (c < 0x20) return null;
+            if (c >= 0xD800 && c <= 0xDBFF) {
+                if (i >= n) return null;
+                char c2 = s.charAt(i);
+                if (c2 < 0xDC00 || c2 > 0xDFFF) return null;
+                i++;
+                sb.append(c);
+                sb.append(c2);
+                continue;
+            }
+            if (c >= 0xDC00 && c <= 0xDFFF) return null;
             if (c != '\\') {
                 sb.append(c);
                 continue;

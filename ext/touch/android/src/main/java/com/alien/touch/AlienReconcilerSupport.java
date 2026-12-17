@@ -486,24 +486,236 @@ final class AlienReconcilerSupport {
         }
     }
 
+    /** Package-private count of root subtreeDepth() exact-walk invocations (for O(1) scale-guard tests). */
+    static long subtreeDepthCalls;
+
     static int subtreeDepth(AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> baseNodes,
                                     AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> stagedNodes,
                                     long nodeId, int depth) {
+        if (depth == 0) {
+            subtreeDepthCalls++;
+        }
         if (depth > AmProtocol.AM_MAX_TREE_DEPTH) {
             throw new AlienViewReconciler.PatchValidationException("Subtree depth exceeds 256");
         }
         AlienViewReconciler.ShadowNode n = overlayGet(baseNodes, stagedNodes, nodeId);
-        if (n == null || n.children.isEmpty()) {
+        if (n == null || n.childrenRaw == null || n.childrenRaw.isEmpty()) {
             return 0;
         }
         int maxChild = 0;
-        int sz = n.children.size();
+        int sz = n.childrenRaw.size();
         for (int i = 0; i < sz; i++) {
-            int d = 1 + subtreeDepth(baseNodes, stagedNodes, n.children.get(i).longValue(), depth + 1);
+            int d = 1 + subtreeDepth(baseNodes, stagedNodes, n.childrenRaw.getLong(i), depth + 1);
             if (d > maxChild) {
                 maxChild = d;
             }
         }
         return maxChild;
+    }
+
+    /**
+     * Validate cycle and combined depth <= AM_MAX_TREE_DEPTH using child.subtreeHeight as a
+     * monotonic upper bound (lazy exact fallback only when ancestorDepth + bound > 256), attach
+     * child at idx, and propagate the raised upper bound to root without early stop.
+     */
+    static void insertChildCheckDepthAndPropagate(
+            AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> baseNodes,
+            AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> stagedNodes,
+            long parentId, long childId, int idx,
+            AlienViewReconciler.ShadowNode parent,
+            AlienViewReconciler.ShadowNode child) {
+        int ancestorDepth = 1;
+        long cur = parentId;
+        while (cur != 0L) {
+            if (cur == childId) {
+                throw new AlienViewReconciler.PatchValidationException("OP_INSERT_CHILD: cycle detected");
+            }
+            ancestorDepth++;
+            if (ancestorDepth > AmProtocol.AM_MAX_TREE_DEPTH) {
+                throw new AlienViewReconciler.PatchValidationException("OP_INSERT_CHILD: tree depth exceeds 256");
+            }
+            AlienViewReconciler.ShadowNode anc = overlayGet(baseNodes, stagedNodes, cur);
+            cur = (anc != null) ? anc.parentId : 0L;
+        }
+        int subDepth = child.subtreeHeight;
+        if (ancestorDepth + subDepth > AmProtocol.AM_MAX_TREE_DEPTH) {
+            subDepth = subtreeDepth(baseNodes, stagedNodes, childId, 0);
+            child.subtreeHeight = subDepth;
+            if (ancestorDepth + subDepth > AmProtocol.AM_MAX_TREE_DEPTH) {
+                throw new AlienViewReconciler.PatchValidationException(
+                    "OP_INSERT_CHILD: combined subtree depth exceeds 256");
+            }
+        }
+        parent.childrenRaw.addLongAt(idx, childId);
+        child.parentId = parentId;
+        /* Propagate subtreeHeight upper bound to root without early stop so lazy exact tightening
+         * on any ancestor never breaks the global v.subtreeHeight >= trueHeight(v) invariant. */
+        int candH = subDepth + 1;
+        if (parent.subtreeHeight < candH) {
+            parent.subtreeHeight = candH;
+        }
+        long upId = parent.parentId;
+        candH++;
+        while (upId != 0L) {
+            AlienViewReconciler.ShadowNode anc = overlayGet(baseNodes, stagedNodes, upId);
+            if (anc == null) {
+                break;
+            }
+            if (anc.subtreeHeight < candH) {
+                AlienViewReconciler.ShadowNode ancMut = requireOverlayNodeMut(
+                    baseNodes, stagedNodes, upId, "OP_INSERT_CHILD ancestor");
+                ancMut.subtreeHeight = candH;
+                upId = ancMut.parentId;
+            } else {
+                upId = anc.parentId;
+            }
+            candH++;
+        }
+    }
+
+    static AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> validateAndStageNativeStrProp(
+            AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> baseNodes,
+            AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> stagedNodes,
+            int opCount, AlienViewReconciler.ShadowNode node, long nodeId,
+            int propId, String decoded, int byteLen) {
+        if (propId == AmProtocol.PROP_NATIVE_KIND) {
+            if (node.kind != AmProtocol.VIEW_NATIVE
+                    || !AmProtocol.isValidAsciiId(decoded, AmProtocol.AM_NATIVE_KIND_MAX_BYTES)) {
+                throw new AlienViewReconciler.PatchValidationException(
+                    "OP_SET_PROP_STR: invalid PROP_NATIVE_KIND on node " + nodeId);
+            }
+            if (!node.nativeKind.isEmpty() && !node.nativeKind.equals(decoded)) {
+                throw new AlienViewReconciler.PatchValidationException(
+                    "OP_SET_PROP_STR: PROP_NATIVE_KIND is immutable on VIEW_NATIVE " + nodeId);
+            }
+            if (node.nativeKind.isEmpty()) {
+                if (stagedNodes == null) {
+                    stagedNodes = new AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode>(Math.min(opCount + 4, 64));
+                }
+                AlienViewReconciler.ShadowNode mut = requireOverlayNodeMut(
+                    baseNodes, stagedNodes, nodeId, "OP_SET_PROP_STR");
+                mut.nativeKind = decoded;
+            }
+        } else if (propId == AmProtocol.PROP_NATIVE_CONFIG) {
+            if (node.kind != AmProtocol.VIEW_NATIVE
+                    || byteLen > AmProtocol.AM_NATIVE_CONFIG_MAX_BYTES
+                    || decoded.indexOf('\0') >= 0) {
+                throw new AlienViewReconciler.PatchValidationException(
+                    "OP_SET_PROP_STR: invalid PROP_NATIVE_CONFIG on node " + nodeId);
+            }
+        }
+        return stagedNodes;
+    }
+
+    static void validateCreatedNativeNodes(
+            AmProtocol.LongSet createdNativeIds,
+            AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> baseNodes,
+            AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> stagedNodes) {
+        int nCap = createdNativeIds.capacity();
+        for (int i = 0; i < nCap; i++) {
+            if (!createdNativeIds.isSlotOccupied(i)) continue;
+            long id = createdNativeIds.keyAt(i);
+            AlienViewReconciler.ShadowNode n = overlayGet(baseNodes, stagedNodes, id);
+            if (n != null && n.kind == AmProtocol.VIEW_NATIVE && n.nativeKind.isEmpty()) {
+                throw new AlienViewReconciler.PatchValidationException(
+                    "VIEW_NATIVE " + id + " missing required PROP_NATIVE_KIND");
+            }
+        }
+    }
+
+    static boolean isWave3I32Prop(int propId) {
+        return propId == AmProtocol.PROP_IMAGE_FIT
+            || propId == AmProtocol.PROP_IMAGE_ASPECT_Q4
+            || propId == AmProtocol.PROP_REFRESHING
+            || propId == AmProtocol.PROP_NAV_TRANSITION
+            || propId == AmProtocol.PROP_A11Y_TRAITS
+            || propId == AmProtocol.PROP_ENABLED;
+    }
+
+    static AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> stageWave3I32Prop(
+            AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> baseNodes,
+            AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> stagedNodes,
+            int opCount, AlienViewReconciler.ShadowNode node, long nodeId,
+            int propId, int val) {
+        if ((propId == AmProtocol.PROP_IMAGE_FIT || propId == AmProtocol.PROP_IMAGE_ASPECT_Q4)
+                && node.kind != AmProtocol.VIEW_IMAGE) {
+            throw new AlienViewReconciler.PatchValidationException(
+                "OP_SET_PROP_I32: Wave 3 IMAGE prop " + propId + " on non-IMAGE node " + nodeId);
+        }
+        if (propId == AmProtocol.PROP_REFRESHING
+                && node.kind != AmProtocol.VIEW_SCROLL_VIEW
+                && node.kind != AmProtocol.VIEW_LAZY_LIST) {
+            throw new AlienViewReconciler.PatchValidationException(
+                "OP_SET_PROP_I32: Wave 3 PROP_REFRESHING on non-scroll node " + nodeId);
+        }
+        if (stagedNodes == null) {
+            stagedNodes = new AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode>(Math.min(opCount + 4, 64));
+        }
+        AlienViewReconciler.ShadowNode mut = requireOverlayNodeMut(baseNodes, stagedNodes, nodeId, "OP_SET_PROP_I32");
+        if (propId == AmProtocol.PROP_IMAGE_FIT) mut.imageFit = val;
+        else if (propId == AmProtocol.PROP_IMAGE_ASPECT_Q4) mut.imageAspectQ4 = val;
+        else if (propId == AmProtocol.PROP_REFRESHING) mut.refreshing = (val != 0);
+        else if (propId == AmProtocol.PROP_NAV_TRANSITION) mut.navTransition = val;
+        else if (propId == AmProtocol.PROP_A11Y_TRAITS) mut.a11yTraits = val;
+        else if (propId == AmProtocol.PROP_ENABLED) mut.enabled = (val != 0);
+        return stagedNodes;
+    }
+
+    static boolean isWave3StrProp(int propId) {
+        return propId == AmProtocol.PROP_ASSET_ID
+            || propId == AmProtocol.PROP_IMAGE_URI
+            || propId == AmProtocol.PROP_IMAGE_PLACEHOLDER
+            || propId == AmProtocol.PROP_A11Y_LABEL
+            || propId == AmProtocol.PROP_A11Y_ROLE;
+    }
+
+    static AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> stageWave3StrProp(
+            AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> baseNodes,
+            AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> stagedNodes,
+            int opCount, AlienViewReconciler.ShadowNode node, long nodeId,
+            int propId, String decoded) {
+        if ((propId == AmProtocol.PROP_ASSET_ID
+                || propId == AmProtocol.PROP_IMAGE_URI
+                || propId == AmProtocol.PROP_IMAGE_PLACEHOLDER)
+                && node.kind != AmProtocol.VIEW_IMAGE) {
+            throw new AlienViewReconciler.PatchValidationException(
+                "OP_SET_PROP_STR: Wave 3 IMAGE prop " + propId + " on non-IMAGE node " + nodeId);
+        }
+        if (stagedNodes == null) {
+            stagedNodes = new AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode>(Math.min(opCount + 4, 64));
+        }
+        AlienViewReconciler.ShadowNode mut = requireOverlayNodeMut(baseNodes, stagedNodes, nodeId, "OP_SET_PROP_STR");
+        if (propId == AmProtocol.PROP_ASSET_ID) mut.assetId = decoded;
+        else if (propId == AmProtocol.PROP_IMAGE_URI) mut.imageUri = decoded;
+        else if (propId == AmProtocol.PROP_IMAGE_PLACEHOLDER) mut.imagePlaceholder = decoded;
+        else if (propId == AmProtocol.PROP_A11Y_LABEL) mut.a11yLabel = decoded;
+        else if (propId == AmProtocol.PROP_A11Y_ROLE) mut.a11yRole = decoded;
+        return stagedNodes;
+    }
+
+    static boolean isWave3UnsettableProp(int propId) {
+        return isWave3I32Prop(propId) || isWave3StrProp(propId);
+    }
+
+    static AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> stageWave3UnsetProp(
+            AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> baseNodes,
+            AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> stagedNodes,
+            int opCount, long nodeId, int propId) {
+        if (stagedNodes == null) {
+            stagedNodes = new AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode>(Math.min(opCount + 4, 64));
+        }
+        AlienViewReconciler.ShadowNode mut = requireOverlayNodeMut(baseNodes, stagedNodes, nodeId, "OP_UNSET_PROP");
+        if (propId == AmProtocol.PROP_IMAGE_FIT) mut.imageFit = 0;
+        else if (propId == AmProtocol.PROP_IMAGE_ASPECT_Q4) mut.imageAspectQ4 = 0;
+        else if (propId == AmProtocol.PROP_REFRESHING) mut.refreshing = false;
+        else if (propId == AmProtocol.PROP_NAV_TRANSITION) mut.navTransition = 0;
+        else if (propId == AmProtocol.PROP_A11Y_TRAITS) mut.a11yTraits = 0;
+        else if (propId == AmProtocol.PROP_ENABLED) mut.enabled = true;
+        else if (propId == AmProtocol.PROP_ASSET_ID) mut.assetId = "";
+        else if (propId == AmProtocol.PROP_IMAGE_URI) mut.imageUri = "";
+        else if (propId == AmProtocol.PROP_IMAGE_PLACEHOLDER) mut.imagePlaceholder = "";
+        else if (propId == AmProtocol.PROP_A11Y_LABEL) mut.a11yLabel = "";
+        else if (propId == AmProtocol.PROP_A11Y_ROLE) mut.a11yRole = "";
+        return stagedNodes;
     }
 }
