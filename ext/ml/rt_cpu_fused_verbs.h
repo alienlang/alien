@@ -960,7 +960,7 @@ static inline double rt_cfo_exp_sub_f32(const float *x, float *e, int64_t n, flo
     double s = 0.0;
     for (int64_t j = 0; j < n; ++j) {
         float d = x[j] - m;
-        float v = d < -87.0f ? 0.0f : expf(d);
+        float v = d < -104.0f ? 0.0f : expf(d);
         if (e) e[j] = v;
         s += (double)v;
     }
@@ -2423,16 +2423,495 @@ static void rt_cfo_sdpa_kv_blk_f32(const RtCfoArgs *a, int64_t bh, int64_t j0, i
 }
 #endif
 
-/* Forward over rows (bh, i) in [r0, r1). The AVX-512 f32 path scores and normalizes up to
- * four consecutive rows of one head, then forms their P @ V together. */
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#define RT_CFO_CAN_AVX512 1
+#define RT_CFO_AVX512_FN __attribute__((target("avx512f,avx512dq,avx512vl,fma")))
+static inline bool rt_cfo_has_avx512(void) {
+    static int cached = -1;
+    int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (__builtin_expect(v < 0, 0)) {
+        __builtin_cpu_init();
+        v = (__builtin_cpu_supports("avx512f") &&
+             __builtin_cpu_supports("avx512dq") &&
+             __builtin_cpu_supports("avx512vl") &&
+             __builtin_cpu_supports("fma")) ? 1 : 0;
+        __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
+    }
+    return v == 1;
+}
+
+static inline RT_CFO_AVX512_FN __mmask16 rt_cfo_t_m16(int64_t rem) {
+    return rem >= 16 ? (__mmask16)0xFFFF : (__mmask16)((1u << rem) - 1u);
+}
+
+static inline RT_CFO_AVX512_FN __m512 rt_cfo_t_exp_ps(__m512 x) {
+    const __m512 inv_ln2 = _mm512_set1_ps(1.44269504088896341f);
+    const __m512 ln2_hi  = _mm512_set1_ps(0.693359375f);
+    const __m512 ln2_lo  = _mm512_set1_ps(-2.12194440e-4f);
+    __m512 fx = _mm512_roundscale_ps(_mm512_mul_ps(x, inv_ln2),
+                                     _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m512 r = _mm512_sub_ps(x, _mm512_mul_ps(fx, ln2_hi));
+    r = _mm512_sub_ps(r, _mm512_mul_ps(fx, ln2_lo));
+    __m512 p = _mm512_set1_ps(1.98412698e-4f);
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.3888889e-3f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(8.3333338e-3f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(4.1666668e-2f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.6666667e-1f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(5.0000000e-1f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));
+    __m512i ki = _mm512_cvtps_epi32(fx);
+    __m512i pow2i = _mm512_slli_epi32(_mm512_add_epi32(ki, _mm512_set1_epi32(127)), 23);
+    return _mm512_mul_ps(p, _mm512_castsi512_ps(pow2i));
+}
+
+static inline RT_CFO_AVX512_FN float rt_cfo_t_rowmax_f32(const float *x, int64_t n, bool *has_nan) {
+    *has_nan = false;
+    __m512 vmax = _mm512_set1_ps(-INFINITY);
+    __mmask16 nan_any = 0;
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m512 v = _mm512_loadu_ps(x + i);
+        nan_any |= _mm512_fpclass_ps_mask(v, 0x81);
+        vmax = _mm512_max_ps(vmax, v);
+    }
+    if (i < n) {
+        __mmask16 km = rt_cfo_t_m16(n - i);
+        __m512 v = _mm512_mask_loadu_ps(_mm512_set1_ps(-INFINITY), km, x + i);
+        nan_any |= _mm512_mask_fpclass_ps_mask(km, v, 0x81);
+        vmax = _mm512_max_ps(vmax, v);
+    }
+    if (__builtin_expect(nan_any != 0, 0)) { *has_nan = true; return (float)NAN; }
+    return _mm512_reduce_max_ps(vmax);
+}
+
+static inline RT_CFO_AVX512_FN double rt_cfo_t_exp_sub_f32(float *dst, const float *src, int64_t n, float m) {
+    const __m512 vm = _mm512_set1_ps(m);
+    const __m512 lim = _mm512_set1_ps(-87.0f);
+    const __m512 lim_sub = _mm512_set1_ps(-104.0f);
+    const __m512 vz = _mm512_setzero_ps();
+    __m512d s_lo = _mm512_setzero_pd(), s_hi = _mm512_setzero_pd();
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m512 d = _mm512_sub_ps(_mm512_loadu_ps(src + i), vm);
+        __mmask16 small = _mm512_cmp_ps_mask(d, lim, _CMP_LT_OQ);
+        __m512 e = _mm512_mask_mov_ps(rt_cfo_t_exp_ps(_mm512_max_ps(lim, d)), small, vz);
+        __mmask16 sub = small & _mm512_cmp_ps_mask(d, lim_sub, _CMP_GT_OQ);
+        if (__builtin_expect(sub != 0, 0)) {
+            float dt[16], et[16];
+            _mm512_storeu_ps(dt, d);
+            _mm512_storeu_ps(et, e);
+            for (int u = 0; u < 16; ++u) if (sub & (1u << u)) et[u] = expf(dt[u]);
+            e = _mm512_loadu_ps(et);
+        }
+        _mm512_storeu_ps(dst + i, e);
+        s_lo = _mm512_add_pd(s_lo, _mm512_cvtps_pd(_mm512_castps512_ps256(e)));
+        s_hi = _mm512_add_pd(s_hi, _mm512_cvtps_pd(_mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(e), 1))));
+    }
+    if (i < n) {
+        /* Masked-off tail lanes take vm so d == 0 (never 0 - m -> +Inf/NaN), then are zeroed by km. */
+        __mmask16 km = rt_cfo_t_m16(n - i);
+        __m512 d = _mm512_sub_ps(_mm512_mask_loadu_ps(vm, km, src + i), vm);
+        __mmask16 small = _mm512_cmp_ps_mask(d, lim, _CMP_LT_OQ) & km;
+        __m512 e = _mm512_maskz_mov_ps(km, _mm512_mask_mov_ps(rt_cfo_t_exp_ps(_mm512_max_ps(lim, d)), small, vz));
+        __mmask16 sub = small & _mm512_cmp_ps_mask(d, lim_sub, _CMP_GT_OQ);
+        if (__builtin_expect(sub != 0, 0)) {
+            float dt[16], et[16];
+            _mm512_storeu_ps(dt, d);
+            _mm512_storeu_ps(et, e);
+            for (int u = 0; u < 16; ++u) if (sub & (1u << u)) et[u] = expf(dt[u]);
+            e = _mm512_maskz_mov_ps(km, _mm512_loadu_ps(et));
+        }
+        _mm512_mask_storeu_ps(dst + i, km, e);
+        s_lo = _mm512_add_pd(s_lo, _mm512_cvtps_pd(_mm512_castps512_ps256(e)));
+        s_hi = _mm512_add_pd(s_hi, _mm512_cvtps_pd(_mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(e), 1))));
+    }
+    return _mm512_reduce_add_pd(_mm512_add_pd(s_lo, s_hi));
+}
+
+static inline RT_CFO_AVX512_FN void rt_cfo_t_scale_f32(float *p, float inv, int64_t n) {
+    __m512 vi = _mm512_set1_ps(inv);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16)
+        _mm512_storeu_ps(p + i, _mm512_mul_ps(_mm512_loadu_ps(p + i), vi));
+    if (i < n) {
+        __mmask16 km = rt_cfo_t_m16(n - i);
+        _mm512_mask_storeu_ps(p + i, km, _mm512_mul_ps(_mm512_maskz_loadu_ps(km, p + i), vi));
+    }
+}
+
+static inline RT_CFO_AVX512_FN void rt_cfo_t_pv1_f32(const float *p, int64_t jn, const float *V, int64_t D, float *o) {
+    const __m512 vz = _mm512_setzero_ps();
+    int64_t d = 0;
+    for (; d + 64 <= D; d += 64) {
+        __m512 a0 = vz, a1 = vz, a2 = vz, a3 = vz;
+        for (int64_t j = 0; j < jn; ++j) {
+            const float *vr = V + j * D + d;
+            __m512 w = _mm512_set1_ps(p[j]);
+            a0 = _mm512_fmadd_ps(w, _mm512_loadu_ps(vr), a0);
+            a1 = _mm512_fmadd_ps(w, _mm512_loadu_ps(vr + 16), a1);
+            a2 = _mm512_fmadd_ps(w, _mm512_loadu_ps(vr + 32), a2);
+            a3 = _mm512_fmadd_ps(w, _mm512_loadu_ps(vr + 48), a3);
+        }
+        _mm512_storeu_ps(o + d, a0); _mm512_storeu_ps(o + d + 16, a1);
+        _mm512_storeu_ps(o + d + 32, a2); _mm512_storeu_ps(o + d + 48, a3);
+    }
+    for (; d + 16 <= D; d += 16) {
+        __m512 a0 = vz;
+        for (int64_t j = 0; j < jn; ++j)
+            a0 = _mm512_fmadd_ps(_mm512_set1_ps(p[j]), _mm512_loadu_ps(V + j * D + d), a0);
+        _mm512_storeu_ps(o + d, a0);
+    }
+    if (d < D) {
+        __mmask16 km = rt_cfo_t_m16(D - d);
+        __m512 a0 = vz;
+        for (int64_t j = 0; j < jn; ++j)
+            a0 = _mm512_fmadd_ps(_mm512_set1_ps(p[j]), _mm512_maskz_loadu_ps(km, V + j * D + d), a0);
+        _mm512_mask_storeu_ps(o + d, km, a0);
+    }
+    for (int64_t k = 0; k < D; ++k)
+        if (__builtin_expect(!isfinite(o[k]), 0))
+            o[k] = (float)rt_cfo_sdpa_fix_col(V, true, p, jn, D, k, (double)o[k]);
+}
+
+/* Packs K[0..nkeys, 0..D) into 64-key transposed panels Kp[panel][d][64] (each panel = D*64 floats).
+ * Enables 24-ZMM 6x64 AVX-512 FMA for Q @ K^T with zero horizontal reductions and 6x K reuse. */
+static RT_CFO_AVX512_FN void rt_cfo_pack_k64_f32(const float * __restrict__ K, int64_t nkeys, int64_t D,
+                                                 float * __restrict__ Kp) {
+    int64_t npan = (nkeys + 63) >> 6;
+    for (int64_t p = 0; p < npan; ++p) {
+        int64_t j0 = p << 6;
+        int64_t nc = nkeys - j0 < 64 ? nkeys - j0 : 64;
+        float *dst = Kp + p * D * 64;
+        /* Transpose 4x4 / 8x8 blocks when full, clean scalar fallback for tails. */
+        int64_t j = 0;
+        for (; j + 8 <= nc; j += 8) {
+            const float *k0 = K + (j0 + j + 0) * D, *k1 = K + (j0 + j + 1) * D;
+            const float *k2 = K + (j0 + j + 2) * D, *k3 = K + (j0 + j + 3) * D;
+            const float *k4 = K + (j0 + j + 4) * D, *k5 = K + (j0 + j + 5) * D;
+            const float *k6 = K + (j0 + j + 6) * D, *k7 = K + (j0 + j + 7) * D;
+            int64_t d = 0;
+            for (; d + 8 <= D; d += 8) {
+                __m256 r0 = _mm256_loadu_ps(k0 + d), r1 = _mm256_loadu_ps(k1 + d);
+                __m256 r2 = _mm256_loadu_ps(k2 + d), r3 = _mm256_loadu_ps(k3 + d);
+                __m256 r4 = _mm256_loadu_ps(k4 + d), r5 = _mm256_loadu_ps(k5 + d);
+                __m256 r6 = _mm256_loadu_ps(k6 + d), r7 = _mm256_loadu_ps(k7 + d);
+                __m256 t0 = _mm256_unpacklo_ps(r0, r1), t1 = _mm256_unpackhi_ps(r0, r1);
+                __m256 t2 = _mm256_unpacklo_ps(r2, r3), t3 = _mm256_unpackhi_ps(r2, r3);
+                __m256 t4 = _mm256_unpacklo_ps(r4, r5), t5 = _mm256_unpackhi_ps(r4, r5);
+                __m256 t6 = _mm256_unpacklo_ps(r6, r7), t7 = _mm256_unpackhi_ps(r6, r7);
+                __m256 s0 = _mm256_shuffle_ps(t0, t2, 0x44), s1 = _mm256_shuffle_ps(t0, t2, 0xEE);
+                __m256 s2 = _mm256_shuffle_ps(t1, t3, 0x44), s3 = _mm256_shuffle_ps(t1, t3, 0xEE);
+                __m256 s4 = _mm256_shuffle_ps(t4, t6, 0x44), s5 = _mm256_shuffle_ps(t4, t6, 0xEE);
+                __m256 s6 = _mm256_shuffle_ps(t5, t7, 0x44), s7 = _mm256_shuffle_ps(t5, t7, 0xEE);
+                _mm256_storeu_ps(dst + (d + 0) * 64 + j, _mm256_permute2f128_ps(s0, s4, 0x20));
+                _mm256_storeu_ps(dst + (d + 1) * 64 + j, _mm256_permute2f128_ps(s1, s5, 0x20));
+                _mm256_storeu_ps(dst + (d + 2) * 64 + j, _mm256_permute2f128_ps(s2, s6, 0x20));
+                _mm256_storeu_ps(dst + (d + 3) * 64 + j, _mm256_permute2f128_ps(s3, s7, 0x20));
+                _mm256_storeu_ps(dst + (d + 4) * 64 + j, _mm256_permute2f128_ps(s0, s4, 0x31));
+                _mm256_storeu_ps(dst + (d + 5) * 64 + j, _mm256_permute2f128_ps(s1, s5, 0x31));
+                _mm256_storeu_ps(dst + (d + 6) * 64 + j, _mm256_permute2f128_ps(s2, s6, 0x31));
+                _mm256_storeu_ps(dst + (d + 7) * 64 + j, _mm256_permute2f128_ps(s3, s7, 0x31));
+            }
+            for (; d < D; ++d) {
+                float *dr = dst + d * 64 + j;
+                dr[0] = k0[d]; dr[1] = k1[d]; dr[2] = k2[d]; dr[3] = k3[d];
+                dr[4] = k4[d]; dr[5] = k5[d]; dr[6] = k6[d]; dr[7] = k7[d];
+            }
+        }
+        for (; j < nc; ++j) {
+            const float *kj = K + (j0 + j) * D;
+            for (int64_t d = 0; d < D; ++d) dst[d * 64 + j] = kj[d];
+        }
+        if (nc < 64) {
+            for (int64_t d = 0; d < D; ++d) memset(dst + d * 64 + nc, 0, (size_t)(64 - nc) * sizeof(float));
+        }
+    }
+}
+
+/* 6x64 packed-K + 6xD shared-V AVX-512 SDPA forward for query rows [i0, i1) of one head.
+ * Supports optional additive bias (Bp != NULL) and causal masking with zero horizontal reductions. */
+static __attribute__((noinline)) RT_CFO_AVX512_FN void rt_cfo_sdpa_6x64_rows_f32(
+                                      const float * __restrict__ Q, const float * __restrict__ Kp,
+                                      const float * __restrict__ V, const float * __restrict__ Bp,
+                                      int64_t b_sq_st, int64_t b_sk_st,
+                                      float * __restrict__ O, int64_t Sq, int64_t Sk, int64_t D,
+                                      bool causal, float sc_f, int64_t i0, int64_t i1,
+                                      float * __restrict__ pb) {
+    int64_t off = Sk - Sq;
+    int64_t pst = (Sk + 63) & ~(int64_t)63;
+    const __m512 vsc = _mm512_set1_ps(sc_f);
+    const __m512 vz = _mm512_setzero_ps();
+    for (int64_t i = i0; i < i1; ) {
+        int64_t nb = i1 - i;
+        if (nb > 6) nb = 6;
+        int64_t jmax = Sk;
+        if (causal) {
+            jmax = i + nb + off;
+            if (jmax < 0) jmax = 0;
+            if (jmax > Sk) jmax = Sk;
+        }
+        if (jmax == 0) {
+            for (int64_t t = 0; t < nb; ++t) rt_cfo_fill_f32(O + (i + t) * D, D, 0.0f);
+            i += nb;
+            continue;
+        }
+        int64_t npan = (jmax + 63) >> 6;
+        const float *qr[6];
+        float *pr[6];
+        for (int64_t t = 0; t < nb; ++t) { qr[t] = Q + (i + t) * D; pr[t] = pb + t * pst; }
+        /* 1. Scores S[0..nb, 0..jmax) = (Q @ Kp) * scale (+ bias) using 6x64 24-ZMM FMA! */
+        if (nb == 6) {
+            const float *q0 = qr[0], *q1 = qr[1], *q2 = qr[2], *q3 = qr[3], *q4 = qr[4], *q5 = qr[5];
+            for (int64_t pan = 0; pan < npan; ++pan) {
+                const float *kp = Kp + pan * D * 64;
+                int64_t j0 = pan << 6;
+                __m512 r00 = vz, r01 = vz, r02 = vz, r03 = vz;
+                __m512 r10 = vz, r11 = vz, r12 = vz, r13 = vz;
+                __m512 r20 = vz, r21 = vz, r22 = vz, r23 = vz;
+                __m512 r30 = vz, r31 = vz, r32 = vz, r33 = vz;
+                __m512 r40 = vz, r41 = vz, r42 = vz, r43 = vz;
+                __m512 r50 = vz, r51 = vz, r52 = vz, r53 = vz;
+                for (int64_t d = 0; d < D; ++d) {
+                    const float *kd = kp + d * 64;
+                    __m512 k0 = _mm512_loadu_ps(kd), k1 = _mm512_loadu_ps(kd + 16);
+                    __m512 k2 = _mm512_loadu_ps(kd + 32), k3 = _mm512_loadu_ps(kd + 48);
+                    __m512 v0 = _mm512_set1_ps(q0[d]);
+                    r00 = _mm512_fmadd_ps(v0, k0, r00); r01 = _mm512_fmadd_ps(v0, k1, r01);
+                    r02 = _mm512_fmadd_ps(v0, k2, r02); r03 = _mm512_fmadd_ps(v0, k3, r03);
+                    __m512 v1 = _mm512_set1_ps(q1[d]);
+                    r10 = _mm512_fmadd_ps(v1, k0, r10); r11 = _mm512_fmadd_ps(v1, k1, r11);
+                    r12 = _mm512_fmadd_ps(v1, k2, r12); r13 = _mm512_fmadd_ps(v1, k3, r13);
+                    __m512 v2 = _mm512_set1_ps(q2[d]);
+                    r20 = _mm512_fmadd_ps(v2, k0, r20); r21 = _mm512_fmadd_ps(v2, k1, r21);
+                    r22 = _mm512_fmadd_ps(v2, k2, r22); r23 = _mm512_fmadd_ps(v2, k3, r23);
+                    __m512 v3 = _mm512_set1_ps(q3[d]);
+                    r30 = _mm512_fmadd_ps(v3, k0, r30); r31 = _mm512_fmadd_ps(v3, k1, r31);
+                    r32 = _mm512_fmadd_ps(v3, k2, r32); r33 = _mm512_fmadd_ps(v3, k3, r33);
+                    __m512 v4 = _mm512_set1_ps(q4[d]);
+                    r40 = _mm512_fmadd_ps(v4, k0, r40); r41 = _mm512_fmadd_ps(v4, k1, r41);
+                    r42 = _mm512_fmadd_ps(v4, k2, r42); r43 = _mm512_fmadd_ps(v4, k3, r43);
+                    __m512 v5 = _mm512_set1_ps(q5[d]);
+                    r50 = _mm512_fmadd_ps(v5, k0, r50); r51 = _mm512_fmadd_ps(v5, k1, r51);
+                    r52 = _mm512_fmadd_ps(v5, k2, r52); r53 = _mm512_fmadd_ps(v5, k3, r53);
+                }
+#define RT_SDPA_ST_S(R) do { \
+                    float *pd = pr[(R)] + j0; \
+                    r##R##0 = _mm512_mul_ps(r##R##0, vsc); r##R##1 = _mm512_mul_ps(r##R##1, vsc); \
+                    r##R##2 = _mm512_mul_ps(r##R##2, vsc); r##R##3 = _mm512_mul_ps(r##R##3, vsc); \
+                    if (Bp && b_sk_st == 1) { \
+                        int64_t remb = Sk - j0; \
+                        const float *br = Bp + (i + (R)) * b_sq_st + j0; \
+                        if (remb >= 64) { \
+                            r##R##0 = _mm512_add_ps(r##R##0, _mm512_loadu_ps(br)); \
+                            r##R##1 = _mm512_add_ps(r##R##1, _mm512_loadu_ps(br + 16)); \
+                            r##R##2 = _mm512_add_ps(r##R##2, _mm512_loadu_ps(br + 32)); \
+                            r##R##3 = _mm512_add_ps(r##R##3, _mm512_loadu_ps(br + 48)); \
+                        } else { \
+                            r##R##0 = _mm512_add_ps(r##R##0, _mm512_maskz_loadu_ps(rt_cfo_t_m16(remb), br)); \
+                            if (remb > 16) r##R##1 = _mm512_add_ps(r##R##1, _mm512_maskz_loadu_ps(rt_cfo_t_m16(remb - 16), br + 16)); \
+                            if (remb > 32) r##R##2 = _mm512_add_ps(r##R##2, _mm512_maskz_loadu_ps(rt_cfo_t_m16(remb - 32), br + 32)); \
+                            if (remb > 48) r##R##3 = _mm512_add_ps(r##R##3, _mm512_maskz_loadu_ps(rt_cfo_t_m16(remb - 48), br + 48)); \
+                        } \
+                    } else if (Bp) { \
+                        __m512 vb = _mm512_set1_ps(Bp[(i + (R)) * b_sq_st]); \
+                        r##R##0 = _mm512_add_ps(r##R##0, vb); r##R##1 = _mm512_add_ps(r##R##1, vb); \
+                        r##R##2 = _mm512_add_ps(r##R##2, vb); r##R##3 = _mm512_add_ps(r##R##3, vb); \
+                    } \
+                    _mm512_storeu_ps(pd, r##R##0); _mm512_storeu_ps(pd + 16, r##R##1); \
+                    _mm512_storeu_ps(pd + 32, r##R##2); _mm512_storeu_ps(pd + 48, r##R##3); \
+                } while (0)
+                RT_SDPA_ST_S(0); RT_SDPA_ST_S(1); RT_SDPA_ST_S(2);
+                RT_SDPA_ST_S(3); RT_SDPA_ST_S(4); RT_SDPA_ST_S(5);
+#undef RT_SDPA_ST_S
+            }
+        } else {
+            for (int64_t t = 0; t < nb; ++t) {
+                const float *qt = qr[t];
+                for (int64_t pan = 0; pan < npan; ++pan) {
+                    const float *kp = Kp + pan * D * 64;
+                    int64_t j0 = pan << 6;
+                    __m512 r0 = vz, r1 = vz, r2 = vz, r3 = vz;
+                    for (int64_t d = 0; d < D; ++d) {
+                        const float *kd = kp + d * 64;
+                        __m512 vq = _mm512_set1_ps(qt[d]);
+                        r0 = _mm512_fmadd_ps(vq, _mm512_loadu_ps(kd), r0);
+                        r1 = _mm512_fmadd_ps(vq, _mm512_loadu_ps(kd + 16), r1);
+                        r2 = _mm512_fmadd_ps(vq, _mm512_loadu_ps(kd + 32), r2);
+                        r3 = _mm512_fmadd_ps(vq, _mm512_loadu_ps(kd + 48), r3);
+                    }
+                    r0 = _mm512_mul_ps(r0, vsc); r1 = _mm512_mul_ps(r1, vsc);
+                    r2 = _mm512_mul_ps(r2, vsc); r3 = _mm512_mul_ps(r3, vsc);
+                    if (Bp && b_sk_st == 1) {
+                        int64_t remb = Sk - j0;
+                        const float *br = Bp + (i + t) * b_sq_st + j0;
+                        r0 = _mm512_add_ps(r0, _mm512_maskz_loadu_ps(rt_cfo_t_m16(remb), br));
+                        if (remb > 16) r1 = _mm512_add_ps(r1, _mm512_maskz_loadu_ps(rt_cfo_t_m16(remb - 16), br + 16));
+                        if (remb > 32) r2 = _mm512_add_ps(r2, _mm512_maskz_loadu_ps(rt_cfo_t_m16(remb - 32), br + 32));
+                        if (remb > 48) r3 = _mm512_add_ps(r3, _mm512_maskz_loadu_ps(rt_cfo_t_m16(remb - 48), br + 48));
+                    } else if (Bp) {
+                        __m512 vb = _mm512_set1_ps(Bp[(i + t) * b_sq_st]);
+                        r0 = _mm512_add_ps(r0, vb); r1 = _mm512_add_ps(r1, vb);
+                        r2 = _mm512_add_ps(r2, vb); r3 = _mm512_add_ps(r3, vb);
+                    }
+                    float *pd = pr[t] + j0;
+                    _mm512_storeu_ps(pd, r0); _mm512_storeu_ps(pd + 16, r1);
+                    _mm512_storeu_ps(pd + 32, r2); _mm512_storeu_ps(pd + 48, r3);
+                }
+            }
+        }
+        /* 2. Softmax over each row in L1D-hot pb[t][0..jn). */
+        float *vp[6], *vo[6];
+        int64_t vj[6];
+        int nv = 0;
+        for (int64_t t = 0; t < nb; ++t) {
+            int64_t jn = Sk;
+            if (causal) {
+                jn = i + t + off + 1;
+                if (jn < 0) jn = 0;
+                if (jn > Sk) jn = Sk;
+            }
+            float *o = O + (i + t) * D;
+            if (jn == 0) { rt_cfo_fill_f32(o, D, 0.0f); continue; }
+            float *p = pr[t];
+            bool nn = false;
+            float m = rt_cfo_t_rowmax_f32(p, jn, &nn);
+            if (nn || (isinf(m) && m > 0.0f)) {
+                rt_cfo_fill_f32(o, D, (float)NAN);
+                continue;
+            }
+            if (m == -INFINITY) { rt_cfo_fill_f32(o, D, 0.0f); continue; }
+            double inv = 1.0 / rt_cfo_t_exp_sub_f32(p, p, jn, m);
+            rt_cfo_t_scale_f32(p, (float)inv, jn);
+            vp[nv] = p; vo[nv] = o; vj[nv] = jn; ++nv;
+        }
+        /* 3. P @ V with 6x64 24-ZMM shared-V kernel (6x V reuse, zero spills!). */
+        if (nv == 6 && D == 64) {
+            int64_t jmin = vj[0];
+            for (int t = 1; t < 6; ++t) if (vj[t] < jmin) jmin = vj[t];
+            const float *p0 = vp[0], *p1 = vp[1], *p2 = vp[2], *p3 = vp[3], *p4 = vp[4], *p5 = vp[5];
+            __m512 o00 = vz, o01 = vz, o02 = vz, o03 = vz;
+            __m512 o10 = vz, o11 = vz, o12 = vz, o13 = vz;
+            __m512 o20 = vz, o21 = vz, o22 = vz, o23 = vz;
+            __m512 o30 = vz, o31 = vz, o32 = vz, o33 = vz;
+            __m512 o40 = vz, o41 = vz, o42 = vz, o43 = vz;
+            __m512 o50 = vz, o51 = vz, o52 = vz, o53 = vz;
+            for (int64_t j = 0; j < jmin; ++j) {
+                const float *vr = V + j * 64;
+                __m512 v0 = _mm512_loadu_ps(vr), v1 = _mm512_loadu_ps(vr + 16);
+                __m512 v2 = _mm512_loadu_ps(vr + 32), v3 = _mm512_loadu_ps(vr + 48);
+                __m512 w0 = _mm512_set1_ps(p0[j]);
+                o00 = _mm512_fmadd_ps(w0, v0, o00); o01 = _mm512_fmadd_ps(w0, v1, o01);
+                o02 = _mm512_fmadd_ps(w0, v2, o02); o03 = _mm512_fmadd_ps(w0, v3, o03);
+                __m512 w1 = _mm512_set1_ps(p1[j]);
+                o10 = _mm512_fmadd_ps(w1, v0, o10); o11 = _mm512_fmadd_ps(w1, v1, o11);
+                o12 = _mm512_fmadd_ps(w1, v2, o12); o13 = _mm512_fmadd_ps(w1, v3, o13);
+                __m512 w2 = _mm512_set1_ps(p2[j]);
+                o20 = _mm512_fmadd_ps(w2, v0, o20); o21 = _mm512_fmadd_ps(w2, v1, o21);
+                o22 = _mm512_fmadd_ps(w2, v2, o22); o23 = _mm512_fmadd_ps(w2, v3, o23);
+                __m512 w3 = _mm512_set1_ps(p3[j]);
+                o30 = _mm512_fmadd_ps(w3, v0, o30); o31 = _mm512_fmadd_ps(w3, v1, o31);
+                o32 = _mm512_fmadd_ps(w3, v2, o32); o33 = _mm512_fmadd_ps(w3, v3, o33);
+                __m512 w4 = _mm512_set1_ps(p4[j]);
+                o40 = _mm512_fmadd_ps(w4, v0, o40); o41 = _mm512_fmadd_ps(w4, v1, o41);
+                o42 = _mm512_fmadd_ps(w4, v2, o42); o43 = _mm512_fmadd_ps(w4, v3, o43);
+                __m512 w5 = _mm512_set1_ps(p5[j]);
+                o50 = _mm512_fmadd_ps(w5, v0, o50); o51 = _mm512_fmadd_ps(w5, v1, o51);
+                o52 = _mm512_fmadd_ps(w5, v2, o52); o53 = _mm512_fmadd_ps(w5, v3, o53);
+            }
+#define RT_SDPA_ST_O(R) do { \
+                for (int64_t j = jmin; j < vj[(R)]; ++j) { \
+                    const float *vr = V + j * 64; \
+                    __m512 w = _mm512_set1_ps(vp[(R)][j]); \
+                    o##R##0 = _mm512_fmadd_ps(w, _mm512_loadu_ps(vr), o##R##0); \
+                    o##R##1 = _mm512_fmadd_ps(w, _mm512_loadu_ps(vr + 16), o##R##1); \
+                    o##R##2 = _mm512_fmadd_ps(w, _mm512_loadu_ps(vr + 32), o##R##2); \
+                    o##R##3 = _mm512_fmadd_ps(w, _mm512_loadu_ps(vr + 48), o##R##3); \
+                } \
+                float *od = vo[(R)]; \
+                _mm512_storeu_ps(od, o##R##0); _mm512_storeu_ps(od + 16, o##R##1); \
+                _mm512_storeu_ps(od + 32, o##R##2); _mm512_storeu_ps(od + 48, o##R##3); \
+                __mmask16 bad = _mm512_fpclass_ps_mask(o##R##0, 0x99) | _mm512_fpclass_ps_mask(o##R##1, 0x99) | \
+                                _mm512_fpclass_ps_mask(o##R##2, 0x99) | _mm512_fpclass_ps_mask(o##R##3, 0x99); \
+                if (__builtin_expect(bad != 0, 0)) { \
+                    for (int64_t d = 0; d < 64; ++d) \
+                        if (!isfinite(od[d])) od[d] = (float)rt_cfo_sdpa_fix_col(V, true, vp[(R)], vj[(R)], 64, d, (double)od[d]); \
+                } \
+            } while (0)
+            RT_SDPA_ST_O(0); RT_SDPA_ST_O(1); RT_SDPA_ST_O(2);
+            RT_SDPA_ST_O(3); RT_SDPA_ST_O(4); RT_SDPA_ST_O(5);
+#undef RT_SDPA_ST_O
+        } else {
+            for (int t = 0; t < nv; ++t) rt_cfo_t_pv1_f32(vp[t], vj[t], V, D, vo[t]);
+        }
+        i += nb;
+    }
+}
+#else
+#define RT_CFO_CAN_AVX512 0
+static inline bool rt_cfo_has_avx512(void) { return false; }
+#endif
+
+/* Forward over rows (bh, i) in [r0, r1). The runtime-dispatched AVX-512 f32 path packs K into
+ * 64-key panels per head and uses the 6x64 24-ZMM FMA kernel when Sk >= 64 and D <= 128. */
 static void rt_cfo_sdpa_fwd_k(const RtCfoArgs *a, int tid, int64_t r0, int64_t r1) {
     int64_t D = a->D, Sq = a->Sq, Sk = a->Sk;
     if (a->dt == DT_F32) {
+#if RT_CFO_CAN_AVX512
+        if (rt_cfo_has_avx512() && Sk >= 64 && D <= 128 && Sk <= 4096) {
+            /* Packed-K 6x64 AVX-512 path: pack each head's K once per worker segment! */
+            int64_t npan = (Sk + 63) >> 6;
+            size_t kp_floats = (size_t)(npan * D * 64);
+            size_t pb_floats = (size_t)(6 * npan * 64);
+            float *buf = (float *)rt_cfo_tbuf(a, tid, 0);
+            float *stack_kp = NULL;
+            float *kp = NULL, *pb = NULL;
+            bool need_free = false;
+            if (a->scratch && (size_t)a->spt >= (kp_floats + pb_floats) * sizeof(float)) {
+                pb = buf;
+                kp = buf + pb_floats;
+            } else {
+                stack_kp = (float *)malloc((kp_floats + pb_floats) * sizeof(float));
+                if (stack_kp) { pb = stack_kp; kp = stack_kp + pb_floats; need_free = true; }
+            }
+            if (kp) {
+                const float sc_f = (float)a->f0;
+                int64_t r = r0;
+                while (r < r1) {
+                    int64_t bh = r / Sq, i0 = r - bh * Sq;
+                    int64_t i1 = Sq;
+                    if (bh * Sq + i1 > r1) i1 = r1 - bh * Sq;
+                    const float *Q = (const float *)a->x + bh * Sq * D;
+                    const float *K = (const float *)a->y + bh * Sk * D;
+                    const float *V = (const float *)a->z + bh * Sk * D;
+                    float *O = (float *)a->out + bh * Sq * D;
+                    int64_t nkeys = Sk;
+                    if (a->causal) {
+                        nkeys = i1 + (Sk - Sq);
+                        if (nkeys < 0) nkeys = 0;
+                        if (nkeys > Sk) nkeys = Sk;
+                    }
+                    if (nkeys == 0) {
+                        memset(O + i0 * D, 0, (size_t)((i1 - i0) * D) * sizeof(float));
+                    } else {
+                        rt_cfo_pack_k64_f32(K, nkeys, D, kp);
+                        rt_cfo_sdpa_6x64_rows_f32(Q, kp, V, NULL, 0, 0, O, Sq, Sk, D,
+                                                  a->causal != 0, sc_f, i0, i1, pb);
+                    }
+                    r = bh * Sq + i1;
+                }
+                if (need_free) free(stack_kp);
+                return;
+            }
+        }
+#endif
 #if defined(__AVX512F__)
+        /* Fallback for Sk < 64 or D > 128 or Sk > 4096. */
         /* Four rows of probabilities, each padded to a multiple of 16 floats. */
         float sp[4 * RT_CFO_STACK_SK];
         float *pb = a->scratch ? (float *)rt_cfo_tbuf(a, tid, 0) : sp;
         int64_t pst = (Sk + 15) & ~(int64_t)15;
+        const float sc_f = (float)a->f0;
         for (int64_t r = r0; r < r1;) {
             int64_t bh = r / Sq, i = r % Sq, nb = r1 - r;
             if (nb > 4) nb = 4;
@@ -2441,17 +2920,87 @@ static void rt_cfo_sdpa_fwd_k(const RtCfoArgs *a, int tid, int64_t r0, int64_t r
             float *pr[4], *orow[4];
             int64_t jr[4];
             int nv = 0;
+            int64_t jmin = Sk;
             for (int64_t t = 0; t < nb; ++t) {
                 int64_t jn = rt_cfo_sdpa_jn(a, i + t);
-                float *o = (float *)a->out + (r + t) * D;
-                if (jn == 0) { rt_cfo_fill_f32(o, D, 0.0f); continue; }
-                float *p = pb + t * pst, m = 0.0f;
-                double inv = rt_cfo_sdpa_probs_f32(a, (const float *)a->x + (r + t) * D, K, jn, p, &m);
-                if (isnan(inv)) { rt_cfo_fill_f32(o, D, (float)NAN); continue; }
-                pr[nv] = p;
-                jr[nv] = jn;
-                orow[nv] = o;
-                ++nv;
+                if (jn < jmin) jmin = jn;
+            }
+            if (nb == 4 && jmin >= 64) {
+                /* 4-query x 4-key shared-K AVX-512 score pass (4x less K bandwidth, bit-identical FMA lanes). */
+                const float *q0 = (const float *)a->x + (r + 0) * D;
+                const float *q1 = q0 + D, *q2 = q0 + 2 * D, *q3 = q0 + 3 * D;
+                float *p0 = pb, *p1 = pb + pst, *p2 = pb + 2 * pst, *p3 = pb + 3 * pst;
+                int64_t j = 0;
+                const __m512 vsc = _mm512_set1_ps(sc_f);
+                for (; j + 4 <= jmin; j += 4) {
+                    const float *k0 = K + (j + 0) * D, *k1 = K + (j + 1) * D;
+                    const float *k2 = K + (j + 2) * D, *k3 = K + (j + 3) * D;
+                    __m512 a00 = _mm512_setzero_ps(), a01 = a00, a02 = a00, a03 = a00;
+                    __m512 a10 = a00, a11 = a00, a12 = a00, a13 = a00;
+                    __m512 a20 = a00, a21 = a00, a22 = a00, a23 = a00;
+                    __m512 a30 = a00, a31 = a00, a32 = a00, a33 = a00;
+                    int64_t d = 0;
+                    for (; d + 16 <= D; d += 16) {
+                        __m512 vk0 = _mm512_loadu_ps(k0 + d), vk1 = _mm512_loadu_ps(k1 + d);
+                        __m512 vk2 = _mm512_loadu_ps(k2 + d), vk3 = _mm512_loadu_ps(k3 + d);
+                        __m512 vq0 = _mm512_loadu_ps(q0 + d), vq1 = _mm512_loadu_ps(q1 + d);
+                        __m512 vq2 = _mm512_loadu_ps(q2 + d), vq3 = _mm512_loadu_ps(q3 + d);
+                        a00 = _mm512_fmadd_ps(vq0, vk0, a00); a01 = _mm512_fmadd_ps(vq0, vk1, a01);
+                        a02 = _mm512_fmadd_ps(vq0, vk2, a02); a03 = _mm512_fmadd_ps(vq0, vk3, a03);
+                        a10 = _mm512_fmadd_ps(vq1, vk0, a10); a11 = _mm512_fmadd_ps(vq1, vk1, a11);
+                        a12 = _mm512_fmadd_ps(vq1, vk2, a12); a13 = _mm512_fmadd_ps(vq1, vk3, a13);
+                        a20 = _mm512_fmadd_ps(vq2, vk0, a20); a21 = _mm512_fmadd_ps(vq2, vk1, a21);
+                        a22 = _mm512_fmadd_ps(vq2, vk2, a22); a23 = _mm512_fmadd_ps(vq2, vk3, a23);
+                        a30 = _mm512_fmadd_ps(vq3, vk0, a30); a31 = _mm512_fmadd_ps(vq3, vk1, a31);
+                        a32 = _mm512_fmadd_ps(vq3, vk2, a32); a33 = _mm512_fmadd_ps(vq3, vk3, a33);
+                    }
+                    if (d < D) {
+                        __mmask16 mk = rt_cfo_m16(D - d);
+                        __m512 vk0 = _mm512_maskz_loadu_ps(mk, k0 + d), vk1 = _mm512_maskz_loadu_ps(mk, k1 + d);
+                        __m512 vk2 = _mm512_maskz_loadu_ps(mk, k2 + d), vk3 = _mm512_maskz_loadu_ps(mk, k3 + d);
+                        __m512 vq0 = _mm512_maskz_loadu_ps(mk, q0 + d), vq1 = _mm512_maskz_loadu_ps(mk, q1 + d);
+                        __m512 vq2 = _mm512_maskz_loadu_ps(mk, q2 + d), vq3 = _mm512_maskz_loadu_ps(mk, q3 + d);
+                        a00 = _mm512_fmadd_ps(vq0, vk0, a00); a01 = _mm512_fmadd_ps(vq0, vk1, a01);
+                        a02 = _mm512_fmadd_ps(vq0, vk2, a02); a03 = _mm512_fmadd_ps(vq0, vk3, a03);
+                        a10 = _mm512_fmadd_ps(vq1, vk0, a10); a11 = _mm512_fmadd_ps(vq1, vk1, a11);
+                        a12 = _mm512_fmadd_ps(vq1, vk2, a12); a13 = _mm512_fmadd_ps(vq1, vk3, a13);
+                        a20 = _mm512_fmadd_ps(vq2, vk0, a20); a21 = _mm512_fmadd_ps(vq2, vk1, a21);
+                        a22 = _mm512_fmadd_ps(vq2, vk2, a22); a23 = _mm512_fmadd_ps(vq2, vk3, a23);
+                        a30 = _mm512_fmadd_ps(vq3, vk0, a30); a31 = _mm512_fmadd_ps(vq3, vk1, a31);
+                        a32 = _mm512_fmadd_ps(vq3, vk2, a32); a33 = _mm512_fmadd_ps(vq3, vk3, a33);
+                    }
+                    __m512 hv[16] = { a00, a10, a20, a30, a01, a11, a21, a31, a02, a12, a22, a32, a03, a13, a23, a33 };
+                    float sums[16];
+                    _mm512_storeu_ps(sums, _mm512_mul_ps(rt_cfo_hsum16_ps(hv), vsc));
+                    p0[j + 0] = sums[0];  p0[j + 1] = sums[1];  p0[j + 2] = sums[2];  p0[j + 3] = sums[3];
+                    p1[j + 0] = sums[4];  p1[j + 1] = sums[5];  p1[j + 2] = sums[6];  p1[j + 3] = sums[7];
+                    p2[j + 0] = sums[8];  p2[j + 1] = sums[9];  p2[j + 2] = sums[10]; p2[j + 3] = sums[11];
+                    p3[j + 0] = sums[12]; p3[j + 1] = sums[13]; p3[j + 2] = sums[14]; p3[j + 3] = sums[15];
+                }
+                for (int64_t t = 0; t < 4; ++t) {
+                    int64_t jn = rt_cfo_sdpa_jn(a, i + t);
+                    float *p = pb + t * pst;
+                    const float *qt = q0 + t * D;
+                    for (int64_t jt = j; jt < jn; ++jt) p[jt] = rt_cfo_fdot_f32(qt, K + jt * D, D) * sc_f;
+                    float *o = (float *)a->out + (r + t) * D;
+                    bool nn = false;
+                    float m = rt_cfo_rowmax_f32(p, jn, &nn);
+                    if (nn || (isinf(m) && m > 0.0f)) { rt_cfo_fill_f32(o, D, (float)NAN); continue; }
+                    if (m == -INFINITY) { rt_cfo_fill_f32(o, D, 0.0f); continue; }
+                    double inv = 1.0 / rt_cfo_exp_sub_f32(p, p, jn, m);
+                    rt_cfo_scale_f32(p, (float)inv, jn);
+                    pr[nv] = p; jr[nv] = jn; orow[nv] = o; ++nv;
+                }
+            } else {
+                for (int64_t t = 0; t < nb; ++t) {
+                    int64_t jn = rt_cfo_sdpa_jn(a, i + t);
+                    float *o = (float *)a->out + (r + t) * D;
+                    if (jn == 0) { rt_cfo_fill_f32(o, D, 0.0f); continue; }
+                    float *p = pb + t * pst, m = 0.0f;
+                    double inv = rt_cfo_sdpa_probs_f32(a, (const float *)a->x + (r + t) * D, K, jn, p, &m);
+                    if (isnan(inv)) { rt_cfo_fill_f32(o, D, m == -INFINITY ? 0.0f : (float)NAN); continue; }
+                    pr[nv] = p; jr[nv] = jn; orow[nv] = o; ++nv;
+                }
             }
             if (nv == 1) rt_cfo_sdpa_pv1_f32(pr[0], jr[0], V, D, orow[0]);
             else if (nv > 1) rt_cfo_sdpa_pvn_f32(nv, pr, jr, V, D, orow);
@@ -2469,7 +3018,7 @@ static void rt_cfo_sdpa_fwd_k(const RtCfoArgs *a, int tid, int64_t r0, int64_t r
             if (jn == 0) { rt_cfo_fill_f32(o, D, 0.0f); continue; }
             float m = 0.0f;
             double inv = rt_cfo_sdpa_probs_f32(a, q, K, jn, p, &m);
-            if (isnan(inv)) { rt_cfo_fill_f32(o, D, (float)NAN); continue; }
+            if (isnan(inv)) { rt_cfo_fill_f32(o, D, m == -INFINITY ? 0.0f : (float)NAN); continue; }
             rt_cfo_fill_f32(acc, D, 0.0f);
             for (int64_t j = 0; j < jn; ++j) rt_cfo_axpy_f32(acc, p[j], V + j * D, D);
             for (int64_t d = 0; d < D; ++d) {
@@ -2491,7 +3040,7 @@ static void rt_cfo_sdpa_fwd_k(const RtCfoArgs *a, int tid, int64_t r0, int64_t r
             if (jn == 0) { rt_cfo_fill_f64(o, D, 0.0); continue; }
             double m = 0.0;
             double inv = rt_cfo_sdpa_probs_f64(a, q, K, jn, p, &m);
-            if (isnan(inv)) { rt_cfo_fill_f64(o, D, (double)NAN); continue; }
+            if (isnan(inv)) { rt_cfo_fill_f64(o, D, m == -INFINITY ? 0.0 : (double)NAN); continue; }
             rt_cfo_fill_f64(acc, D, 0.0);
             for (int64_t j = 0; j < jn; ++j) {
                 const double *v = V + j * D;
@@ -3085,6 +3634,7 @@ typedef struct {
     char *errbuf;
     size_t errsz;
     int out_slot;
+    RtSlot *const *direct_slots;
 } RtCfoCtx;
 
 static bool rt_cfo_fail(RtCfoCtx *c, const char *code, const char *msg) {
@@ -3095,11 +3645,17 @@ static bool rt_cfo_fail(RtCfoCtx *c, const char *code, const char *msg) {
 
 /* Resolves a required host tensor reference at token i. */
 static bool rt_cfo_ref(RtCfoCtx *c, int i, RtSlot **out) {
-    uint64_t h = 0;
-    if (!resolve_ref(c->st, c->toks[i], c->in_batch, c->reg_h, c->cur_op, &h,
-                     c->errcode, c->errbuf, c->errsz)) return false;
-    RtSlot *s = rt_lookup_handle(c->st, h);
-    if (!s) return rt_cfo_fail(c, "ERR_STALE_HANDLE", "stale handle");
+    RtSlot *s = NULL;
+    if (c->direct_slots && i >= 0 && i < c->ntoks && c->direct_slots[i]) {
+        s = c->direct_slots[i];
+        if (s->is_mmap) return rt_cfo_fail(c, "ERR_INVALID_ARG", RT_MMAP_OP_ERR);
+    } else {
+        uint64_t h = 0;
+        if (!resolve_ref(c->st, c->toks[i], c->in_batch, c->reg_h, c->cur_op, &h,
+                         c->errcode, c->errbuf, c->errsz)) return false;
+        s = rt_lookup_handle(c->st, h);
+        if (!s) return rt_cfo_fail(c, "ERR_STALE_HANDLE", "stale handle");
+    }
     if (s->is_cuda) return rt_cfo_fail(c, "ERR_INVALID_ARG", "CPU fused op requires host tensors");
     if (s->numel > 0 && !s->host_ptr) return rt_cfo_fail(c, "ERR_INVALID_ARG", "tensor has no host buffer");
     *out = s;
@@ -3431,6 +3987,16 @@ static bool rt_cfo_sdpa(RtCfoCtx *c, int kind) {
     float stack_m[528], stack_inv[528];
     double stack_di[512];
     void *f32_stats_heap = NULL;
+#if RT_CFO_CAN_AVX512
+    if (rt_cfo_has_avx512() && kind == 0 && dt == DT_F32 && Sk >= 64 && D <= 128 && Sk <= 4096) {
+        int64_t npan = (Sk + 63) >> 6;
+        size_t spt = ((size_t)(npan * 64) * (size_t)(D + 6) * sizeof(float) + 63u) & ~(size_t)63u;
+        void *scr = rt_qd_scratch(c->st, (size_t)q_threads * spt);
+        if (!scr) return rt_cfo_fail(c, "ERR_OOM", "OOM allocating SDPA scratch");
+        a.scratch = scr;
+        a.spt = (int64_t)spt;
+    } else
+#endif
     if (Sk > RT_CFO_STACK_SK || D > RT_CFO_STACK_D) {
         /* Per thread: Sk probabilities padded to a multiple of 16 keys (8-byte slots; the
          * forward's four padded f32 rows take 16 bytes per key), then D accumulators of up to
@@ -3495,6 +4061,7 @@ static bool rt_cfo_sdpa(RtCfoCtx *c, int kind) {
         free(heap);
         free(f32_stats_heap);
         if (stats && stats != stack_stats) free(stats);
+        rt_qd_scratch_trim(c->st);
         return false;
     }
     a.out = o->host_ptr;
@@ -3507,6 +4074,7 @@ static bool rt_cfo_sdpa(RtCfoCtx *c, int kind) {
     free(heap);
     free(f32_stats_heap);
     if (stats && stats != stack_stats) free(stats);
+    rt_qd_scratch_trim(c->st);
     return true;
 }
 
@@ -3791,6 +4359,8 @@ static bool rt_cfo_llama_spec_run(RtCfoCtx *c) {
                                 c->out_h, c->errcode, c->errbuf, c->errsz);
 }
 
+#include "rt_cpu_pr1_ops.h"
+
 /* Verb table shared by the dispatcher and is_compute_verb. */
 static const char *const rt_cfo_verbs[] = {
     "CPU_RMSNORM_FWD", "CPU_RMSNORM_BWD_DX", "CPU_RMSNORM_BWD_DW",
@@ -3802,7 +4372,9 @@ static const char *const rt_cfo_verbs[] = {
     "CPU_CE_FWD", "CPU_CE_BWD",
     "CPU_LINEAR_BIAS", "CPU_SUM_SQ_F64",
     "CPU_ADAMW_M", "CPU_ADAMW_V", "CPU_ADAMW_PARAM",
-    "CPU_WPACK", "CPU_POOL_PIN", "CPU_QD_PACK_FILE", "CPU_LLAMA_VERIFY_F32", "CPU_LLAMA_SPEC_RUN"
+    "CPU_WPACK", "CPU_POOL_PIN", "CPU_QD_PACK_FILE", "CPU_LLAMA_VERIFY_F32", "CPU_LLAMA_SPEC_RUN",
+    "CPU_PAD_1D", "CPU_PAD_2D", "CPU_ROPE_INTERLEAVED", "CPU_SDPA_BIAS_FWD",
+    "CPU_CONV1D_FWD", "CPU_CONV2D_FWD", "CPU_CONV_TRANSPOSE2D_FWD", "CPU_ISTFT_F64"
 };
 
 /* Returns the verb index, or -1 for non-fused verbs. */
@@ -3817,14 +4389,21 @@ static bool rt_cpu_fused_is_verb(const char *v) {
     return rt_cpu_fused_verb_index(v) >= 0;
 }
 
-/* Executes a CPU_* fused verb: returns 0 when toks[0] is not one, 1 on success, -1 on error
- * (errcode/errbuf set, *out_h == 0, no slot leaked). */
-static int rt_cpu_fused_exec(RtState *st, char **toks, int ntoks, bool in_batch,
-                             const uint64_t *reg_h, int cur_op, uint64_t *out_h,
-                             char *errcode, char *errbuf, size_t errsz) {
+/* Allowlist of pure/stateless CPU_* verbs safe inside compiled plans (POP_CPU_VERB & dlpack plan_run_ptrs).
+ * Excludes stateful/side-effecting verbs (CPU_WPACK, CPU_POOL_PIN, CPU_QD_PACK_FILE, CPU_LLAMA_*). */
+static bool rt_cpu_fused_is_plan_verb(const char *v) {
+    int idx = rt_cpu_fused_verb_index(v);
+    if (idx < 0) return false;
+    return !(idx >= 23 && idx <= 27);
+}
+
+/* Executes a CPU_* fused verb with optional pre-resolved direct_slots[i] (safe for dlpack plan_run_ptrs). */
+static int rt_cpu_fused_exec_slots(RtState *st, char **toks, int ntoks, bool in_batch,
+                                   const uint64_t *reg_h, int cur_op, RtSlot *const *direct_slots,
+                                   uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
     int idx = rt_cpu_fused_verb_index(ntoks > 0 ? toks[0] : NULL);
     if (idx < 0) return 0;
-    RtCfoCtx c = { st, toks, ntoks, in_batch, reg_h, cur_op, out_h, errcode, errbuf, errsz, -1 };
+    RtCfoCtx c = { st, toks, ntoks, in_batch, reg_h, cur_op, out_h, errcode, errbuf, errsz, -1, direct_slots };
     *out_h = 0;
     if (st->is_cuda) {
         rt_cfo_fail(&c, "ERR_INVALID_ARG", "CPU fused ops are not supported on the CUDA backend");
@@ -3859,6 +4438,14 @@ static int rt_cpu_fused_exec(RtState *st, char **toks, int ntoks, bool in_batch,
         case 25: ok = rt_cfo_qd_pack_file(&c); break;
         case 26: ok = rt_cfo_llama_verify_f32(&c); break;
         case 27: ok = rt_cfo_llama_spec_run(&c); break;
+        case 28: ok = rt_cfo_pad_1d(&c); break;
+        case 29: ok = rt_cfo_pad_2d(&c); break;
+        case 30: ok = rt_cfo_rope_interleaved(&c); break;
+        case 31: ok = rt_cfo_sdpa_bias_fwd(&c); break;
+        case 32: ok = rt_cfo_conv1d_fwd(&c); break;
+        case 33: ok = rt_cfo_conv2d_fwd(&c); break;
+        case 34: ok = rt_cfo_conv_transpose2d_fwd(&c); break;
+        case 35: ok = rt_cfo_istft_f64(&c); break;
         default: ok = rt_cfo_adam_param(&c); break;
     }
     if (!ok) {
@@ -3867,6 +4454,15 @@ static int rt_cpu_fused_exec(RtState *st, char **toks, int ntoks, bool in_batch,
         return -1;
     }
     return 1;
+}
+
+/* Executes a CPU_* fused verb: returns 0 when toks[0] is not one, 1 on success, -1 on error
+ * (errcode/errbuf set, *out_h == 0, no slot leaked). */
+static int rt_cpu_fused_exec(RtState *st, char **toks, int ntoks, bool in_batch,
+                             const uint64_t *reg_h, int cur_op, uint64_t *out_h,
+                             char *errcode, char *errbuf, size_t errsz) {
+    return rt_cpu_fused_exec_slots(st, toks, ntoks, in_batch, reg_h, cur_op, NULL,
+                                   out_h, errcode, errbuf, errsz);
 }
 
 #endif

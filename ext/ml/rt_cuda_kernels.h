@@ -2808,7 +2808,7 @@ static bool rt_kernel_launch(RtState *st, int kid,
                     if (errbuf && errsz > 0) snprintf(errbuf, errsz, "backend mismatch between kernel and arg %d", i);
                     return false;
                 }
-                if (args[i].kind == 2 && sp->is_mmap && !sp->mmap_writable) {
+                if (args[i].kind == 2 && rt_slot_is_readonly(sp)) {
                     if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
                     if (errbuf && errsz > 0) {
                         snprintf(errbuf, errsz, "cannot pass read-only mmap slot as writable slice (arg %d)", i);
@@ -4613,6 +4613,7 @@ static bool rt_cuda_vec_copy_row_strided_into(RtState *st, RtSlot *src, RtSlot *
                                               int64_t out_off, const int64_t *out_st,
                                               char *errcode, char *errbuf, size_t errsz) {
     if (!st->is_cuda || !src || !dst || !src->is_cuda || !dst->is_cuda ||
+        dst->is_mmap || rt_slot_is_readonly(dst) ||
         src->dtype != DT_F32 || dst->dtype != DT_F32 ||
         rank < 1 || rank > 8 || in_st[rank - 1] != 1 || out_st[rank - 1] != 1) {
         if (errcode) strcpy(errcode, "ERR_INVALID_ARG");

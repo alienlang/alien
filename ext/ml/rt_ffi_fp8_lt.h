@@ -337,7 +337,7 @@ static int32_t ffi_fp8_lt_lookup_slot(RtState *st, uint64_t h, bool required,
     if (s == NULL) {
         return ffi_fail(RT_FFI_E_STALE, "ERR_STALE_HANDLE fp8_lt stale %s handle", name);
     }
-    if (s->is_mmap || s->is_kv_pool || s->is_metal) {
+    if (s->is_mmap || rt_slot_is_readonly(s) || s->is_kv_pool || s->is_metal) {
         return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG fp8_lt %s rejects mmap, kv_pool, or Metal tensors", name);
     }
     if (s->is_cuda != st->is_cuda) {
