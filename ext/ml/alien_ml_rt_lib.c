@@ -1871,8 +1871,12 @@ RT_FFI_API int32_t alien_ml_ffi_cgraph_launch_fast(RtFfiState *handle, int32_t g
     rc = ffi_check_poison(st);
     if (rc != RT_FFI_OK) return ffi_leave(rc);
     char errcode[64] = {0}, errbuf[256] = {0};
-    if (!rt_p2p_ar_order_before_graph(st, st->cu.stream, errcode, errbuf, sizeof(errbuf)) ||
-        !rt_cgraph_run(st, (int)graph_id, false, 1, false, errcode, errbuf, sizeof(errbuf))) {
+    if (!rt_p2p_ar_check_poison(st, errcode, errbuf, sizeof(errbuf)) ||
+        !rt_dma_cap_check_poison(st, -1, errcode, errbuf, sizeof(errbuf)) ||
+        !rt_p2p_ar_order_before_graph(st, st->cu.stream, errcode, errbuf, sizeof(errbuf)) ||
+        !rt_cgraph_run(st, (int)graph_id, false, 1, false, errcode, errbuf, sizeof(errbuf)) ||
+        !rt_dma_cap_check_poison(st, -1, errcode, errbuf, sizeof(errbuf)) ||
+        !rt_p2p_ar_check_poison(st, errcode, errbuf, sizeof(errbuf))) {
         const char *code = st->poisoned ? "ERR_SESSION_POISONED" : (errcode[0] ? errcode : "ERR_CUDA");
         return ffi_leave(ffi_fail(ffi_gpu_code_status(code), "%s %s", code, errbuf));
     }
@@ -1889,8 +1893,16 @@ RT_FFI_API int32_t alien_ml_ffi_cgraph_launch_ex(RtFfiState *handle, int32_t gra
     rc = ffi_check_poison(st);
     if (rc != RT_FFI_OK) return ffi_leave(rc);
     char errcode[64] = {0}, errbuf[256] = {0};
-    if (!rt_p2p_ar_order_before_graph(st, st->cu.stream, errcode, errbuf, sizeof(errbuf)) ||
+    if (!rt_p2p_ar_check_poison(st, errcode, errbuf, sizeof(errbuf)) ||
+        !rt_dma_cap_check_poison(st, -1, errcode, errbuf, sizeof(errbuf)) ||
+        !rt_p2p_ar_order_before_graph(st, st->cu.stream, errcode, errbuf, sizeof(errbuf)) ||
         !rt_cgraph_run(st, (int)graph_id, do_sync != 0, (int)repeat, false, errcode, errbuf, sizeof(errbuf))) {
+        const char *code = st->poisoned ? "ERR_SESSION_POISONED" : (errcode[0] ? errcode : "ERR_CUDA");
+        return ffi_leave(ffi_fail(ffi_gpu_code_status(code), "%s %s", code, errbuf));
+    }
+    if (do_sync != 0) rt_p2p_ar_on_stream_sync(st->cu.stream);
+    if (!rt_dma_cap_check_poison(st, -1, errcode, errbuf, sizeof(errbuf)) ||
+        !rt_p2p_ar_check_poison(st, errcode, errbuf, sizeof(errbuf))) {
         const char *code = st->poisoned ? "ERR_SESSION_POISONED" : (errcode[0] ? errcode : "ERR_CUDA");
         return ffi_leave(ffi_fail(ffi_gpu_code_status(code), "%s %s", code, errbuf));
     }

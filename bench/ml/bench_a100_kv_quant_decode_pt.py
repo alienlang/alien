@@ -25,17 +25,42 @@ SHAPES = [
 ]
 
 
+def detect_sdpa_backend(q, k, v, scale):
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+    for name, be in [
+        ("flash_attention_2", SDPBackend.FLASH_ATTENTION),
+        ("efficient_attention", SDPBackend.EFFICIENT_ATTENTION),
+        ("math", SDPBackend.MATH),
+    ]:
+        try:
+            with sdpa_kernel([be]):
+                _ = F.scaled_dot_product_attention(q, k, v, is_causal=False, scale=scale, enable_gqa=True)
+            torch.cuda.synchronize()
+            return name, be
+        except Exception:
+            continue
+    return "auto", None
+
+
 def bench_sdpa(B, Hq, Hkv, D, Tkv, dtype=torch.bfloat16, warmup=20, reps=100, passes=3):
+    from torch.nn.attention import sdpa_kernel
     device = torch.device("cuda")
     torch.manual_seed(42)
     q = torch.randn(B, Hq, 1, D, device=device, dtype=dtype)
     k = torch.randn(B, Hkv, Tkv, D, device=device, dtype=dtype)
     v = torch.randn(B, Hkv, Tkv, D, device=device, dtype=dtype)
     scale = 1.0 / math.sqrt(D)
+    backend_name, backend_enum = detect_sdpa_backend(q, k, v, scale)
+
+    def _run():
+        if backend_enum is not None:
+            with sdpa_kernel([backend_enum]):
+                return F.scaled_dot_product_attention(q, k, v, is_causal=False, scale=scale, enable_gqa=True)
+        return F.scaled_dot_product_attention(q, k, v, is_causal=False, scale=scale, enable_gqa=True)
 
     # Eager timing (amortized GPU events)
     for _ in range(warmup):
-        out = F.scaled_dot_product_attention(q, k, v, is_causal=False, scale=scale, enable_gqa=True)
+        out = _run()
     torch.cuda.synchronize()
     eager_times = []
     for _ in range(passes):
@@ -43,7 +68,7 @@ def bench_sdpa(B, Hq, Hkv, D, Tkv, dtype=torch.bfloat16, warmup=20, reps=100, pa
         e_ev = torch.cuda.Event(enable_timing=True)
         s_ev.record()
         for _ in range(reps):
-            out = F.scaled_dot_product_attention(q, k, v, is_causal=False, scale=scale, enable_gqa=True)
+            out = _run()
         e_ev.record()
         torch.cuda.synchronize()
         eager_times.append(s_ev.elapsed_time(e_ev) * 1000.0 / reps)
@@ -54,7 +79,7 @@ def bench_sdpa(B, Hq, Hkv, D, Tkv, dtype=torch.bfloat16, warmup=20, reps=100, pa
     torch.cuda.synchronize()
     with torch.cuda.graph(g):
         for _ in range(reps):
-            out = F.scaled_dot_product_attention(q, k, v, is_causal=False, scale=scale, enable_gqa=True)
+            out = _run()
     torch.cuda.synchronize()
     for _ in range(3):
         g.replay()
@@ -72,6 +97,7 @@ def bench_sdpa(B, Hq, Hkv, D, Tkv, dtype=torch.bfloat16, warmup=20, reps=100, pa
 
     bf16_kv_bytes = 2 * B * Hkv * Tkv * D * 2
     return {
+        "backend": backend_name,
         "eager_us": round(eager_us, 2),
         "cgraph_us": round(cg_us, 2),
         "bf16_bw_gbs": round(bf16_kv_bytes / (cg_us * 1e3), 1),
@@ -84,17 +110,22 @@ def main():
     args = ap.parse_args()
 
     props = torch.cuda.get_device_properties(0)
-    print(f"[PT-DENSE-BF16-SDPA] PyTorch {torch.__version__} Dense BF16 SDPA (FlashAttention-2 CGraph + Eager) | GPU={props.name} sm_{props.major}{props.minor}")
     results = []
+    backends = set()
     for name, B, Hq, Hkv, D, Tkv in SHAPES:
         r = bench_sdpa(B, Hq, Hkv, D, Tkv)
+        backends.add(r["backend"])
         entry = {"name": name, "B": B, "Hq": Hq, "Hkv": Hkv, "D": D, "Tkv": Tkv, **r}
         results.append(entry)
-        print(f"  {name:10s} (B={B}, Tkv={Tkv:5d}): eager={r['eager_us']:7.2f} us  cgraph={r['cgraph_us']:7.2f} us  bf16_bw={r['bf16_bw_gbs']:6.1f} GB/s")
+    be_str = ",".join(sorted(backends))
+    print(f"[PT-DENSE-BF16-SDPA] PyTorch {torch.__version__} Dense BF16 SDPA (backend={be_str}, CGraph + Eager) | GPU={props.name} sm_{props.major}{props.minor}")
+    for entry in results:
+        print(f"  {entry['name']:10s} (B={entry['B']}, Tkv={entry['Tkv']:5d}, {entry['backend']}): eager={entry['eager_us']:7.2f} us  cgraph={entry['cgraph_us']:7.2f} us  bf16_bw={entry['bf16_bw_gbs']:6.1f} GB/s")
 
     payload = {
-        "framework": "pytorch_2_8_dense_bf16_sdpa_fa2",
-        "label": "PyTorch 2.8 Dense BF16 SDPA (FlashAttention-2 CGraph + Eager)",
+        "framework": f"pytorch_dense_bf16_sdpa_{be_str}",
+        "backend": be_str,
+        "label": f"PyTorch {torch.__version__} Dense BF16 SDPA ({be_str}, CGraph + Eager)",
         "note": "Dense BF16 KV cache (2x larger KV footprint than Alien INT8/FP8-E4M3FN quantized KV cache)",
         "torch_version": torch.__version__,
         "gpu": props.name,
