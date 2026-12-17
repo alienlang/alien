@@ -1689,14 +1689,19 @@
   ;; Encode list of 0:PAD frame sizes into a single byte string.
   (def os-fs-encode-pad-frames ((sizes (list i64))) -> str
     (if (null sizes) "" (strbuf-to-str (encode-pad-list sizes (strbuf-new 64)))))
-  ;; Place each pre-encoded frame individually with canonical look-ahead wrap (rem==0 || rem>=32) & phase-end alignment.
-  (def- place-frames-loop ((frs (list str)) (cur i64) (ls i64) (le i64) (max-pad i64) (acc str)) -> (pair i64 str)
-    (if (null frs) (cons cur acc)
+  ;; Place pre-encoded frames into !strbuf with canonical look-ahead wrap (rem==0 || rem>=32) & phase-end alignment in O(N).
+  (def- place-frames-loop ((frs (list str)) (cur i64) (ls i64) (le i64) (pu i64) (max-pad i64) (sb !strbuf)) -> (pair i64 str)
+    (if (null frs)
+      (let* ((apads (if (fx= cur ls) "" (os-fs-encode-pad-frames (os-fs-plan-pad-sizes cur le pu max-pad))))
+             (c2 (fx+ cur (len apads)))
+             ((sb !strbuf) (if (fx= (len apads) 0) sb (strbuf-push-str! sb apads))))
+        (cons (if (fx= c2 le) ls c2) (strbuf-to-str sb)))
       (let* ((fr (car frs)) (rlen (len fr)) (rem (fx- le (fx+ cur rlen))) (wrap (or (fx< rem 0) (and (fx> rem 0) (fx< rem 32)))))
         (if wrap
-          (let ((wpad (os-fs-encode-pad-frames (split-pad-loop (fx- le cur) (fx+ 32 max-pad) nil))))
-            (place-frames-loop (cdr frs) (fx+ ls rlen) ls le max-pad (if (fx= (len acc) 0) (cat wpad fr) (cat acc (cat wpad fr)))))
-          (place-frames-loop (cdr frs) (if (fx= rem 0) ls (fx+ cur rlen)) ls le max-pad (if (fx= (len acc) 0) fr (cat acc fr)))))))
+          (let* ((wpad (os-fs-encode-pad-frames (split-pad-loop (fx- le cur) (fx+ 32 max-pad) nil)))
+                 ((sb !strbuf) (strbuf-push-str! (strbuf-push-str! sb wpad) fr)))
+            (place-frames-loop (cdr frs) (fx+ ls rlen) ls le pu max-pad sb))
+          (place-frames-loop (cdr frs) (if (fx= rem 0) ls (fx+ cur rlen)) ls le pu max-pad (strbuf-push-str! sb fr))))))
 
   ;; Append `rem` zero bytes to `!strbuf` using word pushes (zero string allocations).
   (def- push-zeros ((sb !strbuf) (rem i64)) -> !strbuf
@@ -1709,13 +1714,6 @@
            (crc (case plen (0 3628769057) (1 3093461951) (2 2323624989) (3 2508360593) (4 3362958282) (5 249887054) (6 3882282797) (7 1518207090) (8 3669226058) (9 1223486786) (10 243019069) (11 3124156191) (12 3379974869) (13 3950120171) (14 966009857) (t 420743313))))
       (strbuf-to-str (strbuf-push-u32! (push-zeros sb plen) crc))))
 
-  ;; Slow multi-frame / wrap path for os-fs-plan-records-bytes.
-  (def- plan-records-slow ((frs (list str)) (cur-off i64) (log-start i64) (log-end i64) (prog-unit i64) (max-pad i64)) -> (pair i64 str)
-    (let* ((p1 (place-frames-loop frs cur-off log-start log-end max-pad "")) (c1 (car p1))
-           (apads (if (fx= c1 log-start) "" (os-fs-encode-pad-frames (os-fs-plan-pad-sizes c1 log-end prog-unit max-pad))))
-           (c2 (fx+ c1 (len apads))))
-      (cons (if (fx= c2 log-end) log-start c2) (if (fx= (len apads) 0) (cdr p1) (cat (cdr p1) apads)))))
-
   ;; Plan ring-aligned wire bytes for frames `frs` (zero-alloc single-frame fast path for aligned or pu<=16 0:PAD).
   (def os-fs-plan-records-bytes ((frs (list str)) (cur-off i64) (log-start i64) (log-end i64) (prog-unit i64) (max-pad i64)) -> (pair i64 str)
     (let* ((fr0 (if (and (not (null frs)) (null (cdr frs))) (car frs) "")) (rl0 (len fr0)) (end0 (fx+ cur-off rl0)) (rem0 (fx- log-end end0)) (p2 (os-fs-pow2-p prog-unit)) (pum (fx- prog-unit 1)))
@@ -1726,8 +1724,8 @@
          (let* ((pl (fx- prog-unit (fxand end0 pum))) (g0 (fx+ 32 pl)) (r2 (fx- rem0 g0)))
            (if (and (fx<= pl max-pad) (or (fx= r2 0) (fx>= r2 32)))
              (cons (if (fx= r2 0) log-start (fx+ end0 g0)) (append-pad0-fast fr0 pl))
-             (plan-records-slow frs cur-off log-start log-end prog-unit max-pad))))
-        (t (plan-records-slow frs cur-off log-start log-end prog-unit max-pad)))))
+             (place-frames-loop frs cur-off log-start log-end prog-unit max-pad (strbuf-new 64)))))
+        (t (place-frames-loop frs cur-off log-start log-end prog-unit max-pad (strbuf-new 64))))))
 
   ;; Align an already-concatenated batch of records placed at cur-off against prog-unit & log-end.
   ;; Returns (pair (pair start-off next-off) full-bytes-including-wrap-and-align-pads).
