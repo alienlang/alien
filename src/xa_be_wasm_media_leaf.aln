@@ -1469,15 +1469,6 @@
                     (put cands ck ent))
                   nil)))))))))
 
-;; Collect all eligible `l.loadx`/`l.storex`/`l.load`/`l.store`/32B-`vpair` candidates across blocks `bi..le`.
-(def xa-be-wasm-lh-collect-all-blks (blks bi le iv-nm defs hpm inv-map valtbl aff sar3 vadd vp-pos cands)
-  (if (fx> bi le)
-    cands
-    (let* ((insts (xa-air-blk-insts (xa-air-v-blk-at blks bi)))
-           (c2 (xa-be-wasm-lh-collect-insts insts 0 (xa-air-v-ninsts insts) bi t
-                 iv-nm defs hpm inv-map valtbl aff sar3 vadd vp-pos cands)))
-      (xa-be-wasm-lh-collect-all-blks blks (fx+ bi 1) le iv-nm defs hpm inv-map valtbl aff sar3 vadd vp-pos c2))))
-
 ;; Commit valid candidate spans from `cands` into `(list skip vp-skip hoist-list)` for a loop.
 (def xa-be-wasm-lh-commit-v (cks cands iv-sym lim-op step le-p skip vp-skip hacc)
   (if (null cks)
@@ -1493,87 +1484,6 @@
           (xa-obj-x64-str-set (nth 7 e) vp-skip)
           (cons (list (nth 0 e) iv-sym lim-op (nth 1 e) (nth 2 e) step lo hi le-p d-op d-sub) hacc))
         (xa-be-wasm-lh-commit-v (cdr cks) cands iv-sym lim-op step le-p skip vp-skip hacc)))))
-
-;; Plan Mode 1 (trapping preheader) or Mode 2 (non-trapping guarded fast/slow split) hoisting for one validated loop.
-(def xa-be-wasm-lh-plan-loop (blks lh le body-bi bidx all-hs iv-sym iv-nm lim-norm step le-p
-                              trap-ok ninsts defs hpm inv-map valtbl aff sar3 vadd vp-pos skip vp-skip lhoist ghoist)
-  (let ((cm1 (if (and trap-ok (numberp step) (xa-be-wasm-lh-step-ok-p step))
-               (let ((c1 (xa-be-wasm-lh-collect-chain blks body-bi lh le bidx iv-nm defs hpm inv-map valtbl aff
-                           (xa-be-wasm-lh-sar3-zero (map-keys sar3) sar3 (map)) nil vp-pos (map))))
-                 (xa-be-wasm-lh-commit-v (map-keys c1) c1 iv-sym lim-norm step le-p skip vp-skip nil))
-               nil)))
-    (cond
-      ((and (not (null cm1)) (not (null (nth 2 cm1))))
-       (list (nth 0 cm1) (nth 1 cm1) (put lhoist lh (nth 2 cm1)) ghoist))
-      ((and (xa-be-wasm-lh-innermost-p all-hs lh le) (fx<= ninsts 80))
-       (let* ((c2 (xa-be-wasm-lh-collect-all-blks blks (fx+ lh 1) le iv-nm defs hpm inv-map valtbl aff sar3 vadd vp-pos (map)))
-              (cm2 (xa-be-wasm-lh-commit-v (map-keys c2) c2 iv-sym lim-norm step le-p (map) (map) nil)))
-         (if (null (nth 2 cm2))
-           (list skip vp-skip lhoist ghoist)
-           (list skip vp-skip lhoist (put ghoist lh (list (nth 2 cm2) (nth 0 cm2) (nth 1 cm2)))))))
-      (t (list skip vp-skip lhoist ghoist)))))
-
-;; Apply optional loop-invariant index offset `+/- d-op` to top-of-stack `iv` value.
-(def- xa-be-wasm-ghoist-apply-d (d-op d-sub fx mc acc)
-  (if (null d-op)
-    (cons acc mc)
-    (let ((rd (xa-be-wasm-op d-op 126 nil fx mc acc)))
-      (cons (xa-obj-wasm-op (if d-sub 125 124) (car rd)) (cdr rd)))))
-
-;; Emit non-trapping `oob_lo | oob_hi` check for one entry in `hlst` (`tb` holds precomputed `iv_max`/`hi`).
-(def- xa-be-wasm-ghoist-emit-one-chk (ent iv-op tb fx mc acc first-p)
-  (let* ((base-op (list 'var (nth 0 ent)))
-         (sc (nth 3 ent)) (sh (nth 4 ent)) (lo (nth 6 ent)) (span (- (nth 7 ent) lo))
-         (d-op (nth 9 ent)) (d-sub (nth 10 ent))
-         (r0 (xa-be-wasm-op base-op 126 nil fx mc acc))
-         (r1 (xa-be-wasm-op iv-op 126 nil fx (cdr r0) (car r0)))
-         (r1d (xa-be-wasm-ghoist-apply-d d-op d-sub fx (cdr r1) (car r1)))
-         (a1 (->> (xa-be-wasm-lhoist-scale sc sh (car r1d))
-               (xa-obj-wasm-op 124) (xa-obj-wasm-i64-const (- lo 4096)) (xa-obj-wasm-op 124)
-               (xa-be-wasm-chk-limit-fx span fx)))
-         (a1b (if first-p a1 (xa-obj-wasm-op 114 a1)))
-         (r2 (xa-be-wasm-op base-op 126 nil fx (cdr r1d) a1b))
-         (r2d (xa-be-wasm-ghoist-apply-d d-op d-sub fx (cdr r2) (xa-obj-wasm-local-get tb (car r2))))
-         (a2 (->> (xa-be-wasm-lhoist-scale sc sh (car r2d))
-               (xa-obj-wasm-op 124) (xa-obj-wasm-i64-const (- lo 4096)) (xa-obj-wasm-op 124)
-               (xa-be-wasm-chk-limit-fx span fx) (xa-obj-wasm-op 114))))
-    (cons a2 (cdr r2d))))
-
-;; Emit OR-ed OOB checks for every hoisted span in `hlst`, leaving `0` iff all spans are in `[4096, g_memlim)`.
-(def- xa-be-wasm-ghoist-emit-chks (hlst iv-op tb fx mc acc first-p)
-  (if (null hlst)
-    (cons acc mc)
-    (let ((r (xa-be-wasm-ghoist-emit-one-chk (car hlst) iv-op tb fx mc acc first-p)))
-      (xa-be-wasm-ghoist-emit-chks (cdr hlst) iv-op tb fx (cdr r) (car r) nil))))
-
-;; Emit non-trapping preheader boolean guard (`i32` 1 = all hoisted spans safe for fast loop, 0 = run slow fallback).
-(def xa-be-wasm-ghoist-emit-guard (hlst fx mc acc)
-  (let* ((e0 (car hlst))
-         (iv-op (list 'var (nth 1 e0))) (lim-op (nth 2 e0)) (step (nth 5 e0)) (le-p (nth 8 e0))
-         (is-imm (eq (xa-air-v-op-tag lim-op) 'imm-i))
-         (tb (get fx "tb"))
-         (r0 (xa-be-wasm-op iv-op 126 nil fx mc acc))
-         (r1 (xa-be-wasm-op lim-op 126 nil fx (cdr r0) (car r0)))
-         (a1 (xa-obj-wasm-op (if le-p 87 83) (car r1)))
-         (r2 (xa-be-wasm-op iv-op 126 nil fx (cdr r1) a1))
-         (a2 (->> (car r2) (xa-obj-wasm-i64-const -34359738368) (xa-obj-wasm-op 89) (xa-obj-wasm-op 113)))
-         (r3 (if is-imm (cons a2 (cdr r2))
-               (let ((rl (xa-be-wasm-op lim-op 126 nil fx (cdr r2) a2)))
-                 (cons (->> (car rl) (xa-obj-wasm-i64-const 34359738368) (xa-obj-wasm-op 87) (xa-obj-wasm-op 113)) (cdr rl)))))
-         (r3b (if (not (pairp step)) r3
-                (let* ((rs1 (xa-be-wasm-op step 126 nil fx (cdr r3) (car r3)))
-                       (as1 (->> (car rs1) (xa-obj-wasm-i64-const 0) (xa-obj-wasm-op 85) (xa-obj-wasm-op 113)))
-                       (rs2 (xa-be-wasm-op step 126 nil fx (cdr rs1) as1)))
-                  (cons (->> (car rs2) (xa-obj-wasm-i64-const 34359738368) (xa-obj-wasm-op 87) (xa-obj-wasm-op 113)) (cdr rs2)))))
-         (a-if (xa-obj-wasm-if 127 (car r3b)))
-         (rmx (if (and (numberp step) (xa-be-wasm-lh-step-ok-p step))
-                (xa-be-wasm-lhoist-push-ivmax iv-op lim-op step le-p fx (cdr r3b) a-if)
-                (let ((rl2 (xa-be-wasm-op lim-op 126 nil fx (cdr r3b) a-if)))
-                  (cons (if le-p (car rl2) (xa-obj-wasm-op 125 (xa-obj-wasm-i64-const 1 (car rl2)))) (cdr rl2)))))
-         (amx (xa-obj-wasm-local-set tb (car rmx)))
-         (rc (xa-be-wasm-ghoist-emit-chks hlst iv-op tb fx (cdr rmx) amx t))
-         (a-end (->> (car rc) (xa-obj-wasm-op 69) (xa-obj-wasm-else) (xa-obj-wasm-i32-const 0) (xa-obj-wasm-end))))
-    (cons a-end (cdr rc))))
 
 ;; Map AIR i64 comparison op and `exit-true` sense to Wasm loop-body-entry opcode, or -1.
 (def xa-be-wasm-invh-cmp-op (cop inv-p)
@@ -1632,40 +1542,12 @@
              (r2 (xa-be-wasm-invh-emit-chks bhs fx (cdr rb) (xa-obj-wasm-if 64 (xa-obj-wasm-op (nth 0 cs) (car rb))))))
         (cons (xa-obj-wasm-end (car r2)) (cdr r2))))))
 
-;; Emit blocks `cur..end-bi` inside an already-opened innermost `(loop 64)`, preserving `lstack` and `inlif`.
-(def- xa-be-wasm-scfg-emit-range (blks cur hdr-bi end-bi nlbl inlif iskip lstack fx mc acc)
-  (cond
-    ((fx> cur end-bi) (list lstack acc mc))
-    ((not (null (get iskip cur)))
-     (xa-be-wasm-scfg-emit-range blks (fx+ cur 1) hdr-bi end-bi nlbl inlif iskip lstack fx mc acc))
-    (t
-     (let* ((close-b (and (fx> cur hdr-bi) (pairp lstack) (eq (car (car lstack)) 'blk) (fx= (cdr (car lstack)) cur)))
-            (_chk (if (and (fx> cur hdr-bi) (not (null (get nlbl cur))) (not close-b))
-                    (error "xa-be-wasm: misaligned structured block label in guarded loop")
-                    t))
-            (ls1 (if close-b (cdr lstack) lstack))
-            (a1 (if close-b (xa-obj-wasm-end acc) acc))
-            (fx1 (put (put fx "lstack" ls1) "cur-bi" cur))
-            (il (get inlif cur))
-            (r (if (null il)
-                 (xa-be-wasm-emit-blk (xa-air-v-blk-at blks cur) cur fx1 mc a1)
-                 (xa-be-wasm-scfg-emit-inlif blks cur il fx1 mc a1))))
-       (xa-be-wasm-scfg-emit-range blks (fx+ cur 1) hdr-bi end-bi nlbl inlif iskip ls1 fx (cdr r) (car r))))))
-
-;; Emit one innermost `(loop 64 ... end)` for `bi..le` with label stack `ls-base` and function context `fx`.
-;; Map `iv-nm` and all zero-offset affine copy aliases of `iv-nm` in `aff` to `tiv32` in `bm`.
-(def- xa-be-wasm-hoist-iv-aliases (ks aff iv-nm tiv32 bm)
-  (if (null ks)
-    bm
-    (let* ((k (car ks))
-           (ap (get aff k)))
-      (xa-be-wasm-hoist-iv-aliases (cdr ks) aff iv-nm tiv32
-        (if (and (not (null ap)) (equal (car ap) iv-nm) (= (cdr ap) 0))
-          (put bm k tiv32)
-          bm)))))
+;; Map pre-indexed zero-offset affine copy aliases `ks` of the hoisted IV to `tiv32` in `bm` in O(degree).
+(def xa-be-wasm-hoist-iv-aliases (ks tiv32 bm)
+  (if (null ks) bm (xa-be-wasm-hoist-iv-aliases (cdr ks) tiv32 (put bm (car ks) tiv32))))
 
 ;; Hoist up to 2 unique loop-invariant base pointers from `hlst` into `tb32a`/`tb32b` before entering a fast loop.
-(def- xa-be-wasm-hoist-b32-bases (hlst slots bm fx mc acc)
+(def xa-be-wasm-hoist-b32-bases (hlst slots bm fx mc acc)
   (if (or (null hlst) (null slots))
     (list bm acc mc)
     (let* ((bsym (nth 0 (car hlst)))
@@ -1675,56 +1557,6 @@
         (let* ((r (xa-be-wasm-op (list 'var bsym) 126 nil fx mc acc))
                (a1 (xa-obj-wasm-local-set (car slots) (xa-obj-wasm-op 167 (car r)))))
           (xa-be-wasm-hoist-b32-bases (cdr hlst) (cdr slots) (put bm bnm (car slots)) fx (cdr r) a1))))))
-
-(def- xa-be-wasm-scfg-emit-inner-loop (blks bi le nlbl stgts inlif iskip ls-base fx mc acc iv-sym)
-  (let* ((ls2 (cons (cons 'loop bi) ls-base))
-         (a2 (xa-obj-wasm-loop 64 acc))
-         (iv-r (if (and (not (null iv-sym)) (not (null (get fx "tiv32"))))
-                 (let ((r (xa-be-wasm-op (list 'var iv-sym) 126 nil fx mc a2)))
-                   (cons (xa-obj-wasm-local-set (get fx "tiv32") (xa-obj-wasm-op 167 (car r))) (cdr r)))
-                 (cons a2 mc)))
-         (opn (xa-be-wasm-scfg-open-blks (get stgts bi) ls2 (car iv-r)))
-         (rr (xa-be-wasm-scfg-emit-range blks bi bi le nlbl inlif iskip (car opn) fx (cdr iv-r) (cdr opn)))
-         (ls-end (nth 0 rr)))
-    (if (and (pairp ls-end) (eq (car (car ls-end)) 'loop) (fx= (cdr (car ls-end)) bi))
-      (cons (xa-obj-wasm-end (nth 1 rr)) (nth 2 rr))
-      (error "xa-be-wasm: misaligned inner loop close in guarded split"))))
-
-;; Emit a Mode 2 non-trapping guarded fast/slow loop split for innermost loop `bi..le` and close any outer loops at `le`.
-(def xa-be-wasm-scfg-emit-guarded-loop (blks bi le lend nlbl stgts inlif iskip gh ls1 fx mc acc)
-  (let* ((hlst (nth 0 gh))
-         (fskip (nth 1 gh))
-         (fvp (nth 2 gh))
-         (gr (xa-be-wasm-ghoist-emit-guard hlst fx mc acc))
-         (ls-if (cons (cons 'guard bi) ls1))
-         (a-if (xa-obj-wasm-if 64 (car gr)))
-         (sk0 (let ((s (get fx "mchk-skip"))) (if (null s) (map) s)))
-         (sk-fast (xa-be-wasm-map-inter (map-keys fskip) fskip sk0))
-         (vp0 (let* ((sp (get fx "mchk-span")) (v (if (null sp) nil (get sp "vp-skip")))) (if (null v) (map) v)))
-         (vp-fast (xa-be-wasm-map-inter (map-keys fvp) fvp vp0))
-         (can-b32 (and (null (get fx "b32-map")) (not (null (get fx "tb32a"))) (pairp hlst)))
-         (hb (if can-b32
-               (xa-be-wasm-hoist-b32-bases hlst (list (get fx "tb32a") (get fx "tb32b")) (map) fx (cdr gr) a-if)
-               (list nil a-if (cdr gr))))
-         (iv-sym (if can-b32 (nth 1 (car hlst)) nil))
-         (aff0 (let ((sp (get fx "mchk-span"))) (if (null sp) nil (get sp "aff"))))
-         (bm1 (if (and can-b32 (not (null iv-sym)) (not (null (get fx "tiv32"))))
-                (let ((bm0 (put (nth 0 hb) (str iv-sym) (get fx "tiv32"))))
-                  (if (null aff0) bm0 (xa-be-wasm-hoist-iv-aliases (map-keys aff0) aff0 (str iv-sym) (get fx "tiv32") bm0)))
-                (nth 0 hb)))
-         (fx-fast0 (put (put fx "mchk-skip" sk-fast) "vp-skip" vp-fast))
-         (fx-fast (if (not (null bm1)) (put fx-fast0 "b32-map" bm1) fx-fast0))
-         (simd-m (if (and can-b32 (not (xa-be-wasm-o mc "no-simd")) (not (xa-be-wasm-o mc "compact")))
-                   (xa-be-wasm-f64x2-match-dist blks bi le iv-sym bm1 fx-fast)
-                   nil))
-         (pre-r (if (null simd-m)
-                  (cons (nth 1 hb) (nth 2 hb))
-                  (xa-be-wasm-emit-f64x2-dist-preloop simd-m fx-fast (nth 2 hb) (nth 1 hb))))
-         (rf (xa-be-wasm-scfg-emit-inner-loop blks bi le nlbl stgts inlif iskip ls-if fx-fast (cdr pre-r) (car pre-r) iv-sym))
-         (rs (xa-be-wasm-scfg-emit-inner-loop blks bi le nlbl stgts inlif iskip ls-if fx (cdr rf) (xa-obj-wasm-else (car rf)) nil))
-         (a-end (xa-obj-wasm-end (car rs)))
-         (cl (xa-be-wasm-scfg-close-loops le lend ls1 a-end)))
-    (list (car cl) (cdr cl) (cdr rs))))
 
 ;;; ============================================================================
 ;;; 4. Direct Shadow-Slot Store Helpers
