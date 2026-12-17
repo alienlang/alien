@@ -71,13 +71,14 @@
       (let ((j (fx* 2 (i32-vec-ref ids i))))
         (totals-bin ids gh (fx+ i 1) hi (f64+ g (f64-vec-ref gh j)) (f64+ h (f64-vec-ref gh (fx+ j 1)))))))
 
-  ;; Updates one regression feature's [g, count] bucket with v[k] as first addsd operand (eliminates movdqa register copies).
+  ;; Updates one regression feature's [g, count] bucket reading high index first so KB elides the low-index bounds check.
   (defmacro hreg-lane (bs off j base g one v)
-    `(let* ((_k (fx+ ,base (fxshl (u8-vec-ref ,bs (fx+ ,off ,j)) 1)))
-            (_ng (f64+ (f64-vec-ref ,v _k) ,g))
+    `(let* ((_b (fxand (u8-vec-ref ,bs (fx+ ,off ,j)) 255))
+            (_k (fx+ ,base (fxshl _b 1)))
             (_nc (f64+ (f64-vec-ref ,v (fx+ _k 1)) ,one))
-            ((_w !f64-vec) (f64-vec-set ,v _k _ng)))
-       (f64-vec-set _w (fx+ _k 1) _nc)))
+            (_ng (f64+ (f64-vec-ref ,v _k) ,g))
+            ((_w !f64-vec) (f64-vec-set ,v (fx+ _k 1) _nc)))
+       (f64-vec-set _w _k _ng)))
 
   ;; Updates four consecutive regression features for one row in a single fused packed-set chain.
   (defmacro hreg-four (bs off j0 b0 g one v)
@@ -93,27 +94,28 @@
             ((_q2 !f64-vec) (hreg-four ,bs ,off 8 4096 ,g ,one _q1)))
        (hreg-four ,bs ,off 12 6144 ,g ,one _q2)))
 
-  ;; Updates one 2-lane regression bucket in v for feature-major root fill (reads before consuming v).
+  ;; Updates one 2-lane regression bucket in v for feature-major root fill (reads high lane first for KB BCE).
   (defmacro hreg-col-step (v k g one)
-    `(let* ((_k ,k) (_ng (f64+ (f64-vec-ref ,v _k) ,g)) (_nc (f64+ (f64-vec-ref ,v (fx+ _k 1)) ,one))
-            ((_w !f64-vec) (f64-vec-set ,v _k _ng)))
-       (f64-vec-set _w (fx+ _k 1) _nc)))
+    `(let* ((_k ,k) (_nc (f64+ (f64-vec-ref ,v (fx+ _k 1)) ,one)) (_ng (f64+ (f64-vec-ref ,v _k) ,g))
+            ((_w !f64-vec) (f64-vec-set ,v (fx+ _k 1) _nc)))
+       (f64-vec-set _w _k _ng)))
 
-  ;; 6-GPR zero-spill feature-major L1-hot (4 KB!) root histogram fill for one contiguous column (reads len(grad) once).
+  ;; 6-GPR zero-spill feature-major L1-hot (4 KB!) root histogram fill for one contiguous column (hoists v bounds once).
   (def- hist-reg-root-col! ((v !f64-vec) (fcol u8-vec) (grad f64-vec) (fbase i64) (vbase i64) (i i64)
                             (one f64)) -> !f64-vec
     (let ((rows (f64-vec-len grad)))
       (cond
+        ((or (fx< vbase 0) (fx< (f64-vec-len v) (fx+ vbase 512))) v)
         ((fx<= (fx+ i 4) rows)
          (let* ((fo (fx+ fbase i))
-                ((v0 !f64-vec) (hreg-col-step v (fx+ vbase (fxshl (u8-vec-ref fcol fo) 1)) (f64-vec-ref grad i) one))
-                ((v1 !f64-vec) (hreg-col-step v0 (fx+ vbase (fxshl (u8-vec-ref fcol (fx+ fo 1)) 1)) (f64-vec-ref grad (fx+ i 1)) one))
-                ((v2 !f64-vec) (hreg-col-step v1 (fx+ vbase (fxshl (u8-vec-ref fcol (fx+ fo 2)) 1)) (f64-vec-ref grad (fx+ i 2)) one))
-                ((v3 !f64-vec) (hreg-col-step v2 (fx+ vbase (fxshl (u8-vec-ref fcol (fx+ fo 3)) 1)) (f64-vec-ref grad (fx+ i 3)) one)))
+                ((v0 !f64-vec) (hreg-col-step v (fx+ vbase (fxshl (fxand (u8-vec-ref fcol fo) 255) 1)) (f64-vec-ref grad i) one))
+                ((v1 !f64-vec) (hreg-col-step v0 (fx+ vbase (fxshl (fxand (u8-vec-ref fcol (fx+ fo 1)) 255) 1)) (f64-vec-ref grad (fx+ i 1)) one))
+                ((v2 !f64-vec) (hreg-col-step v1 (fx+ vbase (fxshl (fxand (u8-vec-ref fcol (fx+ fo 2)) 255) 1)) (f64-vec-ref grad (fx+ i 2)) one))
+                ((v3 !f64-vec) (hreg-col-step v2 (fx+ vbase (fxshl (fxand (u8-vec-ref fcol (fx+ fo 3)) 255) 1)) (f64-vec-ref grad (fx+ i 3)) one)))
            (hist-reg-root-col! v3 fcol grad fbase vbase (fx+ i 4) one)))
         ((fx< i rows)
          (hist-reg-root-col!
-           (hreg-col-step v (fx+ vbase (fxshl (u8-vec-ref fcol (fx+ fbase i)) 1)) (f64-vec-ref grad i) one)
+           (hreg-col-step v (fx+ vbase (fxshl (fxand (u8-vec-ref fcol (fx+ fbase i)) 255) 1)) (f64-vec-ref grad i) one)
            fcol grad fbase vbase (fx+ i 1) one))
         (t v))))
 
@@ -126,17 +128,19 @@
 
   ;; 6-GPR zero-spill L1-resident (32 KB!) lower-8-feature pass for 16-feature non-root regression nodes.
   (def- hist-reg-lo8! ((v !f64-vec) (bs u8-vec) (ids i32-vec) (grad f64-vec) (i i64) (hi i64) (one f64)) -> !f64-vec
-    (if (fx= i hi) v
-      (let* ((r (i32-vec-ref ids i)) (off (fxshl r 4)) (g (f64-vec-ref grad r))
-             ((v0 !f64-vec) (hreg-four bs off 0 0 g one v)))
-        (hist-reg-lo8! (hreg-four bs off 4 2048 g one v0) bs ids grad (fx+ i 1) hi one))))
+    (cond
+      ((or (fx= i hi) (fx< (f64-vec-len v) 8192)) v)
+      (t (let* ((r (i32-vec-ref ids i)) (off (fxshl r 4)) (g (f64-vec-ref grad r))
+                ((v0 !f64-vec) (hreg-four bs off 0 0 g one v)))
+           (hist-reg-lo8! (hreg-four bs off 4 2048 g one v0) bs ids grad (fx+ i 1) hi one)))))
 
   ;; 6-GPR zero-spill L1-resident (32 KB!) upper-8-feature pass for 16-feature non-root regression nodes.
   (def- hist-reg-hi8! ((v !f64-vec) (bs u8-vec) (ids i32-vec) (grad f64-vec) (i i64) (hi i64) (one f64)) -> !f64-vec
-    (if (fx= i hi) v
-      (let* ((r (i32-vec-ref ids i)) (off (fxshl r 4)) (g (f64-vec-ref grad r))
-             ((v0 !f64-vec) (hreg-four bs off 8 4096 g one v)))
-        (hist-reg-hi8! (hreg-four bs off 12 6144 g one v0) bs ids grad (fx+ i 1) hi one))))
+    (cond
+      ((or (fx= i hi) (fx< (f64-vec-len v) 8192)) v)
+      (t (let* ((r (i32-vec-ref ids i)) (off (fxshl r 4)) (g (f64-vec-ref grad r))
+                ((v0 !f64-vec) (hreg-four bs off 8 4096 g one v)))
+           (hist-reg-hi8! (hreg-four bs off 12 6144 g one v0) bs ids grad (fx+ i 1) hi one)))))
 
   ;; Row-major histogram fill for 16-feature regression nodes: uses two 6-GPR 32 KB L1-resident passes for large nodes.
   (def- hist-reg-16 ((v !f64-vec) (bs u8-vec) (ids i32-vec) (grad f64-vec) (i i64) (hi i64) (one f64)) -> !f64-vec
@@ -212,13 +216,14 @@
     `(let* ((_g0 ,grad) (_den (f64+ ,hess ,lam)))
        (if (f64> _den 0.0) (f64* _g0 (f64/ _g0 _den)) 0.0)))
 
-  ;; Packs loop-invariant node scan parameters [g, h, lambda2, base, min-leaf, max-c] to prevent GPR spills.
-  (def- make-scan-cfg ((g f64) (h f64) (lambda2 f64) (base f64) (min-leaf f64) (max-c f64)) -> f64-vec
-    (let* (((c0 !f64-vec) (f64-vec-make 6 0.0))
+  ;; Packs loop-invariant node scan parameters [g, h, lambda2, base, min-leaf, max-c, base0, cush-div] to prevent GPR spills.
+  (def- make-scan-cfg ((g f64) (h f64) (lambda2 f64) (base f64) (min-leaf f64) (max-c f64) (base0 f64) (cdiv f64)) -> f64-vec
+    (let* (((c0 !f64-vec) (f64-vec-make 8 0.0))
            ((c1 !f64-vec) (f64-vec-set c0 0 g)) ((c2 !f64-vec) (f64-vec-set c1 1 h))
            ((c3 !f64-vec) (f64-vec-set c2 2 lambda2)) ((c4 !f64-vec) (f64-vec-set c3 3 base))
-           ((c5 !f64-vec) (f64-vec-set c4 4 min-leaf)))
-      (f64-vec-set c5 5 max-c)))
+           ((c5 !f64-vec) (f64-vec-set c4 4 min-leaf)) ((c6 !f64-vec) (f64-vec-set c5 5 max-c))
+           ((c7 !f64-vec) (f64-vec-set c6 6 base0)))
+      (f64-vec-set c7 7 cdiv)))
 
   ;; Zero-allocation binary-loss scan (3-lane buckets) over borrowed histogram: returns -1 or best-off.
   (def- scan-feature ((v &f64-vec) (cfg f64-vec) (off i64) (end i64)
@@ -248,10 +253,40 @@
       (bin-win v cfg (fx+ off 3) stop (f64+ gl (f64-vec-ref v off))
         (f64+ hl (f64-vec-ref v (fx+ off 1))) (f64+ cnt (f64-vec-ref v (fx+ off 2))))))
 
-  ;; Zero-allocation exact regression scan keeping all 5 node invariants in XMM registers (zero cfg loads/bounds checks!).
+  ;; Zero-divsd algebra-reduced exact regression scan (5 GPRs, 9 XMMs): tracks exact integer count c
+  ;; so boundary tests (c > maxc / c < minl) match scan-reg-exact bit-for-bit for any fractional lambda2,
+  ;; while exact identity score = G^2/S + S*(ng - mu*nd)^2/(nd*dr) with relative+AM-GM cushion skips ~99% of divsd.
+  (def- scan-reg-exact-fast ((v &f64-vec) (cfg f64-vec) (off i64) (end i64) (best-off i64)
+                             (gl f64) (cnt f64) (best f64) (k-eff f64) (s f64) (mu f64)
+                             (lam f64) (minl f64) (maxc f64)) -> i64
+    (if (fx>= off end) best-off
+      (let ((c0 (f64-vec-ref v (fx+ off 1))) (next (fx+ off 2)))
+        (if (f64= c0 0.0)
+          (scan-reg-exact-fast v cfg next end best-off gl cnt best k-eff s mu lam minl maxc)
+          (let ((ng (f64+ gl (f64-vec-ref v off))) (c (f64+ cnt c0)))
+            (cond
+              ((f64> c maxc) best-off)
+              ((f64< c minl)
+               (scan-reg-exact-fast v cfg next end best-off ng c best k-eff s mu lam minl maxc))
+              (t (let* ((nd (f64+ c lam)) (dr (f64- s nd)) (t0 (f64- (f64* mu nd) ng)))
+                   (if (f64> (f64* t0 t0) (f64* (f64* nd dr) k-eff))
+                     (let* ((rg (f64- (f64-vec-ref cfg 0) ng))
+                            (r (f64- (f64-vec-ref cfg 1) c))
+                            (score (f64+ (f64* ng (f64/ ng nd)) (f64* rg (f64/ rg (f64+ r lam))))))
+                       (if (and (f64> score best) (f64= (f64- score score) 0.0))
+                         (let* ((base0 (f64-vec-ref cfg 6)) (cdiv (f64-vec-ref cfg 7))
+                                (gap (f64- (f64- score base0) (f64* 8e-15 score)))
+                                (nk (if (f64> gap 0.0)
+                                      (f64- (f64* (f64/ gap s) 0.999998) cdiv)
+                                      -1.0)))
+                           (scan-reg-exact-fast v cfg next end off ng c score nk s mu lam minl maxc))
+                         (scan-reg-exact-fast v cfg next end best-off ng c best k-eff s mu lam minl maxc)))
+                     (scan-reg-exact-fast v cfg next end best-off ng c best k-eff s mu lam minl maxc))))))))))
+
+  ;; Zero-allocation exact regression scan fallback for extreme gradient/lambda scales (keeps divide-first overflow safety).
   (def- scan-reg-exact ((v &f64-vec) (off i64) (end i64) (best-off i64)
                         (gl f64) (cnt f64) (best f64) (g f64) (size f64) (lam f64) (minl f64) (maxc f64)) -> i64
-    (if (fx= off end) best-off
+    (if (fx>= off end) best-off
       (let ((c0 (f64-vec-ref v (fx+ off 1))) (next (fx+ off 2)))
         (if (f64= c0 0.0) (scan-reg-exact v next end best-off gl cnt best g size lam minl maxc)
           (let ((ng (f64+ gl (f64-vec-ref v off))) (c (f64+ cnt c0)))
@@ -274,28 +309,60 @@
         (cons (f64+ lscore rscore) (f64->int cnt)))
       (reg-win v cfg (fx+ off 2) stop (f64+ gl (f64-vec-ref v off)) (f64+ cnt (f64-vec-ref v (fx+ off 1))))))
 
-  ;; Zero-allocation regression scan with runner-up tracking keeping node invariants in XMM registers (zero cfg loads).
-  (def- scan-reg-cert ((v &f64-vec) (cfg f64-vec) (off i64) (end i64) (best-off i64) (run-off i64)
-                       (gl f64) (cnt f64) (best f64) (runner f64) (g f64) (size f64) (lam f64) (maxc f64)) -> i64
-    (if (fx= off end) (fxor (fxshl (fx+ best-off 1) 24) (fx+ run-off 1))
+  ;; Zero-divsd algebra-reduced runner-up scan (6 GPRs, 10 XMMs, zero hot cfg loads): carries exact integer count c
+  ;; so boundary tests match scan-reg-cert bit-for-bit for any fractional lambda2, with relative+AM-GM cushion on runner.
+  (def- scan-reg-cert-fast ((v &f64-vec) (cfg f64-vec) (off i64) (end i64) (best-off i64) (run-off i64)
+                            (gl f64) (cnt f64) (best f64) (runner f64) (k-eff f64) (s f64) (mu f64)
+                            (lam f64) (minl f64) (maxc f64)) -> i64
+    (if (fx>= off end) (fxor (fxshl (fx+ best-off 1) 24) (fx+ run-off 1))
       (let ((c0 (f64-vec-ref v (fx+ off 1))) (next (fx+ off 2)))
-        (if (f64= c0 0.0) (scan-reg-cert v cfg next end best-off run-off gl cnt best runner g size lam maxc)
+        (if (f64= c0 0.0)
+          (scan-reg-cert-fast v cfg next end best-off run-off gl cnt best runner k-eff s mu lam minl maxc)
           (let ((ng (f64+ gl (f64-vec-ref v off))) (c (f64+ cnt c0)))
             (cond
               ((f64> c maxc) (fxor (fxshl (fx+ best-off 1) 24) (fx+ run-off 1)))
-              ((f64< c (f64-vec-ref cfg 4)) (scan-reg-cert v cfg next end best-off run-off ng c best runner g size lam maxc))
-              (t (let* ((r (f64- size c)) (rg (f64- g ng))
+              ((f64< c minl)
+               (scan-reg-cert-fast v cfg next end best-off run-off ng c best runner k-eff s mu lam minl maxc))
+              (t (let* ((nd (f64+ c lam)) (dr (f64- s nd)) (t0 (f64- (f64* mu nd) ng)))
+                   (if (f64> (f64* t0 t0) (f64* (f64* nd dr) k-eff))
+                     (let* ((rg (f64- (f64-vec-ref cfg 0) ng))
+                            (r (f64- (f64-vec-ref cfg 1) c))
+                            (score (f64+ (f64* ng (f64/ ng nd)) (f64* rg (f64/ rg (f64+ r lam)))))
+                            (base0 (f64-vec-ref cfg 6)) (cdiv (f64-vec-ref cfg 7)))
+                       (cond
+                         ((and (f64> score best) (f64= (f64- score score) 0.0))
+                          (let* ((gap (f64- (f64- best base0) (f64* 8e-15 best)))
+                                 (nk (if (f64> gap 0.0) (f64- (f64* (f64/ gap s) 0.999998) cdiv) -1.0)))
+                            (scan-reg-cert-fast v cfg next end off best-off ng c score best nk s mu lam minl maxc)))
+                         ((and (f64> score runner) (f64= (f64- score score) 0.0))
+                          (let* ((gap (f64- (f64- score base0) (f64* 8e-15 score)))
+                                 (nk (if (f64> gap 0.0) (f64- (f64* (f64/ gap s) 0.999998) cdiv) -1.0)))
+                            (scan-reg-cert-fast v cfg next end best-off off ng c best score nk s mu lam minl maxc)))
+                         (t (scan-reg-cert-fast v cfg next end best-off run-off ng c best runner k-eff s mu lam minl maxc))))
+                     (scan-reg-cert-fast v cfg next end best-off run-off ng c best runner k-eff s mu lam minl maxc))))))))))
+
+  ;; Zero-allocation regression scan with runner-up tracking fallback for extreme scales (keeps zero cfg loads).
+  (def- scan-reg-cert ((v &f64-vec) (off i64) (end i64) (best-off i64) (run-off i64)
+                       (gl f64) (cnt f64) (best f64) (runner f64) (g f64) (size f64) (lam f64) (minl f64)) -> i64
+    (if (fx>= off end) (fxor (fxshl (fx+ best-off 1) 24) (fx+ run-off 1))
+      (let ((c0 (f64-vec-ref v (fx+ off 1))) (next (fx+ off 2)))
+        (if (f64= c0 0.0) (scan-reg-cert v next end best-off run-off gl cnt best runner g size lam minl)
+          (let* ((ng (f64+ gl (f64-vec-ref v off))) (c (f64+ cnt c0)) (r (f64- size c)))
+            (cond
+              ((f64< r minl) (fxor (fxshl (fx+ best-off 1) 24) (fx+ run-off 1)))
+              ((f64< c minl) (scan-reg-cert v next end best-off run-off ng c best runner g size lam minl))
+              (t (let* ((rg (f64- g ng))
                         (score (f64+ (f64* ng (f64/ ng (f64+ c lam))) (f64* rg (f64/ rg (f64+ r lam))))))
                    (cond
                      ((and (f64> score best) (f64= (f64- score score) 0.0))
-                      (scan-reg-cert v cfg next end off best-off ng c score best g size lam maxc))
+                      (scan-reg-cert v next end off best-off ng c score best g size lam minl))
                      ((and (f64> score runner) (f64= (f64- score score) 0.0))
-                      (scan-reg-cert v cfg next end best-off off ng c best score g size lam maxc))
-                     (t (scan-reg-cert v cfg next end best-off run-off ng c best runner g size lam maxc)))))))))))
+                      (scan-reg-cert v next end best-off off ng c best score g size lam minl))
+                     (t (scan-reg-cert v next end best-off run-off ng c best runner g size lam minl)))))))))))
 
   ;; Scans all features in ascending order via borrowed &f64-vec so hist stays linear for in-place subtraction.
   ;; Regression scans carry exact unshifted scores across features (avoiding (score - base) + base tie-break ULP loss).
-  (def- scan-multi ((v &f64-vec) (cfg f64-vec) (dim i64) (stride i64) (j i64) (best Cut) (certify bool)) -> Cut
+  (def- scan-multi ((v &f64-vec) (cfg f64-vec) (dim i64) (stride i64) (j i64) (best Cut) (certify bool) (fast-ok bool)) -> Cut
     (if (fx= j dim)
       (if (fx= stride 2)
         (if (fx< (cut-feature best) 0)
@@ -308,8 +375,14 @@
         (cond
           ((and (fx= stride 2) certify)
            (let* ((g (f64-vec-ref cfg 0)) (size (f64-vec-ref cfg 1)) (lam (f64-vec-ref cfg 2))
-                  (maxc (f64-vec-ref cfg 5))
-                  (packed (scan-reg-cert v cfg off end -1 -1 0.0 0.0 gain (cut-runner-up best) g size lam maxc))
+                  (minl (f64-vec-ref cfg 4)) (maxc (f64-vec-ref cfg 5)) (ru0 (cut-runner-up best))
+                  (packed (if (and fast-ok (f64< gain 1e120))
+                            (let* ((s (f64+ size (f64+ lam lam))) (mu (f64/ g s))
+                                   (base0 (f64-vec-ref cfg 6)) (cdiv (f64-vec-ref cfg 7))
+                                   (gap (f64- (f64- ru0 base0) (f64* 8e-15 ru0)))
+                                   (ke (if (f64> gap 0.0) (f64- (f64* (f64/ gap s) 0.999998) cdiv) -1.0)))
+                              (scan-reg-cert-fast v cfg off end -1 -1 0.0 0.0 gain ru0 ke s mu lam minl maxc))
+                            (scan-reg-cert v off end -1 -1 0.0 0.0 gain ru0 g size lam minl)))
                   (bo (fx- (fxshr packed 24) 1)) (ro (fx- (fxand packed 16777215) 1))
                   (next (cond
                           ((fx>= bo 0)
@@ -320,22 +393,48 @@
                            (make-cut gain (cut-feature best) (cut-bin best) (cut-left-size best)
                              (car (reg-win v cfg off ro 0.0 0.0))))
                           (t best))))
-             (scan-multi v cfg dim stride (fx+ j 1) next t)))
+             (scan-multi v cfg dim stride (fx+ j 1) next t fast-ok)))
           ((fx= stride 2)
            (let* ((g (f64-vec-ref cfg 0)) (size (f64-vec-ref cfg 1)) (lam (f64-vec-ref cfg 2))
                   (base (f64-vec-ref cfg 3)) (minl (f64-vec-ref cfg 4)) (maxc (f64-vec-ref cfg 5))
-                  (bo (scan-reg-exact v off end -1 0.0 0.0 gain g size lam minl maxc))
+                  (bo (if (and fast-ok (f64< gain 1e120))
+                        (let* ((s (f64+ size (f64+ lam lam))) (mu (f64/ g s))
+                               (base0 (f64-vec-ref cfg 6)) (cdiv (f64-vec-ref cfg 7))
+                               (gap (f64- (f64- gain base0) (f64* 8e-15 gain)))
+                               (ke (if (f64> gap 0.0) (f64- (f64* (f64/ gap s) 0.999998) cdiv) -1.0)))
+                          (scan-reg-exact-fast v cfg off end -1 0.0 0.0 gain ke s mu lam minl maxc))
+                        (scan-reg-exact v off end -1 0.0 0.0 gain g size lam minl maxc)))
                   (next (if (fx>= bo 0)
                           (let ((w (reg-win v cfg off bo 0.0 0.0)))
                             (make-cut (car w) j (fxshr (fx- bo off) 1) (cdr w) base))
                           best)))
-             (scan-multi v cfg dim stride (fx+ j 1) next nil)))
+             (scan-multi v cfg dim stride (fx+ j 1) next nil fast-ok)))
           (t (let* ((bo (scan-feature v cfg off end 0.0 0.0 0.0 gain -1))
                     (next (if (fx>= bo 0)
                             (let ((w (bin-win v cfg off bo 0.0 0.0 0.0)))
                               (make-cut (car w) j (fx/ (fx- bo off) 3) (cdr w) 0.0))
                             best)))
-               (scan-multi v cfg dim stride (fx+ j 1) next nil)))))))
+               (scan-multi v cfg dim stride (fx+ j 1) next nil fast-ok)))))))
+
+  ;; Stable root partition reading bs[base+i] sequentially (zero ids indirection, 6 GPRs -> zero TLS spills).
+  ;; Caller contract: root-ids must be the identity permutation 0..rows-1 (as constructed by row-ids).
+  (def- divide-root ((out !i32-vec) (bs u8-vec) (base-bin i64) (i i64) (hi i64) (a i64) (b0 i64)) -> i32-vec
+    (let ((base (fxshr base-bin 8)) (bin (fxand base-bin 255)))
+      (cond
+        ((fx<= (fx+ i 2) hi)
+         (if (fx<= (u8-vec-ref bs (fx+ base i)) bin)
+           (let (((w0 !i32-vec) (i32-vec-set out a i)))
+             (if (fx<= (u8-vec-ref bs (fx+ base (fx+ i 1))) bin)
+               (divide-root (i32-vec-set w0 (fx+ a 1) (fx+ i 1)) bs base-bin (fx+ i 2) hi (fx+ a 2) b0)
+               (divide-root (i32-vec-set w0 b0 (fx+ i 1)) bs base-bin (fx+ i 2) hi (fx+ a 1) (fx+ b0 1))))
+           (let (((w0 !i32-vec) (i32-vec-set out b0 i)))
+             (if (fx<= (u8-vec-ref bs (fx+ base (fx+ i 1))) bin)
+               (divide-root (i32-vec-set w0 a (fx+ i 1)) bs base-bin (fx+ i 2) hi (fx+ a 1) (fx+ b0 1))
+               (divide-root (i32-vec-set w0 (fx+ b0 1) (fx+ i 1)) bs base-bin (fx+ i 2) hi a (fx+ b0 2))))))
+        ((fx= i hi) out)
+        (t (if (fx<= (u8-vec-ref bs (fx+ base i)) bin)
+             (divide-root (i32-vec-set out a i) bs base-bin (fx+ i 1) hi (fx+ a 1) b0)
+             (divide-root (i32-vec-set out b0 i) bs base-bin (fx+ i 1) hi a (fx+ b0 1)))))))
 
   ;; Stable partition into [0, left) and [left, size) 2-wide keeping i/hi separate for #505 BCE on ids[i] (param 0 enables __pwf).
   (def- divide ((out !i32-vec) (bs u8-vec) (ids i32-vec) (base-bin i64) (i i64) (hi i64) (a i64) (b0 i64)) -> i32-vec
@@ -376,12 +475,18 @@
             ((fx= dim 16) (hist-reg-16 v bs ids gh lo hi 1.0))
             (t (hist-reg-gen v bs ids gh dim lo hi 1.0)))))))
 
-  ;; Builds the node's invariant scan config vector.
+  ;; Builds the node's invariant scan config vector including G^2/S and folded AM-GM rounding cushion.
   (def- node-cfg ((ctx Train) (size i64) (g f64) (h f64)) -> f64-vec
     (let* ((opts (train-opts ctx)) (lam (gbdtoptions-lambda2 opts))
            (cnt (f64 size)) (ml (f64 (gbdtoptions-min-leaf opts)))
-           (base (f64+ (newton-score g h lam) (gbdtoptions-gamma opts))))
-      (make-scan-cfg g h lam base ml (f64- cnt ml))))
+           (base (f64+ (newton-score g h lam) (gbdtoptions-gamma opts)))
+           (s (f64+ cnt (f64+ lam lam))) (dmin (f64+ ml lam))
+           (base0 (if (f64> s 0.0) (f64* g (f64/ g s)) 0.0))
+           (m0 (f64* (f64 (train-rows ctx)) (train-max-grad ctx)))
+           (ag (n/abs g)) (m (if (f64> ag m0) ag m0))
+           (dprod (f64* dmin (f64- s dmin)))
+           (cdiv (if (f64> dprod 0.0) (f64/ (f64* 2.0e-22 (f64* m m)) dprod) 0.0)))
+      (make-scan-cfg g h lam base ml (f64- cnt ml) base0 cdiv)))
 
   ;; A subtraction can perturb G but not the exact integer counts. Bound each cumulative G delta by
   ;; a linear multiple of a worst-case n*n*max(|g|)*1e-15, including parent, child and reduction roundoff.
@@ -402,9 +507,9 @@
           (split-reg-totals bs ids grad base-bin (fx+ i 1) hi (f64+ gl gv) gr)
           (split-reg-totals bs ids grad base-bin (fx+ i 1) hi gl (f64+ gr gv))))))
 
-  ;; Freezes one split, using zero-alloc LeafPair when both children are guaranteed leaves.
+  ;; Freezes one split, using zero-alloc LeafPair when both children are guaranteed leaves and divide-root at the root.
   (def- branch ((ctx Train) (ids i32-vec) (lo i64) (hi i64) (depth i64) (budget i64) (hist !f64-vec)
-                (best Cut) (stride i64) (approx i64)) -> Node
+                (best Cut) (stride i64) (approx i64) (is-root bool)) -> Node
     (let* ((size (fx- hi lo)) (a (cut-left-size best)) (b0 (fx- size a)) (f (cut-feature best))
            (bin (cut-bin best)) (bins (train-bins ctx)) (base (fx* f (train-rows ctx)))
            (base-bin (fxor (fxshl base 8) bin))
@@ -416,7 +521,9 @@
                (wl (if (f64> dl 0.0) (f64/ (f64- 0.0 (car lr)) dl) 0.0))
                (wr (if (f64> dr 0.0) (f64/ (f64- 0.0 (cdr lr)) dr) 0.0)))
           (LeafPair f th bin wl wr ids lo hi))
-        (let* ((part (divide (i32-vec-make size 0) (b/bins-ids bins) ids base-bin lo hi 0 a))
+        (let* ((part (if is-root
+                       (divide-root (i32-vec-make size 0) (b/bins-ids bins) base-bin 0 size 0 a)
+                       (divide (i32-vec-make size 0) (b/bins-ids bins) ids base-bin lo hi 0 a)))
                (next (fx- depth 1))
                (children (if (and (fx= stride 2) (fx> depth 1) (fx> budget 2) (fx>= size 128)
                                   (f64> (train-sum-error ctx) 0.0))
@@ -456,12 +563,16 @@
       (if (or (fx= depth 0) (fx<= budget 1) (fx< size (fx* 2 (gbdtoptions-min-leaf opts))))
         (leaf-value g h lambda2 ids lo hi)
         (let* ((stride (if bin 3 2)) (cfg (node-cfg ctx size g h)) (b0 (if bin 0.0 (f64-vec-ref cfg 3)))
+               (fast-ok (and (not bin)
+                          (f64< (f64+ h lambda2) 1e60)
+                          (f64< (n/abs g) 1e60)
+                          (f64< (f64* (f64 (train-rows ctx)) (train-max-grad ctx)) 1e60)))
                ((hist !f64-vec) (if (fx= (f64-vec-len hint) 0) (fresh-hist ctx ids lo hi is-root) hint))
-               (best (scan-multi hist cfg (train-dim ctx) stride 0 (make-cut b0 -1 -1 0 b0) (fx> approx 0))))
+               (best (scan-multi hist cfg (train-dim ctx) stride 0 (make-cut b0 -1 -1 0 b0) (fx> approx 0) fast-ok)))
           (cond
             ((not (certified? ctx best approx)) (grow ctx ids lo hi depth budget (f64-vec-make 0 0.0) 0 is-root))
             ((fx< (cut-feature best) 0) (leaf-value g h lambda2 ids lo hi))
-            (t (branch ctx ids lo hi depth budget hist best stride approx)))))))
+            (t (branch ctx ids lo hi depth budget hist best stride approx is-root)))))))
 
   ;; Bounds every row gradient in a dense 1-lane regression vector before allowing subtraction.
   (def- max-grad-dense ((g f64-vec) (i i64) (size i64) (m f64)) -> f64
