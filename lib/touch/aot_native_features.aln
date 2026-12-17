@@ -1,0 +1,817 @@
+;;; lib/touch/aot_native_features.aln -- Sound whole-program MIR-Mob feature
+;;; reachability analysis (vnode kinds, event bindings, button event bindings,
+;;; prop masks, 3-bit presentation masks, interprocedural style-flow flags,
+;;; scroll-jump flags, and identity-update proofs) for SwiftUI & Compose codegen.
+;;; 100% pure (--caps none), --strict-types, 0 !dyn, strict O(N + V + E).
+
+(module touch.aot_native_features
+  (import touch.proto_ids :as p)
+  (import touch.fe :as fe)
+  (export MirFeatures make-mirfeatures mirfeatures-vnode-mask mirfeatures-event-mask
+          mirfeatures-btn-ev-mask mirfeatures-prop-mask mirfeatures-pres-mask
+          mirfeatures-has-present mirfeatures-has-flow mirfeatures-has-scroll-jump
+          mirfeatures-has-noop-update mirfeatures-has-nav-trans
+          mf-all-features analyze-mir-features mf-can-noop-fast?
+          mf-has-vnode? mf-has-event? mf-has-btn-event? mf-has-dt-btn?
+          mf-has-prop? mf-has-pres-kind? mf-has-bg-style? mf-has-transform?
+          mf-has-a11y? mf-has-overlay? mf-has-flex? mf-has-flow?
+          mf-has-gestures? mf-gesture-mask mf-has-slide-pane? mf-feature-flags)
+
+  ;; Whole-program conservative feature reachability descriptor for a MirMod.
+  ;; Any dynamic/non-constant construct falls back to the conservative superset
+  ;; so tree-shaking can never omit a reachable widget, layout, gesture, or modal.
+  (struct MirFeatures
+    (vnode-mask i64)
+    (event-mask i64)
+    (btn-ev-mask i64)
+    (prop-mask i64)
+    (pres-mask i64)
+    (has-flow bool)
+    (has-scroll-jump bool)
+    (has-noop-update bool))
+
+  ;; Conservative superset feature descriptor retaining all widgets, props, layouts, gestures, and modals.
+  (def mf-all-features () -> MirFeatures
+    (make-mirfeatures 8191 -1 -1 -1 14 t t nil))
+
+  ;; True iff any presentation kind (NAV=1, SHEET=2, ALERT=3) is reachable in mf.
+  (def mirfeatures-has-present ((mf MirFeatures)) -> bool
+    (not (fx= (mirfeatures-pres-mask mf) 0)))
+
+  ;; True iff presentation kind pk (1=NAV, 2=SHEET, 3=ALERT) is reachable in mf.
+  (def mf-has-pres-kind? ((mf MirFeatures) (pk i64)) -> bool
+    (not (fx= (fxand (mirfeatures-pres-mask mf) (fxshl 1 pk)) 0)))
+
+  ;; Combine two conservative bitmasks where -1 denotes the all-bits superset.
+  (def- mf-or-mask ((a i64) (b i64)) -> i64
+    (if (or (fx< a 0) (fx< b 0)) -1 (fxor a b)))
+
+  ;; Merge two MirFeatures records by taking the union of all reachable capabilities.
+  (def- mf-join ((a MirFeatures) (b MirFeatures)) -> MirFeatures
+    (make-mirfeatures
+      (fxor (mirfeatures-vnode-mask a) (mirfeatures-vnode-mask b))
+      (mf-or-mask (mirfeatures-event-mask a) (mirfeatures-event-mask b))
+      (mf-or-mask (mirfeatures-btn-ev-mask a) (mirfeatures-btn-ev-mask b))
+      (mf-or-mask (mirfeatures-prop-mask a) (mirfeatures-prop-mask b))
+      (fxor (mirfeatures-pres-mask a) (mirfeatures-pres-mask b))
+      (or (mirfeatures-has-flow a) (mirfeatures-has-flow b))
+      (or (mirfeatures-has-scroll-jump a) (mirfeatures-has-scroll-jump b))
+      (and (mirfeatures-has-noop-update a) (mirfeatures-has-noop-update b))))
+
+  ;; Eagerly evaluated abstract feature summary for a let-bound variable in its defining scope.
+  (struct MfBindVal
+    (ev-mask i64)
+    (prop-mask i64)
+    (has-flow bool)
+    (has-jump-ll bool)
+    (has-jump-sv bool))
+
+  ;; Undo entry restoring one lexical variable slot in O(1) when exiting a MELet or MEMatch arm.
+  (struct MfEnvUndo
+    (name str)
+    (prev (? MfBindVal)))
+
+  ;; Linearly threaded walker state keeping the lexical hash map uniquely owned (refcount 1) for O(1) updates.
+  (struct WalkState
+    (acc MirFeatures)
+    (env (map str MfBindVal)))
+
+  ;; Return the k-th element of a MirExpr list (caller guarantees 0 <= k < len).
+  (def- mf-nth-expr ((es (list fe/MirExpr)) (k i64)) -> fe/MirExpr
+    (if (fx<= k 0) (car es) (mf-nth-expr (cdr es) (fx- k 1))))
+
+  ;; Restore shadowed lexical bindings recorded in undo in reverse order in O(|undo|).
+  (def- mf-env-unwind ((env (map str MfBindVal)) (undo (list MfEnvUndo))) -> (map str MfBindVal)
+    (if (null undo)
+      env
+      (let* ((u (car undo))
+             (nm (mfenvundo-name u))
+             (pr (mfenvundo-prev u)))
+        (mf-env-unwind (if (null pr) (del env nm) (put env nm pr)) (cdr undo)))))
+
+  ;; Shadow pattern-bound names in env linearly and return (updated-env . undo-log) in O(|nms|).
+  (def- mf-env-shadow-log ((env (map str MfBindVal)) (nms (list str))
+                           (undo (list MfEnvUndo))) -> (pair (map str MfBindVal) (list MfEnvUndo))
+    (if (null nms)
+      (cons env undo)
+      (let* ((nm (car nms))
+             (prev (get env nm)))
+        (if (null prev)
+          (mf-env-shadow-log env (cdr nms) undo)
+          (mf-env-shadow-log (del env nm) (cdr nms) (cons (make-mfenvundo nm prev) undo))))))
+
+  ;; Scan elements of a binds vector; return exact event bitmask or -1 if any element is dynamic.
+  (def- mf-scan-bind-elems ((es (list fe/MirExpr)) (acc i64)) -> i64
+    (if (null es)
+      acc
+      (match (car es)
+        ((fe/MEPrim op args)
+         (if (and (equal op "cons") (fx= (len args) 2))
+           (match (car args)
+             ((fe/MEInt ek)
+              (if (and (fx>= ek 0) (fx<= ek 30))
+                (mf-scan-bind-elems (cdr es) (mf-or-mask acc (fxshl 1 ek)))
+                -1))
+             (_ -1))
+           -1))
+        (_ -1))))
+
+  ;; Conservatively extract reachable event-kind bits from a VNode binds expression in O(1) per var lookup.
+  (def- mf-scan-binds ((e fe/MirExpr) (env (map str MfBindVal)) (depth i64)) -> i64
+    (if (fx> depth 16)
+      -1
+      (match e
+        ((fe/MENil) 0)
+        ((fe/MEPrim op args)
+         (if (equal op "vec") (mf-scan-bind-elems args 0) -1))
+        ((fe/MEIf _ t-e e-e)
+         (mf-or-mask (mf-scan-binds t-e env (fx+ depth 1))
+                     (mf-scan-binds e-e env (fx+ depth 1))))
+        ((fe/MEVar nm)
+         (let ((hit (get env nm)))
+           (if (null hit) -1 (mfbindval-ev-mask hit))))
+        (_ -1))))
+
+  ;; Map a constant prop ID into the prop-mask bitset (bits 1..32 for i32 props, bit 33 for a11y/testId strings).
+  (def- mf-prop-bit ((pid i64)) -> i64
+    (cond
+      ((and (fx>= pid 1) (fx<= pid 32)) (fxshl 1 pid))
+      ((or (fx= pid (p/AM-PROP-A11Y-LABEL))
+           (fx= pid (p/AM-PROP-A11Y-ROLE))
+           (fx= pid (p/AM-PROP-TEST-ID)))
+       (fxshl 1 33))
+      ((and (fx>= pid 100) (fx<= pid 109)) 0)
+      (t -1)))
+
+  ;; Scan elements of a props vector; return exact prop bitmask or -1 if any element is dynamic.
+  (def- mf-scan-prop-elems ((es (list fe/MirExpr)) (acc i64)) -> i64
+    (if (null es)
+      acc
+      (match (car es)
+        ((fe/MEPrim op args)
+         (if (and (equal op "cons") (fx= (len args) 2))
+           (match (car args)
+             ((fe/MEInt pid)
+              (let ((b (mf-prop-bit pid)))
+                (if (fx< b 0) -1 (mf-scan-prop-elems (cdr es) (mf-or-mask acc b)))))
+             (_ -1))
+           -1))
+        (_ -1))))
+
+  ;; Conservatively extract reachable prop-ID bits from a VNode props expression in O(1) per var lookup.
+  (def- mf-scan-props ((e fe/MirExpr) (env (map str MfBindVal)) (depth i64)) -> i64
+    (if (fx> depth 16)
+      -1
+      (match e
+        ((fe/MENil) 0)
+        ((fe/MEPrim op args)
+         (if (equal op "vec") (mf-scan-prop-elems args 0) -1))
+        ((fe/MEIf _ t-e e-e)
+         (mf-or-mask (mf-scan-props t-e env (fx+ depth 1))
+                     (mf-scan-props e-e env (fx+ depth 1))))
+        ((fe/MEVar nm)
+         (let ((hit (get env nm)))
+           (if (null hit) -1 (mfbindval-prop-mask hit))))
+        (_ -1))))
+
+  ;; Conservatively check whether a VNode style expression can carry non-zero wrap bits using flow-v summaries.
+  (def- mf-scan-style-flow? ((e fe/MirExpr) (env (map str MfBindVal))
+                             (flow-v &u8-vec) (depth i64)) -> bool
+    (if (fx> depth 16)
+      t
+      (match e
+        ((fe/MENil) nil)
+        ((fe/MEPrim op args)
+         (if (equal op "vec")
+           (let ((n (len args)))
+             (cond
+               ((fx< n 18) nil)
+               ((fx> n 18) t)
+               (t
+                (match (mf-nth-expr args 17)
+                  ((fe/MEInt fl) (not (fx= (fxand fl 3) 0)))
+                  (_ t)))))
+           t))
+        ((fe/MECall _ fidx _ _ _)
+         (or (fx< fidx 0) (fx>= fidx (u8-vec-len flow-v)) (not (fx= (u8-vec-ref flow-v fidx) 0))))
+        ((fe/MEIf _ t-e e-e)
+         (or (mf-scan-style-flow? t-e env flow-v (fx+ depth 1))
+             (mf-scan-style-flow? e-e env flow-v (fx+ depth 1))))
+        ((fe/MEVar nm)
+         (let ((hit (get env nm)))
+           (if (null hit) t (mfbindval-has-flow hit))))
+        (_ t))))
+
+  ;; Conservatively check whether a LazyList (kind=9) extra expression can produce a non-zero jumpSeq.
+  (def- mf-scan-jump-ll? ((e fe/MirExpr) (env (map str MfBindVal)) (depth i64)) -> bool
+    (if (fx> depth 16)
+      t
+      (match e
+        ((fe/MEPrim op args)
+         (if (and (equal op "vec") (fx= (len args) 7))
+           (match (mf-nth-expr args 6)
+             ((fe/MEInt js) (not (fx= js 0)))
+             (_ t))
+           t))
+        ((fe/MEIf _ t-e e-e)
+         (or (mf-scan-jump-ll? t-e env (fx+ depth 1))
+             (mf-scan-jump-ll? e-e env (fx+ depth 1))))
+        ((fe/MEVar nm)
+         (let ((hit (get env nm)))
+           (if (null hit) t (mfbindval-has-jump-ll hit))))
+        (_ t))))
+
+  ;; Conservatively check whether a ScrollView (kind=8) extra expression can produce a non-zero jumpSeq.
+  (def- mf-scan-jump-sv? ((e fe/MirExpr) (env (map str MfBindVal)) (depth i64)) -> bool
+    (if (fx> depth 16)
+      t
+      (match e
+        ((fe/MENil) nil)
+        ((fe/MEPrim op args)
+         (if (and (equal op "vec") (fx= (len args) 2))
+           (match (mf-nth-expr args 1)
+             ((fe/MEInt js) (not (fx= js 0)))
+             (_ t))
+           t))
+        ((fe/MEIf _ t-e e-e)
+         (or (mf-scan-jump-sv? t-e env (fx+ depth 1))
+             (mf-scan-jump-sv? e-e env (fx+ depth 1))))
+        ((fe/MEVar nm)
+         (let ((hit (get env nm)))
+           (if (null hit) t (mfbindval-has-jump-sv hit))))
+        (_ t))))
+
+  ;; Walk a list of MirExpr expressions linearly threading WalkState in O(N).
+  (def- mf-walk-list ((es (list fe/MirExpr)) (flow-v &u8-vec) (ws WalkState)) -> WalkState
+    (if (null es) ws (mf-walk-list (cdr es) flow-v (mf-walk-expr (car es) flow-v ws))))
+
+  ;; Walk sequential MELet bindings in O(1) per binding via linear map ownership + undo unwinding.
+  (def- mf-walk-binds ((bs (list fe/MirBind)) (body fe/MirExpr) (flow-v &u8-vec)
+                       (undo (list MfEnvUndo)) (ws WalkState)) -> WalkState
+    (if (null bs)
+      (let ((wsb (mf-walk-expr body flow-v ws)))
+        (make-walkstate (walkstate-acc wsb) (mf-env-unwind (walkstate-env wsb) undo)))
+      (let* ((b (car bs))
+             (bn (fe/mirbind-name b))
+             (be (fe/mirbind-val b))
+             (ws1 (mf-walk-expr be flow-v ws))
+             (env1 (walkstate-env ws1))
+             (bv (make-mfbindval (mf-scan-binds be env1 0)
+                                 (mf-scan-props be env1 0)
+                                 (mf-scan-style-flow? be env1 flow-v 0)
+                                 (mf-scan-jump-ll? be env1 0)
+                                 (mf-scan-jump-sv? be env1 0)))
+             (prev (get env1 bn))
+             (env2 (put env1 bn bv)))
+        (mf-walk-binds (cdr bs) body flow-v (cons (make-mfenvundo bn prev) undo)
+                       (make-walkstate (walkstate-acc ws1) env2)))))
+
+  ;; Walk MECase arms linearly threading WalkState.
+  (def- mf-walk-case-arms ((arms (list fe/MirCaseArm)) (flow-v &u8-vec) (ws WalkState)) -> WalkState
+    (if (null arms)
+      ws
+      (mf-walk-case-arms (cdr arms) flow-v (mf-walk-expr (fe/mircasearm-body (car arms)) flow-v ws))))
+
+  ;; Walk MEMatch arms linearly shadowing and restoring pattern-bound names in O(|bind-vars|).
+  (def- mf-walk-match-arms ((arms (list fe/MirMatchArm)) (flow-v &u8-vec) (ws WalkState)) -> WalkState
+    (if (null arms)
+      ws
+      (let* ((a (car arms))
+             (sh (mf-env-shadow-log (walkstate-env ws) (fe/mirmatcharm-bind-vars a) nil))
+             (ws1 (mf-walk-expr (fe/mirmatcharm-body a) flow-v (make-walkstate (walkstate-acc ws) (car sh))))
+             (ws2 (make-walkstate (walkstate-acc ws1) (mf-env-unwind (walkstate-env ws1) (cdr sh)))))
+        (mf-walk-match-arms (cdr arms) flow-v ws2))))
+
+  ;; Walk one MirExpr node and accumulate reachable VNodes, binds, button binds, flow flags, and scroll jumps.
+  (def- mf-walk-expr ((e fe/MirExpr) (flow-v &u8-vec) (ws WalkState)) -> WalkState
+    (match e
+      ((fe/MENil) ws)
+      ((fe/MEBool _) ws)
+      ((fe/MEInt _) ws)
+      ((fe/MEStr _) ws)
+      ((fe/MEVar _) ws)
+      ((fe/METrap _) ws)
+      ((fe/MELet bs body) (mf-walk-binds bs body flow-v nil ws))
+      ((fe/MEIf c t-e e-e)
+       (mf-walk-expr e-e flow-v (mf-walk-expr t-e flow-v (mf-walk-expr c flow-v ws))))
+      ((fe/MECase sc arms dflt)
+       (mf-walk-expr dflt flow-v (mf-walk-case-arms arms flow-v (mf-walk-expr sc flow-v ws))))
+      ((fe/MEMatch sc arms)
+       (mf-walk-match-arms arms flow-v (mf-walk-expr sc flow-v ws)))
+      ((fe/MEAnd args) (mf-walk-list args flow-v ws))
+      ((fe/MEOr args) (mf-walk-list args flow-v ws))
+      ((fe/MENot arg) (mf-walk-expr arg flow-v ws))
+      ((fe/MEProgn es) (mf-walk-list es flow-v ws))
+      ((fe/MEBinOp _ l r) (mf-walk-expr r flow-v (mf-walk-expr l flow-v ws)))
+      ((fe/MEStrOp _ args) (mf-walk-list args flow-v ws))
+      ((fe/MEPrim _ args) (mf-walk-list args flow-v ws))
+      ((fe/MEMkStruct _ _ args) (mf-walk-list args flow-v ws))
+      ((fe/MEStructGet obj _ _) (mf-walk-expr obj flow-v ws))
+      ((fe/MEStructPred obj _ _) (mf-walk-expr obj flow-v ws))
+      ((fe/MECall _ _ args _ _) (mf-walk-list args flow-v ws))
+      ((fe/MEMkVNode k key props binds kids style extra)
+       (let* ((env (walkstate-env ws))
+              (vm (if (and (fx>= k 0) (fx<= k 12)) (fxshl 1 k) 8191))
+              (em (mf-scan-binds binds env 0))
+              (bem (if (fx= k (p/AM-VIEW-BUTTON)) em 0))
+              (pm (mf-scan-props props env 0))
+              (fl (if (or (fx= k (p/AM-VIEW-VSTACK)) (fx= k (p/AM-VIEW-HSTACK)))
+                    (mf-scan-style-flow? style env flow-v 0) nil))
+              (jmp (cond
+                     ((fx= k (p/AM-VIEW-LAZY-LIST)) (mf-scan-jump-ll? extra env 0))
+                     ((fx= k (p/AM-VIEW-SCROLL-VIEW)) (mf-scan-jump-sv? extra env 0))
+                     (t nil)))
+              (acc1 (mf-join (walkstate-acc ws) (make-mirfeatures vm em bem pm 0 fl jmp t))))
+         (mf-walk-list (list key props binds kids style extra) flow-v (make-walkstate acc1 env))))))
+
+  ;; Walk all MirFn bodies in fns accumulating whole-module feature reachability in O(N).
+  (def- mf-walk-fns ((fns (list fe/MirFn)) (flow-v &u8-vec) (acc MirFeatures)) -> MirFeatures
+    (if (null fns)
+      acc
+      (let ((ws (mf-walk-expr (fe/mirfn-body (car fns)) flow-v (make-walkstate acc (map)))))
+        (mf-walk-fns (cdr fns) flow-v (walkstate-acc ws)))))
+
+  ;; Find the maximum fn-idx across fns so summary vectors can be indexed directly in O(1).
+  (def- mf-max-fn-idx ((fns (list fe/MirFn)) (mx i64)) -> i64
+    (if (null fns)
+      mx
+      (let ((i (fe/mirfn-fn-idx (car fns))))
+        (mf-max-fn-idx (cdr fns) (if (fx> i mx) i mx)))))
+
+  ;; Return the last MirExpr in a non-empty MEProgn sequence.
+  (def- mf-last-expr ((es (list fe/MirExpr))) -> fe/MirExpr
+    (if (null (cdr es)) (car es) (mf-last-expr (cdr es))))
+
+  ;; Reversed MELet binding paired only with a boolean recording whether its name was already bound.
+  (struct MfRevBind
+    (bind fe/MirBind)
+    (was-bound bool))
+
+  ;; Undo entry restoring one boolean-map entry in O(1) when exiting a MEMatch arm.
+  (struct MfBndUndo
+    (name str)
+    (was-bound bool))
+
+  ;; Collect MELet bindings in reverse order while linearly updating bnd in O(|bs|) with zero COW copies.
+  (def- mf-let-rev ((bs (list fe/MirBind)) (bnd (map str bool))
+                    (rev (list MfRevBind))) -> (pair (map str bool) (list MfRevBind))
+    (if (null bs) (cons bnd rev)
+      (let* ((b (car bs))
+             (bn (fe/mirbind-name b))
+             (wb (has bnd bn)))
+        (mf-let-rev (cdr bs) (if wb bnd (put bnd bn t)) (cons (make-mfrevbind b wb) rev)))))
+
+  ;; Unwind remaining MfRevBind entries from bnd on early exit so caller's bnd stays exact in O(|rbs|).
+  (def- mf-let-unwind ((rbs (list MfRevBind)) (bnd (map str bool))) -> (map str bool)
+    (if (null rbs)
+      bnd
+      (let ((rb (car rbs)))
+        (mf-let-unwind (cdr rbs)
+                       (if (mfrevbind-was-bound rb) bnd (del bnd (fe/mirbind-name (mfrevbind-bind rb))))))))
+
+  ;; Shadow pattern-bound names from bnd linearly and record undo log in O(|nms|).
+  (def- mf-bnd-shadow-log ((bnd (map str bool)) (nms (list str))
+                           (undo (list MfBndUndo))) -> (pair (map str bool) (list MfBndUndo))
+    (if (null nms)
+      (cons bnd undo)
+      (let* ((nm (car nms))
+             (wb (has bnd nm)))
+        (if wb
+          (mf-bnd-shadow-log (del bnd nm) (cdr nms) (cons (make-mfbndundo nm t) undo))
+          (mf-bnd-shadow-log bnd (cdr nms) undo)))))
+
+  ;; Restore shadowed boolean-map entries recorded in undo in O(|undo|).
+  (def- mf-bnd-unwind ((bnd (map str bool)) (undo (list MfBndUndo))) -> (map str bool)
+    (if (null undo)
+      bnd
+      (let ((u (car undo)))
+        (mf-bnd-unwind (if (mfbndundo-was-bound u) (put bnd (mfbndundo-name u) t) bnd) (cdr undo)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; O(N + V + E) interprocedural style-flow reachability (fn-may-flow worklist)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Linearly threaded accumulator for return-position style-flow reachability.
+  (struct FlowAcc
+    (may-flow bool)
+    (bnd (map str bool))
+    (used (map str bool))
+    (deps (list i64)))
+
+  ;; Walk reversed MELet bindings backward for style-flow analysis while linearly restoring bnd in O(1)/bind.
+  (def- mf-flow-let-back ((rbs (list MfRevBind)) (depth i64) (fv &u8-vec) (acc FlowAcc)) -> FlowAcc
+    (cond
+      ((null rbs) acc)
+      ((flowacc-may-flow acc)
+       (make-flowacc t (mf-let-unwind rbs (flowacc-bnd acc)) (flowacc-used acc) (flowacc-deps acc)))
+      (t
+       (let* ((rb (car rbs))
+              (b (mfrevbind-bind rb))
+              (bn (fe/mirbind-name b))
+              (bnd1 (if (mfrevbind-was-bound rb) (flowacc-bnd acc) (del (flowacc-bnd acc) bn)))
+              (u (flowacc-used acc))
+              (hit (has u bn))
+              (acc1 (make-flowacc nil bnd1 (if hit (del u bn) u) (flowacc-deps acc))))
+         (mf-flow-let-back (cdr rbs) depth fv
+                           (if hit (mf-flow-expr (fe/mirbind-val b) depth fv acc1) acc1))))))
+
+  ;; Collect style-flow flags and return-position callees across MECase arms.
+  (def- mf-flow-case ((arms (list fe/MirCaseArm)) (depth i64) (fv &u8-vec) (acc FlowAcc)) -> FlowAcc
+    (if (or (null arms) (flowacc-may-flow acc)) acc
+      (mf-flow-case (cdr arms) depth fv (mf-flow-expr (fe/mircasearm-body (car arms)) depth fv acc))))
+
+  ;; Collect style-flow flags and return-position callees across MEMatch arms with O(1) shadow/unwind.
+  (def- mf-flow-match ((arms (list fe/MirMatchArm)) (depth i64) (fv &u8-vec) (acc FlowAcc)) -> FlowAcc
+    (if (or (null arms) (flowacc-may-flow acc)) acc
+      (let* ((a (car arms))
+             (sh (mf-bnd-shadow-log (flowacc-bnd acc) (fe/mirmatcharm-bind-vars a) nil))
+             (a1 (mf-flow-expr (fe/mirmatcharm-body a) depth fv
+                               (make-flowacc nil (car sh) (flowacc-used acc) (flowacc-deps acc))))
+             (a2 (make-flowacc (flowacc-may-flow a1) (mf-bnd-unwind (flowacc-bnd a1) (cdr sh))
+                               (flowacc-used a1) (flowacc-deps a1))))
+        (mf-flow-match (cdr arms) depth fv a2))))
+
+  ;; Collect direct flow-style returns or return-position (used-vars, callees) for e in strict O(N).
+  (def- mf-flow-expr ((e fe/MirExpr) (depth i64) (fv &u8-vec) (acc FlowAcc)) -> FlowAcc
+    (cond
+      ((flowacc-may-flow acc) acc)
+      ((fx> depth 12) (make-flowacc t (flowacc-bnd acc) (flowacc-used acc) (flowacc-deps acc)))
+      (t
+       (match e
+         ((fe/MENil) acc)
+         ((fe/METrap _) acc)
+         ((fe/MEPrim op args)
+          (if (equal op "vec")
+            (let ((n (len args)))
+              (cond
+                ((fx< n 18) acc)
+                ((fx> n 18) (make-flowacc t (flowacc-bnd acc) (flowacc-used acc) (flowacc-deps acc)))
+                (t (match (mf-nth-expr args 17)
+                     ((fe/MEInt fl)
+                      (if (fx= (fxand fl 3) 0) acc
+                        (make-flowacc t (flowacc-bnd acc) (flowacc-used acc) (flowacc-deps acc))))
+                     (_ (make-flowacc t (flowacc-bnd acc) (flowacc-used acc) (flowacc-deps acc)))))))
+            (make-flowacc t (flowacc-bnd acc) (flowacc-used acc) (flowacc-deps acc))))
+         ((fe/MELet bs body)
+          (let* ((d1 (fx+ depth 1))
+                 (ou (flowacc-used acc))
+                 (rb (mf-let-rev bs (flowacc-bnd acc) nil))
+                 (a0 (mf-flow-expr body d1 fv (make-flowacc nil (car rb) (map) (flowacc-deps acc))))
+                 (a1 (mf-flow-let-back (cdr rb) d1 fv a0))
+                 (nu (flowacc-used a1)))
+            (make-flowacc (flowacc-may-flow a1) (flowacc-bnd a1)
+                          (cond ((fx= (len ou) 0) nu) ((fx= (len nu) 0) ou) (t (map-merge ou nu)))
+                          (flowacc-deps a1))))
+         ((fe/MEIf _ t-e e-e) (mf-flow-expr e-e (fx+ depth 1) fv (mf-flow-expr t-e (fx+ depth 1) fv acc)))
+         ((fe/MECase _ arms dflt) (mf-flow-expr dflt (fx+ depth 1) fv (mf-flow-case arms (fx+ depth 1) fv acc)))
+         ((fe/MEMatch _ arms) (mf-flow-match arms (fx+ depth 1) fv acc))
+         ((fe/MEProgn es)
+          (if (null es)
+            (make-flowacc t (flowacc-bnd acc) (flowacc-used acc) (flowacc-deps acc))
+            (mf-flow-expr (mf-last-expr es) (fx+ depth 1) fv acc)))
+         ((fe/MEVar nm)
+          (if (has (flowacc-bnd acc) nm)
+            (make-flowacc nil (flowacc-bnd acc) (put (flowacc-used acc) nm t) (flowacc-deps acc))
+            (make-flowacc t (flowacc-bnd acc) (flowacc-used acc) (flowacc-deps acc))))
+         ((fe/MECall _ fidx _ _ _)
+          (if (or (fx< fidx 0) (fx>= fidx (u8-vec-len fv)) (not (fx= (u8-vec-ref fv fidx) 0)))
+            (make-flowacc t (flowacc-bnd acc) (flowacc-used acc) (flowacc-deps acc))
+            (make-flowacc nil (flowacc-bnd acc) (flowacc-used acc) (cons fidx (flowacc-deps acc)))))
+         (_ (make-flowacc t (flowacc-bnd acc) (flowacc-used acc) (flowacc-deps acc)))))))
+
+  ;; Record caller on each callee's reverse adjacency list in place via !vec.
+  (def- mf-add-rev ((deps (list i64)) (caller i64) (rev (!vec (list i64)))) -> (!vec (list i64))
+    (if (null deps) rev
+      (let ((d (car deps)))
+        (if (and (fx>= d 0) (fx< d (len rev)))
+          (let ((cur (at rev d))) (mf-add-rev (cdr deps) caller (put rev d (cons caller cur))))
+          (mf-add-rev (cdr deps) caller rev)))))
+
+  ;; Propagate boolean flow reachability backward over reverse-caller edges in O(V + E).
+  (def- mf-flow-bfs ((cs (list i64)) (todo (list i64)) (rev (vec (list i64))) (fv !u8-vec)) -> !u8-vec
+    (cond
+      ((not (null cs))
+       (let ((c (car cs)))
+         (if (and (fx>= c 0) (fx< c (u8-vec-len fv)) (fx= (u8-vec-ref fv c) 0))
+           (mf-flow-bfs (cdr cs) (cons c todo) rev (u8-vec-set fv c 1))
+           (mf-flow-bfs (cdr cs) todo rev fv))))
+      ((null todo) fv)
+      (t
+       (let ((u (car todo)))
+         (mf-flow-bfs (if (and (fx>= u 0) (fx< u (len rev))) (at rev u) nil) (cdr todo) rev fv)))))
+
+  ;; Scan each MirFn once for interprocedural style-flow reachability, then run reverse-caller BFS.
+  (def- mf-flow-build ((fns (list fe/MirFn)) (fv !u8-vec) (rev (!vec (list i64))) (todo (list i64))) -> !u8-vec
+    (if (null fns) (mf-flow-bfs nil todo rev fv)
+      (let* ((fn (car fns)) (idx (fe/mirfn-fn-idx fn)))
+        (if (or (fx< idx 0) (fx>= idx (u8-vec-len fv)) (not (fx= (u8-vec-ref fv idx) 0)))
+          (mf-flow-build (cdr fns) fv rev todo)
+          (let ((r (mf-flow-expr (fe/mirfn-body fn) 0 fv (make-flowacc nil (map) (map) nil))))
+            (if (flowacc-may-flow r)
+              (mf-flow-build (cdr fns) (u8-vec-set fv idx 1) rev (cons idx todo))
+              (mf-flow-build (cdr fns) fv (mf-add-rev (flowacc-deps r) idx rev) todo)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; O(N + V + E) 3-bit presentation-kind reachability (NAV=2, SHEET=4, ALERT=8)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Linearly threaded accumulator for return-position presentation mask analysis.
+  (struct PresAcc
+    (mask i64)
+    (bnd (map str bool))
+    (used (map str bool))
+    (deps (list i64)))
+
+  ;; Scan presentation tuple list (p1 .. pn) from (view-tree root p1 .. pn); return 3-bit mask (14 if dynamic).
+  (def- mf-scan-pres-items ((ps (list fe/MirExpr)) (acc i64)) -> i64
+    (if (null ps) acc
+      (match (car ps)
+        ((fe/MEPrim op pargs)
+         (if (and (equal op "vec") (fx= (len pargs) 4))
+           (match (mf-nth-expr pargs 1)
+             ((fe/MEInt pk)
+              (if (and (fx>= pk 1) (fx<= pk 3))
+                (mf-scan-pres-items (cdr ps) (fxor acc (fxshl 1 pk)))
+                14))
+             (_ 14))
+           14))
+        (_ 14))))
+
+  ;; Walk reversed MELet bindings backward for 3-bit presentation mask analysis in O(1)/bind.
+  (def- mf-pres-let-back ((rbs (list MfRevBind)) (depth i64) (pv &u8-vec) (acc PresAcc)) -> PresAcc
+    (cond
+      ((null rbs) acc)
+      ((fx= (presacc-mask acc) 14)
+       (make-presacc 14 (mf-let-unwind rbs (presacc-bnd acc)) (presacc-used acc) (presacc-deps acc)))
+      (t
+       (let* ((rb (car rbs))
+              (b (mfrevbind-bind rb))
+              (bn (fe/mirbind-name b))
+              (bnd1 (if (mfrevbind-was-bound rb) (presacc-bnd acc) (del (presacc-bnd acc) bn)))
+              (u (presacc-used acc))
+              (hit (has u bn))
+              (acc1 (make-presacc (presacc-mask acc) bnd1 (if hit (del u bn) u) (presacc-deps acc))))
+         (mf-pres-let-back (cdr rbs) depth pv
+                           (if hit (mf-pres-expr (fe/mirbind-val b) depth pv acc1) acc1))))))
+
+  ;; Collect 3-bit presentation masks and return-position callees across MECase arms.
+  (def- mf-pres-case ((arms (list fe/MirCaseArm)) (depth i64) (pv &u8-vec) (acc PresAcc)) -> PresAcc
+    (if (or (null arms) (fx= (presacc-mask acc) 14)) acc
+      (mf-pres-case (cdr arms) depth pv (mf-pres-expr (fe/mircasearm-body (car arms)) depth pv acc))))
+
+  ;; Collect 3-bit presentation masks and return-position callees across MEMatch arms with O(1) shadow/unwind.
+  (def- mf-pres-match ((arms (list fe/MirMatchArm)) (depth i64) (pv &u8-vec) (acc PresAcc)) -> PresAcc
+    (if (or (null arms) (fx= (presacc-mask acc) 14)) acc
+      (let* ((a (car arms))
+             (sh (mf-bnd-shadow-log (presacc-bnd acc) (fe/mirmatcharm-bind-vars a) nil))
+             (a1 (mf-pres-expr (fe/mirmatcharm-body a) depth pv
+                               (make-presacc (presacc-mask acc) (car sh) (presacc-used acc) (presacc-deps acc))))
+             (a2 (make-presacc (presacc-mask a1) (mf-bnd-unwind (presacc-bnd a1) (cdr sh))
+                               (presacc-used a1) (presacc-deps a1))))
+        (mf-pres-match (cdr arms) depth pv a2))))
+
+  ;; Collect direct 3-bit presentation mask and return-position callees for e in strict O(N).
+  (def- mf-pres-expr ((e fe/MirExpr) (depth i64) (pv &u8-vec) (acc PresAcc)) -> PresAcc
+    (let ((m0 (presacc-mask acc)))
+      (cond
+        ((fx= m0 14) acc)
+        ((fx> depth 12) (make-presacc 14 (presacc-bnd acc) (presacc-used acc) (presacc-deps acc)))
+        (t
+         (match e
+           ((fe/MEMkVNode _ _ _ _ _ _ _) acc)
+           ((fe/METrap _) acc)
+           ((fe/MEPrim op args)
+            (let ((pm (if (and (equal op "vec") (fx>= (len args) 2))
+                        (mf-scan-pres-items (cdr args) 0) 14)))
+              (make-presacc (fxor m0 pm) (presacc-bnd acc) (presacc-used acc) (presacc-deps acc))))
+           ((fe/MELet bs body)
+            (let* ((d1 (fx+ depth 1))
+                   (ou (presacc-used acc))
+                   (rb (mf-let-rev bs (presacc-bnd acc) nil))
+                   (a0 (mf-pres-expr body d1 pv (make-presacc m0 (car rb) (map) (presacc-deps acc))))
+                   (a1 (mf-pres-let-back (cdr rb) d1 pv a0))
+                   (nu (presacc-used a1)))
+              (make-presacc (presacc-mask a1) (presacc-bnd a1)
+                            (cond ((fx= (len ou) 0) nu) ((fx= (len nu) 0) ou) (t (map-merge ou nu)))
+                            (presacc-deps a1))))
+           ((fe/MEIf _ t-e e-e) (mf-pres-expr e-e (fx+ depth 1) pv (mf-pres-expr t-e (fx+ depth 1) pv acc)))
+           ((fe/MECase _ arms dflt) (mf-pres-expr dflt (fx+ depth 1) pv (mf-pres-case arms (fx+ depth 1) pv acc)))
+           ((fe/MEMatch _ arms) (mf-pres-match arms (fx+ depth 1) pv acc))
+           ((fe/MEProgn es)
+            (if (null es)
+              (make-presacc 14 (presacc-bnd acc) (presacc-used acc) (presacc-deps acc))
+              (mf-pres-expr (mf-last-expr es) (fx+ depth 1) pv acc)))
+           ((fe/MEVar nm)
+            (if (has (presacc-bnd acc) nm)
+              (make-presacc m0 (presacc-bnd acc) (put (presacc-used acc) nm t) (presacc-deps acc))
+              (make-presacc 14 (presacc-bnd acc) (presacc-used acc) (presacc-deps acc))))
+           ((fe/MECall _ fidx _ _ _)
+            (if (or (fx< fidx 0) (fx>= fidx (u8-vec-len pv)))
+              (make-presacc 14 (presacc-bnd acc) (presacc-used acc) (presacc-deps acc))
+              (make-presacc (fxor m0 (u8-vec-ref pv fidx)) (presacc-bnd acc)
+                            (presacc-used acc) (cons fidx (presacc-deps acc)))))
+           (_ (make-presacc 14 (presacc-bnd acc) (presacc-used acc) (presacc-deps acc))))))))
+
+  ;; Propagate 3-bit presentation masks backward over reverse-caller edges in O(V + E).
+  (def- mf-pres-bfs ((cs (list i64)) (add-m i64) (todo (list i64)) (rev (vec (list i64))) (pv !u8-vec)) -> !u8-vec
+    (cond
+      ((not (null cs))
+       (let ((c (car cs)))
+         (if (and (fx>= c 0) (fx< c (u8-vec-len pv)))
+           (let* ((old (u8-vec-ref pv c)) (nw (fxor old add-m)))
+             (if (fx= nw old)
+               (mf-pres-bfs (cdr cs) add-m todo rev pv)
+               (mf-pres-bfs (cdr cs) add-m (cons c todo) rev (u8-vec-set pv c nw))))
+           (mf-pres-bfs (cdr cs) add-m todo rev pv))))
+      ((null todo) pv)
+      (t
+       (let* ((u (car todo))
+              (um (if (and (fx>= u 0) (fx< u (u8-vec-len pv))) (u8-vec-ref pv u) 0))
+              (nbrs (if (and (fx>= u 0) (fx< u (len rev))) (at rev u) nil)))
+         (mf-pres-bfs nbrs um (cdr todo) rev pv)))))
+
+  ;; Scan each MirFn once to seed 3-bit presentation masks and reverse-caller edges, then propagate.
+  (def- mf-pres-build ((fns (list fe/MirFn)) (pv !u8-vec) (rev (!vec (list i64))) (todo (list i64))) -> !u8-vec
+    (if (null fns) (mf-pres-bfs nil 0 todo rev pv)
+      (let* ((fn (car fns)) (idx (fe/mirfn-fn-idx fn)))
+        (if (or (fx< idx 0) (fx>= idx (u8-vec-len pv)))
+          (mf-pres-build (cdr fns) pv rev todo)
+          (let* ((r (mf-pres-expr (fe/mirfn-body fn) 0 pv (make-presacc 0 (map) (map) nil)))
+                 (rm (presacc-mask r))
+                 (old (u8-vec-ref pv idx))
+                 (nw (fxor old rm))
+                 (td1 (if (fx= nw 0) todo (cons idx todo))))
+            (if (fx= nw old)
+              (mf-pres-build (cdr fns) pv (mf-add-rev (presacc-deps r) idx rev) td1)
+              (mf-pres-build (cdr fns) (u8-vec-set pv idx nw) (mf-add-rev (presacc-deps r) idx rev) td1)))))))
+
+  ;; Clear entries for fns present in MirMod to 0 inside an initialized conservative !u8-vec.
+  (def- mf-clear-fns-u8 ((fns (list fe/MirFn)) (v !u8-vec)) -> !u8-vec
+    (if (null fns) v
+      (let ((idx (fe/mirfn-fn-idx (car fns))))
+        (mf-clear-fns-u8 (cdr fns)
+                         (if (or (fx< idx 0) (fx>= idx (u8-vec-len v))) v (u8-vec-set v idx 0))))))
+
+  ;; Find MirFn by fn-idx in fns, returning nil if absent.
+  (def- mf-find-fn-opt ((fns (list fe/MirFn)) (idx i64)) -> (? fe/MirFn)
+    (cond
+      ((null fns) nil)
+      ((fx= (fe/mirfn-fn-idx (car fns)) idx) (car fns))
+      (t (mf-find-fn-opt (cdr fns) idx))))
+
+  ;; True iff entry-migrate is absent and entry-update is syntactically the pure identity (cons s nil).
+  (def- mf-is-noop-update? ((m fe/MirMod)) -> bool
+    (let ((mig (fe/mirmod-entry-migrate m)))
+      (if (and (fx>= mig 0) (not (fx= mig 65535)))
+        nil
+        (let ((ufn (mf-find-fn-opt (fe/mirmod-fns m) (fe/mirmod-entry-update m))))
+          (if (null ufn)
+            nil
+            (let ((ps (fe/mirfn-params ufn)))
+              (if (not (fx= (len ps) 2))
+                nil
+                (let ((s-nm (fe/mirparam-name (car ps))))
+                  (match (fe/mirfn-body ufn)
+                    ((fe/MEPrim op args)
+                     (if (and (equal op "cons") (fx= (len args) 2))
+                       (match (car args)
+                         ((fe/MEVar vnm)
+                          (if (equal vnm s-nm)
+                            (match (car (cdr args))
+                              ((fe/MENil) t)
+                              (_ nil))
+                            nil))
+                         (_ nil))
+                       nil))
+                    (_ nil))))))))))
+
+  ;; Analyze a validated MirMod and return its sound conservative MirFeatures descriptor in O(N + V + E).
+  (def analyze-mir-features ((m fe/MirMod)) -> MirFeatures
+    (let* ((fns (fe/mirmod-fns m))
+           (mx (mf-max-fn-idx fns 0)))
+      (if (fx> mx 4096)
+        (mf-all-features)
+        (let* ((sz (fx+ mx 1))
+               ((fv0 !u8-vec) (mf-clear-fns-u8 fns (u8-vec-make sz 1)))
+               (flow-v (mf-flow-build fns fv0 (vec-make sz nil) nil))
+               (base (mf-walk-fns fns flow-v (make-mirfeatures 0 0 0 0 0 nil nil t)))
+               (vidx (fe/mirmod-entry-view m))
+               ((pv0 !u8-vec) (mf-clear-fns-u8 fns (u8-vec-make sz 14)))
+               (pres-v (mf-pres-build fns pv0 (vec-make sz nil) nil))
+               (pmask (if (or (fx< vidx 0) (fx>= vidx (u8-vec-len pres-v))) 14 (u8-vec-ref pres-v vidx)))
+               (noop-u (mf-is-noop-update? m)))
+          (make-mirfeatures (mirfeatures-vnode-mask base) (mirfeatures-event-mask base)
+                            (mirfeatures-btn-ev-mask base) (mirfeatures-prop-mask base)
+                            pmask (mirfeatures-has-flow base) (mirfeatures-has-scroll-jump base)
+                            noop-u)))))
+
+  ;; True iff VNode kind k (0..12) is reachable in mf.
+  (def mf-has-vnode? ((mf MirFeatures) (k i64)) -> bool
+    (not (fx= (fxand (mirfeatures-vnode-mask mf) (fxshl 1 k)) 0)))
+
+  ;; True iff event binding kind k (0..30) is reachable in mf.
+  (def mf-has-event? ((mf MirFeatures) (k i64)) -> bool
+    (let ((em (mirfeatures-event-mask mf)))
+      (or (fx< em 0) (not (fx= (fxand em (fxshl 1 k)) 0)))))
+
+  ;; True iff event binding kind k (0..30) is reachable specifically on a Button (kind=5) node.
+  (def mf-has-btn-event? ((mf MirFeatures) (k i64)) -> bool
+    (let ((bm (mirfeatures-btn-ev-mask mf)))
+      (or (fx< bm 0) (not (fx= (fxand bm (fxshl 1 k)) 0)))))
+
+  ;; True iff a Button node can bind DoubleTap (17) or LongPress (3).
+  (def mf-has-dt-btn? ((mf MirFeatures)) -> bool
+    (and (mf-has-vnode? mf (p/AM-VIEW-BUTTON))
+         (or (mf-has-btn-event? mf (p/AM-EV-DOUBLE-TAP))
+             (mf-has-btn-event? mf (p/AM-EV-LONG-PRESS)))))
+
+  ;; True iff scalar prop bit k (1..32) or a11y/testId bit (33) is reachable in mf.
+  (def mf-has-prop? ((mf MirFeatures) (k i64)) -> bool
+    (let ((pm (mirfeatures-prop-mask mf)))
+      (or (fx< pm 0) (not (fx= (fxand pm (fxshl 1 k)) 0)))))
+
+  ;; True iff AM-PROP-NAV-TRANSITION (21) is reachable in mf.
+  (def mirfeatures-has-nav-trans ((mf MirFeatures)) -> bool
+    (mf-has-prop? mf (p/AM-PROP-NAV-TRANSITION)))
+
+  ;; True iff background, corner radius, border, or clip props (1, 5, 6, 12) are reachable in mf.
+  (def mf-has-bg-style? ((mf MirFeatures)) -> bool
+    (or (mf-has-prop? mf (p/AM-PROP-BG-RGBA))
+        (mf-has-prop? mf (p/AM-PROP-RADIUS-Q4))
+        (mf-has-prop? mf (p/AM-PROP-BORDER-W-Q4))
+        (mf-has-prop? mf (p/AM-PROP-CLIP))))
+
+  ;; True iff opacity or transform props (8, 23, 24, 25, 26) are reachable in mf.
+  (def mf-has-transform? ((mf MirFeatures)) -> bool
+    (or (mf-has-prop? mf (p/AM-PROP-OPACITY-Q8))
+        (mf-has-prop? mf (p/AM-PROP-SCALE-Q8))
+        (mf-has-prop? mf (p/AM-PROP-TRANSLATE-X-Q4))
+        (mf-has-prop? mf (p/AM-PROP-TRANSLATE-Y-Q4))
+        (mf-has-prop? mf (p/AM-PROP-ROTATE-Q4))))
+
+  ;; True iff accessibility or testId props (22, 103..105) are reachable in mf.
+  (def mf-has-a11y? ((mf MirFeatures)) -> bool
+    (or (mf-has-prop? mf (p/AM-PROP-A11Y-TRAITS))
+        (mf-has-prop? mf 33)))
+
+  ;; True iff OverlayBox / OverlayLayout (BOX=0 or ZSTACK=3) is reachable in mf.
+  (def mf-has-overlay? ((mf MirFeatures)) -> bool
+    (or (mf-has-vnode? mf (p/AM-VIEW-BOX)) (mf-has-vnode? mf (p/AM-VIEW-ZSTACK))))
+
+  ;; True iff FlexBox / FlexLayout (VSTACK=1, HSTACK=2, or SCROLL_VIEW=8) is reachable in mf.
+  (def mf-has-flex? ((mf MirFeatures)) -> bool
+    (or (mf-has-vnode? mf (p/AM-VIEW-VSTACK))
+        (mf-has-vnode? mf (p/AM-VIEW-HSTACK))
+        (mf-has-vnode? mf (p/AM-VIEW-SCROLL-VIEW))))
+
+  ;; True iff FlowBox / FlowLayout (flex container + non-zero wrap flags) is reachable in mf.
+  (def mf-has-flow? ((mf MirFeatures)) -> bool
+    (and (or (mf-has-vnode? mf (p/AM-VIEW-VSTACK)) (mf-has-vnode? mf (p/AM-VIEW-HSTACK)))
+         (mirfeatures-has-flow mf)))
+
+  ;; True iff any pointer gesture binding (TAP=2, LONG_PRESS=3, SWIPE=11, PINCH=15, PAN=16, DOUBLE_TAP=17) is reachable.
+  (def mf-has-gestures? ((mf MirFeatures)) -> bool
+    (not (fx= (mf-gesture-mask mf) 0)))
+
+  ;; Bitmask of reachable pointer gesture event kinds (bits 2, 3, 11, 15, 16, 17; max 231436).
+  (def mf-gesture-mask ((mf MirFeatures)) -> i64
+    (let ((em (mirfeatures-event-mask mf)))
+      (if (fx< em 0) 231436 (fxand em 231436))))
+
+  ;; True iff SlidePaneHost (presentation stack or AM-PROP-NAV-TRANSITION=21 on a container 0..3) is reachable.
+  (def mf-has-slide-pane? ((mf MirFeatures)) -> bool
+    (or (mf-has-pres-kind? mf 1)
+        (and (or (mf-has-overlay? mf) (mf-has-vnode? mf (p/AM-VIEW-VSTACK)) (mf-has-vnode? mf (p/AM-VIEW-HSTACK)))
+             (mirfeatures-has-nav-trans mf))))
+
+  ;; True iff mf is a pure-display noop-update app eligible for the lean Store/StateHolder fast path.
+  (def mf-can-noop-fast? ((mf MirFeatures)) -> bool
+    (and (mirfeatures-has-noop-update mf)
+         (not (mirfeatures-has-present mf))
+         (not (mirfeatures-has-scroll-jump mf))
+         (not (mf-has-gestures? mf))
+         (not (mf-has-vnode? mf (p/AM-VIEW-BUTTON)))
+         (not (mf-has-vnode? mf (p/AM-VIEW-TEXT-FIELD)))
+         (not (mf-has-vnode? mf (p/AM-VIEW-IMAGE)))
+         (not (mf-has-vnode? mf (p/AM-VIEW-SCROLL-VIEW)))
+         (not (mf-has-vnode? mf (p/AM-VIEW-TOGGLE)))
+         (not (mf-has-vnode? mf (p/AM-VIEW-NATIVE)))
+         (not (mf-has-event? mf (p/AM-EV-REFRESH)))
+         (not (mf-has-slide-pane? mf))))
+
+  ;; Pack the 14 runtime-gated renderer capability flags for fail-closed custom-hook validation.
+  (def mf-feature-flags ((mf MirFeatures)) -> i64
+    (fxor (if (mirfeatures-has-present mf) 1 0)
+      (fxor (if (mf-has-flow? mf) 2 0)
+        (fxor (if (mf-has-gestures? mf) 4 0)
+          (fxor (if (mf-has-dt-btn? mf) 8 0)
+            (fxor (if (mf-has-event? mf (p/AM-EV-REFRESH)) 16 0)
+              (fxor (if (mf-has-bg-style? mf) 32 0)
+                (fxor (if (mf-has-transform? mf) 64 0)
+                  (fxor (if (mf-has-a11y? mf) 128 0)
+                    (fxor (if (mf-has-slide-pane? mf) 256 0)
+                      (fxor (if (mirfeatures-has-scroll-jump mf) 512 0)
+                        (fxor (if (mf-has-pres-kind? mf 1) 1024 0)
+                          (fxor (if (mf-has-pres-kind? mf 2) 2048 0)
+                            (fxor (if (mf-has-pres-kind? mf 3) 4096 0)
+                              (if (mirfeatures-has-noop-update mf) 8192 0))))))))))))))))
