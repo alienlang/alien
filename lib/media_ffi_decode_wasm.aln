@@ -47,11 +47,18 @@
        (or (fx<= (fx+ p1 n1) p2)
            (fx<= (fx+ p2 n2) p1))))
 
-;; Zeroes all 24 bytes of a validated meta_ptr buffer.
-(def- zero-meta! ((meta-ptr int)) -> i64 !ffi
-  (let ((z (u8-vec-make 24 0)))
-    (ffi-write-bytes meta-ptr 24 z)
-    0))
+;; Zeroes 24-byte meta_ptr, records error msg, and returns rc.
+(def- fail-meta! ((meta-ptr int) (rc i64) (msg str)) -> i64 !ffi
+  (ffi-write-bytes meta-ptr 24 (u8-vec-make 24 0))
+  (set-err rc msg))
+
+;; Decodes a 64-bit LE word at off into (values val ok?) requiring (hi & hi-mask) == 0.
+(def- read-u64-masked ((raw str) (off i64) (hi-mask i64)) -> (values i64 bool)
+  (let ((lo (bytes-u32-at raw off))
+        (hi (bytes-u32-at raw (fx+ off 4))))
+    (if (fx= (fxand hi hi-mask) 0)
+      (values (fxor lo (fxshl hi 32)) t)
+      (values 0 nil))))
 
 ;; Writes 6x u32 LE metadata words into a validated 24-byte meta_ptr buffer.
 (def- write-meta! ((meta-ptr int) (w0 i64) (w1 i64) (w2 i64) (w3 i64) (w4 i64) (w5 i64)) -> i64 !ffi
@@ -79,22 +86,6 @@
      -3)
     (t -4)))
 
-;; Decodes a 64-bit LE word at off into (values val ok?) requiring val <= 2^60 - 1.
-(def- read-u60-le ((raw str) (off i64)) -> (values i64 bool)
-  (let* ((lo (bytes-u32-at raw off))
-         (hi (bytes-u32-at raw (fx+ off 4))))
-    (if (fx= (fxand hi 4026531840) 0)
-      (values (fxor lo (fxshl hi 32)) t)
-      (values 0 nil))))
-
-;; Decodes a 64-bit LE word at off into (values val ok?) requiring val <= UINT32_MAX.
-(def- read-u32w-le ((raw str) (off i64)) -> (values i64 bool)
-  (let* ((lo (bytes-u32-at raw off))
-         (hi (bytes-u32-at raw (fx+ off 4))))
-    (if (fx= hi 0)
-      (values lo t)
-      (values 0 nil))))
-
 ;; Decoded 56-byte wire limits struct.
 (struct WireLimits
   (mw i64)
@@ -108,12 +99,12 @@
 
 ;; Parses and strictly validates the 56-byte (7x u64 LE) limits_ptr wire layout.
 (def- parse-wire-limits ((raw str)) -> (res/Result WireLimits str)
-  (bind (mw ok0) (read-u32w-le raw 0)
-    (bind (mh ok1) (read-u32w-le raw 8)
-      (bind (mpx ok2) (read-u60-le raw 16)
-        (bind (mb ok3) (read-u60-le raw 24)
-          (bind (mfr ok4) (read-u32w-le raw 32)
-            (bind (minb ok5) (read-u32w-le raw 40)
+  (bind (mw ok0) (read-u64-masked raw 0 4294967295)
+    (bind (mh ok1) (read-u64-masked raw 8 4294967295)
+      (bind (mpx ok2) (read-u64-masked raw 16 4026531840)
+        (bind (mb ok3) (read-u64-masked raw 24 4026531840)
+          (bind (mfr ok4) (read-u64-masked raw 32 4294967295)
+            (bind (minb ok5) (read-u64-masked raw 40 4294967295)
               (let ((f-lo (bytes-u32-at raw 48))
                     (moutb (bytes-u32-at raw 52)))
                 (cond
@@ -169,7 +160,7 @@
 (def- decode-run ((in-ptr int) (in-n i64) (wl WireLimits) (out-ptr int) (out-cap i64) (meta-ptr int)) -> i64 !ffi
   (let ((eff-in (if (fx< (wirelimits-minb wl) 67108864) (wirelimits-minb wl) 67108864)))
     (if (fx> in-n eff-in)
-      (progn (zero-meta! meta-ptr) (set-err -3 "amm: input exceeds effective max_input_bytes"))
+      (fail-meta! meta-ptr -3 "amm: input exceeds effective max_input_bytes")
       (let* ((data (ffi-read-str in-ptr in-n))
              (flim (mf/frame-limits (wirelimits-mw wl) (wirelimits-mh wl)
                                     (wirelimits-mpx wl) (wirelimits-mb wl)))
@@ -179,14 +170,13 @@
                      (wirelimits-mfr wl)))
              (omode (if (wirelimits-auto-orient wl) 'all 'none)))
         (match (mdc/decode-image-raster-limits-only-opts data mlim omode t)
-          ((res/Err e)
-           (progn (zero-meta! meta-ptr) (set-err (classify-decode-err e) e)))
+          ((res/Err e) (fail-meta! meta-ptr (classify-decode-err e) e))
           ((res/Ok dm)
            (let* ((fr (mdc/decodedmedia-frame dm))
                   (buf (mf/frame-buffer fr 0))
                   (blen (u8-vec-len buf)))
              (if (fx> blen out-cap)
-               (progn (zero-meta! meta-ptr) (set-err -3 "amm: decoded raster exceeds out_cap"))
+               (fail-meta! meta-ptr -3 "amm: decoded raster exceeds out_cap")
                (bind (ch pfmt) (frame-fmt-codes (mf/frame-format fr))
                  (let* ((ori (mdc/decodedmedia-orientation dm))
                         (app (if (mdc/decodedmedia-orientation-applied dm) 1 0))
@@ -217,7 +207,7 @@
       (check-span-live! meta-ptr 24)
       (let ((lraw (ffi-read-str limits-ptr 56)))
         (match (parse-wire-limits lraw)
-          ((res/Err e) (progn (zero-meta! meta-ptr) (set-err -1 e)))
+          ((res/Err e) (fail-meta! meta-ptr -1 e))
           ((res/Ok wl) (decode-run in-ptr in-n wl out-ptr ocap meta-ptr)))))))
 
 ;; Returns UTF-8 byte length of last diagnostic string.
