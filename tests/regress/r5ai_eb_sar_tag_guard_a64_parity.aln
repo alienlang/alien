@@ -1,0 +1,177 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Cross-target regression for AIR-L r5ai entry-block l.sar hoisting:
+;; hoisting (l.sar v 3) into entry block b0 must only target (fix)-proven (l.val.bits p) defs
+;; and splice each hoisted shift immediately after v's defining instruction rather than appending
+;; at the end of b0 after trailing tag-0 guards (l.and + l.eq + br), preserving AArch64
+;; tst-bm+bcond fusion and GC-root verification (alien-ir-verify --arch aarch64).
+
+;; Prevent inlining of a runtime integer producer so callers unpack an unchecked val for pos.
+(def- dyn-unpack ((p list) (k i64))
+  (if (fx<= k 0) (car p) (dyn-unpack (cdr p) (fx- k 1))))
+
+;; Helper taking a checked string and returning a pair so dec-len-slice keeps end live across sub.
+(def- slow-len-decode ((buf str) (pos i64)) -> vec
+  (if (fx>= pos (len buf))
+    (vec 'err "eof")
+    (vec 'ok (cons (fxand (byte buf pos) 127) (fx+ pos 1)))))
+
+;; Pattern A: n is (fix)-proven by all callers, pos is unchecked at entry (runtime tag-0 guard in b0),
+;; and end = pos + 1 + b0 stays live across sub.
+(def- dec-len-slice ((buf str) (n i64) (pos i64) (fnum i64) (wtype i64)) -> vec
+  (cond
+    ((fx= wtype 0)
+     (if (fx>= pos n)
+       (vec 'err "eof0")
+       (let ((b0 (byte buf pos)))
+         (if (fx< b0 128)
+           (vec 'ok (vec fnum 0 b0) (fx+ pos 1))
+           (let ((p1 (fx+ pos 1)))
+             (if (fx>= p1 n)
+               (vec 'err "eof1")
+               (let ((b1 (byte buf p1)))
+                 (if (fx< b1 128)
+                   (vec 'ok (vec fnum 0 (fxor (fxand b0 127) (fxshl b1 7))) (fx+ pos 2))
+                   (let ((r (slow-len-decode buf pos)))
+                     (if (eq (vec-ref r 0) 'ok)
+                       (let ((pr (vec-ref r 1)))
+                         (vec 'ok (vec fnum 0 (car pr)) (cdr pr)))
+                       r))))))))))
+    ((fx= wtype 2)
+     (if (fx>= pos n)
+       (vec 'err "eof2")
+       (let ((b0 (byte buf pos)))
+         (if (fx< b0 128)
+           (let* ((start (fx+ pos 1))
+                  (end (fx+ start b0)))
+             (if (fx> end n)
+               (vec 'err "trunc")
+               (vec 'ok (vec fnum 2 (sub buf start end)) end)))
+           (let ((r (slow-len-decode buf pos)))
+             (if (eq (vec-ref r 0) 'ok)
+               (let* ((pr (vec-ref r 1))
+                      (ln (car pr))
+                      (start (cdr pr))
+                      (end (fx+ start ln)))
+                 (if (fx> end n)
+                   (vec 'err "trunc")
+                   (vec 'ok (vec fnum 2 (sub buf start end)) end)))
+               r))))))
+    ((fx= wtype 5)
+     (if (or (fx< pos 0) (fx> (fx+ pos 4) n))
+       (vec 'err "eof5")
+       (vec 'ok (vec fnum 5 (byte buf pos)) (fx+ pos 4))))
+    (t (vec 'err "wire"))))
+
+;; Pattern B: private (fix)-param loop called from a helper with an unchecked pos parameter
+;; whose entry block tests pos's fixnum tag.
+(def- varint-loop ((s str) (pos i64) (end i64) (acc i64) (shift i64)) -> vec
+  (if (fx>= pos end)
+    (vec 'err "eof")
+    (let* ((b (byte s pos))
+           (low7 (fxand b 127)))
+      (if (or (fx> shift 28) (and (fx= shift 28) (fx> low7 7)))
+        (vec 'err "ovf")
+        (let ((nacc (fx+ acc (fxshl low7 shift))))
+          (cond
+            ((fx> nacc 2147483647) (vec 'err "big"))
+            ((fx= (fxand b 128) 0) (vec 'ok nacc (fx+ pos 1)))
+            (t (varint-loop s (fx+ pos 1) end nacc (fx+ shift 7)))))))))
+
+(def- varint-from ((s str) (pos i64) (bits i64)) -> vec
+  (let ((end (len s)))
+    (cond
+      ((or (fx< pos 0) (fx>= pos end)) (vec 'err "oob"))
+      ((or (fx< bits 1) (fx> bits 8)) (vec 'err "bits"))
+      (t
+       (let* ((max-p (fx- (fxshl 1 bits) 1))
+              (v (fxand (byte s pos) max-p)))
+         (if (fx< v max-p)
+           (vec 'ok v (fx+ pos 1))
+           (varint-loop s (fx+ pos 1) end v 0)))))))
+
+(def- dec-varint-at ((s str) (pos i64) (max-len i64)) -> vec
+  (let ((n (len s)))
+    (if (or (fx>= pos n) (fx< max-len 0))
+      (vec 'err "eof")
+      (let* ((b0 (byte s pos))
+             (huff (fxand b0 128))
+             (r (varint-from s pos 7)))
+        (if (eq (vec-ref r 0) 'ok)
+          (let* ((vlen (vec-ref r 1))
+                 (start (vec-ref r 2))
+                 (end (fx+ start vlen)))
+            (if (or (fx> vlen max-len) (fx> end n))
+              (vec 'err "trunc")
+              (vec 'ok huff (sub s start end) end)))
+          r)))))
+
+;; Pattern C: self-tail-recursive loop where n is (fix)-proven by all callers and untagged in
+;; multiple hot blocks while pos is unchecked at entry (tag-0 guard in b0).
+(def- hoist-fix-with-unchecked-pos ((buf str) (n i64) (pos i64) (mode i64) (acc i64)) -> vec
+  (cond
+    ((or (fx< pos 0) (fx>= pos n)) (vec 'ok (sub buf 0 1) acc))
+    ((fx= mode 0)
+     (let* ((bn (byte buf n))
+            (b0 (byte buf pos))
+            (start (fx+ pos 1))
+            (end (fx+ start (fxand (fx+ bn b0) 3))))
+       (if (fx> end n)
+         (vec 'ok (sub buf 0 1) acc)
+         (vec 'ok (sub buf start end) (fx+ acc end)))))
+    ((fx= mode 1)
+     (let* ((bn (byte buf n))
+            (b0 (byte buf pos))
+            (b1 (byte buf (fx- n 2)))
+            (start (fx+ pos 1))
+            (end (fx+ start (fxand (fx+ bn (fx+ b0 b1)) 3))))
+       (if (fx> end n)
+         (hoist-fix-with-unchecked-pos buf n (fx+ pos 1) 0 (fx+ acc b0))
+         (vec 'ok (sub buf start end) (fx+ acc end)))))
+    (t
+     (let* ((bn (byte buf n))
+            (end (fx+ pos (fxand bn 3))))
+       (if (fx> end n)
+         (vec 'err "oob2")
+         (vec 'ok (sub buf pos end) (fx+ acc end)))))))
+
+;; Pattern D: self-tail-recursive loop whose entry block checks an unchecked lim tag-0 guard
+;; before entering the loop header.
+(def- scan-guarded ((buf str) (pos i64) (lim i64) (acc i64)) -> i64
+  (if (fx>= pos lim)
+    acc
+    (scan-guarded buf (fx+ pos 1) lim (fx+ acc (byte buf pos)))))
+
+;; Stress loop exercising all 4 patterns under --gc-size 65536 across x86-64 and AArch64.
+(def- stress-loop ((buf str) (vbuf str) (ps list) (i i64) (acc i64)) -> i64
+  (if (fx>= i 500)
+    acc
+    (let* ((n (len buf))
+           (p0 (dyn-unpack ps (fxand i 3)))
+           (p1 (dyn-unpack ps 0))
+           (l0 (dyn-unpack ps (fx+ 5 (fxand i 1))))
+           (r0 (dec-len-slice buf n p0 1 2))
+           (r1 (dec-len-slice buf n p0 1 0))
+           (r2 (dec-varint-at vbuf p1 16))
+           (r3 (hoist-fix-with-unchecked-pos buf (fx- n 1) p0 (fxand i 1) 0))
+           (r4 (scan-guarded buf 0 l0 0))
+           (s0 (if (eq (vec-ref r0 0) 'ok) (fx+ (len (vec-ref (vec-ref r0 1) 2)) (vec-ref r0 2)) -1))
+           (s1 (if (eq (vec-ref r1 0) 'ok) (vec-ref r1 2) -1))
+           (s2 (if (eq (vec-ref r2 0) 'ok) (fx+ (len (vec-ref r2 2)) (vec-ref r2 3)) -1))
+           (s3 (if (eq (vec-ref r3 0) 'ok) (fx+ (len (vec-ref r3 1)) (vec-ref r3 2)) -1)))
+      (stress-loop buf vbuf ps (fx+ i 1) (fx+ acc (fx+ s0 (fx+ s1 (fx+ s2 (fx+ s3 r4)))))))))
+
+(def main () -> i64 (!io !try)
+  (let* ((buf "\x03abc\x02de\x01f\x02gh")
+         (vbuf "\x03abc\x02de")
+         (ps (list 0 1 2 3 "bad" 8 10))
+         (tot (stress-loop buf vbuf ps 0 0))
+         (e1 (xa-try (lambda () (dec-len-slice buf (len buf) (dyn-unpack ps 4) 1 2))))
+         (e2 (xa-try (lambda () (dec-varint-at vbuf (dyn-unpack ps 4) 16))))
+         (e3 (xa-try (lambda () (hoist-fix-with-unchecked-pos buf (fx- (len buf) 1) (dyn-unpack ps 4) 1 0))))
+         (e4 (xa-try (lambda () (scan-guarded buf 0 (dyn-unpack ps 4) 0))))
+         (t1 (if (eq (vec-ref e1 0) 'err) 1 0))
+         (t2 (if (eq (vec-ref e2 0) 'err) 1 0))
+         (t3 (if (eq (vec-ref e3 0) 'err) 1 0))
+         (t4 (if (eq (vec-ref e4 0) 'err) 1 0)))
+    (print (cat "tot=" (str tot) " traps=" (str t1) "," (str t2) "," (str t3) "," (str t4)))
+    0))
