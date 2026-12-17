@@ -2320,3 +2320,345 @@
          (rt-fb-sha (xa-m4b-sha256-hex rt-fb-bytes)))
     (list rt-fb-objs rtdsz rt-bss-size rt-bss-lbls core-roots err-roots fpre-names reenc
           rt-fb-sha stub-pin rt-reenc init-pin)))
+
+;;; ----------------------------------------------------------------------------
+;;; Mixed Closed-World Multi-Value (`val`/`i64`/`f64`) Unboxing & Fact Helpers
+;;; ----------------------------------------------------------------------------
+
+;; Record every `"i64"` destination of `dsts` into proven-`i64` set `acc` for `raw-mv` lane verification.
+(def xa-air-w13b-add-i64-dsts (dsts acc)
+  (if (null dsts) acc
+    (let ((d (car dsts)))
+      (xa-air-w13b-add-i64-dsts (cdr dsts) (if (equal (str (xa-air-v-param-type d)) "i64") (put acc (xa-air-v-dst-name d) t) acc)))))
+
+;; Seed `fit61-m` for `"i64"` destinations marked in `(attr fix61 <mask>)` on a `call` instruction.
+(def- xa-air-opt-l-sr-fix61-loop (dsts j mask fit61-m)
+  (if (null dsts) fit61-m
+    (let* ((d (car dsts))
+           (hit (and (not (fx= (fxand mask (fxshl 1 j)) 0)) (equal (str (xa-air-v-param-type d)) "i64"))))
+      (xa-air-opt-l-sr-fix61-loop (cdr dsts) (fx+ j 1) mask (if hit (put fit61-m (xa-air-v-dst-name d) t) fit61-m)))))
+
+;; Return updated `fit61-m` when `attrs` carries a nonzero `(attr fix61 <mask>)`, else `fit61-m` unchanged.
+(def xa-air-opt-l-sr-call-fix61 (dsts attrs fit61-m)
+  (let ((fa (xa-air-v-get-attr attrs "fix61")))
+    (if (and (pairp fa) (numberp (cdr fa)) (fx> (cdr fa) 0)) (xa-air-opt-l-sr-fix61-loop dsts 0 (cdr fa) fit61-m) fit61-m)))
+
+;; Unbox a proven-fixnum operand `op` into a raw 61-bit `i64` return lane `(lane-op insts-rev taken)`.
+(def xa-air-ipa-unbox-i64-lane (op src vt taken acc)
+  (if (and (eq (xa-air-v-op-tag op) 'imm-i) (xa-air-l-fixnum-fits (xa-air-v-op-arg1 op))) (list op acc taken)
+    (let* ((f1 (xa-air-ipa-fresh "ipa_ib" vt taken)) (f2 (xa-air-ipa-fresh "ipa_iu" vt (cdr f1)))
+           (b-ins (xa-air-mk-inst (list (list (car f1) "i64")) "l.val.bits" (list op) nil src nil))
+           (u-ins (xa-air-mk-inst (list (list (car f2) "i64")) "l.sar" (list (list 'var (car f1)) (list 'imm-i 3)) nil src nil)))
+      (list (list 'var (car f2)) (cons u-ins (cons b-ins acc)) (cdr f2)))))
+
+;; Allocate a fresh `i64` call dst and emit tag-0 `l.shl` + `l.fix.word` re-boxing onto `acc` for `orig-dst`.
+(def xa-air-ipa-box-i64-dst (orig-dst src used cnt nd acc)
+  (let* ((f1 (xa-air-opt-fresh-var "ipa_i" cnt used)) (u1 (put used (car f1) t))
+         (f2 (xa-air-opt-fresh-var "ipa_s" (cdr f1) u1)) (u2 (put u1 (car f2) t))
+         (sh-ins (xa-air-mk-inst (list (list (car f2) "i64")) "l.shl" (list (list 'var (car f1)) (list 'imm-i 3)) nil src nil))
+         (bx-ins (xa-air-mk-inst (list (list (xa-air-v-dst-name orig-dst) "val")) "l.fix.word"
+                   (list (list 'var (car f2))) (list "fix") src (list (list "tag0" t)))))
+    (list (cons (list (car f1) "i64") nd) (cons bx-ins (cons sh-ins acc)) u2 (cdr f2))))
+
+;; Bitmask of `'i64` slot indices in `cls`.
+(def xa-air-rmv-fix61-mask (cls j acc)
+  (cond ((null cls) acc) ((eq (car cls) 'i64) (xa-air-rmv-fix61-mask (cdr cls) (fx+ j 1) (fxor acc (fxshl 1 j))))
+        (t (xa-air-rmv-fix61-mask (cdr cls) (fx+ j 1) acc))))
+
+;; True when operand `op` is locally proven 61-bit fixnum under `vt`, `blocks`, and block-param set `bfix`.
+(def- xa-air-rmv-op-fix-p (op vt blocks bfix)
+  (let ((tag (xa-air-v-op-tag op)))
+    (cond
+      ((eq tag 'imm-i) (let ((v (xa-air-v-op-arg1 op))) (and (numberp v) (not (f64p v)) (xa-air-l-fixnum-fits v))))
+      ((eq tag 'var)
+       (let ((vn (xa-air-v-op-arg1 op)))
+         (or (has bfix vn) (xa-air-opt-h-facts-satisfy-p (xa-air-v-val-facts vn vt) "fix")
+             (let ((ins (xa-air-ipa-def-inst vn vt blocks)))
+               (and (not (null ins)) (let ((ds (xa-air-inst-dsts ins)) (iop (str (xa-air-inst-op ins))))
+                                       (and (pairp ds) (null (cdr ds))
+                                            (or (equal iop "l.fix.word")
+                                                (equal (xa-air-opt-h-def-proven-fact iop (xa-air-inst-args ins)) "fix")))))))))
+      (t nil))))
+
+;; Seed optimistic `bfix` for reachable non-handler `val` block params (`entry` params only when `(fix)`).
+(def- xa-air-rmv-seed-bfix (blocks b nb ps reach inc vt acc)
+  (cond
+    ((pairp ps)
+     (let* ((p (car ps)) (nm (xa-air-v-param-name p))
+            (ok (and (equal (str (xa-air-v-param-type p)) "val")
+                     (or (not (fx= b 0)) (xa-air-opt-h-facts-satisfy-p (xa-air-v-val-facts nm vt) "fix")))))
+       (xa-air-rmv-seed-bfix blocks b nb (cdr ps) reach inc vt (if ok (put acc nm t) acc))))
+    ((fx>= (fx+ b 1) nb) acc)
+    (t
+     (let* ((b1 (fx+ b 1)) (blk (vec-ref blocks b1))
+            (ok-b (and (has reach b1) (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler"))
+                       (pairp (get inc (xa-air-blk-name blk))))))
+       (xa-air-rmv-seed-bfix blocks b1 nb (if ok-b (xa-air-blk-params blk) nil) reach inc vt acc)))))
+
+;; True when every reachable incoming edge in `es` passes a proven-fixnum operand at param index `pi`.
+(def- xa-air-rmv-edges-fix-p (es pi reach vt blocks bfix)
+  (if (null es) t
+    (let* ((e (car es)) (sb (nth 0 e)))
+      (cond
+        ((fx< sb 0) nil) ((not (has reach sb)) (xa-air-rmv-edges-fix-p (cdr es) pi reach vt blocks bfix))
+        (t (let ((args (nth 2 e)))
+             (if (and (pairp args) (fx< pi (xa-list-len args)) (xa-air-rmv-op-fix-p (nth pi args) vt blocks bfix))
+               (xa-air-rmv-edges-fix-p (cdr es) pi reach vt blocks bfix) nil)))))))
+
+;; One GFP pruning pass over non-entry reachable block parameters for `bfix`.
+(def- xa-air-rmv-bfix-pass (blocks b nb ps pi es reach inc vt bfix chg)
+  (cond
+    ((pairp ps)
+     (let ((nm (xa-air-v-param-name (car ps))))
+       (if (or (not (has bfix nm)) (xa-air-opt-h-facts-satisfy-p (xa-air-v-val-facts nm vt) "fix")
+               (xa-air-rmv-edges-fix-p es pi reach vt blocks bfix))
+         (xa-air-rmv-bfix-pass blocks b nb (cdr ps) (fx+ pi 1) es reach inc vt bfix chg)
+         (xa-air-rmv-bfix-pass blocks b nb (cdr ps) (fx+ pi 1) es reach inc vt (del bfix nm) t))))
+    ((fx>= (fx+ b 1) nb) (cons bfix chg))
+    (t (let* ((b1 (fx+ b 1)) (blk (vec-ref blocks b1)))
+         (if (not (has reach b1)) (xa-air-rmv-bfix-pass blocks b1 nb nil 0 nil reach inc vt bfix chg)
+           (xa-air-rmv-bfix-pass blocks b1 nb (xa-air-blk-params blk) 0 (get inc (xa-air-blk-name blk)) reach inc vt bfix chg))))))
+
+;; Greatest-fixpoint proven-fixnum block-parameter set over reachable blocks (fails closed on handlers/`h.case`).
+(def- xa-air-rmv-bfix-loop (blocks nb reach inc vt bfix fuel)
+  (if (fx<= fuel 0) (map)
+    (let ((r (xa-air-rmv-bfix-pass blocks 0 nb nil 0 nil reach inc vt bfix nil)))
+      (if (not (cdr r)) (car r) (xa-air-rmv-bfix-loop blocks nb reach inc vt (car r) (fx- fuel 1))))))
+
+;; Return index of `vn` in `ds`, or `-1`.
+(def- xa-air-rmv-dst-idx (ds vn k)
+  (cond ((null ds) -1) ((equal (xa-air-v-dst-name (car ds)) vn) k) (t (xa-air-rmv-dst-idx (cdr ds) vn (fx+ k 1)))))
+
+;; Classify slot `j` across return `sites` for `'i64`: returns `(list 'i64 has-local deps)` or `'val`.
+(def- xa-air-rmv-i64-slot (sites j vt blocks inc1 bfix cands has-loc deps)
+  (if (null sites) (if (or has-loc (pairp deps)) (list 'i64 has-loc deps) 'val)
+    (let* ((op (nth j (nth 1 (car sites)))) (r (xa-air-ipa-resolve op vt blocks inc1 16)))
+      (if (or (xa-air-rmv-op-fix-p op vt blocks bfix) (xa-air-rmv-op-fix-p r vt blocks bfix))
+        (xa-air-rmv-i64-slot (cdr sites) j vt blocks inc1 bfix cands t deps)
+        (let* ((vn (if (eq (xa-air-v-op-tag r) 'var) (xa-air-v-op-arg1 r) nil))
+               (ins (if (null vn) nil (xa-air-ipa-def-inst vn vt blocks)))
+               (args (if (null ins) nil (xa-air-inst-args ins)))
+               (cn (if (and (not (null ins)) (equal (str (xa-air-inst-op ins)) "call") (pairp args)
+                            (eq (xa-air-v-op-tag (car args)) 'imm-sym))
+                     (str (xa-air-v-op-arg1 (car args))) nil))
+               (k (if (and (not (null cn)) (has cands cn)) (xa-air-rmv-dst-idx (xa-air-inst-dsts ins) vn 0) -1)))
+          (if (fx< k 0) 'val (xa-air-rmv-i64-slot (cdr sites) j vt blocks inc1 bfix cands has-loc (cons (cons cn k) deps))))))))
+
+;; Build per-slot descriptors (`'f64`, `(list 'i64 has-loc deps)`, `'val`, `'fwd`, or `'no-i64`) for slots `j..n-1`.
+(def- xa-air-rmv-descs-loop (sites j n ctx use-cnt ncm cvm bfix cands acc)
+  (if (fx>= j n) (reverse acc)
+    (let* ((cvm-hit (not (fx= (fxand cvm (fxshl 1 j)) 0)))
+           (d (cond
+                ((null sites) (if cvm-hit 'no-i64 'fwd))
+                ((eq (xa-air-m4b-rmv-slot-cls-pub sites j ctx use-cnt (fx= (fxand ncm (fxshl 1 j)) 0) nil) 'f64) 'f64)
+                ((or cvm-hit (xa-air-rmv-slot-spill-p sites j (nth 1 ctx) (nth 0 ctx))) 'val)
+                (t (xa-air-rmv-i64-slot sites j (nth 0 ctx) (nth 1 ctx) (nth 2 ctx) bfix cands nil nil)))))
+      (xa-air-rmv-descs-loop sites (fx+ j 1) n ctx use-cnt ncm cvm bfix cands (cons d acc)))))
+
+;; Scan return `sites` once returning `(has-f64 . need-bfix)` to avoid building `use-cnt` or `bfix` unnecessarily.
+(def- xa-air-rmv-sites-flags (sites ops ctx vt hf nb)
+  (cond
+    ((and hf nb) (cons t t))
+    ((pairp ops)
+     (let* ((op (car ops)) (hf1 (or hf (let ((c (xa-air-ipa-f64-class op ctx))) (or (eq c 'fresh) (eq c 'const)))))
+            (nb1 (or nb (and (eq (xa-air-v-op-tag op) 'var)
+                             (let ((ve (get vt (xa-air-v-op-arg1 op))))
+                               (and (not (null ve)) (numberp (nth 4 ve)) (fx< (nth 4 ve) 0)
+                                    (not (xa-air-opt-h-facts-satisfy-p (nth 2 ve) "fix"))))))))
+       (xa-air-rmv-sites-flags sites (cdr ops) ctx vt hf1 nb1)))
+    ((null sites) (cons hf nb)) (t (xa-air-rmv-sites-flags (cdr sites) (nth 1 (car sites)) ctx vt hf nb))))
+
+;; Local mixed `val`/`i64`/`f64` analysis of closed-world `_rmv` worker `fn`.
+(def xa-air-rmv-local-mixed (fn dk ncm cvm cands)
+  (let* ((nm (xa-air-fn-name fn)) (n (xa-list-len (xa-air-fn-rets fn)))
+         (fp-lim (if (xa-air-w13b-ends-with-p nm "_rmv6") 6 8)))
+    (if (not (xa-air-ipa-callee-ok-p fn 900)) nil
+      (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)) (inc (xa-air-ipa-inc-blks blocks 0 nb (map)))
+             (rc (xa-air-ipa-rj-cands blocks 0 nb n inc (map)))
+             (joins (xa-air-ipa-rj-keep (map-keys rc) rc (fx+ (map-len rc) 1) (map)))
+             (sf (xa-air-ipa-ret-sites blocks 0 nb joins nil nil)))
+        (if (or (null sf) (and (null (nth 0 sf)) (null (nth 1 sf)))) nil
+          (let* ((vt (xa-air-fn-valtbl fn))
+                 (ctx (list vt blocks (xa-air-ipa-inc1 (map-keys inc) inc (xa-air-blk-name (vec-ref blocks 0)) (map)) dk))
+                 (sites (nth 0 sf))
+                 (fl (if (pairp sites) (xa-air-rmv-sites-flags sites nil ctx vt nil nil) (cons nil nil)))
+                 (use-cnt (if (car fl) (xa-air-opt-count-uses-blks blocks 0 nb (map)) (map)))
+                 (bfix (if (or (not (cdr fl)) (xa-air-opt-has-handler-p blocks 0 nb) (xa-air-opt-licm-blks-hcase-p blocks 0 nb))
+                         (map)
+                         (let* ((reach (xa-air-sroa-seed-alias (car (xa-air-opt-blks-rpo blocks (xa-air-fn-blkidx fn))) (map)))
+                                (bf0 (xa-air-rmv-seed-bfix blocks 0 nb (xa-air-blk-params (vec-ref blocks 0)) reach inc vt (map))))
+                           (xa-air-rmv-bfix-loop blocks nb reach inc vt bf0 (fx+ 8 (fx* 2 (map-len bf0)))))))
+                 (descs (xa-air-rmv-descs-loop sites 0 n ctx use-cnt ncm cvm bfix cands nil)))
+            (list sites (nth 1 sf) joins descs ctx use-cnt fp-lim n)))))))
+
+;; Build list of `n` copies of `v`.
+(def- xa-air-rmv-rep (n v acc) (if (fx<= n 0) acc (xa-air-rmv-rep (fx- n 1) v (cons v acc))))
+
+;; Lattice meet of two slot classes over `{'top, 'no-i64, 'f64, 'i64, 'val}`.
+(def- xa-air-rmv-meet1 (a b)
+  (cond ((eq a 'top) b) ((eq b 'top) a) ((eq a 'no-i64) (if (or (eq b 'f64) (eq b 'no-i64)) b 'val))
+        ((eq b 'no-i64) (if (eq a 'f64) 'f64 'val)) ((eq a b) a) (t 'val)))
+
+;; Elementwise lattice meet of two equal-length slot class lists.
+(def- xa-air-rmv-meet-cls (xs ys acc)
+  (if (or (null xs) (null ys)) (reverse acc)
+    (xa-air-rmv-meet-cls (cdr xs) (cdr ys) (cons (xa-air-rmv-meet1 (car xs) (car ys)) acc))))
+
+;; Meet slot class `cur` against all cross-call `(callee . slot-idx)` dependencies in `deps`.
+(def- xa-air-rmv-eval-deps (deps cur smap)
+  (if (or (null deps) (eq cur 'val)) cur
+    (let* ((d (car deps)) (gcls (get smap (car d)))
+           (gk (if (and (pairp gcls) (fx< (cdr d) (xa-list-len gcls))) (nth (cdr d) gcls) 'val)))
+      (xa-air-rmv-eval-deps (cdr deps) (if (or (eq gk 'top) (eq gk 'i64)) (xa-air-rmv-meet1 cur gk) 'val) smap))))
+
+;; Evaluate all slot descriptors `descs` (`smap = nil` seeds optimistic classes; non-nil evaluates deps).
+(def- xa-air-rmv-eval-descs (descs smap acc)
+  (if (null descs) (reverse acc)
+    (let* ((d (car descs))
+           (c (cond ((eq d 'f64) 'f64) ((eq d 'fwd) 'top) ((eq d 'no-i64) 'no-i64)
+                    ((and (pairp d) (eq (car d) 'i64))
+                     (if (null smap) (if (nth 1 d) 'i64 'top)
+                       (xa-air-rmv-eval-deps (nth 2 d) (if (nth 1 d) 'i64 'top) smap)))
+                    (t 'val))))
+      (xa-air-rmv-eval-descs (cdr descs) smap (cons c acc)))))
+
+;; Meet `cls` with every forwarding tailcall target in `fwds` (skipping self-tailcalls).
+(def- xa-air-rmv-eval-fwds (fwds nm n cls smap)
+  (if (null fwds) cls
+    (let ((tgt (nth 1 (car fwds))))
+      (if (equal tgt nm) (xa-air-rmv-eval-fwds (cdr fwds) nm n cls smap)
+        (let ((tcls (get smap tgt)))
+          (if (or (null tcls) (not (fx= (xa-list-len tcls) n))) (xa-air-rmv-rep n 'val nil)
+            (xa-air-rmv-eval-fwds (cdr fwds) nm n (xa-air-rmv-meet-cls cls tcls nil) smap)))))))
+
+;; One GFP step over `names` updating slot class map `smap` (when `init-p`, seeds optimistic `smap`).
+(def- xa-air-rmv-gfp-step (names lcs smap init-p acc chg)
+  (if (null names) (cons acc chg)
+    (let* ((nm (car names)) (lc (get lcs nm)) (old (if init-p nil (get smap nm))))
+      (if (or (null lc) (and (not init-p) (null old))) (xa-air-rmv-gfp-step (cdr names) lcs smap init-p acc chg)
+        (let* ((n (nth 7 lc))
+               (c0 (if (null (nth 3 lc)) (xa-air-rmv-rep n 'top nil)
+                     (xa-air-rmv-eval-descs (nth 3 lc) (if init-p nil smap) nil)))
+               (c1 (if init-p c0 (xa-air-rmv-eval-fwds (nth 1 lc) nm n c0 smap))))
+          (xa-air-rmv-gfp-step (cdr names) lcs smap init-p (put acc nm c1) (or chg (not (equal c1 old)))))))))
+
+;; Iterate mixed `_rmv` slot GFP until convergence (fails closed to empty map on fuel exhaustion).
+(def- xa-air-rmv-gfp-loop (names lcs smap fuel)
+  (if (fx<= fuel 0) (map)
+    (let ((r (xa-air-rmv-gfp-step names lcs smap nil (map) nil)))
+      (if (not (cdr r)) (car r) (xa-air-rmv-gfp-loop names lcs (car r) (fx- fuel 1))))))
+
+;; Replace any unresolved `'top`/`'no-i64` in `cls` with `'val`.
+(def- xa-air-rmv-settle-cls (cls acc)
+  (if (null cls) (reverse acc)
+    (let ((c (car cls))) (xa-air-rmv-settle-cls (cdr cls) (cons (if (or (eq c 'top) (eq c 'no-i64)) 'val c) acc)))))
+
+;; Extract settled `(list 'mv cls)` specs obeying hardware lane limits (or sync surviving `smap` when `sync-p`).
+(def- xa-air-rmv-extract-specs (names lcs smap sync-p acc)
+  (if (null names) acc
+    (let* ((nm (car names)) (lc (get lcs nm)) (raw (get smap nm)))
+      (cond
+        ((or (null lc) (null raw)) (xa-air-rmv-extract-specs (cdr names) lcs smap sync-p acc))
+        (sync-p (xa-air-rmv-extract-specs (cdr names) lcs smap t (put acc nm (nth 1 raw))))
+        (t
+         (let ((cls (xa-air-rmv-settle-cls raw nil)))
+           (xa-air-rmv-extract-specs (cdr names) lcs smap nil
+             (if (and (or (xa-air-v-in-list-p 'f64 cls) (xa-air-v-in-list-p 'i64 cls))
+                      (xa-air-m4b-rmv-lanes-ok-pub cls (nth 6 lc) 0 0))
+               (put acc nm (list 'mv cls)) acc))))))))
+
+;; Iterate GFP + symmetric tailcall demotion until `specs` stops shrinking (fail-closed soundness).
+(def- xa-air-rmv-fix-outer (names tkeys lcs tedges smap rounds)
+  (let* ((s1 (xa-air-rmv-gfp-loop names lcs smap (fx+ 8 (fx* 4 (xa-list-len names)))))
+         (sp0 (xa-air-rmv-extract-specs names lcs s1 nil (map)))
+         (sp1 (xa-air-m4b-rmv-demote-pub tkeys tedges sp0 (fx+ (map-len sp0) 4))))
+    (if (or (fx= (map-len sp1) (map-len sp0)) (fx<= rounds 0)) sp1
+      (let ((ks1 (map-keys sp1)))
+        (xa-air-rmv-fix-outer ks1 tkeys lcs tedges (xa-air-rmv-extract-specs ks1 lcs sp1 t (map)) (fx- rounds 1))))))
+
+;; Solve mixed `val`/`i64`/`f64` `_rmv` specs over `lcs` and `tedges`.
+(def xa-air-rmv-solve-mixed (names tkeys lcs tedges)
+  (xa-air-rmv-fix-outer names tkeys lcs tedges (car (xa-air-rmv-gfp-step names lcs (map) t (map) nil)) 6))
+
+;; Same-block `i64` roundtrip cleanup: fold `(l.val.bits (l.fix.word sh)) -> sh` and `(l.sar (l.shl rf 3) 3) -> rf`.
+(def- xa-air-rmv-i64-clean-insts (iv i n fix61 shl3 fxw cdead sub chg acc)
+  (if (fx>= i n) (list (xa-air-list-to-vec (reverse acc)) cdead sub chg)
+    (let* ((orig (vec-ref iv i)) (ins (if (fx= (map-len sub) 0) orig (xa-air-opt-subst-inst orig sub)))
+           (op (str (xa-air-inst-op ins))) (ds (xa-air-inst-dsts ins)) (args (xa-air-inst-args ins))
+           (d0 (if (and (pairp ds) (null (cdr ds))) (xa-air-v-dst-name (car ds)) nil))
+           (a0v (if (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'var)) (xa-air-v-op-arg1 (car args)) nil))
+           (c1 (if (and (pairp args) (pairp (cdr args)) (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i)) (xa-air-v-op-arg1 (nth 1 args)) -1)))
+      (cond
+        ((and d0 a0v (equal op "l.val.bits") (has fxw a0v))
+         (xa-air-rmv-i64-clean-insts iv (fx+ i 1) n fix61 shl3 fxw (put cdead a0v t) (put sub d0 (list 'var (get fxw a0v))) t acc))
+        ((and d0 a0v (equal op "l.sar") (fx= c1 3) (has shl3 a0v))
+         (xa-air-rmv-i64-clean-insts iv (fx+ i 1) n (put fix61 d0 t) shl3 fxw (put cdead a0v t) (put sub d0 (list 'var (get shl3 a0v))) t acc))
+        (t
+         (let* ((f1 (cond ((equal op "call") (xa-air-opt-l-sr-call-fix61 ds (xa-air-inst-attrs ins) fix61))
+                          ((and d0 (equal op "l.sar") (fx= c1 3)) (put fix61 d0 t)) (t fix61)))
+                (s1 (if (and d0 a0v (equal op "l.shl") (fx= c1 3) (has f1 a0v)) (put shl3 d0 a0v) shl3))
+                (w1 (if (and d0 a0v (equal op "l.fix.word") (has s1 a0v) (xa-air-v-has-attr-p (xa-air-inst-attrs ins) "tag0"))
+                      (put fxw d0 a0v) fxw)))
+           (xa-air-rmv-i64-clean-insts iv (fx+ i 1) n f1 s1 w1 cdead sub chg (cons ins acc))))))))
+
+;; Seed `fix61` with `i64` params carrying signed 61-bit range facts, then clean roundtrips across `blocks[b..nb)`.
+(def- xa-air-rmv-i64-clean-blks (ps blocks b nb fix0 cdead sub chg acc)
+  (cond
+    ((pairp ps)
+     (let* ((p (car ps))
+            (ok (and (equal (str (xa-air-v-param-type p)) "i64") (xa-air-opt-l-facts-fit61-p (xa-air-v-param-facts p)))))
+       (xa-air-rmv-i64-clean-blks (cdr ps) blocks b nb (if ok (put fix0 (xa-air-v-param-name p) t) fix0) cdead sub chg acc)))
+    ((fx>= b nb) (list (xa-air-list-to-vec (reverse acc)) cdead sub chg))
+    (t
+     (let* ((blk (vec-ref blocks b)) (iv (xa-air-blk-insts blk))
+            (r (xa-air-rmv-i64-clean-insts iv 0 (vec-len iv) fix0 (map) (map) cdead sub chg nil))
+            (sub1 (nth 2 r)) (tm0 (xa-air-blk-term blk))
+            (tm1 (if (fx= (map-len sub1) 0) tm0 (xa-air-opt-subst-term tm0 sub1))))
+       (xa-air-rmv-i64-clean-blks nil blocks (fx+ b 1) nb fix0 (nth 1 r) sub1 (nth 3 r)
+         (cons (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+                 (nth 0 r) tm1 (xa-air-blk-attrs blk)) acc))))))
+
+;; Eliminate redundant same-block `l.shl`/`l.fix.word`/`l.val.bits`/`l.sar` roundtrips left by mixed `_rmv` unboxing.
+(def xa-air-rmv-i64-clean (fn)
+  (let* ((blocks (xa-air-fn-blocks fn))
+         (r (xa-air-rmv-i64-clean-blks (xa-air-fn-params fn) blocks 0 (vec-len blocks) (map) (map) (map) nil nil)))
+    (if (not (nth 3 r)) fn
+      (let* ((bs1 (nth 0 r)) (cdead (nth 1 r)) (sub (nth 2 r))
+             (bs2 (if (fx= (map-len sub) 0) bs1 (xa-air-opt-apply-subst-blks bs1 0 (vec-len bs1) sub nil)))
+             (bs3 (if (fx= (map-len cdead) 0) bs2
+                    (let ((b2a (xa-air-m4b-prune-dead-pub bs2 0 (vec-len bs2) cdead
+                                 (xa-air-opt-count-uses-blks bs2 0 (vec-len bs2) (map)) nil)))
+                      (xa-air-m4b-prune-dead-pub b2a 0 (vec-len b2a) cdead
+                        (xa-air-opt-count-uses-blks b2a 0 (vec-len b2a) (map)) nil)))))
+        (xa-air-opt-rebuild-fn fn bs3)))))
+
+;; Picks "fix" or a concrete container `(kind K)` from a verified AIR fact list, else nil.
+(def xa-air-opt-h-mv-pick-fact-pub (fl)
+  (cond
+    ((null fl) nil) ((equal (car fl) "fix") "fix")
+    ((and (pairp (car fl)) (equal (car (car fl)) "kind") (pairp (cdr (car fl)))
+          (xa-set-has (str (nth 1 (car fl))) " string map vec f64-vec i64-vec i32-vec f32-vec u8-vec strbuf pair symbol "))
+     (car fl))
+    (t (xa-air-opt-h-mv-pick-fact-pub (cdr fl)))))
+
+;; Extracts a proven single-slot fact for one operand from literals, valtbl, direct MV calls in `fm`, or single-dst defs.
+(def xa-air-opt-h-mv-op-fact (opnd valtbl blocks fm)
+  (let ((tag (xa-air-v-op-tag opnd)))
+    (cond
+      ((eq tag 'imm-i) (let ((v (xa-air-v-op-arg1 opnd))) (if (and (numberp v) (not (f64p v)) (xa-air-l-fixnum-fits v)) "fix" nil)))
+      ((or (eq tag 'imm-sym) (eq tag 'imm-t)) (list "kind" "symbol"))
+      ((eq tag 'var)
+       (let* ((vn (xa-air-v-op-arg1 opnd)) (f0 (xa-air-opt-h-mv-pick-fact-pub (xa-air-v-val-facts vn valtbl))))
+         (if (not (null f0)) f0
+           (let ((ins (xa-air-ipa-def-inst vn valtbl blocks)))
+             (if (null ins) nil
+               (let* ((op (str (xa-air-inst-op ins))) (args (xa-air-inst-args ins)) (ds (xa-air-inst-dsts ins)))
+                 (cond
+                   ((and (or (equal op "call") (equal op "call.u")) (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
+                    (let* ((ent (get fm (str (xa-air-v-op-arg1 (car args)))))
+                           (k (if (null ent) -1 (xa-air-rmv-dst-idx ds vn 0))))
+                      (if (and (fx>= k 0) (fx< k (xa-list-len ent))) (nth k ent) nil)))
+                   ((and (pairp ds) (null (cdr ds)))
+                    (let ((pf (xa-air-opt-h-def-proven-fact op args))) (if (null pf) nil (xa-air-opt-h-mv-pick-fact-pub (list pf)))))
+                   (t nil))))))))
+      (t nil))))

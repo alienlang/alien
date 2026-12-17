@@ -994,22 +994,47 @@
          (ipra-call-p (and (not is-wrs) (fx= (car ins) 9) (stringp tgt) (xav-rt-in-ipra-p rt-tbls fn-name)
                            (not (null mir-ipra)) (has mir-ipra tgt)))
          (w-ipra (if ipra-call-p (get mir-ipra tgt) 0))
-         (writes-rax (and (not is-wrs) (or (not ipra-call-p) (not (fx= (fxand w-ipra 1) 0))))))
+         (writes-rax (and (not is-wrs) (or (not ipra-call-p) (not (fx= (fxand w-ipra 1) 0)))))
+         (ntgt (if (stringp tgt) (xav-norm-callee-fn tgt) nil))
+         (ipra-mv (if (and ipra-call-p (stringp ntgt)) (get-or (xav-rt-tbl rt-tbls 8 (map)) ntgt 1) 1))
+         (ipra-mvm (cond ((fx>= ipra-mv 4) 262) ((fx= ipra-mv 3) 6) ((fx= ipra-mv 2) 4) (t 0)))
+         (ipra-clr (fxor (if writes-rax 1 0) (fxand w-ipra ipra-mvm))))
     (bind (gset gclr _xset _xclr)
       (if ipra-call-p
-        (values (fxand w-ipra 4038) (if writes-rax 1 0) 0 0)
+        (values (fxand (fxand w-ipra 4038) (fxxor ipra-clr 65535)) ipra-clr 0 0)
         (xav-call-clobber-masks tgt rt-tbls (xav-rt-tbl rt-tbls 8 (map))))
       (let* ((is-alloc-call (or (equal tgt "rt_alloc") (equal tgt "rt_alloc_slow")))
              (is-f64abi-tgt (and (stringp tgt) (xav-str-ends-with-p tgt "$f64")))
              (is-user-call (and (not is-f64abi-tgt) (xav-mv-user-call-p tgt)))
-             (ret-vk (if (or is-f64abi-tgt is-alloc-call (xav-rt-i64-unbox-p tgt)) 2 1))
+             (rmv-vm (xav-rt-tbl rt-tbls 23 nil))
+             (has-rmv-vm (and is-user-call (not (null rmv-vm)) (stringp ntgt) (has rmv-vm ntgt)))
+             (rvm (if has-rmv-vm (get rmv-vm ntgt) 0))
+             (ret-vk (cond
+                       (has-rmv-vm (if (fx= (fxand rvm 1) 0) 2 1))
+                       ((or is-f64abi-tgt is-alloc-call (xav-rt-i64-unbox-p tgt)) 2)
+                       (t 1)))
              (vk0 (xav-vk-clobber-mask-loop vk gset 0))
              (vk1a (cond (is-wrs (xav-vk-set vk0 10 2))
                          (writes-rax (xav-vk-set vk0 0 ret-vk))
                          (t vk0)))
-             (vk1 (if (and is-user-call (not ipra-call-p) (not (equal tgt "rt_b_funcall")))
-                    (xav-vk-set (xav-vk-set (xav-vk-set vk1a 2 1) 1 1) 8 1)
-                    vk1a))
+             (vk1 (cond
+                    ((and has-rmv-vm (not ipra-call-p))
+                     (xav-vk-set
+                       (xav-vk-set
+                         (xav-vk-set vk1a 2 (if (fx= (fxand rvm 4) 0) 2 1))
+                         1 (if (fx= (fxand rvm 2) 0) 2 1))
+                       8 (if (fx= (fxand rvm 256) 0) 2 1)))
+                    ((and has-rmv-vm ipra-call-p)
+                     (let* ((v2 (if (fx= (fxand ipra-clr 4) 0) vk1a (xav-vk-set vk1a 2 (if (fx= (fxand rvm 4) 0) 2 1))))
+                            (v1 (if (fx= (fxand ipra-clr 2) 0) v2 (xav-vk-set v2 1 (if (fx= (fxand rvm 2) 0) 2 1)))))
+                       (if (fx= (fxand ipra-clr 256) 0) v1 (xav-vk-set v1 8 (if (fx= (fxand rvm 256) 0) 2 1)))))
+                    ((and is-user-call (not ipra-call-p) (not (equal tgt "rt_b_funcall")))
+                     (xav-vk-set (xav-vk-set (xav-vk-set vk1a 2 1) 1 1) 8 1))
+                    ((and is-user-call ipra-call-p (not (fx= (fxand ipra-clr 262) 0)))
+                     (let* ((v2 (if (fx= (fxand ipra-clr 4) 0) vk1a (xav-vk-set vk1a 2 1)))
+                            (v1 (if (fx= (fxand ipra-clr 2) 0) v2 (xav-vk-set v2 1 1))))
+                       (if (fx= (fxand ipra-clr 256) 0) v1 (xav-vk-set v1 8 1))))
+                    (t vk1a)))
              (in-mir-nhr (xav-rt-in-nhr-p rt-tbls fn-name))
              (r12-nhr-p (or in-mir-nhr (and (fx> (map-len fpm) 0) (not (fx= (fxand (get-or fpm 39 0) 5) 0)))))
              (wcall (fxor gset gclr))
@@ -1027,9 +1052,10 @@
                                             (t 49160)))
                              (cs-fx (fxand (fxshr aux1 16) fx-keep)))
                         (if (or (xav-rt-fx-ret-p tgt)
-                                (and writes-rax (not is-f64abi-tgt) (stringp tgt)
+                                (and writes-rax (not is-f64abi-tgt) (not (and has-rmv-vm (fx= (fxand rvm 1) 0)))
+                                     (stringp tgt)
                                      (let ((fxm (xav-rt-tbl rt-tbls 22 nil)))
-                                       (and (not (null fxm)) (has fxm (xav-norm-callee-fn tgt))))))
+                                       (and (not (null fxm)) (has fxm ntgt)))))
                           (fxor cs-fx 1)
                           cs-fx)))
              (naux (xav-amir-pack-aux 0 naux-fx 0))
@@ -2268,7 +2294,7 @@
 ;; runs with the fail-closed constant CFI slots of xav-amir-mk-st, which no check consults. A tracked function starts
 ;; with r10 a guarded closure, and an r10 reader with the EN mark that it is the very closure it was entered with
 ;; (xav-cfe-en-p; only a reader's self transfers consult it).
-;; Populate per-function cached slots `18..21` (`in-mir-nhr`, `in-raw-mv`, `t2-in-b`, `in-mir-ipra`) on a 23-slot vec `rt-tbls` (slot 22 = `fn-fxret`).
+;; Populate per-function cached slots `18..21` (`in-mir-nhr`, `in-raw-mv`, `t2-in-b`, `in-mir-ipra`) on a 24-slot vec `rt-tbls` (slot 22 = `fn-fxret`, slot 23 = `rmv-vm`).
 (def- xav-amir-fn-rt-tbls ((rt-tbls any) (fn-name str)) -> vec
   (let* ((mnhr (xav-rt-tbl rt-tbls 5 nil))
          (in-nhr (and (not (null mnhr)) (has mnhr fn-name)))
@@ -2278,18 +2304,19 @@
          (t2b (if (and (not (null t2m)) (has t2m fn-name)) (get t2m fn-name) 0))
          (mip (xav-rt-tbl rt-tbls 13 nil))
          (in-ip (and (not (null mip)) (has mip fn-name)))
-         (fxr (xav-rt-tbl rt-tbls 22 nil)))
+         (fxr (xav-rt-tbl rt-tbls 22 nil))
+         (rvm (xav-rt-tbl rt-tbls 23 nil)))
     (if (and (vecp rt-tbls) (fx>= (vec-len rt-tbls) 22))
       (vec (at rt-tbls 0) (at rt-tbls 1) (at rt-tbls 2) (at rt-tbls 3) (at rt-tbls 4)
            mnhr (at rt-tbls 6) (at rt-tbls 7) (at rt-tbls 8) (at rt-tbls 9)
            (at rt-tbls 10) (at rt-tbls 11) (at rt-tbls 12) mip (at rt-tbls 14)
-           t2m rm (at rt-tbls 17) in-nhr in-rm t2b in-ip fxr)
+           t2m rm (at rt-tbls 17) in-nhr in-rm t2b in-ip fxr rvm)
       (vec (xav-rt-tbl rt-tbls 0 (map)) (xav-rt-tbl rt-tbls 1 (map)) (xav-rt-tbl rt-tbls 2 (map))
            (xav-rt-tbl rt-tbls 3 (map)) (xav-rt-tbl rt-tbls 4 (map)) mnhr (xav-rt-tbl rt-tbls 6 nil)
            (xav-rt-tbl rt-tbls 7 nil) (xav-rt-tbl rt-tbls 8 nil) (xav-rt-tbl rt-tbls 9 nil)
            (xav-rt-tbl rt-tbls 10 nil) (xav-rt-tbl rt-tbls 11 nil) (xav-rt-tbl rt-tbls 12 nil)
            mip (xav-rt-tbl rt-tbls 14 nil) t2m rm (xav-rt-tbl rt-tbls 17 nil)
-           in-nhr in-rm t2b in-ip fxr))))
+           in-nhr in-rm t2b in-ip fxr rvm))))
 
 ;; Verify one x86-64 AIR MIR function entry (stack balance, R1-R4, jump tables, CFI, and closure-environment roots).
 (def xav-amir-verify-fn (fent (fn-entries xai-str-set) (rt-tbls any) (code-lbls xai-str-set))
@@ -2557,7 +2584,8 @@
                                          (xav-rt-tbl rt-tbls 4 (map)) mir-nhr strict-p fn-amasks fn-mvmin1
                                          icache env-callers env-roots env-ext mir-ipra dump-no-tc
                                          (xav-t2-in-bytes-map (nth 4 form) lmod (map))
-                                         (xav-t2-raw-mv-set (nth 4 form) lmod) nil nil nil 0 nil fn-fxret)))
+                                         (xav-t2-raw-mv-set (nth 4 form) lmod) nil nil nil 0 nil fn-fxret
+                                         (xav-t2-raw-mv-val-mask-map (nth 4 form) lmod))))
                         (bind (ok-m msg-m m-fns m-insts)
                           (cond
                             ((null mir-fns) (values t "OK" 0 0))

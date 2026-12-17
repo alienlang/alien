@@ -2139,7 +2139,7 @@
             (lbl ".Le") (movz 0 7 0) (ret))
           nil)
         "forbidden store through static code/data label address x0"))
-      (xav-a64-neg-sa-oc-bcs-ft-cases c-str))))
+      (append (xav-a64-neg-sa-oc-bcs-ft-cases c-str) (xav-a64-neg-raw-mv-cases)))))
 
 ;; Negative AArch64 fixtures sealing fallthrough-predecessor bypasses in `neg-idx-merge` and `sw-pro`,
 ;; `jb < ecut` shrink-wrapped prologue clobbers, and entry-label backedges in `bcs`.
