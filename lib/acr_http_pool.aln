@@ -174,24 +174,40 @@
   (def- rev-sym-onto ((pre (list (pair str sym))) (tail (list (pair str sym)))) -> (list (pair str sym))
     (if (null pre) tail (rev-sym-onto (cdr pre) (cons (car pre) tail))))
 
-  ;; Tail-recursive insertion of (cons key-str sym) into a sorted list ascending by key-str (O(1) stack).
-  (def- insert-sym-key-loop ((item (pair str sym)) (xs (list (pair str sym)))
-                             (pre (list (pair str sym)))) -> (list (pair str sym))
+  ;; Merge two ascending (key-str . sym) lists in O(n + m) time and O(1) stack.
+  (def- sym-key-merge ((xs (list (pair str sym))) (ys (list (pair str sym)))
+                       (acc (list (pair str sym)))) -> (list (pair str sym))
     (cond
-      ((null xs) (rev-sym-onto pre (list item)))
-      ((str-lt-loop (car item) (car (car xs)) 0 (len (car item)) (len (car (car xs))))
-       (rev-sym-onto pre (cons item xs)))
-      (t (insert-sym-key-loop item (cdr xs) (cons (car xs) pre)))))
+      ((null xs) (rev-sym-onto acc ys))
+      ((null ys) (rev-sym-onto acc xs))
+      ((str-lt-loop (car (car ys)) (car (car xs)) 0 (len (car (car ys))) (len (car (car xs))))
+       (sym-key-merge xs (cdr ys) (cons (car ys) acc)))
+      (t (sym-key-merge (cdr xs) ys (cons (car xs) acc)))))
 
-  ;; Insert (cons key-str sym) into a sorted list ascending by key-str.
-  (def- insert-sym-key ((item (pair str sym)) (xs (list (pair str sym)))) -> (list (pair str sym))
-    (insert-sym-key-loop item xs nil))
+  ;; Pairwise bottom-up merge pass over sorted runs in O(n) time and O(1) stack.
+  (def- sym-key-merge-pass ((runs (list (list (pair str sym))))
+                            (acc (list (list (pair str sym))))) -> (list (list (pair str sym)))
+    (cond
+      ((null runs) acc)
+      ((null (cdr runs)) (cons (car runs) acc))
+      (t (sym-key-merge-pass (cdr (cdr runs)) (cons (sym-key-merge (car runs) (car (cdr runs)) nil) acc)))))
 
-  ;; Sort symbol keys deterministically by their string names.
-  (def- sort-sym-keys ((ks (list sym)) (acc (list (pair str sym)))) -> (list (pair str sym))
+  ;; Repeatedly merge sorted runs until one sorted list remains in O(k log k) time and O(1) stack.
+  (def- sym-key-merge-all ((runs (list (list (pair str sym))))) -> (list (pair str sym))
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (sym-key-merge-all (sym-key-merge-pass runs nil)))))
+
+  ;; Wrap each symbol key as a singleton (key-str . sym) run in O(k) time and O(1) stack.
+  (def- sym-key-runs ((ks (list sym)) (acc (list (list (pair str sym))))) -> (list (list (pair str sym)))
     (if (null ks) acc
       (let ((k (car ks)))
-        (sort-sym-keys (cdr ks) (insert-sym-key (cons (str k) k) acc)))))
+        (sym-key-runs (cdr ks) (cons (list (cons (str k) k)) acc)))))
+
+  ;; Sort symbol keys deterministically by their string names in O(k log k) worst-case time and O(1) stack.
+  (def- sort-sym-keys ((ks (list sym))) -> (list (pair str sym))
+    (sym-key-merge-all (sym-key-runs ks nil)))
 
   ;; Hash every sorted TLS security option key/value pair into acc.
   (def- hash-tls-opts-loop ((m (map sym str)) (ks (list (pair str sym))) (acc (list str))) -> (list str)
@@ -207,20 +223,14 @@
       (let* ((insec (if (equal (get-or topts 'insecure-skip-verify "false") "true") "true" "false"))
              (m0 (del (del (del topts 'session-ticket) 'timeout-ms) 'ephemeral-seed))
              (m1 (put (put m0 'alpn alpn) 'insecure-skip-verify insec))
-             (sorted (sort-sym-keys (map-keys m1) nil)))
+             (sorted (sort-sym-keys (map-keys m1))))
         (bytes-concat (hash-tls-opts-loop m1 sorted nil)))))
 
   ;; Compute a canonical 32-byte SHA-256 digest binding scheme, host, port, SNI, ALPN, and ALL TLS security
-  ;; options (excluding transient 'session-ticket and 'timeout-ms) so distinct trust scopes never share conns.
+  ;; options (excluding transient 'session-ticket, 'timeout-ms, and 'ephemeral-seed) so distinct trust scopes never share conns.
   (def- tls-scope-digest ((scheme str) (host str) (port i64) (topts (map sym str)) (alpn str)) -> str
-    (let* ((sni (get-or topts 'sni host))
-           (insec (if (equal (get-or topts 'insecure-skip-verify "false") "true") "true" "false"))
-           (m0 (del (del topts 'session-ticket) 'timeout-ms))
-           (m1 (put (put (put m0 'sni sni) 'alpn alpn) 'insecure-skip-verify insec))
-           (sorted (sort-sym-keys (map-keys m1) nil))
-           (hdr (cat "alien-http-pool-tls-scope-v1" (sha256 scheme) (sha256 host) (sha256 (str port))))
-           (parts (hash-tls-opts-loop m1 sorted (list hdr))))
-      (sha256 (bytes-concat parts))))
+    (let ((tail (tls-scope-tail (put topts 'sni (get-or topts 'sni host)) alpn)))
+      (sha256 (cat "alien-http-pool-tls-scope-v1" (sha256 scheme) (sha256 host) (sha256 (str port)) tail))))
 
   ;; Canonical origin + security scope key using precomputed TLS option tail when available (byte-identical digest).
   (def- origin-key-for-fast ((scheme str) (host str) (port i64) (topts (map sym str)) (tail str)) -> str
