@@ -38,7 +38,6 @@
   },
   "workloads": {
     "bench/leaf_cabi/kernels.aln": "5b766aa0ef96cf9c6fd4cd3899452a1a8bd6c27ec33881be9a90378b8bebf20b",
-    "bench/mini_alien.aln": "b8fba4a763be1a076eed80991fc985e4f55691f343db9c94ca3769765626f52c",
     "bench/perf_guard/actors.aln": "0a61eae87060f6b130937948a70c5bf640a85fb6900a33fea3e1eb84b952b86e",
     "bench/perf_guard/amdp_guard.aln": "273a0225512fb1dfcf46e640c899bef8d9698c60e9c3df5df4abba409d9c739a",
     "bench/perf_guard/awfy/Bounce.aln": "836075dc7a05a0258c3c7905eba8c9bc2a2b6d1be720df72549e61c4e426f700",
@@ -68,10 +67,11 @@
     "bench/perf_guard/lib_trim_mod.aln": "aa586d1cfe2e0fd400d0eb9b4a8ba47ac47cb30ce7831004568e84830fd58a29",
     "bench/perf_guard/maxrss.c": "28f5ac8a5116c8fd72d5454c992941afdf603ef9f7affbcacbb5e2463e03d99a",
     "bench/perf_guard/mem_rss.aln": "e4d8fd00192a2a64de1f768ab1e65be14d0ce8ca65204d9f92ab3f2f1bf1a783",
+    "bench/perf_guard/mini_alien.aln": "b8fba4a763be1a076eed80991fc985e4f55691f343db9c94ca3769765626f52c",
     "bench/perf_guard/scicomp.aln": "f5b6b3a78188c6eb9d0eafbff1edab347ae3a70ed6818843655c3ef0ee73fd47",
     "examples/hello_pure.aln": "d6273ef5c9a02a75b2a183a1e16376a6f931d3d9b461b8c410500fffca6d98ad",
     "tests/multi_target/fixtures/leaf_cabi/pc.aln": "e76345fb37c48ea624ac1cb915d30a16ad67f908ab20a5f97e098afc8bf94ef3",
-    "tools/scripts/perf_guard/catalog.aln": "bd897b96e677528fe3637d0261c07f2bfd7617030951e485568411a00fdfff37"
+    "tools/scripts/perf_guard/catalog.aln": "090c9e54c3a00678de0aa32850c324a9291440b7f32ddae5248001eea5fd53cc"
   },
   "debts": [],
   "raises": [
