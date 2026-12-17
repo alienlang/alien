@@ -1,10 +1,12 @@
 #!/usr/bin/env alien-run
 ;; Regression test for Mobile --lib Wave C: lazy cold-start nursery (0 B until first
-;; GC allocation, 64 KiB initial nursery on first alloc) and 64 KiB first --lib perm
-;; slab, keeping cold-start anonymous RSS < 64 KiB and VmSize < 1 MiB.
+;; GC allocation, 4 MiB demand-paged nursery on first alloc) and 64 KiB first --lib perm
+;; slab, keeping cold-start anonymous RSS < 64 KiB and VmSize < 1 MiB, plus lazy-TC
+;; LOS/shared-binary GC sweep and freed FFI-handle shared-binary reclamation.
 ;; Covers: x86-64 Linux (live C harness with /proc/self/smaps check, multi-thread
 ;; attach/detach, cold alien_lib_thread_trim on lazy TC, with-arena before first alloc,
-;; heavy allocation + growth, and shutdown), plus cross-target --verify-ir (AArch64, Win64).
+;; heavy allocation + growth, lazy-TC LOS/shared-binary sweep + 40-handle live/free
+;; retention, and shutdown), plus cross-target --verify-ir (AArch64, Win64).
 
 (import sh :as sh)
 
@@ -25,6 +27,128 @@
       (substring out 0 (- (string-length out) 1))
       "")))
 
+(def- cold-lib-aln-src () -> str
+  (string-join
+    (list
+      "(def add-i64 ((a int) (b int)) -> int (+ a b))"
+      "(def get-const () -> int (car '(10 20 30 40)))"
+      "(def sum-loop ((v mut-bytes) (i i64) (n i64) (acc int)) -> int"
+      "  (if (>= i n) acc"
+      "    (sum-loop v (+ i 1) n (+ acc (mut-bytes-u8-at v i)))))"
+      "(def sum-view ((v mut-bytes)) -> int (sum-loop v 0 (mut-bytes-len v) 0))"
+      "(def alloc-loop ((n int) (acc int)) -> int"
+      "  (if (<= n 0) acc"
+      "    (let ((p (cons n nil)))"
+      "      (alloc-loop (- n 1) (+ acc (car p))))))"
+      "(def build-list ((n int) (acc (list int))) -> (list int)"
+      "  (if (<= n 0) acc (build-list (- n 1) (cons n acc))))"
+      "(def list-sum ((xs (list int)) (acc int)) -> int"
+      "  (if (null xs) acc (list-sum (cdr xs) (+ acc (car xs)))))"
+      "(def retain-grow ((n int)) -> int (list-sum (build-list n nil) 0))"
+      "(def arena-first ((n int)) -> int"
+      "  (with-arena (list-sum (build-list n nil) 0)))"
+      "(def large-first ((n int)) -> int"
+      "  (let* (((v !u8-vec) (u8-vec-make 5242880 7)))"
+      "    (+ (u8-vec-ref v 0) (list-sum (build-list n nil) 0))))"
+      "(export-c \"cold_add\" add-i64 ((a i64) (b i64)) -> i64)"
+      "(export-c \"cold_const\" get-const () -> i64)"
+      "(export-c \"cold_sum\" sum-view ((v c-bytes-view)) -> i64)"
+      "(export-c \"cold_alloc\" alloc-loop ((n i64) (acc i64)) -> i64)"
+      "(export-c \"cold_grow\" retain-grow ((n i64)) -> i64)"
+      "(export-c \"cold_arena\" arena-first ((n i64)) -> i64)"
+      "(export-c \"cold_large\" large-first ((n i64)) -> i64)")
+    "\n"))
+
+(def- cold-main-c-src () -> str
+  (string-join
+    (list
+      "#include <stdint.h>"
+      "#include <stddef.h>"
+      "#include <stdio.h>"
+      "#include <string.h>"
+      "#include <dlfcn.h>"
+      "#include <pthread.h>"
+      "static int read_anon_kib(long *out_vm, long *out_rss) {"
+      "  FILE *f = fopen(\"/proc/self/smaps\", \"r\");"
+      "  if (!f) return 0;"
+      "  char hdr[512] = \"\", line[256];"
+      "  long sz = 0, rss = 0, vm_tot = 0, rss_tot = 0;"
+      "  int have = 0;"
+      "  while (fgets(line, sizeof(line), f)) {"
+      "    unsigned long a, b;"
+      "    if (sscanf(line, \"%lx-%lx \", &a, &b) == 2) {"
+      "      if (have && !strchr(hdr, '/') && !strchr(hdr, '[') && sz >= 64) {"
+      "        vm_tot += sz; rss_tot += rss;"
+      "      }"
+      "      strncpy(hdr, line, sizeof(hdr) - 1); hdr[sizeof(hdr) - 1] = 0;"
+      "      sz = rss = 0; have = 1;"
+      "    } else if (sscanf(line, \"Size: %ld kB\", &sz) == 1) {}"
+      "    else if (sscanf(line, \"Rss: %ld kB\", &rss) == 1) {}"
+      "  }"
+      "  if (have && !strchr(hdr, '/') && !strchr(hdr, '[') && sz >= 64) {"
+      "    vm_tot += sz; rss_tot += rss;"
+      "  }"
+      "  fclose(f);"
+      "  *out_vm = vm_tot; *out_rss = rss_tot;"
+      "  return 1;"
+      "}"
+      "typedef int64_t (*fn_i64_i64)(int64_t, int64_t);"
+      "typedef int64_t (*fn_i64_v)(void);"
+      "typedef int64_t (*fn_i64_1)(int64_t);"
+      "typedef int64_t (*fn_view)(const uint8_t *, size_t);"
+      "typedef void (*fn_v)(void);"
+      "static fn_i64_i64 g_add; static fn_i64_1 g_arena; static fn_i64_1 g_grow; static fn_i64_1 g_large; static fn_v g_detach; static fn_i64_v g_trim;"
+      "static void *thr_fn(void *arg) {"
+      "  int id = (int)(intptr_t)arg;"
+      "  if (g_add(id, 10) != id + 10) return (void *)1;"
+      "  if (g_trim) g_trim();"
+      "  if (id == 3) { if (g_large(200000) != 20000100007LL) return (void *)4; }"
+      "  else { if (g_arena(200) != 20100) return (void *)2; if (g_grow(5000) != 12502500) return (void *)3; }"
+      "  if (g_detach) g_detach();"
+      "  return NULL;"
+      "}"
+      "int main(int argc, char **argv) {"
+      "  long vm0 = 0, rss0 = 0, vm1 = 0, rss1 = 0, vm2 = 0, rss2 = 0;"
+      "  if (!read_anon_kib(&vm0, &rss0)) return 77;"
+      "  void *h = dlopen(argv[1], RTLD_NOW);"
+      "  if (!h) return 10;"
+      "  g_add = (fn_i64_i64)dlsym(h, \"cold_add\");"
+      "  fn_i64_v f_const = (fn_i64_v)dlsym(h, \"cold_const\");"
+      "  fn_view f_sum = (fn_view)dlsym(h, \"cold_sum\");"
+      "  fn_i64_i64 f_alloc = (fn_i64_i64)dlsym(h, \"cold_alloc\");"
+      "  g_grow = (fn_i64_1)dlsym(h, \"cold_grow\");"
+      "  g_arena = (fn_i64_1)dlsym(h, \"cold_arena\");"
+      "  g_large = (fn_i64_1)dlsym(h, \"cold_large\");"
+      "  g_trim = (fn_i64_v)dlsym(h, \"alien_lib_thread_trim\");"
+      "  g_detach = (fn_v)dlsym(h, \"alien_lib_thread_detach\");"
+      "  fn_i64_v f_shut = (fn_i64_v)dlsym(h, \"alien_lib_shutdown\");"
+      "  if (!g_add || !f_const || !f_sum || !f_alloc || !g_grow || !g_arena || !g_large) return 11;"
+      "  if (g_add(19, 23) != 42) return 12;"
+      "  if (g_trim) g_trim();"
+      "  if (f_const() != 10) return 13;"
+      "  if (read_anon_kib(&vm1, &rss1)) {"
+      "    long dvm = vm1 - vm0, drss = rss1 - rss0;"
+      "    if (dvm > 1024) { fprintf(stderr, \"cold VmSize delta=%ld KiB > 1024\\n\", dvm); return 14; }"
+      "    if (drss >= 64) { fprintf(stderr, \"cold RSS delta=%ld KiB >= 64\\n\", drss); return 15; }"
+      "  }"
+      "  uint8_t buf[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};"
+      "  if (f_sum(buf, 16) != 136) return 16;"
+      "  if (read_anon_kib(&vm2, &rss2)) {"
+      "    long dvm = vm2 - vm0, drss = rss2 - rss0;"
+      "    if (dvm > 5120) { fprintf(stderr, \"view VmSize delta=%ld KiB > 5120\\n\", dvm); return 17; }"
+      "    if (drss >= 64) { fprintf(stderr, \"view RSS delta=%ld KiB >= 64\\n\", drss); return 18; }"
+      "  }"
+      "  if (g_grow(200000) != 20000100000LL) return 19;"
+      "  if (g_grow(8000) != 32004000) return 20;"
+      "  pthread_t th[4];"
+      "  for (int i = 0; i < 4; i++) if (pthread_create(&th[i], NULL, thr_fn, (void *)(intptr_t)i) != 0) return 21;"
+      "  for (int i = 0; i < 4; i++) { void *ret = NULL; pthread_join(th[i], &ret); if (ret != NULL) return 22; }"
+      "  if (g_detach) g_detach();"
+      "  if (f_shut && f_shut() != 0) return 23;"
+      "  return 0;"
+      "}")
+    "\n"))
+
 (def- run-suite ((tmp str)) -> str (!io !exec !fs)
   (let* ((src (cat tmp "/cold_lib.aln"))
          (hdr (cat tmp "/cold_lib.h"))
@@ -34,37 +158,7 @@
          (sox64 (cat tmp "/libcold.so"))
          (csrc (cat tmp "/cold_main.c"))
          (cbin (cat tmp "/cold_main"))
-         (_ws (write-file src
-                (string-join
-                  (list
-                    "(def add-i64 ((a int) (b int)) -> int (+ a b))"
-                    "(def get-const () -> int (car '(10 20 30 40)))"
-                    "(def sum-loop ((v mut-bytes) (i i64) (n i64) (acc int)) -> int"
-                    "  (if (>= i n) acc"
-                    "    (sum-loop v (+ i 1) n (+ acc (mut-bytes-u8-at v i)))))"
-                    "(def sum-view ((v mut-bytes)) -> int (sum-loop v 0 (mut-bytes-len v) 0))"
-                    "(def alloc-loop ((n int) (acc int)) -> int"
-                    "  (if (<= n 0) acc"
-                    "    (let ((p (cons n nil)))"
-                    "      (alloc-loop (- n 1) (+ acc (car p))))))"
-                    "(def build-list ((n int) (acc (list int))) -> (list int)"
-                    "  (if (<= n 0) acc (build-list (- n 1) (cons n acc))))"
-                    "(def list-sum ((xs (list int)) (acc int)) -> int"
-                    "  (if (null xs) acc (list-sum (cdr xs) (+ acc (car xs)))))"
-                    "(def retain-grow ((n int)) -> int (list-sum (build-list n nil) 0))"
-                    "(def arena-first ((n int)) -> int"
-                    "  (with-arena (list-sum (build-list n nil) 0)))"
-                    "(def large-first ((n int)) -> int"
-                    "  (let* (((v !u8-vec) (u8-vec-make 5242880 7)))"
-                    "    (+ (u8-vec-ref v 0) (list-sum (build-list n nil) 0))))"
-                    "(export-c \"cold_add\" add-i64 ((a i64) (b i64)) -> i64)"
-                    "(export-c \"cold_const\" get-const () -> i64)"
-                    "(export-c \"cold_sum\" sum-view ((v c-bytes-view)) -> i64)"
-                    "(export-c \"cold_alloc\" alloc-loop ((n i64) (acc i64)) -> i64)"
-                    "(export-c \"cold_grow\" retain-grow ((n i64)) -> i64)"
-                    "(export-c \"cold_arena\" arena-first ((n i64)) -> i64)"
-                    "(export-c \"cold_large\" large-first ((n i64)) -> i64)")
-                  "\n")))
+         (_ws (write-file src (cold-lib-aln-src)))
          (_bx (must-run (list "./build/alien" "-Os" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi"
                               "--verify-ir" "--emit-header" hdr "--file" src "--out-obj" ox64) "x64 compile"))
          (_ba (must-run (list "./build/alien" "-Os" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi"
@@ -72,116 +166,192 @@
          (_bw (must-run (list "./build/alien" "-Os" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi"
                               "--verify-ir" "--target" "x86-64-pc-windows-msvc" "--file" src "--out-obj" owin) "win64 compile"))
          (gcc-bin (resolve-cmd "gcc"))
-         (_crun (if (> (string-length gcc-bin) 0)
-                  (let* ((_so (must-run (list gcc-bin "-shared" "-o" sox64 ox64 "-lpthread") "link .so"))
-                         (_wc (write-file csrc
-                                (string-join
-                                  (list
-                                    "#include <stdint.h>"
-                                    "#include <stddef.h>"
-                                    "#include <stdio.h>"
-                                    "#include <string.h>"
-                                    "#include <dlfcn.h>"
-                                    "#include <pthread.h>"
-                                    "static int read_anon_kib(long *out_vm, long *out_rss) {"
-                                    "  FILE *f = fopen(\"/proc/self/smaps\", \"r\");"
-                                    "  if (!f) return 0;"
-                                    "  char hdr[512] = \"\", line[256];"
-                                    "  long sz = 0, rss = 0, vm_tot = 0, rss_tot = 0;"
-                                    "  int have = 0;"
-                                    "  while (fgets(line, sizeof(line), f)) {"
-                                    "    unsigned long a, b;"
-                                    "    if (sscanf(line, \"%lx-%lx \", &a, &b) == 2) {"
-                                    "      if (have && !strchr(hdr, '/') && !strchr(hdr, '[') && sz >= 64) {"
-                                    "        vm_tot += sz; rss_tot += rss;"
-                                    "      }"
-                                    "      strncpy(hdr, line, sizeof(hdr) - 1); hdr[sizeof(hdr) - 1] = 0;"
-                                    "      sz = rss = 0; have = 1;"
-                                    "    } else if (sscanf(line, \"Size: %ld kB\", &sz) == 1) {}"
-                                    "    else if (sscanf(line, \"Rss: %ld kB\", &rss) == 1) {}"
-                                    "  }"
-                                    "  if (have && !strchr(hdr, '/') && !strchr(hdr, '[') && sz >= 64) {"
-                                    "    vm_tot += sz; rss_tot += rss;"
-                                    "  }"
-                                    "  fclose(f);"
-                                    "  *out_vm = vm_tot; *out_rss = rss_tot;"
-                                    "  return 1;"
-                                    "}"
-                                    "typedef int64_t (*fn_i64_i64)(int64_t, int64_t);"
-                                    "typedef int64_t (*fn_i64_v)(void);"
-                                    "typedef int64_t (*fn_i64_1)(int64_t);"
-                                    "typedef int64_t (*fn_view)(const uint8_t *, size_t);"
-                                    "typedef void (*fn_v)(void);"
-                                    "static fn_i64_i64 g_add; static fn_i64_1 g_arena; static fn_i64_1 g_grow; static fn_i64_1 g_large; static fn_v g_detach; static fn_i64_v g_trim;"
-                                    "static void *thr_fn(void *arg) {"
-                                    "  int id = (int)(intptr_t)arg;"
-                                    "  if (g_add(id, 10) != id + 10) return (void *)1;"
-                                    "  if (g_trim) g_trim();"
-                                    "  if (id == 3) { if (g_large(200000) != 20000100007LL) return (void *)4; }"
-                                    "  else { if (g_arena(200) != 20100) return (void *)2; if (g_grow(5000) != 12502500) return (void *)3; }"
-                                    "  if (g_detach) g_detach();"
-                                    "  return NULL;"
-                                    "}"
-                                    "int main(int argc, char **argv) {"
-                                    "  long vm0 = 0, rss0 = 0, vm1 = 0, rss1 = 0, vm2 = 0, rss2 = 0;"
-                                    "  if (!read_anon_kib(&vm0, &rss0)) return 77;"
-                                    "  void *h = dlopen(argv[1], RTLD_NOW);"
-                                    "  if (!h) return 10;"
-                                    "  g_add = (fn_i64_i64)dlsym(h, \"cold_add\");"
-                                    "  fn_i64_v f_const = (fn_i64_v)dlsym(h, \"cold_const\");"
-                                    "  fn_view f_sum = (fn_view)dlsym(h, \"cold_sum\");"
-                                    "  fn_i64_i64 f_alloc = (fn_i64_i64)dlsym(h, \"cold_alloc\");"
-                                    "  g_grow = (fn_i64_1)dlsym(h, \"cold_grow\");"
-                                    "  g_arena = (fn_i64_1)dlsym(h, \"cold_arena\");"
-                                    "  g_large = (fn_i64_1)dlsym(h, \"cold_large\");"
-                                    "  g_trim = (fn_i64_v)dlsym(h, \"alien_lib_thread_trim\");"
-                                    "  g_detach = (fn_v)dlsym(h, \"alien_lib_thread_detach\");"
-                                    "  fn_i64_v f_shut = (fn_i64_v)dlsym(h, \"alien_lib_shutdown\");"
-                                    "  if (!g_add || !f_const || !f_sum || !f_alloc || !g_grow || !g_arena || !g_large) return 11;"
-                                    "  if (g_add(19, 23) != 42) return 12;"
-                                    "  if (g_trim) g_trim();"
-                                    "  if (f_const() != 10) return 13;"
-                                    "  if (read_anon_kib(&vm1, &rss1)) {"
-                                    "    long dvm = vm1 - vm0, drss = rss1 - rss0;"
-                                    "    if (dvm > 1024) { fprintf(stderr, \"cold VmSize delta=%ld KiB > 1024\\n\", dvm); return 14; }"
-                                    "    if (drss >= 64) { fprintf(stderr, \"cold RSS delta=%ld KiB >= 64\\n\", drss); return 15; }"
-                                    "  }"
-                                    "  uint8_t buf[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};"
-                                    "  if (f_sum(buf, 16) != 136) return 16;"
-                                    "  if (read_anon_kib(&vm2, &rss2)) {"
-                                    "    long dvm = vm2 - vm0, drss = rss2 - rss0;"
-                                    "    if (dvm > 5120) { fprintf(stderr, \"view VmSize delta=%ld KiB > 5120\\n\", dvm); return 17; }"
-                                    "    if (drss >= 64) { fprintf(stderr, \"view RSS delta=%ld KiB >= 64\\n\", drss); return 18; }"
-                                    "  }"
-                                    "  if (g_grow(200000) != 20000100000LL) return 19;"
-                                    "  if (g_grow(8000) != 32004000) return 20;"
-                                    "  pthread_t th[4];"
-                                    "  for (int i = 0; i < 4; i++) if (pthread_create(&th[i], NULL, thr_fn, (void *)(intptr_t)i) != 0) return 21;"
-                                    "  for (int i = 0; i < 4; i++) { void *ret = NULL; pthread_join(th[i], &ret); if (ret != NULL) return 22; }"
-                                    "  if (g_detach) g_detach();"
-                                    "  if (f_shut && f_shut() != 0) return 23;"
-                                    "  return 0;"
-                                    "}")
-                                  "\n")))
-                         (_cc (must-run (list gcc-bin "-O2" csrc "-ldl" "-lpthread" "-o" cbin) "gcc harness"))
-                         (rr (sh/exec-cmd (list cbin sox64) ""))
-                         (rrc (vec-ref rr 0)))
-                    (if (= rrc 77)
-                      "[SKIP] lib_cold_start_rss: /proc/self/smaps unavailable"
-                      (if (= rrc 0)
-                        ""
-                        (error (cat "run cold-start RSS harness failed (rc="
-                                    (cat (number-to-string rrc) (cat "): " (cat (vec-ref rr 1) (vec-ref rr 2)))))))))
-                  "[SKIP] lib_cold_start_rss: gcc not found")))
+         (_crun
+           (if (> (string-length gcc-bin) 0)
+             (let* ((_so (must-run (list gcc-bin "-shared" "-o" sox64 ox64 "-lpthread") "link .so"))
+                    (_wc (write-file csrc (cold-main-c-src)))
+                    (_cc (must-run (list gcc-bin "-O2" csrc "-ldl" "-lpthread" "-o" cbin) "gcc harness"))
+                    (rr (sh/exec-cmd (list cbin sox64) ""))
+                    (rrc (vec-ref rr 0)))
+               (cond
+                 ((= rrc 77)
+                  "[SKIP] lib_cold_start_rss: /proc/self/smaps unavailable")
+                 ((= rrc 0) "")
+                 (t
+                  (error (cat "run cold-start RSS harness failed (rc="
+                              (cat (number-to-string rrc) (cat "): " (cat (vec-ref rr 1) (vec-ref rr 2)))))))))
+             "[SKIP] lib_cold_start_rss: gcc not found")))
     (assert-true t "lib_cold_start_rss_test")
     _crun))
+
+(def- lazy-los-aln-src () -> str
+  (string-join
+    (list
+      "(def send-loop ((tid int) (k i64) (tag i64)) -> int (!actors !net)"
+      "  (if (fx<= k 0)"
+      "    0"
+      "    (let* (((v !u8-vec) (u8-vec-make 1048576 (fx+ 33 (fxand (fx+ tag k) 63))))"
+      "           (s (bytes-from-tvec v 0 1048576)))"
+      "      (send (make-pid 0 tid) s)"
+      "      (send-loop tid (fx- k 1) tag))))"
+      "(def start-sender ((tid int) (n i64) (tag i64)) -> int (!actors !net)"
+      "  (let ((_p (spawn (lambda () -> int (send-loop tid n tag)) nil)))"
+      "    1))"
+      "(def reg-lazy () -> int !actors"
+      "  (let ((x (recv-timeout 1)))"
+      "    (if (null x) 1 2)))"
+      "(def recv-len () -> int !actors"
+      "  (let ((x (recv)))"
+      "    (if (stringp x) (len x) -1)))"
+      "(def recv-hold () -> int (!actors !ffi)"
+      "  (let ((x (recv)))"
+      "    (if (stringp x) (ffi-handle-new x) -1)))"
+      "(def check-hold ((h int)) -> int !ffi"
+      "  (let ((x (ffi-handle-get h)))"
+      "    (if (stringp x) (+ (len x) (byte x 0)) -1)))"
+      "(def free-hold ((h int)) -> int !ffi"
+      "  (ffi-handle-free h))"
+      "(export-c \"llos_start\" start-sender ((tid i64) (n i32) (tag i32)) -> i64)"
+      "(export-c \"llos_reg\" reg-lazy () -> i64)"
+      "(export-c \"llos_recv_len\" recv-len () -> i64)"
+      "(export-c \"llos_recv_hold\" recv-hold () -> i64)"
+      "(export-c \"llos_check_hold\" check-hold ((h i64)) -> i64)"
+      "(export-c \"llos_free_hold\" free-hold ((h i64)) -> i64)")
+    "\n"))
+
+(def- lazy-los-c-src () -> str
+  (string-join
+    (list
+      "#include <stdint.h>"
+      "#include <stdio.h>"
+      "#include <string.h>"
+      "#include <pthread.h>"
+      "extern int64_t llos_start(int64_t tid, int32_t n, int32_t tag);"
+      "extern int64_t llos_reg(void);"
+      "extern int64_t llos_recv_len(void);"
+      "extern int64_t llos_recv_hold(void);"
+      "extern int64_t llos_check_hold(int64_t h);"
+      "extern int64_t llos_free_hold(int64_t h);"
+      "extern int64_t alien_lib_thread_trim(void);"
+      "extern void alien_lib_thread_detach(void);"
+      "extern int64_t alien_lib_shutdown(void);"
+      "static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;"
+      "static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;"
+      "static int g_phase = 0;"
+      "static void set_phase(int p) {"
+      "  pthread_mutex_lock(&g_mu); g_phase = p; pthread_cond_signal(&g_cv); pthread_mutex_unlock(&g_mu);"
+      "}"
+      "static int wait_phase(int want) {"
+      "  pthread_mutex_lock(&g_mu);"
+      "  while (g_phase < want) pthread_cond_wait(&g_cv, &g_mu);"
+      "  int p = g_phase;"
+      "  pthread_mutex_unlock(&g_mu);"
+      "  return p;"
+      "}"
+      "static long read_rss_kib(void) {"
+      "  FILE *f = fopen(\"/proc/self/status\", \"r\");"
+      "  if (!f) return -1;"
+      "  char line[256]; long rss = -1;"
+      "  while (fgets(line, sizeof(line), f)) {"
+      "    if (sscanf(line, \"VmRSS: %ld kB\", &rss) == 1) break;"
+      "  }"
+      "  fclose(f);"
+      "  return rss;"
+      "}"
+      "static void *lazy_worker(void *arg) {"
+      "  (void)arg;"
+      "  if (llos_reg() != 1) { set_phase(99); return (void *)1; }"
+      "  long r0 = read_rss_kib();"
+      "  if (r0 < 0) { set_phase(99); return (void *)77; }"
+      "  set_phase(1);"
+      "  for (int i = 0; i < 40; i++) {"
+      "    if (llos_recv_len() != 1048576) { set_phase(99); return (void *)2; }"
+      "    if ((i % 10) == 9) alien_lib_thread_trim();"
+      "  }"
+      "  long r_dead = read_rss_kib();"
+      "  if (r_dead - r0 > 20480) {"
+      "    fprintf(stderr, \"lazy-TC dead LOS leaked RSS delta=%ld KiB (>20480)\\n\", r_dead - r0);"
+      "    set_phase(99); return (void *)3;"
+      "  }"
+      "  set_phase(2);"
+      "  int64_t hs[40];"
+      "  for (int i = 0; i < 40; i++) {"
+      "    hs[i] = llos_recv_hold();"
+      "    if (hs[i] <= 0) return (void *)4;"
+      "  }"
+      "  for (int i = 0; i < 16; i++) {"
+      "    if (llos_recv_len() != 1048576) return (void *)5;"
+      "  }"
+      "  alien_lib_thread_trim();"
+      "  for (int i = 0; i < 40; i++) {"
+      "    int64_t v = llos_check_hold(hs[i]);"
+      "    if (v < 1048576 + 33 || v > 1048576 + 96) {"
+      "      fprintf(stderr, \"live LOS handle %d corrupted: %lld\\n\", i, (long long)v);"
+      "      return (void *)6;"
+      "    }"
+      "  }"
+      "  long r_held = read_rss_kib();"
+      "  for (int i = 0; i < 40; i++) {"
+      "    if (llos_free_hold(hs[i]) != 1) return (void *)7;"
+      "  }"
+      "  alien_lib_thread_trim();"
+      "  long r_freed = read_rss_kib();"
+      "  if (r_held - r_freed < 30720) {"
+      "    fprintf(stderr, \"freed sub=144 handles not reclaimed: held=%ld freed=%ld drop=%ld KiB (<30720)\\n\","
+      "            r_held, r_freed, r_held - r_freed);"
+      "    return (void *)8;"
+      "  }"
+      "  alien_lib_thread_detach();"
+      "  return NULL;"
+      "}"
+      "int main(void) {"
+      "  pthread_t th; void *ret = NULL;"
+      "  if (pthread_create(&th, NULL, lazy_worker, NULL) != 0) return 10;"
+      "  if (wait_phase(1) == 1 && llos_start(2, 40, 7) != 1) return 11;"
+      "  if (wait_phase(2) == 2 && llos_start(2, 56, 17) != 1) return 12;"
+      "  pthread_join(th, &ret);"
+      "  if (ret == (void *)77) return 77;"
+      "  if (ret != NULL) return 20 + (int)(intptr_t)ret;"
+      "  alien_lib_thread_detach();"
+      "  if (alien_lib_shutdown() != 0) return 30;"
+      "  return 0;"
+      "}")
+    "\n"))
+
+(def- run-lazy-los-suite ((tmp str)) -> str (!io !exec !fs)
+  (let* ((src (cat tmp "/lazy_los.aln"))
+         (ox64 (cat tmp "/lazy_los_x64.o"))
+         (oa64 (cat tmp "/lazy_los_a64.o"))
+         (csrc (cat tmp "/lazy_los_main.c"))
+         (cbin (cat tmp "/lazy_los_main"))
+         (_ws (write-file src (lazy-los-aln-src)))
+         (_bx (must-run (list "./build/alien" "-O2" "--lib" "--caps" "ffi,actors,net"
+                              "--verify-ir" "--file" src "--out-obj" ox64) "lazy-los x64 compile"))
+         (_ba (must-run (list "./build/alien" "-O2" "--lib" "--caps" "ffi,actors,net"
+                              "--verify-ir" "--target" "aarch64-linux" "--file" src "--out-obj" oa64)
+                        "lazy-los a64 compile"))
+         (gcc-bin (resolve-cmd "gcc")))
+    (if (> (string-length gcc-bin) 0)
+      (let* ((_wc (write-file csrc (lazy-los-c-src)))
+             (_cc (must-run (list gcc-bin "-O2" csrc ox64 "-lpthread" "-o" cbin) "gcc lazy-los harness"))
+             (rr (sh/exec-cmd (list cbin) ""))
+             (rrc (vec-ref rr 0)))
+        (cond
+          ((= rrc 77)
+           "[SKIP] lib_cold_start_rss: /proc/self/status unavailable")
+          ((= rrc 0) "")
+          (t
+           (error (cat "run lazy-los harness failed (rc="
+                       (cat (number-to-string rrc) (cat "): " (cat (vec-ref rr 1) (vec-ref rr 2)))))))))
+      "[SKIP] lib_cold_start_rss: gcc not found")))
 
 (def xa-cli-main () -> int (!io !exec !fs)
   (let* ((tmp-raw (must-run (list "mktemp" "-d") "mktemp"))
          (tmp (substring tmp-raw 0 (- (string-length tmp-raw) 1)))
-         (skip-msg (run-suite tmp))
+         (skip1 (run-suite tmp))
+         (skip2 (if (> (string-length skip1) 0) skip1 (run-lazy-los-suite tmp)))
          (_rm (sh/exec-cmd (list "rm" "-rf" tmp) "")))
-    (if (> (string-length skip-msg) 0)
-      (print skip-msg)
+    (if (> (string-length skip2) 0)
+      (print skip2)
       (print "PASS: lib_cold_start_rss_test"))
     0))
