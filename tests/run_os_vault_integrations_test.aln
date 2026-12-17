@@ -790,6 +790,76 @@
                              (if (fx= (at rr 0) 0) "" (cat " ERR=" (at rr 2))))))))))
     t2))
 
+;; Hardening regressions for tools/alienkey.aln: symlinked ancestors, .., dangling leaf, control bytes,
+;; deleted cwd, deep cwd ENAMETOOLONG (>=4094 B), dir target, missing --cat, non-hanging FIFO, and 0600 mode.
+(def- run-alienkey-hardening-tests ((t0 (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "vlt_cli_hard_"
+    (lambda ((td str)) -> (pair i64 i64)
+      (let* ((sh-script (cat "set -eu\n"
+               "ROOT=$(pwd)\n"
+               "AK=\"$ROOT/build/alien-run --lib-dir $ROOT/lib $ROOT/tools/alienkey.aln\"\n"
+               "export ALIENKEY_PASS='CliMaster#2026!'\n"
+               "mkdir -p '" td "/target' '" td "/real' '" td "/outdir' '" td "/bk_target' '" td "/fifo_store' '" td "/deep_target'\n"
+               "ln -s '" td "/target' '" td "/symdir'\n"
+               "ln -s '" td "/bk_target' '" td "/bk_sym'\n"
+               "ln -s '" td "/bk_target/ghost' '" td "/real/dangling.bk'\n"
+               "mkfifo '" td "/myfifo'\n"
+               "mkfifo '" td "/fifo_store/anchor.txt'\n"
+               "if $AK init '" td "/symdir/vault' --test-kdf >/dev/null 2>&1; then exit 81; fi\n"
+               "test ! -e '" td "/target/vault'\n"
+               "if $AK init '" td "/real/../symdir/vault2' --test-kdf >/dev/null 2>&1; then exit 91; fi\n"
+               "test ! -e '" td "/target/vault2'\n"
+               "BADNL=$(printf '%s/bad\\nname' '" td "/real')\n"
+               "if $AK init \"$BADNL\" --test-kdf >/dev/null 2>&1; then exit 92; fi\n"
+               "$AK init '" td "/real/vault' --test-kdf >/dev/null\n"
+               "if ALIENKEY_SECRET='S' $AK add '" td "/real/vault' D u https://d.example --cat >/dev/null 2>&1; then exit 82; fi\n"
+               "ALIENKEY_SECRET='S' $AK add '" td "/real/vault' D u https://d.example --cat site >/dev/null\n"
+               "if $AK backup '" td "/real/vault' '" td "/outdir' >/dev/null 2>&1; then exit 83; fi\n"
+               "test -z \"$(ls -A '" td "/outdir')\"\n"
+               "if $AK backup '" td "/real/vault' '" td "/bk_sym/out.bk' >/dev/null 2>&1; then exit 84; fi\n"
+               "test -z \"$(ls -A '" td "/bk_target')\"\n"
+               "if $AK backup '" td "/real/vault' '" td "/real/dangling.bk' >/dev/null 2>&1; then exit 93; fi\n"
+               "test ! -e '" td "/bk_target/ghost'\n"
+               ;; FIFO checks must refuse with rc 1 + 'not a regular file' (timeout rc 124 MUST FAIL!):
+               "set +e\n"
+               "E1=$(timeout 3 env ALIENKEY_PASS='CliMaster#2026!' ALIENKEY_RK1='dummy' $AK restore '" td "/myfifo' '" td "/real/r2' --test-kdf 2>&1); RC1=$?\n"
+               "E2=$(timeout 3 env ALIENKEY_PASS='CliMaster#2026!' $AK import '" td "/real/vault' csv '" td "/myfifo' 2>&1); RC2=$?\n"
+               "E3=$(timeout 3 env ALIENKEY_PASS='CliMaster#2026!' $AK list '" td "/fifo_store' 2>&1); RC3=$?\n"
+               "set -e\n"
+               "test \"$RC1\" -eq 1 && printf '%s' \"$E1\" | grep -q 'not a regular file'\n"
+               "test \"$RC2\" -eq 1 && printf '%s' \"$E2\" | grep -q 'not a regular file'\n"
+               "test \"$RC3\" -eq 1 && printf '%s' \"$E3\" | grep -q 'not a regular file'\n"
+               ;; Deleted cwd (getcwd fails -> fail closed with ERR_PERM):
+               "mkdir -p '" td "/vanish'\n"
+               "set +e\n"
+               "E4=$(cd '" td "/vanish' && rmdir '" td "/vanish' && $AK init relv --test-kdf 2>&1); RC4=$?\n"
+               "set -e\n"
+               "test \"$RC4\" -eq 1 && printf '%s' \"$E4\" | grep -q 'ERR_PERM'\n"
+               ;; Deep cwd (>=4094 B -> ENAMETOOLONG on lstat must fail closed, never traverse symlink):
+               "mkdir -p '" td "/deep'\n"
+               "(cd '" td "/deep'\n"
+               " SEG=$(printf '%0200d' 0 | tr '0' 'd')\n"
+               " while [ ${#PWD} -lt 3880 ]; do mkdir \"$SEG\" && cd \"$SEG\"; done\n"
+               " REM=$((4094 - ${#PWD} - 1))\n"
+               " if [ \"$REM\" -gt 0 ]; then LAST=$(printf \"%0${REM}d\" 0 | tr '0' 'e'); mkdir \"$LAST\" && cd \"$LAST\"; fi\n"
+               " ln -s '" td "/deep_target' l\n"
+               " set +e\n"
+               " E5=$($AK init l/vault --test-kdf 2>&1); RC5=$?\n"
+               " E6=$($AK backup '" td "/real/vault' l/out.bk 2>&1); RC6=$?\n"
+               " set -e\n"
+               " test \"$RC5\" -eq 1 && printf '%s' \"$E5\" | grep -q 'ERR_PERM'\n"
+               " test \"$RC6\" -eq 1 && printf '%s' \"$E6\" | grep -q 'ERR_PERM'\n"
+               ")\n"
+               "test -z \"$(ls -A '" td "/deep_target')\"\n"
+               "ln -s '" td "/real/vault' '" td "/vlink'\n"
+               "if $AK audit '" td "/vlink' >/dev/null 2>&1; then exit 87; fi\n"
+               "$AK backup '" td "/real/vault' '" td "/real/good.bk' >/dev/null 2>&1\n"
+               "test \"$(stat -c '%a' '" td "/real/good.bk')\" = '600'\n"))
+             (rr (sh/exec-cmd (list "sh" "-c" sh-script) "")))
+        (chk t0 (fx= (at rr 0) 0)
+             (cat "alienkey CLI hardening (symlinked ancestors, .., dangling, ctrl, getcwd, ENAMETOOLONG, dir, --cat, FIFO, 0600)"
+                  (if (fx= (at rr 0) 0) "" (cat " rc=" (str (at rr 0)) " err=" (at rr 2)))))))))
+
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((t0 (cons 0 0))
          (t1 (run-whole-bridge-tests t0))
@@ -802,8 +872,9 @@
          (t7b (run-browser-v18-live-adapter-tests t7))
          (t8 (run-tls13-and-secretslot-tests t7b))
          (t9 (run-ssh-and-cli-tests t8))
-         (pass (car t9))
-         (fail (cdr t9)))
+         (t10 (run-alienkey-hardening-tests t9))
+         (pass (car t10))
+         (fail (cdr t10)))
     (print (cat (if (fx= fail 0) "[PASS] " "[FAIL] ")
                 "run_os_vault_integrations_test: " (str pass) " passed, " (str fail) " failed"))
     (if (fx= fail 0) 0 1)))
