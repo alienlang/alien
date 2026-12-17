@@ -701,6 +701,137 @@
          (chk "hnsw batch-dist dim-8 rescale Cosine == single" (batch-dist-metric-ok (vec/VecDistCosine) data qs 3 16))
          (chk "hnsw batch-dist dim-8 rescale IP == single" (batch-dist-metric-ok (vec/VecDistIP) data qs 3 16)))))
 
+;; Build n deterministic vectors and custom external ids (including negative and extreme i61 ids).
+(def- mk-flat-vecs ((i i64) (n i64) (dim i64) (st i64) (vs (!vec f32-vec)) (ids !i64-vec))
+    -> (pair (vec f32-vec) i64-vec)
+  (if (fx>= i n) (cons vs ids)
+    (let* ((pr (gen-rand-vec dim st))
+           (id (cond ((fx= i 0) (dbt/DB-I61-MIN)) ((fx= i 1) -1) ((fx= i 2) (dbt/DB-I61-MAX)) (t (fx+ 1000 (fx* i 7))))))
+      (mk-flat-vecs (fx+ i 1) n dim (cdr pr) (vec-set vs i (car pr)) (i64-vec-set ids i id)))))
+
+;; Insert vs[i..end) with ids[i..end) into FlatVecIndex ix incrementally.
+(def- flat-ins-range ((ix vec/FlatVecIndex) (vs (vec f32-vec)) (ids i64-vec) (i i64) (end i64)) -> vec/FlatVecIndex
+  (if (fx>= i end) ix
+    (flat-ins-range (vec/flat-vec-insert ix (i64-vec-ref ids i) (vec-ref vs i)) vs ids (fx+ i 1) end)))
+
+;; Exact equality of two (id . dist) search result lists.
+(def- res-exact-eq ((a (list (pair i64 f64))) (b (list (pair i64 f64)))) -> bool
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    (t (and (fx= (car (car a)) (car (car b))) (f64= (cdr (car a)) (cdr (car b))) (res-exact-eq (cdr a) (cdr b))))))
+
+;; Check i64-vec equality across lanes i..n-1.
+(def- i64v-eq ((a i64-vec) (b i64-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (i64-vec-ref a i) (i64-vec-ref b i))) nil)
+    (t (i64v-eq a b (fx+ i 1) n))))
+
+;; Verify incremental chunked FlatVecIndex matches bulk flat-vec-build on search, batch search, codec, and persistence.
+(def- flat-chunked-metric-ok ((m vec/VecDist) (vs (vec f32-vec)) (ids i64-vec) (qs (vec f32-vec)) (dim i64)) -> bool
+  (let* ((n (len vs))
+         (bulk (vec/flat-vec-build m dim ids vs))
+         (s31 (flat-ins-range (vec/flat-vec-new m dim) vs ids 0 31))
+         (s32 (flat-ins-range s31 vs ids 31 32))
+         (s64 (flat-ins-range s32 vs ids 32 64))
+         (bulk32 (vec/flat-vec-build m dim (slice-i64 ids 0 32 (i64-vec-make 32 0)) (slice-f32-vec vs 0 32 nil)))
+         (bulk64 (vec/flat-vec-build m dim (slice-i64 ids 0 64 (i64-vec-make 64 0)) (slice-f32-vec vs 0 64 nil)))
+         (s70 (flat-ins-range s64 vs ids 64 70))
+         (inc (flat-ins-range s70 vs ids 70 n))
+         (enc-b (vec/vec-index-encode bulk))
+         (enc-i (vec/vec-index-encode inc))
+         (dec-ok (match (vec/vec-index-decode enc-i)
+                   ((res/Ok d) (and (fx= (vec/flat-vec-count d) n)
+                                    (res-exact-eq (vec/flat-vec-search d (vec-ref qs 0) 10)
+                                                  (vec/flat-vec-search bulk (vec-ref qs 0) 10))))
+                   ((res/Err _) nil)))
+         (b-batch (vec/flat-vec-search-batch bulk qs 8))
+         (i-batch (vec/flat-vec-search-batch inc qs 8))
+         ;; Also test mixed base (40 rows, implicit empty ids) + 100 overlay inserts!
+         (base-vs (slice-f32-vec vs 0 40 nil))
+         (mix0 (vec/flat-vec-build m dim (i64-vec-make 0 0) base-vs))
+         (mix1 (flat-ins-range mix0 vs ids 40 n))
+         (mix-ids (patch-prefix-ids ids 0 40 (i64-vec-make n 0)))
+         (mix-ref (vec/flat-vec-build m dim mix-ids vs))
+         (mix-enc-ok (equal (vec/vec-index-encode mix1) (vec/vec-index-encode mix-ref)))
+         (mix-s-ok (res-exact-eq (vec/flat-vec-search mix1 (vec-ref qs 1) 12)
+                                 (vec/flat-vec-search mix-ref (vec-ref qs 1) 12))))
+    (and (fx= (vec/flat-vec-count s31) 31)
+         (fx= (vec/flat-vec-count s32) 32)
+         (fx= (vec/flat-vec-count s64) 64)
+         (fx= (vec/flat-vec-count s70) 70)
+         (fx= (vec/flat-vec-count inc) n)
+         ;; Earlier snapshots stay persistent, keep rows in the overlay (structurally distinct from bulk), and encode identically.
+         (not (equal s32 bulk32))
+         (not (equal s64 bulk64))
+         (equal (vec/vec-index-encode s31)
+                (vec/vec-index-encode (vec/flat-vec-build m dim (slice-i64 ids 0 31 (i64-vec-make 31 0)) (slice-f32-vec vs 0 31 nil))))
+         (equal (vec/vec-index-encode s32) (vec/vec-index-encode bulk32))
+         (equal (vec/vec-index-encode s64) (vec/vec-index-encode bulk64))
+         (equal enc-b enc-i)
+         dec-ok
+         (res-exact-eq (vec/flat-vec-search inc (vec-ref qs 0) 10) (vec/flat-vec-search bulk (vec-ref qs 0) 10))
+         (i64v-eq b-batch i-batch 0 (i64-vec-len b-batch))
+         mix-enc-ok
+         mix-s-ok)))
+
+;; Slice vs[i..end) into a new (vec f32-vec).
+(def- slice-f32-vec ((vs (vec f32-vec)) (i i64) (end i64) (acc (list f32-vec))) -> (vec f32-vec)
+  (if (fx>= i end) (apply vec (reverse acc)) (slice-f32-vec vs (fx+ i 1) end (cons (vec-ref vs i) acc))))
+
+;; Slice ids[i..end) into affine dst.
+(def- slice-i64 ((ids i64-vec) (i i64) (end i64) (dst !i64-vec)) -> i64-vec
+  (if (fx>= i end) dst (slice-i64 ids (fx+ i 1) end (i64-vec-set dst i (i64-vec-ref ids i)))))
+
+;; Fill dst[0..base-n) with implicit 0..base-n-1 and dst[base-n..n) with ids[base-n..n).
+(def- patch-prefix-ids ((ids i64-vec) (i i64) (base-n i64) (dst !i64-vec)) -> i64-vec
+  (if (fx>= i (i64-vec-len ids)) dst
+    (patch-prefix-ids ids (fx+ i 1) base-n (i64-vec-set dst i (if (fx< i base-n) i (i64-vec-ref ids i))))))
+
+;; Build nq query vectors for multi-block (>64) batch search parity checks.
+(def- mk-flat-qs ((i i64) (nq i64) (dim i64) (st i64) (out (!vec f32-vec))) -> (vec f32-vec)
+  (if (fx>= i nq) out
+    (let ((pr (gen-rand-vec dim st)))
+      (mk-flat-qs (fx+ i 1) nq dim (cdr pr) (vec-set out i (car pr))))))
+
+;; Insert 64 high-dim vectors into FlatVecIndex (row 0 uses v2, rows 31 and 63 use v1 with ids 7777/8888, others use v0).
+(def- flat-ins-big64 ((ix vec/FlatVecIndex) (v0 f32-vec) (v1 f32-vec) (v2 f32-vec) (i i64)) -> vec/FlatVecIndex
+  (if (fx>= i 64) ix
+    (let* ((v (cond ((fx= i 0) v2) ((or (fx= i 31) (fx= i 63)) v1) (t v0)))
+           (id (cond ((fx= i 31) 7777) ((fx= i 63) 8888) (t (fx+ 1000 i)))))
+      (flat-ins-big64 (vec/flat-vec-insert ix id v) v0 v1 v2 (fx+ i 1)))))
+
+;; Regression: flat-concat-chunks merging past Alien's 64 MiB string cap (dim=524280, fw=524288, 64 rows = 128 MiB).
+(def- test-flat-insert-over-64mib () -> bool
+  (let* ((dim 524280)
+         (v0 (f32-vec-set (f32-vec-set (f32-vec-make dim 0.0) 0 1.0) 524279 2.0))
+         (v1 (f32-vec-set (f32-vec-set (f32-vec-make dim 0.0) 0 3.0) 524279 -1.0))
+         (v2 (f32-vec-set (f32-vec-set (f32-vec-make dim 0.0) 0 2.0) 524279 -1.0))
+         (ix64 (flat-ins-big64 (vec/flat-vec-new (vec/VecDistL2) dim) v0 v1 v2 0))
+         (ix65 (vec/flat-vec-insert ix64 9999 v0))
+         (res (vec/flat-vec-search ix64 v1 3))
+         (exp (list (cons 7777 0.0) (cons 8888 0.0) (cons 1000 1.0)))
+         (bres (vec/flat-vec-search-batch ix64 (vec v1) 3)))
+    (and (fx= (vec/flat-vec-count ix64) 64)
+         (fx= (vec/flat-vec-count ix65) 64)
+         (res-exact-eq res exp)
+         (fx= (i64-vec-len bres) 3)
+         (fx= (i64-vec-ref bres 0) 7777)
+         (fx= (i64-vec-ref bres 1) 8888)
+         (fx= (i64-vec-ref bres 2) 1000))))
+
+;; Regression test: binary-counter chunked flat-vec-insert exact parity across L2, Cosine, IP (150 rows + 70 queries).
+(def- test-flat-insert-chunked-overlay () -> bool
+  (let* ((dim 8) (n 150)
+         (pr (mk-flat-vecs 0 n dim 24680 (vec-make n (f32-vec-make dim 0.0)) (i64-vec-make n 0)))
+         (vs (car pr)) (ids (cdr pr))
+         (qs (mk-flat-qs 0 70 dim 97531 (vec-make 70 (f32-vec-make dim 0.0)))))
+    (and (chk "flat-vec-insert chunked L2 exact parity + persistence" (flat-chunked-metric-ok (vec/VecDistL2) vs ids qs dim))
+         (chk "flat-vec-insert chunked Cosine exact parity + persistence" (flat-chunked-metric-ok (vec/VecDistCosine) vs ids qs dim))
+         (chk "flat-vec-insert chunked IP exact parity + persistence" (flat-chunked-metric-ok (vec/VecDistIP) vs ids qs dim))
+         (chk "flat-vec-insert >64 MiB chunk merge (dim=524280, n=64)" (test-flat-insert-over-64mib)))))
+
 ;; Index (1-based) of the first failing group of oks, or 0 when all pass.
 (def- first-fail ((oks (list bool)) (i i64)) -> i64
   (cond ((null oks) 0) ((car oks) (first-fail (cdr oks) (+ i 1))) (t i)))
@@ -712,7 +843,7 @@
           (test-recall 500 20 16 10 8 50 32 0.80 "HNSW-500x16d") (test-ivfsq8) (test-avec-codec) (test-determinism)
           (test-batch-build) (test-metrics) (test-simd-dots) (test-simd-beam) (test-simd-select) (test-flat-batch) (test-batch-dist)
           (test-flat-implicit-ids-insert) (test-l2-large-query-no-overflow) (test-l2-large-product-no-overflow)
-          (test-l2-prescale-norm-weight) (test-hnsw-batch-dist-rescale))
+          (test-l2-prescale-norm-weight) (test-hnsw-batch-dist-rescale) (test-flat-insert-chunked-overlay))
     1))
 
 ;; Runner entry: the VECTOR_SUITE_OK marker when every group passes, else the first failing group.
