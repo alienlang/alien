@@ -422,6 +422,7 @@ EXPECTED_EDGE_REPROS = (
     "full128_m3p2e40", "causal64_m3p2e40", "full128_m1e8", "causal64_m1e8",
     "full128_m1e11", "causal64_m1e11", "full128_sc1e20_pm1e20", "causal64_sc1e20_pm1e20",
     "im2col1d_bf16_ci_non8", "tr_bias_bf16_co_non4_odd_s",
+    "f32_fltmax_exact", "f32_v_nan_k1", "f32_v_nan_k16", "f32_v_nan_k0",
 )
 STRICT_ONE_EDGE_LIMITS: Dict[str, float] = {
     "bias_m2048": 1e-3,
@@ -726,6 +727,15 @@ def write_scorecard(args: argparse.Namespace) -> int:
         elif ename == "f32_nan_prop":
             if "row0_nans=64/64 row1_nans=0/64" not in rest:
                 raise RuntimeError(f"edge repro {ename} bad NaN propagation: {rest!r}")
+        elif ename == "f32_fltmax_exact":
+            if "row0[0]=0x7f7fffff (FLT_MAX=0x7f7fffff) k512_row0[0]=0x7f7fffff bit_identical=True" not in rest:
+                raise RuntimeError(f"edge repro {ename} bad FLT_MAX / future-K invariance: {rest!r}")
+        elif ename in ("f32_v_nan_k1", "f32_v_nan_k16"):
+            if "row0[0]=1.0 expect_nan=False" not in rest:
+                raise RuntimeError(f"edge repro {ename} masked future V=NaN leaked into row0: {rest!r}")
+        elif ename == "f32_v_nan_k0":
+            if "row0[0]=nan expect_nan=True" not in rest:
+                raise RuntimeError(f"edge repro {ename} valid V[0,0]=NaN did not propagate: {rest!r}")
     if edge_seen_set != set(EXPECTED_EDGE_REPROS) or "ALL_EDGE_REPROS_PASS" not in edge_txt:
         raise RuntimeError(f"incomplete/unexpected edge repros: seen={edge_seen} expected={list(EXPECTED_EDGE_REPROS)}")
 
