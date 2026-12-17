@@ -12655,6 +12655,65 @@
     (list (car plan) (xa-obj-wasm-pp-type-recs imports t (cdr plan) nil)
       (xa-obj-wasm-pp-type-recs funcs nil (cdr plan) nil))))
 
+;; Mark global indices referenced by `global.get` (35) and `global.set` (36) in a decoded forward Wasm body.
+(def- xa-obj-wasm-pp-guse-body (xs m)
+  (if (null xs)
+    m
+    (let ((op (car xs)))
+      (if (or (fx= op 35) (fx= op 36))
+        (let ((r (xa-obj-wasm-pp-uleb (cdr xs) 0 1)))
+          (xa-obj-wasm-pp-guse-body (cdr r) (put m (car r) t)))
+        (xa-obj-wasm-pp-guse-body (car (xa-obj-wasm-pp-copy-imm op (cdr xs) nil)) m)))))
+
+;; Mark global indices referenced across all surviving function bodies.
+(def- xa-obj-wasm-pp-guse-funcs (fs m)
+  (if (null fs) m (xa-obj-wasm-pp-guse-funcs (cdr fs) (xa-obj-wasm-pp-guse-body (nth 2 (car fs)) m))))
+
+;; Mark global indices referenced by global exports (`kind == 3`).
+(def- xa-obj-wasm-pp-guse-exps (exps m)
+  (if (null exps)
+    m
+    (let ((e (car exps)))
+      (xa-obj-wasm-pp-guse-exps (cdr exps) (if (fx= (nth 1 e) 3) (put m (nth 2 e) t) m)))))
+
+;; Rewrite `global.get`/`global.set` immediates in forward Wasm body `xs` using old->new global map `gm`.
+(def- xa-obj-wasm-pp-grew-body (xs gm acc)
+  (if (null xs)
+    (reverse acc)
+    (let ((op (car xs)))
+      (if (or (fx= op 35) (fx= op 36))
+        (let ((r (xa-obj-wasm-pp-uleb (cdr xs) 0 1)))
+          (xa-obj-wasm-pp-grew-body (cdr r) gm (xa-obj-wasm-uleb (get gm (car r)) (cons op acc))))
+        (let ((r (xa-obj-wasm-pp-copy-imm op (cdr xs) (cons op acc))))
+          (xa-obj-wasm-pp-grew-body (car r) gm (cdr r)))))))
+
+;; Rewrite global indices across all surviving function records.
+(def- xa-obj-wasm-pp-grew-funcs (fs gm acc)
+  (if (null fs)
+    (reverse acc)
+    (let ((f (car fs)))
+      (xa-obj-wasm-pp-grew-funcs (cdr fs) gm
+        (cons (list (nth 0 f) (nth 1 f) (xa-obj-wasm-pp-grew-body (nth 2 f) gm nil)) acc)))))
+
+;; Rewrite global export indices (`kind == 3`) using old->new global map `gm`.
+(def- xa-obj-wasm-pp-grew-exps (exps gm acc)
+  (if (null exps)
+    (reverse acc)
+    (let ((e (car exps)))
+      (xa-obj-wasm-pp-grew-exps (cdr exps) gm
+        (cons (if (fx= (nth 1 e) 3) (list (nth 0 e) 3 (get gm (nth 2 e))) e) acc)))))
+
+;; Drop unreferenced Wasm globals after function shaking, compacting indices in surviving bodies and exports.
+(def xa-obj-wasm-pp-globals (globals funcs exports)
+  (let* ((uses (xa-obj-wasm-pp-guse-exps exports (xa-obj-wasm-pp-guse-funcs funcs (map))))
+         (ng (xa-obj-wasm-len globals)))
+    (if (fx= (map-len uses) ng)
+      (list globals funcs exports)
+      (let ((plan (xa-obj-wasm-pp-type-plan globals uses 0 0 (map) nil)))
+        (list (car plan)
+              (xa-obj-wasm-pp-grew-funcs funcs (cdr plan) nil)
+              (xa-obj-wasm-pp-grew-exps exports (cdr plan) nil))))))
+
 ;;; ============================================================================
 ;;; 6. Self-test fixture
 ;;; ============================================================================
@@ -233361,25 +233420,46 @@ AJ U2 ^ !AJ0 xA8w
     fm
     (xa-be-x64-leaf-fm-init (cdr rules) (put fm (car (car rules)) t))))
 
-;; One refinement sweep: drop every candidate that has a source operand which is not a fixnum under fm, returning
-;; (fm . changed-p).
-(def xa-be-x64-leaf-fm-sweep (rules fm changed)
-  (if (null rules)
-    (cons fm changed)
-    (let ((r (car rules)))
-      (if (and (get fm (car r)) (not (xa-be-x64-leaf-all-fix-p (cdr r) fm)))
-        (xa-be-x64-leaf-fm-sweep (cdr rules) (put fm (car r) nil) t)
-        (xa-be-x64-leaf-fm-sweep (cdr rules) fm changed)))))
+;; Record reverse dependency edges `src -> head` for every `var` operand in `os`.
+(def- xa-be-x64-leaf-fm-add-rdeps (head os rdeps)
+  (if (null os)
+    rdeps
+    (let ((o (car os)))
+      (if (and (pairp o) (eq (car o) 'var))
+        (let ((s (nth 1 o)))
+          (xa-be-x64-leaf-fm-add-rdeps head (cdr os) (put rdeps s (cons head (get rdeps s)))))
+        (xa-be-x64-leaf-fm-add-rdeps head (cdr os) rdeps)))))
 
-;; Sweep to the greatest fixpoint: each surviving name is a tagged argument, an l.fix.word or in-range integer h.const
-;; result, or defined only from surviving names, so by induction over SSA execution it holds a tagged fixnum on every
-;; run. 'fail if fuel runs out.
+;; Build reverse-dependency map and seed worklist with every head whose rule already has a non-fixnum operand.
+(def- xa-be-x64-leaf-fm-prep (rules fm rdeps wl)
+  (if (null rules)
+    (list fm rdeps wl)
+    (let* ((r (car rules)) (h (car r)) (os (cdr r)))
+      (if (not (xa-be-x64-leaf-all-fix-p os fm))
+        (xa-be-x64-leaf-fm-prep (cdr rules) (if (get fm h) (put fm h nil) fm) rdeps (if (get fm h) (cons h wl) wl))
+        (xa-be-x64-leaf-fm-prep (cdr rules) fm (xa-be-x64-leaf-fm-add-rdeps h os rdeps) wl)))))
+
+;; Invalidate every still-live dependent head in `deps`, pushing newly dropped heads onto `wl`.
+(def- xa-be-x64-leaf-fm-drop-deps (deps fm wl)
+  (if (null deps)
+    (cons fm wl)
+    (let ((d (car deps)))
+      (if (get fm d)
+        (xa-be-x64-leaf-fm-drop-deps (cdr deps) (put fm d nil) (cons d wl))
+        (xa-be-x64-leaf-fm-drop-deps (cdr deps) fm wl)))))
+
+;; Propagate non-fixnum invalidations via reverse-dependency worklist in O(V + E).
+(def- xa-be-x64-leaf-fm-work (wl rdeps fm)
+  (if (null wl)
+    fm
+    (let ((res (xa-be-x64-leaf-fm-drop-deps (get rdeps (car wl)) fm (cdr wl))))
+      (xa-be-x64-leaf-fm-work (cdr res) rdeps (car res)))))
+
+;; Compute greatest fixpoint in O(V + E) via reverse-dependency worklist: each surviving name is a tagged argument,
+;; an l.fix.word or in-range integer h.const result, or defined only from surviving names.
 (def xa-be-x64-leaf-fm-fix (rules fm fuel)
-  (let ((r (xa-be-x64-leaf-fm-sweep rules fm nil)))
-    (cond
-      ((not (cdr r)) (car r))
-      ((fx<= fuel 0) 'fail)
-      (t (xa-be-x64-leaf-fm-fix rules (car r) (fx- fuel 1))))))
+  (let ((st (xa-be-x64-leaf-fm-prep rules fm (map) nil)))
+    (xa-be-x64-leaf-fm-work (nth 2 st) (nth 1 st) (nth 0 st))))
 
 ;; Report whether every parameter of ps has AIR type val.
 (def xa-be-x64-leaf-all-val-p (ps)
@@ -303903,6 +303983,13 @@ AJ U2 ^ !AJ0 xA8w
     ((xa-be-wasm-o mc "compact") (xa-be-wasm-shake-compact fs nimp shk-roots all-nms))
     (t (xa-obj-wasm-pp-shake fs nimp shk-roots))))
 
+;; Shake unreferenced globals when `shake-p` is set, unless DWARF debug rows need stable >128-global ULEB widths.
+(def- xa-be-wasm-shake-globals (memlim ffi-base ffi-limit mc funcs exports dbg shake-p)
+  (let ((gs (xa-be-wasm-globals memlim ffi-base ffi-limit mc)))
+    (if (or (not shake-p) (and (not (null dbg)) (fx> (xa-obj-wasm-len gs) 128)))
+      (list gs funcs exports)
+      (xa-obj-wasm-pp-globals gs funcs exports))))
+
 ;; Verify user AIR before emitting Wasm, honoring `shake-p` (nil for `--no-shake`) and `check-p` (`--verify-ir`).
 ;; Lowering marks modules with validated extern-c imports privileged for FFI.
 (def xa-be-wasm-compile-mod-opts-v (cmod lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes shake-p check-p) (!fs-ro !exec !try)
@@ -304037,19 +304124,20 @@ AJ U2 ^ !AJ0 xA8w
          (remap (if (null dbg) (cdr shk) (nth 1 shk)))
          (dbg-rows (if (null dbg) nil (nth 2 shk)))
          (dbg-lmaps (if (null dbg) nil (nth 3 shk)))
-         (exports (xa-be-wasm-remap-exports exports0 remap nil))
          (types (xa-obj-wasm-pp-types (reverse (get mc6 "typelist")) (car imp-r) shk-fns))
-         (spec (list (cons 'types (nth 0 types)) (cons 'imports (nth 1 types)) (cons 'funcs (nth 2 types))
+         (gcomp (xa-be-wasm-shake-globals (- (* init-pages 65536) 4096) ffi-base ffi-limit mc6
+                  (nth 2 types) (xa-be-wasm-remap-exports exports0 remap nil) dbg shake-p))
+         (spec (list (cons 'types (nth 0 types)) (cons 'imports (nth 1 types)) (cons 'funcs (nth 1 gcomp))
                      (cons 'table (list (fx+ nthunk 1) (fx+ nthunk 1)))
                      (cons 'memory (if imp-mem nil (list init-pages max-pages)))
                      (cons 'mem-import (if imp-mem (list "env" "memory" init-pages max-pages) nil))
                      (cons 'tags (if (xa-be-wasm-o mc6 "no-eh") nil (list (xa-be-wasm-void-type) (xa-be-wasm-void-type))))
-                     (cons 'globals (xa-be-wasm-globals (- (* init-pages 65536) 4096) ffi-base ffi-limit mc6))
-                     (cons 'exports exports) (cons 'start nil)
+                     (cons 'globals (nth 0 gcomp))
+                     (cons 'exports (nth 2 gcomp)) (cons 'start nil)
                      (cons 'elems (if (fx= nthunk 0) nil (list (list 1 (xa-be-wasm-remap-idxs tslots remap nil)))))
                      (cons 'datas segs)
                      (cons 'names (if (xa-be-wasm-o mc6 "strip") nil (xa-be-wasm-keep-names all-nms 0 remap nil)))
-                     (cons 'customs (xa-obj-wasm-dwarf-customs (nth 2 types) all-nms dbg-rows dbg-lmaps nimp
+                     (cons 'customs (xa-obj-wasm-dwarf-customs (nth 1 gcomp) all-nms dbg-rows dbg-lmaps nimp
                                       (cdr r0) (cdr r1) remap dbg cmod (get mc6 "dbg-vmaps")))))
          (out-bytes (xa-obj-wasm-emit spec)))
     (if check-p (xa-be-wasm-verify-ir-mod ufns out-bytes mc6) nil)
@@ -311845,17 +311933,19 @@ AJ U2 ^ !AJ0 xA8w
 (def- xa-be-wasm-pure-op-p (op)
   (xa-set-has op " l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.neg l.not l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select l.zext l.sext l.trunc l.copy l.val.bits l.fix.word h.refine "))
 
+;; True when every instruction in `insts[i..n-1]` is a pure scalar op or 61-bit fixnum/nil `h.const` (zero memory/init).
 (def- xa-be-wasm-blk-rt-free-p (insts i n)
   (if (fx>= i n)
     t
-    (let* ((ins (vec-ref insts i))
-           (op (str (xa-air-inst-op ins)))
-           (args (xa-air-inst-args ins))
-           (ok (or (and (xa-be-wasm-pure-op-p op) (xa-be-wasm-pure-args-p args))
-                   (and (equal op "h.const") (fx= (xa-list-len args) 1)
-                        (eq (xa-air-v-op-tag (car args)) 'imm-i)
-                        (xa-air-opt-l-af-s60-p (xa-air-v-op-arg1 (car args)))))))
-      (if ok (xa-be-wasm-blk-rt-free-p insts (fx+ i 1) n) nil))))
+    (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins)))
+      (if (or (and (xa-be-wasm-pure-op-p op) (xa-be-wasm-pure-args-p as))
+              (and (equal op "h.const") (fx= (xa-list-len as) 1)
+                   (let ((tg (xa-air-v-op-tag (car as))))
+                     (or (eq tg 'imm-nil)
+                         (and (eq tg 'imm-i) (numberp (xa-air-v-op-arg1 (car as)))
+                              (xa-be-x64-fixnum-fits (xa-air-v-op-arg1 (car as))))))))
+        (xa-be-wasm-blk-rt-free-p insts (fx+ i 1) n)
+        nil))))
 
 ;; True when every block in `fn` is a pure total scalar function reading zero memory/globals/rt_val_t/calls (safe pre-init).
 (def- xa-be-wasm-fn-rt-free-p (blks b nb)

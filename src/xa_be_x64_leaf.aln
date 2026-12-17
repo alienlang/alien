@@ -194,25 +194,46 @@
     fm
     (xa-be-x64-leaf-fm-init (cdr rules) (put fm (car (car rules)) t))))
 
-;; One refinement sweep: drop every candidate that has a source operand which is not a fixnum under fm, returning
-;; (fm . changed-p).
-(def xa-be-x64-leaf-fm-sweep (rules fm changed)
-  (if (null rules)
-    (cons fm changed)
-    (let ((r (car rules)))
-      (if (and (get fm (car r)) (not (xa-be-x64-leaf-all-fix-p (cdr r) fm)))
-        (xa-be-x64-leaf-fm-sweep (cdr rules) (put fm (car r) nil) t)
-        (xa-be-x64-leaf-fm-sweep (cdr rules) fm changed)))))
+;; Record reverse dependency edges `src -> head` for every `var` operand in `os`.
+(def- xa-be-x64-leaf-fm-add-rdeps (head os rdeps)
+  (if (null os)
+    rdeps
+    (let ((o (car os)))
+      (if (and (pairp o) (eq (car o) 'var))
+        (let ((s (nth 1 o)))
+          (xa-be-x64-leaf-fm-add-rdeps head (cdr os) (put rdeps s (cons head (get rdeps s)))))
+        (xa-be-x64-leaf-fm-add-rdeps head (cdr os) rdeps)))))
 
-;; Sweep to the greatest fixpoint: each surviving name is a tagged argument, an l.fix.word or in-range integer h.const
-;; result, or defined only from surviving names, so by induction over SSA execution it holds a tagged fixnum on every
-;; run. 'fail if fuel runs out.
+;; Build reverse-dependency map and seed worklist with every head whose rule already has a non-fixnum operand.
+(def- xa-be-x64-leaf-fm-prep (rules fm rdeps wl)
+  (if (null rules)
+    (list fm rdeps wl)
+    (let* ((r (car rules)) (h (car r)) (os (cdr r)))
+      (if (not (xa-be-x64-leaf-all-fix-p os fm))
+        (xa-be-x64-leaf-fm-prep (cdr rules) (if (get fm h) (put fm h nil) fm) rdeps (if (get fm h) (cons h wl) wl))
+        (xa-be-x64-leaf-fm-prep (cdr rules) fm (xa-be-x64-leaf-fm-add-rdeps h os rdeps) wl)))))
+
+;; Invalidate every still-live dependent head in `deps`, pushing newly dropped heads onto `wl`.
+(def- xa-be-x64-leaf-fm-drop-deps (deps fm wl)
+  (if (null deps)
+    (cons fm wl)
+    (let ((d (car deps)))
+      (if (get fm d)
+        (xa-be-x64-leaf-fm-drop-deps (cdr deps) (put fm d nil) (cons d wl))
+        (xa-be-x64-leaf-fm-drop-deps (cdr deps) fm wl)))))
+
+;; Propagate non-fixnum invalidations via reverse-dependency worklist in O(V + E).
+(def- xa-be-x64-leaf-fm-work (wl rdeps fm)
+  (if (null wl)
+    fm
+    (let ((res (xa-be-x64-leaf-fm-drop-deps (get rdeps (car wl)) fm (cdr wl))))
+      (xa-be-x64-leaf-fm-work (cdr res) rdeps (car res)))))
+
+;; Compute greatest fixpoint in O(V + E) via reverse-dependency worklist: each surviving name is a tagged argument,
+;; an l.fix.word or in-range integer h.const result, or defined only from surviving names.
 (def xa-be-x64-leaf-fm-fix (rules fm fuel)
-  (let ((r (xa-be-x64-leaf-fm-sweep rules fm nil)))
-    (cond
-      ((not (cdr r)) (car r))
-      ((fx<= fuel 0) 'fail)
-      (t (xa-be-x64-leaf-fm-fix rules (car r) (fx- fuel 1))))))
+  (let ((st (xa-be-x64-leaf-fm-prep rules fm (map) nil)))
+    (xa-be-x64-leaf-fm-work (nth 2 st) (nth 1 st) (nth 0 st))))
 
 ;; Report whether every parameter of ps has AIR type val.
 (def xa-be-x64-leaf-all-val-p (ps)
