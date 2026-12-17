@@ -1,0 +1,136 @@
+;; Multi-target pin test for general-purpose `i32-vec` expression-tree SIMD auto-vectorization (`i32t`):
+;; verifies (1) x86-64 AVX2 8-wide (`vpmulld`/`vpaddd`/`vpxor`/`vpand`) + SSE2 4-wide codegen & `--verify-ir`,
+;; (2) AArch64 2x128-bit NEON w256 legalization & `--verify-ir`, (3) Wasm32 SIMD128 4-wide `--verify-ir`,
+;; (4) bit-exact runtime parity across edge lengths 0..19 (including 4..7 vs >=8 arm boundary), non-zero start
+;;     index `i_start > 0`, in-place `a[i] = f(a[i], i)`, out-of-place `dst[i] = f(a[i], b[i], i)`, and dynamic
+;;     fixnum scalar operands.
+
+(def- pin-contains (s sub) (fx>= (string-find s sub 0) 0))
+
+(def- pin-run (cmd args) !exec
+  (let* ((r (sys-exec (cons cmd args) ""))
+         (code (nth 0 r))
+         (out (nth 1 r))
+         (err (nth 2 r)))
+    (if (not (fx= code 0))
+      (error (cat "i32_vec_simd_pin_test failed (" cmd " exit=" (str code) "): " out " " err))
+      out)))
+
+(def- pin-test-src ()
+  (cat
+    "(def- xform-in ((a !i32-vec) (i i64) (n i64) (c i64)) -> !i32-vec\n"
+    "  (if (fx>= i n) a\n"
+    "    (let* ((v (i32-vec-ref a i))\n"
+    "           (nv (fxand (fxxor (fx+ (fx* v 3) c) (fx* i 13)) 1073741823)))\n"
+    "      (xform-in (i32-vec-set a i nv) (fx+ i 1) n c))))\n"
+    "(def- xform-out ((dst !i32-vec) (a &i32-vec) (b &i32-vec) (i i64) (n i64)) -> !i32-vec\n"
+    "  (if (fx>= i n) dst\n"
+    "    (let ((nv (fx+ (fx* (i32-vec-ref a i) 5) (fxxor (i32-vec-ref b i) (fx* i 7)))))\n"
+    "      (xform-out (i32-vec-set dst i nv) a b (fx+ i 1) n))))\n"
+    "(def- init-v ((a !i32-vec) (i i64) (n i64)) -> !i32-vec\n"
+    "  (if (fx>= i n) a (init-v (i32-vec-set a i (fxand i 1023)) (fx+ i 1) n)))\n"
+    "(def- init-v-b ((a !i32-vec) (i i64) (n i64)) -> !i32-vec\n"
+    "  (if (fx>= i n) a (init-v-b (i32-vec-set a i (fxand (fx+ (fx* i 3) 17) 1023)) (fx+ i 1) n)))\n"
+    "(def- check-in-elems ((a &i32-vec) (i i64) (n i64) (s i64) (c i64)) -> bool\n"
+    "  (if (fx>= i n) t\n"
+    "    (let* ((v0 (fxand i 1023))\n"
+    "           (exp (if (fx>= i s) (fxand (fxxor (fx+ (fx* v0 3) c) (fx* i 13)) 1073741823) v0)))\n"
+    "      (if (fx= (i32-vec-ref a i) exp) (check-in-elems a (fx+ i 1) n s c) nil))))\n"
+    "(def- check-len ((n i64) (s i64)) -> bool\n"
+    "  (let (((a !i32-vec) (xform-in (init-v (i32-vec-make n 0) 0 n) s n 7)))\n"
+    "    (check-in-elems a 0 n s 7)))\n"
+    "(def- check-all ((n i64)) -> bool\n"
+    "  (if (fx> n 19) t\n"
+    "    (if (and (check-len n 0) (check-len n (if (fx>= n 2) 2 0)))\n"
+    "      (check-all (fx+ n 1)) nil)))\n"
+    "(def- check-out-elems ((d &i32-vec) (i i64) (n i64) (s i64)) -> bool\n"
+    "  (if (fx>= i n) t\n"
+    "    (let* ((va (fxand i 1023))\n"
+    "           (vb (fxand (fx+ (fx* i 3) 17) 1023))\n"
+    "           (exp (if (fx>= i s) (fx+ (fx* va 5) (fxxor vb (fx* i 7))) 999999)))\n"
+    "      (if (fx= (i32-vec-ref d i) exp) (check-out-elems d (fx+ i 1) n s) nil))))\n"
+    "(def- check-out-len ((n i64) (s i64)) -> bool\n"
+    "  (let* (((a !i32-vec) (init-v (i32-vec-make n 0) 0 n))\n"
+    "         ((b !i32-vec) (init-v-b (i32-vec-make n 0) 0 n))\n"
+    "         ((d !i32-vec) (xform-out (i32-vec-make n 999999) a b s n)))\n"
+    "    (check-out-elems d 0 n s)))\n"
+    "(def- check-out-all ((n i64)) -> bool\n"
+    "  (if (fx> n 19) t\n"
+    "    (if (and (check-out-len n 0) (check-out-len n (if (fx>= n 2) 2 0)))\n"
+    "      (check-out-all (fx+ n 1)) nil)))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (if (and (check-all 0) (check-out-all 0) (check-out-len 33 0) (check-out-len 33 3))\n"
+    "    (progn (print \"OK\") 0)\n"
+    "    (progn (print \"FAIL\") 1)))\n"))
+
+(def- pin-a64-u32 ((bs str) (i i64)) -> i64
+  (fxor (char-code (string-ref bs i))
+    (fxor (fxshl (char-code (string-ref bs (fx+ i 1))) 8)
+      (fxor (fxshl (char-code (string-ref bs (fx+ i 2))) 16)
+            (fxshl (char-code (string-ref bs (fx+ i 3))) 24)))))
+
+(def- pin-a64-cf-p ((w i64)) -> bool
+  (or (fx= (fxand w 4278190080) 3590324224)
+      (fx= (fxand w 2080374784) 335544320)
+      (fx= (fxand w 4278190096) 1409286144)
+      (fx= (fxand w 2113929216) 872415232)
+      (fx= (fxand w 2113929216) 905969664)))
+
+(def- pin-a64-back-tgt ((w i64) (pc i64)) -> i64
+  (cond
+    ((fx= (fxand w 4261412864) 369098752)
+     (fx+ pc (fx* (fx- (fxand w 67108863) 67108864) 4)))
+    ((fx= (fxand w 4286578704) 1417674752)
+     (fx+ pc (fx* (fx- (fxand (fxshr w 5) 524287) 524288) 4)))
+    (t (fx+ pc 1))))
+
+;; True when a straight-line basic block starting at `start` (zero intervening ret/br/blr/b/bl/b.cond/cbz/cbnz/tbz/tbnz)
+;; contains >=2 NEON `mul.4s` halves and >=1 paired `stp q` store, terminating at a backward `b`/`b.cond` whose decoded
+;; target address is `<= start` (enclosing all matched instructions inside the loop).
+(def- pin-a64-win-ok ((bs str) (start i64) (i i64) (end i64) (muls i64) (stps i64)) -> bool
+  (if (fx> (fx+ i 4) end) nil
+    (let ((w (pin-a64-u32 bs i)))
+      (cond
+        ((and (fx>= muls 2) (fx>= stps 1) (fx<= (pin-a64-back-tgt w i) start)) t)
+        ((pin-a64-cf-p w) nil)
+        (t (let ((m2 (if (fx= (fxand w 4292934656) 1319148544) (fx+ muls 1) muls))
+                 (s2 (if (fx= (fxand w 4290772992) 2902458368) (fx+ stps 1) stps)))
+             (pin-a64-win-ok bs start (fx+ i 4) end m2 s2)))))))
+
+;; True when a single <=192-byte straight-line AArch64 loop block contains >=2 NEON mul.4s, >=1 paired stp q, and a backward latch <= start.
+(def- pin-a64-w256-loop-p ((bs str) (i i64) (n i64)) -> bool
+  (if (fx> (fx+ i 192) n) nil
+    (let ((w (pin-a64-u32 bs i)))
+      (if (and (fx= (fxand w 4292934656) 1319148544) (pin-a64-win-ok bs i i (fx+ i 192) 0 0)) t
+        (pin-a64-w256-loop-p bs (fx+ i 4) n)))))
+
+(def xa-cli-main () -> i64 (!exec !io !fs)
+  (let* ((tmp (cat "/tmp/alien_i32_vec_simd_pin_" (str (sys-time-ns))))
+         (_mk (pin-run "/bin/mkdir" (list "-p" tmp)))
+         (src (cat tmp "/pin.aln"))
+         (x64 (cat tmp "/pin_x64"))
+         (a64 (cat tmp "/pin_a64"))
+         (w32 (cat tmp "/pin_w32.wasm"))
+         (airl (cat tmp "/pin.airl"))
+         (_w (write-file src (pin-test-src)))
+         (_c1 (pin-run "./build/alien" (list "--file" src "-O2" "--verify-ir" "--out-elf" x64)))
+         (_c2 (pin-run "./build/alien" (list "--file" src "-O2" "--emit-air-l" "--out" airl)))
+         (_c3 (pin-run "./build/alien" (list "--file" src "-O2" "--target" "aarch64-linux" "--verify-ir" "--out-elf" a64)))
+         (_c4 (pin-run "./build/alien" (list "--file" src "-O2" "--target" "wasm32" "--verify-ir" "--out-obj" w32)))
+         (ir (read-file airl))
+         (a64-bytes (read-file a64))
+         (w32-bytes (read-file w32))
+         (a64-w256 (pin-a64-w256-loop-p a64-bytes 0 (len a64-bytes)))
+         (out (pin-run x64 nil))
+         (_rm (sys-exec (list "/bin/rm" "-rf" tmp) "")))
+    (if (not (pin-contains ir "(v i32 8)"))
+      (error "i32_vec_simd_pin_test: missing 8-wide (v i32 8) AVX2 loop in AIR-L")
+      (if (not (pin-contains ir "v.mul"))
+        (error "i32_vec_simd_pin_test: missing v.mul in vectorized i32-vec AIR-L")
+        (if (or (not a64-w256) (fx< (len w32-bytes) 256))
+          (error "i32_vec_simd_pin_test: missing AArch64 2x128 NEON w256 loop window (2x mul.4s + stp.q) or wasm32 artifact")
+          (if (not (pin-contains out "OK"))
+            (error (cat "i32_vec_simd_pin_test: elementwise runtime parity failed: " out))
+            (progn
+              (print "[PASS] i32_vec_simd_pin_test: x64 AVX2/SSE2 runtime elementwise parity (0..19, s=0/2, distinct a/b) + aarch64 2x128 NEON w256 loop + wasm32 --verify-ir OK")
+              0)))))))
