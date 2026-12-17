@@ -74,18 +74,28 @@
       (t (let ((value (f64-vec-ref src b)))
            (sort-merge (f64-vec-set dst i value) src size run a mid (fx+ b 1) end (fx+ i 1))))))
 
-  ;; Zero-TLS-spill 3-GPR inner two-way Hoare scan (v, i, j + pivot XMM): partitions <=pivot left and >=pivot right
-  ;; without carrying lo/hi/qlo/qhi/rows/budget across the hot loop; writes split cursor i into tail slot v[len(v)-1].
+  ;; Zero-TLS-spill 4-GPR self-tail-recursive Hoare scan (O(1) Wasm32 stack, call-free .lambda PTW twin):
+  ;; state=0 scans i right, state=1 caches x=v[i] while scanning j left without reloading v[i]; writes cursor to v[len-1].
+  (def- hoare-scan-loop ((v !f64-vec) (i i64) (j i64) (state i64) (pivot f64) (x f64)) -> !f64-vec
+    (cond
+      ((fx>= i j) (f64-vec-set v (fx- (f64-vec-len v) 1) (f64 i)))
+      ((fx= state 0)
+       (let ((vx (f64-vec-ref v i)))
+         (if (f64< vx pivot)
+           (hoare-scan-loop v (fx+ i 1) j 0 pivot x)
+           (let ((vy (f64-vec-ref v j)))
+             (if (f64> vy pivot)
+               (hoare-scan-loop v i (fx- j 1) 1 pivot vx)
+               (hoare-scan-loop (f64-vec-set (f64-vec-set v i vy) j vx) (fx+ i 1) (fx- j 1) 0 pivot x))))))
+      (t
+       (let ((vy (f64-vec-ref v j)))
+         (if (f64> vy pivot)
+           (hoare-scan-loop v i (fx- j 1) 1 pivot x)
+           (hoare-scan-loop (f64-vec-set (f64-vec-set v i vy) j x) (fx+ i 1) (fx- j 1) 0 pivot x))))))
+
+  ;; Entry point for self-tail-recursive two-way Hoare scan.
   (def- hoare-scan ((v !f64-vec) (i i64) (j i64) (pivot f64)) -> !f64-vec
-    (if (fx>= i j)
-      (f64-vec-set v (fx- (f64-vec-len v) 1) (f64 i))
-      (let ((x (f64-vec-ref v i)))
-        (if (f64< x pivot)
-          (hoare-scan v (fx+ i 1) j pivot)
-          (let ((y (f64-vec-ref v j)))
-            (if (f64> y pivot)
-              (hoare-scan v i (fx- j 1) pivot)
-              (hoare-scan (f64-vec-set (f64-vec-set v i y) j x) (fx+ i 1) (fx- j 1) pivot)))))))
+    (hoare-scan-loop v i j 0 pivot 0.0))
 
   ;; Copies [lo, lo+sz) from v into tmp, merge-sorts tmp in O(sz log sz), and writes the result back to v.
   (def- sort-slice ((tmp !f64-vec) (v !f64-vec) (lo i64) (i i64) (sz i64)) -> !f64-vec
@@ -201,11 +211,71 @@
                    (transpose-gen (u8-vec-make sz 0) cols rows dim 0 0 0))))
       (make-bins cuts cols rids)))
 
-  ;; Extracts, quantiles, and encodes each feature into cuts and feature-major bin IDs (reserves +1 tail slot for hoare-scan).
+  ;; Finds exact finite [min, max] of a contiguous column in a single scan (zero allocations).
+  (def- col-minmax ((col f64-vec) (i i64) (rows i64) (lo f64) (hi f64)) -> (pair f64 f64)
+    (if (fx= i rows) (cons lo hi)
+      (let ((x (f64-vec-ref col i)))
+        (col-minmax col (fx+ i 1) rows (if (f64< x lo) x lo) (if (f64> x hi) x hi)))))
+
+  ;; Counts elements per linear-interpolation bucket b in [0, 255] (IEEE-754 monotonic -> exact bucket order).
+  (def- bucket-count ((cnt !i32-vec) (col f64-vec) (i i64) (rows i64) (xmin f64) (scale f64)) -> !i32-vec
+    (if (fx= i rows) cnt
+      (let* ((v (f64* (f64- (f64-vec-ref col i) xmin) scale))
+             (b (cond ((not (f64< v 255.0)) 255) ((not (f64> v 0.0)) 0) (t (f64->int v)))))
+        (bucket-count (i32-vec-set cnt b (fx+ (i32-vec-ref cnt b) 1)) col (fx+ i 1) rows xmin scale))))
+
+  ;; Converts bucket counts into exclusive prefix start offsets in place.
+  (def- bucket-prefix ((off !i32-vec) (cnt i32-vec) (b i64) (acc i64)) -> !i32-vec
+    (if (fx= b 256) off
+      (bucket-prefix (i32-vec-set off b acc) cnt (fx+ b 1) (fx+ acc (i32-vec-ref cnt b)))))
+
+  ;; Scatters col[0..rows) into qs[0..rows) in bucket order using mutable write cursors off[0..255].
+  (def- bucket-scatter ((qs !f64-vec) (off !i32-vec) (col f64-vec) (i i64) (rows i64) (xmin f64) (scale f64)) -> !f64-vec
+    (if (fx= i rows) qs
+      (let* ((x (f64-vec-ref col i))
+             (v (f64* (f64- x xmin) scale))
+             (b (cond ((not (f64< v 255.0)) 255) ((not (f64> v 0.0)) 0) (t (f64->int v))))
+             (pos (i32-vec-ref off b))
+             ((o1 !i32-vec) (i32-vec-set off b (fx+ pos 1))))
+        (bucket-scatter (f64-vec-set qs pos x) o1 col (fx+ i 1) rows xmin scale))))
+
+  ;; Advances quantile index q while qrank(q, rows) < hi.
+  (def- advance-q ((q i64) (hi i64) (rows i64)) -> i64
+    (if (and (fx<= q 255) (fx< (qrank q rows) hi)) (advance-q (fx+ q 1) hi rows) q))
+
+  ;; Runs part-quantiles only on non-empty buckets containing at least one quantile rank (L1-hot ~80-elem slices).
+  (def- refine-buckets ((qs !f64-vec) (cnt i32-vec) (b i64) (lo i64) (q i64) (rows i64)) -> !f64-vec
+    (if (or (fx= b 256) (fx> q 255)) qs
+      (let* ((sz (i32-vec-ref cnt b)) (hi (fx+ lo sz)))
+        (if (or (fx= sz 0) (fx>= (qrank q rows) hi))
+          (refine-buckets qs cnt (fx+ b 1) hi q rows)
+          (let ((qnext (advance-q q hi rows)))
+            (refine-buckets
+              (part-quantiles qs lo hi q (fx- qnext 1) rows (fx* 16 sz))
+              cnt (fx+ b 1) hi qnext rows))))))
+
+  ;; Places every quantile rank in [1..255] via O(N) monotonic 256-bucket flash-partition + L1-hot bucket refinement.
+  (def- select-quantiles ((col f64-vec) (rows i64)) -> f64-vec
+    (cond
+      ((fx= rows 0) (f64-vec-make 1 0.0))
+      ((fx<= rows 1) col)
+      (t (let* ((mm (col-minmax col 1 rows (f64-vec-ref col 0) (f64-vec-ref col 0)))
+                (xmin (car mm)) (xmax (cdr mm)) (span (f64- xmax xmin))
+                (scale (if (and (f64> span 0.0) (f64= (f64- span span) 0.0)) (f64/ 255.0 span) 0.0)))
+           (cond
+             ((f64= xmin xmax) col)
+             ((and (fx>= rows 512) (f64> scale 0.0) (f64= (f64- scale scale) 0.0))
+              (let* ((cnt (bucket-count (i32-vec-make 256 0) col 0 rows xmin scale))
+                     ((off !i32-vec) (bucket-prefix (i32-vec-make 256 0) cnt 0 0))
+                     ((qs !f64-vec) (bucket-scatter (f64-vec-make (fx+ rows 1) 0.0) off col 0 rows xmin scale)))
+                (refine-buckets qs cnt 0 0 1 rows)))
+             (t (part-quantiles (copy-f64 (f64-vec-make (fx+ rows 1) 0.0) col 0 rows) 0 rows 1 255 rows (fx* 16 rows))))))))
+
+  ;; Extracts, quantiles, and encodes each feature into cuts and feature-major bin IDs.
   (def- bin-columns ((x f64-vec) (rows i64) (dim i64) (j i64) (cuts !f64-vec) (ids !u8-vec)) -> Bins
     (if (fx= j dim) (finish-bins cuts ids rows dim)
       (let* ((col (extract-col (f64-vec-make rows 0.0) x j dim 0 rows))
-             (qs (part-quantiles (copy-f64 (f64-vec-make (fx+ rows 1) 0.0) col 0 rows) 0 rows 1 255 rows (fx* 16 rows)))
+             (qs (select-quantiles col rows))
              (cs (collect-cuts (f64-vec-make 255 0.0) qs rows 1))
              ((cuts1 !f64-vec) (store-cuts cuts cs 0 (fx* j 255)))
              ((ids1 !u8-vec) (encode-col ids col cs (f64-vec-ref cs 127) 0 rows (fx* j rows))))
