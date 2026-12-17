@@ -974,9 +974,12 @@
                  (e3a (if (and oinv (or pwf-ok (and inv-ok (fx= (xa-list-len bids) 2))))
                         (xa-air-opt-lv-map-expr (nth 5 sargs) ety kind sc lp iv fx)
                         nil))
-                 (e3 (if (and (null e3a) (equal ety "i8") oinv (or pwf-ok (and inv-ok (fx= (xa-list-len bids) 2))))
-                       (xa-air-opt-lv-match-u8-sel (nth 5 sargs) dstop lp iv fx)
-                       e3a))
+                 (e3b (if (and (null e3a) (equal ety "i8") oinv (or pwf-ok (and inv-ok (fx= (xa-list-len bids) 2))))
+                        (xa-air-opt-lv-match-u8-sel (nth 5 sargs) dstop lp iv fx)
+                        e3a))
+                 (e3 (if (and (null e3b) (equal ety "i32") oinv (or pwf-ok (and inv-ok (fx= (xa-list-len bids) 2))))
+                       (xa-air-opt-lv-match-i32t (nth 5 sargs) dstop lp iv fx)
+                       e3b))
                  ;; Family 6 diamonds add blocks: an invariant dst then needs its one store in the latch block.
                  (expr (if (and (null e3) oinv (or pwf-ok (and inv-ok (fx= (car st) (vec-ref lp 3)))))
                          (xa-air-opt-lv-mmt-expr (nth 5 sargs) ety kind sc lp iv fx)
@@ -1153,6 +1156,7 @@
     ((eq (car expr) 'fused) (xa-air-opt-lv-fused-bases (nth 2 expr) nil))
     ((eq (car expr) 'mmt) (xa-air-ipa-fwd-names (xa-air-opt-lv-mmt-leaves (nth 1 expr) 'vec nil) nil))
     ((or (eq (car expr) 'u8-sat) (eq (car expr) 'u8-rng)) (if (eq (nth 1 expr) 'self) nil (list (nth 1 expr))))
+    ((eq (car expr) 'i32t) (nth 2 expr))
     (t
      (let ((l0 (nth 2 expr)) (l1 (nth 3 expr)))
        (append (if (eq (car l0) 'vec) (list (nth 1 l0)) nil)
@@ -1307,7 +1311,7 @@
          4 0))
       ((equal ety "f32") (if (or (equal vop "v.add") (equal vop "v.mul")) 8 0))
       ((equal ety "i64") (if (or bits-p (equal vop "v.add") (equal vop "v.sub") (equal vop "v.and") (equal vop "v.mul")) 4 0))
-      ((equal ety "i32") (if bits-p 8 0))
+      ((equal ety "i32") (if (or bits-p (eq (car expr) 'i32t)) 8 0))
       ((equal ety "i8") (if bits-p 32 0))
       (t 0))))
 
@@ -1336,6 +1340,8 @@
          (bc (cond
                ((eq (car (vec-ref spec 7)) 'fused)
                 (xa-air-opt-lv-fused-bcast msc vty (xa-air-opt-loop-ms (nth 5 vh)) fx nil))
+               ((eq (car (vec-ref spec 7)) 'i32t)
+                (xa-air-opt-lv-i32t-prep msc (nth 4 (vec-ref spec 7)) mdst w vty (xa-air-opt-loop-ms (nth 5 vh)) fx))
                ((null msc) (cons nil (xa-air-opt-loop-ms (nth 5 vh))))
                (t (xa-air-opt-loop-emit (xa-air-opt-loop-ms (nth 5 vh)) "lv_vs" vty "v.broadcast" (list (list 'imm-type vty) msc) fx))))
          (spw (vec (vec-ref spec 0) (vec-ref spec 1) (vec-ref spec 2) w (vec-ref spec 4) (vec-ref spec 5) (vec-ref spec 6)
@@ -1355,15 +1361,22 @@
 ;; scalar loop. Returns (new-fn . (vh2-name vh4-name)) or nil.
 (def xa-air-opt-lv-emit-map-dual (fn fx lp iv spec dk pr mdst msrcs conds ms)
   (let* ((expr (vec-ref spec 7))
-         (scv (if (eq (car expr) 'fused)
-                (let ((fm (xa-air-opt-lv-fused-mat (nth 2 expr) lp fx (vec-ref dk 2) ms nil)))
-                  (if (null fm) nil (list (car fm) conds (cdr fm))))
-                (xa-air-opt-lv-map-sc-val (vec-ref spec 0) expr lp fx (vec-ref dk 2) conds ms)))
+         (scv (cond ((eq (car expr) 'fused)
+                     (let ((fm (xa-air-opt-lv-fused-mat (nth 2 expr) lp fx (vec-ref dk 2) ms nil)))
+                       (if (null fm) nil (list (car fm) conds (cdr fm)))))
+                    ((eq (car expr) 'i32t)
+                     (xa-air-opt-lv-i32t-mat-scs (nth 3 expr) lp fx (vec-ref dk 2) conds ms nil))
+                    (t (xa-air-opt-lv-map-sc-val (vec-ref spec 0) expr lp fx (vec-ref dk 2) conds ms))))
          (wide (xa-air-opt-lv-map-wide spec)))
     (if (null scv) nil
       (let* ((l4 (xa-air-opt-loop-emit (nth 2 scv) "lv_v4" "i64" "l.sub"
                    (list (vec-ref pr 2) (list 'imm-i (fx* wide (vec-ref iv 5)))) fx))
-             (all (xa-air-opt-loop-all (nth 1 scv) (cdr l4) fx))
+             (c8 (if (and (eq (car expr) 'i32t) (nth 4 expr))
+                   (let* ((b0 (xa-air-opt-loop-b0 iv dk (cdr l4) fx)))
+                     (xa-air-opt-loop-emit (cdr b0) "lv_c8" "b1" "l.le" (list (car b0) (car l4)) fx))
+                   nil))
+             (all (xa-air-opt-loop-all (if (null c8) (nth 1 scv) (cons (car c8) (nth 1 scv)))
+                    (if (null c8) (cdr l4) (cdr c8)) fx))
              (nm (xa-air-opt-lv-u-dual-names lp fx (vec-ref (cdr all) 1)))
              (dps (xa-air-sroa-param-vars (vec-ref dk 1) nil)) (pwf-idx (vec-ref spec 6))
              (vh-args (if (fx>= pwf-idx 0) (xa-air-opt-l-fmm-put dps pwf-idx (list 'imm-i 1) 0 nil) dps))
@@ -1505,6 +1518,8 @@
          (comp (cond ((eq (car expr) 'fused) nil)
                  ((or (eq (car expr) 'u8-sat) (eq (car expr) 'u8-rng))
                   (xa-air-opt-lv-u8-sel-body expr mdst msrcs vsc (car off) vty (cdr off) fx))
+                 ((eq (car expr) 'i32t)
+                  (xa-air-opt-lv-i32t-body (nth 1 expr) mdst msrcs (car vsc) (cdr vsc) xv iv (car off) vty (cdr off) (map) nil nil fx))
                  ((eq (car expr) 'axpy)
                  (let* ((la (xa-air-opt-loop-emit (cdr off) "lv_la" vty "v.load" (list (list 'imm-type vty) (nth 0 msrcs) (car off)) fx))
                         (lb (xa-air-opt-loop-emit (cdr la) "lv_lb" vty "v.load" (list (list 'imm-type vty) (nth 1 msrcs) (car off)) fx))
@@ -2932,3 +2947,30 @@
              (qv (xa-air-opt-lv-lin-mul-root pr cx 0)) (sd (if (null qv) nil (xa-air-opt-lv-match-sdiv qv cx))))
         (if (and (pairp sd) (equal (car sd) x) (equal (xa-air-opt-lv-lin-mul pr qv cx 0) (cdr sd)))
           (list x (cdr sd) qv) nil)))))
+
+;; Materializes `i32t` invariant scalar list `scs` (`((op . tag-p) ...)`) in dispatch: returns `(list vals conds ms)` or nil.
+(def xa-air-opt-lv-i32t-mat-scs (scs lp fx am conds ms acc)
+  (if (null scs) (list (reverse acc) conds ms)
+    (let ((r (xa-air-opt-loop-mat (car (car scs)) lp fx am ms 0)))
+      (if (null r) nil
+        (let ((su (if (cdr (car scs)) (xa-air-opt-loop-emit (cdr r) "lv_su" "i64" "l.sar" (list (car r) (list 'imm-i 3)) fx) r)))
+          (xa-air-opt-lv-i32t-mat-scs (cdr scs) lp fx am conds (cdr su) (cons (car su) acc)))))))
+
+;; Emits `l.store (type i32) mdst (11 + 4*k) (l.trunc i32 k)` for `k = 0..w-1` in an `i32t` arm preheader.
+(def- xa-air-opt-lv-i32t-ramp-st (mdst (k i64) (w i64) ms fx)
+  (if (fx>= k w) ms
+    (let* ((tk (xa-air-opt-loop-emit ms "lv_rk" "i32" "l.trunc" (list (list 'imm-type "i32") (list 'imm-i k)) fx))
+           (st (xa-air-mk-inst nil "l.store" (list (list 'imm-type "i32") mdst (list 'imm-i (fx+ 11 (fx* k 4))) (car tk)) nil nil nil)))
+      (xa-air-opt-lv-i32t-ramp-st mdst (fx+ k 1) w
+        (vec (cons st (vec-ref (cdr tk) 0)) (vec-ref (cdr tk) 1) (vec-ref (cdr tk) 2)) fx))))
+
+;; Arm preheader prep for `i32t`: broadcasts each materialized scalar and, when `has-iv-p`, builds `[0..w-1]`
+;; via save/store/load/restore on the verified-writable, in-bounds `mdst[0..w-1]`. Returns `((ramp . vscs) . ms)`.
+(def xa-air-opt-lv-i32t-prep (scs has-iv mdst (w i64) vty ms fx)
+  (let* ((bc (xa-air-opt-lv-fused-bcast scs vty ms fx nil)) (vscs (car bc)) (ms0 (cdr bc)))
+    (if (not has-iv) (cons (cons nil vscs) ms0)
+      (let* ((sv (xa-air-opt-loop-emit ms0 "lv_rs" vty "v.load" (list (list 'imm-type vty) mdst (list 'imm-i 11)) fx))
+             (ms1 (xa-air-opt-lv-i32t-ramp-st mdst 0 w (cdr sv) fx))
+             (rp (xa-air-opt-loop-emit ms1 "lv_rp" vty "v.load" (list (list 'imm-type vty) mdst (list 'imm-i 11)) fx))
+             (rst (xa-air-mk-inst nil "v.store" (list (list 'imm-type vty) mdst (list 'imm-i 11) (car sv)) nil nil nil)))
+        (cons (cons (car rp) vscs) (vec (cons rst (vec-ref (cdr rp) 0)) (vec-ref (cdr rp) 1) (vec-ref (cdr rp) 2)))))))
