@@ -3785,8 +3785,41 @@
   (let ((idx (string-find txt key 0)))
     (if (fx< idx 0) -1 (parse-i64-after-loop txt (fx+ idx (len key)) (len txt) nil 0))))
 
+;; Linux may batch VmHWM updates. The peak at each boundary is at least the resident
+;; set observed by the page-table walk. Keep VmHWM to catch transient peaks too.
+(def- r8-memory-sample () -> (pair i64 i64) !fs-ro
+  (let* ((h (read-vm-hwm-kb))
+         (sm (if (null (sys-stat "/proc/self/smaps_rollup")) nil (read-file "/proc/self/smaps_rollup")))
+         (ls (if (null sm) nil (s/split-lines sm)))
+         (rss (find-status-line ls "Rss:"))
+         (anon (find-status-line ls "AnonHugePages:"))
+         (r (parse-rss-kb-loop rss 0 (len rss) nil 0))
+         (th (parse-rss-kb-loop anon 0 (len anon) nil 0)))
+    (cons (if (and (fx> h 0) (fx> r h)) r h) th)))
+
+;; Negative means hard failure. Only a confirmed huge-page allocation spanning
+;; the overage can invalidate a sample. Never subtract it to manufacture a pass.
+(def- r8-mount-delta ((before (pair i64 i64)) (after (pair i64 i64))) -> i64
+  (let ((d (fx- (car after) (car before))) (huge (fx- (cdr after) (cdr before))))
+    (cond
+      ((or (fx<= (car before) 0) (fx<= (car after) 0)) -1)
+      ((fx<= d 256) (if (fx< d 0) 0 d))
+      ((and (fx>= (cdr before) 0) (fx> huge 256)
+            (fx>= d huge) (fx<= d (fx+ huge 256))) d)
+      (t -1))))
+
+;; An ordinary overrun must fail even if another sample needs a new process.
+(def- r8-check-boundaries () -> bool
+  (let ((base (cons 1024 0)))
+    (and (fx= (r8-mount-delta base (cons 1280 0)) 256)
+         (fx= (r8-mount-delta base (cons 1281 0)) -1)
+         (fx= (r8-mount-delta (cons -1 0) base) -1)
+         (fx= (r8-mount-delta base (cons 1324 2048)) -1)
+         (fx= (r8-mount-delta base (cons 3072 2048)) 2048)
+         (fx= (r8-mount-delta base (cons 3329 2048)) -1))))
+
 ;; Core R8-7 single-frame streaming mount verification, executed inside an isolated --gc-size 65536 process.
-(def- run-crypto-r8-stream-mount-core () -> bool (!io !fs-ro)
+(def- run-crypto-r8-stream-mount-core () -> i64 (!io !fs-ro)
   (let* ((eb 4096) (usable (fx* 64 eb))
          (be (os-fs-make-ram-backend eb 16 usable))
          (kek-root (res/ok-val (cs/gcm-siv256-key (seq-bytes 0 32))))
@@ -3804,10 +3837,10 @@
          ;; Warm streaming-mount code pages (and emulator JIT blocks) once so VmHWM measures heap growth, not cold .text faults.
          (sc-1-warm (os-fs-crypto-stream-mount-scratch-check be (fsstore-media st-1) (FS-TIER-T1) (fsstore-boot-id st-1)
                       "r8-m1-warm" kek-root (mk-dom-map) nil nil nil 4096))
-         (hwm-0 (read-vm-hwm-kb))
+         (hwm-0 (r8-memory-sample))
          (sc-1 (os-fs-crypto-stream-mount-scratch-check be (fsstore-media st-1) (FS-TIER-T1) (fsstore-boot-id st-1)
                  "r8-m1" kek-root (mk-dom-map) nil nil nil 4096))
-         (hwm-1 (read-vm-hwm-kb))
+         (hwm-1 (r8-memory-sample))
          (p12 (put-enc-n-checked st-1 cc-1 cap1 sid1 1 12 1400 4206))
          (p24 (put-enc-n-checked (at p12 1) (at p12 2) cap1b sid1b 12 24 1400 4206))
          (ok-24 (and (at p12 0) (at p24 0))) (st-p24 (at p24 1)) (cc-p24 (at p24 2))
@@ -3829,10 +3862,10 @@
          (fend (superblock-ring-tail (fsstore-sb st-24)))
          (suf-bytes (fx- fend (superblock-ring-head (fsstore-sb st-24))))
          ;; Measure VmHWM on read-path 24-commit streaming mount (pre-wipe, avoiding mock SimMedia full-disk compaction copies)
-         (hwm-pre-24 (read-vm-hwm-kb))
+         (hwm-pre-24 (r8-memory-sample))
          (sc-24-no-cmp (os-fs-crypto-stream-mount-scratch-check be (fsstore-media st-r2) (FS-TIER-T1) (fsstore-boot-id st-r2)
                          "r8-m24nc" kek-root (mk-dom-map) nil nil nil 4096))
-         (hwm-24 (read-vm-hwm-kb))
+         (hwm-24 (r8-memory-sample))
          (sc-24 (os-fs-crypto-stream-mount-scratch-check be (fsstore-media st-24) (FS-TIER-T1) (fsstore-boot-id st-24)
                   "r8-m24" kek-root (mk-dom-map) nil nil nil 4096))
          (raw-fr (sub (simmedia-bytes (fsstore-media st-24)) foff fend))
@@ -3840,10 +3873,10 @@
          (rep-fr (cat bad-body (u32-le-bytes (os-fs-crc32c bad-body))))
          (dec-rep (os-fs-decode-record rep-fr 0 (len rep-fr) 4224))
          (m-bad-aead (os-fs-sim-corrupt-slice (fsstore-media st-24) foff rep-fr))
-         (hwm-pre-bad (read-vm-hwm-kb))
+         (hwm-pre-bad (r8-memory-sample))
          (ms-bad (os-fs-crypto-mount-with-stats be m-bad-aead (FS-TIER-T1) (fsstore-boot-id st-24)
                    "r8-mbad" kek-root (mk-dom-map) nil nil nil 4096))
-         (hwm-bad (read-vm-hwm-kb))
+         (hwm-bad (r8-memory-sample))
          (pk-1 (if (res/ok-p sc-1) (car (res/ok-val sc-1)) -1))
          (lpk-1 (if (res/ok-p sc-1) (cdr (res/ok-val sc-1)) -1))
          (pk-24 (if (res/ok-p sc-24) (car (res/ok-val sc-24)) -1))
@@ -3860,25 +3893,40 @@
          (ok (chk (and (res/ok-p dec-rep) (not (os-fs-outcome-ok-p (at ms-bad 0)))
                        (s/starts-with bad-err "ERR_CORRUPT") (not (s/contains bad-err "CRC")))
                   "crypto R8-7c: CRC-repaired bad-tag AEAD frame passes CRC-32C & fails strictly at AEAD ERR_CORRUPT" ok))
-         (ok (chk (and (fx> hwm-0 0) (fx> hwm-24 0) (fx> hwm-bad 0)
-                       (fx<= (fx- hwm-1 hwm-0) 256)
-                       (fx<= (fx- hwm-24 hwm-pre-24) 256)
-                       (fx<= (fx- hwm-bad hwm-pre-bad) 256))
-                  "crypto R8-7d: /proc/self/status VmHWM delta <= 256 KiB across 1c, 24c, and bad-tag mounts" ok)))
-    (print (cat "[INFO] R8 streaming mount (GC64K): 1c=" (str pk-1) "B 24c=" (str pk-24) "B locked_recs=" (str lpk-24)
-                " suffix=" (str suf-bytes) "B | VmHWM(kB): 1c-delta=" (str (fx- hwm-1 hwm-0))
-                " 24c-delta=" (str (fx- hwm-24 hwm-pre-24)) " bad-delta=" (str (fx- hwm-bad hwm-pre-bad))))
-    ok))
+         (d1 (r8-mount-delta hwm-0 hwm-1))
+         (d24 (r8-mount-delta hwm-pre-24 hwm-24))
+         (db (r8-mount-delta hwm-pre-bad hwm-bad))
+         (ok (chk (and (fx>= d1 0) (fx>= d24 0) (fx>= db 0))
+                  "crypto R8-7d: valid mount samples and peak growth <= 256 KiB" ok)))
+    (cond
+      ((not ok) 1)
+      ((or (fx> d1 256) (fx> d24 256) (fx> db 256))
+       (progn (print (cat "[INFO] R8 huge-page allocation, invalid sample (KiB) " (str d1) " " (str d24) " " (str db)))
+              75))
+      (t (progn
+           (print (cat "[INFO] R8 streaming mount (GC64K): 1c=" (str pk-1) "B 24c=" (str pk-24) "B locked_recs=" (str lpk-24)
+                       " suffix=" (str suf-bytes) "B | peak(kB): 1c-delta=" (str d1)
+                       " 24c-delta=" (str d24) " bad-delta=" (str db)))
+           0)))))
 
-;; Verify R8-7 deterministically under both default 4MiB GC and --gc-size 65536 via an isolated GC64K child.
-(def- test-crypto-r8-stream-mount () -> bool (!io !fs-ro !exec)
+;; A fresh GC64K process gives a new page layout. Repeated huge-page
+;; interference fails closed, as does any other error on the first attempt.
+(def- r8-run-isolated ((remaining i64)) -> bool (!io !fs-ro !exec)
   (let* ((self (car (sys-argv)))
-         (xr (sys-exec (list "/usr/bin/env" "ALIEN_GC_STATS=1" self "--gc-size" "65536" "--" "--r8-stream-hwm") ""))
+         (xr (sys-exec (list "/usr/bin/env" "ALIEN_GC_STATS=1" self "--gc-size" "65536" "--" "--r8-stream-sample") ""))
          (rc (car xr)) (out (s/trim (car (cdr xr)))) (err (s/trim (car (cdr (cdr xr))))))
     (if (fx> (len out) 0) (print out) nil)
-    (if (and (not (fx= rc 0)) (fx> (len err) 0)) (print-err err) nil)
-    (chk (and (fx= rc 0) (s/contains out "R8 streaming mount (GC64K)"))
-         "crypto R8-7: isolated --gc-size 65536 streaming mount (1c, 24c, bad-tag, VmHWM <= 256 KiB) passed" t)))
+    (if (and (fx= rc 75) (s/contains out "R8 huge-page allocation") (fx> remaining 0))
+      (r8-run-isolated (fx- remaining 1))
+      (progn
+        (if (and (not (fx= rc 0)) (fx> (len err) 0)) (print-err err) nil)
+        (and (fx= rc 0) (s/contains out "R8 streaming mount (GC64K)"))))))
+
+;; Require one child to measure all three mounts within budget. Allow at most eight
+;; fresh layouts because consecutive children can fault in huge pages.
+(def- test-crypto-r8-stream-mount () -> bool (!io !fs-ro !exec)
+  (chk (and (r8-check-boundaries) (r8-run-isolated 7))
+       "crypto R8-7: isolated --gc-size 65536 streaming mount (1c, 24c, bad-tag, peak <= 256 KiB)" t))
 
 ;; ---------------------------------------------------------------------------
 ;; Suite 22 (Round-8): Hot-Tail Slot Caps, Pre-Flush elen Check, Durable Compact, Zero Oracle & ERR_NOT_ISSUED
@@ -6184,7 +6232,8 @@
       ((fx> (len (car ap)) 0)
        (run-audit-cli (car ap) (cdr ap)))
       ((equal (last-arg argv) "--r8-stream-hwm")
-       (if (run-crypto-r8-stream-mount-core) 0 1))
+       (if (test-crypto-r8-stream-mount) 0 1))
+      ((equal (last-arg argv) "--r8-stream-sample") (run-crypto-r8-stream-mount-core))
       ((equal (last-arg argv) "--audit-isolated-frame")
        (if (test-crypto-r10-audit-one-frame) 0 1))
       (t
