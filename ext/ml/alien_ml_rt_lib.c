@@ -700,6 +700,9 @@ static void ffi_fork_drop_abandoned_ctxs(void) {
                 } else if (!s->is_external && !s->arena_owned && !s->is_metal && s->host_ptr) {
                     free(s->host_ptr);
                 }
+                /* Never invoke foreign ext_free_fn (e.g. DLPack deleters) inside a forked child. */
+                s->ext_free_fn = NULL;
+                s->ext_free_ctx = NULL;
                 s->host_ptr = NULL;
                 s->in_use = false;
             }
@@ -1381,7 +1384,7 @@ static int32_t ffi_write_validate_locked(RtState *st, uint64_t h, const void *sr
                         nbytes, s->nbytes);
     }
     if (src == NULL && nbytes > 0) return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG NULL src");
-    if (s->is_mmap && !s->mmap_writable) {
+    if (rt_slot_is_readonly(s)) {
         return ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_INVALID_ARG tensor is a read-only mapping");
     }
     if (s->is_cuda && nbytes > 0 && st->cu.is_capturing && !rt_cuda_upload_capturable((size_t)nbytes)) {
@@ -1487,7 +1490,7 @@ static void ffi_fill_view(RtState *st, RtSlot *s, uint64_t h, RtFfiTensorView *v
     v->elem_bytes = (int32_t)rt_dtype_size(s->dtype);
     v->device_type = s->is_cuda ? RT_FFI_DEVICE_CUDA : RT_FFI_DEVICE_CPU;
     v->device_id = s->is_cuda ? st->device_id : 0;
-    v->read_only = (s->is_mmap && !s->mmap_writable) ? 1 : 0;
+    v->read_only = rt_slot_is_readonly(s) ? 1 : 0;
 }
 
 RT_FFI_API int32_t alien_ml_ffi_tensor_view(RtFfiState *handle, uint64_t h, RtFfiTensorView *out) {
@@ -1556,7 +1559,7 @@ RT_FFI_API int32_t alien_ml_ffi_dlpack_export(RtFfiState *handle, uint64_t h, in
         return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_BAD_DTYPE unknown dtype"));
     }
     /* Legacy DLManagedTensor has no read-only flag, so a consumer could write through a PROT_READ mapping. */
-    if (s->is_mmap && !s->mmap_writable) {
+    if (rt_slot_is_readonly(s)) {
         return ffi_leave(ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_INVALID_ARG read-only mappings cannot be exported as DLPack"));
     }
     /* Plan scratch-arena memory belongs to its plan; such slots only exist inside one PLAN_RUN anyway. */
@@ -1668,6 +1671,16 @@ RT_FFI_API int32_t alien_ml_ffi_stats(RtFfiState *handle, int64_t *active_handle
     if (active_blobs) *active_blobs = st->active_blobs;
     return ffi_leave(RT_FFI_OK);
 }
+
+#ifdef ALIEN_ML_RT_TEST_HOOKS
+RT_FFI_API size_t alien_ml_test_qd_scratch_cap(RtFfiState *handle) {
+    RtState *st = NULL;
+    if (ffi_enter_ex(handle, true, false, &st) != RT_FFI_OK) return (size_t)-1;
+    size_t cap = st->qd_scratch_cap;
+    (void)ffi_leave(RT_FFI_OK);
+    return cap;
+}
+#endif
 
 /* Appends " <v>" to buf at *pos (buf has RT_FFI_SCRATCH_BYTES capacity, sized for the largest request). */
 static void ffi_put_u64(char *buf, size_t *pos, uint64_t v) {
@@ -2176,7 +2189,7 @@ static int32_t ffi_plan_validate_reuse_outs(RtState *st, int32_t n_out, const in
         if (!os) {
             return ffi_fail(RT_FFI_E_STALE, "ERR_STALE_HANDLE stale reuse output handle at index %d", (int)j);
         }
-        if ((os->is_mmap && !os->mmap_writable) || os->is_kv_pool) {
+        if (rt_slot_is_readonly(os) || os->is_kv_pool) {
             return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG reuse output handle %d is not writable", (int)j);
         }
         if (os->is_cuda != st->is_cuda) {

@@ -62,6 +62,7 @@ typedef enum {
     /* CR1-W3 end */
     POP_KERNEL_LAUNCH,
     POP_CPU_FUSED,
+    POP_CPU_VERB,
     POP_PAGED_ATTN_APPEND,
     /* CR3-W1 begin */
     POP_ALLOC,
@@ -146,6 +147,13 @@ typedef struct {
 } RtCpuFused;
 
 typedef struct {
+    int ntoks;
+    int nrefs;
+    uint8_t ref_pos[8];
+    char toks[24][48];
+} RtCpuVerbOp;
+
+typedef struct {
     RtPlanOpKind kind;
     RtDtype dtype;
     char sub_op[24];
@@ -164,6 +172,7 @@ typedef struct {
     RtEwChainSpec *ew_chain;
     /* CR1-W3 end */
     RtCpuFused *cpu_fused;
+    RtCpuVerbOp *cpu_verb;
     /* CR2-W3 begin */
     /* Plan-owned device scratch for CUDA ops whose captured graph needs stable buffers
      * (TBE_BWD_ADAGRAD hash / gradient rows); NULL on the CPU backend. */
@@ -729,6 +738,7 @@ static void rt_plan_free_struct(RtCompiledPlan *pl) {
             free(pl->ops[i].ew_chain);
             /* CR1-W3 end */
             free(pl->ops[i].cpu_fused);
+            free(pl->ops[i].cpu_verb);
             /* CR2-W3 begin */
             free(pl->ops[i].dscratch);
             free(pl->ops[i].lt_route); /* CR10-W1 */
@@ -819,7 +829,7 @@ static bool rt_plan_is_cgraph_safe(const RtCompiledPlan *pl) {
             k == POP_LAYERNORM_FWD || k == POP_LAYERNORM_BWD || k == POP_EW_CHAIN
             /* CR1-W3 end */
             || (k == POP_QUANT_MATMUL && op->dims[3] == (int64_t)RT_QM_MODE_W8A8_DYNAMIC)
-            || k == POP_CPU_FUSED || k == POP_PAGED_ATTN_APPEND || k == POP_QGATHER) return false;
+            || k == POP_CPU_FUSED || k == POP_CPU_VERB || k == POP_PAGED_ATTN_APPEND || k == POP_QGATHER) return false;
         /* The in-place TBE backward replays against its weight / accumulator buffers, so they
          * must be plan handles or registers: a plan input is copied into a capture-private
          * buffer and the update would never reach the caller's tensor. Stochastic rounding
@@ -1440,7 +1450,7 @@ static bool rt_plan_lt_gemm_cpu(RtState *st, RtLtEpilogue ep, const RtSlot *a, c
     if (rt_lt_ep_takes_bias(ep) != (bias != NULL) || (c_in && !rt_lt_ep_forward(ep)) ||
         (need_aux != (aux != NULL)) ||
         (is_bgrad && (bias == a || bias == b || bias == aux || bias->is_kv_pool ||
-                      (bias->is_mmap && !bias->mmap_writable))) ||
+                      rt_slot_is_readonly(bias))) ||
         (bias && bias->numel < N) || __builtin_mul_overflow(M, N, &mn) || (c_in && c_in->numel < mn))
         return rt_op_err(errcode, errbuf, errsz, "SHAPE_MISMATCH", "LT_GEMM bias / shape mismatch");
     int64_t aux_ld = need_aux ? ((N + 127) & ~INT64_C(127)) : 0;
@@ -2238,6 +2248,40 @@ static bool rt_plan_parse_op(RtState *st, char **toks, int ntoks,
             return false;
         }
         return rt_plan_parse_cpu_fused(toks, ntoks, n_inputs, op, errbuf, errsz);
+    }
+    if (!st->is_cuda && rt_cpu_fused_is_plan_verb(v)) {
+        if (ntoks < 2 || ntoks > 24) {
+            snprintf(errbuf, errsz, "bad plan %s token count", v);
+            return false;
+        }
+        RtCpuVerbOp *cv = (RtCpuVerbOp *)calloc(1, sizeof(*cv));
+        if (!cv) {
+            snprintf(errbuf, errsz, "plan %s OOM", v);
+            return false;
+        }
+        cv->ntoks = ntoks;
+        for (int ti = 0; ti < ntoks; ++ti) {
+            size_t tlen = strlen(toks[ti]);
+            if (tlen >= sizeof(cv->toks[0])) {
+                free(cv);
+                snprintf(errbuf, errsz, "plan %s token too long", v);
+                return false;
+            }
+            if (ti > 0 && ((toks[ti][0] == 'p' || toks[ti][0] == 'r' || toks[ti][0] == 'h') && toks[ti][1] == ':')) {
+                if (cv->nrefs >= 8 ||
+                    !rt_plan_parse_ref(toks[ti], n_inputs, cur_op, last_use, &op->refs[cv->nrefs], errbuf, errsz)) {
+                    free(cv);
+                    if (!errbuf[0]) snprintf(errbuf, errsz, "bad plan %s ref", v);
+                    return false;
+                }
+                cv->ref_pos[cv->nrefs++] = (uint8_t)ti;
+            } else {
+                memcpy(cv->toks[ti], toks[ti], tlen + 1u);
+            }
+        }
+        op->cpu_verb = cv;
+        op->kind = POP_CPU_VERB;
+        return true;
     }
     if (strcmp(v, "ARANGE") == 0) {
         if (ntoks != 3 || !rt_parse_dtype(toks[1], &op->dtype) ||
@@ -3569,6 +3613,23 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
     switch (op->kind) {
         case POP_CPU_FUSED:
             return rt_plan_cpu_fused(st, op->cpu_fused, in_slots, out_h, errcode, errbuf, errsz);
+        case POP_CPU_VERB: {
+            const RtCpuVerbOp *cv = op->cpu_verb;
+            char *rtoks[24];
+            RtSlot *dslots[24];
+            for (int ti = 0; ti < cv->ntoks; ++ti) {
+                rtoks[ti] = (char *)cv->toks[ti];
+                dslots[ti] = NULL;
+            }
+            for (int ri = 0; ri < cv->nrefs; ++ri) {
+                RtSlot *rs = rt_plan_resolve_slot(st, &op->refs[ri], reg_h, in_slots);
+                if (!rs) { strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false; }
+                dslots[cv->ref_pos[ri]] = rs;
+            }
+            int fr = rt_cpu_fused_exec_slots(st, rtoks, cv->ntoks, true, NULL, 0, dslots,
+                                             out_h, errcode, errbuf, errsz);
+            return fr == 1;
+        }
         /* CR3-W1 begin */
         case POP_ALLOC:
             return rt_plan_exec_alloc(st, op, out_h, errcode, errbuf, errsz);

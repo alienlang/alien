@@ -1225,7 +1225,7 @@ static bool ht_batch_op(RtState *st, HtTable *t, HtVerb verb, char **a, int n, u
     int64_t elems = (int64_t)b.bags * t->dim;
     if (ok && backward) {
         io = rt_lookup_handle(st, grad);
-        if (!io || io->is_mmap || io->is_kv_pool || io->is_cuda != st->is_cuda ||
+        if (!io || io->is_mmap || rt_slot_is_readonly(io) || io->is_kv_pool || io->is_cuda != st->is_cuda ||
             io->dtype != DT_F32 || io->numel != elems)
             ok = ht_fail(e, "ERR_INVALID_ARG", "hybrid bag gradients must be a matching f32 tensor");
         *ret = b.used;

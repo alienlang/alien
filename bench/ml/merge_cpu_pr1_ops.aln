@@ -1,0 +1,187 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/merge_cpu_pr1_ops.aln -- Deterministic pure-Alien merger for CPU PR #1 ops benchmark results.
+;;; Merges aln_final.json + pt_final.json + meta.txt into bench/ml/results_cpu_pr1_ops.json using
+;;; unrounded raw medians for every speedup ratio (zero rounding drift, bit-exact replay).
+
+(import str :as s)
+(import sjson :as sjson)
+
+;; Reads a named CLI flag --key val from argv or returns defval.
+(def- cli-opt ((argv (list str)) (key str) (defval str)) -> str
+  (cond
+    ((null argv) defval)
+    ((and (equal (car argv) key) (not (null (cdr argv)))) (car (cdr argv)))
+    (t (cli-opt (cdr argv) key defval))))
+
+;; Unwraps sjson/decode (cons 'ok val) pair or raises with a clear context label.
+(def- rok! ((lbl str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r)
+    (error (cat "merge_cpu_pr1_ops [" lbl "]: " (str (cdr r))))))
+
+;; Rounds f64 to scale-th decimal place (e.g. scale=10000.0 -> 4 decimals) via half-away-from-zero.
+(def- round-f64 ((x f64) (scale f64)) -> f64
+  (let* ((y (f64* x scale))
+         (z (if (f64< y 0.0) (f64- y 0.5) (f64+ y 0.5))))
+    (f64/ (f64 (f64->int z)) scale)))
+
+;; Parses key=value lines from meta.txt into a map.
+(def- parse-meta-lines ((lines (list str)) (acc (map str str))) -> (map str str)
+  (if (null lines) acc
+    (let* ((ln (s/trim (car lines)))
+           (pos (string-find ln "=" 0)))
+      (if (and (fx> (len ln) 0) (fx> pos 0))
+        (parse-meta-lines (cdr lines) (put acc (sub ln 0 pos) (sub ln (fx+ pos 1) (len ln))))
+        (parse-meta-lines (cdr lines) acc)))))
+
+;; Indexes a vector of JSON row maps by their "name" field.
+(def- index-rows-by-name ((rows (vec any)) (i i64) (n i64) (acc (map str any))) -> (map str any)
+  (if (fx>= i n) acc
+    (let ((r (at rows i)))
+      (index-rows-by-name rows (fx+ i 1) n (put acc (get r "name") r)))))
+
+;; Merges one Alien row with its matched PyTorch/SciPy row using unrounded raw medians for speedups.
+(def- merge-one-row ((ar (map str any)) (pr (map str any)) (cw i64) (cr i64)) -> (map str any)
+  (let* ((name (get ar "name"))
+         (catg (get ar "category"))
+         (a-raw (f64 (get ar "alien_ms")))
+         (p-raw (f64 (if (equal catg "istft") (get pr "torch_f64_ms") (get pr "torch_f32_ms"))))
+         (vs-pt-raw (f64/ p-raw a-raw))
+         (dtype (cond ((equal catg "istft") "f64") ((equal catg "safetensors") "ffi_snapshot") (t "f32")))
+         (wr (if (equal catg "safetensors") "2/9" (cat (str cw) "/" (str cr))))
+         (base (map "name" name
+                    "category" catg
+                    "alien_ms" (round-f64 a-raw 10000.0)
+                    "torch_ms" (round-f64 p-raw 10000.0)
+                    "torch_dtype" dtype
+                    "warmup_reps" wr
+                    "vs_torch_x" (round-f64 vs-pt-raw 1000.0)
+                    "l2_rel_err" (f64 (get pr "elem_l2_rel"))
+                    "max_abs_err" (f64 (get pr "elem_max_abs"))
+                    "status" (if (not (f64< vs-pt-raw 1.0)) "win" "trailing"))))
+    (if (not (equal catg "istft")) base
+      (let* ((sc-raw (f64 (get pr "scipy_f64_ms")))
+             (vs-sc-raw (f64/ sc-raw a-raw)))
+        (put (put (put (put base "torch_f32_ms" (round-f64 (f64 (get pr "torch_f32_ms")) 10000.0))
+                       "scipy_f64_ms" (round-f64 sc-raw 10000.0))
+                  "scipy_rel_l2" (f64 (get pr "scipy_rel_l2")))
+             "vs_scipy_x" (round-f64 vs-sc-raw 1000.0))))))
+
+;; Merges all rows in order into dst and returns (values merged-rows wins-pt wins-sci parity-ok).
+(def- merge-rows-loop ((arows (vec any)) (pmap (map str any)) (cw i64) (cr i64) (i i64) (n i64)
+                       (dst !vec) (wpt i64) (wsc i64) (pok i64)) -> (values (vec any) i64 i64 i64)
+  (if (fx>= i n) (values dst wpt wsc pok)
+    (let* ((ar (at arows i))
+           (name (get ar "name"))
+           (pr (get pmap name))
+           (mr (merge-one-row ar pr cw cr))
+           (cat (get ar "category"))
+           (a-raw (f64 (get ar "alien_ms")))
+           (p-raw (f64 (if (equal cat "istft") (get pr "torch_f64_ms") (get pr "torch_f32_ms"))))
+           (nwpt (if (not (f64< (f64/ p-raw a-raw) 1.0)) (fx+ wpt 1) wpt))
+           (nwsc (if (and (equal cat "istft") (not (f64< (f64/ (f64 (get pr "scipy_f64_ms")) a-raw) 1.0)))
+                   (fx+ wsc 1) wsc))
+           (npok (if (sjson/jget-bool pr "parity_pass" nil) (fx+ pok 1) pok)))
+      (merge-rows-loop arows pmap cw cr (fx+ i 1) n (vec-set dst i mr) nwpt nwsc npok))))
+
+;; Parses integer or returns defval.
+(def- parse-i64-or ((txt str) (defval i64)) -> i64
+  (let ((v (s/parse-int-strict (s/trim txt)))) (if (fixnump v) v defval)))
+
+;; Parses optional float rounded to 2 decimals, or returns JSON null when absent or unparseable.
+(def- parse-busy-opt ((meta (map str str)) (key str)) -> any
+  (let* ((t0 (s/trim (get-or meta key "")))
+         (r (if (fx> (len t0) 0) (sjson/decode (cat "{\"v\":" t0 "}")) (cons 'err ""))))
+    (if (eq (car r) 'ok) (round-f64 (sjson/jget-f64 (cdr r) "v" 0.0) 100.0) (sjson/json-null))))
+
+;; Returns JSON boolean from meta.txt string ("true" -> true, else false).
+(def- meta-bool ((meta (map str str)) (key str)) -> any
+  (if (equal (s/trim (get-or meta key "false")) "true") (sjson/json-true) (sjson/json-false)))
+
+;; Builds the complete deterministic results_cpu_pr1_ops.json document and writes it to --out-json.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro)
+  (let* ((ca (cli-args))
+         (argv (if (not (null ca)) ca (cdr (sys-argv))))
+         (aln-path (cli-opt argv "--aln-json" ""))
+         (pt-path (cli-opt argv "--pt-json" ""))
+         (meta-path (cli-opt argv "--meta" ""))
+         (out-path (cli-opt argv "--out-json" "bench/ml/results_cpu_pr1_ops.json"))
+         (aln-doc (rok! "aln" (sjson/decode (read-file aln-path))))
+         (pt-doc (rok! "pt" (sjson/decode (read-file pt-path))))
+         (meta (parse-meta-lines (s/split-lines (read-file meta-path)) (map)))
+         (arows (get aln-doc "rows"))
+         (prows (get pt-doc "rows"))
+         (pmap (index-rows-by-name prows 0 (len prows) (map)))
+         (pinned (get-or meta "pinned_cpus" "unpinned-8T"))
+         (host-cpu (get-or meta "host_cpu" ""))
+         (use-pin (and (fx> (len pinned) 0) (not (equal pinned "unpinned-8T"))))
+         (tset (if use-pin (cat "taskset -c " pinned " ") ""))
+         (reps (parse-i64-or (get-or meta "reps" "31") 31))
+         (warmup (parse-i64-or (get-or meta "warmup" "3") 3))
+         (repro (cat "make -j8 -B ml-runtime ML_RT_PACK_PTX=1 && "
+                     "./build/alien -O2 --lib-dir lib --file bench/ml/bench_cpu_pr1_ops.aln "
+                     "--link-exe build/bench_cpu_pr1_ops --link-lib alien_ml_rt --link-dir ext/ml/build && "
+                     "LA0=$(cat /proc/loadavg) && "
+                     "BUSY0=$(python3 -c 'import time; r=lambda:{int(p[0][3:]):(int(p[4])+int(p[5]),sum(map(int,p[1:9]))) for p in (l.split() for l in open(\"/proc/stat\")) if p[0].startswith(\"cpu\") and p[0]!=\"cpu\"}; a=r(); time.sleep(0.5); b=r(); print(f\"{sum(1-(b[c][0]-a[c][0])/max(1,b[c][1]-a[c][1]) for c in b)/len(b)*100:.2f}\")') && "
+                     "LD_LIBRARY_PATH=ext/ml/build " tset "build/bench_cpu_pr1_ops "
+                     "--threads 8 --warmup " (str warmup) " --reps " (str reps)
+                     " --dump-dir build/pr1_parity --out-json build/aln_pr1.json && "
+                     "BUSY1=$(python3 -c 'import time; r=lambda:{int(p[0][3:]):(int(p[4])+int(p[5]),sum(map(int,p[1:9]))) for p in (l.split() for l in open(\"/proc/stat\")) if p[0].startswith(\"cpu\") and p[0]!=\"cpu\"}; a=r(); time.sleep(0.5); b=r(); print(f\"{sum(1-(b[c][0]-a[c][0])/max(1,b[c][1]-a[c][1]) for c in b)/len(b)*100:.2f}\")') && "
+                     "OMP_NUM_THREADS=8 MKL_NUM_THREADS=8 OPENBLAS_NUM_THREADS=8 " tset
+                     "python3 bench/ml/bench_cpu_pr1_ops.py --threads 8 --warmup " (str warmup)
+                     " --reps " (str reps) " --verify-dir build/pr1_parity --out-json build/pt_pr1.json && "
+                     "BUSY2=$(python3 -c 'import time; r=lambda:{int(p[0][3:]):(int(p[4])+int(p[5]),sum(map(int,p[1:9]))) for p in (l.split() for l in open(\"/proc/stat\")) if p[0].startswith(\"cpu\") and p[0]!=\"cpu\"}; a=r(); time.sleep(0.5); b=r(); print(f\"{sum(1-(b[c][0]-a[c][0])/max(1,b[c][1]-a[c][1]) for c in b)/len(b)*100:.2f}\")') && "
+                     "LA1=$(cat /proc/loadavg) && printf 'generated_utc=%s\\ncapture_commit=%s\\nvalidation_commit=%s\\ngit_dirty=%s\\n"
+                     "rt_bin_sha256=%s\\nrt_lib_sha256=%s\\nrt_bin_bytes=%s\\nrt_lib_bytes=%s\\nhost_cpu=%s\\npinned_cpus=" pinned
+                     "\\npinned_max_busy_before=%s\\npinned_max_busy_mid=%s\\npinned_max_busy_after=%s"
+                     "\\nla_before=%s\\nla_after=%s\\nwarmup=" (str warmup) "\\nreps=" (str reps) "\\n' "
+                     "\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" \"$(git rev-parse HEAD)\" \"$(git rev-parse HEAD)\" "
+                     "\"$(test -z \"$(git status --porcelain)\" && echo false || echo true)\" "
+                     "\"$(sha256sum ext/ml/build/alien-ml-rt | awk '{print $1}')\" "
+                     "\"$(sha256sum ext/ml/build/libalien_ml_rt.so | awk '{print $1}')\" "
+                     "\"$(stat -c %s ext/ml/build/alien-ml-rt)\" \"$(stat -c %s ext/ml/build/libalien_ml_rt.so)\" "
+                     "\"$(lscpu | awk -F: '/Model name/{gsub(/^ +/,\"\",$2); print $2; exit}') ($(nproc) vCPUs)\" "
+                     "\"$BUSY0\" \"$BUSY1\" \"$BUSY2\" \"$LA0\" \"$LA1\" > build/meta.txt && "
+                     "./build/alien-run --lib-dir lib bench/ml/merge_cpu_pr1_ops.aln "
+                     "--aln-json build/aln_pr1.json --pt-json build/pt_pr1.json --meta build/meta.txt "
+                     "--out-json bench/ml/results_cpu_pr1_ops.json")))
+    (bind (mrows wpt wsc pok) (merge-rows-loop arows pmap warmup reps 0 (len arows) (vec-make (len arows) nil) 0 0 0)
+      (let ((doc (map "suite" "cpu_pr1_ops"
+                      "generated_utc" (get-or meta "generated_utc" "")
+                      "capture_commit" (get-or meta "capture_commit" "")
+                      "validation_commit" (get-or meta "validation_commit" (get-or meta "capture_commit" ""))
+                      "git_commit" (get-or meta "capture_commit" "")
+                      "git_dirty" (meta-bool meta "git_dirty")
+                      "build_mode" "portable_runtime_cpuid (make ml-runtime ML_RT_PACK_PTX=1, no -march=native)"
+                      "rt_bin_sha256" (get-or meta "rt_bin_sha256" "")
+                      "rt_lib_sha256" (get-or meta "rt_lib_sha256" "")
+                      "rt_bin_bytes" (parse-i64-or (get-or meta "rt_bin_bytes" "0") 0)
+                      "rt_lib_bytes" (parse-i64-or (get-or meta "rt_lib_bytes" "0") 0)
+                      "host_cpu" host-cpu
+                      "threads" 8
+                      "compute_warmup" warmup
+                      "compute_reps" reps
+                      "safetensors_warmup" 2
+                      "safetensors_reps" 9
+                      "pinned_cpus" pinned
+                      "pinned_physical_cores_only" (meta-bool meta "pinned_physical_cores_only")
+                      "host_cpu_busy_scope" "informational whole-host utilization across all vCPUs (0.5s /proc/stat delta)"
+                      "host_cpu_busy_before_pct" (parse-busy-opt meta "pinned_max_busy_before")
+                      "host_cpu_busy_mid_pct" (parse-busy-opt meta "pinned_max_busy_mid")
+                      "host_cpu_busy_after_pct" (parse-busy-opt meta "pinned_max_busy_after")
+                      "host_loadavg_before" (get-or meta "la_before" "")
+                      "host_loadavg_after" (get-or meta "la_after" "")
+                      "safetensors_load_contract" "cold-destination-page allocation (>4 MiB host pool cap) over page-cache-warm 64 MiB source file; full open+load+close+free lifecycle on both Alien and PyTorch (warmup=2, reps=9)"
+                      "baseline_versions" (map "python" (get-or pt-doc "python_version" "")
+                                               "numpy" (get-or pt-doc "numpy_version" "")
+                                               "torch" (get-or pt-doc "torch_version" "")
+                                               "scipy" (get-or pt-doc "scipy_version" "")
+                                               "safetensors" (get-or pt-doc "safetensors_version" ""))
+                      "summary" (map "total_cells" (len mrows)
+                                     "wins_vs_torch" wpt
+                                     "wins_vs_scipy" wsc
+                                     "elementwise_parity_verified_cells" pok)
+                      "reproduce_command" repro
+                      "rows" mrows)))
+        (write-file out-path (cat (sjson/encode-pretty doc) "\n"))
+        (print (cat "MERGED " out-path ": " (str wpt) "/" (str (len mrows)) " vs PyTorch, " (str wsc) "/4 vs SciPy (parity=" (str pok) "/" (str (len mrows)) ")"))
+        0))))

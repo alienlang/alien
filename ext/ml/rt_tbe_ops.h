@@ -2141,8 +2141,7 @@ static bool rt_op_tbe_bwd_adagrad_ex(RtState *st,
         !isfinite(wd) || wd < 0.0 || wd > FLT_MAX) {
         return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid TBE_BWD_ADAGRAD args");
     }
-    if (in_place && ((weights->is_mmap && !weights->mmap_writable) ||
-                     (row_acc->is_mmap && !row_acc->mmap_writable))) {
+    if (in_place && (rt_slot_is_readonly(weights) || rt_slot_is_readonly(row_acc))) {
         return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG",
                          "TBE_BWD_ADAGRAD in_place rejected on read-only mmap table");
     }
