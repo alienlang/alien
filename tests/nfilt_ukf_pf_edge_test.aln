@@ -1094,6 +1094,68 @@
                  (check (not fok) "nfilt-frame5-p-unpack accepted overflowing L*L^T")
                  (check (and sok2 (fx= (f64-vec-len sp2) 25) fok2 (fx= (f64-vec-len fp2) 25))
                    "5D p-unpackers rejected normal L-backed state/frame"))))))))
+;; Test-only raw-vector cast for constructing adversarial forged NfiltFrame values under --strict-types.
+(def- (cast-fr a) ((v a)) -> g/NfiltFrame (let ((y (if (eq 0 1) 0 v))) y))
+;; Guards KinLazy zero-trust validation against forged posteriors (short x, non-f64-vec cov, L-backed post, indefinite avg-to-SPD),
+;; forged KinLazy fields (qiso=-1/NaN/Inf/-0.0, non-kinematic A, bad P), and verifies zero-alloc nfilt-frame-post-raw parity.
+(def- swing296-kinlazy-security-test () -> bool
+  (let* ((l (g/nfilt-default-limits)) (z5 (f64-vec-make 5 0.0)) (id5 (eye5 1.0))
+         (acv (f64-vec-from-list (list 1.0 0.0 0.5 0.0 0.0 0.0 1.0 0.0 0.5 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0 0.0 1.0)))
+         (fcv (lambda ((x f64-vec)) -> f64-vec (mv55 acv x 0 (f64-vec-make 5 0.0))))
+         (dfcv (lambda ((_ f64-vec)) -> f64-vec acv))
+         (h2 (lambda ((x f64-vec)) -> f64-vec (f64-vec-from-list (list (f64-vec-ref x 0) (f64-vec-ref x 1)))))
+         (dh2 (lambda ((_ f64-vec)) -> f64-vec (f64-vec-from-list (list 1.0 0.0 0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0))))
+         (q5 (eye5 0.02)) (r2 (f64-vec-from-list (list 0.25 0.0 0.0 0.25))) (ys (f64-vec-from-list (list 0.1 -0.1 0.3 -0.2)))
+         (p-tr (f64-vec-from-list (list 0.90 0.05 0.05 0.08 0.84 0.08 0.05 0.05 0.90)))
+         (w0 (f64-vec-from-list (list 0.5 0.3 0.2)))
+         (st-a (ok (g/nfilt-state z5 id5 l))) (s-w0 (ok (m/nfilt-imm-init (vec st-a st-a st-a) w0 l)))
+         (m-step (g/nfilt-ekf-prepare-imm q5 r2 fcv h2 dfcv dh2 g/nfilt-subtract g/nfilt-subtract l))
+         (g0 (ok (funcall m-step 0 st-a (f64-vec-from-list (list 0.1 -0.1)))))
+         ;; 1) Genuine KinLazy frame parity between nfilt-frame-data and nfilt-frame-post-raw.
+         (fd0 (ok (g/nfilt-frame-data g0 l)))
+         (ok-raw (mv-let (po0 ll0) (g/nfilt-frame-post-raw g0 5 (ok (g/nfilt-budget l)))
+                   (and (not (null po0)) (f64= ll0 (at fd0 3)) (r/ok-p (g/nfilt-covariance po0 l)))))
+         ;; 2) Forged NfiltFrame reusing real KinLazy with L-backed post, short x, bad cov type, and indefinite avg-to-SPD posteriors.
+         (bad-short (vec (quote __struct_nfilt_ukf/nfiltstate) (f64-vec-make 2 0.0) nil id5))
+         (bad-type (vec (quote __struct_nfilt_ukf/nfiltstate) z5 nil "not-a-vec"))
+         (c-plus (f64-vec-set (f64-vec-set id5 1 2.0) 5 2.0))
+         (c-minus (f64-vec-set (f64-vec-set id5 1 -2.0) 5 -2.0))
+         (r-lback (m/nfilt-imm-run s-w0 p-tr
+                    (lambda ((m int) (s g/NfiltState) (y f64-vec)) -> (r/Result g/NfiltFrame str)
+                      (let* ((g (ok (funcall m-step m s y)))
+                             (fg (cast-fr (vec (quote __struct_nfilt_ukf/nfiltframe) (at g 1) st-a (at g 3) (at g 4) (at g 5) (at g 6)))))
+                        (r/Ok (if (= m 0) fg g)))) ys 2 l))
+         (r-short (m/nfilt-imm-run s-w0 p-tr
+                    (lambda ((m int) (s g/NfiltState) (y f64-vec)) -> (r/Result g/NfiltFrame str)
+                      (let* ((g (ok (funcall m-step m s y)))
+                             (fg (cast-fr (vec (quote __struct_nfilt_ukf/nfiltframe) (at g 1) bad-short (at g 3) (at g 4) (at g 5) (at g 6)))))
+                        (r/Ok (if (= m 0) fg g)))) ys 2 l))
+         (r-type (m/nfilt-imm-run s-w0 p-tr
+                   (lambda ((m int) (s g/NfiltState) (y f64-vec)) -> (r/Result g/NfiltFrame str)
+                     (let* ((g (ok (funcall m-step m s y)))
+                            (fg (cast-fr (vec (quote __struct_nfilt_ukf/nfiltframe) (at g 1) bad-type (at g 3) (at g 4) (at g 5) (at g 6)))))
+                       (r/Ok (if (= m 0) fg g)))) ys 2 l))
+         (bad-indef-cb (lambda ((m int) (s g/NfiltState) (y f64-vec)) -> (r/Result g/NfiltFrame str)
+                         (let* ((g (ok (funcall m-step m s y)))
+                                (f0 (cast-fr (vec (quote __struct_nfilt_ukf/nfiltframe) (at g 1) (vec (quote __struct_nfilt_ukf/nfiltstate) z5 nil c-plus) (at g 3) (at g 4) (at g 5) (at g 6))))
+                                (f1 (cast-fr (vec (quote __struct_nfilt_ukf/nfiltframe) (at g 1) (vec (quote __struct_nfilt_ukf/nfiltstate) z5 nil c-minus) (at g 3) (at g 4) (at g 5) (at g 6)))))
+                           (r/Ok (cond ((= m 0) f0) ((= m 1) f1) (t g))))))
+         (r-indef (m/nfilt-imm-run s-w0 p-tr bad-indef-cb ys 2 l))
+         ;; 3) Forged KinLazy payloads: qiso=-1.0 (transpose path w/ 5-vec cross), NaN, +Inf, -0.0, non-kinematic A, non-SPD P.
+         (bad-a (f64-vec-set acv 1 0.5))
+         (bad-p (f64-vec-make 25 -1.0))
+         (kl-bad (lambda ((a f64-vec) (p f64-vec) (q f64)) -> bool
+                   (r/err-p (g/nfilt-frame-data (vec (quote __struct_nfilt_ukf/nfiltframe) st-a st-a z5 (vec (quote __struct_nfilt_ukf/kinlazy) z5 a p q) -1.0 0.5) l))))
+         (ok-kl-rej (and (funcall kl-bad acv id5 -1.0)
+                         (funcall kl-bad acv id5 (f64/ 0.0 0.0))
+                         (funcall kl-bad acv id5 (f64/ 1.0 0.0))
+                         (funcall kl-bad acv id5 -0.0)
+                         (funcall kl-bad bad-a id5 0.02)
+                         (funcall kl-bad acv bad-p 0.02))))
+    (and (check ok-raw "KinLazy nfilt-frame-post-raw parity failed")
+         (check (r/ok-p r-lback) "KinLazy with valid L-backed post should pause cleanly without OOB")
+         (check (and (r/err-p r-short) (r/err-p r-type) (r/err-p r-indef)) "forged KinLazy posteriors were not rejected")
+         (check ok-kl-rej "forged KinLazy payloads (qiso=-1/NaN/Inf/-0.0, bad A, bad P) were not rejected"))))
 ;; Emits a marker only after all error and positive-control cases succeed.
 (def main () -> str
   (let* ((a (fixture)) (n (fuzz 0 a)) (s (stress a)) (c (sparse-control a)) (o (offset-control a)) (im (imm-recovery a)))
@@ -1105,5 +1167,5 @@
              (swing182-review-regress-test) (swing197-imm-ukf-regress-test) (swing197-review-regress-test)
              (forged-budget-sealed-test) (swing211-nfilt-opt-regress-test) (swing221-nfilt-imm-regress-test)
              (swing221-review-regress-test) (swing233-review-regress-test)
-             (ekf5-cross-and-unpack-overflow-test))
+             (ekf5-cross-and-unpack-overflow-test) (swing296-kinlazy-security-test))
       (cat "NFILT_EDGE_OK trials=" (str n) " raises=0 invalid_ok=0 PF_N=50000 ALL_TESTS_PASSED") "failed")))
