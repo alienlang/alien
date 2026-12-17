@@ -2773,11 +2773,11 @@
                                                   (list "wasi_clock_time_get" nil nil) (list "wasi_proc_exit" nil nil))
                         0 mc0))
                  mc0))
-         (all-air-fns (xa-append-fast ufns (xa-append-fast rfns own-fns)))
-         (nogc0 (xa-be-wasm-nogc-set all-air-fns))
-         (mc0c (put (put (put (put mc0b "nogc" nogc0) "nogrow" (xa-be-wasm-nogrow-set all-air-fns))
-                         "nat-leaf" (xa-be-wasm-nat-leaf-set all-air-fns nogc0))
-                    "mvn-obs" (xa-be-wasm-mvn-obs-set all-air-fns bclo-flbls cmod1 fn-lbl-map rt-lbl-map)))
+         (rt-all-fns (xa-append-fast rfns own-fns)) (all-air-fns (xa-append-fast ufns rt-all-fns)) (nogc0 (xa-be-wasm-nogc-set all-air-fns))
+         (mc0c (->> mc0b (xa-be-wasm-mput "nogc" nogc0) (xa-be-wasm-mput "nogrow" (xa-be-wasm-nogrow-set all-air-fns))
+                 (xa-be-wasm-mput "nat-leaf" (xa-be-wasm-nat-leaf-set all-air-fns nogc0)) (xa-be-wasm-mput "rt-safe" (xa-be-wasm-rt-safe-set rt-all-fns))
+                 (xa-be-wasm-mput "rt-set" (xa-be-wasm-fn-name-set rt-all-fns (map))) (xa-be-wasm-mput "tsb-need" (xa-be-wasm-tsb-need-set all-air-fns rt-all-fns bclo-flbls cmod1 fn-lbl-map rt-lbl-map (xa-be-wasm-o mc0b "compact")))
+                 (xa-be-wasm-mput "mvn-obs" (xa-be-wasm-mvn-obs-set all-air-fns bclo-flbls cmod1 fn-lbl-map rt-lbl-map))))
          ;; Register stubs first at low function indices (< 128) so hot outlined calls encode as 2 bytes.
          (stub-specs (xa-be-wasm-stub-specs))
          (r0 (xa-be-wasm-reg-named stub-specs nimp mc0c))
@@ -2922,24 +2922,78 @@
 ;; Set difference `out \ kill` in O(min(|out|, |kill|)) via unordered `map-fold`, short-circuiting empty maps in O(1).
 (def- xa-be-wasm-set-diff (out kill)
   (let ((no (map-len out)) (nk (map-len kill)))
-    (cond
-      ((or (fx= no 0) (fx= nk 0)) out)
-      ((fx<= no nk) (map-fold (lambda (acc k _v) (if (has kill k) acc (put acc k t))) (map) out))
-      (t (map-fold (lambda (acc k _v) (del acc k)) out kill)))))
+    (cond ((or (fx= no 0) (fx= nk 0)) out)
+          ((fx<= no nk) (map-fold (lambda (acc k _v) (if (has kill k) acc (put acc k t))) (map) out))
+          (t (map-fold (lambda (acc k _v) (del acc k)) out kill)))))
 
 ;; Union of set maps `a` and `b` in O(min(|a|, |b|)) via unordered `map-fold`, returning immediately on empty or `eq` sets.
 (def- xa-be-wasm-set-union-fast (a b)
-  (cond
-    ((eq a b) a)
-    ((fx= (map-len a) 0) b)
-    ((fx= (map-len b) 0) a)
-    ((fx< (map-len a) (map-len b)) (map-fold (lambda (acc k _v) (put acc k t)) b a))
-    (t (map-fold (lambda (acc k _v) (put acc k t)) a b))))
+  (cond ((eq a b) a) ((fx= (map-len a) 0) b) ((fx= (map-len b) 0) a)
+        ((fx< (map-len a) (map-len b)) (map-fold (lambda (acc k _v) (put acc k t)) b a))
+        (t (map-fold (lambda (acc k _v) (put acc k t)) a b))))
 
 ;; Intersect two sync sets `acc` and `p` in O(min(|acc|, |p|)) via unordered `map-fold`, short-circuiting `eq` or empty maps in O(1).
 (def- xa-be-wasm-ssync-meet-pair (acc p)
-  (cond
-    ((or (eq acc p) (fx= (map-len acc) 0)) acc)
-    ((fx= (map-len p) 0) p)
-    ((fx<= (map-len acc) (map-len p)) (map-fold (lambda (m k _v) (if (null (get p k)) m (put m k t))) (map) acc))
-    (t (map-fold (lambda (m k _v) (if (null (get acc k)) m (put m k t))) (map) p))))
+  (cond ((or (eq acc p) (fx= (map-len acc) 0)) acc) ((fx= (map-len p) 0) p)
+        ((fx<= (map-len acc) (map-len p)) (map-fold (lambda (m k _v) (if (null (get p k)) m (put m k t))) (map) acc))
+        (t (map-fold (lambda (m k _v) (if (null (get acc k)) m (put m k t))) (map) p))))
+
+;; Record one runtime callee `c0` into `(bad deps seen)` for O(F+E) `rt-safe` Kahn DAG (allows depth-2 `rt_gc_run` self-tailcall).
+(def- xa-be-wasm-rts-add (self c0 rta bad deps seen)
+  (if (or bad (not (stringp c0))) (list t deps seen)
+    (let ((c1 (if (equal c0 "rt_gc_entry") "rt_gc_run" c0)))
+      (if (or (xa-be-wasm-rt-nogc-p c1) (xa-be-wasm-nf-fatal-rt-p c1)) (list nil deps seen)
+        (let ((cn (get rta c1)))
+          (cond ((null cn) (list t deps seen))
+                ((or (and (equal self "rt_gc_run") (equal cn "rt_gc_run")) (not (null (get seen cn)))) (list nil deps seen))
+                (t (list nil (cons cn deps) (put seen cn t)))))))))
+
+;; Scan instructions `i..n-1` of one runtime block for `rt-safe` dependencies.
+(def- xa-be-wasm-rts-si (self insts i n rta bad deps seen)
+  (if (or bad (fx>= i n)) (list bad deps seen)
+    (let* ((ins (xa-air-v-inst-at insts i)) (op (str (xa-air-inst-op ins))))
+      (cond ((or (equal op "call") (equal op "call.u") (equal op "call.rt"))
+             (let ((r (xa-be-wasm-rts-add self (xa-air-v-callee-name (xa-air-inst-args ins)) rta bad deps seen)))
+               (xa-be-wasm-rts-si self insts (fx+ i 1) n rta (nth 0 r) (nth 1 r) (nth 2 r))))
+            ((or (equal op "call.clo") (equal op "h.mv.call") (equal op "call.ext") (equal op "call.ext.raw")) (list t deps seen))
+            (t (xa-be-wasm-rts-si self insts (fx+ i 1) n rta bad deps seen))))))
+
+;; Scan all blocks of one runtime function for `rt-safe` dependencies.
+(def- xa-be-wasm-rts-sb (self blks bi nb rta bad deps seen)
+  (if (or bad (fx>= bi nb)) (list bad deps seen)
+    (let* ((b (xa-air-v-blk-at blks bi)) (ins (xa-air-blk-insts b))
+           (r (xa-be-wasm-rts-si self ins 0 (xa-air-v-ninsts ins) rta bad deps seen))
+           (tm (xa-air-blk-term b)) (op (if (null tm) "" (str (xa-air-term-op tm))))
+           (r2 (cond ((nth 0 r) r) ((equal op "tailcall.clo") (list t (nth 1 r) (nth 2 r)))
+                     ((or (equal op "tailcall") (equal op "tailcall.u") (equal op "tailcall.rt"))
+                      (xa-be-wasm-rts-add self (xa-air-v-callee-name (xa-air-term-args tm)) rta nil (nth 1 r) (nth 2 r))) (t r))))
+      (xa-be-wasm-rts-sb self blks (fx+ bi 1) nb rta (nth 0 r2) (nth 1 r2) (nth 2 r2)))))
+
+;; Build `(work deg rev)` across runtime functions `fns` for Kahn's DAG sort.
+(def- xa-be-wasm-rts-build (fns rta work deg rev)
+  (if (null fns) (list work deg rev)
+    (let* ((f (car fns)) (nm (xa-air-fn-name f)) (blks (xa-air-fn-blocks f))
+           (r (xa-be-wasm-rts-sb nm blks 0 (xa-air-v-nblks blks) rta nil nil (map))) (ds (nth 1 r)) (k (xa-list-len ds)))
+      (cond ((nth 0 r) (xa-be-wasm-rts-build (cdr fns) rta work deg rev))
+            ((fx= k 0) (xa-be-wasm-rts-build (cdr fns) rta (cons nm work) deg rev))
+            (t (xa-be-wasm-rts-build (cdr fns) rta work (put deg nm k) (xa-be-wasm-gc-add-callers ds nm rev)))))))
+
+;; Run Kahn's O(F+E) BFS marking strictly acyclic runtime fns and their `(entry ...)` aliases into `safe`.
+(def- xa-be-wasm-rts-kahn (work cs deg rev amap safe)
+  (cond ((pairp cs) (let* ((u (car cs)) (d (fx- (get deg u) 1)))
+                      (xa-be-wasm-rts-kahn (if (fx= d 0) (cons u work) work) (cdr cs) (put deg u d) rev amap safe)))
+        ((null work) safe)
+        (t (let ((x (car work)))
+             (xa-be-wasm-rts-kahn (cdr work) (xa-be-wasm-mg-list rev x) deg rev amap
+               (xa-be-wasm-reg-entry-aliases (get amap x) t (put safe x t)))))))
+
+;; Build `(alias->canon . canon->aliases)` maps for runtime AIR functions `fns`.
+(def- xa-be-wasm-rts-al (fns rta amap)
+  (if (null fns) (cons rta amap)
+    (let* ((f (car fns)) (nm (xa-air-fn-name f)) (als (xa-be-x64-fn-entry-aliases (xa-air-fn-attrs f) nil)))
+      (xa-be-wasm-rts-al (cdr fns) (xa-be-wasm-reg-entry-aliases als nm (put rta nm nm)) (put amap nm als)))))
+
+;; O(F+E) set of strictly non-recursive runtime routines that never reach user functions or indirect calls.
+(def xa-be-wasm-rt-safe-set (rt-fns)
+  (let* ((al (xa-be-wasm-rts-al rt-fns (map) (map))) (g (xa-be-wasm-rts-build rt-fns (car al) nil (map) (map))))
+    (xa-be-wasm-rts-kahn (nth 0 g) nil (nth 1 g) (nth 2 g) (cdr al) (map))))

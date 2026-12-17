@@ -568,6 +568,310 @@
                          (cat "mchk bytecode audit (0 mem stubs in hot recursive + coalesced quad loads): " j) j)))))
     (fx+ f0 (fx+ f1 (fx+ f2 f3)))))
 
+;; Fixture for non-recursive rt-safe leaf $ssp elision, early-exit shrink-wrapping (Pattern A dom + Pattern B region),
+;; dead $g_mvn elision on internal __pwf twins, and xa-try unwind + stack-overflow recovery under EH and no-EH.
+(def- swp-leaf-src () -> str
+  (string-join
+    (list
+      "(def- mark-u8 ((flags !u8-vec) (k i64) (step i64) (sz i64)) -> !u8-vec"
+      "  (if (fx> k sz) flags (mark-u8 (u8-vec-set flags (fx- k 1) 0) (fx+ k step) step sz)))"
+      "(def- build-tree ((d i64) (seed i64) (cnt i64)) -> (values any i64 i64)"
+      "  (let ((c1 (fx+ cnt 1)))"
+      "    (if (fx= d 1)"
+      "      (let ((s1 (fxand (fx+ (fx* seed 1309) 13849) 65535)))"
+      "        (values (vec-make (fx+ (fxmod s1 4) 1) nil) s1 c1))"
+      "      (bind (a s1 c2) (build-tree (fx- d 1) seed c1)"
+      "        (bind (b s2 c3) (build-tree (fx- d 1) s1 c2)"
+      "          (values (vec a b) s2 c3))))))"
+      "(def- perm-loop ((v !i32-vec) (n1 i64) (i i64)) -> !i32-vec"
+      "  (if (fx< i 0) v"
+      "    (let* ((t0 (i32-vec-ref v n1)) ((v1 !i32-vec) (i32-vec-set v n1 (i32-vec-ref v i)))"
+      "           ((v2 !i32-vec) (i32-vec-set v1 i t0)) ((v3 !i32-vec) (perm-rec v2 n1))"
+      "           (t1 (i32-vec-ref v3 n1)) ((v4 !i32-vec) (i32-vec-set v3 n1 (i32-vec-ref v3 i)))"
+      "           ((v5 !i32-vec) (i32-vec-set v4 i t1)))"
+      "      (perm-loop v5 n1 (fx- i 1)))))"
+      "(def- perm-rec ((v !i32-vec) (n i64)) -> !i32-vec"
+      "  (let (((v1 !i32-vec) (i32-vec-set v 5 (fx+ (i32-vec-ref v 5) 1))))"
+      "    (if (fx= n 0) v1 (let* ((n1 (fx- n 1)) ((v2 !i32-vec) (perm-rec v1 n1))) (perm-loop v2 n1 n1)))))"
+      "(def- shorter ((x list) (y list)) -> bool"
+      "  (cond ((null y) nil) ((null x) t) (t (shorter (cdr x) (cdr y)))))"
+      "(def- tak-list ((x list) (y list) (z list)) -> list"
+      "  (if (shorter y x)"
+      "    (tak-list (tak-list (cdr x) y z) (tak-list (cdr y) z x) (tak-list (cdr z) x y))"
+      "    z))"
+      "(def- mk-list ((n i64) (acc list)) -> list (if (fx<= n 0) acc (mk-list (fx- n 1) (cons n acc))))"
+      "(def- rec-ovf ((n i64)) -> i64 (if (fx<= n 0) 0 (fx+ 1 (rec-ovf (fx- n 1)))))"
+      "(def xa-cli-main () -> i64 (!io !try)"
+      "  (let* (((f0 !u8-vec) (mark-u8 (u8-vec-make 64 1) 4 2 64))"
+      "         (u (fx+ (u8-vec-ref f0 1) (u8-vec-ref f0 3)))"
+      "         (tc (bind (_t _s c) (build-tree 5 74755 0) c))"
+      "         (pv (perm-rec (i32-vec-make 6 0) 4))"
+      "         (pc (i32-vec-ref pv 5))"
+      "         (tl (len (tak-list (mk-list 10 nil) (mk-list 6 nil) (mk-list 3 nil))))"
+      "         (tr (xa-try (lambda () (rec-ovf 100000))))"
+      "         (ok-tr (if (null (vec-ref tr 0)) 0 1))"
+      "         (post (rec-ovf 50)))"
+      "    (print (cat \"SWP:\" (str u) \":\" (str tc) \":\" (str pc) \":\" (str tl) \":\" (str ok-tr) \":\" (str post)))"
+      "    0))")
+    "\n"))
+
+;; Node bytecode auditor for Wave 3 Lane 1: verifies leaf $ssp=0, shrink-wrap entry, and 0 dead $g_mvn on __pwf.
+(def- swp-js-audit () -> str
+  (string-join
+    (list
+      "const fs = require('node:fs');"
+      "const b = fs.readFileSync(process.argv[2]);"
+      "let i = 8; const uleb = () => { let r = 0, s = 0; while (true) { const x = b[i++]; r |= (x & 127) << s; if (!(x & 128)) return r; s += 7; } };"
+      "const sleb = () => { let r = 0, s = 0; while (true) { const x = b[i++]; r |= (x & 127) << s; s += 7; if (!(x & 128)) return (x & 64) ? (r - (1 << s)) : r; } };"
+      "const fnames = new Map(), codes = []; let nimp = 0;"
+      "while (i < b.length) {"
+      "  const sid = b[i++], sz = uleb(), end = i + sz;"
+      "  if (sid === 2) { const n = uleb(); for (let k = 0; k < n; k++) { const l1 = uleb(); i += l1; const l2 = uleb(); i += l2; const kd = b[i++]; if (kd === 0) { uleb(); nimp++; } else if (kd === 1) { i++; const f = b[i++]; uleb(); if (f) uleb(); } else if (kd === 2) { const f = b[i++]; uleb(); if (f) uleb(); } else i += 2; } }"
+      "  else if (sid === 10) { const n = uleb(); for (let k = 0; k < n; k++) { const bsz = uleb(); codes.push([i, i + bsz]); i += bsz; } }"
+      "  else if (sid === 0) { const nl = uleb(), nm = b.subarray(i, i + nl).toString(); i += nl; if (nm === 'name') { while (i < end) { const sub = b[i++], ssz = uleb(), send = i + ssz; if (sub === 1) { const n = uleb(); for (let k = 0; k < n; k++) { const fi = uleb(), l = uleb(); fnames.set(fi, b.subarray(i, i + l).toString()); i += l; } } i = send; } } }"
+      "  i = end;"
+      "}"
+      "const out = {};"
+      "for (let k = 0; k < codes.length; k++) {"
+      "  const nm = fnames.get(nimp + k) || '';"
+      "  if (!['mark-u8', 'perm-rec__pwf', 'tak-list'].includes(nm) && !nm.includes('build-tree')) continue;"
+      "  const [s0, e0] = codes[k]; i = s0; const nl = uleb(); for (let j = 0; j < nl; j++) { uleb(); i++; }"
+      "  let g3 = 0, g4set = 0, firstG3 = false, seenOp = 0;"
+      "  while (i < e0) {"
+      "    const op = b[i++];"
+      "    if (op === 0x02 || op === 0x03 || op === 0x04) { i++; continue; }"
+      "    seenOp++;"
+      "    if (op === 0x23 || op === 0x24) { const g = uleb(); if (g === 3) { g3++; if (seenOp <= 3) firstG3 = true; } if (op === 0x24 && g === 4) g4set++; }"
+      "    else if (op === 0x0c || op === 0x0d || op === 0x20 || op === 0x21 || op === 0x22 || op === 0x10 || op === 0x12 || op === 0x3f || op === 0x40) uleb();"
+      "    else if (op === 0x0e) { const m = uleb(); for (let j = 0; j <= m; j++) uleb(); }"
+      "    else if (op === 0x11 || op === 0x13) { uleb(); uleb(); }"
+      "    else if (op >= 0x28 && op <= 0x3e) { uleb(); uleb(); }"
+      "    else if (op === 0x41 || op === 0x42) sleb();"
+      "    else if (op === 0x43) i += 4;"
+      "    else if (op === 0x44) i += 8;"
+      "    else if (op === 0xfc) { const sub = uleb(); if (sub === 8 || sub === 10) { uleb(); uleb(); } else if (sub === 11) uleb(); }"
+      "  }"
+      "  const key = nm.includes('build-tree') ? 'build-tree' : nm;"
+      "  out[key] = { g3, g4set, firstG3 };"
+      "}"
+      "console.log(JSON.stringify(out));")
+    "\n"))
+
+;; Verify leaf $ssp elision, Pattern A/B early-exit shrink-wrapping, dead $g_mvn elision, and xa-try recovery.
+(def- run-swp-leaf-suite ((alien str) (js str) (tdir str) (node (? str)) (bun (? str))) -> i64 (!io !fs !exec !try)
+  (let* ((src (sh/path-join tdir "swp_leaf.aln"))
+         (ajs (sh/path-join tdir "swp_audit.js"))
+         (wemb (sh/path-join tdir "swp_emb.wasm"))
+         (wcmp (sh/path-join tdir "swp_cmp.wasm"))
+         (wgc (sh/path-join tdir "swp_gc64k.wasm"))
+         (_w1 (write-file src (swp-leaf-src)))
+         (_w2 (write-file ajs (swp-js-audit)))
+         (c1 (sh/exec-cmd (list alien "--target" "wasm32-wasi" "-O2" "--wasm-no-eh" "--wasm-no-simd" "--wasm-no-tail-call" "--wasm-compact" "--wasm-min-pages" "1" "--verify-ir" "--file" src "--out-obj" wemb) ""))
+         (c2 (sh/exec-cmd (list alien "--target" "wasm32-wasi" "-O2" "--wasm-compact" "--verify-ir" "--file" src "--out-obj" wcmp) ""))
+         (c3 (sh/exec-cmd (list alien "--target" "wasm32-wasi" "-O2" "--wasm-embedded" "--gc-size" "65536" "--verify-ir" "--file" src "--out-obj" wgc) ""))
+         (exp "SWP:1:31:206:4:1:50")
+         (f0 (report (and (fx= (vec-ref c1 0) 0) (fx= (vec-ref c2 0) 0) (fx= (vec-ref c3 0) 0))
+                     "swp+leaf compile (emb/cmp/gc64k + --verify-ir)"
+                     (cat (vec-ref c1 2) "|" (vec-ref c2 2) "|" (vec-ref c3 2))))
+         (f1 (if (null node) 0
+               (let* ((r1 (sh/exec-cmd (list node js "wasi" wemb) ""))
+                      (r2 (sh/exec-cmd (list node js "wasi" wcmp) ""))
+                      (r3 (sh/exec-cmd (list node js "wasi" wgc) "")))
+                 (report (and (fx= (vec-ref r1 0) 0) (equal (s/trim (vec-ref r1 1)) exp)
+                              (fx= (vec-ref r2 0) 0) (equal (s/trim (vec-ref r2 1)) exp)
+                              (fx= (vec-ref r3 0) 0) (equal (s/trim (vec-ref r3 1)) exp))
+                         "swp+leaf node parity (leaf + dom/region shrink-wrap + gc64k + xa-try overflow recovery)"
+                         (cat (vec-ref r1 1) "|" (vec-ref r2 1) "|" (vec-ref r3 1))))))
+         (f2 (if (null bun) 0
+               (let* ((r1 (sh/exec-cmd (list bun js "wasi" wemb) ""))
+                      (r2 (sh/exec-cmd (list bun js "wasi" wcmp) "")))
+                 (report (and (fx= (vec-ref r1 0) 0) (equal (s/trim (vec-ref r1 1)) exp)
+                              (fx= (vec-ref r2 0) 0) (equal (s/trim (vec-ref r2 1)) exp))
+                         "swp+leaf bun parity (emb + cmp)"
+                         (cat (vec-ref r1 1) "|" (vec-ref r2 1))))))
+         (f3 (if (null node) 0
+               (let* ((au (sh/exec-cmd (list node ajs wemb) ""))
+                      (j (s/trim (vec-ref au 1))))
+                 (report (and (fx= (vec-ref au 0) 0)
+                              (s/contains j "\"mark-u8\":{\"g3\":0,\"g4set\":0,\"firstG3\":false}")
+                              (s/contains j "\"build-tree\":")
+                              (s/contains j "\"perm-rec__pwf\":")
+                              (s/contains j "\"tak-list\":")
+                              (not (s/contains j "\"firstG3\":true"))
+                              (not (s/contains j "\"g4set\":1"))
+                              (not (s/contains j "\"g4set\":2"))
+                              (not (s/contains j "\"g4set\":3")))
+                         (cat "swp+leaf bytecode audit (leaf g3=0, dom+region shrink-wrap, 0 dead $g_mvn): " j) j)))))
+    (fx+ f0 (fx+ f1 (fx+ f2 f3)))))
+
+;; Source fixture for Wave-3 Lane-3 Wasm32 opts: slim tvec-ref/set & f64v-set-u (nursery + old-gen + const/dyn + errors),
+;; known-u32 branchless umulh & known-range vec-make (plus >2^32 & negative guards), narrow u8 load fusion,
+;; boolean mask elision, and parallel-copy loop-exit soundness (including outer-loop uninit-X negative).
+(def- w3-lane3-src () -> str
+  (cat
+    ";; Bounded u32 mod-10 + known-range vec-make (must lower branchless umulh & elide vec-make tag/range checks).\n"
+    "(def- bnd-mk ((seed i64) (acc i64) (n i64)) -> i64\n"
+    "  (if (fx<= n 0) acc\n"
+    "    (let* ((s1 (fxand (fx+ (fx* seed 1309) 13849) 65535))\n"
+    "           (k (fx+ (fxmod s1 10) 1))\n"
+    "           (v (vec-make k nil)))\n"
+    "      (bnd-mk s1 (fx+ acc (len v)) (fx- n 1)))))\n\n"
+    ";; Unbounded >2^32 & negative mod-10 (must keep exact 64-bit umulh path).\n"
+    "(def- unb-mod ((x i64)) -> i64 (fxmod x 10))\n\n"
+    ";; Typed vector const/dyn ref+set across nursery and old-gen (after GC churn).\n"
+    "(def- churn ((n i64) (acc i64)) -> i64\n"
+    "  (if (fx<= n 0) acc\n"
+    "    (let ((v (vec-make 16 n)))\n"
+    "      (churn (fx- n 1) (fx+ acc (len v))))))\n"
+    "(def- tvec-loop ((vi i32-vec) (vu u8-vec) (vl i64-vec) (vf f64-vec) (i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let* ((vi1 (i32-vec-set (i32-vec-set vi 0 -1234567) i (fx- (fx* i 17) 500)))\n"
+    "           (vu1 (u8-vec-set (u8-vec-set vu 0 250) i (fxand (fx+ i 130) 255)))\n"
+    "           (vl1 (i64-vec-set (i64-vec-set vl 0 98765432101) i (fx* i 1000000007)))\n"
+    "           (vf1 (f64-vec-set (f64-vec-set vf 0 1.25) i (f64+ (f64 i) 0.5)))\n"
+    "           (s (fx+ (fx+ (i32-vec-ref vi1 0) (i32-vec-ref vi1 i))\n"
+    "                   (fx+ (u8-vec-ref vu1 0) (u8-vec-ref vu1 i))))\n"
+    "           (s2 (fx+ s (fx+ (fxand (i64-vec-ref vl1 i) 65535) (int (f64-vec-ref vf1 i))))))\n"
+    "      (tvec-loop vi1 vu1 vl1 vf1 (fx+ i 1) n (fx+ acc s2)))))\n\n"
+    ";; Byte-masking scan exercising direct & indirect i64.load8_s + 255 -> i64.load8_u on high bytes 0x80..0xff.\n"
+    "(def sum-u8-bytes ((s str) (i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let* ((b (byte s i))\n"
+    "           (ok (and (fx>= b 128) (fx<= b 255))))\n"
+    "      (sum-u8-bytes s (fx+ i 1) n (fx+ acc (if ok b 0))))))\n\n"
+    ";; Nested loop where outer-loop X MUST survive inner-loop early exit (negative guard for parallel-copy).\n"
+    "(def- inner-exit ((x i64) (k i64) (lim i64)) -> (values i64 i64)\n"
+    "  (if (fx>= k lim) (values x k)\n"
+    "    (let ((nx (fx+ x 1)))\n"
+    "      (if (fx= k 2) (values x k)\n"
+    "        (inner-exit nx (fx+ k 1) lim)))))\n"
+    "(def- outer-keep ((i i64) (x i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i 5) acc\n"
+    "    (bind (x1 k1) (inner-exit x 0 6)\n"
+    "      (outer-keep (fx+ i 1) x1 (fx+ acc (fx+ x1 k1))))))\n\n"
+    ";; Slow-path error checks via xa-try for tvec-set OOB / range overflow and vec-make negative length.\n"
+    "(def- err-checks () -> i64 !try\n"
+    "  (let* ((v1 (u8-vec-make 4 0))\n"
+    "         (e1 (if (eq (at (xa-try (lambda () (u8-vec-set v1 0 300))) 0) 'err) 1 0))\n"
+    "         (e2 (if (eq (at (xa-try (lambda () (u8-vec-set v1 9 1))) 0) 'err) 1 0))\n"
+    "         (e3 (if (eq (at (xa-try (lambda () (vec-make -1 nil))) 0) 'err) 1 0))\n"
+    "         (v33 (vec-make 33 9))\n"
+    "         (e4 (if (and (fx= (len v33) 33) (fx= (at v33 32) 9)) 1 0)))\n"
+    "    (fx+ (fx+ e1 e2) (fx+ e3 e4))))\n\n"
+    "(def xa-cli-main () -> i64 (!io !try)\n"
+    "  (let* ((r1 (bnd-mk 74755 0 200))\n"
+    "         (r2 (fx+ (unb-mod 5000000007) (unb-mod -12345678903)))\n"
+    "         (vi (i32-vec-make 8 0))\n"
+    "         (vu (u8-vec-make 8 0))\n"
+    "         (vl (i64-vec-make 8 0))\n"
+    "         (vf (f64-vec-make 8 0.0))\n"
+    "         (r3 (tvec-loop vi vu vl vf 1 8 0))\n"
+    "         (_c (churn 2000 0))\n"
+    "         (r4 (tvec-loop vi vu vl vf 1 8 0))\n"
+    "         (s (bytes-concat (list (bytes-byte 0) (bytes-byte 127) (bytes-byte 128) (bytes-byte 200) (bytes-byte 255))))\n"
+    "         (r5 (sum-u8-bytes s 0 5 0))\n"
+    "         (r6 (outer-keep 0 10 0))\n"
+    "         (r7 (err-checks)))\n"
+    "    (print (cat \"W3L3:\" (str r1) \":\" (str r2) \":\" (str r3) \":\" (str r4) \":\" (str r5) \":\" (str r6) \":\" (str r7)))\n"
+    "    0))\n"))
+
+;; Node audit helper for Wave-3 Lane-3: checks branchless u32 umulh in `bnd-mk` and 0 `i64.load8_s` in `sum-u8-bytes`.
+(def- w3-lane3-audit-js () -> str
+  (cat
+    "const fs = require('fs');\n"
+    "const b = fs.readFileSync(process.argv[2]);\n"
+    "let p = 8, nimp = 0; const bodies = [], names = {};\n"
+    "function uleb() { let v = 0, s = 0; while (true) { const c = b[p++]; v |= (c & 127) << s; if (!(c & 128)) return v; s += 7; } }\n"
+    "function sleb() { let v = 0n, s = 0n; while (true) { const c = BigInt(b[p++]); v |= (c & 127n) << s; s += 7n; if (!(c & 128n)) { if (c & 64n) v -= 1n << s; return v; } } }\n"
+    "while (p < b.length) {\n"
+    "  const id = b[p++], sz = uleb(), end = p + sz;\n"
+    "  if (id === 2) { const n = uleb(); for (let i = 0; i < n; i++) { p += uleb(); p += uleb(); const k = b[p++]; if (k === 0) { uleb(); nimp++; } else if (k === 1) { p++; const f = b[p++]; uleb(); if (f) uleb(); } else if (k === 2) { const f = b[p++]; uleb(); if (f) uleb(); } else p += 2; } }\n"
+    "  else if (id === 10) { const n = uleb(); for (let i = 0; i < n; i++) { const bs = uleb(); bodies.push([nimp + i, b.subarray(p, p + bs)]); p += bs; } }\n"
+    "  else if (id === 0) { const nl = uleb(), sn = b.subarray(p, p + nl).toString('utf8'); p += nl; if (sn === 'name') { while (p < end) { const sub = b[p++], ssz = uleb(), se = p + ssz; if (sub === 1) { const n = uleb(); for (let i = 0; i < n; i++) { const fi = uleb(), fl = uleb(); names[fi] = b.subarray(p, p + fl).toString('utf8'); p += fl; } } p = se; } } }\n"
+    "  p = end;\n"
+    "}\n"
+    "function scan(buf) {\n"
+    "  let q = 0, u32chk = 0, ld8s = 0, ld8u = 0, and1 = 0, prevI32_1 = false;\n"
+    "  function ru() { let v = 0, s = 0; while (true) { const c = buf[q++]; v |= (c & 127) << s; if (!(c & 128)) return v; s += 7; } }\n"
+    "  function rs() { let v = 0n, s = 0n; while (true) { const c = BigInt(buf[q++]); v |= (c & 127n) << s; s += 7n; if (!(c & 128n)) { if (c & 64n) v -= 1n << s; return v; } } }\n"
+    "  const nl = ru(); for (let i = 0; i < nl; i++) { ru(); q++; }\n"
+    "  while (q < buf.length) {\n"
+    "    const op = buf[q++];\n"
+    "    if (op === 113 && prevI32_1) and1++;\n"
+    "    prevI32_1 = false;\n"
+    "    if (op === 2 || op === 3 || op === 4 || op === 6) q++;\n"
+    "    else if ((op >= 7 && op <= 9) || op === 12 || op === 13 || op === 16 || op === 18 || (op >= 32 && op <= 36)) ru();\n"
+    "    else if (op === 17 || op === 19) { ru(); ru(); }\n"
+    "    else if (op === 14) { const n = ru(); for (let i = 0; i <= n; i++) ru(); }\n"
+    "    else if (op >= 40 && op <= 62) { if (op === 48) ld8s++; if (op === 49) ld8u++; ru(); ru(); }\n"
+    "    else if (op === 63 || op === 64) q++;\n"
+    "    else if (op === 65) { if (rs() === 1n) prevI32_1 = true; }\n"
+    "    else if (op === 66) { if (rs() === 4294967295n) u32chk++; }\n"
+    "    else if (op === 67) q += 4;\n"
+    "    else if (op === 68) q += 8;\n"
+    "    else if (op === 252) { const sub = ru(); if (sub === 10) q += 2; else if (sub === 11) q += 1; }\n"
+    "    else if (op === 253) { const sub = ru(); if (sub <= 11 || sub === 92 || sub === 93) { ru(); ru(); } else if (sub === 12 || sub === 13) q += 16; else if (sub >= 21 && sub <= 34) q++; else if (sub >= 84 && sub <= 91) { ru(); ru(); q++; } }\n"
+    "  }\n"
+    "  return { u32chk, ld8s, ld8u, and1 };\n"
+    "}\n"
+    "const out = {};\n"
+    "for (const [fi, buf] of bodies) {\n"
+    "  const nm = names[fi] || '';\n"
+    "  if (nm === 'bnd-mk' || nm.startsWith('sum-u8-bytes') || nm === 'xa-cli-main') out[nm] = scan(buf);\n"
+    "}\n"
+    "console.log(JSON.stringify(out));\n"))
+
+;; Verify Wave-3 Lane-3 parity (-O1 == -O2 == GC64K == --wasm-embedded == native) and bytecode properties.
+(def- run-w3-lane3-suite ((alien str) (js str) (tdir str) node bun) -> i64 (!io !fs !exec)
+  (let* ((src (sh/path-join tdir "w3l3.aln"))
+         (ajs (sh/path-join tdir "w3l3_audit.js"))
+         (nbin (sh/path-join tdir "w3l3_nat"))
+         (wo1 (sh/path-join tdir "w3l3_o1.wasm"))
+         (wo2 (sh/path-join tdir "w3l3_o2.wasm"))
+         (wgc (sh/path-join tdir "w3l3_gc.wasm"))
+         (wemb (sh/path-join tdir "w3l3_emb.wasm"))
+         (_w1 (write-file src (w3-lane3-src)))
+         (_w2 (write-file ajs (w3-lane3-audit-js)))
+         (cn (sh/exec-cmd (list alien "-O2" "--file" src "--bin" nbin) ""))
+         (rn (if (fx= (vec-ref cn 0) 0) (sh/exec-cmd (list nbin) "") (vec 1 "" (vec-ref cn 2))))
+         (exp (s/trim (vec-ref rn 1)))
+         (c1 (sh/exec-cmd (list alien "--target" "wasm32-wasi" "-O1" "--verify-ir" "--file" src "--out-obj" wo1) ""))
+         (c2 (sh/exec-cmd (list alien "--target" "wasm32-wasi" "-O2" "--verify-ir" "--file" src "--out-obj" wo2) ""))
+         (c3 (sh/exec-cmd (list alien "--target" "wasm32-wasi" "-O2" "--gc-size" "65536" "--verify-ir" "--file" src "--out-obj" wgc) ""))
+         (c4 (sh/exec-cmd (list alien "--target" "wasm32-wasi" "-O2" "--wasm-embedded" "--verify-ir" "--file" src "--out-obj" wemb) ""))
+         (f0 (report (and (fx= (vec-ref rn 0) 0) (s/starts-with exp "W3L3:")
+                          (fx= (vec-ref c1 0) 0) (fx= (vec-ref c2 0) 0) (fx= (vec-ref c3 0) 0) (fx= (vec-ref c4 0) 0))
+                     (cat "w3-lane3 compile + native baseline: " exp)
+                     (cat (vec-ref cn 2) "|" (vec-ref c1 2) "|" (vec-ref c2 2) "|" (vec-ref c3 2) "|" (vec-ref c4 2))))
+         (f1 (if (null node) 0
+               (let* ((r1 (sh/exec-cmd (list node js "wasi" wo1) ""))
+                      (r2 (sh/exec-cmd (list node js "wasi" wo2) ""))
+                      (r3 (sh/exec-cmd (list node js "wasi" wgc) ""))
+                      (r4 (sh/exec-cmd (list node js "wasi" wemb) "")))
+                 (report (and (fx= (vec-ref r1 0) 0) (equal (s/trim (vec-ref r1 1)) exp)
+                              (fx= (vec-ref r2 0) 0) (equal (s/trim (vec-ref r2 1)) exp)
+                              (fx= (vec-ref r3 0) 0) (equal (s/trim (vec-ref r3 1)) exp)
+                              (fx= (vec-ref r4 0) 0) (equal (s/trim (vec-ref r4 1)) exp))
+                         "w3-lane3 node parity (-O1 == -O2 == GC64K == --wasm-embedded == x86-64)"
+                         (cat (vec-ref r1 1) "|" (vec-ref r2 1) "|" (vec-ref r3 1) "|" (vec-ref r4 1))))))
+         (f2 (if (null bun) 0
+               (let* ((r2 (sh/exec-cmd (list bun js "wasi" wo2) ""))
+                      (r4 (sh/exec-cmd (list bun js "wasi" wemb) "")))
+                 (report (and (fx= (vec-ref r2 0) 0) (equal (s/trim (vec-ref r2 1)) exp)
+                              (fx= (vec-ref r4 0) 0) (equal (s/trim (vec-ref r4 1)) exp))
+                         "w3-lane3 bun parity (-O2 == --wasm-embedded == x86-64)"
+                         (cat (vec-ref r2 1) "|" (vec-ref r4 1))))))
+         (f3 (if (null node) 0
+               (let* ((au (sh/exec-cmd (list node ajs wo2) ""))
+                      (j (s/trim (vec-ref au 1))))
+                 (report (and (fx= (vec-ref au 0) 0)
+                              (s/contains j "\"bnd-mk\":{\"u32chk\":0,")
+                              (not (s/contains j "\"ld8s\":1"))
+                              (not (s/contains j "\"ld8s\":2"))
+                              (s/contains j "\"ld8u\":"))
+                         (cat "w3-lane3 bytecode audit (branchless u32 umulh + load8_u fusion): " j) j)))))
+    (fx+ f0 (fx+ f1 (fx+ f2 f3)))))
+
 ;; Entry point: compile native x86-64 baseline and all Wasm32 flag variants, verify parity and bytecode properties.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((alien "build/alien")
@@ -597,7 +901,9 @@
          (f9 (run-bytecode-audit js tdir node))
          (f10 (run-cap-shadow-suite alien js tdir node))
          (f11 (run-mchk-inline-suite alien js tdir node bun))
-         (fails (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 (fx+ f7 (fx+ f8 (fx+ f9 (fx+ f10 f11))))))))))))
+         (f12 (run-swp-leaf-suite alien js tdir node bun))
+         (f13 (run-w3-lane3-suite alien js tdir node bun))
+         (fails (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 (fx+ f7 (fx+ f8 (fx+ f9 (fx+ f10 (fx+ f11 (fx+ f12 f13))))))))))))))
          (_rm (sh/rm-rf tdir)))
     (print (cat "=== wasm32_codegen_opt_test: " (if (fx= fails 0) "ALL PASS" (cat "FAIL=" (str fails))) " ==="))
     (if (fx= fails 0) 0 1)))
