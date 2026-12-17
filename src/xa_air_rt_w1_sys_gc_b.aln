@@ -523,9 +523,14 @@
                 (s_need i64 (shl live_o 1))
                 (s_cur0 i64 (if (u< nsz 65536) 65536 nsz))
                 (s_cur i64 (if (u> s_cur0 2147483648) 2147483648 s_cur0)))
-           (while (and (u<= s_cur s_need) (u< s_cur 2147483648))
-             (let ((sd i64 (shl s_cur 1)))
-               (set! s_cur (if (u> sd 2147483648) 2147483648 sd))))
+           ;; Power-of-2 doubling capped at 512 MiB below 512 MiB (preserving ACR <=2 MiB slab buckets and power-of-2 small/medium heaps);
+           ;; at/above 512 MiB, grow smoothly at 16 KiB-aligned 2x live_o (up to 2 GiB) to eliminate +512/+1024 MiB RSS doubling cliffs.
+           (if (u>= s_need 536870912)
+             (let ((sn i64 (if (u>= s_need 2147483648) 2147483648 (and (+ s_need 16383) -16384))))
+               (if (u> sn s_cur) (set! s_cur sn)))
+             (while (u<= s_cur s_need)
+               (let ((sd i64 (shl s_cur 1)))
+                 (set! s_cur (if (u> sd 536870912) 536870912 sd)))))
            (tc-store semi-size s_cur)
            (tc-store gc-bytes-live live_o)
            ,@(xa-air-rt-gc-form 3 nil nil)
