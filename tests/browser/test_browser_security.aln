@@ -565,14 +565,17 @@
                                    (if (null ac) nil (is-err? (vm/aml-vm-run-handler ac (vm/aml-vm-init-state ac) 0 (vm/VI64 0) nil lims)))))
                      ((res/Err _) nil))
                    "reg-h3-mul-overflow-rejected" p))
-         ;; H4: JS eval with space rejected, strict 1 === "1" is false, 1.2.3 parses without interning!
+         ;; H4: JS eval with space rejected, strict 1 === "1" is false, 1.2.3 raises SyntaxError without interning!
          (r0 (js/js-realm-new (map)))
          (p (check (is-err? (js/js-exec-source "eval ('1')" r0 lims)) "reg-h4-js-eval-space-blocked" p))
          (p (check (match (js/js-exec-source "1 === \"1\"" r0 lims)
                      ((res/Ok pr) (match (car pr) ((js/JBool b) (not b)) (_ nil)))
                      ((res/Err _) nil))
                    "reg-h4-js-strict-eq-type" p))
-         (p (check (is-ok? (js/js-exec-source "let z = 1.2.3;" r0 lims)) "reg-h4-js-no-try-parse-lisp" p))
+         (p (check (match (js/js-exec-source "let z = 1.2.3;" r0 lims)
+                     ((res/Err e) (>= (string-find e "SyntaxError" 0) 0))
+                     ((res/Ok _) nil))
+                   "reg-h4-js-no-try-parse-lisp" p))
          ;; H6: HTML <bind-text> / <embed> / <link> in Safe Reader Mode lowers to NK-BOX and passes Tier 0!
          (p (check (match (lh/legacy-safe-reader "<html><body><bind-text>x</bind-text><link href='x'/></body></html>" pol lims)
                      ((res/Ok d) (let ((r (sv/aml-sec-audit d orig (sv/audit-default-policy))))

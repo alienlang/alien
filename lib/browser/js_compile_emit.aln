@@ -95,11 +95,11 @@
        (cons -1 0))
       (t (cons i acc))))
 
-  ;; Scan simple string literal (bails on escape sequences so js_vm handles full escapes).
+  ;; Scan simple string literal (bails on escape sequences and raw LF/CR so js_vm handles full escapes/errors).
   (def- scan-str ((s str) (i i64) (n i64) (q i64)) -> i64
     (cond
       ((fx>= i n) -1)
-      ((fx= (byte s i) 92) -1)
+      ((or (fx= (byte s i) 92) (fx= (byte s i) 10) (fx= (byte s i) 13)) -1)
       ((fx= (byte s i) q) i)
       (t (scan-str s (fx+ i 1) n q))))
 
@@ -124,10 +124,12 @@
                  nil
                  (lex-loop s e n (cons (make-jtok (TK-ID) nm 0) acc)))))
             ((dig? c)
-             (let ((pr (scan-int s i n 0)))
-               (if (fx< (car pr) 0)
-                 nil
-                 (lex-loop s (car pr) n (cons (make-jtok (TK-INT) "" (cdr pr)) acc)))))
+             (if (and (fx= c 48) (fx< (fx+ i 1) n) (dig? (byte s (fx+ i 1))))
+               nil
+               (let ((pr (scan-int s i n 0)))
+                 (if (fx< (car pr) 0)
+                   nil
+                   (lex-loop s (car pr) n (cons (make-jtok (TK-INT) "" (cdr pr)) acc))))))
             ((or (fx= c 34) (fx= c 39))
              (let ((e (scan-str s (fx+ i 1) n c)))
                (if (fx< e 0)
