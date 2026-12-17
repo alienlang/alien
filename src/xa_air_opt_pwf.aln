@@ -2954,3 +2954,28 @@
            (let* ((fp (xa-air-opt-r5-post-fn fn)) (fc (xa-air-r8-cd-strided-bce-fn fp)))
              (if (eq fc fp) fc0 fc)))))
       (t fn))))
+
+;; Emits the vector body for an `i32t` postorder op list: returns `(list res nil nil ms)`.
+(def xa-air-opt-lv-i32t-body (ops mdst msrcs ramp vscs xv iv off vty ms env iv-v last fx)
+  (if (null ops) (list last nil nil ms)
+    (let* ((e (car ops)) (id (nth 0 e)) (k (nth 1 e)))
+      (cond
+        ((eq k 'self)
+         (let ((r (xa-air-opt-loop-emit ms "lv_la" vty "v.load" (list (list 'imm-type vty) mdst off) fx)))
+           (xa-air-opt-lv-i32t-body (cdr ops) mdst msrcs ramp vscs xv iv off vty (cdr r) (put env id (car r)) iv-v (car r) fx)))
+        ((eq k 'vec)
+         (let ((r (xa-air-opt-loop-emit ms "lv_la" vty "v.load" (list (list 'imm-type vty) (nth (nth 2 e) msrcs) off) fx)))
+           (xa-air-opt-lv-i32t-body (cdr ops) mdst msrcs ramp vscs xv iv off vty (cdr r) (put env id (car r)) iv-v (car r) fx)))
+        ((eq k 'sc)
+         (let ((sv (nth (nth 2 e) vscs)))
+           (xa-air-opt-lv-i32t-body (cdr ops) mdst msrcs ramp vscs xv iv off vty ms (put env id sv) iv-v sv fx)))
+        ((eq k 'iv)
+         (if (not (null iv-v))
+           (xa-air-opt-lv-i32t-body (cdr ops) mdst msrcs ramp vscs xv iv off vty ms (put env id iv-v) iv-v iv-v fx)
+           (let* ((u (if (vec-ref iv 2) (xa-air-opt-loop-emit ms "lv_iu" "i64" "l.sar" (list xv (list 'imm-i 3)) fx) (cons xv ms)))
+                  (vb (xa-air-opt-loop-emit (cdr u) "lv_ib" vty "v.broadcast" (list (list 'imm-type vty) (car u)) fx))
+                  (vi (xa-air-opt-loop-emit (cdr vb) "lv_iv" vty "v.add" (list (car vb) ramp) fx)))
+             (xa-air-opt-lv-i32t-body (cdr ops) mdst msrcs ramp vscs xv iv off vty (cdr vi) (put env id (car vi)) (car vi) (car vi) fx))))
+        (t
+         (let ((r (xa-air-opt-loop-emit ms "lv_vr" vty (nth 2 e) (list (get env (nth 3 e)) (get env (nth 4 e))) fx)))
+           (xa-air-opt-lv-i32t-body (cdr ops) mdst msrcs ramp vscs xv iv off vty (cdr r) (put env id (car r)) iv-v (car r) fx)))))))
