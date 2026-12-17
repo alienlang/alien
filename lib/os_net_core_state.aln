@@ -180,7 +180,7 @@
     net-handle-with-pub net-principal-with-prov net-principal-with-live
     ;; HTTP / Packed Head Validators (Sections 4.6, 6.4, 8.2)
     net-http-method-allowed-p net-http-caller-headers-check
-    net-build-staged-head net-resp-head-budget-ok-p
+    net-t1-tls-head-len-pu net-build-staged-head net-resp-head-budget-ok-p
     net-bump-slot-epoch net-slot-owned-by-p net-slot-usable-for-s0-p net-slot-live-or-burned-p net-lookup-owned-handle net-owner-gen-live-p net-pad8-loop net-conn-room-loop net-ledger-admit-loop net-collect-anc-slots-loop net-ledger-charge-loop net-ledger-refund-chain net-url-err-code net-sanitized-result-for-milestone net-imax net-outcome-ok-p net-append-chunk
     ;; Boot minting (Sections 2.5, 4.6, 9.2)
     net-broker-boot)
@@ -1651,16 +1651,12 @@
   (def net-http-caller-headers-check ((hs (list (pair str str)))) -> str
     (caller-headers-loop hs 0))
 
-  ;; Serialize caller headers into "Name: Value\r\n" lines for S0 TX framing budget accounting.
-  (def- serialize-headers-loop ((hs (list (pair str str))) (sb !strbuf)) -> str
-    (if (null hs)
-      (strbuf-to-str sb)
+  ;; Append caller headers as "Name: Value\r\n" lines directly onto !strbuf (zero intermediate string).
+  (def- serialize-headers-loop ((hs (list (pair str str))) (sb !strbuf)) -> !strbuf
+    (if (null hs) sb
       (let* ((p (car hs))
-             ((sb1 !strbuf) (strbuf-push-str! sb (car p)))
-             ((sb2 !strbuf) (strbuf-push-str! sb1 ": "))
-             ((sb3 !strbuf) (strbuf-push-str! sb2 (cdr p)))
-             ((sb4 !strbuf) (strbuf-push-str! sb3 "\r\n")))
-        (serialize-headers-loop (cdr hs) sb4))))
+             ((sb1 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb (car p)) ": ") (cdr p)) "\r\n")))
+        (serialize-headers-loop (cdr hs) sb1))))
 
   ;; True iff string s contains ASCII byte target.
   (def- str-has-byte-loop ((s str) (i i64) (n i64) (target i64)) -> bool
@@ -1706,18 +1702,20 @@
     (fx= (fxand (prof/netpolicy-global-flags (netbrokerstate-policy st)) (prof/GFLAG-ALLOW-DUPLEX-TLS))
          (prof/GFLAG-ALLOW-DUPLEX-TLS)))
 
+  ;; Compute exact non-materializing canonical wire-head byte length from an already-parsed URL.
+  (def net-t1-tls-head-len-pu ((method str) (pu url/ParsedUrl) (hs (list (pair str str))) (blen i64)) -> i64
+    (let* ((needs-cl (or (fx> blen 0) (equal method "POST") (equal method "PUT") (equal method "PATCH")))
+           (cl-len (if needs-cl (fx+ 18 (dec-digits-loop blen 0)) 0)))
+      (fx+ (fx+ (len method) (fx+ (len (url/parsedurl-target pu)) (fx+ (host-authority-len pu) 68)))
+           (fx+ cl-len (sum-caller-hdr-len hs 0)))))
+
   ;; Compute exact non-materializing canonical wire-head byte length matching net-build-staged-head
   ;; without allocating a serialized request head string (v2 Section 7.2, 8.2).
   (def net-t1-tls-canonical-head-len ((method str) (raw-url str) (hs (list (pair str str)))
                                       (blen i64)) -> (res/Result i64 str)
     (match (url/os-net-url-parse raw-url)
       ((res/Err e) (res/Err (net-url-err-code e)))
-      ((res/Ok pu)
-       (let* ((needs-cl (or (fx> blen 0) (equal method "POST") (equal method "PUT") (equal method "PATCH")))
-              (cl-len (if needs-cl (fx+ 18 (dec-digits-loop blen 0)) 0))
-              (base (fx+ (len method) (fx+ (len (url/parsedurl-target pu)) (fx+ (host-authority-len pu) 68))))
-              (hlen (fx+ base (fx+ cl-len (sum-caller-hdr-len hs 0)))))
-         (res/Ok hlen)))))
+      ((res/Ok pu) (res/Ok (net-t1-tls-head-len-pu method pu hs blen)))))
 
   ;; Build canonical serialized request head with mandatory broker-owned framing headers in one strbuf (Section 6.4).
   (def net-build-staged-head ((method str) (pu url/ParsedUrl) (hs (list (pair str str)))
@@ -1732,7 +1730,7 @@
         (strbuf-to-str (strbuf-push-str! sb "\r\nConnection: close\r\nAccept-Encoding: identity\r\n\r\n"))
         (let* (((sb !strbuf) (strbuf-push-str! sb "\r\nConnection: close\r\nAccept-Encoding: identity\r\n"))
                ((sb !strbuf) (if needs-cl (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "Content-Length: ") (str blen)) "\r\n") sb))
-               ((sb !strbuf) (if (null hs) sb (strbuf-push-str! sb (serialize-headers-loop hs (strbuf-new 128))))))
+               ((sb !strbuf) (if (null hs) sb (serialize-headers-loop hs sb))))
           (strbuf-to-str (strbuf-push-str! sb "\r\n"))))))
 
   ;; Accumulate packed NetResponseHead size (4 B offset + name + value per field) and field count.

@@ -231,8 +231,20 @@
 
   ;; Pure 1-second sliding-window rate limiter for ARP requests and ICMP echo replies (Section 6.6).
   ;; Stores accepted event timestamps (ms, newest-first) within the active 1,000 ms interval.
-  (struct RateWindow
-    (window-start-ms i64) (count i64) (limit i64) (events (list i64)))
+  (type RateWindow (pair (pair i64 i64) (pair i64 (list i64))))
+  ;; Construct a RateWindow value.
+  (def make-ratewindow ((window-start-ms i64) (count i64) (limit i64) (events (list i64))) -> RateWindow
+    (cons (cons window-start-ms count) (cons limit events)))
+  ;; True iff x has the RateWindow pair shape.
+  (def (ratewindow-p a) ((x a)) -> bool (and (pairp x) (pairp (car x)) (pairp (cdr x))))
+  ;; Return window-start-ms of RateWindow.
+  (def ratewindow-window-start-ms ((w RateWindow)) -> i64 (car (car w)))
+  ;; Return count of RateWindow.
+  (def ratewindow-count ((w RateWindow)) -> i64 (cdr (car w)))
+  ;; Return limit of RateWindow.
+  (def ratewindow-limit ((w RateWindow)) -> i64 (car (cdr w)))
+  ;; Return events list of RateWindow.
+  (def ratewindow-events ((w RateWindow)) -> (list i64) (cdr (cdr w)))
 
   ;; One entry in the bounded ARP cache (Section 6.6, Appendix A.6).
   (struct ArpEntry
