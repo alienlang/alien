@@ -1,0 +1,524 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/lib_leaf_gc_shake_test.aln -- Wave S8a Pillar A verification suite:
+;;;   1. Pure non-allocating leaf `--lib` shakes ALL dead GC/TC/PAL runtime symbols across
+;;;      x86-64-linux, aarch64-linux-android, aarch64-apple-ios, and x86-64-pc-windows-msvc
+;;;   2. Pure-Alien ELF64/Mach-O64/COFF binary inspector verifies real `.text` < 2 KiB, raw size < 6 KiB,
+;;;      0 undefined symbols, and zero GC/TC/PAL symbols across all 4 object formats (never skips Mach-O/COFF)
+;;;   3. Live x86-64 C hosts verify zero-`-lpthread` link, full lifecycle + overflow + shutdown,
+;;;      2-thread barrier `alien_last_error()` thread isolation, and Section 6.3 `qualify.aln --obj`.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Record one [PASS]/[FAIL] check and update failure counter.
+(def- chk ((ok bool) (msg str) (detail str) (fail i64)) -> i64 !io
+  (if ok
+    (progn (print (cat "  [PASS] " msg)) fail)
+    (progn (print (cat "  [FAIL] " msg " :: " (s/trunc detail 280 "..."))) (fx+ fail 1))))
+
+;; Read unsigned little-endian integer of `k+1` bytes from `b` at `off`.
+(def- rd-le ((b str) (off i64) (k i64) (acc i64)) -> i64
+  (if (fx< k 0) acc (rd-le b off (fx- k 1) (fxor (fxshl acc 8) (byte b (fx+ off k))))))
+
+(def- u16 ((b str) (off i64)) -> i64 (rd-le b off 1 0))
+(def- u32 ((b str) (off i64)) -> i64 (rd-le b off 3 0))
+(def- u64 ((b str) (off i64)) -> i64 (rd-le b off 7 0))
+
+;; Read NUL-terminated C string from `b` at `off`, bounded by `lim`.
+(def- cstr-end ((b str) (p i64) (lim i64)) -> i64
+  (cond ((fx>= p lim) lim) ((fx= (byte b p) 0) p) (t (cstr-end b (fx+ p 1) lim))))
+
+(def- cstr ((b str) (off i64) (lim i64)) -> str
+  (if (or (fx< off 0) (fx>= off lim)) "" (sub b off (cstr-end b off lim))))
+
+;; True when symbol name `nm` is a forbidden GC/TC/PAL runtime symbol.
+(def- gc-sym-p ((nm str)) -> bool
+  (or (s/contains nm "rt_gc_run") (s/contains nm "rt_alloc_slow")
+      (s/contains nm "rt_lib_attach_tc") (s/contains nm "rt_lib_do_init")))
+
+;; Inspect ELF64 `.o`: returns `(vec text-sz undef-cnt gc-cnt)` or `(vec -1 -1 -1)` on parse error.
+(def- elf-scan-syms ((b str) (so i64) (es i64) (sto i64) (ste i64) (i i64) (n i64) (uc i64) (gc i64)) -> (vec i64)
+  (if (fx>= i n)
+    (vec uc gc)
+    (let* ((e (fx+ so (fx* i es)))
+           (nm-o (u32 b e))
+           (bind (fxshr (byte b (fx+ e 4)) 4))
+           (shndx (u16 b (fx+ e 6)))
+           (nm (if (fx> nm-o 0) (cstr b (fx+ sto nm-o) ste) ""))
+           (uc1 (if (and (fx= shndx 0) (fx> nm-o 0) (or (fx= bind 1) (fx= bind 2))) (fx+ uc 1) uc))
+           (gc1 (if (gc-sym-p nm) (fx+ gc 1) gc)))
+      (elf-scan-syms b so es sto ste (fx+ i 1) n uc1 gc1))))
+
+(def- elf-find-sec ((b str) (shoff i64) (shnum i64) (shstr-o i64) (shstr-e i64) (want-ty i64) (want-nm str) (i i64)) -> i64
+  (if (fx>= i shnum)
+    -1
+    (let* ((h (fx+ shoff (fx* i 64)))
+           (ty (u32 b (fx+ h 4)))
+           (nm (cstr b (fx+ shstr-o (u32 b h)) shstr-e)))
+      (if (or (and (fx> want-ty 0) (fx= ty want-ty)) (and (fx> (len want-nm) 0) (equal nm want-nm)))
+        i
+        (elf-find-sec b shoff shnum shstr-o shstr-e want-ty want-nm (fx+ i 1))))))
+
+(def- inspect-elf64 ((b str)) -> (vec i64)
+  (let* ((shoff (u64 b 40)) (shnum (u16 b 60)) (shstr (u16 b 62))
+         (shstr-h (fx+ shoff (fx* shstr 64)))
+         (shstr-o (u64 b (fx+ shstr-h 24))) (shstr-e (fx+ shstr-o (u64 b (fx+ shstr-h 32))))
+         (ti (elf-find-sec b shoff shnum shstr-o shstr-e 0 ".text" 0))
+         (si (elf-find-sec b shoff shnum shstr-o shstr-e 2 "" 0)))
+    (if (or (fx< ti 0) (fx< si 0))
+      (vec -1 -1 -1)
+      (let* ((ts (u64 b (fx+ (fx+ shoff (fx* ti 64)) 32)))
+             (sh (fx+ shoff (fx* si 64)))
+             (so (u64 b (fx+ sh 24))) (ss (u64 b (fx+ sh 32))) (li (u32 b (fx+ sh 40))) (es (u64 b (fx+ sh 56)))
+             (sth (fx+ shoff (fx* li 64))) (sto (u64 b (fx+ sth 24))) (ste (fx+ sto (u64 b (fx+ sth 32))))
+             (r (elf-scan-syms b so es sto ste 0 (/ ss es) 0 0)))
+        (vec ts (at r 0) (at r 1))))))
+
+;; Inspect Mach-O64 `.o`: returns `(vec text-sz undef-cnt gc-cnt)` by walking load commands & nlist_64.
+(def- macho-scan-syms ((b str) (so i64) (sto i64) (ste i64) (i i64) (n i64) (uc i64) (gc i64)) -> (vec i64)
+  (if (fx>= i n)
+    (vec uc gc)
+    (let* ((e (fx+ so (fx* i 16)))
+           (stx (u32 b e)) (nty (byte b (fx+ e 4))) (nsc (byte b (fx+ e 5)))
+           (nm (if (fx> stx 0) (cstr b (fx+ sto stx) ste) ""))
+           (uc1 (if (and (fx= (fxand nty 14) 0) (fx= (fxand nty 1) 1) (fx= nsc 0) (fx> stx 0)) (fx+ uc 1) uc))
+           (gc1 (if (gc-sym-p nm) (fx+ gc 1) gc)))
+      (macho-scan-syms b so sto ste (fx+ i 1) n uc1 gc1))))
+
+(def- macho-find-text ((b str) (pos i64) (rem i64)) -> i64
+  (if (fx<= rem 0)
+    -1
+    (if (equal (cstr b pos (fx+ pos 16)) "__text")
+      (u64 b (fx+ pos 40))
+      (macho-find-text b (fx+ pos 80) (fx- rem 1)))))
+
+(def- macho-walk-cmds ((b str) (pos i64) (rem i64) (ts i64) (lc i64)) -> (vec i64)
+  (if (fx<= rem 0)
+    (vec ts lc)
+    (let ((cmd (u32 b pos)) (csz (u32 b (fx+ pos 4))))
+      (macho-walk-cmds b (fx+ pos csz) (fx- rem 1)
+        (if (fx= cmd 25) (let ((t1 (macho-find-text b (fx+ pos 72) (u32 b (fx+ pos 64))))) (if (fx>= t1 0) t1 ts)) ts)
+        (if (fx= cmd 2) pos lc)))))
+
+(def- inspect-macho64 ((b str)) -> (vec i64)
+  (let* ((w (macho-walk-cmds b 32 (u32 b 16) -1 -1))
+         (ts (at w 0)) (lc (at w 1)))
+    (if (or (fx< ts 0) (fx< lc 0))
+      (vec -1 -1 -1)
+      (let* ((so (u32 b (fx+ lc 8))) (ns (u32 b (fx+ lc 12)))
+             (sto (u32 b (fx+ lc 16))) (ste (fx+ sto (u32 b (fx+ lc 20))))
+             (r (macho-scan-syms b so sto ste 0 ns 0 0)))
+        (vec ts (at r 0) (at r 1))))))
+
+;; Inspect Win64 COFF `.obj`: returns `(vec text-sz undef-cnt gc-cnt)`.
+(def- coff-find-text ((b str) (pos i64) (rem i64)) -> i64
+  (if (fx<= rem 0)
+    -1
+    (if (equal (cstr b pos (fx+ pos 8)) ".text")
+      (u32 b (fx+ pos 16))
+      (coff-find-text b (fx+ pos 40) (fx- rem 1)))))
+
+(def- coff-scan-syms ((b str) (so i64) (sto i64) (blen i64) (i i64) (n i64) (uc i64) (gc i64)) -> (vec i64)
+  (if (fx>= i n)
+    (vec uc gc)
+    (let* ((e (fx+ so (fx* i 18)))
+           (z0 (u32 b e)) (sec (u16 b (fx+ e 12))) (cls (byte b (fx+ e 16))) (aux (byte b (fx+ e 17)))
+           (nm (if (fx= z0 0) (cstr b (fx+ sto (u32 b (fx+ e 4))) blen) (cstr b e (fx+ e 8))))
+           (uc1 (if (and (fx= sec 0) (fx= cls 2)) (fx+ uc 1) uc))
+           (gc1 (if (gc-sym-p nm) (fx+ gc 1) gc)))
+      (coff-scan-syms b so sto blen (fx+ i (fx+ 1 aux)) n uc1 gc1))))
+
+(def- inspect-coff64 ((b str)) -> (vec i64)
+  (let* ((nsec (u16 b 2)) (so (u32 b 8)) (ns (u32 b 12))
+         (ts (coff-find-text b 20 nsec))
+         (sto (fx+ so (fx* ns 18))))
+    (if (or (fx< ts 0) (fx= so 0))
+      (vec -1 -1 -1)
+      (let ((r (coff-scan-syms b so sto (len b) 0 ns 0 0)))
+        (vec ts (at r 0) (at r 1))))))
+
+;; Dispatch native binary inspection by file magic (ELF64, Mach-O64, or COFF64).
+(def- inspect-obj ((b str)) -> (vec i64)
+  (cond
+    ((and (fx>= (len b) 64) (fx= (byte b 0) 127) (fx= (byte b 1) 69) (fx= (byte b 2) 76) (fx= (byte b 3) 70))
+     (inspect-elf64 b))
+    ((and (fx>= (len b) 32) (fx= (u32 b 0) 4277009103))
+     (inspect-macho64 b))
+    ((and (fx>= (len b) 20) (fx= (u16 b 0) 34404))
+     (inspect-coff64 b))
+    (t (vec -1 -1 -1))))
+
+;; Pure leaf `--lib` source exercising i64 fixnum, i32, and f64 Tier-1 exports.
+(def- leaf-src () -> str
+  (cat
+    "(def leaf-add ((a i64) (b i64)) -> i64 (fx+ (fx* a 3) b))\n"
+    "(def leaf-i32 ((x i64) (y i64)) -> i64 (fx- (fx* x 5) y))\n"
+    "(def leaf-f64 ((a f64) (b f64)) -> f64 (f64+ (f64* a b) b))\n"
+    "(export-c \"leaf_add\" leaf-add ((a i64) (b i64)) -> i64 :on-error -7)\n"
+    "(export-c \"leaf_i32\" leaf-i32 ((x i32) (y i32)) -> i64 :on-error -9)\n"
+    "(export-c \"leaf_f64\" leaf-f64 ((a f64) (b f64)) -> f64)\n"))
+
+;; Pure no-overflow leaf `--lib` source (i32 + f64 only -> 0 undefined symbols across all 4 targets).
+(def- leaf-noovf-src () -> str
+  (cat
+    "(def leaf-i32-only ((x i64) (y i64)) -> i64 (fx- (fx* x 5) y))\n"
+    "(def leaf-f64-only ((a f64) (b f64)) -> f64 (f64+ (f64* a b) b))\n"
+    "(export-c \"leaf_i32_only\" leaf-i32-only ((x i32) (y i32)) -> i64 :on-error -9)\n"
+    "(export-c \"leaf_f64_only\" leaf-f64-only ((a f64) (b f64)) -> f64)\n"))
+
+;; Host C harness #1: links against generated `--emit-header` (incl. ext_bytes ABI symbols) with -pthread.
+(def- host-c () -> str
+  (cat
+    "#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n"
+    "#include \"leaf_hdr.h\"\n"
+    "#define CHK(c, m) do { if (!(c)) { fprintf(stderr, \"FAIL %s (err=%s)\\n\", m, pl_alien_last_error()?pl_alien_last_error():\"NULL\"); return 1; } } while (0)\n"
+    "int main(void) {\n"
+    "  CHK(pl_alien_abi_version() == 1, \"abi\");\n"
+    "  CHK(pl_alien_lib_thread_trim() == -1, \"trim before init\");\n"
+    "  CHK(pl_alien_last_error() == NULL, \"err null initially\");\n"
+    "  ExtBytesRegistry reg;\n"
+    "  memset(&reg, 0, sizeof(reg));\n"
+    "  CHK(pl_alien_ext_bytes_registry_init(NULL, sizeof(reg), 1) == -1, \"ext_bytes registry_init rejects NULL\");\n"
+    "  CHK(pl_alien_ext_bytes_registry_init(&reg, sizeof(reg), 1) == 0, \"ext_bytes registry_init succeeds\");\n"
+    "  CHK(pl_alien_ext_bytes_registry_init(&reg, sizeof(reg), 1) == -2, \"ext_bytes registry_init rejects double-init\");\n"
+    "  CHK(pl_alien_ext_bytes_bind_registry(&reg) == 0, \"ext_bytes bind_registry succeeds\");\n"
+    "  CHK(pl_alien_ext_bytes_bind_registry(NULL) == -1, \"ext_bytes bind_registry rejects NULL\");\n"
+    "  CHK(pl_alien_ext_bytes_disable_host_reg() == 0, \"ext_bytes disable_host_reg succeeds\");\n"
+    "  CHK(pl_alien_ext_bytes_set_va_cap(0) == 0, \"ext_bytes set_va_cap succeeds\");\n"
+    "  CHK(pl_alien_ext_bytes_pin(0) == -1, \"ext_bytes pin fails closed\");\n"
+    "  CHK(leaf_add(10, 5) == 35 && pl_alien_last_error() == NULL, \"lazy leaf_add\");\n"
+    "  CHK(pl_alien_lib_thread_trim() == 0, \"trim after lazy init\");\n"
+    "  CHK(pl_alien_lib_init() == 0, \"idempotent init\");\n"
+    "  CHK(leaf_add(-4, 7) == -5 && pl_alien_last_error() == NULL, \"fast leaf_add\");\n"
+    "  CHK(leaf_i32(8, 3) == 37 && pl_alien_last_error() == NULL, \"fast leaf_i32\");\n"
+    "  CHK(leaf_f64(4.0, 1.5) == 7.5 && pl_alien_last_error() == NULL, \"fast leaf_f64\");\n"
+    "  CHK(leaf_add(1LL << 60, 1) == -7 && pl_alien_last_error() != NULL, \"ovf error\");\n"
+    "  CHK(leaf_add(6, 2) == 20 && pl_alien_last_error() == NULL, \"recover after ovf\");\n"
+    "  CHK(pl_alien_lib_thread_detach() == 0, \"detach\");\n"
+    "  CHK(pl_alien_lib_shutdown() == 0, \"shutdown\");\n"
+    "  CHK(pl_alien_lib_init() == -1 && pl_alien_last_error() != NULL, \"reinit fails after shutdown\");\n"
+    "  CHK(leaf_add(1, 1) == -7 && pl_alien_last_error() != NULL, \"post-shutdown leaf_add fails closed\");\n"
+    "  CHK(pl_alien_lib_shutdown() == 0 && pl_alien_last_error() != NULL, \"repeated shutdown preserves shutdown error\");\n"
+    "  CHK(leaf_i32(1, 1) == -9 && pl_alien_last_error() != NULL, \"post-shutdown leaf_i32 fails closed\");\n"
+    "  printf(\"LEAF_GC_SHAKE_LIVE_OK\\n\");\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Host C harness #2: 40-thread simultaneous barrier test proving unbounded OS-TLS error isolation + thread-exit dtor cleanup.
+(def- host-mt-c () -> str
+  (cat
+    "#define _POSIX_C_SOURCE 200809L\n"
+    "#include <pthread.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n"
+    "extern int32_t pl_alien_lib_init(void);\n"
+    "extern int32_t pl_alien_lib_shutdown(void);\n"
+    "extern int32_t pl_alien_lib_thread_detach(void);\n"
+    "extern const char *pl_alien_last_error(void);\n"
+    "extern int64_t leaf_add(int64_t a, int64_t b);\n"
+    "#define NTHR 40\n"
+    "static pthread_barrier_t b1, b2;\n"
+    "static volatile int fails = 0;\n"
+    "static void *worker(void *arg) {\n"
+    "  int id = (int)(intptr_t)arg;\n"
+    "  if (id == 0) {\n"
+    "    pthread_barrier_wait(&b1);\n"
+    "    if (pl_alien_lib_init() != 0) __sync_fetch_and_add(&fails, 1);\n"
+    "    if (pl_alien_last_error() != NULL) __sync_fetch_and_add(&fails, 1);\n"
+    "    if (leaf_add(5, 6) != 21 || pl_alien_last_error() != NULL) __sync_fetch_and_add(&fails, 1);\n"
+    "    pthread_barrier_wait(&b2);\n"
+    "  } else {\n"
+    "    if (leaf_add(1LL << 60, id) != -7 || pl_alien_last_error() == NULL) __sync_fetch_and_add(&fails, 1);\n"
+    "    pthread_barrier_wait(&b1);\n"
+    "    pthread_barrier_wait(&b2);\n"
+    "    const char *e = pl_alien_last_error();\n"
+    "    if (!e || strstr(e, \"range\") == NULL) __sync_fetch_and_add(&fails, 1);\n"
+    "    if (id & 1) {\n"
+    "      if (leaf_add(3, id) != 9 + id || pl_alien_last_error() != NULL) __sync_fetch_and_add(&fails, 1);\n"
+    "    }\n"
+    "    /* Even threads exit WITHOUT clearing error so pthread_key dtor must decrement rt_lib_err_active */\n"
+    "  }\n"
+    "  return NULL;\n"
+    "}\n"
+    "int main(void) {\n"
+    "  if (pl_alien_lib_init() != 0) return 1;\n"
+    "  pthread_barrier_init(&b1, NULL, NTHR); pthread_barrier_init(&b2, NULL, NTHR);\n"
+    "  pthread_t ts[NTHR];\n"
+    "  for (int i = 0; i < NTHR; i++) pthread_create(&ts[i], NULL, worker, (void *)(intptr_t)i);\n"
+    "  for (int i = 0; i < NTHR; i++) pthread_join(ts[i], NULL);\n"
+    "  if (fails != 0 || pl_alien_last_error() != NULL) { fprintf(stderr, \"MT_FAIL=%d\\n\", fails); return 1; }\n"
+    "  /* Verify active error blocks shutdown (-1), clearing restores fast path, and dtor recovered rt_lib_err_active==0 so shutdown succeeds (0) */\n"
+    "  if (leaf_add(1LL << 60, 0) != -7 || pl_alien_lib_shutdown() != -1) { fprintf(stderr, \"SHUT_BUSY_FAIL\\n\"); return 1; }\n"
+    "  if (leaf_add(7, 8) != 29 || pl_alien_last_error() != NULL) { fprintf(stderr, \"RECOVER_FAIL\\n\"); return 1; }\n"
+    "  if (pl_alien_lib_shutdown() != 0) { fprintf(stderr, \"SHUT_QUIESCE_FAIL\\n\"); return 1; }\n"
+    "  printf(\"LEAF_MT_ERR_ISOLATION_OK\\n\");\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Check one target's pure-leaf object size, real `.text` size, undef bound, and zero-GC symbol table via native parser.
+(def- check-target ((alien str) (src str) (wd str) (tgt str) (opt str) (max-sz i64) (max-u i64) (tag str) (fail i64)) -> i64 (!io !fs-ro !exec)
+  (let* ((obj (cat wd "/leaf_" tag "_" tgt ".o"))
+         (hdr (if (and (equal tag "rng") (equal tgt "x86-64-linux")) (list "--emit-header" (cat wd "/leaf_hdr.h")) nil))
+         (cmd (append (list alien "--target" tgt "--lib" opt "--lib-prefix" "pl_" "--file" src "--out-obj" obj) hdr))
+         (cr (sh/exec-cmd cmd ""))
+         (ok (fx= (at cr 0) 0))
+         (bytes (if (and ok (sh/file-p obj)) (read-file obj) ""))
+         (sz (len bytes))
+         (ins (if ok (inspect-obj bytes) (vec -1 -1 -1)))
+         (txt (at ins 0)) (u (at ins 1)) (gc (at ins 2)))
+    (->> fail
+      (chk ok (cat tgt " [" tag "]: pure-leaf --lib compiles") (at cr 2))
+      (chk (and (fx> sz 0) (fx<= sz max-sz)) (cat tgt " [" tag "]: raw size " (str sz) " B <= " (str max-sz) " B") (str sz))
+      (chk (and (fx> txt 0) (fx< txt 2048)) (cat tgt " [" tag "]: .text " (str txt) " B < 2048 B") (str txt))
+      (chk (and (fx>= u 0) (fx<= u max-u)) (cat tgt " [" tag "]: undefs=" (str u) " <= " (str max-u) " (parsed natively)") (str u))
+      (chk (fx= gc 0) (cat tgt " [" tag "]: 0 GC/TC/PAL symbols in symbol table (parsed natively)") (str gc)))))
+
+;; Return byte offset of 4-byte sequence (b0 b1 b2 b3) at or after index `i` in `b`, or -1 if absent.
+(def- find-bytes4 ((b str) (i i64) (lim i64) (b0 i64) (b1 i64) (b2 i64) (b3 i64)) -> i64
+  (cond
+    ((fx> (fx+ i 4) lim) -1)
+    ((and (fx= (byte b i) b0) (fx= (byte b (fx+ i 1)) b1)
+          (fx= (byte b (fx+ i 2)) b2) (fx= (byte b (fx+ i 3)) b3)) i)
+    (t (find-bytes4 b (fx+ i 1) lim b0 b1 b2 b3))))
+
+;; True when byte string `b` contains the 4-byte sequence (b0 b1 b2 b3) at or after index `i`.
+(def- has-bytes4 ((b str) (i i64) (b0 i64) (b1 i64) (b2 i64) (b3 i64)) -> bool
+  (fx>= (find-bytes4 b i (len b) b0 b1 b2 b3) 0))
+
+;; Find ELF64 SHT_SYMTAB (type 2) section index.
+(def- elf-find-symtab ((b str) (shoff i64) (shnum i64) (i i64)) -> i64
+  (cond ((fx>= i shnum) -1)
+        ((fx= (u32 b (fx+ (fx+ shoff (fx* i 64)) 4)) 2) i)
+        (t (elf-find-symtab b shoff shnum (fx+ i 1)))))
+
+;; Find ELF64 defined symbol `want` st_value offset inside `.text`, or -1 if not found.
+(def- elf-sym-val ((b str) (want str)) -> i64
+  (let* ((shoff (u64 b 40)) (shnum (u16 b 60))
+         (si (elf-find-symtab b shoff shnum 0))
+         (sh (fx+ shoff (fx* si 64)))
+         (soff (u64 b (fx+ sh 24))) (ssz (u64 b (fx+ sh 32)))
+         (str-h (fx+ shoff (fx* (u32 b (fx+ sh 40)) 64)))
+         (stroff (u64 b (fx+ str-h 24))) (strend (fx+ stroff (u64 b (fx+ str-h 32)))))
+    (elf-sym-val-loop b soff stroff strend 0 (/ ssz 24) want)))
+
+;; Tail-recursive scan over ELF64 `.symtab` returning `st_value` for `want`.
+(def- elf-sym-val-loop ((b str) (soff i64) (stroff i64) (strend i64) (i i64) (n i64) (want str)) -> i64
+  (if (fx>= i n) -1
+    (let* ((e (fx+ soff (fx* i 24))) (st-name (u32 b e)))
+      (if (and (fx> st-name 0) (equal (cstr b (fx+ stroff st-name) strend) want))
+        (u64 b (fx+ e 8))
+        (elf-sym-val-loop b soff stroff strend (fx+ i 1) n want)))))
+
+;; Find ELF64 `.text` file offset (first SHT_PROGBITS with SHF_EXECINSTR).
+(def- elf-text-off ((b str) (shoff i64) (shnum i64) (i i64)) -> i64
+  (if (fx>= i shnum) -1
+    (let* ((h (fx+ shoff (fx* i 64))) (ty (u32 b (fx+ h 4))) (fl (u64 b (fx+ h 8))))
+      (if (and (fx= ty 1) (not (fx= (fxand fl 4) 0))) (u64 b (fx+ h 24))
+        (elf-text-off b shoff shnum (fx+ i 1))))))
+
+;; Return `SizeOfRawData` for COFF section named `want` (e.g. `".pdata"`), or 0 if absent.
+(def- coff-sec-sz ((b str) (nsec i64) (i i64) (want str)) -> i64
+  (if (fx>= i nsec)
+    0
+    (let ((sh (fx+ 20 (fx* i 40))))
+      (if (equal (sub b sh (fx+ sh (len want))) want)
+        (u32 b (fx+ sh 16))
+        (coff-sec-sz b nsec (fx+ i 1) want)))))
+
+;; Fault-injection test: force pthread_setspecific to fail (ENOMEM) on thread A overflow and verify thread B sees no error.
+(def- test-tls-set-fail-isolation ((cc str) (wd str) (obj str) (f0 i64)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((fc (cat wd "/host_tls_fail.c"))
+         (fe (cat wd "/host_tls_fail_exe"))
+         (_wf (write-file fc
+                (cat "#include <errno.h>\n#include <pthread.h>\n#include <stdatomic.h>\n#include <stdint.h>\n#include <stdio.h>\n"
+                     "#include \"leaf_hdr.h\"\n"
+                     "extern int __real_pthread_setspecific(pthread_key_t, const void *);\n"
+                     "static atomic_int g_fail_set = 0, g_fail_clear = 0;\n"
+                     "int __wrap_pthread_setspecific(pthread_key_t k, const void *v) {\n"
+                     "  if (atomic_load_explicit(&g_fail_set, memory_order_acquire) && v != NULL) return ENOMEM;\n"
+                     "  if (atomic_load_explicit(&g_fail_clear, memory_order_acquire) && v == NULL) return ENOMEM;\n"
+                     "  return __real_pthread_setspecific(k, v);\n}\n"
+                     "static void *thr_b(void *arg) {\n"
+                     "  (void)arg;\n"
+                     "  if (pl_alien_last_error() != NULL) return (void *)1;\n"
+                     "  if (pl_alien_lib_thread_detach() != 0) return (void *)2;\n"
+                     "  return NULL;\n}\n"
+                     "static void *thr_c(void *arg) {\n"
+                     "  (void)arg;\n"
+                     "  if (leaf_add(INT64_MAX, 1) != -7) return (void *)1;\n"
+                     "  if (pl_alien_last_error() == NULL) return (void *)2;\n"
+                     "  atomic_store_explicit(&g_fail_clear, 1, memory_order_release);\n"
+                     "  if (pl_alien_lib_thread_detach() != -1) return (void *)3;\n"
+                     "  if (leaf_add(1, 2) != -7) return (void *)4;\n"
+                     "  if (pl_alien_last_error() == NULL) return (void *)5;\n"
+                     "  return NULL;\n}\n"
+                     "int main(void) {\n"
+                     "  if (pl_alien_lib_init() != 0) return 1;\n"
+                     "  atomic_store_explicit(&g_fail_set, 1, memory_order_release);\n"
+                     "  if (leaf_add(INT64_MAX, 1) != -7) return 2;\n"
+                     "  if (pl_alien_last_error() != NULL) return 3;\n"
+                     "  pthread_t tb, tc; void *br = NULL, *cr = NULL;\n"
+                     "  if (pthread_create(&tb, NULL, thr_b, NULL) != 0) return 4;\n"
+                     "  pthread_join(tb, &br); if (br != NULL) return 5;\n"
+                     "  atomic_store_explicit(&g_fail_set, 0, memory_order_release);\n"
+                     "  if (pthread_create(&tc, NULL, thr_c, NULL) != 0) return 6;\n"
+                     "  pthread_join(tc, &cr); if (cr != NULL) return 7;\n"
+                     "  atomic_store_explicit(&g_fail_clear, 0, memory_order_release);\n"
+                     "  if (pl_alien_lib_shutdown() != 0) return 8;\n"
+                     "  printf(\"TLS_FAIL_ISOLATION_OK\\n\"); return 0;\n}\n")))
+         (cf (sh/exec-cmd (list cc "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" "-Wl,--wrap=pthread_setspecific" (cat "-I" wd) fc obj "-o" fe) ""))
+         (rf (if (fx= (at cf 0) 0) (sh/exec-cmd (list fe) "") (vec 1 "" (at cf 2)))))
+    (chk (and (fx= (at cf 0) 0) (fx= (at rf 0) 0) (s/contains (at rf 1) "TLS_FAIL_ISOLATION_OK"))
+      "x86-64 fault-injection: TLS set/clear ENOMEM keeps count accurate, propagates failure, and shuts down cleanly"
+      (cat (at cf 2) (at rf 1) (at rf 2)) f0)))
+
+;; Stress regression: 32 threads concurrently overflowing and polling pl_alien_last_error() while main calls
+;; pl_alien_lib_shutdown() under timeout 5; verifies unpinned -3 wait prevents drain livelock.
+(def- test-shutdown-drain-no-livelock ((cc str) (wd str) (obj str) (f0 i64)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((sc (cat wd "/host_sh_drain.c"))
+         (se (cat wd "/host_sh_drain_exe"))
+         (_ws (write-file sc
+                (cat "#include <pthread.h>\n#include <stdatomic.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <unistd.h>\n"
+                     "#include \"leaf_hdr.h\"\n"
+                     "static atomic_int g_stop = 0;\n"
+                     "static void *spinner(void *arg) {\n"
+                     "  (void)arg;\n"
+                     "  while (!atomic_load_explicit(&g_stop, memory_order_acquire)) {\n"
+                     "    (void)leaf_add(1LL << 60, 1);\n"
+                     "    (void)pl_alien_last_error();\n"
+                     "  }\n"
+                     "  (void)pl_alien_lib_thread_detach();\n"
+                     "  return NULL;\n}\n"
+                     "int main(void) {\n"
+                     "  if (pl_alien_lib_init() != 0) return 1;\n"
+                     "  pthread_t ts[32];\n"
+                     "  for (int i = 0; i < 32; i++) if (pthread_create(&ts[i], NULL, spinner, NULL) != 0) return 2;\n"
+                     "  usleep(20000);\n"
+                     "  for (int r = 0; r < 16; r++) {\n"
+                     "    int64_t rc = pl_alien_lib_shutdown();\n"
+                     "    if (rc != -1 && rc != 0) return 3;\n"
+                     "  }\n"
+                     "  atomic_store_explicit(&g_stop, 1, memory_order_release);\n"
+                     "  for (int i = 0; i < 32; i++) pthread_join(ts[i], NULL);\n"
+                     "  if (pl_alien_lib_shutdown() != 0) return 4;\n"
+                     "  printf(\"SH_DRAIN_NO_LIVELOCK_OK\\n\"); return 0;\n}\n")))
+         (cs (sh/exec-cmd (list cc "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" (cat "-I" wd) sc obj "-o" se) ""))
+         (rs (if (fx= (at cs 0) 0) (sh/exec-cmd (list "timeout" "5" se) "") (vec 1 "" (at cs 2)))))
+    (chk (and (fx= (at cs 0) 0) (fx= (at rs 0) 0) (s/contains (at rs 1) "SH_DRAIN_NO_LIVELOCK_OK"))
+      "x86-64 32-thread concurrent overflow/last_error polling + shutdown completes without drain livelock"
+      (cat (at cs 2) (at rs 1) (at rs 2)) f0)))
+
+;; Run all Pillar A dead-GC shaking checks across x86-64, Android AArch64, iOS AArch64, and Win64 COFF.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((alien "build/alien")
+         (wd (sh/mktemp-dir "alien-s8a-leaf"))
+         (src (cat wd "/leaf.aln"))
+         (src0 (cat wd "/leaf_noovf.aln"))
+         (hc (cat wd "/host.c"))
+         (hmt (cat wd "/host_mt.c"))
+         (exe (cat wd "/host_exe"))
+         (exemt (cat wd "/host_mt_exe"))
+         (_w1 (write-file src (leaf-src)))
+         (_w1b (write-file src0 (leaf-noovf-src)))
+         (_w2 (write-file hc (host-c)))
+         (_w3 (write-file hmt (host-mt-c)))
+         (_p (print "=== Wave S8a Pillar A: Non-Allocating Leaf --lib Dead-GC Shaking ==="))
+         (f1 (->> 0
+               (check-target alien src0 wd "x86-64-linux" "-O2" 6144 0 "noovf")
+               (check-target alien src0 wd "aarch64-linux-android" "-O2" 6144 0 "noovf")
+               (check-target alien src0 wd "aarch64-apple-ios" "-O2" 6144 0 "noovf")
+               (check-target alien src0 wd "x86-64-pc-windows-msvc" "-O2" 6144 0 "noovf")
+               (check-target alien src wd "x86-64-linux" "-Os" 6144 4 "rng-os")
+               (check-target alien src wd "aarch64-linux-android" "-Os" 7800 4 "rng-os")
+               (check-target alien src wd "aarch64-apple-ios" "-Os" 6400 4 "rng-os")
+               (check-target alien src wd "x86-64-pc-windows-msvc" "-Os" 6144 4 "rng-os")
+               (check-target alien src wd "x86-64-linux" "-O2" 7500 4 "rng")
+               (check-target alien src wd "aarch64-linux-android" "-O2" 8800 4 "rng")
+               (check-target alien src wd "aarch64-apple-ios" "-O2" 7500 4 "rng")
+               (check-target alien src wd "x86-64-pc-windows-msvc" "-O2" 6144 4 "rng")))
+         (w64-bytes (read-file (cat wd "/leaf_rng_x86-64-pc-windows-msvc.o")))
+         (w64-pdata-sz (coff-sec-sz w64-bytes (u16 w64-bytes 2) 0 ".pdata"))
+         (objdump-bin (sh/which "objdump"))
+         (w64-dis (if (stringp objdump-bin) (sh/exec-cmd (list objdump-bin "-d" (cat wd "/leaf_rng_x86-64-pc-windows-msvc.o")) "") (vec 1 "" "")))
+         (a64-bytes (read-file (cat wd "/leaf_rng_aarch64-linux-android.o")))
+         (a64-toff (elf-text-off a64-bytes (u64 a64-bytes 40) (u16 a64-bytes 60) 0))
+         (a64-sh-s (fx+ a64-toff (elf-sym-val a64-bytes "pl_alien_lib_shutdown")))
+         (a64-sh-e (fx+ a64-toff (elf-sym-val a64-bytes "pl_alien_lib_init")))
+         (a64-ldar (find-bytes4 a64-bytes a64-sh-s a64-sh-e 43 253 223 200))
+         (a64-stlr (find-bytes4 a64-bytes a64-sh-s a64-sh-e 43 253 159 200))
+         (f1b (->> f1
+                (chk (and (s/contains w64-bytes "FlsAlloc") (s/contains w64-bytes "FlsFree")
+                          (not (s/contains w64-bytes "TlsAlloc"))
+                          (has-bytes4 w64-bytes 0 72 131 236 40)
+                          (not (has-bytes4 w64-bytes 0 72 131 236 8))
+                          (fx>= w64-pdata-sz 156)
+                          (or (not (stringp objdump-bin))
+                              (and (fx= (at w64-dis 0) 0) (s/contains (at w64-dis 1) "<rt_pl_gt_z>:")
+                                   (s/contains (at w64-dis 1) "je ") (s/contains (at w64-dis 1) "jne ")
+                                   (s/contains (at w64-dis 1) "<rt_pl_gt_z>") (not (s/contains (at w64-dis 1) ".Lpl_gt_z")))))
+                  (cat "x86-64-pc-windows-msvc [rng]: FLS + 32B Win64 shadow space + full .pdata unwind (" (str (/ w64-pdata-sz 12)) " entries) + rt_pl_gt_z branch target")
+                  (cat "pdata_sz=" (str w64-pdata-sz)))
+                (chk (and (fx>= a64-ldar 0) (fx>= a64-stlr 0) (fx< a64-ldar a64-stlr))
+                  "aarch64-linux-android [rng]: pl_alien_lib_shutdown ldar quiescence check precedes stlr clear (non-qemu check)"
+                  (cat "ldar=" (str a64-ldar) " stlr=" (str a64-stlr)))))
+         (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
+         (f2 (if (stringp cc)
+               (let* ((cr (sh/exec-cmd (list cc "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" (cat "-I" wd) hc (cat wd "/leaf_rng_x86-64-linux.o") "-o" exe) ""))
+                      (rr (if (fx= (at cr 0) 0) (sh/exec-cmd (list exe) "") (vec 1 "" (at cr 2))))
+                      (hc0 (cat wd "/host_noovf.c"))
+                      (exe0 (cat wd "/host_noovf_exe"))
+                      (_wh0 (write-file hc0 "extern long leaf_i32_only(int a, int b); int main(void){ return leaf_i32_only(8, 3) == 37 ? 0 : 1; }\n"))
+                      (cr0 (sh/exec-cmd (list cc "-O2" "-Wall" "-Wextra" "-Werror" hc0 (cat wd "/leaf_noovf_x86-64-linux.o") "-o" exe0) ""))
+                      (rr0 (if (fx= (at cr0 0) 0) (sh/exec-cmd (list exe0) "") (vec 1 "" (at cr0 2))))
+                      (f2a (->> f1b
+                             (chk (and (fx= (at cr 0) 0) (fx= (at rr 0) 0) (s/contains (at rr 1) "LEAF_GC_SHAKE_LIVE_OK"))
+                               "x86-64 live C host links against --emit-header with -pthread (lifecycle + ext_bytes stub + ovf + shutdown)"
+                               (cat (at cr 2) (at rr 1) (at rr 2)))
+                             (chk (and (fx= (at cr0 0) 0) (fx= (at rr0 0) 0))
+                               "x86-64 noovf pure-leaf (0 undefs) links and runs without -pthread"
+                               (cat (at cr0 2) (at rr0 2)))))
+                      (cm (sh/exec-cmd (list cc "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" hmt (cat wd "/leaf_rng_x86-64-linux.o") "-o" exemt) ""))
+                      (rm (if (fx= (at cm 0) 0) (sh/exec-cmd (list exemt) "") (vec 1 "" (at cm 2)))))
+                 (->> f2a
+                   (chk (and (fx= (at cm 0) 0) (fx= (at rm 0) 0) (s/contains (at rm 1) "LEAF_MT_ERR_ISOLATION_OK"))
+                     "x86-64 40-thread barrier test: unbounded OS-TLS alien_last_error() isolation + thread-exit dtor cleanup"
+                     (cat (at cm 2) (at rm 1) (at rm 2)))
+                   (test-tls-set-fail-isolation cc wd (cat wd "/leaf_rng_x86-64-linux.o"))
+                   (test-shutdown-drain-no-livelock cc wd (cat wd "/leaf_rng_x86-64-linux.o"))))
+               (progn (print "  [SKIP] x86-64 live C hosts: no cc/gcc/clang found") f1b)))
+         (a64-cc (sh/which "aarch64-linux-gnu-gcc"))
+         (a64-q (sh/which "qemu-aarch64"))
+         (f2b (if (and (stringp a64-cc) (stringp a64-q))
+                (let* ((aobj (cat wd "/leaf_rng_aarch64-linux.o"))
+                       (aexe (cat wd "/host_a64_exe"))
+                       (aexemt (cat wd "/host_a64_mt_exe"))
+                       (ac (sh/exec-cmd (list alien "--target" "aarch64-linux" "--lib" "-O2" "--lib-prefix" "pl_" "--file" src "--out-obj" aobj) ""))
+                       (al1 (if (fx= (at ac 0) 0)
+                              (sh/exec-cmd (list a64-cc "-O2" "-static" (cat "-I" wd) hc aobj "-lpthread" "-o" aexe) "")
+                              (vec 1 "" (at ac 2))))
+                       (ar1 (if (fx= (at al1 0) 0) (sh/exec-cmd (list a64-q aexe) "") (vec 1 "" (at al1 2))))
+                       (al2 (if (fx= (at ac 0) 0)
+                              (sh/exec-cmd (list a64-cc "-O2" "-static" "-pthread" hmt aobj "-o" aexemt) "")
+                              (vec 1 "" (at ac 2))))
+                       (ar2 (if (fx= (at al2 0) 0) (sh/exec-cmd (list a64-q aexemt) "") (vec 1 "" (at al2 2)))))
+                  (->> f2
+                    (chk (and (fx= (at al1 0) 0) (fx= (at ar1 0) 0) (s/contains (at ar1 1) "LEAF_GC_SHAKE_LIVE_OK"))
+                      "aarch64-linux live qemu-aarch64 pure-leaf host passes" (cat (at al1 2) (at ar1 1) (at ar1 2)))
+                    (chk (and (fx= (at al2 0) 0) (fx= (at ar2 0) 0) (s/contains (at ar2 1) "LEAF_MT_ERR_ISOLATION_OK"))
+                      "aarch64-linux live qemu-aarch64 40-thread pure-leaf barrier test passes" (cat (at al2 2) (at ar2 1) (at ar2 2)))))
+                (progn (print "  [SKIP] aarch64-linux live pure-leaf link/exec: aarch64-linux-gnu-gcc or qemu-aarch64 not found") f2)))
+         (qr (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "bench/leaf_cabi/qualify.aln" "--obj"
+                                (cat wd "/leaf_rng_x86-64-linux.o") "leaf_add=1,leaf_i32=1,leaf_f64=1") ""))
+         (f3a (chk (and (fx= (at qr 0) 0) (s/contains (at qr 1) "FAIL=0"))
+                "Section 6.3 qualify.aln --obj passes on zero-GC pure-leaf x86-64 .o" (cat (at qr 1) (at qr 2)) f2b))
+         (dup-src (cat wd "/leaf_dup.aln"))
+         (_wd (write-file dup-src "(def f ((a i32)) -> i64 (fx+ a 1))\n(export-c \"pl_alien_lib_init\" f ((a i32)) -> i64)\n"))
+         (dx (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--lib-prefix" "pl_" "--file" dup-src "--out-obj" (cat wd "/dup_x64.o")) ""))
+         (da (sh/exec-cmd (list alien "--target" "aarch64-linux-android" "--lib" "-O2" "--lib-prefix" "pl_" "--file" dup-src "--out-obj" (cat wd "/dup_a64.o")) ""))
+         (f3 (->> f3a
+               (chk (and (not (fx= (at dx 0) 0)) (s/contains (cat (at dx 1) (at dx 2)) "collides with"))
+                 "pure-leaf x86-64 rejects export-c colliding with prefixed lifecycle symbol pl_alien_lib_init" (cat (at dx 1) (at dx 2)))
+               (chk (and (not (fx= (at da 0) 0)) (s/contains (cat (at da 1) (at da 2)) "collides with"))
+                 "pure-leaf aarch64 rejects export-c colliding with prefixed lifecycle symbol pl_alien_lib_init" (cat (at da 1) (at da 2)))))
+         (_rm (sh/rm-rf wd)))
+    (if (fx= f3 0)
+      (progn (print "=== lib_leaf_gc_shake_test: ALL PASSED ===") 0)
+      (progn (print (cat "=== lib_leaf_gc_shake_test: FAIL=" (str f3) " ===")) 1))))

@@ -1,0 +1,1847 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/lib_shared_rt_test.aln -- Wave S8a Pillar B verification suite:
+;;;   1. Multi-module `--lib --lib-prefix=m1_,m2_,m3_ --lib-shared-rt` (2 allocating modules with live boxed
+;;;      quoted-list/string/BigInt globals + 1 leaf module) + 1 exact-shaken `alien_rt.o` via
+;;;      `--emit-lib-rt --rt-from=...` AND reusable full `alien_rt_full.o` via `--emit-lib-rt`
+;;;   2. Live x86-64 execution (default %gs executable, `cc -shared` .so with 0 leaked rt_* in .dynsym,
+;;;      and `--lib-tc=r15` executable): lazy auto-init, 4-thread heavy GC preserving boxed globals in
+;;;      BOTH allocating modules, shared shutdown + re-init, and combined size win vs standalone
+;;;   3. Cross-target ELF64 (`aarch64-linux-android`) and Mach-O64 (`aarch64-apple-ios`) build, symbol
+;;;      resolution completeness (every undef `rt_*` in m1/m2/m3 defined in `alien_rt.o`), hidden visibility
+;;;      (`STV_HIDDEN` / `N_PEXT`), and fail-closed CLI flag rejections.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Record one [PASS]/[FAIL] check and update failure counter.
+(def- chk ((ok bool) (msg str) (detail str) (fail i64)) -> i64 !io
+  (if ok
+    (progn (print (cat "  [PASS] " msg)) fail)
+    (progn (print (cat "  [FAIL] " msg " :: " (s/trunc detail 280 "..."))) (fx+ fail 1))))
+
+;; Emit an honest [SKIP] line for an unavailable host runtime without altering the failure count.
+(def- skip-note ((msg str) (fail i64)) -> i64 !io (progn (print (cat "  [SKIP] " msg)) fail))
+
+;; Module 1: allocating + boxed quoted list + interned symbol + BigInt literal global.
+(def- m1-src () -> str
+  (cat
+    "(def- m1-loop ((i i64) (n i64) (acc i64) (tbl any)) -> i64\n"
+    "  (if (fx>= i n)\n"
+    "    (fx+ acc (fx+ (car (cdr tbl)) (car (cdr (cdr (cdr tbl))))))\n"
+    "    (let ((v (u8-vec-make 128 (fxand i 255))))\n"
+    "      (m1-loop (fx+ i 1) n (fx+ acc (u8-vec-ref v 0)) tbl))))\n"
+    "(def m1-boxed-sum ((n i64)) -> i64\n"
+    "  (let ((tbl '(init-sym 10 20 30 40 50))\n"
+    "        (s (sym (cat \"dyn_sym_\" (str (fxand n 15))))))\n"
+    "    (if (and (eq (car tbl) 'init-sym) (eq s (sym (cat \"dyn_sym_\" (str (fxand n 15))))))\n"
+    "      (m1-loop 0 n 0 tbl)\n"
+    "      -999)))\n"
+    "(def m1-big-check () -> i64\n"
+    "  (let ((b 1000000000000000000000000))\n"
+    "    (if (= (- b 999999999999999999999958) 42) 42 -1)))\n"
+    "(export-c \"m1_boxed_sum\" m1-boxed-sum ((n i64)) -> i64)\n"
+    "(export-c \"m1_big_check\" m1-big-check () -> i64)\n"))
+
+;; Module 2: allocating + boxed quoted string list global + cons churn.
+(def- m2-src () -> str
+  (cat
+    "(def- m2-loop ((i i64) (k i64) (acc i64) (qs any)) -> i64\n"
+    "  (if (fx>= i k)\n"
+    "    (fx+ acc (fx+ (len (car qs)) (len (car (cdr (cdr qs))))))\n"
+    "    (let ((c (cons i (cons (fx+ i 1) nil))))\n"
+    "      (m2-loop (fx+ i 1) k (fx+ acc (fxand (car c) 7)) qs))))\n"
+    "(def m2-const-str ((k i64)) -> i64 (m2-loop 0 k 0 '(\"alpha\" \"beta\" \"gamma\")))\n"
+    "(export-c \"m2_const_str\" m2-const-str ((k i64)) -> i64)\n"))
+
+;; Module 3: pure leaf arithmetic module participating in shared-rt.
+(def- m3-src () -> str
+  (cat
+    "(def m3-muladd ((a i64) (b i64) (c i64)) -> i64 (fx+ (fx* a b) c))\n"
+    "(export-c \"m3_muladd\" m3-muladd ((a i64) (b i64) (c i64)) -> i64)\n"))
+
+;; Live multi-threaded C host harness testing lazy init, 4-thread heavy GC, boxed globals, shutdown & re-init.
+(def- host-c () -> str
+  (cat
+    "#include <pthread.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n"
+    "extern uint32_t m1_alien_abi_version(void);\n"
+    "extern int32_t m1_alien_lib_init(void);\nextern int32_t m1_alien_lib_thread_detach(void);\n"
+    "extern int32_t m1_alien_lib_shutdown(void);\nextern const char *m1_alien_last_error(void);\n"
+    "extern int64_t m1_boxed_sum(int64_t n);\nextern int64_t m1_big_check(void);\n"
+    "extern uint32_t m2_alien_abi_version(void);\n"
+    "extern int32_t m2_alien_lib_init(void);\nextern int32_t m2_alien_lib_thread_detach(void);\n"
+    "extern int32_t m2_alien_lib_shutdown(void);\nextern const char *m2_alien_last_error(void);\n"
+    "extern int64_t m2_const_str(int64_t k);\n"
+    "extern uint32_t m3_alien_abi_version(void);\n"
+    "extern int32_t m3_alien_lib_init(void);\nextern int32_t m3_alien_lib_shutdown(void);\n"
+    "extern int64_t m3_muladd(int64_t a, int64_t b, int64_t c);\n"
+    "#define CHK(c, m) do { if (!(c)) { fprintf(stderr, \"FAIL %s\\n\", m); return 1; } } while (0)\n"
+    "static int64_t exp_m1(int64_t n) { int64_t s = 0; for (int64_t i = 0; i < n; i++) s += (i & 255); return s + 40; }\n"
+    "static int64_t exp_m2(int64_t k) { int64_t s = 0; for (int64_t i = 0; i < k; i++) s += (i & 7); return s + 10; }\n"
+    "static void *worker(void *arg) {\n"
+    "  int id = (int)(intptr_t)arg;\n"
+    "  for (int it = 0; it < 4; it++) {\n"
+    "    int64_t n = 35000 + id * 1000 + it * 500;\n"
+    "    if (m1_boxed_sum(n) != exp_m1(n)) return (void *)1;\n"
+    "    if (m1_big_check() != 42) return (void *)2;\n"
+    "    if (m2_const_str(40000) != exp_m2(40000)) return (void *)3;\n"
+    "    if (m3_muladd(id + 3, it + 7, 11) != (id + 3) * (it + 7) + 11) return (void *)4;\n"
+    "  }\n"
+    "  if (m1_alien_lib_thread_detach() != 0) return (void *)5;\n"
+    "  return NULL;\n"
+    "}\n"
+    "int main(void) {\n"
+    "  CHK(m1_alien_abi_version() == 1 && m2_alien_abi_version() == 1 && m3_alien_abi_version() == 1, \"abi\");\n"
+    "  CHK(m2_const_str(1000) == exp_m2(1000), \"lazy m2\");\n"
+    "  CHK(m1_boxed_sum(1000) == exp_m1(1000), \"lazy m1\");\n"
+    "  CHK(m1_big_check() == 42, \"lazy big\");\n"
+    "  CHK(m3_muladd(6, 7, 1) == 43, \"lazy m3\");\n"
+    "  CHK(m1_alien_lib_init() == 0 && m2_alien_lib_init() == 0 && m3_alien_lib_init() == 0, \"idemp init\");\n"
+    "  pthread_t ts[4];\n"
+    "  for (int i = 0; i < 4; i++) CHK(pthread_create(&ts[i], NULL, worker, (void *)(intptr_t)i) == 0, \"pcreate\");\n"
+    "  for (int i = 0; i < 4; i++) { void *r = (void *)99; CHK(pthread_join(ts[i], &r) == 0 && r == NULL, \"pjoin\"); }\n"
+    "  CHK(m1_alien_lib_shutdown() == -1, \"shutdown refuses while main TC attached\");\n"
+    "  CHK(m1_alien_lib_thread_detach() == 0, \"detach 1\");\n"
+    "  CHK(m1_alien_lib_shutdown() == 0 && m2_alien_lib_shutdown() == 0, \"shutdown 1\");\n"
+    "  CHK(m1_alien_lib_init() == 0 && m2_alien_lib_init() == 0, \"re-init\");\n"
+    "  CHK(m1_boxed_sum(45000) == exp_m1(45000) && m1_big_check() == 42, \"post-reinit m1\");\n"
+    "  CHK(m2_const_str(45000) == exp_m2(45000) && m3_muladd(10, 20, 30) == 230, \"post-reinit m2/m3\");\n"
+    "  CHK(m2_alien_lib_thread_detach() == 0 && m3_alien_lib_shutdown() == 0, \"shutdown 2\");\n"
+    "  printf(\"SHARED_RT_LIVE_OK\\n\"); return 0;\n"
+    "}\n"))
+
+;; Read unsigned little-endian `n`-byte integer from byte string `b` at `off`.
+(def- rd-le ((b str) (off i64) (i i64) (acc i64)) -> i64
+  (if (fx< i 0) acc (rd-le b off (fx- i 1) (fxor (fxshl acc 8) (byte b (fx+ off i))))))
+(def- u16 ((b str) (off i64)) -> i64 (rd-le b off 1 0))
+(def- u32 ((b str) (off i64)) -> i64 (rd-le b off 3 0))
+(def- u64 ((b str) (off i64)) -> i64 (rd-le b off 7 0))
+
+;; Extract NUL-terminated C string from `b` at `off`, bounded by `lim`.
+(def- cstr-end ((b str) (p i64) (lim i64)) -> i64
+  (cond ((fx>= p lim) lim) ((fx= (byte b p) 0) p) (t (cstr-end b (fx+ p 1) lim))))
+(def- cstr ((b str) (off i64) (lim i64)) -> str
+  (if (or (fx< off 0) (fx>= off lim)) "" (sub b off (cstr-end b off lim))))
+
+;; Pure-Alien ELF64 symtab parser returning `#(def-global-map undef-rt-list all-rt-hidden-bool)`.
+(def- elf-find-symtab ((b str) (shoff i64) (shnum i64) (i i64)) -> i64
+  (if (fx>= i shnum) -1
+    (if (fx= (u32 b (fx+ (fx+ shoff (fx* i 64)) 4)) 2) i (elf-find-symtab b shoff shnum (fx+ i 1)))))
+
+(def- elf-scan-loop ((b str) (soff i64) (esz i64) (stroff i64) (strend i64) (i i64) (n i64) (defs (map str bool)) (und (list str)) (hid bool)) -> (vec any)
+  (if (fx>= i n)
+    (vec defs (reverse und) hid)
+    (let* ((e (fx+ soff (fx* i esz)))
+           (sn (u32 b e)) (bind (fxshr (byte b (fx+ e 4)) 4)) (vis (fxand (byte b (fx+ e 5)) 3)) (sh (u16 b (fx+ e 6)))
+           (nm (if (fx> sn 0) (cstr b (fx+ stroff sn) strend) "")))
+      (cond
+        ((and (fx= sh 0) (fx> sn 0) (or (fx= bind 1) (fx= bind 2)) (s/starts-with nm "rt_"))
+         (elf-scan-loop b soff esz stroff strend (fx+ i 1) n defs (cons nm und) hid))
+        ((and (not (fx= sh 0)) (fx> sn 0) (or (fx= bind 1) (fx= bind 2)))
+         (let ((h1 (if (s/starts-with nm "rt_") (and hid (fx= vis 2)) hid)))
+           (elf-scan-loop b soff esz stroff strend (fx+ i 1) n (put defs nm t) und h1)))
+        (t (elf-scan-loop b soff esz stroff strend (fx+ i 1) n defs und hid))))))
+
+;; Find the first SHT_RELA (type 4) section header offset in ELF64 bytes `b`.
+(def- elf-find-rela ((b str) (sho i64) (shn i64) (i i64)) -> i64
+  (cond
+    ((fx>= i shn) -1)
+    ((fx= (u32 b (fx+ (fx+ sho (fx* i 64)) 4)) 4) (fx+ sho (fx* i 64)))
+    (t (elf-find-rela b sho shn (fx+ i 1)))))
+
+;; Find the first Mach-O64 load command with opcode `want` inside `b`.
+(def- macho-find-cmd ((b str) (pos i64) (rem i64) (blen i64) (want i64)) -> i64
+  (cond ((or (fx<= rem 0) (fx> (fx+ pos 8) blen)) -1)
+        ((fx= (u32 b pos) want) pos)
+        (t (macho-find-cmd b (fx+ pos (u32 b (fx+ pos 4))) (fx- rem 1) blen want))))
+
+;; Pure-Alien Mach-O64 LC_SYMTAB parser returning `#(def-global-map undef-rt-list all-rt-pext-bool)`.
+(def- macho-find-symtab ((b str) (pos i64) (rem i64) (blen i64)) -> i64
+  (macho-find-cmd b pos rem blen 2))
+
+;; Return byte offset of `n_sect` for the first `N_UNDF|N_EXT` `_rt_*` nlist_64 entry referenced by an external reloc, or -1.
+(def- macho-find-undf-rt-nsect ((b str) (rpos i64) (rem i64) (soff i64) (stroff i64) (strend i64)) -> i64
+  (if (fx<= rem 0)
+    -1
+    (let* ((w (u32 b (fx+ rpos 4)))
+           (ext (fxand (fxshr w 27) 1))
+           (si (fxand w 16777215))
+           (e (fx+ soff (fx* si 16)))
+           (nt (if (fx= ext 1) (byte b (fx+ e 4)) -1))
+           (ns (if (fx= ext 1) (byte b (fx+ e 5)) -1))
+           (p (if (fx= ext 1) (fx+ stroff (u32 b e)) strend)))
+      (if (and (fx= ext 1) (fx= (fxand nt 15) 1) (fx= ns 0) (fx<= (fx+ p 4) strend)
+               (string-eq-at b p "_rt_"))
+        (fx+ e 5)
+        (macho-find-undf-rt-nsect b (fx+ rpos 8) (fx- rem 1) soff stroff strend)))))
+
+(def- macho-scan-loop ((b str) (soff i64) (stroff i64) (strend i64) (i i64) (n i64) (defs (map str bool)) (und (list str)) (pext bool)) -> (vec any)
+  (if (fx>= i n)
+    (vec defs (reverse und) pext)
+    (let* ((e (fx+ soff (fx* i 16)))
+           (sx (u32 b e)) (nty (byte b (fx+ e 4))) (nsect (byte b (fx+ e 5)))
+           (raw (if (fx> sx 0) (cstr b (fx+ stroff sx) strend) ""))
+           (nm (if (s/starts-with raw "_") (sub raw 1 (len raw)) raw)))
+      (cond
+        ((and (fx= (fxand nty 14) 0) (fx= (fxand nty 1) 1) (fx= nsect 0) (s/starts-with nm "rt_"))
+         (macho-scan-loop b soff stroff strend (fx+ i 1) n defs (cons nm und) pext))
+        ((and (not (fx= (fxand nty 14) 0)) (fx= (fxand nty 1) 1))
+         (let ((p1 (if (s/starts-with nm "rt_") (and pext (fx= (fxand nty 16) 16)) pext)))
+           (macho-scan-loop b soff stroff strend (fx+ i 1) n (put defs nm t) und p1)))
+        (t (macho-scan-loop b soff stroff strend (fx+ i 1) n defs und pext))))))
+
+;; Parse ELF64 or Mach-O64 object symbol table directly in pure Alien.
+(def- parse-obj-syms ((path str) (macho-p bool)) -> (vec any) !fs-ro
+  (let ((b (read-file path)))
+    (if macho-p
+      (let* ((lc (macho-find-symtab b 32 (u32 b 16) (len b)))
+             (soff (u32 b (fx+ lc 8))) (nsyms (u32 b (fx+ lc 12)))
+             (stroff (u32 b (fx+ lc 16))) (strsz (u32 b (fx+ lc 20))))
+        (macho-scan-loop b soff stroff (fx+ stroff strsz) 0 nsyms (map) nil t))
+      (let* ((shoff (u64 b 40)) (shnum (u16 b 60))
+             (si (elf-find-symtab b shoff shnum 0))
+             (sh (fx+ shoff (fx* si 64)))
+             (soff (u64 b (fx+ sh 24))) (ssz (u64 b (fx+ sh 32)))
+             (sidx (u32 b (fx+ sh 40))) (esz (u64 b (fx+ sh 56)))
+             (strh (fx+ shoff (fx* sidx 64)))
+             (stroff (u64 b (fx+ strh 24))) (strsz (u64 b (fx+ strh 32))))
+        (elf-scan-loop b soff esz stroff (fx+ stroff strsz) 0 (/ ssz esz) (map) nil t)))))
+
+;; Return first symbol in `xs` missing from `def-m`, or `""` if all resolve.
+(def- first-missing ((xs (list str)) (def-m (map str bool))) -> str
+  (cond ((null xs) "") ((has def-m (car xs)) (first-missing (cdr xs) def-m)) (t (car xs))))
+
+;; Check that `--lib-shared-rt` + `--emit-lib-rt --rt-from` builds, resolves 100% of `rt_*` undefs, and beats standalone size.
+(def- check-target ((alien str) (wd str) (s1 str) (s2 str) (s3 str) (tgt str) (macho-p bool) (fail i64)) -> i64 (!io !fs-ro !exec)
+  (let* ((o1 (cat wd "/m1_" tgt ".o")) (o2 (cat wd "/m2_" tgt ".o")) (o3 (cat wd "/m3_" tgt ".o"))
+         (rt (cat wd "/rt_" tgt ".o"))
+         (sa1 (cat wd "/sa1_" tgt ".o")) (sa2 (cat wd "/sa2_" tgt ".o")) (sa3 (cat wd "/sa3_" tgt ".o"))
+         (c1 (sh/exec-cmd (list alien "--target" tgt "--lib" "-O2" "--lib-prefix" "m1_" "--lib-shared-rt" "--file" s1 "--out-obj" o1) ""))
+         (c2 (sh/exec-cmd (list alien "--target" tgt "--lib" "-O2" "--lib-prefix" "m2_" "--lib-shared-rt" "--file" s2 "--out-obj" o2) ""))
+         (c3 (sh/exec-cmd (list alien "--target" tgt "--lib" "-O2" "--lib-prefix" "m3_" "--lib-shared-rt" "--file" s3 "--out-obj" o3) ""))
+         (cr (sh/exec-cmd (list alien "--target" tgt "--lib" "-O2" "--emit-lib-rt" "--rt-from" (cat o1 "," o2 "," o3) "--out-obj" rt) ""))
+         (b1 (sh/exec-cmd (list alien "--target" tgt "--lib" "-O2" "--lib-prefix" "m1_" "--file" s1 "--out-obj" sa1) ""))
+         (b2 (sh/exec-cmd (list alien "--target" tgt "--lib" "-O2" "--lib-prefix" "m2_" "--file" s2 "--out-obj" sa2) ""))
+         (b3 (sh/exec-cmd (list alien "--target" tgt "--lib" "-O2" "--lib-prefix" "m3_" "--file" s3 "--out-obj" sa3) ""))
+         (ok (and (fx= (at c1 0) 0) (fx= (at c2 0) 0) (fx= (at c3 0) 0) (fx= (at cr 0) 0)
+                  (fx= (at b1 0) 0) (fx= (at b2 0) 0) (fx= (at b3 0) 0)))
+         (rt-p (if ok (parse-obj-syms rt macho-p) (vec (map) nil nil)))
+         (defs (at rt-p 0))
+         (rt-hid (at rt-p 2))
+         (u1 (if ok (at (parse-obj-syms o1 macho-p) 1) nil))
+         (u2 (if ok (at (parse-obj-syms o2 macho-p) 1) nil))
+         (u3 (if ok (at (parse-obj-syms o3 macho-p) 1) nil))
+         (miss1 (first-missing u1 defs))
+         (miss2 (first-missing u2 defs))
+         (miss3 (first-missing u3 defs))
+         (sh-tot (if ok (fx+ (fx+ (len (read-file o1)) (len (read-file o2))) (fx+ (len (read-file o3)) (len (read-file rt)))) 0))
+         (sa-tot (if ok (fx+ (fx+ (len (read-file sa1)) (len (read-file sa2))) (len (read-file sa3))) 0)))
+    (->> fail
+      (chk ok (cat tgt ": 3 --lib-shared-rt modules + exact-shaken --emit-lib-rt compile")
+        (cat (at c1 2) (at c2 2) (at c3 2) (at cr 2)))
+      (chk (and ok (fx> (len u1) 0) (fx= (len miss1) 0) (fx= (len miss2) 0) (fx= (len miss3) 0) rt-hid
+                (null (get defs "rt_lib_shutdown")) (null (get defs "rt_lib_abi_version")) (null (get defs "rt_lib_init")))
+        (cat tgt ": 100% of undefined rt_* symbols in m1/m2/m3 resolve in alien_rt.o with hidden/N_PEXT visibility and 0 standalone lifecycle bloat")
+        (cat "u1=" (str (len u1)) " miss=" miss1 "," miss2 "," miss3 " hid=" (str rt-hid)))
+      (chk (and ok (fx< sh-tot sa-tot))
+        (cat tgt ": shared-rt total " (str sh-tot) " B < standalone total " (str sa-tot) " B")
+        (cat "sh=" (str sh-tot) " sa=" (str sa-tot))))))
+
+;; Assert one negative CLI command fails closed with expected substring.
+(def- expect-fail ((label str) (cmd (list str)) (needle str) (fail i64)) -> i64 (!io !fs-ro !exec)
+  (let* ((r (sh/exec-cmd cmd ""))
+         (msg (cat (at r 1) (at r 2))))
+    (chk (and (not (fx= (at r 0) 0)) (s/contains msg needle)) (cat "reject " label) msg fail)))
+
+;; Regression check: a --lib-shared-rt module with non-empty top-level init and a leaf-qualified export must run its init even after m1 initializes the shared runtime.
+(def- test-shared-leaf-init ((alien str) (cc str) (wd str) (f0 i64)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((sli (cat wd "/m_leaf_init.aln"))
+         (oli (cat wd "/m_leaf_init.o"))
+         (rtli (cat wd "/rt_leaf_init.o"))
+         (cli (cat wd "/leaf_init_host.c"))
+         (exeli (cat wd "/leaf_init_exe"))
+         (_w1 (write-file sli
+                (cat "(error \"leaf_init_boom\")\n"
+                     "(def li-add ((a i64) (b i64)) -> i64 (fx+ a b))\n"
+                     "(export-c \"li_add\" li-add ((a i64) (b i64)) -> i64 :on-error -777)\n")))
+         (_w2 (write-file cli
+                (cat "#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n"
+                     "extern int64_t m1_big_check(void);\nextern int64_t li_add(int64_t a, int64_t b);\n"
+                     "extern int32_t m3_alien_lib_init(void);\nextern int64_t m3_muladd(int64_t a, int64_t b, int64_t c);\n"
+                     "extern const char *li_alien_last_error(void);\n"
+                     "extern int32_t m1_alien_lib_thread_detach(void);\nextern int32_t m1_alien_lib_shutdown(void);\n"
+                     "int main(void) {\n"
+                     "  if (m3_alien_lib_init() != 0) return 10;\n"
+                     "  if (m1_big_check() != 42) return 1;\n"
+                     "  if (li_add(2, 3) != -777) return 2;\n"
+                     "  const char *e = li_alien_last_error();\n"
+                     "  if (e == NULL || strstr(e, \"leaf_init_boom\") == NULL) return 3;\n"
+                     "  if (m3_muladd(3, 4, 5) != 17) return 4;\n"
+                     "  if (li_alien_last_error() != NULL) return 5;\n"
+                     "  if (m1_alien_lib_thread_detach() != 0) return 6;\n"
+                     "  if (m1_alien_lib_shutdown() != 0) return 7;\n"
+                     "  printf(\"LEAF_INIT_GUARD_OK\\n\");\n  return 0;\n}\n")))
+         (c1 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--lib-prefix" "li_" "--lib-shared-rt" "--file" sli "--out-obj" oli) ""))
+         (c2 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--emit-lib-rt" "--rt-from" (cat wd "/m1_x86-64-linux.o," wd "/m3_x86-64-linux.o," oli) "--out-obj" rtli) ""))
+         (l1 (if (and (fx= (at c1 0) 0) (fx= (at c2 0) 0))
+               (sh/exec-cmd (list cc "-O2" cli (cat wd "/m1_x86-64-linux.o") (cat wd "/m3_x86-64-linux.o") oli rtli "-lpthread" "-o" exeli) "")
+               (vec 1 "" (cat (at c1 2) (at c2 2)))))
+         (e1 (if (fx= (at l1 0) 0) (sh/exec-cmd (list exeli) "") (vec 1 "" (at l1 2)))))
+    (chk (and (fx= (at l1 0) 0) (fx= (at e1 0) 0) (s/contains (at e1 1) "LEAF_INIT_GUARD_OK"))
+      "x86-64 shared-rt module with non-empty init and leaf export runs xa_init_program even after m1 initializes runtime"
+      (cat (at l1 2) (at e1 1) (at e1 2)) f0)))
+
+;; Regression check: cold lazy export entry pins host TC active depth across `rt_lib_shared_init_mod` so a C hook
+;; inside top-level init calling `alien_lib_thread_detach()` gets `-1` (busy) instead of freeing the caller's TC.
+(def- test-shared-init-detach-pin ((alien str) (cc str) (wd str) (f0 i64)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((sp (cat wd "/m_pin.aln"))
+         (op (cat wd "/m_pin.o"))
+         (rtp (cat wd "/rt_pin.o"))
+         (cp (cat wd "/pin_host.c"))
+         (exep (cat wd "/pin_exe"))
+         (_w1 (write-file sp
+                (cat "(extern-c c-try-detach \"host_init_try_detach\" () -> i64)\n"
+                     "(c-try-detach)\n"
+                     "(def pin-get () -> i64 77)\n"
+                     "(export-c \"pin_get\" pin-get () -> i64 :on-error -999)\n")))
+         (_w2 (write-file cp
+                (cat "#include <stdint.h>\n#include <stdio.h>\n"
+                     "extern int64_t pin_get(void);\nextern int64_t pin_alien_lib_thread_detach(void);\n"
+                     "static int64_t g_detach_rc = 99;\n"
+                     "int64_t host_init_try_detach(void) { g_detach_rc = pin_alien_lib_thread_detach(); return g_detach_rc; }\n"
+                     "int main(void) {\n"
+                     "  if (pin_get() != 77) return 1;\n"
+                     "  if (g_detach_rc != -1) return 2;\n"
+                     "  if (pin_alien_lib_thread_detach() != 0) return 3;\n"
+                     "  printf(\"PIN_DETACH_OK\\n\");\n  return 0;\n}\n")))
+         (c1 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--lib-prefix" "pin_" "--lib-shared-rt" "--file" sp "--out-obj" op) ""))
+         (c2 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--emit-lib-rt" "--rt-from" op "--out-obj" rtp) ""))
+         (cc1 (if (and (fx= (at c1 0) 0) (fx= (at c2 0) 0))
+                (sh/exec-cmd (list cc "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" cp op rtp "-o" exep) "")
+                (vec 1 "" (cat (at c1 2) (at c2 2)))))
+         (run1 (if (fx= (at cc1 0) 0) (sh/exec-cmd (list exep) "") (vec 1 "" (at cc1 2)))))
+    (chk (and (fx= (at c1 0) 0) (fx= (at c2 0) 0) (fx= (at cc1 0) 0) (fx= (at run1 0) 0) (s/contains (at run1 1) "PIN_DETACH_OK"))
+      "x86-64 cold lazy export pins host TC against alien_lib_thread_detach() during module init"
+      (cat (at c1 2) (at c2 2) (at cc1 2) (at run1 1) (at run1 2)) f0)))
+
+;; Regression check: acyclic cross-thread module init (main thread initializing A calls C hook that wakes a prestarted
+;; worker thread to initialize independent module B and waits for B's result) completes cleanly without deadlocking.
+(def- test-shared-init-cross-thread ((alien str) (cc str) (wd str) (f0 i64)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((sa (cat wd "/m_xta.aln")) (sb (cat wd "/m_xtb.aln"))
+         (oa (cat wd "/m_xta.o")) (ob (cat wd "/m_xtb.o"))
+         (rtx (cat wd "/rt_xt.o")) (cx (cat wd "/xt_host.c")) (exex (cat wd "/xt_exe"))
+         (_wa (write-file sa
+                (cat "(extern-c c-ask-b \"host_ask_worker_b\" () -> i64)\n"
+                     "(c-ask-b)\n"
+                     "(def a-val () -> i64 55)\n"
+                     "(export-c \"a_val\" a-val () -> i64 :on-error -1)\n")))
+         (_wb (write-file sb
+                (cat "(def b-val () -> i64 123)\n"
+                     "(export-c \"b_val\" b-val () -> i64 :on-error -1)\n")))
+         (_wc (write-file cx
+                (cat "#include <pthread.h>\n#include <stdint.h>\n#include <stdio.h>\n"
+                     "extern int64_t a_val(void);\nextern int64_t b_val(void);\n"
+                     "extern int64_t xta_alien_lib_thread_detach(void);\nextern int64_t xta_alien_lib_shutdown(void);\n"
+                     "static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;\n"
+                     "static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;\n"
+                     "static int go = 0, done = 0;\nstatic int64_t b_res = -1;\n"
+                     "static void *worker(void *arg) { (void)arg;\n"
+                     "  pthread_mutex_lock(&mu); while (!go) pthread_cond_wait(&cv, &mu); pthread_mutex_unlock(&mu);\n"
+                     "  int64_t r = b_val(); xta_alien_lib_thread_detach();\n"
+                     "  pthread_mutex_lock(&mu); b_res = r; done = 1; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);\n"
+                     "  return NULL;\n}\n"
+                     "int64_t host_ask_worker_b(void) {\n"
+                     "  pthread_mutex_lock(&mu); go = 1; pthread_cond_broadcast(&cv);\n"
+                     "  while (!done) { pthread_cond_wait(&cv, &mu); }\n  int64_t r = b_res; pthread_mutex_unlock(&mu);\n"
+                     "  return r;\n}\n"
+                     "int main(void) {\n"
+                     "  pthread_t th; if (pthread_create(&th, NULL, worker, NULL) != 0) return 1;\n"
+                     "  if (a_val() != 55) return 2;\n"
+                     "  pthread_join(th, NULL);\n"
+                     "  if (b_res != 123) return 3;\n"
+                     "  if (xta_alien_lib_thread_detach() != 0) return 4;\n"
+                     "  if (xta_alien_lib_shutdown() != 0) return 5;\n"
+                     "  printf(\"CROSS_THREAD_INIT_OK\\n\"); return 0;\n}\n")))
+         (c1 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--lib-prefix" "xta_" "--lib-shared-rt" "--file" sa "--out-obj" oa) ""))
+         (c2 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--lib-prefix" "xtb_" "--lib-shared-rt" "--file" sb "--out-obj" ob) ""))
+         (c3 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--emit-lib-rt" "--rt-from" (cat oa "," ob) "--out-obj" rtx) ""))
+         (cc1 (if (and (fx= (at c1 0) 0) (fx= (at c2 0) 0) (fx= (at c3 0) 0))
+                (sh/exec-cmd (list cc "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" cx oa ob rtx "-o" exex) "")
+                (vec 1 "" (cat (at c1 2) (at c2 2) (at c3 2)))))
+         (run1 (if (fx= (at cc1 0) 0) (sh/exec-cmd (list "timeout" "5" exex) "") (vec 1 "" (at cc1 2)))))
+    (chk (and (fx= (at c1 0) 0) (fx= (at c2 0) 0) (fx= (at c3 0) 0) (fx= (at cc1 0) 0)
+              (fx= (at run1 0) 0) (s/contains (at run1 1) "CROSS_THREAD_INIT_OK"))
+      "x86-64 acyclic cross-thread module init (A -> prestarted worker -> B) completes without deadlock"
+      (cat (at c1 2) (at c2 2) (at c3 2) (at cc1 2) (at run1 1) (at run1 2)) f0)))
+
+;; Verify via objdump that wait-graph cycle detection, owner lookup, and init-time GC never scan rt_lib_mod_list.
+(def- test-shared-rt-o1-disasm ((rt-obj str) (f0 i64)) -> i64 (!io !fs-ro !exec)
+  (let ((od (sh/which "objdump")))
+    (if (not (stringp od))
+      (progn (print "  [SKIP] shared-rt O(1)/O(D) zero-rt_lib_mod_list-ref check: objdump not found") f0)
+      (let* ((d1 (sh/exec-cmd (list od "-dr" "--disassemble=rt_lib_init_detect_cycle_locked" rt-obj) ""))
+             (d2 (sh/exec-cmd (list od "-dr" "--disassemble=rt_lib_shared_init_mod" rt-obj) ""))
+             (d3 (sh/exec-cmd (list od "-dr" "--disassemble=rt_w1s_gc_scan_mod_list_minor" rt-obj) ""))
+             (d4 (sh/exec-cmd (list od "-dr" "--disassemble=rt_w1s_gc_scan_mod_list_2gen" rt-obj) ""))
+             (ok1 (and (fx= (at d1 0) 0) (s/contains (at d1 1) "<rt_lib_init_detect_cycle_locked>:") (not (s/contains (at d1 1) "rt_lib_mod_list"))))
+             (ok2 (and (fx= (at d2 0) 0) (s/contains (at d2 1) "pthread_getspecific")
+                       (s/contains (at d2 1) "rt_lib_init_park_locked") (s/contains (at d2 1) "rt_lib_init_wake")
+                       (not (s/contains (at d2 1) "rt_pal_sched_yield_raw"))
+                       (not (s/contains (at d2 1) "rt_lib_init_find_own_locked"))))
+             (ok3 (and (fx= (at d3 0) 0) (s/contains (at d3 1) "<rt_w1s_gc_scan_mod_list_minor>:") (not (s/contains (at d3 1) "rt_lib_mod_list"))))
+             (ok4 (and (fx= (at d4 0) 0) (s/contains (at d4 1) "<rt_w1s_gc_scan_mod_list_2gen>:") (not (s/contains (at d4 1) "rt_lib_mod_list")))))
+        (->> f0
+          (chk (and ok1 ok2) "rt_lib_shared_init_mod uses O(1) TLS owner + futex park/wake (zero spin/yield) and O(D) cycle check"
+            (cat (at d1 1) (at d2 1)))
+          (chk (and ok3 ok4) "rt_w1s_gc_scan_mod_list_{minor,2gen} never scan rt_lib_mod_list (O(1) TC[73832] init-GC lookup)"
+            (cat (at d3 1) (at d4 1))))))))
+
+;; Live regression: paused allocating initializer A resumes and triggers GC after unrelated modules u0/u1 complete,
+;; while also verifying 2-thread cycle detection (A <-> B) fails cleanly with completed modules present.
+(def- test-shared-init-gc-after-completed ((alien str) (cc str) (wd str) (f0 i64)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((sa (cat wd "/m_gca.aln")) (sb (cat wd "/m_gcb.aln")) (su0 (cat wd "/m_gcu0.aln")) (su1 (cat wd "/m_gcu1.aln"))
+         (oa (cat wd "/m_gca.o")) (ob (cat wd "/m_gcb.o")) (ou0 (cat wd "/m_gcu0.o")) (ou1 (cat wd "/m_gcu1.o"))
+         (rtx (cat wd "/rt_gcac.o")) (cx (cat wd "/gcac_host.c")) (exex (cat wd "/gcac_exe"))
+         (_wa (write-file sa
+                (cat "(extern-c c-pause-a \"host_pause_a\" () -> i64)\n"
+                     "(extern-c c-store-a \"host_store_a\" ((v i64)) -> i64)\n"
+                     "(def mk-chain ((n i64) (acc any)) -> any (if (<= n 0) acc (mk-chain (- n 1) (cons (cat \"s\" (str n)) acc))))\n"
+                     "(def- init-a () -> i64 !ffi\n"
+                     "  (let* ((keep (mk-chain 64 nil))\n"
+                     "         (rc (c-pause-a))\n"
+                     "         (ch (len (mk-chain 2500 nil))))\n"
+                     "    (+ (len keep) (+ ch rc))))\n"
+                     "(c-store-a (init-a))\n"
+                     "(def ga-check () -> i64 (+ (len '(10 20 30 40)) 60))\n"
+                     "(export-c \"ga_check\" ga-check () -> i64 :on-error -99)\n")))
+         (_wb (write-file sb
+                (cat "(extern-c c-pause-b \"host_pause_b\" () -> i64)\n"
+                     "(extern-c c-store-b \"host_store_b\" ((v i64)) -> i64)\n"
+                     "(c-store-b (c-pause-b))\n"
+                     "(def gb-val () -> i64 77)\n"
+                     "(export-c \"gb_val\" gb-val () -> i64 :on-error -88)\n")))
+         (_wu0 (write-file su0 "(def u0-v () -> i64 11)\n(export-c \"u0_v\" u0-v () -> i64 :on-error -1)\n"))
+         (_wu1 (write-file su1 "(def u1-v () -> i64 22)\n(export-c \"u1_v\" u1-v () -> i64 :on-error -1)\n"))
+         (_wc (write-file cx
+                (cat "#include <pthread.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <unistd.h>\n"
+                     "extern int64_t ga_check(void);\nextern int64_t gb_val(void);\n"
+                     "extern int64_t u0_v(void);\nextern int64_t u1_v(void);\n"
+                     "extern int64_t gca_alien_lib_thread_detach(void);\nextern int64_t gca_alien_lib_shutdown(void);\n"
+                     "static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;\n"
+                     "static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;\n"
+                     "static int a_in = 0, u_done = 0, b_in = 0;\nstatic int64_t a_init_res = 0, b_init_res = 0, b_ret = 0;\n"
+                     "int64_t host_store_a(int64_t v) { a_init_res = v; return v; }\n"
+                     "int64_t host_store_b(int64_t v) { b_init_res = v; return v; }\n"
+                     "static void *u_worker(void *arg) { (void)arg;\n"
+                     "  pthread_mutex_lock(&mu); while (!a_in) pthread_cond_wait(&cv, &mu); pthread_mutex_unlock(&mu);\n"
+                     "  if (u0_v() != 11 || u1_v() != 22) _exit(10);\n  gca_alien_lib_thread_detach();\n"
+                     "  pthread_mutex_lock(&mu); u_done = 1; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);\n  return NULL;\n}\n"
+                     "static void *b_worker(void *arg) { (void)arg;\n"
+                     "  pthread_mutex_lock(&mu); while (!u_done) pthread_cond_wait(&cv, &mu); pthread_mutex_unlock(&mu);\n"
+                     "  b_ret = gb_val(); gca_alien_lib_thread_detach(); return NULL;\n}\n"
+                     "int64_t host_pause_b(void) {\n"
+                     "  pthread_mutex_lock(&mu); b_in = 1; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);\n"
+                     "  return ga_check();\n}\n"
+                     "int64_t host_pause_a(void) {\n"
+                     "  pthread_mutex_lock(&mu); a_in = 1; pthread_cond_broadcast(&cv);\n"
+                     "  while (!b_in) { pthread_cond_wait(&cv, &mu); } pthread_mutex_unlock(&mu);\n"
+                     "  return gb_val();\n}\n"
+                     "int main(void) {\n"
+                     "  pthread_t tu, tb;\n"
+                     "  if (pthread_create(&tu, NULL, u_worker, NULL) != 0) return 1;\n"
+                     "  if (pthread_create(&tb, NULL, b_worker, NULL) != 0) return 2;\n"
+                     "  int64_t ar = ga_check();\n  pthread_join(tu, NULL); pthread_join(tb, NULL);\n"
+                     "  if (ar != 64 || b_ret != 77) return 3;\n"
+                     "  if (!((a_init_res == 2476 && b_init_res == 64) || (a_init_res == 2641 && b_init_res == -99))) return 4;\n"
+                     "  if (gca_alien_lib_thread_detach() != 0) return 5;\n"
+                     "  if (gca_alien_lib_shutdown() != 0) return 6;\n"
+                     "  printf(\"INIT_GC_CYCLE_OK\\n\"); return 0;\n}\n")))
+         (c1 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--lib-prefix" "gca_" "--lib-shared-rt" "--file" sa "--out-obj" oa) ""))
+         (c2 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--lib-prefix" "gcb_" "--lib-shared-rt" "--file" sb "--out-obj" ob) ""))
+         (c3 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--lib-prefix" "gcu0_" "--lib-shared-rt" "--file" su0 "--out-obj" ou0) ""))
+         (c4 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--lib-prefix" "gcu1_" "--lib-shared-rt" "--file" su1 "--out-obj" ou1) ""))
+         (c5 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--emit-lib-rt" "--rt-from" (cat oa "," ob "," ou0 "," ou1) "--out-obj" rtx) ""))
+         (cc1 (if (and (fx= (at c1 0) 0) (fx= (at c2 0) 0) (fx= (at c3 0) 0) (fx= (at c4 0) 0) (fx= (at c5 0) 0))
+                (sh/exec-cmd (list cc "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" cx oa ob ou0 ou1 rtx "-o" exex) "")
+                (vec 1 "" (cat (at c1 2) (at c2 2) (at c3 2) (at c4 2) (at c5 2)))))
+         (run1 (if (fx= (at cc1 0) 0) (sh/exec-cmd (list "timeout" "5" exex) "") (vec 1 "" (at cc1 2)))))
+    (chk (and (fx= (at c1 0) 0) (fx= (at c2 0) 0) (fx= (at c3 0) 0) (fx= (at c4 0) 0) (fx= (at c5 0) 0)
+              (fx= (at cc1 0) 0) (fx= (at run1 0) 0) (s/contains (at run1 1) "INIT_GC_CYCLE_OK"))
+      "x86-64 paused allocating init A survives GC + 2-thread cycle check after unrelated modules u0/u1 complete"
+      (cat (at c1 2) (at c2 2) (at c3 2) (at c4 2) (at c5 2) (at cc1 2) (at run1 1) (at run1 2)) f0)))
+
+;; Regression: cancelling an explicit initializer blocked in pthread_cond_wait unwinds cleanly via TLS dtor,
+;; wakes futex-parked waiters, allows immediate shutdown (0), and permits clean module re-initialization.
+(def- test-shared-init-cancel-and-park ((alien str) (cc str) (wd str) (f0 i64)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((sc (cat wd "/m_canc.aln")) (sb (cat wd "/m_canc_b.aln")) (sd (cat wd "/m_canc_d.aln")) (se (cat wd "/m_canc_e.aln"))
+         (oc (cat wd "/m_canc.o")) (ob (cat wd "/m_canc_b.o")) (od (cat wd "/m_canc_d.o")) (oe (cat wd "/m_canc_e.o")) (rtc (cat wd "/rt_canc.o"))
+         (hc (cat wd "/canc_host.c")) (exec (cat wd "/canc_exe"))
+         (_ws (write-file sc
+                (cat "(extern-c c-wait-hook \"host_cancel_hook\" () -> i64)\n"
+                     "(c-wait-hook)\n"
+                     "(def ca-imm-helper ((k i64)) -> i64 !ffi (let ((tag (fx+ k 229909808840))) (progn (c-wait-hook) (fx- tag 229909808840))))\n"
+                     "(def ca-val () -> i64 !ffi (ca-imm-helper 314))\n"
+                     "(export-c \"ca_val\" ca-val () -> i64 :on-error -77)\n")))
+         (_wb (write-file sb
+                (cat "(extern-c c-wait-hook-b \"host_cancel_hook_b\" () -> i64)\n"
+                     "(c-wait-hook-b)\n"
+                     "(def cb-val () -> i64 (len (str (len (list 1 2 3)))))\n"
+                     "(export-c \"cb_val\" cb-val () -> i64 :on-error -1)\n")))
+         (_wd (write-file sd
+                (cat "(error \"MOD_D_DISTINCT_ERR\")\n"
+                     "(def cd-val () -> i64 1)\n"
+                     "(export-c \"cd_val\" cd-val () -> i64 :on-error -1)\n")))
+         (_we (write-file se
+                (cat "(extern-c c-wait-hook-e \"host_cancel_hook_e\" () -> i64)\n"
+                     "(c-wait-hook-e)\n"
+                     "(def ce-val () -> i64 7)\n"
+                     "(export-c \"ce_val\" ce-val () -> i64 :on-error -1)\n")))
+         (_wc (write-file hc
+                (cat "#define _GNU_SOURCE\n#include <asm/prctl.h>\n#include <errno.h>\n#include <pthread.h>\n#include <stdatomic.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n#include <sys/resource.h>\n#include <sys/syscall.h>\n#include <sys/wait.h>\n#include <time.h>\n#include <unistd.h>\n"
+                     "extern int __real_pthread_getattr_np(pthread_t, pthread_attr_t *);\n"
+                     "extern int __real_pthread_attr_getstack(const pthread_attr_t *, void **, size_t *);\n"
+                     "extern int __real_pthread_cond_wait(pthread_cond_t *, pthread_mutex_t *);\n"
+                     "extern int __real_pthread_cond_signal(pthread_cond_t *);\n"
+                     "extern int __real_pthread_cond_init(pthread_cond_t *, const pthread_condattr_t *);\n"
+                     "extern int __real_pthread_key_create(pthread_key_t *, void (*)(void *));\n"
+                     "extern int __real_pthread_setcancelstate(int, int *);\n"
+                     "extern int __real_pthread_mutex_unlock(pthread_mutex_t *);\n"
+                     "extern int64_t ca_alien_lib_init(void);\nextern int64_t ca_val(void);\nextern int64_t cb_alien_lib_init(void);\nextern int64_t cb_val(void);\n"
+                     "extern int64_t cd_alien_lib_init(void);\nextern int64_t ce_alien_lib_init(void);\nextern const char *ca_alien_last_error(void);\n"
+                     "extern int64_t ca_alien_lib_thread_detach(void);\nextern int64_t ca_alien_lib_shutdown(void);\n"
+                     "static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER, hmu = PTHREAD_MUTEX_INITIALIZER, gmu = PTHREAD_MUTEX_INITIALIZER;\n"
+                     "static pthread_cond_t cv = PTHREAD_COND_INITIALIZER, hcv = PTHREAD_COND_INITIALIZER;\n"
+                     "static int in_hook = 0, skip_block = 0, in_hook_b = 0, skip_block_b = 1, p15_mode = 0, in_hook_e = 0, go_hook_e = 0;\n"
+                     "static int arm_alloc_pause = 0, in_alloc = 0, go_alloc = 0, alloc_cnt = 0, fail_alloc = 0;\n"
+                     "static int arm_wait_hold = 0, in_wait_hold = 0, go_wait_hold = 0, arm_sig_hold = 0, in_sig_hold = 0, go_sig_hold = 0;\n"
+                     "static int arm_cs_hold = 0, in_cs_hold = 0, go_cs_hold = 0;\n"
+                     "static int in_unlk_hold = 0, go_unlk_hold = 0;\nstatic atomic_int g_arm_unlk = 0;\nstatic pthread_t g_p25_pub;\n"
+                     "static pthread_key_t g_host_k0;\n"
+                     "static atomic_int g_wait_cnt = 0, g_wait_gen = 1, g_guard_ran = 0, g_gs_dtor_ok = 0, g_gs_guard_ok = 0, g_reent_b_rc = -9, g_fail_pipe = 0, g_pipe_cnt = 0, g_p15_e1 = -9, g_p15_e2 = -9, g_fail_key_once = 0;\n"
+                     "static int g_wait_uniq = 0;\nstatic __thread int tls_wait_gen = 0;\n"
+                     "static void reset_waiters(void) { pthread_mutex_lock(&hmu); g_wait_uniq = 0; atomic_fetch_add(&g_wait_gen, 1); pthread_mutex_unlock(&hmu); }\n"
+                     "static int await_waiters(int want) {\n"
+                     "  struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_sec += 3;\n"
+                     "  pthread_mutex_lock(&hmu);\n"
+                     "  while (g_wait_uniq < want) { if (pthread_cond_timedwait(&hcv, &hmu, &ts) == ETIMEDOUT) { pthread_mutex_unlock(&hmu); return -1; } }\n"
+                     "  pthread_mutex_unlock(&hmu); return 0;\n}\n"
+                     "static int64_t waiter_res = 0, init3_res = -1;\n"
+                     "static uint64_t g_host_gs_buf = 0x1122334455667788ULL;\n"
+                     "static pthread_key_t g_gs_k1, g_gs_k2;\n"
+                     "static void host_guard_unlock(void *arg) { atomic_fetch_add(&g_guard_ran, 1); pthread_mutex_unlock((pthread_mutex_t *)arg); }\n"
+                     "static void host_gs_guard_unlock(void *arg) {\n"
+                     "  unsigned long cur_gs = 0;\n"
+                     "  if (syscall(SYS_arch_prctl, ARCH_GET_GS, &cur_gs) == 0 && cur_gs == (unsigned long)&g_host_gs_buf && *(volatile uint64_t *)cur_gs == 0x1122334455667788ULL)\n"
+                     "    atomic_fetch_add(&g_gs_guard_ok, 1);\n"
+                     "  atomic_fetch_add(&g_guard_ran, 1); pthread_mutex_unlock((pthread_mutex_t *)arg);\n}\n"
+                     "static void *guarded_wait_worker(void *arg) {\n"
+                     "  (void)arg; pthread_mutex_lock(&gmu); pthread_cleanup_push(host_guard_unlock, &gmu);\n"
+                     "  waiter_res = ca_alien_lib_init(); pthread_cleanup_pop(1); return NULL;\n}\n"
+                     "static void *emfile_err_worker(void *arg) {\n"
+                     "  (void)arg; int64_t r = ca_alien_lib_init(); const char *e = ca_alien_last_error();\n"
+                     "  return (r == -1 && e != NULL && strstr(e, \"alien_lib_init: initialization failed\") != NULL) ? (void *)0 : (void *)1;\n}\n"
+                     "static void *cold_ret_worker(void *arg) { (void)arg; return (void *)(intptr_t)ca_alien_lib_init(); }\n"
+                     "static char g_ta2_err[128];\nstatic int ta2_ready = 0, ta2_go = 0;\n"
+                     "static void *err_wait_worker(void *arg) {\n"
+                     "  (void)arg; (void)cb_val();\n"
+                     "  pthread_mutex_lock(&mu); ta2_ready = 1; pthread_cond_broadcast(&cv);\n"
+                     "  while (!ta2_go) { pthread_cond_wait(&cv, &mu); } pthread_mutex_unlock(&mu);\n"
+                     "  int64_t r = ca_val(); const char *e = ca_alien_last_error();\n"
+                     "  snprintf(g_ta2_err, sizeof(g_ta2_err), \"%s\", e ? e : \"\"); ca_alien_lib_thread_detach(); return (void *)(intptr_t)r;\n}\n"
+                     "static void host_gs_dtor(void *p) {\n"
+                     "  unsigned long cur_gs = 0;\n"
+                     "  if (syscall(SYS_arch_prctl, ARCH_GET_GS, &cur_gs) == 0 && cur_gs == (unsigned long)p && *(volatile uint64_t *)cur_gs == 0x1122334455667788ULL)\n"
+                     "    atomic_fetch_add(&g_gs_dtor_ok, 1);\n}\n"
+                     "static void *gs_init_worker(void *arg) {\n"
+                     "  (void)arg;\n"
+                     "  if (syscall(SYS_arch_prctl, ARCH_SET_GS, (unsigned long)&g_host_gs_buf) != 0) return (void *)1;\n"
+                     "  if (pthread_setspecific(g_gs_k1, &g_host_gs_buf) != 0) return (void *)2;\n"
+                     "  if (pthread_setspecific(g_gs_k2, &g_host_gs_buf) != 0) return (void *)3;\n"
+                     "  pthread_mutex_lock(&gmu); pthread_cleanup_push(host_gs_guard_unlock, &gmu);\n"
+                     "  (void)ca_alien_lib_init(); pthread_cleanup_pop(1); return NULL;\n}\n"
+                     "static void unlock_mu(void *arg) { pthread_mutex_unlock((pthread_mutex_t *)arg); }\n"
+                     "int __wrap_pthread_cond_wait(pthread_cond_t *c, pthread_mutex_t *m) {\n"
+                     "  int is_rt = (c != &cv && c != &hcv);\n"
+                     "  if (is_rt) {\n"
+                     "    atomic_fetch_add(&g_wait_cnt, 1);\n"
+                     "    int g = atomic_load(&g_wait_gen);\n"
+                     "    if (tls_wait_gen != g) { tls_wait_gen = g; pthread_mutex_lock(&hmu); g_wait_uniq++; pthread_cond_broadcast(&hcv); pthread_mutex_unlock(&hmu); }\n"
+                     "  }\n"
+                     "  int rc = __real_pthread_cond_wait(c, m);\n"
+                     "  if (is_rt) {\n"
+                     "    pthread_mutex_lock(&hmu);\n"
+                     "    if (arm_wait_hold) {\n"
+                     "      arm_wait_hold = 0; in_wait_hold = 1; pthread_cond_broadcast(&hcv);\n"
+                     "      pthread_cleanup_push(unlock_mu, &hmu);\n"
+                     "      while (!go_wait_hold) { __real_pthread_cond_wait(&hcv, &hmu); }\n"
+                     "      pthread_cleanup_pop(0);\n"
+                     "    }\n"
+                     "    pthread_mutex_unlock(&hmu);\n"
+                     "  }\n"
+                     "  return rc;\n}\n"
+                     "int __wrap_pthread_cond_signal(pthread_cond_t *c) {\n"
+                     "  if (c != &cv && c != &hcv) {\n"
+                     "    pthread_mutex_lock(&hmu);\n"
+                     "    if (arm_sig_hold) {\n"
+                     "      arm_sig_hold = 0; in_sig_hold = 1; pthread_cond_broadcast(&hcv);\n"
+                     "      while (!go_sig_hold) { __real_pthread_cond_wait(&hcv, &hmu); }\n"
+                     "    }\n"
+                     "    pthread_mutex_unlock(&hmu);\n"
+                     "  }\n"
+                     "  return __real_pthread_cond_signal(c);\n}\n"
+                     "int __wrap_pthread_mutex_unlock(pthread_mutex_t *m) {\n"
+                     "  int rc = __real_pthread_mutex_unlock(m);\n"
+                     "  if (m != &mu && m != &hmu && m != &gmu && atomic_load(&g_arm_unlk) == 1 && pthread_equal(pthread_self(), g_p25_pub)) {\n"
+                     "    pthread_mutex_lock(&hmu);\n"
+                     "    if (atomic_exchange(&g_arm_unlk, 0) == 1) {\n"
+                     "      in_unlk_hold = 1; pthread_cond_broadcast(&hcv);\n"
+                     "      while (!go_unlk_hold) { __real_pthread_cond_wait(&hcv, &hmu); }\n"
+                     "    }\n"
+                     "    __real_pthread_mutex_unlock(&hmu);\n"
+                     "  }\n"
+                     "  return rc;\n}\n"
+                     "int __wrap_pthread_cond_init(pthread_cond_t *c, const pthread_condattr_t *a) {\n"
+                     "  if (atomic_load(&g_fail_pipe)) { atomic_fetch_add(&g_pipe_cnt, 1); return ENOMEM; }\n"
+                     "  return __real_pthread_cond_init(c, a);\n}\n"
+                     "int __wrap_pthread_key_create(pthread_key_t *k, void (*d)(void *)) {\n"
+                     "  if (atomic_exchange(&g_fail_key_once, 0)) return EAGAIN;\n"
+                     "  return __real_pthread_key_create(k, d);\n}\n"
+                     "static pthread_t g_join_owner, g_p18_waiter;\nstatic atomic_int g_join_guard_ok = 0, g_p18_ok = 0;\n"
+                     "int __wrap_pthread_setcancelstate(int st, int *old) {\n"
+                     "  pthread_mutex_lock(&hmu);\n"
+                     "  if (arm_cs_hold == 1 || (arm_cs_hold == 2 && st == PTHREAD_CANCEL_ENABLE && pthread_equal(pthread_self(), g_p18_waiter)) || (arm_cs_hold == 3 && atomic_load(&g_pipe_cnt) > 0 && st == PTHREAD_CANCEL_ENABLE && pthread_equal(pthread_self(), g_p18_waiter))) {\n"
+                     "    arm_cs_hold = 0; in_cs_hold = 1; pthread_cond_broadcast(&hcv);\n"
+                     "    while (!go_cs_hold) { pthread_cond_wait(&hcv, &hmu); }\n"
+                     "  }\n"
+                     "  pthread_mutex_unlock(&hmu);\n"
+                     "  return __real_pthread_setcancelstate(st, old);\n}\n"
+                     "static void join_waiter_guard(void *arg) {\n"
+                     "  (void)arg; void *rw = NULL;\n"
+                     "  if (pthread_join(g_p18_waiter, &rw) == 0 && (intptr_t)rw == -1) atomic_store(&g_p18_ok, 1);\n}\n"
+                     "static void *p18_owner_worker(void *arg) {\n"
+                     "  (void)arg; pthread_cleanup_push(join_waiter_guard, NULL); (void)ca_alien_lib_init(); pthread_cleanup_pop(0); return NULL;\n}\n"
+                     "static void join_owner_guard(void *arg) {\n"
+                     "  (void)arg;\n"
+                     "  pthread_mutex_lock(&mu); skip_block = 1; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);\n"
+                     "  if (pthread_join(g_join_owner, NULL) == 0) atomic_store(&g_join_guard_ok, 1);\n}\n"
+                     "static void *join_owner_waiter(void *arg) {\n"
+                     "  (void)arg; pthread_cleanup_push(join_owner_guard, NULL); (void)ca_alien_lib_init(); pthread_cleanup_pop(0); return NULL;\n}\n"
+                     "static void *k0_flush_worker(void *arg) {\n"
+                     "  (void)arg; if (pthread_setspecific(g_host_k0, &g_host_gs_buf) != 0) return (void *)1;\n"
+                     "  (void)cb_alien_lib_init();\n"
+                     "  return pthread_getspecific(g_host_k0) == &g_host_gs_buf ? NULL : (void *)2;\n}\n"
+                     "int __wrap_pthread_getattr_np(pthread_t th, pthread_attr_t *attr) {\n"
+                     "  pthread_mutex_lock(&mu);\n"
+                     "  alloc_cnt++;\n"
+                     "  if (arm_alloc_pause) {\n"
+                     "    arm_alloc_pause = 0; in_alloc = 1; pthread_cond_broadcast(&cv);\n"
+                     "    pthread_cleanup_push(unlock_mu, &mu);\n"
+                     "    while (!go_alloc) { pthread_cond_wait(&cv, &mu); }\n"
+                     "    pthread_cleanup_pop(0);\n"
+                     "  }\n"
+                     "  pthread_mutex_unlock(&mu);\n"
+                     "  return __real_pthread_getattr_np(th, attr);\n}\n"
+                     "int __wrap_pthread_attr_getstack(const pthread_attr_t *a, void **b, size_t *sz) {\n"
+                     "  int rc = __real_pthread_attr_getstack(a, b, sz);\n"
+                     "  pthread_mutex_lock(&mu); int df = fail_alloc; pthread_mutex_unlock(&mu);\n"
+                     "  if (df) { *sz = 4096; return 0; }\n"
+                     "  return rc;\n}\n"
+                     "static void reent_b_guard(void *arg) { (void)arg; atomic_store(&g_reent_b_rc, (int)cb_alien_lib_init()); }\n"
+                     "static void *reent_wait_worker(void *arg) {\n"
+                     "  (void)arg; pthread_cleanup_push(reent_b_guard, NULL); (void)ca_alien_lib_init(); pthread_cleanup_pop(0); return NULL;\n}\n"
+                     "static void *cb_init_worker(void *arg) { (void)arg; return (void *)(intptr_t)cb_alien_lib_init(); }\n"
+                     "static void p15_cleanup_init_e(void *arg) { (void)arg; atomic_store(&g_p15_e1, (int)ce_alien_lib_init()); }\n"
+                     "int64_t host_cancel_hook_e(void) {\n"
+                     "  pthread_mutex_lock(&mu); in_hook_e = 1; pthread_cond_broadcast(&cv);\n"
+                     "  while (!go_hook_e) { pthread_cond_wait(&cv, &mu); } pthread_mutex_unlock(&mu); return 0;\n}\n"
+                     "int64_t host_cancel_hook_b(void) {\n"
+                     "  pthread_mutex_lock(&mu);\n"
+                     "  if (skip_block_b) { pthread_mutex_unlock(&mu); return 0; }\n"
+                     "  in_hook_b = 1; pthread_cond_broadcast(&cv);\n"
+                     "  int do_e = 0, do_a = 0;\n"
+                     "  pthread_cleanup_push(unlock_mu, &mu);\n"
+                     "  while (!skip_block_b) { pthread_cond_wait(&cv, &mu); }\n"
+                     "  do_e = (p15_mode == 1); do_a = (p15_mode == 3);\n"
+                     "  pthread_cleanup_pop(1);\n"
+                     "  if (do_e) atomic_store(&g_p15_e2, (int)ce_alien_lib_init());\n"
+                     "  if (do_a) atomic_store(&g_p15_e2, (int)ca_alien_lib_init());\n"
+                     "  return 0;\n}\n"
+                     "int64_t host_cancel_hook(void) {\n"
+                     "  pthread_mutex_lock(&mu);\n"
+                     "  if (p15_mode == 1) {\n"
+                     "    in_hook = 1; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);\n"
+                     "    pthread_cleanup_push(p15_cleanup_init_e, NULL); (void)cb_alien_lib_init(); pthread_cleanup_pop(0); return 0;\n"
+                     "  }\n"
+                     "  if (p15_mode == 2 || p15_mode == 3) {\n"
+                     "    in_hook = 1; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);\n"
+                     "    int64_t brc = cb_alien_lib_init();\n"
+                     "    if (p15_mode == 3) atomic_store(&g_p15_e1, (int)brc);\n"
+                     "    return 0;\n"
+                     "  }\n"
+                     "  if (skip_block) { pthread_mutex_unlock(&mu); return 0; }\n"
+                     "  in_hook = 1; pthread_cond_broadcast(&cv);\n"
+                     "  pthread_cleanup_push(unlock_mu, &mu);\n"
+                     "  while (!skip_block) { pthread_cond_wait(&cv, &mu); }\n"
+                     "  pthread_cleanup_pop(1);\n  return 0;\n}\n"
+                     "static void *init_worker(void *arg) { (void)arg; init3_res = ca_alien_lib_init(); return NULL; }\n"
+                     "static void *wait_worker(void *arg) { (void)arg; waiter_res = ca_val(); ca_alien_lib_thread_detach(); return NULL; }\n"
+                     "int main(void) {\n"
+                     "  pthread_t t1, t2; void *j1 = NULL;\n"
+                     "  if (pthread_create(&t1, NULL, init_worker, NULL) != 0) return 1;\n"
+                     "  pthread_mutex_lock(&mu); while (!in_hook) { pthread_cond_wait(&cv, &mu); } pthread_mutex_unlock(&mu);\n"
+                     "  if (pthread_create(&t2, NULL, wait_worker, NULL) != 0) return 2;\n"
+                     "  usleep(20000);\n"
+                     "  if (pthread_cancel(t1) != 0) return 3;\n"
+                     "  if (pthread_join(t1, &j1) != 0 || j1 != PTHREAD_CANCELED) return 4;\n"
+                     "  if (pthread_join(t2, NULL) != 0 || waiter_res != -77) return 5;\n"
+                     "  if (ca_alien_lib_shutdown() != 0) return 6;\n"
+                     "  skip_block = 1;\n"
+                     "  if (ca_val() != 314) return 7;\n"
+                     "  if (ca_alien_lib_thread_detach() != 0) return 8;\n"
+                     "  if (ca_alien_lib_shutdown() != 0) return 9;\n"
+                     "  /* Phase 2: cancel a parked waiter with -fexceptions host RAII/cleanup guard BEFORE releasing blocked owner */\n"
+                     "  in_hook = 0; skip_block = 0; waiter_res = 0; j1 = NULL; atomic_store(&g_guard_ran, 0);\n"
+                     "  if (pthread_create(&t1, NULL, init_worker, NULL) != 0) return 10;\n"
+                     "  pthread_mutex_lock(&mu); while (!in_hook) { pthread_cond_wait(&cv, &mu); } pthread_mutex_unlock(&mu);\n"
+                     "  if (pthread_create(&t2, NULL, guarded_wait_worker, NULL) != 0) return 11;\n"
+                     "  usleep(20000);\n"
+                     "  if (pthread_cancel(t2) != 0) return 12;\n"
+                     "  if (pthread_join(t2, &j1) != 0 || j1 != PTHREAD_CANCELED) return 13;\n"
+                     "  if (atomic_load(&g_guard_ran) != 1 || pthread_mutex_trylock(&gmu) != 0) return 60;\n"
+                     "  pthread_mutex_unlock(&gmu);\n"
+                     "  pthread_mutex_lock(&mu); skip_block = 1; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);\n"
+                     "  if (pthread_join(t1, NULL) != 0) return 14;\n"
+                     "  if (ca_val() != 314) return 15;\n"
+                     "  if (ca_alien_lib_thread_detach() != 0) return 16;\n"
+                     "  if (ca_alien_lib_shutdown() != 0) return 17;\n"
+                     "  /* Phase 3: runtime already live (cb_alien_lib_init); pause ca_alien_lib_init at TC allocation; shutdown must refuse (-1) */\n"
+                     "  if (cb_alien_lib_init() != 0) return 17;\n"
+                     "  skip_block = 1; arm_alloc_pause = 1; in_alloc = 0; go_alloc = 0; init3_res = -1;\n"
+                     "  if (pthread_create(&t1, NULL, init_worker, NULL) != 0) return 18;\n"
+                     "  pthread_mutex_lock(&mu); while (!in_alloc) { pthread_cond_wait(&cv, &mu); } pthread_mutex_unlock(&mu);\n"
+                     "  if (ca_alien_lib_shutdown() != -1) return 19;\n"
+                     "  pthread_mutex_lock(&mu); go_alloc = 1; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);\n"
+                     "  if (pthread_join(t1, NULL) != 0 || init3_res != 0) return 20;\n"
+                     "  if (ca_alien_lib_shutdown() != 0) return 21;\n"
+                     "  /* Phase 4: runtime live (cb_alien_lib_init); cancel ca_alien_lib_init paused at TC allocation; zero reservation leak */\n"
+                     "  if (cb_alien_lib_init() != 0) return 22;\n"
+                     "  skip_block = 0; in_hook = 0; arm_alloc_pause = 1; in_alloc = 0; go_alloc = 0; j1 = NULL;\n"
+                     "  if (pthread_create(&t1, NULL, init_worker, NULL) != 0) return 23;\n"
+                     "  pthread_mutex_lock(&mu); while (!in_alloc) { pthread_cond_wait(&cv, &mu); } pthread_mutex_unlock(&mu);\n"
+                     "  if (pthread_cancel(t1) != 0) return 24;\n"
+                     "  pthread_mutex_lock(&mu); go_alloc = 1; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);\n"
+                     "  if (pthread_join(t1, &j1) != 0 || j1 != PTHREAD_CANCELED) return 25;\n"
+                     "  if (ca_alien_lib_shutdown() != 0) return 26;\n"
+                     "  /* Phase 5: cold runtime cancel during rt_lib_do_init allocation also leaves shutdown clean */\n"
+                     "  skip_block = 0; in_hook = 0; arm_alloc_pause = 1; in_alloc = 0; go_alloc = 0; j1 = NULL;\n"
+                     "  if (pthread_create(&t1, NULL, init_worker, NULL) != 0) return 27;\n"
+                     "  pthread_mutex_lock(&mu); while (!in_alloc) { pthread_cond_wait(&cv, &mu); } pthread_mutex_unlock(&mu);\n"
+                     "  if (pthread_cancel(t1) != 0) return 28;\n"
+                     "  pthread_mutex_lock(&mu); go_alloc = 1; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);\n"
+                     "  if (pthread_join(t1, &j1) != 0 || j1 != PTHREAD_CANCELED) return 29;\n"
+                     "  if (ca_alien_lib_shutdown() != 0) return 30;\n"
+                     "  /* Phase 6: 8 concurrent cold callers for same descriptor elect 1 owner -> exactly 1 TC alloc & all 8 return 0 (0 data race) */\n"
+                     "  if (cb_alien_lib_init() != 0) return 31;\n"
+                     "  skip_block = 1; arm_alloc_pause = 1; in_alloc = 0; go_alloc = 0; alloc_cnt = 0; reset_waiters();\n"
+                     "  pthread_t cs[8];\n"
+                     "  for (int i = 0; i < 8; i++) if (pthread_create(&cs[i], NULL, cold_ret_worker, NULL) != 0) return 32;\n"
+                     "  pthread_mutex_lock(&mu); while (!in_alloc) { pthread_cond_wait(&cv, &mu); } pthread_mutex_unlock(&mu);\n"
+                     "  if (await_waiters(7) != 0) return 32;\n"
+                     "  pthread_mutex_lock(&mu); go_alloc = 1; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);\n"
+                     "  for (int i = 0; i < 8; i++) { void *rv = NULL; if (pthread_join(cs[i], &rv) != 0 || (intptr_t)rv != 0) return 33; }\n"
+                     "  if (alloc_cnt != 1) return 34;\n"
+                     "  if (ca_alien_lib_shutdown() != 0) return 35;\n"
+                     "  /* Phase 7: signaled explicit-init waiter held in wait pins runtime against shutdown until cancelled & joined */\n"
+                     "  in_hook = 0; skip_block = 0; arm_wait_hold = 1; in_wait_hold = 0; go_wait_hold = 0; j1 = NULL; reset_waiters();\n"
+                     "  if (pthread_create(&t1, NULL, cold_ret_worker, NULL) != 0) return 36;\n"
+                     "  pthread_mutex_lock(&mu); while (!in_hook) { pthread_cond_wait(&cv, &mu); } pthread_mutex_unlock(&mu);\n"
+                     "  if (pthread_create(&t2, NULL, cold_ret_worker, NULL) != 0) return 37;\n"
+                     "  if (await_waiters(1) != 0) return 37;\n"
+                     "  pthread_mutex_lock(&mu); skip_block = 1; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);\n"
+                     "  if (pthread_join(t1, NULL) != 0) return 38;\n"
+                     "  pthread_mutex_lock(&hmu); while (!in_wait_hold) { pthread_cond_wait(&hcv, &hmu); } pthread_mutex_unlock(&hmu);\n"
+                     "  if (ca_alien_lib_shutdown() != -1) return 39;\n"
+                     "  if (pthread_cancel(t2) != 0) return 40;\n"
+                     "  if (pthread_join(t2, &j1) != 0 || j1 != PTHREAD_CANCELED) return 41;\n"
+                     "  if (ca_alien_lib_shutdown() != 0) return 42;\n"
+                     "  /* Phase 8: host TLS destructors created before and after init observe original host %gs base on cancellation */\n"
+                     "  if (pthread_key_create(&g_gs_k1, host_gs_dtor) != 0) return 43;\n"
+                     "  if (cb_alien_lib_init() != 0) return 44;\n"
+                     "  if (pthread_key_create(&g_gs_k2, host_gs_dtor) != 0) return 45;\n"
+                     "  in_hook = 0; skip_block = 0; j1 = NULL; atomic_store(&g_gs_dtor_ok, 0); atomic_store(&g_gs_guard_ok, 0);\n"
+                     "  if (pthread_create(&t1, NULL, gs_init_worker, NULL) != 0) return 46;\n"
+                     "  pthread_mutex_lock(&mu); while (!in_hook) { pthread_cond_wait(&cv, &mu); } pthread_mutex_unlock(&mu);\n"
+                     "  if (pthread_cancel(t1) != 0) return 47;\n"
+                     "  if (pthread_join(t1, &j1) != 0 || j1 != PTHREAD_CANCELED) return 48;\n"
+                     "  if (atomic_load(&g_gs_guard_ok) != 1 || atomic_load(&g_gs_dtor_ok) != 2 || atomic_load(&g_guard_ran) != 2 || pthread_mutex_trylock(&gmu) != 0) return 49;\n"
+                     "  pthread_mutex_unlock(&gmu); pthread_key_delete(g_gs_k1); pthread_key_delete(g_gs_k2);\n"
+                     "  if (ca_alien_lib_shutdown() != 0) return 50;\n"
+                     "  /* Phase 9: persistent init-TC alloc failure across 8 concurrent cold callers drains in O(N) with 1 alloc attempt */\n"
+                     "  if (cb_alien_lib_init() != 0) return 56;\n"
+                     "  in_hook = 0; skip_block = 1; arm_alloc_pause = 1; in_alloc = 0; go_alloc = 0; alloc_cnt = 0; fail_alloc = 1; atomic_store(&g_wait_cnt, 0); reset_waiters();\n"
+                     "  { pthread_t ws[8]; int i; for (i = 0; i < 8; i++) if (pthread_create(&ws[i], NULL, cold_ret_worker, NULL) != 0) return 51;\n"
+                     "    pthread_mutex_lock(&mu); while (!in_alloc) { pthread_cond_wait(&cv, &mu); } pthread_mutex_unlock(&mu);\n"
+                     "    if (await_waiters(7) != 0) return 51;\n"
+                     "    pthread_mutex_lock(&mu); go_alloc = 1; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);\n"
+                     "    for (i = 0; i < 8; i++) { void *rv = NULL; if (pthread_join(ws[i], &rv) != 0 || (intptr_t)rv != -1) return 52; } }\n"
+                     "  if (alloc_cnt != 1 || atomic_load(&g_wait_cnt) > 8) return 53;\n"
+                     "  fail_alloc = 0; if (ca_alien_lib_init() != 0) return 54;\n"
+                     "  if (ca_alien_lib_shutdown() != 0) return 55;\n"
+                     "  /* Phase 10: delayed abort wake from failed attempt A + intervening distinct failure in mod D must neither poison waiter C nor overwrite ta2's diagnostic */\n"
+                     "  if (cb_alien_lib_init() != 0) return 57;\n"
+                     "  in_hook = 0; skip_block = 0; arm_alloc_pause = 0; in_alloc = 0; go_alloc = 0; fail_alloc = 0; arm_sig_hold = 1; in_sig_hold = 0; go_sig_hold = 0; ta2_ready = 0; ta2_go = 0; g_ta2_err[0] = 0;\n"
+                     "  { pthread_t ta, ta2, tb, tc; void *ra = NULL, *ra2 = NULL, *rb = NULL, *rc = NULL;\n"
+                     "    if (pthread_create(&ta2, NULL, err_wait_worker, NULL) != 0) return 59;\n"
+                     "    pthread_mutex_lock(&mu); while (!ta2_ready) { pthread_cond_wait(&cv, &mu); } arm_alloc_pause = 1; fail_alloc = 1; pthread_mutex_unlock(&mu);\n"
+                     "    if (pthread_create(&ta, NULL, cold_ret_worker, NULL) != 0) return 58;\n"
+                     "    pthread_mutex_lock(&mu); while (!in_alloc) { pthread_cond_wait(&cv, &mu); } ta2_go = 1; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);\n"
+                     "    usleep(20000); pthread_mutex_lock(&mu); go_alloc = 1; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);\n"
+                     "    pthread_mutex_lock(&hmu); while (!in_sig_hold) { pthread_cond_wait(&hcv, &hmu); } pthread_mutex_unlock(&hmu);\n"
+                     "    fail_alloc = 0; if (cd_alien_lib_init() != -1) return 68;\n"
+                     "    if (pthread_create(&tb, NULL, cold_ret_worker, NULL) != 0) return 61;\n"
+                     "    pthread_mutex_lock(&mu); while (!in_hook) { pthread_cond_wait(&cv, &mu); } pthread_mutex_unlock(&mu);\n"
+                     "    if (pthread_create(&tc, NULL, cold_ret_worker, NULL) != 0) return 62;\n"
+                     "    usleep(20000); pthread_mutex_lock(&hmu); go_sig_hold = 1; pthread_cond_broadcast(&hcv); pthread_mutex_unlock(&hmu);\n"
+                     "    if (pthread_join(ta, &ra) != 0 || (intptr_t)ra != -1) return 63;\n"
+                     "    if (pthread_join(ta2, &ra2) != 0 || (intptr_t)ra2 != -77) return 64;\n"
+                     "    if (strstr(g_ta2_err, \"MOD_D_DISTINCT_ERR\") != NULL || strstr(g_ta2_err, \"alien_lib_init: initialization failed\") == NULL) return 69;\n"
+                     "    pthread_mutex_lock(&mu); skip_block = 1; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);\n"
+                     "    if (pthread_join(tb, &rb) != 0 || (intptr_t)rb != 0) return 65;\n"
+                     "    if (pthread_join(tc, &rc) != 0 || (intptr_t)rc != 0) return 66; }\n"
+                     "  if (ca_alien_lib_shutdown() != 0) return 67;\n"
+                     "  /* Phase 11: cancelled waiter on mod A whose host cleanup parks on mod B must flush A's waiter node (0 deadlock, 0 pin leak) */\n"
+                     "  in_hook = 0; skip_block = 0; in_hook_b = 0; skip_block_b = 0; atomic_store(&g_reent_b_rc, -9); j1 = NULL;\n"
+                     "  { pthread_t ta, tb, tw; void *rb = NULL;\n"
+                     "    if (pthread_create(&ta, NULL, init_worker, NULL) != 0) return 70;\n"
+                     "    pthread_mutex_lock(&mu); while (!in_hook) { pthread_cond_wait(&cv, &mu); } pthread_mutex_unlock(&mu);\n"
+                     "    if (pthread_create(&tb, NULL, cb_init_worker, NULL) != 0) return 71;\n"
+                     "    pthread_mutex_lock(&mu); while (!in_hook_b) { pthread_cond_wait(&cv, &mu); } pthread_mutex_unlock(&mu);\n"
+                     "    if (pthread_create(&tw, NULL, reent_wait_worker, NULL) != 0) return 72;\n"
+                     "    usleep(20000); if (pthread_cancel(tw) != 0) return 73;\n"
+                     "    usleep(20000);\n"
+                     "    pthread_mutex_lock(&mu); skip_block = 1; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);\n"
+                     "    if (pthread_join(ta, NULL) != 0) return 74;\n"
+                     "    pthread_mutex_lock(&mu); skip_block_b = 1; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);\n"
+                     "    if (pthread_join(tb, &rb) != 0 || (intptr_t)rb != 0) return 75;\n"
+                     "    if (pthread_join(tw, &j1) != 0 || j1 != PTHREAD_CANCELED || atomic_load(&g_reent_b_rc) != 0) return 76; }\n"
+                     "  if (ca_alien_lib_shutdown() != 0) return 77;\n"
+                     "  /* Phase 12: pause rt_lib_init_flush_wait_cur across reset-only shutdown; host-owned key 0 must stay untouched */\n"
+                     "  if (pthread_key_create(&g_host_k0, NULL) != 0) return 78;\n"
+                     "  skip_block_b = 1; if (cb_alien_lib_init() != 0) return 79;\n"
+                     "  arm_cs_hold = 1; in_cs_hold = 0; go_cs_hold = 0;\n"
+                     "  { pthread_t tk; void *rk = NULL;\n"
+                     "    if (pthread_create(&tk, NULL, k0_flush_worker, NULL) != 0) return 80;\n"
+                     "    pthread_mutex_lock(&hmu); while (!in_cs_hold) { pthread_cond_wait(&hcv, &hmu); } pthread_mutex_unlock(&hmu);\n"
+                     "    if (ca_alien_lib_shutdown() != 0) return 81;\n"
+                     "    pthread_mutex_lock(&hmu); go_cs_hold = 1; pthread_cond_broadcast(&hcv); pthread_mutex_unlock(&hmu);\n"
+                     "    if (pthread_join(tk, &rk) != 0 || rk != NULL) return 82; }\n"
+                     "  pthread_key_delete(g_host_k0);\n"
+                     "  if (ca_alien_lib_shutdown() != 0) return 83;\n"
+                     "  /* Phase 13: cancelled waiter whose outer host cleanup joins the initializer thread WITHOUT reentering Alien (0 deadlock!) */\n"
+                     "  in_hook = 0; skip_block = 0; atomic_store(&g_join_guard_ok, 0); j1 = NULL;\n"
+                     "  { pthread_t tw;\n"
+                     "    if (pthread_create(&g_join_owner, NULL, init_worker, NULL) != 0) return 84;\n"
+                     "    pthread_mutex_lock(&mu); while (!in_hook) { pthread_cond_wait(&cv, &mu); } pthread_mutex_unlock(&mu);\n"
+                     "    if (pthread_create(&tw, NULL, join_owner_waiter, NULL) != 0) return 85;\n"
+                     "    usleep(20000); if (pthread_cancel(tw) != 0) return 86;\n"
+                     "    if (pthread_join(tw, &j1) != 0 || j1 != PTHREAD_CANCELED || atomic_load(&g_join_guard_ok) != 1) return 87; }\n"
+                     "  if (ca_alien_lib_shutdown() != 0) return 88;\n"
+                     "  /* Phase 14: EMFILE on waiter pipe2 fails fast once (0 retry loop) AND records alien_last_error() for unattached caller */\n"
+                     "  in_hook = 0; skip_block = 0; atomic_store(&g_fail_pipe, 1); atomic_store(&g_pipe_cnt, 0);\n"
+                     "  { pthread_t to, tw; void *rw = NULL;\n"
+                     "    if (pthread_create(&to, NULL, init_worker, NULL) != 0) return 89;\n"
+                     "    pthread_mutex_lock(&mu); while (!in_hook) { pthread_cond_wait(&cv, &mu); } pthread_mutex_unlock(&mu);\n"
+                     "    if (pthread_create(&tw, NULL, emfile_err_worker, NULL) != 0) return 90;\n"
+                     "    if (pthread_join(tw, &rw) != 0 || rw != NULL || atomic_load(&g_pipe_cnt) != 1) return 91;\n"
+                     "    atomic_store(&g_fail_pipe, 0);\n"
+                     "    pthread_mutex_lock(&mu); skip_block = 1; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);\n"
+                     "    if (pthread_join(to, NULL) != 0) return 92; }\n"
+                     "  if (ca_alien_lib_shutdown() != 0) return 93;\n"
+                     "  /* Phase 15: T1 owns A -> parks on B (owned by T2) -> cancel T1 -> cleanup initializes E -> T2 initializes E (0 stale cycle!) */\n"
+                     "  in_hook = 0; in_hook_b = 0; skip_block_b = 0; p15_mode = 1; in_hook_e = 0; go_hook_e = 0; atomic_store(&g_p15_e1, -9); atomic_store(&g_p15_e2, -9); j1 = NULL;\n"
+                     "  { pthread_t ta, tb; void *rb = NULL;\n"
+                     "    if (pthread_create(&tb, NULL, cb_init_worker, NULL) != 0) return 94;\n"
+                     "    pthread_mutex_lock(&mu); while (!in_hook_b) { pthread_cond_wait(&cv, &mu); } pthread_mutex_unlock(&mu);\n"
+                     "    if (pthread_create(&ta, NULL, cold_ret_worker, NULL) != 0) return 95;\n"
+                     "    pthread_mutex_lock(&mu); while (!in_hook) { pthread_cond_wait(&cv, &mu); } pthread_mutex_unlock(&mu);\n"
+                     "    usleep(20000); if (pthread_cancel(ta) != 0) return 96;\n"
+                     "    pthread_mutex_lock(&mu); while (!in_hook_e) { pthread_cond_wait(&cv, &mu); } skip_block_b = 1; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);\n"
+                     "    usleep(20000); pthread_mutex_lock(&mu); go_hook_e = 1; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);\n"
+                     "    if (pthread_join(tb, &rb) != 0 || (intptr_t)rb != 0) return 97;\n"
+                     "    if (pthread_join(ta, &j1) != 0 || j1 != PTHREAD_CANCELED) return 98;\n"
+                     "    if (atomic_load(&g_p15_e1) != 0 || atomic_load(&g_p15_e2) != 0) return 99; }\n"
+                     "  p15_mode = 0; if (ca_alien_lib_shutdown() != 0) return 100;\n"
+                     "  /* Phase 16: T1 owns A -> parks on B (owned by T2) -> cancel T1 with ZERO Alien-reentering cleanup handler (0 UAF SIGSEGV!) */\n"
+                     "  in_hook = 0; in_hook_b = 0; skip_block_b = 0; p15_mode = 2; j1 = NULL;\n"
+                     "  { pthread_t ta, tb; void *rb = NULL;\n"
+                     "    if (pthread_create(&tb, NULL, cb_init_worker, NULL) != 0) return 101;\n"
+                     "    pthread_mutex_lock(&mu); while (!in_hook_b) { pthread_cond_wait(&cv, &mu); } pthread_mutex_unlock(&mu);\n"
+                     "    if (pthread_create(&ta, NULL, cold_ret_worker, NULL) != 0) return 102;\n"
+                     "    pthread_mutex_lock(&mu); while (!in_hook) { pthread_cond_wait(&cv, &mu); } pthread_mutex_unlock(&mu);\n"
+                     "    usleep(20000); if (pthread_cancel(ta) != 0) return 103;\n"
+                     "    if (pthread_join(ta, &j1) != 0 || j1 != PTHREAD_CANCELED) return 104;\n"
+                     "    pthread_mutex_lock(&mu); skip_block_b = 1; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);\n"
+                     "    if (pthread_join(tb, &rb) != 0 || (intptr_t)rb != 0) return 105; }\n"
+                     "  p15_mode = 0; if (ca_alien_lib_shutdown() != 0) return 106;\n"
+                     "  /* Phase 17: T1 owns A -> parks on B (T_abort fails TC alloc, paused in wake) -> T3 retries B & calls A (0 false cycle!) */\n"
+                     "  go_hook_e = 1; if (ce_alien_lib_init() != 0) return 107;\n"
+                     "  in_hook = 0; in_hook_b = 0; skip_block_b = 1; p15_mode = 3; arm_alloc_pause = 1; in_alloc = 0; go_alloc = 0; fail_alloc = 1;\n"
+                     "  arm_sig_hold = 1; in_sig_hold = 0; go_sig_hold = 0; atomic_store(&g_p15_e1, -9); atomic_store(&g_p15_e2, -9);\n"
+                     "  { pthread_t tab, ta, tb3; void *rab = NULL, *ra = NULL, *rb3 = NULL;\n"
+                     "    if (pthread_create(&tab, NULL, cb_init_worker, NULL) != 0) return 108;\n"
+                     "    pthread_mutex_lock(&mu); while (!in_alloc) { pthread_cond_wait(&cv, &mu); } fail_alloc = 0; pthread_mutex_unlock(&mu);\n"
+                     "    if (pthread_create(&ta, NULL, cold_ret_worker, NULL) != 0) return 109;\n"
+                     "    pthread_mutex_lock(&mu); while (!in_hook) { pthread_cond_wait(&cv, &mu); } pthread_mutex_unlock(&mu);\n"
+                     "    usleep(20000); pthread_mutex_lock(&mu); fail_alloc = 1; go_alloc = 1; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);\n"
+                     "    pthread_mutex_lock(&hmu); while (!in_sig_hold) { pthread_cond_wait(&hcv, &hmu); } pthread_mutex_unlock(&hmu);\n"
+                     "    pthread_mutex_lock(&mu); fail_alloc = 0; skip_block_b = 0; pthread_mutex_unlock(&mu);\n"
+                     "    if (pthread_create(&tb3, NULL, cb_init_worker, NULL) != 0) return 110;\n"
+                     "    pthread_mutex_lock(&mu); while (!in_hook_b) { pthread_cond_wait(&cv, &mu); } skip_block_b = 1; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);\n"
+                     "    usleep(20000); pthread_mutex_lock(&hmu); go_sig_hold = 1; pthread_cond_broadcast(&hcv); pthread_mutex_unlock(&hmu);\n"
+                     "    if (pthread_join(tab, &rab) != 0 || (intptr_t)rab != -1) return 111;\n"
+                     "    if (pthread_join(ta, &ra) != 0 || (intptr_t)ra != 0) return 112;\n"
+                     "    if (pthread_join(tb3, &rb3) != 0 || (intptr_t)rb3 != 0) return 113;\n"
+                     "    if (atomic_load(&g_p15_e1) != -1 || atomic_load(&g_p15_e2) != 0) return 114; }\n"
+                     "  p15_mode = 0; if (ca_alien_lib_shutdown() != 0) return 115;\n"
+                     "  /* Phase 18: cancelled initializer A whose outer host cleanup joins parked waiter B (personality unwind wakes B BEFORE host cleanup!) */\n"
+                     "  in_hook = 0; skip_block = 0; atomic_store(&g_wait_cnt, 0); atomic_store(&g_p18_ok, 0); j1 = NULL;\n"
+                     "  { pthread_t ta;\n"
+                     "    if (pthread_create(&ta, NULL, p18_owner_worker, NULL) != 0) return 116;\n"
+                     "    pthread_mutex_lock(&mu); while (!in_hook) { pthread_cond_wait(&cv, &mu); } pthread_mutex_unlock(&mu);\n"
+                     "    if (pthread_create(&g_p18_waiter, NULL, cold_ret_worker, NULL) != 0) return 117;\n"
+                     "    while (atomic_load(&g_wait_cnt) < 1) { usleep(1000); }\n"
+                     "    usleep(10000); if (pthread_cancel(ta) != 0) return 118;\n"
+                     "    if (pthread_join(ta, &j1) != 0 || j1 != PTHREAD_CANCELED || atomic_load(&g_p18_ok) != 1) return 119; }\n"
+                     "  if (ca_alien_lib_shutdown() != 0) return 120;\n"
+                     "  /* Phase 19: warm runtime (cb_alien_lib_init), cancel unattached lazy export ca_val() paused in host-TC alloc -> clean shutdown & re-init */\n"
+                     "  skip_block_b = 1; if (cb_alien_lib_init() != 0) return 121;\n"
+                     "  in_hook = 0; skip_block = 0; arm_alloc_pause = 1; in_alloc = 0; go_alloc = 0; j1 = NULL;\n"
+                     "  if (pthread_create(&t1, NULL, wait_worker, NULL) != 0) return 122;\n"
+                     "  pthread_mutex_lock(&mu); while (!in_alloc) { pthread_cond_wait(&cv, &mu); } pthread_mutex_unlock(&mu);\n"
+                     "  if (pthread_cancel(t1) != 0) return 123;\n"
+                     "  pthread_mutex_lock(&mu); go_alloc = 1; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);\n"
+                     "  if (pthread_join(t1, &j1) != 0 || j1 != PTHREAD_CANCELED) return 124;\n"
+                     "  if (ca_alien_lib_shutdown() != 0) return 125;\n"
+                     "  /* Phase 20: cold runtime, cancel unattached lazy export ca_val() paused in global-init alloc -> clean shutdown & re-init */\n"
+                     "  in_hook = 0; skip_block = 0; arm_alloc_pause = 1; in_alloc = 0; go_alloc = 0; j1 = NULL;\n"
+                     "  if (pthread_create(&t1, NULL, wait_worker, NULL) != 0) return 126;\n"
+                     "  pthread_mutex_lock(&mu); while (!in_alloc) { pthread_cond_wait(&cv, &mu); } pthread_mutex_unlock(&mu);\n"
+                     "  if (pthread_cancel(t1) != 0) return 127;\n"
+                     "  pthread_mutex_lock(&mu); go_alloc = 1; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);\n"
+                     "  if (pthread_join(t1, &j1) != 0 || j1 != PTHREAD_CANCELED) return 128;\n"
+                     "  if (ca_alien_lib_shutdown() != 0) return 129;\n"
+                     "  skip_block = 1; if (ca_val() != 314) return 130;\n"
+                     "  if (ca_alien_lib_thread_detach() != 0 || ca_alien_lib_shutdown() != 0) return 131;\n"
+                     "  /* Phase 21: one-shot bootstrap failure (state -1 after full rollback) is reset by shared shutdown so re-init succeeds */\n"
+                     "  atomic_store(&g_fail_key_once, 1); skip_block = 1;\n"
+                     "  if (ca_alien_lib_init() != -1) return 132;\n"
+                     "  if (ca_alien_lib_shutdown() != 0) return 133;\n"
+                     "  if (ca_alien_lib_init() != 0 || ca_val() != 314) return 134;\n"
+                     "  if (ca_alien_lib_thread_detach() != 0 || ca_alien_lib_shutdown() != 0) return 135;\n"
+                     "  /* Phase 22: explicit waiter paused AFTER wakeup (during cancel-disable & post-unpin restore) never leaks pin on cancel and returns 0 */\n"
+                     "  in_hook = 0; skip_block = 0; arm_wait_hold = 1; in_wait_hold = 0; go_wait_hold = 0; reset_waiters();\n"
+                     "  { void *r1 = NULL, *r2 = NULL;\n"
+                     "    if (pthread_create(&t1, NULL, cold_ret_worker, NULL) != 0) return 136;\n"
+                     "    pthread_mutex_lock(&mu); while (!in_hook) { pthread_cond_wait(&cv, &mu); } pthread_mutex_unlock(&mu);\n"
+                     "    if (pthread_create(&g_p18_waiter, NULL, cold_ret_worker, NULL) != 0) return 137;\n"
+                     "    if (await_waiters(1) != 0) return 138;\n"
+                     "    pthread_mutex_lock(&mu); skip_block = 1; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);\n"
+                     "    if (pthread_join(t1, &r1) != 0 || (intptr_t)r1 != 0) return 139;\n"
+                     "    pthread_mutex_lock(&hmu); while (!in_wait_hold) { pthread_cond_wait(&hcv, &hmu); } pthread_mutex_unlock(&hmu);\n"
+                     "    if (ca_alien_lib_shutdown() != -1) return 140;\n"
+                     "    pthread_mutex_lock(&hmu); go_wait_hold = 1; pthread_cond_broadcast(&hcv); pthread_mutex_unlock(&hmu);\n"
+                     "    if (pthread_join(g_p18_waiter, &r2) != 0 || (intptr_t)r2 != 0) return 141; }\n"
+                     "  if (ca_alien_lib_shutdown() != 0) return 142;\n"
+                     "  /* Phase 22b: cancelling waiter at post-unpin cancel_restore boundary (after wakeup & pin release) still leaves shutdown clean (0) */\n"
+                     "  in_hook = 0; skip_block = 0; in_cs_hold = 0; go_cs_hold = 0; reset_waiters();\n"
+                     "  { void *r1 = NULL, *r2 = NULL;\n"
+                     "    if (pthread_create(&t1, NULL, cold_ret_worker, NULL) != 0) return 143;\n"
+                     "    pthread_mutex_lock(&mu); while (!in_hook) { pthread_cond_wait(&cv, &mu); } pthread_mutex_unlock(&mu);\n"
+                     "    if (pthread_create(&g_p18_waiter, NULL, cold_ret_worker, NULL) != 0) return 144;\n"
+                     "    if (await_waiters(1) != 0) return 145;\n"
+                     "    pthread_mutex_lock(&hmu); arm_cs_hold = 2; pthread_mutex_unlock(&hmu);\n"
+                     "    pthread_mutex_lock(&mu); skip_block = 1; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);\n"
+                     "    if (pthread_join(t1, &r1) != 0 || (intptr_t)r1 != 0) return 146;\n"
+                     "    pthread_mutex_lock(&hmu); while (!in_cs_hold) { pthread_cond_wait(&hcv, &hmu); } pthread_mutex_unlock(&hmu);\n"
+                     "    if (pthread_cancel(g_p18_waiter) != 0) return 147;\n"
+                     "    pthread_mutex_lock(&hmu); go_cs_hold = 1; pthread_cond_broadcast(&hcv); pthread_mutex_unlock(&hmu);\n"
+                     "    if (pthread_join(g_p18_waiter, &r2) != 0) return 148; }\n"
+                     "  if (ca_alien_lib_shutdown() != 0) return 149;\n"
+                     "  /* Phase 23: contender parks and succeeds with ZERO spare file descriptors (RLIMIT_NOFILE exhausted) */\n"
+                     "  { pid_t fp = fork();\n"
+                     "    if (fp == 0) {\n"
+                     "      struct rlimit rl = { 32, 32 }; (void)setrlimit(RLIMIT_NOFILE, &rl);\n"
+                     "      int fds[64], nf = 0; while (nf < 64) { int d = dup(0); if (d < 0) break; fds[nf++] = d; }\n"
+                     "      if (dup(0) >= 0) _exit(1);\n"
+                     "      in_hook = 0; skip_block = 0; reset_waiters();\n"
+                     "      void *r1 = NULL, *r2 = NULL;\n"
+                     "      if (pthread_create(&t1, NULL, cold_ret_worker, NULL) != 0) _exit(2);\n"
+                     "      pthread_mutex_lock(&mu); while (!in_hook) { pthread_cond_wait(&cv, &mu); } pthread_mutex_unlock(&mu);\n"
+                     "      if (pthread_create(&t2, NULL, cold_ret_worker, NULL) != 0) _exit(3);\n"
+                     "      if (await_waiters(1) != 0) _exit(4);\n"
+                     "      pthread_mutex_lock(&mu); skip_block = 1; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);\n"
+                     "      if (pthread_join(t1, &r1) != 0 || (intptr_t)r1 != 0) _exit(5);\n"
+                     "      if (pthread_join(t2, &r2) != 0 || (intptr_t)r2 != 0) _exit(6);\n"
+                     "      if (ca_alien_lib_shutdown() != 0) _exit(7);\n"
+                     "      for (int i = 0; i < nf; i++) close(fds[i]);\n"
+                     "      _exit(0);\n"
+                     "    }\n"
+                     "    int fst = 0; if (waitpid(fp, &fst, 0) != fp || !WIFEXITED(fst) || WEXITSTATUS(fst) != 0) return 155; }\n"
+                     "  /* Phase 24: waiter setup failure (pthread_cond_init ENOMEM) clears own_root wait edge under lock before cancel_restore (0 false cycle!) */\n"
+                     "  in_hook = 0; in_hook_b = 0; skip_block_b = 0; p15_mode = 3; in_cs_hold = 0; go_cs_hold = 0; reset_waiters();\n"
+                     "  atomic_store(&g_p15_e1, -9); atomic_store(&g_p15_e2, -9); atomic_store(&g_fail_pipe, 1); atomic_store(&g_pipe_cnt, 0);\n"
+                     "  { pthread_t tb; void *ra = NULL, *rb = NULL;\n"
+                     "    if (pthread_create(&tb, NULL, cb_init_worker, NULL) != 0) return 156;\n"
+                     "    pthread_mutex_lock(&mu); while (!in_hook_b) { pthread_cond_wait(&cv, &mu); } pthread_mutex_unlock(&mu);\n"
+                     "    pthread_mutex_lock(&hmu); arm_cs_hold = 3; pthread_mutex_unlock(&hmu);\n"
+                     "    if (pthread_create(&g_p18_waiter, NULL, cold_ret_worker, NULL) != 0) return 157;\n"
+                     "    pthread_mutex_lock(&hmu); while (!in_cs_hold) { pthread_cond_wait(&hcv, &hmu); } pthread_mutex_unlock(&hmu);\n"
+                     "    atomic_store(&g_fail_pipe, 0);\n"
+                     "    pthread_mutex_lock(&mu); skip_block_b = 1; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);\n"
+                     "    if (await_waiters(1) != 0) return 158;\n"
+                     "    pthread_mutex_lock(&hmu); go_cs_hold = 1; pthread_cond_broadcast(&hcv); pthread_mutex_unlock(&hmu);\n"
+                     "    if (pthread_join(g_p18_waiter, &ra) != 0 || (intptr_t)ra != 0) return 159;\n"
+                     "    if (pthread_join(tb, &rb) != 0 || (intptr_t)rb != 0) return 160;\n"
+                     "    if (atomic_load(&g_p15_e1) != -1 || atomic_load(&g_p15_e2) != 0) return 161; }\n"
+                     "  p15_mode = 0; if (ca_alien_lib_shutdown() != 0) return 162;\n"
+                     "  /* Phase 25: publisher paused immediately after pthread_mutex_unlock(wn+64) -> waiter finishes ca_alien_lib_init() with zero post-unlock spin */\n"
+                     "  in_hook = 0; skip_block = 0; in_unlk_hold = 0; go_unlk_hold = 0; reset_waiters();\n"
+                     "  { pthread_t tw; void *rw = NULL;\n"
+                     "    if (pthread_create(&g_p25_pub, NULL, init_worker, NULL) != 0) return 163;\n"
+                     "    pthread_mutex_lock(&mu); while (!in_hook) { pthread_cond_wait(&cv, &mu); } pthread_mutex_unlock(&mu);\n"
+                     "    if (pthread_create(&tw, NULL, cold_ret_worker, NULL) != 0) return 164;\n"
+                     "    if (await_waiters(1) != 0) return 165;\n"
+                     "    atomic_store(&g_arm_unlk, 1);\n"
+                     "    pthread_mutex_lock(&mu); skip_block = 1; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);\n"
+                     "    pthread_mutex_lock(&hmu); while (!in_unlk_hold) { pthread_cond_wait(&hcv, &hmu); } pthread_mutex_unlock(&hmu);\n"
+                     "    if (pthread_join(tw, &rw) != 0 || (intptr_t)rw != 0) return 166;\n"
+                     "    pthread_mutex_lock(&hmu); go_unlk_hold = 1; pthread_cond_broadcast(&hcv); pthread_mutex_unlock(&hmu);\n"
+                     "    if (pthread_join(g_p25_pub, NULL) != 0 || init3_res != 0) return 167; }\n"
+                     "  if (ca_alien_lib_shutdown() != 0) return 168;\n"
+                     "  printf(\"CANCEL_PARK_SHUTDOWN_OK\\n\"); return 0;\n}\n")))
+         (c1 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--lib-prefix" "ca_" "--lib-shared-rt" "--file" sc "--out-obj" oc) ""))
+         (c1b (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--lib-prefix" "cb_" "--lib-shared-rt" "--file" sb "--out-obj" ob) ""))
+         (c1d (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--lib-prefix" "cd_" "--lib-shared-rt" "--file" sd "--out-obj" od) ""))
+         (c1e (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--lib-prefix" "ce_" "--lib-shared-rt" "--file" se "--out-obj" oe) ""))
+         (c2 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--emit-lib-rt" "--rt-from" (cat oc "," ob "," od "," oe) "--out-obj" rtc) ""))
+         (eh-ok (and (fx= (at c1 0) 0) (fx= (at c1b 0) 0) (fx= (at c1d 0) 0) (fx= (at c1e 0) 0) (fx= (at c2 0) 0) (s/contains (read-file oc) ".eh_frame") (s/contains (read-file rtc) ".eh_frame")))
+         (cc1 (if eh-ok
+                (sh/exec-cmd (list cc "-O2" "-fexceptions" "-Wall" "-Wextra" "-Werror" "-pthread" "-Wl,--wrap=pthread_getattr_np" "-Wl,--wrap=pthread_attr_getstack" "-Wl,--wrap=pthread_cond_wait" "-Wl,--wrap=pthread_cond_signal" "-Wl,--wrap=pthread_cond_init" "-Wl,--wrap=pthread_key_create" "-Wl,--wrap=pthread_setcancelstate" "-Wl,--wrap=pthread_mutex_unlock" hc oc ob od oe rtc "-o" exec) "")
+                (vec 1 "" (cat (at c1 2) (at c1b 2) (at c2 2)))))
+         (run1 (if (fx= (at cc1 0) 0) (sh/exec-cmd (list "timeout" "5" exec) "") (vec 1 "" (at cc1 2))))
+         (f1 (chk (and (fx= (at c1 0) 0) (fx= (at c1b 0) 0) (fx= (at c2 0) 0) (fx= (at cc1 0) 0)
+                       (fx= (at run1 0) 0) (s/contains (at run1 1) "CANCEL_PARK_SHUTDOWN_OK"))
+               "x86-64 cancelled initializer/waiter/alloc-boundary unwind cleanly with zero leaked reservations and clean shutdown"
+               (cat "rc=" (str (at run1 0)) " " (at c1 2) (at c1b 2) (at c2 2) (at cc1 2) (at run1 1) (at run1 2)) f0))
+         (cxx (or (sh/which "c++") (sh/which "g++") (sh/which "clang++"))))
+    (if (not (stringp cxx))
+      (skip-note "x86-64 C++ exception through cold lazy init: c++/g++/clang++ not found" f1)
+      (let* ((sn (cat wd "/m_nest.aln")) (on (cat wd "/m_nest.o")) (ong (cat wd "/m_nest_g.o")) (on0 (cat wd "/m_nest_o0.o")) (rtn (cat wd "/rt_nest.o"))
+             (_wn (write-file sn
+                    (cat "(extern-c c-mid \"host_nest_mid\" () -> i64)\n"
+                         "(extern-c c-thr \"host_cancel_hook\" () -> i64)\n"
+                         "(def nest-imm-helper ((k i64)) -> i64 !ffi (let ((m (fx+ k 16909032))) (progn (c-thr) (fx- m 16909032))))\n"
+                         "(def nest-inner () -> i64 !ffi (nest-imm-helper 1))\n"
+                         "(def nest-outer () -> i64 !ffi (fx+ 1000 (c-mid)))\n"
+                         "(export-c \"nest_inner\" nest-inner () -> i64 :on-error -1)\n"
+                         "(export-c \"nest_outer\" nest-outer () -> i64 :on-error -1)\n")))
+             (cn (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--lib-prefix" "cn_" "--lib-shared-rt" "--file" sn "--out-obj" on) ""))
+             (cng (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "-g" "--lib-prefix" "cn_" "--lib-shared-rt" "--file" sn "--out-obj" ong) ""))
+             (cn0 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O0" "--lib-prefix" "cn_" "--lib-shared-rt" "--file" sn "--out-obj" on0) ""))
+             (crn (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--emit-lib-rt" "--rt-from" (cat oc "," ob "," od "," oe "," on) "--out-obj" rtn) ""))
+             (cpps (cat wd "/cxx_throw.cpp")) (cppe (cat wd "/cxx_throw"))
+             (_wcpp (write-file cpps
+                      (cat "#include <cstdint>\n#include <cstdio>\n"
+                           "extern \"C\" {\n"
+                           "  int64_t ca_val(void); int64_t cb_val(void); int64_t ca_alien_lib_init(void);\n"
+                           "  int64_t ca_alien_lib_thread_detach(void); int64_t ca_alien_lib_shutdown(void);\n"
+                           "  int64_t nest_outer(void); int64_t nest_inner(void);\n"
+                           "  static int g_throw_a = 1;\n"
+                           "  int64_t host_cancel_hook(void) { if (g_throw_a) throw g_throw_a; return 0; }\n"
+                           "  int64_t host_cancel_hook_b(void) { return 0; }\n"
+                           "  int64_t host_cancel_hook_e(void) { return 0; }\n"
+                           "  int64_t host_nest_mid(void) {\n"
+                           "    int c = 0; g_throw_a = 77;\n"
+                           "    try { (void)nest_inner(); } catch (int v) { c = v; }\n"
+                           "    g_throw_a = 0; return c;\n"
+                           "  }\n"
+                           "}\n"
+                           "int main() {\n"
+                           "  /* 1. Cold lazy init C++ throw */\n"
+                           "  int caught = 0; g_throw_a = 42;\n"
+                           "  try { (void)ca_val(); } catch (int v) { caught = v; }\n"
+                           "  if (caught != 42) return 1;\n"
+                           "  if (ca_alien_lib_thread_detach() != 0) return 2;\n"
+                           "  if (ca_alien_lib_shutdown() != 0) return 3;\n"
+                           "  /* 2. Warm export body C++ throw */\n"
+                           "  g_throw_a = 0; if (ca_alien_lib_init() != 0) return 4;\n"
+                           "  caught = 0; g_throw_a = 99;\n"
+                           "  try { (void)ca_val(); } catch (int v) { caught = v; }\n"
+                           "  if (caught != 99) return 5;\n"
+                           "  if (ca_alien_lib_thread_detach() != 0) return 6;\n"
+                           "  if (ca_alien_lib_shutdown() != 0) return 7;\n"
+                           "  /* 3. Nested export (outer -> C++ mid catch -> inner -> ordinary helper -> C++ throw) preserves outer TC frame */\n"
+                           "  g_throw_a = 0; if (nest_outer() != 1077) return 8;\n"
+                           "  if (ca_alien_lib_thread_detach() != 0) return 9;\n"
+                           "  if (ca_alien_lib_shutdown() != 0) return 10;\n"
+                           "  /* 4. Clean re-init after nested throw */\n"
+                           "  g_throw_a = 0; if (ca_val() != 314) return 11;\n"
+                           "  if (ca_alien_lib_thread_detach() != 0 || ca_alien_lib_shutdown() != 0) return 12;\n"
+                           "  std::printf(\"CXX_EXC_DETACH_SHUTDOWN_OK\\n\"); return 0;\n}\n")))
+             (ocg (cat wd "/m_canc_g.o"))
+             (c1g (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "-g" "--lib-prefix" "ca_" "--lib-shared-rt" "--file" sc "--out-obj" ocg) ""))
+             (cppeg (cat wd "/cxx_throw_g")) (cppe0 (cat wd "/cxx_throw_o0"))
+             (ccx (if (and (fx= (at cn 0) 0) (fx= (at crn 0) 0)) (sh/exec-cmd (list cxx "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" cpps oc ob od oe on rtn "-o" cppe) "") (vec 1 "" (cat (at cn 2) (at crn 2)))))
+             (rx (if (fx= (at ccx 0) 0) (sh/exec-cmd (list "timeout" "5" cppe) "") (vec 1 "" (at ccx 2))))
+             (ccxg (if (and (fx= (at c1g 0) 0) (fx= (at cng 0) 0) (fx= (at crn 0) 0)) (sh/exec-cmd (list cxx "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" cpps ocg ob od oe ong rtn "-o" cppeg) "") (vec 1 "" (cat (at c1g 2) (at cng 2)))))
+             (rxg (if (fx= (at ccxg 0) 0) (sh/exec-cmd (list "timeout" "5" cppeg) "") (vec 1 "" (at ccxg 2))))
+             (ccx0 (if (and (fx= (at cn0 0) 0) (fx= (at crn 0) 0)) (sh/exec-cmd (list cxx "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" cpps oc ob od oe on0 rtn "-o" cppe0) "") (vec 1 "" (at cn0 2))))
+             (rx0 (if (fx= (at ccx0 0) 0) (sh/exec-cmd (list "timeout" "5" cppe0) "") (vec 1 "" (at ccx0 2))))
+             (f2 (chk (and (fx= (at ccx 0) 0) (fx= (at rx 0) 0) (s/contains (at rx 1) "CXX_EXC_DETACH_SHUTDOWN_OK"))
+                   "x86-64 C++ exception caught on same live thread during cold/warm/nested export restores TC & ffi-depth (detach + shutdown + re-init == 0)"
+                   (cat "rc=" (str (at rx 0)) " " (at ccx 2) (at rx 1) (at rx 2)) f1))
+             (f3 (chk (and (fx= (at c1g 0) 0) (fx= (at ccxg 0) 0) (fx= (at rxg 0) 0) (s/contains (at rxg 1) "CXX_EXC_DETACH_SHUTDOWN_OK"))
+                   "x86-64 -g debug shared-rt module preserves export zPR personality for cold/warm/nested C++ throw + detach + shutdown + re-init"
+                   (cat "rc=" (str (at rxg 0)) " " (at c1g 2) (at ccxg 2) (at rxg 1) (at rxg 2)) f2))
+             (f4 (chk (and (fx= (at cn0 0) 0) (fx= (at ccx0 0) 0) (fx= (at rx0 0) 0) (s/contains (at rx0 1) "CXX_EXC_DETACH_SHUTDOWN_OK"))
+                   "x86-64 -O0 non-outlined shared-rt module preserves export zPR personality for nested C++ throw + detach + shutdown + re-init"
+                   (cat "rc=" (str (at rx0 0)) " " (at cn0 2) (at ccx0 2) (at rx0 1) (at rx0 2)) f3))
+             (fsc (cat wd "/gs_failstop.c")) (fse (cat wd "/gs_failstop"))
+             (_wfsc (write-file fsc
+                      (cat "#define _GNU_SOURCE\n#include <errno.h>\n#include <linux/filter.h>\n#include <linux/seccomp.h>\n#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <sys/prctl.h>\n#include <sys/syscall.h>\n#include <sys/wait.h>\n#include <unistd.h>\n"
+                           "extern void rt_lib_restore_gs_raw(uint64_t);\n"
+                           "extern int64_t rt_lib_run_mod_init_on_tc(uint64_t, uint64_t);\n"
+                           "extern int64_t ca_val(void);\n"
+                           "int64_t host_cancel_hook(void) { return 0; }\n"
+                           "int64_t host_cancel_hook_b(void) { return 0; }\n"
+                           "int64_t host_cancel_hook_e(void) { return 0; }\n"
+                           "static int install_block_arch_prctl_set_gs(void) {\n"
+                           "  struct sock_filter f[] = {\n"
+                           "    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (unsigned)offsetof(struct seccomp_data, nr)),\n"
+                           "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_arch_prctl, 0, 3),\n"
+                           "    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (unsigned)offsetof(struct seccomp_data, args[0])),\n"
+                           "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 4097, 0, 1),\n"
+                           "    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),\n"
+                           "    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),\n"
+                           "  };\n"
+                           "  struct sock_fprog p = { (unsigned short)(sizeof(f) / sizeof(f[0])), f };\n"
+                           "  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return -1;\n"
+                           "  if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &p) != 0) return -1;\n"
+                           "  return 0;\n}\n"
+                           "static int64_t g_tc_buf[16384];\n"
+                           "static int64_t g_desc[10];\n"
+                           "static void install_and_fail_restore(void) {\n"
+                           "  if (install_block_arch_prctl_set_gs() != 0) _exit(90);\n"
+                           "}\n"
+                           "int main(void) {\n"
+                           "  (void)ca_val;\n"
+                           "  pid_t p1 = fork();\n"
+                           "  if (p1 == 0) {\n"
+                           "    if (install_block_arch_prctl_set_gs() != 0) _exit(91);\n"
+                           "    rt_lib_restore_gs_raw(0);\n"
+                           "    _exit(42);\n"
+                           "  }\n"
+                           "  int st1 = 0; if (waitpid(p1, &st1, 0) != p1) return 1;\n"
+                           "  if (!WIFEXITED(st1) || WEXITSTATUS(st1) != 132) return 2;\n"
+                           "  pid_t p2 = fork();\n"
+                           "  if (p2 == 0) {\n"
+                           "    g_desc[5] = (int64_t)(uintptr_t)install_and_fail_restore;\n"
+                           "    (void)rt_lib_run_mod_init_on_tc((uint64_t)(uintptr_t)g_tc_buf, (uint64_t)(uintptr_t)g_desc);\n"
+                           "    _exit(43);\n"
+                           "  }\n"
+                           "  int st2 = 0; if (waitpid(p2, &st2, 0) != p2) return 3;\n"
+                           "  if (!WIFEXITED(st2) || WEXITSTATUS(st2) != 132) return 4;\n"
+                           "  printf(\"GS_RESTORE_FAILSTOP_OK\\n\"); return 0;\n}\n")))
+             (ccfs (sh/exec-cmd (list cc "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" fsc oc ob od oe rtc "-o" fse) ""))
+             (rfs (if (fx= (at ccfs 0) 0) (sh/exec-cmd (list "timeout" "5" fse) "") (vec 1 "" (at ccfs 2)))))
+        (chk (and (fx= (at ccfs 0) 0) (fx= (at rfs 0) 0) (s/contains (at rfs 1) "GS_RESTORE_FAILSTOP_OK"))
+          "x86-64 arch_prctl host %gs restore EPERM fail-stops (exit 132) in both rt_lib_restore_gs_raw and rt_lib_run_mod_init_on_tc"
+          (cat "rc=" (str (at rfs 0)) " " (at ccfs 2) (at rfs 1) (at rfs 2)) f4)))))
+
+;; Generate a 256-export `--lib-shared-rt` module to verify O(F log F) `.eh_frame` generation and FDE coverage.
+(def- gen-many-fns ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (bytes-concat (reverse acc))
+    (gen-many-fns (fx+ i 1) n
+      (cons (cat "(def f" (str i) " ((x i64)) -> i64 (fx+ x " (str i) "))\n(export-c \"mf_" (str i) "\" f" (str i) " ((x i64)) -> i64 :on-error -1)\n") acc))))
+
+;; Count `.rela.eh_frame` entries in ELF64 object `b` (exact FDE count, pure Alien).
+(def- elf-eh-fde-loop ((b str) (sho i64) (shn i64) (str-off i64) (i i64)) -> i64
+  (if (fx>= i shn) 0
+    (let* ((h (fx+ sho (fx* i 64)))
+           (nm (cstr b (fx+ str-off (u32 b h)) (len b))))
+      (if (equal nm ".rela.eh_frame") (fx/ (u64 b (fx+ h 32)) 24)
+        (elf-eh-fde-loop b sho shn str-off (fx+ i 1))))))
+
+;; Verify a 256-function `--lib-shared-rt` module emits full `.eh_frame` FDE coverage (`>= 256` FDEs).
+(def- test-large-shared-eh ((alien str) (wd str) (f0 i64)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((sp (cat wd "/many256.aln")) (op (cat wd "/many256.o"))
+         (_w (write-file sp (gen-many-fns 0 256 nil)))
+         (c1 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O1" "--lib-prefix" "mb_" "--lib-shared-rt" "--file" sp "--out-obj" op) ""))
+         (fdes (if (and (fx= (at c1 0) 0) (sh/file-p op))
+                 (let* ((b (read-file op)) (sho (u64 b 40)) (shn (u16 b 60)) (strx (u16 b 62))
+                        (str-off (u64 b (fx+ sho (fx+ (fx* strx 64) 24)))))
+                   (elf-eh-fde-loop b sho shn str-off 0))
+                 0)))
+    (chk (and (fx= (at c1 0) 0) (fx>= fdes 256))
+      (cat "x86-64 256-export --lib-shared-rt module emits O(F log F) .eh_frame with " (str fdes) " FDEs (>= 256)")
+      (cat "fdes=" (str fdes) " " (at c1 2)) f0)))
+
+;; Encode an unsigned little-endian `n`-byte integer as a byte string.
+(def- wr-le ((v i64) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (wr-le (fxshr v 8) (fx- n 1) (cat acc (bytes-from-tvec (u8-vec-make 1 (fxand v 255)) 0 1)))))
+
+;; Append a synthetic `SHF_COMPRESSED` debug section (on-disk `comp-sz` B, logical `ch_size = 4096`) + `SHT_RELA` at `rel-off`.
+(def- make-shf-compressed-elf ((b str) (rel-off i64) (comp-sz i64)) -> str
+  (let* ((shoff (u64 b 40)) (shnum (u16 b 60))
+         (si (elf-find-symtab b shoff shnum 0))
+         (blen (len b)) (pad (fxand (fx- 8 (fxand blen 7)) 7))
+         (comp-off (fx+ blen pad)) (rela-off (fx+ comp-off 32)) (new-shoff (fx+ rela-off 24))
+         (chdr (cat (wr-le 1 4 "") (wr-le 0 4 "") (wr-le 4096 8 "") (wr-le 8 8 "") (wr-le 0 8 "")))
+         (rela (cat (wr-le rel-off 8 "") (wr-le 1 8 "") (wr-le 0 8 "")))
+         (sh-comp (cat (wr-le 0 4 "") (wr-le 1 4 "") (wr-le 2048 8 "") (wr-le 0 8 "")
+                       (wr-le comp-off 8 "") (wr-le comp-sz 8 "") (wr-le 0 4 "") (wr-le 0 4 "")
+                       (wr-le 8 8 "") (wr-le 0 8 "")))
+         (sh-rela (cat (wr-le 0 4 "") (wr-le 4 4 "") (wr-le 0 8 "") (wr-le 0 8 "")
+                       (wr-le rela-off 8 "") (wr-le 24 8 "") (wr-le si 4 "") (wr-le shnum 4 "")
+                       (wr-le 8 8 "") (wr-le 24 8 "")))
+         (hdr (cat (sub b 0 40) (wr-le new-shoff 8 "") (sub b 48 60) (wr-le (fx+ shnum 2) 2 "") (sub b 62 blen)))
+         (orig-shs (sub b shoff (fx+ shoff (fx* shnum 64)))))
+    (cat hdr (wr-le 0 pad "") chdr rela orig-shs sh-comp sh-rela)))
+
+;; Verify `--rt-from` validates `SHF_COMPRESSED` headers & relocations against `Elf64_Chdr.ch_size`.
+(def- test-elf-shf-compressed ((alien str) (wd str) (m1-bytes str) (f0 i64)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((ok-p (cat wd "/comp_ok.o")) (oob-p (cat wd "/comp_oob.o")) (short-p (cat wd "/comp_short.o"))
+         (short-out (cat wd "/rt_comp_short.o"))
+         (_w1 (write-file ok-p (make-shf-compressed-elf m1-bytes 100 32)))
+         (_w2 (write-file oob-p (make-shf-compressed-elf m1-bytes 4092 32)))
+         (_w3 (write-file short-p (make-shf-compressed-elf m1-bytes 100 16)))
+         (r1 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "--rt-from" ok-p "--out-obj" (cat wd "/rt_comp_ok.o")) ""))
+         (r2 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "--rt-from" oob-p "--out-obj" (cat wd "/rt_comp_oob.o")) ""))
+         (r3 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "--rt-from" short-p "--out-obj" short-out) "")))
+    (->> f0
+      (chk (fx= (at r1 0) 0)
+        "accept --rt-from ELF64 SHF_COMPRESSED section with valid relocation beyond compressed sh_size (100 > 32, < ch_size 4096)"
+        (cat (at r1 1) (at r1 2)))
+      (chk (and (not (fx= (at r2 0) 0)) (s/contains (cat (at r2 1) (at r2 2)) "relocation offset out of section bounds"))
+        "reject --rt-from ELF64 SHF_COMPRESSED section with relocation straddling logical ch_size (4092+8 > 4096)"
+        (cat (at r2 1) (at r2 2)))
+      (chk (and (not (fx= (at r3 0) 0)) (s/contains (cat (at r3 1) (at r3 2)) "corrupt ELF64 SHF_COMPRESSED header")
+                (not (pairp (at (xa-try (lambda () (sys-stat short-out))) 1))))
+        "reject --rt-from ELF64 SHF_COMPRESSED section with sh_size < 24 (16 B) and leave output untouched"
+        (cat (at r3 1) (at r3 2))))))
+
+;; Run all Pillar B tests (live x86-64 exe/.so/r15 + cross Android ELF64 + Apple Mach-O64 + CLI rejections).
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((alien "build/alien")
+         (wd (sh/mktemp-dir "alien-s8a-shared"))
+         (s1 (cat wd "/m1.aln")) (s2 (cat wd "/m2.aln")) (s3 (cat wd "/m3.aln")) (hc (cat wd "/host.c"))
+         (_w1 (write-file s1 (m1-src))) (_w2 (write-file s2 (m2-src))) (_w3 (write-file s3 (m3-src))) (_w4 (write-file hc (host-c)))
+         (_p (print "=== Wave S8a Pillar B: Shared-Runtime Multi-Module Linking ==="))
+         (f1 (->> 0
+               (check-target alien wd s1 s2 s3 "x86-64-linux" nil)
+               (check-target alien wd s1 s2 s3 "aarch64-linux-android" nil)
+               (check-target alien wd s1 s2 s3 "aarch64-apple-ios" t)))
+         ;; Reusable full compact-lib runtime (no --rt-from)
+         (rt-full (cat wd "/rt_full.o"))
+         (cf (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--emit-lib-rt" "--out-obj" rt-full) ""))
+         (f2 (chk (and (fx= (at cf 0) 0) (sh/file-p rt-full))
+               "x86-64-linux: reusable --emit-lib-rt (without --rt-from) builds cleanly" (at cf 2) f1))
+         ;; --lib-tc=r15 shared-rt build
+         (r1 (cat wd "/r15_m1.o")) (r2 (cat wd "/r15_m2.o")) (r3 (cat wd "/r15_m3.o")) (rrt (cat wd "/r15_rt.o"))
+         (rc1 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--lib-tc=r15" "-O2" "--lib-prefix" "m1_" "--lib-shared-rt" "--file" s1 "--out-obj" r1) ""))
+         (rc2 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--lib-tc=r15" "-O2" "--lib-prefix" "m2_" "--lib-shared-rt" "--file" s2 "--out-obj" r2) ""))
+         (rc3 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--lib-tc=r15" "-O2" "--lib-prefix" "m3_" "--lib-shared-rt" "--file" s3 "--out-obj" r3) ""))
+         (rcr (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--lib-tc=r15" "-O2" "--emit-lib-rt" "--rt-from" (cat r1 "," r2 "," r3) "--out-obj" rrt) ""))
+         (r15-ok (and (fx= (at rc1 0) 0) (fx= (at rc2 0) 0) (fx= (at rc3 0) 0) (fx= (at rcr 0) 0)))
+         (f3 (chk r15-ok "x86-64-linux --lib-tc=r15: 3 shared-rt modules + exact-shaken rt.o build"
+               (cat (at rc1 2) (at rc2 2) (at rc3 2) (at rcr 2)) f2))
+         (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
+         (f4 (if (stringp cc)
+               (let* ((exe (cat wd "/shared_exe"))
+                      (full-exe (cat wd "/shared_full_exe"))
+                      (so (cat wd "/libshared_app.so"))
+                      (so-exe (cat wd "/shared_so_exe"))
+                      (r15-exe (cat wd "/shared_r15_exe"))
+                      (l1 (sh/exec-cmd (list cc "-O2" hc (cat wd "/m1_x86-64-linux.o") (cat wd "/m2_x86-64-linux.o")
+                                             (cat wd "/m3_x86-64-linux.o") (cat wd "/rt_x86-64-linux.o") "-lpthread" "-o" exe) ""))
+                      (e1 (if (fx= (at l1 0) 0) (sh/exec-cmd (list exe) "") (vec 1 "" (at l1 2))))
+                      (lf (sh/exec-cmd (list cc "-O2" hc (cat wd "/m1_x86-64-linux.o") (cat wd "/m2_x86-64-linux.o")
+                                             (cat wd "/m3_x86-64-linux.o") rt-full "-lpthread" "-o" full-exe) ""))
+                      (ef (if (fx= (at lf 0) 0) (sh/exec-cmd (list full-exe) "") (vec 1 "" (at lf 2))))
+                      (l2 (sh/exec-cmd (list cc "-shared" "-o" so (cat wd "/m1_x86-64-linux.o") (cat wd "/m2_x86-64-linux.o")
+                                             (cat wd "/m3_x86-64-linux.o") (cat wd "/rt_x86-64-linux.o") "-lpthread") ""))
+                      (nm-bin (sh/which "nm"))
+                      (dyn (if (and (fx= (at l2 0) 0) (stringp nm-bin)) (sh/exec-cmd (list nm-bin "-D" so) "") (vec 1 "" "")))
+                      (l3 (if (fx= (at l2 0) 0)
+                            (sh/exec-cmd (list cc "-O2" hc (cat "-L" wd) (cat "-Wl,-rpath," wd) "-lshared_app" "-lpthread" "-o" so-exe) "")
+                            (vec 1 "" (at l2 2))))
+                      (e3 (if (fx= (at l3 0) 0) (sh/exec-cmd (list so-exe) "") (vec 1 "" (at l3 2))))
+                      (l4 (if r15-ok
+                            (sh/exec-cmd (list cc "-O2" hc r1 r2 r3 rrt "-lpthread" "-o" r15-exe) "")
+                            (vec 1 "" "r15 build failed")))
+                      (e4 (if (fx= (at l4 0) 0) (sh/exec-cmd (list r15-exe) "") (vec 1 "" (at l4 2))))
+                      (m1c (cat wd "/m1_only.c"))
+                      (_wm1 (write-file m1c "extern long m1_big_check(void); int main(void){ return m1_big_check()==42 ? 0 : 1; }\n"))
+                      (ok-abi-lnk (sh/exec-cmd (list cc "-O2" m1c (cat wd "/m1_x86-64-linux.o") (cat wd "/rt_x86-64-linux.o") "-lpthread" "-o" (cat wd "/ok_abi")) ""))
+                      (bad-abi-lnk (sh/exec-cmd (list cc "-O2" m1c (cat wd "/m1_x86-64-linux.o") rrt "-lpthread" "-o" (cat wd "/bad_abi")) ""))
+                      (f3a (->> f3
+                             (chk (and (fx= (at l1 0) 0) (fx= (at e1 0) 0) (s/contains (at e1 1) "SHARED_RT_LIVE_OK"))
+                               "x86-64 live exe (lazy init + 4T heavy GC + sym/boxed globals + shutdown/re-init)" (cat (at l1 2) (at e1 1) (at e1 2)))
+                             (chk (and (fx= (at lf 0) 0) (fx= (at ef 0) 0) (s/contains (at ef 1) "SHARED_RT_LIVE_OK"))
+                               "x86-64 live exe linked against reusable full --emit-lib-rt (no --rt-from) passes" (cat (at lf 2) (at ef 1) (at ef 2)))
+                             (chk (fx= (at l2 0) 0) "x86-64 cc -shared .so links cleanly" (at l2 2))))
+                      (f3b (if (stringp nm-bin)
+                             (chk (and (fx= (at l2 0) 0) (fx= (at dyn 0) 0) (not (s/contains (at dyn 1) " rt_")))
+                               "x86-64 .so .dynsym has 0 leaked rt_* symbols (nm -D verified)" (cat (at dyn 1) (at dyn 2)) f3a)
+                             (progn (print "  [SKIP] x86-64 .so .dynsym check: nm not found") f3a))))
+                 (->> f3b
+                   (chk (and (fx= (at l3 0) 0) (fx= (at e3 0) 0) (s/contains (at e3 1) "SHARED_RT_LIVE_OK"))
+                     "x86-64 live .so host executes all 3 modules + heavy GC + shutdown/re-init" (cat (at l3 2) (at e3 1) (at e3 2)))
+                   (chk (and (fx= (at l4 0) 0) (fx= (at e4 0) 0) (s/contains (at e4 1) "SHARED_RT_LIVE_OK"))
+                     "x86-64 --lib-tc=r15 live shared-rt host passes" (cat (at l4 2) (at e4 1) (at e4 2)))
+                   (chk (and (fx= (at ok-abi-lnk 0) 0) (not (fx= (at bad-abi-lnk 0) 0))
+                             (s/contains (at bad-abi-lnk 2) "rt_lib_shared_enter_x64_linux_gs"))
+                     "linker accepts matched %gs m1-only control and rejects %gs module vs --lib-tc=r15 alien_rt.o on rt_lib_shared_enter_x64_linux_gs"
+                     (cat (at ok-abi-lnk 2) (at bad-abi-lnk 2)))
+                   (test-shared-leaf-init alien cc wd)
+                   (test-shared-init-detach-pin alien cc wd)
+                   (test-shared-init-cross-thread alien cc wd)
+                   (test-shared-rt-o1-disasm (cat wd "/rt_x86-64-linux.o"))
+                   (test-shared-init-gc-after-completed alien cc wd)
+                   (test-shared-init-cancel-and-park alien cc wd)
+                   (chk (let* ((ios-rt (read-file (cat wd "/rt_aarch64-apple-ios.o")))
+                               (ios-m1 (read-file (cat wd "/m1_aarch64-apple-ios.o")))
+                               (ios-m3 (read-file (cat wd "/m3_aarch64-apple-ios.o")))
+                               (ios-g (cat wd "/m1_ios_g.o"))
+                               (ig (sh/exec-cmd (list alien "--target" "aarch64-apple-ios" "--lib" "-O2" "-g" "--lib-prefix" "m1_" "--lib-shared-rt" "--file" s1 "--out-obj" ios-g) ""))
+                               (ios-m1g (if (fx= (at ig 0) 0) (read-file ios-g) "")))
+                          (and (s/contains ios-rt "_pthread_setcancelstate") (s/contains ios-rt "_pthread_cond_wait")
+                               (s/contains ios-rt "_pthread_cond_signal") (s/contains ios-rt "rt_lib_init_park_eh_personality")
+                               (not (s/contains ios-rt "_pipe")) (not (s/contains ios-rt "_kqueue"))
+                               (not (s/contains ios-rt "_poll")) (not (s/contains ios-rt "_pthread_cond_timedwait"))
+                               (s/contains ios-rt "__eh_frame") (s/contains ios-m1 "__eh_frame")
+                               (s/contains ios-rt "zPR") (s/contains ios-m1 "zPR")
+                               (s/contains ios-m1 "l_xa_lib_export_eh_pers") (s/contains ios-m1 "_rt_lib_export_eh_personality")
+                               ;; Leaf-promoted shared-rt Mach-O m3 carries BOTH __ALIEN,__leaf AND __TEXT,__eh_frame zPR personality on its slow trampoline.
+                               (s/contains ios-m3 "__leaf") (s/contains ios-m3 "__eh_frame") (s/contains ios-m3 "zPR")
+                               (s/contains ios-m3 "l_xa_lib_export_eh_pers") (s/contains ios-m3 "l_xa_eh_")
+                               (s/contains ios-rt (bytes-u32 4177527777)) (s/contains ios-rt (bytes-u32 4181722080))
+                               (fx= (at ig 0) 0) (s/contains ios-m1g "__eh_frame") (s/contains ios-m1g "__DWARF") (s/contains ios-m1g "zPR")))
+                     "aarch64-apple-ios m1.o (non-debug & -g) + leaf m3.o (__leaf+__eh_frame zPR) + rt.o emit zPR personalities + zero-FD pthread_cond_wait + [sp] desc spill"
+                     "unexpected pthread_cond_wait/__eh_frame/zPR in aarch64-apple-ios objects")
+                   (chk (let* ((and-rt (read-file (cat wd "/rt_aarch64-linux-android.o")))
+                               (and-m1 (read-file (cat wd "/m1_aarch64-linux-android.o")))
+                               (and-g (cat wd "/m1_and_g.o"))
+                               (ag (sh/exec-cmd (list alien "--target" "aarch64-linux-android" "--lib" "-O2" "-g" "--lib-prefix" "m1_" "--lib-shared-rt" "--file" s1 "--out-obj" and-g) ""))
+                               (and-m1g (if (fx= (at ag 0) 0) (read-file and-g) "")))
+                          (and (s/contains and-rt "rt_lib_init_park_locked") (s/contains and-rt "rt_lib_init_unpin_wait_locked")
+                               (not (s/contains and-rt "pthread_setcancelstate"))
+                               (s/contains and-m1 ".eh_frame") (s/contains and-m1 "zPR") (s/contains and-m1 "rt_lib_export_eh_personality")
+                               (s/contains and-rt "rt_lib_export_eh_personality")
+                               (s/contains and-rt (bytes-u32 4177527777)) (s/contains and-rt (bytes-u32 4181722080))
+                               (fx= (at ag 0) 0) (s/contains and-m1g ".eh_frame") (s/contains and-m1g ".debug_info") (s/contains and-m1g "zPR")))
+                     "aarch64-linux-android m1.o (non-debug & -g) + rt.o emit zPR export personality, pin rt_lib_tc_count across futex wait, and spill desc to [sp] across init blr"
+                     "missing android zPR export personality or waiter pin helpers")
+                   (skip-note "aarch64-linux-android live paused-waiter exec: Android/qemu-aarch64 runtime not found")
+                   (skip-note "aarch64-apple-ios live waiter-cancel exec: Darwin host runtime not found")))
+               (progn (print "  [SKIP] live x86-64 shared-rt link/exec: no cc/gcc/clang found") f3)))
+         ;; Optional AArch64 live link + qemu-aarch64 check (reports [SKIP] when tools absent)
+         (a64-cc (sh/which "aarch64-linux-gnu-gcc"))
+         (a64-q (sh/which "qemu-aarch64"))
+         (f4b (if (and (stringp a64-cc) (stringp a64-q))
+                (let* ((a1 (cat wd "/m1_a64l.o")) (a2 (cat wd "/m2_a64l.o")) (a3 (cat wd "/m3_a64l.o")) (art (cat wd "/rt_a64l.o"))
+                       (aexe (cat wd "/a64_exe"))
+                       (ac1 (sh/exec-cmd (list alien "--target" "aarch64-linux" "--lib" "-O2" "--lib-prefix" "m1_" "--lib-shared-rt" "--file" s1 "--out-obj" a1) ""))
+                       (ac2 (sh/exec-cmd (list alien "--target" "aarch64-linux" "--lib" "-O2" "--lib-prefix" "m2_" "--lib-shared-rt" "--file" s2 "--out-obj" a2) ""))
+                       (ac3 (sh/exec-cmd (list alien "--target" "aarch64-linux" "--lib" "-O2" "--lib-prefix" "m3_" "--lib-shared-rt" "--file" s3 "--out-obj" a3) ""))
+                       (acr (sh/exec-cmd (list alien "--target" "aarch64-linux" "--lib" "-O2" "--emit-lib-rt" "--rt-from" (cat a1 "," a2 "," a3) "--out-obj" art) ""))
+                       (al (if (and (fx= (at ac1 0) 0) (fx= (at ac2 0) 0) (fx= (at ac3 0) 0) (fx= (at acr 0) 0))
+                             (sh/exec-cmd (list a64-cc "-O2" "-static" hc a1 a2 a3 art "-lpthread" "-o" aexe) "")
+                             (vec 1 "" "a64 build failed")))
+                       (ae (if (fx= (at al 0) 0) (sh/exec-cmd (list a64-q aexe) "") (vec 1 "" (at al 2)))))
+                  (chk (and (fx= (at al 0) 0) (fx= (at ae 0) 0) (s/contains (at ae 1) "SHARED_RT_LIVE_OK"))
+                    "aarch64-linux live qemu-aarch64 shared-rt host passes" (cat (at al 2) (at ae 1) (at ae 2)) f4))
+                (progn (print "  [SKIP] aarch64-linux live shared-rt link/exec: aarch64-linux-gnu-gcc or qemu-aarch64 not found") f4)))
+         ;; Fail-closed CLI, ABI-mismatch, empty --rt-from, cross-arch, and corrupt ELF/Mach-O rejections
+         (bad-elf (cat wd "/corrupt_elf.o"))
+         (bad-sh0 (cat wd "/corrupt_shnum0.o"))
+         (bad-shw (cat wd "/corrupt_shwrap.o"))
+         (bad-shoff0 (cat wd "/corrupt_shoff0.o"))
+         (bad-entsz (cat wd "/corrupt_entsz48.o"))
+         (bad-nosym (cat wd "/corrupt_nosymtab.o"))
+         (bad-symsz0 (cat wd "/corrupt_symsz0.o"))
+         (bad-eiver (cat wd "/corrupt_eiver0.o"))
+         (bad-ever (cat wd "/corrupt_ever0.o"))
+         (bad-strnul (cat wd "/corrupt_strnul.o"))
+         (bad-reloob (cat wd "/corrupt_reloob.o"))
+         (bad-relunk (cat wd "/corrupt_relunk.o"))
+         (bad-ttrunc (cat wd "/corrupt_ttrunc.o"))
+         (bad-unrel-trunc (cat wd "/corrupt_unrel_trunc.o"))
+         (unrel-trunc-out (cat wd "/bad9ut_out.o"))
+         (bad-shndx-oob (cat wd "/corrupt_shndx_oob.o"))
+         (shndx-oob-out (cat wd "/bad9shoob_out.o"))
+         (bad-shndx-xidx (cat wd "/corrupt_shndx_xidx.o"))
+         (shndx-xidx-out (cat wd "/bad9shxidx_out.o"))
+         (bad-sym0 (cat wd "/corrupt_sym0.o"))
+         (sym0-out (cat wd "/bad9sym0_out.o"))
+         (bad-dbg-cli-out (cat wd "/bad3g_cli.o"))
+         (bad-dbg-drv-out (cat wd "/bad3g_drv.o"))
+         (m1-a64-lin (cat wd "/m1_a64_lin_abi.o"))
+         (rt-a64-lin-re (cat wd "/rt_a64_lin_reusable.o"))
+         (rt-a64-and-re (cat wd "/rt_a64_and_reusable.o"))
+         (bad-a64-and2lin (cat wd "/bad_a64_and2lin.o"))
+         (bad-a64-lin2and (cat wd "/bad_a64_lin2and.o"))
+         (m1-x64-and (cat wd "/m1_x64_and_abi.o"))
+         (rt-x64-and-ok (cat wd "/rt_x64_and_ok.o"))
+         (rt-x64-and-re (cat wd "/rt_x64_and_reusable.o"))
+         (rt-x64-r15-re (cat wd "/rt_x64_r15_reusable.o"))
+         (bad-x64-r152and (cat wd "/bad_x64_r152and.o"))
+         (bad-x64-and2r15 (cat wd "/bad_x64_and2r15.o"))
+         (_wa64l (sh/exec-cmd (list alien "--target" "aarch64-linux" "--lib" "-O2" "--lib-prefix" "m1_" "--lib-shared-rt" "--file" s1 "--out-obj" m1-a64-lin) ""))
+         (_wa64rl (sh/exec-cmd (list alien "--target" "aarch64-linux" "--lib" "-O2" "--emit-lib-rt" "--out-obj" rt-a64-lin-re) ""))
+         (_wa64ra (sh/exec-cmd (list alien "--target" "aarch64-linux-android" "--lib" "-O2" "--emit-lib-rt" "--out-obj" rt-a64-and-re) ""))
+         (_wx64a (sh/exec-cmd (list alien "--target" "x86-64-linux-android" "--lib" "-O2" "--lib-prefix" "m1_" "--lib-shared-rt" "--file" s1 "--out-obj" m1-x64-and) ""))
+         (_wx64ao (sh/exec-cmd (list alien "--target" "x86-64-linux-android" "--lib" "-O2" "--emit-lib-rt" "--rt-from" m1-x64-and "--out-obj" rt-x64-and-ok) ""))
+         (_wx64ra (sh/exec-cmd (list alien "--target" "x86-64-linux-android" "--lib" "-O2" "--emit-lib-rt" "--out-obj" rt-x64-and-re) ""))
+         (_wx64rr (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--lib-tc=r15" "-O2" "--emit-lib-rt" "--out-obj" rt-x64-r15-re) ""))
+         (bad-jit-src (cat wd "/bad_jit.aln"))
+         (_wbadj (write-file bad-jit-src "(def jf () -> i64 !jit (xa-jit-call (list '(def f () 1)) 'f nil))\n(export-c \"jf_c\" jf () -> i64)\n"))
+         (bad-rtext-src (cat wd "/bad_rtext.aln"))
+         (_wbadrte (write-file bad-rtext-src "(extern-c host-rt \"rt_lib_shared_init_mod\" () -> i64)\n(def f () -> i64 (host-rt))\n(export-c \"f_c\" f () -> i64)\n"))
+         (bad-rtexp-src (cat wd "/bad_rtexp.aln"))
+         (_wbadrtx (write-file bad-rtexp-src "(def f () -> i64 1)\n(export-c \"rt_user_collision\" f () -> i64)\n"))
+         (bad-host-src (cat wd "/bad_host.aln"))
+         (_wbadh (write-file bad-host-src "(def f () -> i64 1)\n(export-c \"pthread_self\" f () -> i64)\n"))
+         (bad-mmap-src (cat wd "/bad_mmap.aln"))
+         (_wbadmm (write-file bad-mmap-src "(def f () -> i64 1)\n(export-c \"mmap\" f () -> i64)\n"))
+         (bad-man (cat wd "/dummy.manifest"))
+         (bad-mo (cat wd "/corrupt_macho.o"))
+         (bad-mo-nc (cat wd "/corrupt_macho_ncmds.o"))
+         (bad-mo-nosym (cat wd "/corrupt_macho_nolcsym.o"))
+         (bad-mo-a64e (cat wd "/corrupt_macho_arm64e.o"))
+         (bad-mo-roob (cat wd "/corrupt_macho_reloob.o"))
+         (bad-mo-rlen (cat wd "/corrupt_macho_rlen0.o"))
+         (bad-mo-ttrunc (cat wd "/corrupt_macho_ttrunc.o"))
+         (bad-mo-lsec (cat wd "/corrupt_macho_lsec.o"))
+         (bad-mo-noplat (cat wd "/corrupt_macho_noplat.o"))
+         (bad-mo-addend (cat wd "/corrupt_macho_addend.o"))
+         (bad-mo-pcrel (cat wd "/corrupt_macho_pcrel.o"))
+         (bad-mo-subtr (cat wd "/corrupt_macho_subtr.o"))
+         (bad-mo-subtr-loc (cat wd "/corrupt_macho_subtr_loc.o"))
+         (bad-mo-strnul (cat wd "/corrupt_macho_strnul.o"))
+         (bad-mo-undf-sect (cat wd "/corrupt_macho_undf_sect.o"))
+         (bad-mo-comm-first (cat wd "/corrupt_macho_comm_first.o"))
+         (bad-mo-comm-second (cat wd "/corrupt_macho_comm_second.o"))
+         (bad-mo-cmdalign (cat wd "/corrupt_macho_cmdalign.o"))
+         (bad-mo-segsz (cat wd "/corrupt_macho_segsz.o"))
+         (bad-mo-misal (cat wd "/corrupt_macho_misal.o"))
+         (bad-mo-indr (cat wd "/corrupt_macho_indr.o"))
+         (bad-mo-indr-wrap (cat wd "/corrupt_macho_indr_wrap.o"))
+         (bad-a64-misal (cat wd "/corrupt_a64_misal.o"))
+         (bad-fifo (cat wd "/corrupt_fifo.o"))
+         (mo-strnul-out (cat wd "/bad9sn_out.o"))
+         (mo-undf-sect-out (cat wd "/bad9mous_out.o"))
+         (mo-comm-first-out (cat wd "/bad9mocf_out.o"))
+         (mo-comm-second-out (cat wd "/bad9mocs_out.o"))
+         (mo-cmdalign-out (cat wd "/bad9moca_out.o"))
+         (mo-segsz-out (cat wd "/bad9moss_out.o"))
+         (mo-misal-out (cat wd "/bad9moma_out.o"))
+         (mo-indr-out (cat wd "/bad9moin_out.o"))
+         (mo-indr-wrap-out (cat wd "/bad9moiw_out.o"))
+         (a64-misal-out (cat wd "/bad9a64ma_out.o"))
+         (_mkf (sh/exec-cmd (list "mkfifo" bad-fifo) ""))
+         (m1-bytes (read-file (cat wd "/m1_x86-64-linux.o")))
+         (mo-bytes (read-file (cat wd "/m1_aarch64-apple-ios.o")))
+         (m1-sho (u64 m1-bytes 40))
+         (m1-si (elf-find-symtab m1-bytes m1-sho (u16 m1-bytes 60) 0))
+         (m1-st (fx+ (fx+ m1-sho (fx* m1-si 64)) 4))
+         (m1-ssz (fx+ (fx+ m1-sho (fx* m1-si 64)) 32))
+         (m1-eo (fx+ (fx+ m1-sho (fx* m1-si 64)) 56))
+         (m1-strh (fx+ m1-sho (fx* (u32 m1-bytes (fx+ (fx+ m1-sho (fx* m1-si 64)) 40)) 64)))
+         (m1-strlast (fx- (fx+ (u64 m1-bytes (fx+ m1-strh 24)) (u64 m1-bytes (fx+ m1-strh 32))) 1))
+         (m1-rh (elf-find-rela m1-bytes m1-sho (u16 m1-bytes 60) 0))
+         (m1-roff (u64 m1-bytes (fx+ m1-rh 24)))
+         (m1-tsz (u64 m1-bytes (fx+ (fx+ m1-sho (fx* (u32 m1-bytes (fx+ m1-rh 44)) 64)) 32)))
+         (mo-lc (macho-find-symtab mo-bytes 32 (u32 mo-bytes 16) (len mo-bytes)))
+         (mo-strlast (fx- (fx+ (u32 mo-bytes (fx+ mo-lc 16)) (u32 mo-bytes (fx+ mo-lc 20))) 1))
+         (_wmosn (write-file bad-mo-strnul (cat (sub mo-bytes 0 mo-strlast) "X" (sub mo-bytes (fx+ mo-strlast 1) (len mo-bytes)))))
+         (mo-nsect-rt (macho-find-undf-rt-nsect mo-bytes (u32 mo-bytes 160) (u32 mo-bytes 164)
+                        (u32 mo-bytes (fx+ mo-lc 8)) (u32 mo-bytes (fx+ mo-lc 16))
+                        (fx+ (u32 mo-bytes (fx+ mo-lc 16)) (u32 mo-bytes (fx+ mo-lc 20)))))
+         (_wmous (write-file bad-mo-undf-sect
+                   (cat (sub mo-bytes 0 mo-nsect-rt) (sub (bytes-u32 1) 0 1) (sub mo-bytes (fx+ mo-nsect-rt 1) (len mo-bytes)))))
+         (mo-rt-e (fx- mo-nsect-rt 5))
+         (mo-rt-rec (sub mo-bytes mo-rt-e (fx+ mo-rt-e 16)))
+         (mo-rt-comm (cat (sub mo-rt-rec 0 8) (bytes-u32 8) (bytes-u32 0)))
+         (mo-nsyms (u32 mo-bytes (fx+ mo-lc 12)))
+         (mo-soff (u32 mo-bytes (fx+ mo-lc 8)))
+         (mo-stroff (u32 mo-bytes (fx+ mo-lc 16)))
+         (mo-sym-end (fx+ mo-soff (fx* mo-nsyms 16)))
+         ;; Order 1: common _rt_* record appears first (replaces referenced _rt_* record in place with n_value=8).
+         (_wmocf (write-file bad-mo-comm-first
+                   (cat (sub mo-bytes 0 mo-rt-e) mo-rt-comm (sub mo-bytes (fx+ mo-rt-e 16) (len mo-bytes)))))
+         ;; Order 2: valid undef _rt_* record appears first, followed by duplicate-n_strx common _rt_* appended to symtab.
+         (_wmocs (write-file bad-mo-comm-second
+                   (let* ((b1 (cat (sub mo-bytes 0 (fx+ mo-lc 12)) (bytes-u32 (fx+ mo-nsyms 1))
+                                   (bytes-u32 (if (fx>= mo-stroff mo-sym-end) (fx+ mo-stroff 16) mo-stroff))
+                                   (sub mo-bytes (fx+ mo-lc 20) mo-sym-end) mo-rt-comm
+                                   (sub mo-bytes mo-sym-end (len mo-bytes)))))
+                     b1)))
+         ;; Unaligned Mach-O64 load command: append 12-byte generic command (0x99, cmdsize=12) with matching ncmds+1 & sizeofcmds+12.
+         (_wmoca (write-file bad-mo-cmdalign
+                   (let ((nc (u32 mo-bytes 16)) (szc (u32 mo-bytes 20)))
+                     (cat (sub mo-bytes 0 16) (bytes-u32 (fx+ nc 1)) (bytes-u32 (fx+ szc 12))
+                          (sub mo-bytes 24 (fx+ 32 szc)) (bytes-u32 153) (bytes-u32 12) (bytes-u32 0)
+                          (sub mo-bytes (fx+ 32 szc) (len mo-bytes))))))
+         ;; Trailing 8-byte padding inside LC_SEGMENT_64 (cmdsize = 72 + 80*nsects + 8, matching sizeofcmds = 184).
+         (_wmoss (write-file bad-mo-segsz
+                   (let* ((szc (u32 mo-bytes 20))
+                          (bv-off (macho-find-cmd mo-bytes 32 (u32 mo-bytes 16) (len mo-bytes) 50))
+                          (z8 (cat (bytes-u32 0) (bytes-u32 0)))
+                          (mh (cat (sub mo-bytes 0 16) (bytes-u32 2) (bytes-u32 184) (sub mo-bytes 24 32)))
+                          (seg (cat (bytes-u32 25) (bytes-u32 160) (sub mo-bytes 40 96) (bytes-u32 1) (bytes-u32 0)
+                                    (sub mo-bytes 104 184) z8))
+                          (bv (sub mo-bytes bv-off (fx+ bv-off 24))))
+                     (cat mh seg bv (sub mo-bytes (fx+ 32 szc) (len mo-bytes))))))
+         ;; Misaligned ARM64 Mach-O instruction relocation (r_address = 1, in-bounds of __text; pair-aware if ADDEND).
+         (_wmoma (write-file bad-mo-misal
+                   (let* ((rt0 (u32 mo-bytes 160)) (rty0 (fxand (fxshr (u32 mo-bytes (fx+ rt0 4)) 28) 15)))
+                     (if (fx= rty0 10)
+                       (cat (sub mo-bytes 0 rt0) (bytes-u32 1) (sub mo-bytes (fx+ rt0 4) (fx+ rt0 8))
+                            (bytes-u32 1) (sub mo-bytes (fx+ rt0 12) (len mo-bytes)))
+                       (cat (sub mo-bytes 0 rt0) (bytes-u32 1) (sub mo-bytes (fx+ rt0 4) (len mo-bytes)))))))
+         ;; Corrupt Mach-O N_INDR symbol (n_type = 10, n_sect = 0, n_value = str_sz + 16 out-of-bounds).
+         (_wmoin (write-file bad-mo-indr
+                   (let* ((ssz (u32 mo-bytes (fx+ mo-lc 20)))
+                          (indr-rec (cat (bytes-u32 0) (sub (bytes-u32 10) 0 1) (sub (bytes-u32 0) 0 1)
+                                         (sub (bytes-u32 0) 0 2) (bytes-u32 (fx+ ssz 16)) (bytes-u32 0))))
+                     (cat (sub mo-bytes 0 (fx+ mo-lc 12)) (bytes-u32 (fx+ mo-nsyms 1))
+                          (bytes-u32 (if (fx>= mo-stroff mo-sym-end) (fx+ mo-stroff 16) mo-stroff))
+                          (sub mo-bytes (fx+ mo-lc 20) mo-sym-end) indr-rec
+                          (sub mo-bytes mo-sym-end (len mo-bytes))))))
+         ;; Corrupt Mach-O N_INDR symbol with n_value = 2^60 - 1 (fixnum-add wraparound test).
+         (_wmoiw (write-file bad-mo-indr-wrap
+                   (let ((indr-rec (cat (bytes-u32 0) (sub (bytes-u32 10) 0 1) (sub (bytes-u32 0) 0 1)
+                                        (sub (bytes-u32 0) 0 2) (bytes-u32 4294967295) (bytes-u32 268435455))))
+                     (cat (sub mo-bytes 0 (fx+ mo-lc 12)) (bytes-u32 (fx+ mo-nsyms 1))
+                          (bytes-u32 (if (fx>= mo-stroff mo-sym-end) (fx+ mo-stroff 16) mo-stroff))
+                          (sub mo-bytes (fx+ mo-lc 20) mo-sym-end) indr-rec
+                          (sub mo-bytes mo-sym-end (len mo-bytes))))))
+         ;; Misaligned ELF64 AArch64 instruction relocation (r_offset = 1 in .rela.text).
+         (_wa64ma (write-file bad-a64-misal
+                    (let* ((ab (read-file (cat wd "/m1_aarch64-linux-android.o")))
+                           (ash (u64 ab 40)) (arh (elf-find-rela ab ash (u16 ab 60) 0))
+                           (aroff (u64 ab (fx+ arh 24))))
+                      (cat (sub ab 0 aroff) (bytes-u32 1) (bytes-u32 0) (sub ab (fx+ aroff 8) (len ab))))))
+         (mo-bv (macho-find-cmd mo-bytes 32 (u32 mo-bytes 16) (len mo-bytes) 50))
+         (mo-trel (u32 mo-bytes 160))
+         (mo-tnrel (u32 mo-bytes 164))
+         (mo-tlast (fx+ mo-trel (fx* (fx- mo-tnrel 1) 8)))
+         (mo-tsz (u64 mo-bytes 144))
+         (nul7 (sub m1-bytes 8 15))
+         (nul8 (sub m1-bytes 8 16))
+         (b1 (sub m1-bytes 5 6))
+         (b2 (sub m1-bytes 4 5))
+         (_wbad1 (write-file bad-elf (sub m1-bytes 0 32)))
+         (_wbad1b (write-file bad-sh0 (cat (sub m1-bytes 0 60) (sub m1-bytes 8 10) (sub m1-bytes 62 (len m1-bytes)))))
+         (_wbad1c (write-file bad-shw
+                    (cat (sub m1-bytes 0 60) (sub m1-bytes 8 10) (sub m1-bytes 62 (fx+ m1-sho 32))
+                         nul7 b2 (sub m1-bytes (fx+ m1-sho 40) (len m1-bytes)))))
+         (_wbad1d (write-file bad-shoff0
+                    (cat (sub m1-bytes 0 40) nul8 (sub m1-bytes 48 60) b1 (sub m1-bytes 8 9) (sub m1-bytes 62 (len m1-bytes)))))
+         (_wbad1e (write-file bad-entsz
+                    (cat (sub m1-bytes 0 m1-eo) "0" nul7 (sub m1-bytes (fx+ m1-eo 8) (len m1-bytes)))))
+         (_wbad1f (write-file bad-nosym
+                    (cat (sub m1-bytes 0 m1-st) b1 (sub m1-bytes (fx+ m1-st 1) (len m1-bytes)))))
+         (_wbad1g (write-file bad-symsz0
+                    (cat (sub m1-bytes 0 m1-ssz) nul8 (sub m1-bytes (fx+ m1-ssz 8) (len m1-bytes)))))
+         (_wbad1h (write-file bad-eiver
+                    (cat (sub m1-bytes 0 6) (sub m1-bytes 8 9) (sub m1-bytes 7 (len m1-bytes)))))
+         (_wbad1i (write-file bad-ever
+                    (cat (sub m1-bytes 0 20) (sub m1-bytes 8 12) (sub m1-bytes 24 (len m1-bytes)))))
+         (_wbad1j (write-file bad-strnul
+                    (cat (sub m1-bytes 0 m1-strlast) "X" (sub m1-bytes (fx+ m1-strlast 1) (len m1-bytes)))))
+         (_wbad1k (write-file bad-reloob
+                    (cat (sub m1-bytes 0 m1-roff) (bytes-u32 (fx- m1-tsz 3)) (sub m1-bytes 8 12) (sub m1-bytes (fx+ m1-roff 8) (len m1-bytes)))))
+         (_wbad1u (write-file bad-relunk
+                    (cat (sub m1-bytes 0 (fx+ m1-roff 8)) (bytes-u32 255) (sub m1-bytes (fx+ m1-roff 12) (len m1-bytes)))))
+         (_wbad1t (write-file bad-ttrunc
+                    (let ((tsh (fx+ m1-sho (fx* (u32 m1-bytes (fx+ m1-rh 44)) 64))))
+                      (cat (sub m1-bytes 0 (fx+ tsh 32)) (bytes-u32 (fx+ (len m1-bytes) 4096)) (sub m1-bytes 8 12)
+                           (sub m1-bytes (fx+ tsh 40) (len m1-bytes))))))
+         (_wbad1ut (write-file bad-unrel-trunc
+                    (let ((ush (fx+ m1-sho (fx* (u16 m1-bytes 62) 64))))
+                      (cat (sub m1-bytes 0 (fx+ ush 32)) (bytes-u32 (fx+ (len m1-bytes) 4096)) (sub m1-bytes 8 12)
+                           (sub m1-bytes (fx+ ush 40) (len m1-bytes))))))
+         (m1-symoff (u64 m1-bytes (fx+ (fx+ m1-sho (fx* m1-si 64)) 24)))
+         (m1-rsym0 (u32 m1-bytes (fx+ m1-roff 12)))
+         (m1-shndx0 (fx+ m1-symoff (fx+ (fx* m1-rsym0 24) 6)))
+         (_wbad1so (write-file bad-shndx-oob
+                    (cat (sub m1-bytes 0 m1-shndx0) (sub (bytes-u32 255) 0 2) (sub m1-bytes (fx+ m1-shndx0 2) (len m1-bytes)))))
+         (_wbad1sx (write-file bad-shndx-xidx
+                    (cat (sub m1-bytes 0 m1-shndx0) (sub (bytes-u32 65535) 0 2) (sub m1-bytes (fx+ m1-shndx0 2) (len m1-bytes)))))
+         ;; Corrupt ELF64 STN_UNDEF symbol 0: copy a valid undefined symbol's st_name + STB_GLOBAL (0x10) into slot 0.
+         (m1-sym0-bad (cat (sub m1-bytes (fx+ m1-symoff (fx* m1-rsym0 24)) (fx+ (fx+ m1-symoff (fx* m1-rsym0 24)) 4))
+                           (sub (bytes-u32 16) 0 1) (sub m1-bytes (fx+ m1-symoff 5) (fx+ m1-symoff 24))))
+         (_wbad1s0 (write-file bad-sym0
+                    (cat (sub m1-bytes 0 m1-symoff) m1-sym0-bad (sub m1-bytes (fx+ m1-symoff 24) (len m1-bytes)))))
+         (_wbadm (write-file bad-man (cat s1 "\n")))
+         (_wbad2 (write-file bad-mo (sub mo-bytes 0 40)))
+         (_wbad2n (write-file bad-mo-nc (cat (sub mo-bytes 0 16) (sub m1-bytes 4 5) (sub mo-bytes 17 (len mo-bytes)))))
+         (_wbad2s (write-file bad-mo-nosym (cat (sub mo-bytes 0 mo-lc) b1 (sub mo-bytes (fx+ mo-lc 1) (len mo-bytes)))))
+         (_wbad2e (write-file bad-mo-a64e (cat (sub mo-bytes 0 8) b2 (sub mo-bytes 9 (len mo-bytes)))))
+         (_wbad2r (write-file bad-mo-roob
+                    (cat (sub mo-bytes 0 mo-trel) (bytes-u32 mo-tsz) (sub mo-bytes (fx+ mo-trel 4) (len mo-bytes)))))
+         (_wbad2l (write-file bad-mo-rlen
+                    (let ((w1 (u32 mo-bytes (fx+ mo-trel 4))))
+                      (cat (sub mo-bytes 0 mo-trel) (bytes-u32 (fx- mo-tsz 1))
+                           (bytes-u32 (fxand w1 4194303999))
+                           (sub mo-bytes (fx+ mo-trel 8) (len mo-bytes))))))
+         (_wbad2t (write-file bad-mo-ttrunc
+                    (cat (sub mo-bytes 0 144) (bytes-u32 (fx+ (len mo-bytes) 4096)) (sub m1-bytes 8 12)
+                         (sub mo-bytes 152 (len mo-bytes)))))
+         (_wbad2ls (write-file bad-mo-lsec
+                     (cat (sub mo-bytes 0 (fx+ mo-trel 4)) (bytes-u32 (fxor (fxshl 2 25) 99))
+                          (sub mo-bytes (fx+ mo-trel 8) (len mo-bytes)))))
+         (_wbad2np (write-file bad-mo-noplat
+                     (cat (sub mo-bytes 0 mo-bv) (bytes-u32 9999) (sub mo-bytes (fx+ mo-bv 4) (len mo-bytes)))))
+         (_wbad2ad (write-file bad-mo-addend
+                     (cat (sub mo-bytes 0 (fx+ mo-tlast 4)) (bytes-u32 (fxor (fxshl 10 28) (fxshl 2 25)))
+                          (sub mo-bytes (fx+ mo-tlast 8) (len mo-bytes)))))
+         (_wbad2pc (write-file bad-mo-pcrel
+                     (let ((w1 (u32 mo-bytes (fx+ mo-trel 4))))
+                       (cat (sub mo-bytes 0 (fx+ mo-trel 4)) (bytes-u32 (fxxor w1 16777216))
+                            (sub mo-bytes (fx+ mo-trel 8) (len mo-bytes))))))
+         (_wbad2sb (write-file bad-mo-subtr
+                     (cat (sub mo-bytes 0 (fx+ mo-tlast 4)) (bytes-u32 (fxor (fxshl 1 28) (fxor (fxshl 1 27) (fxshl 2 25))))
+                          (sub mo-bytes (fx+ mo-tlast 8) (len mo-bytes)))))
+         (_wbad2sbl (write-file bad-mo-subtr-loc
+                      (cat (sub mo-bytes 0 mo-trel)
+                           (bytes-u32 0) (bytes-u32 (fxor (fxshl 1 28) (fxor (fxshl 2 25) 1)))
+                           (bytes-u32 0) (bytes-u32 (fxor (fxshl 1 27) (fxshl 2 25)))
+                           (sub mo-bytes (fx+ mo-trel 16) (len mo-bytes)))))
+         (f5 (->> f4b
+               (expect-fail "--lib-shared-rt without --lib"
+                 (list alien "--target" "x86-64-linux" "--lib-shared-rt" "--file" s1 "--out-obj" (cat wd "/bad1.o")) "requires --lib")
+               (expect-fail "--lib-shared-rt on executable build (no --lib/--out-obj)"
+                 (list alien "--lib-shared-rt" "--file" s1 "--bin" (cat wd "/bad1b")) "requires --lib and --out-obj")
+               (expect-fail "--emit-lib-rt without --lib"
+                 (list alien "--target" "x86-64-linux" "--emit-lib-rt" "--out-obj" (cat wd "/bad2.o")) "requires --lib")
+               (expect-fail "--lib-shared-rt + --emit-lib-rt"
+                 (list alien "--target" "x86-64-linux" "--lib" "--lib-shared-rt" "--emit-lib-rt" "--out-obj" (cat wd "/bad3.o")) "mutually exclusive")
+               (expect-fail "--emit-lib-rt + --file"
+                 (list alien "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "--file" s1 "--out-obj" (cat wd "/bad3b.o")) "does not accept --file")
+               (expect-fail "--emit-lib-rt + --aln-manifest (public CLI)"
+                 (list alien "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "--aln-manifest" bad-man "--out-obj" (cat wd "/bad3m.o")) "does not accept")
+               (expect-fail "--emit-lib-rt + --aln-manifest (direct compiler driver)"
+                 (list "build/alien-compiler" "--call" "xa-compile-air-obj-cli" "--" "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "--aln-manifest" bad-man "--out-obj" (cat wd "/bad3m2.o")) "does not accept")
+               (expect-fail "--lib-shared-rt + --acr"
+                 (list alien "--target" "x86-64-linux" "--lib" "--acr" "--lib-shared-rt" "--file" s1 "--out-obj" (cat wd "/bad3c.o")) "cannot be combined with --acr")
+               (expect-fail "--lib-shared-rt + --sandbox"
+                 (list alien "--target" "x86-64-linux" "--lib" "--sandbox" "--lib-shared-rt" "--file" s1 "--out-obj" (cat wd "/bad3d.o")) "sandbox")
+               (expect-fail "--lib-shared-rt + !jit (x86-64)"
+                 (list alien "--target" "x86-64-linux" "--lib" "--lib-shared-rt" "--file" bad-jit-src "--out-obj" (cat wd "/bad3j.o")) "capability not supported on target: jit")
+               (expect-fail "--lib-shared-rt + !jit (aarch64)"
+                 (list alien "--target" "aarch64-linux-android" "--lib" "--lib-shared-rt" "--file" bad-jit-src "--out-obj" (cat wd "/bad3ja.o")) "capability not supported on target: jit")
+               (expect-fail "--lib-shared-rt + extern-c rt_* (x86-64)"
+                 (list alien "--target" "x86-64-linux" "--lib" "--lib-shared-rt" "--file" bad-rtext-src "--out-obj" (cat wd "/bad3rtx.o")) "reserved")
+               (expect-fail "--lib-shared-rt + extern-c rt_* (aarch64)"
+                 (list alien "--target" "aarch64-linux-android" "--lib" "--lib-shared-rt" "--file" bad-rtext-src "--out-obj" (cat wd "/bad3rta.o")) "reserved")
+               (expect-fail "--lib-shared-rt + export-c rt_* (x86-64)"
+                 (list alien "--target" "x86-64-linux" "--lib" "--lib-shared-rt" "--file" bad-rtexp-src "--out-obj" (cat wd "/bad3rex.o")) "reserved")
+               (expect-fail "--lib-shared-rt + --lib-prefix rt_ (x86-64)"
+                 (list alien "--target" "x86-64-linux" "--lib" "--lib-shared-rt" "--lib-prefix" "rt_" "--file" s1 "--out-obj" (cat wd "/bad3rpx.o")) "reserved")
+               (expect-fail "--lib-shared-rt + export-c pthread_self (x86-64)"
+                 (list alien "--target" "x86-64-linux" "--lib" "-O0" "--lib-shared-rt" "--file" bad-host-src "--out-obj" (cat wd "/bad3psx.o")) "reserved")
+               (expect-fail "--lib-shared-rt + export-c pthread_self (aarch64)"
+                 (list alien "--target" "aarch64-linux-android" "--lib" "-O0" "--lib-shared-rt" "--file" bad-host-src "--out-obj" (cat wd "/bad3psa.o")) "reserved")
+               (expect-fail "--lib-shared-rt + export-c mmap (x86-64)"
+                 (list alien "--target" "x86-64-linux" "--lib" "-O0" "--lib-shared-rt" "--file" bad-mmap-src "--out-obj" (cat wd "/bad3mmx.o")) "reserved")
+               (expect-fail "--rt-from without --emit-lib-rt"
+                 (list alien "--target" "x86-64-linux" "--lib" "--rt-from" (cat wd "/m1_x86-64-linux.o") "--file" s1 "--out-obj" (cat wd "/bad4.o")) "requires --emit-lib-rt")
+               (expect-fail "--emit-lib-rt on wasm32"
+                 (list alien "--target" "wasm32-unknown-unknown" "--lib" "--emit-lib-rt" "--out-obj" (cat wd "/bad5.wasm")) "not supported")
+               (expect-fail "--rt-from ABI mismatch (%gs mod -> --lib-tc=r15 rt)"
+                 (list alien "--target" "x86-64-linux" "--lib" "--lib-tc=r15" "--emit-lib-rt" "--rt-from" (cat wd "/m1_x86-64-linux.o") "--out-obj" (cat wd "/bad6.o")) "ABI mismatch")
+               (expect-fail "--rt-from ABI mismatch (r15 mod -> %gs rt)"
+                 (list alien "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "--rt-from" r1 "--out-obj" (cat wd "/bad7.o")) "ABI mismatch")
+               (expect-fail "--rt-from cross-arch mismatch (a64 .o -> x64 rt)"
+                 (list alien "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "--rt-from" (cat wd "/m1_aarch64-linux-android.o") "--out-obj" (cat wd "/bad8.o")) "architecture mismatch")
+               (expect-fail "--rt-from AArch64 platform mismatch (Android .o -> Linux rt)"
+                 (list alien "--target" "aarch64-linux" "--lib" "--emit-lib-rt" "--rt-from" (cat wd "/m1_aarch64-linux-android.o") "--out-obj" bad-a64-and2lin) "AArch64 platform ABI mismatch")
+               (expect-fail "--rt-from AArch64 platform mismatch (Linux .o -> Android rt)"
+                 (list alien "--target" "aarch64-linux-android" "--lib" "--emit-lib-rt" "--rt-from" m1-a64-lin "--out-obj" bad-a64-lin2and) "AArch64 platform ABI mismatch")
+               (expect-fail "--rt-from x86-64 platform mismatch (Linux r15 .o -> Android x64 rt)"
+                 (list alien "--target" "x86-64-linux-android" "--lib" "--emit-lib-rt" "--rt-from" r1 "--out-obj" bad-x64-r152and) "ABI mismatch")
+               (expect-fail "--rt-from x86-64 platform mismatch (Android x64 .o -> Linux r15 rt)"
+                 (list alien "--target" "x86-64-linux" "--lib" "--lib-tc=r15" "--emit-lib-rt" "--rt-from" m1-x64-and "--out-obj" bad-x64-and2r15) "ABI mismatch")
+               (expect-fail "--rt-from corrupt ELF64 object"
+                 (list alien "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "--rt-from" bad-elf "--out-obj" (cat wd "/bad9.o")) "corrupt ELF64")
+               (expect-fail "--rt-from ELF64 e_shnum==0 with zero shdr[0].sh_size"
+                 (list alien "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "--rt-from" bad-sh0 "--out-obj" (cat wd "/bad9s.o")) "corrupt ELF64")
+               (expect-fail "--rt-from ELF64 e_shnum==0 with 2^57 wraparound shdr[0].sh_size"
+                 (list alien "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "--rt-from" bad-shw "--out-obj" (cat wd "/bad9w.o")) "corrupt ELF64")
+               (expect-fail "--emit-lib-rt + --verify-ir"
+                 (list alien "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "--verify-ir" "--out-obj" (cat wd "/bad3v.o")) "does not support --verify-ir")
+               (expect-fail "--emit-lib-rt + --mod-cache (public CLI)"
+                 (list alien "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "--mod-cache" wd "--out-obj" (cat wd "/bad3mc.o")) "does not support --mod-cache")
+               (expect-fail "--emit-lib-rt + --mod-cache (direct compiler driver)"
+                 (list "build/alien-compiler" "--call" "xa-compile-air-obj-cli" "--" "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "--mod-cache" wd "--out-obj" (cat wd "/bad3mc2.o")) "does not support --mod-cache")
+               (expect-fail "--emit-lib-rt + --emit-header (public CLI)"
+                 (list alien "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "--emit-header" (cat wd "/bad3h.h") "--out-obj" (cat wd "/bad3h.o")) "does not support --emit-header")
+               (expect-fail "--emit-lib-rt + --emit-header (direct compiler driver)"
+                 (list "build/alien-compiler" "--call" "xa-compile-air-obj-cli" "--" "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "--emit-header" (cat wd "/bad3h2.h") "--out-obj" (cat wd "/bad3h2.o")) "does not support --emit-header")
+               (expect-fail "--emit-lib-rt + -g (public CLI)"
+                 (list alien "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "-g" "--out-obj" bad-dbg-cli-out) "does not support -g")
+               (expect-fail "--emit-lib-rt + --debug-comp-dir (direct compiler driver)"
+                 (list "build/alien-compiler" "--call" "xa-compile-air-obj-cli" "--" "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "--debug-comp-dir" wd "--out-obj" bad-dbg-drv-out) "does not support -g")
+               (expect-fail "--lib-shared-rt + --leaf-twin-elf (direct compiler driver)"
+                 (list "build/alien-compiler" "--call" "xa-compile-air-obj-cli" "--" "--target" "aarch64-apple-ios" "--lib" "--lib-shared-rt" "--leaf-twin-elf" "--file" s3 "--out-obj" (cat wd "/bad3twin.o")) "does not support --leaf-twin")
+               (expect-fail "--rt-from ELF64 e_shoff==0 with e_shnum==1"
+                 (list alien "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "--rt-from" bad-shoff0 "--out-obj" (cat wd "/bad9o.o")) "corrupt ELF64")
+               (expect-fail "--rt-from ELF64 SHT_SYMTAB sh_entsize==48 (!=24)"
+                 (list alien "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "--rt-from" bad-entsz "--out-obj" (cat wd "/bad9e.o")) "corrupt ELF64")
+               (expect-fail "--rt-from ELF64 SHT_RELA with missing SHT_SYMTAB (sh_type=SHT_PROGBITS)"
+                 (list alien "--target" "x86-64-linux" "--lib" "--lib-tc=r15" "--emit-lib-rt" "--rt-from" bad-nosym "--out-obj" (cat wd "/bad9f.o")) "relocation section links invalid symtab")
+               (expect-fail "--rt-from ELF64 SHT_SYMTAB with sh_size==0"
+                 (list alien "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "--rt-from" bad-symsz0 "--out-obj" (cat wd "/bad9g.o")) "corrupt ELF64 symtab")
+               (expect-fail "--rt-from ELF64 EI_VERSION==0 (!=EV_CURRENT)"
+                 (list alien "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "--rt-from" bad-eiver "--out-obj" (cat wd "/bad9h.o")) "corrupt ELF64")
+               (expect-fail "--rt-from ELF64 e_version==0 (!=EV_CURRENT)"
+                 (list alien "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "--rt-from" bad-ever "--out-obj" (cat wd "/bad9i.o")) "corrupt ELF64")
+               (expect-fail "--rt-from ELF64 .strtab missing trailing NUL"
+                 (list alien "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "--rt-from" bad-strnul "--out-obj" (cat wd "/bad9j.o")) "corrupt ELF64 strtab")
+               (expect-fail "--rt-from ELF64 relocation r_offset straddling target section end (sh_size - width + 1)"
+                 (list alien "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "--rt-from" bad-reloob "--out-obj" (cat wd "/bad9k.o")) "relocation offset out of section bounds")
+               (expect-fail "--rt-from ELF64 unsupported relocation type (255)"
+                 (list alien "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "--rt-from" bad-relunk "--out-obj" (cat wd "/bad9u.o")) "unsupported ELF64 relocation type")
+               (expect-fail "--rt-from ELF64 relocated target section extends past EOF"
+                 (list alien "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "--rt-from" bad-ttrunc "--out-obj" (cat wd "/bad9t.o")) "corrupt ELF64")
+               (expect-fail "--rt-from ELF64 unrelocated section extends past EOF"
+                 (list alien "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "--rt-from" bad-unrel-trunc "--out-obj" unrel-trunc-out) "corrupt ELF64 section bounds")
+               (expect-fail "--rt-from ELF64 symbol st_shndx out of range (>= shnum)"
+                 (list alien "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "--rt-from" bad-shndx-oob "--out-obj" shndx-oob-out) "st_shndx out of range")
+               (expect-fail "--rt-from ELF64 symbol SHN_XINDEX rejected fail-closed"
+                 (list alien "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "--rt-from" bad-shndx-xidx "--out-obj" shndx-xidx-out) "SHN_XINDEX")
+               (expect-fail "--rt-from ELF64 non-zero STN_UNDEF symbol 0 rejected fail-closed"
+                 (list alien "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "--rt-from" bad-sym0 "--out-obj" sym0-out) "STN_UNDEF symbol 0")
+               (expect-fail "--rt-from corrupt Mach-O64 object"
+                 (list alien "--target" "aarch64-apple-ios" "--lib" "--emit-lib-rt" "--rt-from" bad-mo "--out-obj" (cat wd "/bad9b.o")) "corrupt Mach-O64")
+               (expect-fail "--rt-from Mach-O64 ncmds/sizeofcmds mismatch"
+                 (list alien "--target" "aarch64-apple-ios" "--lib" "--emit-lib-rt" "--rt-from" bad-mo-nc "--out-obj" (cat wd "/bad9n.o")) "Mach-O64")
+               (expect-fail "--rt-from Mach-O64 external relocs without LC_SYMTAB"
+                 (list alien "--target" "aarch64-apple-ios" "--lib" "--emit-lib-rt" "--rt-from" bad-mo-nosym "--out-obj" (cat wd "/bad9m.o")) "external relocation references invalid symtab")
+               (expect-fail "--rt-from Mach-O64 Apple platform mismatch (ios device .o -> ios-sim rt)"
+                 (list alien "--target" "aarch64-apple-ios-sim" "--lib" "--emit-lib-rt" "--rt-from" (cat wd "/m1_aarch64-apple-ios.o") "--out-obj" (cat wd "/bad9p.o")) "Apple platform mismatch")
+               (expect-fail "--rt-from Mach-O64 ARM64e cpusubtype mismatch"
+                 (list alien "--target" "aarch64-apple-ios" "--lib" "--emit-lib-rt" "--rt-from" bad-mo-a64e "--out-obj" (cat wd "/bad9a64e.o")) "architecture mismatch")
+               (expect-fail "--rt-from Mach-O64 relocation r_address at end of __text"
+                 (list alien "--target" "aarch64-apple-ios" "--lib" "--emit-lib-rt" "--rt-from" bad-mo-roob "--out-obj" (cat wd "/bad9roob.o")) "relocation offset out of section bounds")
+               (expect-fail "--rt-from Mach-O64 ARM64 instruction reloc with r_length=0"
+                 (list alien "--target" "aarch64-apple-ios" "--lib" "--emit-lib-rt" "--rt-from" bad-mo-rlen "--out-obj" (cat wd "/bad9rlen.o")) "corrupt Mach-O64 relocation type/length")
+               (expect-fail "--rt-from Mach-O64 relocated __text extends past EOF"
+                 (list alien "--target" "aarch64-apple-ios" "--lib" "--emit-lib-rt" "--rt-from" bad-mo-ttrunc "--out-obj" (cat wd "/bad9mt.o")) "corrupt Mach-O64 section bounds")
+               (expect-fail "--rt-from Mach-O64 local relocation references out-of-range section ordinal"
+                 (list alien "--target" "aarch64-apple-ios" "--lib" "--emit-lib-rt" "--rt-from" bad-mo-lsec "--out-obj" (cat wd "/bad9ls.o")) "local relocation references invalid section")
+               (expect-fail "--rt-from Mach-O64 missing Apple platform load command"
+                 (list alien "--target" "aarch64-apple-ios" "--lib" "--emit-lib-rt" "--rt-from" bad-mo-noplat "--out-obj" (cat wd "/bad9np.o")) "missing Apple platform load command")
+               (expect-fail "--rt-from Mach-O64 orphan ARM64_RELOC_ADDEND at end of reloc table"
+                 (list alien "--target" "aarch64-apple-ios" "--lib" "--emit-lib-rt" "--rt-from" bad-mo-addend "--out-obj" (cat wd "/bad9ad.o")) "ARM64_RELOC_ADDEND missing companion")
+               (expect-fail "--rt-from Mach-O64 ARM64 relocation with inverted r_pcrel flag"
+                 (list alien "--target" "aarch64-apple-ios" "--lib" "--emit-lib-rt" "--rt-from" bad-mo-pcrel "--out-obj" (cat wd "/bad9pc.o")) "corrupt Mach-O64 relocation type/length")
+               (expect-fail "--rt-from Mach-O64 orphan ARM64_RELOC_SUBTRACTOR at end of reloc table"
+                 (list alien "--target" "aarch64-apple-ios" "--lib" "--emit-lib-rt" "--rt-from" bad-mo-subtr "--out-obj" (cat wd "/bad9sb.o")) "RELOC_SUBTRACTOR")
+               (expect-fail "--rt-from Mach-O64 paired non-external ARM64_RELOC_SUBTRACTOR (r_extern=0)"
+                 (list alien "--target" "aarch64-apple-ios" "--lib" "--emit-lib-rt" "--rt-from" bad-mo-subtr-loc "--out-obj" (cat wd "/bad9sbl.o")) "RELOC_SUBTRACTOR")
+               (expect-fail "--rt-from Mach-O64 unterminated string table (missing trailing NUL)"
+                 (list alien "--target" "aarch64-apple-ios" "--lib" "--emit-lib-rt" "--rt-from" bad-mo-strnul "--out-obj" mo-strnul-out) "corrupt Mach-O64 symtab/strtab")
+               (expect-fail "--rt-from Mach-O64 N_UNDF|N_EXT referenced _rt_* symbol with n_sect != 0 rejected fail-closed"
+                 (list alien "--target" "aarch64-apple-ios" "--lib" "--emit-lib-rt" "--rt-from" bad-mo-undf-sect "--out-obj" mo-undf-sect-out) "N_UNDF symbol with n_sect != 0")
+               (expect-fail "--rt-from Mach-O64 common N_UNDF _rt_* symbol (first order) rejected fail-closed"
+                 (list alien "--target" "aarch64-apple-ios" "--lib" "--emit-lib-rt" "--rt-from" bad-mo-comm-first "--out-obj" mo-comm-first-out) "common N_UNDF rt_* symbol")
+               (expect-fail "--rt-from Mach-O64 common N_UNDF _rt_* symbol (after valid undef sharing n_strx) rejected fail-closed"
+                 (list alien "--target" "aarch64-apple-ios" "--lib" "--emit-lib-rt" "--rt-from" bad-mo-comm-second "--out-obj" mo-comm-second-out) "common N_UNDF rt_* symbol")
+               (expect-fail "--rt-from Mach-O64 non-8-byte-aligned load command size (cmdsize=12, matching sizeofcmds) rejected fail-closed"
+                 (list alien "--target" "aarch64-apple-ios" "--lib" "--emit-lib-rt" "--rt-from" bad-mo-cmdalign "--out-obj" mo-cmdalign-out) "corrupt Mach-O64 load command size")
+               (expect-fail "--rt-from Mach-O64 LC_SEGMENT_64 cmdsize != 72+80*nsects (160 vs 152, matching sizeofcmds) rejected fail-closed"
+                 (list alien "--target" "aarch64-apple-ios" "--lib" "--emit-lib-rt" "--rt-from" bad-mo-segsz "--out-obj" mo-segsz-out) "corrupt Mach-O64 LC_SEGMENT_64 nsects")
+               (expect-fail "--rt-from Mach-O64 misaligned ARM64 instruction relocation (r_address=1) rejected fail-closed"
+                 (list alien "--target" "aarch64-apple-ios" "--lib" "--emit-lib-rt" "--rt-from" bad-mo-misal "--out-obj" mo-misal-out) "misaligned Mach-O64 ARM64 instruction relocation")
+               (expect-fail "--rt-from Mach-O64 N_INDR symbol with out-of-bounds target n_value rejected fail-closed"
+                 (list alien "--target" "aarch64-apple-ios" "--lib" "--emit-lib-rt" "--rt-from" bad-mo-indr "--out-obj" mo-indr-out) "corrupt Mach-O64 N_INDR symbol")
+               (expect-fail "--rt-from Mach-O64 N_INDR symbol with n_value = 2^60 - 1 (fixnum wrap) rejected fail-closed"
+                 (list alien "--target" "aarch64-apple-ios" "--lib" "--emit-lib-rt" "--rt-from" bad-mo-indr-wrap "--out-obj" mo-indr-wrap-out) "corrupt Mach-O64 N_INDR symbol")
+               (expect-fail "--rt-from ELF64 misaligned AArch64 instruction relocation (r_offset=1) rejected fail-closed"
+                 (list alien "--target" "aarch64-linux-android" "--lib" "--emit-lib-rt" "--rt-from" bad-a64-misal "--out-obj" a64-misal-out) "misaligned ELF64 AArch64 instruction relocation")
+               (expect-fail "--rt-from FIFO rejected without blocking via single-FD O_NONBLOCK+fstat (timeout 3)"
+                 (list "timeout" "3" alien "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "--rt-from" bad-fifo "--out-obj" (cat wd "/bad9fifo_out.o")) "not a regular file")
+               (expect-fail "--rt-from empty path list (,,,)"
+                 (list alien "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "--rt-from" ",,," "--out-obj" (cat wd "/bad10.o")) "at least one object")
+               (expect-fail "--emit-lib-rt --out-obj aliases --rt-from (public CLI)"
+                 (list alien "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "--rt-from" (cat wd "/m1_x86-64-linux.o") "--out-obj" (cat wd "/./m1_x86-64-linux.o")) "aliases")
+               (expect-fail "--emit-lib-rt --out-obj aliases 2nd comma member in --rt-from (public CLI)"
+                 (list alien "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "--rt-from" (cat wd "/m1_x86-64-linux.o," wd "/m2_x86-64-linux.o") "--out-obj" (cat wd "/./m2_x86-64-linux.o")) "aliases")
+               (expect-fail "--emit-lib-rt --out-obj aliases --rt-from (direct compiler driver)"
+                 (list "build/alien-compiler" "--call" "xa-compile-air-obj-cli" "--" "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "--rt-from" (cat wd "/m1_x86-64-linux.o") "--out-obj" (cat wd "/./m1_x86-64-linux.o")) "aliases")))
+         (csv-out (cat wd "/m1_x86-64-linux.o,m2_x86-64-linux.o"))
+         (_wcsv (write-file csv-out "dummy"))
+         (cw0 (sh/cwd))
+         (abs-alien (cat (if (stringp cw0) cw0 ".") "/" alien))
+         (rcsv (sh/exec-cmd (list "sh" "-c" "cd \"$1\" && \"$2\" --target x86-64-linux --lib --emit-lib-rt --rt-from m1_x86-64-linux.o,m2_x86-64-linux.o --out-obj m1_x86-64-linux.o,m2_x86-64-linux.o" "_" wd abs-alien) ""))
+         (a64-rl-syms (parse-obj-syms rt-a64-lin-re nil))
+         (a64-ra-syms (parse-obj-syms rt-a64-and-re nil))
+         (x64-ra-syms (parse-obj-syms rt-x64-and-re nil))
+         (x64-rr-syms (parse-obj-syms rt-x64-r15-re nil))
+         (f5b (chk (and (fx= (at rcsv 0) 0) (s/contains (read-file csv-out) "rt_lib_shared_init_mod")
+                        (fx= (at _wx64a 0) 0) (fx= (at _wx64ao 0) 0) (fx= (at _wx64ra 0) 0) (fx= (at _wx64rr 0) 0)
+                        (not (pairp (at (xa-try (lambda () (sys-stat mo-strnul-out))) 1)))
+                        (not (pairp (at (xa-try (lambda () (sys-stat mo-undf-sect-out))) 1)))
+                        (not (pairp (at (xa-try (lambda () (sys-stat mo-comm-first-out))) 1)))
+                        (not (pairp (at (xa-try (lambda () (sys-stat mo-comm-second-out))) 1)))
+                        (not (pairp (at (xa-try (lambda () (sys-stat mo-cmdalign-out))) 1)))
+                        (not (pairp (at (xa-try (lambda () (sys-stat mo-segsz-out))) 1)))
+                        (not (pairp (at (xa-try (lambda () (sys-stat mo-misal-out))) 1)))
+                        (not (pairp (at (xa-try (lambda () (sys-stat mo-indr-out))) 1)))
+                        (not (pairp (at (xa-try (lambda () (sys-stat mo-indr-wrap-out))) 1)))
+                        (not (pairp (at (xa-try (lambda () (sys-stat a64-misal-out))) 1)))
+                        (not (pairp (at (xa-try (lambda () (sys-stat unrel-trunc-out))) 1)))
+                        (not (pairp (at (xa-try (lambda () (sys-stat shndx-oob-out))) 1)))
+                        (not (pairp (at (xa-try (lambda () (sys-stat shndx-xidx-out))) 1)))
+                        (not (pairp (at (xa-try (lambda () (sys-stat sym0-out))) 1)))
+                        (not (pairp (at (xa-try (lambda () (sys-stat bad-dbg-cli-out))) 1)))
+                        (not (pairp (at (xa-try (lambda () (sys-stat bad-dbg-drv-out))) 1)))
+                        (not (pairp (at (xa-try (lambda () (sys-stat bad-a64-and2lin))) 1)))
+                        (not (pairp (at (xa-try (lambda () (sys-stat bad-a64-lin2and))) 1)))
+                        (not (pairp (at (xa-try (lambda () (sys-stat bad-x64-r152and))) 1)))
+                        (not (pairp (at (xa-try (lambda () (sys-stat bad-x64-and2r15))) 1)))
+                        (s/contains (read-file m1-a64-lin) "rt_lib_shared_attach_tc_linux")
+                        (not (s/contains (read-file m1-a64-lin) "rt_lib_shared_attach_tc_android"))
+                        (s/contains (read-file (cat wd "/m1_aarch64-linux-android.o")) "rt_lib_shared_attach_tc_android")
+                        (has (at a64-rl-syms 0) "rt_lib_shared_attach_tc_linux")
+                        (not (has (at a64-rl-syms 0) "rt_lib_shared_attach_tc_android"))
+                        (has (at a64-ra-syms 0) "rt_lib_shared_attach_tc_android")
+                        (not (has (at a64-ra-syms 0) "rt_lib_shared_attach_tc_linux"))
+                        (has (at x64-ra-syms 0) "rt_lib_shared_enter_x64_android_r15")
+                        (not (has (at x64-ra-syms 0) "rt_lib_shared_enter_x64_linux_r15"))
+                        (has (at x64-rr-syms 0) "rt_lib_shared_enter_x64_linux_r15")
+                        (not (has (at x64-rr-syms 0) "rt_lib_shared_enter_x64_android_r15")))
+                "public CLI CSV --out-obj + all negative rejections leave output untouched + AArch64 & x86-64 Linux/Android ABI markers enforced in object symtabs and --rt-from"
+                (cat (at rcsv 1) (at rcsv 2)) f5))
+         (f5c (if (stringp cc)
+                (let ((x64-lnk-and2r15 (sh/exec-cmd (list cc "-shared" "-Wl,--no-undefined" m1-x64-and rt-x64-r15-re "-lpthread" "-o" (cat wd "/bad_lnk_a2r.so")) ""))
+                      (x64-lnk-r152and (sh/exec-cmd (list cc "-shared" "-Wl,--no-undefined" r1 rt-x64-and-re "-lpthread" "-o" (cat wd "/bad_lnk_r2a.so")) ""))
+                      (x64-lnk-r15-ok (sh/exec-cmd (list cc "-shared" "-Wl,--no-undefined" r1 rt-x64-r15-re "-lpthread" "-o" (cat wd "/ok_lnk_r15.so")) "")))
+                  (chk (and (fx= (at x64-lnk-r15-ok 0) 0)
+                            (not (fx= (at x64-lnk-and2r15 0) 0)) (s/contains (at x64-lnk-and2r15 2) "rt_lib_shared_enter_x64_android_r15")
+                            (not (fx= (at x64-lnk-r152and 0) 0)) (s/contains (at x64-lnk-r152and 2) "rt_lib_shared_enter_x64_linux_r15"))
+                    "final cc -shared -Wl,--no-undefined link accepts matched Linux r15 control and rejects Linux/Android x86-64 ABI mismatches in both directions"
+                    (cat (at x64-lnk-and2r15 2) (at x64-lnk-r152and 2) (at x64-lnk-r15-ok 2)) f5b))
+                (progn (print "  [SKIP] x86-64 Linux/Android final link ABI enforcement: cc not found") f5b)))
+         (f6 (test-large-shared-eh alien wd
+               (test-elf-shf-compressed alien wd m1-bytes
+                 (if (equal (read-file (cat wd "/m1_x86-64-linux.o")) m1-bytes)
+                   (progn (print "  [PASS] --emit-lib-rt --out-obj alias rejection preserved m1.o bytes intact") f5c)
+                   (progn (print "  [FAIL] --emit-lib-rt --out-obj alias modified m1.o bytes") (fx+ f5c 1))))))
+         (_rm (sh/rm-rf wd)))
+    (if (fx= f6 0)
+      (progn (print "=== lib_shared_rt_test: ALL PASSED ===") 0)
+      (progn (print (cat "=== lib_shared_rt_test: FAIL=" (str f6) " ===")) 1))))

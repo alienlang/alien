@@ -1224,6 +1224,9 @@
                 (let ((hslot i64 (+ (+ tc 72704) (shl hi 4))))
                   (call-void "rt_w1s_gc_scan_range_minor" hslot (+ hslot 8) ns nsz to_slot)))
               (set! hi (+ hi 1))))))
+      ;; Shared-runtime registered module globals (emitted only under `shared-rt` for `--emit-lib-rt`).
+      (impl (shared-rt (call-void "rt_w1s_gc_scan_mod_list_minor" tc ns nsz to_slot))
+        (portable (progn)))
       ;; Remembered set entries on minor GC: leaf scan keeps to_p in register, pausing only on bit-0 whole-object entries.
       (let ((rcnt i64 (tc-load remset-count))
             (rbuf i64 (tc-load remset-buf))
@@ -1405,7 +1408,10 @@
               (if (!= (and (shr hmask hi) 1) 0)
                 (let ((hslot i64 (+ (+ tc 72704) (shl hi 4))))
                   (call-void "rt_w1s_gc_scan_range_2gen" hslot (+ hslot 8) ns ne os oe to_slot is_maj)))
-              (set! hi (+ hi 1)))))))
+              (set! hi (+ hi 1))))))
+      ;; Shared-runtime registered module globals (emitted only under `shared-rt` for `--emit-lib-rt`).
+      (impl (shared-rt (call-void "rt_w1s_gc_scan_mod_list_2gen" tc ns ne os oe to_slot is_maj))
+        (portable (progn))))
    ))
 
 ;; Part 8 of the xa-air-rt-w1s-gc-arena-routines-b Alien-S routine bundle: oversized `rt_gc_run` factored via xa-air-rt-w1s-rt-gc-run-form.
