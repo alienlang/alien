@@ -7,7 +7,8 @@
   (import result :as r)
   (import lz4 :as lz4)
   (export fast-block frame frame-bound frame-range-if-smaller frame-decompress-range
-          raw-frame-span block-decompress-range block-decompress-to-u8-cap
+          raw-frame-span is-raw-blocks-frame?
+          block-decompress-range block-decompress-to-u8-cap block-decompress-into-u8!
           EncSpec make-encspec DecSpec make-decspec decspec-lim
           compress-bucket-packed decompress-bucket-packed)
 
@@ -349,10 +350,19 @@
   ;; Zero-Sub, Branchless u32-Wide (__pwf-twinned) Packed LZ4_FRAME Decoder
   ;; ---------------------------------------------------------------------------
 
-  ;; 16-byte unrolled zero-alloc copy of s[p..end) into !u8-vec dst at offset o (used for long literals & raw blocks).
+  ;; Copies s[p..end) into !u8-vec dst at offset o: AVX2 u8-vec-copy-str for bulk >= 256 B, zero-alloc u32 stores for short literals.
   (def- dec-copy-lit! ((dst !u8-vec) (o i64) (s str) (p i64) (end i64)) -> !u8-vec
     (cond
-      ((fx>= (fx- end p) 64) (u8-vec-copy-str dst o (sub s p end)))
+      ((fx>= (fx- end p) 256) (u8-vec-copy-str dst o (sub s p end)))
+      ((fx<= (fx+ p 32) end)
+       (let* (((d0 !u8-vec) (u8-vec-set-u32 dst o (bytes-u32-at s p)))
+              ((d1 !u8-vec) (u8-vec-set-u32 d0 (fx+ o 4) (bytes-u32-at s (fx+ p 4))))
+              ((d2 !u8-vec) (u8-vec-set-u32 d1 (fx+ o 8) (bytes-u32-at s (fx+ p 8))))
+              ((d3 !u8-vec) (u8-vec-set-u32 d2 (fx+ o 12) (bytes-u32-at s (fx+ p 12))))
+              ((d4 !u8-vec) (u8-vec-set-u32 d3 (fx+ o 16) (bytes-u32-at s (fx+ p 16))))
+              ((d5 !u8-vec) (u8-vec-set-u32 d4 (fx+ o 20) (bytes-u32-at s (fx+ p 20))))
+              ((d6 !u8-vec) (u8-vec-set-u32 d5 (fx+ o 24) (bytes-u32-at s (fx+ p 24)))))
+         (dec-copy-lit! (u8-vec-set-u32 d6 (fx+ o 28) (bytes-u32-at s (fx+ p 28))) (fx+ o 32) s (fx+ p 32) end)))
       ((fx<= (fx+ p 16) end)
        (let* (((d0 !u8-vec) (u8-vec-set-u32 dst o (bytes-u32-at s p)))
               ((d1 !u8-vec) (u8-vec-set-u32 d0 (fx+ o 4) (bytes-u32-at s (fx+ p 4))))
@@ -386,58 +396,38 @@
   (def- dec-span ((s str) (p i64) (end i64) (n i64) (max i64)) -> i64
     (cond ((fx> n max) -2) ((fx< n 15) (fxor (fxshl n 32) p)) (t (dec-ext s p end n max))))
 
-  ;; 100% self-tail-recursive (O(1) Wasm32 stack!) branchless u32-wide LZ4 sequence decoder (__pwf twin).
-  ;; Uses bytes-u32-at exclusively on s so LICM hoists only ONE source-length bound, with loop-invariant
-  ;; end19/floor/buf-lim kept separate from last (zero pack/unpack overhead in the inner loop).
-  ;; Keeps mstate for long matches (low==15) and u8-vec-copy-str for >=64B literals.
-  (def- dec-fast ((dst !u8-vec) (s str) (p i64) (o i64) (end19 i64) (floor i64) (buf-lim i64) (last i64)
-                  (mstate i64)) -> !u8-vec
-    (cond
-      ((not (fx= mstate 0))
-       (let* ((mrem (fxshr mstate 16)) (mdist (fxand mstate 65535)) (src (fx- o mdist))
-              ((d0 !u8-vec) (u8-vec-set-u32 dst o (u8-vec-u32-at dst src)))
-              ((d1 !u8-vec) (u8-vec-set-u32 d0 (fx+ o 4) (u8-vec-u32-at d0 (fx+ src 4))))
-              ((d2 !u8-vec) (u8-vec-set-u32 d1 (fx+ o 8) (u8-vec-u32-at d1 (fx+ src 8))))
-              ((d3 !u8-vec) (u8-vec-set-u32 d2 (fx+ o 12) (u8-vec-u32-at d2 (fx+ src 12)))))
-         (if (fx<= mrem 16)
-           (dec-fast d3 s p (fx+ o mrem) end19 floor buf-lim last 0)
-           (dec-fast d3 s p (fx+ o 16) end19 floor buf-lim last (fxor (fxshl (fx- mrem 16) 16) mdist)))))
-      ((or (fx>= p end19) (fx> o buf-lim))
-       (dec-exit dst p o (fx+ last 1)))
-      (t
-       (let* ((w0 (bytes-u32-at s p))
-              (hi (fxand (fxshr w0 4) 15))
-              (low (fxand w0 15))
-              (q0 (fx+ p 1)))
-         (if (fx= hi 15)
-           (dec-exit dst p o (fx+ last 1))
-           (let* ((r (fx+ q0 hi))
-                  (pos (fx+ o hi))
-                  (dist (fxand (bytes-u32-at s r) 65535)))
-             (cond
-               ((or (fx< dist 4) (fx> dist (fx- pos floor)))
-                (dec-exit dst p o (fx+ last 1)))
-               (t
-                (let* (((dl0 !u8-vec) (u8-vec-set-u32 dst o (bytes-u32-at s q0)))
-                       ((dl1 !u8-vec) (u8-vec-set-u32 dl0 (fx+ o 4) (bytes-u32-at s (fx+ q0 4))))
-                       ((dlit !u8-vec)
-                        (if (fx<= hi 8) dl1
-                          (let (((dl2 !u8-vec) (u8-vec-set-u32 dl1 (fx+ o 8) (bytes-u32-at s (fx+ q0 8)))))
-                            (u8-vec-set-u32 dl2 (fx+ o 12) (bytes-u32-at s (fx+ q0 12))))))
-                       (src (fx- pos dist)))
-                  (if (fx= low 15)
-                    (let* ((m (fx+ r 2)) (extra (byte s m)) (mlen (fx+ 19 extra)))
-                      (if (or (fx= extra 255) (fx> (fx+ pos mlen) buf-lim))
-                        (dec-exit dlit p o (fx+ last 1))
-                        (dec-fast dlit s (fx+ m 1) pos end19 floor buf-lim pos (fxor (fxshl mlen 16) dist))))
-                    (let* (((dm0 !u8-vec) (u8-vec-set-u32 dlit pos (u8-vec-u32-at dlit src)))
-                           ((dm1 !u8-vec) (u8-vec-set-u32 dm0 (fx+ pos 4) (u8-vec-u32-at dm0 (fx+ src 4))))
-                           ((dmatch !u8-vec)
-                            (if (fx<= low 4) dm1
-                              (let* (((dm2 !u8-vec) (u8-vec-set-u32 dm1 (fx+ pos 8) (u8-vec-u32-at dm1 (fx+ src 8))))
-                                     ((dm3 !u8-vec) (u8-vec-set-u32 dm2 (fx+ pos 12) (u8-vec-u32-at dm2 (fx+ src 12)))))
-                                (if (fx<= low 12) dm3 (u8-vec-set-u32 dm3 (fx+ pos 16) (u8-vec-u32-at dm3 (fx+ src 16))))))))
-                      (dec-fast dmatch s (fx+ r 2) (fx+ pos (fx+ low 4)) end19 floor buf-lim pos 0))))))))))))
+  ;; 100% self-tail-recursive (O(1) Wasm32 stack!) register-lean branchless u32-wide LZ4 sequence decoder (__pwf twin).
+  ;; Handles the 99.4% hot case (lit < 15, match < 19, dist >= 4) with 8 args and zero mstate branch/spills; exits
+  ;; cleanly to dec-block on extended spans (hi==15, low==15), tiny distances (dist < 4), or near-end tails.
+  (def- dec-fast ((dst !u8-vec) (s str) (p i64) (o i64) (end19 i64) (floor i64) (buf-lim i64) (last i64)) -> !u8-vec
+    (if (or (fx>= p end19) (fx> o buf-lim))
+      (dec-exit dst p o (fx+ last 1))
+      (let* ((w0 (bytes-u32-at s p))
+             (hi (fxand (fxshr w0 4) 15))
+             (low (fxand w0 15)))
+        (if (or (fx= hi 15) (fx= low 15))
+          (dec-exit dst p o (fx+ last 1))
+          (let* ((q0 (fx+ p 1))
+                 (r (fx+ q0 hi))
+                 (pos (fx+ o hi))
+                 (dist (fxand (bytes-u32-at s r) 65535)))
+            (if (or (fx< dist 4) (fx> dist (fx- pos floor)))
+              (dec-exit dst p o (fx+ last 1))
+              (let* (((dl0 !u8-vec) (u8-vec-set-u32 dst o (bytes-u32-at s q0)))
+                     ((dl1 !u8-vec) (u8-vec-set-u32 dl0 (fx+ o 4) (bytes-u32-at s (fx+ q0 4))))
+                     ((dlit !u8-vec)
+                      (if (fx<= hi 8) dl1
+                        (let (((dl2 !u8-vec) (u8-vec-set-u32 dl1 (fx+ o 8) (bytes-u32-at s (fx+ q0 8)))))
+                          (u8-vec-set-u32 dl2 (fx+ o 12) (bytes-u32-at s (fx+ q0 12))))))
+                     (src (fx- pos dist))
+                     ((dm0 !u8-vec) (u8-vec-set-u32 dlit pos (u8-vec-u32-at dlit src)))
+                     ((dm1 !u8-vec) (u8-vec-set-u32 dm0 (fx+ pos 4) (u8-vec-u32-at dm0 (fx+ src 4))))
+                     ((dmatch !u8-vec)
+                      (if (fx<= low 4) dm1
+                        (let* (((dm2 !u8-vec) (u8-vec-set-u32 dm1 (fx+ pos 8) (u8-vec-u32-at dm1 (fx+ src 8))))
+                               ((dm3 !u8-vec) (u8-vec-set-u32 dm2 (fx+ pos 12) (u8-vec-u32-at dm2 (fx+ src 12)))))
+                          (if (fx<= low 12) dm3 (u8-vec-set-u32 dm3 (fx+ pos 16) (u8-vec-u32-at dm3 (fx+ src 16))))))))
+                (dec-fast dmatch s (fx+ r 2) (fx+ pos (fx+ low 4)) end19 floor buf-lim pos))))))))
 
   ;; Byte-by-byte overlapping match copy.
   (def- dec-copy-byte! ((dst !u8-vec) (pos i64) (src i64) (rem i64)) -> !u8-vec
@@ -501,7 +491,7 @@
            (end19 (fx- end 19))
            ((d1 !u8-vec)
             (if (and (fx< p end19) (fx<= o slim))
-              (dec-fast dst s p o end19 floor slim last 0)
+              (dec-fast dst s p o end19 floor slim last)
               (dec-exit dst p o (fx+ last 1))))
            (u1 (u8-vec-len d1))
            (p1 (u8-vec-u32-at d1 (fx- u1 12)))
@@ -625,17 +615,25 @@
                       (values q n)
                       (values -1 0)))))))))))
 
-  ;; Zero-sub raw LZ4 block decompression directly into a fresh !u8-vec of capacity cap + 48 (for Parquet LZ4_RAW);
+  ;; Zero-sub raw LZ4 block decompression directly into caller-owned !u8-vec dst (requiring len(dst) >= raw + 48);
   ;; validates empty-block token and 255x LZ4 expansion bound upfront, returning empty u8-vec on any mismatch or error.
-  (def block-decompress-to-u8-cap ((s str) (p i64) (end i64) (raw i64) (cap i64)) -> !u8-vec
+  (def block-decompress-into-u8! ((s str) (p i64) (end i64) (raw i64) (dst !u8-vec)) -> !u8-vec
     (cond
-      ((or (not (range-ok? s p end)) (fx< raw 0) (fx> raw cap) (fx> cap 16777216) (fx> raw (fx* (fx- end p) 255)))
+      ((or (not (range-ok? s p end)) (fx< raw 0) (fx> raw 16777216) (fx> (fx+ raw 48) (u8-vec-len dst))
+           (fx> raw (fx* (fx- end p) 255)))
        (u8-vec-make 0 0))
       ((fx= raw 0)
-       (if (and (fx= (fx- end p) 1) (fx= (byte s p) 0)) (u8-vec-make (fx+ cap 48) 0) (u8-vec-make 0 0)))
-      (t (let* (((d1 !u8-vec) (dec-block (u8-vec-make (fx+ cap 48) 0) s p end 0 0 raw -1))
+       (if (and (fx= (fx- end p) 1) (fx= (byte s p) 0)) dst (u8-vec-make 0 0)))
+      (t (let* (((d1 !u8-vec) (dec-block dst s p end 0 0 raw -1))
                 (st (u8-vec-u32-at d1 (fx- (u8-vec-len d1) 4))))
            (if (fx= st raw) d1 (u8-vec-make 0 0))))))
+
+  ;; Zero-sub raw LZ4 block decompression directly into a fresh !u8-vec of capacity cap + 48 (for Parquet LZ4_RAW);
+  ;; validates range, empty-block token, and 255x LZ4 expansion bomb guard BEFORE allocating, returning empty u8-vec on error.
+  (def block-decompress-to-u8-cap ((s str) (p i64) (end i64) (raw i64) (cap i64)) -> !u8-vec
+    (if (or (not (range-ok? s p end)) (fx< raw 0) (fx> raw cap) (fx> cap 16777216) (fx> raw (fx* (fx- end p) 255)))
+      (u8-vec-make 0 0)
+      (block-decompress-into-u8! s p end raw (u8-vec-make (fx+ cap 48) 0))))
 
   ;; Zero-sub raw LZ4 block decompression for s[p..end) into exact raw bytes; validates empty-block token and 255x bound.
   (def block-decompress-range ((s str) (p i64) (end i64) (raw i64)) -> (r/Result str str)
@@ -651,39 +649,136 @@
              (r/Ok (bytes-from-tvec d1 0 raw))
              (lz4/block-decompress-limit (sub s p end) raw))))))
 
+  ;; O(1) scheduling hint: true when s[pos..end) starts with a standard no-checksum LZ4 frame whose first block is uncompressed.
+  (def is-raw-blocks-frame? ((s str) (pos i64) (end i64)) -> bool
+    (if (or (not (range-ok? s pos end)) (fx< (fx- end pos) 15) (not (fx= (bytes-u32-at s pos) 407708164)))
+      nil
+      (let* ((flags (byte s (fx+ pos 4)))
+             (bd (byte s (fx+ pos 5)))
+             (size? (not (fx= (fxand flags 8) 0)))
+             (bp (fx+ pos (if size? 15 7))))
+        (and (fx= (fxand flags 215) 64) (fx= (fxand bd 143) 0) (fx>= (fxand (fxshr bd 4) 7) 4)
+             (fx<= (fx+ bp 4) end) (fx>= (bytes-u32-at s bp) 2147483648)))))
+
+  ;; Scans block headers from bp to end: returns total bytes if at least 2 blocks exist and every block is uncompressed
+  ;; (bit 31 set), bounded by bmax and limit, and terminates at the 0 end mark right at end; otherwise returns -1
+  ;; (single-block uncompressed frames stay on the zero-copy raw-frame-span path).
+  (def- raw-blocks-scan ((s str) (bp i64) (end i64) (bmax i64) (limit i64) (decl i64) (acc i64) (cnt i64)) -> i64
+    (if (fx> (fx+ bp 4) end) -1
+      (let ((word (bytes-u32-at s bp)) (q (fx+ bp 4)))
+        (cond
+          ((fx= word 0) (if (and (fx>= cnt 2) (fx= q end) (or (fx< decl 0) (fx= acc decl))) acc -1))
+          ((fx< word 2147483648) -1)
+          (t (let* ((n (fxand word 2147483647)) (be (fx+ q n)))
+               (if (or (fx> n bmax) (fx> be end) (fx> n (fx- limit acc)))
+                 -1
+                 (raw-blocks-scan s be end bmax limit decl (fx+ acc n) (fx+ cnt 1)))))))))
+
+  ;; Validates whether s[pos..end) is a no-checksum, no-dict LZ4 frame composed of >= 2 uncompressed blocks,
+  ;; returning (values bp total-bytes) on match or (values -1 0) otherwise.
+  (def- raw-blocks-span ((s str) (pos i64) (end i64) (limit i64)) -> (values i64 i64)
+    (if (or (not (range-ok? s pos end)) (fx< (fx- end pos) 15) (fx< limit 0) (fx> limit 67108864)
+            (not (fx= (bytes-u32-at s pos) 407708164)))
+      (values -1 0)
+      (let* ((flags (byte s (fx+ pos 4))) (bd (byte s (fx+ pos 5))) (kind (fxand (fxshr bd 4) 7)))
+        (if (or (not (fx= (fxand flags 215) 64)) (not (fx= (fxand bd 143) 0)) (fx< kind 4))
+          (values -1 0)
+          (let* ((size? (not (fx= (fxand flags 8) 0))) (r (fx+ pos (if size? 14 6))) (bp (fx+ r 1)))
+            (if (fx> (fx+ bp 8) end) (values -1 0)
+              (let* ((hc (fxand (fxshr (bytes-xxh32 s (fx+ pos 4) r 0) 8) 255))
+                     (decl-ok (if (not size?) t
+                                (and (fx= (bytes-u32-at s (fx+ pos 10)) 0)
+                                     (fx<= (bytes-u32-at s (fx+ pos 6)) limit)))))
+                (if (or (not (fx= hc (byte s r))) (not decl-ok))
+                  (values -1 0)
+                  (let* ((bmax (fxshl 1 (fx+ 16 (fx* (fx- kind 4) 2))))
+                         (decl (if size? (bytes-u32-at s (fx+ pos 6)) -1))
+                         (tot (raw-blocks-scan s bp end bmax limit decl 0 0)))
+                    (if (fx>= tot 0) (values bp tot) (values -1 0)))))))))))
+
+  ;; Copies every uncompressed block of a validated all-raw-blocks LZ4 frame from s[bp..end) into !strbuf sb via AVX2 slices.
+  (def- copy-raw-blocks-sb! ((s str) (bp i64) (end i64) (sb !strbuf)) -> !strbuf
+    (let ((word (bytes-u32-at s bp)) (q (fx+ bp 4)))
+      (if (fx= word 0) sb
+        (let* ((n (fxand word 2147483647)) (be (fx+ q n)))
+          (copy-raw-blocks-sb! s be end (if (fx= n 0) sb (strbuf-push-slice! sb s q be)))))))
+
   ;; Zero-sub, branchless u32-wide LZ4_FRAME decoder for s[pos..end) with exact output cap limit;
-  ;; returns zero-copy sub directly on single-uncompressed-block LZ4 frames (Opus d010c248 M1!).
+  ;; returns zero-copy sub on single-uncompressed-block frames and single-pass strbuf slices on multi-block raw frames.
   (def frame-decompress-range ((s str) (pos i64) (end i64) (limit i64)) -> (r/Result str str)
     (if (not (range-ok? s pos end))
       (r/Err "arrow: LZ4 input range out of bounds")
       (bind ((rq i64) (rn i64)) (raw-frame-span s pos end limit)
         (if (fx>= rq 0)
           (r/Ok (if (fx= rn 0) "" (sub s rq (fx+ rq rn))))
-          (let* ((clen (fx- end pos))
-                 (cap-ok (and (fx>= limit 0) (fx<= limit 16777216) (fx>= clen 11) (fx<= limit (fxshl clen 6))
-                              (fast-frame? s pos end))))
-            (if (not cap-ok)
-              (lz4/frame-decompress-limit (sub s pos end) limit)
-              (let* (((d1 !u8-vec) (dec-one-at (u8-vec-make (fx+ limit 48) 0) 0 s pos end limit))
-                     (st (u8-vec-u32-at d1 (fx- (u8-vec-len d1) 4))))
-                (if (fx< st 2147483648)
-                  (r/Ok (if (fx= st 0) "" (bytes-from-tvec d1 0 st)))
-                  (lz4/frame-decompress-limit (sub s pos end) limit)))))))))
+          (bind ((rbp i64) (rtot i64)) (raw-blocks-span s pos end limit)
+            (if (fx>= rbp 0)
+              (r/Ok (if (fx= rtot 0) "" (strbuf-to-str (copy-raw-blocks-sb! s rbp end (strbuf-new rtot)))))
+              (let* ((clen (fx- end pos))
+                     (cap-ok (and (fx>= limit 0) (fx<= limit 16777216) (fx>= clen 11) (fx<= limit (fxshl clen 6))
+                                  (fast-frame? s pos end))))
+                (if (not cap-ok)
+                  (lz4/frame-decompress-limit (sub s pos end) limit)
+                  (let* (((d1 !u8-vec) (dec-one-at (u8-vec-make (fx+ limit 48) 0) 0 s pos end limit))
+                         (st (u8-vec-u32-at d1 (fx- (u8-vec-len d1) 4))))
+                    (if (fx< st 2147483648)
+                      (r/Ok (if (fx= st 0) "" (bytes-from-tvec d1 0 st)))
+                      (lz4/frame-decompress-limit (sub s pos end) limit)))))))))))
 
-  ;; Sum of safe declared output limits across a worker bucket (capped at 16 MiB; skips single-uncompressed-block frames).
-  (def- bucket-sum-dec ((xs (list DecSpec)) (acc i64)) -> i64
-    (if (null xs) acc
-      (let* ((it (car xs)) (s (decspec-src it)) (pos (decspec-pos it)) (end (decspec-end it))
-             (clen (fx- end pos)) (lim (decspec-lim it)))
+  ;; Dedicated freeze wrapper so the compiler's FBIP pass emits zero-copy rt_fbip_strbuf_to_str.
+  (def- freeze-sb ((sb !strbuf)) -> str
+    (strbuf-to-str sb))
+
+  ;; Computes exact total bytes for a pure multi-block raw-LZ4 bucket (capped at 16 MiB so worker stays inside LOS pool).
+  (def- raw-bucket-cap ((xs (list DecSpec)) (tot i64)) -> i64
+    (if (null xs) tot
+      (let* ((it (car xs)) (s (decspec-src it)) (pos (decspec-pos it)) (end (decspec-end it)) (lim (decspec-lim it)))
+        (bind ((rbp i64) (rtot i64)) (raw-blocks-span s pos end lim)
+          (if (fx>= rbp 0)
+            (let ((t2 (fx+ tot rtot)))
+              (raw-bucket-cap (cdr xs) (if (fx> t2 16777216) 16777216 t2)))
+            (raw-bucket-cap (cdr xs) tot))))))
+
+  ;; Streams a bucket of multi-block all-raw LZ4 frames directly into ONE <= 16 MiB !strbuf via AVX2 strbuf-push-slice!
+  ;; and freezes zero-copy via freeze-sb (1 slab, 1x memcpy, zero u8-vec zero-fill, zero 64 KiB sub temps, zero double copy).
+  (def- raw-packed-loop ((xs (list DecSpec)) (sb !strbuf) (cur i64) (cap i64)
+                         (acc (list (tuple i64 i64 (r/Result str str)))))
+    -> (pair str (list (tuple i64 i64 (r/Result str str))))
+    (if (null xs)
+      (cons (if (fx= cur 0) "" (freeze-sb sb)) (reverse acc))
+      (let* ((it (car xs)) (s (decspec-src it)) (pos (decspec-pos it)) (end (decspec-end it)) (lim (decspec-lim it)))
+        (if (not (range-ok? s pos end))
+          (raw-packed-loop (cdr xs) sb cur cap (cons (vec -1 0 (r/Err "arrow: LZ4 input range out of bounds")) acc))
+          (bind ((rbp i64) (rtot i64)) (raw-blocks-span s pos end lim)
+            (if (and (fx>= rbp 0) (fx<= rtot (fx- cap cur)))
+              (let (((sb2 !strbuf) (if (fx= rtot 0) sb (copy-raw-blocks-sb! s rbp end sb))))
+                (raw-packed-loop (cdr xs) sb2 (fx+ cur rtot) cap (cons (vec cur rtot (r/Ok "")) acc)))
+              (raw-packed-loop (cdr xs) sb cur cap
+                (cons (vec -1 0 (frame-decompress-range s pos end lim)) acc))))))))
+
+  ;; Computes packed !u8-vec arena size ONLY for compressed LZ4 frames in a worker bucket (capped at 16 MiB).
+  (def- bucket-cap-dec ((xs (list DecSpec)) (tot i64)) -> i64
+    (if (null xs)
+      tot
+      (let* ((it (car xs))
+             (s (decspec-src it))
+             (pos (decspec-pos it))
+             (end (decspec-end it))
+             (clen (fx- end pos))
+             (lim (decspec-lim it)))
         (bind ((rq i64) (_rn i64)) (raw-frame-span s pos end lim)
-          (bucket-sum-dec (cdr xs)
-            (if (and (fx< rq 0) (range-ok? s pos end) (fx> lim 0) (fx<= lim 16777216) (fx>= clen 11)
-                     (fx<= lim (fxshl clen 6)) (fast-frame? s pos end))
-              (let ((s2 (fx+ acc lim))) (if (fx> s2 16777216) 16777216 s2))
-              acc))))))
+          (if (fx>= rq 0)
+            (bucket-cap-dec (cdr xs) tot)
+            (bind ((rbp i64) (_rtot i64)) (raw-blocks-span s pos end lim)
+              (cond
+                ((fx>= rbp 0) (bucket-cap-dec (cdr xs) tot))
+                ((and (range-ok? s pos end) (fx> lim 0) (fx<= lim 16777216) (fx>= clen 11)
+                      (fx<= lim (fxshl clen 6)) (fast-frame? s pos end))
+                 (let ((t2 (fx+ tot lim)))
+                   (bucket-cap-dec (cdr xs) (if (fx> t2 16777216) 16777216 t2))))
+                (t (bucket-cap-dec (cdr xs) tot)))))))))
 
-  ;; Decompresses all jobs in a worker bucket sequentially into ONE packed !u8-vec, then calls AVX2 bytes-from-tvec ONCE;
-  ;; returns (big-str . (list (off, len, fallback-res))) where off >= 0 is a zero-copy slice into big-str.
+  ;; Decompresses a worker bucket of compressed LZ4 frames into ONE <= 16 MiB packed !u8-vec (1 bytes-from-tvec).
   (def- dec-packed-loop ((xs (list DecSpec)) (dst !u8-vec) (cur i64)
                          (acc (list (tuple i64 i64 (r/Result str str)))))
     -> (pair str (list (tuple i64 i64 (r/Result str str))))
@@ -696,14 +791,26 @@
             (if (fx>= rq 0)
               (dec-packed-loop (cdr xs) dst cur
                 (cons (vec -1 0 (r/Ok (if (fx= rn 0) "" (sub s rq (fx+ rq rn))))) acc))
-              (let* (((d2 !u8-vec) (dec-one-at dst cur s pos end lim))
-                     (st (u8-vec-u32-at d2 (fx- (u8-vec-len d2) 4))))
-                (if (fx< st 2147483648)
-                  (dec-packed-loop (cdr xs) d2 st (cons (vec cur (fx- st cur) (r/Ok "")) acc))
-                  (dec-packed-loop (cdr xs) d2 cur (cons (vec -1 0 (lz4/frame-decompress-limit (sub s pos end) lim)) acc))))))))))
+              (bind ((rbp i64) (rtot i64)) (raw-blocks-span s pos end lim)
+                (if (fx>= rbp 0)
+                  (let ((raw-str (if (fx= rtot 0) "" (freeze-sb (copy-raw-blocks-sb! s rbp end (strbuf-new rtot))))))
+                    (dec-packed-loop (cdr xs) dst cur (cons (vec -1 0 (r/Ok raw-str)) acc)))
+                  (let* (((d2 !u8-vec) (dec-one-at dst cur s pos end lim))
+                         (st (u8-vec-u32-at d2 (fx- (u8-vec-len d2) 4))))
+                    (if (fx< st 2147483648)
+                      (dec-packed-loop (cdr xs) d2 st (cons (vec cur (fx- st cur) (r/Ok "")) acc))
+                      (dec-packed-loop (cdr xs) d2 cur
+                        (cons (vec -1 0 (lz4/frame-decompress-limit (sub s pos end) lim)) acc))))))))))))
 
-  ;; Decompresses a worker bucket of DecSpec LZ4 jobs into one packed string + zero-copy slice descriptors.
+  ;; Decompresses a worker bucket of DecSpec LZ4 jobs into ONE <= 16 MiB packed string + slice descriptors:
+  ;; pure multi-block raw buckets stream into ONE zero-fill-free !strbuf (freeze-sb); compressed buckets pack into ONE !u8-vec
+  ;; (always allocating at least 48 bytes so dec-one-at can record fallback status safely even when cap == 0).
   (def decompress-bucket-packed ((xs (list DecSpec)))
     -> (pair str (list (tuple i64 i64 (r/Result str str))))
-    (let ((cap (bucket-sum-dec xs 0)))
-      (dec-packed-loop xs (u8-vec-make (fx+ cap 48) 0) 0 nil))))
+    (let ((cap (bucket-cap-dec xs 0)))
+      (if (fx= cap 0)
+        (let ((rcap (raw-bucket-cap xs 0)))
+          (if (fx> rcap 0)
+            (raw-packed-loop xs (strbuf-new rcap) 0 rcap nil)
+            (dec-packed-loop xs (u8-vec-make 48 0) 0 nil)))
+        (dec-packed-loop xs (u8-vec-make (fx+ cap 48) 0) 0 nil)))))

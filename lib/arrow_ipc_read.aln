@@ -111,7 +111,7 @@
                  (match (z4/frame-decompress-range s (fx+ p 8) (fx+ p n) cost)
                    ((r/Err e) (r/Err (cat "arrow: " e)))
                    ((r/Ok x) (if (fx= (len x) cost) (r/Ok (m/make-buf x 0 cost)) (r/Err "arrow: decompressed buffer length mismatch")))))))
-            (t (match (zstd/decompress-limits (sub s (fx+ p 8) (fx+ p n)) cost 134217728)
+            (t (match (zstd/decompress-range s (fx+ p 8) (fx+ p n) cost 134217728)
                  ((r/Err e) (r/Err (cat "arrow: " e)))
                  ((r/Ok x) (if (fx= (len x) cost) (r/Ok (m/make-buf x 0 cost)) (r/Err "arrow: decompressed buffer length mismatch"))))))))
 
@@ -119,10 +119,20 @@
   (def- raw-job? ((j Job) (cost i64)) -> bool
     (and (fx= cost 0) (fx>= (job-len j) 8) (fx= (bytes-u32-at (job-src j) (job-pos j)) 4294967295)))
 
-  ;; Insertion-sorts (idx . job) pairs descending by (job-cost + job-len) for LPT scheduling (used only for <= 512 jobs).
+  ;; Estimated work weight of a decompression job: LZ4 buckets weight by output bytes (with a 1.5x bump for compressed
+  ;; frames relative to multi-block raw frames); ZSTD sorts by compressed bytes (n) since Huffman + FSE work scales with input.
+  (def- job-weight ((j Job)) -> i64
+    (let ((cost (job-cost j)) (n (job-len j)))
+      (if (fx= (job-codec j) 0)
+        (if (and (fx>= n 8) (z4/is-raw-blocks-frame? (job-src j) (fx+ (job-pos j) 8) (fx+ (job-pos j) n)))
+          cost
+          (fx+ cost (fxshr cost 1)))
+        n)))
+
+  ;; Insertion-sorts (idx . job) pairs descending by work weight for LPT scheduling (used only for <= 512 jobs).
   (def- insert-lpt ((item (pair i64 Job)) (wt i64) (xs (list (pair i64 Job))) (acc (list (pair i64 Job)))) -> (list (pair i64 Job))
     (if (null xs) (rev-pairs nil (cons item acc))
-      (let* ((h (car xs)) (hw (fx+ (job-cost (cdr h)) (job-len (cdr h)))))
+      (let* ((h (car xs)) (hw (job-weight (cdr h))))
         (if (fx>= wt hw)
           (rev-pairs (cons item xs) acc)
           (insert-lpt item wt (cdr xs) (cons h acc))))))
@@ -135,7 +145,7 @@
   (def- sort-lpt ((xs (list (pair i64 Job))) (sorted (list (pair i64 Job)))) -> (list (pair i64 Job))
     (if (null xs) sorted
       (let* ((it (car xs)) (j (cdr it)))
-        (sort-lpt (cdr xs) (insert-lpt it (fx+ (job-cost j) (job-len j)) sorted nil)))))
+        (sort-lpt (cdr xs) (insert-lpt it (job-weight j) sorted nil)))))
 
   ;; Resolves raw (-1) and invalid jobs directly on the main thread (preventing pmap-vec from snapshotting the entire
   ;; source file per raw buffer), collecting only actual compressed jobs into (active-list . (count . bytes)).
@@ -184,21 +194,61 @@
       (let ((v (at loads i)))
         (if (fx< v bv) (min-load-idx loads (fx+ i 1) nb i v) (min-load-idx loads (fx+ i 1) nb bi bv)))))
 
-  ;; Packs LPT-sorted (idx . Job) pairs greedily into nb balanced buckets of typed DecSpec descriptors.
-  (def- pack-lz4-buckets ((xs (list (pair i64 Job))) (nb i64) (loads (vec i64))
-                          (bidxs (vec (list i64))) (bspecs (vec (list z4/DecSpec))))
+  ;; Splits active LZ4 (idx . Job) pairs into (comp-list, comp-cnt, raw-list, raw-cnt, raw-bytes) so compressed frames
+  ;; and multi-block raw frames pack into disjoint single-slab buckets (compressed first for LPT work stealing).
+  (def- split-lz4-classes ((xs (list (pair i64 Job))) (comp (list (pair i64 Job))) (cc i64)
+                            (raw (list (pair i64 Job))) (rc i64) (rb i64))
+    -> (tuple (list (pair i64 Job)) i64 (list (pair i64 Job)) i64 i64)
+    (if (null xs) (vec (reverse comp) cc (reverse raw) rc rb)
+      (let* ((it (car xs)) (j (cdr it)) (p (job-pos j)) (n (job-len j)))
+        (if (and (fx>= n 8) (z4/is-raw-blocks-frame? (job-src j) (fx+ p 8) (fx+ p n)))
+          (split-lz4-classes (cdr xs) comp cc (cons it raw) (fx+ rc 1) (fx+ rb (job-cost j)))
+          (split-lz4-classes (cdr xs) (cons it comp) (fx+ cc 1) raw rc rb)))))
+
+  ;; Packs LPT-sorted (idx . Job) pairs greedily into buckets [off .. off+nb) inside shared (bidxs, bspecs).
+  (def- pack-lz4-range ((xs (list (pair i64 Job))) (off i64) (nb i64) (loads (vec i64))
+                        (bidxs (vec (list i64))) (bspecs (vec (list z4/DecSpec))))
     -> (pair (vec (list i64)) (vec (list z4/DecSpec)))
     (if (null xs) (cons bidxs bspecs)
       (let* ((it (car xs)) (idx (car it)) (j (cdr it))
              (k (min-load-idx loads 1 nb 0 (at loads 0)))
+             (bk (fx+ off k))
              (p (job-pos j)) (n (job-len j)) (cost (job-cost j))
              (spec (z4/make-decspec (job-src j) (fx+ p 8) (fx+ p n) cost)))
-        (pack-lz4-buckets (cdr xs) nb
-          (vec-set loads k (fx+ (at loads k) (fx+ cost n)))
-          (vec-set bidxs k (cons idx (at bidxs k)))
-          (vec-set bspecs k (cons spec (at bspecs k)))))))
+        (pack-lz4-range (cdr xs) off nb
+          (vec-set loads k (fx+ (at loads k) (job-weight j)))
+          (vec-set bidxs bk (cons idx (at bidxs bk)))
+          (vec-set bspecs bk (cons spec (at bspecs bk)))))))
 
-  ;; Scatters one packed bucket's (big-str . descriptors) into out as zero-copy m/Buf slices, checking declared lengths.
+  ;; Packs LZ4 jobs into up to 24 disjoint single-slab buckets: up to 8 LPT compressed buckets scheduled first,
+  ;; followed by up to 16 multi-block raw buckets (~12 MiB target each) work-stolen by cores finishing early.
+  (def- build-lz4-buckets ((act (list (pair i64 Job)))) -> (tuple i64 (vec (list i64)) (vec (list z4/DecSpec)))
+    (let* ((cl (split-lz4-classes act nil 0 nil 0 0))
+           (comp (at cl 0))
+           (cc (at cl 1))
+           (raw (at cl 2))
+           (rc (at cl 3))
+           (rb (at cl 4))
+           (nbc
+             (cond
+               ((fx= cc 0) 0)
+               ((fx< cc 8) cc)
+               (t 8)))
+           (nbr0 (if (fx= rc 0) 0 (fx+ (fx/ (fx+ rb 12582911) 12582912) 0)))
+           (nbr1 (if (and (fx> rc 0) (fx< nbr0 1)) 1 nbr0))
+           (nbr
+             (cond
+               ((fx> nbr1 rc) rc)
+               ((fx> nbr1 16) 16)
+               (t nbr1)))
+           (nb (fx+ nbc nbr))
+           (b0 (vec-make nb nil))
+           (s0 (vec-make nb nil))
+           (p1 (if (fx= nbc 0) (cons b0 s0) (pack-lz4-range (sort-lpt comp nil) 0 nbc (vec-make nbc 0) b0 s0)))
+           (p2 (if (fx= nbr 0) p1 (pack-lz4-range (sort-lpt raw nil) nbc nbr (vec-make nbr 0) (car p1) (cdr p1)))))
+      (vec nb (car p2) (cdr p2))))
+
+  ;; Scatters one packed bucket's (big . descriptors) into out as zero-copy m/Buf slices, checking lengths.
   (def- scatter-lz4-one ((idxs (list i64)) (specs (list z4/DecSpec)) (big str)
                          (items (list (tuple i64 i64 (r/Result str str))))
                          (out (!vec (r/Result m/Buf str)))) -> (!vec (r/Result m/Buf str))
@@ -222,8 +272,8 @@
         (scatter-lz4-buckets bidxs bspecs brs (fx+ k 1) nb
           (scatter-lz4-one (at bidxs k) (at bspecs k) (car pr) (cdr pr) out)))))
 
-  ;; Runs jobs in order: raw (-1) buffers resolve zero-copy on the main thread; LZ4 batches >= 12 jobs pack into
-  ;; 8 LPT-balanced worker buckets decoding into one packed !u8-vec + one AVX2 bytes-from-tvec per worker; ZSTD runs LPT pmap-vec.
+  ;; Runs jobs in order: raw (-1) buffers resolve zero-copy on the main thread; LZ4 batches (12..512 jobs) pack into
+  ;; disjoint compressed (<= 8) and multi-block raw (<= 16) worker buckets; ZSTD/mixed batches use LPT-sorted pmap-vec.
   (def run-jobs ((js (vec Job))) -> (vec (r/Result m/Buf str))
     (let ((n (len js)))
       (if (fx= n 0) (vec)
@@ -237,11 +287,10 @@
             ((or (fx< acnt 2) (fx< abytes 131072))
              (run-active-seq act (vec-take out0 n)))
             ((and (fx>= acnt 12) (fx<= acnt 512) (all-lz4-jobs? act))
-             (let* ((ordered (sort-lpt act nil))
-                    (nb 8)
-                    (pk (pack-lz4-buckets ordered nb (vec-make nb 0) (vec-make nb nil) (vec-make nb nil)))
-                    (bidxs (car pk))
-                    (bspecs (cdr pk))
+             (let* ((pk (build-lz4-buckets act))
+                    (nb (at pk 0))
+                    (bidxs (at pk 1))
+                    (bspecs (at pk 2))
                     (brs (pmap-vec (lambda ((bk (list z4/DecSpec)))
                                      -> (pair str (list (tuple i64 i64 (r/Result str str))))
                                      (z4/decompress-bucket-packed bk)) bspecs)))
@@ -329,8 +378,8 @@
       (let ((x (bytes-u32-at s q)))
         (if (or (fx< x prev) (fx> x lim)) -1 (offsets32-tail s (fx+ q 4) qend x lim)))))
 
-  ;; Checks 16 int32 offsets (64 bytes, 1 cache line) per iteration via untagged u64 differences with a balanced
-  ;; depth-4 u64-or error tree (zero tag shifts, zero spills, single branch, 4x shorter dependency chain).
+  ;; Checks 16 int32 offsets (64 bytes, 1 cache line) per iteration via 16 unaligned bytes-u32-at loads
+  ;; with a balanced depth-4 u64-or error tree (zero tag shifts, zero spills, single branch).
   (def- offsets32-fast ((s str) (q i64) (qstop i64) (qend i64) (prev i64) (lim i64)) -> i64
     (if (fx>= q qstop) (offsets32-tail s q qend prev lim)
       (let* ((up (u64 prev)) (ulim (u64 lim))

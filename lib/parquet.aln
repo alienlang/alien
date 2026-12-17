@@ -11,6 +11,9 @@
   (import parquet_pages :as p)
   (import parquet_values :as v)
   (import parquet_bytes :as by)
+  (import snappy :as snappy)
+  (import zstd :as zstd)
+  (import arrow_ipc_lz4 :as z4)
   (export File Leaf Node Chunk Stats Limits make-limits default-limits limits-footer limits-nodes limits-bytes limits-pages limits-values
           open open-limited schema leaves leaf-names row-count group-count group-rows chunk-of created-by key-values
           Column column-leaf column-group column-count column-defs column-reps column-values column-stats column-rows
@@ -634,39 +637,114 @@
                ((r/Ok ix) (r/Ok (make-built (v/Dict ix dv) 0)))))
             (t nil))))))
 
-  ;; Fast path for required Snappy/LZ4_RAW PLAIN INT32/INT64/DOUBLE/BYTE_ARRAY chunks: decompresses directly into one
-  ;; contiguous u8-vec (zero double-decode on fallback) and produces one contiguous Vals vector.
-  (def- try-fast-snappy-step ((s str) (c m/Chunk) (g i64) (rows i64) (bg p/Budget) (tab f64-vec)) -> (? Step)
+  ;; Streams required PLAIN INT32/INT64 pages directly into chunk-wide !i64-vec out using ONE reusable L2-resident
+  ;; scratch !u8-vec (for Snappy/LZ4_RAW), young-nursery zstd/decompress-range (for ZSTD), or direct zero-copy reads
+  ;; from s (for UNCOMPRESSED / V2 is_compressed=false). Returns empty i64-vec on any decode mismatch.
+  (def- stream-plain-ints ((s str) (codec i64) (ty i64) (xs (list p/PlainSpan)) (base i64)
+                           (scratch !u8-vec) (out !i64-vec)) -> i64-vec
+    (if (null xs) (let ((done out)) done)
+      (let* ((sp (car xs)) (q (p/plainspan-q sp)) (e (p/plainspan-e sp))
+             (raw (p/plainspan-raw sp)) (pn (p/plainspan-n sp)))
+        (cond
+          ((not (p/plainspan-comp sp))
+           (let (((o2 !i64-vec) (if (fx= ty 2) (v/str-to-i64-into! s q out base pn) (v/str-to-i32-into! s q out base pn))))
+             (stream-plain-ints s codec ty (cdr xs) (fx+ base pn) scratch o2)))
+          ((fx= codec 6)
+           (match (zstd/decompress-range s q e raw 134217728)
+             ((r/Err _e) (i64-vec-make 0 0))
+             ((r/Ok pg)
+              (if (not (fx= (len pg) raw)) (i64-vec-make 0 0)
+                (let (((o2 !i64-vec) (if (fx= ty 2) (v/str-to-i64-into! pg 0 out base pn) (v/str-to-i32-into! pg 0 out base pn))))
+                  (stream-plain-ints s codec ty (cdr xs) (fx+ base pn) scratch o2))))))
+          (t
+           (let* (((sc1 !u8-vec)
+                   (if (fx= codec 1)
+                     (snappy/decompress-into-u8! s q e raw scratch)
+                     (z4/block-decompress-into-u8! s q e raw scratch))))
+             (if (fx= (u8-vec-len sc1) 0) (i64-vec-make 0 0)
+               (let (((o2 !i64-vec) (if (fx= ty 2) (v/u8-to-i64-into! sc1 out base pn) (v/u8-to-i32-into! sc1 out base pn))))
+                 (stream-plain-ints s codec ty (cdr xs) (fx+ base pn) sc1 o2)))))))))
+
+  ;; Streams required PLAIN DOUBLE pages directly into chunk-wide !f64-vec out across codecs 0/1/6/7 (including V2
+  ;; is_compressed=false pages); caller runs AVX2 f64-vec-sum afterward and falls back on any NaN for bit-exact NaN maps.
+  (def- stream-plain-doubles ((s str) (codec i64) (xs (list p/PlainSpan)) (base i64) (out !f64-vec)) -> f64-vec
+    (if (null xs) (let ((done out)) done)
+      (let* ((sp (car xs)) (q (p/plainspan-q sp)) (e (p/plainspan-e sp))
+             (raw (p/plainspan-raw sp)) (pn (p/plainspan-n sp)))
+        (cond
+          ((not (p/plainspan-comp sp))
+           (stream-plain-doubles s codec (cdr xs) (fx+ base pn) (v/str-to-f64-into! s q out base pn)))
+          ((fx= codec 6)
+           (match (zstd/decompress-range s q e raw 134217728)
+             ((r/Err _e) (f64-vec-make 0 0.0))
+             ((r/Ok pg)
+              (if (not (fx= (len pg) raw)) (f64-vec-make 0 0.0)
+                (stream-plain-doubles s codec (cdr xs) (fx+ base pn) (v/str-to-f64-into! pg 0 out base pn))))))
+          (t
+           (let ((pg (if (fx= codec 1)
+                       (snappy/decompress-to-u8 s q e raw)
+                       (let (((b !u8-vec) (z4/block-decompress-to-u8-cap s q e raw raw))) b))))
+             (if (fx= (len pg) 0) (f64-vec-make 0 0.0)
+               (stream-plain-doubles s codec (cdr xs) (fx+ base pn) (v/u8-to-f64-into! pg out base pn)))))))))
+
+  ;; Inflates each page of a compressed BYTE_ARRAY chunk into its own zero-copy-frozen str + plain-seg (zero extra
+  ;; chunk-wide copy, zero +40 MB PEAK_LOS, zero Thrift AST overhead!). Returns reversed list or nil on any error.
+  (def- inflate-bytes-segs ((s str) (codec i64) (xs (list p/PlainSpan)) (base i64) (empty i64-vec)
+                            (acc (list by/Seg))) -> (list by/Seg)
+    (if (null xs) (reverse acc)
+      (let* ((sp (car xs)) (q (p/plainspan-q sp)) (e (p/plainspan-e sp))
+             (raw (p/plainspan-raw sp)) (pn (p/plainspan-n sp))
+             (pg (cond
+                   ((not (p/plainspan-comp sp)) s)
+                   ((fx= codec 6) (match (zstd/decompress-range s q e raw 134217728) ((r/Ok x) x) (_ "")))
+                   ((fx= codec 1) (match (snappy/decompress-range s q e raw) ((r/Ok x) x) (_ "")))
+                   (t (match (z4/block-decompress-range s q e raw) ((r/Ok x) x) (_ "")))))
+             (ps (if (p/plainspan-comp sp) 0 q))
+             (pe (if (p/plainspan-comp sp) raw e)))
+        (if (and (p/plainspan-comp sp) (not (fx= (len pg) raw)))
+          nil
+          (match (by/plain-seg pg ps pe base pn empty 0 t)
+            ((r/Err _e) nil)
+            ((r/Ok seg) (inflate-bytes-segs s codec (cdr xs) (fx+ base pn) empty (cons seg acc))))))))
+
+  ;; Unified zero-Thrift-AST fast path for required PLAIN chunks across UNCOMPRESSED (0), SNAPPY (1), ZSTD (6),
+  ;; and LZ4_RAW (7), handling V1 + V2 (both is_compressed=true and false), L2-resident page-by-page numeric streaming
+  ;; (zero chunk-sized temp buffer!), and zero-copy per-page BYTE_ARRAY decoding. Falls back cleanly to scan-chunk.
+  (def- try-fast-plain-step ((s str) (c m/Chunk) (g i64) (rows i64) (bg p/Budget) (tab f64-vec)) -> (? Step)
     (let* ((leaf (m/chunk-leaf c)) (ty (m/leaf-type leaf)) (codec (m/chunk-codec c)))
-      (if (not (and (or (fx= codec 1) (fx= codec 7)) (fx= (m/leaf-def leaf) 0) (fx= (m/leaf-rep leaf) 0)
+      (if (not (and (or (fx= codec 0) (fx= codec 1) (fx= codec 6) (fx= codec 7))
+                    (fx= (m/leaf-def leaf) 0) (fx= (m/leaf-rep leaf) 0)
                     (or (fx= ty 1) (fx= ty 2) (fx= ty 5) (fx= ty 6))))
         nil
         (let* ((tw (cond ((fx= ty 1) 4) ((fx= ty 6) 0) (t 8)))
-               (sp (p/try-snappy-plain-chunk s c bg tw)))
-          (if (null sp) nil
-            (let* ((buf (p/snappyplain-buf sp)) (n (p/snappyplain-entries sp)) (empty (i64-vec-make 0 0)))
-              (if (fx= ty 6)
-                (let* ((tot (p/snappyplain-raw-tot sp))
-                       (sbuf (bytes-from-tvec buf 0 tot)))
-                  (match (by/plain-seg sbuf 0 tot 0 n empty 0 t)
-                    ((r/Err _e) nil)
-                    ((r/Ok seg)
-                     (make-step (make-column leaf g n empty empty (v/Bytes (vec seg)) (m/chunk-stats c) rows tab)
-                                (p/snappyplain-budget sp)))))
-                (let ((vals (cond
-                              ((fx= ty 2) (v/Ints (bytes-to-i64-vec buf 0 n)))
-                              ((fx= ty 1) (v/Ints (v/dense32-from-u8 buf n)))
-                              (t (let* ((fv (bytes-to-f64-vec buf 0 n)) (sum (f64-vec-sum fv)))
-                                   (if (f64= sum sum) (v/Floats fv (map))
-                                     (v/canon-f64-from-u8 buf fv n tab)))))))
-                  (make-step (make-column leaf g n empty empty vals (m/chunk-stats c) rows tab)
-                             (p/snappyplain-budget sp))))))))))
+               (pl (p/scan-plain-plan s c bg tw)))
+          (if (null pl) nil
+            (let* ((spans (p/plainplan-spans pl)) (n (p/plainplan-entries pl))
+                   (mx (p/plainplan-max-raw pl)) (nbg (p/plainplan-budget pl)) (empty (i64-vec-make 0 0)))
+              (cond
+                ((or (fx= ty 1) (fx= ty 2))
+                 (let* ((need-sc (or (fx= codec 1) (fx= codec 7)))
+                        ((sc !u8-vec) (if need-sc (u8-vec-make (fx+ mx 48) 0) (u8-vec-make 0 0)))
+                        (iv (stream-plain-ints s codec ty spans 0 sc (i64-vec-make n 0))))
+                   (if (fx= (len iv) 0) nil
+                     (make-step (make-column leaf g n empty empty (v/Ints iv) (m/chunk-stats c) rows tab) nbg))))
+                ((fx= ty 5)
+                 (let* ((fv (stream-plain-doubles s codec spans 0 (f64-vec-make n 0.0))))
+                   (if (fx= (len fv) 0) nil
+                     (let ((sum (f64-vec-sum fv)))
+                       (if (not (f64= sum sum)) nil
+                         (make-step (make-column leaf g n empty empty (v/Floats fv (map)) (m/chunk-stats c) rows tab) nbg))))))
+                (t
+                 (let ((segs (inflate-bytes-segs s codec spans 0 empty nil)))
+                   (if (null segs) nil
+                     (make-step (make-column leaf g n empty empty (v/Bytes (apply vec segs)) (m/chunk-stats c) rows tab)
+                                nbg)))))))))))
 
   ;; Decodes one local column chunk: pages are framed and checked first, then the chunk's materialized storage is
   ;; charged against the budget before any vector is allocated, and copied byte arrays are charged as they are built.
   (def- decode-step ((s str) (c m/Chunk) (g i64) (rows i64) (bg p/Budget) (tab f64-vec)) -> (r/Result Step str)
-    (let ((fast-sn (try-fast-snappy-step s c g rows bg tab)))
-      (if (not (null fast-sn)) (r/Ok fast-sn)
+    (let ((fast-pl (try-fast-plain-step s c g rows bg tab)))
+      (if (not (null fast-pl)) (r/Ok fast-pl)
         (let ((leaf (m/chunk-leaf c)))
           (ok-let ((sc (p/scan-chunk s c bg))
                    (bg1 (p/charge (p/scan-budget sc) (chunk-cost sc leaf)))
@@ -960,11 +1038,14 @@
       (let ((mid (fx+ lo (fxshr (fx+ (fx- hi lo) 1) 1))))
         (if (fx<= (by/seg-base (at gs mid)) i) (find-seg gs i mid hi) (find-seg gs i lo (fx- mid 1))))))
 
-  ;; Byte value of entry i of a Bytes or Dict-over-Bytes vector.
+  ;; Byte value of entry i of a Bytes or Dict-over-Bytes vector (O(1) direct index on single-segment chunks).
   (def- vals-bytes ((vs v/Vals) (i i64)) -> str
     (match vs
-      ((v/Bytes gs) (if (fx= (len gs) 0) ""
-                      (let ((g (find-seg gs i 0 (fx- (len gs) 1)))) (by/seg-value g (fx- i (by/seg-base g))))))
+      ((v/Bytes gs)
+       (let ((k (len gs)))
+         (cond ((fx= k 0) "")
+               ((fx= k 1) (by/seg-value (at gs 0) i))
+               (t (let ((g (find-seg gs i 0 (fx- k 1)))) (by/seg-value g (fx- i (by/seg-base g))))))))
       ((v/Dict ix d) (let ((j (i64-vec-ref ix i))) (if (fx< j 0) "" (vals-bytes d j))))
       (_ "")))
 

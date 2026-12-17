@@ -644,6 +644,69 @@
          (dt (fx- (sys-time-ns) t0)))
     (and pg0-ok bomb-ok (fx< dt 150000000))))
 
+;; Regression (Opus M1 + M2): fast-page-hdr must reject non-canonical Thrift headers identically to tc/decode-prefix
+;; (missing required V2 fields num_nulls/dl/rl, duplicate V1 encoding field, over-long 6-byte varint, repeated type
+;; after V1 body), and scan-plain-plan must reject forged 255x LZ4_RAW bombs upfront.
+(def- fast-plain-hdr-parity-ok? () -> bool
+  (let* ((vals (cat (bytes-u64 1) (bytes-u64 2) (bytes-u64 3) (bytes-u64 4)))
+         ;; Missing V2 fields 2 (num_nulls), 5 (dl), 6 (rl): only fields 1 (n=4), 3 (rows=4), 4 (enc=0).
+         (v2-miss (cat (bytes-byte 21) (bytes-byte 6)
+                       (bytes-byte 21) (bytes-byte 64)
+                       (bytes-byte 21) (bytes-byte 64)
+                       (bytes-byte 92)
+                       (bytes-byte 21) (bytes-byte 8)
+                       (bytes-byte 37) (bytes-byte 8)
+                       (bytes-byte 21) (bytes-byte 0)
+                       (bytes-byte 0) (bytes-byte 0)))
+         ;; V1 header with duplicate field 2 (encoding=0 then encoding=2 via delta=0 absolute fid=2).
+         (v1-dup (cat (bytes-byte 21) (bytes-byte 0)
+                      (bytes-byte 21) (bytes-byte 64)
+                      (bytes-byte 21) (bytes-byte 64)
+                      (bytes-byte 44)
+                      (bytes-byte 21) (bytes-byte 8)
+                      (bytes-byte 21) (bytes-byte 0)
+                      (bytes-byte 5) (bytes-byte 4) (bytes-byte 4)
+                      (bytes-byte 21) (bytes-byte 6)
+                      (bytes-byte 21) (bytes-byte 6)
+                      (bytes-byte 0) (bytes-byte 0)))
+         ;; V1 header with over-long 6-byte varint for uncompressed_page_size (field 2).
+         (v1-var6 (cat (bytes-byte 21) (bytes-byte 0)
+                       (bytes-byte 21) (bytes-byte 192) (bytes-byte 128) (bytes-byte 128) (bytes-byte 128) (bytes-byte 128) (bytes-byte 0)
+                       (bytes-byte 21) (bytes-byte 64)
+                       (bytes-byte 44)
+                       (bytes-byte 21) (bytes-byte 8)
+                       (bytes-byte 21) (bytes-byte 0)
+                       (bytes-byte 21) (bytes-byte 6)
+                       (bytes-byte 21) (bytes-byte 6)
+                       (bytes-byte 0) (bytes-byte 0)))
+         ;; Repeated outer field 1 (type=3) after field 5 (V1 body).
+         (rep-type (cat (bytes-byte 21) (bytes-byte 0)
+                        (bytes-byte 21) (bytes-byte 64)
+                        (bytes-byte 21) (bytes-byte 64)
+                        (bytes-byte 44)
+                        (bytes-byte 21) (bytes-byte 8)
+                        (bytes-byte 21) (bytes-byte 0)
+                        (bytes-byte 21) (bytes-byte 6)
+                        (bytes-byte 21) (bytes-byte 6)
+                        (bytes-byte 0)
+                        (bytes-byte 5) (bytes-byte 2) (bytes-byte 6)
+                        (bytes-byte 0)))
+         (f1 (mk-meta-probe-file "test" (cat v2-miss vals) 0 4 nil))
+         (f2 (mk-meta-probe-file "test" (cat v1-dup vals) 0 4 nil))
+         (f3 (mk-meta-probe-file "test" (cat v1-var6 vals) 0 4 nil))
+         (f4 (mk-meta-probe-file "test" (cat rep-type vals) 0 4 nil))
+         (r1 (match (pq/open f1) ((r/Ok f) (r/err-p (pq/read f))) (_ nil)))
+         (r2 (match (pq/open f2) ((r/Ok f) (r/err-p (pq/read f))) (_ nil)))
+         (r3 (match (pq/open f3) ((r/Ok f) (r/err-p (pq/read f))) (_ nil)))
+         (r4 (match (pq/open f4) ((r/Ok f) (r/err-p (pq/read f))) (_ nil)))
+         (leaf (m/make-leaf (list "z") 0 2 0 0 0 (m/NoLogical) -1 -1))
+         (stats (m/make-stats nil nil nil nil nil))
+         (bg (pp/make-budget 67108864 65536 33554431))
+         (pg1 (page-v1-comp 2000000 16000000 (bytes-byte 255)))
+         (chk-bomb (m/make-chunk leaf 7 2000000 0 (len pg1) 0 -1 16000000 stats (list 0) 0))
+         (bomb-nil (null (pp/scan-plain-plan pg1 chk-bomb bg 8))))
+    (and r1 r2 r3 r4 bomb-nil)))
+
 ;; Runs every check (io only for the clock).
 (def main () -> str !io
   (cond
@@ -672,4 +735,5 @@
     ((not (version-pad-and-dict-only-ok?)) "FAIL: parquet_meta version-number or dict-only stats")
     ((not (lz4-hadoop-subchunks-ok?)) "FAIL: parquet_pages multi-sub-chunk Hadoop LZ4")
     ((not (lz4-raw-plain-bomb-ok?)) "FAIL: multi-page LZ4_RAW PLAIN 255x pre-alloc bomb")
+    ((not (fast-plain-hdr-parity-ok?)) "FAIL: fast-page-hdr M1 Thrift parity & scan-plain-plan bomb guard")
     (t "ALL_TESTS_PASSED")))
