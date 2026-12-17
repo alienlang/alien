@@ -1421,10 +1421,23 @@ static bool rt_streams_nccl_ar_rmsnorm_capture(RtState *st, int pg_id,
         snprintf(errbuf, errsz, "NCCL_ALLREDUCE_RMSNORM_CAPTURE requires 16-byte aligned CUDA slots");
         return false;
     }
-    /* Reject weight vs out aliasing/overlap up front before both fused and fallback paths. */
+    /* Reject weight vs out overlap AND shifted/partial overlap of in or res vs out up front before BOTH
+     * fused and fallback paths (exact in == out and exact res == out remain supported on fused). */
     if (w->dev_ptr < out->dev_ptr + out->nbytes && out->dev_ptr < w->dev_ptr + w->nbytes) {
         strcpy(errcode, "ERR_INVALID_ARG");
         snprintf(errbuf, errsz, "NCCL_ALLREDUCE_RMSNORM_CAPTURE cannot alias weight and out");
+        return false;
+    }
+    if (in->dev_ptr != out->dev_ptr &&
+        in->dev_ptr < out->dev_ptr + out->nbytes && out->dev_ptr < in->dev_ptr + in->nbytes) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "NCCL_ALLREDUCE_RMSNORM_CAPTURE cannot partially overlap in and out");
+        return false;
+    }
+    if (res && res->dev_ptr != out->dev_ptr &&
+        res->dev_ptr < out->dev_ptr + out->nbytes && out->dev_ptr < res->dev_ptr + res->nbytes) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "NCCL_ALLREDUCE_RMSNORM_CAPTURE cannot partially overlap residual and out");
         return false;
     }
     CUstream stream = st->cu.stream;
