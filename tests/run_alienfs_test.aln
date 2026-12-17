@@ -3553,6 +3553,36 @@
                   "R2-G: H1 positive control + M-R4-2 52-bit gate + perf/diet KATs (empty-CID, 1-entry/fences root, wire-scan, barrier, log-append)" ok)))
     ok))
 
+;; Verify single-frame 0:PAD fast path in os-fs-plan-records-bytes matches os-fs-encode-record across plen 0..15 & pu 1..64.
+(def- check-pad0-pu ((pu i64) (k i64)) -> bool
+  (if (fx> k 15) t
+    (let* ((fr (os-fs-encode-record (make-logrecord 6 0 1 1 (s/repeat "x" (fx+ 10 k)))))
+           (ls 16384) (le 131072) (cur 16384)
+           (got (os-fs-plan-records-bytes (list fr) cur ls le pu 16384))
+           (end0 (fx+ cur (len fr)))
+           (apads (os-fs-encode-pad-frames (os-fs-plan-pad-sizes end0 le pu 16384)))
+           (exp-off (if (fx= (fx+ end0 (len apads)) le) ls (fx+ end0 (len apads))))
+           (exp-b (if (fx= (len apads) 0) fr (cat fr apads)))
+           (dec1 (os-fs-decode-record (cdr got) 0 (len (cdr got)) 16384))
+           (dec2 (if (and (res/ok-p dec1) (fx< (cdr (res/ok-val dec1)) (len (cdr got))))
+                   (os-fs-decode-record (cdr got) (cdr (res/ok-val dec1)) (len (cdr got)) 16384) dec1)))
+      (and (fx= (car got) exp-off) (equal (cdr got) exp-b) (res/ok-p dec1) (res/ok-p dec2)
+           (fx= (cdr (res/ok-val dec2)) (len (cdr got)))
+           (check-pad0-pu pu (fx+ k 1))))))
+
+;; Verify 0:PAD fast path for every prog_unit in `pus` plus explicit 0-byte payload pad frame (plen=0).
+(def- check-pad0-fast-parity ((pus (list i64))) -> bool
+  (if (null pus)
+    (equal (os-fs-encode-pad-frames (list 32)) (os-fs-encode-record (make-logrecord 0 0 0 0 "")))
+    (and (check-pad0-pu (car pus) 0) (check-pad0-fast-parity (cdr pus)))))
+
+;; Verify pow2 os-fs-slot-stride bitmask parity against ceil(100/pu)*pu across powers of 2 & non-pow2 inputs.
+(def- check-slot-stride-parity ((pus (list i64))) -> bool
+  (if (null pus) t
+    (let ((pu (car pus)))
+      (and (fx= (os-fs-slot-stride pu) (fx* (fx/ (fx+ 99 pu) pu) pu))
+           (check-slot-stride-parity (cdr pus))))))
+
 (def xa-cli-main () -> i64 (!io !actors !try)
   (let* ((ok1 (test-golden-vectors))
          (ok2 (test-hal-nor-crash-recovery))
@@ -3564,8 +3594,11 @@
          (ok8 (test-crash-flush-and-wrapped-tail))
          (ok9 (test-replay-codec-oneshot-svc))
          (ok10 (test-wire-len-parity))
-         (ok11 (test-r1-perf-regressions)))
-    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 ok10 ok11)
+         (ok11 (test-r1-perf-regressions))
+         (ok12 (chk (and (check-pad0-fast-parity (list 1 2 4 8 16 32 64))
+                         (check-slot-stride-parity (list 1 2 4 8 16 32 64 128 256 100 12)))
+                    "0:PAD fast-path bit-exact parity (plen=0..15, pu=1..64) & pow2 slot-stride parity" t)))
+    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 ok10 ok11 ok12)
       (progn
         (print "[PASS] run_alienfs_test: Golden vectors, HAL D1/D2(i..l), NOR crash/rollover, CoW/PolicyFloor/GC, Broker Sink-16, Fast Logs, Stage-2 Compaction & AlienPic T1 Demo OK")
         0)

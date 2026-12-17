@@ -18,11 +18,17 @@
   (import str :as s)
   (import os_fs_wire)
 
-  ;; Return true iff every byte in s[i..end) equals 0xFF using unrolled 8-byte word loads and byte tail reads.
+  ;; Return true iff every byte in s[i..end) equals 0xFF using 16-byte SWAR word loads and tail checks.
   (def- all-ff-range-p ((s str) (i i64) (end i64)) -> bool
     (cond
+      ((fx<= (fx+ i 16) end)
+       (if (fx= (fxand (fxand (bytes-u32-at s i) (bytes-u32-at s (fx+ i 4)))
+                       (fxand (bytes-u32-at s (fx+ i 8)) (bytes-u32-at s (fx+ i 12))))
+                4294967295)
+         (all-ff-range-p s (fx+ i 16) end)
+         nil))
       ((fx<= (fx+ i 8) end)
-       (if (and (fx= (bytes-u32-at s i) 4294967295) (fx= (bytes-u32-at s (fx+ i 4)) 4294967295))
+       (if (fx= (fxand (bytes-u32-at s i) (bytes-u32-at s (fx+ i 4))) 4294967295)
          (all-ff-range-p s (fx+ i 8) end)
          nil))
       ((fx<= (fx+ i 4) end)
@@ -35,7 +41,7 @@
 
   ;; Return the logical byte length (1..4096, or 0 past usable) of page index pi.
   (def- page-len-at ((usable i64) (pi i64)) -> i64
-    (let ((rem (fx- usable (fx* pi 4096))))
+    (let ((rem (fx- usable (fxshl pi 12))))
       (cond
         ((fx<= rem 0) 0)
         ((fx> rem 4096) 4096)
@@ -71,14 +77,16 @@
       ""
       (let* ((max-n (fx- usable off))
              (n (if (fx> nbytes max-n) max-n nbytes))
-             (p0 (fx/ off 4096))
-             (p1 (fx/ (fx- (fx+ off n) 1) 4096)))
+             (p0 (fxshr off 12))
+             (p1 (fxshr (fx- (fx+ off n) 1) 12)))
         (if (fx= p0 p1)
-          (let* ((lo (fxand off 4095)) (pl (page-len-at usable p0))
+          (let* ((lo (fxand off 4095))
+                 (pl (page-len-at usable p0))
                  (pg (get-or ps p0 "")))
-            (if (fx= (len pg) 0)
-              (if (fx= n 4096) b4k (sub b4k 0 n))
-              (if (and (fx= lo 0) (fx= n pl)) pg (sub pg lo (fx+ lo n)))))
+            (cond
+              ((fx= (len pg) 0) (if (fx= n 4096) b4k (sub b4k 0 n)))
+              ((and (fx= lo 0) (fx= n pl)) pg)
+              (t (sub pg lo (fx+ lo n)))))
           (read-multi-loop ps usable p0 off n b4k (strbuf-new n))))))
 
   ;; Splice data[doff..doff+rem) into sparse pages starting at off, deleting pages that become all-0xFF.
@@ -86,7 +94,7 @@
       -> (map i64 str)
     (if (fx<= rem 0)
       ps
-      (let* ((pi (fx/ off 4096))
+      (let* ((pi (fxshr off 12))
              (lo (fxand off 4095))
              (pl (page-len-at usable pi))
              (take0 (fx- pl lo))
@@ -96,13 +104,12 @@
           (let* ((new-pg
                    (if (and (fx= lo 0) (fx= take pl))
                      (if (and (fx= doff 0) (fx= take (len data))) data (sub data doff (fx+ doff take)))
-                     (let ((cur (page-bytes-at ps usable pi b4k)))
-                       (strbuf-to-str
-                         (strbuf-push-slice!
-                           (strbuf-push-slice!
-                             (strbuf-push-slice! (strbuf-new pl) cur 0 lo)
-                             data doff (fx+ doff take))
-                           cur (fx+ lo take) pl)))))
+                     (let* ((cur (page-bytes-at ps usable pi b4k))
+                            ((sb !strbuf) (strbuf-new pl))
+                            ((sb !strbuf) (strbuf-push-slice! sb cur 0 lo))
+                            ((sb !strbuf) (strbuf-push-slice! sb data doff (fx+ doff take)))
+                            ((sb !strbuf) (strbuf-push-slice! sb cur (fx+ lo take) pl)))
+                       (strbuf-to-str sb))))
                  ;; Check written slice first: any non-0xFF byte exits in O(1) without scanning all 4 KiB.
                  (ps1 (if (and (all-ff-range-p data doff (fx+ doff take)) (all-ff-range-p new-pg 0 pl))
                         (del ps pi) (put ps pi new-pg))))
@@ -139,16 +146,17 @@
     (let ((o0 (if (fx< off 0) 0 off)))
       (if (or (fx>= o0 end) (fx>= o0 usable))
         t
-        (let* ((pi (fx/ o0 4096))
+        (let* ((pi (fxshr o0 12))
                (lo (fxand o0 4095))
                (pl (page-len-at usable pi))
-               (p-end (fx+ (fx* pi 4096) pl))
+               (p-base (fxshl pi 12))
+               (p-end (fx+ p-base pl))
                (hi-abs (if (fx< end p-end) end p-end))
-               (hi (fx- hi-abs (fx* pi 4096))))
-          (let ((pg (get-or ps pi "")))
-            (if (or (fx= (len pg) 0) (all-ff-range-p pg lo hi))
-              (os-fs-sim-blank-p ps usable hi-abs end)
-              nil))))))
+               (hi (fx- hi-abs p-base))
+               (pg (get-or ps pi "")))
+          (if (or (fx= (len pg) 0) (all-ff-range-p pg lo hi))
+            (os-fs-sim-blank-p ps usable hi-abs end)
+            nil)))))
 
   ;; Split list xs into two halves (tail-recursive) for O(K log K) merge sort.
   (def- split-pis ((xs (list i64)) (a (list i64)) (b (list i64))) -> (pair (list i64) (list i64))
@@ -306,14 +314,16 @@
                       (if (fx> nxt end)
                         (vec nil dst n)
                         (let ((c (sub pl (fx+ off 9) (fx+ off 41))))
-                          (if (fx>= rec-off 0)
-                            (os-fs-sim-walk-commit-inlines pl nxt end (fx- cnt 1) rec-off
-                              (put dst c (vec (fx+ rec-off (fx+ 28 i0)) ilen 0))
-                              (if (has dst c) n (fx+ n 1)))
-                            (if (has dst c)
-                              (os-fs-sim-walk-commit-inlines pl nxt end (fx- cnt 1) rec-off dst n)
-                              (os-fs-sim-walk-commit-inlines pl nxt end (fx- cnt 1) rec-off
-                                (put dst c t) (fx+ n 1)))))))))))))
+                          (cond
+                            ((fx>= rec-off 0)
+                             (os-fs-sim-walk-commit-inlines pl nxt end (fx- cnt 1) rec-off
+                               (put dst c (vec (fx+ rec-off (fx+ 28 i0)) ilen 0))
+                               (if (has dst c) n (fx+ n 1))))
+                            ((has dst c)
+                             (os-fs-sim-walk-commit-inlines pl nxt end (fx- cnt 1) rec-off dst n))
+                            (t
+                             (os-fs-sim-walk-commit-inlines pl nxt end (fx- cnt 1) rec-off
+                               (put dst c t) (fx+ n 1)))))))))))))
           ((and (fx= tag 2) (fx<= (fx+ off 9) end))
            (os-fs-sim-walk-commit-inlines pl (fx+ off 9) end (fx- cnt 1) rec-off dst n))
           (t (vec nil dst n))))))
@@ -374,5 +384,4 @@
   ;; Collect all object root CIDs referenced across retained snapshots `snps`.
   (def os-fs-sim-collect-cid-set-snps ((snps (map i64 SnapshotRecord)) (acc (map str bool))) -> (map str bool)
     (map-fold (lambda ((m (map str bool)) (k i64) (sr SnapshotRecord)) -> (map str bool)
-                (os-fs-sim-collect-cid-set-ents (snapshotrecord-entries sr) m)) acc snps))
-)
+                (os-fs-sim-collect-cid-set-ents (snapshotrecord-entries sr) m)) acc snps)))
