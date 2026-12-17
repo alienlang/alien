@@ -820,7 +820,7 @@
               (if (fx= (map-len merged) 0) bv (xa-air-opt-apply-subst-blks bv 0 (vec-len bv) merged nil)))))))))
 
 ;; Zero-alloc scan for `h.case` across blocks `b..nb-1` (avoids allocating `iota` list in `xa-air-opt-licm-fn`).
-(def- xa-air-opt-licm-blks-hcase-p ((blocks vec) (b i64) (nb i64)) -> bool
+(def xa-air-opt-licm-blks-hcase-p ((blocks vec) (b i64) (nb i64)) -> bool
   (cond
     ((fx>= b nb) nil)
     ((let ((is (xa-air-blk-insts (vec-ref blocks b)))) (xa-air-opt-insts-has-hcase-p is 0 (vec-len is))) t)
