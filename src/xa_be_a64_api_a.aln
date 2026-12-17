@@ -2613,35 +2613,36 @@
 
 ;; Legalize dual-width `lv-avx2` 256-bit vector arms in `fn` into unconditional 2x128-bit NEON loops (chaining to the
 ;; 128-bit tail arm when `lim4 < lim2`), or fall back to `xa-air-opt-lv-avx2-strip-fn` on any unsupported shape.
-(def xa-be-a64-neon-w256-fn (fn)
-  (if (not (xa-air-opt-lv-avx2-p fn))
-    fn
-    (let* ((blocks (xa-air-fn-blocks fn))
-           (nb (vec-len blocks))
-           (blkidx (xa-air-fn-blkidx fn))
-           (valtbl (xa-air-fn-valtbl fn))
-           (pri (if (null blkidx) nil (xa-air-opt-blks-pri blocks blkidx)))
-           (sels (if (and (not (null pri)) (xa-be-a64-w256-blks-ok-p blocks 0 nb valtbl))
-                   (xa-be-a64-w256-sels blocks blkidx (nth 0 pri) 0 nb nil)
-                   'bad)))
-      (if (or (eq sels 'bad) (null sels))
-        (xa-air-opt-lv-avx2-strip-fn fn)
-        (let* ((rw (xa-air-opt-lv-avx2-names blocks 0 nb (map)))
-               (cfg (xa-be-a64-w256-apply-cfg sels blocks valtbl (map) (map)))
-               (bm2 (xa-be-a64-w256-walk-rpo (nth 1 pri) blocks valtbl (car cfg) (map) (cdr cfg))))
-          (if (null bm2)
-            (xa-air-opt-lv-avx2-strip-fn fn)
-            (let* ((f1 (xa-air-opt-l-cfg-dce
-                         (xa-air-opt-rebuild-fn fn (xa-air-list-to-vec (xa-be-a64-w256-out-blks blocks bm2 0 nb nil)))))
-                   (b1 (xa-air-fn-blocks f1))
-                   (n1 (vec-len b1))
-                   (f2 (xa-air-opt-rebuild-fn f1
-                         (xa-air-list-to-vec (xa-air-opt-loop-dce-blks b1 0 n1 rw (xa-air-pwf-uses b1 0 n1 (map)) nil))))
-                   (b2 (xa-air-fn-blocks f2)))
-              (if (or (xa-air-opt-loop-attr-any-p b2 0 (vec-len b2) "lv-avx2")
-                      (xa-be-a64-w256-any-wide-p b2 0 (vec-len b2) (xa-air-fn-valtbl f2)))
-                (xa-air-opt-lv-avx2-strip-fn fn)
-                f2))))))))
+(def xa-be-a64-neon-w256-fn (fn0)
+  (let ((fn (xa-air-opt-lv-avx512-strip-fn fn0)))
+    (if (not (xa-air-opt-lv-avx2-p fn))
+      fn
+      (let* ((blocks (xa-air-fn-blocks fn))
+             (nb (vec-len blocks))
+             (blkidx (xa-air-fn-blkidx fn))
+             (valtbl (xa-air-fn-valtbl fn))
+             (pri (if (null blkidx) nil (xa-air-opt-blks-pri blocks blkidx)))
+             (sels (if (and (not (null pri)) (xa-be-a64-w256-blks-ok-p blocks 0 nb valtbl))
+                     (xa-be-a64-w256-sels blocks blkidx (nth 0 pri) 0 nb nil)
+                     'bad)))
+        (if (or (eq sels 'bad) (null sels))
+          (xa-air-opt-lv-avx2-strip-fn fn)
+          (let* ((rw (xa-air-opt-lv-avx2-names blocks 0 nb (map)))
+                 (cfg (xa-be-a64-w256-apply-cfg sels blocks valtbl (map) (map)))
+                 (bm2 (xa-be-a64-w256-walk-rpo (nth 1 pri) blocks valtbl (car cfg) (map) (cdr cfg))))
+            (if (null bm2)
+              (xa-air-opt-lv-avx2-strip-fn fn)
+              (let* ((f1 (xa-air-opt-l-cfg-dce
+                           (xa-air-opt-rebuild-fn fn (xa-air-list-to-vec (xa-be-a64-w256-out-blks blocks bm2 0 nb nil)))))
+                     (b1 (xa-air-fn-blocks f1))
+                     (n1 (vec-len b1))
+                     (f2 (xa-air-opt-rebuild-fn f1
+                           (xa-air-list-to-vec (xa-air-opt-loop-dce-blks b1 0 n1 rw (xa-air-pwf-uses b1 0 n1 (map)) nil))))
+                     (b2 (xa-air-fn-blocks f2)))
+                (if (or (xa-air-opt-loop-attr-any-p b2 0 (vec-len b2) "lv-avx2")
+                        (xa-be-a64-w256-any-wide-p b2 0 (vec-len b2) (xa-air-fn-valtbl f2)))
+                  (xa-air-opt-lv-avx2-strip-fn fn)
+                  f2)))))))))
 
 ;;; ============================================================================
 ;;; 7c. AArch64 f32 Vector sNaN-Priority Quieting Pass

@@ -707,14 +707,18 @@
 ;; allocated again with every select sent to its 128-bit arm (xa-air-opt-lv-avx2-strip-fn), so it never fails to
 ;; compile.
 (def xa-be-x64-ra-remat-ipra (air-fn00 fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map)
-  (let* ((dual (xa-air-opt-lv-avx2-p air-fn00))
-         (r (if (and dual fast-ra-p)
-              nil
-              (xa-be-x64-ra-remat-core air-fn00 fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map))))
-    (if (and dual
-             (or (null r) (xa-be-x64-wide-unlowered-p (nth 0 r) (nth 1 (nth 1 r)) (xa-air-ra-res-loc-map (nth 2 r)))))
+  (let* ((a512 (xa-air-opt-lv-avx512-p air-fn00))
+         (dual (or a512 (xa-air-opt-lv-avx2-p air-fn00)))
+         (r0 (if (and dual fast-ra-p) nil
+               (xa-be-x64-ra-remat-core air-fn00 fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map)))
+         (bad0 (and dual (or (null r0) (xa-be-x64-wide-unlowered-p (nth 0 r0) (nth 1 (nth 1 r0)) (xa-air-ra-res-loc-map (nth 2 r0))))))
+         (r1 (if (and bad0 a512 (not fast-ra-p))
+               (xa-be-x64-ra-remat-core (xa-air-opt-lv-avx512-strip-fn air-fn00) fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map)
+               r0))
+         (bad1 (and bad0 (or (null r1) (xa-be-x64-wide-unlowered-p (nth 0 r1) (nth 1 (nth 1 r1)) (xa-air-ra-res-loc-map (nth 2 r1)))))))
+    (if bad1
       (xa-be-x64-ra-remat-core (xa-air-opt-lv-avx2-strip-fn air-fn00) fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map)
-      r)))
+      r1)))
 
 ;; Collect all `val` function parameter names of `params` (candidates whose tag witness may be elided or split).
 (def- xa-be-x64-r1w-fix-params (params acc)
