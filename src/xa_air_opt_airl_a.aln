@@ -2874,7 +2874,8 @@
            (hit (cond ((and (numberp c1) (not (f64p c1)) (not (xa-air-opt-kb-imm32-p c1))) (cons 1 c1))
                       ((and (numberp c0) (not (f64p c0)) (not (xa-air-opt-kb-imm32-p c0))) (cons 0 c0))
                       (t nil))))
-      (if (or (null hit) (and (equal op "l.add") (or (equal a0 '(imm-i 0)) (equal a1 '(imm-i 0))))) nil
+      (if (or (null hit) (and (equal op "l.add") (or (equal a0 '(imm-i 0)) (equal a1 '(imm-i 0))))
+              (and (equal op "l.and") (equal (cdr hit) 4294967295))) nil
         (let* ((dty0 (xa-air-v-param-type (car dsts))) (dty (if (stringp dty0) dty0 (str dty0)))
                (cmp-p (and (fx= (len op) 5) (fx= (byte op 2) 117))))
           (if (or (and (equal dty "i64") (not cmp-p)) (and allow-cmp (equal dty "b1") cmp-p)) hit nil))))))

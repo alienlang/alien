@@ -7,7 +7,7 @@
     (error (cat "32-bit immediate/disp/rel out of range: " (xa-gas-lbl lbl)))))
 
 ;; Compute the encoded byte length of ModR/M + optional SIB (rsp/r12) + disp0/8/32 tail.
-(def- xa-mem-tail-len ((base i64) (disp i64)) -> i64
+(def xa-mem-tail-len ((base i64) (disp i64)) -> i64
   (let* ((bl (fxand base 7))
          (sib (if (fx= bl 4) 1 0)))
     (cond
@@ -21,7 +21,7 @@
     (if (pairp t4) (car t4) 0)))
 
 ;; Compute ModR/M + SIB + disp0/8/32 tail length for indexed SIB instructions (handling rbp/r13 disp0).
-(def- xa-idx-disp-tail-len ((base i64) (disp i64)) -> i64
+(def xa-idx-disp-tail-len ((base i64) (disp i64)) -> i64
   (let ((bl (fxand base 7)))
     (cond
       ((and (fx= disp 0) (not (fx= bl 5))) 2)
@@ -62,6 +62,7 @@
     ((7 9 69 79 80 92 93) 5)
     ((10 11 12 31 32 33) (xa-aluri-size (nth 1 ins) (nth 2 ins)))
     (266 (xa-add32ri-size (nth 1 ins) (nth 2 ins)))
+    ((279 280 281 282 283 284 285 286 287 288) (xa-alu32-size ins))
     (13 (xa-testri-size (nth 1 ins) (nth 2 ins)))
     ((15 16 17) 7)
     ((18 19) (fx+ 1 (xa-reg-hi (nth 1 ins))))
@@ -350,6 +351,7 @@
     (261 (xa-enc-memop-raw 1 99 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
     (263 (let ((b (nth 1 ins)) (k (nth 2 ins))) (cons (xa-pk4 (xa-rex 1 (xa-reg-hi k) 0 (xa-reg-hi b)) 15 163 (xa-modrm 3 (xa-reg-lo k) (xa-reg-lo b))) acc)))
     (266 (xa-enc-add32ri-raw (nth 1 ins) (nth 2 ins) acc))
+    ((279 280 281 282 283 284 285 286 287 288) (xa-enc-alu32-raw ins acc))
     (136 (xa-enc-memop32-raw 137 (nth 3 ins) (nth 1 ins) (nth 2 ins) acc))
     (137 (xa-enc-ror32-raw (nth 1 ins) (nth 2 ins) acc))
     (183 (xa-enc-ror64-raw (nth 1 ins) (nth 2 ins) acc))
@@ -626,7 +628,7 @@
     (cons (xa-pk3 (fx+ 72 (xa-reg-hi d)) 15 (fx+ 200 (xa-reg-lo d))) acc)))
 
 ;; mov r32,[m] (opc 139) / mov [m],r32 (opc 137): REX only for r8-r15
-(def- xa-enc-memop32-raw (opc r base disp acc)
+(def xa-enc-memop32-raw (opc r base disp acc)
   (let ((rr (xa-chk-reg16 r "mov r32,[m]")) (bb (xa-chk-reg16 base "mov r32,[m]")))
     (if (and (fx= (xa-reg-hi rr) 0) (fx= (xa-reg-hi bb) 0))
       (xa-enc-memop32-nr opc rr bb disp acc)
@@ -650,7 +652,7 @@
              (cons (xa-pk2-u32 opc (xa-modrm 2 rl bl) d32) acc)))))))
 
 ;; Validate that a 32-bit rotate immediate lies in 0..31 before encoding.
-(def- xa-chk-shift (n)
+(def xa-chk-shift (n)
   (if (and (>= n 0) (<= n 31)) n (error (cat "ror-ri32: rotate count out of range 0..31: " (str n)))))
 
 ;; Encode 64-bit variable shift by cl (REX.W 0xD3 /ext).
@@ -1123,7 +1125,7 @@
       (if (fx= rex 64) (cons (xa-pk3 pfx 15 opc2) acc) (cons (xa-pk4 pfx rex 15 opc2) acc)))))
 
 ;; Validate a SIB index register (reg 4 is the no-index encoding, so rsp is never an index) and scale log2 0..3.
-(def- xa-chk-sib-idx (idx sc)
+(def xa-chk-sib-idx (idx sc)
   (let ((i (xa-chk-reg16 idx "sib-index")))
     (cond
       ((fx= i 4) (error "x86-64 SIB index cannot be rsp (reg 4)"))
@@ -1132,7 +1134,7 @@
 
 ;; Emit the ModR/M (rm = 100) + SIB + disp0/8/32 tail of [base + idx*2^sc + disp] with `rl` in ModR/M.reg; an
 ;; rbp/r13 base has no disp0 form, so it keeps a disp8 of 0.
-(def- xa-enc-sib-tail-raw (rl b i sc disp acc)
+(def xa-enc-sib-tail-raw (rl b i sc disp acc)
   (let ((bl (xa-reg-lo b))
         (sib (fx+ (fx+ (fx* sc 64) (fx* (xa-reg-lo i) 8)) (xa-reg-lo b))))
     (cond
@@ -2751,7 +2753,7 @@
     (case op
       ((19) nil)
       ((1 2 4 11 12 14 15 16 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 187 245 246 247 52 56 57 58 61 62 63 64 65 66 238 67 69
-        70 77 78 189 80 84 93 120 132 135 137 138 207 139 141 143 145 148 163 183 260 261 266 271 272)
+        70 77 78 189 80 84 93 120 132 135 137 138 207 139 141 143 145 148 163 183 260 261 266 271 272 279 280 281 282 283 284 285 286 287 288)
        (let ((d (nth 1 ins))) (not (or (equal d 4) (equal d 5)))))
       ((76) (let ((d (nth 2 ins))) (not (or (equal d 4) (equal d 5)))))
       (else t))))
