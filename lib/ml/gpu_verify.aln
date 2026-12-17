@@ -237,22 +237,19 @@
         (alias-dfs-loop adj rep (car r) (cdr r)))))
 
   ;; Assigns each slice in ks its connected-component representative in comp.
-  (def- build-alias-comp-loop ((ks (list str)) (adj any) (comp any)) -> any
-    (if (null ks)
-      comp
-      (let ((u (car ks)))
-        (if (has comp u)
-          (build-alias-comp-loop (cdr ks) adj comp)
-          (build-alias-comp-loop (cdr ks)
-                                 adj
-                                 (alias-dfs-loop adj u (put comp u u) (list u)))))))
-
-  ;; Precomputes slice-name -> connected-component representative map over :alias pairs in O(V + E).
+  ;; Precomputes slice-name -> connected-component representative map over :alias pairs in strict O(V + E)
+  ;; using unordered map-fold (avoiding O(V log V) map-keys sorting).
   (def- build-alias-comp ((aliases (list (pair str str)))) -> any
     (if (null aliases)
       (map)
       (let ((adj (build-alias-adj aliases (map))))
-        (build-alias-comp-loop (map-keys adj) adj (map)))))
+        (map-fold
+          (lambda ((comp any) (u str) (_vs any)) -> any
+            (if (has comp u)
+              comp
+              (alias-dfs-loop adj u (put comp u u) (list u))))
+          (map)
+          adj))))
 
   ;; Returns the canonical :alias component key for slice sname (or sname itself if unaliased).
   (def- alias-comp-id ((acomp any) (sname str)) -> str

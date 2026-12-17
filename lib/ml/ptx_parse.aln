@@ -95,16 +95,21 @@
   (def- digit-p ((b i64)) -> bool
     (and (fx>= b 48) (fx<= b 57)))
 
-  ;; Tests whether byte code b is a valid PTX label leading character ([A-Za-z_$]).
+  ;; Tests whether byte code b is a valid PTX label leading character ([A-Za-z_$%]).
   (def- label-start-p ((b i64)) -> bool
     (or (and (fx>= b 65) (fx<= b 90))
         (and (fx>= b 97) (fx<= b 122))
         (fx= b 95)
-        (fx= b 36)))
+        (fx= b 36)
+        (fx= b 37)))
 
   ;; Tests whether byte code b is a valid PTX label continuation character ([A-Za-z0-9_$]).
   (def- label-cont-p ((b i64)) -> bool
-    (or (label-start-p b) (digit-p b)))
+    (or (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 97) (fx<= b 122))
+        (fx= b 95)
+        (fx= b 36)
+        (digit-p b)))
 
   ;; Returns t iff every byte in s[i..n-1] satisfies label-cont-p.
   (def- valid-label-cont-loop ((s str) (i i64) (n i64)) -> bool
@@ -113,13 +118,13 @@
       ((not (label-cont-p (byte s i))) nil)
       (t (valid-label-cont-loop s (fx+ i 1) n))))
 
-  ;; Returns t iff s is a valid PTX label identifier ([A-Za-z_$][A-Za-z0-9_$]*, excluding bare _ or $).
+  ;; Returns t iff s is a valid PTX label identifier ([A-Za-z_$%][A-Za-z0-9_$]*, excluding bare _, $, or %).
   (def- valid-ptx-label-p ((s str)) -> bool
     (let ((n (len s)))
       (and (fx> n 0)
            (let ((c0 (byte s 0)))
              (and (label-start-p c0)
-                  (or (not (or (fx= c0 95) (fx= c0 36))) (fx> n 1))
+                  (or (not (or (fx= c0 95) (fx= c0 36) (fx= c0 37))) (fx> n 1))
                   (valid-label-cont-loop s 1 n))))))
 
   ;; Converts an ASCII hex digit byte to 0..15, or -1 if invalid.
@@ -633,6 +638,8 @@
         ((and (fx= n 18) (or (starts-with-p s "0d") (starts-with-p s "0D")))
          (with-ok (hr (parse-u64-hex-loop s 2 18 (num/u64-make 0 0)))
            (ok (list 'imm-f64 (bc/bits-to-f64 (cdr hr))))))
+        ((and allow-label (has lmap s))
+         (ok (list 'label (get lmap s))))
         ((fx= (byte s 0) 37)
          (let ((sr (parse-sreg s)))
            (cond
@@ -643,8 +650,6 @@
              (t (err (cat "undeclared PTX register: " s))))))
         ((has smem-map s)
          (ok (list 'smem (get smem-map s))))
-        ((and allow-label (has lmap s))
-         (ok (list 'label (get lmap s))))
         (t
           (with-ok (ir (parse-u64-lit s))
             (let* ((u (cdr ir))
