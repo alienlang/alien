@@ -1191,6 +1191,69 @@
          (feed-alnr-sliced (alc/alnrdecodestep-decoder st) raw end n step
                            (fx+ got (len (alc/alnrdecodestep-frames st)))))))))
 
+;; Build one valid unmasked server binary WS frame with 64-bit payload length plen (header 10 B + payload).
+(def- mk-ws-srv-bin64 ((plen i64) (fill-byte i64)) -> str
+  (let* ((hdr (cat (bytes-byte 130) (bytes-byte 127)
+                   (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                   (bytes-byte (fxand (fxshr plen 24) 255))
+                   (bytes-byte (fxand (fxshr plen 16) 255))
+                   (bytes-byte (fxand (fxshr plen 8) 255))
+                   (bytes-byte (fxand plen 255)))))
+    (cat hdr (repeat-byte fill-byte plen))))
+
+;; Repeat string s exactly k times in O(k * len(s)).
+(def- rep-chunks-loop ((s str) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (rep-chunks-loop s (fx- k 1) (strbuf-push-str! sb s))))
+
+;; Verify WsDecoder exact 64 MiB flatten boundary, legitimate 1 MiB fragmented frame, and forged need-bytes/buf-len bounds.
+(def- test-ws-codec-bounds () -> i64 (!io !try)
+  (let* ((d-neg (wsc/make-wsdecoder nil 0 -1 nil 0 0 0 nil (wsc/os-net-ws-utf8-init) 1048576 nil))
+         (d-hi (wsc/make-wsdecoder nil 0 1048587 nil 0 0 0 nil (wsc/os-net-ws-utf8-init) 1048576 nil))
+         (ping2 (cat (bytes-byte 137) (bytes-byte 0)))
+         (d-zero (wsc/make-wsdecoder nil 0 0 nil 0 0 0 nil (wsc/os-net-ws-utf8-init) 1048576 nil))
+         (d-nblen (wsc/make-wsdecoder nil -1 2 nil 0 0 0 nil (wsc/os-net-ws-utf8-init) 1048576 nil))
+         ;; Legitimate 1 MiB (1048576 B payload + 10 B header = 1048586 B) binary frame delivered in two pieces:
+         (f-1m-max (mk-ws-srv-bin64 1048576 121))
+         (s1m-a (wsc/os-net-ws-decoder-feed (wsc/os-net-ws-decoder-new 2097152) (sub f-1m-max 0 65536)))
+         (s1m-b (match s1m-a
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok st) (wsc/os-net-ws-decoder-feed (wsc/wsdecodestep-decoder st) (sub f-1m-max 65536 (len f-1m-max))))))
+         (ok-1m (match s1m-b
+                  ((res/Err _) nil)
+                  ((res/Ok st) (fx= (len (wsc/wsdecodestep-events st)) 1))))
+         ;; Exact 1 MiB valid binary frame (10 B hdr + 1048566 B payload = 1048576 B); 32 frames = 32 MiB exact.
+         (f-1m (mk-ws-srv-bin64 1048566 120))
+         (c32 (rep-chunks-loop f-1m 32 (strbuf-new 33554432)))
+         (d-eq64 (wsc/make-wsdecoder (list c32 c32) 67108864 2 nil 0 0 0 nil (wsc/os-net-ws-utf8-init) 100000000 nil))
+         (d-gt64 (wsc/make-wsdecoder (list (bytes-byte 137) c32 c32) 67108865 2 nil 0 0 0 nil (wsc/os-net-ws-utf8-init) 100000000 nil))
+         (d-huge (wsc/make-wsdecoder (list c32 c32 c32 c32 c32 c32 c32 c32 c32) 301989888 2 nil 0 0 0 nil
+                                     (wsc/os-net-ws-utf8-init) 100000000 nil))
+         (r-neg (xa-try (lambda () (wsc/os-net-ws-decoder-feed d-neg ""))))
+         (r-hi (xa-try (lambda () (wsc/os-net-ws-decoder-feed d-hi ""))))
+         (r-zero (wsc/os-net-ws-decoder-feed d-zero ping2))
+         (r-nblen (wsc/os-net-ws-decoder-feed d-nblen ping2))
+         (r-eq64 (xa-try (lambda () (wsc/os-net-ws-decoder-feed d-eq64 ""))))
+         (r-gt64 (xa-try (lambda () (wsc/os-net-ws-decoder-feed d-gt64 ""))))
+         (r-huge (xa-try (lambda () (wsc/os-net-ws-decoder-feed d-huge ""))))
+         (ok-err (lambda (tr) -> bool
+                   (and (eq (at tr 0) 'ok) (err-eq-p (at tr 1) "ERR_NET_PROTO"))))
+         (ok-eq64 (and (eq (at r-eq64 0) 'ok)
+                       (match (at r-eq64 1)
+                         ((res/Err _) nil)
+                         ((res/Ok st) (fx= (len (wsc/wsdecodestep-events st)) 64))))))
+    (run-section "5e. WS codec flatten & need-bytes bounds"
+      (list
+        (ck "WS decoder rejects negative need-bytes fail-closed" (funcall ok-err r-neg))
+        (ck "WS decoder accepts need-bytes=0 and decodes ping"
+            (match r-zero ((res/Ok st) (fx= (len (wsc/wsdecodestep-events st)) 1)) (_ nil)))
+        (ck "WS decoder rejects >1 MiB+10 need-bytes fail-closed" (funcall ok-err r-hi))
+        (ck "WS decoder accepts legitimate 1 MiB (1048586 B) frame delivered in pieces" ok-1m)
+        (ck "WS decoder accepts exact 64 MiB (67108864 B) valid framed chunked buffer" ok-eq64)
+        (ck "WS decoder rejects 64 MiB+1 (67108865 B) valid framed chunked buffer fail-closed" (funcall ok-err r-gt64))
+        (ck "WS decoder rejects 288 MiB chunked buffer without strbuf trap" (funcall ok-err r-huge))
+        (ck "WS decoder ignores forged negative buf-len and decodes ping"
+            (match r-nblen ((res/Ok st) (fx= (len (wsc/wsdecodestep-events st)) 1)) (_ nil)))))))
+
 ;; Entrypoint running all Wave 2 adversarial test sections.
 (def xa-cli-main () -> i64 (!io !actors !fs-ro !try)
   (let* ((f1 (test-ipv6-dns-and-zones))
@@ -1201,7 +1264,8 @@
          (f5b (test-review-regressions-ws))
          (f5c (test-hardening-ndp-h3-dns))
          (f5d (test-hardening-ws))
-         (tot (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ (fx+ f5a f5b) (fx+ f5c f5d)))))
+         (f5e (test-ws-codec-bounds))
+         (tot (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ (fx+ f5a f5b) (fx+ (fx+ f5c f5d) f5e)))))
     (if (fx= tot 0)
       (progn
         (print "[PASS] run_os_net_v2_transports_test: all Wave 2 IPv6/NDP, AAAA, Duplex WS/ALNR, H3 & QUIC checks OK")

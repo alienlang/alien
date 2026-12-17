@@ -288,38 +288,40 @@
                              (acc (list abi/VaultPlainEntry))) -> (res/Result (list abi/VaultPlainEntry) str)
     (let ((totp-only (and (fx= (len pass) 0) (fx> (len totp) 0)))
           (need (if (and (fx> (len pass) 0) (fx> (len totp) 0)) 2 1)))
-      (if (fx> (fx+ (len acc) need) 192)
-        (res/Err "ERR_LIMIT: import would exceed 192-entry cap")
-        (if totp-only
-          (match (vlt-parse-otpauth-uri totp url now-ms)
-            ((res/Err e) (res/Err e))
-            ((res/Ok te0)
-             (let* ((l0 (clip-ascii lbl 64))
-                    (u0 (clip-ascii user 64))
-                    (te (abi/make-vaultplainentry
-                          (abi/vaultplainentry-category te0) (abi/vaultplainentry-cred-kind te0) 3 0 0 0 now-ms
-                          0 0 0 0 (abi/vaultplainentry-totp-alg te0) (abi/vaultplainentry-totp-period te0)
-                          (abi/vaultplainentry-totp-digits te0) 0 0
-                          (if (fx> (len l0) 0) l0 (abi/vaultplainentry-label te0))
-                          (if (fx> (len u0) 0) u0 (abi/vaultplainentry-username te0))
-                          (abi/vaultplainentry-target te0) (abi/vaultplainentry-path te0)
-                          "" "" "" (abi/vaultplainentry-secret te0))))
-               (res/Ok (cons te acc)))))
-          (match (split-url-origin-path url)
-            ((res/Err e) (res/Err e))
-            ((res/Ok op)
-             (let* ((l0 (clip-ascii lbl 64))
-                    (ent (abi/make-vaultplainentry
-                           (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSWORD) 3 0 0 0 now-ms
-                           0 0 0 0 0 0 0 0 0
-                           (if (fx> (len l0) 0) l0 "Imported") (clip-ascii user 64) (car op) (cdr op) "" "" "" pass)))
-               (match (abi/vlt-encode-entry-tlv ent)
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok _t)
-                  (if (fx= (len totp) 0) (res/Ok (cons ent acc))
-                    (match (vlt-parse-otpauth-uri totp url now-ms)
-                      ((res/Err e) (res/Err e))
-                      ((res/Ok te) (res/Ok (cons te (cons ent acc)))))))))))))))
+      (cond
+        ((fx> (fx+ (len acc) need) 192)
+         (res/Err "ERR_LIMIT: import would exceed 192-entry cap"))
+        (totp-only
+         (match (vlt-parse-otpauth-uri totp url now-ms)
+           ((res/Err e) (res/Err e))
+           ((res/Ok te0)
+            (let* ((l0 (clip-ascii lbl 64))
+                   (u0 (clip-ascii user 64))
+                   (te (abi/make-vaultplainentry
+                         (abi/vaultplainentry-category te0) (abi/vaultplainentry-cred-kind te0) 3 0 0 0 now-ms
+                         0 0 0 0 (abi/vaultplainentry-totp-alg te0) (abi/vaultplainentry-totp-period te0)
+                         (abi/vaultplainentry-totp-digits te0) 0 0
+                         (if (fx> (len l0) 0) l0 (abi/vaultplainentry-label te0))
+                         (if (fx> (len u0) 0) u0 (abi/vaultplainentry-username te0))
+                         (abi/vaultplainentry-target te0) (abi/vaultplainentry-path te0)
+                         "" "" "" (abi/vaultplainentry-secret te0))))
+              (res/Ok (cons te acc))))))
+        (t
+         (match (split-url-origin-path url)
+           ((res/Err e) (res/Err e))
+           ((res/Ok op)
+            (let* ((l0 (clip-ascii lbl 64))
+                   (ent (abi/make-vaultplainentry
+                          (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSWORD) 3 0 0 0 now-ms
+                          0 0 0 0 0 0 0 0 0
+                          (if (fx> (len l0) 0) l0 "Imported") (clip-ascii user 64) (car op) (cdr op) "" "" "" pass)))
+              (match (abi/vlt-encode-entry-tlv ent)
+                ((res/Err e) (res/Err e))
+                ((res/Ok _t)
+                 (if (fx= (len totp) 0) (res/Ok (cons ent acc))
+                   (match (vlt-parse-otpauth-uri totp url now-ms)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok te) (res/Ok (cons te (cons ent acc)))))))))))))))
 
   ;; Full-buffer RFC 4180 CSV parser preserving whitespace & quoted newlines, rejecting bad/unclosed quotes,
   ;; enforcing row (<= 193) and column (<= 6) bounds DURING parsing to prevent OOM amplification (R3-1)!
@@ -391,9 +393,9 @@
                 (or (equal c3 "password") (equal c3 "pass"))) 2)
           (t 0)))))
 
-  (def- csv-rows-loop ((rows (list (list str))) (chrome-order bool) (now-ms i64) (acc (list abi/VaultPlainEntry)))
-      -> (res/Result (list abi/VaultPlainEntry) str)
-    (if (null rows) (res/Ok (reverse acc))
+  (def- csv-rows-loop ((rows (list (list str))) (chrome-order bool) (now-ms i64) (acc (list abi/VaultPlainEntry))) -> (res/Result (list abi/VaultPlainEntry) str)
+    (if (null rows)
+      (res/Ok (reverse acc))
       (let ((fs (car rows)))
         (if (or (fx< (len fs) 4) (fx> (len fs) 5))
           (res/Err "ERR_FORMAT: CSV row requires 4..5 fields")
@@ -402,8 +404,12 @@
                  (url (trim-ascii (if chrome-order (at fs 1) (at fs 2))))
                  (pw (at fs 3))
                  (c4 (if (fx= (len fs) 5) (trim-ascii (at fs 4)) ""))
-                 (totp (if (and (fx>= (len c4) 15) (equal (sub c4 0 15) "otpauth://totp/")) c4
-                         (if chrome-order "" c4))))
+                 (totp
+                   (cond
+                     ((and (fx>= (len c4) 15) (equal (sub c4 0 15) "otpauth://totp/"))
+                      c4)
+                     (chrome-order "")
+                     (t c4))))
             (match (mk-site-from-fields lbl usr url pw totp now-ms acc)
               ((res/Err e) (res/Err e))
               ((res/Ok acc1) (csv-rows-loop (cdr rows) chrome-order now-ms acc1))))))))
@@ -538,95 +544,118 @@
                 (op-items-loop (get obj "items") 0 (len (get obj "items")) now-ms nil))
                (t (res/Err "ERR_FORMAT: 1PUX missing items or accounts array")))))))))
 
-  ;; Strip XML comments <!-- ... --> in a single linear pass while preserving <![CDATA[...]]> verbatim!
-  (def- xml-strip-comments ((xml str) (pos i64) (sb !strbuf)) -> (res/Result str str)
-    (let ((c0 (string-find xml "<!--" pos))
-          (cd0 (string-find xml "<![CDATA[" pos)))
+  (def- sb-push-span ((sb !strbuf) (s str) (lo i64) (hi i64)) -> !strbuf
+    (if (fx> hi lo) (strbuf-push-str! sb (sub s lo hi)) sb))
+  (def- sb-finish ((sb !strbuf) (s str) (copy i64) (n i64)) -> (res/Result str str)
+    (if (fx= copy 0) (res/Ok s) (res/Ok (strbuf-to-str (sb-push-span sb s copy n)))))
+
+  ;; Strip XML comments <!-- ... --> and processing instructions <? ... ?> in O(N), preserving <![CDATA[...]]> verbatim.
+  (def- xml-strip-comments ((xml str) (copy i64) (scan i64) (n i64) (sb !strbuf)) -> (res/Result str str)
+    (let ((lt (bytes-find-byte xml scan 60)))
       (cond
-        ((and (fx>= cd0 0) (or (fx< c0 0) (fx< cd0 c0)))
-         (let ((cd1 (string-find xml "]]>" (fx+ cd0 9))))
+        ((fx< lt 0) (sb-finish sb xml copy n))
+        ((string-eq-at xml lt "<![CDATA[")
+         (let ((cd1 (string-find xml "]]>" (fx+ lt 9))))
            (if (fx< cd1 0) (res/Err "ERR_FORMAT: unclosed XML CDATA")
-             (xml-strip-comments xml (fx+ cd1 3) (strbuf-push-str! sb (sub xml pos (fx+ cd1 3)))))))
-        ((fx< c0 0) (res/Ok (strbuf-to-str (strbuf-push-str! sb (sub xml pos (len xml))))))
-        (t
-         (let ((c1 (string-find xml "-->" (fx+ c0 4))))
+             (xml-strip-comments xml copy (fx+ cd1 3) n sb))))
+        ((string-eq-at xml lt "<!--")
+         (let ((c1 (string-find xml "-->" (fx+ lt 4))))
            (if (fx< c1 0) (res/Err "ERR_FORMAT: unclosed XML comment")
-             (xml-strip-comments xml (fx+ c1 3) (strbuf-push-str! sb (sub xml pos c0)))))))))
+             (xml-strip-comments xml (fx+ c1 3) (fx+ c1 3) n (sb-push-span sb xml copy lt)))))
+        ((string-eq-at xml lt "<?")
+         (let ((p1 (string-find xml "?>" (fx+ lt 2))))
+           (if (fx< p1 0) (res/Err "ERR_FORMAT: unclosed XML processing instruction")
+             (xml-strip-comments xml (fx+ p1 2) (fx+ p1 2) n (sb-push-span sb xml copy lt)))))
+        (t (xml-strip-comments xml copy (fx+ lt 1) n sb)))))
 
   ;; Linear-time tag-nesting scanner (O(N), depth-capped <= 16) matching `<Name>` / `<Name ...>` & `</Name>` (R3-1)!
   (def- xml-open-tag-at-p ((xml str) (i i64) (n i64) (tag str)) -> bool
     (let ((tl (len tag)))
-      (and (fx< (fx+ i tl) n)
-           (equal (sub xml i (fx+ i tl)) tag)
+      (and (fx< (fx+ i tl) n) (string-eq-at xml i tag)
            (let ((nc (byte xml (fx+ i tl))))
              (or (fx= nc 62) (fx= nc 32) (fx= nc 9) (fx= nc 10) (fx= nc 13) (fx= nc 47))))))
+
+  ;; Find needle (starting with '<') in xml[pos..n) in O(hit - pos), skipping <![CDATA[...]]> verbatim.
+  (def- xml-find-outside-cdata ((xml str) (pos i64) (n i64) (needle str)) -> i64
+    (let ((lt (bytes-find-byte xml pos 60)))
+      (cond
+        ((or (fx< lt 0) (fx>= lt n)) -1)
+        ((string-eq-at xml lt needle) (if (fx<= (fx+ lt (len needle)) n) lt -1))
+        ((string-eq-at xml lt "<![CDATA[")
+         (let ((cd1 (string-find xml "]]>" (fx+ lt 9))))
+           (if (or (fx< cd1 0) (fx> (fx+ cd1 3) n)) -1 (xml-find-outside-cdata xml (fx+ cd1 3) n needle))))
+        (t (xml-find-outside-cdata xml (fx+ lt 1) n needle)))))
+
+  ;; Find next open tag <Name (delimited by '>', '/', or ASCII whitespace) outside CDATA in xml[pos..n).
+  (def- xml-find-open-tag ((xml str) (pos i64) (n i64) (tag str)) -> i64
+    (let ((p (xml-find-outside-cdata xml pos n tag)))
+      (cond ((fx< p 0) -1) ((xml-open-tag-at-p xml p n tag) p) (t (xml-find-open-tag xml (fx+ p (len tag)) n tag)))))
 
   (def- xml-find-close-linear ((xml str) (i i64) (n i64) (open-t str) (close-t str) (depth i64)) -> i64
     (cond
       ((or (fx> depth 16) (fx>= i n)) -1)
       ((not (fx= (byte xml i) 60))
-       (let ((nx (string-find xml "<" (fx+ i 1))))
-         (if (fx< nx 0) -1 (xml-find-close-linear xml nx n open-t close-t depth))))
-      ((and (fx<= (fx+ i (len close-t)) n) (equal (sub xml i (fx+ i (len close-t))) close-t))
+       (let ((nx (bytes-find-byte xml (fx+ i 1) 60)))
+         (if (or (fx< nx 0) (fx>= nx n)) -1 (xml-find-close-linear xml nx n open-t close-t depth))))
+      ((and (fx<= (fx+ i 9) n) (string-eq-at xml i "<![CDATA["))
+       (let ((cd1 (string-find xml "]]>" (fx+ i 9))))
+         (if (or (fx< cd1 0) (fx> (fx+ cd1 3) n)) -1 (xml-find-close-linear xml (fx+ cd1 3) n open-t close-t depth))))
+      ((and (fx<= (fx+ i (len close-t)) n) (string-eq-at xml i close-t))
        (if (fx= depth 1) i (xml-find-close-linear xml (fx+ i (len close-t)) n open-t close-t (fx- depth 1))))
       ((xml-open-tag-at-p xml i n open-t)
        (let ((gt (string-find xml ">" (fx+ i (len open-t)))))
-         (if (fx< gt 0) -1
-           (let ((self-close (fx= (byte xml (fx- gt 1)) 47)))
-             (xml-find-close-linear xml (fx+ gt 1) n open-t close-t (if self-close depth (fx+ depth 1)))))))
+         (if (or (fx< gt 0) (fx>= gt n)) -1
+           (xml-find-close-linear xml (fx+ gt 1) n open-t close-t
+             (if (fx= (byte xml (fx- gt 1)) 47) depth (fx+ depth 1))))))
       (t (xml-find-close-linear xml (fx+ i 1) n open-t close-t depth))))
 
-  ;; Strip nested <History ...>...</History> blocks with depth tracking (V2C-16 / R3-1).
-  (def- xml-strip-history ((xml str) (pos i64) (n i64) (sb !strbuf)) -> (res/Result str str)
-    (let ((h0 (string-find xml "<History" pos)))
-      (cond
-        ((fx< h0 0) (res/Ok (strbuf-to-str (strbuf-push-str! sb (sub xml pos n)))))
-        ((not (xml-open-tag-at-p xml h0 n "<History"))
-         (xml-strip-history xml (fx+ h0 8) n (strbuf-push-str! sb (sub xml pos (fx+ h0 8)))))
-        (t
-         (let ((gt (string-find xml ">" (fx+ h0 8))))
-           (if (fx< gt 0) (res/Err "ERR_FORMAT: malformed <History> tag")
-             (if (fx= (byte xml (fx- gt 1)) 47)
-               (xml-strip-history xml (fx+ gt 1) n (strbuf-push-str! sb (sub xml pos h0)))
-               (let ((h1 (xml-find-close-linear xml (fx+ gt 1) n "<History" "</History>" 1)))
-                 (if (fx< h1 0) (res/Err "ERR_FORMAT: unclosed or over-nested <History>")
-                   (xml-strip-history xml (fx+ h1 10) n (strbuf-push-str! sb (sub xml pos h0))))))))))))
+  ;; Strip nested <History ...>...</History> blocks in O(N) with depth tracking while skipping CDATA.
+  (def- xml-strip-history ((xml str) (copy i64) (scan i64) (n i64) (sb !strbuf)) -> (res/Result str str)
+    (let ((h0 (xml-find-open-tag xml scan n "<History")))
+      (if (fx< h0 0) (sb-finish sb xml copy n)
+        (let ((gt (string-find xml ">" (fx+ h0 8))))
+          (cond
+            ((fx< gt 0) (res/Err "ERR_FORMAT: malformed <History> tag"))
+            ((fx= (byte xml (fx- gt 1)) 47)
+             (xml-strip-history xml (fx+ gt 1) (fx+ gt 1) n (sb-push-span sb xml copy h0)))
+            (t
+             (let ((h1 (xml-find-close-linear xml (fx+ gt 1) n "<History" "</History>" 1)))
+               (if (fx< h1 0) (res/Err "ERR_FORMAT: unclosed or over-nested <History>")
+                 (xml-strip-history xml (fx+ h1 10) (fx+ h1 10) n (sb-push-span sb xml copy h0))))))))))
 
   ;; Parse bounded decimal/hex numeric XML character entity (&#DD; or &#xHH;); rejects NUL/control < 0x20 except TAB.
   (def- xml-parse-num-ent ((raw str) (is-hex bool) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n) (if (or (fx= n 0) (fx> acc 127) (and (fx< acc 32) (not (fx= acc 9)))) -1 acc)
+    (if (fx>= i n)
+      (if (or (fx= n 0) (fx> acc 127) (and (fx< acc 32) (not (fx= acc 9)))) -1 acc)
       (let* ((c (byte raw i))
-             (d (if is-hex (hex-nib c) (if (and (fx>= c 48) (fx<= c 57)) (fx- c 48) -1)))
-             (base (if is-hex 16 10)))
+             (d (cond (is-hex (hex-nib c)) ((and (fx>= c 48) (fx<= c 57)) (fx- c 48)) (t -1))))
         (if (or (fx< d 0) (fx> acc 1000)) -1
-          (xml-parse-num-ent raw is-hex (fx+ i 1) n (fx+ (fx* acc base) d))))))
+          (xml-parse-num-ent raw is-hex (fx+ i 1) n (fx+ (fx* acc (if is-hex 16 10)) d))))))
 
-  ;; Decode standard XML entities (&amp; &lt; &gt; &quot; &apos;) + numeric ASCII refs (&#39; &#x26;) + unwrap CDATA (R3-1).
+  ;; Decode XML text content s[i..n): entities outside CDATA, verbatim concatenated <![CDATA[...]]> segments inside.
   (def- xml-unescape-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> (res/Result str str)
-    (if (fx>= i n) (res/Ok (strbuf-to-str sb))
-      (if (not (fx= (byte s i) 38))
-        (xml-unescape-loop s (fx+ i 1) n (strbuf-push-byte! sb (byte s i)))
-        (cond
-          ((and (fx<= (fx+ i 5) n) (equal (sub s i (fx+ i 5)) "&amp;"))
-           (xml-unescape-loop s (fx+ i 5) n (strbuf-push-byte! sb 38)))
-          ((and (fx<= (fx+ i 4) n) (equal (sub s i (fx+ i 4)) "&lt;"))
-           (xml-unescape-loop s (fx+ i 4) n (strbuf-push-byte! sb 60)))
-          ((and (fx<= (fx+ i 4) n) (equal (sub s i (fx+ i 4)) "&gt;"))
-           (xml-unescape-loop s (fx+ i 4) n (strbuf-push-byte! sb 62)))
-          ((and (fx<= (fx+ i 6) n) (equal (sub s i (fx+ i 6)) "&quot;"))
-           (xml-unescape-loop s (fx+ i 6) n (strbuf-push-byte! sb 34)))
-          ((and (fx<= (fx+ i 6) n) (equal (sub s i (fx+ i 6)) "&apos;"))
-           (xml-unescape-loop s (fx+ i 6) n (strbuf-push-byte! sb 39)))
-          ((and (fx<= (fx+ i 4) n) (fx= (byte s (fx+ i 1)) 35))
-           (let ((semi (string-find s ";" (fx+ i 2))))
-             (if (or (fx< semi 0) (fx> (fx- semi i) 8))
-               (res/Err "ERR_FORMAT: malformed XML numeric entity")
-               (let* ((is-x (or (fx= (byte s (fx+ i 2)) 120) (fx= (byte s (fx+ i 2)) 88)))
-                      (ds (sub s (if is-x (fx+ i 3) (fx+ i 2)) semi))
-                      (cp (xml-parse-num-ent ds is-x 0 (len ds) 0)))
-                 (if (fx< cp 0) (res/Err "ERR_FORMAT: illegal XML numeric entity")
-                   (xml-unescape-loop s (fx+ semi 1) n (strbuf-push-byte! sb cp)))))))
-          (t (xml-unescape-loop s (fx+ i 1) n (strbuf-push-byte! sb 38)))))))
+    (cond
+      ((fx>= i n) (res/Ok (strbuf-to-str sb)))
+      ((and (fx= (byte s i) 60) (fx<= (fx+ i 9) n) (string-eq-at s i "<![CDATA["))
+       (let ((cd1 (string-find s "]]>" (fx+ i 9))))
+         (if (or (fx< cd1 0) (fx> (fx+ cd1 3) n)) (res/Err "ERR_FORMAT: unclosed XML CDATA")
+           (xml-unescape-loop s (fx+ cd1 3) n (strbuf-push-str! sb (sub s (fx+ i 9) cd1))))))
+      ((not (fx= (byte s i) 38)) (xml-unescape-loop s (fx+ i 1) n (strbuf-push-byte! sb (byte s i))))
+      ((and (fx<= (fx+ i 5) n) (string-eq-at s i "&amp;")) (xml-unescape-loop s (fx+ i 5) n (strbuf-push-byte! sb 38)))
+      ((and (fx<= (fx+ i 4) n) (string-eq-at s i "&lt;")) (xml-unescape-loop s (fx+ i 4) n (strbuf-push-byte! sb 60)))
+      ((and (fx<= (fx+ i 4) n) (string-eq-at s i "&gt;")) (xml-unescape-loop s (fx+ i 4) n (strbuf-push-byte! sb 62)))
+      ((and (fx<= (fx+ i 6) n) (string-eq-at s i "&quot;")) (xml-unescape-loop s (fx+ i 6) n (strbuf-push-byte! sb 34)))
+      ((and (fx<= (fx+ i 6) n) (string-eq-at s i "&apos;")) (xml-unescape-loop s (fx+ i 6) n (strbuf-push-byte! sb 39)))
+      ((and (fx<= (fx+ i 4) n) (fx= (byte s (fx+ i 1)) 35))
+       (let ((semi (string-find s ";" (fx+ i 2))))
+         (if (or (fx< semi 0) (fx>= semi n) (fx> (fx- semi i) 8))
+           (res/Err "ERR_FORMAT: malformed XML numeric entity")
+           (let* ((is-x (or (fx= (byte s (fx+ i 2)) 120) (fx= (byte s (fx+ i 2)) 88)))
+                  (ds (sub s (if is-x (fx+ i 3) (fx+ i 2)) semi))
+                  (cp (xml-parse-num-ent ds is-x 0 (len ds) 0)))
+             (if (fx< cp 0) (res/Err "ERR_FORMAT: illegal XML numeric entity")
+               (xml-unescape-loop s (fx+ semi 1) n (strbuf-push-byte! sb cp)))))))
+      (t (xml-unescape-loop s (fx+ i 1) n (strbuf-push-byte! sb 38)))))
 
   ;; Case-, whitespace-, and quote-insensitive Protected="True" / Protected='true' detector scanning ALL attrs!
   (def- xml-protected-scan ((lo str) (pos i64)) -> bool
@@ -647,10 +676,10 @@
   (def- xml-protected-attr-p ((hdr str)) -> bool
     (xml-protected-scan (bytes-ascii-downcase hdr) 0))
 
-  ;; Extract <Key>key</Key><Value ...>...</Value> STRICTLY within a single <String>...</String> element!
-  ;; Handles self-closing <Value/> (fixes cross-field password leak!), CDATA, case-insensitive Protected, duplicate keys (R3-1)!
+  ;; Extract <Key>key</Key><Value ...>...</Value> strictly within a single <String>...</String> element.
   (def- xml-string-block-val ((blk str)) -> (res/Result str str)
-    (let ((vp (string-find blk "<Value" 0)))
+    (let* ((bn (len blk))
+           (vp (xml-find-open-tag blk 0 bn "<Value")))
       (if (fx< vp 0) (res/Ok "")
         (let ((gt (string-find blk ">" vp)))
           (if (fx< gt 0) (res/Err "ERR_FORMAT: malformed <Value> tag")
@@ -661,36 +690,38 @@
                 ((and (fx> gt vp) (fx= (byte blk (fx- gt 1)) 47))
                  (res/Ok ""))
                 (t
-                 (let ((ve (string-find blk "</Value>" (fx+ gt 1))))
+                 (let ((ve (xml-find-outside-cdata blk (fx+ gt 1) bn "</Value>")))
                    (if (fx< ve 0) (res/Err "ERR_FORMAT: unclosed <Value> inside <String>")
-                     (let ((raw (sub blk (fx+ gt 1) ve)))
-                       (if (and (fx>= (len raw) 12) (equal (sub raw 0 9) "<![CDATA[")
-                                (equal (sub raw (fx- (len raw) 3) (len raw)) "]]>"))
-                         (res/Ok (sub raw 9 (fx- (len raw) 3)))
-                         (xml-unescape-loop raw 0 (len raw) (strbuf-new (len raw)))))))))))))))
+                     (xml-unescape-loop blk (fx+ gt 1) ve (strbuf-new (fx- ve (fx+ gt 1))))))))))))))
 
   (def- xml-tag-val-loop ((seg str) (pos i64) (k-pat str) (found bool) (val str)) -> (res/Result str str)
-    (let ((s0 (string-find seg "<String>" pos)))
-      (if (fx< s0 0) (res/Ok val)
-        (let ((s1 (string-find seg "</String>" (fx+ s0 8))))
-          (if (fx< s1 0) (res/Err "ERR_FORMAT: unclosed <String>")
+    (let* ((sn (len seg))
+           (s0 (xml-find-outside-cdata seg pos sn "<String>")))
+      (if (fx< s0 0)
+        (res/Ok val)
+        (let ((s1 (xml-find-outside-cdata seg (fx+ s0 8) sn "</String>")))
+          (if (fx< s1 0)
+            (res/Err "ERR_FORMAT: unclosed <String>")
             (let* ((blk (sub seg (fx+ s0 8) s1))
                    ;; Match <Key>...</Key> strictly BEFORE <Value (never inside <Value> CDATA!).
-                   (vp (string-find blk "<Value" 0))
+                   (vp (xml-find-open-tag blk 0 (len blk) "<Value"))
                    (k-hdr (if (fx< vp 0) blk (sub blk 0 vp))))
-              (if (fx< (string-find k-hdr k-pat 0) 0)
-                (xml-tag-val-loop seg (fx+ s1 9) k-pat found val)
-                (if found (res/Err "ERR_FORMAT: duplicate KeePass <Key> in <Entry>")
-                  (match (xml-string-block-val blk)
-                    ((res/Err e) (res/Err e))
-                    ((res/Ok v) (xml-tag-val-loop seg (fx+ s1 9) k-pat t v)))))))))))
+              (cond
+                ((fx< (xml-find-outside-cdata k-hdr 0 (len k-hdr) k-pat) 0)
+                 (xml-tag-val-loop seg (fx+ s1 9) k-pat found val))
+                (found
+                 (res/Err "ERR_FORMAT: duplicate KeePass <Key> in <Entry>"))
+                (t
+                 (match (xml-string-block-val blk)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok v) (xml-tag-val-loop seg (fx+ s1 9) k-pat t v)))))))))))
 
   (def- xml-tag-val ((seg str) (key str)) -> (res/Result str str)
     (xml-tag-val-loop seg 0 (cat "<Key>" key "</Key>") nil ""))
 
   (def- kp-xml-loop ((xml str) (pos i64) (n i64) (now-ms i64) (acc (list abi/VaultPlainEntry)))
       -> (res/Result (list abi/VaultPlainEntry) str)
-    (let ((p0 (string-find xml "<Entry>" pos)))
+    (let ((p0 (xml-find-outside-cdata xml pos n "<Entry>")))
       (if (fx< p0 0) (res/Ok (reverse acc))
         (let ((p1 (xml-find-close-linear xml (fx+ p0 7) n "<Entry" "</Entry>" 1)))
           (if (fx< p1 0) (res/Err "ERR_FORMAT: unclosed or over-nested <Entry>")
@@ -711,48 +742,53 @@
                             ((res/Err e) (res/Err e))
                             ((res/Ok acc1) (kp-xml-loop xml (fx+ p1 8) n now-ms acc1)))))))))))))))))
 
-  ;; Strip EVERY KeePass Recycle Bin <Group> under <Root> whose own direct <UUID> (before child <Group>/<Entry>)
-  ;; matches <RecycleBinUUID> (prevents deleted-entry resurrection & <Meta>/<DeletedObjects> decoy bypass!).
-  (def- xml-strip-rb-loop ((xml str) (pos i64) (n i64) (pat str) (sb !strbuf)) -> (res/Result str str)
-    (let ((g0 (string-find xml "<Group" pos)))
-      (cond
-        ((fx< g0 0) (res/Ok (strbuf-to-str (strbuf-push-str! sb (sub xml pos n)))))
-        ((not (xml-open-tag-at-p xml g0 n "<Group"))
-         (xml-strip-rb-loop xml (fx+ g0 6) n pat (strbuf-push-str! sb (sub xml pos (fx+ g0 6)))))
-        (t
-         (let ((gt (string-find xml ">" (fx+ g0 6))))
-           (if (fx< gt 0) (res/Err "ERR_FORMAT: malformed <Group> tag")
-             (if (fx= (byte xml (fx- gt 1)) 47)
-               (xml-strip-rb-loop xml (fx+ gt 1) n pat (strbuf-push-str! sb (sub xml pos (fx+ gt 1))))
-               (let ((g1 (xml-find-close-linear xml (fx+ gt 1) n "<Group" "</Group>" 1)))
-                 (if (fx< g1 0) (res/Err "ERR_FORMAT: unclosed <Group>")
-                   (let* ((body (sub xml (fx+ gt 1) g1))
-                          (ch-g (string-find body "<Group" 0))
-                          (ch-e (string-find body "<Entry" 0))
-                          (ch-n (string-find body "<Notes" 0))
-                          (ch-cd (string-find body "<![CDATA[" 0))
-                          (lim0 (if (and (fx>= ch-g 0) (or (fx< ch-e 0) (fx< ch-g ch-e))) ch-g ch-e))
-                          (lim1 (if (and (fx>= ch-n 0) (or (fx< lim0 0) (fx< ch-n lim0))) ch-n lim0))
-                          (lim2 (if (and (fx>= ch-cd 0) (or (fx< lim1 0) (fx< ch-cd lim1))) ch-cd lim1))
-                          (hdr (if (fx< lim2 0) body (sub body 0 lim2)))
-                          (u0 (string-find hdr "<UUID>" 0))
-                          (u1 (if (fx>= u0 0) (string-find hdr "</UUID>" (fx+ u0 6)) -1))
-                          (is-rb (and (fx>= u0 0) (fx>= u1 0) (equal (sub hdr u0 (fx+ u1 7)) pat))))
-                     (if is-rb
-                       (xml-strip-rb-loop xml (fx+ g1 8) n pat (strbuf-push-str! sb (sub xml pos g0)))
-                       (xml-strip-rb-loop xml (fx+ gt 1) n pat (strbuf-push-str! sb (sub xml pos (fx+ gt 1)))))))))))))))
+  ;; Extract and canonicalize text inside the first <open-t ...>...</close-t> in xml[pos..n) outside CDATA.
+  (def- xml-elem-uuid ((xml str) (pos i64) (n i64) (open-t str) (close-t str)) -> (res/Result str str)
+    (let ((u0 (xml-find-open-tag xml pos n open-t)))
+      (if (fx< u0 0) (res/Ok "")
+        (let ((gt (string-find xml ">" (fx+ u0 (len open-t)))))
+          (cond
+            ((or (fx< gt 0) (fx>= gt n)) (res/Err (cat "ERR_FORMAT: malformed " open-t "> tag")))
+            ((fx= (byte xml (fx- gt 1)) 47) (res/Ok ""))
+            (t
+             (let ((u1 (xml-find-outside-cdata xml (fx+ gt 1) n close-t)))
+               (if (fx< u1 0) (res/Err (cat "ERR_FORMAT: unclosed " open-t ">"))
+                 (match (xml-unescape-loop xml (fx+ gt 1) u1 (strbuf-new (fx- u1 (fx+ gt 1))))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok dec) (res/Ok (trim-ascii dec))))))))))))
+
+  ;; Strip every KeePass Recycle Bin <Group> under <Root> whose own direct canonical <UUID> matches ruuid.
+  (def- xml-strip-rb-loop ((xml str) (copy i64) (scan i64) (n i64) (ruuid str) (sb !strbuf)) -> (res/Result str str)
+    (let ((g0 (xml-find-open-tag xml scan n "<Group")))
+      (if (fx< g0 0) (sb-finish sb xml copy n)
+        (let ((gt (string-find xml ">" (fx+ g0 6))))
+          (cond
+            ((fx< gt 0) (res/Err "ERR_FORMAT: malformed <Group> tag"))
+            ((fx= (byte xml (fx- gt 1)) 47) (xml-strip-rb-loop xml copy (fx+ gt 1) n ruuid sb))
+            (t
+             (let ((g1 (xml-find-close-linear xml (fx+ gt 1) n "<Group" "</Group>" 1)))
+               (if (fx< g1 0) (res/Err "ERR_FORMAT: unclosed <Group>")
+                 (let* ((b0 (fx+ gt 1))
+                        (ch-g (xml-find-open-tag xml b0 g1 "<Group"))
+                        (ch-e (xml-find-open-tag xml b0 g1 "<Entry"))
+                        (lim (cond ((and (fx>= ch-g 0) (fx>= ch-e 0)) (if (fx< ch-g ch-e) ch-g ch-e))
+                                   ((fx>= ch-g 0) ch-g) ((fx>= ch-e 0) ch-e) (t g1))))
+                   (match (xml-elem-uuid xml b0 lim "<UUID" "</UUID>")
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok guuid)
+                      (if (equal guuid ruuid)
+                        (xml-strip-rb-loop xml (fx+ g1 8) (fx+ g1 8) n ruuid (sb-push-span sb xml copy g0))
+                        (xml-strip-rb-loop xml copy b0 n ruuid sb)))))))))))))
 
   (def- xml-strip-recycle-bin ((xml str)) -> (res/Result str str)
-    (let ((u0 (string-find xml "<RecycleBinUUID>" 0)))
-      (if (fx< u0 0) (res/Ok xml)
-        (let ((u1 (string-find xml "</RecycleBinUUID>" (fx+ u0 16))))
-          (if (fx< u1 0) (res/Ok xml)
-            (let ((ruuid (trim-ascii (sub xml (fx+ u0 16) u1))))
-              (if (or (fx= (len ruuid) 0) (equal ruuid "AAAAAAAAAAAAAAAAAAAAAA==")) (res/Ok xml)
-                (let ((r0 (string-find xml "<Root" 0)))
-                  (if (fx< r0 0) (res/Ok xml)
-                    (xml-strip-rb-loop xml r0 (len xml) (cat "<UUID>" ruuid "</UUID>")
-                      (strbuf-push-str! (strbuf-new (len xml)) (sub xml 0 r0))))))))))))
+    (let ((xn (len xml)))
+      (match (xml-elem-uuid xml 0 xn "<RecycleBinUUID" "</RecycleBinUUID>")
+        ((res/Err e) (res/Err e))
+        ((res/Ok ruuid)
+         (if (or (fx= (len ruuid) 0) (equal ruuid "AAAAAAAAAAAAAAAAAAAAAA==")) (res/Ok xml)
+           (let ((r0 (xml-find-open-tag xml 0 xn "<Root")))
+             (if (fx< r0 0) (res/Ok xml)
+               (xml-strip-rb-loop xml 0 r0 xn ruuid (strbuf-new 256)))))))))
 
   (def vlt-import-keepass-xml ((xml str) (now-ms i64)) -> (res/Result (list abi/VaultPlainEntry) str)
     (cond
@@ -760,13 +796,13 @@
       ((fx>= (string-find (bytes-ascii-upcase xml) "<!DOCTYPE" 0) 0) (res/Err "ERR_FORMAT: XML DOCTYPE forbidden"))
       ((fx>= (string-find (bytes-ascii-upcase xml) "<!ENTITY" 0) 0) (res/Err "ERR_FORMAT: XML ENTITY forbidden"))
       (t
-       (match (xml-strip-comments xml 0 (strbuf-new (len xml)))
+       (match (xml-strip-comments xml 0 0 (len xml) (strbuf-new 256))
          ((res/Err e) (res/Err e))
          ((res/Ok no-cmt)
           (match (xml-strip-recycle-bin no-cmt)
             ((res/Err e) (res/Err e))
             ((res/Ok no-rb)
-             (match (xml-strip-history no-rb 0 (len no-rb) (strbuf-new (len no-rb)))
+             (match (xml-strip-history no-rb 0 0 (len no-rb) (strbuf-new 256))
                ((res/Err e) (res/Err e))
                ((res/Ok clean-xml) (kp-xml-loop clean-xml 0 (len clean-xml) now-ms nil))))))))))
 
@@ -826,19 +862,21 @@
            ((res/Err err) (res/Err err))
            ((res/Ok tlv) (enc-entry-list-loop (cdr es) (strbuf-push-str! (strbuf-push-str! sb (u32-le (len tlv))) tlv))))))))
 
-  (def- dec-entry-list-loop ((b str) (pos i64) (rem i64) (acc (list abi/VaultPlainEntry)))
-      -> (res/Result (list abi/VaultPlainEntry) str)
-    (if (fx<= rem 0)
-      (if (fx= pos (len b)) (res/Ok (reverse acc)) (res/Err "ERR_CORRUPT: trailing AOSVLTBK1 bytes"))
-      (if (fx> (fx+ pos 4) (len b)) (res/Err "ERR_CORRUPT: truncated AOSVLTBK1 len")
-        (let* ((tl (u32-at b pos)) (p1 (fx+ pos 4)))
-          (if (or (fx< tl 60) (fx> (fx+ p1 tl) (len b))) (res/Err "ERR_CORRUPT: bad TLV len")
-            (match (abi/vlt-decode-entry-tlv (sub b p1 (fx+ p1 tl)))
-              ((res/Err e) (res/Err e))
-              ((res/Ok e0)
-               (match (canonicalize-bk-entry e0)
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok e1) (dec-entry-list-loop b (fx+ p1 tl) (fx- rem 1) (cons e1 acc)))))))))))
+  (def- dec-entry-list-loop ((b str) (pos i64) (rem i64) (acc (list abi/VaultPlainEntry))) -> (res/Result (list abi/VaultPlainEntry) str)
+    (cond
+      ((fx<= rem 0)
+       (if (fx= pos (len b)) (res/Ok (reverse acc)) (res/Err "ERR_CORRUPT: trailing AOSVLTBK1 bytes")))
+      ((fx> (fx+ pos 4) (len b))
+       (res/Err "ERR_CORRUPT: truncated AOSVLTBK1 len"))
+      (t
+       (let* ((tl (u32-at b pos)) (p1 (fx+ pos 4)))
+         (if (or (fx< tl 60) (fx> (fx+ p1 tl) (len b))) (res/Err "ERR_CORRUPT: bad TLV len")
+           (match (abi/vlt-decode-entry-tlv (sub b p1 (fx+ p1 tl)))
+             ((res/Err e) (res/Err e))
+             ((res/Ok e0)
+              (match (canonicalize-bk-entry e0)
+                ((res/Err e) (res/Err e))
+                ((res/Ok e1) (dec-entry-list-loop b (fx+ p1 tl) (fx- rem 1) (cons e1 acc)))))))))))
 
   (def- kdf-ok-p ((km i64) (kp i64) (kl i64) (allow-test bool)) -> bool
     (or (and (fx>= km 19456) (fx<= km 32768) (fx>= kp 2) (fx<= kp 8) (fx>= kl 1) (fx<= kl 4))
@@ -965,5 +1003,4 @@
              ((res/Ok rk1-32)
               (match (cr/hkdf-sha256 rk1-32 salt (cat "AOSVLTBK1-RK1-V1" (bytes-byte 0) uuid) 32)
                 ((res/Err e) (res/Err (cat "ERR_CRYPTO: " e)))
-                ((res/Ok kb) (restore-open-with-key hdr nonce (sub raw 78 (len raw)) kb))))))))))
-)
+                ((res/Ok kb) (restore-open-with-key hdr nonce (sub raw 78 (len raw)) kb)))))))))))
