@@ -84,14 +84,17 @@
                  (src (get-or bound "__xaf_src__" ""))
                  (st (xaf-node-start nd))
                  (en (xaf-node-end nd)))
-            (if (or bchg (fx< st 0) (fx= (len src) 0))
-              (values t cand)
-              (let* ((col (xaf-node-col nd))
-                     (hd-s (xaf-emit-node src (xaf-item-node hd-it) (fx+ col 1)))
-                     (emitted (xaf-t21a-emit-newtype src cand hd-s (cdr items2) (at nd 2) col)))
-                (if (equal emitted (sub src st en))
-                  (values nil nd)
-                  (values t cand))))))))))
+            (cond
+              (bchg (values t cand))
+              ((xaf-item-has-cmts-p hd-it) (values nil nd))
+              ((or (fx< st 0) (fx= (len src) 0)) (values t cand))
+              (t
+               (let* ((col (xaf-node-col nd))
+                      (hd-s (xaf-emit-node src (xaf-item-node hd-it) (fx+ col 1)))
+                      (emitted (xaf-t21a-emit-newtype src cand hd-s (cdr items2) (at nd 2) col)))
+                 (if (equal emitted (sub src st en))
+                   (values nil nd)
+                   (values t cand)))))))))))
 
 ;; Exercise one-line fitting, header+base then field wrapping, module nesting, `->>` guard, and idempotence for newtype.
 (def xaf-run-wave-t21a-self-tests () (!io !fs !exec)
@@ -188,7 +191,219 @@
       (let* ((s1 (cat "(newtype AccountTransactionIdentifier (i64 p (and (>= p 1) (<= p 999999999)))\n"
                       "  transaction-id)\n"))
              (ok-idem (xaf-st-unchanged "t21a-newtype-wrap-idempotent" s1 flags))
-             (ok-bad (xaf-thread-bad-head-p "newtype")))
+             (ok-bad (and (xaf-thread-bad-head-p "newtype") (xaf-thread-bad-head-p "macros/newtype"))))
         (progn
           (print (cat (if ok-bad "  [PASS] " "[FAIL] ") "t21a-newtype-thread-bad-head"))
-          (and ok-idem ok-bad))))))
+          (and ok-idem ok-bad)))
+      (xaf-st-t21a-macros-newtype-and-stream flags)
+      (xaf-st-t21a-discover-t2-and-head-cmt flags)
+      (xaf-st-t21a-linear-thread-and-andor flags)
+      (xaf-st-t21a-carry-and-seen-pins flags)
+      (xaf-st-t21a-linear-scaling-bounds flags))))
+
+;; Build an N-step 5-arg `let*` chain string for linear-time thread-last regression testing.
+(def- xaf-st-mk-thr-bnds ((i i64) (n i64) (acc xaf-StrList)) -> str
+  (if (fx> i n)
+    (bytes-concat (reverse acc))
+    (xaf-st-mk-thr-bnds (fx+ i 1) n
+      (cons (cat "         (x" (str i) " (f" (str i) " a b c d x" (str (fx- i 1)) "))\n") acc))))
+
+;; Build an N-deep left-nested `(and (and ...) xN)` expression string.
+(def- xaf-st-mk-land ((i i64) (n i64) (acc xaf-StrList)) -> str
+  (if (fx> i n)
+    (bytes-concat (cons (xaf-st-repeat n "(and " nil) (cons "x0" (reverse acc))))
+    (xaf-st-mk-land (fx+ i 1) n (cons (cat " x" (str i) ")") acc))))
+
+;; Build an N-deep right-nested `(and x0 (and x1 ...))` expression string.
+(def- xaf-st-mk-rand ((i i64) (n i64) (acc xaf-StrList)) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse (cons (cat "x" (str n) (xaf-st-repeat n ")" nil)) acc)))
+    (xaf-st-mk-rand (fx+ i 1) n (cons (cat "(and x" (str i) " ") acc))))
+
+;; Regression: `macros/newtype` preserves type-position `or`, applies newtype layout even with imports, and matches >4KB streaming mode.
+(def- xaf-st-t21a-macros-newtype-and-stream ((flags vec)) -> bool (!io)
+  (let* ((src-m (cat "(import macros :as macros)\n"
+                     "(macros/newtype Tag (or 'a (or 'b 'c)))\n"
+                     "(macros/newtype UserId\n"
+                     "  i64)\n"
+                     "(macros/newtype AccountTransactionIdentifier (i64 p (and (>= p 1) (<= p 999999999))) transaction-id)\n"))
+         (exp-m (cat "(import macros :as macros)\n"
+                     "(macros/newtype Tag (or 'a (or 'b 'c)))\n"
+                     "(macros/newtype UserId i64)\n"
+                     "(macros/newtype AccountTransactionIdentifier (i64 p (and (>= p 1) (<= p 999999999)))\n"
+                     "  transaction-id)\n"))
+         (ok-m (xaf-st-case "t21a-macros-newtype-type-and-layout" src-m exp-m flags))
+         (pad (xaf-st-repeat 80 ";; pad 012345678901234567890123456789012345678901234567890123456789\n" nil))
+         (body "(macros/newtype MyInt i64)\n(def f ((v (MyInt x (let ((a 1)) (let ((b 2)) (> a b)))))) -> i64\n  v)\n")
+         (ok-s
+           (bind (ok1 chg1 out1) (xaf-format-source body flags)
+             (bind (ok2 chg2 out2) (xaf-format-source (cat pad body) flags)
+               (bind (ok3 chg3 out3) (xaf-format-source out2 flags)
+                 (and ok1 chg1 ok2 chg2 (equal out2 (cat pad out1)) ok3 (null chg3) (equal out3 out2)))))))
+    (print (cat (if ok-s "  [PASS] " "[FAIL] ") "t21a-macros-newtype-stream-parity"))
+    (and ok-m ok-s)))
+
+;; Regression: `newtype`/`macros/newtype` are skipped by discovery and Tier-2 folding, and head comments cause no spurious rewrite.
+(def- xaf-st-t21a-discover-t2-and-head-cmt ((flags vec)) -> bool (!io)
+  (let* ((dcfg-low (vec t "auto-mac-" 1 5 nil))
+         (dcfg-ho (vec t "auto-mac-" 1 5 t))
+         (fold (vec t t t t t nil))
+         (s-disc (cat "(def f ()\n  (progn\n"
+                      "    (newtype A1 (i64 p (and (> 10 1) (< 10 65535))))\n"
+                      "    (newtype A2 (i64 p (and (> 10 1) (< 10 65535))))\n"
+                      "    (newtype A3 (i64 p (and (> 10 1) (< 10 65535))))\n"
+                      "    (newtype A4 (i64 p (and (> 10 1) (< 10 65535))))))\n"))
+         (s-disc-m (cat "(def f ()\n  (progn\n"
+                        "    (macros/newtype B1 (i64 p (and (> 10 1) (< 10 65535))))\n"
+                        "    (macros/newtype B2 (i64 p (and (> 10 1) (< 10 65535))))\n"
+                        "    (macros/newtype B3 (i64 p (and (> 10 1) (< 10 65535))))\n"
+                        "    (macros/newtype B4 (i64 p (and (> 10 1) (< 10 65535))))))\n"))
+         (s-t2 (cat "(defmacro mk-nt (n) `(newtype ,n i64))\n"
+                    "(defmacro mk-mnt (n) `(macros/newtype ,n i64))\n"
+                    "(def f () (progn (newtype A i64) (macros/newtype B i64)))\n"))
+         (ok-dt
+           (bind (okd1 _o1 t1) (xaf-discover-sources (list (cons "nt.aln" s-disc)) dcfg-low)
+             (bind (okd2 _o2 t2) (xaf-discover-sources (list (cons "nt.aln" s-disc)) dcfg-ho)
+               (bind (okd3 _o3 t3) (xaf-discover-sources (list (cons "mnt.aln" s-disc-m)) dcfg-low)
+                 (bind (okf chgf outf) (xaf-format-source s-t2 fold)
+                   (and okd1 (null t1) okd2 (null t2) okd3 (null t3)
+                        okf (null chgf) (equal outf s-t2)
+                        (xaf-disc-skip-form-p "newtype" (map))
+                        (xaf-disc-skip-form-p "macros/newtype" (map))
+                        (xaf-t2-bad-tmpl-head-p (vec 'atom "newtype" "newtype" -1 -1 -1 t))
+                        (xaf-t2-bad-tmpl-head-p (vec 'atom "macros/newtype" "macros/newtype" -1 -1 -1 t))))))))
+         (c1 "(newtype ; eol\n  Foo i64)\n")
+         (c2 "(\n  ; lead\n  newtype Foo i64)\n")
+         (c3 "(macros/newtype ; eol\n  Foo i64)\n")
+         (c4 "(newtype ; eol\n  Foo (i64 p (let ((a 1)) (let ((b 2)) (> p (+ a b))))))\n")
+         (ok-hc
+           (and (xaf-st-check-idem c1 flags nil "")
+                (xaf-st-check-idem c2 flags nil "")
+                (xaf-st-check-idem c3 flags nil "")
+                (xaf-st-check-idem c4 flags t "(let*"))))
+    (print (cat (if ok-dt "  [PASS] " "[FAIL] ") "t21a-newtype-skip-discover-and-t2"))
+    (print (cat (if ok-hc "  [PASS] " "[FAIL] ") "t21a-newtype-head-comment-no-spurious-chg"))
+    (and ok-dt ok-hc)))
+
+;; Build an N-deep left-nested `(and ; hK\n (and ...) xN)` expression string with per-level head comments.
+(def- xaf-st-mk-land-hcmt ((i i64) (n i64) (opens xaf-StrList) (closes xaf-StrList)) -> str
+  (if (fx> i n)
+    (bytes-concat (xaf-append (reverse opens) (cons "x0" (reverse closes))))
+    (xaf-st-mk-land-hcmt (fx+ i 1) n
+      (cons (cat "(and ; h" (str i) "\n  ") opens)
+      (cons (cat " x" (str i) ")") closes))))
+
+;; Format `src` `k` times sequentially, returning nil if a formatting call fails.
+(def- xaf-st-time-fmt-loop ((src str) (flags vec) (k i64)) -> bool
+  (if (fx<= k 0)
+    t
+    (bind (ok _chg _out) (xaf-format-source src flags)
+      (if (null ok) nil (xaf-st-time-fmt-loop src flags (fx- k 1))))))
+
+;; Measure the minimum elapsed nanoseconds across `trials` runs of formatting `src` `k` times.
+(def- xaf-st-min-ns ((src str) (flags vec) (k i64) (trials i64) (best i64)) -> i64 (!io)
+  (if (fx<= trials 0)
+    best
+    (let* ((t0 (sys-time-ns))
+           (ok (xaf-st-time-fmt-loop src flags k))
+           (dt (fx- (sys-time-ns) t0)))
+      (if (null ok)
+        -1
+        (let ((d (if (fx< dt 1) 1 dt)))
+          (xaf-st-min-ns src flags k (fx- trials 1) (if (or (fx< best 0) (fx< d best)) d best)))))))
+
+;; Verify linear scaling: 1 run of `s-big` (size K*N) must take <= 3.0x as long as K runs of `s-small` (size N).
+(def- xaf-st-linear-ratio-ok ((s-small str) (k i64) (s-big str) (flags vec)) -> bool (!io)
+  (let* ((_w1 (xaf-st-time-fmt-loop s-small flags 1))
+         (_w2 (xaf-st-time-fmt-loop s-big flags 1))
+         (ts (xaf-st-min-ns s-small flags k 5 -1))
+         (tb (xaf-st-min-ns s-big flags 1 5 -1)))
+    (and (fx> ts 0) (fx> tb 0) (fx<= (fx* tb 10) (fx* ts 30)))))
+
+;; Regression: multi-step thread seen-set, quasiquote-sym thread, macros/newtype shadow, carried/frame-pop comments, and 3-arg fold.
+(def- xaf-st-t21a-carry-and-seen-pins ((flags vec)) -> bool (!io)
+  (let* ((fold (vec t t t t t nil))
+         (s-f4f (cat "(def f (x0)\n  (let* ((x1 (f1 x0))\n         (x2 (f2 x1))\n         (x3 (f3 x2))\n"
+                     "         (x4 (f4 x1 x3)))\n    (g x4)))\n"))
+         (e-f4f (cat "(def f (x0)\n  (let ((x1 (f1 x0)))\n    (->> x1\n      f2\n      f3\n      (f4 x1)\n      g)))\n"))
+         (s-f4b (cat "(def f (x0)\n  (let* ((x1 (f1 x0))\n         (x2 (f2 x1))\n         (x3 (f3 x2)))\n"
+                     "    (g x1 x3)))\n"))
+         (e-f4b (cat "(def f (x0)\n  (let ((x1 (f1 x0)))\n    (->> x1\n      f2\n      f3\n      (g x1))))\n"))
+         (s-f4d (cat "(def f (x0)\n  (let* ((x1 (f1 x0))\n         (x2 (f2 x1))\n         (x3 (f3 `(a x1) x2)))\n"
+                     "    (g x3)))\n"))
+         (e-f4d "(def f (x0)\n  (->> x0\n    f1\n    f2\n    (f3 `(a x1))\n    g))\n")
+         (s-f1d "(def f (macros/newtype)\n  (macros/newtype\n    A\n    i64))\n")
+         (s-f5d "(def f (a b c d)\n  (and (and a b) ; c1\n    (and c d)))\n")
+         (s-f5h "(def f (a b c)\n  (and ; h1\n    (and ; h2\n      (and ; h3\n        a b) c)))\n")
+         (s-f5l (cat "(def f (a b c)\n  (and\n    (and a b\n      ; t1\n      ; t2\n      ) ; e1\n"
+                     "    c\n    ; outer\n    ))\n"))
+         (s-f5n (cat "(def f (a b)\n  (and\n    (and\n      (and a b\n        ; t1\n        ; t2\n        ) ; e1\n"
+                     "      ; t3\n      ; t4\n      ) ; e2\n    ; outer\n    ))\n"))
+         (s-tri (cat "(defmacro tri-ok (x y z) `(and (> ,x 0) (> ,y 0) (> ,z 0)))\n"
+                     "(def f (a b c d)\n  (and (and (and (> a 0) (> b 0)) (> c 0)) (> d 0)))\n"))
+         (e-tri (cat "(defmacro tri-ok (x y z) `(and (> ,x 0) (> ,y 0) (> ,z 0)))\n"
+                     "(def f (a b c d)\n  (and (tri-ok a b c) (> d 0)))\n"))
+         (ok
+           (and (bind (o _c out) (xaf-format-source s-f4f flags) (and o (equal out e-f4f)))
+                (bind (o _c out) (xaf-format-source s-f4b flags) (and o (equal out e-f4b)))
+                (bind (o _c out) (xaf-format-source s-f4d flags) (and o (equal out e-f4d)))
+                (xaf-st-check-idem s-f1d flags nil "")
+                (xaf-st-check-idem s-f5d flags t "; c1")
+                (bind (o _c out) (xaf-format-source s-f5d flags) (and o (xaf-check-comments-preserved s-f5d out)))
+                (xaf-st-check-idem s-f5h flags t "; h3")
+                (bind (o _c out) (xaf-format-source s-f5h flags) (and o (xaf-check-comments-preserved s-f5h out)))
+                (xaf-st-check-idem s-f5l flags t "; outer")
+                (bind (o _c out) (xaf-format-source s-f5l flags) (and o (xaf-check-comments-preserved s-f5l out)))
+                (xaf-st-check-idem s-f5n flags t "; outer")
+                (bind (o _c out) (xaf-format-source s-f5n flags) (and o (xaf-check-comments-preserved s-f5n out)))
+                (bind (o chg out) (xaf-format-source s-tri fold) (and o chg (equal out e-tri))))))
+    (print (cat (if ok "  [PASS] " "[FAIL] ") "t21a-andor-carry-and-thread-seen-pins"))
+    ok))
+
+;; Regression: equal-work scaling pins fail decisively on O(N^2) thread/and-or/comment/fold-macros loops.
+(def- xaf-st-t21a-linear-scaling-bounds ((flags vec)) -> bool (!io)
+  (let* ((fold (vec t t t t t nil))
+         (mac "(defmacro both-ok (x y) `(and (> ,x 0) (> ,y 0)))\n")
+         (thr-s (cat "(def f (x0 a b c d)\n  (let* (\n" (xaf-st-mk-thr-bnds 1 200 nil) ")\n    (g a b c d x200)))\n"))
+         (thr-b (cat "(def f (x0 a b c d)\n  (let* (\n" (xaf-st-mk-thr-bnds 1 1600 nil) ")\n    (g a b c d x1600)))\n"))
+         (hc-s (cat "(def f ()\n  " (xaf-st-mk-land-hcmt 1 250 nil nil) ")\n"))
+         (hc-b (cat "(def f ()\n  " (xaf-st-mk-land-hcmt 1 2000 nil nil) ")\n"))
+         (la-s (cat "(def f ()\n  " (xaf-st-mk-land 1 150 nil) ")\n"))
+         (la-b (cat "(def f ()\n  " (xaf-st-mk-land 1 1800 nil) ")\n"))
+         (ok-thr (xaf-st-linear-ratio-ok thr-s 8 thr-b flags))
+         (ok-hc (xaf-st-linear-ratio-ok hc-s 8 hc-b flags))
+         (ok-fm (xaf-st-linear-ratio-ok la-s 12 la-b fold))
+         (ok-fmm (xaf-st-linear-ratio-ok (cat mac la-s) 12 (cat mac la-b) fold))
+         (ok (and ok-thr ok-hc ok-fm ok-fmm)))
+    (print (cat (if ok "  [PASS] " "[FAIL] ") "t21a-linear-scaling-bounds"))
+    ok))
+
+;; Regression: O(N) thread-last suffix analysis and iterative top-down `and`/`or` flattening preserve comments and `--fold-macros`.
+(def- xaf-st-t21a-linear-thread-and-andor ((flags vec)) -> bool (!io)
+  (let* ((fold (vec t t t t t nil))
+         (s-thr (cat "(def f (x0 a b c d)\n  (let* (\n" (xaf-st-mk-thr-bnds 1 800 nil) ")\n    (g a b c d x800)))\n"))
+         (s-use (cat "(def f (x0)\n  (let* ((x1 (f1 x0))\n         (x2 (f2 x1))\n         (x3 (f3 x1 x2)))\n    (g x3)))\n"))
+         (e-use (cat "(def f (x0)\n  (let ((x1 (f1 x0)))\n    (->> x1\n      f2\n      (f3 x1)\n      g)))\n"))
+         (s-land (cat "(def f ()\n  " (xaf-st-mk-land 1 1600 nil) ")\n"))
+         (s-rand (cat "(def f ()\n  " (xaf-st-mk-rand 0 1600 nil) ")\n"))
+         (s-acmt (cat "(def f (a b c d)\n  (and\n    (and\n      (and a ; c1\n        b ; c2\n        ) ; c3\n"
+                      "      c ; c4\n      ) ; c5\n    d ; c6\n    ))\n"))
+         (s-rcmt (cat "(def f (a b c)\n  (and a\n    (and b ; c1\n      (and c ; c2\n        ) ; c3\n      ) ; c4\n    ))\n"))
+         (s-afold (cat "(defmacro both-ok (x y) `(and (> ,x 0) (> ,y 0)))\n"
+                       "(def f (a b c)\n  (and (and (> a 0) (> b 0)) (> c 0)))\n"))
+         (e-afold (cat "(defmacro both-ok (x y) `(and (> ,x 0) (> ,y 0)))\n"
+                       "(def f (a b c)\n  (and (both-ok a b) (> c 0)))\n"))
+         (ok-all
+           (and (xaf-st-check-idem s-thr flags t "(->> x0")
+                (bind (oku _cu outu) (xaf-format-source s-use flags) (and oku (equal outu e-use)))
+                (xaf-st-check-idem s-land flags t "(and x0")
+                (xaf-st-check-idem s-rand flags t "(and x0")
+                (xaf-st-check-idem s-acmt flags t "; c6")
+                (bind (oka _ca outa) (xaf-format-source s-acmt flags)
+                  (and oka (xaf-check-comments-preserved s-acmt outa)))
+                (bind (okr _cr outr) (xaf-format-source s-rcmt flags)
+                  (and okr (xaf-check-comments-preserved s-rcmt outr)))
+                (bind (okf chgf outf) (xaf-format-source s-afold fold)
+                  (and okf chgf (equal outf e-afold))))))
+    (print (cat (if ok-all "  [PASS] " "[FAIL] ") "t21a-linear-thread-and-andor-flatten"))
+    ok-all))
