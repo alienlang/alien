@@ -720,7 +720,7 @@
 
 ;; Records one forward edge `bref` (a `blk-ref`) leaving the block of RPO rank r: the target's pend-m entry gains the
 ;; edge's argument values. Back edges (to a rank at or before r) add nothing; their targets' parameters are unknown.
-(def xa-air-opt-kb-edge (bref r rn blkidx av-m valtbl pend-m)
+(def- xa-air-opt-kb-edge (bref r rn blkidx av-m valtbl (pend-m !map)) -> !map
   (let ((s (if (and (pairp bref) (eq (car bref) 'blk-ref)) (get blkidx (xa-air-v-op-arg1 bref)) nil)))
     (if (null s)
       pend-m
@@ -731,7 +731,7 @@
             (put pend-m s (cons (if (null args) nil (xa-air-opt-kb-arg-avs args av-m valtbl nil nil)) (get pend-m s)))))))))
 
 ;; Records every `blk-ref` and `sw-arm` target among terminator operands as a live edge.
-(def xa-air-opt-kb-edges-all (args r rn blkidx av-m valtbl pend-m)
+(def- xa-air-opt-kb-edges-all (args r rn blkidx av-m valtbl (pend-m !map)) -> !map
   (if (null args)
     pend-m
     (let* ((a (car args))
@@ -741,7 +741,7 @@
         (if (null bref) pend-m (xa-air-opt-kb-edge bref r rn blkidx av-m valtbl pend-m))))))
 
 ;; Records the live out-edges of a terminator: a `br` on a decided condition keeps only its taken edge.
-(def xa-air-opt-kb-edges (term r rn blkidx av-m fold-m valtbl pend-m)
+(def- xa-air-opt-kb-edges (term r rn blkidx av-m fold-m valtbl (pend-m !map)) -> !map
   (let* ((args (if (null term) nil (xa-air-term-args term)))
          (cv (if (and (not (null term)) (equal (str (xa-air-term-op term)) "br")
                       (eq (xa-air-v-op-tag (car args)) 'var))
@@ -801,7 +801,7 @@
 
 ;; Marks every target of a terminator operand (`blk-ref` or `sw-arm`) at or before RPO rank r as a back-edge
 ;; target in back-m.
-(def xa-air-opt-kb-back-args (args r rn blkidx back-m)
+(def xa-air-opt-kb-back-args (args r rn blkidx (back-m !map)) -> !map
   (if (null args)
     back-m
     (let* ((a (car args))
@@ -827,7 +827,7 @@
       (xa-air-opt-kb-spec-scan (cdr rpo) blocks blkidx (xa-air-opt-kb-spec-insts insts 0 (vec-len insts) blkidx spec-m)))))
 
 ;; Back-edge targets (loop headers) of the reachable blocks rpo.
-(def xa-air-opt-kb-back (rpo blocks rn blkidx back-m)
+(def xa-air-opt-kb-back (rpo blocks rn blkidx (back-m !map)) -> !map
   (if (null rpo)
     back-m
     (let* ((b (car rpo))
@@ -838,7 +838,7 @@
 ;; Forward walk over the blocks rpo. A block is live when it is the entry, a handler, a special target (pre-scanned
 ;; into spec-m), a back-edge target (its back edge may come from a live block visited later) or has a live forward
 ;; incoming edge; other blocks are dead and skipped. Returns (av-m fold-m live-m cand).
-(def xa-air-opt-kb-walk (rpo blocks blkidx rn valtbl av-m fold-m slen-m spec-m pend-m back-m live-m cand)
+(def xa-air-opt-kb-walk (rpo blocks blkidx rn valtbl av-m fold-m slen-m spec-m (pend-m !map) back-m (live-m !map) cand)
   (if (null rpo)
     (list av-m fold-m live-m cand)
     (let* ((b (car rpo))
@@ -854,7 +854,7 @@
                (ir (xa-air-opt-kb-insts insts 0 (vec-len insts) blocks blkidx valtbl av1 fold-m slen-m spec-m cand))
                (av2 (car ir))
                (fold2 (nth 1 ir))
-               (pend2 (xa-air-opt-kb-edges (xa-air-blk-term blk) (xa-air-opt-rn-get rn b) rn blkidx av2 fold2 valtbl pend-m)))
+               ((pend2 !map) (xa-air-opt-kb-edges (xa-air-blk-term blk) (xa-air-opt-rn-get rn b) rn blkidx av2 fold2 valtbl pend-m)))
           (xa-air-opt-kb-walk (cdr rpo) blocks blkidx rn valtbl av2 fold2 (nth 2 ir) (nth 3 ir) pend2 back-m
             (put live-m b t) (car (cdr (cdr (cdr (cdr ir)))))))))))
 
