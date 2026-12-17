@@ -1479,8 +1479,7 @@ pub fn xa_be_x64_leaf_emit_tramp_tags(c_sym: Val, alien_fn: Val, params: Val, re
         let __th_4 = cons(vec![16, 10, "rt_lib_err_active"], __th_3);
         let __th_5 = cons(vec![25, 11, 10], __th_4);
         let __th_6 = cons(vec![16, 10, "rt_lib_init_errbuf"], __th_5);
-        let __th_7 = cons(vec![31, 10, 255], __th_6);
-        cons(vec![25, 11, 10], __th_7)
+        cons(vec![25, 11, 10], __th_6)
     };
     let g1 = cons(vec![5, "ne", l_slow], xa_be_x64_leaf_chk_args_td(eps, win64_p, g0));
     let g2 = xa_be_x64_leaf_tag_args_td(eps, 0, 0, 0, win64_p, g1);

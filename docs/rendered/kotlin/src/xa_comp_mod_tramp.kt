@@ -3100,7 +3100,6 @@ private fun xaFfiCstrEmitTramp(cSym: Any?, flbl: Any?, params: Any?, retTy: Any?
             listOf(16L, 10L, "rt_lib_err_active"),
             listOf(25L, 11L, 10L),
             listOf(16L, 10L, "rt_lib_init_errbuf"),
-            listOf(31L, 10L, 255L),
             listOf(25L, 11L, 10L)
         ),
         null

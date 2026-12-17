@@ -2947,13 +2947,7 @@ private fun xaAirRtPalWinInitAndAttach(): Any? {
                 0L,
                 1L
             ),
-            listOf(
-                "store",
-                "i8",
-                listOf("i64->ptr", listOf("sym-addr", "rt_lib_init_errbuf")),
-                0L,
-                listOf("trunc", "i8", 0L)
-            ),
+            listOf("store", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_init_errbuf")), 0L, 0L),
             listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_init_state")), 0L, 1L),
             listOf("ret", 0L)
         ),

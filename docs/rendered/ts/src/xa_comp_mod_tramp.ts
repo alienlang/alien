@@ -3020,7 +3020,6 @@ function xaFfiCstrEmitTramp(cSym: unknown, flbl: unknown, params: unknown, retTy
       [16n, 10n, "rt_lib_err_active"],
       [25n, 11n, 10n],
       [16n, 10n, "rt_lib_init_errbuf"],
-      [31n, 10n, 255n],
       [25n, 11n, 10n]
     ],
     null
