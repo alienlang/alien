@@ -312,17 +312,19 @@
     (if (fx= g 0) b (literal-groups v (fx+ i 8) n wd (fx- g 1) (pack-group v i n wd 0 0 b))))
 
   ;; Greedy hybrid encoder: runs of at least 8 equal values become RLE runs, everything else is bit-packed in
-  ;; groups of 8. A bit-packed run only ends at a multiple of 8 values or at the end of the input.
+  ;; groups of 8. A bit-packed run only ends at a multiple of 8 values or at the end of the input; stepping i by
+  ;; 8 when k < 8 preserves (i - lit) % 8 == 0 and skips 7 redundant run-length scans per unaligned literal group.
   (def- encode-loop ((v i64-vec) (i i64) (lit i64) (n i64) (wd i64) (b !strbuf)) -> !strbuf
     (cond
       ((fx= i n) (if (fx< lit i) (literal-run v lit n n wd b) b))
       (t (let ((k (run-length v i n (i64-vec-ref v i) 1 1048576)))
-           (if (and (fx>= k 8) (fx= (fxand (fx- i lit) 7) 0))
+           (if (fx>= k 8)
              (let (((b2 !strbuf) (if (fx< lit i) (literal-run v lit i n wd b) b)))
                (encode-loop v (fx+ i k) (fx+ i k) n wd
                             (emit-bytes (i64-vec-ref v i) (fxshr (fx+ wd 7) 3)
                                         (strbuf-push-str! b2 (w/uvar (fxshl k 1))))))
-             (encode-loop v (fx+ i 1) lit n wd b))))))
+             (let ((nxt (fx+ i 8)))
+               (encode-loop v (if (fx< nxt n) nxt n) lit n wd b)))))))
 
   ;; Encodes nonnegative values below 2^wd as an RLE/bit-packed hybrid stream without a length prefix.
   (def hybrid-encode ((v i64-vec) (wd i64)) -> str

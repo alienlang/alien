@@ -463,8 +463,8 @@
               (want (imin srem (imin avail room-c)))
               (room-o (fx- max-o tot)))
          (cond
+           ((and (fx> want work) (fx< work room-o)) (PhaseFail (with-stored st 2 srem tot work) (df/DeflateWorkBudget)))
            ((fx> want room-o) (PhaseFail (with-stored st 2 srem tot work) (df/DeflateOutputLimit)))
-           ((fx> want work) (PhaseFail (with-stored st 2 srem tot work) (df/DeflateWorkBudget)))
            (t (let (((o1 !strbuf) (strbuf-push-slice! out inp pos (fx+ pos want))))
                 (do-stored-loop st inp (fx+ pos want) end bb bc room (fx+ emitted want)
                                 (fx- srem want) (fx+ tot want) max-o (fx- work want) o1))))))))
@@ -582,10 +582,11 @@
       (cond
         ((fx<= mrem 0) (PhaseNext (with-match st 5 0 0 tot work) pos bb bc 0 (strbuf-to-str out)))
         ((fx<= room 0) (PhasePause st bb bc pos (strbuf-to-str out) nil))
-        (t (let* ((k (imin mrem room)))
+        (t (let* ((k (imin mrem room))
+                  (room-o (fx- max-o tot)))
              (cond
-               ((fx> k (fx- max-o tot)) (PhaseFail st (df/DeflateOutputLimit)))
-               ((fx< work k) (PhaseFail st (df/DeflateWorkBudget)))
+               ((and (fx< work k) (fx< work room-o)) (PhaseFail st (df/DeflateWorkBudget)))
+               ((fx> k room-o) (PhaseFail st (df/DeflateOutputLimit)))
                (t (let* (((o1 !strbuf) (push-match! out (inflatest-win st) 0 mdist k))
                          (rem1 (fx- mrem k)))
                     (if (fx= rem1 0)
@@ -664,10 +665,11 @@
                     (cond
                       ((fx= ms 1) (PhasePause (with-match st 5 0 0 tot work) b1 c1 p1 (strbuf-to-str out) nil))
                       ((fx< ms 0) (match-hdr-fail st tot work w2 ms))
-                      (t (let ((k (imin mlen (fx- room emitted))))
+                      (t (let ((k (imin mlen (fx- room emitted)))
+                               (room-o (fx- max-o tot)))
                            (cond
-                             ((fx> k (fx- max-o tot)) (PhaseFail (with-match st 6 mlen mdist tot w2) (df/DeflateOutputLimit)))
-                             ((fx< w2 k) (PhaseFail (with-match st 6 mlen mdist tot w2) (df/DeflateWorkBudget)))
+                             ((and (fx< w2 k) (fx< w2 room-o)) (PhaseFail (with-match st 6 mlen mdist tot w2) (df/DeflateWorkBudget)))
+                             ((fx> k room-o) (PhaseFail (with-match st 6 mlen mdist tot w2) (df/DeflateOutputLimit)))
                              (t (let* (((o1 !strbuf) (push-match! out (inflatest-win st) emitted mdist k))
                                        (rem1 (fx- mlen k)) (tot1 (fx+ tot k)) (w3 (fx- w2 k)))
                                   (if (fx= rem1 0)

@@ -887,6 +887,52 @@
     (is-err (h3s/h3-validate-fields (list (cons ":method" "GET") (cons ":scheme" "https") (cons ":path" "/a b HTTP/1.1")) t)))
   7)
 
+;; Builds n unacked non-blocking stream refs referencing entry 0 on a max-blocked=0 encoder table.
+(def- qp-add-unacked ((tbl qp/QpackTable) (i i64) (n i64) (hdr (list (pair str str)))) -> qp/QpackTable
+  (if (fx>= i n) tbl
+    (let ((er (qp/qpack-encode-section-stream tbl (fx+ i 10) hdr nil)))
+      (qp-add-unacked (qp/qpackencres-tbl er) (fx+ i 1) n hdr))))
+
+;; Encodes n sections on the same base table and returns total encoded bytes.
+(def- qp-enc-batch ((tbl qp/QpackTable) (n i64) (hdrs (list (pair str str))) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (let ((er (qp/qpack-encode-section-stream tbl 9999 hdrs nil)))
+      (qp-enc-batch tbl (fx- n 1) hdrs (fx+ acc (len (qp/qpackencres-block er)))))))
+
+;; Builds n distinct miss headers that exceed remaining capacity so each triggers eviction check.
+(def- qp-miss-hdrs ((i i64) (n i64) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (fx>= i n) (reverse acc)
+    (qp-miss-hdrs (fx+ i 1) n (cons (cons (cat "x-m-" (str i)) "1111111111111111111111111111") acc))))
+
+;; Best of k timings for qp-enc-batch.
+(def- qp-batch-best ((tbl qp/QpackTable) (n i64) (hdrs (list (pair str str))) (k i64) (acc i64)) -> i64 !io
+  (if (fx<= k 0) acc
+    (let* ((t0 (sys-time-ns))
+           (b (qp-enc-batch tbl n hdrs 0))
+           (d (fx- (sys-time-ns) t0)))
+      (if (fx<= b 0) -1 (qp-batch-best tbl n hdrs (fx- k 1) (if (fx< d acc) d acc))))))
+
+;; Self-relative QPACK scaling pin: (1) all-static no-insert path with U=200 unacked streams stays within 3x of U=0
+;; (catches eager base-evict-limit), and (2) 48-field eviction-check path with U=200 stays within 4x of U=1 (catches per-field recompute).
+(def- test-qpack-evict-scaling () -> i64 !io
+  (let* ((t0 (need "qp scale t0" (qp/qpack-table-new-encoder 128 128 0)))
+         (e-seed (qp/qpack-encode-section-stream t0 1 (list (cons "x-anchor" "1111111111111111111111111111")) nil))
+         (t-kr1 (qp/qpackstreamres-tbl
+                  (qp/qpack-apply-decoder-stream (qp/qpackencres-tbl e-seed) (qp/qpack-enc-ic-inc 1))))
+         (anchor (list (cons "x-anchor" "1111111111111111111111111111")))
+         (t-u1 (qp-add-unacked t-kr1 0 1 anchor))
+         (t-u200 (qp-add-unacked t-kr1 0 200 anchor))
+         (stat (list (cons ":method" "GET") (cons ":scheme" "https") (cons ":path" "/")))
+         (ts0 (qp-batch-best t0 1500 stat 5 999999999999))
+         (ts200 (qp-batch-best t-u200 1500 stat 5 999999999999))
+         (miss (qp-miss-hdrs 0 48 nil))
+         (tm1 (qp-batch-best t-u1 40 miss 5 999999999999))
+         (tm200 (qp-batch-best t-u200 40 miss 5 999999999999)))
+    (check "qpack scale setup u=200" (fx= (qp/qpacktable-unacked-count t-u200) 200))
+    (check "qpack lazy no-insert static U=200 within 3x of U=0" (and (fx> ts0 0) (fx<= ts200 (fx* ts0 3))))
+    (check "qpack hoisted eviction-check U=200 within 4x of U=1" (and (fx> tm1 0) (fx<= tm200 (fx* tm1 4))))
+    3))
+
 ;; Run every phase and print the PASS summary.
 (def xa-cli-main () -> i64 (!io !actors !fs-ro !try)
   (let* ((units (fx+ (test-alt-svc) (fx+ (test-early-data) (fx+ (test-fields) (fx+ (test-h3-pseudo-and-resp-te) (fx+ (test-status-host-cfg) (fx+ (test-admit-finalize) (test-w4-framing))))))))
@@ -894,6 +940,7 @@
     (print (cat "PASS h3_server_test: units="
                 (str (fx+ units (fx+ (test-small-data) (fx+ (test-frame-budget) (fx+ (test-interim-ctl-dyn-trailers)
                                                                                      (fx+ (test-qpack-enc-cap-and-trickle)
-                                                                                          (test-qpack-interim-deadline)))))))
+                                                                                          (fx+ (test-qpack-interim-deadline)
+                                                                                               (test-qpack-evict-scaling))))))))
                 " live-requests=" (str reqs)))
     0))
