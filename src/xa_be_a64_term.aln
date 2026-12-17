@@ -1969,7 +1969,7 @@
               (let ((bf-m (xa-be-a64-match-and-shr-ubfx ins ins1 use-cnt-m loc-map vmap fr)))
                 (if (not (null bf-m))
                   (xa-be-a64-lower-blk-insts insts (fx+ i 2) n bstart air-fn ctx
-                    (xa-be-a64-emit-fused-bfx bf-m ctx st))
+                    (xa-be-a64-emit-fused-bfx bf-m ctx (xa-be-a64-ev-mark-fused ctx (fx+ i 1) st)))
                   (let* ((ipos (fx+ bstart (fx* 2 (fx+ i 1))))
                          (st1 (xa-be-a64-lower-inst-op ins ipos air-fn ctx st op0 c0)))
                     (xa-be-a64-lower-blk-insts-op insts (fx+ i 1) n bstart air-fn ctx st1 ins1 op1 c01)))))
@@ -1977,7 +1977,7 @@
               (let ((bf-m (xa-be-a64-match-shl-rsh-bfx ins ins1 op1 use-cnt-m loc-map vmap fr)))
                 (if (not (null bf-m))
                   (xa-be-a64-lower-blk-insts insts (fx+ i 2) n bstart air-fn ctx
-                    (xa-be-a64-emit-fused-bfx bf-m ctx st))
+                    (xa-be-a64-emit-fused-bfx bf-m ctx (xa-be-a64-ev-mark-fused ctx (fx+ i 1) st)))
                   (let* ((ipos (fx+ bstart (fx* 2 (fx+ i 1))))
                          (st1 (xa-be-a64-lower-inst-op ins ipos air-fn ctx st op0 c0)))
                     (xa-be-a64-lower-blk-insts-op insts (fx+ i 1) n bstart air-fn ctx st1 ins1 op1 c01)))))
@@ -1985,11 +1985,11 @@
               (let ((ub-m (xa-be-a64-match-ubfx ins ins1 use-cnt-m loc-map vmap fr)))
                 (if (not (null ub-m))
                   (xa-be-a64-lower-blk-insts insts (fx+ i 2) n bstart air-fn ctx
-                    (xa-be-a64-emit-fused-ubfx ub-m ctx st))
+                    (xa-be-a64-emit-fused-ubfx ub-m ctx (xa-be-a64-ev-mark-fused ctx (fx+ i 1) st)))
                   (let ((sa-m (xa-be-a64-match-shift-alu ins ins1 use-cnt-m loc-map vmap fr)))
                     (if (not (null sa-m))
                       (xa-be-a64-lower-blk-insts insts (fx+ i 2) n bstart air-fn ctx
-                        (xa-be-a64-emit-fused-shift-alu sa-m ctx st))
+                        (xa-be-a64-emit-fused-shift-alu sa-m ctx (xa-be-a64-ev-mark-fused ctx (fx+ i 1) st)))
                       (let* ((ipos (fx+ bstart (fx* 2 (fx+ i 1))))
                              (st1 (xa-be-a64-lower-inst-op ins ipos air-fn ctx st op0 c0)))
                         (xa-be-a64-lower-blk-insts-op insts (fx+ i 1) n bstart air-fn ctx st1 ins1 op1 c01)))))))
@@ -1999,7 +1999,7 @@
               (let ((sa-m (xa-be-a64-match-shift-alu ins ins1 use-cnt-m loc-map vmap fr)))
                 (if (not (null sa-m))
                   (xa-be-a64-lower-blk-insts insts (fx+ i 2) n bstart air-fn ctx
-                    (xa-be-a64-emit-fused-shift-alu sa-m ctx st))
+                    (xa-be-a64-emit-fused-shift-alu sa-m ctx (xa-be-a64-ev-mark-fused ctx (fx+ i 1) st)))
                   (let* ((ipos (fx+ bstart (fx* 2 (fx+ i 1))))
                          (st1 (xa-be-a64-lower-inst-op ins ipos air-fn ctx st op0 c0)))
                     (xa-be-a64-lower-blk-insts-op insts (fx+ i 1) n bstart air-fn ctx st1 ins1 op1 c01)))))
@@ -2007,7 +2007,7 @@
               (let ((ma-m (xa-be-a64-match-mul-addsub ins ins1 use-cnt-m loc-map vmap fr)))
                 (if (not (null ma-m))
                   (xa-be-a64-lower-blk-insts insts (fx+ i 2) n bstart air-fn ctx
-                    (xa-be-a64-emit-fused-mul-addsub ma-m ctx st))
+                    (xa-be-a64-emit-fused-mul-addsub ma-m ctx (xa-be-a64-ev-mark-fused ctx (fx+ i 1) st)))
                   (let* ((ipos (fx+ bstart (fx* 2 (fx+ i 1))))
                          (st1 (xa-be-a64-lower-inst-op ins ipos air-fn ctx st op0 c0)))
                     (xa-be-a64-lower-blk-insts-op insts (fx+ i 1) n bstart air-fn ctx st1 ins1 op1 c01)))))
@@ -2152,6 +2152,30 @@
   (if (and (fx> (vec-len ctx) 15) (not (null (at ctx 15))))
     (let ((m (list 'air-mark k))) (cons (cons m (car st)) (cons (cons m (car (cdr st))) (cdr (cdr st)))))
     st))
+
+;; `st` with the fused-2-op evidence marker `(air-mark k t)`: attributes the fused instruction to `ins1` (`k`) and
+;; records dead intermediate `ins0` (`k - 1`) so `xa-be-a64-ev-defs` never anchors it to an unrelated operand reload.
+(def xa-be-a64-ev-mark-fused (ctx k st)
+  (if (and (fx> (vec-len ctx) 15) (not (null (at ctx 15))))
+    (let ((m (list 'air-mark k t))) (cons (cons m (car st)) (cons (cons m (car (cdr st))) (cdr (cdr st)))))
+    st))
+
+;; Map `(bid . idx) -> t` of every dead fused `ins0` explicitly recorded by `xa-be-a64-ev-mark-fused` in marked IR `ir`.
+(def xa-be-a64-ev-dead-fused (ir blk acc)
+  (if (null ir)
+    acc
+    (let ((ins (car ir)))
+      (cond
+        ((not (eq (car ins) 'air-mark)) (xa-be-a64-ev-dead-fused (cdr ir) blk acc))
+        ((eq (nth 1 ins) 'cold) (xa-be-a64-ev-dead-fused (cdr ir) -1 acc))
+        ((fx< (nth 1 ins) 0) (xa-be-a64-ev-dead-fused (cdr ir) (fx- -1 (nth 1 ins)) acc))
+        ((and (fx>= blk 0) (pairp (cdr (cdr ins))) (not (null (nth 2 ins))))
+         (xa-be-a64-ev-dead-fused (cdr ir) blk (put acc (cons blk (fx- (nth 1 ins) 1)) t)))
+        (t (xa-be-a64-ev-dead-fused (cdr ir) blk acc))))))
+
+;; True when AIR position `(bid, idx)` is an explicitly recorded dead fused `ins0` in `bind` slot 13.
+(def xa-be-a64-ev-dead-fused-p (bind bid idx)
+  (and (fx> (vec-len bind) 13) (not (null (at bind 13))) (has (at bind 13) (cons bid idx))))
 
 ;; Defer non-entry `cold` blocks after hot blocks to improve I-cache locality and keep branches short.
 (def xa-be-a64-partition-cold-order-ex (ord blks bjoin-m hot-acc cold-acc)
