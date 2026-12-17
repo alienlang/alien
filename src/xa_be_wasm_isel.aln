@@ -272,10 +272,14 @@
   (cond ((or (equal ty "i8") (equal ty "b1")) 1) ((equal ty "i16") 2)
         ((or (equal ty "i32") (equal ty "f32")) 4) ((equal ty "vec") 16) (t 8)))
 
-;; True when a hot non-compact `-O2 --wasm-compact` user function should inline memory/arith ops instead of calling stubs.
+;; True when a hot non-compact `-O2` user function block should inline memory/arith ops instead of calling stubs.
 (def xa-be-wasm-hot-inline-mem-p (fx mc)
-  (and (xa-be-wasm-o mc "o2") (xa-be-wasm-o mc "compact")
-       (not (get fx "fn-compact")) (not (get fx "rt-p"))))
+  (and (xa-be-wasm-o mc "o2") (not (get fx "fn-compact")) (not (get fx "rt-p"))
+       (or (xa-be-wasm-o mc "compact")
+           (let ((bi (get fx "cur-bi")) (scfg (get fx "scfg")))
+             (if (and (not (null bi)) (not (null scfg)))
+               (not (xa-air-v-has-attr-p (xa-air-blk-attrs (xa-air-v-blk-at (nth 0 scfg) bi)) "cold"))
+               t)))))
 
 ;; Name of the outlined bounds-check helper for access width nb, or nil.
 (def xa-be-wasm-chk-stub (nb)
@@ -1142,7 +1146,10 @@
          (mty (if (null ty) (xa-be-wasm-tyname (xa-air-v-param-type d)) ty))
          (off (if (pairp (cdr rest)) (nth 1 rest) (list 'imm-i 0)))
          (hot-p (xa-be-wasm-hot-inline-mem-p fx mc))
-         (ld-info (if hot-p nil (xa-be-wasm-fn-info "__wasm_ld64_o" mc)))
+         (hot64-p (and hot-p (or (xa-be-wasm-o mc "compact") (get fx "use-tlim8")
+                                 (let ((ilb (get fx "in-loop-blks")) (bi (get fx "cur-bi")))
+                                   (and (not (null ilb)) (not (null bi)) (not (null (get ilb bi))))))))
+         (ld-info (if hot64-p nil (xa-be-wasm-fn-info "__wasm_ld64_o" mc)))
          (ld8-info (if hot-p nil (xa-be-wasm-fn-info "__wasm_ld8_o" mc)))
          (ld32-info (if hot-p nil (xa-be-wasm-fn-info "__wasm_ld32_o" mc)))
          (chk-p (and (not hot-p) (not (null (xa-be-wasm-fn-info "__wasm_chk8" mc))))))
@@ -1182,7 +1189,10 @@
          (vop (nth 2 rest))
          (mty (if (null ty) (xa-be-wasm-opty vop fx) ty))
          (hot-p (xa-be-wasm-hot-inline-mem-p fx mc))
-         (st-info (if hot-p nil (xa-be-wasm-fn-info "__wasm_st64_o" mc)))
+         (hot64-p (and hot-p (or (xa-be-wasm-o mc "compact") (get fx "use-tlim8")
+                                 (let ((ilb (get fx "in-loop-blks")) (bi (get fx "cur-bi")))
+                                   (and (not (null ilb)) (not (null bi)) (not (null (get ilb bi))))))))
+         (st-info (if hot64-p nil (xa-be-wasm-fn-info "__wasm_st64_o" mc)))
          (st8-info (if hot-p nil (xa-be-wasm-fn-info "__wasm_st8_o" mc)))
          (st32-info (if hot-p nil (xa-be-wasm-fn-info "__wasm_st32_o" mc)))
          (chk-p (and (not hot-p) (not (null (xa-be-wasm-fn-info "__wasm_chk8" mc))))))
@@ -1863,16 +1873,20 @@
       (lget (get fx "tc")) (gset (xa-be-wasm-g-tg-state)))
     acc))
 
-;; Lazy `$act == 2` host-import exit: 0 calls and 0 memory accesses on non-reentrant calls when memory.size is unchanged;
-;; resyncs memlim on host memory.grow and calls `rt_wasm_host_return(saved_imp_rec)` if a re-entered export trapped
-;; (`$act != 2`) or unwound through a nested host JS exception (`$imp_rec != saved_imp_rec`).
+;; Lazy `$act == 2` host-import exit: single fused cold branch with 0 calls and 0 memory accesses on non-reentrant
+;; calls when memory.size is unchanged; resyncs memlim on host memory.grow and calls `rt_wasm_host_return(saved_imp_rec)`
+;; if a re-entered export trapped (`$act != 2`) or unwound through a nested host JS exception (`$imp_rec != saved_imp_rec`).
 (def- xa-be-wasm-host-leave (fx mc acc)
   (let* ((ta (get fx "ta"))
          (a0 (xa-be-wasm-asm acc
-               (msize) (gget (xa-be-wasm-g-pages mc)) (op 71) (if 64) (call-fn "rt_wasm_sync_memlim" mc) (end)
-               (gget (xa-be-wasm-g-act)) (i32 2) (op 71)
+               (msize) (gget (xa-be-wasm-g-pages mc)) (op 71)
+               (gget (xa-be-wasm-g-act)) (i32 2) (op 71) (op 114)
                (gget (xa-be-wasm-g-imp-rec)) (lget ta) (op 82) (op 114)
+               (if 64)
+               (msize) (gget (xa-be-wasm-g-pages mc)) (op 71) (if 64) (call-fn "rt_wasm_sync_memlim" mc) (end)
+               (gget (xa-be-wasm-g-act)) (i32 2) (op 71) (gget (xa-be-wasm-g-imp-rec)) (lget ta) (op 82) (op 114)
                (if 64) (lget ta) (call-fn "rt_wasm_host_return" mc) (end)
+               (end)
                (i32 1) (gset (xa-be-wasm-g-act)))))
     (if (xa-be-wasm-uses-try-p mc)
       (let ((scr (xa-be-wasm-scratch mc)) (le (xa-be-wasm-lasterr mc)))
