@@ -1139,6 +1139,7 @@
 ;; Indexes the i-th basic block in the compiler's vector representation or in a list fixture.
 (def xa-air-v-blk-at (blocks (i i64))
   (cond
+    ((vecp blocks) (vec-ref blocks i))
     ((pairp blocks) (nth i blocks))
     ((null blocks) nil)
     (t (vec-ref blocks i))))
@@ -1150,6 +1151,7 @@
 ;; Indexes the i-th instruction in the compiler's vector representation or in a list fixture.
 (def xa-air-v-inst-at (insts (i i64))
   (cond
+    ((vecp insts) (vec-ref insts i))
     ((pairp insts) (nth i insts))
     ((null insts) nil)
     (t (vec-ref insts i))))
