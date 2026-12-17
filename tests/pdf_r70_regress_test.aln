@@ -18,6 +18,7 @@
 ;;; Usage: build/alien -O2 --strict-types --caps io,try,fs-ro --lib-dir lib --file tests/pdf_r70_regress_test.aln --run main
 (import pdf_obj :as po)
 (import pdf_read :as rd)
+(import pdf :as pdf)
 (import pdf_text :as tx)
 (import pdf_write :as pw)
 (import pdf_layout :as pl)
@@ -352,6 +353,231 @@
 ;; Counts true values.
 (def- count-true ((xs (list bool)) (acc i64)) -> i64 (if (null xs) acc (count-true (cdr xs) (if (car xs) (fx+ acc 1) acc))))
 
+;; Adds n genuinely distinct opacity states in (0, 1) to w.
+(def- distinct-opacities ((k i64) (n i64) (w pw/Writer)) -> pw/Writer
+  (if (fx>= k n) w
+    (distinct-opacities (fx+ k 1) n (pw/set-opacity (f64/ (f64 (fx+ k 1)) (f64 (fx+ n 1))) 1.0 w))))
+
+;; Verifies O(1) opacity state deduplication across distinct fill/stroke pairs, NaN, -0.0/+0.0, and clamped pairs.
+(def- opacity-dedup-ok () -> str
+  (let* ((w0 (pw/add-page 612.0 792.0 (pw/set-compress nil 0 (pw/new-writer))))
+         (w1 (->> w0
+                  (pw/set-opacity 0.5 0.25)
+                  (pw/set-opacity 0.5 1.0)
+                  (pw/set-opacity 0.25 1.0)
+                  (pw/set-opacity 1.0 1.0)
+                  (pw/set-opacity (f64 "nan") (f64 "nan"))
+                  (pw/set-opacity 2.5 9.0)
+                  (pw/set-opacity -0.0 0.0)
+                  (pw/set-opacity 0.0 -0.0)
+                  (pw/set-opacity 0.0 0.0)
+                  (pw/set-opacity -3.0 -0.0)
+                  (pw/set-opacity 0.5 -0.0)
+                  (pw/set-opacity 0.5 0.0)
+                  (pw/set-opacity -0.0 0.5)
+                  (pw/set-opacity 0.0 0.5)
+                  (pw/set-opacity 0.5 0.25))))
+    (match (pw/render w1)
+      ((r/Err e) e)
+      ((r/Ok bs)
+       (if (and (fx>= (string-find bs "/GS1" 0) 0)
+                (fx>= (string-find bs "/GS2" 0) 0)
+                (fx>= (string-find bs "/GS7" 0) 0)
+                (fx< (string-find bs "/GS8" 0) 0)
+                (fx>= (string-find bs "/ca 0.5 /CA 0.25" 0) 0)
+                (fx>= (string-find bs "/ca 0.5 /CA 1" 0) 0)
+                (fx>= (string-find bs "/ca 0.25 /CA 1" 0) 0))
+         "OK"
+         "BAD: ExtGState dedup or key mismatch")))))
+
+;; Appends p indirect page references starting at object number base.
+(def- push-kids ((i i64) (p i64) (base i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i p) sb (push-kids (fx+ i 1) p base (strbuf-push-str! sb (cat (str (fx+ base i)) " 0 R ")))))
+
+;; Appends n inline link annotations targeting page object target-obj.
+(def- push-inline-links ((i i64) (n i64) (target-obj i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i n) sb
+    (push-inline-links (fx+ i 1) n target-obj
+                       (strbuf-push-str! sb (cat "<< /Subtype /Link /Dest [" (str target-obj) " 0 R /Fit] >> ")))))
+
+;; Builds p minimal /Page dicts: 0..nd-1 get dest4 (last), nd..nd+499 get early36 (page 0),
+;; nd+500..nd+4499 get early4 (page 0), p-2 gets miss-arr, p-1 gets toc, rest get nulls.
+(def- mk-scale-pages ((i i64) (p i64) (nd i64) (acc (list str))) -> (list str)
+  (if (fx>= i p) (reverse acc)
+    (let ((ann (cond
+                 ((fx= i (fx- p 1)) 5)
+                 ((fx= i (fx- p 2)) 7)
+                 ((fx< i nd) 4)
+                 ((fx< i (fx+ nd 500)) 8)
+                 ((fx< i (fx+ nd 4500)) 6)
+                 (t 3))))
+      (mk-scale-pages (fx+ i 1) p nd (cons (cat "<< /Type /Page /Parent 2 0 R /Annots " (str ann) " 0 R >>") acc)))))
+
+;; Builds b outline items chained via /Next, all targeting target-obj.
+(def- mk-scale-outlines ((i i64) (b i64) (base i64) (target-obj i64) (acc (list str))) -> (list str)
+  (if (fx>= i b) (reverse acc)
+    (let ((nxt (if (fx< (fx+ i 1) b) (cat " /Next " (str (fx+ base (fx+ i 1))) " 0 R") "")))
+      (mk-scale-outlines (fx+ i 1) b base target-obj
+                         (cons (cat "<< /Title (B) /Dest [" (str target-obj) " 0 R /Fit]" nxt " >>") acc)))))
+
+;; Builds a p-page raw PDF covering outlines, TOC, missing-target, threaded last-page, early-page, and null /Annots.
+(def- scale-pdf ((p i64) (b i64) (nd i64)) -> str
+  (let* ((first-obj 9)
+         (last-obj (fx+ first-obj (fx- p 1)))
+         (out-root (fx+ first-obj p))
+         (kids (strbuf-to-str (push-kids 0 p first-obj (strbuf-new (fx* p 8)))))
+         (dest4 (cat "[" (strbuf-to-str (push-inline-links 0 4 last-obj (strbuf-new 256))) "]"))
+         (toc-arr (cat "[" (strbuf-to-str (push-inline-links 0 b last-obj (strbuf-new (fx* b 56)))) "]"))
+         (early4 (cat "[" (strbuf-to-str (push-inline-links 0 4 first-obj (strbuf-new 256))) "]"))
+         (miss-arr (cat "[" (strbuf-to-str (push-inline-links 0 b 999999 (strbuf-new (fx* b 56)))) "]"))
+         (early36 (cat "[" (strbuf-to-str (push-inline-links 0 36 first-obj (strbuf-new 2048))) "]"))
+         (pgs (mk-scale-pages 0 p nd nil))
+         (outs (mk-scale-outlines 0 b (fx+ out-root 1) last-obj nil)))
+    (raw-doc (append (list (cat "<< /Type /Catalog /Pages 2 0 R /Outlines " (str out-root) " 0 R >>")
+                           (cat "<< /Type /Pages /Kids [" kids "] /Count " (str p) " >>")
+                           "[null null null null]"
+                           dest4
+                           toc-arr
+                           early4
+                           miss-arr
+                           early36)
+                     pgs
+                     (list (cat "<< /First " (str (fx+ out-root 1)) " 0 R >>"))
+                     outs))))
+
+;; Verifies every outline item points to target and count equals want.
+(def- outlines-target? ((os (list rd/Outline)) (target i64) (k i64) (want i64)) -> bool
+  (cond ((null os) (fx= k want))
+        ((not (fx= (rd/outline-page (car os)) target)) nil)
+        (t (outlines-target? (cdr os) target (fx+ k 1) want))))
+
+;; Verifies every annotation points to target and count equals want.
+(def- annots-target? ((as (list rd/Annot)) (target i64) (k i64) (want i64)) -> bool
+  (cond ((null as) (fx= k want))
+        ((not (fx= (rd/annot-dest-page (car as)) target)) nil)
+        (t (annots-target? (cdr as) target (fx+ k 1) want))))
+
+;; Scans pages i..stop-1 with threaded AnnotScan (including n=0 budget pass to pin cache retention) and verifies target.
+(def- scan-threaded-ok ((d rd/Doc) (ps (vec rd/Page)) (i i64) (stop i64) (target i64) (sc rd/AnnotScan)) -> str
+  (if (fx>= i stop) "OK"
+    (let* ((p (at ps i))
+           (sc0 (rd/page-annots-scan d ps p 0 sc))
+           (sc2 (rd/page-annots-scan d ps p 10 sc0)))
+      (if (and (null (rd/annotscan-annots sc0)) (annots-target? (rd/annotscan-annots sc2) target 0 4))
+        (scan-threaded-ok d ps (fx+ i 1) stop target sc2)
+        "BAD: threaded scan mismatch"))))
+
+;; Calls page-annots, pdf/page-links, and fresh page-annots-scan on pages i..stop-1 with 4 early-page links each.
+(def- scan-early-pages-ok ((d rd/Doc) (ps (vec rd/Page)) (i i64) (stop i64)) -> str
+  (if (fx>= i stop) "OK"
+    (let* ((p (at ps i))
+           (a1 (rd/page-annots d ps p))
+           (ls (pdf/page-links d ps p))
+           (sc (rd/page-annots-scan d ps p 10 (rd/annotscan-empty))))
+      (if (and (annots-target? a1 0 0 4) (null ls) (annots-target? (rd/annotscan-annots sc) 0 0 4))
+        (scan-early-pages-ok d ps (fx+ i 1) stop)
+        "BAD: early-dest page scan mismatch"))))
+
+;; Calls page-annots on pages i..stop-1 with 36 links to page 0 each; must stay O(1) per link without building pmap.
+(def- scan-early36-pages-ok ((d rd/Doc) (ps (vec rd/Page)) (i i64) (stop i64)) -> str
+  (cond
+    ((fx>= i stop) "OK")
+    ((annots-target? (rd/page-annots d ps (at ps i)) 0 0 36)
+     (scan-early36-pages-ok d ps (fx+ i 1) stop))
+    (t "BAD: early36 page scan mismatch")))
+
+;; Calls page-annots and fresh page-annots-scan on every non-dest page i..stop-1; must stay O(P) without building pmap.
+(def- scan-null-pages-ok ((d rd/Doc) (ps (vec rd/Page)) (i i64) (stop i64)) -> str
+  (if (fx>= i stop) "OK"
+    (let* ((p (at ps i))
+           (a1 (rd/page-annots d ps p))
+           (sc (rd/page-annots-scan d ps p 10 (rd/annotscan-empty))))
+      (if (and (null a1) (null (rd/annotscan-annots sc)) (fx= (rd/annotscan-used sc) 4))
+        (scan-null-pages-ok d ps (fx+ i 1) stop)
+        "BAD: non-dest page scan mismatch"))))
+
+;; Drops first k items from a list.
+(def- drop-n ((k i64) (xs (list i64))) -> (list i64)
+  (if (or (fx<= k 0) (null xs)) xs (drop-n (fx- k 1) (cdr xs))))
+
+;; Extracts destination page indices from an annotation list.
+(def- annot-pages ((as (list rd/Annot)) (acc (list i64))) -> (list i64)
+  (if (null as) (reverse acc) (annot-pages (cdr as) (cons (rd/annot-dest-page (car as)) acc))))
+
+;; Extracts destination page indices from an outline list.
+(def- outline-pages ((os (list rd/Outline)) (acc (list i64))) -> (list i64)
+  (if (null os) (reverse acc) (outline-pages (cdr os) (cons (rd/outline-page (car os)) acc))))
+
+;; Builds outline chain: m items targeting 99 0 R followed by 6 items targeting 3..8 0 R.
+(def- mk-check-outlines ((i i64) (m i64) (base i64) (acc (list str))) -> (list str)
+  (let ((total (fx+ m 6)))
+    (if (fx>= i total) (reverse acc)
+      (let ((tgt (if (fx< i m) 99 (fx+ 3 (fx- i m))))
+            (nxt (if (fx< (fx+ i 1) total) (cat " /Next " (str (fx+ base (fx+ i 1))) " 0 R") "")))
+        (mk-check-outlines (fx+ i 1) m base
+                           (cons (cat "<< /Title (B) /Dest [" (str tgt) " 0 R /Fit]" nxt " >>") acc))))))
+
+;; Verifies pre-map and post-map (past 32*|ps| work) exactness, duplicate-ps first-match, and AnnotScan ps-switch.
+(def- pageidx-correctness-ok () -> str
+  (let* ((m 40)
+         (tail-ann "<< /Subtype /Link /Dest [3 0 R /Fit] >> << /Subtype /Link /Dest [4 0 R /Fit] >> << /Subtype /Link /Dest [5 0 R /Fit] >> << /Subtype /Link /Dest [6 0 R /Fit] >> << /Subtype /Link /Dest [7 0 R /Fit] >> << /Subtype /Link /Dest [8 0 R /Fit] >>")
+         (ann-arr (cat "[" (strbuf-to-str (push-inline-links 0 m 99 (strbuf-new 2048))) tail-ann "]"))
+         (bs (raw-doc (append (list "<< /Type /Catalog /Pages 2 0 R /Outlines 9 0 R >>"
+                                    "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R 7 0 R 8 0 R] /Count 6 >>"
+                                    "<< /Type /Page /Parent 2 0 R >>"
+                                    "<< /Type /Page /Parent 2 0 R >>"
+                                    "<< /Type /Page /Parent 2 0 R >>"
+                                    "<< /Type /Page /Parent 2 0 R >>"
+                                    "<< /Type /Page /Parent 2 0 R >>"
+                                    (cat "<< /Type /Page /Parent 2 0 R /Annots " ann-arr " >>")
+                                    "<< /First 10 0 R >>")
+                              (mk-check-outlines 0 m 10 nil))))
+         (d (match (rd/open bs) ((r/Ok x) x) ((r/Err e) (error e))))
+         (ps (match (rd/pages d) ((r/Ok x) x) ((r/Err _) (vec))))
+         (p5 (at ps 5))
+         (ps-dup (vec (at ps 0) (at ps 1) (at ps 2) (at ps 3) (at ps 4) (at ps 5) (at ps 3) (at ps 4) (at ps 5)))
+         (ps-rev (vec (at ps 5) (at ps 4) (at ps 3) (at ps 2) (at ps 1) (at ps 0)))
+         (sc-rev (rd/page-annots-scan d ps-rev p5 (fx+ m 6) (rd/annotscan-empty)))
+         (sc-sw (rd/page-annots-scan d ps p5 (fx+ m 6) sc-rev))
+         (want-fwd (list 0 1 2 3 4 5))
+         (want-rev (list 5 4 3 2 1 0)))
+    (cond
+      ((not (equal (rd/page-annots-limit d ps p5 0) nil)) "BAD: limit 0")
+      ((not (equal (drop-n m (annot-pages (rd/page-annots d ps p5) nil)) want-fwd)) "BAD: all annots post-map")
+      ((not (equal (drop-n m (annot-pages (rd/page-annots d ps-dup p5) nil)) want-fwd)) "BAD: duplicate ps first-match annots")
+      ((not (equal (drop-n m (outline-pages (rd/outlines d ps-dup) nil)) want-fwd)) "BAD: duplicate ps first-match outlines")
+      ((not (equal (drop-n m (annot-pages (rd/annotscan-annots sc-rev) nil)) want-rev)) "BAD: ps-rev scan post-map")
+      ((not (equal (drop-n m (annot-pages (rd/annotscan-annots sc-sw) nil)) want-fwd)) "BAD: ps switch must invalidate cached pmap")
+      (t "OK"))))
+
+;; Builds a cyclic /Prev classic xref PDF to verify O(1) hash-set cycle detection in strict mode.
+(def- cyclic-prev-pdf () -> str
+  (let* ((head "%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n")
+         (x1 (len head))
+         (sec1 (cat "xref\n0 3\n0000000000 65535 f\r\n0000000009 00000 n\r\n0000000058 00000 n\r\ntrailer\n<< /Size 3 /Root 1 0 R /Prev "
+                    (str x1) " >>\nstartxref\n" (str x1) "\n%%EOF\n")))
+    (cat head sec1)))
+
+;; Builds a 2-section /Prev classic xref PDF where both sections reference the same /XRefStm (600 B decoded),
+;; pinning /XRefStm done-set deduplication under a 1000 B total decoded-stream limit.
+(def- dup-xrefstm-pdf () -> str
+  (let* ((header "%PDF-1.7\n")
+         (o1 (ob 1 "<< /Type /Catalog /Pages 2 0 R >>"))
+         (o2 (ob 2 "<< /Type /Pages /Kids [] /Count 0 >>"))
+         (p1 (len header)) (p2 (fx+ p1 (len o1)))
+         (rows (cat (bytes-byte 1) (bytes-byte p1) (bytes-byte 0)
+                    (bytes-byte 1) (bytes-byte p2) (bytes-byte 0)))
+         (xs (ob 3 (stm "/Type /XRef /W [1 1 1] /Size 2 /Root 1 0 R /Filter /FlateDecode"
+                        (pf/flate-encode (cat rows (rep (bytes-byte 0) 594)) 9))))
+         (xstm-off (fx+ p2 (len o2)))
+         (sec1-off (fx+ xstm-off (len xs)))
+         (sec1 (cat "xref\n0 3\n0000000000 65535 f\r\n" (d10 p1) " 00000 n\r\n" (d10 p2) " 00000 n\r\n"
+                    "trailer\n<< /Size 3 /Root 1 0 R /XRefStm " (d10 xstm-off) " >>\n"))
+         (sec2-off (fx+ sec1-off (len sec1)))
+         (sec2 (cat "xref\n0 3\n0000000000 65535 f\r\n" (d10 p1) " 00000 n\r\n" (d10 p2) " 00000 n\r\n"
+                    "trailer\n<< /Size 3 /Root 1 0 R /XRefStm " (d10 xstm-off) " /Prev " (d10 sec1-off) " >>\n")))
+    (cat header o1 o2 xs sec1 sec2 "startxref\n" (str sec2-off) "\n%%EOF\n")))
+
 ;; Every case under a per-case budget in ns (the writer cases, which build tens of megabytes, get 20 to 400 budgets).
 (def- run-all ((b i64)) -> str (!io !try)
   (let* ((fb (form-bomb)) (xf (xrefstm-fail)) (xt (xrefstm-total)) (cb (cmap-bad-predictor)) (osb (objstm-bad-predictor))
@@ -360,6 +586,13 @@
          (p32 (rep "(" 33554432)) (p33 (rep "(" 33000000)) (c17 (rep (bytes-byte 1) 17000000)) (a64 (rep "a" 67108850))
          (dash (reals -12345678901234.5678 3500000 nil))
          (lim (tight))
+         (sc-p 20000) (sc-b 5000) (sc-nd 1500)
+         (sc-doc (match (rd/open (scale-pdf sc-p sc-b sc-nd)) ((r/Ok d) d) ((r/Err e) (error e))))
+         (sc-ps (match (rd/pages sc-doc) ((r/Ok ps) ps) ((r/Err _) (vec))))
+         (sc-miss (at sc-ps (fx- sc-p 2)))
+         (sc-last (at sc-ps (fx- sc-p 1)))
+         (cyc-prev (cyclic-prev-pdf))
+         (dup-xstm (dup-xrefstm-pdf))
          (all (list (check "R70 HIGH-1 Form stream past the stream cap drawn 1,200 times" "pdf: decoded content exceeds limit"
                            (lambda () -> str (first-text fb lim)) b)
                     (check "R70 HIGH-2 64 /XRefStm streams decoding 1 MiB each and failing" "pdf: decoded cross-reference streams exceed limit"
@@ -446,7 +679,33 @@
                                                       (not (po/number-token "1" -1 1))
                                                       (not (po/number-token "1" 0 5))
                                                       (po/number-token "1" 0 1))
-                                               "OK" "BAD")) b)))
+                                               "OK" "BAD")) b)
+                    (check "pdf_write set-opacity deduplicates distinct/NaN/-0.0/clamped pairs" "OK"
+                           (lambda () -> str (opacity-dedup-ok)) (fx* b 2))
+                    (check "pdf_write 8000 distinct opacity states stay linear O(M)" "OK"
+                           (lambda () -> str (werr (distinct-opacities 0 8000 (pw/add-page 612.0 792.0 (pw/new-writer))))) (fx* b 16))
+                    (check "pdf_read 20000-page x 5000 outlines stay linear O(P+B)" "OK"
+                           (lambda () -> str (if (outlines-target? (rd/outlines sc-doc sc-ps) (fx- sc-p 1) 0 sc-b) "OK" "BAD")) (fx* b 16))
+                    (check "pdf_read 20000-page x 5000 page-annots stay linear O(P+A)" "OK"
+                           (lambda () -> str (if (annots-target? (rd/page-annots sc-doc sc-ps sc-last) (fx- sc-p 1) 0 sc-b) "OK" "BAD")) (fx* b 16))
+                    (check "pdf_read 20000-page x 5000 page-annots-scan stay linear O(P+A)" "OK"
+                           (lambda () -> str (if (annots-target? (rd/annotscan-annots (rd/page-annots-scan sc-doc sc-ps sc-last (fx+ sc-b 10) (rd/annotscan-empty))) (fx- sc-p 1) 0 sc-b) "OK" "BAD")) (fx* b 16))
+                    (check "pdf_read 20000-page x 5000 unresolved links stay linear O(P+A)" "OK"
+                           (lambda () -> str (if (annots-target? (rd/page-annots sc-doc sc-ps sc-miss) -1 0 sc-b) "OK" "BAD")) (fx* b 16))
+                    (check "pdf_read AnnotScan caches lazy PageIdx across 1500 pages" "OK"
+                           (lambda () -> str (scan-threaded-ok sc-doc sc-ps 0 sc-nd (fx- sc-p 1) (rd/annotscan-empty))) (fx* b 16))
+                    (check "pdf_read 20000-page per-page early-dest /Annots stay linear O(P)" "OK"
+                           (lambda () -> str (scan-early-pages-ok sc-doc sc-ps (fx+ sc-nd 500) (fx+ sc-nd 4500))) (fx* b 40))
+                    (check "pdf_read 20000-page per-page 36x early-dest /Annots stay linear O(P)" "OK"
+                           (lambda () -> str (scan-early36-pages-ok sc-doc sc-ps sc-nd (fx+ sc-nd 500))) (fx* b 16))
+                    (check "pdf_read 20000-page per-page non-dest /Annots stay linear O(P)" "OK"
+                           (lambda () -> str (scan-null-pages-ok sc-doc sc-ps (fx+ sc-nd 4500) (fx- sc-p 2))) (fx* b 16))
+                    (check "pdf_read pageidx lazy threshold, duplicate-ps first-match, ps-switch" "OK"
+                           (lambda () -> str (pageidx-correctness-ok)) (fx* b 4))
+                    (check "pdf_read strict cyclic /Prev chain rejected via O(1) hash set" "pdf: cyclic /Prev chain"
+                           (lambda () -> str (match (rd/open-strict cyc-prev lim) ((r/Ok _) "OK") ((r/Err e) e))) b)
+                    (check "pdf_read /XRefStm done hash set skips duplicate stream decode" "OK"
+                           (lambda () -> str (match (rd/open-strict dup-xstm (tight-total 1000)) ((r/Ok _) "OK") ((r/Err e) e))) b)))
          (ok (count-true all 0)))
     (if (fx= ok (length all)) (cat "PDF_R70_OK ALL_TESTS_PASSED cases=" (str (length all))) (cat "FAIL " (str (fx- (length all) ok)) " R70 cases"))))
 

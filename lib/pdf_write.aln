@@ -53,9 +53,9 @@
   ;; finished-page and image counts.
   (struct Writer (compress bool) (level i64) (lim po/Limits) (info (list (pair str str))) (pages (list PageOut))
                  (pw f64) (ph f64) (open bool) (ops (list str)) (annots (list Annot)) (fonts (list i64))
-                 (images (list Img)) (gstates (list (pair f64 f64))) (marks (list Mark)) (font i64) (size f64)
-                 (widths (vec i64-vec)) (total i64) (err str) (ml f64) (mr f64) (mt f64) (mb f64) (y f64) (leading f64)
-                 (npages i64) (nimages i64))
+                 (images (list Img)) (gstates (list (pair f64 f64))) (gs-map (map str i64)) (marks (list Mark))
+                 (font i64) (size f64) (widths (vec i64-vec)) (total i64) (err str) (ml f64) (mr f64) (mt f64) (mb f64)
+                 (y f64) (leading f64) (npages i64) (nimages i64))
 
   ;; Builds the per-font width tables (WinAnsi codes, built-in codes for Symbol and ZapfDingbats).
   (def- all-widths () -> (vec i64-vec) (apply vec (aw-loop 13 nil)))
@@ -67,7 +67,7 @@
 
   ;; A writer with Flate compression on (level 6), the given limits, 72 pt margins and Helvetica 12.
   (def new-writer-with ((lim po/Limits)) -> Writer
-    (make-writer t 6 lim (list (cons "Producer" "Alien pdf")) nil 612.0 792.0 nil nil nil nil nil nil nil 4 12.0 (all-widths)
+    (make-writer t 6 lim (list (cons "Producer" "Alien pdf")) nil 612.0 792.0 nil nil nil nil nil nil (map) nil 4 12.0 (all-widths)
                  (info-size "Producer" "Alien pdf") ""
                  72.0 72.0 72.0 72.0 720.0 14.4 0 0))
 
@@ -163,7 +163,7 @@
   (def set-margins ((l f64) (rt f64) (tp f64) (b f64) (w Writer)) -> Writer
     (make-writer (writer-compress w) (writer-level w) (writer-lim w) (writer-info w) (writer-pages w) (writer-pw w) (writer-ph w)
                  (writer-open w) (writer-ops w) (writer-annots w) (writer-fonts w) (writer-images w) (writer-gstates w)
-                 (writer-marks w) (writer-font w) (writer-size w) (writer-widths w) (writer-total w) (writer-err w)
+                 (writer-gs-map w) (writer-marks w) (writer-font w) (writer-size w) (writer-widths w) (writer-total w) (writer-err w)
                  l rt tp b (writer-y w) (writer-leading w) (writer-npages w) (writer-nimages w)))
 
   ;; Turns Flate compression of content and image streams on or off and sets the zlib level (0..9).
@@ -174,8 +174,8 @@
               ((fx> level 9) 9)
               (t level))))
       (make-writer on lv (writer-lim w) (writer-info w) (writer-pages w) (writer-pw w) (writer-ph w) (writer-open w)
-                   (writer-ops w) (writer-annots w) (writer-fonts w) (writer-images w) (writer-gstates w) (writer-marks w)
-                   (writer-font w) (writer-size w) (writer-widths w) (writer-total w) (writer-err w) (writer-ml w)
+                   (writer-ops w) (writer-annots w) (writer-fonts w) (writer-images w) (writer-gstates w) (writer-gs-map w)
+                   (writer-marks w) (writer-font w) (writer-size w) (writer-widths w) (writer-total w) (writer-err w) (writer-ml w)
                    (writer-mr w) (writer-mt w) (writer-mb w) (writer-y w) (writer-leading w) (writer-npages w) (writer-nimages w))))
 
   ;; Sets an Info entry (Title, Author, Subject, Keywords, Creator, Producer, CreationDate, ModDate) from UTF-8 text;
@@ -194,8 +194,8 @@
   ;; Updates ops and running total in one Writer allocation.
   (def- with-ops-total ((w Writer) (ops (list str)) (total i64)) -> Writer
     (make-writer (writer-compress w) (writer-level w) (writer-lim w) (writer-info w) (writer-pages w) (writer-pw w) (writer-ph w)
-                 (writer-open w) ops (writer-annots w) (writer-fonts w) (writer-images w) (writer-gstates w) (writer-marks w)
-                 (writer-font w) (writer-size w) (writer-widths w) total (writer-err w) (writer-ml w) (writer-mr w)
+                 (writer-open w) ops (writer-annots w) (writer-fonts w) (writer-images w) (writer-gstates w) (writer-gs-map w)
+                 (writer-marks w) (writer-font w) (writer-size w) (writer-widths w) total (writer-err w) (writer-ml w) (writer-mr w)
                  (writer-mt w) (writer-mb w) (writer-y w) (writer-leading w) (writer-npages w) (writer-nimages w)))
 
   ;; Appends raw content-stream text to the open page (opening a default page first), tracking the output size.
@@ -232,7 +232,7 @@
              (err (if (fx> total (out-cap w)) (if (fx> (len (writer-err w)) 0) (writer-err w) "pdf: output exceeds limit") (writer-err w))))
         (make-writer (writer-compress w) (writer-level w) (writer-lim w) (writer-info w) (cons pg (writer-pages w))
                      (writer-pw w) (writer-ph w) nil nil nil (writer-fonts w) (writer-images w) (writer-gstates w)
-                     (writer-marks w) (writer-font w) (writer-size w) (writer-widths w) total err (writer-ml w)
+                     (writer-gs-map w) (writer-marks w) (writer-font w) (writer-size w) (writer-widths w) total err (writer-ml w)
                      (writer-mr w) (writer-mt w) (writer-mb w) (writer-y w) (writer-leading w)
                      (fx+ (writer-npages w) 1) (writer-nimages w)))))
 
@@ -245,7 +245,7 @@
         ((or (not (f64> pw 0.0)) (not (f64> ph 0.0)) (f64> pw 14400.0) (f64> ph 14400.0)) (fail "pdf: invalid page size" w1))
         (t (make-writer (writer-compress w1) (writer-level w1) (writer-lim w1) (writer-info w1) (writer-pages w1)
                         pw ph t (writer-ops w1) (writer-annots w1) (writer-fonts w1) (writer-images w1) (writer-gstates w1)
-                        (writer-marks w1) (writer-font w1) (writer-size w1) (writer-widths w1) (writer-total w1)
+                        (writer-gs-map w1) (writer-marks w1) (writer-font w1) (writer-size w1) (writer-widths w1) (writer-total w1)
                         (writer-err w1) (writer-ml w1) (writer-mr w1) (writer-mt w1) (writer-mb w1)
                         (f64- ph (writer-mt w1)) (writer-leading w1) (writer-npages w1) (writer-nimages w1))))))
 
@@ -262,7 +262,7 @@
             ((and (fx= i (writer-font w)) (f64= size (writer-size w))) w)
             (t (make-writer (writer-compress w) (writer-level w) (writer-lim w) (writer-info w) (writer-pages w)
                             (writer-pw w) (writer-ph w) (writer-open w) (writer-ops w) (writer-annots w) (writer-fonts w)
-                            (writer-images w) (writer-gstates w) (writer-marks w) i size (writer-widths w)
+                            (writer-images w) (writer-gstates w) (writer-gs-map w) (writer-marks w) i size (writer-widths w)
                             (writer-total w) (writer-err w) (writer-ml w) (writer-mr w) (writer-mt w) (writer-mb w)
                             (writer-y w) (writer-leading w) (writer-npages w) (writer-nimages w))))))
 
@@ -400,18 +400,28 @@
   ;; Line join style (0 miter, 1 round, 2 bevel).
   (def set-line-join ((j i64) (w Writer)) -> Writer (emit (case (clamp02 j) ((0) "0 j\n") ((1) "1 j\n") (else "2 j\n")) w))
 
-  ;; Index of an opacity pair in the ExtGState table (added when new).
-  (def- gs-index ((xs (list (pair f64 f64))) (fa f64) (sa f64) (i i64)) -> i64
-    (cond ((null xs) -1) ((and (f64= (car (car xs)) fa) (f64= (cdr (car xs)) sa)) i) (t (gs-index (cdr xs) fa sa (fx+ i 1)))))
+  ;; Canonical 16-byte IEEE-754 key for an opacity pair in [0, 1] (-0.0 normalized to +0.0 so f64= pairs match).
+  (def- gs-key ((fa f64) (sa f64)) -> str
+    (let ((f0 (if (f64= fa 0.0) 0.0 fa))
+          (s0 (if (f64= sa 0.0) 0.0 sa)))
+      (cat (bytes-u64 (f64->bits f0)) (bytes-u64 (f64->bits s0)))))
 
   ;; Sets fill and stroke opacity (0..1, NaN meaning opaque) through an ExtGState with /ca and /CA; a new state counts
-  ;; its resource entry in the running output size.
+  ;; its resource entry in the running output size. Deduplicates states in O(1) via writer-gs-map.
   (def set-opacity ((fa f64) (sa f64) (w0 Writer)) -> Writer
     (let ((w (opened w0)))
       (if (not (ok? w)) w
-        (let* ((f (if (f64= fa fa) (unit fa) 1.0)) (s (if (f64= sa sa) (unit sa) 1.0)) (xs (reverse (writer-gstates w))) (k (gs-index xs f s 0))
-               (idx (if (fx< k 0) (len xs) k))
-               (w2 (if (fx< k 0) (reserve (len (gs-entry (fx+ idx 1) f s)) (writer-with-gstates w (cons (cons f s) (writer-gstates w)))) w)))
+        (let* ((f (if (f64= fa fa) (unit fa) 1.0))
+               (s (if (f64= sa sa) (unit sa) 1.0))
+               (key (gs-key f s))
+               (gm (writer-gs-map w))
+               (k (get-or gm key -1))
+               (idx (if (fx< k 0) (len gm) k))
+               (w2 (if (fx< k 0)
+                     (let ((w1 (writer-with-gs-map (writer-with-gstates w (cons (cons f s) (writer-gstates w)))
+                                                   (put gm key idx))))
+                       (reserve (len (gs-entry (fx+ idx 1) f s)) w1))
+                     w)))
           (emit (cat "/GS" (str (fx+ idx 1)) " gs\n") w2)))))
 
   ;; Saves the graphics state (q).
