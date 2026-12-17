@@ -963,8 +963,8 @@ Notice `active_handles=0`: no handles existed before the example entered the epo
 - **Forbidden mid-capture calls (abort capture & leave session usable)**:
   - Failing mid-capture appends `(CUDA Graph capture aborted)` and causes the next `cg-end!` to report `no active CUDA Graph capture`.
   - Rejected ops (`ERR_INVALID_ARG` / `ERR_UNSUPPORTED`): `SYNC`, `DIST_*`, and `UNIQUE_CONSECUTIVE`.
-  - Rejected ops (`ERR_CAPTURE`): checked kernel launches, `DOWNLOAD`/`DOWNLOAD_INLINE`, bulk transfers (`UPLOAD_MULTI`, `UPLOAD_MULTI_INTO`, `DOWNLOAD_MULTI` and shared variants), host-copy `FILL` patterns, `PLAN_FREE` of a graph-owning plan, and uploads too large for memset nodes (`> 1 KiB`, or `> 256 B` unaligned).
-  - Binary SHM upload/download frames follow the same rules, and malformed text requests (oversized, NUL, CR, or embedded LF) also abort capture. Upload such data before `cg-begin!`; `CGRAPH_FREE` of another graph is allowed mid-capture.
+  - Rejected ops (`ERR_CAPTURE`): checked kernel launches, `DOWNLOAD`/`DOWNLOAD_INLINE`, bulk transfers (`UPLOAD_MULTI`, `UPLOAD_MULTI_INTO`, `DOWNLOAD_MULTI` and shared variants), host-copy `FILL` patterns, `PLAN_FREE` of a plan holding CUDA resources (graph, async replay or device scratch), and uploads too large for memset nodes (`> 1 KiB`, or `> 256 B` unaligned).
+  - Binary SHM upload/download frames follow the same rules, and malformed text requests (oversized, NUL, CR, or embedded LF) also abort capture. Upload such data before `cg-begin!`; `CGRAPH_FREE` of another graph and `PLAN_FREE` of a plan holding no CUDA resources are allowed mid-capture.
 - **Bulk host/device transfers (`ml.runtime_bulk`)**:
   - Build `BulkTensor`s via `(make-bulktensor dtype numel raw-bytes)`; `rt-upload-multi-bytes` returns handles in input order, `rt-upload-multi-into` updates distinct matching handles, and `rt-download-multi-bytes` returns immutable `BulkView` slices that outlive the next RPC.
   - On Linux, `rt-with-download-multi-arena` passes read-only `ArenaView`s to a callback without copying into the Alien heap (`arena-read-bytes` copies windows; finish reads before returning and issue no bulk call from the callback).
@@ -2149,10 +2149,17 @@ On `4x NVIDIA A100-SXM4-40GB` PCIe Gen4 x16 (`PHB`, `BF16`, 3 runs, PyTorch `2.1
   - Vectorized `v4.u32` P2P (`4 KB..512 KB` AR, **1.061x-1.334x**), adaptive-CTA `RtDmaCap` Host-SHM DMA (`64 KB..64 MB` AG/RS & `1 MB..64 MB` AR, **1.078x-1.533x**, up to `4.853 GB/s` busbw), and single-kernel CUDA-Graph `NCCL_ALLREDUCE_RMSNORM_CAPTURE` (`1x4096..16x8192`, **1.126x-1.808x** vs zero-copy out-of-place `libnccl_oop_2.27.3` + `F.rms_norm`).
 - **Single-GPU A100-SXM4-80GB BF16 / INT8 / FP8 PagedAttention Flash-Decode (`27/27` decisive wins vs PyTorch `2.8.0+cu128` SDPA `FLASH_ATTENTION` CUDA Graph, [`results_a100_kv_quant_decode.json`](../bench/ml/results_a100_kv_quant_decode.json))**:
   - `9` GQA shapes (`Hq=32, Hkv=8, D=128`, `B in {1, 4, 8}`, `Tkv in {2048..32768}`, 3-pass median CUDA Graph GPU events):
-    - **BF16 (`9/9` decisive wins):** **1.051x-1.808x** vs PyTorch SDPA CUDA Graph (peak **1,591.2 GB/s** on `B4_T16384`).
-    - **INT8 (`9/9` wins):** **1.58x-2.07x** vs dense BF16 PyTorch CUDA Graph (peak **1,341.6 GB/s**, `cos >= 0.99999`, `max(1.01 ULP, 1e-4)` vs quantize/dequantize reference).
-    - **INT8 vs PyTorch eager:** **1.78x-7.98x** faster across all `9` shapes.
-    - **FP8-E4M3FN (`9/9` wins):** **1.50x-2.02x** vs dense BF16 PyTorch CUDA Graph (peak **1,326.3 GB/s**, `cos >= 0.99964`, `max(1.01 ULP, 1e-4)` vs quantize/dequantize reference).
+    - **BF16 speedup vs PyTorch SDPA CUDA Graph:** **1.051x-1.808x** across all `9/9` shapes.
+    - **BF16 peak bandwidth:** **1,591.2 GB/s** on `B4_T16384`.
+    - **INT8 speedup vs dense BF16 PyTorch CUDA Graph:** **1.58x-2.07x** across all `9/9` shapes.
+    - **INT8 speedup vs PyTorch eager:** **1.78x-7.98x** across all `9/9` shapes.
+    - **INT8 peak bandwidth:** **1,341.6 GB/s** on `B4_T16384`.
+    - **INT8 accuracy:** `cos >= 0.99999` vs full BF16 reference.
+    - **INT8 quantized parity:** within `max(1.01 ULP, 1e-4)` vs BF16-rounded quantize/dequantize reference.
+    - **FP8-E4M3FN speedup vs dense BF16 PyTorch CUDA Graph:** **1.50x-2.02x** across all `9/9` shapes.
+    - **FP8-E4M3FN peak bandwidth:** **1,326.3 GB/s** on `B4_T16384`.
+    - **FP8-E4M3FN accuracy:** `cos >= 0.99964` vs full BF16 reference.
+    - **FP8-E4M3FN quantized parity:** within `max(1.01 ULP, 1e-4)` vs BF16-rounded quantize/dequantize reference.
 - **Llama-3 8B `BF16` Tensor Parallel (`10/10` wins)**:
   - `TP2` (`1.07x-1.21x` across all 5 cells): `B=1` `8.85` vs `9.72 ms`, `B=8` `10.22` vs `12.32 ms`, `B=32` `15.36` vs `17.94 ms`, `S=128` `30.24` vs `34.43 ms`, `S=512` `104.01` vs `111.41 ms`.
   - `TP4` decode: `B=1` `7.11` vs `10.72 ms` (**1.51x**), `B=8` `10.01` vs `37.04 ms` (**3.70x**), `B=32` `19.01` vs `43.18 ms` (**2.27x**).
@@ -2478,14 +2485,19 @@ Run `./tests/ml/run_ml_tests.aln m14` (also included in `./tests/ml/run_ml_tests
       - **Peak speedup:** `5.043x` on `conv2d_patch_bf16`.
       - **Wins (3% tie rule):** `16/24` cells (`>= 1.03x`).
       - **Ties (3% tie rule):** `8/24` cells (`0.97x-1.03x`).
-      - **Active WIP (`< 0.97x`):** `0/24` cells (`24/24` win-or-tie).
+      - **`lt_acc_grad_f32`:** `1.007x` (tie within the 3% threshold).
+      - **Active WIP (`< 0.97x`):** `0/24` cells.
+      - **Win-or-tie coverage:** `24/24` cells.
       - **Raw latency wins:** `20/24` cells faster than PyTorch best.
       - **Strict IEEE FP32 SDPA:** `sdpa_causal_f32` at `0.988x` (`0` `.approx`/`.ftz`/`.tf32`).
-      - **Parity:** `24/24` strict float64 parity (`active_handles == 0`).
-      - **5-arch PTX hygiene:** `155/155` `ptxas -v` (`0` spills/`0` stack/`0` warnings).
+      - **Parity:** `24/24` strict float64 parity.
+      - **Handle hygiene:** `0` leaked runtime handles (`active_handles == 0`).
+      - **5-arch `ptxas -v` pass rate:** `155/155` builds pass.
+      - **5-arch register spills:** `0` spills across all 155 builds.
+      - **5-arch stack frames:** `0` bytes stack usage across all 155 builds.
+      - **5-arch `ptxas` warnings:** `0` warnings across all 155 builds.
       - **Edge repros:** `29/29` live GPU 0 edge repros.
       - **Sanitizers:** `3/3` `compute-sanitizer` (`0/0/0`).
-      - **Edge repros:** `25/25` live GPU 0 edge repros.
     - CUDA runtime & planning: `cuda_sampling.aln`, `cuda_optim.aln`, `cuda_optim_ffi.aln`, `cuda_recsys_adamw_fused.aln` (multi-tensor fused AdamW), `cuda_graph.aln`, `cuda_streams.aln`, `cuda_mem_plan.aln`, `cuda_mem_slots.aln`, `cuda_checkpoint.aln`, `cuda_fuse_lower.aln`.
     - CUDA fused RecSys core: `cuda_fuse_recsys.aln`, `cuda_dcn_tc_gemm.aln`, `cuda_dcn_tc_dyn.aln`, `cuda_dcn_quant.aln` (W8A16/W4A16 quantized DCN-V2 serving), `cuda_dlrm_fused.aln`, `cuda_mmoe_fused.aln`, `cuda_optim_guard_fused.aln`, `cuda_recsys_v2.aln`.
     - CUDA RecSys cross, norm & Hopper: `cuda_recsys_cross.aln` (Low-Rank DCN-V2 & Bilinear-FM), `cuda_bfm_tc.aln` (TensorCore `mma.sync` Bilinear-FM), `cuda_recsys_fused_ln.aln` (fused Residual+Bias+LayerNorm/RMSNorm+Act), `cuda_fused_swiglu.aln` (fused SwiGLU/GEGLU/ReGLU), `cuda_fused_qkv_rope.aln` (fused QKV-split + QK-Norm + RoPE), `cuda_recsys_sm90a_pipe.aln` (Hopper `sm_90a` 4-stage `wgmma` + `mbarrier` pipeline).

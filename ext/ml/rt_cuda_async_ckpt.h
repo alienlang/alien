@@ -594,17 +594,26 @@ static void rt_async_ckpt_shutdown(RtState *st) {
     }
     rt_ackpt_free_staging(&g_ackpt.staging);
     for (int i = 0; i < RT_CKPT_MAX_OPEN; ++i) rt_ackpt_close_reader(&g_ackpt.readers[i]);
-    bool cu_ok = st && st->is_cuda && st->cu.loaded && !st->poisoned;
+    bool cap_blocked = st && (st->cu.is_capturing || st->cu.capture_stuck);
+    bool cu_ok = st && st->is_cuda && st->cu.loaded && !st->poisoned && !cap_blocked;
     if (g_ackpt.pinned_buf) {
-        if (g_ackpt.pinned_is_cu && cu_ok && g_ackpt.cuMemFreeHost) (void)g_ackpt.cuMemFreeHost(g_ackpt.pinned_buf);
-        else if (!g_ackpt.pinned_is_cu) free(g_ackpt.pinned_buf);
+        if (g_ackpt.pinned_is_cu) {
+            if (cu_ok && g_ackpt.cuMemFreeHost) (void)g_ackpt.cuMemFreeHost(g_ackpt.pinned_buf);
+            else if (cap_blocked) (void)rt_cublas_defer_stuck_handle(g_ackpt.pinned_buf);
+        } else {
+            free(g_ackpt.pinned_buf);
+        }
         g_ackpt.pinned_buf = NULL;
         g_ackpt.pinned_cap = 0;
     }
     for (int i = 0; i < 2; ++i) {
         if (g_ackpt.bounce[i]) {
-            if (g_ackpt.bounce_is_cu[i] && cu_ok && g_ackpt.cuMemFreeHost) (void)g_ackpt.cuMemFreeHost(g_ackpt.bounce[i]);
-            else if (!g_ackpt.bounce_is_cu[i]) free(g_ackpt.bounce[i]);
+            if (g_ackpt.bounce_is_cu[i]) {
+                if (cu_ok && g_ackpt.cuMemFreeHost) (void)g_ackpt.cuMemFreeHost(g_ackpt.bounce[i]);
+                else if (cap_blocked) (void)rt_cublas_defer_stuck_handle(g_ackpt.bounce[i]);
+            } else {
+                free(g_ackpt.bounce[i]);
+            }
             g_ackpt.bounce[i] = NULL;
         }
     }

@@ -15100,16 +15100,21 @@ static void rt_cuda_dcn_prod_teardown(void *vst) {
     RtState *st = (RtState *)vst;
     RtDcnProdCtx *cx = (RtDcnProdCtx *)st->cu.dcn_prod;
     if (!cx) return;
-    if (st->cu.loaded && st->cu.cuMemFree_v2) {
+    bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
+    bool cu_ok = st->cu.loaded && !st->poisoned && !cap_blocked;
+    if (cu_ok && st->cu.cuMemFree_v2) {
         for (int i = 0; i < cx->n_ws; ++i) {
-            if (cx->ws[i].cnt) st->cu.cuMemFree_v2(cx->ws[i].cnt);
-            if (cx->ws[i].part) st->cu.cuMemFree_v2(cx->ws[i].part);
+            if (cx->ws[i].cnt) (void)st->cu.cuMemFree_v2(cx->ws[i].cnt);
+            if (cx->ws[i].part) (void)st->cu.cuMemFree_v2(cx->ws[i].part);
         }
         for (int i = 0; i < cx->n_grave; ++i) {
-            if (cx->grave[i].ptr) st->cu.cuMemFree_v2(cx->grave[i].ptr);
+            if (cx->grave[i].ptr) (void)st->cu.cuMemFree_v2(cx->grave[i].ptr);
         }
     }
-    if (st->cu.loaded && cx->mod) st->cu.cuModuleUnload(cx->mod);
+    if (cx->mod) {
+        if (cu_ok && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(cx->mod);
+        else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)cx->mod);
+    }
     free(cx->grave);
     free(cx);
     st->cu.dcn_prod = NULL;

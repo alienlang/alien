@@ -3349,7 +3349,12 @@ static int rt_cuda_llama4_try_dispatch(RtState *st, const char *verb, char **tok
 
 /* Session teardown: unloads the module. */
 static void rt_l4_cleanup(RtState *st) {
-    if (g_l4.mod && st && st->cu.cuModuleUnload && !st->poisoned) (void)st->cu.cuModuleUnload(g_l4.mod);
+    if (g_l4.mod && st && st->cu.cuModuleUnload && !st->poisoned &&
+        !st->cu.is_capturing && !st->cu.capture_stuck) {
+        (void)st->cu.cuModuleUnload(g_l4.mod);
+    } else if (g_l4.mod && st && (st->cu.is_capturing || st->cu.capture_stuck)) {
+        (void)rt_cublas_defer_stuck_handle((void *)g_l4.mod);
+    }
     memset(&g_l4, 0, sizeof(g_l4));
 }
 

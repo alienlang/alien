@@ -802,12 +802,14 @@ static void rt_dma_cp_free(RtState *st, RtDmaChan *c, bool release_waits) {
             __atomic_store_n(&ctl->cp_dkv_dn[sl][c->rank], UINT64_MAX / 2u, __ATOMIC_RELEASE);
         }
     }
-    bool cuda_ok = st && st->is_cuda && st->cu.loaded && !st->poisoned;
-    if (cuda_ok && c->s_cp_up) (void)st->cu.cuStreamSynchronize(c->s_cp_up);
-    if (cuda_ok && c->s_cp_dn) (void)st->cu.cuStreamSynchronize(c->s_cp_dn);
-    if (c->cp_reg && g_osg.cuMemHostUnregister) (void)g_osg.cuMemHostUnregister(c->cp_map);
+    bool cap_blocked = st && (st->cu.is_capturing || st->cu.capture_stuck);
+    bool cuda_ok = st && st->is_cuda && st->cu.loaded && !st->poisoned && !cap_blocked;
+    if (cuda_ok && c->s_cp_up && st->cu.cuStreamSynchronize) (void)st->cu.cuStreamSynchronize(c->s_cp_up);
+    if (cuda_ok && c->s_cp_dn && st->cu.cuStreamSynchronize) (void)st->cu.cuStreamSynchronize(c->s_cp_dn);
+    if (cuda_ok && c->cp_reg && g_osg.cuMemHostUnregister) (void)g_osg.cuMemHostUnregister(c->cp_map);
+    /* Keep still-CUDA-registered host mappings mapped under stuck capture to avoid GPU DMA page faults. */
+    if (c->cp_map && (!c->cp_reg || !cap_blocked)) munmap(c->cp_map, c->cp_bytes);
     c->cp_reg = false;
-    if (c->cp_map) munmap(c->cp_map, c->cp_bytes);
     c->cp_map = NULL;
     if (c->cp_linked) shm_unlink(c->cp_shm_name);
     c->cp_linked = false;
@@ -839,24 +841,29 @@ static void rt_dma_free(RtState *st, RtDmaChan *c) {
         __atomic_store_n(&ctl->rs_go_up[c->rank], UINT64_MAX / 2u, __ATOMIC_RELEASE);
         __atomic_store_n(&ctl->rs_go_dn[c->rank], UINT64_MAX / 2u, __ATOMIC_RELEASE);
     }
-    bool cuda_ok = st && st->is_cuda && st->cu.loaded && !st->poisoned;
+    bool cap_blocked = st && (st->cu.is_capturing || st->cu.capture_stuck);
+    bool cuda_ok = st && st->is_cuda && st->cu.loaded && !st->poisoned && !cap_blocked;
     CUstream *ss[6] = { &c->s_ag_up, &c->s_ag_dn, &c->s_rs_up, &c->s_rs_dn, &c->s_cp_up, &c->s_cp_dn };
     for (int i = 0; i < 6; ++i) {
         if (*ss[i] && cuda_ok) {
-            (void)st->cu.cuStreamSynchronize(*ss[i]);
-            (void)st->cu.cuStreamDestroy_v2(*ss[i]);
+            if (st->cu.cuStreamSynchronize) (void)st->cu.cuStreamSynchronize(*ss[i]);
+            if (st->cu.cuStreamDestroy_v2) (void)st->cu.cuStreamDestroy_v2(*ss[i]);
         }
         *ss[i] = NULL;
     }
-    if (c->reg && g_osg.cuMemHostUnregister) (void)g_osg.cuMemHostUnregister(c->map);
+    if (cuda_ok && c->reg && g_osg.cuMemHostUnregister) (void)g_osg.cuMemHostUnregister(c->map);
+    /* Keep still-CUDA-registered host mappings mapped under stuck capture to avoid GPU DMA page faults. */
+    if (c->map && (!c->reg || !cap_blocked)) munmap(c->map, c->bytes);
     c->reg = false;
-    if (c->map) munmap(c->map, c->bytes);
     c->map = NULL;
     if (c->linked) shm_unlink(c->shm_name);
     c->linked = false;
     if (c->scratch && cuda_ok && st->cu.cuMemFree_v2) (void)st->cu.cuMemFree_v2(c->scratch);
     c->scratch = 0;
-    if (c->stage && g_osg.cuMemFreeHost) (void)g_osg.cuMemFreeHost(c->stage);
+    if (c->stage) {
+        if (cuda_ok && g_osg.cuMemFreeHost) (void)g_osg.cuMemFreeHost(c->stage);
+        else if (cap_blocked) (void)rt_cublas_defer_stuck_handle(c->stage);
+    }
     c->stage = NULL;
     memset(c, 0, sizeof(*c));
 }
@@ -4621,7 +4628,8 @@ static void rt_dma_cap_free(RtState *st, int pg_id) {
     if (c->map) {
         __atomic_store_n(&rt_dma_cap_ctl(c)->abort_flag, 1u, __ATOMIC_RELEASE);
     }
-    bool cuda_ok = s && s->is_cuda && s->cu.loaded && !s->poisoned;
+    bool cap_blocked = s && (s->cu.is_capturing || s->cu.capture_stuck);
+    bool cuda_ok = s && s->is_cuda && s->cu.loaded && !s->poisoned && !cap_blocked;
     if (cuda_ok) {
         if (c->has_ev_done && c->ev_done && s->cu.cuEventSynchronize) {
             (void)s->cu.cuEventSynchronize(c->ev_done);
@@ -4636,9 +4644,12 @@ static void rt_dma_cap_free(RtState *st, int pg_id) {
         if (c->dev_stage && s->cu.cuMemFree_v2) (void)s->cu.cuMemFree_v2(c->dev_stage);
         if (c->dev_seq && s->cu.cuMemFree_v2) (void)s->cu.cuMemFree_v2(c->dev_seq);
         if (c->mod && s->cu.cuModuleUnload) (void)s->cu.cuModuleUnload(c->mod);
+    } else if (cap_blocked && c->mod) {
+        (void)rt_cublas_defer_stuck_handle((void *)c->mod);
     }
-    if (c->reg && g_osg.cuMemHostUnregister) (void)g_osg.cuMemHostUnregister(c->map);
-    if (c->map) munmap(c->map, c->bytes);
+    if (cuda_ok && c->reg && g_osg.cuMemHostUnregister) (void)g_osg.cuMemHostUnregister(c->map);
+    /* Keep still-CUDA-registered host mappings mapped under stuck capture to avoid GPU DMA page faults. */
+    if (c->map && (!c->reg || !cap_blocked)) munmap(c->map, c->bytes);
     if (c->linked) shm_unlink(c->shm_name);
     memset(c, 0, sizeof(*c));
 }

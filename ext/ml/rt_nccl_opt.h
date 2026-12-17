@@ -204,11 +204,13 @@ static inline size_t rt_nccl_pack_round(size_t nbytes) {
     return (nbytes + (RT_NCCL_PACK_ALIGN - 1u)) & ~(size_t)(RT_NCCL_PACK_ALIGN - 1u);
 }
 
-/* Releases the pack state. idle == false (a queued kernel may still read the table) leaks the
- * table buffers and module on purpose; that only happens on a CUDA fault / abort path. */
+/* Releases the pack state. idle == false (a queued kernel may still read the table) or stuck
+ * capture skips driver frees on purpose; pageable host memory is still freed cleanly. */
 static void rt_nccl_pack_release(RtState *st, bool idle) {
     RtNcclPackState *pk = &g_nccl_pack;
-    if (idle && st && st->cu.loaded) {
+    bool cap_blocked = st && (st->cu.is_capturing || st->cu.capture_stuck);
+    bool can_cu = idle && st && st->is_cuda && st->cu.loaded && !st->poisoned && !cap_blocked;
+    if (can_cu) {
         if (pk->dev_desc && st->cu.cuMemFree_v2) (void)st->cu.cuMemFree_v2(pk->dev_desc);
         if (pk->host_desc) {
             if (pk->host_pinned && pk->cuMemFreeHost) (void)pk->cuMemFreeHost(pk->host_desc);
@@ -217,8 +219,12 @@ static void rt_nccl_pack_release(RtState *st, bool idle) {
         if (pk->ev && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(pk->ev);
         if (pk->up_stream && st->cu.cuStreamDestroy_v2) (void)st->cu.cuStreamDestroy_v2(pk->up_stream);
         if (pk->mod && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(pk->mod);
-    } else if (pk->host_desc && !pk->host_pinned) {
-        free(pk->host_desc); /* pageable H2D copies are staged before the call returns */
+    } else {
+        if (pk->host_desc) {
+            if (!pk->host_pinned) free(pk->host_desc); /* pageable H2D copies are staged before the call returns */
+            else if (cap_blocked) (void)rt_cublas_defer_stuck_handle(pk->host_desc);
+        }
+        if (pk->mod && cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)pk->mod);
     }
     memset(pk, 0, sizeof(*pk));
 }
@@ -471,8 +477,9 @@ static bool rt_nccl_multi_capture(RtState *st, RtDistGraph *dg, RtDistGroup *pg,
  * for the last table use, then frees the module, buffers and event. */
 static void rt_nccl_opt_shutdown(RtState *st) {
     RtNcclPackState *pk = &g_nccl_pack;
-    bool idle = !pk->unsafe;
-    if (idle && pk->ev_pending && st && st->cu.loaded && pk->cuEventQuery) {
+    bool idle = !pk->unsafe && st && st->is_cuda && st->cu.loaded && !st->poisoned &&
+                !st->cu.is_capturing && !st->cu.capture_stuck;
+    if (idle && pk->ev_pending && pk->cuEventQuery) {
         int64_t dl = dist_now_ms() + 10000;
         CUresult q = RT_CUDA_ERROR_NOT_READY;
         while ((q = pk->cuEventQuery(pk->ev)) == RT_CUDA_ERROR_NOT_READY && dist_now_ms() < dl) {

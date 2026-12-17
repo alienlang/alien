@@ -393,7 +393,8 @@ static void rt_kvx_release_staging(RtState *st) {
 
 static void rt_kvx_cleanup(RtState *st) {
     if (!g_kvx.ready && !g_kvx.mod && !g_kvx.stage_buf && !g_kvx.kv_stream) return;
-    if (st && st->is_cuda && st->cu.loaded && !st->poisoned) {
+    bool cap_blocked = st && (st->cu.is_capturing || st->cu.capture_stuck);
+    if (st && st->is_cuda && st->cu.loaded && !st->poisoned && !cap_blocked) {
         if (g_kvx.kv_stream) (void)st->cu.cuStreamSynchronize(g_kvx.kv_stream);
         rt_kvx_release_staging(st);
         if (g_kvx.dev_ptrs) (void)st->cu.cuMemFree_v2(g_kvx.dev_ptrs);
@@ -407,6 +408,8 @@ static void rt_kvx_cleanup(RtState *st) {
         if (g_kvx.async_done_ev) (void)st->cu.cuEventDestroy_v2(g_kvx.async_done_ev);
         if (g_kvx.kv_stream && st->cu.cuStreamDestroy_v2) (void)st->cu.cuStreamDestroy_v2(g_kvx.kv_stream);
         if (g_kvx.mod && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(g_kvx.mod);
+    } else if (cap_blocked && g_kvx.mod) {
+        (void)rt_cublas_defer_stuck_handle((void *)g_kvx.mod);
     }
     memset(&g_kvx, 0, sizeof(g_kvx));
 }

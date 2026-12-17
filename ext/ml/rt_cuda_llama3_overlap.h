@@ -80,14 +80,20 @@ static bool rt_l3ov_setup(RtLlama3Call c, RtLlama3Model *m) {
 
 /* Releases what rt_l3ov_setup created: drain the comm stream before destroying events it may still reference. */
 static void rt_l3ov_close(RtState *st, RtLlama3Model *m) {
+    bool cap_blocked = st && (st->cu.is_capturing || st->cu.capture_stuck);
+    bool cu_ok = st && st->cu.loaded && !st->poisoned && !cap_blocked;
     if (m->ov_stream) {
-        (void)st->cu.cuStreamSynchronize(m->ov_stream);
-        (void)st->cu.cuStreamDestroy_v2(m->ov_stream);
+        if (cu_ok && st->cu.cuStreamSynchronize) {
+            (void)st->cu.cuStreamSynchronize(m->ov_stream);
+        }
+        if (cu_ok && st->cu.cuStreamDestroy_v2) (void)st->cu.cuStreamDestroy_v2(m->ov_stream);
+        else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)m->ov_stream);
         m->ov_stream = NULL;
     }
     for (int e = 0; e < L3OV_EVENTS; e++) {
         if (m->ov_ev[e]) {
-            (void)st->cu.cuEventDestroy_v2(m->ov_ev[e]);
+            if (cu_ok && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(m->ov_ev[e]);
+            else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)m->ov_ev[e]);
             m->ov_ev[e] = NULL;
         }
     }

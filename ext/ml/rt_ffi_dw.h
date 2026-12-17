@@ -91,7 +91,8 @@ static int32_t ffi_dw_check_cuda(RtState *st, bool copy) {
     CUcontext current = NULL;
     if (st->cu.cuCtxGetCurrent(&current) != CUDA_SUCCESS || current != st->cu.ctx)
         return ffi_dw_status("wrong current CUDA context", RT_DW_CUDA_ERROR);
-    if (st->cu.is_capturing || (copy && (st->has_user_streams || st->dlpack_stream_active)))
+    if (st->cu.is_capturing || st->cu.capture_stuck ||
+        (copy && (st->has_user_streams || st->dlpack_stream_active)))
         return ffi_dw_status("requires the uncaptured session compute stream", RT_DW_UNAVAILABLE);
     if (copy) {
         CUresult (*is_capturing)(CUstream, int *) = NULL;

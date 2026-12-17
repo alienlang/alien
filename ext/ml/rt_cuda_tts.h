@@ -32514,8 +32514,11 @@ static int rt_cuda_tts_try_dispatch(RtState *st, const char *verb, char **toks, 
 
 /* Session teardown: unloads the TTS PTX module and clears mega-table registry. */
 static void rt_tts_shutdown(RtState *st) {
-    if (g_rt_tts_state.mod && st && st->cu.cuModuleUnload && !st->poisoned) {
+    if (g_rt_tts_state.mod && st && st->cu.cuModuleUnload && !st->poisoned &&
+        !st->cu.is_capturing && !st->cu.capture_stuck) {
         (void)st->cu.cuModuleUnload(g_rt_tts_state.mod);
+    } else if (g_rt_tts_state.mod && st && (st->cu.is_capturing || st->cu.capture_stuck)) {
+        (void)rt_cublas_defer_stuck_handle((void *)g_rt_tts_state.mod);
     }
     memset(&g_rt_tts_state, 0, sizeof(g_rt_tts_state));
     memset(g_rt_tts_mega, 0, sizeof(g_rt_tts_mega));

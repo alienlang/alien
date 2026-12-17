@@ -215,7 +215,9 @@ static void rt_bulk_cleanup(RtState *st) {
     /* On a terminal sync fault, leave the pin for CUDA/process teardown rather than
      * release storage that the driver may still reference. No session can reuse it. */
     RtBulkStage *p = &rt_bulk_stage;
-    bool drained = rt_bulk_d2h_drain(st);
+    bool can_cu = !st->is_cuda || (st->cu.loaded && !st->poisoned &&
+                                   !st->cu.is_capturing && !st->cu.capture_stuck);
+    bool drained = can_cu && rt_bulk_d2h_drain(st);
     if (drained && st->is_cuda) drained = rt_streams_sync_copy(st);
     if (drained && st->is_cuda) drained = rt_cuda_sync(st) == CUDA_SUCCESS;
     /* Ring copies may sit on a stream other than the current one: join each slot's own event. */

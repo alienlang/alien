@@ -353,11 +353,17 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
     - **5.043x** peak speedup on `conv2d_patch_bf16`
     - **16/24** wins under the 3% tie rule (`>= 1.03x`)
     - **8/24** ties under the 3% tie rule (`0.97x-1.03x`)
-    - **0/24** active WIP cells (`24/24` win-or-tie)
+    - **1.007x** on `lt_acc_grad_f32` (tie within the 3% threshold)
+    - **0/24** active WIP cells
+    - **24/24** win-or-tie cells
     - **20/24** cells raw faster than PyTorch best
     - **0.988x** on strict IEEE FP32 `sdpa_causal_f32` (`0` `.approx`/`.ftz`/`.tf32`)
-    - **24/24** strict float64 parity (`active_handles == 0`)
-    - **155/155** 5-arch `ptxas` (`0` spills/`0` stack/`0` warnings)
+    - **24/24** strict float64 parity
+    - **0** leaked runtime handles (`active_handles == 0`)
+    - **155/155** 5-arch `ptxas -v` builds pass
+    - **0** register spills across all 155 builds
+    - **0** bytes stack frame usage across all 155 builds
+    - **0** `ptxas` warnings across all 155 builds
     - **3/3** `compute-sanitizer` (`0/0/0`)
     - **29/29** live GPU 0 edge repros
   - **660** public Lean 4 GPU/ML/FSM proofs (`0 sorry`, zero skipped proof steps inside Lean: **209** compiler-extracted from `.aln` + **416** hand-written ML models under `bench/verify/ml/` + **35** public / **15** core `AlienFSM` abstract-model proofs under [`bench/verify/fsm/`](bench/verify/fsm/); [Verification](docs/ML-GUIDE.md#full-stack-verifiability-and-turnkey-proof-certificates))

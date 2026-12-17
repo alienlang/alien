@@ -15248,7 +15248,12 @@ static int rt_cuda_mla_try_dispatch(RtState *st, const char *verb, char **toks, 
 }
 
 static void rt_mx_cleanup(RtState *st) {
-    if (g_mx.mod && st && st->cu.cuModuleUnload && !st->poisoned) (void)st->cu.cuModuleUnload(g_mx.mod);
+    if (g_mx.mod && st && st->cu.cuModuleUnload && !st->poisoned &&
+        !st->cu.is_capturing && !st->cu.capture_stuck) {
+        (void)st->cu.cuModuleUnload(g_mx.mod);
+    } else if (g_mx.mod && st && (st->cu.is_capturing || st->cu.capture_stuck)) {
+        (void)rt_cublas_defer_stuck_handle((void *)g_mx.mod);
+    }
     memset(&g_mx, 0, sizeof(g_mx));
 }
 

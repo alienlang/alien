@@ -180,7 +180,9 @@ static bool rt_llama3_buffer(RtLlama3Call c, RtSlot *s, RtDtype type, int64_t el
 }
 
 static void rt_llama3_free(RtState *st, CUdeviceptr p) {
-    if (p) (void)st->cu.cuMemFree_v2(p);
+    if (p && !st->cu.is_capturing && !st->cu.capture_stuck && st->cu.cuMemFree_v2) {
+        (void)st->cu.cuMemFree_v2(p);
+    }
 }
 
 static void rt_llama3_free_matrix(RtState *st, const RtLlama3Matrix *w) {
@@ -204,22 +206,32 @@ static void rt_llama3_close(RtState *st) {
     RtLlama3Model *m = st->llama3_model;
     if (!m) return;
     st->llama3_model = NULL;
-    (void)st->cu.cuStreamSynchronize(st->cu.stream);
+    bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
+    if (!cap_blocked && st->cu.cuStreamSynchronize) (void)st->cu.cuStreamSynchronize(st->cu.stream);
     /* C5: graphs before the buffers they reference. The step graph lives in st->cgraphs (its captured-collective
      * records and marks go with it); the stream is idle (synchronized above; a failed replay's background drain is
-     * finished by the RPC gate or by shutdown before this runs). */
+     * finished by the RPC gate or by shutdown before this runs). Never touch driver graph-exec/sync/free APIs
+     * when capture exit was unconfirmed (is_capturing || capture_stuck). */
     if (m->step_graph) {
         int gid = rt_cgraph_lookup(st, m->step_graph);
-        /* rt_cgraph_discard clears the record (and engine_owned) only on success: a graph whose exec could not be
-         * destroyed stays engine-owned, i.e. never replayable over the buffers freed below. */
-        if (gid) (void)rt_cgraph_discard(st, gid);
+        /* rt_cgraph_discard leaves the record intact only when cuGraphExecDestroy fails or
+         * capture-mode restore fails (keeping it engine-owned and non-replayable); once
+         * cuGraphExecDestroy succeeds, it clears the record and frees/defers storage even if a
+         * subsequent cuMemFree_v2 poisons the session. */
+        if (!cap_blocked && gid) (void)rt_cgraph_discard(st, gid);
         m->step_graph = 0;
     }
-    if (m->control) (void)st->cu.cuGraphExecDestroy(m->control);
+    if (m->control) {
+        if (!cap_blocked && st->cu.cuGraphExecDestroy) (void)st->cu.cuGraphExecDestroy(m->control);
+        else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)m->control);
+    }
     for (int i = 0; i < m->shape.layers; i++) {
         RtLlama3Layer *l = &m->layer[i];
         for (int p = 0; p < L3_PHASES; p++) {
-            if (l->compute[p]) (void)st->cu.cuGraphExecDestroy(l->compute[p]);
+            if (l->compute[p]) {
+                if (!cap_blocked && st->cu.cuGraphExecDestroy) (void)st->cu.cuGraphExecDestroy(l->compute[p]);
+                else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)l->compute[p]);
+            }
             if (!m->shared) rt_llama3_free(st, l->norm[p]);
         }
         if (m->shared) continue; /* W7: borrowed weights and pools */
@@ -229,11 +241,18 @@ static void rt_llama3_close(RtState *st) {
         rt_llama3_free(st, l->keys.dev_ptr);
         rt_llama3_free(st, l->values.dev_ptr);
     }
+    bool cu_ok = st->cu.loaded && !st->poisoned && !cap_blocked;
     for (int i = 0; i < m->shape.layers * L3_PHASES + 3; i++)
         for (int e = 0; e < 2; e++)
-            if (m->timing[i][e]) (void)st->cu.cuEventDestroy_v2(m->timing[i][e]);
+            if (m->timing[i][e]) {
+                if (cu_ok && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(m->timing[i][e]);
+                else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)m->timing[i][e]);
+            }
     for (int e = 0; e < 2; e++)
-        if (m->control_ev[e]) (void)st->cu.cuEventDestroy_v2(m->control_ev[e]);
+        if (m->control_ev[e]) {
+            if (cu_ok && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(m->control_ev[e]);
+            else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)m->control_ev[e]);
+        }
     if (m->qkv_alias) m->q.dev_ptr = m->k.dev_ptr = m->v.dev_ptr = 0; /* q, k, v live inside qkv_out */
     if (m->shared) m->final_norm = 0; /* W7: the lender's */
     CUdeviceptr scratch[] = {
@@ -1072,12 +1091,25 @@ static bool rt_llama3_metadata_step(RtLlama3Call c, RtLlama3Model *m, unsigned s
 static bool rt_llama3_capture(RtLlama3Call c, RtLlama3Model *m, int i, int phase) {
     CudaApi *cu = &c.st->cu;
     CUgraph graph = NULL;
-    if (!rt_llama3_cuda(c, cu->cuStreamBeginCapture_v2(cu->stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL),
+    CUstream cap_s = cu->stream;
+    if (!rt_llama3_cuda(c, cu->cuStreamBeginCapture_v2(cap_s, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL),
                         "graph capture")) return false;
     cu->is_capturing = true;
+    cu->cap_origin_stream = cap_s;
+    cu->cap_origin_sid = rt_streams_get_active_sid(c.st);
     bool ok = rt_llama3_compute(c, m, i, phase);
-    CUresult result = cu->cuStreamEndCapture(cu->stream, &graph);
+    CUresult result = cu->cuStreamEndCapture(cap_s, &graph);
+    bool unjoined_clean = false;
+    if (!rt_cgraph_confirm_capture_ended(c.st, cap_s, result, &unjoined_clean)) {
+        if (graph) (void)cu->cuGraphDestroy(graph);
+        c.st->poisoned = true;
+        cu->capture_stuck = true;
+        return rt_llama3_error(c, "ERR_SESSION_POISONED", "graph end capture failed without confirmed exit");
+    }
     cu->is_capturing = false;
+    cu->capture_stuck = false;
+    cu->cap_origin_stream = NULL;
+    cu->cap_origin_sid = 0;
     if (ok) ok = rt_llama3_cuda(c, result, "graph end capture");
     if (ok) ok = rt_llama3_cuda(c, cu->cuGraphInstantiateWithFlags(&m->layer[i].compute[phase], graph, 0),
                                 "graph instantiate");
@@ -1177,12 +1209,25 @@ static bool rt_llama3_capture_control(RtLlama3Call c, RtLlama3Model *m) {
     RtSlot *logits = rt_lookup_handle(c.st, m->logits_handle);
     if (!logits) return rt_llama3_error(c, "ERR_INTERNAL", "Llama-3 logits buffer missing");
     CUgraph graph = NULL;
-    if (!rt_llama3_cuda(c, cu->cuStreamBeginCapture_v2(cu->stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL),
+    CUstream cap_s = cu->stream;
+    if (!rt_llama3_cuda(c, cu->cuStreamBeginCapture_v2(cap_s, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL),
                         "control capture")) return false;
     cu->is_capturing = true;
+    cu->cap_origin_stream = cap_s;
+    cu->cap_origin_sid = rt_streams_get_active_sid(c.st);
     bool ok = rt_llama3_step_body(c, m, false, logits, &m->ctl_tokens);
-    CUresult result = cu->cuStreamEndCapture(cu->stream, &graph);
+    CUresult result = cu->cuStreamEndCapture(cap_s, &graph);
+    bool unjoined_clean = false;
+    if (!rt_cgraph_confirm_capture_ended(c.st, cap_s, result, &unjoined_clean)) {
+        if (graph) (void)cu->cuGraphDestroy(graph);
+        c.st->poisoned = true;
+        cu->capture_stuck = true;
+        return rt_llama3_error(c, "ERR_SESSION_POISONED", "control end capture failed without confirmed exit");
+    }
     cu->is_capturing = false;
+    cu->capture_stuck = false;
+    cu->cap_origin_stream = NULL;
+    cu->cap_origin_sid = 0;
     if (ok) ok = rt_llama3_cuda(c, result, "control end capture");
     if (ok) ok = rt_llama3_cuda(c, cu->cuGraphInstantiateWithFlags(&m->control, graph, 0), "control instantiate");
     if (graph) (void)cu->cuGraphDestroy(graph);
@@ -1320,6 +1365,12 @@ static bool rt_llama3_step_env(void) {
 static bool rt_llama3_agree(RtLlama3Call c, RtLlama3Model *m, RtDistGroup *pg, int graphs, bool local_ok, bool want,
                             bool *step) {
     *step = false;
+    if (c.st->cu.is_capturing || c.st->cu.capture_stuck) {
+        if (pg && pg->pg_id >= 0 && pg->pg_id < RT_MAX_DIST_GROUPS) {
+            rt_dist_graph_abort_pg_stuck(pg->pg_id, g_dist_close_gen[pg->pg_id]);
+        }
+        return false;
+    }
     if (local_ok && want && m) {
         if (pg->graph_req == 0) pg->graph_req = 1;
         char why[64];
@@ -1355,6 +1406,12 @@ static bool rt_llama3_agree(RtLlama3Call c, RtLlama3Model *m, RtDistGroup *pg, i
  * accounting) can still fail on one rank; this final exchange (op 72, poisoned on a local failure) makes INIT
  * all-or-nothing, so no rank keeps a model whose peers closed theirs. */
 static bool rt_llama3_commit(RtLlama3Call c, RtDistGroup *pg, bool local_ok) {
+    if (c.st->cu.is_capturing || c.st->cu.capture_stuck) {
+        if (pg && pg->pg_id >= 0 && pg->pg_id < RT_MAX_DIST_GROUPS) {
+            rt_dist_graph_abort_pg_stuck(pg->pg_id, g_dist_close_gen[pg->pg_id]);
+        }
+        return false;
+    }
     DistPreflight pf = {pg->pg_id, local_ok ? RT_LLAMA3_OP_COMMIT : -1, 0, 0, -1, 0};
     if (!local_ok && !rt_llama3_reject_together()) return false;
     char ec[64] = {0}, eb[256] = {0};
@@ -1797,9 +1854,21 @@ static bool rt_llama3_init(RtLlama3Call c, char **args, const char *opts) {
     bool want = ok && graphs == 1 && rt_llama3_step_env() && rt_fx_enabled(c.st) && rt_dist_graph_req_capable(c.st, pg);
     if (want && !m->spec) ok = rt_llama3_capture_control(c, m); /* W5: no compute-only control in spec mode */
     bool step = false, collective = false;
-    if (rt_llama3_agree(c, m, pg, graphs, ok, want, &step)) {
+    if (c.st->cu.is_capturing || c.st->cu.capture_stuck) {
+        if (pg && pg->pg_id >= 0 && pg->pg_id < RT_MAX_DIST_GROUPS) {
+            rt_dist_graph_abort_pg_stuck(pg->pg_id, g_dist_close_gen[pg->pg_id]);
+        }
+        ok = false;
+    } else if (rt_llama3_agree(c, m, pg, graphs, ok, want, &step)) {
         ok = rt_llama3_graphs(c, m, graphs, step, &collective);
-        if (!collective || ok) ok = rt_llama3_commit(c, pg, ok && rt_llama3_peak(c, m));
+        if (c.st->cu.is_capturing || c.st->cu.capture_stuck) {
+            if (pg && pg->pg_id >= 0 && pg->pg_id < RT_MAX_DIST_GROUPS) {
+                rt_dist_graph_abort_pg_stuck(pg->pg_id, g_dist_close_gen[pg->pg_id]);
+            }
+            ok = false;
+        } else if (!collective || ok) {
+            ok = rt_llama3_commit(c, pg, ok && rt_llama3_peak(c, m));
+        }
         if (ok && m->pp) ok = rt_l3pp_warm(c, m); /* every rank committed: open the pipeline's NCCL peer links */
     } else {
         ok = false;

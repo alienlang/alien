@@ -1462,6 +1462,49 @@ static void rt_pin_cublas_libs_nodelete(const RtState *st) { (void)st; }
 #endif
 
 static void rt_kernel_ht_rehash(RtState *st);
+static void rt_kernel_free_rebuild(RtState *st);
+
+/* Unloads a CUmodule unless CUDA Graph capture exit is unconfirmed (is_capturing || capture_stuck);
+ * when blocked, quarantines the handle in the process-lifetime deferred owner so cuModuleUnload
+ * never implicitly synchronizes behind a stuck capture while keeping mock allocations rooted. */
+static inline void rt_cuda_unload_mod_safe(RtState *st, CUmodule *pmod) {
+    if (!pmod || !*pmod) return;
+    CUmodule mod = *pmod;
+    *pmod = NULL;
+    if (st && st->cu.loaded && !st->cu.is_capturing && !st->cu.capture_stuck && st->cu.cuModuleUnload) {
+        (void)st->cu.cuModuleUnload(mod);
+    } else if (st && (st->cu.is_capturing || st->cu.capture_stuck)) {
+        (void)rt_cublas_defer_stuck_handle((void *)mod);
+    }
+}
+
+/* Destroys a CUevent unless CUDA Graph capture exit is unconfirmed (is_capturing || capture_stuck);
+ * when blocked, defers ownership so teardown never calls cuEventDestroy_v2 behind a stuck capture
+ * while keeping mock allocations rooted. */
+static inline void rt_cuda_destroy_event_safe(RtState *st, CUevent *pev) {
+    if (!pev || !*pev) return;
+    CUevent ev = *pev;
+    *pev = NULL;
+    if (st && st->cu.loaded && !st->cu.is_capturing && !st->cu.capture_stuck && st->cu.cuEventDestroy_v2) {
+        (void)st->cu.cuEventDestroy_v2(ev);
+    } else if (st && (st->cu.is_capturing || st->cu.capture_stuck)) {
+        (void)rt_cublas_defer_stuck_handle((void *)ev);
+    }
+}
+
+/* Destroys a CUstream unless CUDA Graph capture exit is unconfirmed (is_capturing || capture_stuck);
+ * when blocked, defers ownership so teardown never destroys a still-capturing stream while keeping
+ * mock allocations rooted. */
+static inline void rt_cuda_destroy_stream_safe(RtState *st, CUstream *pstream) {
+    if (!pstream || !*pstream) return;
+    CUstream s = *pstream;
+    *pstream = NULL;
+    if (st && st->cu.loaded && !st->cu.is_capturing && !st->cu.capture_stuck && st->cu.cuStreamDestroy_v2) {
+        (void)st->cu.cuStreamDestroy_v2(s);
+    } else if (st && (st->cu.is_capturing || st->cu.capture_stuck)) {
+        (void)rt_cublas_defer_stuck_handle((void *)s);
+    }
+}
 
 static void rt_cuda_shutdown(RtState *st) {
     if (!st->cu.loaded && !st->cu.dl_handle) return;
@@ -1469,15 +1512,17 @@ static void rt_cuda_shutdown(RtState *st) {
     if (st->cu.loaded) {
         rt_pin_cublas_libs_nodelete(st);
         rt_cgraph_shutdown_all_prepare(st);
-        rt_cu_aux_force_join(st);
-        if (st->cu.aux_stream && st->cu.cuStreamSynchronize) (void)st->cu.cuStreamSynchronize(st->cu.aux_stream);
-        if (st->cu.stream) (void)rt_cuda_sync(st);
+        if (!st->cu.is_capturing && !st->cu.capture_stuck) {
+            rt_cu_aux_force_join(st);
+            if (st->cu.aux_stream && st->cu.cuStreamSynchronize) (void)st->cu.cuStreamSynchronize(st->cu.aux_stream);
+            if (st->cu.stream) (void)rt_cuda_sync(st);
+        }
         /* 1. Destroy every CUDA Graph (and release its pinned/deferred blocks) BEFORE unloading
          *    any PTX module, cuBLAS/cuBLASLt state or side stream that its nodes reference. */
         rt_cgraph_shutdown_all(st);
         /* 2. Side streams (S11 streams_state): drain, restore the default stream. */
         rt_cuda_streams_shutdown(st);
-        if (st->cu.stream) (void)rt_cuda_sync(st);
+        if (!st->cu.is_capturing && !st->cu.capture_stuck && st->cu.stream) (void)rt_cuda_sync(st);
         /* 3. Libraries: release engine cuBLASLt caches BEFORE tearing down cuBLAS/cuBLASLt. */
         if (st->cu.w8a8_teardown) st->cu.w8a8_teardown(st);
         if (st->cu.qm_teardown) st->cu.qm_teardown(st);
@@ -1488,59 +1533,31 @@ static void rt_cuda_shutdown(RtState *st) {
         rt_cublaslt_shutdown(st);
         /* 4. Built-in PTX modules and engine state. */
         rt_cuda_cast_unbind(st); /* CR9-W1 */
-        if (st->cu.half_mod) {
-            st->cu.cuModuleUnload(st->cu.half_mod);
-            st->cu.half_mod = NULL;
-        }
-        if (st->cu.vec_mod) {
-            st->cu.cuModuleUnload(st->cu.vec_mod);
-            st->cu.vec_mod = NULL;
-        }
-        if (st->cu.recsys_mod) {
-            st->cu.cuModuleUnload(st->cu.recsys_mod);
-            st->cu.recsys_mod = NULL;
-        }
-        if (st->cu.plan_ops_mod) {
-            st->cu.cuModuleUnload(st->cu.plan_ops_mod);
-            st->cu.plan_ops_mod = NULL;
-        }
+        rt_cuda_unload_mod_safe(st, &st->cu.half_mod);
+        rt_cuda_unload_mod_safe(st, &st->cu.vec_mod);
+        rt_cuda_unload_mod_safe(st, &st->cu.recsys_mod);
+        rt_cuda_unload_mod_safe(st, &st->cu.plan_ops_mod);
         if (st->cu.fp8_mod) {
-            st->cu.cuModuleUnload(st->cu.fp8_mod);
-            st->cu.fp8_mod = NULL;
+            rt_cuda_unload_mod_safe(st, &st->cu.fp8_mod);
             st->cu.fn_fp8_qgemm = st->cu.fn_fp8_lt_pack = NULL;
         }
         rt_tbe_fast_unbind(st); /* CR5-W3: drop the session's fast TBE functions before their module */
         rt_hstu_fast_unbind(st); /* CR6-W2: same for the fast HSTU functions */
         rt_topk_fast_unbind(st); /* CR7-W2: same for the fast 2-pass TOPK functions */
-        if (st->cu.plan_recsys_mod) {
-            st->cu.cuModuleUnload(st->cu.plan_recsys_mod);
-            st->cu.plan_recsys_mod = NULL;
-        }
-        if (st->cu.recsys_v2_mod) {
-            st->cu.cuModuleUnload(st->cu.recsys_v2_mod);
-            st->cu.recsys_v2_mod = NULL;
-        }
-        if (st->cu.xform_mod) {
-            st->cu.cuModuleUnload(st->cu.xform_mod);
-            st->cu.xform_mod = NULL;
-        }
+        rt_cuda_unload_mod_safe(st, &st->cu.plan_recsys_mod);
+        rt_cuda_unload_mod_safe(st, &st->cu.recsys_v2_mod);
+        rt_cuda_unload_mod_safe(st, &st->cu.xform_mod);
         if (st->cu.xform_det_mod) {
-            st->cu.cuModuleUnload(st->cu.xform_det_mod);
-            st->cu.xform_det_mod = NULL;
+            rt_cuda_unload_mod_safe(st, &st->cu.xform_det_mod);
             st->cu.xform_det_fn = NULL;
         }
         if (st->cu.flash.det_mod) {
-            st->cu.cuModuleUnload(st->cu.flash.det_mod);
-            st->cu.flash.det_mod = NULL;
+            rt_cuda_unload_mod_safe(st, &st->cu.flash.det_mod);
             memset(st->cu.flash.det_fn, 0, sizeof(st->cu.flash.det_fn));
         }
-        if (st->cu.flash.mod) {
-            st->cu.cuModuleUnload(st->cu.flash.mod);
-            st->cu.flash.mod = NULL;
-        }
+        rt_cuda_unload_mod_safe(st, &st->cu.flash.mod);
         if (st->cu.flash.bwd_v2_mod) {
-            st->cu.cuModuleUnload(st->cu.flash.bwd_v2_mod);
-            st->cu.flash.bwd_v2_mod = NULL;
+            rt_cuda_unload_mod_safe(st, &st->cu.flash.bwd_v2_mod);
             st->cu.flash.bwd_v2_fn[0] = NULL;
             st->cu.flash.bwd_v2_fn[1] = NULL;
         }
@@ -1551,116 +1568,58 @@ static void rt_cuda_shutdown(RtState *st) {
         st->cu.sm90a_wgmma_free = NULL;
         st->cu.sm90a_tried = false;
         /* Split-K GQA decode scratch + module (rt_cuda_flash_attn.h). */
-        if (st->cu.splitk.scratch_O) st->cu.cuMemFree_v2(st->cu.splitk.scratch_O);
-        if (st->cu.splitk.scratch_M) st->cu.cuMemFree_v2(st->cu.splitk.scratch_M);
-        if (st->cu.splitk.scratch_S) st->cu.cuMemFree_v2(st->cu.splitk.scratch_S);
-        if (st->cu.splitk.mod) st->cu.cuModuleUnload(st->cu.splitk.mod);
-        if (st->cu.splitk.gqa8_mod) st->cu.cuModuleUnload(st->cu.splitk.gqa8_mod);
+        bool dev_free_ok = !st->cu.is_capturing && !st->cu.capture_stuck && st->cu.cuMemFree_v2 != NULL;
+        if (dev_free_ok) {
+            if (st->cu.splitk.scratch_O) st->cu.cuMemFree_v2(st->cu.splitk.scratch_O);
+            if (st->cu.splitk.scratch_M) st->cu.cuMemFree_v2(st->cu.splitk.scratch_M);
+            if (st->cu.splitk.scratch_S) st->cu.cuMemFree_v2(st->cu.splitk.scratch_S);
+        }
+        rt_cuda_unload_mod_safe(st, &st->cu.splitk.mod);
+        rt_cuda_unload_mod_safe(st, &st->cu.splitk.gqa8_mod);
         memset(&st->cu.splitk, 0, sizeof(st->cu.splitk));
-        if (st->cu.optim_mod) st->cu.cuModuleUnload(st->cu.optim_mod);
+        rt_cuda_unload_mod_safe(st, &st->cu.optim_mod);
         if (st->cu.optim_ctx && st->cu.optim_ctx_free) st->cu.optim_ctx_free(st->cu.optim_ctx);
-        st->cu.optim_mod = NULL; st->cu.optim_ctx = NULL;
-        if (st->cu.quant_mod) {
-            st->cu.cuModuleUnload(st->cu.quant_mod);
-            st->cu.quant_mod = NULL;
-        }
-        if (st->cu.w4t_mod) {
-            st->cu.cuModuleUnload(st->cu.w4t_mod);
-            st->cu.w4t_mod = NULL;
-        }
-        if (st->cu.w4t_v2_mod) {
-            st->cu.cuModuleUnload(st->cu.w4t_v2_mod);
-            st->cu.w4t_v2_mod = NULL;
-        }
+        st->cu.optim_ctx = NULL;
+        rt_cuda_unload_mod_safe(st, &st->cu.quant_mod);
+        rt_cuda_unload_mod_safe(st, &st->cu.w4t_mod);
+        rt_cuda_unload_mod_safe(st, &st->cu.w4t_v2_mod);
         if (st->cu.dma_rmsnorm_mod) {
-            st->cu.cuModuleUnload(st->cu.dma_rmsnorm_mod);
-            st->cu.dma_rmsnorm_mod = NULL;
+            rt_cuda_unload_mod_safe(st, &st->cu.dma_rmsnorm_mod);
             st->cu.dma_rmsnorm_fn = NULL;
         }
         st->cu.dma_rmsnorm_failed = false;
-        if (st->cu.q3_mod) {
-            st->cu.cuModuleUnload(st->cu.q3_mod);
-            st->cu.q3_mod = NULL;
-        }
+        rt_cuda_unload_mod_safe(st, &st->cu.q3_mod);
         st->cu.q3_wide_ok = false;
-        if (st->cu.q3_bf16_mod) {
-            st->cu.cuModuleUnload(st->cu.q3_bf16_mod);
-            st->cu.q3_bf16_mod = NULL;
-        }
-        if (st->cu.l3am_mod) {
-            st->cu.cuModuleUnload(st->cu.l3am_mod);
-            st->cu.l3am_mod = NULL;
-        }
+        rt_cuda_unload_mod_safe(st, &st->cu.q3_bf16_mod);
+        rt_cuda_unload_mod_safe(st, &st->cu.l3am_mod);
         st->cu.l3am_tried = false;
-        if (st->cu.awq_mod) {
-            st->cu.cuModuleUnload(st->cu.awq_mod);
-            st->cu.awq_mod = NULL;
-        }
-        if (st->cu.nvfp4_aux_stream && st->cu.cuStreamSynchronize) {
+        rt_cuda_unload_mod_safe(st, &st->cu.awq_mod);
+        if (!st->cu.is_capturing && !st->cu.capture_stuck &&
+            st->cu.nvfp4_aux_stream && st->cu.cuStreamSynchronize) {
             (void)st->cu.cuStreamSynchronize(st->cu.nvfp4_aux_stream);
         }
-        if (st->cu.nvfp4_mod) {
-            st->cu.cuModuleUnload(st->cu.nvfp4_mod);
-            st->cu.nvfp4_mod = NULL;
-        }
+        rt_cuda_unload_mod_safe(st, &st->cu.nvfp4_mod);
         for (int ni = 0; ni < 2; ++ni) {
-            if (st->cu.nvfp4_deq_done[ni]) {
-                st->cu.cuEventDestroy_v2(st->cu.nvfp4_deq_done[ni]);
-                st->cu.nvfp4_deq_done[ni] = NULL;
-            }
-            if (st->cu.nvfp4_gemm_done[ni]) {
-                st->cu.cuEventDestroy_v2(st->cu.nvfp4_gemm_done[ni]);
-                st->cu.nvfp4_gemm_done[ni] = NULL;
-            }
-            if (st->cu.nvfp4_main_ready[ni]) {
-                st->cu.cuEventDestroy_v2(st->cu.nvfp4_main_ready[ni]);
-                st->cu.nvfp4_main_ready[ni] = NULL;
-            }
+            rt_cuda_destroy_event_safe(st, &st->cu.nvfp4_deq_done[ni]);
+            rt_cuda_destroy_event_safe(st, &st->cu.nvfp4_gemm_done[ni]);
+            rt_cuda_destroy_event_safe(st, &st->cu.nvfp4_main_ready[ni]);
             st->cu.nvfp4_deq_rec[ni] = false;
             st->cu.nvfp4_gemm_rec[ni] = false;
         }
-        if (st->cu.nvfp4_aux_stream) {
-            st->cu.cuStreamDestroy_v2(st->cu.nvfp4_aux_stream);
-            st->cu.nvfp4_aux_stream = NULL;
-        }
-        if (st->cu.grammar_mod) {
-            st->cu.cuModuleUnload(st->cu.grammar_mod);
-            st->cu.grammar_mod = NULL;
-        }
-        if (st->cu.ann_mod) {
-            st->cu.cuModuleUnload(st->cu.ann_mod);
-            st->cu.ann_mod = NULL;
-        }
-        if (st->cu.vitf_mod) {
-            st->cu.cuModuleUnload(st->cu.vitf_mod);
-            st->cu.vitf_mod = NULL;
-        }
-        if (st->cu.hstup_mod) {
-            st->cu.cuModuleUnload(st->cu.hstup_mod);
-            st->cu.hstup_mod = NULL;
-        }
-        if (st->cu.dn_mod) {
-            st->cu.cuModuleUnload(st->cu.dn_mod);
-            st->cu.dn_mod = NULL;
-        }
-        if (st->cu.m2_mod) {
-            st->cu.cuModuleUnload(st->cu.m2_mod);
-            st->cu.m2_mod = NULL;
-        }
+        rt_cuda_destroy_stream_safe(st, &st->cu.nvfp4_aux_stream);
+        rt_cuda_unload_mod_safe(st, &st->cu.grammar_mod);
+        rt_cuda_unload_mod_safe(st, &st->cu.ann_mod);
+        rt_cuda_unload_mod_safe(st, &st->cu.vitf_mod);
+        rt_cuda_unload_mod_safe(st, &st->cu.hstup_mod);
+        rt_cuda_unload_mod_safe(st, &st->cu.dn_mod);
+        rt_cuda_unload_mod_safe(st, &st->cu.m2_mod);
         if (st->cu.vlm_flash_d80_mod) {
-            st->cu.cuModuleUnload(st->cu.vlm_flash_d80_mod);
-            st->cu.vlm_flash_d80_mod = NULL;
+            rt_cuda_unload_mod_safe(st, &st->cu.vlm_flash_d80_mod);
             st->cu.vlm_flash_d80_fn = NULL;
             st->cu.vlm_flash_d80_bm128_fn = NULL;
         }
-        if (st->cu.vlm_mod) {
-            st->cu.cuModuleUnload(st->cu.vlm_mod);
-            st->cu.vlm_mod = NULL;
-        }
-        if (st->cu.c1d_mod) {
-            st->cu.cuModuleUnload(st->cu.c1d_mod);
-            st->cu.c1d_mod = NULL;
-        }
+        rt_cuda_unload_mod_safe(st, &st->cu.vlm_mod);
+        rt_cuda_unload_mod_safe(st, &st->cu.c1d_mod);
         if (st->cu.flux_teardown) st->cu.flux_teardown(st);
         if (st->cu.vdit_teardown) st->cu.vdit_teardown(st);
         if (st->cu.sparse24_teardown) st->cu.sparse24_teardown(st);
@@ -1674,64 +1633,64 @@ static void rt_cuda_shutdown(RtState *st) {
         rt_cuda_colred_teardown(st); /* CR5-W1 */
         rt_cuda_paged_attn_teardown(st);
         if (st->cu.sampling_teardown) st->cu.sampling_teardown(st);
-        if (st->cu.ev_start) {
-            st->cu.cuEventDestroy_v2(st->cu.ev_start);
-            st->cu.ev_start = NULL;
-        }
-        if (st->cu.ev_stop) {
-            st->cu.cuEventDestroy_v2(st->cu.ev_stop);
-            st->cu.ev_stop = NULL;
-        }
-        if (st->cu.cap_rejoin_ev && st->cu.cuEventDestroy_v2) {
-            (void)st->cu.cuEventDestroy_v2(st->cu.cap_rejoin_ev);
-            st->cu.cap_rejoin_ev = NULL;
-        }
+        rt_cuda_destroy_event_safe(st, &st->cu.ev_start);
+        rt_cuda_destroy_event_safe(st, &st->cu.ev_stop);
+        rt_cuda_destroy_event_safe(st, &st->cu.cap_rejoin_ev);
         st->cu.has_batch_events = false;
-        if (st->cu.aux_ev_fork) {
-            st->cu.cuEventDestroy_v2(st->cu.aux_ev_fork);
-            st->cu.aux_ev_fork = NULL;
-        }
-        if (st->cu.aux_ev_join) {
-            st->cu.cuEventDestroy_v2(st->cu.aux_ev_join);
-            st->cu.aux_ev_join = NULL;
-        }
+        rt_cuda_destroy_event_safe(st, &st->cu.aux_ev_fork);
+        rt_cuda_destroy_event_safe(st, &st->cu.aux_ev_join);
         if (st->cu.aux_stream) {
-            if (!st->poisoned && st->cu.cuStreamSynchronize) (void)st->cu.cuStreamSynchronize(st->cu.aux_stream);
-            st->cu.cuStreamDestroy_v2(st->cu.aux_stream);
-            st->cu.aux_stream = NULL;
+            if (!st->poisoned && !st->cu.is_capturing && !st->cu.capture_stuck && st->cu.cuStreamSynchronize)
+                (void)st->cu.cuStreamSynchronize(st->cu.aux_stream);
+            rt_cuda_destroy_stream_safe(st, &st->cu.aux_stream);
         }
         st->cu.aux_saved_stream = NULL;
         st->cu.aux_forked = false;
 
         for (int i = 1; i < RT_MAX_KERNELS; ++i) {
             if (st->kernels[i].in_use && st->kernels[i].is_ptx && st->kernels[i].cu_mod) {
-                st->cu.cuModuleUnload(st->kernels[i].cu_mod);
-                st->kernels[i].cu_mod = NULL;
+                rt_cuda_unload_mod_safe(st, &st->kernels[i].cu_mod);
                 st->kernels[i].cu_fn = NULL;
                 st->kernels[i].in_use = false;
             }
         }
-        /* Rebuild kernel dedup hash table to drop unloaded PTX entries cleanly (retaining any CPU entries). */
+        /* Rebuild kernel dedup hash table and O(1) free-ID stack to drop unloaded PTX entries cleanly (retaining any CPU entries). */
         rt_kernel_ht_rehash(st);
-        st->kernel_next_free = 1;
-        (void)rt_dlpack_pool_sync(st);
-        if (st->dlpack_pool_ev && st->cu.cuEventDestroy_v2) {
-            (void)st->cu.cuEventDestroy_v2(st->dlpack_pool_ev);
-            st->dlpack_pool_ev = NULL;
+        rt_kernel_free_rebuild(st);
+        if (!st->cu.is_capturing && !st->cu.capture_stuck) {
+            (void)rt_dlpack_pool_sync(st);
         }
+        rt_cuda_destroy_event_safe(st, &st->dlpack_pool_ev);
         st->dlpack_pool_ev_pending = false;
-        for (int i = 0; i < st->cu_pool_len; ++i) {
-            if (st->cu_pool[i].dev_ptr) {
-                st->cu.cuMemFree_v2(st->cu_pool[i].dev_ptr);
+        dev_free_ok = !st->cu.is_capturing && !st->cu.capture_stuck && st->cu.cuMemFree_v2 != NULL;
+        if (dev_free_ok) {
+            for (int i = 0; i < st->cu_pool_len; ++i) {
+                if (st->cu_pool[i].dev_ptr) {
+                    st->cu.cuMemFree_v2(st->cu_pool[i].dev_ptr);
+                }
             }
         }
         st->cu_pool_len = 0;
         st->cu_pool_bytes = 0;
-
-        if (st->cu.stream) {
-            st->cu.cuStreamDestroy_v2(st->cu.stream);
-            st->cu.stream = NULL;
+        {
+            RtDeferredWsChunk *dch = st->cu.deferred_private_ws_head;
+            st->cu.deferred_private_ws_head = NULL;
+            st->cu.deferred_private_ws_tail = NULL;
+            while (dch) {
+                RtDeferredWsChunk *next = dch->next;
+                if (dev_free_ok) {
+                    for (int i = 0; i < dch->count; ++i) {
+                        if (dch->ptrs[i]) (void)st->cu.cuMemFree_v2(dch->ptrs[i]);
+                    }
+                }
+                free(dch);
+                dch = next;
+            }
+            free(st->cu.restore_quarantine_slot);
+            st->cu.restore_quarantine_slot = NULL;
         }
+
+        rt_cuda_destroy_stream_safe(st, &st->cu.stream);
         if (st->cu.ctx) {
             (void)st->cu.cuCtxSetCurrent(NULL);
             st->cu.cuDevicePrimaryCtxRelease(st->cu.dev);
@@ -1739,11 +1698,26 @@ static void rt_cuda_shutdown(RtState *st) {
         }
     } else {
         rt_cublas_shutdown(st);
+        RtDeferredWsChunk *dch = st->cu.deferred_private_ws_head;
+        st->cu.deferred_private_ws_head = NULL;
+        st->cu.deferred_private_ws_tail = NULL;
+        while (dch) {
+            RtDeferredWsChunk *next = dch->next;
+            free(dch);
+            dch = next;
+        }
+        free(st->cu.restore_quarantine_slot);
+        st->cu.restore_quarantine_slot = NULL;
     }
 
     if (st->cu.dl_handle) {
-        if (rt_cu_dl_ref_dec(st->cu.dl_handle) == 0) rt_nccl_p2p_on_cuda_dlclose(st->cu.dl_handle);
-        dlclose(st->cu.dl_handle);
+        if (st->cu.is_capturing || st->cu.capture_stuck) {
+            /* Keep the CUDA driver DSO mapped while an abandoned capture holds live driver objects. */
+            (void)rt_cublas_defer_stuck_handle(st->cu.dl_handle);
+        } else {
+            if (rt_cu_dl_ref_dec(st->cu.dl_handle) == 0) rt_nccl_p2p_on_cuda_dlclose(st->cu.dl_handle);
+            dlclose(st->cu.dl_handle);
+        }
         st->cu.dl_handle = NULL;
     }
     st->cu.loaded = false;
@@ -2000,7 +1974,7 @@ static void rt_cu_pool_cap_from_env(RtState *st) {
 }
 
 static void rt_cuda_free_dev(RtState *st, CUdeviceptr ptr, size_t alloc_bytes) {
-    if (ptr == 0) return;
+    if (ptr == 0 || !st || st->cu.capture_stuck) return;
     if (!st->cu.is_capturing && st->cu.nvfp4_aux_stream &&
         (st->cu.nvfp4_deq_rec[0] || st->cu.nvfp4_deq_rec[1])) {
         if (st->cu.cuStreamSynchronize &&
@@ -2325,7 +2299,10 @@ static void rt_kernel_ht_rehash(RtState *st) {
     memset(st->kernel_ht, 0, sizeof(st->kernel_ht));
     st->kernel_ht_used = 0;
     for (int i = 1; i < RT_MAX_KERNELS; ++i) {
-        const RtKernel *ek = &st->kernels[i];
+        st->kernels[i].ht_pos_plus1 = 0;
+    }
+    for (int i = 1; i < RT_MAX_KERNELS; ++i) {
+        RtKernel *ek = &st->kernels[i];
         if (!ek->in_use) continue;
         uint64_t h = rt_kernel_identity_hash(ek->is_ptx, ek->name, ek->bx, ek->by, ek->bz,
                                              ek->smem_bytes, ek->naliases, ek->aliases, ek->code_sha);
@@ -2333,10 +2310,30 @@ static void rt_kernel_ht_rehash(RtState *st) {
         for (uint32_t step = 0; step < RT_KERNEL_HASH_SIZE; ++step) {
             if (st->kernel_ht[pos] == RT_KERNEL_HT_EMPTY) {
                 st->kernel_ht[pos] = (int16_t)i;
+                ek->ht_pos_plus1 = (uint16_t)(pos + 1u);
                 st->kernel_ht_used++;
                 break;
             }
             pos = (pos + 1u) & RT_KERNEL_HASH_MASK;
+        }
+    }
+}
+
+/* Rebuilds the O(1) LIFO free-ID stack and live kernel count after bulk teardown. */
+static void rt_kernel_free_rebuild(RtState *st) {
+    st->kernel_free_top = 0;
+    st->kernel_count = 0;
+    int max_used = 0;
+    for (int i = 1; i < RT_MAX_KERNELS; ++i) {
+        if (st->kernels[i].in_use) {
+            st->kernel_count++;
+            max_used = i;
+        }
+    }
+    st->kernel_bump = max_used;
+    for (int i = max_used; i >= 1; --i) {
+        if (!st->kernels[i].in_use) {
+            st->kernel_free_stack[st->kernel_free_top++] = (uint16_t)i;
         }
     }
 }
@@ -2359,24 +2356,30 @@ static int rt_kernel_ht_find(RtState *st, uint64_t h, bool is_ptx, const char *n
 }
 
 static void rt_kernel_ht_insert(RtState *st, int slot) {
+    if (slot <= 0 || slot >= RT_MAX_KERNELS) return;
     if (st->kernel_ht_used >= (RT_KERNEL_HASH_SIZE * 3) / 4) {
         rt_kernel_ht_rehash(st);
     }
-    const RtKernel *k = &st->kernels[slot];
+    RtKernel *k = &st->kernels[slot];
     uint64_t h = rt_kernel_identity_hash(k->is_ptx, k->name, k->bx, k->by, k->bz,
                                          k->smem_bytes, k->naliases, k->aliases, k->code_sha);
     uint32_t pos = (uint32_t)h & RT_KERNEL_HASH_MASK;
     int32_t first_tomb = -1;
     for (uint32_t step = 0; step < RT_KERNEL_HASH_SIZE; ++step) {
         int16_t s = st->kernel_ht[pos];
-        if (s == (int16_t)slot) return;
+        if (s == (int16_t)slot) {
+            k->ht_pos_plus1 = (uint16_t)(pos + 1u);
+            return;
+        }
         if (s == RT_KERNEL_HT_TOMB && first_tomb < 0) {
             first_tomb = (int32_t)pos;
         } else if (s == RT_KERNEL_HT_EMPTY) {
             if (first_tomb >= 0) {
                 st->kernel_ht[first_tomb] = (int16_t)slot;
+                k->ht_pos_plus1 = (uint16_t)((uint32_t)first_tomb + 1u);
             } else {
                 st->kernel_ht[pos] = (int16_t)slot;
+                k->ht_pos_plus1 = (uint16_t)(pos + 1u);
                 st->kernel_ht_used++;
             }
             return;
@@ -2385,38 +2388,38 @@ static void rt_kernel_ht_insert(RtState *st, int slot) {
     }
     if (first_tomb >= 0) {
         st->kernel_ht[first_tomb] = (int16_t)slot;
+        k->ht_pos_plus1 = (uint16_t)((uint32_t)first_tomb + 1u);
     }
 }
 
 static void rt_kernel_ht_remove(RtState *st, int slot) {
     if (slot <= 0 || slot >= RT_MAX_KERNELS) return;
-    const RtKernel *k = &st->kernels[slot];
-    uint64_t h = rt_kernel_identity_hash(k->is_ptx, k->name, k->bx, k->by, k->bz,
-                                         k->smem_bytes, k->naliases, k->aliases, k->code_sha);
-    uint32_t pos = (uint32_t)h & RT_KERNEL_HASH_MASK;
-    for (uint32_t step = 0; step < RT_KERNEL_HASH_SIZE; ++step) {
-        int16_t s = st->kernel_ht[pos];
-        if (s == RT_KERNEL_HT_EMPTY) return;
-        if (s == (int16_t)slot) {
-            st->kernel_ht[pos] = RT_KERNEL_HT_TOMB;
-            return;
-        }
-        pos = (pos + 1u) & RT_KERNEL_HASH_MASK;
+    RtKernel *k = &st->kernels[slot];
+    uint16_t p1 = k->ht_pos_plus1;
+    k->ht_pos_plus1 = 0;
+    if (p1 == 0u) return;
+    uint32_t pos = (uint32_t)(p1 - 1u);
+    if (pos < RT_KERNEL_HASH_SIZE && st->kernel_ht[pos] == (int16_t)slot) {
+        st->kernel_ht[pos] = RT_KERNEL_HT_TOMB;
     }
 }
 
-/* Frees one kernel slot, releasing its CUDA module or dlopen handle and tombstoning its dedup entry. */
+/* Frees one kernel slot in O(1), releasing its CUDA module or dlopen handle, tombstoning
+ * its dedup entry, and pushing its slot ID onto the O(1) LIFO free-ID stack. */
 static inline bool rt_kernel_free_slot(RtState *st, int slot) {
     if (!st || slot <= 0 || slot >= RT_MAX_KERNELS || !st->kernels[slot].in_use) return false;
     RtKernel *k = &st->kernels[slot];
     rt_kernel_ht_remove(st, slot);
-    if (k->is_ptx && k->cu_mod && st->cu.loaded && st->cu.cuModuleUnload) {
-        (void)st->cu.cuModuleUnload(k->cu_mod);
+    if (k->is_ptx && k->cu_mod) {
+        rt_cuda_unload_mod_safe(st, &k->cu_mod);
     } else if (!k->is_ptx && k->dl_handle) {
         dlclose(k->dl_handle);
     }
     memset(k, 0, sizeof(*k));
-    st->kernel_next_free = slot;
+    if (st->kernel_count > 0) st->kernel_count--;
+    if (st->kernel_free_top < RT_MAX_KERNELS) {
+        st->kernel_free_stack[st->kernel_free_top++] = (uint16_t)slot;
+    }
     return true;
 }
 
@@ -2464,21 +2467,28 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
         return hit;
     }
 
-    /* O(1) amortized slot allocation via cyclic free-slot cursor */
-    int slot = -1;
-    int cur = (st->kernel_next_free >= 1 && st->kernel_next_free < RT_MAX_KERNELS) ? st->kernel_next_free : 1;
-    for (int off = 0; off < RT_MAX_KERNELS - 1; ++off) {
-        int cand = 1 + ((cur - 1 + off) % (RT_MAX_KERNELS - 1));
-        if (!st->kernels[cand].in_use) {
-            slot = cand;
-            st->kernel_next_free = (cand + 1 < RT_MAX_KERNELS) ? (cand + 1) : 1;
-            break;
-        }
-    }
-    if (slot < 0) {
+    /* Strict O(1) slot allocation via live-count cap + LIFO free-ID stack + high-water bump.
+     * Slot state is committed only after compilation/module load succeeds, so failed loads
+     * never leak slot IDs. */
+    if (st->kernel_count >= RT_MAX_KERNELS - 1) {
         if (errcode) strcpy(errcode, "ERR_LIMIT");
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "kernel table full");
         return -1;
+    }
+    bool from_stack = (st->kernel_free_top > 0);
+    int slot = from_stack ? (int)st->kernel_free_stack[st->kernel_free_top - 1]
+                          : (st->kernel_bump + 1);
+    if (slot <= 0 || slot >= RT_MAX_KERNELS || st->kernels[slot].in_use) {
+        /* Defensive self-heal if caller mutated st->kernels[] directly; never happens in normal flow. */
+        rt_kernel_free_rebuild(st);
+        if (st->kernel_count >= RT_MAX_KERNELS - 1) {
+            if (errcode) strcpy(errcode, "ERR_LIMIT");
+            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "kernel table full");
+            return -1;
+        }
+        from_stack = (st->kernel_free_top > 0);
+        slot = from_stack ? (int)st->kernel_free_stack[st->kernel_free_top - 1]
+                          : (st->kernel_bump + 1);
     }
 
     RtKernel *k = &st->kernels[slot];
@@ -2770,6 +2780,12 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
     k->in_use = true;
     k->id = slot;
     k->is_ptx = is_ptx;
+    if (from_stack) {
+        st->kernel_free_top--;
+    } else {
+        st->kernel_bump = slot;
+    }
+    st->kernel_count++;
     snprintf(k->name, sizeof(k->name), "%s", name);
     memcpy(k->code_sha, code_sha, sizeof(k->code_sha));
     k->bx = bx;
@@ -3179,15 +3195,32 @@ static bool rt_kernel_launch(RtState *st, int kid,
 }
 
 static void rt_kernels_cleanup(RtState *st) {
+    bool removed = false;
+    bool any_live = false;
     for (int i = 1; i < RT_MAX_KERNELS; ++i) {
-        if (st->kernels[i].in_use && !st->kernels[i].is_ptx && st->kernels[i].dl_handle) {
-            rt_kernel_ht_remove(st, i);
+        if (!st->kernels[i].in_use) continue;
+        if (!st->kernels[i].is_ptx && st->kernels[i].dl_handle) {
+            rt_kernel_ht_remove(st, i); /* strict O(1) via ht_pos_plus1, 0 hash probes */
             dlclose(st->kernels[i].dl_handle);
             st->kernels[i].dl_handle = NULL;
             st->kernels[i].cpu_fn = NULL;
             st->kernels[i].cpu_grid_fn = NULL;
             st->kernels[i].in_use = false;
+            removed = true;
+        } else {
+            any_live = true;
         }
+    }
+    if (removed) {
+        if (!any_live) {
+            /* Zero live entries remain: O(table_size) direct clear without any hash probing. */
+            memset(st->kernel_ht, 0, sizeof(st->kernel_ht));
+            st->kernel_ht_used = 0;
+        }
+        /* When PTX entries survive, keep O(1) tombstones and defer compaction until
+         * rt_kernel_ht_insert hits its load-factor threshold (avoids O(k^2) rehash on
+         * same-bucket PTX collisions during CPU-only bulk cleanup). */
+        rt_kernel_free_rebuild(st);
     }
 }
 

@@ -283,9 +283,10 @@ static void rt_lt_entry_destroy(struct RtCublasLt *lt, RtLtEntry *e) {
 }
 
 static void rt_lt_free_scratch(RtState *st, RtLtScratch *scratch) {
+    bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
     while (scratch) {
         RtLtScratch *previous = scratch->previous;
-        st->cu.cuMemFree_v2(scratch->ptr);
+        if (!cap_blocked && scratch->ptr) st->cu.cuMemFree_v2(scratch->ptr);
         free(scratch);
         scratch = previous;
     }
@@ -293,10 +294,11 @@ static void rt_lt_free_scratch(RtState *st, RtLtScratch *scratch) {
 
 /* Frees one stream's workspace and every scratch generation it still holds. */
 static void rt_lt_free_bufs(RtState *st, RtLtStreamBufs *bufs) {
-    if (bufs->workspace) st->cu.cuMemFree_v2(bufs->workspace);
+    bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
+    if (!cap_blocked && bufs->workspace) st->cu.cuMemFree_v2(bufs->workspace);
     rt_lt_free_scratch(st, bufs->scratch);
-    if (bufs->plain_start) st->cu.cuEventDestroy_v2(bufs->plain_start);
-    if (bufs->plain_stop) st->cu.cuEventDestroy_v2(bufs->plain_stop);
+    if (!cap_blocked && bufs->plain_start) st->cu.cuEventDestroy_v2(bufs->plain_start);
+    if (!cap_blocked && bufs->plain_stop) st->cu.cuEventDestroy_v2(bufs->plain_stop);
     memset(bufs, 0, sizeof(*bufs));
 }
 
@@ -537,12 +539,18 @@ static void rt_cublaslt_on_stream_free(RtState *st, CUstream stream) {
 }
 
 /* Release a complete or partially initialized library before trying the next one. */
-static void rt_lt_close_library(struct RtCublasLt *lt) {
+static void rt_lt_close_library(struct RtCublasLt *lt, bool cap_blocked) {
     if (lt->pref16) lt->pref_destroy(lt->pref16);
     if (lt->no_workspace_pref) lt->pref_destroy(lt->no_workspace_pref);
     if (lt->pref) lt->pref_destroy(lt->pref);
     if (lt->transpose) lt->transform_destroy(lt->transpose);
-    if (lt->handle) lt->destroy(lt->handle);
+    if (lt->handle) {
+        if (!cap_blocked && lt->destroy) {
+            lt->destroy(lt->handle);
+        } else if (cap_blocked) {
+            (void)rt_cublas_defer_stuck_handle((void *)lt->handle);
+        }
+    }
     if (lt->lib) dlclose(lt->lib);
     lt->pref16 = lt->no_workspace_pref = lt->pref = NULL;
     lt->transpose = NULL;
@@ -556,25 +564,37 @@ static void rt_lt_close_library(struct RtCublasLt *lt) {
 static void rt_cublaslt_shutdown(RtState *st) {
     struct RtCublasLt *lt = st->cublaslt;
     if (!lt) return;
+    bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
     for (int i = 0; i < RT_LT_CACHE_SIZE; ++i) rt_lt_entry_destroy(lt, &lt->entries[i]);
     for (int i = 0; i < lt->n_plain_entries; ++i) rt_lt_entry_destroy(lt, &lt->plain_entries[i]);
-    rt_lt_close_library(lt);
+    rt_lt_close_library(lt, cap_blocked);
     for (int i = 0; i < lt->n_bufs; ++i) rt_lt_free_bufs(st, &lt->bufs[i]);
     for (int i = 0; i < lt->n_retired; ++i) rt_lt_free_bufs(st, &lt->retired[i]);
     for (int i = 1; i < RT_MAX_CGRAPHS; ++i) {
         for (int k = 0; k < lt->n_graph_ws[i]; ++k) {
-            if (lt->graph_ws[i][k].ws) st->cu.cuMemFree_v2(lt->graph_ws[i][k].ws);
+            if (!cap_blocked && lt->graph_ws[i][k].ws) st->cu.cuMemFree_v2(lt->graph_ws[i][k].ws);
             rt_lt_free_scratch(st, lt->graph_ws[i][k].scratch);
         }
         lt->n_graph_ws[i] = 0;
     }
     for (int k = 0; k < RT_LT_MAX_GRAPH_STREAMS; ++k) rt_lt_free_bufs(st, &lt->spare_transpose[k]);
     rt_lt_free_bufs(st, &lt->plan_transpose);
-    for (int i = 0; i < lt->n_spare_graph_ws; ++i) st->cu.cuMemFree_v2(lt->spare_graph_ws[i]);
-    if (lt->plan_ws) st->cu.cuMemFree_v2(lt->plan_ws);
-    if (lt->tune_start) st->cu.cuEventDestroy_v2(lt->tune_start);
-    if (lt->tune_stop) st->cu.cuEventDestroy_v2(lt->tune_stop);
-    if (lt->silu_gemm_mod && st->cu.cuModuleUnload) st->cu.cuModuleUnload(lt->silu_gemm_mod);
+    for (int i = 0; i < lt->n_spare_graph_ws; ++i) {
+        if (!cap_blocked && lt->spare_graph_ws[i]) st->cu.cuMemFree_v2(lt->spare_graph_ws[i]);
+    }
+    if (!cap_blocked && lt->plan_ws) st->cu.cuMemFree_v2(lt->plan_ws);
+    if (lt->tune_start) {
+        if (!cap_blocked && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(lt->tune_start);
+        else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)lt->tune_start);
+    }
+    if (lt->tune_stop) {
+        if (!cap_blocked && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(lt->tune_stop);
+        else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)lt->tune_stop);
+    }
+    if (lt->silu_gemm_mod) {
+        if (!cap_blocked && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(lt->silu_gemm_mod);
+        else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)lt->silu_gemm_mod);
+    }
     rt_sym_gemm_unload(st, &lt->sym);
     free(lt->retired);
     free(lt);
@@ -656,7 +676,7 @@ static bool rt_lt_open_library(struct RtCublasLt *lt, const char *name, char *er
     return true;
 
 fail:
-    rt_lt_close_library(lt);
+    rt_lt_close_library(lt, false);
     return false;
 }
 
