@@ -2543,17 +2543,16 @@
 (def xa-obj-x64-sym-map (syms m)
   (if (null syms) m (xa-obj-x64-sym-map (cdr syms) (put m (nth 0 (car syms)) (car syms)))))
 
-;; Resolve global-defs entries (either symbol name strings or prebuilt 5-tuple records) against local-defs.
+;; Resolve global-defs entries (symbol name string, `(hidden . name)`, or prebuilt 5/6-tuple record) against local-defs.
 (def xa-obj-x64-resolve-globals (gdefs sym-m acc)
-  (if (null gdefs)
-    (reverse acc)
-    (let ((g (car gdefs)))
-      (if (pairp g)
+  (if (null gdefs) (reverse acc)
+    (let* ((g (car gdefs)) (hid (and (pairp g) (eq (car g) 'hidden) (stringp (cdr g)))))
+      (if (and (pairp g) (not hid))
         (xa-obj-x64-resolve-globals (cdr gdefs) sym-m (cons g acc))
-        (let ((hit (get sym-m g)))
-          (if (null hit)
-            (error (cat "xa-emit-x64-obj-bundle: exported global symbol not defined: " (str g)))
-            (xa-obj-x64-resolve-globals (cdr gdefs) sym-m (cons hit acc))))))))
+        (let* ((nm (if hid (cdr g) g)) (hit (get sym-m nm)))
+          (if (null hit) (error (cat "xa-emit-x64-obj-bundle: exported global symbol not defined: " (str nm)))
+            (xa-obj-x64-resolve-globals (cdr gdefs) sym-m
+              (cons (if hid (list (nth 0 hit) (nth 1 hit) (nth 2 hit) (nth 3 hit) (nth 4 hit) 'hidden) hit) acc))))))))
 
 ;; Look up an optional key in opts alist, returning default when absent.
 (def xa-obj-x64-opt-get (opts key defval)

@@ -1855,6 +1855,142 @@
          (r (xa-dw-eh-frames-loop s funcs (string-length cie) nil nil 0 0 a64)))
     (vec (bytes-concat (list cie (at r 0))) (at r 1) (at r 2) (at r 3))))
 
+;; Assemble Apple ARM64 Mach-O `__TEXT,__eh_frame` CIE (augmentation `"zR"`, `DW_EH_PE_pcrel` 0x10 = 8-byte PC-relative).
+(def xa-dw-macho-eh-cie ()
+  (let* ((body (reverse (list 0 0 0 0 1 122 82 0 4 120 30 1 16 12 31 0 8 30)))
+         (n (fx+ 4 (length body)))
+         (padded (xa-dwc-pad8 n body))
+         (total (fx+ n (fx- (length padded) (length body)))))
+    (xa-dwc-bytes (append padded (xa-obj-unpack-pk (fx- total 4) 4 nil)))))
+
+;; One Apple ARM64 Mach-O `__TEXT,__eh_frame` FDE (8-byte signed PC-relative `pc_begin = off - (eh-addr + pos + 8)`).
+(def xa-dw-macho-eh-fde (cie-ptr pc-rel flen ops)
+  (let* ((n (fx+ 25 (length ops)))
+         (pad (fxand (fx- 8 (fxand n 7)) 7))
+         (hdr (xa-obj-unpack-pk 0 1
+                (xa-obj-unpack-pk flen 8
+                  (xa-obj-unpack-pk pc-rel 8 (xa-obj-unpack-pk cie-ptr 4 (xa-obj-unpack-pk (fx- (fx+ n pad) 4) 4 nil)))))))
+    (xa-dwc-bytes (xa-dwc-pad8 n (append ops hdr)))))
+
+;; Build Apple ARM64 Mach-O `__TEXT,__eh_frame` FDEs without relocations: `#(fde-bytes count failed)`.
+(def- xa-dw-macho-eh-loop (s funcs eh-addr pos acc nf nbad)
+  (if (null funcs)
+    (vec (if (null acc) "" (bytes-concat (reverse acc))) nf nbad)
+    (let* ((f (car funcs)) (off (nth 0 f)) (flen (nth 1 f))
+           (ops (if (fx<= flen 0) nil (xa-dw-fn-ops s off flen (nth 2 f) t))))
+      (if (null ops)
+        (xa-dw-macho-eh-loop s (cdr funcs) eh-addr pos acc nf (if (fx<= flen 0) nbad (fx+ nbad 1)))
+        (let ((fde (xa-dw-macho-eh-fde (fx+ pos 4) (fx- off (fx+ eh-addr (fx+ pos 8))) flen ops)))
+          (xa-dw-macho-eh-loop s (cdr funcs) eh-addr (fx+ pos (string-length fde)) (cons fde acc) (fx+ nf 1) nbad))))))
+
+;; Assemble `.eh_frame` CIE with personality routine (`"zPR"`, `P_enc = R_enc = 0x1b`, 4-byte PC32 `P_ptr` at byte 18).
+(def xa-dw-eh-cie-pers (a64)
+  (let* ((body (reverse (if a64
+                          (list 0 0 0 0 1 122 80 82 0 4 120 30 6 27 0 0 0 0 27 12 31 0 8 30)
+                          (list 0 0 0 0 1 122 80 82 0 1 120 16 6 27 0 0 0 0 27 12 7 8 144 1))))
+         (n (fx+ 4 (length body)))
+         (padded (xa-dwc-pad8 n body))
+         (total (fx+ n (fx- (length padded) (length body)))))
+    (xa-dwc-bytes (append padded (xa-obj-unpack-pk (fx- total 4) 4 nil)))))
+
+;; Look up custom `"zPR"` CIE byte offset for function offset `off` in hash map `tgt-map`, or `-1` in O(1).
+(def- xa-dw-eh-find-cie (tgt-map off)
+  (let ((v (get tgt-map off))) (if (null v) -1 v)))
+
+;; Build one deduplicated `"zPR"` CIE per distinct `pers-sym` in `pairs` for ELF64: `#(cies-bytes pos-end relocs tgt-map)`.
+;; Each `pers-sym` is a `.symtab` symbol index (so GNU ld never merges two `"zPR"` CIEs that share `.text` section sym 1).
+(def- xa-dw-eh-build-pers-cies-m (pairs pos a64 acc rel tm smap)
+  (if (null pairs)
+    (vec (if (null acc) "" (bytes-concat (reverse acc))) pos rel tm)
+    (let* ((p (car pairs)) (ps (car p)) (pt (cdr p)))
+      (if (or (fx<= ps 0) (fx< pt 0))
+        (xa-dw-eh-build-pers-cies-m (cdr pairs) pos a64 acc rel tm smap)
+        (let ((prev (get smap ps)))
+          (if (not (null prev))
+            (xa-dw-eh-build-pers-cies-m (cdr pairs) pos a64 acc rel (put tm pt prev) smap)
+            (let ((cie (xa-dw-eh-cie-pers a64)))
+              (xa-dw-eh-build-pers-cies-m (cdr pairs) (fx+ pos (string-length cie)) a64 (cons cie acc)
+                (cons (list (fx+ pos 18) 2 ps 0) rel) (put tm pt pos) (put smap ps pos)))))))))
+
+;; Entry wrapper for `xa-dw-eh-build-pers-cies-m`.
+(def- xa-dw-eh-build-pers-cies (pairs pos a64)
+  (xa-dw-eh-build-pers-cies-m pairs pos a64 nil nil (map) (map)))
+
+;; Build `.eh_frame` FDEs, pointing any function in `tgt-map` at its `"zPR"` CIE.
+(def- xa-dw-eh-frames-pers-loop (s funcs pos acc rel nf nbad a64 tm)
+  (if (null funcs)
+    (vec (if (null acc) "" (bytes-concat (reverse acc))) nf nbad (reverse rel))
+    (let* ((f (car funcs)) (off (nth 0 f)) (flen (nth 1 f))
+           (ops (if (fx<= flen 0) nil (xa-dw-fn-ops s off flen (nth 2 f) a64))))
+      (if (null ops)
+        (xa-dw-eh-frames-pers-loop s (cdr funcs) pos acc rel nf (if (fx<= flen 0) nbad (fx+ nbad 1)) a64 tm)
+        (let* ((cp (xa-dw-eh-find-cie tm off))
+               (cie-ptr (if (fx>= cp 0) (fx- (fx+ pos 4) cp) (fx+ pos 4)))
+               (fde (xa-dw-eh-fde cie-ptr flen ops)))
+          (xa-dw-eh-frames-pers-loop s (cdr funcs) (fx+ pos (string-length fde)) (cons fde acc)
+            (cons (list (fx+ pos 8) 2 'text off) rel) (fx+ nf 1) nbad a64 tm))))))
+
+;; Assemble ELF64 `.eh_frame` with optional `"zPR"` CIEs for each valid `(pers-sym . pers-tgt)` in `pairs`.
+(def xa-dw-eh-frame-pers (s funcs a64 pairs)
+  (let* ((cie1 (xa-dw-eh-cie a64))
+         (pc (xa-dw-eh-build-pers-cies pairs (string-length cie1) a64)))
+    (if (fx= (string-length (at pc 0)) 0)
+      (xa-dw-eh-frame s funcs a64)
+      (let ((r (xa-dw-eh-frames-pers-loop s funcs (at pc 1) nil (at pc 2) 0 0 a64 (at pc 3))))
+        (vec (bytes-concat (list cie1 (at pc 0) (at r 0))) (at r 1) (at r 2) (at r 3))))))
+
+;; Assemble Apple ARM64 Mach-O `__TEXT,__eh_frame` CIE with `"zPR"` personality at 8-byte PC-relative `pers-rel` (byte 18).
+(def xa-dw-macho-eh-cie-pers (pers-rel)
+  (let* ((pbytes (reverse (xa-obj-unpack-pk pers-rel 8 nil)))
+         (body (reverse (append (list 0 0 0 0 1 122 80 82 0 4 120 30 10 16)
+                          (append pbytes (list 16 12 31 0 8 30)))))
+         (n (fx+ 4 (length body)))
+         (padded (xa-dwc-pad8 n body))
+         (total (fx+ n (fx- (length padded) (length body)))))
+    (xa-dwc-bytes (append padded (xa-obj-unpack-pk (fx- total 4) 4 nil)))))
+
+;; Build one deduplicated `"zPR"` CIE per distinct `pers-off` in `pairs` for Apple Mach-O: `#(cies-bytes pos-end tgt-map)`.
+(def- xa-dw-macho-eh-build-pers-cies-m (pairs eh-addr pos acc tm smap)
+  (if (null pairs)
+    (vec (if (null acc) "" (bytes-concat (reverse acc))) pos tm)
+    (let* ((p (car pairs)) (po (car p)) (pt (cdr p)))
+      (if (or (fx< po 0) (fx< pt 0))
+        (xa-dw-macho-eh-build-pers-cies-m (cdr pairs) eh-addr pos acc tm smap)
+        (let ((prev (get smap po)))
+          (if (not (null prev))
+            (xa-dw-macho-eh-build-pers-cies-m (cdr pairs) eh-addr pos acc (put tm pt prev) smap)
+            (let ((cie (xa-dw-macho-eh-cie-pers (fx- po (fx+ eh-addr (fx+ pos 18))))))
+              (xa-dw-macho-eh-build-pers-cies-m (cdr pairs) eh-addr (fx+ pos (string-length cie)) (cons cie acc)
+                (put tm pt pos) (put smap po pos)))))))))
+
+;; Build Apple ARM64 Mach-O `__TEXT,__eh_frame` FDEs with optional `"zPR"` CIEs in `tm`.
+(def- xa-dw-macho-eh-pers-loop (s funcs eh-addr pos acc nf nbad tm)
+  (if (null funcs)
+    (vec (if (null acc) "" (bytes-concat (reverse acc))) nf nbad)
+    (let* ((f (car funcs)) (off (nth 0 f)) (flen (nth 1 f))
+           (ops (if (fx<= flen 0) nil (xa-dw-fn-ops s off flen (nth 2 f) t))))
+      (if (null ops)
+        (xa-dw-macho-eh-pers-loop s (cdr funcs) eh-addr pos acc nf (if (fx<= flen 0) nbad (fx+ nbad 1)) tm)
+        (let* ((cp (xa-dw-eh-find-cie tm off))
+               (cie-ptr (if (fx>= cp 0) (fx- (fx+ pos 4) cp) (fx+ pos 4)))
+               (fde (xa-dw-macho-eh-fde cie-ptr (fx- off (fx+ eh-addr (fx+ pos 8))) flen ops)))
+          (xa-dw-macho-eh-pers-loop s (cdr funcs) eh-addr (fx+ pos (string-length fde)) (cons fde acc) (fx+ nf 1) nbad tm))))))
+
+;; Assemble Apple ARM64 Mach-O `__TEXT,__eh_frame` with optional `"zPR"` CIEs for each valid `(pers-off . pers-tgt)` in `pairs`.
+(def xa-dw-macho-eh-frame-pers (s funcs eh-addr pairs)
+  (let* ((cie1 (xa-dw-macho-eh-cie))
+         (pc (xa-dw-macho-eh-build-pers-cies-m pairs eh-addr (string-length cie1) nil (map) (map))))
+    (if (fx= (string-length (at pc 0)) 0)
+      (xa-dw-macho-eh-frame s funcs eh-addr)
+      (let ((r (xa-dw-macho-eh-pers-loop s funcs eh-addr (at pc 1) nil 0 0 (at pc 2))))
+        (vec (bytes-concat (list cie1 (at pc 0) (at r 0))) (at r 1) (at r 2))))))
+
+;; Assemble Apple ARM64 Mach-O `__TEXT,__eh_frame` at virtual address `eh-addr`: `#(section fde-count failed-count)`.
+(def xa-dw-macho-eh-frame (s funcs eh-addr)
+  (let* ((cie (xa-dw-macho-eh-cie))
+         (r (xa-dw-macho-eh-loop s funcs eh-addr (string-length cie) nil 0 0)))
+    (vec (bytes-concat (list cie (at r 0))) (at r 1) (at r 2))))
+
 ;; Section list of a `-g` static ELF: headers over the image's .text/.data/.bss, then the DWARF sections `dw`
 ;; (`#(info line ranges aranges)`), CFI, `.symtab`/`.strtab` and `.shstrtab` (filled in by `xa-dw-assemble`).
 ;; `lay` is `#(code-off code-end data-off data-size data-memsize data-vaddr)`, vbase 0x400000.

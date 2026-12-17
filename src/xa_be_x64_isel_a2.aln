@@ -1706,10 +1706,15 @@
 
 ;; Emit pre-call host gs: swap for SysV call.ext (saving Alien TC at [rsp+fp-off+16] and skipping when host gs is 0
 ;; under standalone --out-obj via [rsp+fp-off+24]); uses wrgsbase when available or clobber-safe arch_prctl otherwise.
+;; In --lib mode (zero-skip-p nil), also clears TC[73880] (saved in TC[73888]) so cancellation unwind inside the C
+;; callback already has host %gs restored for host cleanup handlers and `rt_lib_init_own_dtor` does not double-restore.
 (def- xa-be-x64-emit-ext-gs-pre (fp-off zero-skip-p lpre lcall st)
   (->> st
     (xa-be-x64-emit (list 70 11 0))
     (xa-be-x64-emit (list 3 4 (fx+ fp-off 16) 11))
+    (xa-be-x64-emit-if (not zero-skip-p) (list 70 10 73880))
+    (xa-be-x64-emit-if (not zero-skip-p) (list 71 73888 10))
+    (xa-be-x64-emit-if (not zero-skip-p) (list 150 73880 0))
     (xa-be-x64-emit (list 70 10 70032))
     (xa-be-x64-emit-if zero-skip-p (list 3 4 (fx+ fp-off 24) 10))
     (xa-be-x64-emit-if zero-skip-p (list 28 10 10))
@@ -1754,7 +1759,9 @@
     (xa-be-x64-emit (list 1 6 10))
     (xa-be-x64-emit (list 53))
     (xa-be-x64-emit (list 2 0 4 (fx+ fp-off 24)))
-    (xa-be-x64-emit (list 0 ldone))))
+    (xa-be-x64-emit (list 0 ldone))
+    (xa-be-x64-emit-if (not zero-skip-p) (list 70 10 73888))
+    (xa-be-x64-emit-if (not zero-skip-p) (list 71 73880 10))))
 
 ;; Lower call.ext for target descriptor td: combined 16B frame (shadow + stack args + FP-segment node),
 ;; bypassing gs: save/restore under tc-r15 (Win64 and Android x86-64). Standalone --out-obj SysV skips both swaps
