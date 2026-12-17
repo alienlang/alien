@@ -366,14 +366,23 @@
   (def add-freeze-compress-at ((dst !i64-vec) (o i64) (src i64-vec) (so i64) (n i64) (d i64)) -> !i64-vec
     (afc-loop dst o (fx+ o n) src so d (fx- (fxshl 1 d) 1)))
 
+  ;; Inner loop of sub-freeze-compress-at with precomputed mask = (1 << d) - 1.
+  (def- sfc-loop ((dst !i64-vec) (o i64) (end i64) (src i64-vec) (so i64) (d i64) (mask i64)) -> !i64-vec
+    (if (fx>= o end)
+      dst
+      (let* ((x (cadd-q (barrett-red (fx- (i64-vec-ref dst o) (i64-vec-ref src so)))))
+             (c (fxand (fxshr (fx* (fx+ (fxshl x d) 1664) 330282857) 40) mask)))
+        (sfc-loop (put dst o c) (fx+ o 1) end src (fx+ so 1) d mask))))
+
   ;; Fused sub + freeze + compress_1 in one pass over dst[o..o+n) (used by K-PKE.Decrypt).
+  ;; Preserves n <= 0 no-op and rejects fixnum-wrapping o + n endpoints rather than silently skipping work.
   (def sub-freeze-compress-at ((dst !i64-vec) (o i64) (src i64-vec) (so i64) (n i64) (d i64)) -> !i64-vec
-    (let ((mask (fx- (fxshl 1 d) 1)))
-      (if (fx<= n 0)
-        dst
-        (let* ((x (cadd-q (barrett-red (fx- (i64-vec-ref dst o) (i64-vec-ref src so)))))
-               (c (fxand (fxshr (fx* (fx+ (fxshl x d) 1664) 330282857) 40) mask)))
-          (sub-freeze-compress-at (put dst o c) (fx+ o 1) src (fx+ so 1) (fx- n 1) d)))))
+    (if (fx<= n 0)
+      dst
+      (let ((end (fx+ o n)))
+        (if (fx< end o)
+          (error "crypto_mlkem_ntt: sub-freeze-compress-at range overflow")
+          (sfc-loop dst o end src so d (fx- (fxshl 1 d) 1))))))
 
   ;; Inner loop of compress-at with precomputed mask = (1 << d) - 1 (5 register args).
   (def- compress-loop ((v !i64-vec) (o i64) (end i64) (d i64) (mask i64)) -> !i64-vec

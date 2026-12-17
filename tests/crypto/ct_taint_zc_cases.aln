@@ -2200,7 +2200,38 @@
            (g17 (check-zc-lane2-micro-seal ivf dir)))
       (sum-groups (list g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 g13 g14 g15 g16 g17) nil 0)))
 
-  ;; Verify CCM* open CT verdict soundness at BOTH Level A and Level B (`-O1` and `-O2`):
+  ;; Run all 8 CCM* open CT verdict checks for one target architecture prefix (`nil` for x86-64, `'("--arch" "aarch64")` for AArch64).
+  (def- check-wl-ccm-open-ct-arch ((ivf str) (comp str) (p str) (arch-args (list str)) (tag str)) -> (pair (list str) i64) (!fs !exec)
+    (let* ((base (append arch-args (list "--compiler" comp "--file" p)))
+           (r-lk-a (run-verify ivf (append base (list "--ct-level" "a" "--ct-check" "ccm-open-leak:0s,3s"))))
+           (r-lk-b (run-verify ivf (append base (list "--ct-level" "b" "--ct-check" "ccm-open-leak:0s,3s"))))
+           (r-vn-a (run-verify ivf (append base (list "--ct-level" "a" "--ct-check" "ccm-open-verdict:0s,3s"))))
+           (r-vn-b (run-verify ivf (append base (list "--ct-level" "b" "--ct-check" "ccm-open-verdict:0s,3s"))))
+           (r-vd   (run-verify ivf (append base (list "--ct-declassify" "ccm-open-verdict"
+                                                      "--ct-check" "ccm-open-verdict:0s,3s"))))
+           (r-t0   (run-verify ivf (append base (list "--ct-check" "ccm-open-tag0-len:0s,3s"))))
+           (r-t0l-a (run-verify ivf (append base (list "--ct-level" "a" "--ct-check" "ccm-open-tag0-byte-leak:0s,3s"))))
+           (r-t0l-b (run-verify ivf (append base (list "--ct-level" "b" "--ct-check" "ccm-open-tag0-byte-leak:0s,3s")))))
+      (cons (->> nil
+              (cli-chk (and (fx= (cdr r-lk-a) 1) (str-has (car r-lk-a) "secret branch"))
+                (cat tag " ccm-open-leak Level A must reject undeclared auth verdict branch"))
+              (cli-chk (and (fx= (cdr r-lk-b) 1) (str-has (car r-lk-b) "secret branch"))
+                (cat tag " ccm-open-leak Level B must reject undeclared auth verdict branch"))
+              (cli-chk (and (fx= (cdr r-vn-a) 1) (str-has (car r-vn-a) "secret branch"))
+                (cat tag " ccm-open-verdict Level A must fail without --ct-declassify"))
+              (cli-chk (and (fx= (cdr r-vn-b) 1) (str-has (car r-vn-b) "secret branch"))
+                (cat tag " ccm-open-verdict Level B must fail without --ct-declassify"))
+              (cli-chk (fx= (cdr r-vd) 0)
+                (cat tag " ccm-open-verdict with --ct-declassify must pass both Level A and Level B"))
+              (cli-chk (fx= (cdr r-t0) 0)
+                (cat tag " ccm-open-tag0-len (tag-len=0 CTR) must pass both Level A and Level B"))
+              (cli-chk (and (fx= (cdr r-t0l-a) 1) (str-has (car r-t0l-a) "secret branch"))
+                (cat tag " ccm-open-tag0-byte-leak Level A must reject secret plaintext byte branch"))
+              (cli-chk (and (fx= (cdr r-t0l-b) 1) (str-has (car r-t0l-b) "secret branch"))
+                (cat tag " ccm-open-tag0-byte-leak Level B must reject secret plaintext byte branch")))
+            8)))
+
+  ;; Verify CCM* open CT verdict soundness at BOTH Level A and Level B (`-O1` and `-O2`) on x86-64 AND AArch64:
   ;; - branching on `(null (bytes-aes128-ccm-star-open ... 8))` without `--ct-declassify` MUST fail closed;
   ;; - explicit `--ct-declassify` on a pure verdict-release helper MUST pass both levels (and fail without it);
   ;; - `tag-len = 0` (encryption-only CTR, never nil) keeps pointer public while plaintext bytes stay secret-tainted.
@@ -2220,33 +2251,9 @@
                      "           (print (ccm-open-tag0-len k n \"\" k)) (print (ccm-open-tag0-byte-leak k n \"\" k)) 0)))\n"))
            (p (cat dir "/wl_ccm_open_ct.aln"))
            (_w (write-file p src))
-           (r-lk-a (run-verify ivf (list "--compiler" comp "--file" p "--ct-level" "a" "--ct-check" "ccm-open-leak:0s,3s")))
-           (r-lk-b (run-verify ivf (list "--compiler" comp "--file" p "--ct-level" "b" "--ct-check" "ccm-open-leak:0s,3s")))
-           (r-vn-a (run-verify ivf (list "--compiler" comp "--file" p "--ct-level" "a" "--ct-check" "ccm-open-verdict:0s,3s")))
-           (r-vn-b (run-verify ivf (list "--compiler" comp "--file" p "--ct-level" "b" "--ct-check" "ccm-open-verdict:0s,3s")))
-           (r-vd   (run-verify ivf (list "--compiler" comp "--file" p "--ct-declassify" "ccm-open-verdict"
-                                         "--ct-check" "ccm-open-verdict:0s,3s")))
-           (r-t0   (run-verify ivf (list "--compiler" comp "--file" p "--ct-check" "ccm-open-tag0-len:0s,3s")))
-           (r-t0l-a (run-verify ivf (list "--compiler" comp "--file" p "--ct-level" "a" "--ct-check" "ccm-open-tag0-byte-leak:0s,3s")))
-           (r-t0l-b (run-verify ivf (list "--compiler" comp "--file" p "--ct-level" "b" "--ct-check" "ccm-open-tag0-byte-leak:0s,3s"))))
-      (cons (->> nil
-              (cli-chk (and (fx= (cdr r-lk-a) 1) (str-has (car r-lk-a) "secret branch"))
-                "ccm-open-leak Level A must reject undeclared auth verdict branch")
-              (cli-chk (and (fx= (cdr r-lk-b) 1) (str-has (car r-lk-b) "secret branch"))
-                "ccm-open-leak Level B must reject undeclared auth verdict branch")
-              (cli-chk (and (fx= (cdr r-vn-a) 1) (str-has (car r-vn-a) "secret branch"))
-                "ccm-open-verdict Level A must fail without --ct-declassify")
-              (cli-chk (and (fx= (cdr r-vn-b) 1) (str-has (car r-vn-b) "secret branch"))
-                "ccm-open-verdict Level B must fail without --ct-declassify")
-              (cli-chk (fx= (cdr r-vd) 0)
-                "ccm-open-verdict with --ct-declassify must pass both Level A and Level B")
-              (cli-chk (fx= (cdr r-t0) 0)
-                "ccm-open-tag0-len (tag-len=0 CTR) must pass both Level A and Level B")
-              (cli-chk (and (fx= (cdr r-t0l-a) 1) (str-has (car r-t0l-a) "secret branch"))
-                "ccm-open-tag0-byte-leak Level A must reject secret plaintext byte branch")
-              (cli-chk (and (fx= (cdr r-t0l-b) 1) (str-has (car r-t0l-b) "secret branch"))
-                "ccm-open-tag0-byte-leak Level B must reject secret plaintext byte branch"))
-            8)))
+           (gx (check-wl-ccm-open-ct-arch ivf comp p nil "[x64]"))
+           (ga (check-wl-ccm-open-ct-arch ivf comp p (list "--arch" "aarch64") "[a64]")))
+      (cons (append (car gx) (car ga)) (fx+ (cdr gx) (cdr ga)))))
 
   ;; Run all Wave 3 zero-copy C-ABI CT taint groups (`rt_zc_*` x64+a64 O1+O2, `--ct-rt` guards, leaks, `rt_ffi_zc_*`,
   ;; and all Review-1 + Seal adversarial hardening regressions).
