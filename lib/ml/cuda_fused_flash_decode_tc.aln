@@ -3,13 +3,16 @@
 ;;;
 ;;; 100% pure (--caps none, zero C edits, zero dynamic effects, 0 bra.uni, 0 stack, 0 spills, 0 atomics).
 ;;; Two occupancy-matched D-split TensorCore geometries + 1-barrier 8-warp TC reduce:
-;;;   * 4-warp 2-pair (block=128, 26.62 KB SMEM, 80 regs contig / 86 regs paged on sm_80 -> 6 CTAs/SM = 648 CTAs/wave)
+;;;   * 4-warp 2-pair (block=128, 26.62 KB SMEM; sm_80 ptxas -v: 80 regs fast contig -> 6 CTAs/SM = 648 CTAs/wave,
+;;;     88 regs fast paged / 91 regs general contig / 92 regs general paged -> 5 CTAs/SM = 540 CTAs/wave)
 ;;;     for small/medium grids (B*Hkv*S <= 648: 2x warps/SM & 16 KB/CTA in flight).
-;;;   * 2-warp 1-pair (block=64, 13.31 KB SMEM, 80 regs contig / 86 regs paged on sm_80 -> 11 CTAs/SM = 1188 CTAs/wave)
+;;;   * 2-warp 1-pair (block=64, 13.31 KB SMEM; sm_80 ptxas -v: 80 regs fast contig -> 12 CTAs/SM = 1296 CTAs/wave,
+;;;     84 regs fast paged & 85 regs general contig -> 11 CTAs/SM = 1188 CTAs/wave, 93 regs general paged -> 10 CTAs/SM)
 ;;;     for high-CTA grids (B*Hkv*S > 648: 1-wave execution + zero 2-pair epilogue merge).
 ;;;   * Branchless full-tile fast loop (L_FAST) + exact tail/odd-tile fallback (L_GEN), 1-base-reg XOR-swizzled
-;;;     3-slot cp.async ring, prefetched branchless paged block_table for all P%16==0, dt-native packed part_o,
-;;;     and 8-warp 1-barrier overlapped-load shfl.sync.idx TC reduce (ffd_splitk_reduce_tc_{bf16,f16}).
+;;;     3-slot cp.async ring, prefetched branchless paged block_table for all P%16==0, full IEEE-754 FP32 part_o,
+;;;     and 8-warp 1-barrier overlapped-load shfl.sync.idx TC reduce (ffd_splitk_reduce_tc_{bf16,f16},
+;;;     48 regs on sm_80 / 40 regs on sm_90).
 
 (module ml.cuda_fused_flash_decode_tc
   (export ffd-tc-name ffd-tc-threads ffd-tc-ptx
@@ -44,7 +47,7 @@
   ;; Thread block size for the 2-warp 1-pair TensorCore path (64 threads).
   (def ffd-tc2w-threads () -> i64 64)
 
-  ;; Canonical PTX entry symbol name for the 8-warp dt-native TensorCore split-K reduce kernel.
+  ;; Canonical PTX entry symbol name for the 8-warp FP32-partial TensorCore split-K reduce kernel.
   (def ffd-tc-reduce-name ((dt sym)) -> str
     (cat "ffd_splitk_reduce_tc_" (mma-dt dt)))
 
@@ -72,10 +75,11 @@
     (list (cat "  ld.param.u64 " rp ", [p" (str idx) "];")
           (cat "  ld.param.u64 " rl ", [n" (str idx) "];")))
 
-  ;; Fail-closed pointer non-null, alignment, and minimum element-count check (single fused trap branch).
-  (def- chk-buf ((rp str) (rl str) (req str) (mask i64)) -> (list str)
+  ;; Fail-closed pointer non-null, alignment, minimum element-count, and 64-bit byte-extent wrap check.
+  (def- chk-buf ((rp str) (rl str) (req str) (mask i64) (eshift i64)) -> (list str)
     (list (cat "  setp.eq.u64 %p0, " rp ", 0; and.b64 %rd30, " rp ", " (str mask) "; setp.ne.u64 %p1, %rd30, 0; or.pred %p0, %p0, %p1;")
-          (cat "  setp.lt.u64 %p1, " rl ", " req "; or.pred %p0, %p0, %p1; @%p0 trap;")))
+          (cat "  setp.lt.u64 %p1, " rl ", " req "; or.pred %p0, %p0, %p1;")
+          (cat "  shl.b64 %rd30, " req ", " (str eshift) "; add.u64 %rd30, " rp ", %rd30; setp.lt.u64 %p1, %rd30, " rp "; or.pred %p0, %p0, %p1; @%p0 trap;")))
 
   ;; Zero-init 16 FP32 output accumulator registers (%f16..%f31, covering 64 D-columns per warp).
   (def- emit-zero-o-lp ((i i64)) -> (list str)
@@ -257,17 +261,8 @@
         (cons (cat "  st.shared.v2.f32 [%r46+" off "], {" c0 ", " c1 "};")
               (emit-stage-o-lp (fx+ n 1))))))
 
-  ;; Pack warp's 8 normalized FP32 pairs to dt x2 and stage into padded sm_kv (stride 272 B/head, 0 bank conflicts).
-  (def- emit-stage-o-dt-lp ((mdt str) (n i64)) -> (list str)
-    (if (fx>= n 8) nil
-      (let ((c0 (cat "%f" (str (fx+ 16 (fx* n 2)))))
-            (c1 (cat "%f" (str (fx+ 17 (fx* n 2)))))
-            (off (str (fx* n 16))))
-        (cons (cat "  cvt.rn." mdt "x2.f32 %rb16, " c1 ", " c0 "; st.shared.b32 [%r46+" off "], %rb16;")
-              (emit-stage-o-dt-lp mdt (fx+ n 1))))))
-
-  ;; Emit zero-merge 2-warp epilogue storing pre-packed dt-native part_o (v2.b32) + part_lse.
-  (def- emit-epilogue-2w ((mdt str) (paged bool)) -> (list str)
+  ;; Emit zero-merge 2-warp epilogue storing full IEEE-754 FP32 part_o (v4.f32) + part_lse.
+  (def- emit-epilogue-2w ((paged bool)) -> (list str)
     (let ((po (if paged "p4" "p3")) (pl (if paged "p5" "p4")))
       (append
         (list
@@ -282,13 +277,13 @@
           "L_TC_EZ:")
         (emit-rescale-o-lp 0)
         (list
-          "  mov.u32 %r46, sm_kv; mul.lo.u32 %r47, %r22, 272; add.u32 %r46, %r46, %r47;"
-          "  shl.b32 %r47, %r32, 7; add.u32 %r46, %r46, %r47; shl.b32 %r47, %r23, 2; add.u32 %r46, %r46, %r47;")
-        (emit-stage-o-dt-lp mdt 0)
+          "  mov.u32 %r46, sm_kv; mul.lo.u32 %r47, %r22, 544; add.u32 %r46, %r46, %r47;"
+          "  shl.b32 %r47, %r32, 8; add.u32 %r46, %r46, %r47; shl.b32 %r47, %r23, 3; add.u32 %r46, %r46, %r47;")
+        (emit-stage-o-lp 0)
         (list
           "  or.b32 %r46, %r32, %r23; setp.ne.u32 %p0, %r46, 0; @%p0 bra L_TC_EB;"
           "  mov.u32 %r46, sm_kv; shl.b32 %r47, %r22, 2; add.u32 %r46, %r46, %r47;"
-          "  st.shared.f32 [%r46+2176], %f12;"
+          "  st.shared.f32 [%r46+4352], %f12;"
           "L_TC_EB:"
           "  bar.sync 0;"
           (cat "  ld.param.u64 %rd8, [" po "]; ld.param.u64 %rd10, [" pl "];")
@@ -300,21 +295,21 @@
           "  mov.u32 %r45, sm_kv; mov.u32 %r44, %r32;"
           "L_TC_ELP:"
           "  setp.ge.u32 %p0, %r44, %r4; @%p0 bra L_TC_RET;"
-          "  mul.lo.u32 %r46, %r44, 272; shl.b32 %r47, %r15, 3; add.u32 %r46, %r46, %r47; add.u32 %r46, %r45, %r46;"
-          "  ld.shared.v2.b32 {%rb0, %rb1}, [%r46];"
+          "  mul.lo.u32 %r46, %r44, 544; shl.b32 %r47, %r15, 4; add.u32 %r46, %r46, %r47; add.u32 %r46, %r45, %r46;"
+          "  ld.shared.v4.f32 {%f16, %f17, %f18, %f19}, [%r46];"
           "  mul.lo.u32 %r10, %r18, %r4; add.u32 %r10, %r10, %r44; mad.lo.u32 %r13, %r11, %r2, %r10; mad.lo.u32 %r31, %r13, %r6, %r9;"
-          "  mul.wide.u32 %rd26, %r31, 256; mul.wide.u32 %rd27, %r15, 8; add.u64 %rd26, %rd26, %rd27; add.u64 %rd26, %rd8, %rd26;"
-          "  st.global.v2.b32 [%rd26], {%rb0, %rb1};"
+          "  mul.wide.u32 %rd26, %r31, 512; mul.wide.u32 %rd27, %r15, 16; add.u64 %rd26, %rd26, %rd27; add.u64 %rd26, %rd8, %rd26;"
+          "  st.global.v4.f32 [%rd26], {%f16, %f17, %f18, %f19};"
           "  setp.ne.u32 %p0, %r15, 0; @%p0 bra L_TC_ELN;"
-          "  shl.b32 %r47, %r44, 2; add.u32 %r46, %r45, %r47; ld.shared.f32 %f12, [%r46+2176];"
+          "  shl.b32 %r47, %r44, 2; add.u32 %r46, %r45, %r47; ld.shared.f32 %f12, [%r46+4352];"
           "  mul.wide.u32 %rd28, %r31, 4; add.u64 %rd28, %rd10, %rd28; st.global.f32 [%rd28], %f12;"
           "L_TC_ELN:"
           "  add.u32 %r44, %r44, 2; bra L_TC_ELP;"
           "L_TC_RET:"
           "  ret; }"))))
 
-  ;; Emit 2-pair online-softmax merge epilogue storing dt-native packed part_o (v2.b32) + part_lse.
-  (def- emit-epilogue-4w ((mdt str) (paged bool)) -> (list str)
+  ;; Emit 2-pair online-softmax merge epilogue storing full IEEE-754 FP32 part_o (v4.f32) + part_lse.
+  (def- emit-epilogue-4w ((paged bool)) -> (list str)
     (let ((po (if paged "p4" "p3")) (pl (if paged "p5" "p4")))
       (append
         (list
@@ -365,10 +360,9 @@
           "  fma.rn.f32 %f16, %f3, %f20, %f16; fma.rn.f32 %f17, %f3, %f21, %f17; fma.rn.f32 %f18, %f3, %f22, %f18; fma.rn.f32 %f19, %f3, %f23, %f19;"
           "L_TC_MPD:"
           "  mul.f32 %f16, %f16, %f13; mul.f32 %f17, %f17, %f13; mul.f32 %f18, %f18, %f13; mul.f32 %f19, %f19, %f13;"
-          (cat "  cvt.rn." mdt "x2.f32 %rb0, %f17, %f16; cvt.rn." mdt "x2.f32 %rb1, %f19, %f18;")
           "  mul.lo.u32 %r10, %r18, %r4; add.u32 %r10, %r10, %r44; mad.lo.u32 %r13, %r11, %r2, %r10; mad.lo.u32 %r31, %r13, %r6, %r9;"
-          "  mul.wide.u32 %rd26, %r31, 256; mul.wide.u32 %rd27, %r15, 8; add.u64 %rd26, %rd26, %rd27; add.u64 %rd26, %rd8, %rd26;"
-          "  st.global.v2.b32 [%rd26], {%rb0, %rb1};"
+          "  mul.wide.u32 %rd26, %r31, 512; mul.wide.u32 %rd27, %r15, 16; add.u64 %rd26, %rd26, %rd27; add.u64 %rd26, %rd8, %rd26;"
+          "  st.global.v4.f32 [%rd26], {%f16, %f17, %f18, %f19};"
           "  setp.ne.u32 %p0, %r15, 0; @%p0 bra L_TC_ELN;"
           "  mul.wide.u32 %rd28, %r31, 4; add.u64 %rd28, %rd10, %rd28; st.global.f32 [%rd28], %f12;"
           "L_TC_ELN:"
@@ -432,7 +426,7 @@
         (list
           "  mul.wide.u32 %rd12, %r1, %r2; cvt.u64.u32 %rd29, %r6;"
           "  shl.b64 %rd14, %rd12, 7; mul.lo.u64 %rd15, %rd12, %rd29; shl.b64 %rd16, %rd15, 7;")
-        (chk-buf "%rd0" "%rd1" "%rd14" 15)
+        (chk-buf "%rd0" "%rd1" "%rd14" 15 1)
         (if paged
           (append
             (list
@@ -449,15 +443,15 @@
               "  bfind.u64 %r46, %rd27; shr.u64 %rd28, %rd28, %r46; bra L_DV_NBD;"
               "L_DV_NB: div.u64 %rd28, %rd28, %rd27;"
               "L_DV_NBD: min.u64 %rd28, %rd28, 4294967295; cvt.u32.u64 %r51, %rd28;")
-            (chk-buf "%rd6" "%rd7" "%rd26" 3)
-            (chk-buf "%rd2" "%rd3" "%rd27" 15)
-            (chk-buf "%rd4" "%rd5" "%rd27" 15))
+            (chk-buf "%rd6" "%rd7" "%rd26" 3 2)
+            (chk-buf "%rd2" "%rd3" "%rd27" 15 1)
+            (chk-buf "%rd4" "%rd5" "%rd27" 15 1))
           (append
             (list "  mul.wide.u32 %rd26, %r1, %r3; cvt.u64.u32 %rd27, %r5; mul.lo.u64 %rd26, %rd26, %rd27; shl.b64 %rd26, %rd26, 7;")
-            (chk-buf "%rd2" "%rd3" "%rd26" 15)
-            (chk-buf "%rd4" "%rd5" "%rd26" 15)))
-        (chk-buf "%rd8" "%rd9" "%rd16" 15)
-        (chk-buf "%rd10" "%rd11" "%rd15" 3))))
+            (chk-buf "%rd2" "%rd3" "%rd26" 15 1)
+            (chk-buf "%rd4" "%rd5" "%rd26" 15 1)))
+        (chk-buf "%rd8" "%rd9" "%rd16" 15 2)
+        (chk-buf "%rd10" "%rd11" "%rd15" 3 2))))
 
   ;; Emit split-range calculation (exact u32 div), swizzle bases, and initial K/V pointer setup.
   (def- emit-setup ((paged bool) (npairs i64)) -> (list str)
@@ -647,7 +641,7 @@
               (list (cat "  and.b32 %r46, %r34, " (str mask) "; setp.ne.u32 %p0, %r46, 0; @%p0 trap;"))
               (emit-fast-path mdt paged npairs))
             (emit-gen-path mdt paged npairs))
-          (if (fx= npairs 1) (emit-epilogue-2w mdt paged) (emit-epilogue-4w mdt paged))))))
+          (if (fx= npairs 1) (emit-epilogue-2w paged) (emit-epilogue-4w paged))))))
 
   ;; Emit 4-warp 2-pair general tail-safe TensorCore Flash-Decode PTX (arbitrary Tkv in [1, 131072]).
   (def ffd-tc-ptx ((arch str) (dt sym) (paged bool)) -> str
@@ -666,34 +660,20 @@
     (emit-tc-ptx arch dt paged 1 t))
 
   ;; ---------------------------------------------------------------------------
-  ;; 8-Warp 1-Barrier Overlapped-Load TensorCore Split-K Reduce (dt-native part_o)
+  ;; 8-Warp 1-Barrier Overlapped-Load TensorCore Split-K Reduce (FP32 part_o)
   ;; ---------------------------------------------------------------------------
 
-  ;; Unpack 2 packed b32 words (4 bf16 or f16 elements) into 4 f32 registers.
-  (def- unpack-v2-dt ((dt sym) (b0 str) (b1 str) (f0 str) (f1 str) (f2 str) (f3 str)) -> (list str)
-    (if (eq dt 'bf16)
-      (list
-        (cat "  shl.b32 %r20, " b0 ", 16; mov.b32 " f0 ", %r20; and.b32 %r21, " b0 ", 0xffff0000; mov.b32 " f1 ", %r21;")
-        (cat "  shl.b32 %r20, " b1 ", 16; mov.b32 " f2 ", %r20; and.b32 %r21, " b1 ", 0xffff0000; mov.b32 " f3 ", %r21;"))
-      (list
-        (cat "  mov.b32 {%h0, %h1}, " b0 "; cvt.f32.f16 " f0 ", %h0; cvt.f32.f16 " f1 ", %h1;")
-        (cat "  mov.b32 {%h0, %h1}, " b1 "; cvt.f32.f16 " f2 ", %h0; cvt.f32.f16 " f3 ", %h1;"))))
-
-  ;; Accumulate 4 splits from 8 packed b32 registers (%rb2..%rb9) weighted by %f6, %f7, %f20, %f21 into %f8..%f11.
-  (def- emit-red4-fma ((dt sym) (first-set bool)) -> (list str)
-    (append
-      (unpack-v2-dt dt "%rb2" "%rb3" "%f12" "%f13" "%f14" "%f15")
+  ;; Accumulate 4 FP32 splits (%f12..%f15, %f16..%f19, %f24..%f27, %f28..%f31) weighted by %f6, %f7, %f20, %f21 into %f8..%f11.
+  (def- emit-red4-fma ((first-set bool)) -> (list str)
+    (list
       (if first-set
-        (list "  mul.f32 %f8, %f6, %f12; mul.f32 %f9, %f6, %f13; mul.f32 %f10, %f6, %f14; mul.f32 %f11, %f6, %f15;")
-        (list "  fma.rn.f32 %f8, %f6, %f12, %f8; fma.rn.f32 %f9, %f6, %f13, %f9; fma.rn.f32 %f10, %f6, %f14, %f10; fma.rn.f32 %f11, %f6, %f15, %f11;"))
-      (unpack-v2-dt dt "%rb4" "%rb5" "%f16" "%f17" "%f18" "%f19")
-      (list "  fma.rn.f32 %f8, %f7, %f16, %f8; fma.rn.f32 %f9, %f7, %f17, %f9; fma.rn.f32 %f10, %f7, %f18, %f10; fma.rn.f32 %f11, %f7, %f19, %f11;")
-      (unpack-v2-dt dt "%rb6" "%rb7" "%f12" "%f13" "%f14" "%f15")
-      (list "  fma.rn.f32 %f8, %f20, %f12, %f8; fma.rn.f32 %f9, %f20, %f13, %f9; fma.rn.f32 %f10, %f20, %f14, %f10; fma.rn.f32 %f11, %f20, %f15, %f11;")
-      (unpack-v2-dt dt "%rb8" "%rb9" "%f16" "%f17" "%f18" "%f19")
-      (list "  fma.rn.f32 %f8, %f21, %f16, %f8; fma.rn.f32 %f9, %f21, %f17, %f9; fma.rn.f32 %f10, %f21, %f18, %f10; fma.rn.f32 %f11, %f21, %f19, %f11;")))
+        "  mul.f32 %f8, %f6, %f12; mul.f32 %f9, %f6, %f13; mul.f32 %f10, %f6, %f14; mul.f32 %f11, %f6, %f15;"
+        "  fma.rn.f32 %f8, %f6, %f12, %f8; fma.rn.f32 %f9, %f6, %f13, %f9; fma.rn.f32 %f10, %f6, %f14, %f10; fma.rn.f32 %f11, %f6, %f15, %f11;")
+      "  fma.rn.f32 %f8, %f7, %f16, %f8; fma.rn.f32 %f9, %f7, %f17, %f9; fma.rn.f32 %f10, %f7, %f18, %f10; fma.rn.f32 %f11, %f7, %f19, %f11;"
+      "  fma.rn.f32 %f8, %f20, %f24, %f8; fma.rn.f32 %f9, %f20, %f25, %f9; fma.rn.f32 %f10, %f20, %f26, %f10; fma.rn.f32 %f11, %f20, %f27, %f11;"
+      "  fma.rn.f32 %f8, %f21, %f28, %f8; fma.rn.f32 %f9, %f21, %f29, %f9; fma.rn.f32 %f10, %f21, %f30, %f10; fma.rn.f32 %f11, %f21, %f31, %f11;"))
 
-  ;; Emit guarded prologue for the 8-warp (block=256) D=128 dt-native TC split-K reduce kernel.
+  ;; Emit guarded prologue for the 8-warp (block=256) D=128 FP32-partial TC split-K reduce kernel.
   (def- emit-tc-red-hdr ((arch str) (dt sym)) -> (list str)
     (append
       (ptx-hdr arch)
@@ -705,7 +685,7 @@
         (if (equal arch "sm_80") ") .maxnreg 48 {" ") {")
         "  .reg .pred %p<5>;"
         "  .reg .b16 %h<4>;"
-        "  .reg .b32 %rb<10>;"
+        "  .reg .b32 %rb<2>;"
         "  .reg .u32 %r<28>;"
         "  .reg .u64 %rd<32>;"
         "  .reg .f32 %f<34>;"
@@ -724,13 +704,13 @@
       (list
         "  mul.wide.u32 %rd8, %r1, %r2; cvt.u64.u32 %rd28, %r4;"
         "  mul.lo.u64 %rd9, %rd8, %rd28; shl.b64 %rd10, %rd9, 7; shl.b64 %rd11, %rd8, 7;")
-      (chk-buf "%rd0" "%rd1" "%rd10" 15)
-      (chk-buf "%rd2" "%rd3" "%rd9" 3)
-      (chk-buf "%rd4" "%rd5" "%rd11" 1)
-      (chk-buf "%rd6" "%rd7" "%rd8" 3)))
+      (chk-buf "%rd0" "%rd1" "%rd10" 15 2)
+      (chk-buf "%rd2" "%rd3" "%rd9" 3 2)
+      (chk-buf "%rd4" "%rd5" "%rd11" 1 1)
+      (chk-buf "%rd6" "%rd7" "%rd8" 3 2)))
 
   ;; Emit general S in [1, 64] exact zero-weight-skipping loop + fast S==64 unrolled path.
-  (def- emit-tc-red-gen ((dt sym)) -> (list str)
+  (def- emit-tc-red-gen () -> (list str)
     (append
       (list
         "L_RT_GEN:"
@@ -773,15 +753,20 @@
         "  add.u32 %r12, %r16, 8; add.u32 %r13, %r16, 16; add.u32 %r14, %r16, 24;"
         "  shfl.sync.idx.b32 %f6, %f1, %r16, 31, 0xffffffff; shfl.sync.idx.b32 %f7, %f1, %r12, 31, 0xffffffff;"
         "  shfl.sync.idx.b32 %f20, %f1, %r13, 31, 0xffffffff; shfl.sync.idx.b32 %f21, %f1, %r14, 31, 0xffffffff;"
-        "  ld.global.nc.v2.b32 {%rb2, %rb3}, [%rd14]; ld.global.nc.v2.b32 {%rb4, %rb5}, [%rd14+2048];"
-        "  ld.global.nc.v2.b32 {%rb6, %rb7}, [%rd14+4096]; ld.global.nc.v2.b32 {%rb8, %rb9}, [%rd14+6144];")
-      (emit-red4-fma dt t)
+        "  ld.global.nc.v4.f32 {%f12, %f13, %f14, %f15}, [%rd14];"
+        "  ld.global.nc.v4.f32 {%f16, %f17, %f18, %f19}, [%rd14+4096];"
+        "  ld.global.nc.v4.f32 {%f24, %f25, %f26, %f27}, [%rd14+8192];"
+        "  ld.global.nc.v4.f32 {%f28, %f29, %f30, %f31}, [%rd14+12288];")
+      (emit-red4-fma t)
       (list
         "  shfl.sync.idx.b32 %f6, %f22, %r16, 31, 0xffffffff; shfl.sync.idx.b32 %f7, %f22, %r12, 31, 0xffffffff;"
         "  shfl.sync.idx.b32 %f20, %f22, %r13, 31, 0xffffffff; shfl.sync.idx.b32 %f21, %f22, %r14, 31, 0xffffffff;"
-        "  ld.global.nc.v2.b32 {%rb2, %rb3}, [%rd14+8192]; ld.global.nc.v2.b32 {%rb4, %rb5}, [%rd14+10240];"
-        "  ld.global.nc.v2.b32 {%rb6, %rb7}, [%rd14+12288]; ld.global.nc.v2.b32 {%rb8, %rb9}, [%rd14+14336];")
-      (emit-red4-fma dt nil)
+        "  add.u64 %rd14, %rd14, 16384;"
+        "  ld.global.nc.v4.f32 {%f12, %f13, %f14, %f15}, [%rd14];"
+        "  ld.global.nc.v4.f32 {%f16, %f17, %f18, %f19}, [%rd14+4096];"
+        "  ld.global.nc.v4.f32 {%f24, %f25, %f26, %f27}, [%rd14+8192];"
+        "  ld.global.nc.v4.f32 {%f28, %f29, %f30, %f31}, [%rd14+12288];")
+      (emit-red4-fma nil)
       (list
         "  bra L_RT_MRG;"
         ;; Exact zero-weight-skip loop for arbitrary S in [1, 64] or empty/-Inf splits!
@@ -795,12 +780,10 @@
         "  shfl.sync.idx.b32 %f7, %f22, %r11, 31, 0xffffffff;"
         "  selp.f32 %f6, %f6, %f7, %p0;"
         "  setp.eq.f32 %p0, %f6, 0f00000000; @%p0 bra L_RT_SN;"
-        "  ld.global.nc.v2.b32 {%rb2, %rb3}, [%rd14];")
-      (unpack-v2-dt dt "%rb2" "%rb3" "%f12" "%f13" "%f14" "%f15")
-      (list
+        "  ld.global.nc.v4.f32 {%f12, %f13, %f14, %f15}, [%rd14];"
         "  fma.rn.f32 %f8, %f6, %f12, %f8; fma.rn.f32 %f9, %f6, %f13, %f9; fma.rn.f32 %f10, %f6, %f14, %f10; fma.rn.f32 %f11, %f6, %f15, %f11;"
         "L_RT_SN:"
-        "  add.u64 %rd14, %rd14, 2048; add.u32 %r10, %r10, 8; bra L_RT_SL;")))
+        "  add.u64 %rd14, %rd14, 4096; add.u32 %r10, %r10, 8; bra L_RT_SL;")))
 
   ;; Emit 8-warp 1-barrier overlapped-load TensorCore split-K reduce PTX for bf16 or f16.
   (def ffd-tc-reduce-ptx ((arch str) (dt sym)) -> str
@@ -812,13 +795,15 @@
             "  mov.u32 %r5, %ctaid.x; mov.u32 %r6, %ctaid.y; mov.u32 %r7, %tid.x;"
             "  shr.u32 %r16, %r7, 5; and.b32 %r17, %r7, 31;"
             "  mad.lo.u32 %r8, %r6, %r2, %r5; mul.lo.u32 %r9, %r8, %r4;"
-            "  add.u32 %r11, %r9, %r16; mul.wide.u32 %rd14, %r11, 256;"
-            "  mul.wide.u32 %rd15, %r17, 8; add.u64 %rd14, %rd14, %rd15; add.u64 %rd14, %rd0, %rd14;"
+            "  add.u32 %r11, %r9, %r16; mul.wide.u32 %rd14, %r11, 512;"
+            "  mul.wide.u32 %rd15, %r17, 16; add.u64 %rd14, %rd14, %rd15; add.u64 %rd14, %rd0, %rd14;"
             "  setp.ne.u32 %p4, %r4, 32; @%p4 bra L_RT_GEN;"
             ;; S == 32 overlapped-load straight-line fast path (issues all 4 part_o loads during LSE softmax!)
             "  add.u32 %r11, %r9, %r17; mul.wide.u32 %rd12, %r11, 4; add.u64 %rd12, %rd2, %rd12; ld.global.nc.f32 %f1, [%rd12];"
-            "  ld.global.nc.v2.b32 {%rb2, %rb3}, [%rd14]; ld.global.nc.v2.b32 {%rb4, %rb5}, [%rd14+2048];"
-            "  ld.global.nc.v2.b32 {%rb6, %rb7}, [%rd14+4096]; ld.global.nc.v2.b32 {%rb8, %rb9}, [%rd14+6144];"
+            "  ld.global.nc.v4.f32 {%f12, %f13, %f14, %f15}, [%rd14];"
+            "  ld.global.nc.v4.f32 {%f16, %f17, %f18, %f19}, [%rd14+4096];"
+            "  ld.global.nc.v4.f32 {%f24, %f25, %f26, %f27}, [%rd14+8192];"
+            "  ld.global.nc.v4.f32 {%f28, %f29, %f30, %f31}, [%rd14+12288];"
             "  mov.f32 %f0, %f1;"
             "  shfl.sync.bfly.b32 %f2, %f0, 16, 31, 0xffffffff; max.NaN.f32 %f0, %f0, %f2;"
             "  shfl.sync.bfly.b32 %f2, %f0, 8,  31, 0xffffffff; max.NaN.f32 %f0, %f0, %f2;"
@@ -845,9 +830,9 @@
             "  add.u32 %r12, %r16, 8; add.u32 %r13, %r16, 16; add.u32 %r14, %r16, 24;"
             "  shfl.sync.idx.b32 %f6, %f1, %r16, 31, 0xffffffff; shfl.sync.idx.b32 %f7, %f1, %r12, 31, 0xffffffff;"
             "  shfl.sync.idx.b32 %f20, %f1, %r13, 31, 0xffffffff; shfl.sync.idx.b32 %f21, %f1, %r14, 31, 0xffffffff;")
-          (emit-red4-fma dt t)
+          (emit-red4-fma t)
           (list "  bra L_RT_MRG;")
-          (emit-tc-red-gen dt)
+          (emit-tc-red-gen)
           (list
             "L_RT_MRG:"
             "  setp.eq.u32 %p0, %r16, 0; @%p0 bra L_RT_MB;"
