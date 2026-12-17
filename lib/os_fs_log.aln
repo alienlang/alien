@@ -310,30 +310,24 @@
     (make-sim-backend "sim-nor" eb pu usable t ev-ok))
 
   (def- sb-geometry-valid-p ((sb Superblock) (be FsBackend)) -> bool
-    (let* ((eb (fsbackend-erase-block-size be))
-           (pu (fsbackend-prog-unit be))
-           (us (fsbackend-usable-bytes be))
-           (ls (superblock-log-start sb))
-           (rc (superblock-ring-cap sb))
-           (rh (superblock-ring-head sb))
-           (rt (superblock-ring-tail sb))
-           (mrp (superblock-max-rec-payload sb))
-           (fl (superblock-flags sb))
-           (min-rc1 (fx* 16 eb))
-           (min-rc2 (fx+ (fx* 4 (fx+ 32 mrp)) (fx* 4 eb)))
+    (let* ((eb (fsbackend-erase-block-size be)) (pu (fsbackend-prog-unit be)) (us (fsbackend-usable-bytes be))
+           (ls (superblock-log-start sb)) (rc (superblock-ring-cap sb)) (rh (superblock-ring-head sb))
+           (rt (superblock-ring-tail sb)) (mrp (superblock-max-rec-payload sb)) (fl (superblock-flags sb))
+           (ebm (fx- eb 1)) (pum (fx- pu 1))
+           (min-rc1 (fxshl eb 4)) (min-rc2 (fx+ (fxshl (fx+ 32 mrp) 2) (fxshl eb 2)))
            (min-rc (if (fx> min-rc1 min-rc2) min-rc1 min-rc2)))
-      (and (os-fs-pow2-p eb) (fx>= eb 4096)
-           (fx= (superblock-erase-block-size sb) eb)
+      (and (os-fs-pow2-p eb) (fx>= eb 4096) (fx= (superblock-erase-block-size sb) eb)
            (or (fx= mrp 16384) (fx= mrp 4194304)) (os-fs-pow2-p pu) (fx= (superblock-prog-unit sb) pu)
-           (fx>= (os-fs-slots-per-block eb pu) 2) (fx<= pu eb) (fx<= pu (fx/ mrp 2))
-           (fx>= ls (fx* 4 eb)) (fx= (fxmod ls eb) 0)
-           (fx>= rc min-rc) (fx= (fxmod rc eb) 0)
-           (fx<= (fx+ ls rc) us)
-           (fx>= (superblock-sb-seq sb) 1)
-           (fx>= fl 0) (fx<= fl 7)
-           (fx>= rh ls) (fx< rh (fx+ ls rc)) (fx= (fxmod rh pu) 0)
-           (fx>= rt ls) (fx< rt (fx+ ls rc)) (fx= (fxmod rt pu) 0)
-           (fx= (superblock-version sb) 1) (fx= (len (superblock-store-uuid sb)) 16) (fx>= (superblock-durable-seq sb) 0) (fx>= (superblock-ckpt-seq sb) 0) (fx<= (superblock-ckpt-seq sb) (superblock-durable-seq sb)) (or (not (fx= (superblock-durable-seq sb) 0)) (fx= rh rt)) (fx>= (superblock-key-epoch sb) 1) (fx<= (superblock-key-epoch sb) 4294967295))))
+           (fx>= eb (fxshl (os-fs-slot-stride pu) 1)) (fx<= pu eb) (fx<= pu (fxshr mrp 1))
+           (fx>= ls (fxshl eb 2)) (fx= (fxand ls ebm) 0) (fx>= rc min-rc) (fx= (fxand rc ebm) 0) (fx<= (fx+ ls rc) us)
+           (fx>= (superblock-sb-seq sb) 1) (fx>= fl 0) (fx<= fl 7)
+           (fx>= rh ls) (fx< rh (fx+ ls rc)) (fx= (fxand rh pum) 0)
+           (fx>= rt ls) (fx< rt (fx+ ls rc)) (fx= (fxand rt pum) 0)
+           (fx= (superblock-version sb) 1) (fx= (len (superblock-store-uuid sb)) 16)
+           (fx>= (superblock-durable-seq sb) 0) (fx>= (superblock-ckpt-seq sb) 0)
+           (fx<= (superblock-ckpt-seq sb) (superblock-durable-seq sb))
+           (or (not (fx= (superblock-durable-seq sb) 0)) (fx= rh rt))
+           (fx>= (superblock-key-epoch sb) 1) (fx<= (superblock-key-epoch sb) 4294967295))))
 
   (def- classify-sb-slot ((be FsBackend) (st any) (blk-idx i64) (slot-idx i64))
       -> (pair i64 (pair str (? Superblock)))
@@ -1804,10 +1798,8 @@
           (t (os-fs-tags-subset-p (cdr old-tags) new-tags))))
 
   (def os-fs-frame-log-entry ((entry str)) -> str
-    (let ((n (len entry)))
-      (strbuf-to-str (strbuf-push-str! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
-        (strbuf-push-byte! (strbuf-new (fx+ 4 n)) (fxand n 255))
-        (fxand (fxshr n 8) 255)) (fxand (fxshr n 16) 255)) (fxand (fxshr n 24) 255)) entry))))
+    (let* ((n (len entry)) ((sb !strbuf) (strbuf-new (fx+ 4 n))))
+      (strbuf-to-str (strbuf-push-str! (strbuf-push-u32! sb n) entry))))
 
   (def os-fs-zero-pad ((n i64)) -> str (s/repeat (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 0)) n))
 
@@ -1884,9 +1876,13 @@
     (sim/os-fs-sim-collect-cid-set-snps snps acc))
 
   (def os-fs-hot-key ((sid i64) (oid i64)) -> str
-    (if (and (fx>= sid 0) (fx<= sid 9) (fx>= oid 0) (fx<= oid 9))
-      (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 3) (fx+ 48 sid)) 58) (fx+ 48 oid)))
-      (cat (str sid) ":" (str oid))))
+    (cond
+      ((and (fx= sid 1) (fx>= oid 1) (fx<= oid 8))
+       (case oid (1 "1:1") (2 "1:2") (3 "1:3") (4 "1:4") (5 "1:5") (6 "1:6") (7 "1:7") (t "1:8")))
+      ((and (fx>= sid 0) (fx<= sid 9) (fx>= oid 0) (fx<= oid 9))
+       (let (((sb !strbuf) (strbuf-new 3)))
+         (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (fx+ 48 sid)) 58) (fx+ 48 oid)))))
+      (t (cat (str sid) ":" (str oid)))))
   (def- entry-ctr-ok-f ((ok bool) (k i64) (om ObjectMeta)) -> bool
     (and ok (fx<= (objectmeta-policy-epoch om) 4503599627370495) (fx<= (objectmeta-rev om) 4503599627370495)
             (fx<= (objectmeta-created-ms om) 4503599627370495) (fx<= (objectmeta-updated-ms om) 4503599627370495)))
@@ -1895,7 +1891,7 @@
   ;; Check 52-bit counter bounds for one Space, skipping unchanged entries/floors via pointer identity with prev-spaces.
   (def- space-ctr-ok-with ((ok bool) (k i64) (sp SpaceState) (prev (? (map i64 SpaceState)))) -> bool
     (if (not ok) nil
-      (let ((psp (if (and (not (null prev)) (has prev k)) (get prev k) nil)))
+      (let ((psp (if (null prev) nil (get-or prev k nil))))
         (if (and (not (null psp)) (eq sp psp)) t
           (and (fx<= (spacestate-space-gen sp) 4503599627370495) (fx<= (spacestate-snap-op-seq sp) 4503599627370495)
                (fx<= (spacestate-next-obj-id sp) 4503599627370495) (fx<= (spacestate-obj-epoch sp) 4503599627370495)
