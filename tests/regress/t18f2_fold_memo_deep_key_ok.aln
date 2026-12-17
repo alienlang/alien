@@ -1,0 +1,40 @@
+;; regress: modes=o1,o2,gc64k
+;; Regression: fold memoization bucket lookup must compare deeply nested AST keys on an explicit stack without hitting
+;; the runtime `equal` recursion-depth cap on sibling or nested tower folds.
+
+;; Expands to an `n`-deep car-nested quoted list wrapping `leaf`.
+(defmacro deep-quote (n leaf)
+  (let ((loop (lambda (self k acc)
+                (if (fx<= k 0) acc (self self (fx- k 1) (list acc))))))
+    (list 'quote (loop loop n leaf))))
+
+;; Sums a list of integers.
+(def- sum-list ((xs (list i64))) -> i64
+  (if (pairp xs) (fx+ (car xs) (sum-list (cdr xs))) 0))
+
+;; Sums a nested list of integer lists.
+(def- sum-ll ((xss (list (list i64)))) -> i64
+  (if (pairp xss) (fx+ (sum-list (car xss)) (sum-ll (cdr xss))) 0))
+
+;; Two identical sibling map-fold expressions carrying a 400-deep quoted list.
+(def sib ((m (map sym i64))) -> i64
+  (let ((r1 (map-fold (lambda (a k v) (let ((_q (deep-quote 400 1))) (cons v a))) nil m))
+        (r2 (map-fold (lambda (a k v) (let ((_q (deep-quote 400 1))) (cons v a))) nil m)))
+    (fx+ (sum-list r1) (sum-list r2))))
+
+;; Nested map-fold towers carrying a 1500-deep quoted list exercising both non-eq and eq memo lookups past depth 512.
+(def tower ((m (map sym i64))) -> i64
+  (let ((t1 (map-fold
+              (lambda (a1 k1 v1)
+                (cons (map-fold (lambda (a2 k2 v2) (let ((_q (deep-quote 1500 1))) (cons v2 a2))) nil m) a1))
+              nil m))
+        (t2 (map-fold
+              (lambda (a1 k1 v1)
+                (cons (map-fold (lambda (a2 k2 v2) (let ((_q (deep-quote 1500 1))) (cons v2 a2))) nil m) a1))
+              nil m)))
+    (if (fx= (sum-ll t1) (sum-ll t2)) (sum-ll t1) 0)))
+
+;; Entry point combining `sib` and `tower` results.
+(def main () -> i64
+  (let ((m (map ':a 1 ':b 2)))
+    (fx+ (fx* 100 (sib m)) (tower m))))

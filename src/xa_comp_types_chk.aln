@@ -179,6 +179,15 @@
                  (cat ": xa-try expects a 0-argument thunk, got "
                    (cat (str (xa-list-len lps)) "-arg lambda")))))
            (xa-gtyp-eval (car args) env (cons (vec 12 "vec" env "xa-try") kstk) state dyn))))
+      ((and (pairp args) (null (vec-ref state 8)) (fx>= (len hn) 5)
+            (let ((c0 (at hn 0))) (or (fx= c0 109) (fx= c0 112) (fx= c0 95)))
+            (xa-str-in hn "map-fold" "__xa_b_map-fold" "pfold" "__xa_b_pfold"))
+       (let* ((pr (xa-gtyp-fold-memo-prep hn args expr env state dyn))
+              (mr (car pr)) (dyn1 (cdr pr)))
+         (if (and (pairp mr) (eq (car mr) 'hit))
+           (xa-gtyp-cont (cdr mr) env kstk state dyn1)
+           (xa-gtyp-eval-fold-atoms hn args env
+             (if (and (pairp mr) (eq (car mr) 'miss)) (cons (cdr mr) kstk) kstk) state dyn1))))
       ((null args) (xa-gtyp-apply-call hn nil nil env kstk state dyn))
       ((null (vec-ref state 8)) (xa-gtyp-eval-fold-atoms hn args env kstk state dyn))
       (t (xa-gtyp-eval (car args) env (cons (vec 0 hn args nil (cdr args) env) kstk) state dyn)))))
@@ -332,6 +341,8 @@
              (xa-gtyp-eval (xa-mac-mk-progn body) nenv rem state dyn1))))
         (15
          (xa-gtyp-cont (list "g" "future" (list (xa-gtyp-primary-type val (car dyn)))) (vec-ref fr 1) rem state dyn))
+        (16
+         (xa-gtyp-cont val (vec-ref fr 4) rem state (xa-gtyp-fold-memo-store val fr dyn)))
         (else
          (let ((dval (xa-gtyp-deref-raw val (car dyn)))
                (multi (vec-ref fr 2)))
@@ -358,7 +369,7 @@
                (cond
                  ((equal dv "nil") "__err__")
                  ((xa-gtyp-ja-p dv) (xa-gtyp-ja-strip-nil dv))
-                 ((and (pairp dv) (equal (car dv) "?")) (nth 1 dv))
+                 ((xa-gtyp-tag-p dv "?") (nth 1 dv))
                  (t val)))
              val))
          (strict-p (or (vec-ref state 10)
@@ -438,7 +449,7 @@
            (cond
              (isdef "bool")
              ((xa-gtyp-ja-p dt) (xa-gtyp-ja-strip-nil dt))
-             ((and (pairp dt) (equal (car dt) "?") (pairp (cdr dt)))
+             ((and (xa-gtyp-tag-p dt "?") (pairp (cdr dt)))
               (xa-gtyp-deref-raw (nth 1 dt) (car dyn)))
              (t dt)))
          (jr
@@ -477,8 +488,8 @@
                oenv rem state dyn1))
            (let ((da (xa-gtyp-deref cval (car dyn)))
                  (dk (xa-gtyp-deref declt (car dyn))))
-             (if (and (pairp da) (equal (car da) "fn")
-                   (pairp dk) (equal (car dk) "fn")
+             (if (and (xa-gtyp-tag-p da "fn")
+                   (xa-gtyp-tag-p dk "fn")
                    (equal (xa-list-len (nth 1 da)) (xa-list-len (nth 1 dk)))
                    (not (xa-gtyp-eff-sub-p (xa-gtyp-fn-eff da) (xa-gtyp-fn-eff dk))))
                (error
@@ -509,17 +520,17 @@
              (strict-p (vec-ref state 10))
              (chk-tr
                (if (and (null strict-p)
-                     (pairp dtr) (equal (car dtr) "values")
+                     (xa-gtyp-tag-p dtr "values")
                      (null (xa-nth-safe 2 dtr))
-                     (not (and (pairp dexp) (equal (car dexp) "values"))))
+                     (not (xa-gtyp-tag-p dexp "values")))
                  (if (pairp (nth 1 dtr)) (car (nth 1 dtr)) "nil")
                  tr))
              (ur0 (xa-gtyp-compat-one chk-tr exp dyn1))
              (ur (if (car ur0) ur0 (xa-gtyp-lit-fit expr chk-tr exp env state dyn1))))
         (cond
           ((car ur) (cdr ur))
-          ((and (pairp dtr) (equal (car dtr) "fn")
-             (pairp dexp) (equal (car dexp) "fn")
+          ((and (xa-gtyp-tag-p dtr "fn")
+             (xa-gtyp-tag-p dexp "fn")
              (equal (xa-list-len (nth 1 dtr)) (xa-list-len (nth 1 dexp)))
              (not (xa-gtyp-eff-sub-p (xa-gtyp-fn-eff dtr) (xa-gtyp-fn-eff dexp))))
            (error
@@ -570,7 +581,7 @@
   (let ((dt (xa-gtyp-deref (xa-gtyp-primary-type tt (car dyn)) (car dyn))))
     (if (or (null exp) (equal dt "nil") (equal dt "__err__"))
       dyn
-      (let* ((vt (if (and (pairp dt) (equal (car dt) "?") (pairp (cdr dt))) (xa-gtyp-deref (nth 1 dt) (car dyn)) dt))
+      (let* ((vt (if (and (xa-gtyp-tag-p dt "?") (pairp (cdr dt))) (xa-gtyp-deref (nth 1 dt) (car dyn)) dt))
              (_nt (if (equal vt "nil") t (xa-nt-gchk-refined vt exp state dyn)))
              (ur (if (equal vt "nil") (cons t dyn) (xa-gtyp-compat-one vt exp dyn))))
         (if (car ur)
@@ -683,7 +694,7 @@
                   (xa-gtyp-chk-loop (xa-gtyp-chk-push-any-list args env rem) state dyn))
                  (t
                   (let ((dexp (if (null exp) nil (xa-gtyp-deref exp (car dyn)))))
-                    (if (and (pairp dexp) (equal (car dexp) "values")
+                    (if (and (xa-gtyp-tag-p dexp "values")
                              (equal (xa-list-len args) (xa-list-len (nth 1 dexp))))
                       (xa-gtyp-chk-loop (xa-gtyp-chk-push-tuple-elems args (nth 1 dexp) env rem) state dyn)
                       (xa-gtyp-chk-loop rem state (xa-gtyp-chk-ret expr env exp state dyn)))))))
@@ -735,7 +746,7 @@
 ;; declared return and effect (`!e <= expected`), and queues the body under the expected return type.
 (def- xa-gtyp-chk-lambda-arm (args expr env exp rem state dyn)
   (let ((dexp (xa-gtyp-unwrap-opt exp (car dyn))))
-    (if (and (pairp dexp) (equal (car dexp) "fn") (pairp args))
+    (if (and (xa-gtyp-tag-p dexp "fn") (pairp args))
       (let* ((lh (xa-parse-lambda-hdr args))
              (rawps (nth 0 lh))
              (hasret (nth 2 lh))
@@ -780,7 +791,7 @@
           (null (xa-avl-get "vec" (car env)))
           (null (xa-sb-get "vec" (vec-ref state 1)))
           (let ((dexp (xa-gtyp-unwrap-opt exp (car dyn))))
-            (and (pairp dexp) (equal (car dexp) "g") (equal (nth 1 dexp) "tuple"))))
+            (and (xa-gtyp-tag-p dexp "g") (equal (nth 1 dexp) "tuple"))))
      (let* ((dexp (xa-gtyp-unwrap-opt exp (car dyn)))
             (es (nth 2 dexp)))
        (if (equal (xa-list-len args) (xa-list-len es))
@@ -845,7 +856,7 @@
 ;; Tests whether the expectation is a function type for bidirectional checking of short-circuit operands.
 (def xa-gtyp-fn-exp-p (exp dyn)
   (let ((d (xa-gtyp-deref exp (car dyn))))
-    (and (pairp d) (equal (car d) "fn"))))
+    (xa-gtyp-tag-p d "fn")))
 
 ;; Pushes `or` operands onto the check stack when expecting a function type `exp`: non-last operands may
 ;; produce `nil` (checked against `(? exp)`), while the final operand must satisfy `exp` directly.
@@ -972,8 +983,8 @@
          (inf0 (xa-gtyp-resolve-eval (car er) (car (cdr er)) nil))
          (inf
            (cond
-             ((and (pairp inf0) (equal (car inf0) "fn") (null (xa-gtyp-fn-has-concrete-p inf0 (car (cdr er))))) "fn")
-             ((or (equal inf0 "nil") (and (pairp inf0) (equal (car inf0) "?"))) nil)
+             ((and (xa-gtyp-tag-p inf0 "fn") (null (xa-gtyp-fn-has-concrete-p inf0 (car (cdr er))))) "fn")
+             ((or (equal inf0 "nil") (xa-gtyp-tag-p inf0 "?")) nil)
              (t (xa-gtyp-widen-inf-opt inf0)))))
     (cons inf w1)))
 

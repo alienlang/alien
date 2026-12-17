@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k
+;; Linear vector-length solver rejects contradictory multi-variable equations even when gradual args absorb vars.
+(def (pair-sum n m) ((a (i64-vec n)) (d (i64-vec m)) (b (i64-vec (+ n m))) (c (i64-vec (+ n m)))) -> i64
+  (+ (i64-vec-ref b 0) (i64-vec-ref c 0)))
+
+(def caller (u)
+  (let ((b (i64-vec-make 3 10))
+        (c (i64-vec-make 5 20)))
+    (pair-sum u u b c)))
+
+(def main () -> i64
+  (caller (i64-vec-make 2 1)))
