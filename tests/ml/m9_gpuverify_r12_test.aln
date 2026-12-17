@@ -905,6 +905,13 @@
                        "races with a pending cp-async")
     (emit-both "w4_alias_chain_ok" k-chain-ok)))
 
+;; Build a depth-k impure alternating (and (if acc (= (at x gi) tx) b0) b0) expression.
+(def- mk-imp-alt-and-if ((k i64) (acc any)) -> any
+  (if (fx<= k 0)
+    acc
+    (mk-imp-alt-and-if (fx- k 1)
+      (list 'and (list 'if acc '(= (at x gi) tx) 'b0) 'b0))))
+
 ;; Build a depth-k alternating (and b0 (if acc b0 (not b0))) expression to verify O(n) mixed-op lowering.
 (def- mk-alt-and-if ((k i64) (acc any)) -> any
   (if (fx<= k 0)
@@ -1012,6 +1019,21 @@
            (b-alt (get (cadr sim-alt) "out")))
       (assert-eq "alt and/if depth 512 lane 0 == 1" 1 (pvec-ref (sim/simbuf-data b-alt) 0))
       (assert-eq "alt and/if depth 512 lane 20 == 0" 0 (pvec-ref (sim/simbuf-data b-alt) 20)))
+    ;; Impure mixed alternating (and (if B_k (= (at x gi) tx) b0) b0) at depth 256 must lower in O(n) via statement ropes.
+    (let* ((imp-alt-256 (mk-imp-alt-and-if 256 'b0))
+           (k-ialt (parse-and-verify "w4-imp-alt-and-if-256"
+                     (list 'def-kernel 'w4_imp_alt_and_if_256
+                           '((x (slice i32 global)) (out (slice i32 global mut)))
+                           '(:block (32 1 1))
+                           (list 'let '((tx i32 (tid-x)))
+                                 (list 'let '((gi i64 (cast i64 tx)))
+                                       (list 'let '((b0 bool (< tx 16)))
+                                             (list 'let (list (list 'r 'bool imp-alt-256))
+                                                   '(put! out gi (if r 1 0)))))))))
+           (sim-ialt (assert-ok "imp alt and/if sim-launch" (sim/sim-launch k-ialt (list 1 1 1) (mk-chain) 200000)))
+           (b-ialt (get (cadr sim-ialt) "out")))
+      (assert-eq "imp alt and/if depth 256 lane 0 == 1" 1 (pvec-ref (sim/simbuf-data b-ialt) 0))
+      (assert-eq "imp alt and/if depth 256 lane 20 == 0" 0 (pvec-ref (sim/simbuf-data b-ialt) 20)))
     (list sp-wid1-pure sp-wid1 sp-chain)))
 
 ;; Verify transitive :alias cp.async WAR rejection, 3D warp-id, and strict PTX label validation.
