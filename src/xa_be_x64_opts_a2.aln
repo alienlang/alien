@@ -1093,7 +1093,7 @@
         (t (xa-be-x64-dup-ret-jumps (cdr xs) rets cold-first cold1 (cons ins acc)))))))
 
 ;; Collect local jump/address references for liveness label stripping. Global labels are never stripped.
-(def xa-be-x64-collect-ref-lbls (xs m)
+(def xa-be-x64-collect-ref-lbls (xs (m !map)) -> !map
   (if (null xs)
     m
     (let* ((ins (car xs))
@@ -1108,7 +1108,7 @@
         (else (xa-be-x64-collect-ref-lbls (cdr xs) m))))))
 
 ;; Collect the labels targeted by an unconditional `(7 L)` into map `m`.
-(def xa-be-x64-jmp-tgts (xs m)
+(def xa-be-x64-jmp-tgts (xs (m !map)) -> !map
   (cond
     ((null xs) m)
     ((fx= (car (car xs)) 7) (xa-be-x64-jmp-tgts (cdr xs) (put m (nth 1 (car xs)) t)))

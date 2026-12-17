@@ -1049,11 +1049,7 @@
 ;; call), where `log` is nil or, while a fixpoint walk records its escape and call events, `('log . events-newest-first)`,
 ;; and `bi-kinds` memoizes the builtin result kinds that depend on the builtin's name alone (xa-air-l-cw-bi-memo).
 (def xa-air-l-cw-ctx-set (ctx i v)
-  (vec (if (fx= i 0) v (vec-ref ctx 0)) (if (fx= i 1) v (vec-ref ctx 1)) (if (fx= i 2) v (vec-ref ctx 2))
-       (if (fx= i 3) v (vec-ref ctx 3)) (if (fx= i 4) v (vec-ref ctx 4)) (if (fx= i 5) v (vec-ref ctx 5))
-       (if (fx= i 6) v (vec-ref ctx 6)) (if (fx= i 7) v (vec-ref ctx 7)) (if (fx= i 8) v (vec-ref ctx 8))
-       (if (fx= i 9) v (vec-ref ctx 9)) (if (fx= i 10) v (vec-ref ctx 10)) (if (fx= i 11) v (vec-ref ctx 11))
-       (if (fx= i 12) v (vec-ref ctx 12))))
+  (vec-set ctx i v))
 
 ;; Mark candidate (or hypothesis-eligible helper) `nm` as escaped (used as a value, shadowed, or called with a
 ;; mismatched arity). While logging inside `xa-air-l-cw-fix`, only records the event since `ctx[3]` is discarded.

@@ -1168,14 +1168,14 @@
           blocks exit-m tests cst hi valtbl acc)))))
 
 ;; Maps a block's parameter and destination names to its id.
-(def- xa-air-opt-jt-blk-defs (insts i n b m)
+(def- xa-air-opt-jt-blk-defs (insts i n b (m !map)) -> !map
   (if (fx>= i n)
     m
     (xa-air-opt-jt-blk-defs insts (fx+ i 1) n b
       (xa-air-opt-jt-dsts-put (xa-air-inst-dsts (vec-ref insts i)) b m))))
 
 ;; Maps each destination name to block id `b`.
-(def- xa-air-opt-jt-dsts-put (dsts b m)
+(def- xa-air-opt-jt-dsts-put (dsts b (m !map)) -> !map
   (if (null dsts)
     m
     (xa-air-opt-jt-dsts-put (cdr dsts) b (put m (xa-air-v-dst-name (car dsts)) b))))
@@ -1187,7 +1187,7 @@
     (xa-air-opt-jt-params-put (cdr params) b (put m (xa-air-v-param-name (car params)) b))))
 
 ;; Maps every name defined by a decided join (parameters and instruction results) to the join's id.
-(def- xa-air-opt-jt-defs-map (decs blocks m)
+(def- xa-air-opt-jt-defs-map (decs blocks (m !map)) -> !map
   (if (null decs)
     m
     (let* ((b (nth 1 (car decs)))
@@ -1195,10 +1195,10 @@
            (insts (xa-air-blk-insts blk)))
       (xa-air-opt-jt-defs-map (cdr decs) blocks
         (xa-air-opt-jt-blk-defs insts 0 (vec-len insts) b
-          (xa-air-opt-jt-params-put (xa-air-blk-params blk) b m))))))
+          (xa-air-opt-jt-dsts-put (xa-air-blk-params blk) b m))))))
 
 ;; Records block `b` as a use site of the decided join defining SSA name `nm` (other than the join itself).
-(def- xa-air-opt-jt-use-name (nm b defs-m acc)
+(def- xa-air-opt-jt-use-name (nm b defs-m (acc !map)) -> !map
   (let ((d (get defs-m nm)))
     (if (or (null d) (fx= d b))
       acc
@@ -1206,7 +1206,7 @@
         (if (and (pairp prev) (fx= (car prev) b)) acc (put acc d (cons b prev)))))))
 
 ;; Records use sites for the SSA names among a blk-ref's edge arguments.
-(def- xa-air-opt-jt-use-args (args b defs-m acc)
+(def- xa-air-opt-jt-use-args (args b defs-m (acc !map)) -> !map
   (cond
     ((null args) acc)
     ((eq (xa-air-v-op-tag (car args)) 'var)
@@ -1214,7 +1214,7 @@
     (t (xa-air-opt-jt-use-args (cdr args) b defs-m acc))))
 
 ;; Records use sites for every SSA name in an operand list, including blk-ref and sw-arm edge arguments.
-(def- xa-air-opt-jt-use-ops (ops b defs-m acc)
+(def- xa-air-opt-jt-use-ops (ops b defs-m (acc !map)) -> !map
   (if (null ops)
     acc
     (let* ((op (car ops))
@@ -1228,29 +1228,29 @@
           (t acc))))))
 
 ;; Records the use sites in one block's instructions.
-(def- xa-air-opt-jt-use-insts (insts i n b defs-m acc)
+(def- xa-air-opt-jt-use-insts (insts i n b defs-m (acc !map)) -> !map
   (if (fx>= i n)
     acc
     (xa-air-opt-jt-use-insts insts (fx+ i 1) n b defs-m
       (xa-air-opt-jt-use-ops (xa-air-inst-args (vec-ref insts i)) b defs-m acc))))
 
 ;; Records the use sites in one block's instructions and terminator.
-(def- xa-air-opt-jt-use-blk (blocks b defs-m acc)
+(def- xa-air-opt-jt-use-blk (blocks b defs-m (acc !map)) -> !map
   (let* ((blk (vec-ref blocks b))
          (insts (xa-air-blk-insts blk))
-         (a1 (xa-air-opt-jt-use-insts insts 0 (vec-len insts) b defs-m acc))
+         ((a1 !map) (xa-air-opt-jt-use-insts insts 0 (vec-len insts) b defs-m acc))
          (term (xa-air-blk-term blk)))
     (if (null term) a1 (xa-air-opt-jt-use-ops (xa-air-term-args term) b defs-m a1))))
 
 ;; Maps each decided join id to the other blocks that use one of its names, scanning every block.
-(def- xa-air-opt-jt-use-blocks (blocks b nb defs-m acc)
+(def- xa-air-opt-jt-use-blocks (blocks b nb defs-m (acc !map)) -> !map
   (if (fx>= b nb)
     acc
     (xa-air-opt-jt-use-blocks blocks (fx+ b 1) nb defs-m (xa-air-opt-jt-use-blk blocks b defs-m acc))))
 
 ;; Same map, scanning only the RPO suffix after the earliest decided join: every reachable use of a join's names
 ;; is dominated by that join and so follows it in RPO, and unreachable blocks stay unreachable after threading.
-(def- xa-air-opt-jt-use-rpo (rpo (skip i64) blocks defs-m acc)
+(def- xa-air-opt-jt-use-rpo (rpo (skip i64) blocks defs-m (acc !map)) -> !map
   (cond
     ((null rpo) acc)
     ((fx> skip 0) (xa-air-opt-jt-use-rpo (cdr rpo) (fx- skip 1) blocks defs-m acc))
@@ -1355,7 +1355,7 @@
          (xa-air-opt-jt-all-dom-p us o idom fuel))))
 
 ;; Maps only instruction-defined names (excluding block parameters) of decided joins to their join id.
-(def- xa-air-opt-jt-inst-defs-map (decs blocks m)
+(def- xa-air-opt-jt-inst-defs-map (decs blocks (m !map)) -> !map
   (if (null decs)
     m
     (let* ((b (nth 1 (car decs)))
@@ -2655,10 +2655,9 @@
 ;; strength reduction (xa-air-opt-kb-f64-fn) and the known-bits pass (xa-air-opt-kb-fn) run first, so strength
 ;; reduction folds the branches they decide.
 (def xa-air-opt-l-fn-core (fn0)
-  (let* ((fn (xa-word-l-cse-addc-fn (xa-air-opt-l-dom-prop-fn (xa-air-opt-kd-fn (xa-air-opt-kb-fn (xa-air-opt-kb-f64-fn (xa-air-opt-l-kind-guard-fold (xa-dws-airl-unbox-locals fn0))))))))
-         (blocks0 (xa-air-fn-blocks fn))
-         (valtbl0 (xa-air-fn-valtbl fn))
-         (blkidx0 (xa-air-fn-blkidx fn))
+  (let* ((f0k (xa-air-opt-kb-fn (xa-air-opt-kb-f64-fn (xa-air-opt-l-kind-guard-fold (xa-dws-airl-unbox-locals fn0)))))
+         (fn (xa-word-l-cse-addc-fn (xa-air-opt-l-dom-prop-fn (if (xa-air-opt-loop-enabled-p fn0) (xa-air-opt-kd-fn f0k) f0k))))
+         (blocks0 (xa-air-fn-blocks fn)) (valtbl0 (xa-air-fn-valtbl fn)) (blkidx0 (xa-air-fn-blkidx fn))
          (nb (vec-len blocks0))
          (has-hnd (if (fx<= nb 1) nil (xa-air-opt-has-handler-p blocks0 0 nb)))
          (wasm-p (xa-air-opt-wasm-div-p fn))

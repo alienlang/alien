@@ -1758,7 +1758,7 @@
 ;; safepoints, soft fixed-operand uses, the defined vregs (parameters included) for copy-class def counting and, for
 ;; x86-64 (`x64-p`), two-address hints (secondary ties in `tied2-ev`).
 (def- xa-air-ra-iv-walk-blks (ord blks live-in live-out id-map arena-in cur-pos st-p spans fixed-ev tied-ev arena-m cand
-                             fr-acc sp-acc call-acc clob-acc ae-acc fclob-acc blk-spans csp-acc soft-acc dlist cand-l
+                             fr-acc sp-acc call-acc clob-acc ae-acc fclob-acc (blk-spans !map) csp-acc soft-acc dlist cand-l
                              x64-p tied2-ev)
   (if (null ord)
     (vec spans fixed-ev tied-ev arena-m
@@ -1783,7 +1783,7 @@
                    csp-acc soft-acc (xa-rev-prepend params dlist) cand-l x64-p (vec-ref blk 2) tied2-ev))
            (blk-end (vec-ref wres 0))
            (sp2 (if st-p (xa-air-ra-iv-note-start-vids (vec-ref live-out bid) blk-end (vec-ref wres 1)) (vec-ref wres 1)))
-           (bs1 (put blk-spans bid (cons blk-start blk-end))))
+           ((bs1 !map) (put blk-spans bid (cons blk-start blk-end))))
       (xa-air-ra-iv-walk-blks
         (cdr ord) blks live-in live-out id-map arena-in blk-end
         st-p sp2 (vec-ref wres 2) (vec-ref wres 3) (vec-ref wres 4) (vec-ref wres 11)
@@ -1791,17 +1791,17 @@
         (vec-ref wres 12) (vec-ref wres 13) (vec-ref wres 14) (vec-ref wres 15) x64-p (vec-ref wres 16)))))
 
 ;; Records a vreg's final `(start . end)` span at its first sighting in the reverse walk (= its last forward position).
-(def- xa-air-ra-iv-note-end (vid pos starts spans)
+(def- xa-air-ra-iv-note-end (vid pos starts (spans !map)) -> !map
   (if (has spans vid) spans (put spans vid (cons (get starts vid) pos))))
 
 ;; Reverse-walk span ends for every vreg ID in a list at `pos`.
-(def- xa-air-ra-iv-note-end-vids (vids pos starts spans)
+(def- xa-air-ra-iv-note-end-vids (vids pos starts (spans !map)) -> !map
   (if (null vids)
     spans
     (xa-air-ra-iv-note-end-vids (cdr vids) pos starts (xa-air-ra-iv-note-end (car vids) pos starts spans))))
 
 ;; Reverse-walk span ends for MIR operands sitting at `pos` (instruction uses).
-(def- xa-air-ra-iv-note-end-uses (uses pos starts spans)
+(def- xa-air-ra-iv-note-end-uses (uses pos starts (spans !map)) -> !map
   (if (null uses)
     spans
     (xa-air-ra-iv-note-end-uses (cdr uses) pos starts
@@ -1809,7 +1809,7 @@
 
 ;; Reverse-walk end update for a normal def at `ipos+1`: the only event that can sit above an already-recorded end,
 ;; namely an early-clobber def (`ipos`) of the same vreg listed earlier in the same instruction; keeps the maximum.
-(def- xa-air-ra-iv-note-end-max (vid pos starts spans)
+(def- xa-air-ra-iv-note-end-max (vid pos starts (spans !map)) -> !map
   (let ((cur (get spans vid)))
     (cond
       ((null cur) (put spans vid (cons (get starts vid) pos)))
@@ -1817,7 +1817,7 @@
       (t spans))))
 
 ;; Reverse-walk span ends for def operands (`ipos` for early-clobber, `ipos+1` otherwise).
-(def- xa-air-ra-iv-note-end-defs (defs ipos starts spans)
+(def- xa-air-ra-iv-note-end-defs (defs ipos starts (spans !map)) -> !map
   (if (null defs)
     spans
     (let ((d (car defs)))
@@ -1827,18 +1827,18 @@
           (xa-air-ra-iv-note-end-max (vec-ref d 1) (fx+ ipos 1) starts spans))))))
 
 ;; Visits one block's instructions last-to-first (defs before uses) recording span ends.
-(def- xa-air-ra-iv-rev-insts (minsts i blk-start starts spans)
+(def- xa-air-ra-iv-rev-insts (minsts i blk-start starts (spans !map)) -> !map
   (if (fx< i 0)
     spans
     (let* ((ipos (fx+ blk-start (fx* 2 (fx+ i 1))))
            (mi (vec-ref minsts i))
-           (s1 (xa-air-ra-iv-note-end-defs (vec-ref mi 2) ipos starts spans)))
+           ((s1 !map) (xa-air-ra-iv-note-end-defs (vec-ref mi 2) ipos starts spans)))
       (xa-air-ra-iv-rev-insts minsts (fx- i 1) blk-start starts
         (xa-air-ra-iv-note-end-uses (vec-ref mi 1) ipos starts s1)))))
 
 ;; Reverse of the forward interval walk over `rord` (reversed block order): live-out, instructions, params
 ;; (`blk-start+1`), live-in; yields each vreg's `(min . max)` position span with one map insert per vreg.
-(def- xa-air-ra-iv-rev-blks (rord blks live-in live-out blk-spans starts spans)
+(def- xa-air-ra-iv-rev-blks (rord blks live-in live-out blk-spans starts (spans !map)) -> !map
   (if (null rord)
     spans
     (let* ((bid (car rord))
@@ -1846,9 +1846,9 @@
            (bs (get blk-spans bid))
            (blk-start (car bs))
            (minsts (vec-ref blk 4))
-           (s1 (xa-air-ra-iv-note-end-vids (vec-ref live-out bid) (cdr bs) starts spans))
-           (s2 (xa-air-ra-iv-rev-insts minsts (fx- (vec-len minsts) 1) blk-start starts s1))
-           (s3 (xa-air-ra-iv-note-end-vids (vec-ref blk 3) (fx+ blk-start 1) starts s2)))
+           ((s1 !map) (xa-air-ra-iv-note-end-vids (vec-ref live-out bid) (cdr bs) starts spans))
+           ((s2 !map) (xa-air-ra-iv-rev-insts minsts (fx- (vec-len minsts) 1) blk-start starts s1))
+           ((s3 !map) (xa-air-ra-iv-note-end-vids (vec-ref blk 3) (fx+ blk-start 1) starts s2)))
       (xa-air-ra-iv-rev-blks (cdr rord) blks live-in live-out blk-spans starts
         (xa-air-ra-iv-note-end-vids (vec-ref live-in bid) blk-start starts s3)))))
 
