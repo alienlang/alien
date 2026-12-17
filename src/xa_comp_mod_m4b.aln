@@ -1554,8 +1554,7 @@
   (cond
     ((and unified-jit-p (fx>= n 4096)) 64)
     ((fx>= n 256) 16)
-    ((fx>= n 160) (if unified-jit-p 11 12))
-    ((fx>= n 48) (if unified-jit-p 11 6))
+    ((fx>= n 48) (if unified-jit-p 11 12))
     (unified-jit-p 7)
     (t 6)))
 
@@ -2183,8 +2182,8 @@
               acc)))))
 
 ;; Run closed-world in-place `_rmv` `f64` slot unboxing followed by `xa-air-w13b-promote-mod`.
-;; When `allow` is non-nil (chunk-0 parallel `-O1`), only workers in `allow` keep `"closed-world"` so non-co-located
-;; workers (such as `raw-f64-v2` helpers called from other chunks) keep their legacy ABI.
+;; When `allow` is non-nil (per-chunk connected-component parallel `-O1`), only workers in `allow` keep `"closed-world"`
+;; so non-co-located workers (such as `raw-f64-v2` helpers called from other chunks) keep their legacy ABI.
 (def xa-air-m4b-o1-unbox-rmv-fns-allow (fns data-kinds allow)
   (let ((fns0 (if (null allow) fns (xa-air-m4b-rmv-keep-cw fns allow nil))))
     (if (not (xa-air-m4b-rmv-any-p fns0)) (if (null allow) (xa-air-w13b-promote-mod fns0 data-kinds) fns0)
@@ -2325,50 +2324,107 @@
           (put (put (put (put acc k w) (string-downcase k) w) w w) (string-downcase w) w))
         (xa-air-m4b-rmv-owner-map (cdr keys) sigs rmv-w acc)))))
 
-;; Collect every worker name in `omap` referenced by any symbol in S-expression worklist `stk`.
-(def- xa-air-m4b-sexp-hit-omap (stk omap acc)
-  (if (null stk) acc
+;; Collect every worker name in `omap` referenced by any symbol in S-expression worklist `stk` as `(seen-map . ordered-list)`.
+(def- xa-air-m4b-sexp-hit-omap-ord (stk omap seen ord)
+  (if (null stk) (cons seen ord)
     (let ((x (car stk)) (rem (cdr stk)))
       (cond
         ((symbolp x)
          (let* ((s (str x)) (w0 (get omap s)) (w (if (null w0) (get omap (string-downcase s)) w0)))
-           (xa-air-m4b-sexp-hit-omap rem omap (if (null w) acc (put acc w t)))))
-        ((pairp x) (xa-air-m4b-sexp-hit-omap (cons (car x) (cons (cdr x) rem)) omap acc))
-        (t (xa-air-m4b-sexp-hit-omap rem omap acc))))))
+           (if (or (null w) (has seen w))
+             (xa-air-m4b-sexp-hit-omap-ord rem omap seen ord)
+             (xa-air-m4b-sexp-hit-omap-ord rem omap (put seen w t) (cons w ord)))))
+        ((pairp x) (xa-air-m4b-sexp-hit-omap-ord (cons (car x) (cons (cdr x) rem)) omap seen ord))
+        (t (xa-air-m4b-sexp-hit-omap-ord rem omap seen ord))))))
 
-;; True when S-expression worklist `stk` contains any symbol present in `omap`.
-(def- xa-air-m4b-sexp-any-omap-p (stk omap)
-  (if (null stk) nil
-    (let ((x (car stk)) (rem (cdr stk)))
-      (cond
-        ((symbolp x)
-         (let ((s (str x)))
-           (if (or (has omap s) (has omap (string-downcase s))) t (xa-air-m4b-sexp-any-omap-p rem omap))))
-        ((pairp x) (xa-air-m4b-sexp-any-omap-p (cons (car x) (cons (cdr x) rem)) omap))
-        (t (xa-air-m4b-sexp-any-omap-p rem omap))))))
+;; Union-find root lookup over worker parent map `par` (height bounded by `log2(W)` via union-by-size).
+(def- xa-air-m4b-rmv-uf-find (x par)
+  (let ((p (get par x)))
+    (if (or (null p) (equal p x)) x (xa-air-m4b-rmv-uf-find p par))))
 
-;; Partition `defs` into `(rmv-defs . rest-defs)`: any def naming or mentioning an `_rmv` worker/owner joins `rmv-defs`.
-(def- xa-air-m4b-split-rmv-defs (defs omap r-acc o-acc)
-  (if (null defs) (cons (reverse r-acc) (reverse o-acc))
-    (let* ((d (car defs)) (nm (nth 0 d))
-           (hit (or (has omap nm) (has omap (string-downcase nm)) (xa-air-m4b-sexp-any-omap-p (list (nth 4 d)) omap))))
-      (xa-air-m4b-split-rmv-defs (cdr defs) omap (if hit (cons d r-acc) r-acc) (if hit o-acc (cons d o-acc))))))
+;; Union worker `r0` with every worker in `ws` using union-by-size over `(par . sz)`.
+(def- xa-air-m4b-rmv-uf-union (r0 ws par sz)
+  (if (null ws) (cons par sz)
+    (let* ((a (xa-air-m4b-rmv-uf-find r0 par))
+           (b (xa-air-m4b-rmv-uf-find (car ws) par)))
+      (if (equal a b)
+        (xa-air-m4b-rmv-uf-union a (cdr ws) par sz)
+        (let* ((sa0 (get sz a)) (sa (if (null sa0) 1 sa0))
+               (sb0 (get sz b)) (sb (if (null sb0) 1 sb0)))
+          (if (fx>= sa sb)
+            (xa-air-m4b-rmv-uf-union a (cdr ws) (put par b a) (put sz a (fx+ sa sb)))
+            (xa-air-m4b-rmv-uf-union b (cdr ws) (put par a b) (put sz b (fx+ sa sb)))))))))
 
-;; Collect any `_rmv` worker names mentioned by `top-defs` into `acc` (excluded from chunk-0 `_rmv` promotion).
+;; Single pass over `defs`: records each def's hit `_rmv` workers from `omap-ok`, unions co-referenced workers,
+;; and separates non-`_rmv` defs into weighted LPT items. Returns `(list rmv-entries plain-items par)`.
+(def- xa-air-m4b-rmv-comp-scan (defs omap-ok par sz r-acc p-acc)
+  (if (null defs) (list (reverse r-acc) (reverse p-acc) par)
+    (let* ((d (car defs)) (nm (nth 0 d)) (w0 (get omap-ok nm))
+           (w1 (if (null w0) (get omap-ok (string-downcase nm)) w0))
+           (s0 (if (null w1) (map) (put (map) w1 t)))
+           (o0 (if (null w1) nil (list w1)))
+           (hr (xa-air-m4b-sexp-hit-omap-ord (list (nth 4 d)) omap-ok s0 o0))
+           (hord (cdr hr)) (wt (xa-air-def-weight d)))
+      (if (null hord)
+        (xa-air-m4b-rmv-comp-scan (cdr defs) omap-ok par sz r-acc (cons (cons wt (cons (list d) nil)) p-acc))
+        (let ((ur (xa-air-m4b-rmv-uf-union (car hord) (cdr hord) par sz)))
+          (xa-air-m4b-rmv-comp-scan (cdr defs) omap-ok (car ur) (cdr ur)
+            (cons (list d wt hord) r-acc) p-acc))))))
+
+;; Group `rmv-entries` by union-find root into `gmap` (`root -> (list wt cnt rev-defs allow)`) and deterministic `roots`.
+(def- xa-air-m4b-rmv-comp-acc (ents par gmap roots)
+  (if (null ents) (cons gmap (reverse roots))
+    (let* ((e (car ents)) (d (nth 0 e)) (wt (nth 1 e)) (hord (nth 2 e))
+           (rt (xa-air-m4b-rmv-uf-find (car hord) par))
+           (prev (get gmap rt))
+           (al1 (xa-obj-x64-str-set hord (if (null prev) (map) (nth 3 prev))))
+           (ng (if (null prev) (list wt 1 (list d) al1)
+                 (list (fx+ (nth 0 prev) wt) (fx+ (nth 1 prev) 1) (cons d (nth 2 prev)) al1))))
+      (xa-air-m4b-rmv-comp-acc (cdr ents) par (put gmap rt ng) (if (null prev) (cons rt roots) roots)))))
+
+;; Emit weighted LPT items for each connected component (splitting any `> 128`-def component into plain non-rmv items).
+(def- xa-air-m4b-rmv-comp-emit (roots gmap acc has-rmv)
+  (if (null roots) (cons (reverse acc) has-rmv)
+    (let* ((g (get gmap (car roots))) (wt (nth 0 g)) (cnt (nth 1 g)) (ds (reverse (nth 2 g))))
+      (if (fx<= cnt 128)
+        (xa-air-m4b-rmv-comp-emit (cdr roots) gmap (cons (cons wt (cons ds (nth 3 g))) acc) t)
+        (xa-air-m4b-rmv-comp-emit (cdr roots) gmap
+          (xa-air-m4b-rmv-push-plain ds acc) has-rmv)))))
+
+;; Push individual defs `ds` as plain non-`_rmv` weighted LPT items onto `acc`.
+(def- xa-air-m4b-rmv-push-plain (ds acc)
+  (if (null ds) acc
+    (let ((d (car ds)))
+      (xa-air-m4b-rmv-push-plain (cdr ds) (cons (cons (xa-air-def-weight d) (cons (list d) nil)) acc)))))
+
+;; Flatten one LPT bucket of `(defs . allow-or-nil)` items into `(chunk-defs . merged-allow-or-nil)`.
+(def- xa-air-m4b-rmv-flat-one (items d-acc al)
+  (if (null items) (cons (reverse d-acc) al)
+    (let* ((it (car items)) (ial (cdr it))
+           (nal (cond ((null ial) al) ((null al) ial) (t (xa-obj-x64-str-set (map-keys ial) al)))))
+      (xa-air-m4b-rmv-flat-one (cdr items) (xa-rev-prepend (car it) d-acc) nal))))
+
+;; Flatten LPT buckets into `(chunks . allows)` parallel lists.
+(def- xa-air-m4b-rmv-flat-bks (bks c-acc a-acc)
+  (if (null bks) (cons (reverse c-acc) (reverse a-acc))
+    (let ((f (xa-air-m4b-rmv-flat-one (car bks) nil nil)))
+      (xa-air-m4b-rmv-flat-bks (cdr bks) (cons (car f) c-acc) (cons (cdr f) a-acc)))))
+
+;; Collect any `_rmv` worker names mentioned by `top-defs` into `acc` (excluded from chunk `_rmv` promotion).
 (def- xa-air-m4b-top-rmv-excl (top-defs omap acc)
   (if (null top-defs) acc
-    (xa-air-m4b-top-rmv-excl (cdr top-defs) omap (xa-air-m4b-sexp-hit-omap (list (nth 4 (car top-defs))) omap acc))))
+    (xa-air-m4b-top-rmv-excl (cdr top-defs) omap (car (xa-air-m4b-sexp-hit-omap-ord (list (nth 4 (car top-defs))) omap acc nil)))))
 
-;; Collect `_rmv` / `_rmv6` worker names present in `omap` and not excluded by `rmv-excl` (safe to promote in chunk 0).
-(def- xa-air-m4b-rmv-allow-set (keys omap rmv-excl acc)
+;; Filter `omap` down to entries whose target worker is not in `rmv-excl`.
+(def- xa-air-m4b-rmv-allow-omap (keys omap rmv-excl acc)
   (if (null keys) acc
-    (let ((w (get omap (car keys))))
-      (xa-air-m4b-rmv-allow-set (cdr keys) omap rmv-excl
-        (if (and (stringp w) (not (has rmv-excl w))) (put acc w t) acc)))))
+    (let* ((k (car keys)) (w (get omap k)))
+      (xa-air-m4b-rmv-allow-omap (cdr keys) omap rmv-excl
+        (if (and (stringp w) (not (has rmv-excl w))) (put acc k w) acc)))))
 
 ;; Prepare `-O1` parallel fused-chunk metadata on the parent: lower only tiny trap-free leaf defs (with `base-did = 0`)
-;; and co-locate any `_rmv` workers with all of their referencing defs in chunk 0.
-;; Returns `(list u-chunks has-rmv-chunk o1-leaves o1-micro leaf-data rmv-allow)`.
+;; and co-locate each independent `_rmv` connected component across balanced LPT buckets with its own `allow` set.
+;; Returns `(list u-chunks has-rmv-chunks o1-leaves o1-micro leaf-data u-allows)`.
 (def xa-air-m4b-o1-par-prep (cmod0 fn-sigs defs top-defs top-fn pure-clo nchunks)
   (let* ((plan0 (xa-air-m4b-o1-inline-plan cmod0))
          (plan (if (fx= (map-len plan0) 0) plan0 (xa-air-m4b-inline-plan-duals (map-keys plan0) fn-sigs plan0)))
@@ -2385,18 +2441,19 @@
          (rmv-w (xa-air-m4b-rmv-def-workers defs (map)))
          (omap (if (fx= (map-len rmv-w) 0) (map) (xa-air-m4b-rmv-owner-map (map-keys fn-sigs) fn-sigs rmv-w (map))))
          (rmv-excl (if (fx= (map-len omap) 0) (map) (xa-air-m4b-top-rmv-excl top-defs omap (map))))
-         (rmv-allow (if (fx= (map-len omap) 0) (map) (xa-air-m4b-rmv-allow-set (map-keys omap) omap rmv-excl (map))))
-         (sp (if (fx= (map-len rmv-allow) 0) nil (xa-air-m4b-split-rmv-defs defs omap nil nil)))
-         (use-rc (and (not (null sp)) (not (null (car sp))) (fx<= (xa-list-len (car sp)) 128)))
-         (chunks (if use-rc
-                   (let ((rc (if (null (cdr sp)) nil
-                               (xa-air-lpt-partition (xa-air-weight-defs-loop (cdr sp) nil)
-                                 (if (fx> nchunks 1) (fx- nchunks 1) 1)))))
-                     (cons (car sp) rc))
-                   (xa-air-lpt-partition (xa-air-weight-defs-loop defs nil) nchunks))))
-    (list chunks use-rc (nth 0 lres) (nth 1 lres) (nth 2 lres) rmv-allow)))
+         (omap-ok (cond ((fx= (map-len omap) 0) (map)) ((fx= (map-len rmv-excl) 0) omap)
+                        (t (xa-air-m4b-rmv-allow-omap (map-keys omap) omap rmv-excl (map)))))
+         (cr (if (fx= (map-len omap-ok) 0) nil
+               (let* ((sc (xa-air-m4b-rmv-comp-scan defs omap-ok (map) (map) nil nil))
+                      (ga (xa-air-m4b-rmv-comp-acc (nth 0 sc) (nth 2 sc) (map) nil))
+                      (em (xa-air-m4b-rmv-comp-emit (cdr ga) (car ga) nil nil)))
+                 (if (not (cdr em)) nil
+                   (xa-air-m4b-rmv-flat-bks (xa-air-lpt-partition (xa-append-fast (car em) (nth 1 sc)) nchunks) nil nil)))))
+         (use-rc (not (null cr)))
+         (chunks (if use-rc (car cr) (xa-air-lpt-partition (xa-air-weight-defs-loop defs nil) nchunks))))
+    (list chunks use-rc (nth 0 lres) (nth 1 lres) (nth 2 lres) (if use-rc (cdr cr) nil))))
 
-;; Run per-chunk `-O1` bounded trap-free tiny leaf inlining and (on chunk 0) closed-world `_rmv` unboxing in parallel.
+;; Run per-chunk `-O1` bounded trap-free tiny leaf inlining and connected-component closed-world `_rmv` unboxing in parallel.
 (def xa-air-m4b-o1-chunk-opt (hfuncs o1-ctx data-kinds)
   (let* ((leaves (nth 0 o1-ctx)) (micro (nth 1 o1-ctx)) (rmv-p (nth 3 o1-ctx)) (rmv-allow (nth 4 o1-ctx))
          (h1 (if (fx= (map-len leaves) 0) hfuncs

@@ -1314,7 +1314,7 @@
       (let* ((rr (if (null rr-opt) (xa-air-opt-blks-rpo-opt blocks blkidx has-hnd) rr-opt))
              (rpo (car rr))
              (info (xa-air-opt-l-sbpos-prescan-rpo rpo blocks nil nil nil nil nil nil nil)))
-        (if (not (nth 0 info))
+        (if (or (not (nth 0 info)) (xa-air-opt-l-sbpos-skip-fix-p rpo blocks info))
           (cons blocks nil)
           (let ((preds (xa-air-opt-gvn-preds-opt rpo blocks blkidx (map) (or has-hnd has-hcase))))
             (if (null preds)

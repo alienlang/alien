@@ -229,7 +229,7 @@
            (rot (xa-be-x64-loop-layout lc (car ref-m) cold-first (nth 0 pre) (nth 2 pre)))
            ;; Re-collect the referenced labels: the forward pass or duplication can leave a former join label with no
            ;; jump at all, and the liveness pass then drops it so its folds see across.
-           (ref2 (xa-be-x64-collect-ref-lbls (car rot) ref0))
+           (ref2 (xa-be-x64-collect-ref-lbls (car rot) (if (fx= (map-len ref0) 0) (map) (xa-air-copy-to-umap (map-keys ref0) ref0 (map)))))
            (p2 (xa-be-x64-liveness-opt-r3 (car rot) ref2 cold-first call-arity-m
                  (if has-fp-get-p nil safe-slot-min) mv-ret-p))
            (p2o (xa-be-x64-ovf-undo p2 call-arity-m mv-ret-p))
@@ -2564,7 +2564,7 @@
     (t (xa-be-x64-crf-rewrite (cdr xs) saves pro-rev epi-rev pad-traps tail-opt done-pro (cons (car xs) acc)))))
 
 ;; Build a map from label -> remaining instruction tail for O(1) dead-register checks at branch targets.
-(def xa-be-x64-pp-lbl-tails (xs m)
+(def xa-be-x64-pp-lbl-tails (xs (m !map)) -> !map
   (cond
     ((null xs) m)
     ((fx= (car (car xs)) 0) (xa-be-x64-pp-lbl-tails (cdr xs) (put m (nth 1 (car xs)) (cdr xs))))
