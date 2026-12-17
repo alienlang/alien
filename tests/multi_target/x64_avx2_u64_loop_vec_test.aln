@@ -871,6 +871,33 @@
                 (ck ok-mr "x86-64 rotated Mode 4 pipe64 disassembly fired (vmovdqu 0xe/0x2e/0x4e, add $0x200, sub $0x100, vzeroupper)"
                     (if ok-mr "ok" "MISS")))))))
 
+;; Verifies `rt_x64_u8_copy_fast` explicitly exercises its 32-byte AVX2 path (`ALIEN_NO_AVX512=1`) and SSE2 fallback
+;; (`ALIEN_NO_AVX2=1`) on AVX-512 hosts, across all 32 dst alignment residues and -O1/-O2/GC64K modes.
+(def- check-u8-copy-avx2 ((alien str) (comp str) (dir str)) -> i64 (!io !fs-ro !exec)
+  (let* ((src "tests/regress/u8_vec_copy_fast_overlap_oob.aln")
+         (b1 (join-path dir "u8cp_o1"))
+         (b2 (join-path dir "u8cp_o2"))
+         (want "(t t t t t)")
+         (c1 (sh/exec-cmd (list alien "--compiler" comp "-O1" "--file" src "--bin" b1) ""))
+         (c2 (sh/exec-cmd (list alien "--compiler" comp "-O2" "-g" "--file" src "--bin" b2) ""))
+         (r1a (if (fx= (at c1 0) 0) (run-cmd (list "env" "ALIEN_NO_AVX512=1" b1)) (cons nil "no b1")))
+         (r2d (if (fx= (at c2 0) 0) (run-cmd (list b2)) (cons nil "no b2")))
+         (r2a (if (fx= (at c2 0) 0) (run-cmd (list "env" "ALIEN_NO_AVX512=1" b2)) (cons nil "no b2")))
+         (r2ag (if (fx= (at c2 0) 0) (run-cmd (list "env" "ALIEN_NO_AVX512=1" b2 "--gc-size" "65536")) (cons nil "no b2")))
+         (r2s (if (fx= (at c2 0) 0) (run-cmd (list "env" "ALIEN_NO_AVX2=1" b2)) (cons nil "no b2")))
+         (od (sh/which "objdump"))
+         (fns (if (and (fx= (at c2 0) 0) (stringp od) (fx> (len od) 0)) (split-objdump-fns (at (sh/exec-cmd (list od "-d" b2) "") 1)) nil))
+         (cf (fn-chunk fns "rt_x64_u8_copy_fast"))
+         (ok-dis (and (s/contains cf "vmovdqu") (s/contains cf "vzeroupper"))))
+    (fx+ (ck (and (car r1a) (equal (cdr r1a) want) (car r2d) (equal (cdr r2d) want)
+                  (car r2a) (equal (cdr r2a) want) (car r2ag) (equal (cdr r2ag) want)
+                  (car r2s) (equal (cdr r2s) want))
+             "x86-64 rt_x64_u8_copy_fast: -O1/-O2 ALIEN_NO_AVX512=1 (AVX2), GC64K, default, and ALIEN_NO_AVX2=1 (SSE2) parity"
+             (cat (cdr r1a) (cat " / " (cat (cdr r2a) (cat " / " (cdr r2s))))))
+         (if (null fns) (progn (print "[SKIP] rt_x64_u8_copy_fast AVX2 disassembly: objdump not found") 0)
+           (ck ok-dis "x86-64 rt_x64_u8_copy_fast disassembly includes AVX2 vmovdqu + vzeroupper path"
+               (if ok-dis "ok" "MISS"))))))
+
 ;; CLI entrypoint.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((args (cli-args))
@@ -924,7 +951,9 @@
            (f4 (fx+ f3 (check-multi-target alien comp irv src-p dir out1)))
            (f5 (fx+ f4 (check-nv1-pins alien comp dir)))
            (f6 (fx+ f5 (fx+ (fx+ (check-pipe-pins alien comp dir) (check-pair-dyn-live alien comp dir))
-                            (fx+ (check-lr-escapes comp) (check-lf-rot-and-pre alien comp irv dir))))))
+                            (fx+ (check-lr-escapes comp)
+                                 (fx+ (check-lf-rot-and-pre alien comp irv dir)
+                                      (check-u8-copy-avx2 alien comp dir)))))))
       (if own (sh/rm-rf dir) nil)
       (if (fx= f6 0)
         (progn (print "[OK] x64_avx2_u64_loop_vec_test: ALL PASSED") 0)
