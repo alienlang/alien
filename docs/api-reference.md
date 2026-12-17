@@ -250,7 +250,7 @@ These **12** 1-token defaults are statically specialized when operand types are 
   - **Signature:** `(has m key)`
   - **Cap:** `pure`
   - **Supported Types & Behavior:** HAMT map membership test returning `t` or `nil`, even when the stored value is `nil`.
-- **[`del`](../src/xa_air_rt_w1_data_hamt_b.aln#L335):**
+- **[`del`](../src/xa_air_rt_w1_data_hamt_b.aln#L332):**
   - **Signature:** `(del m key)`
   - **Cap:** `pure`
   - **Supported Types & Behavior:** Functional HAMT key removal (in-place FBIP on `!map`).
@@ -606,7 +606,7 @@ Backed by a 32-way Hash Array Mapped Trie with hardware `popcnt` (startup CPUID-
   - **Signature:** `(map-get m key)`
   - **Cap:** `pure`
   - **Description:** HAMT map lookup returning value or `nil` (explicit equivalent of `get`). On a typed `record` with literal key `':k`: required key yields `T`, optional key yields `(? T)` (or `T` after `(has r ':k)` narrowing), unknown key on a rigid record is a static error.
-- **[`map-put`](../src/xa_air_rt_w1_data_hamt_b.aln#L84):**
+- **[`map-put`](../src/xa_air_rt_w1_data_hamt_b.aln#L83):**
   - **Signature:** `(map-put m key val)`
   - **Cap:** `pure`
   - **Description:** Functional HAMT insert/update (in-place FBIP via `rt_fbip_map_put` on `(!map K V)` and `(!record ...)`). On a rigid `record`, `val` must satisfy the declared field type (unknown keys are rejected); on a literal record, functionally extends or replaces the field.
@@ -614,7 +614,7 @@ Backed by a 32-way Hash Array Mapped Trie with hardware `popcnt` (startup CPUID-
   - **Signature:** `(map-has m key)`
   - **Cap:** `pure`
   - **Description:** HAMT membership test returning `t` or `nil`, even when the stored value is `nil` (explicit equivalent of `has`). On a local record binder `r`, `(has r ':k)` narrows an optional key `:k` to required in the true branch.
-- **[`map-del`](../src/xa_air_rt_w1_data_hamt_b.aln#L335):**
+- **[`map-del`](../src/xa_air_rt_w1_data_hamt_b.aln#L332):**
   - **Signature:** `(map-del m key)`
   - **Cap:** `pure`
   - **Description:** Functional HAMT key removal (explicit equivalent of `del`). Always lowers to persistent `rt_b_map_del` (no FBIP delete routine); on `(!record ...)` or `(!map K V)` it transfers ownership of the unique handle. On a rigid `record`, deleting a required or undeclared key is a static error while deleting an optional key preserves the record type.
@@ -622,19 +622,19 @@ Backed by a 32-way Hash Array Mapped Trie with hardware `popcnt` (startup CPUID-
   - **Signature:** `(map-len m)`
   - **Cap:** `pure`
   - **Description:** Number of entries in HAMT map `m` (`i64` on records too; explicit equivalent of `len`).
-- **[`map-keys`](../src/xa_air_rt_w1_data_hamt_b.aln#L485):**
+- **[`map-keys`](../src/xa_air_rt_w1_data_hamt_b.aln#L475):**
   - **Signature:** `(map-keys m)`
   - **Cap:** `pure`
   - **Description:** Return all keys in **canonical deterministic order** (`O(n log n)` via [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1552); 4 fuel/key in sandbox). On a closed rigid `record`, typed as `(list (or ':k1 ...))` (usable in exhaustive `case`); on an open record, `(list any)`. See [Canonical `map-keys` Order](language-guide.md#canonical-map-keys-order).
-- **[`map-fold`](../src/xa_air_rt_w1_data_hamt_b.aln#L644):**
+- **[`map-fold`](../src/xa_air_rt_w1_data_hamt_b.aln#L634):**
   - **Signature:** `(map-fold fn init m)`
   - **Cap:** `pure` (or `fn`'s effects)
   - **Description:** Unordered zero-allocation HAMT traversal calling `(fn acc k v)` from `init` (1 fuel/slot in sandbox; joins `init` and `fn` result types while preserving effect/newtype obligations). Traversal order is process-dependent (use [`map-keys`](language-guide.md#canonical-map-keys-order) for deterministic order); `alien-lean` and `alien-verify` fail closed on it.
-- **[`map-from-pairs`](../src/xa_air_rt_w1_data_hamt_b.aln#L511):**
+- **[`map-from-pairs`](../src/xa_air_rt_w1_data_hamt_b.aln#L501):**
   - **Signature:** `(map-from-pairs ps)`
   - **Cap:** `pure`
   - **Description:** Build a map from a list of `(k . v)` pairs (last duplicate key wins).
-- **[`map-merge`](../src/xa_air_rt_w1_data_hamt_b.aln#L546):**
+- **[`map-merge`](../src/xa_air_rt_w1_data_hamt_b.aln#L536):**
   - **Signature:** `(map-merge m1 m2)`
   - **Cap:** `pure`
   - **Description:** Merge two maps (right operand `m2` wins on key collisions). On two closed records, computes the merged field map (required `m2` keys override; optional `m2` keys join field types and remain required if required in `m1`).
@@ -793,19 +793,19 @@ All packed SIMD vectors support `len`, `at`, and `put` (with guarded [`rt_fbip_*
 
 **Scalar `f64` (`12`)**:
 
-- **[`f64`](../src/xa_air_rt_w1_num.aln#L1204):**
+- **[`f64`](../src/xa_air_rt_w1_num.aln#L1214):**
   - **Signature:** `(f64 x)`
   - **Cap:** `pure`
-  - **Description:** Convert integer, `f64`, or decimal string (`"1.5"`, `"inf"`, `"-inf"`, `"nan"`) to `f64`. Correctly rounded nearest ties-to-even via the native fast path / Eisel-Lemire / exact BigInt fallback ([`rt_f64_parse_exact`](../src/xa_air_rt_w1_num.aln#L1489)).
-- **[`f64->int`](../src/xa_air_rt_w1_num.aln#L1190):**
+  - **Description:** Convert integer, `f64`, or decimal string (`"1.5"`, `"inf"`, `"-inf"`, `"nan"`) to `f64`. Correctly rounded nearest ties-to-even via the native fast path / Eisel-Lemire / exact BigInt fallback ([`rt_f64_parse_exact`](../src/xa_air_rt_w1_num.aln#L1499)).
+- **[`f64->int`](../src/xa_air_rt_w1_num.aln#L1200):**
   - **Signature:** `(f64->int x)`
   - **Cap:** `pure`
   - **Description:** Convert `f64` to exact integer (truncation toward zero).
-- **[`f64->str`](../src/xa_air_rt_w1_num.aln#L1369):**
+- **[`f64->str`](../src/xa_air_rt_w1_num.aln#L1379):**
   - **Signature:** `(f64->str x)`
   - **Cap:** `pure`
-  - **Description:** Shortest round-trippable decimal via native allocation-free Ryu ([`rt_ryu`](../src/xa_air_rt_w1_num.aln#L1012)).
-- **[`f64p`](../src/xa_air_rt_w1_num.aln#L1182):**
+  - **Description:** Shortest round-trippable decimal via native allocation-free Ryu ([`rt_ryu`](../src/xa_air_rt_w1_num.aln#L1022)).
+- **[`f64p`](../src/xa_air_rt_w1_num.aln#L1192):**
   - **Signature:** `(f64p x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is an `f64`.
@@ -825,19 +825,19 @@ All packed SIMD vectors support `len`, `at`, and `put` (with guarded [`rt_fbip_*
   - **Signature:** `(f64/ a b)`
   - **Cap:** `pure`
   - **Description:** IEEE-754 division.
-- **[`f64sqrt`](../src/xa_air_rt_w1_num.aln#L1186):**
+- **[`f64sqrt`](../src/xa_air_rt_w1_num.aln#L1196):**
   - **Signature:** `(f64sqrt x)`
   - **Cap:** `pure`
   - **Description:** IEEE-754 square root (`sqrtsd` on x86-64, `fsqrt` on AArch64, `f64.sqrt` on Wasm32).
-- **[`f64-floor`](../src/xa_air_rt_w1_num.aln#L1187):**
+- **[`f64-floor`](../src/xa_air_rt_w1_num.aln#L1197):**
   - **Signature:** `(f64-floor x)`
   - **Cap:** `pure`
   - **Description:** IEEE-754 round toward negative infinity (CPUID-gated SSE4.1 `roundsd` imm `0x09` with bit-exact SSE2 fallback on x86-64, overridable via `ALIEN_NO_SSE41=1`; `frintm` on AArch64; `f64.floor` on Wasm32). Preserves `-0.0`, infinities, and integer values; quiets signaling NaNs per IEEE-754.
-- **[`f64-ceil`](../src/xa_air_rt_w1_num.aln#L1188):**
+- **[`f64-ceil`](../src/xa_air_rt_w1_num.aln#L1198):**
   - **Signature:** `(f64-ceil x)`
   - **Cap:** `pure`
   - **Description:** IEEE-754 round toward positive infinity (CPUID-gated SSE4.1 `roundsd` imm `0x0A` with bit-exact SSE2 fallback on x86-64, overridable via `ALIEN_NO_SSE41=1`; `frintp` on AArch64; `f64.ceil` on Wasm32). Preserves `-0.0`, infinities, and integer values; quiets signaling NaNs per IEEE-754.
-- **[`f64-trunc`](../src/xa_air_rt_w1_num.aln#L1189):**
+- **[`f64-trunc`](../src/xa_air_rt_w1_num.aln#L1199):**
   - **Signature:** `(f64-trunc x)`
   - **Cap:** `pure`
   - **Description:** IEEE-754 round toward zero (CPUID-gated SSE4.1 `roundsd` imm `0x0B` with bit-exact SSE2 fallback on x86-64, overridable via `ALIEN_NO_SSE41=1`; `frintz` on AArch64; `f64.trunc` on Wasm32). Preserves `-0.0`, infinities, and integer values; quiets signaling NaNs per IEEE-754.
@@ -997,11 +997,11 @@ Per-thread, GC-rooted opaque handle table (62 slots per thread context, 48-bit p
 - **Errors:** `f64->bits` raises `expected an f64 value, got <type>` on non-floats; `bits->f64` raises `Expected integer` on non-integers and `bits->f64 expects an integer from 0 to 18446744073709551615` outside `[0, 2^64 - 1]`.
 - **Inline codegen & proof status:** `-O1`/`-O2` lower both inline (x86-64 `movq`, AArch64 `fmov`), calling runtime only to box BigInts `>= 2^60` and feeding `bits->f64` unboxed to float ops ([`bench/f64_bits_bench.aln`](../bench/f64_bits_bench.aln)). `alien-lean` and `alien-verify` currently reject both.
 
-- **[`f64->bits`](../src/xa_air_rt_w1_num.aln#L1765):**
+- **[`f64->bits`](../src/xa_air_rt_w1_num.aln#L1775):**
   - **Signature:** `(f64->bits x)`
   - **Cap:** `pure`
   - **Description:** The unsigned IEEE-754 bit pattern of the `f64` `x`, in `[0, 2^64)`.
-- **[`bits->f64`](../src/xa_air_rt_w1_num.aln#L1772):**
+- **[`bits->f64`](../src/xa_air_rt_w1_num.aln#L1782):**
   - **Signature:** `(bits->f64 u)`
   - **Cap:** `pure`
   - **Description:** The `f64` whose IEEE-754 bit pattern is the exact integer `u`, `0 <= u <= 2^64 - 1`.
