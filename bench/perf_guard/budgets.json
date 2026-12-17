@@ -51,6 +51,7 @@
     "bench/perf_guard/awfy/Richards.aln": "d36f8b88fd9bb7df3ac2ba682bd8c9fcdb0706015c7ac24b461b53e5a506b47c",
     "bench/perf_guard/awfy/Sieve.aln": "011aa6a3c3587721ce910419cf50f0bb616e0aaf8eb3c59f84f11f772d2b4b3b",
     "bench/perf_guard/awfy/Storage.aln": "c87df615f3976450787b672123849bf95cd0894eff86ec65d754baadf5134ae8",
+    "bench/perf_guard/awfy/StorageArena.aln": "d353fae7caf8ae74f75e080f4e47247fc0b17f5abe918e4f7594b8c4403d2af5",
     "bench/perf_guard/awfy/Towers.aln": "9124d550ae65c6ca1bef607e19cb66ff05deb78df680469a8a3779ace84c721e",
     "bench/perf_guard/codecs/gif_only.aln": "7fd69dd953bdf43e16e896c9e403cfdada3b22eae5881190cb8dbcdc078c4f20",
     "bench/perf_guard/codecs/jpeg_only.aln": "2a79d34be97cec09f73f0a1e727d30ccfae457e4bfbb30e9eec0a0b7d60d36e0",
@@ -70,7 +71,7 @@
     "bench/perf_guard/scicomp.aln": "f5b6b3a78188c6eb9d0eafbff1edab347ae3a70ed6818843655c3ef0ee73fd47",
     "examples/hello_pure.aln": "d6273ef5c9a02a75b2a183a1e16376a6f931d3d9b461b8c410500fffca6d98ad",
     "tests/multi_target/fixtures/leaf_cabi/pc.aln": "e76345fb37c48ea624ac1cb915d30a16ad67f908ab20a5f97e098afc8bf94ef3",
-    "tools/scripts/perf_guard/catalog.aln": "7605d79cea3fbe5184a8c1b18a6d3e83615760e44a27e61a494943bae2d75bb5"
+    "tools/scripts/perf_guard/catalog.aln": "bd897b96e677528fe3637d0261c07f2bfd7617030951e485568411a00fdfff37"
   },
   "debts": [],
   "raises": [
@@ -580,6 +581,15 @@
   },
   "profiles": [
     {
+      "host": "x86_64 | Intel(R) Xeon(R) Platinum 8339HC CPU @ 1.80GHz | avx2,avx512f,avx512vl,bmi2,fma,pclmulqdq,aes,ssse3,sse4_2",
+      "metrics": {
+        "runtime.awfy_storage_arena.branch_misses": 11593450,
+        "runtime.awfy_storage_arena.branches": 280902635,
+        "runtime.awfy_storage_arena.cycles": 754163355,
+        "runtime.awfy_storage_arena.insns": 1691701762
+      }
+    },
+    {
       "host": "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2",
       "metrics": {
         "compile.app_aliendb_a64.branch_misses": 103176637,
@@ -1013,6 +1023,11 @@
         "runtime.awfy_storage.cycles": 447550122,
         "runtime.awfy_storage.insns": 1952430621,
         "runtime.awfy_storage.median_us": 21186,
+        "runtime.awfy_storage_arena.branch_misses": 25099,
+        "runtime.awfy_storage_arena.branches": 281896031,
+        "runtime.awfy_storage_arena.cycles": 314457689,
+        "runtime.awfy_storage_arena.insns": 1696707347,
+        "runtime.awfy_storage_arena.median_us": 13513,
         "runtime.awfy_towers.branch_misses": 113423,
         "runtime.awfy_towers.branches": 280616350,
         "runtime.awfy_towers.cycles": 252803687,
