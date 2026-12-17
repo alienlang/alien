@@ -588,7 +588,8 @@
       (equal hn "let*") (equal hn "par-let") (equal hn "mv-let") (equal hn "bind")
       (equal hn "lambda") (equal hn "progn") (equal hn "and") (equal hn "or")
       (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local")
-      (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "newtype") (equal hn "module")
+      (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "newtype")
+      (equal hn "macros/newtype") (equal hn "module")
       (equal hn "trait") (equal hn "impl")
       (equal hn "import") (equal hn "export") (equal hn "extern-c") (equal hn "export-c")
       (equal hn "ffi-callback") (equal hn "c-fn")
@@ -1616,12 +1617,32 @@
            (it (xaf-mk-item triv nd eol)))
       (xaf-pairs-to-step-items (cdr pairs) lead-cmts tail-eol nil (cons it acc)))))
 
-;; Walk bindings backwards from body to find longest sound thread-last suffix.
+;; Collect all evaluated (qq=0) symbol names in CST nodes on `stk` into HAMT set `acc`.
+(def- xaf-collect-eval-syms-loop (stk (acc map)) -> map
+  (if (null stk)
+    acc
+    (let* ((ent (car stk))
+           (nd (car ent))
+           (qq (cdr ent))
+           (rem (cdr stk)))
+      (if (eq (at nd 0) 'atom)
+        (xaf-collect-eval-syms-loop rem
+          (if (and (fx= qq 0) (xaf-is-sym-node nd)) (put acc (at nd 2) t) acc))
+        (xaf-collect-eval-syms-loop (xaf-mentions-push-children nd qq rem) acc)))))
+
+;; Collect evaluated symbol names across a CST item list into HAMT set `acc`.
+(def- xaf-items-collect-syms ((items (list vec)) (acc map)) -> map
+  (if (null items)
+    acc
+    (xaf-collect-eval-syms-loop (xaf-push-item-nodes-qq items 0 nil) acc)))
+
+;; Walk bindings backwards from body to find longest sound thread-last suffix in O(N) time.
 ;; rbitems: reversed list of binding items (b_N, b_{N-1}, ...)
-;; cur-step-items: accumulated step items (in forward order)
+;; cur-step-items: accumulated step items (in forward order; guaranteed user-macro-free by xaf-match-thread-step/body)
+;; seen-syms: HAMT set of evaluated symbols occurring in cur-step-items
 ;; absorbed: number of bindings absorbed so far
 ;; Returns (values prefix-bitems-rev init-item steps-items absorbed-cnt)
-(def xaf-thread-suffix-loop (rbitems cur-var cur-step-items absorbed allow-unwrap bound)
+(def xaf-thread-suffix-loop (rbitems cur-var cur-step-items absorbed allow-unwrap bound seen-syms)
   (if (null rbitems)
     (values nil nil cur-step-items absorbed)
     (let* ((bi (car rbitems))
@@ -1653,13 +1674,13 @@
                   (if (or (null ok)
                           ;; prev-var must not be used in any later step unless shadowed by cur-var
                           (and (not (equal prev-var cur-var))
-                               (or (xaf-items-mention-sym steps-post prev-var)
-                                   (xaf-items-have-user-mac-call-p steps-post bound))))
+                               (has seen-syms prev-var)))
                     (values rem-rb (xaf-prepend-triv-to-item b-pre rhs-it) steps-post (fx+ absorbed 1))
                     (let* ((lead (xaf-append b-pre (xaf-strip-blank-triv (xaf-item-triv rhs-it) nil)))
-                           (new-its (xaf-pairs-to-step-items st-pairs lead (xaf-item-eol rhs-it) t nil)))
+                           (new-its (xaf-pairs-to-step-items st-pairs lead (xaf-item-eol rhs-it) t nil))
+                           (seen2 (xaf-items-collect-syms new-its seen-syms)))
                       (xaf-thread-suffix-loop rem-rb prev-var (xaf-append new-its steps-post)
-                        (fx+ absorbed 1) allow-unwrap bound))))))))))))
+                        (fx+ absorbed 1) allow-unwrap bound seen2))))))))))))
 
 ;; Return the peelable leaf symbol key if an initial call peels safely to a non-unique symbol
 ;; without reordering side effects, borrows, or comments; otherwise nil.
@@ -1797,7 +1818,8 @@
                                       (cons (xaf-prepend-triv-to-item b-after (car first-steps0)) (cdr first-steps0))
                                       first-steps0)))
                   (bind (rem-rb init-it steps absorbed)
-                    (xaf-thread-suffix-loop rbitems last-var first-steps 0 allow-unwrap bound)
+                    (xaf-thread-suffix-loop rbitems last-var first-steps 0 allow-unwrap bound
+                      (xaf-items-collect-syms first-steps (map)))
                     (if (fx< absorbed 2)
                       (values nil nil)
                       (let* ((hd-cmts (xaf-append (xaf-item-extra-cmts hd-it)
