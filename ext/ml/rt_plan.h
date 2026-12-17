@@ -1503,6 +1503,7 @@ static bool rt_plan_exec_alloc(RtState *st, const RtPlanOp *op, uint64_t *out_h,
     RtSlot *s = &st->slots[slot];
     if (zero_init && st->is_cuda && s->nbytes > 0 &&
         st->cu.cuMemsetD8Async(s->dev_ptr, 0, s->nbytes, st->cu.stream) != CUDA_SUCCESS) {
+        if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
         rt_free_slot_idx(st, slot);
         *out_h = 0;
         strcpy(errcode, "ERR_CUDA");
@@ -3331,6 +3332,9 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
         /* CR1-W2 end */
     }
     free(copy);
+    /* Reject POP_ALLOC ZERO_ONCE plan outputs before any rt_cuda_kernel_prepare_smem
+     * call so pure plan validation failures leave no driver side effects (a later driver
+     * refusal of cuFuncSetAttribute can still leave earlier kernels configured). */
     for (uint64_t i = 0; i < k; ++i) {
         if (ops[i].kind == POP_ALLOC && ops[i].dims[1] == 2) {
             if (is_out[i]) {
@@ -3342,6 +3346,8 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
             }
             if (ops[i].dscratch) pl->has_zero_once = true;
         }
+    }
+    for (uint64_t i = 0; i < k; ++i) {
         if (ops[i].kind == POP_KERNEL_LAUNCH && ops[i].klaunch && ops[i].klaunch->smem_bytes > 0u) {
             errcode[0] = '\0';
             errbuf[0] = '\0';
@@ -5089,12 +5095,20 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
      * regrow or dirty the plan scratch it replays against. */
     bool cg_alias = st->is_cuda && st->cu.loaded && !st->cu.is_capturing && pl->cgraph_enable &&
                     rt_plan_input_aliases_update(st, pl, in_slots, (int)ni);
-    if (cg_alias) rt_plan_cg_destroy(st, pl);
+    if (cg_alias && !rt_plan_cg_destroy(st, pl)) {
+        rt_plan_reply_err(fd, req_id, pl->n_ops, "ERR_SESSION_POISONED",
+                          "join before aliased plan teardown failed");
+        return;
+    }
     /* CR3-W1: bound-input move bookkeeping runs on signature hits and misses alike. A capture forced
      * by the bind policy (a bound input moved while the signature still matched, or a pending bind)
      * is counted in cg_bind_captures, apart from first-run and signature-change captures. */
     bool cg_dirty_zo = rt_plan_has_dirty_zero_once(pl);
-    if (cg_dirty_zo && !st->cu.is_capturing && pl->cg_captured) rt_plan_cg_destroy(st, pl);
+    if (cg_dirty_zo && !st->cu.is_capturing && pl->cg_captured && !rt_plan_cg_destroy(st, pl)) {
+        rt_plan_reply_err(fd, req_id, pl->n_ops, "ERR_SESSION_POISONED",
+                          "join before dirty ZERO_ONCE reset failed");
+        return;
+    }
     bool cg_elig = st->is_cuda && st->cu.loaded && !st->cu.is_capturing && pl->cgraph_enable &&
                    st->plan_cgraph_mode >= 0 && !cg_alias && !cg_dirty_zo;
     bool cg_sig = cg_elig && rt_plan_cg_sig_match(st, pl, in_slots, (int)ni);
@@ -5259,7 +5273,11 @@ cg_replay_fail:
          * allocate persistent per-input buffers BEFORE the warm-up so warmup's
          * freed output buffers land in st->cu_pool AFTER cg_in_bufs are reserved
          * (otherwise the warmup pool entries would be consumed by cg_in_bufs). */
-        rt_plan_cg_destroy(st, pl);
+        if (!rt_plan_cg_destroy(st, pl)) {
+            rt_plan_reply_err(fd, req_id, pl->n_ops, "ERR_SESSION_POISONED",
+                              "join before plan recapture failed");
+            return;
+        }
         bool prep_ok = true;
         /* CR3-W1: staged inputs get a plan-owned copy, bound inputs keep the caller address. */
         for (int i = 0; i < (int)ni && prep_ok; ++i)
@@ -5296,7 +5314,11 @@ cg_replay_fail:
                  * pool receives the full simultaneous live-buffer footprint. */
             }
             st->plan_warmup_dry = false;
-            if (warm_ok && rt_cuda_sync(st) != CUDA_SUCCESS) warm_ok = false;
+            /* Always drain the stream before freeing warm-up buffers (prevents GPU UAF on mid-warmup error). */
+            if (rt_cuda_sync(st) != CUDA_SUCCESS) {
+                st->poisoned = true;
+                warm_ok = false;
+            }
             /* Free ALL warm-up outputs into st->cu_pool AFTER sync so capture
              * finds buffers of every simultaneously-live size it will request.
              * CR5-W1: the pool admits every one of them (rt_plan_warmup_pool_limit). */
@@ -5343,6 +5365,11 @@ cg_replay_fail:
             pl->cg_disabled = true;
             do_capture = false;
             cg_in_slot_ptrs_for_exec = NULL;
+            if (st->poisoned) {
+                rt_plan_reply_err(fd, req_id, pl->n_ops, "ERR_SESSION_POISONED",
+                                  "CUDA stream fault during plan capture prep");
+                return;
+            }
         }
     }
 
