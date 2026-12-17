@@ -1954,7 +1954,7 @@
                   (f (+ (+ (run1 node-st "node") (run1 bun-st "bun")) f-e2e))
                   (eng-label (cond ((and has-node has-bun) "node+bun") (has-node "node") (t "bun"))))
              (if (= f 0)
-               (progn (print (cat "[PASS] ext/media_mobile/web SDK (decode+full, 0 imports, 21/27 exports, raw+bridge) on " eng-label)) (list 0 1))
+               (progn (print (cat "[PASS] ext/media_mobile/web SDK (decode+full, 0 imports, 22/28 exports, raw+bridge) on " eng-label)) (list 0 1))
                (list f 0)))))))))
 
 ;; Entry point.

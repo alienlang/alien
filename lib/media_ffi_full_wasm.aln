@@ -1,5 +1,5 @@
 ;;; lib/media_ffi_full_wasm.aln -- Zero-import Wasm32 full FFI entrypoint for ext/media_mobile/ (Wave 12).
-;;; Compiles with --target wasm32-web --lib --strict-types --strict-c-abi (ZERO extern-c imports, 25 exact exports).
+;;; Compiles with --target wasm32-web --lib --strict-types --strict-c-abi (ZERO extern-c imports, 28 exact exports).
 ;;; Includes decode, EXIF, encode (PNG, WebP-LL, WebP-VP8, JPEG), NV21 camera grading, probe, decode-region, and extract-meta.
 
 (import result :as res)
@@ -667,25 +667,25 @@
                                  out-ptr ocap out-meta8-ptr "amm: decoded thumbnail exceeds out_cap")))))))))
 
 (export-c "amm_profile_level" amm-profile-level () -> i64)
-(export-c "amm_wasm_exif_orient" amm-wasm-exif-orient ((in-ptr c-ptr) (in-len i64)) -> i64)
+(export-c "amm_wasm_exif_orient" amm-wasm-exif-orient ((in-ptr c-ptr) (in-len i64)) -> i64 :on-error 0)
 (export-c "amm_wasm_decode" amm-wasm-decode
           ((in-ptr c-ptr) (in-len i64) (limits-ptr c-ptr)
-           (out-ptr c-ptr) (out-cap i64) (meta-ptr c-ptr)) -> i64)
+           (out-ptr c-ptr) (out-cap i64) (meta-ptr c-ptr)) -> i64 :on-error 0)
 (export-c "amm_wasm_encode" amm-wasm-encode
           ((pix-ptr c-ptr) (pix-len i64) (w i64) (h i64) (pix-fmt i64) (dst-fmt i64)
-           (quality i64) (limits-ptr c-ptr) (out-ptr c-ptr) (out-cap i64) (meta-ptr c-ptr)) -> i64)
+           (quality i64) (limits-ptr c-ptr) (out-ptr c-ptr) (out-cap i64) (meta-ptr c-ptr)) -> i64 :on-error 0)
 (export-c "amm_wasm_camera_grade" amm-wasm-camera-grade
           ((nv21-ptr c-ptr) (nv21-len i64) (src-w i64) (src-h i64) (y-stride i64) (uv-stride i64)
-           (dst-w i64) (dst-h i64) (preset-id i64) (frame-seed i64) (out-ptr c-ptr) (out-cap i64)) -> i64)
+           (dst-w i64) (dst-h i64) (preset-id i64) (frame-seed i64) (out-ptr c-ptr) (out-cap i64)) -> i64 :on-error 0)
 (export-c "amm_wasm_probe" amm-wasm-probe
-          ((in-ptr c-ptr) (in-len i64) (out-meta8-ptr c-ptr)) -> i64)
+          ((in-ptr c-ptr) (in-len i64) (out-meta8-ptr c-ptr)) -> i64 :on-error 0)
 (export-c "amm_wasm_decode_region" amm-wasm-decode-region
           ((in-ptr c-ptr) (in-len i64) (rx i64) (ry i64) (rw i64) (rh i64)
-           (out-ptr c-ptr) (out-cap i64) (out-meta8-ptr c-ptr)) -> i64)
+           (out-ptr c-ptr) (out-cap i64) (out-meta8-ptr c-ptr)) -> i64 :on-error 0)
 (export-c "amm_wasm_extract_meta" amm-wasm-extract-meta
-          ((in-ptr c-ptr) (in-len i64) (out-ptr c-ptr) (out-cap i64) (out-lens4-ptr c-ptr)) -> i64)
+          ((in-ptr c-ptr) (in-len i64) (out-ptr c-ptr) (out-cap i64) (out-lens4-ptr c-ptr)) -> i64 :on-error 0)
 (export-c "amm_wasm_decode_thumbnail" amm-wasm-decode-thumbnail
           ((in-ptr c-ptr) (in-len i64) (max-w i64) (max-h i64) (flags i64)
-           (out-ptr c-ptr) (out-cap i64) (out-meta8-ptr c-ptr)) -> i64)
+           (out-ptr c-ptr) (out-cap i64) (out-meta8-ptr c-ptr)) -> i64 :on-error 0)
 (export-c "amm_wasm_last_error_len" amm-wasm-last-error-len () -> i64)
-(export-c "amm_wasm_last_error_copy" amm-wasm-last-error-copy ((dst-ptr c-ptr) (dst-cap i64)) -> i64)
+(export-c "amm_wasm_last_error_copy" amm-wasm-last-error-copy ((dst-ptr c-ptr) (dst-cap i64)) -> i64 :on-error 0)
