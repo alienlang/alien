@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Direct host macro evaluator must recognize `(list-of . T)` descriptors from typed helpers when joining with `list`.
+(def- mk-xss () -> (list (list i64)) '((1)))
+
+;; Helper joining `list` with a helper-returned nested typed list in a dead branch.
+(def- bad ((b bool) (l list)) -> i64
+  (if (fx= (len l) 999) (fx+ (if b l (mk-xss)) 1) 0))
+
+;; Macro invoking `bad`.
+(defmacro m () (list 'quote (bad t nil)))
+
+;; Entry point.
+(def main () (m))

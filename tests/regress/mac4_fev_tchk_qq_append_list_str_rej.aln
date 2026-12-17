@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Direct host macro evaluator must type plain quasiquote `__xa_b_append` as `qlist` (not `any`) so `(list str)` rejects it.
+(def- bad ((x i64)) -> (list str)
+  (if (fx= x 999) `(,x 1) '("a")))
+
+;; Macro invoking `bad`.
+(defmacro m () (list 'quote (bad 1)))
+
+;; Entry point.
+(def main () (m))

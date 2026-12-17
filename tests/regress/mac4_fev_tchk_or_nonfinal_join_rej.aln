@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Direct host macro evaluator must accumulate non-final operand types in streaming `(or ...)` checking.
+(def- hl ((ys list)) -> i64 (len ys))
+
+;; Helper passing `(or x nil)` to a list-taking helper in a dead branch.
+(def- bad ((xs (list i64)) (x i64)) -> i64
+  (if (fx= (len xs) 999) (hl (or x nil)) 0))
+
+;; Macro invoking `bad`.
+(defmacro m () (bad nil 1))
+
+;; Entry point.
+(def main () (m))
