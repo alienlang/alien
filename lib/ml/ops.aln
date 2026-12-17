@@ -10,6 +10,8 @@
   (import ml.shape :as sh)
   (import ml.tensor :as ten)
   (import ml.shape_fast :as shf)
+  (import ml.ops_cpu_fuse :as ocf)
+  (import ml.tensor_pr1_kernels :as p1k)
   (export t-neg t-abs t-exp t-log t-sqrt t-rsqrt t-tanh t-sigmoid
           t-relu t-silu t-gelu t-sin t-cos t-cast
           t-add t-sub t-mul t-div t-pow t-max t-min
@@ -31,7 +33,7 @@
           ;; CR1-W3 end
           t-cross-entropy t-rope t-rope-offset t-rope-pair-offset t-rope-interleaved
           t-mask-causal-scores t-causal-sdpa t-sdpa t-decode-attention
-          t-pad-1d t-pad-2d t-conv1d t-conv2d t-conv-transpose2d
+          t-pad-1d t-pad-2d t-conv1d t-conv2d t-conv-transpose2d t-istft expand-conv-op expand-conv-with
           t-gelu-tanh-cached t-decode-attention-cached
           CpuFusion make-cpufusion tensor-cpu-fusion cpufusion-verb cpufusion-inputs cpufusion-args with-cpu-fusion)
 
@@ -45,6 +47,10 @@
         (let ((hint (at n 4)))
           (if (cpufusion-p hint) hint nil))
         nil)))
+
+  ;; Attaches a CpuFusion annotation from a (verb inputs args) spec when non-nil.
+  (def- apply-cpu-fuse-spec ((x ten/Tensor) (spec any)) -> ten/Tensor
+    (if (null spec) x (with-cpu-fusion x (car spec) (cadr spec) (car (cddr spec)))))
 
   ;; Annotates a validated primitive graph without changing its portable content address.
   ;; Callers must establish that the opcode implements the supplied expression.
@@ -76,27 +82,19 @@
 
   ;; Appends two integer lists preserving order.
   (def- append-i64 ((xs (list i64)) (ys (list i64))) -> (list i64)
-    (if (null xs)
-      ys
-      (cons (car xs) (append-i64 (cdr xs) ys))))
+    (if (null xs) ys (cons (car xs) (append-i64 (cdr xs) ys))))
 
   ;; Replaces the element at index idx in a list of i64 with val.
   (def- set-nth-i64 ((xs (list i64)) (idx i64) (val i64)) -> (list i64)
-    (if (fx= idx 0)
-      (cons val (cdr xs))
-      (cons (car xs) (set-nth-i64 (cdr xs) (fx- idx 1) val))))
+    (if (fx= idx 0) (cons val (cdr xs)) (cons (car xs) (set-nth-i64 (cdr xs) (fx- idx 1) val))))
 
   ;; Returns the first k elements of a list of i64.
   (def- take-i64 ((xs (list i64)) (k i64)) -> (list i64)
-    (if (or (fx<= k 0) (null xs))
-      '()
-      (cons (car xs) (take-i64 (cdr xs) (fx- k 1)))))
+    (if (or (fx<= k 0) (null xs)) nil (cons (car xs) (take-i64 (cdr xs) (fx- k 1)))))
 
   ;; Builds (0 ... 0 tail-s) of length (length target) for 1D-to-ND right-aligned bias expand.
   (def- bias-expand-strides ((target (list i64)) (tail-s i64)) -> (list i64)
-    (if (null (cdr target))
-      (list tail-s)
-      (cons 0 (bias-expand-strides (cdr target) tail-s))))
+    (if (null (cdr target)) (list tail-s) (cons 0 (bias-expand-strides (cdr target) tail-s))))
 
   ;; Reuses a validated input shape for scalar/equal/1D-bias broadcasts instead of reversing both shapes.
   (def- broadcast-shape ((fn-name str) (a (list i64)) (b (list i64))) -> (list i64)
@@ -1598,8 +1596,9 @@
                     (s (if (eq (ten/tensor-dtype sin) dt) sin (t-cast sin dt)))
                     (oe (t-sub (t-mul even c) (t-mul odd s)))
                     (oo (t-add (t-mul even s) (t-mul odd c)))
-                    (paired (t-concat (list (ten/t-unsqueeze oe rk) (ten/t-unsqueeze oo rk)) rk)))
-               (ten/t-reshape paired sh))))))))
+                    (paired (t-concat (list (ten/t-unsqueeze oe rk) (ten/t-unsqueeze oo rk)) rk))
+                    (out (ten/t-reshape paired sh)))
+               (apply-cpu-fuse-spec out (ocf/rope-interleaved-fuse-spec x c s)))))))))
 
   ;; Returns true iff any dimension in sh is zero.
   (def- shape-has-zero-p ((sh (list i64))) -> bool
@@ -1671,40 +1670,25 @@
                      (scale (f64/ 1.0 (f64sqrt (f64 d))))
                      (kt (ten/t-transpose kw (fx- rk 2) (fx- rk 1)))
                      (raw (t-mul (t-matmul qw kt) (ten/tensor-full '() wdt scale)))
-                     (biased (if (null attn-bias-opt)
-                               raw
-                               (t-add raw (if (eq (ten/tensor-dtype attn-bias-opt) wdt)
-                                            attn-bias-opt
-                                            (t-cast attn-bias-opt wdt)))))
+                     (bias-w
+                       (cond
+                         ((null attn-bias-opt) nil)
+                         ((eq (ten/tensor-dtype attn-bias-opt) wdt)
+                          attn-bias-opt)
+                         (t (t-cast attn-bias-opt wdt))))
+                     (biased (if (null bias-w) raw (t-add raw bias-w)))
                      (masked (if causal-p (t-mask-causal-scores biased sq) biased))
-                     (out-w (if (fx= (ten/tensor-numel masked) 0)
-                              (t-matmul (t-softmax masked -1) vw)
-                              (let* ((neg-inf (ten/tensor-full '() wdt (f64/ -1.0 0.0)))
-                                     (zero (ten/tensor-full '() wdt 0.0))
-                                     (row-max (t-reduce-max masked -1 t))
-                                     (valid-row (t-ne row-max neg-inf))
-                                     (safe-in (t-where valid-row masked zero))
-                                     (probs (t-where valid-row (t-softmax safe-in -1) zero)))
-                                (t-where valid-row (t-matmul probs vw) zero)))))
+                     (out-w0 (if (fx= (ten/tensor-numel masked) 0)
+                               (t-matmul (t-softmax masked -1) vw)
+                               (let* ((neg-inf (ten/tensor-full nil wdt (f64/ -1.0 0.0)))
+                                      (zero (ten/tensor-full nil wdt 0.0))
+                                      (row-max (t-reduce-max masked -1 t))
+                                      (valid-row (t-ne row-max neg-inf))
+                                      (safe-in (t-where valid-row masked zero))
+                                      (probs (t-where valid-row (t-softmax safe-in -1) zero)))
+                                 (t-where valid-row (t-matmul probs vw) zero))))
+                     (out-w (apply-cpu-fuse-spec out-w0 (ocf/sdpa-general-fuse-spec qw kw vw bias-w causal-p scale))))
                 (if (eq wdt dt) out-w (t-cast out-w dt))))))))))
-
-  ;; Builds a descending i64 index list [start, start-1, ..., start-count+1] onto acc.
-  (def- rev-range-i64 ((start i64) (count i64) (acc (list i64))) -> (list i64)
-    (if (fx<= count 0)
-      (reverse acc)
-      (rev-range-i64 (fx- start 1) (fx- count 1) (cons start acc))))
-
-  ;; Builds an ascending i64 index list [i, i+1, ..., lim-1] onto acc.
-  (def- fwd-range-i64 ((i i64) (lim i64) (acc (list i64))) -> (list i64)
-    (if (fx>= i lim)
-      (reverse acc)
-      (fwd-range-i64 (fx+ i 1) lim (cons i acc))))
-
-  ;; Builds a 1D reflect-pad index list [pad-l..1, 0..n-1, n-2..n-1-pad-r].
-  (def- reflect-pad-indices ((n i64) (pad-l i64) (pad-r i64)) -> (list i64)
-    (append-i64 (rev-range-i64 pad-l pad-l nil)
-                (append-i64 (fwd-range-i64 0 n nil)
-                            (rev-range-i64 (fx- n 2) pad-r nil))))
 
   ;; Gathers along the last axis of x using 1D integer index tensor ids (works for any rank >= 1).
   (def- gather-last-axis ((x ten/Tensor) (ids ten/Tensor)) -> ten/Tensor
@@ -1752,34 +1736,26 @@
                           (all (if (fx> pad-l 0)
                                  (cons (ten/tensor-zeros (append-i64 prefix (list pad-l)) dt) parts)
                                  parts)))
-                     (t-concat all (fx- rk 1))))
+                     (apply-cpu-fuse-spec (t-concat all (fx- rk 1)) (ocf/pad-1d-fuse-spec x pad-l pad-r nil))))
                   (t
-                   (gather-last-axis x (ten/tensor-from-i64-list (list out-n)
-                                                                 (reflect-pad-indices n pad-l pad-r)))))))))))))
+                   (apply-cpu-fuse-spec
+                     (gather-last-axis x (ten/tensor-from-i64-list (list out-n) (ocf/reflect-pad-indices n pad-l pad-r)))
+                     (ocf/pad-1d-fuse-spec x pad-l pad-r t))))))))))))
 
   ;; Pads the last two axes (H, W) symmetrically by (pad-h, pad-w) with mode 'constant or 'reflect.
   (def t-pad-2d ((x ten/Tensor) (pad-h i64) (pad-w i64) (mode sym)) -> ten/Tensor
-    (let* ((sh (ten/tensor-shape x))
-           (rk (length sh))
-           (dt (ten/tensor-dtype x)))
+    (let* ((sh (ten/tensor-shape x)) (rk (length sh)) (dt (ten/tensor-dtype x)))
       (cond
         ((fx< rk 2) (error "t-pad-2d: requires rank >= 2"))
         ((or (fx< pad-h 0) (fx< pad-w 0)) (error "t-pad-2d: padding must be non-negative"))
-        ((not (or (eq mode 'constant) (eq mode 'reflect)))
-         (error "t-pad-2d: mode must be 'constant or 'reflect"))
+        ((not (or (eq mode 'constant) (eq mode 'reflect))) (error "t-pad-2d: mode must be 'constant or 'reflect"))
         (t
-         (let* ((h (_cu/nth-i64 sh (fx- rk 2)))
-                (w (_cu/nth-i64 sh (fx- rk 1)))
-                (ph2 (fx+ pad-h pad-h))
-                (pw2 (fx+ pad-w pad-w))
-                (out-h (fx+ h ph2))
-                (out-w (fx+ w pw2)))
+         (let* ((h (_cu/nth-i64 sh (fx- rk 2))) (w (_cu/nth-i64 sh (fx- rk 1)))
+                (ph2 (fx+ pad-h pad-h)) (pw2 (fx+ pad-w pad-w))
+                (out-h (fx+ h ph2)) (out-w (fx+ w pw2)))
            (cond
-             ((or (fx< ph2 0) (fx< pw2 0) (fx< out-h h) (fx< out-w w))
-              (error "t-pad-2d: padded spatial dimensions overflow"))
-             ((and (eq mode 'reflect)
-                   (or (and (fx> pad-h 0) (fx>= pad-h h))
-                       (and (fx> pad-w 0) (fx>= pad-w w))))
+             ((or (fx< ph2 0) (fx< pw2 0) (fx< out-h h) (fx< out-w w)) (error "t-pad-2d: padded spatial dimensions overflow"))
+             ((and (eq mode 'reflect) (or (and (fx> pad-h 0) (fx>= pad-h h)) (and (fx> pad-w 0) (fx>= pad-w w))))
               (error "t-pad-2d: reflect padding must be strictly less than axis length"))
              (t
               (let ((out-sh (append-i64 (take-i64 sh (fx- rk 2)) (list out-h out-w))))
@@ -1787,11 +1763,11 @@
                   ((shape-has-zero-p out-sh) (ten/tensor-zeros out-sh dt))
                   ((and (fx= pad-h 0) (fx= pad-w 0)) x)
                   (t
-                   (let* ((xw (if (fx> pad-w 0) (t-pad-1d x pad-w pad-w mode) x)))
-                     (if (fx= pad-h 0)
-                       xw
-                       (ten/t-transpose (t-pad-1d (ten/t-transpose xw (fx- rk 2) (fx- rk 1)) pad-h pad-h mode)
-                                        (fx- rk 2) (fx- rk 1))))))))))))))
+                   (let* ((xw (if (fx> pad-w 0) (t-pad-1d x pad-w pad-w mode) x))
+                          (out (if (fx= pad-h 0) xw
+                                 (ten/t-transpose (t-pad-1d (ten/t-transpose xw (fx- rk 2) (fx- rk 1)) pad-h pad-h mode)
+                                                  (fx- rk 2) (fx- rk 1)))))
+                     (apply-cpu-fuse-spec out (ocf/pad-2d-fuse-spec x pad-h pad-w (eq mode 'reflect))))))))))))))
 
   ;; Accumulates depthwise stride-1 1D convolution across kernel taps k..ks-1.
   (def- conv1d-dw-loop ((xp ten/Tensor) (w ten/Tensor) (k i64) (ks i64) (lout i64)
@@ -1803,36 +1779,31 @@
              (term (t-mul x-k (ten/t-transpose w-k 0 1))))
         (conv1d-dw-loop xp w (fx+ k 1) ks lout (if (null acc) term (t-add acc term))))))
 
-  ;; Accumulates dense stride-1 1D convolution across kernel taps k..ks-1 via cuBLAS GEMM.
-  (def- conv1d-s1-loop ((xp-t ten/Tensor) (w ten/Tensor) (b i64) (cin i64) (cout i64)
-                        (k i64) (ks i64) (lout i64) (acc (? ten/Tensor))) -> ten/Tensor
-    (if (fx>= k ks)
-      (if (null acc) (error "t-conv1d: empty kernel") acc)
-      (let* ((x-k (ten/t-reshape (ten/t-slice xp-t 1 k (fx+ k lout)) (list (fx* b lout) cin)))
-             (w-k (ten/t-transpose (ten/t-reshape (ten/t-slice w 2 k (fx+ k 1)) (list cout cin)) 0 1))
-             (term (t-matmul x-k w-k)))
-        (conv1d-s1-loop xp-t w b cin cout (fx+ k 1) ks lout (if (null acc) term (t-add acc term))))))
-
-  ;; Builds strided im2col indices [o*stride + k] for 1D convolution output length lout.
-  (def- conv1d-stride-ids ((o i64) (lout i64) (k i64) (ks i64) (stride i64) (acc (list i64))) -> (list i64)
-    (cond
-      ((fx>= o lout) (reverse acc))
-      ((fx>= k ks) (conv1d-stride-ids (fx+ o 1) lout 0 ks stride acc))
-      (t (conv1d-stride-ids o lout (fx+ k 1) ks stride (cons (fx+ (fx* o stride) k) acc)))))
+  ;; Builds the primitive Conv1d graph (shared by eager pure/symbolic paths and unfused/CUDA/AD expansion).
+  (def- conv1d-prim ((x ten/Tensor) (w ten/Tensor) (b-opt (? ten/Tensor)) (bsz i64) (cin i64) (cout i64)
+                     (ks i64) (lout i64) (stride i64) (padding i64) (groups i64) (dt sym)) -> ten/Tensor
+    (let* ((acc-f64 (or (eq dt 'f16) (eq dt 'bf16)))
+           (xc (if acc-f64 (t-cast x 'f64) x)) (wc (if acc-f64 (t-cast w 'f64) w))
+           (bc (if (and acc-f64 (not (null b-opt))) (t-cast b-opt 'f64) b-opt))
+           (xp (if (fx> padding 0) (t-pad-1d xc padding padding 'constant) xc))
+           (y0 (if (and (fx= groups cin) (fx= cout cin) (fx= stride 1))
+                 (conv1d-dw-loop xp wc 0 ks lout nil)
+                 (let* ((ids (ten/tensor-from-i64-list (list (fx* lout ks)) (ocf/conv1d-stride-ids 0 lout 0 ks stride nil)))
+                        (g4 (ten/t-reshape (gather-last-axis xp ids) (list bsz cin lout ks)))
+                        (cols (ten/t-reshape (ten/t-permute g4 (list 0 2 1 3)) (list (fx* bsz lout) (fx* cin ks))))
+                        (wt (ten/t-transpose (ten/t-reshape wc (list cout (fx* cin ks))) 0 1)))
+                   (ten/t-transpose (ten/t-reshape (t-matmul cols wt) (list bsz lout cout)) 1 2))))
+           (yb (if (null bc) y0 (t-add y0 (ten/t-reshape bc (list 1 cout 1))))))
+      (if acc-f64 (t-cast yb dt) yb)))
 
   ;; Pure 1D convolution on x [B, C_in, L] with weight [C_out, C_in/groups, K] and optional bias [C_out].
   (def t-conv1d ((x ten/Tensor) (w ten/Tensor) (b-opt (? ten/Tensor))
                  (stride i64) (padding i64) (groups i64)) -> ten/Tensor
-    (let* ((xsh (ten/tensor-shape x))
-           (wsh (ten/tensor-shape w))
-           (dt (ten/tensor-dtype x)))
+    (let* ((xsh (ten/tensor-shape x)) (wsh (ten/tensor-shape w)) (dt (ten/tensor-dtype x)))
       (cond
-        ((or (not (fx= (length xsh) 3)) (not (fx= (length wsh) 3)))
-         (error "t-conv1d: expected x [B, C_in, L] and w [C_out, C_in/groups, K]"))
-        ((or (not (_cu/float-dtype-p dt)) (not (eq (ten/tensor-dtype w) dt)))
-         (error "t-conv1d: requires matching floating-point tensors"))
-        ((or (fx<= stride 0) (fx< padding 0) (fx<= groups 0))
-         (error "t-conv1d: invalid stride, padding, or groups"))
+        ((or (not (fx= (length xsh) 3)) (not (fx= (length wsh) 3))) (error "t-conv1d: expected 3D x and w"))
+        ((or (not (_cu/float-dtype-p dt)) (not (eq (ten/tensor-dtype w) dt))) (error "t-conv1d: dtype mismatch"))
+        ((or (fx<= stride 0) (fx< padding 0) (fx<= groups 0)) (error "t-conv1d: invalid stride, padding, or groups"))
         (t
          (let* ((bsz (car xsh)) (cin (_cu/nth-i64 xsh 1)) (lin (_cu/nth-i64 xsh 2))
                 (cout (car wsh)) (wcin (_cu/nth-i64 wsh 1)) (ks (_cu/nth-i64 wsh 2))
@@ -1843,140 +1814,186 @@
                   (not (fx= (fx* wcin groups) cin)) (fx< lp lin) (fx< lp ks))
               (error "t-conv1d: incompatible channel or kernel dimensions"))
              ((and (not (null b-opt))
-                   (or (not (eq (ten/tensor-dtype b-opt) dt))
-                       (not (_cu/cpu-shape-eq (ten/tensor-shape b-opt) (list cout)))))
+                   (or (not (eq (ten/tensor-dtype b-opt) dt)) (not (_cu/cpu-shape-eq (ten/tensor-shape b-opt) (list cout)))))
               (error "t-conv1d: bias must have shape [C_out] and match input dtype"))
+             ((not (or (fx= groups 1) (and (fx= groups cin) (fx= cout cin) (fx= stride 1))))
+              (error "t-conv1d: grouped conv1d supports groups=1 or depthwise stride=1"))
              (t
               (let* ((lout (fx+ 1 (fx/ (fx- lp ks) stride)))
-                     (acc-f64 (or (eq dt 'f16) (eq dt 'bf16)))
-                     (xc (if acc-f64 (t-cast x 'f64) x))
-                     (wc (if acc-f64 (t-cast w 'f64) w))
-                     (bc (if (and acc-f64 (not (null b-opt))) (t-cast b-opt 'f64) b-opt))
-                     (xp (if (fx> padding 0) (t-pad-1d xc padding padding 'constant) xc))
-                     (y0 (cond
-                           ((and (fx= groups cin) (fx= cout cin) (fx= stride 1))
-                            (conv1d-dw-loop xp wc 0 ks lout nil))
-                           ((and (fx= groups 1) (fx= stride 1))
-                            (let ((y-flat (conv1d-s1-loop (ten/t-transpose xp 1 2) wc bsz cin cout 0 ks lout nil)))
-                              (ten/t-transpose (ten/t-reshape y-flat (list bsz lout cout)) 1 2)))
-                           ((fx= groups 1)
-                            (let* ((ids (ten/tensor-from-i64-list (list (fx* lout ks))
-                                                                  (conv1d-stride-ids 0 lout 0 ks stride nil)))
-                                   (g4 (ten/t-reshape (gather-last-axis xp ids) (list bsz cin lout ks)))
-                                   (cols (ten/t-reshape (ten/t-permute g4 '(0 2 1 3))
-                                                        (list (fx* bsz lout) (fx* cin ks))))
-                                   (wt (ten/t-transpose (ten/t-reshape wc (list cout (fx* cin ks))) 0 1))
-                                   (y-flat (t-matmul cols wt)))
-                              (ten/t-transpose (ten/t-reshape y-flat (list bsz lout cout)) 1 2)))
-                           (t (error "t-conv1d: grouped conv1d supports groups=1 or depthwise stride=1"))))
-                     (yb (if (null bc) y0 (t-add y0 (ten/t-reshape bc (list 1 cout 1))))))
-                (if acc-f64 (t-cast yb dt) yb)))))))))
+                     (spec (ocf/conv1d-fuse-spec x w b-opt bsz cin lin cout ks stride padding groups)))
+                (if (and (not (null spec)) (ocf/rt-cpu-args-p x w b-opt))
+                  (apply-cpu-fuse-spec
+                    (ten/make-op-tensor 'conv1d-f32 'f32 (list bsz cout lout) (if (null b-opt) (list x w) (list x w b-opt))
+                                        (list bsz cin lin cout ks stride padding groups (cons nil expand-conv-with)))
+                    spec)
+                  (apply-cpu-fuse-spec (conv1d-prim x w b-opt bsz cin cout ks lout stride padding groups dt) spec))))))))))
 
   ;; Accumulates dense stride-1 2D convolution taps (kh, kw) over channels-last xp [B, Hp, Wp, Cin].
   (def- conv2d-s1-loop ((xp ten/Tensor) (w ten/Tensor) (bsz i64) (cin i64) (cout i64)
-                        (hout i64) (wout i64) (kh i64) (kw i64) (khs i64) (kws i64)
-                        (acc (? ten/Tensor))) -> ten/Tensor
+                        (hout i64) (wout i64) (kh i64) (kw i64) (khs i64) (kws i64) (acc (? ten/Tensor))) -> ten/Tensor
     (cond
       ((fx>= kh khs) (if (null acc) (error "t-conv2d: empty kernel") acc))
       ((fx>= kw kws) (conv2d-s1-loop xp w bsz cin cout hout wout (fx+ kh 1) 0 khs kws acc))
       (t
-       (let* ((x-h (ten/t-slice xp 1 kh (fx+ kh hout)))
-              (x-hw (ten/t-reshape (ten/t-slice x-h 2 kw (fx+ kw wout)) (list (fx* bsz (fx* hout wout)) cin)))
-              (w-h (ten/t-slice w 2 kh (fx+ kh 1)))
-              (w-hw (ten/t-transpose (ten/t-reshape (ten/t-slice w-h 3 kw (fx+ kw 1)) (list cout cin)) 0 1))
+       (let* ((x-hw (ten/t-reshape (ten/t-slice (ten/t-slice xp 1 kh (fx+ kh hout)) 2 kw (fx+ kw wout))
+                                   (list (fx* bsz (fx* hout wout)) cin)))
+              (w-hw (ten/t-transpose (ten/t-reshape (ten/t-slice (ten/t-slice w 2 kh (fx+ kh 1)) 3 kw (fx+ kw 1))
+                                                    (list cout cin)) 0 1))
               (term (t-matmul x-hw w-hw)))
-         (conv2d-s1-loop xp w bsz cin cout hout wout kh (fx+ kw 1) khs kws
-                         (if (null acc) term (t-add acc term)))))))
+         (conv2d-s1-loop xp w bsz cin cout hout wout kh (fx+ kw 1) khs kws (if (null acc) term (t-add acc term)))))))
+
+  ;; Builds the primitive Conv2d graph (shared by eager pure/symbolic paths and unfused/CUDA/AD expansion).
+  (def- conv2d-prim ((x ten/Tensor) (w ten/Tensor) (b-opt (? ten/Tensor)) (bsz i64) (cin i64) (hin i64) (win i64)
+                     (cout i64) (khs i64) (kws i64) (hout i64) (wout i64)
+                     (stride-h i64) (stride-w i64) (pad-h i64) (pad-w i64) (dt sym)) -> ten/Tensor
+    (let* ((acc-f64 (or (eq dt 'f16) (eq dt 'bf16)))
+           (x0 (if acc-f64 (t-cast x 'f64) x)) (w0 (if acc-f64 (t-cast w 'f64) w))
+           (b0 (if (and acc-f64 (not (null b-opt))) (t-cast b-opt 'f64) b-opt))
+           (y-cl
+             (if (and (fx= pad-h 0) (fx= pad-w 0) (fx= stride-h khs) (fx= stride-w kws))
+               (let* ((xc (if (and (fx= (fx* hout khs) hin) (fx= (fx* wout kws) win)) x0
+                            (ten/t-slice (ten/t-slice x0 2 0 (fx* hout khs)) 3 0 (fx* wout kws))))
+                      (patches (ten/t-reshape (ten/t-permute (ten/t-reshape xc (list bsz cin hout khs wout kws))
+                                                             (list 0 2 4 1 3 5))
+                                              (list (fx* bsz (fx* hout wout)) (fx* cin (fx* khs kws)))))
+                      (wt (ten/t-transpose (ten/t-reshape w0 (list cout (fx* cin (fx* khs kws)))) 0 1)))
+                 (t-matmul patches wt))
+               (let* ((xp (if (or (fx> pad-h 0) (fx> pad-w 0)) (t-pad-2d x0 pad-h pad-w 'constant) x0)))
+                 (conv2d-s1-loop (ten/t-permute xp (list 0 2 3 1)) w0 bsz cin cout hout wout 0 0 khs kws nil))))
+           (yb (if (null b0) y-cl (t-add y-cl b0)))
+           (yp (ten/t-permute (ten/t-reshape yb (list bsz hout wout cout)) (list 0 3 1 2))))
+      (if acc-f64 (t-cast yp dt) yp)))
 
   ;; Pure 2D convolution on x [B, C_in, H, W] with weight [C_out, C_in, Kh, Kw] and optional bias [C_out].
-  ;; Fast-paths non-overlapping patch embeddings (stride == kernel, pad == 0) into one GEMM.
   (def t-conv2d ((x ten/Tensor) (w ten/Tensor) (b-opt (? ten/Tensor))
                  (stride-h i64) (stride-w i64) (pad-h i64) (pad-w i64)) -> ten/Tensor
     (let* ((xsh (ten/tensor-shape x)) (wsh (ten/tensor-shape w)) (dt (ten/tensor-dtype x)))
       (cond
-        ((or (not (fx= (length xsh) 4)) (not (fx= (length wsh) 4)))
-         (error "t-conv2d: expected x [B, C_in, H, W] and w [C_out, C_in, Kh, Kw]"))
-        ((or (not (_cu/float-dtype-p dt)) (not (eq (ten/tensor-dtype w) dt)))
-         (error "t-conv2d: requires matching floating-point tensors"))
-        ((or (fx<= stride-h 0) (fx<= stride-w 0) (fx< pad-h 0) (fx< pad-w 0))
-         (error "t-conv2d: invalid stride or padding"))
+        ((or (not (fx= (length xsh) 4)) (not (fx= (length wsh) 4))) (error "t-conv2d: expected 4D x and w"))
+        ((or (not (_cu/float-dtype-p dt)) (not (eq (ten/tensor-dtype w) dt))) (error "t-conv2d: dtype mismatch"))
+        ((or (fx<= stride-h 0) (fx<= stride-w 0) (fx< pad-h 0) (fx< pad-w 0)) (error "t-conv2d: invalid stride or padding"))
         (t
          (let* ((bsz (car xsh)) (cin (_cu/nth-i64 xsh 1)) (hin (_cu/nth-i64 xsh 2)) (win (_cu/nth-i64 xsh 3))
                 (cout (car wsh)) (wcin (_cu/nth-i64 wsh 1)) (khs (_cu/nth-i64 wsh 2)) (kws (_cu/nth-i64 wsh 3))
                 (hp (fx+ hin (fx* 2 pad-h))) (wp (fx+ win (fx* 2 pad-w))))
            (cond
-             ((or (fx<= bsz 0) (fx<= cin 0) (fx<= hin 0) (fx<= win 0)
-                  (fx<= cout 0) (not (fx= cin wcin)) (fx<= khs 0) (fx<= kws 0)
-                  (fx< hp hin) (fx< wp win) (fx< hp khs) (fx< wp kws))
+             ((or (fx<= bsz 0) (fx<= cin 0) (fx<= hin 0) (fx<= win 0) (fx<= cout 0) (not (fx= cin wcin))
+                  (fx<= khs 0) (fx<= kws 0) (fx< hp hin) (fx< wp win) (fx< hp khs) (fx< wp kws))
               (error "t-conv2d: incompatible channel or spatial dimensions"))
              ((and (not (null b-opt))
-                   (or (not (eq (ten/tensor-dtype b-opt) dt))
-                       (not (_cu/cpu-shape-eq (ten/tensor-shape b-opt) (list cout)))))
+                   (or (not (eq (ten/tensor-dtype b-opt) dt)) (not (_cu/cpu-shape-eq (ten/tensor-shape b-opt) (list cout)))))
               (error "t-conv2d: bias must have shape [C_out] and match input dtype"))
+             ((not (or (and (fx= stride-h 1) (fx= stride-w 1))
+                       (and (fx= pad-h 0) (fx= pad-w 0) (fx= stride-h khs) (fx= stride-w kws))))
+              (error "t-conv2d: supports stride=1 or non-overlapping patch stride==kernel"))
              (t
               (let* ((hout (fx+ 1 (fx/ (fx- hp khs) stride-h))) (wout (fx+ 1 (fx/ (fx- wp kws) stride-w)))
-                     (acc-f64 (or (eq dt 'f16) (eq dt 'bf16)))
-                     (x0 (if acc-f64 (t-cast x 'f64) x)) (w0 (if acc-f64 (t-cast w 'f64) w))
-                     (b0 (if (and acc-f64 (not (null b-opt))) (t-cast b-opt 'f64) b-opt))
-                     (y-cl
-                       (cond
-                         ((and (fx= pad-h 0) (fx= pad-w 0) (fx= stride-h khs) (fx= stride-w kws))
-                          (let* ((xc (if (and (fx= (fx* hout khs) hin) (fx= (fx* wout kws) win))
-                                       x0
-                                       (ten/t-slice (ten/t-slice x0 2 0 (fx* hout khs)) 3 0 (fx* wout kws))))
-                                 (patches (ten/t-reshape
-                                            (ten/t-permute (ten/t-reshape xc (list bsz cin hout khs wout kws))
-                                                           '(0 2 4 1 3 5))
-                                            (list (fx* bsz (fx* hout wout)) (fx* cin (fx* khs kws)))))
-                                 (wt (ten/t-transpose (ten/t-reshape w0 (list cout (fx* cin (fx* khs kws)))) 0 1)))
-                            (t-matmul patches wt)))
-                         ((and (fx= stride-h 1) (fx= stride-w 1))
-                          (let* ((xp (if (or (fx> pad-h 0) (fx> pad-w 0)) (t-pad-2d x0 pad-h pad-w 'constant) x0))
-                                 (xp-cl (ten/t-permute xp '(0 2 3 1))))
-                            (conv2d-s1-loop xp-cl w0 bsz cin cout hout wout 0 0 khs kws nil)))
-                         (t (error "t-conv2d: supports stride=1 or non-overlapping patch stride==kernel"))))
-                     (yb (if (null b0) y-cl (t-add y-cl b0)))
-                     (y4 (ten/t-reshape yb (list bsz hout wout cout)))
-                     (yp (ten/t-permute y4 '(0 3 1 2))))
-                (if acc-f64 (t-cast yp dt) yp)))))))))
+                     (spec (ocf/conv2d-fuse-spec x w b-opt bsz cin hin win cout khs kws stride-h stride-w pad-h pad-w)))
+                (if (and (not (null spec)) (ocf/rt-cpu-args-p x w b-opt))
+                  (apply-cpu-fuse-spec
+                    (ten/make-op-tensor 'conv2d-f32 'f32 (list bsz cout hout wout) (if (null b-opt) (list x w) (list x w b-opt))
+                                        (list bsz cin hin win cout khs kws stride-h stride-w pad-h pad-w (cons nil expand-conv-with)))
+                    spec)
+                  (apply-cpu-fuse-spec
+                    (conv2d-prim x w b-opt bsz cin hin win cout khs kws hout wout stride-h stride-w pad-h pad-w dt)
+                    spec))))))))))
 
-  ;; Pure stride-1 transposed 2D convolution via exact flipped-kernel equivalence to t-conv2d.
-  ;; Flips both spatial kernel axes simultaneously in a single O(weights) reverse gather.
+  ;; Accumulates overlap-only stride-1 ConvTranspose2d slices (pads AFTER multiply so 0*Inf never occurs).
+  (def- conv-t2d-ov-loop ((x ten/Tensor) (w ten/Tensor) (bsz i64) (cin i64) (cout i64)
+                         (hin i64) (win i64) (hout i64) (wout i64) (ph i64) (pw i64)
+                         (kh i64) (kw i64) (khs i64) (kws i64) (acc (? ten/Tensor))) -> (? ten/Tensor)
+    (cond
+      ((fx>= kh khs) acc)
+      ((fx>= kw kws) (conv-t2d-ov-loop x w bsz cin cout hin win hout wout ph pw (fx+ kh 1) 0 khs kws acc))
+      (t
+       (let* ((ih0 (let ((t0 (fx- ph kh))) (if (fx< t0 0) 0 t0)))
+              (ih1 (let ((t0 (fx- (fx+ hout ph) kh))) (if (fx> t0 hin) hin t0)))
+              (iw0 (let ((t0 (fx- pw kw))) (if (fx< t0 0) 0 t0)))
+              (iw1 (let ((t0 (fx- (fx+ wout pw) kw))) (if (fx> t0 win) win t0))))
+         (if (or (fx>= ih0 ih1) (fx>= iw0 iw1))
+           (conv-t2d-ov-loop x w bsz cin cout hin win hout wout ph pw kh (fx+ kw 1) khs kws acc)
+           (let* ((sh (fx- ih1 ih0)) (sw (fx- iw1 iw0))
+                  (x2 (ten/t-reshape (ten/t-permute (ten/t-slice (ten/t-slice x 2 ih0 ih1) 3 iw0 iw1) (list 0 2 3 1))
+                                     (list (fx* bsz (fx* sh sw)) cin)))
+                  (w2 (ten/t-reshape (ten/t-slice (ten/t-slice w 2 kh (fx+ kh 1)) 3 kw (fx+ kw 1)) (list cin cout)))
+                  (p4 (ten/t-permute (ten/t-reshape (t-matmul x2 w2) (list bsz sh sw cout)) (list 0 3 1 2)))
+                  (p-w (t-pad-1d p4 (fx- (fx+ iw0 kw) pw) (fx- wout (fx- (fx+ iw1 kw) pw)) 'constant))
+                  (p-hw (ten/t-transpose (t-pad-1d (ten/t-transpose p-w 2 3)
+                                                   (fx- (fx+ ih0 kh) ph) (fx- hout (fx- (fx+ ih1 kh) ph)) 'constant) 2 3)))
+             (conv-t2d-ov-loop x w bsz cin cout hin win hout wout ph pw kh (fx+ kw 1) khs kws
+                               (if (null acc) p-hw (t-add acc p-hw)))))))))
+
+  ;; Expands a deferred conv op ('conv1d-f32, 'conv2d-f32, or 'conv-transpose2d) on explicit inputs to primitive ops.
+  (def expand-conv-with ((op sym) (ins (list ten/Tensor)) (attrs any) (dt sym)) -> ten/Tensor
+    (let ((x (car ins)) (w (cadr ins)) (b-opt (if (pairp (cddr ins)) (car (cddr ins)) nil)))
+      (cond
+        ((eq op 'conv1d-f32)
+         (let* ((bsz (nth 0 attrs)) (cin (nth 1 attrs)) (lin (nth 2 attrs)) (cout (nth 3 attrs))
+                (ks (nth 4 attrs)) (st (nth 5 attrs)) (pad (nth 6 attrs)) (grp (nth 7 attrs)))
+           (conv1d-prim x w b-opt bsz cin cout ks (fx+ 1 (fx/ (fx- (fx+ lin (fx* 2 pad)) ks) st)) st pad grp dt)))
+        ((eq op 'conv2d-f32)
+         (let* ((bsz (nth 0 attrs)) (cin (nth 1 attrs)) (hin (nth 2 attrs)) (win (nth 3 attrs))
+                (cout (nth 4 attrs)) (khs (nth 5 attrs)) (kws (nth 6 attrs))
+                (sh (nth 7 attrs)) (sw (nth 8 attrs)) (ph (nth 9 attrs)) (pw (nth 10 attrs)))
+           (conv2d-prim x w b-opt bsz cin hin win cout khs kws
+                        (fx+ 1 (fx/ (fx- (fx+ hin (fx* 2 ph)) khs) sh)) (fx+ 1 (fx/ (fx- (fx+ win (fx* 2 pw)) kws) sw))
+                        sh sw ph pw dt)))
+        (t
+         (let* ((bsz (nth 0 attrs)) (cin (nth 1 attrs)) (hin (nth 2 attrs)) (win (nth 3 attrs))
+                (cout (nth 4 attrs)) (khs (nth 5 attrs)) (kws (nth 6 attrs)) (ph (nth 7 attrs)) (pw (nth 8 attrs))
+                (hout (fx- (fx+ hin (fx- khs 1)) (fx* 2 ph))) (wout (fx- (fx+ win (fx- kws 1)) (fx* 2 pw)))
+                (acc-f64 (or (eq dt 'f16) (eq dt 'bf16)))
+                (x0 (if acc-f64 (t-cast x 'f64) x)) (w0 (if acc-f64 (t-cast w 'f64) w))
+                (b0 (if (and acc-f64 (not (null b-opt))) (t-cast b-opt 'f64) b-opt))
+                (y0 (conv-t2d-ov-loop x0 w0 bsz cin cout hin win hout wout ph pw 0 0 khs kws nil))
+                (y1 (if (null y0) (ten/tensor-zeros (list bsz cout hout wout) (if acc-f64 'f64 dt)) y0))
+                (yb (if (null b0) y1 (t-add y1 (ten/t-reshape b0 (list 1 cout 1 1))))))
+           (if acc-f64 (t-cast yb dt) yb))))))
+
+  ;; Expands a deferred conv tensor node ('conv1d-f32/'conv2d-f32/'conv-transpose2d) to primitives, or returns nil.
+  (def expand-conv-op ((tn ten/Tensor)) -> (? ten/Tensor)
+    (let ((nd (ten/tensor-node tn)))
+      (if (and (pairp nd) (eq (car nd) 'op)
+               (or (eq (cadr nd) 'conv1d-f32) (eq (cadr nd) 'conv2d-f32) (eq (cadr nd) 'conv-transpose2d)))
+        (expand-conv-with (cadr nd) (at nd 2) (at nd 3) (ten/tensor-dtype tn))
+        nil)))
+
+  ;; Pure stride-1 transposed 2D convolution across all float dtypes (O(N^2) pure scatter + f32 CPU_CONV_TRANSPOSE2D_FWD).
   (def t-conv-transpose2d ((x ten/Tensor) (w ten/Tensor) (b-opt (? ten/Tensor))
                            (pad-h i64) (pad-w i64)) -> ten/Tensor
     (let* ((xsh (ten/tensor-shape x)) (wsh (ten/tensor-shape w)) (dt (ten/tensor-dtype x)))
       (cond
-        ((or (not (fx= (length xsh) 4)) (not (fx= (length wsh) 4)))
-         (error "t-conv-transpose2d: expected x [B, C_in, H, W] and w [C_in, C_out, Kh, Kw]"))
-        ((or (not (_cu/float-dtype-p dt)) (not (eq (ten/tensor-dtype w) dt)))
-         (error "t-conv-transpose2d: requires matching floating-point tensors"))
-        ((or (fx< pad-h 0) (fx< pad-w 0))
-         (error "t-conv-transpose2d: padding must be non-negative"))
+        ((or (not (fx= (length xsh) 4)) (not (fx= (length wsh) 4))) (error "t-conv-transpose2d: expected 4D x and w"))
+        ((or (not (_cu/float-dtype-p dt)) (not (eq (ten/tensor-dtype w) dt))) (error "t-conv-transpose2d: dtype mismatch"))
+        ((or (fx< pad-h 0) (fx< pad-w 0)) (error "t-conv-transpose2d: padding must be non-negative"))
         (t
          (let* ((bsz (car xsh)) (cin (_cu/nth-i64 xsh 1)) (hin (_cu/nth-i64 xsh 2)) (win (_cu/nth-i64 xsh 3))
                 (wcin (car wsh)) (cout (_cu/nth-i64 wsh 1)) (khs (_cu/nth-i64 wsh 2)) (kws (_cu/nth-i64 wsh 3))
-                (ph2 (fx- (fx- khs 1) pad-h)) (pw2 (fx- (fx- kws 1) pad-w)))
+                (ph2 (fx- (fx- khs 1) pad-h)) (pw2 (fx- (fx- kws 1) pad-w))
+                (hout (fx- (fx+ hin (fx- khs 1)) (fx* 2 pad-h))) (wout (fx- (fx+ win (fx- kws 1)) (fx* 2 pad-w))))
            (cond
-             ((or (fx<= bsz 0) (fx<= cin 0) (fx<= hin 0) (fx<= win 0)
-                  (not (fx= cin wcin)) (fx<= cout 0) (fx<= khs 0) (fx<= kws 0))
+             ((or (fx<= bsz 0) (fx<= cin 0) (fx<= hin 0) (fx<= win 0) (not (fx= cin wcin))
+                  (fx<= cout 0) (fx<= khs 0) (fx<= kws 0))
               (error "t-conv-transpose2d: incompatible channel or spatial dimensions"))
              ((and (not (null b-opt))
-                   (or (not (eq (ten/tensor-dtype b-opt) dt))
-                       (not (_cu/cpu-shape-eq (ten/tensor-shape b-opt) (list cout)))))
+                   (or (not (eq (ten/tensor-dtype b-opt) dt)) (not (_cu/cpu-shape-eq (ten/tensor-shape b-opt) (list cout)))))
               (error "t-conv-transpose2d: bias must have shape [C_out] and match input dtype"))
-             ((or (fx< ph2 0) (fx< pw2 0))
-              (error "t-conv-transpose2d: padding exceeds kernel_size - 1"))
-             ((or (fx<= (fx- (fx+ hin (fx- khs 1)) (fx* 2 pad-h)) 0)
-                  (fx<= (fx- (fx+ win (fx- kws 1)) (fx* 2 pad-w)) 0))
-              (error "t-conv-transpose2d: output spatial dimensions must be positive"))
+             ((or (fx< ph2 0) (fx< pw2 0)) (error "t-conv-transpose2d: padding exceeds kernel_size - 1"))
+             ((or (fx<= hout 0) (fx<= wout 0)) (error "t-conv-transpose2d: output spatial dimensions must be positive"))
              (t
-              (let* ((wt (ten/t-transpose w 0 1))
-                     (kflat (fx* khs kws))
-                     (wf (if (fx= kflat 1)
-                           wt
-                           (let* ((w2 (ten/t-reshape wt (list (fx* cout cin) kflat)))
-                                  (rev-ids (ten/tensor-from-i64-list (list kflat) (rev-range-i64 (fx- kflat 1) kflat nil))))
-                             (ten/t-reshape (gather-last-axis w2 rev-ids) (list cout cin khs kws))))))
-                (t-conv2d x wf b-opt 1 1 ph2 pw2)))))))))
+              (apply-cpu-fuse-spec
+                (ten/make-op-tensor 'conv-transpose2d dt (list bsz cout hout wout)
+                                    (if (null b-opt) (list x w) (list x w b-opt))
+                                    (list bsz cin hin win cout khs kws pad-h pad-w
+                                          (cons p1k/eval-conv-transpose2d-node expand-conv-with)))
+                (if (eq dt 'f32) (ocf/conv-transpose2d-fuse-spec x w b-opt bsz cin hin win cout khs kws pad-h pad-w) nil)))))))))
+
+  ;; Inverse STFT over f64 spectrum tensors re, im [n_frames, n_fft/2+1] and window [win_size] (fused CPU_ISTFT_F64).
+  (def t-istft ((re ten/Tensor) (im ten/Tensor) (win ten/Tensor)
+                (n-fft i64) (hop i64) (center bool) (out-len i64)) -> ten/Tensor
+    (let* ((pr (ocf/istft-f64-prep re im win n-fft hop center out-len))
+           (base (ten/make-op-tensor 'istft-f64 'f64 (list (car pr)) (list re im win)
+                                     (list n-fft hop center (car pr) (cons p1k/eval-istft-f64-node nil)))))
+      (apply-cpu-fuse-spec base (cdr pr))))
   ;; CR1-W2 end
   )

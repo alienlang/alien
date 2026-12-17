@@ -363,7 +363,7 @@ static int32_t ffi_shampoo_lookup_tensor(RtState *st, uint64_t h, const char *ro
         return ffi_fail(RT_FFI_E_UNSUPPORTED,
                         "ERR_UNSUPPORTED_BACKEND %s: tensor backend does not match session backend", role);
     }
-    if (mutable_slot && s->is_mmap && !s->mmap_writable) {
+    if (mutable_slot && rt_slot_is_readonly(s)) {
         return ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_INVALID_ARG %s: tensor is read-only", role);
     }
     size_t elem = rt_dtype_size(s->dtype);

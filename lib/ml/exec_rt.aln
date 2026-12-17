@@ -1055,6 +1055,12 @@
                        (try-decompose-cuda-hstu-fwd tn inputs attrs)
                        nil)))
       (cond
+        ((or (eq op 'conv1d-f32) (eq op 'conv2d-f32) (eq op 'conv-transpose2d))
+         (let ((exp (ops/expand-conv-op tn)))
+           (if (null exp)
+             (cons 'err (cons "ml-run!: failed to expand conv op" st))
+             (let ((r (lower-node! sess exp st)))
+               (if (eq (car r) 'err) r (cons 'ok (cons (car (cdr r)) (erl/memo-put (cdr (cdr r)) key (car (cdr r))))))))))
         ((or (eq op 'topk-values) (eq op 'topk-indices))
          (lower-topk-node! sess tn op inputs attrs st))
         ((not (null fz-fold))
