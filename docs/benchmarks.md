@@ -818,8 +818,28 @@ Measured on `4x NVIDIA A100-SXM4-40GB` over PCIe Gen4 x16 (`PHB`, `BF16`, 3 runs
 - **AllGather & ReduceScatter (`64 KB..64 MB`, `10/10` wins, `1.078x-1.506x`):** adaptive-CTA `RtDmaCap` beats NCCL across both sub-1MB (`64 KB` AG `28.23` vs `32.07 us` [**1.136x**], `256 KB` AG `58.20` vs `71.27 us` [**1.225x**], `64 KB` RS `29.27` vs `32.37 us` [**1.106x**], `256 KB` RS `58.74` vs `69.14 us` [**1.177x**]) and `1 MB..64 MB` (`64 MB` AG `7,213.84` vs `10,858.19 us` [**1.505x**], `64 MB` RS `7,250.13` vs `10,919.86 us` [**1.506x**]).
 - **CUDA-Graph Fused `AllReduce+Residual+RMSNorm` (`NCCL_ALLREDUCE_RMSNORM_CAPTURE`, `4/4` wins, `1.126x-1.808x`):** matched 10-distinct-buffer continuous GPU CUDA-event window against zero-copy out-of-place `libnccl_oop_2.27.3` + `add_` + `F.rms_norm` (`1x4096` `20.04` vs `32.34 us` [**1.614x**], `8x4096` `39.47` vs `71.36 us` [**1.808x**], `32x4096` `115.14` vs `137.32 us` [**1.193x**], `16x8192` `114.81` vs `129.23 us` [**1.126x**]).
 
-**Single-GPU A100-SXM4-80GB INT8/FP8 Quantized KV-Cache Flash-Decode (`9/9` `#1` wins vs PyTorch `2.8.0+cu128` SDPA `FLASH_ATTENTION` CUDA Graph; raw JSON: [`bench/ml/results_a100_kv_quant_decode.json`](../bench/ml/results_a100_kv_quant_decode.json)):**
-- GQA `Hq=32, Hkv=8, D=128` across `B in {1, 4, 8} x Tkv in {2048, 8192, 16384}` (non-constant `FILL_RAND` KV pools, explicit output zeroing, GPU CUDA-event timing): 4-instruction bit-exact INT8->BF16x2 unpack + `.minnctapersm 4` (`128` regs, `0` spills on `sm_80`/`sm_90`) + V-before-QK prefetch achieves up to **1,334.6 GB/s** effective INT8 bandwidth (`B1_T16384` `33.36 us` [**1.552x** vs PT CG `51.78 us`], `B4_T16384` `102.10 us` [**1.691x** vs `172.62 us`], `B8_T8192` `106.22 us` [**1.622x** vs `172.34 us`], `B8_T16384` `204.26 us` [**1.673x** vs `341.72 us`]) at `cos >= 0.99999` (`INT8`) and `cos >= 0.99964` (`FP8`).
+**Single-GPU A100-SXM4-80GB BF16 / INT8 / FP8 PagedAttention Flash-Decode (`27/27` decisive wins vs PyTorch `2.8.0+cu128` SDPA `FLASH_ATTENTION` CUDA Graph; raw JSON: [`bench/ml/results_a100_kv_quant_decode.json`](../bench/ml/results_a100_kv_quant_decode.json)):**
+- GQA `Hq=32, Hkv=8, D=128` across `9` shapes (`B=1 x Tkv in {2048, 8192, 16384, 32768}`, `B=4 x {2048, 8192, 16384}`, `B=8 x {2048, 8192}`; 3-pass median GPU CUDA-event timing inside 100x CUDA Graph, non-constant `FILL_RAND` KV pools, explicit output zeroing).
+- **2-warp D-split `D=128` BF16 (`73` regs, `1.5 KB` SMEM, `12 CTAs/SM`, `0` spills on `sm_80/86/89/90/100`):** **`9/9` decisive wins (`1.051x-1.808x`)**, up to **1,591.2 GB/s**:
+  - `B1_T2048`: **11.88 us** (**1.808x** vs PyTorch CG `21.48 us`).
+  - `B1_T8192`: **23.87 us** (**1.540x** vs `36.77 us`, **1,405.7 GB/s**).
+  - `B1_T32768`: **92.58 us** (**1.131x** vs `104.70 us`, **1,449.8 GB/s**).
+  - `B4_T8192`: **91.01 us** (**1.051x** vs `95.67 us`, **1,474.8 GB/s**).
+  - `B4_T16384`: **168.70 us** (**1.058x** vs `178.48 us`, **1,591.2 GB/s**).
+  - `B8_T2048`: **51.70 us** (**1.065x** vs `55.08 us`, **1,298.0 GB/s**).
+  - `B8_T8192`: **168.76 us** (**1.053x** vs `177.73 us`, **1,590.6 GB/s**).
+- **2-warp D-split `D=128` INT8 (`57-61` regs, `3.5 KB` SMEM, `16 CTAs/SM`, `max(1.01 ULP, 1e-4)` vs quantize/dequantize reference):** **`9/9` wins (`1.58x-2.07x`)** vs dense BF16 PyTorch CG, `cos >= 0.99999`:
+  - `B1_T2048`: **10.36 us** (**2.07x** vs PyTorch CG `21.48 us`).
+  - `B1_T32768`: **56.98 us** (**1.84x** vs `104.70 us`, **1,196.2 GB/s**).
+  - `B4_T16384`: **101.61 us** (**1.76x** vs `178.48 us`, **1,341.6 GB/s**).
+  - `B8_T2048`: **31.72 us** (**1.74x** vs `55.08 us`, **1,074.4 GB/s**).
+  - `B8_T8192`: **101.89 us** (**1.74x** vs `177.73 us`, **1,337.9 GB/s**).
+- **2-warp D-split `D=128` FP8-E4M3FN (`57-61` regs, `3.5 KB` SMEM, `16 CTAs/SM`, `max(1.01 ULP, 1e-4)` vs quantize/dequantize reference):** **`9/9` wins (`1.50x-2.02x`)** vs dense BF16 PyTorch CG, `cos >= 0.99964`:
+  - `B1_T2048`: **10.66 us** (**2.02x** vs PyTorch CG `21.48 us`).
+  - `B1_T32768`: **57.18 us** (**1.83x** vs `104.70 us`, **1,192.0 GB/s**).
+  - `B4_T16384`: **102.78 us** (**1.74x** vs `178.48 us`, **1,326.3 GB/s**).
+  - `B8_T2048`: **31.95 us** (**1.72x** vs `55.08 us`, **1,066.6 GB/s**).
+  - `B8_T8192`: **103.28 us** (**1.72x** vs `177.73 us`, **1,319.9 GB/s**).
 
 ### 5.4 NVIDIA A100 RecSys & 16-Bit Sequence-Op Benchmarks
 
