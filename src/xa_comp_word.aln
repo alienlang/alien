@@ -2819,23 +2819,6 @@
                     facts isrc attrs)
                   nil)))))))))
 
-;; Check whether every incoming edge slot `j` passes either `(var pname)` or one agreeing `(imm-i K)` constant.
-;; Returns `(list 'imm-i K)` when all non-self incoming values match, or nil.
-(def xa-word-l-sc-check-imm (edges j pname rep)
-  (if (null edges)
-    rep
-    (let* ((arg (nth j (car edges)))
-           (tg (xa-air-v-op-tag arg)))
-      (cond
-        ((and (eq tg 'var) (equal (xa-air-v-op-arg1 arg) pname))
-         (xa-word-l-sc-check-imm (cdr edges) j pname rep))
-        ((eq tg 'imm-i)
-         (cond
-           ((null rep) (xa-word-l-sc-check-imm (cdr edges) j pname arg))
-           ((equal rep arg) (xa-word-l-sc-check-imm (cdr edges) j pname rep))
-           (t nil)))
-        (t nil)))))
-
 ;; Strength-reduction step for `l.umulh` inside `xa-air-opt-l-sr-insts`: folds constant pairs, 0/1 -> 0, or 2^k -> `l.shr`.
 (def xa-word-l-sr-umulh-step ((insts vec) (i i64) (n i64) valtbl blocks tag0-m ci64-m cb1-m not-b1-m
                               def-m subst ext1 tmp-id acc chg acc-keep nchg-keep d0 dsts a0 a1 ca cb
@@ -2867,12 +2850,54 @@
        (or (xa-air-opt-tags-has-p pfacts "kind") (xa-air-opt-tags-has-p pfacts "tag")
            (xa-air-opt-tags-has-p vfacts "kind") (xa-air-opt-tags-has-p vfacts "tag"))))
 
-;; Resolve one block parameter `p` to an invariant dominating `'var` or an agreeing `'imm-i` constant (for raw `i64`
-;; params without facts), or nil if non-trivial.
-(def xa-word-l-sc-resolve-param (pname pty pfacts vfacts edges j bp-set b-rpo rpo-num valtbl orig-blocks mut-m subst)
+;; Check whether every incoming edge's head argument passes either `(var pname)` or one agreeing `(imm-i K)` constant.
+(def xa-word-l-sc-check-imm-hd (edges pname rep)
+  (if (null edges)
+    rep
+    (let* ((ea (car edges))
+           (arg (if (pairp ea) (car ea) nil))
+           (tg (xa-air-v-op-tag arg)))
+      (cond
+        ((and (eq tg 'var) (equal (xa-air-v-op-arg1 arg) pname))
+         (xa-word-l-sc-check-imm-hd (cdr edges) pname rep))
+        ((eq tg 'imm-i)
+         (cond
+           ((null rep) (xa-word-l-sc-check-imm-hd (cdr edges) pname arg))
+           ((equal rep arg) (xa-word-l-sc-check-imm-hd (cdr edges) pname rep))
+           (t nil)))
+        (t nil)))))
+
+;; Lockstep-index one incoming edge's `'var` arguments into `bm` keyed by each corresponding block parameter name.
+(def- xa-word-l-sc-blk-edge-inc (ps ea bm)
+  (if (or (not (pairp ps)) (not (pairp ea)))
+    bm
+    (let ((arg (car ea)))
+      (if (and (eq (xa-air-v-op-tag arg) 'var) (not (null (xa-air-v-op-arg1 arg))))
+        (let ((pn (xa-air-v-param-name (car ps))))
+          (xa-word-l-sc-blk-edge-inc (cdr ps) (cdr ea) (put bm pn (cons (xa-air-v-op-arg1 arg) (get bm pn)))))
+        (xa-word-l-sc-blk-edge-inc (cdr ps) (cdr ea) bm)))))
+
+;; Build a block's `pname -> incoming-'var-names` index across all incoming `edges` in a single O(E_b * P_b) lockstep pass.
+(def xa-word-l-sc-blk-inc-map (edges ps bm)
+  (if (null edges)
+    bm
+    (xa-word-l-sc-blk-inc-map (cdr edges) ps (xa-word-l-sc-blk-edge-inc ps (car edges) bm))))
+
+;; Push unvisited variable names `ns` onto worklist `(wl . m)`.
+(def xa-word-l-sc-push-names (ns wl m)
+  (if (null ns)
+    (cons wl m)
+    (let ((an (car ns)))
+      (if (has m an)
+        (xa-word-l-sc-push-names (cdr ns) wl m)
+        (xa-word-l-sc-push-names (cdr ns) (cons an wl) (put m an t))))))
+
+;; Resolve one block parameter `p` (with `edges` stepped in lockstep to `p`'s argument head) to an invariant dominating
+;; `'var` or an agreeing `'imm-i` constant (for raw `i64` params without facts), or nil if non-trivial.
+(def xa-word-l-sc-resolve-param (pname pty pfacts vfacts edges bp-set b-rpo rpo-num valtbl orig-blocks in-edges-m mut-m subst)
   (if (or (xa-air-opt-l-sc-protected-fact-p pfacts) (xa-air-opt-l-sc-protected-fact-p vfacts))
-    nil
-    (let ((rep (xa-air-opt-l-sc-check-param edges j pname nil)))
+    (cons nil mut-m)
+    (let ((rep (xa-air-opt-l-sc-check-param-hd edges pname nil)))
       (cond
         ((and (not (null rep)) (not (has bp-set rep)))
          (let* ((root-op (xa-air-opt-subst-resolve (list 'var rep) subst 0))
@@ -2886,15 +2911,15 @@
                    (xa-air-opt-l-sc-facts-compat-p vfacts (nth 2 ve))
                    (not (xa-air-opt-tags-has-p (nth 2 ve) "unique"))
                    (not (xa-air-opt-tags-has-p (nth 2 ve) "young"))
-                   (not (xa-word-l-sc-hcheck-loss-p pfacts vfacts ve))
-                   (xa-air-opt-l-sc-imm-ok-p pname root-nm ve valtbl orig-blocks mut-m))
-              root-op)
+                   (not (xa-word-l-sc-hcheck-loss-p pfacts vfacts ve)))
+              (let ((ir (xa-air-opt-l-sc-imm-ok-lazy pname root-nm ve valtbl orig-blocks in-edges-m mut-m)))
+                (cons (if (car ir) root-op nil) (cdr ir))))
              ((and (pairp root-op) (eq (car root-op) 'imm-i) (equal (str pty) "i64") (null pfacts) (null vfacts))
-              root-op)
-             (t nil))))
+              (cons root-op mut-m))
+             (t (cons nil mut-m)))))
         ((and (equal (str pty) "i64") (null pfacts) (null vfacts))
-         (xa-word-l-sc-check-imm edges j pname nil))
-        (t nil)))))
+         (cons (xa-word-l-sc-check-imm-hd edges pname nil) mut-m))
+        (t (cons nil mut-m))))))
 
 ;; Track constant fixnum pass-through for `call.rt rt_b_u64` (`[0, 2^60 - 1]`) and `rt_b_u64_to_i64` in AIR-H caller
 ;; constant propagation (`xa-air-opt-kd-caller-consts`).
