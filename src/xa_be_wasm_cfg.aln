@@ -1616,7 +1616,73 @@
          (cons (xa-be-wasm-store-ty-o mty (xa-be-wasm-moff off) (car r1)) (cdr r1))))
       (t (xa-be-wasm-emit-storex-diet ins fx mc acc)))))
 
-;; Inline Wasm32 fast paths for `call.rt rt_w1d_vec_writable` / `rt_w1d_in_nursery` and primitive `rt_ffi_*` marshalers.
+;; Return vector arity `1..8` when `nm` is `rt_alloc_vec<k>_wasm`, else 0.
+(def xa-be-wasm-hot-vec-k (nm)
+  (if (and (fx= (len nm) 18) (string-eq-at nm 0 "rt_alloc_vec") (string-eq-at nm 13 "_wasm"))
+    (let ((d (fx- (at nm 12) 48))) (if (and (fx>= d 1) (fx<= d 8)) d 0))
+    0))
+
+;; Store operands `vops` at `[ti + off + 8*j]` in `xa-be-wasm-emit-hot-alloc`.
+(def- xa-be-wasm-hot-stores (vops off ti fx mc acc)
+  (if (null vops)
+    (cons acc mc)
+    (let ((r (xa-be-wasm-op (car vops) 126 nil fx mc (xa-obj-wasm-local-get ti acc))))
+      (xa-be-wasm-hot-stores (cdr vops) (fx+ off 8) ti fx (cdr r) (xa-obj-wasm-mem 55 3 off (car r))))))
+
+;; Build a list of `k` copies of i64 valtype `126`.
+(def- xa-be-wasm-rep-126 (k acc) (if (fx<= k 0) acc (xa-be-wasm-rep-126 (fx- k 1) (cons 126 acc))))
+
+;; Unified inline bump-alloc fast path for `rt_b_cons` (`vk=0`) and `rt_alloc_vec<1..8>_wasm` (`vk=1..8`) with cold spill.
+(def- xa-be-wasm-emit-hot-alloc (vk vops dn fidx bi ii xs fx mc acc)
+  (let* ((ta (get fx "ta")) (tb (get fx "tb")) (ti (get fx "ti"))
+         (sz (if (fx= vk 0) 24 (fx+ 16 (fx* 8 vk))))
+         (hdr (if (fx= vk 0) 6152 (fxor (fxshl sz 8) 104)))
+         (a0 (xa-be-wasm-asm acc
+               (gget (xa-be-wasm-g-hp)) (i64 sz) (op 124) (ltee ta)
+               (gget (xa-be-wasm-g-hp)) (op 90)
+               (lget ta) (gget (xa-be-wasm-g-hl)) (op 88) (op 113)
+               (gget (xa-be-wasm-g-gc-stress)) (op 69) (op 113)
+               (if 126)
+               (gget (xa-be-wasm-g-hp)) (lget ta) (gset (xa-be-wasm-g-hp))
+               (ltee tb) (op 167) (ltee ti) (i64 hdr) (mem 55 3 0)))
+         (a0b (if (fx= vk 0) a0 (xa-be-wasm-asm a0 (lget ti) (i64 vk) (mem 55 3 8))))
+         (rs (xa-be-wasm-hot-stores vops (if (fx= vk 0) 8 16) ti fx mc a0b))
+         (a1 (xa-be-wasm-asm (car rs) (lget tb) (i64 (if (fx= vk 0) 1 5)) (op 132) (else)
+               (xa-be-wasm-spill (xa-be-wasm-unsynced bi ii xs fx) fx)))
+         (re (xa-be-wasm-ops vops (xa-be-wasm-rep-126 (if (fx= vk 0) 2 vk) nil) fx (cdr rs) a1))
+         (a2 (if (null xs)
+               (xa-be-wasm-asm (car re) (call fidx) (end))
+               (xa-be-wasm-asm (car re) (call fidx) (lset tb) (xa-be-wasm-reload-at bi ii xs fx) (lget tb) (end)))))
+    (cons (xa-be-wasm-set dn 126 fx a2) (cdr re))))
+
+;; Inline compact-diet-outlined `cons`, `vec1..8` (cold-spill-classified), and scalar tag guards in hot `-O2` fns.
+(def- xa-be-wasm-emit-hot-compact-inline (nm args ds bi ii fx mc acc)
+  (if (or (not (xa-be-wasm-o mc "o2")) (not (xa-be-wasm-o mc "compact")) (get fx "fn-compact") (get fx "rt-p"))
+    nil
+    (let ((info (xa-be-wasm-fn-info nm mc))
+          (nargs (xa-list-len args)))
+      (if (null info) nil
+        (let ((fidx (nth 0 info))
+              (vk (xa-be-wasm-hot-vec-k nm)))
+          (cond
+            ((and (equal nm "rt_b_cons") (fx= nargs 3) (pairp ds) (null (cdr ds)))
+             (xa-be-wasm-emit-hot-alloc 0 (cdr args) (xa-air-v-dst-name (car ds)) fidx bi ii
+               (xa-be-wasm-across bi ii fx) fx mc acc))
+            ((and (fx> vk 0) (fx= nargs (fx+ vk 1)) (pairp ds) (null (cdr ds)))
+             (xa-be-wasm-emit-hot-alloc vk (cdr args) (xa-air-v-dst-name (car ds)) fidx bi ii
+               (xa-be-wasm-across bi ii fx) fx mc acc))
+            ((and (null ds) (fx= nargs 2)
+                  (or (equal nm "rt_wasm_chk_pair") (equal nm "rt_wasm_chk_int")
+                      (equal nm "rt_wasm_chk_i64") (equal nm "rt_wasm_chk_tag2")))
+             (let* ((ta (get fx "ta"))
+                    (tg (cond ((equal nm "rt_wasm_chk_pair") 1) ((equal nm "rt_wasm_chk_tag2") 2) (t 0)))
+                    (r (xa-be-wasm-op (nth 1 args) 126 nil fx mc acc)))
+               (cons (xa-be-wasm-asm (car r) (ltee ta) (i64 7) (op 131) (i64 tg) (op 82)
+                       (if 64) (lget ta) (call fidx) (end))
+                     (cdr r))))
+            (t nil)))))))
+
+;; Inline Wasm32 fast paths for `call.rt rt_w1d_vec_writable` / `rt_w1d_in_nursery`, primitive `rt_ffi_*`, and hot allocs.
 ;; Semantics match portable runtime routines exactly (with Wasm32 `tc[sandbox] == 0`); returns `(acc . mc)` or `nil`.
 (def xa-be-wasm-emit-call-inline (ins bi ii fx mc acc)
   (let* ((op (str (xa-air-inst-op ins)))
@@ -1670,7 +1736,9 @@
          (cons (xa-be-wasm-set (xa-air-v-dst-name (car ds)) 126 fx a-res) (cdr r0))))
       ((equal op "call.rt")
        (let ((fi (xa-be-wasm-emit-ffi-inline nm args ds bi ii fx mc acc)))
-         (if (not (null fi)) fi (xa-be-wasm-emit-tvec-inline nm args ds bi ii fx mc acc))))
+         (if (not (null fi)) fi
+           (let ((ti (xa-be-wasm-emit-tvec-inline nm args ds bi ii fx mc acc)))
+             (if (not (null ti)) ti (xa-be-wasm-emit-hot-compact-inline nm args ds bi ii fx mc acc))))))
       (t nil))))
 
 ;;; ============================================================================
@@ -2115,24 +2183,35 @@
         (let ((r (xa-be-wasm-compile-fn (vec-ref fns-vec (car p)) dm flm rt-p mc)))
           (xa-be-wasm-par-merge-compile (cdr pairs) fns-vec dm flm rt-p (cdr r) (cons (car r) acc)))))))
 
+;; Collect hot non-compact user function names (`not wasm-compact && not opt-size`) into map `m` for `--wasm-compact`.
+(def- xa-be-wasm-collect-fast-fns (fns m)
+  (if (null fns) m
+    (let* ((f (car fns))
+           (at (xa-air-fn-attrs f))
+           (fast (and (not (xa-air-v-has-attr-p at "wasm-compact")) (not (xa-air-v-has-attr-p at "opt-size")))))
+      (xa-be-wasm-collect-fast-fns (cdr fns) (if fast (put m (xa-air-fn-name f) t) m)))))
+
 ;; Compile AIR functions to Wasm records using deterministic LPT `pmap-vec` waves when large enough.
-(def xa-be-wasm-compile-fns-par (fns dm flm rt-p mc)
-  (if (null fns)
-    (cons nil mc)
-    (let* ((tg (xa-air-opt-par-tag-all fns 0 nil 0))
-           (n (nth 1 tg))
-           (tw (nth 2 tg)))
-      (if (or (fx< n 16) (fx< tw 160))
-        (xa-be-wasm-compile-fns fns dm flm rt-p mc nil)
-        (let* ((mc1 (xa-be-wasm-preintern-fns fns dm rt-p mc))
-               (nw (xa-be-wasm-choose-workers n mc1)))
-          (if (fx<= nw 1)
-            (xa-be-wasm-compile-fns fns dm flm rt-p mc1 nil)
-            (let* ((buckets (xa-air-opt-par-lpt-buckets (nth 0 tg) nw))
-                   (tasks (xa-air-opt-par-mk-tasks buckets (list dm flm rt-p mc1) nil))
-                   (res-vec (pmap-vec xa-be-wasm-par-compile-chunk tasks))
-                   (merged (xa-air-opt-par-merge-runs-idx (xa-be-wasm-par-collect-runs res-vec 0 (vec-len res-vec) nil))))
-              (xa-be-wasm-par-merge-compile merged (xa-air-list-to-vec fns) dm flm rt-p mc1 nil))))))))
+(def xa-be-wasm-compile-fns-par (fns dm flm rt-p mc0)
+  (let ((mc (if (and (not rt-p) (xa-be-wasm-o mc0 "compact"))
+              (xa-be-wasm-mput "fast-fns" (xa-be-wasm-collect-fast-fns fns (or (get mc0 "fast-fns") (map))) mc0)
+              mc0)))
+    (if (null fns)
+      (cons nil mc)
+      (let* ((tg (xa-air-opt-par-tag-all fns 0 nil 0))
+             (n (nth 1 tg))
+             (tw (nth 2 tg)))
+        (if (or (fx< n 16) (fx< tw 160))
+          (xa-be-wasm-compile-fns fns dm flm rt-p mc nil)
+          (let* ((mc1 (xa-be-wasm-preintern-fns fns dm rt-p mc))
+                 (nw (xa-be-wasm-choose-workers n mc1)))
+            (if (fx<= nw 1)
+              (xa-be-wasm-compile-fns fns dm flm rt-p mc1 nil)
+              (let* ((buckets (xa-air-opt-par-lpt-buckets (nth 0 tg) nw))
+                     (tasks (xa-air-opt-par-mk-tasks buckets (list dm flm rt-p mc1) nil))
+                     (res-vec (pmap-vec xa-be-wasm-par-compile-chunk tasks))
+                     (merged (xa-air-opt-par-merge-runs-idx (xa-be-wasm-par-collect-runs res-vec 0 (vec-len res-vec) nil))))
+                (xa-be-wasm-par-merge-compile merged (xa-air-list-to-vec fns) dm flm rt-p mc1 nil)))))))))
 
 ;; True for pure side-effect-free 1-push opcodes whose output followed by `drop` can be elided.
 (def- xa-be-wasm-peep-pure-push-p (op)
@@ -2518,15 +2597,17 @@
       (xa-be-wasm-clr-compose-lmap (cdr ks) cmap (if (null f) lmap (put lmap k f)) np))))
 
 ;; Finish one live function record through resolve, peepholes, stub-folding, `pp-body-rw`, coloring, and relocal.
-(def- xa-be-wasm-finish-one (r tidx amap thunks trap-fn stub-m promo-m compact-p)
+(def- xa-be-wasm-finish-one (r tidx amap thunks trap-fn stub-m promo-m compact-p fast-fns)
   (let* ((np (xa-obj-wasm-len (nth 1 r)))
          (fnm (nth 0 r))
          (pm (if (or (null promo-m) (equal fnm "__wasm_rt_init") (equal fnm "xa_init_program")
                      (equal fnm "rt_init_main_tc"))
                nil promo-m))
          (res0 (xa-be-wasm-peep-opt (xa-be-wasm-resolve-body-promo (nth 4 r) amap thunks pm nil) np))
+         (fast-p (and (not (null fast-fns)) (not (null (get fast-fns fnm)))))
+         (outl-p (cond (fast-p nil) ((and (stringp fnm) (string-eq-at fnm 0 "rt_")) 'rt) (t t)))
          (res1 (if (and (stringp fnm) (string-eq-at fnm 0 "__wasm_")) res0
-                 (xa-be-wasm-peep-stub-loads res0 stub-m (not (and (stringp fnm) (string-eq-at fnm 0 "rt_"))))))
+                 (xa-be-wasm-peep-stub-loads res0 stub-m outl-p)))
          (rw (xa-obj-wasm-pp-body-rw res1 np (nth 3 r) (nth 2 r) trap-fn))
          (cp (xa-be-wasm-color-locals-map (car rw) np (nth 1 r) (nth 3 r)))
          (crev (xa-be-wasm-pcp-ext (xa-be-wasm-post-color-peep (car cp)) np stub-m compact-p))
@@ -2551,17 +2632,17 @@
             (cons (cons w (list pos (car tr) r)) witems) (fx+ live-cnt 1) (cons (nth 0 r) names)))))))
 
 ;; Worker inner loop finishing one LPT bucket of `(pos tidx rec)` items.
-(def- xa-be-wasm-finish-loop (items amap thunks trap-fn stub-m promo-m compact-p acc)
+(def- xa-be-wasm-finish-loop (items amap thunks trap-fn stub-m promo-m compact-p fast-fns acc)
   (if (null items)
     (reverse acc)
     (let ((it (car items)))
-      (xa-be-wasm-finish-loop (cdr items) amap thunks trap-fn stub-m promo-m compact-p
-        (cons (cons (nth 0 it) (xa-be-wasm-finish-one (nth 2 it) (nth 1 it) amap thunks trap-fn stub-m promo-m compact-p)) acc)))))
+      (xa-be-wasm-finish-loop (cdr items) amap thunks trap-fn stub-m promo-m compact-p fast-fns
+        (cons (cons (nth 0 it) (xa-be-wasm-finish-one (nth 2 it) (nth 1 it) amap thunks trap-fn stub-m promo-m compact-p fast-fns)) acc)))))
 
 ;; `pmap-vec` worker finishing one LPT chunk of live Wasm functions.
 (def xa-be-wasm-finish-chunk (task)
   (let ((sh (cdr task)))
-    (xa-be-wasm-finish-loop (car task) (nth 0 sh) (nth 1 sh) (nth 2 sh) (nth 3 sh) (nth 4 sh) (nth 5 sh) nil)))
+    (xa-be-wasm-finish-loop (car task) (nth 0 sh) (nth 1 sh) (nth 2 sh) (nth 3 sh) (nth 4 sh) (nth 5 sh) (nth 6 sh) nil)))
 
 ;; Reassemble finished live records and empty stubs for dead records in exact `0..total-1` order.
 (def- xa-be-wasm-finish-assemble (pos total live-pairs acc)
@@ -2588,12 +2669,13 @@
          (stub-m1 (if (xa-be-wasm-try-noeh-p mc2) nil stub-m))
          (promo-m (get mc2 "promo-m"))
          (compact-p (xa-be-wasm-o mc2 "compact"))
+         (fast-fns (get mc2 "fast-fns"))
          (nw (xa-be-wasm-choose-workers live-cnt mc2))
          (live-pairs
            (if (or (fx< live-cnt 16) (fx<= nw 1))
-             (xa-be-wasm-finish-loop (xa-air-opt-par-strip-idx witems nil) amap thunks trap-fn stub-m1 promo-m compact-p nil)
+             (xa-be-wasm-finish-loop (xa-air-opt-par-strip-idx witems nil) amap thunks trap-fn stub-m1 promo-m compact-p fast-fns nil)
              (let* ((buckets (xa-air-opt-par-lpt-buckets witems nw))
-                    (tasks (xa-air-opt-par-mk-tasks buckets (list amap thunks trap-fn stub-m1 promo-m compact-p) nil))
+                    (tasks (xa-air-opt-par-mk-tasks buckets (list amap thunks trap-fn stub-m1 promo-m compact-p fast-fns) nil))
                     (res-vec (pmap-vec xa-be-wasm-finish-chunk tasks)))
                (xa-air-opt-par-merge-runs-idx (xa-be-wasm-par-collect-runs res-vec 0 (vec-len res-vec) nil))))))
     (list (xa-be-wasm-finish-assemble 0 total live-pairs nil) mc2 names)))

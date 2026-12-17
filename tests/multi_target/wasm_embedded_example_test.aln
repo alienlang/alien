@@ -74,13 +74,16 @@
                "    dsp.e.dsp_ring_fold(1n, 10000n) !== wantFld) throw new Error('dsp_signal mismatch');\n"
                "let ovfTrap = false;\n"
                "try { dsp.e.dsp_ema_step(1n << 61n, 0n); } catch (_) { ovfTrap = true; }\n"
-               "const ep = dsp.e.alien_last_error();\n"
-               "const mem = new Uint8Array(dsp.e.memory.buffer);\n"
-               "let emsg = ''; if (ep) { for (let q = ep; mem[q]; ++q) emsg += String.fromCharCode(mem[q]); }\n"
+               "const readErr = (m) => { const p = m.e.alien_last_error(), b = new Uint8Array(m.e.memory.buffer); let s = ''; if (p) { for (let q = p; b[q]; ++q) s += String.fromCharCode(b[q]); } return s; };\n"
+               "const emsg = readErr(dsp);\n"
                "if (!ovfTrap || !emsg.includes('61-bit i64 range') || dsp.e.dsp_ema_step(100n, 200n) !== 112n) {\n"
                "  throw new Error(`dsp_signal ovf recovery fail: ${ovfTrap} ${emsg}`);\n"
                "}\n"
-               "// 2. interlock_fsm\n"
+               "let rfTrap = false; try { dsp.e.dsp_ring_fold(1n << 61n, 10n); } catch (_) { rfTrap = true; }\n"
+               "if (!rfTrap || !readErr(dsp).includes('61-bit i64 range') || dsp.e.dsp_ring_fold(1n, 10000n) !== wantFld || dsp.e.alien_last_error() !== 0) {\n"
+               "  throw new Error('dsp_ring_fold ovf recovery fail');\n"
+               "}\n"
+               "// 2. interlock_fsm (all action codes 0..8 + out-of-range fail-safe)\n"
                "const il = loadAudit('interlock_fsm');\n"
                "if (il.e.interlock_sweep_two() !== 0n) throw new Error('interlock_sweep_two failed');\n"
                "let st = il.e.interlock_pack(0n, 0n, 0n, 0n, 0n);\n"
@@ -88,15 +91,20 @@
                "st = il.e.interlock_step(st, 5n);\n"
                "st = il.e.interlock_step(st, 2n);\n"
                "if (st !== 3n || il.e.interlock_is_safe(st) !== 1n) throw new Error('interlock active mismatch');\n"
+               "if (il.e.interlock_step(st, 4n) !== 1n || il.e.interlock_step(1n, 3n) !== 3n ||\n"
+               "    il.e.interlock_step(3n, 1n) !== 0n || il.e.interlock_step(3n, 6n) !== 5n ||\n"
+               "    il.e.interlock_step(3n, 9n) !== 1n || il.e.interlock_step(3n, -1n) !== 1n) throw new Error('interlock br_table mismatch');\n"
                "st = il.e.interlock_step(st, 7n);\n"
-               "if ((st & 3n) !== 0n || ((st >> 3n) & 1n) !== 1n) throw new Error('interlock fault mismatch');\n"
-               "// 3. crc8_frame (+ 61-bit max, duplicate bit rejection & negative fail-closed anti-replay checks)\n"
+               "if ((st & 3n) !== 0n || ((st >> 3n) & 1n) !== 1n || il.e.interlock_step(st, 8n) !== 0n) throw new Error('interlock fault mismatch');\n"
+               "// 3. crc8_frame (+ 61-bit max, duplicate bit rejection, negative fail-closed & ovf recovery)\n"
                "const fr = loadAudit('crc8_frame');\n"
                "const hdr = fr.e.frame_pack_hdr(5n, 123n, 64n);\n"
                "if (fr.e.frame_verify_hdr(hdr) !== 1n) throw new Error('frame_verify_hdr valid failed');\n"
                "for (let b = 0n; b < 32n; ++b) {\n"
                "  if (fr.e.frame_verify_hdr(hdr ^ (1n << b)) !== 0n) throw new Error(`crc8 missed flip bit ${b}`);\n"
                "}\n"
+               "let fvTrap = false; try { fr.e.frame_verify_hdr(1n << 61n); } catch (_) { fvTrap = true; }\n"
+               "if (!fvTrap || !readErr(fr).includes('61-bit i64 range') || fr.e.frame_verify_hdr(hdr) !== 1n || fr.e.alien_last_error() !== 0) throw new Error('frame_verify_hdr ovf fail');\n"
                "const fxmax = (1n << 60n) - 1n;\n"
                "if (fr.e.replay_window_accept(100n, 5n, 101n) !== 1n ||\n"
                "    fr.e.replay_window_accept(100n, 5n, 100n) !== 0n ||\n"
@@ -108,7 +116,7 @@
                "    fr.e.replay_window_accept(fxmax, 0n, fxmax - 32n) !== 0n ||\n"
                "    fr.e.replay_window_accept(-1n, 0n, 0n) !== 0n ||\n"
                "    fr.e.replay_window_accept(10n, 0n, -1n) !== 0n) throw new Error('replay_window mismatch');\n"
-               "// 4. power_budget (+ overflow-free 61-bit max power_budget_admit checks)\n"
+               "// 4. power_budget (+ overflow-free 61-bit max power_budget_admit & ewma ovf recovery)\n"
                "const pw = loadAudit('power_budget');\n"
                "if (pw.e.power_ewma_step(1000n, 1800n) !== 1100n ||\n"
                "    pw.e.power_duty_limit(50n, 800n) !== 1000n ||\n"
@@ -118,6 +126,8 @@
                "    pw.e.power_budget_admit(700n, 301n, 1000n) !== 0n ||\n"
                "    pw.e.power_budget_admit(1n << 59n, 1n << 59n, fxmax) !== 0n ||\n"
                "    pw.e.power_budget_admit(1n << 59n, (1n << 59n) - 1n, fxmax) !== 1n) throw new Error('power_budget mismatch');\n"
+               "let ewTrap = false; try { pw.e.power_ewma_step(1n << 61n, 0n); } catch (_) { ewTrap = true; }\n"
+               "if (!ewTrap || !readErr(pw).includes('61-bit i64 range') || pw.e.power_ewma_step(1000n, 1800n) !== 1100n || pw.e.alien_last_error() !== 0) throw new Error('power_ewma ovf fail');\n"
                "console.log(`ALL_4_MODULES_PASS pages=${dsp.pages} imports=0 stripped=1 eh_tag=0 ovf=ok dsp=${dsp.bytes}B il=${il.bytes}B crc8=${fr.bytes}B power=${pw.bytes}B`);\n"))
         (let* ((vr (sh/exec-cmd (list node js work) ""))
                (out (s/trim (at vr 1))))
@@ -130,10 +140,10 @@
 ;; Entry point: build and live-audit all 4 modules in examples/wasm_embedded/ under tight raw and gzip-9 ratchets.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
   (let* ((work (sh/mktemp-dir "alien-wasm-emb-"))
-         (f1 (check-wasm-one "dsp_signal" "examples/wasm_embedded/dsp_signal.aln" (cat work "/dsp_signal.wasm") 4000 2100))
-         (f2 (check-wasm-one "interlock_fsm" "examples/wasm_embedded/interlock_fsm.aln" (cat work "/interlock_fsm.wasm") 4700 2300))
-         (f3 (check-wasm-one "crc8_frame" "examples/wasm_embedded/crc8_frame.aln" (cat work "/crc8_frame.wasm") 4200 2100))
-         (f4 (check-wasm-one "power_budget" "examples/wasm_embedded/power_budget.aln" (cat work "/power_budget.wasm") 4000 2100))
+         (f1 (check-wasm-one "dsp_signal" "examples/wasm_embedded/dsp_signal.aln" (cat work "/dsp_signal.wasm") 2000 1150))
+         (f2 (check-wasm-one "interlock_fsm" "examples/wasm_embedded/interlock_fsm.aln" (cat work "/interlock_fsm.wasm") 3400 1900))
+         (f3 (check-wasm-one "crc8_frame" "examples/wasm_embedded/crc8_frame.aln" (cat work "/crc8_frame.wasm") 3100 1250))
+         (f4 (check-wasm-one "power_budget" "examples/wasm_embedded/power_budget.aln" (cat work "/power_budget.wasm") 1850 1100))
          (f5 (if (fx= (fx+ (fx+ f1 f2) (fx+ f3 f4)) 0)
                (check-runtime-all work (cat work "/verify.mjs"))
                1))
