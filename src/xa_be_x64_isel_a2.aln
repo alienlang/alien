@@ -1394,29 +1394,40 @@
     (if w-fall-p st1 (xa-be-x64-emit (list 7 wlbl) st1))))
 
 ;; True when AIR-L fact list `fs` proves a non-pointer immediate (`fix`, `(tag 0)`, or `(tag 7)` when `allow-tag7`).
-(def- xa-be-x64-facts-imm-p (fs allow-tag7)
+(def xa-be-x64-facts-imm-p (fs allow-tag7)
   (cond
     ((null fs) nil)
     ((let ((f (car fs)))
-       (or (eq f 'fix) (equal f '(tag 0)) (and allow-tag7 (equal f '(tag 7)))))
+       (or (equal f "fix") (eq f 'fix)
+           (and (pairp f) (or (equal (car f) "tag") (eq (car f) 'tag))
+                (pairp (cdr f))
+                (or (equal (nth 1 f) 0) (and allow-tag7 (equal (nth 1 f) 7))))))
      t)
     (t (xa-be-x64-facts-imm-p (cdr fs) allow-tag7))))
 
-;; True when `op` is statically proven to be a tagged fixnum (`tag == 0`).
-(def- xa-be-x64-vec-make-fix-p (op valtbl)
+;; True when `op` is statically proven to be a tagged fixnum (`tag == 0`) via O(1) valtbl opcode/fact lookup.
+(def xa-be-x64-vec-make-fix-p (op valtbl)
   (let ((tg (xa-air-v-op-tag op)))
     (cond
       ((eq tg 'imm-i) (xa-be-x64-fixnum-fits (xa-air-v-op-arg1 op)))
-      ((eq tg 'var) (xa-be-x64-facts-imm-p (xa-air-v-val-facts (xa-air-v-op-arg1 op) valtbl) nil))
+      ((eq tg 'var)
+       (let ((ve (xa-air-v-val-entry (xa-air-v-op-arg1 op) valtbl)))
+         (and (not (null ve))
+              (or (equal (str (nth 5 ve)) "l.fix.word")
+                  (xa-be-x64-facts-imm-p (nth 2 ve) nil)))))
       (t nil))))
 
 ;; True when `op` is statically proven to be a non-pointer immediate (`tag == 0` or `tag == 7`: fixnum, nil, bool).
-(def- xa-be-x64-vec-make-imm-p (op valtbl)
+(def xa-be-x64-vec-make-imm-p (op valtbl)
   (let ((tg (xa-air-v-op-tag op)))
     (cond
       ((or (eq tg 'imm-nil) (eq tg 'imm-t)) t)
       ((eq tg 'imm-i) (xa-be-x64-fixnum-fits (xa-air-v-op-arg1 op)))
-      ((eq tg 'var) (xa-be-x64-facts-imm-p (xa-air-v-val-facts (xa-air-v-op-arg1 op) valtbl) t))
+      ((eq tg 'var)
+       (let ((ve (xa-air-v-val-entry (xa-air-v-op-arg1 op) valtbl)))
+         (and (not (null ve))
+              (or (equal (str (nth 5 ve)) "l.fix.word")
+                  (xa-be-x64-facts-imm-p (nth 2 ve) t)))))
       (t nil))))
 
 ;; Inline small-n (0..24) immediate-init bump-alloc fast path for `call.rt rt_b_vec_make(n_v, init)` on x86-64.
