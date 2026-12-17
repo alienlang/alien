@@ -1710,7 +1710,7 @@
 (def xav-a64-sa-top-sum ((rm i64)) -> vec
   (vec (fxor rm (fxor (fxshl 4294902015 8) (fxor 1099511627776 6597069766656)))
        1099511627775 1099511627775 1099511627775 1099511627775
-       (fxor 1048575 (fxor (fxshl 1023 20) (fxshl 65535 30))) -281474976710657 8589934591 561850441793536 126100789566636031))
+       (fxor 70368744177664 (fxor 1048575 (fxor (fxshl 1023 20) (fxshl 65535 30)))) -281474976710657 8589934591 561850441793536 126100789566636031))
 
 ;; Pointwise union of two 10-element function summaries (preserves exact TC-sink bits 33..50 only when both sides agree).
 (def xav-a64-sa-sum-or ((a vec) (b vec)) -> vec
@@ -1736,10 +1736,10 @@
   (case op ((mov-rr add-i sub-i add-i12 sub-i12 adds-i subs-i) t) (else nil)))
 
 ;; Fail-closed top-summary fill for every function in `order` when the module fixpoint exhausts its step fuel.
-(def xav-a64-sa-fail-closed ((order list) (sums map)) -> (values map i64 i64 xai-int-int-map i64)
+(def xav-a64-sa-fail-closed ((order list) (sums map)) -> (values map i64 i64 xai-int-int-map i64 i64)
   (let ((top (xav-a64-sa-top-sum 255)))
     (values (xav-list-fold (lambda ((acc map) nm) -> map (put acc nm top)) sums order)
-      (at top 0) 1023 (put (map) -1 1023) (at top 9))))
+      (at top 0) 1023 (put (map) -1 1023) (at top 9) 4095)))
 
 ;; Update `tcm[30..58]` across `(ldp-off/ldp-post r1 r2 b imm)`, clearing overwritten `r1`/`r2` bits and restoring `380`.
 (def xav-a64-sa-ldp-tcm ((op sym) (r1 i64) (r2 i64) (b i64) (off i64) sp-off (tcm0 i64)) -> i64
@@ -2224,15 +2224,6 @@
          (m (fxor saa sab)))
     (if (fx= m 0) c (xav-a64-merge-oc-loop m saa sab ca cb c))))
 
-;; Additional indirect-call `clo-gen` bits for an address-taken function `nv` whose `oc` params can reach a return.
-(def xav-a64-sa-oc-ataken-gen ((nv vec)) -> i64
-  (let* ((oc (if (fx>= (vec-len nv) 9) (at nv 8) 0))
-         (oc-ret (fxand (fxshr oc 30) 1023)))
-    (if (fx= oc-ret 0)
-      0
-      (fxor 255 (fxor (if (fx= (fxand oc 562949953421312) 0) 0 (fxshl 4294902015 8))
-                  (if (fx= (fxand oc 1125899906842624) 0) 0 1099511627776))))))
-
 ;; Find the single `(lbl Lbody)` immediately above `idx` (within 6 insts, no call/branch/write to `didx`), returning `(values pos lbl)` or `(values -1 nil)`.
 (def- xav-a64-bcs-bce-find-lbl ((imap vec) (j i64) (lim i64) (didx i64))
   (if (fx< j lim)
@@ -2703,7 +2694,7 @@
   (cond ((equal r 31) 1) ((fixnump r) (get-or u r 0)) (t 0)))
 
 ;; Advance GPR unsigned upper-bound map `u` (`0..29 -> exclusive bound > 0`, bit 31 = arithmetic-derived) across one instruction.
-(def- xav-a64-rub-inst ((u xai-int-int-map) (ins list)) -> xai-int-int-map
+(def xav-a64-rub-inst ((u xai-int-int-map) (ins list)) -> xai-int-int-map
   (let ((op (car ins)))
     (case op
       (movz
@@ -2748,11 +2739,11 @@
       (else (xav-a64-rub-kill u (fxand (xav-a64-gpr-write-mask ins) 1073741823) 0)))))
 
 ;; Step `u` across straight-line block instructions `imap[i..e)`.
-(def- xav-a64-rub-blk ((imap vec) (i i64) (e i64) (u xai-int-int-map)) -> xai-int-int-map
+(def xav-a64-rub-blk ((imap vec) (i i64) (e i64) (u xai-int-int-map)) -> xai-int-int-map
   (if (fx>= i e) u (xav-a64-rub-blk imap (fx+ i 1) e (xav-a64-rub-inst u (at imap i)))))
 
 ;; Resolve `(values ok succs ret-ub)` for block `b` (`[s..e)`) of `cfg`; fails closed on unknown branches/tail-calls/unbounded `ret`.
-(def- xav-a64-rub-term ((cfg list) (b i64) (s i64) (e i64) (u xai-int-int-map)) -> (values bool list i64)
+(def xav-a64-rub-term ((cfg list) (b i64) (s i64) (e i64) (u xai-int-int-map)) -> (values bool list i64)
   (let ((imap (nth 0 cfg)) (nb (nth 2 cfg)) (l2b (nth 3 cfg)))
     (if (fx<= e s)
       (if (fx< (fx+ b 1) nb) (values t (list (fx+ b 1)) 0) (values nil nil 0))
@@ -2811,7 +2802,7 @@
                  (put acc r (fxor (fxand (fxor v1 v2) 2147483648) (if (fx> l2 l1) l2 l1))))))))))))
 
 ;; Push successor states `u` onto FIFO worklist `(in-m, qb, inq)`.
-(def- xav-a64-rub-push ((succs list) (u xai-int-int-map) (in-m map) (vis xai-int-int-map) (qb list)
+(def xav-a64-rub-push ((succs list) (u xai-int-int-map) (in-m map) (vis xai-int-int-map) (qb list)
                         (inq xai-int-set)) -> (values map list xai-int-set)
   (if (null succs)
     (values in-m qb inq)
