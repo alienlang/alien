@@ -97,12 +97,103 @@
       "(def xa-cli-main () -> i64"
       "  (if (fx= (loop 12 0) 98304) 0 1))") "\n"))
 
+;; Workload 5: DeltaBlue-shaped alternating 1.01 MiB / 2.015 MiB dead-buffer turnover must stay <= 44 pages (2.75 MiB).
+(def- deltablue-alt-src () -> str
+  (string-join
+    (list
+      "(def- step ((i i64) (acc i64)) -> i64"
+      "  (if (fx<= i 0) acc"
+      "    (let* (((a !i32-vec) (i32-vec-make 264096 i))"
+      "           (va (i32-vec-ref a 264095))"
+      "           ((b !i32-vec) (i32-vec-make 528168 (fx+ i 1)))"
+      "           (vb (i32-vec-ref b 528167)))"
+      "      (step (fx- i 1) (fx+ acc (fx+ va vb))))))"
+      "(def xa-cli-main () -> i64"
+      "  (if (fx= (step 8 0) 80) 0 1))") "\n"))
+
+;; Generic Wasm32 audit regression runner compiling `src` with `extra-flags` and checking via custom `js-body`.
+(def- run-audit-case ((name str) (opt str) (src str) (extra-flags (list str)) (js-body str) (has-node bool)) -> i64 (!io !fs-ro !fs-rw !exec !try)
+  (sh/with-temp-dir "alien-wasm-emb-aud."
+    (lambda (td)
+      (let* ((aln (cat td "/" name ".aln")) (wasm (cat td "/" name ".wasm")) (js (cat td "/run.js"))
+             (cmd (append (list "build/alien" opt "--target" "wasm32-unknown-unknown")
+                    (append extra-flags (list "--verify-ir" "--file" aln "--out-obj" wasm)))))
+        (write-file aln src)
+        (write-file js js-body)
+        (let ((cr (sh/exec-cmd cmd "")))
+          (if (not (fx= (at cr 0) 0))
+            (progn (print-err (cat "[FAIL] compile " name ":\n" (at cr 1) (at cr 2))) 1)
+            (if (not has-node)
+              (progn (print (cat "[SKIP] " name ": node not found (--verify-ir compile PASS)")) 0)
+              (let ((rr (sh/exec-cmd (list "node" js wasm) "")))
+                (if (not (fx= (at rr 0) 0))
+                  (progn (print-err (cat "[FAIL] run " name ":\n" (at rr 1) (at rr 2))) 1)
+                  (progn (print (cat "[PASS] " name ": " (s/trim (at rr 1)))) 0))))))))))
+
+;; Audit regressions: rskip+vec3 cold-spill, --lib P=32 OOM rollback with live persistent ffi-state root,
+;; P=55 best-effort headroom with observable churn, gc_stress, and -O1/-O2 fixret soundness traps.
+(def- run-audit-regressions ((has-node bool)) -> i64 (!io !fs-ro !fs-rw !exec !try)
+  (let* ((a1 (run-audit-case "rskip_vec3" "-O2"
+               (string-join (list "(def- churn ((n i64) (acc (list i64))) -> (list i64) (if (fx<= n 0) acc (churn (fx- n 1) (cons n acc))))"
+                                  "(def- sl ((v (vec i64)) (i i64) (acc i64)) -> i64 (if (fx<= i 0) acc (sl v (fx- i 1) (fx+ acc (vec-ref v 0)))))"
+                                  "(def- tf ((n i64)) -> i64 (let* ((v (vec 100 200 300)) (acc (sl v n 0)) (_ (churn 3000 nil)) (w (vec 1 2 3))) (fx+ (fx+ (vec-ref v 0) (vec-ref v 1)) (fx+ (vec-ref v 2) (fx+ (vec-ref w 0) acc)))))"
+                                  "(def xa-cli-main () -> i64 (if (fx= (tf 100) 10601) 0 1))") "\n")
+               (list "--wasm-compact" "--gc-size" "65536")
+               "const fs=require('fs');const ex=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2])),{}).exports;const rc=ex.main();if(rc!==0)process.exit(1);console.log('rc=0');"
+               has-node))
+         (a2 (run-audit-case "oom_rollback_p32" "-O2"
+               (string-join (list "(def- build-p ((n i64) (acc any)) -> any (if (fx<= n 0) acc (build-p (fx- n 1) (cons n acc))))"
+                                  "(def- chk-p ((l any) (i i64) (n i64)) -> bool (if (fx> i n) (null l) (and (pairp l) (fx= (car l) i) (chk-p (cdr l) (fx+ i 1) n))))"
+                                  "(def- trigger ((n i64) (acc any)) -> any (if (fx<= n 0) acc (trigger (fx- n 1) (cons (vec n (fx+ n 1) (fx+ n 2)) acc))))"
+                                  "(def- fill-u8 ((u u8-vec) (i i64) (n i64)) -> u8-vec (if (fx>= i n) u (fill-u8 (u8-vec-set u i (fxand (fx+ i 17) 255)) (fx+ i 1) n)))"
+                                  "(def- chk-u8 ((u u8-vec) (i i64) (n i64)) -> bool (if (fx>= i n) t (and (fx= (u8-vec-ref u i) (fxand (fx+ i 17) 255)) (chk-u8 u (fx+ i 1) n))))"
+                                  "(def setup ((n i64)) -> i64 (!ffi) (let* ((kl (build-p n nil)) (ks (cat \"rollback-\" (str 12345))) (ku (fill-u8 (u8-vec-make 300 0) 0 300)) (ksym (sym \"rollback_sym\"))) (ffi-state-set (vec kl ks ku ksym)) n))"
+                                  "(def boom ((n i64)) -> i64 (if (pairp (trigger n nil)) 1 0))"
+                                  "(def verify ((n i64)) -> i64 (!ffi) (let* ((_ (build-p 2000 nil)) (st (ffi-state-get)) (kl (vec-ref st 0)) (ks (vec-ref st 1)) (ku (vec-ref st 2)) (ksym (vec-ref st 3))) (if (and (equal ks \"rollback-12345\") (chk-u8 ku 0 300) (eq ksym (sym \"rollback_sym\")) (chk-p kl 1 n)) n -1)))"
+                                  "(export-c \"setup\" setup ((n i64)) -> i64) (export-c \"boom\" boom ((n i64)) -> i64) (export-c \"verify\" verify ((n i64)) -> i64)") "\n")
+               (list "--lib" "--wasm-embedded" "--wasm-max-pages" "32")
+               "const fs=require('fs');const ex=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2])),{}).exports;const rerr=()=>{const p=ex.alien_last_error(),b=new Uint8Array(ex.memory.buffer);let s='';if(p){for(let q=p;b[q];++q)s+=String.fromCharCode(b[q]);}return s;};const s0=ex.setup(8000n),p0=ex.memory.buffer.byteLength>>>16;let t1=false,t2=false;try{ex.boom(40000n);}catch(_){t1=true;}const e1=rerr(),p1=ex.memory.buffer.byteLength>>>16;ex.alien_wasm_reset();const v1=ex.verify(8000n);try{ex.boom(40000n);}catch(_){t2=true;}const e2=rerr(),p2=ex.memory.buffer.byteLength>>>16;ex.alien_wasm_reset();const v2=ex.verify(8000n);if(!t1||!t2||!e1.includes('Out of memory')||!e2.includes('Out of memory')||p0>=p1||p1!==32||p2!==32||v1!==s0||v2!==s0)process.exit(1);console.log('recovered=ok n='+v2+' pages='+p2);"
+               has-node))
+         (a3 (run-audit-case "headroom_p55" "-O2"
+               (string-join (list "(def- build ((n i64) (acc any)) -> any (if (fx<= n 0) acc (build (fx- n 1) (cons n acc))))"
+                                  "(def- sum ((l any) (k i64)) -> i64 (if (pairp l) (sum (cdr l) (fx+ k (car l))) k))"
+                                  "(def- churn ((k i64) (acc i64)) -> i64 (if (fx<= k 0) acc (churn (fx- k 1) (fx+ acc (sum (build 2000 nil) 0)))))"
+                                  "(def xa-cli-main () -> i64 (let* ((l (build 18000 nil)) (c1 (churn 60 0)) (l2 (build 18000 l)) (c2 (churn 60 0))) (if (and (fx= (sum l2 0) 324018000) (fx= c1 120060000) (fx= c2 120060000)) 0 1)))") "\n")
+               (list "--wasm-embedded" "--wasm-max-pages" "55")
+               "const fs=require('fs');const ex=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2])),{}).exports;if(ex.main()!==0)process.exit(1);const p=ex.memory.buffer.byteLength>>>16;if(p>55)process.exit(1);console.log('pages='+p);"
+               has-node))
+         (a4 (run-audit-case "gc_stress_vecs" "-O2"
+               (string-join (list "(def- mk-v ((n i64) (last (vec i64))) -> (vec i64) (if (fx<= n 0) last (mk-v (fx- n 1) (vec n (fx+ n 1) (fx+ n 2)))))"
+                                  "(def- mk-vm ((n i64) (acc i64)) -> i64 (if (fx<= n 0) acc (mk-vm (fx- n 1) (fx+ acc (vec-ref (vec-make 5 n) 0)))))"
+                                  "(def tv ((n i64)) -> i64 (vec-ref (mk-v n (vec 0 0 0)) 0))"
+                                  "(def tvm ((n i64)) -> i64 (mk-vm n 0))"
+                                  "(export-c \"tv\" tv ((n i64)) -> i64) (export-c \"tvm\" tvm ((n i64)) -> i64)") "\n")
+               (list "--lib" "--wasm-compact")
+               "const fs=require('fs');const ex=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2])),{}).exports;ex.alien_wasm_gc_stress(1);const r1=ex.tv(100n),c1=ex.alien_wasm_gc_stress_count(),r2=ex.tvm(50n),c2=ex.alien_wasm_gc_stress_count();if(r1!==1n||c1<100n||r2!==1275n||c2<c1+50n)process.exit(1);console.log('c1='+c1+' c2='+c2);"
+               has-node))
+         (bool-src (string-join (list "(def id-bool ((x any)) -> any x)"
+                                      "(export-c \"id_bool\" id-bool ((x bool)) -> i64)") "\n"))
+         (bool-js "const fs=require('fs');const ex=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2])),{}).exports;let t0=false,t1=false;try{ex.id_bool(0);}catch(_){t0=true;}try{ex.id_bool(1);}catch(_){t1=true;}if(!t0||!t1)process.exit(1);console.log('trapped=true');")
+         (a5 (run-audit-case "fixret_bool_o1" "-O1" bool-src (list "--lib" "--wasm-embedded") bool-js has-node))
+         (a6 (run-audit-case "fixret_bool_o2" "-O2" bool-src (list "--lib" "--wasm-embedded") bool-js has-node))
+         (mr-src (string-join (list "(def- ida ((x any) (k i64)) -> any (if (fx<= k 0) x (idb x (fx- k 1))))"
+                                    "(def- idb ((x any) (k i64)) -> any (if (fx<= k 0) x (ida x (fx- k 1))))"
+                                    "(def- pick ((n i64)) -> any (if (fx= n 0) 5 nil))"
+                                    "(def g ((n i64)) -> any (ida (pick n) n))"
+                                    "(export-c \"g\" g ((n i64)) -> i64)") "\n"))
+         (mr-js "const fs=require('fs');const ex=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2])),{}).exports;const r0=ex.g(0n);let tr=false;try{ex.g(3n);}catch(_){tr=true;}if(r0!==5n||!tr)process.exit(1);console.log('trapped=true');")
+         (a7 (run-audit-case "fixret_mutrec_o1" "-O1" mr-src (list "--lib" "--wasm-embedded") mr-js has-node))
+         (a8 (run-audit-case "fixret_mutrec_o2" "-O2" mr-src (list "--lib" "--wasm-embedded") mr-js has-node)))
+    (if (and (fx= a1 0) (fx= a2 0) (fx= a3 0) (fx= a4 0) (fx= a5 0) (fx= a6 0) (fx= a7 0) (fx= a8 0)) 0 1)))
+
 (def xa-cli-main () -> i64 (!io !fs-ro !fs-rw !exec !try)
   (let* ((has-node (fx= (at (sh/exec-cmd (list "node" "-v") "") 0) 0))
          (r1 (run-peak-case "dead_churn" (dead-churn-src) 64 has-node))
          (r2 (run-peak-case "live_direct" (live-direct-src) 62 has-node))
          (r3 (run-peak-case "live_pass2" (live-pass2-src) 112 has-node))
-         (r4 (run-peak-case "tree_churn" (tree-churn-src) 48 has-node)))
-    (if (and (fx= r1 0) (fx= r2 0) (fx= r3 0) (fx= r4 0))
+         (r4 (run-peak-case "tree_churn" (tree-churn-src) 48 has-node))
+         (r5 (run-peak-case "deltablue_alt" (deltablue-alt-src) 44 has-node))
+         (r6 (run-audit-regressions has-node)))
+    (if (and (fx= r1 0) (fx= r2 0) (fx= r3 0) (fx= r4 0) (fx= r5 0) (fx= r6 0))
       (progn (print "PASS: wasm_embedded_gc_peak_test") 0)
       1)))
