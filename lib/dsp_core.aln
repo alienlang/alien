@@ -15,7 +15,7 @@
           dsplimits-max-ratio dsplimits-max-work
           dsp-max-lanes dsp-default-limits dsp-limits-clamp dsp-cap-samples dsp-cap-taps dsp-cap-order
           dsp-cap-ratio dsp-cap-work
-          dsp-pi dsp-two-pi dsp-inf dsp-nan dsp-fabs dsp-fmin dsp-fmax dsp-finite-p dsp-all-finite-p dsp-max-abs
+          dsp-pi dsp-two-pi dsp-inf dsp-nan dsp-fabs dsp-fmin dsp-fmax dsp-finite-p dsp-all-finite-p dsp-range-finite-p dsp-max-abs
           dsp-floor dsp-tan dsp-ln dsp-log10 dsp-pow10 dsp-db-to-amp dsp-amp-to-db dsp-sinc dsp-bessel-i0 dsp-bessel-i0e
           dsp-kaiser-beta dsp-kaiser-atten
           dsp-check-signal dsp-check-rate dsp-check-band dsp-check-work dsp-mul-cap
@@ -101,6 +101,21 @@
       ((fx>= i n) t)
       ((f64= (f64- (f64-vec-ref v i) (f64-vec-ref v i)) 0.0) (finite-scan v (fx+ i 1) n))
       (t nil)))
+
+  ;; 4-way unrolled lane sum of v[i..hi) for fast range finiteness pre-check.
+  (def- range-sum4 ((v f64-vec) (i i64) (hi4 i64) (hi i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> f64
+    (cond
+      ((fx< i hi4)
+       (range-sum4 v (fx+ i 4) hi4 hi
+                   (f64+ s0 (f64-vec-ref v i)) (f64+ s1 (f64-vec-ref v (fx+ i 1)))
+                   (f64+ s2 (f64-vec-ref v (fx+ i 2))) (f64+ s3 (f64-vec-ref v (fx+ i 3)))))
+      ((fx< i hi) (range-sum4 v (fx+ i 1) hi4 hi (f64+ s0 (f64-vec-ref v i)) s1 s2 s3))
+      (t (f64+ (f64+ s0 s1) (f64+ s2 s3)))))
+
+  ;; t iff every lane of v[lo..hi) is finite; a finite 4-way lane sum proves it in one pass, else scans.
+  (def dsp-range-finite-p ((v f64-vec) (lo i64) (hi i64)) -> bool
+    (let ((hi4 (fx+ lo (fxand (fx- hi lo) (fx- 0 4)))))
+      (if (dsp-finite-p (range-sum4 v lo hi4 hi 0.0 0.0 0.0 0.0)) t (finite-scan v lo hi))))
 
   ;; t iff every lane of v is finite; a finite AVX2 lane sum proves it in one pass, else the lanes are scanned.
   (def dsp-all-finite-p ((v f64-vec)) -> bool
