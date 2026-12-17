@@ -2884,7 +2884,8 @@
 (def xav-a64-sa-sum-eq-p ((a vec) (b vec)) -> bool
   (and (fx= (at a 0) (at b 0)) (fx= (at a 1) (at b 1)) (fx= (at a 2) (at b 2))
        (fx= (at a 3) (at b 3)) (fx= (at a 4) (at b 4)) (fx= (at a 5) (at b 5))
-       (fx= (at a 6) (at b 6)) (fx= (at a 7) (at b 7)) (fx= (at a 8) (at b 8)) (fx= (at a 9) (at b 9))))
+       (fx= (at a 6) (at b 6)) (fx= (at a 7) (at b 7)) (fx= (at a 8) (at b 8)) (fx= (at a 9) (at b 9))
+       (xav-a64-sa-sum-rno-eq-p a b)))
 
 ;; True when a 10-element function summary is completely empty (all provenance, TC-read, oc & cs words zero).
 (def xav-a64-sa-sum-zero-p ((s vec)) -> bool
