@@ -1420,6 +1420,232 @@
       (chk "drain-begin-all-huge-timeout-no-wrap" ok-huge-tmo))
     6))
 
+;; Forward one HEAD through proxy-forward-http1 to a one-shot raw upstream that answers with wire.
+(def- fwd-head-raw ((wire str)) -> (res/Result wt/WebResp i64) (!io !actors)
+  (let ((req (wt/make-webreq (wt/ProtoH1) "HEAD" "/test" "" "edge.test" nil #() (wt/ReqEmpty) "127.0.0.1" "" 0 "")))
+    (proxy/proxy-forward-http1 req (proxy/upstream-target-new "127.0.0.1" (raw-upstream wire 4096 1) 1)
+      (proxy/trusted-proxy-private-cfg 4) (proxy/make-circuitcfg 2 5000 1000 5000 4096) "gw")))
+
+;; Regression: proxy-prepare-upstream-headers preserves RFC 7239 Forwarded chains, enforces max-hops=0 and
+;; Connection-nominated hop-by-hop stripping, and read-upstream-resp preserves HEAD Content-Length via RespHeadLen.
+(def- test-upstream-forwarded-and-head-len () -> i64 (!io !actors)
+  (let* ((cfg (proxy/trusted-proxy-private-cfg 4))
+         (cfg0 (proxy/trusted-proxy-private-cfg 0))
+         (r-fwd1 (mk-req (wt/ProtoH1) "10.0.0.1:50000" "api.test"
+                   (list (cons "Forwarded" "for=203.0.113.5;proto=https;host=app.example.com"))))
+         (u-fwd1 (proxy/proxy-prepare-upstream-headers r-fwd1 cfg "gw"))
+         (r-fwd2 (mk-req (wt/ProtoH1) "10.0.0.1:50000" "api.test"
+                   (list (cons "Forwarded" "for=1.1.1.1, for=203.0.113.5, for=10.0.0.2"))))
+         (u-fwd2 (proxy/proxy-prepare-upstream-headers r-fwd2 cfg "gw"))
+         (r-fwd-v6 (mk-req (wt/ProtoH1) "10.0.0.1:50000" "api.test"
+                     (list (cons "Forwarded" "for=\"[2001:db8::1]:443\""))))
+         (u-fwd-v6 (proxy/proxy-prepare-upstream-headers r-fwd-v6 cfg "gw"))
+         (r-fwd-bad (mk-req (wt/ProtoH1) "10.0.0.1:50000" "api.test"
+                      (list (cons "Forwarded" "for=not-an-ip"))))
+         (u-fwd-bad (proxy/proxy-prepare-upstream-headers r-fwd-bad cfg "gw"))
+         (r-mh0 (mk-req (wt/ProtoH1) "10.0.0.1:50000" "api.test"
+                  (list (cons "X-Forwarded-For" "1.2.3.4"))))
+         (u-mh0 (proxy/proxy-prepare-upstream-headers r-mh0 cfg0 "gw"))
+         (r-conn-xff (mk-req (wt/ProtoH1) "10.0.0.1:50000" "api.test"
+                       (list (cons "Connection" "x-forwarded-for") (cons "X-Forwarded-For" "1.2.3.4"))))
+         (u-conn-xff (proxy/proxy-prepare-upstream-headers r-conn-xff cfg "gw"))
+         (r-conn-fwd (mk-req (wt/ProtoH1) "10.0.0.1:50000" "api.test"
+                       (list (cons "Connection" "forwarded") (cons "Forwarded" "for=203.0.113.5"))))
+         (u-conn-fwd (proxy/proxy-prepare-upstream-headers r-conn-fwd cfg "gw"))
+         (h-cl (fwd-head-raw "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 1048576\r\n\r\n"))
+         (h-zero (fwd-head-raw "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 0\r\n\r\n"))
+         (h-chunk (fwd-head-raw "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n"))
+         (h-204 (fwd-head-raw "HTTP/1.1 204 No Content\r\n\r\n")))
+    (chk "prep-fwd-single-client-ip" (equal (hdr-val u-fwd1 "x-forwarded-for") "203.0.113.5, 10.0.0.1"))
+    (chk "prep-fwd-proto-and-host"
+      (and (equal (hdr-val u-fwd1 "x-forwarded-proto") "https")
+           (equal (hdr-val u-fwd1 "x-forwarded-host") "app.example.com")))
+    (chk "prep-fwd-multihop-drops-spoofed-left"
+      (equal (hdr-val u-fwd2 "x-forwarded-for") "203.0.113.5, 10.0.0.2, 10.0.0.1"))
+    (chk "prep-fwd-ipv6-bracketed-port" (equal (hdr-val u-fwd-v6 "x-forwarded-for") "2001:db8::1, 10.0.0.1"))
+    (chk "prep-fwd-malformed-peer-only" (equal (hdr-val u-fwd-bad "x-forwarded-for") "10.0.0.1"))
+    (chk "prep-max-hops-zero-peer-only" (equal (hdr-val u-mh0 "x-forwarded-for") "10.0.0.1"))
+    (chk "prep-conn-nominated-xff-stripped" (equal (hdr-val u-conn-xff "x-forwarded-for") "10.0.0.1"))
+    (chk "prep-conn-nominated-fwd-stripped" (equal (hdr-val u-conn-fwd "x-forwarded-for") "10.0.0.1"))
+    (chk "head-200-preserves-content-length"
+      (match h-cl ((res/Ok resp) (fx= (wt/resp-head-len (wt/webresp-body resp)) 1048576)) (_ nil)))
+    (chk "head-200-preserves-zero-length"
+      (match h-zero ((res/Ok resp) (fx= (wt/resp-head-len (wt/webresp-body resp)) 0)) (_ nil)))
+    (chk "head-200-chunked-omits-length"
+      (match h-chunk ((res/Ok resp) (fx= (wt/resp-head-len (wt/webresp-body resp)) -1)) (_ nil)))
+    (chk "head-204-uses-resp-empty"
+      (match h-204 ((res/Ok resp) (fx= (wt/resp-head-len (wt/webresp-body resp)) -2)) (_ nil)))
+    12))
+
+;; Pin every edge of upstream X-Forwarded-For / Forwarded relay (all-trusted, multi-line wire order,
+;; line-crossing trusted hops, max-hops truncation, obfuscated hop truncation, and XFF precedence).
+(def- test-upstream-forwarded-relay-edges () -> i64
+  (let* ((cfg (proxy/trusted-proxy-private-cfg 4))
+         (cfg1 (proxy/trusted-proxy-private-cfg 1))
+         (u-all (proxy/proxy-prepare-upstream-headers
+                  (mk-req (wt/ProtoH1) "10.0.0.1:50000" "api.test"
+                    (list (cons "Forwarded" "for=10.0.0.3, for=10.0.0.2")))
+                  cfg "gw"))
+         (u-flines (proxy/proxy-prepare-upstream-headers
+                     (mk-req (wt/ProtoH1) "10.0.0.1:50000" "api.test"
+                       (list (cons "Forwarded" "for=1.1.1.1") (cons "Forwarded" "for=203.0.113.5")))
+                     cfg "gw"))
+         (u-fcross (proxy/proxy-prepare-upstream-headers
+                     (mk-req (wt/ProtoH1) "10.0.0.1:50000" "api.test"
+                       (list (cons "Forwarded" "for=198.51.100.1")
+                             (cons "Forwarded" "for=10.0.0.3")
+                             (cons "Forwarded" "for=10.0.0.2")))
+                     cfg "gw"))
+         (u-xlines (proxy/proxy-prepare-upstream-headers
+                     (mk-req (wt/ProtoH1) "10.0.0.1:50000" "api.test"
+                       (list (cons "X-Forwarded-For" "1.1.1.1") (cons "X-Forwarded-For" "203.0.113.5")))
+                     cfg "gw"))
+         (u-mh1 (proxy/proxy-prepare-upstream-headers
+                  (mk-req (wt/ProtoH1) "10.0.0.1:50000" "api.test"
+                    (list (cons "Forwarded" "for=198.51.100.1, for=10.0.0.3, for=10.0.0.2")))
+                  cfg1 "gw"))
+         (u-obf (proxy/proxy-prepare-upstream-headers
+                  (mk-req (wt/ProtoH1) "10.0.0.1:50000" "api.test"
+                    (list (cons "Forwarded" "for=198.51.100.1, for=_hidden, for=10.0.0.2")))
+                  cfg "gw"))
+         (u-both (proxy/proxy-prepare-upstream-headers
+                   (mk-req (wt/ProtoH1) "10.0.0.1:50000" "api.test"
+                     (list (cons "X-Forwarded-For" "6.6.6.6") (cons "Forwarded" "for=1.2.3.4")))
+                   cfg "gw"))
+         (u-untr (proxy/proxy-prepare-upstream-headers
+                   (mk-req (wt/ProtoH1) "203.0.113.5:50000" "api.test"
+                     (list (cons "X-Forwarded-For" "1.2.3.4")))
+                   cfg "gw"))
+         (u-xbad (proxy/proxy-prepare-upstream-headers
+                   (mk-req (wt/ProtoH1) "10.0.0.1:50000" "api.test"
+                     (list (cons "X-Forwarded-For" "not-an-ip, 1.2.3.4")))
+                   cfg "gw"))
+         (u-vias (proxy/proxy-prepare-upstream-headers
+                   (mk-req (wt/ProtoH1) "10.0.0.1:50000" "api.test"
+                     (list (cons "Via" "1.1 edge-a") (cons "Via" "1.1 edge-b")))
+                   cfg "gw")))
+    (chk "relay-fwd-all-trusted" (equal (hdr-val u-all "x-forwarded-for") "10.0.0.3, 10.0.0.2, 10.0.0.1"))
+    (chk "relay-fwd-lines-wire-order" (equal (hdr-val u-flines "x-forwarded-for") "203.0.113.5, 10.0.0.1"))
+    (chk "relay-fwd-lines-cross-trusted"
+      (equal (hdr-val u-fcross "x-forwarded-for") "198.51.100.1, 10.0.0.3, 10.0.0.2, 10.0.0.1"))
+    (chk "relay-xff-lines-wire-order" (equal (hdr-val u-xlines "x-forwarded-for") "1.1.1.1, 203.0.113.5, 10.0.0.1"))
+    (chk "relay-fwd-max-hops-truncated" (equal (hdr-val u-mh1 "x-forwarded-for") "10.0.0.2, 10.0.0.1"))
+    (chk "relay-fwd-malformed-truncated" (equal (hdr-val u-obf "x-forwarded-for") "10.0.0.2, 10.0.0.1"))
+    (chk "relay-xff-wins-over-forwarded" (equal (hdr-val u-both "x-forwarded-for") "6.6.6.6, 10.0.0.1"))
+    (chk "relay-untrusted-peer-drops-valid-xff" (equal (hdr-val u-untr "x-forwarded-for") "203.0.113.5"))
+    (chk "relay-xff-filters-invalid-tokens" (equal (hdr-val u-xbad "x-forwarded-for") "1.2.3.4, 10.0.0.1"))
+    (chk "relay-via-preserves-wire-order" (equal (hdr-val u-vias "via") "1.1 edge-a, 1.1 edge-b, 1.1 gw"))
+    10))
+
+;; Pin RFC 9110 7.6.1 Connection-nominated stripping parity between proxy-extract-client and upstream relay,
+;; including X-Forwarded-Proto/Host, multi-line mixed-case Connection headers, and negative non-nominated control.
+(def- test-conn-nominated-forwarding-parity () -> i64
+  (let* ((cfg (proxy/trusted-proxy-private-cfg 4))
+         (r-mix (mk-req (wt/ProtoH1) "10.0.0.1:50000" "api.test"
+                  (list (cons "Connection" "x-forwarded-for")
+                        (cons "X-Forwarded-For" "6.6.6.6")
+                        (cons "Forwarded" "for=1.2.3.4;proto=https;host=fwd.example"))))
+         (ci-mix (proxy/proxy-extract-client r-mix cfg))
+         (u-mix (proxy/proxy-prepare-upstream-headers r-mix cfg "gw"))
+         (r-xff (mk-req (wt/ProtoH1) "10.0.0.1:50000" "api.test"
+                  (list (cons "Connection" "x-forwarded-for") (cons "X-Forwarded-For" "6.6.6.6"))))
+         (ci-xff (proxy/proxy-extract-client r-xff cfg))
+         (u-xff (proxy/proxy-prepare-upstream-headers r-xff cfg "gw"))
+         (r-fwd (mk-req (wt/ProtoH1) "10.0.0.1:50000" "api.test"
+                  (list (cons "Connection" "forwarded")
+                        (cons "Forwarded" "for=203.0.113.5;proto=https;host=evil.example"))))
+         (ci-fwd (proxy/proxy-extract-client r-fwd cfg))
+         (u-fwd (proxy/proxy-prepare-upstream-headers r-fwd cfg "gw"))
+         (r-xfp (mk-req (wt/ProtoH1) "10.0.0.1:50000" "api.test"
+                  (list (cons "Connection" "x-forwarded-proto")
+                        (cons "X-Forwarded-For" "6.6.6.6")
+                        (cons "X-Forwarded-Proto" "https")
+                        (cons "X-Forwarded-Host" "keep.example"))))
+         (ci-xfp (proxy/proxy-extract-client r-xfp cfg))
+         (u-xfp (proxy/proxy-prepare-upstream-headers r-xfp cfg "gw"))
+         (r-xfh (mk-req (wt/ProtoH1) "10.0.0.1:50000" "api.test"
+                  (list (cons "Connection" "x-forwarded-host")
+                        (cons "X-Forwarded-For" "6.6.6.6")
+                        (cons "X-Forwarded-Proto" "https")
+                        (cons "X-Forwarded-Host" "drop.example"))))
+         (ci-xfh (proxy/proxy-extract-client r-xfh cfg))
+         (u-xfh (proxy/proxy-prepare-upstream-headers r-xfh cfg "gw"))
+         (r-all (mk-req (wt/ProtoH1) "10.0.0.1:50000" "api.test"
+                  (list (cons "CONNECTION" "keep-alive, X-FORWARDED-FOR")
+                        (cons "cOnNeCtIoN" "x-Forwarded-Proto")
+                        (cons "Connection" "X-Forwarded-Host, Forwarded")
+                        (cons "X-Forwarded-For" "6.6.6.6")
+                        (cons "Forwarded" "for=1.2.3.4;proto=https;host=evil.example")
+                        (cons "X-Forwarded-Proto" "https")
+                        (cons "X-Forwarded-Host" "evil.example"))))
+         (ci-all (proxy/proxy-extract-client r-all cfg))
+         (u-all (proxy/proxy-prepare-upstream-headers r-all cfg "gw"))
+         (r-neg (mk-req (wt/ProtoH1) "10.0.0.1:50000" "api.test"
+                  (list (cons "Connection" "keep-alive, X-Custom-Hop")
+                        (cons "X-Custom-Hop" "secret")
+                        (cons "X-Forwarded-For" "6.6.6.6")
+                        (cons "X-Forwarded-Proto" "https")
+                        (cons "X-Forwarded-Host" "good.example"))))
+         (ci-neg (proxy/proxy-extract-client r-neg cfg))
+         (u-neg (proxy/proxy-prepare-upstream-headers r-neg cfg "gw"))
+         (ci-xl (proxy/proxy-extract-client
+                  (mk-req (wt/ProtoH1) "10.0.0.1:50000" "api.test"
+                    (list (cons "X-Forwarded-For" "1.1.1.1") (cons "X-Forwarded-For" "203.0.113.5")))
+                  cfg))
+         (ci-fl (proxy/proxy-extract-client
+                  (mk-req (wt/ProtoH1) "10.0.0.1:50000" "api.test"
+                    (list (cons "Forwarded" "for=1.1.1.1") (cons "Forwarded" "for=203.0.113.5")))
+                  cfg)))
+    (chk "conn-xff-drops-to-forwarded-parity"
+      (and (equal (proxy/clientinfo-client-ip ci-mix) "1.2.3.4")
+           (equal (proxy/clientinfo-proto ci-mix) "https")
+           (equal (proxy/clientinfo-host ci-mix) "fwd.example")
+           (equal (hdr-val u-mix "x-forwarded-for") "1.2.3.4, 10.0.0.1")
+           (equal (hdr-val u-mix "x-forwarded-proto") "https")
+           (equal (hdr-val u-mix "x-forwarded-host") "fwd.example")))
+    (chk "conn-xff-only-stripped-parity"
+      (and (equal (proxy/clientinfo-client-ip ci-xff) "10.0.0.1")
+           (equal (hdr-val u-xff "x-forwarded-for") "10.0.0.1")))
+    (chk "conn-fwd-only-stripped-parity"
+      (and (equal (proxy/clientinfo-client-ip ci-fwd) "10.0.0.1")
+           (equal (proxy/clientinfo-proto ci-fwd) "http")
+           (equal (proxy/clientinfo-host ci-fwd) "api.test")
+           (equal (hdr-val u-fwd "x-forwarded-for") "10.0.0.1")
+           (equal (hdr-val u-fwd "x-forwarded-proto") "http")
+           (equal (hdr-val u-fwd "x-forwarded-host") "api.test")))
+    (chk "conn-xfp-only-stripped-parity"
+      (and (equal (proxy/clientinfo-client-ip ci-xfp) "6.6.6.6")
+           (equal (proxy/clientinfo-proto ci-xfp) "http")
+           (equal (proxy/clientinfo-host ci-xfp) "keep.example")
+           (equal (hdr-val u-xfp "x-forwarded-for") "6.6.6.6, 10.0.0.1")
+           (equal (hdr-val u-xfp "x-forwarded-proto") "http")
+           (equal (hdr-val u-xfp "x-forwarded-host") "keep.example")))
+    (chk "conn-xfh-only-stripped-parity"
+      (and (equal (proxy/clientinfo-client-ip ci-xfh) "6.6.6.6")
+           (equal (proxy/clientinfo-proto ci-xfh) "https")
+           (equal (proxy/clientinfo-host ci-xfh) "api.test")
+           (equal (hdr-val u-xfh "x-forwarded-for") "6.6.6.6, 10.0.0.1")
+           (equal (hdr-val u-xfh "x-forwarded-proto") "https")
+           (equal (hdr-val u-xfh "x-forwarded-host") "api.test")))
+    (chk "conn-multiline-mixed-case-strips-all-forwarding"
+      (and (equal (proxy/clientinfo-client-ip ci-all) "10.0.0.1")
+           (equal (proxy/clientinfo-proto ci-all) "http")
+           (equal (proxy/clientinfo-host ci-all) "api.test")
+           (equal (hdr-val u-all "x-forwarded-for") "10.0.0.1")
+           (equal (hdr-val u-all "x-forwarded-proto") "http")
+           (equal (hdr-val u-all "x-forwarded-host") "api.test")))
+    (chk "conn-unrelated-keeps-forwarding-negative"
+      (and (equal (proxy/clientinfo-client-ip ci-neg) "6.6.6.6")
+           (equal (proxy/clientinfo-proto ci-neg) "https")
+           (equal (proxy/clientinfo-host ci-neg) "good.example")
+           (equal (hdr-val u-neg "x-forwarded-for") "6.6.6.6, 10.0.0.1")
+           (equal (hdr-val u-neg "x-forwarded-proto") "https")
+           (equal (hdr-val u-neg "x-forwarded-host") "good.example")
+           (equal (hdr-val u-neg "x-custom-hop") "")))
+    (chk "ci-multiline-xff-wire-order" (equal (proxy/clientinfo-client-ip ci-xl) "203.0.113.5"))
+    (chk "ci-multiline-fwd-wire-order" (equal (proxy/clientinfo-client-ip ci-fl) "203.0.113.5"))
+    9))
+
 ;; Run all pure unit tests and live ACR loopback tests for web.proxy and web.unified.
 (def main () -> i64 (!io !fs-ro !actors !try)
   (let* ((n1 (test-ip-cidr-pure))
@@ -1441,7 +1667,11 @@
          (n17 (test-fwd-walk-invariants))
          (n18 (test-fwd-dialect-and-malformed-regress))
          (n19 (test-upstream-status-line-smuggling))
+         (n20 (test-upstream-forwarded-and-head-len))
+         (n21 (test-upstream-forwarded-relay-edges))
+         (n22 (test-conn-nominated-forwarding-parity))
          (tot (fx+ (fx+ (fx+ (fx+ n1 n2) (fx+ n3 n4)) (fx+ (fx+ n5 n6) (fx+ n7 n8)))
-                   (fx+ (fx+ (fx+ (fx+ n9 n10) (fx+ n11 n12)) (fx+ (fx+ n13 n14) (fx+ n15 n16))) (fx+ (fx+ n17 n18) n19)))))
+                   (fx+ (fx+ (fx+ (fx+ n9 n10) (fx+ n11 n12)) (fx+ (fx+ n13 n14) (fx+ n15 n16)))
+                        (fx+ (fx+ (fx+ n17 n18) (fx+ n19 n20)) (fx+ n21 n22))))))
     (print (cat "PASS proxy_unified_test (" (str tot) " checks)"))
     0))
