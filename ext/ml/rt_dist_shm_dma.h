@@ -5149,7 +5149,7 @@ static void rt_dma_rmsnorm_prepare_capture(RtState *st) {
     if (!st || st->cu.dma_rmsnorm_fn || st->cu.dma_rmsnorm_failed) return;
     bool has_own_dist = false;
     for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
-        if (g_dist_groups[i].active && g_dist_groups[i].owner == (const void *)st) {
+        if (rt_dist_group_live(i)) {
             has_own_dist = true;
             break;
         }

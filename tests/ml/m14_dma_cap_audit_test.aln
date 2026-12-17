@@ -659,12 +659,40 @@
     (free-all! sess (list h-tiny h-huge hw ho))
     t))
 
-;; Worker for Test 10 (w2_v4 mutating sub-1MB AR + default 64KB/256KB AG/RS) + Test 11 (fused/wide/fallback/edge AR+RMSNorm).
-;; T11 (RtDmaCap AR+RMSNorm) ALWAYS runs independently of P2P mode; T10 skips SHM ONLY on NVLink hosts (nvlink=1)
-;; and skips IPC ONLY when peer IPC is unavailable (p2p=0), never hiding a PCIe SHM selector regression.
+;; Cold-capture regression: captures a >1 MB fallback AllReduce + RMSNorm inside CGRAPH_BEGIN with ZERO
+;; prior eager fallback calls on a fresh standalone daemon (verifies rt_dma_rmsnorm_prepare_capture uses rt_dist_group_live).
+(def- check-ar-rmsnorm-cold-fb! ((sess rt/RtSession) (rank i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((rows 64)
+         (cols 16384)
+         (n (fx* rows cols))
+         (vin (fill-in-pat! (f32-vec-make n 0.0) 0 n rank 0))
+         (vw (fill-w-pat! (f32-vec-make cols 0.0) 0 cols))
+         (hin (upload-dt! sess "bf16" vin))
+         (hres (upload-dt! sess "bf16" (fill-res-pat! (f32-vec-make n 0.0) 0 n)))
+         (hw (upload-dt! sess "bf16" vw))
+         (hout (rpc-i64! sess (cat "FILL bf16 " (str n) " 0.0") "cold_fb out"))
+         (cmd (cat "NCCL_ALLREDUCE_RMSNORM_CAPTURE 0 " (str hin) " " (str hres) " " (str hw) " " (str hout)
+                   " " (str rows) " " (str cols) " 1e-5"))
+         (_cb (ok! "cold_fb cb" (rpc! sess "CGRAPH_BEGIN")))
+         (p0 (str (ok! "cold_fb op" (rpc! sess cmd))))
+         (gid (rpc-i64! sess "CGRAPH_END" "cold_fb ce"))
+         (_r (ok! "cold_fb run" (rpc! sess (cat "CGRAPH_RUN " (str gid) " 1 1"))))
+         (vs (download-dt! sess "bf16" hout)))
+    (check! (cat "cold_fb path fallback_*, got=" p0)
+            (or (equal p0 "fallback_shm_dma") (equal p0 "fallback_nccl")))
+    (check-rn-rows! "T11_64x16384_cold_fb" vs 0 8 cols t 1e-5 0.03)
+    (ok! "cold_fb cgf" (rpc! sess (cat "CGRAPH_FREE " (str gid))))
+    (free-all! sess (list hin hres hw hout))
+    t))
+
+;; Worker for Test 10 (w2_v4 mutating sub-1MB AR + default 64KB/256KB AG/RS) + Test 11 (fused/wide/cold-fallback/edge AR+RMSNorm).
+;; Coordinator sets ALIEN_ML_SHM_DMA_FORCE=1 so SHM DMA is explicitly enabled even on NVLink hosts; T10 skips SHM only
+;; when nvlink=1 and skips IPC only when p2p=0 (never masking a PCIe SHM selector regression).
 (def- worker-w2b! ((rt-bin str) (rank i64) (port i64) (want-mode str)) -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((sess (ok! "w2b start" (rt/rt-start-device rt-bin "cuda" rank)))
          (_di (ok! "w2b di" (rt/rt-dist-init sess 0 rank 2 "nccl" "127.0.0.1" port (cat "dma_audit_w2b_" want-mode) 30000)))
+         ;; Run cold-capture fallback BEFORE any eager RMSNorm call to verify prewarm on fresh daemon!
+         (_cold (check-ar-rmsnorm-cold-fb! sess rank))
          (p2p-i (str (ok! "w2b p2p" (rpc! sess "DIST_P2P_AR_INIT 0 524288"))))
          (is-nvlink (s/contains p2p-i "nvlink=1"))
          (skip-t10 (or (and (equal want-mode "shm") is-nvlink)
@@ -701,7 +729,7 @@
               (if (fx= rank 0)
                 (print-err (cat "[PASS] T10 mutating non-constant P2P w2_v4 (" p2p-i ") 4KB..512KB AR + 64KB/256KB AG/RS verified"))
                 nil))))
-         ;; T11: Always runs unconditionally (independent of P2P mode) — CPU-FP64-verified AR+RMSNorm
+         ;; T11: Always runs unconditionally (independent of P2P mode): CPU-FP64-verified AR+RMSNorm
          (_rn1 (check-ar-rmsnorm! sess rank 1 4096 nil "none" "shm_dma_fused" "T11_1x4096_nores"))
          (_rn2 (check-ar-rmsnorm! sess rank 1 4096 t "none" "shm_dma_fused" "T11_1x4096_res"))
          (_rn3 (check-ar-rmsnorm! sess rank 8 4096 t "res" "shm_dma_fused" "T11_8x4096_res_ip"))
@@ -715,7 +743,7 @@
     (ok! "w2b dd" (rt/rt-dist-destroy sess 0))
     (rt/rt-stop sess)
     (if (fx= rank 0)
-      (print-err (cat "[PASS] T11 non-constant CPU-FP64 AR+RMSNorm (1x4096, 8x4096 res_ip/in_ip, 4x8192, 1x16384 wide+in_ip, 64x16384 fb, w==out trap, 2^-66 & 3e19) [" want-mode "]"))
+      (print-err (cat "[PASS] T11 non-constant CPU-FP64 AR+RMSNorm (cold_fb, 1x4096, 8x4096 res_ip/in_ip, 4x8192, 1x16384 wide+in_ip, 64x16384 fb, w==out trap, 2^-66 & 3e19) [" want-mode "]"))
       nil)
     0))
 
@@ -798,11 +826,11 @@
         (run-tmo-pair! self rt-bin (fx+ bp 70) "ag_dma")
         (run-tmo-pair! self rt-bin (fx+ bp 80) "ar_rn")
         (run-tmo-pair! self rt-bin (fx+ bp 85) "ar_rn_fb")
-        (let ((w0 (spawn-with-env! nil (list self "--call" "main" "--" "--role" "w2b" "--rt" rt-bin "--rank" "0" "--port" (str (fx+ bp 90)) "--mode" "ipc")))
-              (w1 (spawn-with-env! nil (list self "--call" "main" "--" "--role" "w2b" "--rt" rt-bin "--rank" "1" "--port" (str (fx+ bp 90)) "--mode" "ipc"))))
+        (let ((w0 (spawn-with-env! (list "ALIEN_ML_SHM_DMA_FORCE=1") (list self "--call" "main" "--" "--role" "w2b" "--rt" rt-bin "--rank" "0" "--port" (str (fx+ bp 90)) "--mode" "ipc")))
+              (w1 (spawn-with-env! (list "ALIEN_ML_SHM_DMA_FORCE=1") (list self "--call" "main" "--" "--role" "w2b" "--rt" rt-bin "--rank" "1" "--port" (str (fx+ bp 90)) "--mode" "ipc"))))
           (wait-pair! w0 w1 "T10_T11_w2b_ipc"))
-        (let ((s0 (spawn-with-env! (list "ALIEN_ML_P2P_SHM_W2=1") (list self "--call" "main" "--" "--role" "w2b" "--rt" rt-bin "--rank" "0" "--port" (str (fx+ bp 95)) "--mode" "shm")))
-              (s1 (spawn-with-env! (list "ALIEN_ML_P2P_SHM_W2=1") (list self "--call" "main" "--" "--role" "w2b" "--rt" rt-bin "--rank" "1" "--port" (str (fx+ bp 95)) "--mode" "shm"))))
+        (let ((s0 (spawn-with-env! (list "ALIEN_ML_SHM_DMA_FORCE=1" "ALIEN_ML_P2P_SHM_W2=1") (list self "--call" "main" "--" "--role" "w2b" "--rt" rt-bin "--rank" "0" "--port" (str (fx+ bp 95)) "--mode" "shm")))
+              (s1 (spawn-with-env! (list "ALIEN_ML_SHM_DMA_FORCE=1" "ALIEN_ML_P2P_SHM_W2=1") (list self "--call" "main" "--" "--role" "w2b" "--rt" rt-bin "--rank" "1" "--port" (str (fx+ bp 95)) "--mode" "shm"))))
           (wait-pair! s0 s1 "T10_T11_w2b_shm"))))
     (print "M14_DMA_CAP_AUDIT_PASSED")
     0))
