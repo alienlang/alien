@@ -297,7 +297,7 @@
         (if (f64= bmax 0.0) obuf
           (let* ((fe0 (istft-ilogb bmax))
                  (fe (if (fx< fe0 -1022) -1022 fe0))
-                 (lo-cut (if (fx> fe -572) (istft-ldexp 1.0 (fx- fe 450)) 0.0))
+                 (lo-cut (if (fx> fe -574) (istft-ldexp 1.0 (fx- fe 448)) 0.0))
                  ((a1 !f64-vec) (istft-unpack-frame rpv ipv off m bits fe t lo-cut has-hi hi-cap
                                                     ucos usin 0 (f64-vec-make (fxshl m 1) 0.0)))
                  (a2 (istft-fft-stages a1 m 2 ftw))
@@ -315,7 +315,7 @@
       (let ((off (fx* f nb)) (base (fx* f hop)))
         (bind (fmax fmin) (istft-frame-minmax rpv ipv off 0 m 0.0 0.0)
           (if (and (f64> fmax 0.0) (f64> fmin 0.0)
-                   (fx> (fx- (istft-ilogb fmax) (istft-ilogb fmin)) 450))
+                   (fx>= (fx- (istft-ilogb fmax) (istft-ilogb fmin)) 448))
             (let (((o1 !f64-vec) (istft-frame-bands rpv ipv off wpad ew ucos usin ftw base raw-len m bits inv-m
                                                     0 nil 0.0 obuf)))
               (istft-frames-pure rpv ipv wpad ew ucos usin ftw nf nb hop raw-len m bits inv-m (fx+ f 1) o1))

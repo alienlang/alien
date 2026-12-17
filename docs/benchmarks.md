@@ -622,14 +622,6 @@ Measured on a 192-vCPU AMD EPYC-Genoa CPU host across Llama-3.2 `1B` and `3B` at
 
 - **Overall 144-cell same-precision scorecard**: **140 / 144 Alien wins (`97.2%`)** against PyTorch oneDNN and `torch.compile`.
 - **100% clean sweeps**: All `BF16` cells (`40/40`), all `Q8_VNNI` cells (`24/24`), all `Q4_G32` cells (`16/16`), and all `B=4` continuous-batching cells (`32/32`).
-- **Portable 8-Thread CPU Audio, Vision & Attention Ops vs. PyTorch CPU & SciPy** (`AMD EPYC-Genoa`, portable `ML_RT_PACK_PTX=1` build, runtime CPUID AVX-512 compute dispatch, true elementwise parity verified across all 23 cells; raw JSON: [`bench/ml/results_cpu_pr1_ops.json`](../bench/ml/results_cpu_pr1_ops.json)):
-  - Alien vs. PyTorch CPU (`2.16.0+cpu`, 8T): **1.04x to 12.97x faster** across all 23 cells (`t-istft`, `t-conv1d`, `t-conv2d`, `t-conv-transpose2d`, `t-sdpa`, `t-rope-interleaved`, `t-pad-1d`, `t-pad-2d`, and parallel-`pread` `.safetensors` load).
-  - Alien vs. SciPy `istft` (`1.18.1`, matched 8T via `scipy.fft.set_workers(8)`): **11.65x to 24.82x faster** across `n_fft = 512..4096`.
-  - Elementwise parity (`f64` iSTFT) relative L2 error: `<= 5.1e-16`.
-  - Elementwise parity (`f64` iSTFT) max absolute error: `<= 2.3e-15`.
-  - Elementwise parity (`f32` ML ops) relative L2 error: `<= 1.45e-6`.
-  - Elementwise parity (`f32` ML ops) max absolute error: `<= 1.2e-5`.
-  - Elementwise parity (pad, RoPE, and `.safetensors` snapshot load): `0.0` exact error.
 - **GGUF `Q8_0`/`Q4_0` CPU Inference vs. `llama.cpp`** (`Llama-3.2-1B-Instruct`, `llama-quantize --pure`, 5 interleaved reps; exact per-rep fractional `loadavg`, `reproduce_command`, and provenance in [`bench/ml/results_qdecode_llamacpp.json`](../bench/ml/results_qdecode_llamacpp.json)):
   - `Q8_0` decode `1T`: **1.49x** (`27.3` vs `18.4 tok/s`).
   - `Q8_0` decode `8T`: **1.32x** (`121.6` vs `92.1 tok/s`).
@@ -715,6 +707,18 @@ Measured on a 192-vCPU AMD EPYC-Genoa CPU host across Llama-3.2 `1B` and `3B` at
 - **`3B 16T B=1 fp32` TPOT**: `83.46` vs `81.39 ms` `fp32_onednn` (`+2.5%`, Active WIP).
 - **`3B 16T` continuous-batch `B=1 fp32` step**: `76.36` vs `72.17 ms` (`+5.8%`, Active WIP).
 - **`1B 16T` continuous-batch `B=1 fp32` step**: `32.57` vs `28.87 ms` (`+12.8%` step latency, Active WIP).
+
+#### 166-vCPU AMD EPYC-Genoa Portable CPU Audio, Vision & Attention Ops
+
+Measured on a 166-vCPU AMD EPYC-Genoa host at matched 8 threads using the default portable `ML_RT_PACK_PTX=1` runtime with runtime CPUID AVX-512 compute dispatch and verified elementwise parity across all 23 cells (raw JSON: [`bench/ml/results_cpu_pr1_ops.json`](../bench/ml/results_cpu_pr1_ops.json)).
+
+- Alien vs. PyTorch CPU (`2.16.0+cpu`, 8T): **1.04x to 12.97x faster** across all 23 cells (`t-istft`, `t-conv1d`, `t-conv2d`, `t-conv-transpose2d`, `t-sdpa`, `t-rope-interleaved`, `t-pad-1d`, `t-pad-2d`, and parallel-`pread` `.safetensors` load).
+- Alien vs. SciPy `istft` (`1.18.1`, matched 8T via `scipy.fft.set_workers(8)`): **11.65x to 24.82x faster** across `n_fft = 512..4096`.
+- Elementwise parity (`f64` iSTFT) relative L2 error: `<= 5.1e-16`.
+- Elementwise parity (`f64` iSTFT) max absolute error: `<= 2.3e-15`.
+- Elementwise parity (`f32` ML ops) relative L2 error: `<= 1.45e-6`.
+- Elementwise parity (`f32` ML ops) max absolute error: `<= 1.2e-5`.
+- Elementwise parity (pad, RoPE, and `.safetensors` snapshot load): `0.0` exact error.
 
 ### 5.3 Multi-GPU (4xA100-40GB PCIe) Collectives, TP2/TP4, DP4 FSDP & Zero-Copy DLPack Offload
 
