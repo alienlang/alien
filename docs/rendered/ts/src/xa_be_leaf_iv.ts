@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 279 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 278 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -170,25 +170,6 @@ export function xaBeLeafIvZ(v: unknown): unknown {
 /** The top word `(top_s, top_u, Z = false)`. */
 export function xaBeLeafIvTop(): unknown {
   return [xaBeLeafIvSmin(), xaBeLeafIvSmax(), 0n, xaBeLeafIvUmax(), null];
-}
-
-/**
- * One bridging + Z-rounding pass: `lo >= 0 -> U := U intersect S`, `uhi <= 2^63 - 1 -> S := S intersect U` (the ONLY
- * cross-view inference), and `Z` rounds both views inward to multiples of 8.
- */
-export function xaBeLeafIvBridge(lo: unknown, hi: unknown, ulo: unknown, uhi: unknown, z: unknown): unknown {
-  const p0 = al_bool((lo >= 0n));
-  const u1lo = (al_truthy(p0) ? ((ulo < lo) ? lo : ulo) : ulo);
-  const u1hi = (al_truthy(p0) ? ((uhi < hi) ? uhi : hi) : uhi);
-  const smax = xaBeLeafIvSmax();
-  const p1 = al_bool((u1hi <= smax));
-  const s1lo = (al_truthy(p1) ? ((lo < u1lo) ? u1lo : lo) : lo);
-  const s1hi = (al_truthy(p1) ? ((hi < u1hi) ? hi : u1hi) : hi);
-  if (al_truthy(z)) {
-    return [xaBeLeafIvCeil8(s1lo), xaBeLeafIvFloor8(s1hi), xaBeLeafIvCeil8(u1lo), xaBeLeafIvFloor8(u1hi)];
-  } else {
-    return [s1lo, s1hi, u1lo, u1hi];
-  }
 }
 
 /** Zero-cons helper for `xa-be-leaf-iv-norm`: runs 1 or 2 bridging+Z passes (skipping pass 2 when pass 1 is a fixed point). */

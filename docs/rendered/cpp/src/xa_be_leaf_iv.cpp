@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 279 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 278 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -717,68 +717,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
     xa_be_leaf_iv_umax(),
     nullptr,
   };
-}
-
-/// One bridging + Z-rounding pass: `lo >= 0 -> U := U intersect S`, `uhi <= 2^63 - 1 -> S := S intersect U` (the ONLY
-/// cross-view inference), and `Z` rounds both views inward to multiples of 8.
-[[nodiscard]] AlVal xa_be_leaf_iv_bridge(auto lo, auto hi, auto ulo, auto uhi, auto z) {
-  const auto p0 = (lo >= int64_t{0});
-  const auto u1lo = [&]() -> AlVal {
-    if (al_truthy(p0)) {
-      if (ulo < lo) {
-        return lo;
-      } else {
-        return ulo;
-      }
-    } else {
-      return ulo;
-    }
-  }();
-  const auto u1hi = [&]() -> AlVal {
-    if (al_truthy(p0)) {
-      if (uhi < hi) {
-        return uhi;
-      } else {
-        return hi;
-      }
-    } else {
-      return uhi;
-    }
-  }();
-  const auto smax = xa_be_leaf_iv_smax();
-  const auto p1 = (u1hi <= smax);
-  const auto s1lo = [&]() -> AlVal {
-    if (al_truthy(p1)) {
-      if (lo < u1lo) {
-        return u1lo;
-      } else {
-        return lo;
-      }
-    } else {
-      return lo;
-    }
-  }();
-  const auto s1hi = [&]() -> AlVal {
-    if (al_truthy(p1)) {
-      if (hi < u1hi) {
-        return hi;
-      } else {
-        return u1hi;
-      }
-    } else {
-      return hi;
-    }
-  }();
-  if (al_truthy(z)) {
-    return al_list(
-      xa_be_leaf_iv_ceil8(s1lo),
-      xa_be_leaf_iv_floor8(s1hi),
-      xa_be_leaf_iv_ceil8(u1lo),
-      xa_be_leaf_iv_floor8(u1hi)
-    );
-  } else {
-    return al_list(s1lo, s1hi, u1lo, u1hi);
-  }
 }
 
 /// Zero-cons helper for `xa-be-leaf-iv-norm`: runs 1 or 2 bridging+Z passes (skipping pass 2 when pass 1 is a fixed point).

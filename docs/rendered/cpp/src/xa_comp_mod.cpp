@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 174 fns, 0 structs | 5 effectful]
+// [Alien pure view (cpp) | 173 fns, 0 structs | 5 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2547,16 +2547,6 @@ using XaCompPred = std::function<bool(A)>;
   } else {
     return xa_str_list_to_sb(al_tail(xs), xa_sb_put(al_head(xs), true, m));
   }
-}
-
-/// Emit the 24-byte exports terminator carrying the in-bounds `BTBL` sentinel (`1112817986`) in its second qword.
-[[nodiscard]] AlVal xa_emit_exports_btbl_term_onto(auto acc) {
-  return xa_asm(
-    acc,
-    quad_data(int64_t{0}),
-    quad_data(int64_t{1112817986}),
-    quad_data(int64_t{0})
-  );
 }
 
 /// Parse an unsigned decimal integer from `s` starting at `i` until delimiter byte `end-ch`, returning `nil` on mismatch.
