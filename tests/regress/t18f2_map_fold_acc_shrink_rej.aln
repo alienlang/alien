@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k
+;; map-fold closes the accumulator type across iterations, catching step-3 Wrap-v on i64.
+(struct (Wrap a) (v a))
+
+(def main () -> (Wrap i64)
+  (->> (map ':a 1 ':b 2)
+    (map-fold (lambda (acc k v) (Wrap-v acc)) (make-Wrap (make-Wrap 42)))
+    Wrap-v))

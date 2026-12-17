@@ -171,7 +171,7 @@
     (let ((low (string-downcase (str s))))
       (or (>= (string-find low "|" 0) 0)
         (< (string-find "|any|t|nil|_|?|or|tuple|future|i64|int|fixnum|f64|float|bool|boolean|str|string|sym|symbol|slice|f64-vec|i64-vec|f32-vec|i32-vec|u8-vec|vec|vector|pvec|map|pid|pair|list|fn|function|values|struct|data|type|module|import|"
-             (cat "|" (cat low "|")) 0)
+             (xa-cat3 "|" low "|") 0)
            0)))))
 
 ;; True when `s` (text after a `!`) reads back as a number literal rather than a symbol.
@@ -259,7 +259,7 @@
     (let ((e (car stk)))
       (cond
         ((and (symbolp e) (not (null e)) (member (string-downcase (str e)) tps))
-         (xa-nt-err (cat "length parameter " (cat (format-sexp e) " is not supported in a newtype header"))))
+         (xa-nt-err (xa-cat3 "length parameter " (format-sexp e) " is not supported in a newtype header")))
         ((pairp e) (xa-nt-chk-len-expr (cons (car e) (cons (cdr e) (cdr stk))) tps))
         (t (xa-nt-chk-len-expr (cdr stk) tps))))))
 
@@ -402,7 +402,7 @@
 
 ;; Formats a cycle path `a -> b -> ... -> a` for message 16.
 (def xa-nt-fmt-path (path acc)
-  (if (null path) acc (xa-nt-fmt-path (cdr path) (if (equal acc "") (car path) (cat (car path) (cat " -> " acc))))))
+  (if (null path) acc (xa-nt-fmt-path (cdr path) (if (equal acc "") (car path) (xa-cat3 (car path) " -> " acc)))))
 
 ;; Follows a newtype chain from `n` to its erased raw base, rejecting cycles; a base naming a parameter is `any`.
 (def xa-nt-resolve-chain (n tbl seen)
@@ -413,7 +413,7 @@
            (base (nth 3 m))
            (nx (xa-nt-step-name base tbl)))
       (cond
-        ((not (null nx)) (xa-nt-resolve-chain-next nx base tps tbl (cons n seen)))
+        (nx (xa-nt-resolve-chain-next nx base tps tbl (cons n seen)))
         ((xa-nt-affine-raw-p base) base)
         ((and (not (null tps)) (xa-nt-mentions-p (list base) (xa-nt-plain-tps tps nil))) 'any)
         (t base)))))
@@ -541,8 +541,8 @@
          (rep (xa-nt-rep n st))
          (fld (nth 4 m))
          (mp (xa-split-mod-prefix n))
-         (tl (list (cat n (cat "-" fld)) (cat n (cat "-with-" fld))))
-         (mk (cat (car mp) (cat "make-" (cdr mp)))))
+         (tl (list (xa-cat3 n "-" fld) (xa-cat3 n "-with-" fld)))
+         (mk (xa-cat3 (car mp) "make-" (cdr mp))))
     (if (and (pairp rep) (nth 2 rep)) (cons mk tl) (cons mk (cons (cat n "-p") tl)))))
 
 ;; Lowercased name of an expanded top-level `defun` / `defun-local` (module wrapper removed), or nil.
@@ -585,7 +585,7 @@
 
 ;; Raises the helper collision diagnostic for generated name `h` of newtype `n`.
 (def xa-nt-helper-clash (h n)
-  (xa-nt-err (cat "helper " (cat h (cat " of newtype " (cat n (cat " collides with another definition of " (cat h " in this unit"))))))))
+  (xa-nt-err (xa-cat3 (xa-cat5 "helper " h " of newtype " n " collides with another definition of ") h " in this unit")))
 
 ;; Number of generated helper defuns following a newtype record (three for an affine newtype, which has no `-p`).
 (def xa-nt-genfn-count (f mod)
@@ -601,8 +601,21 @@
 ;;; Section 3: generated helpers
 ;;; ---------------------------------------------------------------------------
 
-;; Representation test of the erased base on variable `v`: the AIR entry guard for primitives, the declared
-;; predicate for a struct or ADT base, `t` when the base erases to `any`.
+;; Shadow-proof inline representation test for a struct or ADT base `"struct:<nm>"`, preferring `stypes`
+;; (`xa-inline-type-guard-base`) then macro `stbl` (`xa-mpat-tt-nominal`), falling back to `(<nm>-p v)` only when
+;; neither table holds the nominal's metadata.
+(def- xa-nt-struct-rep-test (v code tbl)
+  (let ((ig (if (null tbl) nil (xa-inline-type-guard-base v code tbl))))
+    (if ig
+      ig
+      (let* ((nm (sub code 7 (len code)))
+             (nom (if (null tbl) nil (xa-mpat-tt-nominal nm v tbl 0))))
+        (if nom
+          (car nom)
+          (list (sym (cat nm "-p")) v))))))
+
+;; Representation test of the erased base on variable `v`: the AIR entry guard for primitives, a shadow-proof
+;; inline header test for a struct or ADT base, `t` when the base erases to `any`.
 (def xa-nt-rep-test (v raw tbl)
   (let* ((code (xa-norm-type-in raw nil nil nil nil))
          (pg (cond
@@ -610,8 +623,8 @@
                ((stringp code) (xa-air-l-cmod-prim-guard-expr v code))
                (t nil))))
     (cond
-      ((not (null pg)) pg)
-      ((and (stringp code) (xa-typ-is-struct-p code)) (list (sym (cat (sub code 7 (len code)) "-p")) v))
+      (pg pg)
+      ((and (stringp code) (xa-typ-is-struct-p code)) (xa-nt-struct-rep-test v code tbl))
       (t t))))
 
 ;; Raw struct slot read `(refop __xa_sv idx)`, wrapped back into the nominal type when field spec `sp` of a raw
@@ -631,7 +644,7 @@
 ;; Constructor `make-<n>`: wraps its (possibly refined) parameter into the nominal type with a cast.
 (def xa-nt-mk-fn (nstr hdr sp)
   (let* ((mp (xa-split-mod-prefix nstr))
-         (mksym (sym (cat (car mp) (cat "make-" (cdr mp)))))
+         (mksym (sym (xa-cat3 (car mp) "make-" (cdr mp))))
          (par (xa-ref-mk-param (list (car sp) (nth 1 (nth 1 sp)) (xa-nth-safe 2 sp)))))
     (xa-mac-gen-defun mksym (xa-nt-tpsyms hdr) (list (xa-nt-strip-nil par)) hdr
       (list '__xa_ntwrap (list 'quote hdr) (car sp)))))
@@ -643,7 +656,7 @@
 ;; Accessor `<n>-<field>`: unwraps to the base, ensuring a refinement on `result`.
 (def xa-nt-acc-fn (nstr hdr sp)
   (let* ((fstr (string-downcase (str (car sp))))
-         (accsym (sym (cat nstr (cat "-" fstr))))
+         (accsym (sym (xa-cat3 nstr "-" fstr)))
          (base (nth 1 (nth 1 sp)))
          (fsp (if (pairp (cdr (cdr sp))) (list (car sp) base (nth 2 sp)) (list (car sp) base))))
     (xa-mac-gen-defun-pure accsym (xa-nt-tpsyms hdr) (list (list '__xa_sv hdr)) (xa-ref-acc-ret fsp)
@@ -652,7 +665,7 @@
 ;; Updater `<n>-with-<field>`: rewraps the replacement value, checking its refinement like the constructor.
 (def xa-nt-with-fn (nstr hdr sp)
   (let* ((fstr (string-downcase (str (car sp))))
-         (updsym (sym (cat nstr (cat "-with-" fstr))))
+         (updsym (sym (xa-cat3 nstr "-with-" fstr)))
          (base (nth 1 (nth 1 sp)))
          (fsp (if (pairp (cdr (cdr sp))) (list (car sp) base (nth 2 sp)) (list (car sp) base))))
     (xa-mac-gen-defun updsym (xa-nt-tpsyms hdr) (list (list '__xa_sv hdr) (xa-ref-upd-param fsp '__xa_snv)) hdr
@@ -681,7 +694,7 @@
 ;; Nominal code `"nt:<n>:<rk>"` of a declared newtype name, or nil when `s` names none in `tbl`.
 (def xa-nt-code (s tbl)
   (let ((rep (xa-nt-rep s tbl)))
-    (if (null rep) nil (cat "nt:" (cat s (cat ":" (nth 1 rep)))))))
+    (if (null rep) nil (xa-cat4 "nt:" s ":" (nth 1 rep)))))
 
 ;; Nominal code of a raw type head (symbol or application), or nil.
 (def xa-nt-code-of-raw (typ tbl)
@@ -787,8 +800,7 @@
          (bad (if (equal targ 0) 0 (xa-nt-overlap (xa-nt-members targ) self cls st))))
     (if (null bad)
       t
-      (error (cat "Type error: " (cat n (cat "-p cannot distinguish " (cat n (cat " from "
-        (cat (xa-typ-name (xa-nt-disp bad)) "; newtypes are erased to their base representation, so test a tagged data type instead"))))))))))
+      (error (xa-cat3 (xa-cat5 "Type error: " n "-p cannot distinguish " n " from ") (xa-typ-name (xa-nt-disp bad)) "; newtypes are erased to their base representation, so test a tagged data type instead")))))
 
 ;; Displayable code: a nominal code prints as its newtype name.
 (def xa-nt-disp (c)
@@ -807,8 +819,7 @@
   (let ((n (xa-nt-pred-name hn st)))
     (if (null n)
       t
-      (error (cat "Type error: newtype predicate " (cat hn
-        " cannot be used as a value; its answer depends on the static type of its argument"))))))
+      (error (xa-cat3 "Type error: newtype predicate " hn " cannot be used as a value; its answer depends on the static type of its argument")))))
 
 ;; True when a mono code mentions a nominal newtype code anywhere.
 (def xa-nt-code-has-nt-p (c)
@@ -852,12 +863,12 @@
     (cond
       ((and (not (null n)) (equal n c)) (xa-nt-code-name n))
       ((and (pairp c) (or (eq (car c) 'or) (eq (car c) 'or-inf)))
-       (cat "(or" (cat (xa-nt-disp-list (cdr c) "") ")")))
+       (xa-cat3 "(or" (xa-nt-disp-list (cdr c) "") ")"))
       (t (xa-typ-name (xa-nt-disp c))))))
 
 ;; Space-prefixed display names of member codes.
 (def xa-nt-disp-list (ms acc)
-  (if (null ms) acc (xa-nt-disp-list (cdr ms) (cat acc (cat " " (xa-nt-code-disp (car ms)))))))
+  (if (null ms) acc (xa-nt-disp-list (cdr ms) (xa-cat3 acc " " (xa-nt-code-disp (car ms))))))
 
 ;; The one nominal identity of a mono code (a bare `nt:` code or its nullable form), else nil.
 (def xa-nt-ident (c)
@@ -883,8 +894,7 @@
 
 ;; Raises message 13 with display names `d1` and `d2`.
 (def xa-nt-eq-err (op d1 d2)
-  (error (cat "Type error: " (cat op (cat " compares " (cat d1 (cat " with " (cat d2
-    "; newtypes are erased to their base representation, so unwrap both sides or compare values of one type"))))))))
+  (error (xa-cat3 (xa-cat5 "Type error: " op " compares " d1 " with ") d2 "; newtypes are erased to their base representation, so unwrap both sides or compare values of one type")))
 
 ;; Message 13 for `case` literal keys compared against a newtype scrutinee; returns `v` (the exhaustiveness result
 ;; the caller threads through) when admissible. A nullable `(? N)` scrutinee may still match `nil`.
@@ -951,8 +961,7 @@
     (if (and (not (null n)) (equal n targ))
       (let* ((nm (xa-nt-code-name n))
              (m (xa-sb-get-val (cat " ?ntmeta:" nm) st)))
-        (error (cat "Type error: " (cat op (cat " cannot take newtype " (cat nm (cat "; unwrap it with " (cat nm
-          (cat "-" (cat (if (pairp m) (nth 4 m) "val") " first"))))))))))
+        (error (xa-cat5 (xa-cat5 "Type error: " op " cannot take newtype " nm "; unwrap it with ") nm "-" (if (pairp m) (nth 4 m) "val") " first")))
       t)))
 
 ;; True for the equality builtins message 13 covers.
@@ -1102,8 +1111,8 @@
 (def xa-nt-gref-step (da dk subst st rem)
   (cond
     ((null (pairp dk)) rem)
-    ((equal (car dk) "?") (cons (cons (if (and (pairp da) (equal (car da) "?")) (nth 1 da) da) (nth 1 dk)) rem))
-    ((and (pairp da) (equal (car da) "or")) (xa-nt-gref-push-pol (nth 1 da) dk rem))
+    ((equal (car dk) "?") (cons (cons (if (xa-gtyp-tag-p da "?") (nth 1 da) da) (nth 1 dk)) rem))
+    ((xa-gtyp-tag-p da "or") (xa-nt-gref-push-pol (nth 1 da) dk rem))
     ((equal (car dk) "or") (xa-nt-gref-to-each da (nth 1 dk) rem))
     ((null (pairp da)) rem)
     ((equal (car da) "?") (cons (cons (nth 1 da) dk) rem))
@@ -1203,8 +1212,7 @@
       (if (null n)
         t
         (let ((mp (xa-split-mod-prefix n)))
-          (error (cat "Type error: a value of type any cannot flow into refined newtype " (cat n (cat "; construct it with "
-            (cat (car mp) (cat "make-" (cdr mp))))))))))))
+          (error (cat (xa-cat5 "Type error: a value of type any cannot flow into refined newtype " n "; construct it with " (car mp) "make-") (cdr mp))))))))
 
 ;; `xa-nt-gchk-refined` over argument and parameter term lists.
 (def xa-nt-gchk-refined-args (args exps state dyn)
@@ -1250,22 +1258,22 @@
     ((null t0) 0)
     ((equal t0 "i64") 1)
     ((stringp t0) t0)
-    ((and (pairp t0) (equal (car t0) "g") (stringp (nth 1 t0)))
+    ((and (xa-gtyp-tag-p t0 "g") (stringp (nth 1 t0)))
      (let ((c (xa-nt-code (nth 1 t0) st)))
        (cond
-         ((not (null c)) c)
+         (c c)
          ((xa-str-in (nth 1 t0) "vec" "list" "pvec" "map" "pair" "tuple") (nth 1 t0))
          ((xa-gtrec-name-p (nth 1 t0)) "map")
          (t (cat "struct:" (nth 1 t0))))))
-    ((and (pairp t0) (equal (car t0) "fn")) "fn")
+    ((xa-gtyp-tag-p t0 "fn") "fn")
     (t 0)))
 
 ;; Mono union code of a generic term (members of `("or" ...)` and `("?" x)` flattened, `nil` kept).
 (def xa-nt-gcode (t0 dyn st)
   (let ((d (xa-gtyp-deref t0 (car dyn))))
     (cond
-      ((and (pairp d) (equal (car d) "?")) (cons 'or (cons "nil" (xa-nt-gcode-list (list (nth 1 d)) dyn st nil))))
-      ((and (pairp d) (equal (car d) "or") (pairp (cdr d))) (cons 'or (xa-nt-gcode-list (nth 1 d) dyn st nil)))
+      ((xa-gtyp-tag-p d "?") (cons 'or (cons "nil" (xa-nt-gcode-list (list (nth 1 d)) dyn st nil))))
+      ((and (xa-gtyp-tag-p d "or") (pairp (cdr d))) (cons 'or (xa-nt-gcode-list (nth 1 d) dyn st nil)))
       (t (xa-nt-gmember-code d st)))))
 
 ;; Member codes of a list of generic terms, flattening nested unions.
@@ -1299,10 +1307,10 @@
   (let* ((df (xa-gtyp-deref ft (car dyn)))
          (dl (xa-gtyp-deref lt (car dyn)))
          (els (cond
-                ((and (pairp dl) (equal (car dl) "g") (pairp (cdr (cdr dl))) (pairp (nth 2 dl))) (list (car (nth 2 dl))))
-                ((and (pairp dl) (equal (car dl) "h") (pairp (xa-nth-safe 2 dl))) (nth 2 dl))
+                ((and (xa-gtyp-tag-p dl "g") (pairp (cdr (cdr dl))) (pairp (nth 2 dl))) (list (car (nth 2 dl))))
+                ((and (xa-gtyp-tag-p dl "h") (pairp (xa-nth-safe 2 dl))) (nth 2 dl))
                 (t (list nil)))))
-    (if (and (pairp df) (equal (car df) "fn") (pairp (cdr df)))
+    (if (and (xa-gtyp-tag-p df "fn") (pairp (cdr df)))
       (xa-nt-gchk-refined-els els (nth 1 df) state dyn)
       t)))
 
@@ -1322,12 +1330,12 @@
 ;; `(id order)` are different identities), everything else is `xa-nt-gcode`.
 (def xa-nt-geq-code (t0 dyn st)
   (let ((d (xa-gtyp-deref t0 (car dyn))))
-    (if (and (pairp d) (equal (car d) "g") (stringp (nth 1 d)) (pairp (cdr (cdr d))) (pairp (nth 2 d))
+    (if (and (xa-gtyp-tag-p d "g") (stringp (nth 1 d)) (pairp (cdr (cdr d))) (pairp (nth 2 d))
           (not (null (xa-nt-rep (nth 1 d) st))))
       (let ((f (xa-gtyp-fmt-eval d (car dyn) nil))
             (c (xa-nt-code (nth 1 d) st)))
         (if (or (>= (string-find f "?" 0) 0) (>= (string-find f "any" 0) 0)) c
-          (cat "nt:" (cat (xa-nt-strip-struct-pfx f "") (sub c (- (len c) 2) (len c))))))
+          (xa-cat3 "nt:" (xa-nt-strip-struct-pfx f "") (sub c (- (len c) 2) (len c)))))
       (xa-nt-gcode t0 dyn st))))
 
 ;; Display text with every `struct:` prefix removed.
@@ -1369,13 +1377,11 @@
          (aff (and (pairp rep) (nth 2 rep))))
     (cond
       ((and (equal pfx "!") (null aff))
-       (error (cat "Type error: !" (cat n (cat " is not a unique type: newtype " (cat n (cat " erases to "
-         (cat (format-sexp (car rep)) ", which has no unique form"))))))))
+       (error (xa-cat3 (xa-cat5 "Type error: !" n " is not a unique type: newtype " n " erases to ") (format-sexp (car rep)) ", which has no unique form")))
       ((equal pfx "&")
        (let ((amp (if (pairp rep) (xa-nt-amp-base (car rep)) nil)))
          (if (null amp)
-           (error (cat "Type error: &" (cat n (cat " is not a borrow type: newtype " (cat n (cat " erases to "
-             (cat (format-sexp (car rep)) ", which has no borrowed form")))))))
+           (error (xa-cat3 (xa-cat5 "Type error: &" n " is not a borrow type: newtype " n " erases to ") (format-sexp (car rep)) ", which has no borrowed form"))
            (list '__xa_ntb raw amp))))
       ((null aff) raw)
       (t (list '__xa_ntu raw (car rep))))))
@@ -1555,7 +1561,7 @@
     ((let* ((n (car ns))
             (m (xa-sb-get-val (cat " ?ntmeta:" n) st))
             (rep (xa-nt-rep n st)))
-       (and (pairp rep) (pairp m) (equal hn (cat n (cat "-" (nth 4 m))))
+       (and (pairp rep) (pairp m) (equal hn (xa-cat3 n "-" (nth 4 m)))
          (or (nth 2 rep) (not (null (xa-nt-amp-base (car rep)))))))
      (car ns))
     (t (xa-nt-affine-acc-name hn (cdr ns) st))))
