@@ -1296,59 +1296,64 @@
 ;; Run every check: H2/H3 compile-time rejects, AArch64 ELF64 + Mach-O catch-return objects, and the live checks.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((user-tmp (h-user-tmp-dir))
-         (tmp (if (null user-tmp) (cat "/tmp/alien_mt_harden_r15_" (str (sys-time-ns))) user-tmp))
-         (_mk (sys-exec (list "sh" "-c" "rm -rf -- \"$1\" && mkdir -p -- \"$1\"" "sh" tmp) ""))
-         (alien "build/alien")
-         (st0 (cons 0 0)))
-    (print "=== Multi-target --lib/.o C-ABI FFI hardening (r15) ===")
-    (let* ((st1 (h-h2-loop (h-h2-cases) alien tmp st0))
-           ;; H2 leading underscore also rejected on Apple Mach-O (avoids __foo double-underscore export).
-           (lu-src (cat tmp "/h2_lead_u.aln"))
-           (_wlu (write-file lu-src "(def f ((x i64)) -> i64 x)\n(export-c \"_evil\" f ((x i64)) -> i64)\n"))
-           (rlu (sys-exec (list alien "--target" "aarch64-apple-darwin" "--out-obj" (cat tmp "/h2_lead_u.o") "--lib" "--file" lu-src) ""))
-           (st2b (h-check st1 "H2-darwin-export-leading-underscore-rejected" (h-fail-with-p rlu "reserved")))
-           ;; H2 positive control: a non-reserved name that merely contains a libc name still compiles.
-           (pos-src (cat tmp "/h2_pos.aln"))
-           (_wp (write-file pos-src "(def f ((x i64)) -> i64 x)\n(export-c \"my_malloc_stats\" f ((x i64)) -> i64)\n"))
-           (rpos (sys-exec (list alien "--target" "x86-64-linux" "--out-obj" (cat tmp "/h2_pos.o") "--lib" "--file" pos-src) ""))
-           (st2 (h-check st2b "H2-non-reserved-export-compiles" (fx= (nth 0 rpos) 0)))
-           ;; H3: a standalone (non --lib) export-c object leaves no undefined rt_lib_enter import: it defines its own
-           ;; main-thread rt_lib_enter stub, and the compile-time undefined-internal-symbol check would reject it otherwise.
-           (nl-src (cat tmp "/h3_nolib.aln"))
-           (_wn (write-file nl-src "(def f ((x i64)) -> i64 x)\n(export-c \"nolib_f\" f ((x i64)) -> i64)\n"))
-           (rnl (sys-exec (list alien "--target" "x86-64-linux" "--out-obj" (cat tmp "/h3_nolib.o") "--file" nl-src) ""))
-           (st3 (h-check st2 "H3-standalone-export-c-defines-rt-lib-enter" (fx= (nth 0 rnl) 0)))
-           ;; M11: functions are pure by default, so calling ffi-alloc-buf without !ffi (or under --caps none) is rejected up front.
-           (sf-src (cat tmp "/m11_static_ffi.aln"))
-           (_wsf (write-file sf-src "(def f ((x i64)) -> i64 !ffi (ffi-alloc-buf x))\n(def main () -> i64 !ffi (f 64))\n"))
-           (rsf (sys-exec (list alien "--out-elf" (cat tmp "/m11_static_ffi") "--caps" "none" "--file" sf-src) ""))
-           (st4a (h-check st3 "M11-caps-none-rejects-ffi-capability" (h-fail-with-p rsf "ffi")))
-           (pfx-src (cat tmp "/pfx.aln"))
-           (_wpf (write-file pfx-src "(def f ((x i64)) -> i64 x)\n(export-c \"pfx_f\" f ((x i64)) -> i64)\n"))
-           (st4b (h-pfx-loop (h-pfx-cases) alien pfx-src tmp st4a))
-           (rpf (sys-exec (list alien "--target" "x86-64-linux" "--out-obj" (cat tmp "/pfx_ok.o") "--lib" "--lib-prefix" "mylib_"
-                                "--file" pfx-src) ""))
-           (st4c (h-check st4b "H2-lib-prefix-plain-compiles" (fx= (nth 0 rpf) 0)))
-           (st4 (h-deny-loop (h-deny-cases) alien tmp st4c))
-           ;; H4: catch-return objects for AArch64 Linux (ELF64) and Apple (Mach-O) compile; ELF keeps block symbols.
-           (h4a (h-obj alien "aarch64-linux" (cat tmp "/h4a.aln") (h-h4-src) (cat tmp "/h4_a64.o") (list "--lib")))
-           (h4m (h-obj alien "aarch64-apple-darwin" (cat tmp "/h4m.aln") (h-h4-src) (cat tmp "/h4_macho.o") (list "--lib")))
-           (h4i (h-obj alien "aarch64-apple-ios" (cat tmp "/h4i.aln") (h-h4-src) (cat tmp "/h4_ios.o") (list "--lib")))
-           (st5 (h-check st4 "H4-catch-return-aarch64-linux-object"
-                  (and (fx= (nth 0 h4a) 0) (s/contains (sh/read-file-or (cat tmp "/h4_a64.o") "") ".Lxa_blk_"))))
-           (st6 (h-check st5 "H4-catch-return-macho-darwin-and-ios-objects" (and (fx= (nth 0 h4m) 0) (fx= (nth 0 h4i) 0))))
-           ;; C1 on AArch64 Linux: the actor object starts runtime threads through pthread_create.
-           (c1a (h-obj alien "aarch64-linux" (cat tmp "/c1a.aln") (h-c1-src) (cat tmp "/c1_a64.o") (list "--lib")))
-           (st7 (h-check st6 "C1-aarch64-linux-object-uses-pthread_create"
-                  (and (fx= (nth 0 c1a) 0)
-                       (s/contains (sh/read-file-or (cat tmp "/c1_a64.o") "") "pthread_create")
-                       (s/contains (sh/read-file-or (cat tmp "/c1_a64.o") "") "rt_thr_pthread_start"))))
-           (st8 (if (null (sh/which "gcc"))
-                  (h-skip st7 "live x86-64 C1/H1/H3/H4/M2-M7 checks" "gcc")
-                  (h-live-checks alien tmp st7)))
-           (rc (h-summary st8)))
-      ;; Keep the artifacts after a failure (or in a caller-chosen $ALIEN_MT_TMPDIR); drop a passing run's own dir.
-      (if (and (fx= rc 0) (null user-tmp))
-        (sys-exec (list "rm" "-rf" "--" tmp) "")
-        nil)
-      rc)))
+         (resolved (sh/resolve-scratch-dir user-tmp "alien_mt_harden")))
+    (if (null resolved)
+      (progn
+        (print-err (cat "[FAIL] refusing unsafe ALIEN_MT_TMPDIR: " (if (null user-tmp) "<mktemp-failed>" user-tmp)))
+        1)
+      (let* ((tmp (car resolved))
+             (own (cdr resolved))
+             (alien "build/alien")
+             (st0 (cons 0 0)))
+        (print "=== Multi-target --lib/.o C-ABI FFI hardening ===")
+        (let* ((st1 (h-h2-loop (h-h2-cases) alien tmp st0))
+               ;; H2 leading underscore also rejected on Apple Mach-O (avoids __foo double-underscore export).
+               (lu-src (cat tmp "/h2_lead_u.aln"))
+               (_wlu (write-file lu-src "(def f ((x i64)) -> i64 x)\n(export-c \"_evil\" f ((x i64)) -> i64)\n"))
+               (rlu (sys-exec (list alien "--target" "aarch64-apple-darwin" "--out-obj" (cat tmp "/h2_lead_u.o") "--lib" "--file" lu-src) ""))
+               (st2b (h-check st1 "H2-darwin-export-leading-underscore-rejected" (h-fail-with-p rlu "reserved")))
+               ;; H2 positive control: a non-reserved name that merely contains a libc name still compiles.
+               (pos-src (cat tmp "/h2_pos.aln"))
+               (_wp (write-file pos-src "(def f ((x i64)) -> i64 x)\n(export-c \"my_malloc_stats\" f ((x i64)) -> i64)\n"))
+               (rpos (sys-exec (list alien "--target" "x86-64-linux" "--out-obj" (cat tmp "/h2_pos.o") "--lib" "--file" pos-src) ""))
+               (st2 (h-check st2b "H2-non-reserved-export-compiles" (fx= (nth 0 rpos) 0)))
+               ;; H3: a standalone (non --lib) export-c object leaves no undefined rt_lib_enter import: it defines its own
+               ;; main-thread rt_lib_enter stub, and the compile-time undefined-internal-symbol check would reject it otherwise.
+               (nl-src (cat tmp "/h3_nolib.aln"))
+               (_wn (write-file nl-src "(def f ((x i64)) -> i64 x)\n(export-c \"nolib_f\" f ((x i64)) -> i64)\n"))
+               (rnl (sys-exec (list alien "--target" "x86-64-linux" "--out-obj" (cat tmp "/h3_nolib.o") "--file" nl-src) ""))
+               (st3 (h-check st2 "H3-standalone-export-c-defines-rt-lib-enter" (fx= (nth 0 rnl) 0)))
+               ;; M11: functions are pure by default, so calling ffi-alloc-buf without !ffi (or under --caps none) is rejected up front.
+               (sf-src (cat tmp "/m11_static_ffi.aln"))
+               (_wsf (write-file sf-src "(def f ((x i64)) -> i64 !ffi (ffi-alloc-buf x))\n(def main () -> i64 !ffi (f 64))\n"))
+               (rsf (sys-exec (list alien "--out-elf" (cat tmp "/m11_static_ffi") "--caps" "none" "--file" sf-src) ""))
+               (st4a (h-check st3 "M11-caps-none-rejects-ffi-capability" (h-fail-with-p rsf "ffi")))
+               (pfx-src (cat tmp "/pfx.aln"))
+               (_wpf (write-file pfx-src "(def f ((x i64)) -> i64 x)\n(export-c \"pfx_f\" f ((x i64)) -> i64)\n"))
+               (st4b (h-pfx-loop (h-pfx-cases) alien pfx-src tmp st4a))
+               (rpf (sys-exec (list alien "--target" "x86-64-linux" "--out-obj" (cat tmp "/pfx_ok.o") "--lib" "--lib-prefix" "mylib_"
+                                    "--file" pfx-src) ""))
+               (st4c (h-check st4b "H2-lib-prefix-plain-compiles" (fx= (nth 0 rpf) 0)))
+               (st4 (h-deny-loop (h-deny-cases) alien tmp st4c))
+               ;; H4: catch-return objects for AArch64 Linux (ELF64) and Apple (Mach-O) compile; ELF keeps block symbols.
+               (h4a (h-obj alien "aarch64-linux" (cat tmp "/h4a.aln") (h-h4-src) (cat tmp "/h4_a64.o") (list "--lib")))
+               (h4m (h-obj alien "aarch64-apple-darwin" (cat tmp "/h4m.aln") (h-h4-src) (cat tmp "/h4_macho.o") (list "--lib")))
+               (h4i (h-obj alien "aarch64-apple-ios" (cat tmp "/h4i.aln") (h-h4-src) (cat tmp "/h4_ios.o") (list "--lib")))
+               (st5 (h-check st4 "H4-catch-return-aarch64-linux-object"
+                      (and (fx= (nth 0 h4a) 0) (s/contains (sh/read-file-or (cat tmp "/h4_a64.o") "") ".Lxa_blk_"))))
+               (st6 (h-check st5 "H4-catch-return-macho-darwin-and-ios-objects" (and (fx= (nth 0 h4m) 0) (fx= (nth 0 h4i) 0))))
+               ;; C1 on AArch64 Linux: the actor object starts runtime threads through pthread_create.
+               (c1a (h-obj alien "aarch64-linux" (cat tmp "/c1a.aln") (h-c1-src) (cat tmp "/c1_a64.o") (list "--lib")))
+               (st7 (h-check st6 "C1-aarch64-linux-object-uses-pthread_create"
+                      (and (fx= (nth 0 c1a) 0)
+                           (s/contains (sh/read-file-or (cat tmp "/c1_a64.o") "") "pthread_create")
+                           (s/contains (sh/read-file-or (cat tmp "/c1_a64.o") "") "rt_thr_pthread_start"))))
+               (st8 (if (null (sh/which "gcc"))
+                      (h-skip st7 "live x86-64 C1/H1/H3/H4/M2-M7 checks" "gcc")
+                      (h-live-checks alien tmp st7)))
+               (rc (h-summary st8)))
+          ;; Keep the run's child dir after a failure; drop a passing run's own child dir.
+          (if (and (fx= rc 0) own)
+            (sh/rm-rf tmp)
+            nil)
+          rc)))))
