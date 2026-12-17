@@ -41,7 +41,7 @@
          (t
           (let ((n (+ c (cdr e))))
             (cond
-              ((null (xa-vlin-in-bound-p n 1073741824)) nil)
+              ((null (xa-vlin-in-bound-p n 1125899906842624)) nil)
               ((equal n 0) (cons t (xa-append-fast (reverse acc) (cdr ts))))
               (t (cons t (xa-append-fast (reverse (cons (cons v n) acc)) (cdr ts))))))))))))
 
@@ -50,7 +50,7 @@
   (if (null xs)
     (cons t ts)
     (let* ((v (car (car xs))) (c (cdr (car xs)))
-           (r (if (xa-vlin-in-bound-p c 1073741824) (xa-vlin-insert v (xa-vlin-key v) c ts nil) nil)))
+           (r (if (xa-vlin-in-bound-p c 1125899906842624) (xa-vlin-insert v (xa-vlin-key v) c ts nil) nil)))
       (if (null r)
         nil
         (xa-vlin-insert-all (cdr xs) (cdr r))))))
@@ -84,7 +84,7 @@
     ((null ts) (cons t (reverse acc)))
     (t
      (let ((n (* k (cdr (car ts)))))
-       (if (xa-vlin-in-bound-p n 1073741824)
+       (if (xa-vlin-in-bound-p n 1125899906842624)
          (xa-vlin-scale-terms (cdr ts) k (if (equal n 0) acc (cons (cons (car (car ts)) n) acc)))
          nil)))))
 
@@ -93,16 +93,16 @@
   (if (and a b)
     (let* ((c (+ (car a) (car b)))
            (r (xa-vlin-insert-all (nth 1 b) (nth 1 a))))
-      (if (and r (xa-vlin-in-bound-p c 1073741824) (<= (xa-list-len (cdr r)) 16))
+      (if (and r (xa-vlin-in-bound-p c 1125899906842624) (<= (xa-list-len (cdr r)) 16))
         (list c (cdr r))
         nil))
     nil))
 
 ;; Scales a work form within the intermediate limit, not the final declaration limit.
 (def xa-vlin-work-scale (a k)
-  (if (and a (xa-vlin-in-bound-p k 1073741824))
+  (if (and a (xa-vlin-in-bound-p k 1125899906842624))
     (let* ((c (* (car a) k)) (r (xa-vlin-scale-terms (nth 1 a) k nil)))
-      (if (and r (xa-vlin-in-bound-p c 1073741824)) (list c (cdr r)) nil))
+      (if (and r (xa-vlin-in-bound-p c 1125899906842624)) (list c (cdr r)) nil))
     nil))
 
 ;; Reifies a work result only when it is small enough to remain a static slot.
