@@ -1848,3 +1848,17 @@
                     (xa-air-opt-licm-st-check ok-q "r5ai-eb-sar-phase1-phase2")
                     (xa-air-opt-licm-st-check ok-be "r5ai-eb-sar-b0-backedge"))
               nil)))))))
+
+;; Direct AIR-L text wrapper applying `xa-air-opt-r1-sar3-fn` to each function in `txt`.
+(def- xa-air-r1-sar3-map (fns acc)
+  (if (null fns) (reverse acc)
+    (xa-air-r1-sar3-map (cdr fns) (cons (xa-air-opt-r1-sar3-fn (car fns)) acc))))
+
+(def xa-air-opt-r1-sar3-text ((txt str)) -> str
+  (let ((pr (xa-air-parse-str txt)))
+    (if (null (car pr)) (error (cdr pr))
+      (let* ((m (cdr pr))
+             (m1 (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m)
+                   (xa-air-r1-sar3-map (xa-air-mod-funcs m) nil) (xa-air-mod-attrs m))))
+        (xa-air-print-mod m1)))))
+

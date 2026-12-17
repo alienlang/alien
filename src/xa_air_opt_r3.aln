@@ -2962,17 +2962,17 @@
       (cond ((xa-air-r1-dom-p tid p idom cap) (xa-air-r1-uniq-ext (cdr ps) tid idom nb ext))
             ((or (fx< ext 0) (fx= ext p)) (xa-air-r1-uniq-ext (cdr ps) tid idom nb p))
             (t -1)))))
-(def- xa-air-r1-sole-entries ((i i64) (nb i64) preds-m idom se-m)
+(def- xa-air-r1-sole-entries ((i i64) (nb i64) (blocks vec) preds-m idom se-m)
   (if (fx>= i nb) se-m
-    (let* ((ps (get preds-m i)) (ext (if (pairp ps) (xa-air-r1-uniq-ext ps i idom nb -1) -1)))
-      (xa-air-r1-sole-entries (fx+ i 1) nb preds-m idom (if (fx>= ext 0) (put se-m i ext) se-m)))))
+    (let* ((ps (if (xa-air-opt-tags-has-p (xa-air-blk-attrs (vec-ref blocks i)) "handler") nil (get preds-m i))) (ext (if (pairp ps) (xa-air-r1-uniq-ext ps i idom nb -1) -1)))
+      (xa-air-r1-sole-entries (fx+ i 1) nb blocks preds-m idom (if (fx>= ext 0) (put se-m i ext) se-m)))))
 (def- xa-air-r1-any-mpred-p ((i i64) (nb i64) pred-cnt) -> bool
   (cond ((fx>= i nb) nil) ((let ((c (get pred-cnt i))) (and (numberp c) (fx> c 1))) t)
         (t (xa-air-r1-any-mpred-p (fx+ i 1) nb pred-cnt))))
 ;; Precompute O(|V|+|E|) map `tid -> sole non-backedge predecessor` when any multi-pred block exists.
 (def xa-air-r1-sole-entries-auto ((blocks vec) (nb i64) blkidx pred-cnt)
   (if (or (fx<= nb 2) (not (xa-air-r1-any-mpred-p 1 nb pred-cnt))) (map)
-    (let ((pri (xa-air-opt-blks-pri blocks blkidx))) (xa-air-r1-sole-entries 1 nb (nth 0 pri) (nth 2 pri) (map)))))
+    (let ((pri (xa-air-opt-blks-pri blocks blkidx))) (xa-air-r1-sole-entries 1 nb blocks (nth 0 pri) (nth 2 pri) (map)))))
 (def xa-air-r1-sole-entry-p ((b i64) tid pred-cnt se-m) -> bool
   (and (not (null tid)) (fx> tid 0) (or (equal (get pred-cnt tid) 1) (equal (get se-m tid) b))))
 ;; Return countdown counter scale (`8` for tagged `(l.val.bits fix)`, `1` for `uiv2`-unboxed `(l.sar (l.val.bits fix) 3)`, else `0`).
