@@ -270,15 +270,15 @@
           (cat "P234 live qemu-aarch64 -Os GC64K parity: " exp-out) (cat (at ra 1) (at ra 2)) f1)))))
 
 ;; Build Pillar 5 Wasm32 fixture covering value-typed `if`, promoted `rt_val_t`/`rt_val_empty_str`/`xsym_*` across GC,
-;; and 2-pass ICF with closure `eq`/`equal` distinctness.
-(def- pillar5-wasm-src () -> str
+;; and 2-pass ICF with closure `eq`/`equal` distinctness (`distinct-p` disables duplicate bodies for ICF delta check).
+(def- pillar5-wasm-src ((distinct-p bool)) -> str
   (cat
     "(def- h1 ((x i64)) -> i64 (+ (* x 3) 7))\n"
-    "(def- h2 ((x i64)) -> i64 (+ (* x 3) 7))\n"
-    "(def- h3 ((x i64)) -> i64 (+ (* x 3) 7))\n"
+    (if distinct-p "(def- h2 ((x i64)) -> i64 (+ (* x 3) 8))\n" "(def- h2 ((x i64)) -> i64 (+ (* x 3) 7))\n")
+    (if distinct-p "(def- h3 ((x i64)) -> i64 (+ (* x 3) 9))\n" "(def- h3 ((x i64)) -> i64 (+ (* x 3) 7))\n")
     "(def- t1 ((x i64)) -> i64 (+ (h1 x) 1))\n"
-    "(def- t2 ((x i64)) -> i64 (+ (h2 x) 1))\n"
-    "(def- t3 ((x i64)) -> i64 (+ (h3 x) 1))\n"
+    (if distinct-p "(def- t2 ((x i64)) -> i64 (+ (h2 x) 2))\n" "(def- t2 ((x i64)) -> i64 (+ (h2 x) 1))\n")
+    (if distinct-p "(def- t3 ((x i64)) -> i64 (+ (h3 x) 3))\n" "(def- t3 ((x i64)) -> i64 (+ (h3 x) 1))\n")
     "(def- churn ((n i64) (acc list)) -> i64\n"
     "  (if (fx<= n 0) (len acc) (churn (fx- n 1) (cons (u8-vec-make 128 1) (if (fx> (len acc) 16) nil acc)))))\n"
     "(def- sym-check ((k i64)) -> i64\n"
@@ -334,53 +334,63 @@
     "(export-c \"run_p5\" run-p5 ((k i64)) -> i64)\n"
     "(export-c \"w_trap_dispatch\" w-trap-dispatch ((mode i64)) -> i64)\n"))
 
-;; Verify Pillar 5 Wasm32 Power Pack (validation, ICF size win, GC-safe global promotion, and closure `eq` distinctness).
+;; Verify Pillar 5 Wasm32 Power Pack (validation, ICF size win, `--wasm-strip` non-custom parity, GC-safe global promotion, and closure `eq` distinctness).
 (def- test-pillar5 ((alien str) (dir str) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
   (let* ((src (sh/path-join dir "p5.aln"))
+         (src-dist (sh/path-join dir "p5_dist.aln"))
+         (w-base (sh/path-join dir "p5_base.wasm"))
          (w-nostrip (sh/path-join dir "p5_nostrip.wasm"))
          (w-icf (sh/path-join dir "p5_icf.wasm"))
          (js (sh/path-join dir "p5_run.mjs"))
-         (_w1 (write-file src (pillar5-wasm-src)))
+         (_w1 (write-file src (pillar5-wasm-src nil)))
+         (_w1b (write-file src-dist (pillar5-wasm-src t)))
          (_w2 (write-file js
                 (cat "import fs from 'fs';\n"
                      "function wasmCodeInfo(buf) {\n"
-                     "  let p = 8, fcnt = 0, csz = 0;\n"
+                     "  let p = 8, fcnt = 0, csz = 0, nc = [];\n"
                      "  const uleb = () => { let r = 0, s = 0; while (true) { const b = buf[p++]; r |= (b & 127) << s; if ((b & 128) === 0) return r; s += 7; } };\n"
                      "  while (p < buf.length) {\n"
-                     "    const id = buf[p++], sz = uleb(), end = p + sz;\n"
+                     "    const s0 = p, id = buf[p++], sz = uleb(), end = p + sz;\n"
                      "    if (id === 3) fcnt = uleb();\n"
                      "    if (id === 10) csz = sz;\n"
+                     "    if (id !== 0) nc.push(buf.subarray(s0, end));\n"
                      "    p = end;\n"
                      "  }\n"
-                     "  return { fcnt, csz };\n"
+                     "  return { fcnt, csz, nc: Buffer.concat(nc) };\n"
                      "}\n"
                      "const bytes = fs.readFileSync(process.argv[2]);\n"
                      "const base = fs.readFileSync(process.argv[3]);\n"
-                     "if (!WebAssembly.validate(bytes) || !WebAssembly.validate(base)) { console.error('INVALID_WASM'); process.exit(1); }\n"
-                     "const iIcf = wasmCodeInfo(bytes), iBase = wasmCodeInfo(base);\n"
+                     "const nostrip = fs.readFileSync(process.argv[4]);\n"
+                     "if (!WebAssembly.validate(bytes) || !WebAssembly.validate(base) || !WebAssembly.validate(nostrip)) { console.error('INVALID_WASM'); process.exit(1); }\n"
+                     "const iIcf = wasmCodeInfo(bytes), iBase = wasmCodeInfo(base), iNs = wasmCodeInfo(nostrip);\n"
                      "if (!(iIcf.fcnt < iBase.fcnt && iIcf.csz < iBase.csz)) { console.error('NO_ICF_FOLD', iBase, iIcf); process.exit(3); }\n"
+                     "if (!iIcf.nc.equals(iNs.nc) || iIcf.fcnt !== iNs.fcnt) { console.error('STRIP_DRIFT', iNs.fcnt, iIcf.fcnt); process.exit(4); }\n"
                      "const { instance } = await WebAssembly.instantiate(bytes, {});\n"
                      "const r = Number(instance.exports.run_p5(1500n));\n"
                      "let traps = 0;\n"
                      "for (const m of [1n, 2n, 3n, 4n]) { try { instance.exports.w_trap_dispatch(m); } catch (e) { traps++; } }\n"
                      "console.log('P5_RES=' + r + ' TRAPS=' + traps + ' FCNT=' + iBase.fcnt + '->' + iIcf.fcnt + ' CSZ=' + iBase.csz + '->' + iIcf.csz);\n"
                      "if (r !== 1228 || traps !== 4) process.exit(2);\n")))
+         (c0 (sh/exec-cmd (list alien "-O1" "--target" "wasm32-unknown-unknown" "--lib" "--wasm-compact" "--wasm-strip"
+                                "--wasm-no-eh" "--wasm-min-pages" "8" "--file" src-dist "--out-obj" w-base) ""))
          (c1 (sh/exec-cmd (list alien "-O1" "--target" "wasm32-unknown-unknown" "--lib" "--wasm-compact"
                                 "--wasm-no-eh" "--wasm-min-pages" "8" "--file" src "--out-obj" w-nostrip) ""))
          (c2 (sh/exec-cmd (list alien "-O1" "--target" "wasm32-unknown-unknown" "--lib" "--wasm-compact" "--wasm-strip"
                                 "--wasm-no-eh" "--wasm-min-pages" "8" "--file" src "--out-obj" w-icf) ""))
          (node (sh/which "node"))
+         (sz0 (if (sh/file-p w-base) (len (read-file w-base)) 0))
          (sz1 (if (sh/file-p w-nostrip) (len (read-file w-nostrip)) 0))
          (sz2 (if (sh/file-p w-icf) (len (read-file w-icf)) 0))
          (f1 (->> fail
-               (chk (and (fx= (at c1 0) 0) (fx= (at c2 0) 0) (fx> sz1 0) (fx> sz2 0) (fx< sz2 sz1))
-                 (cat "P5 Wasm32 --wasm-compact --wasm-strip ICF shrinks binary (" (str sz1) " -> " (str sz2) " B)")
-                 (cat (at c1 2) (at c2 2))))))
+               (chk (and (fx= (at c0 0) 0) (fx= (at c1 0) 0) (fx= (at c2 0) 0)
+                         (fx> sz0 0) (fx> sz1 0) (fx> sz2 0) (fx< sz2 sz0) (fx< sz2 sz1))
+                 (cat "P5 Wasm32 --wasm-compact ICF shrinks binary & --wasm-strip drops only name (" (str sz0) " / " (str sz1) " -> " (str sz2) " B)")
+                 (cat (at c0 2) (at c1 2) (at c2 2))))))
     (if (not (stringp node))
       (progn (print "  [SKIP] P5 live Node Wasm32 execution: node not found") f1)
-      (let ((rn (sh/exec-cmd (list node js w-icf w-nostrip) "")))
+      (let ((rn (sh/exec-cmd (list node js w-icf w-base w-nostrip) "")))
         (chk (and (fx= (at rn 0) 0) (s/contains (at rn 1) "P5_RES=1228 TRAPS=4"))
-          (cat "P5+P1 live Node Wasm32 (isolated ICF fold + no key collision + GC-safe syms + 4 traps): " (s/trim (at rn 1)))
+          (cat "P5+P1 live Node Wasm32 (isolated ICF fold + strip parity + no key collision + GC-safe syms + 4 traps): " (s/trim (at rn 1)))
           (cat (at rn 1) (at rn 2)) f1)))))
 
 ;; Main entrypoint running all Wave S7 verification pillars.
