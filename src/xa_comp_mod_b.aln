@@ -2135,3 +2135,342 @@
     ((xa-air-l-s1-mentions-set-p (list (car gs)) vmap)
      (xa-air-l-s1-part-loop (cdr gs) vmap inv (cons (car gs) var)))
     (t (xa-air-l-s1-part-loop (cdr gs) vmap (cons (car gs) inv) var))))
+
+;;; ----------------------------------------------------------------------------
+;;; Same-Block Proven-Fixnum `h.fx.sub`/`h.fx.add` CSE Across Calls
+;;; ----------------------------------------------------------------------------
+
+;; Scan one block's instructions for repeated `(h.fx.sub/add x imm)` across calls, substituting duplicates.
+(def- xa-air-hfx-cse-insts (iv i n vt cimm seen sub chg acc)
+  (if (fx>= i n) (list (xa-air-list-to-vec (reverse acc)) sub chg)
+    (let* ((orig (vec-ref iv i)) (ins (if (fx= (map-len sub) 0) orig (xa-air-opt-subst-inst orig sub)))
+           (op (str (xa-air-inst-op ins))) (ds (xa-air-inst-dsts ins)) (args (xa-air-inst-args ins))
+           (d0 (if (and (pairp ds) (null (cdr ds))) (xa-air-v-dst-name (car ds)) nil))
+           (cimm1 (if (and d0 (equal op "h.const") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-i))
+                    (put cimm d0 (xa-air-v-op-arg1 (car args))) cimm))
+           (key (if (not (and d0 (or (equal op "h.fx.sub") (equal op "h.fx.add")) (pairp args) (pairp (cdr args))
+                              (eq (xa-air-v-op-tag (car args)) 'var)))
+                  nil
+                  (let* ((xn (xa-air-v-op-arg1 (car args))) (a1 (nth 1 args)) (t1 (xa-air-v-op-tag a1))
+                         (kv (cond ((eq t1 'imm-i) (xa-air-v-op-arg1 a1))
+                                   ((and (eq t1 'var) (has cimm1 (xa-air-v-op-arg1 a1))) (get cimm1 (xa-air-v-op-arg1 a1)))
+                                   (t nil))))
+                    (if (and (numberp kv) (not (f64p kv)) (xa-air-l-fixnum-fits kv)
+                             (xa-air-opt-h-facts-satisfy-p (xa-air-v-val-facts xn vt) "fix"))
+                      (cat op "|" (str (len xn)) ":" xn "|" (str kv)) nil)))))
+      (cond
+        ((and (not (null key)) (has seen key))
+         (xa-air-hfx-cse-insts iv (fx+ i 1) n vt cimm1 seen (put sub d0 (list 'var (get seen key))) t acc))
+        ((not (null key)) (xa-air-hfx-cse-insts iv (fx+ i 1) n vt cimm1 (put seen key d0) sub chg (cons ins acc)))
+        (t (xa-air-hfx-cse-insts iv (fx+ i 1) n vt cimm1 seen sub chg (cons ins acc)))))))
+
+;; Run same-block proven-fixnum `h.fx.sub`/`h.fx.add` CSE on blocks `b..nb-1` containing >= 2 direct calls.
+(def- xa-air-hfx-cse-blks (blocks b nb vt sub chg acc)
+  (if (fx>= b nb) (list (xa-air-list-to-vec (reverse acc)) sub chg)
+    (let* ((blk (vec-ref blocks b)) (iv (xa-air-blk-insts blk))
+           (r (if (xa-air-hfx-has-2calls-p iv 0 (vec-len iv) 0)
+                (xa-air-hfx-cse-insts iv 0 (vec-len iv) vt (map) (map) sub chg nil)
+                (list iv sub chg)))
+           (sub1 (nth 1 r)) (tm0 (xa-air-blk-term blk))
+           (tm1 (if (fx= (map-len sub1) 0) tm0 (xa-air-opt-subst-term tm0 sub1))))
+      (xa-air-hfx-cse-blks blocks (fx+ b 1) nb vt sub1 (nth 2 r)
+        (cons (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+                (nth 0 r) tm1 (xa-air-blk-attrs blk)) acc)))))
+
+;; True when `iv[i..n)` contains at least 2 direct `call` instructions.
+(def- xa-air-hfx-has-2calls-p (iv i n cnt)
+  (cond ((fx>= cnt 2) t) ((fx>= i n) nil)
+        ((equal (str (xa-air-inst-op (vec-ref iv i))) "call") (xa-air-hfx-has-2calls-p iv (fx+ i 1) n (fx+ cnt 1)))
+        (t (xa-air-hfx-has-2calls-p iv (fx+ i 1) n cnt))))
+
+;; Eliminate duplicate same-block proven-fixnum `(h.fx.sub/add x imm)` expressions across `loop-opt` functions.
+(def xa-air-hfx-cse-fns (fns acc)
+  (if (null fns) (reverse acc)
+    (let* ((fn (car fns))
+           (nfn (if (not (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "loop-opt")) fn
+                  (let* ((blks (xa-air-fn-blocks fn))
+                         (r (xa-air-hfx-cse-blks blks 0 (vec-len blks) (xa-air-fn-valtbl fn) (map) nil nil)))
+                    (if (not (nth 2 r)) fn
+                      (let ((bs1 (nth 0 r)) (sub (nth 1 r)))
+                        (xa-air-opt-rebuild-fn fn
+                          (if (fx= (map-len sub) 0) bs1 (xa-air-opt-apply-subst-blks bs1 0 (vec-len bs1) sub nil)))))))))
+      (xa-air-hfx-cse-fns (cdr fns) (cons nfn acc)))))
+
+;;; ----------------------------------------------------------------------------
+;;; Cost-Model Profitability & Parameter Unboxing for Closed-World `_rmv` Workers
+;;; ----------------------------------------------------------------------------
+
+;; True when block `iv[i..n)` contains any hot safepoint call.
+(def- xa-air-rmv-has-call-after-p (iv i n)
+  (cond
+    ((fx>= i n) nil) ((xa-set-has (str (xa-air-inst-op (vec-ref iv i))) " call call.u call.rt call.clo h.mv.call ") t)
+    (t (xa-air-rmv-has-call-after-p iv (fx+ i 1) n))))
+
+;; True when any return site of `sites` at slot `j` would force a tagged `val` to spill across a call inside `fn`.
+(def xa-air-rmv-slot-spill-p (sites j blocks vt)
+  (if (null sites) nil
+    (let* ((st (car sites)) (b (nth 0 st)) (op (nth j (nth 1 st)))
+           (hit (if (not (eq (xa-air-v-op-tag op) 'var)) nil
+                  (let* ((vn (xa-air-v-op-arg1 op)) (ve (get vt vn))
+                         (iv (xa-air-blk-insts (vec-ref blocks b))) (n (vec-len iv)))
+                    (if (null ve) nil
+                      (let* ((db (nth 3 ve)) (di (nth 4 ve))
+                             (s0 (if (and (fx= db b) (numberp di) (fx>= di 0)) (fx+ di 1) 0)))
+                        (if (not (xa-air-rmv-has-call-after-p iv s0 n)) nil
+                          (let ((ins (xa-air-ipa-def-inst vn vt blocks)))
+                            (or (null ins)
+                                (xa-set-has (str (xa-air-inst-op ins))
+                                  " h.fx.add h.fx.sub h.fx.mul l.fix.word call call.u call.rt call.clo h.mv.call "))))))))))
+      (if hit t (xa-air-rmv-slot-spill-p (cdr sites) j blocks vt)))))
+
+;; Mark every variable in `ops` (descending through `blk-ref`/`sw-arm`) belonging to `kmap` into `rm` (`is-raw`) / `vm` (`is-val`).
+(def- xa-air-rmv-mark-ops (ops kmap is-raw is-val rm vm)
+  (if (null ops) (cons rm vm)
+    (let* ((op (car ops)) (tag (xa-air-v-op-tag op)))
+      (cond
+        ((eq tag 'var)
+         (let ((vn (xa-air-v-op-arg1 op)))
+           (xa-air-rmv-mark-ops (cdr ops) kmap is-raw is-val
+             (if (and is-raw (has kmap vn)) (put rm vn t) rm)
+             (if (and is-val (has kmap vn)) (put vm vn t) vm))))
+        ((eq tag 'blk-ref) (xa-air-rmv-mark-ops (xa-append-fast (xa-air-v-op-arg2 op) (cdr ops)) kmap is-raw is-val rm vm))
+        ((eq tag 'sw-arm) (xa-air-rmv-mark-ops (cons (nth 2 op) (cdr ops)) kmap is-raw is-val rm vm))
+        (t (xa-air-rmv-mark-ops (cdr ops) kmap is-raw is-val rm vm))))))
+
+;; Record all dsts of `dsts` for callee `cn` into `dmap` (`dst-vn -> (cn . slot)`).
+(def- xa-air-rmv-cvm-put-dsts (dsts j cn dmap)
+  (if (null dsts) dmap (xa-air-rmv-cvm-put-dsts (cdr dsts) (fx+ j 1) cn (put dmap (xa-air-v-dst-name (car dsts)) (cons cn j)))))
+
+;; Collect `_rmv` call destinations across `blocks[b..nb)` into `dmap` (`dst-vn -> (callee . slot)`).
+(def- xa-air-rmv-cvm-collect (blocks b nb iv i n cands dmap)
+  (cond
+    ((fx>= b nb) dmap)
+    ((fx>= i n)
+     (let ((nb1 (fx+ b 1)))
+       (if (fx>= nb1 nb) dmap
+         (let ((niv (xa-air-blk-insts (vec-ref blocks nb1))))
+           (xa-air-rmv-cvm-collect blocks nb1 nb niv 0 (vec-len niv) cands dmap)))))
+    (t
+     (let* ((ins (vec-ref iv i)) (args (xa-air-inst-args ins))
+            (cn (if (and (equal (str (xa-air-inst-op ins)) "call") (pairp args)
+                         (eq (xa-air-v-op-tag (car args)) 'imm-sym))
+                  (str (xa-air-v-op-arg1 (car args))) nil)))
+       (xa-air-rmv-cvm-collect blocks b nb iv (fx+ i 1) n cands
+         (if (and (not (null cn)) (has cands cn)) (xa-air-rmv-cvm-put-dsts (xa-air-inst-dsts ins) 0 cn dmap) dmap))))))
+
+;; Single-pass O(I) classification of all uses of `dmap` variables across `iv[i..n)`.
+(def- xa-air-rmv-cvm-use-insts (iv i n dmap rm vm)
+  (if (fx>= i n) (cons rm vm)
+    (let* ((ins (vec-ref iv i)) (op (str (xa-air-inst-op ins))) (args (xa-air-inst-args ins))
+           (is-raw (or (xa-set-has op
+                         " h.str.byte h.vec.ref h.vec.set h.vec.set.reuse h.fx.div h.fx.mod h.fx.shr h.fx.shl h.fx.mul h.fx.and h.fx.or h.fx.xor l.sar l.shr l.mul l.sdiv l.srem ")
+                       (and (equal op "call.rt") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
+                            (xa-set-has (str (xa-air-v-op-arg1 (car args)))
+                              " rt_b_f64 rt_b_u8_vec_set rt_b_i32_vec_set rt_b_i64_vec_set rt_b_f64_vec_set rt_b_u8_vec_ref rt_b_i32_vec_ref rt_b_i64_vec_ref rt_b_f64_vec_ref rt_b_strbuf_push_byte rt_b_char_code_at "))))
+           (is-val (and (not is-raw) (xa-set-has op " h.fx.add h.fx.sub call call.u call.rt call.clo h.mv.call "))))
+      (if (not (or is-raw is-val)) (xa-air-rmv-cvm-use-insts iv (fx+ i 1) n dmap rm vm)
+        (let ((r (xa-air-rmv-mark-ops args dmap is-raw is-val rm vm)))
+          (xa-air-rmv-cvm-use-insts iv (fx+ i 1) n dmap (car r) (cdr r)))))))
+
+;; Single-pass O(B) classification of all uses of `dmap` variables across `blocks[b..nb)`.
+(def- xa-air-rmv-cvm-use-blks (blocks b nb dmap rm vm)
+  (if (fx>= b nb) (cons rm vm)
+    (let* ((blk (vec-ref blocks b)) (iv (xa-air-blk-insts blk))
+           (r1 (xa-air-rmv-cvm-use-insts iv 0 (vec-len iv) dmap rm vm))
+           (tm (xa-air-blk-term blk)) (top (if (null tm) "" (str (xa-air-term-op tm))))
+           (r2 (if (and (not (null tm)) (xa-set-has top " jump br ret tailcall tailcall.u tailcall.clo "))
+                 (xa-air-rmv-mark-ops (xa-air-term-args tm) dmap nil t (car r1) (cdr r1)) r1)))
+      (xa-air-rmv-cvm-use-blks blocks (fx+ b 1) nb dmap (car r2) (cdr r2)))))
+
+;; Fold `dmap` destinations with `val`-only uses (`has vm && !has rm`) into callee mask map `acc`.
+(def- xa-air-rmv-cvm-fold (ks dmap rm vm acc)
+  (if (null ks) acc
+    (let ((vn (car ks)))
+      (if (or (has rm vn) (not (has vm vn))) (xa-air-rmv-cvm-fold (cdr ks) dmap rm vm acc)
+        (let* ((cs (get dmap vn)) (cn (car cs)) (m0 (let ((v (get acc cn))) (if (null v) 0 v))))
+          (xa-air-rmv-cvm-fold (cdr ks) dmap rm vm (put acc cn (fxor m0 (fxshl 1 (cdr cs))))))))))
+
+;; Scan all functions in `fns` in linear O(N) time returning `callee-name -> val-only-slot-bitmask`.
+(def xa-air-rmv-caller-val-masks (fns cands acc)
+  (if (null fns) acc
+    (let* ((blks (xa-air-fn-blocks (car fns))) (nb (vec-len blks))
+           (iv0 (if (fx> nb 0) (xa-air-blk-insts (vec-ref blks 0)) nil))
+           (dmap (if (fx<= nb 0) (map) (xa-air-rmv-cvm-collect blks 0 nb iv0 0 (vec-len iv0) cands (map)))))
+      (if (fx= (map-len dmap) 0) (xa-air-rmv-caller-val-masks (cdr fns) cands acc)
+        (let ((r (xa-air-rmv-cvm-use-blks blks 0 nb dmap (map) (map))))
+          (xa-air-rmv-caller-val-masks (cdr fns) cands (xa-air-rmv-cvm-fold (map-keys dmap) dmap (car r) (cdr r) acc)))))))
+
+;; True when fact list `fl` proves fixnum and carries no extra tighter facts (such as `range`/`nonneg`) that unboxing would drop.
+(def- xa-air-rmv-plain-fix-facts-p (fl has-fix)
+  (if (null fl) has-fix
+    (let ((f (car fl)))
+      (if (or (equal f "fix") (and (pairp f) (equal (car f) "kind") (equal (nth 1 f) "fix"))
+              (and (pairp f) (equal (car f) "tag") (equal (nth 1 f) 0)))
+        (xa-air-rmv-plain-fix-facts-p (cdr fl) t) nil))))
+
+;; Upfront O(P) scan: verify `<= 6` GPR params and collect plain-`(fix)` `"val"` params into `cset` (`pnm -> pi`), or nil if `> 6` GPRs.
+(def- xa-air-rmv-cand-ps (params pi ng cset)
+  (cond
+    ((fx> ng 6) nil) ((null params) cset)
+    (t
+     (let* ((p (car params)) (ty (str (xa-air-v-param-type p)))
+            (nng (if (or (equal ty "f64") (equal ty "f32")) ng (fx+ ng 1)))
+            (ok (and (equal ty "val") (xa-air-rmv-plain-fix-facts-p (xa-air-v-param-facts p) nil))))
+       (xa-air-rmv-cand-ps (cdr params) (fx+ pi 1) nng (if ok (put cset (xa-air-v-param-name p) pi) cset))))))
+
+;; Single-pass O(I) scan across `blocks[b..nb)` marking every `cset` param used in tagged `val` position (`tused`).
+(def- xa-air-rmv-tused-blks (blocks b nb iv i n cset ncand tused)
+  (cond
+    ((or (fx>= b nb) (fx>= (map-len tused) ncand)) tused)
+    ((fx>= i n)
+     (let* ((tm (xa-air-blk-term (vec-ref blocks b))) (top (if (null tm) "" (str (xa-air-term-op tm))))
+            (tu1 (if (and (not (null tm)) (xa-set-has top " tailcall tailcall.u tailcall.clo ret "))
+                   (cdr (xa-air-rmv-mark-ops (xa-air-term-args tm) cset nil t nil tused)) tused))
+            (nb1 (fx+ b 1)))
+       (if (or (fx>= nb1 nb) (fx>= (map-len tu1) ncand)) tu1
+         (let ((niv (xa-air-blk-insts (vec-ref blocks nb1))))
+           (xa-air-rmv-tused-blks blocks nb1 nb niv 0 (vec-len niv) cset ncand tu1)))))
+    (t
+     (let* ((ins (vec-ref iv i)) (op (str (xa-air-inst-op ins)))
+            (tu1 (if (xa-set-has op " h.fx.add h.fx.sub call call.u call.rt call.clo h.mv.call ")
+                   (cdr (xa-air-rmv-mark-ops (xa-air-inst-args ins) cset nil t nil tused)) tused)))
+       (xa-air-rmv-tused-blks blocks b nb iv (fx+ i 1) n cset ncand tu1)))))
+
+;; Fold `cset \ tused` into parameter bitmask + selected param name map `(pmask . pset)` in O(|cset|).
+(def- xa-air-rmv-mask-fold (ks cset tused mask pset)
+  (if (null ks) (cons mask pset)
+    (let ((vn (car ks)))
+      (if (has tused vn) (xa-air-rmv-mask-fold (cdr ks) cset tused mask pset)
+        (xa-air-rmv-mask-fold (cdr ks) cset tused (fxor mask (fxshl 1 (get cset vn))) (put pset vn t))))))
+
+;; True when any leading `h.refine` in `iv[i..n)` references a parameter in `pset`.
+(def- xa-air-rmv-refine-uses-p (iv i n pset)
+  (if (fx>= i n) nil
+    (let ((ins (vec-ref iv i)))
+      (cond ((not (equal (str (xa-air-inst-op ins)) "h.refine")) nil)
+            ((xa-air-ipa-ops-ref-p (xa-air-inst-args ins) pset) t)
+            (t (xa-air-rmv-refine-uses-p iv (fx+ i 1) n pset))))))
+
+;; Collect `nm -> param-unbox-mask` for surviving `_rmv` workers with `<= 6` GPRs, 0 entry preds, and no `h.refine` hit.
+(def- xa-air-rmv-collect-pspecs (names cands acc)
+  (if (null names) acc
+    (let* ((nm (car names)) (fn (get cands nm))
+           (cset (if (null fn) nil (xa-air-rmv-cand-ps (xa-air-fn-params fn) 0 0 (map)))))
+      (if (or (null cset) (fx= (map-len cset) 0)) (xa-air-rmv-collect-pspecs (cdr names) cands acc)
+        (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks))
+               (b0 (vec-ref blks 0)) (iv0 (xa-air-blk-insts b0)) (nc (map-len cset))
+               (tused (xa-air-rmv-tused-blks blks 0 nb iv0 0 (vec-len iv0) cset nc (map)))
+               (mp (if (fx>= (map-len tused) nc) (cons 0 (map)) (xa-air-rmv-mask-fold (map-keys cset) cset tused 0 (map))))
+               (pmask (car mp))
+               (bad (or (fx= pmask 0) (xa-air-rmv-refine-uses-p iv0 0 (vec-len iv0) (cdr mp))
+                        (has (xa-air-ipa-inc-blks blks 0 nb (map)) (xa-air-blk-name b0)))))
+          (xa-air-rmv-collect-pspecs (cdr names) cands (if bad acc (put acc nm pmask))))))))
+
+;; Scan all functions in `fns` for invalid `tailcall`/`tailcall.u` sites targeting `p0`, marking offending callees in `bad-p`.
+(def- xa-air-rmv-scan-tcalls (fns blks b nb vt fm p0 bad-p)
+  (cond
+    ((fx< b nb)
+     (let* ((tm (xa-air-blk-term (vec-ref blks b))) (op (if (null tm) "" (str (xa-air-term-op tm))))
+            (args (if (null tm) nil (xa-air-term-args tm)))
+            (cn (if (and (or (equal op "tailcall") (equal op "tailcall.u")) (pairp args)
+                         (eq (xa-air-v-op-tag (car args)) 'imm-sym))
+                  (str (xa-air-v-op-arg1 (car args))) nil))
+            (cfn (if (and (not (null cn)) (has p0 cn)) (get fm cn) nil))
+            (nbad (if (or (null cfn) (and (equal op "tailcall") (null (xa-air-term-attrs tm))
+                                          (xa-air-opt-h-inline-args-match-p (cdr args) (xa-air-fn-params cfn) vt)))
+                    bad-p (put bad-p cn t))))
+       (xa-air-rmv-scan-tcalls fns blks (fx+ b 1) nb vt fm p0 nbad)))
+    ((null fns) bad-p)
+    (t (let* ((fn (car fns)) (bs (xa-air-fn-blocks fn)))
+         (xa-air-rmv-scan-tcalls (cdr fns) bs 0 (vec-len bs) (xa-air-fn-valtbl fn) fm p0 bad-p)))))
+
+;; Insert `pre` instructions right after any leading pinned `h.refine` prefix of `ilst` (AIR invariant).
+(def- xa-air-rmv-ins-after-refine (ilst pre head-rev)
+  (if (and (pairp ilst) (equal (str (xa-air-inst-op (car ilst))) "h.refine"))
+    (xa-air-rmv-ins-after-refine (cdr ilst) pre (cons (car ilst) head-rev))
+    (xa-rev-prepend head-rev (xa-append-fast pre ilst))))
+
+;; Rewrite parameter list `params` under `pmask`, emitting `l.shl` + `l.fix.word` entry wrappers onto `pre-rev`.
+(def- xa-air-rmv-rw-entry-ps (params pi pmask vt taken nps pre-rev)
+  (if (null params) (list (reverse nps) (reverse pre-rev) taken)
+    (let ((p (car params)))
+      (if (fx= (fxand pmask (fxshl 1 pi)) 0)
+        (xa-air-rmv-rw-entry-ps (cdr params) (fx+ pi 1) pmask vt taken (cons p nps) pre-rev)
+        (let* ((orig-nm (xa-air-v-param-name p))
+               (f1 (xa-air-ipa-fresh "rmv_p" vt taken)) (f2 (xa-air-ipa-fresh "rmv_ps" vt (cdr f1)))
+               (np (list (car f1) "i64" (list (list "range" -1152921504606846976 1152921504606846975))))
+               (sh-i (xa-air-mk-inst (list (list (car f2) "i64")) "l.shl" (list (list 'var (car f1)) (list 'imm-i 3)) nil nil nil))
+               (fx-i (xa-air-mk-inst (list (list orig-nm "val")) "l.fix.word"
+                       (list (list 'var (car f2))) (list "fix") nil (list (list "tag0" t)))))
+          (xa-air-rmv-rw-entry-ps (cdr params) (fx+ pi 1) pmask vt (cdr f2) (cons np nps) (cons fx-i (cons sh-i pre-rev))))))))
+
+;; Unbox call/tailcall argument list `args` at indices set in `pmask`, returning `(nargs insts-rev taken)`.
+(def- xa-air-rmv-unbox-args (args pi pmask src vt taken nargs acc)
+  (cond
+    ((null args) (list (reverse nargs) acc taken))
+    ((fx= (fxand pmask (fxshl 1 pi)) 0) (xa-air-rmv-unbox-args (cdr args) (fx+ pi 1) pmask src vt taken (cons (car args) nargs) acc))
+    (t (let ((u (xa-air-ipa-unbox-i64-lane (car args) src vt taken acc)))
+         (xa-air-rmv-unbox-args (cdr args) (fx+ pi 1) pmask src vt (nth 2 u) (cons (nth 0 u) nargs) (nth 1 u))))))
+
+;; Rewrite direct `call` instructions targeting `pspecs` inside one block.
+(def- xa-air-rmv-rw-pinsts (iv i n pspecs vt taken chg acc)
+  (if (fx>= i n) (list acc taken chg)
+    (let* ((ins (vec-ref iv i)) (args (xa-air-inst-args ins))
+           (cn (if (and (equal (str (xa-air-inst-op ins)) "call") (pairp args)
+                        (eq (xa-air-v-op-tag (car args)) 'imm-sym))
+                 (str (xa-air-v-op-arg1 (car args))) nil))
+           (pm (if (null cn) nil (get pspecs cn))))
+      (if (null pm) (xa-air-rmv-rw-pinsts iv (fx+ i 1) n pspecs vt taken chg (cons ins acc))
+        (let* ((u (xa-air-rmv-unbox-args (cdr args) 0 pm (xa-air-inst-src ins) vt taken nil acc))
+               (ncall (xa-air-mk-inst (xa-air-inst-dsts ins) "call" (cons (car args) (nth 0 u))
+                        (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))))
+          (xa-air-rmv-rw-pinsts iv (fx+ i 1) n pspecs vt (nth 2 u) t (cons ncall (nth 1 u))))))))
+
+;; Rewrite all blocks of `fn` for parameter-unboxed callees in `pspecs` (and `entry` params when `self-nps` non-nil).
+(def- xa-air-rmv-rw-pblks (blocks b nb pspecs vt taken self-nps self-pre chg acc)
+  (if (fx>= b nb) (cons (xa-air-list-to-vec (reverse acc)) chg)
+    (let* ((blk (vec-ref blocks b)) (iv (xa-air-blk-insts blk))
+           (r (xa-air-rmv-rw-pinsts iv 0 (vec-len iv) pspecs vt taken chg nil))
+           (tm (xa-air-blk-term blk)) (targs (if (null tm) nil (xa-air-term-args tm)))
+           (tcn (if (and (not (null tm)) (equal (str (xa-air-term-op tm)) "tailcall") (pairp targs)
+                         (eq (xa-air-v-op-tag (car targs)) 'imm-sym))
+                  (str (xa-air-v-op-arg1 (car targs))) nil))
+           (tpm (if (null tcn) nil (get pspecs tcn)))
+           (tu (if (null tpm) nil (xa-air-rmv-unbox-args (cdr targs) 0 tpm (xa-air-term-src tm) vt (nth 1 r) nil (nth 0 r))))
+           (irev (if (null tu) (nth 0 r) (nth 1 tu)))
+           (ntm (if (null tu) tm (xa-air-mk-term "tailcall" (cons (car targs) (nth 0 tu)) (xa-air-term-src tm) (xa-air-term-attrs tm))))
+           (ilst (if (and (fx= b 0) (not (null self-pre))) (xa-air-rmv-ins-after-refine (reverse irev) self-pre nil) (reverse irev))))
+      (xa-air-rmv-rw-pblks blocks (fx+ b 1) nb pspecs vt (if (null tu) (nth 1 r) (nth 2 tu)) self-nps self-pre
+        (or (nth 2 r) (not (null tu)) (and (fx= b 0) (not (null self-nps))))
+        (cons (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk)
+                (if (and (fx= b 0) (not (null self-nps))) self-nps (xa-air-blk-params blk))
+                (xa-air-list-to-vec ilst) ntm (xa-air-blk-attrs blk)) acc)))))
+
+;; Apply proven-fixnum `i64` parameter unboxing across `fns` and clean resulting same-block roundtrips.
+(def- xa-air-rmv-rw-pfns (fns pspecs acc)
+  (if (null fns) (reverse acc)
+    (let* ((fn (car fns)) (nm (xa-air-fn-name fn)) (pm (get pspecs nm))
+           (vt (xa-air-fn-valtbl fn)) (blks (xa-air-fn-blocks fn))
+           (ep (if (null pm) nil (xa-air-rmv-rw-entry-ps (xa-air-fn-params fn) 0 pm vt (map) nil nil)))
+           (r (xa-air-rmv-rw-pblks blks 0 (vec-len blks) pspecs vt (if (null ep) (map) (nth 2 ep))
+                (if (null ep) nil (nth 0 ep)) (if (null ep) nil (nth 1 ep)) nil nil))
+           (nfn (if (not (cdr r)) fn
+                  (xa-air-rmv-i64-clean
+                    (xa-air-opt-rebuild-fn
+                      (if (null ep) fn (xa-air-mk-fn nm (nth 0 ep) (xa-air-fn-rets fn) (xa-air-fn-effects fn)
+                                         (xa-air-fn-caps fn) (car r) nil nil nil (xa-air-fn-attrs fn)))
+                      (car r))))))
+      (xa-air-rmv-rw-pfns (cdr fns) pspecs (cons nfn acc)))))
+
+;; Filter keys present in `bad-p` out of `p0` in O(|p0|).
+(def- xa-air-rmv-filter-bad (ks p0 bad-p acc)
+  (if (null ks) acc
+    (let ((k (car ks))) (xa-air-rmv-filter-bad (cdr ks) p0 bad-p (if (has bad-p k) acc (put acc k (get p0 k)))))))
+
+;; Unbox proven-`(fix)` `"val"` parameters of surviving closed-world `_rmv` workers in `specs` (skips scan if none).
+(def xa-air-rmv-unbox-params (fns specs)
+  (let* ((fm (xa-air-l-build-fn-map fns (map))) (p0 (xa-air-rmv-collect-pspecs (map-keys specs) fm (map))))
+    (if (fx= (map-len p0) 0) fns
+      (let* ((bad-p (xa-air-rmv-scan-tcalls fns nil 0 0 nil fm p0 (map)))
+             (pspecs (if (fx= (map-len bad-p) 0) p0 (xa-air-rmv-filter-bad (map-keys p0) p0 bad-p (map)))))
+        (if (fx= (map-len pspecs) 0) fns (xa-air-rmv-rw-pfns fns pspecs nil))))))

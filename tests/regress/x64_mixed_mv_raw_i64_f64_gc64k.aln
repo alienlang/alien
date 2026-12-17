@@ -1,0 +1,198 @@
+;; regress: modes=o1,o2,gc64k,a64,eval
+;; Regression pinning mixed closed-world `(values any i64 i64)`, `(values str f64 i64)`, and
+;; `(values i64 str f64)` raw-`i64`/`f64` multi-value return unboxing under heavy GC64K pressure,
+;; plus pure-total trig LICM (with 0-trip zero-speculation) and CSE across -O1/-O2/GC64K/A64/eval
+;; (Wasm32 parity verified separately via `--target wasm32`).
+
+;; Produce a fresh GC-managed vector on slot 0 and two full 61-bit signed fixnums on slots 1 and 2.
+(def- mv-any-i64-i64 ((k i64)) -> (values any i64 i64)
+  (let* ((tag (vec k (fxand k 15) (cat "v" (str (fxand k 31)))))
+         (m (fxand k 7))
+         (a (cond
+              ((fx= m 0) -1152921504606846976)
+              ((fx= m 1) 1152921504606846975)
+              ((fx= m 2) -1)
+              (t (fx- (fx* k 131071) 999999937))))
+         (b (fxxor (fxshl (fxand k 1023) 49) (fx- 0 (fx+ k 17)))))
+    (values tag a b)))
+
+;; Produce a fresh GC-managed string on slot 0, a fresh f64 (finite/neg0/inf/NaN) on slot 1, and raw i64 on slot 2.
+(def- mv-str-f64-i64 ((k i64) (mode i64)) -> (values str f64 i64)
+  (let* ((s (cat "s:" (str (fxand k 63)) ":" (str mode)))
+         (x0 (cond
+               ((fx= mode 0) (f64+ (f64* (f64 k) 0.25) 1.5))
+               ((fx= mode 1) (f64/ -0.0 1.0))
+               ((fx= mode 2) (f64/ 1.0 0.0))
+               ((fx= mode 3) (f64/ -1.0 0.0))
+               (t (f64/ 0.0 0.0))))
+         (x (f64* x0 1.0))
+         (n (if (fx= (fxand k 1) 0) -1152921504606846976 1152921504606846975)))
+    (values s x n)))
+
+;; Produce raw i64 FIRST (rax, vkind=2), GC-managed str SECOND (rdx, vkind=1), and raw f64 THIRD (xmm0).
+(def- mv-i64-str-f64 ((k i64)) -> (values i64 str f64)
+  (let* ((s (cat "r:" (str (fxand k 127))))
+         (x (f64- (f64* (f64 k) 0.5) 3.25))
+         (n (if (fx= (fxand k 3) 0) -1152921504606846976 (fxxor (fxshl (fxand k 511) 48) (fx- k 7)))))
+    (values n s x)))
+
+;; Mutual tailcall pair returning `(values str i64)` with raw `i64` in slot 1.
+(def- mv-tc-b ((k i64)) -> (values str i64)
+  (values (cat "tc:" (str (fxand k 31))) (fxor (fxshl (fxand k 255) 40) (fx- 0 k))))
+
+;; Forwarder tailcalling `mv-tc-b` on odd `k` and returning directly on even `k`.
+(def- mv-tc-a ((k i64)) -> (values str i64)
+  (if (fx= (fxand k 1) 1)
+    (mv-tc-b k)
+    (values (cat "ev:" (str (fxand k 31))) (fx+ (fx* k 17) 3))))
+
+;; Allocate short-lived garbage to force repeated GC64K minor/major collections while caller roots stay live.
+(def- churn ((n i64) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (let ((g (vec n (cat "g" (str (fxand n 7))) (list n (fx+ n 1)))))
+      (churn (fx- n 1) (fx+ acc (len g))))))
+
+;; Stress `mv-any-i64-i64` across `n` iterations under GC64K, checking GC root integrity and full 61-bit i64 lanes.
+(def- stress-any ((i i64) (n i64) (ok i64)) -> i64
+  (if (fx>= i n)
+    ok
+    (bind ((obj any) (a i64) (b i64)) (mv-any-i64-i64 i)
+      (let* ((_c (churn 8 0))
+             (m (fxand i 7))
+             (exp-a (cond
+                      ((fx= m 0) -1152921504606846976)
+                      ((fx= m 1) 1152921504606846975)
+                      ((fx= m 2) -1)
+                      (t (fx- (fx* i 131071) 999999937))))
+             (exp-b (fxxor (fxshl (fxand i 1023) 49) (fx- 0 (fx+ i 17))))
+             (v-ok (and (vecp obj) (fx= (at obj 0) i) (fx= (at obj 1) (fxand i 15))
+                        (equal (at obj 2) (cat "v" (str (fxand i 31))))))
+             (i-ok (and (fx= a exp-a) (fx= b exp-b) (fx= (fxand a 7) (fxand exp-a 7))
+                        (fx= (fxshr b 40) (fxshr exp-b 40)))))
+        (stress-any (fx+ i 1) n (if (and v-ok i-ok) (fx+ ok 1) ok))))))
+
+;; Stress `mv-str-f64-i64` and `mv-i64-str-f64` and `mv-tc-a` under GC64K including -0.0, +/-inf, and NaN.
+(def- stress-mix ((i i64) (n i64) (ok i64)) -> i64
+  (if (fx>= i n)
+    ok
+    (let ((mode (fxmod i 5)))
+      (bind ((s1 str) (f1 f64) (n1 i64)) (mv-str-f64-i64 i mode)
+        (bind ((n2 i64) (s2 str) (f2 f64)) (mv-i64-str-f64 i)
+          (bind ((s3 str) (n3 i64)) (mv-tc-a i)
+            (let* ((_c (churn 8 0))
+                   (exp-n1 (if (fx= (fxand i 1) 0) -1152921504606846976 1152921504606846975))
+                   (exp-n2 (if (fx= (fxand i 3) 0) -1152921504606846976 (fxxor (fxshl (fxand i 511) 48) (fx- i 7))))
+                   (exp-n3 (if (fx= (fxand i 1) 1) (fxor (fxshl (fxand i 255) 40) (fx- 0 i)) (fx+ (fx* i 17) 3)))
+                   (f1-ok (cond
+                            ((fx= mode 0) (f64= f1 (f64+ (f64* (f64 i) 0.25) 1.5)))
+                            ((fx= mode 1) (and (f64= f1 0.0) (f64< (f64/ 1.0 f1) 0.0)))
+                            ((fx= mode 2) (f64> f1 1.0e300))
+                            ((fx= mode 3) (f64< f1 -1.0e300))
+                            (t (not (f64= f1 f1)))))
+                   (s-ok (and (equal s1 (cat "s:" (str (fxand i 63)) ":" (str mode)))
+                              (equal s2 (cat "r:" (str (fxand i 127))))
+                              (equal s3 (cat (if (fx= (fxand i 1) 1) "tc:" "ev:") (str (fxand i 31))))))
+                   (i-ok (and (fx= n1 exp-n1) (fx= n2 exp-n2) (fx= n3 exp-n3)
+                              (fx= (fxshr n1 56) (fxshr exp-n1 56)) (fx= (fxand n2 15) (fxand exp-n2 15))
+                              (fx= (fxand n3 31) (fxand exp-n3 31))
+                              (f64= f2 (f64- (f64* (f64 i) 0.5) 3.25)))))
+              (stress-mix (fx+ i 1) n (if (and f1-ok s-ok i-ok) (fx+ ok 1) ok)))))))))
+
+;; Pure non-trivial polynomial sine approximation (branching, >= 12 AIR insts) exercising pure-call LICM & CSE.
+(def- pure-sin ((x f64)) -> f64
+  (if (not (f64= (f64- x x) 0.0))
+    0.0
+    (let* ((z (f64* x x))
+           (p (f64+ -0.16666666666666666
+                    (f64* z (f64+ 0.008333333333333333
+                                  (f64* z (f64+ -0.0001984126984126984
+                                                (f64* z 2.755731922398589e-6))))))))
+      (f64+ x (f64* (f64* x z) p)))))
+
+;; Pure non-trivial polynomial cosine approximation exercising pure-call LICM & CSE.
+(def- pure-cos ((x f64)) -> f64
+  (if (not (f64= (f64- x x) 0.0))
+    1.0
+    (let* ((z (f64* x x))
+           (p (f64+ -0.5
+                    (f64* z (f64+ 0.041666666666666664
+                                  (f64* z (f64+ -0.001388888888888889
+                                                (f64* z 2.48015873015873e-5))))))))
+      (f64+ 1.0 (f64* z p)))))
+
+;; Sum loop-invariant pure-sin + pure-cos (tests LICM hoisting AND 0-trip zero-speculation when n = 0).
+(def- trig-loop ((i i64) (n i64) (x f64) (acc f64)) -> f64
+  (if (fx>= i n)
+    acc
+    (trig-loop (fx+ i 1) n x (f64+ acc (f64+ (pure-sin x) (pure-cos x))))))
+
+;; Exercise duplicate pure-sin/pure-cos CSE on a single unboxed `(x f64)` param.
+(def- trig-cse ((x f64)) -> f64
+  (f64+ (f64+ (pure-sin x) (pure-cos x)) (f64+ (pure-sin x) (pure-cos x))))
+
+;; Two-value return helper invoked inside a hoisted loop's exit block (C1 multi-dst cloning regression).
+(def- ret2 ((x f64)) -> (values f64 f64)
+  (values (f64+ x 1.0) (f64+ x 2.0)))
+
+;; Loop with invariant pure-sin call in body and multi-dst `(ret2 acc)` in exit block (10-trip and 0-trip).
+(def- mv-exit-loop ((i i64) (n i64) (x f64) (acc f64)) -> f64
+  (if (fx>= i n)
+    (bind ((a f64) (b f64)) (ret2 acc)
+      (f64+ a b))
+    (mv-exit-loop (fx+ i 1) n x (f64+ acc (pure-sin x)))))
+
+;; Pure non-trivial helper returning a freshly heap-boxed f64 (`val` return, testing `eq` box-identity soundness).
+(def- make-f64 ((x f64)) -> any
+  (let* ((z (f64* x x))
+         (p (f64+ 1.0 (f64* z (f64+ 0.5 (f64* z (f64+ 0.25 (f64* z 0.125))))))))
+    (if (f64< x -1.0e300) nil (f64+ x p))))
+
+;; Pure helper with `f64` signature inspecting pointer identity of two `any` boxes via `eq` (must never trigger val CSE).
+(def- same-box ((a any) (b any) (z f64)) -> bool
+  (let ((s (f64+ (f64* z z) (f64* z 0.5))))
+    (if (f64< s -1.0) t (eq a b))))
+
+;; Verify two calls to `make-f64` keep distinct box identities under both direct `eq` and pure-callee `same-box`.
+(def- check-box-id ((x f64)) -> i64
+  (let* ((a (make-f64 x))
+         (b (make-f64 x))
+         (c (make-f64 x))
+         (d (make-f64 x))
+         (ok1 (if (eq a b) 0 1))
+         (ok2 (if (same-box c d x) 0 1)))
+    (fx+ ok1 ok2)))
+
+;; Shadow builtin `f64+` in a `let` binding alongside an alias of `p` (H2 raw-CC shadowing soundness).
+(def- shadow-let-f64 ((p f64) (f (fn (any any) bool))) -> bool
+  (let ((x p) (f64+ f))
+    (f64+ x x)))
+
+;; Shadow builtin `f64+` in `let*` after `x` aliases `p` (H2 sequential shadowing soundness).
+(def- shadow-letstar-f64 ((p f64) (f (fn (any any) bool))) -> bool
+  (let* ((x p) (f64+ f))
+    (f64+ x x)))
+
+;; Verify `shadow-let-f64` and `shadow-letstar-f64` preserve caller's boxed f64 `eq` identity (never unbox+rebox `p`).
+(def- check-shadow-eq ((x f64)) -> i64
+  (let* ((bx (f64+ x 1.25))
+         (chk (lambda (a b) (and (eq a bx) (eq b bx))))
+         (ok1 (if (shadow-let-f64 bx chk) 1 0))
+         (ok2 (if (shadow-letstar-f64 bx chk) 1 0)))
+    (fx+ ok1 ok2)))
+
+;; Entrypoint returning one deterministic summary string across all mixed-MV GC64K and pure-trig checks.
+(def main () -> str
+  (let* ((a-ok (stress-any 0 800 0))
+         (m-ok (stress-mix 0 800 0))
+         (t200 (trig-loop 0 200 0.5 0.0))
+         (t0 (trig-loop 0 0 0.5 7.5))
+         (tc (trig-cse 0.5))
+         (e10 (mv-exit-loop 0 10 0.5 1.0))
+         (e0 (mv-exit-loop 0 0 0.5 4.0))
+         (e-ok (if (and (f64> e10 14.58) (f64< e10 14.60) (f64= e0 11.0)) 1 0))
+         (b-ok (check-box-id 0.5))
+         (s-ok (check-shadow-eq 0.5))
+         (t-ok (if (and (f64> t200 271.4) (f64< t200 271.6) (f64= t0 7.5)
+                        (f64> tc 2.714) (f64< tc 2.716)) 1 0)))
+    (cat "mixed-mv-gc64k-ok " (str a-ok) " " (str m-ok) " " (str t-ok) " " (str e-ok) " " (str b-ok) " " (str s-ok))))

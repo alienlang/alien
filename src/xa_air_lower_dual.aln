@@ -1835,18 +1835,17 @@
       (xa-air-w13b-proven-i64-blks blks (fx+ b 1) nb
         (xa-air-w13b-proven-i64-insts insts 0 (vec-len insts) acc1)))))
 
-;; Scan one block's instructions for proven `i64` defs (`fix`/`range` fact or fixed-width `l.*` op).
+;; Scan one block's instructions for proven `i64` defs (`fix`/`range` fact, fixed-width `l.*` op, or typed `call` dsts).
 (def- xa-air-w13b-proven-i64-insts (insts i n acc)
   (if (fx>= i n)
     acc
     (let* ((ins (vec-ref insts i))
            (op (str (xa-air-inst-op ins)))
            (dsts (xa-air-inst-dsts ins))
-           (ok (or (xa-air-w13b-i64-op-p op) (xa-air-w13b-facts-fix-p (xa-air-inst-facts ins)))))
+           (ok (or (xa-air-w13b-i64-op-p op) (equal op "call") (equal op "call.u")
+                   (xa-air-w13b-facts-fix-p (xa-air-inst-facts ins)))))
       (xa-air-w13b-proven-i64-insts insts (fx+ i 1) n
-        (if (and ok (pairp dsts) (equal (str (xa-air-v-param-type (car dsts))) "i64"))
-          (put acc (xa-air-v-dst-name (car dsts)) t)
-          acc)))))
+        (if (and ok (pairp dsts)) (xa-air-w13b-add-i64-dsts dsts acc) acc)))))
 
 ;; True when every `ret` in `fn` has proven representations for all `"i64"` lanes (Section 6.1).
 (def- xa-air-w13b-ret-lanes-proven-p (fn rreps)
