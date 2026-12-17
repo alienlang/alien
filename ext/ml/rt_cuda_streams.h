@@ -1258,8 +1258,12 @@ static bool rt_streams_nccl_async_op(RtState *st, int kind, int pg_id,
     return true;
 }
 
+/* Forward declaration: full-duplex Host-SHM DMA capture/eager router (rt_dist_shm_dma.h). */
+static int rt_dma_cap_coll(RtState *st, RtDistGroup *pg, int kind, const RtSlot *in, RtSlot *out,
+                           int op_code, CUstream stream, char *errcode, char *errbuf, size_t errsz);
+
 /* Capture-safe single-tensor collective on active stream st->cu.stream (eager or CUDA Graph capture).
- * kind: 1 = ALLREDUCE (auto P2P fast path + NCCL fallback), 2 = ALLGATHER, 3 = REDUCESCATTER. */
+ * kind: 1 = ALLREDUCE (auto P2P fast path + Host-SHM DMA + NCCL fallback), 2 = ALLGATHER, 3 = REDUCESCATTER. */
 static bool rt_streams_nccl_capture_op(RtState *st, int kind, int pg_id,
                                        uint64_t in_h, uint64_t out_h, const char *op_str,
                                        char *payload, size_t payload_sz,
@@ -1332,6 +1336,12 @@ static bool rt_streams_nccl_capture_op(RtState *st, int kind, int pg_id,
             return false;
         }
         snprintf(payload, payload_sz, "p2p");
+        return true;
+    }
+    int dma_rc = rt_dma_cap_coll(st, pg, kind, in, out, p2p_op, stream, errcode, errbuf, errsz);
+    if (dma_rc < 0) return false;
+    if (dma_rc > 0) {
+        snprintf(payload, payload_sz, "shm_dma");
         return true;
     }
     const void *sb = (const void *)(uintptr_t)in->dev_ptr;
