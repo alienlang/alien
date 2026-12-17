@@ -3991,32 +3991,30 @@ static const char RT_DMA_CAP_PTX[] =
     "  bra L_wr_vec;\n"
     "L_wr_done:\n"
     "  bar.sync 0;\n"
-    /* Phase 2: signal zc_up[bid][rank] = g and wait for ALL peers q != rank across ALL b in [0, nctas) */
+    /* Phase 2: rank-wide arrival via GPU-local atomic counter (seq_p + 272); last local CTA resets counter
+     * and publishes ONE system-scope zc_up[0][rank] = g. Every CTA polls ONLY W rank flags (including self
+     * rank so local sibling CTAs finish Phase 1 before Phase 3 can overwrite in == out): O(CTAs * W) polls. */
     "  setp.ne.u32 %p0, %r0, 0;\n"
     "  @%p0 bra L_p2_bar;\n"
-    "  shl.b32 %r4, %r1, 3;\n"
-    "  add.u32 %r6, %r4, %r2;\n"
-    "  cvt.u64.u32 %rd17, %r6;\n"
+    "  add.u64 %rd17, %rd4, 272;\n"
+    "  atom.acq_rel.gpu.add.u32 %r4, [%rd17], 1;\n"
+    "  sub.u32 %r6, %r14, 1;\n"
+    "  setp.eq.u32 %p1, %r4, %r6;\n"
+    "  @!%p1 bra L_p2_wait;\n"
+    "  st.global.u32 [%rd17], 0;\n"
+    "  cvt.u64.u32 %rd17, %r2;\n"
     "  shl.b64 %rd17, %rd17, 6;\n"
     "  add.u64 %rd17, %rd17, 4160;\n"
     "  add.u64 %rd17, %rd2, %rd17;\n"
     "  st.release.sys.global.u64 [%rd17], %rd10;\n"
+    "L_p2_wait:\n"
     "  mov.u64 %rd15, %globaltimer;\n"
     "  add.u64 %rd16, %rd2, 4096;\n"
-    "  mov.u32 %r20, %nctaid.x;\n"
-    "  mov.u32 %r21, 0;\n"
-    "L_p2_cta:\n"
-    "  setp.ge.u32 %p1, %r21, %r20;\n"
-    "  @%p1 bra L_p2_bar;\n"
-    "  shl.b32 %r4, %r21, 3;\n"
     "  mov.u32 %r5, 0;\n"
     "L_p2_peer:\n"
     "  setp.ge.u32 %p1, %r5, %r3;\n"
-    "  @%p1 bra L_p2_cnxt;\n"
-    "  setp.eq.u32 %p2, %r5, %r2;\n"
-    "  @%p2 bra L_p2_next;\n"
-    "  add.u32 %r6, %r4, %r5;\n"
-    "  cvt.u64.u32 %rd17, %r6;\n"
+    "  @%p1 bra L_p2_bar;\n"
+    "  cvt.u64.u32 %rd17, %r5;\n"
     "  shl.b64 %rd17, %rd17, 6;\n"
     "  add.u64 %rd17, %rd17, 4160;\n"
     "  add.u64 %rd17, %rd2, %rd17;\n"
@@ -4047,9 +4045,6 @@ static const char RT_DMA_CAP_PTX[] =
     "L_p2_next:\n"
     "  add.u32 %r5, %r5, 1;\n"
     "  bra L_p2_peer;\n"
-    "L_p2_cnxt:\n"
-    "  add.u32 %r21, %r21, 1;\n"
-    "  bra L_p2_cta;\n"
     "L_p2_bar:\n"
     "  bar.sync 0;\n"
     "  ld.shared.u32 %r7, [s_abort];\n"
@@ -4957,7 +4952,7 @@ static bool rt_dma_cap_setup(RtState *st, RtDistGroup *pg, RtDmaCap *c,
         return true;
     }
 
-    size_t seq_u64s = 8u + RT_DMA_ZC_MAX_CTAS + 2u;
+    size_t seq_u64s = 8u + RT_DMA_ZC_MAX_CTAS + 3u;
     bool lok = g_osg.cuMemHostRegister(c->map, c->bytes, 0x1u | 0x2u) == CUDA_SUCCESS;
     c->reg = lok;
     lok = lok &&
@@ -5120,23 +5115,31 @@ static bool rt_dma_cap_launch_zc_ar_rmsnorm(RtState *st, RtDmaCap *c, CUdevicept
 static bool rt_dma_rmsnorm_ensure_fn(RtState *st) {
     if (!st || !st->is_cuda || !st->cu.loaded || st->cu.is_mock) return false;
     if (st->cu.dma_rmsnorm_fn) return true;
-    if (st->cu.is_capturing) return false;
+    if (st->cu.dma_rmsnorm_failed || st->cu.is_capturing) return false;
     if (!st->cu.cuModuleLoadDataEx || !st->cu.cuModuleGetFunction) return false;
     if (!st->cu.dma_rmsnorm_mod) {
         if (st->cu.cuModuleLoadDataEx(&st->cu.dma_rmsnorm_mod, RT_DMA_CAP_PTX, 0u, NULL, NULL) != CUDA_SUCCESS) {
             st->cu.dma_rmsnorm_mod = NULL;
+            st->cu.dma_rmsnorm_failed = true;
             return false;
         }
     }
     if (st->cu.cuModuleGetFunction(&st->cu.dma_rmsnorm_fn, st->cu.dma_rmsnorm_mod, "alien_dma_rmsnorm_bf16") != CUDA_SUCCESS) {
         st->cu.dma_rmsnorm_fn = NULL;
+        st->cu.dma_rmsnorm_failed = true;
         return false;
     }
     return true;
 }
 
-/* Pre-warms per-RtState fallback RMSNorm module prior to cuStreamBeginCapture_v2. */
+/* Pre-warms per-RtState fallback RMSNorm module prior to cuStreamBeginCapture_v2 only when a dist group is active. */
 static void rt_dma_rmsnorm_prepare_capture(RtState *st) {
+    if (!st || st->cu.dma_rmsnorm_fn || st->cu.dma_rmsnorm_failed) return;
+    bool has_dist = false;
+    for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
+        if (g_dist_groups[i].active) { has_dist = true; break; }
+    }
+    if (!has_dist) return;
     (void)rt_dma_rmsnorm_ensure_fn(st);
 }
 
@@ -5156,8 +5159,8 @@ static bool rt_dma_cap_launch_rmsnorm_fb(RtState *st, int pg_id, const char *ar_
             }
         } else if (strcmp(ar_path, "p2p") == 0) {
             RtDistGroup *pg = &g_dist_groups[pg_id];
-            if (pg->active && pg->p2p_ar_ready && g_nccl_p2p.dev_gen[pg_id]) {
-                abort_p = g_nccl_p2p.dev_gen[pg_id];
+            if (pg->active && pg->p2p_ar_ready && g_nccl_p2p.ctrl_dev[pg_id]) {
+                abort_p = g_nccl_p2p.ctrl_dev[pg_id];
                 abort_exp = pg->p2p_gen;
             }
         }

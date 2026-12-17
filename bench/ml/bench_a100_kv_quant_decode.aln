@@ -156,8 +156,9 @@
                   " l2=" (f2 (at sf8 3))))
       (if (or (not (at si8 4)) (not (at sf8 4))
               (not (f64> (at si8 2) 0.0)) (not (f64> (at si8 3) 0.0)) (not (f64> (at sf8 3) 0.0))
-              (f64< (at si8 0) 0.999) (f64< (at sf8 0) 0.995))
-        (error "KV-Quant parity threshold or finite non-zero norm check failed!")
+              (f64< (at si8 0) 0.999) (f64< (at sf8 0) 0.995)
+              (f64> (at si8 1) 0.015) (f64> (at sf8 1) 0.05))
+        (error "KV-Quant parity threshold, rel_l2, or finite non-zero norm check failed!")
         nil))
     (m! "f1" (rt/rt-free sess q-h)) (m! "f2" (rt/rt-free sess kn-h)) (m! "f3" (rt/rt-free sess vn-h))
     (m! "f4" (rt/rt-free sess slots)) (m! "f5" (rt/rt-free sess bt)) (m! "f6" (rt/rt-free sess cl))
@@ -202,16 +203,20 @@
          (_fkn (m! "fkn" (rt/rt-free sess kn-h)))
          (_fvn (m! "fvn" (rt/rt-free sess vn-h)))
          (_fsl (m! "fsl" (rt/rt-free sess slots)))
+         ;; Staging zero buffer to clear outputs BEFORE each timed CUDA Graph replay (prevents stale eager outputs)
+         (z-out (m! "zo" (rt/rt-fill sess "bf16" (fx* b (fx* hq d)) 0.0)))
          (reps 100)
-         ;; Warmup + capture + GPU-event time BF16
+         ;; Warmup + capture + clear out + GPU-event time BF16
          (_w0 (m! "wb0" (pa/pa-decode! sess o-bf q-h kc-bf vc-bf bt cl b hq hkv d bs mb sc)))
          (_s0 (m! "s0" (rt/rt-sync sess)))
          (_b0 (m! "b0" (cg/cg-begin! sess)))
          (_c0 (cap-bf16! sess o-bf q-h kc-bf vc-bf bt cl b hq hkv d mb sc reps))
          (g-bf (m! "e0" (cg/cg-end! sess)))
+         (_clr0 (m! "clr0" (rt/rt-raw-rpc sess (cat "COPY_INTO " (str z-out) " " (str o-bf)))))
+         (_sc0 (m! "sc0" (rt/rt-sync sess)))
          (us-bf (time-cg-us! sess g-bf reps))
          (_fg0 (m! "fg0" (cg/cg-free! sess g-bf)))
-         ;; Warmup + capture + GPU-event time INT8
+         ;; Warmup + capture + clear out + GPU-event time INT8
          (_w1 (m! "wi0" (kvq/kvq-decode-int8! sess o-i8 q-h
                                               (at pool-i8 0) (at pool-i8 1) (at pool-i8 2) (at pool-i8 3)
                                               bt cl b hq hkv d bs mb sc)))
@@ -221,9 +226,11 @@
                         (at pool-i8 0) (at pool-i8 1) (at pool-i8 2) (at pool-i8 3)
                         bt cl b hq hkv d mb sc reps))
          (g-i8 (m! "e1" (cg/cg-end! sess)))
+         (_clr1 (m! "clr1" (rt/rt-raw-rpc sess (cat "COPY_INTO " (str z-out) " " (str o-i8)))))
+         (_sc1 (m! "sc1" (rt/rt-sync sess)))
          (us-i8 (time-cg-us! sess g-i8 reps))
          (_fg1 (m! "fg1" (cg/cg-free! sess g-i8)))
-         ;; Warmup + capture + GPU-event time FP8
+         ;; Warmup + capture + clear out + GPU-event time FP8
          (_w2 (m! "wf0" (kvq/kvq-decode-fp8! sess o-f8 q-h
                                              (at pool-f8 0) (at pool-f8 1) (at pool-f8 2) (at pool-f8 3)
                                              bt cl b hq hkv d bs mb sc)))
@@ -233,9 +240,12 @@
                         (at pool-f8 0) (at pool-f8 1) (at pool-f8 2) (at pool-f8 3)
                         bt cl b hq hkv d mb sc reps))
          (g-f8 (m! "e2" (cg/cg-end! sess)))
+         (_clr2 (m! "clr2" (rt/rt-raw-rpc sess (cat "COPY_INTO " (str z-out) " " (str o-f8)))))
+         (_sc2 (m! "sc2" (rt/rt-sync sess)))
          (us-f8 (time-cg-us! sess g-f8 reps))
          (_fg2 (m! "fg2" (cg/cg-free! sess g-f8)))
-         ;; Verify non-zero finite outputs and INT8/FP8 parity on the real timed outputs
+         (_fz (m! "fz" (rt/rt-free sess z-out)))
+         ;; Verify non-zero finite outputs, strict rel_l2, and INT8/FP8 cosine parity on freshly timed outputs
          (ref-v (m! "dlb" (rt/rt-download-bf16 sess o-bf)))
          (i8-v (m! "dli" (rt/rt-download-bf16 sess o-i8)))
          (f8-v (m! "dlf" (rt/rt-download-bf16 sess o-f8)))
@@ -243,9 +253,11 @@
          (sf8 (vec-stats-loop ref-v f8-v 0 (f32-vec-len ref-v) 0.0 0.0 0.0 0.0 t))
          (_chk (if (or (not (at si8 4)) (not (at sf8 4))
                        (not (f64> (at si8 2) 0.0)) (not (f64> (at si8 3) 0.0)) (not (f64> (at sf8 3) 0.0))
-                       (f64< (at si8 0) 0.998) (f64< (at sf8 0) 0.994))
+                       (f64< (at si8 0) 0.998) (f64< (at sf8 0) 0.994)
+                       (f64> (at si8 1) 0.025) (f64> (at sf8 1) 0.055))
                  (error (cat "Benchmark output validation failed on " nm
-                             " int8_cos=" (f5 (at si8 0)) " fp8_cos=" (f5 (at sf8 0))))
+                             " int8_cos=" (f5 (at si8 0)) " int8_rel_l2=" (f5 (at si8 1))
+                             " fp8_cos=" (f5 (at sf8 0)) " fp8_rel_l2=" (f5 (at sf8 1))))
                  nil))
          ;; Bandwidth calculations
          (q-bytes (f64 (kvq/kvq-pool-bytes nblks hkv bs d "f16")))
