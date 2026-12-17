@@ -1,0 +1,502 @@
+;;; tests/ml/m14_dma_cap_audit_test.aln -- RtDmaCap Adversarial Audit Regression Suite
+;;;
+;;; Certifies all fixes from the 3-frontier-LLM audit on ext/ml/rt_dist_shm_dma.h:
+;;;   1. ptxas -arch=sm_80 and -arch=sm_90 compilation of RT_DMA_CAP_PTX (0 spills, 0 stack)
+;;;   2. Back-to-back mixed sizes (512K -> 256K -> 1M) & mixed ops (AR -> AG -> RS -> AR)
+;;;      in-place and out-of-place across Zero-Copy and DMA paths (CRITICAL-1)
+;;;   3. Concurrent multi-stream CUDA Graphs A (stream 1) & B (stream 2) with zero shard mixing (HIGH-5)
+;;;   4. Stale CUDA Graph replay after DIST_DESTROY & pg reuse returns ERR_DIST_INVALID (HIGH-1/HIGH-4)
+;;;   5. Rank-local ALIEN_ML_SHM_DMA_CAP=0 mismatch falls back cleanly to NCCL on both ranks (HIGH-1)
+;;;   6. Rank-local CHUNK_KB and ZC_CTAS mismatch falls back cleanly to NCCL on both ranks (HIGH-2)
+;;;   7. CUDA_VISIBLE_DEVICES=0 vs 1 both selecting device 0 activates shm_dma via GPU UUID (MEDIUM-4)
+;;;   8. Single-rank stalled timeout returns ERR_DIST_TIMEOUT from CGRAPH_RUN, STREAM_SYNC(non-0),
+;;;      and SYNC, with zero corruption of output buffer (CRITICAL-2/HIGH-1/HIGH-3)
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+
+;; Unwraps (ok . v) or aborts with context label.
+(def- ok! ((label str) (res (pair sym any))) -> any
+  (if (eq (car res) 'ok) (cdr res) (error (cat "FAIL [" label "]: " (str (cdr res))))))
+
+;; Asserts cond-v is true, raising label otherwise.
+(def- check! ((label str) (cond-v bool)) -> bool
+  (if cond-v t (error (cat "ASSERTION FAILED: " label))))
+
+;; Reads --flag value from argv list.
+(def- cli-get ((args (list str)) (flag str) (dflt str)) -> str
+  (cond
+    ((or (null args) (null (cdr args))) dflt)
+    ((equal (car args) flag) (car (cdr args)))
+    (t (cli-get (cdr args) flag dflt))))
+
+;; True iff flag appears in argv list.
+(def- cli-has ((args (list str)) (flag str)) -> bool
+  (cond ((null args) nil) ((equal (car args) flag) t) (t (cli-has (cdr args) flag))))
+
+;; Monotonic request id for raw V1 RPC lines.
+(def- req-id! () -> str !io
+  (str (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999))))
+
+;; Sends one V1 raw RPC and returns (ok . payload) or (err . raw).
+(def- rpc! ((sess rt/RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
+  (let* ((rid (req-id!))
+         (rr (rt/rt-raw-rpc sess (cat "V1 " rid " " cmd))))
+    (if (eq (car rr) 'err)
+      rr
+      (let* ((resp (cdr rr))
+             (pfx (cat "OK " rid)))
+        (cond
+          ((equal resp pfx) (cons 'ok ""))
+          ((s/starts-with resp (cat pfx " ")) (cons 'ok (sub resp (fx+ (len pfx) 1) (len resp))))
+          (t (cons 'err resp)))))))
+
+;; Sends a raw RPC expecting a single integer payload.
+(def- rpc-i64! ((sess rt/RtSession) (cmd str) (label str)) -> i64 (!io !net !try)
+  (let* ((p (s/trim (str (ok! label (rpc! sess cmd)))))
+         (v (s/parse-int-strict p)))
+    (if (null v) (error (cat label ": expected i64, got " p)) v)))
+
+;; Frees every handle in hs.
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (progn (rt/rt-free sess (car hs)) (free-all! sess (cdr hs)))))
+
+;; Resolves the alien-ml-rt daemon binary path via env override or source-hash-checked rt-build-daemon.
+(def- ensure-rt-bin! () -> str (!io !fs !fs-ro !exec !try)
+  (let ((e1 (sh/getenv "ALIEN_ML_RT_BIN"))
+        (e2 (sh/getenv "ALIEN_ML_RT")))
+    (cond
+      ((and (stringp e1) (fx> (len e1) 0) (sh/exec-p e1)) e1)
+      ((and (stringp e2) (fx> (len e2) 0) (sh/exec-p e2)) e2)
+      (t (str (ok! "build daemon" (rt/rt-build-daemon "." nil)))))))
+
+;; Returns worker daemon path passed by coordinator or falls back to ensure-rt-bin!.
+(def- worker-rt-bin! ((args (list str))) -> str (!io !fs !fs-ro !exec !try)
+  (let ((f (cli-get args "--rt" "")))
+    (if (fx> (len f) 0) f (ensure-rt-bin!))))
+
+;; Downloads a CUDA tensor of dtype f32 or bf16 as an f32-vec.
+(def- download-dt! ((sess rt/RtSession) (dt str) (h i64)) -> f32-vec (!io !fs-ro !net !try)
+  (if (equal dt "bf16")
+    (ok! "dl bf16" (rt/rt-download-bf16 sess h))
+    (ok! "dl f32" (rt/rt-download-f32 sess h))))
+
+;; Checks that every element in vs[i..n) is within tol of want (NaN-safe).
+(def- check-near-vec! ((label str) (vs f32-vec) (want f64) (tol f64) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let* ((v (at vs i))
+           (d (f64- v want))
+           (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+      (if (and (f64= v v) (not (f64> ad tol)))
+        (check-near-vec! label vs want tol (fx+ i 1) n)
+        (error (cat "MISMATCH [" label "] idx=" (str i) " got=" (str v) " want=" (str want)))))))
+
+;; Checks that every element in f32-vec vs is within tol of want.
+(def- check-near-stride! ((label str) (vs f32-vec) (want f64) (tol f64) (idx i64)) -> bool
+  (check-near-vec! label vs want tol idx (len vs)))
+
+;; Checks that first n elements of vs are near want0 and next n elements are near want1.
+(def- check-ag-pair! ((label str) (vs f32-vec) (n i64) (want0 f64) (want1 f64) (tol f64) (i i64)) -> bool
+  (if (fx>= i (fx* n 2))
+    (check! (cat label " len") (fx= (len vs) (fx* n 2)))
+    (let* ((want (if (fx< i n) want0 want1))
+           (v (at vs i))
+           (d (f64- v want))
+           (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+      (if (and (f64= v v) (not (f64> ad tol)))
+        (check-ag-pair! label vs n want0 want1 tol (fx+ i 1))
+        (error (cat "AG MISMATCH [" label "] idx=" (str i) " got=" (str v) " want=" (str want)))))))
+
+;; ---------------------------------------------------------------------------
+;; Test 1: ptxas -arch=sm_80 and -arch=sm_90 Compilation Check (0 spills, 0 stack)
+;; ---------------------------------------------------------------------------
+
+;; Unescapes one C string literal body (handles \n, \t, \", \\) into raw PTX text.
+(def- unescape-c-str ((src str) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (string-join (reverse acc) "")
+    (let ((ch (byte src i)))
+      (if (and (fx= ch 92) (fx< (fx+ i 1) n))
+        (let ((nx (byte src (fx+ i 1))))
+          (unescape-c-str src (fx+ i 2) n
+                          (cons (cond ((fx= nx 110) "\n") ((fx= nx 116) "\t") ((fx= nx 34) "\"") ((fx= nx 92) "\\") (t ""))
+                                acc)))
+        (unescape-c-str src (fx+ i 1) n (cons (sub src i (fx+ i 1)) acc))))))
+
+;; Scans lines after RT_DMA_CAP_PTX[] = and concatenates every quoted string literal until ';'.
+(def- extract-ptx-lines ((lines (list str)) (in-ptx bool) (acc (list str))) -> str
+  (if (null lines)
+    (string-join (reverse acc) "")
+    (let ((ln (s/trim (car lines))))
+      (cond
+        ((not in-ptx)
+         (extract-ptx-lines (cdr lines) (s/contains ln "RT_DMA_CAP_PTX[] =") acc))
+        (t
+         (if (not (s/starts-with ln "\""))
+           (extract-ptx-lines (cdr lines) t acc)
+           (let* ((rest (sub ln 1 (len ln)))
+                  (q2 (string-find rest "\"" 0))
+                  (chunk (if (fx>= q2 0) (unescape-c-str rest 0 q2 nil) ""))
+                  (done (s/ends-with ln "\";")))
+             (if done
+               (string-join (reverse (cons chunk acc)) "")
+               (extract-ptx-lines (cdr lines) t (cons chunk acc))))))))))
+
+;; Discovers ptxas via PATH or standard /usr/local/cuda* directories.
+(def- find-ptxas! () -> str (!io !fs-ro !exec)
+  (let ((w (sh/which "ptxas")))
+    (cond
+      ((and (stringp w) (fx> (len w) 0)) w)
+      ((sh/exec-p "/usr/local/cuda-12.8/bin/ptxas") "/usr/local/cuda-12.8/bin/ptxas")
+      ((sh/exec-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
+      ((sh/exec-p "/usr/local/cuda-13.0/bin/ptxas") "/usr/local/cuda-13.0/bin/ptxas")
+      (t ""))))
+
+;; Asserts every "stack frame" / "spill" line in ptxas output reports zero stack and zero spills.
+(def- check-ptxas-lines-zero! ((arch str) (lines (list str)) (cnt i64)) -> i64
+  (if (null lines)
+    cnt
+    (let ((ln (s/trim (car lines))))
+      (if (s/contains ln "spill stores")
+        (progn
+          (check! (cat "ptxas " arch " zero spills/stack: " ln)
+                  (equal ln "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads"))
+          (check-ptxas-lines-zero! arch (cdr lines) (fx+ cnt 1)))
+        (check-ptxas-lines-zero! arch (cdr lines) cnt)))))
+
+;; Runs ptxas on one arch and asserts 0 exit, 0 spills, and 0 stack frames across all 9 kernels.
+(def- check-ptxas-arch! ((ptxas str) (ptx-path str) (arch str)) -> bool (!io !fs !exec)
+  (let* ((cubin (cat ptx-path "." arch ".cubin"))
+         (res (sh/exec-cmd (list ptxas (cat "-arch=" arch) "-v" ptx-path "-o" cubin) ""))
+         (rc (at res 0))
+         (out (cat (at res 1) "\n" (at res 2))))
+    (sh/rm-rf cubin)
+    (check! (cat "ptxas " arch " exit 0: " out) (fx= rc 0))
+    (let ((n-k (check-ptxas-lines-zero! arch (s/split-lines out) 0)))
+      (check! (cat "ptxas " arch " expected 9 kernels, got " (str n-k)) (fx= n-k 9)))
+    (check! (cat "ptxas " arch " kernel symbols present")
+            (and (s/contains out "alien_dma_zc_ag_v4")
+                 (s/contains out "alien_dma_zc_red_bf16_v8")
+                 (s/contains out "alien_dma_zc_red_f32_v4")
+                 (s/contains out "alien_dma_red_bf16_v8")
+                 (s/contains out "alien_dma_red_f32_v4")))
+    t))
+
+;; Extracts RT_DMA_CAP_PTX from ext/ml/rt_dist_shm_dma.h and compiles for sm_80 and sm_90.
+(def- test-ptxas! () -> bool (!io !fs !fs-ro !exec)
+  (let ((ptxas (find-ptxas!)))
+    (if (fx= (len ptxas) 0)
+      (progn (print "[SKIP] m14_dma_cap_audit ptxas: ptxas not found") t)
+      (let* ((src (read-file "ext/ml/rt_dist_shm_dma.h"))
+             (ptx (extract-ptx-lines (s/split-lines src) nil nil))
+             (tmp (cat "/tmp/m14_dma_cap_audit_" (req-id!) ".ptx")))
+        (check! "extracted RT_DMA_CAP_PTX non-empty" (fx> (len ptx) 1000))
+        (write-file tmp ptx)
+        (check-ptxas-arch! ptxas tmp "sm_80")
+        (check-ptxas-arch! ptxas tmp "sm_90")
+        (sh/rm-rf tmp)
+        (print-err "[PASS] T1 ptxas sm_80 + sm_90 compiled all 9 RT_DMA_CAP_PTX kernels (0 spills, 0 stack)")
+        t))))
+
+;; ---------------------------------------------------------------------------
+;; Test 2: CRITICAL-1 Back-to-back Mixed Sizes & Mixed Ops (AR/AG/RS, ZC + DMA)
+;; ---------------------------------------------------------------------------
+
+;; Runs one round of mixed-size, mixed-op ZC+DMA collectives (512K->256K->1M, AR->AG->RS->AR).
+(def- mixed-round! ((sess rt/RtSession) (rank i64) (iter i64) (max-it i64)) -> bool (!io !fs-ro !net !try)
+  (if (fx>= iter max-it)
+    t
+    (let* ((base (f64 (fx+ iter 1)))
+           (v-me (f64+ base (f64 (fx+ rank 1))))
+           (v0 (f64+ base 1.0))
+           (v1 (f64+ base 2.0))
+           (vsum (f64+ v0 v1))
+           ;; 1) 512 KB BF16 AR (262144 elems) via ZC, out-of-place
+           (a512-in (rpc-i64! sess (cat "FILL bf16 262144 " (str v-me)) "a512 in"))
+           (a512-out (rpc-i64! sess "FILL bf16 262144 0.0" "a512 out"))
+           (p1 (str (ok! "ar512" (rpc! sess (cat "NCCL_ALLREDUCE_CAPTURE 0 " (str a512-in) " " (str a512-out) " sum")))))
+           ;; 2) 256 KB BF16 AG (131072 shard -> 262144 out) via ZC
+           (g256-in (rpc-i64! sess (cat "FILL bf16 131072 " (str v-me)) "g256 in"))
+           (g256-out (rpc-i64! sess "FILL bf16 262144 0.0" "g256 out"))
+           (p2 (str (ok! "ag256" (rpc! sess (cat "NCCL_ALLGATHER_CAPTURE 0 " (str g256-in) " " (str g256-out))))))
+           ;; 3) 512 KB F32 RS (131072 total -> 65536 shard) via ZC
+           (r512-in (rpc-i64! sess (cat "FILL f32 131072 " (str v-me)) "r512 in"))
+           (r512-out (rpc-i64! sess "FILL f32 65536 0.0" "r512 out"))
+           (p3 (str (ok! "rs512" (rpc! sess (cat "NCCL_REDUCESCATTER_CAPTURE 0 " (str r512-in) " " (str r512-out) " sum")))))
+           ;; 4) 1 MB F32 AR (262144 elems) in-place via DMA
+           (a1m-io (rpc-i64! sess (cat "FILL f32 262144 " (str v-me)) "a1m io"))
+           (p4 (str (ok! "ar1m ip" (rpc! sess (cat "NCCL_ALLREDUCE_CAPTURE 0 " (str a1m-io) " " (str a1m-io) " sum")))))
+           ;; 5) 256 KB F32 AR (65536 elems) in-place via ZC (reuses ps slot after AG+RS!)
+           (a256-io (rpc-i64! sess (cat "FILL f32 65536 " (str v-me)) "a256 io"))
+           (p5 (str (ok! "ar256 ip" (rpc! sess (cat "NCCL_ALLREDUCE_CAPTURE 0 " (str a256-io) " " (str a256-io) " sum")))))
+           (_s (ok! "mixed sync" (rt/rt-sync sess))))
+      (check! (cat "mixed paths shm_dma: " p1 "," p2 "," p3 "," p4 "," p5)
+              (and (equal p1 "shm_dma") (equal p2 "shm_dma") (equal p3 "shm_dma")
+                   (equal p4 "shm_dma") (equal p5 "shm_dma")))
+      (let ((d1 (download-dt! sess "bf16" a512-out))
+            (d2 (download-dt! sess "bf16" g256-out))
+            (d3 (download-dt! sess "f32" r512-out))
+            (d4 (download-dt! sess "f32" a1m-io))
+            (d5 (download-dt! sess "f32" a256-io)))
+        (check-near-stride! "ar512" d1 vsum 0.05 0)
+        (check-ag-pair! "ag256" d2 131072 v0 v1 0.05 0)
+        (check-near-stride! "rs512" d3 vsum 1e-4 0)
+        (check-near-stride! "ar1m" d4 vsum 1e-4 0)
+        (check-near-stride! "ar256" d5 vsum 1e-4 0))
+      (free-all! sess (list a512-in a512-out g256-in g256-out r512-in r512-out a1m-io a256-io))
+      (mixed-round! sess rank (fx+ iter 1) max-it))))
+
+;; Worker for Test 2 (mixed sizes & ops) + Test 3 (concurrent multi-stream graphs) + Test 4 (stale graph).
+(def- worker-core! ((rt-bin str) (rank i64) (port i64)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (ok! "start" (rt/rt-start-device rt-bin "cuda" rank)))
+         (_di (ok! "di" (rt/rt-dist-init sess 0 rank 2 "nccl" "127.0.0.1" port "dma_audit_core" 30000)))
+         (_m (mixed-round! sess rank 0 6))
+         (_b0 (ok! "b0" (rt/rt-dist-barrier sess 0 10)))
+         ;; Test 3: Concurrent multi-stream CUDA Graphs A (stream 1) and B (stream 2), both DMA (1 MB) and ZC (512 KB)
+         (s1 (rpc-i64! sess "STREAM_CREATE" "s1"))
+         (s2 (rpc-i64! sess "STREAM_CREATE" "s2"))
+         (ai (rpc-i64! sess (cat "FILL f32 262144 " (str (f64 (fx+ rank 10)))) "ai"))
+         (ao (rpc-i64! sess "FILL f32 262144 0.0" "ao"))
+         (bi (rpc-i64! sess (cat "FILL f32 262144 " (str (f64 (fx+ rank 100)))) "bi"))
+         (bo (rpc-i64! sess "FILL f32 262144 0.0" "bo"))
+         (ci (rpc-i64! sess (cat "FILL f32 65536 " (str (f64 (fx+ rank 30)))) "ci"))
+         (co (rpc-i64! sess "FILL f32 65536 0.0" "co"))
+         (di (rpc-i64! sess (cat "FILL f32 65536 " (str (f64 (fx+ rank 300)))) "di"))
+         (do-h (rpc-i64! sess "FILL f32 65536 0.0" "do"))
+         (_ss1 (ok! "ss1" (rpc! sess (cat "STREAM_SET " (str s1)))))
+         (_cb1 (ok! "cb1" (rpc! sess "CGRAPH_BEGIN")))
+         (_ca1 (ok! "ca1" (rpc! sess (cat "NCCL_ALLREDUCE_CAPTURE 0 " (str ai) " " (str ao) " sum"))))
+         (_cc1 (ok! "cc1" (rpc! sess (cat "NCCL_ALLREDUCE_CAPTURE 0 " (str ci) " " (str co) " sum"))))
+         (ga (rpc-i64! sess "CGRAPH_END" "ga"))
+         (_ss2 (ok! "ss2" (rpc! sess (cat "STREAM_SET " (str s2)))))
+         (_cb2 (ok! "cb2" (rpc! sess "CGRAPH_BEGIN")))
+         (_cb2a (ok! "cb2a" (rpc! sess (cat "NCCL_ALLREDUCE_CAPTURE 0 " (str bi) " " (str bo) " sum"))))
+         (_cd2 (ok! "cd2" (rpc! sess (cat "NCCL_ALLREDUCE_CAPTURE 0 " (str di) " " (str do-h) " sum"))))
+         (gb (rpc-i64! sess "CGRAPH_END" "gb"))
+         (_loop (ping-pong-graphs! sess s1 s2 ga gb 0 12))
+         (_sy1 (ok! "sy1" (rpc! sess (cat "STREAM_SYNC " (str s1)))))
+         (_sy2 (ok! "sy2" (rpc! sess (cat "STREAM_SYNC " (str s2)))))
+         (_chk-a (check-near-stride! "graphA DMA" (download-dt! sess "f32" ao) 21.0 1e-4 0))
+         (_chk-b (check-near-stride! "graphB DMA" (download-dt! sess "f32" bo) 201.0 1e-4 0))
+         (_chk-c (check-near-stride! "graphA ZC" (download-dt! sess "f32" co) 61.0 1e-4 0))
+         (_chk-d (check-near-stride! "graphB ZC" (download-dt! sess "f32" do-h) 601.0 1e-4 0))
+         (_ss0 (ok! "ss0" (rpc! sess "STREAM_SET 0")))
+         (_b1 (ok! "b1" (rt/rt-dist-barrier sess 0 11)))
+         ;; Test 4: Stale CUDA Graph replay after DIST_DESTROY (and after recreating pg_id=0!)
+         (_dd (ok! "dist destroy" (rt/rt-dist-destroy sess 0)))
+         (r-stale1 (rpc! sess (cat "CGRAPH_RUN " (str ga) " 1 1")))
+         (_chk-s1 (check! (cat "stale graph after DIST_DESTROY must fail with ERR_DIST_INVALID, got " (str r-stale1))
+                          (and (eq (car r-stale1) 'err) (s/contains (str (cdr r-stale1)) "ERR_DIST_INVALID"))))
+         ;; Recreate pg_id=0 with fresh dma_gen and confirm old graph ga is STILL rejected!
+         (_di2 (ok! "di2" (rt/rt-dist-init sess 0 rank 2 "nccl" "127.0.0.1" (fx+ port 1) "dma_audit_reinit" 30000)))
+         (_wu2 (ok! "wu2" (rpc! sess (cat "NCCL_ALLREDUCE_CAPTURE 0 " (str ai) " " (str ao) " sum"))))
+         (_sy0 (ok! "sy0" (rt/rt-sync sess)))
+         (r-stale2 (rpc! sess (cat "CGRAPH_RUN " (str ga) " 1 1")))
+         (_chk-s2 (check! (cat "stale graph after pg reinit must fail with ERR_DIST_INVALID, got " (str r-stale2))
+                          (and (eq (car r-stale2) 'err) (s/contains (str (cdr r-stale2)) "ERR_DIST_INVALID")))))
+    (ok! "cgfa" (rpc! sess (cat "CGRAPH_FREE " (str ga))))
+    (ok! "cgfb" (rpc! sess (cat "CGRAPH_FREE " (str gb))))
+    (ok! "sfa" (rpc! sess (cat "STREAM_FREE " (str s1))))
+    (ok! "sfb" (rpc! sess (cat "STREAM_FREE " (str s2))))
+    (free-all! sess (list ai ao bi bo ci co di do-h))
+    (ok! "dd2" (rt/rt-dist-destroy sess 0))
+    (rt/rt-stop sess)
+    (if (fx= rank 0)
+      (progn
+        (print-err "[PASS] T2 mixed sizes (512K->256K->1M) & mixed ops (AR->AG->RS->AR) x6 rounds parity verified")
+        (print-err "[PASS] T3 concurrent multi-stream CUDA Graphs A(s1) & B(s2) x12 ping-pong: zero shard mixing")
+        (print-err "[PASS] T4 stale CUDA Graph replay after DIST_DESTROY & pg reinit rejected with ERR_DIST_INVALID"))
+      nil)
+    0))
+
+;; Alternates async launches of Graph A (stream s1) and Graph B (stream s2) without host sync.
+(def- ping-pong-graphs! ((sess rt/RtSession) (s1 i64) (s2 i64) (ga i64) (gb i64) (i i64) (n i64)) -> bool (!io !net !try)
+  (if (fx>= i n)
+    t
+    (progn
+      (ok! "pp s1" (rpc! sess (cat "STREAM_SET " (str s1))))
+      (ok! "pp ga" (rpc! sess (cat "CGRAPH_RUN " (str ga) " 0 1")))
+      (ok! "pp s2" (rpc! sess (cat "STREAM_SET " (str s2))))
+      (ok! "pp gb" (rpc! sess (cat "CGRAPH_RUN " (str gb) " 0 1")))
+      (ping-pong-graphs! sess s1 s2 ga gb (fx+ i 1) n))))
+
+;; ---------------------------------------------------------------------------
+;; Tests 5, 6, 7: Collective Negotiation (CAP=0, CHUNK_KB, ZC_CTAS, CUDA_VISIBLE_DEVICES)
+;; ---------------------------------------------------------------------------
+
+;; Worker that opens dev-id, runs a 1 MB AR collective, and asserts path == expect-path & sum parity.
+(def- worker-neg! ((rt-bin str) (rank i64) (dev-id i64) (port i64) (expect-path str) (tag str)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (ok! (cat tag " start") (rt/rt-start-device rt-bin "cuda" dev-id)))
+         (_di (ok! (cat tag " di") (rt/rt-dist-init sess 0 rank 2 "nccl" "127.0.0.1" port tag 30000)))
+         (hin (rpc-i64! sess (cat "FILL f32 262144 " (str (f64 (fx+ rank 3)))) (cat tag " in")))
+         (hout (rpc-i64! sess "FILL f32 262144 0.0" (cat tag " out")))
+         (path (str (ok! (cat tag " ar") (rpc! sess (cat "NCCL_ALLREDUCE_CAPTURE 0 " (str hin) " " (str hout) " sum")))))
+         (_sy (ok! (cat tag " sync") (rt/rt-sync sess)))
+         (vs (download-dt! sess "f32" hout)))
+    (check! (cat tag " rank=" (str rank) " expected path=" expect-path " got=" path) (equal path expect-path))
+    (check-near-stride! tag vs 7.0 1e-4 0)
+    (free-all! sess (list hin hout))
+    (ok! (cat tag " dd") (rt/rt-dist-destroy sess 0))
+    (rt/rt-stop sess)
+    (if (fx= rank 0) (print-err (cat "[PASS] " tag ": both ranks agreed on path=" path " with exact parity")) nil)
+    0))
+
+;; ---------------------------------------------------------------------------
+;; Test 8: Watchdog Timeout / Abort on ZC and DMA (CGRAPH_RUN, STREAM_SYNC, SYNC)
+;; ---------------------------------------------------------------------------
+
+;; Worker testing true GPU watchdog timeout (rank 1 stays alive past timeout_ms) for mode="zc" or mode="dma".
+(def- worker-timeout! ((rt-bin str) (rank i64) (port i64) (mode str)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (ok! "tmo start" (rt/rt-start-device rt-bin "cuda" rank)))
+         (_di (ok! "tmo di" (rt/rt-dist-init sess 0 rank 2 "nccl" "127.0.0.1" port (cat "tmo_" mode) 500)))
+         (n (if (equal mode "zc") 65536 262144))
+         (s1 (rpc-i64! sess "STREAM_CREATE" "tmo s1"))
+         (hin (rpc-i64! sess (cat "FILL f32 " (str n) " " (str (f64 (fx+ rank 1)))) "tmo in"))
+         (hout (rpc-i64! sess (cat "FILL f32 " (str n) " 0.0") "tmo out"))
+         (wu (str (ok! "tmo wu" (rpc! sess (cat "NCCL_ALLREDUCE_CAPTURE 0 " (str hin) " " (str hout) " sum")))))
+         (_swu (ok! "tmo swu" (rt/rt-sync sess)))
+         (_cw (check! (cat "tmo " mode " warmup must be shm_dma, got " wu) (equal wu "shm_dma")))
+         (_ss1 (ok! "tmo ss1" (rpc! sess (cat "STREAM_SET " (str s1)))))
+         (_cb (ok! "tmo cb" (rpc! sess "CGRAPH_BEGIN")))
+         (_ca (ok! "tmo ca" (rpc! sess (cat "NCCL_ALLREDUCE_CAPTURE 0 " (str hin) " " (str hout) " sum"))))
+         (gid (rpc-i64! sess "CGRAPH_END" "tmo ce"))
+         (_ok1 (ok! "tmo ok1" (rpc! sess (cat "CGRAPH_RUN " (str gid) " 1 1"))))
+         (_chk1 (check-near-stride! (cat "tmo " mode " healthy") (download-dt! sess "f32" hout) 3.0 1e-4 0))
+         (_b1 (ok! "tmo b1" (rt/rt-dist-barrier sess 0 90))))
+    (if (fx= rank 1)
+      (progn
+        ;; Stay alive past rank 0's 500 ms watchdog so rank 0's GPU %globaltimer itself fires abort_flag=1.
+        (sh/exec-cmd (list "/bin/sleep" "1.2") "")
+        (ok! "tmo r1 cgf" (rpc! sess (cat "CGRAPH_FREE " (str gid))))
+        (ok! "tmo r1 sf" (rpc! sess (cat "STREAM_FREE " (str s1))))
+        (free-all! sess (list hin hout))
+        (rt/rt-stop sess)
+        0)
+      (let* ((sent (rpc-i64! sess (cat "FILL f32 " (str n) " 77.0") "tmo sentinel"))
+             (_cp (ok! "tmo cp" (rpc! sess (cat "COPY_INTO " (str sent) " " (str hout)))))
+             (_sy0 (ok! "tmo sy0" (rpc! sess (cat "STREAM_SYNC " (str s1)))))
+             (t0 (sys-time-ns))
+             ;; Launch async on non-default stream s1 (repeat=3 to verify queued replays also abort cleanly), then sync!
+             (_r-async (ok! "tmo async launch" (rpc! sess (cat "CGRAPH_RUN_MANY " (str gid) " 0 3"))))
+             (r-ss (rpc! sess (cat "STREAM_SYNC " (str s1))))
+             (el-ms (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0))
+             ;; Subsequent CGRAPH_RUN (sync=1) and SYNC must also fail closed with ERR_DIST_TIMEOUT!
+             (r-cg (rpc! sess (cat "CGRAPH_RUN " (str gid) " 1 1")))
+             (r-sy (rt/rt-sync sess))
+             (after-out (download-dt! sess "f32" hout)))
+        (check! (cat "tmo " mode " STREAM_SYNC(s1) must return ERR_DIST_TIMEOUT, got " (str r-ss))
+                (and (eq (car r-ss) 'err) (s/contains (str (cdr r-ss)) "ERR_DIST_TIMEOUT")))
+        (check! (cat "tmo " mode " watchdog fired around 500ms (400..4000ms), got " (str el-ms))
+                (and (not (f64< el-ms 400.0)) (f64< el-ms 4000.0)))
+        (check! (cat "tmo " mode " CGRAPH_RUN must fail closed with ERR_DIST_TIMEOUT, got " (str r-cg))
+                (and (eq (car r-cg) 'err) (s/contains (str (cdr r-cg)) "ERR_DIST_TIMEOUT")))
+        (check! (cat "tmo " mode " SYNC must fail closed with ERR_DIST_TIMEOUT, got " (str r-sy))
+                (and (eq (car r-sy) 'err) (s/contains (str (cdr r-sy)) "ERR_DIST_TIMEOUT")))
+        (check-near-stride! (cat "tmo " mode " out untouched") after-out 77.0 1e-4 0)
+        (ok! "tmo r0 ss0" (rpc! sess "STREAM_SET 0"))
+        (ok! "tmo r0 cgf" (rpc! sess (cat "CGRAPH_FREE " (str gid))))
+        (ok! "tmo r0 sf" (rpc! sess (cat "STREAM_FREE " (str s1))))
+        (free-all! sess (list hin hout sent))
+        (rt/rt-stop sess)
+        (print-err (cat "[PASS] T8 watchdog timeout (" mode "): STREAM_SYNC(s1), CGRAPH_RUN, SYNC returned ERR_DIST_TIMEOUT in "
+                        (str el-ms) " ms (repeat=3); out untouched (77.0)"))
+        0))))
+
+;; ---------------------------------------------------------------------------
+;; Coordinator Helpers & Entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Probes how many physical CUDA GPUs are usable (up to lim).
+(def- probe-gpu-count! ((rt-bin str) (idx i64) (lim i64)) -> i64 (!io !net !exec !try)
+  (if (fx>= idx lim)
+    idx
+    (let ((r (rt/rt-start-device rt-bin "cuda" idx)))
+      (if (eq (car r) 'ok)
+        (let* ((sess (cdr r))
+               (info (rt/rt-info sess))
+               (is-cu (and (eq (car info) 'ok) (equal (get (cdr info) "backend") "cuda"))))
+          (rt/rt-stop sess)
+          (if is-cu (probe-gpu-count! rt-bin (fx+ idx 1) lim) idx))
+        idx))))
+
+;; Spawns a child process with optional KEY=VAL env overrides via /usr/bin/env.
+(def- spawn-with-env! ((env-pairs (list str)) (argv (list str))) -> i64 (!exec)
+  (if (null env-pairs)
+    (proc-spawn argv)
+    (proc-spawn (cons "/usr/bin/env" (append env-pairs argv)))))
+
+;; Waits on both rank 0 and rank 1 pids and asserts both exit 0.
+(def- wait-pair! ((p0 i64) (p1 i64) (label str)) -> bool (!exec)
+  (let ((r0 (proc-wait p0))
+        (r1 (proc-wait p1)))
+    (check! (cat label " rank0 rc=" (str r0) " rank1 rc=" (str r1)) (and (fx= r0 0) (fx= r1 0)))))
+
+;; Runs a 2-rank negotiation scenario with per-rank env overrides and device ids.
+(def- run-neg-pair! ((self str) (rt-bin str) (port i64) (e0 (list str)) (e1 (list str))
+                     (d0 i64) (d1 i64) (exp-path str) (tag str)) -> bool (!io !exec)
+  (let ((p0 (spawn-with-env! e0 (list self "--call" "main" "--" "--role" "neg" "--rt" rt-bin
+                                      "--rank" "0" "--dev" (str d0) "--port" (str port)
+                                      "--expect" exp-path "--tag" tag)))
+        (p1 (spawn-with-env! e1 (list self "--call" "main" "--" "--role" "neg" "--rt" rt-bin
+                                      "--rank" "1" "--dev" (str d1) "--port" (str port)
+                                      "--expect" exp-path "--tag" tag))))
+    (wait-pair! p0 p1 tag)))
+
+;; Runs a 2-rank watchdog timeout test for mode ("zc" or "dma").
+(def- run-tmo-pair! ((self str) (rt-bin str) (port i64) (mode str)) -> bool (!io !exec)
+  (let ((env-l (list "ALIEN_ML_SHM_DMA_MIN_BYTES=0"))
+        (a0 (list self "--call" "main" "--" "--role" "tmo" "--rt" rt-bin "--rank" "0" "--port" (str port) "--mode" mode))
+        (a1 (list self "--call" "main" "--" "--role" "tmo" "--rt" rt-bin "--rank" "1" "--port" (str port) "--mode" mode)))
+    (wait-pair! (spawn-with-env! env-l a0) (spawn-with-env! env-l a1) (cat "tmo_" mode))))
+
+;; Coordinator: runs Test 1 (ptxas) and live 2-GPU Tests 2..8.
+(def- coord-main! ((args (list str))) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((self (car (sys-argv)))
+         (rt-bin (ensure-rt-bin!))
+         (bp (fx+ 29750 (fxmod (fxand (sys-time-ns) 1073741823) 1000)))
+         (_t1 (test-ptxas!))
+         (ngpus (probe-gpu-count! rt-bin 0 2)))
+    (if (fx< ngpus 2)
+      (if (cli-has args "--require-gpu")
+        (error "ASSERTION FAILED: --require-gpu set but <2 CUDA GPUs available")
+        (print (cat "[SKIP] m14_dma_cap_audit multi_gpu: only " (str ngpus) " CUDA GPU(s) available")))
+      (let* ((c-env (list "ALIEN_ML_SHM_DMA_MIN_BYTES=0"))
+             (p0 (spawn-with-env! c-env (list self "--call" "main" "--" "--role" "core" "--rt" rt-bin "--rank" "0" "--port" (str bp))))
+             (p1 (spawn-with-env! c-env (list self "--call" "main" "--" "--role" "core" "--rt" rt-bin "--rank" "1" "--port" (str bp)))))
+        (wait-pair! p0 p1 "core_T2_T3_T4")
+        (run-neg-pair! self rt-bin (fx+ bp 10)
+                       (list "ALIEN_ML_SHM_DMA_CAP=1") (list "ALIEN_ML_SHM_DMA_CAP=0")
+                       0 1 "nccl" "T5_cap0_mismatch")
+        (run-neg-pair! self rt-bin (fx+ bp 20)
+                       (list "ALIEN_ML_SHM_DMA_CHUNK_KB=512") (list "ALIEN_ML_SHM_DMA_CHUNK_KB=1024")
+                       0 1 "nccl" "T6a_chunk_kb_mismatch")
+        (run-neg-pair! self rt-bin (fx+ bp 30)
+                       (list "ALIEN_ML_SHM_DMA_ZC_CTAS=16") (list "ALIEN_ML_SHM_DMA_ZC_CTAS=32")
+                       0 1 "nccl" "T6b_zc_ctas_mismatch")
+        (run-neg-pair! self rt-bin (fx+ bp 40)
+                       (list "CUDA_VISIBLE_DEVICES=0") (list "CUDA_VISIBLE_DEVICES=1")
+                       0 0 "shm_dma" "T7_cuda_visible_devices_uuid")
+        (run-tmo-pair! self rt-bin (fx+ bp 50) "zc")
+        (run-tmo-pair! self rt-bin (fx+ bp 60) "dma")))
+    (print "M14_DMA_CAP_AUDIT_PASSED")
+    0))
+
+;; Main entrypoint: dispatches coordinator or worker role.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (role (cli-get args "--role" "coord"))
+         (rt-bin (worker-rt-bin! args))
+         (rank-v (s/parse-int-strict (cli-get args "--rank" "0")))
+         (rank (if (null rank-v) 0 rank-v))
+         (port-v (s/parse-int-strict (cli-get args "--port" "29750")))
+         (port (if (null port-v) 29750 port-v)))
+    (cond
+      ((equal role "core") (worker-core! rt-bin rank port))
+      ((equal role "neg")
+       (let ((dv (s/parse-int-strict (cli-get args "--dev" "0"))))
+         (worker-neg! rt-bin rank (if (null dv) 0 dv) port
+                      (cli-get args "--expect" "nccl") (cli-get args "--tag" "neg"))))
+      ((equal role "tmo") (worker-timeout! rt-bin rank port (cli-get args "--mode" "zc")))
+      (t (coord-main! args)))))
