@@ -1591,7 +1591,7 @@
                nil))
             ((equal (car a) "vn")
              (if (and (equal (nth 1 a) (nth 1 b))
-                   (equal (xa-vecn-deref-len (nth 3 a) subst) (xa-vecn-deref-len (nth 3 b) subst)))
+                   (xa-vlu-len-eq-p (nth 3 a) (nth 3 b) subst))
                (xa-gtyp-inv-eq-loop (cons (cons (nth 2 a) (nth 2 b)) rem) subst)
                nil))
             ((or (equal (car a) "g") (equal (car a) "m"))
