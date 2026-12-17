@@ -737,37 +737,63 @@
 (def- cap-loop ((fs (list str)) (acc str)) -> str (!fs-ro)
   (if (or (null fs) (fx> (len acc) 0))
     acc
-    (let* ((ls (lines-of (read-file (car fs))))
-           (long (if (string-eq-at (car fs) (fx- (len (car fs)) 4) ".aln") (longest-def ls 0 -1 -1 "" 0 "") "")))
+    (let* ((raw (read-file (car fs)))
+           (ls (lines-of raw))
+           (long (if (string-eq-at (car fs) (fx- (len (car fs)) 4) ".aln") (longest-def-src raw) "")))
       (cap-loop (cdr fs) (cond ((fx> (length ls) 2000) (cat (car fs) " has " (str (length ls)) " lines")) ((fx> (len long) 0) (cat (car fs) ": " long)) (t ""))))))
 
-;; True iff trimmed line tr begins a definition form (def, def-, defun, defun-local, defmacro).
-(def- def-start? ((tr str)) -> bool
-  (or (string-eq-at tr 0 "(def ") (string-eq-at tr 0 "(def- ") (string-eq-at tr 0 "(defun ")
-      (string-eq-at tr 0 "(defun-local ") (string-eq-at tr 0 "(defmacro ")))
+;; True iff byte b is Alien whitespace or form delimiter following a keyword token.
+(def- tok-delim? ((b i64)) -> bool
+  (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 40) (fx= b 41) (fx= b 59)))
 
-;; "" when every top-level or module-level definition of the lines is at most 150 lines long, else which one is longer.
-;; start is the current definition's first line (-1 outside one), def-ind is its column indent (0 top-level, 2 module).
-(def- longest-def ((ls (list str)) (i i64) (start i64) (def-ind i64) (name str) (last i64) (acc str)) -> str
-  (cond ((fx> (len acc) 0) acc)
-        ((null ls) (if (and (fx>= start 0) (fx> (fx- last start) 149)) (cat name " spans " (str (fx+ 1 (fx- last start))) " lines") ""))
-        (t (let* ((l (car ls)) (tr (s-trim-start l)) (ind (fx- (len l) (len tr)))
-                  (non-empty (fx> (len tr) 0))
-                  (starts-def (and (fx<= ind 2) (def-start? tr)))
-                  (own-close (and non-empty (fx>= start 0) (fx= ind def-ind) (string-eq-at tr 0 ")")))
-                  (sibling (and non-empty (fx>= start 0) (fx<= ind def-ind)
-                                (or (string-eq-at tr 0 "(") (string-eq-at tr 0 ";;") (string-eq-at tr 0 ")"))))
-                  (end-line (if own-close i last))
-                  (over (and sibling (fx> (fx- end-line start) 149))))
-             (cond (over (cat name " spans " (str (fx+ 1 (fx- end-line start))) " lines"))
-                   (starts-def (longest-def (cdr ls) (fx+ i 1) i ind (sub tr 0 (if (fx< (len tr) 40) (len tr) 40)) i ""))
-                   (sibling (longest-def (cdr ls) (fx+ i 1) -1 -1 "" i ""))
-                   (non-empty (longest-def (cdr ls) (fx+ i 1) start def-ind name i ""))
-                   (t (longest-def (cdr ls) (fx+ i 1) start def-ind name last "")))))))
+;; True iff src at index p (right after '(') starts with exact keyword kw followed by a delimiter.
+(def- kw-at? ((src str) (p i64) (n i64) (kw str)) -> bool
+  (let ((k (len kw)))
+    (and (fx<= (fx+ p k) n) (string-eq-at src p kw)
+         (or (fx= (fx+ p k) n) (tok-delim? (byte src (fx+ p k)))))))
 
-;; l without its leading spaces.
-(def- s-trim-start ((l str)) -> str
-  (if (and (fx> (len l) 0) (string-eq-at l 0 " ")) (s-trim-start (sub l 1 (len l))) l))
+;; True iff src at index p (right after '(') begins a definition keyword (def, def-, defun, defun-local, defmacro).
+(def- def-kw-at? ((src str) (p i64) (n i64)) -> bool
+  (or (kw-at? src p n "def") (kw-at? src p n "def-") (kw-at? src p n "defun")
+      (kw-at? src p n "defun-local") (kw-at? src p n "defmacro")))
+
+;; Extracts up to 40 chars of a definition header starting at pos (stopping at newline) for error reporting.
+(def- def-snippet ((src str) (pos i64) (n i64) (i i64)) -> str
+  (if (or (fx>= i n) (fx>= (fx- i pos) 40) (fx= (byte src i) 10))
+    (sub src pos i)
+    (def-snippet src pos n (fx+ i 1))))
+
+;; Single-pass paren-depth scanner returning "" when every top-level/module/impl definition in src is <= 150 lines.
+(def- longest-def-scan ((src str) (i i64) (n i64) (line i64) (depth i64) (in-str bool) (esc bool)
+                         (in-cmt bool) (d-start i64) (d-depth i64) (d-name str)) -> str
+  (if (fx>= i n)
+    (if (and (fx>= d-start 0) (fx> (fx- line d-start) 149))
+      (cat d-name " spans " (str (fx+ 1 (fx- line d-start))) " lines")
+      "")
+    (let ((b (byte src i)))
+      (cond
+        (in-cmt (longest-def-scan src (fx+ i 1) n (if (fx= b 10) (fx+ line 1) line) depth nil nil (not (fx= b 10)) d-start d-depth d-name))
+        (in-str (longest-def-scan src (fx+ i 1) n (if (fx= b 10) (fx+ line 1) line) depth (if esc t (not (fx= b 34))) (and (not esc) (fx= b 92)) nil d-start d-depth d-name))
+        ((fx= b 59) (longest-def-scan src (fx+ i 1) n line depth nil nil t d-start d-depth d-name))
+        ((fx= b 34) (longest-def-scan src (fx+ i 1) n line depth t nil nil d-start d-depth d-name))
+        ((fx= b 10) (longest-def-scan src (fx+ i 1) n (fx+ line 1) depth nil nil nil d-start d-depth d-name))
+        ((fx= b 40)
+         (if (and (fx< d-start 0) (fx<= depth 2) (def-kw-at? src (fx+ i 1) n))
+           (longest-def-scan src (fx+ i 1) n line (fx+ depth 1) nil nil nil line depth (def-snippet src i n i))
+           (longest-def-scan src (fx+ i 1) n line (fx+ depth 1) nil nil nil d-start d-depth d-name)))
+        ((fx= b 41)
+         (let ((nd (fx- depth 1)))
+           (if (and (fx>= d-start 0) (fx= nd d-depth))
+             (let ((span (fx+ 1 (fx- line d-start))))
+               (if (fx> span 150)
+                 (cat d-name " spans " (str span) " lines")
+                 (longest-def-scan src (fx+ i 1) n line nd nil nil nil -1 -1 "")))
+             (longest-def-scan src (fx+ i 1) n line nd nil nil nil d-start d-depth d-name))))
+        (t (longest-def-scan src (fx+ i 1) n line depth nil nil nil d-start d-depth d-name))))))
+
+;; "" when every top-level, module-level, or impl-level definition in src is at most 150 lines long, else which one exceeds it.
+(def- longest-def-src ((src str)) -> str
+  (longest-def-scan src 0 (len src) 1 0 nil nil nil -1 -1 ""))
 
 ;; The golden set's own files besides its manifest rows.
 (def- golden-own () -> (list str) (list "README.md" "golden.manifest" "yuv_golden.manifest" "nv21_64x48.yuv"))
