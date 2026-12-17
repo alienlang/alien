@@ -236,7 +236,7 @@
                    (n i64) (sign f64)) -> (r/Result (pair f64 f64-vec) str)
     (let ((z (reparam-rows! (f64-vec-make n 0.0) x vc sign 0 n)))
       (if (not (fin-fast? z n)) (r/Err "advi: nonfinite reparameterized draw")
-        (let* ((y (funcall target z)) (lp (car y)) (g (cdr y)))
+        (let* ((y (target z)) (lp (car y)) (g (cdr y)))
           (if (and (fin? lp) (fx= (f64-vec-len g) n) (fin-fast? g n)) (r/Ok y)
             (r/Err "advi: nonfinite target or invalid gradient"))))))
 
