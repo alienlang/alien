@@ -563,12 +563,12 @@
            0))
         (t 0)))))
 
-;; True when `l.cpu.has` arguments `args` name `avx2-fma`, which lowers to one load of a cached runtime flag (no CPUID,
-;; so no fixed-register clobbers and no rbx save slot).
+;; True when `l.cpu.has` arguments `args` name a cached runtime flag (`avx2-fma`, `avx512vl-dq`, `f16c`, `sse41`),
+;; which lowers to one RIP load (no CPUID, so no fixed-register clobbers and no rbx save slot).
 (def xa-be-x64-cpu-has-flag-p (args)
   (and (pairp args) (pairp (car args)) (stringp (xa-air-v-op-arg1 (car args)))
        (let ((f (string-downcase (xa-air-v-op-arg1 (car args)))))
-         (or (equal f "avx2-fma") (equal f "f16c") (equal f "sse41")))))
+         (or (equal f "avx2-fma") (equal f "avx512vl-dq") (equal f "f16c") (equal f "sse41")))))
 
 ;; Conservatively detect instructions whose lowering may spill a register to [rbp+tmp0..tmp3].
 (def- xa-be-x64-inst-may-use-tmp-p (ins)

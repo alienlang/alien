@@ -567,13 +567,14 @@
 
 ;; Legalize dual-width `lv-avx2` 256-bit arms into 2x128-bit Wasm32 SIMD128 loops via `xa-be-a64-neon-w256-fn`,
 ;; failing closed to `xa-air-opt-lv-avx2-strip-fn` on any unsupported op or malformed select.
-(def xa-be-wasm-w256-fn (fn mc)
-  (if (not (xa-air-opt-lv-avx2-p fn))
-    fn
-    (let ((blks (xa-air-fn-blocks fn)))
-      (if (xa-be-wasm-w256-blks-ok-p blks 0 (xa-air-v-nblks blks) (xa-air-fn-valtbl fn) mc)
-        (xa-be-a64-neon-w256-fn fn)
-        (xa-air-opt-lv-avx2-strip-fn fn)))))
+(def xa-be-wasm-w256-fn (fn0 mc)
+  (let ((fn (xa-air-opt-lv-avx512-strip-fn fn0)))
+    (if (not (xa-air-opt-lv-avx2-p fn))
+      fn
+      (let ((blks (xa-air-fn-blocks fn)))
+        (if (xa-be-wasm-w256-blks-ok-p blks 0 (xa-air-v-nblks blks) (xa-air-fn-valtbl fn) mc)
+          (xa-be-a64-neon-w256-fn fn)
+          (xa-air-opt-lv-avx2-strip-fn fn))))))
 
 ;; True when operand `op` has an i64-backed Wasm representation suitable for offset+16 matching.
 (def- xa-be-wasm-vpair-i64-op-p (op lvt)
@@ -2826,11 +2827,17 @@
 
 ;; Count actual `$tlim8` reads vs `may-grow` reloads in one block `bi` (ignoring 16B `$g_lim16` coalesced spans).
 (def- xa-be-wasm-tlim8-insts (insts ii n bi skip span valtbl nogrow nr ng)
-  (if (fx>= ii n) (cons nr ng)
-    (let* ((ins (xa-air-v-inst-at insts ii)) (k (fx+ (fx* bi 4294967296) ii))
+  (if (fx>= ii n)
+    (cons nr ng)
+    (let* ((ins (xa-air-v-inst-at insts ii))
+           (k (fx+ (fx* bi 4294967296) ii))
            (acc (if (null (get skip k)) (xa-be-wasm-mchk-access ins valtbl nil nil) nil))
            (sp (if (and (not (null acc)) (mapp span)) (get span k) nil))
-           (w (if (pairp sp) (cdr sp) (if (null acc) 0 (nth 2 acc))))
+           (w
+             (cond
+               ((pairp sp) (cdr sp))
+               ((null acc) 0)
+               (t (nth 2 acc))))
            (rd (and (not (null acc)) (or (fx= w 8) (and (fx> w 8) (fx<= w 4096) (null (xa-be-wasm-g-lim w)))))))
       (xa-be-wasm-tlim8-insts insts (fx+ ii 1) n bi skip span valtbl nogrow
         (if rd (fx+ nr 1) nr) (if (xa-be-wasm-may-grow-p ins nogrow) (fx+ ng 1) ng)))))
@@ -2978,5 +2985,4 @@
                        (ej (if (and (not (xa-be-wasm-swp-ovl-p pks need)) (xa-be-wasm-swp-ovl-p pks ret) (xa-be-wasm-swp-reg-ok-p fn blks pr pks reg succs))
                              (xa-be-wasm-swp-reg-chk (map-keys reg) pr pre succs blks iskip inlif (map)) nil)))
                   (if (null ej) nil (list 'region pr pre ej)))))))))))
-
 

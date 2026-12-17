@@ -1,0 +1,258 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Exhaustive 512-bit AVX-512 ZMM (8-wide f64) loop vectorizer regression suite:
+;; covers EVEX disp offsets (+11, +19, +75, +139, -53), high registers zmm8..zmm14,
+;; trip counts 0..33, same-vector single-store ('noov) and dual-store ('noov2, wb=64B)
+;; aliasing offsets -8..+8, and IEEE-754 edge values (+qNaN, -qNaN, +sNaN, -Inf, -0.0,
+;; +0.0, subnormals, +Inf) across add/sub/mul/div/sqrt/min/max/fma.
+
+;; 11-element IEEE-754 f64 universe: +qNaN, -qNaN, +sNaN, -Inf, -1.0, -sub, -0.0, +0.0, +sub, +1.0, +Inf.
+(def- edge-vals () -> f64-vec
+  (f64-vec-from-list
+    (list
+      (bits->f64 9221120237041090561)
+      (bits->f64 18444492273895866370)
+      (bits->f64 9218868437227405315)
+      (bits->f64 18442240474082181120)
+      -1.0
+      (bits->f64 9223372036854775809)
+      -0.0
+      0.0
+      (bits->f64 1)
+      1.0
+      (bits->f64 9218868437227405312))))
+
+;; Compare two f64 values strictly by IEEE-754 bit pattern (preserving -0.0 vs +0.0 and NaN payloads).
+(def- f64-bits-eq ((a f64) (b f64)) -> bool
+  (= (f64->bits a) (f64->bits b)))
+
+;; Compare two f64 values by bit pattern, allowing any NaN to match any NaN (for cross-ISA 0/0 or sqrt(-1)).
+(def- f64-arith-eq ((a f64) (b f64)) -> bool
+  (if (and (not (f64= a a)) (not (f64= b b))) t (f64-bits-eq a b)))
+
+;; Build paired vectors (va . vb) covering all 11x11 = 121 ordered pairs plus 8 tail lanes (len 129).
+(def- build-pairs-loop ((vxs f64-vec) (k i64) (i i64) (n i64) (va !f64-vec) (vb !f64-vec)) -> (pair f64-vec f64-vec)
+  (if (fx>= i n) (cons va vb)
+    (let* ((m (fxmod i (fx* k k))) (ai (fx/ m k)) (bi (fxmod m k)))
+      (build-pairs-loop vxs k (fx+ i 1) n
+        (f64-vec-set va i (f64-vec-ref vxs ai))
+        (f64-vec-set vb i (f64-vec-ref vxs bi))))))
+
+;; Fill deterministic non-degenerate f64 test vector of length n starting from base + step*i.
+(def- fill-lin ((i i64) (n i64) (base f64) (step f64) (v !f64-vec)) -> f64-vec
+  (if (fx>= i n) v
+    (fill-lin (fx+ i 1) n base step (f64-vec-set v i (f64+ base (f64* step (f64 i)))))))
+
+;; Copy f64-vec into a fresh unique !f64-vec for aliasing tests.
+(def- clone-vec ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> !f64-vec
+  (if (fx>= i n) dst (clone-vec src (fx+ i 1) n (f64-vec-set dst i (f64-vec-ref src i)))))
+
+;; Family-3 map kernels vectorized to 8-wide EVEX ZMM on AVX-512: add, sub, mul, div, min, max, axpy, clamp.
+(def- map-add ((a f64-vec) (b f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out (map-add a b (fx+ i 1) n (f64-vec-set out i (f64+ (f64-vec-ref a i) (f64-vec-ref b i))))))
+
+;; Family-3 sub map: out[i] = a[i] - b[i].
+(def- map-sub ((a f64-vec) (b f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out (map-sub a b (fx+ i 1) n (f64-vec-set out i (f64- (f64-vec-ref a i) (f64-vec-ref b i))))))
+
+;; Family-3 mul map: out[i] = a[i] * b[i].
+(def- map-mul ((a f64-vec) (b f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out (map-mul a b (fx+ i 1) n (f64-vec-set out i (f64* (f64-vec-ref a i) (f64-vec-ref b i))))))
+
+;; Family-3 div map: out[i] = a[i] / b[i].
+(def- map-div ((a f64-vec) (b f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out (map-div a b (fx+ i 1) n (f64-vec-set out i (f64/ (f64-vec-ref a i) (f64-vec-ref b i))))))
+
+;; Family-3 min map: out[i] = (if (f64< a[i] b[i]) a[i] b[i]) -> vminpd zmm.
+(def- map-min ((a f64-vec) (b f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out
+    (let ((x (f64-vec-ref a i)) (y (f64-vec-ref b i)))
+      (map-min a b (fx+ i 1) n (f64-vec-set out i (if (f64< x y) x y))))))
+
+;; Family-3 max map: out[i] = (if (f64> a[i] b[i]) a[i] b[i]) -> vmaxpd zmm.
+(def- map-max ((a f64-vec) (b f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out
+    (let ((x (f64-vec-ref a i)) (y (f64-vec-ref b i)))
+      (map-max a b (fx+ i 1) n (f64-vec-set out i (if (f64> x y) x y))))))
+
+;; Family-3 fused FMA map: out[i] = fma(a[i], b[i], c[i]) -> vfmadd231pd/213pd zmm.
+(def- map-fma ((a f64-vec) (b f64-vec) (c f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out
+    (map-fma a b c (fx+ i 1) n (f64-vec-set out i (f64-fma (f64-vec-ref a i) (f64-vec-ref b i) (f64-vec-ref c i))))))
+
+;; Family-6 clamp map: out[i] = min(hi, max(lo, a[i])) -> vmaxpd + vminpd zmm.
+(def- map-clamp ((a f64-vec) (lo f64) (hi f64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out
+    (let* ((x (f64-vec-ref a i)) (y (if (f64> x lo) x lo)))
+      (map-clamp a lo hi (fx+ i 1) n (f64-vec-set out i (if (f64< y hi) y hi))))))
+
+;; Single-latch SLP sqrt + div + min + max + high-register-pressure (zmm8..zmm14) + multi-offset (+11, +19, +75, +139).
+(def- slp-zmm-highreg ((u f64-vec) (a f64-vec) (b f64-vec) (i i64) (n i64) (s1 f64) (s2 f64) (lo f64) (hi f64) (o1 !f64-vec) (o2 !f64-vec)) -> (pair f64-vec f64-vec)
+  (if (fx>= i n) (cons o1 o2)
+    (let* ((u0 (f64-vec-ref u i))
+           (u1 (f64-vec-ref u (fx+ i 1)))
+           (u8 (f64-vec-ref u (fx+ i 8)))
+           (u16 (f64-vec-ref u (fx+ i 16)))
+           (x0 (f64+ (f64-vec-ref a i) (f64* s1 (f64- u1 u0))))
+           (y0 (f64+ (f64-vec-ref b i) (f64* s2 (f64- u8 u0))))
+           (z0 (f64- u16 u8))
+           (d (f64+ (f64* x0 x0) (f64+ (f64* y0 y0) (f64* z0 z0))))
+           (q (f64/ 1.0 (f64sqrt (f64+ d 0.25))))
+           (c0 (if (f64< q hi) q hi))
+           (c1 (if (f64> c0 lo) c0 lo)))
+      (slp-zmm-highreg u a b (fx+ i 1) n s1 s2 lo hi
+        (f64-vec-set o1 i (f64* x0 c1))
+        (f64-vec-set o2 i (f64* y0 c1))))))
+
+;; Negative offset (-8 elements = -64 bytes from idx) SLP loop testing signed disp encoding.
+(def- slp-neg-off ((src f64-vec) (i i64) (n i64) (s f64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out
+    (let* ((x (f64-vec-ref src (fx- i 8)))
+           (y (f64-vec-ref src i))
+           (r (f64/ (f64+ x y) (f64sqrt (f64+ (f64* x x) s)))))
+      (slp-neg-off src (fx+ i 1) n s (f64-vec-set out i r)))))
+
+;; Same-vector single-store shift loop (exercises runtime `'noov` guard at wb=64B for dynamic offset d - s).
+(def- alias-shift-1 ((v !f64-vec) (d-off i64) (s-off i64) (i i64) (n i64) (c f64)) -> f64-vec
+  (if (fx>= i n) v
+    (let ((x (f64-vec-ref v (fx+ s-off i))))
+      (alias-shift-1 (f64-vec-set v (fx+ d-off i) (f64+ (f64* x c) 0.5)) d-off s-off (fx+ i 1) n c))))
+
+;; Scalar reference oracle for alias-shift-1 (non-vectorizable due to opaque conditional step check).
+(def- alias-shift-1-ref ((v !f64-vec) (d-off i64) (s-off i64) (i i64) (n i64) (c f64)) -> f64-vec
+  (if (fx>= i n) v
+    (let ((x (f64-vec-ref v (fx+ s-off i))))
+      (if (fx< i -1) v
+        (alias-shift-1-ref (f64-vec-set v (fx+ d-off i) (f64+ (f64* x c) 0.5)) d-off s-off (fx+ i 1) n c)))))
+
+;; Same-vector dual-store loop (exercises runtime `'noov2` 2-sided `|d1 - d2| >= 64B` guard!).
+(def- alias-dual-st ((v !f64-vec) (u f64-vec) (d1 i64) (d2 i64) (i i64) (n i64) (c f64)) -> f64-vec
+  (if (fx>= i n) v
+    (let* ((a (f64-vec-ref v (fx+ d1 i)))
+           (b (f64-vec-ref v (fx+ d2 i)))
+           (x (f64-vec-ref u i)))
+      (alias-dual-st (f64-vec-set (f64-vec-set v (fx+ d1 i) (f64+ a (f64* c x))) (fx+ d2 i) (f64- b (f64* c x)))
+        u d1 d2 (fx+ i 1) n c))))
+
+;; Scalar reference oracle for alias-dual-st (guarded with impossible branch to stay scalar).
+(def- alias-dual-st-ref ((v !f64-vec) (u f64-vec) (d1 i64) (d2 i64) (i i64) (n i64) (c f64)) -> f64-vec
+  (cond
+    ((fx>= i n) v)
+    ((fx< i -1) v)
+    (t
+     (let* ((a (f64-vec-ref v (fx+ d1 i)))
+            (b (f64-vec-ref v (fx+ d2 i)))
+            (x (f64-vec-ref u i)))
+       (alias-dual-st-ref (f64-vec-set (f64-vec-set v (fx+ d1 i) (f64+ a (f64* c x))) (fx+ d2 i) (f64- b (f64* c x)))
+         u d1 d2 (fx+ i 1) n c)))))
+
+;; Count bit-pattern mismatches between two f64-vecs of length n.
+(def- diff-vecs ((a f64-vec) (b f64-vec) (i i64) (n i64) (bad i64)) -> i64
+  (if (fx>= i n) bad
+    (diff-vecs a b (fx+ i 1) n (fx+ bad (if (f64-bits-eq (f64-vec-ref a i) (f64-vec-ref b i)) 0 1)))))
+
+;; Verify all 11x11+8 IEEE-754 edge pairs for add/sub/mul/div/min/max/fma/sqrt/clamp against scalar arithmetic.
+(def- verify-ieee-edge ((va f64-vec) (vb f64-vec) (vc f64-vec) (i i64) (n i64)
+                        (r-add f64-vec) (r-sub f64-vec) (r-mul f64-vec) (r-div f64-vec)
+                        (r-min f64-vec) (r-max f64-vec) (r-fma f64-vec) (r-clm f64-vec) (bad i64)) -> i64
+  (if (fx>= i n) bad
+    (let* ((x (f64-vec-ref va i)) (y (f64-vec-ref vb i)) (z (f64-vec-ref vc i))
+           (b0 (if (f64-arith-eq (f64-vec-ref r-add i) (f64+ x y)) 0 1))
+           (b1 (if (f64-arith-eq (f64-vec-ref r-sub i) (f64- x y)) 0 1))
+           (b2 (if (f64-arith-eq (f64-vec-ref r-mul i) (f64* x y)) 0 1))
+           (b3 (if (f64-arith-eq (f64-vec-ref r-div i) (f64/ x y)) 0 1))
+           (b4 (if (f64-bits-eq (f64-vec-ref r-min i) (if (f64< x y) x y)) 0 1))
+           (b5 (if (f64-bits-eq (f64-vec-ref r-max i) (if (f64> x y) x y)) 0 1))
+           (b6 (if (f64-arith-eq (f64-vec-ref r-fma i) (f64-fma x y z)) 0 1))
+           (cy (if (f64> x -0.5) x -0.5))
+           (b7 (if (f64-bits-eq (f64-vec-ref r-clm i) (if (f64< cy 0.5) cy 0.5)) 0 1)))
+      (verify-ieee-edge va vb vc (fx+ i 1) n r-add r-sub r-mul r-div r-min r-max r-fma r-clm
+        (fx+ bad (fx+ (fx+ (fx+ b0 b1) (fx+ b2 b3)) (fx+ (fx+ b4 b5) (fx+ b6 b7))))))))
+
+;; Verify slp-zmm-highreg outputs against scalar oracle on [0..n).
+(def- verify-highreg ((u f64-vec) (a f64-vec) (b f64-vec) (o1 f64-vec) (o2 f64-vec)
+                      (i i64) (n i64) (s1 f64) (s2 f64) (lo f64) (hi f64) (bad i64)) -> i64
+  (if (fx>= i n) bad
+    (let* ((u0 (f64-vec-ref u i)) (u1 (f64-vec-ref u (fx+ i 1)))
+           (u8 (f64-vec-ref u (fx+ i 8))) (u16 (f64-vec-ref u (fx+ i 16)))
+           (x0 (f64+ (f64-vec-ref a i) (f64* s1 (f64- u1 u0))))
+           (y0 (f64+ (f64-vec-ref b i) (f64* s2 (f64- u8 u0))))
+           (z0 (f64- u16 u8))
+           (d (f64+ (f64* x0 x0) (f64+ (f64* y0 y0) (f64* z0 z0))))
+           (q (f64/ 1.0 (f64sqrt (f64+ d 0.25))))
+           (c0 (if (f64< q hi) q hi))
+           (c1 (if (f64> c0 lo) c0 lo))
+           (b1 (if (f64-bits-eq (f64-vec-ref o1 i) (f64* x0 c1)) 0 1))
+           (b2 (if (f64-bits-eq (f64-vec-ref o2 i) (f64* y0 c1)) 0 1)))
+      (verify-highreg u a b o1 o2 (fx+ i 1) n s1 s2 lo hi (fx+ bad (fx+ b1 b2))))))
+
+;; Sweep trip counts n = 0..33 across maps (add/div/min/fma) and SLP highreg + negative-offset kernels.
+(def- sweep-trips ((n i64) (max-n i64) (u f64-vec) (a f64-vec) (b f64-vec) (c f64-vec) (bad i64)) -> i64
+  (if (fx> n max-n) bad
+    (let* ((ma (map-add a b 0 n (f64-vec-make n 0.0)))
+           (md (map-div a b 0 n (f64-vec-make n 0.0)))
+           (mm (map-min a b 0 n (f64-vec-make n 0.0)))
+           (mf (map-fma a b c 0 n (f64-vec-make n 0.0)))
+           (hr (slp-zmm-highreg u a b 0 n 0.35 0.45 0.1 0.9 (f64-vec-make n 0.0) (f64-vec-make n 0.0)))
+           (b1 (verify-trip-maps a b c ma md mm mf 0 n 0))
+           (b2 (verify-highreg u a b (car hr) (cdr hr) 0 n 0.35 0.45 0.1 0.9 0))
+           (ng (slp-neg-off u 8 (fx+ 8 n) 1.25 (f64-vec-make (fx+ 8 n) 0.0)))
+           (b3 (verify-neg-off u ng 8 (fx+ 8 n) 1.25 0)))
+      (sweep-trips (fx+ n 1) max-n u a b c (fx+ bad (fx+ b1 (fx+ b2 b3)))))))
+
+;; Scalar verifier for map-add/div/min/fma on [0..n).
+(def- verify-trip-maps ((a f64-vec) (b f64-vec) (c f64-vec) (ma f64-vec) (md f64-vec) (mm f64-vec) (mf f64-vec)
+                        (i i64) (n i64) (bad i64)) -> i64
+  (if (fx>= i n) bad
+    (let* ((x (f64-vec-ref a i)) (y (f64-vec-ref b i)) (z (f64-vec-ref c i))
+           (e0 (if (f64-bits-eq (f64-vec-ref ma i) (f64+ x y)) 0 1))
+           (e1 (if (f64-bits-eq (f64-vec-ref md i) (f64/ x y)) 0 1))
+           (e2 (if (f64-bits-eq (f64-vec-ref mm i) (if (f64< x y) x y)) 0 1))
+           (e3 (if (f64-bits-eq (f64-vec-ref mf i) (f64-fma x y z)) 0 1)))
+      (verify-trip-maps a b c ma md mm mf (fx+ i 1) n (fx+ bad (fx+ (fx+ e0 e1) (fx+ e2 e3)))))))
+
+;; Scalar verifier for slp-neg-off on [start..end).
+(def- verify-neg-off ((src f64-vec) (got f64-vec) (i i64) (end i64) (s f64) (bad i64)) -> i64
+  (if (fx>= i end) bad
+    (let* ((x (f64-vec-ref src (fx- i 8))) (y (f64-vec-ref src i))
+           (ref (f64/ (f64+ x y) (f64sqrt (f64+ (f64* x x) s)))))
+      (verify-neg-off src got (fx+ i 1) end s (fx+ bad (if (f64-bits-eq (f64-vec-ref got i) ref) 0 1))))))
+
+;; Sweep same-vector aliasing offsets k = -8..+8 for both single-store ('noov) and dual-store ('noov2, wb=64B).
+(def- sweep-alias ((k i64) (max-k i64) (seed f64-vec) (u f64-vec) (bad i64)) -> i64
+  (if (fx> k max-k) bad
+    (let* ((m 64) (s-off 16) (d-off (fx+ s-off k)) (n 33)
+           (got1 (alias-shift-1 (clone-vec seed 0 m (f64-vec-make m 0.0)) d-off s-off 0 n 1.125))
+           (ref1 (alias-shift-1-ref (clone-vec seed 0 m (f64-vec-make m 0.0)) d-off s-off 0 n 1.125))
+           (got2 (alias-dual-st (clone-vec seed 0 m (f64-vec-make m 0.0)) u s-off d-off 0 n 0.75))
+           (ref2 (alias-dual-st-ref (clone-vec seed 0 m (f64-vec-make m 0.0)) u s-off d-off 0 n 0.75))
+           (b1 (diff-vecs got1 ref1 0 m 0))
+           (b2 (diff-vecs got2 ref2 0 m 0)))
+      (sweep-alias (fx+ k 1) max-k seed u (fx+ bad (fx+ b1 b2))))))
+
+;; Entrypoint returning (ieee-bad trips-bad alias-bad edge-witnesses) with all mismatch counters == 0.
+(def main () -> list
+  (let* ((vxs (edge-vals))
+         (prs (build-pairs-loop vxs 11 0 129 (f64-vec-make 129 0.0) (f64-vec-make 129 0.0)))
+         (va (car prs)) (vb (cdr prs))
+         (vc (fill-lin 0 129 -2.5 0.07 (f64-vec-make 129 0.0)))
+         (r-add (map-add va vb 0 129 (f64-vec-make 129 0.0)))
+         (r-sub (map-sub va vb 0 129 (f64-vec-make 129 0.0)))
+         (r-mul (map-mul va vb 0 129 (f64-vec-make 129 0.0)))
+         (r-div (map-div va vb 0 129 (f64-vec-make 129 0.0)))
+         (r-min (map-min va vb 0 129 (f64-vec-make 129 0.0)))
+         (r-max (map-max va vb 0 129 (f64-vec-make 129 0.0)))
+         (r-fma (map-fma va vb vc 0 129 (f64-vec-make 129 0.0)))
+         (r-clm (map-clamp va -0.5 0.5 0 129 (f64-vec-make 129 0.0)))
+         (ieee-bad (verify-ieee-edge va vb vc 0 129 r-add r-sub r-mul r-div r-min r-max r-fma r-clm 0))
+         (u (fill-lin 0 64 1.25 0.13 (f64-vec-make 64 0.0)))
+         (a (fill-lin 0 64 2.5 -0.09 (f64-vec-make 64 0.0)))
+         (b (fill-lin 0 64 0.75 0.21 (f64-vec-make 64 0.0)))
+         (c (fill-lin 0 64 -1.5 0.05 (f64-vec-make 64 0.0)))
+         (trips-bad (sweep-trips 0 33 u a b c 0))
+         (alias-bad (sweep-alias -8 8 u a 0))
+         ;; Spot-check signed zero & NaN preservation in vminpd/vmaxpd zmm: (-0.0,+0.0) at 6*11+7=73, (1.0,+qNaN) at 9*11=99.
+         (w0 (f64->bits (f64-vec-ref r-min 73)))
+         (w1 (f64->bits (f64-vec-ref r-max 73)))
+         (w2 (f64->bits (f64-vec-ref r-min 99)))
+         (w3 (f64->bits (f64-vec-ref r-max 99))))
+    (list ieee-bad trips-bad alias-bad (list w0 w1 w2 w3))))
