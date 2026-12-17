@@ -1,0 +1,205 @@
+;; regress: modes=o1,o2,gc64k,eval
+;;; Regression test: unified 1..8B shift-masked HAMT string hash/equality,
+;;; dense 32-way HAMT root lookup (bm == 0xffffffff) across string/fixnum/symbol
+;;; keys, rt_b_str_eq short-string fast path, raw-slice range lookup parity
+;;; (rt_map_get_str_range -> rt_w1d_hash_bytes_raw on slice keys), and
+;;; GC-reused nursery padding safety for bytes-patch-u32 short strings.
+
+(def mk-str ((n i64) (ch str)) -> str
+  (if (fx<= n 0) ""
+    (string-append ch (mk-str (fx- n 1) ch))))
+
+(def mk-key ((n i64) (tag str)) -> str
+  (cond
+    ((fx= n 0) "")
+    ((fx= n 1) tag)
+    (t (string-append (mk-str (fx- n 1) "a") tag))))
+
+;; Build a map containing 0..64 byte keys (two variants differing ONLY in the last byte)
+;; plus 320 extra short keys to saturate the root HAMT bitmap to 0xffffffff (all 32 bits set).
+(def- fill-lens ((n i64) (m !map)) -> !map
+  (if (fx> n 64) m
+    (let ((k1 (mk-key n "x"))
+          (k2 (mk-key n "y")))
+      (fill-lens (fx+ n 1)
+        (if (fx= n 0)
+          (put m k1 1)
+          (put (put m k1 (fx+ (fx* n 10) 1)) k2 (fx+ (fx* n 10) 2)))))))
+
+(def- fill-dense ((i i64) (m !map)) -> !map
+  (if (fx>= i 320) m
+    (fill-dense (fx+ i 1)
+      (put (put m (string-append "k" (str i)) (fx+ i 1000)) i (fx+ i 2000)))))
+
+;; Build a slice-keyed map across lengths 0..64 so `(get m (slice ...))` lowers to
+;; `rt_map_get_str_range` -> `rt_w1d_hash_bytes_raw` at -O2 on unpadded interior slices.
+(def- fill-slice-lens ((n i64) (m !map)) -> !map
+  (if (fx> n 64) m
+    (let* ((k1 (mk-key n "x"))
+           (k2 (mk-key n "y"))
+           (p1 (string-append "AA" k1 "BB"))
+           (p2 (string-append "CC" k2 "DD"))
+           (s1 (slice p1 2 (fx+ n 2)))
+           (s2 (slice p2 2 (fx+ n 2))))
+      (fill-slice-lens (fx+ n 1)
+        (if (fx= n 0)
+          (put m s1 1)
+          (put (put m s1 (fx+ (fx* n 10) 1)) s2 (fx+ (fx* n 10) 2)))))))
+
+(def check-slice-range ((n i64) (sm map)) -> bool
+  (if (fx> n 64) t
+    (let* ((k1 (mk-key n "x"))
+           (k2 (mk-key n "y"))
+           (km (mk-key n "z"))
+           (pad1 (string-append "PP" k1 "QQ"))
+           (pad2 (string-append "RR" k2 "SS"))
+           (padm (string-append "TT" km "UU"))
+           (v1 (get sm (slice pad1 2 (fx+ n 2))))
+           (v2 (if (fx= n 0) 2 (get sm (slice pad2 2 (fx+ n 2)))))
+           (vm (if (fx= n 0) nil (get sm (slice padm 2 (fx+ n 2))))))
+      (if (and (equal v1 (fx+ (fx* n 10) 1))
+               (equal v2 (fx+ (fx* n 10) 2))
+               (null vm))
+        (check-slice-range (fx+ n 1) sm)
+        nil))))
+
+(def typed-str-get ((m map) (k str))
+  (get m k))
+
+(def typed-str-eq ((a str) (b str)) -> bool
+  (equal a b))
+
+(def untyped-get (m k)
+  (get m k))
+
+(def check-lens ((n i64) (m map)) -> bool
+  (if (fx> n 64) t
+    (let* ((k1 (mk-key n "x"))
+           (k2 (mk-key n "y"))
+           (km (mk-key n "z"))
+           (k1d (substring (string-append "_" k1 "_") 1 (fx+ n 1)))
+           (k2d (substring (string-append "_" k2 "_") 1 (fx+ n 1)))
+           (kmd (substring (string-append "_" km "_") 1 (fx+ n 1)))
+           (v1 (typed-str-get m k1d))
+           (v2 (if (fx= n 0) 2 (typed-str-get m k2d)))
+           (vm (if (fx= n 0) nil (typed-str-get m kmd)))
+           (u1 (untyped-get m k1d))
+           (eq-ok (and (typed-str-eq k1 k1d)
+                       (typed-str-eq k2 k2d)
+                       (or (fx= n 0) (not (typed-str-eq k1 k2d)))
+                       (or (fx= n 0) (not (typed-str-eq k1d kmd)))))
+           (has-ok (and (has m k1d)
+                        (or (fx= n 0) (has m k2d))
+                        (or (fx= n 0) (not (has m kmd))))))
+      (if (and eq-ok has-ok
+               (equal v1 (fx+ (fx* n 10) 1))
+               (equal v2 (fx+ (fx* n 10) 2))
+               (equal u1 v1)
+               (null vm))
+        (check-lens (fx+ n 1) m)
+        nil))))
+
+(def check-dense ((i i64) (m map)) -> bool
+  (if (fx>= i 320) t
+    (let* ((ks (string-append "k" (str i)))
+           (km (string-append "m" (str i))))
+      (if (and (equal (typed-str-get m ks) (fx+ i 1000))
+               (equal (get m i) (fx+ i 2000))
+               (null (typed-str-get m km))
+               (null (get m (fx+ i 99999))))
+        (check-dense (fx+ i 1) m)
+        nil))))
+
+;; Verify map-del across 0..32B keys and structural map equality (exercises rt_w1d_map_find_str).
+(def del-range ((n i64) (m map))
+  (if (fx> n 32) m
+    (del-range (fx+ n 1) (del m (substring (string-append "!" (mk-key n "x") "!") 1 (fx+ n 1))))))
+
+(def check-del ((n i64) (m map)) -> bool
+  (if (fx> n 32) t
+    (let* ((k1 (mk-key n "x"))
+           (k2 (mk-key n "y")))
+      (if (and (null (typed-str-get m k1))
+               (not (has m k1))
+               (or (fx= n 0) (equal (typed-str-get m k2) (fx+ (fx* n 10) 2))))
+        (check-del (fx+ n 1) m)
+        nil))))
+
+;; Fill nursery with non-zero bytes and trigger GC so reused nursery slots hold non-zero padding bytes.
+(def dirty-nursery ((i i64) (acc i64)) -> i64
+  (if (fx>= i 24000) acc
+    (let ((s (string-append "MMMMMMMMMMMM" "NNNNNNNNNNNN")))
+      (dirty-nursery (fx+ i 1) (fx+ acc (len s))))))
+
+;; Verify bytes-patch-u32 (which only writes 1 NUL byte at 16+slen, leaving reused nursery garbage
+;; in trailing padding bytes) against all 4 shift-masked equality & hash sites.
+(def check-patched-loop ((i i64)) -> bool
+  (if (fx>= i 64) t
+    (let* ((s4 (string-append "ab" "cd"))
+           (s5 (string-append "abcd" "e"))
+           (s6 (string-append "a" "abcdf"))
+           (s7 (string-append "ab" "abcdg"))
+           (s8 (string-append "abc" "abcdh"))
+           (b4 (bytes-patch-u32 "ZZZZ" 0 1684234849))
+           (b5 (bytes-patch-u32 "ZZZZe" 0 1684234849))
+           (b6 (bytes-patch-u32 "aZZZZf" 1 1684234849))
+           (b7 (bytes-patch-u32 "abZZZZg" 2 1684234849))
+           (b8 (bytes-patch-u32 "abcZZZZh" 3 1684234849))
+           (m (put (put (put (put (put (map) b4 4) b5 5) b6 6) b7 7) b8 8))
+           (ok (and (equal (typed-str-get m s4) 4)
+                    (equal (typed-str-get m s5) 5)
+                    (equal (typed-str-get m s6) 6)
+                    (equal (typed-str-get m s7) 7)
+                    (equal (typed-str-get m s8) 8)
+                    (equal (untyped-get m s4) 4)
+                    (equal (untyped-get m s5) 5)
+                    (equal (untyped-get m s6) 6)
+                    (equal (untyped-get m s7) 7)
+                    (equal (untyped-get m s8) 8)
+                    (equal (typed-str-get m b5) 5)
+                    (equal (untyped-get m b6) 6)
+                    (null (typed-str-get m "abcdf"))
+                    (typed-str-eq b4 s4)
+                    (typed-str-eq b5 s5)
+                    (typed-str-eq b6 s6)
+                    (typed-str-eq b7 s7)
+                    (typed-str-eq b8 s8))))
+      (if ok (check-patched-loop (fx+ i 1)) nil))))
+
+(def check-patched () -> bool
+  (let ((_ (dirty-nursery 0 0)))
+    (check-patched-loop 0)))
+
+;; Verify symbol-keyed dense map (exercises $x18 / rt_b_map_get_sym_raw without bm == -1 branch).
+(def- fill-syms ((i i64) (m !map)) -> !map
+  (if (fx>= i 160) m
+    (fill-syms (fx+ i 1) (put m (sym (string-append "sym_k_" (str i))) (fx+ i 500)))))
+
+(def check-syms ((i i64) (m map)) -> bool
+  (cond
+    ((fx>= i 160) t)
+    ((and (equal (get m (sym (string-append "sym_k_" (str i)))) (fx+ i 500))
+          (null (get m (sym (string-append "sym_miss_" (str i))))))
+     (check-syms (fx+ i 1) m))
+    (t nil)))
+
+;; Verify non-unique persistent map-put (rt_w1d_map_put_str / root-split / lvl2-split) matches FBIP map-put.
+(def fill-persist ((n i64) (m map))
+  (if (fx> n 36) m
+    (fill-persist (fx+ n 1) (put (put m (mk-key n "x") (fx+ n 1)) (mk-key n "y") (fx+ n 100)))))
+
+(def main ()
+  (let* ((m (fill-dense 0 (fill-lens 0 (map))))
+         (sm (fill-slice-lens 0 (map)))
+         (ok-lens (check-lens 0 m))
+         (ok-slice (check-slice-range 0 sm))
+         (ok-dense (check-dense 0 m))
+         (md (del-range 0 m))
+         (ok-del (check-del 0 md))
+         (ok-patch (check-patched))
+         (ms (fill-syms 0 (map)))
+         (ok-syms (check-syms 0 ms))
+         (mp1 (fill-persist 0 (map)))
+         (mp2 (fill-persist 0 (map)))
+         (ok-eq (and (equal mp1 mp2) (not (equal mp1 (del mp2 (mk-key 5 "x")))))))
+    (list ok-lens ok-slice ok-dense ok-del ok-patch ok-syms ok-eq)))
