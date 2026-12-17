@@ -5599,12 +5599,92 @@
 (def- audit-cte-dec64-and-proj-oob-ok () -> bool !actors
   (and (audit-cte-dec64-ok) (audit-proj-join-oob-ok)))
 
+;; Build n columns for sql_render Big-O regression tables (duplicate "x" when dup is true, else c0..cN-1).
+(def- sr-bigo-cols ((i i64) (n i64) (dup bool) (acc (pvec dw.schema/DwColDef))) -> (pvec dw.schema/DwColDef)
+  (if (fx>= i n) acc
+    (sr-bigo-cols (fx+ i 1) n dup (pvec-push acc (dw.schema/make-dwcoldef (if dup "x" (cat "c" (str i))) (dw.schema/DwI64) nil)))))
+
+;; Build a k-deep nested PlanWindow chain for O(D) sql_render ucols regression checks.
+(def- sr-bigo-nest-win ((k i64) (cur dw.plan/DwPlan)) -> dw.plan/DwPlan
+  (if (fx<= k 0) cur
+    (let ((ws (pvec-push (pvec-empty)
+                (dw.plan/make-dwwinspec (dw.plan/WinRowNumber) -1 (pvec-empty)
+                                        (pvec-push (pvec-empty) (dw.plan/make-dwsortkey 0 nil nil))
+                                        -1 0 1 (dw.schema/DwValNull) (cat "w" (str k))))))
+      (sr-bigo-nest-win (fx- k 1) (dw.plan/PlanWindow cur ws)))))
+
+;; Build a k-deep nested PlanSort chain for O(D) sql_render ucols regression checks.
+(def- sr-bigo-nest-sort ((k i64) (cur dw.plan/DwPlan) (sk (pvec dw.plan/DwSortKey))) -> dw.plan/DwPlan
+  (if (fx<= k 0) cur (sr-bigo-nest-sort (fx- k 1) (dw.plan/PlanSort cur sk) sk)))
+
+;; Time one dw-render-query call in nanoseconds (returns -1 on render error).
+(def- sr-bigo-time-ns ((tabs (map str dw.column/DwTable)) (pl dw.plan/DwPlan)) -> i64 !io
+  (let* ((t0 (sys-time-ns))
+         (r (dw.sql_render/dw-render-query (dw.sql_render/DialectPostgres) tabs pl))
+         (dt (fx- (sys-time-ns) t0)))
+    (match r
+      ((result/Ok rs) (if (fx> (len (dw.sql_render/renderedsql-sql rs)) 0) dt -1))
+      ((result/Err _) -1))))
+
+;; Build a synthetic single-table catalog with nc columns for sql_render Big-O scaling tests.
+(def- sr-bigo-tabs ((nc i64) (dup bool)) -> (map str dw.column/DwTable)
+  (map-put (make-map) "t"
+           (dw.column/dw-table-from-stripes
+             (dw.schema/make-dwschema "t" (sr-bigo-cols 0 nc dup (pvec-empty)) (pvec-empty) 0)
+             (pvec-empty))))
+
+;; Verify aql_session render-sql preserves schema on unsat WHERE and sql_render scales linearly (O(D), O(C)).
+(def- audit-sql-render-bigo-and-session-ok () -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((sc-o (match (dw.schema/dw-make-schema "orders"
+                        (dw.schema/dw-pvec-from-list (list (dw.schema/make-dwcoldef "id" (dw.schema/DwI64) nil)
+                                                           (dw.schema/make-dwcoldef "amt" (dw.schema/DwF64) t)))
+                        (pvec-empty))
+                 ((result/Ok x) x) ((result/Err _) (error "orders sc"))))
+         (sess0 (dw.aql_session/dw-aql-session-put-table
+                  (dw.aql_session/dw-aql-session-new 1)
+                  "orders" (dw.column/dw-table-from-stripes sc-o (pvec-empty))))
+         (sess-ok
+           (match (dw.aql_session/dw-aql-session-exec sess0
+                    "(render-sql :postgres (query :from orders :where (= 1 2) :select ((as (sum amt) total))))")
+             ((result/Ok pr)
+              (let ((rows (dw.aql/dwaqlresult-rows (cdr pr))))
+                (and (not (null rows))
+                     (match (pvec-ref (car rows) 0)
+                       ((dw.schema/DwValStr sql)
+                        (equal sql "SELECT SUM(amt) AS total FROM (SELECT id, amt FROM orders WHERE ($1 = $2)) AS _a"))
+                       (_ nil)))))
+             ((result/Err _) nil)))
+         (t4 (sr-bigo-tabs 4 nil))
+         (t1024 (sr-bigo-tabs 1024 nil))
+         (td125 (sr-bigo-tabs 125 t))
+         (td1000 (sr-bigo-tabs 1000 t))
+         (sc0 (dw.plan/PlanScan "t" (pvec-empty) nil))
+         (sk0 (pvec-push (pvec-empty) (dw.plan/make-dwsortkey 0 nil nil)))
+         (k0 (pvec-push (pvec-empty) 0))
+         (tw-sm (sr-bigo-time-ns t4 (sr-bigo-nest-win 256 sc0)))
+         (tw-bg (sr-bigo-time-ns t4 (sr-bigo-nest-win 2048 sc0)))
+         (ts-sm (sr-bigo-time-ns t4 (sr-bigo-nest-sort 128 sc0 sk0)))
+         (ts-nar (sr-bigo-time-ns t4 (sr-bigo-nest-sort 8192 sc0 sk0)))
+         (ts-wid (sr-bigo-time-ns t1024 (sr-bigo-nest-sort 4096 sc0 sk0)))
+         (tj-sm (sr-bigo-time-ns td125 (dw.plan/PlanHashJoin (dw.plan/JoinInner) sc0 sc0 k0 k0 nil t)))
+         (tj-bg (sr-bigo-time-ns td1000 (dw.plan/PlanHashJoin (dw.plan/JoinInner) sc0 sc0 k0 k0 nil t)))
+         (win-lin (and (fx>= tw-sm 0) (fx>= tw-bg 0)
+                       (fx<= tw-bg (if (fx> (fx* tw-sm 28) 60000000) (fx* tw-sm 28) 60000000))))
+         (sort-dep-lin (and (fx>= ts-sm 0) (fx>= ts-nar 0)
+                            (fx<= ts-nar (if (fx> (fx* ts-sm 180) 35000000) (fx* ts-sm 180) 35000000))))
+         (sort-lin (and sort-dep-lin (fx>= ts-wid 0)
+                        (fx<= ts-wid (if (fx> (fx* ts-nar 10) 25000000) (fx* ts-nar 10) 25000000))))
+         (join-lin (and (fx>= tj-sm 0) (fx>= tj-bg 0)
+                        (fx<= tj-bg (if (fx> (fx* tj-sm 28) 60000000) (fx* tj-sm 28) 60000000)))))
+    (and sess-ok win-lin sort-lin join-lin)))
+
 ;; Suite 34: Scan/zone-map/join/Arrow/optimizer/window adversarial hardening regressions.
-(def- test-audit-exec-codec-hardening () -> i64 (!io !actors)
+(def- test-audit-exec-codec-hardening () -> i64 (!io !fs !fs-ro !actors !try)
   (check "audit-exec-codec-hardening"
          (and (audit-scan-zone-ok) (audit-join-arrow-ok) (audit-like-agg-dec-ok)
               (audit-opt-win-stack-ok) (audit-wasm-stack-and-snappy-bomb-ok) (audit-d2q1-and-fj-ok)
-              (audit-dec64-join-agg-ok) (audit-cte-dec64-and-proj-oob-ok))))
+              (audit-dec64-join-agg-ok) (audit-cte-dec64-and-proj-oob-ok)
+              (audit-sql-render-bigo-and-session-ok))))
 
 ;; Execute all 34 DW test suites using a single per-run temporary root directory.
 (def- run-all-suites ((tmp-root str)) -> i64 (!io !fs !fs-ro !actors !exec !try)
