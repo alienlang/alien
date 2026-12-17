@@ -2787,287 +2787,310 @@
     (list (amev-rec 1 0 0 1 32 6240 13504 944 544 1 "")
           (amev-rec 13 0 0 1 0 0 0 0 0 1 ""))))
 
+;; Run core 4/5-engine parity checks (w1..w5, alienpic, edge_traps, screen_quar, audit_regress, lazy_flex).
+(def- run-parity-core-suite ((work-dir str) (oracle-ambc str) (swiftc str) (kotlinc str)
+                             (java-bin str) (jar-bin str) (arm64-runner (? (pair str str)))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((_ (check-jdk21-version java-bin))
+         (mount-only (atsc-script (list (atsc-step (std-mount-amev) nil))))
+         ;; W3 lazy10k: root lazy-list has wireId=1, listId=42, scroll handlerId=10, initial scrollGen=0!
+         (w3-script (atsc-script
+                      (list (atsc-step (std-mount-amev) (list (cons 42 (list 0 1 50 9999))))
+                            (atsc-step (amev-packet 0 1 1 (list (amev-rec 6 1 10 2 3200 0 0 1 0 1 "")))
+                                       (list (cons 42 (list 0 1 5 6 7)))))))
+         (ap-script (atsc-script
+                      (list (atsc-step (std-mount-amev) (list (cons 1 (list 0 1 2))))
+                            (atsc-step (amev-packet 0 1 1 (list (amev-rec 19 0 0 2 4 0 0 1 0 0 "")))
+                                       (list (cons 1 (list 0 1))))
+                            (atsc-step (amev-packet 0 1 2 (list (amev-rec 19 0 0 3 3 0 0 99 0 0 "")))
+                                       nil))))
+         ;; Tap wire_ids 2..9 on edge_traps (vstack=1, buttons=2..9)
+         (traps-script
+           (atsc-script
+             (list (atsc-step (std-mount-amev) nil)
+                   (atsc-step (amev-packet 0 1 1 (list (amev-rec 2 2 1 2 0 0 0 1 0 0 ""))) nil)
+                   (atsc-step (amev-packet 0 1 2 (list (amev-rec 2 3 2 3 0 0 0 1 0 0 ""))) nil)
+                   (atsc-step (amev-packet 0 1 2 (list (amev-rec 2 4 3 4 0 0 0 1 0 0 ""))) nil)
+                   (atsc-step (amev-packet 0 1 2 (list (amev-rec 2 5 4 5 0 0 0 1 0 0 ""))) nil)
+                   (atsc-step (amev-packet 0 1 2 (list (amev-rec 2 6 5 6 0 0 0 1 0 0 ""))) nil)
+                   (atsc-step (amev-packet 0 1 2 (list (amev-rec 2 7 6 7 0 0 0 1 0 0 ""))) nil)
+                   (atsc-step (amev-packet 0 1 2 (list (amev-rec 2 8 7 8 0 0 0 1 0 0 ""))) nil)
+                   (atsc-step (amev-packet 0 1 2 (list (amev-rec 2 9 8 9 0 0 0 1 0 0 ""))) nil)
+                   (atsc-step (amev-packet 0 1 2 (list (amev-rec 2 2 1 10 0 0 0 1 0 0 ""))) nil))))
+         ;; Mount -> Tap button(wid=1,h=1) reordering screens & issuing Timer id=1 ->
+         ;; Quarantine async retire Timer id=1 (arg1=1, arg3=codeEpoch=1) with stale stamps (ve=999, fs=999) ->
+         ;; NAV_POP depth 0 on current epoch (frame_seq stays 2 after quarantine)!
+         (sq-script
+           (atsc-script
+             (list (atsc-step (std-mount-amev) nil)
+                   (atsc-step (amev-packet 0 1 1 (list (amev-rec 2 1 1 2 0 0 0 1 0 0 ""))) nil)
+                   (atsc-step (amev-packet 2 999 999 (list (amev-rec 8 0 0 3 0 1 0 1 0 0 ""))) nil)
+                   (atsc-step (amev-packet 0 1 2 (list (amev-rec 7 0 0 4 0 0 0 1 0 0 ""))) nil))))
+         ;; Differential audit probe script covering s1..s9, stale NAV_POP, REFRESH on non-scroll,
+         ;; valEq order + VNode ref, empty EFFECT_RESULT, same-batch timer, and batch effect cap (-19).
+         ;; Wire IDs in edge_audit_regress: 1=vstack, 2=textfield(h=10), 3=btn(h=1), 4=btn(h=2), 5=btn(h=3), 6=btn(h=4), 7=text
+         (audit-script
+           (atsc-script
+             (list (atsc-step (std-mount-amev) nil)
+                   ;; s1+s8+s9: TEXT_CHANGE rev=2 "Ta", odd rev=3 (dropped), rev=4 "Tb", rev=6 "" (empty string)
+                   (atsc-step (amev-packet 0 1 1 (list (amev-rec 4 2 10 2 0 2 0 1 0 0 "Ta")
+                                                       (amev-rec 4 2 10 3 0 3 0 1 0 0 "Odd")
+                                                       (amev-rec 4 2 10 4 0 4 0 1 0 0 "Tb"))) nil)
+                   (atsc-step (amev-packet 0 1 2 (list (amev-rec 4 2 10 5 0 6 0 1 0 0 ""))) nil)
+                   ;; s3: tap btn(wid=3,h=1) issuing timer #1 + TIMER(1) in SAME batch (timer dropped!)
+                   (atsc-step (amev-packet 0 1 3 (list (amev-rec 2 3 1 6 0 0 0 1 0 0 "")
+                                                       (amev-rec 8 0 0 6 0 1 0 1 0 0 ""))) nil)
+                   ;; s2: tap btn(wid=4,h=2) issuing storage #2, then next turn EFFECT_RESULT(2) with empty "" payload
+                   (atsc-step (amev-packet 0 1 4 (list (amev-rec 2 4 2 7 0 0 0 1 0 0 ""))) nil)
+                   (atsc-step (amev-packet 0 1 5 (list (amev-rec 9 0 0 8 0 2 0 1 0 0 ""))) nil)
+                   ;; s5+s6: tap btn(wid=6,h=4) testing valEq forward index order + VNode ref equality
+                   (atsc-step (amev-packet 0 1 6 (list (amev-rec 2 6 4 9 0 0 0 1 0 0 ""))) nil)
+                   ;; s7 + stale NAV_POP + REFRESH on non-scroll (all dropped -> no state change)
+                   (atsc-step (amev-packet 0 1 7 (list (amev-rec 2 6 4 10 0 0 0 99 0 0 "")
+                                                       (amev-rec 7 0 0 10 0 0 0 99 0 0 "")
+                                                       (amev-rec 12 3 1 10 1024 0 0 1 0 0 ""))) nil)
+                   ;; s4: two taps on btn(wid=5,h=3) emitting 200+200=400 AM_EFF_LOG effects in ONE batch -> -19!
+                   (atsc-step (amev-packet 0 1 8 (list (amev-rec 2 5 3 11 0 0 0 1 0 0 "")
+                                                       (amev-rec 2 5 3 11 0 0 0 1 0 0 ""))) nil)
+                   ;; post-failure rollback verification: subsequent accepted tap on btn(wid=7,h=5) uses frame_seq=8!
+                   (atsc-step (amev-packet 0 1 8 (list (amev-rec 2 7 5 12 0 0 0 1 0 0 ""))) nil))))
+         ;; Edge lazy/flex/viewport/recovery/jump/pre-mount-migrate parity script!
+         ;; Wire IDs on mount (VStack=1, btnJump=2, lazyList=3(listId=7), row0..row9=4..13, trailingText=14):
+         ;; Turn 0: pre-mount MIGRATE_AMST -> -1
+         ;; Turn 1: mount with kbBot=4000 > safeBot=544 (max(safeBot,kbBot)!)
+         ;; Turn 2: standalone VIEWPORT gen=1 scale=32 w=6256 -> 0
+         ;; Turn 3: standalone VIEWPORT gen=1 scale=48 w=6256 -> -15
+         ;; Turn 4: SCROLL on lazyList(wid=3,hid=10,arg4=scrollGen=0,offset=3200,aux=1) -> 0
+         ;; Turn 5: stale header (ve=99,fs=99) recovery preserving scrollY=3200, resetting scrollGen=0, bumping ve->2 fs->1!
+         ;; Turn 6: duplicate stale header (ve=99,fs=99) damped -> 0
+         ;; Turn 7: tap btnJump(wid=2,hid=20,ve=2,fs=1) triggering programmatic LazyList jump to 8000!
+         (lazy-flex-script
+           (atsc-script
+             (list (atsc-migrate "PRE_MOUNT_REJECT" nil)
+                   (atsc-step (amev-packet 0 0 0
+                                (list (amev-rec 1 0 0 1 32 6240 13504 944 544 1 "")
+                                      (amev-rec 13 0 0 1 0 0 0 4000 0 1 ""))) nil)
+                   (atsc-step (amev-packet 0 1 1 (list (amev-rec 1 0 0 2 32 6256 13504 944 544 1 ""))) nil)
+                   (atsc-step (amev-packet 0 1 2 (list (amev-rec 1 0 0 3 48 6256 13504 944 544 1 ""))) nil)
+                   (atsc-step (amev-packet 0 1 2 (list (amev-rec 6 3 10 4 3200 0 0 1 0 1 ""))) nil)
+                   (atsc-step (amev-packet 0 99 99 (list (amev-rec 2 2 20 5 0 0 0 1 0 0 ""))) nil)
+                   (atsc-step (amev-packet 0 99 99 (list (amev-rec 2 2 20 6 0 0 0 1 0 0 ""))) nil)
+                   (atsc-step (amev-packet 0 2 1 (list (amev-rec 2 2 20 7 0 0 0 2 0 0 ""))) nil)))))
+    (check-app-parity "w1_flex500" "W1Flex500" (read-file "bench/touch/workloads/w1_flex500.aln")
+                      mount-only 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
+    (check-app-parity "w2_diff1k" "W2Diff1k" (read-file "bench/touch/workloads/w2_diff1k.aln")
+                      mount-only 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
+    (check-app-parity "w3_lazy10k" "W3Lazy10k" (read-file "bench/touch/workloads/w3_lazy10k.aln")
+                      w3-script 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
+    (check-app-parity "w4_bump10k" "W4Bump10k" (read-file "bench/touch/workloads/w4_bump10k.aln")
+                      mount-only 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
+    (check-app-parity "w5_chat60" "W5Chat60" (read-file "bench/touch/workloads/w5_chat60.aln")
+                      mount-only 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
+    (check-app-parity "alienpic" "AlienPic" (read-file "examples/alienpic/alienpic.aln")
+                      ap-script 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
+    (check-app-parity "edge_traps" "EdgeTraps" (edge-traps-src)
+                      traps-script 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
+    (check-app-parity "edge_screen_quar" "EdgeScreenQuar" (edge-screen-quar-src)
+                      sq-script 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
+    (check-app-parity "edge_audit_regress" "EdgeAuditRegress" (edge-audit-regress-src)
+                      audit-script 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
+    (assert-turn-status (cat work-dir "/edge_audit_regress/c11.atob") 6 0 "edge_audit_regress valEq")
+    (assert-turn-status (cat work-dir "/edge_audit_regress/c11.atob") 8 -19 "edge_audit_regress cap-400")
+    (assert-turn-status (cat work-dir "/edge_audit_regress/c11.atob") 9 0 "edge_audit_regress post-cap rollback")
+    (check-app-parity "edge_lazy_flex" "EdgeLazyFlex" (edge-lazy-flex-src)
+                      lazy-flex-script 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
+    (assert-turn-status (cat work-dir "/edge_lazy_flex/c11.atob") 0 -1 "edge_lazy_flex pre-mount migrate")
+    (assert-turn-status (cat work-dir "/edge_lazy_flex/c11.atob") 2 0 "edge_lazy_flex same-gen vp resize")
+    (assert-turn-status (cat work-dir "/edge_lazy_flex/c11.atob") 3 -15 "edge_lazy_flex same-gen scale fail")
+    (assert-turn-status (cat work-dir "/edge_lazy_flex/c11.atob") 4 0 "edge_lazy_flex scroll arg4=0")
+    (assert-turn-status (cat work-dir "/edge_lazy_flex/c11.atob") 7 0 "edge_lazy_flex post-recovery jump")
+    0))
+
+;; Run extended 4/5-engine parity checks (sheet/wrap, lazy arena order, row fuel, sv jump, migration, overflow, stress).
+(def- run-parity-ext-suite ((work-dir str) (oracle-ambc str) (swiftc str) (kotlinc str)
+                            (java-bin str) (jar-bin str) (arm64-runner (? (pair str str)))) -> i64 (!io !fs !fs-ro !exec)
+  (let ((mount-only (atsc-script (list (atsc-step (std-mount-amev) nil)))))
+    ;; Layout parity: AM_PROP_FONT_SIZE_Q4=3 + wrapped HStack + wrapped explicit-height VStack
+    ;; + presented Sheet (profile=2 UI_V1 AND profile=1 WAVE3_V1), + live taps on Tail1 & Tail2!
+    (let ((swf-ui-script
+            (atsc-script
+              (list (atsc-step (amev-packet 0 0 0
+                                 (list (amev-rec 1 0 0 1 32 6240 13504 944 544 1 "")
+                                       (amev-rec 13 0 0 1 0 0 0 4000 0 1 ""))) nil)
+                    (atsc-step (amev-packet 0 1 1
+                                 (list (amev-rec 2 25 77 2 0 0 0 1 0 0 "")
+                                       (amev-rec 2 46 77 2 0 0 0 1 0 0 ""))) nil))))
+          (swf-w3-script
+            (atsc-script
+              (list (atsc-step (amev-packet 0 0 0
+                                 (list (amev-rec 1 0 0 1 32 6240 13504 944 544 1 "")
+                                       (amev-rec 13 0 0 1 0 0 0 4000 0 1 ""))) nil)
+                    (atsc-step (amev-packet 0 1 1
+                                 (list (amev-rec 2 25 77 2 0 0 0 1 0 0 "")
+                                       (amev-rec 2 41 77 2 0 0 0 1 0 0 ""))) nil)))))
+      (check-app-parity "edge_sheet_wrap_ui" "EdgeSwfUi" (edge-sheet-wrap-font-src)
+                        swf-ui-script 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
+      (check-app-parity "edge_sheet_wrap_w3" "EdgeSwfW3" (edge-sheet-wrap-font-src)
+                        swf-w3-script 1 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner))
+    ;; C-arena list-processing order parity: dual-failing lists must return -1 (NOT -11) across all engines!
+    (let ((ao-script
+            (atsc-script
+              (list (atsc-step (std-mount-amev) nil)
+                    (atsc-step (amev-packet 0 1 1 (list (amev-rec 2 1 1 2 0 0 0 1 0 0 ""))) nil)))))
+      (check-app-parity "edge_lazy_arena_order" "EdgeLazyAo" (edge-lazy-arena-order-src)
+                        ao-script 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
+      (assert-turn-status (cat work-dir "/edge_lazy_arena_order/c11.atob") 1 -1 "edge_lazy_arena_order must return -1"))
+    (let ((row-fuel-script
+            (atsc-script
+              (list (atsc-step (std-mount-amev) nil)
+                    (atsc-step (amev-packet 0 1 1 (list (amev-rec 2 2 1 2 0 0 0 1 0 0 ""))) nil)))))
+      (check-app-parity "edge_row_fuel" "EdgeRowFuel" (edge-row-fuel-src)
+                        row-fuel-script 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
+      (assert-turn-status (cat work-dir "/edge_row_fuel/c11.atob") 1 -5 "edge_row_fuel shared-ctx -5"))
+    ;; ScrollView (kind=8) committed scrollY, maxScroll, and jumpSeq parity + direct metadata assertions!
+    (let ((sv-jmp-script
+            (atsc-script
+              (list (atsc-step (std-mount-amev) nil)
+                    (atsc-step (amev-packet 0 1 1 (list (amev-rec 2 2 1 2 0 0 0 1 0 0 ""))) nil)
+                    (atsc-step (amev-packet 0 1 2 (list (amev-rec 2 2 1 3 0 0 0 1 0 0 ""))) nil)))))
+      (check-app-parity "edge_sv_jump" "EdgeSvJump" (edge-sv-jump-src)
+                        sv-jmp-script 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
+      (let ((sv-atob (cat work-dir "/edge_sv_jump/c11.atob")))
+        (assert-turn-status sv-atob 1 0 "edge_sv_jump tap1")
+        (assert-turn-status sv-atob 2 0 "edge_sv_jump tap2")
+        (assert-atob-sv-committed sv-atob 0 0 9600 0 "edge_sv_jump turn0")
+        (assert-atob-sv-committed sv-atob 1 1600 9600 1 "edge_sv_jump turn1")
+        (assert-atob-sv-committed sv-atob 2 9600 9600 2 "edge_sv_jump turn2")))
+    ;; Cross-schema AMST migration + same-schema AMST migration + invalid AMST atomic rollback across all engines!
+    (check-app-parity "edge_migrate_v1" "EdgeMigV1" (edge-migrate-v1-src)
+                      mount-only 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
+    (check-app-parity "edge_migrate_seed" "EdgeMigSeed" (edge-migrate-src)
+                      mount-only 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
+    (let* ((v1-amst (extract-turn0-amst (cat work-dir "/edge_migrate_v1/c11.atob")))
+           (v2-amst (extract-turn0-amst (cat work-dir "/edge_migrate_seed/c11.atob")))
+           (mig-script
+             (atsc-script
+               (list (atsc-step (std-mount-amev) nil)
+                     (atsc-step (amev-packet 0 1 1 (list (amev-rec 2 1 1 2 0 0 0 1 0 0 ""))) nil)
+                     (atsc-migrate v2-amst nil)
+                     (atsc-migrate v1-amst nil)
+                     (atsc-migrate "CORRUPT_AMST_BYTES" nil)))))
+      (check-app-parity "edge_migrate" "EdgeMigrate" (edge-migrate-src)
+                        mig-script 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner))
+    ;; Committed ScrollView & LazyList scroll preservation across FULL_RESET and MIGRATE_AMST!
+    (check-app-parity "edge_rm_scroll_seed" "EdgeRmSeed" (edge-reset-mig-scroll-src)
+                      mount-only 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
+    (let* ((rm-amst (extract-turn0-amst (cat work-dir "/edge_rm_scroll_seed/c11.atob")))
+           (rm-script
+             (atsc-script
+               (list (atsc-step (std-mount-amev) nil)
+                     (atsc-step (amev-packet 0 1 1
+                                  (list (amev-rec 6 3 10 2 3200 0 0 1 0 1 "")
+                                        (amev-rec 6 5 11 2 4800 0 0 1 0 1 ""))) nil)
+                     (atsc-step (amev-packet 1 1 2 (list (amev-rec 2 2 1 3 0 0 0 1 0 0 ""))) nil)
+                     (atsc-migrate rm-amst nil)))))
+      (check-app-parity "edge_reset_mig_scroll" "EdgeRmScr" (edge-reset-mig-scroll-src)
+                        rm-script 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
+      (let ((rm-atob (cat work-dir "/edge_reset_mig_scroll/c11.atob")))
+        (assert-turn-status rm-atob 1 0 "edge_rm_scroll scroll turn")
+        (assert-turn-status rm-atob 2 0 "edge_rm_scroll full-reset turn")
+        (assert-turn-status rm-atob 3 0 "edge_rm_scroll migrate turn")
+        (assert-atob-sv-committed rm-atob 1 3200 8000 0 "edge_rm_scroll sv turn1")
+        (assert-atob-sv-committed rm-atob 2 3200 8000 0 "edge_rm_scroll sv preserved on FULL_RESET")
+        (assert-atob-sv-committed rm-atob 3 3200 8000 0 "edge_rm_scroll sv preserved on MIGRATE_AMST")
+        (assert-atob-scroll-committed rm-atob 1 9 4800 16000 0 "edge_rm_scroll lazy turn1")
+        (assert-atob-scroll-committed rm-atob 2 9 4800 16000 0 "edge_rm_scroll lazy preserved on FULL_RESET")
+        (assert-atob-scroll-committed rm-atob 3 9 4800 16000 0 "edge_rm_scroll lazy preserved on MIGRATE_AMST")))
+    ;; C layout overflow parity across ScrollView, VStack, wrapped HStack, and wrapped VStack (limit & limit+1)!
+    (let ((ov-script
+            (atsc-script
+              (list (atsc-step (std-mount-amev) nil)
+                    (atsc-step (amev-packet 0 1 1 (list (amev-rec 2 2 2 2 0 0 0 1 0 0 ""))) nil)
+                    (atsc-step (amev-packet 0 1 1 (list (amev-rec 2 3 3 3 0 0 0 1 0 0 ""))) nil)
+                    (atsc-step (amev-packet 0 1 2 (list (amev-rec 2 4 4 4 0 0 0 1 0 0 ""))) nil)
+                    (atsc-step (amev-packet 0 1 2 (list (amev-rec 2 5 5 5 0 0 0 1 0 0 ""))) nil)
+                    (atsc-step (amev-packet 0 1 3 (list (amev-rec 2 6 6 6 0 0 0 1 0 0 ""))) nil)
+                    (atsc-step (amev-packet 0 1 3 (list (amev-rec 2 7 7 7 0 0 0 1 0 0 ""))) nil)
+                    (atsc-step (amev-packet 0 1 4 (list (amev-rec 2 8 8 8 0 0 0 1 0 0 ""))) nil)))))
+      (check-app-parity "edge_layout_overflow" "EdgeLayOv" (edge-layout-overflow-src)
+                        ov-script 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
+      (let ((ov-atob (cat work-dir "/edge_layout_overflow/c11.atob")))
+        (assert-turn-status ov-atob 0 0 "edge_layout_overflow ScrollView exact physical cap OK")
+        (assert-turn-status ov-atob 1 -2 "edge_layout_overflow ScrollView cap+1 ERR_OVERFLOW")
+        (assert-turn-status ov-atob 2 0 "edge_layout_overflow VStack Q4_COORD_MAX OK")
+        (assert-turn-status ov-atob 3 -2 "edge_layout_overflow VStack Q4_COORD_MAX+1 ERR_OVERFLOW")
+        (assert-turn-status ov-atob 4 0 "edge_layout_overflow wrapped HStack Q4_COORD_MAX OK")
+        (assert-turn-status ov-atob 5 -2 "edge_layout_overflow wrapped HStack Q4_COORD_MAX+1 ERR_OVERFLOW")
+        (assert-turn-status ov-atob 6 0 "edge_layout_overflow wrapped VStack Q4_COORD_MAX OK")
+        (assert-turn-status ov-atob 7 -2 "edge_layout_overflow wrapped VStack Q4_COORD_MAX+1 ERR_OVERFLOW")))
+    ;; 65-row capped sample list followed by a 2nd list + unknown ATSC op=99 alignment across all 4 engines!
+    (let ((cap-unk-script
+            (atsc-script
+              (list (atsc-step (std-mount-amev) (list (cons 42 (iota-list 0 65 nil)) (cons 42 (list 7))))
+                    (cat (bytes-byte 99) (enc-u32 0) (enc-u32 0))))))
+      (check-app-parity "edge_atsc_cap_unk" "EdgeAtscCap" (read-file "bench/touch/workloads/w3_lazy10k.aln")
+                        cap-unk-script 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
+      (assert-turn-status (cat work-dir "/edge_atsc_cap_unk/c11.atob") 0 0 "edge_atsc_cap_unk mount+65row")
+      (assert-turn-status (cat work-dir "/edge_atsc_cap_unk/c11.atob") 1 -1 "edge_atsc_cap_unk unknown op=99"))
+    (check-multi-unit work-dir swiftc kotlinc)
+    (check-kotlin-wide-struct work-dir kotlinc java-bin)
+    (check-hostile-codegen-hardening work-dir swiftc kotlinc java-bin)
+    (check-audit-stress work-dir swiftc kotlinc java-bin)
+    (check-ui-store-regressions work-dir swiftc kotlinc java-bin jar-bin)
+    (check-dead-runtime-shaking work-dir swiftc kotlinc java-bin)
+    0))
+
 ;; Main entrypoint: expects optional scratch directory argument.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
   (let* ((args (cdr (sys-argv)))
-         (work-dir (if (null args) "/tmp/touch_native_parity_work" (car args)))
-         (_ (run-ok (list "rm" "-rf" work-dir) "clean stale work-dir"))
-         (_ (run-ok (list "mkdir" "-p" work-dir) "mkdir work-dir"))
-         (oracle-ambc (cat work-dir "/oracle_ambc"))
-         (_ (run-ok (append (list "cc" "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
-                                  "-Iext/touch/core" "-DAM_ORACLE_MODE_AMBC"
-                                  "tests/touch/test_native_codegen_oracle.c")
-                            (append (oracle-core-srcs) (list "-o" oracle-ambc)))
-                    "compile AMBC oracle"))
-         (_ (check-constants oracle-ambc))
-         (_ (check-admission-gates))
-         ;; Reject v1, 2^61+3, 2^63+3, and corrupt turn_count via the REAL shared nc/extract-atob-v2 path!
-         (_ (need (not (atob-extract-ok? (bytes-concat (list "ATOB" (enc-u16 1) (bytes-byte 2) (enc-u32 1) (enc-u32 3) (enc-u32 0) "abc")) 2 1))
-                  "ATOB v1 envelope must be rejected"))
-         (_ (need (not (atob-extract-ok? (bytes-concat (list "ATOB" (enc-u16 2) (bytes-byte 2) (enc-u32 1) (enc-u32 3) (enc-u32 536870912) "abc")) 2 1))
-                  "ATOB v2 2^61+3 high-bit payload_len must be rejected"))
-         (_ (need (not (atob-extract-ok? (bytes-concat (list "ATOB" (enc-u16 2) (bytes-byte 2) (enc-u32 1) (enc-u32 3) (enc-u32 2147483648) "abc")) 2 1))
-                  "ATOB v2 2^63+3 high-bit payload_len must be rejected"))
-         (_ (need (not (atob-extract-ok? (bytes-concat (list "ATOB" (enc-u16 2) (bytes-byte 2) (enc-u32 9999) (enc-u32 3) (enc-u32 0) "abc")) 2 1))
-                  "ATOB v2 corrupt turn_count=9999 must be rejected"))
-         (_ (need (atob-extract-ok? (bytes-concat (list "ATOB" (enc-u16 2) (bytes-byte 2) (enc-u32 1) (enc-u32 3) (enc-u32 0) "abc")) 2 1)
-                  "valid ATOB v2 envelope must pass"))
-         (_ (check-bytecode-gate-selftest))
-         (_ (check-determinism))
-         (_ (check-eject-security work-dir))
-         (swiftc (find-swiftc))
-         (kotlinc (find-kotlinc))
-         (java-bin (find-jdk-tool "java"))
-         (jar-bin (find-jdk-tool "jar"))
-         (arm64-runner (find-arm64-runner work-dir)))
-    (if (null arm64-runner)
-      (print "[SKIP] 5th engine (ARM64 AOT): Linux aarch64 host or working static (aarch64-linux-gnu-gcc + qemu-aarch64) not available")
-      (print (cat "[INFO] 5th engine (ARM64 AOT) enabled via " (car arm64-runner))))
-    (if (or (null swiftc) (null kotlinc) (null java-bin) (null jar-bin))
+         (raw-arg (if (null args) nil (car args)))
+         (resolved (sh/resolve-scratch-dir raw-arg "touch_native_parity_work")))
+    (if (null resolved)
       (progn
-        (print "[SKIP] native codegen 4/5-engine parity: swiftc/kotlinc/jdk21 not all available")
-        0)
-      (let* ((_ (check-jdk21-version java-bin))
-             (mount-only (atsc-script (list (atsc-step (std-mount-amev) nil))))
-             ;; W3 lazy10k: root lazy-list has wireId=1, listId=42, scroll handlerId=10, initial scrollGen=0!
-             (w3-script (atsc-script
-                          (list (atsc-step (std-mount-amev) (list (cons 42 (list 0 1 50 9999))))
-                                (atsc-step (amev-packet 0 1 1 (list (amev-rec 6 1 10 2 3200 0 0 1 0 1 "")))
-                                           (list (cons 42 (list 0 1 5 6 7)))))))
-             (ap-script (atsc-script
-                          (list (atsc-step (std-mount-amev) (list (cons 1 (list 0 1 2))))
-                                (atsc-step (amev-packet 0 1 1 (list (amev-rec 19 0 0 2 4 0 0 1 0 0 "")))
-                                           (list (cons 1 (list 0 1))))
-                                (atsc-step (amev-packet 0 1 2 (list (amev-rec 19 0 0 3 3 0 0 99 0 0 "")))
-                                           nil))))
-             ;; Tap wire_ids 2..9 on edge_traps (vstack=1, buttons=2..9)
-             (traps-script
-               (atsc-script
-                 (list (atsc-step (std-mount-amev) nil)
-                       (atsc-step (amev-packet 0 1 1 (list (amev-rec 2 2 1 2 0 0 0 1 0 0 ""))) nil)
-                       (atsc-step (amev-packet 0 1 2 (list (amev-rec 2 3 2 3 0 0 0 1 0 0 ""))) nil)
-                       (atsc-step (amev-packet 0 1 2 (list (amev-rec 2 4 3 4 0 0 0 1 0 0 ""))) nil)
-                       (atsc-step (amev-packet 0 1 2 (list (amev-rec 2 5 4 5 0 0 0 1 0 0 ""))) nil)
-                       (atsc-step (amev-packet 0 1 2 (list (amev-rec 2 6 5 6 0 0 0 1 0 0 ""))) nil)
-                       (atsc-step (amev-packet 0 1 2 (list (amev-rec 2 7 6 7 0 0 0 1 0 0 ""))) nil)
-                       (atsc-step (amev-packet 0 1 2 (list (amev-rec 2 8 7 8 0 0 0 1 0 0 ""))) nil)
-                       (atsc-step (amev-packet 0 1 2 (list (amev-rec 2 9 8 9 0 0 0 1 0 0 ""))) nil)
-                       (atsc-step (amev-packet 0 1 2 (list (amev-rec 2 2 1 10 0 0 0 1 0 0 ""))) nil))))
-             ;; Mount -> Tap button(wid=1,h=1) reordering screens & issuing Timer id=1 ->
-             ;; Quarantine async retire Timer id=1 (arg1=1, arg3=codeEpoch=1) with stale stamps (ve=999, fs=999) ->
-             ;; NAV_POP depth 0 on current epoch (frame_seq stays 2 after quarantine)!
-             (sq-script
-               (atsc-script
-                 (list (atsc-step (std-mount-amev) nil)
-                       (atsc-step (amev-packet 0 1 1 (list (amev-rec 2 1 1 2 0 0 0 1 0 0 ""))) nil)
-                       (atsc-step (amev-packet 2 999 999 (list (amev-rec 8 0 0 3 0 1 0 1 0 0 ""))) nil)
-                       (atsc-step (amev-packet 0 1 2 (list (amev-rec 7 0 0 4 0 0 0 1 0 0 ""))) nil))))
-             ;; Differential audit probe script covering s1..s9, stale NAV_POP, REFRESH on non-scroll,
-             ;; valEq order + VNode ref, empty EFFECT_RESULT, same-batch timer, and batch effect cap (-19).
-             ;; Wire IDs in edge_audit_regress: 1=vstack, 2=textfield(h=10), 3=btn(h=1), 4=btn(h=2), 5=btn(h=3), 6=btn(h=4), 7=text
-             (audit-script
-               (atsc-script
-                 (list (atsc-step (std-mount-amev) nil)
-                       ;; s1+s8+s9: TEXT_CHANGE rev=2 "Ta", odd rev=3 (dropped), rev=4 "Tb", rev=6 "" (empty string)
-                       (atsc-step (amev-packet 0 1 1 (list (amev-rec 4 2 10 2 0 2 0 1 0 0 "Ta")
-                                                           (amev-rec 4 2 10 3 0 3 0 1 0 0 "Odd")
-                                                           (amev-rec 4 2 10 4 0 4 0 1 0 0 "Tb"))) nil)
-                       (atsc-step (amev-packet 0 1 2 (list (amev-rec 4 2 10 5 0 6 0 1 0 0 ""))) nil)
-                       ;; s3: tap btn(wid=3,h=1) issuing timer #1 + TIMER(1) in SAME batch (timer dropped!)
-                       (atsc-step (amev-packet 0 1 3 (list (amev-rec 2 3 1 6 0 0 0 1 0 0 "")
-                                                           (amev-rec 8 0 0 6 0 1 0 1 0 0 ""))) nil)
-                       ;; s2: tap btn(wid=4,h=2) issuing storage #2, then next turn EFFECT_RESULT(2) with empty "" payload
-                       (atsc-step (amev-packet 0 1 4 (list (amev-rec 2 4 2 7 0 0 0 1 0 0 ""))) nil)
-                       (atsc-step (amev-packet 0 1 5 (list (amev-rec 9 0 0 8 0 2 0 1 0 0 ""))) nil)
-                       ;; s5+s6: tap btn(wid=6,h=4) testing valEq forward index order + VNode ref equality
-                       (atsc-step (amev-packet 0 1 6 (list (amev-rec 2 6 4 9 0 0 0 1 0 0 ""))) nil)
-                       ;; s7 + stale NAV_POP + REFRESH on non-scroll (all dropped -> no state change)
-                       (atsc-step (amev-packet 0 1 7 (list (amev-rec 2 6 4 10 0 0 0 99 0 0 "")
-                                                           (amev-rec 7 0 0 10 0 0 0 99 0 0 "")
-                                                           (amev-rec 12 3 1 10 1024 0 0 1 0 0 ""))) nil)
-                       ;; s4: two taps on btn(wid=5,h=3) emitting 200+200=400 AM_EFF_LOG effects in ONE batch -> -19!
-                       (atsc-step (amev-packet 0 1 8 (list (amev-rec 2 5 3 11 0 0 0 1 0 0 "")
-                                                           (amev-rec 2 5 3 11 0 0 0 1 0 0 ""))) nil)
-                       ;; post-failure rollback verification: subsequent accepted tap on btn(wid=7,h=5) uses frame_seq=8!
-                       (atsc-step (amev-packet 0 1 8 (list (amev-rec 2 7 5 12 0 0 0 1 0 0 ""))) nil))))
-             ;; Edge lazy/flex/viewport/recovery/jump/pre-mount-migrate parity script!
-             ;; Wire IDs on mount (VStack=1, btnJump=2, lazyList=3(listId=7), row0..row9=4..13, trailingText=14):
-             ;; Turn 0: pre-mount MIGRATE_AMST -> -1
-             ;; Turn 1: mount with kbBot=4000 > safeBot=544 (max(safeBot,kbBot)!)
-             ;; Turn 2: standalone VIEWPORT gen=1 scale=32 w=6256 -> 0
-             ;; Turn 3: standalone VIEWPORT gen=1 scale=48 w=6256 -> -15
-             ;; Turn 4: SCROLL on lazyList(wid=3,hid=10,arg4=scrollGen=0,offset=3200,aux=1) -> 0
-             ;; Turn 5: stale header (ve=99,fs=99) recovery preserving scrollY=3200, resetting scrollGen=0, bumping ve->2 fs->1!
-             ;; Turn 6: duplicate stale header (ve=99,fs=99) damped -> 0
-             ;; Turn 7: tap btnJump(wid=2,hid=20,ve=2,fs=1) triggering programmatic LazyList jump to 8000!
-             (lazy-flex-script
-               (atsc-script
-                 (list (atsc-migrate "PRE_MOUNT_REJECT" nil)
-                       (atsc-step (amev-packet 0 0 0
-                                    (list (amev-rec 1 0 0 1 32 6240 13504 944 544 1 "")
-                                          (amev-rec 13 0 0 1 0 0 0 4000 0 1 ""))) nil)
-                       (atsc-step (amev-packet 0 1 1 (list (amev-rec 1 0 0 2 32 6256 13504 944 544 1 ""))) nil)
-                       (atsc-step (amev-packet 0 1 2 (list (amev-rec 1 0 0 3 48 6256 13504 944 544 1 ""))) nil)
-                       (atsc-step (amev-packet 0 1 2 (list (amev-rec 6 3 10 4 3200 0 0 1 0 1 ""))) nil)
-                       (atsc-step (amev-packet 0 99 99 (list (amev-rec 2 2 20 5 0 0 0 1 0 0 ""))) nil)
-                       (atsc-step (amev-packet 0 99 99 (list (amev-rec 2 2 20 6 0 0 0 1 0 0 ""))) nil)
-                       (atsc-step (amev-packet 0 2 1 (list (amev-rec 2 2 20 7 0 0 0 2 0 0 ""))) nil)))))
-        (check-app-parity "w1_flex500" "W1Flex500" (read-file "bench/touch/workloads/w1_flex500.aln")
-                          mount-only 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
-        (check-app-parity "w2_diff1k" "W2Diff1k" (read-file "bench/touch/workloads/w2_diff1k.aln")
-                          mount-only 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
-        (check-app-parity "w3_lazy10k" "W3Lazy10k" (read-file "bench/touch/workloads/w3_lazy10k.aln")
-                          w3-script 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
-        (check-app-parity "w4_bump10k" "W4Bump10k" (read-file "bench/touch/workloads/w4_bump10k.aln")
-                          mount-only 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
-        (check-app-parity "w5_chat60" "W5Chat60" (read-file "bench/touch/workloads/w5_chat60.aln")
-                          mount-only 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
-        (check-app-parity "alienpic" "AlienPic" (read-file "examples/alienpic/alienpic.aln")
-                          ap-script 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
-        (check-app-parity "edge_traps" "EdgeTraps" (edge-traps-src)
-                          traps-script 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
-        (check-app-parity "edge_screen_quar" "EdgeScreenQuar" (edge-screen-quar-src)
-                          sq-script 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
-        (check-app-parity "edge_audit_regress" "EdgeAuditRegress" (edge-audit-regress-src)
-                          audit-script 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
-        (assert-turn-status (cat work-dir "/edge_audit_regress/c11.atob") 6 0 "edge_audit_regress valEq")
-        (assert-turn-status (cat work-dir "/edge_audit_regress/c11.atob") 8 -19 "edge_audit_regress cap-400")
-        (assert-turn-status (cat work-dir "/edge_audit_regress/c11.atob") 9 0 "edge_audit_regress post-cap rollback")
-        (check-app-parity "edge_lazy_flex" "EdgeLazyFlex" (edge-lazy-flex-src)
-                          lazy-flex-script 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
-        (assert-turn-status (cat work-dir "/edge_lazy_flex/c11.atob") 0 -1 "edge_lazy_flex pre-mount migrate")
-        (assert-turn-status (cat work-dir "/edge_lazy_flex/c11.atob") 2 0 "edge_lazy_flex same-gen vp resize")
-        (assert-turn-status (cat work-dir "/edge_lazy_flex/c11.atob") 3 -15 "edge_lazy_flex same-gen scale fail")
-        (assert-turn-status (cat work-dir "/edge_lazy_flex/c11.atob") 4 0 "edge_lazy_flex scroll arg4=0")
-        (assert-turn-status (cat work-dir "/edge_lazy_flex/c11.atob") 7 0 "edge_lazy_flex post-recovery jump")
-        ;; Round 3/4 layout parity: AM_PROP_FONT_SIZE_Q4=3 + wrapped HStack + wrapped explicit-height VStack
-        ;; + presented Sheet (profile=2 UI_V1 AND profile=1 WAVE3_V1), + live taps on Tail1 & Tail2!
-        (let ((swf-ui-script
-                (atsc-script
-                  (list (atsc-step (amev-packet 0 0 0
-                                     (list (amev-rec 1 0 0 1 32 6240 13504 944 544 1 "")
-                                           (amev-rec 13 0 0 1 0 0 0 4000 0 1 ""))) nil)
-                        (atsc-step (amev-packet 0 1 1
-                                     (list (amev-rec 2 25 77 2 0 0 0 1 0 0 "")
-                                           (amev-rec 2 46 77 2 0 0 0 1 0 0 ""))) nil))))
-              (swf-w3-script
-                (atsc-script
-                  (list (atsc-step (amev-packet 0 0 0
-                                     (list (amev-rec 1 0 0 1 32 6240 13504 944 544 1 "")
-                                           (amev-rec 13 0 0 1 0 0 0 4000 0 1 ""))) nil)
-                        (atsc-step (amev-packet 0 1 1
-                                     (list (amev-rec 2 25 77 2 0 0 0 1 0 0 "")
-                                           (amev-rec 2 41 77 2 0 0 0 1 0 0 ""))) nil)))))
-          (check-app-parity "edge_sheet_wrap_ui" "EdgeSwfUi" (edge-sheet-wrap-font-src)
-                            swf-ui-script 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
-          (check-app-parity "edge_sheet_wrap_w3" "EdgeSwfW3" (edge-sheet-wrap-font-src)
-                            swf-w3-script 1 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner))
-        ;; Round 4 C-arena list-processing order parity: dual-failing lists must return -1 (NOT -11) across all engines!
-        (let ((ao-script
-                (atsc-script
-                  (list (atsc-step (std-mount-amev) nil)
-                        (atsc-step (amev-packet 0 1 1 (list (amev-rec 2 1 1 2 0 0 0 1 0 0 ""))) nil)))))
-          (check-app-parity "edge_lazy_arena_order" "EdgeLazyAo" (edge-lazy-arena-order-src)
-                            ao-script 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
-          (assert-turn-status (cat work-dir "/edge_lazy_arena_order/c11.atob") 1 -1 "edge_lazy_arena_order must return -1"))
-        (let ((row-fuel-script
-                (atsc-script
-                  (list (atsc-step (std-mount-amev) nil)
-                        (atsc-step (amev-packet 0 1 1 (list (amev-rec 2 2 1 2 0 0 0 1 0 0 ""))) nil)))))
-          (check-app-parity "edge_row_fuel" "EdgeRowFuel" (edge-row-fuel-src)
-                            row-fuel-script 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
-          (assert-turn-status (cat work-dir "/edge_row_fuel/c11.atob") 1 -5 "edge_row_fuel shared-ctx -5"))
-        ;; Round 5/6 ScrollView (kind=8) committed scrollY, maxScroll, and jumpSeq parity + direct metadata assertions!
-        (let ((sv-jmp-script
-                (atsc-script
-                  (list (atsc-step (std-mount-amev) nil)
-                        (atsc-step (amev-packet 0 1 1 (list (amev-rec 2 2 1 2 0 0 0 1 0 0 ""))) nil)
-                        (atsc-step (amev-packet 0 1 2 (list (amev-rec 2 2 1 3 0 0 0 1 0 0 ""))) nil)))))
-          (check-app-parity "edge_sv_jump" "EdgeSvJump" (edge-sv-jump-src)
-                            sv-jmp-script 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
-          (let ((sv-atob (cat work-dir "/edge_sv_jump/c11.atob")))
-            (assert-turn-status sv-atob 1 0 "edge_sv_jump tap1")
-            (assert-turn-status sv-atob 2 0 "edge_sv_jump tap2")
-            (assert-atob-sv-committed sv-atob 0 0 9600 0 "edge_sv_jump turn0")
-            (assert-atob-sv-committed sv-atob 1 1600 9600 1 "edge_sv_jump turn1")
-            (assert-atob-sv-committed sv-atob 2 9600 9600 2 "edge_sv_jump turn2")))
-        ;; Cross-schema AMST migration (v1->v2 invoking migrate(AmstVal, hex) with AmstList as vec!) +
-        ;; same-schema AMST migration + invalid AMST atomic rollback across all engines!
-        (check-app-parity "edge_migrate_v1" "EdgeMigV1" (edge-migrate-v1-src)
-                          mount-only 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
-        (check-app-parity "edge_migrate_seed" "EdgeMigSeed" (edge-migrate-src)
-                          mount-only 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
-        (let* ((v1-amst (extract-turn0-amst (cat work-dir "/edge_migrate_v1/c11.atob")))
-               (v2-amst (extract-turn0-amst (cat work-dir "/edge_migrate_seed/c11.atob")))
-               (mig-script
-                 (atsc-script
-                   (list (atsc-step (std-mount-amev) nil)
-                         (atsc-step (amev-packet 0 1 1 (list (amev-rec 2 1 1 2 0 0 0 1 0 0 ""))) nil)
-                         (atsc-migrate v2-amst nil)
-                         (atsc-migrate v1-amst nil)
-                         (atsc-migrate "CORRUPT_AMST_BYTES" nil)))))
-          (check-app-parity "edge_migrate" "EdgeMigrate" (edge-migrate-src)
-                            mig-script 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner))
-        ;; Round 21 Sol M7: committed ScrollView & LazyList scroll preservation across FULL_RESET and MIGRATE_AMST!
-        (check-app-parity "edge_rm_scroll_seed" "EdgeRmSeed" (edge-reset-mig-scroll-src)
-                          mount-only 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
-        (let* ((rm-amst (extract-turn0-amst (cat work-dir "/edge_rm_scroll_seed/c11.atob")))
-               (rm-script
-                 (atsc-script
-                   (list (atsc-step (std-mount-amev) nil)
-                         (atsc-step (amev-packet 0 1 1
-                                      (list (amev-rec 6 3 10 2 3200 0 0 1 0 1 "")
-                                            (amev-rec 6 5 11 2 4800 0 0 1 0 1 ""))) nil)
-                         (atsc-step (amev-packet 1 1 2 (list (amev-rec 2 2 1 3 0 0 0 1 0 0 ""))) nil)
-                         (atsc-migrate rm-amst nil)))))
-          (check-app-parity "edge_reset_mig_scroll" "EdgeRmScr" (edge-reset-mig-scroll-src)
-                            rm-script 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
-          (let ((rm-atob (cat work-dir "/edge_reset_mig_scroll/c11.atob")))
-            (assert-turn-status rm-atob 1 0 "edge_rm_scroll scroll turn")
-            (assert-turn-status rm-atob 2 0 "edge_rm_scroll full-reset turn")
-            (assert-turn-status rm-atob 3 0 "edge_rm_scroll migrate turn")
-            (assert-atob-sv-committed rm-atob 1 3200 8000 0 "edge_rm_scroll sv turn1")
-            (assert-atob-sv-committed rm-atob 2 3200 8000 0 "edge_rm_scroll sv preserved on FULL_RESET")
-            (assert-atob-sv-committed rm-atob 3 3200 8000 0 "edge_rm_scroll sv preserved on MIGRATE_AMST")
-            (assert-atob-scroll-committed rm-atob 1 9 4800 16000 0 "edge_rm_scroll lazy turn1")
-            (assert-atob-scroll-committed rm-atob 2 9 4800 16000 0 "edge_rm_scroll lazy preserved on FULL_RESET")
-            (assert-atob-scroll-committed rm-atob 3 9 4800 16000 0 "edge_rm_scroll lazy preserved on MIGRATE_AMST")))
-        ;; Round 21 Sol M8 + Round 22 Opus/Neon/Sol: C layout overflow parity across ScrollView, VStack, wrapped HStack, and wrapped VStack (limit & limit+1)!
-        (let ((ov-script
-                (atsc-script
-                  (list (atsc-step (std-mount-amev) nil)
-                        (atsc-step (amev-packet 0 1 1 (list (amev-rec 2 2 2 2 0 0 0 1 0 0 ""))) nil)
-                        (atsc-step (amev-packet 0 1 1 (list (amev-rec 2 3 3 3 0 0 0 1 0 0 ""))) nil)
-                        (atsc-step (amev-packet 0 1 2 (list (amev-rec 2 4 4 4 0 0 0 1 0 0 ""))) nil)
-                        (atsc-step (amev-packet 0 1 2 (list (amev-rec 2 5 5 5 0 0 0 1 0 0 ""))) nil)
-                        (atsc-step (amev-packet 0 1 3 (list (amev-rec 2 6 6 6 0 0 0 1 0 0 ""))) nil)
-                        (atsc-step (amev-packet 0 1 3 (list (amev-rec 2 7 7 7 0 0 0 1 0 0 ""))) nil)
-                        (atsc-step (amev-packet 0 1 4 (list (amev-rec 2 8 8 8 0 0 0 1 0 0 ""))) nil)))))
-          (check-app-parity "edge_layout_overflow" "EdgeLayOv" (edge-layout-overflow-src)
-                            ov-script 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
-          (let ((ov-atob (cat work-dir "/edge_layout_overflow/c11.atob")))
-            (assert-turn-status ov-atob 0 0 "edge_layout_overflow ScrollView exact physical cap OK")
-            (assert-turn-status ov-atob 1 -2 "edge_layout_overflow ScrollView cap+1 ERR_OVERFLOW")
-            (assert-turn-status ov-atob 2 0 "edge_layout_overflow VStack Q4_COORD_MAX OK")
-            (assert-turn-status ov-atob 3 -2 "edge_layout_overflow VStack Q4_COORD_MAX+1 ERR_OVERFLOW")
-            (assert-turn-status ov-atob 4 0 "edge_layout_overflow wrapped HStack Q4_COORD_MAX OK")
-            (assert-turn-status ov-atob 5 -2 "edge_layout_overflow wrapped HStack Q4_COORD_MAX+1 ERR_OVERFLOW")
-            (assert-turn-status ov-atob 6 0 "edge_layout_overflow wrapped VStack Q4_COORD_MAX OK")
-            (assert-turn-status ov-atob 7 -2 "edge_layout_overflow wrapped VStack Q4_COORD_MAX+1 ERR_OVERFLOW")))
-        ;; 65-row capped sample list followed by a 2nd list + unknown ATSC op=99 alignment across all 4 engines!
-        (let ((cap-unk-script
-                (atsc-script
-                  (list (atsc-step (std-mount-amev) (list (cons 42 (iota-list 0 65 nil)) (cons 42 (list 7))))
-                        (cat (bytes-byte 99) (enc-u32 0) (enc-u32 0))))))
-          (check-app-parity "edge_atsc_cap_unk" "EdgeAtscCap" (read-file "bench/touch/workloads/w3_lazy10k.aln")
-                            cap-unk-script 2 63 work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
-          (assert-turn-status (cat work-dir "/edge_atsc_cap_unk/c11.atob") 0 0 "edge_atsc_cap_unk mount+65row")
-          (assert-turn-status (cat work-dir "/edge_atsc_cap_unk/c11.atob") 1 -1 "edge_atsc_cap_unk unknown op=99"))
-        (check-multi-unit work-dir swiftc kotlinc)
-        (check-kotlin-wide-struct work-dir kotlinc java-bin)
-        (check-hostile-codegen-hardening work-dir swiftc kotlinc java-bin)
-        (check-audit-stress work-dir swiftc kotlinc java-bin)
-        (check-ui-store-regressions work-dir swiftc kotlinc java-bin jar-bin)
-        (check-dead-runtime-shaking work-dir swiftc kotlinc java-bin)
-        (print "[PASS] test_native_codegen_parity: ALL GATES PASSED")
-        0))))
+        (print-err (cat "[FAIL] refusing unsafe scratch directory argument: " (if (null raw-arg) "<mktemp-failed>" raw-arg)))
+        1)
+      (let* ((base-dir (car resolved))
+             (own-dir (cdr resolved))
+             (work-dir (cat base-dir "/parity_run"))
+             (_ (if (sh/exists-p work-dir) (sh/rm-rf work-dir) t))
+             (_ (sh/mkdir-p work-dir))
+             (oracle-ambc (cat work-dir "/oracle_ambc"))
+             (_ (run-ok (append (list "cc" "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                                      "-Iext/touch/core" "-DAM_ORACLE_MODE_AMBC"
+                                      "tests/touch/test_native_codegen_oracle.c")
+                                (append (oracle-core-srcs) (list "-o" oracle-ambc)))
+                        "compile AMBC oracle"))
+             (_ (check-constants oracle-ambc))
+             (_ (check-admission-gates))
+             ;; Reject v1, 2^61+3, 2^63+3, and corrupt turn_count via the REAL shared nc/extract-atob-v2 path!
+             (_ (need (not (atob-extract-ok? (bytes-concat (list "ATOB" (enc-u16 1) (bytes-byte 2) (enc-u32 1) (enc-u32 3) (enc-u32 0) "abc")) 2 1))
+                      "ATOB v1 envelope must be rejected"))
+             (_ (need (not (atob-extract-ok? (bytes-concat (list "ATOB" (enc-u16 2) (bytes-byte 2) (enc-u32 1) (enc-u32 3) (enc-u32 536870912) "abc")) 2 1))
+                      "ATOB v2 2^61+3 high-bit payload_len must be rejected"))
+             (_ (need (not (atob-extract-ok? (bytes-concat (list "ATOB" (enc-u16 2) (bytes-byte 2) (enc-u32 1) (enc-u32 3) (enc-u32 2147483648) "abc")) 2 1))
+                      "ATOB v2 2^63+3 high-bit payload_len must be rejected"))
+             (_ (need (not (atob-extract-ok? (bytes-concat (list "ATOB" (enc-u16 2) (bytes-byte 2) (enc-u32 9999) (enc-u32 3) (enc-u32 0) "abc")) 2 1))
+                      "ATOB v2 corrupt turn_count=9999 must be rejected"))
+             (_ (need (atob-extract-ok? (bytes-concat (list "ATOB" (enc-u16 2) (bytes-byte 2) (enc-u32 1) (enc-u32 3) (enc-u32 0) "abc")) 2 1)
+                      "valid ATOB v2 envelope must pass"))
+             (_ (check-bytecode-gate-selftest))
+             (_ (check-determinism))
+             (_ (check-eject-security work-dir))
+             (swiftc (find-swiftc))
+             (kotlinc (find-kotlinc))
+             (java-bin (find-jdk-tool "java"))
+             (jar-bin (find-jdk-tool "jar"))
+             (arm64-runner (find-arm64-runner work-dir)))
+        (if (null arm64-runner)
+          (print "[SKIP] 5th engine (ARM64 AOT): Linux aarch64 host or working static (aarch64-linux-gnu-gcc + qemu-aarch64) not available")
+          (print (cat "[INFO] 5th engine (ARM64 AOT) enabled via " (car arm64-runner))))
+        (if (or (null swiftc) (null kotlinc) (null java-bin) (null jar-bin))
+          (progn
+            (if own-dir (sh/rm-rf base-dir) nil)
+            (print "[SKIP] native codegen 4/5-engine parity: swiftc/kotlinc/jdk21 not all available")
+            0)
+          (progn
+            (run-parity-core-suite work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
+            (run-parity-ext-suite work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)
+            (if own-dir (sh/rm-rf base-dir) nil)
+            (print "[PASS] test_native_codegen_parity: ALL GATES PASSED")
+            0))))))

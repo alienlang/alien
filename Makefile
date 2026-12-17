@@ -2245,8 +2245,9 @@ clean:
 clean-cache:
 	@set -u; $(CACHE_PORTABLE_SH); macros=; \
 	if derived=$$(_rp_m "$$DERIVED_CACHE_DIR" 2>/dev/null) && [ "$$derived" != / ]; then macros="$$derived/macros"; fi; \
-	cur=$$(pwd -P) || exit 1; home=; \
+	cur=$$(pwd -P) || exit 1; home=; tmpdir=; \
 	if [ -n "$${HOME:-}" ] && [ -d "$$HOME" ]; then home=$$(CDPATH= cd -P -- "$$HOME" && pwd -P) || exit 1; fi; \
+	if [ -n "$${TMPDIR:-}" ] && [ -d "$$TMPDIR" ]; then tmpdir=$$(CDPATH= cd -P -- "$$TMPDIR" && pwd -P) || exit 1; fi; \
 	for raw in "$$macros" "$(BUILD_CACHE_DIR)" "$(XAO_CACHE_DIR)" "$$DERIVED_CACHE_DIR"; do \
 		[ -n "$$raw" ] || continue; \
 		while [ "$$raw" != "/" ] && [ "$$raw" != "$${raw%/}" ]; do raw="$${raw%/}"; done; \
@@ -2256,7 +2257,7 @@ clean-cache:
 		case "$$raw" in /*) abs="$$raw";; *) abs="$$cur/$$raw";; esac; \
 		d=$$(CDPATH= cd -P "$$abs" && pwd -P) || continue; \
 		case "$$cur/" in "$$d"/*) echo "[clean-cache] refusing '$$raw': it contains the working tree" >&2; continue;; esac; \
-		if [ "$$d" = "/" ] || [ "$$d" = "$$home" ] || [ "$$d" = "$$cur" ]; then echo "[clean-cache] refusing unsafe cache dir '$$raw'" >&2; continue; fi; \
+		if [ "$$d" = "/" ] || [ "$$d" = "/tmp" ] || [ "$$d" = "/var/tmp" ] || [ "$$d" = "/private/tmp" ] || [ "$$d" = "/private/var/tmp" ] || [ "$$d" = "/dev/shm" ] || [ "$$d" = "/run/shm" ] || [ "$$d" = "$$home" ] || { [ -n "$$tmpdir" ] && [ "$$d" = "$$tmpdir" ]; } || [ "$$d" = "$$cur" ]; then echo "[clean-cache] refusing unsafe cache dir '$$raw'" >&2; continue; fi; \
 		if [ -f "$$raw/.alien-cache-marker" ] && [ ! -L "$$raw/.alien-cache-marker" ]; then \
 			if rm -rf -- "$$raw" && [ ! -e "$$raw" ]; then echo "[clean-cache] removed $$raw"; else echo "[clean-cache] failed to remove '$$raw'" >&2; fi; \
 		else echo "[clean-cache] refusing '$$raw': no .alien-cache-marker; remove it manually if it is really a cache" >&2; fi; \

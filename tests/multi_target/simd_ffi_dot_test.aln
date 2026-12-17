@@ -477,10 +477,16 @@
 
 ;; Entrypoint: run the full SIMD FFI dot-product regression & benchmark suite.
 (def xa-cli-main () -> i64 (!io !fs !exec)
-  (progn
-    (print "=== Zero-copy FFI SIMD dot/dot-norm regression & benchmark (perf/w2d-simd-ffi-dot) ===")
-    (let* ((utmp (sd-user-tmp))
-           (tmp (if (null utmp) (sh/mktemp-dir "alien-simd-ffi-dot") utmp))
-           (st (sd-run-all tmp (cons 0 0))))
-      (if (null utmp) (sh/rm-rf tmp) nil)
-      (sd-summary st))))
+  (let* ((utmp (sd-user-tmp))
+         (resolved (sh/resolve-scratch-dir utmp "alien-simd-ffi-dot")))
+    (if (null resolved)
+      (progn
+        (print-err (cat "[FAIL] refusing unsafe ALIEN_MT_TMPDIR: " (if (null utmp) "<mktemp-failed>" utmp)))
+        1)
+      (progn
+        (print "=== Zero-copy FFI SIMD dot/dot-norm regression & benchmark (perf/w2d-simd-ffi-dot) ===")
+        (let* ((tmp (car resolved))
+               (own (cdr resolved))
+               (st (sd-run-all tmp (cons 0 0))))
+          (if own (sh/rm-rf tmp) nil)
+          (sd-summary st))))))

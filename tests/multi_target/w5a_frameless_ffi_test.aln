@@ -285,9 +285,14 @@
 ;; Entrypoint running disassembly frameless checks, sandbox refusal, live -O1/-O2/GC64K, and AArch64 cross-compile.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((user-tmp (w5-user-tmp))
-         (tmp (if (null user-tmp) (cat "/tmp/alien_w5a_frameless_ffi_" (str (sys-time-ns))) user-tmp))
-         (_mk (sys-exec (list "sh" "-c" "rm -rf -- \"$1\" && mkdir -p -- \"$1\"" "sh" tmp) ""))
-         (alien "build/alien")
+         (resolved (sh/resolve-scratch-dir user-tmp "alien_w5a_frameless_ffi")))
+    (if (null resolved)
+      (progn
+        (print-err (cat "[FAIL] refusing unsafe ALIEN_MT_TMPDIR: " (if (null user-tmp) "<mktemp-failed>" user-tmp)))
+        1)
+      (let* ((tmp (car resolved))
+             (own (cdr resolved))
+             (alien "build/alien")
          (eval-cases (list
            (list "ffi-find-json-special" "(ffi-find-json-special 1 0 0)")
            (list "ffi-skip-json-ws" "(ffi-skip-json-ws 1 0 0)")
@@ -329,6 +334,6 @@
            (r-a64 (w5-xcompile-a64 alien tmp))
            (st6 (w5-check st5 "aarch64-linux-cross-compile" (fx= (nth 0 r-a64) 0)))
            (rc (w5-summary st6)))
-      (if (and (fx= rc 0) (null user-tmp))
-        (progn (sys-exec (list "sh" "-c" "rm -rf -- \"$1\"" "sh" tmp) "") rc)
-        rc))))
+      (if (and (fx= rc 0) own)
+        (progn (sh/rm-rf tmp) rc)
+        rc))))))

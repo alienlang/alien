@@ -8,7 +8,7 @@
           sys-which abs-path rand-hex canonical-path path-within-root-p
           resolve-no-symlink-child read-regular-file-fd! read-confined-file!
           read-confined-file-under!
-          read-regular-file! write-atomic mkdir-p mktemp-dir rm-rf exec-cmd)
+          read-regular-file! write-atomic mkdir-p mktemp-dir rm-rf-allowed-p rm-rf exec-cmd)
 
   ;; Scans s[i..n) for byte target.
   (def- has-byte-p ((s str) (i i64) (n i64) (target i64)) -> bool
@@ -496,14 +496,496 @@
                (out (chomp-nl (cadr ex))))
           (if (and (fx= (car ex) 0) (fx> (len out) 0)) out nil)))))
 
-  ;; Removes a temporary session directory safely via rm -rf --, rejecting root and dot targets.
-  (def rm-rf ((p (? str))) -> bool (!fs-ro !exec)
+  ;; Checks whether path s ends with "/." or "/.." dot-traversal components.
+  (def- ends-dot-seg-p ((s str)) -> bool
+    (let ((n (len s)))
+      (or (and (fx>= n 2) (string-eq-at s (fx- n 2) "/."))
+          (and (fx>= n 3) (string-eq-at s (fx- n 3) "/..")))))
+
+  ;; Normalizes raw '/' path segments into a lexical absolute path (collapsing "//", ".", "..").
+  (def- norm-segs-loop ((segs (list str)) (stk (list str))) -> str
+    (if (null segs)
+      (if (null stk) "/" (cat "/" (string-join (reverse stk) "/")))
+      (let ((seg (car segs)))
+        (cond
+          ((or (fx= (len seg) 0) (equal seg ".")) (norm-segs-loop (cdr segs) stk))
+          ((equal seg "..") (norm-segs-loop (cdr segs) (if (null stk) nil (cdr stk))))
+          (t (norm-segs-loop (cdr segs) (cons seg stk)))))))
+
+  ;; Strips at most one trailing LF byte so real trailing newlines inside filenames are preserved.
+  (def- chomp-one-nl ((s str)) -> str
+    (let ((n (len s)))
+      (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 10))
+        (sub s 0 (fx- n 1))
+        s)))
+
+  ;; Returns t iff canonical absolute path p is "/", top-level, /proc/*, or a shared temp root.
+  (def- sys-root-p ((p str)) -> bool
+    (or (fx<= (len p) 1)
+        (equal p "/")
+        (fx< (bytes-find-byte p 1 47) 0)
+        (equal p "/var/tmp")
+        (equal p "/private/tmp")
+        (equal p "/private/var/tmp")
+        (equal p "/dev/shm")
+        (equal p "/run/shm")
+        (and (fx>= (len p) 6) (string-eq-at p 0 "/proc/"))))
+
+  ;; Returns t iff canonical path a equals canonical path b or is an ancestor of b.
+  (def- anc-or-self-p ((a str) (b str)) -> bool
+    (or (equal a b)
+        (equal a "/")
+        (and (fx< (len a) (len b)) (string-eq-at b 0 a) (fx= (byte b (len a)) 47))))
+
+  ;; Splits s[pos..n) on '/' into non-empty, non-'.' segments (preserving '..' for POSIX symlink order).
+  (def- split-rm-segs ((s str) (pos i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= pos n)
+      (reverse acc)
+      (let* ((sl (bytes-find-byte s pos 47))
+             (end (if (fx< sl 0) n sl))
+             (seg (sub s pos end))
+             (nxt (if (fx< sl 0) n (fx+ sl 1)))
+             (acc2 (if (or (fx= (len seg) 0) (equal seg ".")) acc (cons seg acc))))
+        (split-rm-segs s nxt n acc2))))
+
+  ;; Parses a positive base-10 ASCII integer from s[pos..end), returning -1 on invalid input.
+  (def- rm-parse-pos-int ((s str) (pos i64) (end i64) (acc i64)) -> i64
+    (if (fx>= pos end) acc
+      (let ((c (byte s pos)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          (rm-parse-pos-int s (fx+ pos 1) end (fx+ (fx* acc 10) (fx- c 48)))
+          -1))))
+
+  ;; Drops the first n elements from string list xs.
+  (def- rm-drop-segs ((xs (list str)) (n i64)) -> (list str)
+    (if (or (fx<= n 0) (null xs)) xs (rm-drop-segs (cdr xs) (fx- n 1))))
+
+  ;; Keeps the first n elements from string list xs.
+  (def- rm-take-segs ((xs (list str)) (n i64) (acc (list str))) -> (list str)
+    (if (or (fx<= n 0) (null xs)) (reverse acc) (rm-take-segs (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Builds an ancestor prefix stack for canonical absolute path p ("/" -> nil, "/a/b" -> ("/a/b" "/a")).
+  (def- rm-pstk-loop ((p str) (pos i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= pos n) acc
+      (let ((sl (bytes-find-byte p pos 47)))
+        (if (fx< sl 0) (cons p acc)
+          (rm-pstk-loop p (fx+ sl 1) n (cons (sub p 0 sl) acc))))))
+
+  ;; Converts canonical absolute path p into a prefix stack usable by rm-canon-walk-stk.
+  (def- rm-pstk-from-canon ((p str)) -> (list str)
+    (if (or (fx<= (len p) 1) (equal p "/")) nil (rm-pstk-loop p 1 (len p) nil)))
+
+  ;; Counts segments and checks whether segs contains a ".." component in one O(D) pass.
+  (def- rm-segs-info-loop ((segs (list str)) (cnt i64) (has-dd bool)) -> (pair i64 bool)
+    (if (null segs) (cons cnt has-dd)
+      (rm-segs-info-loop (cdr segs) (fx+ cnt 1) (or has-dd (equal (car segs) "..")))))
+
+  ;; Lexically normalizes an absolute path string p.
+  (def- norm-abs-str ((p str)) -> str
+    (norm-segs-loop (split-slash-loop p 0 0 (len p) nil) nil))
+
+  ;; Checks directory searchability before descending (zero LispError on EACCES): mode & 0111 == 0 fails closed with
+  ;; zero forks, mode & 0111 == 0111 passes with zero forks, and partial modes check test -x once per directory.
+  (def- rm-dir-searchable-cached ((d str) (mode i64) (cache (map str bool))) -> (pair bool (map str bool)) !exec
+    (let ((xmask (fxand mode 73)))
+      (cond
+        ((fx= xmask 0) (cons nil cache))
+        ((fx= xmask 73) (cons t cache))
+        ((has cache d) (cons (get cache d) cache))
+        (t
+         (let ((ok (fx= (car (sys-exec (list "test" "-x" d) "")) 0)))
+           (cons ok (put cache d ok)))))))
+
+  ;; Verifies in-process via sys-lstat that p is still a live directory (rejects reaped helper-PID procfs paths).
+  (def- rm-live-dir-p ((p str)) -> bool !fs-ro
+    (let ((st (sys-lstat p))) (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 16384))))
+
+  ;; Treats nil sys-lstat as ENOENT only below macOS PATH_MAX (1024) and NAME_MAX (255), failing closed on ENAMETOOLONG.
+  (def- rm-lstat-miss-p ((p str) (seg str)) -> bool
+    (and (fx< (len p) 1024) (fx<= (len seg) 255)))
+
+  ;; O(D) POSIX kernel canonicalization via clean-env `/usr/bin/env -i /bin/sh` (zero inherited BASH_FUNC_*/SHELLOPTS/
+  ;; BASH_XTRACEFD/ENV/BASH_ENV, portable POSIX test checks for bash & dash, collapses leading // in shell & norm-abs-str,
+  ;; and verifies returned directories in-process via rm-live-dir-p so transient helper-PID paths on any procfs fall back).
+  (def- rm-sh-canon-dir-or-prefix ((dir str)) -> (tuple sym (? str) i64) (!fs-ro !exec)
+    (let* ((sc (cat "CDPATH=; LC_ALL=C; set -f; unset -f cd pwd printf [ 2>/dev/null\n"
+                    "np() { p=$(pwd -P; printf x); p=${p%x}; while :; do case \"$p\" in //*) p=${p#/} ;; *) break ;; esac; done; case \"$p\" in /proc/*) exit 4 ;; esac; printf '%s' \"$p\"; }\n"
+                    "if cd -P -- \"$1\" 2>/dev/null; then np; exit 0; fi\n"
+                    "k=0; c=$1; while [ \"$c\" != \"/\" ] && [ -n \"$c\" ]; do prev=$c; c=${c%/*}; [ -z \"$c\" ] && c=/; k=$((k + 1))\n"
+                    "if cd -P -- \"$c\" 2>/dev/null; then seg=${prev##*/}\n"
+                    "if [ -L \"./$seg\" ]; then if [ -e \"./$seg\" ]; then [ -d \"./$seg\" ] && exit 2; [ \"$k\" -eq 1 ] && { printf '1\\n'; np; exit 11; }; exit 3; fi; printf '%s\\n' \"$k\"; np; exit 10\n"
+                    "elif [ -d \"./$seg\" ]; then exit 2\n"
+                    "elif [ -e \"./$seg\" ]; then [ \"$k\" -eq 1 ] && { printf '1\\n'; np; exit 11; }; exit 3\n"
+                    "else printf '%s\\n' \"$k\"; np; exit 10; fi; fi; done; exit 4"))
+           (ex (sys-exec (list "/usr/bin/env" "-i" "/bin/sh" "-c" sc "_" dir) ""))
+           (rc (car ex))
+           (raw-out (cadr ex)))
+      (cond
+        ((fx= rc 0)
+         (let ((out (chomp-one-nl raw-out)))
+           (if (and (fx> (len out) 0) (fx= (byte out 0) 47) (rm-live-dir-p out))
+             (vec 'ok (norm-abs-str out) 0)
+             (vec 'fallback nil 0))))
+        ((or (fx= rc 10) (fx= rc 11))
+         (let ((nl (bytes-find-byte raw-out 0 10)))
+           (if (fx<= nl 0) (vec 'fallback nil 0)
+             (let ((k (rm-parse-pos-int raw-out 0 nl 0))
+                   (base (chomp-one-nl (sub raw-out (fx+ nl 1) (len raw-out)))))
+               (if (and (fx> k 0) (fx> (len base) 0) (fx= (byte base 0) 47) (rm-live-dir-p base))
+                 (vec (if (fx= rc 10) 'prefix 'notdir-leaf) (norm-abs-str base) k)
+                 (vec 'fallback nil 0))))))
+        ((fx= rc 2) (vec 'err nil 0))
+        ((fx= rc 3) (vec 'notdir nil 0))
+        (t (vec 'fallback nil 0)))))
+
+  ;; Collapses missing suffix segments with an O(1) stack; resumes rm-canon-walk-stk if ".." pops back into pstk.
+  (def- rm-collapse-missing-stk ((pstk (list str)) (mstack (list str)) (segs (list str))
+                                 (hops i64) (links (list str)) (cache (map str bool))
+                                 (fmode i64)) -> (tuple sym (? str) (list str) (map str bool)) (!fs-ro !exec)
+    (if (null segs)
+      (let* ((cur (if (null pstk) "/" (car pstk)))
+             (res (if (null mstack) cur (path-join cur (string-join (reverse mstack) "/")))))
+        (vec 'ok res links cache))
+      (let ((seg (car segs)) (rest (cdr segs)) (rmode (if (fx= fmode 2) 0 fmode)))
+        (if (equal seg "..")
+          (cond
+            ((not (null mstack))
+             (if (null (cdr mstack))
+               (if (fx<= hops 0) (vec 'err nil nil cache)
+                 (rm-canon-walk-stk pstk rest (fx- hops 1) links cache rmode))
+               (rm-collapse-missing-stk pstk (cdr mstack) rest hops links cache fmode)))
+            ((fx<= hops 0) (vec 'err nil nil cache))
+            (t (rm-canon-walk-stk (if (null pstk) nil (cdr pstk)) rest (fx- hops 1) links cache rmode)))
+          (rm-collapse-missing-stk pstk (cons seg mstack) rest hops links cache fmode)))))
+
+  ;; Walks a kernel-verified prefix of n-ok segments in fmode 2 (collecting symlinks with 0 test -x forks),
+  ;; then walks the remaining tail from canonical ep in fmode 0 (full EACCES checks on unverified suffix).
+  (def- rm-canon-prefix-need-links ((pstk (list str)) (segs (list str)) (n-ok i64) (ep str)
+                                    (hops i64) (links (list str))
+                                    (cache (map str bool))) -> (tuple sym (? str) (list str) (map str bool)) (!fs-ro !exec)
+    (let ((pr (rm-canon-walk-stk pstk (rm-take-segs segs n-ok nil) hops links cache 2)))
+      (if (not (eq (at pr 0) 'ok)) pr
+        (let* ((links2 (at pr 2))
+               (used (fx- (len links2) (len links))))
+          (rm-canon-walk-stk (rm-pstk-from-canon ep) (rm-drop-segs segs n-ok) (fx- hops used) links2 (at pr 3) 0)))))
+
+  ;; Walks raw path segments left-to-right with an O(1) prefix stack pstk and EACCES-safe directory descent.
+  ;; fmode: 0 = standard, 1 = no-links fast delegation, 2 = kernel-verified searchable, 3 = need-links fast delegation.
+  (def- rm-canon-walk-stk ((pstk (list str)) (segs (list str)) (hops i64)
+                           (links (list str)) (cache (map str bool))
+                           (fmode i64)) -> (tuple sym (? str) (list str) (map str bool)) (!fs-ro !exec)
+    (if (null segs)
+      (vec 'ok (if (null pstk) "/" (car pstk)) links cache)
+      (let ((seg (car segs))
+            (rest (cdr segs))
+            (cur (if (null pstk) "/" (car pstk))))
+        (if (equal seg "..")
+          (rm-canon-walk-stk (if (null pstk) nil (cdr pstk)) rest hops links cache fmode)
+          (let* ((cand (path-join cur seg))
+                 (st (sys-lstat cand)))
+            (cond
+              ((null st)
+               (if (rm-lstat-miss-p cand seg)
+                 (rm-collapse-missing-stk pstk (list seg) rest hops links cache fmode)
+                 (vec 'err nil nil cache)))
+              ((fx= (fxand (nth 2 st) 61440) 40960)
+               (if (fx<= hops 0) (vec 'err nil nil cache)
+                 (let ((tgt (sys-readlink cand)))
+                   (if (or (null tgt) (fx= (len tgt) 0)) (vec 'err nil nil cache)
+                     (let* ((t-segs (split-rm-segs tgt 0 (len tgt) nil))
+                            (base-stk (if (fx= (byte tgt 0) 47) nil pstk))
+                            (n-segs (append t-segs rest)))
+                       (if (and (fx= fmode 1) (fx> (len n-segs) 16))
+                         (let* ((bcur (if (null base-stk) "/" (car base-stk)))
+                                (tr (rm-canon-walk (path-join bcur (string-join n-segs "/")) (fx- hops 1) cache nil)))
+                           (if (eq (at tr 0) 'ok) (vec 'ok (at tr 1) (cons cand (at tr 2)) (at tr 3)) tr))
+                         (rm-canon-walk-stk base-stk n-segs (fx- hops 1) (cons cand links) cache fmode)))))))
+              ((null rest) (vec 'ok cand links cache))
+              ((not (fx= (fxand (nth 2 st) 61440) 16384)) (vec 'err nil nil cache))
+              (t
+               (let* ((mode (nth 2 st))
+                      (xmask (fxand mode 73)))
+                 (cond
+                   ((fx= xmask 0) (vec 'err nil nil cache))
+                   ((or (fx= xmask 73) (fx= fmode 2))
+                    (rm-canon-walk-stk (cons cand pstk) rest hops links cache fmode))
+                   ((and (or (fx= fmode 1) (fx= fmode 3)) (not (has cache cand)))
+                    (let* ((rem-ra (path-join cand (string-join rest "/")))
+                           (ec (rm-sh-canon-dir-or-prefix rem-ra))
+                           (tag (at ec 0))
+                           (ep (at ec 1)))
+                      (cond
+                        ((and (eq tag 'ok) (stringp ep))
+                         (if (or (fx= fmode 1) (and (not (cdr (rm-segs-info-loop rest 0 nil))) (equal ep rem-ra)))
+                           (vec 'ok ep links (put cache cand t))
+                           (rm-canon-walk-stk (cons cand pstk) rest hops links (put cache cand t) 2)))
+                        ((or (eq tag 'err) (eq tag 'notdir)) (vec 'err nil nil cache))
+                        ((and (or (eq tag 'prefix) (eq tag 'notdir-leaf)) (stringp ep))
+                         (let ((rcnt (len rest))
+                               (k (at ec 2)))
+                           (cond
+                             ((fx= fmode 1)
+                              (let* ((r-segs (split-rm-segs rem-ra 0 (len rem-ra) nil))
+                                     (tail (rm-drop-segs r-segs (fx- (len r-segs) k))))
+                                (rm-canon-walk-stk (rm-pstk-from-canon ep) tail hops links cache 0)))
+                             ((fx<= k rcnt)
+                              (rm-canon-prefix-need-links (cons cand pstk) rest (fx- rcnt k) ep hops links (put cache cand t)))
+                             (t
+                              (let ((sc (rm-dir-searchable-cached cand mode cache)))
+                                (if (not (car sc)) (vec 'err nil nil (cdr sc))
+                                  (rm-canon-walk-stk (cons cand pstk) rest hops links (cdr sc) 0)))))))
+                        (t
+                         (let ((sc (rm-dir-searchable-cached cand mode cache)))
+                           (if (not (car sc)) (vec 'err nil nil (cdr sc))
+                             (rm-canon-walk-stk (cons cand pstk) rest hops links (cdr sc) 0)))))))
+                   (t
+                    (let ((sc (rm-dir-searchable-cached cand mode cache)))
+                      (if (not (car sc)) (vec 'err nil nil (cdr sc))
+                        (rm-canon-walk-stk (cons cand pstk) rest hops links (cdr sc) fmode)))))))))))))
+
+  ;; Canonicalizes absolute path ra, using the O(D) 1-execve POSIX kernel fast path for deep paths (with or without
+  ;; "..", symlinks, or missing tails) and shallow partial-mode chains, falling back cleanly to the incremental walker.
+  (def- rm-canon-walk ((ra str) (hops i64) (cache (map str bool))
+                       (need-links bool)) -> (tuple sym (? str) (list str) (map str bool)) (!fs-ro !exec)
+    (let* ((segs (split-rm-segs ra 0 (len ra) nil))
+           (info (rm-segs-info-loop segs 0 nil)) (cnt (car info)) (has-dd (cdr info)))
+      (if (fx> cnt 16)
+        (let* ((lex (if (null segs) "/" (cat "/" (string-join segs "/"))))
+               (ec (rm-sh-canon-dir-or-prefix lex)) (tag (at ec 0)) (ep (at ec 1)))
+          (cond
+            ((and (eq tag 'ok) (stringp ep))
+             (if (or (not need-links) (and (not has-dd) (equal ep lex)))
+               (vec 'ok ep nil cache)
+               (rm-canon-walk-stk nil segs hops nil cache 2)))
+            ((or (eq tag 'err) (eq tag 'notdir)) (vec 'err nil nil cache))
+            ((and (or (eq tag 'prefix) (eq tag 'notdir-leaf)) (stringp ep))
+             (if (not need-links)
+               (rm-canon-walk-stk (rm-pstk-from-canon ep) (rm-drop-segs segs (fx- cnt (at ec 2))) hops nil cache 1)
+               (rm-canon-prefix-need-links nil segs (fx- cnt (at ec 2)) ep hops nil cache)))
+            (t (rm-canon-walk-stk nil segs hops nil cache 0))))
+        (rm-canon-walk-stk nil segs hops nil cache (if need-links 3 1)))))
+
+  ;; Interprets a rm-sh-canon-dir-or-prefix result for existing-parent directory walks (nil on 'fallback).
+  (def- rm-dir-fast-apply ((ec (tuple sym (? str) i64)) (segs (list str)) (cnt i64)
+                           (cache (map str bool))) -> (? (tuple sym (? str) (list str) (map str bool)))
+    (let ((tag (at ec 0)) (ep (at ec 1)))
+      (cond
+        ((and (eq tag 'ok) (stringp ep)) (vec 'ok ep nil cache))
+        ((and (eq tag 'prefix) (stringp ep)) (vec 'prefix ep (rm-drop-segs segs (fx- cnt (at ec 2))) cache))
+        ((or (eq tag 'err) (eq tag 'notdir) (eq tag 'notdir-leaf)) (vec 'err nil nil cache))
+        (t nil))))
+
+  ;; Walks raw segments of an existing parent directory left-to-right with an O(1) prefix stack and searchability check.
+  (def- rm-walk-dir-stk ((pstk (list str)) (segs (list str)) (hops i64) (cache (map str bool))
+                         (fast-lex (? str)) (full-segs (list str))
+                         (full-cnt i64)) -> (tuple sym (? str) (list str) (map str bool)) (!fs-ro !exec)
+    (if (null segs)
+      (vec 'ok (if (null pstk) "/" (car pstk)) nil cache)
+      (let ((seg (car segs)) (rest (cdr segs)) (cur (if (null pstk) "/" (car pstk))))
+        (if (equal seg "..")
+          (rm-walk-dir-stk (if (null pstk) nil (cdr pstk)) rest hops cache fast-lex full-segs full-cnt)
+          (let* ((cand (path-join cur seg)) (st (sys-lstat cand)))
+            (cond
+              ((null st) (vec (if (rm-lstat-miss-p cand seg) 'missing 'err) nil nil cache))
+              ((fx= (fxand (nth 2 st) 61440) 40960)
+               (if (fx<= hops 0) (vec 'err nil nil cache)
+                 (let ((tgt (sys-readlink cand)))
+                   (if (or (null tgt) (fx= (len tgt) 0)) (vec 'err nil nil cache)
+                     (let* ((t-segs (split-rm-segs tgt 0 (len tgt) nil))
+                            (base-stk (if (fx= (byte tgt 0) 47) nil pstk)))
+                       (rm-walk-dir-stk base-stk (append t-segs rest) (fx- hops 1) cache fast-lex full-segs full-cnt))))))
+              ((fx= (fxand (nth 2 st) 61440) 16384)
+               (let* ((mode (nth 2 st)) (xmask (fxand mode 73)))
+                 (cond
+                   ((fx= xmask 0) (vec 'err nil nil cache))
+                   ((fx= xmask 73) (rm-walk-dir-stk (cons cand pstk) rest hops cache fast-lex full-segs full-cnt))
+                   ((and (not (null rest)) (stringp fast-lex) (not (has cache cand)))
+                    (let* ((ec (rm-sh-canon-dir-or-prefix fast-lex))
+                           (c2 (if (or (eq (at ec 0) 'ok) (eq (at ec 0) 'prefix)) (put cache cand t) cache))
+                           (fr (rm-dir-fast-apply ec full-segs full-cnt c2)))
+                      (if (not (null fr)) fr
+                        (let ((sc (rm-dir-searchable-cached cand mode cache)))
+                          (if (not (car sc)) (vec 'err nil nil (cdr sc))
+                            (rm-walk-dir-stk (cons cand pstk) rest hops (cdr sc) nil full-segs full-cnt))))))
+                   (t
+                    (let ((sc (rm-dir-searchable-cached cand mode cache)))
+                      (if (not (car sc)) (vec 'err nil nil (cdr sc))
+                        (rm-walk-dir-stk (cons cand pstk) rest hops (cdr sc) fast-lex full-segs full-cnt)))))))
+              (t (vec 'err nil nil cache))))))))
+
+  ;; Resolves an existing parent directory path, using the O(D) 1-execve POSIX kernel fast path for deep paths
+  ;; (including paths with ".." or missing tails) and shallow multi-level partial-mode chains.
+  (def- rm-walk-dir-existing ((dir str) (hops i64)
+                              (cache (map str bool))) -> (tuple sym (? str) (list str) (map str bool)) (!fs-ro !exec)
+    (let* ((segs (split-rm-segs dir 0 (len dir) nil))
+           (cnt (len segs))
+           (lex (if (null segs) "/" (cat "/" (string-join segs "/")))))
+      (if (fx> cnt 16)
+        (let ((fr (rm-dir-fast-apply (rm-sh-canon-dir-or-prefix lex) segs cnt cache)))
+          (if (not (null fr)) fr (rm-walk-dir-stk nil segs hops cache nil segs cnt)))
+        (rm-walk-dir-stk nil segs hops cache lex segs cnt))))
+
+  ;; Returns physical working directory without raising LispError when CWD is deleted or an ancestor is inaccessible.
+  (def- cwd-opt ((cache (map str bool))) -> (pair (? str) (map str bool)) (!fs-ro !exec)
+    (if (not (null (sys-lstat "/proc/self/cwd")))
+      (let ((rl (sys-readlink "/proc/self/cwd")))
+        (if (or (null rl) (fx= (len rl) 0) (not (fx= (byte rl 0) 47)))
+          (cons nil cache)
+          (let ((pr (rm-walk-dir-existing rl 40 cache)))
+            (if (eq (at pr 0) 'ok)
+              (cons (at pr 1) (at pr 3))
+              (cons nil (at pr 3))))))
+      (let* ((ex (sys-exec (list "/bin/pwd" "-P") ""))
+             (out (chomp-one-nl (cadr ex))))
+        (if (and (fx= (car ex) 0) (fx> (len out) 0) (fx= (byte out 0) 47))
+          (cons (norm-abs-str out) cache)
+          (cons nil cache)))))
+
+  ;; Prepends physical working directory cw to relative path trimmed without collapsing '..' lexically.
+  (def- raw-abs-opt ((trimmed str) (cw (? str))) -> (? str)
+    (cond
+      ((fx= (byte trimmed 0) 47) trimmed)
+      ((null cw) nil)
+      (t (path-join cw trimmed))))
+
+  ;; Reads one environment variable via printenv on BSD/macOS hosts where env lacks -0.
+  (def- rm-printenv ((name str)) -> (? str) !exec
+    (let ((ex (sys-exec (list "/usr/bin/printenv" name) "")))
+      (if (fx= (car ex) 0) (chomp-one-nl (cadr ex)) nil)))
+
+  ;; Reads HOME and TMPDIR via env -0 (never reading /proc/self/environ, so execute-only chmod 111 and
+  ;; setuid/setgid non-dumpable binaries never raise File I/O error), falling back to printenv on BSD/macOS.
+  (def- read-home-tmpdir () -> (pair (? str) (? str)) !exec
+    (let ((ex (sys-exec (list "env" "-0") "")))
+      (if (fx= (car ex) 0)
+        (let* ((buf (cadr ex)) (n (len buf)))
+          (cons (find-env-val buf 0 n "HOME=" 5)
+                (find-env-val buf 0 n "TMPDIR=" 7)))
+        (cons (rm-printenv "HOME") (rm-printenv "TMPDIR")))))
+
+  ;; Protects raw's canonical path, lexical absolute fallback, and every symlink entry resolved along the way.
+  ;; Returns #('err nil cache) if raw is inaccessible (EACCES/EPERM) or hits a symlink loop (ELOOP).
+  (def- rm-guards-for ((raw (? str)) (cw (? str)) (acc (list str))
+                       (cache (map str bool))) -> (tuple sym (list str) (map str bool)) (!fs-ro !exec)
+    (if (and (stringp raw) (fx> (len raw) 0) (not (has-nul-p raw 0 (len raw))))
+      (let* ((trimmed (strip-trail-slash raw))
+             (ra (raw-abs-opt trimmed cw)))
+        (if (null ra)
+          (vec 'err nil cache)
+          (let* ((acc1 (cons (norm-abs-str ra) acc))
+                 (cr (rm-canon-walk ra 40 cache t))
+                 (cp (at cr 1)))
+            (if (and (eq (at cr 0) 'ok) (stringp cp))
+              (vec 'ok (append (at cr 2) (cons cp acc1)) (at cr 3))
+              (vec 'err nil (at cr 3))))))
+      (vec 'ok acc cache)))
+
+  ;; Folds raw protected paths through rm-guards-for, short-circuiting fail-closed on 'err.
+  (def- build-rm-guards-loop ((raws (list (? str))) (cw (? str)) (acc (list str))
+                              (cache (map str bool))) -> (tuple sym (list str) (map str bool)) (!fs-ro !exec)
+    (if (null raws)
+      (vec 'ok (if (null cw) acc (cons cw acc)) cache)
+      (let ((gr (rm-guards-for (car raws) cw acc cache)))
+        (if (not (eq (at gr 0) 'ok))
+          gr
+          (build-rm-guards-loop (cdr raws) cw (at gr 1) (at gr 2))))))
+
+  ;; Builds the full list of protected paths ($HOME, $TMPDIR, shared temp roots, traversed symlinks, cwd) once per call.
+  (def- build-rm-guards ((home (? str)) (tmpdir (? str)) (cw (? str))
+                         (cache (map str bool))) -> (tuple sym (list str) (map str bool)) (!fs-ro !exec)
+    (build-rm-guards-loop
+      (list home tmpdir "/tmp" "/var/tmp" "/private/tmp" "/private/var/tmp" "/dev/shm" "/run/shm")
+      cw nil cache))
+
+  ;; Tests whether victim v equals or contains a path in guards.
+  (def- rm-guard-hit-p ((v str) (guards (list str))) -> bool
+    (cond
+      ((null guards) nil)
+      ((anc-or-self-p v (car guards)) t)
+      (t (rm-guard-hit-p v (cdr guards)))))
+
+  ;; Returns t iff canonical path v is a system/shared-temp root or equals/contains a guard path.
+  (def- rm-victim-protected-p ((v str) (guards (list str))) -> bool
+    (or (sys-root-p v)
+        (rm-guard-hit-p v guards)))
+
+  ;; Resolves raw absolute path ra's parent + leaf via EACCES-safe O(D) walk and checks safety against guards.
+  (def- rm-entry-allowed-p ((orig-p str) (ra str) (guards (list str)) (cache (map str bool))) -> bool (!fs-ro !exec)
+    (let* ((pdir (dirname ra))
+           (leaf (basename ra))
+           (pres (rm-walk-dir-existing pdir 40 cache))
+           (c1 (at pres 3)))
+      (cond
+        ((eq (at pres 0) 'err) nil)
+        ((eq (at pres 0) 'prefix)
+         (let* ((bp (at pres 1))
+                (base (if (stringp bp) bp "/"))
+                (tail (append (at pres 2) (list leaf)))
+                (cr (rm-canon-walk-stk (rm-pstk-from-canon base) tail 40 nil c1 1))
+                (cp (at cr 1)))
+           (and (eq (at cr 0) 'ok) (stringp cp) (not (rm-victim-protected-p cp guards)))))
+        ((eq (at pres 0) 'missing)
+         (let* ((cr (rm-canon-walk ra 40 c1 nil))
+                (cp (at cr 1)))
+           (and (eq (at cr 0) 'ok) (stringp cp) (not (rm-victim-protected-p cp guards)))))
+        (t
+         (let* ((rp (at pres 1))
+                (rparent (if (stringp rp) rp "/"))
+                (entry (path-join rparent leaf))
+                (lst (sys-lstat entry)))
+           (cond
+             ((null lst) (and (rm-lstat-miss-p entry leaf) (not (rm-victim-protected-p entry guards))))
+             ((fx= (fxand (nth 2 lst) 61440) 40960)
+              (if (or (fx= (byte orig-p (fx- (len orig-p) 1)) 47)
+                      (rm-victim-protected-p entry guards))
+                nil
+                (let ((tgt (sys-readlink entry)))
+                  (if (and (stringp tgt) (fx> (len tgt) 0))
+                    (let* ((t-ra (if (fx= (byte tgt 0) 47) tgt (path-join rparent tgt)))
+                           (tr (rm-canon-walk t-ra 39 c1 nil))
+                           (tp (at tr 1)))
+                      (and (eq (at tr 0) 'ok) (stringp tp) (not (sys-root-p tp))))
+                    nil))))
+             (t (not (rm-victim-protected-p entry guards)))))))))
+
+  ;; Returns t iff p is safe to pass to rm -rf -- without executing rm (zero deleting syscalls).
+  ;; Refuses /, top-level dirs, shared temp roots, $HOME, $TMPDIR, cwd, ancestors, dot traversals,
+  ;; trailing-slash symlinks, symlink loops, symlinks pointing to system roots, and inaccessible ancestors.
+  (def rm-rf-allowed-p ((p (? str))) -> bool (!fs-ro !exec)
     (if (or (not (stringp p)) (fx= (len p) 0) (has-nul-p p 0 (len p)))
       nil
       (let ((s (strip-trail-slash p)))
-        (if (or (equal s "/") (equal s ".") (equal s "..") (equal s "/.") (equal s "/.."))
+        (if (or (equal s "") (equal s "/") (equal s ".") (equal s "..") (ends-dot-seg-p s))
           nil
-          (fx= (car (sys-exec (list "rm" "-rf" "--" p) "")) 0)))))
+          (let* ((cwr (cwd-opt (make-map)))
+                 (cw (car cwr))
+                 (c0 (cdr cwr))
+                 (ra (if (null cw) nil (raw-abs-opt s cw))))
+            (if (null ra)
+              nil
+              (let ((lex (norm-abs-str ra)))
+                (if (sys-root-p lex)
+                  nil
+                  (let* ((ht (read-home-tmpdir))
+                         (home (car ht))
+                         (home-trim (if (and (stringp home) (fx> (len home) 0) (not (has-nul-p home 0 (len home))))
+                                      (strip-trail-slash home)
+                                      nil))
+                         (gr (build-rm-guards home (cdr ht) cw c0)))
+                    (if (not (eq (at gr 0) 'ok))
+                      nil
+                      (let ((guards (at gr 1))
+                            (c1 (at gr 2)))
+                        (cond
+                          ((and (not (null home-trim)) (equal s home-trim)) nil)
+                          ((rm-victim-protected-p lex guards) nil)
+                          (t (rm-entry-allowed-p p ra guards c1))))))))))))))
+
+  ;; Removes a temporary session directory safely via rm -rf --, refusing every target rejected by rm-rf-allowed-p.
+  (def rm-rf ((p (? str))) -> bool (!fs-ro !exec)
+    (if (or (null p) (not (rm-rf-allowed-p p)))
+      nil
+      (fx= (car (sys-exec (list "rm" "-rf" "--" p) "")) 0)))
 
   ;; Executes argv with optional stdin and returns #(exit-code stdout stderr).
   (def exec-cmd ((argv (list str)) (stdin (? str))) -> (vec any) !exec

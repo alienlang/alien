@@ -120,52 +120,59 @@
   (let* ((env-build (sh/getenv "BUILD"))
          (build (if (and (stringp env-build) (fx> (len env-build) 0)) env-build "build"))
          (alien (cat (sh/abs-path build) "/alien"))
-         (dir (sh/mktemp-dir "exportc-leaf-adt"))
-         (src (cat dir "/leaf.aln"))
-         (obj (cat dir "/leaf.o"))
-         (airl-src (cat dir "/airl.aln"))
-         (airl (cat dir "/airl.l")))
-    (adt-check "native alien binary present" (sh/file-p alien))
-    (write-file src (adt-source))
-    (adt-run (list alien "-O2" "--lib" "--out-obj" obj "--file" src))
-    (adt-check "ELF .o emitted" (sh/file-p obj))
-    (let* ((od (sh/which "objdump"))
-           (rows (if (null od) nil (s/split-lines (adt-run (list od "-d" obj))))))
-      (if (null rows)
-        (print "[SKIP] objdump not found")
-        (progn
-          (adt-check "ctrl_add1 hits #267 TC-free leaf fast path"
-            (adt-leaf-prefix-ok-p rows "ctrl_add1" 100000 nil))
-          (adt-check "which_direct (pure-fixnum control) hits #267 leaf fast path"
-            (adt-leaf-prefix-ok-p rows "which_direct" 100000 nil))
-          (adt-check "test_direct (ADT path) currently uses the general trampoline"
-            (adt-uses-general-p rows "test_direct" 100000 nil))
-          (adt-check "test_direct body contains no `call <eval-policy>`"
-            (adt-no-call-needle-p rows "test_direct" "<eval-policy>" nil))
-          (adt-check "test_direct body contains no `call <public>` / <private> / <unknown>"
-            (and (adt-no-call-needle-p rows "test_direct" "<public>" nil)
-                 (adt-no-call-needle-p rows "test_direct" "<private>" nil)
-                 (adt-no-call-needle-p rows "test_direct" "<unknown>" nil))))))
-    ;; AIR-L sanity: same module WITHOUT export-c so --emit-air-l is allowed; audit that
-    ;; eval-policy / public / private / unknown fully fold away from `direct`.
-    (write-file airl-src
-      (cat (adt-strip-exports (adt-source))
-        "(def xa-cli-main () -> i64 !io (print (direct 11)) 0)\n"))
-    (adt-run (list alien "-O2" "--emit-air-l" "--out" airl "--file" airl-src))
-    (let ((text (read-file airl)))
-      (adt-check "AIR-L numberp uses tag checks without `call.rt`"
-        (not (s/contains text "(call.rt (sym rt_b_numberp)")))
-      (adt-check "AIR-L direct has no `call (sym eval-policy)`"
-        (not (adt-airl-has-call-p text "eval-policy")))
-      (adt-check "AIR-L direct has no `call (sym public)` / <private> / <unknown>"
-        (and (not (adt-airl-has-call-p text "public"))
-             (not (adt-airl-has-call-p text "private"))
-             (not (adt-airl-has-call-p text "unknown")))))
-    ;; Optional: compile a freestanding C host that times which_direct/ctrl_add1 vs test_direct.
-    (adt-live-bench dir obj)
-    (sh/rm-rf dir)
-    (print "=== W2C export-c leaf ADT fold checks complete ===")
-    0))
+         (user-tmp (sh/getenv "ALIEN_MT_TMPDIR"))
+         (resolved (sh/resolve-scratch-dir user-tmp "exportc-leaf-adt")))
+    (if (null resolved)
+      (progn
+        (print-err (cat "[FAIL] refusing unsafe ALIEN_MT_TMPDIR: " (if (null user-tmp) "<mktemp-failed>" user-tmp)))
+        1)
+      (let* ((dir (car resolved))
+             (own (cdr resolved))
+             (src (cat dir "/leaf.aln"))
+             (obj (cat dir "/leaf.o"))
+             (airl-src (cat dir "/airl.aln"))
+             (airl (cat dir "/airl.l")))
+        (adt-check "native alien binary present" (sh/file-p alien))
+        (write-file src (adt-source))
+        (adt-run (list alien "-O2" "--lib" "--out-obj" obj "--file" src))
+        (adt-check "ELF .o emitted" (sh/file-p obj))
+        (let* ((od (sh/which "objdump"))
+               (rows (if (null od) nil (s/split-lines (adt-run (list od "-d" obj))))))
+          (if (null rows)
+            (print "[SKIP] objdump not found")
+            (progn
+              (adt-check "ctrl_add1 hits #267 TC-free leaf fast path"
+                (adt-leaf-prefix-ok-p rows "ctrl_add1" 100000 nil))
+              (adt-check "which_direct (pure-fixnum control) hits #267 leaf fast path"
+                (adt-leaf-prefix-ok-p rows "which_direct" 100000 nil))
+              (adt-check "test_direct (ADT path) currently uses the general trampoline"
+                (adt-uses-general-p rows "test_direct" 100000 nil))
+              (adt-check "test_direct body contains no `call <eval-policy>`"
+                (adt-no-call-needle-p rows "test_direct" "<eval-policy>" nil))
+              (adt-check "test_direct body contains no `call <public>` / <private> / <unknown>"
+                (and (adt-no-call-needle-p rows "test_direct" "<public>" nil)
+                     (adt-no-call-needle-p rows "test_direct" "<private>" nil)
+                     (adt-no-call-needle-p rows "test_direct" "<unknown>" nil))))))
+        ;; AIR-L sanity: same module WITHOUT export-c so --emit-air-l is allowed; audit that
+        ;; eval-policy / public / private / unknown fully fold away from `direct`.
+        (write-file airl-src
+          (cat (adt-strip-exports (adt-source))
+            "(def xa-cli-main () -> i64 !io (print (direct 11)) 0)\n"))
+        (adt-run (list alien "-O2" "--emit-air-l" "--out" airl "--file" airl-src))
+        (let ((text (read-file airl)))
+          (adt-check "AIR-L numberp uses tag checks without `call.rt`"
+            (not (s/contains text "(call.rt (sym rt_b_numberp)")))
+          (adt-check "AIR-L direct has no `call (sym eval-policy)`"
+            (not (adt-airl-has-call-p text "eval-policy")))
+          (adt-check "AIR-L direct has no `call (sym public)` / <private> / <unknown>"
+            (and (not (adt-airl-has-call-p text "public"))
+                 (not (adt-airl-has-call-p text "private"))
+                 (not (adt-airl-has-call-p text "unknown")))))
+        ;; Optional: compile a freestanding C host that times which_direct/ctrl_add1 vs test_direct.
+        (adt-live-bench dir obj)
+        (if own (sh/rm-rf dir) nil)
+        (print "=== W2C export-c leaf ADT fold checks complete ===")
+        0))))
 
 ;; Freestanding C host: fast which_direct & ctrl_add1 call cycles vs the slow test_direct call.
 (def- adt-live-host () -> str

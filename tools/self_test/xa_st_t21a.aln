@@ -70,7 +70,7 @@
 (def- xat-t21a-project ((td str) (sub str) (files list)) (!fs !exec)
   (let* ((dir (xat-path-join td sub))
          (cache (xat-path-join dir "cache"))
-         (_mk (sys-exec (list "/bin/sh" "-c" "rm -rf \"$1\" && mkdir -p \"$2\" && chmod 700 \"$1\" \"$2\"" "_" dir cache) ""))
+         (_mk (sys-exec (list "/bin/sh" "-c" "rm -rf -- \"$1\" && mkdir -p -- \"$2\" && chmod -- 700 \"$1\" \"$2\"" "_" dir cache) ""))
          (_w (xat-t21a-write-files dir files))
          (man (xat-put-file dir "app.manifest" (xat-t21a-manifest-text files ""))))
     (list man cache (xat-path-join dir "out_elf"))))
