@@ -1403,12 +1403,14 @@
                (full-sb-p (xa-air-m4b-tramp-par-sb-ir a7))
                (t (let ((b0 (if clone-p (xa-air-m4b-tramp-clone-only-ir a7) a7)))
                     (if sblj-p (xa-air-m4b-tramp-sblj-raw-ir b0 nil) b0)))))
-         (a9 (if crc-p (xa-rt-crc32c-hw-onto a8) (xa-rt-crc32c-detect-onto a8))))
-    (reverse a9)))
+         (a9 (if crc-p (xa-rt-crc32c-hw-onto a8) (xa-rt-crc32c-detect-onto a8)))
+         (a10 (if (not (fx= (fxand mask 16384) 0)) (xa-rt-x64-sys-time-ns-onto a9) a9))
+         (a11 (if (not (fx= (fxand mask 32768) 0)) (xa-rt-x64-u8-copy-avx512-onto a10) a10)))
+    (reverse a11)))
 
 ;; Assemble the startup path, leaving out the generic dispatcher only for a proven custom CLI export.
 (def xa-air-m4b-trampoline-ir-opts (cli-main-p)
-  (xa-air-m4b-trampoline-ir-mask (if cli-main-p 7167 7166)))
+  (xa-air-m4b-trampoline-ir-mask (if cli-main-p 64511 64510)))
 
 ;; General-purpose trampoline layout used by JIT hosts and by template/self-test tooling.
 (def xa-air-m4b-trampoline-ir ()

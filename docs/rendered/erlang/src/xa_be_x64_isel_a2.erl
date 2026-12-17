@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 86 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 87 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_emit_loadx/8, xa_be_x64_emit_storex/7, xa_be_x64_emit_store_wb/6, xa_be_x64_csp_saves/2, xa_be_x64_pairs_max_raw/2, xa_be_x64_plan_max_raw/2, xa_be_x64_emit_csp_saves_cold/3, xa_be_x64_emit_csp_restores_cold/3, xa_be_x64_emit_in/3, xa_be_x64_emit_csp_saves_in/4, xa_be_x64_emit_csp_restores_in/4, xa_be_x64_lower_inst_op_c/19, xa_be_x64_try_fpx_alloca_call/7, xa_be_x64_try_fpx_scratch_call/7, xa_be_x64_emit_alloc_hdr/3, xa_air_os_da_loop_set_ex/3, xa_be_x64_mark_os_direct_allocs/1, xa_be_x64_emit_alloc_const_fast/8, xa_be_x64_emit_alloc/11, xa_be_x64_emit_alloc_fill_post/10, xa_be_x64_emit_alloc_fill_wb/7, xa_be_x64_emit_fill_clo_env/4, xa_be_x64_stage_args_loop/8, xa_be_x64_stage_argv_loop/8, xa_be_x64_scrub_stage_slots/3, xa_be_x64_scrub_stage_slots_loop/4, xa_be_x64_emit_clo_new/8, xa_be_x64_split_call_args/10, xa_be_x64_store_extra_call_args/7, xa_be_x64_store_extra_call_args_loop/8, xa_be_x64_load_imm_call_args/6, xa_be_x64_emit_fixed_args_setup/8, xa_be_x64_mv_reg_for_idx/1, xa_be_x64_emit_recv_fill_nil_xlocs/3, xa_be_x64_mv_build_parcopy_123/4, xa_be_x64_mv_off_ok_p/1, xa_be_x64_fp_ret_count_ok_p/1, xa_be_x64_emit_recv_mv_extra_4plus/5, xa_be_x64_drop_first_n/2, xa_be_x64_emit_mv_gpr_recv_core/6, xa_be_x64_vname_live_p/3, xa_be_x64_split_recv_dsts/9, xa_be_x64_emit_recv_results/5, xa_be_x64_dsts_unused_p/2, xa_be_x64_mv_live_dsts/2, xa_be_x64_mv_post_clear/3, xa_be_x64_emit_recv_exact/5, xa_be_x64_emit_recv_exact_4plus/4, xa_be_x64_args_all_gpr_p/2, xa_be_x64_emit_call_clo/8, xa_be_x64_emit_wr_probe_br/10, xa_be_x64_emit_call_rt/8, xa_be_x64_count_c_args/4, xa_be_x64_emit_recv_c_ret/5, xa_be_x64_classify_c_args_loop/8, xa_be_x64_c_gpr_name/2, xa_be_x64_win64_gpr_id/1, xa_be_x64_c_fpr_name/1, xa_be_x64_store_c_stack_args/7, xa_be_x64_split_c_reg_args/6, xa_be_x64_win64_dup_var_floats/3, xa_be_x64_emit_c_reg_args/8, xa_be_x64_emit_call_ext_raw_td/9, xa_be_x64_emit_call_ext_td/9, xa_be_x64_emit_call_ext/8, xa_be_x64_emit_fminmax/8]).
+-export([xa_be_x64_emit_loadx/8, xa_be_x64_emit_storex/7, xa_be_x64_emit_store_wb/6, xa_be_x64_csp_saves/2, xa_be_x64_pairs_max_raw/2, xa_be_x64_plan_max_raw/2, xa_be_x64_emit_csp_saves_cold/3, xa_be_x64_emit_csp_restores_cold/3, xa_be_x64_emit_in/3, xa_be_x64_emit_csp_saves_in/4, xa_be_x64_emit_csp_restores_in/4, xa_be_x64_lower_inst_op_c/19, xa_be_x64_try_fpx_alloca_call/7, xa_be_x64_try_fpx_scratch_call/7, xa_be_x64_emit_alloc_hdr/3, xa_air_os_da_loop_set_ex/3, xa_be_x64_mark_os_direct_allocs/1, xa_be_x64_emit_alloc_const_fast/8, xa_be_x64_emit_alloc/11, xa_be_x64_emit_alloc_fill_post/10, xa_be_x64_emit_alloc_fill_wb/7, xa_be_x64_emit_fill_clo_env/4, xa_be_x64_stage_args_loop/8, xa_be_x64_stage_argv_loop/8, xa_be_x64_scrub_stage_slots/3, xa_be_x64_scrub_stage_slots_loop/4, xa_be_x64_emit_clo_new/8, xa_be_x64_split_call_args/10, xa_be_x64_store_extra_call_args/7, xa_be_x64_store_extra_call_args_loop/8, xa_be_x64_load_imm_call_args/6, xa_be_x64_emit_fixed_args_setup/8, xa_be_x64_mv_reg_for_idx/1, xa_be_x64_emit_recv_fill_nil_xlocs/3, xa_be_x64_mv_build_parcopy_123/4, xa_be_x64_mv_off_ok_p/1, xa_be_x64_fp_ret_count_ok_p/1, xa_be_x64_emit_recv_mv_extra_4plus/5, xa_be_x64_drop_first_n/2, xa_be_x64_emit_mv_gpr_recv_core/6, xa_be_x64_vname_live_p/3, xa_be_x64_split_recv_dsts/9, xa_be_x64_emit_recv_results/5, xa_be_x64_dsts_unused_p/2, xa_be_x64_mv_live_dsts/2, xa_be_x64_mv_post_clear/3, xa_be_x64_emit_recv_exact/5, xa_be_x64_emit_recv_exact_4plus/4, xa_be_x64_args_all_gpr_p/2, xa_be_x64_emit_call_clo_raw/8, xa_be_x64_emit_call_clo/8, xa_be_x64_emit_wr_probe_br/10, xa_be_x64_emit_call_rt/8, xa_be_x64_count_c_args/4, xa_be_x64_emit_recv_c_ret/5, xa_be_x64_classify_c_args_loop/8, xa_be_x64_c_gpr_name/2, xa_be_x64_win64_gpr_id/1, xa_be_x64_c_fpr_name/1, xa_be_x64_store_c_stack_args/7, xa_be_x64_split_c_reg_args/6, xa_be_x64_win64_dup_var_floats/3, xa_be_x64_emit_c_reg_args/8, xa_be_x64_emit_call_ext_raw_td/9, xa_be_x64_emit_call_ext_td/9, xa_be_x64_emit_call_ext/8, xa_be_x64_emit_fminmax/8]).
 
 %% Lower indexed `l.loadx` without forced zero-extension via `xa-be-x64-emit-loadx-ex`.
 xa_be_x64_emit_loadx(DstXloc, Args, Dty, LocMap, Vmap, Fr, DataMap, St) ->
@@ -792,43 +792,40 @@ xa_air_os_da_scc_dfs(Blocks, Nb, Blkidx, ScanP, Dfs, Tstk, Disc, Low, Onstk, Tim
         true ->
             case (NextR >= Nb) of
                 true -> Lset;
-                false ->
-                    case (al_at(Disc, NextR) >= 0) of
-                        true ->
-                            xa_air_os_da_scc_dfs(
-                                Blocks,
-                                Nb,
-                                Blkidx,
-                                ScanP,
-                                nil,
-                                Tstk,
-                                Disc,
-                                Low,
-                                Onstk,
-                                Timer,
-                                Lset,
-                                al_wrap((NextR + 1))
-                            );
-                        false ->
-                            D1 = i64_vec_set(Disc, NextR, Timer),
-                            L1 = i64_vec_set(Low, NextR, Timer),
-                            O1 = i64_vec_set(Onstk, NextR, 1),
-                            Ss = xa_air_opt_blk_succs_opt(al_at(Blocks, NextR), Blkidx, ScanP),
-                            xa_air_os_da_scc_dfs(
-                                Blocks,
-                                Nb,
-                                Blkidx,
-                                ScanP,
-                                [al_cons(NextR, Ss)],
-                                al_cons(NextR, Tstk),
-                                D1,
-                                L1,
-                                O1,
-                                al_wrap((Timer + 1)),
-                                Lset,
-                                al_wrap((NextR + 1))
-                            )
-                    end
+                false -> case (al_at(Disc, NextR) >= 0) of
+                    true -> xa_air_os_da_scc_dfs(
+                        Blocks,
+                        Nb,
+                        Blkidx,
+                        ScanP,
+                        nil,
+                        Tstk,
+                        Disc,
+                        Low,
+                        Onstk,
+                        Timer,
+                        Lset,
+                        al_wrap((NextR + 1))
+                    );
+                    false -> D1 = i64_vec_set(Disc, NextR, Timer),
+                    L1 = i64_vec_set(Low, NextR, Timer),
+                    O1 = i64_vec_set(Onstk, NextR, 1),
+                    Ss = xa_air_opt_blk_succs_opt(al_at(Blocks, NextR), Blkidx, ScanP),
+                    xa_air_os_da_scc_dfs(
+                        Blocks,
+                        Nb,
+                        Blkidx,
+                        ScanP,
+                        [al_cons(NextR, Ss)],
+                        al_cons(NextR, Tstk),
+                        D1,
+                        L1,
+                        O1,
+                        al_wrap((Timer + 1)),
+                        Lset,
+                        al_wrap((NextR + 1))
+                    )
+                end
             end;
         false ->
             Fr = al_car(Dfs),
@@ -2159,6 +2156,38 @@ xa_be_x64_args_all_gpr_p(Args, Valtbl) ->
             end
     end.
 
+%% Lower privileged `call.clo` with `raw-direct` attr: bypass tag/arity checks and rt_call_clo slow stub (vDSO fast path).
+xa_be_x64_emit_call_clo_raw(Dsts, Args, LocMap, Vmap, Fr, Valtbl, DataMap, St) ->
+    OpClo = al_car(Args),
+    Cargs = al_cdr(Args),
+    case ((xa_list_len(Cargs) =< 6) andalso
+        (xa_list_len(Dsts) =< 1) andalso
+        al_truthy(xa_be_x64_args_all_gpr_p(Cargs, Valtbl))) of
+        true ->
+            VarP = (xa_air_v_op_tag(OpClo) =:= var),
+            Cp = case al_truthy(VarP) of
+                true -> [al_cons("r10", maps:get(xa_air_ra_vmap_get(Vmap, xa_air_v_op_arg1(OpClo)), LocMap, nil))];
+                false -> nil
+            end,
+            S2 = xa_be_x64_emit_fixed_args_setup(Cargs, Cp, Valtbl, LocMap, Vmap, Fr, DataMap, St),
+            S3 = case al_truthy(VarP) of
+                true -> S2;
+                false -> xa_be_x64_load_op_gpr(OpClo, 10, LocMap, Vmap, Fr, nil, DataMap, S2)
+            end,
+            xa_be_x64_emit_recv_results(
+                Dsts,
+                LocMap,
+                Vmap,
+                Fr,
+                begin
+                    _Th1 = S3,
+                    _Th2 = xa_be_x64_emit([2, 11, 10, 4], _Th1),
+                    xa_be_x64_emit([59, 11], _Th2)
+                end
+            );
+        false -> error("xa-be-x64: raw-direct call.clo requires <=6 GPR args and <=1 result")
+    end.
+
 %% Lower call.clo / h.mv.call: inline tag-4 + arity check with direct indirect call for <=6 GPR args,
 %% falling back to GC-staged argv + rt_call_clo for variadic, mismatched, or multi-value calls.
 xa_be_x64_emit_call_clo(Dsts, Args, LocMap, Vmap, Fr, Valtbl, DataMap, St) ->
@@ -2251,8 +2280,7 @@ xa_be_x64_emit_call_clo(Dsts, Args, LocMap, Vmap, Fr, Valtbl, DataMap, St) ->
     end.
 
 %% Nursery-window half of the inline TC-window probes: `ro >=u gs:[16]` (nursery-start) and `ro >=u gs:[65488]`
-%% (arena-base) else jump to `lmiss`, then `cmp ro, r13` (the pinned nursery end) taking `j<last-cc> last-lbl`. Reads
-%% only clean TC slots and clobbers r10 and RFLAGS.
+%% (arena-base) else jump to `lmiss`, then `cmp ro, r13` (pinned nursery end) taking `j<last-cc> last-lbl`.
 % local
 xa_be_x64_emit_nursery_win(Ro, Lmiss, LastCc, LastLbl, St) ->
     _Th1 = St,
@@ -2418,7 +2446,16 @@ xa_be_x64_emit_call_rt(Dsts, Args, LocMap, Vmap, Fr, Valtbl, DataMap, St) ->
                     false -> St1_1 = begin
                         _Th1_3 = St0,
                         _Th2_3 = xa_be_x64_emit_fixed_args_setup(Cargs, nil, Valtbl, LocMap, Vmap, Fr, DataMap, _Th1_3),
-                        xa_be_x64_emit([9, RtName], _Th2_3)
+                        xa_be_x64_emit(
+                            [
+                                9,
+                                case (RtName =:= "rt_w1f_u8_copy_fast") of
+                                    true -> "rt_x64_u8_copy_fast";
+                                    false -> RtName
+                                end
+                            ],
+                            _Th2_3
+                        )
                     end,
                     xa_be_x64_emit_recv_results(Dsts, LocMap, Vmap, Fr, St1_1)
                 end

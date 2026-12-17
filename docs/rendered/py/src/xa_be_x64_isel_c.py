@@ -1843,10 +1843,23 @@ def xa_be_x64_lower_call_op(ins, ctx, st, opstr, args, dsts, data_map, loc_map, 
         else:
             return xa_be_x64_mv_post_clear(dsts, rdsts, xa_be_x64_emit_recv_results(rdsts, loc_map, vmap, fr, st1))
     elif al_equal(opstr, "call.rt"):
+        td = (ctx[13] if (al_len(ctx) > 13) else None)
+        flm = ctx[0]
+        acr_mode = al_or(
+            xa_cmod_acr_preempt_p(nth(2, st)),
+            lambda: (mapp(flm) and (al_bool(("__acr_b_self" in flm)) or al_bool(("rt_acr_gc_run" in flm))))
+        )
+        a1 = (
+            cons([sym("imm-sym"), "rt_x64_sys_time_ns"], tail(args))
+            if ((td is None) and
+                (not al_truthy(acr_mode)) and
+                al_equal(xa_air_v_callee_name(args), "rt_b_sys_time_ns"))
+            else args
+        )
         return xa_be_x64_mv_post_clear(
             dsts,
             rdsts,
-            xa_be_x64_emit_call_rt(rdsts, args, loc_map, vmap, fr, valtbl, data_map, st)
+            xa_be_x64_emit_call_rt(rdsts, a1, loc_map, vmap, fr, valtbl, data_map, st)
         )
     elif al_equal(opstr, "call.ext"):
         td = (ctx[13] if (al_len(ctx) > 13) else None)
@@ -1858,7 +1871,11 @@ def xa_be_x64_lower_call_op(ins, ctx, st, opstr, args, dsts, data_map, loc_map, 
         return xa_be_x64_mv_post_clear(
             dsts,
             rdsts,
-            xa_be_x64_emit_call_clo(rdsts, args, loc_map, vmap, fr, valtbl, data_map, st)
+            (
+                xa_be_x64_emit_call_clo_raw(rdsts, args, loc_map, vmap, fr, valtbl, data_map, st)
+                if al_truthy(xa_air_v_has_attr_p(xa_air_inst_attrs(ins), "raw-direct"))
+                else xa_be_x64_emit_call_clo(rdsts, args, loc_map, vmap, fr, valtbl, data_map, st)
+            )
         )
     else:
         raise RuntimeError(("Unsupported AIR-L instruction in xa_be_x64: " + opstr))

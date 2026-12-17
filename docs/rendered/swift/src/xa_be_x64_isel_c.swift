@@ -2048,10 +2048,16 @@ func xaBeX64LowerCallOp(_ ins: Any?, _ ctx: Any?, _ st: Any?, _ opstr: Any?, _ a
             return xaBeX64MvPostClear(dsts, rdsts, xaBeX64EmitRecvResults(rdsts, locMap, vmap, fr, st1))
         }
     } else if opstr == "call.rt" {
+        let td = (Int64(ctx.count) > 13 ? ctx[13] : nil)
+        let flm = ctx[0]
+        let acrMode = ((xaCmodAcrPreemptP(nth(2, st))) != nil ||
+            (mapp(flm) &&
+                ((flm.index(forKey: "__acr_b_self") != nil) || (flm.index(forKey: "rt_acr_gc_run") != nil))))
+        let a1 = ((td == nil && !(acrMode != nil) && xaAirVCalleeName(args) == "rt_b_sys_time_ns") ? (["imm-sym", "rt_x64_sys_time_ns"], args.1) : args)
         return xaBeX64MvPostClear(
             dsts,
             rdsts,
-            xaBeX64EmitCallRt(rdsts, args, locMap, vmap, fr, valtbl, dataMap, st)
+            xaBeX64EmitCallRt(rdsts, a1, locMap, vmap, fr, valtbl, dataMap, st)
         )
     } else if opstr == "call.ext" {
         let td = (Int64(ctx.count) > 13 ? ctx[13] : nil)
@@ -2063,7 +2069,7 @@ func xaBeX64LowerCallOp(_ ins: Any?, _ ctx: Any?, _ st: Any?, _ opstr: Any?, _ a
         return xaBeX64MvPostClear(
             dsts,
             rdsts,
-            xaBeX64EmitCallClo(rdsts, args, locMap, vmap, fr, valtbl, dataMap, st)
+            ((xaAirVHasAttrP(xaAirInstAttrs(ins), "raw-direct")) != nil ? xaBeX64EmitCallCloRaw(rdsts, args, locMap, vmap, fr, valtbl, dataMap, st) : xaBeX64EmitCallClo(rdsts, args, locMap, vmap, fr, valtbl, dataMap, st))
         )
     } else {
         fatalError("Unsupported AIR-L instruction in xa_be_x64: " + opstr)

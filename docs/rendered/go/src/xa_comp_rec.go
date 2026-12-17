@@ -5982,9 +5982,11 @@ func xaBeX64SwFtProPureP(xs any) any {
 }
 
 // local
-func xaBeX64SwFtInstOkP(ins any) any {
+func xaBeX64SwFtInstOkP(ins any, extP any) any {
 	op := alHead(ins)
-	if (((op == 3) || (op == 136)) && (xaListLen(ins) == 4)) {
+	if (alTruthy(extP) && alEqual(ins, []any{9, "rt_x64_wr_slow"})) {
+		return true
+	} else if (((op == 3) || (op == 136)) && (xaListLen(ins) == 4)) {
 		b := nth(1, ins)
 		d := nth(2, ins)
 		src := nth(3, ins)
@@ -5999,7 +6001,9 @@ func xaBeX64SwFtInstOkP(ins any) any {
 			(!alTruthy(xaBeX64SwCsRegP(src))))
 	} else {
 		pi := xaBeX64SwPureInfo(ins, nil)
-		return ((!(pi == nil)) && ((alHead(pi) & 61496) == 0) && ((alTail(pi) & 61496) == 0))
+		return ((!(pi == nil)) &&
+			((alHead(pi) & func() any { if alTruthy(extP) { return 49208 }; return 61496 }()) == 0) &&
+			((alTail(pi) & 61496) == 0))
 	}
 }
 
@@ -6070,66 +6074,89 @@ func xaBeX64SwFtSkipEpi(xs any, nrest any) any {
 	}
 }
 
-// True when neither `lslow` nor any `ft-br` target in `xs` points to a label inside `pfx-lbls`.
+// True when every external `ft-br` target in `xs` (not in `pfx-lbls`) exists in `tails` with dead flags on entry.
 // local
-func xaBeX64SwFtBrsOutsideP(xs any, lslow any, pfxLbls any) any {
-	if alHas(pfxLbls, lslow) {
-		return nil
-	} else if (xs == nil) {
+func xaBeX64SwFtExtOkP(xs any, pfxLbls any, tails any) any {
+	if (xs == nil) {
 		return true
-	} else if (alEq(alHead(alHead(xs)), alSym("ft-br")) && alHas(pfxLbls, nth(2, alHead(xs)))) {
-		return nil
+	} else if alEq(alHead(alHead(xs)), alSym("ft-br")) {
+		tgt := nth(2, alHead(xs))
+		if alHas(pfxLbls, tgt) {
+			return xaBeX64SwFtExtOkP(alTail(xs), pfxLbls, tails)
+		} else {
+			tt := alGet(tails, tgt)
+			return alAnd(
+				(!(tt == nil)),
+				func() any {
+					return alAnd(
+						xaBeX64SwFtFlagsDeadP(tt, tails, 4),
+						func() any {
+							return xaBeX64SwFtExtOkP(alTail(xs), pfxLbls, tails)
+						},
+					)
+				},
+			)
+		}
 	} else {
-		return xaBeX64SwFtBrsOutsideP(alTail(xs), lslow, pfxLbls)
+		return xaBeX64SwFtExtOkP(alTail(xs), pfxLbls, tails)
 	}
 }
 
 // local
-func xaBeX64SwFtScan(xs any, k any, tails any, pfxAcc any, pfxLbls any) any {
-	if ((xs == nil) || (k >= 32)) {
+func xaBeX64SwFtScan(xs any, k any, tails any, pfxAcc any, pfxLbls any, extP any) any {
+	if ((xs == nil) || (k >= func() any { if alTruthy(extP) { return 96 }; return 32 }())) {
 		return nil
 	} else {
 		ins := alHead(xs)
 		r1 := alTail(xs)
 		op := alHead(ins)
-		if ((op == 0) && alTruthy(xaBeX64PeepLocalLblP(nth(1, ins)))) {
-			return xaBeX64SwFtScan(r1, k, tails, alCons(ins, pfxAcc), alPut(pfxLbls, nth(1, ins), true))
+		hasMv0 := alAnd(extP, func() any { return ((k > 0) && alEqual(ins, []any{150, 224, 0})) })
+		epi0 := func() any { if (alTruthy(extP) && (k > 0)) { return xaBeX64SwFtSkipEpi(func() any { if alTruthy(hasMv0) { return r1 }; return xs }(), 0) }; return nil }()
+		if ((!(epi0 == nil)) &&
+			alTruthy(xaBeX64SwFtNoRefP(epi0, pfxLbls)) &&
+			alTruthy(xaBeX64SwFtExtOkP(pfxAcc, pfxLbls, tails))) {
+			return []any{reverse(pfxAcc), nil, nil, epi0, hasMv0, pfxLbls}
+		} else if ((op == 0) && alTruthy(xaBeX64PeepLocalLblP(nth(1, ins)))) {
+			return xaBeX64SwFtScan(r1, k, tails, alCons(ins, pfxAcc), alPut(pfxLbls, nth(1, ins), true), extP)
 		} else if ((op == 5) && alTruthy(xaBeX64PeepLocalLblP(nth(2, ins)))) {
 			tgt := nth(2, ins)
 			hasLbl := (pairp(r1) && (alHead(alHead(r1)) == 0))
 			e0 := func() any { if alTruthy(hasLbl) { return alTail(r1) }; return r1 }()
 			hasMv := (pairp(e0) && alEqual(alHead(e0), []any{150, 224, 0}))
-			epiIn := func() any { if alTruthy(hasMv) { return alTail(e0) }; return e0 }()
-			remAfterEpi := xaBeX64SwFtSkipEpi(epiIn, 0)
+			remAfterEpi := xaBeX64SwFtSkipEpi(func() any { if alTruthy(hasMv) { return alTail(e0) }; return e0 }(), 0)
 			ttail := alGet(tails, tgt)
-			if ((!(remAfterEpi == nil)) &&
+			if alHas(pfxLbls, tgt) {
+				return nil
+			} else if ((!(remAfterEpi == nil)) &&
 				(!(ttail == nil)) &&
 				alTruthy(xaBeX64SwFtFlagsDeadP(ttail, tails, 4)) &&
 				alTruthy(xaBeX64SwFtNoRefP(
 					func() any { if alTruthy(hasLbl) { return r1 }; return remAfterEpi }(),
 					pfxLbls,
 				)) &&
-				alTruthy(xaBeX64SwFtBrsOutsideP(pfxAcc, tgt, pfxLbls))) {
+				alTruthy(xaBeX64SwFtExtOkP(pfxAcc, pfxLbls, tails))) {
 				return []any{
 					reverse(pfxAcc),
 					nth(1, ins),
 					tgt,
 					func() any { if alTruthy(hasLbl) { return r1 }; return remAfterEpi }(),
 					hasMv,
+					pfxLbls,
 				}
-			} else if ((!(ttail == nil)) && alTruthy(xaBeX64SwFtFlagsDeadP(ttail, tails, 4))) {
+			} else if ((!(ttail == nil)) && (alTruthy(extP) || alTruthy(xaBeX64SwFtFlagsDeadP(ttail, tails, 4)))) {
 				return xaBeX64SwFtScan(
 					r1,
 					alWrap((k + 1)),
 					tails,
 					alCons([]any{alSym("ft-br"), nth(1, ins), tgt}, pfxAcc),
 					pfxLbls,
+					extP,
 				)
 			} else {
 				return nil
 			}
-		} else if alTruthy(xaBeX64SwFtInstOkP(ins)) {
-			return xaBeX64SwFtScan(r1, alWrap((k + 1)), tails, alCons(ins, pfxAcc), pfxLbls)
+		} else if alTruthy(xaBeX64SwFtInstOkP(ins, extP)) {
+			return xaBeX64SwFtScan(r1, alWrap((k + 1)), tails, alCons(ins, pfxAcc), pfxLbls, extP)
 		} else {
 			return nil
 		}
@@ -6137,55 +6164,121 @@ func xaBeX64SwFtScan(xs any, k any, tails any, pfxAcc any, pfxLbls any) any {
 }
 
 // local
-func xaBeX64SwFtEmit(xs any, pro any, cmod any, pfxAcc any, stubsAcc any) any {
+func xaBeX64SwFtEmit(xs any, pro any, pfxLbls any, cmod any, pfxAcc any, stubsAcc any, seenM any) any {
 	if (xs == nil) {
 		return []any{reverse(pfxAcc), stubsAcc, cmod}
 	} else {
 		ins := alHead(xs)
 		if alEq(alHead(ins), alSym("ft-br")) {
-			lp := xaCmodLabel(".Lswf_", cmod)
-			slbl := alHead(lp)
-			st1 := alCons([]any{7, nth(2, ins)}, xaRevPrepend(pro, alCons([]any{0, slbl}, stubsAcc)))
-			return xaBeX64SwFtEmit(alTail(xs), pro, alTail(lp), alCons([]any{5, nth(1, ins), slbl}, pfxAcc), st1)
+			tgt := nth(2, ins)
+			if alHas(pfxLbls, tgt) {
+				return xaBeX64SwFtEmit(
+					alTail(xs),
+					pro,
+					pfxLbls,
+					cmod,
+					alCons([]any{5, nth(1, ins), tgt}, pfxAcc),
+					stubsAcc,
+					seenM,
+				)
+			} else if stringp(alGet(seenM, tgt)) {
+				return xaBeX64SwFtEmit(
+					alTail(xs),
+					pro,
+					pfxLbls,
+					cmod,
+					alCons([]any{5, nth(1, ins), alGet(seenM, tgt)}, pfxAcc),
+					stubsAcc,
+					seenM,
+				)
+			} else {
+				lp := xaCmodLabel(".Lswf_", cmod)
+				slbl := alHead(lp)
+				st1 := alCons([]any{7, tgt}, xaRevPrepend(pro, alCons([]any{0, slbl}, stubsAcc)))
+				return xaBeX64SwFtEmit(
+					alTail(xs),
+					pro,
+					pfxLbls,
+					alTail(lp),
+					alCons([]any{5, nth(1, ins), slbl}, pfxAcc),
+					st1,
+					alPut(seenM, tgt, slbl),
+				)
+			}
 		} else {
-			return xaBeX64SwFtEmit(alTail(xs), pro, cmod, alCons(ins, pfxAcc), stubsAcc)
+			return xaBeX64SwFtEmit(alTail(xs), pro, pfxLbls, cmod, alCons(ins, pfxAcc), stubsAcc, seenM)
 		}
 	}
 }
 
 func xaBeX64SwFallthroughRet(ir any, prePro any, pro any, rest any, fr any, spillM any, cmod any) any {
-	if (alTruthy(xaBeX64FrCountedP(fr)) ||
+	win64P := alAnd((!(cmod == nil)), func() any { return xaTgtWin64AbiP(xaCmodTargetDesc(cmod)) })
+	rtP := alAnd(
+		pairp(prePro),
+		func() any {
+			return alAnd(
+				pairp(alHead(prePro)),
+				func() any {
+					return alAnd(
+						(alHead(alHead(prePro)) == 0),
+						func() any {
+							return alAnd(
+								stringp(nth(1, alHead(prePro))),
+								func() any {
+									return stringEqAt(nth(1, alHead(prePro)), 0, "rt_")
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+	extP := alAnd(
+		(!(cmod == nil)),
+		func() any {
+			return alAnd(
+				xaCmodO2P(cmod),
+				func() any {
+					return ((!alTruthy(xaCmodOptSizeP(cmod))) && (!alTruthy(win64P)) && (!alTruthy(rtP)))
+				},
+			)
+		},
+	)
+	if (((!alTruthy(extP)) && alTruthy(xaBeX64FrCountedP(fr))) ||
 		(!(spillM == 0)) ||
 		(xaListLen(pro) > 16) ||
 		(!alTruthy(xaBeX64SwFtProPureP(pro)))) {
 		return alCons(ir, cmod)
 	} else {
 		tails := xaBeX64SwLocalTails(rest, map[any]any{})
-		sc := xaBeX64SwFtScan(rest, 0, tails, nil, map[any]any{})
+		sc := xaBeX64SwFtScan(rest, 0, tails, nil, map[any]any{}, extP)
 		if (sc == nil) {
 			return alCons(ir, cmod)
 		} else {
-			em := xaBeX64SwFtEmit(nth(0, sc), pro, cmod, nil, nil)
+			em := xaBeX64SwFtEmit(nth(0, sc), pro, nth(5, sc), cmod, nil, nil, map[any]any{})
 			pfx := nth(0, em)
 			stubs := reverse(nth(1, em))
 			cmod1 := nth(2, em)
-			win64P := alAnd((!(cmod == nil)), func() any { return xaTgtWin64AbiP(xaCmodTargetDesc(cmod)) })
-			if (alTruthy(win64P) && (!(stubs == nil))) {
+			cc := nth(1, sc)
+			if ((alTruthy(win64P) && (!(stubs == nil))) ||
+				(alTruthy(xaBeX64FrCountedP(fr)) && (stubs == nil) && (cc == nil))) {
 				return alCons(ir, cmod)
 			} else {
-				cc := nth(1, sc)
 				lslow := nth(2, sc)
 				rem := nth(3, sc)
 				hasMv := nth(4, sc)
-				lp := xaCmodLabel(".Lswp_", cmod1)
-				plbl := alHead(lp)
-				cmod2 := alTail(lp)
-				fallOk := (pairp(rem) && alEqual(alHead(rem), []any{0, lslow}))
-				slowHdr := func() any { if alTruthy(fallOk) { return alCons([]any{0, plbl}, pro) }; return xaAppendFast(alCons([]any{0, plbl}, pro), []any{[]any{7, lslow}}) }()
-				retSeq := func() any { if alTruthy(hasMv) { return []any{[]any{5, cc, plbl}, []any{150, 224, 0}, []any{21}} }; return []any{[]any{5, cc, plbl}, []any{21}} }()
 				tail1 := func() any { if (stubs == nil) { return rem }; return xaAppendFast(rem, stubs) }()
-				ir1 := xaAppendFast(prePro, xaAppendFast(pfx, xaAppendFast(retSeq, xaAppendFast(slowHdr, tail1))))
-				return alCons(ir1, cmod2)
+				if (cc == nil) {
+					retSeq := func() any { if alTruthy(hasMv) { return []any{[]any{150, 224, 0}, []any{21}} }; return []any{[]any{21}} }()
+					return alCons(xaAppendFast(prePro, xaAppendFast(pfx, xaAppendFast(retSeq, tail1))), cmod1)
+				} else {
+					lp := xaCmodLabel(".Lswp_", cmod1)
+					plbl := alHead(lp)
+					slowHdr := func() any { if (pairp(rem) && alEqual(alHead(rem), []any{0, lslow})) { return alCons([]any{0, plbl}, pro) }; return xaAppendFast(alCons([]any{0, plbl}, pro), []any{[]any{7, lslow}}) }()
+					retSeq := func() any { if alTruthy(hasMv) { return []any{[]any{5, cc, plbl}, []any{150, 224, 0}, []any{21}} }; return []any{[]any{5, cc, plbl}, []any{21}} }()
+					return alCons(xaAppendFast(prePro, xaAppendFast(pfx, xaAppendFast(retSeq, xaAppendFast(slowHdr, tail1)))), alTail(lp))
+				}
 			}
 		}
 	}

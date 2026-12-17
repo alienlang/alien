@@ -5108,11 +5108,36 @@ func xaAirRtPalVdsoClock() any {
 						[]any{alSym("call"), "rt_pal_vdso_lookup", []any{alSym("call"), "rt_pal_vdso_ehdr"}},
 					},
 					[]any{
-						alSym("store-rel"),
-						alSym("i64"),
-						[]any{alSym("i64->ptr"), alSym("entry")},
-						0,
-						[]any{alSym("$x13"), alSym("fn"), -2, alSym("fn")},
+						alSym("let"),
+						[]any{[]any{alSym("pub"), alSym("i64"), []any{alSym("$x13"), alSym("fn"), -2, alSym("fn")}}},
+						[]any{
+							alSym("store-rel"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), alSym("entry")},
+							0,
+							alSym("pub"),
+						},
+						[]any{
+							alSym("impl"),
+							[]any{
+								alSym("static"),
+								[]any{
+									alSym("impl"),
+									[]any{
+										alSym("x86-64"),
+										[]any{
+											alSym("store-rel"),
+											alSym("i64"),
+											[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_vdso_clock_fn"}},
+											0,
+											alSym("pub"),
+										},
+									},
+									[]any{alSym("portable"), []any{alSym("progn")}},
+								},
+							},
+							[]any{alSym("portable"), []any{alSym("progn")}},
+						},
 					},
 					[]any{alSym("ret"), alSym("fn")},
 				},
@@ -5196,7 +5221,7 @@ func xaAirRtPalVdsoClock() any {
 											[]any{
 												alSym("val->i64"),
 												[]any{
-													alSym("call-clo"),
+													alSym("call-clo-raw"),
 													[]any{alSym("i64->val"), []any{alSym("or"), alSym("clo"), 4}},
 													[]any{alSym("i64->val"), alSym("clk")},
 													[]any{alSym("i64->val"), alSym("ts_i")},
@@ -5224,7 +5249,12 @@ func xaAirRtPalVdsoClock() any {
 			nil,
 			alSym("->"),
 			[]any{alSym("val")},
-			[]any{alSym("call-void"), "rt_w1s_chk_cap", 1},
+			[]any{alSym("attrs"), alSym("noguard"), alSym("sv-nomv")},
+			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("call-void"), "rt_w1s_chk_cap", 1},
+			},
 			[]any{
 				alSym("let"),
 				[]any{[]any{alSym("tot"), alSym("i64"), 0}},
@@ -5251,6 +5281,25 @@ func xaAirRtPalVdsoClock() any {
 									[]any{alSym("$x6"), alSym("ts-i"), 0},
 									alSym("ns"),
 									[]any{alSym("$x6"), alSym("ts-i"), 8},
+								},
+								[]any{
+									alSym("if"),
+									[]any{
+										alSym("and"),
+										[]any{alSym("u<"), alSym("sec"), 1152921504},
+										[]any{alSym("u<"), alSym("ns"), 1000000000},
+									},
+									[]any{
+										alSym("ret"),
+										[]any{
+											alSym("fix-word"),
+											[]any{
+												alSym("shl"),
+												[]any{alSym("+"), []any{alSym("*"), alSym("sec"), 1000000000}, alSym("ns")},
+												3,
+											},
+										},
+									},
 								},
 								[]any{
 									alSym("if"),

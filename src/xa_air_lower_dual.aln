@@ -332,7 +332,9 @@
     (and (stringp nm) (null (nth 5 d)) (not (equal nm tfn))
          (or (not (xa-sb-get-val nm locals)) (xa-sb-has-p nm exports))
          (not (xa-air-l-cw-hook-name-p nm))
-         (or (xa-air-l-dual-f64-p (nth 6 d)) (and (equal (nth 2 d) 1) (pairp rg) (null (cdr rg)) (equal (car rg) "f64")))
+         (or (xa-air-l-dual-f64-p (nth 6 d)) (and (equal (nth 2 d) 1) (pairp rg) (null (cdr rg)) (equal (car rg) "f64"))
+             (and (xa-cmod-o2-p cmod) (not (xa-cmod-opt-size-p cmod))
+                  (xa-air-l-dual-tvec-p (nth 6 d) 0 nil) (not (xa-air-l-dual-self-rec-p nm (list (nth 4 d))))))
          (xa-air-l-dual-names-p (nth 9 d) (xa-list-len (nth 1 d)))
          (not (xa-sb-has-p (xa-air-l-dual-wname nm) fn-sigs))
          (not (xa-sb-has-p (xa-air-l-dual-wname nm)
@@ -483,7 +485,7 @@
 
 ;; Tag a worker function's `fn-sigs` entry with internal `'w13b-worker` marker and `kind` (never set on user fns).
 (def- xa-air-w13b-mark-worker-sig (sig kind)
-  (list (nth 0 sig) (nth 1 sig) (nth 2 sig) (nth 3 sig) (nth 4 sig) (nth 5 sig) 'w13b-worker kind))
+  (list (nth 0 sig) (nth 1 sig) (nth 2 sig) (nth 3 sig) (nth 4 sig) (xa-air-l-nth-or-nil sig 5) 'w13b-worker kind))
 
 ;; Attach `"closed-world"` attribute to a lowered AIR-H function ONLY when its `fn-sigs` entry was marked by
 ;; `xa-air-w13b-cw-sigs` or `xa-air-l-dual-sigs-opts` (prevents arbitrary user functions named `__air_lam_*` from promoting).
@@ -558,7 +560,9 @@
                   (xa-air-l-dual-filter (map-keys outer) sh nil (map)))
                 (xa-air-l-dual-fp-cap cmod) fn-sigs))
          (fs (xa-air-l-dual-demote-t2-tails defs fs0 (xa-air-l-dual-t1-cap cmod)))
-         (duals (xa-air-l-dual-chosen (map-keys live) fs (map)))
+         (duals (xa-air-l-dual-chosen (map-keys live) fs ctx
+                  (if (and (xa-cmod-o2-p cmod) (not (xa-cmod-opt-size-p cmod))) (xa-air-l-dual-guards-map defs (map)) nil)
+                  cmod (map)))
          (wctx (xa-air-l-dual-ctx ctx (xa-air-l-dual-filter (map-keys eu) duals nil (map)) (map) (map)))
          (rdefs (xa-cwh-apply-defs (xa-air-l-cw-rewrite-defs defs wctx (cdr sr) cmod tfn nil) sqs (vec-ref ctx 10) nil))
          (win64-p (xa-tgt-win64-abi-p (xa-cmod-target-desc cmod)))
@@ -593,11 +597,16 @@
        (xa-air-l-dual-tail-reach (if (null cs) (cdr ks) (xa-append-fast (map-keys cs) (cdr ks))) tm
          (xa-sb-put (car ks) t seen))))))
 
-;; The names among `ks` that the representation table `fs` gives a raw parameter or return, as a set.
-(def- xa-air-l-dual-chosen (ks fs acc)
+;; The names among `ks` given a raw position in `fs`, or (under `-O2` non-`-Os`) >=2 proven guarded parameters in `ctx`.
+(def- xa-air-l-dual-chosen (ks fs ctx gmap cmod acc)
   (if (null ks)
     acc
-    (xa-air-l-dual-chosen (cdr ks) fs (if (null (xa-air-l-rcc-of (car ks) fs)) acc (xa-sb-put (car ks) t acc)))))
+    (let ((nm (car ks)))
+      (xa-air-l-dual-chosen (cdr ks) fs ctx gmap cmod
+        (if (or (not (null (xa-air-l-rcc-of nm fs)))
+                (and (xa-cmod-o2-p cmod) (not (xa-cmod-opt-size-p cmod)) (not (null gmap))
+                     (xa-air-l-dual-nproven-p (xa-sb-get-val nm gmap) (xa-sb-get-val nm (vec-ref ctx 2)) 0)))
+          (xa-sb-put nm t acc) acc)))))
 
 ;; Signatures with each dual-entry function `nm` of `ks` boxed again, its slots 6..7 (`'dual W`) sending direct calls
 ;; to the worker `W`, which carries `nm`'s representation (marked `'w13b-worker` only when `w13b-p` is true).

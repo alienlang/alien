@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 226 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 233 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -940,6 +940,115 @@ function xaRtCrc32cDetectOnto(acc) {
  */
 function xaRtX64DetectAvx2Onto(acc) {
   return xaAsm(acc, label("rt_x64_detect_avx2_fma"), push(3n), xorRr(0n, 0n), movRipr("rt_has_avx512vl_dq", 0n), cpuid(), movRr(8n, 0n), cmpRi(8n, 1n), jcc("b", ".Lrt_det_avx2_done"), movRi(0n, 1n), cpuid(), movRr(9n, 1n), movRr(10n, 9n), andRi(10n, 939524096n), cmpRi(10n, 939524096n), jcc("ne", ".Lrt_det_chk_avx2"), xorRr(1n, 1n), xgetbv(), andRi(0n, 6n), cmpRi(0n, 6n), jcc("ne", ".Lrt_det_avx2_done"), movRi(0n, 1n), movRipr("rt_has_f16c", 0n), label(".Lrt_det_chk_avx2"), cmpRi(8n, 7n), jcc("b", ".Lrt_det_avx2_done"), movRr(10n, 9n), andRi(10n, 402657280n), cmpRi(10n, 402657280n), jcc("ne", ".Lrt_det_avx2_done"), xorRr(1n, 1n), xgetbv(), andRi(0n, 6n), cmpRi(0n, 6n), jcc("ne", ".Lrt_det_avx2_done"), movRi(0n, 7n), xorRr(1n, 1n), cpuid(), testRi(3n, 32n), jcc("e", ".Lrt_det_avx2_done"), movRi(0n, 1n), movRipr("rt_has_avx2_fma", 0n), label(".Lrt_det_avx2_done"), pop(3n), ret(), label("rt_x64_detect_avx512vl_dq"), push(3n), movRrip(0n, "rt_has_avx2_fma"), cmpRi(0n, 0n), jcc("e", ".Lrt_det_a512_done"), movRi(0n, 7n), xorRr(1n, 1n), cpuid(), shrRi(3n, 16n), andRi(3n, 32771n), cmpRi(3n, 32771n), jcc("ne", ".Lrt_det_a512_done"), xorRr(1n, 1n), xgetbv(), andRi(0n, 230n), cmpRi(0n, 230n), jcc("ne", ".Lrt_det_a512_done"), movRi(0n, 1n), movRipr("rt_has_avx512vl_dq", 0n), label(".Lrt_det_a512_done"), pop(3n), ret());
+}
+
+/** Emit EVEX `vmovdqu64` load (opc=111) or store (opc=127) for `zmm16..24` at `[base + disp]` (`disp` in 0/64/128/192). */
+// local
+function xaRtZmmM(opc, z, base, disp, acc) {
+  if (((base === 4n) || (base === 5n) || (base === 12n) || (base === 13n))) {
+    throw new Error("xa-rt-zmm-m: base reg requires SIB or disp8 encoding");
+  } else {
+    const p0 = ((((z & 8n) === 0n) ? 128n : 0n) + 64n + ((base < 8n) ? 32n : 0n) + ((z < 16n) ? 16n : 0n) + 1n);
+    const m = (((disp === 0n) ? 0n : 64n) + ((z & 7n) * 8n) + (base & 7n));
+    const bs = [bytesByte(98n), bytesByte(p0), bytesByte(254n), bytesByte(72n), bytesByte(opc), bytesByte(m)];
+    return xaAsm(acc, ascii(bytesConcat(((disp === 0n) ? bs : append(bs, [bytesByte((disp >> 6n))])))));
+  }
+}
+
+/** Emit four contiguous 64-byte `vmovdqu64` ops (`+0/+64/+128/+192`) on `base` with `z0..z3`. */
+// local
+function xaRtZmm4(opc, z0, z1, z2, z3, base, acc) {
+  const __th_1 = acc;
+  const __th_2 = xaRtZmmM(opc, z0, base, 0n, __th_1);
+  const __th_3 = xaRtZmmM(opc, z1, base, 64n, __th_2);
+  const __th_4 = xaRtZmmM(opc, z2, base, 128n, __th_3);
+  return xaRtZmmM(opc, z3, base, 192n, __th_4);
+}
+
+/** Emit `lea disp(base, idx, 1), dst` (opcode 148) onto accumulator `acc`. */
+// local
+function xaRtLea(dst, base, idx, disp, acc) {
+  return cons([148n, dst, base, idx, 0n, disp], acc);
+}
+
+/** Emit frameless self-contained x86-64 fast byte copy `rt_x64_u8_copy_fast(rdi=dst, rsi=src, rdx=len)` for `len >= 1`. */
+// local
+function xaRtX64U8CopyFastHead(acc) {
+  return xaAsm(acc, label("rt_x64_u8_copy_fast"), cmpRi(2n, 64n), jcc("ne", ".Lrcf_ne64"), movdquXm(0n, 6n, 0n), movdquXm(1n, 6n, 16n), movdquXm(2n, 6n, 32n), movdquXm(3n, 6n, 48n), movdquMx(7n, 0n, 0n), movdquMx(7n, 16n, 1n), movdquMx(7n, 32n, 2n), movdquMx(7n, 48n, 3n), ret(), label(".Lrcf_ne64"), jcc("b", ".Lrcf_lt64"), movRrip(0n, "rt_has_avx512vl_dq"), testRr(0n, 0n), jcc("e", ".Lrcf_sse_lp"));
+}
+
+/** Emit cold `1..63 B` and non-AVX-512 `>64 B` SSE2 fallback tails of `rt_x64_u8_copy_fast`. */
+// local
+function xaRtX64U8CopyFastTail(acc) {
+  return xaAsm(acc, label(".Lrcf_lt64"), cmpRi(2n, 32n), jcc("a", ".Lrcf_33_63"), cmpRi(2n, 16n), jcc("a", ".Lrcf_17_32"), jcc("e", ".Lrcf_16"), cmpRi(2n, 8n), jcc("ae", ".Lrcf_8_15"), cmpRi(2n, 4n), jcc("ae", ".Lrcf_4_7"), cmpRi(2n, 2n), jcc("ae", ".Lrcf_2_3"), movzxRm8(0n, 6n, 0n), movMr8(7n, 0n, 0n), ret(), label(".Lrcf_2_3"), movzxRm16(0n, 6n, 0n), xaRtLea(8n, 6n, 2n, -2n), movzxRm16(1n, 8n, 0n), movMr16(7n, 0n, 0n), xaRtLea(9n, 7n, 2n, -2n), movMr16(9n, 0n, 1n), ret(), label(".Lrcf_4_7"), movRm32(0n, 6n, 0n), xaRtLea(8n, 6n, 2n, -4n), movRm32(1n, 8n, 0n), movMr32(7n, 0n, 0n), xaRtLea(9n, 7n, 2n, -4n), movMr32(9n, 0n, 1n), ret(), label(".Lrcf_8_15"), movRm(0n, 6n, 0n), xaRtLea(8n, 6n, 2n, -8n), movRm(1n, 8n, 0n), movMr(7n, 0n, 0n), xaRtLea(9n, 7n, 2n, -8n), movMr(9n, 0n, 1n), ret(), label(".Lrcf_16"), movdquXm(0n, 6n, 0n), movdquMx(7n, 0n, 0n), ret(), label(".Lrcf_17_32"), xaRtLea(8n, 6n, 2n, -16n), xaRtLea(9n, 7n, 2n, -16n), movdquXm(0n, 6n, 0n), movdquXm(1n, 8n, 0n), movdquMx(7n, 0n, 0n), movdquMx(9n, 0n, 1n), ret(), label(".Lrcf_33_63"), xaRtLea(8n, 6n, 2n, -32n), xaRtLea(9n, 7n, 2n, -32n), movdquXm(0n, 6n, 0n), movdquXm(1n, 6n, 16n), movdquXm(2n, 8n, 0n), movdquXm(3n, 8n, 16n), movdquMx(7n, 0n, 0n), movdquMx(7n, 16n, 1n), movdquMx(9n, 0n, 2n), movdquMx(9n, 16n, 3n), ret(), label(".Lrcf_sse_lp"), movdquXm(0n, 6n, 0n), movdquXm(1n, 6n, 16n), movdquXm(2n, 6n, 32n), movdquXm(3n, 6n, 48n), movdquMx(7n, 0n, 0n), movdquMx(7n, 16n, 1n), movdquMx(7n, 32n, 2n), movdquMx(7n, 48n, 3n), addRi(6n, 64n), addRi(7n, 64n), subRi(2n, 64n), cmpRi(2n, 64n), jcc("a", ".Lrcf_sse_lp"), xaRtLea(8n, 6n, 2n, -64n), xaRtLea(9n, 7n, 2n, -64n), movdquXm(0n, 8n, 0n), movdquXm(1n, 8n, 16n), movdquXm(2n, 8n, 32n), movdquXm(3n, 8n, 48n), movdquMx(9n, 0n, 0n), movdquMx(9n, 16n, 1n), movdquMx(9n, 32n, 2n), movdquMx(9n, 48n, 3n), ret());
+}
+
+/**
+ * Emit frameless copy bundle (`rt_x64_u8_copy_fast` for `len >= 1` non-overlapping + `rt_x64_u8_copy_avx512` for
+ * `len >= 64`, zero vzeroupper, zmm16..24 only; preserves rbx/rbp/r12..r15; `rt_x64_u8_copy_avx512` also preserves
+ * rax and is overlap-safe for `len <= 512` or forward overlap `dp < sp` with `sp - dp >= 64`).
+ */
+function xaRtX64U8CopyAvx512Onto(acc) {
+  const a1 = (() => {
+    const __th_1 = xaAsm(xaRtX64U8CopyFastHead(acc), label(".Lrc5_gt64"), cmpRi(2n, 512n), jcc("be", ".Lrc5_65_512"), xaRtLea(9n, 6n, 2n, -256n), xaRtLea(8n, 7n, 2n, -256n));
+    return xaRtZmm4(111n, 24n, 23n, 22n, 21n, 9n, __th_1);
+  })();
+  const a2 = (() => {
+    const __th_1 = xaAsm(a1, testRi(7n, 63n), jcc("ne", ".Lrc5_big_un"), align16(), label(".Lrc5_lp"));
+    return xaRtZmm4(111n, 17n, 18n, 19n, 20n, 6n, __th_1);
+  })();
+  const a3 = (() => {
+    const __th_1 = xaAsm(a2, addRi(6n, 256n));
+    return xaRtZmm4(127n, 17n, 18n, 19n, 20n, 7n, __th_1);
+  })();
+  const a4 = (() => {
+    const __th_1 = xaAsm(a3, addRi(7n, 256n), cmpRr(8n, 7n), jcc("a", ".Lrc5_lp"));
+    return xaRtZmm4(127n, 24n, 23n, 22n, 21n, 8n, __th_1);
+  })();
+  const a5 = (() => {
+    const __th_1 = xaAsm(a4, ret(), label(".Lrc5_big_un"));
+    const __th_2 = xaRtZmmM(111n, 16n, 6n, 0n, __th_1);
+    return xaRtZmmM(127n, 16n, 7n, 0n, __th_2);
+  })();
+  const a6 = (() => {
+    const __th_1 = xaAsm(a5, movRr(1n, 7n), orRi(7n, 63n), addRi(7n, 1n), subRr(6n, 1n), addRr(6n, 7n), jmp(".Lrc5_lp"), label(".Lrc5_65_512"), cmpRi(2n, 128n), jcc("a", ".Lrc5_gt128"), xaRtLea(8n, 6n, 2n, -64n), xaRtLea(9n, 7n, 2n, -64n));
+    const __th_2 = xaRtZmmM(111n, 16n, 6n, 0n, __th_1);
+    const __th_3 = xaRtZmmM(111n, 17n, 8n, 0n, __th_2);
+    const __th_4 = xaRtZmmM(127n, 16n, 7n, 0n, __th_3);
+    return xaRtZmmM(127n, 17n, 9n, 0n, __th_4);
+  })();
+  const a7 = (() => {
+    const __th_1 = xaAsm(a6, ret(), label(".Lrc5_gt128"), cmpRi(2n, 256n), jcc("a", ".Lrc5_gt256"), xaRtLea(8n, 6n, 2n, -128n), xaRtLea(9n, 7n, 2n, -128n));
+    const __th_2 = xaRtZmmM(111n, 16n, 6n, 0n, __th_1);
+    const __th_3 = xaRtZmmM(111n, 17n, 6n, 64n, __th_2);
+    const __th_4 = xaRtZmmM(111n, 18n, 8n, 0n, __th_3);
+    const __th_5 = xaRtZmmM(111n, 19n, 8n, 64n, __th_4);
+    const __th_6 = xaRtZmmM(127n, 16n, 7n, 0n, __th_5);
+    const __th_7 = xaRtZmmM(127n, 17n, 7n, 64n, __th_6);
+    const __th_8 = xaRtZmmM(127n, 18n, 9n, 0n, __th_7);
+    return xaRtZmmM(127n, 19n, 9n, 64n, __th_8);
+  })();
+  const a8 = (() => {
+    const __th_1 = xaAsm(a7, ret(), label(".Lrc5_gt256"), xaRtLea(8n, 6n, 2n, -256n), xaRtLea(9n, 7n, 2n, -256n));
+    const __th_2 = xaRtZmm4(111n, 16n, 17n, 18n, 19n, 6n, __th_1);
+    const __th_3 = xaRtZmm4(111n, 20n, 21n, 22n, 23n, 8n, __th_2);
+    const __th_4 = xaRtZmm4(127n, 16n, 17n, 18n, 19n, 7n, __th_3);
+    return xaRtZmm4(127n, 20n, 21n, 22n, 23n, 9n, __th_4);
+  })();
+  const a9 = (() => {
+    const __th_1 = xaAsm(xaRtX64U8CopyFastTail(xaAsm(a8, ret())), label("rt_x64_u8_copy_avx512"), cmpRi(2n, 64n), jcc("ne", ".Lrc5_gt64"));
+    const __th_2 = xaRtZmmM(111n, 16n, 6n, 0n, __th_1);
+    return xaRtZmmM(127n, 16n, 7n, 0n, __th_2);
+  })();
+  return xaAsm(a9, ret());
+}
+
+/**
+ * Emit frameless direct-vDSO `rt_x64_sys_time_ns() -> rax (tagged fixnum ns)` for standalone static Linux x86-64 ELF.
+ * Falls back to `rt_b_sys_time_ns` on sandbox==2, unprobed/missing vDSO, vDSO error, or uptime >= 36.55 years.
+ */
+function xaRtX64SysTimeNsOnto(acc) {
+  return xaAsm(acc, label("rt_x64_sys_time_ns"), movRgs(0n, 320n), cmpRi(0n, 2n), jcc("e", "rt_b_sys_time_ns"), movRrip(11n, "rt_vdso_clock_fn"), testRr(11n, 11n), jcc("le", "rt_b_sys_time_ns"), subRi(4n, 24n), movRi(7n, 1n), movRr(6n, 4n), callR(11n), movRm(2n, 4n, 0n), movRm(1n, 4n, 8n), ascii(bytesConcat([bytesByte(133n), bytesByte(192n)])), jcc("ne", ".Lrt_ts_pop"), addRi(4n, 24n), cmpRi(2n, 1152921504n), jcc("ae", "rt_b_sys_time_ns"), imulRri(0n, 2n, 1000000000n), cmpRi(1n, 1000000000n), jcc("ae", "rt_b_sys_time_ns"), addRr(0n, 1n), shlRi(0n, 3n), ret(), label(".Lrt_ts_pop"), addRi(4n, 24n), jmp("rt_b_sys_time_ns"));
 }
 
 /** Compare two equal-length strings right-to-left so label suffixes (e.g. .L123) diverge immediately. */

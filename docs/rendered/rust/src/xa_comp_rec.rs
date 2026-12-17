@@ -5264,9 +5264,11 @@ fn xa_be_x64_sw_ft_pro_pure_p(xs: Val) -> Val {
 }
 
 // local
-fn xa_be_x64_sw_ft_inst_ok_p(ins: Val) -> Val {
+fn xa_be_x64_sw_ft_inst_ok_p(ins: Val, ext_p: Val) -> Val {
     let op = head(ins);
-    if (((op == 3) || (op == 136)) && (xa_list_len(ins) == 4)) {
+    if (al_truthy(&(ext_p)) && (ins == vec![9, "rt_x64_wr_slow"])) {
+        true
+    } else if (((op == 3) || (op == 136)) && (xa_list_len(ins) == 4)) {
         let b = nth(1, ins);
         let d = nth(2, ins);
         let src = nth(3, ins);
@@ -5291,7 +5293,13 @@ fn xa_be_x64_sw_ft_inst_ok_p(ins: Val) -> Val {
         )
     } else {
         let pi = xa_be_x64_sw_pure_info(ins, None);
-        ((!pi.is_none()) && (((head(pi) & 61496) == 0) && ((tail(pi) & 61496) == 0)))
+        (
+            (!pi.is_none()) &&
+            (
+                ((head(pi) & (if al_truthy(&(ext_p)) { 49208 } else { 61496 })) == 0) &&
+                ((tail(pi) & 61496) == 0)
+            )
+        )
     }
 }
 
@@ -5362,57 +5370,82 @@ fn xa_be_x64_sw_ft_skip_epi(xs: Val, nrest: Val) -> Val {
     }
 }
 
-/// True when neither `lslow` nor any `ft-br` target in `xs` points to a label inside `pfx-lbls`.
+/// True when every external `ft-br` target in `xs` (not in `pfx-lbls`) exists in `tails` with dead flags on entry.
 // local
-fn xa_be_x64_sw_ft_brs_outside_p(xs: Val, lslow: Val, pfx_lbls: Val) -> Val {
-    if pfx_lbls.contains_key(lslow) {
-        None
-    } else if xs.is_none() {
+fn xa_be_x64_sw_ft_ext_ok_p(xs: Val, pfx_lbls: Val, tails: Val) -> Val {
+    if xs.is_none() {
         true
-    } else if (al_eq(head(head(xs)), sym("ft-br")) && pfx_lbls.contains_key(nth(2, head(xs)))) {
-        None
+    } else if al_eq(head(head(xs)), sym("ft-br")) {
+        let tgt = nth(2, head(xs));
+        if pfx_lbls.contains_key(tgt) {
+            xa_be_x64_sw_ft_ext_ok_p(tail(xs), pfx_lbls, tails)
+        } else {
+            let tt = tails.get(tgt);
+            if (!tt.is_none()) {
+                if al_truthy(&(xa_be_x64_sw_ft_flags_dead_p(tt, tails, 4))) {
+                    xa_be_x64_sw_ft_ext_ok_p(tail(xs), pfx_lbls, tails)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
     } else {
-        xa_be_x64_sw_ft_brs_outside_p(tail(xs), lslow, pfx_lbls)
+        xa_be_x64_sw_ft_ext_ok_p(tail(xs), pfx_lbls, tails)
     }
 }
 
 // local
-fn xa_be_x64_sw_ft_scan(xs: Val, k: Val, tails: Val, pfx_acc: Val, pfx_lbls: Val) -> Val {
-    if (xs.is_none() || (k >= 32)) {
+fn xa_be_x64_sw_ft_scan(xs: Val, k: Val, tails: Val, pfx_acc: Val, pfx_lbls: Val, ext_p: Val) -> Val {
+    if (xs.is_none() || (k >= (if al_truthy(&(ext_p)) { 96 } else { 32 }))) {
         None
     } else {
         let ins = head(xs);
         let r1 = tail(xs);
         let op = head(ins);
-        if ((op == 0) && al_truthy(&(xa_be_x64_peep_local_lbl_p(nth(1, ins))))) {
-            xa_be_x64_sw_ft_scan(r1, k, tails, cons(ins, pfx_acc), map_put(pfx_lbls, nth(1, ins), true))
+        let has_mv0 = (if al_truthy(&(ext_p)) { ((k > 0) && (ins == vec![150, 224, 0])) } else { None });
+        let epi0 = if (al_truthy(&(ext_p)) && (k > 0)) {
+            xa_be_x64_sw_ft_skip_epi((if al_truthy(&(has_mv0)) { r1 } else { xs }), 0)
+        } else {
+            None
+        };
+        if ((!epi0.is_none()) &&
+            al_truthy(&(xa_be_x64_sw_ft_no_ref_p(epi0, pfx_lbls))) &&
+            al_truthy(&(xa_be_x64_sw_ft_ext_ok_p(pfx_acc, pfx_lbls, tails)))) {
+            vec![reverse(pfx_acc), None, None, epi0, has_mv0, pfx_lbls]
+        } else if ((op == 0) && al_truthy(&(xa_be_x64_peep_local_lbl_p(nth(1, ins))))) {
+            xa_be_x64_sw_ft_scan(r1, k, tails, cons(ins, pfx_acc), map_put(pfx_lbls, nth(1, ins), true), ext_p)
         } else if ((op == 5) && al_truthy(&(xa_be_x64_peep_local_lbl_p(nth(2, ins))))) {
             let tgt = nth(2, ins);
             let has_lbl = (pairp(r1) && (head(head(r1)) == 0));
             let e0 = (if al_truthy(&(has_lbl)) { tail(r1) } else { r1 });
             let has_mv = (pairp(e0) && (head(e0) == vec![150, 224, 0]));
-            let epi_in = (if al_truthy(&(has_mv)) { tail(e0) } else { e0 });
-            let rem_after_epi = xa_be_x64_sw_ft_skip_epi(epi_in, 0);
+            let rem_after_epi = xa_be_x64_sw_ft_skip_epi((if al_truthy(&(has_mv)) { tail(e0) } else { e0 }), 0);
             let ttail = tails.get(tgt);
-            if ((!rem_after_epi.is_none()) &&
+            if pfx_lbls.contains_key(tgt) {
+                None
+            } else if ((!rem_after_epi.is_none()) &&
                 (!ttail.is_none()) &&
                 al_truthy(&(xa_be_x64_sw_ft_flags_dead_p(ttail, tails, 4))) &&
                 al_truthy(&(xa_be_x64_sw_ft_no_ref_p((if al_truthy(&(has_lbl)) { r1 } else { rem_after_epi }), pfx_lbls))) &&
-                al_truthy(&(xa_be_x64_sw_ft_brs_outside_p(pfx_acc, tgt, pfx_lbls)))) {
+                al_truthy(&(xa_be_x64_sw_ft_ext_ok_p(pfx_acc, pfx_lbls, tails)))) {
                 vec![
                     reverse(pfx_acc),
                     nth(1, ins),
                     tgt,
                     (if al_truthy(&(has_lbl)) { r1 } else { rem_after_epi }),
-                    has_mv
+                    has_mv,
+                    pfx_lbls
                 ]
-            } else if ((!ttail.is_none()) && al_truthy(&(xa_be_x64_sw_ft_flags_dead_p(ttail, tails, 4)))) {
-                xa_be_x64_sw_ft_scan(r1, al_wrap((k + 1)), tails, cons(vec![sym("ft-br"), nth(1, ins), tgt], pfx_acc), pfx_lbls)
+            } else if ((!ttail.is_none()) &&
+                (al_truthy(&(ext_p)) || al_truthy(&(xa_be_x64_sw_ft_flags_dead_p(ttail, tails, 4))))) {
+                xa_be_x64_sw_ft_scan(r1, al_wrap((k + 1)), tails, cons(vec![sym("ft-br"), nth(1, ins), tgt], pfx_acc), pfx_lbls, ext_p)
             } else {
                 None
             }
-        } else if al_truthy(&(xa_be_x64_sw_ft_inst_ok_p(ins))) {
-            xa_be_x64_sw_ft_scan(r1, al_wrap((k + 1)), tails, cons(ins, pfx_acc), pfx_lbls)
+        } else if al_truthy(&(xa_be_x64_sw_ft_inst_ok_p(ins, ext_p))) {
+            xa_be_x64_sw_ft_scan(r1, al_wrap((k + 1)), tails, cons(ins, pfx_acc), pfx_lbls, ext_p)
         } else {
             None
         }
@@ -5420,66 +5453,108 @@ fn xa_be_x64_sw_ft_scan(xs: Val, k: Val, tails: Val, pfx_acc: Val, pfx_lbls: Val
 }
 
 // local
-fn xa_be_x64_sw_ft_emit(xs: Val, pro: Val, cmod: Val, pfx_acc: Val, stubs_acc: Val) -> Val {
+fn xa_be_x64_sw_ft_emit(xs: Val, pro: Val, pfx_lbls: Val, cmod: Val, pfx_acc: Val, stubs_acc: Val, seen_m: Val) -> Val {
     if xs.is_none() {
         vec![reverse(pfx_acc), stubs_acc, cmod]
     } else {
         let ins = head(xs);
         if al_eq(head(ins), sym("ft-br")) {
-            let lp = xa_cmod_label(".Lswf_", cmod);
-            let slbl = head(lp);
-            let st1 = cons(vec![7, nth(2, ins)], xa_rev_prepend(pro, cons(vec![0, slbl], stubs_acc)));
-            xa_be_x64_sw_ft_emit(tail(xs), pro, tail(lp), cons(vec![5, nth(1, ins), slbl], pfx_acc), st1)
+            let tgt = nth(2, ins);
+            if pfx_lbls.contains_key(tgt) {
+                xa_be_x64_sw_ft_emit(tail(xs), pro, pfx_lbls, cmod, cons(vec![5, nth(1, ins), tgt], pfx_acc), stubs_acc, seen_m)
+            } else if stringp(seen_m.get(tgt)) {
+                xa_be_x64_sw_ft_emit(tail(xs), pro, pfx_lbls, cmod, cons(vec![5, nth(1, ins), seen_m.get(tgt)], pfx_acc), stubs_acc, seen_m)
+            } else {
+                let lp = xa_cmod_label(".Lswf_", cmod);
+                let slbl = head(lp);
+                let st1 = cons(vec![7, tgt], xa_rev_prepend(pro, cons(vec![0, slbl], stubs_acc)));
+                xa_be_x64_sw_ft_emit(tail(xs), pro, pfx_lbls, tail(lp), cons(vec![5, nth(1, ins), slbl], pfx_acc), st1, map_put(seen_m, tgt, slbl))
+            }
         } else {
-            xa_be_x64_sw_ft_emit(tail(xs), pro, cmod, cons(ins, pfx_acc), stubs_acc)
+            xa_be_x64_sw_ft_emit(tail(xs), pro, pfx_lbls, cmod, cons(ins, pfx_acc), stubs_acc, seen_m)
         }
     }
 }
 
 pub fn xa_be_x64_sw_fallthrough_ret(ir: Val, pre_pro: Val, pro: Val, rest: Val, fr: Val, spill_m: Val, cmod: Val) -> Val {
-    if (al_truthy(&(xa_be_x64_fr_counted_p(fr))) ||
+    let win64_p = (if (!cmod.is_none()) { xa_tgt_win64_abi_p(xa_cmod_target_desc(cmod)) } else { None });
+    let rt_p = if pairp(pre_pro) {
+        if pairp(head(pre_pro)) {
+            if (head(head(pre_pro)) == 0) {
+                if stringp(nth(1, head(pre_pro))) {
+                    string_eq_at(nth(1, head(pre_pro)), 0, "rt_")
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let ext_p = if (!cmod.is_none()) {
+        if al_truthy(&(xa_cmod_o2_p(cmod))) {
+            (
+                (!al_truthy(&(xa_cmod_opt_size_p(cmod)))) &&
+                ((!al_truthy(&(win64_p))) && (!al_truthy(&(rt_p))))
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if (((!al_truthy(&(ext_p))) && al_truthy(&(xa_be_x64_fr_counted_p(fr)))) ||
         (!(spill_m == 0)) ||
         (xa_list_len(pro) > 16) ||
         (!al_truthy(&(xa_be_x64_sw_ft_pro_pure_p(pro))))) {
         cons(ir, cmod)
     } else {
         let tails = xa_be_x64_sw_local_tails(rest, HashMap::new());
-        let sc = xa_be_x64_sw_ft_scan(rest, 0, tails, None, HashMap::new());
+        let sc = xa_be_x64_sw_ft_scan(rest, 0, tails, None, HashMap::new(), ext_p);
         if sc.is_none() {
             cons(ir, cmod)
         } else {
-            let em = xa_be_x64_sw_ft_emit(nth(0, sc), pro, cmod, None, None);
+            let em = xa_be_x64_sw_ft_emit(nth(0, sc), pro, nth(5, sc), cmod, None, None, HashMap::new());
             let pfx = nth(0, em);
             let stubs = reverse(nth(1, em));
             let cmod1 = nth(2, em);
-            let win64_p = (if (!cmod.is_none()) { xa_tgt_win64_abi_p(xa_cmod_target_desc(cmod)) } else { None });
-            if (al_truthy(&(win64_p)) && (!stubs.is_none())) {
+            let cc = nth(1, sc);
+            if ((al_truthy(&(win64_p)) && (!stubs.is_none())) ||
+                (al_truthy(&(xa_be_x64_fr_counted_p(fr))) && stubs.is_none() && cc.is_none())) {
                 cons(ir, cmod)
             } else {
-                let cc = nth(1, sc);
                 let lslow = nth(2, sc);
                 let rem = nth(3, sc);
                 let has_mv = nth(4, sc);
-                let lp = xa_cmod_label(".Lswp_", cmod1);
-                let plbl = head(lp);
-                let cmod2 = tail(lp);
-                let fall_ok = (pairp(rem) && (head(rem) == vec![0, lslow]));
-                let slow_hdr = if al_truthy(&(fall_ok)) {
-                    cons(vec![0, plbl], pro)
-                } else {
-                    xa_append_fast(cons(vec![0, plbl], pro), vec![vec![7, lslow]])
-                };
-                let ret_seq = if al_truthy(&(has_mv)) {
-                    vec![vec![5, cc, plbl], vec![150, 224, 0], vec![21]]
-                } else {
-                    vec![vec![5, cc, plbl], vec![21]]
-                };
                 let tail1 = (if stubs.is_none() { rem } else { xa_append_fast(rem, stubs) });
-                let ir1 = xa_append_fast(
-                    pre_pro,
-                    xa_append_fast(pfx, xa_append_fast(ret_seq, xa_append_fast(slow_hdr, tail1)))
-                );
-                cons(ir1, cmod2)
+                if cc.is_none() {
+                    let ret_seq = (if al_truthy(&(has_mv)) { vec![vec![150, 224, 0], vec![21]] } else { vec![vec![21]] });
+                    cons(xa_append_fast(pre_pro, xa_append_fast(pfx, xa_append_fast(ret_seq, tail1))), cmod1)
+                } else {
+                    let lp = xa_cmod_label(".Lswp_", cmod1);
+                    let plbl = head(lp);
+                    let slow_hdr = if (pairp(rem) && (head(rem) == vec![0, lslow])) {
+                        cons(vec![0, plbl], pro)
+                    } else {
+                        xa_append_fast(cons(vec![0, plbl], pro), vec![vec![7, lslow]])
+                    };
+                    let ret_seq = if al_truthy(&(has_mv)) {
+                        vec![vec![5, cc, plbl], vec![150, 224, 0], vec![21]]
+                    } else {
+                        vec![vec![5, cc, plbl], vec![21]]
+                    };
+                    cons(
+                        xa_append_fast(
+                            pre_pro,
+                            xa_append_fast(pfx, xa_append_fast(ret_seq, xa_append_fast(slow_hdr, tail1)))
+                        ),
+                        tail(lp)
+                    )
+                }
             }
         }
     }

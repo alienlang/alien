@@ -4924,11 +4924,11 @@ fn xa_air_r2u64_must_trap_int(wl: Val, blocks: Vec<Val>, blkidx: Val, trap_nm: V
     }
 }
 
-/// Sub-pass 1 reverse-RPO loop redirecting proven-trapping `i64-vec-ref` overflow edges to `(trap int)`.
+/// Sub-pass 1 reverse-RPO loop collecting rewritten blocks in sparse `rep-m` (O(n) single merge at end).
 // local
-fn xa_air_r2u64_tf_loop(rev_rpo: Val, blocks: Vec<Val>, blkidx: Val, inst_tgts: Val, fact_m: Val, chg: Val) -> Val {
+fn xa_air_r2u64_tf_loop(rev_rpo: Val, blocks: Vec<Val>, blkidx: Val, inst_tgts: Val, fact_m: Val, rep_m: Val) -> Val {
     if rev_rpo.is_none() {
-        cons(blocks, chg)
+        rep_m
     } else {
         let b = head(rev_rpo);
         let dm = xa_air_r2u64_match_diamond(blocks, b, blkidx, inst_tgts, fact_m);
@@ -4941,7 +4941,7 @@ fn xa_air_r2u64_tf_loop(rev_rpo: Val, blocks: Vec<Val>, blkidx: Val, inst_tgts: 
             }
         };
         if tnm.is_none() {
-            xa_air_r2u64_tf_loop(tail(rev_rpo), blocks, blkidx, inst_tgts, fact_m, chg)
+            xa_air_r2u64_tf_loop(tail(rev_rpo), blocks, blkidx, inst_tgts, fact_m, rep_m)
         } else {
             let blk = al_vec_ref(blocks, b);
             let tm = xa_air_blk_term(blk);
@@ -4959,7 +4959,7 @@ fn xa_air_r2u64_tf_loop(rev_rpo: Val, blocks: Vec<Val>, blkidx: Val, inst_tgts: 
                 ),
                 xa_air_blk_attrs(blk)
             );
-            xa_air_r2u64_tf_loop(tail(rev_rpo), xa_air_opt_h_merge_blks(blocks, 0, blocks.len(), map_put(HashMap::new(), b, nblk), None), blkidx, inst_tgts, fact_m, true)
+            xa_air_r2u64_tf_loop(tail(rev_rpo), blocks, blkidx, inst_tgts, fact_m, map_put(rep_m, b, nblk))
         }
     }
 }
@@ -4974,17 +4974,17 @@ fn xa_air_r2u64_trap_fold_fn(fn_: Val) -> Val {
     } else {
         let blkidx = xa_air_fn_blkidx(fn_);
         let pri = xa_air_opt_blks_pri(blocks, blkidx);
-        let r = xa_air_r2u64_tf_loop(reverse(nth(1, pri)), blocks, blkidx, xa_air_dbp_inst_tgts_blks(blocks, 0, nb, HashMap::new()), xa_air_uiv_fact_refs(
+        let rep_m = xa_air_r2u64_tf_loop(reverse(nth(1, pri)), blocks, blkidx, xa_air_dbp_inst_tgts_blks(blocks, 0, nb, HashMap::new()), xa_air_uiv_fact_refs(
             fn_,
             blocks,
             0,
             nb,
             xa_air_dbp_mark_pfacts(xa_air_fn_params(fn_), HashMap::new())
-        ), None);
-        if (!al_truthy(&(tail(r)))) {
+        ), HashMap::new());
+        if (rep_m.len() == 0) {
             fn_
         } else {
-            xa_air_opt_drop_dead_bp_fn(xa_air_opt_l_fn_core(xa_air_opt_rebuild_fn(fn_, head(r))))
+            xa_air_opt_drop_dead_bp_fn(xa_air_opt_l_fn_core(xa_air_opt_rebuild_fn(fn_, xa_air_opt_h_merge_blks(blocks, 0, nb, rep_m, None))))
         }
     }
 }

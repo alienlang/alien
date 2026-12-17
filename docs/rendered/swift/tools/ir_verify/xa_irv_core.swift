@@ -1304,6 +1304,9 @@ func xavRtI64UnboxP(_ tgt: Any?) -> Any? {
         tgt == "rt_w1d_in_nursery" ||
         tgt == "rt_w1d_strbuf_writable" ||
         tgt == "rt_w1d_vec_writable" ||
+        tgt == "rt_w1f_u8_copy_fast" ||
+        tgt == "rt_x64_u8_copy_fast" ||
+        tgt == "rt_x64_u8_copy_avx512" ||
         tgt == "rt_w1d_hash_seed" ||
         tgt == "rt_b_i64_bit_raw" ||
         tgt == "rt_cmp" ||
@@ -1476,6 +1479,9 @@ func xavRtStrictNoallocSet() -> XaiStrSet {
             "rt_w1d_vec_writable",
             "rt_w1d_hash_seed",
             "rt_x64_wr_slow",
+            "rt_w1f_u8_copy_fast",
+            "rt_x64_u8_copy_fast",
+            "rt_x64_u8_copy_avx512",
             "rt_b_i32_vec_ref",
             "rt_b_u8_vec_ref",
             "rt_b_u8_vec_u16_at",

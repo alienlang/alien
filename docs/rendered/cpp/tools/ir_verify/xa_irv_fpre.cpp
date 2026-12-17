@@ -3472,6 +3472,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     al_equal(nm, "m4b_cstr_len") ||
     al_equal(nm, "m4b_write_u64") ||
     al_equal(nm, "m4b_print_gc_stats") ||
+    al_equal(nm, "m4b_gc_kv") ||
     al_equal(nm, "m4b_parse_cli_dashdash") ||
     al_equal(nm, "m4b_run_cli_call") ||
     al_equal(nm, "rt_gc_entry") ||
@@ -3480,6 +3481,9 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     al_equal(nm, "rt_tail_guard_ret") ||
     al_equal(nm, "rt_tail_guard_chk") ||
     al_equal(nm, "rt_x64_wr_slow") ||
+    al_equal(nm, "rt_x64_u8_copy_fast") ||
+    al_equal(nm, "rt_x64_u8_copy_avx512") ||
+    al_equal(nm, "rt_x64_sys_time_ns") ||
     al_equal(nm, "rt_call_clo_vec") ||
     al_equal(nm, "rt_catch_barrier") ||
     al_equal(nm, "rt_bad_ret") ||
@@ -3591,7 +3595,9 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     al_equal(nm, "rt_mont_gather_hw") ||
     al_equal(nm, "rt_adler32_hw") ||
     al_equal(nm, "rt_crc32_ieee_hw") ||
-    al_equal(nm, "rt_crc32c_hw"));
+    al_equal(nm, "rt_crc32c_hw") ||
+    al_equal(nm, "rt_x64_u8_copy_fast") ||
+    al_equal(nm, "rt_x64_u8_copy_avx512"));
 }
 
 /// Template-pinned `rt` media HW leaves (`x64-hw-leaf`, SHA-256 pinned to x86-64 template shards) whose AVX2 modes are
@@ -4725,6 +4731,10 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       const auto m1 = al_put(al_if(al_is_str(ul), [&]() { return al_put(m, ul, true); }, [&]() { return m; }), s, true);
       if (al_equal(s, "rt_w1d_vec_writable")) {
         return al_put(m1, "rt_x64_wr_slow", true);
+      } else if (al_equal(s, "rt_w1f_u8_copy_fast")) {
+        return al_put(m1, "rt_x64_u8_copy_fast", true);
+      } else if (al_equal(s, "rt_b_sys_time_ns")) {
+        return al_put(m1, "rt_x64_sys_time_ns", true);
       } else {
         return m1;
       }
@@ -4794,7 +4804,16 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       al_is_pair(al_head(al_tail(x)))) {
       const auto ref = al_head(al_tail(x));
       const auto raw = al_if((al_is_pair(ref) && al_is_pair(al_tail(ref))), [&]() { return al_str(al_head(al_tail(ref))); }, [&]() { return ""; });
-      const auto lbl = al_map_get_or(ulbl, raw, raw);
+      const auto lbl0 = al_map_get_or(ulbl, raw, raw);
+      const auto lbl = [&]() -> AlVal {
+        if (al_equal(lbl0, "rt_w1f_u8_copy_fast") && al_has(iset, "rt_x64_u8_copy_fast")) {
+          return "rt_x64_u8_copy_fast";
+        } else if (al_equal(lbl0, "rt_b_sys_time_ns") && al_has(iset, "rt_x64_sys_time_ns")) {
+          return "rt_x64_sys_time_ns";
+        } else {
+          return lbl0;
+        }
+      }();
       const auto inl_p = (al_equal(lbl, "rt_w1d_in_nursery") ||
         al_equal(lbl, "rt_w1d_vec_writable") ||
         al_equal(lbl, "rt_w1d_hash_seed"));
@@ -5038,6 +5057,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
 // local
 [[nodiscard]] bool xav_fp_rt_icall_ok_p(std::string nm) {
   return (al_equal(nm, "rt_b_sys_time_ns") ||
+    al_equal(nm, "rt_x64_sys_time_ns") ||
     al_equal(nm, "rt_b_sys_wall_seconds") ||
     al_equal(nm, "rt_pal_vdso_gettime_raw") ||
     al_equal(nm, "rt_w2p_pmap_chunk_entry") ||
@@ -5082,7 +5102,8 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
   const auto code_hi = al_fx_add(vbase, text_end);
   if (al_eq(kd, al_sym("icall")) &&
     (!(al_eq(kd_item, al_sym("user")))) &&
-    (!(al_eq(kd_item, al_sym("rt")) && xav_fp_rt_icall_ok_p(nm)))) {
+    (!(al_eq(kd_item, al_sym("rt")) && xav_fp_rt_icall_ok_p(nm))) &&
+    (!(al_eq(kd_item, al_sym("stub")) && al_equal(nm, "rt_x64_sys_time_ns")))) {
     return std::pair<std::string, AlMap>{al_cat(nm, "@", al_str(pc), ": forbidden indirect call (ff /2) in non-trampoline item"), cm};
   } else if (al_eq(kd, al_sym("ijmp")) && (!(al_eq(kd_item, al_sym("user"))))) {
     return std::pair<std::string, AlMap>{al_cat(nm, "@", al_str(pc), ": forbidden indirect jump (ff /4) in non-user item"), cm};

@@ -1156,10 +1156,25 @@ fun xaAirM4bTrampMaskFromKept(cliMainP: Any?, rtKept: Any?, uRefs: Any?, bcloRef
             m9
         }
     }
-    if ((xaAirRtInListP("rt_has_avx512vl_dq", uRefs)) != null) {
-        return m10 or 8192L
+    val cpP = ((xaAirRtInListP("rt_w1f_u8_copy_fast", uRefs)) != null ||
+        (xaSbHasP("rt_w1f_u8_copy_fast", rtKept)) != null ||
+        (xaSbHasP("rt_w1f_u8_copy_avx", rtKept)) != null ||
+        (xaSbHasP("rt_w1f_u8_copy_avx_ret", rtKept)) != null ||
+        (xaSbHasP("rt_x64_u8_copy_avx512", rtKept)) != null ||
+        (xaSbHasP("rt_x64_u8_copy_fast", rtKept)) != null)
+    val m11 = if (cpP != null || (xaAirRtInListP("rt_has_avx512vl_dq", uRefs)) != null) m10 or 8192L else m10
+    val m12 = run {
+        if ((xaSbHasP("rt_b_sys_time_ns", rtKept)) != null ||
+            (xaAirRtInListP("rt_b_sys_time_ns", uRefs)) != null) {
+            m11 or 16384L
+        } else {
+            m11
+        }
+    }
+    if (cpP != null) {
+        return m12 or 32768L
     } else {
-        return m10
+        return m12
     }
 }
 

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 226 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 233 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_cat3/3, xa_cat4/4, xa_cat5/5, xa_join_pass/2, xa_join_chunks/1, xa_join_rev/1, xa_rev_prepend/2, xa_append_fast/2, xa_list_len/1, xa_op_id_bad/1, xa_x64_mir_unknown_err/1, xa_op_id_a/1, xa_op_id_c/1, xa_op_id_m/1, xa_op_id_m2/1, xa_op_id_p/1, xa_op_id_s/1, xa_op_id_v/1, xa_op_id_v2/1, xa_op_id/1, xa_norm_insts_loop/2, xa_has_str_op_p/1, xa_norm_insts/1, xa_op0/2, xa_op1/3, xa_op2/4, xa_op3/5, xa_asm_is_xa_sym_p/1, xa_asm_forbid_nested_p/1, xa_asm_proper_list_p/1, xa_asm_step/1, xa_asm_steps_loop/2, xa_emit_step/1, xa_emit_steps_loop/2, xa_sys_memq/2, xa_rt_pro_loop/2, xa_rt_pro_push7_loop/2, xa_rt_pro_slots/2, xa_rt_pro_with/3, xa_rt_epi_onto/1, xa_rt_data_cstr/3, xa_rt_data_packed_cstr/3, xa_rt_data_q/3, xa_slot_off/1, xa_frame_max_slots/0, xa_frame_slots_check/1, xa_init_qvec_slot_budget/0, xa_init_qvec_staged_p/2, xa_rt_data_bclo/4, xa_rt_act_emit_u32s_onto/2, xa_rt_act_sha_k_list/0, xa_rt_act_emit_shani_group_onto/2, xa_rt_act_emit_shani_groups_loop/2, xa_rt_act_emit_shani_64rounds_onto/1, xa_rt_crc32c_q_bytes/0, xa_rt_crc32c_b_bytes/0, xa_rt_crc32c_hw_onto/1, xa_rt_crc32c_detect_onto/1, xa_rt_x64_detect_avx2_onto/1, xa_str_cmp_rev/3, xa_str_cmp/2, xa_max2/2, xa_avl_put/3, xa_avl_get/2, xa_sb_get/2, xa_sb_put/3, xa_sb_get_val/2, xa_sb_has_p/2, xa_lbl_put/3, xa_lbl_put_strict/3, xa_lbl_local_put_strict/4, xa_reg_name/1, xa_reg8_name/1, xa_reg32_name/1, xa_reg16_name/1, xa_xmm_name/1, xa_ymm_name/1, xa_cc_code/1, xa_hex_byte/1, xa_hex_zeros_loop/2, xa_hex_str_loop/4, xa_hex_ascii/1, xa_pk1/1, xa_pk2/2, xa_pk3/3, xa_pk4/4, xa_pk5/5, xa_pk6/6, xa_pk_u32/1, xa_pk1_u32/2, xa_pk2_u32/3, xa_pk3_u32/4, xa_push_u64_raw/2, xa_push_nops_raw/2, xa_u32_fits/1, xa_i32_fits/1, xa_chk_i32/2, xa_i8_fits/1, xa_reg_hi/1, xa_reg_lo/1, xa_rex/4, xa_rex_w1/2, xa_rex_b/1, xa_modrm/3, xa_peep_emit/2, xa_peep_fold_movmov/3, xa_peep_fold_pp/3, xa_peep_nop_p/1, xa_peep_loop/2, xa_peephole/1, xa_o2_branch_to_p/2, xa_o2_overwrites_reg_p/2, xa_o2_skip_labels/1, xa_o2_fwd_alist_to_map/2, xa_o2_fwd_put/4, xa_o2_build_fwd_loop/3, xa_o2_resolve_lbl/4, xa_o2_thread_inst/2, xa_peep_fwd_dst/1, xa_peep_fwd_find/4, xa_peep_fwd_storeload2/2, xa_peep_o2_fold_lea/5, xa_peep_op_modifies_reg_p/2, xa_peep_eflags_safe_next_p/1, xa_peep_eflags_dead_p/2, xa_peep_next_real_ins/1, xa_peep_o2_dead_before_store/4, xa_peep_o2_zero_ri/3, xa_peep_o2_emit/3, xa_peep_o2_emit_lbl/3, xa_peep_o2_copy3_src_p/1, xa_peep_o2_copy3_rewrite/2, xa_peep_o2_alu_ri_p/1, xa_peep_o2_emit_copy3/4, xa_peep_o2_fold_movmov/4, xa_peep_o2_fold_pp/4, xa_peep_o2_pass_chg/1, xa_peep_o2_pass/1, xa_peephole_o2/1, xa_gcd_lowmask/1, xa_gcd_hibit/2, xa_gcd_memop/1, xa_gcd_regpos/1, xa_gcd_reg_at_p/3, xa_gcd_range_mask/3, xa_gcd_window_ok_p/2, xa_gcd_scratch_reg_p/1, xa_gcd_jtables/3, xa_gcd_new_data/3, xa_gcd_label_ids/6, xa_gcd_local_ids/3, xa_gcd_jt_touch_p/2, xa_gcd_jt_gap_ok_p/4, xa_gcd_jt_match_p/2, xa_gcd_table_ids/3, xa_gcd_flush/3, xa_gcd_fwd_rbp/6, xa_gcd_fwd_mem/5, xa_gcd_fwd_gen/6, xa_gcd_fwd_exit/6, xa_gcd_fwd/6, xa_gcd_lv/4, xa_gcd_lv_union/6, xa_gcd_iota/2, xa_gcd_bwd/6, xa_gcd_solve/5, xa_gcd_zeros/2, xa_gcd_entry_kill/3, xa_gcd_decide/5, xa_gcd_emit_fills/3, xa_gcd_label_pos/2, xa_gcd_min_back/4, xa_gcd_back_edges/5, xa_gcd_loop_head_p/3, xa_gcd_loop_floor/5, xa_gcd_needs_above_p/2, xa_gcd_rewrite/5, xa_gcd_run_ex/7, xa_gcd_run/7, xa_gas_mem/2, xa_gas_idxmem_disp/4, xa_gas_bytes_loop/4, xa_gas_alu_op/1, xa_gas_ascii/1, xa_gas_lbl/1, xa_gas_inst/1, xa_gas_movsx_rr/3, xa_gas_rm/4, xa_gas_learm/3, xa_gas_mr/4, xa_gas_rx_disp/7, xa_gas_xidx/3, xa_gas_vsib/1, xa_gas_xr_disp/6, xa_gas_movzxrm/3, xa_gas_xm/5, xa_gas_movdquxm/3, xa_gas_movsdxm/3, xa_gas_xx/3, xa_gas_ym/5, xa_gas_yyy/4, xa_gas_xxx/4, xa_gas_fpx/2, xa_gas_alu_line/3, xa_emit_gas_loop/2, xa_emit_gas/3, xa_add32ri_size/2, xa_enc_add32ri_raw/3]).
+-export([xa_cat3/3, xa_cat4/4, xa_cat5/5, xa_join_pass/2, xa_join_chunks/1, xa_join_rev/1, xa_rev_prepend/2, xa_append_fast/2, xa_list_len/1, xa_op_id_bad/1, xa_x64_mir_unknown_err/1, xa_op_id_a/1, xa_op_id_c/1, xa_op_id_m/1, xa_op_id_m2/1, xa_op_id_p/1, xa_op_id_s/1, xa_op_id_v/1, xa_op_id_v2/1, xa_op_id/1, xa_norm_insts_loop/2, xa_has_str_op_p/1, xa_norm_insts/1, xa_op0/2, xa_op1/3, xa_op2/4, xa_op3/5, xa_asm_is_xa_sym_p/1, xa_asm_forbid_nested_p/1, xa_asm_proper_list_p/1, xa_asm_step/1, xa_asm_steps_loop/2, xa_emit_step/1, xa_emit_steps_loop/2, xa_sys_memq/2, xa_rt_pro_loop/2, xa_rt_pro_push7_loop/2, xa_rt_pro_slots/2, xa_rt_pro_with/3, xa_rt_epi_onto/1, xa_rt_data_cstr/3, xa_rt_data_packed_cstr/3, xa_rt_data_q/3, xa_slot_off/1, xa_frame_max_slots/0, xa_frame_slots_check/1, xa_init_qvec_slot_budget/0, xa_init_qvec_staged_p/2, xa_rt_data_bclo/4, xa_rt_act_emit_u32s_onto/2, xa_rt_act_sha_k_list/0, xa_rt_act_emit_shani_group_onto/2, xa_rt_act_emit_shani_groups_loop/2, xa_rt_act_emit_shani_64rounds_onto/1, xa_rt_crc32c_q_bytes/0, xa_rt_crc32c_b_bytes/0, xa_rt_crc32c_hw_onto/1, xa_rt_crc32c_detect_onto/1, xa_rt_x64_detect_avx2_onto/1, xa_rt_x64_u8_copy_avx512_onto/1, xa_rt_x64_sys_time_ns_onto/1, xa_str_cmp_rev/3, xa_str_cmp/2, xa_max2/2, xa_avl_put/3, xa_avl_get/2, xa_sb_get/2, xa_sb_put/3, xa_sb_get_val/2, xa_sb_has_p/2, xa_lbl_put/3, xa_lbl_put_strict/3, xa_lbl_local_put_strict/4, xa_reg_name/1, xa_reg8_name/1, xa_reg32_name/1, xa_reg16_name/1, xa_xmm_name/1, xa_ymm_name/1, xa_cc_code/1, xa_hex_byte/1, xa_hex_zeros_loop/2, xa_hex_str_loop/4, xa_hex_ascii/1, xa_pk1/1, xa_pk2/2, xa_pk3/3, xa_pk4/4, xa_pk5/5, xa_pk6/6, xa_pk_u32/1, xa_pk1_u32/2, xa_pk2_u32/3, xa_pk3_u32/4, xa_push_u64_raw/2, xa_push_nops_raw/2, xa_u32_fits/1, xa_i32_fits/1, xa_chk_i32/2, xa_i8_fits/1, xa_reg_hi/1, xa_reg_lo/1, xa_rex/4, xa_rex_w1/2, xa_rex_b/1, xa_modrm/3, xa_peep_emit/2, xa_peep_fold_movmov/3, xa_peep_fold_pp/3, xa_peep_nop_p/1, xa_peep_loop/2, xa_peephole/1, xa_o2_branch_to_p/2, xa_o2_overwrites_reg_p/2, xa_o2_skip_labels/1, xa_o2_fwd_alist_to_map/2, xa_o2_fwd_put/4, xa_o2_build_fwd_loop/3, xa_o2_resolve_lbl/4, xa_o2_thread_inst/2, xa_peep_fwd_dst/1, xa_peep_fwd_find/4, xa_peep_fwd_storeload2/2, xa_peep_o2_fold_lea/5, xa_peep_op_modifies_reg_p/2, xa_peep_eflags_safe_next_p/1, xa_peep_eflags_dead_p/2, xa_peep_next_real_ins/1, xa_peep_o2_dead_before_store/4, xa_peep_o2_zero_ri/3, xa_peep_o2_emit/3, xa_peep_o2_emit_lbl/3, xa_peep_o2_copy3_src_p/1, xa_peep_o2_copy3_rewrite/2, xa_peep_o2_alu_ri_p/1, xa_peep_o2_emit_copy3/4, xa_peep_o2_fold_movmov/4, xa_peep_o2_fold_pp/4, xa_peep_o2_pass_chg/1, xa_peep_o2_pass/1, xa_peephole_o2/1, xa_gcd_lowmask/1, xa_gcd_hibit/2, xa_gcd_memop/1, xa_gcd_regpos/1, xa_gcd_reg_at_p/3, xa_gcd_range_mask/3, xa_gcd_window_ok_p/2, xa_gcd_scratch_reg_p/1, xa_gcd_jtables/3, xa_gcd_new_data/3, xa_gcd_label_ids/6, xa_gcd_local_ids/3, xa_gcd_jt_touch_p/2, xa_gcd_jt_gap_ok_p/4, xa_gcd_jt_match_p/2, xa_gcd_table_ids/3, xa_gcd_flush/3, xa_gcd_fwd_rbp/6, xa_gcd_fwd_mem/5, xa_gcd_fwd_gen/6, xa_gcd_fwd_exit/6, xa_gcd_fwd/6, xa_gcd_lv/4, xa_gcd_lv_union/6, xa_gcd_iota/2, xa_gcd_bwd/6, xa_gcd_solve/5, xa_gcd_zeros/2, xa_gcd_entry_kill/3, xa_gcd_decide/5, xa_gcd_emit_fills/3, xa_gcd_label_pos/2, xa_gcd_min_back/4, xa_gcd_back_edges/5, xa_gcd_loop_head_p/3, xa_gcd_loop_floor/5, xa_gcd_needs_above_p/2, xa_gcd_rewrite/5, xa_gcd_run_ex/7, xa_gcd_run/7, xa_gas_mem/2, xa_gas_idxmem_disp/4, xa_gas_bytes_loop/4, xa_gas_alu_op/1, xa_gas_ascii/1, xa_gas_lbl/1, xa_gas_inst/1, xa_gas_movsx_rr/3, xa_gas_rm/4, xa_gas_learm/3, xa_gas_mr/4, xa_gas_rx_disp/7, xa_gas_xidx/3, xa_gas_vsib/1, xa_gas_xr_disp/6, xa_gas_movzxrm/3, xa_gas_xm/5, xa_gas_movdquxm/3, xa_gas_movsdxm/3, xa_gas_xx/3, xa_gas_ym/5, xa_gas_yyy/4, xa_gas_xxx/4, xa_gas_fpx/2, xa_gas_alu_line/3, xa_emit_gas_loop/2, xa_emit_gas/3, xa_add32ri_size/2, xa_enc_add32ri_raw/3]).
 -export_type([xa_ir_str_list/0, xa_ir_int_list/0, xa_ir_str_pair/0, xa_ir_int_pair/0, xa_ir_id_map/0, xa_ir_str_set/0]).
 
 %% List of string chunks, label names, or mnemonics used across IR and assembler passes.
@@ -767,6 +767,147 @@ xa_rt_x64_detect_avx2_onto(Acc) ->
     xa_asm(
         Acc,
         [label("rt_x64_detect_avx2_fma"), push(3), xor_rr(0, 0), mov_ripr("rt_has_avx512vl_dq", 0), cpuid(), mov_rr(8, 0), cmp_ri(8, 1), jcc("b", ".Lrt_det_avx2_done"), mov_ri(0, 1), cpuid(), mov_rr(9, 1), mov_rr(10, 9), and_ri(10, 939524096), cmp_ri(10, 939524096), jcc("ne", ".Lrt_det_chk_avx2"), xor_rr(1, 1), xgetbv(), and_ri(0, 6), cmp_ri(0, 6), jcc("ne", ".Lrt_det_avx2_done"), mov_ri(0, 1), mov_ripr("rt_has_f16c", 0), label(".Lrt_det_chk_avx2"), cmp_ri(8, 7), jcc("b", ".Lrt_det_avx2_done"), mov_rr(10, 9), and_ri(10, 402657280), cmp_ri(10, 402657280), jcc("ne", ".Lrt_det_avx2_done"), xor_rr(1, 1), xgetbv(), and_ri(0, 6), cmp_ri(0, 6), jcc("ne", ".Lrt_det_avx2_done"), mov_ri(0, 7), xor_rr(1, 1), cpuid(), test_ri(3, 32), jcc("e", ".Lrt_det_avx2_done"), mov_ri(0, 1), mov_ripr("rt_has_avx2_fma", 0), label(".Lrt_det_avx2_done"), pop(3), ret(), label("rt_x64_detect_avx512vl_dq"), push(3), mov_rrip(0, "rt_has_avx2_fma"), cmp_ri(0, 0), jcc("e", ".Lrt_det_a512_done"), mov_ri(0, 7), xor_rr(1, 1), cpuid(), shr_ri(3, 16), and_ri(3, 32771), cmp_ri(3, 32771), jcc("ne", ".Lrt_det_a512_done"), xor_rr(1, 1), xgetbv(), and_ri(0, 230), cmp_ri(0, 230), jcc("ne", ".Lrt_det_a512_done"), mov_ri(0, 1), mov_ripr("rt_has_avx512vl_dq", 0), label(".Lrt_det_a512_done"), pop(3), ret()]
+    ).
+
+%% Emit EVEX `vmovdqu64` load (opc=111) or store (opc=127) for `zmm16..24` at `[base + disp]` (`disp` in 0/64/128/192).
+% local
+xa_rt_zmm_m(Opc, Z, Base, Disp, Acc) ->
+    case ((Base == 4) orelse (Base == 5) orelse (Base == 12) orelse (Base == 13)) of
+        true -> error("xa-rt-zmm-m: base reg requires SIB or disp8 encoding");
+        false ->
+            P0 = ((((case ((Z band 8) == 0) of
+    true -> 128;
+    false -> 0
+end + 64) + case (Base < 8) of
+    true -> 32;
+    false -> 0
+end) + case (Z < 16) of
+    true -> 16;
+    false -> 0
+end) + 1),
+            M = ((case (Disp == 0) of
+    true -> 0;
+    false -> 64
+end + ((Z band 7) * 8)) + (Base band 7)),
+            Bs = [bytes_byte(98), bytes_byte(P0), bytes_byte(254), bytes_byte(72), bytes_byte(Opc), bytes_byte(M)],
+            xa_asm(
+                Acc,
+                [ascii(
+                    bytes_concat(
+                        case (Disp == 0) of
+                            true -> Bs;
+                            false -> (Bs ++ [bytes_byte((Disp bsr 6))])
+                        end
+                    )
+                )]
+            )
+    end.
+
+%% Emit four contiguous 64-byte `vmovdqu64` ops (`+0/+64/+128/+192`) on `base` with `z0..z3`.
+% local
+xa_rt_zmm_4(Opc, Z0, Z1, Z2, Z3, Base, Acc) ->
+    _Th1 = Acc,
+    _Th2 = xa_rt_zmm_m(Opc, Z0, Base, 0, _Th1),
+    _Th3 = xa_rt_zmm_m(Opc, Z1, Base, 64, _Th2),
+    _Th4 = xa_rt_zmm_m(Opc, Z2, Base, 128, _Th3),
+    xa_rt_zmm_m(Opc, Z3, Base, 192, _Th4).
+
+%% Emit `lea disp(base, idx, 1), dst` (opcode 148) onto accumulator `acc`.
+% local
+xa_rt_lea(Dst, Base, Idx, Disp, Acc) ->
+    al_cons([148, Dst, Base, Idx, 0, Disp], Acc).
+
+%% Emit frameless self-contained x86-64 fast byte copy `rt_x64_u8_copy_fast(rdi=dst, rsi=src, rdx=len)` for `len >= 1`.
+% local
+xa_rt_x64_u8_copy_fast_head(Acc) ->
+    xa_asm(
+        Acc,
+        [label("rt_x64_u8_copy_fast"), cmp_ri(2, 64), jcc("ne", ".Lrcf_ne64"), movdqu_xm(0, 6, 0), movdqu_xm(1, 6, 16), movdqu_xm(2, 6, 32), movdqu_xm(3, 6, 48), movdqu_mx(7, 0, 0), movdqu_mx(7, 16, 1), movdqu_mx(7, 32, 2), movdqu_mx(7, 48, 3), ret(), label(".Lrcf_ne64"), jcc("b", ".Lrcf_lt64"), mov_rrip(0, "rt_has_avx512vl_dq"), test_rr(0, 0), jcc("e", ".Lrcf_sse_lp")]
+    ).
+
+%% Emit cold `1..63 B` and non-AVX-512 `>64 B` SSE2 fallback tails of `rt_x64_u8_copy_fast`.
+% local
+xa_rt_x64_u8_copy_fast_tail(Acc) ->
+    xa_asm(
+        Acc,
+        [label(".Lrcf_lt64"), cmp_ri(2, 32), jcc("a", ".Lrcf_33_63"), cmp_ri(2, 16), jcc("a", ".Lrcf_17_32"), jcc("e", ".Lrcf_16"), cmp_ri(2, 8), jcc("ae", ".Lrcf_8_15"), cmp_ri(2, 4), jcc("ae", ".Lrcf_4_7"), cmp_ri(2, 2), jcc("ae", ".Lrcf_2_3"), movzx_rm8(0, 6, 0), mov_mr8(7, 0, 0), ret(), label(".Lrcf_2_3"), movzx_rm16(0, 6, 0), xa_rt_lea(8, 6, 2, -2), movzx_rm16(1, 8, 0), mov_mr16(7, 0, 0), xa_rt_lea(9, 7, 2, -2), mov_mr16(9, 0, 1), ret(), label(".Lrcf_4_7"), mov_rm32(0, 6, 0), xa_rt_lea(8, 6, 2, -4), mov_rm32(1, 8, 0), mov_mr32(7, 0, 0), xa_rt_lea(9, 7, 2, -4), mov_mr32(9, 0, 1), ret(), label(".Lrcf_8_15"), mov_rm(0, 6, 0), xa_rt_lea(8, 6, 2, -8), mov_rm(1, 8, 0), mov_mr(7, 0, 0), xa_rt_lea(9, 7, 2, -8), mov_mr(9, 0, 1), ret(), label(".Lrcf_16"), movdqu_xm(0, 6, 0), movdqu_mx(7, 0, 0), ret(), label(".Lrcf_17_32"), xa_rt_lea(8, 6, 2, -16), xa_rt_lea(9, 7, 2, -16), movdqu_xm(0, 6, 0), movdqu_xm(1, 8, 0), movdqu_mx(7, 0, 0), movdqu_mx(9, 0, 1), ret(), label(".Lrcf_33_63"), xa_rt_lea(8, 6, 2, -32), xa_rt_lea(9, 7, 2, -32), movdqu_xm(0, 6, 0), movdqu_xm(1, 6, 16), movdqu_xm(2, 8, 0), movdqu_xm(3, 8, 16), movdqu_mx(7, 0, 0), movdqu_mx(7, 16, 1), movdqu_mx(9, 0, 2), movdqu_mx(9, 16, 3), ret(), label(".Lrcf_sse_lp"), movdqu_xm(0, 6, 0), movdqu_xm(1, 6, 16), movdqu_xm(2, 6, 32), movdqu_xm(3, 6, 48), movdqu_mx(7, 0, 0), movdqu_mx(7, 16, 1), movdqu_mx(7, 32, 2), movdqu_mx(7, 48, 3), add_ri(6, 64), add_ri(7, 64), sub_ri(2, 64), cmp_ri(2, 64), jcc("a", ".Lrcf_sse_lp"), xa_rt_lea(8, 6, 2, -64), xa_rt_lea(9, 7, 2, -64), movdqu_xm(0, 8, 0), movdqu_xm(1, 8, 16), movdqu_xm(2, 8, 32), movdqu_xm(3, 8, 48), movdqu_mx(9, 0, 0), movdqu_mx(9, 16, 1), movdqu_mx(9, 32, 2), movdqu_mx(9, 48, 3), ret()]
+    ).
+
+%% Emit frameless copy bundle (`rt_x64_u8_copy_fast` for `len >= 1` non-overlapping + `rt_x64_u8_copy_avx512` for
+%% `len >= 64`, zero vzeroupper, zmm16..24 only; preserves rbx/rbp/r12..r15; `rt_x64_u8_copy_avx512` also preserves
+%% rax and is overlap-safe for `len <= 512` or forward overlap `dp < sp` with `sp - dp >= 64`).
+xa_rt_x64_u8_copy_avx512_onto(Acc) ->
+    A1 = begin
+        _Th1 = xa_asm(
+            xa_rt_x64_u8_copy_fast_head(Acc),
+            [label(".Lrc5_gt64"), cmp_ri(2, 512), jcc("be", ".Lrc5_65_512"), xa_rt_lea(9, 6, 2, -256), xa_rt_lea(8, 7, 2, -256)]
+        ),
+        xa_rt_zmm_4(111, 24, 23, 22, 21, 9, _Th1)
+    end,
+    A2 = begin
+        _Th1_1 = xa_asm(A1, [test_ri(7, 63), jcc("ne", ".Lrc5_big_un"), align16(), label(".Lrc5_lp")]),
+        xa_rt_zmm_4(111, 17, 18, 19, 20, 6, _Th1_1)
+    end,
+    A3 = begin
+        _Th1_2 = xa_asm(A2, [add_ri(6, 256)]),
+        xa_rt_zmm_4(127, 17, 18, 19, 20, 7, _Th1_2)
+    end,
+    A4 = begin
+        _Th1_3 = xa_asm(A3, [add_ri(7, 256), cmp_rr(8, 7), jcc("a", ".Lrc5_lp")]),
+        xa_rt_zmm_4(127, 24, 23, 22, 21, 8, _Th1_3)
+    end,
+    A5 = begin
+        _Th1_4 = xa_asm(A4, [ret(), label(".Lrc5_big_un")]),
+        _Th2 = xa_rt_zmm_m(111, 16, 6, 0, _Th1_4),
+        xa_rt_zmm_m(127, 16, 7, 0, _Th2)
+    end,
+    A6 = begin
+        _Th1_5 = xa_asm(
+            A5,
+            [mov_rr(1, 7), or_ri(7, 63), add_ri(7, 1), sub_rr(6, 1), add_rr(6, 7), jmp(".Lrc5_lp"), label(".Lrc5_65_512"), cmp_ri(2, 128), jcc("a", ".Lrc5_gt128"), xa_rt_lea(8, 6, 2, -64), xa_rt_lea(9, 7, 2, -64)]
+        ),
+        _Th2_1 = xa_rt_zmm_m(111, 16, 6, 0, _Th1_5),
+        _Th3 = xa_rt_zmm_m(111, 17, 8, 0, _Th2_1),
+        _Th4 = xa_rt_zmm_m(127, 16, 7, 0, _Th3),
+        xa_rt_zmm_m(127, 17, 9, 0, _Th4)
+    end,
+    A7 = begin
+        _Th1_6 = xa_asm(
+            A6,
+            [ret(), label(".Lrc5_gt128"), cmp_ri(2, 256), jcc("a", ".Lrc5_gt256"), xa_rt_lea(8, 6, 2, -128), xa_rt_lea(9, 7, 2, -128)]
+        ),
+        _Th2_2 = xa_rt_zmm_m(111, 16, 6, 0, _Th1_6),
+        _Th3_1 = xa_rt_zmm_m(111, 17, 6, 64, _Th2_2),
+        _Th4_1 = xa_rt_zmm_m(111, 18, 8, 0, _Th3_1),
+        _Th5 = xa_rt_zmm_m(111, 19, 8, 64, _Th4_1),
+        _Th6 = xa_rt_zmm_m(127, 16, 7, 0, _Th5),
+        _Th7 = xa_rt_zmm_m(127, 17, 7, 64, _Th6),
+        _Th8 = xa_rt_zmm_m(127, 18, 9, 0, _Th7),
+        xa_rt_zmm_m(127, 19, 9, 64, _Th8)
+    end,
+    A8 = begin
+        _Th1_7 = xa_asm(A7, [ret(), label(".Lrc5_gt256"), xa_rt_lea(8, 6, 2, -256), xa_rt_lea(9, 7, 2, -256)]),
+        _Th2_3 = xa_rt_zmm_4(111, 16, 17, 18, 19, 6, _Th1_7),
+        _Th3_2 = xa_rt_zmm_4(111, 20, 21, 22, 23, 8, _Th2_3),
+        _Th4_2 = xa_rt_zmm_4(127, 16, 17, 18, 19, 7, _Th3_2),
+        xa_rt_zmm_4(127, 20, 21, 22, 23, 9, _Th4_2)
+    end,
+    A9 = begin
+        _Th1_8 = xa_asm(
+            xa_rt_x64_u8_copy_fast_tail(xa_asm(A8, [ret()])),
+            [label("rt_x64_u8_copy_avx512"), cmp_ri(2, 64), jcc("ne", ".Lrc5_gt64")]
+        ),
+        _Th2_4 = xa_rt_zmm_m(111, 16, 6, 0, _Th1_8),
+        xa_rt_zmm_m(127, 16, 7, 0, _Th2_4)
+    end,
+    xa_asm(A9, [ret()]).
+
+%% Emit frameless direct-vDSO `rt_x64_sys_time_ns() -> rax (tagged fixnum ns)` for standalone static Linux x86-64 ELF.
+%% Falls back to `rt_b_sys_time_ns` on sandbox==2, unprobed/missing vDSO, vDSO error, or uptime >= 36.55 years.
+xa_rt_x64_sys_time_ns_onto(Acc) ->
+    xa_asm(
+        Acc,
+        [label("rt_x64_sys_time_ns"), mov_rgs(0, 320), cmp_ri(0, 2), jcc("e", "rt_b_sys_time_ns"), mov_rrip(11, "rt_vdso_clock_fn"), test_rr(11, 11), jcc("le", "rt_b_sys_time_ns"), sub_ri(4, 24), mov_ri(7, 1), mov_rr(6, 4), call_r(11), mov_rm(2, 4, 0), mov_rm(1, 4, 8), ascii(bytes_concat([bytes_byte(133), bytes_byte(192)])), jcc("ne", ".Lrt_ts_pop"), add_ri(4, 24), cmp_ri(2, 1152921504), jcc("ae", "rt_b_sys_time_ns"), imul_rri(0, 2, 1000000000), cmp_ri(1, 1000000000), jcc("ae", "rt_b_sys_time_ns"), add_rr(0, 1), shl_ri(0, 3), ret(), label(".Lrt_ts_pop"), add_ri(4, 24), jmp("rt_b_sys_time_ns")]
     ).
 
 %% Compare two equal-length strings right-to-left so label suffixes (e.g. .L123) diverge immediately.

@@ -1622,7 +1622,10 @@
        (xa-air-v-check-tc-op opstr (xa-air-inst-args inst) (xa-air-inst-dsts inst) valtbl priv-p
          fn-name blk-name (xa-air-inst-src inst) errs))
       ((xa-air-v-extra-typing-op-p opstr)
-       (if (xa-air-v-extra-typing-p opstr (xa-air-inst-args inst) (xa-air-inst-dsts inst) valtbl data-map fn-map)
+       (if (and (xa-air-v-extra-typing-p opstr (xa-air-inst-args inst) (xa-air-inst-dsts inst) valtbl data-map fn-map)
+                (or (not (equal opstr "call.clo"))
+                    (not (xa-air-v-has-attr-p (xa-air-inst-attrs inst) "raw-direct"))
+                    (and priv-p (fx<= (xa-list-len (cdr (xa-air-inst-args inst))) 6) (fx<= (xa-list-len (xa-air-inst-dsts inst)) 1))))
          (if (xa-air-v-any-call-op-p opstr)
            (xa-air-v-check-inst-typing-sys inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs)
            errs)

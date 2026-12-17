@@ -784,6 +784,7 @@
 (def xav-rt-i64-unbox-p (tgt)
   (or (equal tgt "rt_val_to_i64") (equal tgt "rt_val_to_raw_i64") (equal tgt "rt_w1d_val_to_low_u64")
       (equal tgt "rt_w1d_in_nursery") (equal tgt "rt_w1d_strbuf_writable") (equal tgt "rt_w1d_vec_writable")
+      (equal tgt "rt_w1f_u8_copy_fast") (equal tgt "rt_x64_u8_copy_fast") (equal tgt "rt_x64_u8_copy_avx512")
       (equal tgt "rt_w1d_hash_seed") (equal tgt "rt_b_i64_bit_raw")
       (equal tgt "rt_cmp") (equal tgt "rt_cmp_i") (equal tgt "rt_equal_bool")
       (equal tgt "rt_f32_to_f16") (equal tgt "rt_f64_unbox") (equal tgt "rt_f64_from_i64_u") (equal tgt "rt_f64_both") (equal tgt "rt_f16_to_f32")
@@ -838,6 +839,7 @@
       "rt_b_bytes_find_json_special" "rt_b_bytes_skip_json_ws" "rt_b_bytes_find_html_special"
       "rt_fma_soft_f64" "rt_fma_soft_f32" "rt_fmsub_soft_f64" "rt_fmsub_soft_f32"
       "rt_w1d_strbuf_writable" "rt_w1d_in_nursery" "rt_w1d_vec_writable" "rt_w1d_hash_seed" "rt_x64_wr_slow"
+      "rt_w1f_u8_copy_fast" "rt_x64_u8_copy_fast" "rt_x64_u8_copy_avx512"
       "rt_b_i32_vec_ref" "rt_b_u8_vec_ref" "rt_b_u8_vec_u16_at" "rt_b_u8_vec_u32_at" "rt_b_u8_vec_u56_at"
       "rt_b_u8_vec_find" "rt_b_u8_vec_sum" "rt_b_nth" "rt_b_assoc" "rt_b_member"
       ;; raw-f64 reductions: checks and a tail-called kernel, allocating only on their raising paths

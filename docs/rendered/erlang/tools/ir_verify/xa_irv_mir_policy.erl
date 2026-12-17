@@ -585,8 +585,11 @@ xav_amir_rt_core_allow_p(Lbl) ->
                     (Lbl =:= "rt_w1d_hash_seed") orelse
                     (Lbl =:= "rt_w1d_u64_to_val") orelse
                     (Lbl =:= "rt_w1d_i64_to_val") orelse
-                    (Lbl =:= "rt_w1d_val_to_low_u64"));
-                120 -> (Lbl =:= "rt_x64_wr_slow");
+                    (Lbl =:= "rt_w1d_val_to_low_u64") orelse
+                    (Lbl =:= "rt_w1f_u8_copy_fast"));
+                120 -> ((Lbl =:= "rt_x64_wr_slow") orelse
+                    (Lbl =:= "rt_x64_u8_copy_fast") orelse
+                    (Lbl =:= "rt_x64_sys_time_ns"));
                 _ -> nil
             end
     end.
@@ -2339,6 +2342,7 @@ xav_amir_rt_arity(Tgt) ->
                                     (Tgt =:= "rt_freeze_const_globals") orelse
                                     (Tgt =:= "rt_gc_entry") orelse
                                     (Tgt =:= "rt_x64_wr_slow") orelse
+                                    (Tgt =:= "rt_x64_sys_time_ns") orelse
                                     (Tgt =:= "rt_prim_oob") orelse
                                     (Tgt =:= "rt_prim_oob_val") orelse
                                     (Tgt =:= "rt_fma_soft_f64") orelse
@@ -2413,7 +2417,9 @@ xav_amir_rt_arity(Tgt) ->
                                                 (Tgt =:= "rt_str_range_to_sym") orelse
                                                 (Tgt =:= "rt_crc32c_hw") orelse
                                                 (Tgt =:= "rt_sha256_blocks_shani") orelse
-                                                (Tgt =:= "rt_sha1_blocks_shani")) of
+                                                (Tgt =:= "rt_sha1_blocks_shani") orelse
+                                                (Tgt =:= "rt_w1f_u8_copy_fast") orelse
+                                                (Tgt =:= "rt_x64_u8_copy_fast")) of
                                                 true -> 3;
                                                 false -> case ((Tgt =:= "rt_map_get_str_range") orelse
                                                     (Tgt =:= "rt_str_range_eq") orelse

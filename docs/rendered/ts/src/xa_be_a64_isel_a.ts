@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 121 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 122 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3064,6 +3064,31 @@ function xaBeA64StageArgvRegsLoop(j: unknown, argc: unknown, fr: unknown, st: un
   } else {
     const off = xaBeA64GcSlotOff(al_wrap((xaBeA64FrStageStart(fr) + al_wrap((al_wrap((argc - 1n)) - j)))));
     return xaBeA64StageArgvRegsLoop(al_wrap((j + 1n)), argc, fr, xaBeA64EmitStoreOff(sym("x"), j, 29n, off, 17n, st));
+  }
+}
+
+/** Lower privileged `call.clo` with `raw-direct` attr on AArch64: direct `blr` via closure code slot (vDSO fast path). */
+export function xaBeA64EmitCallCloRaw(dsts: unknown, args: unknown, locMap: unknown, vmap: unknown, fr: unknown, valtbl: unknown, dataMap: unknown, useCntM: unknown, st: unknown): unknown {
+  const opClo = head(args);
+  const cargs = tail(args);
+  if (((xaListLen(cargs) <= 8n) &&
+    (xaListLen(dsts) <= 1n) &&
+    al_truthy(xaBeX64ArgsAllGprP(cargs, valtbl)))) {
+    const varP = al_eq(xaAirVOpTag(opClo), sym("var"));
+    const cp = (
+      al_truthy(varP)
+        ? [cons("x9", xaBeA64RaLoc(locMap, xaAirRaVmapGet(vmap, xaAirVOpArg1(opClo))))]
+        : null
+    );
+    const s1 = xaBeA64EmitFixedArgsSetup(cargs, cp, valtbl, locMap, vmap, fr, dataMap, st);
+    const s2 = (al_truthy(varP) ? s1 : xaBeA64LoadOpGpr(opClo, 9n, locMap, vmap, fr, null, dataMap, s1));
+    return xaBeA64EmitRecvResultsEx(dsts, locMap, vmap, fr, useCntM, (() => {
+      const __th_1 = s2;
+      const __th_2 = xaBeA64Emit([sym("ldur-x"), 16n, 9n, 4n], __th_1);
+      return xaBeA64Emit([sym("blr"), 16n], __th_2);
+    })());
+  } else {
+    throw new Error("xa-be-a64: raw-direct call.clo requires <=8 GPR args and <=1 result");
   }
 }
 

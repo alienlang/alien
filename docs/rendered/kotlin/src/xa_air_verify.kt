@@ -2919,7 +2919,12 @@ fun xaAirVCheckInstTyping(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: Any?,
             )
         }
         xaAirVExtraTypingOpP(opstr) != null -> {
-            if ((xaAirVExtraTypingP(opstr, xaAirInstArgs(inst), xaAirInstDsts(inst), valtbl, dataMap, fnMap)) != null) {
+            if ((xaAirVExtraTypingP(opstr, xaAirInstArgs(inst), xaAirInstDsts(inst), valtbl, dataMap, fnMap)) != null &&
+                (!(opstr == "call.clo") ||
+                    !((xaAirVHasAttrP(xaAirInstAttrs(inst), "raw-direct")) != null) ||
+                    (privP != null &&
+                        xaListLen(xaAirInstArgs(inst).second) <= 6L &&
+                        xaListLen(xaAirInstDsts(inst)) <= 1L))) {
                 if (xaAirVAnyCallOpP(opstr) != null) {
                     return xaAirVCheckInstTypingSys(inst, valtbl, blocks, dataMap, fnMap, privP, fnName, blkName, errs)
                 } else {

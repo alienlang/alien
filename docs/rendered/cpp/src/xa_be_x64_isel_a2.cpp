@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 86 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 87 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2901,6 +2901,33 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
+/// Lower privileged `call.clo` with `raw-direct` attr: bypass tag/arity checks and rt_call_clo slow stub (vDSO fast path).
+[[nodiscard]] AlVal xa_be_x64_emit_call_clo_raw(auto dsts, auto args, auto loc_map, auto vmap, auto fr, auto valtbl, auto data_map, auto st) {
+  const auto op_clo = al_head(args);
+  const auto cargs = al_tail(args);
+  if ((xa_list_len(cargs) <= int64_t{6}) &&
+    (xa_list_len(dsts) <= int64_t{1}) &&
+    al_truthy(xa_be_x64_args_all_gpr_p(cargs, valtbl))) {
+    const auto var_p = al_eq(xa_air_v_op_tag(op_clo), al_sym("var"));
+    const auto cp = al_if(al_truthy(var_p), [&]() { return al_list(al_cons("r10", al_get(loc_map, xa_air_ra_vmap_get(vmap, xa_air_v_op_arg1(op_clo))))); }, [&]() { return nullptr; });
+    const auto s2 = xa_be_x64_emit_fixed_args_setup(cargs, cp, valtbl, loc_map, vmap, fr, data_map, st);
+    const auto s3 = al_if(al_truthy(var_p), [&]() { return s2; }, [&]() { return xa_be_x64_load_op_gpr(op_clo, int64_t{10}, loc_map, vmap, fr, nullptr, data_map, s2); });
+    return xa_be_x64_emit_recv_results(
+      dsts,
+      loc_map,
+      vmap,
+      fr,
+      [&]() -> AlVal {
+        [[maybe_unused]] const auto _x_th_1 = s3;
+        [[maybe_unused]] const auto _x_th_2 = xa_be_x64_emit(al_list(int64_t{2}, int64_t{11}, int64_t{10}, int64_t{4}), _x_th_1);
+        return xa_be_x64_emit(al_list(int64_t{59}, int64_t{11}), _x_th_2);
+      }()
+    );
+  } else {
+    throw std::runtime_error(al_str("xa-be-x64: raw-direct call.clo requires <=6 GPR args and <=1 result"));
+  }
+}
+
 /// Lower call.clo / h.mv.call: inline tag-4 + arity check with direct indirect call for <=6 GPR args,
 /// falling back to GC-staged argv + rt_call_clo for variadic, mismatched, or multi-value calls.
 [[nodiscard]] AlVal xa_be_x64_emit_call_clo(auto dsts, auto args, auto loc_map, auto vmap, auto fr, auto valtbl, auto data_map, auto st) {
@@ -3009,8 +3036,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Nursery-window half of the inline TC-window probes: `ro >=u gs:[16]` (nursery-start) and `ro >=u gs:[65488]`
-/// (arena-base) else jump to `lmiss`, then `cmp ro, r13` (the pinned nursery end) taking `j<last-cc> last-lbl`. Reads
-/// only clean TC slots and clobbers r10 and RFLAGS.
+/// (arena-base) else jump to `lmiss`, then `cmp ro, r13` (pinned nursery end) taking `j<last-cc> last-lbl`.
 // local
 [[nodiscard]] AlVal xa_be_x64_emit_nursery_win(auto ro, auto lmiss, auto last_cc, auto last_lbl, auto st) {
   [[maybe_unused]] const auto _x_th_1 = st;
@@ -3204,7 +3230,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
         data_map,
         _x_th_1
       );
-      return xa_be_x64_emit(al_list(int64_t{9}, rt_name), _x_th_2);
+      return xa_be_x64_emit(
+        al_list(
+          int64_t{9},
+          al_if(al_equal(rt_name, "rt_w1f_u8_copy_fast"), [&]() { return "rt_x64_u8_copy_fast"; }, [&]() { return rt_name; })
+        ),
+        _x_th_2
+      );
     }();
     return xa_be_x64_emit_recv_results(dsts, loc_map, vmap, fr, st1);
   }

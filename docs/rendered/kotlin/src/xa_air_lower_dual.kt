@@ -596,7 +596,11 @@ private fun xaAirLDualCandP(d: Any?, locals: Any?, exports: Any?, fnSigs: Any?, 
         (!((xaSbGetVal(nm, locals)) != null) || (xaSbHasP(nm, exports)) != null) &&
         !(xaAirLCwHookNameP(nm) != null) &&
         ((xaAirLDualF64P(nth(6L, d))) != null ||
-            (nth(2L, d) == 1L && pairp(rg) && rg.second == null && rg.first == "f64")) &&
+            (nth(2L, d) == 1L && pairp(rg) && rg.second == null && rg.first == "f64") ||
+            (xaCmodO2P(cmod) != null &&
+                !(xaCmodOptSizeP(cmod) != null) &&
+                (xaAirLDualTvecP(nth(6L, d), 0L, null)) != null &&
+                !((xaAirLDualSelfRecP(nm, listOf(nth(4L, d)))) != null))) &&
         (xaAirLDualNamesP(nth(9L, d), xaListLen(nth(1L, d)))) != null &&
         !((xaSbHasP(xaAirLDualWname(nm), fnSigs)) != null) &&
         !((xaSbHasP(
@@ -924,7 +928,7 @@ private fun xaAirW13bMarkWorkerSig(sig: Any?, kind: Any?): Any? {
         nth(2L, sig),
         nth(3L, sig),
         nth(4L, sig),
-        nth(5L, sig),
+        xaAirLNthOrNil(sig, 5L),
         "w13b-worker",
         kind
     )
@@ -1067,7 +1071,14 @@ fun xaAirLDualFinish(defs: Any?, sqs: Any?, sr: Any?, dset: Any?, fnSigs: Any?, 
         fnSigs
     )
     val fs = xaAirLDualDemoteT2Tails(defs, fs0, xaAirLDualT1Cap(cmod))
-    val duals = xaAirLDualChosen(mapKeys(live), fs, emptyMap())
+    val duals = xaAirLDualChosen(
+        mapKeys(live),
+        fs,
+        ctx,
+        if (xaCmodO2P(cmod) != null && !(xaCmodOptSizeP(cmod) != null)) xaAirLDualGuardsMap(defs, emptyMap()) else null,
+        cmod,
+        emptyMap()
+    )
     val wctx = xaAirLDualCtx(
         ctx,
         xaAirLDualFilter(mapKeys(eu), duals, null, emptyMap()),
@@ -1130,15 +1141,29 @@ private fun xaAirLDualTailReach(ks: Any?, tm: Any?, seen: Any?): Any? {
     }
 }
 
-// The names among `ks` that the representation table `fs` gives a raw parameter or return, as a set.
-private fun xaAirLDualChosen(ks: Any?, fs: Any?, acc: Any?): Any? {
+// The names among `ks` given a raw position in `fs`, or (under `-O2` non-`-Os`) >=2 proven guarded parameters in `ctx`.
+private fun xaAirLDualChosen(ks: Any?, fs: Any?, ctx: Any?, gmap: Any?, cmod: Any?, acc: Any?): Any? {
     if (ks == null) {
         return acc
     } else {
+        val nm = ks.first
         return xaAirLDualChosen(
             ks.second,
             fs,
-            if ((xaAirLRccOf(ks.first, fs)) == null) acc else xaSbPut(ks.first, true, acc)
+            ctx,
+            gmap,
+            cmod,
+            run {
+                if ((xaAirLRccOf(nm, fs)) != null ||
+                    (xaCmodO2P(cmod) != null &&
+                        !(xaCmodOptSizeP(cmod) != null) &&
+                        gmap != null &&
+                        (xaAirLDualNprovenP(xaSbGetVal(nm, gmap), xaSbGetVal(nm, ctx[2]), 0L)) != null)) {
+                    xaSbPut(nm, true, acc)
+                } else {
+                    acc
+                }
+            }
         )
     }
 }

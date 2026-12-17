@@ -3067,7 +3067,23 @@ private func xaAirRtPalVdsoClock() -> Any? {
                 [
                     "$x9",
                     ["fn", ["call", "rt_pal_vdso_lookup", ["call", "rt_pal_vdso_ehdr"]]],
-                    ["store-rel", "i64", ["i64->ptr", "entry"], 0, ["$x13", "fn", -2, "fn"]],
+                    [
+                        "let",
+                        [["pub", "i64", ["$x13", "fn", -2, "fn"]]],
+                        ["store-rel", "i64", ["i64->ptr", "entry"], 0, "pub"],
+                        [
+                            "impl",
+                            [
+                                "static",
+                                [
+                                    "impl",
+                                    ["x86-64", ["store-rel", "i64", ["i64->ptr", ["sym-addr", "rt_vdso_clock_fn"]], 0, "pub"]],
+                                    ["portable", ["progn"]]
+                                ]
+                            ],
+                            ["portable", ["progn"]]
+                        ]
+                    ],
                     ["ret", "fn"]
                 ]
             ]
@@ -3128,7 +3144,7 @@ private func xaAirRtPalVdsoClock() -> Any? {
                                             "i32",
                                             [
                                                 "val->i64",
-                                                ["call-clo", ["i64->val", ["or", "clo", 4]], ["i64->val", "clk"], ["i64->val", "ts_i"]]
+                                                ["call-clo-raw", ["i64->val", ["or", "clo", 4]], ["i64->val", "clk"], ["i64->val", "ts_i"]]
                                             ]
                                         ]
                                     ],
@@ -3149,7 +3165,8 @@ private func xaAirRtPalVdsoClock() -> Any? {
             nil,
             "->",
             ["val"],
-            ["call-void", "rt_w1s_chk_cap", 1],
+            ["attrs", "noguard", "sv-nomv"],
+            ["if", ["==", ["tc-load", "sandbox"], 2], ["call-void", "rt_w1s_chk_cap", 1]],
             [
                 "let",
                 [["tot", "i64", 0]],
@@ -3165,6 +3182,11 @@ private func xaAirRtPalVdsoClock() -> Any? {
                             [
                                 "$x9",
                                 ["sec", ["$x6", "ts-i", 0], "ns", ["$x6", "ts-i", 8]],
+                                [
+                                    "if",
+                                    ["and", ["u<", "sec", 1152921504], ["u<", "ns", 1000000000]],
+                                    ["ret", ["fix-word", ["shl", ["+", ["*", "sec", 1000000000], "ns"], 3]]]
+                                ],
                                 [
                                     "if",
                                     [

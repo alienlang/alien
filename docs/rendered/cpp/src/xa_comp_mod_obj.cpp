@@ -2641,13 +2641,23 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       return t2b;
     }
   }();
+  const auto t2c1 = [&]() -> AlVal {
+    if (al_truthy(uses_jit_p) ||
+      al_truthy(xa_sb_has_p("rt_x64_u8_copy_avx512", ref_m)) ||
+      al_truthy(xa_sb_has_p("rt_x64_u8_copy_fast", ref_m)) ||
+      al_truthy(xa_sb_has_p("rt_w1f_u8_copy_fast", ref_m))) {
+      return xa_rt_x64_u8_copy_avx512_onto(t2c0);
+    } else {
+      return t2c0;
+    }
+  }();
   const auto t2c = [&]() -> AlVal {
     if (al_truthy(uses_jit_p) ||
       al_truthy(xa_sb_has_p("rt_x64_detect_sse41", ref_m)) ||
       al_truthy(xa_sb_has_p("rt_x64_detect_sha_ni", ref_m))) {
-      return xa_rt_x64_detect_sse41_onto(t2c0);
+      return xa_rt_x64_detect_sse41_onto(t2c1);
     } else {
-      return t2c0;
+      return t2c1;
     }
   }();
   const auto t3 = [&]() -> AlVal {

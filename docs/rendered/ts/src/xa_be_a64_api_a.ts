@@ -2951,7 +2951,10 @@ function xaAirIpaSvnmCandP(fn: unknown): unknown {
   return (
     al_truthy(al_or(
       xaAirVHasAttrP(attrs, "mod-local"),
-      () => al_bool((!(xaAirVGetAttr(attrs, "ipa-owner") === null)))
+      () => al_or(
+        xaAirVHasAttrP(attrs, "closed-world"),
+        () => al_bool((!(xaAirVGetAttr(attrs, "ipa-owner") === null)))
+      )
     ))
       ? (
         (!(al_truthy(xaAirVHasAttrP(attrs, "entry"))))
