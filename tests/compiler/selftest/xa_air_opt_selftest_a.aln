@@ -230,7 +230,7 @@
   (let* ((blocks (xa-air-fn-blocks fn))
          (blkidx (xa-air-fn-blkidx fn))
          (rr (xa-air-opt-blks-rpo-opt blocks blkidx nil))
-         (pm (xa-air-opt-gvn-preds-opt (car rr) blocks blkidx (map) t))
+         (pm (xa-air-opt-gvn-preds-v (car rr) blocks blkidx t))
          (idom (xa-air-opt-jt-idom (car rr) pm (cdr rr) (map) 6)))
     (cons (and (not (null idom))
                (xa-air-opt-jt-dom-ok-p (get blkidx bn) (get blkidx on) (get blkidx sn) (list (get blkidx un))
@@ -255,6 +255,25 @@
          (fn (if (xa-air-err-p or1) nil (xa-air-opt-st-find-fn (cdr or1) "w"))))
     (and (pairp dr) (eq (car dr) t) (fx= (cdr dr) 100)
          (xa-air-opt-st-false-edge-bypassed-p fn (cat "t" (str (fx- n 1))) (cat "t" (str n)) "none"))))
+
+;; Self-test: `xa-air-opt-jt-idom` keeps sparse map callers in O(|rpo|) space and matches dense vector callers.
+(def xa-air-opt-st-jt-sparse-map-p ()
+  (let* ((srpo (list 0 2000000))
+         (spm (put (map) 2000000 (list 0)))
+         (srn (put (put (map) 0 0) 2000000 1))
+         (sidom (xa-air-opt-jt-idom srpo spm srn (map) 6))
+         (drpo (list 0 1 2 3))
+         (dpm (put (put (put (map) 1 (list 0 3)) 2 (list 1)) 3 (list 1 2)))
+         (dpv (vec nil (list 0 3) (list 1) (list 1 2)))
+         (drn (put (put (put (put (map) 0 0) 1 1) 2 2) 3 3))
+         (idm (xa-air-opt-jt-idom drpo dpm drn (map) 6))
+         (idv (xa-air-opt-jt-idom drpo dpv drn (map) 6)))
+    (and (not (null sidom)) (equal (get sidom 0) 0) (equal (get sidom 2000000) 0)
+         (xa-air-opt-jt-dom-p 0 2000000 sidom 10)
+         (not (null idm)) (not (null idv))
+         (equal (get idm 0) (get idv 0)) (equal (get idm 1) (get idv 1))
+         (equal (get idm 2) (get idv 2)) (equal (get idm 3) (get idv 3))
+         (equal (get idm 1) 0) (equal (get idm 3) 1))))
 
 ;; Self-test: a decided edge is not threaded past a join whose parameter is used where the other successor's path
 ;; merges with the taken one, and a use behind a diamond inside the other successor's region still threads.
@@ -1493,6 +1512,7 @@
              (xa-air-opt-st-check (xa-air-opt-st-jt-fix-word-p) "jt-fix-word-masks")
              (xa-air-opt-st-check (xa-air-opt-st-jt-narrow-p) "jt-narrow-int-no-fold")
              (xa-air-opt-st-check (xa-air-opt-st-jt-wide-join-p) "jt-wide-join-region-walk")
+             (xa-air-opt-st-check (xa-air-opt-st-jt-sparse-map-p) "jt-sparse-map-idom")
              (xa-air-opt-st-check (xa-air-opt-st-jt-merge-use-p) "jt-merge-use-not-threaded")
              (xa-air-opt-st-check (xa-air-opt-st-refold-e2e-p) "h-refold-single-pred-kind")
              (xa-air-opt-st-check (xa-air-opt-st-jt-entry-other-p) "jt-entry-other-not-threaded")

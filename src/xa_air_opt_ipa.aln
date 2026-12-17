@@ -1384,12 +1384,12 @@
 ;; Blocks of `rpo` (in order) passing the cheap tests both sandbox peelings (try-split-loop / -hdr) require: non-entry,
 ;; `sb == nil` entry state, >= 2 non-handler preds mixing `sb` states (pred-sb-mix), <= 8 insts ending in `br`. Both
 ;; skip every other block, so walking only these finds the same first match without per-block name-clash scans.
-(def xa-air-opt-l-sbpos-split-cands (rpo blocks preds in-m out-m blkidx info acc)
+(def xa-air-opt-l-sbpos-split-cands (rpo blocks (preds vec) (in-m vec) (out-m vec) blkidx info acc)
   (if (null rpo)
     (reverse acc)
     (let* ((b (car rpo))
-           (st (get in-m b))
-           (ps (get preds b))
+           (st (vec-ref in-m b))
+           (ps (vec-ref preds b))
            (blk (vec-ref blocks b))
            (term (xa-air-blk-term blk))
            (ok (and (not (fx= b 0)) (not (null st)) (not (nth 0 st)) (not (eq ps 'handler)) (pairp ps) (pairp (cdr ps))
@@ -1763,70 +1763,88 @@
        (or (eq (cdr st) 'dead)
            (and (pairp (cdr st)) (eq (car (cdr st)) 'only) (not (equal (cdr (cdr st)) bname))))))
 
-;; Partitions `preds` relative to `bname`: returns `'unknown` if any pred is unvisited, else `(live-preds . had-dead)`.
-(def xa-air-opt-gvn-live-preds (preds exit-m bname live had-dead)
-  (if (null preds)
-    (cons live had-dead)
-    (let ((st (get exit-m (car preds))))
-      (cond
-        ((null st) 'unknown)
-        ((xa-air-opt-gvn-edge-dead-p st bname)
-         (xa-air-opt-gvn-live-preds (cdr preds) exit-m bname live t))
-        (t (xa-air-opt-gvn-live-preds (cdr preds) exit-m bname (cons (car preds) live) had-dead))))))
+;; Fast fix-only rewrite loop for `xa-air-opt-l-sbpos-rw-rpo` when `has-sb == nil`, `gt0-m` and `bg-m` are empty.
+(def xa-air-opt-l-sbpos-rw-fix-only (insts (i i64) (n i64) fix-v fix-m nfix-m folded-b1 acc chg)
+  (if (fx>= i n)
+    (list (if chg (xa-air-list-to-vec (reverse acc)) insts) folded-b1 chg)
+    (let* ((ins (vec-ref insts i))
+           (dsts (xa-air-inst-dsts ins))
+           (d0 (if (and (pairp dsts) (null (cdr dsts))) (xa-air-v-dst-name (car dsts)) nil))
+           (i1 (fx+ i 1)))
+      (if (null d0)
+        (xa-air-opt-l-sbpos-rw-fix-only insts i1 n fix-v fix-m nfix-m folded-b1 (if chg (cons ins acc) acc) chg)
+        (let* ((op0 (xa-air-inst-op ins))
+               (op (if (stringp op0) op0 (str op0)))
+               (fix-v (if (xa-air-opt-l-sbpos-def-adds-fix-p op ins fix-v) (put fix-v d0 t) fix-v))
+               (l4 (and (fx> (map-len fix-v) 0) (fx= (len op) 4) (fx= (char-code-at op 0) 108)))
+               (c2 (if l4 (char-code-at op 2) 0)))
+          (cond
+            ((and l4 (fx= c2 101) (fx> (map-len fix-m) 0) (equal op "l.eq")
+                  (let ((fv (get fix-m d0))) (and (not (null fv)) (has fix-v fv))))
+             (let ((acc0 (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil)))
+                   (nins (xa-air-opt-l-b1-fold-inst dsts (xa-air-inst-src ins) (xa-air-inst-attrs ins) t)))
+               (xa-air-opt-l-sbpos-rw-fix-only insts i1 n fix-v fix-m nfix-m (put folded-b1 d0 'true) (cons nins acc0) t)))
+            ((and l4 (fx= c2 110) (fx> (map-len nfix-m) 0) (equal op "l.ne")
+                  (let ((nfv (get nfix-m d0))) (and (not (null nfv)) (has fix-v nfv))))
+             (let ((acc0 (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil)))
+                   (nins (xa-air-opt-l-b1-fold-inst dsts (xa-air-inst-src ins) (xa-air-inst-attrs ins) nil)))
+               (xa-air-opt-l-sbpos-rw-fix-only insts i1 n fix-v fix-m nfix-m (put folded-b1 d0 'false) (cons nins acc0) t)))
+            (t (xa-air-opt-l-sbpos-rw-fix-only insts i1 n fix-v fix-m nfix-m folded-b1 (if chg (cons ins acc) acc) chg))))))))
 
-;; Intersects available definitions at a CFG join. An unvisited predecessor (including a backedge)
-;; supplies no facts. Equality of the defining SSA name ensures every retained value dominates.
-(def xa-air-opt-gvn-in-rest (preds exit-m bname av)
-  (if (or (null preds) (fx= (map-len (vec-ref av 0)) 0))
-    av
-    (let ((state (get exit-m (car preds))))
-      (if (null state)
-        (xa-air-opt-gvn-av-empty)
-        (xa-air-opt-gvn-in-rest (cdr preds) exit-m bname
-          (xa-air-opt-gvn-av-inter av (xa-air-opt-gvn-in-edge state bname)))))))
+;; Partitions pre-fetched predecessor exit states `sts` relative to `bname`: `'unknown` if any nil, else `(live-sts . had-dead)`.
+(def xa-air-opt-gvn-live-sts (sts bname live had-dead)
+  (if (null sts) (cons live had-dead)
+    (let ((st (car sts)))
+      (cond ((null st) 'unknown)
+            ((xa-air-opt-gvn-edge-dead-p st bname) (xa-air-opt-gvn-live-sts (cdr sts) bname live t))
+            (t (xa-air-opt-gvn-live-sts (cdr sts) bname (cons st live) had-dead))))))
 
-;; Fast zero-alloc pre-check for multi-predecessor GVN joins: nil if any predecessor is unvisited or carries an empty
-;; exit state with no branch-edge fact (in which case the join is guaranteed empty, skipping all LCA/HAMT intersections).
-(def xa-air-opt-gvn-preds-ok-p (preds exit-m) -> bool
-  (if (null preds)
-    t
-    (let ((st (get exit-m (car preds))))
+;; Intersects available definitions across pre-fetched predecessor exit states `sts`.
+(def xa-air-opt-gvn-in-rest-sts (sts bname av)
+  (if (or (null sts) (fx= (map-len (vec-ref av 0)) 0)) av
+    (let ((state (car sts)))
+      (if (null state) (xa-air-opt-gvn-av-empty)
+        (xa-air-opt-gvn-in-rest-sts (cdr sts) bname (xa-air-opt-gvn-av-inter av (xa-air-opt-gvn-in-edge state bname)))))))
+
+;; Fast zero-alloc pre-check over pre-fetched predecessor exit states `sts`.
+(def xa-air-opt-gvn-sts-ok-p (sts) -> bool
+  (if (null sts) t
+    (let ((st (car sts)))
       (if (or (null st) (and (or (not (pairp (cdr st))) (eq (car (cdr st)) 'only)) (fx= (vec-ref (car st) 2) 0)))
-        nil
-        (xa-air-opt-gvn-preds-ok-p (cdr preds) exit-m)))))
+        nil (xa-air-opt-gvn-sts-ok-p (cdr sts))))))
 
-;; Zero-alloc check: true if any predecessor in `preds` is folded-dead or an `'only` jump to another block.
-(def- xa-air-opt-gvn-any-dead-p (preds exit-m bname) -> bool
-  (if (null preds)
-    nil
-    (let ((st (get exit-m (car preds))))
-      (if (and (not (null st)) (xa-air-opt-gvn-edge-dead-p st bname))
-        t
-        (xa-air-opt-gvn-any-dead-p (cdr preds) exit-m bname)))))
+;; Zero-alloc check: true if any pre-fetched predecessor exit state is folded-dead or an `'only` jump elsewhere.
+(def- xa-air-opt-gvn-any-dead-sts-p (sts bname) -> bool
+  (if (null sts) nil
+    (let ((st (car sts)))
+      (if (and (not (null st)) (xa-air-opt-gvn-edge-dead-p st bname)) t (xa-air-opt-gvn-any-dead-sts-p (cdr sts) bname)))))
 
-;; Resolves multi-predecessor GVN join in `xa-air-opt-gvn-in`, using zero-alloc fast path when no predecessor is folded-dead.
-(def xa-air-opt-gvn-in-multi (preds exit-m bname)
-  (if (not (xa-air-opt-gvn-any-dead-p preds exit-m bname))
-    (let ((s0 (get exit-m (car preds))))
-      (cond
-        ((null s0) (xa-air-opt-gvn-av-empty))
-        ((and (or (not (pairp (cdr s0))) (eq (car (cdr s0)) 'only)) (fx= (vec-ref (car s0) 2) 0))
-         (xa-air-opt-gvn-av-empty))
-        ((not (xa-air-opt-gvn-preds-ok-p (cdr preds) exit-m)) (xa-air-opt-gvn-av-empty))
-        (t (xa-air-opt-gvn-in-rest (cdr preds) exit-m bname (xa-air-opt-gvn-in-edge s0 bname)))))
-    (let ((lp (xa-air-opt-gvn-live-preds preds exit-m bname nil nil)))
-      (cond
-        ((eq lp 'unknown) (xa-air-opt-gvn-av-empty))
-        ((null (car lp)) 'dead)
-        (t (let* ((lps (car lp))
-                  (s0 (get exit-m (car lps)))
-                  (av0 (cond
-                         ((null (cdr lps)) (xa-air-opt-gvn-in-edge s0 bname))
-                         ((and (or (not (pairp (cdr s0))) (eq (car (cdr s0)) 'only)) (fx= (vec-ref (car s0) 2) 0))
-                          (xa-air-opt-gvn-av-empty))
-                         ((not (xa-air-opt-gvn-preds-ok-p (cdr lps) exit-m)) (xa-air-opt-gvn-av-empty))
-                         (t (xa-air-opt-gvn-in-rest (cdr lps) exit-m bname (xa-air-opt-gvn-in-edge s0 bname))))))
-             (if (cdr lp) (xa-air-opt-gvn-only-vpreds av0) av0)))))))
+;; Resolves multi-predecessor GVN join over pre-fetched predecessor exit states `sts` (Stage-0 clean, zero `&vec` borrow).
+(def xa-air-opt-gvn-in-sts (sts bname has-dead-p)
+  (cond
+    ((not (pairp sts)) (xa-air-opt-gvn-av-empty))
+    ((not has-dead-p)
+     (let ((s0 (car sts)))
+       (cond ((null s0) (xa-air-opt-gvn-av-empty))
+             ((and (not (pairp (cdr s0))) (fx= (vec-ref (car s0) 2) 0)) (xa-air-opt-gvn-av-empty))
+             ((not (xa-air-opt-gvn-sts-ok-p (cdr sts))) (xa-air-opt-gvn-av-empty))
+             (t (xa-air-opt-gvn-in-rest-sts (cdr sts) bname (xa-air-opt-gvn-in-edge s0 bname))))))
+    ((not (xa-air-opt-gvn-any-dead-sts-p sts bname))
+     (let ((s0 (car sts)))
+       (cond ((null s0) (xa-air-opt-gvn-av-empty))
+             ((and (or (not (pairp (cdr s0))) (eq (car (cdr s0)) 'only)) (fx= (vec-ref (car s0) 2) 0)) (xa-air-opt-gvn-av-empty))
+             ((not (xa-air-opt-gvn-sts-ok-p (cdr sts))) (xa-air-opt-gvn-av-empty))
+             (t (xa-air-opt-gvn-in-rest-sts (cdr sts) bname (xa-air-opt-gvn-in-edge s0 bname))))))
+    (t (let ((lp (xa-air-opt-gvn-live-sts sts bname nil nil)))
+         (cond ((eq lp 'unknown) (xa-air-opt-gvn-av-empty))
+               ((null (car lp)) 'dead)
+               (t (let* ((lps (car lp)) (s0 (car lps))
+                         (av0 (cond ((null (cdr lps)) (xa-air-opt-gvn-in-edge s0 bname))
+                                    ((and (or (not (pairp (cdr s0))) (eq (car (cdr s0)) 'only)) (fx= (vec-ref (car s0) 2) 0))
+                                     (xa-air-opt-gvn-av-empty))
+                                    ((not (xa-air-opt-gvn-sts-ok-p (cdr lps))) (xa-air-opt-gvn-av-empty))
+                                    (t (xa-air-opt-gvn-in-rest-sts (cdr lps) bname (xa-air-opt-gvn-in-edge s0 bname))))))
+                    (if (cdr lp) (xa-air-opt-gvn-only-vpreds av0) av0))))))))
 
 ;; True when `facts` carries `(kind <str>)` with `<str>` matching `k` or any typed-vec/strbuf kind (`k` = nil).
 (def- xa-air-opt-sr-kind-match-p (facts want-str)

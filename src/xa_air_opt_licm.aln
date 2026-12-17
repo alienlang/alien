@@ -1839,10 +1839,10 @@
 
 ;; W13B: 0-trip-safe 1-hop counted-loop sandbox peeling: when pure loop header `B_hdr` has mixed `sb=nil`/`sb=t`
 ;; preds and branches to a 0-inst `ret` exit vs a sandbox-checked loop body, peel `B_pre_hdr -> (ret | B_pre_sb -> B_hdr)`.
-(def xa-air-opt-l-sbpos-try-split-hdr (rpo blocks preds in-m out-m blkidx info nb)
+(def xa-air-opt-l-sbpos-try-split-hdr (rpo blocks (preds vec) (in-m vec) (out-m vec) blkidx info nb)
   (if (null rpo)
     nil
-    (let* ((b (car rpo)) (st (get in-m b)) (ps (get preds b)))
+    (let* ((b (car rpo)) (st (vec-ref in-m b)) (ps (vec-ref preds b)))
       (if (or (fx= b 0) (null st) (nth 0 st) (eq ps 'handler) (not (pairp ps)) (not (pairp (cdr ps))))
         (xa-air-opt-l-sbpos-try-split-hdr (cdr rpo) blocks preds in-m out-m blkidx info nb)
         (let* ((blk (vec-ref blocks b)) (bn (xa-air-blk-name blk)) (insts (xa-air-blk-insts blk))
