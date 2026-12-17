@@ -297,10 +297,10 @@
       (dist (fixed-lens (u8-vec-set v i 5) (fx+ i 1) dist))
       (t (fixed-lens (u8-vec-set v i (cond ((fx< i 144) 8) ((fx< i 256) 9) ((fx< i 280) 7) (t 8))) (fx+ i 1) dist))))
 
-  ;; Decode table of the fixed literal/length code (9-bit primary), or of the fixed distance code (6-bit primary).
+  ;; Decode table of the fixed literal/length code (10-bit primary), or of the fixed distance code (9-bit primary).
   (def- fixed-table ((dist bool)) -> i32-vec
-    (bind (tb err) (hb-build (fixed-lens (u8-vec-make (if dist 32 288) 0) 0 dist) 0 (if dist 32 288) (if dist 6 9) (if dist 1 0))
-      (if (fx= (len err) 0) tb (i32-vec-make (if dist 64 512) (if dist 0 4096)))))
+    (bind (tb err) (hb-build (fixed-lens (u8-vec-make (if dist 32 288) 0) 0 dist) 0 (if dist 32 288) (if dist 9 10) (if dist 1 0))
+      (if (fx= (len err) 0) tb (i32-vec-make (if dist 512 1024) (if dist 0 4096)))))
 
   ;; ---------------------------------------------------------------------------
   ;; RFC 1951 decoder: one state machine of direct tail calls
@@ -379,7 +379,7 @@
   ;; Cold out-of-line decoder for secondary distance codes (rd < 0), reloading bits from (src, bp) so hot u64 stays unboxed.
   (def- inf-dist-sec-cold ((src str) (bp i64) (lu i64) (ln i64) (rd i64) (olen i64) (dt i32-vec)) -> (values i64 i64 i64 i64 DeflateErr)
     (let* ((b1 (u64-shr (bytes-u64-at src (fxshr bp 3)) (fx+ (fxand bp 7) lu)))
-           (de (hd-sub dt rd (u64->fx (u64-and (u64-shr b1 6) 65535)))))
+           (de (hd-sub dt rd (u64->fx (u64-and (u64-shr b1 9) 65535)))))
       (if (and (fx> de 0) (fx< de 268435456))
         (let* ((dl (fxand de 15)) (dx (fxshr de 24))
                (dist (fx+ (fxand (fxshr de 9) 32767)
@@ -391,18 +391,18 @@
   ;; Cold out-of-line decoder for secondary literal/length codes (e0 >= 2^29), reloading bits from (src, bp).
   (def- inf-sec-cold ((src str) (bp i64) (e0 i64) (olen i64) (lt i32-vec) (dt i32-vec)) -> (values i64 i64 i64 i64 i64 DeflateErr)
     (let* ((b (u64-shr (bytes-u64-at src (fxshr bp 3)) (fxand bp 7)))
-           (es (hd-sub-lt lt e0 (u64->fx (u64-and (u64-shr b 9) 65535)))))
+           (es (hd-sub-lt lt e0 (u64->fx (u64-and (u64-shr b 10) 65535)))))
       (cond
         ((fx< es 4096)
-         (let* ((l0 (fxand es 15)) (b1 (u64-shr b l0)) (e1 (i32-vec-ref lt (u64->fx (u64-and b1 511)))))
+         (let* ((l0 (fxand es 15)) (b1 (u64-shr b l0)) (e1 (i32-vec-ref lt (u64->fx (u64-and b1 1023)))))
            (if (fx< e1 4096)
              (values 0 (fx+ bp (fx+ l0 (fxand e1 15))) 1 (fxor (fxshr es 4) (fxshl (fxshr e1 4) 8)) 0 (DeflateOutputLimit))
              (values 0 (fx+ bp l0) 0 (fxshr es 4) 0 (DeflateOutputLimit)))))
         ((and (fx>= es 4112) (fx< es 268435456))
          (let* ((ll (fxand es 15)) (lx (fxshr es 22)) (lu (fx+ ll lx))
                 (ln (fx+ (fxand (fxshr es 13) 511) (fxand (u64->fx (u64-and (u64-shr b ll) 31)) (fx- (fxshl 1 lx) 1))))
-                (b1 (u64-shr b lu)) (rd (i32-vec-ref dt (u64->fx (u64-and b1 63))))
-                (de (if (fx< rd 0) (hd-sub dt rd (u64->fx (u64-and (u64-shr b1 6) 65535))) rd)))
+                (b1 (u64-shr b lu)) (rd (i32-vec-ref dt (u64->fx (u64-and b1 511))))
+                (de (if (fx< rd 0) (hd-sub dt rd (u64->fx (u64-and (u64-shr b1 9) 65535))) rd)))
            (if (and (fx> de 0) (fx< de 268435456))
              (let* ((dl (fxand de 15)) (dx (fxshr de 24))
                     (dist (fx+ (fxand (fxshr de 9) 32767) (fxand (u64->fx (u64-and (u64-shr b1 dl) 8191)) (fx- (fxshl 1 dx) 1)))))
@@ -419,7 +419,7 @@
         (if (fx> le bc) (values -1 pos bb bc 0 0 (DeflateCorrupt (eof-msg)))
           (let ((ln (fx+ (fxand (fxshr le-code 13) 511) (fxand bb (fx- (fxshl 1 le) 1)))) (b1 (fxshr bb le)) (c1 (fx- bc le)))
             (with-refill src n pos b1 c1 p2 b2 c2
-              (let* ((e (huff-dec dt b2 6)) (dl (fxand e 15)) (ds (fxand (fxshr e 4) 31)))
+              (let* ((e (huff-dec dt b2 9)) (dl (fxand e 15)) (ds (fxand (fxshr e 4) 31)))
                 (cond
                   ((fx= e 0) (values -1 p2 b2 c2 0 0 (DeflateCorrupt "deflate: invalid distance code")))
                   ((fx> dl c2) (values -1 p2 b2 c2 0 0 (DeflateCorrupt (eof-msg))))
@@ -435,7 +435,7 @@
   ;; Decodes one checked literal/match/EOB symbol, returning (st p2 b2 c2 a1 a2 err): 0=byte, 1=backref, 2=EOB, -1=err.
   (def- inf-codes-slow ((src str) (n i64) (pos i64) (bb i64) (bc i64) (olen i64) (lim i64) (lt i32-vec) (dt i32-vec)) -> (values i64 i64 i64 i64 i64 i64 DeflateErr)
     (with-refill src n pos bb bc p1 b1 c1
-      (let* ((e (huff-dec-lt lt b1 9)) (l (fxand e 15)))
+      (let* ((e (huff-dec-lt lt b1 10)) (l (fxand e 15)))
         (cond
           ((fx= e 4096) (values -1 p1 b1 c1 0 0 (DeflateCorrupt "deflate: invalid literal/length code")))
           ((fx> l c1) (values -1 p1 b1 c1 0 0 (DeflateCorrupt (eof-msg))))
@@ -455,10 +455,10 @@
     (if (fx= (u8-vec-ref lens 256) 0)
       (let ((z (i32-vec-make 0 0)))
         (values -1 pos bb bc z z (DeflateCorrupt "deflate: missing end-of-block code")))
-      (bind (lt lerr) (hb-build lens 0 nlen 9 0)
+      (bind (lt lerr) (hb-build lens 0 nlen 10 0)
         (if (fx> (len lerr) 0)
           (values -1 pos bb bc lt lt (DeflateCorrupt lerr))
-          (bind (dt derr) (hb-build lens nlen ndist 6 1)
+          (bind (dt derr) (hb-build lens nlen ndist 9 1)
             (if (fx> (len derr) 0)
               (values -1 pos bb bc dt dt (DeflateCorrupt derr))
               (values 0 pos bb bc lt dt (DeflateOutputLimit))))))))
@@ -580,28 +580,28 @@
                           (t (inf-codes src p2 out olen lt dt (make-inftail -2 c2 cx1 n nil lim b2 olen nil))))))))))
           (t (handoff-slow src bp out olen lt dt tail)))
         (let* ((b (u64-shr (bytes-u64-at src (fxshr bp 3)) (fxand bp 7)))
-               (e0 (i32-vec-ref lt (u64->fx (u64-and b 511)))))
+               (e0 (i32-vec-ref lt (u64->fx (u64-and b 1023)))))
           (cond
             ((fx< e0 4096)
-             (let* ((l0 (fxand e0 15)) (b1 (u64-shr b l0)) (e1 (i32-vec-ref lt (u64->fx (u64-and b1 511)))))
+             (let* ((l0 (fxand e0 15)) (b1 (u64-shr b l0)) (e1 (i32-vec-ref lt (u64->fx (u64-and b1 1023)))))
                (cond
                  ((fx< e1 4096)
-                  (let* ((l1 (fxand e1 15)) (b2 (u64-shr b1 l1)) (e2 (i32-vec-ref lt (u64->fx (u64-and b2 511)))))
+                  (let* ((l1 (fxand e1 15)) (b2 (u64-shr b1 l1)) (e2 (i32-vec-ref lt (u64->fx (u64-and b2 1023)))))
                     (if (fx< e2 4096)
-                      (let* ((l2 (fxand e2 15)) (b3 (u64-shr b2 l2)) (e3 (i32-vec-ref lt (u64->fx (u64-and b3 511)))))
+                      (let* ((l2 (fxand e2 15)) (b3 (u64-shr b2 l2)) (e3 (i32-vec-ref lt (u64->fx (u64-and b3 1023)))))
                         (if (fx< e3 4096)
                           (let* ((l3 (fxand e3 15)) (u4 (fx+ (fx+ l0 l1) (fx+ l2 l3)))
                                  (w4 (fxor (fxor (fxshr e0 4) (fxshl (fxshr e1 4) 8))
                                            (fxor (fxshl (fxshr e2 4) 16) (fxshl (fxshr e3 4) 24))))
-                                 (b4 (u64-shr b3 l3)) (e4 (i32-vec-ref lt (u64->fx (u64-and b4 511)))))
+                                 (b4 (u64-shr b3 l3)) (e4 (i32-vec-ref lt (u64->fx (u64-and b4 1023)))))
                             (if (fx< e4 4096)
-                              (let* ((l4 (fxand e4 15)) (u5 (fx+ u4 l4)) (b5 (u64-shr b4 l4)) (e5 (i32-vec-ref lt (u64->fx (u64-and b5 511)))))
+                              (let* ((l4 (fxand e4 15)) (u5 (fx+ u4 l4)) (b5 (u64-shr b4 l4)) (e5 (if (fx<= u5 47) (i32-vec-ref lt (u64->fx (u64-and b5 1023))) 4096)))
                                 (if (fx< e5 4096)
                                   (let* ((l5 (fxand e5 15)) (u6 (fx+ u5 l5))
-                                         (b6 (u64-shr b5 l5)) (e6 (if (fx<= u6 39) (i32-vec-ref lt (u64->fx (u64-and b6 511))) 4096)))
+                                         (b6 (u64-shr b5 l5)) (e6 (if (fx<= u6 47) (i32-vec-ref lt (u64->fx (u64-and b6 1023))) 4096)))
                                     (if (fx< e6 4096)
                                       (let* ((l6 (fxand e6 15)) (u7 (fx+ u6 l6))
-                                             (b7 (u64-shr b6 l6)) (e7 (i32-vec-ref lt (u64->fx (u64-and b7 511)))))
+                                             (b7 (u64-shr b6 l6)) (e7 (if (fx<= u7 47) (i32-vec-ref lt (u64->fx (u64-and b7 1023))) 4096)))
                                         (if (fx< e7 4096)
                                           (let ((w8 (u64-or (u64 w4)
                                                       (u64-shl (u64 (fxor (fxor (fxshr e4 4) (fxshl (fxshr e5 4) 8))
@@ -622,7 +622,7 @@
                                  (strbuf-push-u16! out (fxor (fxshr e0 4) (fxshl (fxshr e1 4) 8))) (fx+ olen 2) lt dt tail))))
                  ((and (fx>= e1 4112) (fx< e1 268435456))
                   (let* ((ll1 (fxand e1 15)) (lx1 (fxshr e1 22)) (lu1 (fx+ ll1 lx1))
-                         (b2 (u64-shr b1 lu1)) (rd (i32-vec-ref dt (u64->fx (u64-and b2 63)))))
+                         (b2 (u64-shr b1 lu1)) (rd (i32-vec-ref dt (u64->fx (u64-and b2 511)))))
                     (if (and (fx> rd 0) (fx< rd 268435456))
                       (let* ((ln (fx+ (fxand (fxshr e1 13) 511) (fxand (u64->fx (u64-and (u64-shr b1 ll1) 31)) (fx- (fxshl 1 lx1) 1))))
                              (dl1 (fxand rd 15)) (dx1 (fxshr rd 24)) (du1 (fx+ dl1 dx1))
@@ -636,7 +636,7 @@
             ((and (fx>= e0 4112) (fx< e0 268435456))
              (let* ((ll (fxand e0 15)) (lx (fxshr e0 22)) (lu (fx+ ll lx))
                     (ln (fx+ (fxand (fxshr e0 13) 511) (fxand (u64->fx (u64-and (u64-shr b ll) 31)) (fx- (fxshl 1 lx) 1))))
-                    (b1 (u64-shr b lu)) (rd (i32-vec-ref dt (u64->fx (u64-and b1 63)))))
+                    (b1 (u64-shr b lu)) (rd (i32-vec-ref dt (u64->fx (u64-and b1 511)))))
                (cond
                  ((and (fx> rd 0) (fx< rd 268435456))
                   (let* ((dl (fxand rd 15)) (dx (fxshr rd 24)) (du (fx+ dl dx))
@@ -694,7 +694,7 @@
   ;; above 64 MiB as 64 MiB); bytes after the final block are rejected, its padding bits are ignored.
   (def deflate-decompress-limit ((src str) (max-out i64)) -> (res/Result str str)
     (let* ((lim (clamp-limit max-out))
-           (hint (imax 4096 (imin 16777216 (fxshl (len src) 3)))))
+           (hint (imax 4096 (imin 16777216 (fxshl (len src) 1)))))
       (deflate-decompress-range-ctx src 0 (len src) lim (ctx0) hint)))
 
   ;; Decompresses the raw DEFLATE stream that starts at src[start] (output capped as in deflate-decompress-limit);
