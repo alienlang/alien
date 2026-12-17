@@ -2376,7 +2376,7 @@
          (if (or (null p) (fx= p a)) 0 (xa-air-r1-lca2 p b idom nb))))))
 
 ;; True when no block strictly below `top` up to and including `cur` carries `loop-header`.
-(def- xa-air-r1-no-lh-path-p ((cur i64) (top i64) idom lh-m (fuel i64))
+(def xa-air-r1-no-lh-path-p ((cur i64) (top i64) idom lh-m (fuel i64))
   (cond
     ((fx= cur top) t)
     ((or (fx<= fuel 0) (fx<= cur 0) (has lh-m cur)) nil)
@@ -2417,7 +2417,7 @@
       (xa-air-r1-lca-blks blocks (fx+ b 1) nb lm2 idom))))
 
 ;; Collect the set of block ids carrying `loop-header` or `lv-bce-fh` so sinking never enters a loop.
-(def- xa-air-r1-lh-set ((blocks vec) (b i64) (nb i64) m)
+(def xa-air-r1-lh-set ((blocks vec) (b i64) (nb i64) m)
   (if (fx>= b nb) m
     (let* ((at (xa-air-blk-attrs (vec-ref blocks b)))
            (is-lh (or (xa-air-opt-licm-tag-p at "loop-header") (xa-air-opt-licm-tag-p at "lv-bce-fh"))))
