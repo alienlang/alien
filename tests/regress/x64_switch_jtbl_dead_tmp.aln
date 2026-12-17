@@ -1,0 +1,357 @@
+;; regress: modes=o1,o2,gc64k,eval,a64,notc
+;; Regression for x86-64 jump-table switch dead-temp selection (`xa-be-x64-switch-jtbl-pick-temp` +
+;; `xa-be-x64-sw-live-map`), which avoids unnecessary `rax` save/restore and stack churn around jump-table
+;; dispatch whenever a cross-ABI volatile GPR (`rax/rcx/rdx/r8/r9/r10`) is dead at switch exit:
+;; 1. Multi-arm f64 switch with dead `rax` across switch exit (modeled after `atan-pos-r`), called right after
+;;    boxed f64 allocation.
+;; 2. Live tagged `int` scrutinee used in both hit arms and default (including non-fixnum bigint tag failure).
+;; 3. Rebased switches (positive, negative, and >i32 base) with gaps, live scrutinee, and trampoline edge copies.
+;; 4. High GPR pressure (14 live raw i64 values across a rebased switch) forcing the `save-p=t` fallback.
+;; 5. Tail-recursive latch switches (pure-permutation and arm-computing) whose loop-carried values have live
+;;    intervals ending at exactly `blk-end - 1` (pinning closed upper bounds `e >= first-p` and `pos <= hi`).
+;; 6. Chained multi-switch loop where live values span 4 switches and end at the final latch switch's `blk-end - 1`
+;;    (pinning `xa-be-x64-sw-ub` closed upper bound).
+;; 7. High GPR pressure (`save-p=t` fallback) combined with a tagged `int` scrutinee's non-fixnum tag-check jump.
+;; 8. Direct ISR guard and live-mask verification of `xa-be-x64-switch-jtbl-pick-temp`.
+
+;; Tree-recursive helper (non-inlined) keeping `k` live across a call between the two switches in `switch-dead-rax`.
+(def- poly-step ((x f64) (n i64)) -> f64
+  (if (fx<= n 1)
+    (f64+ x (f64* x (f64* x -0.3333333333333333)))
+    (f64+ (f64* 0.5 (poly-step (f64* x 0.9) (fx- n 1)))
+          (f64* 0.5 (poly-step (f64* x 0.8) (fx- n 2))))))
+
+;; Case 1: atan-pos-r shape where `rax` is dead across jump-table dispatch so no save/restore around `jmp r11` is needed.
+(def- switch-dead-rax ((x f64)) -> f64
+  (let ((x0 x))
+    (if (not (f64< x0 1.0e19))
+      (if (f64= x0 x0) 1.5707963267948966 (bits->f64 (u64-shl 4095 51)))
+      (let* ((k (cond
+                  ((f64< x0 0.25) 0)
+                  ((f64< x0 0.5) 1)
+                  ((f64< x0 1.0) 2)
+                  ((f64< x0 2.0) 3)
+                  (t 4)))
+             (r (case k
+                  (0 x0)
+                  (1 (f64/ (f64- x0 0.25) (f64+ 1.0 (f64* 0.25 x0))))
+                  (2 (f64/ (f64- x0 0.5) (f64+ 1.0 (f64* 0.5 x0))))
+                  (3 (f64/ (f64- x0 1.0) (f64+ 1.0 x0)))
+                  (else (f64/ 1.0 x0))))
+             (p (poly-step r 3))
+             (off (case k
+                    (0 0.0)
+                    (1 0.24497866312686414)
+                    (2 0.4636476090008061)
+                    (3 0.7853981633974483)
+                    (else 1.5707963267948966))))
+        (if (fx= k 4) (f64- off p) (f64+ off p))))))
+
+;; Caller passing freshly boxed f64 values into `switch-dead-rax`.
+(def- call-after-alloc ((a f64) (b f64)) -> int
+  (let* ((nan (f64/ 0.0 0.0))
+         (r0 (switch-dead-rax nan))
+         (r1 (switch-dead-rax (f64+ a 0.1)))
+         (r2 (switch-dead-rax (f64+ a 0.4)))
+         (r3 (switch-dead-rax (f64+ a 0.8)))
+         (r4 (switch-dead-rax (f64+ b 1.5)))
+         (r5 (switch-dead-rax (f64+ b 3.0)))
+         (ok-nan (if (not (f64= r0 r0)) 1 0)))
+    (+ ok-nan (int (f64* (f64+ r1 (f64+ r2 (f64+ r3 (f64+ r4 r5)))) 100000.0)))))
+
+;; Case 2: Tagged val scrutinee live in both arms and default (including non-fixnum values failing tag check).
+(def- switch-live-val ((v int) (a i64) (b i64)) -> int
+  (case v
+    (0 (+ v a))
+    (1 (+ v b))
+    (2 (+ (* v 10) a))
+    (3 (+ (* v 10) b))
+    (5 (+ v (+ a b)))
+    (else (+ v 99))))
+
+;; Case 3a: Rebased positive switch on a raw `u64` value `k` where `k` stays live across arms and default.
+(def- switch-rebased-pos ((v i64-vec) (i i64) (a int) (b int)) -> int
+  (let ((k (u64 (i64-vec-ref v i))))
+    (u64+ k
+      (case k
+        (100 (u64+ a 1))
+        (101 (u64+ b 2))
+        (103 (u64+ a b))
+        (104 (u64- a b))
+        (106 (u64* a 3))
+        (else (u64+ (u64* k 3) (u64+ a b)))))))
+
+;; Helper running `switch-rebased-pos` over an `i64-vec` of keys `99..107`.
+(def- run-rebased-pos ((i i64) (v i64-vec) (acc int)) -> int
+  (if (fx>= i 9) acc
+    (run-rebased-pos (fx+ i 1) v (u64+ acc (switch-rebased-pos v i (u64 10) (u64 20))))))
+
+;; Fill `v[0..9)` with keys `99..107`.
+(def- mk-pos-keys ((v !i64-vec) (i i64)) -> !i64-vec
+  (if (fx>= i 9) v (mk-pos-keys (i64-vec-set v i (fx+ 99 i)) (fx+ i 1))))
+
+;; Case 3b: Rebased negative switch with gaps, trampoline edge copies, and 6 block-local values (`d1..d6`)
+;; defined inside the switch block (pinning `t-pos = blk-end - 1` against `t-pos = blk-start`).
+(def- switch-rebased-neg ((x i64) (a i64) (b i64) (c i64)) -> i64
+  (let* ((d1 (fx+ a (fx* b 3)))
+         (d2 (fx+ b (fx* c 5)))
+         (d3 (fx+ c (fx* a 7)))
+         (d4 (fx- d1 d2))
+         (d5 (fx+ d2 d3))
+         (d6 (fx- d3 d1))
+         (acc (case x
+                (-10 (fx+ d1 (fx+ d2 d3)))
+                (-9 (fx+ d2 (fx+ d3 d4)))
+                (-7 (fx+ d3 (fx+ d4 d5)))
+                (-6 (fx+ d4 (fx+ d5 d6)))
+                (-5 (fx+ d5 (fx+ d6 d1)))
+                (else (fx- x (fx+ d1 (fx+ d4 d6)))))))
+    (fx+ (fx* acc 7) (fx+ d1 (fx+ d2 (fx+ d3 (fx+ d4 (fx+ d5 d6))))))))
+
+;; Case 3c: Rebased switch with base outside signed 32-bit range (tests 64-bit mn rebase through r11).
+(def- switch-rebased-wide ((x i64) (a i64)) -> i64
+  (case x
+    (5000000000 (fx+ a 11))
+    (5000000001 (fx+ a 22))
+    (5000000002 (fx+ a 33))
+    (5000000003 (fx+ a 44))
+    (5000000004 (fx+ a 55))
+    (else (fx- x 5000000000))))
+
+;; Case 4: Leaf switch with 14 live raw i64 values across a rebased switch (called with varying inputs so IPA
+;; cannot constant-fold them), forcing all 6 volatile GPRs live so the `save-p=t` fallback runs.
+(def- switch-high-pressure ((x i64) (a i64) (b i64) (c i64)) -> i64
+  (let* ((v0 (fx+ a 1))
+         (v1 (fx+ b 2))
+         (v2 (fx+ c 3))
+         (v3 (fx+ a b))
+         (v4 (fx+ b c))
+         (v5 (fx+ a c))
+         (v6 (fx- a b))
+         (v7 (fx- b c))
+         (v8 (fx- c a))
+         (v9 (fx* a 3))
+         (v10 (fx* b 5))
+         (v11 (fx* c 7))
+         (v12 (fx+ v0 v11))
+         (v13 (fx- v1 v10))
+         (d (case x
+              (10 (fx+ v0 v1))
+              (11 (fx+ v2 v3))
+              (12 (fx+ v4 v5))
+              (14 (fx+ v6 v7))
+              (15 (fx+ v8 (fx+ v9 (fx+ v10 (fx+ v11 (fx+ v12 v13))))))
+              (else (fx+ v0 v13)))))
+    (fx+ x (fx+ d (fx+ (fx+ v0 (fx+ v1 (fx+ v2 (fx+ v3 (fx+ v4 (fx+ v5 v6))))))
+                       (fx+ v7 (fx+ v8 (fx+ v9 (fx+ v10 (fx+ v11 (fx+ v12 v13)))))))))))
+
+;; Case 5a: Pure-permutation latch switch with ZERO constants inside arms so `-O2` threads every arm directly
+;; into `(switch ... (entry ...))` back-edges; loop-carried `x1..x6` then have interval hulls ending at
+;; `e == hi == blk-end - 1 == first-p` (pinning closed upper bounds `e >= first-p` and `pos <= hi`).
+(def- switch-latch-pure ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (n i64)) -> i64
+  (if (fx<= n 0)
+    a
+    (let* ((k (fx+ 10 (fxand (fx+ a b) 7)))
+           (x1 (fx+ a (fx* b 3)))
+           (x2 (fx+ b (fx* c 5)))
+           (x3 (fx+ c (fx* d 7)))
+           (x4 (fx+ d (fx* e 11)))
+           (x5 (fx+ e (fx* f 13)))
+           (x6 (fx+ f (fx+ a 1)))
+           (n1 (fx- n 1)))
+      (case k
+        (10 (switch-latch-pure x1 x2 x3 x4 x5 x6 n1))
+        (11 (switch-latch-pure x2 x3 x4 x5 x6 x1 n1))
+        (12 (switch-latch-pure x3 x4 x5 x6 x1 x2 n1))
+        (13 (switch-latch-pure x4 x5 x6 x1 x2 x3 n1))
+        (14 (switch-latch-pure x5 x6 x1 x2 x3 x4 n1))
+        (15 (switch-latch-pure x6 x1 x2 x3 x4 x5 n1))
+        (else (switch-latch-pure x6 x5 x4 x3 x2 x1 n1))))))
+
+;; Case 5b: Arm-computing latch switch with per-arm updates before back-edge tail calls.
+(def- switch-latch-loop ((st i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (n i64)) -> i64
+  (if (fx<= n 0)
+    (fx+ (fx* a 3) (fx+ (fx* b 5) (fx+ (fx* c 7) (fx+ (fx* d 11) (fx+ (fx* e 13) (fx* f 17))))))
+    (let* ((k (fx+ 10 (fxand (fx+ st (fx+ a b)) 7)))
+           (n1 (fx- n 1)))
+      (case k
+        (10 (switch-latch-loop 1 (fx+ b 1) c d e f a n1))
+        (11 (switch-latch-loop 2 a (fx+ c 2) d e f b n1))
+        (12 (switch-latch-loop 3 a b (fx+ d 3) e f c n1))
+        (13 (switch-latch-loop 4 a b c (fx+ e 4) f d n1))
+        (14 (switch-latch-loop 5 a b c d (fx+ f 5) e n1))
+        (15 (switch-latch-loop 6 b c d e (fx+ a 6) f n1))
+        (else (switch-latch-loop 0 f e d c b a n1))))))
+
+;; Case 6: Chained 3-switch loop where untouched `val` parameters `b..f` (not used in the exit block `(ret a)`)
+;; span switches 0..2 without re-boxing and end at exactly `hi == pb[2]`, exercising `xa-be-x64-sw-ub` at `pb[mid] == hi`.
+(def- switch-chained-ub ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (n i64)) -> i64
+  (if (fx<= n 0)
+    a
+    (let* ((k0 (fx+ 10 (fxand (fx+ a b) 7)))
+           (s1 (case k0
+                 (10 11) (11 12) (12 13) (13 14) (14 15) (15 10) (else 12)))
+           (s2 (case s1
+                 (10 12) (11 13) (12 14) (13 15) (14 10) (15 11) (else 13)))
+           (a1 (fx+ a (fx+ s2 1)))
+           (n1 (fx- n 1)))
+      (case s2
+        (10 (switch-chained-ub b c d e f a1 n1))
+        (11 (switch-chained-ub c d e f a1 b n1))
+        (12 (switch-chained-ub d e f a1 b c n1))
+        (13 (switch-chained-ub e f a1 b c d n1))
+        (14 (switch-chained-ub f a1 b c d e n1))
+        (15 (switch-chained-ub f e d c b a1 n1))
+        (else (switch-chained-ub b a1 d c f e n1))))))
+
+;; Case 7: High GPR pressure (14 live raw i64 values, called with varying inputs -> `save-p=t` fallback) with an
+;; untyped tagged `val` scrutinee so non-fixnum tag-check failure (`scrut-val-p=t`) must branch to `def-entry` to
+;; restore `t0` before executing the default arm.
+(def- switch-high-pressure-tagged (v (a i64) (b i64) (c i64)) -> i64
+  (let* ((v0 (fx+ a 1))
+         (v1 (fx+ b 2))
+         (v2 (fx+ c 3))
+         (v3 (fx+ a b))
+         (v4 (fx+ b c))
+         (v5 (fx+ a c))
+         (v6 (fx- a b))
+         (v7 (fx- b c))
+         (v8 (fx- c a))
+         (v9 (fx* a 3))
+         (v10 (fx* b 5))
+         (v11 (fx* c 7))
+         (v12 (fx+ v0 v11))
+         (v13 (fx- v1 v10))
+         (d (case v
+              (10 (fx+ v0 v1))
+              (11 (fx+ v2 v3))
+              (12 (fx+ v4 v5))
+              (14 (fx+ v6 v7))
+              (15 (fx+ v8 (fx+ v9 (fx+ v10 (fx+ v11 (fx+ v12 v13))))))
+              (else (fx+ (fx+ v0 v1)
+                      (fx+ (fx+ v2 v3)
+                        (fx+ (fx+ v4 v5)
+                          (fx+ (fx+ v6 v7)
+                            (fx+ (fx+ v8 v9) (fx+ (fx+ v10 v11) (fx+ v12 v13)))))))))))
+    (fx+ d (fx+ (fx+ v0 (fx+ v1 (fx+ v2 (fx+ v3 (fx+ v4 (fx+ v5 v6))))))
+                (fx+ v7 (fx+ v8 (fx+ v9 (fx+ v10 (fx+ v11 (fx+ v12 v13))))))))))
+
+;; Resolve the compiler binary under test (ALIEN_COMPILER when set, else build/alien-compiler).
+(def- pick-temp-comp () -> str (!exec !fs-ro)
+  (let* ((r (sys-exec (list "printenv" "ALIEN_COMPILER") ""))
+         (raw (if (fx= (car r) 0) (cadr r) ""))
+         (n (len raw))
+         (v (if (and (fx> n 0) (fx= (at raw (fx- n 1)) 10)) (sub raw 0 (fx- n 1)) raw)))
+    (cond
+      ((fx> (len v) 0) v)
+      ((sys-stat "./build/alien-compiler") "./build/alien-compiler")
+      ((sys-stat "../build/alien-compiler") "../build/alien-compiler")
+      (t "../../build/alien-compiler"))))
+
+;; Strip a single trailing newline from `s`, if present.
+(def- chomp-nl ((s str)) -> str
+  (let ((n (len s)))
+    (if (and (fx> n 0) (fx= (at s (fx- n 1)) 10)) (sub s 0 (fx- n 1)) s)))
+
+;; True when `needle` occurs in `hay`.
+(def- has-sub ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Case 8: Verify ISR guard, dead-register selection, and tagged-scrutinee save-path tag-check jump directly on
+;; `xa-be-x64-switch-jtbl-pick-temp` and `xa-be-x64-emit-switch-jtbl-tmp`:
+;; - ISR frames must preserve the save path `(0 . t)` even when all six volatile GPRs are dead.
+;; - Under `save-p=t` + `scrut-val-p=t` (direct AIR-L `val` switch), the non-fixnum tag-check `(5 "ne" ...)`
+;;   must branch to `def-entry` (".Lswdr_1") so `t0` is reloaded, never skipping to `def-target` (".Lswd_1").
+(def- check-isr-and-tagged-save () -> i64 (!exec !fs-ro)
+  (let* ((comp (pick-temp-comp))
+         (fr "#(x64-frame nil nil nil 0 0 0 nil nil nil -32 -48 -64 -80 0 0 nil nil nil nil 0 0 nil 0 0 nil 0 0)")
+         (ctx0 (cat "#(nil nil nil nil " fr " nil nil nil nil nil nil nil nil nil nil nil nil #(0))"))
+         (ctx1 (cat "#(nil nil nil nil " fr " nil nil nil nil nil nil nil nil nil nil nil nil #(1))"))
+         (ctxa (cat "#(nil nil nil nil " fr " nil nil nil nil nil nil nil nil nil nil nil nil #(1799))"))
+         (ctxm (cat "#(nil nil nil nil " fr " nil nil nil nil nil nil nil nil nil nil nil nil #(-1))"))
+         (fn-isr "(air-fn \"f\" nil nil 0 0 nil nil nil nil (\"isr\"))")
+         (fn-std "(air-fn \"f\" nil nil 0 0 nil nil nil nil nil)")
+         (r-isr (sys-exec (list comp "--call" "xa-be-x64-switch-jtbl-pick-temp" "--args" (cat "(0 " fn-isr " " ctx0 ")")) ""))
+         (r-d0 (sys-exec (list comp "--call" "xa-be-x64-switch-jtbl-pick-temp" "--args" (cat "(0 " fn-std " " ctx0 ")")) ""))
+         (r-d1 (sys-exec (list comp "--call" "xa-be-x64-switch-jtbl-pick-temp" "--args" (cat "(0 " fn-std " " ctx1 ")")) ""))
+         (r-all (sys-exec (list comp "--call" "xa-be-x64-switch-jtbl-pick-temp" "--args" (cat "(0 " fn-std " " ctxa ")")) ""))
+         (r-abs (sys-exec (list comp "--call" "xa-be-x64-switch-jtbl-pick-temp" "--args" (cat "(0 " fn-std " " ctxm ")")) ""))
+         (em-args (lambda (fn ctx)
+                    (cat "(0 (imm-i 80) t 10 6 nil \".Lswdr_1\" \".Lswd_1\" \".Lb_1\" nil \"xjtbl_1\" nil nil "
+                         fn " " ctx " (nil nil nil))")))
+         (e-sav (sys-exec (list comp "--call" "xa-be-x64-emit-switch-jtbl-tmp" "--args" (em-args fn-std ctxa)) ""))
+         (e-isr (sys-exec (list comp "--call" "xa-be-x64-emit-switch-jtbl-tmp" "--args" (em-args fn-isr ctx0)) ""))
+         (e-nsv (sys-exec (list comp "--call" "xa-be-x64-emit-switch-jtbl-tmp" "--args" (em-args fn-std ctx0)) ""))
+         (s-sav (cadr e-sav))
+         (s-isr (cadr e-isr))
+         (s-nsv (cadr e-nsv)))
+    (if (and (fx= (car r-isr) 0) (equal (chomp-nl (cadr r-isr)) "(0 . t)")
+             (fx= (car r-d0) 0) (equal (chomp-nl (cadr r-d0)) "(0)")
+             (fx= (car r-d1) 0) (equal (chomp-nl (cadr r-d1)) "(1)")
+             (fx= (car r-all) 0) (equal (chomp-nl (cadr r-all)) "(0 . t)")
+             (fx= (car r-abs) 0) (equal (chomp-nl (cadr r-abs)) "(0 . t)")
+             (fx= (car e-sav) 0)
+             (has-sub s-sav "(3 5 -32 0)")
+             (has-sub s-sav "(13 0 7)")
+             (has-sub s-sav "(5 \"ne\" \".Lswdr_1\")")
+             (not (has-sub s-sav "(5 \"ne\" \".Lswd_1\")"))
+             (has-sub s-sav "(2 0 5 -32)")
+             (fx= (car e-isr) 0)
+             (has-sub s-isr "(3 5 -32 0)")
+             (has-sub s-isr "(5 \"ne\" \".Lswdr_1\")")
+             (has-sub s-isr "(2 0 5 -32)")
+             (fx= (car e-nsv) 0)
+             (not (has-sub s-nsv "(3 5 -32 0)"))
+             (not (has-sub s-nsv "(2 0 5 -32)"))
+             (has-sub s-nsv "(5 \"ne\" \".Lswd_1\")"))
+      1
+      0)))
+
+;; Driver loops prevent compile-time constant folding so the compiled switch functions actually execute at runtime.
+(def- run-rebased-neg ((i i64) (acc i64)) -> i64
+  (if (fx>= i 8) acc
+    (run-rebased-neg (fx+ i 1)
+      (fx+ acc (switch-rebased-neg (fx- i 11) (fx+ 2 i) (fx+ 3 (fx* i 2)) (fx+ 5 i))))))
+
+(def- run-high-pressure ((i i64) (acc i64)) -> i64
+  (if (fx>= i 8) acc
+    (run-high-pressure (fx+ i 1)
+      (fx+ acc (switch-high-pressure (fx+ 9 i) (fx+ 3 (fx* i 2)) (fx+ 5 i) (fx+ 7 (fx* i 3)))))))
+
+(def- run-high-pressure-tagged ((i i64) (big int) (acc i64)) -> i64
+  (if (fx>= i 9) acc
+    (let ((v (cond ((fx= i 7) 'nope) ((fx= i 8) big) (t (fx+ 9 i)))))
+      (run-high-pressure-tagged (fx+ i 1) big
+        (fx+ acc (switch-high-pressure-tagged v (fx+ 3 (fx* i 2)) (fx+ 5 i) (fx+ 7 (fx* i 3))))))))
+
+;; Check all cases across hit arms, gap entries, out-of-range defaults, non-fixnum tag failures, latch loops, and ISR.
+(def main () -> (list int) (!exec !fs-ro)
+  (let* ((c1 (call-after-alloc 0.0 0.0))
+         (big (+ 1152921504606846975 1152921504606846975))
+         (c2 (+ (switch-live-val 0 3 5)
+                (+ (switch-live-val 1 3 5)
+                   (+ (switch-live-val 2 3 5)
+                      (+ (switch-live-val 3 3 5)
+                         (+ (switch-live-val 4 3 5)
+                            (+ (switch-live-val 5 3 5)
+                               (+ (switch-live-val -1 3 5)
+                                  (- (switch-live-val big 3 5) big)))))))))
+         (c3a (run-rebased-pos 0 (mk-pos-keys (i64-vec-make 9 0) 0) (u64 0)))
+         (c3b (run-rebased-neg 0 0))
+         (c3c (fx+ (switch-rebased-wide 4999999999 7)
+                   (fx+ (switch-rebased-wide 5000000000 7)
+                        (fx+ (switch-rebased-wide 5000000001 7)
+                             (fx+ (switch-rebased-wide 5000000002 7)
+                                  (fx+ (switch-rebased-wide 5000000003 7)
+                                       (fx+ (switch-rebased-wide 5000000004 7)
+                                            (switch-rebased-wide 5000000005 7))))))))
+         (c4 (run-high-pressure 0 0))
+         (c5 (fx+ (switch-latch-pure 0 1 2 3 4 5 12)
+                  (fx+ (switch-latch-pure 3 9 8 7 6 5 11)
+                       (fx+ (switch-latch-loop 0 1 2 3 4 5 6 40)
+                            (switch-latch-loop 3 9 8 7 6 5 4 35)))))
+         (c6 (fx+ (switch-chained-ub 0 1 2 3 4 5 10)
+                  (switch-chained-ub 5 9 8 7 6 5 9)))
+         (c7 (run-high-pressure-tagged 0 big 0))
+         (c8 (check-isr-and-tagged-save)))
+    (list c1 c2 c3a c3b c3c c4 c5 c6 c7 c8)))
