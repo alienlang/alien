@@ -112,9 +112,9 @@
     },
     "android_sdk35_compose_r8": {
       "toolchain": "Android SDK 35, Gradle 8.11.1, AGP 8.7.3, Kotlin 2.1.21, Compose BOM 2025.02.00, minSdk 26, Java 21, R8",
-      "pulse_feed_generated_compose": {"apk_bytes": 837835, "dex_bytes": 1378404, "dex_gz9_bytes": 669214, "min_sdk": 26, "compose_bom": "2025.02.00", "app": "examples/touch/pulse_feed.aln", "status": "Active WIP", "note": "MirFeatures dead-UI tree-shaking active; 1.08x raw APK / 1.09x classes.dex vs handwritten Compose comparator (Active WIP)"},
+      "pulse_feed_generated_compose": {"apk_bytes": 805067, "dex_bytes": 1325632, "dex_gz9_bytes": 642587, "min_sdk": 26, "compose_bom": "2025.02.00", "app": "examples/touch/pulse_feed.aln", "status": "Active WIP", "note": "MirFeatures dead-UI, zero-snapshotFlow, and pure-display noop-update tree-shaking active (with SDK 35 safe-area insets and full Store API); 1.04x raw APK / 1.05x classes.dex vs handwritten Compose comparator (Active WIP)"},
       "pulse_feed_handwritten_compose": {"apk_bytes": 772303, "dex_bytes": 1262380, "dex_gz9_bytes": 611426, "min_sdk": 26, "compose_bom": "2025.02.00", "app": "bench/touch/comparators/android-compose/PulseFeedComposeActivity.kt", "note": "Scope-matched comparator under identical AGP 8.7.3, Kotlin 2.1.21, Compose BOM 2025.02.00, minSdk 26, R8"},
-      "alienpic_generated_compose": {"apk_bytes": 1267891, "dex_bytes": 2146108, "dex_gz9_bytes": 1045772, "min_sdk": 26, "compose_bom": "2025.02.00", "app": "examples/alienpic/alienpic.aln", "note": "Full 49-fn multi-screen app; Active WIP DEX size due to bundled deterministic runtime"},
+      "alienpic_generated_compose": {"apk_bytes": 1248127, "dex_bytes": 2118416, "dex_gz9_bytes": 1030836, "min_sdk": 26, "compose_bom": "2025.02.00", "app": "examples/alienpic/alienpic.aln", "note": "Full 49-fn multi-screen app; Active WIP DEX size due to bundled deterministic runtime"},
       "alienpic_handwritten_compose": {"apk_bytes": 805059, "dex_bytes": 1317752, "dex_gz9_bytes": 638851, "min_sdk": 26, "compose_bom": "2025.02.00", "app": "bench/touch/comparators/android-compose/AlienPicComposeActivity.kt", "note": "Compact single-screen 128-line (114 nonblank/noncomment) Compose feed comparator under identical Gradle/BOM/minSdk 26/R8"}
     },
     "existing_compiled_backends": {
