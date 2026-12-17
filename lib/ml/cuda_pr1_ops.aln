@@ -87,6 +87,8 @@
       (t (mem-i64? h (cdr xs)))))
 
   ;; Rejects cross-stage or in-place buffer aliasing (written handle aliasing any read or other written handle).
+  ;; Every PR #1 op has strictly bounded tiny constant arity (|reads| <= 4, |writes| <= 4, total <= 8 handles),
+  ;; so direct cons-list scan is O(1) bounded and avoids heap map allocation on the hot CUDA Graph capture path.
   (def pr1-check-no-alias ((op str) (reads (list i64)) (writes (list i64))) -> (pair sym any)
     (cond
       ((null writes) (ok0))
@@ -235,7 +237,7 @@
            ((not (u32-ok? lo)) (err "pr1-conv1d-gemm: Lo must be in u32"))
            ((and (eq dt 'bf16) (not (fx= (fxand ci 1) 0)))
             (err "pr1-conv1d-gemm bf16: requires Ci % 2 == 0"))
-           ((not (and (gy-ok? bs) (gy-ok? co) (gy-ok? (cdiv ci 32)) (gy-ok? (cdiv co 32))
+           ((not (and (i32-ok? l) (gy-ok? bs) (gy-ok? co) (gy-ok? (cdiv ci 32)) (gy-ok? (cdiv co 32))
                       (i32-ok? (cdiv lo 32)) (i32-ok? co) (i32-mul? bs lo) (i32-mul? ci k)
                       (u32-mul? co (cmul ci k)) (u32-mul? bs ci) (u32-mul? bs co)
                       (fx> (cmul3 bs ci l) 0) (fx> (cmul (cmul bs lo) (cmul ci k)) 0)
@@ -360,12 +362,13 @@
       (ok0)
       (err "pr1-sdpa-causal-bf16-d64: requires B>0, H>0, S>=64 (%64==0), scale in [1e-30,1e30], grid bounds")))
 
-  ;; Tail-recursively loads (name ptx bx) specs, stopping on first error.
+  ;; Tail-recursively loads (name ptx bx [dyn-smem]) specs, stopping on first error.
   (def- load-specs ((sess rt/RtSession) (specs (list any)) (acc (list i64))) -> (pair sym any) (!io !fs !net !try)
     (if (null specs)
       (cons 'ok (reverse acc))
       (let* ((sp (car specs))
-             (rk (rt/rt-kernel-load-ptx sess (nth 0 sp) (nth 1 sp) (nth 2 sp))))
+             (smem (if (fx> (len sp) 3) (nth 3 sp) 0))
+             (rk (rt/rt-kernel-load-ptx-smem sess (nth 0 sp) (nth 1 sp) (nth 2 sp) smem)))
         (if (eq (car rk) 'err) rk (load-specs sess (cdr specs) (cons (cdr rk) acc))))))
 
   ;; Loads all 31 Pure-Alien PR #1 PTX kernels into sess (once per session, prior to CUDA Graph capture).
@@ -400,7 +403,7 @@
                     (list "pr1_wino1d4_out_f32" (ptc/pr1-wino1d4-out-f32-ptx) 256)
                     (list "pr1_sdpa_bias_bf16_d64" (ptc/pr1-sdpa-bias-bf16-d64-ptx) 128)
                     (list "pr1_sdpa_full_bf16_d128" (ptc/pr1-sdpa-full-bf16-d128-ptx) 128)
-                    (list "pr1_sdpa_causal_f32_d64" (ptc/pr1-sdpa-causal-f32-d64-ptx) 128)
+                    (list "pr1_sdpa_causal_f32_d64" (ptc/pr1-sdpa-causal-f32-d64-ptx) 128 51200)
                     (list "pr1_sdpa_causal_bf16_d64" (ptc/pr1-sdpa-causal-bf16-d64-ptx) 128)))
            (r (load-specs sess specs nil)))
       (if (eq (car r) 'err) r
@@ -518,7 +521,7 @@
         ((eq (car al) 'err) al)
         (t (lt/lt-gemm-prepare! sess "none" col w ym m co kg nil t 0 0)))))
 
-  ;; Dense Conv1D via 32x32 SMEM-tiled coalesced im2col + w_to_kci + cuBLASLt GEMM + fused transpose-bias.
+  ;; Dense Conv1D via 32x64 (bf16) / 32x32 (f32) SMEM-tiled coalesced im2col + w_to_kci + cuBLASLt GEMM + fused transpose-bias.
   (def pr1-conv1d-gemm! ((sess rt/RtSession) (ctx Pr1Ctx) (dt sym)
                          (x i64) (w i64) (wp i64) (bias i64) (col i64) (ym i64) (y i64)
                          (bs i64) (ci i64) (co i64) (l i64) (k i64) (st i64) (pad i64)) -> (pair sym any) (!io !net !try)
@@ -541,14 +544,14 @@
                              (if bf16-p (list (cdiv ci 256) co 1) (list (cdiv (fx* co kg) 256) 1 1)) '(256 1 1) nil
                              (list (list 'r dt w) (list 'w dt wp) (list 's 'u32 co) (list 's 'u32 ci) (list 's 'u32 k)))))
                   (if (eq (car r0) 'err) r0
-                    (let ((r1 (rt/rt-kernel-launch sess k-im (list (cdiv lo 32) (cdiv ci 32) bs) '(256 1 1) nil
+                    (let ((r1 (rt/rt-kernel-launch sess k-im (list (cdiv lo 32) (cdiv ci (if bf16-p 64 32)) bs) '(256 1 1) nil
                                 (list (list 'r dt x) (list 'w dt col)
                                       (list 's 'u32 ci) (list 's 'u32 l) (list 's 'u32 k)
                                       (list 's 'u32 st) (list 's 'u32 pad) (list 's 'u32 lo)))))
                       (if (eq (car r1) 'err) r1
                         (let ((r2 (lt/lt-gemm! sess col wp ym m co kg nil t)))
                           (if (eq (car r2) 'err) r2
-                            (rt/rt-kernel-launch sess k-tr (list (cdiv lo 32) (cdiv co 32) bs) '(256 1 1) nil
+                            (rt/rt-kernel-launch sess k-tr (list (cdiv lo 32) (cdiv co (if bf16-p 64 32)) bs) '(256 1 1) nil
                               (list (list 'r dt ym) (list 'r dt bias) (list 'w dt y)
                                     (list 's 'u32 lo) (list 's 'u32 co))))))))))))))))
 
@@ -645,7 +648,7 @@
                   (if (eq (car r1) 'err) r1
                     (let ((r2 (lt/lt-gemm! sess col w ym m co kg nil t)))
                       (if (eq (car r2) 'err) r2
-                        (rt/rt-kernel-launch sess (pr1ctx-k-tr-bf16 ctx) (list (cdiv s 32) (cdiv co 32) bs) '(256 1 1) nil
+                        (rt/rt-kernel-launch sess (pr1ctx-k-tr-bf16 ctx) (list (cdiv s 32) (cdiv co 64) bs) '(256 1 1) nil
                           (list (list 'r 'bf16 ym) (list 'r 'bf16 bias) (list 'w 'bf16 y)
                                 (list 's 'u32 s) (list 's 'u32 co))))))))))))))
 
@@ -817,7 +820,7 @@
                          (list (list q "f32" nq) (list k "f32" nq) (list v "f32" nq) (list o "f32" nq)))))
               (if (eq (car sc) 'err) sc
                 (let ((scale-log2 (f64* scale 1.4426950408889634)))
-                  (rt/rt-kernel-launch sess (pr1ctx-k-sdpa-causal-f32-d64 ctx) (list (fx* b h) (fx/ s 64) 1) '(128 1 1) nil
+                  (rt/rt-kernel-launch-smem sess (pr1ctx-k-sdpa-causal-f32-d64 ctx) (list (fx* b h) (fx/ s 64) 1) '(128 1 1) 51200 nil
                     (list (list 'r 'f32 q) (list 'r 'f32 k) (list 'r 'f32 v) (list 'w 'f32 o)
                           (list 's 'u32 s) (list 's 'f32 scale-log2)))))))))))
 
