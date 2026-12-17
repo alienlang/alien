@@ -1,0 +1,459 @@
+;;; tests/media/gif_bmp_hardening_test.aln -- Adversarial hardening, boundary, geometry, and fuzz suite for GIF & BMP.
+;;; Covers P22 (gif_geom / gif_decode) and P23 (bmp_geom / bmp_decode): INT32_MIN height, stride overflow,
+;;; RLE4/RLE8 delta/run OOB, bitfield mask attacks, LZW width/cycle/code attacks, interlace bijection, and 4,000 fuzz mutants.
+
+(import result :as res)
+(import image :as img)
+(import image_codec :as ic)
+(import gif_geom :as gg)
+(import gif_lzw :as lzw)
+(import gif_decode :as gif)
+(import bmp_geom :as bg)
+(import bmp_decode :as bmp)
+
+;; Appends msg to errs when ok is false.
+(def- chk ((ok bool) (msg str) (errs (list str))) -> (list str)
+  (if ok errs (cons msg errs)))
+
+;; True iff a Result is an Err.
+(def- (is-err? a) ((r (res/Result a str))) -> bool
+  (match r ((res/Err _) t) ((res/Ok _) nil)))
+
+;; True iff a Result is an Ok.
+(def- (is-ok? a) ((r (res/Result a str))) -> bool
+  (match r ((res/Ok _) t) ((res/Err _) nil)))
+
+;; Encodes a single unsigned byte as a 1-byte string.
+(def- u8 ((v i64)) -> str
+  (bytes-byte (fxand v 255)))
+
+;; Encodes a 16-bit little-endian integer as a 2-byte string.
+(def- u16le ((v i64)) -> str
+  (cat (u8 v) (u8 (fxshr v 8))))
+
+;; Encodes a 32-bit little-endian integer as a 4-byte string.
+(def- u32le ((v i64)) -> str
+  (bytes-u32 (fxand v 4294967295)))
+
+;; Builds a string of n repetitions of byte b.
+(def- rep-byte ((n i64) (b i64) (sb !strbuf)) -> str
+  (if (fx<= n 0)
+    (strbuf-to-str sb)
+    (rep-byte (fx- n 1) b (strbuf-push-byte! sb (fxand b 255)))))
+
+;; Verifies gif-interlace-pass-rows partition sum == fh and exact row coverage for heights 1..65.
+(def- check-interlace-heights ((fh i64) (max-fh i64) (errs (list str))) -> (list str)
+  (if (fx> fh max-fh)
+    errs
+    (let* ((r0 (gg/gif-interlace-pass-rows fh 0))
+           (r1 (gg/gif-interlace-pass-rows fh 1))
+           (r2 (gg/gif-interlace-pass-rows fh 2))
+           (r3 (gg/gif-interlace-pass-rows fh 3))
+           (tot (fx+ (fx+ r0 r1) (fx+ r2 r3)))
+           (ok0 (or (fx= r0 0) (fx< (gg/gif-interlace-dst-y 0 (fx- r0 1)) fh)))
+           (ok1 (or (fx= r1 0) (fx< (gg/gif-interlace-dst-y 1 (fx- r1 1)) fh)))
+           (ok2 (or (fx= r2 0) (fx< (gg/gif-interlace-dst-y 2 (fx- r2 1)) fh)))
+           (ok3 (or (fx= r3 0) (fx< (gg/gif-interlace-dst-y 3 (fx- r3 1)) fh)))
+           (e1 (chk (and (fx= tot fh) ok0 ok1 ok2 ok3) (cat "gif-interlace-h-" (str fh)) errs)))
+      (check-interlace-heights (fx+ fh 1) max-fh e1))))
+
+;; Verifies gif-palette-size and gif-disposal-from-flags over all 256 packed byte values.
+(def- check-gif-flag-bytes ((f i64) (errs (list str))) -> (list str)
+  (if (fx>= f 256)
+    errs
+    (let* ((pn (gg/gif-palette-size f))
+           (d (gg/gif-disposal-from-flags f))
+           (pn-ok (if (fx< f 128) (fx= pn 0) (and (fx>= pn 2) (fx<= pn 256) (fx= (fxand pn (fx- pn 1)) 0))))
+           (d-ok (and (fx>= d 0) (fx<= d 7)))
+           (e1 (chk (and pn-ok d-ok) (cat "gif-flags-" (str f)) errs)))
+      (check-gif-flag-bytes (fx+ f 1) e1))))
+
+;; Tests pure gif_geom functions (P22) on boundary and negative inputs.
+(def- test-gif-geom ((errs (list str))) -> (list str)
+  (let* ((e0 (check-gif-flag-bytes 0 errs))
+         (e1 (check-interlace-heights 1 65 e0))
+         (e2 (chk (and (gg/gif-screen-dims-ok? 640 480 16384 16384 8388608 33554432)
+                       (not (gg/gif-screen-dims-ok? 0 1 16384 16384 8388608 33554432))
+                       (not (gg/gif-screen-dims-ok? 1 0 16384 16384 8388608 33554432))
+                       (not (gg/gif-screen-dims-ok? 65536 1 65536 65536 8388608 33554432))
+                       (not (gg/gif-screen-dims-ok? 4096 4096 16384 16384 8388608 33554432)))
+                  "gif-screen-dims-ok" e1))
+         (e3 (chk (and (gg/gif-rect-in-screen? 100 80 0 0 100 80)
+                       (gg/gif-rect-in-screen? 100 80 99 79 1 1)
+                       (not (gg/gif-rect-in-screen? 100 80 100 0 1 1))
+                       (not (gg/gif-rect-in-screen? 100 80 50 0 51 1))
+                       (not (gg/gif-rect-in-screen? 100 80 0 50 1 31))
+                       (not (gg/gif-rect-in-screen? 100 80 -1 0 1 1))
+                       (not (gg/gif-rect-in-screen? 100 80 0 0 0 1)))
+                  "gif-rect-in-screen" e2))
+         (e4 (chk (and (fx= (gg/gif-pixel-offset 10 2 3 4 5) (fx* (fx+ (fx* 8 10) 6) 4))
+                       (not (gg/gif-lzw-min-bits-ok? 1))
+                       (gg/gif-lzw-min-bits-ok? 2)
+                       (gg/gif-lzw-min-bits-ok? 8)
+                       (not (gg/gif-lzw-min-bits-ok? 9))
+                       (fx= (gg/gif-lzw-clear 2) 4)
+                       (fx= (gg/gif-lzw-eoi 8) 257)
+                       (fx= (gg/gif-lzw-next-width 9 512) 10)
+                       (fx= (gg/gif-lzw-next-width 12 4096) 12))
+                  "gif-lzw-geom" e3)))
+    e4))
+
+;; Verifies bmp-ctz32 and bmp-mask-max for every single-bit mask 1 << k in 0..31.
+(def- check-ctz-bits ((k i64) (errs (list str))) -> (list str)
+  (if (fx>= k 32)
+    errs
+    (let* ((m (fxshl 1 k))
+           (sh (bg/bmp-ctz32 m))
+           (mx32 (bg/bmp-mask-max m 32))
+           (mx16 (bg/bmp-mask-max m 16))
+           (ok (and (fx= sh k) (fx= mx32 1) (if (fx< k 16) (fx= mx16 1) (fx= mx16 0)))))
+      (check-ctz-bits (fx+ k 1) (chk ok (cat "bmp-ctz-" (str k)) errs)))))
+
+;; Tests pure bmp_geom functions (P23) on boundary and negative inputs.
+(def- test-bmp-geom ((errs (list str))) -> (list str)
+  (let* ((e0 (check-ctz-bits 0 errs))
+         (e1 (chk (and (fx= (bg/bmp-abs-height -2147483648) -1)
+                       (fx= (bg/bmp-abs-height -2147483649) -1)
+                       (fx= (bg/bmp-abs-height 0) -1)
+                       (fx= (bg/bmp-abs-height 2147483648) -1)
+                       (fx= (bg/bmp-abs-height -2147483647) 2147483647)
+                       (fx= (bg/bmp-abs-height -1) 1)
+                       (fx= (bg/bmp-abs-height 480) 480))
+                  "bmp-abs-height" e0))
+         (e2 (chk (and (bg/bmp-dib-size-ok? 12) (bg/bmp-dib-size-ok? 40) (bg/bmp-dib-size-ok? 52)
+                       (bg/bmp-dib-size-ok? 56) (bg/bmp-dib-size-ok? 108) (bg/bmp-dib-size-ok? 124)
+                       (not (bg/bmp-dib-size-ok? 39)) (not (bg/bmp-dib-size-ok? 64))
+                       (bg/bmp-supported? 8 1 nil) (not (bg/bmp-supported? 8 1 t))
+                       (bg/bmp-supported? 4 2 nil) (not (bg/bmp-supported? 4 2 t))
+                       (bg/bmp-supported? 16 3 t) (not (bg/bmp-supported? 24 3 nil)))
+                  "bmp-dib-supported" e1))
+         (e3 (chk (and (fx= (bg/bmp-row-stride 1 1) 4)
+                       (fx= (bg/bmp-row-stride 33 1) 8)
+                       (fx= (bg/bmp-row-stride 3 24) 12)
+                       (fx= (bg/bmp-row-stride 65535 32) 262140)
+                       (fx= (bg/bmp-row-stride 0 24) -1)
+                       (fx= (bg/bmp-row-stride 65536 24) -1)
+                       (bg/bmp-pixel-span-ok? 54 114 114 3 5 24)
+                       (not (bg/bmp-pixel-span-ok? 54 113 113 3 5 24))
+                       (not (bg/bmp-pixel-span-ok? 55 54 100 1 1 24)))
+                  "bmp-stride-span" e2))
+         (e4 (chk (and (fx= (bg/bmp-source-row 7 t 2) 2)
+                       (fx= (bg/bmp-source-row 7 nil 2) 4)
+                       (fx= (bg/bmp-source-row 7 nil (bg/bmp-source-row 7 nil 2)) 2)
+                       (bg/bmp-masks-ok? 63488 2016 31 0 16)
+                       (bg/bmp-masks-ok? 16711680 65280 255 4278190080 32)
+                       (not (bg/bmp-masks-ok? 5 2016 31 0 16))
+                       (not (bg/bmp-masks-ok? 2147483649 65280 255 0 32))
+                       (not (bg/bmp-masks-ok? 63488 63488 31 0 16))
+                       (fx= (bg/bmp-scale-channel 0 31 99) 0)
+                       (fx= (bg/bmp-scale-channel 31 31 99) 255)
+                       (fx= (bg/bmp-scale-channel 15 0 255) 255)
+                       (bg/bmp-rle-run-ok? 0 0 4 4 2)
+                       (not (bg/bmp-rle-run-ok? 3 0 2 4 2))
+                       (bg/bmp-rle-delta-ok? 1 0 3 1 4 2)
+                       (not (bg/bmp-rle-delta-ok? 1 0 4 0 4 2))
+                       (not (bg/bmp-rle-delta-ok? 0 1 0 1 4 2)))
+                  "bmp-masks-rle-geom" e3)))
+    e4))
+
+;; Builds a Windows v3 (40-byte DIB) BMP file with explicit header fields, extra table/masks, and pixel data.
+(def- mk-bmp-v3 ((w i64) (raw-h i64) (planes i64) (bits i64) (codec i64) (img-sz i64) (clr-used i64)
+                  (extra str) (pixels str)) -> str
+  (let* ((off (fx+ 54 (len extra)))
+         (total (fx+ off (len pixels))))
+    (cat "BM" (u32le total) (u32le 0) (u32le off)
+         (u32le 40) (u32le w) (u32le raw-h) (u16le planes) (u16le bits)
+         (u32le codec) (u32le img-sz) (u32le 0) (u32le 0) (u32le clr-used) (u32le 0)
+         extra pixels)))
+
+;; Tests adversarial malformed BMP headers, INT32_MIN height, stride overflow, bitfield masks, and RLE4/RLE8 OOB.
+(def- test-malformed-bmp ((errs (list str))) -> (list str)
+  (let* ((pal2 (cat (u32le 255) (u32le 16711680)))
+         ;; INT32_MIN height (0x80000000), INT32_MIN width, zero dims, huge dims, bad planes
+         (b-int32min-h (mk-bmp-v3 1 2147483648 1 24 0 0 0 "" (u32le 0)))
+         (b-int32min-w (mk-bmp-v3 2147483648 1 1 24 0 0 0 "" (u32le 0)))
+         (b-neg-w (mk-bmp-v3 4294967292 1 1 24 0 0 0 "" (u32le 0)))
+         (b-zero-h (mk-bmp-v3 1 0 1 24 0 0 0 "" (u32le 0)))
+         (b-huge-wh (mk-bmp-v3 65535 65535 1 32 0 0 0 "" (u32le 0)))
+         (b-bad-planes (mk-bmp-v3 1 1 2 24 0 0 0 "" (u32le 0)))
+         (b-top-rle8 (mk-bmp-v3 2 4294967294 1 8 1 0 2 pal2 (cat (u8 2) (u8 0) (u8 0) (u8 1))))
+         (b-top-rle4 (mk-bmp-v3 2 4294967294 1 4 2 0 2 pal2 (cat (u8 2) (u8 0) (u8 0) (u8 1))))
+         (b-bad-clr (mk-bmp-v3 1 1 1 4 0 0 17 (rep-byte 68 0 (strbuf-new 68)) (u32le 0)))
+         (b-trunc-24 (mk-bmp-v3 2 2 1 24 0 0 0 "" (rep-byte 15 0 (strbuf-new 15))))
+         ;; Bitfield attacks: zero mask, non-contiguous, >16-bit mask on 16-bpp, overlapping, truncated masks, zero alpha on codec=6
+         (b-bf-zero (mk-bmp-v3 1 1 1 32 3 0 0 (cat (u32le 0) (u32le 65280) (u32le 255)) (u32le 0)))
+         (b-bf-nonc (mk-bmp-v3 1 1 1 32 3 0 0 (cat (u32le 2147483649) (u32le 65280) (u32le 255)) (u32le 0)))
+         (b-bf-hi16 (mk-bmp-v3 1 1 1 16 3 0 0 (cat (u32le 65536) (u32le 992) (u32le 31)) (u32le 0)))
+         (b-bf-ovlp (mk-bmp-v3 1 1 1 16 3 0 0 (cat (u32le 63488) (u32le 4064) (u32le 31)) (u32le 0)))
+         (b-bf-trunc (mk-bmp-v3 1 1 1 16 3 0 0 (u32le 63488) (u32le 0)))
+         (b-bf6-za (mk-bmp-v3 1 1 1 32 6 0 0 (cat (u32le 16711680) (u32le 65280) (u32le 255) (u32le 0)) (u32le 0)))
+         ;; RLE4/RLE8 attacks: missing EOB, run OOB, delta OOB x/y, abs run OOB, pad-byte missing, palette idx OOB, img-sz OOB
+         (b-r8-noeob (mk-bmp-v3 2 1 1 8 1 0 2 pal2 (cat (u8 2) (u8 0))))
+         (b-r8-runoob (mk-bmp-v3 2 1 1 8 1 0 2 pal2 (cat (u8 3) (u8 0) (u8 0) (u8 1))))
+         (b-r8-dxoob (mk-bmp-v3 2 2 1 8 1 0 2 pal2 (cat (u8 0) (u8 2) (u8 3) (u8 0) (u8 0) (u8 1))))
+         (b-r8-dyoob (mk-bmp-v3 2 2 1 8 1 0 2 pal2 (cat (u8 0) (u8 2) (u8 0) (u8 2) (u8 0) (u8 1))))
+         (b-r8-abspad (mk-bmp-v3 4 1 1 8 1 0 2 pal2 (cat (u8 0) (u8 3) (u8 0) (u8 1) (u8 0))))
+         (b-r8-palidx (mk-bmp-v3 2 1 1 8 1 0 2 pal2 (cat (u8 2) (u8 5) (u8 0) (u8 1))))
+         (b-r4-palidx (mk-bmp-v3 2 1 1 4 2 0 2 pal2 (cat (u8 2) (u8 35) (u8 0) (u8 1))))
+         (b-r8-szhi (mk-bmp-v3 2 1 1 8 1 9999 2 pal2 (cat (u8 2) (u8 0) (u8 0) (u8 1))))
+         (b-dib-bad (cat "BM" (u32le 60) (u32le 0) (u32le 54) (u32le 39) (rep-byte 42 0 (strbuf-new 42))))
+         (e1 (chk (and (is-err? (bmp/bmp-decode b-int32min-h))
+                       (is-err? (bmp/bmp-decode b-int32min-w))
+                       (is-err? (bmp/bmp-decode b-neg-w))
+                       (is-err? (bmp/bmp-decode b-zero-h))
+                       (is-err? (bmp/bmp-decode b-huge-wh))
+                       (is-err? (bmp/bmp-decode b-bad-planes))
+                       (is-err? (bmp/bmp-decode b-top-rle8))
+                       (is-err? (bmp/bmp-decode b-top-rle4))
+                       (is-err? (bmp/bmp-decode b-bad-clr))
+                       (is-err? (bmp/bmp-decode b-trunc-24))
+                       (is-err? (bmp/bmp-decode b-dib-bad)))
+                  "bmp-malformed-headers" errs))
+         (e2 (chk (and (is-err? (bmp/bmp-decode b-bf-zero))
+                       (is-err? (bmp/bmp-decode b-bf-nonc))
+                       (is-err? (bmp/bmp-decode b-bf-hi16))
+                       (is-err? (bmp/bmp-decode b-bf-ovlp))
+                       (is-err? (bmp/bmp-decode b-bf-trunc))
+                       (is-err? (bmp/bmp-decode b-bf6-za)))
+                  "bmp-malformed-bitfields" e1))
+         (e3 (chk (and (is-err? (bmp/bmp-decode b-r8-noeob))
+                       (is-err? (bmp/bmp-decode b-r8-runoob))
+                       (is-err? (bmp/bmp-decode b-r8-dxoob))
+                       (is-err? (bmp/bmp-decode b-r8-dyoob))
+                       (is-err? (bmp/bmp-decode b-r8-abspad))
+                       (is-err? (bmp/bmp-decode b-r8-palidx))
+                       (is-err? (bmp/bmp-decode b-r4-palidx))
+                       (is-err? (bmp/bmp-decode b-r8-szhi)))
+                  "bmp-malformed-rle" e2)))
+    e3))
+
+;; Tests valid BMP decoding across 10:10:10:2 bitfields, RGB565, top-down/bottom-up BGR24, and RLE8 delta.
+(def- test-valid-bmp ((errs (list str))) -> (list str)
+  (let* (;; 1x1 32-bit BI_ALPHABITFIELDS 10:10:10:2 (R=0x3FF00000, G=0x000FFC00, B=0x000003FF, A=0xC0000000)
+         (m10 (cat (u32le 1072693248) (u32le 1047552) (u32le 1023) (u32le 3221225472)))
+         ;; Pixel: A=3 (255), R=1023 (255), G=0 (0), B=512 (128) -> (3<<30)|(1023<<20)|512 = 4293919232
+         (b-10bit (mk-bmp-v3 1 1 1 32 6 0 0 m10 (u32le 4293919232)))
+         (ok-10 (match (bmp/bmp-decode b-10bit)
+                  ((res/Err _) nil)
+                  ((res/Ok im)
+                   (let ((bs (img/image-bytes im)))
+                     (and (fx= (img/image-width im) 1) (fx= (img/image-height im) 1)
+                          (fx= (u8-vec-ref bs 0) 255) (fx= (u8-vec-ref bs 1) 0)
+                          (fx= (u8-vec-ref bs 2) 128) (fx= (u8-vec-ref bs 3) 255))))))
+         ;; 2x2 RLE8 with delta (1,1) placing palette[1]=red at bottom-up (1,1) -> display row 0, col 1
+         (pal2 (cat (u32le 0) (u32le 16711680)))
+         (r8-delta (cat (u8 0) (u8 2) (u8 1) (u8 1) (u8 1) (u8 1) (u8 0) (u8 1)))
+         (b-r8 (mk-bmp-v3 2 2 1 8 1 0 2 pal2 r8-delta))
+         (ok-r8 (match (bmp/bmp-decode b-r8)
+                  ((res/Err _) nil)
+                  ((res/Ok im)
+                   (let ((bs (img/image-bytes im)))
+                     (and (fx= (u8-vec-ref bs 0) 0) (fx= (u8-vec-ref bs 4) 255)
+                          (fx= (u8-vec-ref bs 5) 0) (fx= (u8-vec-ref bs 7) 255))))))
+         ;; 3x1 top-down BGR24 with 3-byte row padding (stride 12)
+         (b-24td (mk-bmp-v3 3 4294967295 1 24 0 0 0 ""
+                            (cat (u8 10) (u8 20) (u8 30) (u8 40) (u8 50) (u8 60)
+                                 (u8 70) (u8 80) (u8 90) (u8 0) (u8 0) (u8 0))))
+         (ok-24 (match (bmp/bmp-decode b-24td)
+                  ((res/Err _) nil)
+                  ((res/Ok im)
+                   (let ((bs (img/image-bytes im)))
+                     (and (fx= (u8-vec-ref bs 0) 30) (fx= (u8-vec-ref bs 1) 20) (fx= (u8-vec-ref bs 2) 10)
+                          (fx= (u8-vec-ref bs 8) 90) (fx= (u8-vec-ref bs 9) 80) (fx= (u8-vec-ref bs 10) 70)))))))
+    (chk (and ok-10 ok-r8 ok-24) "bmp-valid-roundtrips" errs)))
+
+;; Wraps raw LZW bytes into GIF sub-blocks (splitting into <= 255-byte chunks) terminated by 0x00.
+(def- gif-subblocks ((raw str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str (strbuf-push-byte! sb 0))
+    (let* ((rem (fx- n i))
+           (k (if (fx< rem 255) rem 255)))
+      (gif-subblocks raw (fx+ i k) n (strbuf-push-str! (strbuf-push-byte! sb k) (sub raw i (fx+ i k)))))))
+
+;; Builds a minimal valid GIF89a with a 4-color GCT, optional GCE, and one image descriptor.
+(def- mk-gif-one ((sw i64) (sh i64) (left i64) (top i64) (fw i64) (fh i64)
+                  (iflags i64) (min-bits i64) (lzw-blocks str) (gce str)) -> str
+  (let* ((gct (cat (u8 255) (u8 0) (u8 0)
+                   (u8 0) (u8 255) (u8 0)
+                   (u8 0) (u8 0) (u8 255)
+                   (u8 255) (u8 255) (u8 255)))
+         ;; GCT flag=1, color-res=1, sort=0, size=1 (4 colors) -> 0x91 = 145
+         (hdr (cat "GIF89a" (u16le sw) (u16le sh) (u8 145) (u8 0) (u8 0) gct))
+         (img (cat (u8 44) (u16le left) (u16le top) (u16le fw) (u16le fh) (u8 iflags)
+                   (u8 min-bits) lzw-blocks)))
+    (cat hdr gce img (u8 59))))
+
+;; Tests adversarial malformed GIF headers, out-of-bounds rects, bad LZW parameters/codes, and corrupt extensions.
+(def- test-malformed-gif ((errs (list str))) -> (list str)
+  (let* ((lim (ic/codec-default-limits))
+         (ok-lzw (gif-subblocks (lzw/lzw-encode (u8-vec-make 4 0) 2) 0 (len (lzw/lzw-encode (u8-vec-make 4 0) 2)) (strbuf-new 32)))
+         (g-bad-magic "GIF88a\x01\x00\x01\x00\x00\x00\x00;")
+         (g-zero-w (mk-gif-one 0 2 0 0 1 1 0 2 ok-lzw ""))
+         (g-zero-h (mk-gif-one 2 0 0 0 1 1 0 2 ok-lzw ""))
+         (g-rect-x (mk-gif-one 4 4 3 0 2 2 0 2 ok-lzw ""))
+         (g-rect-y (mk-gif-one 4 4 0 3 2 2 0 2 ok-lzw ""))
+         (g-rect-0 (mk-gif-one 4 4 0 0 0 2 0 2 ok-lzw ""))
+         (g-mb-0 (mk-gif-one 2 2 0 0 2 2 0 0 ok-lzw ""))
+         (g-mb-1 (mk-gif-one 2 2 0 0 2 2 0 1 ok-lzw ""))
+         (g-mb-9 (mk-gif-one 2 2 0 0 2 2 0 9 ok-lzw ""))
+         (g-mb-255 (mk-gif-one 2 2 0 0 2 2 0 255 ok-lzw ""))
+         ;; Corrupt LZW: min-bits=2 (clear=4, eoi=5, next=6). First code=6 (KwKwK with prev=-1): bits 110_100 = 0x34?
+         ;; Low-bit-first: code0=4 (clear, 3 bits: 100), code1=6 (next, 3 bits: 110), code2=5 (eoi, 3 bits: 101) -> 0b101_110_100 -> 0xB4, 0x01
+         (g-lzw-kwkwk (mk-gif-one 2 2 0 0 2 2 0 2 (cat (u8 2) (u8 180) (u8 1) (u8 0)) ""))
+         ;; Corrupt LZW: code0=7 (> next=6) -> 0b101_111_100 -> 0xBC, 0x01
+         (g-lzw-oob (mk-gif-one 2 2 0 0 2 2 0 2 (cat (u8 2) (u8 188) (u8 1) (u8 0)) ""))
+         ;; Truncated sub-block: claims 10 bytes but only 2 remain
+         (g-sub-trunc (mk-gif-one 2 2 0 0 2 2 0 2 (cat (u8 10) (u8 0) (u8 0)) ""))
+         ;; Invalid GCE: block size 5 instead of 4
+         (g-bad-gce (mk-gif-one 2 2 0 0 2 2 0 2 ok-lzw (cat (u8 33) (u8 249) (u8 5) (u8 0) (u8 0) (u8 0) (u8 0) (u8 0))))
+         ;; Missing both GCT and LCT
+         (g-nopal (cat "GIF89a" (u16le 2) (u16le 2) (u8 0) (u8 0) (u8 0)
+                       (u8 44) (u16le 0) (u16le 0) (u16le 2) (u16le 2) (u8 0) (u8 2) ok-lzw (u8 59)))
+         ;; Out-of-range palette index: 4-color palette, min-bits=3 (clear=8), emits literal index 5
+         (raw-oob (lzw/lzw-encode (u8-vec-make 4 5) 3))
+         (g-pal-oob (mk-gif-one 2 2 0 0 2 2 0 3 (gif-subblocks raw-oob 0 (len raw-oob) (strbuf-new 32)) ""))
+         (e1 (chk (and (is-err? (gif/gif-decode g-bad-magic))
+                       (is-err? (gif/gif-decode g-zero-w))
+                       (is-err? (gif/gif-decode g-zero-h))
+                       (is-err? (gif/gif-decode g-rect-x))
+                       (is-err? (gif/gif-decode g-rect-y))
+                       (is-err? (gif/gif-decode g-rect-0))
+                       (is-err? (gif/gif-decode g-nopal)))
+                  "gif-malformed-geom" errs))
+         (e2 (chk (and (is-err? (gif/gif-decode g-mb-0))
+                       (is-err? (gif/gif-decode g-mb-1))
+                       (is-err? (gif/gif-decode g-mb-9))
+                       (is-err? (gif/gif-decode g-mb-255))
+                       (is-err? (gif/gif-decode-frames g-mb-9))
+                       (is-err? (gif/gif-decode g-lzw-kwkwk))
+                       (is-err? (gif/gif-decode g-lzw-oob))
+                       (is-err? (gif/gif-decode g-sub-trunc))
+                       (is-err? (gif/gif-decode g-bad-gce))
+                       (is-err? (gif/gif-decode g-pal-oob))
+                       (is-err? (gif/gif-decode-opts-checked (mk-gif-one 2 2 0 0 2 2 0 2 ok-lzw "") lim 0)))
+                  "gif-malformed-lzw-ext" e1)))
+    e2))
+
+;; Reorders a row-major fh x fw pixel index table into GIF89a four-pass interlaced row order.
+(def- interlace-order-loop ((src u8-vec) (fw i64) (fh i64) (pass i64) (y i64) (dst !u8-vec) (di i64)) -> u8-vec
+  (cond
+    ((fx>= pass 4) dst)
+    ((fx>= y fh)
+     (let ((np (fx+ pass 1)))
+       (interlace-order-loop src fw fh np (if (fx< np 4) (gg/gif-interlace-start np) 0) dst di)))
+    (t (interlace-order-loop src fw fh pass (fx+ y (gg/gif-interlace-step pass))
+                             (u8-vec-copy dst di src (fx* y fw) fw) (fx+ di fw)))))
+
+;; Builds a deterministic test pattern of fw * fh indices in 0..3.
+(def- fill-pattern ((v !u8-vec) (i i64) (n i64)) -> u8-vec
+  (if (fx>= i n) v (fill-pattern (u8-vec-set v i (fxand (fx+ (fx* i 3) 1) 3)) (fx+ i 1) n)))
+
+;; Verifies interlaced GIF decoding matches non-interlaced decoding byte-for-byte across heights 1..17.
+(def- check-interlace-decode ((fh i64) (max-fh i64) (errs (list str))) -> (list str)
+  (if (fx> fh max-fh)
+    errs
+    (let* ((fw 5)
+           (n (fx* fw fh))
+           (plain (fill-pattern (u8-vec-make n 0) 0 n))
+           (il (interlace-order-loop plain fw fh 0 0 (u8-vec-make n 0) 0))
+           (ep (lzw/lzw-encode plain 2))
+           (ei (lzw/lzw-encode il 2))
+           (gp (mk-gif-one 7 (fx+ fh 2) 1 1 fw fh 0 2 (gif-subblocks ep 0 (len ep) (strbuf-new 64)) ""))
+           (gi (mk-gif-one 7 (fx+ fh 2) 1 1 fw fh 64 2 (gif-subblocks ei 0 (len ei) (strbuf-new 64)) ""))
+           (ok (match (gif/gif-decode gp)
+                 ((res/Err _) nil)
+                 ((res/Ok im1)
+                  (match (gif/gif-decode gi)
+                    ((res/Err _) nil)
+                    ((res/Ok im2) (img/image-equal? im1 im2)))))))
+      (check-interlace-decode (fx+ fh 1) max-fh (chk ok (cat "gif-interlace-dec-" (str fh)) errs)))))
+
+;; Tests valid GIF features: interlacing heights 1..17, out-of-palette transparent index, and 12-bit full LZW dictionary.
+(def- test-valid-gif ((errs (list str))) -> (list str)
+  (let* ((e0 (check-interlace-decode 1 17 errs))
+         ;; Out-of-palette transparent index (pn=4, trans=200, min-bits=8)
+         (px4 (u8-vec-set (u8-vec-set (u8-vec-make 4 0) 1 200) 2 1))
+         (enc-t (lzw/lzw-encode px4 8))
+         (gce-t (cat (u8 33) (u8 249) (u8 4) (u8 1) (u16le 10) (u8 200) (u8 0)))
+         (g-trans (mk-gif-one 2 2 0 0 2 2 0 8 (gif-subblocks enc-t 0 (len enc-t) (strbuf-new 64)) gce-t))
+         (ok-t (match (gif/gif-decode g-trans)
+                 ((res/Err _) nil)
+                 ((res/Ok im)
+                  (let ((bs (img/image-bytes im)))
+                    (and (fx= (u8-vec-ref bs 0) 255) (fx= (u8-vec-ref bs 3) 255)
+                         (fx= (u8-vec-ref bs 4) 255) (fx= (u8-vec-ref bs 7) 255)
+                         (fx= (u8-vec-ref bs 8) 0) (fx= (u8-vec-ref bs 9) 255))))))
+         ;; 12-bit full-dictionary LZW stress (128x64 = 8192 pixels -> exceeds 4096 dict entries and triggers clear/reset)
+         (big-px (fill-pattern (u8-vec-make 8192 0) 0 8192))
+         (big-enc (lzw/lzw-encode big-px 2))
+         (g-big (mk-gif-one 128 64 0 0 128 64 0 2 (gif-subblocks big-enc 0 (len big-enc) (strbuf-new 4096)) ""))
+         (ok-big (match (gif/gif-decode-opts-checked g-big (ic/codec-default-limits) 1)
+                   ((res/Err _) nil)
+                   ((res/Ok im) (and (fx= (img/image-width im) 128) (fx= (img/image-height im) 64))))))
+    (chk (and ok-t ok-big) "gif-valid-trans-and-lzw12" e0)))
+
+;; Deterministic xorshift-like PRNG step in 61-bit fixnum space.
+(def- prng-next ((st i64)) -> i64
+  (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+
+;; Mutates a seed byte string by truncating, flipping 1..4 bytes, or splicing a short prefix.
+(def- mutate-bytes ((seed str) (st i64)) -> str
+  (let* ((n (len seed))
+         (s1 (prng-next st))
+         (op (fxand s1 3)))
+    (cond
+      ((fx= n 0) seed)
+      ((fx= op 0)
+       (let ((cut (fxmod (prng-next s1) n)))
+         (sub seed 0 cut)))
+      (t
+       (let* ((idx (fxmod (prng-next s1) n))
+              (s2 (prng-next (prng-next s1)))
+              (b (fxand s2 255))
+              (idx2 (fxmod (prng-next s2) n))
+              (b2 (fxand (fxshr s2 8) 255))
+              (m1 (cat (sub seed 0 idx) (u8 b) (sub seed (fx+ idx 1) n))))
+         (if (fx= op 1)
+           m1
+           (cat (sub m1 0 idx2) (u8 b2) (sub m1 (fx+ idx2 1) n))))))))
+
+;; Runs n deterministic byte-mutation fuzz iterations on GIF or BMP seeds under tight limits, returning ok count.
+(def- fuzz-codec ((is-gif bool) (seeds (vec str)) (lim ic/CodecLimits) (st i64) (i i64) (n i64) (oks i64)) -> i64
+  (if (fx>= i n)
+    oks
+    (let* ((ns (prng-next st))
+           (seed (at seeds (fxmod ns (len seeds))))
+           (mut (mutate-bytes seed (prng-next ns)))
+           (ok (if is-gif
+                 (is-ok? (gif/gif-decode-frames-opts mut lim))
+                 (is-ok? (bmp/bmp-decode-opts mut lim)))))
+      (fuzz-codec is-gif seeds lim (prng-next ns) (fx+ i 1) n (if ok (fx+ oks 1) oks)))))
+
+;; Runs 2,000 GIF + 2,000 BMP adversarial mutation fuzz inputs with tight limits and verifies zero crashes.
+(def- test-adversarial-fuzz ((errs (list str))) -> (list str)
+  (let* ((lim (ic/codec-limits 256 256 16384 65536 65536 16 1024))
+         (e1 (lzw/lzw-encode (fill-pattern (u8-vec-make 16 0) 0 16) 2))
+         (g1 (mk-gif-one 4 4 0 0 4 4 0 2 (gif-subblocks e1 0 (len e1) (strbuf-new 64)) ""))
+         (g2 (mk-gif-one 4 4 0 0 4 4 64 2 (gif-subblocks e1 0 (len e1) (strbuf-new 64))
+                         (cat (u8 33) (u8 249) (u8 4) (u8 9) (u16le 5) (u8 0) (u8 0))))
+         (pal2 (cat (u32le 255) (u32le 16711680)))
+         (b1 (mk-bmp-v3 3 2 1 24 0 0 0 "" (rep-byte 24 42 (strbuf-new 24))))
+         (b2 (mk-bmp-v3 2 2 1 8 1 0 2 pal2 (cat (u8 2) (u8 0) (u8 0) (u8 0) (u8 2) (u8 1) (u8 0) (u8 1))))
+         (b3 (mk-bmp-v3 2 1 1 16 3 0 0 (cat (u32le 63488) (u32le 2016) (u32le 31)) (u32le 4160815135)))
+         (gif-oks (fuzz-codec t (vec g1 g2) lim 20261217 0 2000 0))
+         (bmp-oks (fuzz-codec nil (vec b1 b2 b3) lim 20261218 0 2000 0)))
+    (chk (and (fx>= gif-oks 0) (fx< gif-oks 2000) (fx>= bmp-oks 0) (fx< bmp-oks 2000))
+         "gif-bmp-fuzz-bounds" errs)))
+
+;; Entrypoint executing all GIF & BMP geometry, hardening, round-trip, and 4,000-mutant fuzz checks.
+(def main () -> str
+  (let* ((e0 (test-gif-geom nil))
+         (e1 (test-bmp-geom e0))
+         (e2 (test-malformed-bmp e1))
+         (e3 (test-valid-bmp e2))
+         (e4 (test-malformed-gif e3))
+         (e5 (test-valid-gif e4))
+         (e6 (test-adversarial-fuzz e5)))
+    (if (null e6)
+      "MEDIA_GIF_BMP_HARDENING_OK"
+      (cat "FAIL: " (car (reverse e6))))))
