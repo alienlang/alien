@@ -1,0 +1,20 @@
+;; regress: modes=o1,o2,gc64k
+;; Fold memoization keys must include canonicalized `rprefs` effect-tp refs on let-bound poly schemes.
+(struct Router (h (fn (i64) i64 !pure)))
+
+;; Sound polymorphic identity function.
+(def (gid a) ((x a)) -> a x)
+
+;; Unsound polymorphic helper returning untyped `y` as `a`, caught on effect-bearing instantiation.
+(def (sneak a) ((x a) y) -> a y)
+
+;; Runs two identical map-fold ASTs over `(f r)` where `f` first calls `gid` then `sneak` with matching fn shape.
+(def bad ((m (map sym i64)) (r Router) u) -> i64
+  (let ((_a (let ((f (lambda (x) (gid x))))
+              (map-fold (lambda (a k v) (let ((_z (f r))) (cons v a))) nil m)))
+        (_b (let ((f (lambda (x) (sneak x u))))
+              (map-fold (lambda (a k v) (let ((_z (f r))) (cons v a))) nil m))))
+    0))
+
+;; Entry point.
+(def main () -> i64 0)

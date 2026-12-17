@@ -1,0 +1,330 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; List-building map-fold/pfold widen to proper list types accepted by car/cdr, and depth-8 nested fold towers stay fast.
+
+;; Default-mode map-fold list accumulator narrowed by pairp and accessed with car.
+(def run-car ((m (map sym i64))) -> i64
+  (let ((r (map-fold (lambda (a k v) (cons v a)) nil m)))
+    (if (pairp r) (fx+ 1 (car r)) 0)))
+
+;; Default-mode map-fold list accumulator accessed with both car and (car (cdr r)).
+(def run-both ((m (map sym i64))) -> i64
+  (let ((r (map-fold (lambda (a k v) (cons v a)) nil m)))
+    (if (pairp r) (fx+ (car r) (car (cdr r))) 0)))
+
+;; Pair-seeded list-building pfold accessed directly with car and (car (cdr r)).
+(def run-pfold ((xs (vec i64))) -> i64 (!actors)
+  (let ((r (pfold (lambda (x) x) (lambda (a b) (cons b a)) (cons 10 nil) xs)))
+    (fx+ (car r) (car (cdr r)))))
+
+;; Depth-8 nested map-fold (cons v a) tower verifying shared fold fuel bounds compile time linearly.
+(def run-tower ((m (map sym i64)))
+  (map-fold
+    (lambda (a1 k1 v1)
+      (cons
+        (map-fold
+          (lambda (a2 k2 v2)
+            (cons
+              (map-fold
+                (lambda (a3 k3 v3)
+                  (cons
+                    (map-fold
+                      (lambda (a4 k4 v4)
+                        (cons
+                          (map-fold
+                            (lambda (a5 k5 v5)
+                              (cons
+                                (map-fold
+                                  (lambda (a6 k6 v6)
+                                    (cons
+                                      (map-fold
+                                        (lambda (a7 k7 v7)
+                                          (cons
+                                            (map-fold (lambda (a8 k8 v8) (cons v8 a8)) nil m)
+                                            a7))
+                                        nil m)
+                                      a6))
+                                  nil m)
+                                a5))
+                            nil m)
+                          a4))
+                      nil m)
+                    a3))
+                nil m)
+              a2))
+          nil m)
+        a1))
+    nil m))
+
+;; Depth-12 nested map-fold (cons v acc) tower with reused parameter names verifying O(D) fold memoization.
+(def run-tower-12 ((m (map sym i64)))
+  (map-fold
+    (lambda (acc k v)
+      (cons
+        (map-fold
+          (lambda (acc k v)
+            (cons
+              (map-fold
+                (lambda (acc k v)
+                  (cons
+                    (map-fold
+                      (lambda (acc k v)
+                        (cons
+                          (map-fold
+                            (lambda (acc k v)
+                              (cons
+                                (map-fold
+                                  (lambda (acc k v)
+                                    (cons
+                                      (map-fold
+                                        (lambda (acc k v)
+                                          (cons
+                                            (map-fold
+                                              (lambda (acc k v)
+                                                (cons
+                                                  (map-fold
+                                                    (lambda (acc k v)
+                                                      (cons
+                                                        (map-fold
+                                                          (lambda (acc k v)
+                                                            (cons
+                                                              (map-fold
+                                                                (lambda (acc k v)
+                                                                  (cons
+                                                                    (map-fold (lambda (acc k v) (cons v acc)) nil m)
+                                                                    acc))
+                                                                nil m)
+                                                              acc))
+                                                          nil m)
+                                                        acc))
+                                                    nil m)
+                                                  acc))
+                                              nil m)
+                                            acc))
+                                        nil m)
+                                      acc))
+                                  nil m)
+                                acc))
+                            nil m)
+                          acc))
+                      nil m)
+                    acc))
+                nil m)
+              acc))
+          nil m)
+        acc))
+    nil m))
+
+;; Generic depth-12 map-fold tower verifying bottom-flag probing keeps fold memoization active (Route 1).
+(def (run-gen-tower-12 a) ((m (map sym i64)) (d a)) -> a
+  (let ((_t (map-fold
+              (lambda (a1 k1 v1)
+                (cons
+                  (map-fold
+                    (lambda (a2 k2 v2)
+                      (cons
+                        (map-fold
+                          (lambda (a3 k3 v3)
+                            (cons
+                              (map-fold
+                                (lambda (a4 k4 v4)
+                                  (cons
+                                    (map-fold
+                                      (lambda (a5 k5 v5)
+                                        (cons
+                                          (map-fold
+                                            (lambda (a6 k6 v6)
+                                              (cons
+                                                (map-fold
+                                                  (lambda (a7 k7 v7)
+                                                    (cons
+                                                      (map-fold
+                                                        (lambda (a8 k8 v8)
+                                                          (cons
+                                                            (map-fold
+                                                              (lambda (a9 k9 v9)
+                                                                (cons
+                                                                  (map-fold
+                                                                    (lambda (a10 k10 v10)
+                                                                      (cons
+                                                                        (map-fold
+                                                                          (lambda (a11 k11 v11)
+                                                                            (cons
+                                                                              (map-fold (lambda (a12 k12 v12) (cons v12 a12)) nil m)
+                                                                              a11))
+                                                                          nil m)
+                                                                        a10))
+                                                                    nil m)
+                                                                  a9))
+                                                              nil m)
+                                                            a8))
+                                                        nil m)
+                                                      a7))
+                                                  nil m)
+                                                a6))
+                                            nil m)
+                                          a5))
+                                      nil m)
+                                    a4))
+                                nil m)
+                              a3))
+                          nil m)
+                        a2))
+                    nil m)
+                  a1))
+              nil m)))
+    d))
+
+;; Depth-10 map-fold tower with a free let-bound polymorphic lambda verifying O(D) poly-scheme memoization (Route 2).
+(def run-poly-tower-10 ((m (map sym i64)))
+  (let ((id (lambda (x) x)))
+    (map-fold
+      (lambda (a1 k1 v1)
+        (cons
+          (map-fold
+            (lambda (a2 k2 v2)
+              (cons
+                (map-fold
+                  (lambda (a3 k3 v3)
+                    (cons
+                      (map-fold
+                        (lambda (a4 k4 v4)
+                          (cons
+                            (map-fold
+                              (lambda (a5 k5 v5)
+                                (cons
+                                  (map-fold
+                                    (lambda (a6 k6 v6)
+                                      (cons
+                                        (map-fold
+                                          (lambda (a7 k7 v7)
+                                            (cons
+                                              (map-fold
+                                                (lambda (a8 k8 v8)
+                                                  (cons
+                                                    (map-fold
+                                                      (lambda (a9 k9 v9)
+                                                        (cons
+                                                          (map-fold (lambda (a10 k10 v10) (cons (id v10) a10)) nil m)
+                                                          a9))
+                                                      nil m)
+                                                    a8))
+                                                nil m)
+                                              a7))
+                                          nil m)
+                                        a6))
+                                    nil m)
+                                  a5))
+                              nil m)
+                            a4))
+                        nil m)
+                      a3))
+                  nil m)
+                a2))
+            nil m)
+          a1))
+      nil m)))
+
+;; Wrapper struct used to pin right-hand fold-union subtyping in `xa_comp_types_unify`.
+(struct (WrapU a) (v a))
+
+;; Generic same-type helper forcing right-hand union subtyping when `x` carries a fold union.
+(def- (same-u a) ((x a) (y a)) -> a x)
+
+;; Depth-8 generic map-fold tower over `(map sym a)` pinning bottom-probed fold memoization in `< 1 s`.
+(def (run-gen-elem-tower-8 a) ((m (map sym a)))
+  (map-fold
+    (lambda (a1 k1 v1)
+      (cons
+        (map-fold
+          (lambda (a2 k2 v2)
+            (cons
+              (map-fold
+                (lambda (a3 k3 v3)
+                  (cons
+                    (map-fold
+                      (lambda (a4 k4 v4)
+                        (cons
+                          (map-fold
+                            (lambda (a5 k5 v5)
+                              (cons
+                                (map-fold
+                                  (lambda (a6 k6 v6)
+                                    (cons
+                                      (map-fold
+                                        (lambda (a7 k7 v7)
+                                          (cons
+                                            (map-fold (lambda (a8 k8 v8) (cons v8 a8)) nil m)
+                                            a7))
+                                        nil m)
+                                      a6))
+                                  nil m)
+                                a5))
+                            nil m)
+                          a4))
+                      nil m)
+                    a3))
+                nil m)
+              a2))
+          nil m)
+        a1))
+    nil m))
+
+;; Pins right-hand `"u"` subtyping for concrete values, `(map (WrapU i64) i64)`, and `nil`.
+(def- run-union-sub ((m (map sym i64)) (mm (map (WrapU i64) i64))) -> i64
+  (let* ((u1 (map-fold (lambda (acc k v) (make-WrapU 1)) 0 m))
+         (_ok1 (same-u u1 (make-WrapU 1)))
+         (u2 (map-fold (lambda (acc k v) (put acc (make-WrapU v) v)) mm m))
+         (_ok2 (same-u u2 mm))
+         (u3 (map-fold (lambda (acc k v) (if (> v 0) (cons v nil) nil)) 0 m))
+         (_ok3 (same-u u3 nil)))
+    1))
+
+;; Pins closed-union pair/list classification in `xa-gtyp-non-pair-loop` so `car`/`cdr` accept all-list/pair unions.
+(def- run-or-pair ((xs (or (list i64) (list str))) (ps (or (pair i64 i64) (pair str str)))) -> i64
+  (if (and (null (cdr xs)) (not (null (car ps)))) 1 0))
+
+;; Pins non-escaping UV handling when pfold receives a non-lambda callback parameter `h` with a diverging collection.
+(def- run-pfold-bot-cb ((c bool)) -> i64 (!actors)
+  (let ((f (lambda (h) (progn (if c (pfold h (lambda (a b) a) 0 (error "b")) 0) (funcall h 5)))))
+    (f (lambda (x) x))))
+
+;; Pins non-mutated `ub` when an inline pfold worker lambda calls an outer callback parameter `h` on a bottom element.
+(def- run-pfold-bot-wrap ((c bool)) -> i64 (!actors)
+  (let ((f (lambda (h) (progn (if c (pfold (lambda (x) (funcall h x)) (lambda (a b) a) 0 (error "b")) 0) (funcall h 5)))))
+    (f (lambda (x) x))))
+
+;; Pins non-escaping UV handling when map-fold receives a non-lambda callback parameter `h` with a diverging map.
+(def- run-map-fold-bot-cb ((c bool)) -> i64
+  (let ((f (lambda (h) (progn (if c (map-fold h 0 (error "b")) 0) h))))
+    (funcall (f (lambda (a k v) (+ a v))) 0 ':a 5)))
+
+;; Pins `eb` lambda gating when pfold has an inline worker lambda and a non-lambda reducer parameter `r` over bottom.
+(def- run-pfold-bot-red ((c bool)) -> i64 (!actors)
+  (let ((f (lambda (r) (progn (if c (pfold (lambda (x) x) r 0 (error "b")) 0) (funcall r 5 6)))))
+    (f (lambda (a b) (+ a b)))))
+
+;; Entry point returning deterministic sum across car, (car (cdr r)), pfold, union subtyping, and memoized towers.
+(def main () -> i64 (!actors)
+  (let* ((m1 (map ':a 2))
+         (m2 (map ':a 1 ':b 2))
+         (r1 (run-car m1))
+         (r2 (run-both m2))
+         (r3 (run-pfold (vec 5)))
+         (tw (run-tower m1))
+         (tw12 (run-tower-12 m1))
+         (gtw12 (run-gen-tower-12 m1 1))
+         (ptw10 (run-poly-tower-10 m1))
+         (getw8 (run-gen-elem-tower-8 m1))
+         (usub (run-union-sub m1 (put (map) (make-WrapU 1) 1)))
+         (orp (run-or-pair (cons 1 nil) (cons 1 2)))
+         (bcb
+           (fx+ (run-pfold-bot-cb nil)
+             (fx+ (run-pfold-bot-wrap nil) (fx+ (run-map-fold-bot-cb nil) (run-pfold-bot-red nil))))))
+    (fx+ r1
+      (fx+ r2
+        (fx+ r3
+          (fx+ (if (pairp tw) 1 0)
+            (fx+ (if (pairp tw12) 1 0)
+              (fx+ gtw12
+                (fx+ (if (pairp ptw10) 1 0)
+                  (fx+ (if (pairp getw8) 1 0) (fx+ usub (fx+ orp bcb))))))))))))
