@@ -333,8 +333,9 @@
          (or (not (xa-sb-get-val nm locals)) (xa-sb-has-p nm exports))
          (not (xa-air-l-cw-hook-name-p nm))
          (or (xa-air-l-dual-f64-p (nth 6 d)) (and (equal (nth 2 d) 1) (pairp rg) (null (cdr rg)) (equal (car rg) "f64"))
-             (and (xa-cmod-o2-p cmod) (not (xa-cmod-opt-size-p cmod))
-                  (xa-air-l-dual-tvec-p (nth 6 d) 0 nil) (not (xa-air-l-dual-self-rec-p nm (list (nth 4 d))))))
+             (and (xa-cmod-o2-p cmod) (not (xa-cmod-opt-size-p cmod)) (not (xa-cmod-out-obj-p cmod))
+                  (xa-air-l-dual-tvec-p (nth 6 d) 0 nil)
+                  (xa-air-l-dual-tvec-ok-p nm (if (pairp (nth 4 d)) (nth 4 d) nil) 0 nil)))
          (xa-air-l-dual-names-p (nth 9 d) (xa-list-len (nth 1 d)))
          (not (xa-sb-has-p (xa-air-l-dual-wname nm) fn-sigs))
          (not (xa-sb-has-p (xa-air-l-dual-wname nm)
@@ -398,7 +399,7 @@
     (t (xa-air-l-dual-patterns-op-p (cdr cls)))))
 
 ;; True when a guard list holds an `f64` scalar guard.
-(def- xa-air-l-dual-f64-p (gs)
+(def xa-air-l-dual-f64-p (gs)
   (cond
     ((not (pairp gs)) nil)
     ((equal (car gs) "f64") t)
@@ -546,22 +547,23 @@
          (dset0 (if (null cands0) dset (del dset "__w13b_cw__")))
          (ctx (car sr))
          (esc (vec-ref ctx 3))
-         (rel (xa-air-l-dual-relevant defs (map-keys dset0)))
-         (sh (xa-air-l-dual-shared-set rel))
-         (tr (xa-air-l-dual-tail-reach (map-keys dset0) (xa-air-l-dual-tail-callees rel fn-sigs (map)) (map)))
+         (fdset (xa-air-l-dual-f64-dset defs dset0 (map)))
          (eu (xa-air-l-dual-filter (map-keys dset0) esc nil esc))
          (live (xa-air-l-dual-filter (map-keys dset0) (vec-ref ctx 12) t (map)))
-         (outer (xa-air-l-dual-filter (map-keys (xa-air-l-dual-filter (map-keys dset0) (vec-ref ctx 12) nil (map))) esc nil
-                  (map)))
-         (fs0 (xa-air-l-rcc-apply defs
-                (xa-air-l-dual-ctx ctx (xa-air-l-dual-filter (map-keys eu) live nil (map))
-                  (xa-air-l-dual-filter (map-keys tr) sh t
-                    (xa-air-l-dual-filter (map-keys live) sh t (xa-air-l-dual-filter (map-keys esc) live t (map))))
-                  (xa-air-l-dual-filter (map-keys outer) sh nil (map)))
-                (xa-air-l-dual-fp-cap cmod) fn-sigs))
+         (rcc-ctx (if (fx= (map-len fdset) 0) (xa-air-l-dual-ctx ctx eu (map) (map))
+                    (let* ((rel (xa-air-l-dual-relevant defs (map-keys fdset)))
+                           (sh (xa-air-l-dual-shared-set rel))
+                           (tr (xa-air-l-dual-tail-reach (map-keys fdset) (xa-air-l-dual-tail-callees rel fn-sigs (map)) (map)))
+                           (f-live (xa-air-l-dual-filter (map-keys fdset) (vec-ref ctx 12) t (map)))
+                           (f-outer (xa-air-l-dual-filter (map-keys (xa-air-l-dual-filter (map-keys fdset) (vec-ref ctx 12) nil (map))) esc nil (map))))
+                      (xa-air-l-dual-ctx ctx (xa-air-l-dual-filter (map-keys eu) f-live nil (map))
+                        (xa-air-l-dual-filter (map-keys tr) sh t
+                          (xa-air-l-dual-filter (map-keys f-live) sh t (xa-air-l-dual-filter (map-keys esc) f-live t (map))))
+                        (xa-air-l-dual-filter (map-keys f-outer) sh nil (map))))))
+         (fs0 (xa-air-l-rcc-apply defs rcc-ctx (xa-air-l-dual-fp-cap cmod) fn-sigs))
          (fs (xa-air-l-dual-demote-t2-tails defs fs0 (xa-air-l-dual-t1-cap cmod)))
          (duals (xa-air-l-dual-chosen (map-keys live) fs ctx
-                  (if (and (xa-cmod-o2-p cmod) (not (xa-cmod-opt-size-p cmod))) (xa-air-l-dual-guards-map defs (map)) nil)
+                  (if (and (xa-cmod-o2-p cmod) (not (xa-cmod-opt-size-p cmod)) (not (xa-cmod-out-obj-p cmod))) (xa-air-l-dual-guards-map defs (map)) nil)
                   cmod (map)))
          (wctx (xa-air-l-dual-ctx ctx (xa-air-l-dual-filter (map-keys eu) duals nil (map)) (map) (map)))
          (rdefs (xa-cwh-apply-defs (xa-air-l-cw-rewrite-defs defs wctx (cdr sr) cmod tfn nil) sqs (vec-ref ctx 10) nil))

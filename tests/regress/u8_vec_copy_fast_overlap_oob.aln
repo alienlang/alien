@@ -161,9 +161,25 @@
          (time-ok (and (>= w0 0) (>= t0 0) (>= t1 t0))))
     (and direct-ok bad-v bad-k bad-d sw-ok time-ok)))
 
+;; Sweep all 32 `dst` alignment residues (`0..31`) on a single copy length to cover 32B AVX2 alignment edges.
+(def- test-nonov-res-one ((cnt i64) (d i64)) -> bool
+  (cond
+    ((fx>= d 32) t)
+    ((test-nonov-one d (fxand (fx+ d 5) 31) cnt)
+     (test-nonov-res-one cnt (fx+ d 1)))
+    (t nil)))
+
+;; Sweep all 32 destination alignment residues across critical AVX2/AVX-512 copy boundary lengths.
+(def- test-nonov-residues ((xs (list i64))) -> bool
+  (cond
+    ((null xs) t)
+    ((test-nonov-res-one (car xs) 0) (test-nonov-residues (cdr xs)))
+    (t nil)))
+
 ;; Run all u8-vec-copy, arena/GC, shrink-wrap, dual-entry, and sys-time-ns regression checks.
 (def main () -> i64 (!try !io !actors)
-  (let ((ok1 (test-nonov-sizes '(0 1 2 3 4 5 7 8 9 15 16 17 31 32 33 47 48 63 64 65 96 127 128 129 192 255 256 257 384 511 512 513 575 576 577 1023 1024 1220 1537)))
+  (let ((ok1 (and (test-nonov-sizes '(0 1 2 3 4 5 7 8 9 15 16 17 31 32 33 47 48 63 64 65 96 127 128 129 192 255 256 257 287 288 289 384 511 512 513 575 576 577 1023 1024 1220 1537))
+                  (test-nonov-residues '(65 128 129 256 257 287 288 289 513))))
         (ok2 (test-ov-sizes '(0 1 2 4 8 16 32 64 65 128 192 255 256 257 384 512 513 1024 1220)))
         (ok3 (test-zero-and-oob))
         (ok4 (test-arena-and-gc))

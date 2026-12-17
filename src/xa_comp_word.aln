@@ -1276,11 +1276,39 @@
 (def xa-air-l-dual-guards-map (defs acc)
   (if (null defs) acc (xa-air-l-dual-guards-map (cdr defs) (if (stringp (nth 0 (car defs))) (xa-sb-put (nth 0 (car defs)) (nth 6 (car defs)) acc) acc))))
 
-;; True when AST worklist `stk` contains a direct call to `nm` (self-recursive loops keep their single checked entry).
-(def xa-air-l-dual-self-rec-p (nm stk)
-  (cond ((null stk) nil) ((not (pairp (car stk))) (xa-air-l-dual-self-rec-p nm (cdr stk)))
-        ((and (symbolp (car (car stk))) (equal (symbol-to-string (car (car stk))) nm)) t)
-        (t (xa-air-l-dual-self-rec-p nm (xa-append-fast (car stk) (cdr stk))))))
+;; Prepend up to `lim` pair elements of list `xs` onto worklist `stk`, returning `'over` if more than `lim` pairs exist.
+(def- xa-air-l-dual-push-pairs (xs stk lim)
+  (cond
+    ((not (pairp xs)) stk)
+    ((pairp (car xs)) (if (fx<= lim 0) 'over (xa-air-l-dual-push-pairs (cdr xs) (cons (car xs) stk) (fx- lim 1))))
+    (t (xa-air-l-dual-push-pairs (cdr xs) stk lim))))
+
+;; Single-pass linear gate (early-exiting past 96 list forms) for `-O2` typed-vec dual-entry: non-self-recursive,
+;; compact (<= 96 list forms), and directly accesses a packed vector so guard elimination avoids cloning loop wrappers.
+(def xa-air-l-dual-tvec-ok-p (nm stk nodes has-op)
+  (cond
+    ((or (eq stk 'over) (fx> nodes 96)) nil)
+    ((null stk) has-op)
+    ((not (pairp (car stk))) (xa-air-l-dual-tvec-ok-p nm (cdr stk) nodes has-op))
+    (t
+     (let* ((e (car stk)) (hd (car e)) (hs (if (and (symbolp hd) (not (null hd))) (symbol-to-string hd) "")))
+       (cond
+         ((equal hs nm) nil)
+         ((equal hs "quote") (xa-air-l-dual-tvec-ok-p nm (cdr stk) (fx+ nodes 1) has-op))
+         (t
+          (let ((op-p (or has-op (and (fx>= (len hs) 2)
+                        (xa-set-has hs " i64-vec-ref i64-vec-set u8-vec-ref u8-vec-set u8-vec-u16-at u8-vec-u32-at u8-vec-u56-at u8-vec-set-u16 u8-vec-set-u32 u8-vec-set-u56 u8-vec-copy f64-vec-ref f64-vec-set i32-vec-ref i32-vec-set f32-vec-ref f32-vec-set at put ")))))
+            (xa-air-l-dual-tvec-ok-p nm (xa-air-l-dual-push-pairs e (cdr stk) (fx- 96 nodes)) (fx+ nodes 1) op-p))))))))
+
+;; Subset of dual-entry candidate map `dset` whose definitions carry an `f64` parameter or single `f64` return guard.
+(def xa-air-l-dual-f64-dset (defs dset acc)
+  (if (null defs) acc
+    (let* ((d (car defs)) (nm (nth 0 d)) (rg (nth 7 d)))
+      (xa-air-l-dual-f64-dset (cdr defs) dset
+        (if (and (stringp nm) (xa-sb-has-p nm dset)
+                 (or (xa-air-l-dual-f64-p (nth 6 d))
+                     (and (equal (nth 2 d) 1) (pairp rg) (null (cdr rg)) (equal (car rg) "f64"))))
+          (xa-sb-put nm (xa-sb-get-val nm dset) acc) acc)))))
 
 ;; True when closed-world proof list `pf` proves at least two non-nil parameter guards in `gs` across all direct calls.
 (def xa-air-l-dual-nproven-p (gs pf n)
