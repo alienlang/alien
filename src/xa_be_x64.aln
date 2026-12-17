@@ -939,128 +939,278 @@
   (xa-be-x64-pick-temp-loop '(0 1 2 6 7 8 9 10) forbid))
 
 ;; Map cross-ABI volatile candidate GPR id (`rax/rcx/rdx/r8/r9/r10`) to lane index 0..5, or -1 otherwise.
-(def- xa-be-x64-sw-cand-idx ((g i64)) -> i64 (case g (0 0) (1 1) (2 2) (8 3) (9 4) (10 5) (else -1)))
+(def- xa-be-x64-sw-cand-idx ((g i64)) -> i64
+  (cond
+    ((and (fx>= g 0) (fx<= g 2)) g)
+    ((and (fx>= g 8) (fx<= g 10)) (fx- g 5))
+    (t -1)))
 
-;; Collect `(blk-end - 1 . bid)` for every switch block in `blks` with an RA block span; returns `(pairs . count)`.
-(def- xa-be-x64-sw-collect (blks (i i64) (n i64) blk-spans acc (cnt i64))
+;; True when a sorted closed range list `rs` covers position `pos`.
+(def- xa-be-x64-sw-ranges-hit-p (rs (pos i64)) -> bool
+  (if (null rs)
+    nil
+    (let ((r (car rs)))
+      (cond
+        ((fx> (car r) pos) nil)
+        ((fx>= (cdr r) pos) t)
+        (t (xa-be-x64-sw-ranges-hit-p (cdr rs) pos))))))
+
+;; Map live interval `iv` to its assigned x86-64 GPR id (0..15), or -1 when spilled/unassigned.
+(def- xa-be-x64-sw-iv-gpr (iv xm loc-map) -> i64
+  (let ((vid (fx+ (vec-ref iv 0) 0)))
+    (if (and (vecp xm) (fx>= vid 0) (fx< vid (vec-len xm)))
+      (xa-be-x64-op-gpr-id (vec-ref xm vid))
+      (let ((loc (get loc-map vid))) (if (stringp loc) (xa-be-x64-gpr-id loc) -1)))))
+
+;; Zero-allocation single-switch live-GPR mask scan over RA live intervals `ivs` at `pos = blk-end - 1`.
+(def- xa-be-x64-sw-one-mask (ivs xm loc-map (pos i64) (msk i64)) -> i64
+  (if (or (null ivs) (fx= msk 1799))
+    msk
+    (let* ((iv (car ivs))
+           (nmsk
+             (if (and (fx<= (vec-ref iv 2) pos) (fx>= (vec-ref iv 3) pos))
+               (let* ((g (xa-be-x64-sw-iv-gpr iv xm loc-map))
+                      (b (if (fx>= (xa-be-x64-sw-cand-idx g) 0) (fxshl 1 g) 0))
+                      (rs (if (fx> (vec-len iv) 14) (vec-ref iv 14) nil)))
+                 (if (and (fx> b 0) (fx= (fxand msk b) 0)
+                          (or (null rs) (xa-be-x64-sw-ranges-hit-p rs pos)))
+                   (fxor msk b)
+                   msk))
+               msk)))
+      (xa-be-x64-sw-one-mask (cdr ivs) xm loc-map pos nmsk))))
+
+;; True when a jump-table switch can index directly with scrutinee GPR `sg` (zero-based raw index, non-rsp/r11/r12).
+(def xa-be-x64-switch-direct-reg-p (mn scrut-val-p sg) -> bool
+  (and (fx= mn 0) (not scrut-val-p) (fx>= sg 0) (not (fx= sg 11)) (not (fx= (fxand sg 7) 4))))
+
+;; Collect `(blk-end - 1 . bid)` for jump-table switch blocks needing a temp GPR with an RA block span.
+(def- xa-be-x64-sw-collect (air-fn blks (i i64) (n i64) loc-map vmap fr blk-spans acc)
   (if (fx>= i n)
-    (cons acc cnt)
-    (let* ((blk (xa-air-v-blk-at blks i))
-           (tm (xa-air-blk-term blk))
-           (sw-p (and (not (null tm))
-                      (let ((top (xa-air-term-op tm)))
-                        (or (eq top 'switch) (equal (str top) "switch")))))
-           (bsh (if sw-p (get blk-spans i) nil)))
-      (if (null bsh)
-        (xa-be-x64-sw-collect blks (fx+ i 1) n blk-spans acc cnt)
-        (xa-be-x64-sw-collect blks (fx+ i 1) n blk-spans (cons (cons (fx- (cdr bsh) 1) i) acc) (fx+ cnt 1))))))
+    acc
+    (let* ((tm (xa-air-blk-term (xa-air-v-blk-at blks i)))
+           (jinfo (if (and (not (null tm)) (equal (str (xa-air-term-op tm)) "switch"))
+                    (xa-be-x64-switch-jtbl-info-fn air-fn (xa-air-term-args tm) (xa-air-fn-valtbl air-fn))
+                    nil))
+           (bsh (if (and (not (null jinfo))
+                         (let* ((op-scrut (nth 0 jinfo))
+                                (sg (if (eq (xa-air-v-op-tag op-scrut) 'var)
+                                      (xa-be-x64-op-gpr-id (xa-be-x64-vreg-loc (xa-air-v-op-arg1 op-scrut) loc-map vmap fr))
+                                      -1)))
+                           (not (xa-be-x64-switch-direct-reg-p (nth 2 jinfo) (nth 1 jinfo) sg))))
+                  (get blk-spans i)
+                  nil))
+           (nacc (if (null bsh) acc (cons (cons (fx- (cdr bsh) 1) i) acc))))
+      (xa-be-x64-sw-collect air-fn blks (fx+ i 1) n loc-map vmap fr blk-spans nacc))))
 
-;; Fill `pb[0..ns-1]` with sorted switch positions and `pb[ns..2*ns-1]` with matching block ids.
-(def- xa-be-x64-sw-fill-pb (xs (i i64) (ns i64) (pb !i64-vec)) -> !i64-vec
+;; Pack sorted `(key . val)` pairs into a single `2*ns`-entry `i64-vec` (`[keys..., vals...]`) via one O(ns)
+;; `i64-vec-from-list` call (zero per-element `i64-vec-set` vector copies in Stage-0 C-VM).
+(def- xa-be-x64-sw-pack-pairs (xs ks vs) -> i64-vec
   (if (null xs)
-    pb
+    (i64-vec-from-list (xa-append-fast (reverse ks) (reverse vs)))
     (let ((p (car xs)))
-      (xa-be-x64-sw-fill-pb (cdr xs) (fx+ i 1) ns (i64-vec-set (i64-vec-set pb i (car p)) (fx+ ns i) (cdr p))))))
+      (xa-be-x64-sw-pack-pairs (cdr xs) (cons (car p) ks) (cons (cdr p) vs)))))
 
 ;; Smallest index `j` in `[lo, hi]` with `j == hi` or `pb[j] >= target`.
 (def- xa-be-x64-sw-lb ((pb i64-vec) (lo i64) (hi i64) (target i64)) -> i64
   (if (fx>= lo hi)
     lo
     (let ((mid (fxshr (fx+ lo hi) 1)))
-      (if (fx< (i64-vec-ref pb mid) target)
+      (if (< (i64-vec-ref pb mid) target)
         (xa-be-x64-sw-lb pb (fx+ mid 1) hi target)
         (xa-be-x64-sw-lb pb lo mid target)))))
 
-;; Smallest index `j` in `[lo, hi]` with `j == hi` or `pb[j] > target`.
-(def- xa-be-x64-sw-ub ((pb i64-vec) (lo i64) (hi i64) (target i64)) -> i64
+;; Smallest index `j` in `[lo, hi]` with `j == hi` or `sw-pos[j] >= target` (fixnum positions).
+(def- xa-be-x64-sw-pos-lb ((sw-pos i64-vec) (lo i64) (hi i64) (target i64)) -> i64
   (if (fx>= lo hi)
     lo
     (let ((mid (fxshr (fx+ lo hi) 1)))
-      (if (fx<= (i64-vec-ref pb mid) target)
-        (xa-be-x64-sw-ub pb (fx+ mid 1) hi target)
-        (xa-be-x64-sw-ub pb lo mid target)))))
+      (if (fx< (i64-vec-ref sw-pos mid) target)
+        (xa-be-x64-sw-pos-lb sw-pos (fx+ mid 1) hi target)
+        (xa-be-x64-sw-pos-lb sw-pos lo mid target)))))
 
-;; Mark sorted closed live ranges `rs` onto candidate lane `k` (0..5) of 6-lane difference array `diff`.
-(def- xa-be-x64-sw-mark-ranges (rs (idx i64) (ns i64) (last-p i64) (pb i64-vec) (k i64) (diff !i64-vec)) -> !i64-vec
-  (if (or (null rs) (fx>= idx ns))
-    diff
+;; Extract strictly ascending unique switch positions from position-sorted `(pos . bid)` list `sws`.
+(def- xa-be-x64-sw-uniq-pos (sws (has-prev bool) (prev i64) acc) -> i64-vec
+  (if (null sws)
+    (i64-vec-from-list (reverse acc))
+    (let ((p (fx+ (car (car sws)) 0)))
+      (if (and has-prev (fx= p prev))
+        (xa-be-x64-sw-uniq-pos (cdr sws) t prev acc)
+        (xa-be-x64-sw-uniq-pos (cdr sws) t p (cons p acc))))))
+
+;; Record `hi` as the max-end for bucket `idx` (`6*i + k`) in HAMT `buckets`.
+(def- xa-be-x64-sw-bkt-put (buckets (idx i64) (hi i64))
+  (let ((prev (get buckets idx)))
+    (if (or (null prev) (fx> hi prev))
+      (put buckets idx hi)
+      buckets)))
+
+;; Galloping lower bound: smallest `j` in `[start, nu]` with `j == nu` or `sw-pos[j] >= lo`.
+;; Checks `start` in O(1) for adjacent switches before exponential bracketing + binary search.
+(def- xa-be-x64-sw-pos-gallop-loop ((sw-pos i64-vec) (nu i64) (lo i64) (prev i64) (step i64)) -> i64
+  (let ((next (fx+ prev step)))
+    (if (and (fx< next nu) (fx< (i64-vec-ref sw-pos next) lo))
+      (xa-be-x64-sw-pos-gallop-loop sw-pos nu lo next (fxshl step 1))
+      (xa-be-x64-sw-pos-lb sw-pos (fx+ prev 1) (if (fx< next nu) next nu) lo))))
+
+(def- xa-be-x64-sw-pos-gallop ((sw-pos i64-vec) (start i64) (nu i64) (lo i64)) -> i64
+  (cond
+    ((fx>= start nu) nu)
+    ((fx>= (i64-vec-ref sw-pos start) lo) start)
+    (t (xa-be-x64-sw-pos-gallop-loop sw-pos nu lo start 1))))
+
+;; Update per-(first-switch, lane) max-end HAMT `buckets` (key `6*i + k`) for closed ranges `rs` covering at least
+;; one switch in `sw-pos[0..nu-1]`. Relies on the RA slot-14 contract that live ranges are ascending by `lo`
+;; (`xa-air-ra-rng-add` in `src/xa_air_ra_live.aln`, matching `xa-be-x64-sw-ranges-hit-p`), so any range with
+;; `lo > max-p` terminates the scan immediately in O(1). Maintains monotone cursor `(cur-i cur-p prev-p)`
+;; (`cur-p = sw-pos[cur-i]`, `prev-p = sw-pos[cur-i - 1]` or `-1` when `cur-i == 0`) so sorted intervening ranges
+;; skip in O(1), forward advances use `xa-be-x64-sw-pos-gallop` in O(R + U), in-window backward jumps
+;; (`lo <= prev-p`, `lo <= max-p`) fall back to binary search, and any valid range covering `[min-p, max-p]` updates
+;; bucket `(0, k)` and returns immediately.
+(def- xa-be-x64-sw-bkt-ranges (rs (sw-pos i64-vec) (nu i64) (max-p i64) (k i64)
+                               (cur-i i64) (cur-p i64) (prev-p i64) buckets)
+  (if (null rs)
+    buckets
     (let* ((r (car rs))
            (lo (car r))
            (hi (cdr r)))
       (cond
-        ((fx> lo last-p) diff)
-        ((fx< hi (i64-vec-ref pb idx)) (xa-be-x64-sw-mark-ranges (cdr rs) idx ns last-p pb k diff))
+        ((fx> lo prev-p)
+         (cond
+           ((fx< hi cur-p)
+            (xa-be-x64-sw-bkt-ranges (cdr rs) sw-pos nu max-p k cur-i cur-p prev-p buckets))
+           ((fx<= lo cur-p)
+            (let ((nb (xa-be-x64-sw-bkt-put buckets (fx+ (fx* 6 cur-i) k) hi)))
+              (if (and (fx= cur-i 0) (fx>= hi max-p))
+                nb
+                (xa-be-x64-sw-bkt-ranges (cdr rs) sw-pos nu max-p k cur-i cur-p prev-p nb))))
+           ((fx> lo max-p) buckets)
+           ((fx> lo hi)
+            (xa-be-x64-sw-bkt-ranges (cdr rs) sw-pos nu max-p k cur-i cur-p prev-p buckets))
+           (t
+            (let ((i (xa-be-x64-sw-pos-gallop sw-pos (fx+ cur-i 1) nu lo)))
+              (if (fx< i nu)
+                (let* ((pi (i64-vec-ref sw-pos i))
+                       (pp (i64-vec-ref sw-pos (fx- i 1)))
+                       (nb (if (fx>= hi pi) (xa-be-x64-sw-bkt-put buckets (fx+ (fx* 6 i) k) hi) buckets)))
+                  (xa-be-x64-sw-bkt-ranges (cdr rs) sw-pos nu max-p k i pi pp nb))
+                buckets)))))
         (t
-         (let ((j0 (xa-be-x64-sw-lb pb idx ns lo)))
-           (if (or (fx>= j0 ns) (fx> (i64-vec-ref pb j0) hi))
-             (xa-be-x64-sw-mark-ranges (cdr rs) j0 ns last-p pb k diff)
-             (let* ((j1 (if (or (fx= (fx+ j0 1) ns) (fx> (i64-vec-ref pb (fx+ j0 1)) hi))
-                          (fx+ j0 1)
-                          (xa-be-x64-sw-ub pb (fx+ j0 1) ns hi)))
-                    (i0 (fx+ (fx* j0 6) k))
-                    (i1 (fx+ (fx* j1 6) k))
-                    ((d1 !i64-vec) (i64-vec-set diff i0 (fx+ (i64-vec-ref diff i0) 1)))
-                    ((d2 !i64-vec) (i64-vec-set d1 i1 (fx- (i64-vec-ref d1 i1) 1))))
-               (xa-be-x64-sw-mark-ranges (cdr rs) j1 ns last-p pb k d2)))))))))
+         (let ((min-p (i64-vec-ref sw-pos 0)))
+           (cond
+             ((and (fx<= lo min-p) (fx>= hi max-p))
+              (xa-be-x64-sw-bkt-put buckets k hi))
+             ((or (fx> lo hi) (fx< hi min-p) (fx> lo max-p))
+              (xa-be-x64-sw-bkt-ranges (cdr rs) sw-pos nu max-p k cur-i cur-p prev-p buckets))
+             (t
+              (let ((i (xa-be-x64-sw-pos-lb sw-pos 0 nu lo)))
+                (if (fx< i nu)
+                  (let* ((pi (i64-vec-ref sw-pos i))
+                         (pp (if (fx> i 0) (i64-vec-ref sw-pos (fx- i 1)) -1))
+                         (nb (if (fx>= hi pi) (xa-be-x64-sw-bkt-put buckets (fx+ (fx* 6 i) k) hi) buckets)))
+                    (xa-be-x64-sw-bkt-ranges (cdr rs) sw-pos nu max-p k i pi pp nb))
+                  (xa-be-x64-sw-bkt-ranges (cdr rs) sw-pos nu max-p k cur-i cur-p prev-p buckets)))))))))))
 
-;; Sweep RA live intervals `ivs` once, accumulating candidate-GPR coverage at every switch exit in `diff`.
-(def- xa-be-x64-sw-mark-ivs (ivs xm loc-map (ns i64) (first-p i64) (last-p i64) (pb i64-vec) (diff !i64-vec)) -> !i64-vec
+;; Accumulate per-(first-switch, lane) max-end positions into HAMT `buckets` across all RA live intervals `ivs`
+;; with zero interval sorting and zero per-range cons cells.
+(def- xa-be-x64-sw-bkt-ivs (ivs xm loc-map (sw-pos i64-vec) (nu i64) (min-p i64) (max-p i64) buckets)
   (if (null ivs)
-    diff
+    buckets
     (let* ((iv (car ivs))
            (s (vec-ref iv 2))
-           (e (vec-ref iv 3)))
-      (if (and (fx<= s last-p) (fx>= e first-p))
-        (let* ((vid (vec-ref iv 0))
-               (g (if (and (vecp xm) (fx>= vid 0) (fx< vid (vec-len xm)))
-                    (xa-be-x64-op-gpr-id (vec-ref xm vid))
-                    (let ((loc (get loc-map vid))) (if (stringp loc) (xa-be-x64-gpr-id loc) -1))))
-               (k (xa-be-x64-sw-cand-idx g)))
-          (if (fx>= k 0)
-            (xa-be-x64-sw-mark-ivs (cdr ivs) xm loc-map ns first-p last-p pb
-              (xa-be-x64-sw-mark-ranges (xa-air-ra-iv-ranges iv) 0 ns last-p pb k diff))
-            (xa-be-x64-sw-mark-ivs (cdr ivs) xm loc-map ns first-p last-p pb diff)))
-        (xa-be-x64-sw-mark-ivs (cdr ivs) xm loc-map ns first-p last-p pb diff)))))
+           (e (vec-ref iv 3))
+           (k (if (and (fx<= s max-p) (fx>= e min-p))
+                (xa-be-x64-sw-cand-idx (xa-be-x64-sw-iv-gpr iv xm loc-map))
+                -1))
+           (nb
+             (if (fx< k 0)
+               buckets
+               (let ((rs (if (fx> (vec-len iv) 14) (vec-ref iv 14) nil)))
+                 (if (null rs)
+                   (if (fx> s e)
+                     buckets
+                     (let ((i (if (fx<= s min-p) 0 (xa-be-x64-sw-pos-lb sw-pos 0 nu s))))
+                       (if (or (fx>= i nu) (fx> (i64-vec-ref sw-pos i) e))
+                         buckets
+                         (xa-be-x64-sw-bkt-put buckets (fx+ (fx* 6 i) k) e))))
+                   (xa-be-x64-sw-bkt-ranges rs sw-pos nu max-p k 0 min-p -1 buckets))))))
+      (xa-be-x64-sw-bkt-ivs (cdr ivs) xm loc-map sw-pos nu min-p max-p nb))))
 
-;; Prefix-sum 6-lane difference array `diff` into per-block candidate live masks `out[bid]`.
-(def- xa-be-x64-sw-build-vec ((j i64) (ns i64) (pb i64-vec) (diff i64-vec)
-                              (c0 i64) (c1 i64) (c2 i64) (c3 i64) (c4 i64) (c5 i64) (out !i64-vec)) -> !i64-vec
-  (if (fx>= j ns)
-    out
-    (let* ((base (fx* j 6))
-           (n0 (fx+ c0 (i64-vec-ref diff base)))
-           (n1 (fx+ c1 (i64-vec-ref diff (fx+ base 1))))
-           (n2 (fx+ c2 (i64-vec-ref diff (fx+ base 2))))
-           (n3 (fx+ c3 (i64-vec-ref diff (fx+ base 3))))
-           (n4 (fx+ c4 (i64-vec-ref diff (fx+ base 4))))
-           (n5 (fx+ c5 (i64-vec-ref diff (fx+ base 5))))
-           (msk (fxor (if (fx> n0 0) 1 0)
-                  (fxor (if (fx> n1 0) 2 0)
-                    (fxor (if (fx> n2 0) 4 0)
-                      (fxor (if (fx> n3 0) 256 0) (fxor (if (fx> n4 0) 512 0) (if (fx> n5 0) 1024 0))))))))
-      (xa-be-x64-sw-build-vec (fx+ j 1) ns pb diff n0 n1 n2 n3 n4 n5
-        (i64-vec-set out (i64-vec-ref pb (fx+ ns j)) msk)))))
+;; Update running max-end `cur` with optional bucket entry `b` (`nil` when empty).
+(def- xa-be-x64-sw-max-bkt ((cur i64) b) -> i64
+  (if (null b)
+    cur
+    (let ((v (fx+ b 0)))
+      (if (fx> v cur) v cur))))
 
-;; Precompute per-switch-block live candidate-GPR bitmasks (`i64-vec` indexed by `bid`, -1 when absent) once per
-;; function in O((S + R) log S) time using sorted switch exit positions (`blk-end - 1`) and a 6-lane difference array.
-(def xa-be-x64-sw-live-map (air-fn ra-res loc-map fr)
-  (let* ((ivinfo (if (null ra-res) nil (xa-air-ra-res-ivinfo ra-res)))
+;; Emit `(bid . msk)` for every leading entry in position-sorted `sws` at position `p`; returns `(rem-sws . acc)`.
+(def- xa-be-x64-sw-emit-at (sws (p i64) (msk i64) acc)
+  (if (and (pairp sws) (fx= (car (car sws)) p))
+    (xa-be-x64-sw-emit-at (cdr sws) p msk (cons (cons (cdr (car sws)) msk) acc))
+    (cons sws acc)))
+
+;; Linear sweep over strictly ascending unique switch positions `sw-pos[0..nu-1]` maintaining six running max-end
+;; positions `(e0..e5)` (for `rax/rcx/rdx/r8/r9/r10`), returning `(bid . live-mask)` pairs for all entries in `sws`.
+(def- xa-be-x64-sw-bkt-sweep ((i i64) (nu i64) (sw-pos i64-vec) buckets sws
+                              (e0 i64) (e1 i64) (e2 i64) (e3 i64) (e4 i64) (e5 i64) acc)
+  (if (fx>= i nu)
+    acc
+    (let* ((p (i64-vec-ref sw-pos i))
+           (base (fx* 6 i))
+           (n0 (xa-be-x64-sw-max-bkt e0 (get buckets base)))
+           (n1 (xa-be-x64-sw-max-bkt e1 (get buckets (fx+ base 1))))
+           (n2 (xa-be-x64-sw-max-bkt e2 (get buckets (fx+ base 2))))
+           (n3 (xa-be-x64-sw-max-bkt e3 (get buckets (fx+ base 3))))
+           (n4 (xa-be-x64-sw-max-bkt e4 (get buckets (fx+ base 4))))
+           (n5 (xa-be-x64-sw-max-bkt e5 (get buckets (fx+ base 5))))
+           (msk (fxor (if (fx>= n0 p) 1 0)
+                  (fxor (if (fx>= n1 p) 2 0)
+                    (fxor (if (fx>= n2 p) 4 0)
+                      (fxor (if (fx>= n3 p) 256 0)
+                        (fxor (if (fx>= n4 p) 512 0)
+                          (if (fx>= n5 p) 1024 0)))))))
+           (er (xa-be-x64-sw-emit-at sws p msk acc)))
+      (xa-be-x64-sw-bkt-sweep (fx+ i 1) nu sw-pos buckets (car er) n0 n1 n2 n3 n4 n5 (cdr er)))))
+
+;; Build a dense `nb`-element `i64-vec` (`-1` for absent bids) from bid-sorted `(bid . msk)` pairs `bs` with zero
+;; `i64-vec-set` calls.
+(def- xa-be-x64-sw-dense-vec ((i i64) (nb i64) bs acc) -> i64-vec
+  (if (fx>= i nb)
+    (i64-vec-from-list (reverse acc))
+    (let ((hit (and (pairp bs) (fx= (car (car bs)) i))))
+      (xa-be-x64-sw-dense-vec (fx+ i 1) nb (if hit (cdr bs) bs) (cons (if hit (cdr (car bs)) -1) acc)))))
+
+;; Precompute per-switch-block live candidate-GPR bitmasks for jump-table switches needing a temp GPR:
+;; returns `nil` when none exist or on ISR frames, `(bid . msk)` (zero vec allocs) for a single switch,
+;; a dense `nb`-element `i64-vec` when `nb <= 4 * ns`, or `(sp . sorted-2ns-i64-vec)` in `O(ns)` space otherwise.
+(def xa-be-x64-sw-live-map (air-fn ra-res loc-map vmap fr)
+  (let* ((ivinfo (if (or (null ra-res) (xa-air-v-has-attr-p (xa-air-fn-attrs air-fn) "isr"))
+                   nil
+                   (xa-air-ra-res-ivinfo ra-res)))
          (blk-spans (if (null ivinfo) nil (xa-air-ra-ivinfo-blk-spans ivinfo))))
     (if (null blk-spans)
       nil
       (let* ((blks (xa-air-fn-blocks air-fn))
              (nb (xa-air-v-nblks blks))
-             (cr (xa-be-x64-sw-collect blks 0 nb blk-spans nil 0))
-             (ns (cdr cr)))
-        (if (fx<= ns 0)
+             (ps (xa-be-x64-sw-collect air-fn blks 0 nb loc-map vmap fr blk-spans nil)))
+        (if (null ps)
           nil
-          (let* ((sorted (xa-air-ra-sort-car (car cr)))
-                 (pb (xa-be-x64-sw-fill-pb sorted 0 ns (i64-vec-make (fx* 2 ns) 0)))
-                 (first-p (i64-vec-ref pb 0))
-                 (last-p (i64-vec-ref pb (fx- ns 1)))
-                 (diff (xa-be-x64-sw-mark-ivs (xa-air-ra-ivinfo-ivs ivinfo) (at fr 25) loc-map
-                         ns first-p last-p pb (i64-vec-make (fx* 6 (fx+ ns 1)) 0))))
-            (xa-be-x64-sw-build-vec 0 ns pb diff 0 0 0 0 0 0 (i64-vec-make nb -1))))))))
+          (let ((ivs (xa-air-ra-ivinfo-ivs ivinfo))
+                (xm (vec-ref fr 25)))
+            (if (null (cdr ps))
+              (let ((p0 (car ps)))
+                (cons (cdr p0) (xa-be-x64-sw-one-mask ivs xm loc-map (car p0) 0)))
+              (let* ((sws (xa-air-ra-sort-car ps))
+                     (sw-pos (xa-be-x64-sw-uniq-pos sws nil 0 nil))
+                     (nu (i64-vec-len sw-pos))
+                     (min-p (i64-vec-ref sw-pos 0))
+                     (max-p (i64-vec-ref sw-pos (fx- nu 1)))
+                     (bkts (xa-be-x64-sw-bkt-ivs ivs xm loc-map sw-pos nu min-p max-p (map)))
+                     (e0 (fx- min-p 1))
+                     (bs (xa-air-ra-sort-car
+                           (xa-be-x64-sw-bkt-sweep 0 nu sw-pos bkts sws e0 e0 e0 e0 e0 e0 nil))))
+                (if (fx> nb (fxshl (xa-list-len sws) 2))
+                  (cons 'sp (xa-be-x64-sw-pack-pairs bs nil nil))
+                  (xa-be-x64-sw-dense-vec 0 nb bs nil))))))))))
 
 ;; First candidate GPR in `cands` whose bit in `live-m` is clear, or -1 when all are live.
 (def- xa-be-x64-pick-dead-gpr ((cands xa-be-x64-i64-list) (live-m i64)) -> i64
@@ -1072,19 +1222,34 @@
 ;; Pick `(reg . save-p)` for `xa-be-x64-emit-switch-jtbl-tmp`: looks up the precomputed switch-exit live-GPR mask
 ;; (ctx slot 17) and chooses a dead cross-ABI volatile GPR (`rax/rcx/rdx/r8/r9/r10`, avoiding Win64 callee-saved
 ;; `rsi`/`rdi`) with no stack save/restore, falling back to save/restore when all six volatile GPRs are live across
-;; the switch, on ISR frames, or when liveness data is absent.
+;; the switch, on ISR frames, or when liveness data is absent or malformed.
 (def xa-be-x64-switch-jtbl-pick-temp ((src-bid i64) air-fn ctx)
-  (let* ((sw-v (if (fx> (vec-len ctx) 17) (at ctx 17) nil))
+  (let* ((sw-v (if (fx> (vec-len ctx) 17) (vec-ref ctx 17) nil))
          (isr-p (xa-air-v-has-attr-p (xa-air-fn-attrs air-fn) "isr"))
-         (live-m (cond
-                   ((or isr-p (fx< src-bid 0)) -1)
-                   ((and (i64-vecp sw-v) (fx< src-bid (i64-vec-len sw-v))) (i64-vec-ref sw-v src-bid))
-                   ((and (vecp sw-v) (fx< src-bid (vec-len sw-v))) (vec-ref sw-v src-bid))
-                   (t -1))))
-    (if (fx< live-m 0)
-      (cons (xa-be-x64-pick-gpr-temp nil) t)
-      (let ((dr (xa-be-x64-pick-dead-gpr '(0 1 2 8 9 10) live-m)))
-        (if (fx>= dr 0) (cons dr nil) (cons (xa-be-x64-pick-gpr-temp nil) t))))))
+         (raw-m
+           (cond
+             ((or isr-p (fx< src-bid 0)) -1)
+             ((pairp sw-v)
+              (cond
+                ((eq (car sw-v) 'sp)
+                 (let* ((v (cdr sw-v))
+                        (n (if (i64-vecp v) (i64-vec-len v) 0)))
+                   (if (and (fx>= n 2) (fx= (fxand n 1) 0))
+                     (let* ((ns (fxshr n 1))
+                            (idx (xa-be-x64-sw-lb v 0 ns src-bid)))
+                       (if (and (fx< idx ns) (= (i64-vec-ref v idx) src-bid))
+                         (i64-vec-ref v (fx+ ns idx))
+                         -1))
+                     -1)))
+                ((and (xa-air-s3-fixnum-p (car sw-v)) (fx= (car sw-v) src-bid))
+                 (cdr sw-v))
+                (t -1)))
+             ((and (i64-vecp sw-v) (fx< src-bid (i64-vec-len sw-v))) (i64-vec-ref sw-v src-bid))
+             ((and (vecp sw-v) (fx< src-bid (vec-len sw-v))) (vec-ref sw-v src-bid))
+             (t -1)))
+         (live-m (if (xa-air-s3-fixnum-p raw-m) raw-m -1))
+         (dr (if (fx< live-m 0) -1 (xa-be-x64-pick-dead-gpr '(0 1 2 8 9 10) live-m))))
+    (if (fx>= dr 0) (cons dr nil) (cons (xa-be-x64-pick-gpr-temp nil) t))))
 
 ;; Pick a temporary XMM register outside the forbidden list from frame fr's candidate list: `(15 14 0 1 2 3)` for every
 ;; frame except a Win64 leaf frame, whose list `(5 4 3 2 1 0)` (frame slot 29) keeps every pick volatile, so no Win64 leaf
