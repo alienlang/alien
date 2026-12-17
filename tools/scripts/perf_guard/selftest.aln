@@ -1272,16 +1272,16 @@
       ((and (stringp (car xs)) (s/contains (car xs) sub)) t)
       (t (any-str-contains-p (cdr xs) sub))))
 
-  ;; True when any catalog entry in xs mentions bench/awfy/aln/ in source path slot idx (or arg list slot idx).
-  (def- any-entry-uses-live-awfy-p ((xs (list any)) (idx i64) (is-list bool)) -> bool
+  ;; True when any catalog entry in xs mentions mutable live path sub in source slot idx (or arg list slot idx).
+  (def- any-entry-uses-sub-p ((xs (list any)) (idx i64) (is-list bool) (sub str)) -> bool
     (cond
       ((null xs) nil)
       ((let ((v (at (car xs) idx)))
          (if is-list
-           (and (pairp v) (any-str-contains-p v "bench/awfy/aln/"))
-           (and (stringp v) (s/contains v "bench/awfy/aln/"))))
+           (and (pairp v) (any-str-contains-p v sub))
+           (and (stringp v) (s/contains v sub))))
        t)
-      (t (any-entry-uses-live-awfy-p (cdr xs) idx is-list))))
+      (t (any-entry-uses-sub-p (cdr xs) idx is-list sub))))
 
   ;; Builds a hash map set from string list xs in O(n) so membership checks are O(1).
   (def- str-set-of ((xs (list str)) (acc any)) -> any
@@ -1332,16 +1332,23 @@
                       "bench/perf_guard/awfy/Storage.aln"
                       "bench/perf_guard/awfy/StorageArena.aln"
                       "bench/perf_guard/awfy/Towers.aln"))
-           (neg-ctrl (and (any-entry-uses-live-awfy-p (list (vec "x" "q" "bench/awfy/aln/Richards.aln")) 2 nil)
-                          (any-entry-uses-live-awfy-p (list (vec "x" "q" "t" (list "--file" "@ROOT@/bench/awfy/aln/Richards.aln"))) 3 t)))
+           (pos-ctrl (and (any-entry-uses-sub-p (list (vec "x" "q" "bench/awfy/aln/Richards.aln")) 2 nil "bench/awfy/aln/")
+                          (any-entry-uses-sub-p (list (vec "x" "q" "bench/mini_alien.aln")) 2 nil "bench/mini_alien.aln")
+                          (any-entry-uses-sub-p (list (vec "x" "q" "t" (list "--file" "@ROOT@/bench/awfy/aln/Richards.aln"))) 3 t "bench/awfy/aln/")))
            (cc (pgc/compile-catalog))
            (rb (pgc/runtime-builds))
            (dl (pgc/devloop-runs))
            (rc (pgc/runtime-catalog))
-           (no-live (and (not (any-entry-uses-live-awfy-p cc 2 nil))
-                         (not (any-entry-uses-live-awfy-p rb 1 nil))
-                         (not (any-entry-uses-live-awfy-p dl 3 nil))
-                         (not (any-entry-uses-live-awfy-p rc 3 t))))
+           (no-live (and (not (any-entry-uses-sub-p cc 2 nil "bench/awfy/aln/"))
+                         (not (any-entry-uses-sub-p rb 1 nil "bench/awfy/aln/"))
+                         (not (any-entry-uses-sub-p dl 3 nil "bench/awfy/aln/"))
+                         (not (any-entry-uses-sub-p rc 3 t "bench/awfy/aln/"))
+                         (not (any-entry-uses-sub-p cc 2 nil "bench/mini_alien.aln"))
+                         (not (any-entry-uses-sub-p rb 1 nil "bench/mini_alien.aln"))
+                         (not (any-entry-uses-sub-p dl 3 nil "bench/mini_alien.aln"))
+                         (not (any-entry-uses-sub-p rc 3 t "bench/mini_alien.aln"))
+                         (not (any-str-contains-p fw "bench/awfy/aln/"))
+                         (not (any-str-contains-p fw "bench/mini_alien.aln"))))
            (cc-m (catalog-slot-map cc 2 (make-map)))
            (rb-m (catalog-slot-map rb 1 (make-map)))
            (dl-m (catalog-slot-map dl 3 (make-map)))
@@ -1379,11 +1386,11 @@
            (dl-ok (slot-map-matches-p dl-m (list (cons "deltablue_o2_x64_par" db) (cons "deltablue_o2_x64_warm" db))))
            (ir-ok (equal (get rc-m "ir_verify_richards") (list "--file" "@ROOT@/bench/perf_guard/awfy/Richards.aln"))))
       (->> f
-        (st-check (and neg-ctrl no-live
+        (st-check (and pos-ctrl no-live
                        (all-frozen-and-exist-p fw fw-set)
                        (all-frozen-and-exist-p req fw-set)
                        cc-ok rb-ok dl-ok ir-ok)
-                  "v3.0.9 catalog maps every AWFY & fixed-fixture ID to its exact frozen source and all 34 frozen workloads exist"))))
+                  "v3.0.9+ catalog maps every AWFY & fixed-fixture ID to its exact frozen source and excludes mutable bench/awfy/aln & bench/mini_alien.aln"))))
 
   ;; Helper building a stub 11-file canonical AWFY tree and expected SHA map inside dir.
   (def- write-canon-awfy-stubs ((names (list str)) (dir str) (sha str) (acc any)) -> any (!fs-ro !fs !try)
@@ -1403,17 +1410,31 @@
            (_mk (progn (sh/mkdir-p (cat r-ok "/bench/perf_guard/awfy"))
                        (sh/mkdir-p (cat r-sym "/bench/perf_guard/awfy"))))
            (stub-sha (s/bytes-to-hex (sha256 "; stub\n")))
+           (wrong-sha (s/bytes-to-hex (sha256 "tampered\n")))
            (shas-ok (write-canon-awfy-stubs (pgm/canonical-awfy-files) (cat r-ok "/bench/perf_guard/awfy") stub-sha (make-map)))
            (_ws (write-canon-awfy-stubs (pgm/canonical-awfy-files) (cat r-sym "/bench/perf_guard/awfy") stub-sha (make-map)))
            (_rmr (sh/rm-rf (cat r-sym "/bench/perf_guard/awfy/Richards.aln")))
-           (_lns (sh/exec-cmd (list "ln" "-s" (cat r-ok "/bench/perf_guard/awfy/Richards.aln")
-                                    (cat r-sym "/bench/perf_guard/awfy/Richards.aln")) ""))
-           (shas-bad (put shas-ok "Richards.aln" "0000"))
+           (ln-aw (sh/exec-cmd (list "ln" "-s" (cat r-ok "/bench/perf_guard/awfy/Richards.aln")
+                                     (cat r-sym "/bench/perf_guard/awfy/Richards.aln")) ""))
+           (shas-bad (put shas-ok "Richards.aln" wrong-sha))
            ;; Missing Bounce.aln masked by alias/traversal keys must fail closed.
            (shas-alias (put (put (del shas-ok "Bounce.aln") "./Richards.aln" stub-sha) "../evil.aln" stub-sha))
            (ok-stage (and (pgm/bisect-stage-awfy r-ok (cat td "/out_ok") shas-ok)
-                          (sh/file-p (cat td "/out_ok/Bounce.aln"))
-                          (sh/file-p (cat td "/out_ok/Richards.aln"))))
+                          (sh/files-equal-p (cat r-ok "/bench/perf_guard/awfy/Bounce.aln") (cat td "/out_ok/Bounce.aln"))
+                          (sh/files-equal-p (cat r-ok "/bench/perf_guard/awfy/Richards.aln") (cat td "/out_ok/Richards.aln"))))
+           ;; Create real traversal target at r_ok/bench/evil.aln with matching bytes so "/" guard is genuinely exercised.
+           (_wev (sh/write-atomic (cat r-ok "/bench/evil.aln") "; stub\n" nil))
+           (_wm (sh/write-atomic (cat r-ok "/bench/perf_guard/mini_alien.aln") "; stub\n" nil))
+           (ln-mi (sh/exec-cmd (list "ln" "-s" (cat r-ok "/bench/perf_guard/mini_alien.aln")
+                                     (cat r-sym "/bench/perf_guard/mini_alien.aln")) ""))
+           (sym-setup-ok (and (fx= (at ln-aw 0) 0) (sh/file-p (cat r-sym "/bench/perf_guard/awfy/Richards.aln"))
+                              (fx= (at ln-mi 0) 0) (sh/file-p (cat r-sym "/bench/perf_guard/mini_alien.aln"))))
+           (mini-stage (and sym-setup-ok
+                            (pgm/bisect-stage-file r-ok "mini_alien.aln" (cat td "/out_mini.aln") stub-sha)
+                            (sh/files-equal-p (cat r-ok "/bench/perf_guard/mini_alien.aln") (cat td "/out_mini.aln"))
+                            (not (pgm/bisect-stage-file r-ok "mini_alien.aln" (cat td "/out_mini_bad.aln") wrong-sha))
+                            (not (pgm/bisect-stage-file r-ok "../evil.aln" (cat td "/out_mini_tr.aln") stub-sha))
+                            (not (pgm/bisect-stage-file r-sym "mini_alien.aln" (cat td "/out_mini_sym.aln") stub-sha))))
            (bad-sha-rej (not (pgm/bisect-stage-awfy r-ok (cat td "/out_badsha") shas-bad)))
            (alias-rej (not (pgm/bisect-stage-awfy r-ok (cat td "/out_alias") shas-alias)))
            (sym-rej (not (pgm/bisect-stage-awfy r-sym (cat td "/out_sym") shas-ok)))
@@ -1425,14 +1446,20 @@
                                  "examples/hello_pure.aln")
                           (equal (pgm/remap-awfy-path "" "bench/perf_guard/awfy/DeltaBlue.aln")
                                  "bench/perf_guard/awfy/DeltaBlue.aln")
+                          (equal (pgm/remap-mini-path "/tmp/s/mini_alien.aln" "bench/perf_guard/mini_alien.aln")
+                                 "/tmp/s/mini_alien.aln")
+                          (equal (pgm/remap-mini-path "/tmp/s/mini_alien.aln" "examples/hello_pure.aln")
+                                 "examples/hello_pure.aln")
+                          (equal (pgm/remap-mini-path "" "bench/perf_guard/mini_alien.aln")
+                                 "bench/perf_guard/mini_alien.aln")
                           (equal (pgm/remap-awfy-args "/tmp/awfy-@REP@" "/repo"
                                    (pgc/subst-args (map "root" "/repo" "work" "/w")
                                                    (list "--file" "@ROOT@/bench/perf_guard/awfy/Richards.aln") 1 nil))
                                  (list "--file" "/tmp/awfy-@REP@/Richards.aln"))))
            (_rm (sh/rm-rf td)))
       (->> f
-        (st-check (and ok-stage bad-sha-rej alias-rej sym-rej remap-ok)
-                  "bisect AWFY staging enforces exact 11 canonical SHA-256 non-symlinks and read-only --awfy-dir path remapping"))))
+        (st-check (and ok-stage mini-stage bad-sha-rej alias-rej sym-rej remap-ok)
+                  "bisect AWFY/mini staging enforces exact canonical SHA-256 non-symlinks and read-only path remapping"))))
 
   ;; Runs all self-test suites and returns total failure count.
   (def self-test () -> i64 (!io !fs-ro !fs !exec !actors !try)
