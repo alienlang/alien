@@ -325,7 +325,7 @@
   (if (null ks)
     (cons acc any-p)
     (let* ((k (car ks)) (c (xa-sb-get-val k counts)))
-      (if (and (fx>= c 2) (fx> (fx* blen (fx- c 1)) (fx+ (fx* 6 c) 2)))
+      (if (and (fx>= c 2) (fx> (fx* blen (fx- c 1)) (fx+ (fx* 6 c) 10)))
         (xa-air-m4b-gen-win-cands (cdr ks) counts blen (xa-sb-put k t acc) t)
         (xa-air-m4b-gen-win-cands (cdr ks) counts blen acc any-p)))))
 
@@ -374,7 +374,7 @@
   (if (or (null ks) (fx>= n 4090))
     (cons kept n)
     (let* ((k (car ks)) (c (xa-sb-get-val k used)))
-      (if (and (fx>= c 2) (fx> (fx* blen (fx- c 1)) (fx+ (fx* 6 c) 2)))
+      (if (and (fx>= c 2) (fx> (fx* blen (fx- c 1)) (fx+ (fx* 6 c) 10)))
         (xa-air-m4b-gen-keep-used (cdr ks) used blen (xa-sb-put k t kept) (fx+ n 1))
         (xa-air-m4b-gen-keep-used (cdr ks) used blen kept n)))))
 
@@ -760,7 +760,7 @@
 (def xa-air-m4b-gen-shard-text (rows fa als fpre)
   (if (and (null rows) (null fa))
     ""
-    (let* ((rows2 (xa-air-m4b-gen-subpool-rows rows (list 64 48 32 24 16 12 8 6) (map) 0))
+    (let* ((rows2 (xa-air-m4b-gen-subpool-rows rows (list 64 48 32 24 16 12 9 8) (map) 0))
            (enc1 (xa-air-m4b-gen-records rows2 nil (xa-air-m4b-gen-table) (xa-air-m4b-gen-table) nil))
            (enc (xa-air-m4b-gen-records rows2 t (nth 1 enc1) (nth 2 enc1) (car enc1)))
            (lk (xa-air-m4b-gen-link-line fa als (nth 1 enc)))

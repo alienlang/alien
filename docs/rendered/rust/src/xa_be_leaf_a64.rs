@@ -2782,18 +2782,18 @@ pub fn xa_be_a64_leaf_u_assemble(c_sym: Val, ps: Val, r: Val, tags: Val, stk_cls
     }
 }
 
-/// Reversed AArch64 lifecycle entry guards for `c-sym` branching to `slow` before touching any C argument register.
+/// Reversed AArch64 lifecycle entry guards for `c-sym`: 2 ldar + 1 ldarb OR-ed into x10 with one cbnz to `slow`.
 // local
 fn xa_be_a64_leaf_entry_guards(c_sym: Val, slow: Val) -> Val {
     vec![
-        vec![sym("cbnz"), 9, slow],
+        vec![sym("cbnz"), 10, slow],
+        vec![sym("orr-r"), 10, 10, 9],
         vec![sym("ldar-b"), 9, 9],
         vec![sym("adr-lbl"), 9, "rt_lib_init_errbuf"],
-        vec![sym("cbnz"), 9, slow],
+        vec![sym("orr-r"), 10, 10, 9],
         vec![sym("ldar-x"), 9, 9],
         vec![sym("adr-lbl"), 9, "rt_lib_err_active"],
-        vec![sym("bcond"), "ne", slow],
-        vec![sym("cmp-i"), 9, 1],
+        vec![sym("sub-i"), 10, 9, 1],
         vec![sym("ldar-x"), 9, 9],
         vec![sym("adr-lbl"), 9, "rt_lib_init_state"],
         vec![sym("lbl"), c_sym]
