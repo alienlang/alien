@@ -415,15 +415,36 @@
   (def- clone-h-chunk ((dst (!vec HpackField)) (src (vec HpackField)) (i i64) (n i64)) -> (!vec HpackField)
     (if (fx>= i n) dst (clone-h-chunk (vec-set dst i (vec-ref src i)) src (fx+ i 1) n)))
 
+  ;; Fills 16 consecutive fsizes[base+j] lanes from a newly built 16-slot HpackField chunk (compact loop -> zero L1i bloat!).
+  (def- fill-h-sizes-16 ((sz !i32-vec) (ch (vec HpackField)) (j i64) (base i64)) -> i32-vec
+    (if (fx>= j 16)
+      sz
+      (fill-h-sizes-16 (i32-vec-set sz (fx+ base j) (field-size-inline (vec-ref ch j))) ch (fx+ j 1) base)))
+
+  ;; Zero-vec-set 16-entry flush for aligned full batches (nxs == 16, 99.99% of flushes!): builds the 16-slot chunk in ONE
+  ;; inline `(vec ...)` allocation (eliminates 16 rt_fbip_vec_set calls + 16 write barriers!). The unreachable `c < 0`
+  ;; self-call prevents -O2 from inlining the 16-arg vec literal into hot tb-insert (preserves L1i & binary size).
+  (def- flush-h-16-fast ((ring (vec (vec HpackField))) (fsizes i32-vec) (z128 i32-vec) (c i64) (xs (list HpackField)))
+    -> (values (vec (vec HpackField)) i32-vec)
+    (if (fx< c 0)
+      (flush-h-16-fast ring fsizes z128 0 xs)
+      (let* ((f15 (car xs)) (t14 (cdr xs)) (f14 (car t14)) (t13 (cdr t14)) (f13 (car t13)) (t12 (cdr t13)) (f12 (car t12))
+             (t11 (cdr t12)) (f11 (car t11)) (t10 (cdr t11)) (f10 (car t10)) (t9 (cdr t10)) (f9 (car t9)) (t8 (cdr t9)) (f8 (car t8))
+             (t7 (cdr t8)) (f7 (car t7)) (t6 (cdr t7)) (f6 (car t6)) (t5 (cdr t6)) (f5 (car t5)) (t4 (cdr t5)) (f4 (car t4))
+             (t3 (cdr t4)) (f3 (car t3)) (t2 (cdr t3)) (f2 (car t2)) (t1 (cdr t2)) (f1 (car t1)) (f0 (car (cdr t1)))
+             (ch (vec f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15)))
+        (values (put ring c ch) (fill-h-sizes-16 (i32-vec-add fsizes z128) ch 0 (fxshl c 4))))))
+
   ;; Flushes a 1..16 entry recent batch ending at (id & 15) == 15 into 8x16 ring + flat 128-lane fsizes via cached-zero SIMD copy!
   (def- flush-h-128 ((ring (vec (vec HpackField))) (fsizes i32-vec) (z128 i32-vec) (id i64) (xs (list HpackField)) (nxs i64))
     -> (values (vec (vec HpackField)) i32-vec)
-    (let* ((slot (fxand id 127)) (c (fxshr slot 4))
-           ((dst (!vec HpackField)) (if (fx= nxs 16) (vec-make 16 (empty-field))
-                                      (clone-h-chunk (vec-make 16 (empty-field)) (vec-ref ring c) 0 16)))
-           ((z0 !i32-vec) (i32-vec-add fsizes z128)))
-      (bind ((ch2 (vec HpackField)) (z2 i32-vec)) (fill-h-chunk-sz dst z0 xs slot)
-        (values (put ring c ch2) z2))))
+    (let* ((slot (fxand id 127)) (c (fxshr slot 4)))
+      (if (fx= nxs 16)
+        (flush-h-16-fast ring fsizes z128 c xs)
+        (let* (((dst (!vec HpackField)) (clone-h-chunk (vec-make 16 (empty-field)) (vec-ref ring c) 0 16))
+               ((z0 !i32-vec) (i32-vec-add fsizes z128)))
+          (bind ((ch2 (vec HpackField)) (z2 i32-vec)) (fill-h-chunk-sz dst z0 xs slot)
+            (values (put ring c ch2) z2))))))
 
   ;; Writes an aligned batch of recent entries (id, id-1, ...) into one fresh affine chunk (> 4096 B tables).
   (def- fill-h-chunk ((ch (!vec HpackField)) (xs (list HpackField)) (slot i64) (cm i64)) -> (vec HpackField)
@@ -1282,18 +1303,38 @@
           (let (((lc1 !i64-vec) (i64-vec-set lch j (fxshl pnext 29))))
             (link-e-chunk lc1 ch (fx+ j 1) pf1 nf non-st))))))
 
+  ;; Fills 16 consecutive esizes[base+j] lanes from a newly built 16-slot EncEntry chunk (compact loop -> zero L1i bloat!).
+  (def- fill-e-sizes-16 ((ez !i32-vec) (ch (vec EncEntry)) (j i64) (base i64)) -> i32-vec
+    (if (fx>= j 16)
+      ez
+      (fill-e-sizes-16 (i32-vec-set ez (fx+ base j) (fxand (encentry-id-esz (vec-ref ch j)) 4194303)) ch (fx+ j 1) base)))
+
+  ;; Zero-vec-set 16-entry scatter for full encoder batches (rl == 16, 99.99% of flushes!): builds the 16-slot EncEntry
+  ;; chunk in ONE inline `(vec ...)` (eliminates 16 rt_fbip_vec_set calls + 16 write barriers!). The unreachable `base < 0`
+  ;; self-call prevents -O2 from inlining the 16-arg vec literal into hot et-insert (preserves L1i & binary size).
+  (def- scatter-e-16 ((ez0 !i32-vec) (xs (list EncEntry)) (base i64)) -> (values (vec EncEntry) i32-vec)
+    (if (fx< base 0)
+      (scatter-e-16 ez0 xs 0)
+      (let* ((e15 (car xs)) (t14 (cdr xs)) (e14 (car t14)) (t13 (cdr t14)) (e13 (car t13)) (t12 (cdr t13)) (e12 (car t12))
+             (t11 (cdr t12)) (e11 (car t11)) (t10 (cdr t11)) (e10 (car t10)) (t9 (cdr t10)) (e9 (car t9)) (t8 (cdr t9)) (e8 (car t8))
+             (t7 (cdr t8)) (e7 (car t7)) (t6 (cdr t7)) (e6 (car t6)) (t5 (cdr t6)) (e5 (car t5)) (t4 (cdr t5)) (e4 (car t4))
+             (t3 (cdr t4)) (e3 (car t3)) (t2 (cdr t3)) (e2 (car t2)) (t1 (cdr t2)) (e1 (car t1)) (e0 (car (cdr t1)))
+             (ch (vec e0 e1 e2 e3 e4 e5 e6 e7 e8 e9 e10 e11 e12 e13 e14 e15)))
+        (values ch (fill-e-sizes-16 ez0 ch 0 base)))))
+
   ;; Flushes an aligned 1..16 entry batch ending at (id & 15) == 15 into 8x16 ring + unboxed lchunks + 128-lane esizes + 256-bucket pflat/128-bucket nflat
-  ;; using cached-zero SIMD i32-vec-add (vpaddd) copies!
+  ;; using cached-zero SIMD i32-vec-add (vpaddd) copies and zero-vec-set inline `(vector ...)` for full 16-entry chunks!
   (def- flush-e-batch ((cd ETableCold) (z256 i32-vec) (z128 i32-vec) (id i64) (xs (list EncEntry)) (rl i64) (non-st bool))
     -> ETableCold
     (let* ((ring (etablecold-ring cd)) (lchunks (etablecold-lchunks cd))
            (rc (fxshr (fxand id 127) 4)) (base (fxshl rc 4))
-           ((dst (!vec EncEntry)) (if (fx= rl 16) (vec-make 16 (enc-empty))
-                                    (clone-e-chunk (vec-make 16 (enc-empty)) (vec-ref ring rc) 0)))
            ((ldst !i64-vec) (if (fx= rl 16) (i64-vec-make 16 0)
                               (clone-l-chunk (i64-vec-make 16 0) (vec-ref lchunks rc) 0)))
            ((ez0 !i32-vec) (i32-vec-add (etablecold-esizes cd) z128)))
-      (bind ((ch (vec EncEntry)) (ez2 i32-vec)) (scatter-e-chunk dst ez0 xs 15 base)
+      (bind ((ch (vec EncEntry)) (ez2 i32-vec))
+            (if (fx= rl 16)
+              (scatter-e-16 ez0 xs base)
+              (scatter-e-chunk (clone-e-chunk (vec-make 16 (enc-empty)) (vec-ref ring rc) 0) ez0 xs 15 base))
         (let (((pf !i32-vec) (i32-vec-add (etablecold-pflat cd) z256)))
           (if non-st
             (let (((nf !i32-vec) (i32-vec-add (etablecold-nflat cd) z128)))
