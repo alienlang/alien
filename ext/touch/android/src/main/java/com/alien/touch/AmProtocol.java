@@ -388,6 +388,27 @@ public final class AmProtocol {
             || kind == VIEW_LAZY_LIST;
     }
 
+    /** Strict ASCII identifier validator ([a-z0-9._-]+, 1..maxLen) matching C11 am_ascii_id_valid. */
+    public static boolean isValidAsciiId(String s, int maxLen) {
+        if (s == null || maxLen <= 0) {
+            return false;
+        }
+        int n = s.length();
+        if (n == 0 || n > maxLen) {
+            return false;
+        }
+        for (int i = 0; i < n; i++) {
+            char c = s.charAt(i);
+            boolean ok = (c >= 'a' && c <= 'z')
+                || (c >= '0' && c <= '9')
+                || c == '.' || c == '_' || c == '-';
+            if (!ok) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     public static boolean isI32Prop(int propId) {
         return propId >= PROP_BG_RGBA && propId <= PROP_SCROLL_CONTENT_H;
     }
