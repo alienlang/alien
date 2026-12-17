@@ -1798,6 +1798,19 @@
            (has-b (fx> (car (cdr attrs)) 0)))
       (eval-layer-norm-bwd-pv ldy lx lw eps has-b)))
 
+  ;; Converts an input Tensor list into contiguous pure buffers for an attached evaluator.
+  (def- eval-attached-vecs ((xs (list Tensor)) (acc any)) -> any
+    (if (null xs) (reverse acc)
+      (eval-attached-vecs (cdr xs) (cons (ensure-pure-contiguous-vec (car xs)) acc))))
+
+  ;; Returns the trailing element of a non-empty list.
+  (def- list-tail-elem ((xs any)) -> any
+    (if (null (cdr xs)) (car xs) (list-tail-elem (cdr xs))))
+
+  ;; Invokes an opt-in pure evaluator stored in the tail (eval-fn . expand-fn) pair of attrs.
+  (def- eval-node-attached ((ins (list Tensor)) (attrs any) (dt sym)) -> any
+    (funcall (car (list-tail-elem attrs)) (eval-attached-vecs ins nil) attrs dt))
+
   ;; Dispatches operations that produce a new flat buffer from realized inputs.
   (def- eval-op-buffer ((x Tensor) (op sym) (ins (list Tensor)) (attrs any) (dt sym)) -> any
     (case op
@@ -1845,6 +1858,7 @@
       (tbe-fwd (eval-node-tbe-fwd ins attrs))
       (layer-norm (eval-node-layer-norm ins attrs))
       (layer-norm-bwd (eval-node-layer-norm-bwd ins attrs))
+      ((istft-f64 conv-transpose2d) (eval-node-attached ins attrs dt))
       (else (error "ml-eval-pure: unsupported op"))))
 
   ;; Keeps view metadata separate from operations that produce a new storage buffer.
