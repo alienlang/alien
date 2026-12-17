@@ -2107,6 +2107,41 @@
          fh1 (not (null (get (xa-air-fn-blkidx fh1) "ch")))
          (car (xa-air-verify-mod-opts (xa-air-mk-mod "sc_tidy_hnd" nil (list fh1) nil) t)))))
 
+;; Verify `xa-air-opt-l-fn-core` passes the post-sbpos block vector (`vt-blks2`) matching `valtbl2` into
+;; `xa-air-opt-l-simp-cfg-core` when loop-header sandbox peeling grows the block vector: (1) mutating `p_mut` while
+;; eliminating invariant immutable `fix` `p_k` does not OOB in `mut-wl` and eliminates both loop params; (2) mutating
+;; `p_k` itself across the peeled `__sbpre_` chain blocks immutable substitution into `p_k`/`__sbp_` and verifies.
+(def- xa-air-opt-st-sc-sbpos-grown-mut-p ()
+  (let* ((src1 (cat "(air-module sc_sbpos_ok (func f ((c b1) (v val)) -> (i64) (attrs (effects read write trap div noreturn) loop-opt) "
+                    "(block entry ((c b1) (v val)) (= (k val) (h.const (i 0)) (facts fix immutable)) (jump (lh v k))) "
+                    "(block lh ((p_mut val) (p_k val)) (= (sb i64) (l.tc.load (type i64) (sym sandbox))) "
+                    "(= (eq2 b1) (l.eq sb (i 2))) (br eq2 trp body)) "
+                    "(block trp () (attrs cold) (trap (sym cap))) "
+                    "(block body () (br c (lh p_mut p_k) done)) "
+                    "(block done () (l.store.wb (type val) p_mut (i 0) p_k) (ret (i 0)))))"))
+         (src2 (cat "(air-module sc_sbpos_imm (func f ((c b1) (v val)) -> (i64) (attrs (effects read write trap div noreturn) loop-opt) "
+                    "(block entry ((c b1) (v val)) (= (k val) (h.const (i 0)) (facts fix immutable)) (jump (lh k))) "
+                    "(block lh ((p_k val)) (= (sb i64) (l.tc.load (type i64) (sym sandbox))) "
+                    "(= (eq2 b1) (l.eq sb (i 2))) (br eq2 trp body)) "
+                    "(block trp () (attrs cold) (trap (sym cap))) "
+                    "(block body () (br c (lh p_k) done)) "
+                    "(block done () (l.store.wb (type val) p_k (i 0) v) (ret (i 0)))))"))
+         (p1 (xa-air-parse-str src1))
+         (f10 (if (xa-air-err-p p1) nil (xa-air-opt-st-find-fn (cdr p1) "f")))
+         (f11 (if (null f10) nil (xa-air-opt-l-fn-core f10)))
+         (lh1-id (if (null f11) nil (get (xa-air-fn-blkidx f11) "lh")))
+         (lh1 (if (null lh1-id) nil (vec-ref (xa-air-fn-blocks f11) lh1-id)))
+         (p2 (xa-air-parse-str src2))
+         (f20 (if (xa-air-err-p p2) nil (xa-air-opt-st-find-fn (cdr p2) "f")))
+         (f21 (if (null f20) nil (xa-air-opt-l-fn-core f20)))
+         (pre2-id (if (null f21) nil (get (xa-air-fn-blkidx f21) "__sbpre_5")))
+         (pre2 (if (null pre2-id) nil (vec-ref (xa-air-fn-blocks f21) pre2-id))))
+    (and f11 lh1 (null (xa-air-blk-params lh1))
+         (not (null (get (xa-air-fn-blkidx f11) "__sbtrp_5")))
+         (car (xa-air-verify-mod-opts (xa-air-mk-mod "sc_sbpos_ok" nil (list f11) nil) t))
+         f21 pre2 (pairp (xa-air-blk-params pre2))
+         (car (xa-air-verify-mod-opts (xa-air-mk-mod "sc_sbpos_imm" nil (list f21) nil) t)))))
+
 ;; Collect optimizer regressions for correctly classified runtime returns, FFI guards, and multi-value calls.
 (def- xa-air-opt-st-ffi-mv-checks ()
   (list (xa-air-opt-st-check (xa-air-opt-st-ffi-facts-p) "ffi-rt-facts")
@@ -2156,7 +2191,8 @@
         (xa-air-opt-st-check (xa-word-loop-post-selftest) "word-loop-post-sound")
         (xa-air-opt-st-check (xa-air-opt-st-s261-plog-eq-inter-p) "s261-plog-eq-inter")
         (xa-air-opt-st-check (xa-air-opt-st-s271-sbpos-bg-fold-p) "s271-sbpos-bg-fold")
-        (xa-air-opt-st-check (xa-air-opt-st-sc-lazy-mut-p) "sc-lazy-mut")))
+        (xa-air-opt-st-check (xa-air-opt-st-sc-lazy-mut-p) "sc-lazy-mut")
+        (xa-air-opt-st-check (xa-air-opt-st-sc-sbpos-grown-mut-p) "sc-sbpos-grown-mut")))
 
 ;; Run the AIR-H, AIR-L, and H-to-L optimizer regressions and report the count or failed labels.
 (def xa-air-opt-selftest ()
