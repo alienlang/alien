@@ -1,11 +1,9 @@
 ;;; src/xa_be_x64_term.aln -- x86-64 AIR-L Backend Kit: Terminators, Edge Copies, Block Emission & Post-Emission Sanity Checker (sections 6-7)
 ;;; Shard of the x86-64 AIR-L backend kit (src/xa_be_x64.aln holds the module overview and shard list);
 ;;; pure Stage-0, xa-be-x64- namespace.
-
 ;;; ============================================================================
 ;;; 6. Terminators, Edge Copies & Block Emission
 ;;; ============================================================================
-
 ;; Collect (dst-param-loc . src-arg-loc) parallel-copy pairs for variable arguments on a block edge; 32-byte vector
 ;; params move as "ymmN" register pairs (all 256 bits), never through 16-byte slots.
 (def xa-be-x64-bref-var-pairs (bparams arg-ops vmap loc-map vrep-m acc)
@@ -21,13 +19,11 @@
                    ((fx> (xa-be-x64-v-bytes (xa-air-v-param-type p)) 16) (cons (cons (xa-be-x64-ymm-loc dloc) (xa-be-x64-ymm-loc sloc)) acc))
                    (t (cons (cons (xa-air-ra-parcopy-tag-loc dvid dloc vrep-m) (xa-air-ra-parcopy-tag-loc svid sloc vrep-m)) acc)))))
       (xa-be-x64-bref-var-pairs (cdr bparams) (cdr arg-ops) vmap loc-map vrep-m acc1))))
-
 ;; Whether any edge-copy pair moves a 256-bit "ymmN" register location.
 (def xa-be-x64-pairs-have-ymm-p (pairs)
   (cond ((null pairs) nil)
         ((or (fx>= (xa-be-x64-ymm-id (car (car pairs))) 0) (fx>= (xa-be-x64-ymm-id (cdr (car pairs))) 0)) t)
         (t (xa-be-x64-pairs-have-ymm-p (cdr pairs)))))
-
 ;; Rename every "xmmN" register location of an edge holding a 256-bit copy to "ymmN" so parallel-copy moves all 256 bits.
 (def xa-be-x64-pairs-widen (pairs acc)
   (if (null pairs) (reverse acc)
@@ -35,7 +31,6 @@
            (d1 (if (fx>= (xa-be-x64-xmm-id d) 0) (cat "ymm" (str (xa-be-x64-xmm-id d))) d))
            (s1 (if (fx>= (xa-be-x64-xmm-id s) 0) (cat "ymm" (str (xa-be-x64-xmm-id s))) s)))
       (xa-be-x64-pairs-widen (cdr pairs) (cons (cons d1 s1) acc)))))
-
 ;; Resolve SSA block-argument variable transfers on an outgoing edge into a cycle-free move list
 ;; (fast-pathing 0/1-move non-SIMD edges to skip YMM widening and full parallel-copy cycle resolution).
 (def xa-be-x64-bref-edge-movs (bref air-fn ctx)
@@ -50,7 +45,6 @@
               (let ((d (car (car pairs))) (s (cdr (car pairs)))) (if (equal d s) nil (list (list 'mov d s))))
               (let ((movs (xa-be-x64-resolve-parcopy-fr pairs fr)))
                 (if (and (pairp movs) (eq (car movs) 'err)) (error (cat "Edge parcopy error: " (nth 1 movs))) movs)))))))))
-
 ;; Materialize constant block arguments into their target block-parameter locations on an outgoing edge.
 (def xa-be-x64-const-edge-args (bparams arg-ops loc-map vmap fr data-map st)
   (if (or (null bparams) (null arg-ops)) st
@@ -59,17 +53,14 @@
         (if (eq (xa-air-v-op-tag aop) 'var) st
           (xa-be-x64-move-op-to-xloc (xa-be-x64-vreg-loc (xa-air-v-param-name p) loc-map vmap fr)
             aop loc-map vmap fr (xa-air-v-type-is-p (xa-air-v-param-type p) "val") data-map st))))))
-
 ;; Return true if a block reference passes any non-variable (constant) edge argument.
 (def xa-be-x64-edge-has-const-p (arg-ops)
   (cond ((null arg-ops) nil) ((not (eq (xa-air-v-op-tag (car arg-ops)) 'var)) t) (t (xa-be-x64-edge-has-const-p (cdr arg-ops)))))
-
 ;; Check whether branching to a block reference requires emitting any variable/constant edge copies or loop-header GC scrubs.
 (def xa-be-x64-bref-has-copies-p (bref air-fn ctx)
   (let ((bargs (xa-air-v-op-arg2 bref)))
     (or (and (not (null bargs)) (or (xa-be-x64-edge-has-const-p bargs) (pairp (xa-be-x64-bref-edge-movs bref air-fn ctx))))
         (pairp (xa-be-x64-backedge-scrub-locs bref air-fn ctx)))))
-
 ;; Emit pre-resolved variable parcopy moves, constant argument materializations, and loop-header dead GC-slot scrubs.
 (def xa-be-x64-emit-edge-copies-movs (movs bref air-fn ctx st)
   (let* ((bargs (xa-air-v-op-arg2 bref)) (slocs (xa-be-x64-backedge-scrub-locs bref air-fn ctx))
@@ -1977,8 +1968,8 @@
   (if (fx>= i n)
     (xa-dws-x64-ckpt-end insts n st0)
     (let* ((st (xa-dws-x64-ckpt-at insts i st0))
-           (ins (xa-air-v-inst-at insts i))
-           (op0-raw (xa-air-inst-op ins))
+           (ins (if (vecp insts) (vec-ref insts i) (nth i insts)))
+           (op0-raw (if (vecp ins) (vec-ref ins 2) (nth 2 ins)))
            (opstr (if (stringp op0-raw) op0-raw (str op0-raw)))
            (oplen (len opstr))
            (c0 (if (fx> oplen 0) (char-code-at opstr 0) 0))
@@ -1986,7 +1977,7 @@
            (rmw (xa-be-x64-rmw-entry ctx ins))
            ;; No lookahead fusion may swallow a later instruction of a fused read-modify-write triple.
            (has-next (and (fx< (fx+ i 1) n) (not (xa-be-x64-rmw-near-p ctx insts (fx+ i 1) (fx+ i 4) n))))
-           (ins1 (if has-next (xa-air-v-inst-at insts (fx+ i 1)) nil))
+           (ins1 (if has-next (if (vecp insts) (vec-ref insts (fx+ i 1)) (nth (fx+ i 1) insts)) nil))
            (vfused (if (and has-next (fx= c0 118)) (xa-be-x64-try-vload-widen ins ins1 ctx st) nil))
            (rot (if (and has-next (fx= c0 108) (fx= c2 115)) (xa-be-x64-try-rotate insts i n air-fn ctx st) nil))
            (adc (if (and has-next (fx= c0 108) (fx= c2 97) (equal opstr "l.add.c")) (xa-be-x64-try-addc-adc insts i n ctx st) nil))
@@ -2812,64 +2803,87 @@
 
 ;; Final single-pass microarch cleanup: dead `[rbp+off]` stores, dup const slots, slot->reg reload forward, copy-chain
 ;; break, branch-over-jmp inversion, fallthrough jmp deletion, and `cmp`/`test`+`jcc` macro-fusion adjacency.
+(def- xa-be-x64-up-walk-fall (ins op r1 smin ks sm acc)
+  (if (and (pairp r1) (pairp (cdr r1)) (or (fx= (car (cadr r1)) 5) (fx= (car (cadr r1)) 6))
+           (xa-be-x64-up-cmp-indep-p ins (car r1)))
+    (let ((ks1 (if (fx= smin 0) nil (xa-be-x64-up-next-ks (car r1) (car (car r1)) smin ks acc)))
+          (sm1 (if (fx= smin 0) nil (xa-be-x64-up-next-sm (car r1) (car (car r1)) smin sm))))
+      (xa-be-x64-up-walk (cdr (cdr r1)) smin ks1 sm1 (cons (cadr r1) (cons ins (cons (car r1) acc)))))
+    (xa-be-x64-up-walk r1 smin (if (fx= smin 0) nil (xa-be-x64-up-next-ks ins op smin ks acc))
+      (if (fx= smin 0) nil (xa-be-x64-up-next-sm ins op smin sm)) (cons ins acc))))
+
 (def- xa-be-x64-up-walk (xs smin ks sm acc)
   (if (null xs)
     (reverse acc)
     (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
-      (cond
-        ((and (fx< smin 0) (or (fx= op 142) (fx= op 3)) (fx= (nth 1 ins) 5)
-              (let ((off (nth 2 ins)))
-                (and (fx< off -8) (fx>= off smin) (fx= (fxand off 7) 0) (xa-be-x64-up-dead-rbp-st-p off r1 16))))
-         (xa-be-x64-up-walk r1 smin
-           (if (null ks) nil (xa-be-x64-peep-al-del-slot-overlap (nth 2 ins) 8 ks nil))
-           (if (null sm) nil (xa-be-x64-peep-al-del-slot-overlap (nth 2 ins) 8 sm nil)) acc))
-        ((and (fx< smin 0) (fx= op 142) (fx= (nth 1 ins) 5) (not (null ks))
-              (let ((off (nth 2 ins)))
-                (and (or (fx= off -8) (and (fx< off -8) (fx>= off smin)))
-                     (equal (xa-air-ra-alist-get-int off ks) (nth 3 ins)))))
-         (xa-be-x64-up-walk r1 smin ks sm acc))
-        ((and (fx< smin 0) (fx= op 2) (fx= (nth 2 ins) 5) (fx< (nth 3 ins) -8) (fx>= (nth 3 ins) smin)
-              (not (fx= (nth 1 ins) 4)) (not (fx= (nth 1 ins) 5))
-              (or (and (not (null ks)) (numberp (xa-air-ra-alist-get-int (nth 3 ins) ks)))
-                  (and (not (null sm)) (not (null (xa-air-ra-alist-get-int (nth 3 ins) sm))))))
-         (let* ((d (nth 1 ins)) (off (nth 3 ins))
-                (kv (if (null ks) nil (xa-air-ra-alist-get-int off ks)))
-                (sr (if (numberp kv) nil (xa-air-ra-alist-get-int off sm))))
-           (cond
-             ((numberp kv) (xa-be-x64-up-walk r1 smin ks (if (null sm) nil (xa-be-x64-peep-al-del-slot-reg d sm nil)) (cons (list 4 d kv) acc)))
-             ((fx= sr d) (xa-be-x64-up-walk r1 smin ks sm acc))
-             (t (xa-be-x64-up-walk r1 smin ks (if (null sm) nil (xa-be-x64-peep-al-del-slot-reg d sm nil)) (cons (list 1 d sr) acc))))))
-        ((and (fx< smin 0) (fx= op 3) (fx= (nth 1 ins) 5) (fx< (nth 2 ins) -8) (fx>= (nth 2 ins) smin)
-              (not (fx= (nth 3 ins) 4)) (not (fx= (nth 3 ins) 5))
-              (pairp r1) (fx= (car (car r1)) 2) (fx= (nth 1 (car r1)) (nth 3 ins)) (fx= (nth 2 (car r1)) 5)
-              (not (fx= (nth 3 (car r1)) (nth 2 ins)))
-              (pairp (cdr r1)) (fx= (car (cadr r1)) 2) (fx= (nth 2 (cadr r1)) 5) (fx= (nth 3 (cadr r1)) (nth 2 ins))
-              (not (fx= (nth 1 (cadr r1)) 4)) (not (fx= (nth 1 (cadr r1)) 5))
-              (not (fx= (nth 1 (cadr r1)) (nth 3 ins))))
-         (let* ((m1 (list 1 (nth 1 (cadr r1)) (nth 3 ins)))
-                (ks1 (xa-be-x64-up-next-ks (car r1) 2 smin (xa-be-x64-up-next-ks m1 1 smin (xa-be-x64-up-next-ks ins 3 smin ks acc) acc) acc))
-                (sm1 (xa-be-x64-up-next-sm (car r1) 2 smin (xa-be-x64-up-next-sm m1 1 smin (xa-be-x64-up-next-sm ins 3 smin sm)))))
-           (xa-be-x64-up-walk (cdr (cdr r1)) smin ks1 sm1 (cons (car r1) (cons m1 (cons ins acc))))))
-        ((and (fx= op 1) (not (fx= (nth 1 ins) 4)) (not (fx= (nth 1 ins) 5))
-              (not (fx= (nth 2 ins) 4)) (not (fx= (nth 2 ins) 5)) (not (fx= (nth 1 ins) (nth 2 ins)))
-              (pairp r1) (fx= (car (car r1)) 1) (fx= (nth 2 (car r1)) (nth 1 ins))
-              (not (fx= (nth 1 (car r1)) 4)) (not (fx= (nth 1 (car r1)) 5)) (not (fx= (nth 1 (car r1)) (nth 2 ins))))
-         (let* ((m2 (list 1 (nth 1 (car r1)) (nth 2 ins)))
-                (sm1 (xa-be-x64-up-next-sm m2 1 smin (xa-be-x64-up-next-sm ins 1 smin sm))))
-           (xa-be-x64-up-walk (cdr r1) smin ks sm1 (cons m2 (cons ins acc)))))
-        ((and (or (fx= op 5) (fx= op 6)) (xa-be-x64-invertible-cc-p (nth 1 ins))
-              (pairp r1) (fx= (car (car r1)) 7) (xa-be-x64-peep-local-lbl-p (nth 1 (car r1)))
-              (pairp (cdr r1)) (fx= (car (cadr r1)) 0) (equal (nth 1 (cadr r1)) (nth 2 ins)))
-         (xa-be-x64-up-walk (cdr r1) smin ks sm (cons (list 5 (xa-be-x64-invert-cc (nth 1 ins)) (nth 1 (car r1))) acc)))
-        ((and (fx= op 7) (pairp r1) (fx= (car (car r1)) 0) (equal (nth 1 (car r1)) (nth 1 ins)))
-         (xa-be-x64-up-walk r1 smin ks sm acc))
-        ((and (pairp r1) (pairp (cdr r1)) (or (fx= (car (cadr r1)) 5) (fx= (car (cadr r1)) 6))
-              (xa-be-x64-up-cmp-indep-p ins (car r1)))
-         (let ((ks1 (if (fx= smin 0) nil (xa-be-x64-up-next-ks (car r1) (car (car r1)) smin ks acc)))
-               (sm1 (if (fx= smin 0) nil (xa-be-x64-up-next-sm (car r1) (car (car r1)) smin sm))))
-           (xa-be-x64-up-walk (cdr (cdr r1)) smin ks1 sm1 (cons (cadr r1) (cons ins (cons (car r1) acc))))))
-        (t (xa-be-x64-up-walk r1 smin (if (fx= smin 0) nil (xa-be-x64-up-next-ks ins op smin ks acc))
-             (if (fx= smin 0) nil (xa-be-x64-up-next-sm ins op smin sm)) (cons ins acc)))))))
+      (case op
+        (142
+         (cond
+           ((and (fx< smin 0) (fx= (nth 1 ins) 5)
+                 (let ((off (nth 2 ins)))
+                   (and (fx< off -8) (fx>= off smin) (fx= (fxand off 7) 0) (xa-be-x64-up-dead-rbp-st-p off r1 16))))
+            (xa-be-x64-up-walk r1 smin
+              (if (null ks) nil (xa-be-x64-peep-al-del-slot-overlap (nth 2 ins) 8 ks nil))
+              (if (null sm) nil (xa-be-x64-peep-al-del-slot-overlap (nth 2 ins) 8 sm nil)) acc))
+           ((and (fx< smin 0) (fx= (nth 1 ins) 5) (not (null ks))
+                 (let ((off (nth 2 ins)))
+                   (and (or (fx= off -8) (and (fx< off -8) (fx>= off smin)))
+                        (equal (xa-air-ra-alist-get-int off ks) (nth 3 ins)))))
+            (xa-be-x64-up-walk r1 smin ks sm acc))
+           (t (xa-be-x64-up-walk-fall ins op r1 smin ks sm acc))))
+        (3
+         (cond
+           ((and (fx< smin 0) (fx= (nth 1 ins) 5)
+                 (let ((off (nth 2 ins)))
+                   (and (fx< off -8) (fx>= off smin) (fx= (fxand off 7) 0) (xa-be-x64-up-dead-rbp-st-p off r1 16))))
+            (xa-be-x64-up-walk r1 smin
+              (if (null ks) nil (xa-be-x64-peep-al-del-slot-overlap (nth 2 ins) 8 ks nil))
+              (if (null sm) nil (xa-be-x64-peep-al-del-slot-overlap (nth 2 ins) 8 sm nil)) acc))
+           ((and (fx< smin 0) (fx= (nth 1 ins) 5) (fx< (nth 2 ins) -8) (fx>= (nth 2 ins) smin)
+                 (not (fx= (nth 3 ins) 4)) (not (fx= (nth 3 ins) 5))
+                 (pairp r1) (fx= (car (car r1)) 2) (fx= (nth 1 (car r1)) (nth 3 ins)) (fx= (nth 2 (car r1)) 5)
+                 (not (fx= (nth 3 (car r1)) (nth 2 ins)))
+                 (pairp (cdr r1)) (fx= (car (cadr r1)) 2) (fx= (nth 2 (cadr r1)) 5) (fx= (nth 3 (cadr r1)) (nth 2 ins))
+                 (not (fx= (nth 1 (cadr r1)) 4)) (not (fx= (nth 1 (cadr r1)) 5))
+                 (not (fx= (nth 1 (cadr r1)) (nth 3 ins))))
+            (let* ((m1 (list 1 (nth 1 (cadr r1)) (nth 3 ins)))
+                   (ks1 (xa-be-x64-up-next-ks (car r1) 2 smin (xa-be-x64-up-next-ks m1 1 smin (xa-be-x64-up-next-ks ins 3 smin ks acc) acc) acc))
+                   (sm1 (xa-be-x64-up-next-sm (car r1) 2 smin (xa-be-x64-up-next-sm m1 1 smin (xa-be-x64-up-next-sm ins 3 smin sm)))))
+              (xa-be-x64-up-walk (cdr (cdr r1)) smin ks1 sm1 (cons (car r1) (cons m1 (cons ins acc))))))
+           (t (xa-be-x64-up-walk-fall ins op r1 smin ks sm acc))))
+        (2
+         (if (and (fx< smin 0) (fx= (nth 2 ins) 5) (fx< (nth 3 ins) -8) (fx>= (nth 3 ins) smin)
+                  (not (fx= (nth 1 ins) 4)) (not (fx= (nth 1 ins) 5))
+                  (or (and (not (null ks)) (numberp (xa-air-ra-alist-get-int (nth 3 ins) ks)))
+                      (and (not (null sm)) (not (null (xa-air-ra-alist-get-int (nth 3 ins) sm))))))
+           (let* ((d (nth 1 ins)) (off (nth 3 ins))
+                  (kv (if (null ks) nil (xa-air-ra-alist-get-int off ks)))
+                  (sr (if (numberp kv) nil (xa-air-ra-alist-get-int off sm))))
+             (cond
+               ((numberp kv) (xa-be-x64-up-walk r1 smin ks (if (null sm) nil (xa-be-x64-peep-al-del-slot-reg d sm nil)) (cons (list 4 d kv) acc)))
+               ((fx= sr d) (xa-be-x64-up-walk r1 smin ks sm acc))
+               (t (xa-be-x64-up-walk r1 smin ks (if (null sm) nil (xa-be-x64-peep-al-del-slot-reg d sm nil)) (cons (list 1 d sr) acc)))))
+           (xa-be-x64-up-walk-fall ins op r1 smin ks sm acc)))
+        (1
+         (if (and (not (fx= (nth 1 ins) 4)) (not (fx= (nth 1 ins) 5))
+                  (not (fx= (nth 2 ins) 4)) (not (fx= (nth 2 ins) 5)) (not (fx= (nth 1 ins) (nth 2 ins)))
+                  (pairp r1) (fx= (car (car r1)) 1) (fx= (nth 2 (car r1)) (nth 1 ins))
+                  (not (fx= (nth 1 (car r1)) 4)) (not (fx= (nth 1 (car r1)) 5)) (not (fx= (nth 1 (car r1)) (nth 2 ins))))
+           (let* ((m2 (list 1 (nth 1 (car r1)) (nth 2 ins)))
+                  (sm1 (xa-be-x64-up-next-sm m2 1 smin (xa-be-x64-up-next-sm ins 1 smin sm))))
+             (xa-be-x64-up-walk (cdr r1) smin ks sm1 (cons m2 (cons ins acc))))
+           (xa-be-x64-up-walk-fall ins op r1 smin ks sm acc)))
+        ((5 6)
+         (if (and (xa-be-x64-invertible-cc-p (nth 1 ins))
+                  (pairp r1) (fx= (car (car r1)) 7) (xa-be-x64-peep-local-lbl-p (nth 1 (car r1)))
+                  (pairp (cdr r1)) (fx= (car (cadr r1)) 0) (equal (nth 1 (cadr r1)) (nth 2 ins)))
+           (xa-be-x64-up-walk (cdr r1) smin ks sm (cons (list 5 (xa-be-x64-invert-cc (nth 1 ins)) (nth 1 (car r1))) acc))
+           (xa-be-x64-up-walk-fall ins op r1 smin ks sm acc)))
+        (7
+         (if (and (pairp r1) (fx= (car (car r1)) 0) (equal (nth 1 (car r1)) (nth 1 ins)))
+           (xa-be-x64-up-walk r1 smin ks sm acc)
+           (xa-be-x64-up-walk-fall ins op r1 smin ks sm acc)))
+        (else (xa-be-x64-up-walk-fall ins op r1 smin ks sm acc))))))
 
 ;; True when `xs` contains a `(23/24 r _); (5/6 "o" _); (1 _ r)` overflow-copy candidate (0-alloc prescan).
 (def- xa-be-x64-ovf-has-jo-p (xs)
