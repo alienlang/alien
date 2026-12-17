@@ -6623,21 +6623,125 @@ theorem p23_bmp_dib_and_supported_valid (dib bits codec : Int) (top : Bool)
           · simp only [c36, dite_false] at hsup
             exact False.elim (Bool.false_ne_true hsup)
 
-private theorem ctz_step_bounds (P : Prop) [Decidable P] (n d : Int)
-    (hn0 : 0 ≤ n) (hn1 : n ≤ 30) (hd0 : 1 ≤ d) (hd1 : d ≤ 16) :
-    let r := if _h : P then aFxAddInt n d else n
-    n ≤ r ∧ r ≤ n + d := by
+private theorem and_nonneg_eq (a b : Int)
+    (ha0 : 0 ≤ a) (ha1 : a < 1152921504606846976)
+    (hb0 : 0 ≤ b) (hb1 : b < 1152921504606846976) :
+    aFxAndInt a b = ((a.toNat &&& b.toNat : Nat) : Int) := by
+  unfold aFxAndInt
+  have hma : Int.emod a aFxModVal = a := Int.emod_eq_of_lt ha0 (by simp only [aFxModVal]; omega)
+  have hmb : Int.emod b aFxModVal = b := Int.emod_eq_of_lt hb0 (by simp only [aFxModVal]; omega)
+  rw [hma, hmb]
+  have hle : (a.toNat &&& b.toNat) ≤ a.toNat := Nat.and_le_left
+  have hcoe : Int.ofNat (a.toNat &&& b.toNat) = ((a.toNat &&& b.toNat : Nat) : Int) := rfl
+  rw [hcoe]
+  exact wrap_id ((a.toNat &&& b.toNat : Nat) : Int) (by omega) (by omega)
+
+private theorem or_u32_eq (a b : Int)
+    (ha0 : 0 ≤ a) (ha1 : a < 4294967296)
+    (hb0 : 0 ≤ b) (hb1 : b < 4294967296) :
+    aFxOrInt a b = ((a.toNat ||| b.toNat : Nat) : Int) ∧
+    (a.toNat ||| b.toNat) < 4294967296 := by
+  have hlt : (a.toNat ||| b.toNat) < 2 ^ 32 := Nat.or_lt_two_pow (by omega) (by omega)
+  have hlt' : (a.toNat ||| b.toNat) < 4294967296 := by omega
+  refine ⟨?_, hlt'⟩
+  unfold aFxOrInt
+  have hma : Int.emod a aFxModVal = a := Int.emod_eq_of_lt ha0 (by simp only [aFxModVal]; omega)
+  have hmb : Int.emod b aFxModVal = b := Int.emod_eq_of_lt hb0 (by simp only [aFxModVal]; omega)
+  rw [hma, hmb]
+  have hcoe : Int.ofNat (a.toNat ||| b.toNat) = ((a.toNat ||| b.toNat : Nat) : Int) := rfl
+  rw [hcoe]
+  exact wrap_id ((a.toNat ||| b.toNat : Nat) : Int) (by omega) (by omega)
+
+private theorem ctz_step_exact (mask n x : Int) (k : Nat) (ki m d d2 : Int)
+    (hm0 : 1 ≤ mask) (hm1 : mask < 4294967296)
+    (hn0 : 0 ≤ n) (hnk : n + ki ≤ 31) (hki : (k : Int) = ki) (hk1 : 1 ≤ k) (hk8 : k ≤ 8)
+    (hd : d = (2 : Int) ^ k) (hmd : m = d - 1) (hd2 : d2 = d * d) (hdpos : 2 ≤ d)
+    (hx_eq : x = mask / ((2 : Int) ^ n.toNat))
+    (hmod : mask % ((2 : Int) ^ n.toNat) = 0)
+    (hx_lo : 1 ≤ x) (hx_hi : x ≤ mask) (hx_nz : x % d2 ≠ 0) :
+    let cond := aFxWrap (aFxAndInt x m) = 0
+    let n' := if _h : cond then aFxAddInt n ki else n
+    let x' := if _h : cond then aFxShrInt x ki else x
+    0 ≤ n' ∧ n' ≤ n + ki ∧
+    x' = mask / ((2 : Int) ^ n'.toNat) ∧
+    mask % ((2 : Int) ^ n'.toNat) = 0 ∧
+    1 ≤ x' ∧ x' ≤ mask ∧ x' % d ≠ 0 := by
   dsimp only []
-  by_cases h : P
-  · simp only [h, dite_true]
-    rw [add_id n d (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
-    omega
-  · simp only [h, dite_false]; omega
+  have hand : aFxAndInt x m = x % d :=
+    and_pow2_sub1_nonneg x k m d (by omega) (by omega) hd hmd (by omega)
+  have hwrap : aFxWrap (aFxAndInt x m) = x % d := by
+    rw [hand]
+    have h1 : 0 ≤ x % d := Int.emod_nonneg x (by omega)
+    have h2 : x % d < d := Int.emod_lt_of_pos x (by omega)
+    have h3 : d ≤ 256 := by
+      have : (2 : Nat) ^ k ≤ 2 ^ 8 := Nat.pow_le_pow_right (by decide) hk8
+      have hcoe := two_pow_coe k
+      omega
+    exact wrap_id (x % d) (by omega) (by omega)
+  by_cases hc : x % d = 0
+  · have hct : aFxWrap (aFxAndInt x m) = 0 := by rw [hwrap]; exact hc
+    simp only [hct, dite_true]
+    have hadd : aFxAddInt n ki = n + ki :=
+      add_id n ki (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+    have hshr : aFxShrInt x ki = x / d :=
+      shr_id x ki d (by omega) (by omega) (by omega) (by omega) (by rw [← hki]; simpa using hd.symm) (by omega)
+    rw [hadd, hshr]
+    have hpow_pos : 1 ≤ (2 : Int) ^ n.toNat := by
+      have h1 : (1 : Nat) ≤ 2 ^ n.toNat := Nat.one_le_two_pow
+      have h2 := two_pow_coe n.toNat
+      omega
+    have htoNat : (n + ki).toNat = n.toNat + k := by omega
+    have hpow_add : (2 : Int) ^ (n + ki).toNat = ((2 : Int) ^ n.toNat) * d := by
+      rw [htoNat, Int.pow_add, ← hd]
+    have hmul_x : ((2 : Int) ^ n.toNat) * x = mask := by
+      have hdm := Int.mul_ediv_add_emod mask ((2 : Int) ^ n.toNat)
+      rw [← hx_eq, hmod, Int.add_zero] at hdm
+      exact hdm
+    have hmul_q : d * (x / d) = x := by
+      have hdm := Int.mul_ediv_add_emod x d
+      rw [hc, Int.add_zero] at hdm
+      exact hdm
+    have hmul_all : (((2 : Int) ^ n.toNat) * d) * (x / d) = mask := by
+      rw [Int.mul_assoc, hmul_q, hmul_x]
+    have hdiv_all : mask / (((2 : Int) ^ n.toNat) * d) = x / d := by
+      rw [← hmul_all]
+      exact Int.mul_ediv_cancel_left (x / d) (by have := Int.mul_pos (by omega : (0 : Int) < (2 : Int) ^ n.toNat) (by omega : (0 : Int) < d); omega)
+    have hmod_all : mask % (((2 : Int) ^ n.toNat) * d) = 0 := by
+      rw [← hmul_all]
+      exact Int.mul_emod_right (((2 : Int) ^ n.toNat) * d) (x / d)
+    have hq_lo : 1 ≤ x / d := by
+      have hdx : d ≤ x := by
+        by_cases hlt : x < d
+        · have hm' : x % d = x := Int.emod_eq_of_lt (by omega) hlt
+          omega
+        · omega
+      have hqp : 0 < x / d := Int.ediv_pos_of_pos_of_dvd (by omega) (by omega) (Int.dvd_of_emod_eq_zero hc)
+      omega
+    have hq_hi : x / d ≤ mask := by
+      have := Int.ediv_le_self d (by omega : 0 ≤ x)
+      omega
+    have hq_nz : (x / d) % d ≠ 0 := by
+      intro hz
+      have hdm := Int.mul_ediv_add_emod (x / d) d
+      rw [hz, Int.add_zero] at hdm
+      have hx_d2 : d2 * ((x / d) / d) = x := by
+        rw [hd2, Int.mul_assoc, hdm, hmul_q]
+      have hmz : x % d2 = 0 := by
+        rw [← hx_d2]
+        exact Int.mul_emod_right d2 ((x / d) / d)
+      exact hx_nz hmz
+    rw [hpow_add]
+    exact ⟨by omega, by omega, hdiv_all.symm, hmod_all, hq_lo, hq_hi, hq_nz⟩
+  · have hcf : ¬ (aFxWrap (aFxAndInt x m) = 0) := by rw [hwrap]; exact hc
+    simp only [hcf, dite_false]
+    exact ⟨hn0, by omega, hx_eq, hmod, hx_lo, hx_hi, hc⟩
 
 theorem p23_bmp_ctz32_bounds (mask : Int)
     (hm0 : 1 ≤ mask) (hm1 : mask < 4294967296) :
     let sh := bmp_geom_bmp_ctz32_typed mask
-    0 ≤ sh ∧ sh ≤ 31 ∧ (mask < 65536 → sh ≤ 15) := by
+    0 ≤ sh ∧ sh ≤ 31 ∧ (mask < 65536 → sh ≤ 15) ∧
+    mask % ((2 : Int) ^ sh.toNat) = 0 ∧
+    (mask / ((2 : Int) ^ sh.toNat)) % 2 = 1 := by
   dsimp only []
   unfold bmp_geom_bmp_ctz32_typed
   rw [wrap_id mask (by omega) (by omega), wrap_c 0]
@@ -6654,32 +6758,67 @@ theorem p23_bmp_ctz32_bounds (mask : Int)
   let n3 : Int := if _h : aFxWrap (aFxAndInt x2 3) = 0 then aFxAddInt n2 2 else n2
   let x3 : Int := if _h : aFxWrap (aFxAndInt x2 3) = 0 then aFxShrInt x2 2 else x2
   let n4 : Int := if _h : aFxWrap (aFxAndInt x3 1) = 0 then aFxAddInt n3 1 else n3
-  have hn0_b : 0 ≤ n0 ∧ n0 ≤ 16 ∧ (mask < 65536 → n0 = 0) := by
-    dsimp only [n0]
+  have h0 : 0 ≤ n0 ∧ n0 ≤ 16 ∧ (mask < 65536 → n0 = 0) ∧
+      x0 = mask / ((2 : Int) ^ n0.toNat) ∧ mask % ((2 : Int) ^ n0.toNat) = 0 ∧
+      1 ≤ x0 ∧ x0 ≤ mask ∧ x0 % 65536 ≠ 0 := by
+    dsimp only [x0, n0]
     by_cases h16 : mask % 65536 = 0
     · simp only [h16, dite_true]
-      refine ⟨by omega, by omega, fun hlt => ?_⟩
+      have hshr : aFxShrInt mask 16 = mask / 65536 :=
+        shr_id mask 16 65536 (by omega) (by omega) (by decide) (by decide) (by decide) (by decide)
+      have hpow : ((2 : Int) ^ (16 : Int).toNat) = 65536 := by decide
+      rw [hshr, hpow]
+      have hq_lo : 1 ≤ mask / 65536 := by omega
+      have hq_hi : mask / 65536 < 65536 := by omega
+      have hq_mod : (mask / 65536) % 65536 = mask / 65536 := Int.emod_eq_of_lt (by omega) hq_hi
+      refine ⟨by omega, by omega, fun hlt => ?_, rfl, h16, hq_lo, by omega, by omega⟩
       have hmod : Int.emod mask 65536 = mask := Int.emod_eq_of_lt (by omega) hlt
       have he : Int.emod mask 65536 = mask % 65536 := rfl
       omega
     · simp only [h16, dite_false]
-      exact ⟨by omega, by omega, fun _ => trivial⟩
-  have hn1_b := ctz_step_bounds (aFxWrap (aFxAndInt x0 255) = 0) n0 8 (by omega) (by omega) (by decide) (by decide)
-  have hn2_b := ctz_step_bounds (aFxWrap (aFxAndInt x1 15) = 0) n1 4 (by omega) (by omega) (by decide) (by decide)
-  have hn3_b := ctz_step_bounds (aFxWrap (aFxAndInt x2 3) = 0) n2 2 (by omega) (by omega) (by decide) (by decide)
-  have hn4_b := ctz_step_bounds (aFxWrap (aFxAndInt x3 1) = 0) n3 1 (by omega) (by omega) (by decide) (by decide)
-  change 0 ≤ n4 ∧ n4 ≤ 31 ∧ (mask < 65536 → n4 ≤ 15)
+      have hshr : aFxShrInt mask 0 = mask / 1 :=
+        shr_id mask 0 1 (by omega) (by omega) (by decide) (by decide) (by decide) (by decide)
+      have hpow : ((2 : Int) ^ (0 : Int).toNat) = 1 := by decide
+      rw [hshr, hpow]
+      refine ⟨by omega, by omega, fun _ => trivial, rfl, by omega, by omega, by omega, ?_⟩
+      simpa using h16
+  have h1 := ctz_step_exact mask n0 x0 8 8 255 256 65536 hm0 hm1 h0.1 (by omega) rfl (by decide) (by decide)
+    (by decide) (by decide) (by decide) (by decide) h0.2.2.2.1 h0.2.2.2.2.1 h0.2.2.2.2.2.1 h0.2.2.2.2.2.2.1 h0.2.2.2.2.2.2.2
+  dsimp only [] at h1
+  have h2 := ctz_step_exact mask n1 x1 4 4 15 16 256 hm0 hm1 h1.1 (by omega) rfl (by decide) (by decide)
+    (by decide) (by decide) (by decide) (by decide) h1.2.2.1 h1.2.2.2.1 h1.2.2.2.2.1 h1.2.2.2.2.2.1 h1.2.2.2.2.2.2
+  dsimp only [] at h2
+  have h3 := ctz_step_exact mask n2 x2 2 2 3 4 16 hm0 hm1 h2.1 (by omega) rfl (by decide) (by decide)
+    (by decide) (by decide) (by decide) (by decide) h2.2.2.1 h2.2.2.2.1 h2.2.2.2.2.1 h2.2.2.2.2.2.1 h2.2.2.2.2.2.2
+  dsimp only [] at h3
+  have h4 := ctz_step_exact mask n3 x3 1 1 1 2 4 hm0 hm1 h3.1 (by omega) rfl (by decide) (by decide)
+    (by decide) (by decide) (by decide) (by decide) h3.2.2.1 h3.2.2.2.1 h3.2.2.2.2.1 h3.2.2.2.2.2.1 h3.2.2.2.2.2.2
+  dsimp only [] at h4
+  change 0 ≤ n4 ∧ n4 ≤ 31 ∧ (mask < 65536 → n4 ≤ 15) ∧
+    mask % ((2 : Int) ^ n4.toNat) = 0 ∧ (mask / ((2 : Int) ^ n4.toNat)) % 2 = 1
+  have hodd : (mask / ((2 : Int) ^ n4.toNat)) % 2 = 1 := by
+    have hnz : (mask / ((2 : Int) ^ n4.toNat)) % 2 ≠ 0 := by
+      have h4eq : (if _h : aFxWrap (aFxAndInt x3 1) = 0 then aFxShrInt x3 1 else x3) = mask / ((2 : Int) ^ n4.toNat) := h4.2.2.1
+      rw [← h4eq]; exact h4.2.2.2.2.2.2
+    omega
+  refine ⟨h4.1, by omega, fun hlt => ?_, h4.2.2.2.1, hodd⟩
+  have hn0z := h0.2.2.1 hlt
   omega
 
 theorem p23_bmp_mask_max_bounds (mask bits : Int)
     (hm0 : -1152921504606846976 ≤ mask) (hm1 : mask < 1152921504606846976)
     (hb0 : -1152921504606846976 ≤ bits) (hb1 : bits < 1152921504606846976) :
     bmp_geom_bmp_mask_max_typed mask bits > 0 →
+      let sh := bmp_geom_bmp_ctz32_typed mask
+      let m := bmp_geom_bmp_mask_max_typed mask bits
       (bits = 16 ∨ bits = 32) ∧
       1 ≤ mask ∧ mask < (if bits = 16 then 65536 else 4294967296) ∧
-      0 ≤ bmp_geom_bmp_ctz32_typed mask ∧ bmp_geom_bmp_ctz32_typed mask < bits ∧
-      1 ≤ bmp_geom_bmp_mask_max_typed mask bits ∧ bmp_geom_bmp_mask_max_typed mask bits ≤ mask := by
+      0 ≤ sh ∧ sh < bits ∧
+      1 ≤ m ∧ m ≤ mask ∧ m < 4294967296 ∧
+      m * ((2 : Int) ^ sh.toNat) = mask ∧
+      (m.toNat &&& (m + 1).toNat) = 0 := by
   intro hpos
+  dsimp only []
   unfold bmp_geom_bmp_mask_max_typed at hpos ⊢
   rw [wrap_id bits hb0 hb1, wrap_id mask hm0 hm1, wrap_c 16, wrap_c 32, wrap_c 0] at hpos ⊢
   by_cases hbits : (!(decide (bits = 16) || decide (bits = 32))) = true
@@ -6712,7 +6851,7 @@ theorem p23_bmp_mask_max_bounds (mask bits : Int)
       dsimp only [] at hctz
       have hsh_lt : bmp_geom_bmp_ctz32_typed mask < bits := by
         rcases hb_or with rfl | rfl
-        · simp only [ite_true] at hm_hi; have := hctz.2.2 hm_hi; omega
+        · simp only [ite_true] at hm_hi; have := hctz.2.2.1 hm_hi; omega
         · omega
       generalize hsh_eq : bmp_geom_bmp_ctz32_typed mask = sh at hpos hctz hsh_lt ⊢
       have hd_pos : 1 ≤ (2 : Int) ^ sh.toNat := by
@@ -6724,9 +6863,214 @@ theorem p23_bmp_mask_max_bounds (mask bits : Int)
       have hdiv_le : mask / ((2 : Int) ^ sh.toNat) ≤ mask := Int.ediv_le_self _ (by omega)
       by_cases hcont : aFxWrap (aFxAndInt (aFxShrInt mask sh) (aFxAddInt (aFxShrInt mask sh) 1)) = 0
       · simp only [hcont, dite_true] at hpos ⊢
-        rw [hshr_eq] at hpos ⊢
-        exact ⟨hb_or, hm_lo, hm_hi, hctz.1, hsh_lt, by omega, hdiv_le⟩
+        rw [hshr_eq] at hpos hcont ⊢
+        let m : Int := mask / ((2 : Int) ^ sh.toNat)
+        have hm_mul : m * ((2 : Int) ^ sh.toNat) = mask := by
+          have hdm := Int.mul_ediv_add_emod mask ((2 : Int) ^ sh.toNat)
+          rw [hctz.2.2.2.1, Int.add_zero, Int.mul_comm] at hdm
+          exact hdm
+        have hadd1 : aFxAddInt m 1 = m + 1 :=
+          add_id m 1 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)
+        rw [hadd1, and_nonneg_eq m (m + 1) (by omega) (by omega) (by omega) (by omega)] at hcont
+        have hle_and : (m.toNat &&& (m + 1).toNat) ≤ m.toNat := Nat.and_le_left
+        rw [wrap_id ((m.toNat &&& (m + 1).toNat : Nat) : Int) (by omega) (by omega)] at hcont
+        have hband : (m.toNat &&& (m + 1).toNat) = 0 := by omega
+        exact ⟨hb_or, hm_lo, hm_hi, hctz.1, hsh_lt, by omega, hdiv_le, by omega, hm_mul, hband⟩
       · simp only [hcont, dite_false] at hpos; omega
+
+private theorem nat_or_and_zero_left (x y z : Nat) (h : (x ||| y) &&& z = 0) :
+    (x &&& z = 0) ∧ (y &&& z = 0) := by
+  refine ⟨?_, ?_⟩
+  · apply Nat.eq_of_testBit_eq
+    intro i
+    have hi := congrArg (fun n => n.testBit i) h
+    simp only [Nat.testBit_and, Nat.testBit_or, Nat.zero_testBit] at hi ⊢
+    cases hx : x.testBit i <;> cases hy : y.testBit i <;> cases hz : z.testBit i <;> simp [hx, hy, hz] at hi ⊢
+  · apply Nat.eq_of_testBit_eq
+    intro i
+    have hi := congrArg (fun n => n.testBit i) h
+    simp only [Nat.testBit_and, Nat.testBit_or, Nat.zero_testBit] at hi ⊢
+    cases hx : x.testBit i <;> cases hy : y.testBit i <;> cases hz : z.testBit i <;> simp [hx, hy, hz] at hi ⊢
+
+theorem p23_bmp_masks_ok_disjoint (r g b a bits : Int)
+    (hr0 : 0 ≤ r) (hr1 : r < 4294967296)
+    (hg0 : 0 ≤ g) (hg1 : g < 4294967296)
+    (hb0 : 0 ≤ b) (hb1 : b < 4294967296)
+    (ha0 : 0 ≤ a) (ha1 : a < 4294967296)
+    (hbi0 : -1152921504606846976 ≤ bits) (hbi1 : bits < 1152921504606846976) :
+    bmp_geom_bmp_masks_ok_p_typed r g b a bits = true →
+      (bits = 16 ∨ bits = 32) ∧
+      bmp_geom_bmp_mask_max_typed r bits > 0 ∧
+      bmp_geom_bmp_mask_max_typed g bits > 0 ∧
+      bmp_geom_bmp_mask_max_typed b bits > 0 ∧
+      (a = 0 ∨ bmp_geom_bmp_mask_max_typed a bits > 0) ∧
+      (r.toNat &&& g.toNat) = 0 ∧
+      (r.toNat &&& b.toNat) = 0 ∧
+      (g.toNat &&& b.toNat) = 0 ∧
+      (r.toNat &&& a.toNat) = 0 ∧
+      (g.toNat &&& a.toNat) = 0 ∧
+      (b.toNat &&& a.toNat) = 0 := by
+  intro hok
+  unfold bmp_geom_bmp_masks_ok_p_typed at hok
+  rw [wrap_c 0] at hok
+  have hwrap_mm : ∀ x : Int, 0 ≤ x → x < 4294967296 →
+      aFxWrap (bmp_geom_bmp_mask_max_typed x bits) = bmp_geom_bmp_mask_max_typed x bits := by
+    intro x hx0 hx1
+    unfold bmp_geom_bmp_mask_max_typed
+    split
+    · exact wrap_c 0
+    · split
+      · exact wrap_c 0
+      · dsimp only []
+        split
+        · have hsh0 : 0 ≤ bmp_geom_bmp_ctz32_typed x := by
+            by_cases hxp : 1 ≤ x
+            · exact (p23_bmp_ctz32_bounds x hxp hx1).1
+            · unfold bmp_geom_bmp_ctz32_typed
+              rw [wrap_id x (by omega) (by omega), wrap_c 0]
+              have hxle : x ≤ 0 := by omega
+              simp only [hxle, dite_true]; omega
+          have hsh31 : bmp_geom_bmp_ctz32_typed x ≤ 31 := by
+            by_cases hxp : 1 ≤ x
+            · exact (p23_bmp_ctz32_bounds x hxp hx1).2.1
+            · unfold bmp_geom_bmp_ctz32_typed
+              rw [wrap_id x (by omega) (by omega), wrap_c 0]
+              have hxle : x ≤ 0 := by omega
+              simp only [hxle, dite_true]; omega
+          have hd_pos : 1 ≤ (2 : Int) ^ (bmp_geom_bmp_ctz32_typed x).toNat := by
+            have h1 : (1 : Nat) ≤ 2 ^ (bmp_geom_bmp_ctz32_typed x).toNat := Nat.one_le_two_pow
+            have h2 := two_pow_coe (bmp_geom_bmp_ctz32_typed x).toNat
+            omega
+          rw [shr_id x (bmp_geom_bmp_ctz32_typed x) ((2 : Int) ^ (bmp_geom_bmp_ctz32_typed x).toNat)
+              hx0 (by omega) hsh0 (by omega) rfl hd_pos]
+          have hq0 : 0 ≤ x / ((2 : Int) ^ (bmp_geom_bmp_ctz32_typed x).toNat) := Int.ediv_nonneg hx0 (by omega)
+          have hq1 : x / ((2 : Int) ^ (bmp_geom_bmp_ctz32_typed x).toNat) ≤ x := Int.ediv_le_self _ hx0
+          exact wrap_id _ (by omega) (by omega)
+        · exact wrap_c 0
+  rw [hwrap_mm r hr0 hr1, hwrap_mm g hg0 hg1, hwrap_mm b hb0 hb1, hwrap_mm a ha0 ha1,
+      wrap_id a (by omega) (by omega)] at hok
+  have hr_pos : bmp_geom_bmp_mask_max_typed r bits > 0 := by
+    by_cases h : bmp_geom_bmp_mask_max_typed r bits > 0
+    · exact h
+    · simp only [h, dite_false] at hok; exact False.elim (Bool.false_ne_true hok)
+  simp only [hr_pos, dite_true] at hok
+  have hg_pos : bmp_geom_bmp_mask_max_typed g bits > 0 := by
+    by_cases h : bmp_geom_bmp_mask_max_typed g bits > 0
+    · exact h
+    · simp only [h, dite_false] at hok; exact False.elim (Bool.false_ne_true hok)
+  simp only [hg_pos, dite_true] at hok
+  have hb_pos : bmp_geom_bmp_mask_max_typed b bits > 0 := by
+    by_cases h : bmp_geom_bmp_mask_max_typed b bits > 0
+    · exact h
+    · simp only [h, dite_false] at hok; exact False.elim (Bool.false_ne_true hok)
+  simp only [hb_pos, dite_true] at hok
+  have ha_disj : a = 0 ∨ bmp_geom_bmp_mask_max_typed a bits > 0 := by
+    by_cases haz : a = 0
+    · exact Or.inl haz
+    · simp only [haz, dite_false] at hok
+      by_cases hap : bmp_geom_bmp_mask_max_typed a bits > 0
+      · exact Or.inr hap
+      · simp only [hap, decide_false, Bool.false_eq_true, dite_false] at hok
+  have ha_cond : (if _h : a = 0 then true else decide (bmp_geom_bmp_mask_max_typed a bits > 0)) = true := by
+    rcases ha_disj with haz | hap
+    · simp only [haz, dite_true]
+    · by_cases haz : a = 0
+      · simp only [haz, dite_true]
+      · simp only [haz, dite_false, hap, decide_true]
+  rw [ha_cond] at hok
+  simp only [dite_true] at hok
+  have hrg_z : aFxWrap (aFxAndInt r g) = 0 := by
+    by_cases h : aFxWrap (aFxAndInt r g) = 0
+    · exact h
+    · simp only [h, dite_false] at hok; exact False.elim (Bool.false_ne_true hok)
+  simp only [hrg_z, dite_true] at hok
+  have hrgb_z : aFxWrap (aFxAndInt (aFxOrInt r g) b) = 0 := by
+    by_cases h : aFxWrap (aFxAndInt (aFxOrInt r g) b) = 0
+    · exact h
+    · simp only [h, dite_false] at hok; exact False.elim (Bool.false_ne_true hok)
+  simp only [hrgb_z, dite_true, decide_eq_true_eq] at hok
+  have hrm := p23_bmp_mask_max_bounds r bits (by omega) (by omega) hbi0 hbi1 hr_pos
+  have hrg_and : aFxAndInt r g = ((r.toNat &&& g.toNat : Nat) : Int) :=
+    and_nonneg_eq r g hr0 (by omega) hg0 (by omega)
+  rw [hrg_and, wrap_id ((r.toNat &&& g.toNat : Nat) : Int) (by omega)
+      (by have := @Nat.and_le_left r.toNat g.toNat; omega)] at hrg_z
+  have h_rg : (r.toNat &&& g.toNat) = 0 := by omega
+  have hrg_or := or_u32_eq r g hr0 hr1 hg0 hg1
+  have hrgb_and : aFxAndInt (aFxOrInt r g) b = (((r.toNat ||| g.toNat) &&& b.toNat : Nat) : Int) := by
+    rw [hrg_or.1]
+    have h1 := and_nonneg_eq ((r.toNat ||| g.toNat : Nat) : Int) b (by omega) (by omega) hb0 (by omega)
+    simpa using h1
+  rw [hrgb_and, wrap_id (((r.toNat ||| g.toNat) &&& b.toNat : Nat) : Int) (by omega)
+      (by have := @Nat.and_le_right (r.toNat ||| g.toNat) b.toNat; omega)] at hrgb_z
+  have h_rgb : ((r.toNat ||| g.toNat) &&& b.toNat) = 0 := by omega
+  have hrgb_or := or_u32_eq ((r.toNat ||| g.toNat : Nat) : Int) b (by omega) (by omega) hb0 hb1
+  have hrgba_and : aFxAndInt (aFxOrInt (aFxOrInt r g) b) a =
+      ((((r.toNat ||| g.toNat) ||| b.toNat) &&& a.toNat : Nat) : Int) := by
+    rw [hrg_or.1, hrgb_or.1]
+    have h1 := and_nonneg_eq (((((r.toNat ||| g.toNat : Nat) : Int).toNat ||| b.toNat : Nat) : Int)) a
+      (by omega) (by omega) ha0 (by omega)
+    simpa using h1
+  rw [hrgba_and, wrap_id ((((r.toNat ||| g.toNat) ||| b.toNat) &&& a.toNat : Nat) : Int) (by omega)
+      (by have := @Nat.and_le_right ((r.toNat ||| g.toNat) ||| b.toNat) a.toNat; omega)] at hok
+  have h_rgba : (((r.toNat ||| g.toNat) ||| b.toNat) &&& a.toNat) = 0 := by omega
+  have ⟨h_rb, h_gb⟩ := nat_or_and_zero_left r.toNat g.toNat b.toNat h_rgb
+  have ⟨h_rga, h_ba⟩ := nat_or_and_zero_left (r.toNat ||| g.toNat) b.toNat a.toNat h_rgba
+  have ⟨h_ra, h_ga⟩ := nat_or_and_zero_left r.toNat g.toNat a.toNat h_rga
+  exact ⟨hrm.1, hr_pos, hg_pos, hb_pos, ha_disj, h_rg, h_rb, h_gb, h_ra, h_ga, h_ba⟩
+
+theorem p23_bmp_palette_colors_bounds (bits used : Int)
+    (hb0 : -1152921504606846976 ≤ bits) (hb1 : bits < 1152921504606846976)
+    (hu0 : -1152921504606846976 ≤ used) (hu1 : used < 1152921504606846976) :
+    let nc := bmp_geom_bmp_palette_colors_typed bits used
+    0 ≤ nc ∧ nc ≤ 256 ∧
+    ((bits ≠ 1 ∧ bits ≠ 4 ∧ bits ≠ 8) ∨ used < 0 → nc = 0) ∧
+    ((bits = 1 ∨ bits = 4 ∨ bits = 8) → nc ≤ (2 : Int) ^ bits.toNat) := by
+  dsimp only []
+  unfold bmp_geom_bmp_palette_colors_typed
+  rw [wrap_id bits hb0 hb1, wrap_id used hu0 hu1, wrap_c 1, wrap_c 4, wrap_c 8, wrap_c 0]
+  by_cases hbad : (!(((decide (bits = 1)) || (decide (bits = 4))) || (decide (bits = 8)))) = true
+  · simp only [hbad, dite_true]
+    have hne : bits ≠ 1 ∧ bits ≠ 4 ∧ bits ≠ 8 := by
+      refine ⟨?_, ?_, ?_⟩ <;> (intro h; subst h; simp at hbad)
+    exact ⟨by omega, by omega, fun _ => trivial, fun h => by rcases h with h | h | h <;> omega⟩
+  · have hbad_f : (!(((decide (bits = 1)) || (decide (bits = 4))) || (decide (bits = 8)))) = false := by
+      cases h : (!(((decide (bits = 1)) || (decide (bits = 4))) || (decide (bits = 8))))
+      · rfl
+      · exact False.elim (hbad h)
+    simp only [hbad_f, Bool.false_eq_true, dite_false]
+    have hb_in : bits = 1 ∨ bits = 4 ∨ bits = 8 := by
+      by_cases h1 : bits = 1; · exact Or.inl h1
+      by_cases h4 : bits = 4; · exact Or.inr (Or.inl h4)
+      by_cases h8 : bits = 8; · exact Or.inr (Or.inr h8)
+      simp [h1, h4, h8] at hbad_f
+    have hcap : aFxShlInt 1 bits = (2 : Int) ^ bits.toNat := by
+      rcases hb_in with rfl | rfl | rfl <;> decide
+    have hcap_le : (2 : Int) ^ bits.toNat ≤ 256 := by
+      rcases hb_in with rfl | rfl | rfl <;> decide
+    have hcap_pos : 2 ≤ (2 : Int) ^ bits.toNat := by
+      rcases hb_in with rfl | rfl | rfl <;> decide
+    rw [hcap, wrap_id _ (by omega) (by omega)]
+    by_cases hlt : used < 0
+    · simp only [hlt, dite_true]
+      exact ⟨by omega, by omega, fun _ => trivial, fun _ => by omega⟩
+    · simp only [hlt, dite_false]
+      by_cases hz : used = 0
+      · simp only [hz, dite_true]
+        refine ⟨by omega, hcap_le, fun h => ?_, fun _ => by omega⟩
+        exfalso
+        rcases h with ⟨h1, h4, h8⟩ | hneg
+        · rcases hb_in with h | h | h <;> omega
+        · omega
+      · simp only [hz, dite_false]
+        by_cases hgt : used > (2 : Int) ^ bits.toNat
+        · simp only [hgt, dite_true]
+          exact ⟨by omega, by omega, fun _ => trivial, fun _ => by omega⟩
+        · simp only [hgt, dite_false]
+          refine ⟨by omega, by omega, fun h => ?_, fun _ => by omega⟩
+          exfalso
+          rcases h with ⟨h1, h4, h8⟩ | hneg
+          · rcases hb_in with h | h | h <;> omega
+          · omega
 
 theorem p23_bmp_scale_channel_in_u8 (v max_val defv : Int)
     (hm0 : 1 ≤ max_val) (hm1 : max_val ≤ 4294967295)
@@ -7009,6 +7353,8 @@ private theorem p21_witness_rej :
 #print axioms p23_bmp_dib_and_supported_valid
 #print axioms p23_bmp_ctz32_bounds
 #print axioms p23_bmp_mask_max_bounds
+#print axioms p23_bmp_masks_ok_disjoint
+#print axioms p23_bmp_palette_colors_bounds
 #print axioms p23_bmp_scale_channel_in_u8
 #print axioms p23_bmp_rle_run_in_bounds
 #print axioms p23_bmp_rle_delta_in_bounds
@@ -7037,12 +7383,15 @@ private theorem p22_witness_rej :
 private theorem p23_witness_ok :
     bmp_geom_bmp_dib_size_ok_p_typed 40 = true ∧
     bmp_geom_bmp_supported_p_typed 24 0 true = true ∧
+    bmp_geom_bmp_palette_colors_typed 8 0 = 256 ∧
+    bmp_geom_bmp_palette_colors_typed 4 12 = 12 ∧
     bmp_geom_bmp_abs_height_typed (-480) = 480 ∧
     bmp_geom_bmp_row_stride_typed 3 24 = 12 ∧
     aTruth (bmp_geom_bmp_pixel_span_ok_p (AVal.int 54) (AVal.int 114) (AVal.int 114) (AVal.int 3) (AVal.int 5) (AVal.int 24)) = true ∧
     bmp_geom_bmp_ctz32_typed 16711680 = 16 ∧
     bmp_geom_bmp_mask_max_typed 63488 16 = 31 ∧
     bmp_geom_bmp_masks_ok_p_typed 63488 2016 31 0 16 = true ∧
+    bmp_geom_bmp_masks_ok_p_typed 1072693248 1047552 1023 3221225472 32 = true ∧
     bmp_geom_bmp_scale_channel_typed 31 31 0 = 255 ∧
     bmp_geom_bmp_rle_run_ok_p_typed 2 1 4 10 10 = true ∧
     bmp_geom_bmp_rle_delta_ok_p_typed 2 1 3 4 10 10 = true := by
@@ -7051,11 +7400,15 @@ private theorem p23_witness_ok :
 private theorem p23_witness_rej :
     bmp_geom_bmp_dib_size_ok_p_typed 39 = false ∧
     bmp_geom_bmp_supported_p_typed 8 1 true = false ∧
+    bmp_geom_bmp_palette_colors_typed 24 10 = 0 ∧
+    bmp_geom_bmp_palette_colors_typed 4 (-1) = 0 ∧
+    bmp_geom_bmp_palette_colors_typed 4 17 = 0 ∧
     bmp_geom_bmp_abs_height_typed (-2147483648) = -1 ∧
     bmp_geom_bmp_row_stride_typed 0 24 = -1 ∧
     aTruth (bmp_geom_bmp_pixel_span_ok_p (AVal.int 54) (AVal.int 113) (AVal.int 113) (AVal.int 3) (AVal.int 5) (AVal.int 24)) = false ∧
     bmp_geom_bmp_mask_max_typed 5 16 = 0 ∧
     bmp_geom_bmp_masks_ok_p_typed 63488 63488 31 0 16 = false ∧
+    bmp_geom_bmp_masks_ok_p_typed 16711680 65280 255 255 32 = false ∧
     bmp_geom_bmp_rle_run_ok_p_typed 8 1 4 10 10 = false ∧
     bmp_geom_bmp_rle_delta_ok_p_typed 8 9 0 1 10 10 = false := by
   decide

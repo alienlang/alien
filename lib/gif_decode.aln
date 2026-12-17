@@ -73,18 +73,20 @@
       (if (or (fx< n 13) (fx> n (c/codeclimits-max-input lim))
               (not (or (string-eq-at s 0 "GIF87a") (string-eq-at s 0 "GIF89a"))))
         (res/Err "gif: invalid or oversized header")
-        (let* ((w (c/u16le s 6)) (h (c/u16le s 8))
-               (dims-ok (gg/gif-screen-dims-ok? w h (c/codeclimits-max-width lim) (c/codeclimits-max-height lim)
-                                                (c/codeclimits-max-pixels lim) (c/codeclimits-max-bytes lim)))
-               (bytes (if dims-ok (fx* (fx* w h) 4) -1))
-               (pn (gg/gif-palette-size (byte s 10))) (first (fx+ 13 (fx* pn 3))))
-          (if (or (fx< bytes 0) (fx>= first n)) (res/Err "gif: invalid screen or truncated color table")
-            (let* ((pal (read-palette s 13 0 pn (i64-vec-make pn 0)))
-                   (ptab (read-palette-u8 s 13 pn))
-                   (bg (byte s 11))
-                   (bg-idx (if (fx< bg pn) bg -1)))
-              (res/Ok (make-header s n w h bytes pal ptab (if (fx>= bg-idx 0) (i64-vec-ref pal bg-idx) 0)
-                                   bg-idx first (compute-fold-budget n lim) lim))))))))
+        (let* ((w (c/u16le s 6)) (h (c/u16le s 8)))
+          (if (not (gg/gif-screen-dims-ok? w h (c/codeclimits-max-width lim) (c/codeclimits-max-height lim)
+                                           (c/codeclimits-max-pixels lim) (c/codeclimits-max-bytes lim)))
+            (res/Err "gif: invalid screen or truncated color table")
+            (let* ((bytes (fx* (fx* w h) 4))
+                   (pn (gg/gif-palette-size (byte s 10))) (first (fx+ 13 (fx* pn 3))))
+              (if (fx>= first n)
+                (res/Err "gif: invalid screen or truncated color table")
+                (let* ((pal (read-palette s 13 0 pn (i64-vec-make pn 0)))
+                       (ptab (read-palette-u8 s 13 pn))
+                       (bg (byte s 11))
+                       (bg-idx (if (fx< bg pn) bg -1)))
+                  (res/Ok (make-header s n w h bytes pal ptab (if (fx>= bg-idx 0) (i64-vec-ref pal bg-idx) 0)
+                                       bg-idx first (compute-fold-budget n lim) lim))))))))))
 
   ;; Scans sub-block framing without concatenating the payload. Returns (new offset . remaining budget).
   (def- blocks ((s str) (p i64) (end i64) (budget i64)) -> (pair i64 i64)
@@ -163,33 +165,30 @@
       (paint-opaque-rows raw (fx+ i tw) tw (fx- rem-rows 1) (fx+ d stride) stride ptab
                          (u8-vec-png-unfilter-row 8 4 out d raw i ptab 0 tw))))
 
-  ;; Self-tail-recursive tile painter for interlaced GIF frames (indices already validated by raw-indices-ok?).
-  (def- paint-tile ((raw str) (i i64) (x i64) (tw i64) (th i64) (y i64) (pass i64) (step i64)
-                    (d i64) (tleft i64) (ttop i64) (stride i64) (pal i64-vec) (trans i64)
+  ;; Self-tail-recursive tile painter for interlaced GIF frames using verified P22 interlace row geometry.
+  (def- paint-tile ((raw str) (i i64) (x i64) (tw i64) (th i64) (pass i64) (py i64) (nrows i64)
+                    (d i64) (sw i64) (tleft i64) (ttop i64) (pal i64-vec) (trans i64)
                     (out !u8-vec)) -> u8-vec
     (cond
+      ((fx>= pass 4) (freeze-u8 out))
+      ((fx>= py nrows)
+       (let ((np (fx+ pass 1)))
+         (if (fx>= np 4)
+           (freeze-u8 out)
+           (let* ((nr (gg/gif-interlace-pass-rows th np))
+                  (nd (if (fx> nr 0) (gg/gif-pixel-offset sw tleft ttop 0 (gg/gif-interlace-dst-y np 0)) 0)))
+             (paint-tile raw i 0 tw th np 0 nr nd sw tleft ttop pal trans out)))))
       ((fx= x tw)
-       (let ((ny (fx+ y step)))
-         (cond
-           ((fx< ny th)
-            (paint-tile raw i 0 tw th ny pass step (fx+ (fx* (fx+ ny ttop) stride) tleft) tleft ttop stride pal trans out))
-           ((fx= pass 0) (let ((y1 (gg/gif-interlace-start 1)) (s1 (gg/gif-interlace-step 1)))
-                           (if (fx< y1 th)
-                             (paint-tile raw i 0 tw th y1 1 s1 (fx+ (fx* (fx+ y1 ttop) stride) tleft) tleft ttop stride pal trans out)
-                             (paint-tile raw i tw tw th th 1 s1 0 tleft ttop stride pal trans out))))
-           ((fx= pass 1) (let ((y2 (gg/gif-interlace-start 2)) (s2 (gg/gif-interlace-step 2)))
-                           (if (fx< y2 th)
-                             (paint-tile raw i 0 tw th y2 2 s2 (fx+ (fx* (fx+ y2 ttop) stride) tleft) tleft ttop stride pal trans out)
-                             (paint-tile raw i tw tw th th 2 s2 0 tleft ttop stride pal trans out))))
-           ((fx= pass 2) (let ((y3 (gg/gif-interlace-start 3)) (s3 (gg/gif-interlace-step 3)))
-                           (if (fx< y3 th)
-                             (paint-tile raw i 0 tw th y3 3 s3 (fx+ (fx* (fx+ y3 ttop) stride) tleft) tleft ttop stride pal trans out)
-                             (freeze-u8 out))))
-           (t (freeze-u8 out)))))
+       (let ((npy (fx+ py 1)))
+         (if (fx< npy nrows)
+           (paint-tile raw i 0 tw th pass npy nrows
+                       (gg/gif-pixel-offset sw tleft ttop 0 (gg/gif-interlace-dst-y pass npy))
+                       sw tleft ttop pal trans out)
+           (paint-tile raw i 0 tw th pass npy nrows d sw tleft ttop pal trans out))))
       (t (let ((ix (byte raw i)))
            (if (fx= ix trans)
-             (paint-tile raw (fx+ i 1) (fx+ x 1) tw th y pass step (fx+ d 4) tleft ttop stride pal trans out)
-             (paint-tile raw (fx+ i 1) (fx+ x 1) tw th y pass step (fx+ d 4) tleft ttop stride pal trans
+             (paint-tile raw (fx+ i 1) (fx+ x 1) tw th pass py nrows (fx+ d 4) sw tleft ttop pal trans out)
+             (paint-tile raw (fx+ i 1) (fx+ x 1) tw th pass py nrows (fx+ d 4) sw tleft ttop pal trans
                          (put-px out d (i64-vec-ref pal ix))))))))
 
   ;; Paints non-interlaced transparent rows, skipping 7-pixel or 4-pixel transparent runs in one word load.
@@ -214,8 +213,8 @@
                     (tile Tile) (stride i64)) -> u8-vec
     (let* ((tw (tile-width tile)) (th (tile-height tile))
            (sw (fxshr stride 2))
-           (tleft (fxshl (tile-left tile) 2)) (ttop (tile-top tile))
-           (d0 (gg/gif-pixel-offset sw (tile-left tile) ttop 0 0))
+           (tleft (tile-left tile)) (ttop (tile-top tile))
+           (d0 (gg/gif-pixel-offset sw tleft ttop 0 0))
            (row-gap (fx- stride (fxshl tw 2))))
       (cond
         ((and (not interlace) (fx< trans 0))
@@ -224,8 +223,9 @@
                       (paint-opaque-rows raw 0 tw th d0 stride ptab out))))
         ((not interlace)
          (paint-trans raw 0 0 tw th d0 row-gap pal trans (fx* trans 16843009) (fx* trans 282578800148737) out))
-        (t (paint-tile raw 0 0 tw th (gg/gif-interlace-start 0) 0 (gg/gif-interlace-step 0)
-                       d0 tleft ttop stride pal trans out)))))
+        (t (let* ((r0 (gg/gif-interlace-pass-rows th 0))
+                  (d-i0 (gg/gif-pixel-offset sw tleft ttop 0 (gg/gif-interlace-dst-y 0 0))))
+             (paint-tile raw 0 0 tw th 0 0 r0 d-i0 sw tleft ttop pal trans out))))))
 
   ;; Clears rows of a disposal-2 sub-rectangle to transparent black via native SIMD u8-vec-fill.
   (def- clear-rows-zero ((out !u8-vec) (row-off i64) (row-bytes i64) (stride i64) (rem i64)) -> !u8-vec

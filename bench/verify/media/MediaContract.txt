@@ -1081,16 +1081,49 @@ theorem p23_bmp_dib_and_supported_valid (dib bits codec : Int) (top : Bool)
 theorem p23_bmp_ctz32_bounds (mask : Int)
     (hm0 : 1 ≤ mask) (hm1 : mask < 4294967296) :
     let sh := bmp_geom_bmp_ctz32_typed mask
-    0 ≤ sh ∧ sh ≤ 31 ∧ (mask < 65536 → sh ≤ 15)
+    0 ≤ sh ∧ sh ≤ 31 ∧ (mask < 65536 → sh ≤ 15) ∧
+    mask % ((2 : Int) ^ sh.toNat) = 0 ∧
+    (mask / ((2 : Int) ^ sh.toNat)) % 2 = 1
 
 theorem p23_bmp_mask_max_bounds (mask bits : Int)
     (hm0 : -1152921504606846976 ≤ mask) (hm1 : mask < 1152921504606846976)
     (hb0 : -1152921504606846976 ≤ bits) (hb1 : bits < 1152921504606846976) :
     bmp_geom_bmp_mask_max_typed mask bits > 0 →
+      let sh := bmp_geom_bmp_ctz32_typed mask
+      let m := bmp_geom_bmp_mask_max_typed mask bits
       (bits = 16 ∨ bits = 32) ∧
       1 ≤ mask ∧ mask < (if bits = 16 then 65536 else 4294967296) ∧
-      0 ≤ bmp_geom_bmp_ctz32_typed mask ∧ bmp_geom_bmp_ctz32_typed mask < bits ∧
-      1 ≤ bmp_geom_bmp_mask_max_typed mask bits ∧ bmp_geom_bmp_mask_max_typed mask bits ≤ mask
+      0 ≤ sh ∧ sh < bits ∧
+      1 ≤ m ∧ m ≤ mask ∧ m < 4294967296 ∧
+      m * ((2 : Int) ^ sh.toNat) = mask ∧
+      (m.toNat &&& (m + 1).toNat) = 0
+
+theorem p23_bmp_masks_ok_disjoint (r g b a bits : Int)
+    (hr0 : 0 ≤ r) (hr1 : r < 4294967296)
+    (hg0 : 0 ≤ g) (hg1 : g < 4294967296)
+    (hb0 : 0 ≤ b) (hb1 : b < 4294967296)
+    (ha0 : 0 ≤ a) (ha1 : a < 4294967296)
+    (hbi0 : -1152921504606846976 ≤ bits) (hbi1 : bits < 1152921504606846976) :
+    bmp_geom_bmp_masks_ok_p_typed r g b a bits = true →
+      (bits = 16 ∨ bits = 32) ∧
+      bmp_geom_bmp_mask_max_typed r bits > 0 ∧
+      bmp_geom_bmp_mask_max_typed g bits > 0 ∧
+      bmp_geom_bmp_mask_max_typed b bits > 0 ∧
+      (a = 0 ∨ bmp_geom_bmp_mask_max_typed a bits > 0) ∧
+      (r.toNat &&& g.toNat) = 0 ∧
+      (r.toNat &&& b.toNat) = 0 ∧
+      (g.toNat &&& b.toNat) = 0 ∧
+      (r.toNat &&& a.toNat) = 0 ∧
+      (g.toNat &&& a.toNat) = 0 ∧
+      (b.toNat &&& a.toNat) = 0
+
+theorem p23_bmp_palette_colors_bounds (bits used : Int)
+    (hb0 : -1152921504606846976 ≤ bits) (hb1 : bits < 1152921504606846976)
+    (hu0 : -1152921504606846976 ≤ used) (hu1 : used < 1152921504606846976) :
+    let nc := bmp_geom_bmp_palette_colors_typed bits used
+    0 ≤ nc ∧ nc ≤ 256 ∧
+    ((bits ≠ 1 ∧ bits ≠ 4 ∧ bits ≠ 8) ∨ used < 0 → nc = 0) ∧
+    ((bits = 1 ∨ bits = 4 ∨ bits = 8) → nc ≤ (2 : Int) ^ bits.toNat)
 
 theorem p23_bmp_scale_channel_in_u8 (v max_val defv : Int)
     (hm0 : 1 ≤ max_val) (hm1 : max_val ≤ 4294967295)

@@ -4,9 +4,10 @@
   (export lzw-decode lzw-decode-bytes lzw-encode)
 
   (import result :as res)
+  (import gif_geom :as gg)
 
   ;; Immutable per-stream LZW decode invariants kept in one register to eliminate loop stack spills.
-  (struct DecCtx (s str) (end i64) (init-w i64) (clear i64) (n i64) (strict bool))
+  (struct DecCtx (s str) (end i64) (init-w i64) (clear i64) (eoi i64) (n i64) (strict bool))
 
   ;; A new dictionary phrase is the previous phrase plus the current phrase's first byte.
   ;; An entry packs the byte offset and length of that contiguous span in the decoded output.
@@ -27,8 +28,8 @@
                (bits1 (fx- bits width)) (next (fxshr st 10)) (n (decctx-n ctx)))
            (cond
              ((fx= code clear)
-              (decode-loop ctx p edge bb1 (pack-st bits1 (decctx-init-w ctx) (fx+ clear 2)) dict out pos -1))
-             ((fx= code (fx+ clear 1))
+              (decode-loop ctx p edge bb1 (pack-st bits1 (decctx-init-w ctx) (fx+ (decctx-eoi ctx) 1)) dict out pos -1))
+             ((fx= code (decctx-eoi ctx))
               (if (fx= n pos) (res/Ok (strbuf-to-str out))
                 (res/Err "gif: too few LZW pixels")))
              ((or (fx> code next) (and (fx= code next) (fx< prev 0)) (fx= pos n))
@@ -45,7 +46,7 @@
                         (res/Ok (strbuf-to-str o1))
                         (let* ((add (and (fx>= prev 0) (fx< next 4096)))
                                (nn (if add (fx+ next 1) next))
-                               (nw (if (and add (fx< width 12) (fx= nn (fxshl 1 width))) (fx+ width 1) width))
+                               (nw (if add (gg/gif-lzw-next-width width nn) width))
                                ;; This entry is readable only after the current phrase supplies its first byte.
                                ((d1 !i64-vec) (if add (i64-vec-set dict next (fx+ prev 8388608)) dict)))
                           (decode-loop ctx p edge bb1 (pack-st bits1 nw nn) d1 o1 to (entry pos k)))))))))))
@@ -65,12 +66,12 @@
 
   ;; Decodes one already-framed LZW sub-block span; tolerant mode stops cleanly once all n pixels are emitted.
   (def- lzw-decode-inner ((s str) (start i64) (end i64) (n i64) (min-bits i64) (strict bool)) -> (res/Result str str)
-    (if (or (fx< min-bits 2) (fx> min-bits 8) (fx<= n 0) (fx> n 8388608)
+    (if (or (not (gg/gif-lzw-min-bits-ok? min-bits)) (fx<= n 0) (fx> n 8388608)
             (fx< start 0) (fx> end (len s)) (fx>= start end))
       (res/Err "gif: invalid LZW parameters")
-      (let* ((clear (fxshl 1 min-bits)) (w (fx+ min-bits 1))
-             (ctx (make-decctx s end w clear n strict)))
-        (decode-loop ctx start start 0 (pack-st 0 w (fx+ clear 2))
+      (let* ((clear (gg/gif-lzw-clear min-bits)) (eoi (gg/gif-lzw-eoi min-bits)) (w (fx+ min-bits 1))
+             (ctx (make-decctx s end w clear eoi n strict)))
+        (decode-loop ctx start start 0 (pack-st 0 w (fx+ eoi 1))
                      (i64-vec-make 4096 0) (strbuf-new (if (fx< n 65536) n 65536)) 0 -1))))
 
   ;; Decodes one already-framed GIF image, accepting missing EOI and trailing codes after all n pixels are emitted.
@@ -96,19 +97,20 @@
 
   ;; Advances the encoder width one insertion later than the decoder (the decoder reads before inserting).
   (def- next-width ((width i64) (next i64)) -> i64
-    (if (and (fx< width 12) (fx= next (fxshl 1 width))) (fx+ width 1) width))
+    (gg/gif-lzw-next-width width next))
 
   ;; Immutable encoder parameters kept in one struct to reduce loop register pressure.
-  (struct EncCtx (src u8-vec) (n i64) (clear i64) (initial i64))
+  (struct EncCtx (src u8-vec) (n i64) (clear i64) (eoi i64) (initial i64))
 
   ;; Single self-tail-recursive LZW encoder: probes the open-addressed hash table and emits codes inline.
   (def- encode-loop ((ctx EncCtx) (i i64) (pref i64) (out !strbuf) (bb i64) (bits i64)
                      (width i64) (next i64) (tab !i64-vec) (gen i64) (slot i64)) -> str
-    (let ((src (encctx-src ctx)) (n (encctx-n ctx)) (clear (encctx-clear ctx)) (initial (encctx-initial ctx)))
+    (let ((src (encctx-src ctx)) (n (encctx-n ctx)) (clear (encctx-clear ctx))
+          (eoi (encctx-eoi ctx)) (initial (encctx-initial ctx)))
       (cond
         ((fx< slot 0)
          (if (fx= i n)
-           (finish out (fxor bb (fxor (fxshl pref bits) (fxshl (fx+ clear 1) (fx+ bits width))))
+           (finish out (fxor bb (fxor (fxshl pref bits) (fxshl eoi (fx+ bits width))))
                         (fx+ (fx+ bits width) (next-width width next)))
            (let* ((l0 (u8-vec-ref src i))
                   (k0 (fxor (fxshl pref 8) l0))
@@ -159,11 +161,11 @@
   ;; Encodes a nonempty vector of validated indices into raw LZW bytes, before GIF framing.
   (def lzw-encode ((src u8-vec) (min-bits i64)) -> str
     (let ((n (u8-vec-len src)))
-      (if (or (fx<= n 0) (fx> n 8388608) (fx< min-bits 2) (fx> min-bits 8)) ""
-        (let ((clear (fxshl 1 min-bits)))
+      (if (or (fx<= n 0) (fx> n 8388608) (not (gg/gif-lzw-min-bits-ok? min-bits))) ""
+        (let ((clear (gg/gif-lzw-clear min-bits)) (eoi (gg/gif-lzw-eoi min-bits)))
           (if (and (fx< min-bits 8) (not (indices-in-range? src 0 n clear))) ""
             (let* ((w (fx+ min-bits 1))
                    ((out !strbuf) (strbuf-new (fx+ n 16))))
-              (encode-loop (make-encctx src n clear w) 1 (u8-vec-ref src 0) (flush out clear w)
-                           (fxshr clear (fxand w -8)) (fxand w 7) w (fx+ clear 2)
+              (encode-loop (make-encctx src n clear eoi w) 1 (u8-vec-ref src 0) (flush out clear w)
+                           (fxshr clear (fxand w -8)) (fxand w 7) w (fx+ eoi 1)
                            (i64-vec-make 8192 0) 1 -1))))))))
