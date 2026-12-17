@@ -74,7 +74,13 @@
   (expect "supplementary scalar in strict parser" (cons 'ok "😃") (sj/decode "\"\\ud83d\\ude03\""))
   (expect "strict integer fallback is exact" (cons 'ok 1152921504606846976) (sj/decode "1152921504606846976"))
   (expect "bounded JSONL tail preserved" (list (cons t (list 21)) "\t{ ")
-          (bind (head tail) (jsonl/parse-lines-recover "21\r\n\t{ ") (list head tail))))
+          (bind (head tail) (jsonl/parse-lines-recover "21\r\n\t{ ") (list head tail)))
+  (expect "try-stringify-line-into empty strbuf single-digit 0" "0\n"
+          (strbuf-to-str (json/try-stringify-line-into 0 nil (strbuf-new 16))))
+  (expect "try-stringify-line-into empty strbuf single-digit 5" "5\n"
+          (strbuf-to-str (json/try-stringify-line-into 5 nil (strbuf-new 16))))
+  (expect "stringify-line-into empty strbuf single-digit 9" "9\n"
+          (strbuf-to-str (json/stringify-line-into 9 nil (strbuf-new 16)))))
 
 ;; Tests single-line batch-item validation and decoded null versus an absent member.
 (def check-rpc ()
