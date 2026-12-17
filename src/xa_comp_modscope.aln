@@ -1955,3 +1955,746 @@
                (error (cat "--freestanding internal error: unresolved AArch64 external symbols: " (str ext-syms)))))
          (gdefs (xa-append-fast (xa-obj-life-names-opt lib-pfx nil) (xa-obj-export-c-syms exps nil))))
     (list code-all data-all 0 gdefs nil (xa-cmod-xcmdbg cmod0))))
+
+;;; ============================================================================
+;;; Closed-World Closure Devirtualization: Specialization & Caller Rewriting
+;;; ============================================================================
+
+;; Extract simple value-type facts (`"fix"` and `(kind K)`) from operand `opnd` in `vt`/`dk` for safe IPA propagation.
+(def- xa-air-cwclo-op-facts (opnd vt dk)
+  (let ((tg (xa-air-v-op-tag opnd)))
+    (cond
+      ((eq tg 'imm-i)
+       (if (xa-air-l-fixnum-fits (xa-air-v-op-arg1 opnd)) '("fix") nil))
+      ((eq tg 'imm-data)
+       (let ((k (get dk (xa-air-v-op-arg1 opnd))))
+         (if (stringp k) (list (list "kind" k)) nil)))
+      ((eq tg 'var)
+       (let* ((vn (xa-air-v-op-arg1 opnd))
+              (ve (get vt vn))
+              (fs (if (null ve) nil (nth 2 ve)))
+              (dop (if (null ve) "" (str (nth 5 ve))))
+              (f0 (xa-air-cwclo-keep-simple-facts fs nil)))
+         (cond
+           ((and (fx>= (len dop) 5) (string-eq-at dop 0 "h.fx.")
+                 (not (or (equal dop "h.fx.lt") (equal dop "h.fx.gt") (equal dop "h.fx.le")
+                          (equal dop "h.fx.ge") (equal dop "h.fx.eq"))))
+            (xa-air-cwclo-add-fact "fix" f0))
+           ((equal dop "h.f64.box") (xa-air-cwclo-add-fact '("kind" "f64") f0))
+           (t f0))))
+      (t nil))))
+
+;; Keep only `"fix"` and safe `(kind K)` facts from `fs`.
+(def- xa-air-cwclo-keep-simple-facts (fs acc)
+  (if (null fs)
+    (reverse acc)
+    (let ((f (car fs)))
+      (xa-air-cwclo-keep-simple-facts (cdr fs)
+        (if (or (equal f "fix")
+                (and (pairp f) (equal (car f) "kind") (pairp (cdr f)) (stringp (nth 1 f))
+                     (xa-set-has (nth 1 f) " f64 f64-vec i64-vec i32-vec f32-vec u8-vec vec string symbol pair list map closure slice strbuf raw-i64-struct raw-f64-struct ")))
+          (cons f acc)
+          acc)))))
+
+;; Add fact `f` to list `fs` if not already present.
+(def- xa-air-cwclo-add-fact (f fs)
+  (if (xa-air-cwclo-fact-in-p f fs) fs (cons f fs)))
+
+;; True when fact `f` appears in list `fs`.
+(def- xa-air-cwclo-fact-in-p (f fs)
+  (cond ((null fs) nil) ((equal f (car fs)) t) (t (xa-air-cwclo-fact-in-p f (cdr fs)))))
+
+;; Intersect two simple fact lists `a` and `b`.
+(def- xa-air-cwclo-inter-facts (a b acc)
+  (if (null a)
+    (reverse acc)
+    (xa-air-cwclo-inter-facts (cdr a) b (if (xa-air-cwclo-fact-in-p (car a) b) (cons (car a) acc) acc))))
+
+;; Merge operand list `ops`'s simple facts into `fm-map[pfx#idx]` by intersection (`'init` on first sight).
+(def- xa-air-cwclo-merge-facts (pfx ops (idx i64) vt dk f-m)
+  (if (null ops)
+    f-m
+    (let* ((k (xa-air-cwclo-key2 pfx idx))
+           (fs (xa-air-cwclo-op-facts (car ops) vt dk))
+           (nv (if (has f-m k) (xa-air-cwclo-inter-facts (get f-m k) fs nil) fs)))
+      (xa-air-cwclo-merge-facts pfx (cdr ops) (fx+ idx 1) vt dk (put f-m k nv)))))
+
+;; Check whether a `call.clo` or `rt_b_funcall` instruction is devirtualizable to mono-target `(L . nc)`.
+(def- xa-air-cwclo-match-call (ins caller-caps vt lm fm)
+  (let* ((op (str (xa-air-inst-op ins)))
+         (args (xa-air-inst-args ins))
+         (dsts (xa-air-inst-dsts ins))
+         (kind (cond
+                 ((and (equal op "call.clo") (pairp args)) 'clo)
+                 ((and (equal op "call.rt") (pairp args) (pairp (cdr args))
+                       (equal (xa-air-v-callee-name args) "rt_b_funcall"))
+                  'fc)
+                 (t nil))))
+    (if (null kind)
+      nil
+      (let* ((kf (if (eq kind 'clo) (car args) (nth 1 args)))
+             (cargs (if (eq kind 'clo) (cdr args) (cdr (cdr args))))
+             (kv (if (eq (xa-air-v-op-tag kf) 'var) (get lm (xa-air-v-op-arg1 kf)) nil)))
+        (if (not (and (pairp kv) (eq (car kv) 'clo)))
+          nil
+          (let* ((ln (nth 1 kv))
+                 (nc (nth 2 kv))
+                 (lfn (get fm ln))
+                 (lcaps (if (null lfn) 0 (let ((c (xa-air-fn-caps lfn))) (if (numberp c) c 0)))))
+            (if (and (not (null lfn))
+                     (fx= (xa-list-len cargs) (xa-list-len (xa-air-fn-params lfn)))
+                     (pairp dsts) (null (cdr dsts))
+                     (equal (str (xa-air-v-param-type (car dsts))) "val")
+                     (xa-air-ipa-call-ok-p ins vt)
+                     (xa-air-sroa-clo-attrs-ok (xa-air-inst-attrs ins))
+                     (xa-air-ipa-ops-all-val-p cargs vt)
+                     (xa-air-cap-allowed-p lcaps caller-caps))
+              (list kind ln nc kf cargs)
+              nil)))))))
+
+;; Check whether a `tailcall.clo` terminator is devirtualizable to mono-target `(L . nc)`.
+(def- xa-air-cwclo-match-tail (term caller-rets caller-caps vt lm fm)
+  (if (or (null term) (not (equal (str (xa-air-term-op term)) "tailcall.clo"))
+          (not (xa-air-sroa-clo-attrs-ok (xa-air-term-attrs term)))
+          (not (equal caller-rets '("val"))))
+    nil
+    (let* ((args (xa-air-term-args term))
+           (kf (if (pairp args) (car args) nil))
+           (cargs (if (pairp args) (cdr args) nil))
+           (kv (if (and (not (null kf)) (eq (xa-air-v-op-tag kf) 'var)) (get lm (xa-air-v-op-arg1 kf)) nil)))
+      (if (not (and (pairp kv) (eq (car kv) 'clo)))
+        nil
+        (let* ((ln (nth 1 kv))
+               (nc (nth 2 kv))
+               (lfn (get fm ln))
+               (lcaps (if (null lfn) 0 (let ((c (xa-air-fn-caps lfn))) (if (numberp c) c 0)))))
+          (if (and (not (null lfn))
+                   (fx= (xa-list-len cargs) (xa-list-len (xa-air-fn-params lfn)))
+                   (xa-air-ipa-ops-all-val-p cargs vt)
+                   (xa-air-cap-allowed-p lcaps caller-caps))
+            (list 'tail ln nc kf cargs)
+            nil))))))
+
+;; Collect devirtualizable call sites, capture facts, and arg facts across block instructions `i..n-1`.
+(def- xa-air-cwclo-collect-insts (insts (i i64) (n i64) (b i64) caller-caps vt dk lm fm sites cap-fm arg-fm)
+  (if (fx>= i n)
+    (list sites cap-fm arg-fm)
+    (let* ((ins (vec-ref insts i))
+           (op (str (xa-air-inst-op ins)))
+           (args (xa-air-inst-args ins))
+           (cfm1 (if (and (equal op "h.clo.new") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
+                   (let* ((ln (str (xa-air-v-op-arg1 (car args))))
+                          (caps (cdr args))
+                          (tk (xa-air-cwclo-key2 ln (xa-list-len caps))))
+                     (xa-air-cwclo-merge-facts tk caps 0 vt dk cap-fm))
+                   cap-fm))
+           (m (xa-air-cwclo-match-call ins caller-caps vt lm fm)))
+      (if (null m)
+        (xa-air-cwclo-collect-insts insts (fx+ i 1) n b caller-caps vt dk lm fm sites cfm1 arg-fm)
+        (let* ((tk (xa-air-cwclo-key2 (nth 1 m) (nth 2 m)))
+               (afm1 (xa-air-cwclo-merge-facts tk (nth 4 m) 0 vt dk arg-fm)))
+          (xa-air-cwclo-collect-insts insts (fx+ i 1) n b caller-caps vt dk lm fm
+            (put sites (xa-air-sroa-key b i) m) cfm1 afm1))))))
+
+;; Collect devirtualizable sites, capture facts, arg facts, and non-f64 tailcall flags across live blocks `b..nb-1`.
+(def- xa-air-cwclo-collect-blks (blocks (b i64) (nb i64) live-m caller-rets caller-caps vt dk lm fm sites tsites cap-fm arg-fm tc-val)
+  (cond
+    ((fx>= b nb) (list sites tsites cap-fm arg-fm tc-val))
+    ((not (has live-m b))
+     (xa-air-cwclo-collect-blks blocks (fx+ b 1) nb live-m caller-rets caller-caps vt dk lm fm
+       sites tsites cap-fm arg-fm tc-val))
+    (t
+     (let* ((blk (vec-ref blocks b))
+            (insts (xa-air-blk-insts blk))
+            (ir (xa-air-cwclo-collect-insts insts 0 (vec-len insts) b caller-caps vt dk lm fm sites cap-fm arg-fm))
+            (tm (xa-air-cwclo-match-tail (xa-air-blk-term blk) caller-rets caller-caps vt lm fm)))
+       (if (null tm)
+         (xa-air-cwclo-collect-blks blocks (fx+ b 1) nb live-m caller-rets caller-caps vt dk lm fm
+           (nth 0 ir) tsites (nth 1 ir) (nth 2 ir) tc-val)
+         (let* ((tk (xa-air-cwclo-key2 (nth 1 tm) (nth 2 tm)))
+                (afm1 (xa-air-cwclo-merge-facts tk (nth 4 tm) 0 vt dk (nth 2 ir)))
+                (tcv1 (if (equal caller-rets '("f64")) tc-val (put tc-val tk t))))
+           (xa-air-cwclo-collect-blks blocks (fx+ b 1) nb live-m caller-rets caller-caps vt dk lm fm
+             (nth 0 ir) (put tsites b tm) (nth 1 ir) afm1 tcv1)))))))
+
+;; Scan all reachable functions collecting `(fn-sites-map cap-fm arg-fm tc-val targets-map)`, or `'overflow` fail-closed.
+(def- xa-air-cwclo-collect-all (funcs st dk fn-sites cap-fm arg-fm tc-val tgts)
+  (if (null funcs)
+    (list fn-sites cap-fm arg-fm tc-val tgts)
+    (let* ((fn (car funcs))
+           (nm (xa-air-fn-name fn)))
+      (if (or (not (has (vec-ref st 4) nm)) (xa-air-cwclo-sat-p (vec-ref st 17) nm))
+        (xa-air-cwclo-collect-all (cdr funcs) st dk fn-sites cap-fm arg-fm tc-val tgts)
+        (let ((ar (xa-air-cwclo-analyze-one fn st)))
+          (if (eq ar 'overflow)
+            'overflow
+            (let* ((lm (nth 0 ar))
+                   (live-m (nth 1 ar))
+                   (blks (xa-air-fn-blocks fn))
+                   (cc (let ((c (xa-air-fn-caps fn))) (if (numberp c) c 0)))
+                   (cr (xa-air-cwclo-collect-blks blks 0 (vec-len blks) live-m (xa-air-fn-rets fn) cc
+                         (xa-air-fn-valtbl fn) dk lm (vec-ref st 11) (map) (map) cap-fm arg-fm tc-val))
+                   (s0 (nth 0 cr))
+                   (ts0 (nth 1 cr))
+                   (hit (or (fx> (map-len s0) 0) (fx> (map-len ts0) 0)))
+                   (ntgts (if hit (xa-air-cwclo-add-tgts ts0 (xa-air-cwclo-add-tgts s0 tgts)) tgts)))
+              (xa-air-cwclo-collect-all (cdr funcs) st dk
+                (if hit (put fn-sites nm (cons s0 ts0)) fn-sites)
+                (nth 2 cr) (nth 3 cr) (nth 4 cr) ntgts))))))))
+
+;; Record each target `(L . nc)` appearing in `site-map` into `tgts` keyed by `"L#nc"`.
+(def- xa-air-cwclo-add-tgts-ks (ks sm tgts)
+  (if (null ks)
+    tgts
+    (let* ((m (get sm (car ks)))
+           (tk (xa-air-cwclo-key2 (nth 1 m) (nth 2 m))))
+      (xa-air-cwclo-add-tgts-ks (cdr ks) sm (put tgts tk (cons (nth 1 m) (nth 2 m)))))))
+
+(def- xa-air-cwclo-add-tgts (sm tgts)
+  (xa-air-cwclo-add-tgts-ks (map-keys sm) sm tgts))
+
+;; True when `rtn` is a runtime builtin that always returns a freshly boxed `f64` value (never aliases an input `val`).
+(def- xa-air-cwclo-fresh-f64-rt-p (rtn)
+  (and (stringp rtn)
+       (xa-set-has rtn " rt_b_f64_vec_ref rt_b_f32_vec_ref rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f64_fma rt_b_f32_fma rt_b_f64_vec_sum rt_b_f64_vec_dot rt_b_f32_vec_sum rt_b_f32_vec_dot rt_b_bytes_f64_at rt_b_bytes_f32_at rt_b_bytes_f64be_at ")))
+
+;; Push every incoming edge argument at parameter index `pos` onto worklist `acc`, or return `'bad` on missing arg.
+(def- xa-air-cwclo-push-edge-ops (edges (pos i64) acc)
+  (if (null edges)
+    acc
+    (let ((a (nth pos (car edges))))
+      (if (null a) 'bad (xa-air-cwclo-push-edge-ops (cdr edges) pos (cons a acc))))))
+
+;; Tail-recursive worklist verifier proving every operand in `wl` produces a freshly boxed `f64` (preserving `eq`).
+(def- xa-air-cwclo-fresh-f64-wl (wl vt blocks inc (fuel i64))
+  (cond
+    ((null wl) t)
+    ((fx<= fuel 0) nil)
+    (t
+     (let ((opnd (car wl))
+           (rest (cdr wl)))
+       (if (not (eq (xa-air-v-op-tag opnd) 'var))
+         nil
+         (let* ((vn (xa-air-v-op-arg1 opnd))
+                (ve (get vt vn)))
+           (if (null ve)
+             nil
+             (let ((dop (str (nth 5 ve)))
+                   (bi (nth 3 ve))
+                   (ii (nth 4 ve)))
+               (cond
+                 ((equal dop "h.f64.box") (xa-air-cwclo-fresh-f64-wl rest vt blocks inc (fx- fuel 1)))
+                 ((equal dop "call.rt")
+                  (let ((ins (vec-ref (xa-air-blk-insts (vec-ref blocks bi)) ii)))
+                    (if (xa-air-cwclo-fresh-f64-rt-p (xa-air-v-callee-name (xa-air-inst-args ins)))
+                      (xa-air-cwclo-fresh-f64-wl rest vt blocks inc (fx- fuel 1))
+                      nil)))
+                 ((or (equal dop "h.refine") (equal dop "l.copy"))
+                  (let ((ins (vec-ref (xa-air-blk-insts (vec-ref blocks bi)) ii)))
+                    (xa-air-cwclo-fresh-f64-wl (cons (car (xa-air-inst-args ins)) rest) vt blocks inc (fx- fuel 1))))
+                 ((equal dop "h.check")
+                  (let ((ins (vec-ref (xa-air-blk-insts (vec-ref blocks bi)) ii)))
+                    (xa-air-cwclo-fresh-f64-wl (cons (nth 1 (xa-air-inst-args ins)) rest) vt blocks inc (fx- fuel 1))))
+                 ((equal dop "l.select")
+                  (let* ((ins (vec-ref (xa-air-blk-insts (vec-ref blocks bi)) ii))
+                         (as (xa-air-inst-args ins)))
+                    (xa-air-cwclo-fresh-f64-wl (cons (nth 1 as) (cons (nth 2 as) rest)) vt blocks inc (fx- fuel 1))))
+                 ((and (equal dop "param") (fx> bi 0))
+                  (let* ((blk (vec-ref blocks bi))
+                         (pos (xa-air-opt-sf-param-pos (xa-air-blk-params blk) vn 0))
+                         (edges (get inc (xa-air-blk-name blk))))
+                    (if (and (fx>= pos 0) (pairp edges))
+                      (let ((nw (xa-air-cwclo-push-edge-ops edges pos rest)))
+                        (if (eq nw 'bad) nil (xa-air-cwclo-fresh-f64-wl nw vt blocks inc (fx- fuel 1))))
+                      nil)))
+                 (t nil))))))))))
+
+;; True when every returning exit of `fn` is a `ret` of a freshly boxed `f64` (no `tailcall*` exits, >=1 `ret`).
+(def- xa-air-cwclo-fn-fresh-f64-blks (blocks (b i64) (nb i64) vt inc (nret i64))
+  (if (fx>= b nb)
+    (fx>= nret 1)
+    (let* ((term (xa-air-blk-term (vec-ref blocks b)))
+           (top (if (null term) "" (str (xa-air-term-op term))))
+           (targs (if (null term) nil (xa-air-term-args term))))
+      (cond
+        ((equal top "ret")
+         (if (and (pairp targs) (null (cdr targs)) (xa-air-cwclo-fresh-f64-wl (list (car targs)) vt blocks inc 32))
+           (xa-air-cwclo-fn-fresh-f64-blks blocks (fx+ b 1) nb vt inc (fx+ nret 1))
+           nil))
+        ((or (equal top "tailcall") (equal top "tailcall.u") (equal top "tailcall.clo") (equal top "tailcall.rt"))
+         nil)
+        (t (xa-air-cwclo-fn-fresh-f64-blks blocks (fx+ b 1) nb vt inc nret))))))
+
+;; Merge proven simple facts from `cap-fm`/`arg-fm` onto parameter specs `ps` of unpacked helper for `(tk, nc)`.
+(def- xa-air-cwclo-attach-pfacts (ps (idx i64) (nc i64) tk cap-fm arg-fm acc)
+  (if (null ps)
+    (reverse acc)
+    (let* ((p (car ps))
+           (pn (xa-air-v-param-name p))
+           (pt (xa-air-v-param-type p))
+           (pf0 (xa-air-v-param-facts p))
+           (add (if (fx< idx nc)
+                  (get cap-fm (xa-air-cwclo-key2 tk idx))
+                  (get arg-fm (xa-air-cwclo-key2 tk (fx- idx nc)))))
+           (pf1 (xa-air-cwclo-merge-fact-list add pf0)))
+      (xa-air-cwclo-attach-pfacts (cdr ps) (fx+ idx 1) nc tk cap-fm arg-fm (cons (list pn pt pf1) acc)))))
+
+;; Add every fact in `adds` into `base` without duplicates.
+(def- xa-air-cwclo-merge-fact-list (adds base)
+  (if (null adds) base (xa-air-cwclo-merge-fact-list (cdr adds) (xa-air-cwclo-add-fact (car adds) base))))
+
+;; Rewrite every `(ret rv)` block in `blocks[b..nb)` to unbox `rv` via `h.f64.unbox` and return `f64`.
+(def- xa-air-cwclo-unbox-ret-blks (blocks (b i64) (nb i64) vt (cnt i64) acc)
+  (if (fx>= b nb)
+    (xa-air-list-to-vec (reverse acc))
+    (let* ((blk (vec-ref blocks b))
+           (term (xa-air-blk-term blk))
+           (top (if (null term) "" (str (xa-air-term-op term)))))
+      (if (not (equal top "ret"))
+        (xa-air-cwclo-unbox-ret-blks blocks (fx+ b 1) nb vt cnt (cons blk acc))
+        (let* ((rv (car (xa-air-term-args term)))
+               (fr (xa-air-opt-fresh-var "cwur_" cnt vt))
+               (unm (car fr))
+               (uins (xa-air-mk-inst (list (list unm "f64")) "h.f64.unbox" (list rv) nil (xa-air-term-src term) nil))
+               (ninsts (xa-air-list-to-vec (xa-append-fast (xa-be-x64-vec-to-list (xa-air-blk-insts blk)) (list uins))))
+               (nterm (xa-air-mk-term "ret" (list (list 'var unm)) (xa-air-term-src term) (xa-air-term-attrs term)))
+               (nblk (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+                       ninsts nterm (xa-air-blk-attrs blk))))
+          (xa-air-cwclo-unbox-ret-blks blocks (fx+ b 1) nb (put vt unm t) (cdr fr) (cons nblk acc)))))))
+
+;; Collect variable names referenced by any leading pinned `h.refine` prefix of block 0 (never unboxed above `h.f64.box`).
+(def- xa-air-cwclo-b0-refine-vars (insts (i i64) (n i64) m)
+  (cond
+    ((fx>= i n) m)
+    ((not (equal (str (xa-air-inst-op (vec-ref insts i))) "h.refine")) m)
+    (t
+     (let* ((as (xa-air-inst-args (vec-ref insts i)))
+            (m1 (if (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'var))
+                  (put m (xa-air-v-op-arg1 (car as)) t)
+                  m)))
+       (xa-air-cwclo-b0-refine-vars insts (fx+ i 1) n m1)))))
+
+;; Collect candidate regular `("kind" "f64")` parameter names (`idx >= nc`, `< 8`, not in `b0-refs`).
+(def- xa-air-cwclo-cand-f64-params (ps (idx i64) (nc i64) (nf i64) b0-refs acc)
+  (if (null ps)
+    acc
+    (let* ((p (car ps))
+           (pn (xa-air-v-param-name p))
+           (pt (str (xa-air-v-param-type p)))
+           (pf (xa-air-v-param-facts p))
+           (ok (and (fx>= idx nc) (fx< nf 8) (equal pt "val")
+                    (not (has b0-refs pn)) (xa-air-cwclo-fact-in-p '("kind" "f64") pf))))
+      (xa-air-cwclo-cand-f64-params (cdr ps) (fx+ idx 1) nc (if ok (fx+ nf 1) nf) b0-refs
+        (if ok (put acc pn t) acc)))))
+
+;; Record single-dst transparent `val` aliases (`l.copy`, `h.refine`, `(h.check (kind f64) x)`) in `src-m`.
+(def- xa-air-cwclo-alias-src-insts (insts (i i64) (n i64) src-m)
+  (if (fx>= i n)
+    src-m
+    (let* ((ins (vec-ref insts i))
+           (d0 (xa-air-sroa-dst1 ins))
+           (op (str (xa-air-inst-op ins)))
+           (args (xa-air-inst-args ins))
+           (nm1 (cond
+                  ((null d0) src-m)
+                  ((and (or (equal op "l.copy") (equal op "h.refine")) (pairp args) (eq (xa-air-v-op-tag (car args)) 'var))
+                   (put src-m d0 (xa-air-v-op-arg1 (car args))))
+                  ((and (equal op "h.check") (pairp args) (pairp (cdr args))
+                        (eq (xa-air-v-op-tag (car args)) 'imm-kind) (equal (str (xa-air-v-op-arg1 (car args))) "f64")
+                        (eq (xa-air-v-op-tag (nth 1 args)) 'var))
+                   (put src-m d0 (xa-air-v-op-arg1 (nth 1 args))))
+                  (t src-m))))
+      (xa-air-cwclo-alias-src-insts insts (fx+ i 1) n nm1))))
+
+;; Collect transparent alias map `src-m` across all blocks `b..nb-1`.
+(def- xa-air-cwclo-alias-src-blks (blocks (b i64) (nb i64) src-m)
+  (if (fx>= b nb)
+    src-m
+    (let ((insts (xa-air-blk-insts (vec-ref blocks b))))
+      (xa-air-cwclo-alias-src-blks blocks (fx+ b 1) nb (xa-air-cwclo-alias-src-insts insts 0 (vec-len insts) src-m)))))
+
+;; Store memoized resolution `val` for every variable name on `path` into `cache`.
+(def- xa-air-cwclo-cache-path (path val cache)
+  (if (null path) cache (xa-air-cwclo-cache-path (cdr path) val (put cache (car path) val))))
+
+;; Resolve `cur` transitively through `src-m` to a candidate in `cand-m`, `'none`, or `'fail` (cycle/fuel overflow).
+(def- xa-air-cwclo-resolve-root (cur path cand-m src-m cache (fuel i64))
+  (cond
+    ((has cand-m cur) (cons cur (xa-air-cwclo-cache-path path cur cache)))
+    ((has cache cur)
+     (let ((r (get cache cur))) (cons r (xa-air-cwclo-cache-path path r cache))))
+    ((fx<= fuel 0) (cons 'fail cache))
+    ((not (has src-m cur)) (cons 'none (xa-air-cwclo-cache-path (cons cur path) 'none cache)))
+    (t (xa-air-cwclo-resolve-root (get src-m cur) (cons cur path) cand-m src-m cache (fx- fuel 1)))))
+
+;; Mark any candidate parameter referenced (directly or via transparent alias) in `ops` into `bad-m`.
+(def- xa-air-cwclo-mark-bad-ops (ops cand-m src-m (maxf i64) cache bad-m)
+  (if (null ops)
+    (cons cache bad-m)
+    (let* ((op (car ops))
+           (tg (xa-air-v-op-tag op)))
+      (cond
+        ((eq tg 'var)
+         (let ((rr (xa-air-cwclo-resolve-root (xa-air-v-op-arg1 op) nil cand-m src-m cache maxf)))
+           (cond
+             ((eq (car rr) 'fail) 'fail)
+             ((eq (car rr) 'none) (xa-air-cwclo-mark-bad-ops (cdr ops) cand-m src-m maxf (cdr rr) bad-m))
+             (t (xa-air-cwclo-mark-bad-ops (cdr ops) cand-m src-m maxf (cdr rr) (put bad-m (car rr) t))))))
+        ((eq tg 'blk-ref)
+         (xa-air-cwclo-mark-bad-ops (xa-append-fast (nth 2 op) (cdr ops)) cand-m src-m maxf cache bad-m))
+        ((and (pairp op) (eq (car op) 'sw-arm))
+         (xa-air-cwclo-mark-bad-ops (cons (nth 2 op) (cdr ops)) cand-m src-m maxf cache bad-m))
+        (t (xa-air-cwclo-mark-bad-ops (cdr ops) cand-m src-m maxf cache bad-m))))))
+
+;; Check all uses in block instructions `i..n-1`: allow only `h.f64.unbox` (recording in `unb-m`) and transparent aliases.
+(def- xa-air-cwclo-check-uses-insts (insts (i i64) (n i64) cand-m src-m (maxf i64) cache unb-m bad-m)
+  (if (fx>= i n)
+    (list cache unb-m bad-m)
+    (let* ((ins (vec-ref insts i))
+           (op (str (xa-air-inst-op ins)))
+           (args (xa-air-inst-args ins))
+           (d0 (xa-air-sroa-dst1 ins)))
+      (cond
+        ((and (equal op "h.f64.unbox") (pairp args) (null (cdr args)) (eq (xa-air-v-op-tag (car args)) 'var))
+         (let ((rr (xa-air-cwclo-resolve-root (xa-air-v-op-arg1 (car args)) nil cand-m src-m cache maxf)))
+           (cond
+             ((eq (car rr) 'fail) 'fail)
+             ((eq (car rr) 'none) (xa-air-cwclo-check-uses-insts insts (fx+ i 1) n cand-m src-m maxf (cdr rr) unb-m bad-m))
+             (t (xa-air-cwclo-check-uses-insts insts (fx+ i 1) n cand-m src-m maxf (cdr rr) (put unb-m (car rr) t) bad-m)))))
+        ((and (or (equal op "l.copy") (equal op "h.refine")) (not (null d0)) (has src-m d0))
+         (let ((br (xa-air-cwclo-mark-bad-ops (cdr args) cand-m src-m maxf cache bad-m)))
+           (if (eq br 'fail) 'fail (xa-air-cwclo-check-uses-insts insts (fx+ i 1) n cand-m src-m maxf (car br) unb-m (cdr br)))))
+        ((and (equal op "h.check") (not (null d0)) (has src-m d0))
+         (let ((br (xa-air-cwclo-mark-bad-ops (cdr (cdr args)) cand-m src-m maxf cache bad-m)))
+           (if (eq br 'fail) 'fail (xa-air-cwclo-check-uses-insts insts (fx+ i 1) n cand-m src-m maxf (car br) unb-m (cdr br)))))
+        (t
+         (let ((br (xa-air-cwclo-mark-bad-ops args cand-m src-m maxf cache bad-m)))
+           (if (eq br 'fail) 'fail (xa-air-cwclo-check-uses-insts insts (fx+ i 1) n cand-m src-m maxf (car br) unb-m (cdr br)))))))))
+
+;; Check all instruction and terminator uses across blocks `b..nb-1`; returns `(unb-m . bad-m)` or `'fail`.
+(def- xa-air-cwclo-check-uses-blks (blocks (b i64) (nb i64) cand-m src-m (maxf i64) cache unb-m bad-m)
+  (if (fx>= b nb)
+    (cons unb-m bad-m)
+    (let* ((blk (vec-ref blocks b))
+           (insts (xa-air-blk-insts blk))
+           (ir (xa-air-cwclo-check-uses-insts insts 0 (vec-len insts) cand-m src-m maxf cache unb-m bad-m)))
+      (if (eq ir 'fail)
+        'fail
+        (let* ((term (xa-air-blk-term blk))
+               (br (if (null term)
+                     (cons (nth 0 ir) (nth 2 ir))
+                     (xa-air-cwclo-mark-bad-ops (xa-air-term-args term) cand-m src-m maxf (nth 0 ir) (nth 2 ir)))))
+          (if (eq br 'fail)
+            'fail
+            (xa-air-cwclo-check-uses-blks blocks (fx+ b 1) nb cand-m src-m maxf (car br) (nth 1 ir) (cdr br))))))))
+
+;; Keep only candidate keys in `ks` that appear in `unb-m` and never in `bad-m`.
+(def- xa-air-cwclo-filter-ok-p (ks unb-m bad-m acc)
+  (if (null ks)
+    acc
+    (let ((k (car ks)))
+      (xa-air-cwclo-filter-ok-p (cdr ks) unb-m bad-m
+        (if (and (has unb-m k) (not (has bad-m k))) (put acc k t) acc)))))
+
+;; Compute map of regular `("kind" "f64")` parameters of `ef2` whose every transitive use is exclusively `h.f64.unbox`.
+(def- xa-air-cwclo-safe-f64-params (ef2 (nc i64) b0-refs)
+  (let ((cand-m (xa-air-cwclo-cand-f64-params (xa-air-fn-params ef2) 0 nc 0 b0-refs (map))))
+    (if (fx= (map-len cand-m) 0)
+      (map)
+      (let* ((blks (xa-air-fn-blocks ef2))
+             (nb (vec-len blks))
+             (src-m (xa-air-cwclo-alias-src-blks blks 0 nb (map)))
+             (ur (xa-air-cwclo-check-uses-blks blks 0 nb cand-m src-m (fx+ (map-len src-m) 2) (map) (map) (map))))
+        (if (eq ur 'fail)
+          (map)
+          (xa-air-cwclo-filter-ok-p (map-keys cand-m) (car ur) (cdr ur) (map)))))))
+
+;; True when any instruction in `insts[i..n)` defines a surviving `cwbp_*` in `bvars` or boxes an unboxed param in `ok-m`.
+(def- xa-air-cwclo-has-bvar-insts (insts (i i64) (n i64) bvars ok-m)
+  (if (fx>= i n)
+    nil
+    (let* ((ins (vec-ref insts i))
+           (d0 (xa-air-sroa-dst1 ins))
+           (op (str (xa-air-inst-op ins)))
+           (args (xa-air-inst-args ins))
+           (hit (or (and (not (null d0)) (has bvars d0))
+                    (and (equal op "h.f64.box") (pairp args) (eq (xa-air-v-op-tag (car args)) 'var)
+                         (has ok-m (xa-air-v-op-arg1 (car args)))))))
+      (if hit t (xa-air-cwclo-has-bvar-insts insts (fx+ i 1) n bvars ok-m)))))
+
+;; True when any block in `blocks[b..nb)` retains a surviving `cwbp_*` or `h.f64.box` of an unboxed parameter.
+(def- xa-air-cwclo-has-bvar-blks (blocks (b i64) (nb i64) bvars ok-m)
+  (if (fx>= b nb)
+    nil
+    (let ((insts (xa-air-blk-insts (vec-ref blocks b))))
+      (if (xa-air-cwclo-has-bvar-insts insts 0 (vec-len insts) bvars ok-m)
+        t
+        (xa-air-cwclo-has-bvar-blks blocks (fx+ b 1) nb bvars ok-m)))))
+
+;; Unbox up to 8 regular `("kind" "f64")` parameters proven in `ok-m`; returns `(nparams box-insts subst pmask bvars)`.
+(def- xa-air-cwclo-unbox-params (ps (idx i64) (nc i64) (nf i64) ok-m vt (cnt i64) pacc bacc subst pmask bvars)
+  (if (null ps)
+    (list (reverse pacc) (reverse bacc) subst pmask bvars)
+    (let* ((p (car ps))
+           (pn (xa-air-v-param-name p))
+           (is-f (and (fx>= idx nc) (fx< nf 8) (has ok-m pn))))
+      (if (not is-f)
+        (xa-air-cwclo-unbox-params (cdr ps) (fx+ idx 1) nc nf ok-m vt cnt (cons p pacc) bacc subst pmask bvars)
+        (let* ((fr (xa-air-opt-fresh-var "cwbp_" cnt vt))
+               (bnm (car fr))
+               (bins (xa-air-mk-inst (list (list bnm "val")) "h.f64.box" (list (list 'var pn)) '(("kind" "f64")) nil nil)))
+          (xa-air-cwclo-unbox-params (cdr ps) (fx+ idx 1) nc (fx+ nf 1) ok-m (put vt bnm t) (cdr fr)
+            (cons (list pn "f64" nil) pacc) (cons bins bacc) (put subst pn (list 'var bnm))
+            (put pmask (fx- idx nc) t) (put bvars bnm t)))))))
+
+;; Split leading pinned `h.refine` instructions of `insts[i..n)` from the rest so inserted `h.f64.box` stays legal.
+(def- xa-air-cwclo-insert-after-refines (insts (i i64) (n i64) inserts acc)
+  (cond
+    ((fx>= i n) (xa-air-list-to-vec (xa-append-fast (reverse acc) inserts)))
+    ((equal (str (xa-air-inst-op (vec-ref insts i))) "h.refine")
+     (xa-air-cwclo-insert-after-refines insts (fx+ i 1) n inserts (cons (vec-ref insts i) acc)))
+    (t (xa-air-cwclo-insert-after-refines-rest insts i n (xa-rev-prepend inserts acc)))))
+
+(def- xa-air-cwclo-insert-after-refines-rest (insts (i i64) (n i64) acc)
+  (if (fx>= i n)
+    (xa-air-list-to-vec (reverse acc))
+    (xa-air-cwclo-insert-after-refines-rest insts (fx+ i 1) n (cons (vec-ref insts i) acc))))
+
+;; Build one unpacked, fact-propagated, unboxed-f64 helper `__cwclo_<id>` for target `(ln . nc)`; returns `(list spec new-fn nid)` or nil.
+;; `spec` is `(list new-name nc unbox-ret-p pmask cap-facts-list)`.
+(def- xa-air-cwclo-build-helper (ln (nc i64) tk fm cap-fm arg-fm tc-val dk (nid i64))
+  (let ((lfn (get fm ln)))
+    (if (null lfn)
+      nil
+      (let* ((fr (xa-air-ipa-fresh-name "cwclo" nid fm))
+             (hnm (car fr))
+             (nid1 (cdr fr))
+             (ef0 (if (fx= nc 0)
+                    (xa-air-mk-fn hnm (xa-air-fn-params lfn) (xa-air-fn-rets lfn) (xa-air-fn-effects lfn)
+                      (xa-air-fn-caps lfn) (xa-air-fn-blocks lfn) (xa-air-fn-valtbl lfn) (xa-air-fn-valord lfn)
+                      (xa-air-fn-blkidx lfn) (xa-air-fn-attrs lfn))
+                    (xa-air-sroa-env-fn lfn nc hnm))))
+        (if (null ef0)
+          nil
+          (let* ((blks0 (xa-air-fn-blocks ef0))
+                 (b0 (vec-ref blks0 0))
+                 (nps (xa-air-cwclo-attach-pfacts (xa-air-fn-params ef0) 0 nc tk cap-fm arg-fm nil))
+                 (nb0 (xa-air-mk-blk (xa-air-blk-id b0) (xa-air-blk-name b0) nps
+                        (xa-air-blk-insts b0) (xa-air-blk-term b0) (xa-air-blk-attrs b0)))
+                 (blks1 (vec-set blks0 0 nb0))
+                 (own (xa-air-ipa-origin-name lfn))
+                 (at0 (xa-air-ipa-clone-attrs (xa-air-fn-attrs ef0) '("loop-opt") own))
+                 (at1 (if (xa-air-v-has-attr-p at0 "mod-local") at0 (cons "mod-local" at0)))
+                 (ef1 (xa-air-opt-h-fn-dk
+                        (xa-air-opt-rebuild-fn
+                          (xa-air-mk-fn hnm nps (xa-air-fn-rets ef0) (xa-air-fn-effects ef0)
+                            (xa-air-fn-caps ef0) blks1 (map) nil (map) at1)
+                          blks1)
+                        dk))
+                 (blks2 (xa-air-fn-blocks ef1))
+                 (nb2 (vec-len blks2))
+                 (vt2 (xa-air-fn-valtbl ef1))
+                 (inc2 (xa-air-ipa-collect-inc blks2 0 nb2 (map)))
+                 (ur-p (and (not (has tc-val tk))
+                            (equal (xa-air-fn-rets ef1) '("val"))
+                            (xa-air-cwclo-fn-fresh-f64-blks blks2 0 nb2 vt2 inc2 0)))
+                 (ef2 (if (not ur-p)
+                        ef1
+                        (let* ((ub (xa-air-cwclo-unbox-ret-blks blks2 0 nb2 vt2 0 nil))
+                               (e0 (let ((e (xa-air-fn-effects ef1))) (if (numberp e) e 0)))
+                               (eff (fxor e0 (xa-air-eff-bit "trap"))))
+                          (xa-air-opt-rebuild-fn
+                            (xa-air-mk-fn hnm (xa-air-fn-params ef1) '("f64") eff (xa-air-fn-caps ef1)
+                              ub (map) nil (map) (xa-air-fn-attrs ef1))
+                            ub))))
+                 (b2-0 (xa-air-blk-insts (vec-ref (xa-air-fn-blocks ef2) 0)))
+                 (b0-refs (xa-air-cwclo-b0-refine-vars b2-0 0 (vec-len b2-0) (map)))
+                 (ok-m (xa-air-cwclo-safe-f64-params ef2 nc b0-refs))
+                 (up (if (fx= (map-len ok-m) 0)
+                       (list (xa-air-fn-params ef2) nil (map) (map) (map))
+                       (xa-air-cwclo-unbox-params (xa-air-fn-params ef2) 0 nc 0 ok-m (xa-air-fn-valtbl ef2) 0 nil nil (map) (map) (map))))
+                 (pmask0 (nth 3 up))
+                 (ef3 (if (fx= (map-len pmask0) 0)
+                        ef2
+                        (let* ((b2s (xa-air-fn-blocks ef2))
+                               (subb (xa-air-opt-apply-subst-blks b2s 0 (vec-len b2s) (nth 2 up) nil))
+                               (sb0 (vec-ref subb 0))
+                               (ni0 (xa-air-cwclo-insert-after-refines (xa-air-blk-insts sb0) 0 (vec-len (xa-air-blk-insts sb0)) (nth 1 up) nil))
+                               (nb0p (xa-air-mk-blk (xa-air-blk-id sb0) (xa-air-blk-name sb0) (nth 0 up)
+                                       ni0 (xa-air-blk-term sb0) (xa-air-blk-attrs sb0)))
+                               (b3s (vec-set subb 0 nb0p)))
+                          (xa-air-opt-rebuild-fn
+                            (xa-air-mk-fn hnm (nth 0 up) (xa-air-fn-rets ef2) (xa-air-fn-effects ef2)
+                              (xa-air-fn-caps ef2) b3s (map) nil (map) (xa-air-fn-attrs ef2))
+                            b3s))))
+                 (ef4a (if (or ur-p (fx> (map-len pmask0) 0)) (xa-air-opt-h-fn-dk ef3 dk) ef3))
+                 (surv (and (fx> (map-len pmask0) 0)
+                            (xa-air-cwclo-has-bvar-blks (xa-air-fn-blocks ef4a) 0 (vec-len (xa-air-fn-blocks ef4a)) (nth 4 up) ok-m)))
+                 (pmask (if surv (map) pmask0))
+                 (ef4 (if surv (if ur-p (xa-air-opt-h-fn-dk ef2 dk) ef2) ef4a))
+                 (cf-list (xa-air-cwclo-cap-facts-list tk 0 nc cap-fm nil)))
+            (list (list hnm nc ur-p pmask cf-list) ef4 nid1)))))))
+
+;; Collect capture fact lists for slots `i..nc-1` of target key `tk`.
+(def- xa-air-cwclo-cap-facts-list (tk (i i64) (nc i64) cap-fm acc)
+  (if (fx>= i nc)
+    (reverse acc)
+    (xa-air-cwclo-cap-facts-list tk (fx+ i 1) nc cap-fm (cons (get cap-fm (xa-air-cwclo-key2 tk i)) acc))))
+
+;; Build all unpacked helpers for mono-target keys `tks` (capped at 24 helpers/module); returns `(specs-map . new-fns)`.
+(def- xa-air-cwclo-build-helpers (tks tgts fm cap-fm arg-fm tc-val dk (nid i64) (cnt i64) specs new-fns)
+  (if (or (null tks) (fx>= cnt 24))
+    (cons specs (reverse new-fns))
+    (let* ((tk (car tks))
+           (pr (get tgts tk))
+           (r (xa-air-cwclo-build-helper (car pr) (cdr pr) tk fm cap-fm arg-fm tc-val dk nid)))
+      (if (null r)
+        (xa-air-cwclo-build-helpers (cdr tks) tgts fm cap-fm arg-fm tc-val dk nid cnt specs new-fns)
+        (xa-air-cwclo-build-helpers (cdr tks) tgts (put fm (nth 0 (nth 0 r)) (nth 1 r)) cap-fm arg-fm tc-val dk
+          (nth 2 r) (fx+ cnt 1) (put specs tk (nth 0 r)) (cons (nth 1 r) new-fns))))))
+
+;; Emit `l.load` instructions unpacking captures `i..nc-1` from `kf` at offsets `36 + 8*i`; returns `(list load-insts cap-vars vt cnt)`.
+(def- xa-air-cwclo-emit-cap-loads (kf (i i64) (nc i64) cfl src vt (cnt i64) iacc vacc)
+  (if (fx>= i nc)
+    (list (reverse iacc) (reverse vacc) vt cnt)
+    (let* ((fr (xa-air-opt-fresh-var "cwc_" cnt vt))
+           (nm (car fr))
+           (fs (if (pairp cfl) (car cfl) nil))
+           (ld (xa-air-mk-inst (list (list nm "val")) "l.load"
+                 (list '(imm-type "val") kf (list 'imm-i (fx+ 36 (fx* 8 i)))) fs src nil)))
+      (xa-air-cwclo-emit-cap-loads kf (fx+ i 1) nc (if (pairp cfl) (cdr cfl) nil) src
+        (put vt nm t) (cdr fr) (cons ld iacc) (cons (list 'var nm) vacc)))))
+
+;; Emit `h.f64.unbox` instructions for regular call args marked in `pmask`; returns `(list unbox-insts new-args vt cnt)`.
+(def- xa-air-cwclo-emit-arg-unbox (cargs (idx i64) pmask src vt (cnt i64) iacc aacc)
+  (cond
+    ((null cargs) (list (reverse iacc) (reverse aacc) vt cnt))
+    ((not (has pmask idx))
+     (xa-air-cwclo-emit-arg-unbox (cdr cargs) (fx+ idx 1) pmask src vt cnt iacc (cons (car cargs) aacc)))
+    (t
+     (let* ((fr (xa-air-opt-fresh-var "cwua_" cnt vt))
+            (nm (car fr))
+            (ui (xa-air-mk-inst (list (list nm "f64")) "h.f64.unbox" (list (car cargs)) nil src nil)))
+       (xa-air-cwclo-emit-arg-unbox (cdr cargs) (fx+ idx 1) pmask src (put vt nm t) (cdr fr)
+         (cons ui iacc) (cons (list 'var nm) aacc))))))
+
+;; Rewrite instructions `i..n-1` of block `b` using devirtualized sites `sites` and helper `specs`.
+(def- xa-air-cwclo-rw-insts (insts (i i64) (n i64) (b i64) sites specs vt (cnt i64) acc chg)
+  (if (fx>= i n)
+    (list (reverse acc) vt cnt chg)
+    (let* ((ins (vec-ref insts i))
+           (m (get sites (xa-air-sroa-key b i)))
+           (sp (if (null m) nil (get specs (xa-air-cwclo-key2 (nth 1 m) (nth 2 m))))))
+      (if (null sp)
+        (xa-air-cwclo-rw-insts insts (fx+ i 1) n b sites specs vt cnt (cons ins acc) chg)
+        (let* ((src (xa-air-inst-src ins))
+               (hnm (nth 0 sp)) (nc (nth 1 sp)) (ur-p (nth 2 sp)) (pmask (nth 3 sp)) (cfl (nth 4 sp))
+               (cr (xa-air-cwclo-emit-cap-loads (nth 3 m) 0 nc cfl src vt cnt nil nil))
+               (ar (xa-air-cwclo-emit-arg-unbox (nth 4 m) 0 pmask src (nth 2 cr) (nth 3 cr) nil nil))
+               (cargs (cons (list 'imm-sym hnm) (xa-append-fast (nth 1 cr) (nth 1 ar))))
+               (acc1 (xa-rev-prepend (nth 0 ar) (xa-rev-prepend (nth 0 cr) acc))))
+          (if (not ur-p)
+            (let ((ncall (xa-air-mk-inst (xa-air-inst-dsts ins) "call" cargs (xa-air-inst-facts ins) src nil)))
+              (xa-air-cwclo-rw-insts insts (fx+ i 1) n b sites specs (nth 2 ar) (nth 3 ar) (cons ncall acc1) t))
+            (let* ((fr (xa-air-opt-fresh-var "cwr_" (nth 3 ar) (nth 2 ar)))
+                   (rnm (car fr))
+                   (ncall (xa-air-mk-inst (list (list rnm "f64")) "call" cargs nil src nil))
+                   (nbox (xa-air-mk-inst (xa-air-inst-dsts ins) "h.f64.box" (list (list 'var rnm)) '(("kind" "f64")) src nil)))
+              (xa-air-cwclo-rw-insts insts (fx+ i 1) n b sites specs (put (nth 2 ar) rnm t) (cdr fr)
+                (cons nbox (cons ncall acc1)) t))))))))
+
+;; Rewrite all blocks `b..nb-1` of one caller function using `sites`, `tsites`, and `specs`.
+(def- xa-air-cwclo-rw-blks (blocks (b i64) (nb i64) sites tsites specs vt (cnt i64) acc chg)
+  (if (fx>= b nb)
+    (cons (xa-air-list-to-vec (reverse acc)) chg)
+    (let* ((blk (vec-ref blocks b))
+           (insts (xa-air-blk-insts blk))
+           (ir (xa-air-cwclo-rw-insts insts 0 (vec-len insts) b sites specs vt cnt nil nil))
+           (tm (get tsites b))
+           (sp (if (null tm) nil (get specs (xa-air-cwclo-key2 (nth 1 tm) (nth 2 tm))))))
+      (if (null sp)
+        (let ((nblk (if (nth 3 ir)
+                      (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+                        (xa-air-list-to-vec (nth 0 ir)) (xa-air-blk-term blk) (xa-air-blk-attrs blk))
+                      blk)))
+          (xa-air-cwclo-rw-blks blocks (fx+ b 1) nb sites tsites specs (nth 1 ir) (nth 2 ir)
+            (cons nblk acc) (or chg (nth 3 ir))))
+        (let* ((t0 (xa-air-blk-term blk))
+               (src (xa-air-term-src t0))
+               (hnm (nth 0 sp)) (nc (nth 1 sp)) (pmask (nth 3 sp)) (cfl (nth 4 sp))
+               (cr (xa-air-cwclo-emit-cap-loads (nth 3 tm) 0 nc cfl src (nth 1 ir) (nth 2 ir) nil nil))
+               (ar (xa-air-cwclo-emit-arg-unbox (nth 4 tm) 0 pmask src (nth 2 cr) (nth 3 cr) nil nil))
+               (ninsts (xa-air-list-to-vec (xa-append-fast (nth 0 ir) (xa-append-fast (nth 0 cr) (nth 0 ar)))))
+               (nterm (xa-air-mk-term "tailcall"
+                        (cons (list 'imm-sym hnm) (xa-append-fast (nth 1 cr) (nth 1 ar))) src nil))
+               (nblk (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+                       ninsts nterm (xa-air-blk-attrs blk))))
+          (xa-air-cwclo-rw-blks blocks (fx+ b 1) nb sites tsites specs (nth 2 ar) (nth 3 ar)
+            (cons nblk acc) t))))))
+
+;; Rewrite all callers present in `fn-sites` and append synthesized `__cwclo_*` helpers.
+(def- xa-air-cwclo-rw-fns (funcs fn-sites specs acc)
+  (if (null funcs)
+    (reverse acc)
+    (let* ((fn (car funcs))
+           (hit (get fn-sites (xa-air-fn-name fn))))
+      (if (null hit)
+        (xa-air-cwclo-rw-fns (cdr funcs) fn-sites specs (cons fn acc))
+        (let* ((blks (xa-air-fn-blocks fn))
+               (rr (xa-air-cwclo-rw-blks blks 0 (vec-len blks) (car hit) (cdr hit) specs (xa-air-fn-valtbl fn) 0 nil nil))
+               (nfn (if (cdr rr) (xa-air-opt-rebuild-fn fn (car rr)) fn)))
+          (xa-air-cwclo-rw-fns (cdr funcs) fn-sites specs (cons nfn acc)))))))
+
+;; Module-wide closed-world -O2 closure devirtualization and unboxed-f64 specialization over `funcs` with `mod-data`.
+(def xa-air-cwclo-fns (funcs data-kinds mod-data)
+  (if (not (xa-air-cwclo-mod-ok-loop funcs nil nil))
+    funcs
+    (let ((dbad (xa-air-cwclo-scan-data mod-data (map))))
+      (if (or (eq dbad 'fail) (eq dbad 'overflow))
+        funcs
+        (let* ((ps (xa-air-cwclo-prescan funcs (map) (map) dbad (map) nil))
+               (fm (nth 0 ps)) (cm (nth 1 ps)) (bad-s (nth 2 ps)) (taken (nth 3 ps)) (roots (nth 4 ps))
+               (rq (xa-air-cwclo-enq-list roots (cons nil nil) (map)))
+               (st0 (vec (map) (map) (map) (map) (cdr rq) bad-s (map) (map) (map)
+                      (car rq) (cdr rq) fm cm taken nil 0 (map) (map)))
+               (st1 (xa-air-cwclo-wl-run st0 (fx* 8 (fx+ (xa-list-len funcs) 32)))))
+          (if (eq st1 'overflow)
+            funcs
+            (let ((cr (xa-air-cwclo-collect-all funcs st1 data-kinds (map) (map) (map) (map) (map))))
+              (if (eq cr 'overflow)
+                funcs
+                (let* ((fn-sites (nth 0 cr))
+                       (tgts (nth 4 cr)))
+                  (if (fx= (map-len tgts) 0)
+                    funcs
+                    (let* ((hr (xa-air-cwclo-build-helpers (map-keys tgts) tgts fm
+                                 (nth 1 cr) (nth 2 cr) (nth 3 cr) data-kinds 0 0 (map) nil))
+                           (specs (car hr))
+                           (new-fns (cdr hr)))
+                      (if (fx= (map-len specs) 0)
+                        funcs
+                        (xa-append-fast (xa-air-cwclo-rw-fns funcs fn-sites specs nil) new-fns)))))))))))))
+
+;; True when `cmod` is a closed-world -O2 standalone executable eligible for closed-world closure devirtualization.
+(def xa-air-cwclo-cmod-ok-p (cmod)
+  (and (not (null cmod))
+       (xa-cmod-o2-p cmod)
+       (xa-air-w13b-mode-on-p cmod)
+       (not (xa-cmod-out-obj-p cmod))
+       (not (xa-cmod-lib-mode-p cmod))
+       (not (xa-cmod-opt-size-p cmod))))
+
+;; Closed-world AIR-H module wrapper running `xa-air-cwclo-fns` on standalone `-O2` executable modules (`"module"`).
+(def xa-air-cwclo-mod (hmod)
+  (if (not (and (pairp hmod) (eq (car hmod) 'air-mod)
+                (equal (str (xa-air-mod-name hmod)) "module")
+                (not (xa-air-v-has-attr-p (xa-air-mod-attrs hmod) "opt-o0"))
+                (not (xa-air-v-has-attr-p (xa-air-mod-attrs hmod) "freestanding"))))
+    hmod
+    (let* ((funcs (xa-air-mod-funcs hmod))
+           (mdata (xa-air-mod-data hmod))
+           (dk (xa-air-opt-h-inline-build-data-kinds mdata (map)))
+           (nfuns (xa-air-cwclo-fns funcs dk mdata)))
+      (if (eq nfuns funcs)
+        hmod
+        (xa-air-mk-mod (xa-air-mod-name hmod) mdata nfuns (xa-air-mod-attrs hmod))))))
