@@ -513825,11 +513825,12 @@ BJ U2 ^ !BJ0 xA8w
        (if (and (pairp jst) (eq (car jst) 'lea) (fx= (nth 1 jst) dst) (fx= (nth 1 jst) base))
          (list 'loaded dst (nth 2 jst))
          nil)))
-    ;; The backend restores a switch's saved temp from [rbp + off] after the table load; peephole slot forwarding
-    ;; turns that reload into a register move, and constant forwarding of a known value (xa-be-x64-peep-arm-1) into
-    ;; `mov reg, imm` or, for zero, a self-zeroing `xor reg, reg`. Each writes only its destination GPR (xor also
-    ;; RFLAGS, which `jmp r11` ignores), so writing the dispatch register is what invalidates the proof.
-    ((or (fx= op 1) (and (fx= op 2) (fx= (nth 2 ins) 5)) (fx= op 4)
+    ;; The backend restores a switch's saved temp from [rbp + off] (or [rsp + disp8] after xa-be-x64-rbp-to-rsp-disp8)
+    ;; after the table load; peephole slot forwarding turns that reload into a register move, and constant forwarding of
+    ;; a known value (xa-be-x64-peep-arm-1) into `mov reg, imm` or, for zero, a self-zeroing `xor reg, reg`. Each writes
+    ;; only its destination GPR (xor also RFLAGS, which `jmp r11` ignores), so writing the dispatch register is what
+    ;; invalidates the proof.
+    ((or (fx= op 1) (and (fx= op 2) (or (fx= (nth 2 ins) 5) (fx= (nth 2 ins) 4))) (fx= op 4)
          (and (or (fx= op 163) (fx= op 27)) (fx= (nth 1 ins) (nth 2 ins))))
      (if (and (pairp jst) (eq (car jst) 'loaded) (not (fx= (nth 1 jst) (nth 1 ins))))
        jst
