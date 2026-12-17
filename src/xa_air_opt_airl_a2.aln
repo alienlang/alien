@@ -2936,3 +2936,65 @@
               ((has rmap (nth 4 e)) (put go orv (nth 3 e)))
               ((has rmap (nth 5 e)) (put go orv (nth 2 e)))
               (t go))))))
+
+;; Tail-recursive postorder compiler for arbitrary `i32` elementwise map expression trees (up to 24 steps).
+;; Returns `(list 'i32t ops bases scs has-iv-p)` or nil.
+(def- xa-air-opt-lv-i32t-walk (stk vals ops bases scs has-iv has-self (nid i64) (left i64) dstop lp iv fx)
+  (cond
+    ((fx< left 0) nil)
+    ((null stk)
+     (if (and (fx= (xa-list-len vals) 1) (or has-iv has-self (pairp bases)))
+       (list 'i32t (reverse ops) (reverse bases) (reverse scs) has-iv) nil))
+    ((eq (car (car stk)) 'emit)
+     (let ((vop (nth 1 (car stk))) (b (car vals)) (a (car (cdr vals))))
+       (xa-air-opt-lv-i32t-walk (cdr stk) (cons nid (cdr (cdr vals))) (cons (list nid 'bin vop a b) ops)
+         bases scs has-iv has-self (fx+ nid 1) (fx- left 1) dstop lp iv fx)))
+    (t
+     (let* ((a (xa-air-opt-lv-follow-1pred (nth 1 (car stk)) lp fx)) (tag-p (nth 2 (car stk)))
+            (lb0 (xa-air-opt-lv-i32-load a tag-p lp iv fx))
+            (lb (if (and (null lb0) (not tag-p)) (xa-air-opt-lv-loadx-op a "i32" 4 11 "i32-vec" lp iv fx) lb0))
+            (iv-p (if tag-p (and (vec-ref iv 2) (xa-air-opt-loop-x-p a (vec-ref iv 1) t fx))
+                    (xa-air-opt-loop-u-p a (vec-ref iv 1) (vec-ref iv 2) fx)))
+            (op (xa-air-opt-loop-def-op a fx)) (args (xa-air-opt-loop-def-args a fx))
+            (vop (xa-air-opt-lv-map-vop op "i32"))
+            (tsc (if tag-p (xa-air-opt-lv-i32t-tag-sc a lp fx) nil)))
+       (cond
+         ((not (null lb))
+          (if (equal lb dstop)
+            (xa-air-opt-lv-i32t-walk (cdr stk) (cons nid vals) (cons (list nid 'self) ops)
+              bases scs has-iv t (fx+ nid 1) (fx- left 1) dstop lp iv fx)
+            (let ((bi (xa-air-opt-lv-i32t-intern lb bases)))
+              (xa-air-opt-lv-i32t-walk (cdr stk) (cons nid vals) (cons (list nid 'vec (car bi)) ops)
+                (cdr bi) scs has-iv has-self (fx+ nid 1) (fx- left 1) dstop lp iv fx))))
+         (iv-p
+          (xa-air-opt-lv-i32t-walk (cdr stk) (cons nid vals) (cons (list nid 'iv) ops)
+            bases scs t has-self (fx+ nid 1) (fx- left 1) dstop lp iv fx))
+         ((and tag-p (equal op "l.shl") (fx= (xa-list-len args) 2) (equal (xa-air-opt-loop-imm (nth 1 args)) 3))
+          (xa-air-opt-lv-i32t-walk (cons (list 'eval (nth 0 args) nil) (cdr stk)) vals ops
+            bases scs has-iv has-self nid (fx- left 1) dstop lp iv fx))
+         ((or (not (null tsc)) (and (not tag-p) (xa-air-opt-loop-inv-i64-p a lp fx)))
+          (let ((si (xa-air-opt-lv-i32t-intern (if tag-p tsc (cons a nil)) scs)))
+            (xa-air-opt-lv-i32t-walk (cdr stk) (cons nid vals) (cons (list nid 'sc (car si)) ops)
+              bases (cdr si) has-iv has-self (fx+ nid 1) (fx- left 1) dstop lp iv fx)))
+         ((and (not (null vop)) (fx= (xa-list-len args) 2))
+          (let* ((a0 (nth 0 args)) (a1 (nth 1 args)) (mul-t (and tag-p (equal op "l.mul")))
+                 (u0 (and mul-t (xa-air-opt-lv-i32t-untag-p a0 lp iv fx)))
+                 (u1 (and mul-t (not u0) (xa-air-opt-lv-i32t-untag-p a1 lp iv fx))))
+            (if (and mul-t (not u0) (not u1)) nil
+              (xa-air-opt-lv-i32t-walk
+                (cons (list 'eval a0 (if mul-t (not u0) tag-p))
+                  (cons (list 'eval a1 (if mul-t (not u1) tag-p)) (cons (list 'emit vop) (cdr stk))))
+                vals ops bases scs has-iv has-self nid (fx- left 1) dstop lp iv fx))))
+         (t nil))))))
+
+;; Matches a general `i32` elementwise expression tree under `(l.trunc i32 [(l.sar _ 3)] expr)` for `i32-vec` maps.
+(def xa-air-opt-lv-match-i32t (val dstop lp iv fx)
+  (let* ((v1 (xa-air-opt-lv-follow-1pred val lp fx))
+         (tr-p (and (equal (xa-air-opt-loop-def-op v1 fx) "l.trunc")
+                    (equal (str (nth 1 (nth 0 (xa-air-opt-loop-def-args v1 fx)))) "i32")))
+         (ta (if tr-p (nth 1 (xa-air-opt-loop-def-args v1 fx)) nil))
+         (tag-p (and tr-p (equal (xa-air-opt-loop-def-op ta fx) "l.sar")
+                     (equal (nth 1 (xa-air-opt-loop-def-args ta fx)) (list 'imm-i 3))))
+         (root (if tag-p (nth 0 (xa-air-opt-loop-def-args ta fx)) ta)))
+    (if (not tr-p) nil
+      (xa-air-opt-lv-i32t-walk (list (list 'eval root tag-p)) nil nil nil nil nil nil 0 24 dstop lp iv fx))))

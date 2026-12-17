@@ -2958,3 +2958,30 @@
            ((pairp sx) (xa-air-opt-lv-i32-add-c (list 'o "v.add" (car sx) ny) (cdr sx)))
            ((pairp sy) (xa-air-opt-lv-i32-add-c (list 'o "v.add" nx (car sy)) (cdr sy)))
            (t (list 'o vop nx ny))))))))
+
+;; Intern `item` into reversed list `xs` by `equal`, returning `(idx . new-xs)`.
+(def xa-air-opt-lv-i32t-intern (item xs)
+  (xa-air-opt-lv-i32t-intern-loop item (reverse xs) 0 xs))
+(def- xa-air-opt-lv-i32t-intern-loop (item fs (k i64) xs)
+  (cond ((null fs) (cons k (cons item xs)))
+        ((equal (car fs) item) (cons k xs))
+        (t (xa-air-opt-lv-i32t-intern-loop item (cdr fs) (fx+ k 1) xs))))
+
+;; True when `a` is an untagged `i32` operand suitable as the untagged factor of a tagged `l.mul` (`v * (8*c)`).
+(def xa-air-opt-lv-i32t-untag-p (a lp iv fx)
+  (or (not (null (xa-air-opt-lv-i32-load a nil lp iv fx)))
+      (not (null (xa-air-opt-lv-loadx-op a "i32" 4 11 "i32-vec" lp iv fx)))
+      (xa-air-opt-loop-u-p a (vec-ref iv 1) (vec-ref iv 2) fx)
+      (and (xa-air-opt-loop-inv-i64-p a lp fx)
+           (let ((k (xa-air-opt-loop-imm a))) (or (not (numberp k)) (not (fx= (fxand k 7) 0)))))))
+
+;; True when `a` is a tagged-by-8 invariant scalar (immediate multiple of 8, or `l.val.bits` of a `fix` var).
+(def xa-air-opt-lv-i32t-tag-sc (a lp fx)
+  (let ((k (xa-air-opt-loop-imm a)))
+    (cond ((and (numberp k) (fx= (fxand k 7) 0)) (cons (list 'imm-i (fxshr k 3)) nil))
+          ((and (xa-air-opt-loop-inv-i64-p a lp fx) (equal (xa-air-opt-loop-def-op a fx) "l.val.bits"))
+           (let ((ba (xa-air-opt-loop-def-args a fx)))
+             (if (and (fx= (xa-list-len ba) 1) (xa-air-opt-licm-var-p (car ba))
+                      (xa-air-opt-licm-tag-p (xa-air-opt-licm-facts-of (nth 1 (car ba)) (vec-ref fx 2)) "fix"))
+               (cons a t) nil)))
+          (t nil))))
