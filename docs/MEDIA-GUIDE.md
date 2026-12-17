@@ -145,49 +145,49 @@ python3 -m http.server 8080 --directory examples/media/studio
 ## 8. Performance Highlights, Wasm32 Footprint, and Verified Ceilings
 
 - **Wasm32 Zero-Import Footprint (`--wasm-strip --wasm-compact`, 49 promoted parity modules):**
-  - Decode-only (`alien_media_decode.wasm`, 0 imports): **484,998 B** raw / **197,685 B** (`193.1 KiB`) `gzip -9n` (enforced under `256,000 B` / `250 KiB` gzip).
-  - Full (`alien_media_full.wasm`, 0 imports): **892,891 B** raw / **362,011 B** (`353.5 KiB`) `gzip -9n`.
-- **Headline 23-Row Benchmark Highlights (`bench/media/results.json`, `publishable: false` exploratory 5-round snapshot, `1.43x` matched-arm geomean over the fastest rival across every primary and fast/p6 arm vs `libjpeg-turbo 3.1.0` AVX2, `libpng 1.6.59`, `libwebp 1.6.0`, and `Wuffs v0.4`):**
+  - Decode-only (`alien_media_decode.wasm`, 0 imports): **483,071 B** raw / **197,388 B** (`192.8 KiB`) `gzip -9n` (enforced under `256,000 B` / `250 KiB` gzip).
+  - Full (`alien_media_full.wasm`, 0 imports): **890,186 B** raw / **361,684 B** (`353.2 KiB`) `gzip -9n`.
+- **Headline 28-Row Benchmark Highlights (`bench/media/results.json`, `publishable: false` exploratory 5-round snapshot, `28/28` `#1`: `1.42x` matched-arm codec geomean over the fastest rival across all 23 image rows vs `libjpeg-turbo 3.1.0` AVX2, `libpng 1.6.59`, `libwebp 1.6.0`, and `Wuffs v0.4`, plus `1.24x` geomean across all 5 1080p camera stages vs `libyuv 71532fd`):**
   - **JPEG Decode & Encode (faster than `libjpeg-turbo 3.1.0` AVX2 across every primary and fast arm):**
-    - 12 MP Progressive `photo12mp_prog_q85`: **`109.06 ms`** vs `libjpeg-turbo` AVX2 `130.89 ms` (**1.20x** faster, **1.68x** portable-C `183.33 ms`).
-    - 1080p Baseline `photo1080_q75`: **`6.538 ms`** vs `libjpeg-turbo` AVX2 `6.645 ms` (**1.02x** faster, **2.45x** portable-C `16.00 ms`).
-    - 1080p Gray8 Encode `gray_1920x1080_q75`: opt **`7.79 ms`** vs `9.36 ms` (**1.20x** faster), fast **`3.31 ms`** vs `4.62 ms` (**1.39x** faster).
-    - 1080p RGB24 Encode `photo_1920x1080_q75`: opt **`10.11 ms`** vs `12.29 ms` (**1.22x** faster), fast **`5.39 ms`** vs `5.88 ms` (**1.09x** faster).
+    - 12 MP Progressive `photo12mp_prog_q85`: **`107.54 ms`** vs `libjpeg-turbo` AVX2 `130.15 ms` (**1.21x** faster, **1.70x** portable-C `183.36 ms`).
+    - 1080p Baseline `photo1080_q75`: **`6.461 ms`** vs `libjpeg-turbo` AVX2 `6.568 ms` (**1.02x** faster, **2.43x** portable-C `15.68 ms`).
+    - 1080p Gray8 Encode `gray_1920x1080_q75`: opt **`6.76 ms`** vs `9.13 ms` (**1.35x** faster), fast **`3.02 ms`** vs `4.63 ms` (**1.53x** faster).
+    - 1080p RGB24 Encode `photo_1920x1080_q75`: opt **`10.05 ms`** vs `12.24 ms` (**1.22x** faster), fast **`5.32 ms`** vs `5.82 ms` (**1.09x** faster).
     - Zero-copy 48 MP (`8000x6000`, `144 MB` / `137.3 MiB`) `u8-vec` JPEG encode (`jpeg-encode-u8`, `jpeg-encode-fast-u8`, `jpeg-encode-u8-opts`) runs with periodic token-budget projection and verified bit-exact 1/8 scaled decode parity.
   - **VP8L Lossless Decode & Animated Stickers (faster than `libwebp` on every fixture):**
-    - `photo1080_ll`: **`35.18 ms`** vs `42.12 ms` (**1.20x** faster).
-    - `sticker1024_ll`: **`20.72 ms`** vs `23.28 ms` (**1.12x** faster).
-    - `ui840_ll`: **`2.27 ms`** vs `3.53 ms` (**1.55x** faster).
+    - `photo1080_ll`: **`33.82 ms`** vs `40.31 ms` (**1.19x** faster).
+    - `sticker1024_ll`: **`20.39 ms`** vs `22.06 ms` (**1.08x** faster).
+    - `ui840_ll`: **`2.21 ms`** vs `3.00 ms` (**1.36x** faster).
     - Animated WebP stickers (`ANIM`/`ANMF`/`ALPH`) benefit from `O(1)`-stack span blending, streamlined alpha decoding, and faster Huffman/transform paths.
   - **VP8L Lossless Encode (faster than `libwebp -m 0` with `0.86x-0.99x` smaller files and faster than `libwebp -m 6`):**
-    - `ui_840x630.rgba`: preset 0 **`10.57 ms`** vs `16.61 ms` (**1.57x** faster); preset 6 **`34.69 ms`** vs `55.76 ms` (**1.61x** faster).
-    - `sticker_1024x1024.rgba`: preset 0 **`38.21 ms`** vs `50.17 ms` (**1.31x** faster); preset 6 **`280.29 ms`** vs `631.51 ms` (**2.25x** faster).
-    - `photo_1920x1080.rgba`: preset 0 **`64.94 ms`** vs `105.80 ms` (**1.63x** faster); preset 6 **`623.60 ms`** vs `1,130.58 ms` (**1.81x** faster).
+    - `ui_840x630.rgba`: preset 0 **`10.33 ms`** vs `16.36 ms` (**1.58x** faster); preset 6 **`34.12 ms`** vs `55.36 ms` (**1.62x** faster).
+    - `sticker_1024x1024.rgba`: preset 0 **`38.33 ms`** vs `48.91 ms` (**1.28x** faster); preset 6 **`271.70 ms`** vs `625.20 ms` (**2.30x** faster).
+    - `photo_1920x1080.rgba`: preset 0 **`63.18 ms`** vs `100.85 ms` (**1.60x** faster); preset 6 **`582.29 ms`** vs `1,124.47 ms` (**1.93x** faster).
   - **PNG Encode (faster than `libpng` with smaller files across every fixture):**
-    - `gray_1920x1080.g8`: **`116.81 ms`** vs `279.82 ms` (**2.40x** faster).
-    - `photo_1920x1080.rgb`: **`326.22 ms`** vs `748.72 ms` (**2.30x** faster).
-    - `sticker_1024x1024.rgba`: **`191.07 ms`** vs `426.37 ms` (**2.23x** faster).
-    - `ui_840x630.rgb`: **`26.93 ms`** vs `34.74 ms` (**1.29x** faster).
+    - `gray_1920x1080.g8`: **`115.17 ms`** vs `270.63 ms` (**2.35x** faster).
+    - `photo_1920x1080.rgb`: **`319.95 ms`** vs `736.51 ms` (**2.30x** faster).
+    - `sticker_1024x1024.rgba`: **`189.28 ms`** vs `424.93 ms` (**2.25x** faster).
+    - `ui_840x630.rgb`: **`26.11 ms`** vs `34.34 ms` (**1.32x** faster).
   - **PNG Decode (faster than both `libpng` and `Wuffs` across all 8 fixtures):**
     - Branchless 1/2-literal DEFLATE (`flt = 13`) with 1-op SIB `(1<<k)-1` / `dt` loads, unconditional 32B fast match copy, `dist = 1/2/3/4` RLE, 16-pixel SSE2 RLE + dual-chain overlapping 32-bit `pal8` stores (`flt = 7`), zero-promote `dst`-first multi-IDAT ordering, AVX2 `rt_w1x_fill64` vector zero-fill, and L2-hot streaming unfilter.
-    - `photo1080_rgb8_adam7`: **`28.78 ms`** vs `Wuffs` `50.03 ms` (**1.74x**) and `libpng` `58.90 ms` (**2.05x**).
-    - `gray1080_g8`: **`13.31 ms`** vs `libpng` `21.25 ms` (**1.60x**) and `Wuffs` `23.02 ms` (**1.73x**).
-    - `photo12mp_rgb8`: **`157.12 ms`** vs `Wuffs` `207.97 ms` (**1.32x**) and `libpng` `229.42 ms` (**1.46x**).
-    - `sticker1024_rgba8`: **`12.91 ms`** vs `Wuffs` `19.54 ms` (**1.51x**) and `libpng` `21.83 ms` (**1.69x**).
-    - `photo1080_rgb8`: **`22.74 ms`** vs `Wuffs` `33.98 ms` (**1.49x**) and `libpng` `37.04 ms` (**1.63x**).
-    - `ui840_rgb8`: **`3.17 ms`** vs `Wuffs` `3.90 ms` (**1.23x**) and `libpng` `5.13 ms` (**1.62x**).
-    - `ui840_rgba8`: **`2.82 ms`** vs `Wuffs` `4.26 ms` (**1.51x**) and `libpng` `6.17 ms` (**2.19x**).
-    - `ui840_pal8`: **`0.759 ms`** vs `Wuffs` `0.904 ms` (**1.19x**) and `libpng` `2.189 ms` (**2.88x**).
+    - `photo1080_rgb8_adam7`: **`31.89 ms`** vs `Wuffs` `50.10 ms` (**1.57x**) and `libpng` `58.52 ms` (**1.83x**).
+    - `gray1080_g8`: **`13.25 ms`** vs `libpng` `21.23 ms` (**1.60x**) and `Wuffs` `22.95 ms` (**1.73x**).
+    - `photo12mp_rgb8`: **`154.32 ms`** vs `Wuffs` `204.26 ms` (**1.32x**) and `libpng` `227.86 ms` (**1.48x**).
+    - `sticker1024_rgba8`: **`12.85 ms`** vs `Wuffs` `19.45 ms` (**1.51x**) and `libpng` `21.68 ms` (**1.69x**).
+    - `photo1080_rgb8`: **`22.69 ms`** vs `Wuffs` `33.80 ms` (**1.49x**) and `libpng` `37.03 ms` (**1.63x**).
+    - `ui840_rgb8`: **`3.06 ms`** vs `Wuffs` `3.83 ms` (**1.25x**) and `libpng` `5.08 ms` (**1.66x**).
+    - `ui840_rgba8`: **`2.81 ms`** vs `Wuffs` `4.19 ms` (**1.49x**) and `libpng` `6.14 ms` (**2.18x**).
+    - `ui840_pal8`: **`0.774 ms`** vs `Wuffs` `0.900 ms` (**1.16x**) and `libpng` `2.177 ms` (**2.81x**).
   - **VP8 Lossy Decode & Encode (faster decode than SIMD `libwebp 1.6.0`; equal-PSNR BD-rate win over `libwebp -m 4`):**
     - Exact RFC 6386 158 KiB L2-hot 3-slot lagged streaming pipeline (`PEAK_LIVE` down **31.0x**, `43.5 -> 1.40 MiB`), `range-1` L1d-hot LUT bool-decoding with branchless SSSE3 `nz_top` unpack, SSE2 32-bit WHT4x4, direct-XMM SSE2 4x4 IDCT and `B_VE_PRED`, fused 4-edge Y and paired U+V loop filter, and simultaneous 256-bit AVX2 U+V fancy upsampling (`flt = 10` `bpp = 15`).
-    - Decode `photo1080_q75`: **`17.67 ms`** vs `libwebp` `17.91 ms` (**1.01x** faster, `0.986x` of `libwebp` time, `0`-diff YUV + RGBA parity).
+    - Decode `photo1080_q75`: **`17.40 ms`** vs `libwebp` `17.74 ms` (**1.02x** faster, `0.981x` of `libwebp` time, `0`-diff YUV + RGBA parity).
     - Encode (`I4x4` `B_PRED`, adaptive loop filter, chroma RD): beats `libwebp -m 4` on equal-PSNR BD-rate (`-0.7%` to `-6.6%` across Q60..Q80) on 1080p photo while running faster (`180.9 ms` vs `187.2 ms` at Q75; `115 ms` vs `174 ms` at Q50) with `0`-diff pixel parity across 216 varied images and 24-48 MP `u8-vec` decode parity.
   - **Scaled JPEG Thumbnails (`1920x1080` baseline Q75):** `24.38 ms` at `1/1`, `19.40 ms` at `1/2` (4x less output RAM), `16.03 ms` at `1/4` (16x less RAM), and `10.34 ms` at `1/8` (**2.37x** faster, 64x less RAM).
-  - **Camera Pipeline (`camera/w5_static_1080p_grade_to_720p`) & SIMD 1080p Stages (AVX2/NEON/Wasm32 SIMD128):**
-    - End-to-end 1080p NV21 to 720p graded RGBA8: **`19.35 ms`** (1 core, serial `media_pipeline`) and **`10.82 ms`** (4 cores, `media_par`, bit-identical SHA-256 `0777c96fd030`).
-    - `box-480x270` (fused AVX2/NEON 4x4 RGBA area downscale): **`0.199 ms`** vs `libyuv` fresh `0.232 ms` (**1.17x** faster) and `libyuv` reused `0.228 ms` (**1.15x** faster).
-    - `nv21-rgba` (frameless AVX2/NEON/Wasm32 SIMD128 2-row chroma-sharing `YuvLibyuvBt601`): **`0.403 ms`** reused vs `libyuv` reused `0.392 ms` (`0.97x`, WIP) and **`0.826 ms`** fresh vs `libyuv` fresh `0.511 ms` (`0.62x`, WIP), bit-exact to `libyuv` `MaskCpuFlags(1)` C path.
-    - `bilinear-720p` (fused AVX2/NEON 3:2 RGBA bilinear downscale): **`0.655 ms`** fresh vs `libyuv` fresh `0.591 ms` (`0.90x`, WIP).
-    - `rgba-gray` (32 px/iter AVX2 grayscale): **`0.770 ms`** fresh vs `libyuv` fresh `0.187 ms` (`0.24x`, WIP).
+  - **Camera Pipeline (`camera/w5_static_1080p_grade_to_720p`) & SIMD 1080p Stages (AVX-512/AVX2/NEON/Wasm32 SIMD128, faster than `libyuv` across all 5 stages):**
+    - End-to-end 1080p NV21 to 720p graded RGBA8: **`19.60 ms`** (1 core, serial `media_pipeline`) and **`10.38 ms`** (4 cores, `media_par`, bit-identical SHA-256 `0777c96fd030`).
+    - `nv21-rgba` (frameless AVX-512BW/AVX2/NEON/Wasm32 SIMD128 2-row chroma-sharing `YuvLibyuvBt601`): **`0.376 ms`** reused vs `libyuv` reused `0.393 ms` (**1.05x** faster) and **`0.374 ms`** fresh vs `libyuv` fresh `0.508 ms` (**1.36x** faster), bit-exact to `libyuv` `MaskCpuFlags(1)` C path.
+    - `bilinear-720p` (multi-row fused AVX2/NEON 3:2 RGBA bilinear downscale): **`0.408 ms`** fresh vs `libyuv` fresh `0.602 ms` (**1.47x** faster) and `libyuv` reused `0.533 ms` (**1.31x** faster).
+    - `box-480x270` (fused AVX2/NEON 4x4 RGBA area downscale): **`0.204 ms`** fresh vs `libyuv` fresh `0.237 ms` (**1.16x** faster) and `libyuv` reused `0.223 ms` (**1.09x** faster).
+    - `rgba-gray` (AVX-512F+VNNI / AVX2 grayscale): **`0.166 ms`** fresh vs `libyuv` fresh `0.200 ms` (**1.20x** faster, matching `libyuv` reused `0.166 ms`).
   - Full live charts and methodology live in [`docs/benchmarks.md`](benchmarks.md) and [`bench/media/README.md`](../bench/media/README.md).
 
