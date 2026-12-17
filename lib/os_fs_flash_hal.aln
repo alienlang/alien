@@ -703,11 +703,15 @@
             (let ((ge (gap-evidence d b (res/ok-val rd) rs eb pu nil nil nil)))
               (cons (car ge) (append hz (car (cdr ge)) (cdr (cdr ge))))))))))
 
-  ;; Collect evidence for every logical block in ascending order.
+  ;; Reverse-prepend xs onto reversed accumulator acc in O(|xs|).
+  (def- (rev-cat a) ((xs (list a)) (acc (list a))) -> (list a)
+    (if (null xs) acc (rev-cat (cdr xs) (cons (car xs) acc))))
+
+  ;; Collect evidence for every logical block in ascending order in O(N).
   (def- all-evidence ((d FlashDevice) (b i64) (n i64) (di (list FlashDigest)) (ds (list FlashDesc)))
       -> (pair (list FlashDigest) (list FlashDesc))
-    (if (fx= b n) (cons di ds)
-      (let ((p (block-evidence d b))) (all-evidence d (fx+ b 1) n (append di (car p)) (append ds (cdr p))))))
+    (if (fx= b n) (cons (reverse di) (reverse ds))
+      (let ((p (block-evidence d b))) (all-evidence d (fx+ b 1) n (rev-cat (car p) di) (rev-cat (cdr p) ds)))))
 
   ;; Classify AOSB slots of mirror m: pending is virtual blank; torn and ECC precede the codec; reads are real.
   (def- aosb-slots ((d FlashDevice) (cd FlashCodecs) (m i64) (i i64) (sl i64) (st i64)
