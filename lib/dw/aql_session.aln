@@ -465,7 +465,7 @@
                 ((and (equal op "render-sql") (fx= (len args) 2))
                  (let* ((ds (string-downcase (let ((t0 (sx-atom (car args)))) (if (null t0) ":postgres" t0))))
                         (dial (cond ((equal ds ":duckdb") (sr/DialectDuckDb)) ((equal ds ":sqlite") (sr/DialectSqlite)) (t (sr/DialectPostgres)))))
-                   (match (aql/dw-aql-bind-sexp tabs (car (cdr args)))
+                   (match (aql/dw-aql-bind-sexp-keep-schema tabs (car (cdr args)))
                      ((res/Err e) (res/Err e))
                      ((res/Ok b)
                       (match (sr/dw-render-query dial tabs (aql/dwaqlbound-plan b))
