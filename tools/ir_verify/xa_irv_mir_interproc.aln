@@ -703,9 +703,9 @@
         (21 (xav-amir-blk-arg-sum imap (fx+ idx 1) end l2b is-jtbl trap-succ entry-p ngc jctx (fxor used (fxand 1 avail)) defd
               callees))
         (18
-         (if (and (fx= (fx+ idx 20) end) (xav-amir-catch-arena-unwind-p imap idx end))
-           (values (fxor used (fxand 512 avail)) defd callees)
-           (xav-amir-blk-arg-plain imap ins op idx end l2b is-jtbl trap-succ entry-p ngc jctx used defd callees avail)))
+         (cond ((and (fx= (fx+ idx 20) end) (xav-amir-catch-arena-unwind-p imap idx end)) (values (fxor used (fxand 512 avail)) defd callees))
+               ((and (fx< idx 8) (fx= ngc 0) (xav-amir-cs-push-save-p imap idx l2b)) (xav-amir-blk-arg-sum imap (fx+ idx 1) end l2b is-jtbl trap-succ entry-p ngc jctx used defd callees))
+               (t (xav-amir-blk-arg-plain imap ins op idx end l2b is-jtbl trap-succ entry-p ngc jctx used defd callees avail))))
         (4
          (if (and (fx= (fx+ idx 11) end) (xav-amir-catch-ret-tail-p imap idx end))
            (let* ((k (xav-i2 ins))
