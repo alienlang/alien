@@ -1,0 +1,703 @@
+;; regress: modes=o1,noa64
+;; Live checks pinning all rigid-cancellation contradictions in the linear vector-length solver
+;; alongside consistent caller-symbolic systems.
+
+;; Writes `src` to a unique temp file, runs `./build/alien` with `extra` flags, unlinks it, and returns `(rc . out)`.
+(def- run-alien ((tag str) (src str) (extra (list str))) -> (pair i64 str) (!io !fs !exec)
+  (let* ((p (cat "/tmp/alien_t21c_rc_" tag "_" (str (sys-time-ns)) ".aln"))
+         (_w (write-file p src))
+         (cmd (append (list "./build/alien" "--compiler" "./build/alien-compiler" "--no-macro-cache")
+                (append extra (list "--file" p))))
+         (r (sys-exec cmd ""))
+         (_u (sys-unlink p)))
+    (cons (car r) (cat (cadr r) (nth 2 r)))))
+
+;; True when `src` fails `--check-only` with `needle`.
+(def- rej-p ((tag str) (src str) (needle str)) -> bool (!io !fs !exec)
+  (let ((r (run-alien tag src (list "--check-only"))))
+    (and (not (fx= (car r) 0)) (fx>= (string-find (cdr r) needle 0) 0))))
+
+;; True when `src` compiles and runs with `--run main` printing `want`.
+(def- ok-p ((tag str) (src str) (want str)) -> bool (!io !fs !exec)
+  (let ((r (run-alien tag src (list "--run" "main"))))
+    (and (fx= (car r) 0) (fx>= (string-find (cdr r) want 0) 0))))
+
+;; Checks rigid-first pivot order across both parameter orders (`(f n m)` and `(f m n)`) and unshared rigid rows.
+(def- run-pivot-order-checks () -> (list bool) (!io !fs !exec)
+  (let* ((mk-neg (lambda ((hdr str)) -> str
+                   (cat "(def (" hdr ") ((u1 (i64-vec n)) (u2 (i64-vec m)) (a0 (i64-vec (+ n m))) (a1 (i64-vec (- m n)))) -> i64\n"
+                     "  (i64-vec-len a0))\n"
+                     "(def (caller r) (u1 u2 (v1 (i64-vec r)) (v2 (i64-vec (+ r 2)))) -> i64 (f u1 u2 v1 v2))\n"
+                     "(def main () -> i64 (caller (i64-vec-make 1 0) (i64-vec-make 1 0) (i64-vec-make 2 0) (i64-vec-make 4 0)))\n")))
+         (mk-3n (lambda ((hdr str)) -> str
+                  (cat "(def (" hdr ") ((u1 (i64-vec n)) (u2 (i64-vec m)) (a0 (i64-vec (+ (* 3 n) m))) (a1 (i64-vec (- m (* 2 n))))) -> i64\n"
+                    "  (i64-vec-len a0))\n"
+                    "(def (caller r) (u1 u2 (vr (i64-vec r)) (v1 (i64-vec (- r 2))) (v2 (i64-vec (+ (* 2 r) 3)))) -> i64 (f u1 u2 v1 v2))\n"
+                    "(def main () -> i64 (caller (i64-vec-make 1 0) (i64-vec-make 1 0) (i64-vec-make 3 0) (i64-vec-make 1 0) (i64-vec-make 9 0)))\n")))
+         (c-privs
+           (cat "(def (f n m) ((u1 (i64-vec n)) (u2 (i64-vec m)) (a (i64-vec (+ n m))) (b (i64-vec (+ n m))) (c (i64-vec (- m n)))) -> i64\n"
+             "  (i64-vec-len a))\n"
+             "(def (caller s r) (u1 u2 (vs (i64-vec s)) (vr (i64-vec r)) (vr2 (i64-vec (+ r 2)))) -> i64 (f u1 u2 vs vr vr2))\n"
+             "(def main () -> i64 0)\n")))
+    (list
+      (rej-p "nmneg" (funcall mk-neg "f n m") "may be negative")
+      (rej-p "mnneg" (funcall mk-neg "f m n") "may be negative")
+      (rej-p "nm3n" (funcall mk-3n "f n m") "length mismatch")
+      (rej-p "mn3n" (funcall mk-3n "f m n") "length mismatch")
+      (rej-p "privs" c-privs "may be negative"))))
+
+;; True when `src` passes `--check-only`.
+(def- chk-ok-p ((tag str) (src str)) -> bool (!io !fs !exec)
+  (fx= (car (run-alien tag src (list "--check-only"))) 0))
+
+;; Builds `n` consistent multi-variable parameter/argument groups for order-independence stress tests.
+(def- mk-m1-ok-parts ((i i64) (n i64) (shared-r bool) (bound-ok bool)
+                      (tp (list str)) (fp (list str)) (cp (list str)) (ca (list str)) (ctp (list str))) -> (list str)
+  (if (fx>= i n)
+    (list (bytes-concat (reverse tp)) (bytes-concat (reverse fp)) (bytes-concat (reverse cp))
+      (bytes-concat (reverse ca)) (bytes-concat (reverse ctp)))
+    (let* ((s (str i))
+           (r (if shared-r "r" (cat "r" s)))
+           (tp1 (cons (cat " a" s " b" s) tp))
+           (fp1 (cons (cat " (u" s " (i64-vec a" s ")) (v" s " (i64-vec b" s ")) (x" s " (i64-vec (+ a" s " b" s ")))"
+                        (if bound-ok
+                          (cat " (y" s " (i64-vec (+ a" s " (* 2 b" s "))))")
+                          (cat " (y" s " (i64-vec (+ a" s " b" s ")))"))) fp))
+           (cp1 (cons (cat " u" s " v" s " (w" s " (i64-vec " r "))"
+                        (if bound-ok (cat " (wb" s " (i64-vec (+ " r " 2)))") "")) cp))
+           (ca1 (cons (cat " u" s " v" s " w" s (if bound-ok (cat " wb" s) (cat " w" s))) ca))
+           (ctp1 (if shared-r ctp (cons (cat " " r) ctp))))
+      (mk-m1-ok-parts (fx+ i 1) n shared-r bound-ok tp1 fp1 cp1 ca1 ctp1))))
+
+;; Builds a multi-component symbolic-length call with `n` consistent components and an optional contradictory component
+;; (`bad-kind`: 0 none, 1 same-sig mismatch, 2 negative root) placed first (`bad-first = t`) or last (`bad-first = nil`).
+(def- mk-m1-multi ((n i64) (bad-kind i64) (bad-first bool) (shared-r bool) (bound-ok bool)) -> str
+  (let* ((okp (mk-m1-ok-parts 0 n shared-r bound-ok nil nil nil nil nil))
+         (rb (if shared-r "r" "rb"))
+         (btp (if (fx= bad-kind 0) "" " ab bb"))
+         (bfp (cond
+                ((fx= bad-kind 1) " (ub (i64-vec ab)) (vb (i64-vec bb)) (xb (i64-vec (+ ab bb))) (yb (i64-vec (+ ab bb)))")
+                ((fx= bad-kind 2) " (ub (i64-vec ab)) (vb (i64-vec bb)) (xb (i64-vec (+ ab bb))) (yb (i64-vec (+ ab (* 2 bb))))")
+                (t "")))
+         (bcp (cond
+                ((fx= bad-kind 1) (cat " ub vb (wbad0 (i64-vec " rb ")) (wbad1 (i64-vec (+ " rb " 1)))"))
+                ((fx= bad-kind 2) (cat " ub vb (wbad0 (i64-vec " rb ")) (wbad1 (i64-vec (- " rb " 1)))"))
+                (t "")))
+         (bca (if (fx= bad-kind 0) "" " ub vb wbad0 wbad1"))
+         (tp (if bad-first (cat btp (nth 0 okp)) (cat (nth 0 okp) btp)))
+         (fp (if bad-first (cat bfp (nth 1 okp)) (cat (nth 1 okp) bfp)))
+         (cp (if bad-first (cat bcp (nth 2 okp)) (cat (nth 2 okp) bcp)))
+         (ca (if bad-first (cat bca (nth 3 okp)) (cat (nth 3 okp) bca)))
+         (ctp
+           (cond
+             (shared-r " r")
+             ((fx= bad-kind 0) (nth 4 okp))
+             (t (cat " rb" (nth 4 okp))))))
+    (cat "(def (f" tp ") (" fp ") -> i64 (i64-vec-len " (if (fx= bad-kind 0) "x0" "xb") "))\n"
+      "(def (caller" ctp ") (" cp ") -> i64 (f" ca "))\n"
+      "(def main () -> i64 0)\n")))
+
+;; Builds `n` variable declarations `(u_i (i64-vec x_i))` and chain edges `x_i + x_{i+1} = 10` for an odd-cycle budget test.
+(def- mk-m1-cycle-parts ((i i64) (n i64) (tp (list str)) (up (list str)) (uc (list str))
+                         (ep (list str)) (ea (list str))) -> (list str)
+  (if (fx>= i n)
+    (list (bytes-concat (reverse tp)) (bytes-concat (reverse up)) (bytes-concat (reverse uc))
+      (bytes-concat (reverse ep)) (bytes-concat (reverse ea)))
+    (let* ((s (str i))
+           (sn (str (fx+ i 1)))
+           (has-e (fx< (fx+ i 1) n)))
+      (mk-m1-cycle-parts (fx+ i 1) n
+        (cons (cat " x" s) tp)
+        (cons (cat " (u" s " (i64-vec x" s "))") up)
+        (cons (cat " u" s) uc)
+        (if has-e (cons (cat " (e" s " (i64-vec (+ x" s " x" sn ")))") ep) ep)
+        (if has-e (cons " (i64-vec-make 10 0)" ea) ea)))))
+
+;; Builds an even-`n` contradictory odd-cycle system (`x_0+x_1=10 ... x_{n-2}+x_{n-1}=10, x_0+x_{n-1}=11`)
+;; with the closing edge either first or last to verify fail-closed budget exhaustion in both orders.
+(def- mk-m1-odd-cycle ((n i64) (bad-first bool)) -> str
+  (let* ((ps (mk-m1-cycle-parts 0 n nil nil nil nil nil))
+         (last-s (str (fx- n 1)))
+         (bep (cat " (eb (i64-vec (+ x0 x" last-s ")))"))
+         (bea " (i64-vec-make 11 0)")
+         (ep (if bad-first (cat bep (nth 3 ps)) (cat (nth 3 ps) bep)))
+         (ea (if bad-first (cat bea (nth 4 ps)) (cat (nth 4 ps) bea))))
+    (cat "(def (f" (nth 0 ps) ") (" (nth 1 ps) ep ") -> i64 (i64-vec-len e0))\n"
+      "(def caller (" (nth 2 ps) ") -> i64 (f" (nth 2 ps) ea "))\n"
+      "(def main () -> i64 0)\n")))
+
+;; Builds a dense 2/3-coefficient cycle (`2*x_i+3*x_{i+1}=10` / `3*x_i+2*x_{i+1}=10`, closing `2*x_0+3*x_{n-1}=16`)
+;; where no row is unit-2 and coefficients stay bounded in {2,3}, pinning the 64 dense-pivot fail-closed cap.
+(def- mk-m1-dense-parts ((i i64) (n i64) (tp (list str)) (up (list str)) (uc (list str))
+                         (ep (list str)) (ea (list str))) -> (list str)
+  (if (fx>= i n)
+    (list (bytes-concat (reverse tp)) (bytes-concat (reverse up)) (bytes-concat (reverse uc))
+      (bytes-concat (reverse ep)) (bytes-concat (reverse ea)))
+    (let* ((s (str i))
+           (sn (str (fx+ i 1)))
+           (has-e (fx< (fx+ i 1) n))
+           (ev (fx= (fxmod i 2) 0))
+           (lhs (if ev (cat "(+ (* 2 x" s ") (* 3 x" sn "))") (cat "(+ (* 3 x" s ") (* 2 x" sn "))"))))
+      (mk-m1-dense-parts (fx+ i 1) n
+        (cons (cat " x" s) tp)
+        (cons (cat " (u" s " (i64-vec x" s "))") up)
+        (cons (cat " u" s) uc)
+        (if has-e (cons (cat " (e" s " (i64-vec " lhs "))") ep) ep)
+        (if has-e (cons " (i64-vec-make 10 0)" ea) ea)))))
+
+;; Wraps `mk-m1-dense-parts` with closing edge `2*x_0 + 3*x_{n-1} = 16` placed first or last.
+(def- mk-m1-dense-cycle ((n i64) (bad-first bool)) -> str
+  (let* ((ps (mk-m1-dense-parts 0 n nil nil nil nil nil))
+         (bep (cat " (eb (i64-vec (+ (* 2 x0) (* 3 x" (str (fx- n 1)) "))))"))
+         (bea " (i64-vec-make 16 0)")
+         (ep (if bad-first (cat bep (nth 3 ps)) (cat (nth 3 ps) bep)))
+         (ea (if bad-first (cat bea (nth 4 ps)) (cat (nth 4 ps) bea))))
+    (cat "(def (f" (nth 0 ps) ") (" (nth 1 ps) ep ") -> i64 (i64-vec-len e0))\n"
+      "(def caller (" (nth 2 ps) ") -> i64 (f" (nth 2 ps) ea "))\n"
+      "(def main () -> i64 0)\n")))
+
+;; Builds a valid `n`-variable connected open chain (`x_i + x_{i+1} = 10` or `= r` when `rigid-p` is true).
+(def- mk-m1-open-chain ((n i64) (rigid-p bool)) -> str
+  (let* ((ps (mk-m1-cycle-parts 0 n nil nil nil nil nil))
+         (ra (mk-m1-rep (fx- n 1) " vr" nil)))
+    (if rigid-p
+      (cat "(def (f" (nth 0 ps) ") (" (nth 1 ps) (nth 3 ps) ") -> i64 (i64-vec-len e0))\n"
+        "(def (caller r) (" (nth 2 ps) " (vr (i64-vec r))) -> i64 (f" (nth 2 ps) ra "))\n"
+        "(def main () -> i64 0)\n")
+      (cat "(def (f" (nth 0 ps) ") (" (nth 1 ps) (nth 3 ps) ") -> i64 (i64-vec-len e0))\n"
+        "(def caller (" (nth 2 ps) ") -> i64 (f" (nth 2 ps) (nth 4 ps) "))\n"
+        "(def main () -> i64 0)\n"))))
+
+;; Repeats string `s` `n` times tail-recursively in `O(n)`.
+(def- mk-m1-rep ((n i64) (s str) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat acc) (mk-m1-rep (fx- n 1) s (cons s acc))))
+
+;; Builds one permutation of the 3-equation parity-impossible system (`x=c+b-2a`, `y=a+b+c`, `z=a+2b` vs `2r-1, r, r`).
+(def- mk-m1-perm ((p1 str) (p2 str) (p3 str) (a1 str) (a2 str) (a3 str)) -> str
+  (cat "(def (f a b c) ((ua (i64-vec a)) (ub (i64-vec b)) (uc (i64-vec c)) " p1 " " p2 " " p3 ") -> i64 (i64-vec-len x))\n"
+    "(def (caller r) (ua ub uc (vr (i64-vec r)) (v2 (i64-vec (- (* 2 r) 1)))) -> i64 (f ua ub uc " a1 " " a2 " " a3 "))\n"
+    "(def main () -> i64 0)\n"))
+
+;; Builds a 3-variable mixed-sign large-prime overflow system (`(5e5..1e6)^3 >> 2^50`) in forward or reversed order.
+(def- mk-m1-ov3 ((rev-p bool)) -> str
+  (let* ((pa "(a (i64-vec (- (+ (* 1000003 n) (* 700002 m)) (* 400009 k))))")
+         (pb "(b (i64-vec (+ (- (* 500009 n) (* 999983 m)) (* 300007 k))))")
+         (pc "(c (i64-vec (+ (- (* 500029 m) (* 300017 n)) (* 999979 k))))")
+         (ps (if rev-p (cat pc " " pb " " pa) (cat pa " " pb " " pc)))
+         (as (if rev-p "(i64-vec-make 14 0) (i64-vec-make 12 0) (i64-vec-make 10 0)"
+               "(i64-vec-make 10 0) (i64-vec-make 12 0) (i64-vec-make 14 0)")))
+    (cat "(def (f n m k) ((u1 (i64-vec n)) (u2 (i64-vec m)) (u3 (i64-vec k)) " ps ") -> i64 (i64-vec-len a))\n"
+      "(def caller (u1 u2 u3) -> i64 (f u1 u2 u3 " as "))\n(def main () -> i64 0)\n")))
+
+;; Builds a feasible `n`-variable coefficient-`k` chain (`x_i + k*x_{i+1} = k+1`, satisfied by `x_i = 1`).
+(def- mk-m1-ck-chain ((i i64) (n i64) (k i64) (tp (list str)) (up (list str)) (uc (list str))
+                      (ep (list str)) (ea (list str))) -> str
+  (if (fx>= i n)
+    (cat "(def (f" (bytes-concat (reverse tp)) ") (" (bytes-concat (reverse up)) (bytes-concat (reverse ep)) ") -> i64 (i64-vec-len e0))\n"
+      "(def caller (" (bytes-concat (reverse uc)) ") -> i64 (f" (bytes-concat (reverse uc)) (bytes-concat (reverse ea)) "))\n(def main () -> i64 0)\n")
+    (let ((s (str i)) (sn (str (fx+ i 1))) (he (fx< (fx+ i 1) n)) (ks (str k)) (rs (str (fx+ k 1))))
+      (mk-m1-ck-chain (fx+ i 1) n k
+        (cons (cat " x" s) tp) (cons (cat " (u" s " (i64-vec x" s "))") up) (cons (cat " u" s) uc)
+        (if he (cons (cat " (e" s " (i64-vec (+ x" s " (* " ks " x" sn "))))") ep) ep)
+        (if he (cons (cat " (i64-vec-make " rs " 0)") ea) ea)))))
+
+;; Builds a 4-var symmetric Farkas-infeasible system under arbitrary header and 4-equation order.
+(def- mk-sym4 ((hdr str) (p0 str) (p1 str) (p2 str) (p3 str) (a0 str) (a1 str) (a2 str) (a3 str)) -> str
+  (cat "(def (" hdr ") ((ua (i64-vec a)) (ub (i64-vec b)) (uc (i64-vec c)) (ud (i64-vec d)) "
+    p0 " " p1 " " p2 " " p3 ") -> i64 (i64-vec-len x0))\n"
+    "(def (caller r) (ua ub uc ud (vr (i64-vec r)) (v2r (i64-vec (* 2 r)))) -> i64 (f ua ub uc ud "
+    a0 " " a1 " " a2 " " a3 "))\n(def main () -> i64 0)\n"))
+
+;; Builds a 5-var minimal-face + parity infeasible system under arbitrary header order, with optional redundant row.
+(def- mk-sym5 ((hdr str) (red-p bool)) -> str
+  (let ((rp (if red-p " (e5 (i64-vec (- (+ a b (* 2 d) 2) (+ c n))))" ""))
+        (ra (if red-p " (i64-vec-make 0 0)" "")))
+    (cat "(def (" hdr ") ((ua (i64-vec a)) (ub (i64-vec b)) (uc (i64-vec c)) (ud (i64-vec d)) (un (i64-vec n))"
+      " (e0 (i64-vec (- (+ b d) (+ c 1)))) (e1 (i64-vec (- (+ a d 3) n)))"
+      " (e2 (i64-vec (- (+ a n) (+ b 1)))) (e3 (i64-vec (- (+ b c) (+ a 3))))"
+      " (e4 (i64-vec (- (+ c d 3) n)))" rp ") -> i64 (i64-vec-len e0))\n"
+      "(def (caller r) (ua ub uc ud un (vr (i64-vec r)) (v2r (i64-vec (* 2 r)))) -> i64"
+      " (f ua ub uc ud un (i64-vec-make 0 0) (i64-vec-make 0 0) (i64-vec-make 0 0) (i64-vec-make 0 0) v2r" ra "))\n"
+      "(def main () -> i64 0)\n")))
+
+;; Pins symmetric Farkas, minimal-face + HNF parity, strictly-positive lattice, 6x6 GCD reduction, satisfiable
+;; large-coefficient chains, and all three shared type-walker child branches (`fn` params, `u`, `g` literal lists).
+(def- run-seal-and-subkids-checks () -> (list bool) (!io !fs !exec)
+  (let* ((q0 "(x0 (i64-vec (- (+ (* 2 a) (* 2 d) 2) b)))")
+         (q1 "(x1 (i64-vec (- d (+ (* 2 b) (* 2 c) 2))))")
+         (q2 "(x2 (i64-vec (- a (+ (* 2 b) (* 2 c) 2))))")
+         (q3 "(x3 (i64-vec (- (+ (* 2 c) (* 2 d) 2) a)))")
+         (mk-lat (lambda ((hdr str) (rev-p bool)) -> str
+                   (let ((p1 "(e0 (i64-vec (- (* 2 x) y)))") (p2 "(e1 (i64-vec (- y (* 2 z))))")
+                         (a1 "(i64-vec-make 0 0)") (a2 "(i64-vec-make 1 0)"))
+                     (cat "(def (" hdr ") ((ux (i64-vec x)) (uy (i64-vec y)) (uz (i64-vec z)) "
+                       (if rev-p (cat p2 " " p1) (cat p1 " " p2)) ") -> i64 (i64-vec-len e0))\n"
+                       "(def caller (ux uy uz) -> i64 (f ux uy uz " (if rev-p (cat a2 " " a1) (cat a1 " " a2)) "))\n"
+                       "(def main () -> i64 0)\n"))))
+         (gcd6
+           (cat "(def (f v0 v1 v2 v3 v4 v5) ((u0 (i64-vec v0)) (u1 (i64-vec v1)) (u2 (i64-vec v2)) (u3 (i64-vec v3)) (u4 (i64-vec v4)) (u5 (i64-vec v5))"
+             " (e0 (i64-vec (- (* 996954 v0) (+ (* 707001 v1) (* 537977 v2) (* 691726 v3) (* 976946 v4) (* 519658 v5)))))"
+             " (e1 (i64-vec (- (+ (* 536624 v1) (* 530990 v3)) (+ (* 727355 v0) (* 547559 v2) (* 996736 v4) (* 830629 v5)))))"
+             " (e2 (i64-vec (- (+ (* 525999 v1) (* 575631 v4)) (+ (* 802568 v0) (* 524422 v2) (* 651838 v3) (* 799323 v5)))))"
+             " (e3 (i64-vec (- (* 793736 v0) (+ (* 554030 v1) (* 695243 v2) (* 787175 v3) (* 795891 v4) (* 824539 v5)))))"
+             " (e4 (i64-vec (- (+ (* 907491 v1) (* 744109 v2) (* 689573 v3) (* 630247 v4)) (+ (* 760264 v0) (* 866474 v5)))))"
+             " (e5 (i64-vec (- (+ (* 775354 v1) (* 958824 v2) (* 882439 v3) (* 650962 v4)) (+ (* 542915 v0) (* 561900 v5)))))) -> i64 (i64-vec-len e0))\n"
+             "(def caller (u0 u1 u2 u3 u4 u5) -> i64 (f u0 u1 u2 u3 u4 u5 (i64-vec-make 10 0) (i64-vec-make 11 0) (i64-vec-make 12 0) (i64-vec-make 13 0) (i64-vec-make 14 0) (i64-vec-make 15 0)))\n"
+             "(def main () -> i64 0)\n"))
+         (ov3-ok
+           (cat "(def (f n m k) ((u1 (i64-vec n)) (u2 (i64-vec m)) (u3 (i64-vec k))"
+             " (a (i64-vec (- (+ (* 400009 n) (* 300007 m)) (* 200003 k))))"
+             " (b (i64-vec (+ (- (* 300017 n) (* 400031 m)) (* 500009 k))))"
+             " (c (i64-vec (+ (- (* 500029 m) (* 300023 n)) (* 400033 k))))) -> i64 (i64-vec-len a))\n"
+             "(def caller (u1 u2 u3) -> i64 (f u1 u2 u3 (i64-vec-make 500013 0) (i64-vec-make 399995 0) (i64-vec-make 600039 0)))\n"
+             "(def main () -> i64 0)\n"))
+         (orth1
+           (cat "(def (f a b) ((ua (i64-vec a)) (ub (i64-vec b)) (x (i64-vec (+ a b 1)))) -> i64 (i64-vec-len x))\n"
+             "(def caller (ua ub) -> i64 (f ua ub (i64-vec-make 0 0)))\n"
+             "(def main () -> i64 0)\n"))
+         (sk-vn
+           (cat "(def sink ((q i64)) -> i64 0)\n"
+             "(def caller ((v (vec (pid i64) 2))) -> i64\n"
+             "  (let ((xs (vec-tail (vec v \"a\"))))\n"
+             "    (sink (vec-ref xs 0))))\n"
+             "(def main () -> i64 0)\n"))
+         (sk-fn
+           (cat "(struct (Router !e) (f (fn (i64) i64 !e)))\n"
+             "(def (pick a) ((cb (fn (a) i64)) (d a)) -> a d)\n"
+             "(def caller (u (r (Router !pure))) -> (Router !pure) (pick u r))\n"
+             "(def main () -> i64 0)\n"))
+         (sk-u
+           (cat "(def sink ((q i64)) -> i64 0)\n"
+             "(def caller ((m (map str (pid i64)))) -> i64\n"
+             "  (let* ((u (map-fold (lambda (acc k v) v) 0 m)) (xs (vec-tail (vec u \"a\"))))\n"
+             "    (sink (vec-ref xs 0))))\n"
+             "(def main () -> i64 0)\n"))
+         (sk-gl
+           (cat "(def sink ((q i64)) -> i64 0)\n"
+             "(def caller ((p (pid i64)) x) -> i64\n"
+             "  (let* ((v1 (vec p x)) (xs (vec-tail (vec v1 \"a\"))))\n"
+             "    (sink (vec-ref xs 0))))\n"
+             "(def main () -> i64 0)\n")))
+    (list
+      (rej-p "s4_0123" (mk-sym4 "f a b c d" q0 q1 q2 q3 "vr" "v2r" "vr" "vr") "length mismatch")
+      (rej-p "s4_3210" (mk-sym4 "f a b c d" q3 q2 q1 q0 "vr" "vr" "v2r" "vr") "length mismatch")
+      (rej-p "s4_3120" (mk-sym4 "f a b c d" q3 q1 q2 q0 "vr" "v2r" "vr" "vr") "length mismatch")
+      (rej-p "s4_2031" (mk-sym4 "f a b c d" q2 q0 q3 q1 "vr" "vr" "vr" "v2r") "length mismatch")
+      (rej-p "s4_dcba" (mk-sym4 "f d c b a" q0 q1 q2 q3 "vr" "v2r" "vr" "vr") "length mismatch")
+      (rej-p "s5_abcdn" (mk-sym5 "f a b c d n" nil) "length mismatch")
+      (rej-p "s5_adbcn" (mk-sym5 "f a d b c n" nil) "length mismatch")
+      (rej-p "s5_ndcba" (mk-sym5 "f n d c b a" nil) "length mismatch")
+      (rej-p "s5_red"   (mk-sym5 "f a b c d n" t)   "length mismatch")
+      (rej-p "lat_xyz"  (funcall mk-lat "f x y z" nil) "length mismatch")
+      (rej-p "lat_rev"  (funcall mk-lat "f x y z" t)   "length mismatch")
+      (rej-p "lat_zyx"  (funcall mk-lat "f z y x" nil) "length mismatch")
+      (rej-p "gcd6"     gcd6 "length mismatch")
+      (chk-ok-p "okc260"  (mk-m1-ck-chain 0 60 2 nil nil nil nil nil))
+      (chk-ok-p "okc100"  (mk-m1-ck-chain 0 16 100 nil nil nil nil nil))
+      (chk-ok-p "okc65k"  (mk-m1-ck-chain 0 8 65536 nil nil nil nil nil))
+      (chk-ok-p "okov3"   ov3-ok)
+      (rej-p "orth1" orth1 "length mismatch")
+      (rej-p "sk_vn" sk-vn "expected i64, got")
+      (rej-p "sk_fn" sk-fn "return expected")
+      (rej-p "sk_u"  sk-u  "expected i64, got")
+      (rej-p "sk_gl" sk-gl "expected i64, got"))))
+
+;; Pins canonical order invariance across equation permutations, header type-var reorders, rigid-var renames,
+;; large-coefficient feasible systems, and fail-closed `> 2^50` overflow rejection.
+(def- run-perm-and-overflow-checks () -> (list bool) (!io !fs !exec)
+  (let* ((px "(x (i64-vec (- (+ c b) (* 2 a))))")
+         (py "(y (i64-vec (+ a b c)))")
+         (pz "(z (i64-vec (+ a (* 2 b))))")
+         (mk-hdr (lambda ((hdr str)) -> str
+                   (cat "(def (" hdr ") ((ua (i64-vec a)) (ub (i64-vec b)) (x (i64-vec (- a b))) (y (i64-vec (+ a (* 2 b))))) -> i64 (i64-vec-len x))\n"
+                     "(def (caller r) (ua ub (vr0 (i64-vec r)) (vr (i64-vec (+ r 1)))) -> i64 (f ua ub vr (i64-vec-make 0 0)))\n"
+                     "(def main () -> i64 0)\n")))
+         (mk-ren (lambda ((r1 str) (r2 str)) -> str
+                   (cat "(def (f a b) ((ua (i64-vec a)) (ub (i64-vec b)) (x (i64-vec (- a b))) (y (i64-vec (+ (* 3 a) (* 2 b))))) -> i64 (i64-vec-len x))\n"
+                     "(def (caller " r1 " " r2 ") (ua ub (vr (i64-vec " r1 ")) (vs (i64-vec " r2 ")) "
+                     "(v1 (i64-vec (+ " r1 " (* 2 " r2 ") 3))) (v2 (i64-vec (+ (* 2 " r1 ") " r2 ")))) -> i64 (f ua ub v1 v2))\n"
+                     "(def main () -> i64 0)\n")))
+         (mk-fark (lambda ((r1 str) (r2 str)) -> str
+                    (cat "(def (f a b) ((ua (i64-vec a)) (ub (i64-vec b)) (x (i64-vec (- a b))) (y (i64-vec (+ (* 3 a) (* 2 b))))) -> i64 (i64-vec-len x))\n"
+                      "(def (caller " r1 " " r2 ") (ua ub (vr (i64-vec " r1 ")) (vs (i64-vec " r2 ")) "
+                      "(v1 (i64-vec (+ (* 2 " r1 ") (* 3 " r2 ") 3))) (v2 (i64-vec (+ (* 4 " r1 ") " r2 ")))) -> i64 (f ua ub v1 v2))\n"
+                      "(def main () -> i64 0)\n")))
+         (zero3
+           (cat "(def (f b a d c) ((ua (i64-vec a)) (ub (i64-vec b)) (uc (i64-vec c)) (ud (i64-vec d)) "
+             "(e1 (i64-vec (+ (* 3 a) (* 2 b)))) (e2 (i64-vec (+ (* 3 c) (* 2 d)))) (e3 (i64-vec (+ (- a b) (- c d))))) -> i64 (i64-vec-len e1))\n"
+             "(def (caller r) (ua ub uc ud (vr (i64-vec r)) (vr1 (i64-vec (+ r 1)))) -> i64 "
+             "(f ua ub uc ud (i64-vec-make 0 0) (i64-vec-make 0 0) vr1))\n(def main () -> i64 0)\n"))
+         (ok-32768
+           (cat "(def (f x y) ((ux (i64-vec x)) (uy (i64-vec y)) (a (i64-vec (+ (* 32768 x) y))) (b (i64-vec (+ x (* 32768 y))))) -> i64 (i64-vec-len a))\n"
+             "(def caller (ux uy) -> i64 (f ux uy (i64-vec-make 32769 0) (i64-vec-make 32769 0)))\n(def main () -> i64 0)\n"))
+         (mk-65536 (lambda ((hdr str)) -> str
+                     (cat "(def (" hdr ") ((un (i64-vec n)) (um (i64-vec m)) (a (i64-vec (+ n (* 65536 m)))) (b (i64-vec (+ n (* 65537 m))))) -> i64 (i64-vec-len a))\n"
+                       "(def caller (un um) -> i64 (f un um (i64-vec-make 65537 0) (i64-vec-make 65538 0)))\n(def main () -> i64 0)\n"))))
+    (list
+      (rej-p "pxyz" (mk-m1-perm px py pz "v2" "vr" "vr") "length mismatch")
+      (rej-p "pxzy" (mk-m1-perm px pz py "v2" "vr" "vr") "length mismatch")
+      (rej-p "pyxz" (mk-m1-perm py px pz "vr" "v2" "vr") "length mismatch")
+      (rej-p "pyzx" (mk-m1-perm py pz px "vr" "vr" "v2") "length mismatch")
+      (rej-p "pzxy" (mk-m1-perm pz px py "vr" "v2" "vr") "length mismatch")
+      (rej-p "pzyx" (mk-m1-perm pz py px "vr" "vr" "v2") "length mismatch")
+      (rej-p "ov1" (mk-m1-ov3 nil) "length mismatch")
+      (rej-p "ov2" (mk-m1-ov3 t) "length mismatch")
+      (rej-p "hdrab" (funcall mk-hdr "f a b") "length mismatch")
+      (rej-p "hdrba" (funcall mk-hdr "f b a") "length mismatch")
+      (rej-p "renrs" (funcall mk-ren "r" "s") "length mismatch")
+      (rej-p "rensr" (funcall mk-ren "s" "r") "length mismatch")
+      (rej-p "fkrs" (funcall mk-fark "r" "s") "length mismatch")
+      (rej-p "fksr" (funcall mk-fark "s" "r") "length mismatch")
+      (rej-p "zero3" zero3 "length mismatch")
+      (chk-ok-p "okind66" (mk-m1-multi 66 0 nil nil t))
+      (chk-ok-p "ok32k" ok-32768)
+      (chk-ok-p "ok65nm" (funcall mk-65536 "f n m"))
+      (chk-ok-p "ok65mn" (funcall mk-65536 "f m n"))
+      (chk-ok-p "okc231" (mk-m1-ck-chain 0 31 2 nil nil nil nil nil))
+      (chk-ok-p "ch265" (mk-m1-open-chain 265 nil)))))
+
+;; Builds a 6-equation / 7-variable 20-bit lattice-infeasible system with header `hdr` and 6 equations `p0..p5` / `a0..a5`.
+(def- mk-6x7 ((hdr str) (p0 str) (p1 str) (p2 str) (p3 str) (p4 str) (p5 str)
+              (a0 str) (a1 str) (a2 str) (a3 str) (a4 str) (a5 str)) -> str
+  (cat "(def (" hdr ") ((u0 (i64-vec a0)) (u1 (i64-vec a1)) (u2 (i64-vec a2)) (u3 (i64-vec a3))"
+    " (u4 (i64-vec a4)) (u5 (i64-vec a5)) (u6 (i64-vec a6)) "
+    p0 " " p1 " " p2 " " p3 " " p4 " " p5 ") -> i64 (i64-vec-len x0))\n"
+    "(def caller (u0 u1 u2 u3 u4 u5 u6) -> i64 (f u0 u1 u2 u3 u4 u5 u6 "
+    a0 " " a1 " " a2 " " a3 " " a4 " " a5 "))\n(def main () -> i64 0)\n"))
+
+;; Builds a wide unit-coeff system (`nblks` 7-var blocks + gadget `xb+y0=2`, `xa+xb+y0=1`) in `[A,B]` or `[B,A]` order.
+(def- mk-wide-blks ((k i64) (nblks i64) (tp (list str)) (ua (list str)) (ep (list str)) (ea (list str))) -> (list str)
+  (if (fx>= k nblks)
+    (list (bytes-concat (reverse tp)) (bytes-concat (reverse ua)) (bytes-concat (reverse ep)) (bytes-concat (reverse ea)))
+    (let* ((b (fx* 7 k))
+           (s0 (str b)) (s1 (str (fx+ b 1))) (s2 (str (fx+ b 2))) (s3 (str (fx+ b 3)))
+           (s4 (str (fx+ b 4))) (s5 (str (fx+ b 5))) (s6 (str (fx+ b 6)))
+           (zn (cat " z" s0 " z" s1 " z" s2 " z" s3 " z" s4 " z" s5 " z" s6))
+           (zu (cat " (i64-vec z" s0 ") (i64-vec z" s1 ") (i64-vec z" s2 ") (i64-vec z" s3 ")"
+                 " (i64-vec z" s4 ") (i64-vec z" s5 ") (i64-vec z" s6 ")"))
+           (ze (cat " (i64-vec (+ y0 z" s0 " z" s1 " z" s2 " z" s3 " z" s4 " z" s5 " z" s6 "))")))
+      (mk-wide-blks (fx+ k 1) nblks (cons zn tp) (cons zu ua) (cons ze ep) (cons " (i64-vec 8)" ea)))))
+
+;; Wraps `mk-wide-blks` with gadget rows `A: xb+y0=2` and `B: xa+xb+y0=1` in forward (`ba-p = nil`) or swapped order.
+(def- mk-wide-sys ((nblks i64) (ba-p bool)) -> str
+  (let* ((ps (mk-wide-blks 0 nblks nil nil nil nil))
+         (ea "(i64-vec (+ xb y0))") (eb "(i64-vec (+ xa xb y0))")
+         (va "(i64-vec 2)") (vb "(i64-vec 1)")
+         (gp (if ba-p (cat eb " " ea) (cat ea " " eb)))
+         (ga (if ba-p (cat vb " " va) (cat va " " vb))))
+    (cat "(def (f xa xb y0" (nth 0 ps) ") ((ua (tuple (i64-vec xa) (i64-vec xb) (i64-vec y0)" (nth 1 ps) "))"
+      " (x (tuple " gp (nth 2 ps) "))) -> i64 0)\n"
+      "(def caller (ua (v (tuple " ga (nth 3 ps) "))) -> i64 (f ua v))\n(def main () -> i64 0)\n")))
+
+;; Builds a `r`-row hub-shaped star component (`n + a_i = 5`) absorbed via a single tuple parameter.
+(def- mk-star-parts ((i i64) (r i64) (tp (list str)) (ua (list str)) (ep (list str)) (ea (list str))) -> (list str)
+  (if (fx>= i r)
+    (list (bytes-concat (reverse tp)) (bytes-concat (reverse ua)) (bytes-concat (reverse ep)) (bytes-concat (reverse ea)))
+    (let ((s (str i)))
+      (mk-star-parts (fx+ i 1) r (cons (cat " a" s) tp) (cons (cat " (i64-vec a" s ")") ua)
+        (cons (cat " (i64-vec (+ n a" s "))") ep) (cons " (i64-vec 5)" ea)))))
+
+;; Builds a 49-row / 50-var unit chain with gadget `A: xb+y0=2`, `B: xa+xb+y0=1` in `[A,B]` or `[B,A]` order.
+(def- mk-chain49-parts ((k i64) (n i64) (tp (list str)) (ua (list str)) (ep (list str)) (ea (list str))) -> (list str)
+  (if (fx>= k n)
+    (list (bytes-concat (reverse tp)) (bytes-concat (reverse ua)) (bytes-concat (reverse ep)) (bytes-concat (reverse ea)))
+    (let ((s (str k)) (sn (str (fx+ k 1))) (he (fx< (fx+ k 1) n)))
+      (mk-chain49-parts (fx+ k 1) n (cons (cat " z" s) tp) (cons (cat " (i64-vec z" s ")") ua)
+        (if he (cons (cat " (i64-vec (+ z" s " z" sn "))") ep) ep)
+        (if he (cons " (i64-vec 5)" ea) ea)))))
+
+;; Builds a 12-eq / 16-var (`<= 4,006`) infeasible system in forward (`rev-p = nil`) or reversed equation order.
+(def- mk-12x16 ((rev-p bool)) -> str
+  (let* ((ps (list
+               "(e0 (i64-vec (- (+ (* 3360 a1) (* 3125 a10)) (+ (* 3753 a0) (* 1717 a3)))))"
+               "(e1 (i64-vec (+ (* 3600 a14) (* 1373 a15) (* 2425 a4) (* 2365 a2))))"
+               "(e2 (i64-vec (- (+ (* 3841 a3) (* 2180 a13) (* 3253 a2)) (* 2862 a5))))"
+               "(e3 (i64-vec (- (+ (* 3107 a10) (* 2692 a5)) (+ (* 3693 a4) (* 1768 a1)))))"
+               "(e4 (i64-vec (- (+ (* 1211 a11) (* 3860 a7)) (+ (* 2093 a9) (* 2179 a12)))))"
+               "(e5 (i64-vec (- (* 1381 a9) (+ (* 3907 a3) (* 2272 a0) (* 3262 a10)))))"
+               "(e6 (i64-vec (- (+ (* 3084 a7) (* 2701 a1) (* 2934 a10)) (* 3041 a3))))"
+               "(e7 (i64-vec (- (+ (* 2699 a2) (* 3079 a6)) (+ (* 3455 a14) (* 1285 a8)))))"
+               "(e8 (i64-vec (+ (* 1608 a0) (* 3206 a4) (* 2413 a11) (* 3260 a14))))"
+               "(e9 (i64-vec (- (+ (* 1956 a7) (* 1178 a5) (* 2937 a3)) (* 3342 a12))))"
+               "(e10 (i64-vec (- (+ (* 1411 a10) (* 1408 a15)) (+ (* 3028 a12) (* 1517 a6)))))"
+               "(e11 (i64-vec (- (+ (* 3681 a14) (* 2085 a11) (* 3552 a2)) (* 1306 a0))))"))
+         (as (list "(i64-vec-make 2768 0)" "(i64-vec-make 1415 0)" "(i64-vec-make 460 0)" "(i64-vec-make 2223 0)"
+               "(i64-vec-make 2085 0)" "(i64-vec-make 1020 0)" "(i64-vec-make 1098 0)" "(i64-vec-make 1194 0)"
+               "(i64-vec-make 3224 0)" "(i64-vec-make 2988 0)" "(i64-vec-make 2254 0)" "(i64-vec-make 2937 0)"))
+         (ps1 (if rev-p (reverse ps) ps))
+         (as1 (if rev-p (reverse as) as))
+         (us "(u0 (i64-vec a0)) (u1 (i64-vec a1)) (u2 (i64-vec a2)) (u3 (i64-vec a3)) (u4 (i64-vec a4)) (u5 (i64-vec a5)) (u6 (i64-vec a6)) (u7 (i64-vec a7)) (u8 (i64-vec a8)) (u9 (i64-vec a9)) (u10 (i64-vec a10)) (u11 (i64-vec a11)) (u12 (i64-vec a12)) (u13 (i64-vec a13)) (u14 (i64-vec a14)) (u15 (i64-vec a15))")
+         (ua "u0 u1 u2 u3 u4 u5 u6 u7 u8 u9 u10 u11 u12 u13 u14 u15"))
+    (cat "(def (f a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15) (" us " "
+      (mk-join-sp ps1 nil) ") -> i64 (i64-vec-len e0))\n"
+      "(def caller (" ua ") -> i64 (f " ua " " (mk-join-sp as1 nil) "))\n(def main () -> i64 0)\n")))
+
+;; Joins string list `xs` separated by single spaces tail-recursively.
+(def- mk-join-sp ((xs (list str)) (acc (list str))) -> str
+  (cond
+    ((null xs) (bytes-concat (reverse acc)))
+    ((null acc) (mk-join-sp (cdr xs) (cons (car xs) acc)))
+    (t (mk-join-sp (cdr xs) (cons (car xs) (cons " " acc))))))
+
+;; Pins order-invariant budget/cap exits (6x7 20-bit, 12x16 <= 4006, 11x66 wide, 10x59 RREF, 49x50 chain),
+;; O(R) hub/star elimination, Z0 soundness (multi-round + rhs>0), and remaining push-sub/pol-kids branches.
+(def- run-cap-hub-z0-and-walker-checks () -> (list bool) (!io !fs !exec)
+  (let* ((q0 "(x0 (i64-vec (- (+ (* 805001 a0) (* 775094 a3) (* 633736 a5) (* 979369 a6)) (+ (* 707492 a1) (* 727352 a2) (* 595584 a4)))))")
+         (q1 "(x1 (i64-vec (- (+ (* 589068 a0) (* 698321 a1) (* 775222 a3)) (+ (* 606410 a2) (* 593381 a4) (* 1026685 a5) (* 684644 a6)))))")
+         (q2 "(x2 (i64-vec (- (+ (* 806069 a0) (* 972831 a3) (* 706562 a4) (* 847999 a6)) (+ (* 731199 a1) (* 785756 a2) (* 777087 a5)))))")
+         (q3 "(x3 (i64-vec (- (+ (* 793101 a1) (* 695223 a5) (* 910548 a6)) (+ (* 755200 a0) (* 545835 a2) (* 754510 a3) (* 648146 a4)))))")
+         (q4 "(x4 (i64-vec (- (+ (* 769514 a1) (* 619976 a2) (* 925844 a5) (* 938617 a6)) (+ (* 614723 a0) (* 935685 a3) (* 936679 a4)))))")
+         (q5 "(x5 (i64-vec (- (+ (* 1047508 a1) (* 903221 a2) (* 943486 a3)) (+ (* 610785 a0) (* 986552 a4) (* 775324 a5) (* 725555 a6)))))")
+         (r0 "(i64-vec-make 525562 0)") (r1 "(i64-vec-make 712051 0)") (r2 "(i64-vec-make 941008 0)")
+         (r3 "(i64-vec-make 488644 0)") (r4 "(i64-vec-make 293470 0)") (r5 "(i64-vec-make 160570 0)")
+         (c49 (mk-chain49-parts 0 47 nil nil nil nil))
+         (mk-c49 (lambda ((ba-p bool)) -> str
+                   (let ((gp (if ba-p "(i64-vec (+ xa xb y0)) (i64-vec (+ xb y0))" "(i64-vec (+ xb y0)) (i64-vec (+ xa xb y0))"))
+                         (ga (if ba-p "(i64-vec 1) (i64-vec 2)" "(i64-vec 2) (i64-vec 1)")))
+                     (cat "(def (f xa xb y0" (nth 0 c49) ") ((ua (tuple (i64-vec xa) (i64-vec xb) (i64-vec y0)" (nth 1 c49) "))"
+                       " (x (tuple " gp " (i64-vec (+ y0 z0))" (nth 2 c49) "))) -> i64 0)\n"
+                       "(def caller (ua (v (tuple " ga " (i64-vec 5)" (nth 3 c49) "))) -> i64 (f ua v))\n(def main () -> i64 0)\n"))))
+         (mk-star (lambda ((r i64)) -> str
+                    (let ((ps (mk-star-parts 0 r nil nil nil nil)))
+                      (cat "(def (f n" (nth 0 ps) ") ((ua (tuple" (nth 1 ps) ")) (un (i64-vec n)) (x (tuple" (nth 2 ps) "))) -> i64 (i64-vec-len un))\n"
+                        "(def caller (ua un (v (tuple" (nth 3 ps) "))) -> i64 (f ua un v))\n(def main () -> i64 0)\n"))))
+         (z0-s16
+           (cat "(def (f a0 a1 a2 a3) ((u0 (i64-vec a0)) (u1 (i64-vec a1)) (u2 (i64-vec a2)) (u3 (i64-vec a3))"
+             " (e0 (i64-vec (+ (* 3 a0) (* 3 a1))))"
+             " (e1 (i64-vec (- (+ (* 3 a1) (* 3 a2)) (+ (* 3 a0) a3))))) -> i64 (i64-vec-len e0))\n"
+             "(def caller (u0 u1 u2 u3) -> i64 (f u0 u1 u2 u3 (i64-vec-make 12 0) (i64-vec-make 4 0)))\n(def main () -> i64 0)\n"))
+         (z0-ge
+           (cat "(def (f a0 a1 a2 a3 a4) ((u0 (i64-vec a0)) (u1 (i64-vec a1)) (u2 (i64-vec a2)) (u3 (i64-vec a3)) (u4 (i64-vec a4))"
+             " (e0 (i64-vec (+ (* 2 a0) (* 2 a1))))"
+             " (e1 (i64-vec (- (+ (* 3 a0) a1 (* 2 a3)) a4)))"
+             " (e2 (i64-vec (- (+ a1 (* 2 a3)) (+ (* 2 a0) (* 2 a2) (* 2 a4)))))) -> i64 (i64-vec-len e0))\n"
+             "(def caller (u0 u1 u2 u3 u4) -> i64 (f u0 u1 u2 u3 u4 (i64-vec-make 0 0) (i64-vec-make 4 0) (i64-vec-make 3 0)))\n(def main () -> i64 0)\n"))
+         (sk-u1
+           (cat "(def sink ((q i64)) -> i64 0)\n"
+             "(def caller ((p (pid i64)) (m (map str i64))) -> i64\n"
+             "  (let* ((u (map-fold (lambda (acc k v) v) p m)) (xs (vec-tail (vec u \"a\"))))\n"
+             "    (sink (vec-ref xs 0))))\n(def main () -> i64 0)\n"))
+         (pol-gl
+           (cat "(def (pick a) ((v a) (u a)) -> a u)\n"
+             "(def caller (u x (f (fn () i64 !pure))) -> i64 (let* ((v (vec f x)) (_r (pick v u))) 0))\n"
+             "(def main () -> i64 0)\n"))
+         (pol-u2
+           (cat "(def (pick a) ((v a) (u a)) -> a u)\n"
+             "(def caller (u (m (map str i64)) (f (fn () i64 !pure))) -> i64\n"
+             "  (let* ((w (map-fold (lambda (acc k v) f) 0 m)) (_r (pick w u))) 0))\n(def main () -> i64 0)\n"))
+         (pol-u1
+           (cat "(def (pick a) ((v a) (u a)) -> a u)\n"
+             "(def caller (u (m (map str i64)) (f (fn () i64 !pure))) -> i64\n"
+             "  (let* ((w (map-fold (lambda (acc k v) 0) f m)) (_r (pick w u))) 0))\n(def main () -> i64 0)\n")))
+    (list
+      (rej-p "w6x7_0" (mk-6x7 "f a0 a1 a2 a3 a4 a5 a6" q0 q1 q2 q3 q4 q5 r0 r1 r2 r3 r4 r5) "length mismatch")
+      (rej-p "w6x7_s" (mk-6x7 "f a0 a1 a2 a3 a4 a5 a6" q0 q1 q2 q3 q5 q4 r0 r1 r2 r3 r5 r4) "length mismatch")
+      (rej-p "w6x7_r" (mk-6x7 "f a0 a1 a2 a3 a4 a5 a6" q5 q4 q3 q2 q1 q0 r5 r4 r3 r2 r1 r0) "length mismatch")
+      (rej-p "w6x7_h" (mk-6x7 "f a6 a4 a2 a0 a5 a3 a1" q2 q5 q0 q4 q1 q3 r2 r5 r0 r4 r1 r3) "length mismatch")
+      (rej-p "s12_f"  (mk-12x16 nil) "length mismatch")
+      (rej-p "s12_r"  (mk-12x16 t)   "length mismatch")
+      (chk-ok-p "w66_ab" (mk-wide-sys 9 nil))
+      (chk-ok-p "w66_ba" (mk-wide-sys 9 t))
+      (rej-p "w59_ab" (mk-wide-sys 8 nil) "may be negative")
+      (rej-p "w59_ba" (mk-wide-sys 8 t)   "may be negative")
+      (chk-ok-p "c49_ab" (funcall mk-c49 nil))
+      (chk-ok-p "c49_ba" (funcall mk-c49 t))
+      (chk-ok-p "star256" (funcall mk-star 256))
+      (chk-ok-p "star512" (funcall mk-star 512))
+      (chk-ok-p "z0_s16" z0-s16)
+      (rej-p "z0_ge"  z0-ge  "length mismatch")
+      (rej-p "sk_u1"  sk-u1  "expected i64, got")
+      (rej-p "pol_gl" pol-gl "argument to pick expected")
+      (rej-p "pol_u2" pol-u2 "argument to pick expected")
+      (rej-p "pol_u1" pol-u1 "argument to pick expected"))))
+
+;; Builds a 13-row dense 20-bit infeasible core over `a0..a6` prepended with `pre-p` / `pre-a` equations.
+(def- mk-pdup-sys ((pre-p str) (pre-a str)) -> str
+  (let* ((us "(u0 (i64-vec a0)) (u1 (i64-vec a1)) (u2 (i64-vec a2)) (u3 (i64-vec a3)) (u4 (i64-vec a4)) (u5 (i64-vec a5)) (u6 (i64-vec a6))")
+         (ua "u0 u1 u2 u3 u4 u5 u6")
+         (ep (cat pre-p
+               " (e2 (i64-vec (- (+ (* 670604 a2) (* 615449 a3) (* 552112 a6)) (+ (* 641027 a0) (* 812677 a1) (* 557614 a4) (* 753546 a5)))))"
+               " (e3 (i64-vec (- (+ (* 884951 a1) (* 569849 a2) (* 655177 a3) (* 831707 a5) (* 903489 a6)) (+ (* 922670 a0) (* 921210 a4)))))"
+               " (e4 (i64-vec (- (+ (* 763256 a1) (* 607955 a2) (* 999723 a4)) (+ (* 597221 a0) (* 630195 a3) (* 906842 a5) (* 896816 a6)))))"
+               " (e5 (i64-vec (- (+ (* 599158 a0) (* 703739 a1) (* 754571 a4) (* 557947 a6)) (+ (* 780990 a2) (* 922175 a3) (* 582943 a5)))))"
+               " (e6 (i64-vec (- (+ (* 799792 a5) (* 973533 a6)) (+ (* 805034 a0) (* 854251 a1) (* 1047769 a2) (* 1005429 a3) (* 670701 a4)))))"
+               " (e7 (i64-vec (- (+ (* 669339 a1) (* 619613 a2) (* 692041 a4) (* 966954 a5)) (+ (* 903868 a0) (* 639263 a3) (* 927745 a6)))))"
+               " (e8 (i64-vec (- (+ (* 787914 a0) (* 536326 a1) (* 644404 a2) (* 804074 a3) (* 527690 a6)) (+ (* 880987 a4) (* 980172 a5)))))"
+               " (e9 (i64-vec (- (+ (* 800471 a0) (* 711618 a1) (* 635867 a2) (* 837230 a3) (* 693684 a5) (* 524887 a6)) (* 732861 a4))))"
+               " (e10 (i64-vec (- (+ (* 904900 a1) (* 776860 a3) (* 1033885 a5)) (+ (* 544710 a0) (* 846739 a2) (* 606870 a4) (* 656157 a6)))))"
+               " (e11 (i64-vec (- (+ (* 967980 a1) (* 735210 a2) (* 942661 a3)) (+ (* 697436 a0) (* 915847 a4) (* 997705 a5) (* 759900 a6)))))"
+               " (e12 (i64-vec (- (+ (* 765580 a0) (* 557226 a3) (* 598587 a4) (* 816292 a5) (* 748931 a6)) (+ (* 531828 a1) (* 586021 a2)))))"
+               " (e13 (i64-vec (- (+ (* 1020236 a1) (* 581090 a5)) (+ (* 1019919 a0) (* 723947 a2) (* 976277 a3) (* 955359 a4) (* 627486 a6)))))"
+               " (e14 (i64-vec (- (+ (* 880072 a0) (* 723736 a2)) (+ (* 638864 a1) (* 671279 a3) (* 816363 a4) (* 603334 a5) (* 626952 a6)))))"))
+         (ea (cat pre-a
+               " (i64-vec-make 850800 0) (i64-vec-make 838797 0) (i64-vec-make 379946 0) (i64-vec-make 520651 0)"
+               " (i64-vec-make 518801 0) (i64-vec-make 590785 0) (i64-vec-make 854639 0) (i64-vec-make 612340 0)"
+               " (i64-vec-make 598369 0) (i64-vec-make 122056 0) (i64-vec-make 858490 0) (i64-vec-make 863587 0)"
+               " (i64-vec-make 666847 0)")))
+    (cat "(def (f a0 a1 a2 a3 a4 a5 a6) (" us " " ep ") -> i64 (i64-vec-len e2))\n"
+      "(def caller (" ua ") -> i64 (f " ua " " ea "))\n(def main () -> i64 0)\n")))
+
+;; Builds a `n`-row degree-1 chain hair (`1024`-coeff, total Hadamard > `2^600`) attached to `x0`.
+(def- mk-hair-parts ((k i64) (n i64) (tp (list str)) (ua (list str)) (ep (list str)) (ea (list str))) -> (list str)
+  (if (fx>= k n)
+    (list (bytes-concat (reverse tp)) (bytes-concat (reverse ua)) (bytes-concat (reverse ep)) (bytes-concat (reverse ea)))
+    (let ((s (str k)) (prev (if (fx= k 0) "x0" (cat "t" (str (fx- k 1))))) (rhs (if (fx= k 0) "1028" "1025")))
+      (mk-hair-parts (fx+ k 1) n (cons (cat " t" s) tp) (cons (cat " (i64-vec t" s ")") ua)
+        (cons (cat " (i64-vec (+ " prev " (* 1024 t" s ")))") ep) (cons (cat " (i64-vec " rhs ")") ea)))))
+
+;; Builds a `n`-petal hub-triangle 2-core (`h + a_k - b_k = 1`, `a_k + b_k = 2`) with hub `h` first.
+(def- mk-flower-parts ((k i64) (n i64) (tp (list str)) (ua (list str)) (ep (list str)) (ea (list str))) -> (list str)
+  (if (fx>= k n)
+    (list (bytes-concat (reverse tp)) (bytes-concat (reverse ua)) (bytes-concat (reverse ep)) (bytes-concat (reverse ea)))
+    (let ((s (str k)))
+      (mk-flower-parts (fx+ k 1) n
+        (cons (cat " a" s " b" s) tp)
+        (cons (cat " (i64-vec a" s ") (i64-vec b" s ")") ua)
+        (cons (cat " (i64-vec (- (+ h a" s ") b" s ")) (i64-vec (+ a" s " b" s "))") ep)
+        (cons " (i64-vec 1) (i64-vec 2)" ea)))))
+
+;; Builds `n` bounded slack pairs (`w_k + u_k = 1`) for the Z0 multi-pivot budget pin.
+(def- mk-z0-slacks ((k i64) (n i64) (tp (list str)) (ua (list str)) (ep (list str)) (ea (list str))) -> (list str)
+  (if (fx>= k n)
+    (list (bytes-concat (reverse tp)) (bytes-concat (reverse ua)) (bytes-concat (reverse ep)) (bytes-concat (reverse ea)))
+    (let ((s (str k)))
+      (mk-z0-slacks (fx+ k 1) n
+        (cons (cat " w" s " u" s) tp)
+        (cons (cat " (i64-vec w" s ") (i64-vec u" s ")") ua)
+        (cons (cat " (i64-vec (+ w" s " u" s "))") ep)
+        (cons " (i64-vec 1)" ea)))))
+
+;; Pins proportional-duplicate row reduction in both orders (`R` first and `k*R` first) plus mechanisms:
+;; Hadamard gate (`p > 2^600`), RHS factor (`p*b1^2 > 2^600` with `p*b1 <= 2^600`), initial degree-1 peeling
+;; (2-core + 47-row chain hair), min-degree pivoting (semantic + 160-petal flower), canonical row sort, and Z0 budget.
+(def- run-prop-dup-and-mutant-pins () -> (list bool) (!io !fs !exec)
+  (let* ((pu "(e0 (i64-vec (+ a0 a1)))")
+         (pk "(e1 (i64-vec (+ (* 1048576 a0) (* 1048576 a1))))")
+         (au "(i64-vec-make 1 0)")
+         (ak "(i64-vec-make 1048576 0)")
+         (hp (mk-hair-parts 0 47 nil nil nil nil))
+         (peel-sys
+           (cat "(def (f x0 x1" (nth 0 hp) ") ((ua (tuple (i64-vec x0) (i64-vec x1)" (nth 1 hp) "))"
+             " (x (tuple (i64-vec (+ x0 x1)) (i64-vec (+ x0 (* 2 x1))) (i64-vec (+ x0 (* 3 x1)))" (nth 2 hp) "))) -> i64 0)\n"
+             "(def caller (ua (v (tuple (i64-vec 5) (i64-vec 6) (i64-vec 8)" (nth 3 hp) "))) -> i64 (f ua v))\n"
+             "(def main () -> i64 0)\n"))
+         (mdeg-sys
+           (cat "(def (f a b c) ((ua (i64-vec a)) (ub (i64-vec b)) (uc (i64-vec c))"
+             " (e0 (i64-vec (- a b))) (e1 (i64-vec (+ a c))) (e2 (i64-vec (- c (+ a b))))) -> i64 (i64-vec-len e0))\n"
+             "(def caller (ua ub uc) -> i64 (f ua ub uc (i64-vec-make 1 0) (i64-vec-make 0 0) (i64-vec-make 4 0)))\n"
+             "(def main () -> i64 0)\n"))
+         (fl (mk-flower-parts 0 160 nil nil nil nil))
+         (flower-sys
+           (cat "(def (f h" (nth 0 fl) ") ((ua (tuple (i64-vec h)" (nth 1 fl) "))"
+             " (x (tuple" (nth 2 fl) "))) -> i64 0)\n"
+             "(def caller (ua (v (tuple" (nth 3 fl) "))) -> i64 (f ua v))\n(def main () -> i64 0)\n"))
+         (sort-sys
+           (cat "(def (f a b) ((ua (i64-vec a)) (ub (i64-vec b))"
+             " (e2 (i64-vec (+ (* 2 a) (* 3 b)))) (e1 (i64-vec (+ a (* 2 b)))) (e0 (i64-vec (+ a b)))) -> i64 (i64-vec-len e0))\n"
+             "(def caller (ua ub) -> i64 (f ua ub (i64-vec-make 12 0) (i64-vec-make 6 0) (i64-vec-make 5 0)))\n"
+             "(def main () -> i64 0)\n"))
+         (z0p (mk-z0-slacks 0 10 nil nil nil nil))
+         (z0-sys
+           (cat "(def (f x y z s0 s1" (nth 0 z0p) ") ((ua (tuple (i64-vec x) (i64-vec y) (i64-vec z) (i64-vec s0) (i64-vec s1)" (nth 1 z0p) "))"
+             " (x (tuple (i64-vec (- (* 2 x) y)) (i64-vec (- y (* 2 z)))"
+             " (i64-vec (- s0 (+ x w0 w1 w2 w3 w4))) (i64-vec (- s1 (+ s0 w5 w6 w7 w8 w9)))" (nth 2 z0p) "))) -> i64 0)\n"
+             "(def caller (ua (v (tuple (i64-vec 0) (i64-vec 1) (i64-vec 0) (i64-vec 0)" (nth 3 z0p) "))) -> i64 (f ua v))\n"
+             "(def main () -> i64 0)\n")))
+    (list
+      (rej-p "pdup_rf" (mk-pdup-sys (cat pu " " pk) (cat au " " ak)) "length mismatch")
+      (rej-p "pdup_kf" (mk-pdup-sys (cat pk " " pu) (cat ak " " au)) "length mismatch")
+      (chk-ok-p "h2_rhs" (mk-pdup-sys "(e0 (i64-vec (+ (* 128 a0) (* 129 a1))))" "(i64-vec-make 1000000 0)"))
+      (chk-ok-p "h2_pure"
+        (mk-pdup-sys "(e0 (i64-vec (+ (* 1048576 a0) (* 1048575 a1)))) (e1 (i64-vec (+ (* 1048576 a2) (* 1048575 a3))))"
+          "(i64-vec-make 1 0) (i64-vec-make 1 0)"))
+      (rej-p "peel_2c" peel-sys "length mismatch")
+      (rej-p "mdeg_piv" mdeg-sys "length -1 inferred for a may be negative")
+      (chk-ok-p "flower160" flower-sys)
+      (rej-p "sort_rev" sort-sys "length mismatch: (+ a b) vs 5")
+      (rej-p "z0_bud" z0-sys "length mismatch"))))
+
+;; Pins argument-order independence past 16 components/pivots, >8 bound components, shared-rigid ordering,
+;; valid 20-component and 67/100-var open-chain systems, unit-2 odd-cycle rejection, and dense 64-pivot budget cap.
+(def- run-budget-and-order-checks () -> (list bool) (!io !fs !exec)
+  (append
+    (list
+      (rej-p "sslast"  (mk-m1-multi 16 1 nil nil nil) "length mismatch")
+      (rej-p "ssfirst" (mk-m1-multi 16 1 t   nil nil) "length mismatch")
+      (rej-p "nrlast"  (mk-m1-multi 16 2 nil nil nil) "may be negative")
+      (rej-p "nrfirst" (mk-m1-multi 16 2 t   nil nil) "may be negative")
+      (rej-p "bdlast"  (mk-m1-multi 10 2 nil nil t)   "may be negative")
+      (rej-p "bdfirst" (mk-m1-multi 10 2 t   nil t)   "may be negative")
+      (rej-p "srlast"  (mk-m1-multi 16 2 nil t   nil) "may be negative")
+      (rej-p "srfirst" (mk-m1-multi 16 2 t   t   nil) "may be negative")
+      (chk-ok-p "okind20" (mk-m1-multi 20 0 nil nil nil))
+      (chk-ok-p "okshr20" (mk-m1-multi 20 0 nil t   t))
+      (chk-ok-p "ch67"    (mk-m1-open-chain 67 nil))
+      (chk-ok-p "ch100"   (mk-m1-open-chain 100 nil))
+      (chk-ok-p "ch70r"   (mk-m1-open-chain 70 t))
+      (rej-p "oclast"  (mk-m1-odd-cycle 68 nil)   "length mismatch")
+      (rej-p "ocfirst" (mk-m1-odd-cycle 68 t)     "length mismatch")
+      (rej-p "dclast"  (mk-m1-dense-cycle 140 nil) "length mismatch")
+      (rej-p "dcfirst" (mk-m1-dense-cycle 140 t)   "length mismatch"))
+    (append (run-perm-and-overflow-checks)
+      (append (run-seal-and-subkids-checks)
+        (append (run-cap-hub-z0-and-walker-checks) (run-prop-dup-and-mutant-pins))))))
+
+;; Entry point pinning all rigid-cancellation contradictions and a consistent caller-symbolic case.
+(def main () -> (list bool) (!io !fs !exec)
+  (let* ((c-rr1
+           (cat "(def (f n m) ((u1 (i64-vec n)) (u2 (i64-vec m)) (a (i64-vec (+ n m))) (b (i64-vec (+ n m)))) -> i64\n"
+             "  (+ (i64-vec-len a) (i64-vec-len b)))\n"
+             "(def (caller r) (u1 u2 (v1 (i64-vec r)) (v2 (i64-vec (+ r 1)))) -> i64 (f u1 u2 v1 v2))\n"
+             "(def main () -> i64 (caller (i64-vec-make 1 0) (i64-vec-make 1 0) (i64-vec-make 2 0) (i64-vec-make 3 0)))\n"))
+         (c-negm
+           (cat "(def (f n m) ((u1 (i64-vec n)) (u2 (i64-vec m)) (a (i64-vec (+ n m))) (b (i64-vec (+ n (* 2 m))))) -> i64\n"
+             "  (+ (i64-vec-len a) (i64-vec-len b)))\n"
+             "(def (caller r) (u1 u2 (vr (i64-vec r)) (vm1 (i64-vec (- r 1)))) -> i64 (f u1 u2 vr vm1))\n"
+             "(def main () -> i64 (caller (i64-vec-make 1 0) (i64-vec-make 1 0) (i64-vec-make 2 0) (i64-vec-make 1 0)))\n"))
+         (c-par1
+           (cat "(def (f n m) ((u1 (i64-vec n)) (u2 (i64-vec m)) (a (i64-vec (+ (* 2 n) (* 2 m))))) -> i64 (i64-vec-len a))\n"
+             "(def (caller r) (u1 u2 (v1 (i64-vec (+ (* 2 r) 1)))) -> i64 (f u1 u2 v1))\n"
+             "(def main () -> i64 (caller (i64-vec-make 1 0) (i64-vec-make 1 0) (i64-vec-make 3 0)))\n"))
+         (c-par2
+           (cat "(def (f n m) ((u1 (i64-vec n)) (u2 (i64-vec m)) (a (i64-vec (+ n m))) (b (i64-vec (+ n (* 3 m))))) -> i64\n"
+             "  (+ (i64-vec-len a) (i64-vec-len b)))\n"
+             "(def (caller r) (u1 u2 (vr (i64-vec r)) (v1 (i64-vec (* 2 r))) (v2 (i64-vec (+ (* 2 r) 1)))) -> i64 (f u1 u2 v1 v2))\n"
+             "(def main () -> i64 (caller (i64-vec-make 1 0) (i64-vec-make 1 0) (i64-vec-make 1 0) (i64-vec-make 2 0) (i64-vec-make 3 0)))\n"))
+         (c-par3
+           (cat "(def (f n m) ((u1 (i64-vec n)) (u2 (i64-vec m)) (a (i64-vec (+ n m))) (b (i64-vec (+ n m)))) -> i64\n"
+             "  (+ (i64-vec-len a) (i64-vec-len b)))\n"
+             "(def (caller r s) (u1 u2 (vr (i64-vec r)) (vs (i64-vec s)) (v1 (i64-vec (+ (* 2 r) 1))) (v2 (i64-vec (* 2 s)))) -> i64 (f u1 u2 v1 v2))\n"
+             "(def main () -> i64 (caller (i64-vec-make 1 0) (i64-vec-make 1 0) (i64-vec-make 1 0) (i64-vec-make 1 0) (i64-vec-make 3 0) (i64-vec-make 2 0)))\n"))
+         (c-rs
+           (cat "(def (f n m) ((u1 (i64-vec n)) (u2 (i64-vec m)) (a (i64-vec (+ n m))) (b (i64-vec (+ n m)))) -> i64\n"
+             "  (+ (i64-vec-len a) (i64-vec-len b)))\n"
+             "(def (caller r s) (u1 u2 (vr (i64-vec r)) (vs (i64-vec s)) (v1 (i64-vec (+ r s))) (v2 (i64-vec (+ s r 1)))) -> i64 (f u1 u2 v1 v2))\n"
+             "(def main () -> i64 (caller (i64-vec-make 1 0) (i64-vec-make 1 0) (i64-vec-make 1 0) (i64-vec-make 1 0) (i64-vec-make 2 0) (i64-vec-make 3 0)))\n"))
+         (c-rpiv
+           (cat "(def (f n m p q) ((u1 (i64-vec n)) (u2 (i64-vec m)) (u3 (i64-vec p)) (u4 (i64-vec q))\n"
+             "  (a (i64-vec (+ n m))) (b (i64-vec (+ n m))) (c (i64-vec (+ p q))) (d (i64-vec (+ p q)))) -> i64\n"
+             "  (+ (i64-vec-len a) (i64-vec-len c)))\n"
+             "(def (caller r s) (u1 u2 u3 u4 (vr (i64-vec r)) (vs (i64-vec s)) (vs1 (i64-vec (+ s 1)))) -> i64 (f u1 u2 u3 u4 vr vs vr vs1))\n"
+             "(def main () -> i64 (caller (i64-vec-make 1 0) (i64-vec-make 1 0) (i64-vec-make 1 0) (i64-vec-make 1 0) (i64-vec-make 2 0) (i64-vec-make 2 0) (i64-vec-make 3 0)))\n"))
+         (c-bsub
+           (cat "(def (f n m k) ((u1 (i64-vec n)) (u2 (i64-vec m)) (u3 (i64-vec k))\n"
+             "  (a (i64-vec (+ n m))) (b (i64-vec (+ n (* 2 m)))) (c (i64-vec (+ k m)))) -> i64 (i64-vec-len a))\n"
+             "(def (caller r) (u1 u2 u3 (vr (i64-vec r)) (vr2 (i64-vec (+ r 2)))) -> i64 (f u1 u2 u3 vr vr2 (i64-vec-make 1 0)))\n"
+             "(def main () -> i64 (caller (i64-vec-make 1 0) (i64-vec-make 1 0) (i64-vec-make 1 0) (i64-vec-make 3 0) (i64-vec-make 5 0)))\n"))
+         (c-ok
+           (cat "(def (f n m) ((u1 (i64-vec n)) (u2 (i64-vec m)) (a (i64-vec (+ n m))) (b (i64-vec (+ n (* 2 m))))) -> i64\n"
+             "  (+ (i64-vec-len a) (i64-vec-len b)))\n"
+             "(def (caller r) (u1 u2 (v1 (i64-vec r)) (v2 (i64-vec (+ r 2)))) -> i64 (f u1 u2 v1 v2))\n"
+             "(def main () -> i64 (caller (i64-vec-make 3 0) (i64-vec-make 2 0) (i64-vec-make 5 0) (i64-vec-make 7 0)))\n")))
+    (append
+      (list
+        (rej-p "rr1" c-rr1 "length mismatch")
+        (rej-p "negm" c-negm "may be negative")
+        (rej-p "par1" c-par1 "length mismatch")
+        (rej-p "par2" c-par2 "length mismatch")
+        (rej-p "par3" c-par3 "length mismatch")
+        (rej-p "rs" c-rs "length mismatch")
+        (rej-p "rpiv" c-rpiv "length mismatch")
+        (rej-p "bsub" c-bsub "may be negative")
+        (ok-p "ok" c-ok "12"))
+      (append (run-pivot-order-checks) (run-budget-and-order-checks)))))
