@@ -498,29 +498,34 @@ Every HAMT map in `autograd.aln` and `graph.aln` is keyed **strictly** by the 12
 - **NVIDIA A100 OSS RecSys & 16-Bit Sequence-Op Benchmarks (`bench/ml/results_a100_recsys.json`)**:
   - Dual-scope in-process C FFI benchmark (`libalien_ml_rt.so`, TF32 disabled, symmetric `250 ms` boost-clock ramp):
     - `33` fused model & sequence-op cells measured on `NVIDIA A100-SXM4-80GB` (3-pass medians vs best-of-6 valid PyTorch `2.8.0+cu128` modes; Dynamo recompile failures rejected; per-mode median across passes, then minimum across valid modes).
-    - `10` interleaved `PLAN_RUN` cells retained verbatim from `NVIDIA A100-PG509-200` `40 GiB` (5-pass medians vs PyTorch `2.17.0a0`; `10/10` live parity re-verified on `A100-80GB`).
+    - `10` interleaved `PLAN_RUN` cells retained verbatim from `NVIDIA A100-PG509-200` (`39 GiB` measured / `40 GiB` nominal; 5-pass medians vs PyTorch `2.17.0a0`; `10/10` live parity re-verified on `A100-80GB`).
   - Scripts: [`bench_gpu_recsys_inproc.aln`](../bench/ml/bench_gpu_recsys_inproc.aln), [`bench_a100_recsys_inproc.aln`](../bench/ml/bench_a100_recsys_inproc.aln), and [`merge_a100_recsys.aln`](../bench/ml/merge_a100_recsys.aln); charts in [Benchmarks Section 5.4](benchmarks.md#54-nvidia-a100-recsys--16-bit-sequence-op-benchmarks).
-  - Summary (`43` cells, `3.0%` tie rule, `43/43` live parity PASS; `seq_ln_dwdb_{bf16,f16}` PyTorch parity checks `dw`, full `dw`+`db` FP64 parity in `m13_cr13_seq_peak_test.aln`): up to **13.37x** faster (**40 Alien wins, 3 timing ties, 0 PyTorch wins**; `43/43` faster in raw latency).
-    - **Interleaved `PLAN_RUN` (`10/10`, retained `A100-40GB` / PyTorch `2.17.0a0`):**
+  - **Summary (`43` cells, `3.0%` tie rule):**
+    - Headline: up to **13.37x** faster (**39 Alien wins, 4 timing ties, 0 PyTorch wins**; `43/43` faster in raw latency).
+    - Parity: **43/43** live GPU parity PASS (`seq_ln_dwdb_{bf16,f16}` PyTorch parity checks `dw`; full `dw`+`db` FP64 parity in `m13_cr13_seq_peak_test.aln`).
+    - **Interleaved `PLAN_RUN` (`10/10`, retained `A100-40GB` / `39 GiB` measured, PyTorch `2.17.0a0`):**
       - DLRM infer: **1.21x-1.40x**.
       - HSTU infer/train: **1.27x-1.58x**.
       - Eager-only sparse-Adagrad DLRM train: **9.11x-13.37x**.
     - **23 fused model cells (`23/23` wins on `A100-80GB` vs PyTorch `2.8.0+cu128`):**
-      - DLRM (`6/6`): **1.23x-2.96x**.
-      - DCN-V2 (`6/6`): **1.08x-1.26x**.
+      - DLRM (`6/6`): **1.23x-2.97x**.
+      - DCN-V2 (`6/6`): **1.08x-1.27x**.
       - MMoE (`6/6`): **1.04x-1.13x**.
-      - Jagged HSTU (`2/2`): **1.10x-1.24x**.
+      - Jagged HSTU (`2/2`): **1.04x-1.24x**.
       - Sparse MoE v2 (`3/3`): **1.23x-1.35x**.
-    - **16-bit sequence ops (`7/10` wins, `3` timing ties):**
-      - `seq_ln_dwdb_bf16`: **1.46x**.
-      - `seq_ln_dwdb_f16`: **1.48x**.
-      - `seq_colsum_bf16`: **1.03x**.
+    - **16-bit sequence ops (`6/10` wins, `4` timing ties):**
+      - `seq_ln_dwdb_bf16`: **1.47x**.
+      - `seq_ln_dwdb_f16`: **1.50x**.
+      - `seq_colsum_bf16` (direct kernel): **1.03x** (`36.57 us` vs `37.78 us`).
+      - `CR16_PLAN colsum` (`ml-plan-compile!` with `ALLOC ZERO_ONCE`): **37.56 us** (`3.64%` lower latency vs `38.98 us` with per-replay `FILL`).
       - `seq_colsum_f16`: **1.07x**.
-      - `seq_ln_fwd_bf16`: **1.06x**.
-      - `seq_ln_fwd_f16`: **1.03x**.
+      - `seq_ln_fwd_bf16`: **1.03x**.
       - `seq_bar_silu_bf16`: **1.03x**.
-      - `3` narrow `1.01x-1.02x` ties (`seq_bar_silu_f16`, `seq_ams_silu_{bf16,f16}`): `+0.03%` to `+0.47%` above bare `host1x50` HBM2e floors (standalone `bar_silu`: `+0.08%`/`+0.01%`; `ams_silu`: `+0.40%`/`+0.31%` for `dev50`/`host1x50`).
-    - **Attribution:** isolated same-host 3-pass A/B shows `ml-plan-compile!` single-kernel 512-thread `pk-cs-1k` colsum lowering (`40.15 -> 39.15 us`, `+2.49%`, including workspace `FILL` vs `36.50 us` direct); the `37W/6T -> 40W/3T` shift on the 3 borderline `~1.03x` sequence cells reflects run-to-run capture variance around the `3.0%` tie band.
+      - `seq_ln_fwd_f16` (`1.03x` tie): `+0.79%` above bare `host1x50` 1R+1W floor (standalone `ln_w32`: `+0.68%` / `+0.58%`).
+      - `seq_bar_silu_f16` (`1.01x` tie): `+0.25%` above bare `host1x50` 2R+1W floor (standalone `bar_silu`: `+0.11%` / `+0.08%`).
+      - `seq_ams_silu_bf16` (`1.02x` tie): `+0.43%` above bare `host1x50` 3R+1W floor (standalone `ams_silu`: `+0.36%` / `+0.32%`).
+      - `seq_ams_silu_f16` (`1.03x` tie): `+0.37%` above bare `host1x50` 3R+1W floor.
+    - **Attribution:** isolated 3-pass hermetic A/B confirms `ALLOC ZERO_ONCE` (0-memset CUDA Graph replay) reduces `CR16_PLAN colsum` from `38.98 us` to **37.56 us** (`3.64%` lower latency, `1.04x` faster), matching PyTorch's single-op median (`37.78 us`, within the `3.0%` tie band; different protocols: `K=32` best-of-10 plan vs single-op median).
 - **Hybrid-Parallel Sharded RecSys Engines (`lib/ml/recsys_sharded_4gpu.aln`, `lib/ml/recsys_sharded_hstu_4gpu.aln`, `lib/ml/recsys_sharded_opts.aln` pure `--caps none`, `lib/ml/recsys_sharded_ops.aln`)**:
   - `sharded-dlrm-init-v3!` and `sharded-hstu-init-v2!` accept `ShardedOpts` while keeping all prior initializers (`sharded-dlrm-init!`, `-init-comm!`, `-init-ex!`, `-init-v2!`, `sharded-hstu-init!`) 100% backward compatible:
     - **Native `DT_I32` TBE CSR bulk upload (`use-i32-csr`)**: validates CSR invariants fail-closed (`offsets[0] == 0`, monotonic non-decreasing offsets, `offsets[nb] == nnz`, every index in `[0, table_size[t])`) via `sharded-csr-validate-i32` / `sharded-csr-validate-i64`, stages `offsets` and `indices` into a reusable `UlBuf` via `rt-ul-buf-stage-i32-vec!`, and commits in one `rt-upload-multi-from!` / `rt-upload-multi-into-from!` RPC (50% lower H2D payload than `i64` CSR), with `sharded-*-update-csr!` and fail-closed `i64->i32` `sharded-*-update-csr-i64!` for legacy `i64` callers.
