@@ -160,7 +160,7 @@
 
 ;; Verifies pure-Alien edge regressions: spread iSTFT, [DBL_MAX,4,-DBL_MAX] multi-band OLA,
 ;; and overlap-aware t-conv-transpose2d with +Inf corner weight (both f32 and f64!).
-(def- test-pure-r8-edges! () -> bool (!io)
+(def- test-pure-istft-and-convt2d-edges! () -> bool (!io)
   (let* ((dmax 1.7976931348623157e308)
          (pinf (f64/ 1.0 0.0))
          (ev-m1 (ten/ml-eval-pure
@@ -357,13 +357,54 @@
         (print (cat "  [PASS] 128x128 ConvT2d ag/grad (" (str ad128-ms) " ms) + exact pure f16/bf16 rounding parity"))
         t))))
 
+;; Builds a 64-way sum of the same deferred conv tensor to test O(1) alias memoization in gr/ml-capture.
+(def- sum-n-copies ((t0 ten/Tensor) (n i64) (acc ten/Tensor)) -> ten/Tensor
+  (if (fx<= n 0) acc (sum-n-copies t0 (fx- n 1) (ops/t-add acc t0))))
+
+;; Verifies >=448-bit spread boundary, O(1) memoized 64x deferred conv capture, and O(1) clipped 1023x1023 ConvT2d expansion.
+(def- test-capture-memo-and-clip! () -> bool (!io)
+  (let* (;; 1. Exact >=448-bit spread boundary [0.5, 0, 2^448, 0, -2^449] -> exact 0.0625!
+         (p448 (pow2-f64 448)) (p449 (pow2-f64 449))
+         (ev448 (ten/ml-eval-pure
+                  (ops/t-istft (ten/tensor-from-f64-list (list 1 5) (list 0.5 0.0 p448 0.0 (f64- 0.0 p449)))
+                               (ten/tensor-zeros (list 1 5) 'f64)
+                               (ten/tensor-from-f64-list (list 8) (list 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0)) 8 8 nil 0)))
+         (xs448 (ten/tensor-to-list ev448))
+         (b448-ok (and (f64< (let ((d (f64- (lref xs448 0) 0.0625))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1.0e-15)
+                       (f64< (let ((d (f64- (lref xs448 4) 0.0625))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1.0e-15)))
+         ;; 2. 64x shared deferred ConvTranspose2d node captured via gr/ml-capture stays O(1)!
+         (t0 (sys-time-ns))
+         (cap64 (gr/ml-capture "m43_ct2d_64" 1
+                               (lambda (ps)
+                                 (let ((shared-ct (ops/t-conv-transpose2d (nth 0 ps) (nth 1 ps) nil 1 1)))
+                                   (sum-n-copies shared-ct 63 shared-ct)))
+                               (list (list "x" 'f32 (list 1 2 4 4)) (list "w" 'f32 (list 2 2 3 3))) nil))
+         (cap64-ms (f64/ (f64 (fx- (sys-time-ns) t0)) 1.0e6))
+         (cap64-ok (and (eq (car cap64) 'ok) (f64< cap64-ms 50.0)))
+         ;; 3. Symbolic 1x1 * 1023x1023 center-cropped ConvTranspose2d captures in O(1) (1 tap, not 1023^2)!
+         (t1 (sys-time-ns))
+         (cap1023 (gr/ml-capture "m43_ct2d_1023" 1
+                                 (lambda (ps) (ops/t-conv-transpose2d (nth 0 ps) (nth 1 ps) nil 511 511))
+                                 (list (list "x" 'f32 (list 1 1 1 1)) (list "w" 'f32 (list 1 1 1023 1023))) nil))
+         (exp-ms (f64/ (f64 (fx- (sys-time-ns) t1)) 1.0e6))
+         (clip-ok (and (eq (car cap1023) 'ok) (f64< exp-ms 25.0))))
+    (if (not (and b448-ok cap64-ok clip-ok))
+      (error (cat "m43 capture/clip/448 failed: b448=" (str b448-ok)
+                  " cap64=" (str cap64-ok) " (" (str cap64-ms) "ms)"
+                  " clip=" (str clip-ok) " (" (str exp-ms) "ms)"))
+      (progn
+        (print (cat "  [PASS] >=448-bit spread + 64x memoized capture (" (str cap64-ms)
+                    " ms) + O(1) 1x1*1023x1023 clip (" (str exp-ms) " ms)"))
+        t))))
+
 ;; Entrypoint for M43 PR #1 CPU ops regression suite.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (print "=== M43 PR #1 CPU Ops Regression Suite ===")
   (test-portable-t-istft!)
-  (test-pure-r8-edges!)
+  (test-pure-istft-and-convt2d-edges!)
   (test-pure-portability-and-edges!)
   (test-pure-ad-and-dtypes!)
+  (test-capture-memo-and-clip!)
   (test-c-ffi-suite!)
   (print "M43_PR1_CPU_OPS_PASSED")
   0)
