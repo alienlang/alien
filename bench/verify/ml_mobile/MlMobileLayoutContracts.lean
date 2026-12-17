@@ -365,7 +365,7 @@ abbrev aFxHalf   : Int := 1152921504606846976
 @[simp] def aFxDivInt (a b : Int) : Int :=
   let b' := aFxWrap b
   if b' == 0 then 0 else aFxWrap (Int.fdiv (aFxWrap a) b')
-private theorem aFxWrap_of_bounds {n : Int} (h1 : -aFxHalf ≤ n) (h2 : n < aFxHalf) : aFxWrap n = n := by
+theorem aFxWrap_of_bounds {n : Int} (h1 : -aFxHalf ≤ n) (h2 : n < aFxHalf) : aFxWrap n = n := by
   simp only [aFxWrap, aFxModVal, aFxHalf] at *
   by_cases hn : 0 ≤ n
   · have hm : Int.emod n 2305843009213693952 = n := Int.emod_eq_of_lt hn (by omega)
@@ -387,14 +387,14 @@ private theorem aFxWrap_bound_hi (n : Int) : aFxWrap n < aFxHalf := by
   split <;> omega
 private theorem aFxWrap_idem (n : Int) : aFxWrap (aFxWrap n) = aFxWrap n :=
   aFxWrap_of_bounds (aFxWrap_bound_lo n) (aFxWrap_bound_hi n)
-private theorem aFxWrap_aFxAddInt (a b : Int) : aFxWrap (aFxAddInt a b) = aFxAddInt a b := aFxWrap_idem _
-private theorem aFxWrap_aFxSubInt (a b : Int) : aFxWrap (aFxSubInt a b) = aFxSubInt a b := aFxWrap_idem _
-private theorem aFxWrap_aFxMulInt (a b : Int) : aFxWrap (aFxMulInt a b) = aFxMulInt a b := aFxWrap_idem _
-private theorem aFxWrap_aFxDivInt (a b : Int) : aFxWrap (aFxDivInt a b) = aFxDivInt a b := by
+theorem aFxWrap_aFxAddInt (a b : Int) : aFxWrap (aFxAddInt a b) = aFxAddInt a b := aFxWrap_idem _
+theorem aFxWrap_aFxSubInt (a b : Int) : aFxWrap (aFxSubInt a b) = aFxSubInt a b := aFxWrap_idem _
+theorem aFxWrap_aFxMulInt (a b : Int) : aFxWrap (aFxMulInt a b) = aFxMulInt a b := aFxWrap_idem _
+theorem aFxWrap_aFxDivInt (a b : Int) : aFxWrap (aFxDivInt a b) = aFxDivInt a b := by
   simp only [aFxDivInt]; split
   · exact aFxWrap_of_bounds (by simp only [aFxHalf]; omega) (by simp only [aFxHalf]; omega)
   · exact aFxWrap_idem _
-private theorem aFxMulInt_of_small {a b : Int} (ha0 : -1000000000 ≤ a) (ha1 : a ≤ 1000000000) (hb0 : -1000000000 ≤ b) (hb1 : b ≤ 1000000000) : aFxMulInt a b = a * b := by
+theorem aFxMulInt_of_small {a b : Int} (ha0 : -1000000000 ≤ a) (ha1 : a ≤ 1000000000) (hb0 : -1000000000 ≤ b) (hb1 : b ≤ 1000000000) : aFxMulInt a b = a * b := by
   have hwa : aFxWrap a = a := aFxWrap_of_bounds (by simp only [aFxHalf]; omega) (by simp only [aFxHalf]; omega)
   have hwb : aFxWrap b = b := aFxWrap_of_bounds (by simp only [aFxHalf]; omega) (by simp only [aFxHalf]; omega)
   have h1 : 0 ≤ (1000000000 + a) * (1000000000 - b) := Int.mul_nonneg (by omega) (by omega)
@@ -2326,6 +2326,12 @@ theorem ml_mobile_verify_layout_scale_index_bound_spec (__xal_var_rg : Int) (__x
 
 -- Axiom audits of the inlined prelude theorems
 #print axioms aTruth_aBool
+#print axioms aFxWrap_of_bounds
+#print axioms aFxWrap_aFxAddInt
+#print axioms aFxWrap_aFxSubInt
+#print axioms aFxWrap_aFxMulInt
+#print axioms aFxWrap_aFxDivInt
+#print axioms aFxMulInt_of_small
 #print axioms aMapAnyDataTagCmp_sym
 #print axioms aMapAnyDataTagCmp_str
 #print axioms aMapAnyDataTagCmp_nil

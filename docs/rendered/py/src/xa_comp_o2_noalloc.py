@@ -1,4 +1,5 @@
-# [Alien pure view (python) | 163 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 167 fns, 0 structs | 0 effectful]
+from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -33,6 +34,7 @@ def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
     return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
+def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Scans all module functions to detect whether any raw unboxed struct is constructed.
@@ -3502,4 +3504,121 @@ def xa_o2_f64abi_count_f64(params, ptypes, seen, nf64):
                     return xa_o2_f64abi_count_f64(tail(params), rpt, xa_avl_put(p, True, seen), (nf64 + 1))
             else:
                 return xa_o2_f64abi_count_f64(tail(params), rpt, xa_avl_put(p, True, seen), nf64)
+
+# Hoist any pure `(l.sar v 3)` in non-cold, non-handler blocks whose source `v` is a `(fix)`-param `(l.val.bits p)` in `b0`,
+# recording `srcv -> ins` in `h-m` so each hoisted untag is spliced immediately after `v`'s def without splitting `b0`'s `br`.
+# local
+def xa_air_r5ai_eb_sar_iv(iv: list[Any], i: int, n: int, b0_defs, seen_sar, sub_m, drop_m, h_m):
+    if (i >= n):
+        return [seen_sar, sub_m, drop_m, h_m]
+    else:
+        ins = al_vec_ref(iv, i)
+        op = str(xa_air_inst_op(ins))
+        ds = xa_air_inst_dsts(ins)
+        as_ = xa_air_inst_args(ins)
+        ok = (
+            al_equal(op, "l.sar") and
+            (
+                pairp(ds) and
+                (
+                    al_bool((tail(ds) is None)) and
+                    (
+                        al_equal(str(xa_air_v_param_type(head(ds))), "i64") and
+                        (
+                            al_bool((xa_air_inst_facts(ins) is None)) and
+                            (
+                                al_bool((xa_air_inst_attrs(ins) is None)) and
+                                (
+                                    al_bool(al_num_eq(xa_list_len(as_), 2)) and
+                                    (
+                                        al_eq(xa_air_v_op_tag(nth(0, as_)), sym("var")) and
+                                        (
+                                            al_equal(nth(1, as_), [sym("imm-i"), 3]) and
+                                            al_bool((xa_air_v_op_arg1(nth(0, as_)) in b0_defs))
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+        if (not al_truthy(ok)):
+            return xa_air_r5ai_eb_sar_iv(iv, al_wrap((i + 1)), n, b0_defs, seen_sar, sub_m, drop_m, h_m)
+        else:
+            srcv = xa_air_v_op_arg1(nth(0, as_))
+            dn = xa_air_v_dst_name(head(ds))
+            prev = seen_sar.get(srcv)
+            if (not (prev is None)):
+                return xa_air_r5ai_eb_sar_iv(iv, al_wrap((i + 1)), n, b0_defs, seen_sar, map_put(sub_m, dn, [sym("var"), prev]), map_put(drop_m, dn, True), h_m)
+            else:
+                return xa_air_r5ai_eb_sar_iv(iv, al_wrap((i + 1)), n, b0_defs, map_put(seen_sar, srcv, dn), sub_m, map_put(drop_m, dn, True), map_put(h_m, srcv, ins))
+
+# Walk non-entry hot blocks `b..nb-1` (skipping `cold`, `pwf-cold`, and `handler`) collecting hoistable `(l.sar b0_var 3)`.
+def xa_air_r5ai_eb_sar_blks(blks: list[Any], b: int, nb: int, b0_defs, seen_sar, sub_m, drop_m, h_m):
+    if (b >= nb):
+        return [sub_m, drop_m, h_m]
+    else:
+        blk = al_vec_ref(blks, b)
+        at = xa_air_blk_attrs(blk)
+        skip = al_or(
+            xa_air_v_has_attr_p(at, "cold"),
+            lambda: al_or(xa_air_v_has_attr_p(at, "pwf-cold"), lambda: xa_air_v_has_attr_p(at, "handler"))
+        )
+        if al_truthy(skip):
+            return xa_air_r5ai_eb_sar_blks(blks, al_wrap((b + 1)), nb, b0_defs, seen_sar, sub_m, drop_m, h_m)
+        else:
+            iv = xa_air_blk_insts(blk)
+            r = xa_air_r5ai_eb_sar_iv(iv, 0, al_len(iv), b0_defs, seen_sar, sub_m, drop_m, h_m)
+            return xa_air_r5ai_eb_sar_blks(blks, al_wrap((b + 1)), nb, b0_defs, nth(0, r), nth(1, r), nth(2, r), nth(3, r))
+
+# Collect `b0` `(l.val.bits fix_param)` defs and any existing `(l.sar v 3)` already in `b0`.
+def xa_air_r5ai_eb_b0_info(iv: list[Any], i: int, n: int, fp_m, defs, sars):
+    if (i >= n):
+        return cons(defs, sars)
+    else:
+        ins = al_vec_ref(iv, i)
+        op = str(xa_air_inst_op(ins))
+        ds = xa_air_inst_dsts(ins)
+        as_ = xa_air_inst_args(ins)
+        dn = (
+            xa_air_v_dst_name(head(ds))
+            if (pairp(ds) and (tail(ds) is None) and al_equal(str(xa_air_v_param_type(head(ds))), "i64"))
+            else None
+        )
+        fx_vb = (
+            al_bool((not (dn is None))) and
+            (
+                al_equal(op, "l.val.bits") and
+                (
+                    al_bool(al_num_eq(xa_list_len(as_), 1)) and
+                    (
+                        al_eq(xa_air_v_op_tag(head(as_)), sym("var")) and
+                        al_bool((xa_air_v_op_arg1(head(as_)) in fp_m))
+                    )
+                )
+            )
+        )
+        d1 = (map_put(defs, dn, True) if al_truthy(fx_vb) else defs)
+        s1 = (
+            map_put(sars, xa_air_v_op_arg1(nth(0, as_)), dn)
+            if ((not (dn is None)) and
+                al_equal(op, "l.sar") and
+                al_num_eq(xa_list_len(as_), 2) and
+                al_eq(xa_air_v_op_tag(nth(0, as_)), sym("var")) and
+                al_equal(nth(1, as_), [sym("imm-i"), 3]))
+            else sars
+        )
+        return xa_air_r5ai_eb_b0_info(iv, al_wrap((i + 1)), n, fp_m, d1, s1)
+
+# Splice each hoisted `(l.sar d 3)` in `h-m` immediately after the `b0` instruction defining `d`.
+def xa_air_r5ai_eb_ins_sars(iv: list[Any], i: int, n: int, h_m, acc):
+    if (i >= n):
+        return xa_air_list_to_vec(reverse(acc))
+    else:
+        ins = al_vec_ref(iv, i)
+        d = xa_air_sroa_dst1(ins)
+        hi = (None if (d is None) else h_m.get(d))
+        return xa_air_r5ai_eb_ins_sars(iv, al_wrap((i + 1)), n, h_m, (cons(ins, acc) if (hi is None) else cons(hi, cons(ins, acc))))
 

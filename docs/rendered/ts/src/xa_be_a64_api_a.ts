@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 155 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 156 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -52,10 +52,14 @@ function al_vec_ref(v: any, i: any): any { // negative i counts from the end; ou
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
-/** Check whether an AArch64 IR instruction accesses frame-pointer (`x29`) offsets below `limit` (or computes dynamic `x29` offsets). */
-export function xaBeA64InsFpBelowP(ins: unknown, limit: unknown): unknown {
+/**
+ * Track the lowest negative `[x29, #off]` offset referenced by `ins` (starting from `cur <= limit0`),
+ * returning `'bail` if `ins` computes an address below `limit0` (`sub-i`/`sub-i12`), has a non-numeric `x29` disp,
+ * or uses dynamic/extended `x29` offsets.
+ */
+export function xaBeA64InsFpMinOff(ins: unknown, cur: unknown, limit0: unknown): unknown {
   if ((!pairp(ins))) {
-    return null;
+    return cur;
   } else {
     const op = head(ins);
     if ((al_eq(op, sym("ldur-x")) ||
@@ -75,48 +79,69 @@ export function xaBeA64InsFpBelowP(ins: unknown, limit: unknown): unknown {
       al_eq(op, sym("stur-s")) ||
       al_eq(op, sym("ldur-q")) ||
       al_eq(op, sym("stur-q")))) {
-      return (
-        al_equal(nth(2n, ins), 29n)
-          ? (al_truthy(xaBeA64ChkFxP(nth(3n, ins))) ? al_bool((nth(3n, ins) < limit)) : null)
-          : null
-      );
+      if (al_equal(nth(2n, ins), 29n)) {
+        const d = nth(3n, ins);
+        if ((!al_truthy(xaBeA64ChkFxP(d)))) {
+          return sym("bail");
+        } else if ((d < cur)) {
+          return d;
+        } else {
+          return cur;
+        }
+      } else {
+        return cur;
+      }
     } else if ((al_eq(op, sym("stp-off")) ||
       al_eq(op, sym("ldp-off")) ||
       al_eq(op, sym("stp-d-off")) ||
       al_eq(op, sym("ldp-d-off")))) {
-      return (
-        al_equal(nth(3n, ins), 29n)
-          ? (
-            al_truthy(xaBeA64ChkFxP(nth(4n, ins)))
-              ? al_bool((al_wrap((nth(4n, ins) * 8n)) < limit))
-              : null
-          )
-          : null
-      );
+      if (al_equal(nth(3n, ins), 29n)) {
+        const d = nth(4n, ins);
+        if ((!al_truthy(xaBeA64ChkFxP(d)))) {
+          return sym("bail");
+        } else if ((al_wrap((d * 8n)) < cur)) {
+          return al_wrap((d * 8n));
+        } else {
+          return cur;
+        }
+      } else {
+        return cur;
+      }
     } else if ((al_eq(op, sym("stp-q-off")) || al_eq(op, sym("ldp-q-off")))) {
-      return (
-        al_equal(nth(3n, ins), 29n)
-          ? (
-            al_truthy(xaBeA64ChkFxP(nth(4n, ins)))
-              ? al_bool((al_wrap((nth(4n, ins) * 16n)) < limit))
-              : null
-          )
-          : null
-      );
-    } else if (al_eq(op, sym("sub-i"))) {
-      return (
-        al_equal(nth(2n, ins), 29n)
-          ? (
-            al_truthy(xaBeA64ChkFxP(nth(3n, ins)))
-              ? al_bool((al_wrap((0n - nth(3n, ins))) < limit))
-              : null
-          )
-          : null
-      );
-    } else if (al_eq(op, sym("sub-i12"))) {
-      return al_equal(nth(2n, ins), 29n);
+      if (al_equal(nth(3n, ins), 29n)) {
+        const d = nth(4n, ins);
+        if ((!al_truthy(xaBeA64ChkFxP(d)))) {
+          return sym("bail");
+        } else if ((al_wrap((d * 16n)) < cur)) {
+          return al_wrap((d * 16n));
+        } else {
+          return cur;
+        }
+      } else {
+        return cur;
+      }
+    } else if ((al_eq(op, sym("sub-i")) || al_eq(op, sym("subs-i")))) {
+      if (al_equal(nth(2n, ins), 29n)) {
+        if ((al_truthy(xaBeA64ChkFxP(nth(3n, ins))) && (al_wrap((0n - nth(3n, ins))) >= limit0))) {
+          return cur;
+        } else {
+          return sym("bail");
+        }
+      } else {
+        return cur;
+      }
+    } else if ((al_eq(op, sym("sub-i12")) || al_eq(op, sym("subs-i12")))) {
+      if (al_equal(nth(2n, ins), 29n)) {
+        return sym("bail");
+      } else {
+        return cur;
+      }
     } else if ((al_eq(op, sym("sub-r")) ||
       al_eq(op, sym("add-r")) ||
+      al_eq(op, sym("adds-r")) ||
+      al_eq(op, sym("subs-r")) ||
+      al_eq(op, sym("add-ext")) ||
+      al_eq(op, sym("sub-ext")) ||
       al_eq(op, sym("add-r-lsl")) ||
       al_eq(op, sym("add-r-lsr")) ||
       al_eq(op, sym("add-r-asr")) ||
@@ -140,21 +165,34 @@ export function xaBeA64InsFpBelowP(ins: unknown, limit: unknown): unknown {
       al_eq(op, sym("str-rd")) ||
       al_eq(op, sym("str-rs")) ||
       al_eq(op, sym("str-rq")))) {
-      return (al_equal(nth(2n, ins), 29n) || al_equal(nth(3n, ins), 29n));
+      if ((al_equal(nth(2n, ins), 29n) || al_equal(nth(3n, ins), 29n))) {
+        return sym("bail");
+      } else {
+        return cur;
+      }
     } else {
-      return null;
+      return cur;
     }
   }
 }
 
-/** Return true if any instruction in an AArch64 IR list accesses frame-pointer (`x29`) offsets below `limit`. */
-export function xaBeA64IrUsesFpBelowP(ir: unknown, limit: unknown): unknown {
+/** Check whether an AArch64 IR instruction accesses frame-pointer (`x29`) offsets below `limit` (or computes dynamic/unknown `x29` offsets). */
+export function xaBeA64InsFpBelowP(ins: unknown, limit: unknown): unknown {
+  const r = xaBeA64InsFpMinOff(ins, limit, limit);
+  return (al_eq(r, sym("bail")) || al_bool((r < limit)));
+}
+
+/** Single-pass O(n) scan returning the lowest `[x29, #off]` offset referenced in `ir` (capped at `cur`), or `'bail`. */
+export function xaBeA64IrMinFpOff(ir: unknown, cur: unknown, limit0: unknown): unknown {
   if ((ir === null)) {
-    return null;
-  } else if (al_truthy(xaBeA64InsFpBelowP(head(ir), limit))) {
-    return true;
+    return cur;
   } else {
-    return xaBeA64IrUsesFpBelowP(tail(ir), limit);
+    const nx = xaBeA64InsFpMinOff(head(ir), cur, limit0);
+    if (al_eq(nx, sym("bail"))) {
+      return sym("bail");
+    } else {
+      return xaBeA64IrMinFpOff(tail(ir), nx, limit0);
+    }
   }
 }
 
@@ -187,7 +225,10 @@ export function xaBeA64PatchPrologueSubSp(xs: unknown, oldTot: unknown, newTot: 
   }
 }
 
-/** Shrink a framed function's prologue `sub sp` when scratch slots below `pos-after-prof` were never referenced. */
+/**
+ * Shrink a framed function's prologue `sub sp` to the deepest referenced scratch slot (trims unused `tmp0..tmp3`
+ * regions individually by 16/32/48/64 B in one O(n) pass when `alloca` and Tier-2 outgoing args are absent).
+ */
 export function xaBeA64TrimFrame(irList: unknown, fr: unknown): unknown {
   const posProf = xaBeA64FrPosAfterProf(fr);
   const oldTot = xaBeA64FrTotBelow(fr);
@@ -198,13 +239,17 @@ export function xaBeA64TrimFrame(irList: unknown, fr: unknown): unknown {
     (oldTot > 4095n))) {
     return irList;
   } else {
-    const newTot = xaBeA64AlignUp(posProf, 16n);
-    if (((newTot >= 16n) &&
-      (newTot < oldTot) &&
-      (!(al_truthy(xaBeA64IrUsesFpBelowP(irList, al_wrap((0n - posProf)))))))) {
-      return xaBeA64PatchPrologueSubSp(irList, oldTot, newTot, null, null);
-    } else {
+    const limit0 = al_wrap((0n - posProf));
+    const minOff = xaBeA64IrMinFpOff(irList, limit0, limit0);
+    if (al_eq(minOff, sym("bail"))) {
       return irList;
+    } else {
+      const newTot = xaBeA64AlignUp(al_wrap((0n - minOff)), 16n);
+      if (((newTot >= 16n) && (newTot < oldTot))) {
+        return xaBeA64PatchPrologueSubSp(irList, oldTot, newTot, null, null);
+      } else {
+        return irList;
+      }
     }
   }
 }

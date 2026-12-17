@@ -2364,7 +2364,42 @@
              (xa-be-x64-ir-has-exact-op-p p2-ovl-st (list 2 0 5 -16))
              (xa-be-x64-ir-has-exact-op-p p2-sib-esc (list 2 0 5 -16))
              (null (xa-be-x64-peep-fold-lea-load (list 14 8 5 -16) (list 148 8 7 8 0 0)))
-             (xa-be-x64-ins-rbp-below-p (list 148 8 7 5 0 -16) -8)))
+             (xa-be-x64-ins-rbp-below-p (list 148 8 7 5 0 -16) -8)
+             ;; Partial tmp0..tmp3 frame trimming (16/32/48/64 B savings, real 16B-aligned prologue with callee-save push,
+             ;; multi-ref min-order, YMM/movdqu partial+full trim, unaligned rounding, lea boundary, non-numeric bail,
+             ;; and alloca/tier2 exclusions).
+             (let* ((fr (vec 'x64-frame nil nil 0 0 0 0 nil nil (map) -32 -48 -64 -80 72 80 nil nil nil nil 0 0 nil 16 8 nil 0 0))
+                    (fr-al (vec 'x64-frame nil nil 0 0 0 0 nil nil (map) -32 -48 -64 -80 72 80 nil nil nil nil 0 -96 nil 16 8 nil 0 0))
+                    (fr-t2 (vec 'x64-frame nil nil 0 0 0 0 nil nil (map) -32 -48 -64 -80 72 80 nil nil nil nil 0 0 nil 16 8 nil 0 32))
+                    (mk (lambda (b) (append (list (list 0 "f") (list 18 5) (list 1 5 4) (list 18 12) (list 12 4 72)) b (list (list 14 4 5 -8) (list 19 12) (list 19 5) (list 21)))))
+                    (sub-of (lambda (ir) (let ((i (nth 4 ir))) (if (and (pairp i) (fx= (car i) 12)) (nth 2 i) -1)))))
+               (and (fx= (sub-of (xa-be-x64-trim-frame (mk (list (list 3 5 -16 0))) fr)) 8)
+                    (fx= (sub-of (xa-be-x64-trim-frame (mk (list (list 3 5 -24 0))) fr)) 24)
+                    (fx= (sub-of (xa-be-x64-trim-frame (mk (list (list 3 5 -32 0))) fr)) 24)
+                    (fx= (sub-of (xa-be-x64-trim-frame (mk (list (list 3 5 -48 0))) fr)) 40)
+                    (fx= (sub-of (xa-be-x64-trim-frame (mk (list (list 3 5 -64 0))) fr)) 56)
+                    ;; Deep ref followed by shallow ref must preserve minimum (-64, not last -16).
+                    (fx= (sub-of (xa-be-x64-trim-frame (mk (list (list 3 5 -64 0) (list 3 5 -16 0))) fr)) 56)
+                    ;; 32B YMM vmovupd-my (107), vmovdqu-my (128), and 16B movdqu (81/151):
+                    ;; at -48 must retain tmp0..tmp1 AND trim tmp2..tmp3 (40, killing bailout & drop mutants),
+                    ;; and at -80 must keep full 72.
+                    (fx= (sub-of (xa-be-x64-trim-frame (mk (list (list 107 5 -48 0))) fr)) 40)
+                    (fx= (sub-of (xa-be-x64-trim-frame (mk (list (list 128 5 -48 0))) fr)) 40)
+                    (fx= (sub-of (xa-be-x64-trim-frame (mk (list (list 81 0 5 -48))) fr)) 40)
+                    (fx= (sub-of (xa-be-x64-trim-frame (mk (list (list 151 5 -48 0))) fr)) 40)
+                    (fx= (sub-of (xa-be-x64-trim-frame (mk (list (list 107 5 -80 0))) fr)) 72)
+                    (fx= (sub-of (xa-be-x64-trim-frame (mk (list (list 128 5 -80 0))) fr)) 72)
+                    (fx= (sub-of (xa-be-x64-trim-frame (mk (list (list 81 0 5 -80))) fr)) 72)
+                    (fx= (sub-of (xa-be-x64-trim-frame (mk (list (list 151 5 -80 0))) fr)) 72)
+                    ;; Boundary lea at limit0 (-16) is allowed; lea below limit0 (-17/-32), sib, and non-numeric disp bail.
+                    (fx= (sub-of (xa-be-x64-trim-frame (mk (list (list 14 0 5 -16))) fr)) 8)
+                    (fx= (sub-of (xa-be-x64-trim-frame (mk (list (list 14 0 5 -17))) fr)) 72)
+                    (fx= (sub-of (xa-be-x64-trim-frame (mk (list (list 14 0 5 -32))) fr)) 72)
+                    (fx= (sub-of (xa-be-x64-trim-frame (mk (list (list 148 0 7 5 0 -16))) fr)) 72)
+                    (fx= (sub-of (xa-be-x64-trim-frame (list (list 0 "f") (list 18 5) (list 1 5 4) (list 18 12) (list 12 4 72) (list 3 5 'sym 0) (list 14 4 5 -8) (list 19 12) (list 19 5) (list 21)) fr)) 72)
+                    ;; Exclusions: alloca-base < 0 and tier2-out-bytes > 0 skip trim.
+                    (fx= (sub-of (xa-be-x64-trim-frame (mk (list (list 3 5 -16 0))) fr-al)) 72)
+                    (fx= (sub-of (xa-be-x64-trim-frame (mk (list (list 3 5 -16 0))) fr-t2)) 72)))))
     )
     (xa-be-x64-selftest-c18 (vec _jtbl-mask-check abi-vec abi-cons abi-fxadd abi-vsum abi-auw abi-self abi-unk abi-schk abi-srstr abi-srsym abi-mgsr abi-sreq abi-nump abi-v2i abi-i2v abi-fbox abi-rst abi-rsp abi-rdl abi-rmb abi-par abi-fut abi-frc abi-spw abi-snd abi-rcv abi-rtm abi-mon abi-pmp abi-pmv abi-pfd abi-hmc hijack-fm abi-ok air-src pr parsed-ok mod-ir fn-lbl-map cmod0 res-full res-fast full-ok fast-ok m3-ir arith-ir simd-ir leaf-ir self-gc-ir m3-checks peep-ok vb-src vb-pr vb-res vb-ok cs-src cs-pr cs-fn0 cs-blk0 cs-insts cs-fn1 cs-res-full cs-res-fast cs-ok par-cmod par-lbl-ok neg-chk neg-ok h2-src h2-pr h2-opt h2-res h2-ok self-counted-ok priv-src priv-pr priv-mod priv-nopriv-err priv-res-full priv-res-fast priv-ir-full priv-ir-fast priv-ok m4b-sys-ok m4b-src m4b-pr m4b-mod m4b-res m4b-irs m4b-al-ir m4b-fl-ir m4b-sy-ir m4b-ok sh-fr sh-vm sh-lm sh-ir sh-ok lim-ok sx-vm sx-lm sx-l64 sx-l32 sx-l8 sx-s64 sx-s32 sx-s8 sx-rbp sx-r13 sx-rsp sx-r12 sx-d16 sx-sd16 sx-ok r3-nogc-ok r3-src r3-pr r3-mod r3-fn-map r3-res r3-irs r3-clz-ir r3-sel-ir r3-load-ir r3-bsw-ir r3-mem-ir sel-vm sel-lm-c sel-c-alias sel-t-alias sel-f-alias sel-str-c clz-alias r3-ok r4e-src r4e-pr r4e-mod r4e-res r4e-irs r4e-mcp-ir r4e-clo-ir r4e-ok abi-f64str r5-src r5-pr r5-mod r5-res r5-irs r5-ops-ir r5-f64-ir r5-cr-ir tc-auw-idx tc-mvc-idx tc-mvm-idx wb-only-pr wb-only-refs r5-cmp0 r5-ok bj-pr bj-mod bj-fmap bj-res bj-ir bi-and-ok bi-bj-ok fl-peep live-flags zero-live jump-dead zero-jump zero-dead removed-sink zero-through-o2 test-after-nop test-through-o2 test-o2-tail lea-copy lea-live p-inv p-dmv p-add sx-sp-vm sx-sp-lm sx-sp-fr sx-sp-st sx-sp-ld adv-ok p2-src p2-pr p2-mod p2-res p2-irs p2-cs p2-sl p2-ng p2-dup-cmp p2-lr p2-lv p2-fwd-ir p2-loop-ir p2-dbl-mov p2-dbl-lea p2-boom5 p2-jmps p2-ripr-r11 p2-ripr-mv11 p2-ripr-chain11 p2-ripr-jc p2-ripr-jit-mv p2-ripr-jit-ch p2-setcc-live p2-sib-st p2-ovl-st p2-sib-esc p2-mv-tcst p2-sw-drop-et p2-ripr-peep11 p2-drop-inv p2-sv-only-m p2-ddb-res p2-ddb-addr p2-ddb-rip17 p2-ddb-quad47 p2-ddb-cyc3 p2-ddb-align p2-jtbl-nostatic p2-ccw-rax p2-ext-tg p2-fxguard-const peep2-ok))))
 

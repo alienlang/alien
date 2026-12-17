@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 161 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 162 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -670,35 +670,85 @@ func xaBeX64PeepholeSvEx2(irList any, fr any, hasJtblP any, hasFpGetP any, cmodI
 	}
 }
 
-// Check whether any instruction in `ir` addresses `[rbp + disp]` with `disp < limit` (O(1) jump-table dispatch).
-func xaBeX64InsRbpBelowP(ins any, limit any) any {
+// Track the lowest negative `[rbp + disp]` offset referenced by `ins` (starting from `cur <= limit0`),
+// returning `'bail` if `ins` computes an address below `limit0` (`lea`), has a non-numeric `rbp` disp, or uses `[rbp + idx]`.
+func xaBeX64InsRbpMinOff(ins any, cur any, limit0 any) any {
 	if (!pairp(ins)) {
-		return nil
+		return cur
 	} else {
 		__xar_case_k := alHead(ins)
 		switch __xar_case_k {
-		case 2, 14, 38, 81, 95, 97, 106, 111, 114, 121, 126, 127, 134, 135, 143, 245, 261, 171:
-			return (alEqual(nth(2, ins), 5) && numberp(nth(3, ins)) && (nth(3, ins) < limit))
+		case 14:
+			if alEqual(nth(2, ins), 5) {
+				if (numberp(nth(3, ins)) && (nth(3, ins) >= limit0)) {
+					return cur
+				} else {
+					return alSym("bail")
+				}
+			} else {
+				return cur
+			}
+		case 2, 38, 81, 95, 97, 106, 111, 114, 121, 126, 127, 134, 135, 143, 245, 261, 171:
+			if alEqual(nth(2, ins), 5) {
+				d := nth(3, ins)
+				if (!numberp(d)) {
+					return alSym("bail")
+				} else if (d < cur) {
+					return d
+				} else {
+					return cur
+				}
+			} else {
+				return cur
+			}
 		case 3, 39, 72, 73, 74, 96, 98, 107, 115, 122, 128, 136, 142, 144, 151:
-			return (alEqual(nth(1, ins), 5) && numberp(nth(2, ins)) && (nth(2, ins) < limit))
+			if alEqual(nth(1, ins), 5) {
+				d := nth(2, ins)
+				if (!numberp(d)) {
+					return alSym("bail")
+				} else if (d < cur) {
+					return d
+				} else {
+					return cur
+				}
+			} else {
+				return cur
+			}
 		case 148, 40, 42, 44, 187, 196, 197, 210, 120, 246, 247:
-			return (alEqual(nth(2, ins), 5) || alEqual(nth(3, ins), 5))
+			if (alEqual(nth(2, ins), 5) || alEqual(nth(3, ins), 5)) {
+				return alSym("bail")
+			} else {
+				return cur
+			}
 		case 41, 43, 45, 188, 190, 211, 248:
-			return (alEqual(nth(1, ins), 5) || alEqual(nth(2, ins), 5))
+			if (alEqual(nth(1, ins), 5) || alEqual(nth(2, ins), 5)) {
+				return alSym("bail")
+			} else {
+				return cur
+			}
 		default:
-			return nil
+			return cur
 		}
 	}
 }
 
-// Return true if any instruction in an x86-64 IR list accesses `[rbp + disp]` below `limit`.
-func xaBeX64IrUsesRbpBelowP(ir any, limit any) any {
+// Check whether an x86-64 IR instruction accesses `[rbp + disp]` below `limit` (or computes dynamic/unknown `rbp` offsets).
+func xaBeX64InsRbpBelowP(ins any, limit any) any {
+	r := xaBeX64InsRbpMinOff(ins, limit, limit)
+	return (alEq(r, alSym("bail")) || (r < limit))
+}
+
+// Single-pass O(n) scan returning the lowest `[rbp + disp]` offset referenced in `ir` (capped at `cur`), or `'bail`.
+func xaBeX64IrMinRbpOff(ir any, cur any, limit0 any) any {
 	if (ir == nil) {
-		return nil
-	} else if alTruthy(xaBeX64InsRbpBelowP(alHead(ir), limit)) {
-		return true
+		return cur
 	} else {
-		return xaBeX64IrUsesRbpBelowP(alTail(ir), limit)
+		nx := xaBeX64InsRbpMinOff(alHead(ir), cur, limit0)
+		if alEq(nx, alSym("bail")) {
+			return alSym("bail")
+		} else {
+			return xaBeX64IrMinRbpOff(alTail(ir), nx, limit0)
+		}
 	}
 }
 
@@ -729,7 +779,8 @@ func xaBeX64PatchPrologueSub(xs any, oldSub any, newSub any, seenPro any, acc an
 	}
 }
 
-// Shrink a framed function's prologue `sub rsp` when scratch slots below `pos-after-prof` were never referenced.
+// Shrink a framed function's prologue `sub rsp` to the deepest referenced scratch slot (trims unused `tmp0..tmp3`
+// regions individually by 16/32/48/64 B in one O(n) pass when `alloca` and Tier-2 outgoing args are absent).
 func xaBeX64TrimFrame(irList any, fr any) any {
 	posProf := xaBeX64FrPosAfterProf(fr)
 	topUsed := xaBeX64FrTopUsed(fr)
@@ -741,14 +792,18 @@ func xaBeX64TrimFrame(irList any, fr any) any {
 		return irList
 	} else {
 		oldRawSub := xaBeX64FrRawSub(fr)
-		newTot := xaBeX64AlignUp(posProf, 16)
-		newRawSub := alWrap((newTot - topUsed))
-		if ((newRawSub >= 0) &&
-			(newRawSub < oldRawSub) &&
-			(!(alTruthy(xaBeX64IrUsesRbpBelowP(irList, alWrap((0 - posProf))))))) {
-			return xaBeX64PatchPrologueSub(irList, oldRawSub, newRawSub, nil, nil)
-		} else {
+		limit0 := alWrap((0 - posProf))
+		minOff := xaBeX64IrMinRbpOff(irList, limit0, limit0)
+		if alEq(minOff, alSym("bail")) {
 			return irList
+		} else {
+			newTot := xaBeX64AlignUp(alWrap((0 - minOff)), 16)
+			newRawSub := alWrap((newTot - topUsed))
+			if ((newRawSub >= 0) && (newRawSub < oldRawSub)) {
+				return xaBeX64PatchPrologueSub(irList, oldRawSub, newRawSub, nil, nil)
+			} else {
+				return irList
+			}
 		}
 	}
 }

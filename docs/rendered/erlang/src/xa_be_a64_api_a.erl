@@ -1,11 +1,13 @@
-% [Alien pure view (erlang) | 155 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 156 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_a64_ins_fp_below_p/2, xa_be_a64_ir_uses_fp_below_p/2, xa_be_a64_patch_prologue_sub_sp/5, xa_be_a64_trim_frame/2, xa_be_a64_call_use_put/3, xa_be_a64_count_gpr_args_fast/3, xa_be_a64_args_gpr_mask/2, xa_be_a64_dss_scan/5, xa_be_a64_dss_any_dead_p/2, xa_be_a64_dss_filter/5, xa_be_a64_dead_slot_stores/4, xa_be_a64_rcs_build_saved/4, xa_be_a64_rcs_known_op_p/1, xa_be_a64_rcs_check/3, xa_be_a64_rcs_mask_sr/3, xa_be_a64_rcs_split_blks_ex/12, xa_be_a64_rcs_blk_live_out/8, xa_be_a64_rcs_live_sweep/6, xa_be_a64_rcs_live_solve/6, xa_be_a64_rcs_ban_entry_live/3, xa_be_a64_rcs_upd_interf/7, xa_be_a64_rcs_interf_blk/5, xa_be_a64_rcs_interf_blks/7, xa_be_a64_rcs_pick_free/2, xa_be_a64_rcs_assign/5, xa_be_a64_rcs_subst_ins/2, xa_be_a64_rcs_rewrite/4, xa_be_a64_rcs_uses_fp_sp_lr_p/1, xa_be_a64_rcs_skip_subsp/1, xa_be_a64_rcs_can_strip_frame_p/2, xa_be_a64_rcs_strip_frame/3, xa_be_a64_tc_ovf_leaf_fwd/1, xa_be_a64_strip_sv_nomv/2, xa_air_fn_no_sv_clear_p/1, xa_be_x64_strip_sv_nomv/2, xa_air_ipa_mark_sv_nomv/1, xa_be_a64_remap_callee_saved_ex/6, xa_be_a64_sw_nil_quad_p/1, xa_be_a64_sw_x16_pro_store_p/1, xa_be_a64_sw_take_nil_quads/2, xa_be_a64_sw_split_pro/8, xa_be_a64_sw_pure_info/1, xa_be_a64_sw_in_fn_lbl_p/1, xa_be_a64_sw_br_info/1, xa_be_a64_sw_map_src/3, xa_be_a64_sw_subst_r6/4, xa_be_a64_sw_cs_reads_ok_r6/4, xa_be_a64_sw_pick_ren/2, xa_be_a64_sw_ren_restores/3, xa_be_a64_sw_prefix_cands/8, xa_be_a64_sw_parse_epi/5, xa_be_a64_sw_collect_epi_lbls/2, xa_be_a64_sw_parse_exit_body/4, xa_be_a64_sw_scratch_dead_bl_p/3, xa_be_a64_sw_lbl_scratch_dead_p/3, xa_be_a64_sw_parse_split_exit/5, xa_be_a64_sw_collect_all_exits/3, xa_be_a64_sw_parse_exit2/7, xa_be_a64_sw_collect_exit2s/4, xa_be_a64_sw_parse_inv_split/7, xa_be_a64_sw_scan_exits/12, xa_be_a64_sw_srcs_unclob_r6/5, xa_be_a64_sw_exit_ren_restores/4, xa_be_a64_sw_ren_del_dst/3, xa_be_a64_sw_subst_body_r6/7, xa_be_a64_sw_build_direct_stub/5, xa_be_a64_sw_build_flat_steps/5, xa_be_a64_sw_build_steps/5, xa_be_a64_sw_build_stub_r6/6, xa_be_a64_sw_scratch_dead_p/3, xa_be_a64_sw_scan_prefix_r6/15, xa_be_a64_sw_emit_flat_steps/4, xa_be_a64_sw_emit_steps/6, xa_be_a64_sw_retarget_br/2, xa_be_a64_neon_w256_fn/1, xa_be_a64_neon_f32_quiet_fn/1, xa_be_a64_zero_arg_trap_p/1, xa_be_a64_dedup_trap_stubs/1]).
+-export([xa_be_a64_ins_fp_min_off/3, xa_be_a64_ins_fp_below_p/2, xa_be_a64_ir_min_fp_off/3, xa_be_a64_patch_prologue_sub_sp/5, xa_be_a64_trim_frame/2, xa_be_a64_call_use_put/3, xa_be_a64_count_gpr_args_fast/3, xa_be_a64_args_gpr_mask/2, xa_be_a64_dss_scan/5, xa_be_a64_dss_any_dead_p/2, xa_be_a64_dss_filter/5, xa_be_a64_dead_slot_stores/4, xa_be_a64_rcs_build_saved/4, xa_be_a64_rcs_known_op_p/1, xa_be_a64_rcs_check/3, xa_be_a64_rcs_mask_sr/3, xa_be_a64_rcs_split_blks_ex/12, xa_be_a64_rcs_blk_live_out/8, xa_be_a64_rcs_live_sweep/6, xa_be_a64_rcs_live_solve/6, xa_be_a64_rcs_ban_entry_live/3, xa_be_a64_rcs_upd_interf/7, xa_be_a64_rcs_interf_blk/5, xa_be_a64_rcs_interf_blks/7, xa_be_a64_rcs_pick_free/2, xa_be_a64_rcs_assign/5, xa_be_a64_rcs_subst_ins/2, xa_be_a64_rcs_rewrite/4, xa_be_a64_rcs_uses_fp_sp_lr_p/1, xa_be_a64_rcs_skip_subsp/1, xa_be_a64_rcs_can_strip_frame_p/2, xa_be_a64_rcs_strip_frame/3, xa_be_a64_tc_ovf_leaf_fwd/1, xa_be_a64_strip_sv_nomv/2, xa_air_fn_no_sv_clear_p/1, xa_be_x64_strip_sv_nomv/2, xa_air_ipa_mark_sv_nomv/1, xa_be_a64_remap_callee_saved_ex/6, xa_be_a64_sw_nil_quad_p/1, xa_be_a64_sw_x16_pro_store_p/1, xa_be_a64_sw_take_nil_quads/2, xa_be_a64_sw_split_pro/8, xa_be_a64_sw_pure_info/1, xa_be_a64_sw_in_fn_lbl_p/1, xa_be_a64_sw_br_info/1, xa_be_a64_sw_map_src/3, xa_be_a64_sw_subst_r6/4, xa_be_a64_sw_cs_reads_ok_r6/4, xa_be_a64_sw_pick_ren/2, xa_be_a64_sw_ren_restores/3, xa_be_a64_sw_prefix_cands/8, xa_be_a64_sw_parse_epi/5, xa_be_a64_sw_collect_epi_lbls/2, xa_be_a64_sw_parse_exit_body/4, xa_be_a64_sw_scratch_dead_bl_p/3, xa_be_a64_sw_lbl_scratch_dead_p/3, xa_be_a64_sw_parse_split_exit/5, xa_be_a64_sw_collect_all_exits/3, xa_be_a64_sw_parse_exit2/7, xa_be_a64_sw_collect_exit2s/4, xa_be_a64_sw_parse_inv_split/7, xa_be_a64_sw_scan_exits/12, xa_be_a64_sw_srcs_unclob_r6/5, xa_be_a64_sw_exit_ren_restores/4, xa_be_a64_sw_ren_del_dst/3, xa_be_a64_sw_subst_body_r6/7, xa_be_a64_sw_build_direct_stub/5, xa_be_a64_sw_build_flat_steps/5, xa_be_a64_sw_build_steps/5, xa_be_a64_sw_build_stub_r6/6, xa_be_a64_sw_scratch_dead_p/3, xa_be_a64_sw_scan_prefix_r6/15, xa_be_a64_sw_emit_flat_steps/4, xa_be_a64_sw_emit_steps/6, xa_be_a64_sw_retarget_br/2, xa_be_a64_neon_w256_fn/1, xa_be_a64_neon_f32_quiet_fn/1, xa_be_a64_zero_arg_trap_p/1, xa_be_a64_dedup_trap_stubs/1]).
 
-%% Check whether an AArch64 IR instruction accesses frame-pointer (`x29`) offsets below `limit` (or computes dynamic `x29` offsets).
-xa_be_a64_ins_fp_below_p(Ins, Limit) ->
+%% Track the lowest negative `[x29, #off]` offset referenced by `ins` (starting from `cur <= limit0`),
+%% returning `'bail` if `ins` computes an address below `limit0` (`sub-i`/`sub-i12`), has a non-numeric `x29` disp,
+%% or uses dynamic/extended `x29` offsets.
+xa_be_a64_ins_fp_min_off(Ins, Cur, Limit0) ->
     case (not (is_list(Ins) andalso Ins =/= [])) of
-        true -> nil;
+        true -> Cur;
         false ->
             Op = al_car(Ins),
             case ((Op =:= 'ldur-x') orelse
@@ -27,12 +29,15 @@ xa_be_a64_ins_fp_below_p(Ins, Limit) ->
                 (Op =:= 'stur-q')) of
                 true -> case (al_nth(2, Ins) =:= 29) of
                     true ->
-                        case al_truthy(xa_be_a64_chk_fx_p(al_nth(3, Ins))) of
-                            true ->
-                                (al_nth(3, Ins) < Limit);
-                            false -> nil
+                        D = al_nth(3, Ins),
+                        case (not al_truthy(xa_be_a64_chk_fx_p(D))) of
+                            true -> bail;
+                            false -> case (D < Cur) of
+                                true -> D;
+                                false -> Cur
+                            end
                         end;
-                    false -> nil
+                    false -> Cur
                 end;
                 false -> case ((Op =:= 'stp-off') orelse
                     (Op =:= 'ldp-off') orelse
@@ -40,37 +45,50 @@ xa_be_a64_ins_fp_below_p(Ins, Limit) ->
                     (Op =:= 'ldp-d-off')) of
                     true -> case (al_nth(3, Ins) =:= 29) of
                         true ->
-                            case al_truthy(xa_be_a64_chk_fx_p(al_nth(4, Ins))) of
-                                true ->
-                                    (al_wrap((al_nth(4, Ins) * 8)) < Limit);
-                                false -> nil
+                            D_1 = al_nth(4, Ins),
+                            case (not al_truthy(xa_be_a64_chk_fx_p(D_1))) of
+                                true -> bail;
+                                false -> case (al_wrap((D_1 * 8)) < Cur) of
+                                    true -> al_wrap((D_1 * 8));
+                                    false -> Cur
+                                end
                             end;
-                        false -> nil
+                        false -> Cur
                     end;
                     false -> case ((Op =:= 'stp-q-off') orelse (Op =:= 'ldp-q-off')) of
                         true -> case (al_nth(3, Ins) =:= 29) of
                             true ->
-                                case al_truthy(xa_be_a64_chk_fx_p(al_nth(4, Ins))) of
-                                    true ->
-                                        (al_wrap((al_nth(4, Ins) * 16)) < Limit);
-                                    false -> nil
+                                D_2 = al_nth(4, Ins),
+                                case (not al_truthy(xa_be_a64_chk_fx_p(D_2))) of
+                                    true -> bail;
+                                    false -> case (al_wrap((D_2 * 16)) < Cur) of
+                                        true -> al_wrap((D_2 * 16));
+                                        false -> Cur
+                                    end
                                 end;
-                            false -> nil
+                            false -> Cur
                         end;
-                        false -> case (Op =:= 'sub-i') of
+                        false -> case ((Op =:= 'sub-i') orelse (Op =:= 'subs-i')) of
                             true -> case (al_nth(2, Ins) =:= 29) of
                                 true ->
-                                    case al_truthy(xa_be_a64_chk_fx_p(al_nth(3, Ins))) of
-                                        true ->
-                                            (al_wrap((0 - al_nth(3, Ins))) < Limit);
-                                        false -> nil
+                                    case (al_truthy(xa_be_a64_chk_fx_p(al_nth(3, Ins))) andalso
+                                        (al_wrap((0 - al_nth(3, Ins))) >= Limit0)) of
+                                        true -> Cur;
+                                        false -> bail
                                     end;
-                                false -> nil
+                                false -> Cur
                             end;
-                            false -> case (Op =:= 'sub-i12') of
-                                true -> (al_nth(2, Ins) =:= 29);
+                            false -> case ((Op =:= 'sub-i12') orelse (Op =:= 'subs-i12')) of
+                                true -> case (al_nth(2, Ins) =:= 29) of
+                                    true -> bail;
+                                    false -> Cur
+                                end;
                                 false -> case ((Op =:= 'sub-r') orelse
                                     (Op =:= 'add-r') orelse
+                                    (Op =:= 'adds-r') orelse
+                                    (Op =:= 'subs-r') orelse
+                                    (Op =:= 'add-ext') orelse
+                                    (Op =:= 'sub-ext') orelse
                                     (Op =:= 'add-r-lsl') orelse
                                     (Op =:= 'add-r-lsr') orelse
                                     (Op =:= 'add-r-asr') orelse
@@ -94,8 +112,11 @@ xa_be_a64_ins_fp_below_p(Ins, Limit) ->
                                     (Op =:= 'str-rd') orelse
                                     (Op =:= 'str-rs') orelse
                                     (Op =:= 'str-rq')) of
-                                    true -> ((al_nth(2, Ins) =:= 29) orelse (al_nth(3, Ins) =:= 29));
-                                    false -> nil
+                                    true -> case ((al_nth(2, Ins) =:= 29) orelse (al_nth(3, Ins) =:= 29)) of
+                                        true -> bail;
+                                        false -> Cur
+                                    end;
+                                    false -> Cur
                                 end
                             end
                         end
@@ -104,14 +125,21 @@ xa_be_a64_ins_fp_below_p(Ins, Limit) ->
             end
     end.
 
-%% Return true if any instruction in an AArch64 IR list accesses frame-pointer (`x29`) offsets below `limit`.
-xa_be_a64_ir_uses_fp_below_p(Ir, Limit) ->
+%% Check whether an AArch64 IR instruction accesses frame-pointer (`x29`) offsets below `limit` (or computes dynamic/unknown `x29` offsets).
+xa_be_a64_ins_fp_below_p(Ins, Limit) ->
+    R = xa_be_a64_ins_fp_min_off(Ins, Limit, Limit),
+    ((R =:= bail) orelse (R < Limit)).
+
+%% Single-pass O(n) scan returning the lowest `[x29, #off]` offset referenced in `ir` (capped at `cur`), or `'bail`.
+xa_be_a64_ir_min_fp_off(Ir, Cur, Limit0) ->
     case (Ir =:= nil orelse Ir =:= []) of
-        true -> nil;
-        false -> case al_truthy(xa_be_a64_ins_fp_below_p(al_car(Ir), Limit)) of
-            true -> true;
-            false -> xa_be_a64_ir_uses_fp_below_p(al_cdr(Ir), Limit)
-        end
+        true -> Cur;
+        false ->
+            Nx = xa_be_a64_ins_fp_min_off(al_car(Ir), Cur, Limit0),
+            case (Nx =:= bail) of
+                true -> bail;
+                false -> xa_be_a64_ir_min_fp_off(al_cdr(Ir), Nx, Limit0)
+            end
     end.
 
 %% Rewrite (or drop when 0) the prologue `sub sp, sp, old-tot` instruction before the first body block label.
@@ -147,7 +175,8 @@ xa_be_a64_patch_prologue_sub_sp(Xs, OldTot, NewTot, SeenFp, Acc) ->
             end
     end.
 
-%% Shrink a framed function's prologue `sub sp` when scratch slots below `pos-after-prof` were never referenced.
+%% Shrink a framed function's prologue `sub sp` to the deepest referenced scratch slot (trims unused `tmp0..tmp3`
+%% regions individually by 16/32/48/64 B in one O(n) pass when `alloca` and Tier-2 outgoing args are absent).
 xa_be_a64_trim_frame(IrList, Fr) ->
     PosProf = xa_be_a64_fr_pos_after_prof(Fr),
     OldTot = xa_be_a64_fr_tot_below(Fr),
@@ -158,12 +187,16 @@ xa_be_a64_trim_frame(IrList, Fr) ->
         (OldTot > 4095)) of
         true -> IrList;
         false ->
-            NewTot = xa_be_a64_align_up(PosProf, 16),
-            case ((NewTot >= 16) andalso
-                (NewTot < OldTot) andalso
-                (not al_truthy(xa_be_a64_ir_uses_fp_below_p(IrList, al_wrap((0 - PosProf)))))) of
-                true -> xa_be_a64_patch_prologue_sub_sp(IrList, OldTot, NewTot, nil, nil);
-                false -> IrList
+            Limit0 = al_wrap((0 - PosProf)),
+            MinOff = xa_be_a64_ir_min_fp_off(IrList, Limit0, Limit0),
+            case (MinOff =:= bail) of
+                true -> IrList;
+                false ->
+                    NewTot = xa_be_a64_align_up(al_wrap((0 - MinOff)), 16),
+                    case ((NewTot >= 16) andalso (NewTot < OldTot)) of
+                        true -> xa_be_a64_patch_prologue_sub_sp(IrList, OldTot, NewTot, nil, nil);
+                        false -> IrList
+                    end
             end
     end.
 
