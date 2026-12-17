@@ -733,15 +733,19 @@
              (and (or (ast/err-expr? last0) w)
                   (parse-sof-core-prog-cond? (cdr clauses) prog-pat prot (or seen w)))))))))
 
-;; Universal match helper for parse-sof-core-prog-guard-ok?: every arm must return Err or pass the guard.
+;; Universal match helper for parse-sof-core-prog-guard-ok?: every reachable arm must return Err or pass the guard,
+;; stopping at irrefutable wildcard/var arms so dead trailing arms cannot supply the witness.
 (def- parse-sof-core-prog-match? ((arms (list any)) (prog-pat any) (prot (list str)) (seen bool)) -> bool
   (if (null arms)
     seen
     (let* ((arm (car arms)) (p0 (if (pairp arm) (car arm) nil))
            (b0 (if (pairp arm) (cdr arm) nil)) (last0 (ast/last-elem b0))
-           (w (and (not (ast/pat-shadows-prot? p0 prot)) (parse-sof-core-prog-seq? b0 prog-pat prot))))
-      (and (or (ast/err-expr? last0) w)
-           (parse-sof-core-prog-match? (cdr arms) prog-pat prot (or seen w))))))
+           (w (and (not (ast/pat-shadows-prot? p0 prot)) (parse-sof-core-prog-seq? b0 prog-pat prot)))
+           (irref (or (equal p0 "_") (ident-var? p0))))
+      (if irref
+        (and (or (ast/err-expr? last0) w) (or seen w))
+        (and (or (ast/err-expr? last0) w)
+             (parse-sof-core-prog-match? (cdr arms) prog-pat prot (or seen w)))))))
 
 ;; Verifies Wave 13 P20..P21 production call sites via S-expression AST dominance & exact-argument checks.
 (def- check-w13-caller-links ((jp-src str) (jt-src str) (mt-src str) (vp8-src str)) -> (list str)
