@@ -1,12 +1,10 @@
 ;;; ============================================================================
 ;;; 2b. Shared GVN & Late AIR-L CFG Optimization
 ;;; ============================================================================
-
 ;; Fast-path predicate for common pure/read-only AIR-H and AIR-L ops that never act as GVN memory/GC barriers
 ;; when carrying no attribute overrides, dispatching by 1st and 3rd character to avoid xa-air-op-info scans.
 (def xa-air-opt-gvn-nonbarrier-fast-p (op)
   (xa-set-has op " h.const h.car h.cdr h.eq h.fx.add h.fx.sub h.fx.mul h.fx.and h.fx.or h.fx.xor h.fx.shl h.fx.shr h.fx.eq h.fx.lt h.fx.gt h.fx.le h.fx.ge h.is h.null? h.refine h.str.len h.str.byte h.vec.len h.vec.ref l.add l.and l.add.ovf l.eq l.fix.word l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.ffloor l.fceil l.ftrunc l.fma l.fmsub l.fcmp l.fmin l.fmax l.gt l.ge l.load l.loadx l.load.imm l.lt l.le l.mul l.mul.ovf l.ne l.neg l.not l.or l.sub l.sub.ovf l.shl l.shr l.sar l.select l.sext l.tag l.tc.load l.ult l.ule l.ugt l.uge l.val.bits l.xor l.zext "))
-
 ;; Reuse is bounded by calls, allocation, mutation, synchronization and GC. In particular,
 ;; raw l.val.bits (and raw loads from heap memory) must not be kept live across a safepoint.
 (def xa-air-opt-gvn-barrier-p (op attrs)
@@ -19,19 +17,16 @@
           (not (fx= (fxand (nth 5 info) 193) 0))
           (equal op "l.gc.check") (equal op "h.case")
           (xa-air-opt-gvn-special-attrs-p attrs)))))
-
 ;; Explicit effects, reuse, or safepoints must not be discarded or crossed by GVN.
 (def xa-air-opt-gvn-special-attrs-p (attrs)
   (cond
     ((not (pairp attrs)) nil)
     ((xa-air-opt-gvn-special-key-p (car attrs)) t)
     (t (xa-air-opt-gvn-special-attrs-p (cdr attrs)))))
-
 ;; Tests one attribute entry (an atom, or a list headed by its key) against eff/effects/safepoint/reuse.
 (def- xa-air-opt-gvn-special-key-p (it)
   (let ((k (str (if (pairp it) (car it) it))))
     (or (equal k "eff") (equal k "effects") (equal k "safepoint") (equal k "reuse"))))
-
 ;; Tests whether an attribute or fact list has an entry keyed `key` (an atom, or a list headed by it), matching
 ;; xa-air-v-has-tag-p without printing list entries.
 (def xa-air-opt-tags-has-p (items key)
@@ -40,7 +35,6 @@
     (let* ((it (car items))
            (h (if (pairp it) (car it) it)))
       (if (equal (if (stringp h) h (str h)) key) t (xa-air-opt-tags-has-p (cdr items) key)))))
-
 ;; True for AIR-H numeric comparison opcodes that are total, NaN-free, and trap-free when both operands carry fix facts.
 (def- xa-air-opt-h-fix2-cmp-p (op)
   (if (or (fx< (len op) 4) (not (fx= (char-code-at op 0) 104)))
@@ -97,53 +91,62 @@
           (c2 (char-code-at op 2)))
       (if hi
         (and (fx= c0 104)
-             (cond
-               ((fx= c2 99) (or (equal op "h.car") (equal op "h.cdr")))
-               ((fx= c2 102) (or (equal op "h.fx.lt") (equal op "h.fx.le") (equal op "h.fx.gt")
-                                 (equal op "h.fx.ge") (equal op "h.fx.eq")))
-               ((fx= c2 103) (or (equal op "h.gt") (equal op "h.ge")))
-               ((fx= c2 105) (equal op "h.is"))
-               ((fx= c2 108) (or (equal op "h.lt") (equal op "h.le")))
-               ((fx= c2 110) (or (equal op "h.null?") (equal op "h.num.eq")))
-               ((fx= c2 115) (or (equal op "h.str.len") (equal op "h.str.byte")))
-               ((fx= c2 118) (equal op "h.vec.len"))
-               (t nil)))
+             (case c2
+               (99 (or (equal op "h.car") (equal op "h.cdr")))
+               (102 (or (equal op "h.fx.lt") (equal op "h.fx.le") (equal op "h.fx.gt")
+                        (equal op "h.fx.ge") (equal op "h.fx.eq")))
+               (103 (or (equal op "h.gt") (equal op "h.ge")))
+               (105 (equal op "h.is"))
+               (108 (or (equal op "h.lt") (equal op "h.le")))
+               (110 (or (equal op "h.null?") (equal op "h.num.eq")))
+               (115 (or (equal op "h.str.len") (equal op "h.str.byte")))
+               (118 (equal op "h.vec.len"))
+               (else nil)))
         (and (fx= c0 108)
-             (or (cond
-                   ((fx= c2 97) (equal op "l.and"))
-                   ((fx= c2 101) (equal op "l.eq"))
-                   ((fx= c2 102) (equal op "l.fix.word"))
-                   ((fx= c2 103) (or (equal op "l.gt") (equal op "l.ge")))
-                   ((fx= c2 105) (equal op "l.i64.to.ptr"))
-                   ((fx= c2 108) (or (equal op "l.load.imm") (equal op "l.load") (equal op "l.lt") (equal op "l.le")))
-                   ((fx= c2 110) (equal op "l.ne"))
-                   ((fx= c2 117) (or (equal op "l.ult") (equal op "l.ule") (equal op "l.ugt") (equal op "l.uge")))
-                   ((fx= c2 118) (equal op "l.val.bits"))
-                   (t nil))
-                 (xa-air-opt-gvn-arith-op-p op)))))))
+             (case c2
+               (97 (or (equal op "l.add") (equal op "l.and")))
+               (98 (equal op "l.bitcast"))
+               (99 (or (equal op "l.cvt.f64.i64") (equal op "l.cvt.i64.f64")))
+               (101 (equal op "l.eq"))
+               (102 (or (equal op "l.fix.word") (equal op "l.fadd") (equal op "l.fmul") (equal op "l.fsub")
+                        (equal op "l.fdiv") (equal op "l.fsqrt") (equal op "l.ffloor") (equal op "l.fceil")
+                        (equal op "l.ftrunc") (equal op "l.fma") (equal op "l.fmsub") (equal op "l.fmin") (equal op "l.fmax")))
+               (103 (or (equal op "l.gt") (equal op "l.ge")))
+               (105 (equal op "l.i64.to.ptr"))
+               (108 (or (equal op "l.load.imm") (equal op "l.load") (equal op "l.lt") (equal op "l.le")))
+               (109 (or (equal op "l.mul") (equal op "l.mulh")))
+               (110 (or (equal op "l.ne") (equal op "l.neg") (equal op "l.not")))
+               (111 (equal op "l.or"))
+               (115 (or (equal op "l.sar") (equal op "l.shl") (equal op "l.shr") (equal op "l.sub") (equal op "l.sext")))
+               (116 (equal op "l.trunc"))
+               (117 (or (equal op "l.ult") (equal op "l.ule") (equal op "l.ugt") (equal op "l.uge") (equal op "l.umulh")))
+               (118 (equal op "l.val.bits"))
+               (120 (equal op "l.xor"))
+               (122 (equal op "l.zext"))
+               (else nil)))))))
 
 ;; Total, effect-free and trap-free AIR-L arithmetic, bitwise, shift, width-change, bitcast and float opcodes that
 ;; GVN keys by opcode and operands (xa-air-opt-gvn-arith-key): equal operands give equal results, so a dominating
 ;; computation can replace a recomputation (float ops included: IEEE results are deterministic for fixed operands).
 (def- xa-air-opt-gvn-arith-op-p (op)
   (let ((c2 (if (fx< (len op) 4) 0 (char-code-at op 2))))
-    (cond
-      ((fx= c2 97) (or (equal op "l.add") (equal op "l.and")))
-      ((fx= c2 98) (equal op "l.bitcast"))
-      ((fx= c2 99) (or (equal op "l.cvt.f64.i64") (equal op "l.cvt.i64.f64")))
-      ((fx= c2 102) (or (equal op "l.fadd") (equal op "l.fmul") (equal op "l.fsub") (equal op "l.fdiv")
-                        (equal op "l.fsqrt") (equal op "l.ffloor") (equal op "l.fceil") (equal op "l.ftrunc") (equal op "l.fma") (equal op "l.fmsub") (equal op "l.fmin")
-                        (equal op "l.fmax")))
-      ((fx= c2 109) (or (equal op "l.mul") (equal op "l.mulh")))
-      ((fx= c2 110) (or (equal op "l.neg") (equal op "l.not")))
-      ((fx= c2 111) (equal op "l.or"))
-      ((fx= c2 115) (or (equal op "l.sar") (equal op "l.shl") (equal op "l.shr") (equal op "l.sub")
-                        (equal op "l.sext")))
-      ((fx= c2 116) (equal op "l.trunc"))
-      ((fx= c2 117) (equal op "l.umulh"))
-      ((fx= c2 120) (equal op "l.xor"))
-      ((fx= c2 122) (equal op "l.zext"))
-      (t nil))))
+    (case c2
+      (97 (or (equal op "l.add") (equal op "l.and")))
+      (98 (equal op "l.bitcast"))
+      (99 (or (equal op "l.cvt.f64.i64") (equal op "l.cvt.i64.f64")))
+      (102 (or (equal op "l.fadd") (equal op "l.fmul") (equal op "l.fsub") (equal op "l.fdiv")
+               (equal op "l.fsqrt") (equal op "l.ffloor") (equal op "l.fceil") (equal op "l.ftrunc") (equal op "l.fma") (equal op "l.fmsub") (equal op "l.fmin")
+               (equal op "l.fmax")))
+      (109 (or (equal op "l.mul") (equal op "l.mulh")))
+      (110 (or (equal op "l.neg") (equal op "l.not")))
+      (111 (equal op "l.or"))
+      (115 (or (equal op "l.sar") (equal op "l.shl") (equal op "l.shr") (equal op "l.sub")
+               (equal op "l.sext")))
+      (116 (equal op "l.trunc"))
+      (117 (equal op "l.umulh"))
+      (120 (equal op "l.xor"))
+      (122 (equal op "l.zext"))
+      (else nil))))
 
 ;; Key fragment of one operand of a GVN arithmetic op: `v<len>:<name>` for a variable, `i<n>;` for an integer,
 ;; `f<text>;` for a float immediate and `t<type>;` for a scalar type operand; nil for any other operand (no key).
@@ -413,32 +416,27 @@
     (list (if chg (xa-air-list-to-vec (reverse acc)) insts) av subst tests chg vctx lb1)
     (let* ((orig (vec-ref insts i))
            (ins (if (fx= (map-len subst) 0) orig (xa-air-opt-subst-inst orig subst)))
-           (iv (vecp ins))
-           (op0 (if iv (vec-ref ins 2) (nth 2 ins)))
+           (op0 (vec-ref ins 2))
            (op (if (stringp op0) op0 (str op0)))
            (sb-load (and (not hi) (equal op "l.tc.load")))
            (eligible (or sb-load (xa-air-opt-gvn-op-p op hi)))
-           (dsts (if eligible (if iv (vec-ref ins 1) (nth 1 ins)) nil))
+           (dsts (if eligible (vec-ref ins 1) nil))
            (one (and (pairp dsts) (null (cdr dsts))))
            (vctx1
              (if (and (not (null vctx))
                       (let ((n (len op)))
                         (or (and (fx= n 10) (fx= (char-code-at op 2) 118)) (and (fx= n 8) (fx= (char-code-at op 2) 114))
                             (and (fx= n 5) (fx= (char-code-at op 2) 97) (fx= (char-code-at op 3) 110) (fx> (map-len (nth 1 vctx)) 0)))))
-               (let ((ds
-                       (cond
-                         (eligible dsts)
-                         (iv (vec-ref ins 1))
-                         (t (nth 1 ins)))))
+               (let ((ds (if eligible dsts (vec-ref ins 1))))
                  (if (and (pairp ds) (null (cdr ds)))
-                   (xa-air-opt-gvn-track-vdef op (if iv (vec-ref ins 3) (nth 3 ins)) (car (car ds)) (if iv (vec-ref ins 4) (nth 4 ins)) valtbl vctx)
+                   (xa-air-opt-gvn-track-vdef op (vec-ref ins 3) (car (car ds)) (vec-ref ins 4) valtbl vctx)
                    vctx))
                vctx))
            (av-m (vec-ref av 0))
            (av-nonempty (fx> (map-len av-m) 0))
-           (facts (if one (if iv (vec-ref ins 4) (nth 4 ins)) nil))
-           (attrs (if (or one av-nonempty) (if iv (vec-ref ins 6) (nth 6 ins)) nil))
-           (iargs (if one (if iv (vec-ref ins 3) (nth 3 ins)) nil))
+           (facts (if one (vec-ref ins 4) nil))
+           (attrs (if (or one av-nonempty) (vec-ref ins 6) nil))
+           (iargs (if one (vec-ref ins 3) nil))
            (key0 (if (and one (or (null facts) (not (or (xa-air-opt-tags-has-p facts "unique") (xa-air-opt-tags-has-p facts "young"))))
                           (or (null attrs) (not (xa-air-opt-gvn-special-attrs-p attrs))))
                    (cond
