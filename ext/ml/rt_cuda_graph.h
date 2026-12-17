@@ -5,6 +5,13 @@
 
 #include "rt_common.h"
 
+/* Forward declarations: RtDmaCap CUDA Graph lifecycle & poison hooks (rt_dist_shm_dma.h). */
+static void rt_dma_cap_graph_release(int slot);
+static bool rt_dma_cap_graph_validate(RtState *st, int slot, char *errcode, char *errbuf, size_t errsz);
+static bool rt_dma_cap_graph_wait_ev(RtState *st, int slot, CUstream stream, char *errcode, char *errbuf, size_t errsz);
+static bool rt_dma_cap_graph_post_launch(RtState *st, int slot, CUstream stream, char *errcode, char *errbuf, size_t errsz);
+static bool rt_dma_cap_check_poison(RtState *st, int pg_id_or_all, char *errcode, char *errbuf, size_t errsz);
+
 /* Unified CUDA Graph lifecycle: combines monotonic non-reusable graph IDs and
  * live-handle validation (#168) with S7 capture-time ownership tracking,
  * deferred external-input frees, relaxed-mode capture allocations, and ordered
@@ -335,6 +342,7 @@ static bool rt_cgraph_discard(RtState *st, int gid) {
         }
     }
     rt_dist_graph_release(st, gid);
+    rt_dma_cap_graph_release(gid);
     rt_cgraph_release_pinned_pool(st, gid);
     free(cg->owned);
     cg->owned = NULL;
@@ -527,6 +535,7 @@ static bool rt_cgraph_begin_decl(RtState *st, int pg_id, char *errcode, char *er
                               "CUDA sync before graph capture failed");
     }
     rt_dist_graph_release(st, slot);
+    rt_dma_cap_graph_release(slot);
     rt_dist_graph_clear_pending();
     /* CR9-W1: a capture cannot load a module. When the CAST kernels are off or missing, preload the half
      * module of the legacy CAST fallback now (non-fatal: a later load inside the capture fails closed). */
@@ -756,10 +765,19 @@ static bool rt_cgraph_run(RtState *st, int id, bool do_sync, int repeat, bool pr
         local_ok = rt_cgraph_fail(local_ec, local_eb, sizeof(local_eb),
                                   "ERR_STALE_HANDLE", "CUDA Graph capture handles must remain live");
     }
+    if (local_ok) {
+        local_ok = rt_dma_cap_graph_validate(st, slot, local_ec, local_eb, sizeof(local_eb));
+    }
     if (is_dist) {
-        return rt_dist_graph_run(st, slot, repeat, profile,
-                                 local_ok ? NULL : local_ec, local_ok ? NULL : local_eb,
-                                 errcode, errbuf, errsz);
+        if (local_ok) {
+            local_ok = rt_dma_cap_graph_wait_ev(st, slot, st->cu.stream, local_ec, local_eb, sizeof(local_eb));
+        }
+        bool ok = rt_dist_graph_run(st, slot, repeat, profile,
+                                    local_ok ? NULL : local_ec, local_ok ? NULL : local_eb,
+                                    errcode, errbuf, errsz);
+        if (ok && !rt_dma_cap_graph_post_launch(st, slot, st->cu.stream, errcode, errbuf, errsz)) return false;
+        if (ok && !rt_dma_cap_check_poison(st, -1, errcode, errbuf, errsz)) return false;
+        return ok;
     }
     if (!local_ok) {
         return rt_cgraph_fail(errcode, errbuf, errsz, local_ec, local_eb);
@@ -782,10 +800,11 @@ static bool rt_cgraph_run(RtState *st, int id, bool do_sync, int repeat, bool pr
     }
 
     if (do_sync) st->last_batch_ms = 0.0;
-    bool use_ev = do_sync && profile && st->cu.has_batch_events && st->cu.cuEventRecord && st->cu.cuEventElapsedTime &&
-                  st->cu.cuEventRecord(st->cu.ev_start, st->cu.stream) == CUDA_SUCCESS;
     CUgraphExec exec = cg->exec;
     CUstream stream = st->cu.stream;
+    if (!rt_dma_cap_graph_wait_ev(st, slot, stream, errcode, errbuf, errsz)) return false;
+    bool use_ev = do_sync && profile && st->cu.has_batch_events && st->cu.cuEventRecord && st->cu.cuEventElapsedTime &&
+                  st->cu.cuEventRecord(st->cu.ev_start, stream) == CUDA_SUCCESS;
     CUresult (*launch)(CUgraphExec, CUstream) = st->cu.cuGraphLaunch;
     for (int it = 0; it < repeat; ++it) {
         CUresult r = launch(exec, stream);
@@ -801,11 +820,13 @@ static bool rt_cgraph_run(RtState *st, int id, bool do_sync, int repeat, bool pr
     st->cuda_launches += (uint64_t)repeat;
     if (eh_slot) eh_slot->rel_steps += cg->emb_hist_pushes * repeat;
     st->comp_any_slot_epoch = st->comp_epoch ? st->comp_epoch : 1u;
+    if (!rt_dma_cap_graph_post_launch(st, slot, stream, errcode, errbuf, errsz)) return false;
     if (do_sync) {
         if (use_ev) use_ev = st->cu.cuEventRecord(st->cu.ev_stop, stream) == CUDA_SUCCESS;
         if (rt_cuda_sync(st) != CUDA_SUCCESS) {
             return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_SESSION_POISONED", "CUDA sync after graph launch failed");
         }
+        if (!rt_dma_cap_check_poison(st, -1, errcode, errbuf, errsz)) return false;
         if (use_ev) {
             float ms = 0.0f;
             if (st->cu.cuEventElapsedTime(&ms, st->cu.ev_start, st->cu.ev_stop) == CUDA_SUCCESS) {
@@ -886,6 +907,7 @@ static void rt_cgraph_shutdown_all(RtState *st) {
         RtCudaGraph *cg = &st->cgraphs[g];
         if (!cg->in_use) continue;
         rt_dist_graph_release(st, g);
+        rt_dma_cap_graph_release(g);
         if (cg->exec && st->cu.cuGraphExecDestroy) (void)st->cu.cuGraphExecDestroy(cg->exec);
         for (int p = 0; p < cg->n_pinned_pool; ++p) {
             if (cg->pinned_pool[p].dev_ptr && st->cu.cuMemFree_v2) (void)st->cu.cuMemFree_v2(cg->pinned_pool[p].dev_ptr);
