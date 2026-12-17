@@ -1947,12 +1947,24 @@
 
 ;; True when every export in `exps` has zero heap-allocating params and entry-guards all 64-bit integer params as `i64`.
 (def- xa-be-wasm-exps-fix-p (exps fmap cm)
-  (if (null exps) t
-    (let* ((d (car exps)) (anm (str (xa-ffi-exp-alien-fn d))) (fn (get fmap anm)) (eps (xa-ffi-exp-params d)))
-      (if (or (null fn) (fx<= (xa-air-v-nblks (xa-air-fn-blocks fn)) 0)) nil
-        (let* ((blks (xa-air-fn-blocks fn)) (ep (xa-air-blk-params (xa-air-v-blk-at blks 0)))
-               (fps (if (null ep) (xa-air-fn-params fn) ep)) (need (xa-be-wasm-exp-wint-p eps))
-               (ok (if (not need) (map) (if (has cm anm) (get cm anm) (xa-be-wasm-fn-fix-walk blks (xa-air-fn-blkidx fn) 0 32 (map)))))
+  (if (null exps)
+    t
+    (let* ((d (car exps))
+           (anm (str (xa-ffi-exp-alien-fn d)))
+           (fn (get fmap anm))
+           (eps (xa-ffi-exp-params d)))
+      (if (or (null fn) (fx<= (xa-air-v-nblks (xa-air-fn-blocks fn)) 0))
+        nil
+        (let* ((blks (xa-air-fn-blocks fn))
+               (ep (xa-air-blk-params (xa-air-v-blk-at blks 0)))
+               (fps (if (null ep) (xa-air-fn-params fn) ep))
+               (need (xa-be-wasm-exp-wint-p eps))
+               (ok
+                 (cond
+                   ((not need) (map))
+                   ((has cm anm) (get cm anm))
+                   (t
+                    (xa-be-wasm-fn-fix-walk blks (xa-air-fn-blkidx fn) 0 32 (map)))))
                (cm1 (if (and need (not (has cm anm))) (put cm anm ok) cm)))
           (if (xa-be-wasm-exp-pfix-p eps fps ok) (xa-be-wasm-exps-fix-p (cdr exps) fmap cm1) nil))))))
 
@@ -1993,9 +2005,20 @@
       (list nil (xa-air-rt-lower-routines (xa-be-wasm-pick-own (map-keys (nth 5 fst)) fvis (nth 4 fst) (map) nil) td (nth 2 fst)) (map) (map) nil caps-in bclo-refs0 nil ctc-p)
       (xa-be-wasm-build-rt-general td cmod r6 own-base bclo-refs0 bclo-tbl caps-in ffi-fix-p mcu-p ctc-p emb-p (and lib-p (not mcu-p))))))
 
+;; Compact BigInt sub-quadratic redirects under `--wasm-compact`, `--wasm-embedded`, or `-Os`:
+;; explicitly trades asymptotic speed on huge BigInts (>= 96 limbs * / >= 256 limbs str / >= 4000 digits s2n) for
+;; ~3.6 KiB smaller Wasm code via semantically-identical quadratic fallbacks (standard `-O1`/`-O2` Wasm keeps all 3).
+(def- xa-be-wasm-diet-compact-bigint-routines ()
+  '((routine "rt_w1n_mul_kara_top" ((a val) (b val)) -> (val) (attrs noguard) (tailcall "rt_w1n_mul_big64" a b))
+    (routine "rt_w1n_fmt_big_dc" ((n val) (nl i64) (sign i64)) -> (val) (attrs noguard) (tailcall "rt_w1n_fmt_big_quad" n nl sign))
+    (routine "rt_w1n_s2n_dc" ((s val) (i0 i64) (e i64) (neg i64)) -> (val) (attrs noguard) (tailcall "rt_w1n_s2n_big_loop" s i0 e neg))))
+
 ;; General single-pass Wasm32 runtime builder when at least one portable runtime routine is reachable.
 (def- xa-be-wasm-build-rt-general (td cmod roots own-base bclo-refs0 bclo-tbl caps0 ffi-fix-p mcu-p ctc-p emb-p peak-p)
-  (let* ((wo (nth 8 td)) (compact-p (and (not (null wo)) (not (null (get wo "compact")))))
+  (let* ((wo (nth 8 td))
+         (compact-p (and (not (null wo)) (not (null (get wo "compact")))))
+         (big-diet-p (or compact-p emb-p (and (not (null cmod)) (xa-cmod-opt-size-p cmod))))
+         (own-base1 (if big-diet-p (xa-append-fast (xa-be-wasm-diet-compact-bigint-routines) own-base) own-base))
          (adapt-p (and emb-p (or (null wo) (null (get wo "gc-explicit")))))
          (max-b (if (or (null wo) (not (null (get wo "import-memory")))) 0 (let ((mp (get wo "max-pages"))) (fx* (if (null mp) (xa-be-wasm-max-pages) mp) 65536))))
          (forms (xa-air-rt-full-merged-forms-for-lazy td))
@@ -2004,7 +2027,7 @@
          (base-roots (xa-append-fast '("rt_sb_stack_err" "rt_wasm_sys_mmap" "rt_wasm_sys_munmap" "rt_wasm_sys_write" "rt_wasm_sys_read"
                                        "rt_wasm_sys_exit_group" "rt_wasm_sys_exit" "rt_wasm_sys_clock_gettime"
                                        "rt_wasm_bswap64" "rt_wasm_umulh" "rt_wasm_mulh") roots))
-         (fp (xa-be-wasm-rt-fixpoint 16 caps0 nil st0 rt-full-set own-base base-roots td bclo-tbl compact-p (xa-be-wasm-eb-collect-forms forms (map)) ffi-fix-p mcu-p ctc-p emb-p adapt-p peak-p max-b))
+         (fp (xa-be-wasm-rt-fixpoint 16 caps0 nil st0 rt-full-set own-base1 base-roots td bclo-tbl compact-p (xa-be-wasm-eb-collect-forms forms (map)) ffi-fix-p mcu-p ctc-p emb-p adapt-p peak-p max-b))
          (caps (nth 0 fp)) (vis (nth 1 fp))
          (st (nth 2 fp))
          (dr (xa-air-rt-split-mod-items forms nil nil))
