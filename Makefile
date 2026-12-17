@@ -888,6 +888,7 @@ test-mt: build/alien-compiler $(SELFTEST_COMPILER_DEP) build/alien build/alien-r
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 300 build/alien-run --lib-dir lib tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tests/multi_target/p12_wasm32_opt_w2_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tests/multi_target/wasm_embedded_example_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tests/multi_target/wasm32_strip_embedded_parity_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tests/multi_target/embedded_maturity_security_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tests/multi_target/freestanding_lib_and_air_opt_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 300 build/alien-run --lib-dir lib tests/multi_target/acr_lib_mobile_test.aln

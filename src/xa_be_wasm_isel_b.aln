@@ -1929,53 +1929,16 @@
            (k (cat (xa-be-wasm-kind-pfx nm (xa-be-wasm-nodbg-len rev-body 0)) nm)))
       (xa-be-wasm-rekey-nm (cdr es) nm-m (cons (cons k (cdr e)) acc)))))
 
-;; Partition hot-entries `es` into `(cons named unnamed)` using `nm-m`, keeping unnamed thunks for the contiguous tail.
+;; Partition hot-entries `es` into `(cons named unnamed)` using `nm-m`, preserving input ascending old-index order
+;; so unnamed closure thunks stay in ascending index order at the tail without a second sort.
 (def- xa-be-wasm-split-named (es nm-m named unnamed)
   (if (null es)
     (cons (reverse named) (reverse unnamed))
     (let* ((e (car es))
            (idx (car (cdr e))))
       (if (null (xa-be-wasm-debug-name (get nm-m idx)))
-        (xa-be-wasm-split-named (cdr es) nm-m named (cons (cons "" (cdr e)) unnamed))
+        (xa-be-wasm-split-named (cdr es) nm-m named (cons e unnamed))
         (xa-be-wasm-split-named (cdr es) nm-m (cons e named) unnamed)))))
-
-;; Order surviving functions for `--wasm-compact`: top `128 - nimp` hottest named callees in 1-byte ULEB128 indices,
-;; remaining named functions clustered by `(kind, name)` for Gzip LZ77 matches, and unnamed thunks at the tail.
-(def- xa-be-wasm-compact-order (fs nimp seen all-nms)
-  (let* ((cnts (xa-obj-wasm-pp-call-counts fs nimp seen (map)))
-         (sorted (xa-obj-wasm-pp-sort-hot (xa-obj-wasm-pp-hot-ents fs nimp seen cnts nil)))
-         (nm-m (xa-be-wasm-nm-map all-nms 0 (map)))
-         (part (xa-be-wasm-split-named sorted nm-m nil nil))
-         (sp (xa-obj-wasm-pp-split (car part) (fx- 128 nimp) nil))
-         (hot (car sp))
-         (cold (xa-be-wasm-nm-fold (xa-obj-elf-singletons (xa-be-wasm-rekey-nm (cdr sp) nm-m nil) nil)))
-         (thunks (xa-be-wasm-nm-fold (xa-obj-elf-singletons (cdr part) nil))))
-    (xa-append-fast hot (xa-append-fast cold thunks))))
-
-;; Compact Wasm32 shaker: places the top `128 - nimp` hottest named callees in 1-byte ULEB128 indices `nimp..127`,
-;; clusters remaining named functions by `(kind, name)` for Gzip LZ77 matches, and keeps unnamed thunks at the tail.
-(def xa-be-wasm-shake-compact (fs nimp roots all-nms)
-  (let* ((seen (xa-obj-wasm-pp-reach roots (xa-obj-wasm-pp-callmap fs nimp (map)) (map)))
-         (imp-m (xa-obj-wasm-pp-imp-map 0 nimp (map))))
-    (if (fx<= (fx+ nimp (map-len seen)) 128)
-      (let ((remap (xa-obj-wasm-pp-renum fs nimp nimp seen imp-m)))
-        (cons (xa-obj-wasm-pp-keep fs nimp seen remap nil) remap))
-      (let* ((ordered (xa-be-wasm-compact-order fs nimp seen all-nms))
-             (remap (xa-obj-wasm-pp-hot-renum ordered nimp imp-m)))
-        (cons (xa-obj-wasm-pp-hot-keep ordered remap nil) remap)))))
-
-;; Like `xa-be-wasm-shake-compact`, returning `(list funcs remap exact-dbg-rows lmaps)` so `-g` preserves exact Code bytes.
-(def xa-be-wasm-shake-compact-dbg (fs nimp roots all-nms)
-  (let* ((seen (xa-obj-wasm-pp-reach roots (xa-obj-wasm-pp-callmap fs nimp (map)) (map)))
-         (imp-m (xa-obj-wasm-pp-imp-map 0 nimp (map))))
-    (if (fx<= (fx+ nimp (map-len seen)) 128)
-      (let* ((remap (xa-obj-wasm-pp-renum fs nimp nimp seen imp-m))
-             (kr (xa-obj-wasm-pp-keep-dbg fs nimp seen remap nil nil nil)))
-        (list (nth 0 kr) remap (nth 1 kr) (nth 2 kr)))
-      (let* ((ordered (xa-be-wasm-compact-order fs nimp seen all-nms))
-             (remap (xa-obj-wasm-pp-hot-renum ordered nimp imp-m))
-             (kr (xa-obj-wasm-pp-hot-keep-dbg ordered remap nil nil nil)))
-        (list (nth 0 kr) remap (nth 1 kr) (nth 2 kr))))))
 
 ;; True when operand `opnd` is a non-heap-pointer immediate (`imm-i` within 61-bit fixnum range, or `imm-nil`/`imm-true`/`imm-bool`).
 ;; Rejects wide BigInt `imm-i` constants (which lower to heap BigInt objects via `xbig_*` and MUST stay GC-rooted).

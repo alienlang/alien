@@ -72,7 +72,7 @@
 ;; Initial extent of the non-moving host FFI exchange arena after static data (0 lazy under MCU/--wasm-embedded, 64 KiB compact, 4 MiB default).
 (def xa-be-wasm-ffi-size (mc)
   (cond
-    ((or (get mc "mcu-nogc") (xa-be-wasm-o mc "embedded")) 0)
+    ((or (get mc "mcu-nogc") (xa-be-wasm-embedded-p mc)) 0)
     ((xa-be-wasm-o mc "compact") 65536)
     (t 4194304)))
 
@@ -2256,6 +2256,9 @@
 ;; ("no-eh", "no-simd", "no-tail-call", "compact", "strip", "min-pages", "max-pages", "import-memory"); nil when unset.
 (def xa-be-wasm-o (mc k) (let ((o (get mc "wo"))) (if (null o) nil (get o k))))
 
+;; True when module context `mc` carries `--wasm-embedded` or its exact unstripped 5-flag preset.
+(def xa-be-wasm-embedded-p (mc) (xa-obj-wasm-embedded-wo-p (get mc "wo")))
+
 ;; Wrap a host helper body under the activation protocol of export-c wrappers: recover a trapped previous activation,
 ;; save the state into the six locals from sv, run the reversed fragment body (leaving a bt-typed value) inside try,
 ;; yield the reversed fragment dflt on the exit tag, and restore the state on every exit. Under --wasm-no-eh the body
@@ -2700,15 +2703,18 @@
               lmod)))
     (if shake-p (xa-be-wasm-shake-user-lmod l0 cmod top-fn fn-lbl-map lib-p exps) l0)))
 
-;; Dispatch Wasm32 function shaking, compact ordering, and `--wasm-compact --wasm-strip` 2-pass ICF.
+;; Dispatch Wasm32 function shaking, compact ordering, and `--wasm-compact` 2-pass ICF (with exact `-g` rows when `dbg` is set).
+;; Returns `(list funcs remap dbg-rows dbg-lmaps name-remap)` so `--wasm-strip` only omits the custom `"name"` section.
 (def- xa-be-wasm-shake-dispatch (fs nimp shk-roots exp-fidxs all-nms dbg mc)
   (cond
-    ((and (not (null dbg)) (xa-be-wasm-o mc "compact")) (xa-be-wasm-shake-compact-dbg fs nimp shk-roots all-nms))
-    ((not (null dbg)) (xa-obj-wasm-pp-shake-dbg fs nimp shk-roots))
-    ((and (xa-be-wasm-o mc "compact") (xa-be-wasm-o mc "strip"))
-     (xa-be-wasm-shake-compact-icf fs nimp shk-roots exp-fidxs all-nms))
-    ((xa-be-wasm-o mc "compact") (xa-be-wasm-shake-compact fs nimp shk-roots all-nms))
-    (t (xa-obj-wasm-pp-shake fs nimp shk-roots))))
+    ((xa-be-wasm-o mc "compact")
+     (xa-be-wasm-shake-compact-icf fs nimp shk-roots exp-fidxs all-nms (not (null dbg))))
+    ((not (null dbg))
+     (let ((r (xa-obj-wasm-pp-shake-dbg fs nimp shk-roots)))
+       (list (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) (nth 1 r))))
+    (t
+     (let ((r (xa-obj-wasm-pp-shake fs nimp shk-roots)))
+       (list (car r) (cdr r) nil nil (cdr r))))))
 
 ;; Shake unreferenced globals when `shake-p` is set, unless DWARF debug rows need stable >128-global ULEB widths.
 (def- xa-be-wasm-shake-globals (memlim ffi-base ffi-limit mc funcs exports dbg shake-p)
@@ -2847,10 +2853,8 @@
          (shk-roots (xa-append-fast tslots root-fidxs))
          (all-nms (xa-append-fast (xa-be-wasm-import-names imports nil) (nth 2 fin)))
          (shk (xa-be-wasm-shake-dispatch (nth 0 fin) nimp shk-roots exp-fidxs all-nms dbg mc6))
-         (shk-fns (car shk))
-         (remap (if (null dbg) (cdr shk) (nth 1 shk)))
-         (dbg-rows (if (null dbg) nil (nth 2 shk)))
-         (dbg-lmaps (if (null dbg) nil (nth 3 shk)))
+         (shk-fns (nth 0 shk)) (remap (nth 1 shk))
+         (dbg-rows (nth 2 shk)) (dbg-lmaps (nth 3 shk)) (name-remap (nth 4 shk))
          (types (xa-obj-wasm-pp-types (reverse (get mc6 "typelist")) (car imp-r) shk-fns))
          (gcomp (xa-be-wasm-shake-globals (- (* init-pages 65536) 4096) ffi-base ffi-limit mc6
                   (nth 2 types) (xa-be-wasm-remap-exports exports0 remap nil) dbg shake-p))
@@ -2863,9 +2867,9 @@
                      (cons 'exports (nth 2 gcomp)) (cons 'start nil)
                      (cons 'elems (if (fx= nthunk 0) nil (list (list 1 (xa-be-wasm-remap-idxs tslots remap nil)))))
                      (cons 'datas segs)
-                     (cons 'names (if (xa-be-wasm-o mc6 "strip") nil (xa-be-wasm-keep-names all-nms 0 remap nil)))
+                     (cons 'names (if (xa-be-wasm-o mc6 "strip") nil (xa-be-wasm-keep-names all-nms 0 name-remap nil)))
                      (cons 'customs (xa-obj-wasm-dwarf-customs (nth 1 gcomp) all-nms dbg-rows dbg-lmaps nimp
-                                      (cdr r0) (cdr r1) remap dbg cmod (get mc6 "dbg-vmaps")))))
+                                      (cdr r0) (cdr r1) name-remap dbg cmod (get mc6 "dbg-vmaps")))))
          (out-bytes (xa-obj-wasm-emit spec)))
     (if check-p (xa-be-wasm-verify-ir-mod ufns out-bytes mc6) nil)
     out-bytes))
