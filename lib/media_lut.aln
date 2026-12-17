@@ -6,7 +6,8 @@
           lut-working-bytes lut-fusion-extra-bytes lut-fusion-work
           lut-identity lut-g5-reference-33 lut-from-entries lut-parse-cube
           lut-build-axis-tab lut-build-axis3-tab lut-can-compose-1d? lut-compose-1d
-          lut-apply-buf-with-axis! lut-apply-buf! lut-apply-frame LutPlan lut-plan lut-apply-plan!)
+          lut-apply-buf-with-axis! lut-apply-buf! lut-apply-frame
+          LutPlan lut-plan lut-plan-can-fuse-vig? lut-apply-plan! lut-apply-plan-vig!)
 
   (import result :as res)
   (import media_geom :as mg)
@@ -657,7 +658,7 @@
                  (eb (i32-vec-ref atab3 (fx+ 512 (fxand (fxshr px 16) 255))))
                  (c0 (fx+ (fxshr er 9) (fx+ (fxshr eg 9) (fxshr eb 9))))
                  (rgb (tet-eval-packed packed c0 (fx+ c0 d3) n n2 (fxand er 511) (fxand eg 511) (fxand eb 511)))
-                 (out (fxor rgb (fxand px 4278190080)))
+                 (out (fxor rgb (fxand px -16777216)))
                  ((b1 !u8-vec) (u8-vec-set-u32 buf pi out)))
             (lut-row4! packed atab3 n n2 d3 b1 (fx+ pi 4) pend px out))))))
 
@@ -674,17 +675,32 @@
                 (lut-row! packed atab3 n n2 d3 buf roff pend -1 0))))
         (lut-rows! packed atab3 n n2 d3 b1 off stride (fx+ y 1) h w ch))))
 
-  ;; Applies 1D-separable RGB tables (R<-tr[r], G<-tg[g], B<-tb[b]) across straight rgba8 row (alpha untouched).
+  ;; Applies 1D-separable RGB tables (R<-tr[r], G<-tg[g], B<-tb[b]) across straight rgba8 span (2x-unrolled, alpha untouched).
   (def- lut-row4-1d! ((tr u8-vec) (tg u8-vec) (tb u8-vec) (buf !u8-vec) (pi i64) (pend i64)) -> !u8-vec
-    (if (fx>= pi pend)
-      buf
-      (let* ((px (u8-vec-u32-at buf pi))
-             (nr (u8-vec-ref tr (fxand px 255)))
-             (ng (u8-vec-ref tg (fxand (fxshr px 8) 255)))
-             (nb (u8-vec-ref tb (fxand (fxshr px 16) 255)))
-             (out (fxor nr (fxor (fxshl ng 8) (fxor (fxshl nb 16) (fxand px 4278190080)))))
-             ((b1 !u8-vec) (u8-vec-set-u32 buf pi out)))
-        (lut-row4-1d! tr tg tb b1 (fx+ pi 4) pend))))
+    (cond
+      ((fx<= (fx+ pi 8) pend)
+       (let* ((p0 (u8-vec-u32-at buf pi))
+              (p1 (u8-vec-u32-at buf (fx+ pi 4)))
+              (r0 (u8-vec-ref tr (fxand p0 255)))
+              (g0 (u8-vec-ref tg (fxand (fxshr p0 8) 255)))
+              (b0 (u8-vec-ref tb (fxand (fxshr p0 16) 255)))
+              (o0 (fxor r0 (fxor (fxshl g0 8) (fxor (fxshl b0 16) (fxand p0 -16777216)))))
+              (r1 (u8-vec-ref tr (fxand p1 255)))
+              (g1 (u8-vec-ref tg (fxand (fxshr p1 8) 255)))
+              (b1 (u8-vec-ref tb (fxand (fxshr p1 16) 255)))
+              (o1 (fxor r1 (fxor (fxshl g1 8) (fxor (fxshl b1 16) (fxand p1 -16777216)))))
+              ((d0 !u8-vec) (u8-vec-set-u32 buf pi o0))
+              ((d1 !u8-vec) (u8-vec-set-u32 d0 (fx+ pi 4) o1)))
+         (lut-row4-1d! tr tg tb d1 (fx+ pi 8) pend)))
+      ((fx< pi pend)
+       (let* ((px (u8-vec-u32-at buf pi))
+              (nr (u8-vec-ref tr (fxand px 255)))
+              (ng (u8-vec-ref tg (fxand (fxshr px 8) 255)))
+              (nb (u8-vec-ref tb (fxand (fxshr px 16) 255)))
+              (out (fxor nr (fxor (fxshl ng 8) (fxor (fxshl nb 16) (fxand px -16777216)))))
+              ((d1 !u8-vec) (u8-vec-set-u32 buf pi out)))
+         (lut-row4-1d! tr tg tb d1 (fx+ pi 4) pend)))
+      (t buf)))
 
   ;; Applies (RG, GB, B) 2D/1D little-endian tables across straight rgba8 span (2x-unrolled, zero muls, alpha untouched).
   (def- lut-row4-rg-gb-b! ((tr u8-vec) (tg u8-vec) (tb u8-vec) (buf !u8-vec) (pi i64) (pend i64)) -> !u8-vec
@@ -695,11 +711,11 @@
               (r0 (u8-vec-ref tr (fxand p0 65535)))
               (g0 (u8-vec-ref tg (fxand (fxshr p0 8) 65535)))
               (b0 (u8-vec-ref tb (fxand (fxshr p0 16) 255)))
-              (o0 (fxor r0 (fxor (fxshl g0 8) (fxor (fxshl b0 16) (fxand p0 4278190080)))))
+              (o0 (fxor r0 (fxor (fxshl g0 8) (fxor (fxshl b0 16) (fxand p0 -16777216)))))
               (r1 (u8-vec-ref tr (fxand p1 65535)))
               (g1 (u8-vec-ref tg (fxand (fxshr p1 8) 65535)))
               (b1 (u8-vec-ref tb (fxand (fxshr p1 16) 255)))
-              (o1 (fxor r1 (fxor (fxshl g1 8) (fxor (fxshl b1 16) (fxand p1 4278190080)))))
+              (o1 (fxor r1 (fxor (fxshl g1 8) (fxor (fxshl b1 16) (fxand p1 -16777216)))))
               ((d0 !u8-vec) (u8-vec-set-u32 buf pi o0))
               ((d1 !u8-vec) (u8-vec-set-u32 d0 (fx+ pi 4) o1)))
          (lut-row4-rg-gb-b! tr tg tb d1 (fx+ pi 8) pend)))
@@ -708,7 +724,7 @@
               (nr (u8-vec-ref tr (fxand px 65535)))
               (ng (u8-vec-ref tg (fxand (fxshr px 8) 65535)))
               (nb (u8-vec-ref tb (fxand (fxshr px 16) 255)))
-              (out (fxor nr (fxor (fxshl ng 8) (fxor (fxshl nb 16) (fxand px 4278190080)))))
+              (out (fxor nr (fxor (fxshl ng 8) (fxor (fxshl nb 16) (fxand px -16777216)))))
               ((d1 !u8-vec) (u8-vec-set-u32 buf pi out)))
          (lut-row4-rg-gb-b! tr tg tb d1 (fx+ pi 4) pend)))
       (t buf)))
@@ -737,7 +753,7 @@
               (nr (tab-eval-ch tr dr r g b))
               (ng (tab-eval-ch tg dg r g b))
               (nb (tab-eval-ch tb db r g b))
-              (out (fxor nr (fxor (fxshl ng 8) (fxor (fxshl nb 16) (fxand px 4278190080)))))
+              (out (fxor nr (fxor (fxshl ng 8) (fxor (fxshl nb 16) (fxand px -16777216)))))
               ((b1 !u8-vec) (u8-vec-set-u32 buf pi out)))
          (lut-row-2d-gen! tr tg tb dr dg db b1 (fx+ pi 4) pend ch)))
       (t
@@ -875,6 +891,139 @@
     (make-LutPlan lut (if (lut-can-compose-1d? lut)
                         (i32-vec-make 0 0)
                         (lut-build-axis3-tab (lut3d-size lut)))))
+
+  ;; Returns true iff plan uses the (RG, GB, B) 2D/1D fast path eligible for single-pass rgba8 vignette fusion.
+  (def lut-plan-can-fuse-vig? ((plan LutPlan)) -> bool
+    (let ((dm (lut3d-dep-mask (lutplan-lut plan))))
+      (and (fx= (fxand dm 7) 3)
+           (fx= (fxand (fxshr dm 3) 7) 6)
+           (fx= (fxand (fxshr dm 6) 7) 4))))
+
+  ;; Applies (RG, GB, B) LUT lookup and vignette gain gv (0..255) to one packed straight rgba8 pixel.
+  (defmacro lut-vig-px (tr tg tb px gv)
+    `(let* ((p# ,px) (g# ,gv)
+            (r# (u8-vec-ref ,tr (fxand p# 65535)))
+            (gg# (u8-vec-ref ,tg (fxand (fxshr p# 8) 65535)))
+            (b# (u8-vec-ref ,tb (fxand (fxshr p# 16) 255)))
+            (rb# (fxand (fxshr (fx+ (fx* (fxor r# (fxshl b# 16)) g#) 8388736) 8) 16711935))
+            (gn# (fxand (fx+ (fx* gg# g#) 128) 65280)))
+       (fxor rb# (fxor gn# (fxand p# -16777216)))))
+
+  ;; Exact floor(sqrt(n)) for n >= 0 via pure integer Newton iteration (zero heap boxing).
+  (def- lv-isqrt-go ((n i64) (g i64)) -> i64
+    (let ((g1 (fxshr (fx+ g (fx/ n g)) 1)))
+      (if (fx< g1 g) (lv-isqrt-go n g1) g)))
+
+  ;; Exact floor(sqrt(n)) for n >= 0 using warm upper-bound hint h.
+  (def- lv-isqrt ((n i64) (h i64)) -> i64
+    (cond
+      ((fx<= n 0) 0)
+      ((fx<= h 0) (lv-isqrt-go n n))
+      (t
+       (let* ((g0 (if (fx> h n) n h))
+              (g1 (fxshr (fx+ g0 (fx/ n g0)) 1))
+              (g2 (if (fx< g1 g0) (lv-isqrt-go n g1) g0)))
+         (if (fx<= (fx* (fx+ g2 1) (fx+ g2 1)) n)
+           (lv-isqrt n (fxshl (fx+ g2 1) 1))
+           g2)))))
+
+  ;; Returns smallest r2 in 0..256 where gtab[r2] < 256, or 257 if every bin is identity (gv == 256).
+  (def- lv-find-r2-start ((gtab i32-vec) (r2 i64)) -> i64
+    (cond
+      ((fx> r2 256) 257)
+      ((fx< (i32-vec-ref gtab r2) 256) r2)
+      (t (lv-find-r2-start gtab (fx+ r2 1)))))
+
+  ;; Updates vignette (r2, lo-th, gv) when num < lo-th (cold ~8% branch; handles arbitrary multi-bin drops on steep rows).
+  (def- lv-step-r2 ((r2 i64) (lo-th i64) (num i64) (max-r2 i64) (gtab i32-vec)) -> (values i64 i64 i64)
+    (let ((r1 (fx- r2 1))
+          (l1 (fx- lo-th max-r2)))
+      (if (and (fx> r1 0) (fx< num l1))
+        (lv-step-r2 r1 l1 num max-r2 gtab)
+        (values r1 l1 (i32-vec-ref gtab r1)))))
+
+  ;; Fused mirror-symmetric (RG, GB, B) LUT + Vignette across outer [pl, pl-end) and mirror pr (single exit -> LUT-BCE hoisted).
+  (def- lut-vig-row4! ((tr u8-vec) (tg u8-vec) (tb u8-vec) (gtab i32-vec) (max-r2 i64)
+                       (buf !u8-vec) (pl i64) (pl-end i64) (pr i64)
+                       (num i64) (dnum i64) (r2 i64) (lo-th i64) (gv i64)) -> !u8-vec
+    (if (fx>= pl pl-end)
+      buf
+      (bind ((nr2 i64) (nlo i64) (ngv i64))
+            (if (and (fx> r2 0) (fx< num lo-th))
+              (lv-step-r2 r2 lo-th num max-r2 gtab)
+              (values r2 lo-th gv))
+        (let* ((p0 (u8-vec-u32-at buf pl))
+               (p1 (u8-vec-u32-at buf pr))
+               ((b0 !u8-vec) (u8-vec-set-u32 buf pl (lut-vig-px tr tg tb p0 ngv)))
+               ((b1 !u8-vec) (u8-vec-set-u32 b0 pr (lut-vig-px tr tg tb p1 ngv))))
+          (lut-vig-row4! tr tg tb gtab max-r2 b1 (fx+ pl 4) pl-end (fx- pr 4)
+                         (fx+ num dnum) (fx+ dnum 2048) nr2 nlo ngv)))))
+
+  ;; Runs single-pass fused (RG, GB, B) LUT + Vignette across band rows [y0, y0 + rows) of straight rgba8.
+  (def- lut-vig-rows! ((tr u8-vec) (tg u8-vec) (tb u8-vec) (gtab i32-vec)
+                       (max-r2 i64) (half-r2 i64) (dx0 i64) (dnum0 i64) (vig-lim i64) (r2-vig i64)
+                       (buf !u8-vec) (off i64) (stride i64) (w i64) (full-h i64)
+                       (y0 i64) (r i64) (rows i64)) -> !u8-vec
+    (if (fx>= r rows)
+      buf
+      (let* ((roff (mg/plane-row-offset off stride r))
+             (dy2 (fx- (fx+ (fxshl (fx+ y0 r) 1) 1) full-h))
+             (dy2-sq (fx* dy2 dy2))
+             (half-w (fxshr w 1))
+             (xi (cond
+                   ((fx> r2-vig 256) 0)
+                   ((fx= r2-vig 0) half-w)
+                   (t
+                    (let ((d (fx- vig-lim dy2-sq)))
+                      (if (fx<= d 0)
+                        half-w
+                        (let ((nx (fxshr (fx- w (lv-isqrt (fx- d 1) w)) 1)))
+                          (cond ((fx<= nx 0) 0) ((fx>= nx half-w) half-w) (t nx))))))))
+             ((b1 !u8-vec)
+              (if (fx<= xi 0)
+                buf
+                (let* ((num0 (fx+ (fxshl (fx+ (fx* dx0 dx0) dy2-sq) 8) half-r2))
+                       (r0-raw (fx/ num0 max-r2))
+                       (r0 (if (fx> r0-raw 256) 256 r0-raw))
+                       (gv0 (i32-vec-ref gtab r0)))
+                  (lut-vig-row4! tr tg tb gtab max-r2 buf roff (fx+ roff (fxshl xi 2))
+                                 (fx+ roff (fxshl (fx- w 1) 2)) num0 dnum0 r0 (fx* r0 max-r2) gv0))))
+             ((b2 !u8-vec)
+              (cond
+                ((fx< xi half-w)
+                 (lut-row4-rg-gb-b! tr tg tb b1 (fx+ roff (fxshl xi 2)) (fx+ roff (fxshl (fx- w xi) 2))))
+                ((fx= (fxand w 1) 1)
+                 (let* ((pm (fx+ roff (fxshl half-w 2)))
+                        (rm-raw (fx/ (fx+ (fxshl dy2-sq 8) half-r2) max-r2))
+                        (rm (if (fx> rm-raw 256) 256 rm-raw))
+                        (gvm (i32-vec-ref gtab rm)))
+                   (if (fx= gvm 256)
+                     (lut-row4-rg-gb-b! tr tg tb b1 pm (fx+ pm 4))
+                     (u8-vec-set-u32 b1 pm (lut-vig-px tr tg tb (u8-vec-u32-at b1 pm) gvm)))))
+                (t b1))))
+        (lut-vig-rows! tr tg tb gtab max-r2 half-r2 dx0 dnum0 vig-lim r2-vig
+                       b2 off stride w full-h y0 (fx+ r 1) rows))))
+
+  ;; Applies a (RG, GB, B) LutPlan fused with a 257-entry vignette gain table in one pass over rgba8 (totality-guarded).
+  (def lut-apply-plan-vig! ((plan LutPlan) (gtab i32-vec) (buf !u8-vec) (off i64) (stride i64)
+                            (w i64) (full-h i64) (y0 i64) (rows i64)) -> !u8-vec
+    (if (or (not (lut-plan-can-fuse-vig? plan))
+            (not (fx= (i32-vec-len gtab) 257))
+            (fx< w 1) (fx> w 1048576) (fx< full-h 1) (fx> full-h 1048576)
+            (fx< y0 0) (fx> y0 full-h) (fx< rows 1) (fx> rows (fx- full-h y0))
+            (not (mg/plane-in-bounds? (u8-vec-len buf) off rows stride (fxshl w 2) 8589934592)))
+      buf
+      (let* ((lut (lutplan-lut plan))
+             (mr2-raw (fx+ (fx* (fx- w 1) (fx- w 1)) (fx* (fx- full-h 1) (fx- full-h 1))))
+             (max-r2 (if (fx< mr2-raw 1) 1 mr2-raw))
+             (half-r2 (fxshr max-r2 1))
+             (r2-vig (lv-find-r2-start gtab 0))
+             (rhs (fx- (fx* r2-vig max-r2) half-r2))
+             (vig-lim (if (fx<= rhs 0) 0 (fxshr (fx+ rhs 255) 8)))
+             (dx0 (fx- 1 w)))
+        (lut-vig-rows! (lut3d-tab-r lut) (lut3d-tab-g lut) (lut3d-tab-b lut) gtab
+                       max-r2 half-r2 dx0 (fxshl (fx+ dx0 1) 10) vig-lim r2-vig
+                       buf off stride w full-h y0 0 rows))))
 
   ;; Mutates packed rgb8 (ch=3) or straight rgba8 (ch=4) affine buffer in place through a LutPlan (totality-guarded).
   (def lut-apply-plan! ((plan LutPlan) (buf !u8-vec) (off i64) (stride i64) (w i64) (h i64) (ch i64)) -> !u8-vec
