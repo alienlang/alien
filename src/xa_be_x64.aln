@@ -455,20 +455,22 @@
             (list op-scrut scrut-val-p mn span arms def-bref)
             nil))))))
 
-;; Survey raw spill slots and SIMD reps together. Cache each assigned location in reverse vreg order,
-;; using RA's dense allocation when available and its id-keyed map for the unchecked/legacy path.
-(def- xa-be-x64-scan-raw-slots (vregs i n loc-map loc-vec simd-m max-idx has-simd locs)
+;; Survey raw spill slots, SIMD reps, and high XMM/YMM (`>= 8`) usage together in one O(V) pass (`fxor` is bitwise OR,
+;; setting bit `xid + 8` in 16..23 to match `xa-be-x64-xmm-hi-unused-p`). Caches locations in reverse vreg order.
+(def- xa-be-x64-scan-raw-slots (vregs i n loc-map loc-vec simd-m max-idx has-simd xmask locs)
   (if (fx>= i n)
-    (vec simd-m max-idx locs has-simd)
+    (vec simd-m max-idx locs has-simd xmask)
     (let* ((vr (vec-ref vregs i))
            (simd-p (equal (xa-air-ra-vreg-rep vr) "simd"))
-           (loc (if loc-vec (vec-ref loc-vec i) (get loc-map (xa-air-ra-vreg-id vr)))))
+           (loc (if loc-vec (vec-ref loc-vec i) (get loc-map (xa-air-ra-vreg-id vr))))
+           (xid (if (stringp loc) (let ((x (xa-be-x64-xmm-id loc))) (if (fx>= x 0) x (xa-be-x64-ymm-id loc))) -1))
+           (xm1 (if (fx>= xid 8) (fxor xmask (fxshl 1 (fx+ xid 8))) xmask)))
       (if (xa-air-ra-raw-slot-p loc)
         (let* ((sidx (nth 1 loc))
                (nmax (if (fx> sidx max-idx) sidx max-idx))
                (nsm (if simd-p (put simd-m sidx t) simd-m)))
-          (xa-be-x64-scan-raw-slots vregs (fx+ i 1) n loc-map loc-vec nsm nmax (or has-simd simd-p) (cons loc locs)))
-        (xa-be-x64-scan-raw-slots vregs (fx+ i 1) n loc-map loc-vec simd-m max-idx (or has-simd simd-p) (cons loc locs))))))
+          (xa-be-x64-scan-raw-slots vregs (fx+ i 1) n loc-map loc-vec nsm nmax (or has-simd simd-p) xm1 (cons loc locs)))
+        (xa-be-x64-scan-raw-slots vregs (fx+ i 1) n loc-map loc-vec simd-m max-idx (or has-simd simd-p) xm1 (cons loc locs))))))
 
 ;; Partition raw spill slot indices 0..max into 16-byte SIMD slots and 8-byte scalar slots.
 (def xa-be-x64-split-raw-slots ((i i64) (max-idx i64) simd-m (s16-acc xa-be-x64-i64-list) (s8-acc xa-be-x64-i64-list)) -> (pair xa-be-x64-i64-list xa-be-x64-i64-list)
@@ -834,7 +836,7 @@
          (eff-ngc-ra (if eff-counted (if ra-counted ra-ngc k-roots) 0))
          (n-tot (if eff-counted (fx+ eff-ngc-ra max-stage) 0))
          (stage-start eff-ngc-ra)
-         (rscan (xa-be-x64-scan-raw-slots vregs 0 nv loc-map (xa-air-ra-res-loc-vec ra-res) (map) -1 nil nil))
+         (rscan (xa-be-x64-scan-raw-slots vregs 0 nv loc-map (xa-air-ra-res-loc-vec ra-res) (map) -1 nil 0 nil))
          (has-simd (vec-ref rscan 3))
          (simd-m (vec-ref rscan 0))
          (max-raw-idx (xa-be-x64-plan-max-raw (xa-air-ra-res-save-plan ra-res) (vec-ref rscan 1)))
@@ -918,13 +920,14 @@
              (t (fx+ (xa-be-x64-align-up (fx+ tmp-base 64) 16) t2-out))))
          (raw-sub (if frameless-p 0 (fx- total-below top-used)))
          (xloc-v (xa-be-x64-build-xloc-vec vregs (fx- nv 1) (vec-ref rscan 2) rmap1 tmp0-off tmp1-off nil))
-         (xloc-map (if (null xloc-v) (xa-be-x64-build-xloc-map vregs 0 nv loc-map rmap1 tmp0-off tmp1-off (map)) xloc-v)))
+         (xloc-map (if (null xloc-v) (xa-be-x64-build-xloc-map vregs 0 nv loc-map rmap1 tmp0-off tmp1-off (map)) xloc-v))
+         (fscan-fl-out (if isr-p fscan-fl (fxor fscan-fl (fxor 16777216 (vec-ref rscan 4))))))
     (vec 'x64-frame
       eff-counted frameless-p eff-ngc-ra max-stage n-tot stage-start
       saved-roots saved-raw-offs rmap1
       tmp0-off tmp1-off tmp2-off tmp3-off raw-sub total-below vrep-m has-simd live-m
       prof-fid prof-off alloca-base-rbp-off alloca-offs-map
-      pos-after-prof top-used xloc-map fscan-fl t2-out)))
+      pos-after-prof top-used xloc-map fscan-fl-out t2-out)))
 
 ;; Convert RA loc -> concrete x64 operand:
 ;; (cons 'gpr id) | (cons 'xmm id) | (cons 'mem off) | (cons 'mem-simd off) | (cons 'mem-16tmp off)
