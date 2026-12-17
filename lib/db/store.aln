@@ -1101,7 +1101,7 @@
                     (hist1 (cons (make-commithistentry new-tx tkeys) (dbengine-history eng)))
                     (eng1 (make-dbengine pub-snap hist1 (dbengine-min-retained-tx eng)
                                          leases1 (dbengine-next-lease-id eng) nil max-r)))
-               (res/Ok (db-prune-history eng1)))))))))
+               (res/Ok (if (fx> drop-lease 0) (db-prune-history eng1) eng1)))))))))
 
   ;; Execute a pure transaction body serially inside the single-writer strictly serializable lane.
   (def (db-exec-txn a) ((eng DbEngine) (body (fn (DbTxn) (res/Result (pair DbTxn a) dbt/DbErr))))
@@ -1133,8 +1133,14 @@
     (let* ((lid (dbengine-next-lease-id eng))
            (dl (sat-add-i61 now-ms lease-ms))
            (snap (dbengine-snap eng))
-           (leases1 (put (dbengine-leases eng) lid (make-snaplease (dbsnap-tx-id snap) dl)))
-           (eng1 (make-dbengine snap (dbengine-history eng) (dbengine-min-retained-tx eng)
+           (ls0 (dbengine-leases eng))
+           (hist0 (dbengine-history eng))
+           (min0 (dbengine-min-retained-tx eng))
+           (min1 (if (and (fx= (len ls0) 0) (null hist0) (fx> (dbsnap-tx-id snap) min0))
+                   (dbsnap-tx-id snap)
+                   min0))
+           (leases1 (put ls0 lid (make-snaplease (dbsnap-tx-id snap) dl)))
+           (eng1 (make-dbengine snap hist0 min1
                                 leases1 (fx+ lid 1) (dbengine-fenced eng) (dbengine-max-mem-rows eng))))
       (cons eng1 (db-txn-begin snap lid dl))))
 
@@ -1259,17 +1265,24 @@
           (keep-hist-above (cdr hist) min-tx (cons e acc))
           (reverse acc)))))
 
-  ;; Prune conflict history older than the oldest active snapshot lease watermark.
+  ;; Prune conflict history older than the oldest active snapshot lease watermark (skips the O(H) history walk when the watermark is unchanged).
   (def db-prune-history ((eng DbEngine)) -> DbEngine
     (let* ((leases (dbengine-leases eng))
            (cur-tx (dbsnap-tx-id (dbengine-snap eng)))
            (watermark (map-fold (lambda ((acc i64) (_id i64) (ls SnapLease)) -> i64
                                   (let ((stx (snaplease-snap-tx ls))) (if (fx< stx acc) stx acc)))
                                 cur-tx leases))
-           (new-min (if (fx> watermark (dbengine-min-retained-tx eng)) watermark (dbengine-min-retained-tx eng)))
-           (hist1 (keep-hist-above (dbengine-history eng) new-min nil)))
-      (make-dbengine (dbengine-snap eng) hist1 new-min leases (dbengine-next-lease-id eng)
-                     (dbengine-fenced eng) (dbengine-max-mem-rows eng))))
+           (old-min (dbengine-min-retained-tx eng))
+           (new-min (if (fx> watermark old-min) watermark old-min))
+           (hist0 (dbengine-history eng)))
+      (cond
+        ((and (fx= new-min old-min) (or (null hist0) (fx> (len leases) 0))) eng)
+        ((null hist0)
+         (make-dbengine (dbengine-snap eng) nil new-min leases (dbengine-next-lease-id eng)
+                        (dbengine-fenced eng) (dbengine-max-mem-rows eng)))
+        (t
+         (make-dbengine (dbengine-snap eng) (keep-hist-above hist0 new-min nil) new-min leases
+                        (dbengine-next-lease-id eng) (dbengine-fenced eng) (dbengine-max-mem-rows eng))))))
 
   ;; Evict expired SI leases as of now-ms and prune now-unpinned conflict history.
   (def db-prune-expired ((eng DbEngine) (now-ms i64)) -> DbEngine
