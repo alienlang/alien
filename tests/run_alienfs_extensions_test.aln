@@ -3801,6 +3801,9 @@
          (cap1b (find-cap-slot (map-keys (fsstore-cap-table st0b)) (fsstore-cap-table st0b) 1 sid1b))
          (p1 (put-enc-n-checked st0b cc0b cap1 sid1 0 1 1400 4200))
          (ok-1 (at p1 0)) (st-1 (at p1 1)) (cc-1 (at p1 2))
+         ;; Warm streaming-mount code pages (and emulator JIT blocks) once so VmHWM measures heap growth, not cold .text faults.
+         (sc-1-warm (os-fs-crypto-stream-mount-scratch-check be (fsstore-media st-1) (FS-TIER-T1) (fsstore-boot-id st-1)
+                      "r8-m1-warm" kek-root (mk-dom-map) nil nil nil 4096))
          (hwm-0 (read-vm-hwm-kb))
          (sc-1 (os-fs-crypto-stream-mount-scratch-check be (fsstore-media st-1) (FS-TIER-T1) (fsstore-boot-id st-1)
                  "r8-m1" kek-root (mk-dom-map) nil nil nil 4096))
@@ -3850,7 +3853,7 @@
          (ok (chk (and ok-1 ok-24 (os-fs-outcome-ok-p (car rsn)) (os-fs-outcome-ok-p (car rrv))
                        (os-fs-outcome-ok-p (car rwp)) (os-fs-outcome-ok-p (car rtg)))
                   "crypto R8-7a: all 24 encrypted commits + SNAP_OP + REVOKE_SPACE + WIPE_DEK + tighten succeeded" ok))
-         (ok (chk (and (res/ok-p sc-1) (res/ok-p sc-24-no-cmp) (res/ok-p sc-24) (fx> suf-bytes 32768)
+         (ok (chk (and (res/ok-p sc-1-warm) (res/ok-p sc-1) (res/ok-p sc-24-no-cmp) (res/ok-p sc-24) (fx> suf-bytes 32768)
                        (fx= lpk-1 0) (fx= lpk-24 0)
                        (fx> pk-1 0) (fx<= pk-1 5000) (fx> pk-24 0) (fx<= pk-24 5000))
                   "crypto R8-7b: single-frame streaming mount has locked_recs==0 & peak<=5000B over >32KiB suffix" ok))
