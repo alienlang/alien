@@ -2710,6 +2710,13 @@
     ((xa-be-wasm-o mc "compact") (xa-be-wasm-shake-compact fs nimp shk-roots all-nms))
     (t (xa-obj-wasm-pp-shake fs nimp shk-roots))))
 
+;; Shake unreferenced globals when `shake-p` is set, unless DWARF debug rows need stable >128-global ULEB widths.
+(def- xa-be-wasm-shake-globals (memlim ffi-base ffi-limit mc funcs exports dbg shake-p)
+  (let ((gs (xa-be-wasm-globals memlim ffi-base ffi-limit mc)))
+    (if (or (not shake-p) (and (not (null dbg)) (fx> (xa-obj-wasm-len gs) 128)))
+      (list gs funcs exports)
+      (xa-obj-wasm-pp-globals gs funcs exports))))
+
 ;; Verify user AIR before emitting Wasm, honoring `shake-p` (nil for `--no-shake`) and `check-p` (`--verify-ir`).
 ;; Lowering marks modules with validated extern-c imports privileged for FFI.
 (def xa-be-wasm-compile-mod-opts-v (cmod lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes shake-p check-p) (!fs-ro !exec !try)
@@ -2844,19 +2851,20 @@
          (remap (if (null dbg) (cdr shk) (nth 1 shk)))
          (dbg-rows (if (null dbg) nil (nth 2 shk)))
          (dbg-lmaps (if (null dbg) nil (nth 3 shk)))
-         (exports (xa-be-wasm-remap-exports exports0 remap nil))
          (types (xa-obj-wasm-pp-types (reverse (get mc6 "typelist")) (car imp-r) shk-fns))
-         (spec (list (cons 'types (nth 0 types)) (cons 'imports (nth 1 types)) (cons 'funcs (nth 2 types))
+         (gcomp (xa-be-wasm-shake-globals (- (* init-pages 65536) 4096) ffi-base ffi-limit mc6
+                  (nth 2 types) (xa-be-wasm-remap-exports exports0 remap nil) dbg shake-p))
+         (spec (list (cons 'types (nth 0 types)) (cons 'imports (nth 1 types)) (cons 'funcs (nth 1 gcomp))
                      (cons 'table (list (fx+ nthunk 1) (fx+ nthunk 1)))
                      (cons 'memory (if imp-mem nil (list init-pages max-pages)))
                      (cons 'mem-import (if imp-mem (list "env" "memory" init-pages max-pages) nil))
                      (cons 'tags (if (xa-be-wasm-o mc6 "no-eh") nil (list (xa-be-wasm-void-type) (xa-be-wasm-void-type))))
-                     (cons 'globals (xa-be-wasm-globals (- (* init-pages 65536) 4096) ffi-base ffi-limit mc6))
-                     (cons 'exports exports) (cons 'start nil)
+                     (cons 'globals (nth 0 gcomp))
+                     (cons 'exports (nth 2 gcomp)) (cons 'start nil)
                      (cons 'elems (if (fx= nthunk 0) nil (list (list 1 (xa-be-wasm-remap-idxs tslots remap nil)))))
                      (cons 'datas segs)
                      (cons 'names (if (xa-be-wasm-o mc6 "strip") nil (xa-be-wasm-keep-names all-nms 0 remap nil)))
-                     (cons 'customs (xa-obj-wasm-dwarf-customs (nth 2 types) all-nms dbg-rows dbg-lmaps nimp
+                     (cons 'customs (xa-obj-wasm-dwarf-customs (nth 1 gcomp) all-nms dbg-rows dbg-lmaps nimp
                                       (cdr r0) (cdr r1) remap dbg cmod (get mc6 "dbg-vmaps")))))
          (out-bytes (xa-obj-wasm-emit spec)))
     (if check-p (xa-be-wasm-verify-ir-mod ufns out-bytes mc6) nil)
