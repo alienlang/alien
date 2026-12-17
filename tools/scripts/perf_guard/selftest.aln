@@ -1461,9 +1461,105 @@
         (st-check (and ok-stage mini-stage bad-sha-rej alias-rej sym-rej remap-ok)
                   "bisect AWFY/mini staging enforces exact canonical SHA-256 non-symlinks and read-only path remapping"))))
 
+  ;; Checks every par-compile entry in devloop-runs that tracks RSS satisfies pgv/mt-par-rss-p,
+  ;; and no single-threaded compile in rss-compiles satisfies pgv/mt-par-rss-p.
+  (def- par-compile-ids ((ds (list any)) (acc (list str))) -> (list str)
+    (cond
+      ((null ds) (reverse acc))
+      ((equal (at (car ds) 2) "par-compile") (par-compile-ids (cdr ds) (cons (at (car ds) 0) acc)))
+      (t (par-compile-ids (cdr ds) acc))))
+
+  (def- rss-mt-parity-p ((ids (list str)) (par-ids (list str))) -> bool
+    (cond
+      ((null ids) t)
+      (t (let ((mid (cat "mem." (car ids) ".max_rss_kb"))
+               (is-par (pgc/member-str (car ids) par-ids)))
+           (and (equal (pgv/mt-par-rss-p mid) is-par)
+                (rss-mt-parity-p (cdr ids) par-ids))))))
+
+  ;; Self-tests v3.0.11 advisory WARN-only contract for multi-threaded parallel-compile peak RSS
+  ;; (mem.deltablue_o2_x64_par.max_rss_kb) across catalog parity, Gate 1, Gate 2, --ratchet CAS, and --compare.
+  (def- test-mt-par-rss ((f i64)) -> i64 (!io !fs-ro !fs !exec !try)
+    (let* ((par-id "mem.deltablue_o2_x64_par.max_rss_kb")
+           (st-id "mem.deltablue_o2_x64.max_rss_kb")
+           (cat-ok (rss-mt-parity-p (pgc/rss-compiles) (par-compile-ids (pgc/devloop-runs) nil)))
+           (bud (map "schema" "alien-perf-guard/v3"
+                     "tolerance_bp" (map "rss" 1000)
+                     "ratchet_floor_bp" (map "rss" 1000)
+                     "sizes" (make-map)
+                     "profiles" (vec (map "host" "h-mt" "metrics" (map par-id 423200 st-id 208928)))))
+           (prof (pgv/profile-metrics bud "h-mt"))
+           (o-plain (map "perf-ok" t "quiet-ok" t "baseline" nil "once-wall-ids" nil "warn-only-wall-ids" nil))
+           (o-base (put o-plain "baseline" (map par-id (vec 415000 3) st-id (vec 205000 3))))
+           ;; Gate 2: par over +10% at n=3 -> WARN; below floor -> PASS (never IMPROVED); negative/empty -> FAIL;
+           ;; single-threaded deltablue_o2_x64 over +10% at n=3 -> FAIL.
+           (r-par-hi (pgv/make-row bud prof par-id (list 470000 470000 470000) o-plain))
+           (r-par-lo (pgv/make-row bud prof par-id (list 350000 350000 350000) o-plain))
+           (r-par-neg (pgv/make-row bud prof par-id (list -1 -1 -1) o-plain))
+           (r-par-emp (pgv/make-row bud prof par-id nil o-plain))
+           (r-st-hi (pgv/make-row bud prof st-id (list 240000 240000 240000) o-plain))
+           (g2-ok (and (equal (at r-par-hi 5) "WARN")
+                       (equal (at r-par-lo 5) "PASS")
+                       (equal (at r-par-neg 5) "FAIL")
+                       (equal (at r-par-emp 5) "FAIL")
+                       (equal (at r-st-hi 5) "FAIL")))
+           ;; Gate 1 (--baseline): par > +10% above baseline (budgeted and unbudgeted) -> WARN; single-threaded
+           ;; 226,000 KiB strictly isolates Gate 1 (> 225,500) while staying below Gate 2 (229,820) -> FAIL.
+           (r-par-g1 (pgv/make-row bud prof par-id (list 460000 460000 460000) o-base))
+           (r-par-g1-new (pgv/make-row bud (make-map) par-id (list 460000 460000 460000) o-base))
+           (r-st-g1 (pgv/make-row bud prof st-id (list 226000 226000 226000) o-base))
+           (g1-ok (and (equal (at r-par-g1 5) "WARN")
+                       (equal (at r-par-g1-new 5) "WARN")
+                       (equal (at r-st-g1 5) "FAIL")))
+           ;; Ratchet: existing par budget never tightens, brand-new host seeds at n=3, count-ratchetable excludes par,
+           ;; rows-still-pass-p accepts WARN par (in-memory, tool-free) while rejecting FAIL st, and disk-backed CAS
+           ;; maybe-ratchet succeeds when flock/sha256sum/cut are present (preflighted so flock-less hosts still pass).
+           (rat-exist (pgv/ratchet bud "h-mt" (list r-par-lo) 3 t))
+           (rat-new (pgv/ratchet bud "h-new" (list (pgv/make-row bud (make-map) par-id (list 440000 440000 440000) o-plain)) 3 t))
+           (cr-ok (fx= (pgr/count-ratchetable (list (vec par-id "rss" 350000 423200 465520 "IMPROVED" -1729 3)) 0) 0))
+           (r-st-imp (pgv/make-row bud prof st-id (list 170000 170000 170000) o-plain))
+           (rsp-ok (and (pgv/rows-still-pass-p bud prof (list r-par-hi r-st-imp) t t nil)
+                        (not (pgv/rows-still-pass-p bud prof (list r-st-hi) t t nil))))
+           (td (sh/mktemp-dir "pg-st-mtpar-"))
+           (cas-ok (if (not (pgv/cas-tools-ok-p))
+                     (progn (print "  [SKIP] disk-backed CAS ratchet check (missing flock, sh, sha256sum, cut, or mv)") t)
+                     (let* ((bf (cat td "/budgets.json"))
+                            (_wb (sh/write-atomic bf (pgv/emit-budgets bud) nil))
+                            (cas-rc (pgv/maybe-ratchet t bf "h-mt" 3 0 nil (list r-par-hi r-st-imp)
+                                                       nil (list par-id st-id) t t nil nil))
+                            (b-after (pgv/load-budgets bf nil (list par-id st-id)))
+                            (p-after (pgv/profile-metrics b-after "h-mt")))
+                       (and (fx= cas-rc 0)
+                            (fx= (get p-after par-id) 423200)
+                            (fx= (get p-after st-id) 170000)))))
+           (rat-ok (and (null (at rat-exist 1))
+                        (fx= (get (pgv/profile-metrics (at rat-exist 0) "h-mt") par-id) 423200)
+                        (fx= (get (pgv/profile-metrics (at rat-new 0) "h-new") par-id) 440000)
+                        cr-ok rsp-ok cas-ok))
+           ;; --compare: par +12% reg -> rc 0 + WARN (both perf=true and perf=false); par -15% -> no imp; st +12% -> rc 1.
+           (r1p (cat td "/r1p.json")) (r2p (cat td "/r2p.json"))
+           (r1n (cat td "/r1n.json")) (r2n (cat td "/r2n.json"))
+           (r2s (cat td "/r2s.json"))
+           (_w1p (sh/write-atomic r1p (pgr/report-json-v2 (make-map) "full" t "PASS" nil (list (vec par-id "rss" 420000 423200 465520 "PASS" -75 3) (vec st-id "rss" 205000 208928 229820 "PASS" -188 3)) pgc/app-row-p) nil))
+           (_w2p (sh/write-atomic r2p (pgr/report-json-v2 (make-map) "full" t "PASS" nil (list (vec par-id "rss" 470000 423200 465520 "WARN" 1105 3) (vec st-id "rss" 205000 208928 229820 "PASS" -188 3)) pgc/app-row-p) nil))
+           (_w1n (sh/write-atomic r1n (pgr/report-json-v2 (make-map) "full" nil "PASS" nil (list (vec par-id "rss" 420000 423200 465520 "PASS" -75 3)) pgc/app-row-p) nil))
+           (_w2n (sh/write-atomic r2n (pgr/report-json-v2 (make-map) "full" nil "PASS" nil (list (vec par-id "rss" 470000 423200 465520 "WARN" 1105 3)) pgc/app-row-p) nil))
+           (_w2s (sh/write-atomic r2s (pgr/report-json-v2 (make-map) "full" t "PASS" nil (list (vec par-id "rss" 350000 423200 465520 "PASS" -1729 3) (vec st-id "rss" 235000 208928 229820 "FAIL" 1247 3)) pgc/app-row-p) nil))
+           (cd-p (pgr/compare-reports-diff r1p r2p))
+           (cd-n (pgr/compare-reports-diff r1n r2n))
+           (cd-s (pgr/compare-reports-diff r1p r2s))
+           (cmp-ok (and (fx= (at cd-p 0) 0) (null (at cd-p 1)) (pairp (at cd-p 2))
+                        (s/contains (car (at cd-p 2)) "[mt-par advisory]")
+                        (fx= (at cd-n 0) 0) (null (at cd-n 1)) (pairp (at cd-n 2))
+                        (fx= (at cd-s 0) 1) (pairp (at cd-s 1)) (null (at cd-s 3))))
+           (_rm (sh/rm-rf td)))
+      (->> f
+        (st-check (and cat-ok g2-ok g1-ok rat-ok cmp-ok)
+                  "mt-par-rss-p makes deltablue_o2_x64_par.max_rss_kb WARN-only/no-tighten across Gate 1, Gate 2, ratchet CAS & compare while single-threaded RSS stays gating"))))
+
   ;; Runs all self-test suites and returns total failure count.
   (def self-test () -> i64 (!io !fs-ro !fs !exec !actors !try)
-    (let ((f (test-bisect-awfy (test-frozen-workloads (test-solo-rss-compiles (test-stage2-bimodal (test-phase1-and-mode-compat (test-stage2-phase (test-solo-stage2 (test-anti-bloat (test-fail-closed-pins (test-fail-closed (test-cgroup-probe (test-budget-diff (test-verdict (test-formats (test-parse 0)))))))))))))))))
+    (let ((f (test-mt-par-rss (test-bisect-awfy (test-frozen-workloads (test-solo-rss-compiles (test-stage2-bimodal (test-phase1-and-mode-compat (test-stage2-phase (test-solo-stage2 (test-anti-bloat (test-fail-closed-pins (test-fail-closed (test-cgroup-probe (test-budget-diff (test-verdict (test-formats (test-parse 0))))))))))))))))))
       (print (if (fx= f 0)
                "check_perf_guard self-test: ALL PASSED"
                (cat "check_perf_guard self-test: " (str f) " FAILED")))
