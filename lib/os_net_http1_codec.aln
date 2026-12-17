@@ -1570,89 +1570,60 @@
             ((and (fx= b 13) (fx= (byte raw (fx+ p 1)) 10)) p)
             (t -1))))))
 
-  ;; 7-byte SWAR [0x20..0x7e] defect mask: bit 7 of lane k is set iff byte k is CTL (<0x20), DEL (0x7f), or >=0x80.
-  (def- span-val-bad7 ((w i64)) -> i64
-    (fxand (fxor (fxor w (fx+ w 282578800148737))
-                 (fxxor (fx- (fxor w 36170086419038336) 9042521604759584) -1))
-           36170086419038336))
+  ;; Cold error-status writer for packed span parser (deduplicates cold vector-set stubs out of hot loop).
+  (def- span-fail! ((sp !i64-vec) (code i64)) -> !i64-vec
+    (i64-vec-set sp 0 code))
 
-  ;; 2x-unrolled 14-byte/iter SWAR header-name scanner validating RFC 9110 tchars up to ':' (zero alloc).
-  (def- span-scan-name-u2 ((raw str) (p i64)) -> i64
-    (let ((n (len raw)))
-      (if (fx> p (fx- n 14))
-        (span-scan-name-tail raw p)
-        (let* ((w0 (bytes-u56-at raw p))
-               (t1 (fx+ (fxor w0 9042521604759584) 1412894000743685))
-               (t2 (fx- (fxor t1 36170086419038336) 28823037615171174))
-               (m0 (fxxor w0 12716046006693165))
-               (b0 (fxand (fxand (fxor (fxor w0 t1) (fxxor t2 -1))
-                                 (fxor m0 (fx- (fxor m0 36170086419038336) 282578800148737)))
-                          36170086419038336)))
-          (if (not (fx= b0 0))
-            (let* ((sh (fxand (i64-ctz b0) -8))
-                   (b (fxand (fxshr w0 sh) 255))
-                   (q (fx+ p (fxshr sh 3))))
-              (cond
-                ((fx= b 58) q)
-                ((span-tchar-byte-ok-p b) (span-scan-name-u2 raw (fx+ q 1)))
-                (t -1)))
-            (let* ((p1 (fx+ p 7))
-                   (w1 (bytes-u56-at raw p1))
-                   (u1 (fx+ (fxor w1 9042521604759584) 1412894000743685))
-                   (u2 (fx- (fxor u1 36170086419038336) 28823037615171174))
-                   (m1 (fxxor w1 12716046006693165))
-                   (b1 (fxand (fxand (fxor (fxor w1 u1) (fxxor u2 -1))
-                                     (fxor m1 (fx- (fxor m1 36170086419038336) 282578800148737)))
-                              36170086419038336)))
-              (if (fx= b1 0)
-                (span-scan-name-u2 raw (fx+ p 14))
-                (let* ((sh (fxand (i64-ctz b1) -8))
-                       (b (fxand (fxshr w1 sh) 255))
-                       (q (fx+ p1 (fxshr sh 3))))
-                  (cond
-                    ((fx= b 58) q)
-                    ((span-tchar-byte-ok-p b) (span-scan-name-u2 raw (fx+ q 1)))
-                    (t -1))))))))))
+  ;; 8-byte/iter unboxed u64 SWAR header-name scanner validating RFC 9110 tchars up to ':' (zero alloc at -O1 & -O2).
+  ;; Zero .data BigInt constants: every mask derives from fixnum 72340172838076673 (0x0101010101010101).
+  (def- span-scan-name-u64 ((raw str) (p i64) (lim8 i64)) -> i64
+    (if (fx> p lim8)
+      (span-scan-name-tail raw p)
+      (let* ((w (bytes-u64-at raw p))
+             (m7f (u64* 72340172838076673 127))
+             (lo (u64-and (u64-or w (u64-shl 72340172838076673 5)) m7f))
+             (d (u64-xor w (u64* 72340172838076673 45)))
+             (b (u64-and (u64-and (u64-or (u64-or w (u64+ lo 361700864190383365))
+                                          (u64-not (u64+ lo (u64* 72340172838076673 31))))
+                                  (u64-or d (u64+ (u64-and d m7f) m7f)))
+                         (u64-shl 72340172838076673 7))))
+        (if (u64= b 0)
+          (span-scan-name-u64 raw (fx+ p 8) lim8)
+          (let* ((sh (fxand (i64-ctz b) -8))
+                 (q (fx+ p (fxshr sh 3))))
+            (cond
+              ((fx= (byte raw q) 58) q)
+              ((span-tchar-byte-ok-p (byte raw q)) (span-scan-name-u64 raw (fx+ q 1) lim8))
+              (t -1)))))))
 
-  ;; Edge check when CRLF or HTAB falls on byte 6 (sh == 48) of a 7-byte SWAR value word.
-  (def- span-scan-val-edge ((raw str) (q i64)) -> i64
-    (let ((lim (fx- (len raw) 1)))
+  ;; Edge check when CRLF or HTAB falls on byte 7 (sh == 56) of an 8-byte SWAR value word.
+  (def- span-scan-val-edge ((raw str) (q i64) (lim8 i64)) -> i64
+    (let ((lim (fx+ lim8 7)))
       (cond
         ((and (fx< q lim) (fx= (bytes-u16-at raw q) 2573)) q)
-        ((and (fx< q lim) (fx= (byte raw q) 9)) (span-scan-val-u2 raw (fx+ q 1)))
+        ((and (fx< q lim) (fx= (byte raw q) 9)) (span-scan-val-u64 raw (fx+ q 1) lim8))
         (t -1))))
 
-  ;; 2x-unrolled 14-byte/iter SWAR header-value scanner validating [0x20..0x7e] | HTAB up to CRLF (zero alloc).
-  (def- span-scan-val-u2 ((raw str) (p i64)) -> i64
-    (let ((n (len raw)))
-      (if (fx> p (fx- n 14))
-        (span-scan-val-tail raw p)
-        (let* ((w0 (bytes-u56-at raw p))
-               (b0 (span-val-bad7 w0)))
-          (if (not (fx= b0 0))
-            (let* ((sh (fxand (i64-ctz b0) -8))
-                   (q (fx+ p (fxshr sh 3))))
-              (if (fx= sh 48)
-                (span-scan-val-edge raw q)
-                (let ((ww (fxshr w0 sh)))
-                  (cond
-                    ((fx= (fxand ww 65535) 2573) q)
-                    ((fx= (fxand ww 255) 9) (span-scan-val-u2 raw (fx+ q 1)))
-                    (t -1)))))
-            (let* ((p1 (fx+ p 7))
-                   (w1 (bytes-u56-at raw p1))
-                   (b1 (span-val-bad7 w1)))
-              (if (fx= b1 0)
-                (span-scan-val-u2 raw (fx+ p 14))
-                (let* ((sh (fxand (i64-ctz b1) -8))
-                       (q (fx+ p1 (fxshr sh 3))))
-                  (if (fx= sh 48)
-                    (span-scan-val-edge raw q)
-                    (let ((ww (fxshr w1 sh)))
-                      (cond
-                        ((fx= (fxand ww 65535) 2573) q)
-                        ((fx= (fxand ww 255) 9) (span-scan-val-u2 raw (fx+ q 1)))
-                        (t -1))))))))))))
+  ;; 8-byte/iter unboxed u64 SWAR header-value scanner validating [0x20..0x7e] | HTAB up to CRLF (zero alloc at -O1 & -O2).
+  (def- span-scan-val-u64 ((raw str) (p i64) (lim8 i64)) -> i64
+    (if (fx> p lim8)
+      (span-scan-val-tail raw p)
+      (let* ((w (bytes-u64-at raw p))
+             (lo (u64-and w (u64* 72340172838076673 127)))
+             (b (u64-and (u64-or (u64-or w (u64+ lo 72340172838076673))
+                                 (u64-not (u64+ lo (u64* 72340172838076673 96))))
+                         (u64-shl 72340172838076673 7))))
+        (if (u64= b 0)
+          (span-scan-val-u64 raw (fx+ p 8) lim8)
+          (let* ((sh (fxand (i64-ctz b) -8))
+                 (q (fx+ p (fxshr sh 3))))
+            (if (fx= sh 56)
+              (span-scan-val-edge raw q lim8)
+              (let ((ww (u64-shr w sh)))
+                (cond
+                  ((u64= (u64-and ww 65535) 2573) q)
+                  ((u64= (u64-and ww 255) 9) (span-scan-val-u64 raw (fx+ q 1) lim8))
+                  (t -1)))))))))
 
   ;; Rare special-header check (Transfer-Encoding rejects with -1; Content-Encoding/Location delegate with -3).
   (def- span-check-special-rare ((raw str) (pos i64) (nl i64) (acc i64)) -> i64
@@ -1668,7 +1639,7 @@
     (cond
       ((and (fx= nl 14) (span-ci-eq-cl raw pos))
        (cond
-         ((not (fx= (fxshr acc 58) 0)) -1)
+         ((not (fx= (fxand (fxshr acc 58) 1) 0)) -1)
          ((or (not (fx= (fxand (fxshr acc 30) 268435455) 0)) (fx<= vl 0) (fx> vl 4)) -3)
          (t
           (let ((pv (span-parse-dec4 raw vs vl)))
@@ -1676,19 +1647,15 @@
       ((and (fx= nl 10) (span-ci-eq-conn raw pos))
        (cond
          ((and (fx= vl 10)
-               (fx= (bytes-u56-at raw vs) 30506145271866731)
-               (fx= (bytes-u32-at raw (fx+ vs 6)) 1702259052))
+               (u64= (bytes-u64-at raw vs) (u64-or (u64-shl 1768710445 32) 1885693291))
+               (fx= (bytes-u16-at raw (fx+ vs 8)) 25974))
           acc)
          ((and (fx= vl 5)
                (fx= (fxor (bytes-u32-at raw vs) 538976288) 1936682083)
                (fx= (fxor (byte raw (fx+ vs 4)) 32) 101))
           acc)
          (t -3)))
-      (t
-       (let ((b0 (fxor (byte raw pos) 32)))
-         (if (or (fx= b0 116) (fx= b0 99) (fx= b0 108))
-           (span-check-special-rare raw pos nl acc)
-           acc)))))
+      (t (span-check-special-rare raw pos nl acc))))
 
   ;; Exact fallback repacker: runs unpacked os-net-http1-codec-parse-spans! for non-trivial special headers
   ;; (Location, Content-Encoding: identity, repeated/comma/long Content-Length, Connection token lists).
@@ -1733,94 +1700,140 @@
                    (acc2 (fx+ acc1 (fx+ 255 (fxshl (fx+ nl vl) 16)))))
               (span-packed-loop! raw (fx+ cr 2) lim acc2 (i64-vec-set sp idx pw))))))))
 
-  ;; Single-pass zero-alloc SWAR header scanner + validator + packer (<= 8,449 B).
-  ;; acc layout: rem(0..7) | idx(8..15) | hb(16..29) | cl_p1(30..57) | no_fr(58);
-  ;; adding 255 decrements rem (>= 1) and increments idx in one instruction without carrying past bit 15.
+  ;; Finalize packed response header table on blank CRLF line at pos: writes sp[1..3] once and validates body bounds.
+  ;; Zeroes sp[1..3] on bounds error so reused output buffers never retain stale fields from prior parses.
+  (def- span-packed-finish! ((pos i64) (lim i64) (acc i64) (sp !i64-vec)) -> !i64-vec
+    (let* ((cnt (fx- (fxand (fxshr acc 8) 255) 4))
+           (hb (fxand (fxshr acc 16) 16383))
+           (cl (fx- (fxand (fxshr acc 30) 268435455) 1))
+           (boff (fx+ pos 2))
+           (avail (fx- (fx+ lim 1) boff))
+           (blen (cond ((not (fx= (fxshr acc 59) 0)) 0) ((fx>= cl 0) cl) (t avail))))
+      (if (or (fx> blen avail) (fx> blen 67108864))
+        (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set sp 0 -1) 1 0) 2 0) 3 0)
+        (i64-vec-set (i64-vec-set (i64-vec-set sp 1 cnt) 2 boff) 3 (fxor blen (fxshl hb 32))))))
+
+  ;; Single-pass zero-alloc unboxed u64 SWAR header scanner + validator + packer (<= 8,449 B, zero alloc at -O1 & -O2).
+  ;; Inlines 24-byte (3x8 B) name + 32-byte (4x8 B) value u64 SWAR probes directly with zero u64/val phi joins or helper
+  ;; calls so every 64-bit word stays strictly unboxed in registers at both -O1 and -O2.
+  ;; acc layout: rem(0..7) | idx(8..15) | hb(16..29) | cl_p1(30..57) | no_fr(58) | no_bd(59).
   (def- span-packed-loop! ((raw str) (pos i64) (lim i64) (acc i64) (sp !i64-vec)) -> !i64-vec
     (cond
-      ((fx>= pos lim) (i64-vec-set sp 0 -1))
-      ((fx= (bytes-u16-at raw pos) 2573)
-       (i64-vec-set (i64-vec-set (i64-vec-set sp 1 (fx- (fxand (fxshr acc 8) 255) 4)) 2 pos) 3 acc))
-      ((fx= (fxand acc 255) 0) (i64-vec-set sp 0 -1))
+      ((fx>= pos lim) (span-fail! sp -1))
+      ((fx= (bytes-u16-at raw pos) 2573) (span-packed-finish! pos lim acc sp))
+      ((fx= (fxand acc 255) 0) (span-fail! sp -1))
       (t
-       (let ((col (span-scan-name-u2 raw pos)))
+       (let* ((lim8 (fx- lim 7))
+              (m7f (u64* 72340172838076673 127))
+              (m80 (u64-shl 72340172838076673 7))
+              (col
+                (if (fx> pos (fx- lim 23))
+                  (span-scan-name-u64 raw pos lim8)
+                  (let* ((w0 (bytes-u64-at raw pos))
+                         (l0 (u64-and (u64-or w0 (u64-shl 72340172838076673 5)) m7f))
+                         (d0 (u64-xor w0 (u64* 72340172838076673 45)))
+                         (b0 (u64-and (u64-and (u64-or (u64-or w0 (u64+ l0 361700864190383365)) (u64-not (u64+ l0 (u64* 72340172838076673 31))))
+                                               (u64-or d0 (u64+ (u64-and d0 m7f) m7f))) m80)))
+                    (if (not (u64= b0 0))
+                      (let ((q (fx+ pos (fxshr (i64-ctz b0) 3))))
+                        (if (fx= (byte raw q) 58) q (span-scan-name-u64 raw pos lim8)))
+                      (let* ((p1 (fx+ pos 8)) (w1 (bytes-u64-at raw p1))
+                             (l1 (u64-and (u64-or w1 (u64-shl 72340172838076673 5)) m7f))
+                             (d1 (u64-xor w1 (u64* 72340172838076673 45)))
+                             (b1 (u64-and (u64-and (u64-or (u64-or w1 (u64+ l1 361700864190383365)) (u64-not (u64+ l1 (u64* 72340172838076673 31))))
+                                                   (u64-or d1 (u64+ (u64-and d1 m7f) m7f))) m80)))
+                        (if (not (u64= b1 0))
+                          (let ((q (fx+ p1 (fxshr (i64-ctz b1) 3))))
+                            (if (fx= (byte raw q) 58) q (span-scan-name-u64 raw p1 lim8)))
+                          (let* ((p2 (fx+ pos 16)) (w2 (bytes-u64-at raw p2))
+                                 (l2 (u64-and (u64-or w2 (u64-shl 72340172838076673 5)) m7f))
+                                 (d2 (u64-xor w2 (u64* 72340172838076673 45)))
+                                 (b2 (u64-and (u64-and (u64-or (u64-or w2 (u64+ l2 361700864190383365)) (u64-not (u64+ l2 (u64* 72340172838076673 31))))
+                                                       (u64-or d2 (u64+ (u64-and d2 m7f) m7f))) m80)))
+                            (if (not (u64= b2 0))
+                              (let ((q (fx+ p2 (fxshr (i64-ctz b2) 3))))
+                                (if (fx= (byte raw q) 58) q (span-scan-name-u64 raw p2 lim8)))
+                              (span-scan-name-u64 raw (fx+ pos 24) lim8))))))))))
          (if (fx<= col pos)
-           (i64-vec-set sp 0 -1)
+           (span-fail! sp -1)
            (let* ((v0 (fx+ col 1))
-                  (cr (span-scan-val-u2 raw v0)))
+                  (cr
+                    (if (fx> v0 (fx- lim 31))
+                      (span-scan-val-u64 raw v0 lim8)
+                      (let* ((w0 (bytes-u64-at raw v0)) (l0 (u64-and w0 m7f))
+                             (b0 (u64-and (u64-or (u64-or w0 (u64+ l0 72340172838076673)) (u64-not (u64+ l0 (u64* 72340172838076673 96)))) m80)))
+                        (if (not (u64= b0 0))
+                          (let ((q (fx+ v0 (fxshr (i64-ctz b0) 3))))
+                            (if (fx= (bytes-u16-at raw q) 2573) q (span-scan-val-u64 raw v0 lim8)))
+                          (let* ((v1 (fx+ v0 8)) (w1 (bytes-u64-at raw v1)) (l1 (u64-and w1 m7f))
+                                 (b1 (u64-and (u64-or (u64-or w1 (u64+ l1 72340172838076673)) (u64-not (u64+ l1 (u64* 72340172838076673 96)))) m80)))
+                            (if (not (u64= b1 0))
+                              (let ((q (fx+ v1 (fxshr (i64-ctz b1) 3))))
+                                (if (fx= (bytes-u16-at raw q) 2573) q (span-scan-val-u64 raw v1 lim8)))
+                              (let* ((v2 (fx+ v0 16)) (w2 (bytes-u64-at raw v2)) (l2 (u64-and w2 m7f))
+                                     (b2 (u64-and (u64-or (u64-or w2 (u64+ l2 72340172838076673)) (u64-not (u64+ l2 (u64* 72340172838076673 96)))) m80)))
+                                (if (not (u64= b2 0))
+                                  (let ((q (fx+ v2 (fxshr (i64-ctz b2) 3))))
+                                    (if (fx= (bytes-u16-at raw q) 2573) q (span-scan-val-u64 raw v2 lim8)))
+                                  (let* ((v3 (fx+ v0 24)) (w3 (bytes-u64-at raw v3)) (l3 (u64-and w3 m7f))
+                                         (b3 (u64-and (u64-or (u64-or w3 (u64+ l3 72340172838076673)) (u64-not (u64+ l3 (u64* 72340172838076673 96)))) m80)))
+                                    (if (not (u64= b3 0))
+                                      (let ((q (fx+ v3 (fxshr (i64-ctz b3) 3))))
+                                        (if (and (fx< q lim) (fx= (bytes-u16-at raw q) 2573)) q (span-scan-val-u64 raw v3 lim8)))
+                                      (span-scan-val-u64 raw (fx+ v0 32) lim8))))))))))))
              (if (fx< cr v0)
-               (i64-vec-set sp 0 -1)
+               (span-fail! sp -1)
                (let ((vw (if (fx<= (fx+ v0 2) cr) (bytes-u16-at raw v0) 0)))
                  (if (and (fx= (fxand vw 255) 32) (fx>= vw 8480) (fx> (byte raw (fx- cr 1)) 32))
-                   (let* ((nl (fx- col pos))
-                          (vs (fx+ v0 1))
-                          (vl (fx- cr vs)))
+                   (let* ((nl (fx- col pos)) (vs (fx+ v0 1)) (vl (fx- cr vs)))
                      ;; Alien fixnums are 61-bit signed: vl << 48 fits strictly 12 unsigned bits (0..4095); reject >= 4096 fail-closed.
                      (if (fx>= vl 4096)
-                       (i64-vec-set sp 0 -1)
-                       (let ((acc1 (if (and (fx<= nl 17) (not (fx= (fxand (fxshr 214272 nl) 1) 0)))
-                                     (span-check-special-packed raw pos nl vs vl acc)
-                                     acc)))
+                       (span-fail! sp -1)
+                       (let* ((may-sp (and (fx<= nl 17)
+                                           (not (fx= (fxand (fxshr 214272 nl) 1) 0))
+                                           (let ((b0 (fxor (byte raw pos) 32)))
+                                             (or (fx= b0 99) (fx= b0 108) (fx= b0 116)))))
+                              (acc1 (if may-sp (span-check-special-packed raw pos nl vs vl acc) acc)))
                          (if (fx< acc1 0)
-                           (i64-vec-set sp 0 acc1)
+                           (span-fail! sp acc1)
                            (let* ((idx (fxand (fxshr acc1 8) 255))
                                   (pw (fxor pos (fxor (fxshl nl 16) (fxor (fxshl vs 32) (fxshl vl 48)))))
                                   (acc2 (fx+ acc1 (fx+ 255 (fxshl (fx+ nl vl) 16)))))
                              (span-packed-loop! raw (fx+ cr 2) lim acc2 (i64-vec-set sp idx pw)))))))
                    (span-packed-slow-ows! raw pos col cr lim acc sp))))))))))
 
-  ;; Compact packed HTTP/1.1 response span parser (zero-alloc single-pass SWAR on the common path;
+  ;; Compact packed HTTP/1.1 response span parser (zero-alloc single-pass u64 SWAR on the common path;
   ;; non-trivial special headers delegate to os-net-http1-codec-parse-spans! with a 516-slot vector).
   ;; Supports responses len <= 8,449 B with encoded value span length <= 4,095 B (sp[0..3]=status,cnt,boff,blen|(hdr_bytes<<32);
   ;; sp[4+k] = pos | nl<<16 | vs<<32 | vl<<48); rejects larger responses/values fail-closed (use parse-spans!).
   (def os-net-http1-codec-parse-spans-packed! ((raw str) (spans !i64-vec)) -> !i64-vec
     (let ((slen (len spans)) (n (len raw)))
       (if (or (fx< slen 4) (fx< n 16) (fx> n 8449)
-              (not (fx= (bytes-u56-at raw 0) 13001928209617992)))
+              (not (u64= (bytes-u64-at raw 0) (u64-or (u64-shl 825110831 32) 1347703880))))
         (if (fx= slen 0) spans (i64-vec-set spans 0 -1))
-        (let* ((w7 (bytes-u56-at raw 7))
-               (d0 (fx- (fxand (fxshr w7 16) 255) 48))
-               (d1 (fx- (fxand (fxshr w7 24) 255) 48))
-               (d2 (fx- (fxand (fxshr w7 32) 255) 48))
+        (let* ((w8 (bytes-u64-at raw 8))
+               (d0 (fx- (byte raw 9) 48))
+               (d1 (fx- (byte raw 10) 48))
+               (d2 (fx- (byte raw 11) 48))
                (code (fx+ (fx* d0 100) (fx+ (fx* d1 10) d2))))
-          (if (or (not (fx= (fxand w7 280375465148415) 35184372097073))
+          (if (or (not (u64= (u64-and w8 (u64-or (u64-shl 255 32) 255)) (u64-or (u64-shl 32 32) 32)))
                   (fx< (fxor (fx- d0 1) (fxor (fx- 5 d0) (fxor d1 (fxor (fx- 9 d1) (fxor d2 (fx- 9 d2)))))) 0)
                   (fx= code 101))
             (i64-vec-set spans 0 -1)
             (let* ((lim (fx- n 1))
-                   (cr0 (if (fx<= 20 n)
-                          (let* ((w (bytes-u56-at raw 13))
-                                 (b (span-val-bad7 w)))
-                            (if (fx= b 0)
-                              (span-scan-val-u2 raw 20)
-                              (let* ((sh (fxand (i64-ctz b) -8))
-                                     (q (fx+ 13 (fxshr sh 3))))
-                                (if (and (fx<= sh 40) (fx= (fxand (fxshr w sh) 65535) 2573))
-                                  q
-                                  (span-scan-val-edge raw q)))))
-                          (span-scan-val-tail raw 13))))
+                   (cr0 (if (and (fx>= n 17) (u64= (u64-shr w8 40) 871247) (fx= (byte raw 16) 10))
+                          15
+                          (span-scan-val-u64 raw 13 (fx- n 8)))))
               (if (fx< cr0 13)
                 (i64-vec-set spans 0 -1)
                 (let* ((cap-h (min-i64 128 (fx- slen 4)))
                        (no-fr (if (or (fx< code 200) (fx= code 204)) 1 0))
-                       (acc0 (fxor cap-h (fxor 1024 (fxshl no-fr 58))))
-                       ((s1 !i64-vec) (span-packed-loop! raw (fx+ cr0 2) lim acc0 (i64-vec-set spans 0 code)))
-                       (st1 (i64-vec-ref s1 0)))
-                  (cond
-                    ((fx= st1 -3) (span-repack-from-unpacked! raw s1))
-                    ((fx< st1 0) s1)
-                    (t
-                     (let* ((bpos (i64-vec-ref s1 2))
-                            (accf (i64-vec-ref s1 3))
-                            (hb (fxand (fxshr accf 16) 16383))
-                            (cl (fx- (fxand (fxshr accf 30) 268435455) 1))
-                            (boff (fx+ bpos 2))
-                            (avail (fx- n boff))
-                            (no-bd (or (fx< code 200) (fx= code 204) (fx= code 304)))
-                            (blen (cond (no-bd 0) ((fx>= cl 0) cl) (t avail))))
-                       (if (or (fx> blen avail) (fx> blen 67108864))
-                         (i64-vec-set s1 0 -1)
-                         (i64-vec-set (i64-vec-set s1 2 boff) 3 (fxor blen (fxshl hb 32)))))))))))))))
+                       (no-bd (if (or (fx= no-fr 1) (fx= code 304)) 1 0))
+                       (acc0 (fxor cap-h (fxor 1024 (fxor (fxshl no-fr 58) (fxshl no-bd 59)))))
+                       ((s1 !i64-vec) (span-packed-loop! raw (fx+ cr0 2) lim acc0 (i64-vec-set spans 0 code))))
+                  (if (fx= (i64-vec-ref s1 0) -3)
+                    (span-repack-from-unpacked! raw s1)
+                    s1)))))))))
 
   ;; Materialize wire-case (name . val) list and detect Content-Length presence (Connection validated by parse-spans!).
   ;; Returns (packed . (has-cl . hdrs)).
