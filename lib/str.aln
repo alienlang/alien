@@ -72,21 +72,99 @@
   (def index-of ((s str) (needle str)) -> i64
     (string-find s needle 0))
 
-  ;; Scans backwards from index i to locate the rightmost occurrence of needle in s.
-  (def- last-index-of-loop ((s str) (needle str) (i i64)) -> i64
+  ;; Scans backwards for a single byte b in s[0..i], returning its offset or -1 if absent.
+  (def- last-byte-loop ((s str) (b i64) (i i64)) -> i64
     (cond
       ((fx< i 0) -1)
-      ((string-eq-at s i needle) i)
-      (t (last-index-of-loop s needle (fx- i 1)))))
+      ((fx= (byte s i) b) i)
+      (t (last-byte-loop s b (fx- i 1)))))
 
-  ;; Returns the byte offset of the last occurrence of needle in s, or -1 if absent.
+  ;; Computes maximal suffix (ms, period) of reversed needle N'[k] = needle[nn - 1 - k] under order rev-ord.
+  (def- rtw-max-suf ((needle str) (nn i64) (rev-ord bool) (ms i64) (j i64) (k i64) (p i64)) -> (values i64 i64)
+    (if (fx>= (fx+ j k) nn)
+      (values ms p)
+      (let* ((a (byte needle (fx- (fx- nn 1) (fx+ j k))))
+             (b (byte needle (fx- (fx- nn 1) (fx+ ms k))))
+             (lt (if rev-ord (fx> a b) (fx< a b))))
+        (cond
+          (lt (let ((nj (fx+ j k))) (rtw-max-suf needle nn rev-ord ms nj 1 (fx- nj ms))))
+          ((fx= a b)
+           (if (fx= k p)
+             (rtw-max-suf needle nn rev-ord ms (fx+ j p) 1 p)
+             (rtw-max-suf needle nn rev-ord ms j (fx+ k 1) p)))
+          (t (rtw-max-suf needle nn rev-ord j (fx+ j 1) 1 1))))))
+
+  ;; True when reversed needle slices N'[0..n) and N'[per..per+n) match byte-for-byte.
+  (def- rtw-eq-prefix ((needle str) (nn i64) (per i64) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fx= (byte needle (fx- (fx- nn 1) i)) (byte needle (fx- (fx- nn 1) (fx+ per i))))
+       (rtw-eq-prefix needle nn per (fx+ i 1) n))
+      (t nil)))
+
+  ;; Advances i in [i, nn) while H'[pos + i] == N'[i], returning the first mismatch or nn.
+  (def- rtw-scan-right ((s str) (ns i64) (needle str) (nn i64) (pos i64) (i i64)) -> i64
+    (if (or (fx>= i nn)
+            (not (fx= (byte s (fx- (fx- ns 1) (fx+ pos i))) (byte needle (fx- (fx- nn 1) i)))))
+      i
+      (rtw-scan-right s ns needle nn pos (fx+ i 1))))
+
+  ;; Retreats j from j down to mem while H'[pos + j] == N'[j], returning the first mismatch or mem - 1.
+  (def- rtw-scan-left ((s str) (ns i64) (needle str) (nn i64) (pos i64) (j i64) (mem i64)) -> i64
+    (if (or (fx< j mem)
+            (not (fx= (byte s (fx- (fx- ns 1) (fx+ pos j))) (byte needle (fx- (fx- nn 1) j)))))
+      j
+      (rtw-scan-left s ns needle nn pos (fx- j 1) mem)))
+
+  ;; Periodic Crochemore-Perrin Two-Way loop over reversed indices (O(n + m) time, O(1) space).
+  (def- rtw-search-per ((s str) (ns i64) (needle str) (nn i64) (ell i64) (per i64) (lim i64)
+                        (pos i64) (mem i64)) -> i64
+    (if (fx> pos lim)
+      -1
+      (let* ((start (if (fx> ell mem) ell mem))
+             (i (rtw-scan-right s ns needle nn pos start)))
+        (if (fx< i nn)
+          (rtw-search-per s ns needle nn ell per lim (fx+ pos (fx+ (fx- i ell) 1)) 0)
+          (let ((j (rtw-scan-left s ns needle nn pos (fx- ell 1) mem)))
+            (if (fx< j mem)
+              (fx- lim pos)
+              (rtw-search-per s ns needle nn ell per lim (fx+ pos per) (fx- nn per))))))))
+
+  ;; Non-periodic Crochemore-Perrin Two-Way loop over reversed indices (O(n + m) time, O(1) space).
+  (def- rtw-search-aper ((s str) (ns i64) (needle str) (nn i64) (ell i64) (q i64) (lim i64) (pos i64)) -> i64
+    (if (fx> pos lim)
+      -1
+      (let ((i (rtw-scan-right s ns needle nn pos ell)))
+        (if (fx< i nn)
+          (rtw-search-aper s ns needle nn ell q lim (fx+ pos (fx+ (fx- i ell) 1)))
+          (let ((j (rtw-scan-left s ns needle nn pos (fx- ell 1) 0)))
+            (if (fx< j 0)
+              (fx- lim pos)
+              (rtw-search-aper s ns needle nn ell q lim (fx+ pos q))))))))
+
+  ;; Runs O(n + m) time, O(1) space reverse Two-Way search for nn >= 2.
+  (def- last-index-of-tw ((s str) (ns i64) (needle str) (nn i64)) -> i64
+    (bind ((ms1 i64) (p1 i64)) (rtw-max-suf needle nn nil -1 0 1 1)
+      (bind ((ms2 i64) (p2 i64)) (rtw-max-suf needle nn t -1 0 1 1)
+        (let* ((use1 (fx>= ms1 ms2))
+               (ell (fx+ (if use1 ms1 ms2) 1))
+               (per (if use1 p1 p2))
+               (lim (fx- ns nn)))
+          (if (and (fx>= per ell) (fx<= (fx+ per ell) nn) (rtw-eq-prefix needle nn per 0 ell))
+            (rtw-search-per s ns needle nn ell per lim 0 0)
+            (let* ((rlen (fx- nn ell))
+                   (q (fx+ (if (fx> ell rlen) ell rlen) 1)))
+              (rtw-search-aper s ns needle nn ell q lim 0)))))))
+
+  ;; Returns the byte offset of the last occurrence of needle in s, or -1 if absent (O(n + m) time, O(1) space).
   (def last-index-of ((s str) (needle str)) -> i64
     (let ((ns (len s))
           (nn (len needle)))
       (cond
         ((fx= nn 0) ns)
         ((fx> nn ns) -1)
-        (t (last-index-of-loop s needle (fx- ns nn))))))
+        ((fx= nn 1) (last-byte-loop s (byte needle 0) (fx- ns 1)))
+        (t (last-index-of-tw s ns needle nn)))))
 
   ;; Returns t iff s is empty or contains only ASCII whitespace bytes.
   (def blank-p ((s str)) -> bool
@@ -350,10 +428,6 @@
       ((fx= (fxand k 1) 1)
        (repeat-loop (cat chunk chunk) (fxshr k 1) (cons chunk acc)))
       (t (repeat-loop (cat chunk chunk) (fxshr k 1) acc))))
-
-  ;; Maximum byte length of a runtime string (64 MiB), checked upfront to prevent oversized allocations.
-  (def- max-str-bytes () -> i64
-    67108864)
 
   ;; True when x is an exact integer (fixnum or BigInt, not f64 or non-number).
   (def- exact-int-p (x) -> bool
