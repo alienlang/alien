@@ -1960,6 +1960,16 @@ Across Llama-3.2 `1B` and `3B` at `8` and `16` threads (`prompt_len=32`, `max_ne
 
 Additional verified CPU microkernel, compiler, and RecSys capabilities:
 
+- **Portable Audio, Vision & Attention CPU Ops (`ext/ml/rt_cpu_pr1_ops.h`, `lib/ml/ops_cpu_fuse.aln`, [`bench/ml/results_cpu_pr1_ops.json`](../bench/ml/results_cpu_pr1_ops.json))**:
+  - Compute kernels (`t-istft`, `t-conv1d`, `t-conv2d`, `t-conv-transpose2d`, `t-sdpa` with causal/bias support, and `t-rope-interleaved`) dispatch AVX-512 via runtime CPUID on portable builds.
+  - `t-pad-1d` and `t-pad-2d` use multi-threaded `memcpy`, fill, and reflect loops, and `.safetensors` snapshot loading uses parallel `pread(2)` I/O.
+  - Alien beats PyTorch CPU across all 23 matched 8-thread EPYC-Genoa cells (`1.04x` to `12.97x` faster).
+  - Alien beats matched 8-thread SciPy `istft` (`scipy.fft.set_workers(8)`) across all 4 sizes (`11.65x` to `24.82x` faster).
+  - f64 iSTFT verified relative L2 error: `<= 5.1e-16`.
+  - f64 iSTFT verified max absolute error: `<= 2.3e-15`.
+  - f32 ML ops verified relative L2 error: `<= 1.45e-6`.
+  - f32 ML ops verified max absolute error: `<= 1.2e-5`.
+  - Pad, RoPE, and `.safetensors` snapshot loads match reference outputs with `0.0` elementwise error.
 - **AVX2/F16C Mixed-Precision & Decode Kernels (`ext/ml/rt_ops.h`)**:
   - Cuts latency by `-88.3%` on FP16 GEMM, `-74.3%` on BF16 GEMM, `-76.6%` on FP32 decode projection, and `-93.9%` on scalar broadcast while preserving exhaustive bit-exact `f16`/`bf16` parity.
 - **Compiler & Tokenizer Optimizations**: `-57.4%` BPE encoding latency via merge-rank edge caching (`lib/ml/bpe.aln`) and `-21.5%` FlashAttention-2 forward time via clipped tile bounds (`lib/ml/flash_attn.aln`).
@@ -2429,7 +2439,7 @@ Run `./tests/ml/run_ml_tests.aln m14` (also included in `./tests/ml/run_ml_tests
   - [`examples/ml/train_minigpt.aln`](../examples/ml/train_minigpt.aln), [`examples/ml/train_ddp_minigpt.aln`](../examples/ml/train_ddp_minigpt.aln), [`examples/ml/gpt2_lora_demo.aln`](../examples/ml/gpt2_lora_demo.aln), [`examples/ml/train_dlrm.aln`](../examples/ml/train_dlrm.aln).
   - [`serve_llm.aln` HTTP/SSE self-test](../examples/ml/serve_llm.aln): runs via `./build/alien --acr -O1 --lib-dir lib --file examples/ml/serve_llm.aln --run xa-cli-main`.
 - **Standalone Test, Benchmark & Utility Runners**: [`tests/ml/run_ml_tests.aln`](../tests/ml/run_ml_tests.aln), [`bench/ml/run_bench.aln`](../bench/ml/run_bench.aln), and the opt-in native checkpoint/scorecard/recommender CLIs and batching model server in [`tools/aln/`](../tools/aln/README.md) (`make build-aln-tools`).
-- **Library Modules (`lib/ml/`, 322 `.aln` modules total; 195 primary domain modules highlighted below)**:
+- **Library Modules (`lib/ml/`, 324 `.aln` modules total; 195 primary domain modules highlighted below)**:
   - **Numeric substrate & formal proofs (14)**:
     - Core: `num.aln`, `math_pure.aln`, `bin_codec.aln`, `philox.aln`, `shape.aln`.
     - Extracted proofs: `verify_num.aln`, `verify_pytree.aln`, `verify_gpu.aln`, `verify_fusion_laws.aln`, `verify_paged_kv.aln`, `verify_infer.aln`, `verify_mem_plan.aln`, `verify_checkpoint.aln`, `verify_tbe_hstu.aln` (209 extracted + 391 hand-modeled in `bench/verify/ml/*.lean` = 600 total, `0 sorry`).

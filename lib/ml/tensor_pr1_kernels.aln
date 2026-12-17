@@ -1,0 +1,492 @@
+;;; lib/ml/tensor_pr1_kernels.aln -- Opt-in pure evaluators for t-istft & t-conv-transpose2d
+;;;
+;;; Kept separate from lib/ml/tensor.aln and lib/ml/tensor_kernels.aln so unrelated ML apps
+;;; pay zero binary-size or compile-time cost when t-istft and t-conv-transpose2d are unused.
+
+(module ml.tensor_pr1_kernels
+  (import ml.num :as num)
+  (import ml.math_pure :as mp)
+  (export eval-istft-f64-pv eval-conv-transpose2d-pv
+          eval-istft-f64-node eval-conv-transpose2d-node)
+
+  ;; Coerces a numeric buffer element (i64, f64, or bool) to f64.
+  (def- to-f64 ((v any)) -> f64
+    (cond
+      ((f64p v) v)
+      ((numberp v) (f64 v))
+      ((eq v t) 1.0)
+      ((null v) 0.0)
+      (t (error "tensor: cannot convert value to f64"))))
+
+  ;; Single-rounded IEEE-754 round-to-nearest-even for f16/bf16 directly on f64 bits (zero bin_codec macro import).
+  (def- p1k-round-lowp ((v f64) (emin i64) (emax i64) (mbits i64)) -> f64
+    (if (or (not (f64= v v)) (f64= v 0.0)) v
+      (let* ((b (f64->bits v))
+             (sbit (u64-and b (u64-shl 1 63)))
+             (ab (u64-and b (u64- (u64-shl 1 63) 1)))
+             (be0 (u64-and (u64-shr ab 52) 2047))
+             (be (if (fixnump be0) be0 0)))
+        (cond
+          ((fx= be 2047) v)
+          ((fx= be 0) (bits->f64 sbit))
+          (t
+           (let ((e (fx- be 1023)))
+             (cond
+               ((fx> e emax) (bits->f64 (u64-or sbit (u64-shl 2047 52))))
+               ((fx>= e emin)
+                (let* ((sh (fx- 52 mbits))
+                       (unit (u64-shl 1 sh))
+                       (mask (u64- unit 1))
+                       (half (u64-shl 1 (fx- sh 1)))
+                       (rem (u64-and ab mask))
+                       (lsb (u64-and (u64-shr ab sh) 1))
+                       (trunc (u64- ab rem))
+                       (rb (if (or (u64> rem half) (and (u64= rem half) (not (u64= lsb 0))))
+                             (u64+ trunc unit) trunc))
+                       (nbe0 (u64-and (u64-shr rb 52) 2047))
+                       (nbe (if (fixnump nbe0) nbe0 0)))
+                  (if (fx> (fx- nbe 1023) emax)
+                    (bits->f64 (u64-or sbit (u64-shl 2047 52)))
+                    (bits->f64 (u64-or sbit rb)))))
+               ((fx< e (fx- (fx- emin mbits) 1)) (bits->f64 sbit))
+               (t
+                (let* ((ax (bits->f64 ab))
+                       (sc (istft-pow2-norm (fx- mbits emin)))
+                       (u (f64* ax sc))
+                       (fl (f64-floor u))
+                       (fr (f64- u fl))
+                       (even-p (f64= (f64- fl (f64* 2.0 (f64-floor (f64* 0.5 fl)))) 0.0))
+                       (ui (if (or (f64> fr 0.5) (and (f64= fr 0.5) (not even-p))) (f64+ fl 1.0) fl))
+                       (res (f64* ui (istft-pow2-norm (fx- emin mbits)))))
+                  (bits->f64 (u64-or sbit (f64->bits res))))))))))))
+
+  ;; Rounds a float value to the target dtype (f32, bf16, f16, or f64).
+  (def- p1k-round-flt ((dt sym) (v f64)) -> f64
+    (cond
+      ((eq dt 'f32) (num/f32-round v))
+      ((eq dt 'bf16) (p1k-round-lowp v -126 127 7))
+      ((eq dt 'f16) (p1k-round-lowp v -14 15 10))
+      (t v)))
+
+  ;; Pre-rounds a persistent vector to f16/bf16 so pure evaluation matches cast-before-op semantics.
+  (def- p1k-round-pvec ((pv any) (i i64) (n i64) (dt sym) (dst any)) -> any
+    (if (fx>= i n) dst
+      (p1k-round-pvec pv (fx+ i 1) n dt (pvec-push dst (p1k-round-flt dt (to-f64 (pvec-ref pv i)))))))
+
+
+  ;; Builds a centered window f64-vec of length n-fft normalized by wmax (prevents 1e200 overflow).
+  ;; Extracts exact IEEE-754 base-2 exponent of positive finite f64 x (handles subnormals).
+  (def- istft-ilogb ((x f64)) -> i64
+    (let* ((ax (if (f64< x 0.0) (f64- 0.0 x) x))
+           (b (f64->bits ax))
+           (be0 (u64-and (u64-shr b 52) 2047))
+           (be (if (fixnump be0) be0 0)))
+      (if (fx> be 0) (fx- be 1023)
+        (let* ((xs (f64* ax 18014398509481984.0))
+               (bs (f64->bits xs))
+               (bes0 (u64-and (u64-shr bs 52) 2047))
+               (bes (if (fixnump bes0) bes0 0)))
+          (fx- bes 1077)))))
+
+  ;; Exact power-of-two factor 2^e for normal exponent e in [-1022, 1023].
+  (def- istft-pow2-norm ((e i64)) -> f64
+    (bits->f64 (u64-shl (u64+ e 1023) 52)))
+
+  ;; Exact IEEE-754 ldexp(x, e) via staged power-of-two multiplications (0 rounding error on normals).
+  (def- istft-ldexp ((x f64) (e i64)) -> f64
+    (cond
+      ((or (f64= x 0.0) (fx= e 0)) x)
+      ((fx> e 1023) (istft-ldexp (f64* x (istft-pow2-norm 1023)) (fx- e 1023)))
+      ((fx< e -1022) (istft-ldexp (f64* x (istft-pow2-norm -1022)) (fx+ e 1022)))
+      (t (f64* x (istft-pow2-norm e)))))
+
+  ;; Center-pads raw window wpv into length n-fft f64-vec, rejects non-finite entries, and returns (values wpad wmax).
+  (def- istft-pad-raw-win ((wpv any) (wlen i64) (pad-l i64) (i i64) (wmax f64) (dst !f64-vec))
+    -> (values f64-vec f64)
+    (if (fx>= i wlen) (values dst wmax)
+      (let ((v (to-f64 (pvec-ref wpv i))))
+        (if (not (num/f64-finite-p v))
+          (error "ml-eval-pure: istft-f64 non-finite window")
+          (let ((av (if (f64< v 0.0) (f64- 0.0 v) v)))
+            (istft-pad-raw-win wpv wlen pad-l (fx+ i 1) (if (f64> av wmax) av wmax)
+                               (f64-vec-set dst (fx+ pad-l i) v)))))))
+
+  ;; Bit-reversal permutation index for length-m radix-2 FFT.
+  (def- bitrev ((x i64) (bits i64) (acc i64)) -> i64
+    (if (fx<= bits 0) acc (bitrev (fxshr x 1) (fx- bits 1) (fx+ (fxshl acc 1) (fxand x 1)))))
+
+  ;; Computes log2 of power-of-two n.
+  (def- ilog2 ((n i64) (acc i64)) -> i64
+    (if (fx<= n 1) acc (ilog2 (fxshr n 1) (fx+ acc 1))))
+
+  ;; Precomputes M real-IFFT unpack cosines and sines once per eval-istft-f64-pv call (exact at k=0 and k=m/2).
+  (def- istft-build-unpack-tw ((m i64) (n-fft i64) (k i64) (ucos !f64-vec) (usin !f64-vec))
+    -> (values f64-vec f64-vec)
+    (if (fx>= k m) (values ucos usin)
+      (let* ((ang (f64/ (f64* 6.283185307179586476925286766559 (f64 k)) (f64 n-fft)))
+             (cv (cond ((fx= k 0) 1.0) ((fx= (fxshl k 1) m) 0.0) (t (mp/cos ang))))
+             (sv (cond ((fx= k 0) 0.0) ((fx= (fxshl k 1) m) 1.0) (t (mp/sin ang)))))
+        (istft-build-unpack-tw m n-fft (fx+ k 1) (f64-vec-set ucos k cv) (f64-vec-set usin k sv)))))
+
+  ;; Fills one radix-2 stage's exact precomputed twiddles into packed linear !f64-vec ftw (exact at j=0 and j=half/2).
+  (def- istft-build-stage-tw ((m i64) (len-s i64) (half i64) (j i64) (ftw !f64-vec)) -> !f64-vec
+    (if (fx>= j half) ftw
+      (let* ((ang (f64/ (f64* 6.283185307179586476925286766559 (f64 j)) (f64 len-s)))
+             (cv (cond ((fx= j 0) 1.0) ((fx= (fxshl j 1) half) 0.0) (t (mp/cos ang))))
+             (sv (cond ((fx= j 0) 0.0) ((fx= (fxshl j 1) half) 1.0) (t (mp/sin ang))))
+             (idx (fx+ (fx- half 1) j)))
+        (istft-build-stage-tw m len-s half (fx+ j 1)
+                              (f64-vec-set (f64-vec-set ftw idx cv) (fx+ m idx) sv)))))
+
+  ;; Precomputes exact per-stage radix-2 FFT twiddles into packed f64-vec ftw (zero drift at n-fft=65536).
+  (def- istft-build-fft-tw ((m i64) (len-s i64) (ftw !f64-vec)) -> f64-vec
+    (if (fx> len-s m) ftw
+      (istft-build-fft-tw m (fxshl len-s 1) (istft-build-stage-tw m len-s (fxshr len-s 1) 0 ftw))))
+
+  ;; Computes (values fmax fmin-nz) across one frame [off..off+m] and rejects non-finite spectrum values.
+  (def- istft-frame-minmax ((rpv any) (ipv any) (off i64) (k i64) (m i64)
+                            (fmax f64) (fmin f64)) -> (values f64 f64)
+    (if (fx> k m) (values fmax fmin)
+      (let ((rv (to-f64 (pvec-ref rpv (fx+ off k)))) (iv (to-f64 (pvec-ref ipv (fx+ off k)))))
+        (if (not (and (num/f64-finite-p rv) (num/f64-finite-p iv)))
+          (error "ml-eval-pure: istft-f64 non-finite spectrum")
+          (let* ((ar (if (f64< rv 0.0) (f64- 0.0 rv) rv))
+                 (ai (if (f64< iv 0.0) (f64- 0.0 iv) iv))
+                 (mx (if (f64> ar ai) ar ai))
+                 (nfmax (if (f64> mx fmax) mx fmax))
+                 (m1 (if (and (f64> ar 0.0) (or (f64= fmin 0.0) (f64< ar fmin))) ar fmin))
+                 (m2 (if (and (f64> ai 0.0) (or (f64= m1 0.0) (f64< ai m1))) ai m1)))
+            (istft-frame-minmax rpv ipv off (fx+ k 1) m nfmax m2))))))
+
+  ;; Finds max(|v|) in [off..off+m] strictly below hi-cap (when has-hi is true) for multi-scale band peeling.
+  (def- istft-band-max ((rpv any) (ipv any) (off i64) (k i64) (m i64)
+                        (has-hi bool) (hi-cap f64) (acc f64)) -> f64
+    (if (fx> k m) acc
+      (let* ((rv (to-f64 (pvec-ref rpv (fx+ off k)))) (iv (to-f64 (pvec-ref ipv (fx+ off k))))
+             (ar (if (f64< rv 0.0) (f64- 0.0 rv) rv))
+             (ai (if (f64< iv 0.0) (f64- 0.0 iv) iv))
+             (a1 (if (and (f64> ar acc) (or (not has-hi) (f64< ar hi-cap))) ar acc))
+             (a2 (if (and (f64> ai a1) (or (not has-hi) (f64< ai hi-cap))) ai a1)))
+        (istft-band-max rpv ipv off (fx+ k 1) m has-hi hi-cap a2))))
+
+  ;; Returns scaled bin value if |v| falls inside [lo-cut, hi-cap), else 0.0.
+  (def- istft-band-bin ((v f64) (ne i64) (masked bool) (lo-cut f64) (has-hi bool) (hi-cap f64)) -> f64
+    (if (not masked) (istft-ldexp v ne)
+      (let ((av (if (f64< v 0.0) (f64- 0.0 v) v)))
+        (if (and (not (f64< av lo-cut)) (or (not has-hi) (f64< av hi-cap)))
+          (istft-ldexp v ne)
+          0.0))))
+
+  ;; Unpacks one exponent-scaled frame (or magnitude band when masked) into bit-reversed linear !f64-vec abuf.
+  (def- istft-unpack-frame ((rpv any) (ipv any) (off i64) (m i64) (bits i64) (fe i64)
+                            (masked bool) (lo-cut f64) (has-hi bool) (hi-cap f64)
+                            (ucos f64-vec) (usin f64-vec) (k i64)
+                            (abuf !f64-vec)) -> !f64-vec
+    (if (fx>= k m) abuf
+      (let ((j (bitrev k bits 0)) (ne (fx- 0 fe)))
+        (if (fx= k 0)
+          (let ((x0 (istft-band-bin (to-f64 (pvec-ref rpv off)) ne masked lo-cut has-hi hi-cap))
+                (xm (istft-band-bin (to-f64 (pvec-ref rpv (fx+ off m))) ne masked lo-cut has-hi hi-cap)))
+            (istft-unpack-frame rpv ipv off m bits fe masked lo-cut has-hi hi-cap ucos usin 1
+                                (f64-vec-set (f64-vec-set abuf j (f64+ (f64* 0.5 x0) (f64* 0.5 xm)))
+                                             (fx+ m j) (f64- (f64* 0.5 x0) (f64* 0.5 xm)))))
+          (let* ((mk (fx- m k))
+                 (xr1 (istft-band-bin (to-f64 (pvec-ref rpv (fx+ off k))) ne masked lo-cut has-hi hi-cap))
+                 (xi1 (istft-band-bin (to-f64 (pvec-ref ipv (fx+ off k))) ne masked lo-cut has-hi hi-cap))
+                 (xr2 (istft-band-bin (to-f64 (pvec-ref rpv (fx+ off mk))) ne masked lo-cut has-hi hi-cap))
+                 (xi2 (istft-band-bin (to-f64 (pvec-ref ipv (fx+ off mk))) ne masked lo-cut has-hi hi-cap))
+                 (c (f64-vec-ref ucos k)) (s (f64-vec-ref usin k))
+                 (er (f64+ (f64* 0.5 xr1) (f64* 0.5 xr2))) (ei (f64- (f64* 0.5 xi1) (f64* 0.5 xi2)))
+                 (dr (f64- (f64* 0.5 xr1) (f64* 0.5 xr2))) (di (f64+ (f64* 0.5 xi1) (f64* 0.5 xi2)))
+                 (tr (f64+ (f64* s dr) (f64* c di)))
+                 (ti (f64- (f64* c dr) (f64* s di))))
+            (istft-unpack-frame rpv ipv off m bits fe masked lo-cut has-hi hi-cap ucos usin (fx+ k 1)
+                                (f64-vec-set (f64-vec-set abuf j (f64- er tr))
+                                             (fx+ m j) (f64+ ei ti))))))))
+
+  ;; Inner butterfly loop using exact precomputed stage twiddles ftw (in-place linear !f64-vec).
+  (def- istft-fft-inner ((abuf !f64-vec) (m i64) (base i64) (half i64) (tw-off i64)
+                        (ftw f64-vec) (j i64)) -> !f64-vec
+    (if (fx>= j half) abuf
+      (let* ((i0 (fx+ base j)) (i1 (fx+ i0 half))
+             (m0 (fx+ m i0)) (m1 (fx+ m i1))
+             (ur (f64-vec-ref abuf i0)) (ui (f64-vec-ref abuf m0))
+             (vr (f64-vec-ref abuf i1)) (vi (f64-vec-ref abuf m1))
+             (ti0 (fx+ tw-off j))
+             (wr (f64-vec-ref ftw ti0)) (wi (f64-vec-ref ftw (fx+ m ti0)))
+             (tr (f64- (f64* vr wr) (f64* vi wi)))
+             (ti (f64+ (f64* vr wi) (f64* vi wr)))
+             ((b1 !f64-vec) (f64-vec-set (f64-vec-set abuf i0 (f64+ ur tr)) i1 (f64- ur tr)))
+             ((b2 !f64-vec) (f64-vec-set (f64-vec-set b1 m0 (f64+ ui ti)) m1 (f64- ui ti))))
+        (istft-fft-inner b2 m base half tw-off ftw (fx+ j 1)))))
+
+  ;; Group loop for one stage of radix-2 DIT IFFT (linear !f64-vec).
+  (def- istft-fft-groups ((abuf !f64-vec) (m i64) (len-s i64) (half i64) (tw-off i64)
+                         (ftw f64-vec) (base i64)) -> !f64-vec
+    (if (fx>= base m) abuf
+      (let (((b1 !f64-vec) (istft-fft-inner abuf m base half tw-off ftw 0)))
+        (istft-fft-groups b1 m len-s half tw-off ftw (fx+ base len-s)))))
+
+  ;; Stage loop for length-m radix-2 DIT complex IFFT (linear !f64-vec, precomputed twiddles).
+  (def- istft-fft-stages ((abuf !f64-vec) (m i64) (len-s i64) (ftw f64-vec)) -> !f64-vec
+    (if (fx> len-s m) abuf
+      (let* ((half (fxshr len-s 1))
+             ((b1 !f64-vec) (istft-fft-groups abuf m len-s half (fx- half 1) ftw 0)))
+        (istft-fft-stages b1 m (fxshl len-s 1) ftw))))
+
+  ;; Computes per-sample max-|w| exponent across all covering frames for [0..raw-len).
+  (def- istft-smax-frame ((wpad f64-vec) (base i64) (n-fft i64) (j i64) (smax !f64-vec)) -> !f64-vec
+    (if (fx>= j n-fft) smax
+      (let* ((pos (fx+ base j))
+             (wv (f64-vec-ref wpad j))
+             (av (if (f64< wv 0.0) (f64- 0.0 wv) wv))
+             (cur (f64-vec-ref smax pos)))
+        (istft-smax-frame wpad base n-fft (fx+ j 1)
+                          (if (f64> av cur) (f64-vec-set smax pos av) smax)))))
+
+  ;; Loops over frames to compute exact per-sample max active window tap |w| in O(nf * n-fft).
+  (def- istft-build-smax ((wpad f64-vec) (nf i64) (hop i64) (n-fft i64) (f i64) (smax !f64-vec)) -> f64-vec
+    (if (fx>= f nf) smax
+      (istft-build-smax wpad nf hop n-fft (fx+ f 1) (istft-smax-frame wpad (fx* f hop) n-fft 0 smax))))
+
+  ;; Converts per-sample max-|w| into per-sample integer exponent i64-vec (0 when max-|w|==0).
+  (def- istft-smax-to-ew ((smax f64-vec) (i i64) (n i64) (ew !i64-vec)) -> i64-vec
+    (if (fx>= i n) ew
+      (let ((sv (f64-vec-ref smax i)))
+        (istft-smax-to-ew smax (fx+ i 1) n (i64-vec-set ew i (if (f64> sv 0.0) (istft-ilogb sv) 0))))))
+
+  ;; Adds one range-safe windowed sample into 64 fixed 52-bit exponent buckets [-1144..+2184]; adds wl^2 only when add-env is true.
+  (def- istft-ola-sample ((pos i64) (raw-len i64) (xv f64) (wv f64) (ewp i64) (fe i64)
+                          (add-env bool) (obuf !f64-vec)) -> !f64-vec
+    (let* ((wl (istft-ldexp wv (fx- 0 ewp)))
+           ((b0 !f64-vec) (if add-env (f64-vec-set obuf pos (f64+ (f64-vec-ref obuf pos) (f64* wl wl))) obuf)))
+      (if (or (f64= wv 0.0) (f64= xv 0.0)) b0
+        (let* ((we (istft-ilogb wv))
+               (wm (istft-ldexp wv (fx- 0 we)))
+               (tm (f64* xv wm)))
+          (if (f64= tm 0.0) b0
+            (let* ((te (istft-ilogb tm))
+                   (tnorm (istft-ldexp tm (fx- 0 te)))
+                   (true-e (fx+ (fx- (fx+ fe we) (fxshl ewp 1)) te)))
+              (if (fx< true-e -1144) b0
+                (let* ((bi0 (fx/ (fx+ true-e 1144) 52))
+                       (bi (cond ((fx< bi0 0) 0) ((fx> bi0 63) 63) (t bi0)))
+                       (bc (fx+ -1144 (fx* 52 bi)))
+                       (idx (fx+ raw-len (fx+ (fxshl pos 6) bi))))
+                  (f64-vec-set b0 idx (f64+ (f64-vec-ref b0 idx) (istft-ldexp tnorm (fx- true-e bc))))))))))))
+
+  ;; Accumulates one exponent-scaled frame into packed linear !f64-vec obuf using per-sample exponents ew.
+  (def- istft-ola-frame ((abuf f64-vec) (wpad f64-vec) (ew i64-vec) (inv-m f64) (fe i64)
+                         (add-env bool) (base i64) (raw-len i64) (m i64) (n i64) (obuf !f64-vec)) -> !f64-vec
+    (if (fx>= n m) obuf
+      (let* ((j0 (fxshl n 1)) (j1 (fx+ j0 1))
+             (i0 (fx+ base j0)) (i1 (fx+ base j1))
+             ((b1 !f64-vec) (istft-ola-sample i0 raw-len (f64* (f64-vec-ref abuf n) inv-m)
+                                              (f64-vec-ref wpad j0) (i64-vec-ref ew i0) fe add-env obuf))
+             ((b2 !f64-vec) (istft-ola-sample i1 raw-len (f64* (f64-vec-ref abuf (fx+ m n)) inv-m)
+                                              (f64-vec-ref wpad j1) (i64-vec-ref ew i1) fe add-env b1)))
+        (istft-ola-frame abuf wpad ew inv-m fe add-env base raw-len m (fx+ n 1) b2))))
+
+  ;; Peels at most 7 magnitude bands (width 450 bits) for mixed-scale extreme frames while accumulating window energy once.
+  (def- istft-frame-bands ((rpv any) (ipv any) (off i64) (wpad f64-vec) (ew i64-vec)
+                          (ucos f64-vec) (usin f64-vec) (ftw f64-vec)
+                          (base i64) (raw-len i64) (m i64) (bits i64) (inv-m f64)
+                          (band i64) (has-hi bool) (hi-cap f64) (obuf !f64-vec)) -> !f64-vec
+    (if (fx>= band 7) obuf
+      (let ((bmax (istft-band-max rpv ipv off 0 m has-hi hi-cap 0.0)))
+        (if (f64= bmax 0.0) obuf
+          (let* ((fe0 (istft-ilogb bmax))
+                 (fe (if (fx< fe0 -1022) -1022 fe0))
+                 (lo-cut (if (fx> fe -572) (istft-ldexp 1.0 (fx- fe 450)) 0.0))
+                 ((a1 !f64-vec) (istft-unpack-frame rpv ipv off m bits fe t lo-cut has-hi hi-cap
+                                                    ucos usin 0 (f64-vec-make (fxshl m 1) 0.0)))
+                 (a2 (istft-fft-stages a1 m 2 ftw))
+                 ((o1 !f64-vec) (istft-ola-frame a2 wpad ew inv-m fe (fx= band 0) base raw-len m 0 obuf)))
+            (if (f64= lo-cut 0.0) o1
+              (istft-frame-bands rpv ipv off wpad ew ucos usin ftw base raw-len m bits inv-m
+                                 (fx+ band 1) t lo-cut o1)))))))
+
+  ;; Loops over all frames accumulating exponent-safe OLA and locally scaled window energy in O(nf * N log N).
+  (def- istft-frames-pure ((rpv any) (ipv any) (wpad f64-vec) (ew i64-vec)
+                          (ucos f64-vec) (usin f64-vec) (ftw f64-vec)
+                          (nf i64) (nb i64) (hop i64) (raw-len i64) (m i64) (bits i64) (inv-m f64) (f i64)
+                          (obuf !f64-vec)) -> f64-vec
+    (if (fx>= f nf) obuf
+      (let ((off (fx* f nb)) (base (fx* f hop)))
+        (bind (fmax fmin) (istft-frame-minmax rpv ipv off 0 m 0.0 0.0)
+          (if (and (f64> fmax 0.0) (f64> fmin 0.0)
+                   (fx> (fx- (istft-ilogb fmax) (istft-ilogb fmin)) 450))
+            (let (((o1 !f64-vec) (istft-frame-bands rpv ipv off wpad ew ucos usin ftw base raw-len m bits inv-m
+                                                    0 nil 0.0 obuf)))
+              (istft-frames-pure rpv ipv wpad ew ucos usin ftw nf nb hop raw-len m bits inv-m (fx+ f 1) o1))
+            (let* ((fe0 (if (or (f64> fmax 1.0e150) (and (f64> fmax 0.0) (f64< fmax 1.0e-150))
+                                (and (f64> fmin 0.0) (f64< fmin 1.0e-150)))
+                          (istft-ilogb fmax) 0))
+                   (fe (if (fx< fe0 -1022) -1022 fe0))
+                   ((a1 !f64-vec) (istft-unpack-frame rpv ipv off m bits fe nil 0.0 nil 0.0
+                                                      ucos usin 0 (f64-vec-make (fxshl m 1) 0.0)))
+                   (a2 (istft-fft-stages a1 m 2 ftw))
+                   ((o1 !f64-vec) (istft-ola-frame a2 wpad ew inv-m fe t base raw-len m 0 obuf)))
+              (istft-frames-pure rpv ipv wpad ew ucos usin ftw nf nb hop raw-len m bits inv-m (fx+ f 1) o1)))))))
+
+  ;; Sums 64 fixed 52-bit exponent buckets from top down with dynamic re-centering (preserves exact cancellation!).
+  (def- istft-sum-bands ((obuf f64-vec) (bbase i64) (bi i64) (acc-m f64) (acc-e i64)) -> (values f64 i64)
+    (if (fx< bi 0) (values acc-m acc-e)
+      (let ((bv (f64-vec-ref obuf (fx+ bbase bi))))
+        (if (f64= bv 0.0)
+          (istft-sum-bands obuf bbase (fx- bi 1) acc-m acc-e)
+          (let ((bc (fx+ -1144 (fx* 52 bi))))
+            (if (f64= acc-m 0.0)
+              (let ((be (istft-ilogb bv)))
+                (istft-sum-bands obuf bbase (fx- bi 1) (istft-ldexp bv (fx- 0 be)) (fx+ bc be)))
+              (let* ((sh (fx- bc acc-e))
+                     (nm (if (fx> sh -1074) (f64+ acc-m (istft-ldexp bv sh)) acc-m)))
+                (if (f64= nm 0.0)
+                  (istft-sum-bands obuf bbase (fx- bi 1) 0.0 0)
+                  (let ((ae (istft-ilogb nm)))
+                    (istft-sum-bands obuf bbase (fx- bi 1) (istft-ldexp nm (fx- 0 ae)) (fx+ acc-e ae)))))))))))
+
+  ;; Normalizes trimmed slice [trim, trim + eff-len) using locally scaled per-sample NOLA and 64-bucket exponent space.
+  (def- istft-norm-pvec ((obuf f64-vec) (ew i64-vec) (center bool) (raw-len i64)
+                         (trim i64) (i i64) (eff-len i64) (dst any)) -> any
+    (if (fx>= i eff-len) dst
+      (let* ((pos (fx+ trim i))
+             (el (f64-vec-ref obuf pos))
+             (ewp (i64-vec-ref ew pos))
+             (ok (and (f64> el 0.0)
+                      (or (fx> ewp -18) (f64> (istft-ldexp (f64sqrt el) ewp) 3.1622776601683795e-6)))))
+        (cond
+          (ok
+           (bind (am ae) (istft-sum-bands obuf (fx+ raw-len (fxshl pos 6)) 63 0.0 0)
+             (let ((v (if (f64= am 0.0) 0.0 (istft-ldexp (f64/ am el) ae))))
+               (if (not (num/f64-finite-p v))
+                 (error "ml-eval-pure: istft-f64 output overflow")
+                 (istft-norm-pvec obuf ew center raw-len trim (fx+ i 1) eff-len (pvec-push dst v))))))
+          ((and (not center) (or (fx= pos 0) (fx= pos (fx- raw-len 1))) (f64= el 0.0))
+           (istft-norm-pvec obuf ew center raw-len trim (fx+ i 1) eff-len (pvec-push dst 0.0)))
+          (t (error "ml-eval-pure: istft-f64 NOLA violated"))))))
+
+  ;; Pure reference evaluator for ops/t-istft (istft-f64) matching CPU_ISTFT_F64 semantics in O(nf * N log N).
+  (def eval-istft-f64-pv ((rpv any) (ipv any) (wpv any) (n-fft i64) (hop i64)
+                          (center bool) (eff-len i64)) -> any
+    (let* ((nb (fx+ (fxshr n-fft 1) 1))
+           (nf (fx/ (pvec-len rpv) nb))
+           (wlen (pvec-len wpv)))
+      (bind (wpad wmax) (istft-pad-raw-win wpv wlen (fxshr (fx- n-fft wlen) 1) 0 0.0 (f64-vec-make n-fft 0.0))
+        (if (not (f64> wmax 0.0))
+          (error "ml-eval-pure: istft-f64 NOLA violated")
+          (let* ((raw-len (fx+ n-fft (fx* (fx- nf 1) hop)))
+                 (trim (if center (fxshr n-fft 1) 0))
+                 (m (fxshr n-fft 1))
+                 (smax (istft-build-smax wpad nf hop n-fft 0 (f64-vec-make raw-len 0.0)))
+                 (ew (istft-smax-to-ew smax 0 raw-len (i64-vec-make raw-len 0))))
+            (bind (ucos usin) (istft-build-unpack-tw m n-fft 0 (f64-vec-make m 0.0) (f64-vec-make m 0.0))
+              (let* ((ftw (istft-build-fft-tw m 2 (f64-vec-make (fxshl m 1) 0.0)))
+                     (obuf (istft-frames-pure rpv ipv wpad ew ucos usin ftw nf nb hop raw-len m (ilog2 m 0)
+                                              (f64/ 1.0 (f64 m)) 0 (f64-vec-make (fx* raw-len 65) 0.0))))
+                (istft-norm-pvec obuf ew center raw-len trim 0 eff-len (pvec-empty)))))))))
+
+  ;; Scatters one input pixel xv into active clipped kernel row [kw-lo, kw-hi) in linear !f64-vec ybuf.
+  (def- ct2d-kw-loop ((xv f64) (wpv any) (wrow i64) (yrow i64) (ox-off i64) (kw i64) (kw-hi i64)
+                      (dt sym) (ybuf !f64-vec)) -> !f64-vec
+    (if (fx>= kw kw-hi) ybuf
+      (let* ((yi (fx+ yrow (fx+ ox-off kw)))
+             (wv (to-f64 (pvec-ref wpv (fx+ wrow kw))))
+             (nv (p1k-round-flt dt (f64+ (f64-vec-ref ybuf yi) (p1k-round-flt dt (f64* xv wv))))))
+        (ct2d-kw-loop xv wpv wrow yrow ox-off (fx+ kw 1) kw-hi dt (f64-vec-set ybuf yi nv)))))
+
+  ;; Loops over active kernel rows [kh-lo, kh-hi) for one input pixel (ih, iw).
+  (def- ct2d-kh-loop ((xv f64) (wpv any) (wc i64) (yb i64) (ih i64) (iw i64) (ph i64) (pw i64)
+                      (kws i64) (wout i64) (kh i64) (kh-hi i64) (kw-lo i64) (kw-hi i64)
+                      (dt sym) (ybuf !f64-vec)) -> !f64-vec
+    (if (fx>= kh kh-hi) ybuf
+      (let* ((yrow (fx+ yb (fx* (fx- (fx+ ih kh) ph) wout)))
+             (wrow (fx+ wc (fx* kh kws)))
+             ((y1 !f64-vec) (ct2d-kw-loop xv wpv wrow yrow (fx- iw pw) kw-lo kw-hi dt ybuf)))
+        (ct2d-kh-loop xv wpv wc yb ih iw ph pw kws wout (fx+ kh 1) kh-hi kw-lo kw-hi dt y1))))
+
+  ;; Loops over input pixels (ih, iw) for one (b, ci, co) slice.
+  (def- ct2d-in-loop ((xpv any) (wpv any) (xc i64) (wc i64) (yb i64) (hin i64) (win i64)
+                      (khs i64) (kws i64) (ph i64) (pw i64) (hout i64) (wout i64)
+                      (ih i64) (iw i64) (dt sym) (ybuf !f64-vec)) -> !f64-vec
+    (cond
+      ((fx>= ih hin) ybuf)
+      ((fx>= iw win) (ct2d-in-loop xpv wpv xc wc yb hin win khs kws ph pw hout wout (fx+ ih 1) 0 dt ybuf))
+      (t
+       (let* ((xv (to-f64 (pvec-ref xpv (fx+ xc (fx+ (fx* ih win) iw)))))
+              (kh-lo (let ((t0 (fx- ph ih))) (if (fx< t0 0) 0 t0)))
+              (kh-hi (let ((t0 (fx- (fx+ hout ph) ih))) (if (fx> t0 khs) khs t0)))
+              (kw-lo (let ((t0 (fx- pw iw))) (if (fx< t0 0) 0 t0)))
+              (kw-hi (let ((t0 (fx- (fx+ wout pw) iw))) (if (fx> t0 kws) kws t0)))
+              ((y1 !f64-vec) (ct2d-kh-loop xv wpv wc yb ih iw ph pw kws wout kh-lo kh-hi kw-lo kw-hi dt ybuf)))
+         (ct2d-in-loop xpv wpv xc wc yb hin win khs kws ph pw hout wout ih (fx+ iw 1) dt y1)))))
+
+  ;; Loops over (b, co, ci) accumulating overlap-aware ConvTranspose2d into linear !f64-vec ybuf.
+  (def- ct2d-ci-loop ((xpv any) (wpv any) (b i64) (co i64) (ci i64) (cin i64) (cout i64)
+                      (hin i64) (win i64) (khs i64) (kws i64) (ph i64) (pw i64)
+                      (hout i64) (wout i64) (dt sym) (ybuf !f64-vec)) -> !f64-vec
+    (if (fx>= ci cin) ybuf
+      (let* ((xc (fx* (fx+ (fx* b cin) ci) (fx* hin win)))
+             (wc (fx* (fx+ (fx* ci cout) co) (fx* khs kws)))
+             (yb (fx* (fx+ (fx* b cout) co) (fx* hout wout)))
+             ((y1 !f64-vec) (ct2d-in-loop xpv wpv xc wc yb hin win khs kws ph pw hout wout 0 0 dt ybuf)))
+        (ct2d-ci-loop xpv wpv b co (fx+ ci 1) cin cout hin win khs kws ph pw hout wout dt y1))))
+
+  ;; Adds post-accumulation bias[co] over one output channel slice [yb..yb+sout).
+  (def- ct2d-add-bias ((bv f64) (yb i64) (s i64) (sout i64) (dt sym) (ybuf !f64-vec)) -> !f64-vec
+    (if (fx>= s sout) ybuf
+      (let* ((yi (fx+ yb s))
+             (nv (p1k-round-flt dt (f64+ (f64-vec-ref ybuf yi) bv))))
+        (ct2d-add-bias bv yb (fx+ s 1) sout dt (f64-vec-set ybuf yi nv)))))
+
+  ;; Outer (b, co) loop for overlap-aware ConvTranspose2d pure evaluation.
+  (def- ct2d-bco-loop ((xpv any) (wpv any) (bpv any) (has-b bool) (b i64) (co i64)
+                       (bsz i64) (cin i64) (cout i64) (hin i64) (win i64)
+                       (khs i64) (kws i64) (ph i64) (pw i64) (hout i64) (wout i64)
+                       (dt sym) (ybuf !f64-vec)) -> f64-vec
+    (cond
+      ((fx>= b bsz) ybuf)
+      ((fx>= co cout) (ct2d-bco-loop xpv wpv bpv has-b (fx+ b 1) 0 bsz cin cout hin win khs kws ph pw hout wout dt ybuf))
+      (t
+       (let* (((y1 !f64-vec) (ct2d-ci-loop xpv wpv b co 0 cin cout hin win khs kws ph pw hout wout dt ybuf))
+              ((y2 !f64-vec) (if has-b
+                               (ct2d-add-bias (to-f64 (pvec-ref bpv co))
+                                              (fx* (fx+ (fx* b cout) co) (fx* hout wout))
+                                              0 (fx* hout wout) dt y1)
+                               y1)))
+         (ct2d-bco-loop xpv wpv bpv has-b b (fx+ co 1) bsz cin cout hin win khs kws ph pw hout wout dt y2)))))
+
+  ;; Copies f64-vec [0..n) into a persistent vector, rounding each element to output dtype dt.
+  (def- f64v-to-pvec-dt ((v f64-vec) (i i64) (n i64) (dt sym) (dst any)) -> any
+    (if (fx>= i n) dst (f64v-to-pvec-dt v (fx+ i 1) n dt (pvec-push dst (p1k-round-flt dt (f64-vec-ref v i))))))
+
+  ;; Pure overlap-aware stride-1 ConvTranspose2d evaluator (f64 accumulation for f16/bf16, zero 0*Inf/NaN, post-acc bias).
+  (def eval-conv-transpose2d-pv ((xpv any) (wpv any) (bpv any) (has-b bool)
+                                 (bsz i64) (cin i64) (hin i64) (win i64)
+                                 (cout i64) (khs i64) (kws i64) (ph i64) (pw i64) (dt sym)) -> any
+    (let* ((hout (fx- (fx+ hin (fx- khs 1)) (fx* 2 ph)))
+           (wout (fx- (fx+ win (fx- kws 1)) (fx* 2 pw)))
+           (yel (fx* bsz (fx* cout (fx* hout wout))))
+           (lowp (or (eq dt 'f16) (eq dt 'bf16)))
+           (xpv1 (if lowp (p1k-round-pvec xpv 0 (pvec-len xpv) dt (pvec-empty)) xpv))
+           (wpv1 (if lowp (p1k-round-pvec wpv 0 (pvec-len wpv) dt (pvec-empty)) wpv))
+           (bpv1 (if (and has-b lowp) (p1k-round-pvec bpv 0 (pvec-len bpv) dt (pvec-empty)) bpv))
+           (acc-dt (if lowp 'f64 dt))
+           (yv (ct2d-bco-loop xpv1 wpv1 bpv1 has-b 0 0 bsz cin cout hin win khs kws ph pw hout wout acc-dt
+                              (f64-vec-make yel 0.0))))
+      (f64v-to-pvec-dt yv 0 yel dt (pvec-empty))))
+
+  ;; Node-level pure evaluator attached to ops/t-istft op nodes.
+  (def eval-istft-f64-node ((vecs any) (attrs any) (_dt sym)) -> any
+    (eval-istft-f64-pv (car vecs) (car (cdr vecs)) (car (cdr (cdr vecs)))
+                       (car attrs) (car (cdr attrs)) (car (cdr (cdr attrs)))
+                       (car (cdr (cdr (cdr attrs))))))
+
+  ;; Node-level pure evaluator attached to ops/t-conv-transpose2d op nodes.
+  (def eval-conv-transpose2d-node ((vecs any) (attrs any) (dt sym)) -> any
+    (let* ((has-b (not (null (cdr (cdr vecs)))))
+           (bpv (if has-b (car (cdr (cdr vecs))) (pvec-empty))))
+      (eval-conv-transpose2d-pv (car vecs) (car (cdr vecs)) bpv has-b
+                                (nth 0 attrs) (nth 1 attrs) (nth 2 attrs) (nth 3 attrs)
+                                (nth 4 attrs) (nth 5 attrs) (nth 6 attrs) (nth 7 attrs)
+                                (nth 8 attrs) dt))))
