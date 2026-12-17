@@ -248,16 +248,29 @@
   ;;   globals         at gbase = len(ws) - 6: [orbit_logp, orbit_kin, lo_lp, hi_lp, u32(rh), u32(rl)]
   ;; ---------------------------------------------------------------------------
 
-  ;; 4x-unrolled __pwf intra-ws copy avoiding loop-vec's overlap preheader on short 2n=16 copies (0 rt_fbip).
+  ;; Non-inlined straight-line 16-lane __pwf intra-ws copy (self-rec guard keeps leaf-fin!/merge-chain! spill-free!).
+  (def- copy-ws16! ((ws !f64-vec) (dst i64) (src i64) (g i64)) -> !f64-vec
+    (if (fx< g 0) (copy-ws16! ws dst src 0)
+      (let* ((v15 (f64-vec-ref ws (fx+ src 15))) (v0 (f64-vec-ref ws src)) (v1 (f64-vec-ref ws (fx+ src 1))) (v2 (f64-vec-ref ws (fx+ src 2)))
+             (v3 (f64-vec-ref ws (fx+ src 3))) (v4 (f64-vec-ref ws (fx+ src 4))) (v5 (f64-vec-ref ws (fx+ src 5))) (v6 (f64-vec-ref ws (fx+ src 6)))
+             (v7 (f64-vec-ref ws (fx+ src 7)))
+             ((w1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ws (fx+ dst 15) v15) dst v0) (fx+ dst 1) v1) (fx+ dst 2) v2))
+             ((w2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w1 (fx+ dst 3) v3) (fx+ dst 4) v4) (fx+ dst 5) v5) (fx+ dst 6) v6) (fx+ dst 7) v7))
+             (v8 (f64-vec-ref w2 (fx+ src 8))) (v9 (f64-vec-ref w2 (fx+ src 9))) (v10 (f64-vec-ref w2 (fx+ src 10))) (v11 (f64-vec-ref w2 (fx+ src 11)))
+             (v12 (f64-vec-ref w2 (fx+ src 12))) (v13 (f64-vec-ref w2 (fx+ src 13))) (v14 (f64-vec-ref w2 (fx+ src 14)))
+             ((w3 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w2 (fx+ dst 8) v8) (fx+ dst 9) v9) (fx+ dst 10) v10) (fx+ dst 11) v11)))
+        (f64-vec-set (f64-vec-set (f64-vec-set w3 (fx+ dst 12) v12) (fx+ dst 13) v13) (fx+ dst 14) v14))))
+
+  ;; 16x/4x __pwf intra-ws copy avoiding loop-vec's overlap preheader (tail-calls copy-ws16! on cnt=16, 0-alloc!).
   (def- copy-ws! ((ws !f64-vec) (dst i64) (src i64) (i i64) (cnt i64)) -> !f64-vec
     (cond
+      ((and (fx= i 0) (fx= cnt 16)) (copy-ws16! ws dst src 0))
       ((fx<= (fx+ i 4) cnt)
        (let* ((s0 (fx+ src i)) (d0 (fx+ dst i))
-              (v0 (f64-vec-ref ws s0)) (v1 (f64-vec-ref ws (fx+ s0 1)))
-              (v2 (f64-vec-ref ws (fx+ s0 2))) (v3 (f64-vec-ref ws (fx+ s0 3)))
-              ((w1 !f64-vec) (f64-vec-set (f64-vec-set ws d0 v0) (fx+ d0 1) v1))
-              ((w2 !f64-vec) (f64-vec-set (f64-vec-set w1 (fx+ d0 2) v2) (fx+ d0 3) v3)))
-         (copy-ws! w2 dst src (fx+ i 4) cnt)))
+              (v3 (f64-vec-ref ws (fx+ s0 3))) (v0 (f64-vec-ref ws s0))
+              (v1 (f64-vec-ref ws (fx+ s0 1))) (v2 (f64-vec-ref ws (fx+ s0 2)))
+              ((w1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ws (fx+ d0 3) v3) (fx+ d0 2) v2) (fx+ d0 1) v1) d0 v0)))
+         (copy-ws! w1 dst src (fx+ i 4) cnt)))
       ((fx< i cnt)
        (copy-ws! (f64-vec-set ws (fx+ dst i) (f64-vec-ref ws (fx+ src i))) dst src (fx+ i 1) cnt))
       (t ws)))
@@ -286,7 +299,7 @@
             (ns (f64+ acc-st (f64-vec-ref ws (fx+ ms 4)))))
         (reject-to-root! ws (fx- ms 6) mb div-f na ns))))
 
-  ;; Lean 5-GPR + 2-XMM __pwf leaf-leaf forward rho+turn kernel (branchless inner loop preserves Loop-BCE).
+  ;; Lean 5-GPR + 2-XMM __pwf leaf-leaf forward rho+turn kernel (branchless step-1 loop preserves Loop-BCE + AVX2).
   (def- rho1-fwd! ((ws !f64-vec) (ob i64) (mo i64) (i i64) (n i64) (a1 f64) (b1 f64)) -> !f64-vec
     (if (fx>= i n)
       (f64-vec-set ws (fx+ mo 5)
@@ -297,7 +310,7 @@
              ((w1 !f64-vec) (f64-vec-set (f64-vec-set ws (fx+ (fx+ ob (fxshl n 1)) i) z1) (fx+ (fx+ ob n) i) nw)))
         (rho1-fwd! w1 ob mo (fx+ i 1) n (f64+ a1 (f64* z1 (f64* ol w))) (f64+ b1 (f64* z1 (f64* nw w)))))))
 
-  ;; Lean 5-GPR + 2-XMM __pwf leaf-leaf backward rho+turn kernel (branchless inner loop preserves Loop-BCE).
+  ;; Lean 5-GPR + 2-XMM __pwf leaf-leaf backward rho+turn kernel (branchless step-1 loop preserves Loop-BCE + AVX2).
   (def- rho1-bwd! ((ws !f64-vec) (ob i64) (mo i64) (i i64) (n i64) (a1 f64) (b1 f64)) -> !f64-vec
     (if (fx>= i n)
       (f64-vec-set ws (fx+ mo 5)
@@ -309,7 +322,7 @@
                                            (fx+ (fx+ ob n) i) ol) (fx+ ob i) nw)))
         (rho1-bwd! w1 ob mo (fx+ i 1) n (f64+ a1 (f64* z1 (f64* ol w))) (f64+ b1 (f64* z1 (f64* nw w)))))))
 
-  ;; Lean 5-GPR + 6-XMM __pwf forward 3-turn rho+turn kernel (branchless inner loop preserves Loop-BCE).
+  ;; Lean 5-GPR + 6-XMM __pwf forward 3-turn rho+turn kernel (branchless step-1 loop preserves Loop-BCE + AVX2).
   (def- rho3-fwd! ((ws !f64-vec) (ob i64) (mo i64) (i i64) (n i64)
                    (a1 f64) (b1 f64) (a2 f64) (b2 f64) (a3 f64) (b3 f64)) -> !f64-vec
     (if (fx>= i n)
@@ -327,7 +340,7 @@
           (f64+ a2 (f64* z2 vlm)) (f64+ b2 (f64* z2 vrm))
           (f64+ a3 (f64* z3 vlp)) (f64+ b3 (f64* z3 vrp))))))
 
-  ;; Lean 5-GPR + 6-XMM __pwf backward 3-turn rho+turn kernel (branchless inner loop preserves Loop-BCE).
+  ;; Lean 5-GPR + 6-XMM __pwf backward 3-turn rho+turn kernel (branchless step-1 loop preserves Loop-BCE + AVX2).
   (def- rho3-bwd! ((ws !f64-vec) (ob i64) (mo i64) (i i64) (n i64)
                    (a1 f64) (b1 f64) (a2 f64) (b2 f64) (a3 f64) (b3 f64)) -> !f64-vec
     (if (fx>= i n)
@@ -393,7 +406,7 @@
             (if (fx= mo mb) w1 (reject-to-root! w1 mo mb 4503599627370496.0 0.0 0.0))
             (merge-chain! w1 (fx- ob (fx* 5 n)) (fx- mo 6) mb n (fxor (fxshl (fx- rem 1) 1) (fxand mp 1))))))))
 
-  ;; Fused opening half-kick + drift into fresh nursery qnext (6 GPRs + 2 XMMs, zero writes to ws, 256-bit AVX2 + __pwf).
+  ;; Fused opening half-kick + drift into fresh nursery qnext (6 GPRs + 2 XMMs, step-1 Loop-BCE + 256-bit AVX2!).
   (def- leaf-drift-q! ((qnext !f64-vec) (ws &f64-vec) (src-p i64) (eq-off i64)
                        (eps f64) (h f64) (i i64) (n i64)) -> f64-vec
     (if (fx>= i n) qnext
@@ -402,12 +415,12 @@
         (leaf-drift-q! (f64-vec-set qnext i qi) ws src-p eq-off eps h (fx+ i 1) n))))
 
   ;; Unified leaf exit (100% __pwf safe, 0 rt_fbip, pure i64 pk): on mcnt == 0 copies pick_q/g; else tail-calls merge-chain!.
-  ;; pk = (mb << 11) | (back << 10) | (mcnt << 5) | s.
+  ;; pk = (mb << 12) | (src5 << 11) | (back << 10) | (mcnt << 5) | s.
   (defmacro leaf-exit! (ws dst-p n pk lp kin eq-off back-bit)
     `(let* ((gb# (fx- (f64-vec-len ,ws) 6))
             (s# (fxand ,pk 31))
             (mcnt# (fxand (fxshr ,pk 5) 31))
-            (mb# (fxshr ,pk 11))
+            (mb# (fxshr ,pk 12))
             (ms# (fx+ mb# (fx* 6 s#)))
             (w# (f64+ (f64- ,lp (f64-vec-ref ,ws gb#)) (f64- (f64-vec-ref ,ws (fx+ gb# 1)) (f64* 0.5 ,kin)))))
        (if (not (fin? w#))
@@ -420,19 +433,21 @@
                  (copy-ws! w1# (fx+ ,dst-p (fx* 3 ,n)) ,eq-off 0 (fxshl ,n 1))
                  (merge-chain! w1# (fx- ,dst-p (fx* 5 ,n)) (fx- ms# 6) mb# ,n (fxor (fxshl mcnt# 1) ,back-bit)))))))))
 
-  ;; Unified zero-spill 6-GPR + 3-XMM __pwf leaf finisher for both forward and backward steps (pk bit 10 = back, -4 KB Wasm32!).
-  (def- leaf-fin! ((ws !f64-vec) (qnext f64-vec) (g f64-vec) (pk i64) (src-p i64) (i i64)
+  ;; Unified 5-GPR + 3-XMM (8-arg -> 0 TLS spill, 0 boxed f64, 0 rt_err_type!) __pwf step-1 leaf finisher!
+  ;; pk = (mb << 12) | (src5 << 11) | (back << 10) | (mcnt << 5) | s.
+  (def- leaf-fin! ((ws !f64-vec) (qnext f64-vec) (g f64-vec) (pk i64) (i i64)
                    (h f64) (lp f64) (kin f64)) -> !f64-vec
     (let* ((n (f64-vec-len qnext)) (back (fxand (fxshr pk 10) 1))
            (dst-p (fx* (fx+ 8 (fx* 5 (fxand pk 31))) n))
            (eq (fx* (fx- 6 (fxshl back 1)) n)))
       (if (fx>= i n) (leaf-exit! ws dst-p n pk lp kin eq back)
-        (let* ((eg (fx+ eq n)) (gi (f64-vec-ref g i))
+        (let* ((src-p (fx- dst-p (fx* (fx+ 4 (fxand (fxshr pk 11) 1)) n)))
+               (eg (fx+ eq n)) (gi (f64-vec-ref g i))
                (pi (f64+ (f64+ (f64-vec-ref ws (fx+ src-p i)) (f64* h (f64-vec-ref ws (fx+ eg i)))) (f64* h gi)))
                (wi (f64-vec-ref ws i))
                ((w1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set ws (fx+ dst-p i) pi)
                                              (fx+ eq i) (f64-vec-ref qnext i)) (fx+ eg i) gi)))
-          (leaf-fin! w1 qnext g pk src-p (fx+ i 1) h lp (f64+ kin (f64* pi (f64* pi wi))))))))
+          (leaf-fin! w1 qnext g pk (fx+ i 1) h lp (f64+ kin (f64* pi (f64* pi wi))))))))
 
   ;; Unified iterative post-order subtree loop (ZERO recursion, O(1) stack on Wasm32, tracks s = 1 + popcnt(k) in ks!).
   ;; ks = (k << 5) | s (starts at 1 for k=0, s=1); lk = (lim << 1) | back-bit.
@@ -443,8 +458,8 @@
         ws
         (let* ((back (fxand lk 1))
                (ob (fx* (fx+ 8 (fx* 5 s)) n))
-               (src-p (if (or (fx= back 1) (fx= (fxand k 1) 1) (and (fx= k 0) (fx= lim 1)))
-                        (fx- ob (fx* 5 n)) (fx- ob (fxshl n 2))))
+               (src5 (if (or (fx= back 1) (fx= (fxand k 1) 1) (and (fx= k 0) (fx= lim 1))) 1 0))
+               (src-p (fx- ob (fx* (fx+ 4 src5) n)))
                (eq-off (if (fx= back 1) (fxshl n 2) (fx* 6 n)))
                (qnext (leaf-drift-q! (f64-vec-make n 0.0) ws src-p eq-off seps h 0 n)))
           (if (not (fin-vec? qnext 0 n))
@@ -460,8 +475,8 @@
                            ((and (fx> lim 1) (fx= (fxand k 1) 0)) 0)
                            ((fx= k1 lim) s)
                            (t (i64-ctz k1))))
-                       (pk (fxor (fxshl mb 11) (fxor (fxshl back 10) (fxor (fxshl mcnt 5) s))))
-                       ((w1 !f64-vec) (leaf-fin! ws qnext g pk src-p 0 h lp 0.0)))
+                       (pk (fxor (fxshl mb 12) (fxor (fxshl src5 11) (fxor (fxshl back 10) (fxor (fxshl mcnt 5) s)))))
+                       ((w1 !f64-vec) (leaf-fin! ws qnext g pk 0 h lp 0.0)))
                   (sub-loop! target w1 n mb (fxor (fxshl k1 5) (fx- (fx+ s 1) mcnt)) lk seps h)))))))))
 
   ;; Writes updated RNG limbs (nh, nl) into ws[gb+4..5] in a frameless PTW leaf (eliminates rt_x64_wr_slow in double!;
