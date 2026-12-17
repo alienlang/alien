@@ -459,14 +459,31 @@ static inline void rt_plan_cg_set_exec(RtState *st, RtCompiledPlan *pl, CUgraphE
 /* Forgets every plan-owned graph buffer without freeing it: a poisoned session (or a failed join of
  * an async replay) may still have kernels touching them; the context release reclaims the memory. */
 static void rt_plan_cg_quarantine(RtState *st, RtCompiledPlan *pl) {
+    bool cap_blocked = st && (st->cu.is_capturing || st->cu.capture_stuck);
     rt_cgp_free(st, pl->cg_patch); /* CR11-W5: host tables and the template graph only, never the exec */
     pl->cg_patch = NULL;
+    if (cap_blocked && pl->cg_exec) (void)rt_cublas_defer_stuck_handle((void *)pl->cg_exec);
     rt_plan_cg_set_exec(st, pl, NULL);
+    if (cap_blocked && pl->cg_async_ev) (void)rt_cublas_defer_stuck_handle((void *)pl->cg_async_ev);
     pl->cg_async_ev = NULL;
     pl->cg_async_ev_recorded = false;
     memset(pl->cg_in_bufs, 0, sizeof(pl->cg_in_bufs));
     memset(pl->cg_out_bufs, 0, sizeof(pl->cg_out_bufs));
     memset(pl->cg_scratch_bufs, 0, sizeof(pl->cg_scratch_bufs));
+}
+
+/* True iff pl holds any CUDA driver resource: a graph exec or template graph, an async replay event
+ * or unjoined replay, graph buffers, or plan-owned device scratch. A plan holding none (never ran a
+ * graph, no device scratch) has nothing to join, free or quarantine. */
+static bool rt_plan_holds_cuda(const RtCompiledPlan *pl) {
+    if (pl->cg_exec || pl->cg_async_ev || pl->cg_async_pending || (pl->cg_patch && pl->cg_patch->graph) ||
+        pl->cg_n_in > 0 || pl->cg_n_out > 0 || pl->cg_n_scratch > 0) return true;
+    /* CR2-W3: plan-owned persistent device scratch (TBE_BWD_ADAGRAD / ADAMW_MULTI) is cuMemFree'd too. */
+    for (int i = 0; pl->ops && i < pl->n_ops; ++i) {
+        if (pl->ops[i].dscratch && pl->ops[i].dscratch->ptr) return true;
+        if (pl->ops[i].adamw_multi && pl->ops[i].adamw_multi->eager_dscratch.ptr) return true;
+    }
+    return false;
 }
 
 /* Releases every persistent CUDA Graph buffer + exec owned by `pl`. Safe to call
@@ -475,8 +492,12 @@ static void rt_plan_cg_quarantine(RtState *st, RtCompiledPlan *pl) {
  * resources were quarantined instead (poisoned session), so PLAN_FREE can report it. */
 static bool rt_plan_cg_destroy(RtState *st, RtCompiledPlan *pl) {
     if (!pl || !st) return true;
-    /* CR9-W3: an async replay may still read or write the buffers cuMemFree'd below. */
-    bool clean = rt_plan_async_join(st, pl) && !st->poisoned;
+    bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
+    /* CR9-W3: an async replay may still read or write the buffers cuMemFree'd below. A plan holding
+     * no CUDA resource makes no driver call here, so an active or stuck capture never blocks its
+     * release; outside capture a poisoned session still reports false so recapture paths bail. */
+    bool clean = rt_plan_holds_cuda(pl) ? (!cap_blocked && rt_plan_async_join(st, pl) && !st->poisoned)
+                                        : (cap_blocked || !st->poisoned);
     pl->cg_async_pending = false;
     pl->cg_async_stream = NULL;
     pl->cg_async_ev_recorded = false;
@@ -485,7 +506,7 @@ static bool rt_plan_cg_destroy(RtState *st, RtCompiledPlan *pl) {
     rt_plan_scratch_mark_dirty(pl);
     if (!clean) rt_plan_cg_quarantine(st, pl);
     if (st->is_cuda && st->cu.loaded) {
-        if (pl->cg_async_ev && !st->cu.is_capturing && st->cu.cuEventDestroy_v2) {
+        if (pl->cg_async_ev && !cap_blocked && st->cu.cuEventDestroy_v2) {
             (void)st->cu.cuEventDestroy_v2(pl->cg_async_ev);
             pl->cg_async_ev = NULL;
         }
@@ -779,17 +800,6 @@ static void rt_plan_free_struct(RtCompiledPlan *pl) {
     free(pl);
 }
 
-/* True iff pl owns a CUDA Graph exec or device buffers, which freeing would cuMemFree. */
-static bool rt_plan_owns_cg(const RtCompiledPlan *pl) {
-    if (pl->cg_exec || pl->cg_n_in > 0 || pl->cg_n_out > 0 || pl->cg_n_scratch > 0) return true;
-    /* CR2-W3: plan-owned persistent device scratch (TBE_BWD_ADAGRAD / ADAMW_MULTI) is cuMemFree'd too. */
-    for (int i = 0; pl->ops && i < pl->n_ops; ++i) {
-        if (pl->ops[i].dscratch && pl->ops[i].dscratch->ptr) return true;
-        if (pl->ops[i].adamw_multi && pl->ops[i].adamw_multi->eager_dscratch.ptr) return true;
-    }
-    return false;
-}
-
 /* State-aware plan free (destroys any persistent CUDA Graph resources first). */
 static bool rt_plan_free_with_cg(RtState *st, RtCompiledPlan *pl) {
     if (!pl) return true;
@@ -802,7 +812,7 @@ static bool rt_plan_free_with_cg(RtState *st, RtCompiledPlan *pl) {
                   (pl->ops[i].adamw_multi && pl->ops[i].adamw_multi->eager_dscratch.ptr);
         }
         /* Eager runs may still have kernels reading the scratch in flight, on any stream they ran on. */
-        if (any && clean && !st->cu.is_capturing)
+        if (any && clean && !st->cu.is_capturing && !st->cu.capture_stuck)
             clean = st->has_user_streams ? rt_streams_drain_all(st, false) : rt_cuda_sync(st) == CUDA_SUCCESS;
         /* A failed join leaves the scratch to the context release instead of freeing live memory. */
         for (int i = 0; i < pl->n_ops; ++i) {
@@ -1045,7 +1055,7 @@ static void rt_plan_info_payload(const RtCompiledPlan *pl, char *buf, size_t sz)
  * stream (a parked block may last have been used on any of them). PLAN_RUN calls it with
  * RT_POOL_EAGER_MAX once a run ends, so the capture reservation never outlives the run. No-op mid-capture or poisoned. */
 static void rt_plan_pool_trim(RtState *st, int keep) {
-    if (!st->is_cuda || st->cu.is_capturing || st->poisoned || !st->cu.cuMemFree_v2) return;
+    if (!st->is_cuda || st->cu.is_capturing || st->cu.capture_stuck || st->poisoned || !st->cu.cuMemFree_v2) return;
     if (st->cu_pool_len <= keep) {
         rt_cu_pool_enforce_cap(st); /* CR11-W5 */
         return;
@@ -5354,6 +5364,8 @@ cg_replay_fail:
         if (prep_ok && st->cu.cuStreamBeginCapture_v2(st->cu.stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) == CUDA_SUCCESS) {
             st->cu.is_capturing = true;
             st->plan_own_capture = true;
+            st->cu.cap_origin_stream = st->cu.stream;
+            st->cu.cap_origin_sid = rt_streams_get_active_sid(st);
             capture_active = true;
             capture_attempted = true;
             rt_cg_alloc_log_set(st, pl->cg_patch_enable); /* CR11-W5 */
@@ -5460,9 +5472,27 @@ plan_exec:
     if (capture_active) {
         /* End capture, instantiate exec. No caller slot restoration needed since
          * we never mutated any caller slot (CRITICAL-2 fix). */
+        CUstream cap_s = st->cu.stream;
         CUgraph graph = NULL;
-        CUresult eres = st->cu.cuStreamEndCapture(st->cu.stream, &graph);
+        CUresult eres = st->cu.cuStreamEndCapture(cap_s, &graph);
+        bool unjoined_clean = false;
+        bool ended = rt_cgraph_confirm_capture_ended(st, cap_s, eres, &unjoined_clean);
+        if (!ended) {
+            if (graph) st->cu.cuGraphDestroy(graph);
+            st->poisoned = true;
+            st->cu.capture_stuck = true;
+            st->plan_own_capture = false;
+            capture_active = false;
+            failed_at = pl->n_ops;
+            strcpy(errcode, "ERR_SESSION_POISONED");
+            snprintf(errbuf, sizeof(errbuf), "cuStreamEndCapture failed without confirmed exit: %d", eres);
+            pl->cg_disabled = true;
+            goto plan_failed;
+        }
         st->cu.is_capturing = false;
+        st->cu.capture_stuck = false;
+        st->cu.cap_origin_stream = NULL;
+        st->cu.cap_origin_sid = 0;
         st->plan_own_capture = false;
         capture_active = false;
         if (eres != CUDA_SUCCESS || !graph) {
@@ -5779,24 +5809,39 @@ plan_failed:
      * persistent cg state we started building, and sticky-disable capture so the
      * eager fall-back is the only remaining path (zero VRAM leak, no re-entry). */
     if (capture_active) {
+        CUstream cap_s = st->cu.stream;
         CUgraph g = NULL;
-        (void)st->cu.cuStreamEndCapture(st->cu.stream, &g);
+        CUresult er = st->cu.cuStreamEndCapture(cap_s, &g);
         if (g) (void)st->cu.cuGraphDestroy(g);
-        st->cu.is_capturing = false;
+        bool unjoined_clean = false;
+        bool ended = rt_cgraph_confirm_capture_ended(st, cap_s, er, &unjoined_clean);
         st->plan_own_capture = false;
         capture_active = false;
-        rt_plan_cg_destroy(st, pl);
         pl->cg_disabled = true;
+        if (!ended) {
+            st->poisoned = true;
+            st->cu.capture_stuck = true;
+        } else {
+            st->cu.is_capturing = false;
+            st->cu.capture_stuck = false;
+            st->cu.cap_origin_stream = NULL;
+            st->cu.cap_origin_sid = 0;
+            rt_plan_cg_destroy(st, pl);
+        }
     }
     /* Release the blocks a failing op freed mid-capture while the pool was full (deferred by
      * rt_cgraph_park_free): the capture has ended and its graph is gone. A no-op inside a
-     * caller's CGRAPH_BEGIN capture, which drains them itself when it ends. */
-    rt_cgraph_drain_deferred_frees(st, 0);
+     * caller's CGRAPH_BEGIN capture or stuck capture. */
+    if (!st->cu.is_capturing && !st->cu.capture_stuck) {
+        rt_cgraph_drain_deferred_frees(st, 0);
+    }
     rt_cg_alloc_log_set(st, false); /* CR11-W5 */
     cg_in_slot_ptrs_for_exec = NULL;
-    /* The plan's own capture has ended above, so is_capturing now means a caller's
-     * CGRAPH_BEGIN capture: never sync it (the error reply below aborts it). */
-    if (st->is_cuda && st->cu.loaded && !st->poisoned && !st->cu.is_capturing) (void)rt_cuda_sync(st);
+    /* The plan's own capture has ended above (unless capture_stuck), so is_capturing now means
+     * a caller's CGRAPH_BEGIN capture or stuck capture: never sync it. */
+    if (st->is_cuda && st->cu.loaded && !st->poisoned && !st->cu.is_capturing && !st->cu.capture_stuck) {
+        (void)rt_cuda_sync(st);
+    }
     for (int j = 0; j < n_written; ++j) {
         if (reg_h[j]) rt_free_slot_idx(st, rt_handle_slot(reg_h[j]));
     }
@@ -5809,7 +5854,7 @@ plan_failed:
         }
     }
     /* CR1-W3 end */
-    if (capture_attempted && !mutated_ext && !st->poisoned) {
+    if (capture_attempted && !mutated_ext && !st->poisoned && !st->cu.is_capturing && !st->cu.capture_stuck) {
         /* Every op already ran in the warm-up, so this failure is specific to the capture
          * (e.g. an op that refuses to be recorded): rerun the request eagerly instead of
          * failing it. The inputs are untouched and nothing was donated yet. */

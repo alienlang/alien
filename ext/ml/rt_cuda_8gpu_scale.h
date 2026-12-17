@@ -613,8 +613,11 @@ typedef struct {
 static RtScale8Mod g_scale8;
 
 static void rt_scale8_shutdown(RtState *st) {
-    if (g_scale8.mod && st && st->is_cuda && st->cu.loaded && st->cu.cuModuleUnload) {
+    if (g_scale8.mod && st && st->is_cuda && st->cu.loaded && !st->poisoned &&
+        !st->cu.is_capturing && !st->cu.capture_stuck && st->cu.cuModuleUnload) {
         (void)st->cu.cuModuleUnload(g_scale8.mod);
+    } else if (g_scale8.mod && st && (st->cu.is_capturing || st->cu.capture_stuck)) {
+        (void)rt_cublas_defer_stuck_handle((void *)g_scale8.mod);
     }
     memset(&g_scale8, 0, sizeof(g_scale8));
 }

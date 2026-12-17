@@ -397,7 +397,7 @@ static bool dlp_cg_detach_buffers(RtState *st, RtCompiledPlan *pl, uint64_t *reg
 /* Restores st->cu_pool from saved_pool; frees isolated capture-pool blocks when safe (not poisoned). */
 static void dlp_restore_pool(RtState *st, const CudaPoolEntry *saved_pool,
                              int saved_pool_len, size_t saved_pool_bytes, bool free_isolated) {
-    if (free_isolated && !st->poisoned) {
+    if (free_isolated && !st->poisoned && !st->cu.is_capturing && !st->cu.capture_stuck) {
         for (int p = 0; p < st->cu_pool_len; ++p) {
             if (st->cu_pool[p].dev_ptr) (void)st->cu.cuMemFree_v2(st->cu_pool[p].dev_ptr);
         }
@@ -525,6 +525,8 @@ static int32_t dlp_cg_capture_and_run(RtState *st, RtCompiledPlan *pl, CUstream 
     }
     st->cu.is_capturing = true;
     st->plan_own_capture = true;
+    st->cu.cap_origin_stream = cap_stream;
+    st->cu.cap_origin_sid = rt_streams_get_active_sid(st);
     st->plan_pool_limit = RT_MAX_POOL;
     rt_cg_alloc_log_set(st, pl->cg_patch_enable); /* CR11-W5 */
     bool cap_ok = true;
@@ -541,7 +543,27 @@ static int32_t dlp_cg_capture_and_run(RtState *st, RtCompiledPlan *pl, CUstream 
     st->plan_pool_limit = 0;
     CUgraph graph = NULL;
     CUresult eres = st->cu.cuStreamEndCapture(cap_stream, &graph);
+    bool unjoined_clean = false;
+    bool ended = rt_cgraph_confirm_capture_ended(st, cap_stream, eres, &unjoined_clean);
+    if (!ended) {
+        if (graph) st->cu.cuGraphDestroy(graph);
+        st->poisoned = true;
+        st->cu.capture_stuck = true;
+        st->plan_own_capture = false;
+        rt_cg_alloc_log_set(st, false);
+        for (int i = 0; i < pl->n_ops; ++i) {
+            if (reg_h[i]) { rt_free_slot_idx(st, rt_handle_slot(reg_h[i])); reg_h[i] = 0; }
+        }
+        dlp_restore_pool(st, saved_pool, saved_pool_len, saved_pool_bytes, false);
+        pl->cg_disabled = true;
+        st->cu.stream = saved_stream;
+        *fallback_eager = false;
+        return ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED capture failed without confirmed exit");
+    }
     st->cu.is_capturing = false;
+    st->cu.capture_stuck = false;
+    st->cu.cap_origin_stream = NULL;
+    st->cu.cap_origin_sid = 0;
     st->plan_own_capture = false;
     CUgraphExec exec = NULL;
     if (cap_ok && eres == CUDA_SUCCESS && graph && st->n_deferred_frees == 0) {

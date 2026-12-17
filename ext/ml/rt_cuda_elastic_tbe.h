@@ -5969,7 +5969,7 @@ static void *rt_etbe_delta_writer_main(void *arg) {
 
 /* Destroys the delta engine's CUDA objects (copy stream, events) while st's context is still live. */
 static void rt_etbe_dckpt_release_cuda(RtState *st, RtEtbeState *E) {
-    bool cu_ok = rt_etbe_cu_live(st);
+    bool cu_ok = rt_etbe_cu_live(st) && !st->poisoned && !st->cu.is_capturing && !st->cu.capture_stuck;
     for (int s = 0; s < 2; ++s) {
         if (E->dslots[s].ev_d2h && cu_ok && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(E->dslots[s].ev_d2h);
         E->dslots[s].ev_d2h = NULL;
@@ -6010,8 +6010,11 @@ static bool rt_etbe_dckpt_init_cuda(RtState *st, RtEtbeState *E, char *errcode, 
 /* Frees one slot's pinned staging buffer (a CUDA-pinned buffer only while its context is still live). */
 static void rt_etbe_free_pinned(RtState *st, RtEtbeState *E, RtEtbeDeltaSlot *ds) {
     if (ds->pinned_buf) {
+        bool cap_blocked = st && (st->cu.is_capturing || st->cu.capture_stuck);
         if (!ds->pinned_is_cu) free(ds->pinned_buf);
-        else if (rt_etbe_cu_live(st) && E->cuMemFreeHost) (void)E->cuMemFreeHost(ds->pinned_buf);
+        else if (rt_etbe_cu_live(st) && !st->poisoned && !cap_blocked && E->cuMemFreeHost)
+            (void)E->cuMemFreeHost(ds->pinned_buf);
+        else if (cap_blocked) (void)rt_cublas_defer_stuck_handle(ds->pinned_buf);
     }
     ds->pinned_buf = NULL;
     ds->pinned_cap = 0;
@@ -6112,10 +6115,13 @@ static void rt_etbe_shutdown(RtState *st) {
     }
     for (int s = 0; s < 2; ++s) rt_etbe_free_pinned(st, E, &E->dslots[s]);
     rt_etbe_dckpt_release_cuda(st, E);
-    if (rt_etbe_cu_live(st)) {
+    bool cap_blocked = st && (st->cu.is_capturing || st->cu.capture_stuck);
+    if (rt_etbe_cu_live(st) && !st->poisoned && !cap_blocked) {
         if (E->scratch_ptr && st->cu.cuMemFree_v2) (void)st->cu.cuMemFree_v2(E->scratch_ptr);
         if (E->gather_ptr && st->cu.cuMemFree_v2) (void)st->cu.cuMemFree_v2(E->gather_ptr);
         if (E->mod && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(E->mod);
+    } else if (cap_blocked && E->mod) {
+        (void)rt_cublas_defer_stuck_handle((void *)E->mod);
     }
     if (E->mu_init) {
         pthread_cond_destroy(&E->cv_work);

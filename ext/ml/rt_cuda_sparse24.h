@@ -10745,8 +10745,13 @@ static void rt_cuda_sp24_teardown(void *vst) {
     RtState *st = (RtState *)vst;
     if (!st || !st->cu.sparse24) return;
     RtSp24Ctx *cx = (RtSp24Ctx *)st->cu.sparse24;
-    if (cx->sk_buf && st->cu.cuMemFree_v2) st->cu.cuMemFree_v2(cx->sk_buf);
-    if (cx->mod && st->cu.cuModuleUnload) st->cu.cuModuleUnload(cx->mod);
+    bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
+    bool cu_ok = st->cu.loaded && !st->poisoned && !cap_blocked;
+    if (cu_ok && cx->sk_buf && st->cu.cuMemFree_v2) (void)st->cu.cuMemFree_v2(cx->sk_buf);
+    if (cx->mod) {
+        if (cu_ok && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(cx->mod);
+        else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)cx->mod);
+    }
     free(cx);
     st->cu.sparse24 = NULL;
     st->cu.sparse24_teardown = NULL;

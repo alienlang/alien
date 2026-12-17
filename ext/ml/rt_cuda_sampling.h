@@ -2827,7 +2827,8 @@ static void rt_cuda_sampling_teardown(void *vst) {
     RtState *st = (RtState *)vst;
     RtCudaSamplingCtx *cx = (RtCudaSamplingCtx *)st->cu.sampling;
     if (!cx) return;
-    if (st->cu.loaded) {
+    bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
+    if (st->cu.loaded && !st->poisoned && !cap_blocked) {
         for (int i = 0; i < SMP_WS_SLOTS; ++i) {
             if (cx->wss[i].ws && st->cu.cuMemFree_v2) st->cu.cuMemFree_v2(cx->wss[i].ws);
             if (cx->wss[i].tpz && st->cu.cuMemFree_v2) st->cu.cuMemFree_v2(cx->wss[i].tpz);
@@ -2835,7 +2836,9 @@ static void rt_cuda_sampling_teardown(void *vst) {
         for (int i = 0; i < cx->n_grave; ++i) {
             if (cx->grave[i] && st->cu.cuMemFree_v2) st->cu.cuMemFree_v2(cx->grave[i]);
         }
-        if (cx->mod) st->cu.cuModuleUnload(cx->mod);
+        if (cx->mod && st->cu.cuModuleUnload) st->cu.cuModuleUnload(cx->mod);
+    } else if (cap_blocked && cx->mod) {
+        (void)rt_cublas_defer_stuck_handle((void *)cx->mod);
     }
     free(cx->grave);
     free(cx->grave_uses);

@@ -1622,7 +1622,7 @@ typedef struct {
     CUfunction fn_reduce_bf16;
     CUmodule dec_mod[RT_KVQ_NVAR];
     CUfunction dec_fn[RT_KVQ_NVAR];
-    RtKvqStreamWs sws[RT_MAX_STREAMS + 1];
+    RtKvqStreamWs sws[RT_MAX_STREAMS + 4];
     int n_sws;
     int num_sms;
 } RtKvQuantState;
@@ -1636,12 +1636,19 @@ typedef struct {
 static void rt_cuda_kv_quant_teardown(RtState *st) {
     RtKvQuantState *kv = (RtKvQuantState *)st->cu.kv_quant;
     if (!kv) return;
+    bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
     if (st->cu.loaded) {
         for (int i = 0; i < RT_KVQ_NVAR; ++i) {
-            if (kv->dec_mod[i]) st->cu.cuModuleUnload(kv->dec_mod[i]);
+            if (kv->dec_mod[i]) {
+                if (!cap_blocked && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(kv->dec_mod[i]);
+                else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)kv->dec_mod[i]);
+            }
         }
-        if (kv->base_mod) st->cu.cuModuleUnload(kv->base_mod);
-        if (st->cu.cuMemFree_v2) {
+        if (kv->base_mod) {
+            if (!cap_blocked && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(kv->base_mod);
+            else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)kv->base_mod);
+        }
+        if (st->cu.cuMemFree_v2 && !cap_blocked) {
             for (int s = 0; s < kv->n_sws; ++s) {
                 if (kv->sws[s].ws) st->cu.cuMemFree_v2(kv->sws[s].ws);
             }
@@ -1760,63 +1767,44 @@ static CUfunction rt_kvq_ensure_decode(RtState *st, RtKvQuantState *kv, int is_f
     return fn;
 }
 
-/* True while stream s can still receive work: the session stream, the S11 default/comm streams or
- * a live user stream. STREAM_FREE synchronizes a stream before destroying it. */
-static bool rt_kvq_stream_live(const RtState *st, CUstream s) {
-    if (s == st->cu.stream) return true;
-    const RtCudaStreamsState *ss = (const RtCudaStreamsState *)st->streams_state;
-    if (!ss) return false;
-    if (s == ss->default_stream || (ss->has_comm_stream && s == ss->comm_stream)) return true;
-    for (int i = 0; i < RT_MAX_STREAMS; ++i) {
-        if (ss->stream_used[i] && ss->streams[i] == s) return true;
-    }
-    return false;
-}
-
-/* Size classes keep workspace growth logarithmic, including during a capture. */
-static size_t rt_kvq_ws_capacity(size_t need) {
-    size_t alloc = (size_t)1 << 20;
-    while (alloc < need && alloc <= SIZE_MAX / 2u) alloc *= 2u;
-    return alloc < need ? need : alloc;
-}
-
-/* KV quant and LoRA use distinct, graph-private allocations. Replays can overlap eager
- * work or another executable on any stream; old sizes stay pinned until CGRAPH_FREE. */
-static CUdeviceptr rt_ml_capture_ws(RtState *st, int gid, CudaPoolEntry *ws, size_t need) {
-    if (ws->dev_ptr && need <= ws->alloc_bytes) return ws->dev_ptr;
-    RtCudaGraph *cg = &st->cgraphs[gid];
-    size_t capacity = rt_kvq_ws_capacity(need);
-    if (!st->cu.cuThreadExchangeStreamCaptureMode || !rt_cgraph_pin(st, gid, 0, capacity)) return 0;
-    CUdeviceptr ptr = 0;
-    if (rt_cuda_mem_alloc_cap_safe(st, &ptr, capacity) != CUDA_SUCCESS || !ptr) {
-        size_t exact = rt_cuda_align_alloc(need);
-        if (exact >= capacity || rt_cuda_mem_alloc_cap_safe(st, &ptr, exact) != CUDA_SUCCESS || !ptr) {
-            cg->n_pinned_pool--;
-            return 0;
-        }
-        capacity = exact;
-    }
-    *ws = (CudaPoolEntry){ .dev_ptr = ptr, .alloc_bytes = capacity };
-    cg->pinned_pool[cg->n_pinned_pool - 1] = *ws;
-    st->cuda_allocs++;
-    return ptr;
-}
-
-/* STREAM_FREE drains its work before destroying the stream. Release its eager storage. */
-static bool rt_kvq_reclaim_dead_streams(RtState *st, RtKvQuantState *kv) {
+/* Deterministic STREAM_FREE hook: immediately releases eager scratch owned by a destroyed stream. */
+static CUresult rt_cuda_kv_quant_on_stream_free(RtState *st, CUstream stream) {
+    if (!st || !stream || !st->cu.kv_quant) return CUDA_SUCCESS;
+    RtKvQuantState *kv = (RtKvQuantState *)st->cu.kv_quant;
+    CUresult first_err = CUDA_SUCCESS;
     for (int s = 0; s < kv->n_sws;) {
-        RtKvqStreamWs *sw = &kv->sws[s];
-        if (rt_kvq_stream_live(st, sw->stream)) {
+        if (kv->sws[s].stream != stream) {
             ++s;
             continue;
         }
-        if (sw->ws && st->cu.cuMemFree_v2(sw->ws) != CUDA_SUCCESS) return false;
+        if (kv->sws[s].ws && st->cu.loaded && st->cu.cuMemFree_v2) {
+            CUresult r = st->cu.cuMemFree_v2(kv->sws[s].ws);
+            if (r != CUDA_SUCCESS) {
+                st->poisoned = true;
+                if (first_err == CUDA_SUCCESS) first_err = r;
+            }
+        }
+        kv->sws[s] = kv->sws[--kv->n_sws];
+    }
+    return first_err;
+}
+
+/* Fallback reclamation for any dead stream whose eager storage was not yet released. */
+static bool rt_kvq_reclaim_dead_streams(RtState *st, RtKvQuantState *kv) {
+    for (int s = 0; s < kv->n_sws;) {
+        RtKvqStreamWs *sw = &kv->sws[s];
+        if (rt_stream_is_live(st, sw->stream)) {
+            ++s;
+            continue;
+        }
+        CUdeviceptr p = sw->ws;
         *sw = kv->sws[--kv->n_sws];
+        if (p && st->cu.cuMemFree_v2(p) != CUDA_SUCCESS) return false;
     }
     return true;
 }
 
-/* Eager work shares scratch only with earlier work on the same stream. */
+/* Per-stream eager scratch + per-(graph, capture_stream) capture scratch (zero aliasing). */
 static CUdeviceptr rt_kvq_ensure_ws(RtState *st, RtKvQuantState *kv, size_t need,
                                     char *errcode, char *errbuf, size_t errsz) {
     if (st->cu.is_capturing) {
@@ -1828,8 +1816,11 @@ static CUdeviceptr rt_kvq_ensure_ws(RtState *st, RtKvQuantState *kv, size_t need
             }
         }
         CUdeviceptr ptr = (gid > 0 && gid < RT_MAX_CGRAPHS)
-            ? rt_ml_capture_ws(st, gid, &st->cgraphs[gid].kv_quant_ws, need) : 0;
-        if (!ptr) rt_kvq_set_err(errcode, "ERR_OOM", errbuf, errsz, "kv_quant graph workspace unavailable");
+            ? rt_cg_capture_stream_ws(st, gid, &st->cgraphs[gid].kv_quant_ws, st->cu.stream, need) : 0;
+        if (!ptr) {
+            rt_kvq_set_err(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM",
+                           errbuf, errsz, "kv_quant graph workspace unavailable");
+        }
         return ptr;
     }
     RtKvqStreamWs *sw = NULL;
@@ -1859,7 +1850,7 @@ static CUdeviceptr rt_kvq_ensure_ws(RtState *st, RtKvQuantState *kv, size_t need
         sw->ws = 0;
         sw->ws_bytes = 0;
     }
-    size_t alloc = rt_kvq_ws_capacity(need);
+    size_t alloc = rt_cg_ws_capacity(need);
     CUdeviceptr ptr = 0;
     if (st->cu.cuMemAlloc_v2(&ptr, alloc) != CUDA_SUCCESS || !ptr) {
         alloc = need;

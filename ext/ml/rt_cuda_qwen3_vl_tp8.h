@@ -569,7 +569,12 @@ static int rt_cuda_qwen3_vl_tp8_try_dispatch(RtState *st, const char *verb, char
 
 /* Session teardown: unloads the transpose module. */
 static void rt_q3vl_cleanup(RtState *st) {
-    if (g_q3vl.mod && st && st->cu.cuModuleUnload && !st->poisoned) (void)st->cu.cuModuleUnload(g_q3vl.mod);
+    if (g_q3vl.mod && st && st->cu.cuModuleUnload && !st->poisoned &&
+        !st->cu.is_capturing && !st->cu.capture_stuck) {
+        (void)st->cu.cuModuleUnload(g_q3vl.mod);
+    } else if (g_q3vl.mod && st && (st->cu.is_capturing || st->cu.capture_stuck)) {
+        (void)rt_cublas_defer_stuck_handle((void *)g_q3vl.mod);
+    }
     memset(&g_q3vl, 0, sizeof(g_q3vl));
 }
 

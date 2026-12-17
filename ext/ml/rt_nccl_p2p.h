@@ -1343,6 +1343,11 @@ static inline void *rt_p2p_ptr_off(void *base, size_t off) {
 
 /* Aborts (not destroys) a group's NCCL communicator: safe with operations in flight.
  * The group stays allocated (aborted) until DIST_DESTROY or session cleanup. */
+static ncclResult_t (*rt_nccl_p2p_abort_fn(bool resolve))(ncclComm_t) {
+    if (resolve && !g_nccl_p2p.ncclCommAbort) rt_nccl_p2p_resolve(NULL);
+    return g_nccl_p2p.ncclCommAbort;
+}
+
 static void rt_nccl_abort_comm(RtDistGroup *pg) {
     if (!pg) return;
     rt_nccl_p2p_resolve(NULL);
@@ -2287,25 +2292,31 @@ static bool rt_p2p_ar_check_ctrl_error(RtDistGroup *pg, char *errcode, char *err
 }
 
 static void rt_p2p_ar_unload_mod(RtState *st) {
+    bool can_cu = st && st->is_cuda && st->cu.loaded && !st->poisoned &&
+                  !st->cu.is_capturing && !st->cu.capture_stuck;
     for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
         if (g_nccl_p2p.dev_gen[i]) {
-            if (st && st->is_cuda && st->cu.loaded && !st->poisoned && st->cu.cuMemFree_v2) {
+            if (can_cu && st->cu.cuMemFree_v2) {
                 (void)st->cu.cuMemFree_v2(g_nccl_p2p.dev_gen[i]);
             }
             g_nccl_p2p.dev_gen[i] = 0;
         }
         if (g_nccl_p2p.ctrl_host[i]) {
             __atomic_store_n(&g_nccl_p2p.ctrl_host[i][0], 0u, __ATOMIC_RELEASE);
-            if (st && st->is_cuda && st->cu.loaded && !st->poisoned && g_nccl_p2p.cuMemFreeHost) {
+            if (can_cu && g_nccl_p2p.cuMemFreeHost) {
                 (void)g_nccl_p2p.cuMemFreeHost(g_nccl_p2p.ctrl_host[i]);
+            } else if (st && (st->cu.is_capturing || st->cu.capture_stuck)) {
+                (void)rt_cublas_defer_stuck_handle((void *)g_nccl_p2p.ctrl_host[i]);
             }
             g_nccl_p2p.ctrl_host[i] = NULL;
             g_nccl_p2p.ctrl_dev[i] = 0;
         }
     }
     if (g_nccl_p2p.p2p_mod) {
-        if (st && st->is_cuda && st->cu.loaded && !st->poisoned && st->cu.cuModuleUnload) {
+        if (can_cu && st->cu.cuModuleUnload) {
             (void)st->cu.cuModuleUnload(g_nccl_p2p.p2p_mod);
+        } else if (st && (st->cu.is_capturing || st->cu.capture_stuck)) {
+            (void)rt_cublas_defer_stuck_handle((void *)g_nccl_p2p.p2p_mod);
         }
         g_nccl_p2p.p2p_mod = NULL;
     }
@@ -2322,8 +2333,10 @@ static void rt_p2p_ar_unload_mod(RtState *st) {
     g_nccl_p2p.fn_shm_f32_generic = NULL;
     g_nccl_p2p.fn_shm_bf16_generic = NULL;
     if (g_nccl_p2p.bf16_cast_mod) {
-        if (st && st->is_cuda && st->cu.loaded && !st->poisoned && st->cu.cuModuleUnload) {
+        if (can_cu && st->cu.cuModuleUnload) {
             (void)st->cu.cuModuleUnload(g_nccl_p2p.bf16_cast_mod);
+        } else if (st && (st->cu.is_capturing || st->cu.capture_stuck)) {
+            (void)rt_cublas_defer_stuck_handle((void *)g_nccl_p2p.bf16_cast_mod);
         }
         g_nccl_p2p.bf16_cast_mod = NULL;
     }
@@ -2392,7 +2405,9 @@ static void rt_p2p_ar_teardown(RtState *st, RtDistGroup *pg) {
         if (pg->p2p_peer_ptrs[i] != 0) had_any = true;
     }
     if (!had_any) return;
-    if (st && st->is_cuda && st->cu.loaded && !st->poisoned && !st->cu.is_capturing) {
+    bool can_cu = st && st->is_cuda && st->cu.loaded && !st->poisoned &&
+                  !st->cu.is_capturing && !st->cu.capture_stuck;
+    if (can_cu) {
         char ec[64] = {0}, eb[256] = {0};
         int64_t tmo = rt_nccl_timeout_override((pg->timeout_ms > 0) ? (int64_t)pg->timeout_ms : 5000);
         if (tmo <= 0 || tmo > 5000) tmo = 5000;
@@ -2405,22 +2420,28 @@ static void rt_p2p_ar_teardown(RtState *st, RtDistGroup *pg) {
             (void)rt_cuda_sync(st);
         }
     }
-    if (pg->p2p_order_ev && st && st->is_cuda && st->cu.loaded && !st->poisoned && st->cu.cuEventDestroy_v2) {
-        (void)st->cu.cuEventDestroy_v2(pg->p2p_order_ev);
+    can_cu = st && st->is_cuda && st->cu.loaded && !st->poisoned &&
+             !st->cu.is_capturing && !st->cu.capture_stuck;
+    bool cap_blocked = st && (st->cu.is_capturing || st->cu.capture_stuck);
+    if (pg->p2p_order_ev) {
+        if (can_cu && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(pg->p2p_order_ev);
+        else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)pg->p2p_order_ev);
     }
     pg->p2p_order_ev = NULL;
     pg->p2p_last_stream = NULL;
     pg->p2p_has_last_stream = false;
     if (pg->p2p_is_shm) {
         if (pg->p2p_shm_host) {
-            if (st && st->is_cuda && st->cu.loaded && !st->poisoned && g_nccl_p2p.cuMemHostUnregister) {
+            if (can_cu && g_nccl_p2p.cuMemHostUnregister) {
                 (void)g_nccl_p2p.cuMemHostUnregister(pg->p2p_shm_host);
             }
-            if (pg->p2p_shm_bytes > 0) (void)munmap(pg->p2p_shm_host, pg->p2p_shm_bytes);
+            /* The mapping stays CUDA-registered when the unregister was skipped: keep it mapped so a
+             * device-mapped access can never fault on a released page. */
+            if (can_cu && pg->p2p_shm_bytes > 0) (void)munmap(pg->p2p_shm_host, pg->p2p_shm_bytes);
             pg->p2p_shm_host = NULL;
             pg->p2p_shm_bytes = 0;
         }
-    } else if (st && st->is_cuda && st->cu.loaded && !st->poisoned) {
+    } else if (can_cu) {
         for (int i = 0; i < RT_P2P_AR_MAX_WORLD; ++i) {
             if (i != pg->rank && pg->p2p_peer_ptrs[i] != 0 && g_nccl_p2p.cuIpcCloseMemHandle) {
                 (void)g_nccl_p2p.cuIpcCloseMemHandle(pg->p2p_peer_ptrs[i]);
@@ -2446,7 +2467,8 @@ static bool rt_p2p_ar_free_group(RtState *st, RtDistGroup *pg, bool do_barrier, 
                                  char *errcode, char *errbuf, size_t errsz) {
     if (!pg) return true;
     bool ok = true;
-    if (pg->p2p_ar_ready && st && st->is_cuda && st->cu.loaded && !st->poisoned && !st->cu.is_capturing) {
+    if (pg->p2p_ar_ready && st && st->is_cuda && st->cu.loaded && !st->poisoned &&
+        !st->cu.is_capturing && !st->cu.capture_stuck) {
         int64_t tmo = rt_nccl_timeout_override((pg->timeout_ms > 0) ? (int64_t)pg->timeout_ms : 5000);
         if (barrier_cap_ms > 0 && (tmo <= 0 || tmo > barrier_cap_ms)) tmo = barrier_cap_ms;
         if (pg->p2p_has_last_stream && pg->p2p_last_stream != st->cu.stream) {
@@ -3492,7 +3514,8 @@ static bool rt_nccl_comm_order_sync_op(RtState *st, RtDistGroup *pg,
 
 static void rt_nccl_comm_free_group(RtState *st, RtDistGroup *pg) {
     if (!pg) return;
-    bool can_cu = st && st->is_cuda && st->cu.loaded && !st->poisoned;
+    bool can_cu = st && st->is_cuda && st->cu.loaded && !st->poisoned &&
+                  !st->cu.is_capturing && !st->cu.capture_stuck;
     bool drained = true;
     if (pg->nccl_comm_stream && can_cu) {
         if (pg->aborted) {

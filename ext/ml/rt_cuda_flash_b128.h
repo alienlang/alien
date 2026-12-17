@@ -19279,7 +19279,8 @@ static inline void rt_flash_b128_shutdown(void *vst) {
     RtState *st = (RtState *)vst;
     if (!st || !st->flash_b128_state) return;
     RtFlashB128State *bs = (RtFlashB128State *)st->flash_b128_state;
-    if (st->cu.loaded) {
+    bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
+    if (st->cu.loaded && !st->poisoned && !cap_blocked) {
         if (bs->vt_scratch && st->cu.cuMemFree_v2) (void)st->cu.cuMemFree_v2(bs->vt_scratch);
         if (bs->vt_retired && st->cu.cuMemFree_v2) {
             for (int i = 0; i < bs->vt_retired_len; ++i) {
@@ -19288,6 +19289,9 @@ static inline void rt_flash_b128_shutdown(void *vst) {
         }
         if (bs->bf16_mod && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(bs->bf16_mod);
         if (bs->fp8_mod && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(bs->fp8_mod);
+    } else if (cap_blocked) {
+        if (bs->bf16_mod) (void)rt_cublas_defer_stuck_handle((void *)bs->bf16_mod);
+        if (bs->fp8_mod) (void)rt_cublas_defer_stuck_handle((void *)bs->fp8_mod);
     }
     rt_fa4_sm100_shutdown(st, bs->fa4_state);
     bs->fa4_state = NULL;

@@ -1823,6 +1823,11 @@ CUresult cuStreamEndCapture(CUstream hStream, CUgraph *phGraph) {
     if (!phGraph || !mock_stream_valid(hStream)) return CUDA_ERROR_INVALID_VALUE;
     *phGraph = NULL;
     if (!g_capture || hStream != g_capture_stream) return CUDA_ERROR_ILLEGAL_STATE;
+    const char *stuck_rc = getenv("ALIEN_ML_MOCK_CUDA_STUCK_END_RC");
+    if (stuck_rc && stuck_rc[0] != '\0') {
+        int rc = (int)strtol(stuck_rc, NULL, 10);
+        if (rc != 0) return (CUresult)rc;
+    }
     struct CUgraph_st *g = g_capture;
     int invalid = g_capture_invalid;
     g_capture = NULL;

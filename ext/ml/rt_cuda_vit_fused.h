@@ -28690,7 +28690,14 @@ static bool rt_vit_load(RtState *st, char *errcode, char *errbuf, size_t errsz) 
 /* Unloads the module after every graph that references it has been destroyed. */
 static void rt_vit_gemm_free(RtState *st);
 static void rt_cuda_vit_teardown(RtState *st) {
-    if (st->cu.loaded && st->cu.vit_mod) st->cu.cuModuleUnload(st->cu.vit_mod);
+    bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
+    if (st->cu.vit_mod) {
+        if (st->cu.loaded && !st->poisoned && !cap_blocked && st->cu.cuModuleUnload) {
+            (void)st->cu.cuModuleUnload(st->cu.vit_mod);
+        } else if (cap_blocked) {
+            (void)rt_cublas_defer_stuck_handle((void *)st->cu.vit_mod);
+        }
+    }
     st->cu.vit_mod = NULL;
     memset(st->cu.vit_fn, 0, sizeof(st->cu.vit_fn));
 }

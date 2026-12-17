@@ -6896,7 +6896,12 @@ static int rt_cuda_deepseek_try_dispatch(RtState *st, const char *verb, char **t
 
 /* Session teardown: unloads the module. */
 static void rt_ds_cleanup(RtState *st) {
-    if (g_ds.mod && st && st->cu.cuModuleUnload && !st->poisoned) (void)st->cu.cuModuleUnload(g_ds.mod);
+    if (g_ds.mod && st && st->cu.cuModuleUnload && !st->poisoned &&
+        !st->cu.is_capturing && !st->cu.capture_stuck) {
+        (void)st->cu.cuModuleUnload(g_ds.mod);
+    } else if (g_ds.mod && st && (st->cu.is_capturing || st->cu.capture_stuck)) {
+        (void)rt_cublas_defer_stuck_handle((void *)g_ds.mod);
+    }
     memset(&g_ds, 0, sizeof(g_ds));
 }
 
