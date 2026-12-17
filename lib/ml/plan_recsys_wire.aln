@@ -38,8 +38,7 @@
           BarMatch barmatch-p barmatch-root barmatch-x barmatch-bias barmatch-res barmatch-act barmatch-dt barmatch-rows barmatch-cols
           bar-match bar-pk-key bar-pk-ptx bar-pk-grid bar-pk-args
           ColsumMatch colsummatch-p colsummatch-root colsummatch-x colsummatch-dt colsummatch-out-dt colsummatch-rows colsummatch-cols
-          colsum-match colsum-splits colsum-s1-key colsum-s1-ptx colsum-s1-grid colsum-s1-args
-          colsum-s2-key colsum-s2-ptx colsum-s2-grid colsum-s2-args
+          colsum-match colsum-1k-key colsum-1k-ptx colsum-1k-grid colsum-1k-block colsum-1k-part-elems colsum-1k-args
           DwdbMatch dwdbmatch-p dwdbmatch-dw dwdbmatch-db dwdbmatch-dy dwdbmatch-x dwdbmatch-mu dwdbmatch-rstd
           dwdbmatch-dt dwdbmatch-rows dwdbmatch-cols
           dwdb-match-one dwdb-groups dwdb-splits dwdb-s1-key dwdb-s1-ptx dwdb-s1-grid dwdb-s1-args
@@ -723,10 +722,10 @@
             (cat "s:u32:" (str (barmatch-rows m))) (cat "s:u32:" (str (barmatch-cols m))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; 4. 16-bit split-row column sum (colsum-match): sum(x, axis=0)
+  ;; 4. 16-bit single-kernel 512-thread column sum (colsum-match): sum(x, axis=0)
   ;; ---------------------------------------------------------------------------
 
-  ;; One 16-bit column sum over [rows, cols] (cols % 8 == 0) served by v8/pk-sr-s1-module ('colsum).
+  ;; One 16-bit column sum over [rows, cols] (cols % 8 == 0) served by v8/pk-cs-1k-module.
   (struct ColsumMatch (root ten/Tensor) (x ten/Tensor) (dt sym) (out-dt sym) (rows i64) (cols i64))
 
   ;; Matches sum(cast(f32, x), axis=0) (f32 output) or sum(x, axis=0) (16-bit output) for bf16 / f16 x.
@@ -745,44 +744,32 @@
           (make-colsummatch tn x dt out-dt rows cols)
           nil))))
 
-  ;; Split count S for a colsum match.
-  (def colsum-splits ((m ColsumMatch)) -> i64
-    (v8/pk-sr-splits 'colsum (colsummatch-rows m) (colsummatch-cols m)))
+  ;; Entry name / cache key of single-kernel Last-CTA colsum (pk-cs-1k).
+  (def colsum-1k-key ((m ColsumMatch)) -> str
+    (v8/pk-cs-1k-name (colsummatch-dt m)))
 
-  ;; Entry name / cache key of colsum Stage 1.
-  (def colsum-s1-key ((m ColsumMatch)) -> str
-    (v8/pk-sr-s1-name 'colsum (colsummatch-dt m)))
+  ;; PTX module text of single-kernel Last-CTA colsum (pk-cs-1k).
+  (def colsum-1k-ptx ((m ColsumMatch)) -> str
+    (v8/pk-cs-1k-module (colsummatch-dt m)))
 
-  ;; PTX module text of colsum Stage 1.
-  (def colsum-s1-ptx ((m ColsumMatch)) -> str
-    (v8/pk-sr-s1-module 'colsum (colsummatch-dt m)))
+  ;; Launch grid of single-kernel Last-CTA colsum (pk-cs-1k).
+  (def colsum-1k-grid ((m ColsumMatch)) -> (list i64)
+    (v8/pk-cs-1k-grid (colsummatch-dt m) (colsummatch-rows m) (colsummatch-cols m)))
 
-  ;; Launch grid of colsum Stage 1.
-  (def colsum-s1-grid ((m ColsumMatch)) -> (list i64)
-    (v8/pk-sr-s1-grid 'colsum (colsummatch-dt m) (colsummatch-rows m) (colsummatch-cols m)))
+  ;; Launch block of single-kernel Last-CTA colsum (pk-cs-1k).
+  (def colsum-1k-block () -> (list i64)
+    (v8/pk-cs-1k-block))
 
-  ;; KERNEL_LAUNCH arguments of colsum Stage 1.
-  (def colsum-s1-args ((m ColsumMatch) (x-ref str) (part-ref str)) -> (list str)
+  ;; Zero-initialized f32 workspace element count (partials + per-tile counters) for pk-cs-1k.
+  (def colsum-1k-part-elems ((m ColsumMatch)) -> i64
+    (v8/pk-cs-1k-part-elems (colsummatch-rows m) (colsummatch-cols m)))
+
+  ;; KERNEL_LAUNCH arguments of single-kernel Last-CTA colsum (pk-cs-1k).
+  (def colsum-1k-args ((m ColsumMatch) (x-ref str) (part-ref str) (out-ref str)) -> (list str)
     (let ((rows (colsummatch-rows m)) (cols (colsummatch-cols m)))
-      (list (cat "r:" (str (colsummatch-dt m)) ":" x-ref) (cat "w:f32:" part-ref)
+      (list (cat "r:" (str (colsummatch-dt m)) ":" x-ref) (cat "w:f32:" part-ref) (cat "w:f32:" out-ref)
             (cat "s:u32:" (str rows)) (cat "s:u32:" (str cols))
-            (cat "s:u32:" (str (v8/pk-sr-rows-per-split 'colsum rows cols)))
-            (cat "s:u32:" (str (v8/pk-sr-vc))))))
-
-  ;; Entry name / cache key of colsum Stage 2.
-  (def colsum-s2-key () -> str (v8/pk-sr-s2-name 'colsum))
-
-  ;; PTX module text of colsum Stage 2.
-  (def colsum-s2-ptx () -> str (v8/pk-sr-s2-module 'colsum))
-
-  ;; Launch grid of colsum Stage 2.
-  (def colsum-s2-grid ((m ColsumMatch)) -> (list i64)
-    (v8/pk-sr-s2-grid (colsummatch-cols m)))
-
-  ;; KERNEL_LAUNCH arguments of colsum Stage 2.
-  (def colsum-s2-args ((m ColsumMatch) (part-ref str) (out-ref str)) -> (list str)
-    (list (cat "r:f32:" part-ref) (cat "w:f32:" out-ref)
-          (cat "s:u32:" (str (colsummatch-cols m))) (cat "s:u32:" (str (colsum-splits m)))))
+            (cat "s:u32:" (str (v8/pk-cs-1k-rows-per-split rows cols))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. 16-bit split-row LayerNorm dW / dB (dwdb-match-one & dwdb-groups)

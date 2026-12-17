@@ -1165,32 +1165,35 @@
            (e2 (mp/exp (f64* 2.0 c))))
       (f64* cap (f64/ (f64- e2 1.0) (f64+ e2 1.0))))))
 
-(def- ref-max-lp ((q f32-vec) (qb i64) (k f32-vec) (k0 i64) (d i64) (t0 i64) (tkv i64) (sc f64) (cap f64) (mx f64)) -> f64
-  (if (fx>= t0 tkv) mx
+;; Compute all tkv FP64 attention scores once into an affine !f64-vec while tracking max score mx.
+(def- fill-scores-lp ((q f32-vec) (qb i64) (k f32-vec) (k0 i64) (d i64) (t0 i64) (tkv i64) (sc f64) (cap f64)
+                      (sv !f64-vec) (mx f64)) -> (pair f64-vec f64)
+  (if (fx>= t0 tkv) (cons sv mx)
     (let ((s (score-of (f64* (dot-f64 q qb k (fx+ k0 (fx* t0 d)) 0 d 0.0) sc) cap)))
-      (ref-max-lp q qb k k0 d (fx+ t0 1) tkv sc cap (if (f64> s mx) s mx)))))
+      (fill-scores-lp q qb k k0 d (fx+ t0 1) tkv sc cap (f64-vec-set sv t0 s) (if (f64> s mx) s mx)))))
 
-(def- ref-sum-lp ((q f32-vec) (qb i64) (k f32-vec) (k0 i64) (d i64) (t0 i64) (tkv i64) (sc f64) (cap f64) (mx f64) (acc f64)) -> f64
-  (if (fx>= t0 tkv) acc
-    (let ((s (score-of (f64* (dot-f64 q qb k (fx+ k0 (fx* t0 d)) 0 d 0.0) sc) cap)))
-      (ref-sum-lp q qb k k0 d (fx+ t0 1) tkv sc cap mx (f64+ acc (mp/exp (f64- s mx)))))))
+;; Fill unnormalized weights wv[t] = exp(sv[t] - mx) into dst and return (wv . sum).
+(def- scores-to-weights-lp ((sv f64-vec) (dst !f64-vec) (t0 i64) (tkv i64) (mx f64) (acc f64)) -> (pair f64-vec f64)
+  (if (fx>= t0 tkv) (cons dst acc)
+    (let ((w (mp/exp (f64- (f64-vec-ref sv t0) mx))))
+      (scores-to-weights-lp sv (f64-vec-set dst t0 w) (fx+ t0 1) tkv mx (f64+ acc w)))))
 
-(def- ref-out-d ((q f32-vec) (qb i64) (k f32-vec) (v f32-vec) (k0 i64) (d i64) (di i64) (t0 i64) (tkv i64) (sc f64) (cap f64) (mx f64) (inv f64) (acc f64)) -> f64
-  (if (fx>= t0 tkv) acc
-    (let* ((s (score-of (f64* (dot-f64 q qb k (fx+ k0 (fx* t0 d)) 0 d 0.0) sc) cap))
-           (w (f64* (mp/exp (f64- s mx)) inv)))
-      (ref-out-d q qb k v k0 d di (fx+ t0 1) tkv sc cap mx inv (f64+ acc (f64* w (f32-vec-ref v (fx+ (fx+ k0 (fx* t0 d)) di))))))))
+;; Accumulate weighted V[*, di] using precomputed weights wv[0..tkv) in O(tkv) time (zero dot-f64 recomputation).
+(def- ref-out-d-cached ((wv f64-vec) (v f32-vec) (k0 i64) (d i64) (di i64) (t0 i64) (tkv i64) (inv f64) (acc f64)) -> f64
+  (if (fx>= t0 tkv) (f64* acc inv)
+    (ref-out-d-cached wv v k0 d di (fx+ t0 1) tkv inv
+                      (f64+ acc (f64* (f64-vec-ref wv t0) (f32-vec-ref v (fx+ (fx+ k0 (fx* t0 d)) di)))))))
 
-(def- chk-d-list! ((lbl str) (q f32-vec) (k f32-vec) (v f32-vec) (go f32-vec)
-                   (qb i64) (k0 i64) (d i64) (tkv i64) (sc f64) (cap f64) (mx f64) (inv f64) (tol f64) (ds (list i64))) -> bool
-  (if (null ds) t
-    (let* ((di (car ds))
-           (oref (ref-out-d q qb k v k0 d di 0 tkv sc cap mx inv 0.0))
+;; Verify every output column [di, d) against the cached FP64 CPU reference weights wv.
+(def- chk-d-all! ((lbl str) (wv f64-vec) (v f32-vec) (go f32-vec)
+                  (qb i64) (k0 i64) (d i64) (tkv i64) (inv f64) (tol f64) (di i64)) -> bool
+  (if (fx>= di d) t
+    (let* ((oref (ref-out-d-cached wv v k0 d di 0 tkv inv 0.0))
            (ogot (f32-vec-ref go (fx+ qb di))))
       (assert-true (cat lbl " d=" (str di) " " (str ogot) " vs " (str oref)) (and (finite-p ogot) (not (f64> (f64-abs (f64- ogot oref)) tol))))
-      (chk-d-list! lbl q k v go qb k0 d tkv sc cap mx inv tol (cdr ds)))))
+      (chk-d-all! lbl wv v go qb k0 d tkv inv tol (fx+ di 1)))))
 
-;; Verify output and LSE against the FP64 CPU reference for query heads [qi, qn) of batch b.
+;; Verify output (all d columns) and LSE against the FP64 CPU reference for query heads [qi, qn) of batch b.
 (def- chk-heads-lp! ((lbl str) (q f32-vec) (k f32-vec) (v f32-vec) (go f32-vec) (gl f32-vec)
                      (b i64) (hq i64) (hkv i64) (d i64) (tkv i64) (sc f64) (cap f64) (tol f64) (qi i64) (qn i64)) -> bool
   (if (fx>= qi qn) t
@@ -1199,14 +1202,16 @@
            (kvi (fx/ qi grp))
            (qb (fx* bhq d))
            (k0 (fx* (fx+ (fx* b hkv) kvi) (fx* tkv d)))
-           (mx (ref-max-lp q qb k k0 d 0 tkv sc cap -1.0e30))
-           (sm (ref-sum-lp q qb k k0 d 0 tkv sc cap mx 0.0))
+           (sp (fill-scores-lp q qb k k0 d 0 tkv sc cap (f64-vec-make tkv 0.0) -1.0e30))
+           (mx (cdr sp))
+           (wp (scores-to-weights-lp (car sp) (f64-vec-make tkv 0.0) 0 tkv mx 0.0))
+           (wv (car wp))
+           (sm (cdr wp))
            (lse-ref (f64+ mx (mp/log sm)))
-           (lse-got (f32-vec-ref gl bhq))
-           (ds (if (fx>= d 128) (list 0 63 64 127) (list 0 (fx- d 1)))))
+           (lse-got (f32-vec-ref gl bhq)))
       (assert-true (cat lbl " b=" (str b) " q=" (str qi) " lse " (str lse-got) " vs " (str lse-ref))
                    (and (finite-p lse-got) (not (f64> (f64-abs (f64- lse-got lse-ref)) tol))))
-      (chk-d-list! (cat lbl " b=" (str b) " q=" (str qi)) q k v go qb k0 d tkv sc cap mx (f64/ 1.0 sm) tol ds)
+      (chk-d-all! (cat lbl " b=" (str b) " q=" (str qi)) wv v go qb k0 d tkv (f64/ 1.0 sm) tol 0)
       (chk-heads-lp! lbl q k v go gl b hq hkv d tkv sc cap tol (fx+ qi 1) qn))))
 
 ;; Walk batches [bi, bn) verifying every query head [0, hq) output and LSE against the FP64 CPU reference.
