@@ -1427,10 +1427,10 @@
     (let ((tr (xa-try (lambda () -> any (sys-lstat p)))))
       (and (eq (at tr 0) 'ok) (pairp (at tr 1)) (fx= (fxand (nth 2 (at tr 1)) 61440) 32768))))
 
-  ;; Exact canonical list of the 11 vendored AWFY filenames used by Perf-Guard (no prefix-globbing or traversal).
+  ;; Exact canonical list of the 12 vendored AWFY filenames used by Perf-Guard (no prefix-globbing or traversal).
   (def canonical-awfy-files () -> (list str)
     (list "Bounce.aln" "DeltaBlue.aln" "List.aln" "Mandelbrot.aln" "NBody.aln" "Permute.aln"
-          "Queens.aln" "Richards.aln" "Sieve.aln" "Storage.aln" "Towers.aln"))
+          "Queens.aln" "Richards.aln" "Sieve.aln" "Storage.aln" "StorageArena.aln" "Towers.aln"))
 
   ;; Copies verified regular non-symlink canonical AWFY files from src-dir into dst-dir checking exact SHA-256.
   (def- stage-awfy-files-loop ((names (list str)) (src-dir str) (dst-dir str) (exp-shas any)) -> bool (!fs-ro !fs !try)

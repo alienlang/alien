@@ -304,6 +304,7 @@
           "bench/perf_guard/awfy/Richards.aln"
           "bench/perf_guard/awfy/Sieve.aln"
           "bench/perf_guard/awfy/Storage.aln"
+          "bench/perf_guard/awfy/StorageArena.aln"
           "bench/perf_guard/awfy/Towers.aln"
           "bench/perf_guard/maxrss.c"
           "bench/perf_guard/hot.aln"
@@ -354,6 +355,7 @@
           (vec "awfy_list" "full" "List" (list "5" "1500"))
           (vec "awfy_mandelbrot" "full" "Mandelbrot" (list "5" "500"))
           (vec "awfy_storage" "full" "Storage" (list "5" "500"))
+          (vec "awfy_storage_arena" "full" "StorageArena" (list "5" "500"))
           (vec "awfy_towers" "full" "Towers" (list "5" "600"))))
 
   ;; Stdlib, copy, domain, SciComp, AMDP, and single-/multi-worker actor workloads.
@@ -410,6 +412,7 @@
           (vec "List" "bench/perf_guard/awfy/List.aln" nil "elf" "")
           (vec "Mandelbrot" "bench/perf_guard/awfy/Mandelbrot.aln" nil "elf" "")
           (vec "Storage" "bench/perf_guard/awfy/Storage.aln" nil "elf" "")
+          (vec "StorageArena" "bench/perf_guard/awfy/StorageArena.aln" nil "elf" "")
           (vec "Towers" "bench/perf_guard/awfy/Towers.aln" nil "elf" "")))
 
   ;; Kernel, RSS, actor, startup, and emit tool builds.
