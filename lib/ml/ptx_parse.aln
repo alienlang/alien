@@ -95,6 +95,33 @@
   (def- digit-p ((b i64)) -> bool
     (and (fx>= b 48) (fx<= b 57)))
 
+  ;; Tests whether byte code b is a valid PTX label leading character ([A-Za-z_$]).
+  (def- label-start-p ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 97) (fx<= b 122))
+        (fx= b 95)
+        (fx= b 36)))
+
+  ;; Tests whether byte code b is a valid PTX label continuation character ([A-Za-z0-9_$]).
+  (def- label-cont-p ((b i64)) -> bool
+    (or (label-start-p b) (digit-p b)))
+
+  ;; Returns t iff every byte in s[i..n-1] satisfies label-cont-p.
+  (def- valid-label-cont-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (label-cont-p (byte s i))) nil)
+      (t (valid-label-cont-loop s (fx+ i 1) n))))
+
+  ;; Returns t iff s is a valid PTX label identifier ([A-Za-z_$][A-Za-z0-9_$]*, excluding bare _ or $).
+  (def- valid-ptx-label-p ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx> n 0)
+           (let ((c0 (byte s 0)))
+             (and (label-start-p c0)
+                  (or (not (or (fx= c0 95) (fx= c0 36))) (fx> n 1))
+                  (valid-label-cont-loop s 1 n))))))
+
   ;; Converts an ASCII hex digit byte to 0..15, or -1 if invalid.
   (def- hex-val ((b i64)) -> i64
     (cond
@@ -550,10 +577,9 @@
            (with-ok-fields (rr (parse-reg-decl line rslot rmap rtys-rev)) (rslot1 rmap1 rtys1)
              (body-pass1-loop rest smem-rev smem-map smem-off rslot1 rmap1 rtys1 lmap pc raw-rev)))
           ((ends-with-p line ":")
-           (let* ((lname (trim-str (sub line 0 (fx- (len line) 1))))
-                  (ln (len lname)))
+           (let ((lname (trim-str (sub line 0 (fx- (len line) 1)))))
              (cond
-               ((or (fx= ln 0) (not (fx= (scan-non-ws lname 0 ln) ln)))
+               ((not (valid-ptx-label-p lname))
                 (err (cat "invalid PTX label: " line)))
                ((has lmap lname)
                 (err (cat "duplicate PTX label: " lname)))
