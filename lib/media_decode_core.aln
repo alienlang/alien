@@ -149,7 +149,7 @@
         ((fx= code 16) "media: decoded raster exceeds 256 MiB frame limit")
         (t "png: IDAT packed-span limit exceeded"))))
 
-  ;; Computes conservative PNG inflate scratch bytes for one-shot or multi-page streaming decode.
+  ;; Computes conservative PNG inflate scratch bytes for one-shot (R5 + chunked fallback) or multi-page decode.
   (def- png-inflate-bytes ((one-shot? bool) (exp-s i64) (ne-idat-cnt i64)
                            (tot-idat i64) (b-pages i64)) -> i64
     (if one-shot?
@@ -161,8 +161,10 @@
              (init-sb (let ((m (if (fx< exp-s 4096) exp-s 4096))) (if (fx> m 32) m 32)))
              (sb-cap (mf/pow2-cap init-sb (if (fx> exp-s 32) exp-s 32)))
              (half-or-s (let ((h2 (fxshr sb-cap 1))) (if (fx> h2 exp-s) h2 exp-s)))
-             (b-def-tot (bsum4 b-joined (mf/cap-align sb-cap) (mf/cap-align half-or-s) 65536)))
-        (if (fx> b-join-pk b-def-tot) b-join-pk b-def-tot))
+             (b-def-tot (bsum4 b-joined (mf/cap-align sb-cap) (mf/cap-align half-or-s) 65536))
+             (b-fb-tot (bsum4 b-joined b-pages (mf/cap-align exp-s) 65536))
+             (b-inf-pk (if (fx> b-def-tot b-fb-tot) b-def-tot b-fb-tot)))
+        (if (fx> b-join-pk b-inf-pk) b-join-pk b-inf-pk))
       (bsum4 (mf/sat-bytes-mul 2 (mf/cap-align (fx* 8 ne-idat-cnt))) b-pages 131072 0)))
 
   ;; Computes conservative PNG working-bytes and work totals after zero-alloc chunk preflight.
