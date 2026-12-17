@@ -159,6 +159,7 @@
          (m-a64l (ws2-lower-and-verify "aarch64-linux"))
          (m-darw (ws2-lower-and-verify "aarch64-apple-darwin"))
          (m-ios (ws2-lower-and-verify "aarch64-apple-ios"))
+         (_m-wasm (ws2-lower-and-verify "wasm32"))
          (m-core (xa-air-rt-core-mod "x86-64"))
          (fns-static (xa-air-mod-funcs m-static))
          (fns-x64l (xa-air-mod-funcs m-x64l))

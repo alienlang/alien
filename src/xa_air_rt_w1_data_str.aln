@@ -684,11 +684,12 @@
                       (set! hz (and hz (- hz 1)))))))
               (set! pos (+ pos 8))
               (if (> pos swar_lim) (break)))))
-        (while (<= pos lim)
-          (if (== ($x5 hp pos) c0)
-            ($x14 (!= (call "rt_w1d_eq_bytes" (+ (ptr->i64 hp) pos) (ptr->i64 np) nlen) 0)
-              (fix-word (shl pos 3))))
-          (set! pos (+ pos 1)))
+        ($x9 (hpi (ptr->i64 hp) npi (ptr->i64 np))
+          (while (<= pos lim)
+            (if (== ($x5 (i64->ptr hpi) pos) c0)
+              ($x14 (!= (call "rt_w1d_eq_bytes" (+ hpi pos) npi nlen) 0)
+                (fix-word (shl pos 3))))
+            (set! pos (+ pos 1))))
         (ret (i64->val -8))))))
 
 ;; Part 7a of the Group C slice/string routine bundle: `rt_w1d_string_find_dispatch`.
