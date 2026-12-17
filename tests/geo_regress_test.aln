@@ -238,7 +238,10 @@
 ;; Forges one slot of a struct via an erased vector view under --strict-types.
 (def- (forge-put a b) ((x a) (i i64) (v b)) -> a (let ((z (if (eq 0 1) (vec) x))) (put z i v)))
 
-;; Mixed-scale k-NN, NaN propagation in box-mindist2, fanout cap enforcement, and forged RTree sealing.
+;; Reads one slot of a struct via an erased vector view under --strict-types.
+(def- (forge-get a b) ((x a) (i i64)) -> b (let ((z (if (eq 0 1) (vec) x))) (vec-ref z i)))
+
+;; Mixed-scale k-NN, NaN propagation in box-mindist2, fanout cap enforcement, and forged/relay RTree sealing.
 (def- check-rtree-hard () -> str
   (let* ((nan (f64/ 0.0 0.0))
          (d1 (rt/box-mindist2 0.0 0.0 1.0 1.0 nan 0.5))
@@ -249,7 +252,41 @@
          (t-c (match (rt/rtree-build-points (fv (list 1.0e-165 0.0 0.0 0.0 1.0 0.0))) ((r/Ok tr) tr) ((r/Err e) (error e))))
          (b2 (fv (list 0.0 0.0 1.0 1.0 2.0 2.0 3.0 3.0)))
          (ft-nb (forge-put t-a 5 (f64-vec-make 0 0.0)))
-         (ft-n (forge-put t-a 1 99999)))
+         (ft-n (forge-put t-a 1 99999))
+         (n0 (forge-get t-a 1)) (fo0 (forge-get t-a 2)) (lv0 (forge-get t-a 3)) (ht0 (forge-get t-a 4))
+         (nb0 (forge-get t-a 5)) (nc0 (forge-get t-a 6)) (eb0 (forge-get t-a 7)) (id0 (forge-get t-a 8))
+         (sl0 (forge-get t-a 9))
+         ;; Simple relay closure forwarding t-a's genuine seal with t-a's original fields.
+         (srelay (lambda ((k (fn () i64)) (_n i64) (_fo i64) (_lv i64) (_ht i64)
+                          (_nb f64-vec) (_nc i32-vec) (_eb f64-vec) (_id i32-vec))
+                   (funcall sl0 k n0 fo0 lv0 ht0 nb0 nc0 eb0 id0)))
+         ;; Vector-disassembly relay reconstructing RTreeTok with attacker fields.
+         (drelay (lambda ((k (fn () i64)) (n2 i64) (fo2 i64) (lv2 i64) (ht2 i64)
+                          (nb2 f64-vec) (nc2 i32-vec) (eb2 f64-vec) (id2 i32-vec))
+                   (let* ((pr (funcall sl0 k n0 fo0 lv0 ht0 nb0 nc0 eb0 id0))
+                          (pv (if (eq 0 1) (vec) pr)))
+                     (vec (vec-ref pv 0) (vec-ref pv 1) n2 fo2 lv2 ht2 nb2 nc2 eb2 id2))))
+         (t-2lv (match (rt/rtree-build-opts (fv (list 0.0 0.0 1.0 1.0 2.0 2.0 3.0 3.0 4.0 4.0 5.0 5.0 6.0 6.0 7.0 7.0))
+                         2 (rt/rtree-default-limits))
+                  ((r/Ok tr) tr) ((r/Err e) (error e))))
+         (sl2 (forge-get t-2lv 9))
+         (srelay2 (lambda ((k (fn () i64)) (_n i64) (_fo i64) (_lv i64) (_ht i64)
+                           (_nb f64-vec) (_nc i32-vec) (_eb f64-vec) (_id i32-vec))
+                    (funcall sl2 k (forge-get t-2lv 1) (forge-get t-2lv 2) (forge-get t-2lv 3) (forge-get t-2lv 4)
+                             (forge-get t-2lv 5) (forge-get t-2lv 6) (forge-get t-2lv 7) (forge-get t-2lv 8))))
+         (sr-n (forge-put (forge-put t-a 1 999999) 9 srelay))
+         (sr-fo (forge-put (forge-put t-a 2 8) 9 srelay))
+         (sr-lv (forge-put (forge-put t-2lv 3 1) 9 srelay2))
+         (sr-ht (forge-put (forge-put t-a 4 9) 9 srelay))
+         (sr-nb (forge-put (forge-put t-a 5 (f64-vec-make 4 0.0)) 9 srelay))
+         (sr-nc (forge-put (forge-put t-a 6 (i32-vec-make 2 0)) 9 srelay))
+         (sr-eb (forge-put (forge-put t-a 7 (f64-vec-make 12 0.0)) 9 srelay))
+         (sr-id (forge-put (forge-put t-a 8 (i32-vec-make 3 0)) 9 srelay))
+         (dr-n (forge-put (forge-put t-a 1 999999) 9 drelay))
+         (dr-fo (forge-put (forge-put t-a 2 1) 9 drelay))
+         (dr-lv (forge-put (forge-put t-a 3 0) 9 drelay))
+         (dr-eb (forge-put (forge-put t-a 7 (f64-vec-make 0 0.0)) 9 drelay))
+         (dr-nc (forge-put (forge-put t-a 6 (i32-vec-make 0 0)) 9 drelay)))
     (all-of (list (want (not (f64= d1 d1)) "box-mindist2 NaN px")
                   (want (not (f64= d2 d2)) "box-mindist2 NaN x0")
                   (want (not (f64= d3 d3)) "box-mindist2 NaN py")
@@ -264,7 +301,22 @@
                   (want (fx= (rt/rtree-count-bbox ft-nb 0.0 0.0 5.0 5.0) 0) "forged rtree-count-bbox zero")
                   (want (fx= (len (rt/rtree-query-point ft-nb 0.0 0.0)) 0) "forged rtree-query-point empty")
                   (want (fx= (len (rt/rtree-knn ft-n 0.0 0.0 100)) 0) "forged rtree-knn empty")
-                  (want (fx= (len (at (rt/rtree-knn-batch ft-nb (fv (list 0.0 0.0)) 2) 0)) 0) "forged rtree-knn-batch empty")))))
+                  (want (fx= (len (at (rt/rtree-knn-batch ft-nb (fv (list 0.0 0.0)) 2) 0)) 0) "forged rtree-knn-batch empty")
+                  (want (fx= (rt/rtree-count sr-n) 0) "relay forged n rejected")
+                  (want (fx= (rt/rtree-count sr-fo) 0) "relay forged fanout rejected")
+                  (want (fx= (rt/rtree-count sr-lv) 0) "relay forged leaves rejected")
+                  (want (fx= (rt/rtree-count sr-ht) 0) "relay forged height rejected")
+                  (want (fx= (rt/rtree-count sr-nb) 0) "relay forged nbox rejected")
+                  (want (fx= (rt/rtree-count sr-nc) 0) "relay forged nchild rejected")
+                  (want (fx= (rt/rtree-count sr-eb) 0) "relay forged ebox rejected")
+                  (want (fx= (rt/rtree-count sr-id) 0) "relay forged ids rejected")
+                  (want (fx= (rt/rtree-count dr-n) 0) "disasm relay forged n rejected")
+                  (want (fx= (rt/rtree-count dr-fo) 0) "disasm relay forged fanout rejected")
+                  (want (fx= (rt/rtree-count dr-lv) 0) "disasm relay forged leaves rejected")
+                  (want (fx= (rt/rtree-count dr-eb) 0) "disasm relay forged ebox rejected")
+                  (want (fx= (rt/rtree-count dr-nc) 0) "disasm relay forged nchild rejected")
+                  (want (fx= (len (rt/rtree-knn sr-n 0.0 0.0 5)) 0) "relay forged knn empty")
+                  (want (fx= (len (rt/rtree-query-bbox dr-eb 0.0 0.0 5.0 5.0)) 0) "disasm relay bbox empty")))))
 
 ;; ---------------------------------------------------------------------------
 ;; H5, H6, M1, M3: codecs

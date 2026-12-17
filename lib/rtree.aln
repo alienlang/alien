@@ -27,11 +27,29 @@
   ;; True iff x is finite (neither NaN nor +/-Inf).
   (defmacro finite-m (x) `(let ((x# ,x)) (f64= (f64- x# x#) 0.0)))
 
-  ;; Private unexported admission token confirming a validated RTree's fields.
-  (struct RTreeTok (ok i64))
+  ;; Private unforgeable challenge/reply tokens for RTree closure seals (never exported or stored in user structs).
+  (type RTreeKey (fn () i64))
+
+  ;; Private challenge key passed only by rtree-raw-ok? into an RTree's closure seal.
+  (def- rtree-key () -> i64 1)
+
+  ;; Private reply key returned inside RTreeTok only when challenge key and every field match.
+  (def- rtree-ok () -> i64 2)
+
+  ;; Private proof record returned by a validated RTree's seal closure (never stored directly on RTree).
+  (struct RTreeTok
+    (ok RTreeKey)
+    (n i64)
+    (fanout i64)
+    (leaves i64)
+    (height i64)
+    (nbox f64-vec)
+    (nchild i32-vec)
+    (ebox f64-vec)
+    (ids i32-vec))
 
   ;; Unforgeable zero-allocation closure binding an RTree's exact fields to rtree-build-opts.
-  (type RTreeSeal (fn (i64 i64 i64 i64 i64 f64-vec i32-vec f64-vec i32-vec) (? RTreeTok)))
+  (type RTreeSeal (fn (RTreeKey i64 i64 i64 i64 f64-vec i32-vec f64-vec i32-vec) (? RTreeTok)))
 
   ;; A packed tree. Nodes [0, leaves) are leaves whose child range indexes entries (ebox, ids in leaf order); other
   ;; nodes index nodes. The root is the last node. nchild holds (start end) per node, nbox (minx miny maxx maxy).
@@ -54,9 +72,9 @@
 
   ;; Creates an O(1) unforgeable zero-allocation seal bound to exact validated RTree fields.
   (def- make-rtree-seal ((n i64) (fo i64) (lv i64) (ht i64) (nb f64-vec) (nc i32-vec) (eb f64-vec) (id i32-vec)) -> RTreeSeal
-    (let ((tok (make-rtreetok 1)))
-      (lambda ((k i64) (n1 i64) (f1 i64) (l1 i64) (h1 i64) (nb1 f64-vec) (nc1 i32-vec) (eb1 f64-vec) (id1 i32-vec)) -> (? RTreeTok)
-        (if (and (fx= k 1) (fx= n1 n) (fx= f1 fo) (fx= l1 lv) (fx= h1 ht)
+    (let ((tok (make-rtreetok rtree-ok n fo lv ht nb nc eb id)))
+      (lambda ((k RTreeKey) (n1 i64) (f1 i64) (l1 i64) (h1 i64) (nb1 f64-vec) (nc1 i32-vec) (eb1 f64-vec) (id1 i32-vec)) -> (? RTreeTok)
+        (if (and (eq k rtree-key) (fx= n1 n) (fx= f1 fo) (fx= l1 lv) (fx= h1 ht)
                  (eq nb1 nb) (eq nc1 nc) (eq eb1 eb) (eq id1 id)) tok nil))))
 
   ;; O(1) unforgeable validation of an RTree record before indexing or allocating from its fields.
@@ -72,8 +90,27 @@
                  ((nb f64-vec) (unsafe-cast (at v 5))) ((nc i32-vec) (unsafe-cast (at v 6)))
                  ((eb f64-vec) (unsafe-cast (at v 7))) ((id i32-vec) (unsafe-cast (at v 8)))
                  ((seal RTreeSeal) (unsafe-cast (at v 9)))
-                 (tok (funcall seal 1 n fo lv ht nb nc eb id)))
-            (rtreetok-p tok))
+                 (tok (funcall seal rtree-key n fo lv ht nb nc eb id)))
+            (and (rtreetok-p tok)
+                 (eq (rtreetok-ok tok) rtree-ok)
+                 (fx= (rtreetok-n tok) n)
+                 (fx= (rtreetok-fanout tok) fo)
+                 (fx= (rtreetok-leaves tok) lv)
+                 (fx= (rtreetok-height tok) ht)
+                 (eq (rtreetok-nbox tok) nb)
+                 (eq (rtreetok-nchild tok) nc)
+                 (eq (rtreetok-ebox tok) eb)
+                 (eq (rtreetok-ids tok) id)
+                 (fx>= n 0) (fx<= n (max-entries-cap))
+                 (fx>= fo 2) (fx<= fo (max-fanout-cap))
+                 (fx>= lv 0) (fx>= ht 0)
+                 (fx= (f64-vec-len eb) (fxshl n 2))
+                 (fx= (i32-vec-len id) n)
+                 (let ((m (fxshr (i32-vec-len nc) 1)))
+                   (and (fx= (i32-vec-len nc) (fxshl m 1))
+                        (fx= (f64-vec-len nb) (fxshl m 2))
+                        (fx<= lv m)
+                        (if (fx= n 0) (and (fx= m 0) (fx= lv 0)) (and (fx> m 0) (fx> lv 0)))))))
           nil))
       nil))
 

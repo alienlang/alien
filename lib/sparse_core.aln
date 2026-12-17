@@ -620,22 +620,29 @@
           nil))))
 
   ;; Reads A[i, j] (0.0 for an absent entry) by binary search in canonical finite row i.
+  ;; Checks O(1) header/row bounds plus row i's O(row_nnz) invariants instead of an O(nrows) indptr scan.
   (def csr-get ((a CsrMatrix) (i i64) (j i64)) -> (res/Result f64 str)
-    (match (csr-check a)
-      ((res/Err e) (res/Err e))
-      ((res/Ok _nnz)
-       (let ((nc (csrmatrix-ncols a)))
-         (if (or (fx< i 0) (fx>= i (csrmatrix-nrows a)) (fx< j 0) (fx>= j nc))
-           (res/Err "sparse: index out of bounds")
-           (let* ((p (csrmatrix-indptr a))
-                  (ind (csrmatrix-indices a))
-                  (dat (csrmatrix-data a))
-                  (lo (i32-vec-ref p i))
-                  (hi (i32-vec-ref p (fx+ i 1))))
-             (if (not (row-canonical-finite-p ind dat lo hi nc -1))
-               (res/Err "sparse: row indices out of range, unsorted, or non-finite")
-               (let ((k (row-find ind lo hi j)))
-                 (res/Ok (if (fx< k 0) 0.0 (f64-vec-ref dat k)))))))))))
+    (let* ((nr (csrmatrix-nrows a)) (nc (csrmatrix-ncols a))
+           (p (csrmatrix-indptr a)) (ind (csrmatrix-indices a)) (dat (csrmatrix-data a))
+           (nnz (f64-vec-len dat)))
+      (cond
+        ((or (fx< nr 0) (fx< nc 0)) (res/Err "sparse: dimensions must be non-negative"))
+        ((or (fx> nr (sparse-max-dim)) (fx> nc (sparse-max-dim))) (res/Err "sparse: dimension exceeds limit"))
+        ((not (fx= (i32-vec-len p) (fx+ nr 1))) (res/Err "sparse: indptr length must be dim + 1"))
+        ((not (fx= (i32-vec-len ind) nnz)) (res/Err "sparse: indices and data lengths differ"))
+        ((fx> nnz (sparse-max-nnz)) (res/Err "sparse: nnz exceeds limit"))
+        ((not (fx= (i32-vec-ref p 0) 0)) (res/Err "sparse: indptr[0] must be 0"))
+        ((not (fx= (i32-vec-ref p nr) nnz)) (res/Err "sparse: indptr end must equal nnz"))
+        ((or (fx< i 0) (fx>= i nr) (fx< j 0) (fx>= j nc)) (res/Err "sparse: index out of bounds"))
+        (t
+         (let ((lo (i32-vec-ref p i)) (hi (i32-vec-ref p (fx+ i 1))))
+           (cond
+             ((or (fx< lo 0) (fx< hi lo) (fx> hi nnz)) (res/Err "sparse: indptr must be non-decreasing"))
+             ((not (row-canonical-finite-p ind dat lo hi nc -1))
+              (res/Err "sparse: row indices out of range, unsorted, or non-finite"))
+             (t
+              (let ((k (row-find ind lo hi j)))
+                (res/Ok (if (fx< k 0) 0.0 (f64-vec-ref dat k)))))))))))
 
   ;; Collects A[i, i] for i in [0, n) by per-row binary search.
   (def- diag-loop ((p i32-vec) (ind i32-vec) (dat f64-vec) (out !f64-vec) (i i64) (n i64)) -> f64-vec
