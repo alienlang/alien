@@ -1334,7 +1334,8 @@
          (ctx0 (vec fn-lbl-map data-map loc-map vmap fr ra-res blk-lbl-map bmap use-cnt-m bjoin-m
                  (xa-be-x64-ft-align-m (car layout) blks bmap (cdr layout))
                  (xa-be-leaf-ut-al-map (xa-air-ra-res-save-plan ra-res) (map))
-                 jtbl-blk-m td (xa-be-x64-nz-ctz-map air-l-fn) nil nil))
+                 jtbl-blk-m td (xa-be-x64-nz-ctz-map air-l-fn) nil nil
+                 (if has-sw (xa-be-x64-sw-live-map air-l-fn ra-res loc-map fr) nil)))
          (ctx1 (vec-set ctx0 15 (xa-be-x64-rmw-map air-l-fn ctx0)))
          (ctx (vec-set ctx1 16 (xa-be-x64-backedge-scrub-map air-l-fn ctx1)))
          (st0 (list nil nil (xa-dws-x64-reset cmod2)))
