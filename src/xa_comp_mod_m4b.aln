@@ -220,6 +220,7 @@
         (xa-be-wasm-qs-root-items roots mod)
         (cons (list 0 "xqp_all"))
         (cons (list 48 (bytes-concat (list packed-bytes (bytes-byte 0) (bytes-byte 0)))))
+        (cons (list 50))
         (cons (list 51))
         (cons (list 0 "xa_qs_cells"))
         (cons (list 49 bss-bytes))))))

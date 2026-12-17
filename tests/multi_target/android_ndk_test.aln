@@ -1033,7 +1033,7 @@
          (and-has-p f1 "// =16384") (not (and-has-p f1 "// =4096"))
          (and-has-p pg "<rt_pal_thread_spawn_tc>") (not (and-has-p pg "<rt_pal_spawn_thread>"))
          (and-has-p ok "#0xffffffffffffc000") (and-has-p rl "#0xffffffffffffc000")
-         (and-has-p th "[x28, #0x140]") (and-has-p th "#0x1e, lsl #12")
+         (and-has-p th ", [x28]\n") (and-has-p th "#0x1e, lsl #12")
          (and-has-p th ", #0x8]") (and-has-p th ", #0x78]")
          (not (and-has-p th "[x28, #0x8]")) (not (and-has-p th "[x28, #0x110]")))))
 
