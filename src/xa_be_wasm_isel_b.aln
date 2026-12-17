@@ -4,12 +4,23 @@
 ;;; 6. Terminators, frames and the CFG dispatcher
 ;;; ============================================================================
 
+;; True when a hot non-compact `-O2` user function under `--wasm-compact` should emit inline frame push/pop.
+(def- xa-be-wasm-hot-inline-frame-p (fx mc)
+  (and (xa-be-wasm-o mc "compact") (not (get fx "fn-compact")) (not (get fx "rt-p"))
+       (not (get fx "cold-wrap")) (not (null (get fx "valtbl")))))
+
+;; True when an inline frame under `--wasm-compact` can save/restore `$g_tsb` directly in unused `tlow`.
+(def- xa-be-wasm-tlow-tsb-p (fx mc)
+  (and (xa-be-wasm-o mc "compact") (not (get fx "has-hnd"))
+       (mapp (get fx "alloca")) (fx= (map-len (get fx "alloca")) 0)))
+
 ;; True when outlined shadow-frame prologue/epilogue helpers may be emitted strictly as a matched pair.
-;; Disabled for functions with catch/try handlers (`has-hnd`) so `$fp`/`tprev` always use local-based restoration.
+;; Disabled for functions with catch/try handlers (`has-hnd`) and hot non-compact `-O2 --wasm-compact` user functions.
 (def xa-be-wasm-outlined-frame-p (fx mc)
   (let ((ng (get fx "noguard")))
     (and (not (get fx "has-hnd"))
          (not (xa-be-wasm-try-noeh-p mc))
+         (not (xa-be-wasm-hot-inline-frame-p fx mc))
          (not (null (xa-be-wasm-fn-info "__wasm_epi" mc)))
          (not (null (xa-be-wasm-fn-info "__wasm_epi1" mc)))
          (not (null (xa-be-wasm-fn-info (if ng "__wasm_pro_ng" "__wasm_pro") mc)))
@@ -36,9 +47,10 @@
      (let ((a1 (xa-be-wasm-asm acc
                  (lget (get fx "tprev")) (gset (xa-be-wasm-g-fp))
                  (lget (get fx "tsb")) (op 173) (i64 (fx* 8 (fx+ (get fx "N") 2))) (op 124) (gset (xa-be-wasm-g-ssp)))))
-       (if (xa-be-wasm-o mc "compact")
-         (xa-be-wasm-sync-tsb-from-fp (get fx "ti") a1)
-         a1)))))
+       (cond
+         ((xa-be-wasm-tlow-tsb-p fx mc) (xa-be-wasm-asm a1 (lget (get fx "tlow")) (gset (xa-be-wasm-g-tsb))))
+         ((xa-be-wasm-o mc "compact") (xa-be-wasm-sync-tsb-from-fp (get fx "ti") a1))
+         (t a1))))))
 
 ;; True when runtime callee `nm` is a non-recursive fatal error leaf (bounded one-shot exit depth, safe for `noframe-nat`).
 (def- xa-be-wasm-nf-fatal-rt-p (nm)
@@ -248,28 +260,31 @@
              (xa-obj-wasm-local-set (get fx "tsb") a0))))
         (t
          (let* ((ta (get fx "ta"))
+                (ssp-p (get fx "ssp-only"))
+                (dec (if ssp-p (get fx "nat") tot))
                 (lim (if ng (xa-be-wasm-shadow-lo-mc mc) (xa-be-wasm-shadow-soft-mc mc)))
-                (err (xa-be-wasm-fidx (if ng "rt_wasm_stack_trap" "rt_sb_stack_err") mc))
-                (a0 (xa-be-wasm-asm acc
-                      (gget (xa-be-wasm-g-ssp)) (i64 tot) (op 125) (ltee ta)
-                      (i64 lim) (op 83) (if 64) (call err)
-                      (xa-be-wasm-acc-append (if (xa-be-wasm-try-noeh-p mc) (xa-obj-wasm-return (xa-be-wasm-push-zero-rets (get fx "res") nil)) (xa-obj-wasm-unreachable nil)))
-                      (end) (lget ta) (op 167) (lset (get fx "tlow"))
-                      (lget ta) (i64 rb) (op 124) (op 167) (lset (get fx "tsb"))
-                      (gget (xa-be-wasm-g-fp)) (lset (get fx "tprev"))
-                      (lget (get fx "tsb")) (lget (get fx "tprev")) (mem 55 3 (fx* 8 (fx+ n 1)))
-                      (lget (get fx "tsb")) (i64 n) (mem 55 3 (fx* 8 n))))
-                (a1 (if (fx> n 0)
-                      (xa-be-wasm-asm a0 (lget (get fx "tsb")) (i32 0) (i32 (fx* 8 n)) (mfill))
-                      a0)))
-           (->> a1
-             (xa-obj-wasm-local-get (get fx "tsb"))
-             (xa-obj-wasm-op 173)
-             (xa-obj-wasm-i64-const (fx* 8 (fx+ n 1)))
-             (xa-obj-wasm-op 124)
-             (xa-obj-wasm-global-set (xa-be-wasm-g-fp))
-             (xa-obj-wasm-local-get ta)
-             (xa-obj-wasm-global-set (xa-be-wasm-g-ssp)))))))))
+                (err (xa-be-wasm-fidx (if (or ng (null (xa-be-wasm-fn-info "rt_sb_stack_err" mc)))
+                                        "rt_wasm_stack_trap" "rt_sb_stack_err") mc))
+                (a-chk (xa-be-wasm-asm acc
+                         (gget (xa-be-wasm-g-ssp)) (i64 dec) (op 125) (ltee ta)
+                         (i64 lim) (op 83) (if 64) (call err)
+                         (xa-be-wasm-acc-append (if (xa-be-wasm-try-noeh-p mc) (xa-obj-wasm-return (xa-be-wasm-push-zero-rets (get fx "res") nil)) (xa-obj-wasm-unreachable nil)))
+                         (end))))
+           (if ssp-p
+             (xa-be-wasm-asm a-chk (lget ta) (gset (xa-be-wasm-g-ssp)))
+             (let* ((tsb (get fx "tsb"))
+                    (a0 (xa-be-wasm-asm a-chk
+                          (lget ta) (i64 rb) (op 124) (op 167) (lset tsb)
+                          (gget (xa-be-wasm-g-fp)) (lset (get fx "tprev"))
+                          (lget tsb) (lget (get fx "tprev")) (mem 55 3 (fx* 8 (fx+ n 1)))
+                          (lget tsb) (i64 n) (mem 55 3 (fx* 8 n))))
+                    (a0b (if (xa-be-wasm-tlow-tsb-p fx mc)
+                           (xa-be-wasm-asm a0 (gget (xa-be-wasm-g-tsb)) (lset (get fx "tlow")))
+                           (xa-be-wasm-asm a0 (lget ta) (op 167) (lset (get fx "tlow")))))
+                    (a1 (if (xa-be-wasm-hot-inline-frame-p fx mc) (xa-be-wasm-inline-zero-slots tsb n a0b)
+                          (if (fx> n 0) (xa-be-wasm-asm a0b (lget tsb) (i32 0) (i32 (fx* 8 n)) (mfill)) a0b))))
+               (xa-be-wasm-asm a1 (lget tsb) (op 173) (i64 (fx* 8 (fx+ n 1))) (op 124)
+                 (gset (xa-be-wasm-g-fp)) (lget ta) (gset (xa-be-wasm-g-ssp)))))))))))
 
 ;; Index of an edge target in the emitted block order.
 (def xa-be-wasm-edge-idx (bref fx)
@@ -1087,7 +1102,9 @@
          (across (xa-be-wasm-across-all blks infos livein 0 nb lvtbl (get mc "nogc") (map)))
          (sl (xa-be-wasm-assign-slots (map-keys across) across (map) 0))
          (bparams (xa-be-wasm-bparams blks 0 nb (map)))
-         (fn-cmp (and (xa-be-wasm-o mc "compact") (or rt-p (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "wasm-compact"))))
+         (fn-cmp (and (xa-be-wasm-o mc "compact")
+                      (or rt-p (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "wasm-compact")
+                          (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "opt-size"))))
          (ssync0 (xa-be-wasm-ssync-skip-mode blks infos nb across bparams (car sl) fn-cmp))
          (rskip0 (if has-hnd (map) (xa-be-wasm-rskip-plan blks nb across ssync0)))
          (ilb (if (null scfg) nil (nth 4 scfg)))
@@ -1133,7 +1150,7 @@
                         (not (null (xa-be-wasm-fn-info "__wasm_epi1" mc)))
                         (not (null (xa-be-wasm-fn-info (if ng "__wasm_pro_ng" "__wasm_pro") mc)))
                         (not (null (xa-be-wasm-fn-info (if ng "__wasm_pro0_ng" "__wasm_pro0") mc)))))
-         (ssp384 (and ssp-only (fx<= nat 384)
+         (ssp384 (and ssp-only (fx<= nat 384) (or fn-cmp (not (xa-be-wasm-o mc "compact")))
                       (not (null (xa-be-wasm-fn-info (if ng "__wasm_pro_ssp384_ng" "__wasm_pro_ssp384") mc)))
                       (not (null (xa-be-wasm-fn-info "__wasm_epi_ssp384" mc)))))
          (mo-set (get mc "mvn-obs"))
@@ -1167,22 +1184,15 @@
       (xa-be-wasm-mput "back" (fx> (map-len back) 0)) (xa-be-wasm-mput "dispatch" (car dispatch))
       (xa-be-wasm-mput "dispatch-depths" (cdr dispatch)) (xa-be-wasm-mput "label-levels" levels)
       (xa-be-wasm-mput "nlabels" (map-len (car layout)))
-      (xa-be-wasm-mput "res" fn-res)
-      (xa-be-wasm-mput "rets" rets) (xa-be-wasm-mput "dm" dm) (xa-be-wasm-mput "flm" flm) (xa-be-wasm-mput "rt-p" rt-p)
-      (xa-be-wasm-mput "rslot-m" (let ((ng (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "noguard")))
-                                   (if (and framed (not has-hnd) (not (xa-be-wasm-try-noeh-p mc)) (xa-be-wasm-o mc "compact")
-                                            (not (null (xa-be-wasm-fn-info "__wasm_epi" mc)))
-                                            (not (null (xa-be-wasm-fn-info "__wasm_epi1" mc)))
-                                            (not (null (xa-be-wasm-fn-info (if ng "__wasm_pro_ng" "__wasm_pro") mc)))
-                                            (not (null (xa-be-wasm-fn-info (if ng "__wasm_pro0_ng" "__wasm_pro0") mc))))
-                                     (xa-be-wasm-slot-fidx-map "__wasm_r" 0 16 mc (map)) nil)))
-      (xa-be-wasm-mput "wslot-m" (let ((ng (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "noguard")))
-                                   (if (and framed (not has-hnd) (not (xa-be-wasm-try-noeh-p mc)) (xa-be-wasm-o mc "compact")
-                                            (not (null (xa-be-wasm-fn-info "__wasm_epi" mc)))
-                                            (not (null (xa-be-wasm-fn-info "__wasm_epi1" mc)))
-                                            (not (null (xa-be-wasm-fn-info (if ng "__wasm_pro_ng" "__wasm_pro") mc)))
-                                            (not (null (xa-be-wasm-fn-info (if ng "__wasm_pro0_ng" "__wasm_pro0") mc))))
-                                     (xa-be-wasm-slot-fidx-map "__wasm_w" 0 16 mc (map)) nil))))))
+      (xa-be-wasm-mput "res" fn-res) (xa-be-wasm-mput "rets" rets) (xa-be-wasm-mput "dm" dm) (xa-be-wasm-mput "flm" flm) (xa-be-wasm-mput "rt-p" rt-p)
+      (xa-be-wasm-put-rwslots framed has-hnd fn-cmp ng mc))))
+
+;; Attach outlined read/write slot helper maps to `fx` when eligible for compact outlined frames.
+(def- xa-be-wasm-put-rwslots (framed has-hnd fn-cmp ng mc fx)
+  (if (and framed (not has-hnd) (not (xa-be-wasm-try-noeh-p mc)) fn-cmp
+           (not (null (xa-be-wasm-fn-info "__wasm_epi" mc))) (not (null (xa-be-wasm-fn-info "__wasm_epi1" mc)))
+           (not (null (xa-be-wasm-fn-info (if ng "__wasm_pro_ng" "__wasm_pro") mc))) (not (null (xa-be-wasm-fn-info (if ng "__wasm_pro0_ng" "__wasm_pro0") mc))))
+    (put (put fx "rslot-m" (xa-be-wasm-slot-fidx-map "__wasm_r" 0 16 mc (map))) "wslot-m" (xa-be-wasm-slot-fidx-map "__wasm_w" 0 16 mc (map))) fx))
 
 ;; Emit one block's instructions and terminator, wrapping native 2-block loops in a direct Wasm `loop ... br 0 ... end`.
 (def xa-be-wasm-emit-blk (b bi fx mc acc)
@@ -1238,40 +1248,29 @@
 (def xa-be-wasm-open-blocks (k acc)
   (if (fx<= k 0) acc (xa-be-wasm-open-blocks (fx- k 1) (xa-obj-wasm-block 64 acc))))
 
+;; Push locals `i..k-1` in order for GC-stress forwarding prologues.
+(def- xa-be-wasm-push-lgets (i k acc)
+  (if (fx>= i k) acc (xa-be-wasm-push-lgets (fx+ i 1) k (xa-obj-wasm-local-get i acc))))
+
 ;; Force a collection at the slow allocator boundary when the host enables the test mode.
 (def xa-be-wasm-alloc-pro (nm mc acc)
-  (cond
-    ((equal nm "rt_alloc")
-     (->> acc
-       (xa-obj-wasm-global-get (xa-be-wasm-g-gc-stress))
-       (xa-obj-wasm-if 64)
-       (xa-obj-wasm-local-get 0)
-       (xa-be-wasm-rcall (xa-be-wasm-fidx "rt_alloc_slow" mc) mc)
-       (xa-obj-wasm-end)))
-    ((equal nm "rt_b_cons")
-     (->> acc
-       (xa-obj-wasm-global-get (xa-be-wasm-g-gc-stress))
-       (xa-obj-wasm-if 64)
-       (xa-obj-wasm-local-get 0) (xa-obj-wasm-local-get 1)
-       (xa-be-wasm-rcall (xa-be-wasm-fidx "rt_cons_slow" mc) mc)
-       (xa-obj-wasm-end)))
-    ((equal nm "rt_b_vec2")
-     (->> acc
-       (xa-obj-wasm-global-get (xa-be-wasm-g-gc-stress))
-       (xa-obj-wasm-if 64)
-       (xa-obj-wasm-local-get 0) (xa-obj-wasm-local-get 1)
-       (xa-be-wasm-rcall (xa-be-wasm-fidx "rt_vec2_slow" mc) mc)
-       (xa-obj-wasm-end)))
-    ((equal nm "rt_alloc_slow")
-     (->> acc
-       (xa-obj-wasm-global-get (xa-be-wasm-g-gc-stress))
-       (xa-obj-wasm-if 64)
-       (xa-obj-wasm-call (xa-be-wasm-fidx "rt_gc_entry" mc))
-       (xa-obj-wasm-global-get (xa-be-wasm-g-gc-stress-count))
-       (xa-obj-wasm-i64-const 1) (xa-obj-wasm-op 124)
-       (xa-obj-wasm-global-set (xa-be-wasm-g-gc-stress-count))
-       (xa-obj-wasm-end)))
-    (t acc)))
+  (let ((vk (xa-be-wasm-hot-vec-k nm)))
+    (cond
+      ((equal nm "rt_alloc") (xa-be-wasm-asm acc (gget (xa-be-wasm-g-gc-stress)) (if 64) (lget 0) (xa-be-wasm-rcall (xa-be-wasm-fidx "rt_alloc_slow" mc) mc) (end)))
+      ((equal nm "rt_b_cons") (xa-be-wasm-asm acc (gget (xa-be-wasm-g-gc-stress)) (if 64) (lget 0) (lget 1) (xa-be-wasm-rcall (xa-be-wasm-fidx "rt_cons_slow" mc) mc) (end)))
+      ((equal nm "rt_b_vec2") (xa-be-wasm-asm acc (gget (xa-be-wasm-g-gc-stress)) (if 64) (lget 0) (lget 1) (xa-be-wasm-rcall (xa-be-wasm-fidx "rt_vec2_slow" mc) mc) (end)))
+      ((and (fx> vk 0) (not (null (xa-be-wasm-fn-info (cat "rt_alloc_vec" (cat (str vk) "_slow")) mc))))
+       (->> acc (xa-obj-wasm-global-get (xa-be-wasm-g-gc-stress)) (xa-obj-wasm-if 64) (xa-be-wasm-push-lgets 0 vk)
+         (xa-be-wasm-rcall (xa-be-wasm-fidx (cat "rt_alloc_vec" (cat (str vk) "_slow")) mc) mc) (xa-obj-wasm-end)))
+      ((and (equal nm "rt_b_vec_make") (not (null (xa-be-wasm-fn-info "rt_w1d_vec_make_slow" mc))))
+       (xa-be-wasm-asm acc (gget (xa-be-wasm-g-gc-stress)) (if 64) (lget 0) (i64 7) (op 131) (op 80)
+         (lget 0) (i64 3) (op 135) (i64 33554432) (op 88) (op 113)
+         (if 64) (lget 0) (i64 3) (op 135) (lget 1) (xa-be-wasm-rcall (xa-be-wasm-fidx "rt_w1d_vec_make_slow" mc) mc) (end) (end)))
+      ((equal nm "rt_alloc_slow")
+       (xa-be-wasm-asm acc (gget (xa-be-wasm-g-gc-stress)) (if 64)
+         (call-fn "rt_gc_entry" mc)
+         (gget (xa-be-wasm-g-gc-stress-count)) (i64 1) (op 124) (gset (xa-be-wasm-g-gc-stress-count)) (end)))
+      (t acc))))
 
 ;; Enter the loop's first block or the block selected by a previously taken backward edge.
 (def xa-be-wasm-emit-dispatch (fx acc)
