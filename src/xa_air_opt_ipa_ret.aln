@@ -300,9 +300,11 @@
 (def xa-air-ipa-spec-rets (sp)
   (if (eq (car sp) 'mv) (xa-air-ipa-mv-rets (nth 1 sp) nil) (xa-air-ipa-agg-rets (nth 3 sp) nil)))
 
-;; Lane types of `mv` slot classes.
+;; Lane types of `mv` slot classes (`'f64` -> `"f64"`, `'i64` -> `"i64"`, else `"val"`).
 (def xa-air-ipa-mv-rets (cls acc)
-  (if (null cls) (reverse acc) (xa-air-ipa-mv-rets (cdr cls) (cons (if (eq (car cls) 'f64) "f64" "val") acc))))
+  (if (null cls) (reverse acc)
+    (xa-air-ipa-mv-rets (cdr cls)
+      (cons (cond ((eq (car cls) 'f64) "f64") ((eq (car cls) 'i64) "i64") (t "val")) acc))))
 
 ;; Lane types of aggregate field classes.
 (def xa-air-ipa-agg-rets (fcls acc)
@@ -463,8 +465,12 @@
 
 ;; Lanes of an `mv` site: slot operands `ops` under classes `cls`. Returns `(lanes-rev insts-rev taken)`.
 (def xa-air-ipa-mv-lanes (cls ops src vt taken lanes acc)
-  (cond ((null cls) (list lanes acc taken)) ((eq (car cls) 'f64)
+  (cond ((null cls) (list lanes acc taken))
+    ((eq (car cls) 'f64)
      (let ((u (xa-air-ipa-unbox-lane (car ops) src vt taken acc)))
+       (xa-air-ipa-mv-lanes (cdr cls) (cdr ops) src vt (nth 2 u) (cons (nth 0 u) lanes) (nth 1 u))))
+    ((eq (car cls) 'i64)
+     (let ((u (xa-air-ipa-unbox-i64-lane (car ops) src vt taken acc)))
        (xa-air-ipa-mv-lanes (cdr cls) (cdr ops) src vt (nth 2 u) (cons (nth 0 u) lanes) (nth 1 u))))
     (t (xa-air-ipa-mv-lanes (cdr cls) (cdr ops) src vt taken (cons (car ops) lanes) acc))))
 
@@ -700,8 +706,7 @@
          (list (cons (xa-air-mk-inst (list r-dst) "l.tag" (list pvar (list 'imm-i 5)) nil src nil) acc1) (put u1 (car f2) t)
                (cdr f2)))))))
 
-;; Destinations of an `mv` call (the original `dsts`, with a fresh `f64` lane for each unboxed slot) and the re-boxing
-;; of those slots. Returns `(dsts insts-rev used cnt)`.
+;; Destinations of an `mv` call (fresh `f64`/`i64` lanes for unboxed slots) and their re-boxing. Returns `(dsts insts-rev used cnt)`.
 (def xa-air-ipa-mv-dsts (cls dsts src used (cnt i64) nd acc)
   (cond
     ((null cls) (list (reverse nd) acc used cnt))
@@ -711,6 +716,9 @@
          (cons (xa-air-mk-inst (list (list (xa-air-v-dst-name (car dsts)) "val")) "h.f64.box" (list (list 'var (car fr)))
                  (list (list "kind" "f64")) src nil)
                acc))))
+    ((eq (car cls) 'i64)
+     (let ((r (xa-air-ipa-box-i64-dst (car dsts) src used cnt nd acc)))
+       (xa-air-ipa-mv-dsts (cdr cls) (cdr dsts) src (nth 2 r) (nth 3 r) (nth 0 r) (nth 1 r))))
     (t (xa-air-ipa-mv-dsts (cdr cls) (cdr dsts) src used cnt (cons (car dsts) nd) acc))))
 
 ;; Call-site entry of `ins` in caller `caller`: `(callee spec)` for a plain direct `call` of a callee with a spec other

@@ -2926,3 +2926,41 @@
         (if (and (eq op 'add-i) (equal (xav-i3 ins) 13) (fx> blen 0) (fx< blen 16777215))
           (fx- -281474995000000 (fx+ blen 1))
           0)))))
+
+;; Compute AArch64 `x0..x7` raw-GPR bitmask (`1 << gi` for non-`val` GPR lanes, skipping `f64`/`f32`, capped at 8).
+(def- xav-t2-a64-raw-mv-raw-bits (rreps (gi i64) (rm i64)) -> i64
+  (if (or (not (pairp rreps)) (fx>= gi 8))
+    rm
+    (let ((id (xav-air-id (car rreps))))
+      (cond
+        ((or (equal id "f64") (equal id "f32")) (xav-t2-a64-raw-mv-raw-bits (cdr rreps) gi rm))
+        ((equal id "val") (xav-t2-a64-raw-mv-raw-bits (cdr rreps) (fx+ gi 1) rm))
+        (t (xav-t2-a64-raw-mv-raw-bits (cdr rreps) (fx+ gi 1) (fxor rm (fxshl 1 gi))))))))
+
+;; Fold bound AIR-L `raw-mv` raw-GPR return masks (`bits 20..27`) into AArch64 GC-verifier map `lf` and clear their `pfix` bits.
+(def- xav-t2-a64-rmv-raw-lf-loop (fents pos-afns fmap (lf xai-str-int-map)) -> xai-str-int-map
+  (if (not (pairp fents))
+    lf
+    (let* ((fe (car fents))
+           (pafn (if (pairp pos-afns) (car pos-afns) nil))
+           (next-p (if (pairp pos-afns) (cdr pos-afns) nil))
+           (fn-name (if (and (pairp fe) (stringp (nth 0 fe))) (nth 0 fe) nil)))
+      (if (not (stringp fn-name))
+        (xav-t2-a64-rmv-raw-lf-loop (cdr fents) next-p fmap lf)
+        (bind (ok _msg afn) (xav-t2-bind-one-air-fn fe fn-name fmap pafn t)
+          (let* ((parts (if (and ok (not (null afn))) (xav-t2-air-fn-parts afn) nil))
+                 (conv (if (null parts) "legacy" (xav-t2-air-conv (nth 2 parts))))
+                 (rm (if (xav-t2-conv-has-p conv "raw-mv") (xav-t2-a64-raw-mv-raw-bits (nth 1 parts) 0 0) 0)))
+            (if (fx= rm 0)
+              (xav-t2-a64-rmv-raw-lf-loop (cdr fents) next-p fmap lf)
+              (let* ((old (get-or lf fn-name 0))
+                     (nv (fxor (fxand old (fxxor rm -1)) (fxshl rm 20))))
+                (xav-t2-a64-rmv-raw-lf-loop (cdr fents) next-p fmap (put lf fn-name nv))))))))))
+
+;; Augment AArch64 GC-verifier `lf` map with per-lane `raw-mv` raw-GPR return masks (`x0..x7` in bits `20..27`).
+(def xav-t2-a64-rmv-raw-into-lf (fents lmod (lf xai-str-int-map)) -> xai-str-int-map
+  (let ((afns (if (null lmod) nil (xav-t2-lmod-funcs lmod))))
+    (if (or (null afns) (not (pairp fents)))
+      lf
+      (xav-t2-a64-rmv-raw-lf-loop fents (if (fx= (xav-list-len fents) (xav-list-len afns)) afns nil)
+        (xav-t2-air-fn-map afns (map)) lf))))

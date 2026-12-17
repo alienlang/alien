@@ -1099,6 +1099,48 @@
              (tier2-v1 (sig (params val val) (rets val val) (raw-mv))
                (layout (0 val gpr 0) (1 val gpr 1)) 0 0 (entry-copy 0 0) (calls))))))
       "xfn_caller@9: call-clobbered register passed in rax to <return>")
+    ;; Mixed `raw-mv` `(val i64 i64)`: `rdx` is raw `i64` (`vkind = 2`), so holding `rdx` in a GC root slot at a safepoint fails R1.
+    (list "t2-neg-x64-raw-mv-i64-rdx-in-gc-slot" nil
+      '(xa-air-mir-dump-v2 "m4b" nil
+         (air-module "m"
+           (func "f_rmv_vii" ((x val)) -> (val i64 i64) (attrs (conv raw-mv)) (block entry () (ret x (i 1) (i 2))))
+           (func "caller" ((a val)) -> (val)
+             (block entry ()
+               (= ((r0 val) (r1 i64) (r2 i64)) (call (sym f_rmv_vii) a) (attr abi ((raw-mv) (params val) (rets val i64 i64))))
+               (ret r0))))
+         (("xfn_f_rmv_vii" 0 0 0
+           ((0 "xfn_f_rmv_vii") (1 0 7) (4 2 1) (4 1 2) (21)) ()
+           (ev 1 (air-fn "f_rmv_vii")
+             (tier2-v1 (sig (params val) (rets val i64 i64) (raw-mv))
+               (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))
+          ("xfn_caller" 1 0 0
+           ((0 "xfn_caller") (18 5) (1 5 4) (20 1) (20 7) (12 4 8) (9 "xfn_f_rmv_vii")
+            (3 5 -16 2) (4 7 7) (4 6 7) (9 "rt_b_cons") (1 4 5) (19 5) (21)) ()
+           (ev 1 (air-fn "caller")
+             (tier2-v1 (sig (params val) (rets val) legacy)
+               (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))))
+      "R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
+    ;; Mixed `raw-mv` `(i64 val)`: `rax` is raw `i64` (`vkind = 2`), so holding `rax` in a GC root slot at a safepoint fails R1.
+    (list "t2-neg-x64-raw-mv-i64-rax-in-gc-slot" nil
+      '(xa-air-mir-dump-v2 "m4b" nil
+         (air-module "m"
+           (func "f_rmv_iv" ((x val)) -> (i64 val) (attrs (conv raw-mv)) (block entry () (ret (i 5) x)))
+           (func "caller" ((a val)) -> (val)
+             (block entry ()
+               (= ((r0 i64) (r1 val)) (call (sym f_rmv_iv) a) (attr abi ((raw-mv) (params val) (rets i64 val))))
+               (ret r1))))
+         (("xfn_f_rmv_iv" 0 0 0
+           ((0 "xfn_f_rmv_iv") (4 0 5) (1 2 7) (21)) ()
+           (ev 1 (air-fn "f_rmv_iv")
+             (tier2-v1 (sig (params val) (rets i64 val) (raw-mv))
+               (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))
+          ("xfn_caller" 1 0 0
+           ((0 "xfn_caller") (18 5) (1 5 4) (20 1) (20 7) (12 4 8) (9 "xfn_f_rmv_iv")
+            (3 5 -16 0) (4 7 7) (4 6 7) (9 "rt_b_cons") (1 4 5) (19 5) (21)) ()
+           (ev 1 (air-fn "caller")
+             (tier2-v1 (sig (params val) (rets val) legacy)
+               (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))))
+      "R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
     ;; `ucomisd` (op 91) overwrites ZF between `and rdx, rdi` and `je`, so `rdx` must stay raw (R1 rejection).
     (list "zgrd-neg-and-rr-ucomisd-clobbers-flags" nil
       (xav-pol-dump "xfn_zgn1" 1
@@ -2022,7 +2064,27 @@
       (xav-pol-dump "xfn_ns1" 0
         '((0 "xfn_ns1") (18 5) (1 5 4) (20 0) (12 4 96)
           (142 5 -96 7) (43 7 6 1 11) (2 0 5 -96) (12 0 1) (34 0 3)
-          (1 4 5) (19 5) (21))))))
+          (1 4 5) (19 5) (21))))
+    ;; Positive mixed `raw-mv` `(i64 val)`: `rdx` is GC-safe `val` (`vkind = 1`) and `rax` is live raw `i64` (`vkind = 2`).
+    (list "t2-pos-x64-raw-mv-mixed-i64-val" nil
+      '(xa-air-mir-dump-v2 "m4b" nil
+         (air-module "m"
+           (func "f_rmv_ivp" ((x val)) -> (i64 val) (attrs (conv raw-mv)) (block entry () (ret (i 5) x)))
+           (func "caller" ((a val)) -> (val)
+             (block entry ()
+               (= ((r0 i64) (r1 val)) (call (sym f_rmv_ivp) a) (attr abi ((raw-mv) (params val) (rets i64 val))))
+               (ret r1))))
+         (("xfn_f_rmv_ivp" 0 0 0
+           ((0 "xfn_f_rmv_ivp") (4 0 5) (1 2 7) (21)) ()
+           (ev 1 (air-fn "f_rmv_ivp")
+             (tier2-v1 (sig (params val) (rets i64 val) (raw-mv))
+               (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))
+          ("xfn_caller" 1 0 0
+           ((0 "xfn_caller") (18 5) (1 5 4) (20 1) (20 7) (12 4 8) (9 "xfn_f_rmv_ivp")
+            (3 5 -16 2) (34 0 3) (4 7 7) (4 6 7) (9 "rt_b_cons") (2 0 5 -16) (1 4 5) (19 5) (21)) ()
+           (ev 1 (air-fn "caller")
+             (tier2-v1 (sig (params val) (rets val) legacy)
+               (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))))))))
 
 ;; Negative MIR fixtures pinning the `53199` transfer-adr check (`r14`/`r15`), every guard of `xav-amir-cs-pro-save-p`
 ;; (body read, GC-scanned slot, mid-body reload, tail-call reload, overlapping 32-bit load, transitive callee read,
@@ -2148,3 +2210,55 @@
              (14 15 7 -1) (9 "xfn_csn7_cal")
              (2 3 5 -16) (2 14 5 -24) (2 15 5 -32) (2 12 5 -40) (2 13 5 -48) (1 4 5) (19 5) (21)))))
       "xfn_csn7_drv@11: address-derived or raw allocation pointer in r15 passed to xfn_csn7_cal")))
+
+;; Negative AArch64 R1 fixtures pinning per-lane mixed `raw-mv` `(val i64)` and `(i64 val)` raw-GPR return lanes.
+(def xav-a64-neg-raw-mv-cases () -> list
+  (list
+    ;; Mixed AArch64 `raw-mv` `(val i64)`: `x1` is raw `i64`, so storing `x1` in a GC root slot at a safepoint fails R1.
+    (list "a64-neg-raw-mv-i64-x1-in-gc-slot" t
+      '(xa-air-a64-mir-dump "a64-test" nil
+         (air-module m
+           (func xfn_f_rmv_vi ((x val)) -> (val i64) (attrs (conv raw-mv))
+             (block b0 ((x val)) (ret x (i 5))))
+           (func xfn_caller ((a val)) -> (val) (attrs)
+             (block b0 ((a val))
+               (= ((r0 val) (r1 i64)) (call (sym xfn_f_rmv_vi) a)
+                 (attr abi ((raw-mv) (params val) (rets val i64))))
+               (= (v2 val) (call.rt (sym rt_b_cons) a a))
+               (ret r0))))
+         (("xfn_f_rmv_vi" 0 32 t
+           ((lbl "xfn_f_rmv_vi") (movz 1 5 0) (ret)) nil
+           (ev 1 (tier2-v1 (sig (params val) (rets val i64) (raw-mv))
+                   (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))
+          ("xfn_caller" 1 32 nil
+           ((lbl "xfn_caller") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+            (movz 16 1 0) (stur-x 16 29 -8) (movz 16 7 0) (stur-x 16 29 -16)
+            (bl "xfn_f_rmv_vi") (stur-x 1 29 -16) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons")
+            (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil
+           (ev 1 (tier2-v1 (sig (params val) (rets val) legacy)
+                   (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))))
+      "R1 violation: raw/uninit value live in GC-root slot [x29-16] at call rt_b_cons")
+    ;; Mixed AArch64 `raw-mv` `(i64 val)`: `x0` is raw `i64`, so storing `x0` in a GC root slot at a safepoint fails R1.
+    (list "a64-neg-raw-mv-i64-x0-in-gc-slot" t
+      '(xa-air-a64-mir-dump "a64-test" nil
+         (air-module m
+           (func xfn_f_rmv_iv ((x val)) -> (i64 val) (attrs (conv raw-mv))
+             (block b0 ((x val)) (ret (i 5) x)))
+           (func xfn_caller ((a val)) -> (val) (attrs)
+             (block b0 ((a val))
+               (= ((r0 i64) (r1 val)) (call (sym xfn_f_rmv_iv) a)
+                 (attr abi ((raw-mv) (params val) (rets i64 val))))
+               (= (v2 val) (call.rt (sym rt_b_cons) a a))
+               (ret r1))))
+         (("xfn_f_rmv_iv" 0 32 t
+           ((lbl "xfn_f_rmv_iv") (mov-rr 1 0) (movz 0 5 0) (ret)) nil
+           (ev 1 (tier2-v1 (sig (params val) (rets i64 val) (raw-mv))
+                   (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))
+          ("xfn_caller" 1 32 nil
+           ((lbl "xfn_caller") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+            (movz 16 1 0) (stur-x 16 29 -8) (movz 16 7 0) (stur-x 16 29 -16)
+            (bl "xfn_f_rmv_iv") (stur-x 0 29 -16) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons")
+            (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil
+           (ev 1 (tier2-v1 (sig (params val) (rets val) legacy)
+                   (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))))
+      "R1 violation: raw/uninit value live in GC-root slot [x29-16] at call rt_b_cons")))
