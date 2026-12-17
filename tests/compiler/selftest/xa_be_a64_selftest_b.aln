@@ -1085,7 +1085,7 @@
          (cvt-ctx (vec fmap (map) cvt-lm cvt-vm mfr nil (map) (map) (map) nil))
          (cvt-ins (xa-air-mk-inst (list (list "d" "i64")) "l.cvt.i64.f64" (list (list 'var "fx")) nil nil nil))
          (cvt-ir (reverse (nth 0 (xa-be-a64-lower-inst cvt-ins 0 mfn cvt-ctx (list nil nil cmod0)))))
-         (cvt-ok (and (xa-be-a64-ir-has-exact-op-p cvt-ir (list 'adds-i 31 17 1))
+         (cvt-ok (and (xa-be-a64-ir-has-exact-op-p cvt-ir (list 'cmn-i 17 1))
                       (not (xa-be-a64-ir-has-exact-op-p cvt-ir (list 'adds-i 17 17 1)))))
          (_e4a (if cvt-ok nil (error "l.cvt.i64.f64 spilled dst check failed")))
          (cas-vm (put (put (put (put (put (map) "n" 4) "o" 3) "p" 2) "ok" 1) "d" 0))

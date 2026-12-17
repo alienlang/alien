@@ -2924,20 +2924,25 @@
 (def xa-air-opt-h-mod (hmod)
   (xa-air-opt-h-mod-opts hmod nil))
 
-;; Fast post-select GVN + jump-thread + DCE cleanup for `-O1` (recovers CSE across merged select blocks without repeating `dom-prop`/`sr`).
+;; Fast post-select simplify-CFG + GVN + jump-thread + DCE cleanup for `-O1` (merges single-pred parameterized join blocks and recovers CSE without repeating `dom-prop`/`sr`).
 (def xa-air-opt-l-gvn-tidy (fn)
   (let* ((blocks0 (xa-air-fn-blocks fn)) (nb (vec-len blocks0))
          (valtbl0 (xa-air-fn-valtbl fn)) (blkidx0 (xa-air-fn-blkidx fn))
          (has-hnd (if (fx<= nb 1) nil (xa-air-opt-has-handler-p blocks0 0 nb)))
          (has-hcase (xa-air-opt-l-ic-has-hcase-p blocks0 0 nb))
-         (gv (xa-air-opt-gvn-jt-v blocks0 blkidx0 nil nil valtbl0 has-hnd has-hcase nil))
-         (tr (if (nth 2 gv) (xa-air-opt-l-jump-thread-core-opt (car gv) has-hcase) (cons (car gv) nil)))
-         (pr (xa-air-opt-prune-unreachable-with-rpo (car tr) blkidx0 (if (cdr tr) nil (nth 3 gv))))
-         (dr (xa-air-opt-dce-after-prune pr (or has-hnd has-hcase)))
-         (cr (xa-air-opt-l-coalesce-blks (car dr) 0 (vec-len (car dr)) nil nil)))
-    (if (or (nth 1 gv) (cdr tr) (nth 2 pr) (cdr dr) (cdr cr))
-      (xa-air-opt-rebuild-fn-bi fn (car cr) (nth 1 pr))
-      fn)))
+         (sc (if (fx<= nb 1) (list blocks0 blkidx0 nil (if (fx= nb 1) (cons (list 0) (put (map) 0 0)) nil))
+               (xa-air-opt-l-simp-cfg-core blocks0 blocks0 blkidx0 valtbl0 nil (or has-hnd has-hcase) has-hcase)))
+         (sc-blks (nth 0 sc)) (sc-bi (nth 1 sc)) (sc-chg (nth 2 sc))
+         (vr (if sc-chg (xa-air-opt-rebuild-vt-loop sc-blks 0 (vec-len sc-blks) (map) nil 0) (list valtbl0))))
+    (if (null vr) fn
+      (let* ((gv (xa-air-opt-gvn-jt-v sc-blks sc-bi (nth 3 sc) nil (nth 0 vr) has-hnd has-hcase nil))
+             (tr (if (nth 2 gv) (xa-air-opt-l-jump-thread-core-opt (car gv) has-hcase) (cons (car gv) nil)))
+             (pr (xa-air-opt-prune-unreachable-with-rpo (car tr) sc-bi (if (cdr tr) nil (nth 3 gv))))
+             (dr (xa-air-opt-dce-after-prune pr (or has-hnd has-hcase)))
+             (cr (xa-air-opt-l-coalesce-blks (car dr) 0 (vec-len (car dr)) nil nil)))
+        (if (or sc-chg (nth 1 gv) (cdr tr) (nth 2 pr) (cdr dr) (cdr cr))
+          (xa-air-opt-rebuild-fn-bi fn (car cr) (nth 1 pr))
+          fn)))))
 
 ;; Collect tested `val` names from `m` (plus optional `vb-m` base for `gt0-m`) into `tv`; returns `nil` on duplicate.
 (def- xa-air-opt-l-sbpos-fix-tvars (ks m vb-m tv)
