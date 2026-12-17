@@ -11086,7 +11086,8 @@
           "p23_bmp_abs_height_safe" "p23_bmp_source_row_bijection"
           "p23_bmp_row_stride_exact" "p23_bmp_pixel_span_in_bounds"
           "p23_bmp_dib_and_supported_valid" "p23_bmp_ctz32_bounds"
-          "p23_bmp_mask_max_bounds" "p23_bmp_scale_channel_in_u8"
+          "p23_bmp_mask_max_bounds" "p23_bmp_masks_ok_disjoint"
+          "p23_bmp_palette_colors_bounds" "p23_bmp_scale_channel_in_u8"
           "p23_bmp_rle_run_in_bounds" "p23_bmp_rle_delta_in_bounds")))
 
 ;; Required public theorems of bench/verify/touch/TouchExtractedProof.lean (30 extracted-code theorems across 3 lib/touch modules).
