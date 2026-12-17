@@ -24,22 +24,32 @@
     (let* ((core (fx= dib 12))
            (w (if core (c/u16le s 18) (c/signed32 (c/u32le s 18))))
            (raw-h (if core (c/u16le s 20) (c/signed32 (c/u32le s 22))))
-           (top (fx< raw-h 0)) (h (bg/bmp-abs-height raw-h))
-           (planes (c/u16le s (if core 22 26))) (bits (c/u16le s (if core 24 28)))
-           (codec (if core 0 (c/u32le s 30))) (n (c/raster-bytes w h lim)))
+           (top (fx< raw-h 0))
+           (h (bg/bmp-abs-height raw-h))
+           (planes (c/u16le s (if core 22 26)))
+           (bits (c/u16le s (if core 24 28)))
+           (codec (if core 0 (c/u32le s 30)))
+           (n (c/raster-bytes w h lim)))
       (if (or (not (fx= planes 1)) (fx< n 0) (not (bg/bmp-supported? bits codec top)))
         (res/Err "bmp: invalid raster geometry or unsupported bit depth/compression")
-        (let* ((used (if core 0 (c/u32le s 46))) (nc (bg/bmp-palette-colors bits used))
+        (let* ((used (if core 0 (c/u32le s 46)))
+               (nc (bg/bmp-palette-colors bits used))
                (compressed (or (fx= codec 1) (fx= codec 2)))
                (image-bytes (if compressed (c/u32le s 34) 0))
                (stop (if (fx= image-bytes 0) end (fx+ off image-bytes)))
                (stride (bg/bmp-row-stride w bits))
                (table-end (fx+ (fx+ 14 dib) (fx* nc (if core 3 4)))))
           (cond
-            ((and (fx<= bits 8) (fx> nc (fxshl 1 bits))) (res/Err "bmp: invalid palette size"))
+            ((and (fx<= bits 8) (fx= nc 0)) (res/Err "bmp: invalid palette size"))
             ((or (fx< off table-end) (fx> stop end) (fx> off stop)) (res/Err "bmp: invalid pixel offset"))
-            ((and (not compressed) (not (bg/bmp-pixel-span-ok? off stop end w h bits))) (res/Err "bmp: truncated pixel data"))
-            (t (res/Ok (make-spec s off stop dib w h top bits codec nc n stride))))))))
+            (t
+             (cond
+               (compressed
+                (res/Ok (make-spec s off stop dib w h top bits codec nc n stride)))
+               ((not (bg/bmp-pixel-span-ok? off stop end w h bits))
+                (res/Err "bmp: truncated pixel data"))
+               (t
+                (res/Ok (make-spec s off stop dib w h top bits codec nc n stride))))))))))
 
   ;; Bounds the DIB and the declared file span, accepting core/info/v2/v3/v4/v5 DIB lengths.
   (def- header ((s str) (lim c/CodecLimits)) -> (res/Result Spec str)
@@ -145,7 +155,7 @@
     (cond
       ((fx= y h) (strbuf-to-str out))
       ((fx= x w)
-       (let* ((ny (fx+ y 1)) (row (if top ny (fx- (fx- h 1) ny))))
+       (let* ((ny (fx+ y 1)) (row (bg/bmp-source-row h top ny)))
          (raster-bgr24 s w h first stride end top ny 0 (fx+ first (fx* row stride)) out)))
       ((and (fx<= (fx+ x 2) w) (fx<= (fx+ p 7) end))
        (let* ((p0 (fxor 4278190080 (fxshr (bytes-u32be-at s p) 8)))
@@ -164,7 +174,7 @@
     (cond
       ((fx= y h) (strbuf-to-str out))
       ((fx= x w)
-       (let* ((ny (fx+ y 1)) (row (if top ny (fx- (fx- h 1) ny))))
+       (let* ((ny (fx+ y 1)) (row (bg/bmp-source-row h top ny)))
          (raster-bgra32 s w h first stride top keep-alpha ny 0 (fx+ first (fx* row stride)) out)))
       ((fx<= (fx+ x 2) w)
        (let* ((v0 (bytes-u32be-at s p)) (v1 (bytes-u32be-at s (fx+ p 4)))
