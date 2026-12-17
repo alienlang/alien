@@ -1,0 +1,53 @@
+;; regress: modes=o1,o2,gc64k
+;; Newtype representation tests stay shadow-proof and work without exporting the base struct predicate.
+(module m
+  (export Pt make-Pt Pt-x W make-W W-val)
+  (struct Pt (x i64))
+  (newtype W Pt))
+
+(import m :as m)
+
+(struct Fpt (x f64) (y f64))
+(newtype Wf Fpt)
+
+(struct (Box a) (v a))
+(newtype Wb (Box i64))
+
+(data Color Red Blue)
+(newtype Wc Color)
+
+(def match-wf ((x (or Wf i64))) -> i64
+  (let ((fpt-p (lambda (v) t)))
+    (match x
+      ((: w Wf) (int (Fpt-x (Wf-val w))))
+      ((: n i64) n))))
+
+(def match-wb ((x (or Wb str))) -> i64
+  (let ((box-p (lambda (v) t)))
+    (match x
+      ((: w Wb) (Box-v (Wb-val w)))
+      ((: s str) (len s)))))
+
+(def match-wc ((x (or Wc str))) -> i64
+  (let ((color-p (lambda (v) t)))
+    (match x
+      ((: w Wc) 1)
+      ((: s str) (len s)))))
+
+(def match-mod ((x (or m/W str))) -> i64
+  (match x
+    ((: w m/W) (m/Pt-x (m/W-val w)))
+    ((: s str) (len s))))
+
+(def wrap-mod-any (x) -> m/W
+  (m/make-W x))
+
+(def main () -> i64
+  (+ (match-wf 10)
+     (+ (match-wf (make-Wf (make-Fpt 3.0 4.0)))
+        (+ (match-wb "hello")
+           (+ (match-wb (make-Wb (make-Box 7)))
+              (+ (match-wc "hi")
+                 (+ (match-wc (make-Wc (Red)))
+                    (+ (match-mod (wrap-mod-any (m/make-Pt 20)))
+                       (match-mod "abc")))))))))
