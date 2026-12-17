@@ -1264,7 +1264,9 @@ static int rt_dma_cap_coll(RtState *st, RtDistGroup *pg, int kind, const RtSlot 
 static int rt_dma_cap_ar_rmsnorm(RtState *st, RtDistGroup *pg, const RtSlot *in, const RtSlot *res,
                                  const RtSlot *weight, RtSlot *out, uint64_t rows, uint64_t cols, float eps,
                                  CUstream stream, char *errcode, char *errbuf, size_t errsz);
-static bool rt_dma_cap_launch_rmsnorm_fb(RtState *st, int pg_id, CUdeviceptr in_ptr, CUdeviceptr res_ptr,
+static bool rt_dma_rmsnorm_ensure_fn(RtState *st);
+static bool rt_dma_cap_launch_rmsnorm_fb(RtState *st, int pg_id, const char *ar_path,
+                                         CUdeviceptr in_ptr, CUdeviceptr res_ptr,
                                          CUdeviceptr w_ptr, CUdeviceptr out_ptr, uint64_t rows, uint64_t cols,
                                          float eps, CUstream stream);
 
@@ -1419,6 +1421,12 @@ static bool rt_streams_nccl_ar_rmsnorm_capture(RtState *st, int pg_id,
         snprintf(errbuf, errsz, "NCCL_ALLREDUCE_RMSNORM_CAPTURE requires 16-byte aligned CUDA slots");
         return false;
     }
+    /* Reject weight vs out aliasing/overlap up front before both fused and fallback paths. */
+    if (w->dev_ptr < out->dev_ptr + out->nbytes && out->dev_ptr < w->dev_ptr + w->nbytes) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "NCCL_ALLREDUCE_RMSNORM_CAPTURE cannot alias weight and out");
+        return false;
+    }
     CUstream stream = st->cu.stream;
     int rc = rt_dma_cap_ar_rmsnorm(st, pg, in, res, w, out, rows, cols, eps, stream, errcode, errbuf, errsz);
     if (rc < 0) return false;
@@ -1426,17 +1434,23 @@ static bool rt_streams_nccl_ar_rmsnorm_capture(RtState *st, int pg_id,
         snprintf(payload, payload_sz, "shm_dma_fused");
         return true;
     }
-    /* Fail-closed fallback: separate AllReduce + BF16 RMSNorm (reject res==out aliasing which would clobber res). */
-    if (res && res->dev_ptr == out->dev_ptr) {
+    /* Fail-closed fallback: validate res vs out overlap and ensure per-RtState RMSNorm module BEFORE
+     * enqueuing AllReduce so capture/peer streams never diverge on failure. */
+    if (res && res->dev_ptr < out->dev_ptr + out->nbytes && out->dev_ptr < res->dev_ptr + res->nbytes) {
         strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "NCCL_ALLREDUCE_RMSNORM_CAPTURE fallback cannot alias residual==out");
+        snprintf(errbuf, errsz, "NCCL_ALLREDUCE_RMSNORM_CAPTURE fallback cannot alias residual and out");
+        return false;
+    }
+    if (!rt_dma_rmsnorm_ensure_fn(st)) {
+        strcpy(errcode, "ERR_CUDA");
+        snprintf(errbuf, errsz, "NCCL_ALLREDUCE_RMSNORM_CAPTURE fallback RMSNorm module unavailable (pre-warm before capture)");
         return false;
     }
     char ar_path[32];
     if (!rt_streams_nccl_capture_op(st, 1, pg_id, in_h, out_h, "sum", ar_path, sizeof(ar_path), errcode, errbuf, errsz)) {
         return false;
     }
-    if (!rt_dma_cap_launch_rmsnorm_fb(st, pg_id, out->dev_ptr, res ? res->dev_ptr : 0u, w->dev_ptr, out->dev_ptr,
+    if (!rt_dma_cap_launch_rmsnorm_fb(st, pg_id, ar_path, out->dev_ptr, res ? res->dev_ptr : 0u, w->dev_ptr, out->dev_ptr,
                                       rows, cols, eps, stream)) {
         strcpy(errcode, "ERR_CUDA");
         snprintf(errbuf, errsz, "NCCL_ALLREDUCE_RMSNORM_CAPTURE fallback RMSNorm launch failed");
