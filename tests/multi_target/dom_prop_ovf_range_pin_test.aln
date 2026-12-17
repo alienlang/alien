@@ -1,0 +1,79 @@
+#!/usr/bin/env alien-run
+;; Pin test for dom-prop signed-64 interval overflow folding (`l.{add,sub,mul}.ovf`).
+;; Verifies:
+;;   1. `MicroIntChecked.aln` `loop-chk__fx` AIR-L folds `(* x 48271)`, `(+ ... 12345)`, and `(+ i 1)`
+;;      to plain `l.mul`/`l.add` with zero `l.mul.ovf`/`l.add.ovf` or cold `rt_mul2`/`rt_add2` for those sites.
+;;   2. `MicroIntChecked.aln` compiles cleanly under `--verify-ir` for both `x86-64-linux` and `aarch64-linux`.
+;;   3. `tests/regress/dom_prop_ovf_range_fold.aln` compiles and passes at `-O2` (including dynamic bignum boundaries).
+
+;; Run a command and return `(exit-code . combined-output)`.
+(def- run-cmd ((argv list)) -> (pair i64 str) (!exec)
+  (let ((r (sys-exec argv "")))
+    (cons (nth 0 r) (cat (nth 1 r) (nth 2 r)))))
+
+;; Assert predicate `ok`; print `[FAIL] <msg>` and return 1 on failure, else 0.
+(def- assert-ok ((ok bool) (msg str)) -> i64 (!io)
+  (if ok 0 (progn (print (cat "[FAIL] " msg)) 1)))
+
+;; Extract function text for `fname` from `--emit-air-l` output.
+(def- extract-air-fn ((txt str) (fname str)) -> str
+  (let* ((hdr (cat "(func " fname " "))
+         (pos (string-find txt hdr 0)))
+    (if (fx< pos 0) ""
+      (let ((nxt (string-find txt "\n  (func " (fx+ pos (len hdr)))))
+        (if (fx< nxt 0) (substring txt pos (len txt)) (substring txt pos nxt))))))
+
+;; True when any line in `txt` contains both `sub1` and `sub2` (avoids brittle SSA temp-name pins).
+(def- any-line-has2 ((txt str) (sub1 str) (sub2 str) (pos i64)) -> bool
+  (if (fx>= pos (len txt))
+    nil
+    (let* ((nl (string-find txt "\n" pos))
+           (end (if (fx< nl 0) (len txt) nl))
+           (line (substring txt pos end)))
+      (if (and (fx>= (string-find line sub1 0) 0) (fx>= (string-find line sub2 0) 0))
+        t
+        (any-line-has2 txt sub1 sub2 (fx+ end 1))))))
+
+;; Remove temporary build artifacts ignoring errors.
+(def- rm-files ((fs list)) -> i64 (!exec)
+  (if (null fs) 0
+    (let ((_ (sys-exec (list "/bin/rm" "-f" (car fs)) "")))
+      (rm-files (cdr fs)))))
+
+;; Entry point: verify AIR-L overflow folding pins, x64+a64 `--verify-ir` compiles, and runtime boundary checks.
+(def xa-cli-main () -> i64 (!exec !io)
+  (let* ((pfx (cat "/tmp/alien_ovf_rng_" (str (sys-time-ns))))
+         (obj-x64 (cat pfx "_x64.o"))
+         (obj-a64 (cat pfx "_a64.o"))
+         (bin-reg (cat pfx "_reg"))
+         (tmp-fs (list obj-x64 obj-a64 bin-reg))
+         (mic "bench/awfy/fairness/MicroIntChecked.aln")
+         (air-r (run-cmd (list "build/alien" "-O2" "--emit-air-l" "--file" mic)))
+         (fn-fx (extract-air-fn (cdr air-r) "loop-chk__fx"))
+         (has-plain-mul48271 (any-line-has2 fn-fx "(l.mul " "(i 48271))" 0))
+         (no-ovf-mul48271 (not (any-line-has2 fn-fx "(l.mul.ovf " "(i 386168))" 0)))
+         (has-plain-add98760 (any-line-has2 fn-fx "(l.add " "(i 98760))" 0))
+         (no-ovf-add98760 (not (any-line-has2 fn-fx "(l.add.ovf " "(i 98760))" 0)))
+         (has-plain-step (any-line-has2 fn-fx "(l.add " "(i 1))" 0))
+         (no-ovf-step (not (any-line-has2 fn-fx "(l.add.ovf " "(i 8))" 0)))
+         (no-48271-slow (fx< (string-find fn-fx "(h.const (i 48271))" 0) 0))
+         (no-12345-slow (fx< (string-find fn-fx "(h.const (i 12345))" 0) 0))
+         (c-x64 (run-cmd (list "build/alien" "--target" "x86-64-linux" "-O2" "--verify-ir" "--file" mic "--out-obj" obj-x64)))
+         (c-a64 (run-cmd (list "build/alien" "--target" "aarch64-linux" "-O2" "--verify-ir" "--file" mic "--out-obj" obj-a64)))
+         (c-reg (run-cmd (list "build/alien" "-O2" "--verify-ir" "--file" "tests/regress/dom_prop_ovf_range_fold.aln" "--out-elf" bin-reg)))
+         (r-reg (if (fx= (car c-reg) 0) (run-cmd (list bin-reg)) (cons 1 "")))
+         (_ (rm-files tmp-fs))
+         (rc (fx+ (assert-ok (fx= (car air-r) 0) "emit-air-l on MicroIntChecked failed")
+               (fx+ (assert-ok (and has-plain-mul48271 no-ovf-mul48271) "loop-chk__fx must fold (* x 48271) l.mul.ovf to plain l.mul")
+                 (fx+ (assert-ok (and has-plain-add98760 no-ovf-add98760) "loop-chk__fx must fold (+ ... 12345) l.add.ovf to plain l.add")
+                   (fx+ (assert-ok (and has-plain-step no-ovf-step) "loop-chk__fx must fold (+ i 1) l.add.ovf to plain l.add")
+                     (fx+ (assert-ok no-48271-slow "loop-chk__fx must eliminate cold 48271 rt_mul2 fallback")
+                       (fx+ (assert-ok no-12345-slow "loop-chk__fx must eliminate cold 12345 rt_add2 fallback")
+                         (fx+ (assert-ok (fx= (car c-x64) 0) "x86-64 --verify-ir compile of MicroIntChecked failed")
+                           (fx+ (assert-ok (fx= (car c-a64) 0) "aarch64 --verify-ir compile of MicroIntChecked failed")
+                             (fx+ (assert-ok (fx= (car c-reg) 0) "compile of dom_prop_ovf_range_fold.aln failed")
+                               (assert-ok (and (fx= (car r-reg) 0) (fx>= (string-find (cdr r-reg) "ovf-range-ok" 0) 0))
+                                          (cat "dom_prop_ovf_range_fold.aln runtime check failed: " (cdr r-reg))))))))))))))
+    (if (fx= rc 0)
+      (progn (print "[PASS] dom_prop_ovf_range_pin_test: AIR-L ovf folding + x64/a64 verify-ir + bignum boundary parity OK") 0)
+      1)))
