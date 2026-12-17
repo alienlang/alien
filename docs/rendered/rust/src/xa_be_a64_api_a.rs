@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 155 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 156 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -19,10 +19,12 @@ fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truth
 fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
-/// Check whether an AArch64 IR instruction accesses frame-pointer (`x29`) offsets below `limit` (or computes dynamic `x29` offsets).
-pub fn xa_be_a64_ins_fp_below_p(ins: Val, limit: Val) -> Val {
+/// Track the lowest negative `[x29, #off]` offset referenced by `ins` (starting from `cur <= limit0`),
+/// returning `'bail` if `ins` computes an address below `limit0` (`sub-i`/`sub-i12`), has a non-numeric `x29` disp,
+/// or uses dynamic/extended `x29` offsets.
+pub fn xa_be_a64_ins_fp_min_off(ins: Val, cur: Val, limit0: Val) -> Val {
     if (!pairp(ins)) {
-        None
+        cur
     } else {
         let op = head(ins);
         if (al_eq(op, sym("ldur-x")) ||
@@ -43,47 +45,68 @@ pub fn xa_be_a64_ins_fp_below_p(ins: Val, limit: Val) -> Val {
             al_eq(op, sym("ldur-q")) ||
             al_eq(op, sym("stur-q"))) {
             if (nth(2, ins) == 29) {
-                (if al_truthy(&(xa_be_a64_chk_fx_p(nth(3, ins)))) { (nth(3, ins) < limit) } else { None })
+                let d = nth(3, ins);
+                if (!al_truthy(&(xa_be_a64_chk_fx_p(d)))) {
+                    sym("bail")
+                } else if (d < cur) {
+                    d
+                } else {
+                    cur
+                }
             } else {
-                None
+                cur
             }
         } else if (al_eq(op, sym("stp-off")) ||
             al_eq(op, sym("ldp-off")) ||
             al_eq(op, sym("stp-d-off")) ||
             al_eq(op, sym("ldp-d-off"))) {
             if (nth(3, ins) == 29) {
-                if al_truthy(&(xa_be_a64_chk_fx_p(nth(4, ins)))) {
-                    (al_wrap((nth(4, ins) * 8)) < limit)
+                let d = nth(4, ins);
+                if (!al_truthy(&(xa_be_a64_chk_fx_p(d)))) {
+                    sym("bail")
+                } else if (al_wrap((d * 8)) < cur) {
+                    al_wrap((d * 8))
                 } else {
-                    None
+                    cur
                 }
             } else {
-                None
+                cur
             }
         } else if (al_eq(op, sym("stp-q-off")) || al_eq(op, sym("ldp-q-off"))) {
             if (nth(3, ins) == 29) {
-                if al_truthy(&(xa_be_a64_chk_fx_p(nth(4, ins)))) {
-                    (al_wrap((nth(4, ins) * 16)) < limit)
+                let d = nth(4, ins);
+                if (!al_truthy(&(xa_be_a64_chk_fx_p(d)))) {
+                    sym("bail")
+                } else if (al_wrap((d * 16)) < cur) {
+                    al_wrap((d * 16))
                 } else {
-                    None
+                    cur
                 }
             } else {
-                None
+                cur
             }
-        } else if al_eq(op, sym("sub-i")) {
+        } else if (al_eq(op, sym("sub-i")) || al_eq(op, sym("subs-i"))) {
             if (nth(2, ins) == 29) {
-                if al_truthy(&(xa_be_a64_chk_fx_p(nth(3, ins)))) {
-                    (al_wrap((0 - nth(3, ins))) < limit)
+                if (al_truthy(&(xa_be_a64_chk_fx_p(nth(3, ins)))) && (al_wrap((0 - nth(3, ins))) >= limit0)) {
+                    cur
                 } else {
-                    None
+                    sym("bail")
                 }
             } else {
-                None
+                cur
             }
-        } else if al_eq(op, sym("sub-i12")) {
-            (nth(2, ins) == 29)
+        } else if (al_eq(op, sym("sub-i12")) || al_eq(op, sym("subs-i12"))) {
+            if (nth(2, ins) == 29) {
+                sym("bail")
+            } else {
+                cur
+            }
         } else if (al_eq(op, sym("sub-r")) ||
             al_eq(op, sym("add-r")) ||
+            al_eq(op, sym("adds-r")) ||
+            al_eq(op, sym("subs-r")) ||
+            al_eq(op, sym("add-ext")) ||
+            al_eq(op, sym("sub-ext")) ||
             al_eq(op, sym("add-r-lsl")) ||
             al_eq(op, sym("add-r-lsr")) ||
             al_eq(op, sym("add-r-asr")) ||
@@ -107,21 +130,34 @@ pub fn xa_be_a64_ins_fp_below_p(ins: Val, limit: Val) -> Val {
             al_eq(op, sym("str-rd")) ||
             al_eq(op, sym("str-rs")) ||
             al_eq(op, sym("str-rq"))) {
-            ((nth(2, ins) == 29) || (nth(3, ins) == 29))
+            if ((nth(2, ins) == 29) || (nth(3, ins) == 29)) {
+                sym("bail")
+            } else {
+                cur
+            }
         } else {
-            None
+            cur
         }
     }
 }
 
-/// Return true if any instruction in an AArch64 IR list accesses frame-pointer (`x29`) offsets below `limit`.
-pub fn xa_be_a64_ir_uses_fp_below_p(ir: Val, limit: Val) -> Val {
+/// Check whether an AArch64 IR instruction accesses frame-pointer (`x29`) offsets below `limit` (or computes dynamic/unknown `x29` offsets).
+pub fn xa_be_a64_ins_fp_below_p(ins: Val, limit: Val) -> Val {
+    let r = xa_be_a64_ins_fp_min_off(ins, limit, limit);
+    (al_eq(r, sym("bail")) || (r < limit))
+}
+
+/// Single-pass O(n) scan returning the lowest `[x29, #off]` offset referenced in `ir` (capped at `cur`), or `'bail`.
+pub fn xa_be_a64_ir_min_fp_off(ir: Val, cur: Val, limit0: Val) -> Val {
     if ir.is_none() {
-        None
-    } else if al_truthy(&(xa_be_a64_ins_fp_below_p(head(ir), limit))) {
-        true
+        cur
     } else {
-        xa_be_a64_ir_uses_fp_below_p(tail(ir), limit)
+        let nx = xa_be_a64_ins_fp_min_off(head(ir), cur, limit0);
+        if al_eq(nx, sym("bail")) {
+            sym("bail")
+        } else {
+            xa_be_a64_ir_min_fp_off(tail(ir), nx, limit0)
+        }
     }
 }
 
@@ -154,7 +190,8 @@ pub fn xa_be_a64_patch_prologue_sub_sp(xs: Val, old_tot: Val, new_tot: Val, seen
     }
 }
 
-/// Shrink a framed function's prologue `sub sp` when scratch slots below `pos-after-prof` were never referenced.
+/// Shrink a framed function's prologue `sub sp` to the deepest referenced scratch slot (trims unused `tmp0..tmp3`
+/// regions individually by 16/32/48/64 B in one O(n) pass when `alloca` and Tier-2 outgoing args are absent).
 pub fn xa_be_a64_trim_frame(ir_list: Val, fr: Val) -> Val {
     let pos_prof = xa_be_a64_fr_pos_after_prof(fr);
     let old_tot = xa_be_a64_fr_tot_below(fr);
@@ -165,13 +202,17 @@ pub fn xa_be_a64_trim_frame(ir_list: Val, fr: Val) -> Val {
         (old_tot > 4095)) {
         ir_list
     } else {
-        let new_tot = xa_be_a64_align_up(pos_prof, 16);
-        if ((new_tot >= 16) &&
-            (new_tot < old_tot) &&
-            (!(al_truthy(&(xa_be_a64_ir_uses_fp_below_p(ir_list, al_wrap((0 - pos_prof)))))))) {
-            xa_be_a64_patch_prologue_sub_sp(ir_list, old_tot, new_tot, None, None)
-        } else {
+        let limit0 = al_wrap((0 - pos_prof));
+        let min_off = xa_be_a64_ir_min_fp_off(ir_list, limit0, limit0);
+        if al_eq(min_off, sym("bail")) {
             ir_list
+        } else {
+            let new_tot = xa_be_a64_align_up(al_wrap((0 - min_off)), 16);
+            if ((new_tot >= 16) && (new_tot < old_tot)) {
+                xa_be_a64_patch_prologue_sub_sp(ir_list, old_tot, new_tot, None, None)
+            } else {
+                ir_list
+            }
         }
     }
 }

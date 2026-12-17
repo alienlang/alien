@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 200 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 202 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2502,17 +2502,12 @@ def xa_word_u64_const_canon(opnd, valtbl, blocks, dkmap):
         return None
 
 # Record raw `i64` SSA vreg `rvar` in `u64-unbox-map` under `dst`: bare string for canonical `[0, 2^64 - 1]`
-# producers (`signed-p` = nil), or `(rvar . 'signed)` for signed `[-2^63, 2^63 - 1]` producers (`u64->i64`,
-# `bytes-i64-at`, `i64-vec-ref`). An unboxed consumer may skip only the domain checks guaranteed by its kind.
+# producers (`signed-p` = nil), `(rvar . 'fix)` for fixnum-safe `[0, 2^60 - 1]` producers (both canonical unsigned
+# and signed fixnum), or `(rvar . 'signed)` for signed `[-2^63, 2^63 - 1]` producers (`u64->i64`, `bytes-i64-at`,
+# `i64-vec-ref`). An unboxed consumer may skip only the domain checks guaranteed by its kind.
 def xa_word_u64_put_map(dst, rvar, signed_p, st):
-    return xa_air_h2l_st_set_u64map(
-        st,
-        xa_sb_put(
-            dst,
-            (cons(rvar, sym("signed")) if al_truthy(signed_p) else rvar),
-            xa_air_h2l_st_u64map(st)
-        )
-    )
+    ent = (cons(rvar, sym("fix")) if al_eq(signed_p, sym("fix")) else (cons(rvar, sym("signed")) if al_truthy(signed_p) else rvar))
+    return xa_air_h2l_st_set_u64map(st, xa_sb_put(dst, ent, xa_air_h2l_st_u64map(st)))
 
 # Look up an already-live raw `i64` SSA vreg for `val` operand `x-op` in `u64-unbox-map` (any domain kind), else nil.
 def xa_word_u64_lookup(x_op, st):
@@ -2533,6 +2528,8 @@ def xa_word_u64_lookup_canon(x_op, st):
         e = xa_sb_get_val(xa_air_v_op_arg1(x_op), xa_air_h2l_st_u64map(st))
         if stringp(e):
             return e
+        elif (pairp(e) and al_eq(tail(e), sym("fix"))):
+            return head(e)
         else:
             return None
     else:
@@ -2546,6 +2543,14 @@ def xa_word_u64_lookup_signed(x_op, st):
             return head(e)
         else:
             return None
+    else:
+        return None
+
+# True when `x-op` is recorded in `u64-unbox-map` as provably inside fixnum-safe `[0, 2^60 - 1]`.
+def xa_word_u64_lookup_fix_p(x_op, st):
+    if al_eq(xa_air_v_op_tag(x_op), sym("var")):
+        e = xa_sb_get_val(xa_air_v_op_arg1(x_op), xa_air_h2l_st_u64map(st))
+        return (pairp(e) and al_eq(tail(e), sym("fix")))
     else:
         return None
 
@@ -3935,7 +3940,7 @@ def xa_word_u64_as_var(opnd, st):
 # Record raw `i64` `rvar` in `u64map` under `dst` and skip boxing when `dst` is in `elide-u64`; else box to
 # fixnum (when `fix-safe-p` guarantees `< 2^60`), signed `rt_w1d_i64_to_val`, or unsigned `rt_w1d_u64_to_val`.
 def xa_word_u64_box_to(rvar, dst, fix_safe_p, signed_p, st):
-    st1 = xa_word_u64_put_map(dst, rvar, signed_p, st)
+    st1 = xa_word_u64_put_map(dst, rvar, (sym("fix") if al_truthy(fix_safe_p) else signed_p), st)
     if al_truthy(xa_sb_has_p(dst, xa_air_h2l_st_elideu64(st1))):
         return st1
     elif al_truthy(fix_safe_p):
@@ -3945,17 +3950,31 @@ def xa_word_u64_box_to(rvar, dst, fix_safe_p, signed_p, st):
         rt = ("rt_w1d_i64_to_val" if al_truthy(signed_p) else "rt_w1d_u64_to_val")
         return xa_air_h2l_emit_dst(dst, "val", "call.rt", [[sym("imm-sym"), rt], [sym("var"), rvar]], None, st1)
 
-# True when `rt_b_u64_*` binary op `lop` on raw operands `oa`, `ob` provably yields a result in `[0, 2^60 - 1]`.
-def xa_word_u64_bin_fixsafe_p(lop, oa, ob):
-    if (al_equal(lop, "l.and") and al_eq(xa_air_v_op_tag(ob), sym("imm-i"))):
-        m = xa_air_v_op_arg1(ob)
-        return (al_bool((m >= 0)) and al_bool((m < 1152921504606846976)))
-    elif (al_equal(lop, "l.and") and al_eq(xa_air_v_op_tag(oa), sym("imm-i"))):
-        m = xa_air_v_op_arg1(oa)
-        return (al_bool((m >= 0)) and al_bool((m < 1152921504606846976)))
-    elif (al_equal(lop, "l.shr") and al_eq(xa_air_v_op_tag(ob), sym("imm-i"))):
-        k = (xa_air_v_op_arg1(ob) % 64)
-        return al_bool((k >= 4))
+# True when `x-op` is provably inside `[0, 2^60 - 1]`: either recorded as `'fix` in `u64-unbox-map` or an `imm-i` in `[0, 2^60 - 1]`.
+def xa_word_u64_op_fix_p(orig_op, raw_op, st):
+    return al_or(
+        xa_word_u64_lookup_fix_p(orig_op, st),
+        lambda: (
+            al_eq(xa_air_v_op_tag(raw_op), sym("imm-i")) and
+            (
+                al_bool((xa_air_v_op_arg1(raw_op) >= 0)) and
+                al_bool((xa_air_v_op_arg1(raw_op) < 1152921504606846976))
+            )
+        )
+    )
+
+# True when `rt_b_u64_*` binary op `lop` on raw operands `oa`, `ob` (with `[0, 2^60-1]` flags `fa`, `fb`) yields `[0, 2^60 - 1]`.
+def xa_word_u64_bin_fixsafe_p(lop, oa, ob, fa, fb):
+    if al_equal(lop, "l.and"):
+        return (fa if al_truthy(fa) else fb)
+    elif (al_equal(lop, "l.or") or al_equal(lop, "l.xor")):
+        return (fb if al_truthy(fa) else None)
+    elif al_equal(lop, "l.shr"):
+        return (
+            fa
+            if al_truthy(fa)
+            else (al_eq(xa_air_v_op_tag(ob), sym("imm-i")) and al_bool(((xa_air_v_op_arg1(ob) % 64) >= 4)))
+        )
     else:
         return None
 
@@ -4049,6 +4068,7 @@ def xa_word_u64_call_p(cname, args, dst, valtbl):
 # Lower any inline `u64` builtin (`u64`, `u64->i64`, `u64+`..`u64>=`) directly to native AIR-L `i64` ops.
 def xa_word_u64_emit(cname, args, orig_args, kmap, valtbl, blocks, dst, st):
     if al_truthy(xa_word_u64_rt1_p(cname)):
+        fix_in_p = xa_word_u64_lookup_fix_p(nth(1, args), st)
         ra = xa_word_u64_unbox_op(nth(1, args), nth(1, orig_args), kmap, valtbl, blocks, st)
         oa = head(ra)
         st1 = tail(ra)
@@ -4060,7 +4080,7 @@ def xa_word_u64_emit(cname, args, orig_args, kmap, valtbl, blocks, dst, st):
                 return xa_air_h2l_emit_dst(dst, "val", "h.const", [oa], None, st1)
             else:
                 vr = xa_word_u64_as_var(oa, st1)
-                return xa_word_u64_box_to(head(vr), dst, None, None, tail(vr))
+                return xa_word_u64_box_to(head(vr), dst, fix_in_p, None, tail(vr))
         elif al_equal(cname, "rt_b_u64_to_i64"):
             if (al_eq(xa_air_v_op_tag(oa), sym("imm-i")) and
                 al_truthy(xa_air_l_fixnum_fits(xa_air_v_op_arg1(oa))) and
@@ -4068,7 +4088,7 @@ def xa_word_u64_emit(cname, args, orig_args, kmap, valtbl, blocks, dst, st):
                 return xa_air_h2l_emit_dst(dst, "val", "h.const", [oa], None, st1)
             else:
                 vr = xa_word_u64_as_var(oa, st1)
-                return xa_word_u64_box_to(head(vr), dst, None, True, tail(vr))
+                return xa_word_u64_box_to(head(vr), dst, fix_in_p, True, tail(vr))
         elif al_equal(cname, "rt_b_u64_not"):
             rr = xa_air_h2l_emit_fresh("i64", "l.not", [oa], st1)
             return xa_word_u64_box_to(head(rr), dst, None, None, tail(rr))
@@ -4084,6 +4104,8 @@ def xa_word_u64_emit(cname, args, orig_args, kmap, valtbl, blocks, dst, st):
         blop = xa_word_u64_bin_lop(cname)
         clop = xa_word_u64_cmp_lop(cname)
         if (not (blop is None)):
+            fa0 = xa_word_u64_op_fix_p(nth(1, args), oa0, st)
+            fb0 = xa_word_u64_op_fix_p(nth(2, args), ob0, st)
             comm = xa_str_in(blop, "l.add", "l.mul", "l.umulh", "l.and", "l.or", "l.xor")
             sw = (
                 (
@@ -4095,8 +4117,10 @@ def xa_word_u64_emit(cname, args, orig_args, kmap, valtbl, blocks, dst, st):
             )
             oa = (ob0 if al_truthy(sw) else oa0)
             ob = (oa0 if al_truthy(sw) else ob0)
+            fa = (fb0 if al_truthy(sw) else fa0)
+            fb = (fa0 if al_truthy(sw) else fb0)
             rr = xa_air_h2l_emit_fresh("i64", blop, [oa, ob], st2)
-            return xa_word_u64_box_to(head(rr), dst, xa_word_u64_bin_fixsafe_p(blop, oa, ob), None, tail(rr))
+            return xa_word_u64_box_to(head(rr), dst, xa_word_u64_bin_fixsafe_p(blop, oa, ob, fa, fb), None, tail(rr))
         elif (not (clop is None)):
             cr = xa_air_h2l_emit_fresh("b1", clop, [oa0, ob0], st2)
             tv = xa_air_h2l_emit_fresh("val", "h.const", [[sym("imm-t")]], tail(cr))

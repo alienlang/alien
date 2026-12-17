@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 155 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 156 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -479,10 +479,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_be_a64_w256_split_alu(auto op, auto dnm, auto dty, auto args, auto valtbl, auto insts_rev, auto wmap, auto offm, auto taken);
 [[nodiscard]] AlVal xa_be_a64_w256_insts_any_wide_p(auto insts, int64_t i, int64_t n, auto valtbl);
 
-/// Check whether an AArch64 IR instruction accesses frame-pointer (`x29`) offsets below `limit` (or computes dynamic `x29` offsets).
-[[nodiscard]] AlVal xa_be_a64_ins_fp_below_p(auto ins, auto limit) {
+/// Track the lowest negative `[x29, #off]` offset referenced by `ins` (starting from `cur <= limit0`),
+/// returning `'bail` if `ins` computes an address below `limit0` (`sub-i`/`sub-i12`), has a non-numeric `x29` disp,
+/// or uses dynamic/extended `x29` offsets.
+[[nodiscard]] AlVal xa_be_a64_ins_fp_min_off(auto ins, auto cur, auto limit0) {
   if (!al_is_pair(ins)) {
-    return nullptr;
+    return cur;
   } else {
     const auto op = al_head(ins);
     if (al_eq(op, al_sym("ldur-x")) ||
@@ -502,60 +504,70 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_eq(op, al_sym("stur-s")) ||
       al_eq(op, al_sym("ldur-q")) ||
       al_eq(op, al_sym("stur-q"))) {
-      return al_and(
-        al_equal(al_nth(int64_t{2}, ins), int64_t{29}),
-        [&]() -> AlVal {
-          return al_and(
-            xa_be_a64_chk_fx_p(al_nth(int64_t{3}, ins)),
-            [&]() -> AlVal {
-              return (al_nth(int64_t{3}, ins) < limit);
-            }
-          );
+      if (al_equal(al_nth(int64_t{2}, ins), int64_t{29})) {
+        const auto d = al_nth(int64_t{3}, ins);
+        if (!al_truthy(xa_be_a64_chk_fx_p(d))) {
+          return al_sym("bail");
+        } else if (d < cur) {
+          return d;
+        } else {
+          return cur;
         }
-      );
+      } else {
+        return cur;
+      }
     } else if (al_eq(op, al_sym("stp-off")) ||
       al_eq(op, al_sym("ldp-off")) ||
       al_eq(op, al_sym("stp-d-off")) ||
       al_eq(op, al_sym("ldp-d-off"))) {
-      return al_and(
-        al_equal(al_nth(int64_t{3}, ins), int64_t{29}),
-        [&]() -> AlVal {
-          return al_and(
-            xa_be_a64_chk_fx_p(al_nth(int64_t{4}, ins)),
-            [&]() -> AlVal {
-              return (al_fx_mul(al_nth(int64_t{4}, ins), int64_t{8}) < limit);
-            }
-          );
+      if (al_equal(al_nth(int64_t{3}, ins), int64_t{29})) {
+        const auto d = al_nth(int64_t{4}, ins);
+        if (!al_truthy(xa_be_a64_chk_fx_p(d))) {
+          return al_sym("bail");
+        } else if (al_fx_mul(d, int64_t{8}) < cur) {
+          return al_fx_mul(d, int64_t{8});
+        } else {
+          return cur;
         }
-      );
+      } else {
+        return cur;
+      }
     } else if (al_eq(op, al_sym("stp-q-off")) || al_eq(op, al_sym("ldp-q-off"))) {
-      return al_and(
-        al_equal(al_nth(int64_t{3}, ins), int64_t{29}),
-        [&]() -> AlVal {
-          return al_and(
-            xa_be_a64_chk_fx_p(al_nth(int64_t{4}, ins)),
-            [&]() -> AlVal {
-              return (al_fx_mul(al_nth(int64_t{4}, ins), int64_t{16}) < limit);
-            }
-          );
+      if (al_equal(al_nth(int64_t{3}, ins), int64_t{29})) {
+        const auto d = al_nth(int64_t{4}, ins);
+        if (!al_truthy(xa_be_a64_chk_fx_p(d))) {
+          return al_sym("bail");
+        } else if (al_fx_mul(d, int64_t{16}) < cur) {
+          return al_fx_mul(d, int64_t{16});
+        } else {
+          return cur;
         }
-      );
-    } else if (al_eq(op, al_sym("sub-i"))) {
-      return al_and(
-        al_equal(al_nth(int64_t{2}, ins), int64_t{29}),
-        [&]() -> AlVal {
-          return al_and(
-            xa_be_a64_chk_fx_p(al_nth(int64_t{3}, ins)),
-            [&]() -> AlVal {
-              return (al_fx_sub(int64_t{0}, al_nth(int64_t{3}, ins)) < limit);
-            }
-          );
+      } else {
+        return cur;
+      }
+    } else if (al_eq(op, al_sym("sub-i")) || al_eq(op, al_sym("subs-i"))) {
+      if (al_equal(al_nth(int64_t{2}, ins), int64_t{29})) {
+        if (al_truthy(xa_be_a64_chk_fx_p(al_nth(int64_t{3}, ins))) &&
+          (al_fx_sub(int64_t{0}, al_nth(int64_t{3}, ins)) >= limit0)) {
+          return cur;
+        } else {
+          return al_sym("bail");
         }
-      );
-    } else if (al_eq(op, al_sym("sub-i12"))) {
-      return al_equal(al_nth(int64_t{2}, ins), int64_t{29});
+      } else {
+        return cur;
+      }
+    } else if (al_eq(op, al_sym("sub-i12")) || al_eq(op, al_sym("subs-i12"))) {
+      if (al_equal(al_nth(int64_t{2}, ins), int64_t{29})) {
+        return al_sym("bail");
+      } else {
+        return cur;
+      }
     } else if (al_eq(op, al_sym("sub-r")) ||
       al_eq(op, al_sym("add-r")) ||
+      al_eq(op, al_sym("adds-r")) ||
+      al_eq(op, al_sym("subs-r")) ||
+      al_eq(op, al_sym("add-ext")) ||
+      al_eq(op, al_sym("sub-ext")) ||
       al_eq(op, al_sym("add-r-lsl")) ||
       al_eq(op, al_sym("add-r-lsr")) ||
       al_eq(op, al_sym("add-r-asr")) ||
@@ -579,22 +591,35 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_eq(op, al_sym("str-rd")) ||
       al_eq(op, al_sym("str-rs")) ||
       al_eq(op, al_sym("str-rq"))) {
-      return (al_equal(al_nth(int64_t{2}, ins), int64_t{29}) ||
-        al_equal(al_nth(int64_t{3}, ins), int64_t{29}));
+      if (al_equal(al_nth(int64_t{2}, ins), int64_t{29}) ||
+        al_equal(al_nth(int64_t{3}, ins), int64_t{29})) {
+        return al_sym("bail");
+      } else {
+        return cur;
+      }
     } else {
-      return nullptr;
+      return cur;
     }
   }
 }
 
-/// Return true if any instruction in an AArch64 IR list accesses frame-pointer (`x29`) offsets below `limit`.
-[[nodiscard]] AlVal xa_be_a64_ir_uses_fp_below_p(auto ir, auto limit) {
+/// Check whether an AArch64 IR instruction accesses frame-pointer (`x29`) offsets below `limit` (or computes dynamic/unknown `x29` offsets).
+[[nodiscard]] AlVal xa_be_a64_ins_fp_below_p(auto ins, auto limit) {
+  const auto r = xa_be_a64_ins_fp_min_off(ins, limit, limit);
+  return (al_eq(r, al_sym("bail")) || (r < limit));
+}
+
+/// Single-pass O(n) scan returning the lowest `[x29, #off]` offset referenced in `ir` (capped at `cur`), or `'bail`.
+[[nodiscard]] AlVal xa_be_a64_ir_min_fp_off(auto ir, auto cur, auto limit0) {
   if (al_is_null(ir)) {
-    return nullptr;
-  } else if (al_truthy(xa_be_a64_ins_fp_below_p(al_head(ir), limit))) {
-    return true;
+    return cur;
   } else {
-    return xa_be_a64_ir_uses_fp_below_p(al_tail(ir), limit);
+    const auto nx = xa_be_a64_ins_fp_min_off(al_head(ir), cur, limit0);
+    if (al_eq(nx, al_sym("bail"))) {
+      return al_sym("bail");
+    } else {
+      return xa_be_a64_ir_min_fp_off(al_tail(ir), nx, limit0);
+    }
   }
 }
 
@@ -639,7 +664,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Shrink a framed function's prologue `sub sp` when scratch slots below `pos-after-prof` were never referenced.
+/// Shrink a framed function's prologue `sub sp` to the deepest referenced scratch slot (trims unused `tmp0..tmp3`
+/// regions individually by 16/32/48/64 B in one O(n) pass when `alloca` and Tier-2 outgoing args are absent).
 [[nodiscard]] AlVal xa_be_a64_trim_frame(auto ir_list, auto fr) {
   const auto pos_prof = xa_be_a64_fr_pos_after_prof(fr);
   const auto old_tot = xa_be_a64_fr_tot_below(fr);
@@ -650,13 +676,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     (old_tot > int64_t{4095})) {
     return ir_list;
   } else {
-    const auto new_tot = xa_be_a64_align_up(pos_prof, int64_t{16});
-    if ((new_tot >= int64_t{16}) &&
-      (new_tot < old_tot) &&
-      (!(al_truthy(xa_be_a64_ir_uses_fp_below_p(ir_list, al_fx_sub(int64_t{0}, pos_prof)))))) {
-      return xa_be_a64_patch_prologue_sub_sp(ir_list, old_tot, new_tot, nullptr, nullptr);
-    } else {
+    const auto limit0 = al_fx_sub(int64_t{0}, pos_prof);
+    const auto min_off = xa_be_a64_ir_min_fp_off(ir_list, limit0, limit0);
+    if (al_eq(min_off, al_sym("bail"))) {
       return ir_list;
+    } else {
+      const auto new_tot = xa_be_a64_align_up(al_fx_sub(int64_t{0}, min_off), int64_t{16});
+      if ((new_tot >= int64_t{16}) && (new_tot < old_tot)) {
+        return xa_be_a64_patch_prologue_sub_sp(ir_list, old_tot, new_tot, nullptr, nullptr);
+      } else {
+        return ir_list;
+      }
     }
   }
 }

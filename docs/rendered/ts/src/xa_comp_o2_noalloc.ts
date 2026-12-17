@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 163 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 167 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -40,6 +40,11 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
 function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
+  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
+  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
 function al_div(a: any, b: any): any { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
   if (typeof a === "bigint" && typeof b === "bigint") {
@@ -4118,6 +4123,130 @@ export function xaO2F64abiCountF64(params: unknown, ptypes: unknown, seen: unkno
         return xaO2F64abiCountF64(tail(params), rpt, xaAvlPut(p, true, seen), nf64);
       }
     }
+  }
+}
+
+/**
+ * Hoist any pure `(l.sar v 3)` in non-cold, non-handler blocks whose source `v` is a `(fix)`-param `(l.val.bits p)` in `b0`,
+ * recording `srcv -> ins` in `h-m` so each hoisted untag is spliced immediately after `v`'s def without splitting `b0`'s `br`.
+ */
+// local
+function xaAirR5aiEbSarIv(iv: readonly unknown[], i: bigint, n: bigint, b0Defs: unknown, seenSar: unknown, subM: unknown, dropM: unknown, hM: unknown): unknown {
+  if ((i >= n)) {
+    return [seenSar, subM, dropM, hM];
+  } else {
+    const ins = al_vec_ref(iv, i);
+    const op = al_str(xaAirInstOp(ins));
+    const ds = xaAirInstDsts(ins);
+    const as = xaAirInstArgs(ins);
+    const ok = (
+      al_equal(op, "l.sar") &&
+      (
+        pairp(ds) &&
+        (
+          al_bool((tail(ds) === null)) &&
+          (
+            al_equal(al_str(xaAirVParamType(head(ds))), "i64") &&
+            (
+              al_bool((xaAirInstFacts(ins) === null)) &&
+              (
+                al_bool((xaAirInstAttrs(ins) === null)) &&
+                (
+                  al_bool((xaListLen(as) === 2n)) &&
+                  (
+                    al_eq(xaAirVOpTag(nth(0n, as)), sym("var")) &&
+                    (al_equal(nth(1n, as), [sym("imm-i"), 3n]) && al_bool(b0Defs.has(xaAirVOpArg1(nth(0n, as)))))
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    );
+    if ((!al_truthy(ok))) {
+      return xaAirR5aiEbSarIv(iv, al_wrap((i + 1n)), n, b0Defs, seenSar, subM, dropM, hM);
+    } else {
+      const srcv = xaAirVOpArg1(nth(0n, as));
+      const dn = xaAirVDstName(head(ds));
+      const prev = (seenSar.get(srcv) ?? null);
+      if ((!(prev === null))) {
+        return xaAirR5aiEbSarIv(iv, al_wrap((i + 1n)), n, b0Defs, seenSar, mapPut(subM, dn, [sym("var"), prev]), mapPut(dropM, dn, true), hM);
+      } else {
+        return xaAirR5aiEbSarIv(iv, al_wrap((i + 1n)), n, b0Defs, mapPut(seenSar, srcv, dn), subM, mapPut(dropM, dn, true), mapPut(hM, srcv, ins));
+      }
+    }
+  }
+}
+
+/** Walk non-entry hot blocks `b..nb-1` (skipping `cold`, `pwf-cold`, and `handler`) collecting hoistable `(l.sar b0_var 3)`. */
+export function xaAirR5aiEbSarBlks(blks: readonly unknown[], b: bigint, nb: bigint, b0Defs: unknown, seenSar: unknown, subM: unknown, dropM: unknown, hM: unknown): unknown {
+  if ((b >= nb)) {
+    return [subM, dropM, hM];
+  } else {
+    const blk = al_vec_ref(blks, b);
+    const at = xaAirBlkAttrs(blk);
+    const skip = al_or(
+      xaAirVHasAttrP(at, "cold"),
+      () => al_or(xaAirVHasAttrP(at, "pwf-cold"), () => xaAirVHasAttrP(at, "handler"))
+    );
+    if (al_truthy(skip)) {
+      return xaAirR5aiEbSarBlks(blks, al_wrap((b + 1n)), nb, b0Defs, seenSar, subM, dropM, hM);
+    } else {
+      const iv = xaAirBlkInsts(blk);
+      const r = xaAirR5aiEbSarIv(iv, 0n, al_len(iv), b0Defs, seenSar, subM, dropM, hM);
+      return xaAirR5aiEbSarBlks(blks, al_wrap((b + 1n)), nb, b0Defs, nth(0n, r), nth(1n, r), nth(2n, r), nth(3n, r));
+    }
+  }
+}
+
+/** Collect `b0` `(l.val.bits fix_param)` defs and any existing `(l.sar v 3)` already in `b0`. */
+export function xaAirR5aiEbB0Info(iv: readonly unknown[], i: bigint, n: bigint, fpM: unknown, defs: unknown, sars: unknown): unknown {
+  if ((i >= n)) {
+    return cons(defs, sars);
+  } else {
+    const ins = al_vec_ref(iv, i);
+    const op = al_str(xaAirInstOp(ins));
+    const ds = xaAirInstDsts(ins);
+    const as = xaAirInstArgs(ins);
+    const dn = (
+      (pairp(ds) && (tail(ds) === null) && al_equal(al_str(xaAirVParamType(head(ds))), "i64"))
+        ? xaAirVDstName(head(ds))
+        : null
+    );
+    const fxVb = (
+      al_bool((!(dn === null))) &&
+      (
+        al_equal(op, "l.val.bits") &&
+        (
+          al_bool((xaListLen(as) === 1n)) &&
+          (al_eq(xaAirVOpTag(head(as)), sym("var")) && al_bool(fpM.has(xaAirVOpArg1(head(as)))))
+        )
+      )
+    );
+    const d1 = (al_truthy(fxVb) ? mapPut(defs, dn, true) : defs);
+    const s1 = (
+      ((!(dn === null)) &&
+        al_equal(op, "l.sar") &&
+        (xaListLen(as) === 2n) &&
+        al_eq(xaAirVOpTag(nth(0n, as)), sym("var")) &&
+        al_equal(nth(1n, as), [sym("imm-i"), 3n]))
+        ? mapPut(sars, xaAirVOpArg1(nth(0n, as)), dn)
+        : sars
+    );
+    return xaAirR5aiEbB0Info(iv, al_wrap((i + 1n)), n, fpM, d1, s1);
+  }
+}
+
+/** Splice each hoisted `(l.sar d 3)` in `h-m` immediately after the `b0` instruction defining `d`. */
+export function xaAirR5aiEbInsSars(iv: readonly unknown[], i: bigint, n: bigint, hM: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    const ins = al_vec_ref(iv, i);
+    const d = xaAirSroaDst1(ins);
+    const hi = ((d === null) ? null : (hM.get(d) ?? null));
+    return xaAirR5aiEbInsSars(iv, al_wrap((i + 1n)), n, hM, ((hi === null) ? cons(ins, acc) : cons(hi, cons(ins, acc))));
   }
 }
 

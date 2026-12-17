@@ -241,27 +241,43 @@
            (p4n (xa-be-x64-drop-noop-tmpsave p4x fr safe-slot-min has-fp-get-p)))
       (xa-be-x64-dead-slot-stores p4n fr safe-slot-min has-fp-get-p))))
 
-;; Check whether any instruction in `ir` addresses `[rbp + disp]` with `disp < limit` (O(1) jump-table dispatch).
-(def xa-be-x64-ins-rbp-below-p (ins limit)
+;; Track the lowest negative `[rbp + disp]` offset referenced by `ins` (starting from `cur <= limit0`),
+;; returning `'bail` if `ins` computes an address below `limit0` (`lea`), has a non-numeric `rbp` disp, or uses `[rbp + idx]`.
+(def xa-be-x64-ins-rbp-min-off (ins cur limit0)
   (if (not (pairp ins))
-    nil
+    cur
     (case (car ins)
-      ((2 14 38 81 95 97 106 111 114 121 126 127 134 135 143 245 261 171)
-       (and (equal (nth 2 ins) 5) (numberp (nth 3 ins)) (fx< (nth 3 ins) limit)))
+      (14
+       (if (equal (nth 2 ins) 5)
+         (if (and (numberp (nth 3 ins)) (fx>= (nth 3 ins) limit0)) cur 'bail)
+         cur))
+      ((2 38 81 95 97 106 111 114 121 126 127 134 135 143 245 261 171)
+       (if (equal (nth 2 ins) 5)
+         (let ((d (nth 3 ins)))
+           (cond ((not (numberp d)) 'bail) ((fx< d cur) d) (t cur)))
+         cur))
       ((3 39 72 73 74 96 98 107 115 122 128 136 142 144 151)
-       (and (equal (nth 1 ins) 5) (numberp (nth 2 ins)) (fx< (nth 2 ins) limit)))
+       (if (equal (nth 1 ins) 5)
+         (let ((d (nth 2 ins)))
+           (cond ((not (numberp d)) 'bail) ((fx< d cur) d) (t cur)))
+         cur))
       ((148 40 42 44 187 196 197 210 120 246 247)
-       (or (equal (nth 2 ins) 5) (equal (nth 3 ins) 5)))
+       (if (or (equal (nth 2 ins) 5) (equal (nth 3 ins) 5)) 'bail cur))
       ((41 43 45 188 190 211 248)
-       (or (equal (nth 1 ins) 5) (equal (nth 2 ins) 5)))
-      (else nil))))
+       (if (or (equal (nth 1 ins) 5) (equal (nth 2 ins) 5)) 'bail cur))
+      (else cur))))
 
-;; Return true if any instruction in an x86-64 IR list accesses `[rbp + disp]` below `limit`.
-(def xa-be-x64-ir-uses-rbp-below-p (ir limit)
-  (cond
-    ((null ir) nil)
-    ((xa-be-x64-ins-rbp-below-p (car ir) limit) t)
-    (t (xa-be-x64-ir-uses-rbp-below-p (cdr ir) limit))))
+;; Check whether an x86-64 IR instruction accesses `[rbp + disp]` below `limit` (or computes dynamic/unknown `rbp` offsets).
+(def xa-be-x64-ins-rbp-below-p (ins limit)
+  (let ((r (xa-be-x64-ins-rbp-min-off ins limit limit)))
+    (or (eq r 'bail) (fx< r limit))))
+
+;; Single-pass O(n) scan returning the lowest `[rbp + disp]` offset referenced in `ir` (capped at `cur`), or `'bail`.
+(def xa-be-x64-ir-min-rbp-off (ir cur limit0)
+  (if (null ir)
+    cur
+    (let ((nx (xa-be-x64-ins-rbp-min-off (car ir) cur limit0)))
+      (if (eq nx 'bail) 'bail (xa-be-x64-ir-min-rbp-off (cdr ir) nx limit0)))))
 
 ;; Rewrite (or drop when 0) the prologue `sub rsp, old-sub` instruction before the first body block label.
 (def xa-be-x64-patch-prologue-sub (xs old-sub new-sub seen-pro acc)
@@ -282,7 +298,8 @@
            (or seen-pro (and (fx= op 1) (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 4)))
            (cons ins acc)))))))
 
-;; Shrink a framed function's prologue `sub rsp` when scratch slots below `pos-after-prof` were never referenced.
+;; Shrink a framed function's prologue `sub rsp` to the deepest referenced scratch slot (trims unused `tmp0..tmp3`
+;; regions individually by 16/32/48/64 B in one O(n) pass when `alloca` and Tier-2 outgoing args are absent).
 (def xa-be-x64-trim-frame (ir-list fr)
   (let ((pos-prof (xa-be-x64-fr-pos-after-prof fr))
         (top-used (xa-be-x64-fr-top-used fr)))
@@ -291,13 +308,15 @@
             (null pos-prof) (null top-used))
       ir-list
       (let* ((old-raw-sub (xa-be-x64-fr-raw-sub fr))
-             (new-tot (xa-be-x64-align-up pos-prof 16))
-             (new-raw-sub (fx- new-tot top-used)))
-        (if (and (fx>= new-raw-sub 0)
-                 (fx< new-raw-sub old-raw-sub)
-                 (not (xa-be-x64-ir-uses-rbp-below-p ir-list (fx- 0 pos-prof))))
-          (xa-be-x64-patch-prologue-sub ir-list old-raw-sub new-raw-sub nil nil)
-          ir-list)))))
+             (limit0 (fx- 0 pos-prof))
+             (min-off (xa-be-x64-ir-min-rbp-off ir-list limit0 limit0)))
+        (if (eq min-off 'bail)
+          ir-list
+          (let* ((new-tot (xa-be-x64-align-up (fx- 0 min-off) 16))
+                 (new-raw-sub (fx- new-tot top-used)))
+            (if (and (fx>= new-raw-sub 0) (fx< new-raw-sub old-raw-sub))
+              (xa-be-x64-patch-prologue-sub ir-list old-raw-sub new-raw-sub nil nil)
+              ir-list)))))))
 
 ;; Build `(list cs-pairs cs-off-m cs-mask)` from `saved-raw-offs` (`((reg-name . off) ...)`).
 (def xa-be-x64-rcs-build-saved (raw-offs pairs off-m mask)

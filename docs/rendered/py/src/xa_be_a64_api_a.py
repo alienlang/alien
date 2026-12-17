@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 155 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 156 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -40,10 +40,12 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
-# Check whether an AArch64 IR instruction accesses frame-pointer (`x29`) offsets below `limit` (or computes dynamic `x29` offsets).
-def xa_be_a64_ins_fp_below_p(ins, limit):
+# Track the lowest negative `[x29, #off]` offset referenced by `ins` (starting from `cur <= limit0`),
+# returning `'bail` if `ins` computes an address below `limit0` (`sub-i`/`sub-i12`), has a non-numeric `x29` disp,
+# or uses dynamic/extended `x29` offsets.
+def xa_be_a64_ins_fp_min_off(ins, cur, limit0):
     if (not pairp(ins)):
-        return None
+        return cur
     else:
         op = head(ins)
         if (al_eq(op, sym("ldur-x")) or
@@ -63,48 +65,60 @@ def xa_be_a64_ins_fp_below_p(ins, limit):
             al_eq(op, sym("stur-s")) or
             al_eq(op, sym("ldur-q")) or
             al_eq(op, sym("stur-q"))):
-            return (
-                (al_bool((nth(3, ins) < limit)) if al_truthy(xa_be_a64_chk_fx_p(nth(3, ins))) else None)
-                if al_equal(nth(2, ins), 29)
-                else None
-            )
+            if al_equal(nth(2, ins), 29):
+                d = nth(3, ins)
+                if (not al_truthy(xa_be_a64_chk_fx_p(d))):
+                    return sym("bail")
+                elif (d < cur):
+                    return d
+                else:
+                    return cur
+            else:
+                return cur
         elif (al_eq(op, sym("stp-off")) or
             al_eq(op, sym("ldp-off")) or
             al_eq(op, sym("stp-d-off")) or
             al_eq(op, sym("ldp-d-off"))):
-            return (
-                (
-                    al_bool((al_wrap((nth(4, ins) * 8)) < limit))
-                    if al_truthy(xa_be_a64_chk_fx_p(nth(4, ins)))
-                    else None
-                )
-                if al_equal(nth(3, ins), 29)
-                else None
-            )
+            if al_equal(nth(3, ins), 29):
+                d = nth(4, ins)
+                if (not al_truthy(xa_be_a64_chk_fx_p(d))):
+                    return sym("bail")
+                elif (al_wrap((d * 8)) < cur):
+                    return al_wrap((d * 8))
+                else:
+                    return cur
+            else:
+                return cur
         elif (al_eq(op, sym("stp-q-off")) or al_eq(op, sym("ldp-q-off"))):
-            return (
-                (
-                    al_bool((al_wrap((nth(4, ins) * 16)) < limit))
-                    if al_truthy(xa_be_a64_chk_fx_p(nth(4, ins)))
-                    else None
-                )
-                if al_equal(nth(3, ins), 29)
-                else None
-            )
-        elif al_eq(op, sym("sub-i")):
-            return (
-                (
-                    al_bool((al_wrap((0 - nth(3, ins))) < limit))
-                    if al_truthy(xa_be_a64_chk_fx_p(nth(3, ins)))
-                    else None
-                )
-                if al_equal(nth(2, ins), 29)
-                else None
-            )
-        elif al_eq(op, sym("sub-i12")):
-            return al_equal(nth(2, ins), 29)
+            if al_equal(nth(3, ins), 29):
+                d = nth(4, ins)
+                if (not al_truthy(xa_be_a64_chk_fx_p(d))):
+                    return sym("bail")
+                elif (al_wrap((d * 16)) < cur):
+                    return al_wrap((d * 16))
+                else:
+                    return cur
+            else:
+                return cur
+        elif (al_eq(op, sym("sub-i")) or al_eq(op, sym("subs-i"))):
+            if al_equal(nth(2, ins), 29):
+                if (al_truthy(xa_be_a64_chk_fx_p(nth(3, ins))) and (al_wrap((0 - nth(3, ins))) >= limit0)):
+                    return cur
+                else:
+                    return sym("bail")
+            else:
+                return cur
+        elif (al_eq(op, sym("sub-i12")) or al_eq(op, sym("subs-i12"))):
+            if al_equal(nth(2, ins), 29):
+                return sym("bail")
+            else:
+                return cur
         elif (al_eq(op, sym("sub-r")) or
             al_eq(op, sym("add-r")) or
+            al_eq(op, sym("adds-r")) or
+            al_eq(op, sym("subs-r")) or
+            al_eq(op, sym("add-ext")) or
+            al_eq(op, sym("sub-ext")) or
             al_eq(op, sym("add-r-lsl")) or
             al_eq(op, sym("add-r-lsr")) or
             al_eq(op, sym("add-r-asr")) or
@@ -128,18 +142,28 @@ def xa_be_a64_ins_fp_below_p(ins, limit):
             al_eq(op, sym("str-rd")) or
             al_eq(op, sym("str-rs")) or
             al_eq(op, sym("str-rq"))):
-            return (al_equal(nth(2, ins), 29) or al_equal(nth(3, ins), 29))
+            if (al_equal(nth(2, ins), 29) or al_equal(nth(3, ins), 29)):
+                return sym("bail")
+            else:
+                return cur
         else:
-            return None
+            return cur
 
-# Return true if any instruction in an AArch64 IR list accesses frame-pointer (`x29`) offsets below `limit`.
-def xa_be_a64_ir_uses_fp_below_p(ir, limit):
+# Check whether an AArch64 IR instruction accesses frame-pointer (`x29`) offsets below `limit` (or computes dynamic/unknown `x29` offsets).
+def xa_be_a64_ins_fp_below_p(ins, limit):
+    r = xa_be_a64_ins_fp_min_off(ins, limit, limit)
+    return (al_eq(r, sym("bail")) or al_bool((r < limit)))
+
+# Single-pass O(n) scan returning the lowest `[x29, #off]` offset referenced in `ir` (capped at `cur`), or `'bail`.
+def xa_be_a64_ir_min_fp_off(ir, cur, limit0):
     if (ir is None):
-        return None
-    elif al_truthy(xa_be_a64_ins_fp_below_p(head(ir), limit)):
-        return True
+        return cur
     else:
-        return xa_be_a64_ir_uses_fp_below_p(tail(ir), limit)
+        nx = xa_be_a64_ins_fp_min_off(head(ir), cur, limit0)
+        if al_eq(nx, sym("bail")):
+            return sym("bail")
+        else:
+            return xa_be_a64_ir_min_fp_off(tail(ir), nx, limit0)
 
 # Rewrite (or drop when 0) the prologue `sub sp, sp, old-tot` instruction before the first body block label.
 def xa_be_a64_patch_prologue_sub_sp(xs, old_tot, new_tot, seen_fp, acc):
@@ -166,7 +190,8 @@ def xa_be_a64_patch_prologue_sub_sp(xs, old_tot, new_tot, seen_fp, acc):
                 else (al_eq(op, sym("mov-rr")) and (al_equal(nth(1, ins), 29) and al_equal(nth(2, ins), 31)))
             ), cons(ins, acc))
 
-# Shrink a framed function's prologue `sub sp` when scratch slots below `pos-after-prof` were never referenced.
+# Shrink a framed function's prologue `sub sp` to the deepest referenced scratch slot (trims unused `tmp0..tmp3`
+# regions individually by 16/32/48/64 B in one O(n) pass when `alloca` and Tier-2 outgoing args are absent).
 def xa_be_a64_trim_frame(ir_list, fr):
     pos_prof = xa_be_a64_fr_pos_after_prof(fr)
     old_tot = xa_be_a64_fr_tot_below(fr)
@@ -177,13 +202,16 @@ def xa_be_a64_trim_frame(ir_list, fr):
         (old_tot > 4095)):
         return ir_list
     else:
-        new_tot = xa_be_a64_align_up(pos_prof, 16)
-        if ((new_tot >= 16) and
-            (new_tot < old_tot) and
-            (not al_truthy(xa_be_a64_ir_uses_fp_below_p(ir_list, al_wrap((0 - pos_prof)))))):
-            return xa_be_a64_patch_prologue_sub_sp(ir_list, old_tot, new_tot, None, None)
-        else:
+        limit0 = al_wrap((0 - pos_prof))
+        min_off = xa_be_a64_ir_min_fp_off(ir_list, limit0, limit0)
+        if al_eq(min_off, sym("bail")):
             return ir_list
+        else:
+            new_tot = xa_be_a64_align_up(al_wrap((0 - min_off)), 16)
+            if ((new_tot >= 16) and (new_tot < old_tot)):
+                return xa_be_a64_patch_prologue_sub_sp(ir_list, old_tot, new_tot, None, None)
+            else:
+                return ir_list
 
 # Merge a callee's 8-bit GPR argument mask into `call-use-m` via bitwise OR.
 def xa_be_a64_call_use_put(cm, lbl, mask):
