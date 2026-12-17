@@ -5,10 +5,10 @@
           vp8-pack-uv-scr! vp8-save-prev-uv! vp8-emit-s3-rows!)
 
   ;; ---------------------------------------------------------------------------
-  ;; R4 SIMD bit-exact VP8YuvToRgb_C + fancy and nearest chroma upsampling kernels
+  ;; R4 SIMD bit-exact VP8YuvToRgb_C + fancy and nearest chroma upsampling kernels (alpha path)
   ;; ---------------------------------------------------------------------------
 
-  ;; Immutable R4 SIMD macc specs for exact VP8YuvToRgb_C conversion (100% AVX2/NEON, zero scalar LUTs!).
+  ;; Immutable R4 SIMD macc specs for exact VP8YuvToRgb_C conversion (100% AVX2/NEON/SIMD128, zero scalar LUTs!).
   (struct YuvR4Tabs
     (s-yf i64-vec) (s-vr i64-vec) (s-ub i64-vec) (s-ug i64-vec) (s-vg i64-vec)
     (sr i64-vec) (sg i64-vec) (sb i64-vec)
@@ -34,7 +34,7 @@
   (def- make-macc-1 ((w i64) (c0 i64) (bias i64)) -> i64-vec
     (make-macc-spec 1 w c0 0 0 0 1 0 0 0 bias 8))
 
-  ;; Builds per-frame R4 SIMD macc specs for width w (fractional terms computed in AVX2/NEON via 1-lane macc).
+  ;; Builds per-frame R4 SIMD macc specs for width w (fractional terms computed in AVX2/NEON/SIMD128 via 1-lane macc).
   (def- build-r4-tabs ((w i64)) -> YuvR4Tabs
     (let ((lp (fxshr (fx- w 1) 1)))
       (make-yuvr4tabs
@@ -50,9 +50,9 @@
         (make-macc-spec 4 lp 3 1 1 3 1 1 1 1 8 3)
         (make-macc-spec 2 lp 1 1 0 0 1 1 0 0 2 1))))
 
-  ;; Non-aliasing 100% SIMD R4 row emitter: scr1/scr2/scr3 hold fractional scratch, planes holds R/G/B/A.
+  ;; Non-aliasing 100% SIMD R4 alpha row emitter: scr1/scr2/scr3 hold fractional scratch, planes holds R/G/B/A.
   (defmacro with-emit-row-r4! (s1-out s2-out s3-out p-out or-out og-out out-out
-                               y-pl y-off up-u u-off up-v v-off alpha has-a px-base w tabs
+                               y-pl y-off up-u u-off up-v v-off alpha px-base w tabs
                                scr1 scr2 scr3 planes o-r o-g out body)
     `(let* ((w# ,w)
             (w2# (fxshl w# 1))
@@ -76,7 +76,7 @@
             ((,s2-out !u8-vec) (u8-vec-byte-op 1 s2c# 0 ,s1-out 0 ,s3-out 0 w#))
             ((,og-out !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set og1# 0 yo#) 1 uo#) 2 vo#))
             ((p3# !u8-vec) (u8-vec-macc-u8 p2# w# ,y-pl ,up-u ,up-v ,s2-out ,og-out (yuvr4tabs-sg t#)))
-            ((,p-out !u8-vec) (if ,has-a (u8-vec-copy p3# w3# ,alpha ,px-base w#) p3#))
+            ((,p-out !u8-vec) (u8-vec-copy p3# w3# ,alpha ,px-base w#))
             ((,out-out !u8-vec) (u8-vec-interleave ,out (fxshl ,px-base 2) ,p-out 0 w# 4 w#)))
        ,body))
 
@@ -125,12 +125,12 @@
             ((,up-out !u8-vec) (u8-vec-interleave u4# (fx+ w# 1) ,t2-out 0 lp# 2 lp#)))
        ,body))
 
-  ;; Immutable per-frame YUV420->RGBA8 context bundled to avoid 23-arg TLS spills in yuv-rows-r4!.
+  ;; Immutable per-frame YUV420->RGBA8 alpha context bundled to avoid 23-arg TLS spills in yuv-rows-r4!.
   (struct YuvCtx
-    (y-pl u8-vec) (u-pl u8-vec) (v-pl u8-vec) (alpha u8-vec) (has-a bool) (fancy bool)
+    (y-pl u8-vec) (u-pl u8-vec) (v-pl u8-vec) (alpha u8-vec) (fancy bool)
     (w i64) (h i64) (lp i64) (y-st i64) (uv-st i64) (tabs YuvR4Tabs))
 
-  ;; Single-copy tail-recursive R4 state machine for both fancy and nearest YUV420 -> RGBA8 conversion.
+  ;; Single-copy tail-recursive R4 SIMD state machine for alpha YUV420 -> RGBA8 conversion (fancy and nearest).
   ;; phase: 0=dispatch row, 1=single-U, 2=single-V, 3=pair-U, 4=pair-V, 5=emit-single, 6=emit-top, 7=emit-bot, 8=nearest-UV.
   (def- yuv-rows-r4! ((ctx YuvCtx) (row i64) (phase i64)
                       (up-u !u8-vec) (up-v !u8-vec) (scr1 !u8-vec) (scr2 !u8-vec) (scr3 !u8-vec) (planes !u8-vec)
@@ -197,40 +197,56 @@
                 (px-base (fx* r-idx w))
                 (nxt-row (cond ((fx= phase 5) (fx+ row 1)) (is-bot (fx+ row 2)) (t row)))
                 (nxt-ph (if (fx= phase 6) 7 0)))
-            (if (not (yuvctx-has-a ctx))
-              (let* (((s1a !u8-vec) (u8-vec-copy scr1 0 up-u uv-row-off w))
-                     ((s1b !u8-vec) (u8-vec-copy s1a w up-v uv-row-off w))
-                     ((out1 !u8-vec) (u8-vec-png-unfilter-row 9 5 out (fxshl px-base 2) (yuvctx-y-pl ctx) y-off s1b 0 w)))
-                (yuv-rows-r4! ctx nxt-row nxt-ph up-u up-v s1b scr2 scr3 planes o-up o-r o-g out1))
-              (with-emit-row-r4! s1c s2c s3c p1 or1 og1 out1
-                                 (yuvctx-y-pl ctx) y-off up-u uv-row-off up-v uv-row-off
-                                 (yuvctx-alpha ctx) (yuvctx-has-a ctx) px-base w (yuvctx-tabs ctx)
-                                 scr1 scr2 scr3 planes o-r o-g out
-                (yuv-rows-r4! ctx nxt-row nxt-ph up-u up-v s1c s2c s3c p1 o-up or1 og1 out1))))))))
+           (with-emit-row-r4! s1c s2c s3c p1 or1 og1 out1
+                              (yuvctx-y-pl ctx) y-off up-u uv-row-off up-v uv-row-off
+                              (yuvctx-alpha ctx) px-base w (yuvctx-tabs ctx)
+                              scr1 scr2 scr3 planes o-r o-g out
+             (yuv-rows-r4! ctx nxt-row nxt-ph up-u up-v s1c s2c s3c p1 o-up or1 og1 out1)))))))
 
-  ;; Single-pass AVX2 flt=10 bpp=5 fancy YUV420 -> RGBA8 loop (when fancy=t and no alpha: ZERO 7,560 R4 calls!).
+  ;; Single-pass R5 flt=10 bpp=5 fancy YUV420 -> RGBA8 loop (reuses row-0 U/V in uvp on odd rows).
   (def- vp8-fancy-r5-rows! ((y-pl u8-vec) (u-pl u8-vec) (v-pl u8-vec) (w i64) (h i64)
                             (y-st i64) (uv-st i64) (cw i64) (ch i64) (y i64) (uvp !u8-vec) (out !u8-vec)) -> !u8-vec
     (if (fx>= y h)
       out
       (let* ((cy (fxshr y 1))
+             (odd (fxand y 1))
              (ny
                (cond
-                 ((fx= (fxand y 1) 0) (if (fx> cy 0) (fx- cy 1) 0))
+                 ((fx= odd 0) (if (fx> cy 0) (fx- cy 1) 0))
                  ((fx< (fx+ cy 1) ch) (fx+ cy 1))
                  (t (fx- ch 1))))
              (o0 (fx* cy uv-st))
              (o1 (fx* ny uv-st))
-             ((p1 !u8-vec) (u8-vec-copy uvp 0 u-pl o0 cw))
+             (cw2 (fxshl cw 1))
+             (cw3 (fx+ cw2 cw))
+             ((p1 !u8-vec) (if (fx= odd 0) (u8-vec-copy uvp 0 u-pl o0 cw) uvp))
              ((p2 !u8-vec) (u8-vec-copy p1 cw u-pl o1 cw))
-             ((p3 !u8-vec) (u8-vec-copy p2 (fxshl cw 1) v-pl o0 cw))
-             ((p4 !u8-vec) (u8-vec-copy p3 (fx* cw 3) v-pl o1 cw))
+             ((p3 !u8-vec) (if (fx= odd 0) (u8-vec-copy p2 cw2 v-pl o0 cw) p2))
+             ((p4 !u8-vec) (u8-vec-copy p3 cw3 v-pl o1 cw))
              ((out1 !u8-vec) (u8-vec-png-unfilter-row 10 5 out (fxshl (fx* y w) 2) y-pl (fx* y y-st) p4 0 w)))
         (vp8-fancy-r5-rows! y-pl u-pl v-pl w h y-st uv-st cw ch (fx+ y 1) p4 out1))))
 
-  ;; Shared R4/R5 SIMD YUV420 -> RGBA8 driver for fancy (fancy=t) and nearest (fancy=nil) upsampling.
-  (def- yuv-to-rgba-r4 ((y-pl u8-vec) (u-pl u8-vec) (v-pl u8-vec) (alpha u8-vec)
-                       (w i64) (h i64) (y-st i64) (uv-st i64) (fancy bool)) -> u8-vec
+  ;; Paired-row R5 flt=9 bpp=5 nearest-neighbor YUV420 -> RGBA8 loop (reuses replicated U/V across rows y and y+1).
+  (def- vp8-nearest-r5-rows! ((y-pl u8-vec) (u-pl u8-vec) (v-pl u8-vec) (w i64) (h i64)
+                              (y-st i64) (uv-st i64) (cw i64) (y i64)
+                              (scr !u8-vec) (uvp !u8-vec) (out !u8-vec)) -> !u8-vec
+    (if (fx>= y h)
+      out
+      (let* ((o (fx* (fxshr y 1) uv-st))
+             ((s1 !u8-vec) (u8-vec-copy (u8-vec-copy scr 0 u-pl o cw) cw u-pl o cw))
+             ((u1 !u8-vec) (u8-vec-interleave uvp 0 s1 0 cw 2 cw))
+             ((s2 !u8-vec) (u8-vec-copy (u8-vec-copy s1 0 v-pl o cw) cw v-pl o cw))
+             ((u2 !u8-vec) (u8-vec-interleave u1 w s2 0 cw 2 cw))
+             ((out1 !u8-vec) (u8-vec-png-unfilter-row 9 5 out (fxshl (fx* y w) 2) y-pl (fx* y y-st) u2 0 w))
+             (y1 (fx+ y 1))
+             ((out2 !u8-vec) (if (fx< y1 h)
+                               (u8-vec-png-unfilter-row 9 5 out1 (fxshl (fx* y1 w) 2) y-pl (fx* y1 y-st) u2 0 w)
+                               out1)))
+        (vp8-nearest-r5-rows! y-pl u-pl v-pl w h y-st uv-st cw (fx+ y 2) s2 u2 out2))))
+
+  ;; Shared R4/R5 SIMD YUV420 -> RGBA8 driver: R5 fast loops for opaque, R4 SIMD (AVX2/NEON/SIMD128) for alpha.
+  (def- yuv-to-rgba-r5 ((y-pl u8-vec) (u-pl u8-vec) (v-pl u8-vec) (alpha u8-vec)
+                        (w i64) (h i64) (y-st i64) (uv-st i64) (fancy bool)) -> u8-vec
     (let ((cw (fxshr (fx+ w 1) 1)) (ch (fxshr (fx+ h 1) 1)) (alen (u8-vec-len alpha)))
       (if (or (fx<= w 0) (fx<= h 0) (fx> w 16383) (fx> h 16383) (fx> (fx* w h) 33554432)
               (fx< y-st w) (fx< uv-st cw)
@@ -239,36 +255,35 @@
               (fx> uv-st (fx/ (u8-vec-len v-pl) ch))
               (and (fx> alen 0) (fx< alen (fx* w h))))
         (u8-vec-make 0 0)
-        (let ((has-a (fx> alen 0)))
-          (if (and fancy (not has-a))
-            (vp8-fancy-r5-rows! y-pl u-pl v-pl w h y-st uv-st cw ch 0
-                                (u8-vec-make (fxshl cw 2) 0) (u8-vec-make (fxshl (fx* w h) 2) 0))
-            (let* ((lp (fxshr (fx- w 1) 1))
-                   (ctx (make-yuvctx y-pl u-pl v-pl alpha has-a fancy w h lp y-st uv-st (build-r4-tabs w)))
-                   (w2 (fxshl w 1))
-                   ((o0 !u8-vec) (u8-vec-make (fxshl (fx* w h) 2) 0))
-                   ((up-u0 !u8-vec) (u8-vec-make w2 0))
-                   ((up-v0 !u8-vec) (u8-vec-make w2 0))
-                   ((scr1 !u8-vec) (u8-vec-make w2 0))
-                   ((scr2 !u8-vec) (u8-vec-make w2 0))
-                   ((scr3 !u8-vec) (u8-vec-make w 0))
-                   ((pl0 !u8-vec) (u8-vec-make (fxshl w 2) 0))
-                   ((planes !u8-vec) (if has-a pl0 (u8-vec-fill pl0 (fx* 3 w) w 255)))
-                   ((o-up !i64-vec) (i64-vec-make 4 0))
-                   ((o-r !i64-vec) (i64-vec-make 4 0))
-                   ((o-g !i64-vec) (i64-vec-make 4 0)))
-              (yuv-rows-r4! ctx 0 0 up-u0 up-v0 scr1 scr2 scr3 planes o-up o-r o-g o0)))))))
+        (let (((o0 !u8-vec) (u8-vec-make (fxshl (fx* w h) 2) 0)))
+          (cond
+            ((fx> alen 0)
+             (let* ((lp (fxshr (fx- w 1) 1))
+                    (ctx (make-yuvctx y-pl u-pl v-pl alpha fancy w h lp y-st uv-st (build-r4-tabs w)))
+                    (w2 (fxshl w 1)))
+               (yuv-rows-r4! ctx 0 0
+                             (u8-vec-make w2 0) (u8-vec-make w2 0)
+                             (u8-vec-make w2 0) (u8-vec-make w2 0) (u8-vec-make w 0)
+                             (u8-vec-make (fxshl w 2) 0)
+                             (i64-vec-make 4 0) (i64-vec-make 4 0) (i64-vec-make 4 0) o0)))
+            (fancy
+             (vp8-fancy-r5-rows! y-pl u-pl v-pl w h y-st uv-st cw ch 0
+                                 (u8-vec-make (fxshl cw 2) 0) o0))
+            (t
+             (vp8-nearest-r5-rows! y-pl u-pl v-pl w h y-st uv-st cw 0
+                                   (u8-vec-make (fxshl cw 1) 0)
+                                   (u8-vec-make (fx+ (fxshl w 1) 2) 0) o0)))))))
 
   ;; Converts YUV420 planes to packed RGBA8 using libwebp 1.6.0 fancy upsampling (0-diff vs portable C).
   ;; Pass an empty u8-vec for alpha when opaque (A = 255), or a w*h u8-vec to merge ALPH.
   (def vp8-yuv-to-rgba ((y-pl u8-vec) (u-pl u8-vec) (v-pl u8-vec) (alpha u8-vec)
                         (w i64) (h i64) (y-st i64) (uv-st i64)) -> u8-vec
-    (yuv-to-rgba-r4 y-pl u-pl v-pl alpha w h y-st uv-st t))
+    (yuv-to-rgba-r5 y-pl u-pl v-pl alpha w h y-st uv-st t))
 
-  ;; Converts YUV420 planes to packed RGBA8 using R4 SIMD nearest-neighbor chroma replication (0-diff vs VP8YuvToRgb_C).
+  ;; Converts YUV420 planes to packed RGBA8 using R5 SIMD nearest-neighbor chroma replication (0-diff vs VP8YuvToRgb_C).
   (def vp8-yuv-to-rgba-nearest ((y-pl u8-vec) (u-pl u8-vec) (v-pl u8-vec) (alpha u8-vec)
                                 (w i64) (h i64) (y-st i64) (uv-st i64)) -> u8-vec
-    (yuv-to-rgba-r4 y-pl u-pl v-pl alpha w h y-st uv-st nil))
+    (yuv-to-rgba-r5 y-pl u-pl v-pl alpha w h y-st uv-st nil))
 
   ;; Packs [U_0..8 | V_0..8] from contiguous 3-slot yuv-b into 20*uv_st scratch for flt=10 bpp=15 (prevU7/V7 stay in place).
   (def vp8-pack-uv-scr! ((uv-scr !u8-vec) (yuv-b &u8-vec)
