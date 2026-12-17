@@ -274,8 +274,10 @@
         "    return q, kn, vn, slots, bt, cl_t, ntok, nblocks, scale"
         ""
         "def write_raw(path, t):"
+        "    import ctypes"
+        "    b = t.contiguous().view(torch.uint8).reshape(-1)"
         "    with open(path, 'wb') as f:"
-        "        f.write(t.contiguous().view(torch.uint8).numpy().tobytes())"
+        "        f.write(ctypes.string_at(b.data_ptr(), b.numel()))"
         ""
         "def read_raw(path, shape, dtype):"
         "    with open(path, 'rb') as f:"
@@ -439,7 +441,7 @@
           "        except Exception:"
           "            traceback.print_exc()"
           "    print(('OK ' if status == 0 else 'ERR ') + ' '.join(output.getvalue().splitlines()), flush=True)") "\n")))
-    (proc-spawn (list python "-c" driver (sh/path-join tmp-dir "torch_kvq_ref.py")))))
+    (proc-spawn (list python "-W" "ignore" "-c" driver (sh/path-join tmp-dir "torch_kvq_ref.py")))))
 
 ;; Capture PAGED_KV_WRITE + PAGED_ATTN_DECODE into a CUDA Graph and replay across 8 growing decode steps (14 -> 22).
 (def test-cgraph-replay! (sess qmode sc-dt) (!io !fs !fs-ro !net !try)

@@ -247,7 +247,7 @@
     "  mov.f32 %M, 0fFF800000; mov.u32 %p, %t;\n"                                                  \
     "L_P1:\n"                                                                                      \
     "  setp.ge.u32 %p0, %p, %vp; @%p0 bra L_P1E;\n"                                                \
-    "  mul.wide.u32 %ra, %p, 4; add.u64 %rb, %rdm, %ra; ld.global.f32 %x, [%rb]; max.NaN.f32 %M, %M, %x;\n" \
+    "  mul.wide.u32 %ra, %p, 4; add.u64 %rb, %rdm, %ra; ld.global.nc.f32 %x, [%rb]; max.NaN.f32 %M, %M, %x;\n" \
     "  add.u32 %p, %p, 256; bra L_P1;\n"                                                           \
     "L_P1E:\n"                                                                                     \
     "  shfl.sync.bfly.b32 %x, %M, 16, 31, -1; max.NaN.f32 %M, %M, %x;\n"                           \
@@ -265,8 +265,8 @@
     "  mov.f32 %Ls, 0f00000000; mov.u32 %p, %t;\n"                                                 \
     "L_P2:\n"                                                                                      \
     "  setp.ge.u32 %p0, %p, %vp; @%p0 bra L_P2E;\n"                                                \
-    "  mul.wide.u32 %ra, %p, 4; add.u64 %rb, %rdm, %ra; ld.global.f32 %x, [%rb];\n"                \
-    "  add.u64 %rb, %rdl, %ra; ld.global.f32 %y, [%rb];\n"                                         \
+    "  mul.wide.u32 %ra, %p, 4; add.u64 %rb, %rdm, %ra; ld.global.nc.f32 %x, [%rb];\n"             \
+    "  add.u64 %rb, %rdl, %ra; ld.global.nc.f32 %y, [%rb];\n"                                      \
     "  sub.f32 %x, %x, %M; ex2.approx.ftz.f32 %w, %x;\n"                                           \
     "  @%p2 mov.f32 %w, 0f00000000;\n"                                                             \
     "  mov.u32 %t0, sm_w; shl.b32 %ws, %p, 2; add.u32 %t0, %t0, %ws; st.shared.f32 [%t0], %w;\n"   \
@@ -291,8 +291,8 @@
     "  mov.f32 %acc, 0f00000000; mov.u32 %p, %s;\n"                                                \
     "L_P3:\n"                                                                                      \
     "  mad.lo.u32 %t0, %S, 3, %p; setp.ge.u32 %p0, %t0, %vp; @%p0 bra L_P3T;\n"                    \
-    "  ld.global.f32 %v0, [%rb]; add.u64 %ra, %rb, %rstep; ld.global.f32 %v1, [%ra];\n"            \
-    "  add.u64 %ra, %ra, %rstep; ld.global.f32 %v2, [%ra]; add.u64 %ra, %ra, %rstep; ld.global.f32 %v3, [%ra];\n" \
+    "  ld.global.nc.L2::256B.f32 %v0, [%rb]; add.u64 %ra, %rb, %rstep; ld.global.nc.L2::256B.f32 %v1, [%ra];\n" \
+    "  add.u64 %ra, %ra, %rstep; ld.global.nc.L2::256B.f32 %v2, [%ra]; add.u64 %ra, %ra, %rstep; ld.global.nc.L2::256B.f32 %v3, [%ra];\n" \
     "  ld.shared.f32 %w0, [%t1]; add.u32 %t0, %t1, %ws; ld.shared.f32 %w1, [%t0];\n"               \
     "  add.u32 %t0, %t0, %ws; ld.shared.f32 %w2, [%t0]; add.u32 %t0, %t0, %ws; ld.shared.f32 %w3, [%t0];\n" \
     "  fma.rn.f32 %acc, %v0, %w0, %acc; fma.rn.f32 %acc, %v1, %w1, %acc;\n"                        \
@@ -300,7 +300,7 @@
     "  add.u64 %rb, %ra, %rstep; add.u32 %t1, %t0, %ws; shl.b32 %t0, %S, 2; add.u32 %p, %p, %t0; bra L_P3;\n" \
     "L_P3T:\n"                                                                                     \
     "  setp.ge.u32 %p0, %p, %vp; @%p0 bra L_P3E;\n"                                                \
-    "  ld.global.f32 %v0, [%rb]; ld.shared.f32 %w0, [%t1]; fma.rn.f32 %acc, %v0, %w0, %acc;\n"     \
+    "  ld.global.nc.L2::256B.f32 %v0, [%rb]; ld.shared.f32 %w0, [%t1]; fma.rn.f32 %acc, %v0, %w0, %acc;\n"     \
     "  add.u64 %rb, %rb, %rstep; add.u32 %t1, %t1, %ws; add.u32 %p, %p, %S; bra L_P3T;\n"          \
     "L_P3E:\n"                                                                                     \
     "  mov.u32 %sa, sm_part; shl.b32 %t0, %t, 2; add.u32 %t0, %sa, %t0; st.shared.f32 [%t0], %acc;\n" \
@@ -319,7 +319,7 @@
     "}\n"
 
 static const char RT_CUDA_KV_QUANT_PTX[] =
-    ".version 7.1\n"
+    ".version 7.4\n"
     ".target sm_80\n"
     ".address_size 64\n"
     "\n"
@@ -441,18 +441,24 @@ static void rt_kvq_emit_unpack4_f32(RtKvqBuf *b, int is_fp8, const char *src,
 }
 
 /* Unpack 4 packed bytes in SRC (.b32) -> 2 bf16x2 registers: LO = (b0, b1), HI = (b2, b3).
- * INT8: exact f32 dequant + prmt.b32 packing (zero XU/F2F instructions).
+ * INT8: 256/256 bit-exact sign-bias bf16x2 bit trick (q = (128 + (q & 0x7F)) + (-128 - (q & 0x80))):
+ *   4 ops/pair (prmt + 2 lop3 + HFMA2.BF16_V2), zero f32 regs, zero XU/F2F instructions!
  * FP8-E4M3FN: shifts (sign<<15)|(mag<<4) directly into bf16x2 (= 2^-120 * val, exact for all
  * normals and subnormals!) then scales by 2^120 (0x7B807B80) via single-cycle HFMA2.BF16_V2
  * with c = -0.0 (0x80008000, shared with sign mask): 5 ops/pair, zero XU/F2F, 256/256 bit-exact! */
 static void rt_kvq_emit_unpack4_bf16x2(RtKvqBuf *b, int is_fp8, const char *src,
                                        const char *lo_bf2, const char *hi_bf2) {
     if (!is_fp8) {
-        rt_kvq_emit_unpack4_f32(b, 0, src, "%uf0", "%uf1", "%uf2", "%uf3");
         rt_kvq_emit(b,
-            "  mov.b32 %%ut0, %%uf0; mov.b32 %%ut1, %%uf1; prmt.b32 %s, %%ut0, %%ut1, 0x7632;\n"
-            "  mov.b32 %%ut0, %%uf2; mov.b32 %%ut1, %%uf3; prmt.b32 %s, %%ut0, %%ut1, 0x7632;\n",
-            lo_bf2, hi_bf2);
+            "  prmt.b32 %%ut0, %s, %%czero, 0x4140;\n"
+            "  lop3.b32 %%ut1, %%ut0, 0x007F007F, %%c4300, 0xEA;\n"
+            "  lop3.b32 %%ux, %%ut0, 0x00800080, %%cc300, 0xEA;\n"
+            "  fma.rn.bf16x2 %s, %%ut1, %%cone, %%ux;\n"
+            "  prmt.b32 %%ut0, %s, %%czero, 0x4342;\n"
+            "  lop3.b32 %%ut1, %%ut0, 0x007F007F, %%c4300, 0xEA;\n"
+            "  lop3.b32 %%ux, %%ut0, 0x00800080, %%cc300, 0xEA;\n"
+            "  fma.rn.bf16x2 %s, %%ut1, %%cone, %%ux;\n",
+            src, lo_bf2, src, hi_bf2);
     } else {
         rt_kvq_emit(b,
             "  prmt.b32 %%ut0, %s, %%czero, 0x1404;\n"
@@ -576,7 +582,7 @@ static bool rt_kvq_gen_decode_mma_ptx(RtKvqBuf *b, int is_fp8, int sc_f16, int D
     char name[96];
     rt_kvq_kernel_name(name, sizeof(name), is_fp8, 1, sc_f16, D, GC);
 
-    if (with_header) rt_kvq_emit(b, ".version 7.1\n.target sm_80\n.address_size 64\n\n");
+    if (with_header) rt_kvq_emit(b, ".version 7.4\n.target sm_80\n.address_size 64\n\n");
     rt_kvq_emit(b,
         ".visible .entry %s(\n"
         "  .param .u64 p_out, .param .u64 p_q, .param .u64 p_kc, .param .u64 p_vc,\n"
@@ -585,7 +591,7 @@ static bool rt_kvq_gen_decode_mma_ptx(RtKvqBuf *b, int is_fp8, int sc_f16, int D
         "  .param .u32 p_hq, .param .u32 p_hkv, .param .u32 p_g, .param .u32 p_nc,\n"
         "  .param .u32 p_mbps, .param .u32 p_nblocks, .param .u32 p_pb, .param .u32 p_np, .param .u32 p_win,\n"
         "  .param .f32 p_sl2\n"
-        ")\n.maxntid %d, 1, 1\n.minnctapersm 2\n{\n", name, RT_KVQ_THREADS);
+        ")\n.maxntid %d, 1, 1\n.minnctapersm 4\n{\n", name, RT_KVQ_THREADS);
     rt_kvq_emit(b, "  .shared .align 16 .b8 sm_p[%d];\n", 2 * RT_KVQ_NW * 8 * 16 * 2);
     rt_kvq_emit(b, "  .shared .align 16 .b8 sm_acc[%d];\n", RT_KVQ_NW * GC * D * 4);
     rt_kvq_emit(b, "  .shared .align 16 .b8 sm_m[%d];\n", RT_KVQ_NW * GC * 4);
@@ -602,10 +608,10 @@ static bool rt_kvq_gen_decode_mma_ptx(RtKvqBuf *b, int is_fp8, int sc_f16, int D
     rt_kvq_emit(b, "  .reg .b32 %%ka<%d>, %%kb<%d>, %%va<%d>, %%vb<%d>, %%vc<%d>, %%vd<%d>;\n",
                 NKV * 4, NKV * 4, NVR, NVR, NVR, NVR);
     rt_kvq_emit(b, "  .reg .b32 %%fa<4>, %%bh<2>, %%bl<2>, %%hf, %%pa, %%pc, %%ut0, %%ut1, %%ux;\n");
-    if (!is_fp8) rt_kvq_emit(b, "  .reg .b32 %%c4b00;\n  .reg .f32 %%cbias;\n");
+    if (!is_fp8) rt_kvq_emit(b, "  .reg .b32 %%czero, %%cone, %%c4300, %%cc300;\n");
     else rt_kvq_emit(b, "  .reg .b32 %%czero, %%cscale, %%csign;\n");
     rt_kvq_emit(b, "  .reg .b16 %%hs, %%hz, %%uh0, %%uh1;\n");
-    rt_kvq_emit(b, "  .reg .f32 %%c<8>, %%o<%d>, %%uf<4>;\n", NMM * 4);
+    rt_kvq_emit(b, "  .reg .f32 %%c<8>, %%o<%d>;\n", NMM * 4);
     rt_kvq_emit(b, "  .reg .f32 %%ks0, %%ks1, %%vs0, %%vs1, %%sk0, %%sk1;\n");
     rt_kvq_emit(b, "  .reg .f32 %%m0, %%m1, %%l0, %%l1, %%mx0, %%mx1, %%al0, %%al1, %%wp00, %%wp01, %%wp10, %%wp11;\n"
                    "  .reg .f32 %%tf, %%lo, %%sl2, %%M, %%L, %%A, %%wg, %%mw, %%lw, %%aw;\n");
@@ -678,7 +684,7 @@ static bool rt_kvq_gen_decode_mma_ptx(RtKvqBuf *b, int is_fp8, int sc_f16, int D
         "  mov.b16 %%hz, 0;\n"
         "  mov.f32 %%m0, 0fFF800000; mov.f32 %%m1, 0fFF800000; mov.f32 %%l0, 0f00000000; mov.f32 %%l1, 0f00000000;\n",
         D, 2 * D, D / 8, SC_ES);
-    if (!is_fp8) rt_kvq_emit(b, "  mov.b32 %%c4b00, 0x4B000000; mov.f32 %%cbias, 0f4B000080;\n");
+    if (!is_fp8) rt_kvq_emit(b, "  mov.b32 %%czero, 0; mov.b32 %%cone, 0x3F803F80; mov.b32 %%c4300, 0x43004300; mov.b32 %%cc300, 0xC300C300;\n");
     else rt_kvq_emit(b, "  mov.b32 %%czero, 0; mov.b32 %%cscale, 0x7B807B80; mov.b32 %%csign, 0x80008000;\n");
     for (int i = 0; i < NMM * 4; ++i) rt_kvq_emit(b, "  mov.f32 %%o%d, 0f00000000;\n", i);
 
@@ -702,39 +708,39 @@ static bool rt_kvq_gen_decode_mma_ptx(RtKvqBuf *b, int is_fp8, int sc_f16, int D
         for (int i = v * 4; i < v * 4 + 4; ++i) {
             rt_kvq_emit(b, "  @!%%pk0 mov.b32 %%ka%d, 0; @!%%pk1 mov.b32 %%kb%d, 0;\n", i, i);
         }
-        rt_kvq_emit(b, "  @%%pk0 ld.global.nc.v4.b32 ");
+        rt_kvq_emit(b, "  @%%pk0 ld.global.nc.L2::256B.v4.b32 ");
         rt_kvq_emit_vec(b, "ka", v * 4, 4);
         rt_kvq_emit(b, ", [%%rdk+%d];\n", v * 64);
-        rt_kvq_emit(b, "  @%%pk1 ld.global.nc.v4.b32 ");
+        rt_kvq_emit(b, "  @%%pk1 ld.global.nc.L2::256B.v4.b32 ");
         rt_kvq_emit_vec(b, "kb", v * 4, 4);
         rt_kvq_emit(b, ", [%%rdk+%d];\n", 8 * D + v * 64);
     }
     /* Load per-token K and V scales using pre-offset %rdksb/%rdvsb (predicated so unused tail slots never load NaN) */
     if (sc_f16) {
         rt_kvq_emit(b,
-            "  mov.b16 %%uh0, 0; @%%pk0 ld.global.nc.b16 %%uh0, [%%rdksb]; cvt.f32.f16 %%ks0, %%uh0;\n"
-            "  mov.b16 %%uh0, 0; @%%pk1 ld.global.nc.b16 %%uh0, [%%rdksb+16]; cvt.f32.f16 %%ks1, %%uh0;\n"
-            "  mov.b16 %%uh0, 0; @%%pk0 ld.global.nc.b16 %%uh0, [%%rdvsb]; cvt.f32.f16 %%vs0, %%uh0;\n"
-            "  mov.b16 %%uh0, 0; @%%pk1 ld.global.nc.b16 %%uh0, [%%rdvsb+16]; cvt.f32.f16 %%vs1, %%uh0;\n");
+            "  mov.b16 %%uh0, 0; @%%pk0 ld.global.nc.L2::128B.b16 %%uh0, [%%rdksb]; cvt.f32.f16 %%ks0, %%uh0;\n"
+            "  mov.b16 %%uh0, 0; @%%pk1 ld.global.nc.L2::128B.b16 %%uh0, [%%rdksb+16]; cvt.f32.f16 %%ks1, %%uh0;\n"
+            "  mov.b16 %%uh0, 0; @%%pk0 ld.global.nc.L2::128B.b16 %%uh0, [%%rdvsb]; cvt.f32.f16 %%vs0, %%uh0;\n"
+            "  mov.b16 %%uh0, 0; @%%pk1 ld.global.nc.L2::128B.b16 %%uh0, [%%rdvsb+16]; cvt.f32.f16 %%vs1, %%uh0;\n");
     } else {
         rt_kvq_emit(b,
-            "  mov.f32 %%ks0, 0f00000000; @%%pk0 ld.global.nc.f32 %%ks0, [%%rdksb];\n"
-            "  mov.f32 %%ks1, 0f00000000; @%%pk1 ld.global.nc.f32 %%ks1, [%%rdksb+32];\n"
-            "  mov.f32 %%vs0, 0f00000000; @%%pk0 ld.global.nc.f32 %%vs0, [%%rdvsb];\n"
-            "  mov.f32 %%vs1, 0f00000000; @%%pk1 ld.global.nc.f32 %%vs1, [%%rdvsb+32];\n");
+            "  mov.f32 %%ks0, 0f00000000; @%%pk0 ld.global.nc.L2::128B.f32 %%ks0, [%%rdksb];\n"
+            "  mov.f32 %%ks1, 0f00000000; @%%pk1 ld.global.nc.L2::128B.f32 %%ks1, [%%rdksb+32];\n"
+            "  mov.f32 %%vs0, 0f00000000; @%%pk0 ld.global.nc.L2::128B.f32 %%vs0, [%%rdvsb];\n"
+            "  mov.f32 %%vs1, 0f00000000; @%%pk1 ld.global.nc.L2::128B.f32 %%vs1, [%%rdvsb+32];\n");
     }
 
-    /* Issue V loads: unpredicated when whole block is in-window, predicated on edge blocks */
+    /* Issue V loads BEFORE QK^T MMA so K and V HBM2e fetches overlap concurrently at 4 CTAs/SM (<=128 regs)! */
     rt_kvq_emit(b,
         "  setp.le.s32 %%p0, %%lorem, 0; setp.ge.s32 %%p1, %%rem, 16; and.pred %%p0, %%p0, %%p1;\n"
         "  @!%%p0 bra L_VPART;\n");
     for (int r = 0; r < 4; ++r) {
         if (D == 128) {
-            rt_kvq_emit(b, "  ld.global.nc.v4.b32 ");
+            rt_kvq_emit(b, "  ld.global.nc.L2::256B.v4.b32 ");
             rt_kvq_emit_vec(b, vn[r], 0, 4);
             rt_kvq_emit(b, ", [%%rdv+%d];\n", vrow[r] * D);
         } else {
-            rt_kvq_emit(b, "  ld.global.nc.v2.b32 ");
+            rt_kvq_emit(b, "  ld.global.nc.L2::256B.v2.b32 ");
             rt_kvq_emit_vec(b, vn[r], 0, 2);
             rt_kvq_emit(b, ", [%%rdv+%d];\n", vrow[r] * D);
         }
@@ -746,11 +752,11 @@ static bool rt_kvq_gen_decode_mma_ptx(RtKvqBuf *b, int is_fp8, int sc_f16, int D
             "  and.pred %%pv%d, %%p0, %%p1;\n", vrow[r], r);
         for (int k = 0; k < NVR; ++k) rt_kvq_emit(b, "  mov.b32 %%%s%d, 0;\n", vn[r], k);
         if (D == 128) {
-            rt_kvq_emit(b, "  @%%pv%d ld.global.nc.v4.b32 ", r);
+            rt_kvq_emit(b, "  @%%pv%d ld.global.nc.L2::256B.v4.b32 ", r);
             rt_kvq_emit_vec(b, vn[r], 0, 4);
             rt_kvq_emit(b, ", [%%rdv+%d];\n", vrow[r] * D);
         } else {
-            rt_kvq_emit(b, "  @%%pv%d ld.global.nc.v2.b32 ", r);
+            rt_kvq_emit(b, "  @%%pv%d ld.global.nc.L2::256B.v2.b32 ", r);
             rt_kvq_emit_vec(b, vn[r], 0, 2);
             rt_kvq_emit(b, ", [%%rdv+%d];\n", vrow[r] * D);
         }
@@ -893,7 +899,7 @@ static bool rt_kvq_gen_decode_f32_ptx(RtKvqBuf *b, int is_fp8, int sc_f16, int D
     char name[96];
     rt_kvq_kernel_name(name, sizeof(name), is_fp8, 0, sc_f16, D, GC);
 
-    if (with_header) rt_kvq_emit(b, ".version 7.1\n.target sm_80\n.address_size 64\n\n");
+    if (with_header) rt_kvq_emit(b, ".version 7.4\n.target sm_80\n.address_size 64\n\n");
     rt_kvq_emit(b,
         ".visible .entry %s(\n"
         "  .param .u64 p_out, .param .u64 p_q, .param .u64 p_kc, .param .u64 p_vc,\n"
@@ -1036,20 +1042,20 @@ static bool rt_kvq_gen_decode_f32_ptx(RtKvqBuf *b, int is_fp8, int sc_f16, int D
     for (int i = 0; i < 8; ++i) {
         for (int r = 0; r < RW; ++r) rt_kvq_emit(b, "  @!%%pv%d mov.b32 %%kr%d, 0;\n", i, i * RW + r);
         if (RW == 2) {
-            rt_kvq_emit(b, "  @%%pv%d ld.global.nc.v2.b32 {%%kr%d, %%kr%d}, [%%rdkb+%d];\n",
+            rt_kvq_emit(b, "  @%%pv%d ld.global.nc.L2::256B.v2.b32 {%%kr%d, %%kr%d}, [%%rdkb+%d];\n",
                         i, i * 2, i * 2 + 1, (2 * i) * D);
         } else {
-            rt_kvq_emit(b, "  @%%pv%d ld.global.nc.b32 %%kr%d, [%%rdkb+%d];\n", i, i, (2 * i) * D);
+            rt_kvq_emit(b, "  @%%pv%d ld.global.nc.L2::256B.b32 %%kr%d, [%%rdkb+%d];\n", i, i, (2 * i) * D);
         }
     }
     /* V loads (predicated + zero-filled) */
     for (int i = 0; i < 8; ++i) {
         for (int r = 0; r < RW; ++r) rt_kvq_emit(b, "  mov.b32 %%vr%d, 0;\n", i * RW + r);
         if (RW == 2) {
-            rt_kvq_emit(b, "  @%%pv%d ld.global.nc.v2.b32 {%%vr%d, %%vr%d}, [%%rdvb+%d];\n",
+            rt_kvq_emit(b, "  @%%pv%d ld.global.nc.L2::256B.v2.b32 {%%vr%d, %%vr%d}, [%%rdvb+%d];\n",
                         i, i * 2, i * 2 + 1, (2 * i) * D);
         } else {
-            rt_kvq_emit(b, "  @%%pv%d ld.global.nc.b32 %%vr%d, [%%rdvb+%d];\n", i, i, (2 * i) * D);
+            rt_kvq_emit(b, "  @%%pv%d ld.global.nc.L2::256B.b32 %%vr%d, [%%rdvb+%d];\n", i, i, (2 * i) * D);
         }
     }
     /* Prefetch next block-table entry */
@@ -1491,19 +1497,19 @@ static bool rt_kvq_make_plan(int out_bf16, int B, int Hq, int Hkv, int D, int mb
     int PB;
     if (pb_override > 0) {
         PB = pb_override;
-    } else if (units >= (int64_t)3 * num_sms || mbps <= 8) {
+    } else if (units >= (int64_t)4 * num_sms || mbps <= 8) {
         PB = mbps;
     } else {
-        /* Wave-aligned split-KV: pick 1 exact full wave (3 CTAs/SM) when utilization >= 90%
-         * (B=1..8 -> 320/324 = 98.8%), else 2 full waves (B=16 -> 640/648 = 98.8%). */
-        int64_t wave = (int64_t)3 * num_sms;
+        /* Wave-aligned split-KV: match 4 CTAs/SM occupancy (.minnctapersm 4, <=128 regs). */
+        int64_t wave = (int64_t)(out_bf16 ? 4 : 3) * num_sms;
         int64_t np_want = wave / units;
         if (np_want < 1 || (units * np_want * 10 < wave * 9 && mbps >= 32)) {
             np_want = (2 * wave) / units;
         }
         if (np_want < 1) np_want = 1;
         int64_t pb = (mbps + np_want - 1) / np_want;
-        if (pb < 8) pb = 8;
+        int64_t min_pb = (units <= 16) ? RT_KVQ_NW : 8;
+        if (pb < min_pb) pb = min_pb;
         pb = (pb + RT_KVQ_NW - 1) / RT_KVQ_NW * RT_KVQ_NW;
         PB = (int)pb;
     }
