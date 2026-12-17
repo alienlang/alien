@@ -1083,18 +1083,22 @@
          (a6 (xa-simd-ev (xa-simd-ev a5 0 1 1 1 7 212 7 5 -1) 1 1 3 1 6 56 y0 7 1)))
     (xa-simd-evm a6 1 1 1 1 y0 212 4 15 off 32 -1)))
 
-;; 22-ALU zero-interference SHA-512 round: Ch(e,f,g) in r12, Sigma1(e) in r10, Sigma0(a) in r13, and carried
-;; Maj(a,b,c) = ((a^b)&(b^c))^b in (ab, bc) run in parallel with zero register reuse between the e and a paths.
+;; 28-insn 4.0-cycle/round staggered SHA-512 round (e @ 4r, a @ 4r+2; 100% --ct-leaf clean, 0 extra stack):
+;; pre-adds `h + W_t + K_t` into `d` before `e` arrives so `e_next = (d+h+WK) + Ch + Sigma1` completes in 4 cycles,
+;; computes `Maj(a,b,c) = (a & (b^c)) ^ (b&c)` in 2 cycles after `a` arrives, adds `Maj` to `T1`, and carries
+;; `Sigma0(a)` in r13 into the next round where `a += r13` completes `a_next` in 4 cycles (`4r+6 = 4(r+1)+2`).
 (def- xa-simd-sha512-rnd (acc t sv bc ab)
   (let* ((a (nth 0 sv)) (b (nth 1 sv)) (c (nth 2 sv)) (d (nth 3 sv))
          (e (nth 4 sv)) (f (nth 5 sv)) (g (nth 6 sv)) (h (nth 7 sv))
-         (a0 (xa-asm (xa-simd-addq-m acc h 4 (* 8 t)) (mov-rr 12 f) (xor-rr 12 g)))
+         (a0 (xa-asm (xa-simd-addq-m acc h 4 (* 8 t)) (add-rr d h) (mov-rr 12 f) (xor-rr 12 g)
+               (mov-rr bc b) (xor-rr bc c) (mov-rr ab b) (and-rr ab c)))
          (a1 (xa-aead-rorx (xa-aead-rorx a0 10 e 14) 11 e 18))
-         (a2 (xa-asm a1 (and-rr 12 e) (xor-rr 10 11)))
-         (a3 (xa-asm (xa-aead-rorx a2 11 e 41) (xor-rr 12 g) (xor-rr 10 11) (add-rr h 12) (add-rr h 10) (add-rr d h)))
+         (a2 (xa-asm a1 (and-rr 12 e) (xor-rr 10 11) (add-rr a 13)))
+         (a3 (xa-asm (xa-aead-rorx a2 11 e 41) (xor-rr 12 g) (xor-rr 10 11)
+               (add-rr d 12) (add-rr h 12) (add-rr d 10) (add-rr h 10)))
          (a4 (xa-aead-rorx (xa-aead-rorx a3 13 a 28) 11 a 34))
-         (a5 (xa-asm a4 (mov-rr ab a) (xor-rr ab b) (xor-rr 13 11)))
-         (a6 (xa-asm (xa-aead-rorx a5 11 a 39) (and-rr bc ab) (xor-rr 13 11) (xor-rr bc b) (add-rr 13 bc) (add-rr h 13))))
+         (a5 (xa-asm a4 (and-rr bc a) (xor-rr 13 11)))
+         (a6 (xa-asm (xa-aead-rorx a5 11 a 39) (xor-rr bc ab) (xor-rr 13 11) (add-rr h bc))))
     a6))
 
 (def- xa-simd-interleave (acc r v)
@@ -1165,13 +1169,13 @@
          (a4 (xa-asm a3 (label lb) (mov-rm 14 4 168)))
          (a5 (xa-asm (xa-simd-sha512-load a4 0)
                (add-ri 14 128) (mov-mr 4 168 14)
-               (label lg) (mov-rr 5 3) (xor-rr 5 1) (add-ri 15 128) (label lr)))
+               (label lg) (xor-rr 13 13) (add-ri 15 128) (label lr)))
          (a6 (xa-asm (xa-simd-sha512-16 a5 0 sv 5 14 t)
                (add-ri 15 128) (mov-rm 10 4 184) (cmp-rr 15 10) (jcc "b" lr)))
-         (a7 (xa-asm (xa-simd-sha512-16 a6 0 sv 5 14 nil) (sub-ri 15 640) (mov-rm 14 4 160)
+         (a7 (xa-asm (xa-simd-sha512-16 a6 0 sv 5 14 nil) (add-rr 0 13) (sub-ri 15 640) (mov-rm 14 4 160)
                (mov-rm 10 4 176) (cmp-ri 10 0) (jcc "l" lh)))
          (a8 (xa-asm (xa-simd-sha512-addkeep a7 sv 0)
-               (mov-rm 10 4 176) (sub-ri 10 1) (mov-mr 4 176 10) (jcc "ne" lb) (jmp le)
+               (sub-ri 10 1) (mov-mr 4 176 10) (jcc "ne" lb) (jmp le)
                (label lh) (cmp-ri 10 -2) (jcc "e" l2)))
          (a9 (xa-asm (xa-simd-sha512-add-tostk a8 sv6 0 0)
                (mov-ri 10 1) (shl-ri 10 63) (mov-mr 4 48 10)

@@ -265,7 +265,7 @@
              (defer-al (and (xav-str-ends-with-p s "12") (pairp nx) (fx= (xav-list-len nx) 4)
                             (or (and sub-p (eq (car nx) 'sub-i)) (and (not sub-p) (eq (car nx) 'add-i)))
                             (equal (nth 1 nx) d) (equal (nth 2 nx) d))))
-        (bind (c2 alv) (if (or fl (fx= d 31) defer-al) (values c nil) (xcb-try-alloca-mat c a k))
+        (bind (c2 alv) (if (or fl (fx= d 31) defer-al) (values c nil) (xcb-try-alloca-mat c a k (xca-sp st) (xcb-al-rel st)))
           (if (not (null alv))
             (values c2 (xcb-set-vn st d alv (xcb-fresh idx)) 0 nil)
             (let ((r (xcb-so-imm (xct-addsub a b sub-p) a k)))
@@ -777,8 +777,8 @@
           ((eq op 'adr-ldr-x) (values c (xca-wz st r1 (xct-cell-load-av c lbl) (xcb-fresh idx)) 0 nil))
           (t
            (let ((lbl3 (nth 3 ins)))
-             (values (xct-rg-write-loop c (list (cat "g:" (str lbl3))) nil (xct-store-taint c (xca-rz st r1)) nil)
-                     (xca-wz st (nth 2 ins) (xct-ptr-av (cat "g:" (str lbl3)) "obj") nil) 0 nil))))))))
+             (bind (c1 st1) (xcb-glob-store c st lbl3 (xca-rz st r1))
+               (values c1 (xca-wz st1 (nth 2 ins) (xct-ptr-av (cat "g:" (str lbl3)) "obj") nil) 0 nil)))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Floating point and Advanced SIMD
@@ -926,16 +926,21 @@
   (let ((where (xcb-where c idx))
         (base-args (xca-arg-avs st))
         (site (cat (get c "fn") "@" (str idx))))
-    (bind (c1 args) (let ((nex (xcb-rt-extra-arg-n name "a64")))
-                      (if (fx> nex 0) (xcb-rt-load-extra c st 0 nex where base-args) (values c base-args)))
-      (bind (c2a r handled) (xct-rt-apply (put c1 "bdi" (xcb-di st)) name args site where)
-        (let ((c2 (del c2a "bdi")))
-          (cond
-            ((not handled) (values (xct-viol c2 (cat where ": call to unaudited runtime helper " name " (fail closed)")) nil))
-            ((null r) (values c2 nil))
-            (t (bind (c3 st3) (xcb-rt-unk-write c2 (xca-clobber st 0) name args where)
-                 (bind (c4 st4 r4) (xcb-rt-consume c3 st3 name args r site where)
-                   (values c4 (xcb-drop-sv (xcb-kill-below-sp (xcb-drop-tc-words (xcb-set-flags (xcb-set (xcb-set st4 0 r4) 30 (xct-pub)) t nil)) (xca-sp st4)))))))))))))
+    (bind (c1a args0) (let ((nex (xcb-rt-extra-arg-n name "a64")))
+                        (if (fx> nex 0) (xcb-rt-load-extra c st 0 nex where base-args) (values c base-args)))
+      (bind (c1 args) (xcb-mat-arg-list c1a args0 (xca-sp st) (xcb-al-rel st))
+        (let ((c1b (xcb-note-arg-runiq c1 args)))
+          (bind (c2a r handled) (xct-rt-apply (xcb-with-alfld (put (put (put c1b "bdi" (xcb-di st)) "csp" (xca-sp st)) "alrel" (xcb-al-rel st)) st) name args site where)
+            (let ((c2 (del (del (del (del c2a "bdi") "csp") "alrel") "balfld")))
+              (cond
+                ((not handled) (values (xct-viol c2 (cat where ": call to unaudited runtime helper " name " (fail closed)")) nil))
+                ((null r) (values c2 nil))
+                (t (bind (c3 st3) (xcb-rt-unk-write c2 (xca-clobber st 0) name args where)
+                     (bind (c4 st4 r4) (xcb-rt-consume c3 st3 name args r site where)
+                       (let* ((ro (xcb-rt-ro-p name))
+                              (c5 (if ro c4 (xcb-note-wmod-all c4)))
+                              (st5 (if ro st4 (xcb-drop-alfld st4))))
+                         (values c5 (xcb-drop-sv (xcb-kill-below-sp (xcb-drop-tc-words (xcb-set-flags (xcb-set (xcb-set st5 0 r4) 30 (xct-pub)) t nil)) (xca-sp st5))))))))))))))))
 
 ;; bl: module function (callee entry sp = caller sp, x30 = public return address), audited helper, or fail closed.
 (def xca-step-call ((c xai-cfg-map) st ins (idx i64))
@@ -978,9 +983,11 @@
       ((and (not abort-p) (xct-s (xca-rz st 30)))
        (xct-viol c (cat (xcb-where c idx) ": tail transfer on secret link register x30")))
       (mfn-p
-       (bind (c2 ex) (xcb-user-call c st tgt sp t idx) (xcb-add-exit c2 ex)))
+       (bind (c2 ex) (xcb-user-call c st tgt sp t idx)
+         (put (xcb-add-exit c2 ex) "bukill" (get c "bukill"))))
       ((xcb-rt-target-p c tgt)
-       (bind (c2 st2) (xca-rt-call c st tgt idx) (xcb-add-exit c2 st2)))
+       (bind (c2 st2) (xca-rt-call c st tgt idx)
+         (put (xcb-add-exit c2 (xcb-sync-ukill c2 st2)) "bukill" (get c "bukill"))))
       (t (xct-viol c (cat (xcb-where c idx) ": jump to unknown target " (str tgt) " (fail closed)"))))))
 
 ;; True when the instructions from i form a declassified result-selection tail: constant/register/stack moves, constant
@@ -1200,10 +1207,1042 @@
 (def xca-entry-state ((avs list) ps)
   (let* ((regs (xca-entry-pub-loop 0 (map)))
          (regs2 (xcb-bind-typed-args regs (list 0 1 2 3 4 5 6 7) (list 32 33 34 35 36 37 38 39) ps avs)))
-    (vec (put (put (put (put (put regs2 27 (xct-hp-entry-av)) 28 (xca-tc-av)) 31 (xct-mk nil 0 0 nil nil nil 0)) "tcself" (xca-tc-av))
-              "sbfree" (xcb-sbfree0))
+    (vec (put (put (put (put (put (put regs2 27 (xct-hp-entry-av)) 28 (xca-tc-av)) 31 (xct-mk nil 0 0 nil nil nil 0)) "tcself" (xca-tc-av))
+                   "sbfree" (xcb-sbfree0)) "alrel" (xcb-sbfree0))
          (vec t nil nil) (map) (map))))
 
 ;; Public values for register keys k..63.
 (def xca-entry-pub-loop ((k i64) (m xct-amap)) -> xct-amap
   (if (fx>= k 64) m (xca-entry-pub-loop (fx+ k 1) (put m k (xct-pub)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Shared `l.alloca` lifetime, single-pass O(D+R) retirement & O(log A) lookup
+;;; ---------------------------------------------------------------------------
+
+;; Flow-sensitive released `l.alloca` ID set (`map` `id -> t`, always containing sentinel `"-"`) from `regs` or `st`.
+(def xcb-al-rel-regs ((regs xct-amap)) -> xct-amap (xct-rs (get-or regs "alrel" (xcb-sbfree0))))
+(def xcb-al-rel (st) -> xct-amap (xcb-al-rel-regs (at st 0)))
+
+;; xcb-dangle over one register or slot map ("sbfree", "alrel", "alwm", "di", and "diz" are kept; "alfld" recurses).
+(def xcb-dangle-map ((m xct-amap) (ids xai-str-list)) -> xct-amap
+  (map-fold
+    (lambda ((acc xct-amap) k v) -> xct-amap
+      (cond
+        ((equal k "alfld") (put acc k (xcb-alfld-dangle v ids)))
+        ((and (not (equal k "sbfree")) (not (equal k "alrel")) (not (equal k "alwm")) (not (equal k "ukill")) (not (equal k "di")) (not (equal k "diz"))
+              (not (null (xct-rs v)))
+              (xav-list-any-p (lambda ((id str)) -> bool (or (equal id "unk") (has (xct-rs v) id))) ids))
+         (put acc k (xct-with-rs v (xct-rs-add-unk (xct-rs v)) (xct-so v))))
+        (t acc)))
+    m
+    m))
+
+;; Max of two `"alwm"` retired-prefix watermarks (absent defaults to 0).
+(def xcb-max-wm (a b) -> i64
+  (let ((ia (if (numberp a) a 0)) (ib (if (numberp b) b 0))) (if (fx> ia ib) ia ib)))
+
+;; Serialize one entry `(k, v)` of a Level B register/slot map for `xcb-ser-map-push`.
+(def xcb-ser-map-val (k v) -> str
+  (cond
+    ((or (equal k "di") (equal k "diz")) (xct-di-ser v))
+    ((equal k "alwm") (str v))
+    ((equal k "ukill") (xcb-ukill-ser v))
+    ((equal k "alfld") (xcb-alfld-ser v))
+    (t (xct-ser v))))
+
+;; True when `v`'s region set contains any Level B `l.alloca` id (`"al:..."`).
+(def xcb-has-al-p (v) -> bool
+  (let ((rs (if (null v) nil (xct-rs v))))
+    (and (mapp rs)
+         (map-fold (lambda ((hit bool) (id str) _x) -> bool (or hit (xav-str-starts-with-p id "al:"))) nil rs))))
+
+;; Rewrite every Level B `"al:..."` id in `v` to `"dead:al:..."` for flow-insensitive `c["fld"]`/`c["gs"]` (preserving
+;; `po` so live revival keeps exact offset; any `"dead:al:..."` still fails closed unconditionally in `xcb-al-released-p`).
+(def xcb-dead-al-av (v)
+  (if (not (xcb-has-al-p v))
+    v
+    (let ((nrs (map-fold (lambda ((acc xct-amap) (id str) x) -> xct-amap
+                           (put acc (if (xav-str-starts-with-p id "al:") (cat "dead:" id) id) x))
+                         (map) (xct-rs v))))
+      (xct-with-rs v nrs (xct-so v)))))
+
+;; True when `id` is a hardware-disjoint stack `l.alloca` region (cannot alias any entry parameter or heap region).
+(def- xcb-alsz-id-p ((c xai-cfg-map) (id str)) -> bool
+  (let ((alsz (get c "alsz"))) (and (mapp alsz) (has alsz id))))
+
+;; True when `id` is a provably fresh in-function allocation (`l.alloca`, `hp@`, `l.alloc`, `rt_alloc`, ...; never
+;; an entry parameter `"arg..."`, global `"g:..."`, `"hp"`, `"tcb"`, `"unk"`, or `"const"`).
+(def xcb-fresh-id-p ((c xai-cfg-map) (id str)) -> bool
+  (and (not (xav-str-starts-with-p id "g:"))
+       (or (xcb-alsz-id-p c id) (fx>= (string-find id "@" 0) 0))))
+
+;; True when `id` is any static global symbol (`"g:..."`). Standalone x86-64 and AArch64 ELF executables emit a
+;; 2-segment (`R E` + `RW`) layout placing all static pools (`xstr_*`, `rt_str_empty`, `xbx_dr_*`, `xba_dr_*`,
+;; `xjtbl_*`, etc.) in writable memory, and standalone AIR/MIR dumps carry no ELF section headers, so NO
+;; symbol-name `.rodata` exemption is trusted anywhere in `xct-rg-get` or `ukill`.
+(def- xcb-mut-glob-id-p ((id str)) -> bool
+  (xav-str-starts-with-p id "g:"))
+
+;; True when `id` is a compiler-guaranteed standalone `>= 8`-byte mutable cell (no zero-byte ELF boundary aliases
+;; such as `rt_static_roots_start`/`xa_const_globals_start`, no sub-8-byte slots such as `rt_d_empty`, no libc
+;; symbols such as `environ`/`_dl_auxv`, and disjoint from `xjtbl_*`, `rt_cli_envp`, `xq_*`/`xsym_*`/`xbig_*`,
+;; and `rt_val_*`): user globals `g:xglb_*`, standalone runtime HW-flag caches `g:rt_has_sha_ni` /
+;; `g:rt_d_sha_hw_probed` / `g:rt_d_aead_hw_flags`, and lowered mutable raw blocks `g:xbx_dm_*` / `g:xba_dm_*`.
+(def- xcb-exact-pub-glob-p ((id str)) -> bool
+  (let ((n (len id)))
+    (or (and (fx>= n 7) (string-eq-at id 0 "g:xglb_"))
+        (and (fx>= n 9) (or (string-eq-at id 0 "g:xbx_dm_") (string-eq-at id 0 "g:xba_dm_")))
+        (equal id "g:rt_has_sha_ni")
+        (equal id "g:rt_d_sha_hw_probed")
+        (equal id "g:rt_d_aead_hw_flags"))))
+
+;; True when `id` may alias an entry struct, borrowed buffer, or static global (`not` fresh and `not` `"tcb"`;
+;; `"const"`, `"cstr"`, raw borrowed buffers `b`/`B`/`p`/`P`, and ALL static globals `"g:..."` are NOT exempt).
+(def- xcb-may-alias-uniq-p ((c xai-cfg-map) (id str)) -> bool
+  (and (not (xcb-fresh-id-p c id))
+       (not (equal id "tcb"))))
+
+;; True when `id` may alias writable `.data`/`.bss` globals. In privileged `--ct-rt` mode, EVERY non-fresh region
+;; may alias `.data` (privileged casts can turn generic `val` into raw addresses); outside `--ct-rt`, ONLY
+;; layout-fact-proven GC-heap containers (`"i64vec"`, `"str"`, `"sbuf"`, excluding `"cstr"`, `"const"`, `"unk"`,
+;; `"rawbuf"`, `"cuniq"`, generic `"obj"`, and `"g:*"`) are proven disjoint from `.data`. Strictly O(1).
+(def- xcb-raw-alias-id-p ((c xai-cfg-map) (id str)) -> bool
+  (let ((k (at (xct-rg-get c id) 3)))
+    (not (and (not (get c "rt-mode"))
+              (not (equal id "unk"))
+              (not (equal id "cstr"))
+              (not (equal id "const"))
+              (not (xcb-mut-glob-id-p id))
+              (or (equal k "i64vec") (equal k "str") (equal k "sbuf"))))))
+
+;; Register concrete entry struct region `id` in `c["uniq"]` (flow-sensitive may-alias invalidation uses O(1) `ukill`).
+(def xcb-reg-uniq ((c xai-cfg-map) (id str)) -> xai-cfg-map
+  (put c "uniq" (put (get-or c "uniq" (map)) id t)))
+
+;; Register raw C-ABI entry struct region `id` in both `c["uniq"]` and `c["cuniq"]` (may alias writable `.data`).
+(def xcb-reg-cuniq ((c xai-cfg-map) (id str)) -> xai-cfg-map
+  (put (xcb-reg-uniq c id) "cuniq" (put (get-or c "cuniq" (map)) id t)))
+
+;; O(1) predicate: true when `ukill` (`nil` or `#(keep sec-p raw-p raw-sec-p)`) recorded any raw/unmanaged write.
+(def xcb-ukill-raw-p (uk) -> bool (and (vecp uk) (if (at uk 2) t nil)))
+
+;; O(1) predicate: true when `ukill` (`nil` or `#(keep sec-p raw-p raw-sec-p)`) recorded a secret raw/unmanaged write.
+(def xcb-ukill-raw-sec-p (uk) -> bool (and (vecp uk) (if (at uk 3) t nil)))
+
+;; Fail-closed check for OS/env capability probes (`getenv`/`getauxval`): rejects after any unattributed store,
+;; unknown global taint, or prior raw/unmanaged store (public or secret).
+(def xcb-ext-probe-alias-chk ((c xai-cfg-map) (name str) (where str)) -> xai-cfg-map
+  (if (or (get c "unkst") (get c "unkglb") (get c "unkwr") (xcb-ukill-raw-p (get c "bukill")))
+    (xct-viol c (cat where ": may-alias store before " name " (fail closed)"))
+    c))
+
+;; Fail-closed check for hardware capability probes (`rt_aead_hw_probe`): rejects if `rt_cli_envp` is secret,
+;; directly overwritten (public or secret), or potentially overwritten by any prior raw/unmanaged store.
+(def xcb-hw-probe-alias-chk ((c xai-cfg-map) (name str) (where str)) -> xai-cfg-map
+  (bind (es _efx) (xct-rg-read-loop c '("g:rt_cli_envp") nil nil t)
+    (if (or es (get c "unkwr") (has (get c "store") "g:rt_cli_envp") (xcb-ukill-raw-p (get c "bukill")))
+      (xct-viol c (cat where ": secret or may-alias-overwritten rt_cli_envp read by " name))
+      c)))
+
+;; Advance O(1) path-sensitive may-alias tracker `uk` (`nil` or `#(keep sec-p raw-p raw-sec-p)`) on a store through
+;; `ids` with taint `s`. When `raw-ok` is true (all indirect stores), raw/unmanaged regions also set `raw-p`
+;; (invalidating writable `.data` `xjtbl_*` provenance and capability probes) and `raw-sec-p` (tainting writable
+;; globals). Exact 8-byte direct named-symbol stores (`op 17`/`adr-str-x`, `raw-ok = nil`) still advance `(keep sec-p)`
+;; for `rawbuf`/`uniq` aliasing while staying disjoint from distinct named ELF symbols.
+(def xcb-ukill-step-ex ((c xai-cfg-map) uk (ids xai-str-list) s (raw-ok bool))
+  (let* ((ma (and (pairp ids)
+                  (xav-list-any-p (lambda ((id str)) -> bool (or (xcb-may-alias-uniq-p c id) (and s (xav-str-starts-with-p id "g:")))) ids)))
+         (ra (and ma raw-ok
+                  (xav-list-any-p (lambda ((id str)) -> bool (or (xcb-raw-alias-id-p c id) (and s (xav-str-starts-with-p id "g:")))) ids))))
+    (if (not ma)
+      uk
+      (let* ((id0 (if (null (cdr ids)) (car ids) "*"))
+             (k1 (if (or (equal id0 "cstr") (equal id0 "const")) "*" id0))
+             (sp (if s t nil))
+             (rp (if ra t nil))
+             (rsp (if (and ra s) t nil)))
+        (if (null uk)
+          (vec k1 sp rp rsp)
+          (vec (if (equal (at uk 0) k1) k1 "*")
+               (or (at uk 1) sp)
+               (or (at uk 2) rp)
+               (or (at uk 3) rsp)))))))
+
+;; Default indirect-store `ukill` step (`raw-ok = t`).
+(def xcb-ukill-step ((c xai-cfg-map) uk (ids xai-str-list) s)
+  (xcb-ukill-step-ex c uk ids s t))
+
+;; O(1) lattice join of two path-sensitive `ukill` states (height <= 5).
+(def xcb-ukill-join (a b)
+  (cond
+    ((null a) b)
+    ((null b) a)
+    (t (vec (if (equal (at a 0) (at b 0)) (at a 0) "*")
+            (or (at a 1) (at b 1))
+            (or (at a 2) (at b 2))
+            (or (at a 3) (at b 3))))))
+
+;; O(1) check whether reading `id` sees an earlier may-alias store along the current path: `'sec`, `'pub`, or `nil`.
+(def xcb-ukill-hit-p ((c xai-cfg-map) uk (id str))
+  (if (or (not (vecp uk)) (equal (at uk 0) id))
+    nil
+    (let ((um (get c "uniq")))
+      (cond
+        ((and (mapp um) (has um id)) (if (at uk 1) 'sec 'pub))
+        ((and (at uk 1) (equal (at (xct-rg-get c id) 3) "rawbuf")) 'sec)
+        ((and (at uk 3) (or (xcb-mut-glob-id-p id) (equal id "const") (equal id "cstr"))) 'sec)
+        (t nil)))))
+
+;; Deterministic O(1) serialization of `ukill` for call-context memo keys.
+(def xcb-ukill-ser (uk) -> str
+  (if (not (vecp uk)) ""
+    (cat (if (at uk 1) "S" "P")
+         (if (at uk 2) (if (at uk 3) "R:" "r:") ":")
+         (at uk 0))))
+
+;; Record a may-alias store of width `w` bytes at object-relative offset `objrel` into `c["bukill"]`. Only a
+;; PUBLIC (`not s`) exact zero-offset `<= 8`-byte store (`objrel == 0`, `w <= 8`) to a single compiler-guaranteed
+;; standalone `>= 8`-byte mutable cell (`xcb-exact-pub-glob-p`) suppresses `raw-p`/`raw-sec-p` on distinct named
+;; symbols; EVERY secret global store, boundary label, libc global, sub-8-byte `.data` symbol, offset store, and
+;; wide (`w > 8`) store sets `raw-p` (and `raw-sec-p` when secret).
+(def xcb-ukill-mark-off ((c xai-cfg-map) (ids xai-str-list) objrel (w i64) s) -> xai-cfg-map
+  (let* ((exact-g (and (not s) (equal objrel 0) (fx<= w 8) (pairp ids) (null (cdr ids))
+                       (xcb-exact-pub-glob-p (car ids))))
+         (uk0 (get c "bukill"))
+         (uk1 (xcb-ukill-step-ex c uk0 ids s (not exact-g))))
+    (if (equal uk0 uk1) c (put c "bukill" uk1))))
+
+;; Record a may-alias store into transient `c["bukill"]` (used by both Level A and Level B store funnels in O(|ids|)).
+(def xcb-ukill-mark ((c xai-cfg-map) (ids xai-str-list) s) -> xai-cfg-map
+  (xcb-ukill-mark-off c ids nil 16 s))
+
+;; Index top-level `(data <lbl> <kind> <payload>)` declarations from AIR module `lmod` into a dedicated `lbl -> kind`
+;; map (O(D) once per dump; `string` with any non-nonempty-string payload and `bytes ""` map to `"emptystr"` matching
+;; both backends' `rt_val_empty_str` writable cell load; `"leaf-ro"` classifies tag-2 `"str"` vs tag-5 `"u8-vec"`;
+;; duplicate labels map fail-closed to `"dup"` so a later entry can never weaken an earlier cell-loaded declaration).
+(def- xcb-index-data-loop ((forms any) (dk xai-cfg-map)) -> xai-cfg-map
+  (if (not (pairp forms))
+    dk
+    (let ((form (car forms)))
+      (if (and (pairp form) (equal (xav-air-id (car form)) "data") (fx>= (xav-list-len form) 3))
+        (let* ((lbl (xav-air-id (nth 1 form)))
+               (k0 (xav-air-id (nth 2 form)))
+               (p (if (fx>= (xav-list-len form) 4) (nth 3 form) nil))
+               (k (cond
+                    ((has dk lbl) "dup")
+                    ((and (equal k0 "string") (not (and (stringp p) (fx> (len p) 0)))) "emptystr")
+                    ((and (equal k0 "bytes") (equal p "")) "emptystr")
+                    ((and (equal k0 "leaf-ro") (fx>= (xav-list-len form) 5) (pairp (nth 4 form)))
+                     (if (equal (xav-air-id (car (nth 4 form))) "str") "string" "u8-vec"))
+                    (t k0))))
+          (xcb-index-data-loop (cdr forms) (put dk lbl k)))
+        (xcb-index-data-loop (cdr forms) dk)))))
+
+;; Build the dedicated data-kind map `lbl -> kind` for AIR module `lmod` (stored in `c["dk"]`, disjoint from `fns`).
+(def xcb-index-data-map (lmod) -> xai-cfg-map
+  (if (pairp lmod) (xcb-index-data-loop (cdr lmod) (map)) (map)))
+
+;; Evaluate a direct Level A float literal (`(f ...)` or bare `f64`): x86-64 loads float constants from writable `.data`
+;; pools (`xbx_dfk_*` / `xq_*`), so after a prior raw/unattributed/global write (`raw-p`) the result drops public
+;; provenance, retains `(xct-unk-rs)` (preventing pointer forgery through `l.bitcast`), and taints secret on `sec-p`.
+(def xcb-f64-av ((c xai-cfg-map))
+  (let* ((uk (get c "bukill"))
+         (raw-p (or (xcb-ukill-raw-p uk) (get c "unkwr") (get c "unkst") (get c "unkglb")))
+         (sec-p (or (xcb-ukill-raw-sec-p uk) (get c "unkst") (get c "unkglb"))))
+    (if raw-p (xct-mk sec-p 0 0 nil nil (xct-unk-rs) nil) (xct-pub))))
+
+;; True when `op` is a baseline SSE2/NEON floating-point op that NEVER legalizes to a software fallback (`xa-be-x64-fpx-marker`)
+;; and whose x86-64/AArch64 lowerings unconditionally route every float operand through the pooled XMM/FPR loader
+;; (`xa-be-x64-load-op-xmm-pooled` / `xa-be-a64-emit-f64-bits-fpr`), where exact `+0.0` (`bits == 0`) materializes via
+;; `pxor`/`movi` with zero memory load (`l.fma`/`l.fmsub`/`l.ffloor`/`l.fceil`/`l.ftrunc` can lower to cold soft-call
+;; wrappers loading `xq_*` and are intentionally excluded).
+(def- xcb-f64-pxor-op-p ((op str)) -> bool
+  (or (equal op "l.fadd") (equal op "l.fsub") (equal op "l.fmul") (equal op "l.fdiv")
+      (equal op "l.fmin") (equal op "l.fmax") (equal op "l.fcmp") (equal op "l.fsqrt")))
+
+;; True when `s[i..n)` consists strictly of ASCII `'0'` (`48`) bytes (O(n), tail-recursive).
+(def- xcb-all-zero-bytes-p ((s str) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t)
+        ((fx= (char-code-at s i) 48) (xcb-all-zero-bytes-p s (fx+ i 1) n))
+        (t nil)))
+
+;; True when `s[i..n)` consists strictly of ASCII `'0'..'9'` (`48..57`) bytes (O(n), tail-recursive).
+(def- xcb-all-digits-p ((s str) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t)
+        ((and (fx>= (char-code-at s i) 48) (fx<= (char-code-at s i) 57)) (xcb-all-digits-p s (fx+ i 1) n))
+        (t nil)))
+
+;; True when `s` is a valid `#x` / `#X` all-zero hex float bit pattern of 1 to 16 digits (matches `xa-air-hex-imm-p`).
+(def- xcb-f64-hex-zero-p ((s str)) -> bool
+  (let ((n (len s)))
+    (and (fx>= n 3) (fx<= n 18) (fx= (char-code-at s 0) 35)
+         (let ((c1 (char-code-at s 1))) (or (fx= c1 120) (fx= c1 88)))
+         (xcb-all-zero-bytes-p s 2 n))))
+
+;; Advance past contiguous ASCII `'0'` (`48`) bytes starting at `i` (O(n), tail-recursive).
+(def- xcb-scan-zero-bytes ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (fx= (char-code-at s i) 48)) (xcb-scan-zero-bytes s (fx+ i 1) n) i))
+
+;; True when `s` is a valid decimal positive-zero float string matching `xa-std-fl-lit-p` with optional leading `+`
+;; (never `-`), requiring at least one `'0'` before `.`/`e` and at least one `'0'` after `.` (`0.0`, `+0.0`, `0e0`,
+;; `0.0e-5`; rejects `-0.0`, `"0"`, `".0"`, `"0."`, `"0.e0"`, `"0x0"`, and malformed strings).
+(def- xcb-f64-dec-zero-p ((s str)) -> bool
+  (let ((n (len s)))
+    (if (fx<= n 0)
+      nil
+      (let* ((i1 (if (fx= (char-code-at s 0) 43) 1 0))
+             (e1 (xcb-scan-zero-bytes s i1 n)))
+        (if (fx<= e1 i1)
+          nil
+          (let* ((dot (and (fx< e1 n) (fx= (char-code-at s e1) 46)))
+                 (e2 (if dot (xcb-scan-zero-bytes s (fx+ e1 1) n) e1)))
+            (cond
+              ((and dot (fx<= e2 (fx+ e1 1))) nil)
+              ((fx= e2 n) dot)
+              ((or (fx= (char-code-at s e2) 101) (fx= (char-code-at s e2) 69))
+               (let* ((j0 (fx+ e2 1))
+                      (j (if (and (fx< j0 n) (or (fx= (char-code-at s j0) 43) (fx= (char-code-at s j0) 45))) (fx+ j0 1) j0)))
+                 (and (fx< j n) (xcb-all-digits-p s j n))))
+              (t nil))))))))
+
+;; True when AIR operand `x` is exact IEEE-754 positive zero `+0.0` (all-zero bit pattern `0`, never `-0.0`).
+(def- xcb-f64-pos-zero-p (x) -> bool
+  (cond
+    ((f64p x) (equal (f64->bits x) 0))
+    ((and (pairp x) (equal (xav-air-id (car x)) "f") (pairp (cdr x)))
+     (let ((v (nth 1 x)))
+       (cond
+         ((f64p v) (equal (f64->bits v) 0))
+         ((numberp v) (equal v 0))
+         ((symbolp v) (xcb-f64-hex-zero-p (symbol-to-string v)))
+         ((stringp v) (or (xcb-f64-hex-zero-p v) (xcb-f64-dec-zero-p v)))
+         (t nil))))
+    (t nil)))
+
+;; Evaluate one operand of floating-point op `op`: exact `+0.0` on unconditionally pooled baseline SSE2/NEON ops stays
+;; `(xct-pub)` (`pxor`/`movi`); all other float literals and all other ops (`l.fma`/`l.ffloor`/`l.cvt.*`/`l.bitcast`)
+;; delegate to `xct-opnd` (`xcb-f64-av`).
+(def xcb-eval-float-opnd ((c xai-cfg-map) (op str) x)
+  (if (and (xcb-f64-pxor-op-p op) (xcb-f64-pos-zero-p x)) (xct-pub) (xct-opnd c x)))
+
+;; Evaluate a Level A constant literal (`h.const` payload or direct `val` operand in `xct-opnd`):
+;; - immediate fixnums (`(i n)` fitting `xct-fix-p`) and symbol/value `nil` (NEVER bare string `"nil"`) stay constant;
+;; - non-empty string/`bytes` literals lower to a fixed tagged address (`"cstr"`, tag 2), keeping the address public
+;;   while contents/length honor `raw-sec-p`/`unkst`/`unkglb`;
+;; - declared `u8-vec`/`i32-vec`/`i64-vec` constants lower to a fixed tagged address (`"const"`, tag 5) on both
+;;   backends, keeping the address public while contents/length honor `raw-sec-p`/`unkst`/`unkglb`;
+;; - empty string/`bytes` literals (`""` / `"emptystr"`) and cell-loaded kinds (`pair`, `vec`, `map`, `bigint`, `f64`,
+;;   `symbol`, `t`, `quote`, BigInt) load a writable `.data` cell (`cell-av`, failing closed on `raw-p`/`sec-p`);
+;; - declared `raw` data literals (`rt_d_*`) lower to a public symbol address (`xcb-gptr-av`, routing reads/writes
+;;   through `"g:<lbl>"`); undeclared `(data <lbl>)` in standalone dumps fails closed when `raw-p` holds (never
+;;   overridden by `(facts (kind string))`).
+(def xcb-const-av ((c xai-cfg-map) x cls)
+  (let* ((uk (get c "bukill"))
+         (raw-p (or (xcb-ukill-raw-p uk) (get c "unkwr") (get c "unkst") (get c "unkglb")))
+         (sec-p (or (xcb-ukill-raw-sec-p uk) (get c "unkst") (get c "unkglb")))
+         (cell-av (if raw-p (xct-mk sec-p 0 0 nil nil (xct-unk-rs) nil) (put (xct-ptr-av "const" "obj") 13 "val0"))))
+    (cond
+      ((and (pairp x) (equal (xav-air-id (car x)) "i"))
+       (let ((n (nth 1 x)))
+         (if (xct-fix-p n) (xct-hconst-int n) cell-av)))
+      ((stringp x)
+       (if (equal x "") cell-av (xct-ptr-av "cstr" "str")))
+      ((or (null x) (and (symbolp x) (equal (xav-air-id x) "nil")))
+       (put (xct-const 7) 13 "val0"))
+      ((and (pairp x) (equal (xav-air-id (car x)) "str"))
+       (if (and (stringp (nth 1 x)) (fx> (len (nth 1 x)) 0)) (xct-ptr-av "cstr" "str") cell-av))
+      ((and (pairp x) (equal (xav-air-id (car x)) "data"))
+       (let* ((lbl (xav-air-id (nth 1 x)))
+              (dkm (get c "dk"))
+              (dk (if (mapp dkm) (get dkm lbl) nil)))
+         (cond
+           ((equal dk "raw") (put (xcb-gptr-av lbl) 13 "val0"))
+           ((equal dk "emptystr") cell-av)
+           ((or (equal dk "string") (equal dk "bytes")) (xct-ptr-av "cstr" "str"))
+           ((or (equal dk "u8-vec") (equal dk "i32-vec") (equal dk "i64-vec"))
+            (xct-with-po (xct-mk nil 2 5 nil nil (put (map) "const" t) nil) 5))
+           ((not (null dk)) cell-av)
+           (raw-p (xct-mk sec-p 0 0 nil nil (put (put (map) (cat "g:" lbl) t) "unk" t) nil))
+           ((xct-hconst-str-p x cls) (xct-ptr-av "cstr" "str"))
+           (t (put (xcb-gptr-av lbl) 13 "val0")))))
+      (t cell-av))))
+
+;; Evaluate Level A `h.const` via `xcb-const-av`.
+(def xcb-eval-hconst ((c xai-cfg-map) (dst str) (args list) cls) -> xai-cfg-map
+  (xct-def c dst (xcb-const-av c (car args) cls)))
+
+;; Propagate Level A block-exit `c["bukill"]` across a CFG edge into `c["blk-uk"][bname]` (O(1)).
+(def xct-edge-ukill ((c xai-cfg-map) (bname str)) -> xai-cfg-map
+  (let* ((bm (get c "blk-uk"))
+         (old (if (mapp bm) (get bm bname) nil))
+         (nuk (xcb-ukill-join old (get c "bukill"))))
+    (if (equal old nuk) c (put (put c "blk-uk" (put (if (mapp bm) bm (map)) bname nuk)) "chg" t))))
+
+;; Sync Level B step's `c["bukill"]` back into `st[0]["ukill"]` in O(1) (zero allocation when unchanged).
+(def xcb-sync-ukill ((c xai-cfg-map) st)
+  (if (null st)
+    st
+    (let* ((uk-s (get (at st 0) "ukill"))
+           (uk (xcb-ukill-join (get c "bukill") uk-s)))
+      (if (equal uk uk-s) st (vec (put (at st 0) "ukill" uk) (at st 1) (at st 2) (at st 3))))))
+
+;; Block-entry value numbers: every register key below n gets a value number unique to this block execution,
+;; sharing the canonical representative's number for registers proven equal on all paths into start.
+(def xcb-entry-vns ((start i64) (r i64) (n i64) (eq xct-amap) (m xct-amap)) -> xct-amap
+  (if (fx>= r n) m (xcb-entry-vns start (fx+ r 1) n eq (put m r (cat "e" (str start) "r" (str (xcb-eq-rep eq r)))))))
+
+;; True for a local label instruction: (0 lbl) in x86-64 MIR, (lbl x) in AArch64 MIR.
+(def xcb-lbl-p (ins) -> bool
+  (and (pairp ins) (or (and (numberp (car ins)) (fx= (car ins) 0)) (eq (car ins) 'lbl))))
+
+;; True iff `id` is a `fld`-live concrete singleton object (entry struct param in `c["uniq"]` or non-recursive `l.alloca`).
+;; Summary heap allocation sites (`rt_alloc`, `l.alloc`, `hp@`, `rt_b_cons`, recursive `l.alloca`) are NEVER singletons.
+(def xcb-uniq-fld-id-p ((c xai-cfg-map) (id str)) -> bool
+  (and (xct-fld-live-p c id)
+       (or (let ((um (get c "uniq"))) (and (mapp um) (has um id)))
+           (let ((alsz (get c "alsz"))) (and (mapp alsz) (has alsz id) (not (xct-alloca-rec-p c id)))))))
+
+;; Revive `"dead:al:X"` -> `"al:X"` inside conservative `fldv` ONLY when path-tracked `afv` proves definite liveness:
+;; `afv` carries `"al:X"` AND does NOT carry `"dead:al:X"`. NEVER weakens `fldv`'s taint `s`, scalar facts, `po`, or other ids.
+(def xcb-revive-fld (fldv afv)
+  (let ((frs (if (null fldv) nil (xct-rs fldv)))
+        (ars (if (null afv) nil (xct-rs afv))))
+    (if (not (and (mapp frs) (mapp ars)))
+      fldv
+      (let ((nrs (map-fold (lambda ((acc xct-amap) (id str) x) -> xct-amap
+                             (if (and (xav-str-starts-with-p id "dead:al:")
+                                      (not (has ars id))
+                                      (has ars (sub id 5 (len id))))
+                               (put acc (sub id 5 (len id)) x)
+                               (put acc id x)))
+                           (map) frs)))
+        (xct-with-rs fldv nrs (xct-so fldv))))))
+
+;; True when audited runtime helper `name` never mutates any existing caller, struct, or `l.alloca` memory.
+(def xcb-rt-ro-p ((name str)) -> bool
+  (let ((k (xct-rt-kind name)))
+    (or (equal k "len") (equal k "at") (equal k "bytes") (equal k "meta0")
+        (equal k "mulhi") (equal k "unbox") (equal k "box") (equal k "hw-probe") (equal k "alloc"))))
+
+;; Path-tracked `"alfld"` representation: 3-vec `#(al-af u-af u-anc)` where `al-af` holds stack `l.alloca` buckets,
+;; `u-af` holds `c["uniq"]` entry-struct buckets (O(1) discard on may-alias stores), and `u-anc` indexes ONLY live `u-af`
+;; keys under their dot-separated ancestors (O(1) output-sensitive nested-struct lookup). Returns `nil` when both empty.
+(def- xcb-af-mk ((al-af xct-amap) (u-af xct-amap) (u-anc xct-amap))
+  (if (and (fx= (map-len al-af) 0) (fx= (map-len u-af) 0)) nil (vec al-af u-af u-anc)))
+
+;; Index live `u-af` key `id` under every dot-separated ancestor in `ancm` (`O(depth)`).
+(def- xcb-anc-add-i ((ancm xct-amap) (id str) (i i64)) -> xct-amap
+  (cond
+    ((fx<= i 0) ancm)
+    ((fx= (byte id i) 46)
+     (let* ((anc (sub id 0 i)) (s (get-or ancm anc (map))))
+       (xcb-anc-add-i (put ancm anc (put s id t)) id (fx- i 1))))
+    (t (xcb-anc-add-i ancm id (fx- i 1)))))
+
+(def- xcb-anc-add ((ancm xct-amap) (id str)) -> xct-amap (xcb-anc-add-i ancm id (fx- (len id) 1)))
+
+;; Remove `id` from every dot-separated ancestor entry in `ancm` (`O(depth)`).
+(def- xcb-anc-del-i ((ancm xct-amap) (id str) (i i64)) -> xct-amap
+  (cond
+    ((fx<= i 0) ancm)
+    ((fx= (byte id i) 46)
+     (let* ((anc (sub id 0 i)) (s (get ancm anc)))
+       (xcb-anc-del-i
+         (if (and (mapp s) (has s id))
+           (let ((s2 (del s id))) (if (fx= (map-len s2) 0) (del ancm anc) (put ancm anc s2)))
+           ancm)
+         id (fx- i 1))))
+    (t (xcb-anc-del-i ancm id (fx- i 1)))))
+
+(def- xcb-anc-del ((ancm xct-amap) (id str)) -> xct-amap (xcb-anc-del-i ancm id (fx- (len id) 1)))
+
+;; Rebuild `u-anc` strictly from the live keys of `u-af`.
+(def- xcb-anc-from-u ((u-af xct-amap)) -> xct-amap
+  (map-fold (lambda ((acc xct-amap) (id str) _bm) -> xct-amap (xcb-anc-add acc id)) (map) u-af))
+
+;; Store `af` (or nil to remove) into `st[0]["alfld"]`.
+(def- xcb-st-set-af (st af)
+  (vec
+    (cond
+      ((vecp af) (put (at st 0) "alfld" af))
+      ((has (at st 0) "alfld") (del (at st 0) "alfld"))
+      (t (at st 0)))
+    (at st 1)
+    (at st 2)
+    (at st 3)))
+
+;; Attach path-tracked `st[0]["alfld"]` to `c` as `"balfld"` when present (O(1) when absent).
+(def xcb-with-alfld ((c xai-cfg-map) st) -> xai-cfg-map
+  (let ((af (get (at st 0) "alfld"))) (if (vecp af) (put c "balfld" af) c)))
+
+;; Drop path-tracked `st[0]["alfld"]` (used after unknown/mutating stores or runtime calls; O(1) when absent).
+(def xcb-drop-alfld (st)
+  (if (has (at st 0) "alfld") (vec (del (at st 0) "alfld") (at st 1) (at st 2) (at st 3)) st))
+
+;; Drop outer region buckets `ids` from `st[0]["alfld"]` in O(|ids|), dropping `u-af` in O(1) if any id may alias `c["uniq"]`.
+(def xcb-alfld-drop-ids ((c xai-cfg-map) st (ids xai-str-list))
+  (let ((af (get (at st 0) "alfld")))
+    (if (not (vecp af))
+      st
+      (let* ((al0 (at af 0))
+             (may-u (xav-list-any-p (lambda ((id str)) -> bool (xcb-may-alias-uniq-p c id)) ids))
+             (u1 (if may-u (map) (at af 1)))
+             (anc1 (if may-u (map) (at af 2)))
+             (al1 (xav-list-fold (lambda ((m xct-amap) (id str)) -> xct-amap (if (has m id) (del m id) m)) al0 ids)))
+        (xcb-st-set-af st (xcb-af-mk al1 u1 anc1))))))
+
+;; Update partitioned `st[0]["alfld"]` (`#(al-af u-af u-anc)`) on a Level B store through `ids` at `(objrel, w)` of `v`.
+;; Strong updates apply ONLY to concrete singletons (`xcb-uniq-fld-id-p`); stores matching `xcb-may-alias-uniq-p`
+;; discard all other `u-af` entry-struct buckets in strictly O(1) (zero scan of declared `c["uniq"]`).
+(def xcb-alfld-store ((c xai-cfg-map) st (ids xai-str-list) objrel (w i64) v)
+  (let* ((af (get (at st 0) "alfld"))
+         (has-af (vecp af))
+         (al0 (if has-af (at af 0) (map)))
+         (u0 (if has-af (at af 1) (map)))
+         (anc0 (if has-af (at af 2) (map))))
+    (cond
+      ((and (xct-fld-word-p objrel w) (fx= (xav-list-len ids) 1))
+       (let* ((id (car ids))
+              (is-al (xcb-alsz-id-p c id))
+              (may-u (xcb-may-alias-uniq-p c id)))
+         (cond
+           (is-al
+            (cond
+              ((and (xcb-uniq-fld-id-p c id) (xcb-has-al-p v))
+               (let* ((bm0 (get al0 id))
+                      (bm1 (put (if (mapp bm0) bm0 (map)) objrel v)))
+                 (xcb-st-set-af st (xcb-af-mk (put al0 id bm1) u0 anc0))))
+              ((has al0 id)
+               (let* ((bm0 (get al0 id))
+                      (bm1 (if (and (mapp bm0) (has bm0 objrel)) (del bm0 objrel) bm0))
+                      (al1 (if (fx= (map-len bm1) 0) (del al0 id) (put al0 id bm1))))
+                 (xcb-st-set-af st (xcb-af-mk al1 u0 anc0))))
+              (t st)))
+           ((not may-u) st)
+           ((and (xcb-uniq-fld-id-p c id) (xcb-has-al-p v))
+            (let* ((bm0 (get u0 id))
+                   (bm1 (put (if (mapp bm0) bm0 (map)) objrel v)))
+              (xcb-st-set-af st (xcb-af-mk al0 (put (map) id bm1) (xcb-anc-add (map) id)))))
+           ((not has-af) st)
+           ((has u0 id)
+            (let* ((bm0 (get u0 id))
+                   (bm1 (if (and (mapp bm0) (has bm0 objrel)) (del bm0 objrel) bm0)))
+              (if (fx= (map-len bm1) 0)
+                (xcb-st-set-af st (xcb-af-mk al0 (map) (map)))
+                (xcb-st-set-af st (xcb-af-mk al0 (put (map) id bm1) (xcb-anc-add (map) id))))))
+           ((fx= (map-len u0) 0) st)
+           (t (xcb-st-set-af st (xcb-af-mk al0 (map) (map)))))))
+      ((not has-af) st)
+      ((xav-list-any-p (lambda ((id str)) -> bool (equal id "unk")) ids) (xcb-drop-alfld st))
+      (t (xcb-alfld-drop-ids c st ids)))))
+
+;; Exact path-tracked `alfld` lookup for aligned 8-byte load through concrete singletons `ids` at `(objrel, w)` (O(|ids|)).
+(def xcb-alfld-load ((c xai-cfg-map) (af vec) (ids xai-str-list) objrel (w i64))
+  (let ((al0 (at af 0)) (u0 (at af 1)))
+    (if (and (xct-fld-word-p objrel w) (not (null ids))
+             (xav-list-all-p (lambda ((id str)) -> bool
+                               (and (xcb-uniq-fld-id-p c id)
+                                    (let ((bm (if (has al0 id) (get al0 id) (get u0 id))))
+                                      (and (mapp bm) (has bm objrel)))))
+                             ids))
+      (xav-list-fold (lambda (acc (id str))
+                       (xct-join acc (get (if (has al0 id) (get al0 id) (get u0 id)) objrel)))
+                     nil ids)
+      nil)))
+
+;; Intersect two 2-level bucket maps pointwise.
+(def- xcb-af-inter-map ((a xct-amap) (b xct-amap)) -> xct-amap
+  (if (or (fx= (map-len a) 0) (fx= (map-len b) 0))
+    (map)
+    (map-fold (lambda ((om xct-amap) (id str) bma) -> xct-amap
+                (if (not (has b id))
+                  om
+                  (let* ((bmb (get b id))
+                         (ib (map-fold (lambda ((im xct-amap) off va) -> xct-amap
+                                         (if (has bmb off) (put im off (xct-join va (get bmb off))) im))
+                                       (map) bma)))
+                    (if (fx= (map-len ib) 0) om (put om id ib)))))
+              (map) a)))
+
+;; Intersect two partitioned `"alfld"` vectors at a CFG join (`acc` receives `"alfld"` only when non-empty).
+(def xcb-join-alfld-put ((acc xct-amap) a b) -> xct-amap
+  (if (not (and (vecp a) (vecp b)))
+    acc
+    (let* ((al (xcb-af-inter-map (at a 0) (at b 0)))
+           (u (xcb-af-inter-map (at a 1) (at b 1)))
+           (j (xcb-af-mk al u (xcb-anc-from-u u))))
+      (if (vecp j) (put acc "alfld" j) acc))))
+
+;; Exact structural equality of two 2-level bucket maps.
+(def- xcb-af-map-eq-p ((a xct-amap) (b xct-amap)) -> bool
+  (cond
+    ((eq a b) t)
+    ((not (fx= (map-len a) (map-len b))) nil)
+    (t (map-fold (lambda ((ok bool) (id str) bma) -> bool (and ok (has b id) (xcb-map-eq-p bma (get b id)))) t a))))
+
+;; Exact structural equality of two partitioned `"alfld"` vectors (`u-anc` is uniquely determined by `u-af`).
+(def xcb-alfld-eq-p (a b) -> bool
+  (cond
+    ((eq a b) t)
+    ((not (and (vecp a) (vecp b))) nil)
+    (t (and (xcb-af-map-eq-p (at a 0) (at b 0)) (xcb-af-map-eq-p (at a 1) (at b 1))))))
+
+;; Pointwise `po` widening over a 2-level bucket map.
+(def- xcb-af-widen-map ((oa xct-amap) (na xct-amap)) -> xct-amap
+  (map-fold (lambda ((acc xct-amap) (id str) nb) -> xct-amap
+              (if (has oa id) (put acc id (xcb-widen-po-map (get oa id) nb)) acc))
+            na na))
+
+;; Pointwise `po` widening over partitioned `"alfld"` vectors on repeated loop-header merges.
+(def xcb-alfld-widen-po ((oa vec) (na vec)) -> vec
+  (vec (xcb-af-widen-map (at oa 0) (at na 0)) (xcb-af-widen-map (at oa 1) (at na 1)) (at na 2)))
+
+;; Apply `xcb-dangle-map` over every region bucket of partitioned `"alfld"`.
+(def xcb-alfld-dangle ((af vec) (ids xai-str-list)) -> vec
+  (vec (map-fold (lambda ((acc xct-amap) (id str) bm) -> xct-amap (put acc id (xcb-dangle-map bm ids))) (map) (at af 0))
+       (map-fold (lambda ((acc xct-amap) (id str) bm) -> xct-amap (put acc id (xcb-dangle-map bm ids))) (map) (at af 1))
+       (at af 2)))
+
+;; Deterministic serialization of a 2-level bucket map for `xcb-memo-key`.
+(def- xcb-alfld-ser-push ((ks list) (af xct-amap) (sb !strbuf)) -> str
+  (if (null ks)
+    (strbuf-to-str sb)
+    (let* ((k (car ks))
+           (v (xcb-ser-map (get af k))))
+      (xcb-alfld-ser-push (cdr ks) af
+        (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! sb 32) (str k)) 58) v)))))
+
+(def xcb-alfld-ser ((af vec)) -> str
+  (let ((al0 (at af 0)) (u0 (at af 1)))
+    (cat "{" (xcb-alfld-ser-push (map-keys al0) al0 (strbuf-new (fx* 32 (map-len al0))))
+         "|" (xcb-alfld-ser-push (map-keys u0) u0 (strbuf-new (fx* 32 (map-len u0)))) "}")))
+
+;; Filter one inner `"alfld"` bucket `bm`, dropping entries whose value references a released `al:` matching `(pfx, plen, sp)`.
+(def- xcb-alfld-bucket-drop-rel ((bm xct-amap) (pfx str) (plen i64) sp)
+  (let ((bm2 (map-fold (lambda ((acc xct-amap) off v) -> xct-amap
+                         (let* ((rs (if (null v) nil (xct-rs v)))
+                                (vrel (and (mapp rs)
+                                           (map-fold (lambda ((hit bool) (id str) _x) -> bool
+                                                       (or hit (xcb-al-key-rel-p id pfx plen sp)))
+                                                     nil rs))))
+                           (if vrel acc (put acc off v))))
+                       (map) bm)))
+    (if (fx= (map-len bm2) 0) nil bm2)))
+
+;; Filter one 2-level bucket map for released `al:` keys/values.
+(def- xcb-af-map-drop-rel ((m xct-amap) (pfx str) (plen i64) sp) -> xct-amap
+  (if (fx= (map-len m) 0)
+    (map)
+    (map-fold (lambda ((acc xct-amap) (id str) bm) -> xct-amap
+                (if (xcb-al-key-rel-p id pfx plen sp)
+                  acc
+                  (let ((bm2 (xcb-alfld-bucket-drop-rel bm pfx plen sp)))
+                    (if (mapp bm2) (put acc id bm2) acc))))
+              (map) m)))
+
+;; Drop every partitioned `"alfld"` bucket or entry whose key or value references a released `al:` matching `(pfx, plen, sp)`.
+(def- xcb-alfld-drop-rel ((af vec) (pfx str) (plen i64) sp)
+  (let ((al1 (xcb-af-map-drop-rel (at af 0) pfx plen sp))
+        (u1 (xcb-af-map-drop-rel (at af 1) pfx plen sp)))
+    (xcb-af-mk al1 u1 (xcb-anc-from-u u1))))
+
+;; Add `id` to per-function summary set `c[field][fn]` (prepending to `c["fn-sum-log"][fn]` and bumping `"fn-sum-rev"` & `"sver"`
+;; only on first insertion -> strictly O(1) steady state and strictly O(K) linear delta propagation).
+(def xcb-fn-set-add ((c xai-cfg-map) (field str) (fn str) (id str)) -> xai-cfg-map
+  (let* ((fm (get-or c field (map)))
+         (s (get-or fm fn (map))))
+    (if (has s id)
+      c
+      (let ((rm (get-or c "fn-sum-rev" (map)))
+            (lm (get-or c "fn-sum-log" (map))))
+        (put (put (put (put c field (put fm fn (put s id t)))
+                       "fn-sum-rev" (put rm fn (fx+ (get-or rm fn 0) 1)))
+                  "fn-sum-log" (put lm fn (cons (cons field id) (get lm fn))))
+             "sver" (fx+ (get-or c "sver" 0) 1))))))
+
+;; Apply the newest `rem` entries of `callee`'s append-only delta log `log` into `caller` (`O(rem)`).
+(def- xcb-prop-log ((c xai-cfg-map) (caller str) (log list) (rem i64)) -> xai-cfg-map
+  (if (or (fx<= rem 0) (null log))
+    c
+    (let ((e (car log)))
+      (xcb-prop-log (xcb-fn-set-add c (car e) caller (cdr e)) caller (cdr log) (fx- rem 1)))))
+
+;; Propagate ONLY the `srev - prev` newly added summary facts from `callee` into `caller` -> O(1) unchanged, O(K) total for K facts.
+(def xcb-prop-fn-sums ((c xai-cfg-map) (caller str) (callee str)) -> xai-cfg-map
+  (if (equal caller callee)
+    c
+    (let ((srev (get-or (get-or c "fn-sum-rev" (map)) callee 0)))
+      (if (fx= srev 0)
+        c
+        (let* ((pm (get-or c "fn-prop-rev" (map)))
+               (pk (cat caller "\t" callee))
+               (prev (get-or pm pk 0)))
+          (if (fx>= prev srev)
+            c
+            (let* ((log (get (get-or c "fn-sum-log" (map)) callee))
+                   (c1 (xcb-prop-log c caller log (fx- srev prev))))
+              (put c1 "fn-prop-rev" (put (get-or c1 "fn-prop-rev" (map)) pk srev)))))))))
+
+;; Record wildcard `"*"` in `c["fn-wmod"][cur-fn]` for `unk` or mutating runtime writes (O(1) once set).
+(def xcb-note-wmod-all ((c xai-cfg-map)) -> xai-cfg-map
+  (let ((fn (get c "fn"))) (if (stringp fn) (xcb-fn-set-add c "fn-wmod" fn "*") c)))
+
+;; Record concrete-singleton region ids from `ids` in `c[field][cur-fn]` (`"fn-runiq"` or `"fn-wmod"`; writes to any
+;; region matching `xcb-may-alias-uniq-p` also record `"!u"` so callers discard may-alias `u-af` entry buckets in O(1)).
+(def xcb-note-uniq-ids ((c xai-cfg-map) (field str) (ids xai-str-list)) -> xai-cfg-map
+  (let ((fn (get c "fn")))
+    (if (not (stringp fn))
+      c
+      (xav-list-fold (lambda ((acc xai-cfg-map) (id str)) -> xai-cfg-map
+                       (cond
+                         ((and (equal field "fn-wmod") (equal id "unk")) (xcb-fn-set-add acc field fn "*"))
+                         ((equal field "fn-wmod")
+                          (let ((a1 (if (xcb-uniq-fld-id-p acc id) (xcb-fn-set-add acc field fn id) acc)))
+                            (if (xcb-may-alias-uniq-p a1 id) (xcb-fn-set-add a1 field fn "!u") a1)))
+                         ((xcb-uniq-fld-id-p acc id) (xcb-fn-set-add acc field fn id))
+                         (t acc)))
+                     c ids))))
+
+;; Record concrete-singleton region ids reachable from runtime helper argument list `args` into `c["fn-runiq"][cur-fn]`.
+(def xcb-note-arg-runiq ((c xai-cfg-map) (args list)) -> xai-cfg-map
+  (let ((fn (get c "fn")))
+    (if (not (stringp fn))
+      c
+      (xav-list-fold (lambda ((acc xai-cfg-map) v) -> xai-cfg-map
+                       (let ((rs (if (null v) nil (xct-rs v))))
+                         (if (not (mapp rs))
+                           acc
+                           (map-fold (lambda ((a2 xai-cfg-map) (id str) _x) -> xai-cfg-map
+                                       (if (xcb-uniq-fld-id-p a2 id) (xcb-fn-set-add a2 "fn-runiq" fn id) a2))
+                                     acc rs))))
+                     c args))))
+
+;; Symmetric direct-global store funnel (`mov-ripr` / `adr-str-x`): passes exact zero offset `0` so `(keep sec-p)`
+;; advances for `rawbuf`/`uniq` aliasing without falsely marking distinct named ELF symbols clobbered, records
+;; `"fn-wmod"`, and drops invalidated `u-af` buckets.
+(def xcb-glob-store ((c xai-cfg-map) st lbl v)
+  (let* ((ids (list (cat "g:" (str lbl))))
+         (c1 (xct-rg-write-loop-w c ids 0 8 (xct-store-taint c v) nil))
+         (c2 (xcb-note-uniq-ids c1 "fn-wmod" ids)))
+    (values c2 (xcb-alfld-drop-ids c2 st ids))))
+
+;; Push live bucket `id` and any unexpanded live `u-anc` descendants under `id` onto `(cons q aseen)`.
+;; Each ancestor `id` expands `canc[id]` at most once across the projection (preventing O(R * K) duplicate queue entries).
+(def- xcb-proj-seed-id ((qa pair) (cal xct-amap) (cu xct-amap) (canc xct-amap) (id str)) -> pair
+  (let* ((q0 (car qa))
+         (as0 (cdr qa))
+         (q1 (if (or (has cal id) (has cu id)) (cons id q0) q0)))
+    (if (has as0 id)
+      (cons q1 as0)
+      (let* ((as1 (put as0 id t))
+             (kids (get canc id)))
+        (if (not (mapp kids))
+          (cons q1 as1)
+          (cons (map-fold (lambda ((acc list) (kid str) _v) -> list (cons kid acc)) q1 kids) as1))))))
+
+;; Output-sensitive worklist transitive closure projecting reachable live buckets from `caller-af = #(cal cu canc)`
+;; (handles nested entry structs via `canc` AND arbitrary transitive `l.alloca -> l.alloca` borrow chains on Round 1).
+(def- xcb-proj-closure ((q list) (seen xct-amap) (aseen xct-amap) (sal xct-amap) (su xct-amap) (sanc xct-amap)
+                        (cal xct-amap) (cu xct-amap) (canc xct-amap) (cpfx str) (plen i64) (has-al bool))
+  (if (null q)
+    (xcb-af-mk sal su sanc)
+    (let ((id (car q)) (qt (cdr q)))
+      (if (has seen id)
+        (xcb-proj-closure qt seen aseen sal su sanc cal cu canc cpfx plen has-al)
+        (let* ((seen1 (put seen id t))
+               (in-al (has cal id))
+               (bm0 (if in-al (get cal id) (get cu id)))
+               (bm (cond
+                     ((not (mapp bm0)) nil)
+                     ((not has-al) bm0)
+                     ((xcb-al-key-rel-p id cpfx plen nil) nil)
+                     (t (xcb-alfld-bucket-drop-rel bm0 cpfx plen nil)))))
+          (if (not (mapp bm))
+            (xcb-proj-closure qt seen1 aseen sal su sanc cal cu canc cpfx plen has-al)
+            (let* ((sal1 (if in-al (put sal id bm) sal))
+                   (su1 (if in-al su (put su id bm)))
+                   (sanc1 (if in-al sanc (xcb-anc-add sanc id)))
+                   (qa2 (map-fold (lambda ((qa0 pair) _off v) -> pair
+                                    (let ((rs (if (null v) nil (xct-rs v))))
+                                      (if (not (mapp rs))
+                                        qa0
+                                        (map-fold (lambda ((qa1 pair) (rid str) _x) -> pair
+                                                    (xcb-proj-seed-id qa1 cal cu canc rid))
+                                                  qa0 rs))))
+                                  (cons qt aseen) bm)))
+              (xcb-proj-closure (car qa2) seen1 (cdr qa2) sal1 su1 sanc1 cal cu canc cpfx plen has-al))))))))
+
+;; Initialize fresh callee `regs` on `xcb-user-call` entry: fresh frame-local `"alrel"`, projecting ONLY the transitive
+;; closure of live `caller-af` buckets reachable from `arg-ids(akeys) U live-u-anc(arg-ids) U c["fn-runiq"][lbl]`
+;; in `O(min(|fn-runiq[lbl]|, |cal| + |cu|) + |arg-ids| + sum_{b in reachable} (|b| + |slots(b)| + |refs(b)|))`.
+(def xcb-callee-init-regs ((c xai-cfg-map) (regs xct-amap) caller-af (akeys list) (lbl str) (cpfx str) (has-al bool)) -> xct-amap
+  (let ((r0 (put regs "alrel" (xcb-sbfree0))))
+    (if (not (vecp caller-af))
+      r0
+      (let* ((cal (at caller-af 0))
+             (cu (at caller-af 1))
+             (canc (at caller-af 2))
+             (qa1 (xav-list-fold
+                    (lambda ((acc pair) k) -> pair
+                      (let* ((av (get regs k))
+                             (rs (if (null av) nil (xct-rs av))))
+                        (if (not (mapp rs))
+                          acc
+                          (map-fold (lambda ((qa2 pair) (id str) _x) -> pair
+                                      (xcb-proj-seed-id qa2 cal cu canc id))
+                                    acc rs))))
+                    (cons nil (map)) akeys))
+             (q1 (car qa1))
+             (as1 (cdr qa1))
+             (rm (get (get-or c "fn-runiq" (map)) lbl))
+             (q2 (cond
+                   ((not (mapp rm)) q1)
+                   ((fx<= (map-len rm) (fx+ (map-len cal) (map-len cu)))
+                    (map-fold (lambda ((q3 list) (id str) _v) -> list
+                                (if (or (has cal id) (has cu id)) (cons id q3) q3))
+                              q1 rm))
+                   (t
+                    (let ((q1a (map-fold (lambda ((q3 list) (id str) _v) -> list
+                                           (if (has rm id) (cons id q3) q3))
+                                         q1 cal)))
+                      (map-fold (lambda ((q3 list) (id str) _v) -> list
+                                  (if (has rm id) (cons id q3) q3))
+                                q1a cu))))))
+        (if (null q2)
+          r0
+          (let ((sub (xcb-proj-closure q2 (map) as1 (map) (map) (map) cal cu canc cpfx (len cpfx) has-al)))
+            (if (vecp sub) (put r0 "alfld" sub) r0)))))))
+
+;; Merge callee's `"alfld"` changes back into caller's saved `caller-af` using `c["fn-wmod"][lbl]` (discarding `u-af`
+;; in O(1) on `"!u"`), restoring caller frame-local `"lr-slot"`, `"alwm"`, and `"alrel"` in O(1 + |fn-wmod[lbl]|).
+(def xcb-restore-caller-meta ((c xai-cfg-map) (back0 xct-amap) st (lbl str) (tail-p bool)) -> xct-amap
+  (let* ((caller-af (get (at st 0) "alfld"))
+         (ex-af (get back0 "alfld"))
+         (wm (get (get-or c "fn-wmod" (map)) lbl))
+         (merged-af
+           (cond
+             ((and (mapp wm) (has wm "*")) nil)
+             ((not (and (mapp wm) (fx> (map-len wm) 0))) (if (vecp caller-af) caller-af nil))
+             (t
+              (let* ((cal (if (vecp caller-af) (at caller-af 0) (map)))
+                     (drop-u (has wm "!u"))
+                     (cu (if (or drop-u (not (vecp caller-af))) (map) (at caller-af 1)))
+                     (canc (if (or drop-u (not (vecp caller-af))) (map) (at caller-af 2)))
+                     (ex-al (if (vecp ex-af) (at ex-af 0) (map)))
+                     (ex-u (if (vecp ex-af) (at ex-af 1) (map)))
+                     (res
+                       (map-fold
+                         (lambda ((acc vec) (id str) _v) -> vec
+                           (cond
+                             ((equal id "!u") acc)
+                             ((xcb-alsz-id-p c id)
+                              (let ((a0 (at acc 0)))
+                                (cond
+                                  ((has ex-al id) (vec (put a0 id (get ex-al id)) (at acc 1) (at acc 2)))
+                                  ((has a0 id) (vec (del a0 id) (at acc 1) (at acc 2)))
+                                  (t acc))))
+                             (t
+                              (let ((u0 (at acc 1)) (an0 (at acc 2)))
+                                (cond
+                                  ((has ex-u id) (vec (at acc 0) (put u0 id (get ex-u id)) (xcb-anc-add an0 id)))
+                                  ((has u0 id) (vec (at acc 0) (del u0 id) (xcb-anc-del an0 id)))
+                                  (t acc))))))
+                         (vec cal cu canc)
+                         wm)))
+                (xcb-af-mk (at res 0) (at res 1) (at res 2))))))
+         (b0a (if (vecp merged-af) (put back0 "alfld" merged-af) (del back0 "alfld")))
+         (uk (xcb-ukill-join (get (at st 0) "ukill") (get back0 "ukill")))
+         (b0 (if (null uk) (del b0a "ukill") (put b0a "ukill" uk))))
+    (if tail-p
+      (put b0 "alrel" (xcb-sbfree0))
+      (let* ((clr-sl (get (at st 0) "lr-slot"))
+             (b1 (if (null clr-sl) b0 (put b0 "lr-slot" clr-sl)))
+             (clr-wm (get (at st 0) "alwm"))
+             (b2 (if (null clr-wm) b1 (put b1 "alwm" clr-wm))))
+        (put b2 "alrel" (get-or (at st 0) "alrel" (xcb-sbfree0)))))))
+
+;; True when `id` is a retired `dead:al:...` alias, in flow-sensitive `alrel`, or a frame `l.alloca` released by `cur-sp`.
+(def xcb-al-released-p ((c xai-cfg-map) (id str) cur-sp alrel) -> bool
+  (or (xav-str-starts-with-p id "dead:al:")
+      (and (mapp alrel) (has alrel id))
+      (let ((alown (get c "alown")) (albase (get c "albase")))
+        (and (not (null alown)) (not (null albase)) (equal (get alown id) (get c "fn"))
+             (let ((base (get albase id))) (and (numberp base) (or (not (numberp cur-sp)) (fx> cur-sp base))))))))
+
+;; Parse a signed decimal integer in `s` from index `i` up to `':'` (58) or end `n`; returns `i64` or `nil`.
+(def- xcb-parse-al-off ((s str) (i i64) (n i64) (neg bool) (acc i64) (got bool))
+  (cond
+    ((or (fx>= i n) (fx= (byte s i) 58)) (if got (if neg (fx- 0 acc) acc) nil))
+    ((and (not got) (not neg) (fx= (byte s i) 45)) (xcb-parse-al-off s (fx+ i 1) n t 0 nil))
+    (t (let ((b (byte s i)))
+         (if (and (fx>= b 48) (fx<= b 57))
+           (xcb-parse-al-off s (fx+ i 1) n neg (fx+ (fx* acc 10) (fx- b 48)) t)
+           nil)))))
+
+;; True when `al:` key `k` starts with `pfx` (length `plen`) and is released (`sp` is nil or `sp > eff`).
+(def- xcb-al-key-rel-p ((k str) (pfx str) (plen i64) sp) -> bool
+  (and (xav-str-starts-with-p k pfx)
+       (or (null sp) (let ((off (xcb-parse-al-off k plen (len k) nil 0 nil))) (and (numberp off) (fx> sp off))))))
+
+;; Single-pass O(D) filter dropping released `al:` keys from a `"di"`/`"diz"` map (preserving `'bot`/non-maps).
+(def- xcb-di-drop-rel (m (pfx str) (plen i64) sp)
+  (if (not (mapp m)) m
+    (map-fold (lambda ((acc xct-amap) (k str) v) -> xct-amap
+                (if (xcb-al-key-rel-p k pfx plen sp) acc (put acc k v)))
+              (map) m)))
+
+;; Retire any released `al:` region ids in abstract value `v` to `"dead:al:..."` (clearing `po`) so dangling aliases fail closed.
+(def- xcb-retire-av (v (pfx str) (plen i64) sp)
+  (let ((rs (if (null v) nil (xct-rs v))))
+    (if (not (mapp rs)) v
+      (let* ((chg (map-fold (lambda ((hit bool) (id str) _x) -> bool (or hit (xcb-al-key-rel-p id pfx plen sp))) nil rs)))
+        (if (not chg) v
+          (let ((nrs (map-fold (lambda ((acc xct-amap) (id str) x) -> xct-amap
+                                 (put acc (if (xcb-al-key-rel-p id pfx plen sp) (cat "dead:" id) id) x))
+                               (map) rs)))
+            (xct-with-po (xct-with-rs v nrs (xct-so v)) nil)))))))
+
+;; Single-pass O(D+R) retirement of released `al:` definite-init facts, `"alfld"` entries, and register/TCB/slot aliases.
+(def xcb-retire-al-map ((m xct-amap) (pfx str) sp) -> xct-amap
+  (let ((plen (len pfx)))
+    (map-fold (lambda ((acc xct-amap) k v) -> xct-amap
+                (cond
+                  ((or (equal k "di") (equal k "diz")) (put acc k (xcb-di-drop-rel v pfx plen sp)))
+                  ((equal k "alfld") (let ((nv (if (vecp v) (xcb-alfld-drop-rel v pfx plen sp) nil))) (if (vecp nv) (put acc k nv) acc)))
+                  ((or (numberp k) (and (stringp k) (xav-str-starts-with-p k "tc") (not (equal k "tcself"))))
+                   (put acc k (xcb-retire-av v pfx plen sp)))
+                  (t (put acc k v))))
+              (map) m)))
+
+;; Single-pass retirement of released `al:` keys inside block-local `"diz:<vn>"` conditional snapshots in `st[3]`.
+(def- xcb-retire-loc-diz ((loc xct-amap) (pfx str) (plen i64) sp) -> xct-amap
+  (if (fx= (map-len loc) 0)
+    loc
+    (map-fold (lambda ((acc xct-amap) k v) -> xct-amap
+                (if (and (stringp k) (xav-str-starts-with-p k "diz:") (mapp v))
+                  (put acc k (xcb-di-drop-rel v pfx plen sp))
+                  (put acc k v)))
+              (map) loc)))
+
+;; Advance retired-prefix index `i` from `alwm` across `alvec[i..n)` while `(or (null sp) (fx< base sp))`,
+;; inserting each newly retired `al:<fn>@<base>` into `rs`; returns `(cons k2 nrs)` with `k2 > i`.
+(def- xcb-alrel-adv-loop (alvec (i i64) (n i64) (pfx str) sp (rs xct-amap))
+  (if (fx>= i n)
+    (cons i rs)
+    (let ((base (car (at alvec i))))
+      (if (and (numberp sp) (fx>= base sp))
+        (cons i rs)
+        (xcb-alrel-adv-loop alvec (fx+ i 1) n pfx sp (put rs (cat pfx (str base)) t))))))
+
+;; Retire released `l.alloca` definite-init facts, `"diz:<vn>"` snapshots, `"alfld"` entries, and aliases on stack shrink
+;; or nil `sp`, advancing flow-sensitive retired-prefix watermark `st[0]["alwm"]` and frame-local `st[0]["alrel"]`.
+;; O(1) whenever `alvec` is empty, all `A` bases are retired (`k >= n`), or `sp <= alvec[k].base`;
+;; along any single state path each of the `A` bases advances `k` at most once -> O(S + A*(D+R)) per path across `S` shrinks.
+(def xcb-drop-al-di-below ((c xai-cfg-map) st _old-sp sp)
+  (let ((av (get c "alvec")))
+    (if (or (null av) (fx= (vec-len av) 0))
+      st
+      (let* ((n (vec-len av))
+             (k0 (get-or (at st 0) "alwm" 0))
+             (k (if (numberp k0) k0 0)))
+        (if (or (fx>= k n) (and (numberp sp) (fx<= sp (car (at av k)))))
+          st
+          (let* ((pfx (cat "al:" (get c "fn") "@"))
+                 (plen (len pfx))
+                 (res (xcb-alrel-adv-loop av k n pfx sp (xcb-al-rel st)))
+                 (rm0 (put (put (at st 0) "alwm" (car res)) "alrel" (xct-mk nil 0 0 nil nil (cdr res) nil))))
+            (vec (xcb-retire-al-map rm0 pfx sp)
+                 (at st 1)
+                 (xcb-retire-al-map (at st 2) pfx sp)
+                 (xcb-retire-loc-diz (at st 3) pfx plen sp))))))))
+
+;; O(log A) binary search over pre-sorted `alvec` for active `l.alloca` `(base . sz)` containing `eff` (`cur-sp <= base <= eff < base+sz`).
+(def xcb-find-alloca-bs (alvec (lo i64) (hi i64) (eff i64) (cur-sp i64))
+  (if (fx> lo hi)
+    nil
+    (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1)))
+           (e (at alvec mid))
+           (base (car e))
+           (sz (cdr e)))
+      (cond
+        ((fx< eff base) (xcb-find-alloca-bs alvec lo (fx- mid 1) eff cur-sp))
+        ((fx>= eff (fx+ base sz)) (xcb-find-alloca-bs alvec (fx+ mid 1) hi eff cur-sp))
+        ((fx<= cur-sp base) e)
+        (t nil)))))
+
+;; Level A entry point using pre-indexed `(fns, names, aidx, rec-fns, dk)` from `xcb-prep-dump` (O(1) name lookup).
+(def xct-check-air-pre ((fns xai-cfg-map) (names list) aidx (rec-fns xct-amap) (dk xai-cfg-map) want0 (idxs list) (ovr xct-amap) (declass list) (rt-mode bool))
+  (let ((exact-p (pairp want0))
+        (want (if (pairp want0) (cdr want0) want0)))
+    (bind (name rerr) (xct-resolve-name-idx fns names aidx want exact-p)
+      (if (null name)
+        (values nil rerr nil nil)
+        (let* ((f (get fns name))
+               (kinds (reverse (xav-list-fold (lambda ((acc list) p) -> list (cons (xct-param-kind p) acc)) nil (nth 2 f))))
+               (arity (xav-list-len kinds))
+               (bad (xav-list-any-p (lambda (i) -> bool (or (fx< i 0) (fx>= i arity))) idxs))
+               (serr (xct-span-bind-err name kinds idxs ovr))
+               (kerr (if (or bad (not (null serr))) nil (xct-spec-compat-err name f ovr))))
+          (cond
+            (bad (values nil (cat name ": secret parameter index out of range (arity " (str arity) ")") nil name))
+            ((not (null serr)) (values nil serr nil name))
+            ((not (null kerr)) (values nil kerr nil name))
+            (t
+             (bind (c0 avs) (xct-entry-args-loop (put (put (put (put (put (xct-new-ctx declass) "rt-mode" rt-mode) "fns" fns) "dk" dk) "pfs" (map))
+                                                      "rec-fns" rec-fns)
+                                                 kinds 0 idxs ovr nil)
+               (let ((viols (reverse (get (xct-rounds c0 name avs 0) "viol"))))
+                 (values (null viols) (if (null viols) "OK" (car viols)) viols name))))))))))
+
+;; Level A entry point with explicit `rt-mode` (opt-in privileged runtime checking): check function want0 (`str` or
+;; `(exact . str)`) of AIR-L module lmod; returns `(values ok-p message violations resolved-name)`.
+(def xct-check-air-opts (lmod want0 (idxs list) (ovr xct-amap) (declass list) (rt-mode bool))
+  (bind (ok fns names err) (xct-index-funcs (if (pairp lmod) (cdr lmod) nil) (map) nil)
+    (if (null ok)
+      (values nil err nil nil)
+      (xct-check-air-pre fns names (xct-build-air-idx names) (xct-precompute-rec-fns fns rt-mode) (xcb-index-data-map lmod) want0 idxs ovr declass rt-mode))))
+
+;; Level A entry point: check function want0 (`str` or `(exact . str)`) of AIR-L module lmod with secret parameter indices idxs.
+;; Returns (values ok-p message violations resolved-name).
+(def xct-check-air (lmod want0 (idxs list) (ovr xct-amap) (declass list))
+  (xct-check-air-opts lmod want0 idxs ovr declass nil))
+
+;; Run every spec against one dump file (`rt-mode` permits privileged runtime AIR/MIR); returns `(pair passed failed)`.
+(def xcb-run-dump-opts ((path str) (specs list) (tag str) (level str) (declass list) (rt-tbls list) (rt-mode bool)) (!io !fs-ro !try)
+  (bind (ok form err) (xcb-read-dump path)
+    (if (null ok)
+      (progn (print (cat "CT-CHECK FAIL [" tag "] " err)) (cons 0 1))
+      (let ((pre (xcb-prep-dump form level rt-mode)))
+        (xav-list-fold (lambda (acc spec)
+                         (bind (okc lines) (xcb-check-pre pre spec tag level declass rt-tbls rt-mode)
+                           (progn (xav-list-fold (lambda (a l) (progn (print l) a)) nil lines)
+                                  (if okc (cons (fx+ (car acc) 1) (cdr acc)) (cons (car acc) (fx+ (cdr acc) 1))))))
+                       (cons 0 0) specs)))))
+
+;; Record uniform boolean `val` for every block name in `path` into memo map `tc` (tail-recursive, O(|path|)).
+(def- xct-guard-trap-memo-fill ((path list) (val bool) (tc xct-amap)) -> xct-amap
+  (if (null path) tc (xct-guard-trap-memo-fill (cdr path) val (put tc (car path) val))))
+
+;; Memoized, 100% tail-recursive trap-block classifier: returns `(values trap-p tc1)`. Every visited empty
+;; `(jump target)` block in `path` is memoized once in `tc`, giving strictly O(|blocks|) total across all guards.
+(def xct-guard-trap-blk-memo ((bmap xai-cfg-map) (bname str) (vis xct-amap) (path list) (tc xct-amap))
+  (cond
+    ((has tc bname)
+     (let ((ok (get tc bname))) (values ok (xct-guard-trap-memo-fill path ok tc))))
+    ((has vis bname) (values nil (xct-guard-trap-memo-fill path nil tc)))
+    (t
+     (let ((b (get bmap bname)))
+       (if (or (null b) (not (pairp (at b 3))))
+         (values nil (xct-guard-trap-memo-fill (cons bname path) nil tc))
+         (let ((top (nth 1 (at b 3)))
+               (tas (nth 2 (at b 3))))
+           (cond
+             ((or (equal top "trap") (equal top "unreachable"))
+              (values t (xct-guard-trap-memo-fill (cons bname path) t tc)))
+             ((and (equal top "jump") (null (at b 2)) (pairp tas))
+              (xct-guard-trap-blk-memo bmap (xct-guard-arm-name (car tas)) (put vis bname t) (cons bname path) tc))
+             (t (values nil (xct-guard-trap-memo-fill (cons bname path) nil tc))))))))))
+
+;; Run every spec against one unprivileged dump file; returns (pair passed failed) report counts.
+(def xcb-run-dump ((path str) (specs list) (tag str) (level str) (declass list) (rt-tbls list)) (!io !fs-ro !try)
+  (xcb-run-dump-opts path specs tag level declass rt-tbls nil))

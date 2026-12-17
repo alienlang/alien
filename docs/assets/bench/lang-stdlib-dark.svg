@@ -23,9 +23,9 @@
   <rect x="16.0" y="210.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
   <rect x="16.0" y="210.0" width="110.0" height="11.0" rx="4" fill="#f59e0b"/>
   <text x="16.0" y="241.0" font-size="14.5" font-weight="600" fill="#94a3b8">OpenSSL 3.5 · 27 ops</text>
-  <text x="370.0" y="241.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">1.54x</text>
+  <text x="370.0" y="241.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">1.56x</text>
   <rect x="16.0" y="248.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="248.0" width="107.1" height="11.0" rx="4" fill="#fb7185"/>
+  <rect x="16.0" y="248.0" width="108.5" height="11.0" rx="4" fill="#fb7185"/>
   <text x="16.0" y="279.0" font-size="14.5" font-weight="600" fill="#94a3b8">Go (1.27) · 141 suites</text>
   <text x="370.0" y="279.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">2.49x</text>
   <rect x="16.0" y="286.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
