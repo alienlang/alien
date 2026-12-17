@@ -1616,6 +1616,86 @@
       (chk area32-ok "r1-area32-simd-swar-opaque-exact-matrix")
       (chk lut1d-ok "r1-lut1d-2x-unroll-parity"))))
 
+;; Checks that lut-apply-plan-vig! rejects an invalid gtab by returning buf untouched.
+(def- check-lut-vig-rejects-gtab ((lplan mlut/LutPlan) (gtab i32-vec) (src u8-vec)) -> bool
+  (let* ((n (u8-vec-len src))
+         ((out !u8-vec) (mlut/lut-apply-plan-vig! lplan gtab
+                          (u8-vec-copy (u8-vec-make n 0) 0 src 0 n) 0 16 4 4 0 4)))
+    (and (fx= (mfilt/vig-gtab-r2-start gtab) -1)
+         (u8-vec-eq-range src 0 out 0 n))))
+
+;; Regression tests sealing R1 Camera G5 audit findings: O(N) narrow tall vignette, O(1) identity skip, and gtab validation.
+(def- test-r1-cam-audit-seals ((errs (list str))) -> (list str)
+  (let* ((lplan-g5 (mlut/lut-plan (mlut/lut-g5-reference-33)))
+         ;; 1) Narrow tall 1x4096, 2x4096, and 3x4096 vignette parity (both standalone and fused) + O(1) vig-row-xi checks.
+         (tall-ok
+          (and (check-vig-case 1 4096 0 4096 4 0 180 64 256 1011)
+               (check-vig-case 1 4096 0 4096 3 1 180 64 256 1012)
+               (check-vig-case 2 4096 0 4096 4 4 180 64 256 1013)
+               (check-vig-case 2 4096 0 4096 3 2 180 64 256 1014)
+               (check-vig-case 3 4096 512 2048 4 0 180 64 256 1015)
+               (check-fused-lut-vig lplan-g5 1 4096 0 4096 0 180 64 256 1016)
+               (check-fused-lut-vig lplan-g5 2 4096 0 4096 4 180 64 256 1017)
+               (check-fused-lut-vig lplan-g5 3 4096 512 1024 0 180 64 256 1018)
+               ;; Direct vig-row-xi boundary checks (including 1x1048576 and d == (w-1)^2 vs d == (w-1)^2 + 1).
+               (fx= (mfilt/vig-row-xi 1 0 500000000000 96) 0)
+               (fx= (mfilt/vig-row-xi 2 0 500000000000 96) 0)
+               (fx= (mfilt/vig-row-xi 4 0 9 96) 1)
+               (fx= (mfilt/vig-row-xi 4 0 10 96) 0)
+               (fx= (mfilt/vig-row-xi 4 0 0 96) 2)
+               (fx= (mfilt/vig-row-xi 4 0 5 257) 0)))
+         ;; 2) Zero-strength / identity vignette O(1) short-circuit (standalone filter-apply-band! & fused lut-apply-plan-vig!).
+         (id-gtab (i32-vec-make 257 256))
+         (id-ok
+          (and (fx= (mfilt/vig-gtab-r2-start id-gtab) 257)
+               (check-vig-case 1 4096 0 4096 4 0 0 96 256 1021)
+               (check-vig-case 4 4096 0 4096 3 4 0 0 256 1022)
+               (check-fused-lut-vig lplan-g5 1 4096 0 4096 0 0 96 256 1023)
+               (check-fused-lut-vig lplan-g5 2 4096 0 4096 4 0 96 256 1024)
+               (check-fused-lut-vig lplan-g5 17 9 1 7 8 0 0 256 1025)
+               (let* ((src (synth-u8 272 1026))
+                      ((o-ref !u8-vec) (mlut/lut-apply-plan! lplan-g5 (u8-vec-copy (u8-vec-make 272 0) 0 src 0 272) 0 68 17 4 4))
+                      ((o-fus !u8-vec) (mlut/lut-apply-plan-vig! lplan-g5 id-gtab
+                                         (u8-vec-copy (u8-vec-make 272 0) 0 src 0 272) 0 68 17 4 0 4)))
+                 (u8-vec-eq-range o-ref 0 o-fus 0 272))))
+         ;; 3) Out-of-range gtab (negative, 257, 300, trailing bad entry after valid <256 entry, bad length) rejected untouched.
+         (gsrc (synth-u8 64 1031))
+         (g-neg0 (i32-vec-set (i32-vec-make 257 256) 0 -5))
+         (g-neg-end (i32-vec-set (i32-vec-set (i32-vec-make 257 256) 0 128) 256 -1))
+         (g-257-0 (i32-vec-set (i32-vec-make 257 256) 0 257))
+         (g-300-mid (i32-vec-set (i32-vec-set (i32-vec-make 257 256) 10 200) 128 300))
+         (g-257-end (i32-vec-set (i32-vec-set (i32-vec-make 257 256) 0 100) 256 257))
+         (g-short (i32-vec-make 256 256))
+         (g-long (i32-vec-make 258 256))
+         (gtab-ok
+          (and (check-lut-vig-rejects-gtab lplan-g5 g-neg0 gsrc)
+               (check-lut-vig-rejects-gtab lplan-g5 g-neg-end gsrc)
+               (check-lut-vig-rejects-gtab lplan-g5 g-257-0 gsrc)
+               (check-lut-vig-rejects-gtab lplan-g5 g-300-mid gsrc)
+               (check-lut-vig-rejects-gtab lplan-g5 g-257-end gsrc)
+               (check-lut-vig-rejects-gtab lplan-g5 g-short gsrc)
+               (check-lut-vig-rejects-gtab lplan-g5 g-long gsrc)
+               ;; Valid boundary gtab (all 0s -> zero RGB, preserved alpha) succeeds cleanly.
+               (let* ((g-zero (i32-vec-make 257 0))
+                      ((oz !u8-vec) (mlut/lut-apply-plan-vig! lplan-g5 g-zero
+                                      (u8-vec-copy (u8-vec-make 64 0) 0 gsrc 0 64) 0 16 4 4 0 4)))
+                 (and (fx= (mfilt/vig-gtab-r2-start g-zero) 0)
+                      (fx= (u8-vec-ref oz 0) 0)
+                      (fx= (u8-vec-ref oz 1) 0)
+                      (fx= (u8-vec-ref oz 2) 0)
+                      (fx= (u8-vec-ref oz 3) (u8-vec-ref gsrc 3))))
+               ;; Exported vig-step-r2 totality guards (OOB r2 or short gtab never trap).
+               (bind ((r0 i64) (_l0 i64) (g0 i64)) (mfilt/vig-step-r2 0 0 0 1 id-gtab)
+                 (and (fx= r0 0) (fx= g0 256)))
+               (bind ((r1 i64) (_l1 i64) (g1 i64)) (mfilt/vig-step-r2 257 0 0 1 id-gtab)
+                 (and (fx= r1 0) (fx= g1 256)))
+               (bind ((r2 i64) (_l2 i64) (g2 i64)) (mfilt/vig-step-r2 10 100 95 10 (i32-vec-make 5 100))
+                 (and (fx= r2 0) (fx= g2 256))))))
+    (->> errs
+      (chk tall-ok "r1-cam-audit-narrow-tall-o-n-vig")
+      (chk id-ok "r1-cam-audit-identity-vig-shortcircuit")
+      (chk gtab-ok "r1-cam-audit-gtab-range-and-step-guards"))))
+
 ;; Main entry point returning MEDIA_W5_CAMERA_OK on success or FAIL list on failure.
 (def main () -> str (!io !fs-ro)
   (let* ((e0 (test-frame-and-premul nil))
@@ -1660,7 +1740,8 @@
          (e10 (test-huge-stride-resize e9))
          (e11 (test-m5-simd-parity e10))
          (e12 (test-r1-cam-opt-parity e11))
-         (errs (test-wide-par e12)))
+         (e13 (test-r1-cam-audit-seals e12))
+         (errs (test-wide-par e13)))
     (if (null errs)
       "MEDIA_W5_CAMERA_OK"
       (cat "FAIL: " (string-join (reverse errs) ", ")))))
