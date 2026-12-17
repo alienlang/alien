@@ -1398,18 +1398,16 @@
                              (and noguard-p (xa-be-x64-fn-has-vol-p blks 0 (xa-air-v-nblks blks))))))
                (if (and noguard-p (not (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "opt-size")))
                  (xa-be-x64-align-backedge-loops (xa-be-x64-tail-merge-mov-tramp (xa-be-x64-strip-dead-push-pop ir-pp)))
-                 ir-pp)))))
-    (xa-dws-x64-finish-fn
-      (let ((ir-fin (xa-be-x64-guard-sink ir-clean (cdr fx-res))))
-        (if (or isr-p leaf-cabi-p) ir-fin
-          (let ((ir-pk (xa-be-x64-pack-nil-runs ir-fin)))
-            (if (xa-air-ra-blocks-have-handler-p blks 0 (xa-air-v-nblks blks))
-              ir-pk
-              (xa-be-x64-rbp-to-rsp-disp8 ir-pk fr)))))
-      dbg-m fn-lbl air-l-fn loc-map vmap fr
-      (not (eq ir-rcs ir-peep))
-      (and (not (xa-be-x64-fr-counted-p fr)) (not (xa-be-x64-fr-frameless-p fr)) (not (eq ir-clean0 ir-dead)))
-      (cdr fx-res))))
+                 ir-pp))))
+         (ir-fin (xa-be-x64-guard-sink ir-clean (cdr fx-res)))
+         (ir-pk (if (or isr-p leaf-cabi-p) ir-fin (xa-be-x64-pack-nil-runs ir-fin)))
+         (dws (xa-dws-x64-finish-fn ir-pk dbg-m fn-lbl air-l-fn loc-map vmap fr
+                (not (eq ir-rcs ir-peep))
+                (and (not (xa-be-x64-fr-counted-p fr)) (not (xa-be-x64-fr-frameless-p fr)) (not (eq ir-clean0 ir-dead)))
+                (cdr fx-res))))
+    (if (or isr-p leaf-cabi-p (xa-air-ra-blocks-have-handler-p blks 0 (xa-air-v-nblks blks)))
+      dws
+      (cons (xa-be-x64-rbp-to-rsp-disp8 (car dws) fr) (cdr dws)))))
 
 ;; Split a counted frame's IR at the end of its prologue: entry labels, optional stack guard, push rbp,
 ;; mov rbp, rsp, push-i N-TOT, the saved-root pushes ROOTS, exactly N-TOT - |ROOTS| nil pushes, then an optional

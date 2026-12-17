@@ -2446,7 +2446,7 @@
 ;; (`reg`; `mask` the GPRs and `eq-slots` the rbp frame slots then bit-identical to it); `(2 t base disp) (31 t 7)
 ;; (10 t 4) (5|6 cc L)` and `(3 base disp t) (31 t 7) (10 t 4) (5|6 cc L)` test a frame word (`reg` -1); `drop` is t when
 ;; c is a block-local constant whose low bits are not 4, so the matching edge is never taken.
-(def xav-amir-clo-guard-info ((imap xai-inst-vec) (s i64) (e i64) (l2b xai-str-int-map) (fall-blk i64) eq0 (slots0 xai-int-int-map))
+(def xav-amir-clo-guard-info ((imap xai-inst-vec) (s i64) (e i64) (l2b xai-str-int-map) (fall-blk i64) eq0 (slots0 xai-int-int-map) (ro0 i64))
   (if (fx< (fx- e s) 3)
     nil
     (let* ((i0 (at imap (fx- e 1)))
@@ -2472,7 +2472,7 @@
         (t
          (let* ((c (xav-i2 (if lea-p i2 i3)))
                 (lim (fx- e (if lea-p 3 4))))
-           (bind (vids slots1) (xav-slot-eq-sim imap s (fx- e 1) eq0 slots0)
+           (bind (vids slots1) (xav-slot-eq-sim imap s (fx- e 1) eq0 slots0 ro0)
              (let* ((v (get-or vids c c))
                     (gm (fxand (xav-vid-match-mask-loop vids v v 0 0) 53199)))
                (list blk c gm 0 0
