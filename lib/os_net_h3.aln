@@ -226,10 +226,33 @@
             (res/Ok (cons val nxt)))))))
 
   ;; Decode RFC 9000 VLQ starting at off in s, returning (value . next-off) or nil if truncated/overflow.
+  ;; Zero intermediate vec/Result allocations for all 1/2/4/8-byte encodings.
   (def os-net-h3-vlq-decode ((s str) (off i64)) -> (? (pair i64 i64))
-    (match (vlq-decode-checked s off)
-      ((res/Err _e) nil)
-      ((res/Ok p) p)))
+    (let ((n (len s)))
+      (if (or (fx< off 0) (fx>= off n))
+        nil
+        (let* ((b0 (byte s off))
+               (tag (fxshr b0 6))
+               (v0 (fxand b0 63)))
+          (cond
+            ((fx= tag 0) (cons v0 (fx+ off 1)))
+            ((fx= tag 1)
+             (if (fx> (fx+ off 2) n) nil
+               (cons (fxor (fxshl v0 8) (byte s (fx+ off 1))) (fx+ off 2))))
+            ((fx= tag 2)
+             (if (fx> (fx+ off 4) n) nil
+               (cons (fxor (fxshl v0 24)
+                           (fxor (fxshl (byte s (fx+ off 1)) 16) (bytes-u16be-at s (fx+ off 2))))
+                     (fx+ off 4))))
+            (t
+             (if (fx> (fx+ off 8) n) nil
+               (let* ((hi30 (fxor (fxshl v0 24)
+                                  (fxor (fxshl (byte s (fx+ off 1)) 16) (bytes-u16be-at s (fx+ off 2)))))
+                      (lo32 (bytes-u32be-at s (fx+ off 4)))
+                      (val (h3a/os-net-h3-vlq-proj-stream-id hi30 lo32)))
+                 (if (or (not (h3a/os-net-h3-vlq-id-ok hi30 lo32)) (fx< val 0))
+                   nil
+                   (cons val (fx+ off 8)))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. RFC 9204 QPACK Static Table (99 Entries, Indices 0..98) & Static Codec
@@ -323,14 +346,14 @@
       (let (((s1 !strbuf) (strbuf-push-byte! sb (fxor tag mask))))
         (push-pref-int-cont s1 (fx- val mask)))))
 
-  ;; True iff byte c is a lowercase RFC 9110 tchar (no uppercase A..Z, ordered by frequency).
+  ;; True iff byte c is a lowercase RFC 9110 tchar (no uppercase A..Z) via two unboxed bitmasks.
   (def- lower-tchar-p ((c i64)) -> bool
-    (or (and (fx>= c 97) (fx<= c 122))
-        (fx= c 45)
-        (and (fx>= c 48) (fx<= c 57))
-        (fx= c 95) (fx= c 46) (fx= c 33) (fx= c 35) (fx= c 36) (fx= c 37)
-        (fx= c 38) (fx= c 39) (fx= c 42) (fx= c 43) (fx= c 94) (fx= c 96)
-        (fx= c 124) (fx= c 126)))
+    (cond
+      ((fx>= c 80)
+       (and (fx<= c 126) (not (fx= (fxand (fxshr 96757023227904 (fx- c 80)) 1) 0))))
+      ((fx>= c 33)
+       (not (fx= (fxand (fxshr 33535613 (fx- c 33)) 1) 0)))
+      (t nil)))
 
   ;; Single-pass check that s is a non-empty lowercase RFC 9110 HTTP token.
   (def- lower-token-loop ((s str) (i i64) (n i64)) -> bool
@@ -876,6 +899,25 @@
                   (chunk (if (and (fx= off 0) (fx= take blen)) buf (sub buf off (fx+ off take)))))
              (skipper-loop 0 (fx- drem take) buf (fx+ off take) blen (cons (H3FrmData chunk) acc-rev)))))
         ((fx<= avail-all 0) (skipper-finish 0 0 buf blen blen 0 acc-rev))
+        ((and (fx= (byte buf off) 0) (fx< (fx+ off 1) blen) (fx< (fxshr (byte buf (fx+ off 1)) 6) 3))
+         (let* ((lb0 (byte buf (fx+ off 1)))
+                (ltag (fxshr lb0 6))
+                (lv0 (fxand lb0 63))
+                (pay-off (fx+ (fx+ off 1) (cond ((fx= ltag 0) 1) ((fx= ltag 1) 2) (t 4)))))
+           (if (fx> pay-off blen)
+             (skipper-finish 0 0 buf off blen 0 acc-rev)
+             (let* ((flen (cond
+                            ((fx= ltag 0) lv0)
+                            ((fx= ltag 1) (fxor (fxshl lv0 8) (byte buf (fx+ off 2))))
+                            (t (fxor (fxshl lv0 24)
+                                     (fxor (fxshl (byte buf (fx+ off 2)) 16) (bytes-u16be-at buf (fx+ off 3)))))))
+                    (avail (fx- blen pay-off)))
+               (cond
+                 ((fx= flen 0) (skipper-loop 0 0 buf pay-off blen (cons (H3FrmData "") acc-rev)))
+                 ((and (fx>= avail flen) (fx<= flen (H3-MAX-DATA-CHUNK-BYTES)))
+                  (let ((end-off (fx+ pay-off flen)))
+                    (skipper-loop 0 0 buf end-off blen (cons (H3FrmData (sub buf pay-off end-off)) acc-rev))))
+                 (t (skipper-loop 0 flen buf pay-off blen acc-rev)))))))
         (t
          (let ((ftlm (vlq-decode-limbs buf off)))
            (if (null ftlm)
