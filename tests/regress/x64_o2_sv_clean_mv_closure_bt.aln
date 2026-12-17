@@ -1,0 +1,134 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Regression test for x86-64 sv-clean-x64 / sv-m pre-tagging, transitive MV tailcall & raw-mv
+;; propagation, tail-position raising helper backtraces, and young-symbol TLS cache GC invalidation.
+
+(def- has-all (s toks)
+  (cond
+    ((null toks) t)
+    ((< (string-find s (car toks) 0) 0) nil)
+    (t (has-all s (cdr toks)))))
+
+(def- run-self (fn) (!exec !io)
+  (let* ((bin (car (sys-argv)))
+         (cmd "bin=\"$1\"; fn=\"$2\"; if [ \"$(uname -m)\" != aarch64 ] && [ \"$(od -An -tx1 -j18 -N2 \"$bin\" | tr -d ' \\n')\" = b700 ]; then q=$(command -v qemu-aarch64 || command -v qemu-aarch64-static || true); [ -n \"$q\" ] && exec \"$q\" \"$bin\" --call \"$fn\"; fi; exec \"$bin\" --call \"$fn\"")
+         (r (sys-exec (list "/bin/sh" "-c" cmd "sh" bin fn) "")))
+    (list (car r) (nth 2 r))))
+
+;; 1. Single-value clean tagging vs sv-m: mv5 does not escape, big-sv and big-sv2 are eligible for sv-clean-x64.
+(def- mv5 (x)
+  (values (+ x 1) (+ x 2) (+ x 3) (+ x 4) (+ x 5)))
+
+(def- big-sv (x)
+  (let* ((a (+ x 1)) (b (+ a 2)) (c (+ b 3)) (d (+ c 4))
+         (e (+ d 5)) (f (+ e 6)) (g (+ f 7)) (h (+ g 8)))
+    (if (> h 0) (+ x 11) (- x 11))))
+
+(def- big-sv2 (x)
+  (let* ((a (+ x 1)) (b (+ a 2)) (c (+ b 3)) (d (+ c 4))
+         (e (+ d 5)) (f (+ e 6)) (g (+ f 7)) (h (+ g 8)))
+    (if (> h 0) (+ x 25) (- x 25))))
+
+(def- pick-fn (k)
+  (if (= k 0) (lambda (v) (big-sv2 v)) (lambda (v) (big-sv v))))
+
+(def- victim-sv-clean (k x)
+  (let* ((f (pick-fn k))
+         (v1 (mv5 x))
+         (v2 (big-sv v1)))
+    (mv-let (a b c d e) (f v2)
+      (list a b c d e))))
+
+;; 2. Transitive 2-hop direct tailcall chain and 2-hop raw-mv chain over mv5.
+(def- tc-g (x) (mv5 x))
+(def- tc-h (x) (tc-g x))
+
+(def- victim-tc-chain (k x)
+  (let* ((f (pick-fn k))
+         (v1 (tc-h x))
+         (v2 (big-sv v1)))
+    (mv-let (a b c d e) (f v2)
+      (list a b c d e))))
+
+(def- rmv-inner ((x i64)) -> (values i64 i64)
+  (let ((v (mv5 x)))
+    (values (+ v 1) (+ v 2))))
+
+(def- rmv-outer ((x i64)) -> (values i64 i64)
+  (mv-let (a b) (rmv-inner x)
+    (values (+ a 1) (+ b 1))))
+
+(def- victim-rmv-chain (k x)
+  (let* ((f (pick-fn k))
+         (v1 (rmv-outer x))
+         (v2 (big-sv v1)))
+    (mv-let (a b c d e) (f v2)
+      (list a b c d e))))
+
+;; 3. Tail-position OOB (sym (slice ...)) and (str (slice ...)) must preserve the caller frame in backtraces.
+(def- tail-sym-oob-frame (s n k)
+  (if (> k 0)
+    (tail-sym-oob-frame s n (- k 1))
+    (sym (slice s 0 n))))
+
+(def- tail-str-oob-frame (s n k)
+  (if (> k 0)
+    (tail-str-oob-frame s n (- k 1))
+    (str (slice s 0 n))))
+
+(def trigger-tail-sym-oob ()
+  (cons 1 (tail-sym-oob-frame "abc" 99 1)))
+
+(def trigger-tail-str-oob ()
+  (cons 1 (tail-str-oob-frame "abc" 99 1)))
+
+;; 4. Young symbol interning + GC invalidation of TLS symbol caches (TC+73712 / TC+73720).
+(def- alloc-churn ((n i64) acc)
+  (if (<= n 0) acc (alloc-churn (- n 1) (cons n acc))))
+
+(def- check-sym-gc-loop ((i i64) (n i64) (base str) (keep list))
+  (if (>= i n)
+    keep
+    (let* ((tag (cat base (str i)))
+           (s1 (sym (slice tag 0 (len tag))))
+           (s2 (sym tag))
+           (_ (if (= (mod i 64) 0) (len (alloc-churn 2000 nil)) 0))
+           (s3 (sym (slice tag 0 (len tag)))))
+      (if (and (eq s1 s2) (eq s1 s3) (equal (str s3) tag))
+        (check-sym-gc-loop (+ i 1) n base (if (= (mod i 32) 0) (cons (cons tag s1) keep) keep))
+        'fail))))
+
+(def- verify-kept-syms (ps)
+  (cond
+    ((eq ps 'fail) nil)
+    ((null ps) t)
+    (t (let* ((p (car ps)) (k (car p)) (s (cdr p)))
+         (and (eq s (sym (slice k 0 (len k))))
+              (equal (str s) k)
+              (verify-kept-syms (cdr ps)))))))
+
+(def- test-young-sym-gc ()
+  (let* ((kept (check-sym-gc-loop 0 400 "ygc_sym_" nil))
+         (_ (len (alloc-churn 30000 nil)))
+         (ok1 (verify-kept-syms kept))
+         ;; Also test long (>24B) symbols hitting TC+73712 cache across GC.
+         (kept2 (check-sym-gc-loop 0 120 "young_symbol_long_prefix_cache_gc_test_" nil))
+         (_ (len (alloc-churn 30000 nil)))
+         (ok2 (verify-kept-syms kept2)))
+    (and ok1 ok2)))
+
+(def main () (!exec !io)
+  (let* ((r-c1 (victim-sv-clean 0 10))
+         (r-tc (victim-tc-chain 0 10))
+         (r-rmv (victim-rmv-chain 0 10))
+         (r-bt1 (run-self "trigger-tail-sym-oob"))
+         (r-bt2 (run-self "trigger-tail-str-oob"))
+         (r-sym (test-young-sym-gc)))
+    (list
+      (equal r-c1 '(47 nil nil nil nil))
+      (equal r-tc '(47 nil nil nil nil))
+      (equal r-rmv '(49 nil nil nil nil))
+      (and (= (car r-bt1) 1)
+           (has-all (cadr r-bt1) (list "LispError: Index out of bounds" "Backtrace:" "  at tail-sym-oob-frame")))
+      (and (= (car r-bt2) 1)
+           (has-all (cadr r-bt2) (list "LispError: Index out of bounds" "Backtrace:" "  at tail-str-oob-frame")))
+      r-sym)))

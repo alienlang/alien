@@ -228,7 +228,10 @@
 ;; lazily initialize the 2-gen old-gen on the first GC.
 (def- xa-air-rt-w1s-rt-gc-run-preamble-stmts (acr-pool-p)
   (cons '(impl (apple (if (!= (call "rt_pal_darwin_reuse_all") 0) (progn (tc-store is-major 0) (call-void "rt_gc_oom") (ret)))))
-    (append
+    (cons '(let ((scp ptr (i64->ptr (+ tc 73712))))
+             (if (!= (or (load i64 scp 0) (load i64 scp 8)) 0)
+               (progn (store i64 scp 0 -1) (store i64 scp 8 -1))))
+      (append
       (if acr-pool-p
       `((if (!= want_sz 0)
           (progn
@@ -289,17 +292,17 @@
           (set! alt_s 0)
           (set! alt_e 0)))
       (if (== maj_req 0)
-        (progn
-          (if (!= (load i64 (i64->ptr (+ tc 69648)) 0) 0)
-            (let* ((sb_bytes i64 (load i64 (i64->ptr (+ tc 69704)) 0))
-                   (sb_cnt i64 (load i64 (i64->ptr (+ tc 69712)) 0))
+        (let ((sbp ptr (i64->ptr (+ tc 69648))))
+          (if (!= (load i64 sbp 0) 0)
+            (let* ((sb_bytes i64 (load i64 sbp 56))
+                   (sb_cnt i64 (load i64 sbp 64))
                    (old_live i64 (if (and (!= os 0) (u> ob os)) (- ob os) 0))
                    (half_old i64 (shr old_live 1))
                    (t0 i64 (if (u> nsz 16777216) nsz 16777216))
                    (sb_thresh i64 (if (u> half_old t0) half_old t0)))
               (if (or (u>= sb_bytes sb_thresh) (u>= sb_cnt 128))
                 (set! maj_req 1))))
-          (let ((ftab i64 (load i64 (i64->ptr (+ tc 69720)) 0)))
+          (let ((ftab i64 (load i64 sbp 72)))
             (if (and (== maj_req 0) (!= ftab 0))
               (let ((flen i64 (load i64 (i64->ptr ftab) 8))
                     (fhd i64 (load i64 (i64->ptr ftab) 24)))
@@ -309,7 +312,7 @@
       (tc-store gc-bytes-alloc (+ (tc-load gc-bytes-alloc) used_n)))
     (list
       (xa-air-rt-gc-form 9 nil nil)
-      (xa-air-rt-w1s-rt-gc-run-init-old-stmt acr-pool-p)))))
+      (xa-air-rt-w1s-rt-gc-run-init-old-stmt acr-pool-p))))))
 
 ;; Path B of `rt_gc_run`: 2-Gen minor GC (when no major request and nursery survivors fit in old-gen); promotes nursery live set into old-gen then publishes the new bump.
 (def- xa-air-rt-w1s-rt-gc-run-path-b-form (acr-pool-p)
@@ -350,10 +353,8 @@
              (hp-set ns)
              (hl-set ne)
              (if (== (tc-load sandbox) 2)
-               (progn
-                 (store i64 (i64->ptr (+ tc 368)) 0 ne)
-                 (store i64 (i64->ptr (+ tc 408)) 0 ns)
-                 (store i64 (i64->ptr (+ tc 416)) 0 ns)))
+               (let ((sb2 ptr (i64->ptr (+ tc 368))))
+                 (store i64 sb2 0 ne) (store i64 sb2 40 ns) (store i64 sb2 48 ns)))
              (call-void "rt_w1s_sync_arenas" tc ns)
              (ret)))))))
 
@@ -564,10 +565,8 @@
            (hp-set ns)
            (hl-set ne)
            (if (== (tc-load sandbox) 2)
-             (progn
-               (store i64 (i64->ptr (+ tc 368)) 0 ne)
-               (store i64 (i64->ptr (+ tc 408)) 0 ns)
-               (store i64 (i64->ptr (+ tc 416)) 0 ns)))
+             (let ((sb2 ptr (i64->ptr (+ tc 368))))
+               (store i64 sb2 0 ne) (store i64 sb2 40 ns) (store i64 sb2 48 ns)))
            (call-void "rt_w1s_sync_arenas" tc ns)))
        (let ((ysz i64 (if (!= ns 0) (- ne ns) 0)))
          (if (== ring_use 0)
@@ -1276,9 +1275,12 @@
           (let ((dirty i64 (tc-load weak-sym-dirty)))
             (if (or (!= (and dirty 1) 0) (and (!= is_maj 0) (!= (and dirty 2) 0)))
               (let* ((bkts i64 (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0))
-                     (bend i64 (if (!= is_maj 0) (+ bkts 131072) bkts))
+                     (bb i64 524288)
+                     (bend i64 bkts)
                      (bp i64 bkts)
                      (any_surv i64 (call "rt_w2p_sym_sweep_table" ns nsz os osz is_maj)))
+                (impl (wasm32 (set! bb 131072)) (portable (progn)))
+                (if (!= is_maj 0) (set! bend (+ bkts bb)))
                 (while (u< bp bend)
                   (let ((scur i64 (load i64 (i64->ptr bp) 0)))
                     (if (!= scur 0)
@@ -2174,8 +2176,9 @@
             ;; Freeze any remaining nursery/old-gen symbols in rt_sym_buckets so --lib init leaves zero
             ;; heap-resident symbols when the temporary init TC is unmapped.
             (if (!= bkts0 0)
-              (let ((bend0 i64 (+ bkts0 131072))
+              (let ((bend0 i64 (+ bkts0 524288))
                     (bp0 i64 bkts0))
+                (impl (wasm32 (set! bend0 (+ bkts0 131072))) (portable (progn)))
                 (while (u< bp0 bend0)
                   (let ((sc0 i64 (load i64 (i64->ptr bp0) 0)))
                     (if (!= sc0 0)
@@ -2215,8 +2218,9 @@
               (set! sym_cur nxt)))
           (if (== (load-acq i64 (i64->ptr (sym-addr "rt_multicore_active")) 0) 0)
             (let* ((bkts i64 (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0))
-                   (bend i64 (+ bkts 131072))
+                   (bend i64 (+ bkts 524288))
                    (bp i64 bkts))
+              (impl (wasm32 (set! bend (+ bkts 131072))) (portable (progn)))
               (while (u< bp bend)
                 (let ((sc i64 (load i64 (i64->ptr bp) 0)))
                   (if (!= sc 0)
