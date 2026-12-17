@@ -8,6 +8,7 @@
 (import db.types :as dbt)
 (import db.store :as st)
 (import dw.plan :as dwp)
+(import dw.sql_render :as sqlr)
 (import privacy.policy :as pol)
 
 ;; Assert predicate holds or raise descriptive failure.
@@ -84,13 +85,39 @@
               (match r-view
                 ((res/Err e) (assert-true nil (cat "mvc-dw-view-open failed: " e)))
                 ((res/Ok wh)
-                 (and (assert-true (equal (mwh/mvcwhview-table-name wh) "items") "view table name")
-                      (match (mwh/mvc-dw-view-table wh)
-                        ((res/Err e) (assert-true nil (cat "mvc-dw-view-table failed: " e)))
-                        ((res/Ok tbl)
-                         (match (mwh/mvc-dw-validate-proj-spec policy proj tbl)
-                           ((res/Err e) (assert-true nil (cat "validate-proj-spec failed: " e)))
-                           ((res/Ok ok) (assert-true ok "proj spec validated"))))))))))))))
+                 (let ((admin-v (pol/make-viewerauth 1 1))
+                       (guest-v (pol/make-viewerauth 2 0))
+                       (c-fn (lambda ((uid i64)) -> i64 0))
+                       (e-fn (lambda ((uid i64)) -> bool nil)))
+                   (and (assert-true (equal (mwh/mvcwhview-table-name wh) "items") "view table name")
+                        (match (mwh/mvc-dw-view-table wh)
+                          ((res/Err e) (assert-true nil (cat "mvc-dw-view-table failed: " e)))
+                          ((res/Ok tbl)
+                           (match (mwh/mvc-dw-validate-proj-spec policy proj tbl)
+                             ((res/Err e) (assert-true nil (cat "validate-proj-spec failed: " e)))
+                             ((res/Ok ok) (assert-true ok "proj spec validated")))))
+                        (match (mwh/mvc-dw-export-sql wh cfg policy guest-v c-fn e-fn
+                                 "(query :from items :select (id))" (sqlr/DialectPostgres))
+                          ((res/Ok _) (assert-true nil "expected non-admin export-sql denial"))
+                          ((res/Err e) (assert-true (s/contains e "admin") (cat "unexpected deny err: " e))))
+                        (match (mwh/mvc-dw-export-sql wh cfg policy admin-v c-fn e-fn
+                                 "(query :from items :where (= 1 2) :select ((as (sum score) total)))"
+                                 (sqlr/DialectPostgres))
+                          ((res/Err e) (assert-true nil (cat "mvc-dw-export-sql unsat failed: " e)))
+                          ((res/Ok rsql)
+                           (assert-true
+                             (equal (sqlr/renderedsql-sql rsql)
+                                    "SELECT SUM(score) AS total FROM (SELECT id, owner_id, score FROM items WHERE ($1 = $2)) AS _a")
+                             (cat "mvc-dw-export-sql unsat mismatch: " (sqlr/renderedsql-sql rsql)))))
+                        (match (mwh/mvc-dw-export-sql wh cfg policy admin-v c-fn e-fn
+                                 "(with ((e (query :from items :join ((inner (as items i2) :on (= items.id i2.id)))))) (query :from e :select ((count *))))"
+                                 (sqlr/DialectPostgres))
+                          ((res/Err e) (assert-true nil (cat "mvc-dw-export-sql join cte failed: " e)))
+                          ((res/Ok rsql)
+                           (and (assert-true (s/contains (sqlr/renderedsql-sql rsql) "WITH e AS (")
+                                             (cat "mvc-dw-export-sql join cte dup list: " (sqlr/renderedsql-sql rsql)))
+                                (assert-true (s/contains (sqlr/renderedsql-sql rsql) "id_1")
+                                             (cat "mvc-dw-export-sql join cte missing dedup: " (sqlr/renderedsql-sql rsql))))))))))))))))
 
 ;; Entrypoint for mvc_warehouse_os_test (returns 42 per run_mvc_tests convention).
 (def main () -> i64

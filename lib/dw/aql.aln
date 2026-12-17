@@ -25,7 +25,8 @@
     aql-eq aql-ne aql-lt aql-le aql-gt aql-ge aql-between aql-is-null aql-is-not-null
     aql-prefix aql-like aql-ilike aql-in aql-not-in aql-and aql-or aql-not
     aql-count-star aql-count aql-count-distinct aql-sum aql-avg aql-min aql-max
-    dw-aql-parse-sexp dw-aql-bind-sexp dw-aql-parse-plan dw-aql-eval-plan dw-aql-query
+    dw-aql-parse-sexp dw-aql-bind-sexp dw-aql-bind-sexp-keep-schema
+    dw-aql-parse-plan dw-aql-parse-plan-keep-schema dw-aql-eval-plan dw-aql-query
     dw-aql-format-table)
 
   (import result :as res)
@@ -1097,8 +1098,9 @@
       (t (p/SetUnion))))
 
   ;; Strictly self-tail-recursive O(1)-stack binder for `(query ...)`, `(with ...)`, and set-op trees.
+  ;; When keep-schema is true, unsatisfiable filters are retained so SQL export keeps table/column schemas.
   (def- bind-sexp-lp ((tabs (map str c/DwTable)) (cur (? AqlSexp)) (done (? DwAqlBound))
-                      (frames (list AqlBindFrame))) -> (res/Result DwAqlBound s/DwErr)
+                      (frames (list AqlBindFrame)) (keep-schema bool)) -> (res/Result DwAqlBound s/DwErr)
     (if (not (null cur))
       (match cur
         ((SList xs)
@@ -1107,30 +1109,34 @@
                  (args (cdr xs)))
              (cond
                ((equal head "query")
-                (match (bind-query-body tabs args)
+                (match (bind-query-body tabs args keep-schema)
                   ((res/Err e) (res/Err e))
-                  ((res/Ok b) (bind-sexp-lp tabs nil b frames))))
+                  ((res/Ok b) (bind-sexp-lp tabs nil b frames keep-schema))))
                ((and (equal head "with") (fx= (len args) 2))
                 (match (car args)
                   ((SList bs)
                    (let ((body (car (cdr args))))
                      (if (null bs)
-                       (bind-sexp-lp tabs body nil frames)
+                       (bind-sexp-lp tabs body nil frames keep-schema)
                        (match (parse-with-entry (car bs))
                          ((res/Err e) (res/Err e))
                          ((res/Ok pr)
                           (bind-sexp-lp tabs (cdr pr) nil
-                                        (cons (BfWithCte tabs (car pr) (cdr bs) body) frames)))))))
+                                        (cons (BfWithCte tabs (car pr) (cdr bs) body) frames) keep-schema))))))
                   (_ (res/Err (s/DwErrCorrupt "with expects (with ((name query) ...) body)")))))
                ((and (or (equal head "union") (equal head "union-all") (equal head "intersect") (equal head "except"))
                      (fx= (len args) 2))
                 (bind-sexp-lp tabs (car args) nil
-                              (cons (BfSetR tabs head (setop-of-head head) (car (cdr args))) frames)))
+                              (cons (BfSetR tabs head (setop-of-head head) (car (cdr args))) frames) keep-schema))
                (t (res/Err (s/DwErrCorrupt (cat "AQL query must start with query/with/union/intersect/except, got: " head))))))))
         (_ (res/Err (s/DwErrCorrupt "AQL query must be a list"))))
       (let ((val (if (null done) (make-dwaqlbound (p/PlanEmpty 0) (pvec-empty)) done)))
         (if (null frames)
-          (res/Ok (make-dwaqlbound (p/dw-optimize-plan (dwaqlbound-plan val)) (dwaqlbound-col-names val)))
+          (res/Ok (make-dwaqlbound
+                    (if keep-schema
+                      (p/dw-optimize-plan-keep-schema (dwaqlbound-plan val))
+                      (p/dw-optimize-plan (dwaqlbound-plan val)))
+                    (dwaqlbound-col-names val)))
           (let ((rest (cdr frames)))
             (match (car frames)
               ((BfWithCte wtabs cnm more body)
@@ -1138,31 +1144,31 @@
                       (tabs2 (map-put wtabs cnm (dummy-cte-table cnm cns)))
                       (frames2 (cons (BfWithWrap cnm cns (dwaqlbound-plan val)) rest)))
                  (if (null more)
-                   (bind-sexp-lp tabs2 body nil frames2)
+                   (bind-sexp-lp tabs2 body nil frames2 keep-schema)
                    (match (parse-with-entry (car more))
                      ((res/Err e) (res/Err e))
                      ((res/Ok pr)
                       (bind-sexp-lp tabs2 (cdr pr) nil
-                                    (cons (BfWithCte tabs2 (car pr) (cdr more) body) frames2)))))))
+                                    (cons (BfWithCte tabs2 (car pr) (cdr more) body) frames2) keep-schema))))))
               ((BfWithWrap cnm cns cte-pl)
                (bind-sexp-lp tabs nil
                              (make-dwaqlbound (p/PlanWith cnm cns cte-pl (dwaqlbound-plan val))
                                               (dwaqlbound-col-names val))
-                             rest))
+                             rest keep-schema))
               ((BfSetR stabs head sop r-sx)
-               (bind-sexp-lp stabs r-sx nil (cons (BfSetFin head sop val) rest)))
+               (bind-sexp-lp stabs r-sx nil (cons (BfSetFin head sop val) rest) keep-schema))
               ((BfSetFin head sop lb)
                (if (not (fx= (pvec-len (dwaqlbound-col-names lb)) (pvec-len (dwaqlbound-col-names val))))
                  (res/Err (s/DwErrInvalidArg (cat head " branch column count mismatch")))
                  (bind-sexp-lp tabs nil
                                (make-dwaqlbound (p/PlanSetOp sop (dwaqlbound-plan lb) (dwaqlbound-plan val))
                                                 (dwaqlbound-col-names lb))
-                               rest)))))))))
+                               rest keep-schema)))))))))
 
   ;; Max-row sentinel used when :offset N is specified without :limit.
   (def- AQL-LIMIT-ALL () -> i64 (fx- (fxshl 1 59) 1))
 
-  (def- bind-query-body ((tabs (map str c/DwTable)) (xs (list AqlSexp))) -> (res/Result DwAqlBound s/DwErr)
+  (def- bind-query-body ((tabs (map str c/DwTable)) (xs (list AqlSexp)) (keep-schema bool)) -> (res/Result DwAqlBound s/DwErr)
     (match (parse-clauses-lp xs (make-queryclauses "" "" nil nil nil nil nil nil nil nil -1 0))
       ((res/Err e) (res/Err e))
       ((res/Ok qc)
@@ -1234,17 +1240,31 @@
                                                 (t (res/Ok p3)))
                                          ((res/Err e) (res/Err e))
                                          ((res/Ok p4)
-                                          (res/Ok (make-dwaqlbound (p/dw-optimize-plan p4) out-nms))))))))))))))))))))))))
+                                          (res/Ok (make-dwaqlbound
+                                                    (if keep-schema
+                                                      (p/dw-optimize-plan-keep-schema p4)
+                                                      (p/dw-optimize-plan p4))
+                                                    out-nms))))))))))))))))))))))))
 
   ;; Bind an already-parsed `(query ...)`, `(with ...)`, or `(union|union-all|intersect|except ...)` S-expr to a DwPlan in O(1) stack.
   (def dw-aql-bind-sexp ((tabs (map str c/DwTable)) (sx AqlSexp)) -> (res/Result DwAqlBound s/DwErr)
-    (bind-sexp-lp tabs sx nil nil))
+    (bind-sexp-lp tabs sx nil nil nil))
+
+  ;; Bind an already-parsed AQL S-expr while retaining unsatisfiable filters so SQL export keeps table/column schemas.
+  (def dw-aql-bind-sexp-keep-schema ((tabs (map str c/DwTable)) (sx AqlSexp)) -> (res/Result DwAqlBound s/DwErr)
+    (bind-sexp-lp tabs sx nil nil t))
 
   ;; Parse + bind + optimize an AlienQL S-expression string into a verified DwPlan.
   (def dw-aql-parse-plan ((tabs (map str c/DwTable)) (aql str)) -> (res/Result DwAqlBound s/DwErr)
     (match (dw-aql-parse-sexp aql)
       ((res/Err e) (res/Err e))
       ((res/Ok sx) (dw-aql-bind-sexp tabs sx))))
+
+  ;; Parse + bind an AlienQL S-expression string while retaining unsatisfiable filters for SQL export.
+  (def dw-aql-parse-plan-keep-schema ((tabs (map str c/DwTable)) (aql str)) -> (res/Result DwAqlBound s/DwErr)
+    (match (dw-aql-parse-sexp aql)
+      ((res/Err e) (res/Err e))
+      ((res/Ok sx) (dw-aql-bind-sexp-keep-schema tabs sx))))
 
   ;; Execute an already-built `DwPlan` on the vectorized physical executor (pure `--caps none`).
   (def dw-aql-eval-plan ((cfg s/DwExecConfig) (tabs (map str c/DwTable)) (pl p/DwPlan))
