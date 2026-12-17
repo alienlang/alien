@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Direct host macro evaluator must join differing `(list T)` branches as `(list any)` so `cdr` stays a list.
+(def- bad ((b bool) (xs (list i64)) (ys (list str))) -> str
+  (if (fx= (len xs) 999) (cdr (if b xs ys)) "ok"))
+
+;; Macro invoking `bad`.
+(defmacro m () (list 'quote (bad t nil nil)))
+
+;; Entry point.
+(def main () (m))

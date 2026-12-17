@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Direct host macro evaluator must fail closed when quasiquote `__xa_b_cons` prepends `(car '(1))` onto `(list bool)`.
+(def- bad ((bs (list bool))) -> (list bool)
+  (if (fx= (len bs) 999) `(,(car '(1)) ,@bs) bs))
+
+;; Macro invoking `bad`.
+(defmacro m () (list 'quote (bad nil)))
+
+;; Entry point.
+(def main () (m))

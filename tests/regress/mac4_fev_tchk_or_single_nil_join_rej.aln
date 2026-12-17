@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Direct host macro evaluator must type `(or nil)` as `nil` rather than `bool` so joining with `(list i64)` keeps `(list i64)`.
+(def- bad ((xs (list i64)) (b bool)) -> str
+  (if (fx= (len xs) 999) (cat (if b xs (or nil)) "z") "ok"))
+
+;; Macro invoking `bad`.
+(defmacro m () (list 'quote (bad nil t)))
+
+;; Entry point.
+(def main () (m))

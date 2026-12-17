@@ -1,0 +1,1 @@
+COMPILE-ERROR: Type error in bad: argument to nth expected (list ?), got str

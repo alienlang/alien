@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Direct host macro evaluator must check test-only `cond` clause values against the required return type.
+(def- bad ((xs (list i64)) (x i64)) -> str
+  (if (fx= (len xs) 999) (cond (x) (t "ok")) "ok"))
+
+;; Macro invoking `bad`.
+(defmacro m () (list 'quote (bad nil 1)))
+
+;; Entry point.
+(def main () (m))

@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Direct host macro evaluator must type `cdr` of a quasiquote dotted pair as `qunk` rather than `qlist`.
+(def- bad ((xs (list i64)) (x i64)) -> list
+  (if (fx= (len xs) 999) (cdr `(,x . ,x)) xs))
+
+;; Macro invoking `bad`.
+(defmacro m () (list 'quote (bad nil 1)))
+
+;; Entry point.
+(def main () (m))

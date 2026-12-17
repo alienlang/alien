@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Direct host macro evaluator must fail closed when `cons` prepends a mismatched element type onto `(list T)`.
+(def- bad ((x i64) (xs (list str))) -> i64
+  (if (fx= x 999) (cdr (cons x xs)) 1))
+
+;; Macro invoking `bad`.
+(defmacro m () (bad 1 nil))
+
+;; Entry point.
+(def main () (m))
