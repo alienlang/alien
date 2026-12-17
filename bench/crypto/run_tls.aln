@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; bench/crypto/run_tls.aln -- Pinned, interleaved, verified head-to-head benchmark of
-;;; Alien -O2 vs OpenSSL 3.5.9 libssl/libcrypto across all 10 RFC 8446 TLS 1.3 SansIO
+;;; Alien -O2 vs OpenSSL 3.5.9 libssl/libcrypto across all 11 RFC 8446 TLS 1.3 SansIO
 ;;; (1-RTT, PQ hybrid X25519MLKEM768, HRR+cookie, mTLS, 16KiB records), RFC 9001 QUIC 1-RTT
 ;;; packet protection + HP, and Noise rev 34 AESGCM workloads.
 ;;; Usage: ./bench/crypto/run_tls.aln <scratch-dir> <cpu-pin> [rounds]
@@ -115,7 +115,43 @@
                   (if win " [#1 WIN]" " [GAP]")))
       (report-rows (cdr ws) s (if win (fx+ wins 1) wins)))))
 
-;; Entry point: compile both arms, verify all 10 workloads, run pinned interleaved rounds, print summary.
+;; Parse `<workload>/<vn>=<hex>` verify lines into a map `workload -> "<vn>=<hex>"`.
+(def- parse-verify-lines ((lines (list str)) (m (map str str))) -> (map str str)
+  (if (null lines)
+    m
+    (let* ((ln (s/trim (car lines)))
+           (si (s/index-of ln "/")))
+      (if (and (fx> (len ln) 0) (fx> si 0))
+        (parse-verify-lines (cdr lines) (map-put m (sub ln 0 si) (sub ln (fx+ si 1) (len ln))))
+        (parse-verify-lines (cdr lines) m)))))
+
+;; Workloads whose verify SHA-256 hashes a shared round-trip decrypted plaintext invariant across both arms.
+(def- shared-digest-p ((w str)) -> bool
+  (or (s/starts-with w "tls13_rec_") (equal w "noise_xx_aesgcm_10m")))
+
+;; Validate verify smoke-test output from both arms: identical smoke counts on all 11 rows + identical shared plaintext digests.
+(def- check-verify ((ws (list str)) (ma (map str str)) (mo (map str str))) -> bool
+  (if (null ws)
+    t
+    (let* ((w (car ws))
+           (va (map-get ma w))
+           (vo (map-get mo w)))
+      (if (or (null va) (null vo))
+        (error (cat "run_tls: missing verify row for " w))
+        (let* ((ea (s/index-of va "="))
+               (eo (s/index-of vo "="))
+               (ca (if (fx> ea 0) (sub va 0 ea) ""))
+               (co (if (fx> eo 0) (sub vo 0 eo) ""))
+               (ha (if (fx> ea 0) (sub va (fx+ ea 1) (len va)) ""))
+               (ho (if (fx> eo 0) (sub vo (fx+ eo 1) (len vo)) "")))
+          (cond
+            ((or (not (equal ca co)) (not (fx= (len ha) 64)) (not (fx= (len ho) 64)))
+             (error (cat "run_tls: verify count/format mismatch on " w ": alien=" va " openssl=" vo)))
+            ((and (shared-digest-p w) (not (equal ha ho)))
+             (error (cat "run_tls: shared plaintext digest mismatch on " w ": alien=" ha " openssl=" ho)))
+            (t (check-verify (cdr ws) ma mo))))))))
+
+;; Entry point: compile both arms, verify all 11 workloads (asserting shared plaintext invariants), run pinned interleaved rounds.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec)
   (let* ((args (cdr (sys-argv)))
          (nargs (len args)))
@@ -133,11 +169,17 @@
                     "--file" "bench/crypto/tls_arm.aln" "--bin" abin))
         (step (list gcc "-std=c11" "-O3" "-march=native" "-Wall" "-Wextra" "-Werror"
                     "bench/crypto/tls_baseline_openssl.c" "-o" obin "-lssl" "-lcrypto"))
-        (let* ((va (run-arm ts cpu abin t "verify"))
-               (vo (run-arm ts cpu obin nil "verify")))
-          (print "[VERIFY] alien tls_arm:\n" ) (print va)
-          (print "[VERIFY] openssl tls_baseline:\n") (print vo)
+        (let* ((ossl-ver (s/trim (run-arm ts cpu obin nil "version")))
+               (va (run-arm ts cpu abin t "verify"))
+               (vo (run-arm ts cpu obin nil "verify"))
+               (ma (parse-verify-lines (s/split-lines va) (map)))
+               (mo (parse-verify-lines (s/split-lines vo) (map))))
+          (print (cat "[INFO] Linked OpenSSL version: " ossl-ver))
+          (print "[VERIFY] alien tls_arm (smoke counts + shared plaintext digests):\n") (print va)
+          (print "[VERIFY] openssl tls_baseline (smoke counts + shared plaintext digests):\n") (print vo)
+          (check-verify (all-workloads) ma mo)
+          (print "[VERIFY] PASS: all 11 smoke-test counts match and all 5 shared plaintext digests (4 TLS record + Noise) are byte-identical.")
           (let* ((samples (run-rounds ts cpu abin obin 1 n-rounds (map)))
                  (wins (report-rows (all-workloads) samples 0)))
-            (print (cat "\nTLS/QUIC/Noise Summary: Alien #1 on " (str wins) "/11 rows vs OpenSSL 3.5.9 (cpu=" cpu ", rounds=" (str n-rounds) ")"))
+            (print (cat "\nTLS/QUIC/Noise Summary: Alien #1 on " (str wins) "/11 rows vs OpenSSL " ossl-ver " (cpu=" cpu ", rounds=" (str n-rounds) ")"))
             0))))))

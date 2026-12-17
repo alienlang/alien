@@ -1,7 +1,7 @@
 ;;; bench/crypto/tls_arm.aln -- Alien -O2 arm for RFC 8446 TLS 1.3 SansIO, RFC 9001 QUIC SansIO,
 ;;; and Noise rev 34 AESGCM head-to-head benchmarks against OpenSSL 3.5.9 libssl/libcrypto.
 ;;; Usage: tls_arm --call main --args '("<action>")'
-;;; Actions: verify | <workload> (10 workloads covering 1-RTT/PQ/HRR/mTLS handshakes, 16KiB TLS 1.3
+;;; Actions: verify | <workload> (11 workloads covering 1-RTT/PQ/HRR/mTLS handshakes, 16KiB/1200B TLS 1.3
 ;;; records across all 3 cipher suites, QUIC 1-RTT packet protection + HP mask, and Noise AESGCM 10MiB).
 
 (import result :as r)
@@ -14,6 +14,7 @@
 (import noise :as ns)
 (import x509 :as x509)
 (import x509_ext :as xext)
+(import x509_verify :as xver)
 
 ;; Unwrap Result or abort loudly on any benchmark invariant violation.
 (def- (ok! a) ((v (r/Result a str))) -> a
@@ -86,25 +87,46 @@
                   (cat rnd (cat (bytes-byte 0) (cat (tc/bytes-u16-be cipher)
                        (cat (bytes-byte 0) (cat (tc/bytes-u16-be (len exts)) exts))))))))))
 
-;; Parse CH record -> (ch-msg . (first-grp . first-share)).
-(def- parse-ch-kex ((ch-rec str)) -> (pair str (pair i64 str))
+;; Read big-endian unsigned 24-bit integer at off.
+(def- u24-be-at ((s str) (off i64)) -> i64
+  (fxor (fxshl (byte s off) 16) (tc/u16-be-at s (fx+ off 1))))
+
+;; Scan TLS extensions in [pos, end) for extension type want; returns body bytes or nil.
+(def- find-ext ((s str) (pos i64) (end i64) (want i64)) -> (? str)
+  (if (fx> (fx+ pos 4) end)
+    nil
+    (let* ((et (tc/u16-be-at s pos))
+           (el (tc/u16-be-at s (fx+ pos 2)))
+           (vs (fx+ pos 4))
+           (ve (fx+ vs el)))
+      (cond
+        ((fx> ve end) nil)
+        ((fx= et want) (sub s vs ve))
+        (t (find-ext s ve end want))))))
+
+;; Parse CH record -> (ch-msg . (cookie-bytes . (first-grp . first-share))).
+(def- parse-ch-kex ((ch-rec str)) -> (pair str (pair str (pair i64 str)))
   (let* ((ch-msg (sub ch-rec 5 (len ch-rec)))
          (sid-len (byte ch-msg 38))
          (cs-off (fx+ 39 sid-len))
          (cs-len (tc/u16-be-at ch-msg cs-off))
          (comp-off (fx+ (fx+ cs-off 2) cs-len))
          (ext-off (fx+ (fx+ comp-off 1) (byte ch-msg comp-off)))
-         (end (fx+ (fx+ ext-off 2) (tc/u16-be-at ch-msg ext-off))))
-    (cons ch-msg (find-ks ch-msg (fx+ ext-off 2) end))))
+         (end (fx+ (fx+ ext-off 2) (tc/u16-be-at ch-msg ext-off)))
+         (ks-body (find-ext ch-msg (fx+ ext-off 2) end 51))
+         (ck-body (find-ext ch-msg (fx+ ext-off 2) end 44))
+         (ck
+           (cond
+             ((null ck-body) "")
+             ((and (fx>= (len ck-body) 2) (fx= (fx+ 2 (tc/u16-be-at ck-body 0)) (len ck-body)))
+              (sub ck-body 2 (len ck-body)))
+             (t (error "tls_arm: malformed cookie extension")))))
+    (if (or (null ks-body) (fx< (len ks-body) 6))
+      (error "tls_arm: missing key_share")
+      (let ((slen (tc/u16-be-at ks-body 4)))
+        (cons ch-msg (cons ck (cons (tc/u16-be-at ks-body 2) (sub ks-body 6 (fx+ 6 slen)))))))))
 
-;; Scan ClientHello extensions for key_share (51) first entry.
-(def- find-ks ((s str) (pos i64) (end i64)) -> (pair i64 str)
-  (let* ((et (tc/u16-be-at s pos)) (el (tc/u16-be-at s (fx+ pos 2))) (vs (fx+ pos 4)))
-    (if (fx= et 51)
-      (cons (tc/u16-be-at s (fx+ vs 2)) (sub s (fx+ vs 6) (fx+ (fx+ vs 6) (tc/u16-be-at s (fx+ vs 4)))))
-      (find-ks s (fx+ vs el) end))))
-
-;; Build one encrypted server handshake flight (EE || optional CR || Cert || CV || Fin) and return (rec . (c-hs . s-ap||c-ap)).
+;; Build one encrypted server handshake flight (EE || optional CR || Cert || CV || Fin) and return (rec . (c-hs . tr-sf)).
 (def- build-enc-flight ((cipher i64) (tr-sh str) (shared str) (cr-msg str) (srv-der str) (ed-key c/Ed25519Key))
   -> (pair str (pair str str))
   (let* ((hl (tc/tls-cipher-hash-len cipher))
@@ -132,53 +154,156 @@
          (th-sf (tc/tls-hash hl tr-sf))
          (s-ap (tc/hkdf-expand-label-h hl master "s ap traffic" th-sf hl))
          (c-ap (tc/hkdf-expand-label-h hl master "c ap traffic" th-sf hl))
+         (_ap (fx+ (len s-ap) (len c-ap)))
          (inner (cat ee-msg (cat cr-msg (cat cert-msg (cat cv-msg (cat fin-msg (bytes-byte 22)))))))
          (ks (pqc/tls-slot-from-key (tc/tls-traffic-key cipher s-hs)))
          (iv (tc/tls-traffic-iv cipher s-hs))
          (aad (cat (bytes-byte 23) (cat (bytes-byte 3) (cat (bytes-byte 3) (tc/bytes-u16-be (fx+ (len inner) 16))))))
          (ct (pqc/tls-slot-seal cipher ks (tls/sansio-tls-nonce iv 0) aad inner))
          (_w (secret-slot-wipe! ks)))
-    (cons (cat aad ct) (cons c-hs (cat s-ap c-ap)))))
+    (cons (cat aad ct) (cons c-hs tr-sf))))
 
-;; Verify Client Finished (and optional mTLS Client CertificateVerify) on the server side.
-(def- srv-verify-cfin ((cipher i64) (c-hs str) (cfin-wire str) (cli-pub (? str))) -> bool
+;; Verify Client Finished HMAC in constant time against transcript tr-before.
+(def- verify-cfin-msg ((hl i64) (cfk str) (tr-before str) (hs-bytes str) (pos i64)) -> bool
+  (let ((n (len hs-bytes)))
+    (if (or (not (fx= (fx+ pos (fx+ 4 hl)) n))
+            (not (fx= (byte hs-bytes pos) 20))
+            (not (fx= (u24-be-at hs-bytes (fx+ pos 1)) hl)))
+      nil
+      (let ((got (sub hs-bytes (fx+ pos 4) n))
+            (exp (tc/tls-hmac hl cfk (tc/tls-hash hl tr-before))))
+        (c/ct-eq got exp)))))
+
+;; Parse RFC 8446 Section 4.4.2 certificate_list entries in [pos, end) (leaf + intermediates; empty per-entry extensions).
+(def- parse-cert-entries ((s str) (pos i64) (end i64) (acc (list xext/X509Cert))) -> (? (list xext/X509Cert))
+  (cond
+    ((fx= pos end) (if (null acc) nil (reverse acc)))
+    ((fx> (fx+ pos 3) end) nil)
+    (t
+     (let* ((dlen (u24-be-at s pos))
+            (doff (fx+ pos 3))
+            (dend (fx+ doff dlen)))
+       (if (or (fx<= dlen 0) (fx> (fx+ dend 2) end))
+         nil
+         (let* ((elen (tc/u16-be-at s dend))
+                (nxt (fx+ (fx+ dend 2) elen)))
+           (if (or (not (fx= elen 0)) (fx> nxt end))
+             nil
+             (match (x509/x509-parse-der (sub s doff dend))
+               ((r/Err _) nil)
+               ((r/Ok cert) (parse-cert-entries s nxt end (cons cert acc)))))))))))
+
+;; Verify full mTLS Client Certificate (strict RFC 8446 framing + RFC 5280 chain + clientAuth EKU),
+;; Client CertificateVerify (exact 68-byte Ed25519 body), and Client Finished HMAC in the bench responder.
+(def- srv-verify-mtls ((hl i64) (cfk str) (tr-sf str) (hs-bytes str) (cli-roots (list xext/X509Cert))) -> bool
+  (let ((n (len hs-bytes)))
+    (if (or (fx< n 12) (not (fx= (byte hs-bytes 0) 11)))
+      nil
+      (let* ((cc-len (u24-be-at hs-bytes 1))
+             (cc-end (fx+ 4 cc-len)))
+        (if (or (fx> (fx+ cc-end 4) n) (fx< cc-len 4) (not (fx= (byte hs-bytes 4) 0)))
+          nil
+          (let ((clist-len (u24-be-at hs-bytes 5)))
+            (if (not (fx= (fx+ 8 clist-len) cc-end))
+              nil
+              (let ((chain (parse-cert-entries hs-bytes 8 cc-end nil)))
+                (if (null chain)
+                  nil
+                  (let* ((leaf (car chain))
+                         (inters (cdr chain))
+                         (opts (xver/verifyopts-with-min-rsa-bits
+                                 (xver/verifyopts-with-eku (xver/x509-verify-opts 1750000000)
+                                                           (xext/oid-eku-client-auth))
+                                 2048)))
+                    (match (xver/x509-verify-chain leaf inters cli-roots opts)
+                      ((r/Err _) nil)
+                      ((r/Ok _)
+                       (if (not (fx= (byte hs-bytes cc-end) 15))
+                         nil
+                         (let* ((ccv-len (u24-be-at hs-bytes (fx+ cc-end 1)))
+                                (ccv-end (fx+ (fx+ cc-end 4) ccv-len)))
+                           (if (or (fx> ccv-end n) (not (fx= ccv-len 68))
+                                   (not (fx= (tc/u16-be-at hs-bytes (fx+ cc-end 4)) 2055))
+                                   (not (fx= (tc/u16-be-at hs-bytes (fx+ cc-end 6)) 64)))
+                             nil
+                             (let* ((cc-msg (sub hs-bytes 0 cc-end))
+                                    (ccv-msg (sub hs-bytes cc-end ccv-end))
+                                    (sig (sub hs-bytes (fx+ cc-end 8) (fx+ cc-end 72)))
+                                    (cv-in (cat "                                                                "
+                                                (cat "TLS 1.3, client CertificateVerify"
+                                                     (cat (bytes-byte 0) (tc/tls-hash hl (cat tr-sf cc-msg))))))
+                                    (cv-ok (match (xver/x509-verify-signature cv-in (xext/make-sigalg "" 'ed25519 nil) sig
+                                                                              (xext/x509cert-spki leaf) 2048 nil)
+                                             ((r/Ok ok) ok)
+                                             ((r/Err _) nil))))
+                               (and cv-ok
+                                    (verify-cfin-msg hl cfk (cat tr-sf (cat cc-msg ccv-msg)) hs-bytes ccv-end))))))))))))))))))
+
+;; Verify Client Finished HMAC (and for mTLS: Client Certificate chain + Client CertificateVerify Ed25519) on the server.
+(def- srv-verify-cfin ((cipher i64) (c-hs str) (tr-sf str) (cfin-wire str) (cli-roots (? (list xext/X509Cert)))) -> bool
   (let* ((ks (pqc/tls-slot-from-key (tc/tls-traffic-key cipher c-hs)))
          (iv (tc/tls-traffic-iv cipher c-hs))
          (inner (pqc/tls-slot-open cipher ks (tls/sansio-tls-nonce iv 0) (sub cfin-wire 0 5) (sub cfin-wire 5 (len cfin-wire))))
          (_w (secret-slot-wipe! ks)))
-    (if (or (null inner) (fx< (len inner) 37))
+    (if (or (null inner) (fx< (len inner) 37) (not (fx= (byte inner (fx- (len inner) 1)) 22)))
       nil
-      (if (null cli-pub)
-        (fx= (byte inner 0) 20)
-        (fx= (byte inner 0) 11)))))
+      (let* ((hl (tc/tls-cipher-hash-len cipher))
+             (cfk (tc/hkdf-expand-label-h hl c-hs "finished" "" hl))
+             (hs-bytes (sub inner 0 (fx- (len inner) 1))))
+        (if (null cli-roots)
+          (verify-cfin-msg hl cfk tr-sf hs-bytes 0)
+          (srv-verify-mtls hl cfk tr-sf hs-bytes cli-roots))))))
+
+;; Build stateless HMAC-authenticated HRR cookie carrying ch1-hash (zero retained server state across CH1 -> CH2).
+(def- mk-stateless-cookie ((hl i64) (ck-key str) (ch1-raw str)) -> str
+  (let* ((ch1-hash (tc/tls-hash hl ch1-raw))
+         (mac (tc/tls-hmac hl ck-key (cat "bench-cookie-v1" ch1-hash))))
+    (cat "bench-cookie-v1" (cat ch1-hash mac))))
+
+;; Verify stateless HMAC cookie in constant time and recover authenticated ch1-hash (or abort on tamper).
+(def- open-stateless-cookie ((hl i64) (ck-key str) (got-ck str)) -> str
+  (let ((need (fx+ 15 (fx* 2 hl))))
+    (if (or (not (fx= (len got-ck) need)) (not (equal (sub got-ck 0 15) "bench-cookie-v1")))
+      (error "tls_arm: invalid hrr cookie format")
+      (let* ((ch1-hash (sub got-ck 15 (fx+ 15 hl)))
+             (got-mac (sub got-ck (fx+ 15 hl) need))
+             (exp-mac (tc/tls-hmac hl ck-key (cat "bench-cookie-v1" ch1-hash))))
+        (if (c/ct-eq got-mac exp-mac)
+          ch1-hash
+          (error "tls_arm: hrr cookie mac mismatch"))))))
 
 ;; Run n complete 1-RTT TLS 1.3 handshakes (classic X25519 AES-128-GCM or PQ X25519MLKEM768 AES-256-GCM + optional mTLS).
+;; Production SansIO client (`lib/acr_tls_sansio_core.aln`) paired with a minimal bench responder executing all server
+;; crypto, stateless HMAC-SHA256 HRR cookie verification + transcript reconstruction, and RFC 8446 mTLS/Finished checks.
 (def- bench-tls-hs-loop ((i i64) (n i64) (cipher i64) (kex-pol i64) (hrr-p bool)
-                        (cfg tls/SansIoCfg) (srv-der str) (ed-key c/Ed25519Key)
-                        (cred (? tls/SansIoClientCred)) (cli-pub (? str)) (cr-msg str)
+                        (cfg tls/SansIoCfg) (srv-der str) (ed-key c/Ed25519Key) (ck-key str)
+                        (cred (? tls/SansIoClientCred)) (cli-roots (? (list xext/X509Cert))) (cr-msg str)
                         (seed str) (acc str)) -> str
   (if (fx>= i n)
     acc
-    (let* ((i0 (ok! (tls/sansio-init-ch cfg seed 4096)))
+    (let* ((hl (tc/tls-cipher-hash-len cipher))
+           (i0 (ok! (tls/sansio-init-ch cfg seed 4096)))
            (ctx0 (car i0)) (ch1-rec (cdr i0))
-           (hrr-msg (if hrr-p (mk-hrr-msg cipher 29 "bench-cookie-v1") ""))
-           (ctx-sh
+           (ctx-ch
              (if (not hrr-p)
-               (cons ctx0 (cons "" ch1-rec))
-               (match (tls/sansio-on-hs-record ctx0 cfg (tls/sansio-build-record 22 3 hrr-msg) 3 1750000000000 1750000005000 4096)
-                 ((tls/SansStepOk c-h ch2 _) (cons c-h (cons (sub ch1-rec 5 (len ch1-rec)) ch2)))
-                 (_ (error "tls_arm: hrr failed")))))
-           (ctx1 (car ctx-sh)) (ch1-raw (car (cdr ctx-sh))) (ch-act (cdr (cdr ctx-sh)))
-           (pch (parse-ch-kex ch-act)) (ch-msg (car pch)) (grp (car (cdr pch))) (cshare (cdr (cdr pch)))
+               (cons ctx0 ch1-rec)
+               (let ((hrr-msg (mk-hrr-msg cipher 0 (mk-stateless-cookie hl ck-key (sub ch1-rec 5 (len ch1-rec))))))
+                 (match (tls/sansio-on-hs-record ctx0 cfg (tls/sansio-build-record 22 3 hrr-msg) 3 1750000000000 1750000005000 4096)
+                   ((tls/SansStepOk c-h ch2 _) (cons c-h ch2))
+                   (_ (error "tls_arm: hrr failed"))))))
+           (ctx1 (car ctx-ch)) (ch-act (cdr ctx-ch))
+           (pch (parse-ch-kex ch-act))
+           (ch-msg (car pch)) (got-ck (car (cdr pch)))
+           (grp (car (cdr (cdr pch)))) (cshare (cdr (cdr (cdr pch))))
            (sx-sk (gen 32 37 (fx+ i 11)))
            (kex-pr (if (fx= grp 4588)
                      (let ((enc (ok! (kem/x25519-mlkem768-server-encaps cshare (gen 32 41 (fx+ i 3)) sx-sk))))
                        (cons (kem/kemenc-ct enc) (kem/kemenc-ss enc)))
                      (cons (ok! (c/x25519-base sx-sk)) (ok! (c/x25519 sx-sk cshare)))))
            (sh-msg (mk-sh-msg (gen 32 19 (fx+ i 5)) cipher grp (car kex-pr)))
-           (hl (tc/tls-cipher-hash-len cipher))
            (tr-sh (if hrr-p
-                    (cat (mk-hs 254 (tc/tls-hash hl ch1-raw)) (cat hrr-msg (cat ch-msg sh-msg)))
+                    (let ((ch1-hash (open-stateless-cookie hl ck-key got-ck)))
+                      (cat (mk-hs 254 ch1-hash) (cat (mk-hrr-msg cipher 0 got-ck) (cat ch-msg sh-msg))))
                     (cat ch-msg sh-msg)))
            (ef (build-enc-flight cipher tr-sh (cdr kex-pr) cr-msg srv-der ed-key))
            (fl (cat (tls/sansio-build-record 22 3 sh-msg) (car ef)))
@@ -186,115 +311,163 @@
       (match st
         ((tls/SansStepDone ctx-rdy cfin _)
          (progn
-           (must (srv-verify-cfin cipher (car (cdr ef)) cfin cli-pub) "cfin")
+           (must (srv-verify-cfin cipher (car (cdr ef)) (cdr (cdr ef)) cfin cli-roots) "cfin")
            (tls/sansio-scrub-ctx! ctx-rdy)
-           (bench-tls-hs-loop (fx+ i 1) n cipher kex-pol hrr-p cfg srv-der ed-key cred cli-pub cr-msg
+           (bench-tls-hs-loop (fx+ i 1) n cipher kex-pol hrr-p cfg srv-der ed-key ck-key cred cli-roots cr-msg
              (sha256 (sub cfin 0 32)) (sub cfin 0 32))))
         (_ (error "tls_arm: hs failed"))))))
 
-;; Setup and run one TLS 1.3 handshake benchmark row.
-(def- run-tls-hs ((n i64) (cipher i64) (kex-pol i64) (hrr-p bool) (mtls-p bool)) -> str
+;; Setup fixtures once outside timing, optionally warm up `wu` rounds, then run `n` TLS 1.3 handshakes.
+(def- run-tls-hs ((wu i64) (n i64) (cipher i64) (kex-pol i64) (hrr-p bool) (mtls-p bool)) -> (pair str f64) !io
   (let* ((srv-seed (gen 32 37 1))
          (srv-der (mk-cert srv-seed "bench.example" (xext/oid-eku-server-auth)))
          (ed-key (ok! (c/ed25519-expand-key srv-seed)))
+         (ck-key (gen 32 59 13))
          (cli-seed (gen 32 43 2))
          (cli-der (if mtls-p (mk-cert cli-seed "cli.example" (xext/oid-eku-client-auth)) ""))
-         (cli-pub (if mtls-p (ok! (c/ed25519-public-key cli-seed)) nil))
+         (cli-roots (if mtls-p (list (ok! (x509/x509-parse-der cli-der))) nil))
          (cred (if mtls-p (tls/make-sansioclientcred cli-der cli-seed) nil))
          (cr-msg (if mtls-p
                    (let ((sa (mk-ext 13 (cat (tc/bytes-u16-be 2) (tc/bytes-u16-be 2055)))))
                      (mk-hs 13 (cat (bytes-byte 0) (cat (tc/bytes-u16-be (len sa)) sa))))
                    ""))
-         (cfg (tls/make-sansiocfg 1 kex-pol "bench.example" "" (list srv-der) nil 100)))
-    (bench-tls-hs-loop 0 n cipher kex-pol hrr-p cfg srv-der ed-key cred cli-pub cr-msg (gen 32 53 7) "")))
+         (cfg (tls/make-sansiocfg 1 kex-pol "bench.example" "" (list srv-der) nil 100))
+         (seed0 (gen 32 53 7))
+         (_wu (if (fx> wu 0)
+                (bench-tls-hs-loop 0 wu cipher kex-pol hrr-p cfg srv-der ed-key ck-key cred cli-roots cr-msg seed0 "")
+                ""))
+         (t0 (sys-time-ns))
+         (out (bench-tls-hs-loop 0 n cipher kex-pol hrr-p cfg srv-der ed-key ck-key cred cli-roots cr-msg seed0 ""))
+         (t1 (sys-time-ns)))
+    (cons (c/sha256-hex out) (f64/ (f64 (fx- t1 t0)) 1000000.0))))
 
-;; Run n rounds of 16 KiB TLS 1.3 record seal + open via sansio-seal-app / sansio-open-app (full RFC 8446 record layer).
-(def- tls-rec-loop ((i i64) (n i64) (ctx tls/SansIoCoreCtx) (pt str) (last str)) -> str
+;; Run n rounds of TLS 1.3 record seal + open via sansio-seal-app / sansio-open-app (full RFC 8446 record layer).
+;; When `chk-p` is true (verify mode), asserts byte-for-byte round-trip plaintext equality on every iteration.
+(def- tls-rec-loop ((i i64) (n i64) (ctx tls/SansIoCoreCtx) (pt str) (chk-p bool)) -> (pair tls/SansIoCoreCtx str)
   (if (fx>= i n)
-    (progn (tls/sansio-scrub-ctx! ctx) last)
+    (cons ctx pt)
     (match (tls/sansio-seal-app ctx pt 16645)
       ((tls/SansStepOk c1 wire _)
        (match (tls/sansio-open-app c1 wire 16384)
          ((tls/SansStepOk c2 out _)
-          (tls-rec-loop (fx+ i 1) n c2 out (sub wire 5 37)))
+          (if (and chk-p (not (equal out pt)))
+            (error "tls_arm: record plaintext mismatch")
+            (tls-rec-loop (fx+ i 1) n c2 out chk-p)))
          (_ (error "tls_arm: open-app failed"))))
       (_ (error "tls_arm: seal-app failed")))))
 
-;; Setup one paired-direction READY SansIoCoreCtx for suite and time n plen-byte TLS 1.3 record rounds.
-(def- run-tls-rec ((cipher i64) (plen i64) (n i64)) -> str
+;; Setup one paired-direction READY SansIoCoreCtx outside timing, warm up `wu` rounds, time `n` record rounds, then scrub.
+(def- run-tls-rec ((wu i64) (n i64) (cipher i64) (plen i64) (chk-p bool)) -> (pair str f64) !io
   (let* ((hl (tc/tls-cipher-hash-len cipher))
          (sec (gen hl 37 (fxand cipher 255)))
          (pair-sl (secret-slot-from-bytes (cat sec sec)))
          (sid (if (fx= cipher (tls/SANSIO-CS-CHACHA20)) (tls/SANSIO-SUITE-CHACHA) (tls/SANSIO-SUITE-GCM)))
          (lim (if (fx= cipher (tls/SANSIO-CS-CHACHA20)) (tls/SANSIO-LIMIT-CHACHA) (tls/SANSIO-LIMIT-GCM)))
          (ctx0 (tls/make-sansiocorectx 1 1 0 0 lim sid nil pair-sl "" nil 0))
-         (pt (gen plen 131 17)))
-    (tls-rec-loop 0 n ctx0 pt "")))
+         (pt (gen plen 131 17))
+         (wres (if (fx> wu 0) (tls-rec-loop 0 wu ctx0 pt nil) (cons ctx0 pt)))
+         (t0 (sys-time-ns))
+         (res (tls-rec-loop 0 n (car wres) (cdr wres) chk-p))
+         (t1 (sys-time-ns))
+         (_sc (tls/sansio-scrub-ctx! (car res))))
+    (cons (c/sha256-hex (cdr res)) (f64/ (f64 (fx- t1 t0)) 1000000.0))))
+
+;; Borrow-only byte-for-byte equality check between two `!u8-vec` buffers over [i, n).
+(def- tvec-eq ((a &u8-vec) (b &u8-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref a i) (u8-vec-ref b i))) nil)
+    (t (tvec-eq a b (fx+ i 1) n))))
 
 ;; Zero-allocation QUIC 1-RTT packet seal + open + optional HP mask loop over cached Qso1RttKeys.
-(def- quic-1rtt-loop ((i i64) (n i64) (ek qso/Qso1RttKeys) (hdr str) (sample str) (do-hp bool)
-                      (pt !u8-vec) (ct !u8-vec) (bk !u8-vec) (plen i64) (last-hp str)) -> str
-  (if (fx>= i n)
+;; When `chk-p` is true (verify mode), asserts byte-for-byte round-trip plaintext equality on every packet.
+(def- quic-1rtt-loop ((i i64) (end i64) (ek qso/Qso1RttKeys) (hdr str) (sample str) (do-hp bool)
+                      (pt !u8-vec) (ct !u8-vec) (bk !u8-vec) (plen i64) (last-hp str) (chk-p bool)) -> str
+  (if (fx>= i end)
     (cat (bytes-from-tvec ct 0 32) last-hp)
     (let* (((ct1 !u8-vec) (qso/qso-epoch-seal-1rtt-into ct ek i hdr pt plen))
            (hp (if do-hp (qso/qso-epoch-hp-mask! ek t sample) ""))
-           ((bk1 !u8-vec) (qso/qso-epoch-open-1rtt-into! bk ek i hdr ct1 (fx+ plen 16))))
-      (quic-1rtt-loop (fx+ i 1) n ek hdr sample do-hp (u8-vec-copy pt 0 ct1 0 plen) ct1 bk1 plen hp))))
+           ((bk1 !u8-vec) (qso/qso-epoch-open-1rtt-into! bk ek i hdr ct1 (fx+ plen 16)))
+           (_chk (if (and chk-p (not (tvec-eq bk1 pt 0 plen)))
+                   (error "tls_arm: quic plaintext mismatch")
+                   nil)))
+      (quic-1rtt-loop (fx+ i 1) end ek hdr sample do-hp (u8-vec-copy pt 0 ct1 0 plen) ct1 bk1 plen hp chk-p))))
 
-;; Setup a symmetric Qso1RttKeys epoch (tx == rx so client self-opens) and run n QUIC 1-RTT seal+open rounds.
-(def- run-quic-1rtt ((plen i64) (do-hp bool) (n i64)) -> str
+;; Setup a symmetric Qso1RttKeys epoch outside timing, warm up `wu` rounds, time `n` QUIC 1-RTT rounds, then wipe.
+(def- run-quic-1rtt ((wu i64) (n i64) (plen i64) (do-hp bool) (chk-p bool)) -> (pair str f64) !io
   (let* ((sec (gen 32 37 9))
          (hp (gen 16 41 3))
          (s96 (secret-slot-from-bytes (cat sec (cat sec (cat hp hp)))))
          (cr (qso/make-qsoctx 1 1 (qso/QSO-SUITE-GCM128) (qso/QSO-AEAD-LIMIT-GCM) 0 0 0 0 nil nil s96 ""))
          (ek (ok! (qso/qso-epoch-keys-open cr)))
-         ((pt !u8-vec) (u8-vec-copy-str (u8-vec-make plen 0) 0 (gen plen 131 17)))
+         (pt0 (gen plen 131 17))
+         (hdr "1RTT-HDR-12B")
+         (sample (gen 16 17 5))
+         (_wu (if (fx> wu 0)
+                (quic-1rtt-loop 0 wu ek hdr sample do-hp
+                  (u8-vec-copy-str (u8-vec-make plen 0) 0 pt0)
+                  (u8-vec-make (fx+ plen 16) 0) (u8-vec-make plen 0) plen "" nil)
+                ""))
+         ((pt !u8-vec) (u8-vec-copy-str (u8-vec-make plen 0) 0 pt0))
          ((ct !u8-vec) (u8-vec-make (fx+ plen 16) 0))
          ((bk !u8-vec) (u8-vec-make plen 0))
-         (out (quic-1rtt-loop 0 n ek "1RTT-HDR-12B" (gen 16 17 5) do-hp pt ct bk plen ""))
+         (t0 (sys-time-ns))
+         (out (quic-1rtt-loop 0 n ek hdr sample do-hp pt ct bk plen "" chk-p))
+         (t1 (sys-time-ns))
          (_w1 (qso/qso-epoch-keys-wipe! ek))
          (_w2 (secret-slot-wipe! s96)))
-    out))
+    (cons (c/sha256-hex out) (f64/ (f64 (fx- t1 t0)) 1000000.0))))
 
-;; Run Noise_XX_25519_AESGCM_SHA256 10 MiB transport encrypt+decrypt (640 x 16 KiB frames per round) via zero-alloc FBIP NoiseSlotTransport.
+;; Run Noise_XX_25519_AESGCM_SHA256 transport encrypt+decrypt (640 x 16 KiB frames per round) via zero-alloc FBIP NoiseSlotTransport.
 (def- noise-aesgcm-chunks ((i i64) (chunks i64) (st ns/NoiseSlotTransport)
-                           (pt &u8-vec) (ct !u8-vec) (bk !u8-vec) (plen i64)) -> (pair ns/NoiseSlotTransport str)
+                           (pt &u8-vec) (ct !u8-vec) (bk !u8-vec) (plen i64) (chk-p bool)) -> (pair ns/NoiseSlotTransport str)
   (if (fx>= i chunks)
-    (cons st (bytes-from-tvec ct 0 32))
+    (cons st (bytes-from-tvec bk 0 plen))
     (let* (((ct1 !u8-vec) (ns/noise-slot-encrypt-into ct st pt plen))
            (st1 (ns/noise-slot-next-send st))
            ((bk1 !u8-vec) (ns/noise-slot-decrypt-into! bk st1 ct1 (fx+ plen 16)))
+           (_chk (if (and chk-p (not (tvec-eq bk1 pt 0 plen)))
+                   (error "tls_arm: noise plaintext mismatch")
+                   nil))
            (st2 (ns/noise-slot-next-recv st1)))
-      (noise-aesgcm-chunks (fx+ i 1) chunks st2 pt ct1 bk1 plen))))
+      (noise-aesgcm-chunks (fx+ i 1) chunks st2 pt ct1 bk1 plen chk-p))))
 
-;; Repeat n x 10 MiB Noise AESGCM transport encryption + decryption via SecretSlot VAES cache.
-(def- run-noise-aesgcm-10m ((n i64)) -> str
+;; Setup NoiseSlotTransport outside timing, warm up `wu` rounds, time `n` x 10 MiB rounds, then wipe.
+(def- run-noise-aesgcm-10m ((wu i64) (n i64) (chk-p bool)) -> (pair str f64) !io
   (let* ((k (gen 32 37 21))
          (cs (ok! (ns/cipher-init-with k 'aesgcm)))
          (ts (ns/make-transportstate cs cs (gen 32 0 0) nil t))
          (st0 (ok! (ns/noise-transport-into-slots ts)))
          (pt-s (gen 16384 131 17))
+         (st1 (if (fx> wu 0)
+                (let (((ptw !u8-vec) (u8-vec-copy-str (u8-vec-make 16384 0) 0 pt-s))
+                      ((ctw !u8-vec) (u8-vec-make 16400 0))
+                      ((bkw !u8-vec) (u8-vec-make 16384 0)))
+                  (car (noise-aesgcm-chunks 0 (fx* wu 640) st0 ptw ctw bkw 16384 nil)))
+                st0))
          ((pt !u8-vec) (u8-vec-copy-str (u8-vec-make 16384 0) 0 pt-s))
-         ((ct !u8-vec) (u8-vec-make 16400 0))
-         ((bk !u8-vec) (u8-vec-make 16384 0))
-         (res (noise-aesgcm-chunks 0 (fx* n 640) st0 pt ct bk 16384))
+         ((ct2 !u8-vec) (u8-vec-make 16400 0))
+         ((bk2 !u8-vec) (u8-vec-make 16384 0))
+         (t0 (sys-time-ns))
+         (res (noise-aesgcm-chunks 0 (fx* n 640) st1 pt ct2 bk2 16384 chk-p))
+         (t1 (sys-time-ns))
          (_w (ns/noise-slot-close! (car res))))
-    (cdr res)))
+    (cons (c/sha256-hex (cdr res)) (f64/ (f64 (fx- t1 t0)) 1000000.0))))
 
-;; Dispatch one workload for n iterations.
-(def- run-workload ((w str) (n i64)) -> str
+;; Dispatch one workload with `wu` warmup rounds and `n` timed/verified rounds: returns `(sha256-hex . elapsed-ms)`.
+(def- run-workload ((w str) (wu i64) (n i64) (chk-p bool)) -> (pair str f64) !io
   (cond
-    ((equal w "tls13_hs_x25519_aes128") (run-tls-hs n (tls/SANSIO-CS-AES128-GCM) 2 nil nil))
-    ((equal w "tls13_hs_pq_aes256") (run-tls-hs n (tls/SANSIO-CS-AES256-GCM) 1 nil nil))
-    ((equal w "tls13_hs_hrr_cookie") (run-tls-hs n (tls/SANSIO-CS-AES128-GCM) 0 t nil))
-    ((equal w "tls13_hs_mtls_pq") (run-tls-hs n (tls/SANSIO-CS-AES256-GCM) 1 nil t))
-    ((equal w "tls13_rec_aes128gcm_16k") (run-tls-rec (tls/SANSIO-CS-AES128-GCM) 16384 n))
-    ((equal w "tls13_rec_aes128gcm_1200b") (run-tls-rec (tls/SANSIO-CS-AES128-GCM) 1200 n))
-    ((equal w "tls13_rec_aes256gcm_16k") (run-tls-rec (tls/SANSIO-CS-AES256-GCM) 16384 n))
-    ((equal w "tls13_rec_chacha20_16k") (run-tls-rec (tls/SANSIO-CS-CHACHA20) 16384 n))
-    ((equal w "quic_1rtt_1200b") (run-quic-1rtt 1200 t n))
-    ((equal w "quic_1rtt_16k") (run-quic-1rtt 16384 nil n))
-    ((equal w "noise_xx_aesgcm_10m") (run-noise-aesgcm-10m n))
+    ((equal w "tls13_hs_x25519_aes128") (run-tls-hs wu n (tls/SANSIO-CS-AES128-GCM) 2 nil nil))
+    ((equal w "tls13_hs_pq_aes256") (run-tls-hs wu n (tls/SANSIO-CS-AES256-GCM) 1 nil nil))
+    ((equal w "tls13_hs_hrr_cookie") (run-tls-hs wu n (tls/SANSIO-CS-AES128-GCM) 2 t nil))
+    ((equal w "tls13_hs_mtls_pq") (run-tls-hs wu n (tls/SANSIO-CS-AES256-GCM) 1 nil t))
+    ((equal w "tls13_rec_aes128gcm_16k") (run-tls-rec wu n (tls/SANSIO-CS-AES128-GCM) 16384 chk-p))
+    ((equal w "tls13_rec_aes128gcm_1200b") (run-tls-rec wu n (tls/SANSIO-CS-AES128-GCM) 1200 chk-p))
+    ((equal w "tls13_rec_aes256gcm_16k") (run-tls-rec wu n (tls/SANSIO-CS-AES256-GCM) 16384 chk-p))
+    ((equal w "tls13_rec_chacha20_16k") (run-tls-rec wu n (tls/SANSIO-CS-CHACHA20) 16384 chk-p))
+    ((equal w "quic_1rtt_1200b") (run-quic-1rtt wu n 1200 t chk-p))
+    ((equal w "quic_1rtt_16k") (run-quic-1rtt wu n 16384 nil chk-p))
+    ((equal w "noise_xx_aesgcm_10m") (run-noise-aesgcm-10m wu n chk-p))
     (t (error (cat "tls_arm: unknown workload " w)))))
 
 ;; Ordered list of all 11 TLS/QUIC/Noise workloads.
@@ -303,24 +476,22 @@
         "tls13_rec_aes128gcm_16k" "tls13_rec_aes128gcm_1200b" "tls13_rec_aes256gcm_16k" "tls13_rec_chacha20_16k"
         "quic_1rtt_1200b" "quic_1rtt_16k" "noise_xx_aesgcm_10m"))
 
-;; Verify every workload passes end-to-end and print deterministic SHA-256 summary lines.
-(def- verify-loop ((ws (list str)) (acc (list str))) -> str
+;; Smoke-test every workload end-to-end (`vn` actual verified iterations) and print `<workload>/<vn>=<sha256>`.
+(def- verify-loop ((ws (list str)) (acc (list str))) -> str !io
   (if (null ws)
     (string-join (reverse acc) "\n")
     (let* ((w (car ws))
            (n (iters w))
-           (out (run-workload w (if (fx> n 50) 10 n))))
-      (verify-loop (cdr ws) (cons (cat w "/" (str n) "=" (c/sha256-hex out)) acc)))))
+           (vn (if (fx> n 50) 10 n))
+           (res (run-workload w 0 vn t)))
+      (verify-loop (cdr ws) (cons (cat w "/" (str vn) "=" (car res)) acc)))))
 
-;; Warm up then time one workload, returning elapsed milliseconds as a string.
+;; Warm up then time one steady-state workload (setup/teardown outside timing), returning elapsed ms as a string.
 (def- time-workload ((w str)) -> str !io
   (let* ((n (iters w))
          (wu (let ((q (fx/ n 10))) (if (fx< q 1) 1 q)))
-         (_ (run-workload w wu))
-         (t0 (sys-time-ns))
-         (_out (run-workload w n))
-         (t1 (sys-time-ns)))
-    (str (f64/ (f64 (fx- t1 t0)) 1000000.0))))
+         (res (run-workload w wu n nil)))
+    (str (cdr res))))
 
 ;; Benchmark arm entry point.
 (def main ((action str)) -> str !io

@@ -1,9 +1,10 @@
 /* bench/crypto/tls_baseline_openssl.c -- OpenSSL 3.5.9 libssl/libcrypto arm for the RFC 8446 TLS 1.3 SansIO,
  * RFC 9001 QUIC 1-RTT packet protection, and Noise rev 34 AESGCM benchmark suite.
  * Build: gcc -std=c11 -O3 -march=native -Wall -Wextra -Werror tls_baseline_openssl.c -o tls-openssl -lssl -lcrypto
- * Usage: tls-openssl verify | tls-openssl <workload> */
+ * Usage: tls-openssl version | tls-openssl verify | tls-openssl <workload> */
 #define _POSIX_C_SOURCE 200809L
 #include <openssl/bio.h>
+#include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/sha.h>
@@ -104,7 +105,7 @@ static void drive_hs(SSL *cli, SSL *srv, int hrr) {
   must(c_done && s_done, "hs finish");
 }
 
-static void w_tls_hs(int n, const char *suite, const char *grp, int hrr, int mtls, unsigned char out32[32]) {
+static double w_tls_hs(int wu, int n, const char *suite, const char *grp, int hrr, int mtls, char hex65[65]) {
   unsigned char sseed[32], cseed[32];
   gen(sseed, 32, 37, 1);
   gen(cseed, 32, 43, 2);
@@ -138,31 +139,40 @@ static void w_tls_hs(int n, const char *suite, const char *grp, int hrr, int mtl
   }
 
   unsigned char acc[32] = {0};
-  for (int i = 0; i < n; i++) {
-    SSL *cli = SSL_new(cctx), *srv = SSL_new(sctx);
-    BIO *b1 = NULL, *b2 = NULL;
-    must(cli && srv && BIO_new_bio_pair(&b1, 65536, &b2, 65536), "pair");
-    SSL_set_bio(cli, b1, b1);
-    SSL_set_bio(srv, b2, b2);
-    SSL_set_connect_state(cli);
-    SSL_set_accept_state(srv);
-    must(SSL_set_tlsext_host_name(cli, "bench.example"), "sni");
-    must(SSL_set1_host(cli, "bench.example"), "host");
-    drive_hs(cli, srv, hrr);
-    must(SSL_get_verify_result(cli) == X509_V_OK, "cli verify");
-    if (mtls) must(SSL_get_verify_result(srv) == X509_V_OK, "srv verify");
-    size_t fl = SSL_get_finished(cli, acc, 32);
-    must(fl >= 32, "fin");
-    SSL_free(cli);
-    SSL_free(srv);
+  for (int phase = 0; phase < 2; phase++) {
+    int count = (phase == 0) ? wu : n;
+    double t0 = (phase == 1) ? now_ms() : 0.0;
+    for (int i = 0; i < count; i++) {
+      SSL *cli = SSL_new(cctx), *srv = SSL_new(sctx);
+      BIO *b1 = NULL, *b2 = NULL;
+      must(cli && srv && BIO_new_bio_pair(&b1, 65536, &b2, 65536), "pair");
+      SSL_set_bio(cli, b1, b1);
+      SSL_set_bio(srv, b2, b2);
+      SSL_set_connect_state(cli);
+      SSL_set_accept_state(srv);
+      must(SSL_set_tlsext_host_name(cli, "bench.example"), "sni");
+      must(SSL_set1_host(cli, "bench.example"), "host");
+      drive_hs(cli, srv, hrr);
+      must(SSL_get_verify_result(cli) == X509_V_OK, "cli verify");
+      if (mtls) must(SSL_get_verify_result(srv) == X509_V_OK, "srv verify");
+      size_t fl = SSL_get_finished(cli, acc, 32);
+      must(fl >= 32, "fin");
+      SSL_free(cli);
+      SSL_free(srv);
+    }
+    if (phase == 1) {
+      double dt = now_ms() - t0;
+      sha256_hex(acc, 32, hex65);
+      SSL_CTX_free(sctx); SSL_CTX_free(cctx);
+      X509_free(scert); EVP_PKEY_free(skey);
+      if (mtls) { X509_free(ccert); EVP_PKEY_free(ckey); }
+      return dt;
+    }
   }
-  memcpy(out32, acc, 32);
-  SSL_CTX_free(sctx); SSL_CTX_free(cctx);
-  X509_free(scert); EVP_PKEY_free(skey);
-  if (mtls) { X509_free(ccert); EVP_PKEY_free(ckey); }
+  return 0.0;
 }
 
-static void w_tls_rec(int n, int plen, const char *suite, unsigned char out32[32]) {
+static double w_tls_rec(int wu, int n, int chk, int plen, const char *suite, char hex65[65]) {
   unsigned char sseed[32];
   gen(sseed, 32, 37, 1);
   EVP_PKEY *skey = NULL; X509 *scert = NULL;
@@ -184,24 +194,33 @@ static void w_tls_rec(int n, int plen, const char *suite, unsigned char out32[32
   drive_hs(cli, srv, 0);
 
   static unsigned char buf[16384], rx[16384];
-  gen(buf, (size_t)plen, 131, 17);
-  for (int i = 0; i < n; i++) {
-    must(SSL_write(cli, buf, plen) == plen, "SSL_write");
-    must(SSL_read(srv, rx, plen) == plen, "SSL_read");
-    memcpy(buf, rx, (size_t)plen);
+  unsigned char *cur = buf, *nxt = rx;
+  gen(cur, (size_t)plen, 131, 17);
+  for (int i = 0; i < wu; i++) {
+    must(SSL_write(cli, cur, plen) == plen, "SSL_write wu");
+    must(SSL_read(srv, nxt, plen) == plen, "SSL_read wu");
+    unsigned char *tmp = cur; cur = nxt; nxt = tmp;
   }
-  memcpy(out32, buf, 32);
+  double t0 = now_ms();
+  for (int i = 0; i < n; i++) {
+    must(SSL_write(cli, cur, plen) == plen, "SSL_write");
+    must(SSL_read(srv, nxt, plen) == plen, "SSL_read");
+    if (chk) must(memcmp(nxt, cur, (size_t)plen) == 0, "rec pt eq");
+    unsigned char *tmp = cur; cur = nxt; nxt = tmp;
+  }
+  double dt = now_ms() - t0;
+  sha256_hex(cur, (size_t)plen, hex65);
   SSL_free(cli); SSL_free(srv);
   SSL_CTX_free(sctx); SSL_CTX_free(cctx);
   X509_free(scert); EVP_PKEY_free(skey);
+  return dt;
 }
 
-static void w_quic_1rtt(int n, int plen, int do_hp, unsigned char out32[32]) {
+static double w_quic_1rtt(int wu, int n, int chk, int plen, int do_hp, char hex65[65]) {
   unsigned char key[16], iv[12], nonce[12], hp_key[16], sample[16], hp_out[16];
   const unsigned char hdr[12] = "1RTT-HDR-12B";
   static unsigned char pt[16384], ct[16400], back[16384];
   gen(key, 16, 37, 9); gen(iv, 12, 41, 7); gen(hp_key, 16, 41, 3); gen(sample, 16, 17, 5);
-  gen(pt, (size_t)plen, 131, 17);
   EVP_CIPHER *gcm = EVP_CIPHER_fetch(NULL, "AES-128-GCM", NULL);
   EVP_CIPHER *ecb = EVP_CIPHER_fetch(NULL, "AES-128-ECB", NULL);
   EVP_CIPHER_CTX *enc = EVP_CIPHER_CTX_new(), *dec = EVP_CIPHER_CTX_new(), *hp = EVP_CIPHER_CTX_new();
@@ -209,29 +228,38 @@ static void w_quic_1rtt(int n, int plen, int do_hp, unsigned char out32[32]) {
   must(EVP_EncryptInit_ex2(enc, gcm, key, iv, NULL) && EVP_DecryptInit_ex2(dec, gcm, key, iv, NULL), "gcm init");
   must(EVP_EncryptInit_ex2(hp, ecb, hp_key, NULL, NULL) && EVP_CIPHER_CTX_set_padding(hp, 0), "hp init");
   int len = 0;
-  for (int i = 0; i < n; i++) {
-    memcpy(nonce, iv, 12);
-    uint64_t pn = (uint64_t)i;
-    for (int j = 0; j < 8; j++) nonce[11 - j] ^= (unsigned char)((pn >> (j * 8)) & 255);
-    must(EVP_EncryptInit_ex2(enc, NULL, NULL, nonce, NULL), "q enc reinit");
-    must(EVP_EncryptUpdate(enc, NULL, &len, hdr, 12), "q enc aad");
-    must(EVP_EncryptUpdate(enc, ct, &len, pt, plen) && len == plen, "q enc");
-    must(EVP_EncryptFinal_ex(enc, ct + plen, &len), "q enc fin");
-    must(EVP_CIPHER_CTX_ctrl(enc, EVP_CTRL_AEAD_GET_TAG, 16, ct + plen), "q tag");
-    if (do_hp) must(EVP_EncryptUpdate(hp, hp_out, &len, sample, 16) && len == 16, "q hp");
-    must(EVP_DecryptInit_ex2(dec, NULL, NULL, nonce, NULL), "q dec reinit");
-    must(EVP_DecryptUpdate(dec, NULL, &len, hdr, 12), "q dec aad");
-    must(EVP_DecryptUpdate(dec, back, &len, ct, plen) && len == plen, "q dec");
-    must(EVP_CIPHER_CTX_ctrl(dec, EVP_CTRL_AEAD_SET_TAG, 16, ct + plen), "q set tag");
-    must(EVP_DecryptFinal_ex(dec, back + plen, &len) > 0, "q open");
-    memcpy(pt, ct, (size_t)plen);
+  double dt = 0.0;
+  for (int phase = 0; phase < 2; phase++) {
+    int count = (phase == 0) ? wu : n;
+    gen(pt, (size_t)plen, 131, 17);
+    double t0 = (phase == 1) ? now_ms() : 0.0;
+    for (int i = 0; i < count; i++) {
+      memcpy(nonce, iv, 12);
+      uint64_t pn = (uint64_t)i;
+      for (int j = 0; j < 8; j++) nonce[11 - j] ^= (unsigned char)((pn >> (j * 8)) & 255);
+      must(EVP_EncryptInit_ex2(enc, NULL, NULL, nonce, NULL), "q enc reinit");
+      must(EVP_EncryptUpdate(enc, NULL, &len, hdr, 12), "q enc aad");
+      must(EVP_EncryptUpdate(enc, ct, &len, pt, plen) && len == plen, "q enc");
+      must(EVP_EncryptFinal_ex(enc, ct + plen, &len), "q enc fin");
+      must(EVP_CIPHER_CTX_ctrl(enc, EVP_CTRL_AEAD_GET_TAG, 16, ct + plen), "q tag");
+      if (do_hp) must(EVP_EncryptUpdate(hp, hp_out, &len, sample, 16) && len == 16, "q hp");
+      must(EVP_DecryptInit_ex2(dec, NULL, NULL, nonce, NULL), "q dec reinit");
+      must(EVP_DecryptUpdate(dec, NULL, &len, hdr, 12), "q dec aad");
+      must(EVP_DecryptUpdate(dec, back, &len, ct, plen) && len == plen, "q dec");
+      must(EVP_CIPHER_CTX_ctrl(dec, EVP_CTRL_AEAD_SET_TAG, 16, ct + plen), "q set tag");
+      must(EVP_DecryptFinal_ex(dec, back + plen, &len) > 0, "q open");
+      if (phase == 1 && chk) must(memcmp(back, pt, (size_t)plen) == 0, "q pt eq");
+      memcpy(pt, ct, (size_t)plen);
+    }
+    if (phase == 1) dt = now_ms() - t0;
   }
-  memcpy(out32, ct, 32);
+  sha256_hex(ct, 32, hex65);
   EVP_CIPHER_CTX_free(enc); EVP_CIPHER_CTX_free(dec); EVP_CIPHER_CTX_free(hp);
   EVP_CIPHER_free(gcm); EVP_CIPHER_free(ecb);
+  return dt;
 }
 
-static void w_noise_aesgcm_10m(int n, unsigned char out32[32]) {
+static double w_noise_aesgcm_10m(int wu, int n, int chk, char hex65[65]) {
   enum { CHUNK = 16384 };
   unsigned char key[32], nonce[12] = {0};
   static unsigned char pt[CHUNK], ct[CHUNK + 16], back[CHUNK];
@@ -241,9 +269,22 @@ static void w_noise_aesgcm_10m(int n, unsigned char out32[32]) {
   EVP_CIPHER_CTX *enc = EVP_CIPHER_CTX_new(), *dec = EVP_CIPHER_CTX_new();
   must(gcm && enc && dec, "noise ctx");
   must(EVP_EncryptInit_ex2(enc, gcm, key, nonce, NULL) && EVP_DecryptInit_ex2(dec, gcm, key, nonce, NULL), "n init");
-  int len = 0, total = n * 640;
-  for (int i = 0; i < total; i++) {
-    uint64_t ctr = (uint64_t)i;
+  int len = 0;
+  uint64_t ctr = 0;
+  for (int i = 0; i < wu * 640; i++, ctr++) {
+    for (int j = 0; j < 8; j++) nonce[11 - j] = (unsigned char)((ctr >> (j * 8)) & 255);
+    must(EVP_EncryptInit_ex2(enc, NULL, NULL, nonce, NULL), "n enc wu");
+    must(EVP_EncryptUpdate(enc, ct, &len, pt, CHUNK) && len == CHUNK, "n enc");
+    must(EVP_EncryptFinal_ex(enc, ct + CHUNK, &len), "n enc fin");
+    must(EVP_CIPHER_CTX_ctrl(enc, EVP_CTRL_AEAD_GET_TAG, 16, ct + CHUNK), "n get tag");
+    must(EVP_DecryptInit_ex2(dec, NULL, NULL, nonce, NULL), "n dec wu");
+    must(EVP_DecryptUpdate(dec, back, &len, ct, CHUNK) && len == CHUNK, "n dec");
+    must(EVP_CIPHER_CTX_ctrl(dec, EVP_CTRL_AEAD_SET_TAG, 16, ct + CHUNK), "n set tag");
+    must(EVP_DecryptFinal_ex(dec, back + CHUNK, &len) > 0, "n open");
+  }
+  double t0 = now_ms();
+  int total = n * 640;
+  for (int i = 0; i < total; i++, ctr++) {
     for (int j = 0; j < 8; j++) nonce[11 - j] = (unsigned char)((ctr >> (j * 8)) & 255);
     must(EVP_EncryptInit_ex2(enc, NULL, NULL, nonce, NULL), "n enc reinit");
     must(EVP_EncryptUpdate(enc, ct, &len, pt, CHUNK) && len == CHUNK, "n enc");
@@ -253,9 +294,12 @@ static void w_noise_aesgcm_10m(int n, unsigned char out32[32]) {
     must(EVP_DecryptUpdate(dec, back, &len, ct, CHUNK) && len == CHUNK, "n dec");
     must(EVP_CIPHER_CTX_ctrl(dec, EVP_CTRL_AEAD_SET_TAG, 16, ct + CHUNK), "n set tag");
     must(EVP_DecryptFinal_ex(dec, back + CHUNK, &len) > 0, "n open");
+    if (chk) must(memcmp(back, pt, CHUNK) == 0, "n pt eq");
   }
-  memcpy(out32, ct, 32);
+  double dt = now_ms() - t0;
+  sha256_hex(back, CHUNK, hex65);
   EVP_CIPHER_CTX_free(enc); EVP_CIPHER_CTX_free(dec); EVP_CIPHER_free(gcm);
+  return dt;
 }
 
 static int iters_of(const char *w) {
@@ -274,46 +318,47 @@ static int iters_of(const char *w) {
   return 0;
 }
 
-static void run_w(const char *w, int n, unsigned char out32[32]) {
-  if (strcmp(w, "tls13_hs_x25519_aes128") == 0) w_tls_hs(n, "TLS_AES_128_GCM_SHA256", "X25519", 0, 0, out32);
-  else if (strcmp(w, "tls13_hs_pq_aes256") == 0) w_tls_hs(n, "TLS_AES_256_GCM_SHA384", "X25519MLKEM768", 0, 0, out32);
-  else if (strcmp(w, "tls13_hs_hrr_cookie") == 0) w_tls_hs(n, "TLS_AES_128_GCM_SHA256", "X25519", 1, 0, out32);
-  else if (strcmp(w, "tls13_hs_mtls_pq") == 0) w_tls_hs(n, "TLS_AES_256_GCM_SHA384", "X25519MLKEM768", 0, 1, out32);
-  else if (strcmp(w, "tls13_rec_aes128gcm_16k") == 0) w_tls_rec(n, 16384, "TLS_AES_128_GCM_SHA256", out32);
-  else if (strcmp(w, "tls13_rec_aes128gcm_1200b") == 0) w_tls_rec(n, 1200, "TLS_AES_128_GCM_SHA256", out32);
-  else if (strcmp(w, "tls13_rec_aes256gcm_16k") == 0) w_tls_rec(n, 16384, "TLS_AES_256_GCM_SHA384", out32);
-  else if (strcmp(w, "tls13_rec_chacha20_16k") == 0) w_tls_rec(n, 16384, "TLS_CHACHA20_POLY1305_SHA256", out32);
-  else if (strcmp(w, "quic_1rtt_1200b") == 0) w_quic_1rtt(n, 1200, 1, out32);
-  else if (strcmp(w, "quic_1rtt_16k") == 0) w_quic_1rtt(n, 16384, 0, out32);
-  else if (strcmp(w, "noise_xx_aesgcm_10m") == 0) w_noise_aesgcm_10m(n, out32);
-  else die("unknown workload");
+static double run_w(const char *w, int wu, int n, int chk, char hex65[65]) {
+  if (strcmp(w, "tls13_hs_x25519_aes128") == 0) return w_tls_hs(wu, n, "TLS_AES_128_GCM_SHA256", "X25519", 0, 0, hex65);
+  if (strcmp(w, "tls13_hs_pq_aes256") == 0) return w_tls_hs(wu, n, "TLS_AES_256_GCM_SHA384", "X25519MLKEM768", 0, 0, hex65);
+  if (strcmp(w, "tls13_hs_hrr_cookie") == 0) return w_tls_hs(wu, n, "TLS_AES_128_GCM_SHA256", "X25519", 1, 0, hex65);
+  if (strcmp(w, "tls13_hs_mtls_pq") == 0) return w_tls_hs(wu, n, "TLS_AES_256_GCM_SHA384", "X25519MLKEM768", 0, 1, hex65);
+  if (strcmp(w, "tls13_rec_aes128gcm_16k") == 0) return w_tls_rec(wu, n, chk, 16384, "TLS_AES_128_GCM_SHA256", hex65);
+  if (strcmp(w, "tls13_rec_aes128gcm_1200b") == 0) return w_tls_rec(wu, n, chk, 1200, "TLS_AES_128_GCM_SHA256", hex65);
+  if (strcmp(w, "tls13_rec_aes256gcm_16k") == 0) return w_tls_rec(wu, n, chk, 16384, "TLS_AES_256_GCM_SHA384", hex65);
+  if (strcmp(w, "tls13_rec_chacha20_16k") == 0) return w_tls_rec(wu, n, chk, 16384, "TLS_CHACHA20_POLY1305_SHA256", hex65);
+  if (strcmp(w, "quic_1rtt_1200b") == 0) return w_quic_1rtt(wu, n, chk, 1200, 1, hex65);
+  if (strcmp(w, "quic_1rtt_16k") == 0) return w_quic_1rtt(wu, n, chk, 16384, 0, hex65);
+  if (strcmp(w, "noise_xx_aesgcm_10m") == 0) return w_noise_aesgcm_10m(wu, n, chk, hex65);
+  die("unknown workload");
+  return 0.0;
 }
 
 int main(int argc, char **argv) {
-  if (argc != 2) die("usage: tls-openssl verify|<workload>");
+  if (argc != 2) die("usage: tls-openssl version|verify|<workload>");
+  if (strcmp(argv[1], "version") == 0) {
+    printf("%s\n", OpenSSL_version(OPENSSL_VERSION_STRING));
+    return 0;
+  }
   static const char *ws[11] = {
     "tls13_hs_x25519_aes128", "tls13_hs_pq_aes256", "tls13_hs_hrr_cookie", "tls13_hs_mtls_pq",
     "tls13_rec_aes128gcm_16k", "tls13_rec_aes128gcm_1200b", "tls13_rec_aes256gcm_16k", "tls13_rec_chacha20_16k",
     "quic_1rtt_1200b", "quic_1rtt_16k", "noise_xx_aesgcm_10m"
   };
-  unsigned char out[32];
+  char hx[65];
   if (strcmp(argv[1], "verify") == 0) {
     for (int i = 0; i < 11; i++) {
       int n = iters_of(ws[i]);
-      run_w(ws[i], n > 50 ? 10 : n, out);
-      char hx[65];
-      sha256_hex(out, 32, hx);
-      printf("%s/%d=%s\n", ws[i], n, hx);
+      int vn = n > 50 ? 10 : n;
+      run_w(ws[i], 0, vn, 1, hx);
+      printf("%s/%d=%s\n", ws[i], vn, hx);
     }
     return 0;
   }
   int n = iters_of(argv[1]);
   int wu = n / 10;
   if (wu < 1) wu = 1;
-  run_w(argv[1], wu, out);
-  double t0 = now_ms();
-  run_w(argv[1], n, out);
-  double t1 = now_ms();
-  printf("%.3f\n", t1 - t0);
+  double dt = run_w(argv[1], wu, n, 0, hx);
+  printf("%.3f\n", dt);
   return 0;
 }

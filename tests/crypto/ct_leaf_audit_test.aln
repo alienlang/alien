@@ -167,6 +167,8 @@
     (list "x64 unzeroized xmm0 round key" "f30f6f07 c3" "F" "secret left in xmm0")
     (list "x64 unzeroized stack round-key slot" "4883ec10 f30f6f07 f30f7f0424 660fefc0 4883c410 c3" "F" "stack cells hold secret")
     (list "x64 zeroized stack round-key slot" "4883ec10 f30f6f07 f30f7f0424 660fefc0 f30f7f0424 4883c410 c3" "P" "")
+    (list "x64 lea rsp teardown at entry_sp passes" "4883ec10 488d642410 c3" "P" "")
+    (list "x64 lea rbp at entry_sp passes" "488d2c24 c3" "P" "")
     (list "x64 legacy pxor leaves ymm upper half" "c5fe6f07 660fefc0 c3" "F" "ymm0.hi")
     (list "x64 vzeroupper + pxor wipes ymm" "c5fe6f07 c5f877 660fefc0 c3" "P" "")
     (list "x64 vpxor zero idiom" "c5fe6f07 c5fdefc0 c3" "P" "")
@@ -380,7 +382,13 @@
           "F" "stack load above the entry stack pointer" "xa_lf_fast_alien_aes128_gcm_ctx_seal")
     (list "x64 aes128_ecb_ctx_encrypt_block r15 read rejected"
           "4c89f8 c3"
-          "F" "TC-free shim must not read or write r15" "xa_lf_fast_alien_aes128_ecb_ctx_encrypt_block")))
+          "F" "TC-free shim must not read or write r15" "xa_lf_fast_alien_aes128_ecb_ctx_encrypt_block")
+    (list "x64 pk4 entry X-downgrade stack store rejected"
+          "4889e1 4829e1 4801e1 48c70141414141"
+          "F" "stack store at unbounded or unproved offset" "alien_sha256")
+    (list "x64 pk6 slow shim rep stosb rejected"
+          "b910000000 b800000000 f3aa c3"
+          "F" "rep stos forbidden on shim/context/TCB pointer" "xa_lf_slow_alien_sha256")))
 
 ;; Synthetic AArch64 machine-code cases (label hex expect-pass needle [leaf policy]).
 (def- a64-cases () -> (list (list str))
@@ -520,15 +528,94 @@
           "00000014"
           "F" "fast hash shim has no reachable tail-jump exit" "xa_lf_fast_alien_sha256")
     ;; Seal Round-3 AArch64 hardening regressions (pk-8 buf store/non-fast load in exit, exact CATCH_REC offset).
-    (list "a64 R3 pk8 exit forging buf[128] store rejected"
-          "300080d2 304100f9 c0035fd6"
+    (list "a64 R3 pk8 exit forging buf[136] store rejected"
+          "300080d2 304500f9 c0035fd6"
           "F" "TC save buffer store forbidden outside outlined entry helper" "__xa_a64_tramp_exit")
     (list "a64 R3 pk8 exit unguarded non-fast load [x9,#112] rejected"
           "203940f9 c0035fd6"
-          "F" "non-fast-slot TC save buffer load without proven buf[128] != 0" "__xa_a64_tramp_exit")
+          "F" "non-fast-slot TC save buffer load without proven buf[136] != 0" "__xa_a64_tramp_exit")
+    (list "a64 R3 pk8 exit storing x9 to shifted TCB+73904 rejected"
+          "914b4091 295a00f9 c0035fd6"
+          "F" "outlined exit/catch must restore saved save-chain head to [TCB+73904]" "__xa_a64_tramp_exit")
+    (list "a64 R3 pk8 entry publish TCB+73904 before saving buf[144] rejected"
+          "914b4091 295a00f9 c0035fd6"
+          "F" "outlined entry must save TCB[73904] to buf[144] before publishing x9" "__xa_a64_tramp_entry")
+    (list "a64 R3 pk8 entry overwrite buf[144] after publish TCB+73904 rejected"
+          "914b4091 305a40f9 304900f9 295a00f9 304900f9 c0035fd6"
+          "F" "outlined entry cannot overwrite buf[144] after publishing x9 to TCB[73904]" "__xa_a64_tramp_entry")
+    (list "a64 R3 pk8 entry indexed class-6 store to TCB+73904 rejected"
+          "101684d2 3000a0f2 9f6b30f8 c0035fd6"
+          "F" "store through disallowed context subkind" "__xa_a64_tramp_entry")
+    (list "a64 R3 pk8 entry 32-bit stp w16,wzr to buf[144] does not credit bit 27"
+          "914b4091 305a40f9 307d1229 295a00f9 c0035fd6"
+          "F" "outlined entry must save TCB[73904] to buf[144] before publishing x9" "__xa_a64_tramp_entry")
+    (list "a64 R3 pk8 entry stp x9,xzr then overwrite buf[144] rejected via MAY bit 29"
+          "914b4091 305a40f9 304900f9 297e0ba9 304900f9 c0035fd6"
+          "F" "outlined entry cannot overwrite buf[144] after publishing x9 to TCB[73904]" "__xa_a64_tramp_entry")
+    (list "a64 R3 pk8 entry store through loaded TCB[73904] chain head rejected"
+          "914b4091 305a40f9 304900f9 295a00f9 305a40f9 104a00f9 c0035fd6"
+          "F" "store through disallowed context subkind" "__xa_a64_tramp_entry")
+    (list "a64 R3 pk8 exit k==6 indexed load rejected"
+          "100080d2 906b70f8 c0035fd6"
+          "F" "load through untyped/invalid TCB-derived pointer forbidden" "__xa_a64_tramp_exit")
+    (list "a64 R3 pk8 exit k==3 untyped load rejected"
+          "100040f9 c0035fd6"
+          "F" "untyped/global load forbidden in outlined trampoline helper" "__xa_a64_tramp_exit")
+    (list "a64 R3 pk8 exit untagged TCB_HI store rejected"
+          "600000b5 91474091 02000014 914b4091 3f5a00f9 c0035fd6"
+          "F" "store through untagged shifted TCB register forbidden" "__xa_a64_tramp_exit")
+    (list "a64 R3 pk8 exit untagged TCB_HI load rejected"
+          "600000b5 91474091 02000014 914b4091 305a40f9 c0035fd6"
+          "F" "load through untagged shifted TCB register forbidden" "__xa_a64_tramp_exit")))
+
+;; AArch64 CATCH_REC_NEXT bounds, ChaCha20 HW leaf, and pre-expanded AES/HKDF shim synthetic regressions.
+(def- a64-shim-hardening-cases-b () -> (list (list str))
+  (list
+    (list "a64 R3 pk8 entry unguarded CATCH_REC+32 store rejected"
+          "8a434091 4a011191 4a810091 eb030091 4b0900f9 c0035fd6"
+          "F" "store through disallowed context subkind" "__xa_a64_tramp_entry")
+    (list "a64 R3 pk8 entry CATCH_REC+32 loop forgery rejected"
+          "8a434091 4a011191 6c1c80d2 4a810091 8c0500d1 ccffffb5 eb030091 4b0900f9 c0035fd6"
+          "F" "store through disallowed context subkind" "__xa_a64_tramp_entry")
+    (list "a64 R3 pk8 entry CATCH_REC+32 gap-check-only without <69632 rejected"
+          "8a434091 4a011191 4a810091 8b3f4091 6b811e91 5f010beb 60000054 eb030091 4b0900f9 c0035fd6"
+          "F" "store through disallowed context subkind" "__xa_a64_tramp_entry")
+    (list "a64 R3 pk8 entry skipped null check TCB[208]+32 rejected"
+          "8a6b40f9 4a810091 8b3f4091 6b811e91 5f010beb 62000054 f0030091 500900f9 c0035fd6"
+          "F" "store through disallowed context subkind" "__xa_a64_tramp_entry")
+    (list "a64 R3 pk8 entry nullable TCB[208] loop to TCB[496] rejected"
+          "8a6b40f9 8b3f4091 6b811e91 8c830791 4a810091 5f010beb a2000054 5f010ceb 81ffff54 f0030091 500900f9 c0035fd6"
+          "F" "store through disallowed context subkind" "__xa_a64_tramp_entry")
+    (list "a64 R3 pk8 entry narrow 32-bit ldr w10,[x28,#208] rejected at load"
+          "8a6b40b9 6a0000b5 4a810091 f0030091 500900f9 c0035fd6"
+          "F" "load from unlisted or misaligned TCB offset forbidden" "__xa_a64_tramp_entry")
+    (list "a64 R3 pk8 entry buf[0] scalar laundering into CATCH_REC rejected"
+          "2a8288d2 2a0100f9 2a0140f9 6a0000b4 f0030091 500900f9 c0035fd6"
+          "F" "invalid value stored to TC save buffer" "__xa_a64_tramp_entry")
+    (list "a64 R3 pk8 entry TCB_HI direct catch-array store rejected"
+          "8a0b4091 2b8288d2 4b0d01f9 c0035fd6"
+          "F" "direct TCB store into catch-record array forbidden" "__xa_a64_tramp_entry")
+    (list "a64 R3 pk8 entry wide str q0,[x28,#352] overlapping TCB[360] rejected"
+          "805b803d c0035fd6"
+          "F" "invalid value stored to TCB trap FP/SP" "__xa_a64_tramp_entry")
+    (list "a64 R3 pk8 entry wide str q0,[x28,#344] overlapping TCB[352] rejected"
+          "8057803d c0035fd6"
+          "F" "invalid value stored to TCB trap FP/SP" "__xa_a64_tramp_entry")
+    (list "a64 R3 pk8 entry return TCB_DERIVED_BAD 131 in x0 rejected"
+          "80230091 c0035fd6"
+          "F" "TCB/catch pointer returned in rax/x0" "__xa_a64_tramp_entry")
+    (list "a64 R3 pk7 OOB TCB_HI(131072) load/store rejected"
+          "91834091 300240f9 3f0200f9 c0035fd6"
+          "F" "load through untyped/invalid TCB-derived pointer forbidden" "__xa_a64_tramp_tc_save")
+    (list "a64 R3 pk6 upper-32-bit TCB spill leak in x0 rejected"
+          "ff8300d1 fc0300f9 e00740b9 ff830091 c0035fd6"
+          "F" "internal/TCB/stack pointer returned in rax/x0" "xa_lf_slow_alien_sha256")
+    (list "a64 R3 pk6 raw SP returned in x0 rejected"
+          "e0030091 c0035fd6"
+          "F" "internal/TCB/stack pointer returned in rax/x0" "xa_lf_slow_alien_sha256")
     (list "a64 R3 TCB_HI(4096)+512 does not forge CATCH_REC"
           "8a074091 4a010891 f0030091 500900f9 c0035fd6"
-          "F" "non-scalar value stored to shifted TCB slot" "__xa_a64_tramp_entry")
+          "F" "store to protected or unlisted TCB offset forbidden" "__xa_a64_tramp_entry")
     (list "a64 cc20-block leaf unzeroized x1 rejected"
           "010040f9 210040f9 c0035fd6"
           "F" "secret left in x1" "rt_aead_chacha20_block_hw")
@@ -838,7 +925,7 @@
                (let* ((b1 (patch-at src (fx+ (at sl 1) (fx+ spos 5)) m13a))
                       (b2 (patch-at b1 (fx+ (at sl 0) 16) (bytes-u64 (fx+ spos (fx+ 5 (len m13a)))))))
                  (run-elf-patch ivf dir "r2_u15" b2 "xa_lf_slow_alien_sha256"
-                   "secret/clobbered/verdict stored to pc-relative global memory" "S13a UNDEF global store rejected" f2))))
+                   "pc-relative global store forbidden in C-ABI shim/trampoline" "S13a UNDEF global store rejected" f2))))
          ;; S13c: `lock xadd` storing secret verdict rejected
          (f4 (if (fx< vpos 0) (cons "S13c setup failed" f3)
                (run-elf-patch ivf dir "r2_xadd" (patch-at src (fx+ (at so 1) vpos) (hex-bytes "4c8d1d00000000f0490fc10390" 0 nil))
@@ -853,7 +940,7 @@
          (clpos (if (fx< (at sl 0) 0) -1 (string-find (sub src (at sl 1) (fx+ (at sl 1) (at sl 3))) (hex-bytes "31ffe8" 0 nil) 0)))
          (f6 (if (fx< clpos 0) (cons "S13e setup failed" f5)
                (run-elf-patch ivf dir "r2_cln" (patch-at src (fx+ (at sl 1) clpos) (hex-bytes "9090" 0 nil))
-                 "xa_lf_slow_alien_sha256" "secret verdict or clobbered arg passed to cleanup call" "S13e clobbered cleanup arg rejected" f5)))
+                 "xa_lf_slow_alien_sha256" "secret verdict, clobbered, or invalid TCB-ptr arg passed to cleanup call" "S13e clobbered cleanup arg rejected" f5)))
          ;; S16: caller below-SP red-zone rbx spill invalidated across `call rt_lib_enter`
          (m16-pre (hex-bytes "48895c24f831db909090909090909090909090" 0 nil))
          (m16-post (hex-bytes "488b5c24f8f3480faeda31c04881c498000000415f415e415d415c5d4883c408c3" 0 nil))
@@ -913,7 +1000,7 @@
 
 ;; AArch64 Round-3 helper-side ELF-patch regressions: (a) `'catch-f` calling `bl __xa_a64_tramp_tc_rest`,
 ;; (b) `'exit` with inverted `cbnz->cbz` or wrong-flag branch guarding `tc-rest`/non-fast loads, and
-;; (c) `'entry` storing `x12` (`catch_r`) to `TCB[360]` on fast path (`buf[128]=0`) or `x11` on reentrant path.
+;; (c) `'entry` storing `x12` (`catch_r`) to `TCB[360]` on fast path (`buf[136]=0`) or `x11` on reentrant path.
 (def- check-cabi-r3-seal-a64-elf ((ivf str) (dir str) (asrc str) (asho i64) (ashn i64) (ashs i64) (f0 (list str)) (cnt0 i64)) -> (pair (list str) i64) (!fs !exec)
   (let* ((tr (find-elf-sym-rec asrc asho ashn ashs "__xa_a64_tramp_tc_rest"))
          (cf (find-elf-sym-rec asrc asho ashn ashs "__xa_a64_tramp_catch_f"))
@@ -933,25 +1020,25 @@
          (f2 (if (fx= (len b-r3a) 0) (cons "R3a-tr setup failed" f1)
                (run-elf-patch ivf dir "r3_a64_cf_rest2" b-r3a "xa_lf_slow_alien_sha256"
                  "called helper __xa_a64_tramp_catch_f failed helper verification" "R3a transitive catch_f bl tc_rest rejected" f1)))
-         ;; R3b1: invert `cbnz x16, .Ltramp_sh_rex` -> `cbz x16, .Ltramp_sh_rex` right after `ldr x16, [x9, #128]` in `__xa_a64_tramp_exit`
+         ;; R3b1: invert `cbnz x16, .Ltramp_sh_rex` -> `cbz x16, .Ltramp_sh_rex` right after `ldr x16, [x9, #136]` in `__xa_a64_tramp_exit`
          (ex-pos (if (fx< (at ex 0) 0) -1
-                   (string-find (sub asrc (at ex 1) (fx+ (at ex 1) (at ex 3))) (hex-bytes "304140f9" 0 nil) 0)))
+                   (string-find (sub asrc (at ex 1) (fx+ (at ex 1) (at ex 3))) (hex-bytes "304540f9" 0 nil) 0)))
          (b-r3b1 (if (or (fx< ex-pos 0) (fx> (fx+ ex-pos 8) (at ex 3))) ""
                    (let* ((br-off (fx+ (at ex 1) (fx+ ex-pos 4)))
                           (brw (bytes-u32-at asrc br-off)))
                      (patch-at asrc br-off (bytes-u32 (fxxor brw 16777216))))))
          (f3 (if (fx= (len b-r3b1) 0) (cons "R3b1 setup failed" f2)
                (run-elf-patch ivf dir "r3_a64_ex_inv" b-r3b1 "__xa_a64_tramp_exit"
-                 "__xa_a64_tramp_tc_rest called in __xa_a64_tramp_exit without proven buf[128] != 0"
-                 "R3b1 exit inverted cbnz->cbz on buf[128] rejected" f2)))
+                 "__xa_a64_tramp_tc_rest called in __xa_a64_tramp_exit without proven buf[136] != 0"
+                 "R3b1 exit inverted cbnz->cbz on buf[136] rejected" f2)))
          (f4 (if (fx= (len b-r3b1) 0) (cons "R3b1-tr setup failed" f3)
                (run-elf-patch ivf dir "r3_a64_ex_inv2" b-r3b1 "xa_lf_slow_alien_sha256"
                  "called helper __xa_a64_tramp_exit failed helper verification"
                  "R3b1 transitive exit inverted cbnz->cbz rejected" f3)))
-         ;; R3b2: replace `ldr x16, [x9, #128]` with `ldr x16, [x9, #16]` (`300940f9`) so `tc_rest` is unguarded by `buf[128]`
+         ;; R3b2: replace `ldr x16, [x9, #136]` with `ldr x16, [x9, #16]` (`300940f9`) so `tc_rest` is unguarded by `buf[136]`
          (f5 (if (fx< ex-pos 0) (cons "R3b2 setup failed" f4)
                (run-elf-patch ivf dir "r3_a64_ex_ung" (patch-at asrc (fx+ (at ex 1) ex-pos) (hex-bytes "300940f9" 0 nil))
-                 "__xa_a64_tramp_exit" "__xa_a64_tramp_tc_rest called in __xa_a64_tramp_exit without proven buf[128] != 0"
+                 "__xa_a64_tramp_exit" "__xa_a64_tramp_tc_rest called in __xa_a64_tramp_exit without proven buf[136] != 0"
                  "R3b2 exit unguarded tc_rest (wrong flag slot) rejected" f4)))
          ;; R3c1: patch fast-path `str x11, [x28, #360]` (`8bb700f9`) -> `str x12, [x28, #360]` (`8cb700f9`) in `__xa_a64_tramp_entry`
          (te-sub (if (fx< (at te 0) 0) "" (sub asrc (at te 1) (fx+ (at te 1) (at te 3)))))
@@ -959,7 +1046,7 @@
          (b-r3c1 (if (fx< p-x11 0) "" (patch-at asrc (fx+ (at te 1) p-x11) (hex-bytes "8cb700f9" 0 nil))))
          (f6 (if (fx= (len b-r3c1) 0) (cons "R3c1 setup failed" f5)
                (run-elf-patch ivf dir "r3_a64_ent_x12" b-r3c1 "__xa_a64_tramp_entry"
-                 "outlined entry fast path (buf[128]==0) must store incoming x11 (catch_f) to TCB[360]"
+                 "outlined entry fast path (buf[136]==0) must store incoming x11 (catch_f) to TCB[360]"
                  "R3c1 entry fast path storing x12 to TCB[360] rejected" f5)))
          (f7 (if (fx= (len b-r3c1) 0) (cons "R3c1-tr setup failed" f6)
                (run-elf-patch ivf dir "r3_a64_ent_x12_2" b-r3c1 "xa_lf_slow_alien_sha256"
@@ -970,9 +1057,782 @@
          (f8 (if (fx< p-x12 0) (cons "R3c2 setup failed" f7)
                (run-elf-patch ivf dir "r3_a64_ent_x11" (patch-at asrc (fx+ (at te 1) p-x12) (hex-bytes "8bb700f9" 0 nil))
                  "__xa_a64_tramp_entry"
-                 "outlined entry reentrant path (buf[128]!=0) must store incoming x12 (catch_r) to TCB[360]"
+                 "outlined entry reentrant path (buf[136]!=0) must store incoming x12 (catch_r) to TCB[360]"
                  "R3c2 entry reentrant path storing x11 to TCB[360] rejected" f7))))
-    (cons f8 (fx+ cnt0 8))))
+    (check-cabi-r3d-chain-a64-elf ivf dir asrc asho ashn ashs te ex cf f8 (fx+ cnt0 8))))
+
+;; AArch64 R3d negative controls for exact `TCB[73904] <-> buf[144]` save-chain push/restore across
+;; `__xa_a64_tramp_{entry,exit,catch_f,catch_r}` (omitted saves/publishes/restores + wrong register, direct & transitive).
+(def- check-cabi-r3d-chain-a64-elf ((ivf str) (dir str) (asrc str) (asho i64) (ashn i64) (ashs i64) (te (vec i64)) (ex (vec i64)) (cf (vec i64)) (f0 (list str)) (cnt0 i64)) -> (pair (list str) i64) (!fs !exec)
+  (let* ((cr (find-elf-sym-rec asrc asho ashn ashs "__xa_a64_tramp_catch_r"))
+         (nop4 (hex-bytes "1f2003d5" 0 nil))
+         (b-sv144 (hex-bytes "304900f9" 0 nil))
+         (b-pshx9 (hex-bytes "295a00f9" 0 nil))
+         (b-rst16 (hex-bytes "305a00f9" 0 nil))
+         (te-sub (if (fx< (at te 0) 0) "" (sub asrc (at te 1) (fx+ (at te 1) (at te 3)))))
+         (ex-sub (if (fx< (at ex 0) 0) "" (sub asrc (at ex 1) (fx+ (at ex 1) (at ex 3)))))
+         (cf-sub (if (fx< (at cf 0) 0) "" (sub asrc (at cf 1) (fx+ (at cf 1) (at cf 3)))))
+         (cr-sub (if (fx< (at cr 0) 0) "" (sub asrc (at cr 1) (fx+ (at cr 1) (at cr 3)))))
+         ;; R3d1: NOP `str x16, [x9, #144]` in `__xa_a64_tramp_entry` (direct + transitive)
+         (p-sv1 (if (fx= (len te-sub) 0) -1 (string-find te-sub b-sv144 0)))
+         (b-r3d1 (if (fx< p-sv1 0) "" (patch-at asrc (fx+ (at te 1) p-sv1) nop4)))
+         (f1 (if (fx= (len b-r3d1) 0) (cons "R3d1 setup failed" f0)
+               (run-elf-patch ivf dir "r3_a64_ent_nosv144" b-r3d1 "__xa_a64_tramp_entry"
+                 "outlined trampoline helper returned without performing required TC/save/cleanup work"
+                 "R3d1 entry NOPped buf[144] save rejected" f0)))
+         (f2 (if (fx= (len b-r3d1) 0) (cons "R3d1-tr setup failed" f1)
+               (run-elf-patch ivf dir "r3_a64_ent_nosv144_2" b-r3d1 "xa_lf_slow_alien_sha256"
+                 "called helper __xa_a64_tramp_entry failed helper verification"
+                 "R3d1 transitive entry NOPped buf[144] save rejected" f1)))
+         ;; R3d2/R3d3: NOP fast & reentrant `str x9, [x17, #176]` (`TCB+73904`) in `__xa_a64_tramp_entry`
+         (p-ps1 (if (fx= (len te-sub) 0) -1 (string-find te-sub b-pshx9 0)))
+         (p-ps2 (if (fx< p-ps1 0) -1 (string-find te-sub b-pshx9 (fx+ p-ps1 4))))
+         (b-r3d2 (if (fx< p-ps1 0) "" (patch-at asrc (fx+ (at te 1) p-ps1) nop4)))
+         (f3 (if (fx= (len b-r3d2) 0) (cons "R3d2 setup failed" f2)
+               (run-elf-patch ivf dir "r3_a64_ent_nopush1" b-r3d2 "__xa_a64_tramp_entry"
+                 "outlined trampoline helper returned without performing required TC/save/cleanup work"
+                 "R3d2 entry fast NOPped TCB[73904] push rejected" f2)))
+         (f4 (if (fx= (len b-r3d2) 0) (cons "R3d2-tr setup failed" f3)
+               (run-elf-patch ivf dir "r3_a64_ent_nopush1_2" b-r3d2 "xa_lf_slow_alien_sha256"
+                 "called helper __xa_a64_tramp_entry failed helper verification"
+                 "R3d2 transitive entry NOPped TCB[73904] push rejected" f3)))
+         (f5 (if (fx< p-ps2 0) (cons "R3d3 setup failed" f4)
+               (run-elf-patch ivf dir "r3_a64_ent_nopush2" (patch-at asrc (fx+ (at te 1) p-ps2) nop4)
+                 "__xa_a64_tramp_entry"
+                 "outlined trampoline helper returned without performing required TC/save/cleanup work"
+                 "R3d3 entry reentrant NOPped TCB[73904] push rejected" f4)))
+         ;; R3d4: replace `str x9, [x17, #176]` with `str x16, [x17, #176]` in `__xa_a64_tramp_entry`
+         (f6 (if (fx< p-ps1 0) (cons "R3d4 setup failed" f5)
+               (run-elf-patch ivf dir "r3_a64_ent_badpush" (patch-at asrc (fx+ (at te 1) p-ps1) b-rst16)
+                 "__xa_a64_tramp_entry"
+                 "outlined entry must store TC_SAVE_BUF (x9) to TCB trampoline save-chain [TCB+73904]"
+                 "R3d4 entry storing x16 instead of x9 to TCB[73904] rejected" f5)))
+         ;; R3d5/R3d6/R3d7: NOP fast/reentrant `str x16, [x17, #176]` in `__xa_a64_tramp_exit` (+ transitive) and replace with `str x9`
+         (p-ex1 (if (fx= (len ex-sub) 0) -1 (string-find ex-sub b-rst16 0)))
+         (p-ex2 (if (fx< p-ex1 0) -1 (string-find ex-sub b-rst16 (fx+ p-ex1 4))))
+         (b-r3d5 (if (fx< p-ex1 0) "" (patch-at asrc (fx+ (at ex 1) p-ex1) nop4)))
+         (f7 (if (fx= (len b-r3d5) 0) (cons "R3d5 setup failed" f6)
+               (run-elf-patch ivf dir "r3_a64_ex_norst1" b-r3d5 "__xa_a64_tramp_exit"
+                 "outlined trampoline helper returned without performing required TC/save/cleanup work"
+                 "R3d5 exit fast NOPped TCB[73904] restore rejected" f6)))
+         (f8 (if (fx= (len b-r3d5) 0) (cons "R3d5-tr setup failed" f7)
+               (run-elf-patch ivf dir "r3_a64_ex_norst1_2" b-r3d5 "xa_lf_slow_alien_sha256"
+                 "called helper __xa_a64_tramp_exit failed helper verification"
+                 "R3d5 transitive exit NOPped TCB[73904] restore rejected" f7)))
+         (f9 (if (fx< p-ex2 0) (cons "R3d6 setup failed" f8)
+               (run-elf-patch ivf dir "r3_a64_ex_norst2" (patch-at asrc (fx+ (at ex 1) p-ex2) nop4)
+                 "__xa_a64_tramp_exit"
+                 "outlined trampoline helper returned without performing required TC/save/cleanup work"
+                 "R3d6 exit reentrant NOPped TCB[73904] restore rejected" f8)))
+         (f10 (if (fx< p-ex1 0) (cons "R3d7 setup failed" f9)
+                (run-elf-patch ivf dir "r3_a64_ex_pushx9" (patch-at asrc (fx+ (at ex 1) p-ex1) b-pshx9)
+                  "__xa_a64_tramp_exit"
+                  "outlined exit/catch must restore saved save-chain head to [TCB+73904]"
+                  "R3d7 exit storing dangling x9 to TCB[73904] rejected" f9)))
+         ;; R3d8/R3d9: NOP `str x16, [x17, #176]` in `__xa_a64_tramp_catch_f` and `__xa_a64_tramp_catch_r`
+         (p-cf1 (if (fx= (len cf-sub) 0) -1 (string-find cf-sub b-rst16 0)))
+         (p-cr1 (if (fx= (len cr-sub) 0) -1 (string-find cr-sub b-rst16 0)))
+         (f11 (if (fx< p-cf1 0) (cons "R3d8 setup failed" f10)
+                (run-elf-patch ivf dir "r3_a64_cf_norst" (patch-at asrc (fx+ (at cf 1) p-cf1) nop4)
+                  "__xa_a64_tramp_catch_f"
+                  "outlined trampoline helper returned without performing required TC/save/cleanup work"
+                  "R3d8 catch_f NOPped TCB[73904] restore rejected" f10)))
+         (f12 (if (fx< p-cr1 0) (cons "R3d9 setup failed" f11)
+                (run-elf-patch ivf dir "r3_a64_cr_norst" (patch-at asrc (fx+ (at cr 1) p-cr1) nop4)
+                  "__xa_a64_tramp_catch_r"
+                  "outlined trampoline helper returned without performing required TC/save/cleanup work"
+                  "R3d9 catch_r NOPped TCB[73904] restore rejected" f11)))
+         ;; R3d10: real-ELF self-loop in `__xa_a64_tramp_entry` (publish x9 to TCB[73904] BEFORE saving TCB[73904] -> buf[144])
+         (b-ent5 (hex-bytes "904b4091105a40f9304900f9914b4091295a00f9" 0 nil))
+         (b-loop5 (hex-bytes "914b4091295a00f9305a40f9304900f9295a00f9" 0 nil))
+         (p-loop (if (fx= (len te-sub) 0) -1 (string-find te-sub b-ent5 0)))
+         (f13 (if (fx< p-loop 0) (cons "R3d10 setup failed" f12)
+                (run-elf-patch ivf dir "r3_a64_ent_selfloop" (patch-at asrc (fx+ (at te 1) p-loop) b-loop5)
+                  "__xa_a64_tramp_entry"
+                  "outlined entry must save TCB[73904] to buf[144] before publishing x9"
+                  "R3d10 entry self-loop publish-before-save rejected" f12)))
+         ;; R3d11: real-ELF 64-bit `stp xzr, xzr, [x17, #176]` clobbering restored TCB[73904] in `__xa_a64_tramp_exit`
+         ;; Replaces `add x17,x28,#0x11<<12; str x27,[x17,#384]; add x17,x28,#0x11<<12` right after `str x16,[x17,#176]`
+         ;; with `stp xzr,xzr,[x17,#176]; add x17,x28,#0x11<<12; str x27,[x17,#384]` (all other TCB restores intact).
+         (b-ex3 (hex-bytes "914740913bc200f991474091" 0 nil))
+         (b-stp3 (hex-bytes "3f7e0ba9914740913bc200f9" 0 nil))
+         (p-stp (if (fx< p-ex1 0) -1 (string-find ex-sub b-ex3 (fx+ p-ex1 4))))
+         (f14 (if (fx< p-stp 0) (cons "R3d11 setup failed" f13)
+                (run-elf-patch ivf dir "r3_a64_ex_stpclob" (patch-at asrc (fx+ (at ex 1) p-stp) b-stp3)
+                  "__xa_a64_tramp_exit"
+                  "outlined trampoline helper returned without performing required TC/save/cleanup work"
+                  "R3d11 exit 64-bit stp clobbering restored TCB[73904] rejected" f13)))
+         ;; R3d12: real-ELF indexed class-6 `str xzr, [x17, x16]` clobbering TCB[73904] in `__xa_a64_tramp_exit`
+         ;; Replaces the two redundant `add x17,x28,#0x11<<12` (`91474091`) around `str x26,[x17,#392]` (`3ac600f9`)
+         ;; with `movz x16,#4272` (`101682d2`) and `str xzr,[x17,x16]` (`3f6a30f8`).
+         (b-idx3 (hex-bytes "914740913ac600f991474091" 0 nil))
+         (b-idxp (hex-bytes "101682d23ac600f93f6a30f8" 0 nil))
+         (p-idx (if (fx< p-ex1 0) -1 (string-find ex-sub b-idx3 (fx+ p-ex1 4))))
+         (f15 (if (fx< p-idx 0) (cons "R3d12 setup failed" f14)
+                (run-elf-patch ivf dir "r3_a64_ex_idxclob" (patch-at asrc (fx+ (at ex 1) p-idx) b-idxp)
+                  "__xa_a64_tramp_exit"
+                  "store through disallowed context subkind"
+                  "R3d12 exit indexed class-6 store clobbering TCB[73904] rejected" f14)))
+         ;; R3d13: real-ELF backward-loop self-loop in `__xa_a64_tramp_entry` (MAY bit 29 survives CFG merge)
+         (b-loop2 (hex-bytes "914b4091305a40f9304900f9295a00f9b0ffffb5" 0 nil))
+         (f16 (if (fx< p-loop 0) (cons "R3d13 setup failed" f15)
+                (run-elf-patch ivf dir "r3_a64_ent_backloop" (patch-at asrc (fx+ (at te 1) p-loop) b-loop2)
+                  "__xa_a64_tramp_entry"
+                  "outlined entry cannot overwrite buf[144] after publishing x9 to TCB[73904]"
+                  "R3d13 entry backward-loop overwrite buf[144] rejected via MAY bit 29" f15)))
+         ;; R3d14: real-ELF store through loaded buf[144] chain ptr (`139` OPAQUE_TCB_PTR) in `__xa_a64_tramp_exit`
+         (b-k3ex (hex-bytes "2a4940f93ac600f95f4900f9" 0 nil))
+         (f17 (if (fx< p-idx 0) (cons "R3d14 setup failed" f16)
+                (run-elf-patch ivf dir "r3_a64_ex_k3store" (patch-at asrc (fx+ (at ex 1) p-idx) b-k3ex)
+                  "__xa_a64_tramp_exit"
+                  "store through disallowed context subkind"
+                  "R3d14 exit store through loaded buf[144] chain ptr rejected" f16)))
+         ;; R3d15: real-ELF arbitrary `str xzr, [x19]` (`7f0200f9`) in `__xa_a64_tramp_entry`
+         (b-k3ent (hex-bytes "914b4091305a40f9304900f9295a00f97f0200f9" 0 nil))
+         (f18 (if (fx< p-loop 0) (cons "R3d15 setup failed" f17)
+                (run-elf-patch ivf dir "r3_a64_ent_k3x19" (patch-at asrc (fx+ (at te 1) p-loop) b-k3ent)
+                  "__xa_a64_tramp_entry"
+                  "untyped/global store forbidden in outlined trampoline helper"
+                  "R3d15 entry untyped k==3 store str xzr,[x19] rejected" f17)))
+         ;; R3d16: real-ELF CATCH_REC+32 loop forgery overwriting TCB[73904] in `__xa_a64_tramp_entry`
+         (b-cb0 (hex-bytes "2a8100918b3f40916b811e915f010beb" 0 nil))
+         (p-cb (if (fx= (len te-sub) 0) -1 (string-find te-sub b-cb0 0)))
+         (b-cbp (hex-bytes "8a4340914a0111916b1c80d24a8100916b0500d1cbffffb5f0030091500900f98a0b40914a01089141000054" 0 nil))
+         (f19 (if (fx< p-cb 0) (cons "R3d16 setup failed" f18)
+                (run-elf-patch ivf dir "r3_a64_ent_cbrec_loop" (patch-at asrc (fx+ (at te 1) p-cb) b-cbp)
+                  "__xa_a64_tramp_entry"
+                  "store through disallowed context subkind"
+                  "R3d16 entry CATCH_REC+32 loop forgery overwriting TCB[73904] rejected" f18))))
+    (cons f19 (fx+ cnt0 19))))
+
+;; Build `n` x86-64 NOP bytes (`0x90`) recursively for real-ELF patch padding.
+(def- x64-nops ((n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (x64-nops (fx- n 1) (cat acc (bytes-byte 144)))))
+
+;; Return `(cons slice file-offset)` for STT_FUNC symbol `sym` inside ELF byte string `src` (empty slice on miss).
+(def- elf-sym-sub ((src str) (sym str)) -> (pair str i64)
+  (let* ((shoff (bytes-u64-at src 40)) (shnum (bytes-u16-at src 60)) (shstr-idx (bytes-u16-at src 62))
+         (shstr-off (bytes-u64-at src (fx+ (fx+ shoff (fx* shstr-idx 64)) 24)))
+         (r (find-elf-sym src shoff shnum shstr-off sym)))
+    (if (fx< (car r) 0) (cons "" -1) (cons (sub src (car r) (fx+ (car r) (cdr r))) (car r)))))
+
+;; Real-ELF x86-64 (`--lib-tc=gs`, `--lib-tc=r15`) and AArch64 negative patches verifying nullable `CATCH_REC_OR_NULL`
+;; (`123`) null-check enforcement, fail-closed `TCB_DERIVED_BAD` (`131`) arithmetic/indexing, and TCB/TCB_HI guardrails.
+(def- check-cabi-r3d-catch-elf ((ivf str) (dir str)) -> (pair (list str) i64) (!fs-ro !fs !exec)
+  (let* ((asrc (read-file (cat dir "/cabi_a64.o")))
+         (te (elf-sym-sub asrc "__xa_a64_tramp_entry"))
+         (p-a64n (if (fx= (len (car te)) 0) -1 (string-find (car te) (hex-bytes "896b40f93f0100f1" 0 nil) 0)))
+         (f1 (if (fx< p-a64n 0) (list "R3d17 setup failed")
+               (run-elf-patch ivf dir "r3_a64_skip_null"
+                 (patch-at asrc (fx+ (cdr te) (fx+ p-a64n 4)) (hex-bytes "1f2003d5" 0 nil))
+                 "__xa_a64_tramp_entry" "store through disallowed context subkind"
+                 "R3d17 a64 entry skipped null check on TCB[208] rejected" nil)))
+         (gsrc (read-file (cat dir "/cabi_gs.o")))
+         (gs (elf-sym-sub gsrc "xa_lf_slow_alien_sha256"))
+         (gs-pat (hex-bytes "488d512065488b0425000000004805a0f700004839c2751265488b1425000000004881c240040100eb2a65488b0425000000004805001001004839c2" 0 nil))
+         (p-gs (if (fx= (len (car gs)) 0) -1 (string-find (car gs) gs-pat 0)))
+         (p-gsn (if (fx= (len (car gs)) 0) -1 (string-find (car gs) (hex-bytes "4883f9007444488d5120" 0 nil) 0)))
+         (mk-gs (lambda ((hex str)) -> str
+                  (let* ((b (hex-bytes hex 0 nil))
+                         (j (cat b (bytes-byte 235) (bytes-byte (fx- 66 (len b))))))
+                    (cat j (x64-nops (fx- (len gs-pat) (len j)) "")))))
+         (f2 (if (fx< p-gs 0) (cons "R3d18 setup failed" f1)
+               (run-elf-patch ivf dir "r3_gs_lea32_lea0"
+                 (patch-at gsrc (fx+ (cdr gs) p-gs)
+                   (mk-gs "65488b1425000000004881c20022000041baff070000488d5220488d520049ffca75f348c70200000000"))
+                 "xa_lf_slow_alien_sha256" "store through disallowed context subkind"
+                 "R3d18 x64 gs lea+32;lea+0 CATCH_REC escape rejected" f1)))
+         (f3 (if (fx< p-gs 0) (cons "R3d19 setup failed" f2)
+               (run-elf-patch ivf dir "r3_gs_tcb360_const"
+                 (patch-at gsrc (fx+ (cdr gs) p-gs) (mk-gs "65488b1425000000004881c26801000048c70241414141"))
+                 "xa_lf_slow_alien_sha256" "store through disallowed context subkind"
+                 "R3d19 x64 gs TCB+0x168 trap-IP constant overwrite rejected" f2)))
+         (f4 (if (fx< p-gs 0) (cons "R3d20 setup failed" f3)
+               (run-elf-patch ivf dir "r3_gs_lea40_stride"
+                 (patch-at gsrc (fx+ (cdr gs) p-gs)
+                   (mk-gs "65488b1425000000004881c20022000041bafe030000488d524049ffca75f748c7423000000000"))
+                 "xa_lf_slow_alien_sha256" "store through disallowed context subkind"
+                 "R3d20 x64 gs lea+0x40 CATCH_REC stride loop rejected" f3)))
+         (f5 (if (fx< p-gs 0) (cons "R3d21 setup failed" f4)
+               (run-elf-patch ivf dir "r3_gs_tcb_idx"
+                 (patch-at gsrc (fx+ (cdr gs) p-gs) (mk-gs "65488b14250000000031c048c7040200000000"))
+                 "xa_lf_slow_alien_sha256" "store through disallowed context subkind"
+                 "R3d21 x64 gs indexed [TCB+reg] store rejected" f4)))
+         (f6 (if (fx< p-gs 0) (cons "R3d22 setup failed" f5)
+               (run-elf-patch ivf dir "r3_gs_tcbhi_neg"
+                 (patch-at gsrc (fx+ (cdr gs) p-gs) (mk-gs "65488b1425000000004881c20010000048c78268f1ffff41414141"))
+                 "xa_lf_slow_alien_sha256" "store through shifted TCB register below TCB_HI range forbidden"
+                 "R3d22 x64 gs TCB_HI negative disp to TCB[360] rejected" f5)))
+         (f7 (if (fx< p-gs 0) (cons "R3d23 setup failed" f6)
+               (run-elf-patch ivf dir "r3_gs_tcb_catcharr"
+                 (patch-at gsrc (fx+ (cdr gs) p-gs) (mk-gs "65488b14250000000048c7821822000041414141"))
+                 "xa_lf_slow_alien_sha256" "direct TCB store into catch-record array forbidden"
+                 "R3d23 x64 gs direct TCB store into catch-record array rejected" f6)))
+         (f8 (if (fx< p-gs 0) (cons "R3d24 setup failed" f7)
+               (run-elf-patch ivf dir "r3_gs_tcbhi_oldgs"
+                 (patch-at gsrc (fx+ (cdr gs) p-gs) (mk-gs "65488b1425000000004881c20010010048c7829001000041414141"))
+                 "xa_lf_slow_alien_sha256" "invalid value stored to TCB saved gs_base"
+                 "R3d24 x64 gs TCB_HI overwrite of TCB[70032] OLD_GS rejected" f7)))
+         (f9 (if (fx< p-gsn 0) (cons "R3d25 setup failed" f8)
+               (run-elf-patch ivf dir "r3_gs_skip_null"
+                 (patch-at gsrc (fx+ (cdr gs) p-gsn) (x64-nops 6 ""))
+                 "xa_lf_slow_alien_sha256" "store through disallowed context subkind"
+                 "R3d25 x64 gs skipped null check on %gs:[208] rejected" f8)))
+         (rsrc (read-file (cat dir "/cabi_r15.o")))
+         (r15 (elf-sym-sub rsrc "xa_lf_slow_alien_sha256"))
+         (r15-pat (hex-bytes "488d5120498b87000000004805a0f700004839c20f8513000000498b97000000004881c240040100e929000000498b87000000004805001001004839c2" 0 nil))
+         (p-r15 (if (fx= (len (car r15)) 0) -1 (string-find (car r15) r15-pat 0)))
+         (p-r15n (if (fx= (len (car r15)) 0) -1 (string-find (car r15) (hex-bytes "4883f9000f84" 0 nil) 0)))
+         (b-r15 (hex-bytes "498b97000000004881c20022000041baff070000488d5220488d520049ffca75f348c70200000000" 0 nil))
+         (j-r15 (cat b-r15 (bytes-byte 235) (bytes-byte (fx- (fx+ (len r15-pat) 9) (len b-r15)))))
+         (f10 (if (fx< p-r15 0) (cons "R3d26 setup failed" f9)
+                (run-elf-patch ivf dir "r3_r15_lea32_lea0"
+                  (patch-at rsrc (fx+ (cdr r15) p-r15) (cat j-r15 (x64-nops (fx- (len r15-pat) (len j-r15)) "")))
+                  "xa_lf_slow_alien_sha256" "store through disallowed context subkind"
+                  "R3d26 x64 r15 lea+32;lea+0 CATCH_REC escape rejected" f9)))
+         (f11 (if (fx< p-r15n 0) (cons "R3d27 setup failed" f10)
+                (run-elf-patch ivf dir "r3_r15_skip_null"
+                  (patch-at rsrc (fx+ (cdr r15) p-r15n) (x64-nops 10 ""))
+                  "xa_lf_slow_alien_sha256" "store through disallowed context subkind"
+                  "R3d27 x64 r15 skipped null check on [r15+208] rejected" f10))))
+    (cons f11 11)))
+
+;; Real-ELF x86-64 (`--lib-tc=gs`, `--lib-tc=r15`) and AArch64 negative patches verifying wide trap-slot overlap,
+;; TCB+SP/X mixing, `rep stosb` through `TCB_HI`, narrow pointer-slot reassembly, write-only catch-array loads,
+;; and opaque `139` (`TCB[73904]` / outer `TCB[344]`) provenance across all 3 targets (`R3d28..R3d38`).
+(def- check-cabi-r3d-r33-elf ((ivf str) (dir str)) -> (pair (list str) i64) (!fs-ro !fs !exec)
+  (let* ((gsrc (read-file (cat dir "/cabi_gs.o")))
+         (gs (elf-sym-sub gsrc "xa_lf_slow_alien_sha256"))
+         (gs-pat (hex-bytes "488d512065488b0425000000004805a0f700004839c2751265488b1425000000004881c240040100eb2a65488b0425000000004805001001004839c2" 0 nil))
+         (p-gs (if (fx= (len (car gs)) 0) -1 (string-find (car gs) gs-pat 0)))
+         (p-tfp (if (fx= (len (car gs)) 0) -1 (string-find (car gs) (hex-bytes "654c8b1c25580100004c895db0" 0 nil) 0)))
+         (mk-g68 (lambda ((hex str)) -> str
+                   (let ((b (hex-bytes hex 0 nil))) (cat b (x64-nops (fx- 68 (len b)) "")))))
+         (f1 (if (fx< p-gs 0) (list "R3d28 setup failed")
+               (run-elf-patch ivf dir "r3_gs_movups352"
+                 (patch-at gsrc (fx+ (cdr gs) p-gs) (mk-g68 "65488b142500000000660fefc00f118260010000"))
+                 "xa_lf_slow_alien_sha256" "invalid value stored to TCB trap FP/SP"
+                 "R3d28 x64 gs wide movups [TCB+352] overlapping TCB[360] rejected" nil)))
+         (f2 (if (fx< p-gs 0) (cons "R3d29 setup failed" f1)
+               (run-elf-patch ivf dir "r3_gs_tcb_x_mix"
+                 (patch-at gsrc (fx+ (cdr gs) p-gs) (mk-g68 "65488b1425000000004889e14829e14801ca48c7826801000041414141"))
+                 "xa_lf_slow_alien_sha256" "store through disallowed context subkind"
+                 "R3d29 x64 gs TCB+X downgrade store to TCB[360] rejected" f1)))
+         (f3 (if (fx< p-gs 0) (cons "R3d30 setup failed" f2)
+               (run-elf-patch ivf dir "r3_gs_rep_stosb"
+                 (patch-at gsrc (fx+ (cdr gs) p-gs) (mk-g68 "65488b3c25000000004881c700100000b970110100b841000000f3aa"))
+                 "xa_lf_slow_alien_sha256" "rep stos forbidden on shim/context/TCB pointer"
+                 "R3d30 x64 gs rep stosb through TCB_HI(4096) rejected" f2)))
+         (f4 (if (fx< p-gs 0) (cons "R3d31 setup failed" f3)
+               (run-elf-patch ivf dir "r3_gs_narrow0"
+                 (patch-at gsrc (fx+ (cdr gs) p-gs) (mk-g68 "65488b1425000000008b328b7a0448c1e7204809fe48c7866801000041414141"))
+                 "xa_lf_slow_alien_sha256" "load from unlisted or misaligned TCB offset forbidden"
+                 "R3d31 x64 gs narrow 32-bit TCB[0]+TCB[4] reassembly rejected" f3)))
+         (f5 (if (fx< p-gs 0) (cons "R3d32 setup failed" f4)
+               (run-elf-patch ivf dir "r3_gs_tcbhi_ld_ca"
+                 (patch-at gsrc (fx+ (cdr gs) p-gs) (mk-g68 "65488b3425000000004881c600200000488bbe0002000048c7471841414141"))
+                 "xa_lf_slow_alien_sha256" "write-only catch-record array forbidden"
+                 "R3d32 x64 gs TCB_HI load from write-only catch-record array rejected" f4)))
+         (f6 (if (fx< p-gs 0) (cons "R3d33 setup failed" f5)
+               (run-elf-patch ivf dir "r3_gs_chain73904"
+                 (patch-at gsrc (fx+ (cdr gs) p-gs) (mk-g68 "65488b3425b020010048c70641414141"))
+                 "xa_lf_slow_alien_sha256" "store through disallowed context subkind"
+                 "R3d33 x64 gs %gs:0x120b0 save-chain pointer dereference rejected" f5)))
+         (f7 (if (fx< p-tfp 0) (cons "R3d34 setup failed" f6)
+               (run-elf-patch ivf dir "r3_gs_outer_tfp"
+                 (patch-at gsrc (fx+ (cdr gs) p-tfp) (cat (hex-bytes "654c8b1c2558010000498903" 0 nil) (x64-nops 1 "")))
+                 "xa_lf_slow_alien_sha256" "store through disallowed context subkind"
+                 "R3d34 x64 gs outer %gs:0x158 trap_fp pointer dereference rejected" f6)))
+         (f8 (if (fx< p-gs 0) (cons "R3d35 setup failed" f7)
+               (run-elf-patch ivf dir "r3_gs_tcb_sp_mix"
+                 (patch-at gsrc (fx+ (cdr gs) p-gs) (mk-g68 "65488b1425000000004801e24829e248c7826801000041414141"))
+                 "xa_lf_slow_alien_sha256" "store through disallowed context subkind"
+                 "R3d35 x64 gs TCB+rsp-rsp stack-mix downgrade rejected" f7)))
+         (rsrc (read-file (cat dir "/cabi_r15.o")))
+         (r15 (elf-sym-sub rsrc "xa_lf_slow_alien_sha256"))
+         (p-r15 (if (fx= (len (car r15)) 0) -1 (string-find (car r15) (hex-bytes "488d5120498b8700000000" 0 nil) 0)))
+         (mk-r72 (lambda ((hex str)) -> str
+                   (let ((b (hex-bytes hex 0 nil))) (cat b (x64-nops (fx- 72 (len b)) "")))))
+         (f9 (if (fx< p-r15 0) (cons "R3d36 setup failed" f8)
+               (run-elf-patch ivf dir "r3_r15_narrow0"
+                 (patch-at rsrc (fx+ (cdr r15) p-r15) (mk-r72 "418b37418b7f0448c1e7204809fe48c7866801000041414141"))
+                 "xa_lf_slow_alien_sha256" "load from unlisted or misaligned TCB offset forbidden"
+                 "R3d36 x64 r15 narrow 32-bit [r15+0/4] reassembly rejected" f8)))
+         (f10 (if (fx< p-r15 0) (cons "R3d37 setup failed" f9)
+                (run-elf-patch ivf dir "r3_r15_narrow208"
+                  (patch-at rsrc (fx+ (cdr r15) p-r15) (mk-r72 "418bb7d0000000418bbfd400000048c1e7204809fe48c7461841414141"))
+                  "xa_lf_slow_alien_sha256" "load from unlisted or misaligned TCB offset forbidden"
+                  "R3d37 x64 r15 narrow 32-bit [r15+208/212] reassembly rejected" f9)))
+         (asrc (read-file (cat dir "/cabi_a64.o")))
+         (a64 (elf-sym-sub asrc "xa_lf_slow_alien_sha256"))
+         (p-a64 (if (fx= (len (car a64)) 0) -1 (string-find (car a64) (hex-bytes "f30080d2" 0 nil) 0)))
+         (f11 (if (fx< p-a64 0) (cons "R3d38 setup failed" f10)
+                (run-elf-patch ivf dir "r3_a64_narrow0"
+                  (patch-at asrc (fx+ (cdr a64) p-a64) (hex-bytes "930340b9940740b9738214aa73b600f9" 0 nil))
+                  "xa_lf_slow_alien_sha256" "load from unlisted or misaligned TCB offset forbidden"
+                  "R3d38 a64 slow shim narrow 32-bit [x28+0/4] reassembly rejected" f10))))
+    (cons f11 11)))
+
+;; Real-ELF x86-64 (`--lib-tc=gs`, `--lib-tc=r15`) and AArch64 negative patches verifying closed-world TCB allowlist,
+;; 128 KiB upper bound, per-slot opaque tags, verdict+TCB return join, `'tramp-entry` buffer clear, and cleanup-arg
+;; typing across all 3 targets (`R3d39..R3d50`).
+(def- check-cabi-r3d-r34-elf ((ivf str) (dir str)) -> (pair (list str) i64) (!fs-ro !fs !exec)
+  (let* ((gsrc (read-file (cat dir "/cabi_gs.o")))
+         (gs (elf-sym-sub gsrc "xa_lf_slow_alien_sha256"))
+         (gs-pat (hex-bytes "488d512065488b0425000000004805a0f700004839c2751265488b1425000000004881c240040100eb2a65488b0425000000004805001001004839c2" 0 nil))
+         (p-gs (if (fx= (len (car gs)) 0) -1 (string-find (car gs) gs-pat 0)))
+         (p-sw (if (fx= (len (car gs)) 0) -1 (string-find (car gs) (hex-bytes "4c8b5db0" 0 nil) 0)))
+         (mk-g68 (lambda ((hex str)) -> str
+                   (let ((b (hex-bytes hex 0 nil))) (cat b (x64-nops (fx- 68 (len b)) "")))))
+         (f1 (if (fx< p-gs 0) (list "R3d39 setup failed")
+               (run-elf-patch ivf dir "r3_gs_69632"
+                 (patch-at gsrc (fx+ (cdr gs) p-gs) (mk-g68 "65488b34250010010048c70641414141"))
+                 "xa_lf_slow_alien_sha256" "load from unlisted or misaligned TCB offset forbidden"
+                 "R3d39 x64 gs unlisted TCB[69632] load rejected" nil)))
+         (f2 (if (fx< p-gs 0) (cons "R3d40 setup failed" f1)
+               (run-elf-patch ivf dir "r3_gs_70096"
+                 (patch-at gsrc (fx+ (cdr gs) p-gs) (mk-g68 "65488b3425d011010048c7866801000041414141"))
+                 "xa_lf_slow_alien_sha256" "load from unlisted or misaligned TCB offset forbidden"
+                 "R3d40 x64 gs thread-next TCB[70096] load rejected" f1)))
+         (f3 (if (fx< p-gs 0) (cons "R3d41 setup failed" f2)
+               (run-elf-patch ivf dir "r3_gs_70064"
+                 (patch-at gsrc (fx+ (cdr gs) p-gs) (mk-g68 "65488b3425b011010048c70641414141"))
+                 "xa_lf_slow_alien_sha256" "store through disallowed context subkind"
+                 "R3d41 x64 gs ffi-cleanup-top TCB[70064] dereference rejected" f2)))
+         (f4 (if (fx< p-gs 0) (cons "R3d42 setup failed" f3)
+               (run-elf-patch ivf dir "r3_gs_oob_ld"
+                 (patch-at gsrc (fx+ (cdr gs) p-gs) (mk-g68 "65488b342500000200"))
+                 "xa_lf_slow_alien_sha256" "load from OOB TCB offset or write-only catch-record array forbidden"
+                 "R3d42 x64 gs OOB %gs:[0x20000] load past 128 KiB TCB rejected" f3)))
+         (f5 (if (fx< p-gs 0) (cons "R3d43 setup failed" f4)
+               (run-elf-patch ivf dir "r3_gs_oob_st"
+                 (patch-at gsrc (fx+ (cdr gs) p-gs) (mk-g68 "6548c704250000020041414141"))
+                 "xa_lf_slow_alien_sha256" "out-of-bounds store past 128 KiB TCB forbidden"
+                 "R3d43 x64 gs OOB %gs:[0x20000] store past 128 KiB TCB rejected" f4)))
+         (f6 (if (fx< p-gs 0) (cons "R3d44 setup failed" f5)
+               (run-elf-patch ivf dir "r3_gs_caps496"
+                 (patch-at gsrc (fx+ (cdr gs) p-gs) (mk-g68 "6548c70425f0010000ffffffff"))
+                 "xa_lf_slow_alien_sha256" "store to protected or unlisted TCB offset forbidden"
+                 "R3d44 x64 gs overwrite sandbox caps-mask TCB[496] rejected" f5)))
+         (f7 (if (fx< p-sw 0) (cons "R3d45 setup failed" f6)
+               (run-elf-patch ivf dir "r3_gs_1b_swap"
+                 (patch-at gsrc (fx+ (cdr gs) (fx+ p-sw 3)) (hex-bytes "b8" 0 nil))
+                 "xa_lf_slow_alien_sha256" "invalid value stored to TCB trap FP/SP"
+                 "R3d45 x64 gs 1-byte trap_fp/stack_limit cross-slot swap rejected" f6)))
+         (f8 (if (fx< p-gs 0) (cons "R3d46 setup failed" f7)
+               (run-elf-patch ivf dir "r3_gs_ch_mv"
+                 (patch-at gsrc (fx+ (cdr gs) p-gs) (mk-g68 "654c8b1c25b0200100654c891c25e0000000"))
+                 "xa_lf_slow_alien_sha256" "invalid value stored to TCB mv_marker [TCB+224]"
+                 "R3d46 x64 gs TCB[73904] chain head stored into mv_marker TCB[224] rejected" f7)))
+         (rsrc (read-file (cat dir "/cabi_r15.o")))
+         (rop (elf-sym-sub rsrc "xa_lf_slow_alien_aes128_gcm_open"))
+         (p-op (if (fx= (len (car rop)) 0) -1 (string-find (car rop) (hex-bytes "48c7c0fdffffff4c89d4" 0 nil) 0)))
+         (f9 (if (fx< p-op 0) (cons "R3d47 setup failed" f8)
+               (run-elf-patch ivf dir "r3_r15_vd_tcb"
+                 (patch-at rsrc (fx+ (cdr rop) p-op) (hex-bytes "4c89f890909090" 0 nil))
+                 "xa_lf_slow_alien_aes128_gcm_open" "secret value returned in rax/x0"
+                 "R3d47 x64 r15 open-shim verdict+TCB return join rejected" f8)))
+         (asrc (read-file (cat dir "/cabi_a64.o")))
+         (a64 (elf-sym-sub asrc "xa_lf_slow_alien_sha256"))
+         (p-a64 (if (fx= (len (car a64)) 0) -1 (string-find (car a64) (hex-bytes "f30080d2" 0 nil) 0)))
+         (p-a64-box (if (fx= (len (car a64)) 0) -1 (string-find (car a64) (hex-bytes "e0034ef8" 0 nil) 0)))
+         (f10 (if (or (fx< p-a64 0) (fx< p-a64-box 0)) (cons "R3d48 setup failed" f9)
+                (run-elf-patch ivf dir "r3_a64_c1_buf0"
+                  (patch-at (patch-at asrc (fx+ (cdr a64) p-a64) (hex-bytes "ffb300f9" 0 nil))
+                    (fx+ (cdr a64) p-a64-box) (hex-bytes "e0b340f9" 0 nil))
+                  "xa_lf_slow_alien_sha256" "secret verdict, clobbered, or TCB-ptr arg passed to public call"
+                  "R3d48 a64 pre-written buf[0] laundering across __xa_a64_tramp_entry rejected" f9)))
+         (aex (elf-sym-sub asrc "__xa_a64_tramp_exit"))
+         (p-m0 (if (fx= (len (car aex)) 0) -1 (string-find (car aex) (hex-bytes "000080d2" 0 nil) 0)))
+         (f11 (if (fx< p-m0 0) (cons "R3d49 setup failed" f10)
+                (run-elf-patch ivf dir "r3_a64_cln_tcb"
+                  (patch-at asrc (fx+ (cdr aex) p-m0) (hex-bytes "e0031caa" 0 nil))
+                  "__xa_a64_tramp_exit" "secret verdict, clobbered, or invalid TCB-ptr arg passed to cleanup call"
+                  "R3d49 a64 exit passing raw TCB x28 to rt_ffi_cleanup_unwind rejected" f10)))
+         (f12 (if (fx< p-a64 0) (cons "R3d50 setup failed" f11)
+                (run-elf-patch ivf dir "r3_a64_tcb392"
+                  (patch-at asrc (fx+ (cdr a64) p-a64) (hex-bytes "93c740f97f0200f9" 0 nil))
+                  "xa_lf_slow_alien_sha256" "store through disallowed context subkind"
+                  "R3d50 a64 slow shim TCB[392] dereference rejected" f11))))
+    (cons f12 12)))
+
+;; Encode one little-endian 32-bit AArch64 instruction word as a 4-byte binary string.
+(def- a64-u32-le ((w i64)) -> str
+  (bytes-concat
+    (list (bytes-byte (fxand w 255))
+          (bytes-byte (fxand (fxshr w 8) 255))
+          (bytes-byte (fxand (fxshr w 16) 255))
+          (bytes-byte (fxand (fxshr w 24) 255)))))
+
+;; Encode AArch64 `bl <target-off>` placed at file offset `site-off`.
+(def- a64-bl-at ((target-off i64) (site-off i64)) -> str
+  (a64-u32-le (fxor 2483027968 (fxand (fxshr (fx- target-off site-off) 2) 67108863))))
+
+;; Real-ELF negative regressions for upper-32-bit verdict spill taint, TCB[63392] `act_catch` function-pointer tag,
+;; `pk == 6` direct `__xa_a64_tramp_tc_rest` per-slot validation, nested `'tramp-entry` `buf[136]` flag soundness,
+;; and exact `'cleanup-unw` arg typing (`R3d51..R3d56`).
+(def- check-cabi-r3d-r35-elf ((ivf str) (dir str)) -> (pair (list str) i64) (!fs-ro !fs !exec)
+  (let* ((gsrc (read-file (cat dir "/cabi_gs.o")))
+         (gop (elf-sym-sub gsrc "xa_lf_slow_alien_aes128_gcm_open"))
+         (p-vd (if (fx= (len (car gop)) 0) -1
+                 (string-find (car gop) (hex-bytes "4c8b9518ffffff4989024c8b9518ffffff" 0 nil) 0)))
+         (f1 (if (fx< p-vd 0) (list "R3d51 setup failed")
+               (run-elf-patch ivf dir "r3_gs_hi32_vd"
+                 (patch-at gsrc (fx+ (cdr gop) (fx+ p-vd 10)) (hex-bytes "41837a04007400" 0 nil))
+                 "xa_lf_slow_alien_aes128_gcm_open" "conditional branch on secret verdict"
+                 "R3d51 x64 gs upper-32-bit spilled verdict branch rejected" nil)))
+         (gs (elf-sym-sub gsrc "xa_lf_slow_alien_sha256"))
+         (gs-pat (hex-bytes "488d512065488b0425000000004805a0f700004839c2751265488b1425000000004881c240040100eb2a65488b0425000000004805001001004839c2" 0 nil))
+         (p-gs (if (fx= (len (car gs)) 0) -1 (string-find (car gs) gs-pat 0)))
+         (mk-g68 (lambda ((hex str)) -> str
+                   (let ((b (hex-bytes hex 0 nil))) (cat b (x64-nops (fx- 68 (len b)) "")))))
+         (f2 (if (fx< p-gs 0) (cons "R3d52 setup failed" f1)
+               (run-elf-patch ivf dir "r3_gs_63392_st"
+                 (patch-at gsrc (fx+ (cdr gs) p-gs) (mk-g68 "6548c70425a0f7000041414141"))
+                 "xa_lf_slow_alien_sha256" "invalid value stored to TCB act_catch [TCB+63392]"
+                 "R3d52 x64 gs scalar overwrite of TCB[63392] act_catch rejected" f1)))
+         (f3 (if (fx< p-gs 0) (cons "R3d53 setup failed" f2)
+               (run-elf-patch ivf dir "r3_gs_63392_ld"
+                 (patch-at gsrc (fx+ (cdr gs) p-gs) (mk-g68 "65488b3425a0f7000048c70642424242"))
+                 "xa_lf_slow_alien_sha256" "store through disallowed context subkind"
+                 "R3d53 x64 gs TCB[63392] act_catch dereference rejected" f2)))
+         (asrc (read-file (cat dir "/cabi_a64.o")))
+         (a64 (elf-sym-sub asrc "xa_lf_slow_alien_sha256"))
+         (aex (elf-sym-sub asrc "__xa_a64_tramp_exit"))
+         (aen (elf-sym-sub asrc "__xa_a64_tramp_entry"))
+         (atr (elf-sym-sub asrc "__xa_a64_tramp_tc_rest"))
+         (p-m0 (if (fx= (len (car aex)) 0) -1 (string-find (car aex) (hex-bytes "000080d2" 0 nil) 0)))
+         (f4 (if (fx< p-m0 0) (cons "R3d54 setup failed" f3)
+               (run-elf-patch ivf dir "r3_a64_cln_sc1"
+                 (patch-at asrc (fx+ (cdr aex) p-m0) (hex-bytes "200080d2" 0 nil))
+                 "__xa_a64_tramp_exit" "secret verdict, clobbered, or invalid TCB-ptr arg passed to cleanup call"
+                 "R3d54 a64 exit passing scalar 1 to rt_ffi_cleanup_unwind rejected" f3)))
+         (p-box (if (fx= (len (car a64)) 0) -1 (string-find (car a64) (hex-bytes "e0034ef8" 0 nil) 0)))
+         (tc-pay (if (or (fx< p-box 0) (fx= (len (car atr)) 0)) ""
+                   (cat (hex-bytes "e9830391300880d2" 0 nil)
+                        (hex-bytes "300100f9300500f9300900f9300d00f9301100f9301500f9301900f9301d00f9" 0 nil)
+                        (hex-bytes "302100f9302500f9302900f9302d00f9303100f9303500f9303900f9" 0 nil)
+                        (a64-bl-at (cdr atr) (fx+ (cdr a64) (fx+ p-box 68))))))
+         (f5 (if (fx= (len tc-pay) 0) (cons "R3d55 setup failed" f4)
+               (run-elf-patch ivf dir "r3_a64_tcrest"
+                 (patch-at asrc (fx+ (cdr a64) p-box) tc-pay)
+                 "xa_lf_slow_alien_sha256" "uninitialized or secret save buffer passed to __xa_a64_tramp_tc_rest"
+                 "R3d55 a64 slow shim forged scalar buffer passed to __xa_a64_tramp_tc_rest rejected" f4)))
+         (p-ep (if (fx= (len (car a64)) 0) -1 (string-find (car a64) (hex-bytes "c0035fd6" 0 nil) 0)))
+         (p-ent (if (fx< p-box 4) -1 (fx- p-box 4)))
+         (ent-pay (if (or (fx< p-ent 0) (fx< p-ep 0) (fx= (len (car aen)) 0) (fx= (len (car aex)) 0)) ""
+                    (let* ((base (fx+ (cdr a64) p-ent))
+                           (cbz-off (fxand (fxshr (fx- p-ep (fx+ p-ent 44)) 2) 524287)))
+                      (cat (hex-bytes "f3030baaf4030caa" 0 nil)
+                           (a64-bl-at (cdr aen) (fx+ base 8))
+                           (hex-bytes "f0f740f9300100b5e9830591eb0313aaec0314aa" 0 nil)
+                           (a64-bl-at (cdr aen) (fx+ base 32))
+                           (hex-bytes "f0f740f9e0031caa" 0 nil)
+                           (a64-u32-le (fxor 3036676112 (fxshl cbz-off 5)))
+                           (hex-bytes "e9830591" 0 nil)
+                           (a64-bl-at (cdr aex) (fx+ base 52))
+                           (hex-bytes "40008092" 0 nil)))))
+         (f6 (if (fx= (len ent-pay) 0) (cons "R3d56 setup failed" f5)
+               (run-elf-patch ivf dir "r3_a64_reent38"
+                 (patch-at asrc (fx+ (cdr a64) p-ent) ent-pay)
+                 "xa_lf_slow_alien_sha256" "internal/TCB/stack pointer returned in rax/x0"
+                 "R3d56 a64 nested tramp-entry buf[136] branch returning raw TCB x28 rejected" f5))))
+    (cons f6 6)))
+
+;; Encode AArch64 unconditional branch `b <target-off>` placed at file offset `site-off`.
+(def- a64-b-at ((target-off i64) (site-off i64)) -> str
+  (a64-u32-le (fxor 335544320 (fxand (fxshr (fx- target-off site-off) 2) 67108863))))
+
+;; Real-ELF negative regressions for direct `pk == 6` `'tc-rest` catch-label/readback laundering, `GLOBAL(ci)` join
+;; collapse to `27`, 4B upper-half spill overwrite of `TCB`, unlisted TCB load branch, and diamond catch-set join
+;; (`R3d57..R3d62`).
+(def- check-cabi-r3d-r36-elf ((ivf str) (dir str)) -> (pair (list str) i64) (!fs-ro !fs !exec)
+  (let* ((asrc (read-file (cat dir "/cabi_a64.o")))
+         (a64 (elf-sym-sub asrc "xa_lf_slow_alien_sha256"))
+         (aen (elf-sym-sub asrc "__xa_a64_tramp_entry"))
+         (aex (elf-sym-sub asrc "__xa_a64_tramp_exit"))
+         (atr (elf-sym-sub asrc "__xa_a64_tramp_tc_rest"))
+         (au2 (elf-sym-sub asrc "rt_ffi_u64_to_val"))
+         (p-box (if (fx= (len (car a64)) 0) -1 (string-find (car a64) (hex-bytes "e0034ef8" 0 nil) 0)))
+         (p-ent (if (fx< p-box 4) -1 (fx- p-box 4)))
+         (p-cf (if (fx= (len (car a64)) 0) -1 (string-find (car a64) (hex-bytes "40008092" 0 nil) 0)))
+         (p-ep (if (fx= (len (car a64)) 0) -1 (string-find (car a64) (hex-bytes "e8274a6d" 0 nil) 0)))
+         (a64-ok (and (fx>= p-ent 0) (fx>= p-cf 0) (fx>= p-ep 0)
+                      (fx> (len (car aen)) 0) (fx> (len (car aex)) 0)
+                      (fx> (len (car atr)) 0) (fx> (len (car au2)) 0)))
+         (base (if a64-ok (fx+ (cdr a64) p-ent) 0))
+         (ep-off (if a64-ok (fx+ (cdr a64) p-ep) 0))
+         ;; R3d57: buf[40]=x29, buf[48]=x19 (GLOBAL(ci_f)) -> bl __xa_a64_tramp_tc_rest -> second throwing call
+         (p57 (if (not a64-ok) ""
+                (cat (hex-bytes "f3030baaf4030caa" 0 nil)
+                     (a64-bl-at (cdr aen) (fx+ base 8))
+                     (hex-bytes "e0034ef8" 0 nil)
+                     (a64-bl-at (cdr au2) (fx+ base 16))
+                     (hex-bytes "e98303913f7d00a93f7d01a93f7502a9337d03a93f7d04a93f7d05a93f7d06a93f3900f9" 0 nil)
+                     (a64-bl-at (cdr atr) (fx+ base 56))
+                     (hex-bytes "e0034ef8" 0 nil)
+                     (a64-bl-at (cdr au2) (fx+ base 64))
+                     (hex-bytes "e9830591" 0 nil)
+                     (a64-bl-at (cdr aex) (fx+ base 72))
+                     (hex-bytes "000080d2" 0 nil)
+                     (a64-b-at ep-off (fx+ base 80)))))
+         (f1 (if (fx= (len p57) 0) (list "R3d57 setup failed")
+               (run-elf-patch ivf dir "r3_a64_tcrest_ci"
+                 (patch-at asrc base p57)
+                 "xa_lf_slow_alien_sha256" "uninitialized or secret save buffer passed to __xa_a64_tramp_tc_rest"
+                 "R3d57 a64 direct tc_rest with catch-tagged GLOBAL(ci) in buf[48] rejected" nil)))
+         ;; R3d58: TCB[360] readback laundering to plain 27 -> bl tc_rest -> str x28,[sp,#0x158] -> throw to L_catch_f
+         (p58 (if (not a64-ok) ""
+                (cat (a64-bl-at (cdr aen) base)
+                     (hex-bytes "ffaf00f9e0034ef8" 0 nil)
+                     (a64-bl-at (cdr au2) (fx+ base 12))
+                     (hex-bytes "e98303913f7d00a93f7d01a93f7d03a93f7d04a93f7d05a93f7d06a93f3900f990c755a9304502a990b740f9301900f9" 0 nil)
+                     (a64-bl-at (cdr atr) (fx+ base 64))
+                     (hex-bytes "fcaf00f9000080d2" 0 nil)
+                     (a64-bl-at (cdr au2) (fx+ base 76))
+                     (hex-bytes "e9830591" 0 nil)
+                     (a64-bl-at (cdr aex) (fx+ base 84))
+                     (hex-bytes "000080d2" 0 nil)
+                     (a64-b-at ep-off (fx+ base 92)))))
+         (f2 (if (fx= (len p58) 0) (cons "R3d58 setup failed" f1)
+               (run-elf-patch ivf dir "r3_a64_tcrest_rb"
+                 (patch-at (patch-at asrc (fx+ (cdr a64) p-cf) (hex-bytes "e0af40f9" 0 nil)) base p58)
+                 "xa_lf_slow_alien_sha256" "internal/TCB/stack pointer returned in rax/x0"
+                 "R3d58 a64 TCB[360] readback through tc_rest keeps catch active and catches TCB leak" f1)))
+         ;; R3d59: join GLOBAL(ci_f) and GLOBAL(ci_r) across cbz -> str x19, [x28, #360]
+         (f3 (if (not a64-ok) (cons "R3d59 setup failed" f2)
+               (run-elf-patch ivf dir "r3_a64_glob_join"
+                 (patch-at asrc base (hex-bytes "f3030baa540000b4f3030caa93b700f9" 0 nil))
+                 "xa_lf_slow_alien_sha256" "invalid value stored to TCB trap IP [TCB+360]"
+                 "R3d59 a64 join of distinct GLOBAL(ci) catch labels no longer collapses to 27" f2)))
+         ;; R3d60: 8B spill of TCB (x28) -> 4B overwrite upper cell with TCB-ptr -> 8B reload -> store [x16+360]
+         (f4 (if (not a64-ok) (cons "R3d60 setup failed" f3)
+               (run-elf-patch ivf dir "r3_a64_spill_hi4"
+                 (patch-at asrc base (hex-bytes "fc7300f990230091f0e700b9f07340f91fb600f9" 0 nil))
+                 "xa_lf_slow_alien_sha256" "store through disallowed context subkind"
+                 "R3d60 a64 4B overwrite of spilled TCB upper half destroys TCB provenance" f3)))
+         ;; R3d61: unlisted TCB load %gs:[0x10190] followed by branch rejected at the load itself
+         (gsrc (read-file (cat dir "/cabi_gs.o")))
+         (gs (elf-sym-sub gsrc "xa_lf_slow_alien_sha256"))
+         (gs-pat (hex-bytes "488d512065488b0425000000004805a0f700004839c2751265488b1425000000004881c240040100eb2a65488b0425000000004805001001004839c2" 0 nil))
+         (p-gs (if (fx= (len (car gs)) 0) -1 (string-find (car gs) gs-pat 0)))
+         (f5 (if (fx< p-gs 0) (cons "R3d61 setup failed" f4)
+               (let ((b (hex-bytes "65488b3425900101004885f67400" 0 nil)))
+                 (run-elf-patch ivf dir "r3_gs_unlisted_br"
+                   (patch-at gsrc (fx+ (cdr gs) p-gs) (cat b (x64-nops (fx- 68 (len b)) "")))
+                   "xa_lf_slow_alien_sha256" "load from unlisted or misaligned TCB offset forbidden"
+                   "R3d61 x64 gs unlisted TCB[65936] load before branch rejected at load" f4))))
+         ;; R3d62: diamond merge (one branch installs catch via tramp_entry, other skips) keeps catch active
+         (p62 (if (not a64-ok) ""
+                (cat (hex-bytes "ffaf00f9540000b4" 0 nil)
+                     (a64-bl-at (cdr aen) (fx+ base 8))
+                     (hex-bytes "fcaf00f9000080d2" 0 nil)
+                     (a64-bl-at (cdr au2) (fx+ base 20))
+                     (hex-bytes "e9830591" 0 nil)
+                     (a64-bl-at (cdr aex) (fx+ base 28))
+                     (hex-bytes "000080d2" 0 nil)
+                     (a64-b-at ep-off (fx+ base 36)))))
+         (f6 (if (fx= (len p62) 0) (cons "R3d62 setup failed" f5)
+               (run-elf-patch ivf dir "r3_a64_diam_catch"
+                 (patch-at (patch-at asrc (fx+ (cdr a64) p-cf) (hex-bytes "e0af40f9" 0 nil)) base p62)
+                 "xa_lf_slow_alien_sha256" "throwing call with untracked TCB_TRAP_FP/SP for catch handler"
+                 "R3d62 a64 diamond merge preserves may-active catch target across join" f5))))
+    (cons f6 6)))
+
+;; Real-ELF negative regressions for monotonic catch-set retention across `TCB[360]` direct overwrite + readback,
+;; second `tramp_entry` + `tc_rest` readback, and `M(0)` mixed-pointer store rejection (`R3d63..R3d65`).
+(def- check-cabi-r3d-r37-elf ((ivf str) (dir str)) -> (pair (list str) i64) (!fs-ro !fs !exec)
+  (let* ((asrc (read-file (cat dir "/cabi_a64.o")))
+         (a64 (elf-sym-sub asrc "xa_lf_slow_alien_sha256"))
+         (aen (elf-sym-sub asrc "__xa_a64_tramp_entry"))
+         (aex (elf-sym-sub asrc "__xa_a64_tramp_exit"))
+         (atr (elf-sym-sub asrc "__xa_a64_tramp_tc_rest"))
+         (au2 (elf-sym-sub asrc "rt_ffi_u64_to_val"))
+         (p-box (if (fx= (len (car a64)) 0) -1 (string-find (car a64) (hex-bytes "e0034ef8" 0 nil) 0)))
+         (p-ent (if (fx< p-box 4) -1 (fx- p-box 4)))
+         (p-cf (if (fx= (len (car a64)) 0) -1 (string-find (car a64) (hex-bytes "40008092" 0 nil) 0)))
+         (p-ep (if (fx= (len (car a64)) 0) -1 (string-find (car a64) (hex-bytes "e8274a6d" 0 nil) 0)))
+         (a64-ok (and (fx>= p-ent 0) (fx>= p-cf 0) (fx>= p-ep 0)
+                      (fx> (len (car aen)) 0) (fx> (len (car aex)) 0)
+                      (fx> (len (car atr)) 0) (fx> (len (car au2)) 0)))
+         (base (if a64-ok (fx+ (cdr a64) p-ent) 0))
+         (ep-off (if a64-ok (fx+ (cdr a64) p-ep) 0))
+         ;; R3d63: Variant A -- ldr x15,[x28,#360]; str x20(ci_r),[x28,#360]; str x15,[x28,#360]; leak x28 via L_catch_f
+         (p63 (if (not a64-ok) ""
+                (cat (hex-bytes "f3030baaf4030caa" 0 nil)
+                     (a64-bl-at (cdr aen) (fx+ base 8))
+                     (hex-bytes "ffaf00f9e0034ef8" 0 nil)
+                     (a64-bl-at (cdr au2) (fx+ base 20))
+                     (hex-bytes "8fb740f994b700f98fb700f9fcaf00f9000080d2" 0 nil)
+                     (a64-bl-at (cdr au2) (fx+ base 44))
+                     (hex-bytes "e9830591" 0 nil)
+                     (a64-bl-at (cdr aex) (fx+ base 52))
+                     (hex-bytes "000080d2" 0 nil)
+                     (a64-b-at ep-off (fx+ base 60)))))
+         (f1 (if (fx= (len p63) 0) (list "R3d63 setup failed")
+               (run-elf-patch ivf dir "r3_a64_tcb360_ovr"
+                 (patch-at (patch-at asrc (fx+ (cdr a64) p-cf) (hex-bytes "e0af40f9" 0 nil)) base p63)
+                 "xa_lf_slow_alien_sha256" "internal/TCB/stack pointer returned in rax/x0"
+                 "R3d63 a64 direct TCB[360] overwrite+readback keeps ci_f active and catches TCB leak" nil)))
+         ;; R3d64: Variant B -- save TCB[360] into buf[48], 2nd tramp_entry(ci_r,ci_r), bl tc_rest, leak x28 via L_catch_f
+         (p64 (if (not a64-ok) ""
+                (cat (hex-bytes "f4030caa" 0 nil)
+                     (a64-bl-at (cdr aen) (fx+ base 4))
+                     (hex-bytes "e98303913f7d00a93f7d01a93f7d03a93f7d04a93f7d05a93f7d06a93f3900f990c755a9304502a990b740f9301900f9e9830591eb0314aaec0314aa" 0 nil)
+                     (a64-bl-at (cdr aen) (fx+ base 68))
+                     (hex-bytes "e9830391" 0 nil)
+                     (a64-bl-at (cdr atr) (fx+ base 76))
+                     (hex-bytes "fcaf00f9000080d2" 0 nil)
+                     (a64-bl-at (cdr au2) (fx+ base 88))
+                     (a64-b-at ep-off (fx+ base 92)))))
+         (f2 (if (fx= (len p64) 0) (cons "R3d64 setup failed" f1)
+               (run-elf-patch ivf dir "r3_a64_ent2_tcrest"
+                 (patch-at (patch-at asrc (fx+ (cdr a64) p-cf) (hex-bytes "e0af40f9" 0 nil)) base p64)
+                 "xa_lf_slow_alien_sha256" "internal/TCB/stack pointer returned in rax/x0"
+                 "R3d64 a64 second tramp_entry+tc_rest readback keeps ci_f active and catches TCB leak" f1)))
+         ;; R3d65: join(GLOBAL(ci_f), GLOBAL(ci_r)) -> M(0) -> store through M(0) rejected in pk == 6
+         (f3 (if (not a64-ok) (cons "R3d65 setup failed" f2)
+               (run-elf-patch ivf dir "r3_a64_m0_store"
+                 (patch-at asrc base (hex-bytes "f3030baa540000b4f3030caa7f0200f9" 0 nil))
+                 "xa_lf_slow_alien_sha256" "indexed/ambiguous store forbidden in C-ABI shim/trampoline"
+                 "R3d65 a64 store through joined M(0) pointer rejected in C-ABI shim" f2))))
+    (cons f3 3)))
+
+;; Real-ELF negative regressions for unrelocated `adr`/`lea [rip+d]` stored to `TCB[360]`, non-zero `add` on
+;; `GLOBAL(ci)`, unpaired AArch64 `adrp`, and mismatched `R_AARCH64_ADD_ABS_LO12_NC` addend (`R3d66..R3d70`).
+(def- check-cabi-r3d-r38-elf ((ivf str) (dir str)) -> (pair (list str) i64) (!fs-ro !fs !exec)
+  (let* ((asrc (read-file (cat dir "/cabi_a64.o")))
+         (asho (bytes-u64-at asrc 40)) (ashn (bytes-u16-at asrc 60)) (ashs (bytes-u16-at asrc 62))
+         (ashso (bytes-u64-at asrc (fx+ asho (fx+ (fx* ashs 64) 24))))
+         (sl (find-elf-sym-rec asrc asho ashn ashso "xa_lf_slow_alien_sha256"))
+         (a64 (elf-sym-sub asrc "xa_lf_slow_alien_sha256"))
+         (aen (elf-sym-sub asrc "__xa_a64_tramp_entry"))
+         (p-box (if (fx= (len (car a64)) 0) -1 (string-find (car a64) (hex-bytes "e0034ef8" 0 nil) 0)))
+         (p-ent (if (fx< p-box 4) -1 (fx- p-box 4)))
+         (a64-ok (and (not (null sl)) (fx>= p-ent 16) (fx> (len (car aen)) 0)))
+         (base (if a64-ok (fx+ (cdr a64) p-ent) 0))
+         ;; R3d66: AArch64 unrelocated `adr x15, +24; str x15, [x28, #360]` rejected (plain 27 != 907/GLOBAL(ci))
+         (f1 (if (not a64-ok) (list "R3d66 setup failed")
+               (run-elf-patch ivf dir "r3_a64_adr_360"
+                 (patch-at asrc base (hex-bytes "cf0000108fb700f9" 0 nil))
+                 "xa_lf_slow_alien_sha256" "invalid value stored to TCB trap IP [TCB+360]"
+                 "R3d66 a64 unrelocated adr stored to TCB[360] rejected" nil)))
+         ;; R3d67: x86-64 unrelocated `lea 0(%rip), %rax; mov %rax, %gs:0x168` rejected
+         (gsrc (read-file (cat dir "/cabi_gs.o")))
+         (gs (elf-sym-sub gsrc "xa_lf_slow_alien_sha256"))
+         (gs-pat (hex-bytes "488d512065488b0425000000004805a0f700004839c2751265488b1425000000004881c240040100eb2a65488b0425000000004805001001004839c2" 0 nil))
+         (p-gs (if (fx= (len (car gs)) 0) -1 (string-find (car gs) gs-pat 0)))
+         (f2 (if (fx< p-gs 0) (cons "R3d67 setup failed" f1)
+               (let ((b (hex-bytes "488d0500000000654889042568010000" 0 nil)))
+                 (run-elf-patch ivf dir "r3_gs_lea_360"
+                   (patch-at gsrc (fx+ (cdr gs) p-gs) (cat b (x64-nops (fx- 68 (len b)) "")))
+                   "xa_lf_slow_alien_sha256" "invalid value stored to TCB trap IP [TCB+360]"
+                   "R3d67 x64 gs unrelocated lea [rip+0] stored to TCB[360] rejected" f1))))
+         ;; R3d68: AArch64 `add x11, x11, #4` right before `bl __xa_a64_tramp_entry` strips GLOBAL(ci) -> 27
+         (f3 (if (not a64-ok) (cons "R3d68 setup failed" f2)
+               (run-elf-patch ivf dir "r3_a64_add4_ci"
+                 (patch-at asrc base (cat (hex-bytes "6b110091" 0 nil) (a64-bl-at (cdr aen) (fx+ base 4))))
+                 "xa_lf_slow_alien_sha256" "invalid TCB/save-buf/catch-target args to __xa_a64_tramp_entry"
+                 "R3d68 a64 non-zero add x11, x11, #4 strips GLOBAL(ci) before tramp_entry" f2)))
+         ;; R3d69: AArch64 unpaired `adrp x11` (patch `add x11, x11, #0` to `add x16, x16, #0`) keeps ADRP_PAGE(ci)
+         (f4 (if (not a64-ok) (cons "R3d69 setup failed" f3)
+               (run-elf-patch ivf dir "r3_a64_unp_adrp"
+                 (patch-at asrc (fx- base 12) (hex-bytes "10020091" 0 nil))
+                 "xa_lf_slow_alien_sha256" "invalid TCB/save-buf/catch-target args to __xa_a64_tramp_entry"
+                 "R3d69 a64 unpaired adrp x11 without matching add :lo12: rejected by tramp_entry" f3)))
+         ;; R3d70: AArch64 skewed `R_AARCH64_ADD_ABS_LO12_NC` addend (+4) on `add x11, x11, #0` rejected
+         (rela (find-elf-sec asrc asho ashn ashso 0 ".rela.text"))
+         (va-lo12 (if a64-ok (fx+ (at sl 2) (fx- p-ent 12)) -1))
+         (ro-lo12 (if (or (null rela) (fx< va-lo12 0)) -1
+                    (find-rela-in asrc (car rela) (fx/ (cdr rela) 24) 0 va-lo12 (fx+ va-lo12 4))))
+         (f5 (if (fx< ro-lo12 0) (cons "R3d70 setup failed" f4)
+               (let ((new-add (fx+ (bytes-u64-at asrc (fx+ ro-lo12 16)) 4)))
+                 (run-elf-patch ivf dir "r3_a64_lo12_skew"
+                   (patch-at asrc (fx+ ro-lo12 16) (bytes-u64 new-add))
+                   "xa_lf_slow_alien_sha256" "invalid TCB/save-buf/catch-target args to __xa_a64_tramp_entry"
+                   "R3d70 a64 skewed R_AARCH64_ADD_ABS_LO12_NC addend on catch add rejected" f4)))))
+    (cons f5 5)))
+
+;; Find the first `.rela.text` entry referencing a non-`.text` `STT_SECTION` symbol (type 3, `st_shndx != text-shndx`).
+(def- find-data-sec-rela ((s str) (roff i64) (rn i64) (i i64) (symoff i64) (text-shndx i64)) -> i64
+  (if (fx>= i rn) -1
+    (let* ((e (fx+ roff (fx* i 24)))
+           (si (fxshr (bytes-u64-at s (fx+ e 8)) 32))
+           (se (fx+ symoff (fx* si 24)))
+           (st-ty (fxand (at s (fx+ se 4)) 15))
+           (st-sh (bytes-u16-at s (fx+ se 6))))
+      (if (and (fx= st-ty 3) (not (fx= st-sh text-shndx)))
+        e
+        (find-data-sec-rela s roff rn (fx+ i 1) symoff text-shndx)))))
+
+;; Real-ELF negative regressions for AArch64 `ADDS` / `add-s12` + `R_AARCH64_ADD_ABS_LO12_NC`, `pk == 5` fast-shim
+;; `lo12` relocation on `SP`, duplicate `SHT_RELA`, and x86-64 32-bit / 16-bit `LEA disp(%rip)` (`R3d71..R3d76`).
+(def- check-cabi-r3d-r39-elf ((ivf str) (dir str)) -> (pair (list str) i64) (!fs-ro !fs !exec)
+  (let* ((asrc (read-file (cat dir "/cabi_a64.o")))
+         (asho (bytes-u64-at asrc 40)) (ashn (bytes-u16-at asrc 60)) (ashs (bytes-u16-at asrc 62))
+         (ashso (bytes-u64-at asrc (fx+ asho (fx+ (fx* ashs 64) 24))))
+         (sl (find-elf-sym-rec asrc asho ashn ashso "xa_lf_slow_alien_sha256"))
+         (a64 (elf-sym-sub asrc "xa_lf_slow_alien_sha256"))
+         (p-box (if (fx= (len (car a64)) 0) -1 (string-find (car a64) (hex-bytes "e0034ef8" 0 nil) 0)))
+         (p-ent (if (fx< p-box 4) -1 (fx- p-box 4)))
+         (a64-ok (and (not (null sl)) (fx>= p-ent 16)))
+         (base (if a64-ok (fx+ (cdr a64) p-ent) 0))
+         (rela (find-elf-sec asrc asho ashn ashso 0 ".rela.text"))
+         (rn (if (null rela) 0 (fx/ (cdr rela) 24)))
+         (va-lo12 (if a64-ok (fx+ (at sl 2) (fx- p-ent 12)) -1))
+         (ro-lo12 (if (or (null rela) (fx< va-lo12 0)) -1 (find-rela-in asrc (car rela) rn 0 va-lo12 (fx+ va-lo12 4))))
+         ;; R3d71: AArch64 `adds x11, x12, #0` (0xb100018b) with R_AARCH64_ADD_ABS_LO12_NC rejected
+         (f1 (if (not a64-ok) (list "R3d71 setup failed")
+               (run-elf-patch ivf dir "r3_a64_adds_lo12"
+                 (patch-at asrc (fx- base 12) (hex-bytes "8b0100b1" 0 nil))
+                 "xa_lf_slow_alien_sha256" "forbidden or unmodeled SHT_RELA relocation"
+                 "R3d71 a64 adds + R_AARCH64_ADD_ABS_LO12_NC rejected" nil)))
+         ;; R3d72: AArch64 shifted `add x11, x11, #0, lsl #12` (0x9140016b) with R_AARCH64_ADD_ABS_LO12_NC rejected
+         (f2 (if (not a64-ok) (cons "R3d72 setup failed" f1)
+               (run-elf-patch ivf dir "r3_a64_adds12_lo12"
+                 (patch-at asrc (fx- base 12) (hex-bytes "6b014091" 0 nil))
+                 "xa_lf_slow_alien_sha256" "forbidden or unmodeled SHT_RELA relocation"
+                 "R3d72 a64 shifted add-s12 + R_AARCH64_ADD_ABS_LO12_NC rejected" f1)))
+         ;; R3d73: Duplicate SHT_RELA on same instruction (+lo12) rejected
+         (ro-oth (if (or (null rela) (not a64-ok)) -1
+                   (find-rela-in asrc (car rela) rn 0 0 (at sl 2))))
+         (f3 (if (or (fx< ro-lo12 0) (fx< ro-oth 0)) (cons "R3d73 setup failed" f2)
+               (run-elf-patch ivf dir "r3_a64_dup_rela"
+                 (patch-at asrc ro-oth (substring asrc ro-lo12 (fx+ ro-lo12 24)))
+                 "xa_lf_slow_alien_sha256" "duplicate SHT_RELA relocation on same instruction"
+                 "R3d73 a64 duplicate SHT_RELA on same instruction rejected" f2)))
+         ;; R3d74: pk == 5 fast shim `add x0, sp, #0` patched by R_AARCH64_ADD_ABS_LO12_NC(.data) normalized to X
+         (fsl (find-elf-sym-rec asrc asho ashn ashso "xa_lf_fast_alien_aes128_gcm_seal"))
+         (fa64 (elf-sym-sub asrc "xa_lf_fast_alien_aes128_gcm_seal"))
+         (p-addsp (if (fx= (len (car fa64)) 0) -1 (string-find (car fa64) (hex-bytes "e0030091" 0 nil) 0)))
+         (symsec (find-elf-sec asrc asho ashn ashso 0 ".symtab"))
+         (ro-te (if (or (null rela) (fx< (car rela) 0) (null symsec) (fx< (car symsec) 0) (fx< ro-lo12 0)) -1
+                  (let* ((tsi (fxshr (bytes-u64-at asrc (fx+ ro-lo12 8)) 32))
+                         (tsh (bytes-u16-at asrc (fx+ (fx+ (car symsec) (fx* tsi 24)) 6))))
+                    (find-data-sec-rela asrc (car rela) rn 0 (car symsec) tsh))))
+         (f4 (if (or (null fsl) (fx< p-addsp 0) (fx< ro-oth 0) (fx< ro-te 0)) (cons "R3d74 setup failed" f3)
+               (let ((ent (cat (bytes-u64 (fx+ (at fsl 2) p-addsp))
+                               (cat (bytes-u64 (fxor (fxand (bytes-u64-at asrc (fx+ ro-te 8)) -4294967296) 277))
+                                    (bytes-u64 819)))))
+                 (run-elf-patch ivf dir "r3_a64_pk5_lo12"
+                   (patch-at asrc ro-oth ent)
+                   "xa_lf_fast_alien_aes128_gcm_seal" "96B ctx passed to rt_zc_*"
+                   "R3d74 a64 pk==5 fast shim R_AARCH64_ADD_ABS_LO12_NC on SP add rejected" f3))))
+         ;; R3d75/R3d76: x86-64 32-bit (`90 8d 05 ...`) and 16-bit (`66 8d 05 ...`) LEA disp(%rip) + R_X86_64_PC32 rejected
+         (gsrc (read-file (cat dir "/cabi_gs.o")))
+         (gs (elf-sym-sub gsrc "xa_lf_slow_alien_sha256"))
+         (p-lea (if (fx= (len (car gs)) 0) -1 (string-find (car gs) (hex-bytes "488d0500000000" 0 nil) 0)))
+         (f5 (if (fx< p-lea 0) (cons "R3d75 setup failed" f4)
+               (run-elf-patch ivf dir "r3_gs_lea32"
+                 (patch-at gsrc (fx+ (cdr gs) p-lea) (hex-bytes "90" 0 nil))
+                 "xa_lf_slow_alien_sha256" "forbidden or unmodeled SHT_RELA relocation"
+                 "R3d75 x64 32-bit LEA disp(%rip) + R_X86_64_PC32 rejected" f4)))
+         (f6 (if (fx< p-lea 0) (cons "R3d76 setup failed" f5)
+               (run-elf-patch ivf dir "r3_gs_lea16"
+                 (patch-at gsrc (fx+ (cdr gs) p-lea) (hex-bytes "66" 0 nil))
+                 "xa_lf_slow_alien_sha256" "forbidden or unmodeled SHT_RELA relocation"
+                 "R3d76 x64 16-bit LEA disp(%rip) + R_X86_64_PC32 rejected" f5))))
+    (cons f6 6)))
 
 ;; Patch ELF objects (`cabi_gs.o`, `cabi_a64.o`) to verify `--ct-leaf` rejects spoofed PLT32 reloc, SHT_REL section,
 ;; call-clobbered register branch, verdict branch after `rt_ffi_val_to_i64`, `rdgsbase` while TCB active, and fake
@@ -1076,11 +1936,20 @@
               (check-cabi-obj alien ivf repo dir "a64" "aarch64" (list "--target" "aarch64-linux") t)
               (check-cabi-rela-spoof ivf dir)
               (check-cabi-r2-seal-elf ivf dir)
+              (check-cabi-r3d-catch-elf ivf dir)
+              (check-cabi-r3d-r33-elf ivf dir)
+              (check-cabi-r3d-r34-elf ivf dir)
+              (check-cabi-r3d-r35-elf ivf dir)
+              (check-cabi-r3d-r36-elf ivf dir)
+              (check-cabi-r3d-r37-elf ivf dir)
+              (check-cabi-r3d-r38-elf ivf dir)
+              (check-cabi-r3d-r39-elf ivf dir)
               (check-hex ivf "x86-64" (x64-cases) nil 0)
               (check-hex ivf "x86-64" (x64-shim-hardening-cases) nil 0)
               (check-hex ivf "x86-64" (x64-cc20-seal-cases) nil 0)
               (check-hex ivf "aarch64" (a64-cases) nil 0)
               (check-hex ivf "aarch64" (a64-shim-hardening-cases) nil 0)
+              (check-hex ivf "aarch64" (a64-shim-hardening-cases-b) nil 0)
               (check-hex ivf "aarch64" (a64-cc20-seal-cases) nil 0)
               (check-ecc-fuel compiler dir))
         nil 0))))
