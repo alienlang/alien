@@ -1948,12 +1948,11 @@
   (cond
     ((fx< i ni)
      (let* ((ins (vec-ref insts i))
-            (isv (vecp ins))
-            (ds (if isv (vec-ref ins 1) (xa-air-inst-dsts ins))))
+            (ds (vec-ref ins 1)))
        (if (null ds)
          (xa-air-l-build-blks-u raw-blks blk-id lh-tgt blk-acc cur-b insts (fx+ i 1) ni valtbl valord-rev vid blkidx)
-         (let ((op (if isv (vec-ref ins 2) (xa-air-inst-op ins)))
-               (facts (if isv (vec-ref ins 4) (xa-air-inst-facts ins)))
+         (let ((op (vec-ref ins 2))
+               (facts (vec-ref ins 4))
                (d0 (car ds)))
            (if (null (cdr ds))
              (xa-air-l-build-blks-u raw-blks blk-id lh-tgt blk-acc cur-b insts (fx+ i 1) ni

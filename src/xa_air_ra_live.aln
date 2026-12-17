@@ -1719,22 +1719,22 @@
     (if (or (fx< n 4) (not (fx= (char-code-at op 0) 108)) (not (fx= (char-code-at op 1) 46)))
       0
       (let ((c (char-code-at op 2)))
-        (cond
-          ((and one-use-p (fx>= n 10)
-                (or (and (fx= c 118) (or (equal op "l.val.bits") (equal op "l.val.from.i64")))
-                    (and (fx= c 102) (equal op "l.fix.word.t0"))
-                    (and (fx= c 105) (equal op "l.i64.to.ptr"))
-                    (and (fx= c 112) (equal op "l.ptr.to.i64"))))
-           4)
-          ((and one-use-p (fx= c 102) (equal op "l.fix.word")) 1)
-          ((not x64-p) (xa-air-ra-a64-hint-kind op c))
-          ((fx= c 97) (if (or (equal op "l.add") (equal op "l.and")) 2 0))
-          ((fx= c 111) (if (equal op "l.or") 2 0))
-          ((fx= c 120) (if (equal op "l.xor") 2 0))
-          ((fx= c 109) (if (equal op "l.mul") 3 0))
-          ((fx= c 110) (if (or (equal op "l.not") (equal op "l.neg")) 1 0))
-          ((fx= c 98) (if (equal op "l.bswap") 1 0))
-          (t 0))))))
+        (case c
+          (118 (if (and one-use-p (fx>= n 10) (or (equal op "l.val.bits") (equal op "l.val.from.i64"))) 4 0))
+          (102 (cond
+                 ((and one-use-p (fx>= n 10) (equal op "l.fix.word.t0")) 4)
+                 ((and one-use-p (equal op "l.fix.word")) 1)
+                 ((not x64-p) (xa-air-ra-a64-hint-kind op c))
+                 (t 0)))
+          (105 (if (and one-use-p (fx>= n 10) (equal op "l.i64.to.ptr")) 4 0))
+          (112 (if (and one-use-p (fx>= n 10) (equal op "l.ptr.to.i64")) 4 0))
+          (97 (if (not x64-p) (xa-air-ra-a64-hint-kind op c) (if (or (equal op "l.add") (equal op "l.and")) 2 0)))
+          (111 (if (not x64-p) (xa-air-ra-a64-hint-kind op c) (if (equal op "l.or") 2 0)))
+          (120 (if (not x64-p) (xa-air-ra-a64-hint-kind op c) (if (equal op "l.xor") 2 0)))
+          (109 (if (not x64-p) (xa-air-ra-a64-hint-kind op c) (if (equal op "l.mul") 3 0)))
+          (110 (if (not x64-p) (xa-air-ra-a64-hint-kind op c) (if (or (equal op "l.not") (equal op "l.neg")) 1 0)))
+          (98 (if (not x64-p) (xa-air-ra-a64-hint-kind op c) (if (equal op "l.bswap") 1 0)))
+          (else (if (not x64-p) (xa-air-ra-a64-hint-kind op c) 0)))))))
 
 ;; Returns true for AIR-L ops that only re-type a register (the backend lowers them to a move or nothing).
 (def xa-air-ra-copy-op-p (op)
