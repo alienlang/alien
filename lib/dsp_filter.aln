@@ -1446,8 +1446,8 @@
       ((res/Ok h) (res/Ok (poly-prepare (f64-vec-scale h (f64 up)) half n-in up down)))))
 
   ;; Prepared resampler for x by up/down with a Kaiser(beta) prototype of half length half-mult * max(up, down),
-  ;; or the validation error; when par is true, overlaps x finiteness scan with prototype firwin + poly-prepare via par-let.
-  (def- resample-setup-ex ((x f64-vec) (up0 i64) (down0 i64) (half-mult i64) (beta f64) (lim dc/DspLimits) (par bool))
+  ;; or the validation error; when skip-fin is true, caller checks x finiteness in parallel across pmap-vec workers.
+  (def- resample-setup-ex ((x f64-vec) (up0 i64) (down0 i64) (half-mult i64) (beta f64) (lim dc/DspLimits) (skip-fin bool))
       -> (res/Result Poly str)
     (cond
       ((or (fx< up0 1) (fx< down0 1)) (res/Err "dsp: up and down must be >= 1"))
@@ -1461,7 +1461,7 @@
                (cond
                  ((fx> (len ed) 0)
                   (let ((ex (dc/dsp-check-signal x lim))) (res/Err (if (fx> (len ex) 0) ex ed))))
-                 ((not (dc/dsp-all-finite-p x)) (res/Err "dsp: signal contains NaN or Inf"))
+                 ((and (not skip-fin) (not (dc/dsp-all-finite-p x))) (res/Err "dsp: signal contains NaN or Inf"))
                  (t (resample-build-poly (f64-vec-len x) up down mr half taps beta)))))))))
 
   ;; Single-thread setup wrapper.
@@ -1511,18 +1511,21 @@
       (let ((s0 (fx/ (fx* i total) k)) (s1 (fx/ (fx* (fx+ i 1) total) k)))
         (chunk-ranges (fx+ i 1) k total (cons (cons s0 (fx- s1 s0)) acc)))))
 
-  ;; Copies pre-validated worker (subchunks . finite?) outputs into dst, preserving exact finite-or-err overflow text.
-  (def- concat-checked ((parts (vec (pair (list f64-vec) bool))) (i i64) (n i64) (xs (list f64-vec)) (dst !f64-vec) (off i64))
+  ;; Scans worker error codes (1 = input NaN/Inf takes priority over 2 = output overflow; 0 = ok).
+  (def- parts-err-code ((parts (vec (pair (list f64-vec) i64))) (i i64) (n i64) (code i64)) -> i64
+    (if (fx>= i n) code
+      (let ((c (cdr (vec-ref parts i))))
+        (cond ((fx= c 1) 1) ((fx= c 2) (parts-err-code parts (fx+ i 1) n 2)) (t (parts-err-code parts (fx+ i 1) n code))))))
+
+  ;; Copies pre-validated worker subchunk lists into dst in order.
+  (def- concat-checked ((parts (vec (pair (list f64-vec) i64))) (i i64) (n i64) (xs (list f64-vec)) (dst !f64-vec) (off i64))
       -> (res/Result f64-vec str)
     (cond
       ((pairp xs)
        (let* ((p (car xs)) (pn (f64-vec-len p)))
          (concat-checked parts i n (cdr xs) (dc/dsp-copy-into p 0 dst off 0 pn) (fx+ off pn))))
       ((fx>= i n) (res/Ok dst))
-      (t (let ((pr (vec-ref parts i)))
-           (if (not (cdr pr))
-             (err-v "dsp: numerical overflow (unstable filter or huge input)")
-             (concat-checked parts (fx+ i 1) n (car pr) dst off))))))
+      (t (concat-checked parts (fx+ i 1) n (car (vec-ref parts i)) dst off))))
 
   ;; (start . count) ranges aligned to step outputs (at most k tasks when step >= ceil(total/k)).
   (def- aligned-ranges ((s0 i64) (step i64) (total i64) (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
@@ -1533,34 +1536,50 @@
 
   ;; Runs one worker's range [s0, s0+rem) in <= sub-step sub-chunks (<720 KiB, under 1 MiB snapshot mmap) and checks finiteness.
   (def- poly-worker-chunks ((pl Poly) (x f64-vec) (s0 i64) (rem i64) (sub-step i64)
-                            (acc (list f64-vec)) (ok bool)) -> (pair (list f64-vec) bool)
+                            (acc (list f64-vec))) -> (pair (list f64-vec) i64)
     (if (fx<= rem 0)
-      (cons (reverse acc) ok)
+      (cons (reverse acc) 0)
       (let* ((c (if (fx< rem sub-step) rem sub-step))
-             (v (poly-chunk pl x s0 c))
-             (ok1 (and ok (dc/dsp-all-finite-p v))))
-        (if (not ok1)
-          (cons nil nil)
-          (poly-worker-chunks pl x (fx+ s0 c) (fx- rem c) sub-step (cons v acc) t)))))
+             (v (poly-chunk pl x s0 c)))
+        (if (not (dc/dsp-all-finite-p v))
+          (cons nil 2)
+          (poly-worker-chunks pl x (fx+ s0 c) (fx- rem c) sub-step (cons v acc))))))
+
+  ;; Builds task index vector 0..k-1 for parallel worker dispatch.
+  (def- task-ids ((i i64) (acc (list i64))) -> (vec i64)
+    (if (fx< i 0) (apply vec acc) (task-ids (fx- i 1) (cons i acc))))
 
   ;; High-quality resampling on up to threads cores (1..256) via pmap-vec; bit-identical to dsp-resample-poly.
-  ;; Emits at most t1 <= threads tasks aligned to 64*up tiles; each worker splits large ranges into <= 90k-lane sub-chunks
-  ;; (<720 KiB, well below 1 MiB snapshot mmap) and checks finiteness in parallel.
+  ;; Emits at most t1 <= threads tasks aligned to 64*up tiles; each worker checks its slice of x finiteness in parallel,
+  ;; splits large ranges into <= 90k-lane sub-chunks (<720 KiB), and checks output finiteness in parallel.
   (def dsp-resample-poly-par ((x f64-vec) (up i64) (down i64) (threads i64)) -> (res/Result f64-vec str)
-    (match (resample-setup-ex x up down (hq-half) (hq-beta) (dc/dsp-default-limits) (fx>= threads 2))
-      ((res/Err e) (if (fx= (len e) 0) (res/Ok (dc/dsp-copy x)) (err-v e)))
-      ((res/Ok pl)
-       (let* ((n (poly-n-out pl)) (ru (poly-up pl)) (tile (fxshl ru 6))
-              (t1 (cond ((fx< threads 1) 1) ((fx> threads 256) 256) ((fx< n (fx* 4096 threads)) (if (fx< n 4096) 1 (fx/ n 4096))) (t threads))))
-         (if (fx<= t1 1)
-           (finite-or-err (poly-chunk pl x 0 n))
-           (let* ((rgs (if (and (fx>= ru 16) (fx> tile 0) (fx>= n (fx* tile t1)))
-                         (let* ((ntiles (fx/ (fx+ n (fx- tile 1)) tile))
-                                (per (fx/ (fx+ ntiles (fx- t1 1)) t1)))
-                           (aligned-ranges 0 (fx* per tile) n nil))
-                         (chunk-ranges 0 t1 n nil)))
-                  (sub-step (if (and (fx>= ru 16) (fx> tile 0) (fx<= tile 90000)) (fx* (fx/ 90000 tile) tile) 90000))
-                  (parts (pmap-vec (lambda ((rg (pair i64 i64))) -> (pair (list f64-vec) bool)
-                                     (poly-worker-chunks pl x (car rg) (cdr rg) sub-step nil t))
-                                   rgs)))
-             (concat-checked parts 0 (vec-len parts) nil (f64-vec-make n 0.0) 0))))))))
+    (let ((skip-fin (fx>= threads 2)))
+      (match (resample-setup-ex x up down (hq-half) (hq-beta) (dc/dsp-default-limits) skip-fin)
+        ((res/Err e) (if (fx= (len e) 0) (res/Ok (dc/dsp-copy x)) (err-v e)))
+        ((res/Ok pl)
+         (let* ((n (poly-n-out pl)) (ru (poly-up pl)) (tile (fxshl ru 6))
+                (t1 (cond ((fx< threads 1) 1) ((fx> threads 256) 256) ((fx< n (fx* 4096 threads)) (if (fx< n 4096) 1 (fx/ n 4096))) (t threads))))
+           (if (fx<= t1 1)
+             (if (and skip-fin (not (dc/dsp-all-finite-p x)))
+               (err-v "dsp: signal contains NaN or Inf")
+               (finite-or-err (poly-chunk pl x 0 n)))
+             (let* ((rgs (if (and (fx>= ru 16) (fx> tile 0) (fx>= n (fx* tile t1)))
+                           (let* ((ntiles (fx/ (fx+ n (fx- tile 1)) tile))
+                                  (per (fx/ (fx+ ntiles (fx- t1 1)) t1)))
+                             (aligned-ranges 0 (fx* per tile) n nil))
+                           (chunk-ranges 0 t1 n nil)))
+                    (nr (vec-len rgs)) (nx (f64-vec-len x))
+                    (sub-step (if (and (fx>= ru 16) (fx> tile 0) (fx<= tile 90000)) (fx* (fx/ 90000 tile) tile) 90000))
+                    (parts (pmap-vec (lambda ((idx i64)) -> (pair (list f64-vec) i64)
+                                       (let* ((x0 (fx/ (fx* idx nx) nr)) (x1 (fx/ (fx* (fx+ idx 1) nx) nr)))
+                                         (if (not (dc/dsp-range-finite-p x x0 x1))
+                                           (cons nil 1)
+                                           (let ((rg (vec-ref rgs idx)))
+                                             (poly-worker-chunks pl x (car rg) (cdr rg) sub-step nil)))))
+                                     (task-ids (fx- nr 1) nil)))
+                    (ec (parts-err-code parts 0 nr 0)))
+               (cond
+                 ((fx= ec 1) (err-v "dsp: signal contains NaN or Inf"))
+                 ((fx= ec 2) (err-v "dsp: numerical overflow (unstable filter or huge input)"))
+                 (t (concat-checked parts 0 nr nil (f64-vec-make n 0.0) 0))))))))))
+)
