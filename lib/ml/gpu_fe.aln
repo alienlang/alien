@@ -423,6 +423,7 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Lowers a binary pair of expressions with bidirectional literal type inference.
+  ;; Returns (ok (list pre a-e b-e nid ab-pure)).
   (def- lower-pair-exprs ((ctx any) (env any) (nid i64) (a-form any) (b-form any) (op-exp-ty any)) -> (pair sym any)
     (if (and (null op-exp-ty) (num-lit-p a-form) (not (num-lit-p b-form)))
       (let ((rb (lower-expr ctx env nid b-form nil)))
@@ -431,20 +432,23 @@
           (let* ((b-pre (nth 0 (cdr rb)))
                  (b-e (nth 1 (cdr rb)))
                  (nid1 (nth 2 (cdr rb)))
+                 (b-pure (nth 3 (cdr rb)))
                  (b-ty (ir/expr-ty b-e))
                  (ra (lower-expr ctx env nid1 a-form b-ty)))
             (if (not (ok-p ra))
               ra
               (let* ((a-pre (nth 0 (cdr ra)))
                      (a-e (nth 1 (cdr ra)))
-                     (nid2 (nth 2 (cdr ra))))
-                (ok (list (append a-pre b-pre) a-e b-e nid2)))))))
+                     (nid2 (nth 2 (cdr ra)))
+                     (a-pure (nth 3 (cdr ra))))
+                (ok (list (append a-pre b-pre) a-e b-e nid2 (and a-pure b-pure))))))))
       (let ((ra (lower-expr ctx env nid a-form op-exp-ty)))
         (if (not (ok-p ra))
           ra
           (let* ((a-pre (nth 0 (cdr ra)))
                  (a-e (nth 1 (cdr ra)))
                  (nid1 (nth 2 (cdr ra)))
+                 (a-pure (nth 3 (cdr ra)))
                  (b-exp (if (null op-exp-ty) (ir/expr-ty a-e) op-exp-ty))
                  (rb (lower-expr ctx env nid1 b-form b-exp)))
             (if (not (ok-p rb))
@@ -452,8 +456,11 @@
               (let* ((b-pre (nth 0 (cdr rb)))
                      (b-e (nth 1 (cdr rb)))
                      (nid2 (nth 2 (cdr rb)))
-                     (sb (seq-bind-before ctx nid2 a-pre a-e b-pre)))
-                (ok (list (nth 0 sb) (nth 1 sb) b-e (nth 2 sb))))))))))
+                     (b-pure (nth 3 (cdr rb)))
+                     (sb (seq-bind-before ctx nid2 a-pre a-e b-pre))
+                     (a-e1 (nth 1 sb))
+                     (a-pure1 (or a-pure (eq (ir/expr-tag a-e1) 'e-var))))
+                (ok (list (nth 0 sb) a-e1 b-e (nth 2 sb) (and a-pure1 b-pure))))))))))
 
   ;; Lowers a numeric binary operation (add, sub, mul, div, min, max).
   (def- lower-num-binop ((ctx any) (env any) (nid i64) (op sym) (args any) (exp-ty any)) -> (pair sym any)
@@ -467,35 +474,41 @@
                  (ae (nth 1 (cdr pr)))
                  (be (nth 2 (cdr pr)))
                  (nid1 (nth 3 (cdr pr)))
+                 (ab-pure (nth 4 (cdr pr)))
                  (at (ir/expr-ty ae))
-                 (bt (ir/expr-ty be)))
+                 (bt (ir/expr-ty be))
+                 (op-pure (and ab-pure (not (or (eq op 'div) (eq op 'rem) (eq op 'div-ceil))))))
             (cond
               ((not (numeric-ty-p at))
                (err (cat (str op) " requires numeric operands, got " (str at))))
               ((not (eq at bt))
                (err (cat (str op) " operand type mismatch: " (str at) " vs " (str bt))))
-              (t (ok (list pre (ir/e-binop at op ae be) nid1)))))))))
+              (t (ok (list pre (ir/e-binop at op ae be) nid1 op-pure)))))))))
 
   ;; Lowers an n-ary left-folded numeric binary operation (+ or *).
-  (def- lower-nary-fold-rest ((ctx any) (env any) (nid i64) (op sym) (acc-pre any) (acc-e any) (ty sym) (rest any)) -> (pair sym any)
+  (def- lower-nary-fold-rest ((ctx any) (env any) (nid i64) (op sym) (acc-pre any) (acc-e any) (acc-pure bool) (ty sym) (rest any)) -> (pair sym any)
     (if (null rest)
-      (ok (list acc-pre acc-e nid))
+      (ok (list acc-pre acc-e nid acc-pure))
       (let ((r (lower-expr ctx env nid (car rest) ty)))
         (if (not (ok-p r))
           r
           (let* ((epre (nth 0 (cdr r)))
                  (ee (nth 1 (cdr r)))
                  (nid1 (nth 2 (cdr r)))
+                 (e-pure (nth 3 (cdr r)))
                  (et (ir/expr-ty ee)))
             (if (not (eq et ty))
               (err (cat (str op) " operand type mismatch: " (str ty) " vs " (str et)))
-              (let ((sb (seq-bind-before ctx nid1 acc-pre acc-e epre)))
+              (let* ((sb (seq-bind-before ctx nid1 acc-pre acc-e epre))
+                     (ae1 (nth 1 sb))
+                     (a-pure1 (or acc-pure (eq (ir/expr-tag ae1) 'e-var))))
                 (lower-nary-fold-rest ctx
                                       env
                                       (nth 2 sb)
                                       op
                                       (nth 0 sb)
-                                      (ir/e-binop ty op (nth 1 sb) ee)
+                                      (ir/e-binop ty op ae1 ee)
+                                      (and a-pure1 e-pure)
                                       ty
                                       (cdr rest)))))))))
 
@@ -512,8 +525,9 @@
            r0
            (let* ((pre0 (nth 0 (cdr r0)))
                   (e0 (nth 1 (cdr r0)))
-                  (nid1 (nth 2 (cdr r0))))
-             (lower-nary-fold-rest ctx env nid1 op pre0 e0 (ir/expr-ty e0) (cddr args))))))))
+                  (nid1 (nth 2 (cdr r0)))
+                  (p0 (nth 3 (cdr r0))))
+             (lower-nary-fold-rest ctx env nid1 op pre0 e0 p0 (ir/expr-ty e0) (cddr args))))))))
 
   ;; Lowers an integer-only binary operation (rem, div-ceil, bit-and, bit-or, bit-xor, shl, shr).
   (def- lower-int-binop ((ctx any) (env any) (nid i64) (op sym) (args any) (exp-ty any)) -> (pair sym any)
@@ -527,14 +541,16 @@
                  (ae (nth 1 (cdr pr)))
                  (be (nth 2 (cdr pr)))
                  (nid1 (nth 3 (cdr pr)))
+                 (ab-pure (nth 4 (cdr pr)))
                  (at (ir/expr-ty ae))
-                 (bt (ir/expr-ty be)))
+                 (bt (ir/expr-ty be))
+                 (op-pure (and ab-pure (not (or (eq op 'div) (eq op 'rem) (eq op 'div-ceil))))))
             (cond
               ((not (ir/int-ty-p at))
                (err (cat (str op) " requires integer operands, got " (str at))))
               ((not (eq at bt))
                (err (cat (str op) " operand type mismatch: " (str at) " vs " (str bt))))
-              (t (ok (list pre (ir/e-binop at op ae be) nid1)))))))))
+              (t (ok (list pre (ir/e-binop at op ae be) nid1 op-pure)))))))))
 
   ;; Lowers a comparison binary operation (=, !=, <, <=, >, >=) returning bool.
   (def- lower-cmp-binop ((ctx any) (env any) (nid i64) (op sym) (allow-bool bool) (args any)) -> (pair sym any)
@@ -547,6 +563,7 @@
                  (ae (nth 1 (cdr pr)))
                  (be (nth 2 (cdr pr)))
                  (nid1 (nth 3 (cdr pr)))
+                 (ab-pure (nth 4 (cdr pr)))
                  (at (ir/expr-ty ae))
                  (bt (ir/expr-ty be)))
             (cond
@@ -554,7 +571,7 @@
                (err (cat (str op) " requires numeric operands, got " (str at))))
               ((not (eq at bt))
                (err (cat (str op) " operand type mismatch: " (str at) " vs " (str bt))))
-              (t (ok (list pre (ir/e-binop 'bool op ae be) nid1)))))))))
+              (t (ok (list pre (ir/e-binop 'bool op ae be) nid1 ab-pure)))))))))
 
   ;; Lowers a unary operation with kind 'num, 'signed-or-float, 'int, 'float, 'f32, or 'bool.
   (def- lower-unop ((ctx any) (env any) (nid i64) (op sym) (kind sym) (args any) (exp-ty any)) -> (pair sym any)
@@ -577,6 +594,7 @@
           (let* ((pre (nth 0 (cdr r)))
                  (ae (nth 1 (cdr r)))
                  (nid1 (nth 2 (cdr r)))
+                 (a-pure (nth 3 (cdr r)))
                  (at (ir/expr-ty ae))
                  (valid (cond
                           ((eq kind 'bool) (eq at 'bool))
@@ -588,7 +606,7 @@
                           (t nil))))
             (if (not valid)
               (err (cat (str op) " invalid operand type: " (str at)))
-              (ok (list pre (ir/e-unop at op ae) nid1))))))))
+              (ok (list pre (ir/e-unop at op ae) nid1 a-pure))))))))
 
   ;; Lowers a unary conversion operator requiring exact operand type src-ty and producing dst-ty.
   (def- lower-cvt-unop ((ctx any) (env any) (nid i64) (op sym) (src-ty sym) (dst-ty sym) (args any)) -> (pair sym any)
@@ -600,10 +618,11 @@
           (let* ((pre (nth 0 (cdr r)))
                  (ae (nth 1 (cdr r)))
                  (nid1 (nth 2 (cdr r)))
+                 (a-pure (nth 3 (cdr r)))
                  (at (ir/expr-ty ae)))
             (if (not (eq at src-ty))
               (err (cat (str op) " requires " (str src-ty) " operand, got " (str at)))
-              (ok (list pre (ir/e-unop dst-ty op ae) nid1))))))))
+              (ok (list pre (ir/e-unop dst-ty op ae) nid1 a-pure))))))))
 
   ;; Lowers (fma a b c) with bidirectional float type inference.
   (def- lower-fma ((ctx any) (env any) (nid i64) (args any) (exp-ty any)) -> (pair sym any)
@@ -621,6 +640,7 @@
                (let* ((c-pre (nth 0 (cdr rc)))
                       (c-e (nth 1 (cdr rc)))
                       (nid1 (nth 2 (cdr rc)))
+                      (c-pure (nth 3 (cdr rc)))
                       (ct (ir/expr-ty c-e))
                       (ra (lower-expr ctx env nid1 a-f ct)))
                  (if (not (ok-p ra))
@@ -628,12 +648,14 @@
                    (let* ((a-pre (nth 0 (cdr ra)))
                           (a-e (nth 1 (cdr ra)))
                           (nid2 (nth 2 (cdr ra)))
+                          (a-pure (nth 3 (cdr ra)))
                           (rb (lower-expr ctx env nid2 b-f ct)))
                      (if (not (ok-p rb))
                        rb
                        (let* ((b-pre (nth 0 (cdr rb)))
                               (b-e (nth 1 (cdr rb)))
-                              (nid3 (nth 2 (cdr rb))))
+                              (nid3 (nth 2 (cdr rb)))
+                              (b-pure (nth 3 (cdr rb))))
                          (cond
                            ((not (ir/float-ty-p ct))
                             (err (cat "fma requires float operands, got " (str ct))))
@@ -641,7 +663,8 @@
                             (err "fma operand type mismatch"))
                            (t (ok (list (append a-pre (append b-pre c-pre))
                                         (ir/e-fma ct a-e b-e c-e)
-                                        nid3))))))))))))
+                                        nid3
+                                        (and a-pure b-pure c-pure)))))))))))))
           (t
            (let ((pr (lower-pair-exprs ctx env nid a-f b-f f-exp)))
              (if (not (ok-p pr))
@@ -650,6 +673,7 @@
                       (a-e (nth 1 (cdr pr)))
                       (b-e (nth 2 (cdr pr)))
                       (nid1 (nth 3 (cdr pr)))
+                      (ab-pure (nth 4 (cdr pr)))
                       (at (ir/expr-ty a-e))
                       (bt (ir/expr-ty b-e)))
                  (cond
@@ -663,18 +687,24 @@
                         rc
                         (let* ((c-pre (nth 0 (cdr rc)))
                                (c-e (nth 1 (cdr rc)))
-                               (nid2 (nth 2 (cdr rc))))
+                               (nid2 (nth 2 (cdr rc)))
+                               (c-pure (nth 3 (cdr rc))))
                           (cond
                             ((not (eq (ir/expr-ty c-e) at))
                              (err (cat "fma third operand type mismatch: " (str at) " vs " (str (ir/expr-ty c-e)))))
                             ((null c-pre)
-                             (ok (list ab-pre (ir/e-fma at a-e b-e c-e) nid2)))
+                             (ok (list ab-pre (ir/e-fma at a-e b-e c-e) nid2 (and ab-pure c-pure))))
                             (t
                              (let* ((ba (bind-if-non-lit ctx nid2 ab-pre a-e))
-                                    (bb (bind-if-non-lit ctx (nth 2 ba) (nth 0 ba) b-e)))
+                                    (bb (bind-if-non-lit ctx (nth 2 ba) (nth 0 ba) b-e))
+                                    (a1 (nth 1 ba))
+                                    (b1 (nth 1 bb))
+                                    (ab-pure1 (or ab-pure (and (or (eq (ir/expr-tag a1) 'e-var) (eq (ir/expr-tag a1) 'e-lit))
+                                                               (or (eq (ir/expr-tag b1) 'e-var) (eq (ir/expr-tag b1) 'e-lit))))))
                                (ok (list (append (nth 0 bb) c-pre)
-                                         (ir/e-fma at (nth 1 ba) (nth 1 bb) c-e)
-                                         (nth 2 bb)))))))))))))))))))
+                                         (ir/e-fma at a1 b1 c-e)
+                                         (nth 2 bb)
+                                         (and ab-pure1 c-pure)))))))))))))))))))
 
   ;; Lowers (cast dst-ty expr) while rejecting invalid bool/float casts.
   (def- lower-cast ((ctx any) (env any) (nid i64) (args any)) -> (pair sym any)
@@ -690,21 +720,17 @@
               (let* ((pre (nth 0 (cdr r)))
                      (se (nth 1 (cdr r)))
                      (nid1 (nth 2 (cdr r)))
+                     (s-pure (nth 3 (cdr r)))
                      (src-ty (ir/expr-ty se))
                      (bad (or (and (eq src-ty 'bool) (ir/float-ty-p dst-ty))
-                              (and (ir/float-ty-p src-ty) (eq dst-ty 'bool)))))
+                              (and (ir/float-ty-p src-ty) (eq dst-ty 'bool))))
+                     (c-pure (and s-pure (not (and (ir/float-ty-p src-ty) (ir/int-ty-p dst-ty))))))
                 (if bad
                   (err (cat "invalid cast from " (str src-ty) " to " (str dst-ty)))
-                  (ok (list pre (ir/e-cast dst-ty src-ty se) nid1))))))))))
-
-  ;; Prepends elements of xs onto acc-rev in reverse order in O(|xs|).
-  (def- rev-prepend-stmts ((xs any) (acc-rev any)) -> any
-    (if (null xs)
-      acc-rev
-      (rev-prepend-stmts (cdr xs) (cons (car xs) acc-rev))))
+                  (ok (list pre (ir/e-cast dst-ty src-ty se) nid1 c-pure))))))))))
 
   ;; Lowers one boolean operand of (and ...) / (or ...) / (not ...) in strict O(n), carrying bottom-up
-  ;; purity and a reversed statement accumulator through arbitrarily nested and/or/not trees.
+  ;; purity and a reversed statement accumulator through arbitrarily nested and/or/not/if/expr trees.
   (def- lower-bool-operand ((ctx any) (env any) (nid i64) (form any) (op-name str) (acc-rev any)) -> (pair sym any)
     (cond
       ((and (pairp form)
@@ -732,11 +758,10 @@
             ((not (eq (ir/expr-ty (nth 1 (cdr r))) 'bool))
              (err (cat op-name " operand must be bool")))
             (t
-              (let ((e (nth 1 (cdr r))))
-                (ok (list (rev-prepend-stmts (nth 0 (cdr r)) acc-rev)
-                          e
-                          (nth 2 (cdr r))
-                          (ir/expr-pure-non-trapping-p e))))))))))
+              (ok (list (push-rev-onto (nth 0 (cdr r)) acc-rev)
+                        (nth 1 (cdr r))
+                        (nth 2 (cdr r))
+                        (nth 3 (cdr r))))))))))
 
   ;; Lowers (and a b ...) in strict O(n) for flat or arbitrarily nested trees, using a reversed stmt accumulator.
   (def- lower-and-rec ((ctx any) (env any) (nid i64) (args any) (acc-rev any)) -> (pair sym any)
@@ -773,7 +798,7 @@
     (let ((r (lower-and-rec ctx env nid args nil)))
       (if (not (ok-p r))
         r
-        (ok (list (reverse (nth 0 (cdr r))) (nth 1 (cdr r)) (nth 2 (cdr r)))))))
+        (ok (list (reverse (nth 0 (cdr r))) (nth 1 (cdr r)) (nth 2 (cdr r)) (nth 3 (cdr r)))))))
 
   ;; Lowers (or a b ...) in strict O(n) for flat or arbitrarily nested trees, using a reversed stmt accumulator.
   (def- lower-or-rec ((ctx any) (env any) (nid i64) (args any) (acc-rev any)) -> (pair sym any)
@@ -810,16 +835,16 @@
     (let ((r (lower-or-rec ctx env nid args nil)))
       (if (not (ok-p r))
         r
-        (ok (list (reverse (nth 0 (cdr r))) (nth 1 (cdr r)) (nth 2 (cdr r)))))))
+        (ok (list (reverse (nth 0 (cdr r))) (nth 1 (cdr r)) (nth 2 (cdr r)) (nth 3 (cdr r)))))))
 
   ;; Lowers top-level (not x) in strict O(n) via lower-bool-operand so nested and/or/not trees never rescan.
   (def- lower-not ((ctx any) (env any) (nid i64) (form any)) -> (pair sym any)
     (let ((r (lower-bool-operand ctx env nid form "not" nil)))
       (if (not (ok-p r))
         r
-        (ok (list (reverse (nth 0 (cdr r))) (nth 1 (cdr r)) (nth 2 (cdr r)))))))
+        (ok (list (reverse (nth 0 (cdr r))) (nth 1 (cdr r)) (nth 2 (cdr r)) (nth 3 (cdr r)))))))
 
-  ;; Lowers value-position (if cond t-e f-e), using s-if whenever a branch is non-pure.
+  ;; Lowers value-position (if cond t-e f-e), using s-if whenever a branch is non-pure (strict O(1) purity check).
   (def- lower-value-if ((ctx any) (env any) (nid i64) (args any) (exp-ty any)) -> (pair sym any)
     (if (not (fx= (length args) 3))
       (err "value-position if requires 3 arguments: (if cond then else)")
@@ -828,7 +853,8 @@
           rc
           (let* ((c-pre (nth 0 (cdr rc)))
                  (c-e (nth 1 (cdr rc)))
-                 (nid1 (nth 2 (cdr rc))))
+                 (nid1 (nth 2 (cdr rc)))
+                 (c-pure (nth 3 (cdr rc))))
             (if (not (eq (ir/expr-ty c-e) 'bool))
               (err (cat "if condition must be bool, got " (str (ir/expr-ty c-e))))
               (let* ((tf (nth 1 args))
@@ -842,6 +868,7 @@
                   (let* ((pre1 (nth 0 (cdr r1)))
                          (e1 (nth 1 (cdr r1)))
                          (nid2 (nth 2 (cdr r1)))
+                         (pure1 (nth 3 (cdr r1)))
                          (ty1 (ir/expr-ty e1))
                          (exp2 (if (null exp-ty) ty1 exp-ty))
                          (r2 (if flip
@@ -852,20 +879,20 @@
                       (let* ((pre2 (nth 0 (cdr r2)))
                              (e2 (nth 1 (cdr r2)))
                              (nid3 (nth 2 (cdr r2)))
+                             (pure2 (nth 3 (cdr r2)))
                              (t-pre (if flip pre2 pre1))
                              (t-e (if flip e2 e1))
+                             (t-pure (if flip pure2 pure1))
                              (f-pre (if flip pre1 pre2))
                              (f-e (if flip e1 e2))
+                             (f-pure (if flip pure1 pure2))
                              (t-ty (ir/expr-ty t-e))
                              (f-ty (ir/expr-ty f-e)))
                         (cond
                           ((not (eq t-ty f-ty))
                            (err (cat "if branch type mismatch: " (str t-ty) " vs " (str f-ty))))
-                          ((and (null t-pre)
-                                (null f-pre)
-                                (ir/expr-pure-non-trapping-p t-e)
-                                (ir/expr-pure-non-trapping-p f-e))
-                           (ok (list c-pre (ir/e-select t-ty c-e t-e f-e) nid3)))
+                          ((and (null t-pre) (null f-pre) t-pure f-pure)
+                           (ok (list c-pre (ir/e-select t-ty c-e t-e f-e) nid3 (and c-pure t-pure f-pure))))
                           (t
                            (let* ((ft (fresh-temp-name ctx "if" nid3))
                                   (tmp (car ft))
@@ -874,7 +901,7 @@
                                   (pre (append c-pre
                                                (list (ir/s-let tmp t-ty (default-lit t-ty))
                                                      (ir/s-if c-e then-s else-s nil)))))
-                             (ok (list pre (ir/e-var t-ty tmp) (cdr ft)))))))))))))))))
+                             (ok (list pre (ir/e-var t-ty tmp) (cdr ft) t))))))))))))))))
 
   ;; Lowers (warp-shfl-down val delta) or (warp-shfl-xor val mask).
   (def- lower-shfl ((ctx any) (env any) (nid i64) (is-down bool) (args any) (exp-ty any)) -> (pair sym any)
@@ -904,7 +931,8 @@
                                     (if is-down
                                       (ir/e-shfl-down v-ty (nth 1 sb) d-e)
                                       (ir/e-shfl-xor v-ty (nth 1 sb) d-e))
-                                    (nth 2 sb)))))))))))))))
+                                    (nth 2 sb)
+                                    nil))))))))))))))
 
   ;; Lowers (atomic-add sname idx val) into (pre-stmts sname elem-ty idx-e val-e nid).
   (def- lower-atomic-parts ((ctx any) (env any) (nid i64) (args any)) -> (pair sym any)
@@ -947,7 +975,8 @@
            r
            (ok (list (reverse (push-rev-onto (nth 0 (cdr r)) acc-pre-rev))
                      (nth 1 (cdr r))
-                     (nth 2 (cdr r)))))))
+                     (nth 2 (cdr r))
+                     (nth 3 (cdr r)))))))
       (t
         (let ((sr (lower-stmt ctx env nid (car forms))))
           (if (not (ok-p sr))
@@ -963,14 +992,14 @@
   (def- lower-expr-atom ((ctx any) (env any) (nid i64) (form any) (exp-ty any)) -> (pair sym any)
     (cond
       ((or (null form) (eq form 'false))
-       (ok (list nil (ir/e-lit 'bool 0) nid)))
+       (ok (list nil (ir/e-lit 'bool 0) nid t)))
       ((or (eq form t) (eq form 'true))
-       (ok (list nil (ir/e-lit 'bool 1) nid)))
+       (ok (list nil (ir/e-lit 'bool 1) nid t)))
       ((symbolp form)
        (let ((entry (map-get-or env form nil)))
          (cond
            ((not (null entry))
-            (ok (list nil (ir/e-var (nth 2 entry) (nth 1 entry)) nid)))
+            (ok (list nil (ir/e-var (nth 2 entry) (nth 1 entry)) nid t)))
            ((has (ctx-pmap ctx) form)
             (err (cat "cannot use slice parameter as scalar value: " (str form))))
            ((has (ctx-smap ctx) form)
@@ -978,10 +1007,10 @@
            (t (err (cat "undeclared variable: " (str form)))))))
       ((f64p form)
        (let ((r (parse-float-lit form exp-ty)))
-         (if (not (ok-p r)) r (ok (list nil (cdr r) nid)))))
+         (if (not (ok-p r)) r (ok (list nil (cdr r) nid t)))))
       ((numberp form)
        (let ((r (parse-int-lit form exp-ty)))
-         (if (not (ok-p r)) r (ok (list nil (cdr r) nid)))))
+         (if (not (ok-p r)) r (ok (list nil (cdr r) nid t)))))
       (t (err (cat "malformed expression: " (format-sexp form))))))
 
   ;; Lowers (at slice idx) global slice load expression.
@@ -1005,7 +1034,8 @@
                    (err (cat "global slice index must be i64, got " (str (ir/expr-ty i-e)))))
                   (t (ok (list i-pre
                                (ir/e-load-global (ir/girparam-elem-ty p) (ir/girparam-name p) i-e)
-                               nid1)))))))))))
+                               nid1
+                               nil)))))))))))
 
   ;; Element type a global-slice store writes: packed u16 slices store 32-bit words.
   (def- girparam-store-ty ((p any)) -> sym
@@ -1030,7 +1060,8 @@
                   (err (cat "shared-at index must be i32, got " (str (ir/expr-ty i-e))))
                   (ok (list i-pre
                             (ir/e-load-shared (ir/girsmem-elem-ty s) (ir/girsmem-name s) i-e)
-                            nid1))))))))))
+                            nid1
+                            nil))))))))))
 
   ;; Lowers (let ...) or (let* ...) in expression position.
   (def- lower-expr-let ((ctx any) (env any) (nid i64) (form any) (args any) (exp-ty any) (seq-p bool)) -> (pair sym any)
@@ -1100,7 +1131,7 @@
            ((eq hd 'fma) (lower-fma ctx env nid args exp-ty))
            ((ir/coord-valid-p hd)
             (if (null args)
-              (ok (list nil (ir/e-coord hd) nid))
+              (ok (list nil (ir/e-coord hd) nid t))
               (err (cat (str hd) " takes 0 arguments"))))
            ((eq hd 'ptx-raw)
             (err "ptx-raw is not permitted in the verified portable profile"))
@@ -1110,7 +1141,7 @@
               (let ((pr (lookup-global-slice ctx (car args) "len")))
                 (if (not (ok-p pr))
                   pr
-                  (ok (list nil (ir/e-slice-len (ir/girparam-name (cdr pr))) nid))))))
+                  (ok (list nil (ir/e-slice-len (ir/girparam-name (cdr pr))) nid t))))))
            ((eq hd 'atomic-add)
             (let ((ar (lower-atomic-parts ctx env nid args)))
               (if (not (ok-p ar))
@@ -1118,7 +1149,8 @@
                 (let ((parts (cdr ar)))
                   (ok (list (nth 0 parts)
                             (ir/e-atomic-add (nth 2 parts) (nth 1 parts) (nth 3 parts) (nth 4 parts))
-                            (nth 5 parts)))))))
+                            (nth 5 parts)
+                            nil))))))
            ((eq hd 'div-ceil) (lower-int-binop ctx env nid 'div-ceil args exp-ty))
            ((eq hd 'bit-and) (lower-int-binop ctx env nid 'bit-and args exp-ty))
            ((eq hd 'bit-or) (lower-int-binop ctx env nid 'bit-or args exp-ty))
