@@ -2143,7 +2143,7 @@
 ;; Positive MIR fixtures for SysV callee-saved prologue saves (`rbx`/`r14`/`r15`) in un-scanned slots, `rax` temporary
 ;; saves across verified jump tables (`op 60`), and `nilsm` preservation across non-frame heap SIB stores (`mkind 7`).
 (def- xav-pol-pos-cs-jtbl-nilm-cases () -> list
-  (list
+  (append (xav-pol-pos-fl-cs-cases) (list
     (list "r203-pos-nhr-cs-r15-save-disjoint-simd-pushpop" nil
       (xav-pol-fns-dump
         '(("xfn_csp1_cal" 0 128 nil
@@ -2205,13 +2205,13 @@
             (3 5 -16 2) (34 0 3) (4 7 7) (4 6 7) (9 "rt_b_cons") (2 0 5 -16) (1 4 5) (19 5) (21)) ()
            (ev 1 (air-fn "caller")
              (tier2-v1 (sig (params val) (rets val) legacy)
-               (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))))))))
+               (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))))))))
 
 ;; Negative MIR fixtures pinning the `53199` transfer-adr check (`r14`/`r15`), every guard of `xav-amir-cs-pro-save-p`
 ;; (body read, GC-scanned slot, mid-body reload, tail-call reload, overlapping 32-bit load, transitive callee read,
-;; unpaired pop), and jump-table `rax` return leaks in `xav-amir-tsv-save-p`.
+;; unpaired pop), frameless callee-save push guards, and jump-table `rax` return leaks in `xav-amir-tsv-save-p`.
 (def- xav-pol-neg-cs-jtbl-nilm-cases () -> list
-  (list
+  (append (xav-pol-neg-fl-cs-cases) (list
     (list "r203-neg-call-passes-r12-in-r15-clean-low12" nil
       (xav-pol-fns-dump
         '(("xfn_adrn5_sink" 0 32 t ((0 "xfn_adrn5_sink") (1 0 15) (21)))
@@ -2330,7 +2330,7 @@
              (3 5 -16 3) (3 5 -24 14) (3 5 -32 15) (3 5 -40 12) (3 5 -48 13)
              (14 15 7 -1) (9 "xfn_csn7_cal")
              (2 3 5 -16) (2 14 5 -24) (2 15 5 -32) (2 12 5 -40) (2 13 5 -48) (1 4 5) (19 5) (21)))))
-      "xfn_csn7_drv@11: address-derived or raw allocation pointer in r15 passed to xfn_csn7_cal")))
+      "xfn_csn7_drv@11: address-derived or raw allocation pointer in r15 passed to xfn_csn7_cal"))))
 
 ;; Negative AArch64 R1 fixtures pinning per-lane mixed `raw-mv` `(val i64)` and `(i64 val)` raw-GPR return lanes.
 (def xav-a64-neg-raw-mv-cases () -> list
@@ -2432,7 +2432,7 @@
            (ev 1 (tier2-v1 (sig (params val) (rets val) legacy)
                    (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))))
       "R1 violation: raw/uninit value live in GC-root slot [x29-16] at call rt_b_cons"))
-    (append (xav-a64-neg-raw-mv-b-cases) (xav-a64-neg-raw-mv-c-cases))))
+    (append (xav-a64-neg-raw-mv-gfp-cases) (append (xav-a64-neg-raw-mv-b-cases) (xav-a64-neg-raw-mv-c-cases)))))
 
 ;; Negative AArch64 fixtures sealing non-direct `raw-mv` entry/address-taking bypasses and SIMD return-lane skipping.
 (def- xav-a64-neg-raw-mv-b-cases () -> list
@@ -2934,9 +2934,10 @@
           (adr-lbl-add 0 "xclo_lam_t_0" 4) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
       "xfn_caller@3: forbidden adr-lbl-add of static closure record xclo_lam_t_0 for raw-mv function xfn_lam_t_0")))
 
-;; Positive AArch64 control: materializing `xclo_lam_t_0` when `xfn_lam_t_0` is legacy (beside another `raw-mv` fn) verifies.
+;; Positive AArch64 control: materializing `xclo_lam_t_0` when `xfn_lam_t_0` is legacy (beside another `raw-mv` fn) verifies,
+;; plus mixed `raw-mv` MIR-GFP positive fixtures.
 (def xav-a64-pos-raw-mv-ctrl-cases () -> list
-  (list
+  (append (xav-a64-pos-raw-mv-cases) (list
     (list "a64-pos-raw-mv-sclo-t-legacy-ctrl" nil
       '(xa-air-a64-mir-dump "a64-test" nil
          (air-module m
@@ -2957,7 +2958,7 @@
            ((lbl "xfn_caller") (stp-pre 29 30 31 -2) (mov-rr 29 31)
             (adr-lbl-add 0 "xclo_lam_t_0" 4) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil
            (ev 1 (tier2-v1 (sig (params val) (rets val) legacy)
-                   (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))))))))
+                   (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))))))))
 
 ;; Direct MIR-GFP and SIMD raw-mv unit checks pinning `xav-t2-a64-rmv-raw-into-lf` inside `xav-a64-gc-mir-fix-mod`
 ;; (`rpfix == 0` when `xfn_caller` holds raw `x0` in a GC slot) and `xav-t2-raw-mv-val-bits` skipping SIMD lanes.
