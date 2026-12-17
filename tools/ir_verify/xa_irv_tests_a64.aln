@@ -2641,6 +2641,7 @@
     (append
       (if (xav-a64-sbm-unit-ok-p) nil (list (list "a64-sbm-unit-guards" nil (xav-a64-csp-sh-dup-dump "xfn_sbm_u" 'cross-op))))
       (if (xav-a64-np-anchor-unit-ok-p) nil (list (list "a64-np-anchor-unit-guards" nil (xav-a64-csp-sh-dup-dump "xfn_npa_u" 'cross-op))))
+      (xav-a64-pos-raw-mv-ctrl-cases)
       (list
         (list "a64-csp-pos-dup-shifted-add-r-lsl" nil (xav-a64-csp-sh-dup-dump "xfn_shd_p1" 'ok))
         (list "a64-csp-pos-dup-shifted-add-r-lsr" nil (xav-a64-csp-sh-dup-dump "xfn_shd_p2" 'lsr-ok))

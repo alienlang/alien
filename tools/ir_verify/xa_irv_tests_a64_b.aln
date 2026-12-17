@@ -2352,6 +2352,8 @@
         (cond
           ((not (fx= (get-or rp "xfn_mrm_u1_cal" 0) 0))
            "mir-fix unit: non-JT br callee unexpectedly kept non-zero rpfix")
+          ((not (xav-a64-rmv-gfp-unit-ok-p))
+           "mir-fix unit: raw-mv raw-lane R1 violation unexpectedly kept non-zero rpfix")
           ((not (and (xav-a64-csp-clob-flags-p 'adcs) (xav-a64-csp-clob-flags-p 'cmn-r)
                      (xav-a64-csp-clob-flags-p 'unknown-future-op)))
            "csp flag-clobber unit: adcs/cmn-r/unknown op failed to clobber NZCV")
@@ -2742,7 +2744,11 @@
        "(def mat-eye-k ((n int)) -> f64-vec\n"
        "  (if (not (bounded-int? n 1 5792)) (f64-vec-make 0 0.0)\n"
        "    (let ((ni (lane-i n))) (eye-lp (f64-vec-make (fx* ni ni) 0.0) 0 ni (fx+ ni 1)))))\n"
-       "(def main () -> i64 (fx+ (run-leaves (i32-vec-make 64 0) 8 0) (f64-vec-len (mat-eye-k 4))))\n"
+       "(def- rmv-rec ((n i64)) -> (values i64 list f64)\n"
+       "  (if (fx<= n 0) (values 0 (list 1) 0.0)\n"
+       "    (bind ((c i64) (xs list) (s f64)) (rmv-rec (fx- n 1))\n"
+       "      (let ((_ (str n))) (values (fx+ c n) (cons n xs) (f64+ s (f64 n)))))))\n"
+       "(def main () -> i64 (bind ((c i64) (xs list) (_s f64)) (rmv-rec 8) (fx+ c (fx+ (len xs) (fx+ (run-leaves (i32-vec-make 64 0) 8 0) (f64-vec-len (mat-eye-k 4)))))))\n"
        "(main)\n"))
 
 ;; Compile and verify the MV-epilogue, `own-source`, `os_*` `csel`, PTW, and in-place `and-bm` real-dump kernels at `-O1` and `-O2` under `--strict-binding`.

@@ -998,6 +998,13 @@
     (at rt-tbls 19)
     (let ((rm (xav-rt-tbl rt-tbls 16 nil))) (and (not (null rm)) (has rm fn-name)))))
 
+;; Extra GPR return bitmask (`rdx=4`, `rcx=2`, `r8=256`) for `raw-mv` `fn-name` (O(1) cached slot 25 or map slot 24).
+(def xav-rt-raw-mv-extra-mask (rt-tbls (fn-name str)) -> i64
+  (if (and (vecp rt-tbls) (fx>= (vec-len rt-tbls) 26))
+    (at rt-tbls 25)
+    (let ((m (xav-rt-tbl rt-tbls 24 nil)))
+      (if (and (not (null m)) (has m fn-name)) (get m fn-name) 0))))
+
 ;; Return true if `fn-name` is in `mir-ipra` (O(1) cached slot 21 on per-fn vec `rt-tbls`).
 (def xav-rt-in-ipra-p (rt-tbls (fn-name str)) -> bool
   (if (and (vecp rt-tbls) (fx>= (vec-len rt-tbls) 22))
@@ -1040,7 +1047,7 @@
        ;; Otherwise rdx/rcx/r8 are marked clobbered (4038) and only readable via mv-let's guarded cmovge.
        (let* ((is-f64abi (and (stringp lbl) (xav-str-ends-with-p lbl "$f64")))
               (mvn0 (if (and (not (null lbl)) (not (xav-str-starts-with-p lbl "rt_")))
-                      (get-or fn-mv-min (xav-norm-callee-fn lbl) 1)
+                      (get-or fn-mv-min lbl 1)
                       1))
               (mvn (if (fx> mvn0 4) 1 mvn0))
               (gclr (cond ((fx>= mvn 4) 263)
@@ -2499,7 +2506,7 @@
     (let* ((known (xav-a64-gc-known-set mir-fns (map)))
            (noret (xav-a64-gc-noret-set mir-fns cfgm (map) 4))
            (ln (xav-a64-gc-local-nogc mir-fns cfgm sn))
-           (fvx0 (xav-a64-gc-add-fixvecs mir-fns lmod (map)))
+           (fvx0 (xav-t2-a64-rmv-raw-into-lf mir-fns lmod (xav-a64-gc-add-fixvecs mir-fns lmod (map))))
            (fvx (map-fold (lambda ((m xai-str-int-map) (k str) _v) -> xai-str-int-map
                             (put m k (fxor (get-or m k 0) 2048)))
                   fvx0 noret))

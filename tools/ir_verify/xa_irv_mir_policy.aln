@@ -1416,8 +1416,9 @@
          (if (not (equal pe "")) pe (xav-amir-rt-val-arg-err tgt (at st 5) fn-name idx)))))))
 
 ;; Check return registers at `ret` (`op 21`) so a callee cannot launder TC, frame, code-label or dead call-clobbered
-;; provenance back to its caller in `rax` (non-`$f64`) or in the multi-value registers published in state slot 13.
-(def xav-amir-ret-prov-err ((st xai-amir-st) (fn-name str) (idx i64)) -> str
+;; provenance back to its caller in `rax` (non-`$f64`), in published multi-value registers (state slot 13), or in
+;; extra GPR lanes (`rdx`, `rcx`, `r8`) of a `raw-mv` function.
+(def xav-amir-ret-prov-err ((st xai-amir-st) rt-tbls (fn-name str) (idx i64)) -> str
   (let* ((fpm (at st 10))
          (cd (at st 13))
          (dm (xav-cd-dead cd)))
@@ -1425,13 +1426,20 @@
       ""
       (let* ((mvraw (xav-cd-mv cd))
              (mvk (fxand mvraw 7))
+             (rmex (xav-rt-raw-mv-extra-mask rt-tbls fn-name))
              (e0 (if (xav-str-ends-with-p fn-name "$f64") "" (xav-amir-check-arg-reg 0 fpm dm "<return>" -1 -1 -1 fn-name idx))))
         (cond
           ((not (equal e0 "")) e0)
           ((not (fx= (fxand mvraw 8) 0))
            (cat fn-name "@" (str idx) ": call-clobbered register returned via published MV return"))
-          ((fx< mvk 2) "")
-          (t (xav-amir-check-mask-regs (xav-amir-mv-need-mask mvk) 0 fpm dm "<mv-return>" -1 -1 -1 fn-name idx)))))))
+          ((fx>= mvk 2)
+           (let ((e1 (xav-amir-check-mask-regs (xav-amir-mv-need-mask mvk) 0 fpm dm "<mv-return>" -1 -1 -1 fn-name idx)))
+             (if (or (not (equal e1 "")) (fx= rmex 0))
+               e1
+               (xav-amir-check-mask-regs rmex 0 fpm dm "<raw-mv-return>" -1 -1 -1 fn-name idx))))
+          ((not (fx= rmex 0))
+           (xav-amir-check-mask-regs rmex 0 fpm dm "<raw-mv-return>" -1 -1 -1 fn-name idx))
+          (t ""))))))
 
 ;; Verify that every declared `val` GPR return lane (`rax`, `rdx`, `rcx`, `r8`) of a bound `raw-mv` function holds a
 ;; tagged value (`vk != 0` and `vk != 2`) at `ret` (`op 21`), sealing raw/uninit return-lane smuggling to callers.
@@ -1875,11 +1883,15 @@
         ((fx= (fxand adr-m 53199) 0) "")
         ((fx= op 21)
          (let* ((mvk (fxand (xav-cd-mv (at st 13)) 7))
+                (rmex (xav-rt-raw-mv-extra-mask rt-tbls fn-name))
                 (e0 (if (xav-str-ends-with-p fn-name "$f64") ""
-                      (xav-amir-adr-mask-err 1 adr-m "<return>" fn-name idx))))
-           (if (or (not (equal e0 "")) (fx< mvk 2))
-             e0
-             (xav-amir-adr-mask-err (xav-amir-mv-need-mask mvk) adr-m "<mv-return>" fn-name idx))))
+                      (xav-amir-adr-mask-err 1 adr-m "<return>" fn-name idx)))
+                (e1 (if (or (not (equal e0 "")) (fx< mvk 2))
+                      e0
+                      (xav-amir-adr-mask-err (xav-amir-mv-need-mask mvk) adr-m "<mv-return>" fn-name idx))))
+           (if (or (not (equal e1 "")) (fx= rmex 0))
+             e1
+             (xav-amir-adr-mask-err rmex adr-m "<raw-mv-return>" fn-name idx))))
         ((or (fx= op 59) (fx= op 60))
          (if (fixnump (xav-i1 ins))
            (let* ((treg (xav-i1 ins))
@@ -2750,3 +2762,145 @@
               "that is not a guarded closure (or is a static closure record)"
               "other than its unmodified entry closure"))))
     (t (xav-amir-entry-edges-err (cdr edges)))))
+
+;; Collect `fn-name -> extra-gpr-ret-mask` (`rdx=4`, `rcx=2`, `r8=256`) for bound AIR-L `raw-mv` entries with >= 2 GPR lanes.
+(def- xav-t2-raw-mv-extra-loop (fents pos-afns fmap (acc xai-str-int-map)) -> xai-str-int-map
+  (if (not (pairp fents))
+    acc
+    (let* ((fe (car fents))
+           (pafn (if (pairp pos-afns) (car pos-afns) nil))
+           (next-p (if (pairp pos-afns) (cdr pos-afns) nil))
+           (fn-name (if (and (pairp fe) (stringp (nth 0 fe))) (nth 0 fe) nil)))
+      (if (not (stringp fn-name))
+        (xav-t2-raw-mv-extra-loop (cdr fents) next-p fmap acc)
+        (bind (ok _msg afn) (xav-t2-bind-one-air-fn fe fn-name fmap pafn t)
+          (let* ((parts (if (and ok (not (null afn))) (xav-t2-air-fn-parts afn) nil))
+                 (conv (if (null parts) "legacy" (xav-t2-air-conv (nth 2 parts))))
+                 (em (if (xav-t2-conv-has-p conv "raw-mv")
+                       (xav-amir-mv-need-mask (xav-t2-raw-mv-gpr-count (nth 1 parts) 0))
+                       0)))
+            (xav-t2-raw-mv-extra-loop (cdr fents) next-p fmap
+              (if (fx> em 0) (put acc fn-name em) acc))))))))
+
+;; Map each bound AIR-L `raw-mv` MIR function with >= 2 GPR return lanes to its extra GPR return mask (`rdx/rcx/r8`).
+(def xav-t2-raw-mv-extra-mask-map (fents lmod) -> xai-str-int-map
+  (let ((afns (if (null lmod) nil (xav-t2-lmod-funcs lmod))))
+    (if (or (null afns) (not (pairp fents)))
+      (map)
+      (xav-t2-raw-mv-extra-loop fents (if (fx= (xav-list-len fents) (xav-list-len afns)) afns nil)
+        (xav-t2-air-fn-map afns (map)) (map)))))
+
+;; Collect `fn-name -> AIR-L rets` for every bound `raw-mv` function in `fents`.
+(def- xav-t2-rmv-rets-loop (fents pos-afns fmap (acc (map str list))) -> (map str list)
+  (if (not (pairp fents))
+    acc
+    (let* ((fe (car fents))
+           (pafn (if (pairp pos-afns) (car pos-afns) nil))
+           (next-p (if (pairp pos-afns) (cdr pos-afns) nil))
+           (fn-name (if (and (pairp fe) (stringp (nth 0 fe))) (nth 0 fe) nil)))
+      (if (not (stringp fn-name))
+        (xav-t2-rmv-rets-loop (cdr fents) next-p fmap acc)
+        (bind (ok _msg afn) (xav-t2-bind-one-air-fn fe fn-name fmap pafn t)
+          (let* ((parts (if (and ok (not (null afn))) (xav-t2-air-fn-parts afn) nil))
+                 (conv (if (null parts) "legacy" (xav-t2-air-conv (nth 2 parts)))))
+            (xav-t2-rmv-rets-loop (cdr fents) next-p fmap
+              (if (xav-t2-conv-has-p conv "raw-mv") (put acc fn-name (nth 1 parts)) acc))))))))
+
+;; Resolve `tgt` against `rmv-rets`: exact label first, then `$u`-stripped base name.
+(def- xav-t2-rmv-key (tgt (rmv-rets (map str list))) -> (? str)
+  (cond
+    ((not (stringp tgt)) nil)
+    ((has rmv-rets tgt) tgt)
+    (t
+     (let ((ntgt (xav-norm-callee-fn tgt)))
+       (if (has rmv-rets ntgt) ntgt nil)))))
+
+;; First raw-mv key in `rmv-rets` matched by any label in `ls` (via `xav-t2-rmv-key`), or nil.
+(def- xav-t2-rmv-any-key ((ls list) (rmv-rets (map str list))) -> (? str)
+  (if (not (pairp ls))
+    nil
+    (let ((k (xav-t2-rmv-key (car ls) rmv-rets)))
+      (if (stringp k) k (xav-t2-rmv-any-key (cdr ls) rmv-rets)))))
+
+;; Reject tail entry into a `raw-mv` function unless the caller is also `raw-mv` with identical AIR-L return lane types.
+(def- xav-t2-rmv-tail-err ((fn-name str) (idx i64) tgt (caller-rets list) (has-caller bool) (rmv-rets (map str list))) -> str
+  (let ((k (xav-t2-rmv-key tgt rmv-rets)))
+    (if (and (stringp k) (not (and has-caller (xav-t2-reps-eq-p caller-rets (get rmv-rets k)))))
+      (cat fn-name "@" (str idx) ": forbidden tail transfer to raw-mv function " k " (return signature mismatch)")
+      "")))
+
+;; Reject address materialization (`lea-rip`, `quad-label`, `adr-lbl`, `adr-lbl-add`) of any `raw-mv` function label
+;; or any static closure record (`xclo_*` / `xclo:*`) resolving to a `raw-mv` function.
+(def- xav-t2-rmv-addr-err ((fn-name str) (idx i64) tgt (what str) (rmv-rets (map str list))) -> str
+  (if (not (stringp tgt))
+    ""
+    (let ((k (xav-t2-rmv-key tgt rmv-rets)))
+      (if (stringp k)
+        (cat fn-name "@" (str idx) ": forbidden " what " of raw-mv function " k)
+        (let ((sk (if (xav-sclo-lbl-p tgt) (xav-t2-rmv-any-key (xav-sclo-code-lbls tgt) rmv-rets) nil)))
+          (if (stringp sk)
+            (cat fn-name "@" (str idx) ": forbidden " what " of static closure record " tgt " for raw-mv function " sk)
+            ""))))))
+
+;; Check one x86-64 MIR instruction for non-direct `raw-mv` address-taking or mismatched tail transfer.
+(def- xav-t2-rmv-x64-inst-err ((fn-name str) (idx i64) ins (caller-rets list) (has-caller bool) (rmv-rets (map str list))) -> str
+  (let ((op (if (pairp ins) (car ins) -1)))
+    (case op
+      ((5 6)
+       (xav-t2-rmv-tail-err fn-name idx (if (fx>= (xav-list-len ins) 3) (nth 2 ins) nil) caller-rets has-caller rmv-rets))
+      ((7 8)
+       (xav-t2-rmv-tail-err fn-name idx (if (pairp (cdr ins)) (nth 1 ins) nil) caller-rets has-caller rmv-rets))
+      (15 (xav-t2-rmv-addr-err fn-name idx (if (fx>= (xav-list-len ins) 3) (nth 2 ins) nil) "lea-rip" rmv-rets))
+      (47 (xav-t2-rmv-addr-err fn-name idx (if (pairp (cdr ins)) (nth 1 ins) nil) "quad-label" rmv-rets))
+      (else ""))))
+
+;; Check one AArch64 MIR instruction for non-direct `raw-mv` address-taking or mismatched tail transfer.
+(def- xav-t2-rmv-a64-inst-err ((fn-name str) (idx i64) ins (caller-rets list) (has-caller bool) (rmv-rets (map str list))) -> str
+  (let ((op (if (pairp ins) (car ins) nil)))
+    (case op
+      ((b b-far)
+       (xav-t2-rmv-tail-err fn-name idx (if (pairp (cdr ins)) (nth 1 ins) nil) caller-rets has-caller rmv-rets))
+      ((bcond cbz cbnz)
+       (xav-t2-rmv-tail-err fn-name idx (if (fx>= (xav-list-len ins) 3) (nth 2 ins) nil) caller-rets has-caller rmv-rets))
+      ((tbz tbnz)
+       (xav-t2-rmv-tail-err fn-name idx (if (fx>= (xav-list-len ins) 4) (nth 3 ins) nil) caller-rets has-caller rmv-rets))
+      ((adr-lbl adr-lbl-add)
+       (xav-t2-rmv-addr-err fn-name idx (if (fx>= (xav-list-len ins) 3) (nth 2 ins) nil) (str op) rmv-rets))
+      (else ""))))
+
+;; Scan instruction list `insts` of `fn-name` for forbidden non-direct `raw-mv` references.
+(def- xav-t2-rmv-insts-loop ((a64-p bool) (fn-name str) insts (idx i64) (caller-rets list) (has-caller bool) (rmv-rets (map str list))) -> str
+  (if (not (pairp insts))
+    ""
+    (let ((err (if a64-p
+                 (xav-t2-rmv-a64-inst-err fn-name idx (car insts) caller-rets has-caller rmv-rets)
+                 (xav-t2-rmv-x64-inst-err fn-name idx (car insts) caller-rets has-caller rmv-rets))))
+      (if (not (equal err ""))
+        err
+        (xav-t2-rmv-insts-loop a64-p fn-name (cdr insts) (fx+ idx 1) caller-rets has-caller rmv-rets)))))
+
+;; Verify all MIR functions in `fents` obey the closed-world `raw-mv` entry, tail-transfer, and address-taking rules.
+(def- xav-t2-rmv-fns-loop ((a64-p bool) fents (rmv-rets (map str list))) -> (values bool str)
+  (if (not (pairp fents))
+    (values t "OK")
+    (let* ((fe (car fents))
+           (fn-name (if (and (pairp fe) (stringp (nth 0 fe))) (nth 0 fe) "?"))
+           (insts (if (and (pairp fe) (fx>= (xav-list-len fe) 5)) (nth 4 fe) nil))
+           (has-c (has rmv-rets fn-name))
+           (c-rets (if has-c (get rmv-rets fn-name) nil)))
+      (if (and has-c (xav-env-ext-entry-p fn-name))
+        (values nil (cat fn-name ": raw-mv function may not use externally callable label"))
+        (let ((err (xav-t2-rmv-insts-loop a64-p fn-name insts 0 c-rets has-c rmv-rets)))
+          (if (not (equal err ""))
+            (values nil err)
+            (xav-t2-rmv-fns-loop a64-p (cdr fents) rmv-rets)))))))
+
+;; Enforce closed-world `raw-mv` entry invariants across `fents`: reject externally callable `raw-mv` labels
+;; (`xav-env-ext-entry-p`), reject address materialization of `raw-mv` code labels or their static closure records
+;; (`xav-sclo-code-lbls`), and reject tail transfers into `raw-mv` functions (exact or `$u`-normalized) unless the
+;; caller is also `raw-mv` with identical AIR-L return lane types.
+(def xav-t2-check-rmv-non-direct ((arch str) fents afns fmap) -> (values bool str)
+  (let ((rmv-rets (xav-t2-rmv-rets-loop fents (if (fx= (xav-list-len fents) (xav-list-len afns)) afns nil) fmap (map))))
+    (if (fx= (map-len rmv-rets) 0)
+      (values t "OK")
+      (xav-t2-rmv-fns-loop (equal arch "a64") fents rmv-rets))))

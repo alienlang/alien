@@ -2549,27 +2549,28 @@
   (let ((n (xav-list-len xs)))
     (if (fx<= n 0) (vec) (xav-t2-fill-vec xs (vec-make n nil) 0))))
 
-;; Count GPR return lanes (`val` and `i64`) in `rreps`, ignoring `f64`/`f32`, stopping at any other rep, capped at 4.
-(def- xav-t2-raw-mv-gpr-count (rreps (acc i64)) -> i64
+;; Count GPR return lanes (`val` and `i64`) in `rreps`, skipping FP/SIMD reps, stopping at any other rep, capped at 4.
+(def xav-t2-raw-mv-gpr-count (rreps (acc i64)) -> i64
   (if (or (not (pairp rreps)) (fx>= acc 4))
     acc
-    (let ((id (xav-air-id (car rreps))))
+    (let* ((r (car rreps))
+           (id (xav-air-id r)))
       (cond
-        ((or (equal id "f64") (equal id "f32")) (xav-t2-raw-mv-gpr-count (cdr rreps) acc))
+        ((or (xav-t2-rep-fp-p r) (xav-t2-rep-simd-p r)) (xav-t2-raw-mv-gpr-count (cdr rreps) acc))
         ((or (equal id "val") (equal id "i64")) (xav-t2-raw-mv-gpr-count (cdr rreps) (fx+ acc 1)))
         (t acc)))))
 
-;; Compute x86-64 `val`-lane bitmask over `{rax=1, rdx=4, rcx=2, r8=256}` and whether any GPR return lane is non-`val`.
-(def- xav-t2-raw-mv-val-bits (rreps (gi i64) (vm i64) (has-raw bool)) -> (values i64 bool)
+;; Compute x86-64 `val`-lane bitmask over `{rax=1, rdx=4, rcx=2, r8=256}` for `raw-mv` GPR return lanes (skipping FP/SIMD).
+(def xav-t2-raw-mv-val-bits (rreps (gi i64) (vm i64)) -> i64
   (if (or (not (pairp rreps)) (fx>= gi 4))
-    (values vm has-raw)
-    (let ((id (xav-air-id (car rreps))))
+    vm
+    (let ((r (car rreps)))
       (cond
-        ((or (equal id "f64") (equal id "f32")) (xav-t2-raw-mv-val-bits (cdr rreps) gi vm has-raw))
-        ((equal id "val")
+        ((or (xav-t2-rep-fp-p r) (xav-t2-rep-simd-p r)) (xav-t2-raw-mv-val-bits (cdr rreps) gi vm))
+        ((equal (xav-air-id r) "val")
          (let ((bit (cond ((fx= gi 0) 1) ((fx= gi 1) 4) ((fx= gi 2) 2) (t 256))))
-           (xav-t2-raw-mv-val-bits (cdr rreps) (fx+ gi 1) (fxor vm bit) has-raw)))
-        (t (xav-t2-raw-mv-val-bits (cdr rreps) (fx+ gi 1) vm t))))))
+           (xav-t2-raw-mv-val-bits (cdr rreps) (fx+ gi 1) (fxor vm bit))))
+        (t (xav-t2-raw-mv-val-bits (cdr rreps) (fx+ gi 1) vm))))))
 
 ;; Bitmask of incoming x86-64 GPR argument registers for `ng` GPR parameters (`rdi=7, rsi=6, rdx=2, rcx=1, r8=8, r9=9`).
 (def- xav-t2-x64-entry-gpr-mask (preps (gi i64) (acc i64)) -> i64
@@ -2901,7 +2902,10 @@
                  (na (xav-list-len afns)))
             (if (and (fx> nf 0) (not (fx= nf na)))
               (values nil (cat "MIR entry count (" (str nf) ") disagrees with AIR-L function count (" (str na) ")"))
-              (xav-tier2-verify-loop arch fents afns fmap (map) v2-p t lbl-to-air))))))))
+              (bind (ok-l msg-l) (xav-tier2-verify-loop arch fents afns fmap (map) v2-p t lbl-to-air)
+                (if (not ok-l)
+                  (values nil msg-l)
+                  (xav-t2-check-rmv-non-direct arch fents afns fmap))))))))))
 
 ;; Tail loop verifying each MIR entry paired 1-to-1 with its bound AIR-L function (positional + tag + no duplicates).
 (def- xav-tier2-verify-loop ((arch str) fents pos-afns fmap seen-afns (v2-p bool) (has-lmod bool) lbl-to-air) -> (values bool str)
@@ -2946,7 +2950,7 @@
       (xav-t2-raw-mv-set-loop fents (if (fx= (xav-list-len fents) (xav-list-len afns)) afns nil)
         (xav-t2-air-fn-map afns (map)) (map)))))
 
-;; Collect `fn-name -> val-lane-mask` for bound AIR-L `raw-mv` entries with >= 1 non-`val` GPR return lane.
+;; Collect `fn-name -> val-lane-mask` for bound AIR-L `raw-mv` entries with >= 1 raw or unreturned GPR return lane.
 (def- xav-t2-raw-mv-vm-loop (fents pos-afns fmap (acc xai-str-int-map)) -> xai-str-int-map
   (if (not (pairp fents))
     acc
@@ -2961,11 +2965,11 @@
                  (conv (if (null parts) "legacy" (xav-t2-air-conv (nth 2 parts)))))
             (if (not (xav-t2-conv-has-p conv "raw-mv"))
               (xav-t2-raw-mv-vm-loop (cdr fents) next-p fmap acc)
-              (bind (vm has-raw) (xav-t2-raw-mv-val-bits (nth 1 parts) 0 0 nil)
+              (let ((vm (xav-t2-raw-mv-val-bits (nth 1 parts) 0 0)))
                 (xav-t2-raw-mv-vm-loop (cdr fents) next-p fmap
-                  (if has-raw (put acc fn-name vm) acc))))))))))
+                  (if (not (fx= vm 263)) (put acc fn-name vm) acc))))))))))
 
-;; Map each bound AIR-L `raw-mv` MIR function with >= 1 raw GPR return lane to its x86-64 `val` GPR mask.
+;; Map each bound AIR-L `raw-mv` MIR function with >= 1 raw or unreturned GPR lane to its x86-64 `val` GPR mask.
 (def xav-t2-raw-mv-val-mask-map (fents lmod) -> xai-str-int-map
   (let ((afns (if (null lmod) nil (xav-t2-lmod-funcs lmod))))
     (if (or (null afns) (not (pairp fents)))
