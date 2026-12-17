@@ -689,6 +689,13 @@
               (if (> sl 0) (memcpy (i64->ptr dp) (i64->ptr (+ (- hd 2) 16)) sl)) (set! dp (+ dp sl)) (set! c2 (load i64 (i64->ptr (- c2 1)) 16))))
           (ret out))))))
 
+;; Build one slow-allocating `rt_alloc_vecK_*` routine calling `alloc-fn` for `sz` bytes.
+(def- xa-be-wasm-diet-mk-alloc-vec-one (nm alloc-fn pds sts k sz hdr)
+  (list 'routine nm pds '-> '(val)
+    (cons 'let* (cons (list (list 'p 'i64 (list 'call alloc-fn sz)) '(pp ptr (i64->ptr p)))
+      (cons (list 'store 'i64 'pp 0 hdr) (cons (list 'store 'i64 'pp 8 k)
+        (xa-append-fast sts '((ret (i64->val (or p 5)))))))))))
+
 ;; Build `rt_alloc_vecK_wasm`: fast bump-pointer + cold `rt_alloc_vecK_slow` split under `--wasm-embedded` (`emb-p`),
 ;; or a single compact `rt_alloc`-backed routine under plain `--wasm-compact` to avoid duplicating `K` slow stubs.
 (def- xa-be-wasm-diet-mk-alloc-vec-rt (k params emb-p)
@@ -697,11 +704,7 @@
          (sts (xa-be-wasm-diet-vec-stores params 16 nil))
          (wnm (cat "rt_alloc_vec" (cat (str k) "_wasm"))))
     (if (not emb-p)
-      (list
-        (list 'routine wnm pds '-> '(val)
-          (cons 'let* (cons (list (list 'p 'i64 (list 'call "rt_alloc" sz)) '(pp ptr (i64->ptr p)))
-            (cons (list 'store 'i64 'pp 0 hdr) (cons (list 'store 'i64 'pp 8 k)
-              (xa-append-fast sts '((ret (i64->val (or p 5)))))))))))
+      (list (xa-be-wasm-diet-mk-alloc-vec-one wnm "rt_alloc" pds sts k sz hdr))
       (let ((snm (cat "rt_alloc_vec" (cat (str k) "_slow"))))
         (list
           (list 'routine wnm pds '-> '(val) '(attrs wasm-unchecked)
@@ -712,10 +715,7 @@
                     (cons (list 'store 'i64 'pp 0 hdr) (cons (list 'store 'i64 'pp 8 k)
                       (xa-append-fast sts '((ret (i64->val (or cur 5)))))))))))
               (cons 'tailcall (cons snm params))))
-          (list 'routine snm pds '-> '(val)
-            (cons 'let* (cons (list (list 'p 'i64 (list 'call "rt_alloc_slow" sz)) '(pp ptr (i64->ptr p)))
-              (cons (list 'store 'i64 'pp 0 hdr) (cons (list 'store 'i64 'pp 8 k)
-                (xa-append-fast sts '((ret (i64->val (or p 5)))))))))))))))
+          (xa-be-wasm-diet-mk-alloc-vec-one snm "rt_alloc_slow" pds sts k sz hdr))))))
 
 ;; Wrap parameter symbol list `ps` into `((p val) ...)` declarations.
 (def- xa-be-wasm-diet-val-params (ps acc)
@@ -1420,15 +1420,7 @@
 
 ;; True when `nm` is a generic arithmetic/formatting dispatcher whose `rt_f64_box` edge only runs if an f64 already exists.
 (def- xa-be-wasm-generic-f64-hub-p (nm)
-  (xa-be-wasm-str-case nm
-    (("rt_add2" "rt_sub2" "rt_mul2" "rt_div2" "rt_mod2"
-      "rt_w1n_add_slow" "rt_w1n_sub_slow" "rt_w1n_mul_slow"
-      "rt_b_f64_add" "rt_b_f64_sub" "rt_b_f64_mul" "rt_b_f64_div"
-      "rt_w1n_f64_add_slow" "rt_w1n_f64_sub_slow" "rt_w1n_f64_mul_slow" "rt_w1n_f64_div_slow"
-      "rt_w1d_raws_at" "rt_w1d_fmt_inner" "rt_f64_box" "rt_w1d_f64_box" "rt_ffi_box_f64"
-      "rt_b_f64_vec_ref" "rt_b_f32_vec_ref" "rt_vec_ref_raw")
-     t)
-    (else nil)))
+  (xa-set-has nm " rt_add2 rt_sub2 rt_mul2 rt_div2 rt_mod2 rt_w1n_add_slow rt_w1n_sub_slow rt_w1n_mul_slow rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_w1n_f64_add_slow rt_w1n_f64_sub_slow rt_w1n_f64_mul_slow rt_w1n_f64_div_slow rt_w1d_raws_at rt_w1d_fmt_inner rt_f64_box rt_w1d_f64_box rt_ffi_box_f64 rt_b_f64_vec_ref rt_b_f32_vec_ref rt_vec_ref_raw "))
 
 ;; True when any non-hub surviving raw routine in `ks` calls `rt_f64_box` or `rt_w1d_f64_box` (threading a shared lazy cache).
 (def- xa-be-wasm-raw-has-f64-prod-loop (ks body-m td bclo-tbl cache)
@@ -1968,11 +1960,7 @@
 
 ;; True when runtime builtin `nm` always returns a tagged string (tag 2).
 (def- xa-be-wasm-str-rt-p (nm)
-  (xa-be-wasm-str-case nm
-    (("rt_b_str" "rt_str_append2" "rt_b_string_append" "rt_b_string_join" "rt_b_substring" "rt_b_string_downcase"
-      "rt_b_symbol_to_string" "rt_b_number_to_string" "rt_b_format_sexp" "rt_b_f64_to_str" "rt_b_slice_to_string"
-      "rt_b_strbuf_to_str" "rt_b_bytes_concat" "rt_b_read_file" "rt_b_mmap_file" "rt_wasm_print_str_fd") t)
-    (else nil)))
+  (xa-set-has nm " rt_b_str rt_str_append2 rt_b_string_append rt_b_string_join rt_b_substring rt_b_string_downcase rt_b_symbol_to_string rt_b_number_to_string rt_b_format_sexp rt_b_f64_to_str rt_b_slice_to_string rt_b_strbuf_to_str rt_b_bytes_concat rt_b_read_file rt_b_mmap_file rt_wasm_print_str_fd "))
 
 ;; True when `fn` mentions any `rt_b_print`, `rt_b_print_err`, `rt_b_str`, or single-arg `trap user`.
 (def- xa-be-wasm-fn-has-ps-p (blks bi nb)
@@ -1996,11 +1984,7 @@
 
 ;; True when runtime builtin `nm` always returns a tagged integer (fixnum tag 0 or BigInt tag 6).
 (def- xa-be-wasm-int-rt-p (nm)
-  (xa-be-wasm-str-case nm
-    (("rt_b_i64_vec_ref" "rt_b_i32_vec_ref" "rt_b_u8_vec_ref" "rt_i64_to_val" "rt_u64_to_val"
-      "rt_b_int" "rt_b_f64_to_int" "rt_b_len" "rt_b_length" "rt_b_string_length" "rt_b_vec_len"
-      "rt_b_i64_vec_len" "rt_b_i32_vec_len" "rt_b_u8_vec_len" "rt_b_f64_vec_len" "rt_b_f32_vec_len") t)
-    (else nil)))
+  (xa-set-has nm " rt_b_i64_vec_ref rt_b_i32_vec_ref rt_b_u8_vec_ref rt_i64_to_val rt_u64_to_val rt_b_int rt_b_f64_to_int rt_b_len rt_b_length rt_b_string_length rt_b_vec_len rt_b_i64_vec_len rt_b_i32_vec_len rt_b_u8_vec_len rt_b_f64_vec_len rt_b_f32_vec_len "))
 
 ;; Collect direct string-typed and integer-typed (fixnum/BigInt) SSA defs across instructions `i..n-1` into `(cons sm fm)`.
 (def- xa-be-wasm-sf-insts (insts i n dm sm fm)

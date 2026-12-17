@@ -2773,7 +2773,7 @@
             (i64 0) (gset (xa-be-wasm-g-tg-state)))
           nil))
       (lget 0) (gset (xa-be-wasm-g-imp-rec))
-      (i32 1) (gset (xa-be-wasm-g-act)))))
+      (lget 0) (op 167) (i32 1) (op 114) (gset (xa-be-wasm-g-act)))))
 
 ;; Body of `rt_wasm_reenter_pop`: called on export/helper exit when `$imp_rec != 0`, restoring the suspended outer
 ;; host-import caller's `$ssp`, `$fp`, arenas, FFI, c-str, `try_depth`/`err_flag`/`try_err_val`, `$tg_*`, `$imp_rec`, and `$act = 2`.
@@ -2799,8 +2799,8 @@
             (lget 0) (mem 41 3 48) (gset (xa-be-wasm-g-tg-ssp))
             (lget 0) (mem 41 3 56) (gset (xa-be-wasm-g-tg-state)))
           nil))
-      (i32 2) (gset (xa-be-wasm-g-act))
       (lget 0) (mem 41 3 0) (gset (xa-be-wasm-g-imp-rec))
+      (gget (xa-be-wasm-g-imp-rec)) (op 167) (i32 2) (op 114) (gset (xa-be-wasm-g-act))
       (lget 0) (op 173) (i64 (xa-be-wasm-host-rec-size)) (op 124) (gset (xa-be-wasm-g-ssp)))))
 
 ;; Extra `xa-try` string-stashing helpers (`rt_try_stash_str`, `rt_try_stash_argv`) preserving untruncated caught
