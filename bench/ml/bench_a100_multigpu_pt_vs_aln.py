@@ -196,6 +196,68 @@ class CommBackend:
             raise RuntimeError(f"ncclAllReduce failed: {rc}")
         return t
 
+    def _ensure_oop_nccl(self) -> None:
+        """Initializes raw libnccl comm for zero-copy out-of-place ncclAllReduce(sendbuf, recvbuf)."""
+        if self.lib is not None and self.comm is not None:
+            return
+        lib_path = os.environ.get("ALIEN_ML_NCCL_LIB") or ctypes.util.find_library("nccl") or "libnccl.so.2"
+        lib = ctypes.CDLL(lib_path)
+        lib.ncclGetUniqueId.argtypes = [ctypes.POINTER(NcclUniqueId)]
+        lib.ncclGetUniqueId.restype = ctypes.c_int
+        lib.ncclCommInitRank.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_int,
+            NcclUniqueId,
+            ctypes.c_int,
+        ]
+        lib.ncclCommInitRank.restype = ctypes.c_int
+        lib.ncclAllReduce.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        lib.ncclAllReduce.restype = ctypes.c_int
+        lib.ncclCommDestroy.argtypes = [ctypes.c_void_p]
+        lib.ncclCommDestroy.restype = ctypes.c_int
+        uid = NcclUniqueId()
+        if self.rank == 0:
+            rc = lib.ncclGetUniqueId(ctypes.byref(uid))
+            if rc != 0:
+                raise RuntimeError(f"ncclGetUniqueId failed: {rc}")
+        dev = torch.device("cuda", self.rank) if self.native else torch.device("cpu")
+        uid_t = torch.tensor(list(bytes(uid)), dtype=torch.uint8, device=dev)
+        dist.broadcast(uid_t, src=0)
+        uid_b = NcclUniqueId.from_buffer_copy(bytes(uid_t.cpu().tolist()))
+        comm = ctypes.c_void_p()
+        rc = lib.ncclCommInitRank(ctypes.byref(comm), self.world, uid_b, self.rank)
+        if rc != 0:
+            raise RuntimeError(f"ncclCommInitRank failed: {rc}")
+        self.lib = lib
+        self.comm = comm
+
+    def all_reduce_bf16_oop(
+        self, send_t: torch.Tensor, recv_t: torch.Tensor, stream: Optional[torch.cuda.Stream] = None
+    ) -> torch.Tensor:
+        """Out-of-place ncclAllReduce(send_t -> recv_t) so fixed inputs never drift across graph replays."""
+        self._ensure_oop_nccl()
+        st = stream if stream is not None else torch.cuda.current_stream()
+        rc = self.lib.ncclAllReduce(
+            ctypes.c_void_p(send_t.data_ptr()),
+            ctypes.c_void_p(recv_t.data_ptr()),
+            send_t.numel(),
+            NCCL_BF16,
+            NCCL_SUM,
+            self.comm,
+            ctypes.c_void_p(st.cuda_stream),
+        )
+        if rc != 0:
+            raise RuntimeError(f"ncclAllReduce oop failed: {rc}")
+        return recv_t
+
     def all_gather_bf16(
         self, out: torch.Tensor, inp: torch.Tensor, stream: Optional[torch.cuda.Stream] = None
     ) -> None:
@@ -459,37 +521,29 @@ def run_colls(comm: CommBackend, rank: int, world: int, out_metrics: Dict[str, A
         rms_expected = torch.sqrt(x_expected.pow(2).mean(dim=-1, keepdim=True) + 1e-5)
         y_expected = (x_expected / rms_expected * w.float()).to(torch.bfloat16)
         assert float((y_chk.float() - y_expected.float()).abs().max().item()) < 0.03
-        # Timed CUDA Graph: 10 distinct pre-allocated (t_bufs[j], y_outs[j]) pairs inside ONE CUDA Graph,
-        # replayed n_rep times back-to-back inside ONE continuous GPU CUDA-event window (ZERO barriers and
-        # ZERO copies inside timed events -- bit-for-bit matched to Alien's 10-buffer CGRAPH_RUN replay window).
-        # Timed buffers are scaled by 2^-20 so 20 back-to-back in-place AllReduce+add replays remain 100%
-        # normal finite BF16 (well above 1e-38 subnormal floor and below ~4.0 max magnitude).
+        # Timed CUDA Graph: 10 distinct pre-allocated (send_bufs[j], recv_bufs[j], y_outs[j]) tuples inside
+        # ONE CUDA Graph using zero-copy out-of-place ncclAllReduce(send -> recv) so fixed inputs NEVER drift
+        # across replays, replayed n_rep times back-to-back inside ONE continuous GPU CUDA-event window
+        # (ZERO barriers and ZERO copies inside timed events -- bit-for-bit matched to Alien's CGRAPH_RUN).
         unroll = 10
-        scale = float(2.0 ** -20)
-        inp_timed = (inp_ref.float() * scale).to(torch.bfloat16)
-        res_timed = (res.float() * scale).to(torch.bfloat16)
-        t_bufs = [inp_timed.clone() for _ in range(unroll)]
+        send_bufs = [inp_ref.clone() for _ in range(unroll)]
+        recv_bufs = [torch.empty_like(inp_ref) for _ in range(unroll)]
         y_outs = [None] * unroll
         for j in range(unroll):
-            comm.all_reduce_bf16(t_bufs[j])
-            t_bufs[j].add_(res_timed)
-            y_outs[j] = F.rms_norm(t_bufs[j], (cols,), w, 1e-5)
-        comm.barrier()
-        for j in range(unroll):
-            t_bufs[j].copy_(inp_timed)
+            comm.all_reduce_bf16_oop(send_bufs[j], recv_bufs[j])
+            recv_bufs[j].add_(res)
+            y_outs[j] = F.rms_norm(recv_bufs[j], (cols,), w, 1e-5)
         comm.barrier()
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g):
             for j in range(unroll):
-                comm.all_reduce_bf16(t_bufs[j])
-                t_bufs[j].add_(res_timed)
-                y_outs[j] = F.rms_norm(t_bufs[j], (cols,), w, 1e-5)
+                comm.all_reduce_bf16_oop(send_bufs[j], recv_bufs[j])
+                recv_bufs[j].add_(res)
+                y_outs[j] = F.rms_norm(recv_bufs[j], (cols,), w, 1e-5)
         comm.barrier()
         for _ in range(max(2, warmup // unroll)):
             g.replay()
         torch.cuda.synchronize()
-        for j in range(unroll):
-            t_bufs[j].copy_(inp_timed)
         comm.barrier()
         n_rep = max(1, iters // unroll)
         s_ev = torch.cuda.Event(enable_timing=True)
@@ -501,17 +555,17 @@ def run_colls(comm: CommBackend, rank: int, world: int, out_metrics: Dict[str, A
         e_ev.synchronize()
         total_ms = s_ev.elapsed_time(e_ev)
         comm.barrier()
-        # Verify the final timed output stayed 100% finite (zero Inf/NaN overflow across all n_rep replays).
-        assert bool(torch.isfinite(y_outs[-1]).all().item())
+        # Exact post-timing parity check on unscaled fixed inputs after all n_rep * unroll replays!
+        assert float((y_outs[-1].float() - y_expected.float()).abs().max().item()) < 0.03
         us = (total_ms * 1000.0) / (n_rep * unroll)
         busbw = (nbytes / (us * 1e3)) * 2.0 * (world - 1) / world
         if rank == 0:
             out_metrics[f"ar_rmsnorm_w{world}_{rows}x{cols}"] = {"us": round(us, 4), "busbw_gbs": round(busbw, 4)}
             print(
-                f"METRIC pt coll ar_rmsnorm w={world} shape={rows}x{cols} bytes={nbytes} path=nccl_inplace_10x_plus_rmsnorm us={us:.4f} busbw_gbs={busbw:.4f}",
+                f"METRIC pt coll ar_rmsnorm w={world} shape={rows}x{cols} bytes={nbytes} path=nccl_oop_10x_plus_rmsnorm us={us:.4f} busbw_gbs={busbw:.4f}",
                 flush=True,
             )
-        del g, inp_ref, inp_timed, res_timed, t_chk, y_chk, t_bufs, y_outs, res, w
+        del g, inp_ref, t_chk, y_chk, send_bufs, recv_bufs, y_outs, res, w
 
 
 def run_tp_8b(
