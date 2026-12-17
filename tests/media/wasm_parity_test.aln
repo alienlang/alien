@@ -418,7 +418,7 @@
                "(_ (if (fx< wb 30000000) (error \"soak-too-small\") 0)) "
                "(step (lambda ((acc str)) (match (mp/pipeline-run f sp fl pl) ((res/Err e) (error e)) ((res/Ok o) (psha (cat acc (bytes-from-tvec (mf/frame-buffer o 0) 0 256)))))))) "
                "(cat (str wb) \":\" (step (step (step \"soak40m\"))))))))")
-          "560297030b6a3eba5a72e3e571a3be2a8909e1b759d70cae490e9d9ea534a28a")))
+          "30391735de62098e065a725ed2000852b10c7d9cd41450d0234ccafebab1afef")))
 
 ;; Promoted Wave 11 probes (6 probes covering 11 new W11 pure/decode/VP8-enc modules: 29 -> 40 modules).
 (def- promoted-w11-probes () -> (list (list str))

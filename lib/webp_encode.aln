@@ -1385,6 +1385,14 @@
   ;; Packages one VP8L chunk into RIFF via shared webp_encode_p0 helper.
   (def- riff ((s str) (n i64) (pad i64)) -> str (p0/riff s n pad))
 
+  ;; Initializes a BitW with the 5-byte VP8L signature, 14-bit (w-1, h-1), alpha hint, and version 0.
+  (def- vp8l-hdr-bw ((cap i64) (w i64) (h i64) (hint i64)) -> eh/BitW
+    (eh/bitw-put (eh/bitw-put (eh/bitw-put (eh/bitw-put (eh/bitw-put (eh/bitw-new cap) 47 8)
+                                                        (fx- w 1) 14)
+                                           (fx- h 1) 14)
+                              hint 1)
+                 0 3))
+
   ;; Runs the validated encode pipeline after Step 1..3 admission checks.
   (def- run-validated ((image img/Image) (opts WebpEncodeOpts) (lim c/CodecLimits)
                        (w i64) (h i64) (n i64) (chunk-cnt i64) (cap i64) (eff-file-cap i64)) -> (res/Result str str)
@@ -1411,22 +1419,13 @@
                             (res/Err "webp: encode work budget exceeded"))
                            ((fx> (p0/palres-count pal) 0)
                             (let* ((hint (if (p0/alpha-used (p0/palres-colors pal) 0 (p0/palres-count pal)) 1 0))
-                                   (bw0 (eh/bitw-put (eh/bitw-put (eh/bitw-put (eh/bitw-put (eh/bitw-put (eh/bitw-new cap) 47 8)
-                                                                                            (fx- w 1) 14)
-                                                                               (fx- h 1) 14)
-                                                                  hint 1)
-                                                     0 3)))
+                                   (bw0 (vp8l-hdr-bw cap w h hint)))
                               (encode-palette bw0 pal w h n preset cap lut dlut dmap)))
                            ((fx<= (p0/palres-rem pal) n)
                             (res/Err "webp: encode work budget exceeded"))
                            (t
                             (let* ((argb (p0/pack-argb-u8! raw 0 n exact 0 (i32-vec-make (fx+ n 1) 0)))
-                                   (hint (i32-vec-ref argb n))
-                                   (bw0 (eh/bitw-put (eh/bitw-put (eh/bitw-put (eh/bitw-put (eh/bitw-put (eh/bitw-new cap) 47 8)
-                                                                                            (fx- w 1) 14)
-                                                                               (fx- h 1) 14)
-                                                                  hint 1)
-                                                     0 3)))
+                                   (bw0 (vp8l-hdr-bw cap w h (i32-vec-ref argb n))))
                               (encode-branch-b bw0 argb w h n preset cap lut dlut dmap (p0/palres-rem pal)))))))
              (match res-s
                ((res/Err e) (res/Err e))

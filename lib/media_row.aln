@@ -37,10 +37,12 @@
             (not (mg/plane-in-bounds? (u8-vec-len src) soff rows sstride row-span 8589934592))
             (not (mg/plane-in-bounds? (u8-vec-len dst) doff rows dstride row-span 8589934592)))
       dst
-      (let* ((sr (mg/plane-row-offset soff sstride y))
-             (dr (mg/plane-row-offset doff dstride y))
-             ((d1 !u8-vec) (copy-span! dst dr src sr row-span)))
-        (copy-strided-go! d1 doff dstride src soff sstride row-span (fx+ y 1) rows))))
+      (let ((sr (mg/plane-row-offset soff sstride y))
+            (dr (mg/plane-row-offset doff dstride y)))
+        (if (and (fx= sstride row-span) (fx= dstride row-span))
+          (copy-span! dst dr src sr (fx* row-span (fx- rows y)))
+          (let (((d1 !u8-vec) (copy-span! dst dr src sr row-span)))
+            (copy-strided-go! d1 doff dstride src soff sstride row-span (fx+ y 1) rows))))))
 
   ;; Swizzles one BGRA row of w pixels into RGBA in affine dst via R4 u8-vec-swizzle4 (perm 2,1,0,3 = 1546).
   (def- swizzle-bgra-row! ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (w i64)) -> !u8-vec
@@ -61,11 +63,17 @@
   (def swizzle-bgra-to-rgba-rows! ((dst !u8-vec) (doff i64) (dstride i64)
                                    (src u8-vec) (soff i64) (sstride i64)
                                    (w i64) (y i64) (h i64)) -> !u8-vec
-    (if (or (fx< w 1) (fx> w 1048576) (fx< y 0) (fx>= y h) (fx> h 1048576)
-            (not (mg/plane-in-bounds? (u8-vec-len src) soff h sstride (fxshl w 2) 8589934592))
-            (not (mg/plane-in-bounds? (u8-vec-len dst) doff h dstride (fxshl w 2) 8589934592)))
-      dst
-      (swizzle-bgra-go! dst doff dstride src soff sstride w y h)))
+    (let ((rspan (fxshl w 2)))
+      (cond
+        ((or (fx< w 1) (fx> w 1048576) (fx< y 0) (fx>= y h) (fx> h 1048576)
+             (not (mg/plane-in-bounds? (u8-vec-len src) soff h sstride rspan 8589934592))
+             (not (mg/plane-in-bounds? (u8-vec-len dst) doff h dstride rspan 8589934592)))
+         dst)
+        ((and (fx= sstride rspan) (fx= dstride rspan))
+         (swizzle-bgra-row! dst (mg/plane-row-offset doff dstride y)
+                            src (mg/plane-row-offset soff sstride y)
+                            (fx* w (fx- h y))))
+        (t (swizzle-bgra-go! dst doff dstride src soff sstride w y h)))))
 
   ;; Builds immutable 12-entry R4 macc spec for RGBA8->gray8: (77*R + 150*G + 29*B + 128) >> 8.
   (def- make-gray-macc-spec ((w i64)) -> i64-vec
@@ -99,13 +107,23 @@
   (def rgba-to-gray-rows! ((dst !u8-vec) (doff i64) (dstride i64)
                            (src u8-vec) (soff i64) (sstride i64)
                            (w i64) (y i64) (h i64)) -> !u8-vec
-    (if (or (fx< w 1) (fx> w 1048576) (fx< y 0) (fx>= y h) (fx> h 1048576)
-            (not (mg/plane-in-bounds? (u8-vec-len src) soff h sstride (fxshl w 2) 8589934592))
-            (not (mg/plane-in-bounds? (u8-vec-len dst) doff h dstride w 8589934592)))
-      dst
-      (let (((offs !i64-vec) (i64-vec-make 4 0))
-            (spec (make-gray-macc-spec w)))
-        (rgba-to-gray-row! dst doff dstride src soff sstride offs spec y h))))
+    (let ((rspan (fxshl w 2)))
+      (cond
+        ((or (fx< w 1) (fx> w 1048576) (fx< y 0) (fx>= y h) (fx> h 1048576)
+             (not (mg/plane-in-bounds? (u8-vec-len src) soff h sstride rspan 8589934592))
+             (not (mg/plane-in-bounds? (u8-vec-len dst) doff h dstride w 8589934592)))
+         dst)
+        ((and (fx= sstride rspan) (fx= dstride w))
+         (let* ((sr (mg/plane-row-offset soff sstride y))
+                (dr (mg/plane-row-offset doff dstride y))
+                ((o0 !i64-vec) (i64-vec-set (i64-vec-make 4 0) 0 sr))
+                ((o1 !i64-vec) (i64-vec-set o0 1 (fx+ sr 1)))
+                ((o2 !i64-vec) (i64-vec-set o1 2 (fx+ sr 2))))
+           (u8-vec-macc-u8 dst dr src src src src o2 (make-gray-macc-spec (fx* w (fx- h y))))))
+        (t
+         (let (((offs !i64-vec) (i64-vec-make 4 0))
+               (spec (make-gray-macc-spec w)))
+           (rgba-to-gray-row! dst doff dstride src soff sstride offs spec y h))))))
 
   ;; Converts a validated straight-alpha rgba8 Frame into a gray8 Frame under limits.
   (def rgba-to-gray-frame ((src mf/Frame) (flim mf/FrameLimits) (plim mf/PipelineLimits)) -> (res/Result mf/Frame str)
@@ -187,5 +205,4 @@
   (def downsample-ga16-to-rgba8! ((dst !u8-vec) (src u8-vec) (i i64) (npx i64)) -> !u8-vec
     (if (or (fx< i 0) (fx< npx 0) (fx> npx 67108864) (fx> (fxshl npx 2) (u8-vec-len src)) (fx> (fxshl npx 2) (u8-vec-len dst)))
       dst
-      (downsample-ga16-go! dst src i npx)))
-)
+      (downsample-ga16-go! dst src i npx))))
