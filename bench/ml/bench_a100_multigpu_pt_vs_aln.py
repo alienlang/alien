@@ -223,26 +223,40 @@ class CommBackend:
         for cand in cands:
             try:
                 lib = ctypes.CDLL(cand)
-                if hasattr(lib, "ncclAllReduce") and hasattr(lib, "ncclCommInitRank") and hasattr(lib, "ncclGetUniqueId"):
-                    return lib
+                if not (
+                    hasattr(lib, "ncclAllReduce")
+                    and hasattr(lib, "ncclCommInitRank")
+                    and hasattr(lib, "ncclGetUniqueId")
+                    and hasattr(lib, "ncclGetVersion")
+                ):
+                    continue
+                # NCCL_BF16 (enum 9) requires NCCL >= 2.10.0 (ncclGetVersion >= 21000).
+                if self._query_nccl_version_int(lib) < 21000:
+                    continue
+                return lib
             except OSError:
                 continue
         return None
 
-    def _query_nccl_version(self, lib: ctypes.CDLL) -> str:
+    def _query_nccl_version_int(self, lib: ctypes.CDLL) -> int:
         try:
             lib.ncclGetVersion.argtypes = [ctypes.POINTER(ctypes.c_int)]
             lib.ncclGetVersion.restype = ctypes.c_int
             ver = ctypes.c_int(0)
             if lib.ncclGetVersion(ctypes.byref(ver)) == 0 and ver.value > 0:
-                v = ver.value
-                major = v // 10000 if v >= 10000 else v // 1000
-                minor = (v % 10000) // 100 if v >= 10000 else (v % 1000) // 100
-                patch = v % 100
-                return f"{major}.{minor}.{patch}"
+                return int(ver.value)
         except Exception:
             pass
-        return "unknown"
+        return 0
+
+    def _query_nccl_version(self, lib: ctypes.CDLL) -> str:
+        v = self._query_nccl_version_int(lib)
+        if v <= 0:
+            return "unknown"
+        major = v // 10000 if v >= 10000 else v // 1000
+        minor = (v % 10000) // 100 if v >= 10000 else (v % 1000) // 100
+        patch = v % 100
+        return f"{major}.{minor}.{patch}"
 
     def _ensure_oop_nccl(self) -> bool:
         """Initializes raw libnccl comm for zero-copy out-of-place ncclAllReduce(sendbuf, recvbuf)."""
@@ -256,7 +270,10 @@ class CommBackend:
             return False
         self.oop_nccl_checked = True
         lib = self._load_nccl_lib()
-        if lib is None:
+        dev = torch.device("cuda", self.rank) if self.native else torch.device("cpu")
+        found_t = torch.tensor([1 if lib is not None else 0], dtype=torch.int32, device=dev)
+        dist.all_reduce(found_t, op=dist.ReduceOp.MIN)
+        if int(found_t.item()) == 0 or lib is None:
             self.oop_nccl_version = ".".join(str(x) for x in torch.cuda.nccl.version())
             self.oop_nccl_backend = f"torch_dist_copy_inplace_{self.oop_nccl_version}"
             return False
@@ -282,18 +299,29 @@ class CommBackend:
         lib.ncclCommDestroy.argtypes = [ctypes.c_void_p]
         lib.ncclCommDestroy.restype = ctypes.c_int
         uid = NcclUniqueId()
+        uid_ok = 1
         if self.rank == 0:
-            rc = lib.ncclGetUniqueId(ctypes.byref(uid))
-            if rc != 0:
-                raise RuntimeError(f"ncclGetUniqueId failed: {rc}")
-        dev = torch.device("cuda", self.rank) if self.native else torch.device("cpu")
+            if lib.ncclGetUniqueId(ctypes.byref(uid)) != 0:
+                uid_ok = 0
+        uid_ok_t = torch.tensor([uid_ok], dtype=torch.int32, device=dev)
+        dist.all_reduce(uid_ok_t, op=dist.ReduceOp.MIN)
+        if int(uid_ok_t.item()) == 0:
+            self.oop_nccl_version = ".".join(str(x) for x in torch.cuda.nccl.version())
+            self.oop_nccl_backend = f"torch_dist_copy_inplace_{self.oop_nccl_version}"
+            return False
         uid_t = torch.tensor(list(bytes(uid)), dtype=torch.uint8, device=dev)
         dist.broadcast(uid_t, src=0)
         uid_b = NcclUniqueId.from_buffer_copy(bytes(uid_t.cpu().tolist()))
         comm = ctypes.c_void_p()
         rc = lib.ncclCommInitRank(ctypes.byref(comm), self.world, uid_b, self.rank)
-        if rc != 0:
-            raise RuntimeError(f"ncclCommInitRank failed: {rc}")
+        init_ok_t = torch.tensor([1 if rc == 0 else 0], dtype=torch.int32, device=dev)
+        dist.all_reduce(init_ok_t, op=dist.ReduceOp.MIN)
+        if int(init_ok_t.item()) == 0:
+            if rc == 0 and comm.value:
+                lib.ncclCommDestroy(comm)
+            self.oop_nccl_version = ".".join(str(x) for x in torch.cuda.nccl.version())
+            self.oop_nccl_backend = f"torch_dist_copy_inplace_{self.oop_nccl_version}"
+            return False
         self.lib = lib
         self.comm = comm
         self.oop_nccl_version = self._query_nccl_version(lib)
@@ -318,7 +346,11 @@ class CommBackend:
             if rc != 0:
                 raise RuntimeError(f"ncclAllReduce oop failed: {rc}")
             return recv_t
-        recv_t.copy_(send_t)
+        if stream is not None:
+            with torch.cuda.stream(stream):
+                recv_t.copy_(send_t)
+        else:
+            recv_t.copy_(send_t)
         return self.all_reduce_bf16(recv_t, stream=stream)
 
     def all_gather_bf16(
