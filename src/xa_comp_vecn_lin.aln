@@ -674,7 +674,8 @@
     (100 184)
     (101 248)
     (102 104)
-    (else (if (and (stringp rtn) (or (string-eq-at rtn 0 "rt_b_r5_") (string-eq-at rtn 0 "rt_fbip_r5_"))) 248 nil))))
+    (else (if (and (stringp rtn) (or (string-eq-at rtn 0 "rt_b_r5_") (string-eq-at rtn 0 "rt_fbip_r5_")
+                                     (equal rtn "rt_b_r4_nv12_row") (equal rtn "rt_fbip_r4_nv12_row"))) 248 nil))))
 
 ;; Returns the lowering state's known-shape map (FBIP slot 2), or nil when absent.
 (def xa-vlin-sv-km (st)

@@ -393,9 +393,9 @@
 
 ;; Returns true when nm is a registered Wasm32 R4 or R5 media leaf routine name.
 (def- xa-be-wasm-media-leaf-known-p (nm)
-  (and (stringp nm) (fx>= (len nm) 16) (string-eq-at nm 0 "rt_r")
+  (and (stringp nm) (fx>= (len nm) 13) (string-eq-at nm 0 "rt_r")
        (xa-set-has nm
-         " rt_r4_byte_op_hw rt_r4_swizzle4_hw rt_r4_deinterleave_hw rt_r4_interleave_hw rt_r4_macc_u8_hw rt_r4_resample_h_hw rt_r4_resample_v16_hw rt_r5_png_unfilter_hw rt_r5_vp8l_xform_hw rt_r5_idct8x8_hw rt_r5_fdct8x8_hw rt_r5_vp8_lpf_hw ")))
+         " rt_r4_byte_op_hw rt_r4_swizzle4_hw rt_r4_deinterleave_hw rt_r4_interleave_hw rt_r4_macc_u8_hw rt_r4_nv12_hw rt_r4_resample_h_hw rt_r4_resample_v16_hw rt_r5_png_unfilter_hw rt_r5_vp8l_xform_hw rt_r5_idct8x8_hw rt_r5_fdct8x8_hw rt_r5_vp8_lpf_hw ")))
 
 ;; Dispatch Wasm32 SIMD128 R4/R5 media leaf routines and `rt_media_hw_probe`; fails closed on any unregistered
 ;; rt_r4_* / rt_r5_* leaf name even under --wasm-no-simd, and returns nil for known leaves when --wasm-no-simd is set.
