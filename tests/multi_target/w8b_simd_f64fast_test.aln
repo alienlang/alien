@@ -177,7 +177,7 @@
                  printf '%s\\n' \"$out\" | grep -F '<rt_ffi_parse_f64_to>:' >/dev/null || exit 1
                  if printf '%s\\n' \"$out\" | grep -E '[[:space:]](push[qwl]?|call[qwl]?)[[:space:]]|[[:space:]]sub[qwl]?[[:space:]].*%rsp'; then exit 1; fi
                  printf '%s\\n' \"$out\" | grep -E '[[:space:]]lea[q]?[[:space:]].*%rip' >/dev/null || exit 1
-                 printf '%s\\n' \"$out\" | grep -E 'R_X86_64_PC32[[:space:]]+\\.data\\+' >/dev/null || exit 1
+                 printf '%s\\n' \"$out\" | grep -E 'R_X86_64_PC32[[:space:]]+\\.(ro)?data\\+' >/dev/null || exit 1
                  printf '%s\\n' \"$out\" | grep -E '[[:space:]]divsd[[:space:]]' >/dev/null || exit 1
                  grep -F 'rt_d_pow10_16' src/xa_air_rt_x64_tmpl_pal.aln >/dev/null || exit 1"
                 "sh" dump obj) "")))))

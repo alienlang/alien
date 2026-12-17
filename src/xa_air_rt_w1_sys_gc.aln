@@ -1094,7 +1094,7 @@
             (if (> sk 0)
               (progn
                 (store i64 (i64->ptr cd_a) 0 (- raw 1))
-                (if (!= had_grow 0) (set! nur_aborted 1)))
+                (if (or (!= had_grow 0) (== avail 0)) (set! nur_aborted 1)))
               (let* ((q_asz i64 (shr max_need 3))
                      (c1 i64 (if (u< q_asz 1048576) q_asz 1048576))
                      (u_cap i64 (if (u> c1 65536) c1 65536))
@@ -1142,7 +1142,8 @@
                                   (set! nraw
                                     (or (+ 480 (and (shr s1 51) 15))
                                         (shl s1 9))))))
-                            (store i64 (i64->ptr cd_a) 0 nraw)))))))))))
+                            (store i64 (i64->ptr cd_a) 0 nraw))))))
+                  (set! nur_aborted 1))))))
         (if (== (tc-load old-start) 0)
           (let* ((init_need i64 (call "rt_w1s_clamp_cap" max_need))
                  (isz i64 (call "rt_w1s_old_init_sz" init_need (tc-load nursery-size))))
