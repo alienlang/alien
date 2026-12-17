@@ -4,7 +4,7 @@
 ;;; 100% pure (--caps none), --strict-types, 0 !dyn.
 
 (module touch.aot_swift_wire
-  (export emit-swift-wire emit-swift-wire-for)
+  (export emit-swift-wire emit-swift-wire-for emit-swift-wire-min)
 
   ;; Emit pure Swift SHA-256, LE binary helpers, and ByteBuf writer.
   (def- swift-wire-sha-buf ((app-name str)) -> str
@@ -75,9 +75,6 @@ extension " app-name "Runtime {
     return out
   }
 
-  public static func rdU16(_ b: [Swift.UInt8], _ o: Swift.Int) -> Swift.UInt16 {
-    Swift.UInt16(b[o]) | (Swift.UInt16(b[o + 1]) << 8)
-  }
   public static func rdU32(_ b: [Swift.UInt8], _ o: Swift.Int) -> Swift.UInt32 {
     Swift.UInt32(b[o]) | (Swift.UInt32(b[o + 1]) << 8)
       | (Swift.UInt32(b[o + 2]) << 16) | (Swift.UInt32(b[o + 3]) << 24)
@@ -139,6 +136,7 @@ extension " app-name "Runtime {
   (def- swift-wire-amst ((app-name str)) -> str
     (cat "
 extension " app-name "Runtime {
+  public static func rdU16(_ b: [Swift.UInt8], _ o: Swift.Int) -> Swift.UInt16 { Swift.UInt16(b[o]) | (Swift.UInt16(b[o + 1]) << 8) }
   public struct SdParsed {
     public let desc: [Swift.UInt8]
     public let typeOffsets: [Swift.Int]
@@ -1005,56 +1003,37 @@ extension " app-name "Runtime {
 }
 "))
 
+  ;; Emit KernelHooks (unforgeable noop witness) plus WireTree/WireScreen snapshot types.
+  (def- swift-wire-hooks ((app-name str)) -> str
+    (let ((sig "profile: Swift.Int32, policyMask: Swift.UInt32, moduleCapMask: Swift.UInt32, schemaDesc: [Swift.UInt8], schemaHash: Swift.UInt64, strPool: [AlienBytes], hasMigrate: Swift.Bool, hasRenderRow: Swift.Bool, fnInit: @escaping @Sendable (ExecCtx) throws -> AlienVal, fnUpdate: @escaping @Sendable (ExecCtx, AlienVal, AlienVal) throws -> AlienVal, fnView: @escaping @Sendable (ExecCtx, AlienVal) throws -> AlienVal, fnMigrate: (@Sendable (ExecCtx, AlienVal, AlienVal) throws -> AlienVal)?, fnRenderRow: (@Sendable (ExecCtx, AlienVal, Swift.Int64, Swift.Int64) throws -> AlienVal)?")
+          (nsig "profile: Swift.Int32, policyMask: Swift.UInt32, moduleCapMask: Swift.UInt32, schemaDesc: [Swift.UInt8], schemaHash: Swift.UInt64, strPool: [AlienBytes], hasRenderRow: Swift.Bool, fnInit: @escaping @Sendable (ExecCtx) throws -> AlienVal, fnView: @escaping @Sendable (ExecCtx, AlienVal) throws -> AlienVal, fnRenderRow: (@Sendable (ExecCtx, AlienVal, Swift.Int64, Swift.Int64) throws -> AlienVal)?"))
+      (cat "\nextension " app-name "Runtime {\n  public struct KernelHooks: Swift.Sendable {\n"
+           "    public let profile: Swift.Int32; public let policyMask: Swift.UInt32; public let moduleCapMask: Swift.UInt32\n"
+           "    public let schemaDesc: [Swift.UInt8]; public let schemaHash: Swift.UInt64; public let strPool: [AlienBytes]\n"
+           "    public let hasMigrate: Swift.Bool; public let hasRenderRow: Swift.Bool; fileprivate let isDefaultUpdate: Swift.Bool\n"
+           "    public let fnInit: @Sendable (ExecCtx) throws -> AlienVal; public let fnUpdate: @Sendable (ExecCtx, AlienVal, AlienVal) throws -> AlienVal\n"
+           "    public let fnView: @Sendable (ExecCtx, AlienVal) throws -> AlienVal; public let fnMigrate: (@Sendable (ExecCtx, AlienVal, AlienVal) throws -> AlienVal)?\n"
+           "    public let fnRenderRow: (@Sendable (ExecCtx, AlienVal, Swift.Int64, Swift.Int64) throws -> AlienVal)?\n"
+           "    public init(" sig ") { self.profile = profile; self.policyMask = policyMask; self.moduleCapMask = moduleCapMask; self.schemaDesc = schemaDesc; self.schemaHash = schemaHash; self.strPool = strPool; self.hasMigrate = hasMigrate; self.hasRenderRow = hasRenderRow; self.isDefaultUpdate = false; self.fnInit = fnInit; self.fnUpdate = fnUpdate; self.fnView = fnView; self.fnMigrate = fnMigrate; self.fnRenderRow = fnRenderRow }\n"
+           "    fileprivate init(_noopWithNoCustomUpdate: Swift.Void, " nsig ") { self.profile = profile; self.policyMask = policyMask; self.moduleCapMask = moduleCapMask; self.schemaDesc = schemaDesc; self.schemaHash = schemaHash; self.strPool = strPool; self.hasMigrate = false; self.hasRenderRow = hasRenderRow; self.isDefaultUpdate = true; self.fnInit = fnInit; self.fnUpdate = { ctx, s, _ in try " app-name "Runtime.mkPair(ctx, s, .nilVal) }; self.fnView = fnView; self.fnMigrate = nil; self.fnRenderRow = fnRenderRow }\n"
+           "  }\n"
+           "  public final class WireTree: @unchecked Sendable {\n"
+           "    public let wireId: Swift.UInt32; public let vnode: AlienVNode; public let effKey: Swift.Int64\n"
+           "    public let lastHostRev: Swift.UInt32; public let scrollGen: Swift.UInt32; public let lastSampleSeq: Swift.UInt32\n"
+           "    public let scrollY: Swift.Int64; public let maxScroll: Swift.Int64; public let jumpSeq: Swift.UInt32\n"
+           "    public let children: [WireTree]; public let rowChildren: [WireTree]\n"
+           "    public init(wireId: Swift.UInt32, vnode: AlienVNode, effKey: Swift.Int64, lastHostRev: Swift.UInt32 = 0, scrollGen: Swift.UInt32 = 0, lastSampleSeq: Swift.UInt32 = 0, scrollY: Swift.Int64 = 0, maxScroll: Swift.Int64 = 0, jumpSeq: Swift.UInt32 = 0, children: [WireTree], rowChildren: [WireTree] = []) {\n"
+           "      self.wireId = wireId; self.vnode = vnode; self.effKey = effKey; self.lastHostRev = lastHostRev; self.scrollGen = scrollGen; self.lastSampleSeq = lastSampleSeq; self.scrollY = scrollY; self.maxScroll = maxScroll; self.jumpSeq = jumpSeq; self.children = children; self.rowChildren = rowChildren\n"
+           "    }\n"
+           "  }\n"
+           "  public struct WireScreen: @unchecked Sendable {\n"
+           "    public let screenId: Swift.UInt32; public let presKind: Swift.UInt8; public let title: [Swift.UInt8]; public let root: WireTree\n"
+           "  }\n}\n")))
+
   ;; Emit Layer A persistent wire-ID engine, HeadlessSession, and ATOB v2 serializer.
   (def- swift-wire-headless-atob ((app-name str)) -> str
     (cat "
 extension " app-name "Runtime {
-  public struct KernelHooks: Swift.Sendable {
-    public let profile: Swift.Int32
-    public let policyMask: Swift.UInt32
-    public let moduleCapMask: Swift.UInt32
-    public let schemaDesc: [Swift.UInt8]
-    public let schemaHash: Swift.UInt64
-    public let strPool: [AlienBytes]
-    public let hasMigrate: Swift.Bool
-    public let hasRenderRow: Swift.Bool
-    public let fnInit: @Sendable (ExecCtx) throws -> AlienVal
-    public let fnUpdate: @Sendable (ExecCtx, AlienVal, AlienVal) throws -> AlienVal
-    public let fnView: @Sendable (ExecCtx, AlienVal) throws -> AlienVal
-    public let fnMigrate: (@Sendable (ExecCtx, AlienVal, AlienVal) throws -> AlienVal)?
-    public let fnRenderRow: (@Sendable (ExecCtx, AlienVal, Swift.Int64, Swift.Int64) throws -> AlienVal)?
-  }
-
-  public final class WireTree: @unchecked Sendable {
-    public let wireId: Swift.UInt32
-    public let vnode: AlienVNode
-    public let effKey: Swift.Int64
-    public let lastHostRev: Swift.UInt32
-    public let scrollGen: Swift.UInt32
-    public let lastSampleSeq: Swift.UInt32
-    public let scrollY: Swift.Int64
-    public let maxScroll: Swift.Int64
-    public let jumpSeq: Swift.UInt32
-    public let children: [WireTree]
-    public let rowChildren: [WireTree]
-    public init(wireId: Swift.UInt32, vnode: AlienVNode, effKey: Swift.Int64,
-                lastHostRev: Swift.UInt32 = 0, scrollGen: Swift.UInt32 = 0,
-                lastSampleSeq: Swift.UInt32 = 0, scrollY: Swift.Int64 = 0,
-                maxScroll: Swift.Int64 = 0, jumpSeq: Swift.UInt32 = 0,
-                children: [WireTree], rowChildren: [WireTree] = []) {
-      self.wireId = wireId; self.vnode = vnode; self.effKey = effKey
-      self.lastHostRev = lastHostRev; self.scrollGen = scrollGen
-      self.lastSampleSeq = lastSampleSeq; self.scrollY = scrollY
-      self.maxScroll = maxScroll; self.jumpSeq = jumpSeq
-      self.children = children; self.rowChildren = rowChildren
-    }
-  }
-  public struct WireScreen: @unchecked Sendable {
-    public let screenId: Swift.UInt32
-    public let presKind: Swift.UInt8
-    public let title: [Swift.UInt8]
-    public let root: WireTree
-  }
   public struct StagedScroll: Swift.Sendable {
     public let scrollY: Swift.Int64; public let velocity: Swift.Int32
     public let sampleSeq: Swift.UInt32; public let originGen: Swift.UInt32
@@ -1978,6 +1957,27 @@ extension " app-name "Runtime {
 }
 "))
 
+  ;; Emit ViewportState struct for minimal noop-update Swift 6 wire slice without altering emit-swift-wire-for.
+  (def- swift-wire-vp-min ((app-name str)) -> str
+    (cat "
+extension " app-name "Runtime {
+  public struct ViewportState: Swift.Sendable {
+    public var measureEnvGen: Swift.UInt32 = 0
+    public var scale: Swift.Int32 = 16
+    public var w: Swift.Int32 = 0; public var h: Swift.Int32 = 0
+    public var safeTop: Swift.Int32 = 0; public var safeBot: Swift.Int32 = 0
+    public var safeLeft: Swift.Int32 = 0; public var safeRight: Swift.Int32 = 0
+    public var keyboardBot: Swift.Int32 = 0
+    public init() {}
+    public var hasNonzeroInsets: Swift.Bool { safeLeft != 0 || safeRight != 0 || keyboardBot != 0 }
+  }
+}
+"))
+
+  ;; Emit minimal Swift 6 wire slice (AMST v1 codec, SdParsed, amStateConforms, KernelHooks, exact layoutRoot) for noop-update apps.
+  (def emit-swift-wire-min ((app-name str)) -> str
+    (bytes-concat (list (swift-wire-sha-buf app-name) (swift-wire-amst app-name) (swift-wire-conforms app-name) (swift-wire-amst-codec app-name) (swift-wire-amst-dec app-name) (swift-wire-amst-dec-direct app-name) (swift-wire-hooks app-name) (swift-wire-vp-min app-name) (swift-wire-flex app-name) (swift-wire-pos app-name) (swift-wire-layout app-name) (swift-wire-layout-b app-name) (swift-wire-renumber app-name))))
+
   ;; Emit Swift 6 wire, codec, turn runner, and optional ATOB/ATSC serializer.
   (def emit-swift-wire-for ((app-name str) (include-atob bool)) -> str
     (bytes-concat
@@ -1986,7 +1986,7 @@ extension " app-name "Runtime {
            (swift-wire-amst-dec app-name) (swift-wire-amst-dec-direct app-name)
            (swift-wire-amst-dec-generic app-name) (swift-wire-amev-runner app-name)
            (swift-wire-amev-dec app-name) (swift-wire-turn-runner app-name)
-           (swift-wire-headless-atob app-name) (swift-wire-flex app-name)
+           (swift-wire-hooks app-name) (swift-wire-headless-atob app-name) (swift-wire-flex app-name)
            (swift-wire-pos app-name) (swift-wire-layout app-name)
            (swift-wire-layout-b app-name) (swift-wire-renumber app-name)
            (swift-wire-reconcile app-name) (swift-wire-session-step app-name)

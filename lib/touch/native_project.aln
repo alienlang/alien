@@ -365,21 +365,19 @@
          "  </application>\n"
          "</manifest>\n"))
 
-  ;; Build standalone MainActivity.kt mounting <AppName>RootView with M3 theme.
+  ;; Build standalone MainActivity.kt mounting <AppName>AppEntry with M3 theme.
   (def- kotlin-main-activity ((app-name str) (pkg str)) -> str
     (cat "package " pkg "\n\n"
          "import android.os.Bundle\n"
          "import androidx.activity.ComponentActivity\n"
          "import androidx.activity.compose.setContent\n"
-         "import androidx.compose.material3.MaterialTheme\n"
-         "import androidx.lifecycle.viewmodel.compose.viewModel\n\n"
+         "import androidx.compose.material3.MaterialTheme\n\n"
          "class MainActivity : ComponentActivity() {\n"
          "  override fun onCreate(savedInstanceState: Bundle?) {\n"
          "    super.onCreate(savedInstanceState)\n"
          "    setContent {\n"
          "      MaterialTheme {\n"
-         "        val vm: " app-name "ViewModel = viewModel()\n"
-         "        " app-name "RootView(holder = vm.holder)\n"
+         "        " app-name "AppEntry()\n"
          "      }\n"
          "    }\n"
          "  }\n"
