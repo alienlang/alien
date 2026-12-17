@@ -459,31 +459,50 @@ def run_colls(comm: CommBackend, rank: int, world: int, out_metrics: Dict[str, A
         rms_expected = torch.sqrt(x_expected.pow(2).mean(dim=-1, keepdim=True) + 1e-5)
         y_expected = (x_expected / rms_expected * w.float()).to(torch.bfloat16)
         assert float((y_chk.float() - y_expected.float()).abs().max().item()) < 0.03
-        # Timed CUDA Graph: in-place all_reduce + add_ + F.rms_norm with ZERO extra input/output copies,
-        # 10 steps captured per graph replay to amortize Python launch overhead to <0.1 us.
-        t = inp_ref.clone()
+        # Timed CUDA Graph: 10 independent pre-allocated buffers inside ONE CUDA Graph so ZERO input/output
+        # copy kernels run inside the timed GPU events AND every timed replay executes on exact finite inputs
+        # (buffers are refreshed from inp_ref OUTSIDE the timed CUDA events between graph replays).
         unroll = 10
-        def _step_ar_rn():
-            comm.all_reduce_bf16(t)
-            t.add_(res)
-            return F.rms_norm(t, (cols,), w, 1e-5)
-        for _ in range(5):
-            _step_ar_rn()
+        t_bufs = [inp_ref.clone() for _ in range(unroll)]
+        y_outs = [None] * unroll
+        for j in range(unroll):
+            comm.all_reduce_bf16(t_bufs[j])
+            t_bufs[j].add_(res)
+            y_outs[j] = F.rms_norm(t_bufs[j], (cols,), w, 1e-5)
+        comm.barrier()
+        for j in range(unroll):
+            t_bufs[j].copy_(inp_ref)
         comm.barrier()
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g):
-            for _ in range(unroll):
-                _step_ar_rn()
+            for j in range(unroll):
+                comm.all_reduce_bf16(t_bufs[j])
+                t_bufs[j].add_(res)
+                y_outs[j] = F.rms_norm(t_bufs[j], (cols,), w, 1e-5)
         comm.barrier()
         for _ in range(max(2, warmup // unroll)):
+            for j in range(unroll):
+                t_bufs[j].copy_(inp_ref)
+            comm.barrier()
             g.replay()
+            torch.cuda.synchronize()
         comm.barrier()
         n_rep = max(1, iters // unroll)
-        t0 = time.perf_counter()
+        total_ms = 0.0
         for _ in range(n_rep):
+            for j in range(unroll):
+                t_bufs[j].copy_(inp_ref)
+            comm.barrier()
+            s_ev = torch.cuda.Event(enable_timing=True)
+            e_ev = torch.cuda.Event(enable_timing=True)
+            s_ev.record()
             g.replay()
-        comm.barrier()
-        us = (time.perf_counter() - t0) * 1e6 / (n_rep * unroll)
+            e_ev.record()
+            comm.barrier()
+            total_ms += s_ev.elapsed_time(e_ev)
+        # Verify the final timed output is still finite and matches the exact FP32 reference!
+        assert float((y_outs[-1].float() - y_expected.float()).abs().max().item()) < 0.03
+        us = (total_ms * 1000.0) / (n_rep * unroll)
         busbw = (nbytes / (us * 1e3)) * 2.0 * (world - 1) / world
         if rank == 0:
             out_metrics[f"ar_rmsnorm_w{world}_{rows}x{cols}"] = {"us": round(us, 4), "busbw_gbs": round(busbw, 4)}
@@ -491,7 +510,7 @@ def run_colls(comm: CommBackend, rank: int, world: int, out_metrics: Dict[str, A
                 f"METRIC pt coll ar_rmsnorm w={world} shape={rows}x{cols} bytes={nbytes} path=nccl_inplace_10x_plus_rmsnorm us={us:.4f} busbw_gbs={busbw:.4f}",
                 flush=True,
             )
-        del g, inp_ref, t_chk, y_chk, t, res, w
+        del g, inp_ref, t_chk, y_chk, t_bufs, y_outs, res, w
 
 
 def run_tp_8b(
