@@ -2972,3 +2972,27 @@
                   (cat "file=" lbl
                        " a64-o1(air_fns=" (str af1) ",mir_fns=" (str mf1) ",mir_insts=" (str mi1) ")"
                        " a64-o2(air_fns=" (str af2) ",mir_fns=" (str mf2) ",mir_insts=" (str mi2) ")"))))))))))
+
+;; Return GPR `r` (0..27) proven `(r & 7) == 0` on edge `taken` (`t` taken, `nil` fallthrough) of terminator `imap[i0]`
+;; in block `[s, i0]` via `(and-bm t r 0 2); (cbnz/cbz t _)`, `(tst-bm r 0 2); (bcond "ne"/"eq" _)`, or
+;; `(and-bm t r 0 2); (cmp-i t 0); (bcond "ne"/"eq" _)`; else -1.
+(def xav-a64-sa-tag0-edge-reg ((imap vec) (s i64) (i0 i64) (taken bool)) -> i64
+  (if (fx<= i0 s)
+    -1
+    (let* ((ins (at imap i0)) (op (car ins)) (p1 (at imap (fx- i0 1))) (op1 (car p1)))
+      (cond
+        ((and (or (and (eq op 'cbnz) (not taken)) (and (eq op 'cbz) taken))
+              (eq op1 'and-bm) (equal (xav-i1 p1) (xav-i1 ins)) (equal (xav-i3 p1) 0) (equal (xav-i4 p1) 2)
+              (fixnump (xav-i2 p1)) (fx>= (xav-i2 p1) 0) (fx< (xav-i2 p1) 28))
+         (xav-i2 p1))
+        ((and (eq op 'bcond) (or (and (equal (xav-i1 ins) "ne") (not taken)) (and (equal (xav-i1 ins) "eq") taken))
+              (eq op1 'tst-bm) (equal (xav-i2 p1) 0) (equal (xav-i3 p1) 2)
+              (fixnump (xav-i1 p1)) (fx>= (xav-i1 p1) 0) (fx< (xav-i1 p1) 28))
+         (xav-i1 p1))
+        ((and (eq op 'bcond) (or (and (equal (xav-i1 ins) "ne") (not taken)) (and (equal (xav-i1 ins) "eq") taken))
+              (fx> i0 (fx+ s 1)) (eq op1 'cmp-i) (equal (xav-i2 p1) 0)
+              (let ((p2 (at imap (fx- i0 2))))
+                (and (eq (car p2) 'and-bm) (equal (xav-i1 p2) (xav-i1 p1)) (equal (xav-i3 p2) 0) (equal (xav-i4 p2) 2)
+                     (fixnump (xav-i2 p2)) (fx>= (xav-i2 p2) 0) (fx< (xav-i2 p2) 28))))
+         (xav-i2 (at imap (fx- i0 2))))
+        (t -1)))))

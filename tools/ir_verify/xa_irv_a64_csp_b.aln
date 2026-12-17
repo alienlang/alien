@@ -275,7 +275,7 @@
             (let* ((o1 (xav-a64-csp-edge-refine o v cfg p b ax bid))
                    (ps (at (at cfg 0) p)) (pe (at (at cfg 1) p))
                    (dup-lbl (and (has bstart s) (not (has bstart ps)) (fx= pe s) (fx= pe (fx+ ps 1)) (eq (car (at v ps)) 'lbl)))
-                   (ch (if (and (fx>= bid 0) (not dup-lbl)) (xav-a64-csp-edge-ren ax (xav-a64-csp-edge-owner cfg ov p 4) bid tw) nil))
+                   (ch (if (and (fx>= bid 0) (not dup-lbl)) (xav-a64-csp-edge-ch cfg ov ax p bid tw 4) nil))
                    (r0 (if (pairp ch) (xav-a64-csp-bad-sel-clob o1 (xav-a64-csp-rename-chain o1 ch (at ax 8)) v cfg p ch (at ax 8)) o1))
                    (r (if (fx>= bid 0) (xav-a64-csp-edge-mov-sync r0 v cfg p (at ax 8)) r0)))
               (if (null acc) r (xav-a64-csp-st-join acc r (at ax 8)))))))
@@ -285,16 +285,19 @@
         nil)
       (at (at cfg 4) b))))
 
-;; AIR owner of the edge leaving machine block `p`: the owner of its last instruction with one, else (a block of prologue
-;; code only, such as a shrink-wrap bridge pushing the frame) the edge owner of its single predecessor (`k` such steps at
-;; most), else nil (the prologue).
-(def- xav-a64-csp-edge-owner ((cfg vec) (ov vec) (p i64) (k i64)) -> any
+;; Rename chain of the edge leaving machine block `p` into AIR block `bid`: uses `p`'s last AIR owner when present, else
+;; walks through a prologue-only bridge to its predecessor(s) (depth <= `k`), requiring every predecessor of a shared
+;; multi-predecessor shrink-wrap prologue bridge to agree on the exact same non-empty rename chain into `bid`.
+(def- xav-a64-csp-edge-ch ((cfg vec) (ov vec) (ax vec) (p i64) (bid i64) tw (k i64)) -> list
   (let ((o (xav-a64-csp-last-owner ov (fx- (at (at cfg 1) p) 1) (at (at cfg 0) p)))
         (ps (at (at cfg 4) p)))
     (cond
-      ((vecp o) o)
-      ((and (fx> k 0) (pairp ps) (null (cdr ps))) (xav-a64-csp-edge-owner cfg ov (car ps) (fx- k 1)))
-      (t nil))))
+      ((vecp o) (xav-a64-csp-edge-ren ax o bid tw))
+      ((or (fx<= k 0) (null ps)) (xav-a64-csp-edge-ren ax nil bid tw))
+      ((null (cdr ps)) (xav-a64-csp-edge-ch cfg ov ax (car ps) bid tw (fx- k 1)))
+      (t (xav-list-fold (lambda (acc q) -> list
+                          (if (and (pairp acc) (equal (xav-a64-csp-edge-ch cfg ov ax q bid tw (fx- k 1)) acc)) acc nil))
+           (xav-a64-csp-edge-ch cfg ov ax (car ps) bid tw (fx- k 1)) (cdr ps))))))
 
 ;; The owner of the last instruction of ov[s, j] with an AIR owner, or nil.
 (def- xav-a64-csp-last-owner ((ov vec) (j i64) (s i64)) -> any

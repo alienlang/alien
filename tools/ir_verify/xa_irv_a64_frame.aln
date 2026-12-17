@@ -2964,3 +2964,22 @@
       lf
       (xav-t2-a64-rmv-raw-lf-loop fents (if (fx= (xav-list-len fents) (xav-list-len afns)) afns nil)
         (xav-t2-air-fn-map afns (map)) lf))))
+
+;; Clear provenance of unshifted GPR `r` on an `(r & 7) == 0` edge in an AIR-backed summary pass (not no-oc) and record
+;; `oc-s` on `acc`: an unshifted `xstr_* + 2` (tag 2) can never take an `(r & 7) == 0` edge.
+(def xav-a64-sa-tag0-oc ((sv vec) (acc vec) (fctx vec) (s i64) (i0 i64) (taken bool)) -> (values vec vec)
+  (if (or (not (fx= (fxand (at fctx 9) 4) 0)) (fx= (map-len (at fctx 8)) 0))
+    (values sv acc)
+    (let ((r (xav-a64-sa-tag0-edge-reg (at fctx 0) s i0 taken)))
+      (if (fx< r 0)
+        (values sv acc)
+        (let* ((v0 (xav-a64-p-get r (at sv 0) (at sv 1) (at sv 2) (at sv 3) (at sv 4) (at sv 5)))
+               (so (at sv 15))
+               (bc (if (null so) 0 (get-or so (fx+ 300 r) 0))))
+          (if (or (fx= v0 0) (xav-a64-sa-reg-shifted-p so r)
+                  (and (not (fx= (fxand v0 1024) 0)) (not (xav-a64-sa-str-base-mark-p bc))))
+            (values sv acc)
+            (bind (q0 q1 q2 q3 q4 q5) (xav-a64-p-set r 0 (at sv 0) (at sv 1) (at sv 2) (at sv 3) (at sv 4) (at sv 5))
+              (values (vec q0 q1 q2 q3 q4 q5 (at sv 6) (at sv 7) (at sv 8) (at sv 9) (at sv 10)
+                        (at sv 11) (at sv 12) (at sv 13) (at sv 14) so (at sv 16))
+                      (xav-a64-sa-oc-record acc 1 v0)))))))))

@@ -2343,7 +2343,7 @@
         (let ((cl (xav-a64-blk-reg-src (at ctx 3) (fx- idx 1) 0 256 t)))
           (if (and (stringp cl) (has (at ctx 2) cl))
             (let* ((sv (get-or (at (at ctx 9) 0) cl nil))
-                   (sm (if (null sv) 0 (fxand (at sv 5) 1023))))
+                   (sm (if (null sv) 0 (fxor (fxand (at sv 5) 1023) (xav-a64-sa-oc-ataken-stin sv)))))
               (put nconsts1 0 (fx- -281474976711000 sm)))
             nconsts1)))
        ((and (stringp (xav-i1 ins)) (not (fx= (fxand csa 2199023255552) 0)))
@@ -2407,7 +2407,8 @@
               (ok (and (pairp ls) (xav-list-fold (lambda ((a bool) (f str)) -> bool (or a (has fe f))) nil ls))))
          (if (not ok) nconsts1
            (let ((sm (xav-list-fold (lambda ((m i64) (f str)) -> i64
-                                      (let ((sv (get-or sums f nil))) (if (null sv) m (fxor m (fxand (at sv 5) 1023)))))
+                                      (let ((sv (get-or sums f nil)))
+                                        (if (null sv) m (fxor m (fxor (fxand (at sv 5) 1023) (xav-a64-sa-oc-ataken-stin sv))))))
                        0 ls)))
              (put nconsts1 (xav-i1 ins) (fx- -281474976711000 sm)))))
        nconsts1))

@@ -1327,7 +1327,7 @@
                                          (fx= (fxand (at f2 9) 2147483648) 0))
                                   (put f2 9 (fxor (at f2 9) 2147483648))
                                   f2)))
-                      (st-ft (if is-ro (xav-a64-sa-refine-ro-ubnd-ex st-ft0 imap (car br) (fx- (cdr br) 1) nil) st-ft0))
+                      (st-ft1 (if is-ro (xav-a64-sa-refine-ro-ubnd-ex st-ft0 imap (car br) (fx- (cdr br) 1) nil) st-ft0))
                       (st-tk0 (cond
                                 ((and (or (not (fx= dm 0)) (fx< d-off 0)) (equal bcc "eq"))
                                  (xav-a64-sa-st-clear-mask st-out dm d-off))
@@ -1349,19 +1349,21 @@
                                 ((and is-bc (member bcc '("cc" "lo" "b" "ls" "be"))) (xav-a64-sa-ult-small-clear st-tk1 imap (car br) (fx- (cdr br) 1)))
                                 (t st-tk1)))
                       (st-tk3 (if (and is-bc has-gen (equal bcc "eq")) (xav-a64-sa-mark-nt5 st-tk2 imap (car br) (fx- (cdr br) 1) t) st-tk2))
-                      (st-tk (if is-ro (xav-a64-sa-refine-ro-ubnd-ex st-tk3 imap (car br) (fx- (cdr br) 1) t) st-tk3)))
-                 (if (and (or (not (eq st-ft st-out)) (not (eq st-tk st-out))) (fx< ft (nth 2 cfg)))
-                   (bind (m0 inq0)
-                     (xav-a64-sa-push-q (list ft) st-ft in-m inq1)
-                     (let ((other
-                             (cond
-                               ((and (pairp succs) (fx= (car succs) ft)) (cdr succs))
-                               ((and (pairp succs) (pairp (cdr succs)) (fx= (car (cdr succs)) ft)) (list (car succs)))
-                               (t succs))))
-                       (bind (m1 inq2) (xav-a64-sa-push-q other st-tk m0 inq0)
-                         (xav-a64-sa-solve inq2 m1 cfg fctx acc1 (fx- fuel 1)))))
-                   (bind (m1 inq2) (xav-a64-sa-push-q succs st-tk in-m inq1)
-                     (xav-a64-sa-solve inq2 m1 cfg fctx acc1 (fx- fuel 1)))))))))))))
+                      (st-tk4 (if is-ro (xav-a64-sa-refine-ro-ubnd-ex st-tk3 imap (car br) (fx- (cdr br) 1) t) st-tk3)))
+                 (bind (st-ft acc2) (xav-a64-sa-tag0-oc st-ft1 acc1 fctx (car br) (fx- (cdr br) 1) nil)
+                   (bind (st-tk acc3) (xav-a64-sa-tag0-oc st-tk4 acc2 fctx (car br) (fx- (cdr br) 1) t)
+                     (if (and (or (not (eq st-ft st-out)) (not (eq st-tk st-out))) (fx< ft (nth 2 cfg)))
+                       (bind (m0 inq0)
+                         (xav-a64-sa-push-q (list ft) st-ft in-m inq1)
+                         (let ((other
+                                 (cond
+                                   ((and (pairp succs) (fx= (car succs) ft)) (cdr succs))
+                                   ((and (pairp succs) (pairp (cdr succs)) (fx= (car (cdr succs)) ft)) (list (car succs)))
+                                   (t succs))))
+                           (bind (m1 inq2) (xav-a64-sa-push-q other st-tk m0 inq0)
+                             (xav-a64-sa-solve inq2 m1 cfg fctx acc3 (fx- fuel 1)))))
+                       (bind (m1 inq2) (xav-a64-sa-push-q succs st-tk in-m inq1)
+                         (xav-a64-sa-solve inq2 m1 cfg fctx acc3 (fx- fuel 1)))))))))))))))
 
 ;; Run one CFG summary pass over `cfg` under `fctx` from entry state `(p0, p1, p3, p4, p5, fp0, fp1, fph, spm0, tcm0)`.
 (def- xav-a64-sa-run-pass ((cfg list) (fctx vec) (p0 i64) (p1 i64) (p3 i64) (p4 i64) (p5 i64)
