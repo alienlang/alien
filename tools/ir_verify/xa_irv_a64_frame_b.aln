@@ -2459,7 +2459,7 @@
                   (orig (if (fx= orig0 rd) rs orig0))
                   (s1 (xav-a64-gc-upd-gpr st0 rd (xav-a64-gc-reg-tag-p rs rr) (xav-a64-gc-reg-nfx-p rs nfx)
                         (xav-a64-gc-reg-pfix-p rs pfix)
-                        (and (fx>= rs 0) (fx< rs 31) (not (fx= (fxand am (xav-bit rs)) 0)))
+                        (or (fx= rd 27) (and (fx>= rs 0) (fx< rs 31) (not (fx= (fxand am (xav-bit rs)) 0))))
                         (cond ((fx= rs 31) 0) ((has cs rs) (get cs rs)) (t nil)) ncfxm ncinv))
                   (s2a (if (and (fx>= rd 0) (fx< rd 31) (fx>= rs 0) (fx< rs 31) (has (at s1 15) (fx+ 600 rs)))
                          (put s1 15 (put (at s1 15) (fx+ 600 rd) (get (at s1 15) (fx+ 600 rs)))) s1))

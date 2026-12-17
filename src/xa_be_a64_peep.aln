@@ -2615,6 +2615,20 @@
        (cons (cat " (" (cat (nth 3 (car bound)) (cat " " (cat (str (nth 0 (car bound))) " 0)")))) acc)))
     (t (xa-be-a64-ev-call-anchors (cdr bound) bid idx acc))))
 
+;; Call def anchors for AIR call `ins` at `(bid, idx)` with hot run `hr`: for inline fast-path `call.rt rt_b_vec_make`
+;; (whose bound `bl` lives on `(rt-cold 0)` with no `main` call), also anchor the hot `(add-i 0 _ 5)` vec-tag write.
+(def- xa-be-a64-ev-vmk-anchors (ins hr v bound bid idx)
+  (let ((ca (xa-be-a64-ev-call-anchors bound bid idx nil)))
+    (if (and (pairp ca)
+             (equal (xa-be-a64-op-str (xa-air-inst-op ins)) "call.rt")
+             (equal (xa-air-v-callee-name (xa-air-inst-args ins)) "rt_b_vec_make")
+             (equal (cdr (xa-be-a64-ev-hot-call bound bid idx)) "(rt-cold 0)"))
+      (let ((jf (xa-be-a64-ev-last-def v (nth 1 hr) (nth 2 hr) "x0")))
+        (if (and (fx>= jf 0) (eq (car (at v jf)) 'add-i) (equal (nth 1 (at v jf)) 0) (equal (nth 3 (at v jf)) 5))
+          (cons (cat " (main " (cat (str jf) " 0)")) ca)
+          ca))
+      ca)))
+
 ;; `(def ...)` record texts of the hot runs `hs` on `acc`: result 0 of every AIR instruction with destinations, bound
 ;; for a call to its machine calls (`x0`, or `d0` for an `f64` / `f32` result) and otherwise to the last register
 ;; write of its hot range.
@@ -2668,7 +2682,7 @@
                    (let ((x (get (at bind 11) (cons (at o 0) (at o 1))))) (if (null x) nil x))))
             (anch0 (cond
                      ((null d0) nil)
-                     ((xa-be-a64-ev-call-op-p op) (xa-be-a64-ev-call-anchors bound (at o 0) (at o 1) nil))
+                     ((xa-be-a64-ev-call-op-p op) (xa-be-a64-ev-vmk-anchors ins (car hr) v bound (at o 0) (at o 1)))
                      ((fx>= j 0) (list (cat " (main " (cat (str j) " 0)"))))
                      ((not (null src)) (list " (main -1 0)"))
                      (t nil)))

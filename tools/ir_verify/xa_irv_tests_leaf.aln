@@ -57,3 +57,220 @@
     (cons "air-neg-leaf-bail-imm-kind" "trap kind leaf_bail is reserved for compiler leaf clones")
     (cons "air-neg-leaf-bail-imm-str" "trap kind leaf_bail is reserved for compiler leaf clones")
     (cons "air-neg-leaf-bail-cold-branch" "trap kind leaf_bail is reserved for compiler leaf clones")))
+
+;; Build a minimal v2 AArch64 MIR dump with one `call.rt` instruction for A-CSP `rt_b_vec_make` negative tests.
+(def- xav-a64-vmk-mk-csp ((fnm str) (rt str) (hot list) (cold list) (defs list) (calls list)) -> list
+  (let* ((pre (list (list 'lbl fnm) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 16)
+                    '(movz 16 1 0) '(movz 17 7 0) '(stp-off 17 16 29 -2)))
+         (ret-blk '((mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         (hs (xav-list-len pre))
+         (he (fx+ hs (xav-list-len hot)))
+         (re (fx+ he (xav-list-len ret-blk)))
+         (ce (fx+ re (xav-list-len cold)))
+         (air (list 'air-module 'vmk_neg
+                (list 'func (string-to-symbol fnm) '((a val) (b val)) '-> '(val)
+                  '(attrs (effects read write alloc move hp trap))
+                  (list 'block 'entry '((a val) (b val))
+                    (list '= '(r val) (list 'call.rt (list 'sym (string-to-symbol rt)) 'a 'b))
+                    '(ret r)))))
+         (ir (append pre (append hot (append ret-blk cold))))
+         (imap (if (null cold)
+                 (list 'imap (list 'fn fnm) (list 0 0 'main hs he) (list 0 1 'main he re))
+                 (list 'imap (list 'fn fnm) (list 0 0 'main hs he) (list 0 1 'main he re) (list 0 0 '(rt-cold 0) re ce)))))
+    (list 'xa-air-a64-mir-dump-v2 "vmk-neg" nil air
+      (list (list fnm 1 32 t ir nil
+              (list 'ev 1 (list 'csp-v1 1 6 imap defs '(use) calls)
+                (list 'air-fn fnm)
+                '(tier2-v1 (sig (params val val) (rets val) legacy)
+                   (layout (0 val gpr 0) (1 val gpr 1)) 0 0 (entry-copy 0 0) (calls))))))))
+
+;; Build a minimal two-instruction v2 dump for `rt_b_vec_make` pre-bump / cold-entry A-CSP negative fixtures.
+(def- xav-a64-vmk-mk-csp2 ((fnm str) (pre1 list) (hot list) (cold list) (imap list) (defs list) (calls list)) -> list
+  (let* ((pre0 (list (list 'lbl fnm) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 16)
+                     '(movz 16 1 0) '(movz 17 7 0) '(stp-off 17 16 29 -2)))
+         (air (list 'air-module 'vmk_neg2
+                (list 'func (string-to-symbol fnm) '((a val) (b val)) '-> '(val)
+                  '(attrs (effects read write alloc move hp trap))
+                  (list 'block 'entry '((a val) (b val))
+                    '(= (t0 i64) (l.val.bits a))
+                    '(= (r val) (call.rt (sym rt_b_vec_make) a b))
+                    '(ret r)))))
+         (ir (append pre0 (append pre1 (append hot (append '((mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) cold))))))
+    (list 'xa-air-a64-mir-dump-v2 "vmk-neg2" nil air
+      (list (list fnm 1 32 t ir nil
+              (list 'ev 1 (list 'csp-v1 1 6 imap defs '(use) calls)
+                (list 'air-fn fnm)
+                '(tier2-v1 (sig (params val val) (rets val) legacy)
+                   (layout (0 val gpr 0) (1 val gpr 1)) 0 0 (entry-copy 0 0) (calls))))))))
+
+;; Negative A-CSP + A64-MIR-GC unit fixtures pinning inline `rt_b_vec_make` dual-path anchors, pre-bump `x27` copy,
+;; cold-range ownership, and tight `mov-rr 27 _` `am` rules.
+(def- xav-a64-vmk-neg-cases () -> list
+  (let* ((err-def "def of call result r is not its machine call writing x0")
+         (err-r1 "R1 violation: raw unboxed value in callee-saved GC root reg x19 at call rt_b_cons")
+         (err-out "cold range is entered from outside its owner")
+         (hot-ok '((add-i 16 27 16) (cmp-r 16 26) (bcond "hi" 1) (mov-rr 5 27) (mov-rr 27 16) (add-i 0 5 5) (lbl 2)))
+         (cold-ok '((lbl 1) (bl "rt_b_vec_make") (b 2)))
+         (defs-ok '(def ("r" ((main 12 0) ((rt-cold 0) 18 0)) "x0") ("a" ((main -2 0)) "x0") ("b" ((main -2 0)) "x1")))
+         (calls-ok '(calls (18 (air 0 0 (rt-cold 0)) 1)))
+         (mk-gc
+           (lambda ((fnm str) (mid list)) -> list
+             (list 'xa-air-a64-mir-dump "vmk-gc-neg" nil nil
+               (list (list fnm 2 64 nil
+                       (append (list (list 'lbl fnm) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
+                                     '(movz 16 2 0) '(stp-off 19 16 29 -2) '(movz 16 7 0) '(stur-x 16 29 -24))
+                         (append mid '((mov-rr 19 0) (movz 0 0 0) (movz 1 0 0) (bl "rt_b_cons")
+                                       (mov-rr 0 19) (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
+                       nil))))))
+    (list
+      (list "a64-vmk-neg-non-vmk-callee" nil
+        (xav-a64-vmk-mk-csp "xfn_vmkn1" "rt_b_cons" hot-ok '((lbl 1) (bl "rt_b_cons") (b 2)) defs-ok calls-ok) err-def)
+      (list "a64-vmk-neg-bad-tag" nil
+        (xav-a64-vmk-mk-csp "xfn_vmkn2" "rt_b_vec_make"
+          '((add-i 16 27 16) (cmp-r 16 26) (bcond "hi" 1) (mov-rr 5 27) (mov-rr 27 16) (add-i 0 5 1) (lbl 2))
+          cold-ok defs-ok calls-ok) err-def)
+      (list "a64-vmk-neg-no-cold" nil
+        (xav-a64-vmk-mk-csp "xfn_vmkn3" "rt_b_vec_make"
+          '((add-i 16 27 16) (cmp-r 16 26) (bcond "hi" 1) (mov-rr 5 27) (mov-rr 27 16) (add-i 0 5 5) (lbl 1))
+          nil '(def ("r" ((main 12 0)) "x0") ("a" ((main -2 0)) "x0") ("b" ((main -2 0)) "x1")) '(calls)) err-def)
+      (list "a64-vmk-neg-cold-path" nil
+        (xav-a64-vmk-mk-csp "xfn_vmkn7" "rt_b_vec_make" hot-ok
+          '((lbl 1) (bl "rt_b_vec_make") (add-i 16 27 16) (cmp-r 16 26) (bcond "hi" 2) (mov-rr 5 27) (mov-rr 27 16) (add-i 0 5 5) (b 2))
+          '(def ("r" ((main 12 0) ((rt-cold 0) 24 0)) "x0") ("a" ((main -2 0)) "x0") ("b" ((main -2 0)) "x1"))
+          calls-ok) err-def)
+      (list "a64-vmk-neg-has-main-call" nil
+        (xav-a64-vmk-mk-csp "xfn_vmkn8" "rt_b_vec_make"
+          '((add-i 16 27 16) (cmp-r 16 26) (bcond "hi" 1) (bl "rt_b_vec_make")
+            (add-i 16 27 16) (cmp-r 16 26) (bcond "hi" 2) (mov-rr 5 27) (mov-rr 27 16) (add-i 0 5 5) (lbl 2))
+          cold-ok '(def ("r" ((main 16 0) ((rt-cold 0) 22 0)) "x0") ("a" ((main -2 0)) "x0") ("b" ((main -2 0)) "x1"))
+          '(calls (10 (air 0 0 main) 1) (22 (air 0 0 (rt-cold 0)) 1))) err-def)
+      (list "a64-vmk-neg-bad-op" nil
+        (xav-a64-vmk-mk-csp "xfn_vmkn9" "rt_b_vec_make"
+          '((add-i 16 27 16) (cmp-r 16 26) (bcond "hi" 1) (mov-rr 5 27) (mov-rr 27 16) (sub-i 0 5 5) (lbl 2))
+          cold-ok defs-ok calls-ok) err-def)
+      (list "a64-vmk-neg-bad-dst" nil
+        (xav-a64-vmk-mk-csp "xfn_vmkn10" "rt_b_vec_make"
+          '((add-i 16 27 16) (cmp-r 16 26) (bcond "hi" 1) (mov-rr 5 27) (mov-rr 27 16) (add-i 1 5 5) (lbl 2))
+          cold-ok defs-ok calls-ok) err-def)
+      (list "a64-vmk-neg-src-not-movrr" nil
+        (xav-a64-vmk-mk-csp "xfn_vmkn11" "rt_b_vec_make"
+          '((add-i 16 27 16) (cmp-r 16 26) (bcond "hi" 1) (add-i 5 27 0) (mov-rr 27 16) (add-i 0 5 5) (lbl 2))
+          cold-ok defs-ok calls-ok) err-def)
+      (list "a64-vmk-neg-src-not-x27" nil
+        (xav-a64-vmk-mk-csp "xfn_vmkn12" "rt_b_vec_make"
+          '((add-i 16 27 16) (cmp-r 16 26) (bcond "hi" 1) (mov-rr 5 16) (mov-rr 27 16) (add-i 0 5 5) (lbl 2))
+          cold-ok defs-ok calls-ok) err-def)
+      (list "a64-vmk-neg-uncommitted" nil
+        (xav-a64-vmk-mk-csp "xfn_vmkn13" "rt_b_vec_make"
+          '((add-i 16 27 16) (cmp-r 16 26) (bcond "hi" 1) (mov-rr 5 27) (add-i 0 5 5) (lbl 2))
+          cold-ok '(def ("r" ((main 11 0) ((rt-cold 0) 17 0)) "x0") ("a" ((main -2 0)) "x0") ("b" ((main -2 0)) "x1"))
+          '(calls (17 (air 0 0 (rt-cold 0)) 1))) err-def)
+      (list "a64-vmk-neg-postbump" nil
+        (xav-a64-vmk-mk-csp "xfn_vmkn14" "rt_b_vec_make"
+          '((add-i 16 27 16) (cmp-r 16 26) (bcond "hi" 1) (mov-rr 27 16) (mov-rr 5 27) (add-i 0 5 5) (lbl 2))
+          cold-ok defs-ok calls-ok) err-def)
+      (list "a64-vmk-neg-src-clob" nil
+        (xav-a64-vmk-mk-csp "xfn_vmkn15" "rt_b_vec_make"
+          '((add-i 16 27 16) (cmp-r 16 26) (bcond "hi" 1) (mov-rr 5 27) (mov-rr 27 16) (add-i 5 5 16) (add-i 0 5 5) (lbl 2))
+          cold-ok '(def ("r" ((main 13 0) ((rt-cold 0) 19 0)) "x0") ("a" ((main -2 0)) "x0") ("b" ((main -2 0)) "x1"))
+          '(calls (19 (air 0 0 (rt-cold 0)) 1))) err-def)
+      (list "a64-vmk-neg-intervening-bl" nil
+        (let ((air '(air-module vmk_neg_bl
+                      (func xfn_vmkn21 ((a val) (b val)) -> (val)
+                        (attrs (effects read write alloc move hp trap))
+                        (block entry ((a val) (b val))
+                          (= (r val) (call.rt (sym rt_b_vec_make) a b))
+                          (ret r)))))
+              (ir '((lbl "xfn_vmkn21") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                    (movz 16 1 0) (movz 17 7 0) (stp-off 17 16 29 -2) (stur-x 23 29 -24)
+                    (add-i 16 27 16) (cmp-r 16 26) (bcond "hi" 1) (mov-rr 23 27) (mov-rr 27 16)
+                    (movz 0 16 0) (bl "rt_alloc") (add-i 0 23 5) (lbl 2)
+                    (ldur-x 23 29 -24) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+                    (lbl 1) (bl "rt_b_vec_make") (b 2))))
+          (list 'xa-air-a64-mir-dump-v2 "vmk-neg-bl" nil air
+            (list (list "xfn_vmkn21" 1 48 t ir nil
+                    '(ev 1 (csp-v1 1 6 (imap (fn "xfn_vmkn21") (0 0 main 8 17) (0 1 main 17 21) (0 0 (rt-cold 0) 21 24))
+                             (def ("r" ((main 15 0) ((rt-cold 0) 22 0)) "x0") ("a" ((main -2 0)) "x0") ("b" ((main -2 0)) "x1"))
+                             (use) (calls (14 (rt alloc) 1) (22 (air 0 0 (rt-cold 0)) 1)))
+                       (air-fn "xfn_vmkn21")
+                       (tier2-v1 (sig (params val val) (rets val) legacy)
+                         (layout (0 val gpr 0) (1 val gpr 1)) 0 0 (entry-copy 0 0) (calls))))))) err-def)
+      (list "a64-vmk-neg-src-wrong-reg" nil
+        (xav-a64-vmk-mk-csp2 "xfn_vmkn16" '((mov-rr 4 27) (mov-rr 3 0))
+          '((add-i 16 27 16) (cmp-r 16 26) (bcond "hi" 1) (mov-rr 5 27) (mov-rr 27 16) (add-i 0 4 5) (lbl 2))
+          cold-ok
+          '(imap (fn "xfn_vmkn16") (0 0 main 7 9) (0 1 main 9 16) (0 2 main 16 19) (0 1 (rt-cold 0) 19 22))
+          '(def ("t0" ((main 8 0)) "x3") ("r" ((main 14 0) ((rt-cold 0) 20 0)) "x0") ("a" ((main -2 0)) "x0") ("b" ((main -2 0)) "x1"))
+          '(calls (20 (air 0 1 (rt-cold 0)) 1))) err-def)
+      (list "a64-vmk-neg-cold-foreign-entry" nil
+        (xav-a64-vmk-mk-csp2 "xfn_vmkn17" '((mov-rr 3 0) (cmp-i 0 192) (bcond "hi" 1)) hot-ok cold-ok
+          '(imap (fn "xfn_vmkn17") (0 0 main 7 10) (0 1 main 10 17) (0 2 main 17 20) (0 1 (rt-cold 0) 20 23))
+          '(def ("t0" ((main 7 0)) "x3") ("r" ((main 15 0) ((rt-cold 0) 21 0)) "x0") ("a" ((main -2 0)) "x0") ("b" ((main -2 0)) "x1"))
+          '(calls (21 (air 0 1 (rt-cold 0)) 1))) err-out)
+      (list "a64-vmk-neg-cold-other-dup" nil
+        (xav-a64-vmk-mk-csp2 "xfn_vmkn18" '((mov-rr 3 0) (cmp-i 0 0))
+          '((add-i 16 27 16) (cmp-r 16 26) (bcond "hi" 1) (mov-rr 5 27) (mov-rr 27 16) (add-i 0 5 5) (lbl 2))
+          '((lbl 1) (bl "rt_b_vec_make") (b 2) (cmp-i 0 0) (bcond "hi" 1))
+          '(imap (fn "xfn_vmkn18") (0 0 main 7 9) (0 1 main 9 16) (0 2 main 16 19) (0 1 (rt-cold 0) 19 22) (0 0 (dup 1) 22 24))
+          '(def ("t0" ((main 7 0)) "x3") ("r" ((main 14 0) ((rt-cold 0) 20 0)) "x0") ("a" ((main -2 0)) "x0") ("b" ((main -2 0)) "x1"))
+          '(calls (20 (air 0 1 (rt-cold 0)) 1))) err-out)
+      (list "a64-vmk-neg-subr-am" nil
+        (funcall mk-gc "xfn_vmkn4" '((movz 2 16 0) (sub-r 16 27 2) (mov-rr 5 16) (add-i 0 5 5))) err-r1)
+      (list "a64-vmk-neg-addr-unaligned" nil
+        (funcall mk-gc "xfn_vmkn5" '((movz 2 3 0) (add-r 16 27 2) (mov-rr 5 16) (add-i 0 5 5))) err-r1)
+      (list "a64-vmk-neg-addr-non27-am" nil
+        (funcall mk-gc "xfn_vmkn6" '((mov-rr 4 27) (movz 2 16 0) (add-r 5 4 2) (add-i 0 5 5))) err-r1)
+      (list "a64-vmk-neg-addr-aligned" nil
+        (funcall mk-gc "xfn_vmkn19" '((movz 2 16 0) (add-r 16 27 2) (mov-rr 5 16) (add-i 0 5 5))) err-r1)
+      (list "a64-vmk-neg-addr-swapped" nil
+        (funcall mk-gc "xfn_vmkn20" '((movz 2 16 0) (add-r 16 2 27) (mov-rr 5 16) (add-i 0 5 5))) err-r1))))
+
+;; Real-compile AArch64 `-O1` and `-O2` `--strict-binding` fixtures for inline `vec-make` live across `rt_alloc`
+;; cold-path GC-slot saves, consecutive bumps inside `with-arena`, epilogue-merge `.Ltm_*` label preservation,
+;; loop/merge-rotated `(dup 1)` cold entry, and root-register liveness across safepoints.
+(def xav-a64-vmk-run-real ((comp str) (td str) (rt-a list)) (!fs !exec !try)
+  (let* ((src (cat
+                "(def- chk ((v vec) (i i64) (n i64) e) -> bool\n"
+                "  (if (fx>= i n) t (if (equal (vec-ref v i) e) (chk v (fx+ i 1) n e) nil)))\n"
+                "(def- two-bump ((k i64) x) -> bool\n"
+                "  (with-arena\n"
+                "    (let* ((a (vec-make 6 x))\n"
+                "           (p (cons x k))\n"
+                "           (b (vec-make 4 p)))\n"
+                "      (and (equal (vec-ref a 0) x) (chk b 0 4 p)))))\n"
+                "(def- live-save ((n i64) init) -> list\n"
+                "  (let* ((v1 (vec-make n init))\n"
+                "         (v2 (vec-make 4 nil))\n"
+                "         (v3 (vec-make 8 t))\n"
+                "         (c (cons v1 (cons v2 (cons v3 nil)))))\n"
+                "    (list (vec-len v1) (vec-len v2) (vec-len v3) (car c))))\n"
+                "(def- helper ((x i64)) -> i64 (if (fx<= x 0) 0 (fx+ 1 (helper (fx- x 1)))))\n"
+                "(def- epi-merge ((k i64) (n i64) (a i64) x) -> vec\n"
+                "  (let ((h (helper k)))\n"
+                "    (cond\n"
+                "      ((fx= h 0) (vec))\n"
+                "      ((fx= a 0) (vec-make n (helper a)))\n"
+                "      (t (vec-make (fx+ n h) x)))))\n"
+                "(def- dup-fill ((xs list) (i i64) (v vec)) -> vec\n"
+                "  (if (null xs) v (dup-fill (cdr xs) (fx- i 1) (vec-set v i (car xs)))))\n"
+                "(def dup-cold (xs) -> vec\n"
+                "  (let ((n (len xs)))\n"
+                "    (dup-fill xs (fx- n 1) (vec-make n (car xs)))))\n"
+                "(def main () -> i64\n"
+                "  (if (and (two-bump 5 42) (fx= (car (live-save 12 7)) 12)\n"
+                "           (fx= (vec-len (epi-merge 1 4 0 9)) 4)\n"
+                "           (fx= (vec-len (dup-cold (list 1 2 3))) 3)) 0 1))\n"))
+         (d1 (xav-a64-csp-real-dump comp td "a64_vmk_real_o1" src nil))
+         (d2 (xav-a64-csp-real-dump comp td "a64_vmk_real_o2" src t)))
+    (cond
+      ((stringp d1) d1)
+      ((stringp d2) d2)
+      (t
+       (let ((stbls (xav-a64-csp-strict-tbls rt-a))
+             (ltbls (xav-a64-csp-legacy-tbls rt-a)))
+         (bind (okp np errp)
+           (xav-a64-run-pos-loop (list (list "a64-vmk-real-o1" nil d1) (list "a64-vmk-real-o2" nil d2)) stbls rt-a 0)
+           (if (null okp)
+             errp
+             (bind (okn nn errn) (xav-a64-run-neg-loop (xav-a64-vmk-neg-cases) ltbls ltbls 0)
+               (if (null okn) errn (fx+ np nn))))))))))
