@@ -412,7 +412,7 @@ Three pure modules (`--caps none --strict-types`) cover the usual production nee
 
 - **Streaming & one-shot API:** `multipart-extract-boundary` validates the `Content-Type` boundary; `multipart-stream-new`, `multipart-stream-feed` (any chunk size down to one byte; tiny feeds are merged so dribbling costs no per-feed heap), and `multipart-stream-finish` parse incrementally.
   - Returns the `MultipartPart` list (name, sanitized filename, content type, data); `multipart-parse` does it in one call.
-- **Bounds & errors (`MultipartCfg`):** bounds parts, bytes per part, total bytes and header bytes and can restrict content types. `multipart-default-cfg` allows 64 parts, 1 MiB per part, 4 MiB total and 8 KiB of headers; errors are a `MultipartErr` with status `400` or `413`.
+- **Bounds & errors (`MultipartCfg`):** bounds parts, bytes per part, total bytes and header bytes (applied to both the preamble before the opening boundary and each part's header block in streaming and one-shot `multipart-parse`) and can restrict content types. `multipart-default-cfg` allows 64 parts, 1 MiB per part, 4 MiB total and 8 KiB of headers; errors are a `MultipartErr` with status `400` or `413`.
 - **Strict parameter & header grammar:** quoted parameter values may contain `;` (`filename="a;b.txt"`), and every `Content-Type` and `Content-Disposition` parameter, known or not, must be a token name with a token or quoted-string value.
   - An unclosed or misplaced quote is a `400`, so no parameter can hide a later `boundary=` or `filename=` that a `;`-splitting proxy would see.
   - Part headers containing control bytes are rejected, and RFC 2046 transport padding (up to 256 spaces or tabs) after a boundary delimiter is accepted.

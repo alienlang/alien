@@ -551,11 +551,178 @@
       (chk "close-1b-pad-eof-ok" (fx= (stream-1b-status (cat "--B\r\n" part "\r\n--B--  ")) 0))
       (chk "close-1b-epilogue-ok" (fx= (stream-1b-status (cat "--B\r\n" part "\r\n--B--  \r\nepilogue")) 0)))))
 
+;; Streams body 1 byte at a time under cfg and boundary bnd, returning the parsed parts or MultipartErr.
+(def- stream-1b-parts ((cfg up/MultipartCfg) (bnd str) (body str)) -> (res/Result (list up/MultipartPart) up/MultipartErr)
+  (match (up/multipart-stream-new cfg bnd)
+    ((res/Err e) (res/Err e))
+    ((res/Ok st0) (stream-1b-parts-loop body 0 (len body) st0))))
+
+;; Tail loop feeding 1-byte chunks into st until end of body, then finalizing.
+(def- stream-1b-parts-loop ((body str) (i i64) (n i64) (st up/MultipartStream))
+  -> (res/Result (list up/MultipartPart) up/MultipartErr)
+  (if (fx>= i n)
+    (up/multipart-stream-finish st)
+    (match (up/multipart-stream-feed st (sub body i (fx+ i 1)))
+      ((res/Err e) (res/Err e))
+      ((res/Ok st1) (stream-1b-parts-loop body (fx+ i 1) n st1)))))
+
+;; Compare two parsed part lists field-by-field for exact parity.
+(def- parts-equal-p ((a (list up/MultipartPart)) (b (list up/MultipartPart))) -> bool
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    (t
+     (let ((p1 (car a)) (p2 (car b)))
+       (and (equal (up/multipartpart-name p1) (up/multipartpart-name p2))
+            (equal (up/multipartpart-filename p1) (up/multipartpart-filename p2))
+            (equal (up/multipartpart-content-type p1) (up/multipartpart-content-type p2))
+            (equal (up/multipartpart-data p1) (up/multipartpart-data p2))
+            (parts-equal-p (cdr a) (cdr b)))))))
+
+;; Compare two multipart parse Results for exact parity (identical parts or identical status and message).
+(def- multipart-res-equal-p ((r1 (res/Result (list up/MultipartPart) up/MultipartErr))
+                             (r2 (res/Result (list up/MultipartPart) up/MultipartErr))) -> bool
+  (match r1
+    ((res/Ok ps1) (match r2 ((res/Ok ps2) (parts-equal-p ps1 ps2)) (_ nil)))
+    ((res/Err e1)
+     (match r2
+       ((res/Err e2)
+        (and (fx= (up/multiparterr-status e1) (up/multiparterr-status e2))
+             (equal (up/multiparterr-msg e1) (up/multiparterr-msg e2))))
+       (_ nil)))))
+
+;; Feed a list of arbitrary chunks into a fresh MultipartStream and finalize.
+(def- stream-chunks-parts ((cfg up/MultipartCfg) (bnd str) (chunks (list str)))
+  -> (res/Result (list up/MultipartPart) up/MultipartErr)
+  (match (up/multipart-stream-new cfg bnd)
+    ((res/Err e) (res/Err e))
+    ((res/Ok st0) (stream-chunks-loop chunks st0))))
+
+;; Tail loop feeding each chunk in chunks into st, then finalizing.
+(def- stream-chunks-loop ((chunks (list str)) (st up/MultipartStream))
+  -> (res/Result (list up/MultipartPart) up/MultipartErr)
+  (if (null chunks)
+    (up/multipart-stream-finish st)
+    (match (up/multipart-stream-feed st (car chunks))
+      ((res/Err e) (res/Err e))
+      ((res/Ok st1) (stream-chunks-loop (cdr chunks) st1)))))
+
+;; Feed body 1 byte at a time without finalizing, returning the failing feed status or 0 if all feeds succeeded.
+(def- stream-1b-feed-only-err ((cfg up/MultipartCfg) (bnd str) (body str)) -> i64
+  (match (up/multipart-stream-new cfg bnd)
+    ((res/Err e) (up/multiparterr-status e))
+    ((res/Ok st0) (stream-1b-feed-only-loop body 0 (len body) st0))))
+
+;; Tail loop feeding 1-byte chunks until a feed fails or body ends.
+(def- stream-1b-feed-only-loop ((body str) (i i64) (n i64) (st up/MultipartStream)) -> i64
+  (if (fx>= i n)
+    0
+    (match (up/multipart-stream-feed st (sub body i (fx+ i 1)))
+      ((res/Err e) (up/multiparterr-status e))
+      ((res/Ok st1) (stream-1b-feed-only-loop body (fx+ i 1) n st1)))))
+
+;; Verify that every 2-chunk split at cut k in [0..n] matches expected whole-buffer result.
+(def- all-2splits-match-p ((cfg up/MultipartCfg) (bnd str) (body str) (k i64) (n i64)
+                           (want (res/Result (list up/MultipartPart) up/MultipartErr))) -> bool
+  (if (fx> k n)
+    t
+    (let ((got (stream-chunks-parts cfg bnd (list (sub body 0 k) (sub body k n)))))
+      (and (multipart-res-equal-p got want)
+           (all-2splits-match-p cfg bnd body (fx+ k 1) n want)))))
+
+;; 13. Linear O(N) 1-byte trickled preamble & part-header streaming parity and exact cap boundaries.
+(def- test-linear-trickle-preamble-and-headers () -> bool
+  (let* ((cfg (up/make-multipartcfg 8 65536 131072 8192 nil))
+         (pre4k (rep-str-sb "p" 4000 (strbuf-new 4000)))
+         (hdr4k (rep-str-sb "h" 4000 (strbuf-new 4000)))
+         (wire-pre-hdr (cat pre4k "\r\n--bnd123  \r\nContent-Disposition: form-data; name=\"p1\"\r\nX-Pad: " hdr4k
+                            "\r\n\r\nbody1\r\n--bnd123\r\nContent-Disposition: form-data; name=\"p2\"\r\nX-Pad2: " hdr4k
+                            "\r\n\r\nbody2\r\n--bnd123--\r\n"))
+         (r-whole (up/multipart-parse cfg "bnd123" wire-pre-hdr))
+         (r-1b (stream-1b-parts cfg "bnd123" wire-pre-hdr))
+         ;; Exact max-header-bytes = 60 boundary for preamble (60 ok, 61 -> 400) and part header (60 ok, 61 -> 413).
+         (cfg60 (up/make-multipartcfg 8 4096 8192 60 nil))
+         (p60 (rep-str "x" 60 ""))
+         (p61 (rep-str "x" 61 ""))
+         (part-ok "Content-Disposition: form-data; name=\"a\"\r\n\r\nhi")
+         (wire-pre-over (cat p61 "\r\n--B\r\n" part-ok "\r\n--B--\r\n"))
+         (r-pre-ok (stream-1b-parts cfg60 "B" (cat p60 "\r\n--B\r\n" part-ok "\r\n--B--\r\n")))
+         (r-pre-over (stream-1b-parts cfg60 "B" wire-pre-over))
+         (r-pre-over-whole (up/multipart-parse cfg60 "B" wire-pre-over))
+         ;; "Content-Disposition: form-data; name=\"a\"\r\nX-P: " is 47 bytes; + 13 = 60 (exact), + 14 = 61 (over).
+         (h60-hdr (cat "Content-Disposition: form-data; name=\"a\"\r\nX-P: " (rep-str "z" 13 "")))
+         (h60 (cat h60-hdr "\r\n\r\nhi"))
+         (h61 (cat "Content-Disposition: form-data; name=\"a\"\r\nX-P: " (rep-str "z" 14 "") "\r\n\r\nhi"))
+         (r-hdr-ok (stream-1b-parts cfg60 "B" (cat "--B\r\n" h60 "\r\n--B--\r\n")))
+         (r-hdr-over (stream-1b-parts cfg60 "B" (cat "--B\r\n" h61 "\r\n--B--\r\n")))
+         ;; Split inside \r\n\r\n right after an exact max-h (60-byte) header and after a short header.
+         (r-split-maxh (stream-chunks-parts cfg60 "B" (list (cat "--B\r\n" h60-hdr "\r\n\r") "\nhi\r\n--B--\r\n")))
+         (r-split-short (stream-chunks-parts cfg60 "B"
+                          (list "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r" "\nhi\r\n--B--\r\n")))
+         ;; Unterminated 70-byte preamble under max-h = 60 must fail during feed (before finish).
+         (pre70-feed-err (stream-1b-feed-only-err cfg60 "B" (rep-str "x" 70 "")))
+         ;; Leading non-CRLF "--B" in preamble must not be parsed as an initial boundary when trickled 1 byte at a time.
+         (wire-evil (cat "xx--B\r\nContent-Disposition: form-data; name=\"evil\"\r\n\r\nbad\r\n--B\r\n"
+                         part-ok "\r\n--B--\r\n"))
+         (r-evil-whole (up/multipart-parse cfg "B" wire-evil))
+         (r-evil-1b (stream-1b-parts cfg "B" wire-evil))
+         ;; Partial delimiters in preamble must survive every 2-chunk split with exact whole-buffer parity.
+         (wire-partial (cat "pre\r\n-a\r\n--b\r\n--bnc\r\n--bnXd\r\n--bnd\r\n" part-ok "\r\n--bnd--\r\n"))
+         (r-partial-whole (up/multipart-parse cfg "bnd" wire-partial))
+         ;; Initial empty-body "--B--" trickled 1 byte at a time.
+         (r-empty-1b (stream-1b-parts cfg60 "B" "--B--\r\n")))
+    (and
+      (chk "trickle-4k-preamble-and-2-part-headers-parity"
+        (and (multipart-res-equal-p r-whole r-1b)
+             (match r-1b
+               ((res/Ok ps)
+                (and (fx= (len ps) 2)
+                     (equal (up/multipartpart-data (car ps)) "body1")
+                     (equal (up/multipartpart-data (car (cdr ps))) "body2")))
+               (_ nil))))
+      (chk "trickle-preamble-exact-60-ok" (match r-pre-ok ((res/Ok ps) (fx= (len ps) 1)) (_ nil)))
+      (chk "trickle-preamble-over-61-400"
+        (and (multipart-res-equal-p r-pre-over r-pre-over-whole)
+             (match r-pre-over-whole
+               ((res/Err e)
+                (and (fx= (up/multiparterr-status e) 400)
+                     (equal (up/multiparterr-msg e) "multipart: preamble exceeds max-header-bytes")))
+               (_ nil))))
+      (chk "trickle-header-exact-60-ok" (match r-hdr-ok ((res/Ok ps) (fx= (len ps) 1)) (_ nil)))
+      (chk "trickle-header-over-61-413" (match r-hdr-over ((res/Err e) (fx= (up/multiparterr-status e) 413)) (_ nil)))
+      (chk "split-inside-crlfcrlf-at-max-h-ok"
+        (match r-split-maxh
+          ((res/Ok ps)
+           (and (fx= (len ps) 1)
+                (equal (up/multipartpart-name (car ps)) "a")
+                (equal (up/multipartpart-data (car ps)) "hi")))
+          (_ nil)))
+      (chk "split-inside-crlfcrlf-short-hdr-ok"
+        (match r-split-short
+          ((res/Ok ps)
+           (and (fx= (len ps) 1)
+                (equal (up/multipartpart-name (car ps)) "a")
+                (equal (up/multipartpart-data (car ps)) "hi")))
+          (_ nil)))
+      (chk "trickle-70b-unterminated-preamble-fails-on-feed" (fx= pre70-feed-err 400))
+      (chk "trickle-preamble-non-initial-dash-no-evil-part"
+        (and (multipart-res-equal-p r-evil-whole r-evil-1b)
+             (match r-evil-1b
+               ((res/Ok ps)
+                (and (fx= (len ps) 1)
+                     (equal (up/multipartpart-name (car ps)) "a")
+                     (equal (up/multipartpart-data (car ps)) "hi")))
+               (_ nil))))
+      (chk "preamble-partial-delims-all-2splits-parity"
+        (and (match r-partial-whole ((res/Ok ps) (fx= (len ps) 1)) (_ nil))
+             (all-2splits-match-p cfg "bnd" wire-partial 0 (len wire-partial) r-partial-whole)))
+      (chk "trickle-empty-close-1b-ok" (match r-empty-1b ((res/Ok ps) (null ps)) (_ nil))))))
+
 ;; Run all web.upload tests.
 (def main () -> i64
   (if (and (test-extract-boundary) (test-sanitize-filename)
            (test-streaming-parity) (test-limits-and-errors) (test-quoted-semicolons) (test-param-smuggling)
            (test-w4-header-ctl) (test-w4-framing) (test-w4-sanitize-fuzz) (test-linear-cursor-multipart)
-           (test-forged-64m-part-cap) (test-close-delimiter-tail))
+           (test-forged-64m-part-cap) (test-close-delimiter-tail) (test-linear-trickle-preamble-and-headers))
     0
     1))
