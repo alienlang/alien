@@ -4,13 +4,46 @@
 ;;    TRUE_PEAK_LIVE >= 1,000,000 and strictly greater than final PEAK_LIVE (last-GC survivor bytes).
 ;; 2. A transient 512 KiB with-arena block must record ARENA_PEAK >= 524,288.
 
-(import sh :as sh)
-(import str :as s)
+;; Trim leading and trailing ASCII whitespace without external module imports.
+(def- trim-ws ((s str)) -> str
+  (let* ((n (len s))
+         (i (trim-ws-l s 0 n))
+         (j (trim-ws-r s i n)))
+    (sub s i j)))
+
+;; Advance left index past ASCII whitespace.
+(def- trim-ws-l ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (fx<= (at s i) 32)) (trim-ws-l s (fx+ i 1) n) i))
+
+;; Retreat right index past ASCII whitespace.
+(def- trim-ws-r ((s str) (i i64) (j i64)) -> i64
+  (if (and (fx> j i) (fx<= (at s (fx- j 1)) 32)) (trim-ws-r s i (fx- j 1)) j))
+
+;; Strip trailing '/' bytes from a non-root directory path.
+(def- strip-slash ((s str)) -> str
+  (let ((n (len s)))
+    (if (and (fx> n 1) (fx= (at s (fx- n 1)) 47))
+      (strip-slash (sub s 0 (fx- n 1)))
+      s)))
+
+;; Resolve `$TMPDIR`, falling back to `/tmp` only when unset or empty.
+(def- get-tmpdir () -> str !exec
+  (let* ((r (sys-exec (list "/usr/bin/printenv" "TMPDIR") ""))
+         (s (if (fx= (car r) 0) (trim-ws (nth 1 r)) "")))
+    (strip-slash (if (fx> (len s) 0) s "/tmp"))))
+
+;; Locate an executable on PATH, returning its path string or nil when absent.
+(def- which-bin ((name str)) -> (? str) !exec
+  (let* ((r (sys-exec (list "/bin/sh" "-c" (cat "command -v " name " || true")) ""))
+         (p (trim-ws (nth 1 r))))
+    (if (fx> (len p) 0) p nil)))
 
 ;; Parses an integer value after token "KEY=" (at start-of-line or after space) in ALIEN_GC_STATS stderr, or -1.
 (def- gc-stat-val ((text str) (key str)) -> i64
   (let* ((pat (cat key "="))
-         (p0 (if (s/starts-with text pat) 0 (let ((p (s/index-of text (cat " " pat)))) (if (fx< p 0) -1 (fx+ p 1))))))
+         (p0 (if (and (fx>= (len text) (len pat)) (string-eq-at text 0 pat))
+               0
+               (let ((p (string-find text (cat " " pat) 0))) (if (fx< p 0) -1 (fx+ p 1))))))
     (if (fx< p0 0)
       -1
       (scan-digits text (fx+ p0 (len pat)) 0 0))))
@@ -20,9 +53,11 @@
   (if (fx>= i (len text))
     (if (fx> n 0) acc -1)
     (let ((c (at text i)))
-      (if (and (fx>= c 48) (fx<= c 57))
-        (scan-digits text (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) (fx+ n 1))
-        (if (fx> n 0) acc -1)))))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57))
+         (scan-digits text (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) (fx+ n 1)))
+        ((fx> n 0) acc)
+        (t -1)))))
 
 ;; Child program source exercising:
 ;; 1. 512 KiB with-arena block (normal exit + mv exit + arena crossing GC with small nursery).
@@ -130,7 +165,7 @@
          (plos (gc-stat-val err "PEAK_LOS"))
          (apk (gc-stat-val err "ARENA_PEAK")))
     (and (fx= (at r 0) 0)
-         (equal (s/trim (at r 1)) "0")
+         (equal (trim-ws (at r 1)) "0")
          (fx>= pk 0)
          (fx>= tpk 4000000)
          (fx> tpk pk)
@@ -143,57 +178,62 @@
 (def- run-scratch-check ((bin str) (tries i64)) -> bool (!fs-ro !fs !exec !try)
   (if (fx<= tries 0)
     nil
-    (let* ((r (sh/exec-env (list (cons "ALIEN_GC_STATS" "1") (cons "ALIEN_POOL_MAX_WORKERS" "2"))
-                           (list bin "--gc-size" "2097152" "--call" "scratch-two") ""))
+    (let* ((r (sys-exec (list "/usr/bin/env" "ALIEN_GC_STATS=1" "ALIEN_POOL_MAX_WORKERS=2"
+                              bin "--gc-size" "2097152" "--call" "scratch-two") ""))
            (err (at r 2))
            (tpk (gc-stat-val err "TRUE_PEAK_LIVE"))
            (plos (gc-stat-val err "PEAK_LOS")))
       (cond
-        ((or (not (fx= (at r 0) 0)) (not (equal (s/trim (at r 1)) "0"))) nil)
+        ((or (not (fx= (at r 0) 0)) (not (equal (trim-ws (at r 1)) "0"))) nil)
         ((fx>= tpk 3200000) nil)
         ((and (fx>= plos 1048576) (fx>= tpk 2500000)) t)
         (t (run-scratch-check bin (fx- tries 1)))))))
 
 ;; Compiles and runs the probe under ALIEN_GC_STATS=1 on x86-64 (and AArch64 under qemu-aarch64 when available).
 (def main () -> (list bool) (!fs-ro !fs !exec !try)
-  (let* ((td (sh/mktemp-dir "alien-true-peak-gc-"))
+  (let* ((tmpbase (get-tmpdir))
+         (mk (sys-exec (list "mktemp" "-d" (cat tmpbase "/alien-true-peak-gc-XXXXXXXX")) ""))
+         (td (if (fx= (car mk) 0) (trim-ws (nth 1 mk)) (error "mktemp failed")))
          (src (cat td "/probe.aln"))
          (bin (cat td "/probe.elf"))
          (a64 (cat td "/probe.a64.elf"))
-         (_w (sh/write-atomic src (probe-src) nil))
-         (alien (if (sh/exec-p "build/alien") "build/alien" "../build/alien"))
-         (cb (sh/exec-cmd (list alien "--file" src "-O2" "--target" "x86-64-linux" "--out-elf" bin) ""))
-         (ca (sh/exec-cmd (list alien "--file" src "-O2" "--target" "aarch64-linux" "--out-elf" a64) ""))
+         (_w (write-file src (probe-src)))
+         (alien (if (sys-stat "build/alien") "build/alien" "../build/alien"))
+         (cb (sys-exec (list alien "--file" src "-O2" "--target" "x86-64-linux" "--out-elf" bin) ""))
+         (ca (sys-exec (list alien "--file" src "-O2" "--target" "aarch64-linux" "--out-elf" a64) ""))
          (rb (if (fx= (at cb 0) 0)
-               (sh/exec-env (list (cons "ALIEN_GC_STATS" "1")) (list bin "--gc-size" "2097152" "--call" "main") "")
-               (vec 1 "" (cat "compile failed: " (at cb 2)))))
+               (sys-exec (list "/usr/bin/env" "ALIEN_GC_STATS=1" bin "--gc-size" "2097152" "--call" "main") "")
+               (list 1 "" (cat "compile failed: " (at cb 2)))))
          (rb64k (if (fx= (at cb 0) 0)
-                  (sh/exec-env (list (cons "ALIEN_GC_STATS" "1")) (list bin "--gc-size" "65536" "--call" "post-gc-arena") "")
-                  (vec 1 "" "skip")))
+                  (sys-exec (list "/usr/bin/env" "ALIEN_GC_STATS=1" bin "--gc-size" "65536" "--call" "post-gc-arena") "")
+                  (list 1 "" "skip")))
          (rbunw (if (fx= (at cb 0) 0)
-                  (sh/exec-env (list (cons "ALIEN_GC_STATS" "1")) (list bin "--gc-size" "4194304" "--call" "unwind-arena") "")
-                  (vec 1 "" "skip")))
+                  (sys-exec (list "/usr/bin/env" "ALIEN_GC_STATS=1" bin "--gc-size" "4194304" "--call" "unwind-arena") "")
+                  (list 1 "" "skip")))
          (rbnst (if (fx= (at cb 0) 0)
-                  (sh/exec-env (list (cons "ALIEN_GC_STATS" "1")) (list bin "--gc-size" "4194304" "--call" "nested-arena") "")
-                  (vec 1 "" "skip")))
+                  (sys-exec (list "/usr/bin/env" "ALIEN_GC_STATS=1" bin "--gc-size" "4194304" "--call" "nested-arena") "")
+                  (list 1 "" "skip")))
          (scr-ok (if (fx= (at cb 0) 0) (run-scratch-check bin 8) nil))
-         (qa (sh/which "qemu-aarch64"))
+         (qa (which-bin "qemu-aarch64"))
          (ra (if (and (fx= (at ca 0) 0) (stringp qa))
-               (sh/exec-env (list (cons "ALIEN_GC_STATS" "1")) (list qa a64 "--gc-size" "2097152" "--call" "main") "")
+               (sys-exec (list "/usr/bin/env" "ALIEN_GC_STATS=1" qa a64 "--gc-size" "2097152" "--call" "main") "")
                nil))
-         (_rm (sh/rm-rf td)))
+         (_u1 (sys-unlink src))
+         (_u2 (sys-unlink bin))
+         (_u3 (sys-unlink a64))
+         (_rm (sys-exec (list "rmdir" "--" td) "")))
     (list (fx= (at cb 0) 0)
           (check-run-ok rb "PEAK_LIVE")
           (and (fx= (at rb64k 0) 0)
-               (equal (s/trim (at rb64k 1)) "0")
+               (equal (trim-ws (at rb64k 1)) "0")
                (fx> (gc-stat-val (at rb64k 2) "GC_COLLECTIONS") 0)
                (fx>= (gc-stat-val (at rb64k 2) "ARENA_PEAK") 150000)
                (fx= (at rbunw 0) 0)
-               (equal (s/trim (at rbunw 1)) "0")
+               (equal (trim-ws (at rbunw 1)) "0")
                (fx= (gc-stat-val (at rbunw 2) "GC_COLLECTIONS") 0)
                (fx>= (gc-stat-val (at rbunw 2) "ARENA_PEAK") 131072)
                (fx= (at rbnst 0) 0)
-               (equal (s/trim (at rbnst 1)) "0")
+               (equal (trim-ws (at rbnst 1)) "0")
                (fx= (gc-stat-val (at rbnst 2) "GC_COLLECTIONS") 0)
                (fx>= (gc-stat-val (at rbnst 2) "ARENA_PEAK") 196608)
                scr-ok)
