@@ -34,20 +34,13 @@
     (t (car x))))
 
 ;; Whether a symbol name is a keyword (`:super`).
-(def xa-mod-kw-name-p (s)
-  (and (> (len s) 1) (equal (sub s 0 1) ":")))
+(def xa-mod-kw-name-p (s) (and (> (len s) 1) (equal (sub s 0 1) ":")))
 
 ;; Tail of `x` after `n` elements, or nil when the structure runs out (improper lists included).
-(def xa-list-tail-safe (x n)
-  (cond
-    ((null (pairp x)) nil)
-    ((<= n 0) x)
-    (t (xa-list-tail-safe (cdr x) (- n 1)))))
+(def xa-list-tail-safe (x n) (cond ((null (pairp x)) nil) ((<= n 0) x) (t (xa-list-tail-safe (cdr x) (- n 1)))))
 
 ;; Element `n` of `x`, or nil when `x` is shorter or improper.
-(def xa-list-nth-safe (x n)
-  (let ((tl (xa-list-tail-safe x n)))
-    (if (pairp tl) (car tl) nil)))
+(def xa-list-nth-safe (x n) (let ((tl (xa-list-tail-safe x n))) (if (pairp tl) (car tl) nil)))
 
 ;; Adds the lowercase names a `let`-style binding list binds to `bnd`, typed binders `((name T) init)` included.
 (def xa-mod-uses-bind-names (bs bnd)
@@ -66,8 +59,7 @@
         (t nil)))))
 
 ;; Adds one binder name to `bnd`.
-(def xa-mod-uses-bind-one (nm bnd)
-  (if (null nm) bnd (xa-avl-put (string-downcase (str nm)) t bnd)))
+(def xa-mod-uses-bind-one (nm bnd) (if (null nm) bnd (xa-avl-put (string-downcase (str nm)) t bnd)))
 
 ;; Adds every lowercase symbol of a parameter list to `bnd`.
 (def xa-mod-uses-pat-names (stk bnd)
@@ -92,8 +84,7 @@
            (if (null ks)
              (xa-mod-pat-rec-fields (cdr fs) stk bnd)
              (let ((nm (string-downcase (sub ks 1 (len ks)))))
-               (xa-mod-pat-rec-fields (cdr fs) stk
-                 (if (xa-str-in nm "_" "nil" "t") bnd (xa-avl-put nm t bnd)))))))
+               (xa-mod-pat-rec-fields (cdr fs) stk (if (xa-str-in nm "_" "nil" "t") bnd (xa-avl-put nm t bnd)))))))
         ((equal n 2) (xa-mod-pat-rec-fields (cdr fs) (cons (nth 1 it) stk) bnd))
         ((or (equal n 3) (equal n 4)) (xa-mod-pat-rec-fields (cdr fs) (cons (nth 2 it) stk) bnd))
         (t (xa-mod-pat-rec-fields (cdr fs) stk bnd))))))
@@ -129,9 +120,7 @@
 
 ;; Pushes each element of `xs` onto the call-head work stack under binder set `bnd`.
 (def xa-mod-uses-push (xs bnd stk)
-  (if (null (pairp xs))
-    stk
-    (xa-mod-uses-push (cdr xs) bnd (cons (cons (car xs) bnd) stk))))
+  (if (null (pairp xs)) stk (xa-mod-uses-push (cdr xs) bnd (cons (cons (car xs) bnd) stk))))
 
 ;; Pushes each clause body of a `match` / `recv-match` (`patp`: under the pattern's variables, with `(:after ms)`
 ;; timeouts when `isrecv` and record defaults scanned under outer `bnd`) or of a `case` (keys are data).
@@ -191,8 +180,7 @@
         ((xa-str-in hn "quote" "__xa_vec_lit") (xa-mod-uses-loop rem acc))
         ((equal hn "quasiquote")
          (xa-mod-uses-loop (xa-nt-gref-push-pol (xa-chk-push-qq-unq-raw (list (cons (xa-list-nth-safe x 1) 0)) nil) bnd rem) acc))
-        ((xa-str-in hn "let" "let*" "par-let")
-         (xa-mod-uses-loop (xa-mod-uses-let x hn bnd rem) acc))
+        ((xa-str-in hn "let" "let*" "par-let") (xa-mod-uses-loop (xa-mod-uses-let x hn bnd rem) acc))
         ((xa-str-in hn "lambda" "bind" "mv-let")
          (xa-mod-uses-loop
            (xa-nt-gref-push-pol (xa-list-tail-safe x (if (equal hn "lambda") 2 3))
@@ -203,12 +191,9 @@
          (xa-mod-uses-loop
            (xa-mod-uses-clauses (xa-list-tail-safe x 2) bnd t nil (xa-mod-uses-push (list (xa-list-nth-safe x 1)) bnd rem))
            acc))
-        ((equal hn "recv-match")
-         (xa-mod-uses-loop (xa-mod-uses-clauses (xa-list-tail-safe x 1) bnd t t rem) acc))
-        ((xa-str-in hn "if-some" "when-some")
-         (xa-mod-uses-loop (xa-mod-uses-some x hn bnd rem) acc))
-        ((xa-str-in hn "if-match" "when-match")
-         (xa-mod-uses-loop (xa-mod-uses-ifmatch x hn bnd rem) acc))
+        ((equal hn "recv-match") (xa-mod-uses-loop (xa-mod-uses-clauses (xa-list-tail-safe x 1) bnd t t rem) acc))
+        ((xa-str-in hn "if-some" "when-some") (xa-mod-uses-loop (xa-mod-uses-some x hn bnd rem) acc))
+        ((xa-str-in hn "if-match" "when-match") (xa-mod-uses-loop (xa-mod-uses-ifmatch x hn bnd rem) acc))
         ((equal hn "case")
          (xa-mod-uses-loop
            (xa-mod-uses-clauses (xa-list-tail-safe x 2) bnd nil nil (xa-mod-uses-push (list (xa-list-nth-safe x 1)) bnd rem))
@@ -268,8 +253,7 @@
     (t nil)))
 
 ;; Whether a symbol name starts with `!`.
-(def xa-mod-bang-name-p (s)
-  (and (> (len s) 1) (equal (sub s 0 1) "!")))
+(def xa-mod-bang-name-p (s) (and (> (len s) 1) (equal (sub s 0 1) "!")))
 
 ;; Call heads of one module-body form: a definition's body under its parameter names, an impl block's methods, or a
 ;; top-level expression. A `defmacro` body is walked raw (every symbol of a template can become a call head), and
@@ -278,8 +262,7 @@
   (let ((hn (xa-mpat-hn f)))
     (cond
       ((xa-str-in hn "import" "export" "type") acc)
-      ((xa-str-in hn "struct" "defstruct")
-       (xa-mod-uses-loop (xa-mod-uses-specs (xa-list-tail-safe f 2) nil nil) acc))
+      ((xa-str-in hn "struct" "defstruct") (xa-mod-uses-loop (xa-mod-uses-specs (xa-list-tail-safe f 2) nil nil) acc))
       ((equal hn "data") (xa-mod-uses-loop (xa-mod-uses-variant-specs (xa-list-tail-safe f 2) nil) acc))
       ((equal hn "trait") (xa-mod-trait-uses (xa-list-tail-safe f 2) acc))
       ((and (equal hn "defmacro") (pairp (cdr f))) (xa-mpm-sym-set-loop (list (xa-list-tail-safe f 2)) acc))
@@ -318,15 +301,11 @@
 
 ;; Call heads of an impl block's method definitions.
 (def xa-mod-impl-uses (ms acc)
-  (if (null (pairp ms))
-    acc
-    (xa-mod-impl-uses (cdr ms) (if (pairp (car ms)) (xa-mod-form-uses (car ms) acc) acc))))
+  (if (null (pairp ms)) acc (xa-mod-impl-uses (cdr ms) (if (pairp (car ms)) (xa-mod-form-uses (car ms) acc) acc))))
 
 ;; Call heads of a whole module body.
 (def xa-mod-body-uses (body acc)
-  (if (null (pairp body))
-    acc
-    (xa-mod-body-uses (cdr body) (xa-mod-form-uses (car body) acc))))
+  (if (null (pairp body)) acc (xa-mod-body-uses (cdr body) (xa-mod-form-uses (car body) acc))))
 
 ;; Adds each name of `ks` the module body calls to `acc` as `name -> "<what> in module <mname>"`, skipping the
 ;; methods of its own traits (`own`), which shadow a top-level trait's method of the same name by design; `pfx` is
@@ -436,10 +415,8 @@
       (cond
         ((not (null mod-metas))
          (list '__xa_mod_priv_meta pm (list 'quote aliases) (list 'quote (xa-xao-mod-metas-to-entries mod-metas nil))))
-        ((null aliases)
-         (list '__xa_mod_priv_meta pm))
-        (t
-         (list '__xa_mod_priv_meta pm (list 'quote aliases)))))))
+        ((null aliases) (list '__xa_mod_priv_meta pm))
+        (t (list '__xa_mod_priv_meta pm (list 'quote aliases)))))))
 
 ;; `((name . owner) ...)` of a privacy map, in canonical key order.
 (def xa-mod-priv-alist (ks privmap acc)
@@ -456,14 +433,10 @@
 
 ;; Decode authenticated XME records into `(list forms privmap mod-metas)` with shared vector identity restored.
 (def xa-mod-xao-xme-meta (forms)
-  (if (null (xa-mod-has-privmeta-p forms))
-    (list forms nil nil)
-    (xa-mod-xao-privmeta-loop forms nil nil nil nil)))
+  (if (null (xa-mod-has-privmeta-p forms)) (list forms nil nil) (xa-mod-xao-privmeta-loop forms nil nil nil nil)))
 
 ;; Decode the authenticated XME records, returning `(forms . privmap)` with shared vector identity restored.
-(def xa-mod-xao-privmeta (forms)
-  (let ((r (xa-mod-xao-xme-meta forms)))
-    (cons (nth 0 r) (nth 1 r))))
+(def xa-mod-xao-privmeta (forms) (let ((r (xa-mod-xao-xme-meta forms))) (cons (nth 0 r) (nth 1 r))))
 
 ;; Separate metadata from code before restoring aliases; ordinary compiler entry points reject the record.
 (def xa-mod-xao-privmeta-loop (forms pm aliases mods acc)
@@ -573,13 +546,10 @@
 
 ;; `(import <mod> :only ())` for each module of `mods`: canonical qualified access with no unqualified binding.
 (def xa-mpp-imports (mods acc)
-  (if (null mods)
-    (reverse acc)
-    (xa-mpp-imports (cdr mods) (cons (list 'import (nth 1 (car mods)) ':only nil) acc))))
+  (if (null mods) (reverse acc) (xa-mpp-imports (cdr mods) (cons (list 'import (nth 1 (car mods)) ':only nil) acc))))
 
 ;; `xs` without its first `n` elements.
-(def xa-mpp-drop (xs n)
-  (if (or (<= n 0) (null (pairp xs))) xs (xa-mpp-drop (cdr xs) (- n 1))))
+(def xa-mpp-drop (xs n) (if (or (<= n 0) (null (pairp xs))) xs (xa-mpp-drop (cdr xs) (- n 1))))
 
 ;; Module-preserving source of `forms0` equal (up to gensym numbering) to its flattened reference expansion `ref`, or
 ;; nil: the leading modules stay `(module ...)` forms (own macros expanded inside, as in Tier 1), the rest comes from
@@ -632,18 +602,14 @@
     (t
      (let* ((m (car metas))
             (nm (if (and (pairp m) (pairp (cdr m)) (stringp (nth 1 m))) (string-downcase (nth 1 m)) nil))
-            (keep (or (null nm)
-                      (null (xa-mod-priv-hit nm privmap))
-                      (not (null (xa-sb-has-p nm sig-types))))))
+            (keep (or (null nm) (null (xa-mod-priv-hit nm privmap)) (not (null (xa-sb-has-p nm sig-types))))))
        (xa-xif-pub-trait-metas (cdr metas) privmap sig-types (if keep (cons m acc) acc))))))
 
 ;; Print the canonical macro expansion for tooling, preserving module structure when possible.
-(def xa-expand-program-source (forms0) (!try !jit)
-  (xa-expand-program-source-mode forms0 nil))
+(def xa-expand-program-source (forms0) (!try !jit) (xa-expand-program-source-mode forms0 nil))
 
 ;; Return only the nocache marker when the expansion cannot be safely read back for compilation.
-(def xa-expand-program-source-cacheable (forms0) (!try !jit)
-  (xa-expand-program-source-mode forms0 t))
+(def xa-expand-program-source-cacheable (forms0) (!try !jit) (xa-expand-program-source-mode forms0 t))
 
 ;; Share the source printer, but let tooling request text even when flattening loses privacy or vector identity.
 (def xa-expand-program-source-mode (forms0 cacheable) (!try !jit)
@@ -672,9 +638,7 @@
 
 ;; The set of modules that own a private name.
 (def xa-mod-priv-owners (ks privmap acc)
-  (if (null ks)
-    acc
-    (xa-mod-priv-owners (cdr ks) privmap (xa-avl-put (cdr (xa-avl-get (car ks) privmap)) t acc))))
+  (if (null ks) acc (xa-mod-priv-owners (cdr ks) privmap (xa-avl-put (cdr (xa-avl-get (car ks) privmap)) t acc))))
 
 ;; Whether any flattened declaration belongs to a module of `owners`.
 (def xa-mod-flat-decl-p (forms owners)
@@ -726,8 +690,7 @@
           (cons (xa-mod-enforce-privs ex) (if (null pm) spm pm)))))))
 
 ;; Shares the frontend with standalone builds while keeping XIF type names visible during module flattening.
-(def xa-expand-program-if (forms0 ifm) !jit
-  (car (xa-expand-program-pm forms0 ifm)))
+(def xa-expand-program-if (forms0 ifm) !jit (car (xa-expand-program-pm forms0 ifm)))
 
 ;; Rejects a top-level `(trait (Name ...) ...)` that a macro wave produced (or a module macro left in a `__xa_mod_top`
 ;; wrapper) whose name an unqualified top-level import binds, exactly as module flattening rejects a written one.
@@ -776,21 +739,17 @@
     (xa-xao-iface-core forms0 ifm (xa-xif-pick-dbase-pins items nil) (null ifm) t)))
 
 ;; The `.xme` variant of `xa-xao-iface`: reads the privacy record of an authenticated macro expansion.
-(def xa-xao-iface-xme (forms0) (!jit !try)
-  (xa-xao-iface-core forms0 nil nil t t))
+(def xa-xao-iface-xme (forms0) (!jit !try) (xa-xao-iface-core forms0 nil nil t t))
 
 ;; Expanded source contains every vector in print order, plus a sparse list of `(use prior)` aliases for source
 ;; objects seen twice. Do not intern equal contents: they only select a bounded identity-lookup bucket.
-(def xa-xme-vec-aliases (forms)
-  (xa-xme-alias-scan (list forms) (map) 0 nil))
+(def xa-xme-vec-aliases (forms) (xa-xme-alias-scan (list forms) (map) 0 nil))
 
 ;; Match the source printer's raw and normalized vector forms, including quoted and nested data.
-(def xa-xme-vec-p (x)
-  (or (vecp x) (xa-fmt-src-is-veclit-p x)))
+(def xa-xme-vec-p (x) (or (vecp x) (xa-fmt-src-is-veclit-p x)))
 
 ;; Return the vector's elements in source order regardless of its representation.
-(def xa-xme-vec-elems (x)
-  (if (vecp x) (xa-be-wasm-caps-push-vec x (fx- (vec-len x) 1) nil) (cdr x)))
+(def xa-xme-vec-elems (x) (if (vecp x) (xa-be-wasm-caps-push-vec x (fx- (vec-len x) 1) nil) (cdr x)))
 
 ;; Search only as far as AIR's identity bucket window, keeping the cost bounded even for identical contents.
 (def xa-xme-alias-find (entries x fuel)
@@ -821,9 +780,8 @@
   (if (null aliases)
     idx
     (let ((a (if (pairp aliases) (car aliases) nil)))
-      (if (and (pairp a) (pairp (cdr a)) (null (cdr (cdr a)))
-               (numberp (car a)) (not (f64p (car a))) (numberp (nth 1 a)) (not (f64p (nth 1 a)))
-               (> (car a) prev) (>= (nth 1 a) 0) (< (nth 1 a) (car a)))
+      (if (and (pairp a) (pairp (cdr a)) (null (cdr (cdr a))) (numberp (car a)) (not (f64p (car a)))
+               (numberp (nth 1 a)) (not (f64p (nth 1 a))) (> (car a) prev) (>= (nth 1 a) 0) (< (nth 1 a) (car a)))
         (let ((prior (nth 1 a)))
           (xa-xme-alias-index (cdr aliases) (put (put idx prior prior) (car a) prior) (car a)))
         (error "Malformed XME vector identity metadata")))))
@@ -832,8 +790,7 @@
 (def xa-xme-restore-aliases (forms aliases)
   (if (null aliases)
     forms
-    (xa-xme-restore-loop (list (cons 0 (xa-norm-vec-lits forms))) nil 0
-      (xa-xme-alias-index aliases (map) -1) (map))))
+    (xa-xme-restore-loop (list (cons 0 (xa-norm-vec-lits forms))) nil 0 (xa-xme-alias-index aliases (map) -1) (map))))
 
 ;; Rebuild just the paths to aliases, retaining the first vector object for each referenced ordinal.
 (def xa-xme-restore-loop (stk vals i pending saved)
@@ -891,8 +848,7 @@
     (t (xa-esq-find (cdr ents) d (fx- lim 1)))))
 
 ;; Count the pairs on `x`'s spine (improper tails allowed) for large-vector bucket keys.
-(def xa-esq-plen (x n)
-  (if (pairp x) (xa-esq-plen (cdr x) (fx+ n 1)) n))
+(def xa-esq-plen (x n) (if (pairp x) (xa-esq-plen (cdr x) (fx+ n 1)) n))
 
 ;; Bucket key for a vector datum: compact printed text when <=128 nodes, else element count or spine length.
 (def xa-esq-key (d)
@@ -918,16 +874,14 @@
     (let ((x (car stk))
           (rest (cdr stk)))
       (cond
-        ((vecp x)
-         (let ((s1 (xa-esq-note x seen))) (if (null s1) t (xa-esq-loop rest s1))))
+        ((vecp x) (let ((s1 (xa-esq-note x seen))) (if (null s1) t (xa-esq-loop rest s1))))
         ((not (pairp x)) (xa-esq-loop rest seen))
         ((and (symbolp (car x)) (equal (symbol-to-string (car x)) "quote") (pairp (cdr x)))
          (let ((d (car (cdr x))))
            (if (xa-esq-vec-p d)
              (let ((s1 (xa-esq-note d seen))) (if (null s1) t (xa-esq-loop rest s1)))
              (xa-esq-loop rest seen))))
-        ((xa-esq-vec-p x)
-         (let ((s1 (xa-esq-note x seen))) (if (null s1) t (xa-esq-loop rest s1))))
+        ((xa-esq-vec-p x) (let ((s1 (xa-esq-note x seen))) (if (null s1) t (xa-esq-loop rest s1))))
         (t (xa-esq-loop (cons (car x) (cons (cdr x) rest)) seen))))))
 
 ;; Enforces module privacy on `(__xa_uniq kind expr (quote T))`, checking the type quote only when `chk-types-p` is set.
@@ -954,8 +908,7 @@
 (def- xa-obj-fs-only-const-p (insts i n)
   (cond
     ((fx>= i n) t)
-    ((equal (str (xa-air-inst-op (vec-ref insts i))) "h.const")
-     (xa-obj-fs-only-const-p insts (fx+ i 1) n))
+    ((equal (str (xa-air-inst-op (vec-ref insts i))) "h.const") (xa-obj-fs-only-const-p insts (fx+ i 1) n))
     (t nil)))
 
 ;; True when `fn` (optional module init top-fn) is trivial: 1 block with only `h.const` and `ret`.
@@ -985,12 +938,10 @@
 
 ;; Shared static data IR (`8 B` single atomic guard word + `rt_val_t` + 3 NUL-terminated error strings).
 (def- xa-obj-fs-data-x64 ()
-  (list
-    (list 50) (list 0 "rt_lib_fs_guard") (list 46 1)
-    (list 0 "rt_val_t") (list 46 11)
-    (list 0 "rt_fs_msg_uninit") (list 48 "alien: library not initialized") (list 49 1) (list 50)
-    (list 0 "rt_fs_msg_ovf") (list 48 "alien: integer argument out of fixnum range") (list 49 1) (list 50)
-    (list 0 "rt_fs_msg_shut") (list 48 "alien: library already shut down") (list 49 1) (list 50)))
+  (list (list 50) (list 0 "rt_lib_fs_guard") (list 46 1) (list 0 "rt_val_t") (list 46 11) (list 0 "rt_fs_msg_uninit")
+    (list 48 "alien: library not initialized") (list 49 1) (list 50) (list 0 "rt_fs_msg_ovf")
+    (list 48 "alien: integer argument out of fixnum range") (list 49 1) (list 50) (list 0 "rt_fs_msg_shut")
+    (list 48 "alien: library already shut down") (list 49 1) (list 50)))
 
 ;; Emit x86-64 freestanding error return sequence for return type `ret-ty` and sentinel `on-err`.
 (def- xa-obj-fs-x64-ret-err (ret-ty on-err acc)
@@ -1117,8 +1068,7 @@
                   (put vis lbl (if rfx 'fix t)))))))))))
 
 (def- xa-obj-fs-call-sig-ok-p (params ret-ty)
-  (and (xa-be-x64-leaf-sig-ok-td-p params ret-ty nil 0 0)
-       (not (xa-be-leaf-has-f64-p params))
+  (and (xa-be-x64-leaf-sig-ok-td-p params ret-ty nil 0 0) (not (xa-be-leaf-has-f64-p params))
        (or (equal ret-ty "i64") (equal ret-ty "int") (equal ret-ty "bool") (equal ret-ty "void"))))
 
 ;; Positive opcode allowlist for x86-64 freestanding helper MIR (no indexed heap loads/stores `40..45/190`, no XMM `220`, no `%gs:`, no syscall, no indirect call/jmp).
@@ -1129,14 +1079,12 @@
       69 76 77 78 137 138 139 140 141 142 143 144 145 148 163 183 189 191 207 261 263 266 267 279 280 281 282 283 284 285 286 287 288) t)
     (otherwise nil)))
 
-(def- xa-obj-fs-x64-csave-p (r)
-  (and (numberp r) (or (fx= r 3) (fx= r 5) (and (fx>= r 12) (fx<= r 15)))))
+(def- xa-obj-fs-x64-csave-p (r) (and (numberp r) (or (fx= r 3) (fx= r 5) (and (fx>= r 12) (fx<= r 15)))))
 
 (def- xa-obj-fs-x64-local-defs (xs m)
   (if (null xs) m
     (let ((ins (car xs)))
-      (xa-obj-fs-x64-local-defs (cdr xs)
-        (if (and (pairp ins) (equal (car ins) 0)) (put m (nth 1 ins) t) m)))))
+      (xa-obj-fs-x64-local-defs (cdr xs) (if (and (pairp ins) (equal (car ins) 0)) (put m (nth 1 ins) t) m)))))
 
 ;; Split control-transfer vs data targets on x86-64 (prevents jumping to `rt_val_t` or loading code labels).
 (def- xa-obj-fs-x64-ctl-target (ins)
@@ -1154,14 +1102,12 @@
 (def- xa-obj-fs-x64-dst-reg (ins)
   (let ((op (if (pairp ins) (car ins) -1)))
     (cond
-      ((or (fx= op 1) (fx= op 2) (fx= op 4) (fx= op 11) (fx= op 12) (fx= op 14)
-           (fx= op 15) (fx= op 16) (fx= op 23) (fx= op 24) (fx= op 25) (fx= op 26)
-           (fx= op 27) (fx= op 29) (fx= op 30) (fx= op 31) (fx= op 32) (fx= op 33)
-           (fx= op 34) (fx= op 35) (fx= op 36) (fx= op 37) (fx= op 38) (fx= op 56)
-           (fx= op 57) (fx= op 58) (fx= op 61) (fx= op 62) (fx= op 63) (fx= op 64)
-           (fx= op 67) (fx= op 69) (fx= op 77) (fx= op 78) (fx= op 137) (fx= op 138)
-           (fx= op 139) (fx= op 141) (fx= op 143) (fx= op 148) (fx= op 163)
-           (fx= op 183) (fx= op 189) (fx= op 207) (fx= op 261) (fx= op 266) (and (fx>= op 279) (fx<= op 288)))
+      ((or (fx= op 1) (fx= op 2) (fx= op 4) (fx= op 11) (fx= op 12) (fx= op 14) (fx= op 15) (fx= op 16) (fx= op 23)
+           (fx= op 24) (fx= op 25) (fx= op 26) (fx= op 27) (fx= op 29) (fx= op 30) (fx= op 31) (fx= op 32) (fx= op 33)
+           (fx= op 34) (fx= op 35) (fx= op 36) (fx= op 37) (fx= op 38) (fx= op 56) (fx= op 57) (fx= op 58) (fx= op 61)
+           (fx= op 62) (fx= op 63) (fx= op 64) (fx= op 67) (fx= op 69) (fx= op 77) (fx= op 78) (fx= op 137)
+           (fx= op 138) (fx= op 139) (fx= op 141) (fx= op 143) (fx= op 148) (fx= op 163) (fx= op 183) (fx= op 189)
+           (fx= op 207) (fx= op 261) (fx= op 266) (and (fx>= op 279) (fx<= op 288)))
        (nth 1 ins))
       ((or (fx= op 76) (fx= op 140) (fx= op 145)) (nth 2 ins))
       (t -1))))
@@ -1181,16 +1127,14 @@
            (cons push-off s-offs) (fx- push-off 8) nil (fx+ foff 8)))
         ((and (fx= op 12) (equal (nth 1 ins) 4) (numberp (nth 2 ins)) (fx> (nth 2 ins) 0))
          (xa-obj-fs-x64-parse-prol-saves (cdr xs) slot-m s-offs push-off t (fx+ foff (nth 2 ins))))
-        ((and (fx= op 3) (equal (nth 1 ins) 5) (xa-obj-fs-x64-csave-p (nth 3 ins))
-              (numberp (nth 2 ins)) (fx<= (nth 2 ins) -8)
-              (not (xa-obj-fs-off-hits-slot-p (nth 2 ins) s-offs)))
+        ((and (fx= op 3) (equal (nth 1 ins) 5) (xa-obj-fs-x64-csave-p (nth 3 ins)) (numberp (nth 2 ins))
+              (fx<= (nth 2 ins) -8) (not (xa-obj-fs-off-hits-slot-p (nth 2 ins) s-offs)))
          (xa-obj-fs-x64-parse-prol-saves (cdr xs) (put slot-m (nth 3 ins) (nth 2 ins))
            (cons (nth 2 ins) s-offs) push-off sub-seen foff))
         (t (list slot-m s-offs xs foff))))))
 
 (def- xa-obj-fs-x64-parse-prol (fr)
-  (if (and (pairp fr) (pairp (cdr fr))
-           (equal (car fr) (list 18 5)) (equal (nth 1 fr) (list 1 5 4)))
+  (if (and (pairp fr) (pairp (cdr fr)) (equal (car fr) (list 18 5)) (equal (nth 1 fr) (list 1 5 4)))
     (xa-obj-fs-x64-parse-prol-saves (cdr (cdr fr)) (map) nil -8 nil 0)
     nil))
 
@@ -1224,9 +1168,7 @@
     (let* ((ins (car xs)) (op (if (pairp ins) (car ins) nil))
            (term-p (if is-a64 (or (eq op 'ret) (eq op 'b))
                      (and (numberp op) (or (fx= op 21) (fx= op 7) (fx= op 8))))))
-      (if term-p
-        (reverse (cons ins acc))
-        (xa-obj-fs-trim-block (cdr xs) is-a64 (cons ins acc))))))
+      (if term-p (reverse (cons ins acc)) (xa-obj-fs-trim-block (cdr xs) is-a64 (cons ins acc))))))
 
 ;; Re-emit ONLY CFG-audited reachable blocks (trimmed at their audited terminator) in layout order.
 (def- xa-obj-fs-keep-seen-blks (blks seen is-a64 acc)
@@ -1265,13 +1207,11 @@
                (eff-off (if (and is-store (eq st 'framed) (numberp (nth 2 ins)))
                           (cond
                             ((equal (nth 1 ins) 5) (nth 2 ins))
-                            ((and (equal (nth 1 ins) 4) (fx> foff 0) (fx>= (nth 2 ins) 0))
-                             (fx- (nth 2 ins) foff))
+                            ((and (equal (nth 1 ins) 4) (fx> foff 0) (fx>= (nth 2 ins) 0)) (fx- (nth 2 ins) foff))
                             (t nil))
                           nil))
                (bad-store (and is-store
-                               (or (null eff-off) (fx> eff-off -8)
-                                   (xa-obj-fs-off-hits-slot-p eff-off s-offs))))
+                               (or (null eff-off) (fx> eff-off -8) (xa-obj-fs-off-hits-slot-p eff-off s-offs))))
                (is-epil-mov-rsp (and (eq st 'framed) (equal ins (list 1 4 5)) (pairp (cdr xs))
                                      (equal (car (cdr xs)) (list 19 5))))
                (is-epil-pop (and (eq st 'framed) (equal ins (list 19 5)) (pairp (cdr xs))
@@ -1356,8 +1296,7 @@
       (if (car ar) (cons t (xa-obj-fs-keep-seen-blks blks (cdr ar) nil nil)) ar))))
 
 ;; Public entry point for freestanding helper CFG/store audit tests on synthetic x86-64 MIR.
-(def xa-obj-fs-x64-audit-ir (ir)
-  (car (xa-obj-fs-x64-strip-fn ir (map))))
+(def xa-obj-fs-x64-audit-ir (ir) (car (xa-obj-fs-x64-strip-fn ir (map))))
 
 (def- xa-obj-fs-x64-ext-refs (insts def-m acc)
   (if (null insts)
@@ -1366,23 +1305,19 @@
            (c (xa-obj-fs-x64-ctl-target ins))
            (d (xa-obj-fs-x64-data-target ins))
            (lbl (if (stringp c) c d)))
-      (xa-obj-fs-x64-ext-refs (cdr insts) def-m
-        (if (and (stringp lbl) (null (get def-m lbl))) (cons lbl acc) acc)))))
+      (xa-obj-fs-x64-ext-refs (cdr insts) def-m (if (and (stringp lbl) (null (get def-m lbl))) (cons lbl acc) acc)))))
 
 ;; Drop trailing `(141 0)` (`movzbl %al, %eax`) before `(21)` (`ret`) in a straight-line body when `%rax` is already 0 on entry
 ;; and untouched before `(140 cc 0)` (proven by `nn-fast-p` + `nnz-p` where every edge to `l-tag` has `%rax == 0`).
 (def- xa-obj-fs-x64-drop-rax0-zext (xs acc)
   (cond
     ((null xs) nil)
-    ((and (fx= (car (car xs)) 140) (fx= (nth 2 (car xs)) 0)
-          (pairp (cdr xs)) (equal (cadr xs) '(141 0))
+    ((and (fx= (car (car xs)) 140) (fx= (nth 2 (car xs)) 0) (pairp (cdr xs)) (equal (cadr xs) '(141 0))
           (pairp (cddr xs)) (equal (car (cddr xs)) '(21)) (null (cdr (cddr xs))))
      (reverse (cons '(21) (cons (car xs) acc))))
     ((let ((op (car (car xs)))) (or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 9) (fx= op 21))) nil)
     (t (let ((m (xa-be-x64-ccw-ins-gpr-mask (car xs))))
-         (if (and (fx>= m 0) (fx= (fxand m 1) 0))
-           (xa-obj-fs-x64-drop-rax0-zext (cdr xs) (cons (car xs) acc))
-           nil)))))
+         (if (and (fx>= m 0) (fx= (fxand m 1) 0)) (xa-obj-fs-x64-drop-rax0-zext (cdr xs) (cons (car xs) acc)) nil)))))
 
 ;; Reuse entry-proven `%r11 == 0` in straight-line freestanding leaf body: replace `(163 u u)` + `(76 cc d u)` with `(76 cc d 11)`
 ;; when `r11` is otherwise unused and `u` is only read by `(76 cc d u)`. Returns rewritten body or original `body`.
@@ -1406,9 +1341,8 @@
 (def- xa-obj-fs-x64-reuse-r11-zero (xs pre)
   (cond
     ((null xs) nil)
-    ((and (fx= (car (car xs)) 163) (fx= (nth 1 (car xs)) (nth 2 (car xs)))
-          (not (fx= (nth 1 (car xs)) 0)) (not (fx= (nth 1 (car xs)) 11))
-          (xa-obj-fs-x64-r11-ok-p (cdr xs) (nth 1 (car xs))))
+    ((and (fx= (car (car xs)) 163) (fx= (nth 1 (car xs)) (nth 2 (car xs))) (not (fx= (nth 1 (car xs)) 0))
+          (not (fx= (nth 1 (car xs)) 11)) (xa-obj-fs-x64-r11-ok-p (cdr xs) (nth 1 (car xs))))
      (xa-rev-prepend pre (xa-obj-fs-x64-r11-rw (cdr xs) (nth 1 (car xs)) nil)))
     ((and (fx= (car (car xs)) 4) (not (fx= (nth 1 (car xs)) 11)))
      (xa-obj-fs-x64-reuse-r11-zero (cdr xs) (cons (car xs) pre)))
@@ -1461,15 +1395,11 @@
              (g0a (cons (list 16 11 "rt_lib_fs_guard") (cons (list 0 c-sym) (list (list 51)))))
              (g0 (if has64 g0a (cons (list 10 11 0) g0a)))
              (g1 (cons (list 5 "ne" l-slow)
-                   (if nn-fast-p
-                     (xa-be-x64-leaf-chk-nn-args params g0)
-                     (xa-be-x64-leaf-chk-args-td params nil g0))))
+                   (if nn-fast-p (xa-be-x64-leaf-chk-nn-args params g0) (xa-be-x64-leaf-chk-args-td params nil g0))))
              (g2 (if untag-p (cons (list 0 l-tag) g1) (xa-be-x64-leaf-tag-args-td params 0 0 0 nil (cons (list 0 l-tag) g1))))
              ;; Slow path validates args FIRST (zero transient 2->0->2 clear when an overflowing call enters at state 2!)
              (s0 (cons (list 27 11 11) (list (list 0 l-slow))))
-             (s1 (if has64
-                   (cons (list 5 "ne" l-ovf) (xa-be-x64-leaf-chk-args-td params nil s0))
-                   s0))
+             (s1 (if has64 (cons (list 5 "ne" l-ovf) (xa-be-x64-leaf-chk-args-td params nil s0)) s0))
              (s1b (if nn-fast-p
                     (->> s1 (cons (list 16 0 "rt_lib_fs_guard")) (cons (list 10 0 0)) (cons (list 5 "e" l-ok)))
                     s1))
@@ -1560,8 +1490,7 @@
   (let ((v (if (numberp on-err) on-err 0)))
     (cond
       ((equal ret-ty "void") (cons '(ret) acc))
-      ((or (equal ret-ty "f64") (equal ret-ty "f32"))
-       (cons '(ret) (cons '(fmov-dx 0 0) (cons '(movz 0 0 0) acc))))
+      ((or (equal ret-ty "f64") (equal ret-ty "f32")) (cons '(ret) (cons '(fmov-dx 0 0) (cons '(movz 0 0 0) acc))))
       (t (cons '(ret) (xa-be-a64-emit-imm64-onto 0 v acc))))))
 
 ;; Emit the 6 core AArch64 freestanding lifecycle exports using one linearizable 7-state atomic word (`rt_lib_fs_guard`).
@@ -1653,13 +1582,9 @@
       (otherwise nil))))
 
 (def- xa-obj-fs-a64-data-target (ins)
-  (if (not (pairp ins)) nil
-    (case (car ins)
-      ((adr-lbl adr-ldr-x adrp-ldr-lbl) (nth 2 ins))
-      (otherwise nil))))
+  (if (not (pairp ins)) nil (case (car ins) ((adr-lbl adr-ldr-x adrp-ldr-lbl) (nth 2 ins)) (otherwise nil))))
 
-(def- xa-obj-fs-a64-csave-p (r)
-  (and (numberp r) (or (and (fx>= r 19) (fx<= r 27)) (fx= r 29) (fx= r 30))))
+(def- xa-obj-fs-a64-csave-p (r) (and (numberp r) (or (and (fx>= r 19) (fx<= r 27)) (fx= r 29) (fx= r 30))))
 
 (def- xa-obj-fs-a64-wr-reg (ins)
   (let ((op (if (pairp ins) (car ins) nil)))
@@ -1699,8 +1624,7 @@
                 (m1 (if (and (fx>= r1 19) (fx<= r1 27)) (put slot-m r1 b0) slot-m))
                 (m2 (if (and (fx>= r2 19) (fx<= r2 27)) (put m1 r2 b1) m1)))
            (xa-obj-fs-a64-parse-prol-saves (cdr xs) m2 (cons b1 (cons b0 s-offs)))))
-        ((and (or (eq op 'stur-x) (eq op 'str-x)) (equal (nth 2 ins) 29)
-              (numberp (nth 3 ins)) (fx<= (nth 3 ins) -8)
+        ((and (or (eq op 'stur-x) (eq op 'str-x)) (equal (nth 2 ins) 29) (numberp (nth 3 ins)) (fx<= (nth 3 ins) -8)
               (not (xa-obj-fs-off-hits-slot-p (nth 3 ins) s-offs)))
          (let ((r1 (nth 1 ins)) (off (nth 3 ins)))
            (xa-obj-fs-a64-parse-prol-saves (cdr xs)
@@ -1711,8 +1635,7 @@
         (t (list slot-m s-offs xs))))))
 
 (def- xa-obj-fs-a64-parse-prol (fr)
-  (if (and (pairp fr) (pairp (cdr fr))
-           (equal (car fr) '(stp-pre 29 30 31 -2)) (equal (nth 1 fr) '(mov-rr 29 31)))
+  (if (and (pairp fr) (pairp (cdr fr)) (equal (car fr) '(stp-pre 29 30 31 -2)) (equal (nth 1 fr) '(mov-rr 29 31)))
     (xa-obj-fs-a64-parse-prol-saves (cdr (cdr fr)) (map) nil)
     nil))
 
@@ -1726,8 +1649,7 @@
                 (m1 (if (and (fx>= r1 19) (fx<= r1 27) (not (has m r1))) (put m r1 b0) m))
                 (m2 (if (and (fx>= r2 19) (fx<= r2 27) (not (has m1 r2))) (put m1 r2 (fx+ b0 8)) m1)))
            (xa-obj-fs-a64-collect-restores (cdr rev-prev) m2)))
-        ((and (or (eq op 'ldur-x) (eq op 'ldr-x)) (equal (nth 2 ins) 29)
-              (fx>= (nth 1 ins) 19) (fx<= (nth 1 ins) 27))
+        ((and (or (eq op 'ldur-x) (eq op 'ldr-x)) (equal (nth 2 ins) 29) (fx>= (nth 1 ins) 19) (fx<= (nth 1 ins) 27))
          (let ((r (nth 1 ins)))
            (xa-obj-fs-a64-collect-restores (cdr rev-prev) (if (has m r) m (put m r (nth 3 ins))))))
         (t m)))))
@@ -1750,9 +1672,8 @@
                (is-bl (eq op 'bl))
                (is-tail (and is-b (stringp ctl) (has need ctl)))
                (is-exit (or (eq op 'ret) is-tail))
-               (is-cond (or (eq op 'bcond) (eq op 'bcond-far) (eq op 'cbz) (eq op 'cbnz)
-                            (eq op 'cbz-far) (eq op 'cbnz-far) (eq op 'tbz) (eq op 'tbnz)
-                            (eq op 'tbz-far) (eq op 'tbnz-far)))
+               (is-cond (or (eq op 'bcond) (eq op 'bcond-far) (eq op 'cbz) (eq op 'cbnz) (eq op 'cbz-far)
+                            (eq op 'cbnz-far) (eq op 'tbz) (eq op 'tbnz) (eq op 'tbz-far) (eq op 'tbnz-far)))
                (is-stp (eq op 'stp-off))
                (is-str (or (eq op 'stur-x) (eq op 'str-x) (eq op 'stur-w) (eq op 'str-w)
                            (eq op 'stur-b) (eq op 'str-b)))
@@ -1763,9 +1684,8 @@
                                        (xa-obj-fs-off-hits-slot-p (fx* (nth 4 ins) 8) s-offs)
                                        (xa-obj-fs-off-hits-slot-p (fx+ (fx* (nth 4 ins) 8) 8) s-offs)))
                               (and is-str
-                                   (or (not (eq st 'framed)) (not (equal (nth 2 ins) 29))
-                                       (not (numberp (nth 3 ins))) (fx> (nth 3 ins) -8)
-                                       (xa-obj-fs-off-hits-slot-p (nth 3 ins) s-offs)))))
+                                   (or (not (eq st 'framed)) (not (equal (nth 2 ins) 29)) (not (numberp (nth 3 ins)))
+                                       (fx> (nth 3 ins) -8) (xa-obj-fs-off-hits-slot-p (nth 3 ins) s-offs)))))
                (is-epil-mov-sp (and (eq st 'framed) (equal ins '(mov-rr 31 29)) (pairp (cdr xs))
                                     (equal (car (cdr xs)) '(ldp-post 29 30 31 2))))
                (is-epil-ldp (and (eq st 'framed) (equal ins '(ldp-post 29 30 31 2)) (pairp (cdr xs))
@@ -1779,13 +1699,11 @@
                (wr-ok (if (eq st 'pre)
                         (and (not (equal wr1 31)) (not (equal wr2 31))
                              (not (xa-obj-fs-a64-csave-p wr1)) (not (xa-obj-fs-a64-csave-p wr2)))
-                        (and (or (not (equal wr1 31)) is-epil-mov-sp) (not (equal wr2 31))
-                             (not (equal wr1 29)) (not (equal wr1 30))
-                             (not (equal wr2 29)) (not (equal wr2 30))
+                        (and (or (not (equal wr1 31)) is-epil-mov-sp) (not (equal wr2 31)) (not (equal wr1 29))
+                             (not (equal wr1 30)) (not (equal wr2 29)) (not (equal wr2 30))
                              (or (not (xa-obj-fs-a64-csave-p wr1)) (has slot-m wr1))
                              (or (not (xa-obj-fs-a64-csave-p wr2)) (has slot-m wr2)))))
-               (ok (and (xa-obj-fs-a64-inst-ok-p ins)
-                        (or (not is-bl) (and (stringp ctl) (has need ctl)))
+               (ok (and (xa-obj-fs-a64-inst-ok-p ins) (or (not is-bl) (and (stringp ctl) (has need ctl)))
                         (or is-bl (null ctl) (not (stringp ctl)) (has code-ok ctl))
                         (or (null dat) (and (eq op 'adr-ldr-x) (equal dat "rt_val_t")))
                         (or (eq st 'framed) (and (not is-bl) (not (eq op 'stp-pre)) (not (eq op 'ldp-post))))
@@ -1828,10 +1746,8 @@
 (def- xa-obj-fs-a64-strip-loop (xs acc)
   (cond
     ((null xs) (reverse acc))
-    ((and (pairp (cdr xs)) (pairp (cdr (cdr xs)))
-          (equal (car xs) '(ldr-x 16 28 504))
-          (equal (nth 1 xs) '(cmp-sp 31 16))
-          (equal (nth 2 xs) '(bcond "ls" "rt_sb_stack_err")))
+    ((and (pairp (cdr xs)) (pairp (cdr (cdr xs))) (equal (car xs) '(ldr-x 16 28 504))
+          (equal (nth 1 xs) '(cmp-sp 31 16)) (equal (nth 2 xs) '(bcond "ls" "rt_sb_stack_err")))
      (xa-obj-fs-a64-strip-loop (cdr (cdr (cdr xs))) acc))
     ((equal (car xs) '(str-x 31 28 224)) (xa-obj-fs-a64-strip-loop (cdr xs) acc))
     (t (xa-obj-fs-a64-strip-loop (cdr xs) (cons (car xs) acc)))))
@@ -1938,8 +1854,7 @@
            (c (xa-obj-fs-a64-ctl-target ins))
            (d (xa-obj-fs-a64-data-target ins))
            (lbl (if (stringp c) c d)))
-      (xa-obj-fs-a64-ext-refs (cdr insts) def-m
-        (if (and (stringp lbl) (null (get def-m lbl))) (cons lbl acc) acc)))))
+      (xa-obj-fs-a64-ext-refs (cdr insts) def-m (if (and (stringp lbl) (null (get def-m lbl))) (cons lbl acc) acc)))))
 
 ;; Build freestanding zero-GC, zero-libc, `0`-undefined-symbol AArch64 IR payload for `xa-obj-a64-build-bundle`.
 (def xa-obj-build-a64-freestanding-ir (lmod1 cmod0 top-fn exps exts cbs lib-pfx fn-lbl-map u-irs)
@@ -1964,11 +1879,8 @@
 (def- xa-air-cwclo-op-facts (opnd vt dk)
   (let ((tg (xa-air-v-op-tag opnd)))
     (cond
-      ((eq tg 'imm-i)
-       (if (xa-air-l-fixnum-fits (xa-air-v-op-arg1 opnd)) '("fix") nil))
-      ((eq tg 'imm-data)
-       (let ((k (get dk (xa-air-v-op-arg1 opnd))))
-         (if (stringp k) (list (list "kind" k)) nil)))
+      ((eq tg 'imm-i) (if (xa-air-l-fixnum-fits (xa-air-v-op-arg1 opnd)) '("fix") nil))
+      ((eq tg 'imm-data) (let ((k (get dk (xa-air-v-op-arg1 opnd)))) (if (stringp k) (list (list "kind" k)) nil)))
       ((eq tg 'var)
        (let* ((vn (xa-air-v-op-arg1 opnd))
               (ve (get vt vn))
@@ -1997,8 +1909,7 @@
           acc)))))
 
 ;; Add fact `f` to list `fs` if not already present.
-(def- xa-air-cwclo-add-fact (f fs)
-  (if (xa-air-cwclo-fact-in-p f fs) fs (cons f fs)))
+(def- xa-air-cwclo-add-fact (f fs) (if (xa-air-cwclo-fact-in-p f fs) fs (cons f fs)))
 
 ;; True when fact `f` appears in list `fs`.
 (def- xa-air-cwclo-fact-in-p (f fs)
@@ -2041,22 +1952,17 @@
                  (nc (nth 2 kv))
                  (lfn (get fm ln))
                  (lcaps (if (null lfn) 0 (let ((c (xa-air-fn-caps lfn))) (if (numberp c) c 0)))))
-            (if (and (not (null lfn))
-                     (fx= (xa-list-len cargs) (xa-list-len (xa-air-fn-params lfn)))
-                     (pairp dsts) (null (cdr dsts))
-                     (equal (str (xa-air-v-param-type (car dsts))) "val")
-                     (xa-air-ipa-call-ok-p ins vt)
-                     (xa-air-sroa-clo-attrs-ok (xa-air-inst-attrs ins))
-                     (xa-air-ipa-ops-all-val-p cargs vt)
-                     (xa-air-cap-allowed-p lcaps caller-caps))
+            (if (and (not (null lfn)) (fx= (xa-list-len cargs) (xa-list-len (xa-air-fn-params lfn))) (pairp dsts)
+                     (null (cdr dsts)) (equal (str (xa-air-v-param-type (car dsts))) "val")
+                     (xa-air-ipa-call-ok-p ins vt) (xa-air-sroa-clo-attrs-ok (xa-air-inst-attrs ins))
+                     (xa-air-ipa-ops-all-val-p cargs vt) (xa-air-cap-allowed-p lcaps caller-caps))
               (list kind ln nc kf cargs)
               nil)))))))
 
 ;; Check whether a `tailcall.clo` terminator is devirtualizable to mono-target `(L . nc)`.
 (def- xa-air-cwclo-match-tail (term caller-rets caller-caps vt lm fm)
   (if (or (null term) (not (equal (str (xa-air-term-op term)) "tailcall.clo"))
-          (not (xa-air-sroa-clo-attrs-ok (xa-air-term-attrs term)))
-          (not (equal caller-rets '("val"))))
+          (not (xa-air-sroa-clo-attrs-ok (xa-air-term-attrs term))) (not (equal caller-rets '("val"))))
     nil
     (let* ((args (xa-air-term-args term))
            (kf (if (pairp args) (car args) nil))
@@ -2068,10 +1974,8 @@
                (nc (nth 2 kv))
                (lfn (get fm ln))
                (lcaps (if (null lfn) 0 (let ((c (xa-air-fn-caps lfn))) (if (numberp c) c 0)))))
-          (if (and (not (null lfn))
-                   (fx= (xa-list-len cargs) (xa-list-len (xa-air-fn-params lfn)))
-                   (xa-air-ipa-ops-all-val-p cargs vt)
-                   (xa-air-cap-allowed-p lcaps caller-caps))
+          (if (and (not (null lfn)) (fx= (xa-list-len cargs) (xa-list-len (xa-air-fn-params lfn)))
+                   (xa-air-ipa-ops-all-val-p cargs vt) (xa-air-cap-allowed-p lcaps caller-caps))
             (list 'tail ln nc kf cargs)
             nil))))))
 
@@ -2150,8 +2054,7 @@
            (tk (xa-air-cwclo-key2 (nth 1 m) (nth 2 m))))
       (xa-air-cwclo-add-tgts-ks (cdr ks) sm (put tgts tk (cons (nth 1 m) (nth 2 m)))))))
 
-(def- xa-air-cwclo-add-tgts (sm tgts)
-  (xa-air-cwclo-add-tgts-ks (map-keys sm) sm tgts))
+(def- xa-air-cwclo-add-tgts (sm tgts) (xa-air-cwclo-add-tgts-ks (map-keys sm) sm tgts))
 
 ;; True when `rtn` is a runtime builtin that always returns a freshly boxed `f64` value (never aliases an input `val`).
 (def- xa-air-cwclo-fresh-f64-rt-p (rtn)
@@ -2269,9 +2172,7 @@
     ((not (equal (str (xa-air-inst-op (vec-ref insts i))) "h.refine")) m)
     (t
      (let* ((as (xa-air-inst-args (vec-ref insts i)))
-            (m1 (if (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'var))
-                  (put m (xa-air-v-op-arg1 (car as)) t)
-                  m)))
+            (m1 (if (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'var)) (put m (xa-air-v-op-arg1 (car as)) t) m)))
        (xa-air-cwclo-b0-refine-vars insts (fx+ i 1) n m1)))))
 
 ;; Collect candidate regular `("kind" "f64")` parameter names (`idx >= nc`, `< 8`, not in `b0-refs`).
@@ -2321,8 +2222,7 @@
 (def- xa-air-cwclo-resolve-root (cur path cand-m src-m cache (fuel i64))
   (cond
     ((has cand-m cur) (cons cur (xa-air-cwclo-cache-path path cur cache)))
-    ((has cache cur)
-     (let ((r (get cache cur))) (cons r (xa-air-cwclo-cache-path path r cache))))
+    ((has cache cur) (let ((r (get cache cur))) (cons r (xa-air-cwclo-cache-path path r cache))))
     ((fx<= fuel 0) (cons 'fail cache))
     ((not (has src-m cur)) (cons 'none (xa-air-cwclo-cache-path (cons cur path) 'none cache)))
     (t (xa-air-cwclo-resolve-root (get src-m cur) (cons cur path) cand-m src-m cache (fx- fuel 1)))))
@@ -2405,9 +2305,7 @@
              (nb (vec-len blks))
              (src-m (xa-air-cwclo-alias-src-blks blks 0 nb (map)))
              (ur (xa-air-cwclo-check-uses-blks blks 0 nb cand-m src-m (fx+ (map-len src-m) 2) (map) (map) (map))))
-        (if (eq ur 'fail)
-          (map)
-          (xa-air-cwclo-filter-ok-p (map-keys cand-m) (car ur) (cdr ur) (map)))))))
+        (if (eq ur 'fail) (map) (xa-air-cwclo-filter-ok-p (map-keys cand-m) (car ur) (cdr ur) (map)))))))
 
 ;; True when any instruction in `insts[i..n)` defines a surviving `cwbp_*` in `bvars` or boxes an unboxed param in `ok-m`.
 (def- xa-air-cwclo-has-bvar-insts (insts (i i64) (n i64) bvars ok-m)
@@ -2495,8 +2393,7 @@
                  (nb2 (vec-len blks2))
                  (vt2 (xa-air-fn-valtbl ef1))
                  (inc2 (xa-air-ipa-collect-inc blks2 0 nb2 (map)))
-                 (ur-p (and (not (has tc-val tk))
-                            (equal (xa-air-fn-rets ef1) '("val"))
+                 (ur-p (and (not (has tc-val tk)) (equal (xa-air-fn-rets ef1) '("val"))
                             (xa-air-cwclo-fn-fresh-f64-blks blks2 0 nb2 vt2 inc2 0)))
                  (ef2 (if (not ur-p)
                         ef1
@@ -2629,8 +2526,7 @@
                         (cons (list 'imm-sym hnm) (xa-append-fast (nth 1 cr) (nth 1 ar))) src nil))
                (nblk (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
                        ninsts nterm (xa-air-blk-attrs blk))))
-          (xa-air-cwclo-rw-blks blocks (fx+ b 1) nb sites tsites specs (nth 2 ar) (nth 3 ar)
-            (cons nblk acc) t))))))
+          (xa-air-cwclo-rw-blks blocks (fx+ b 1) nb sites tsites specs (nth 2 ar) (nth 3 ar) (cons nblk acc) t))))))
 
 ;; Rewrite all callers present in `fn-sites` and append synthesized `__cwclo_*` helpers.
 (def- xa-air-cwclo-rw-fns (funcs fn-sites specs acc)
@@ -2677,17 +2573,12 @@
 
 ;; True when `cmod` is a closed-world -O2 standalone executable eligible for closed-world closure devirtualization.
 (def xa-air-cwclo-cmod-ok-p (cmod)
-  (and (not (null cmod))
-       (xa-cmod-o2-p cmod)
-       (xa-air-w13b-mode-on-p cmod)
-       (not (xa-cmod-out-obj-p cmod))
-       (not (xa-cmod-lib-mode-p cmod))
-       (not (xa-cmod-opt-size-p cmod))))
+  (and (not (null cmod)) (xa-cmod-o2-p cmod) (xa-air-w13b-mode-on-p cmod) (not (xa-cmod-out-obj-p cmod))
+       (not (xa-cmod-lib-mode-p cmod)) (not (xa-cmod-opt-size-p cmod))))
 
 ;; Closed-world AIR-H module wrapper running `xa-air-cwclo-fns` on standalone `-O2` executable modules (`"module"`).
 (def xa-air-cwclo-mod (hmod)
-  (if (not (and (pairp hmod) (eq (car hmod) 'air-mod)
-                (equal (str (xa-air-mod-name hmod)) "module")
+  (if (not (and (pairp hmod) (eq (car hmod) 'air-mod) (equal (str (xa-air-mod-name hmod)) "module")
                 (not (xa-air-v-has-attr-p (xa-air-mod-attrs hmod) "opt-o0"))
                 (not (xa-air-v-has-attr-p (xa-air-mod-attrs hmod) "freestanding"))))
     hmod
@@ -2695,6 +2586,4 @@
            (mdata (xa-air-mod-data hmod))
            (dk (xa-air-opt-h-inline-build-data-kinds mdata (map)))
            (nfuns (xa-air-cwclo-fns funcs dk mdata)))
-      (if (eq nfuns funcs)
-        hmod
-        (xa-air-mk-mod (xa-air-mod-name hmod) mdata nfuns (xa-air-mod-attrs hmod))))))
+      (if (eq nfuns funcs) hmod (xa-air-mk-mod (xa-air-mod-name hmod) mdata nfuns (xa-air-mod-attrs hmod))))))
