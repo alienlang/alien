@@ -248,8 +248,8 @@ static bool rt_read_file_all(int dirfd, const char *name, uint8_t **out_buf, siz
 }
 
 #if !defined(RT_HAS_ASAN)
-/* O(1) size classes: 64, 128, then pairs (1.5 * 2^k, 2 * 2^k) for k = 7..21.
- * Every class is 64-byte aligned and covers requests up to 4 MiB. */
+/* O(1) size classes: 64, 128, then pairs (1.5 * 2^k, 2 * 2^k) for k = 7..21 (32 buckets).
+ * Every class is 64-byte aligned and covers requests up to 4 MiB (RT_HOST_POOL_MAX_ALLOC). */
 static inline int rt_host_bucket_for(size_t req, size_t *out_class_sz) {
     if (req <= 64u) {
         *out_class_sz = 64u;
@@ -440,6 +440,7 @@ static int rt_alloc_slot_ex(RtState *st, RtDtype dt, int64_t numel, bool zero_in
     /* CR1-W3 end */
     s->is_mmap = false;
     s->mmap_writable = false;
+    s->is_readonly = false;
     s->host_ptr = host_ptr;
     s->dev_ptr = dev_ptr;
     s->last_use_epoch = st->is_cuda ? (st->comp_epoch ? st->comp_epoch : 1u) : 0u;
@@ -679,6 +680,9 @@ static void rt_free_slot_idx(RtState *st, int slot) {
         void *ext_ctx = s->ext_free_ctx;
         bool was_cuda = s->is_cuda;
         s->is_external = false;
+        s->is_mmap = false;
+        s->mmap_writable = false;
+        s->is_readonly = false;
         s->ext_free_fn = NULL;
         s->ext_free_ctx = NULL;
         s->host_ptr = NULL;
@@ -743,6 +747,7 @@ static void rt_free_slot_idx(RtState *st, int slot) {
     }
     s->in_use = false;
     s->is_vocab = false;
+    s->is_readonly = false;
     s->flash_delta_ready = 0;
     s->flash_delta_o_ptr = 0;
     s->flash_delta_do_ptr = 0;
@@ -1498,7 +1503,7 @@ static bool parse_kernel_arg(RtState *st, const char *spec, bool in_batch,
             snprintf(errbuf, errsz, "kernel arg dtype mismatch");
             return false;
         }
-        if (kind_c == 'w' && s->is_mmap && !s->mmap_writable) {
+        if (kind_c == 'w' && rt_slot_is_readonly(s)) {
             strcpy(errcode, "ERR_INVALID_ARG");
             snprintf(errbuf, errsz, "cannot pass read-only mmap slot as writable slice");
             return false;

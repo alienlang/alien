@@ -562,9 +562,15 @@ static RtWPackEnt rt_wpack_tab[RT_WPACK_CAP];
 static pthread_mutex_t rt_wpack_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic int rt_wpack_live;
 
-/* Handle of a live slot (slots carry their generation). */
+/* Handle of a live slot (slots carry their generation). Checks address range via uintptr_t before subtracting
+ * so foreign stack/static RtSlot structs (e.g. dlpack plan_run_ptrs) never cause pointer-subtraction UB. */
 static inline uint64_t rt_wpack_slot_handle(const RtState *st, const RtSlot *s) {
-    return rt_make_handle((int)(s - st->slots), s->gen);
+    if (!st || !s) return 0;
+    uintptr_t base = (uintptr_t)&st->slots[0];
+    uintptr_t end  = (uintptr_t)&st->slots[RT_MAX_SLOTS];
+    uintptr_t cur  = (uintptr_t)s;
+    if (cur < base || cur >= end || ((cur - base) % sizeof(RtSlot)) != 0) return 0;
+    return rt_make_handle((int)((cur - base) / sizeof(RtSlot)), s->gen);
 }
 
 static inline size_t rt_wpack_hash(const RtState *st, uint64_t h) {

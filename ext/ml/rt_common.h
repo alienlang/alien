@@ -1230,6 +1230,7 @@ typedef struct {
     /* CR1-W3 end */
     bool is_mmap;
     bool mmap_writable;
+    bool is_readonly;      /* explicit read-only flag independent of is_external (DLPack imports stay writable) */
     KvPoolMeta kv_meta;
     void *host_ptr;
     CUdeviceptr dev_ptr;
@@ -1254,6 +1255,11 @@ typedef struct {
     uint64_t flash_delta_do_ptr;
     uint64_t flash_delta_self_ptr; /* this slot's own dev_ptr when delta was written (a rebind invalidates it) */
 } RtSlot;
+
+/* True iff mutators must reject writes into slot s (read-only mmap or explicit is_readonly). */
+static inline bool rt_slot_is_readonly(const RtSlot *s) {
+    return s && ((s->is_mmap && !s->mmap_writable) || s->is_readonly);
+}
 
 typedef struct {
     bool in_use;
@@ -1452,6 +1458,8 @@ typedef struct {
     void *qgemm_scratch;
     void *qd_scratch;      /* rt_qdecode.h activation scratch, freed in rt_cleanup_all */
     size_t qd_scratch_cap;
+    int64_t istft_tw_nfft; /* cached CPU_ISTFT_F64 twiddle table size, freed in rt_qd_scratch_free */
+    double *istft_tw_buf;
     void *hstu_scratch;
     int hstu_scratch_cap;
     /* CR1-W3 begin */
