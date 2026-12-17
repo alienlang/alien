@@ -1791,17 +1791,15 @@
     (xa-be-wasm-mcu-exp-params (cdr ps) (fx+ i 1) mc
       (xa-be-wasm-mcu-ffi-in-fast i (cdr (car ps)) mc acc))))
 
-;; Inline fixnum return unboxing for `i64`/`int` MCU exports; skips runtime check when `fixret-p` proves a fixnum result.
-(def- xa-be-wasm-mcu-ffi-out-fast (ret rloc fixret-p mc acc)
+;; Inline fixnum return unboxing for MCU exports (`i64`/`int` via `fixret-p`, plus `-O2` inline `i32`/`u32`/`bool`/`void`).
+(def- xa-be-wasm-mcu-ffi-out-fast (ret rloc tb fixret-p o2-p mc acc)
   (let ((s (str ret)))
     (cond
-      ((and fixret-p (or (equal s "i64") (equal s "int")))
-       (xa-be-wasm-asm acc (i64 3) (op 135)))
+      ((and fixret-p (or (equal s "i64") (equal s "int"))) (xa-be-wasm-asm acc (i64 3) (op 135)))
       ((or (equal s "i64") (equal s "int"))
-       (xa-be-wasm-asm acc
-         (ltee rloc) (i64 7) (op 131) (op 80)
-         (if 126) (lget rloc) (i64 3) (op 135)
-         (else) (lget rloc) (call-fn "rt_ffi_val_to_i64" mc) (end)))
+       (xa-be-wasm-asm acc (ltee rloc) (i64 7) (op 131) (op 80)
+         (if 126) (lget rloc) (i64 3) (op 135) (else) (lget rloc) (call-fn "rt_ffi_val_to_i64" mc) (end)))
+      (o2-p (xa-be-wasm-exp-ffi-out-o2 ret rloc tb mc acc))
       (t (xa-be-wasm-ffi-out ret mc acc)))))
 
 ;; Refresh bounds-check globals during `__wasm_rt_init` in 1-page MCU mode so hot exports skip `memory.size`.
@@ -1815,27 +1813,30 @@
          (wle (if (and (not (null wlm)) (null (get (get mc "caps") "has-big"))) (get wlm csym) nil)))
     (if (not (null wle))
       (xa-be-wasm-gen-export-leaf csym pvts rvt ps wle ret mc)
-      (let* ((rloc (xa-list-len pvts))
-             (fxm (get mc "fixret"))
-             (fixret-p (and (not (null fxm)) (not (null (get fxm csym)))))
-             (need-rloc (and (not fixret-p) (let ((s (str ret))) (or (equal s "i64") (equal s "int")))))
+      (let* ((rloc (xa-list-len pvts)) (tb (fx+ rloc 1)) (o2-p (xa-be-wasm-o mc "o2"))
+             (fxm (get mc "fixret")) (fixret-p (and (not (null fxm)) (not (null (get fxm csym)))))
+             (rs (str ret)) (need2 (and o2-p (or (equal rs "i32") (equal rs "u32") (equal rs "c-ptr"))))
+             (need1 (and (not fixret-p) (or (equal rs "i64") (equal rs "int"))))
+             (locs (cond (need2 (list 126 126)) (need1 (list 126)) (t nil)))
              (call0 (xa-obj-wasm-call (nth 0 info) (xa-be-wasm-mcu-exp-params ps 0 mc nil)))
              (call (if (null (xa-be-wasm-info-rvt info)) (xa-obj-wasm-i64-const 7 call0)
                      (xa-be-wasm-conv (xa-be-wasm-info-rvt info) 126 (xa-be-wasm-call-legacy info call0))))
-             (wo (get mc "wo"))
-             (fixed1-p (and (not (null wo)) (equal (get wo "max-pages") 1)))
-             (a0 (xa-be-wasm-asm nil
-                   (gget (xa-be-wasm-g-inited)) (i32 2) (op 115)
-                   (gget (xa-be-wasm-g-act)) (op 114)
-                   (gget (xa-be-wasm-g-leaf-err)) (i64 0) (op 82) (op 114)
-                   (if 64) (i32 0) (call-fn "rt_wasm_leaf_cold" mc) (end)
-                   (i32 1) (gset (xa-be-wasm-g-act))))
-             (a1 (if fixed1-p a0 (xa-be-wasm-asm a0 (call-fn "rt_wasm_sync_memlim" mc))))
-             (a2 (xa-be-wasm-asm a1
-                   (xa-be-wasm-acc-append call)
-                   (xa-be-wasm-mcu-ffi-out-fast ret rloc fixret-p mc)
-                   (xa-be-wasm-leave))))
-        (list csym pvts (if (null rvt) nil (list rvt)) (if need-rloc (list 126) nil) a2)))))
+             (wo (get mc "wo")) (fixed1-p (and (not (null wo)) (equal (get wo "max-pages") 1)))
+             (a1 (if (and (not fixed1-p) (xa-be-wasm-has-pages-p mc))
+                   (xa-be-wasm-asm nil
+                     (gget (xa-be-wasm-g-inited)) (i32 2) (op 115) (gget (xa-be-wasm-g-act)) (op 114)
+                     (gget (xa-be-wasm-g-leaf-err)) (i64 0) (op 82) (op 114) (msize) (gget (xa-be-wasm-g-pages mc)) (op 71) (op 114)
+                     (if 64)
+                     (gget (xa-be-wasm-g-inited)) (i32 2) (op 115) (gget (xa-be-wasm-g-act)) (op 114) (gget (xa-be-wasm-g-leaf-err)) (i64 0) (op 82) (op 114) (if 64) (i32 0) (call-fn "rt_wasm_leaf_cold" mc) (end)
+                     (msize) (gget (xa-be-wasm-g-pages mc)) (op 71) (if 64) (call-fn "rt_wasm_sync_memlim" mc) (end) (end)
+                     (i32 1) (gset (xa-be-wasm-g-act)))
+                   (let ((a0 (xa-be-wasm-asm nil (gget (xa-be-wasm-g-inited)) (i32 2) (op 115) (gget (xa-be-wasm-g-act)) (op 114)
+                               (gget (xa-be-wasm-g-leaf-err)) (i64 0) (op 82) (op 114)
+                               (if 64) (i32 0) (call-fn "rt_wasm_leaf_cold" mc) (end) (i32 1) (gset (xa-be-wasm-g-act)))))
+                     (if fixed1-p a0 (xa-be-wasm-asm a0 (call-fn "rt_wasm_sync_memlim" mc))))))
+             (a2 (xa-be-wasm-asm a1 (xa-be-wasm-acc-append call)
+                   (xa-be-wasm-mcu-ffi-out-fast ret rloc tb fixret-p o2-p mc) (xa-be-wasm-leave))))
+        (list csym pvts (if (null rvt) nil (list rvt)) locs a2)))))
 
 ;;; ============================================================================
 ;;; Wasm32 Decision-Tree -> `switch` (`br_table`) & Pure-Leaf Direct Exports
