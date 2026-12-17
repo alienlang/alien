@@ -2956,3 +2956,45 @@
             (list ovnm (xa-air-v-dst-name (car dsts)) ovr
               (xa-air-mk-inst (list (car dsts)) pop pargs nil (xa-air-inst-src ins) nil)
               (xa-air-opt-l-b1-fold-inst (list (cadr dsts)) (xa-air-inst-src ins) nil nil))))))))
+
+;; Return the unique non-backedge predecessor of `tid` in `ps`, or `-1` when `0` or `>= 2` exist (O(1) per edge, depth<=16).
+(def- xa-air-r1-uniq-ext (ps (tid i64) idom (nb i64) (ext i64)) -> i64
+  (if (null ps) ext
+    (let ((p (car ps)) (cap (if (fx< nb 16) nb 16)))
+      (cond ((xa-air-r1-dom-p tid p idom cap) (xa-air-r1-uniq-ext (cdr ps) tid idom nb ext))
+            ((or (fx< ext 0) (fx= ext p)) (xa-air-r1-uniq-ext (cdr ps) tid idom nb p))
+            (t -1)))))
+(def- xa-air-r1-sole-entries ((i i64) (nb i64) preds-m idom se-m)
+  (if (fx>= i nb) se-m
+    (let* ((ps (get preds-m i)) (ext (if (pairp ps) (xa-air-r1-uniq-ext ps i idom nb -1) -1)))
+      (xa-air-r1-sole-entries (fx+ i 1) nb preds-m idom (if (fx>= ext 0) (put se-m i ext) se-m)))))
+(def- xa-air-r1-any-mpred-p ((i i64) (nb i64) pred-cnt) -> bool
+  (cond ((fx>= i nb) nil) ((let ((c (get pred-cnt i))) (and (numberp c) (fx> c 1))) t)
+        (t (xa-air-r1-any-mpred-p (fx+ i 1) nb pred-cnt))))
+;; Precompute O(|V|+|E|) map `tid -> sole non-backedge predecessor` when any multi-pred block exists.
+(def xa-air-r1-sole-entries-auto ((blocks vec) (nb i64) blkidx pred-cnt)
+  (if (or (fx<= nb 2) (not (xa-air-r1-any-mpred-p 1 nb pred-cnt))) (map)
+    (let ((pri (xa-air-opt-blks-pri blocks blkidx))) (xa-air-r1-sole-entries 1 nb (nth 0 pri) (nth 2 pri) (map)))))
+(def xa-air-r1-sole-entry-p ((b i64) tid pred-cnt se-m) -> bool
+  (and (not (null tid)) (fx> tid 0) (or (equal (get pred-cnt tid) 1) (equal (get se-m tid) b))))
+;; Return countdown counter scale (`8` for tagged `(l.val.bits fix)`, `1` for `uiv2`-unboxed `(l.sar (l.val.bits fix) 3)`, else `0`).
+(def xa-air-r8cd-m0-scale (m0 (cx vec)) -> i64
+  (let* ((ins (if (eq (xa-air-v-op-tag m0) 'var) (get (vec-ref cx 8) (xa-air-v-op-arg1 m0)) nil))
+         (op (if (null ins) "" (xa-air-r8-opstr ins))) (as (if (null ins) nil (xa-air-inst-args ins)))
+         (vbi (cond ((equal op "l.val.bits") ins)
+                    ((and (equal op "l.sar") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (nth 0 as)) 'var) (equal (nth 1 as) '(imm-i 3)))
+                     (let ((b (get (vec-ref cx 8) (xa-air-v-op-arg1 (nth 0 as))))) (if (and (not (null b)) (equal (xa-air-r8-opstr b) "l.val.bits")) b nil)))
+                    (t nil)))
+         (vas (if (null vbi) nil (xa-air-inst-args vbi))))
+    (if (and (pairp vas) (eq (xa-air-v-op-tag (car vas)) 'var) (xa-air-v-has-fact-p (xa-air-v-val-facts (xa-air-v-op-arg1 (car vas)) (vec-ref cx 1)) "fix"))
+      (if (equal op "l.sar") 1 8) 0)))
+;; True when any block in `blocks[b..nb)` calls `rt_ffi_read_i64` or `rt_ffi_read_u64_be` (R3 leaf wide-load shapes).
+(def- xa-air-uiv2-has-r3-ffi-is ((iv vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n) nil
+    (let* ((ins (vec-ref iv i)) (op (xa-air-opt-licm-opstr (xa-air-inst-op ins))) (as (xa-air-inst-args ins)))
+      (if (and (equal op "call.rt") (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-sym)
+               (let ((sn (str (xa-air-v-op-arg1 (car as))))) (or (equal sn "rt_ffi_read_i64") (equal sn "rt_ffi_read_u64_be"))))
+        t (xa-air-uiv2-has-r3-ffi-is iv (fx+ i 1) n)))))
+(def xa-air-uiv2-has-r3-ffi-p ((blocks vec) (b i64) (nb i64)) -> bool
+  (cond ((fx>= b nb) nil) ((let ((iv (xa-air-blk-insts (vec-ref blocks b)))) (xa-air-uiv2-has-r3-ffi-is iv 0 (vec-len iv))) t)
+        (t (xa-air-uiv2-has-r3-ffi-p blocks (fx+ b 1) nb))))
