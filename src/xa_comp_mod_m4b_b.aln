@@ -1206,20 +1206,25 @@
                     (p2 (xa-air-m4b-thin-pick (nth 0 p1) 0 emap nil (nth 1 p1) (nth 2 p1) nil)))
                (if (nth 2 p2) (nth 0 p2) nil)))))))))
 
-;; Pre-plist stages of `xa-air-opt-h-inline-m4b-fns` using parallel local inlining: everything through `mv-stamp`,
-;; stopping before `xa-air-ipa-plist-mod` (which only stamps `(kind list)` facts and never changes AIR instruction count).
+;; Pre-win stages of `xa-air-opt-h-inline-m4b-fns` using parallel local inlining: runs through `ipa-ret-sroa`,
+;; deferring `_rmv` unboxing, `w13b-promote-mod`, `mv-stamp`, `hfx-cse`, and `ipa-plist-mod` to run once on the winning branch.
 (def- xa-air-m4b-opt-h-pre-plist (funcs data-kinds)
-  (let* ((pre (xa-air-ipa-spec-hof (xa-air-sroa-clo-fns (xa-air-opt-h-known-clo-local funcs) data-kinds) data-kinds))
+  (let* ((pre0 (xa-air-ipa-spec-hof (xa-air-sroa-clo-fns (xa-air-opt-h-known-clo-local funcs) data-kinds) data-kinds))
+         (pre (xa-air-pcall-opt-fns pre0 data-kinds))
          (loc (xa-air-m4b-inline-local-par pre data-kinds)))
-    (xa-air-opt-h-mv-stamp-fns-dk
-      (xa-air-w13b-promote-mod
-        (xa-air-ipa-ret-sroa
-          (xa-air-opt-h-inline-leaf-loops-fns
-            (xa-air-ipa-spec-fixnum loc)
-            data-kinds)
-          data-kinds)
+    (xa-air-ipa-ret-sroa
+      (xa-air-opt-h-inline-leaf-loops-fns
+        (xa-air-ipa-spec-fixnum loc)
         data-kinds)
       data-kinds)))
+
+;; Post-selection AIR-H passes run once on the winning inline branch (`_rmv` unboxing + `raw-mv`, `mv-stamp`, `hfx-cse`, `plist`).
+(def- xa-air-m4b-opt-h-post-win (funcs data-kinds)
+  (xa-air-ipa-plist-mod
+    (xa-air-hfx-cse-fns
+      (xa-air-opt-h-mv-stamp-fns-dk (xa-air-m4b-o1-unbox-rmv-fns funcs data-kinds) data-kinds)
+      nil)
+    data-kinds))
 
 ;; Rewrite `fns` with the private candidates `pc` (at most 3 sites per caller), drop unreferenced `shk` names, and run
 ;; the generic AIR-H inliner up through `mv-stamp` (deferring count-invariant `xa-air-ipa-plist-mod` to the winning branch).
@@ -1249,7 +1254,7 @@
                 ((and (not (null r)) (or (fx<= delta 0) (<= (* delta 100) (fx+ base rt-est)))) r)
                 (thin-ok (xa-air-m4b-inline-apply-pre-plist cmod fns-t (map) tshk kinds))
                 (t (cons cmod (xa-air-m4b-opt-h-pre-plist fns kinds))))))
-    (cons (car win) (xa-air-ipa-plist-mod (cdr win) kinds))))
+    (cons (car win) (xa-air-m4b-opt-h-post-win (cdr win) kinds))))
 
 ;; Single-pass `-O2` inlining driver: lowers once, applies AIR-H private inlining + 1% AIR-H size guard, and compiles once
 ;; (a pending deferred type check `chk` rides zero-copy at index 0 of the parallel codegen wave, else runs before sequential codegen).
@@ -1279,7 +1284,7 @@
          (ct (xa-air-m4b-inline-final-cands
                (xa-air-m4b-inline-air-candidates fns plan sigs kinds (xa-air-l-build-fn-map fns (map)) (map)) plan))
          (picked (if (fx= (map-len (car ct)) 0)
-                   (cons cmod (xa-air-ipa-plist-mod (xa-air-m4b-opt-h-pre-plist fns kinds) kinds))
+                   (cons cmod (xa-air-m4b-opt-h-post-win (xa-air-m4b-opt-h-pre-plist fns kinds) kinds))
                    (xa-air-m4b-inline-phases cmod fns ct plan kinds))))
     (list (car picked) (cdr picked) data)))
 

@@ -1266,27 +1266,6 @@
   (if (not (xa-air-opt-loop-enabled-p fn)) fn
     (xa-air-opt-l-demanded-mask-fn (xa-air-opt-l-idx-disp-fn (xa-air-opt-l-ovf-cse-fn (xa-air-opt-l-shl-factor-fn (xa-air-opt-l-norm-idx-fn fn)))))))
 
-;; Extracts a single verified scalar/container fact ("fix" or (kind K)) from a `ret` operand, else nil.
-(def- xa-air-opt-h-mv-op-fact (opnd valtbl)
-  (let ((tag (xa-air-v-op-tag opnd)))
-    (cond
-      ((eq tag 'imm-i)
-       (let ((v (xa-air-v-op-arg1 opnd))) (if (and (numberp v) (not (f64p v)) (xa-air-l-fixnum-fits v)) "fix" nil)))
-      ((or (eq tag 'imm-sym) (eq tag 'imm-t)) (list "kind" "symbol"))
-      ((eq tag 'var) (xa-air-opt-h-mv-pick-fact (xa-air-v-val-facts (xa-air-v-op-arg1 opnd) valtbl)))
-      (t nil))))
-
-;; Picks "fix" or a concrete container `(kind K)` from a verified AIR fact list, else nil.
-(def- xa-air-opt-h-mv-pick-fact (fl)
-  (cond
-    ((null fl) nil)
-    ((equal (car fl) "fix") "fix")
-    ((and (pairp (car fl)) (equal (car (car fl)) "kind") (pairp (cdr (car fl)))
-          (xa-air-dual-str-mem-p (nth 1 (car fl))
-            (list "string" "map" "vec" "f64-vec" "i64-vec" "i32-vec" "f32-vec" "u8-vec" "strbuf" "pair" "symbol")))
-     (car fl))
-    (t (xa-air-opt-h-mv-pick-fact (cdr fl)))))
-
 ;; Lattice meet of two slot facts ('top = seed, nil = unknown, else exact fact match).
 (def- xa-air-opt-h-mv-meet1 (a b)
   (cond
@@ -1302,17 +1281,17 @@
     (xa-air-opt-h-mv-meet (cdr xs) (cdr ys) (cons (xa-air-opt-h-mv-meet1 (car xs) (car ys)) acc))))
 
 ;; Extracts per-slot facts for a `ret` operand list of length `nrets`.
-(def- xa-air-opt-h-mv-ret-args (args valtbl (i i64) (nrets i64) acc)
+(def- xa-air-opt-h-mv-ret-args (args valtbl blocks fm (i i64) (nrets i64) acc)
   (if (fx>= i nrets) (reverse acc)
     (let ((a (if (fx< i (xa-list-len args)) (nth i args) nil)))
-      (xa-air-opt-h-mv-ret-args args valtbl (fx+ i 1) nrets
-        (cons (if (null a) nil (xa-air-opt-h-mv-op-fact a valtbl)) acc)))))
+      (xa-air-opt-h-mv-ret-args args valtbl blocks fm (fx+ i 1) nrets
+        (cons (if (null a) nil (xa-air-opt-h-mv-op-fact a valtbl blocks fm)) acc)))))
 
 ;; Per-slot facts for one returning terminator (`ret` or direct `tailcall`/`tailcall.u`), else nil.
-(def- xa-air-opt-h-mv-term-facts (term valtbl fm (nrets i64))
+(def- xa-air-opt-h-mv-term-facts (term valtbl blocks fm (nrets i64))
   (let* ((op (str (xa-air-term-op term))) (args (xa-air-term-args term)))
     (cond
-      ((equal op "ret") (xa-air-opt-h-mv-ret-args args valtbl 0 nrets nil))
+      ((equal op "ret") (xa-air-opt-h-mv-ret-args args valtbl blocks fm 0 nrets nil))
       ((or (equal op "tailcall") (equal op "tailcall.u"))
        (let* ((cn (if (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
                     (str (xa-air-v-op-arg1 (car args))) nil))
@@ -1328,7 +1307,7 @@
         ((or (null op) (equal op "jump") (equal op "br") (equal op "switch") (equal op "trap"))
          (xa-air-opt-h-mv-visit-blks blocks (fx+ b 1) nb valtbl fm nrets acc))
         ((or (equal op "ret") (equal op "tailcall") (equal op "tailcall.u"))
-         (let* ((this (xa-air-opt-h-mv-term-facts term valtbl fm nrets))
+         (let* ((this (xa-air-opt-h-mv-term-facts term valtbl blocks fm nrets))
                 (this2 (if (null this) (xa-air-opt-h-mkbs nrets nil nil) this))
                 (nacc (if (null acc) this2 (xa-air-opt-h-mv-meet acc this2 nil))))
            (xa-air-opt-h-mv-visit-blks blocks (fx+ b 1) nb valtbl fm nrets nacc)))
@@ -2925,17 +2904,34 @@
                      (equal (nth 1 (xa-air-opt-loop-def-args ta fx)) '(imm-i 3))))
          (v0 (cond ((not tr-p) nil) (tag-p (nth 0 (xa-air-opt-loop-def-args ta fx))) (t ta)))
          (sa (if (and (xa-air-opt-lv-i64-p v0 fx) (equal (xa-air-opt-loop-def-op v0 fx) "l.select")) (xa-air-opt-loop-def-args v0 fx) nil)))
-    (if (not (fx= (xa-list-len sa) 3)) nil
-      (let* ((cop (xa-air-opt-loop-def-op (nth 0 sa) fx)) (cas (xa-air-opt-loop-def-args (nth 0 sa) fx))
-             (top (nth 1 sa)) (fop (nth 2 sa)) (k255 (if tag-p 2040 255)))
-        (if (not (fx= (xa-list-len cas) 2)) nil
-          (let* ((a0 (nth 0 cas)) (a1 (nth 1 cas)) (i1 (xa-air-opt-loop-imm a1)) (i0 (xa-air-opt-loop-imm a0))
+    (if (not (fx= (xa-list-len sa) 3))
+      nil
+      (let* ((cop (xa-air-opt-loop-def-op (nth 0 sa) fx))
+             (cas (xa-air-opt-loop-def-args (nth 0 sa) fx))
+             (top (nth 1 sa))
+             (fop (nth 2 sa))
+             (k255 (if tag-p 2040 255)))
+        (if (not (fx= (xa-list-len cas) 2))
+          nil
+          (let* ((a0 (nth 0 cas))
+                 (a1 (nth 1 cas))
+                 (i1 (xa-air-opt-loop-imm a1))
+                 (i0 (xa-air-opt-loop-imm a0))
                  (cx (cond ((numberp i1) a0) ((numberp i0) a1) (t nil)))
                  (ck0 (cond ((numberp i1) i1) ((numberp i0) i0) (t nil)))
-                 (ncop (if (numberp i1) cop
-                         (cond ((equal cop "l.lt") "l.gt") ((equal cop "l.gt") "l.lt")
-                               ((equal cop "l.le") "l.ge") ((equal cop "l.ge") "l.le") (t ""))))
-                 (ck (if (or (null ck0) (not tag-p)) ck0 (if (= (mod ck0 8) 0) (/ ck0 8) nil))))
+                 (ncop
+                   (cond
+                     ((numberp i1) cop)
+                     ((equal cop "l.lt") "l.gt")
+                     ((equal cop "l.gt") "l.lt")
+                     ((equal cop "l.le") "l.ge")
+                     ((equal cop "l.ge") "l.le")
+                     (t "")))
+                 (ck
+                   (cond
+                     ((or (null ck0) (not tag-p)) ck0)
+                     ((= (mod ck0 8) 0) (/ ck0 8))
+                     (t nil))))
             (cond
               ((and (not (null cx)) (numberp ck)
                     (or (and (or (equal ncop "l.lt") (equal ncop "l.le")) (equal (xa-air-opt-loop-imm fop) k255))
