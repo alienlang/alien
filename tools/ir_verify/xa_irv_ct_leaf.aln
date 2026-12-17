@@ -56,18 +56,44 @@
 (def xcl-min ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
 (def xcl-max ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
 
-;; Least upper bound of two abstract values (`2` secret > `15` undef/clobbered > `22/30` verdict > pointers/scalars).
+;; True for per-slot opaque saved-TCB/frame/chain pointers (`139 + 64*id`, residue 11 mod 64, >= 139):
+;; `139` TCB[344] trap_fp, `203` TCB[352] trap_sp, `267` TCB[224] mv_marker, `331` TCB[504]/TCB[73808] stack_limit,
+;; `395` TCB[73904] save_chain_head, `459` TCB[70064] ffi_cleanup_top, `523` TCB[70016] ffi_saved_hp,
+;; `587` TCB[70024] ffi_saved_hl, `651`/`715`/`779` TCB[376/384/392] trap context, `843` TCB[63392] act_catch,
+;; `907` TCB[360] saved trap_ip.
+(def xcl-opaque-tcb-p ((v i64)) -> bool
+  (and (fx>= v 139) (fx= (fxand v 63) 11)))
+
+;; True for any TCB-derived, catch-record, opaque saved-TCB pointer, or cell-only upper-half sentinel `195` (`11` TCB,
+;; `TCB_HI`, `19` CATCH_REC, `99`/`107` CATCH_REC_NEXT*, `123` CATCH_REC_OR_NULL, `131` TCB_DERIVED_BAD, `195`, `139+64*id`).
+(def xcl-tcb-ptr-p ((v i64)) -> bool
+  (or (fx= v 11) (xcl-tcb-hi-p v) (fx= v 19) (fx= v 99) (fx= v 107) (fx= v 123) (fx= v 131) (fx= v 195) (xcl-opaque-tcb-p v)))
+
+;; True for any context/internal pointer (`k == 3`), stack pointer (`k in {4, 5}`), mixed `M (0)`, or sentinel `7`
+;; forbidden from crossing a C-ABI boundary or joining with a secret verdict.
+(def xcl-abi-bad-p ((v i64)) -> bool
+  (or (fx= (xcl-k v) 3) (xcl-stk-p v) (fx= v 0) (fx= v 7)))
+
+;; Least upper bound of two abstract values (`2` secret > `22/30` verdict x {`15`, internal-ptr} -> `2` > `15` undef >
+;; TCB/catch > stack > globals/context > scalars). Associative, commutative, and idempotent across the full domain.
 (def xcl-join ((a i64) (b i64)) -> i64
   (cond
     ((fx= a b) a)
     ((or (fx= a 2) (fx= b 2)) 2)
+    ((or (xcl-verdict-p a) (xcl-verdict-p b))
+     (if (or (fx= a 15) (fx= b 15) (xcl-abi-bad-p a) (xcl-abi-bad-p b)) 2 22))
     ((or (fx= a 15) (fx= b 15)) 15)
-    ((or (xcl-verdict-p a) (xcl-verdict-p b)) 22)
+    ((and (xcl-tcb-hi-p a) (xcl-tcb-hi-p b)) 51)
+    ((and (or (fx= a 19) (fx= a 123) (fx= a 9))
+          (or (fx= b 19) (fx= b 123) (fx= b 9))
+          (or (fx= a 19) (fx= a 123) (fx= b 19) (fx= b 123)))
+     123)
+    ((and (xcl-opaque-tcb-p a) (fx= b 9)) a)
+    ((and (xcl-opaque-tcb-p b) (fx= a 9)) b)
+    ((or (xcl-tcb-ptr-p a) (xcl-tcb-ptr-p b)) 131)
     ((and (fx= (xcl-k a) 5) (fx= (xcl-k b) 5))
      (xcl-spv (xcl-min (xcl-splo a) (xcl-splo b)) (xcl-max (xcl-sphi a) (xcl-sphi b))))
     ((or (xcl-stk-p a) (xcl-stk-p b) (fx= a 7) (fx= b 7)) 4)
-    ((and (xcl-global-p a) (xcl-global-p b)) 27)
-    ((and (xcl-tcb-hi-p a) (xcl-tcb-hi-p b)) 51)
     ((or (fx= a 0) (fx= b 0) (fx= (xcl-k a) 3) (fx= (xcl-k b) 3)) 0)
     ((and (or (fx= a 6) (fx= a 14)) (or (fx= b 6) (fx= b 14))) 6)
     ((and (fx= a 14) (fx= (xcl-k b) 1)) (xcl-join (xcl-pv 1) b))
@@ -82,10 +108,14 @@
     (cond ((fx= j old) old) ((fx= (xcl-k j) 5) 4) ((fx= (xcl-k j) 1) 1) (t j))))
 
 ;; Result of an arithmetic instruction over value v: secret (2), clobbered (15), and verdict (22/30 -> 22) propagate;
-;; stack pointers and upper sentinel (7) become X (4); context/global/TCB (`k == 3` or `M = 0`) becomes M (0); cs-id -> 1.
+;; stack pointers and upper sentinel (7) become X (4); TCB/catch pointers stay fail-closed TCB_DERIVED_BAD (131);
+;; other context/global (`k == 3` or `M = 0`) becomes M (0); cs-id -> 1.
 (def xcl-norm ((v i64)) -> i64
   (cond ((fx= v 2) 2) ((fx= v 15) 15) ((xcl-verdict-p v) 22)
-        ((or (xcl-stk-p v) (fx= v 7)) 4) ((or (fx= v 0) (fx= (xcl-k v) 3)) 0) (t 1)))
+        ((or (xcl-stk-p v) (fx= v 7)) 4)
+        ((xcl-tcb-ptr-p v) 131)
+        ((or (fx= v 0) (fx= (xcl-k v) 3)) 0)
+        (t 1)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Machine state
@@ -110,7 +140,8 @@
 (def xcl-coff ((c i64)) -> i64 (fx- (fx* c 4) 1048576))
 
 ;; Entry state: every register public, the stack pointer at offset 0, argument registers from `args` (key . value).
-;; Slots 85 (`gs-tcb-active` = 0), 86 (`active-catch-idx` = -1), 87 (`policy-progress` = 0), 88 (`tc-helper-last-load` = -1).
+;; Slots 85 (`gs-tcb-active`/`reent-flag` = 0), 86 (`active-catch-idx` = -1), 87 (`policy-progress` = 0),
+;; 88 (`tc-helper-last-load` in `pk 7/8` or second active catch-target index in `pk 6` = -1).
 (def xcl-init-st ((spk i64) args)
   (let ((st (xcl-set (vec (i64-vec-make 89 1) (map)) spk (xcl-spv 0 0))))
     (xcl-set (xcl-set (xcl-set (xcl-set (xcl-set (xcl-set (xcl-set-args st args) 81 -1) 84 0) 85 0) 86 -1) 87 0) 88 -1)))
@@ -144,6 +175,21 @@
            (v (cond ((fx= x y) x) (w (xcl-widen x y)) (t (xcl-join x y)))))
       (xcl-rjoin (if (fx= v x) acc (i64-vec-set acc i v)) ra rb (fx+ i 1) w))))
 
+;; Insert one non-negative catch handler index `x` into canonical 2-element set `(c1 . c2)` (`-2` = overflow).
+(def- xcl-catch-add (p (x i64))
+  (let ((c1 (car p)) (c2 (cdr p)))
+    (cond
+      ((fx< x 0) (if (fx= x -2) (cons -2 -1) p))
+      ((fx= c1 -2) p)
+      ((fx< c1 0) (cons x -1))
+      ((or (fx= x c1) (fx= x c2)) p)
+      ((fx< c2 0) (if (fx< x c1) (cons x c1) (cons c1 x)))
+      (t (cons -2 -1)))))
+
+;; Canonical associative/commutative union of up to 2 active `pk == 6` catch handler targets across CFG joins.
+(def xcl-join-catch ((ca i64) (la i64) (cb i64) (lb i64))
+  (xcl-catch-add (xcl-catch-add (xcl-catch-add (xcl-catch-add (cons -1 -1) ca) la) cb) lb))
+
 ;; Join of two states (widening when w); the compare tuple (81..83) survives only when all three slots match.
 (def xcl-sjoin (a b (w bool))
   (let* ((ra (at a 0)) (rb (at b 0))
@@ -157,11 +203,16 @@
          (ga (i64-vec-ref ra 85)) (gb (i64-vec-ref rb 85))
          (r3 (i64-vec-set r2 85 (if (fx= ga gb) ga 2)))
          (ca (i64-vec-ref ra 86)) (cb (i64-vec-ref rb 86))
-         (r4 (i64-vec-set r3 86 (if (fx= ca cb) ca -1)))
-         (pa (i64-vec-ref ra 87)) (pb (i64-vec-ref rb 87))
-         (r5 (i64-vec-set r4 87 (fxand pa pb)))
          (la (i64-vec-ref ra 88)) (lb (i64-vec-ref rb 88))
-         (r6 (i64-vec-set r5 88 (if (fx= la lb) la -1)))
+         (has-c (or (fx>= ca 0) (fx>= cb 0) (fx= ca -2) (fx= cb -2)))
+         (cp (if has-c (xcl-join-catch ca la cb lb) (cons -1 (if (fx= la lb) la -1))))
+         (r4 (i64-vec-set r3 86 (car cp)))
+         (pa (i64-vec-ref ra 87)) (pb (i64-vec-ref rb 87))
+         ;; Bits 0..28 of st[87] are MUST-progress (intersect via fxand); bit 29 (536870912) is MAY-published
+         ;; TCB[73904] in pk==8 'entry (union via fxor so post-publish buf[144] immutability holds across merges/loops).
+         (r5 (i64-vec-set r4 87 (fxor (fxand (fxand pa pb) 536870911)
+                                      (fxand (fxor pa pb) 536870912))))
+         (r6 (i64-vec-set r5 88 (cdr cp)))
          (cs (xcl-cjoin-maps (at a 1) (at b 1) w)))
     (vec r6 cs)))
 
@@ -191,6 +242,7 @@
       ((or (fx= bv 2) (fx= xv 2) (xcl-verdict-p bv) (xcl-verdict-p xv)) (vec 5 0 0))
       ((or (fx= bv 15) (fx= xv 15)) (vec 7 0 0))
       ((or (fx= b -2) (and (fx= b -1) (fx= x -1))) (vec 4 0 0))
+      ((or (and (xcl-tcb-ptr-p bv) (fx>= x 0)) (xcl-tcb-ptr-p xv)) (vec 2 0 131))
       ((xcl-stk-p xv) (vec 1 0 0))
       ((fx= (xcl-k bv) 5)
        (let ((u (xcl-ub xv)))
@@ -211,10 +263,85 @@
   (if (null ks) acc (xcl-call-join st (cdr ks) (xcl-join acc (xcl-cget st (car ks))))))
 
 ;; Value loaded from address class ea with width w (pubm: every public pointer reads public data).
-;; SP(lo, hi) and C survive only across an exact 4-byte-aligned 8-byte reload whose upper cell holds the
-;; wide-pointer sentinel 7; all other loads normalize SP -> X and C/7 -> P.
+;; Exact 4-byte-aligned 8-byte spills of pointers, verdicts, NZ/EXACT1, and callee-saved identities survive only when
+;; the upper cell holds its dedicated cell-only continuation sentinel (`195` for `xcl-tcb-ptr-p`, `54` for
+;; `xcl-verdict-p`, `7` otherwise); bounded public scalars also keep their bound when the upper cell holds `P(0)`.
+;; Narrow upper-half reloads normalize `195 -> 131`, `54 -> 22`, and `7 -> 4` via `xcl-norm`, and other partial loads
+;; normalize SP -> X.
 (def xcl-load (st ea (w i64) (pubm bool)) -> i64
   (xcl-load-ex st ea w pubm 0))
+
+;; Closed-world TCB load allowlist (`sub == 11`, `TCB_HI`, or `%gs:`) at byte offset `off` with width `w`.
+;; Only exact 8-byte aligned allowlisted scalar slots return `1` and exact 8-byte aligned pointer slots return their
+;; unique per-slot provenance tag; every unlisted, narrow, misaligned, wide, or out-of-128KiB-bounds load returns `131`.
+(def xcl-tcb-load-val (st (off i64) (w i64)) -> i64
+  (if (or (not (fx= w 8)) (fx< off 0) (fx> (fx+ off w) 131072))
+    131
+    (case off
+      (0 11)
+      (200 1) (216 1) (320 1) (65496 1) (70040 1) (70048 1) (70072 1)
+      (208 123)
+      (224 267)
+      (344 (get-or (at st 1) -1 139))
+      (352 (get-or (at st 1) -2 203))
+      (360 907)
+      (376 651) (384 715) (392 779)
+      (504 331) (73808 331)
+      (63392 843)
+      (70016 523) (70024 587)
+      (70032 43)
+      (70064 459)
+      (73904 395)
+      (else 131))))
+
+;; Closed-world `TC_SAVE_BUF (35)` load allowlist at byte offset `d` with width `w`: exact 8-byte aligned slots
+;; yield their matching scalar (`1`/`38`) or per-slot provenance tag; all other offsets/widths yield `131`.
+(def xcl-buf-load-val ((d i64) (w i64) (pk i64)) -> i64
+  (if (not (fx= w 8))
+    131
+    (case d
+      (0 123)
+      (8 843)
+      (16 1) (80 1) (88 1) (96 1)
+      (24 331)
+      (32 139) (40 203) (48 907)
+      (56 651) (64 715) (72 779)
+      (104 267) (112 459)
+      (136 (if (fx= pk 8) 38 131))
+      (144 (if (fx= pk 8) 395 131))
+      (else 131))))
+
+;; Shared closed-world `TC_SAVE_BUF` slot-store value validator for exact 8-byte aligned `[0..120)` slots (`pk 7/8`).
+(def xcl-buf-slot-val-ok-p ((d i64) (w i64) (v i64) (pub-sc bool)) -> bool
+  (and (fx= w 8)
+       (case d
+         (0 (or (fx= v 19) (fx= v 123) (fx= v (xcl-pv 0))))
+         (8 (or (fx= v 843) (fx= v (xcl-pv 0))))
+         ((16 80 88 96) pub-sc)
+         (24 (or (fx= v 331) (fx= v (xcl-pv 0))))
+         (32 (or (fx= v 139) (fx= v (xcl-pv 0)) (fx= (xcl-k v) 5) (fx= v 59)))
+         (40 (or (fx= v 203) (fx= v (xcl-pv 0)) (fx= (xcl-k v) 5)))
+         (48 (or (fx= v 907) (fx= v (xcl-pv 0))))
+         (56 (or (fx= v 651) (fx= v (xcl-pv 0))))
+         (64 (or (fx= v 715) (fx= v (xcl-pv 0))))
+         (72 (or (fx= v 779) (fx= v (xcl-pv 0))))
+         (104 (or (fx= v 267) (fx= v (xcl-pv 0))))
+         (112 (or (fx= v 459) (fx= v (xcl-pv 0))))
+         (else nil))))
+
+;; Reject any unlisted, narrow, misaligned, wide, or out-of-range load from TCB (`11` / `TCB_HI`) or `TC_SAVE_BUF (35)`
+;; at the load itself so unlisted slots never reach a register or drive a conditional branch.
+(def xcl-tcb-buf-load-err (st (sub i64) (d i64) (w i64) (pk i64))
+  (cond
+    ((fx= sub 11)
+     (if (fx= (xcl-tcb-load-val st d w) 131) "load from unlisted or misaligned TCB offset forbidden" nil))
+    ((xcl-tcb-hi-p sub)
+     (let ((bo (xcl-tcb-hi-off sub)))
+       (if (or (fx< bo 0) (fx= (xcl-tcb-load-val st (fx+ bo d) w) 131))
+         "load from unlisted or misaligned TCB offset forbidden" nil)))
+    ((fx= sub 35)
+     (if (fx= (xcl-buf-load-val d w pk) 131) "load from unlisted or misaligned TC_SAVE_BUF offset forbidden" nil))
+    (t nil)))
 
 ;; Policy-aware variant of `xcl-load`: enforces exact provenance subkinds for slow trampolines (`pk == 6`) and
 ;; AArch64 TC save/restore helpers (`pk == 7`) without changing HW leaf (`pk 0..3`) behavior (`sub == 3`).
@@ -226,8 +353,9 @@
               (c0 (xcl-ckey lo)) (ce (xcl-ckey (fx+ (at ea 2) (fx- w 1))))
               (v0 (xcl-cget st c0)))
          (if (and exact al (fx= w 8)
+                  (not (fx= v0 195)) (not (fx= v0 54)) (not (fx= v0 7))
                   (or (fx= (xcl-k v0) 3) (fx= (xcl-k v0) 5) (fx= (xcl-k v0) 6) (xcl-cs-p v0))
-                  (fx= (xcl-cget st (fx+ c0 1)) 7))
+                  (fx= (xcl-cget st (fx+ c0 1)) (cond ((xcl-tcb-ptr-p v0) 195) ((xcl-verdict-p v0) 54) (t 7))))
            v0
            (let ((v (xcl-cjoin-range st (fx+ c0 1) ce v0)))
              (cond
@@ -256,41 +384,38 @@
                   ((and (fx= d 40) (fx= w 8)) 83)
                   (t 1)))
            ((fx= sub 83) 2)
-           ((fx= sub 11)
-            (cond
-              ((fx= d 0) 11)
-              ((fx= d 208) 19)
-              ((fx= d 344) (get-or (at st 1) -1 1))
-              ((fx= d 352) (get-or (at st 1) -2 1))
-              ((fx= d 360) 27)
-              ((fx= d 70032) 43)
-              (t 1)))
-           ((xcl-tcb-hi-p sub) 1)
+           ((fx= sub 11) (xcl-tcb-load-val st d w))
+           ((xcl-tcb-hi-p sub)
+            (let ((bo (xcl-tcb-hi-off sub)))
+              (if (fx< bo 0) 131 (xcl-tcb-load-val st (fx+ bo d) w))))
            ((xcl-global-p sub) 1)
            ((and (fx= sub 35)
                  (or (and (fx= pk 7) (fx>= d 0) (fx<= (fx+ d w) 120))
-                     (and (fx= pk 8) (fx>= d 0) (fx<= (fx+ d w) 136))))
-            (cond ((and (fx= d 0) (fx= w 8)) 19)
-                  ((and (fx= d 48) (fx= w 8)) 27)
-                  ((and (fx= pk 8) (fx= d 128) (fx= w 8)) 38)
-                  (t 1)))
+                     (and (fx= pk 8) (fx>= d 0) (fx<= (fx+ d w) 152))))
+            (xcl-buf-load-val d w pk))
            (t 2))))
       ((or (fx= k 4) pubm) 1)
       (t 2))))
 
 ;; Part of a store of v that lands in the cell at byte o: SP(lo, hi), C subkinds, and NZ/EXACT1 stay only on exact
-;; 4-byte-aligned 8-byte stores (low cell holds v, upper cell holds sentinel 7); bounds below 2^32 stay on the first
-;; cell with P(0) above; unaligned or mismatched-width stores normalize SP -> X and C/bounds -> P.
+;; 4-byte-aligned 8-byte stores (low cell holds v, upper cell holds cell-only continuation sentinel `195` for
+;; `xcl-tcb-ptr-p`, `54` for `xcl-verdict-p`, or `7` otherwise so 4-byte overwrites can never forge an intact 8-byte
+;; spill while narrow upper-half reloads still normalize to `131`/`22`/`4`); mismatched widths normalize via `xcl-norm`.
 (def xcl-cell-v ((v i64) (o i64) (lo i64) (w i64)) -> i64
   (let ((k (xcl-k v)))
     (cond
       ((or (fx= k 6) (xcl-cs-p v))
        (cond
-         ((and (fx= w 8) (fx= (fxand lo 3) 0)) (if (fx= o lo) v 7))
+         ((and (fx= w 8) (fx= (fxand lo 3) 0)) (cond ((fx= o lo) v) ((xcl-verdict-p v) 54) (t 7)))
          ((xcl-verdict-p v) 22)
          (t 1)))
       ((or (fx= k 3) (fx= k 5))
-       (if (and (fx= w 8) (fx= (fxand lo 3) 0)) (if (fx= o lo) v 7) (xcl-norm v)))
+       (if (and (fx= w 8) (fx= (fxand lo 3) 0))
+         (cond
+           ((fx= o lo) v)
+           ((xcl-tcb-ptr-p v) 195)
+           (t 7))
+         (xcl-norm v)))
       ((and (fx> w 4) (not (fx= (fxand lo 3) 0))) (if (fx= v (xcl-pv 0)) v (xcl-norm v)))
       ((or (fx<= w 4) (not (fx= k 1)) (fx< (xcl-ub v) 0)) v)
       ((fx>= (xcl-ub v) 4294967296) 1)
@@ -338,10 +463,100 @@
     ((and (fx= sub 75) (or (fx< d 0) (fx> (fx+ d w) 56))) "ChaCha20 xor ctx load out of 56B bounds")
     (t nil)))
 
+;; True when byte interval `[off, off + w)` overlaps either catch-record array (`[8704..63392)` or `[66624..69632)`).
+(def xcl-in-catch-arr-p ((off i64) (w i64)) -> bool
+  (let ((end (fx+ off w)))
+    (or (and (fx< off 63392) (fx> end 8704))
+        (and (fx< off 69632) (fx> end 66624)))))
+
+;; Closed-world TCB store allowlist (`TCB (11)` and `TCB_HI`) at byte offset `d` with width `w`.
+;; Enforces exact 8-byte aligned writes and per-slot provenance on every permitted TCB slot within `[0..131072)`,
+;; rejecting negative/OOB writes, private GC/nursery slots, catch arrays, `caps-mask`, and all unlisted offsets.
+(def- xcl-store-tcb (st (d i64) (w i64) (v i64) (vk i64) (pub-sc bool) (pk i64) sub-p)
+  (cond
+    ((fx< d 0) (cons st "negative offset store into TCB forbidden"))
+    ((fx> (fx+ d w) 131072) (cons st "out-of-bounds store past 128 KiB TCB forbidden"))
+    ((and (fx< d 8) (fx> (fx+ d w) 0)) (cons st "TCB self-pointer [TCB+0] is read-only"))
+    ((and (fx< d 144) (fx> (fx+ d w) 8)) (cons st "store into private GC/nursery TCB slots [TCB+8..144) forbidden"))
+    ((xcl-in-catch-arr-p d w) (cons st "direct TCB store into catch-record array forbidden"))
+    ((and (fx< d 216) (fx> (fx+ d w) 208))
+     (if (and (fx= d 208) (fx= w 8) (or (fx= v 19) (fx= v 123) (fx= v (xcl-pv 0))))
+       (cons st nil)
+       (cons st "invalid non-CATCH_REC value stored to TCB catch-stack head [TCB+208]")))
+    ((and (fx< d 232) (fx> (fx+ d w) 224))
+     (if (and (fx= d 224) (fx= w 8) (or (fx= v 267) (fx= v (xcl-pv 0))))
+       (cons st nil)
+       (cons st "invalid value stored to TCB mv_marker [TCB+224]")))
+    ((and (fx< d 352) (fx> (fx+ d w) 344))
+     (cond
+       ((not (and (fx= d 344) (fx= w 8))) (cons st "invalid value stored to TCB trap FP/SP"))
+       ((or (fx= vk 5) (and (fx= pk 8) (fx= v 59))) (cons (xcl-cput st -1 v) nil))
+       ((or (fx= v 139) (fx= v (xcl-pv 0))) (cons (xcl-cput st -1 139) nil))
+       (t (cons st "invalid value stored to TCB trap FP/SP"))))
+    ((and (fx< d 360) (fx> (fx+ d w) 352))
+     (cond
+       ((not (and (fx= d 352) (fx= w 8))) (cons st "invalid value stored to TCB trap FP/SP"))
+       ((fx= vk 5) (cons (xcl-cput st -2 v) nil))
+       ((or (fx= v 203) (fx= v (xcl-pv 0))) (cons (xcl-cput st -2 203) nil))
+       (t (cons st "invalid value stored to TCB trap FP/SP"))))
+    ((and (fx= pk 8) (eq sub-p 'entry) (fx< d 368) (fx> (fx+ d w) 360))
+     (xcl-shim-p8-tcb360-store st d w v))
+    ((and (fx< d 368) (fx> (fx+ d w) 360))
+     (cond
+       ((not (and (fx= d 360) (fx= w 8)))
+        (cons st "invalid value stored to TCB trap IP [TCB+360]"))
+       ((or (fx= v 907) (fx= v (xcl-pv 0))) (cons st nil))
+       ((and (fx= pk 6) (xcl-global-p v) (fx>= (xcl-global-ci v) 0))
+        (let ((cp (xcl-join-catch (xcl-rv st 86) (xcl-rv st 88) (xcl-global-ci v) -1)))
+          (cons (xcl-set (xcl-set st 86 (car cp)) 88 (cdr cp)) nil)))
+       (t (cons st "invalid value stored to TCB trap IP [TCB+360]"))))
+    ((and (fx< d 400) (fx> (fx+ d w) 376))
+     (cond
+       ((and (fx= d 376) (fx= w 8) (or (fx= v 651) (fx= v (xcl-pv 0)))) (cons st nil))
+       ((and (fx= d 384) (fx= w 8) (or (fx= v 715) (fx= v (xcl-pv 0)))) (cons st nil))
+       ((and (fx= d 392) (fx= w 8) (or (fx= v 779) (fx= v (xcl-pv 0)))) (cons st nil))
+       (t (cons st "invalid value stored to TCB trap context [TCB+376..399]"))))
+    ((and (fx< d 512) (fx> (fx+ d w) 504))
+     (if (and (fx= d 504) (fx= w 8) (or (fx= v 331) (fx= v (xcl-pv 0))))
+       (cons st nil)
+       (cons st "invalid value stored to TCB stack_limit [TCB+504]")))
+    ((and (fx< d 70040) (fx> (fx+ d w) 70032))
+     (if (and (fx= d 70032) (fx= w 8) (or (fx= v 43) (fx= v (xcl-pv 0)))) (cons st nil)
+       (cons st "invalid value stored to TCB saved gs_base")))
+    ((and (fx< d 73912) (fx> (fx+ d w) 73904))
+     (let* ((m0 (xcl-rv st 87))
+            (e (xcl-tcb73904-store-err pk sub-p d w v vk pub-sc m0))
+            (st1 (if (fx= pk 8)
+                   (let ((mc (xcl-bit-clr m0 268435456)))
+                     (xcl-set st 87 (if (eq sub-p 'entry) (fxor mc 536870912) mc)))
+                   st)))
+       (cons st1 e)))
+    ((not (fx= w 8)) (cons st "non-8-byte or unlisted TCB store forbidden"))
+    (t
+     (case d
+       ((200 216 320 65496 70040 70048)
+        (if pub-sc (cons st nil) (cons st "pointer/SP value stored to scalar TCB slot")))
+       (63392
+        (if (or (fx= v 843) (fx= v (xcl-pv 0)))
+          (cons st nil) (cons st "invalid value stored to TCB act_catch [TCB+63392]")))
+       (70016
+        (if (or (fx= v 523) (and (fx= pk 8) (fx= v (xcl-cs-id 27))) (fx= v (xcl-pv 0)))
+          (cons st nil) (cons st "invalid value stored to TCB ffi_saved_hp [TCB+70016]")))
+       (70024
+        (if (or (fx= v 587) (and (fx= pk 8) (fx= v (xcl-cs-id 26))) (fx= v (xcl-pv 0)))
+          (cons st nil) (cons st "invalid value stored to TCB ffi_saved_hl [TCB+70024]")))
+       (70064
+        (if (or (fx= v 459) (fx= v (xcl-pv 0)))
+          (cons st nil) (cons st "invalid value stored to TCB ffi_cleanup_top [TCB+70064]")))
+       (else
+        (if (and (fx= pk 6) (fx>= d 512) (fx< d 640) (fx= (fxand d 7) 0))
+          (if pub-sc (cons st nil) (cons st "pointer/SP value stored to scalar TCB slot"))
+          (cons st "store to protected or unlisted TCB offset forbidden")))))))
+
 ;; Policy-aware variant of `xcl-store`: enforces strict provenance separation on TCB (`11`), TCB_HI (`51+`),
 ;; write-only CATCH_REC (`19`), read-only GLOBAL (`27`), bounded TC_SAVE_BUF (`35`), CALLER_FP (`59`),
 ;; ChaCha20 ctx (`67`/`75`) and declared `outp` role (`83`), clears stale trap FP/SP (`-1`/`-2`) and invalidated
-;; save-buffer token (`-3`), enforces `pk == 8` entry `buf[128]`/`TCB[360]` pairing, and splits `st[84]` on `EXACT1 (14)`.
+;; save-buffer token (`-3`), enforces `pk == 8` entry `buf[136]`/`TCB[360]` pairing, and splits `st[84]` on `EXACT1 (14)`.
 (def xcl-store-pol (st ea (w i64) (v i64) (sp i64) pol)
   (let ((k (at ea 0))
         (vk (xcl-k v))
@@ -360,8 +575,11 @@
              (cons (if is-flag1 (xcl-set st2 84 2) st2) nil)))))
       ((fx= k 1)
        (cons (xcl-smear st sp v)
-         (cond ((not (null cc)) "unbounded stack store in ChaCha20 HW leaf")
+         (cond ((fx>= pk 4) "stack store at unbounded or unproved offset")
+               ((not (null cc)) "unbounded stack store in ChaCha20 HW leaf")
                ((fx= v 2) "secret stored to the stack at an unbounded offset")
+               ((or (fx= v 15) (xcl-verdict-p v)) "clobbered/verdict stored to unbounded stack offset")
+               ((xcl-tcb-ptr-p v) "TCB/catch pointer stored to unbounded stack offset")
                (t nil))))
       ((and (fx= k 2) (not (fx= (at ea 2) 3)))
        (let ((d (at ea 1))
@@ -379,46 +597,27 @@
            ((or (fx= sub 67) (fx= sub 75)) (cons st "store into read-only ChaCha20 ctx forbidden"))
            ((or (fx= v 2) (xcl-verdict-p v)) (cons st "secret or verdict stored into TCB/context memory"))
            ((fx= v 15) (cons st "clobbered/undefined value stored into TCB/context memory"))
-           ((fx= sub 11)
-            (cond
-              ((fx= d 0) (cons st "TCB self-pointer [TCB+0] is read-only"))
-              ((fx= d 208)
-               (if (or (fx= v 19) (fx= v (xcl-pv 0)))
-                 (cons st nil)
-                 (cons st "invalid non-CATCH_REC value stored to TCB catch-stack head [TCB+208]")))
-              ((or (fx= d 344) (fx= d 352))
-               (let ((ck (if (fx= d 344) -1 -2)))
-                 (cond
-                   ((and (fx= w 8) (or (fx= vk 5) (and (fx= pk 8) (fx= d 344) (fx= v 59))))
-                    (cons (xcl-cput st ck v) nil))
-                   (pub-sc (cons (xcl-cput st ck 1) nil))
-                   (t (cons st "invalid value stored to TCB trap FP/SP")))))
-              ((and (fx= pk 8) (eq sub-p 'entry) (fx< d 368) (fx> (fx+ d w) 360))
-               (xcl-shim-p8-tcb360-store st d w v))
-              ((fx= d 360)
-               (cond
-                 ((xcl-global-p v)
-                  (let ((ci (xcl-global-ci v)))
-                    (cons (if (and (fx= pk 6) (fx>= ci 0)) (xcl-set st 86 ci) st) nil)))
-                 (pub-sc (cons st nil))
-                 (t (cons st "invalid value stored to TCB trap IP [TCB+360]"))))
-              ((fx= d 70032)
-               (if (or (fx= v 43) pub-sc) (cons st nil)
-                 (cons st "invalid value stored to TCB saved gs_base")))
-              (pub-sc (cons st nil))
-              (t (cons st "pointer/SP value stored to scalar TCB slot"))))
+           ((fx= sub 11) (xcl-store-tcb st d w v vk pub-sc pk sub-p))
            ((xcl-tcb-hi-p sub)
-            (if pub-sc (cons st nil) (cons st "non-scalar value stored to shifted TCB slot")))
+            (let* ((bo (xcl-tcb-hi-off sub))
+                   (off (fx+ bo d)))
+              (cond
+                ((and (fx>= pk 6) (fx< bo 0))
+                 (cons st "store through untagged shifted TCB register forbidden"))
+                ((and (fx>= bo 0) (fx< off 4096))
+                 (cons st "store through shifted TCB register below TCB_HI range forbidden"))
+                ((fx>= bo 0) (xcl-store-tcb st off w v vk pub-sc pk sub-p))
+                (t (cons st "store through untagged shifted TCB register forbidden")))))
            ((fx= sub 59)
             (if (and (fx= pk 8) (fx= d -8) (fx= w 8) (fx= v (xcl-pv 0)))
               (cons st nil)
               (cons st "invalid store through caller frame pointer")))
            ((fx= sub 19)
             (cond
-              ((and (fx= d 0) (or (fx= v 19) (fx= v (xcl-pv 0)))) (cons st nil))
-              ((and (fx= d 8) (or (fx= vk 5) (and (fx= pk 8) (fx= v 59)))) (cons st nil))
-              ((and (fx= d 16) (fx= vk 5)) (cons st nil))
-              ((and (fx= d 24) (xcl-global-p v)) (cons st nil))
+              ((and (fx= d 0) (fx= w 8) (or (fx= v 19) (fx= v 123) (fx= v (xcl-pv 0)))) (cons st nil))
+              ((and (fx= d 8) (fx= w 8) (or (fx= vk 5) (and (fx= pk 8) (fx= v 59)))) (cons st nil))
+              ((and (fx= d 16) (fx= w 8) (fx= vk 5)) (cons st nil))
+              ((and (fx= d 24) (fx= w 8) (fx= v 163)) (cons st nil))
               (t (cons st "invalid offset or value stored to CATCH_REC"))))
            ((and (fx= sub 35) (fx= pk 8))
             (xcl-shim-p8-buf-store st d w v pub-sc sub-p))
@@ -426,16 +625,22 @@
             (cond
               ((not (and (fx>= d 0) (fx<= (fx+ d w) 120)))
                (cons st "TC save buffer store outside valid range"))
-              ((and (fx= d 0) (or (fx= v 19) pub-sc)) (cons st nil))
-              ((and (fx= d 48) (or (xcl-global-p v) pub-sc)) (cons st nil))
-              (pub-sc (cons st nil))
+              ((xcl-buf-slot-val-ok-p d w v pub-sc) (cons st nil))
               (t (cons st "invalid value stored to TC save buffer"))))
            ((xcl-global-p sub) (cons st "plain store to GLOBAL memory forbidden"))
            (t (cons st "store through disallowed context subkind")))))
       ((fx= k 5) (cons st "secret-indexed memory access"))
       ((fx= k 7) (cons st "clobbered/undefined register used as memory address"))
+      ((and (fx>= pk 4) (fx= k 6))
+       (cons st "indexed/ambiguous store forbidden in C-ABI shim/trampoline"))
+      ((and (fx>= pk 4) (fx= k 4))
+       (cons st "pc-relative global store forbidden in C-ABI shim/trampoline"))
+      ((and (fx>= pk 7) (fx= k 3))
+       (cons st "untyped/global store forbidden in outlined trampoline helper"))
       ((not (null cc)) (cons st "ChaCha20 HW leaf store outside declared outp buffer"))
       ((xcl-stk-p v) (cons st "stack pointer stored outside the frame"))
+      ((xcl-tcb-ptr-p v) (cons st "TCB/catch pointer stored outside TCB/stack frame"))
+      ((and (fx>= pk 4) (xcl-abi-bad-p v)) (cons st "internal/TCB pointer stored outside TCB/stack frame"))
       ((and (or (fx= v 2) (fx= v 15) (xcl-verdict-p v)) (fx= k 2))
        (cons st "secret/clobbered/verdict stored into the public context struct"))
       ((and (or (fx= v 2) (fx= v 15) (xcl-verdict-p v)) (fx= k 4))
@@ -500,22 +705,47 @@
         (cond
           ((fx= (at ea 0) 5) (cons 2 "secret-indexed memory access"))
           ((fx= (at ea 0) 7) (cons 15 "clobbered/undefined register used as memory address"))
+          ((and (fx>= pk 7) (fx= (at ea 0) 6) (not (fx= (at mem 4) 0)))
+           (cons 2 "indexed/ambiguous load forbidden in outlined trampoline helper"))
+          ((and (fx>= pk 7) (or (fx= (at ea 0) 3) (fx= (at ea 0) 4)) (not (fx= (at mem 4) 0)))
+           (cons 2 "untyped/global load forbidden in outlined trampoline helper"))
+          ((and (fx>= pk 6) (fx= (at ea 0) 2) (xcl-tcb-hi-p (at ea 2))
+                (fx< (xcl-tcb-hi-off (at ea 2)) 0) (not (fx= (at mem 4) 0)))
+           (cons 2 "load through untagged shifted TCB register forbidden"))
+          ((and (fx= (at ea 0) 2) (xcl-tcb-hi-p (at ea 2)) (fx>= (xcl-tcb-hi-off (at ea 2)) 0)
+                (fx< (fx+ (xcl-tcb-hi-off (at ea 2)) (at ea 1)) 4096) (not (fx= (at mem 4) 0)))
+           (cons 2 "load through shifted TCB register below TCB_HI range forbidden"))
+          ((and (fx= (at ea 0) 2) (fx= (at ea 2) 11) (not (fx= (at mem 4) 0))
+                (or (fx< (at ea 1) 0) (fx> (fx+ (at ea 1) (at mem 3)) 131072) (xcl-in-catch-arr-p (at ea 1) (at mem 3))))
+           (cons 2 "load from OOB TCB offset or write-only catch-record array forbidden"))
+          ((and (fx= (at ea 0) 2) (xcl-tcb-hi-p (at ea 2)) (fx>= (xcl-tcb-hi-off (at ea 2)) 0)
+                (not (fx= (at mem 4) 0))
+                (let ((off (fx+ (xcl-tcb-hi-off (at ea 2)) (at ea 1))))
+                  (or (fx> (fx+ off (at mem 3)) 131072) (xcl-in-catch-arr-p off (at mem 3)))))
+           (cons 2 "load from OOB TCB offset or write-only catch-record array forbidden"))
           ((and (fx>= pk 4) (fx= (at ea 0) 1)) (cons 2 "stack load at unbounded or unproved offset"))
-          ((and (fx= (at ea 0) 2) (fx= (at ea 2) 19) (not (fx= (at mem 4) 0))) (cons 2 "load from write-only CATCH_REC"))
+          ((and (fx= (at ea 0) 2) (or (fx= (at ea 2) 19) (fx= (at ea 2) 99) (fx= (at ea 2) 107) (fx= (at ea 2) 123)) (not (fx= (at mem 4) 0)))
+           (cons 2 "load from write-only CATCH_REC"))
+          ((and (fx= (at ea 0) 2) (or (fx= (at ea 2) 131) (xcl-opaque-tcb-p (at ea 2))) (not (fx= (at mem 4) 0)))
+           (cons 2 "load through untyped/invalid TCB-derived pointer forbidden"))
           ((and (fx= (at ea 0) 2) (fx= (at ea 2) 59) (not (fx= (at mem 4) 0))) (cons 2 "load through caller frame pointer forbidden"))
           ((and (fx= (at ea 0) 2) (not (fx= (at mem 4) 0))
                 (not (null (xcl-cc-ctx-load-err (at ea 2) (at ea 1) (at mem 3)))))
            (cons 2 (xcl-cc-ctx-load-err (at ea 2) (at ea 1) (at mem 3))))
           ((and (not (null (xcl-cc-leaf-tag pol))) (fx= (at ea 0) 6) (not (fx= (at mem 4) 0)))
            (cons 2 "pointer arithmetic on ctx/outp in ChaCha20 HW leaf (fail closed)"))
-          ((and (fx= (at ea 0) 2) (fx= (at ea 2) 35)
+          ((and (fx= (at ea 0) 2) (fx= (at ea 2) 35) (not (fx= (at mem 4) 0))
                 (not (null (xcl-shim-p8-buf-load-err st pol (at ea 1) (at mem 3)))))
            (cons 2 (xcl-shim-p8-buf-load-err st pol (at ea 1) (at mem 3))))
-          ((and (not pubm) (fx= (at ea 0) 0) (fx> (fx+ (at ea 2) (at mem 3)) 0))
+          ((and (fx= (at ea 0) 2) (not (fx= (at mem 4) 0))
+                (not (null (xcl-tcb-buf-load-err st (at ea 2) (at ea 1) (at mem 3) pk))))
+           (cons 2 (xcl-tcb-buf-load-err st (at ea 2) (at ea 1) (at mem 3) pk)))
+          ((and (not pubm) (not (fx= (at mem 4) 0)) (fx= (at ea 0) 0) (fx> (fx+ (at ea 2) (at mem 3)) 0))
            (if (and (not (null pol)) (fx= (at ea 1) (at ea 2))
                     (xcl-shim-stack-arg-ok-p arch pol (at ea 1) (fx+ (at ea 2) (at mem 3))))
              (cons 1 nil)
              (cons 2 "stack load above the entry stack pointer")))
+          ((fx= (at mem 4) 0) (cons -1 nil))
           (t (cons (if pubm 1 (xcl-load-ex st ea (at mem 3) pubm pk)) nil)))))))
 
 ;; Store-address check for stores whose value is computed later: a secret or clobbered base/index is an error.
@@ -543,18 +773,21 @@
     ((xcl-stk-p v) 4)
     ((and (fx>= pk 6) (fx= v 11))
      (cond ((or (fx= imm 8704) (fx= imm 66624)) 19)
-           ((and (fx>= imm 4096) (fx<= imm 1048576)) (xcl-tcb-hi-with-off imm))
-           ((fx>= imm 4096) 51)
-           (t 0)))
+           ((and (fx>= imm 4096) (fx< imm 131072)) (xcl-tcb-hi-with-off imm))
+           (t 131)))
     ((and (or (fx= pk 6) (fx= pk 8)) (xcl-tcb-hi-p v))
      (let ((bo (xcl-tcb-hi-off v)))
        (cond ((and (fx>= bo 0) (or (fx= (fx+ bo imm) 8704) (fx= (fx+ bo imm) 66624))) 19)
-             ((and (fx>= imm 0) (fx>= bo 0) (fx<= (fx+ bo imm) 1048576)) (xcl-tcb-hi-with-off (fx+ bo imm)))
-             ((fx>= imm 0) 51)
-             (t 0))))
-    ((and (or (fx= pk 6) (fx= pk 8)) (fx= v 19) (fx= imm 32)) 19)
+             ((and (fx>= imm 0) (fx>= bo 0) (fx< (fx+ bo imm) 131072)) (xcl-tcb-hi-with-off (fx+ bo imm)))
+             (t 131))))
+    ;; `CATCH_REC (19) + 32` (proven non-null) yields unguarded `CATCH_REC_NEXT (99)` (NOT `19`); only exact
+    ;; `!= TCB+63392` (`99 -> 107`) + `< TCB+69632` (`107 -> 19`), or `< TCB+63392` (`99 -> 19`),
+    ;; promotes back to `19` inside `xcl-refine`, preventing unbounded `+32` walks past the catch array.
+    ;; Any other arithmetic on TCB/catch pointers produces fail-closed `TCB_DERIVED_BAD (131)`, never `M (0)`.
+    ((and (or (fx= pk 6) (fx= pk 8)) (fx= v 19) (fx= imm 32)) 99)
+    ((xcl-tcb-ptr-p v) 131)
     ((and (fx>= pk 4) (xcl-global-p v) (fx>= imm 0) (fx< imm 4096))
-     (if (and (fx= pk 8) (not (fx= imm 0))) 27 v))
+     (if (fx= imm 0) v 27))
     ((and (fx= v 83) (fx>= imm 0)) 83)
     ((or (fx= (xcl-k v) 3) (fx= v 0)) 0)
     ((and (fx>= imm 0) (fx>= (xcl-ub v) 0)) (xcl-pv (fx+ (xcl-ub v) imm)))
@@ -564,15 +797,17 @@
 (def xcl-add2-v ((a i64) (b i64)) -> i64
   (cond
     ((or (fx= a 2) (fx= b 2)) 2)
+    ((or (xcl-verdict-p a) (xcl-verdict-p b))
+     (if (or (fx= a 15) (fx= b 15) (xcl-abi-bad-p a) (xcl-abi-bad-p b)) 2 22))
     ((or (fx= a 15) (fx= b 15)) 15)
-    ((or (xcl-verdict-p a) (xcl-verdict-p b)) 22)
     ((and (fx= (xcl-k a) 5) (fx>= (xcl-ub b) 0)) (xcl-spv (xcl-splo a) (fx+ (xcl-sphi a) (xcl-ub b))))
     ((and (fx= (xcl-k b) 5) (fx>= (xcl-ub a) 0)) (xcl-spv (xcl-splo b) (fx+ (xcl-sphi b) (xcl-ub a))))
     ((and (fx>= (xcl-ub a) 0) (fx>= (xcl-ub b) 0)) (xcl-pv (fx+ (xcl-ub a) (xcl-ub b))))
     (t (xcl-norm (xcl-join a b)))))
 
 ;; Value of `lea` of mem (materialized RIP-relative or context-derived addresses become M = 0 via xcl-norm/join;
-;; for shims `pk >= 4`, RIP-relative becomes GLOBAL (27), and `[TCB + 0x2200/0x10440]` / `[CATCH_REC + 32]` become CATCH_REC (19)).
+;; for shims `pk >= 4`, RIP-relative becomes GLOBAL (27), `[TCB + 0x2200/0x10440]` becomes CATCH_REC (19), and
+;; `[CATCH_REC + 32]` becomes unguarded CATCH_REC_NEXT (99) requiring exact bounds guards to promote back to 19).
 (def xcl-lea-v (st mem) -> i64
   (xcl-lea-v-ex st mem 0))
 
@@ -583,16 +818,16 @@
          (xv (if (fx>= x 0) (xcl-rv st x) (xcl-pv 0))))
     (cond
       ((or (fx= bv 2) (fx= xv 2)) 2)
+      ((or (xcl-verdict-p bv) (xcl-verdict-p xv))
+       (if (or (fx= bv 15) (fx= xv 15) (xcl-abi-bad-p bv) (xcl-abi-bad-p xv)) 2 22))
       ((or (fx= bv 15) (fx= xv 15)) 15)
-      ((or (xcl-verdict-p bv) (xcl-verdict-p xv)) 22)
-      ((and (fx>= pk 4) (fx= b -2)) 27)
+      ((and (fx>= pk 4) (fx= b -2) (fx= (at mem 3) 8)) 27)
       ((fx= b -2) 0)
       ((and (fx= pk 6) (fx= bv 11) (fx< x 0))
        (cond ((or (fx= d 8704) (fx= d 66624)) 19)
-             ((and (fx>= d 4096) (fx<= d 1048576)) (xcl-tcb-hi-with-off d))
-             ((fx>= d 4096) 51)
-             (t 0)))
-      ((and (fx= pk 6) (fx= bv 19) (fx< x 0) (fx= d 32)) 19)
+             ((and (fx>= d 4096) (fx< d 131072)) (xcl-tcb-hi-with-off d))
+             (t 131)))
+      ((and (fx= pk 6) (fx= bv 19) (fx< x 0) (fx= d 32)) 99)
       ((and (fx= (xcl-k bv) 5) (fx>= (xcl-ub xv) 0))
        (xcl-spv (fx+ (xcl-splo bv) d) (fx+ (fx+ (xcl-sphi bv) d) (fx* (xcl-ub xv) (at mem 5)))))
       (t (xcl-norm (xcl-join bv xv))))))
@@ -620,20 +855,14 @@
       (t
        (let ((dv (xcl-rv st 7))
              (cv (xcl-rv st 1)))
-         (if (or (fx= dv 2) (fx= cv 2) (fx= dv 15) (fx= cv 15) (xcl-verdict-p dv) (xcl-verdict-p cv))
-           (cons st (list "secret or clobbered memory access in stos"))
-           (let ((r
-                   (xcl-store-pol st
-                     (cond
-                       ((xcl-stk-p dv) (vec 1 0 0))
-                       ((fx= dv 0) (vec 6 0 0))
-                       ((fx= (xcl-k dv) 3) (vec 2 0 dv))
-                       (t (vec 3 0 0)))
-                     1
-                     (xcl-rv st 0)
-                     (xcl-rv st spk)
-                     pol)))
-             (cons (xcl-set (xcl-set (xcl-set (car r) 7 (xcl-norm dv)) 1 (xcl-pv 0)) 81 -1) (if (null (cdr r)) nil (list (cdr r)))))))))))
+         (cond
+           ((or (fx= dv 2) (fx= cv 2) (fx= dv 15) (fx= cv 15) (xcl-verdict-p dv) (xcl-verdict-p cv))
+            (cons st (list "secret or clobbered memory access in stos")))
+           ((or (fx>= pk 4) (xcl-tcb-ptr-p dv) (fx= (xcl-k dv) 3) (fx= dv 0))
+            (cons st (list "rep stos forbidden on shim/context/TCB pointer")))
+           (t
+            (let ((r (xcl-store-pol st (if (xcl-stk-p dv) (vec 1 0 0) (vec 3 0 0)) 1 (xcl-rv st 0) (xcl-rv st spk) pol)))
+              (cons (xcl-set (xcl-set (xcl-set (car r) 7 (xcl-norm dv)) 1 (xcl-pv 0)) 81 -1) (if (null (cdr r)) nil (list (cdr r))))))))))))
 
 ;; AArch64 has no red zone: tracked stack accesses must fit in the currently allocated frame
 ;; (except exact incoming caller stack-arg reads on 12-arg AEAD C-ABI shims).
@@ -677,13 +906,35 @@
        (let* ((ea2 (if (or (fx= ek 0) (fx= ek 2)) (vec ek (fx+ (at ea 1) 8) (if (fx= ek 0) (fx+ (at ea 2) 8) (at ea 2))) ea))
               (pol (if (fx> (len av) 4) (at av 4) nil))
               (bad-c (cond
-                       ((and (fx= ek 2) (fx= (at ea 2) 19)) "load from write-only CATCH_REC")
+                       ((and (fx= ek 2) (or (fx= (at ea 2) 19) (fx= (at ea 2) 99) (fx= (at ea 2) 107) (fx= (at ea 2) 123)))
+                        "load from write-only CATCH_REC")
+                       ((and (fx= ek 2) (or (fx= (at ea 2) 131) (xcl-opaque-tcb-p (at ea 2))))
+                        "load through untyped/invalid TCB-derived pointer forbidden")
+                       ((and (fx= ek 2) (fx= (at ea 2) 11)
+                             (or (fx< (at ea 1) 0) (fx> (fx+ (at ea 1) 16) 131072) (xcl-in-catch-arr-p (at ea 1) 16)))
+                        "load from OOB TCB offset or write-only catch-record array forbidden")
+                       ((and (fx= ek 2) (xcl-tcb-hi-p (at ea 2)) (fx>= (xcl-tcb-hi-off (at ea 2)) 0)
+                             (let ((off (fx+ (xcl-tcb-hi-off (at ea 2)) (at ea 1))))
+                               (or (fx< off 4096) (fx> (fx+ off 16) 131072) (xcl-in-catch-arr-p off 16))))
+                        "load through shifted TCB register below TCB_HI range, OOB, or into catch-record array forbidden")
                        ((and (fx= ek 2) (fx= (at ea 2) 59)) "load through caller frame pointer forbidden")
                        ((and (fx= ek 2) (not (null (xcl-cc-ctx-load-err (at ea 2) (at ea 1) 16))))
                         (xcl-cc-ctx-load-err (at ea 2) (at ea 1) 16))
                        ((and (not (null (xcl-cc-leaf-tag pol))) (fx= ek 6))
                         "pointer arithmetic on ctx/outp in ChaCha20 HW leaf (fail closed)")
-                       ((and (fx= ek 2) (fx= (at ea 2) 35)) (xcl-shim-p8-buf-load-err st pol (at ea 1) 16))
+                       ((and (fx>= pk 7) (fx= ek 6))
+                        "indexed/ambiguous load forbidden in outlined trampoline helper")
+                       ((and (fx>= pk 7) (or (fx= ek 3) (fx= ek 4)))
+                        "untyped/global load forbidden in outlined trampoline helper")
+                       ((and (fx>= pk 6) (fx= ek 2) (xcl-tcb-hi-p (at ea 2)) (fx< (xcl-tcb-hi-off (at ea 2)) 0))
+                        "load through untagged shifted TCB register forbidden")
+                       ((and (fx= ek 2) (fx= (at ea 2) 35)
+                             (not (null (xcl-shim-p8-buf-load-err st pol (at ea 1) 16))))
+                        (xcl-shim-p8-buf-load-err st pol (at ea 1) 16))
+                       ((and (fx= ek 2) (not (null (xcl-tcb-buf-load-err st (at ea 2) (at ea 1) 8 pk))))
+                        (xcl-tcb-buf-load-err st (at ea 2) (at ea 1) 8 pk))
+                       ((and (fx= ek 2) (not (null (xcl-tcb-buf-load-err st (at ea2 2) (at ea2 1) 8 pk))))
+                        (xcl-tcb-buf-load-err st (at ea2 2) (at ea2 1) 8 pk))
                        (t nil)))
               (above (and (not pubm) (fx= ek 0) (fx> (fx+ (at ea 2) 16) 0)))
               (arg-ok (and above (not (null pol)) (fx= (at ea 1) (at ea 2))
@@ -752,16 +1003,36 @@
                (cons (xcl-wkeys (car res) (list fk) (xcl-join (xcl-rv st fk) (xcl-norm gv)) fk) (cdr res))
                res))))))))
 
-;; Refine the last unsigned compare a < b / a <= b on a branch edge (taken = t): class 1 jb/lo, 2 jae/hs, 3 jbe/ls,
-;; 4 ja/hi.
+;; Promote guarded `CATCH_REC_NEXT` (`99` = `CATCH_REC + 32`) on exact catch-array bounds edges:
+;; `99 < TCB_HI(63392)` -> `19` (`CATCH_REC`), `99 != TCB_HI(63392)` -> `107` (`CATCH_REC_NEXT_NE_GAP`),
+;; and `107 < TCB_HI(69632)` -> `19` (`CATCH_REC`). Any other comparison or unguarded step leaves it unpromoted.
+(def- xcl-refine-catch (st (r i64) (rv i64) (ov i64) (lt bool) (ne bool))
+  (cond
+    ((and (fx= rv 99) (fx= ov (xcl-tcb-hi-with-off 63392)))
+     (cond (lt (xcl-set st r 19)) (ne (xcl-set st r 107)) (t st)))
+    ((and (fx= rv 107) (fx= ov (xcl-tcb-hi-with-off 69632)) lt)
+     (xcl-set st r 19))
+    (t st)))
+
+;; Refine the last unsigned compare a < b / a <= b / a != b on a branch edge (taken = t):
+;; class 1 jb/lo, 2 jae/hs, 3 jbe/ls, 4 ja/hi, 5 je/eq, 6 jne/ne.
 (def xcl-refine (st ins (taken bool))
-  (let* ((cls (at ins 9)) (a (xcl-rv st 81))
+  (let* ((cls (at ins 9)) (a (xcl-rv st 81)) (b (xcl-rv st 82))
          (lt (if taken (fx= cls 1) (fx= cls 2)))
-         (le (if taken (fx= cls 3) (fx= cls 4))))
-    (if (or (fx< a 0) (not (or lt le)) (not (fx= (xcl-k (xcl-rv st a)) 1))) st
-      (let* ((b (xcl-rv st 82)) (bound (if (fx< b 0) (xcl-rv st 83) (xcl-ub (xcl-rv st b))))
-             (nb (if lt (fx- bound 1) bound)) (ua (xcl-ub (xcl-rv st a))))
-        (if (fx< bound 0) st (xcl-set st a (xcl-pv (if (fx< ua 0) (xcl-max nb 0) (xcl-min ua (xcl-max nb 0))))))))))
+         (le (if taken (fx= cls 3) (fx= cls 4)))
+         (gt (if taken (fx= cls 4) (fx= cls 3)))
+         (ne (if taken (fx= cls 6) (fx= cls 5))))
+    (cond
+      ((fx< a 0) st)
+      ((and (fx>= b 0) (or (fx= (xcl-rv st a) 99) (fx= (xcl-rv st a) 107)))
+       (xcl-refine-catch st a (xcl-rv st a) (xcl-rv st b) lt ne))
+      ((and (fx>= b 0) (or (fx= (xcl-rv st b) 99) (fx= (xcl-rv st b) 107)))
+       (xcl-refine-catch st b (xcl-rv st b) (xcl-rv st a) gt ne))
+      ((or (not (or lt le)) (not (fx= (xcl-k (xcl-rv st a)) 1))) st)
+      (t
+       (let* ((bound (if (fx< b 0) (xcl-rv st 83) (xcl-ub (xcl-rv st b))))
+              (nb (if lt (fx- bound 1) bound)) (ua (xcl-ub (xcl-rv st a))))
+         (if (fx< bound 0) st (xcl-set st a (xcl-pv (if (fx< ua 0) (xcl-max nb 0) (xcl-min ua (xcl-max nb 0)))))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Fixpoint over the decoded leaf
@@ -832,8 +1103,9 @@
          (tgt (at ins 5)))
     (if (and (cdr r) (fx> (xcl-rv st1 84) mx))
       (xcl-err cx1 i (cat "verdict branch inside a loop or taken more than the declared " (str mx) " time(s) on one path"))
-      (let* ((st-t (xcl-zref (xcl-refine st1 ins t) ins t))
-             (st-f (xcl-zref (xcl-refine st1 ins nil) ins nil))
+      (let* ((pk (let ((p (get cx "pol"))) (if (null p) 0 (at p 0))))
+             (st-t (xcl-zref (xcl-refine st1 ins t) ins t pk))
+             (st-f (xcl-zref (xcl-refine st1 ins nil) ins nil pk))
              (cx2 (cond
                     ((fx= tgt -2) (if (null st-t) cx1 (xcl-ret-ext (xcl-mark-exit cx1 2) i st-t)))
                     ((fx= tgt -3) (if (null st-t) cx1 (xcl-ret-trap cx1 i st-t)))
@@ -842,35 +1114,38 @@
 
 ;; Zero/nonzero refinement of a public register on a cbz/cbnz edge (slot 9: 10..13), tbz/tbnz edge (14..15),
 ;; x86-64 `test r, r; je/jne` edge (5..6, `st[83] == -2`), or AArch64 `cmp xR, #0; b.eq/b.ne` (5..6, `st[83] == 0`)
-;; for `REENT_FLAG (38)` (`TC_SAVE_BUF[128]`): returns nil when the edge is infeasible.
-(def xcl-zref (st ins (taken bool))
+;; for `pk == 8`-only `REENT_FLAG (38)` (`TC_SAVE_BUF[136]`): returns nil when the edge is infeasible.
+(def xcl-zref (st ins (taken bool) (pk i64))
   (let ((cls (at ins 9)))
     (cond
       ((and (or (fx= cls 5) (fx= cls 6)) (fx>= (xcl-rv st 81) 0) (fx= (xcl-rv st 82) -1) (fx= (xcl-rv st 83) -2))
        (let* ((r (xcl-rv st 81)) (v (xcl-rv st r)) (zero (if (fx= cls 5) taken (not taken))))
          (cond
+           ((fx= v 123) (xcl-set st r (if zero (xcl-pv 0) 19)))
            ((and zero (or (fx= v 6) (fx= v 14))) nil)
            ((and (not zero) (fx= (xcl-ub v) 0)) nil)
            (t st))))
       ((and (or (fx= cls 5) (fx= cls 6)) (fx>= (xcl-rv st 81) 0) (fx= (xcl-rv st 82) -1) (fx= (xcl-rv st 83) 0))
        (let* ((r (xcl-rv st 81)) (v (xcl-rv st r)) (zero (if (fx= cls 5) taken (not taken))) (fl (xcl-rv st 85)))
          (cond
-           ((not (fx= v 38)) st)
+           ((fx= v 123) (xcl-set st r (if zero (xcl-pv 0) 19)))
+           ((not (and (fx= pk 8) (fx= v 38))) st)
            (zero (if (fx= fl 1) nil (xcl-set (xcl-set st r (xcl-pv 0)) 85 3)))
            ((fx= fl 3) nil)
            (t (xcl-set (xcl-set st r 6) 85 1)))))
       ((or (fx= cls 14) (fx= cls 15))
        (let* ((r (car (at ins 3))) (v (xcl-rv st r)) (bit-nz (if (fx= cls 14) (not taken) taken)))
-         (if (and (fx= v 38) bit-nz)
+         (if (and (fx= pk 8) (fx= v 38) bit-nz)
            (if (fx= (xcl-rv st 85) 3) nil (xcl-set (xcl-set st r 6) 85 1))
            st)))
       ((or (fx< cls 10) (fx> cls 13)) st)
       (t
        (let* ((r (car (at ins 3))) (v (xcl-rv st r)) (zero (if (fx= (fxand cls 1) 0) taken (not taken))) (fl (xcl-rv st 85)))
          (cond
-           ((and (fx= v 38) zero)
+           ((and (fx= v 123) (fx< cls 12)) (xcl-set st r (if zero (xcl-pv 0) 19)))
+           ((and (fx= pk 8) (fx= v 38) zero)
             (cond ((fx>= cls 12) st) ((fx= fl 1) nil) (t (xcl-set (xcl-set st r (xcl-pv 0)) 85 3))))
-           ((fx= v 38)
+           ((and (fx= pk 8) (fx= v 38))
             (if (fx= fl 3) nil (xcl-set (xcl-set st r 6) 85 1)))
            ((and zero (fx>= cls 12)) st)
            ((and zero (or (fx= v 6) (fx= v 14))) nil)
@@ -972,6 +1247,10 @@
                  (xcl-err cx0 i "secret value returned in rax/x0"))
                 ((and (fx>= pk 4) (xcl-verdict-p rv) (not (and open-ok (fx= rv 22))))
                  (xcl-err cx0 i "secret verdict returned in rax/x0 outside open-shim policy"))
+                ((and (fx>= pk 4) (fx<= pk 6) (xcl-abi-bad-p rv))
+                 (xcl-err cx0 i "internal/TCB/stack pointer returned in rax/x0"))
+                ((and (fx>= pk 7) (xcl-tcb-ptr-p rv))
+                 (xcl-err cx0 i "TCB/catch pointer returned in rax/x0"))
                 ((and (not (null cc)) (not (fx= rv 14)))
                  (xcl-err cx0 i "ChaCha20 HW leaf must return exact public constant 1 in rax/x0"))
                 (t cx0))))
@@ -1028,14 +1307,11 @@
                      ((fx>= op 19) (xcl-shim-step-op st ins i cx))
                      (t (xcl-step st ins (get cx "av")))))
                 (cm (get cx "catch-map"))
-                (ci (if (null cm) nil (get cm i)))
                 (st0 (cond
                        ((fx= pk 7) (xcl-shim-tc-helper-track st (car r) ins (get cx "sym")))
                        ((fx= pk 8) (xcl-shim-p8-track st (car r) ins (at pol 2)))
                        (t (car r))))
-                (st-nxt (if (and (fx= pk 6) (fx= op 12) (not (null ci)) (pairp (at ins 2)))
-                          (xcl-set st0 (car (at ins 2)) (xcl-global-with-ci ci))
-                          st0))
+                (st-nxt (xcl-shim-apply-reloc st st0 ins cm i pk))
                 (cx1 (xcl-errs cx i (cdr r)))
                 (cx2 (if (fx= op 18) (xcl-shim-prop-catch cx1 i ins st-nxt) cx1))
                 (j (fx+ i 1)))
@@ -1429,6 +1705,9 @@
         (cond
           ((fx> (fx+ p0 n) end) (xcl-bad 0 "truncated"))
           ((fx= k 7) (xcl-ins n 0 (list 80) (list 0) nil -1 nm))
+          ((and (not byte) (fx= (xcl-ow pf rex) 8) (or (fx= k 0) (fx= k 5)))
+           (let ((imm (xcl-s32 code (fx+ q 1))))
+             (vec-set (xcl-ins n 11 (list 0 80) (list 0) nil -1 nm) 9 (if (fx= k 0) imm (fx- 0 imm)))))
           (t (xcl-ins n 0 (list 0 80) (xcl-alu-ss k (list 0)) nil -1 nm))))
       (let ((mr (xcl-modrm code (fx+ q 1) end rex)))
         (if (null mr) (xcl-bad 0 "truncated")
@@ -1571,7 +1850,7 @@
            (cond
              ((fx= (at mr 1) 3) (xcl-bad n "lea with a register operand"))
              ((or (fx= w 8) (fx= (at (at mr 4) 0) -2))
-              (xcl-ins n 12 (list gk) (if (fx= w 2) (list gk) nil) (xcl-memw (at mr 4) 0 0) -1 "lea"))
+              (xcl-ins n 12 (list gk) (if (fx= w 2) (list gk) nil) (xcl-memw (at mr 4) w 0) -1 "lea"))
              ((fx= w 2) (xcl-ins n 0 (list gk) (cons gk (xcl-mregs (at mr 4))) nil -1 "lea"))
              (t (xcl-ins n 0 (list gk) (xcl-mregs (at mr 4)) nil -1 "lea"))))
           ((not (fx= (fxand (at mr 2) 7) 0)) (xcl-bad n "unmodeled C6/C7"))
