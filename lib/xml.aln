@@ -250,14 +250,23 @@
           (t (bind (cp size) (scalar s i n b)
                (if (char? cp) (plain-end-raw-tail s (fx+ i size) n) -1)))))))
 
-  ;; Borrow-free 7-byte SWAR7 + i64-ctz scanner for raw sections (comments/CDATA/PIs): stops on CR, bad ctrl/UTF-8, or n.
+  ;; Broadcasts byte c (0..255) across all 8 lanes of an untagged u64 (folds to one movabs; zero BigInt literals).
+  (defmacro swar8-u64 (c)
+    `(u64* (u64 72340172838076673) (u64 ,c)))
+
+  ;; Converts an 8-byte u64 high-bit mask (bits 7,15,..,63) to exact first byte offset 0..7 with zero BigInt boxing.
+  (defmacro swar8-hit (m)
+    `(let ((sh# (u64->i64 (u64-shr ,m 7))))
+       (fxshr (i64-ctz (if (fixnump sh#) sh# 1)) 3)))
+
+  ;; 8-byte untagged u64 SWAR + i64-ctz scanner for raw sections (comments/CDATA/PIs): power-of-2 stride 8, zero div-by-7!
   (def- plain-end-raw ((s str) (i i64) (n i64)) -> i64
-    (if (fx<= (fx+ i 7) n)
-      (let* ((w (bytes-u56-at s i))
-             (m (fxand (fxor w (fxxor (fx+ w (swar7 96)) -1)) (swar7 128))))
-        (if (fx= m 0)
-          (plain-end-raw s (fx+ i 7) n)
-          (let* ((hit (fx+ i (fxshr (i64-ctz m) 3)))
+    (if (fx<= (fx+ i 8) n)
+      (let* ((w (bytes-u64-at s i))
+             (m (u64-and (u64-or w (u64- w (swar8-u64 32))) (swar8-u64 128))))
+        (if (u64= m (u64 0))
+          (plain-end-raw s (fx+ i 8) n)
+          (let* ((hit (fx+ i (swar8-hit m)))
                  (b (byte s hit)))
             (cond
               ((fx= b 13) hit)
@@ -304,18 +313,17 @@
   (def- skip-spaces ((s str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (fx= (byte s i) 32)) (skip-spaces s (fx+ i 1) n) i))
 
-  ;; Scans 7 text bytes per iteration via borrow-free SWAR7 + i64-ctz (strictly self-tail-recursive for Wasm32 O(1) stack).
+  ;; Scans 8 text bytes per iteration via zero-spill sequential untagged u64 SWAR (power-of-2 stride 8, zero div-by-7!).
   (def- plain-end-text-loop ((s str) (i i64) (n i64)) -> i64
-    (if (fx<= (fx+ i 7) n)
-      (let* ((w (bytes-u56-at s i))
-             (a0 (fx+ w (swar7 96)))
-             (a1 (fx+ (fxxor w (swar7 38)) (swar7 127)))
-             (a2 (fx+ (fxxor w (swar7 60)) (swar7 127)))
-             (a3 (fx+ (fxxor w (swar7 93)) (swar7 127)))
-             (m (fxand (fxor w (fxxor (fxand (fxand a0 a1) (fxand a2 a3)) -1)) (swar7 128))))
-        (if (fx= m 0)
-          (plain-end-text-loop s (fx+ i 7) n)
-          (let* ((hit (fx+ i (fxshr (i64-ctz m) 3))) (b (byte s hit)))
+    (if (fx<= (fx+ i 8) n)
+      (let* ((w (bytes-u64-at s i))
+             (m0 (u64-or w (u64- w (swar8-u64 32))))
+             (m1 (u64-or m0 (u64- (u64-xor w (swar8-u64 60)) (swar8-u64 1))))
+             (m2 (u64-or m1 (u64- (u64-xor w (swar8-u64 38)) (swar8-u64 1))))
+             (m (u64-and (u64-or m2 (u64- (u64-xor w (swar8-u64 93)) (swar8-u64 1))) (swar8-u64 128))))
+        (if (u64= m (u64 0))
+          (plain-end-text-loop s (fx+ i 8) n)
+          (let* ((hit (fx+ i (swar8-hit m))) (b (byte s hit)))
             (cond
               ((or (fx= b 60) (fx= b 38) (fx= b 13)) hit)
               ((fx= b 93) (if (string-eq-at s hit "]]>") -2 (plain-end-text-loop s (fx+ hit 1) n)))
@@ -325,7 +333,7 @@
                    (if (char? cp) (plain-end-text-loop s (fx+ hit size) n) -1)))))))
       (plain-end-text-tail s i n)))
 
-  ;; Scans XML element text starting at i, fast-skipping leading LF/SP/TAB indentation before SWAR7.
+  ;; Scans XML element text starting at i, fast-skipping leading LF/SP/TAB indentation before 8B u64 SWAR.
   (def- plain-end-text ((s str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (fx= (byte s i) 10))
       (let ((j (skip-text-indent s (fx+ i 1) n)))
@@ -333,39 +341,39 @@
       (plain-end-text-loop s i n)))
 
   ;; Scalar tail for quoted attribute values starting at i.
-  (def- plain-end-attr-tail ((s str) (i i64) (n i64) (q i64) (mq i64)) -> i64
+  (def- plain-end-attr-tail ((s str) (i i64) (n i64) (q i64)) -> i64
     (if (fx>= i n) n
       (let ((b (byte s i)))
         (cond
           ((or (fx= b q) (fx= b 38) (fx= b 60) (fx= b 13) (fx= b 9) (fx= b 10)) i)
-          ((fx< b 128) (if (fx>= b 32) (plain-end-attr-tail s (fx+ i 1) n q mq) -1))
+          ((fx< b 128) (if (fx>= b 32) (plain-end-attr-tail s (fx+ i 1) n q) -1))
           (t (bind (cp size) (scalar s i n b)
-               (if (char? cp) (plain-end-attr-tail s (fx+ i size) n q mq) -1)))))))
+               (if (char? cp) (plain-end-attr-tail s (fx+ i size) n q) -1)))))))
 
-  ;; Borrow-free 7-byte SWAR7 + i64-ctz scanner for quoted attribute values (strictly self-tail-recursive).
-  (def- plain-end-attr ((s str) (i i64) (n i64) (q i64) (mq i64)) -> i64
-    (if (fx<= (fx+ i 7) n)
-      (let* ((w (bytes-u56-at s i))
-             (a0 (fx+ w (swar7 96)))
-             (a1 (fx+ (fxxor w mq) (swar7 127)))
-             (a2 (fx+ (fxxor w (swar7 38)) (swar7 127)))
-             (a3 (fx+ (fxxor w (swar7 60)) (swar7 127)))
-             (m (fxand (fxor w (fxxor (fxand (fxand a0 a1) (fxand a2 a3)) -1)) (swar7 128))))
-        (if (fx= m 0)
-          (plain-end-attr s (fx+ i 7) n q mq)
-          (let* ((hit (fx+ i (fxshr (i64-ctz m) 3))) (b (byte s hit)))
+  ;; 8-byte untagged u64 SWAR scanner for quoted attribute values (4 params, power-of-2 stride 8, zero div-by-7!).
+  (def- plain-end-attr ((s str) (i i64) (n i64) (q i64)) -> i64
+    (if (fx<= (fx+ i 8) n)
+      (let* ((w (bytes-u64-at s i))
+             (mq (if (fx= q 34) (swar8-u64 34) (swar8-u64 39)))
+             (m0 (u64-or w (u64- w (swar8-u64 32))))
+             (m1 (u64-or m0 (u64- (u64-xor w mq) (swar8-u64 1))))
+             (m2 (u64-or m1 (u64- (u64-xor w (swar8-u64 38)) (swar8-u64 1))))
+             (m (u64-and (u64-or m2 (u64- (u64-xor w (swar8-u64 60)) (swar8-u64 1))) (swar8-u64 128))))
+        (if (u64= m (u64 0))
+          (plain-end-attr s (fx+ i 8) n q)
+          (let* ((hit (fx+ i (swar8-hit m))) (b (byte s hit)))
             (cond
               ((or (fx= b q) (fx= b 38) (fx= b 60) (fx= b 13) (fx= b 9) (fx= b 10)) hit)
               ((fx< b 128) -1)
               (t (bind (cp size) (scalar s hit n b)
-                   (if (char? cp) (plain-end-attr s (fx+ hit size) n q mq) -1)))))))
-      (plain-end-attr-tail s i n q mq)))
+                   (if (char? cp) (plain-end-attr s (fx+ hit size) n q) -1)))))))
+      (plain-end-attr-tail s i n q)))
 
-  ;; Dispatches plain-end to the mode-specialized SWAR7 scanner (-1 raw, 0 text, 34/39 attribute quote).
+  ;; Dispatches plain-end to the mode-specialized 8B u64 SWAR scanner (-1 raw, 0 text, 34/39 attribute quote).
   (def- plain-end ((s str) (i i64) (n i64) (mode i64)) -> i64
     (cond
       ((fx= mode 0) (plain-end-text s i n))
-      ((fx> mode 0) (plain-end-attr s i n mode (if (fx= mode 34) (swar7 34) (swar7 39))))
+      ((fx> mode 0) (plain-end-attr s i n mode))
       (t (plain-end-raw s i n))))
 
   ;; Report malformed UTF-8/XML Char separately from a forbidden literal CDATA close.
@@ -602,7 +610,7 @@
                (if (attr-in-list? rev key) (values nil nil "xml: duplicate attribute" 0 0)
                  (let* ((q0 (if (and (fx< (fx+ k 1) n) (fx= (byte s k) 61)) (byte s (fx+ k 1)) -1))
                         (ve (if (or (fx= q0 34) (fx= q0 39))
-                              (plain-end-attr s (fx+ k 2) n q0 (if (fx= q0 34) (swar7 34) (swar7 39))) -1)))
+                              (plain-end-attr s (fx+ k 2) n q0) -1)))
                    (bind (ok value end)
                      (if (and (fx>= ve 0) (fx< ve n) (fx= (byte s ve) q0))
                        (let ((vs (fx+ k 2))) (values t (if (fx= vs ve) "" (sub s vs ve)) ve))
@@ -1608,12 +1616,20 @@
       (values (make-xmlname (nsscope-def-uri scope) (sub s j k)) "")
       (bind (xnm _ msg) (expand-prefixed-span s j col k nlut scope) (values xnm msg))))
 
-  ;; Compares s[a..a+m) against s2[b..b+m) byte-for-byte without allocating a slice.
+  ;; Compares s[a..a+m) against s2[b..b+m) via 8B/4B/2B word loads without allocating a slice.
   (def- bytes-eq-at? ((s str) (a i64) (s2 str) (b i64) (m i64)) -> bool
     (cond
-      ((fx<= m 0) t)
-      ((not (fx= (byte s a) (byte s2 b))) nil)
-      (t (bytes-eq-at? s (fx+ a 1) s2 (fx+ b 1) (fx- m 1)))))
+      ((fx>= m 8)
+       (and (u64= (bytes-u64-at s a) (bytes-u64-at s2 b))
+            (bytes-eq-at? s (fx+ a 8) s2 (fx+ b 8) (fx- m 8))))
+      ((fx>= m 4)
+       (and (fx= (bytes-u32-at s a) (bytes-u32-at s2 b))
+            (bytes-eq-at? s (fx+ a 4) s2 (fx+ b 4) (fx- m 4))))
+      ((fx>= m 2)
+       (and (fx= (bytes-u16-at s a) (bytes-u16-at s2 b))
+            (bytes-eq-at? s (fx+ a 2) s2 (fx+ b 2) (fx- m 2))))
+      ((fx= m 1) (fx= (byte s a) (byte s2 b)))
+      (t t)))
 
   ;; Matches closing tag `</s[j..k)>` directly against source slice (zero intermediate raw tag string alloc).
   (def- close-end-span ((s str) (i i64) (n i64) (tj i64) (tlen i64)) -> i64
@@ -1660,7 +1676,7 @@
                  (values 2 nil nil "" 0 0)
                  (let* ((q0 (if (and (fx< (fx+ k 1) n) (fx= (byte s k) 61)) (byte s (fx+ k 1)) -1))
                         (ve (if (or (fx= q0 34) (fx= q0 39))
-                              (plain-end-attr s (fx+ k 2) n q0 (if (fx= q0 34) (swar7 34) (swar7 39))) -1)))
+                              (plain-end-attr s (fx+ k 2) n q0) -1)))
                    (bind (ok value end)
                      (cond
                        ((and (fx>= ve 0) (fx< ve n) (fx= (byte s ve) q0))
