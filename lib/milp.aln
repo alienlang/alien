@@ -49,20 +49,19 @@
   ;; Exposes the incumbent coordinates on a node-limit return.
   (def candidate-x ((x Candidate)) -> f64-vec (lp/candidate-x x))
 
-  ;; Stores an inherited lower bound. Unbounded ancestors have no finite bound.
-  (struct Job (box lp/Bounds) (open bool) (bound f64) (ticket i64))
+  ;; Stores an inherited exact dyadic lower bound. Unbounded ancestors have no finite bound.
+  (struct Job (box lp/Bounds) (open bool) (bound ex/Dyadic) (ticket i64))
 
   ;; Leftist priority queue keeps heap merges logarithmic without mutable task objects.
   (data Queue (Empty) (Node (rank i64) (job Job) (left Queue) (right Queue)))
 
-  ;; Unbounded ancestors sort first; increasing job tickets provide stable FIFO ties.
+  ;; Unbounded ancestors sort first; exact dyadic lower bounds keep best-bound order shift-invariant.
   (def- earlier? ((a Job) (b Job)) -> bool
     (cond
       ((and (job-open a) (not (job-open b))) t)
       ((and (job-open b) (not (job-open a))) nil)
-      ((f64< (job-bound a) (job-bound b)) t)
-      ((f64> (job-bound a) (job-bound b)) nil)
-      (t (fx< (job-ticket a) (job-ticket b)))))
+      (t (let ((cmp (ex/dyadic-cmp (job-bound a) (job-bound b))))
+           (cond ((fx< cmp 0) t) ((fx> cmp 0) nil) (t (fx< (job-ticket a) (job-ticket b))))))))
 
   ;; Rank is the length of the shortest path to an empty subtree.
   (def- rank ((q Queue)) -> i64
@@ -84,30 +83,31 @@
           (if (earlier? j k) (leftist-node j l (merge-queue r b)) (leftist-node k m (merge-queue a s))))))))
 
   ;; Grants earlier insertion to the floor branch on ties, tightening rather than replacing bounds.
-  (def- branches ((q Queue) (box lp/Bounds) (j i64) (v f64) (value f64) (ray bool) (id i64)) -> Queue
+  (def- branches ((q Queue) (box lp/Bounds) (j i64) (v f64) (value ex/Dyadic) (ray bool) (id i64)) -> Queue
     (let* ((lo (lp/bounds-lo box)) (hi (lp/bounds-hi box)) (old-lo (at lo j)) (old-hi (at hi j))
            (f (lp/floor-f v)) (c (lp/ceil-f v))
            (le (lp/make-bounds lo (put hi j (if (null old-hi) f (min-f old-hi f)))))
            (ge (lp/make-bounds (put lo j (if (null old-lo) c (max-f old-lo c))) hi)))
       (merge-queue q (leftist-node (make-job le ray value id) (Node 1 (make-job ge ray value (fx+ id 1)) (Empty) (Empty)) (Empty)))))
 
-  ;; Leave room for LP objective roundoff even when an integer objective has exact unit spacing.
-  (def- prunable? ((model lp/Model) (open bool) (bound f64) (best (res/Option Candidate))) -> bool
+  ;; Shift-invariant pruning via exact dyadic difference (bound - incumbent), leaving room for lattice/LP roundoff.
+  (def- prunable? ((model lp/Model) (open bool) (bound ex/Dyadic) (best (res/Option Candidate))) -> bool
     (match best
       ((res/None) nil)
       ((res/Some b)
        (and (not open)
-         (let* ((value (lp/candidate-value b)) (scale (abs-f value))
+         (let* ((diff (ex/dyadic-round-down (ex/dyadic-sub bound (lp/candidate-exact b))))
+                (scale (max-f (abs-f (lp/candidate-value b)) (lp/model-c-scale model)))
                 (delta (if (lp/model-lattice model)
                          (f64- (min-f 0.49 (max-f 1e-6 (f64* 1e-9 (f64+ 1.0 scale)))) 1.0)
-                         (f64* 1e-9 (max-f 1.0 scale)))))
-           (f64> (f64- bound value) delta))))))
+                         1e-9)))
+           (and (finite-f? diff) (f64> diff delta)))))))
 
-  ;; Stable ties retain the earlier certified incumbent.
+  ;; Shift-invariant incumbent update using exact dyadic objective comparison; exact ties retain the earlier incumbent.
   (def- improve ((best (res/Option Candidate)) (x Candidate)) -> (res/Option Candidate)
     (match best
       ((res/None) (res/Some x))
-      ((res/Some b) (if (f64< (lp/candidate-value x) (lp/candidate-value b)) (res/Some x) best))))
+      ((res/Some b) (if (ex/dyadic-lt? (lp/candidate-exact x) (lp/candidate-exact b)) (res/Some x) best))))
 
   ;; With no frontier left, the incumbent is optimal, or the model is infeasible.
   (def- finished ((best (res/Option Candidate))) -> MilpResult
@@ -116,7 +116,7 @@
       ((res/Some b) (MilpOptimal (lp/candidate-value b) (lp/candidate-x b)))))
 
   ;; Splits box around an infeasible exact integer coordinate v when it is the sole unfixed integer variable.
-  (def- exclude-branches ((q Queue) (box lp/Bounds) (j i64) (v f64) (value f64) (ray bool) (id i64)) -> Queue
+  (def- exclude-branches ((q Queue) (box lp/Bounds) (j i64) (v f64) (value ex/Dyadic) (ray bool) (id i64)) -> Queue
     (let* ((lo (lp/bounds-lo box)) (hi (lp/bounds-hi box)) (old-lo (at lo j)) (old-hi (at hi j))
            (f (f64- v 1.0)) (c (f64+ v 1.0))
            (le (lp/make-bounds lo (put hi j (if (null old-hi) f (min-f old-hi f)))))
@@ -128,13 +128,107 @@
     (LegNext (q Queue) (left i64) (ticket i64) (best (res/Option Candidate)))
     (LegDone (res MilpResult)))
 
+  ;; Computes an exact integer split point strictly inside unfixed coordinate k's box bounds, or NaN if at integer-range boundary.
+  (def- unfixed-cut ((old-lo (? f64)) (old-hi (? f64)) (v f64)) -> f64
+    (let ((cut
+            (cond
+              ((and (not (null old-lo)) (not (null old-hi)))
+               (cond
+                 ((and (not (f64< v old-lo)) (f64< v old-hi)) v)
+                 ((f64= v old-hi) (f64- old-hi 1.0))
+                 (t
+                  (f64+ old-lo (lp/floor-f (f64* 0.5 (f64- old-hi old-lo)))))))
+              ((not (null old-lo))
+               (let ((c (if (not (f64< v old-lo)) v old-lo)))
+                 (if (f64< c 4503599627370496.0) c (f64- c 1.0))))
+              ((not (null old-hi))
+               (if (not (f64> v old-hi)) (f64- v 1.0) (f64- old-hi 1.0)))
+              (t (if (f64< v 4503599627370496.0) v (f64- v 1.0))))))
+      (if (and (not (f64> (abs-f cut) 4503599627370496.0))
+               (not (f64> (abs-f (f64+ cut 1.0)) 4503599627370496.0)))
+        cut
+        (f64/ 0.0 0.0))))
+
+  ;; Splits unfixed integer coordinate k around cut so both children strictly shrink box while covering box intersect Z.
+  (def- split-unfixed ((q Queue) (box lp/Bounds) (k i64) (cut f64) (value ex/Dyadic) (id i64)) -> Queue
+    (let* ((lo (lp/bounds-lo box)) (hi (lp/bounds-hi box)) (old-lo (at lo k)) (old-hi (at hi k))
+           (le (lp/make-bounds lo (put hi k (if (null old-hi) cut (min-f old-hi cut)))))
+           (ge (lp/make-bounds (put lo k (if (null old-lo) (f64+ cut 1.0) (max-f old-lo (f64+ cut 1.0)))) hi)))
+      (merge-queue q (leftist-node (make-job le nil value id) (Node 1 (make-job ge nil value (fx+ id 1)) (Empty) (Empty)) (Empty)))))
+
+  ;; Branches on unfixed integer coordinate k when an integral candidate still has an unclosed gap, else fails closed.
+  (def- branch-unfixed ((msg str) (box lp/Bounds) (exact f64-vec) (value ex/Dyadic) (k i64)
+                        (rest Queue) (left i64) (ticket i64) (best1 (res/Option Candidate))) -> LegStep
+    (if (fx< k 0) (LegDone (MilpInvalid msg))
+      (let ((cut (unfixed-cut (at (lp/bounds-lo box) k) (at (lp/bounds-hi box) k) (f64-vec-ref exact k))))
+        (if (finite-f? cut)
+          (LegNext (split-unfixed rest box k cut value ticket) left (fx+ ticket 2) best1)
+          (LegDone (MilpInvalid msg))))))
+
+  ;; Certifies candidate b against exact dyadic lower bound value, exact primal feasibility, dual tightness, and active re-certification:
+  ;; 0.5 on integer lattices; on MILPs capped by 1e-6 * min |c_j| (both gap and inexact ULP noise); on pure LPs exact-feasible
+  ;; tight gaps accept directly while inexact/relative/negative gaps require tight dual + active-objective re-certification.
+  (def- accept-candidate ((msg str) (tight bool) (cs-ok bool) (model lp/Model) (box lp/Bounds) (x f64-vec) (exact f64-vec)
+                          (value ex/Dyadic) (b Candidate) (j i64) (rest Queue) (left i64) (ticket i64)
+                          (pivots i64) (best (res/Option Candidate))) -> LegStep
+    (let* ((gap-dy (ex/dyadic-sub (lp/candidate-exact b) value))
+           (gap (ex/dyadic-round-up gap-dy))
+           (gap-lo (ex/dyadic-round-down gap-dy)))
+      (cond
+        ((or (not (finite-f? gap)) (not (finite-f? gap-lo))) (LegDone (MilpInvalid msg)))
+        ((lp/model-lattice model)
+         (let ((best1 (improve best b)))
+           (cond
+             ((not (f64> gap 0.5)) (LegNext rest left ticket best1))
+             ((fx>= j 0)
+              (LegNext (branches rest box j (f64-vec-ref x j) value nil ticket) left (fx+ ticket 2) best1))
+             (t (branch-unfixed msg box exact value (lp/unfixed-int model box x exact 0 -1 -1.0 -1.0)
+                  rest left ticket best1)))))
+        ((lp/has-integer? model 0)
+         (let* ((milp-cap (max-f 1e-9 (f64* 1e-6 (lp/min-nonzero-cost model 0 -1.0))))
+                (neg-ok (not (f64< gap-lo (f64- 0.0 milp-cap))))
+                (ex-feas (lp/exact-feasible? model box (lp/candidate-x b)))
+                (ulp-ok (or ex-feas (not (f64> (lp/cont-ulp-noise model box (lp/candidate-x b) 0 0.0) milp-cap))))
+                (safe-inc (and neg-ok ulp-ok))
+                (best1 (if safe-inc (improve best b) best)))
+           (cond
+             ((and safe-inc (not (f64> gap 1e-9))) (LegNext rest left ticket best1))
+             ((fx>= j 0)
+              (LegNext (branches rest box j (f64-vec-ref x j) value nil ticket) left (fx+ ticket 2) best1))
+             (t
+              (let ((k (lp/unfixed-int model box x exact 0 -1 -1.0 -1.0)))
+                (cond
+                  ((fx>= k 0)
+                   (branch-unfixed msg box exact value k rest left ticket best1))
+                  ((or (not tight) (not safe-inc))
+                   (LegDone (MilpInvalid msg)))
+                  (t
+                   (let* ((cs (lp/cont-obj-scale model box (lp/candidate-x b)))
+                          (raw-tol (if (finite-f? cs) (max-f 1e-9 (f64* 1e-11 cs)) 1e-9))
+                          (leaf-tol (min-f raw-tol milp-cap)))
+                     (if (not (f64> gap leaf-tol))
+                       (LegNext rest left ticket best1)
+                       (LegDone (MilpInvalid msg)))))))))))
+        (t
+         (let ((ex-feas (lp/exact-feasible? model box (lp/candidate-x b))))
+           (if (and ex-feas (not (f64> gap 1e-9)))
+             (LegNext rest left ticket (improve best b))
+             (let* ((cs (lp/cont-obj-scale model box (lp/candidate-x b)))
+                    (raw-tol (if (finite-f? cs) (max-f 1e-9 (f64* 1e-11 cs)) 1e-9))
+                    (abs-gap (max-f (abs-f gap-lo) (abs-f gap)))
+                    (same-x (not (lp/snapped? x (lp/candidate-x b) 0))))
+               (if (and tight (not (f64> abs-gap raw-tol))
+                        (lp/active-recertify? model box (lp/candidate-x b) gap-lo gap ex-feas (and cs-ok same-x) pivots 3))
+                 (LegNext rest left ticket (improve best b))
+                 (LegDone (MilpInvalid msg))))))))))
+
   ;; Re-solves the continuous slice with all integer coordinates fixed when an integral point misses exact row signs.
-  (def- accept-mixed ((model lp/Model) (box lp/Bounds) (exact f64-vec) (value f64) (rest Queue)
+  (def- accept-mixed ((model lp/Model) (box lp/Bounds) (exact f64-vec) (value ex/Dyadic) (tight bool) (cs-ok bool) (rest Queue)
                       (left i64) (ticket i64) (pivots i64) (best (res/Option Candidate))) -> LegStep
     (if (lp/all-ints-fixed? model box 0)
       (match (lp/certify model box exact nil nil)
         ((res/None) (LegDone (MilpInvalid "milp: rounded point failed its primal certificate")))
-        ((res/Some b) (LegNext rest left ticket (improve best b))))
+        ((res/Some b) (accept-candidate "milp: LP primal-dual gap" tight cs-ok model box exact exact value b -1 rest left ticket pivots best)))
       (let ((fbox (lp/fix-integers model box exact)))
         (match (lp/probe model fbox pivots)
           ((lp/Bad e) (LegDone (MilpInvalid e)))
@@ -143,17 +237,15 @@
              (if (fx< k 0) (LegDone (MilpInvalid "milp: rounded point failed its primal certificate"))
                (LegNext (exclude-branches rest box k (f64-vec-ref exact k) value nil ticket)
                  left (fx+ ticket 2) best))))
-          ((lp/Pending x2 _v2 ray2)
+          ((lp/Pending x2 _v2 _eb2 ray2 t2 cs2)
            (if ray2 (LegDone (MilpInvalid "milp: inconsistent fixed-integer relaxation"))
              (match (lp/certify model fbox x2 nil nil)
                ((res/None) (LegDone (MilpInvalid "milp: rounded point failed its primal certificate")))
                ((res/Some b)
-                (if (f64> (f64- (lp/candidate-value b) value) (f64* 1e-9 (max-f 1.0 (abs-f value))))
-                  (LegDone (MilpInvalid "milp: fixed-integer objective gap"))
-                  (LegNext rest left ticket (improve best b)))))))))))
+                (accept-candidate "milp: fixed-integer objective gap" t2 cs2 model box exact exact value b -1 rest left ticket pivots best)))))))))
 
   ;; An unbounded LP or snapped integer coordinate requires exact certification; mixed integral points re-verify fixed integers.
-  (def- accept ((model lp/Model) (job Job) (x f64-vec) (value f64) (ray bool) (rest Queue)
+  (def- accept ((model lp/Model) (job Job) (x f64-vec) (value ex/Dyadic) (ray bool) (tight bool) (cs-ok bool) (rest Queue)
                 (left i64) (ticket i64) (pivots i64) (best (res/Option Candidate))) -> LegStep
     (let* ((box (job-box job)) (exact (lp/snap model x (f64-vec-make (len x) 0.0) 0))
            (moved (lp/snapped? x exact 0)) (j (lp/branch-index model box x 0 -1 0.0)))
@@ -164,16 +256,18 @@
             (cond
               ((fx>= j 0)
                (LegNext (branches rest box j (f64-vec-ref x j) value ray ticket) left (fx+ ticket 2) best))
-              ((not ray) (accept-mixed model box exact value rest left ticket pivots best))
+              ((not ray) (accept-mixed model box exact value tight cs-ok rest left ticket pivots best))
               (t (LegDone (MilpInvalid "milp: rounded point failed its primal certificate")))))
-           ((res/Some b) (if ray (LegDone (MilpUnbounded)) (LegNext rest left ticket (improve best b))))))
+           ((res/Some b)
+            (if ray (LegDone (MilpUnbounded))
+              (accept-candidate "milp: snapped integer objective gap" tight nil model box x exact value b j rest left ticket pivots best)))))
         ((lp/has-integer? model 0)
          (match (lp/certify model box exact nil t)
-           ((res/Some b) (LegNext rest left ticket (improve best b)))
-           ((res/None) (accept-mixed model box exact value rest left ticket pivots best))))
+           ((res/Some b) (accept-candidate "milp: LP primal-dual gap" tight cs-ok model box x exact value b j rest left ticket pivots best))
+           ((res/None) (accept-mixed model box exact value tight cs-ok rest left ticket pivots best))))
         (t (match (lp/certify model box exact nil nil)
              ((res/None) (LegDone (MilpInvalid "milp: rounded point failed its primal certificate")))
-             ((res/Some b) (LegNext rest left ticket (improve best b))))))))
+             ((res/Some b) (accept-candidate "milp: LP primal-dual gap" tight cs-ok model box x exact value b -1 rest left ticket pivots best)))))))
 
   ;; Pops the smallest certified lower bound before spending one node of the relaxation budget.
   (def- search ((model lp/Model) (queue Queue) (left i64) (ticket i64) (pivots i64)
@@ -190,14 +284,14 @@
                 (match (lp/probe model box pivots)
                   ((lp/Dead) (search model rest remaining ticket pivots best))
                   ((lp/Bad e) (MilpInvalid e))
-                  ((lp/Pending x value ray)
-                   (if (prunable? model ray value best) (search model rest remaining ticket pivots best)
+                  ((lp/Pending x _v eb ray tight cs-ok)
+                   (if (prunable? model ray eb best) (search model rest remaining ticket pivots best)
                      (let ((j (lp/branch-index model box x 0 -1 1e-9)))
                        (if (fx< j 0)
-                         (match (accept model job x value ray rest remaining ticket pivots best)
+                         (match (accept model job x eb ray tight cs-ok rest remaining ticket pivots best)
                            ((LegDone res) res)
                            ((LegNext q1 l1 t1 b1) (search model q1 l1 t1 pivots b1)))
-                         (search model (branches rest box j (f64-vec-ref x j) value ray ticket) remaining
+                         (search model (branches rest box j (f64-vec-ref x j) eb ray ticket) remaining
                            (fx+ ticket 2) pivots best)))))))))))))
 
   ;; A model without variables is feasible precisely when every row contains zero.
@@ -228,12 +322,15 @@
            ((mtab/B01Opt obj ones) (MilpOptimal obj (unpack-bin01 ones (f64-vec-make w 0.0) 0 w)))
            ((mtab/B01Inf) (MilpInfeasible))
            ((mtab/B01Lim hasb obj ones)
-            (MilpNodeLimit (if hasb (res/Some (lp/make-candidate obj (unpack-bin01 ones (f64-vec-make w 0.0) 0 w))) (res/None))))
+            (MilpNodeLimit (if hasb (res/Some (lp/make-candidate obj (unpack-bin01 ones (f64-vec-make w 0.0) 0 w) (ex/f64->dyadic obj))) (res/None))))
            ((mtab/B01Fallback)
             (let* ((m (lp/build-model a b c integer w lo hi)) (box (lp/make-bounds lo hi)))
               (if (lp/bounds-valid? m box 0)
-                (search m (Node 1 (make-job (lp/round-bounds m box) t 0.0 0) (Empty) (Empty)) budget 1
-                  (lim/optlimits-max-pivots limits) (res/None))
+                (let ((rbox (lp/round-bounds-checked m box)))
+                  (if (null rbox)
+                    (MilpInvalid "milp: non-representable fixed variable")
+                    (search m (Node 1 (make-job rbox t (ex/dyadic-zero) 0) (Empty) (Empty)) budget 1
+                      (lim/optlimits-max-pivots limits) (res/None))))
                 (MilpInvalid "milp: invalid bound or integer mask")))))))))
 
   ;; Returns the exact total value of the selected knapsack items.
