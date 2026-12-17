@@ -5658,6 +5658,10 @@ static bool handle_line(RtState *st, int fd, char *line) {
                 send_err(fd, req_id, 0, "ERR_INVALID_ARG", "KERNEL_LOAD DYN_SMEM out of u32 range");
                 return true;
             }
+            if (!is_ptx) {
+                send_err(fd, req_id, 0, "ERR_UNSUPPORTED", "KERNEL_LOAD DYN_SMEM requires a PTX kernel");
+                return true;
+            }
             dyn_smem = (uint32_t)dv;
         }
         RtAlias aliases[RT_MAX_ALIASES];

@@ -213,6 +213,10 @@ static inline void rt_park_wake(_Atomic uint32_t *uaddr) {
 #define RT_MAX_KERNEL_ARGS 64
 #define RT_MAX_BLOBS 2048
 #define RT_MAX_KERNELS 4096
+#define RT_KERNEL_HASH_SIZE 8192
+#define RT_KERNEL_HASH_MASK (RT_KERNEL_HASH_SIZE - 1)
+#define RT_KERNEL_HT_EMPTY ((int16_t)0)
+#define RT_KERNEL_HT_TOMB ((int16_t)-1)
 #define RT_MAX_PLANS 256
 /* The device free-list must hold one buffer per plan op plus every plan input during
  * pre-capture warm-up (RT_PLAN_MAX_OPS + RT_PLAN_MAX_IO, asserted in rt_plan.h).
@@ -1414,6 +1418,9 @@ typedef struct {
     RtSlot slots[RT_MAX_SLOTS];
     RtBlob blobs[RT_MAX_BLOBS];
     RtKernel kernels[RT_MAX_KERNELS];
+    int16_t kernel_ht[RT_KERNEL_HASH_SIZE]; /* O(1) dedup table: 0=empty, -1=tombstone, 1..4095=slot */
+    int kernel_ht_used;                     /* live + tombstone entries in kernel_ht */
+    int kernel_next_free;                   /* cyclic free-slot cursor in [1, RT_MAX_KERNELS) */
     RtCudaGraph cgraphs[RT_MAX_CGRAPHS];
     int live_cgraph_count;
     int live_plan_cgraph_count;

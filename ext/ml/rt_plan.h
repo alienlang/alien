@@ -5094,7 +5094,7 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
      * by the bind policy (a bound input moved while the signature still matched, or a pending bind)
      * is counted in cg_bind_captures, apart from first-run and signature-change captures. */
     bool cg_dirty_zo = rt_plan_has_dirty_zero_once(pl);
-    if (cg_dirty_zo && !st->cu.is_capturing) rt_plan_cg_destroy(st, pl);
+    if (cg_dirty_zo && !st->cu.is_capturing && pl->cg_captured) rt_plan_cg_destroy(st, pl);
     bool cg_elig = st->is_cuda && st->cu.loaded && !st->cu.is_capturing && pl->cgraph_enable &&
                    st->plan_cgraph_mode >= 0 && !cg_alias && !cg_dirty_zo;
     bool cg_sig = cg_elig && rt_plan_cg_sig_match(st, pl, in_slots, (int)ni);
