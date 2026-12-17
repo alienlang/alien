@@ -1136,14 +1136,6 @@
            (stk1 (xa-be-leaf-rw-r18-push-kids (if (has kids b) (get kids b) nil) dom1 repl1 dirty1 (cdr stk))))
       (xa-be-leaf-rw-r18-walk ref1 kids bnames stk1 (or any-chg bchg) (or any-xblk xblk1) tvis1))))
 
-;; True when any block in `ns` contains a cross-block `dom-env` candidate (`(l.shr _ 3)` or `l.i64.to.ptr`).
-(def- xa-be-leaf-rw-r18-has-dom-p (ref ns)
-  (if (null ns) nil (if (xa-be-leaf-rw-r18-is-dom-p (xa-be-leaf-rb-insts (xa-be-leaf-rw-blk ref (car ns))))
-      t (xa-be-leaf-rw-r18-has-dom-p ref (cdr ns)))))
-(def- xa-be-leaf-rw-r18-is-dom-p (is)
-  (cond ((null is) nil) ((xa-be-leaf-rw-r18-dom-ok-p (xa-be-leaf-rw-op (car is)) (xa-air-inst-args (car is))) t)
-        (t (xa-be-leaf-rw-r18-is-dom-p (cdr is)))))
-
 ;; Record each intra-block dropped def `d` into `all-repl`; deferred reader counts are built ONCE from final `useb`.
 (def- xa-be-leaf-rw-r18-put-drops (ds repl1 all-repl)
   (if (null ds) all-repl
@@ -1198,10 +1190,43 @@
       (let ((rpo (xa-be-leaf-iv-rpo cfg))) (if (not (fx= (xa-list-len rpo) (xa-list-len order))) nil
           (xa-be-leaf-iv-kids rpo (xa-be-leaf-iv-idom cfg rpo (xa-be-leaf-iv-rpo-pos rpo 0 (map))) (map)))))))
 
+;; Single-pass O(B + I) pre-gate for `R18cse`: counts cross-block `dom-ok` ops (`(l.shr _ 3)` / `l.i64.to.ptr`) and
+;; detects any block containing >= 2 single-dst pure `r18-op-p` instructions of the same opcode (using a persistent map
+;; only after the first pure op so 0/1-op blocks allocate zero maps and large blocks stay O(I)).
+;; Returns `'dom` (`dc >= 2`, or `dc >= 1` and `dup-p` so parent-block CSE substitutes before child blocks), `'intra`
+;; (`dc == 0` and `dup-p`), or `nil` (no CSE possible).
+(def- xa-be-leaf-rw-r18-blk-scan (is dc dup-p first-op seen)
+  (if (or (null is) (fx>= dc 2) (and (fx>= dc 1) dup-p)) (cons dc dup-p)
+    (let* ((ins (car is)) (dsts (xa-air-inst-dsts ins)))
+      (if (not (and (pairp dsts) (null (cdr dsts))))
+        (xa-be-leaf-rw-r18-blk-scan (cdr is) dc dup-p first-op seen)
+        (let* ((op (xa-be-leaf-rw-op ins))
+               (dc1 (if (xa-be-leaf-rw-r18-dom-ok-p op (xa-air-inst-args ins)) (fx+ dc 1) dc)))
+          (cond
+            ((or dup-p (not (xa-be-leaf-rw-r18-op-p op)))
+             (xa-be-leaf-rw-r18-blk-scan (cdr is) dc1 dup-p first-op seen))
+            ((null first-op)
+             (xa-be-leaf-rw-r18-blk-scan (cdr is) dc1 nil op nil))
+            ((null seen)
+             (if (equal op first-op)
+               (xa-be-leaf-rw-r18-blk-scan (cdr is) dc1 t first-op nil)
+               (xa-be-leaf-rw-r18-blk-scan (cdr is) dc1 nil first-op (put (put (map) first-op t) op t))))
+            ((has seen op)
+             (xa-be-leaf-rw-r18-blk-scan (cdr is) dc1 t first-op seen))
+            (t (xa-be-leaf-rw-r18-blk-scan (cdr is) dc1 nil first-op (put seen op t)))))))))
+;; Sweep blocks `ns` for `R18cse` feasibility (`'dom`, `'intra`, or `nil`).
+(def- xa-be-leaf-rw-r18-precheck (ref ns dc dup-p)
+  (cond
+    ((or (fx>= dc 2) (and (fx>= dc 1) dup-p)) 'dom)
+    ((null ns) (if dup-p 'intra nil))
+    (t (let ((r (xa-be-leaf-rw-r18-blk-scan (xa-be-leaf-rb-insts (xa-be-leaf-rw-blk ref (car ns))) dc dup-p nil nil)))
+         (xa-be-leaf-rw-r18-precheck ref (cdr ns) (car r) (cdr r))))))
+
 ;; Instrumented `(R18cse)` returning `(result . term-visited-cells)`; `xa-be-leaf-rw-r18cse` wraps it.
 (def xa-be-leaf-rw-r18cse-w (ref)
-  (let ((order (get ref "order"))) (cond ((null order) (cons 'fail 0))
-      ((or (null (cdr order)) (not (xa-be-leaf-rw-r18-has-dom-p ref order)))
+  (let* ((order (get ref "order")) (ck (if (null order) nil (xa-be-leaf-rw-r18-precheck ref order 0 nil))))
+    (cond ((null ck) (cons 'fail 0))
+      ((or (null (cdr order)) (eq ck 'intra))
        (xa-be-leaf-rw-r18-intra-blks ref order (map) nil 0))
       (t
        (let* ((n (xa-list-len order)) (dk (get ref "dom-kids"))
@@ -1443,6 +1468,20 @@
         (if (eq (nth 0 f) 'L) (xa-be-leaf-ub-avl-bal (nth 1 f) (nth 2 f) cur (nth 3 f))
           (xa-be-leaf-ub-avl-bal (nth 1 f) (nth 2 f) (nth 3 f) cur))
         (cdr path)))))
+;; Zero-allocation tail-recursive AVL lookup for arbitrary-precision integer keys (`<`/`>`, O(L log N)):
+;; returns the stored value directly on hit or `nil` on miss (zero path frames, zero return cons).
+(def xa-be-leaf-ub-avl-get-num (tr k)
+  (cond ((null tr) nil)
+        ((< k (nth 3 tr)) (xa-be-leaf-ub-avl-get-num (nth 5 tr) k))
+        ((> k (nth 3 tr)) (xa-be-leaf-ub-avl-get-num (nth 6 tr) k))
+        (t (nth 4 tr))))
+;; Tail-recursive AVL insertion for arbitrary-precision integer keys (`<`/`>`, O(L log N));
+;; builds the zipper path only on insertion and replaces an existing key's value persistently via path-copy.
+(def xa-be-leaf-ub-avl-ins-num (tr k v path)
+  (cond ((null tr) (xa-be-leaf-ub-avl-zip (xa-be-leaf-ub-avl-mk k v nil nil) path))
+        ((< k (nth 3 tr)) (xa-be-leaf-ub-avl-ins-num (nth 5 tr) k v (cons (list 'L (nth 3 tr) (nth 4 tr) (nth 6 tr)) path)))
+        ((> k (nth 3 tr)) (xa-be-leaf-ub-avl-ins-num (nth 6 tr) k v (cons (list 'R (nth 3 tr) (nth 4 tr) (nth 5 tr)) path)))
+        (t (xa-be-leaf-ub-avl-zip (xa-be-leaf-ub-avl-mk k v (nth 5 tr) (nth 6 tr)) path))))
 (def- xa-be-leaf-ub-avl-ins-key (tr k v path)
   (cond ((null tr) (xa-be-leaf-ub-avl-zip (xa-be-leaf-ub-avl-mk k v nil nil) path))
     ((fx< k (nth 3 tr))
@@ -1563,13 +1602,22 @@
       (let* ((tr1 (xa-be-leaf-ub-avl-ins-key tr k item nil)) (ks0 (if (has idx item) (get idx item) nil))
              (idx1 (put idx item (xa-be-leaf-ub-avl-ins-key ks0 k t nil))))
         (list 'eb tr1 idx1)))))
+;; Bounded plain-list scan deleting the leftmost occurrence of `it` within `rem` cells (exact 32-cell cutoff), else `'slow`.
+(def- xa-be-leaf-ub-eff-del-fast (xs it acc rem)
+  (cond ((null xs) 'fail)
+        ((fx<= rem 0) 'slow)
+        ((equal (car xs) it) (xa-rev-prepend acc (cdr xs)))
+        (t (xa-be-leaf-ub-eff-del-fast (cdr xs) it (cons (car xs) acc) (fx- rem 1)))))
 (def xa-be-leaf-ub-eff-del-one (x it)
-  (let* ((eb (xa-be-leaf-ub-to-eb x)) (tr (nth 1 eb)) (idx (nth 2 eb))) (if (not (has idx it))
-      'fail
-      (let* ((mr (xa-be-leaf-ub-avl-del-min (get idx it) nil)) (kmin (car (car mr))) (ks1 (cdr mr))
-             (idx1 (if (null ks1) (del idx it) (put idx it ks1)))
-             (tr1 (xa-be-leaf-ub-avl-del-key tr kmin nil)))
-        (list 'eb tr1 idx1)))))
+  (let ((fast (if (and (pairp x) (not (eq (car x) 'eb)) (not (eq (car x) 'cat)) (not (eq (car x) 'avl)))
+                (xa-be-leaf-ub-eff-del-fast x it nil 32) 'slow)))
+    (if (not (eq fast 'slow)) fast
+      (let* ((eb (xa-be-leaf-ub-to-eb x)) (tr (nth 1 eb)) (idx (nth 2 eb)))
+        (if (not (has idx it)) 'fail
+          (let* ((mr (xa-be-leaf-ub-avl-del-min (get idx it) nil)) (kmin (car (car mr))) (ks1 (cdr mr))
+                 (idx1 (if (null ks1) (del idx it) (put idx it ks1)))
+                 (tr1 (xa-be-leaf-ub-avl-del-key tr kmin nil)))
+            (list 'eb tr1 idx1)))))))
 (def xa-be-leaf-ub-eff-add-one (x it)
   (if (and (pairp x) (eq (car x) 'eb)) (xa-be-leaf-ub-eb-ins-at x (xa-be-leaf-ub-avl-sz (nth 1 x)) it)
     (xa-be-leaf-rw-rope-cat x (list it))))
