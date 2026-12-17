@@ -453,19 +453,16 @@ static const char RT_CUDA_P2P_AR_PTX[] =
     "  @!%p0 bra L_ARR_END;\n"
     RT_P2P_PTX_SEL_PEER2("%rd_peer", "%u1")
     RT_P2P_PTX_ARRIVE_TAIL
-    /* Deterministic rank-0 + rank-1 reduction: self from local L2 rd_in, peer from local HBM inbox */
-    "  shl.b64 %rd10, %rd_st, 4; add.u64 %rd11, %rd_in, %rd10;\n"
+    /* Self reads local L1/L2 cached rd_in (%rd_d0); peer reads local HBM IPC inbox via .cg (%rd_d1). */
+    "  shl.b64 %rd10, %rd_st, 4; add.u64 %rd_d0, %rd_in, %rd10;\n"
     "  xor.b32 %u2, %u_rank, 1; cvt.u64.u32 %rd12, %u2;\n"
-    "  mad.lo.u64 %rd12, %rd12, %rd_ss, %rd_base; add.u64 %rd12, %rd_self, %rd12;\n"
-    "  setp.eq.u32 %p4, %u_rank, 0;\n"
-    "  selp.u64 %rd_d0, %rd11, %rd12, %p4;\n"
-    "  selp.u64 %rd_d1, %rd12, %rd11, %p4;\n"
+    "  mad.lo.u64 %rd12, %rd12, %rd_ss, %rd_base; add.u64 %rd_d1, %rd_self, %rd12;\n"
     "  cvt.u64.u32 %rd_i, %u1;\n"
     "L_RED:\n"
     "  setp.ge.u64 %p0, %rd_i, %rd_cnt; @%p0 bra L_RED_END;\n"
     "  shl.b64 %rd10, %rd_i, 4;\n"
     "  add.u64 %rd11, %rd_d0, %rd10; add.u64 %rd12, %rd_d1, %rd10;\n"
-    "  ld.global.cg.v4.f32 {%f0, %f1, %f2, %f3}, [%rd11];\n"
+    "  ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd11];\n"
     "  ld.global.cg.v4.f32 {%f4, %f5, %f6, %f7}, [%rd12];\n"
     "  add.f32 %f0, %f0, %f4; add.f32 %f1, %f1, %f5;\n"
     "  add.f32 %f2, %f2, %f6; add.f32 %f3, %f3, %f7;\n"
@@ -604,12 +601,10 @@ static const char RT_CUDA_P2P_AR_PTX[] =
     "  @!%p0 bra L_ARR_END;\n"
     RT_P2P_PTX_SEL_PEER2("%rd_peer", "%u1")
     RT_P2P_PTX_ARRIVE_TAIL
-    "  shl.b64 %rd10, %rd_st, 4; add.u64 %rd11, %rd_in, %rd10;\n"
+    /* Self reads local L1/L2 cached rd_in (%rd_d0); peer reads local HBM IPC inbox via .cg (%rd_d1). */
+    "  shl.b64 %rd10, %rd_st, 4; add.u64 %rd_d0, %rd_in, %rd10;\n"
     "  xor.b32 %u2, %u_rank, 1; cvt.u64.u32 %rd12, %u2;\n"
-    "  mad.lo.u64 %rd12, %rd12, %rd_ss, %rd_base; add.u64 %rd12, %rd_self, %rd12;\n"
-    "  setp.eq.u32 %p4, %u_rank, 0;\n"
-    "  selp.u64 %rd_d0, %rd11, %rd12, %p4;\n"
-    "  selp.u64 %rd_d1, %rd12, %rd11, %p4;\n"
+    "  mad.lo.u64 %rd12, %rd12, %rd_ss, %rd_base; add.u64 %rd_d1, %rd_self, %rd12;\n"
     "  cvt.u64.u32 %rd_i, %u1;\n"
     "L_RED:\n"
     "  setp.ge.u64 %p0, %rd_i, %rd_cnt; @%p0 bra L_RED_END;\n"
@@ -2685,15 +2680,25 @@ static bool rt_p2p_ar_init(RtState *st, int pg_id, size_t req_max_bytes,
     int32_t local_ok = 1;
     int32_t local_nvlink = 1;
     CUdevice self_cu = 0;
-    if (st->cu.cuDeviceGet(&self_cu, st->device_id) != CUDA_SUCCESS) local_ok = 0;
+    bool self_cu_ok = (st->cu.cuDeviceGet(&self_cu, st->device_id) == CUDA_SUCCESS);
+    if (!self_cu_ok) {
+        local_ok = 0;
+        local_nvlink = 0;
+    }
     for (int p = 0; local_ok && p < W; ++p) {
         if (p == r) continue;
-        if (all_devs[p] == st->device_id) { local_ok = 0; break; }
+        if (all_devs[p] == st->device_id) {
+            local_ok = 0;
+            local_nvlink = 0;
+            break;
+        }
         CUdevice peer_cu = 0;
         int can = 0;
         if (st->cu.cuDeviceGet(&peer_cu, all_devs[p]) != CUDA_SUCCESS ||
             g_nccl_p2p.cuDeviceCanAccessPeer(&can, self_cu, peer_cu) != CUDA_SUCCESS || !can) {
             local_ok = 0;
+            local_nvlink = 0;
+            break;
         } else if (g_nccl_p2p.cuDeviceGetP2PAttribute) {
             int nat = 0;
             if (g_nccl_p2p.cuDeviceGetP2PAttribute(&nat, RT_CU_P2P_ATTR_NATIVE_ATOMIC, self_cu, peer_cu) != CUDA_SUCCESS || !nat) {
@@ -2714,8 +2719,8 @@ static bool rt_p2p_ar_init(RtState *st, int pg_id, size_t req_max_bytes,
      *   0 remote reads) beats Host-SHM by 7..32 us across 4KB..512KB; fall back to SHM w2_v4 when
      *   canAccessPeer == 0 or ALIEN_ML_P2P_SHM_W2=1 is explicitly requested. */
     const char *env_shm_w2 = getenv("ALIEN_ML_P2P_SHM_W2");
-    int32_t local_prefer_shm = (!local_nvlink && (W >= 3 || (W == 2 && env_shm_w2 && strcmp(env_shm_w2, "1") == 0))) ? 1 : 0;
-    int32_t local_shm_ok = (!local_nvlink && W >= 2 && self_cu != 0 && rt_p2p_ar_ensure_mod(st, errcode, errbuf, errsz)) ? 1 : 0;
+    int32_t local_shm_ok = (!local_nvlink && W >= 2 && self_cu_ok && rt_p2p_ar_ensure_mod(st, errcode, errbuf, errsz)) ? 1 : 0;
+    int32_t local_prefer_shm = (local_shm_ok && (W >= 3 || (W == 2 && env_shm_w2 && strcmp(env_shm_w2, "1") == 0))) ? 1 : 0;
     int32_t topo_mine[3] = { local_ok, local_nvlink, local_prefer_shm ? 2 : (local_shm_ok ? 1 : 0) };
     int32_t topo_all[3 * RT_DIST_MAX_WORLD];
     memset(topo_all, 0, sizeof(topo_all));

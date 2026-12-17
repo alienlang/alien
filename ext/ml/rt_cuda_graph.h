@@ -504,6 +504,8 @@ static bool rt_cgraph_abort_capture(RtState *st) {
     return true;
 }
 
+static void rt_dma_rmsnorm_prepare_capture(RtState *st);
+
 static bool rt_cgraph_begin_decl(RtState *st, int pg_id, char *errcode, char *errbuf, size_t errsz) {
     if (pg_id >= 0 && !rt_dist_graph_decl_ok(pg_id, errcode, errbuf, errsz)) {
         rt_dist_graph_note_decl_fail();
@@ -554,6 +556,7 @@ static bool rt_cgraph_begin_decl(RtState *st, int pg_id, char *errcode, char *er
                               "CUDA synchronization failed while tuning cuBLASLt before graph capture");
     }
     rt_lt_ensure_cgraph_workspace(st);
+    rt_dma_rmsnorm_prepare_capture(st);
     /* Pre-allocate the reusable rejoin event outside capture so abort/forced-restore can rejoin
      * forked side streams without invoking cuEventCreate under thread-local capture mode. */
     if (!st->cu.cap_rejoin_ev && st->cu.cuEventCreate) {

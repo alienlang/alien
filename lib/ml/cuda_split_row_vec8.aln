@@ -1091,8 +1091,8 @@
               (_cu/ins "add.u64 %rd55, %rd55, %rd57") (_cu/ins "bra L_sc_top")))))
 
   ;; Zero-rem.u32 2D fast path for bar (when gridDim.y > 1): 16 col vectors (256B/row) x 16 row lanes/CTA,
-  ;; bias hoisted once across 2 row trips (gridDim.y = ceil(rows/32)), ld.global.nc.L2::256B.v4 + default WB
-  ;; st.global.v4 in a single 32-reg (100% SM occupancy) loop body matching 99.95% of A100 bare 2R+1W HBM2e floor.
+  ;; bias hoisted once across 2 row trips (gridDim.y = ceil(rows/32)), coherent ld.global.L2::256B.v4 on x/res
+  ;; (safe for in-place out==x / out==res) + default WB st.global.v4 in a single 32-reg (100% SM occupancy) loop.
   (def- pk-bar-2d-path ((act sym) (dt sym)) -> (list str)
     (append
       (list "L_bar2d:"
@@ -1109,8 +1109,8 @@
             (_cu/ins "add.u64 %rd32, %rd4, %rd42") (_cu/ins "mul.wide.u32 %rd43, %r14, %r15")
             "L_b2d_top:"
             (_cu/ins "setp.ge.u32 %p0, %r13, %r100") (_cu/ins "@%p0 bra L_done")
-            (_cu/ins "ld.global.nc.L2::256B.v4.u32 {%w0, %w1, %w2, %w3}, [%rd30]")
-            (_cu/ins "ld.global.nc.L2::256B.v4.u32 {%w16, %w17, %w18, %w19}, [%rd31]"))
+            (_cu/ins "ld.global.L2::256B.v4.u32 {%w0, %w1, %w2, %w3}, [%rd30]")
+            (_cu/ins "ld.global.L2::256B.v4.u32 {%w16, %w17, %w18, %w19}, [%rd31]"))
       (pk-ew-compute 'bar act dt 0)
       (list (_cu/ins "st.global.v4.b32 [%rd32], {%w64, %w65, %w66, %w67}")
             (_cu/ins "add.u32 %r13, %r13, %r14")

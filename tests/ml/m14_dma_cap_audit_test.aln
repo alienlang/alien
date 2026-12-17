@@ -381,13 +381,15 @@
 ;; Test 8: Watchdog Timeout / Abort on ZC and DMA (CGRAPH_RUN, STREAM_SYNC, SYNC)
 ;; ---------------------------------------------------------------------------
 
-;; Worker testing true GPU watchdog timeout (rank 1 stays alive past timeout_ms) for mode="zc", "dma", "ag_dma", or "ar_rn".
+;; Worker testing true GPU watchdog timeout (rank 1 stays alive past timeout_ms) for mode="zc", "dma", "ag_dma", "ar_rn", or "ar_rn_fb".
 (def- worker-timeout! ((rt-bin str) (rank i64) (port i64) (mode str)) -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((is-ag (equal mode "ag_dma"))
-         (is-rn (equal mode "ar_rn"))
+         (is-rn-fb (equal mode "ar_rn_fb"))
+         (is-rn (or (equal mode "ar_rn") is-rn-fb))
          (sess (ok! "tmo start" (rt/rt-start-device rt-bin "cuda" rank)))
          (_di (ok! "tmo di" (rt/rt-dist-init sess 0 rank 2 "nccl" "127.0.0.1" port (cat "tmo_" mode) 500)))
-         (n (cond (is-rn 32768) ((equal mode "zc") 65536) (t 262144)))
+         (rn-rows (if is-rn-fb 256 8))
+         (n (cond (is-rn (fx* rn-rows 4096)) ((equal mode "zc") 65536) (t 262144)))
          (nout (if is-ag (fx* 2 n) n))
          (dt-s (if is-rn "bf16" "f32"))
          (s1 (rpc-i64! sess "STREAM_CREATE" "tmo s1"))
@@ -396,13 +398,15 @@
          (hw (if is-rn (rpc-i64! sess "FILL bf16 4096 2.0" "tmo w") 0))
          (hout (rpc-i64! sess (cat "FILL " dt-s " " (str nout) " 0.0") "tmo out"))
          (cmd (cond
-                (is-rn (cat "NCCL_ALLREDUCE_RMSNORM_CAPTURE 0 " (str hin) " 0 " (str hw) " " (str hout) " 8 4096 1e-5"))
+                (is-rn (cat "NCCL_ALLREDUCE_RMSNORM_CAPTURE 0 " (str hin) " 0 " (str hw) " " (str hout) " " (str rn-rows) " 4096 1e-5"))
                 (is-ag (cat "NCCL_ALLGATHER_CAPTURE 0 " (str hin) " " (str hout)))
                 (t (cat "NCCL_ALLREDUCE_CAPTURE 0 " (str hin) " " (str hout) " sum"))))
          (wu (str (ok! "tmo wu" (rpc! sess cmd))))
          (_swu (ok! "tmo swu" (rt/rt-sync sess)))
          (_cw (check! (cat "tmo " mode " warmup path got " wu)
-                      (if is-rn (equal wu "shm_dma_fused") (equal wu "shm_dma"))))
+                      (cond (is-rn-fb (equal wu "fallback_shm_dma"))
+                            (is-rn (equal wu "shm_dma_fused"))
+                            (t (equal wu "shm_dma")))))
          (_ss1 (ok! "tmo ss1" (rpc! sess (cat "STREAM_SET " (str s1)))))
          (_cb (ok! "tmo cb" (rpc! sess "CGRAPH_BEGIN")))
          (_ca (ok! "tmo ca" (rpc! sess cmd)))
@@ -459,38 +463,138 @@
         0))))
 
 ;; ---------------------------------------------------------------------------
-;; Test 10 & Test 11: W2-B Sub-1MB w2_v4 AR, 64KB/256KB AG/RS, and Fused AR+RMSNorm
+;; Test 10 & Test 11: W2-B Sub-1MB w2_v4 AR (mutating + IPC/SHM), 64KB/256KB AG/RS,
+;; Fused AR+RMSNorm (non-constant CPU FP64 parity, cols>8192 wide, weight==out trap, tiny/huge)
 ;; ---------------------------------------------------------------------------
 
-;; Verifies one P2P SHM w2_v4 AllReduce size inside a captured CUDA Graph (both bf16 and f32).
-(def- check-p2p-ar! ((sess rt/RtSession) (rank i64) (dt str) (bytes i64)) -> bool (!io !fs-ro !net !try)
+;; Returns exact BF16-representable dyadic value for element i, rank r, round rd.
+(def- pat-in-val ((i i64) (r i64) (rd i64)) -> f64
+  (let ((k (fxmod (fx+ (fx+ (fx* i 3) (fx* r 5)) (fx* rd 7)) 11)))
+    (f64* 0.25 (f64 (fx- k 5)))))
+
+;; Returns exact BF16-representable dyadic residual value for element i.
+(def- pat-res-val ((i i64)) -> f64
+  (f64* 0.125 (f64 (fx- (fxmod (fx* i 5) 9) 4))))
+
+;; Returns exact BF16-representable non-constant weight value for column c.
+(def- pat-w-val ((c i64)) -> f64
+  (f64* 0.25 (f64 (fx+ 2 (fxmod (fx* c 3) 7)))))
+
+;; Fills linear !f32-vec v[i..n) with per-element input pattern for (rank, rd) in O(n).
+(def- fill-in-pat! ((v !f32-vec) (i i64) (n i64) (r i64) (rd i64)) -> f32-vec
+  (if (fx>= i n) v
+    (fill-in-pat! (f32-vec-set v i (pat-in-val i r rd)) (fx+ i 1) n r rd)))
+
+;; Fills linear !f32-vec v[i..n) with per-element residual pattern in O(n).
+(def- fill-res-pat! ((v !f32-vec) (i i64) (n i64)) -> f32-vec
+  (if (fx>= i n) v
+    (fill-res-pat! (f32-vec-set v i (pat-res-val i)) (fx+ i 1) n)))
+
+;; Fills linear !f32-vec v[i..cols) with non-constant weight pattern in O(cols).
+(def- fill-w-pat! ((v !f32-vec) (i i64) (cols i64)) -> f32-vec
+  (if (fx>= i cols) v
+    (fill-w-pat! (f32-vec-set v i (pat-w-val i)) (fx+ i 1) cols)))
+
+;; Uploads an f32-vec as BF16 or F32 CUDA handle.
+(def- upload-dt! ((sess rt/RtSession) (dt str) (v f32-vec)) -> i64 (!io !fs !net !try)
+  (if (equal dt "bf16")
+    (ok! "up bf16" (rt/rt-upload-bf16 sess v))
+    (ok! "up f32" (rt/rt-upload-f32 sess v))))
+
+;; Checks every element i in [0, n) of got against pat-in-val(i,0,rd) + pat-in-val(i,1,rd).
+(def- check-ar-pat! ((label str) (got f32-vec) (rd i64) (tol f64) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let* ((want (f64+ (pat-in-val i 0 rd) (pat-in-val i 1 rd)))
+           (v (at got i))
+           (d (f64- v want))
+           (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+      (if (and (f64= v v) (not (f64> ad tol)))
+        (check-ar-pat! label got rd tol (fx+ i 1) n)
+        (error (cat "AR PAT MISMATCH [" label "] i=" (str i) " got=" (str v) " want=" (str want)))))))
+
+;; Accumulates sum of squares of row r (base = r * cols) over c in [0, cols) in FP64.
+(def- row-ss-f64 ((base i64) (c i64) (cols i64) (use-res bool) (acc f64)) -> f64
+  (if (fx>= c cols) acc
+    (let* ((idx (fx+ base c))
+           (ar (f64+ (pat-in-val idx 0 0) (pat-in-val idx 1 0)))
+           (x (if use-res (f64+ ar (pat-res-val idx)) ar)))
+      (row-ss-f64 base (fx+ c 1) cols use-res (f64+ acc (f64* x x))))))
+
+;; Checks row r of got against exact CPU FP64 RMSNorm reference with non-constant inputs & weights.
+(def- check-rn-row! ((label str) (got f32-vec) (base i64) (c i64) (cols i64) (use-res bool) (inv f64) (tol f64)) -> bool
+  (if (fx>= c cols) t
+    (let* ((idx (fx+ base c))
+           (ar (f64+ (pat-in-val idx 0 0) (pat-in-val idx 1 0)))
+           (x (if use-res (f64+ ar (pat-res-val idx)) ar))
+           (want (f64* (f64* x inv) (pat-w-val c)))
+           (v (at got idx))
+           (d (f64- v want))
+           (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+      (if (and (f64= v v) (not (f64> ad tol)))
+        (check-rn-row! label got base (fx+ c 1) cols use-res inv tol)
+        (error (cat "RN REF MISMATCH [" label "] idx=" (str idx) " got=" (str v) " want=" (str want)))))))
+
+;; Verifies selected rows [r, r-end) of got against exact CPU FP64 RMSNorm reference.
+(def- check-rn-rows! ((label str) (got f32-vec) (r i64) (r-end i64) (cols i64) (use-res bool) (eps f64) (tol f64)) -> bool
+  (if (fx>= r r-end) t
+    (let* ((base (fx* r cols))
+           (ss (row-ss-f64 base 0 cols use-res 0.0))
+           (inv (f64/ 1.0 (f64sqrt (f64+ (f64/ ss (f64 cols)) eps)))))
+      (check-rn-row! label got base 0 cols use-res inv tol)
+      (check-rn-rows! label got (fx+ r 1) r-end cols use-res eps tol))))
+
+;; Checks every element in vs[i..n) is finite (not NaN, not +/-Inf).
+(def- check-finite-vec! ((label str) (vs f32-vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let ((v (at vs i)))
+      (if (and (f64= v v) (f64< v 1.0e38) (f64< -1.0e38 v))
+        (check-finite-vec! label vs (fx+ i 1) n)
+        (error (cat "NON-FINITE [" label "] idx=" (str i) " got=" (str v)))))))
+
+;; Verifies multi-round mutating-input P2P w2_v4 AllReduce inside ONE static CUDA Graph (catches L1 stale reads!).
+(def- check-p2p-mutating! ((sess rt/RtSession) (rank i64) (dt str) (bytes i64) (rd i64) (max-rd i64)
+                           (hin i64) (hout i64) (gid i64)) -> bool (!io !fs !fs-ro !net !try)
+  (if (fx>= rd max-rd) t
+    (let* ((elem-b (if (equal dt "bf16") 2 4))
+           (n (fx/ bytes elem-b))
+           (v (fill-in-pat! (f32-vec-make n 0.0) 0 n rank rd))
+           (hsrc (upload-dt! sess dt v))
+           (_cp (ok! "mut cp" (rpc! sess (cat "COPY_INTO " (str hsrc) " " (str hin)))))
+           (_r (ok! "mut run" (rpc! sess (cat "CGRAPH_RUN " (str gid) " 1 1"))))
+           (got (download-dt! sess dt hout)))
+      (check-ar-pat! (cat "mut " dt " " (str bytes) " rd=" (str rd)) got rd (if (equal dt "bf16") 0.05 1e-4) 0 n)
+      (rt/rt-free sess hsrc)
+      (check-p2p-mutating! sess rank dt bytes (fx+ rd 1) max-rd hin hout gid))))
+
+;; Verifies one P2P w2_v4 AllReduce size with mutating non-constant per-element inputs across 5 graph replays.
+(def- check-p2p-ar! ((sess rt/RtSession) (rank i64) (dt str) (bytes i64)) -> bool (!io !fs !fs-ro !net !try)
   (let* ((elem-b (if (equal dt "bf16") 2 4))
          (n (fx/ bytes elem-b))
-         (v-me (f64 (fx+ rank 2)))
-         (hin (rpc-i64! sess (cat "FILL " dt " " (str n) " " (str v-me)) "p2p in"))
+         (hin (rpc-i64! sess (cat "FILL " dt " " (str n) " 0.0") "p2p in"))
          (hout (rpc-i64! sess (cat "FILL " dt " " (str n) " 0.0") "p2p out"))
          (cmd (cat "NCCL_ALLREDUCE_CAPTURE 0 " (str hin) " " (str hout) " sum"))
          (p0 (str (ok! "p2p wu" (rpc! sess cmd))))
          (_s0 (ok! "p2p s0" (rt/rt-sync sess)))
          (_cb (ok! "p2p cb" (rpc! sess "CGRAPH_BEGIN")))
          (_op (ok! "p2p op" (rpc! sess cmd)))
-         (gid (rpc-i64! sess "CGRAPH_END" "p2p ce"))
-         (_r (ok! "p2p run" (rpc! sess (cat "CGRAPH_RUN_MANY " (str gid) " 1 4"))))
-         (vs (download-dt! sess dt hout)))
+         (gid (rpc-i64! sess "CGRAPH_END" "p2p ce")))
     (check! (cat "p2p ar " dt " " (str bytes) " path=p2p, got=" p0) (equal p0 "p2p"))
-    (check-near-stride! (cat "p2p ar " dt " " (str bytes)) vs 5.0 (if (equal dt "bf16") 0.05 1e-4) 0)
+    (if (fx<= bytes 16384)
+      (check-p2p-mutating! sess rank dt bytes 0 5 hin hout gid)
+      (check-p2p-mutating! sess rank dt bytes 0 2 hin hout gid))
     (ok! "p2p cgf" (rpc! sess (cat "CGRAPH_FREE " (str gid))))
     (free-all! sess (list hin hout))
     t))
 
-;; Verifies one fused AllReduce + optional Residual + RMSNorm shape (eager + CUDA Graph replay).
+;; Verifies one fused/fallback AllReduce + optional Residual + RMSNorm shape against exact CPU FP64 reference.
 (def- check-ar-rmsnorm! ((sess rt/RtSession) (rank i64) (rows i64) (cols i64) (use-res bool) (res-inplace bool)
-                         (expect-path str) (tag str)) -> bool (!io !fs-ro !net !try)
+                         (expect-path str) (tag str)) -> bool (!io !fs !fs-ro !net !try)
   (let* ((n (fx* rows cols))
-         (v-me (if (fx= rank 0) 1.5 2.5)) ;; sum = 4.0; +res(2.0) = 6.0; rms = |x| so x/sqrt(x^2+1e-5)*w(1.5) ~= 1.5
-         (hin (rpc-i64! sess (cat "FILL bf16 " (str n) " " (str v-me)) (cat tag " in")))
-         (hres (if use-res (rpc-i64! sess (cat "FILL bf16 " (str n) " 2.0") (cat tag " res")) 0))
-         (hw (rpc-i64! sess (cat "FILL bf16 " (str cols) " 1.5") (cat tag " w")))
+         (vin (fill-in-pat! (f32-vec-make n 0.0) 0 n rank 0))
+         (vw (fill-w-pat! (f32-vec-make cols 0.0) 0 cols))
+         (hin (upload-dt! sess "bf16" vin))
+         (hres (if use-res (upload-dt! sess "bf16" (fill-res-pat! (f32-vec-make n 0.0) 0 n)) 0))
+         (hw (upload-dt! sess "bf16" vw))
          (hout (if (and use-res res-inplace) hres (rpc-i64! sess (cat "FILL bf16 " (str n) " 0.0") (cat tag " out"))))
          (cmd (cat "NCCL_ALLREDUCE_RMSNORM_CAPTURE 0 " (str hin) " " (str hres) " " (str hw) " " (str hout)
                    " " (str rows) " " (str cols) " 1e-5"))
@@ -499,11 +603,17 @@
          (_cb (ok! (cat tag " cb") (rpc! sess "CGRAPH_BEGIN")))
          (_op (ok! (cat tag " op") (rpc! sess cmd)))
          (gid (rpc-i64! sess "CGRAPH_END" (cat tag " ce")))
-         (_r (ok! (cat tag " run") (rpc! sess (cat "CGRAPH_RUN_MANY " (str gid) " 1 4"))))
-         (vs (download-dt! sess "bf16" hout)))
+         ;; If res==out in-place, re-initialize hres before replay so captured replay sees clean residual
+         (_rs (if (and use-res res-inplace)
+                (let ((hr0 (upload-dt! sess "bf16" (fill-res-pat! (f32-vec-make n 0.0) 0 n))))
+                  (ok! "rs cp" (rpc! sess (cat "COPY_INTO " (str hr0) " " (str hres))))
+                  (rt/rt-free sess hr0))
+                t))
+         (_r (ok! (cat tag " run") (rpc! sess (cat "CGRAPH_RUN " (str gid) " 1 1"))))
+         (vs (download-dt! sess "bf16" hout))
+         (chk-rows (if (fx> rows 8) 8 rows)))
     (check! (cat tag " path=" expect-path " got=" p0) (equal p0 expect-path))
-    ;; Since x > 0 is constant across row, x / sqrt(x^2 + 1e-5) * 1.5 == 1.5 within BF16 tolerance (0.02)
-    (check-near-stride! tag vs 1.5 0.02 0)
+    (check-rn-rows! tag vs 0 chk-rows cols use-res 1e-5 0.03)
     (ok! (cat tag " cgf") (rpc! sess (cat "CGRAPH_FREE " (str gid))))
     (free-all! sess (cond
                       ((and use-res res-inplace) (list hin hres hw))
@@ -511,13 +621,40 @@
                       (t (list hin hw hout))))
     t))
 
-;; Worker for Test 10 (w2_v4 sub-1MB AR + default-threshold 64KB/256KB AG/RS) + Test 11 (fused AR+RMSNorm).
-(def- worker-w2b! ((rt-bin str) (rank i64) (port i64)) -> i64 (!io !fs !fs-ro !net !exec !try)
+;; Verifies extreme IEEE-754 edge cases (2^-66 tiny & 3.0e19 overflow-ss) + weight==out ERR_INVALID_ARG trap.
+(def- check-ar-rmsnorm-edges! ((sess rt/RtSession) (rank i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((h-tiny (rpc-i64! sess "FILL bf16 4096 1.3552527e-20" "tiny in"))
+         (h-huge (rpc-i64! sess "FILL bf16 4096 1.5e19" "huge in"))
+         (hw (rpc-i64! sess "FILL bf16 4096 1.0" "edge w"))
+         (ho (rpc-i64! sess "FILL bf16 4096 0.0" "edge out"))
+         ;; 1) weight == out aliasing must fail closed with ERR_INVALID_ARG
+         (r-alias (rpc! sess (cat "NCCL_ALLREDUCE_RMSNORM_CAPTURE 0 " (str h-tiny) " 0 " (str hw) " " (str hw) " 1 4096 1e-5")))
+         (_ca (check! (cat "weight==out must fail ERR_INVALID_ARG, got " (str r-alias))
+                      (and (eq (car r-alias) 'err) (s/contains (str (cdr r-alias)) "ERR_INVALID_ARG"))))
+         ;; 2) 2^-66 tiny with eps=0.0 -> sum = 2^-65, exact sqrt.rn + rcp.rn => finite 1.0
+         (p1 (str (ok! "tiny ar_rn" (rpc! sess (cat "NCCL_ALLREDUCE_RMSNORM_CAPTURE 0 " (str h-tiny) " 0 " (str hw) " " (str ho) " 1 4096 0.0")))))
+         (_s1 (ok! "tiny sy" (rt/rt-sync sess)))
+         (d1 (download-dt! sess "bf16" ho))
+         (_c1 (check-near-stride! "tiny 2^-66 eps=0" d1 1.0 0.03 0))
+         ;; 3) 1.5e19 + 1.5e19 = 3.0e19 -> x^2 overflows FLT_MAX (+Inf), sqrt(+Inf)=+Inf, rcp(+Inf)=0.0 => finite 0.0 (zero NaN/-Inf!)
+         (p2 (str (ok! "huge ar_rn" (rpc! sess (cat "NCCL_ALLREDUCE_RMSNORM_CAPTURE 0 " (str h-huge) " 0 " (str hw) " " (str ho) " 1 4096 1e-5")))))
+         (_s2 (ok! "huge sy" (rt/rt-sync sess)))
+         (d2 (download-dt! sess "bf16" ho))
+         (_c2 (check-finite-vec! "huge 3e19 finite" d2 0 4096))
+         (_c3 (check-near-stride! "huge 3e19 -> 0.0" d2 0.0 1e-4 0)))
+    (check! (cat "edge paths shm_dma_fused: " p1 "," p2)
+            (and (equal p1 "shm_dma_fused") (equal p2 "shm_dma_fused")))
+    (free-all! sess (list h-tiny h-huge hw ho))
+    t))
+
+;; Worker for Test 10 (w2_v4 mutating sub-1MB AR + default 64KB/256KB AG/RS) + Test 11 (fused/wide/fallback/edge AR+RMSNorm).
+(def- worker-w2b! ((rt-bin str) (rank i64) (port i64) (want-mode str)) -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((sess (ok! "w2b start" (rt/rt-start-device rt-bin "cuda" rank)))
-         (_di (ok! "w2b di" (rt/rt-dist-init sess 0 rank 2 "nccl" "127.0.0.1" port "dma_audit_w2b" 30000)))
+         (_di (ok! "w2b di" (rt/rt-dist-init sess 0 rank 2 "nccl" "127.0.0.1" port (cat "dma_audit_w2b_" want-mode) 30000)))
          (p2p-i (str (ok! "w2b p2p" (rpc! sess "DIST_P2P_AR_INIT 0 524288"))))
-         (_chk-p (check! (cat "w2b p2p ready, got " p2p-i) (s/contains p2p-i "p2p=1")))
-         ;; T10a: Sub-1MB w2_v4 AllReduce across 4K, 16K, 64K, 256K, 512K (bf16 & f32) with mixed CTA counts
+         (_chk-p (check! (cat "w2b p2p mode=" want-mode ", got " p2p-i)
+                         (and (s/contains p2p-i "p2p=1") (s/contains p2p-i (cat "mode=" want-mode)))))
+         ;; T10a: Mutating non-constant w2_v4 AllReduce across 4K, 16K, 64K, 256K, 512K (bf16 & f32)
          (_a1 (check-p2p-ar! sess rank "bf16" 4096))
          (_a2 (check-p2p-ar! sess rank "bf16" 16384))
          (_a3 (check-p2p-ar! sess rank "bf16" 65536))
@@ -539,19 +676,21 @@
          (_c10b (check-ag-pair! "ag64" (download-dt! sess "bf16" ag64-out) 16384 1.0 2.0 0.05 0))
          (_c10c (check-near-stride! "rs256" (download-dt! sess "bf16" rs256-out) 5.0 0.05 0))
          (_f10 (free-all! sess (list ag64-in ag64-out rs256-in rs256-out)))
-         ;; T11: Fused AllReduce + RMSNorm (no-res, with-res, in-place res==out, cols=8192, and >1MB fallback)
+         ;; T11: Non-constant CPU-FP64-verified AR+RMSNorm (1x4096, 8x4096 res_ip, 4x8192, wide 1x16384 fused & 64x16384 fallback, edges)
          (_rn1 (check-ar-rmsnorm! sess rank 1 4096 nil nil "shm_dma_fused" "T11_1x4096_nores"))
          (_rn2 (check-ar-rmsnorm! sess rank 1 4096 t nil "shm_dma_fused" "T11_1x4096_res"))
          (_rn3 (check-ar-rmsnorm! sess rank 8 4096 t t "shm_dma_fused" "T11_8x4096_res_ip"))
          (_rn4 (check-ar-rmsnorm! sess rank 4 8192 t nil "shm_dma_fused" "T11_4x8192_smem_max"))
-         (_rn5 (check-ar-rmsnorm! sess rank 256 4096 t nil "fallback_shm_dma" "T11_256x4096_gt1m_fb")))
+         (_rn5 (check-ar-rmsnorm! sess rank 1 16384 t nil "shm_dma_fused" "T11_1x16384_wide_fused"))
+         (_rn6 (check-ar-rmsnorm! sess rank 64 16384 t nil "fallback_shm_dma" "T11_64x16384_wide_fb"))
+         (_rn7 (check-ar-rmsnorm-edges! sess rank)))
     (ok! "w2b p2pf" (rpc! sess "DIST_P2P_AR_FREE 0"))
     (ok! "w2b dd" (rt/rt-dist-destroy sess 0))
     (rt/rt-stop sess)
     (if (fx= rank 0)
       (progn
-        (print-err (cat "[PASS] T10 sub-1MB P2P w2_v4 (" p2p-i ") 4KB..512KB AR + default-threshold 64KB/256KB AG/RS verified"))
-        (print-err "[PASS] T11 fused NCCL_ALLREDUCE_RMSNORM_CAPTURE (1x4096, 8x4096 res_ip, 4x8192, >1MB fallback) verified"))
+        (print-err (cat "[PASS] T10 mutating non-constant P2P w2_v4 (" p2p-i ") 4KB..512KB AR + 64KB/256KB AG/RS verified"))
+        (print-err (cat "[PASS] T11 non-constant CPU-FP64 AR+RMSNorm (1x4096, 8x4096 ip, 4x8192, 1x16384 wide, 64x16384 fb, w==out trap, 2^-66 & 3e19) [" want-mode "]")))
       nil)
     0))
 
@@ -633,9 +772,13 @@
         (run-tmo-pair! self rt-bin (fx+ bp 60) "dma")
         (run-tmo-pair! self rt-bin (fx+ bp 70) "ag_dma")
         (run-tmo-pair! self rt-bin (fx+ bp 80) "ar_rn")
-        (let ((w0 (spawn-with-env! nil (list self "--call" "main" "--" "--role" "w2b" "--rt" rt-bin "--rank" "0" "--port" (str (fx+ bp 90)))))
-              (w1 (spawn-with-env! nil (list self "--call" "main" "--" "--role" "w2b" "--rt" rt-bin "--rank" "1" "--port" (str (fx+ bp 90))))))
-          (wait-pair! w0 w1 "T10_T11_w2b"))))
+        (run-tmo-pair! self rt-bin (fx+ bp 85) "ar_rn_fb")
+        (let ((w0 (spawn-with-env! nil (list self "--call" "main" "--" "--role" "w2b" "--rt" rt-bin "--rank" "0" "--port" (str (fx+ bp 90)) "--mode" "ipc")))
+              (w1 (spawn-with-env! nil (list self "--call" "main" "--" "--role" "w2b" "--rt" rt-bin "--rank" "1" "--port" (str (fx+ bp 90)) "--mode" "ipc"))))
+          (wait-pair! w0 w1 "T10_T11_w2b_ipc"))
+        (let ((s0 (spawn-with-env! (list "ALIEN_ML_P2P_SHM_W2=1") (list self "--call" "main" "--" "--role" "w2b" "--rt" rt-bin "--rank" "0" "--port" (str (fx+ bp 95)) "--mode" "shm")))
+              (s1 (spawn-with-env! (list "ALIEN_ML_P2P_SHM_W2=1") (list self "--call" "main" "--" "--role" "w2b" "--rt" rt-bin "--rank" "1" "--port" (str (fx+ bp 95)) "--mode" "shm"))))
+          (wait-pair! s0 s1 "T10_T11_w2b_shm"))))
     (print "M14_DMA_CAP_AUDIT_PASSED")
     0))
 
@@ -650,7 +793,7 @@
          (port (if (null port-v) 29750 port-v)))
     (cond
       ((equal role "core") (worker-core! rt-bin rank port))
-      ((equal role "w2b") (worker-w2b! rt-bin rank port))
+      ((equal role "w2b") (worker-w2b! rt-bin rank port (cli-get args "--mode" "ipc")))
       ((equal role "neg")
        (let ((dv (s/parse-int-strict (cli-get args "--dev" "0"))))
          (worker-neg! rt-bin rank (if (null dv) 0 dv) port
