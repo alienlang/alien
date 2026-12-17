@@ -2,6 +2,8 @@
 ;;; `bytes-hmac-sha1`, `bytes-hmac-sha256-init`, `bytes-hmac-sha256-mac`, and `bytes-modexp-ct`):
 ;;; preserves all 8 intentional wrong-type traps through both `apply` and direct dynamic calls.
 
+(import crypto_mlkem_ntt :as ntt)
+
 ;; Hide the static type of a literal so gradual mode exercises the builtin runtime tag guard.
 (def- dyn ((x any)) -> any x)
 
@@ -97,6 +99,12 @@
       (lambda () -> str (bytes-modexp-ct (dyn 42) "a" m3)))
     (assert-fails "direct-mod-not-str" "Expected string"
       (lambda () -> str (bytes-modexp-ct "a" "b" (dyn 42))))
+    ;; ML-KEM sub-freeze-compress-at endpoint boundary regressions (o=-1, n=-2^60 no-op; o=1, n=2^60-1 fails closed).
+    (let ((v0 (ntt/sub-freeze-compress-at (i64-vec-make 4 77) -1 (i64-vec-make 4 3) 0 -1152921504606846976 1))
+          (ov (xa-try (lambda () -> str
+                        (str (ntt/sub-freeze-compress-at (i64-vec-make 4 77) 1 (i64-vec-make 4 3) 0 1152921504606846975 1))))))
+      (assert-true "sfc-neg-noop" (fx= (i64-vec-ref v0 0) 77))
+      (assert-true "sfc-wrap-fails-closed" (and (vecp ov) (eq (at ov 0) 'err))))
     (test-crypto-first-class-18)
     "PASS CRYPTO-BUILTIN-GUARDS: 8 apply + 8 direct dynamic wrong-type traps + 18 first-class @crypto closures"))
 

@@ -399,12 +399,6 @@
          (res/Err "crypto_wl: ccm* ciphertext exceeds 256 MiB limit"))
         (t (res/Ok (bytes-aes128-ccm-star-seal key16 nonce aad pt tag-len))))))
 
-  ;; Constant-time RFC 3610 / IEEE 802.15.4 AES-128-CCM* open core returning raw `str | nil` (`nil` on tag mismatch)
-  ;; without branching on the authentication verdict; checked by `--ct-check-all` on both x86-64 and AArch64.
-  ;; ct-check: 0s,3s
-  (def- ccm-star-open-core ((key16 str) (nonce str) (aad str) (ct str) (tag-len i64)) -> any
-    (bytes-aes128-ccm-star-open key16 nonce aad ct tag-len))
-
   ;; Decrypt and verify ciphertext with RFC 3610 / IEEE 802.15.4 AES-128-CCM* (zero plaintext on tag error).
   ;; Supports ciphertexts up to CCM-STAR-MAX-CT-LEN (256 MiB) and returns Err above it.
   ;; Validates tag-len before subtracting from len(ct); tag-len = 0 is encryption-only with no integrity check.
@@ -424,7 +418,7 @@
              ((fx> clen (CCM-STAR-MAX-CT-LEN))
               (res/Err "crypto_wl: ccm* ciphertext exceeds 256 MiB limit"))
              (t
-              (let ((pt (ccm-star-open-core key16 nonce aad ct tag-len)))
+              (let ((pt (bytes-aes128-ccm-star-open key16 nonce aad ct tag-len)))
                 (if (stringp pt)
                   (res/Ok pt)
                   (res/Err "crypto_wl: ccm* authentication failed"))))))))))

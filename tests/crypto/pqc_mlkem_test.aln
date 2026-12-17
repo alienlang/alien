@@ -581,7 +581,16 @@
          ;; B-03 regression: Keccak high-bit suffix (0x80) at rem = rate - 1 needs an extra padding block.
          (z7 (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
          (k1-hi (bytes-keccak-sponge z7 8 128 8))
-         (k4-hi (sub (bytes-keccak-xof4x (cat z7 z7 z7 z7) 8 128 8) 0 8)))
+         (k4-hi (sub (bytes-keccak-xof4x (cat z7 z7 z7 z7) 8 128 8) 0 8))
+         ;; sub-freeze-compress-at boundary regression: nonpositive n (including o=-1, n=-2^60) is a no-op;
+         ;; shifted slice o=2, so=4, n=4 with distinct src lanes verifies exact o vs so indexing and neighbor preservation.
+         (sfc-neg (n/sub-freeze-compress-at (i64-vec-make 4 77) -1 (i64-vec-make 4 3) 0 -1152921504606846976 1))
+         (sfc-zero (n/sub-freeze-compress-at (i64-vec-make 4 77) 0 (i64-vec-make 4 3) 0 0 1))
+         (sfc-src (i64-vec-from-list (list 0 0 2000 0 300 1900 100 1850)))
+         (sfc-sl (n/sub-freeze-compress-at (i64-vec-make 8 2000) 2 sfc-src 4 4 1))
+         (sfc-sl-ok (and (fx= (i64-vec-ref sfc-sl 1) 2000) (fx= (i64-vec-ref sfc-sl 2) 1)
+                         (fx= (i64-vec-ref sfc-sl 3) 0) (fx= (i64-vec-ref sfc-sl 4) 1)
+                         (fx= (i64-vec-ref sfc-sl 5) 0) (fx= (i64-vec-ref sfc-sl 6) 2000))))
     (->> tl
       (ck "x4-xof outlen=0 stream 0 matches shake128" (he w0) (he (s3/xof-out x0)))
       (ck "x4-xof outlen=0 stream 2 matches shake128" (he w2) (he (s3/xof-out x2)))
@@ -589,7 +598,10 @@
       (ck "keccak 4x high-bit suffix ds=0x80 at rate-1 boundary" "c12eeb8c5266267c" (he k4-hi))
       (ckb "byte-decode-12-checked n=2 decodes safely" d2-ok)
       (ckb "byte-decode-12-checked rejects negative off" d2-neg)
-      (ckb "byte-decode-12-checked rejects 2-byte input for n=2" d2-short))))
+      (ckb "byte-decode-12-checked rejects 2-byte input for n=2" d2-short)
+      (ckb "sub-freeze-compress-at o=-1 n=-2^60 is a no-op" (fx= (i64-vec-ref sfc-neg 0) 77))
+      (ckb "sub-freeze-compress-at n=0 is a no-op" (fx= (i64-vec-ref sfc-zero 0) 77))
+      (ckb "sub-freeze-compress-at shifted slice o=2 so=4 n=4" sfc-sl-ok))))
 
 ;; ---------------------------------------------------------------------------
 ;; Entry point
