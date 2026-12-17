@@ -854,6 +854,132 @@
               (str (at r-fifo 0)) " rsock=" (str (at r-sock 0)) " rdev=" (str (at r-dev 0))
               " blk=" (if (fx= (len blk-p) 0) "none" blk-p) ")") t)))
 
+;; Create a symlink chain l1 -> target, l2 -> l1, ..., ln -> l(n-1) inside dir and return path to ln.
+(def- mk-sym-chain ((dir str) (target str) (i i64) (n i64)) -> str (!exec)
+  (let* ((cur (sh/path-join dir (cat "l" (str i))))
+         (prev (if (fx= i 1) target (sh/path-join dir (cat "l" (str (fx- i 1))))))
+         (_ln (sh/exec-cmd (list "ln" "-s" "--" prev cur) "")))
+    (if (fx>= i n) cur (mk-sym-chain dir target (fx+ i 1) n))))
+
+;; Build a deep nested directory (k levels of 240-byte segments) under base and return the deepest directory path.
+(def- mk-deep-dir ((base str) (k i64)) -> str (!fs !exec)
+  (if (fx<= k 0) base
+    (let ((nxt (sh/path-join base (s/repeat "d" 240))))
+      (progn (sh/mkdir-p nxt) (mk-deep-dir nxt (fx- k 1))))))
+
+;; S8c CLI pins: EACCES/dir/missing-parent --out refusals, .. / relative-symlink / 40-hop spec aliases,
+;; lock cleanup after successful --history-out, atomic-abort suffix, and deep-cwd ENAMETOOLONG FIFO refusal.
+(def- test-s8c-cli-pins ((pkg str) (td str) (rspec str) (aspec str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((noacc (sh/path-join td "s8c_noacc")) (_mkn (sh/mkdir-p noacc))
+         (_ch0 (sh/exec-cmd (list "chmod" "0000" "--" noacc) ""))
+         (r-ea (sh/exec-cmd (list pkg "anchors" "--epoch" "1" "--device-class" "1" "--pin" "zero" "--thr" "1,1,0,0"
+                                  "--key" "demo:1:1" "--key" "demo:2:2" "--out" (sh/path-join noacc "x.bin")) ""))
+         (_ch7 (sh/exec-cmd (list "chmod" "0700" "--" noacc) ""))
+         (dleaf (sh/path-join td "s8c_dleaf")) (_mkd (sh/mkdir-p dleaf))
+         (r-dl (sh/exec-cmd (list pkg "anchors" "--epoch" "1" "--device-class" "1" "--pin" "zero" "--thr" "1,1,0,0"
+                                  "--key" "demo:1:1" "--key" "demo:2:2" "--out" dleaf) ""))
+         (r-mp (sh/exec-cmd (list pkg "anchors" "--epoch" "1" "--device-class" "1" "--pin" "zero" "--thr" "1,1,0,0"
+                                  "--key" "demo:1:1" "--key" "demo:2:2" "--out" (sh/path-join td "s8c_no_parent/x.bin")) ""))
+         (subd (sh/path-join td "s8c_sub")) (_mks (sh/mkdir-p subd))
+         (dotdot-spec (cat subd "/../app.spec"))
+         (r-dd (sh/exec-cmd (list pkg "build" "--spec" dotdot-spec "--out" aspec) ""))
+         (rel-spec (sh/path-join subd "rel.spec"))
+         (_lrel (sh/exec-cmd (list "ln" "-s" "--" "../app.spec" rel-spec) ""))
+         (r-rel (sh/exec-cmd (list pkg "build" "--spec" rel-spec "--out" aspec) ""))
+         (chd (sh/path-join td "s8c_chain")) (_mkc (sh/mkdir-p chd))
+         (c40 (mk-sym-chain chd aspec 1 40))
+         (r-c40 (sh/exec-cmd (list pkg "build" "--spec" c40 "--out" aspec) ""))
+         (slot-ok (sh/path-join td "s8c_slot_ok.bin")) (ho-ok (sh/path-join td "s8c_hist_ok.txt"))
+         (r-hok (sh/exec-cmd (list pkg "release" "--spec" rspec "--out" slot-ok "--first-release" "--history-out" ho-ok) ""))
+         (slot-suf (sh/path-join td "s8c_slot_suf.bin")) (ho-suf (sh/path-join td "s8c_hist_suf.txt"))
+         (_mkl (sh/mkdir-p (cat ho-suf ".lck")))
+         (r-suf (sh/exec-cmd (list pkg "release" "--spec" rspec "--out" slot-suf "--first-release" "--history-out" ho-suf) ""))
+         (deep-root (sh/path-join td "s8c_deep")) (_mkdr (sh/mkdir-p deep-root))
+         (deep-cwd (mk-deep-dir deep-root 16))
+         (fifo-nm (s/repeat "f" 255))
+         (_mkdf (sh/exec-cmd (list "sh" "-c" "cd \"$1\" && mkfifo -- \"$2\"" "_" deep-cwd fifo-nm) ""))
+         (r-df (sh/exec-cmd (list "sh" "-c"
+                 "cd \"$1\" && \"$2\" anchors --epoch 1 --device-class 1 --pin zero --thr 1,1,0,0 --key demo:1:1 --key demo:2:2 --out \"$3\""
+                 "_" deep-cwd pkg fifo-nm) ""))
+         (r-df-ok (sh/exec-cmd (list "sh" "-c" "cd \"$1\" && test -p \"$2\"" "_" deep-cwd fifo-nm) ""))
+         (_rmdf (sh/exec-cmd (list "rm" "-rf" "--" deep-root) "")))
+    (chk (and (fx= (at r-ea 0) 1) (s/contains (at r-ea 2) "--out is invalid")
+              (fx= (at r-dl 0) 1) (s/contains (at r-dl 2) "--out is invalid")
+              (fx= (at r-mp 0) 1) (s/contains (at r-mp 2) "--out is invalid")
+              (fx= (at r-dd 0) 1) (s/contains (at r-dd 2) "--out names")
+              (fx= (at r-rel 0) 1) (s/contains (at r-rel 2) "--out names")
+              (fx= (at r-c40 0) 1) (s/contains (at r-c40 2) "--out names")
+              (fx= (at r-hok 0) 0) (sh/file-p slot-ok) (sh/file-p ho-ok)
+              (not (sh/exists-p (cat slot-ok ".lck"))) (not (sh/exists-p (cat ho-ok ".lck")))
+              (fx= (at r-suf 0) 1) (s/contains (at r-suf 2) "neither slot nor history was written")
+              (fx= (at r-df 0) 1) (s/contains (at r-df 2) "--out is invalid") (fx= (at r-df-ok 0) 0))
+         (cat "S8c-CLI: EACCES/dir/missing-parent/aliases/lock-cleanup/suffix/deep-cwd-FIFO (ea="
+              (str (at r-ea 0)) " dl=" (str (at r-dl 0)) " mp=" (str (at r-mp 0))
+              " hok=" (str (at r-hok 0)) " suf=" (str (at r-suf 0)) " df=" (str (at r-df 0)) ")") t)))
+
+;; Source of the live unit probe compiled against the tree's own tools/scripts/alien_pkg_m5.aln.
+(def- s8c-unit-probe-src () -> str
+  (cat
+    "(import alien_pkg_m5 :as m5)\n(import sh :as sh)\n(import str :as s)\n"
+    "(def- mk-chain ((d str) (tgt str) (i i64) (n i64)) -> str !exec\n"
+    "  (let* ((c (sh/path-join d (cat \"c\" (str i)))) (p (if (fx= i 1) tgt (sh/path-join d (cat \"c\" (str (fx- i 1)))))))\n"
+    "    (progn (sh/exec-cmd (list \"ln\" \"-s\" \"--\" p c) \"\") (if (fx>= i n) c (mk-chain d tgt (fx+ i 1) n)))))\n"
+    "(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)\n"
+    "  (let* ((d (car (cdr (sys-argv))))\n"
+    "         (reg (sh/path-join d \"reg\")) (other (sh/path-join d \"other\")) (keep (sh/path-join d \"keep\"))\n"
+    "         (hl (sh/path-join d \"hl\")) (del (sh/path-join d \"del\")) (miss (sh/path-join d \"miss\"))\n"
+    "         (subd (sh/path-join d \"sub\")) (noacc (sh/path-join d \"noacc\"))\n"
+    "         (fifo (sh/path-join d \"p.fifo\")) (lreg (sh/path-join d \"lreg\")) (lsl (sh/path-join d \"lsl\"))\n"
+    "         (lck-ne (sh/path-join d \"lck_ne\")) (lck-ok (sh/path-join d \"lck_ok\"))\n"
+    "         (_ (progn (write-file reg \"A\") (write-file other \"B\") (write-file keep \"K\") (write-file del \"D\")\n"
+    "                   (sh/mkdir-p subd) (sh/mkdir-p noacc) (sh/mkdir-p lck-ne) (sh/mkdir-p lck-ok)\n"
+    "                   (write-file (sh/path-join lck-ne \"extra\") \"E\") (write-file (sh/path-join lck-ok \"1\") \"1\")\n"
+    "                   (sh/exec-cmd (list \"ln\" \"--\" reg hl) \"\") (sh/exec-cmd (list \"mkfifo\" \"--\" fifo) \"\")\n"
+    "                   (sh/exec-cmd (list \"ln\" \"-s\" \"--\" reg lreg) \"\")\n"
+    "                   (sh/exec-cmd (list \"ln\" \"-s\" \"--\" \"reg/\" lsl) \"\")\n"
+    "                   (sh/exec-cmd (list \"ln\" \"-s\" \"--\" \"../reg\" (sh/path-join subd \"rel\")) \"\")\n"
+    "                   (sh/exec-cmd (list \"chmod\" \"0000\" \"--\" noacc) \"\")))\n"
+    "         (c40 (mk-chain d reg 1 40)) (c41 (sh/path-join d \"c41\"))\n"
+    "         (_l41 (sh/exec-cmd (list \"ln\" \"-s\" \"--\" c40 c41) \"\"))\n"
+    "         (creg (m5/canon-path reg)) (csub (m5/canon-path subd))\n"
+    "         (longp (sh/path-join d (s/repeat \"p\" 1050)))\n"
+    "         (ok (and (fx= (m5/unlink-created-file miss) 0) (fx= (m5/unlink-owned-file miss reg) 0)\n"
+    "                  (fx= (m5/unlink-owned-file keep \"\") 1) (sh/file-p keep)\n"
+    "                  (fx= (m5/unlink-owned-file other reg) 1) (sh/file-p other)\n"
+    "                  (fx= (m5/unlink-owned-file hl reg) 0) (not (sh/exists-p hl)) (sh/file-p reg)\n"
+    "                  (fx= (m5/unlink-created-file del) 0) (not (sh/exists-p del))\n"
+    "                  (fx= (m5/unlink-created-file lreg) 1) (sh/symlink-p lreg)\n"
+    "                  (fx= (m5/unlink-created-file fifo) 1) (not (null (sys-lstat fifo)))\n"
+    "                  (m5/path-occupied-p (sh/path-join noacc \"x\"))\n"
+    "                  (not (m5/out-path-safe-p (sh/path-join noacc \"x\")))\n"
+    "                  (equal (m5/canon-path (sh/path-join noacc \"x\")) \"\")\n"
+    "                  (not (m5/out-path-safe-p subd)) (not (m5/out-path-safe-p (sh/path-join d \"nope/x\")))\n"
+    "                  (equal (m5/canon-path (cat subd \"/../reg\")) creg) (m5/out-path-safe-p (cat subd \"/../fresh\"))\n"
+    "                  (equal (m5/canon-path (sh/path-join subd \"rel\")) creg)\n"
+    "                  (equal (m5/canon-path (cat reg \"/\")) \"\") (equal (m5/canon-path (cat subd \"/\")) csub)\n"
+    "                  (equal (m5/canon-path lsl) \"\") (equal (m5/canon-path c40) creg) (equal (m5/canon-path c41) \"\")\n"
+    "                  (fx= (m5/cleanup-rot-lock lck-ne (sh/path-join lck-ne \"1\") (sh/path-join lck-ne \"2\")\n"
+    "                         (sh/path-join lck-ne \"3\") (sh/path-join lck-ne \"4\")) 1)\n"
+    "                  (fx= (m5/cleanup-rot-lock lck-ok (sh/path-join lck-ok \"1\") (sh/path-join lck-ok \"2\")\n"
+    "                         (sh/path-join lck-ok \"3\") (sh/path-join lck-ok \"4\")) 0)\n"
+    "                  (m5/path-occupied-p longp) (not (m5/out-path-safe-p longp))))\n"
+    "         (_ch7 (sh/exec-cmd (list \"chmod\" \"0700\" \"--\" noacc) \"\")))\n"
+    "    (if ok (progn (print \"M5_UNIT_OK\") 0) 1)))\n"))
+
+;; Compile and run the S8c unit probe against the tree's live tools/scripts/alien_pkg_m5.aln.
+(def- test-s8c-m5-unit ((root str) (td str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((ud (sh/path-join td "s8c_unit")) (_mku (sh/mkdir-p ud))
+         (m5-src (read-file (sh/path-join root "tools/scripts/alien_pkg_m5.aln")))
+         (_wm (write-file (sh/path-join ud "alien_pkg_m5.aln") m5-src))
+         (psrc (sh/path-join ud "m5_probe.aln")) (pbin (sh/path-join ud "m5_probe"))
+         (_wp (write-file psrc (s8c-unit-probe-src)))
+         (rc (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
+                                "-O1" "--file" psrc "--bin" pbin) ""))
+         (rr (if (fx= (at rc 0) 0) (sh/exec-cmd (list pbin ud) "") (list 1 "" "compile failed"))))
+    (chk (and (fx= (at rc 0) 0) (fx= (at rr 0) 0) (s/contains (at rr 1) "M5_UNIT_OK"))
+         (cat "S8c-unit: alien_pkg_m5 unlink/canon/walk/lock/ENAMETOOLONG pins (rc="
+              (str (at rc 0)) " rr=" (str (at rr 0)) " err=" (at rr 2) ")") t)))
+
 (def- test-s8-native-alien-pkg ((root str) (td str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let ((pkg (sh/path-join root "build/alien-pkg")))
     (if (not (sh/exec-p pkg))
@@ -945,7 +1071,8 @@
                               (str (at r1 0)) " r4=" (str (at r4 0)) " r6=" (str (at r6 0))
                               " r7=" (str (at r7 0)) " r8=" (str (at r8 0)) " r9=" (str (at r9 0))
                               " r9b=" (str (at r9b 0)) " r9c=" (str (at r9c 0)) ")") t)))
-        (and s8-ok (test-s8-special-out pkg td) (test-s9-bq-rot pkg td) (test-s9-ota-iv pkg td aost sb bad-slot ent)
+        (and s8-ok (test-s8-special-out pkg td) (test-s8c-cli-pins pkg td rspec aspec)
+             (test-s8c-m5-unit root td) (test-s9-bq-rot pkg td) (test-s9-ota-iv pkg td aost sb bad-slot ent)
              (test-s9e-postv1-inspect pkg td sb))))))
 
 ;; Build n valid AOSH1 AUTH time rows (when collide-last=t, row n reuses row 1's case/dot-folded host on a distinct operator).

@@ -560,9 +560,10 @@
                  (fl f32-vec) (norms f64-vec) (levels i32-vec) (deleted u8-vec) (up-off i32-vec) (utot i64)
                  (ucap i64) (g i32-vec) (prng i64)) -> HnswIndex
     (let* ((mc (metric-code metric))
-           (lm (imax ef-con 512))
+           (ef (imin 1048576 ef-con))
+           (lm (imax ef 512))
            (tb (fx+ 524 (fx* 10 lm))))
-      (make-hnswindex metric dim m ef-con ml ep n cap ndel mc (metric-ns mc) (metric-ds mc) fl norms levels deleted
+      (make-hnswindex metric dim m ef ml ep n cap ndel mc (metric-ns mc) (metric-ds mc) fl norms levels deleted
         up-off utot ucap g prng (row-width dim) (fx+ (fx* 2 m) 1) lm (fx* 4 lm) tb (fx+ tb (fx+ 9 (fx* 4 m)))
         (graph-len m cap ucap) (if (fx> ndel 0) deleted (u8-vec-make 0 0)) (u8-vec-make 0 0))))
 
@@ -615,7 +616,7 @@
   (def- live ((ix HnswIndex) (e i64)) -> bool
     (or (fx= (hnswindex-ndel ix) 0) (fx= (u8-vec-ref (hnswindex-deleted ix) e) 0)))
 
-  ;; Create an empty HNSW index (capacity grows on the first insert; M is clamped to 2..255).
+  ;; Create an empty HNSW index (capacity grows on the first insert; M is clamped to 2..255, ef-con capped at 2^20).
   (def hnsw-new ((metric VecDist) (dim i64) (m-param i64) (ef-con i64)) -> HnswIndex
     (hnsw-mk metric dim (imin 255 (imax 2 m-param)) ef-con -1 -1 0 0 0 (f32-vec-make 0 0.0) (f64-zeros 0)
       (i32-vec-make 0 0) (u8-vec-make 0 0) (i32-vec-make 0 0) 0 0 (i32-vec-make 0 0) 42))
@@ -639,6 +640,8 @@
            (rw (hnswindex-rw ix)))
       (and (fx>= dim 1) (fx= rw (row-width dim)) (fx<= rw (avec-max-lanes))
            (fx>= mc 0) (fx<= mc 2) (fx>= m 2) (fx<= m 255)
+           (fx<= (hnswindex-ef-con ix) 1048576) (fx>= (hnswindex-sl ix) 0)
+           (fx<= (fx+ (hnswindex-sl ix) (fx+ 1 (fxshr (fx+ cap 1) 1))) (avec-max-lanes))
            (fx>= n 0) (fx>= cap n) (fx>= nd 0) (fx<= nd n)
            (fx<= n (fx/ (avec-max-lanes) rw))
            (fx>= (f32-vec-len (hnswindex-flat ix)) (fx* n rw))
@@ -1256,7 +1259,7 @@
       (force-levels vs dim (cdr xs) (fx+ i 1) (cons (if (vec-finite (vec-ref vs i) dim) (car xs) 0) acc))))
 
   ;; Bulk-build an HNSW index over data in slot order with one reused scratch and zero HAMT nodes.
-  ;; Produces the same graph as n sequential hnsw-insert calls from hnsw-new; returns empty index on invalid dim or mismatch.
+  ;; Matches n sequential hnsw-insert calls when within caps; returns empty index on invalid dim, mismatch, or cap overflow.
   (def hnsw-build-batch ((metric VecDist) (dim i64) (m i64) (ef-con i64) (data (vec f32-vec)))
       -> HnswIndex
     (let* ((n (len data))
@@ -1275,12 +1278,14 @@
                (levels (i32-vec-from-list (append lvls (list 0))))
                (up-off (i32-vec-from-list (append (prefix-list lvls 0 nil) (list 0))))
                (ix0 (hnsw-mk metric dim mm ef-con -1 -1 n cap 0 (slab-of mc vs dim rw cap) (metric-norms mc vs cap) levels
-                      (u8-vec-make cap 0) up-off utot ucap (i32-vec-make 0 0) (car lp)))
-               ((g !i32-vec) (i32-vec-make (fx+ (hnswindex-gi ix0) 520) 0))
-               (f0 (make-hnswframe 0 0 (f32-vec-make 0 0.0) 0.0 -1 -1 n (imax 1 ef-con) 0 (vec) 0))
-               (graph (hb-node g (hnsw-scratch ix0) ix0 f0 0 -1 -1))
-               (te (final-entry ix0 (top-entry levels 0 n -1 -1) 0 n)))
-          (hnsw-set-graph ix0 graph (car te) (cdr te))))))
+                      (u8-vec-make cap 0) up-off utot ucap (i32-vec-make 0 0) (car lp))))
+          (if (fx> (fx+ (hnswindex-gi ix0) 520) 134217724)
+            (hnsw-new metric dim m ef-con)
+            (let* (((g !i32-vec) (i32-vec-make (fx+ (hnswindex-gi ix0) 520) 0))
+                   (f0 (make-hnswframe 0 0 (f32-vec-make 0 0.0) 0.0 -1 -1 n (imax 1 (hnswindex-ef-con ix0)) 0 (vec) 0))
+                   (graph (hb-node g (hnsw-scratch ix0) ix0 f0 0 -1 -1))
+                   (te (final-entry ix0 (top-entry levels 0 n -1 -1) 0 n)))
+              (hnsw-set-graph ix0 graph (car te) (cdr te))))))))
 
   ;; Re-layout an index into larger slot/upper-block capacities (amortized doubling).
   (def- hnsw-grow ((ix HnswIndex) (cap i64) (ucap i64)) -> HnswIndex
@@ -1301,35 +1306,37 @@
         (i32-copy-loop (hnswindex-up-off ix) 0 n (i32-vec-make cap 0))
         (hnswindex-utot ix) ucap g2 (hnswindex-prng-state ix))))
 
-  ;; Insert a vector into the HNSW index (persistent: the old index is never mutated; ignores wrong-dim or forged indices).
+  ;; Insert a vector into the HNSW index (persistent: the old index is never mutated; ignores wrong-dim, full, or forged indices).
   (def hnsw-insert ((idx HnswIndex) (v f32-vec)) -> HnswIndex
     (if (or (not (hnsw-index-ok? idx)) (not (fx= (f32-vec-len v) (hnswindex-dim idx))))
       idx
-      (let* ((n (hnswindex-n idx))
-             (lp (hnsw-random-level (hnswindex-prng-state idx) (hnswindex-m-param idx)))
-             (lvl (if (vec-finite (metric-prep (hnswindex-mc idx) v) (hnswindex-dim idx)) (cdr lp) 0))
-             (utot (hnswindex-utot idx))
-             (ix (if (and (fx< n (hnswindex-cap idx)) (fx<= (fx+ utot lvl) (hnswindex-ucap idx))) idx
-                   (hnsw-grow idx (imax 16 (fx* 2 (hnswindex-cap idx)))
-                     (imax (imax 16 (fx* 2 (hnswindex-ucap idx))) (fx+ utot lvl)))))
-             (mc (hnswindex-mc ix))
-             (dim (hnswindex-dim ix))
-             (pv (metric-prep mc v))
-             (ix2 (hnsw-mk (hnswindex-metric ix) dim (hnswindex-m-param ix) (hnswindex-ef-con ix) (hnswindex-max-level ix)
-                    (hnswindex-entry-point ix) (fx+ n 1) (hnswindex-cap ix) (hnswindex-ndel ix)
-                    (slab-push mc (hnswindex-flat ix) dim (row-width dim) n (hnswindex-cap ix) pv)
-                    (f64-vec-set (hnswindex-norms ix) n (metric-norm mc pv))
-                    (i32-vec-set (hnswindex-levels ix) n lvl) (hnswindex-deleted ix)
-                    (i32-vec-set (hnswindex-up-off ix) n utot) (fx+ utot lvl) (hnswindex-ucap ix)
-                    (hnswindex-graph ix) (car lp)))
-             (gr (hnswindex-graph ix))
-             ((g !i32-vec) (i32-vec-add gr (i32-vec-make (i32-vec-len gr) 0)))
-             (ep (hnswindex-entry-point ix))
-             (maxl (hnswindex-max-level ix))
-             (f0 (make-hnswframe 0 0 pv 0.0 -1 -1 (fx+ n 1) (imax 1 (hnswindex-ef-con ix)) 0 (vec (qform mc pv dim (row-width dim))) n))
-             (graph (hb-node g (hnsw-scratch ix2) ix2 f0 n ep maxl))
-             (up (entry-up ix2 ep maxl n lvl)))
-        (hnsw-set-graph ix2 graph (if up n ep) (if up lvl maxl)))))
+      (let* ((n (hnswindex-n idx)) (rw (hnswindex-rw idx)) (max-n (fx/ (avec-max-lanes) rw)))
+        (if (fx>= n max-n)
+          idx
+          (let* ((lp (hnsw-random-level (hnswindex-prng-state idx) (hnswindex-m-param idx)))
+                 (lvl (if (vec-finite (metric-prep (hnswindex-mc idx) v) (hnswindex-dim idx)) (cdr lp) 0))
+                 (utot (hnswindex-utot idx))
+                 (need-grow (or (fx>= n (hnswindex-cap idx)) (fx> (fx+ utot lvl) (hnswindex-ucap idx))))
+                 (cap1 (imin max-n (imax (fx+ n 1) (imax 16 (fx* 2 (hnswindex-cap idx))))))
+                 (ucap1 (imax (imax 16 (fx* 2 (hnswindex-ucap idx))) (fx+ utot lvl))))
+            (if (and need-grow (fx> (fx+ (graph-len (hnswindex-m-param idx) cap1 ucap1) 520) 134217724))
+              idx
+              (let* ((ix (if need-grow (hnsw-grow idx cap1 ucap1) idx))
+                     (mc (hnswindex-mc ix)) (dim (hnswindex-dim ix)) (pv (metric-prep mc v))
+                     (ix2 (hnsw-mk (hnswindex-metric ix) dim (hnswindex-m-param ix) (hnswindex-ef-con ix) (hnswindex-max-level ix)
+                            (hnswindex-entry-point ix) (fx+ n 1) (hnswindex-cap ix) (hnswindex-ndel ix)
+                            (slab-push mc (hnswindex-flat ix) dim rw n (hnswindex-cap ix) pv)
+                            (f64-vec-set (hnswindex-norms ix) n (metric-norm mc pv))
+                            (i32-vec-set (hnswindex-levels ix) n lvl) (hnswindex-deleted ix)
+                            (i32-vec-set (hnswindex-up-off ix) n utot) (fx+ utot lvl) (hnswindex-ucap ix)
+                            (hnswindex-graph ix) (car lp)))
+                     (gr (hnswindex-graph ix))
+                     ((g !i32-vec) (i32-vec-add gr (i32-vec-make (i32-vec-len gr) 0)))
+                     (ep (hnswindex-entry-point ix)) (maxl (hnswindex-max-level ix))
+                     (f0 (make-hnswframe 0 0 pv 0.0 -1 -1 (fx+ n 1) (imax 1 (hnswindex-ef-con ix)) 0 (vec (qform mc pv dim rw)) n))
+                     (graph (hb-node g (hnsw-scratch ix2) ix2 f0 n ep maxl))
+                     (up (entry-up ix2 ep maxl n lvl)))
+                (hnsw-set-graph ix2 graph (if up n ep) (if up lvl maxl)))))))))
 
   ;; Vector dimensionality of an HNSW index.
   (def hnsw-dim ((ix HnswIndex)) -> i64 (hnswindex-dim ix))
@@ -1601,53 +1608,55 @@
         (i64-copy-at ib 0 i2 i1 (i64-copy-at ia 0 i1 0 (i64-vec-make (fx+ i1 i2) 0)))
         (vec-append (ivfchunk-codes a) (ivfchunk-codes b)))))
 
-  ;; Push a sealed chunk after merging it with each newest chunk of equal size (binary counter: O(log n) chunks).
+  ;; Push a sealed chunk after merging equal-size neighbors within the runtime chunk-lane ceiling (O(log n) chunks).
   (def- ivf-push-chunk ((chunks (list IvfChunk)) (ch IvfChunk)) -> (list IvfChunk)
-    (if (and (not (null chunks)) (fx= (i64-vec-len (ivfchunk-ids (car chunks))) (i64-vec-len (ivfchunk-ids ch))))
+    (if (and (not (null chunks))
+             (fx= (i64-vec-len (ivfchunk-ids (car chunks))) (i64-vec-len (ivfchunk-ids ch)))
+             (fx<= (fx+ (f32-vec-len (ivfchunk-flat (car chunks))) (f32-vec-len (ivfchunk-flat ch))) (avec-max-lanes)))
       (ivf-push-chunk (cdr chunks) (ivf-concat-chunks (car chunks) ch))
       (cons ch chunks)))
 
   ;; Add a vector with given id to the IVF-SQ8 index (persistent; O(log n) amortized row copies via a staged tail
-  ;; slab sealed every 64 rows into binary-counter chunks). A list already holding 2^24 rows ignores further adds.
+  ;; slab sealed every <=64 rows within the chunk-lane cap). A list already holding 2^24 rows ignores further adds.
   (def ivfsq8-add ((idx IvfSq8Index) (id i64) (v f32-vec)) -> IvfSq8Index
     (if (or (not (ivf-index-ok? idx)) (not (fx= (f32-vec-len v) (ivfsq8core-dim idx))))
       idx
-      (let* ((mc (ivfsq8core-mc idx))
-             (dim (ivfsq8core-dim idx))
-             (nl (ivfsq8core-nlist idx))
-             (pv (metric-prep mc v))
-             (c (km-assign-n mc (ivfsq8core-cents idx) (ivfsq8core-cnorms idx) nl pv))
-             (tails (ivfsq8core-tails idx))
-             (tl (pvec-ref tails c))
-             (base-n (i64-vec-len (vec-ref (ivfsq8core-lids idx) c)))
-             (tlen (ivftail-t-len tl))
+      (let* ((mc (ivfsq8core-mc idx)) (dim (ivfsq8core-dim idx)) (nl (ivfsq8core-nlist idx))
+             (pv (metric-prep mc v)) (c (km-assign-n mc (ivfsq8core-cents idx) (ivfsq8core-cnorms idx) nl pv))
+             (tails (ivfsq8core-tails idx)) (tl (pvec-ref tails c))
+             (base-n (i64-vec-len (vec-ref (ivfsq8core-lids idx) c))) (tlen (ivftail-t-len tl))
              (cur-n (fx+ base-n (fx+ (ivftail-c-rows tl) tlen))))
         (if (fx>= cur-n 16777216)
           idx
-          (let* ((code (sq-encode pv (ivfsq8core-sq-lo idx) (ivfsq8core-sq-step idx) 0
-                         (u8-vec-make (f32-vec-len pv) 0)))
-                 (rw (row-width dim))
-                 (tlen1 (fx+ tlen 1))
+          (let* ((code (sq-encode pv (ivfsq8core-sq-lo idx) (ivfsq8core-sq-step idx) 0 (u8-vec-make (f32-vec-len pv) 0)))
+                 (rw (row-width dim)) (batch (imin 64 (imax 1 (fx/ (avec-max-lanes) rw)))) (tlen1 (fx+ tlen 1))
                  (fl1 (slab-push mc (ivftail-t-flat tl) dim rw tlen tlen1 pv))
                  (ns1 (cons (metric-norm mc pv) (ivftail-t-norms tl)))
                  (ids1 (i64-vec-set (i64-copy-at (ivftail-t-ids tl) 0 tlen 0 (i64-vec-make tlen1 0)) tlen id))
                  (cs1 (cons code (ivftail-t-codes tl)))
-                 (tl1 (if (fx< tlen1 64)
+                 (tl1 (if (fx< tlen1 batch)
                         (make-ivftail (ivftail-chunks tl) (ivftail-c-rows tl) fl1 ns1 ids1 cs1 tlen1)
                         (make-ivftail (ivf-push-chunk (ivftail-chunks tl) (ivf-flush-chunk fl1 ns1 ids1 cs1))
-                                      (fx+ (ivftail-c-rows tl) 64) (f32-vec-make 0 0.0) nil (i64-vec-make 0 0) nil 0))))
+                                      (fx+ (ivftail-c-rows tl) tlen1) (f32-vec-make 0 0.0) nil (i64-vec-make 0 0) nil 0))))
             (make-ivfsq8core (ivfsq8core-metric idx) dim (ivfsq8core-nlist idx) mc
               (ivfsq8core-ns idx) (ivfsq8core-ds idx) (fx+ (ivfsq8core-n idx) 1)
               (ivfsq8core-cents idx) (ivfsq8core-cnorms idx) (ivfsq8core-cflat idx)
               (ivfsq8core-lflat idx) (ivfsq8core-lnorms idx) (ivfsq8core-lids idx) (ivfsq8core-lcodes idx)
               (ivfsq8core-sq-lo idx) (ivfsq8core-sq-step idx) (pvec-set tails c tl1)))))))
 
+  ;; True when every IVF list fits within the 134,217,724-lane f32 slab cap (also < 2^24 rows since rw >= 8).
+  (def- ivf-groups-fit ((g (vec (list i64))) (c i64) (lim i64)) -> bool
+    (cond ((fx>= c (len g)) t)
+          ((fx> (len (vec-ref g c)) lim) nil)
+          (t (ivf-groups-fit g (fx+ c 1) lim))))
+
   ;; Bulk-build: train, then route every vector to its list in one O(n) pass.
-  ;; Returns empty shell on invalid dim, vector dim mismatch, or short ids.
+  ;; Returns empty shell on invalid dim, vector dim mismatch, per-list slab-cap overflow, or short ids.
   (def ivfsq8-build ((metric VecDist) (dim i64) (nlist i64) (ids i64-vec) (data (vec f32-vec))
                      (n-iter i64)) -> IvfSq8Index
-    (let* ((n (len data)))
-      (if (or (fx< dim 1) (fx< (i64-vec-len ids) n) (not (all-dim-ok data dim 0 n)))
+    (let* ((n (len data)) (rw (if (fx>= dim 1) (row-width dim) 0)))
+      (if (or (fx< dim 1) (fx> rw (avec-max-lanes))
+              (fx< (i64-vec-len ids) n) (not (all-dim-ok data dim 0 n)))
         (ivfsq8-empty metric dim)
         (let* ((t0 (ivfsq8-train-vec metric dim nlist data n-iter)))
           (if (not (ivf-index-ok? t0))
@@ -1656,13 +1665,15 @@
                    (vs (metric-prep-all mc data))
                    (nc (ivfsq8core-nlist t0))
                    (groups (ivf-group mc t0 vs (fx- (len vs) 1) (vec-make nc nil))))
-              (make-ivfsq8index metric dim nc mc (ivfsq8core-ns t0) (ivfsq8core-ds t0) (len vs)
-                (ivfsq8core-cents t0) (ivfsq8core-cnorms t0) (ivfsq8core-cflat t0)
-                (apply vec (grp-map-v mc vs dim groups 0 nil))
-                (apply vec (grp-map-n mc vs groups 0 nil))
-                (apply vec (grp-map-i ids groups 0 nil))
-                (apply vec (grp-map-c t0 vs groups 0 nil))
-                (ivfsq8core-sq-lo t0) (ivfsq8core-sq-step t0))))))))
+              (if (not (ivf-groups-fit groups 0 (fx/ 134217724 rw)))
+                (ivfsq8-empty metric dim)
+                (make-ivfsq8index metric dim nc mc (ivfsq8core-ns t0) (ivfsq8core-ds t0) (len vs)
+                  (ivfsq8core-cents t0) (ivfsq8core-cnorms t0) (ivfsq8core-cflat t0)
+                  (apply vec (grp-map-v mc vs dim groups 0 nil))
+                  (apply vec (grp-map-n mc vs groups 0 nil))
+                  (apply vec (grp-map-i ids groups 0 nil))
+                  (apply vec (grp-map-c t0 vs groups 0 nil))
+                  (ivfsq8core-sq-lo t0) (ivfsq8core-sq-step t0)))))))))
 
   ;; Prepend slots i..0 to their nearest list in place (so every list ends up in ascending slot order).
   (def- ivf-group ((mc i64) (ix IvfSq8Index) (vs (vec f32-vec)) (i i64) (g (!vec (list i64))))
@@ -1865,18 +1876,19 @@
           (cons (bytes-from-tvec (flatchunk-norms ch) 0 cn) nl)
           (cons (avec-ids (flatchunk-ids ch) 0 cn (strbuf-new (fx* 8 cn))) il)))))
 
-  ;; Encode a flat vector index (header, slab rows, cached norms, external ids) with magic and CRC32C ("" on forged index).
+  ;; Encode a flat vector index (header, slab rows, cached norms, external ids) with magic and CRC32C ("" on forged or >64 MiB index).
   (def vec-index-encode ((idx FlatVecIndex)) -> str
     (if (not (flat-index-ok? idx)) ""
-      (let* ((n (flatveccore-n idx)) (bn (flatveccore-bn idx)) (fw (flat-width (flatveccore-dim idx)))
-             (fp0 (if (fx> bn 0) (list (bytes-from-tvec (flatveccore-flat idx) 0 (fx* bn fw))) nil))
-             (np0 (if (fx> bn 0) (list (bytes-from-tvec (flatveccore-norms idx) 0 bn)) nil))
-             (ip0 (if (fx> bn 0) (list (avec-ids (flatveccore-ids idx) 0 bn (strbuf-new (fx* 8 bn)))) nil))
-             (parts (flat-enc-ocs (flat-all-chunks idx) fw fp0 np0 ip0))
-             (body (bytes-concat
-                     (list "AVEC" (dbt/enc-u32 2) (dbt/enc-u32 (flatveccore-mc idx)) (dbt/enc-u32 (flatveccore-dim idx))
-                           (dbt/enc-u32 n) (bytes-concat (at parts 0)) (bytes-concat (at parts 1)) (bytes-concat (at parts 2))))))
-        (cat body (dbt/enc-u32 (dbt/crc32c body))))))
+      (let* ((n (flatveccore-n idx)) (bn (flatveccore-bn idx)) (fw (flat-width (flatveccore-dim idx))))
+        (if (fx> n (fx/ 67108840 (fx+ (fx* 4 fw) 16))) ""
+          (let* ((fp0 (if (fx> bn 0) (list (bytes-from-tvec (flatveccore-flat idx) 0 (fx* bn fw))) nil))
+                 (np0 (if (fx> bn 0) (list (bytes-from-tvec (flatveccore-norms idx) 0 bn)) nil))
+                 (ip0 (if (fx> bn 0) (list (avec-ids (flatveccore-ids idx) 0 bn (strbuf-new (fx* 8 bn)))) nil))
+                 (parts (flat-enc-ocs (flat-all-chunks idx) fw fp0 np0 ip0))
+                 (body (bytes-concat
+                         (list "AVEC" (dbt/enc-u32 2) (dbt/enc-u32 (flatveccore-mc idx)) (dbt/enc-u32 (flatveccore-dim idx))
+                               (dbt/enc-u32 n) (bytes-concat (at parts 0)) (bytes-concat (at parts 1)) (bytes-concat (at parts 2))))))
+            (cat body (dbt/enc-u32 (dbt/crc32c body))))))))
 
   ;; External ids of slots i..n-1 as 8-byte two's-complement words (an empty id vector maps each slot to itself).
   (def- avec-ids ((ids i64-vec) (i i64) (n i64) (sb !strbuf)) -> str
