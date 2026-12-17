@@ -696,6 +696,301 @@ static void test_ios_w20c_regressions(void) {
     puts("[PASS] iOS w20c regressions: Pass-1 AM_VIEW_NATIVE, in-turn 3x scale + rollback, & deferred_destroy UAF guard");
 }
 
+static void test_ios_scroll_viewport_and_subtree_depth(void) {
+    /* 1. send_viewport 3x scale overflow must roll display_scale_q4 back to 1x
+     * (not 0), and pending_scale_rollback must clear after a committed viewport. */
+    {
+        AmMockUIKit *mock = (AmMockUIKit *)calloc(1, sizeof(AmMockUIKit));
+        need(mock != NULL, "scroll/vp mock alloc");
+        am_mock_uikit_init(mock);
+        AMUIKitOps ops = am_mock_uikit_ops();
+        AmIosHost *h = am_ios_host_create_with_config_profile(
+            AM_PROFILE_UI_V1, 0, &ops, mock, &AM_SLAB_COMPACT);
+        need(h != NULL, "scroll/vp host create");
+        AmAotVTable vt;
+        memset(&vt, 0, sizeof(vt));
+        vt.abi_version = 1; vt.cap_mask = 0;
+        vt.schema_desc = g_schema_i59; vt.schema_desc_len = sizeof(g_schema_i59);
+        vt.schema_hash = am_schema_hash(g_schema_i59, sizeof(g_schema_i59));
+        vt.fn_init = vt_s0_init; vt.fn_update = vt_s0_update; vt.fn_view = vt_scroll3m_view;
+        need(am_ios_host_register_aot(h, &vt) == AM_OK, "vp register_aot");
+        need(am_ios_host_send_viewport(h, 390 * 16, 844 * 16, 0, 0, 16) == AM_OK,
+             "3M pt scroll succeeds at 1x via send_viewport");
+        need(am_ios_host_send_viewport(h, 390 * 16, 844 * 16, 0, 0, 48) == AM_ERR_OVERFLOW,
+             "3M pt scroll fails Pass 1 at 3x via send_viewport");
+        uint8_t sbp[4096];
+        AmPw w;
+        am_pw_begin(&w, sbp, sizeof(sbp), false);
+        am_pw_create(&w, 1U, AM_VIEW_SCROLL_VIEW);
+        am_pw_set_i32(&w, 1U, AM_PROP_SCROLL_CONTENT_H, 3000000 * 16);
+        am_pw_frame(&w, 1U, 0, 0, 390 * 16, 844 * 16);
+        am_pw_set_root(&w, 1U);
+        am_pw_finish(&w, AMBP_FLAG_FULL_RESET, am_ios_host_view_epoch(h) + 1U, 1U);
+        AmPatchEnvelope senv; memset(&senv, 0, sizeof(senv));
+        senv.patch_bytes = sbp; senv.patch_len = w.len;
+        bool nr = false;
+        need(am_ios_host_apply_patch(h, &senv, &nr) == AM_OK,
+             "rejected 3x send_viewport must roll back display_scale_q4 to 1x");
+        /* Confirm rolled-back scale is 16 (1x), not 0: a 1x lazy list requires non-zero scale. */
+        am_pw_begin(&w, sbp, sizeof(sbp), false);
+        am_pw_create(&w, 1U, AM_VIEW_LAZY_LIST);
+        am_pw_set_root(&w, 1U);
+        am_pw_frame(&w, 1U, 0, 0, 320 * 16, 480 * 16);
+        am_pw_list_window(&w, 1U, 10U, 100U, 0U, 10U, 48 * 16, 100 * 48 * 16, 0, 0, 1U, 0U);
+        for (uint32_t i = 0; i < 10U; ++i) {
+            am_pw_create(&w, 100U + i, AM_VIEW_BOX);
+            am_pw_insert_child(&w, 1U, 100U + i, i);
+            am_pw_frame(&w, 100U + i, 0, (int32_t)(i * 48 * 16), 320 * 16, 48 * 16);
+        }
+        am_pw_finish(&w, AMBP_FLAG_FULL_RESET, am_ios_host_view_epoch(h) + 1U, 1U);
+        senv.patch_len = w.len;
+        need(am_ios_host_apply_patch(h, &senv, &nr) == AM_OK,
+             "rolled-back scale must be 16 (1x), not 0");
+        am_ios_host_destroy(h);
+
+        /* Commit scale 16 -> 20, then fail an unrelated raw step: scale must stay 20. */
+        am_mock_uikit_init(mock);
+        h = am_ios_host_create_with_config_profile(
+            AM_PROFILE_UI_V1, 0, &ops, mock, &AM_SLAB_COMPACT);
+        need(h != NULL, "scroll/vp host2 create");
+        need(am_ios_host_register_aot(h, &vt) == AM_OK, "vp2 register_aot");
+        need(am_ios_host_send_viewport(h, 390 * 16, 844 * 16, 0, 0, 16) == AM_OK,
+             "viewport at 16 succeeds");
+        need(am_ios_host_send_viewport(h, 390 * 16, 844 * 16, 0, 0, 20) == AM_OK,
+             "viewport at 20 succeeds");
+        uint8_t junk_amev[AM_AMEV_HDR_SIZE];
+        memset(junk_amev, 0xFF, sizeof(junk_amev));
+        need(am_ios_host_step_raw(h, junk_amev, sizeof(junk_amev)) != AM_OK,
+             "junk AMEV raw step must fail");
+        am_pw_begin(&w, sbp, sizeof(sbp), false);
+        am_pw_create(&w, 1U, AM_VIEW_SCROLL_VIEW);
+        am_pw_set_i32(&w, 1U, AM_PROP_SCROLL_CONTENT_H, 3500000 * 16);
+        am_pw_frame(&w, 1U, 0, 0, 390 * 16, 844 * 16);
+        am_pw_set_root(&w, 1U);
+        am_pw_finish(&w, AMBP_FLAG_FULL_RESET, am_ios_host_view_epoch(h) + 1U, 1U);
+        senv.patch_len = w.len;
+        need(am_ios_host_apply_patch(h, &senv, &nr) == AM_ERR_OVERFLOW,
+             "unrelated failed step must not roll back committed scale 20");
+        am_ios_host_destroy(h);
+        free(mock);
+    }
+
+    /* 2. send_scroll_provenance must reject malformed scroll geometry BEFORE
+     * mutating pending_scrolls or last_scroll_sample_seq, while legal boundary
+     * values continue to stage pending_scrolls durably. */
+    {
+        AmMockUIKit *mock = (AmMockUIKit *)calloc(1, sizeof(AmMockUIKit));
+        need(mock != NULL, "scroll rollback mock alloc");
+        am_mock_uikit_init(mock);
+        AMUIKitOps ops = am_mock_uikit_ops();
+        AmIosHost *h = am_ios_host_create_with_config_profile(
+            AM_PROFILE_UI_V1, 0, &ops, mock, &AM_SLAB_COMPACT);
+        need(h != NULL, "scroll rollback host create");
+        uint8_t pbuf[4096];
+        AmPw w;
+        am_pw_begin(&w, pbuf, sizeof(pbuf), false);
+        am_pw_create(&w, 1U, AM_VIEW_LAZY_LIST);
+        am_pw_set_root(&w, 1U);
+        am_pw_frame(&w, 1U, 0, 0, 320 * 16, 480 * 16);
+        am_pw_bind(&w, 1U, AM_EV_SCROLL, 7U);
+        am_pw_list_window(&w, 1U, 10U, 100U, 0U, 10U, 48 * 16, 100 * 48 * 16, 0, 0, 1U, 0U);
+        for (uint32_t i = 0; i < 10U; ++i) {
+            am_pw_create(&w, 100U + i, AM_VIEW_BOX);
+            am_pw_insert_child(&w, 1U, 100U + i, i);
+            am_pw_frame(&w, 100U + i, 0, (int32_t)(i * 48 * 16), 320 * 16, 48 * 16);
+        }
+        am_pw_finish(&w, AMBP_FLAG_FULL_RESET, 1U, 1U);
+        AmPatchEnvelope env; memset(&env, 0, sizeof(env));
+        env.patch_bytes = pbuf; env.patch_len = w.len;
+        bool nr = false;
+        need(am_ios_host_apply_patch(h, &env, &nr) == AM_OK, "lazy list mount");
+        uint64_t inc = 0; uint32_t gen = 0, jseq = 0; int64_t py = 0; bool hp = false;
+        need(am_ios_host_get_scroll_state(h, 1U, &inc, &gen, &jseq, &py, &hp) == AM_OK,
+             "scroll state");
+        need(!hp && py == 0, "no pending scroll initially");
+        const int64_t max_y = (int64_t)AM_MAX_LAZY_TOTAL * (int64_t)AM_LAZY_ITEM_H_MAX;
+        const struct { int64_t y; int32_t vh; int32_t vel; } bad_cases[] = {
+            { -999,          480 * 16, 0 },
+            { -1,            480 * 16, 0 },
+            { INT64_MIN,     480 * 16, 0 },
+            { max_y + 1,     480 * 16, 0 },
+            { INT64_MAX,     480 * 16, 0 },
+            { 0,             -1,       0 },
+            { 0,             INT32_MIN, 0 },
+            { 0,             480 * 16, AM_Q4_COORD_MIN - 1 },
+            { 0,             480 * 16, INT32_MIN },
+            { 0,             480 * 16, AM_Q4_COORD_MAX + 1 },
+            { 0,             480 * 16, INT32_MAX },
+        };
+        for (size_t i = 0; i < sizeof(bad_cases) / sizeof(bad_cases[0]); ++i) {
+            need(am_ios_host_send_scroll_provenance(
+                     h, 1U, 7U, 1U, inc, gen, jseq, 50U + (uint32_t)i,
+                     bad_cases[i].y, bad_cases[i].vh, bad_cases[i].vel,
+                     100U + (uint32_t)i) == AM_ERR_INVALID,
+                 "malformed scroll geometry must be rejected");
+            need(am_ios_host_get_scroll_state(h, 1U, &inc, &gen, &jseq, &py, &hp) == AM_OK,
+                 "scroll state after malformed geometry");
+            need(!hp && py == 0,
+                 "malformed scroll geometry must not mutate pending_scrolls");
+        }
+        /* Legal boundary values must not be poisoned by rejected seq>=50 and must stage. */
+        int rc_min = am_ios_host_send_scroll_provenance(
+            h, 1U, 7U, 1U, inc, gen, jseq, 1U, 0, 0, AM_Q4_COORD_MIN, 200U);
+        need(rc_min != AM_IOS_ERR_STALE_EVENT,
+             "rejected malformed scroll seq>=50 must not poison seq=1");
+        need(am_ios_host_get_scroll_state(h, 1U, &inc, &gen, &jseq, &py, &hp) == AM_OK &&
+             hp && py == 0,
+             "legal boundary (y=0, vh=0, vel=AM_Q4_COORD_MIN) must stage pending scroll");
+        int rc_max = am_ios_host_send_scroll_provenance(
+            h, 1U, 7U, 1U, inc, gen, jseq, 2U, max_y, 0, AM_Q4_COORD_MAX, 201U);
+        need(rc_max != AM_IOS_ERR_STALE_EVENT, "legal max boundary seq=2 not stale");
+        need(am_ios_host_get_scroll_state(h, 1U, &inc, &gen, &jseq, &py, &hp) == AM_OK &&
+             hp && py == max_y,
+             "legal boundary (y=max_y, vh=0, vel=AM_Q4_COORD_MAX) must stage pending scroll");
+        am_ios_host_destroy(h);
+        free(mock);
+    }
+
+    /* 3. Cached subtree_h upper bound: exact depth boundary (256 pass, 257 fail),
+     * multi-branch subtree attach/detach, lazy exact recompute, and non-early-stop grow. */
+    {
+        AmMockUIKit *mock = (AmMockUIKit *)calloc(1, sizeof(AmMockUIKit));
+        need(mock != NULL, "subtree_h mock alloc");
+        am_mock_uikit_init(mock);
+        AMUIKitOps ops = am_mock_uikit_ops();
+        AmIosHost *h = am_ios_host_create_with_config_profile(
+            AM_PROFILE_UI_V1, 0, &ops, mock, &AM_SLAB_COMPACT);
+        need(h != NULL, "subtree_h host create");
+        uint8_t *pbuf = (uint8_t *)calloc(1, 65536);
+        need(pbuf != NULL, "subtree_h pbuf alloc");
+        /* Frame 1: root chain 1..57 (depth 57), detached subtree 101..301 (height 201),
+         * plus second branch 401..599 (height 199 -> node 101 height >= 200) at child index 1. */
+        AmPw w;
+        am_pw_begin(&w, pbuf, 65536, false);
+        for (uint32_t i = 1U; i <= 57U; ++i) {
+            am_pw_create(&w, i, AM_VIEW_BOX);
+            if (i > 1U) am_pw_insert_child(&w, i - 1U, i, 0U);
+        }
+        am_pw_set_root(&w, 1U);
+        for (uint32_t i = 101U; i <= 301U; ++i) {
+            am_pw_create(&w, i, AM_VIEW_BOX);
+            if (i > 101U) am_pw_insert_child(&w, i - 1U, i, 0U);
+        }
+        for (uint32_t i = 401U; i <= 599U; ++i) {
+            am_pw_create(&w, i, AM_VIEW_BOX);
+            if (i == 401U) am_pw_insert_child(&w, 101U, i, 1U);
+            else am_pw_insert_child(&w, i - 1U, i, 0U);
+        }
+        am_pw_finish(&w, AMBP_FLAG_FULL_RESET, 1U, 1U);
+        AmPatchEnvelope env; memset(&env, 0, sizeof(env));
+        env.patch_bytes = pbuf; env.patch_len = w.len;
+        bool nr = false;
+        need(am_ios_host_apply_patch(h, &env, &nr) == AM_OK,
+             "initial 57-chain + detached 201-subtree mount");
+
+        /* P1: inserting 101 (height 201) under 56 (depth 56) -> 56+201=257 must fail. */
+        am_pw_begin(&w, pbuf, 65536, false);
+        am_pw_insert_child(&w, 56U, 101U, 1U);
+        am_pw_finish(&w, 0U, 1U, 2U);
+        env.patch_len = w.len;
+        need(am_ios_host_apply_patch(h, &env, &nr) == AM_ERR_INVALID,
+             "P1: subtree attach 56+201=257 must fail");
+
+        /* P2: shrink branch 1 to height 200 (remove 301), then 57+200=257 fails,
+         * while 56+200=256 succeeds (exercises lazy exact recompute on stale bound 201). */
+        am_pw_begin(&w, pbuf, 65536, false);
+        am_pw_remove_child(&w, 300U, 301U);
+        am_pw_destroy(&w, 301U);
+        am_pw_finish(&w, 0U, 1U, 2U);
+        env.patch_len = w.len;
+        need(am_ios_host_apply_patch(h, &env, &nr) == AM_OK, "P2: remove leaf 301");
+
+        am_pw_begin(&w, pbuf, 65536, false);
+        am_pw_insert_child(&w, 57U, 101U, 0U);
+        am_pw_finish(&w, 0U, 1U, 3U);
+        env.patch_len = w.len;
+        need(am_ios_host_apply_patch(h, &env, &nr) == AM_ERR_INVALID,
+             "P2: subtree attach 57+200=257 must fail");
+
+        am_pw_begin(&w, pbuf, 65536, false);
+        am_pw_insert_child(&w, 56U, 101U, 1U);
+        am_pw_finish(&w, 0U, 1U, 3U);
+        env.patch_len = w.len;
+        need(am_ios_host_apply_patch(h, &env, &nr) == AM_OK,
+             "P2: subtree attach 56+200=256 must succeed");
+
+        /* P3: detach 101, grow second branch (child index 1) by 1 via 600 under 599
+         * -> height 201, so re-attaching under 56 (56+201=257) must fail. */
+        am_pw_begin(&w, pbuf, 65536, false);
+        am_pw_remove_child(&w, 56U, 101U);
+        am_pw_create(&w, 600U, AM_VIEW_BOX);
+        am_pw_insert_child(&w, 599U, 600U, 0U);
+        am_pw_finish(&w, 0U, 1U, 4U);
+        env.patch_len = w.len;
+        need(am_ios_host_apply_patch(h, &env, &nr) == AM_OK, "P3: detach 101 & grow branch 2");
+
+        am_pw_begin(&w, pbuf, 65536, false);
+        am_pw_insert_child(&w, 56U, 101U, 1U);
+        am_pw_finish(&w, 0U, 1U, 5U);
+        env.patch_len = w.len;
+        need(am_ios_host_apply_patch(h, &env, &nr) == AM_ERR_INVALID,
+             "P3: re-attach 101 after branch-2 grow (56+201=257) must fail");
+
+        /* P4: shrink branch 1 (remove 300); branch 2 still has height 200 so 101 is
+         * still height 201, and re-attaching under 56 (257) must still fail. */
+        am_pw_begin(&w, pbuf, 65536, false);
+        am_pw_remove_child(&w, 299U, 300U);
+        am_pw_destroy(&w, 300U);
+        am_pw_finish(&w, 0U, 1U, 5U);
+        env.patch_len = w.len;
+        need(am_ios_host_apply_patch(h, &env, &nr) == AM_OK, "P4: remove leaf 300");
+
+        am_pw_begin(&w, pbuf, 65536, false);
+        am_pw_insert_child(&w, 56U, 101U, 1U);
+        am_pw_finish(&w, 0U, 1U, 6U);
+        env.patch_len = w.len;
+        need(am_ios_host_apply_patch(h, &env, &nr) == AM_ERR_INVALID,
+             "P4: taller branch 2 keeps 101 at height 201 (56+201=257 fails)");
+
+        /* P5: non-early-stop grow invariant pin:
+         * Detach 401 from 101, 402 from 401, and 103 from 102 so 101->102 has exact
+         * height 2 while 102 keeps stale bound 200; attach 101 under 56 (lazy exact
+         * recompute tightens 101.subtree_h = 2 while 102.subtree_h stays 200); detach
+         * 101; attach 402 (height 199 -> need_h = 200 == 102.subtree_h) under 102 so
+         * 101 now has exact height 201. Early-stop or need_h > p->subtree_h precheck
+         * would halt at 102, leaving 101.subtree_h = 2 and accepting 56+201=257! */
+        am_pw_begin(&w, pbuf, 65536, false);
+        am_pw_remove_child(&w, 101U, 401U);
+        am_pw_remove_child(&w, 401U, 402U);
+        am_pw_remove_child(&w, 102U, 103U);
+        am_pw_insert_child(&w, 56U, 101U, 1U);
+        am_pw_finish(&w, 0U, 1U, 6U);
+        env.patch_len = w.len;
+        need(am_ios_host_apply_patch(h, &env, &nr) == AM_OK,
+             "P5: lazy recompute tightens 101 to 2 while 102 keeps stale bound 200");
+
+        am_pw_begin(&w, pbuf, 65536, false);
+        am_pw_remove_child(&w, 56U, 101U);
+        am_pw_insert_child(&w, 102U, 402U, 0U);
+        am_pw_finish(&w, 0U, 1U, 7U);
+        env.patch_len = w.len;
+        need(am_ios_host_apply_patch(h, &env, &nr) == AM_OK,
+             "P5: grow past stale-bound child 102 must raise 101 bound to 201");
+
+        am_pw_begin(&w, pbuf, 65536, false);
+        am_pw_insert_child(&w, 56U, 101U, 1U);
+        am_pw_finish(&w, 0U, 1U, 8U);
+        env.patch_len = w.len;
+        need(am_ios_host_apply_patch(h, &env, &nr) == AM_ERR_INVALID,
+             "P5: non-early-stop grow rejects re-attach at depth 56+201=257");
+
+        free(pbuf);
+        am_ios_host_destroy(h);
+        free(mock);
+    }
+    puts("[PASS] iOS regressions: send_viewport rollback, scroll bounds, & subtree_h depth");
+}
+
 int main(void) {
     test_https_url_vectors();
     test_json_service_vectors();
@@ -703,6 +998,7 @@ int main(void) {
     test_ios_reconciler_ui_v1();
     test_present_screen_id_zero();
     test_ios_w20c_regressions();
+    test_ios_scroll_viewport_and_subtree_depth();
 #ifndef ALIEN_TOUCH_RELEASE
     test_ios_dev_tape();
 #endif

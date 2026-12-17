@@ -2137,6 +2137,97 @@ static void test_amdp_apply_delta(void) {
         free(amdp);
     }
 
+    /* (g) Max-scale AM_BC_MAX_FNS (4096) reverse-order AMDP patch: verifies O(F+P)
+     * indexed dispatch (exact round-trip + duplicate/OOB rejection at protocol max). */
+    {
+        uint16_t nf = (uint16_t)AM_BC_MAX_FNS;
+        uint8_t desc3[3] = { 0, 0, 2 };
+        size_t bl = 48U + 4U + (size_t)nf * 16U + 4U + 3U + 32U;
+        size_t dl = AM_AMDP_HDR_SIZE + (size_t)nf * 16U;
+        uint8_t *b4 = (uint8_t *)calloc(1, bl);
+        uint8_t *d4 = (uint8_t *)calloc(1, dl);
+        REQUIRE(b4 != NULL && d4 != NULL);
+        am_wr_u32(b4, AM_MAGIC_AMBC); am_wr_u16(b4 + 4, AM_PROTO_VERSION);
+        am_wr_u32(b4 + 8, (uint32_t)bl); am_wr_u64(b4 + 16, am_schema_hash(desc3, 3));
+        am_wr_u16(b4 + 32, nf); am_wr_u16(b4 + 36, 1); am_wr_u16(b4 + 38, 2);
+        am_wr_u16(b4 + 40, AM_BC_ENTRY_ABSENT); am_wr_u16(b4 + 42, AM_BC_ENTRY_ABSENT);
+        am_wr_u32(b4 + 44, nf);
+        size_t p = 52U;
+        for (uint16_t i = 0; i < nf; ++i) {
+            uint16_t ar = (i == 1) ? 2 : ((i == 2) ? 1 : 0);
+            am_wr_u32(b4 + p, i); am_wr_u32(b4 + p + 4, (uint32_t)i + 1U);
+            am_wr_u16(b4 + p + 8, ar); am_wr_u16(b4 + p + 10, ar ? ar : 1); p += 12U;
+        }
+        for (uint16_t i = 0; i < nf; ++i) { am_wr_u32(b4 + p, am_bc_enc_abc(AM_OP_RET, 0, 0, 0)); p += 4U; }
+        am_wr_u32(b4 + p, 3); memcpy(b4 + p + 4, desc3, 3); p += 7U;
+        am_sha256(b4, p, b4 + p);
+        am_wr_u32(d4, AM_AMDP_MAGIC); am_wr_u16(d4 + 4, AM_AMDP_VERSION);
+        memcpy(d4 + 8, b4 + p, 32U); memcpy(d4 + 40, b4 + p, 32U); am_wr_u16(d4 + 80, nf);
+        size_t q = AM_AMDP_HDR_SIZE;
+        for (uint16_t j = 0; j < nf; ++j) {
+            uint16_t idx = (uint16_t)(nf - 1U - j);
+            uint16_t ar = (idx == 1) ? 2 : ((idx == 2) ? 1 : 0);
+            am_wr_u16(d4 + q, idx); am_wr_u16(d4 + q + 2, ar); am_wr_u16(d4 + q + 4, ar ? ar : 1);
+            am_wr_u32(d4 + q + 8, 1); am_wr_u32(d4 + q + 12, am_bc_enc_abc(AM_OP_RET, 0, 0, 0)); q += 16U;
+        }
+        size_t ol = 0;
+        CHECK_EQ(am_bc_apply_delta(b4, bl, d4, dl, out, AM_BC_MAX_BYTES, &ol), AM_OK);
+        CHECK_EQ(ol, bl);
+        CHECK(memcmp(out, b4, bl) == 0);
+        am_wr_u16(d4 + AM_AMDP_HDR_SIZE + 16U, (uint16_t)(nf - 1U)); /* duplicate fn_idx */
+        CHECK_EQ(am_bc_apply_delta(b4, bl, d4, dl, out, AM_BC_MAX_BYTES, &ol), AM_ERR_INVALID);
+        free(b4); free(d4);
+
+        /* Boundary pin for patch_off[AM_BC_MAX_FNS]: fn_idx == fn_count - 1 succeeds,
+         * fn_idx == fn_count must fail at fn_count in {1, 37, AM_BC_MAX_FNS}. */
+        static const uint16_t bcounts[3] = { 1U, 37U, (uint16_t)AM_BC_MAX_FNS };
+        for (size_t ci = 0; ci < 3U; ++ci) {
+            uint16_t cnf = bcounts[ci];
+            size_t cbl = 48U + 4U + (size_t)cnf * 16U + 4U + 3U + 32U;
+            size_t cdl = AM_AMDP_HDR_SIZE + 16U;
+            uint8_t *cb = (uint8_t *)calloc(1, cbl);
+            uint8_t *cd = (uint8_t *)calloc(1, cdl);
+            REQUIRE(cb != NULL && cd != NULL);
+            am_wr_u32(cb, AM_MAGIC_AMBC); am_wr_u16(cb + 4, AM_PROTO_VERSION);
+            am_wr_u32(cb + 8, (uint32_t)cbl); am_wr_u64(cb + 16, am_schema_hash(desc3, 3));
+            am_wr_u16(cb + 32, cnf);
+            am_wr_u16(cb + 36, cnf > 1U ? 1U : 0U);
+            am_wr_u16(cb + 38, cnf > 2U ? 2U : 0U);
+            am_wr_u16(cb + 40, AM_BC_ENTRY_ABSENT); am_wr_u16(cb + 42, AM_BC_ENTRY_ABSENT);
+            am_wr_u32(cb + 44, cnf);
+            size_t cp = 52U;
+            for (uint16_t i = 0; i < cnf; ++i) {
+                uint16_t ar = (cnf > 2U && i == 1U) ? 2U : ((cnf > 2U && i == 2U) ? 1U : 0U);
+                am_wr_u32(cb + cp, i); am_wr_u32(cb + cp + 4, (uint32_t)i + 1U);
+                am_wr_u16(cb + cp + 8, ar); am_wr_u16(cb + cp + 10, ar ? ar : 1U);
+                cp += 12U;
+            }
+            for (uint16_t i = 0; i < cnf; ++i) {
+                am_wr_u32(cb + cp, am_bc_enc_abc(AM_OP_RET, 0, 0, 0));
+                cp += 4U;
+            }
+            am_wr_u32(cb + cp, 3U); memcpy(cb + cp + 4, desc3, 3U); cp += 7U;
+            am_sha256(cb, cp, cb + cp);
+            am_wr_u32(cd, AM_AMDP_MAGIC); am_wr_u16(cd + 4, AM_AMDP_VERSION);
+            memcpy(cd + 8, cb + cp, 32U); memcpy(cd + 40, cb + cp, 32U);
+            am_wr_u16(cd + 80, 1U);
+            uint16_t last = (uint16_t)(cnf - 1U);
+            uint16_t lar = (cnf > 2U && last == 1U) ? 2U : ((cnf > 2U && last == 2U) ? 1U : 0U);
+            am_wr_u16(cd + AM_AMDP_HDR_SIZE, last);
+            am_wr_u16(cd + AM_AMDP_HDR_SIZE + 2, lar);
+            am_wr_u16(cd + AM_AMDP_HDR_SIZE + 4, lar ? lar : 1U);
+            am_wr_u32(cd + AM_AMDP_HDR_SIZE + 8, 1U);
+            am_wr_u32(cd + AM_AMDP_HDR_SIZE + 12, am_bc_enc_abc(AM_OP_RET, 0, 0, 0));
+            ol = 0;
+            CHECK_EQ(am_bc_apply_delta(cb, cbl, cd, cdl, out, AM_BC_MAX_BYTES, &ol), AM_OK);
+            CHECK_EQ(ol, cbl);
+            CHECK(memcmp(out, cb, cbl) == 0);
+            am_wr_u16(cd + AM_AMDP_HDR_SIZE, cnf); /* OOB: fn_idx == fn_count */
+            CHECK_EQ(am_bc_apply_delta(cb, cbl, cd, cdl, out, AM_BC_MAX_BYTES, &ol), AM_ERR_INVALID);
+            free(cb); free(cd);
+        }
+    }
+
     free(out);
     free(base);
     free(tgt1);
