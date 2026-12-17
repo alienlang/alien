@@ -5,203 +5,14 @@
           vp8-pack-uv-scr! vp8-save-prev-uv! vp8-emit-s3-rows!)
 
   ;; ---------------------------------------------------------------------------
-  ;; R4 SIMD bit-exact VP8YuvToRgb_C + fancy and nearest chroma upsampling kernels (alpha path)
+  ;; R5 SIMD bit-exact VP8YuvToRgb_C + fancy and nearest chroma upsampling kernels
   ;; ---------------------------------------------------------------------------
 
-  ;; Immutable R4 SIMD macc specs for exact VP8YuvToRgb_C conversion (100% AVX2/NEON/SIMD128, zero scalar LUTs!).
-  (struct YuvR4Tabs
-    (s-yf i64-vec) (s-vr i64-vec) (s-ub i64-vec) (s-ug i64-vec) (s-vg i64-vec)
-    (sr i64-vec) (sg i64-vec) (sb i64-vec)
-    (s-d12 i64-vec) (s-d03 i64-vec) (s-sng i64-vec))
-
-  ;; Builds a 12-entry R4 u8-vec-macc-u8 spec vector.
-  (def- make-macc-spec ((nl i64) (cnt i64) (c0 i64) (c1 i64) (c2 i64) (c3 i64)
-                        (s0 i64) (s1 i64) (s2 i64) (s3 i64) (bias i64) (sh i64)) -> i64-vec
-    (let* (((v0 !i64-vec) (i64-vec-set (i64-vec-make 12 0) 0 nl))
-           ((v1 !i64-vec) (i64-vec-set v0 1 cnt))
-           ((v2 !i64-vec) (i64-vec-set v1 2 c0))
-           ((v3 !i64-vec) (i64-vec-set v2 3 c1))
-           ((v4 !i64-vec) (i64-vec-set v3 4 c2))
-           ((v5 !i64-vec) (i64-vec-set v4 5 c3))
-           ((v6 !i64-vec) (i64-vec-set v5 6 s0))
-           ((v7 !i64-vec) (i64-vec-set v6 7 s1))
-           ((v8 !i64-vec) (i64-vec-set v7 8 s2))
-           ((v9 !i64-vec) (i64-vec-set v8 9 s3))
-           ((v10 !i64-vec) (i64-vec-set v9 10 bias)))
-      (i64-vec-set v10 11 sh)))
-
-  ;; Builds a 1-lane fractional R4 macc spec (shift=8).
-  (def- make-macc-1 ((w i64) (c0 i64) (bias i64)) -> i64-vec
-    (make-macc-spec 1 w c0 0 0 0 1 0 0 0 bias 8))
-
-  ;; Builds per-frame R4 SIMD macc specs for width w (fractional terms computed in AVX2/NEON/SIMD128 via 1-lane macc).
-  (def- build-r4-tabs ((w i64)) -> YuvR4Tabs
-    (let ((lp (fxshr (fx- w 1) 1)))
-      (make-yuvr4tabs
-        (make-macc-1 w 133 8192)
-        (make-macc-1 w 37 0)
-        (make-macc-1 w 26 0)
-        (make-macc-1 w 19 0)
-        (make-macc-1 w 8 0)
-        (make-macc-spec 4 w 74 1 102 1 1 1 1 1 -14266 6)
-        (make-macc-spec 4 w 74 -25 -52 1 1 1 1 1 8676 6)
-        (make-macc-spec 4 w 74 1 129 1 1 1 1 1 -17717 6)
-        (make-macc-spec 4 lp 1 3 3 1 1 1 1 1 8 3)
-        (make-macc-spec 4 lp 3 1 1 3 1 1 1 1 8 3)
-        (make-macc-spec 2 lp 1 1 0 0 1 1 0 0 2 1))))
-
-  ;; Non-aliasing 100% SIMD R4 alpha row emitter: scr1/scr2/scr3 hold fractional scratch, planes holds R/G/B/A.
-  (defmacro with-emit-row-r4! (s1-out s2-out s3-out p-out or-out og-out out-out
-                               y-pl y-off up-u u-off up-v v-off alpha px-base w tabs
-                               scr1 scr2 scr3 planes o-r o-g out body)
-    `(let* ((w# ,w)
-            (w2# (fxshl w# 1))
-            (w3# (fx+ w2# w#))
-            (yo# ,y-off)
-            (uo# ,u-off)
-            (vo# ,v-off)
-            (t# ,tabs)
-            ((or0# !i64-vec) (i64-vec-set (i64-vec-set ,o-r 0 yo#) 2 vo#))
-            ((s1a# !u8-vec) (u8-vec-macc-u8 ,scr1 0 ,y-pl ,y-pl ,y-pl ,y-pl or0# (yuvr4tabs-s-yf t#)))
-            ((og0# !i64-vec) (i64-vec-set ,o-g 0 vo#))
-            ((s2a# !u8-vec) (u8-vec-macc-u8 ,scr2 0 ,up-v ,up-v ,up-v ,up-v og0# (yuvr4tabs-s-vr t#)))
-            ((p1# !u8-vec) (u8-vec-macc-u8 ,planes 0 ,y-pl s1a# ,up-v s2a# or0# (yuvr4tabs-sr t#)))
-            ((,s1-out !u8-vec) (u8-vec-macc-u8 s1a# w# ,up-v ,up-v ,up-v ,up-v og0# (yuvr4tabs-s-vg t#)))
-            ((og1# !i64-vec) (i64-vec-set og0# 0 uo#))
-            ((s2b# !u8-vec) (u8-vec-macc-u8 s2a# 0 ,up-u ,up-u ,up-u ,up-u og1# (yuvr4tabs-s-ub t#)))
-            ((,or-out !i64-vec) (i64-vec-set or0# 2 uo#))
-            ((p2# !u8-vec) (u8-vec-macc-u8 p1# w2# ,y-pl ,s1-out ,up-u s2b# ,or-out (yuvr4tabs-sb t#)))
-            ((s2c# !u8-vec) (u8-vec-macc-u8 s2b# 0 ,up-u ,up-u ,up-u ,up-u og1# (yuvr4tabs-s-ug t#)))
-            ((,s3-out !u8-vec) (u8-vec-byte-op 0 ,scr3 0 s2c# 0 ,s1-out w# w#))
-            ((,s2-out !u8-vec) (u8-vec-byte-op 1 s2c# 0 ,s1-out 0 ,s3-out 0 w#))
-            ((,og-out !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set og1# 0 yo#) 1 uo#) 2 vo#))
-            ((p3# !u8-vec) (u8-vec-macc-u8 p2# w# ,y-pl ,up-u ,up-v ,s2-out ,og-out (yuvr4tabs-sg t#)))
-            ((,p-out !u8-vec) (u8-vec-copy p3# w3# ,alpha ,px-base w#))
-            ((,out-out !u8-vec) (u8-vec-interleave ,out (fxshl ,px-base 2) ,p-out 0 w# 4 w#)))
-       ,body))
-
-  ;; Non-aliasing R4 SIMD single-row fancy chroma upsampler into up[0..w) (requires w >= 3, lp >= 1).
-  (defmacro with-upsample-single-r4! (t1-out t2-out o-out up-out
-                                      c-pl uv-off w lp tabs tmp1 tmp2 o-up up body)
-    `(let* ((c# ,c-pl) (uo# ,uv-off) (w# ,w) (lp# ,lp) (t# ,tabs)
-            ((u1# !u8-vec) (u8-vec-set ,up 0 (u8-vec-ref c# uo#)))
-            ((u2# !u8-vec) (if (fx= (fxand w# 1) 0)
-                             (u8-vec-set u1# (fx- w# 1) (u8-vec-ref c# (fx+ uo# lp#)))
-                             u1#))
-            ((,o-out !i64-vec) (i64-vec-set (i64-vec-set ,o-up 0 uo#) 1 (fx+ uo# 1)))
-            ((,t1-out !u8-vec) (u8-vec-macc-u8 ,tmp1 0 c# c# c# c# ,o-out (yuvr4tabs-s-sng t#)))
-            ((t2a# !u8-vec) (u8-vec-byte-op 2 ,tmp2 0 ,t1-out 0 c# uo# lp#))
-            ((,t2-out !u8-vec) (u8-vec-byte-op 2 t2a# lp# ,t1-out 0 c# (fx+ uo# 1) lp#))
-            ((,up-out !u8-vec) (u8-vec-interleave u2# 1 ,t2-out 0 lp# 2 lp#)))
-       ,body))
-
-  ;; Non-aliasing R4 SIMD paired-row fancy chroma upsampler into up[0..w) and up[w..2*w) (requires w >= 3, lp >= 1).
-  (defmacro with-upsample-pair-r4! (t1-out t2-out o-out up-out
-                                    c-pl tu-off bu-off w lp tabs tmp1 tmp2 o-up up body)
-    `(let* ((c# ,c-pl) (tu# ,tu-off) (bu# ,bu-off) (w# ,w) (lp# ,lp) (t# ,tabs)
-            (tl0# (u8-vec-ref c# tu#))
-            (l0# (u8-vec-ref c# bu#))
-            ((u1# !u8-vec) (u8-vec-set ,up 0 (fxshr (fx+ (fx+ (fx* 3 tl0#) l0#) 2) 2)))
-            ((u2# !u8-vec) (u8-vec-set u1# w# (fxshr (fx+ (fx+ (fx* 3 l0#) tl0#) 2) 2)))
-            ((u3# !u8-vec)
-             (if (fx= (fxand w# 1) 0)
-               (let* ((tll# (u8-vec-ref c# (fx+ tu# lp#)))
-                      (ll# (u8-vec-ref c# (fx+ bu# lp#)))
-                      (w1# (fx- w# 1)))
-                 (u8-vec-set (u8-vec-set u2# w1# (fxshr (fx+ (fx+ (fx* 3 tll#) ll#) 2) 2))
-                             (fx+ w# w1#) (fxshr (fx+ (fx+ (fx* 3 ll#) tll#) 2) 2)))
-               u2#))
-            ((,o-out !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set ,o-up 0 tu#)
-                                                                     1 (fx+ tu# 1))
-                                                        2 bu#)
-                                           3 (fx+ bu# 1)))
-            ((t1a# !u8-vec) (u8-vec-macc-u8 ,tmp1 0 c# c# c# c# ,o-out (yuvr4tabs-s-d12 t#)))
-            ((,t1-out !u8-vec) (u8-vec-macc-u8 t1a# lp# c# c# c# c# ,o-out (yuvr4tabs-s-d03 t#)))
-            ((t2a# !u8-vec) (u8-vec-byte-op 2 ,tmp2 0 ,t1-out 0 c# tu# lp#))
-            ((t2b# !u8-vec) (u8-vec-byte-op 2 t2a# lp# ,t1-out lp# c# (fx+ tu# 1) lp#))
-            ((u4# !u8-vec) (u8-vec-interleave u3# 1 t2b# 0 lp# 2 lp#))
-            ((t2c# !u8-vec) (u8-vec-byte-op 2 t2b# 0 ,t1-out lp# c# bu# lp#))
-            ((,t2-out !u8-vec) (u8-vec-byte-op 2 t2c# lp# ,t1-out 0 c# (fx+ bu# 1) lp#))
-            ((,up-out !u8-vec) (u8-vec-interleave u4# (fx+ w# 1) ,t2-out 0 lp# 2 lp#)))
-       ,body))
-
-  ;; Immutable per-frame YUV420->RGBA8 alpha context bundled to avoid 23-arg TLS spills in yuv-rows-r4!.
-  (struct YuvCtx
-    (y-pl u8-vec) (u-pl u8-vec) (v-pl u8-vec) (alpha u8-vec) (fancy bool)
-    (w i64) (h i64) (lp i64) (y-st i64) (uv-st i64) (tabs YuvR4Tabs))
-
-  ;; Single-copy tail-recursive R4 SIMD state machine for alpha YUV420 -> RGBA8 conversion (fancy and nearest).
-  ;; phase: 0=dispatch row, 1=single-U, 2=single-V, 3=pair-U, 4=pair-V, 5=emit-single, 6=emit-top, 7=emit-bot, 8=nearest-UV.
-  (def- yuv-rows-r4! ((ctx YuvCtx) (row i64) (phase i64)
-                      (up-u !u8-vec) (up-v !u8-vec) (scr1 !u8-vec) (scr2 !u8-vec) (scr3 !u8-vec) (planes !u8-vec)
-                      (o-up !i64-vec) (o-r !i64-vec) (o-g !i64-vec) (out !u8-vec)) -> !u8-vec
-    (let ((h (yuvctx-h ctx)))
-      (cond
-        ((fx>= row h) out)
-        ((fx= phase 0)
-         (let ((nxt (cond ((not (yuvctx-fancy ctx)) 8)
-                          ((or (fx= row 0) (fx>= (fx+ row 1) h)) 1)
-                          (t 3))))
-           (yuv-rows-r4! ctx row nxt up-u up-v scr1 scr2 scr3 planes o-up o-r o-g out)))
-        ((fx= phase 8)
-         (let* ((w (yuvctx-w ctx))
-                (cw (fxshr (fx+ w 1) 1))
-                (uv-off (fx* (fxshr row 1) (yuvctx-uv-st ctx)))
-                ((s1a !u8-vec) (u8-vec-copy scr1 0 (yuvctx-u-pl ctx) uv-off cw))
-                ((s1b !u8-vec) (u8-vec-copy s1a cw (yuvctx-u-pl ctx) uv-off cw))
-                ((uu1 !u8-vec) (u8-vec-interleave up-u 0 s1b 0 cw 2 cw))
-                ((s1c !u8-vec) (u8-vec-copy s1b 0 (yuvctx-v-pl ctx) uv-off cw))
-                ((s1d !u8-vec) (u8-vec-copy s1c cw (yuvctx-v-pl ctx) uv-off cw))
-                ((uv1 !u8-vec) (u8-vec-interleave up-v 0 s1d 0 cw 2 cw))
-                (nxt (if (fx< (fx+ row 1) h) 6 5)))
-           (yuv-rows-r4! ctx row nxt uu1 uv1 s1d scr2 scr3 planes o-up o-r o-g out)))
-        ((or (fx= phase 1) (fx= phase 2))
-         (let* ((cy (if (fx= row 0) 0 (fxshr (fx- row 1) 1)))
-                (uv-off (fx* cy (yuvctx-uv-st ctx)))
-                (is-u (fx= phase 1))
-                (c-pl (if is-u (yuvctx-u-pl ctx) (yuvctx-v-pl ctx)))
-                (w (yuvctx-w ctx))
-                (lp (yuvctx-lp ctx)))
-           (if (fx<= lp 0)
-             (let* ((v0 (u8-vec-ref c-pl uv-off))
-                    ((uu1 !u8-vec) (if (fx= w 2) (u8-vec-set (u8-vec-set up-u 0 v0) 1 v0) (u8-vec-set up-u 0 v0))))
-               (yuv-rows-r4! ctx row (if is-u 2 5) up-v uu1 scr1 scr2 scr3 planes o-up o-r o-g out))
-             ;; Always upsample into up-u then swap up-u/up-v on phase 1 -> 2 so only 1 macro copy exists.
-             (with-upsample-single-r4! s1a s2a oup1 uu1 c-pl uv-off w lp (yuvctx-tabs ctx)
-                                       scr1 scr2 o-up up-u
-               (yuv-rows-r4! ctx row (if is-u 2 5) up-v uu1 s1a s2a scr3 planes oup1 o-r o-g out)))))
-        ((or (fx= phase 3) (fx= phase 4))
-         (let* ((uv-st (yuvctx-uv-st ctx))
-                (tu-off (fx* (fxshr (fx- row 1) 1) uv-st))
-                (bu-off (fx* (fxshr (fx+ row 1) 1) uv-st))
-                (is-u (fx= phase 3))
-                (c-pl (if is-u (yuvctx-u-pl ctx) (yuvctx-v-pl ctx)))
-                (w (yuvctx-w ctx))
-                (lp (yuvctx-lp ctx)))
-           (if (fx<= lp 0)
-             (let* ((tl0 (u8-vec-ref c-pl tu-off)) (l0 (u8-vec-ref c-pl bu-off))
-                    (vt (fxshr (fx+ (fx+ (fx* 3 tl0) l0) 2) 2))
-                    (vb (fxshr (fx+ (fx+ (fx* 3 l0) tl0) 2) 2))
-                    ((u1 !u8-vec) (u8-vec-set (u8-vec-set up-u 0 vt) w vb))
-                    ((uu1 !u8-vec) (if (fx= w 2) (u8-vec-set (u8-vec-set u1 1 vt) 3 vb) u1)))
-               (yuv-rows-r4! ctx row (if is-u 4 6) up-v uu1 scr1 scr2 scr3 planes o-up o-r o-g out))
-             (with-upsample-pair-r4! s1a s2a oup1 uu1 c-pl tu-off bu-off w lp (yuvctx-tabs ctx)
-                                     scr1 scr2 o-up up-u
-               (yuv-rows-r4! ctx row (if is-u 4 6) up-v uu1 s1a s2a scr3 planes oup1 o-r o-g out)))))
-        (t
-         (let* ((w (yuvctx-w ctx))
-                (is-bot (fx= phase 7))
-                (r-idx (if is-bot (fx+ row 1) row))
-                (uv-row-off (if (and is-bot (yuvctx-fancy ctx)) w 0))
-                (y-off (fx* r-idx (yuvctx-y-st ctx)))
-                (px-base (fx* r-idx w))
-                (nxt-row (cond ((fx= phase 5) (fx+ row 1)) (is-bot (fx+ row 2)) (t row)))
-                (nxt-ph (if (fx= phase 6) 7 0)))
-           (with-emit-row-r4! s1c s2c s3c p1 or1 og1 out1
-                              (yuvctx-y-pl ctx) y-off up-u uv-row-off up-v uv-row-off
-                              (yuvctx-alpha ctx) px-base w (yuvctx-tabs ctx)
-                              scr1 scr2 scr3 planes o-r o-g out
-             (yuv-rows-r4! ctx nxt-row nxt-ph up-u up-v s1c s2c s3c p1 o-up or1 og1 out1)))))))
+  ;; Splices per-pixel alpha[i..n) into channel 3 of packed RGBA8 out[0..4*n).
+  (def- splice-alpha! ((out !u8-vec) (alpha u8-vec) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n)
+      out
+      (splice-alpha! (u8-vec-set out (fx+ (fxshl i 2) 3) (u8-vec-ref alpha i)) alpha (fx+ i 1) n)))
 
   ;; Single-pass R5 flt=10 bpp=5 fancy YUV420 -> RGBA8 loop (reuses row-0 U/V in uvp on odd rows).
   (def- vp8-fancy-r5-rows! ((y-pl u8-vec) (u-pl u8-vec) (v-pl u8-vec) (w i64) (h i64)
@@ -244,7 +55,7 @@
                                out1)))
         (vp8-nearest-r5-rows! y-pl u-pl v-pl w h y-st uv-st cw (fx+ y 2) s2 u2 out2))))
 
-  ;; Shared R4/R5 SIMD YUV420 -> RGBA8 driver: R5 fast loops for opaque, R4 SIMD (AVX2/NEON/SIMD128) for alpha.
+  ;; Shared R5 SIMD YUV420 -> RGBA8 driver (bit-exact fancy or nearest, splicing optional alpha plane).
   (def- yuv-to-rgba-r5 ((y-pl u8-vec) (u-pl u8-vec) (v-pl u8-vec) (alpha u8-vec)
                         (w i64) (h i64) (y-st i64) (uv-st i64) (fancy bool)) -> u8-vec
     (let ((cw (fxshr (fx+ w 1) 1)) (ch (fxshr (fx+ h 1) 1)) (alen (u8-vec-len alpha)))
@@ -255,24 +66,16 @@
               (fx> uv-st (fx/ (u8-vec-len v-pl) ch))
               (and (fx> alen 0) (fx< alen (fx* w h))))
         (u8-vec-make 0 0)
-        (let (((o0 !u8-vec) (u8-vec-make (fxshl (fx* w h) 2) 0)))
-          (cond
-            ((fx> alen 0)
-             (let* ((lp (fxshr (fx- w 1) 1))
-                    (ctx (make-yuvctx y-pl u-pl v-pl alpha fancy w h lp y-st uv-st (build-r4-tabs w)))
-                    (w2 (fxshl w 1)))
-               (yuv-rows-r4! ctx 0 0
-                             (u8-vec-make w2 0) (u8-vec-make w2 0)
-                             (u8-vec-make w2 0) (u8-vec-make w2 0) (u8-vec-make w 0)
-                             (u8-vec-make (fxshl w 2) 0)
-                             (i64-vec-make 4 0) (i64-vec-make 4 0) (i64-vec-make 4 0) o0)))
-            (fancy
-             (vp8-fancy-r5-rows! y-pl u-pl v-pl w h y-st uv-st cw ch 0
-                                 (u8-vec-make (fxshl cw 2) 0) o0))
-            (t
-             (vp8-nearest-r5-rows! y-pl u-pl v-pl w h y-st uv-st cw 0
-                                   (u8-vec-make (fxshl cw 1) 0)
-                                   (u8-vec-make (fx+ (fxshl w 1) 2) 0) o0)))))))
+        (let* ((npx (fx* w h))
+               ((o0 !u8-vec) (u8-vec-make (fxshl npx 2) 0))
+               ((o1 !u8-vec)
+                (if fancy
+                  (vp8-fancy-r5-rows! y-pl u-pl v-pl w h y-st uv-st cw ch 0
+                                      (u8-vec-make (fxshl cw 2) 0) o0)
+                  (vp8-nearest-r5-rows! y-pl u-pl v-pl w h y-st uv-st cw 0
+                                        (u8-vec-make (fxshl cw 1) 0)
+                                        (u8-vec-make (fx+ (fxshl w 1) 2) 0) o0))))
+          (if (fx> alen 0) (splice-alpha! o1 alpha 0 npx) o1)))))
 
   ;; Converts YUV420 planes to packed RGBA8 using libwebp 1.6.0 fancy upsampling (0-diff vs portable C).
   ;; Pass an empty u8-vec for alpha when opaque (A = 255), or a w*h u8-vec to merge ALPH.
