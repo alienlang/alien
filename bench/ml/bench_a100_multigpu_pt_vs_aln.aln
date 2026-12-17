@@ -176,11 +176,29 @@
       nil)
     (fx+ seq 3)))
 
-;; Benchmarks Fused AllReduce + Residual + RMSNorm (BF16) via static CUDA Graph capture+replay.
+;; Captures k copies of verb inside an open CUDA Graph.
+(def- cap-verb-n! ((sess rt/RtSession) (verb str) (k i64)) -> bool (!io !net !try)
+  (if (fx<= k 0) t
+    (progn
+      (ok! "arrn cap" (rpc! sess verb))
+      (cap-verb-n! sess verb (fx- k 1)))))
+
+;; Reads GPU CUDA-event elapsed ms from the most recent CGRAPH_RUN via INFO last_batch_ms.
+(def- last-batch-ms! ((sess rt/RtSession)) -> f64 (!io !net !try)
+  (let* ((info (ok! "info" (rt/rt-info sess)))
+         (v (get info "last_batch_ms"))
+         (ms (if (and (stringp v) (fx> (length v) 0)) (f64 v) 0.0)))
+    (if (f64> ms 0.0) ms (error (cat "FATAL [last_batch_ms]: non-positive value " (str v))))))
+
+;; Benchmarks Fused AllReduce + Residual + RMSNorm (BF16) via 10x-unrolled static CUDA Graph + GPU CUDA events
+;; (matched identically to PyTorch's 10x-unrolled GPU CUDA-event timing window).
 (def- bench-ar-rmsnorm-size! ((sess rt/RtSession) (pg i64) (rank i64) (w i64) (seq i64)
                               (rows i64) (cols i64) (warmup i64) (iters i64)) -> i64 (!io !net !try)
   (let* ((n (fx* rows cols))
          (bytes (fx* n 2))
+         (unroll 10)
+         (n-warm (if (fx> (fx/ warmup unroll) 2) (fx/ warmup unroll) 2))
+         (n-rep (if (fx> (fx/ iters unroll) 1) (fx/ iters unroll) 1))
          (hin (fill! sess "bf16" n "0.25"))
          (hres (fill! sess "bf16" n "0.5"))
          (hw (fill! sess "bf16" cols "1.0"))
@@ -191,14 +209,15 @@
          (_sy0 (ok! "sy0" (rt/rt-sync sess)))
          (_b0 (ok! "bar0" (rt/rt-dist-barrier sess pg seq)))
          (_cb (ok! "cgb" (rpc! sess "CGRAPH_BEGIN")))
-         (_op (ok! "arrn cap" (rpc! sess verb)))
+         (_op (cap-verb-n! sess verb unroll))
          (gid (rpc-i64! sess "CGRAPH_END" "cge"))
-         (_w (ok! "arrn w" (rpc! sess (cat "CGRAPH_RUN " (str gid) " 1 " (str warmup)))))
+         (_w (ok! "arrn w" (rpc! sess (cat "CGRAPH_RUN " (str gid) " 1 " (str n-warm)))))
          (_b1 (ok! "bar1" (rt/rt-dist-barrier sess pg (fx+ seq 1))))
-         (t0 (sys-time-ns))
-         (_r (ok! "arrn r" (rpc! sess (cat "CGRAPH_RUN " (str gid) " 1 " (str iters)))))
+         (_r (ok! "arrn r" (rpc! sess (cat "CGRAPH_RUN " (str gid) " 1 " (str n-rep)))))
+         (gpu-ms (last-batch-ms! sess))
          (_b2 (ok! "bar2" (rt/rt-dist-barrier sess pg (fx+ seq 2))))
-         (us (f64/ (f64 (fx- (sys-time-ns) t0)) (f64* (f64 iters) 1000.0)))
+         ;; last_batch_ms from CGRAPH_RUN is already divided by repeat (ms per 1 graph replay of `unroll` ops).
+         (us (f64/ (f64* gpu-ms 1000.0) (f64 unroll)))
          (algbw (f64/ (f64 bytes) (f64* us 1000.0)))
          (busbw (f64* algbw (f64/ (f64* 2.0 (f64 (fx- w 1))) (f64 w)))))
     (ok! "cgf" (rpc! sess (cat "CGRAPH_FREE " (str gid))))
