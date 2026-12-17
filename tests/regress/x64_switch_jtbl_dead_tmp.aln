@@ -9,8 +9,8 @@
 ;; 4. High GPR pressure (14 live raw i64 values across a rebased switch) forcing the `save-p=t` fallback.
 ;; 5. Tail-recursive latch switches (pure-permutation and arm-computing) whose loop-carried values have live
 ;;    intervals ending at exactly `blk-end - 1` (pinning closed upper bounds `e >= first-p` and `pos <= hi`).
-;; 6. Chained multi-switch loop where live values span 4 switches and end at the final latch switch's `blk-end - 1`
-;;    (pinning `xa-be-x64-sw-ub` closed upper bound).
+;; 6. Chained multi-switch loop where live values span multiple switches and end at the final latch switch's
+;;    `blk-end - 1` (pinning the closed upper-bound invariant across multi-switch liveness sweeps).
 ;; 7. High GPR pressure (`save-p=t` fallback) combined with a tagged `int` scrutinee's non-fixnum tag-check jump.
 ;; 8. Direct ISR guard and live-mask verification of `xa-be-x64-switch-jtbl-pick-temp`.
 
@@ -184,7 +184,7 @@
         (else (switch-latch-loop 0 f e d c b a n1))))))
 
 ;; Case 6: Chained 3-switch loop where untouched `val` parameters `b..f` (not used in the exit block `(ret a)`)
-;; span switches 0..2 without re-boxing and end at exactly `hi == pb[2]`, exercising `xa-be-x64-sw-ub` at `pb[mid] == hi`.
+;; span switches 0..2 without re-boxing and end at the final switch's closed upper bound (`hi == blk-end - 1`).
 (def- switch-chained-ub ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (n i64)) -> i64
   (if (fx<= n 0)
     a
@@ -269,6 +269,9 @@
          (ctx1 (cat "#(nil nil nil nil " fr " nil nil nil nil nil nil nil nil nil nil nil nil #(1))"))
          (ctxa (cat "#(nil nil nil nil " fr " nil nil nil nil nil nil nil nil nil nil nil nil #(1799))"))
          (ctxm (cat "#(nil nil nil nil " fr " nil nil nil nil nil nil nil nil nil nil nil nil #(-1))"))
+         (ctx1p (cat "#(nil nil nil nil " fr " nil nil nil nil nil nil nil nil nil nil nil nil (0 . 1))"))
+         (ctx1b (cat "#(nil nil nil nil " fr " nil nil nil nil nil nil nil nil nil nil nil nil (0 . 1152921504606846976))"))
+         (ctxsp-bad (cat "#(nil nil nil nil " fr " nil nil nil nil nil nil nil nil nil nil nil nil (sp . nil))"))
          (fn-isr "(air-fn \"f\" nil nil 0 0 nil nil nil nil (\"isr\"))")
          (fn-std "(air-fn \"f\" nil nil 0 0 nil nil nil nil nil)")
          (r-isr (sys-exec (list comp "--call" "xa-be-x64-switch-jtbl-pick-temp" "--args" (cat "(0 " fn-isr " " ctx0 ")")) ""))
@@ -276,6 +279,10 @@
          (r-d1 (sys-exec (list comp "--call" "xa-be-x64-switch-jtbl-pick-temp" "--args" (cat "(0 " fn-std " " ctx1 ")")) ""))
          (r-all (sys-exec (list comp "--call" "xa-be-x64-switch-jtbl-pick-temp" "--args" (cat "(0 " fn-std " " ctxa ")")) ""))
          (r-abs (sys-exec (list comp "--call" "xa-be-x64-switch-jtbl-pick-temp" "--args" (cat "(0 " fn-std " " ctxm ")")) ""))
+         (r-1p-hit (sys-exec (list comp "--call" "xa-be-x64-switch-jtbl-pick-temp" "--args" (cat "(0 " fn-std " " ctx1p ")")) ""))
+         (r-1p-mis (sys-exec (list comp "--call" "xa-be-x64-switch-jtbl-pick-temp" "--args" (cat "(3 " fn-std " " ctx1p ")")) ""))
+         (r-1p-big (sys-exec (list comp "--call" "xa-be-x64-switch-jtbl-pick-temp" "--args" (cat "(0 " fn-std " " ctx1b ")")) ""))
+         (r-sp-bad (sys-exec (list comp "--call" "xa-be-x64-switch-jtbl-pick-temp" "--args" (cat "(0 " fn-std " " ctxsp-bad ")")) ""))
          (em-args (lambda (fn ctx)
                     (cat "(0 (imm-i 80) t 10 6 nil \".Lswdr_1\" \".Lswd_1\" \".Lb_1\" nil \"xjtbl_1\" nil nil "
                          fn " " ctx " (nil nil nil))")))
@@ -290,6 +297,10 @@
              (fx= (car r-d1) 0) (equal (chomp-nl (cadr r-d1)) "(1)")
              (fx= (car r-all) 0) (equal (chomp-nl (cadr r-all)) "(0 . t)")
              (fx= (car r-abs) 0) (equal (chomp-nl (cadr r-abs)) "(0 . t)")
+             (fx= (car r-1p-hit) 0) (equal (chomp-nl (cadr r-1p-hit)) "(1)")
+             (fx= (car r-1p-mis) 0) (equal (chomp-nl (cadr r-1p-mis)) "(0 . t)")
+             (fx= (car r-1p-big) 0) (equal (chomp-nl (cadr r-1p-big)) "(0 . t)")
+             (fx= (car r-sp-bad) 0) (equal (chomp-nl (cadr r-sp-bad)) "(0 . t)")
              (fx= (car e-sav) 0)
              (has-sub s-sav "(3 5 -32 0)")
              (has-sub s-sav "(13 0 7)")
