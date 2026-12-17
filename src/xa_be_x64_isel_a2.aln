@@ -439,16 +439,17 @@
 ;; `h.case`, and `h.catch.enter`); marks every block on any cycle (SCC size >= 2 or self-loop) in `lset` in O(B+E).
 (def- xa-air-os-da-scc-dfs (blocks nb blkidx scan-p dfs tstk (disc !i64-vec) (low !i64-vec) (onstk !i64-vec) timer lset next-r)
   (if (null dfs)
-    (if (fx>= next-r nb)
-      lset
-      (if (fx>= (i64-vec-ref disc next-r) 0)
-        (xa-air-os-da-scc-dfs blocks nb blkidx scan-p nil tstk disc low onstk timer lset (fx+ next-r 1))
-        (let* (((d1 !i64-vec) (i64-vec-set disc next-r timer))
-               ((l1 !i64-vec) (i64-vec-set low next-r timer))
-               ((o1 !i64-vec) (i64-vec-set onstk next-r 1))
-               (ss (xa-air-opt-blk-succs-opt (vec-ref blocks next-r) blkidx scan-p)))
-          (xa-air-os-da-scc-dfs blocks nb blkidx scan-p (list (cons next-r ss)) (cons next-r tstk)
-            d1 l1 o1 (fx+ timer 1) lset (fx+ next-r 1)))))
+    (cond
+      ((fx>= next-r nb) lset)
+      ((fx>= (i64-vec-ref disc next-r) 0)
+       (xa-air-os-da-scc-dfs blocks nb blkidx scan-p nil tstk disc low onstk timer lset (fx+ next-r 1)))
+      (t
+       (let* (((d1 !i64-vec) (i64-vec-set disc next-r timer))
+              ((l1 !i64-vec) (i64-vec-set low next-r timer))
+              ((o1 !i64-vec) (i64-vec-set onstk next-r 1))
+              (ss (xa-air-opt-blk-succs-opt (vec-ref blocks next-r) blkidx scan-p)))
+         (xa-air-os-da-scc-dfs blocks nb blkidx scan-p (list (cons next-r ss)) (cons next-r tstk)
+           d1 l1 o1 (fx+ timer 1) lset (fx+ next-r 1)))))
     (let* ((fr (car dfs)) (u (car fr)) (ss (cdr fr)))
       (if (null ss)
         (let* ((du (i64-vec-ref disc u))
@@ -1222,6 +1223,17 @@
         nil
         (xa-be-x64-args-all-gpr-p (cdr args) valtbl)))))
 
+;; Lower privileged `call.clo` with `raw-direct` attr: bypass tag/arity checks and rt_call_clo slow stub (vDSO fast path).
+(def xa-be-x64-emit-call-clo-raw (dsts args loc-map vmap fr valtbl data-map st)
+  (let* ((op-clo (car args)) (cargs (cdr args)))
+    (if (and (fx<= (xa-list-len cargs) 6) (fx<= (xa-list-len dsts) 1) (xa-be-x64-args-all-gpr-p cargs valtbl))
+      (let* ((var-p (eq (xa-air-v-op-tag op-clo) 'var))
+             (cp (if var-p (list (cons "r10" (get loc-map (xa-air-ra-vmap-get vmap (xa-air-v-op-arg1 op-clo))))) nil))
+             (s2 (xa-be-x64-emit-fixed-args-setup cargs cp valtbl loc-map vmap fr data-map st))
+             (s3 (if var-p s2 (xa-be-x64-load-op-gpr op-clo 10 loc-map vmap fr nil data-map s2))))
+        (xa-be-x64-emit-recv-results dsts loc-map vmap fr (->> s3 (xa-be-x64-emit (list 2 11 10 4)) (xa-be-x64-emit (list 59 11)))))
+      (error "xa-be-x64: raw-direct call.clo requires <=6 GPR args and <=1 result"))))
+
 ;; Lower call.clo / h.mv.call: inline tag-4 + arity check with direct indirect call for <=6 GPR args,
 ;; falling back to GC-staged argv + rt_call_clo for variadic, mismatched, or multi-value calls.
 (def xa-be-x64-emit-call-clo (dsts args loc-map vmap fr valtbl data-map st)
@@ -1288,8 +1300,7 @@
           (xa-be-x64-emit-recv-results dsts loc-map vmap fr))))))
 
 ;; Nursery-window half of the inline TC-window probes: `ro >=u gs:[16]` (nursery-start) and `ro >=u gs:[65488]`
-;; (arena-base) else jump to `lmiss`, then `cmp ro, r13` (the pinned nursery end) taking `j<last-cc> last-lbl`. Reads
-;; only clean TC slots and clobbers r10 and RFLAGS.
+;; (arena-base) else jump to `lmiss`, then `cmp ro, r13` (pinned nursery end) taking `j<last-cc> last-lbl`.
 (def- xa-be-x64-emit-nursery-win (ro lmiss last-cc last-lbl st)
   (->> st
     (xa-be-x64-emit (list 70 10 16))
@@ -1415,7 +1426,7 @@
       (t
        (let ((st1 (->> st0
                     (xa-be-x64-emit-fixed-args-setup cargs nil valtbl loc-map vmap fr data-map)
-                    (xa-be-x64-emit (list 9 rt-name)))))
+                    (xa-be-x64-emit (list 9 (if (equal rt-name "rt_w1f_u8_copy_fast") "rt_x64_u8_copy_fast" rt-name))))))
          (xa-be-x64-emit-recv-results dsts loc-map vmap fr st1))))))
 
 ;; Count GPR and FP arguments for C-ABI call.ext / call.ext.raw, returning (cons ngpr nfp).

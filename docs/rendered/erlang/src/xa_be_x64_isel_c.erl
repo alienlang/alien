@@ -2447,28 +2447,48 @@ xa_be_x64_lower_call_op(Ins, Ctx, St, Opstr, Args, Dsts, DataMap, LocMap, Vmap, 
             false -> xa_be_x64_mv_post_clear(Dsts, Rdsts, xa_be_x64_emit_recv_results(Rdsts, LocMap, Vmap, Fr, St1))
         end;
         false -> case (Opstr =:= "call.rt") of
-            true -> xa_be_x64_mv_post_clear(
+            true -> Td = case (al_len(Ctx) > 13) of
+                true -> al_at(Ctx, 13);
+                false -> nil
+            end,
+            Flm = al_at(Ctx, 0),
+            AcrMode = case xa_cmod_acr_preempt_p(al_nth(2, St)) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    (is_map(Flm) andalso
+                        (maps:is_key("__acr_b_self", Flm) orelse maps:is_key("rt_acr_gc_run", Flm)))
+            end,
+            A1 = case ((Td =:= nil orelse Td =:= []) andalso
+                (not al_truthy(AcrMode)) andalso
+                (xa_air_v_callee_name(Args) =:= "rt_b_sys_time_ns")) of
+                true -> al_cons(['imm-sym', "rt_x64_sys_time_ns"], al_cdr(Args));
+                false -> Args
+            end,
+            xa_be_x64_mv_post_clear(
                 Dsts,
                 Rdsts,
-                xa_be_x64_emit_call_rt(Rdsts, Args, LocMap, Vmap, Fr, Valtbl, DataMap, St)
+                xa_be_x64_emit_call_rt(Rdsts, A1, LocMap, Vmap, Fr, Valtbl, DataMap, St)
             );
             false -> case (Opstr =:= "call.ext") of
-                true -> Td = case (al_len(Ctx) > 13) of
+                true -> Td_1 = case (al_len(Ctx) > 13) of
                     true -> al_at(Ctx, 13);
                     false -> nil
                 end,
-                xa_be_x64_emit_call_ext_td(Dsts, Args, LocMap, Vmap, Fr, Valtbl, DataMap, Td, St);
+                xa_be_x64_emit_call_ext_td(Dsts, Args, LocMap, Vmap, Fr, Valtbl, DataMap, Td_1, St);
                 false -> case (Opstr =:= "call.ext.raw") of
-                    true -> Td_1 = case (al_len(Ctx) > 13) of
+                    true -> Td_2 = case (al_len(Ctx) > 13) of
                         true -> al_at(Ctx, 13);
                         false -> nil
                     end,
-                    xa_be_x64_emit_call_ext_raw_td(Dsts, Args, LocMap, Vmap, Fr, Valtbl, DataMap, Td_1, St);
+                    xa_be_x64_emit_call_ext_raw_td(Dsts, Args, LocMap, Vmap, Fr, Valtbl, DataMap, Td_2, St);
                     false -> case (Opstr =:= "call.clo") of
                         true -> xa_be_x64_mv_post_clear(
                             Dsts,
                             Rdsts,
-                            xa_be_x64_emit_call_clo(Rdsts, Args, LocMap, Vmap, Fr, Valtbl, DataMap, St)
+                            case al_truthy(xa_air_v_has_attr_p(xa_air_inst_attrs(Ins), "raw-direct")) of
+                                true -> xa_be_x64_emit_call_clo_raw(Rdsts, Args, LocMap, Vmap, Fr, Valtbl, DataMap, St);
+                                false -> xa_be_x64_emit_call_clo(Rdsts, Args, LocMap, Vmap, Fr, Valtbl, DataMap, St)
+                            end
                         );
                         false -> error(("Unsupported AIR-L instruction in xa_be_x64: " ++ Opstr))
                     end

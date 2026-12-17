@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 226 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 233 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1219,6 +1219,285 @@ func xaRtX64DetectAvx2Onto(acc any) any {
 		label(".Lrt_det_a512_done"),
 		pop(3),
 		ret(),
+	)
+}
+
+// Emit EVEX `vmovdqu64` load (opc=111) or store (opc=127) for `zmm16..24` at `[base + disp]` (`disp` in 0/64/128/192).
+// local
+func xaRtZmmM(opc any, z any, base any, disp any, acc any) any {
+	if ((base == 4) || (base == 5) || (base == 12) || (base == 13)) {
+		panic("xa-rt-zmm-m: base reg requires SIB or disp8 encoding")
+	} else {
+		p0 := (func() any { if ((z & 8) == 0) { return 128 }; return 0 }() + 64 + func() any { if (base < 8) { return 32 }; return 0 }() + func() any { if (z < 16) { return 16 }; return 0 }() + 1)
+		m := (func() any { if (disp == 0) { return 0 }; return 64 }() + ((z & 7) * 8) + (base & 7))
+		bs := []any{bytesByte(98), bytesByte(p0), bytesByte(254), bytesByte(72), bytesByte(opc), bytesByte(m)}
+		return xaAsm(
+			acc,
+			ascii(bytesConcat(func() any { if (disp == 0) { return bs }; return append(bs, []any{bytesByte(alShr(disp, 6))}) }())),
+		)
+	}
+}
+
+// Emit four contiguous 64-byte `vmovdqu64` ops (`+0/+64/+128/+192`) on `base` with `z0..z3`.
+// local
+func xaRtZmm4(opc any, z0 any, z1 any, z2 any, z3 any, base any, acc any) any {
+	__th_1 := acc
+	__th_2 := xaRtZmmM(opc, z0, base, 0, __th_1)
+	__th_3 := xaRtZmmM(opc, z1, base, 64, __th_2)
+	__th_4 := xaRtZmmM(opc, z2, base, 128, __th_3)
+	return xaRtZmmM(opc, z3, base, 192, __th_4)
+}
+
+// Emit `lea disp(base, idx, 1), dst` (opcode 148) onto accumulator `acc`.
+// local
+func xaRtLea(dst any, base any, idx any, disp any, acc any) any {
+	return alCons([]any{148, dst, base, idx, 0, disp}, acc)
+}
+
+// Emit frameless self-contained x86-64 fast byte copy `rt_x64_u8_copy_fast(rdi=dst, rsi=src, rdx=len)` for `len >= 1`.
+// local
+func xaRtX64U8CopyFastHead(acc any) any {
+	return xaAsm(
+		acc,
+		label("rt_x64_u8_copy_fast"),
+		cmpRi(2, 64),
+		jcc("ne", ".Lrcf_ne64"),
+		movdquXm(0, 6, 0),
+		movdquXm(1, 6, 16),
+		movdquXm(2, 6, 32),
+		movdquXm(3, 6, 48),
+		movdquMx(7, 0, 0),
+		movdquMx(7, 16, 1),
+		movdquMx(7, 32, 2),
+		movdquMx(7, 48, 3),
+		ret(),
+		label(".Lrcf_ne64"),
+		jcc("b", ".Lrcf_lt64"),
+		movRrip(0, "rt_has_avx512vl_dq"),
+		testRr(0, 0),
+		jcc("e", ".Lrcf_sse_lp"),
+	)
+}
+
+// Emit cold `1..63 B` and non-AVX-512 `>64 B` SSE2 fallback tails of `rt_x64_u8_copy_fast`.
+// local
+func xaRtX64U8CopyFastTail(acc any) any {
+	return xaAsm(
+		acc,
+		label(".Lrcf_lt64"),
+		cmpRi(2, 32),
+		jcc("a", ".Lrcf_33_63"),
+		cmpRi(2, 16),
+		jcc("a", ".Lrcf_17_32"),
+		jcc("e", ".Lrcf_16"),
+		cmpRi(2, 8),
+		jcc("ae", ".Lrcf_8_15"),
+		cmpRi(2, 4),
+		jcc("ae", ".Lrcf_4_7"),
+		cmpRi(2, 2),
+		jcc("ae", ".Lrcf_2_3"),
+		movzxRm8(0, 6, 0),
+		movMr8(7, 0, 0),
+		ret(),
+		label(".Lrcf_2_3"),
+		movzxRm16(0, 6, 0),
+		xaRtLea(8, 6, 2, -2),
+		movzxRm16(1, 8, 0),
+		movMr16(7, 0, 0),
+		xaRtLea(9, 7, 2, -2),
+		movMr16(9, 0, 1),
+		ret(),
+		label(".Lrcf_4_7"),
+		movRm32(0, 6, 0),
+		xaRtLea(8, 6, 2, -4),
+		movRm32(1, 8, 0),
+		movMr32(7, 0, 0),
+		xaRtLea(9, 7, 2, -4),
+		movMr32(9, 0, 1),
+		ret(),
+		label(".Lrcf_8_15"),
+		movRm(0, 6, 0),
+		xaRtLea(8, 6, 2, -8),
+		movRm(1, 8, 0),
+		movMr(7, 0, 0),
+		xaRtLea(9, 7, 2, -8),
+		movMr(9, 0, 1),
+		ret(),
+		label(".Lrcf_16"),
+		movdquXm(0, 6, 0),
+		movdquMx(7, 0, 0),
+		ret(),
+		label(".Lrcf_17_32"),
+		xaRtLea(8, 6, 2, -16),
+		xaRtLea(9, 7, 2, -16),
+		movdquXm(0, 6, 0),
+		movdquXm(1, 8, 0),
+		movdquMx(7, 0, 0),
+		movdquMx(9, 0, 1),
+		ret(),
+		label(".Lrcf_33_63"),
+		xaRtLea(8, 6, 2, -32),
+		xaRtLea(9, 7, 2, -32),
+		movdquXm(0, 6, 0),
+		movdquXm(1, 6, 16),
+		movdquXm(2, 8, 0),
+		movdquXm(3, 8, 16),
+		movdquMx(7, 0, 0),
+		movdquMx(7, 16, 1),
+		movdquMx(9, 0, 2),
+		movdquMx(9, 16, 3),
+		ret(),
+		label(".Lrcf_sse_lp"),
+		movdquXm(0, 6, 0),
+		movdquXm(1, 6, 16),
+		movdquXm(2, 6, 32),
+		movdquXm(3, 6, 48),
+		movdquMx(7, 0, 0),
+		movdquMx(7, 16, 1),
+		movdquMx(7, 32, 2),
+		movdquMx(7, 48, 3),
+		addRi(6, 64),
+		addRi(7, 64),
+		subRi(2, 64),
+		cmpRi(2, 64),
+		jcc("a", ".Lrcf_sse_lp"),
+		xaRtLea(8, 6, 2, -64),
+		xaRtLea(9, 7, 2, -64),
+		movdquXm(0, 8, 0),
+		movdquXm(1, 8, 16),
+		movdquXm(2, 8, 32),
+		movdquXm(3, 8, 48),
+		movdquMx(9, 0, 0),
+		movdquMx(9, 16, 1),
+		movdquMx(9, 32, 2),
+		movdquMx(9, 48, 3),
+		ret(),
+	)
+}
+
+// Emit frameless copy bundle (`rt_x64_u8_copy_fast` for `len >= 1` non-overlapping + `rt_x64_u8_copy_avx512` for
+// `len >= 64`, zero vzeroupper, zmm16..24 only; preserves rbx/rbp/r12..r15; `rt_x64_u8_copy_avx512` also preserves
+// rax and is overlap-safe for `len <= 512` or forward overlap `dp < sp` with `sp - dp >= 64`).
+func xaRtX64U8CopyAvx512Onto(acc any) any {
+	a1 := func() any {
+		__th_1 := xaAsm(
+			xaRtX64U8CopyFastHead(acc),
+			label(".Lrc5_gt64"),
+			cmpRi(2, 512),
+			jcc("be", ".Lrc5_65_512"),
+			xaRtLea(9, 6, 2, -256),
+			xaRtLea(8, 7, 2, -256),
+		)
+		return xaRtZmm4(111, 24, 23, 22, 21, 9, __th_1)
+	}()
+	a2 := func() any {
+		__th_1 := xaAsm(a1, testRi(7, 63), jcc("ne", ".Lrc5_big_un"), align16(), label(".Lrc5_lp"))
+		return xaRtZmm4(111, 17, 18, 19, 20, 6, __th_1)
+	}()
+	a3 := func() any {
+		__th_1 := xaAsm(a2, addRi(6, 256))
+		return xaRtZmm4(127, 17, 18, 19, 20, 7, __th_1)
+	}()
+	a4 := func() any {
+		__th_1 := xaAsm(a3, addRi(7, 256), cmpRr(8, 7), jcc("a", ".Lrc5_lp"))
+		return xaRtZmm4(127, 24, 23, 22, 21, 8, __th_1)
+	}()
+	a5 := func() any {
+		__th_1 := xaAsm(a4, ret(), label(".Lrc5_big_un"))
+		__th_2 := xaRtZmmM(111, 16, 6, 0, __th_1)
+		return xaRtZmmM(127, 16, 7, 0, __th_2)
+	}()
+	a6 := func() any {
+		__th_1 := xaAsm(
+			a5,
+			movRr(1, 7),
+			orRi(7, 63),
+			addRi(7, 1),
+			subRr(6, 1),
+			addRr(6, 7),
+			jmp(".Lrc5_lp"),
+			label(".Lrc5_65_512"),
+			cmpRi(2, 128),
+			jcc("a", ".Lrc5_gt128"),
+			xaRtLea(8, 6, 2, -64),
+			xaRtLea(9, 7, 2, -64),
+		)
+		__th_2 := xaRtZmmM(111, 16, 6, 0, __th_1)
+		__th_3 := xaRtZmmM(111, 17, 8, 0, __th_2)
+		__th_4 := xaRtZmmM(127, 16, 7, 0, __th_3)
+		return xaRtZmmM(127, 17, 9, 0, __th_4)
+	}()
+	a7 := func() any {
+		__th_1 := xaAsm(
+			a6,
+			ret(),
+			label(".Lrc5_gt128"),
+			cmpRi(2, 256),
+			jcc("a", ".Lrc5_gt256"),
+			xaRtLea(8, 6, 2, -128),
+			xaRtLea(9, 7, 2, -128),
+		)
+		__th_2 := xaRtZmmM(111, 16, 6, 0, __th_1)
+		__th_3 := xaRtZmmM(111, 17, 6, 64, __th_2)
+		__th_4 := xaRtZmmM(111, 18, 8, 0, __th_3)
+		__th_5 := xaRtZmmM(111, 19, 8, 64, __th_4)
+		__th_6 := xaRtZmmM(127, 16, 7, 0, __th_5)
+		__th_7 := xaRtZmmM(127, 17, 7, 64, __th_6)
+		__th_8 := xaRtZmmM(127, 18, 9, 0, __th_7)
+		return xaRtZmmM(127, 19, 9, 64, __th_8)
+	}()
+	a8 := func() any {
+		__th_1 := xaAsm(a7, ret(), label(".Lrc5_gt256"), xaRtLea(8, 6, 2, -256), xaRtLea(9, 7, 2, -256))
+		__th_2 := xaRtZmm4(111, 16, 17, 18, 19, 6, __th_1)
+		__th_3 := xaRtZmm4(111, 20, 21, 22, 23, 8, __th_2)
+		__th_4 := xaRtZmm4(127, 16, 17, 18, 19, 7, __th_3)
+		return xaRtZmm4(127, 20, 21, 22, 23, 9, __th_4)
+	}()
+	a9 := func() any {
+		__th_1 := xaAsm(
+			xaRtX64U8CopyFastTail(xaAsm(a8, ret())),
+			label("rt_x64_u8_copy_avx512"),
+			cmpRi(2, 64),
+			jcc("ne", ".Lrc5_gt64"),
+		)
+		__th_2 := xaRtZmmM(111, 16, 6, 0, __th_1)
+		return xaRtZmmM(127, 16, 7, 0, __th_2)
+	}()
+	return xaAsm(a9, ret())
+}
+
+// Emit frameless direct-vDSO `rt_x64_sys_time_ns() -> rax (tagged fixnum ns)` for standalone static Linux x86-64 ELF.
+// Falls back to `rt_b_sys_time_ns` on sandbox==2, unprobed/missing vDSO, vDSO error, or uptime >= 36.55 years.
+func xaRtX64SysTimeNsOnto(acc any) any {
+	return xaAsm(
+		acc,
+		label("rt_x64_sys_time_ns"),
+		movRgs(0, 320),
+		cmpRi(0, 2),
+		jcc("e", "rt_b_sys_time_ns"),
+		movRrip(11, "rt_vdso_clock_fn"),
+		testRr(11, 11),
+		jcc("le", "rt_b_sys_time_ns"),
+		subRi(4, 24),
+		movRi(7, 1),
+		movRr(6, 4),
+		callR(11),
+		movRm(2, 4, 0),
+		movRm(1, 4, 8),
+		ascii(bytesConcat([]any{bytesByte(133), bytesByte(192)})),
+		jcc("ne", ".Lrt_ts_pop"),
+		addRi(4, 24),
+		cmpRi(2, 1152921504),
+		jcc("ae", "rt_b_sys_time_ns"),
+		imulRri(0, 2, 1000000000),
+		cmpRi(1, 1000000000),
+		jcc("ae", "rt_b_sys_time_ns"),
+		addRr(0, 1),
+		shlRi(0, 3),
+		ret(),
+		label(".Lrt_ts_pop"),
+		addRi(4, 24),
+		jmp("rt_b_sys_time_ns"),
 	)
 }
 

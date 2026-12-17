@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 202 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 214 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -333,6 +333,12 @@ template <typename T> inline bool al_is_vec(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (requires { x.size(); x.data(); } && !std::is_same_v<D, std::string>) { (void)x; return true; }
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_vec(*x);
+  else { (void)x; return false; }
+}
+template <typename T> inline bool al_is_sym(const T& x) {
+  if constexpr (requires { x.is_sym(); }) return x.is_sym();
+  else if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) { (void)x; return true; }
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_sym(*x);
   else { (void)x; return false; }
 }
 template <typename T> inline bool al_is_str(const T& x) {
@@ -1378,7 +1384,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   if (al_is_str(rtn) && (al_len(rtn) >= int64_t{11})) {
     return xa_kv_code(
       rtn,
-      " rt_b_i64_bit_raw:1 rt_b_bytes_ascii_upcase:1 rt_b_bytes_ascii_downcase:1 rt_b_list_to_vec:1 rt_w1d_strbuf_writable:1 rt_w1d_vec_writable:1 rt_w1d_in_nursery:1 rt_aead_hw_probe:1 rt_aead_aes128_ecb_hw:1 rt_aead_aes256_ecb_hw:1 rt_aead_aes_ecb_hw:1 rt_aead_aes128_cbcmac_hw:1 rt_aead_aes128_ctr_hw:1 rt_aead_chacha20_block_hw:1 rt_aead_chacha20_xor_hw:1 rt_aead_aes128_gcm_hw:1 rt_aead_aes256_gcm_hw:1 rt_aead_aes128_gcm_fast_hw:1 rt_aead_aes256_gcm_fast_hw:1 rt_aead_chacha20_avx2:1 rt_aead_chacha20_avx512:1 rt_aead_aes256_gcm_siv_hw:1 rt_b_bytes_keccak_f1600:1 rt_b_bytes_sha512:1 rt_b_bytes_sha384:1 rt_b_bytes_sha1:1 rt_b_bytes_hmac_sha256_init:1 rt_b_bytes_hmac_sha384_init:1 rt_b_bytes_sha256_midstate:1 rt_sha512_hw_probe:1 rt_b_bytes_keccak_f1600_4x:1 rt_pqc_hw_probe:1 rt_media_hw_probe:1 rt_ext_bytes_from_str:1 rt_ext_bytes_len:1 rt_ffi_ext_bytes_wrap:1 rt_mut_bytes_p:1 rt_mut_bytes_len:1 rt_b_secret_slot_from_bytes:1 rt_b_secret_slot_random:1 rt_b_secret_slot_len:1 rt_b_secret_slot_live_p:1 rt_b_secret_slot_wipe:1 rt_ffi_zc_aes128_ecb_ctx_wipe:1 rt_ffi_zc_aes256_ecb_ctx_wipe:1 rt_ffi_zc_aes128_gcm_ctx_wipe:1 rt_ffi_zc_aes256_gcm_ctx_wipe:1 rt_w1d_val_to_low_u64:1 rt_w1d_u64_to_val:1 rt_w1d_i64_to_val:1 rt_b_f64_vec_make:2 rt_b_vec_make:2 rt_b_bytes_aes128_ecb_block:2 rt_b_bytes_aes256_ecb_block:2 rt_b_bytes_aes128_ecb_decrypt_block:2 rt_b_bytes_aes256_ecb_decrypt_block:2 rt_b_bytes_hmac_sha1:2 rt_b_bytes_hmac_sha256_mac:2 rt_b_bytes_hmac_sha384_mac:2 rt_b_secret_slot_aes128_ecb:2 rt_b_secret_slot_aes256_ecb:2 rt_b_secret_slot_ct_eq:2 rt_b_secret_slot_concat:2 rt_b_secret_slot_from_ffi:2 rt_ext_bytes_u8_at:2 rt_ext_bytes_u16_at:2 rt_ext_bytes_u32_at:2 rt_ext_bytes_i64_at:2 rt_ext_bytes_u64_at:2 rt_ext_bytes_eq:2 rt_mut_bytes_u8_at:2 rt_mut_bytes_u16_at:2 rt_mut_bytes_u32_at:2 rt_mut_bytes_i64_at:2 rt_keccak4x_hw:2 rt_keccak1x_hw:2 rt_keccak1x_avx512:2 rt_b_bytes_keccak_absorb:3 rt_b_bytes_blake2b:3 rt_b_bytes_modexp_ct:3 rt_b_adler32_combine:3 rt_b_bytes_aes128_cbc_mac:3 rt_b_bytes_aes128_ctr32be:3 rt_b_bytes_chacha20_block:3 rt_b_bytes_hkdf_sha256_expand:3 rt_b_secret_slot_hmac_into:3 rt_b_secret_slot_hkdf_iv12:3 rt_b_secret_slot_slice:3 rt_b_secret_slot_aes128_ecb_u64:3 rt_b_secret_slot_aes128_hp_mask5:3 rt_b_u8_vec_set_u16:3 rt_fbip_u8_vec_set_u16:3 rt_b_u8_vec_set_u32:3 rt_fbip_u8_vec_set_u32:3 rt_b_u8_vec_set_u56:3 rt_fbip_u8_vec_set_u56:3 rt_ext_bytes_slice:3 rt_ext_bytes_to_str:3 rt_ext_bytes_eq_str_at:3 rt_mut_bytes_set_u8:3 rt_mut_bytes_set_u16:3 rt_mut_bytes_set_u32:3 rt_mut_bytes_set_i64:3 rt_ffi_zc_aes128_ecb_ctx_init:3 rt_ffi_zc_aes256_ecb_ctx_init:3 rt_ffi_zc_aes128_gcm_ctx_init:3 rt_ffi_zc_aes256_gcm_ctx_init:3 rt_b_bytes_xxh32:4 rt_b_bytes_xxh64:4 rt_b_bytes_xxh64_low:4 rt_b_bytes_aes128_gcm_seal:4 rt_b_bytes_aes128_gcm_open:4 rt_b_bytes_aes256_gcm_seal:4 rt_b_bytes_aes256_gcm_open:4 rt_b_bytes_aes128_gcm_seal_iv:4 rt_b_bytes_aes128_gcm_open_iv:4 rt_b_bytes_aes256_gcm_seal_iv:4 rt_b_bytes_aes256_gcm_open_iv:4 rt_b_bytes_chacha20_poly1305_seal:4 rt_b_bytes_chacha20_poly1305_open:4 rt_b_bytes_chacha20_xor:4 rt_b_bytes_aes256_gcm_siv_seal:4 rt_b_bytes_aes256_gcm_siv_open:4 rt_b_bytes_hkdf_sha256_expand_label:4 rt_b_secret_slot_aes128_ecb_into:4 rt_fbip_secret_slot_aes128_ecb_into:4 rt_b_secret_slot_aes256_ecb_into:4 rt_fbip_secret_slot_aes256_ecb_into:4 rt_ext_bytes_crc32c:4 rt_ext_bytes_cmp_str_range:4 rt_ext_bytes_f32_dot_at:4 rt_ext_bytes_f32_l2_at:4 rt_ext_bytes_f32_dot_at_u:4 rt_ext_bytes_f32_l2_at_u:4 rt_b_secret_slot_hkdf_expand:4 rt_b_secret_slot_tls13_open:4 rt_b_bytes_keccak_sponge:4 rt_b_i64_vec_ntt:4 rt_fbip_i64_vec_ntt:4 rt_sha512_blocks_hw:4 rt_sha512_blocks_avx512:4 rt_argon2_fill_block_avx512:4 rt_argon2_fill_block_avx2:4 rt_b_bytes_keccak_xof4x:4 rt_b_bytes_sha256_slice:4 rt_ntt_avx2:4 rt_b_i64_vec_pqmul:4 rt_fbip_i64_vec_pqmul:4 rt_b_i64_vec_ecc:4 rt_fbip_i64_vec_ecc:4 rt_b_crc32_ieee_str:4 rt_b_crc32_ieee_u8_vec:4 rt_crc32_ieee_hw:4 rt_b_adler32_update:4 rt_adler32_hw:4 rt_b_u8_vec_fill:4 rt_fbip_u8_vec_fill:4 rt_mut_bytes_fill:4 rt_r5_vp8l_xform_hw:4 rt_r5_idct8x8_hw:4 rt_r5_vp8_lpf_hw:4 rt_b_i32_vec_cms3_sum:4 rt_ffi_zc_sha256:4 rt_b_bytes_blake2b_param:5 rt_b_bytes_sha256_from_midstate:5 rt_b_bytes_aes128_ccm_star_seal:5 rt_b_bytes_aes128_ccm_star_open:5 rt_b_secret_slot_aead_seal:5 rt_b_secret_slot_aead_open:5 rt_b_secret_slot_tls13_seal:5 rt_b_u8_vec_copy:5 rt_fbip_u8_vec_copy:5 rt_b_u8_vec_eq_range:5 rt_keccak1x_absorb_avx512:5 rt_r4_swizzle4_hw:5 rt_r4_macc_u8_hw:5 rt_r5_png_unfilter_hw:5 rt_r5_media_ext_hw:5 rt_r5_inflate_hw:5 rt_r5_color_hw:5 rt_r5_jdec_hw:5 rt_r5_jenc_hw:5 rt_b_i32_vec_jpeg_idct8x8:5 rt_fbip_i32_vec_jpeg_idct8x8:5 rt_b_i32_vec_simd_batch:5 rt_fbip_i32_vec_simd_batch:5 rt_b_i32_vec_cms3_add:5 rt_fbip_i32_vec_cms3_add:5 rt_mut_bytes_copy_from:5 rt_ffi_zc_aes128_ecb_ctx_encrypt_block:5 rt_ffi_zc_aes128_ecb_ctx_hp_mask:5 rt_ffi_zc_aes256_ecb_ctx_encrypt_block:5 rt_ffi_zc_aes256_ecb_ctx_hp_mask:5 rt_b_u8_vec_lut256:6 rt_fbip_u8_vec_lut256:6 rt_b_u8_vec_swizzle4:6 rt_fbip_u8_vec_swizzle4:6 rt_r4_byte_op_hw:6 rt_r4_deinterleave_hw:6 rt_r4_interleave_hw:6 rt_r4_resample_h_hw:6 rt_r4_resample_v16_hw:6 rt_r5_fdct8x8_hw:6 rt_simd_batch_hw:6 rt_b_i32_vec_vp8l_xform:6 rt_fbip_i32_vec_vp8l_xform:6 rt_b_u8_vec_vp8_lpf:6 rt_fbip_u8_vec_vp8_lpf:6 rt_mut_bytes_swizzle4:6 rt_ffi_zc_hmac_sha256:6 rt_ffi_zc_hmac_sha256_trunc:6 rt_ffi_zc_aes128_ecb_block:6 rt_ffi_zc_aes256_ecb_block:6 rt_ffi_zc_chacha20_hp_mask:6 rt_ffi_zc_hkdf_sha256_extract:6 rt_ffi_zc_hkdf_sha256_expand:6 rt_b_u8_vec_deinterleave:7 rt_fbip_u8_vec_deinterleave:7 rt_b_u8_vec_interleave:7 rt_fbip_u8_vec_interleave:7 rt_b_secret_slot_quic_1rtt_open_into:7 rt_fbip_secret_slot_quic_1rtt_open_into:7 rt_b_i32_vec_argon2_fill_block:7 rt_fbip_i32_vec_argon2_fill_block:7 rt_b_i64_vec_jpeg_fdct8x8:7 rt_fbip_i64_vec_jpeg_fdct8x8:7 rt_ffi_zc_chacha20_block:7 rt_b_u8_vec_byte_op:8 rt_fbip_u8_vec_byte_op:8 rt_b_u8_vec_macc_u8:8 rt_fbip_u8_vec_macc_u8:8 rt_b_u8_vec_resample_h:8 rt_fbip_u8_vec_resample_h:8 rt_b_u8_vec_resample_v16:8 rt_fbip_u8_vec_resample_v16:8 rt_b_secret_slot_quic_1rtt_seal_into:8 rt_fbip_secret_slot_quic_1rtt_seal_into:8 rt_ffi_zc_hkdf_sha256_expand_label:8 "
+      " rt_b_i64_bit_raw:1 rt_b_bytes_ascii_upcase:1 rt_b_bytes_ascii_downcase:1 rt_b_list_to_vec:1 rt_w1d_strbuf_writable:1 rt_w1d_vec_writable:1 rt_w1d_in_nursery:1 rt_aead_hw_probe:1 rt_aead_aes128_ecb_hw:1 rt_aead_aes256_ecb_hw:1 rt_aead_aes_ecb_hw:1 rt_aead_aes128_cbcmac_hw:1 rt_aead_aes128_ctr_hw:1 rt_aead_chacha20_block_hw:1 rt_aead_chacha20_xor_hw:1 rt_aead_aes128_gcm_hw:1 rt_aead_aes256_gcm_hw:1 rt_aead_aes128_gcm_fast_hw:1 rt_aead_aes256_gcm_fast_hw:1 rt_aead_chacha20_avx2:1 rt_aead_chacha20_avx512:1 rt_aead_aes256_gcm_siv_hw:1 rt_b_bytes_keccak_f1600:1 rt_b_bytes_sha512:1 rt_b_bytes_sha384:1 rt_b_bytes_sha1:1 rt_b_bytes_hmac_sha256_init:1 rt_b_bytes_hmac_sha384_init:1 rt_b_bytes_sha256_midstate:1 rt_sha512_hw_probe:1 rt_b_bytes_keccak_f1600_4x:1 rt_pqc_hw_probe:1 rt_media_hw_probe:1 rt_ext_bytes_from_str:1 rt_ext_bytes_len:1 rt_ffi_ext_bytes_wrap:1 rt_mut_bytes_p:1 rt_mut_bytes_len:1 rt_b_secret_slot_from_bytes:1 rt_b_secret_slot_random:1 rt_b_secret_slot_len:1 rt_b_secret_slot_live_p:1 rt_b_secret_slot_wipe:1 rt_ffi_zc_aes128_ecb_ctx_wipe:1 rt_ffi_zc_aes256_ecb_ctx_wipe:1 rt_ffi_zc_aes128_gcm_ctx_wipe:1 rt_ffi_zc_aes256_gcm_ctx_wipe:1 rt_w1d_val_to_low_u64:1 rt_w1d_u64_to_val:1 rt_w1d_i64_to_val:1 rt_b_f64_vec_make:2 rt_b_vec_make:2 rt_b_bytes_aes128_ecb_block:2 rt_b_bytes_aes256_ecb_block:2 rt_b_bytes_aes128_ecb_decrypt_block:2 rt_b_bytes_aes256_ecb_decrypt_block:2 rt_b_bytes_hmac_sha1:2 rt_b_bytes_hmac_sha256_mac:2 rt_b_bytes_hmac_sha384_mac:2 rt_b_secret_slot_aes128_ecb:2 rt_b_secret_slot_aes256_ecb:2 rt_b_secret_slot_ct_eq:2 rt_b_secret_slot_concat:2 rt_b_secret_slot_from_ffi:2 rt_ext_bytes_u8_at:2 rt_ext_bytes_u16_at:2 rt_ext_bytes_u32_at:2 rt_ext_bytes_i64_at:2 rt_ext_bytes_u64_at:2 rt_ext_bytes_eq:2 rt_mut_bytes_u8_at:2 rt_mut_bytes_u16_at:2 rt_mut_bytes_u32_at:2 rt_mut_bytes_i64_at:2 rt_keccak4x_hw:2 rt_keccak1x_hw:2 rt_keccak1x_avx512:2 rt_b_bytes_keccak_absorb:3 rt_w1f_u8_copy_fast:3 rt_b_bytes_blake2b:3 rt_b_bytes_modexp_ct:3 rt_b_adler32_combine:3 rt_b_bytes_aes128_cbc_mac:3 rt_b_bytes_aes128_ctr32be:3 rt_b_bytes_chacha20_block:3 rt_b_bytes_hkdf_sha256_expand:3 rt_b_secret_slot_hmac_into:3 rt_b_secret_slot_hkdf_iv12:3 rt_b_secret_slot_slice:3 rt_b_secret_slot_aes128_ecb_u64:3 rt_b_secret_slot_aes128_hp_mask5:3 rt_b_u8_vec_set_u16:3 rt_fbip_u8_vec_set_u16:3 rt_b_u8_vec_set_u32:3 rt_fbip_u8_vec_set_u32:3 rt_b_u8_vec_set_u56:3 rt_fbip_u8_vec_set_u56:3 rt_ext_bytes_slice:3 rt_ext_bytes_to_str:3 rt_ext_bytes_eq_str_at:3 rt_mut_bytes_set_u8:3 rt_mut_bytes_set_u16:3 rt_mut_bytes_set_u32:3 rt_mut_bytes_set_i64:3 rt_ffi_zc_aes128_ecb_ctx_init:3 rt_ffi_zc_aes256_ecb_ctx_init:3 rt_ffi_zc_aes128_gcm_ctx_init:3 rt_ffi_zc_aes256_gcm_ctx_init:3 rt_b_bytes_xxh32:4 rt_b_bytes_xxh64:4 rt_b_bytes_xxh64_low:4 rt_b_bytes_aes128_gcm_seal:4 rt_b_bytes_aes128_gcm_open:4 rt_b_bytes_aes256_gcm_seal:4 rt_b_bytes_aes256_gcm_open:4 rt_b_bytes_aes128_gcm_seal_iv:4 rt_b_bytes_aes128_gcm_open_iv:4 rt_b_bytes_aes256_gcm_seal_iv:4 rt_b_bytes_aes256_gcm_open_iv:4 rt_b_bytes_chacha20_poly1305_seal:4 rt_b_bytes_chacha20_poly1305_open:4 rt_b_bytes_chacha20_xor:4 rt_b_bytes_aes256_gcm_siv_seal:4 rt_b_bytes_aes256_gcm_siv_open:4 rt_b_bytes_hkdf_sha256_expand_label:4 rt_b_secret_slot_aes128_ecb_into:4 rt_fbip_secret_slot_aes128_ecb_into:4 rt_b_secret_slot_aes256_ecb_into:4 rt_fbip_secret_slot_aes256_ecb_into:4 rt_ext_bytes_crc32c:4 rt_ext_bytes_cmp_str_range:4 rt_ext_bytes_f32_dot_at:4 rt_ext_bytes_f32_l2_at:4 rt_ext_bytes_f32_dot_at_u:4 rt_ext_bytes_f32_l2_at_u:4 rt_b_secret_slot_hkdf_expand:4 rt_b_secret_slot_tls13_open:4 rt_b_bytes_keccak_sponge:4 rt_b_i64_vec_ntt:4 rt_fbip_i64_vec_ntt:4 rt_sha512_blocks_hw:4 rt_sha512_blocks_avx512:4 rt_argon2_fill_block_avx512:4 rt_argon2_fill_block_avx2:4 rt_b_bytes_keccak_xof4x:4 rt_b_bytes_sha256_slice:4 rt_ntt_avx2:4 rt_b_i64_vec_pqmul:4 rt_fbip_i64_vec_pqmul:4 rt_b_i64_vec_ecc:4 rt_fbip_i64_vec_ecc:4 rt_b_crc32_ieee_str:4 rt_b_crc32_ieee_u8_vec:4 rt_crc32_ieee_hw:4 rt_b_adler32_update:4 rt_adler32_hw:4 rt_b_u8_vec_fill:4 rt_fbip_u8_vec_fill:4 rt_mut_bytes_fill:4 rt_r5_vp8l_xform_hw:4 rt_r5_idct8x8_hw:4 rt_r5_vp8_lpf_hw:4 rt_b_i32_vec_cms3_sum:4 rt_ffi_zc_sha256:4 rt_b_bytes_blake2b_param:5 rt_b_bytes_sha256_from_midstate:5 rt_b_bytes_aes128_ccm_star_seal:5 rt_b_bytes_aes128_ccm_star_open:5 rt_b_secret_slot_aead_seal:5 rt_b_secret_slot_aead_open:5 rt_b_secret_slot_tls13_seal:5 rt_b_u8_vec_copy:5 rt_fbip_u8_vec_copy:5 rt_b_u8_vec_eq_range:5 rt_keccak1x_absorb_avx512:5 rt_r4_swizzle4_hw:5 rt_r4_macc_u8_hw:5 rt_r5_png_unfilter_hw:5 rt_r5_media_ext_hw:5 rt_r5_inflate_hw:5 rt_r5_color_hw:5 rt_r5_jdec_hw:5 rt_r5_jenc_hw:5 rt_b_i32_vec_jpeg_idct8x8:5 rt_fbip_i32_vec_jpeg_idct8x8:5 rt_b_i32_vec_simd_batch:5 rt_fbip_i32_vec_simd_batch:5 rt_b_i32_vec_cms3_add:5 rt_fbip_i32_vec_cms3_add:5 rt_mut_bytes_copy_from:5 rt_ffi_zc_aes128_ecb_ctx_encrypt_block:5 rt_ffi_zc_aes128_ecb_ctx_hp_mask:5 rt_ffi_zc_aes256_ecb_ctx_encrypt_block:5 rt_ffi_zc_aes256_ecb_ctx_hp_mask:5 rt_b_u8_vec_lut256:6 rt_fbip_u8_vec_lut256:6 rt_b_u8_vec_swizzle4:6 rt_fbip_u8_vec_swizzle4:6 rt_r4_byte_op_hw:6 rt_r4_deinterleave_hw:6 rt_r4_interleave_hw:6 rt_r4_resample_h_hw:6 rt_r4_resample_v16_hw:6 rt_r5_fdct8x8_hw:6 rt_simd_batch_hw:6 rt_b_i32_vec_vp8l_xform:6 rt_fbip_i32_vec_vp8l_xform:6 rt_b_u8_vec_vp8_lpf:6 rt_fbip_u8_vec_vp8_lpf:6 rt_mut_bytes_swizzle4:6 rt_ffi_zc_hmac_sha256:6 rt_ffi_zc_hmac_sha256_trunc:6 rt_ffi_zc_aes128_ecb_block:6 rt_ffi_zc_aes256_ecb_block:6 rt_ffi_zc_chacha20_hp_mask:6 rt_ffi_zc_hkdf_sha256_extract:6 rt_ffi_zc_hkdf_sha256_expand:6 rt_b_u8_vec_deinterleave:7 rt_fbip_u8_vec_deinterleave:7 rt_b_u8_vec_interleave:7 rt_fbip_u8_vec_interleave:7 rt_b_secret_slot_quic_1rtt_open_into:7 rt_fbip_secret_slot_quic_1rtt_open_into:7 rt_b_i32_vec_argon2_fill_block:7 rt_fbip_i32_vec_argon2_fill_block:7 rt_b_i64_vec_jpeg_fdct8x8:7 rt_fbip_i64_vec_jpeg_fdct8x8:7 rt_ffi_zc_chacha20_block:7 rt_b_u8_vec_byte_op:8 rt_fbip_u8_vec_byte_op:8 rt_b_u8_vec_macc_u8:8 rt_fbip_u8_vec_macc_u8:8 rt_b_u8_vec_resample_h:8 rt_fbip_u8_vec_resample_h:8 rt_b_u8_vec_resample_v16:8 rt_fbip_u8_vec_resample_v16:8 rt_b_secret_slot_quic_1rtt_seal_into:8 rt_fbip_secret_slot_quic_1rtt_seal_into:8 rt_ffi_zc_hkdf_sha256_expand_label:8 "
     );
   } else {
     return int64_t{0};
@@ -3898,6 +3904,484 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_tail(ret)
   );
   return xa_air_h2l_open_blk(al_head(join), al_list(al_list(dst, "val", nullptr)), nullptr, s10);
+}
+
+/// Validate offset and count bounds against vector `v`'s byte length (`l.ule` catches negatives); returns `(off-op . st)`.
+// local
+[[nodiscard]] AlVal xa_air_h2l_u8copy_bound(auto v, auto off_op, auto known_off, auto const_off, auto cnt_op, auto fail, auto src, auto st) {
+  const auto lenr = xa_air_h2l_emit_fresh(
+    "i64",
+    "l.load",
+    al_list(al_list(al_sym("imm-type"), "i64"), v, al_list(al_sym("imm-i"), int64_t{3})),
+    st
+  );
+  if (al_equal(const_off, int64_t{0})) {
+    return al_cons(nullptr, xa_air_h2l_guard(
+      "l.ule",
+      al_list(cnt_op, al_list(al_sym("var"), al_head(lenr))),
+      fail,
+      src,
+      al_tail(lenr)
+    ));
+  } else {
+    const auto op_st = [&]() -> AlVal {
+      if (!al_is_null(const_off)) {
+        return al_cons(al_list(al_sym("imm-i"), const_off), al_tail(lenr));
+      } else {
+        const auto s0 = al_if(al_truthy(known_off), [&]() { return al_tail(lenr); }, [&]() { return xa_air_h2l_emit_fix_guard(off_op, fail, src, al_tail(lenr)); });
+        const auto ow = xa_air_h2l_emit_fresh("i64", "l.val.bits", al_list(off_op), s0);
+        const auto uo = xa_air_h2l_emit_fresh(
+          "i64",
+          "l.sar",
+          al_list(al_list(al_sym("var"), al_head(ow)), al_list(al_sym("imm-i"), int64_t{3})),
+          al_tail(ow)
+        );
+        return al_cons(al_list(al_sym("var"), al_head(uo)), al_tail(uo));
+      }
+    }();
+    const auto s1 = xa_air_h2l_guard(
+      "l.ule",
+      al_list(al_head(op_st), al_list(al_sym("var"), al_head(lenr))),
+      fail,
+      src,
+      al_tail(op_st)
+    );
+    const auto rem = xa_air_h2l_emit_fresh(
+      "i64",
+      "l.sub",
+      al_list(al_list(al_sym("var"), al_head(lenr)), al_head(op_st)),
+      s1
+    );
+    return al_cons(al_head(op_st), xa_air_h2l_guard(
+      "l.ule",
+      al_list(cnt_op, al_list(al_sym("var"), al_head(rem))),
+      fail,
+      src,
+      al_tail(rem)
+    ));
+  }
+}
+
+/// Emit the non-overlapping fast copy tail of `u8-vec-copy` (`dst != src`, `cnt > 0`), jumping to `join` with `dv`.
+// local
+[[nodiscard]] AlVal xa_air_h2l_u8copy_fast(auto dv, auto sv, auto do_op, auto so_op, auto cnt_op, auto fail, auto jblk, auto src, auto st) {
+  const auto db = xa_air_h2l_emit_fresh("i64", "l.val.bits", al_list(dv), st);
+  const auto sb = xa_air_h2l_emit_fresh("i64", "l.val.bits", al_list(sv), al_tail(db));
+  const auto s0 = xa_air_h2l_guard(
+    "l.ne",
+    al_list(al_list(al_sym("var"), al_head(db)), al_list(al_sym("var"), al_head(sb))),
+    fail,
+    src,
+    al_tail(sb)
+  );
+  const auto dp0 = xa_air_h2l_emit_fresh(
+    "i64",
+    "l.add",
+    al_list(al_list(al_sym("var"), al_head(db)), al_list(al_sym("imm-i"), int64_t{11})),
+    s0
+  );
+  const auto dp = [&]() -> AlVal {
+    if (al_is_null(do_op)) {
+      return dp0;
+    } else {
+      return xa_air_h2l_emit_fresh(
+        "i64",
+        "l.add",
+        al_list(al_list(al_sym("var"), al_head(dp0)), do_op),
+        al_tail(dp0)
+      );
+    }
+  }();
+  const auto sp0 = xa_air_h2l_emit_fresh(
+    "i64",
+    "l.add",
+    al_list(al_list(al_sym("var"), al_head(sb)), al_list(al_sym("imm-i"), int64_t{11})),
+    al_tail(dp)
+  );
+  const auto sp = [&]() -> AlVal {
+    if (al_is_null(so_op)) {
+      return sp0;
+    } else {
+      return xa_air_h2l_emit_fresh(
+        "i64",
+        "l.add",
+        al_list(al_list(al_sym("var"), al_head(sp0)), so_op),
+        al_tail(sp0)
+      );
+    }
+  }();
+  const auto s1 = xa_air_h2l_emit_inst(
+    xa_air_mk_inst(
+      nullptr,
+      "call.rt",
+      al_list(
+        al_list(al_sym("imm-sym"), "rt_w1f_u8_copy_fast"),
+        al_list(al_sym("var"), al_head(dp)),
+        al_list(al_sym("var"), al_head(sp)),
+        cnt_op
+      ),
+      nullptr,
+      src,
+      nullptr
+    ),
+    al_tail(sp)
+  );
+  return xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, al_list(xa_air_v_op_arg1(dv)), src), s1);
+}
+
+/// Branch straight to `jblk` with `dv` when runtime `cnt-op == 0`, opening the non-zero continuation block.
+// local
+[[nodiscard]] AlVal xa_air_h2l_u8copy_nz(auto dv, auto cnt_op, auto jblk, auto src, auto st) {
+  const auto nz = xa_air_h2l_fresh_blk(st);
+  const auto zr = xa_air_h2l_emit_fresh(
+    "b1",
+    "l.eq",
+    al_list(cnt_op, al_list(al_sym("imm-i"), int64_t{0})),
+    al_tail(nz)
+  );
+  return xa_air_h2l_open_blk(
+    al_head(nz),
+    nullptr,
+    nullptr,
+    xa_air_h2l_close_blk(
+      xa_air_h2l_br_term(
+        al_head(zr),
+        jblk,
+        al_list(xa_air_v_op_arg1(dv)),
+        al_head(nz),
+        nullptr,
+        src
+      ),
+      al_tail(zr)
+    )
+  );
+}
+
+/// Lower certified-affine `rt_fbip_u8_vec_copy` inline with PWF writable-flag threading, exact OOB/overlap fallback,
+/// and zero-check `rt_w1f_u8_copy_fast` leaf copy on proven disjoint in-bounds spans.
+[[nodiscard]] AlVal xa_air_h2l_word_emit_u8copy(auto args, auto kd, auto ks, auto kdoff, auto ksoff, auto kcnt, auto cdoff, auto csoff, auto ccnt, auto dst, auto st) {
+  const auto dv = al_nth(int64_t{1}, args);
+  const auto doff = al_nth(int64_t{2}, args);
+  const auto sv = al_nth(int64_t{3}, args);
+  const auto soff = al_nth(int64_t{4}, args);
+  const auto cnt = al_nth(int64_t{5}, args);
+  const auto src = xa_air_h2l_st_src(st);
+  const auto slow = xa_air_h2l_fresh_blk(st);
+  const auto fail = al_head(slow);
+  const auto join = xa_air_h2l_fresh_blk(al_tail(slow));
+  const auto jblk = al_head(join);
+  const auto sbm = xa_air_h2l_emit_fresh(
+    "i64",
+    "l.tc.load",
+    al_list(al_list(al_sym("imm-type"), "i64"), al_list(al_sym("imm-sym"), "sandbox")),
+    al_tail(join)
+  );
+  const auto s0 = xa_air_h2l_guard(
+    "l.ne",
+    al_list(al_list(al_sym("var"), al_head(sbm)), al_list(al_sym("imm-i"), int64_t{2})),
+    fail,
+    src,
+    al_tail(sbm)
+  );
+  const auto s1 = al_if(al_truthy(kd), [&]() { return s0; }, [&]() { return xa_air_h2l_emit_subtag_guard(dv, int64_t{248}, fail, src, s0); });
+  const auto s2 = xa_air_h2l_word_owner_guard(dv, fail, src, s1);
+  const auto s3 = al_if(al_truthy(ks), [&]() { return s2; }, [&]() { return xa_air_h2l_emit_subtag_guard(sv, int64_t{248}, fail, src, s2); });
+  const auto cr = [&]() -> AlVal {
+    if (!al_is_null(ccnt)) {
+      return al_cons(al_list(al_sym("imm-i"), ccnt), s3);
+    } else {
+      const auto cw = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.val.bits",
+        al_list(cnt),
+        al_if(al_truthy(kcnt), [&]() { return s3; }, [&]() { return xa_air_h2l_emit_fix_guard(cnt, fail, src, s3); })
+      );
+      const auto uc = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.sar",
+        al_list(al_list(al_sym("var"), al_head(cw)), al_list(al_sym("imm-i"), int64_t{3})),
+        al_tail(cw)
+      );
+      return al_cons(al_list(al_sym("var"), al_head(uc)), al_tail(uc));
+    }
+  }();
+  const auto cnt_op = al_head(cr);
+  const auto z0_p = (al_equal(cdoff, int64_t{0}) && al_equal(csoff, int64_t{0}));
+  const auto s6 = [&]() -> AlVal {
+    if (al_truthy(z0_p) && al_equal(ccnt, int64_t{0})) {
+      return xa_air_h2l_close_blk(
+        xa_air_h2l_jump_term(jblk, al_list(xa_air_v_op_arg1(dv)), src),
+        al_tail(cr)
+      );
+    } else if (al_truthy(z0_p)) {
+      const auto s4 = al_if((!al_is_null(ccnt)), [&]() { return al_tail(cr); }, [&]() { return xa_air_h2l_u8copy_nz(dv, cnt_op, jblk, src, al_tail(cr)); });
+      const auto cm1 = [&]() -> AlVal {
+        if (!al_is_null(ccnt)) {
+          return al_cons(al_list(al_sym("imm-i"), al_fx_sub(ccnt, int64_t{1})), s4);
+        } else {
+          const auto r = xa_air_h2l_emit_fresh(
+            "i64",
+            "l.sub",
+            al_list(cnt_op, al_list(al_sym("imm-i"), int64_t{1})),
+            s4
+          );
+          return al_cons(al_list(al_sym("var"), al_head(r)), al_tail(r));
+        }
+      }();
+      const auto dl = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.load",
+        al_list(al_list(al_sym("imm-type"), "i64"), dv, al_list(al_sym("imm-i"), int64_t{3})),
+        al_tail(cm1)
+      );
+      const auto sl = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.load",
+        al_list(al_list(al_sym("imm-type"), "i64"), sv, al_list(al_sym("imm-i"), int64_t{3})),
+        xa_air_h2l_guard(
+          "l.ult",
+          al_list(al_head(cm1), al_list(al_sym("var"), al_head(dl))),
+          fail,
+          src,
+          al_tail(dl)
+        )
+      );
+      return xa_air_h2l_u8copy_fast(
+        dv,
+        sv,
+        nullptr,
+        nullptr,
+        cnt_op,
+        fail,
+        jblk,
+        src,
+        xa_air_h2l_guard(
+          "l.ult",
+          al_list(al_head(cm1), al_list(al_sym("var"), al_head(sl))),
+          fail,
+          src,
+          al_tail(sl)
+        )
+      );
+    } else {
+      const auto db = xa_air_h2l_u8copy_bound(dv, doff, kdoff, cdoff, cnt_op, fail, src, al_tail(cr));
+      const auto sb = xa_air_h2l_u8copy_bound(sv, soff, ksoff, csoff, cnt_op, fail, src, al_tail(db));
+      if (al_equal(ccnt, int64_t{0})) {
+        return xa_air_h2l_close_blk(
+          xa_air_h2l_jump_term(jblk, al_list(xa_air_v_op_arg1(dv)), src),
+          al_tail(sb)
+        );
+      } else if (!al_is_null(ccnt)) {
+        return xa_air_h2l_u8copy_fast(
+          dv,
+          sv,
+          al_head(db),
+          al_head(sb),
+          cnt_op,
+          fail,
+          jblk,
+          src,
+          al_tail(sb)
+        );
+      } else {
+        return xa_air_h2l_u8copy_fast(
+          dv,
+          sv,
+          al_head(db),
+          al_head(sb),
+          cnt_op,
+          fail,
+          jblk,
+          src,
+          xa_air_h2l_u8copy_nz(dv, cnt_op, jblk, src, al_tail(sb))
+        );
+      }
+    }
+  }();
+  const auto ret = xa_air_h2l_emit_fresh(
+    "val",
+    "call.rt",
+    args,
+    xa_air_h2l_open_blk(fail, nullptr, al_list("cold"), s6)
+  );
+  return xa_air_h2l_open_blk(
+    jblk,
+    al_list(al_list(dst, "val", nullptr)),
+    nullptr,
+    xa_air_h2l_close_blk(
+      xa_air_h2l_jump_term(jblk, al_list(al_head(ret)), src),
+      al_tail(ret)
+    )
+  );
+}
+
+/// True when every operand in `xs` has AIR type `"val"` in `valtbl`.
+// local
+[[nodiscard]] AlVal xa_air_h2l_all_val_p(auto xs, auto valtbl) {
+  if (al_is_null(xs)) {
+    return true;
+  } else if (al_equal(xa_air_v_op_type(al_head(xs), valtbl), "val")) {
+    return xa_air_h2l_all_val_p(al_tail(xs), valtbl);
+  } else {
+    return nullptr;
+  }
+}
+
+/// True when `call.rt cname` is an inlinable certified-affine u8-vec mutator (`u8-vec-set-u*` or `u8-vec-copy`).
+[[nodiscard]] AlVal xa_air_h2l_word_u8mut_p(auto cname, auto args, auto valtbl, auto dst, auto st) {
+  return al_and(
+    (!al_truthy(xa_air_h2l_st_sz_p(st))),
+    [&]() -> AlVal {
+      return al_and(
+        (!al_is_null(dst)),
+        [&]() -> AlVal {
+          return al_and(
+            al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, args)), al_sym("var")),
+            [&]() -> AlVal {
+              return al_and(
+                xa_air_h2l_all_val_p(al_tail(args), valtbl),
+                [&]() -> AlVal {
+                  return (((xa_word_u8set_width(cname) > int64_t{0}) && (xa_list_len(args) == int64_t{4})) ||
+                    (al_equal(cname, "rt_fbip_u8_vec_copy") &&
+                      (xa_list_len(args) == int64_t{6}) &&
+                      al_eq(xa_air_v_op_tag(al_nth(int64_t{3}, args)), al_sym("var"))));
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
+}
+
+/// Extract a non-negative constant fixnum index `<= 268435450` from AIR operand `op`, or nil.
+// local
+[[nodiscard]] AlVal xa_air_h2l_u8_cidx(auto op, auto valtbl, auto blocks) {
+  return xa_air_h2l_const_nonneg_idx(
+    op,
+    nullptr,
+    xa_air_h2l_const_fixnum(op, valtbl, blocks),
+    int64_t{268435450}
+  );
+}
+
+/// Dispatch certified-affine `u8-vec-set-u*` and `u8-vec-copy` inline AIR-L lowering.
+[[nodiscard]] AlVal xa_air_h2l_word_emit_u8mut(auto cname, auto args, auto orig_args, auto ak1, auto ak2, auto kmap, auto valtbl, auto blocks, auto dst, auto st) {
+  const auto w = xa_word_u8set_width(cname);
+  if (w > int64_t{0}) {
+    const auto ck = xa_air_h2l_u8_cidx(al_nth(int64_t{2}, args), valtbl, blocks);
+    return xa_air_h2l_word_emit_u8set(
+      w,
+      args,
+      xa_air_h2l_arg_kind_p(int64_t{1}, ak1, orig_args, args, kmap, "u8-vec"),
+      al_or(
+        (!al_is_null(ck)),
+        [&]() -> AlVal {
+          return xa_air_h2l_arg_fix_p(int64_t{2}, ak2, orig_args, args, kmap, valtbl, blocks);
+        }
+      ),
+      xa_air_h2l_arg_fix_p(int64_t{3}, nullptr, orig_args, args, kmap, valtbl, blocks),
+      ck,
+      dst,
+      st
+    );
+  } else {
+    const auto cdo = xa_air_h2l_u8_cidx(al_nth(int64_t{2}, args), valtbl, blocks);
+    const auto cso = xa_air_h2l_u8_cidx(al_nth(int64_t{4}, args), valtbl, blocks);
+    const auto ccn = xa_air_h2l_u8_cidx(al_nth(int64_t{5}, args), valtbl, blocks);
+    return xa_air_h2l_word_emit_u8copy(
+      args,
+      xa_air_h2l_arg_kind_p(int64_t{1}, ak1, orig_args, args, kmap, "u8-vec"),
+      xa_air_h2l_arg_kind_p(int64_t{3}, nullptr, orig_args, args, kmap, "u8-vec"),
+      al_or(
+        (!al_is_null(cdo)),
+        [&]() -> AlVal {
+          return xa_air_h2l_arg_fix_p(int64_t{2}, ak2, orig_args, args, kmap, valtbl, blocks);
+        }
+      ),
+      al_or(
+        (!al_is_null(cso)),
+        [&]() -> AlVal {
+          return xa_air_h2l_arg_fix_p(int64_t{4}, nullptr, orig_args, args, kmap, valtbl, blocks);
+        }
+      ),
+      al_or(
+        (!al_is_null(ccn)),
+        [&]() -> AlVal {
+          return xa_air_h2l_arg_fix_p(int64_t{5}, nullptr, orig_args, args, kmap, valtbl, blocks);
+        }
+      ),
+      cdo,
+      cso,
+      ccn,
+      dst,
+      st
+    );
+  }
+}
+
+/// True when parameter guard list `gs` carries at least one packed-vector guard and at least three non-nil guards total.
+[[nodiscard]] AlVal xa_air_l_dual_tvec_p(auto gs, auto n, auto has_v) {
+  if (!al_is_pair(gs)) {
+    return al_and(has_v, [&]() -> AlVal { return (n >= int64_t{3}); });
+  } else {
+    return xa_air_l_dual_tvec_p(
+      al_tail(gs),
+      al_if(al_is_null(al_head(gs)), [&]() { return n; }, [&]() { return al_fx_add(n, int64_t{1}); }),
+      al_or(
+        has_v,
+        [&]() -> AlVal {
+          return al_and(
+            al_is_str(al_head(gs)),
+            [&]() -> AlVal {
+              return xa_set_has(al_head(gs), " i64-vec u8-vec f64-vec i32-vec f32-vec ");
+            }
+          );
+        }
+      )
+    );
+  }
+}
+
+/// Map each definition name in `defs` to its parameter guard list `(nth 6 d)` for dual-entry proof filtering.
+[[nodiscard]] AlVal xa_air_l_dual_guards_map(auto defs, auto acc) {
+  if (al_is_null(defs)) {
+    return acc;
+  } else {
+    return xa_air_l_dual_guards_map(
+      al_tail(defs),
+      al_if(al_is_str(al_nth(int64_t{0}, al_head(defs))), [&]() { return xa_sb_put(al_nth(int64_t{0}, al_head(defs)), al_nth(int64_t{6}, al_head(defs)), acc); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// True when AST worklist `stk` contains a direct call to `nm` (self-recursive loops keep their single checked entry).
+[[nodiscard]] AlVal xa_air_l_dual_self_rec_p(auto nm, auto stk) {
+  if (al_is_null(stk)) {
+    return nullptr;
+  } else if (!al_is_pair(al_head(stk))) {
+    return xa_air_l_dual_self_rec_p(nm, al_tail(stk));
+  } else if (al_is_sym(al_head(al_head(stk))) && al_equal(al_str(al_head(al_head(stk))), nm)) {
+    return true;
+  } else {
+    return xa_air_l_dual_self_rec_p(nm, xa_append_fast(al_head(stk), al_tail(stk)));
+  }
+}
+
+/// True when closed-world proof list `pf` proves at least two non-nil parameter guards in `gs` across all direct calls.
+[[nodiscard]] AlVal xa_air_l_dual_nproven_p(auto gs, auto pf, auto n) {
+  if (n >= int64_t{2}) {
+    return true;
+  } else if ((!al_is_pair(gs)) || (!al_is_pair(pf))) {
+    return nullptr;
+  } else {
+    return xa_air_l_dual_nproven_p(
+      al_tail(gs),
+      al_tail(pf),
+      al_if(((!al_is_null(al_head(gs))) && al_truthy(al_head(pf))), [&]() { return al_fx_add(n, int64_t{1}); }, [&]() { return n; })
+    );
+  }
 }
 
 /// Closed-world result kind of runtime label `rtn`: AIR-H proven fact, else `"int"` for exact-int u64/word ops.

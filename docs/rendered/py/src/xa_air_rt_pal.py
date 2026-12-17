@@ -4026,11 +4026,30 @@ def xa_air_rt_pal_vdso_clock():
                     sym("$x9"),
                     [sym("fn"), [sym("call"), "rt_pal_vdso_lookup", [sym("call"), "rt_pal_vdso_ehdr"]]],
                     [
-                        sym("store-rel"),
-                        sym("i64"),
-                        [sym("i64->ptr"), sym("entry")],
-                        0,
-                        [sym("$x13"), sym("fn"), -2, sym("fn")]
+                        sym("let"),
+                        [[sym("pub"), sym("i64"), [sym("$x13"), sym("fn"), -2, sym("fn")]]],
+                        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("entry")], 0, sym("pub")],
+                        [
+                            sym("impl"),
+                            [
+                                sym("static"),
+                                [
+                                    sym("impl"),
+                                    [
+                                        sym("x86-64"),
+                                        [
+                                            sym("store-rel"),
+                                            sym("i64"),
+                                            [sym("i64->ptr"), [sym("sym-addr"), "rt_vdso_clock_fn"]],
+                                            0,
+                                            sym("pub")
+                                        ]
+                                    ],
+                                    [sym("portable"), [sym("progn")]]
+                                ]
+                            ],
+                            [sym("portable"), [sym("progn")]]
+                        ]
                     ],
                     [sym("ret"), sym("fn")]
                 ]
@@ -4097,7 +4116,7 @@ def xa_air_rt_pal_vdso_clock():
                                             [
                                                 sym("val->i64"),
                                                 [
-                                                    sym("call-clo"),
+                                                    sym("call-clo-raw"),
                                                     [sym("i64->val"), [sym("or"), sym("clo"), 4]],
                                                     [sym("i64->val"), sym("clk")],
                                                     [sym("i64->val"), sym("ts_i")]
@@ -4122,7 +4141,12 @@ def xa_air_rt_pal_vdso_clock():
             None,
             sym("->"),
             [sym("val")],
-            [sym("call-void"), "rt_w1s_chk_cap", 1],
+            [sym("attrs"), sym("noguard"), sym("sv-nomv")],
+            [
+                sym("if"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                [sym("call-void"), "rt_w1s_chk_cap", 1]
+            ],
             [
                 sym("let"),
                 [[sym("tot"), sym("i64"), 0]],
@@ -4142,6 +4166,14 @@ def xa_air_rt_pal_vdso_clock():
                             [
                                 sym("$x9"),
                                 [sym("sec"), [sym("$x6"), sym("ts-i"), 0], sym("ns"), [sym("$x6"), sym("ts-i"), 8]],
+                                [
+                                    sym("if"),
+                                    [sym("and"), [sym("u<"), sym("sec"), 1152921504], [sym("u<"), sym("ns"), 1000000000]],
+                                    [
+                                        sym("ret"),
+                                        [sym("fix-word"), [sym("shl"), [sym("+"), [sym("*"), sym("sec"), 1000000000], sym("ns")], 3]]
+                                    ]
+                                ],
                                 [
                                     sym("if"),
                                     [

@@ -1480,12 +1480,20 @@ def xa_obj_x64_tramps_shaken(tc_r15_p, android_p, win64_p, ffi_p, uses_jit_p, gc
             al_truthy(xa_sb_has_p("rt_x64_detect_avx512vl_dq", ref_m)))
         else t2b
     )
+    t2c1 = (
+        xa_rt_x64_u8_copy_avx512_onto(t2c0)
+        if (al_truthy(uses_jit_p) or
+            al_truthy(xa_sb_has_p("rt_x64_u8_copy_avx512", ref_m)) or
+            al_truthy(xa_sb_has_p("rt_x64_u8_copy_fast", ref_m)) or
+            al_truthy(xa_sb_has_p("rt_w1f_u8_copy_fast", ref_m)))
+        else t2c0
+    )
     t2c = (
-        xa_rt_x64_detect_sse41_onto(t2c0)
+        xa_rt_x64_detect_sse41_onto(t2c1)
         if (al_truthy(uses_jit_p) or
             al_truthy(xa_sb_has_p("rt_x64_detect_sse41", ref_m)) or
             al_truthy(xa_sb_has_p("rt_x64_detect_sha_ni", ref_m)))
-        else t2c0
+        else t2c1
     )
     t3 = (
         xa_air_m4b_tramp_shani_only_ir(t2c)

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 86 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 87 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1824,6 +1824,35 @@ pub fn xa_be_x64_args_all_gpr_p(args: Val, valtbl: Val) -> Val {
     }
 }
 
+/// Lower privileged `call.clo` with `raw-direct` attr: bypass tag/arity checks and rt_call_clo slow stub (vDSO fast path).
+pub fn xa_be_x64_emit_call_clo_raw(dsts: Val, args: Val, loc_map: Val, vmap: Val, fr: Val, valtbl: Val, data_map: Val, st: Val) -> Val {
+    let op_clo = head(args);
+    let cargs = tail(args);
+    if ((xa_list_len(cargs) <= 6) &&
+        (xa_list_len(dsts) <= 1) &&
+        al_truthy(&(xa_be_x64_args_all_gpr_p(cargs, valtbl)))) {
+        let var_p = al_eq(xa_air_v_op_tag(op_clo), sym("var"));
+        let cp = if al_truthy(&(var_p)) {
+            vec![cons("r10", loc_map.get(xa_air_ra_vmap_get(vmap, xa_air_v_op_arg1(op_clo))))]
+        } else {
+            None
+        };
+        let s2 = xa_be_x64_emit_fixed_args_setup(cargs, cp, valtbl, loc_map, vmap, fr, data_map, st);
+        let s3 = if al_truthy(&(var_p)) {
+            s2
+        } else {
+            xa_be_x64_load_op_gpr(op_clo, 10, loc_map, vmap, fr, None, data_map, s2)
+        };
+        xa_be_x64_emit_recv_results(dsts, loc_map, vmap, fr, {
+            let __th_1 = s3;
+            let __th_2 = xa_be_x64_emit(vec![2, 11, 10, 4], __th_1);
+            xa_be_x64_emit(vec![59, 11], __th_2)
+        })
+    } else {
+        panic!("{}", "xa-be-x64: raw-direct call.clo requires <=6 GPR args and <=1 result");
+    }
+}
+
 /// Lower call.clo / h.mv.call: inline tag-4 + arity check with direct indirect call for <=6 GPR args,
 /// falling back to GC-staged argv + rt_call_clo for variadic, mismatched, or multi-value calls.
 pub fn xa_be_x64_emit_call_clo(dsts: Val, args: Val, loc_map: Val, vmap: Val, fr: Val, valtbl: Val, data_map: Val, st: Val) -> Val {
@@ -1900,8 +1929,7 @@ pub fn xa_be_x64_emit_call_clo(dsts: Val, args: Val, loc_map: Val, vmap: Val, fr
 }
 
 /// Nursery-window half of the inline TC-window probes: `ro >=u gs:[16]` (nursery-start) and `ro >=u gs:[65488]`
-/// (arena-base) else jump to `lmiss`, then `cmp ro, r13` (the pinned nursery end) taking `j<last-cc> last-lbl`. Reads
-/// only clean TC slots and clobbers r10 and RFLAGS.
+/// (arena-base) else jump to `lmiss`, then `cmp ro, r13` (pinned nursery end) taking `j<last-cc> last-lbl`.
 // local
 fn xa_be_x64_emit_nursery_win(ro: Val, lmiss: Val, last_cc: Val, last_lbl: Val, st: Val) -> Val {
     let __th_1 = st;
@@ -2054,7 +2082,10 @@ pub fn xa_be_x64_emit_call_rt(dsts: Val, args: Val, loc_map: Val, vmap: Val, fr:
         let st1 = {
             let __th_1 = st0;
             let __th_2 = xa_be_x64_emit_fixed_args_setup(cargs, None, valtbl, loc_map, vmap, fr, data_map, __th_1);
-            xa_be_x64_emit(vec![9, rt_name], __th_2)
+            xa_be_x64_emit(
+                vec![9, (if (rt_name == "rt_w1f_u8_copy_fast") { "rt_x64_u8_copy_fast" } else { rt_name })],
+                __th_2
+            )
         };
         xa_be_x64_emit_recv_results(dsts, loc_map, vmap, fr, st1)
     }

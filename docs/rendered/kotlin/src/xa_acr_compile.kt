@@ -2055,7 +2055,11 @@ private fun xaAcrCStage2Rt(uRefs: Any?, cmod0b: Any?, bcloRefs0: Any?): Any? {
     val rtRforms = nth(1L, raw)
     val rtFnLblMap = nth(3L, raw)
     val cliMainP = xaAirM4bMainExportP(cmod0b)
-    val tramp = xaAcrCGcRunGateX64(xaAirM4bTrampolineIrOpts(cliMainP), null, null)
+    val tramp = xaAcrCGcRunGateX64(
+        xaAirM4bTrampolineIrMask((if (cliMainP != null) 15359L else 15358L) or (xaAirM4bTrampMaskFromKept(cliMainP, nth(4L, raw), uRefs, bcloRefs0) and 32768L)),
+        null,
+        null
+    )
     val sst1a = xaStreamAddIr(tramp, 4194304L, xaStreamNew(xaElfCodeOff(), null))
     val stubs = xaAirM4bNonjitStubsIr(nth(4L, raw))
     val sst1 = if (stubs == null) sst1a else xaStreamAddIr(stubs, 4194304L, sst1a)
@@ -3582,12 +3586,21 @@ private fun xaAcrX64ShaniTrampIr(t2: Any?, rtMod: Any?, optFns: Any?, userLfuncs
             t2b
         }
     }
+    val t2c1 = run {
+        if ((xaAirRtInListP("rt_x64_u8_copy_avx512", refs)) != null ||
+            (xaAirRtInListP("rt_x64_u8_copy_fast", refs)) != null ||
+            (xaAirRtInListP("rt_w1f_u8_copy_fast", refs)) != null) {
+            xaRtX64U8CopyAvx512Onto(t2c0)
+        } else {
+            t2c0
+        }
+    }
     val t2c = run {
         if ((xaAirRtInListP("rt_x64_detect_sse41", refs)) != null ||
             (xaAirRtInListP("rt_x64_detect_sha_ni", refs)) != null) {
-            xaRtX64DetectSse41Onto(t2c0)
+            xaRtX64DetectSse41Onto(t2c1)
         } else {
-            t2c0
+            t2c1
         }
     }
     if ((xaAirRtInListP("rt_sha256_blocks_shani", refs)) != null ||

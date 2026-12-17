@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 265 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 266 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -200,7 +200,8 @@ func xaAirPwfRtKind(rtn any) any {
 	} else if (alEqual(rtn, "rt_fbip_u8_vec_set") ||
 		alEqual(rtn, "rt_fbip_u8_vec_set_u16") ||
 		alEqual(rtn, "rt_fbip_u8_vec_set_u32") ||
-		alEqual(rtn, "rt_fbip_u8_vec_set_u56")) {
+		alEqual(rtn, "rt_fbip_u8_vec_set_u56") ||
+		alEqual(rtn, "rt_fbip_u8_vec_copy")) {
 		return alSym("u8")
 	} else if alTruthy(stringEqAt(rtn, 0, "rt_fbip_strbuf_push_")) {
 		return alSym("strbuf")
@@ -299,13 +300,18 @@ func xaAirPwfSafeInstP(ins any) any {
 						},
 					),
 					func() any {
-						return alAnd(
-							(na == 3),
+						return alOr(
+							alAnd(
+								(na == 3),
+								func() any {
+									return xaSetHas(
+										rtn,
+										" rt_b_i32_vec_ref rt_b_u8_vec_ref rt_b_char_code_at rt_b_u8_vec_u16_at rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u16be_at rt_b_bytes_u32be_at ",
+									)
+								},
+							),
 							func() any {
-								return xaSetHas(
-									rtn,
-									" rt_b_i32_vec_ref rt_b_u8_vec_ref rt_b_char_code_at rt_b_u8_vec_u16_at rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u16be_at rt_b_bytes_u32be_at ",
-								)
+								return ((na == 4) && alEqual(rtn, "rt_w1f_u8_copy_fast"))
 							},
 						)
 					},
@@ -6174,9 +6180,42 @@ func xaAirR8Pure2f64ldxP(blks []any, b int64, nb int64, i int64, cnt int64, msk 
 	}
 }
 
+// Fast linear scan for `call.rt rt_b_i64_vec_ref` so fused M4b `-O2` only invokes `xa-air-r2u64-trap-fold-fn` when needed.
+// local
+func xaAirM4bHasIvrefP(blks any, b int64, nb int64, i int64) any {
+	if (b >= nb) {
+		return nil
+	} else {
+		insts := xaAirBlkInsts(alVecRef(blks, b))
+		n := alLen(insts)
+		if (i >= n) {
+			return xaAirM4bHasIvrefP(blks, alWrap((b + 1)), nb, 0)
+		} else {
+			ins := alVecRef(insts, i)
+			if (alEqual(xaAirPwfOp(ins), "call.rt") &&
+				alEqual(xaAirVCalleeName(xaAirInstArgs(ins)), "rt_b_i64_vec_ref")) {
+				return true
+			} else {
+				return xaAirM4bHasIvrefP(blks, b, nb, alWrap((i + 1)))
+			}
+		}
+	}
+}
+
 // Targeted post-L-opt unswitch + unroll + win-guard + memfwd + SLP2 + mixed-width memfwd (and pure strided-dot BCE) for fused M4b `-O2`.
 func xaAirM4bFusedR2F64Fn(fn0 any, lpres any) any {
-	fn := fn0
+	blks0 := xaAirFnBlocks(fn0)
+	nb0 := func() any { if vecp(blks0) { return alLen(blks0) }; return 0 }()
+	fn := func() any {
+		if ((nb0 > 0) &&
+			alTruthy(xaAirOptLoopEnabledP(fn0)) &&
+			(!(alTruthy(xaAirVHasAttrP(xaAirFnAttrs(fn0), "opt-size")))) &&
+			alTruthy(xaAirM4bHasIvrefP(blks0, 0, nb0, 0))) {
+			return xaAirR2u64TrapFoldFn(fn0)
+		} else {
+			return fn0
+		}
+	}()
 	as := xaAirFnAttrs(fn)
 	blks := xaAirFnBlocks(fn)
 	nb := func() any { if vecp(blks) { return alLen(blks) }; return 0 }()

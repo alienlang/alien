@@ -637,14 +637,20 @@ def xav_amir_rt_core_allow_p(lbl: str) -> bool:
                             al_equal(lbl, "rt_w1d_hash_seed") or
                             (
                                 al_equal(lbl, "rt_w1d_u64_to_val") or
-                                (al_equal(lbl, "rt_w1d_i64_to_val") or al_equal(lbl, "rt_w1d_val_to_low_u64"))
+                                (
+                                    al_equal(lbl, "rt_w1d_i64_to_val") or
+                                    (al_equal(lbl, "rt_w1d_val_to_low_u64") or al_equal(lbl, "rt_w1f_u8_copy_fast"))
+                                )
                             )
                         )
                     )
                 )
             )
         elif al_equal(__xar_case_k, 120):
-            return al_equal(lbl, "rt_x64_wr_slow")
+            return (
+                al_equal(lbl, "rt_x64_wr_slow") or
+                (al_equal(lbl, "rt_x64_u8_copy_fast") or al_equal(lbl, "rt_x64_sys_time_ns"))
+            )
         else:
             return None
 
@@ -2406,6 +2412,7 @@ def xav_amir_rt_arity(tgt: str) -> int:
         al_equal(tgt, "rt_freeze_const_globals") or
         al_equal(tgt, "rt_gc_entry") or
         al_equal(tgt, "rt_x64_wr_slow") or
+        al_equal(tgt, "rt_x64_sys_time_ns") or
         al_equal(tgt, "rt_prim_oob") or
         al_equal(tgt, "rt_prim_oob_val") or
         al_equal(tgt, "rt_fma_soft_f64") or
@@ -2480,7 +2487,9 @@ def xav_amir_rt_arity(tgt: str) -> int:
         al_equal(tgt, "rt_str_range_to_sym") or
         al_equal(tgt, "rt_crc32c_hw") or
         al_equal(tgt, "rt_sha256_blocks_shani") or
-        al_equal(tgt, "rt_sha1_blocks_shani")):
+        al_equal(tgt, "rt_sha1_blocks_shani") or
+        al_equal(tgt, "rt_w1f_u8_copy_fast") or
+        al_equal(tgt, "rt_x64_u8_copy_fast")):
         return 3
     elif (al_equal(tgt, "rt_map_get_str_range") or
         al_equal(tgt, "rt_str_range_eq") or

@@ -1410,121 +1410,133 @@ pub fn xav_rt_i64_unbox_p(tgt: Val) -> Val {
                         if (tgt == "rt_w1d_vec_writable") {
                             true
                         } else {
-                            if (tgt == "rt_w1d_hash_seed") {
+                            if (tgt == "rt_w1f_u8_copy_fast") {
                                 true
                             } else {
-                                if (tgt == "rt_b_i64_bit_raw") {
+                                if (tgt == "rt_x64_u8_copy_fast") {
                                     true
                                 } else {
-                                    if (tgt == "rt_cmp") {
+                                    if (tgt == "rt_x64_u8_copy_avx512") {
                                         true
                                     } else {
-                                        if (tgt == "rt_cmp_i") {
+                                        if (tgt == "rt_w1d_hash_seed") {
                                             true
                                         } else {
-                                            if (tgt == "rt_equal_bool") {
+                                            if (tgt == "rt_b_i64_bit_raw") {
                                                 true
                                             } else {
-                                                if (tgt == "rt_f32_to_f16") {
+                                                if (tgt == "rt_cmp") {
                                                     true
                                                 } else {
-                                                    if (tgt == "rt_f64_unbox") {
+                                                    if (tgt == "rt_cmp_i") {
                                                         true
                                                     } else {
-                                                        if (tgt == "rt_f64_from_i64_u") {
+                                                        if (tgt == "rt_equal_bool") {
                                                             true
                                                         } else {
-                                                            if (tgt == "rt_f64_both") {
+                                                            if (tgt == "rt_f32_to_f16") {
                                                                 true
                                                             } else {
-                                                                if (tgt == "rt_f16_to_f32") {
+                                                                if (tgt == "rt_f64_unbox") {
                                                                     true
                                                                 } else {
-                                                                    if (tgt == "rt_b_f64_vec_sum_u") {
+                                                                    if (tgt == "rt_f64_from_i64_u") {
                                                                         true
                                                                     } else {
-                                                                        if (tgt == "rt_b_f64_vec_dot_u") {
+                                                                        if (tgt == "rt_f64_both") {
                                                                             true
                                                                         } else {
-                                                                            if (tgt == "rt_ext_bytes_f32_dot_at_u") {
+                                                                            if (tgt == "rt_f16_to_f32") {
                                                                                 true
                                                                             } else {
-                                                                                if (tgt == "rt_ext_bytes_f32_l2_at_u") {
+                                                                                if (tgt == "rt_b_f64_vec_sum_u") {
                                                                                     true
                                                                                 } else {
-                                                                                    if (tgt == "rt_fma_soft_f64") {
+                                                                                    if (tgt == "rt_b_f64_vec_dot_u") {
                                                                                         true
                                                                                     } else {
-                                                                                        if (tgt == "rt_fma_soft_f32") {
+                                                                                        if (tgt == "rt_ext_bytes_f32_dot_at_u") {
                                                                                             true
                                                                                         } else {
-                                                                                            if (tgt == "rt_fmsub_soft_f64") {
+                                                                                            if (tgt == "rt_ext_bytes_f32_l2_at_u") {
                                                                                                 true
                                                                                             } else {
-                                                                                                if (tgt == "rt_fmsub_soft_f32") {
+                                                                                                if (tgt == "rt_fma_soft_f64") {
                                                                                                     true
                                                                                                 } else {
-                                                                                                    if (tgt == "rt_soft_f64_floor") {
+                                                                                                    if (tgt == "rt_fma_soft_f32") {
                                                                                                         true
                                                                                                     } else {
-                                                                                                        if (tgt == "rt_soft_f64_ceil") {
+                                                                                                        if (tgt == "rt_fmsub_soft_f64") {
                                                                                                             true
                                                                                                         } else {
-                                                                                                            if (tgt == "rt_soft_f64_trunc") {
+                                                                                                            if (tgt == "rt_fmsub_soft_f32") {
                                                                                                                 true
                                                                                                             } else {
-                                                                                                                if (tgt == "rt_soft_f64_round") {
+                                                                                                                if (tgt == "rt_soft_f64_floor") {
                                                                                                                     true
                                                                                                                 } else {
-                                                                                                                    if (tgt == "rt_rem_slot") {
+                                                                                                                    if (tgt == "rt_soft_f64_ceil") {
                                                                                                                         true
                                                                                                                     } else {
-                                                                                                                        if (tgt == "rt_arena_enter") {
+                                                                                                                        if (tgt == "rt_soft_f64_trunc") {
                                                                                                                             true
                                                                                                                         } else {
-                                                                                                                            if (tgt == "rt_arena_unwind_to") {
+                                                                                                                            if (tgt == "rt_soft_f64_round") {
                                                                                                                                 true
                                                                                                                             } else {
-                                                                                                                                if (tgt == "rt_arena_unwind_to_depth") {
+                                                                                                                                if (tgt == "rt_rem_slot") {
                                                                                                                                     true
                                                                                                                                 } else {
-                                                                                                                                    if (tgt == "rt_arena_exit_mv") {
+                                                                                                                                    if (tgt == "rt_arena_enter") {
                                                                                                                                         true
                                                                                                                                     } else {
-                                                                                                                                        if (tgt == "rt_sandbox_tick") {
+                                                                                                                                        if (tgt == "rt_arena_unwind_to") {
                                                                                                                                             true
                                                                                                                                         } else {
-                                                                                                                                            if (tgt == "rt_ffi_f64_dot_ptr_u") {
+                                                                                                                                            if (tgt == "rt_arena_unwind_to_depth") {
                                                                                                                                                 true
                                                                                                                                             } else {
-                                                                                                                                                if (tgt == "rt_ffi_read_f64_u") {
+                                                                                                                                                if (tgt == "rt_arena_exit_mv") {
                                                                                                                                                     true
                                                                                                                                                 } else {
-                                                                                                                                                    if (tgt == "rt_ffi_read_f32_u") {
+                                                                                                                                                    if (tgt == "rt_sandbox_tick") {
                                                                                                                                                         true
                                                                                                                                                     } else {
-                                                                                                                                                        if (tgt == "rt_ffi_cleanup_pop_one") {
+                                                                                                                                                        if (tgt == "rt_ffi_f64_dot_ptr_u") {
                                                                                                                                                             true
                                                                                                                                                         } else {
-                                                                                                                                                            if (tgt == "rt_ffi_cleanup_unwind") {
+                                                                                                                                                            if (tgt == "rt_ffi_read_f64_u") {
                                                                                                                                                                 true
                                                                                                                                                             } else {
-                                                                                                                                                                if (tgt == "rt_ffi_set_last_err") {
+                                                                                                                                                                if (tgt == "rt_ffi_read_f32_u") {
                                                                                                                                                                     true
                                                                                                                                                                 } else {
-                                                                                                                                                                    if (tgt == "rt_ffi_clear_last_err") {
+                                                                                                                                                                    if (tgt == "rt_ffi_cleanup_pop_one") {
                                                                                                                                                                         true
                                                                                                                                                                     } else {
-                                                                                                                                                                        if (tgt == "rt_ffi_set_last_err_val") {
+                                                                                                                                                                        if (tgt == "rt_ffi_cleanup_unwind") {
                                                                                                                                                                             true
                                                                                                                                                                         } else {
-                                                                                                                                                                            if (tgt == "rt_ffi_set_last_err_val_h") {
+                                                                                                                                                                            if (tgt == "rt_ffi_set_last_err") {
                                                                                                                                                                                 true
                                                                                                                                                                             } else {
-                                                                                                                                                                                al_or(
-                                                                                                                                                                                    (if stringp(tgt) { string_eq_at(tgt, 0, "rt_ffi_val_to_") } else { None }),
-                                                                                                                                                                                    || (xav_amir_vec_scratch_size(tgt) > 0)
-                                                                                                                                                                                )
+                                                                                                                                                                                if (tgt == "rt_ffi_clear_last_err") {
+                                                                                                                                                                                    true
+                                                                                                                                                                                } else {
+                                                                                                                                                                                    if (tgt == "rt_ffi_set_last_err_val") {
+                                                                                                                                                                                        true
+                                                                                                                                                                                    } else {
+                                                                                                                                                                                        if (tgt == "rt_ffi_set_last_err_val_h") {
+                                                                                                                                                                                            true
+                                                                                                                                                                                        } else {
+                                                                                                                                                                                            al_or(
+                                                                                                                                                                                                (if stringp(tgt) { string_eq_at(tgt, 0, "rt_ffi_val_to_") } else { None }),
+                                                                                                                                                                                                || (xav_amir_vec_scratch_size(tgt) > 0)
+                                                                                                                                                                                            )
+                                                                                                                                                                                        }
+                                                                                                                                                                                    }
+                                                                                                                                                                                }
                                                                                                                                                                             }
                                                                                                                                                                         }
                                                                                                                                                                     }
@@ -1700,6 +1712,9 @@ pub fn xav_rt_strict_noalloc_set() -> XaiStrSet {
         "rt_w1d_vec_writable",
         "rt_w1d_hash_seed",
         "rt_x64_wr_slow",
+        "rt_w1f_u8_copy_fast",
+        "rt_x64_u8_copy_fast",
+        "rt_x64_u8_copy_avx512",
         "rt_b_i32_vec_ref",
         "rt_b_u8_vec_ref",
         "rt_b_u8_vec_u16_at",

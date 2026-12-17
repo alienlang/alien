@@ -2912,7 +2912,12 @@ function xaAirVCheckInstTyping(inst, valtbl, blocks, dataMap, fnMap, privP, fnNa
   } else if ((al_equal(opstr, "l.tc.load") || al_equal(opstr, "l.tc.store"))) {
     return xaAirVCheckTcOp(opstr, xaAirInstArgs(inst), xaAirInstDsts(inst), valtbl, privP, fnName, blkName, xaAirInstSrc(inst), errs);
   } else if (al_truthy(xaAirVExtraTypingOpP(opstr))) {
-    if (al_truthy(xaAirVExtraTypingP(opstr, xaAirInstArgs(inst), xaAirInstDsts(inst), valtbl, dataMap, fnMap))) {
+    if ((al_truthy(xaAirVExtraTypingP(opstr, xaAirInstArgs(inst), xaAirInstDsts(inst), valtbl, dataMap, fnMap)) &&
+      ((!(al_equal(opstr, "call.clo"))) ||
+        (!(al_truthy(xaAirVHasAttrP(xaAirInstAttrs(inst), "raw-direct")))) ||
+        (al_truthy(privP) &&
+          (xaListLen(tail(xaAirInstArgs(inst))) <= 6n) &&
+          (xaListLen(xaAirInstDsts(inst)) <= 1n))))) {
       if (al_truthy(xaAirVAnyCallOpP(opstr))) {
         return xaAirVCheckInstTypingSys(inst, valtbl, blocks, dataMap, fnMap, privP, fnName, blkName, errs);
       } else {

@@ -960,6 +960,7 @@ def xav_a64_csp_rt_nogc_names() -> list[Any]:
         "rt_b_shm_ring_close",
         "rt_w1d_vec_writable",
         "rt_w1d_hash_seed",
+        "rt_w1f_u8_copy_fast",
         "rt_map_get_str_range",
         "rt_b_map_get_sym_raw",
         "rt_b_map_has_sym_raw",

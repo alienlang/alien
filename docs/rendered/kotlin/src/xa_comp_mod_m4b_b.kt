@@ -240,7 +240,19 @@ private fun xaAirM4bStage2RtPrepTbl(uRefs: Any?, cmod0b: Any?, usesJitP: Any?, b
     val rtFnLblMap = nth(3L, raw)
     val rtKept = if (usesJitP != null) null else nth(4L, raw)
     val cliMainP = (!(usesJitP != null) && xaAirM4bMainExportP(cmod0b) != null)
-    val trampIr = if (compactP != null && !(usesJitP != null)) xaAirM4bTrampolineIrMask(xaAirM4bTrampMaskFromKept(cliMainP, rtKept, uRefs, bcloRefs0) or (if (xaCmodO2P(cmod0b) != null) 8192L else 0L)) else xaAirM4bTrampolineIrOpts(cliMainP)
+    val trampIr = run {
+        when {
+            (compactP != null && !(usesJitP != null)) -> {
+                xaAirM4bTrampolineIrMask(xaAirM4bTrampMaskFromKept(cliMainP, rtKept, uRefs, bcloRefs0) or (if (xaCmodO2P(cmod0b) != null) 8192L else 0L))
+            }
+            usesJitP != null -> {
+                xaAirM4bTrampolineIrOpts(cliMainP)
+            }
+            else -> {
+                xaAirM4bTrampolineIrMask((if (cliMainP != null) 15359L else 15358L) or (xaAirM4bTrampMaskFromKept(cliMainP, rtKept, uRefs, bcloRefs0) and 49152L))
+            }
+        }
+    }
     val sst1a = xaStreamAddIr(
         trampIr,
         4194304L,

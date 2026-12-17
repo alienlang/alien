@@ -2089,12 +2089,14 @@ export function xaAirM4bTrampolineIrMask(mask: unknown): unknown {
     }
   })());
   const a9 = (al_truthy(crcP) ? xaRtCrc32cHwOnto(a8) : xaRtCrc32cDetectOnto(a8));
-  return reverse(a9);
+  const a10 = ((!((mask & 16384n) === 0n)) ? xaRtX64SysTimeNsOnto(a9) : a9);
+  const a11 = ((!((mask & 32768n) === 0n)) ? xaRtX64U8CopyAvx512Onto(a10) : a10);
+  return reverse(a11);
 }
 
 /** Assemble the startup path, leaving out the generic dispatcher only for a proven custom CLI export. */
 export function xaAirM4bTrampolineIrOpts(cliMainP: unknown): unknown {
-  return xaAirM4bTrampolineIrMask((al_truthy(cliMainP) ? 7167n : 7166n));
+  return xaAirM4bTrampolineIrMask((al_truthy(cliMainP) ? 64511n : 64510n));
 }
 
 /** General-purpose trampoline layout used by JIT hosts and by template/self-test tooling. */

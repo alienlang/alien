@@ -604,7 +604,11 @@ xa_air_l_dual_cand_p(D, Locals, Exports, FnSigs, Cmod, Tfn) ->
                                                 ((al_nth(2, D) =:= 1) andalso
                                                     (is_list(Rg) andalso Rg =/= []) andalso
                                                     al_null(al_cdr(Rg)) andalso
-                                                    (al_car(Rg) =:= "f64"))) of
+                                                    (al_car(Rg) =:= "f64")) orelse
+                                                (al_truthy(xa_cmod_o2_p(Cmod)) andalso
+                                                    (not al_truthy(xa_cmod_opt_size_p(Cmod))) andalso
+                                                    al_truthy(xa_air_l_dual_tvec_p(al_nth(6, D), 0, nil)) andalso
+                                                    (not al_truthy(xa_air_l_dual_self_rec_p(Nm, [al_nth(4, D)]))))) of
                                                 true ->
                                                     case al_truthy(xa_air_l_dual_names_p(al_nth(9, D), xa_list_len(al_nth(1, D)))) of
                                                         true ->
@@ -937,7 +941,7 @@ xa_air_w13b_mark_worker_sig(Sig, Kind) ->
         al_nth(2, Sig),
         al_nth(3, Sig),
         al_nth(4, Sig),
-        al_nth(5, Sig),
+        xa_air_l_nth_or_nil(Sig, 5),
         'w13b-worker',
         Kind
     ].
@@ -1070,7 +1074,17 @@ xa_air_l_dual_finish(Defs, Sqs, Sr, Dset, FnSigs, Cmod, Tfn) ->
         FnSigs
     ),
     Fs = xa_air_l_dual_demote_t2_tails(Defs, Fs0, xa_air_l_dual_t1_cap(Cmod)),
-    Duals = xa_air_l_dual_chosen(maps:keys(Live), Fs, #{}),
+    Duals = xa_air_l_dual_chosen(
+        maps:keys(Live),
+        Fs,
+        Ctx,
+        case (al_truthy(xa_cmod_o2_p(Cmod)) andalso (not al_truthy(xa_cmod_opt_size_p(Cmod)))) of
+            true -> xa_air_l_dual_guards_map(Defs, #{});
+            false -> nil
+        end,
+        Cmod,
+        #{}
+    ),
     Wctx = xa_air_l_dual_ctx(Ctx, xa_air_l_dual_filter(maps:keys(Eu), Duals, nil, #{}), #{}, #{}),
     Rdefs = xa_cwh_apply_defs(
         xa_air_l_cw_rewrite_defs(Defs, Wctx, al_cdr(Sr), Cmod, Tfn, nil),
@@ -1144,18 +1158,26 @@ xa_air_l_dual_tail_reach(Ks, Tm, Seen) ->
         end
     end.
 
-%% The names among `ks` that the representation table `fs` gives a raw parameter or return, as a set.
+%% The names among `ks` given a raw position in `fs`, or (under `-O2` non-`-Os`) >=2 proven guarded parameters in `ctx`.
 % local
-xa_air_l_dual_chosen(Ks, Fs, Acc) ->
+xa_air_l_dual_chosen(Ks, Fs, Ctx, Gmap, Cmod, Acc) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> Acc;
         false ->
+            Nm = al_car(Ks),
             xa_air_l_dual_chosen(
                 al_cdr(Ks),
                 Fs,
-                case al_null(xa_air_l_rcc_of(al_car(Ks), Fs)) of
-                    true -> Acc;
-                    false -> xa_sb_put(al_car(Ks), true, Acc)
+                Ctx,
+                Gmap,
+                Cmod,
+                case ((not al_null(xa_air_l_rcc_of(Nm, Fs))) orelse
+                    (al_truthy(xa_cmod_o2_p(Cmod)) andalso
+                        (not al_truthy(xa_cmod_opt_size_p(Cmod))) andalso
+                        (not (Gmap =:= nil orelse Gmap =:= [])) andalso
+                        al_truthy(xa_air_l_dual_nproven_p(xa_sb_get_val(Nm, Gmap), xa_sb_get_val(Nm, al_at(Ctx, 2)), 0)))) of
+                    true -> xa_sb_put(Nm, true, Acc);
+                    false -> Acc
                 end
             )
     end.

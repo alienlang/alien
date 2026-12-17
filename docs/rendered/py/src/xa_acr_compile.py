@@ -764,7 +764,7 @@ def xa_acr_c_stage2_rt(u_refs, cmod0b, bclo_refs0):
     rt_rforms = nth(1, raw)
     rt_fn_lbl_map = nth(3, raw)
     cli_main_p = xa_air_m4b_main_export_p(cmod0b)
-    tramp = xa_acr_c_gc_run_gate_x64(xa_air_m4b_trampoline_ir_opts(cli_main_p), None, None)
+    tramp = xa_acr_c_gc_run_gate_x64(xa_air_m4b_trampoline_ir_mask(((15359 if al_truthy(cli_main_p) else 15358) | (xa_air_m4b_tramp_mask_from_kept(cli_main_p, nth(4, raw), u_refs, bclo_refs0) & 32768))), None, None)
     sst1a = xa_stream_add_ir(tramp, 4194304, xa_stream_new(xa_elf_code_off(), None))
     stubs = xa_air_m4b_nonjit_stubs_ir(nth(4, raw))
     sst1 = (sst1a if (stubs is None) else xa_stream_add_ir(stubs, 4194304, sst1a))
@@ -2242,11 +2242,18 @@ def xa_acr_x64_shani_tramp_ir(t2, rt_mod, opt_fns, user_lfuncs):
             (not (xa_air_rt_in_list_p("rt_x64_detect_avx512vl_dq", refs) is None)))
         else t2b
     )
+    t2c1 = (
+        xa_rt_x64_u8_copy_avx512_onto(t2c0)
+        if ((not (xa_air_rt_in_list_p("rt_x64_u8_copy_avx512", refs) is None)) or
+            (not (xa_air_rt_in_list_p("rt_x64_u8_copy_fast", refs) is None)) or
+            (not (xa_air_rt_in_list_p("rt_w1f_u8_copy_fast", refs) is None)))
+        else t2c0
+    )
     t2c = (
-        xa_rt_x64_detect_sse41_onto(t2c0)
+        xa_rt_x64_detect_sse41_onto(t2c1)
         if ((not (xa_air_rt_in_list_p("rt_x64_detect_sse41", refs) is None)) or
             (not (xa_air_rt_in_list_p("rt_x64_detect_sha_ni", refs) is None)))
-        else t2c0
+        else t2c1
     )
     if ((not (xa_air_rt_in_list_p("rt_sha256_blocks_shani", refs) is None)) or
         (not (xa_air_rt_in_list_p("rt_sha1_blocks_shani", refs) is None))):

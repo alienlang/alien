@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 265 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 266 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -74,7 +74,8 @@ function xaAirPwfRtKind(rtn) {
   } else if ((al_equal(rtn, "rt_fbip_u8_vec_set") ||
     al_equal(rtn, "rt_fbip_u8_vec_set_u16") ||
     al_equal(rtn, "rt_fbip_u8_vec_set_u32") ||
-    al_equal(rtn, "rt_fbip_u8_vec_set_u56"))) {
+    al_equal(rtn, "rt_fbip_u8_vec_set_u56") ||
+    al_equal(rtn, "rt_fbip_u8_vec_copy"))) {
     return sym("u8");
   } else if (al_truthy(stringEqAt(rtn, 0n, "rt_fbip_strbuf_push_"))) {
     return sym("strbuf");
@@ -173,13 +174,16 @@ function xaAirPwfSafeInstP(ins) {
               )
               : null
           ),
-          () => (
-            (na === 3n)
-              ? xaSetHas(
-                rtn,
-                " rt_b_i32_vec_ref rt_b_u8_vec_ref rt_b_char_code_at rt_b_u8_vec_u16_at rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u16be_at rt_b_bytes_u32be_at "
-              )
-              : null
+          () => al_or(
+            (
+              (na === 3n)
+                ? xaSetHas(
+                  rtn,
+                  " rt_b_i32_vec_ref rt_b_u8_vec_ref rt_b_char_code_at rt_b_u8_vec_u16_at rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u16be_at rt_b_bytes_u32be_at "
+                )
+                : null
+            ),
+            () => (al_bool((na === 4n)) && al_equal(rtn, "rt_w1f_u8_copy_fast"))
           )
         )
     );
@@ -5324,9 +5328,41 @@ function xaAirR8Pure2f64ldxP(blks, b, nb, i, cnt, msk) {
   }
 }
 
+/** Fast linear scan for `call.rt rt_b_i64_vec_ref` so fused M4b `-O2` only invokes `xa-air-r2u64-trap-fold-fn` when needed. */
+// local
+/** @param {bigint} b @param {bigint} nb @param {bigint} i */
+function xaAirM4bHasIvrefP(blks, b, nb, i) {
+  if ((b >= nb)) {
+    return null;
+  } else {
+    const insts = xaAirBlkInsts(al_vec_ref(blks, b));
+    const n = al_len(insts);
+    if ((i >= n)) {
+      return xaAirM4bHasIvrefP(blks, al_wrap((b + 1n)), nb, 0n);
+    } else {
+      const ins = al_vec_ref(insts, i);
+      if ((al_equal(xaAirPwfOp(ins), "call.rt") &&
+        al_equal(xaAirVCalleeName(xaAirInstArgs(ins)), "rt_b_i64_vec_ref"))) {
+        return true;
+      } else {
+        return xaAirM4bHasIvrefP(blks, b, nb, al_wrap((i + 1n)));
+      }
+    }
+  }
+}
+
 /** Targeted post-L-opt unswitch + unroll + win-guard + memfwd + SLP2 + mixed-width memfwd (and pure strided-dot BCE) for fused M4b `-O2`. */
 function xaAirM4bFusedR2F64Fn(fn0, lpres) {
-  const fn = fn0;
+  const blks0 = xaAirFnBlocks(fn0);
+  const nb0 = (vecp(blks0) ? al_len(blks0) : 0n);
+  const fn = (
+    ((nb0 > 0n) &&
+      al_truthy(xaAirOptLoopEnabledP(fn0)) &&
+      (!(al_truthy(xaAirVHasAttrP(xaAirFnAttrs(fn0), "opt-size")))) &&
+      al_truthy(xaAirM4bHasIvrefP(blks0, 0n, nb0, 0n)))
+      ? xaAirR2u64TrapFoldFn(fn0)
+      : fn0
+  );
   const as = xaAirFnAttrs(fn);
   const blks = xaAirFnBlocks(fn);
   const nb = (vecp(blks) ? al_len(blks) : 0n);

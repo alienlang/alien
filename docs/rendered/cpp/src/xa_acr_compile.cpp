@@ -4027,7 +4027,11 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto rt_rforms = al_nth(int64_t{1}, raw);
   const auto rt_fn_lbl_map = al_nth(int64_t{3}, raw);
   const auto cli_main_p = xa_air_m4b_main_export_p(cmod0b);
-  const auto tramp = xa_acr_c_gc_run_gate_x64(xa_air_m4b_trampoline_ir_opts(cli_main_p), nullptr, nullptr);
+  const auto tramp = xa_acr_c_gc_run_gate_x64(
+    xa_air_m4b_trampoline_ir_mask(((al_truthy(cli_main_p) ? int64_t{15359} : int64_t{15358}) | (xa_air_m4b_tramp_mask_from_kept(cli_main_p, al_nth(int64_t{4}, raw), u_refs, bclo_refs0) & int64_t{32768}))),
+    nullptr,
+    nullptr
+  );
   const auto sst1a = xa_stream_add_ir(tramp, int64_t{4194304}, xa_stream_new(xa_elf_code_off(), nullptr));
   const auto stubs = xa_air_m4b_nonjit_stubs_ir(al_nth(int64_t{4}, raw));
   const auto sst1 = al_if(al_is_null(stubs), [&]() { return sst1a; }, [&]() { return xa_stream_add_ir(stubs, int64_t{4194304}, sst1a); });
@@ -6496,12 +6500,21 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       return t2b;
     }
   }();
+  const auto t2c1 = [&]() -> AlVal {
+    if ((!(al_is_null(xa_air_rt_in_list_p("rt_x64_u8_copy_avx512", refs)))) ||
+      (!(al_is_null(xa_air_rt_in_list_p("rt_x64_u8_copy_fast", refs)))) ||
+      (!(al_is_null(xa_air_rt_in_list_p("rt_w1f_u8_copy_fast", refs))))) {
+      return xa_rt_x64_u8_copy_avx512_onto(t2c0);
+    } else {
+      return t2c0;
+    }
+  }();
   const auto t2c = [&]() -> AlVal {
     if ((!(al_is_null(xa_air_rt_in_list_p("rt_x64_detect_sse41", refs)))) ||
       (!(al_is_null(xa_air_rt_in_list_p("rt_x64_detect_sha_ni", refs))))) {
-      return xa_rt_x64_detect_sse41_onto(t2c0);
+      return xa_rt_x64_detect_sse41_onto(t2c1);
     } else {
-      return t2c0;
+      return t2c1;
     }
   }();
   if ((!(al_is_null(xa_air_rt_in_list_p("rt_sha256_blocks_shani", refs)))) ||

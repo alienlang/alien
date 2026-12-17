@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 174 fns, 0 structs | 10 effectful]
+// [Alien pure view (rust) | 175 fns, 0 structs | 10 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -657,92 +657,110 @@ pub fn xa_comp_tmpl_index_fast(texts: Val, o2_p: Val) -> Val {
     xa_comp_tmpl_index_opts(xa_air_m4b_tmpl_lut(255, None), texts, 0, None, HashMap::new(), HashMap::new(), HashMap::new(), o2_p, true)
 }
 
-/// Collect `#XX` pool piece indices referenced in one template record `[i, end)` into `need` (or `'all` on malformed token).
+/// Record `#XX` pool piece indices in `[i, end)` into 129-word `!i64-vec` `bm` (0..127 = 32-bit masks, 128 = max idx or -2 for `'all`).
 // local
-fn xa_comp_tmpl_scan_rec_pieces(lut: Val, s: Val, i: Val, end: Val, need: Val) -> Val {
-    if (al_eq(need, sym("all")) || (i >= end)) {
-        need
+// !unique: bm: !i64-vec, -> !i64-vec
+fn xa_comp_tmpl_scan_rec_pieces(lut: Val, s: Val, i: Val, end: Val, bm: Vec<i64>) -> Vec<i64> {
+    if ((i >= end) || (bm[128] == -2)) {
+        bm
     } else {
         let p = string_find(s, " #", i);
         if ((p < 0) || (p >= end)) {
-            need
+            bm
         } else {
             let j = al_wrap((p + 4));
             if ((j <= end) && ((j == end) || (al_at(s, j) == 32))) {
                 let a = al_at(lut, al_at(s, al_wrap((p + 2))));
                 let b = al_at(lut, al_at(s, al_wrap((p + 3))));
                 if ((a | b) > 63) {
-                    sym("all")
+                    i64_vec_set(bm, 128, -2)
                 } else {
                     let k = (a | al_wrap((b << 6)));
-                    xa_comp_tmpl_scan_rec_pieces(lut, s, j, end, (if need.contains_key(k) { need } else { map_put(need, k, true) }))
+                    let wi = (k >> 5);
+                    let bit = al_wrap((1 << ((k & 31) & 63)));
+                    let w = al_vec_ref(bm, wi);
+                    let bm1: Vec<i64> = (if ((w & bit) == 0) { i64_vec_set(bm, wi, (w | bit)) } else { bm }); // !unique
+                    let bm2: Vec<i64> = (if (k > bm1[128]) { i64_vec_set(bm1, 128, k) } else { bm1 }); // !unique
+                    xa_comp_tmpl_scan_rec_pieces(lut, s, j, end, bm2)
                 }
             } else {
-                sym("all")
+                i64_vec_set(bm, 128, -2)
             }
         }
     }
 }
 
-/// Scan all selected routine starts to build `shard -> piece-idx-set` of pool pieces actually referenced by this link.
+/// Scan all record offsets `offs` in one shard `s`, setting referenced pool bits and max index in `bm`.
 // local
-fn xa_comp_tmpl_scan_starts_pieces(starts: Val, subs: Val, lut: Val, need_m: Val) -> Val {
+// !unique: bm: !i64-vec, -> !i64-vec
+fn xa_comp_tmpl_scan_offs(offs: Val, s: Val, lut: Val, bm: Vec<i64>) -> Vec<i64> {
+    if (offs.is_none() || (bm[128] == -2)) {
+        bm
+    } else {
+        let off = head(offs);
+        xa_comp_tmpl_scan_offs(tail(offs), s, lut, xa_comp_tmpl_scan_rec_pieces(lut, s, off, string_find(s, "\n", off), bm))
+    }
+}
+
+/// Bucket deferred routine starts by shard index into `bks` (one offset list per shard, zero HAMT overhead).
+// local
+// !unique: bks: !vec, -> !vec
+fn xa_comp_tmpl_bucket_starts(starts: Val, subs: Val, bks: Vec<Val>) -> Vec<Val> {
     if starts.is_none() {
-        need_m
+        bks
     } else {
         let st = head(starts);
         let sh = (st & 15);
-        let sb = al_at(subs, sh);
-        let pcs = al_at(sb, 2);
-        if vecp(pcs) {
-            xa_comp_tmpl_scan_starts_pieces(tail(starts), subs, lut, need_m)
+        if vecp(al_at(al_at(subs, sh), 2)) {
+            xa_comp_tmpl_bucket_starts(tail(starts), subs, bks)
         } else {
-            let s = al_at(sb, 0);
-            let off = (st >> 4);
-            let end = string_find(s, "\n", off);
-            let rec = (&s[off..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-            let cur0 = need_m.get(sh);
-            let cur = (if cur0.is_none() { HashMap::new() } else { cur0 });
-            let nxt = xa_comp_tmpl_scan_rec_pieces(lut, rec, 0, rec.len(), cur);
-            xa_comp_tmpl_scan_starts_pieces(tail(starts), subs, lut, map_put(need_m, sh, nxt))
+            xa_comp_tmpl_bucket_starts(tail(starts), subs, vec_set(bks, sh, cons((st >> 4), al_at(bks, sh))))
         }
     }
 }
 
-/// Decode only pool pieces whose indices appear in `need` (or all when `need` is `'all`), stopping as soon as all
-/// `rem` needed pieces have been found and using SIMD `string-find` to skip unused pool entries.
+/// Decode only pool pieces `0..mx` whose bit is set in `bm` into `pv`, skipping unused tokens via SIMD `string-find`.
 // local
-fn xa_comp_tmpl_pieces_sel(lut: Val, s: Val, i: Val, end: Val, need: Val, idx: Val, rem: Val, acc: Val) -> Val {
-    if ((i >= end) || ((!(al_eq(need, sym("all")))) && (rem <= 0))) {
-        xa_air_list_to_vec(reverse(acc))
-    } else if (al_eq(need, sym("all")) || need.contains_key(idx)) {
-        let r = xa_comp_tmpl_run_direct(lut, s, i, end, 0, None);
-        xa_comp_tmpl_pieces_sel(lut, s, nth(0, r), end, need, al_wrap((idx + 1)), al_wrap((rem - 1)), cons(cons(nth(1, r), reverse(nth(2, r))), acc))
-    } else {
+// !unique: pv: !vec
+fn xa_comp_tmpl_pieces_sel(lut: Val, s: Val, i: Val, end: Val, bm: Val, mx: Val, idx: Val, pv: Vec<Val>) -> Val {
+    if (idx > mx) {
+        pv
+    } else if (i >= end) {
+        xa_air_m4b_tmpl_corrupt()
+    } else if ((al_vec_ref(bm, (idx >> 5)) & al_wrap((1 << ((idx & 31) & 63)))) == 0) {
         let sp = string_find(s, " ", i);
         let j = (if ((sp < 0) || (sp > end)) { end } else { sp });
-        xa_comp_tmpl_pieces_sel(lut, s, al_wrap((j + 1)), end, need, al_wrap((idx + 1)), rem, cons(None, acc))
+        xa_comp_tmpl_pieces_sel(lut, s, al_wrap((j + 1)), end, bm, mx, al_wrap((idx + 1)), pv)
+    } else {
+        let r = xa_comp_tmpl_run_direct(lut, s, i, end, 0, None);
+        xa_comp_tmpl_pieces_sel(lut, s, nth(0, r), end, bm, mx, al_wrap((idx + 1)), vec_set(pv, idx, cons(nth(1, r), reverse(nth(2, r)))))
     }
 }
 
-/// Materialize deferred pool vectors across shards `k..n-1`, decoding only pieces needed by `need-m` (or all pieces when `need-m` is `'all`).
+/// Materialize deferred pool vectors across shards `k..n-1`, decoding only pieces needed by bucketed offsets `bks` (or `'all`).
 // local
-fn xa_comp_tmpl_mat_subs(subs: Val, k: Val, n: Val, lut: Val, need_m: Val, acc: Val) -> Val {
+fn xa_comp_tmpl_mat_subs(subs: Val, k: Val, n: Val, lut: Val, bks: Val, acc: Val) -> Val {
     if (k >= n) {
         xa_air_list_to_vec(reverse(acc))
     } else {
         let sub = al_at(subs, k);
         let pcs = al_at(sub, 2);
         if vecp(pcs) {
-            xa_comp_tmpl_mat_subs(subs, al_wrap((k + 1)), n, lut, need_m, cons(sub, acc))
+            xa_comp_tmpl_mat_subs(subs, al_wrap((k + 1)), n, lut, bks, cons(sub, acc))
         } else {
-            let need = (if al_eq(need_m, sym("all")) { sym("all") } else { need_m.get(k) });
-            let pv = if (need.is_none() || ((!(al_eq(need, sym("all")))) && (need.len() == 0))) {
-                vec![]
-            } else {
-                xa_comp_tmpl_pieces_sel(lut, al_at(sub, 0), head(pcs), tail(pcs), need, 0, (if al_eq(need, sym("all")) { 1 } else { need.len() }), None)
-            };
-            xa_comp_tmpl_mat_subs(subs, al_wrap((k + 1)), n, lut, need_m, cons(vec![al_at(sub, 0), al_at(sub, 1), pv, al_at(sub, 3)], acc))
+            let s = al_at(sub, 0);
+            let pv = (if al_eq(bks, sym("all")) { xa_comp_tmpl_pieces(lut, s, head(pcs), tail(pcs), None) } else { (if (al_at(bks, k)).is_none() { vec![] } else { {
+                let bm = xa_comp_tmpl_scan_offs(al_at(bks, k), s, lut, i64_vec_set(vec![0; (129) as usize], 128, -1));
+                let mx = bm[128];
+                if (mx == -2) {
+                    xa_comp_tmpl_pieces(lut, s, head(pcs), tail(pcs), None)
+                } else if (mx < 0) {
+                    vec![]
+                } else {
+                    xa_comp_tmpl_pieces_sel(lut, s, head(pcs), tail(pcs), bm, mx, 0, xa_air_mk_vec_fill(al_wrap((mx + 1)), None))
+                }
+            } }) });
+            xa_comp_tmpl_mat_subs(subs, al_wrap((k + 1)), n, lut, bks, cons(vec![s, al_at(sub, 1), pv, al_at(sub, 3)], acc))
         }
     }
 }
@@ -773,24 +791,11 @@ pub fn xa_comp_tmpl_materialize_pieces(index: Val, starts: Val) -> Val {
     let subs = al_at(index, 0);
     let n = subs.len();
     let lut = al_at(index, 4);
-    let need_m = xa_comp_tmpl_scan_starts_pieces(starts, subs, lut, HashMap::new());
-    if (need_m.len() == 0) {
-        if ((n > 0) && vecp(al_at(al_at(subs, 0), 2))) {
-            index
-        } else {
-            vec![
-                xa_comp_tmpl_mat_subs(subs, 0, n, lut, need_m, None),
-                al_at(index, 1),
-                al_at(index, 2),
-                al_at(index, 3),
-                lut,
-                al_at(index, 5),
-                al_at(index, 6)
-            ]
-        }
+    if ((n > 0) && vecp(al_at(al_at(subs, 0), 2))) {
+        index
     } else {
         vec![
-            xa_comp_tmpl_mat_subs(subs, 0, n, lut, need_m, None),
+            xa_comp_tmpl_mat_subs(subs, 0, n, lut, xa_comp_tmpl_bucket_starts(starts, subs, xa_air_mk_vec_fill(n, None)), None),
             al_at(index, 1),
             al_at(index, 2),
             al_at(index, 3),
@@ -2306,7 +2311,8 @@ fn xa_air_m4b_rt_data_fpx_flags(acc: Val) -> Val {
     let __th_3 = xa_rt_data_q("rt_has_f16c", 0, __th_2);
     let __th_4 = xa_rt_data_q("rt_has_sse41", 0, __th_3);
     let __th_5 = xa_rt_data_q("rt_has_avx512vl_dq", 0, __th_4);
-    xa_rt_data_q("rt_bss_str_cache", 0, __th_5)
+    let __th_6 = xa_rt_data_q("rt_vdso_clock_fn", 0, __th_5);
+    xa_rt_data_q("rt_bss_str_cache", 0, __th_6)
 }
 
 /// Emit `m4b_detect_avx512vl_dq()`: sets `rt_has_avx512vl_dq` to 1 when `rt_has_avx2_fma != 0`, OSXSAVE+XGETBV(0)
@@ -3778,10 +3784,12 @@ fn xa_m4b_pin_tramp_mask(cli_main_p: Val, tbl: Val) -> Val {
     let m9 = (if numberp(xa_lbl_get_val("rt_crc32c_hw", tbl)) { (m8 | 512) } else { m8 });
     let m10 = (if numberp(xa_lbl_get_val("rt_x64_wr_slow", tbl)) { (m9 | 2048) } else { m9 });
     let m11 = (if numberp(xa_lbl_get_val("m4b_detect_sse41", tbl)) { (m10 | 4096) } else { m10 });
-    if numberp(xa_lbl_get_val("m4b_detect_avx512vl_dq", tbl)) {
-        (m11 | 8192)
+    let m12 = (if numberp(xa_lbl_get_val("m4b_detect_avx512vl_dq", tbl)) { (m11 | 8192) } else { m11 });
+    let m13 = (if numberp(xa_lbl_get_val("rt_x64_sys_time_ns", tbl)) { (m12 | 16384) } else { m12 });
+    if numberp(xa_lbl_get_val("rt_x64_u8_copy_fast", tbl)) {
+        (m13 | 32768)
     } else {
-        m11
+        m13
     }
 }
 
