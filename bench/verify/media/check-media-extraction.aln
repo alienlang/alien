@@ -2,7 +2,7 @@
 ;;; bench/verify/media/check-media-extraction.aln -- Verify MediaExtracted.lean extraction freshness,
 ;;; MediaProofs.lean static/contract/import audit (reusing run_verify.aln's single manifest), structural
 ;;; S-expression caller drift checks (Addendum Section 8, not a formal proof of caller semantics), and
-;;; automated 90-case negative self-tests (--self-test).
+;;; automated 94-case negative self-tests (--self-test).
 (import sh :as sh)
 (import str :as s)
 
@@ -631,14 +631,21 @@
 (def- vp8-prefix-lf-list? ((xs (list any))) -> bool
   (cond ((null xs) nil) ((vp8-prefix-lf-ok? (car xs)) t) (t (vp8-prefix-lf-list? (cdr xs)))))
 
-;; True iff match expression propagates Err from scrutinee var vname ((match vname ((res/Err e) <Err>) ((res/Ok x) ...))).
+;; True iff arm is an exhaustive ((res/Err <var>) (res/Err <var>)) forwarding arm (rejects literal patterns and drops).
+(def- err-arm-forwards? ((arm any)) -> bool
+  (and (pairp arm) (pairp (car arm)) (fx= (len (car arm)) 2)
+       (equal (car (car arm)) "res/Err")
+       (let ((ev (nth 1 (car arm))))
+         (and (stringp ev) (fx> (len ev) 0) (not (string-eq-at ev 0 "\"")) (not (equal ev "_"))
+              (equal (ast/last-elem (cdr arm)) (list "res/Err" ev))))))
+
+;; True iff match expression is an exact 2-arm (match vname ((res/Err e) (res/Err e)) ((res/Ok x) ...)).
 (def- match-propagates-err? ((e any) (vname str)) -> bool
-  (and (pairp e) (stringp (car e)) (equal (car e) "match") (fx>= (len (cdr e)) 3)
+  (and (pairp e) (stringp (car e)) (equal (car e) "match") (fx= (len (cdr e)) 3)
        (equal (nth 1 e) vname)
-       (let ((arm0 (nth 2 e)) (arm1 (nth 3 e)))
-         (and (pairp arm0) (pairp (car arm0)) (equal (car (car arm0)) "res/Err")
-              (ast/err-expr? (ast/last-elem (cdr arm0)))
-              (pairp arm1) (pairp (car arm1)) (equal (car (car arm1)) "res/Ok")))))
+       (err-arm-forwards? (nth 2 e))
+       (let ((arm1 (nth 3 e)))
+         (and (pairp arm1) (pairp (car arm1)) (equal (car (car arm1)) "res/Ok")))))
 
 ;; True iff <else> of (if use-lim ...) computes tot-blks via check-comp-words-sum and guards with prog-pat -> Err.
 (def- parse-sof-core-else-ok? ((e any) (prog-pat any) (prot (list str))) -> bool
@@ -647,8 +654,7 @@
               (list "if" (list "fx<" "mwb" "0") (list "res/Ok" "0")
                     (list "check-comp-words-sum" "0" "nf" "prog" "hs" "vs" "mcols" "mrows" "0")))
        (let ((arm0 (nth 2 e)) (arm1 (nth 3 e)))
-         (and (pairp arm0) (pairp (car arm0)) (equal (car (car arm0)) "res/Err")
-              (ast/err-expr? (ast/last-elem (cdr arm0)))
+         (and (err-arm-forwards? arm0)
               (pairp arm1) (equal (car arm1) (list "res/Ok" "tot-blks"))
               (let ((ok-body (ast/last-elem (cdr arm1))))
                 (and (pairp ok-body) (stringp (car ok-body)) (equal (car ok-body) "if") (fx>= (len (cdr ok-body)) 3)
@@ -846,9 +852,14 @@
          (cond
            ((and (stringp hd) (equal hd "let*")) (bmp-layout-prov-binds? (car tl) (cdr tl) span-pat prot prov))
            ((and (stringp hd) (equal hd "if") (fx>= (len tl) 3))
-            (let ((ct (ast/const-truth (nth 0 tl))))
-              (or (and (not (eq ct 'false)) (bmp-layout-prov-walk? (nth 1 tl) span-pat prot prov))
-                  (and (not (eq ct 'true)) (bmp-layout-prov-walk? (nth 2 tl) span-pat prot prov)))))
+            (let* ((ct (ast/const-truth (nth 0 tl)))
+                   (b1 (nth 1 tl))
+                   (b2 (nth 2 tl))
+                   (w1 (and (not (eq ct 'false)) (bmp-layout-prov-walk? b1 span-pat prot prov)))
+                   (w2 (and (not (eq ct 'true)) (bmp-layout-prov-walk? b2 span-pat prot prov)))
+                   (ok1 (or (eq ct 'false) (ast/err-expr? b1) w1))
+                   (ok2 (or (eq ct 'true) (ast/err-expr? b2) w2)))
+              (and ok1 ok2 (or w1 w2))))
            (t nil))))))
 
 ;; Binding helper for bmp-layout-prov-walk?.
@@ -1102,8 +1113,15 @@
     (let ((v (cat "x" (str n))))
       (list "let" (list (list v (build-nested-par-let (fx- n 1)))) v))))
 
-;; Runs R1 re-audit negative self-tests (cases 81..90): nested parallel let O(N), polarity inversions, JPEG Ok-0 / g-res
-;; discard, BMP early uncompressed Ok / w=1 provenance, and GIF w/h rebinding provenance.
+;; Builds an N-deep nested parallel let with 1 distinct live free variable g_i per level to verify strict O(N) liveness.
+(def- build-nested-par-let-fv ((n i64)) -> any
+  (if (fx<= n 0)
+    "leaf"
+    (let ((v (cat "x" (str n))) (g (cat "g" (str n))))
+      (list "let" (list (list v (list "fx+" g (build-nested-par-let-fv (fx- n 1))))) v))))
+
+;; Runs R1 re-audit negative self-tests (cases 81..94): nested parallel let O(N), polarity inversions, JPEG Ok-0 / g-res
+;; discard / partial Err match, BMP early uncompressed Ok (inner & outer) / w=1 provenance, and GIF w/h provenance & outer early Ok.
 (def- run-self-test-r1-reaudit ((gl str) (gd str) (br str) (bd str) (jp str) (jt str) (mt str) (vp8 str)) -> i64 !io
   (let* (;; 81) 20-deep nested parallel let O(N) liveness check (would take ~100ms under O(2^N); <1ms under O(N))
          (par20 (build-nested-par-let 20))
@@ -1143,6 +1161,27 @@
          ;; 90) GIF read-header w provenance replaced with (w 1)
          (gd90 (replace-once gd "(let* ((w (c/u16le s 6)) (h (c/u16le s 8)))" "(let* ((w 1) (h (c/u16le s 8)))"))
          (miss90 (check-gif-bmp-caller-links gl gd90 br bd))
+         ;; 91) JPEG parse-sof-core restricted Err string pattern + trailing ((res/Err _) (res/Ok st))
+         (jp91 (replace-once jp "(match g-res\n                            ((res/Err e) (res/Err e))"
+                             "(match g-res\n                            ((res/Err \"unrelated\") (res/Err \"unrelated\"))\n                            ((res/Err _) (res/Ok st))"))
+         (miss91 (check-w13-caller-links jp91 jt mt vp8))
+         ;; 92) BMP layout early uncompressed Ok in outer if before compressed/stop provenance
+         (bd92 (replace-once bd "(if (or (not (fx= planes 1)) (fx< n 0) (not (bg/bmp-supported? bits codec top)))"
+                             "(if (fx= bits 32) (res/Ok (make-spec s off end dib w h top bits codec 0 n 0))\n      (if (or (not (fx= planes 1)) (fx< n 0) (not (bg/bmp-supported? bits codec top)))"))
+         (bd92b (replace-once bd92 "(res/Ok (make-spec s off stop dib w h top bits codec nc n stride))))))))))"
+                              "(res/Ok (make-spec s off stop dib w h top bits codec nc n stride)))))))))))"))
+         (miss92 (check-gif-bmp-caller-links gl gd br bd92b))
+         ;; 93) 320-deep nested parallel let with 1 distinct live free variable per level (verifies O(N) single-acc liveness)
+         (par320 (build-nested-par-let-fv 320))
+         (par320-ok (and (ast/live-var-in-expr? par320 "leaf")
+                         (ast/live-var-in-expr? par320 "g1")
+                         (ast/live-var-in-expr? par320 "g320")
+                         (not (ast/live-var-in-expr? par320 "missing"))))
+         ;; 94) GIF read-header early Ok in outer if before w/h provenance
+         (gd94 (replace-once gd "(if (or (fx< n 13) (fx> n (c/codeclimits-max-input lim))"
+                             "(if (fx= n 99) (res/Ok (make-header s n 1 1 0 (i64-vec-make 0 0) (u8-vec-make 0 0) 0 -1 13 0 lim))\n        (if (or (fx< n 13) (fx> n (c/codeclimits-max-input lim))"))
+         (gd94b (replace-once gd94 "bg-idx first (compute-fold-budget n lim) lim))))))))))" "bg-idx first (compute-fold-budget n lim) lim)))))))))))"))
+         (miss94 (check-gif-bmp-caller-links gl gd94b br bd))
          (rc (first-fail
                (list
                  (cons par20-ok " 81: 20-deep nested parallel let liveness check failed")
@@ -1154,8 +1193,12 @@
                  (cons (ast/str-in-list? "bmp_decode:layout:pixel-span-ok" miss87) " 87: BMP layout early uncompressed Ok branch was accepted")
                  (cons (ast/str-in-list? "bmp_decode:layout:pixel-span-ok" miss88) " 88: BMP layout w=1 provenance bypass was accepted")
                  (cons (ast/str-in-list? "gif_decode:read-header:screen-dims-ok" miss89) " 89: GIF read-header w/h rebinding bypass was accepted")
-                 (cons (ast/str-in-list? "gif_decode:read-header:screen-dims-ok" miss90) " 90: GIF read-header w=1 provenance bypass was accepted")))))
-    (if (fx= rc 0) (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=90") 0) rc)))
+                 (cons (ast/str-in-list? "gif_decode:read-header:screen-dims-ok" miss90) " 90: GIF read-header w=1 provenance bypass was accepted")
+                 (cons (ast/str-in-list? "jpeg:parse-sof-region-scaled:prog-work-ok" miss91) " 91: JPEG parse-sof-core restricted Err pattern + trailing Ok arm was accepted")
+                 (cons (ast/str-in-list? "bmp_decode:layout:pixel-span-ok" miss92) " 92: BMP layout outer early uncompressed Ok branch was accepted")
+                 (cons par320-ok " 93: 320-deep nested parallel let distinct-FV liveness check failed")
+                 (cons (ast/str-in-list? "gif_decode:read-header:screen-dims-ok" miss94) " 94: GIF read-header outer early Ok branch was accepted")))))
+    (if (fx= rc 0) (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=94") 0) rc)))
 
 ;; Runs P22 (GIF) and P23 (BMP) negative self-tests (cases 59..64), then R1 audit tests (cases 65..80).
 (def- run-self-test-gif-bmp ((gl str) (gd str) (br str) (bd str) (jp str) (jt str) (mt str) (vp8 str)
