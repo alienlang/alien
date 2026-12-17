@@ -1,0 +1,20 @@
+;; regress: modes=o1,o2,gc64k,a64,eval
+;; Runtime regression exercising recursive mixed raw-mv `(values i64 list f64)` across real GC64K collections
+;; (AArch64 A-CSP and MIR-GFP IR verification is pinned by `rmv-rec` in `xav-a64-gfp-real-src-b`).
+
+(def- churn ((n i64) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (let ((g (vec n (cat "z:" (str n) ":" (str (fxand n 15))) (list n (fx+ n 1) (fx+ n 2)))))
+      (churn (fx- n 1) (fx+ acc (len g))))))
+
+(def- mv-rec ((n i64)) -> (values i64 list f64)
+  (if (fx<= n 0)
+    (values -1152921504606846976 (list "base") -0.0)
+    (bind ((c i64) (xs list) (s f64)) (mv-rec (fx- n 1))
+      (let ((k (churn 180 0)))
+        (values (fxxor (fx+ c k) (fxor (fxshl n 12) 5)) (cons (cat "e" (str n)) xs) (f64+ s (f64 n)))))))
+
+(def main () -> str
+  (bind ((c i64) (xs list) (s f64)) (mv-rec 24)
+    (cat "mixed-mv-rec-ok " (str (len xs)) " " (str c) " " (str (f64->int s)) " " (car xs))))
