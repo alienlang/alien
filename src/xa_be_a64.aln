@@ -2007,17 +2007,19 @@
              (xa-push-zeros-raw 8 bytes-acc) (cons dr drels-acc))))
         (else (error (cat "xa-be-a64-emit-obj-bundle: unsupported .data form: " (str op))))))))
 
-;; Append one field unpack of AArch64 `xa_qs_fix` onto reversed IR `acc`: load u32 `[x7+src-off]`,
-;; decode tag 1 (DAG cell), 2 (source slot deref), 4 (static string), or sign-extended small fixnum / nil (7),
-;; and store the 64-bit value at `[x2+dst-off]`.
-(def- xa-be-a64-qs-fix-field-ir (src-off dst-off sfx acc)
+;; Append one field unpack of AArch64 `xa_qs_fix` onto reversed IR `acc`: load u24 `[x7]` (via aligned-0 `ldr-w` +
+;; 24-bit mask, then advance `x7 += 3`), decode tag 1 (DAG cell), 2 (source slot deref), 4 (static string), or
+;; sign-extended 24-bit small fixnum / nil (7), and store the 64-bit value at `[x2+dst-off]`.
+(def- xa-be-a64-qs-fix-field-ir (dst-off sfx acc)
   (let ((la (cat ".Lxa_qs_fa" sfx))
         (lb (cat ".Lxa_qs_fb" sfx))
         (lc (cat ".Lxa_qs_fc" sfx))
         (le (cat ".Lxa_qs_fe" sfx)))
     (xa-rev-prepend
       (list
-        (list 'ldr-w 0 7 src-off)
+        (list 'ldr-w 0 7 0)
+        (list 'add-i 7 7 3)
+        (list 'and-bm 0 0 0 23)
         (list 'and-bm 9 0 0 2)
         (list 'cmp-i 9 1)
         (list 'bcond "ne" la)
@@ -2041,7 +2043,7 @@
         (list 'add-i 0 0 2)
         (list 'b le)
         (list 'lbl lc)
-        (list 'sbfm 0 0 0 31)
+        (list 'sbfm 0 0 0 23)
         (list 'lbl le)
         (list 'str-x 0 2 dst-off))
       acc)))
@@ -2115,11 +2117,10 @@
         (list 'lbl ".Lxa_qs_cell")
         (list 'cbz 1 ".Lxa_qs_roots")
         (list 'str-x 10 2 0)))
-    (xa-be-a64-qs-fix-field-ir 0 8 "a")
-    (xa-be-a64-qs-fix-field-ir 4 16 "d")
+    (xa-be-a64-qs-fix-field-ir 8 "a")
+    (xa-be-a64-qs-fix-field-ir 16 "d")
     (xa-rev-prepend
       (list
-        (list 'add-i 7 7 8)
         (list 'add-i 2 2 24)
         (list 'sub-i 1 1 1)
         (list 'b ".Lxa_qs_cell")
