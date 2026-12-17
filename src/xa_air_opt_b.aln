@@ -2878,17 +2878,17 @@
 ;;; 8. Multi-LUT Loop-BCE Helpers (Combined Preheader Guards)
 ;;; ============================================================================
 
-;; Selects up to 4 invariant LUT groups with >= 2 checks each (requiring >= 3 total checks across groups).
-(def xa-air-opt-l-lut-pick-groups (ks grp acc (ng i64) (tot i64))
+;; Selects up to 4 invariant LUT groups with >= `min-g` checks each (requiring >= `min-t` total checks across groups).
+(def xa-air-opt-l-lut-pick-groups (ks grp acc (ng i64) (tot i64) (min-g i64) (min-t i64))
   (cond
     ((or (null ks) (fx>= ng 4))
-     (if (fx>= tot 3) (reverse acc) nil))
+     (if (fx>= tot min-t) (reverse acc) nil))
     (t
      (let* ((e (get grp (car ks)))
             (n (xa-list-len (nth 3 e))))
-       (if (fx>= n 2)
-         (xa-air-opt-l-lut-pick-groups (cdr ks) grp (cons e acc) (fx+ ng 1) (fx+ tot n))
-         (xa-air-opt-l-lut-pick-groups (cdr ks) grp acc ng tot))))))
+       (if (fx>= n min-g)
+         (xa-air-opt-l-lut-pick-groups (cdr ks) grp (cons e acc) (fx+ ng 1) (fx+ tot n) min-g min-t)
+         (xa-air-opt-l-lut-pick-groups (cdr ks) grp acc ng tot min-g min-t))))))
 
 ;; Concatenates all bounds-check block IDs from selected LUT groups `gs`.
 (def xa-air-opt-l-lut-all-bids (gs acc)
@@ -2905,7 +2905,7 @@
                  (list '(imm-type "i64") vop (list 'imm-i (if (eq form 'str6) 6 3))) fx))
            (l1 (if (eq form 'pvec3s)
                  (xa-air-opt-loop-emit (cdr l0) "lut_s" "i64" "l.shl" (list (car l0) '(imm-i 3)) fx) l0))
-           (ok (xa-air-opt-loop-emit (cdr l1) "lut_ok" "b1" "l.ult" (list (list 'imm-i umax) (car l1)) fx)))
+           (ok (xa-air-opt-l-lut-emit-one umax (car l1) am (cdr l1) fx)))
       (if (null acc-ok)
         (xa-air-opt-l-lut-emit-conds (cdr gs) am (cdr ok) (car ok) fx)
         (let* ((z0 (xa-air-opt-loop-emit (cdr ok) "lut_z" "i64" "l.zext" (list '(imm-type "i64") acc-ok) fx))
