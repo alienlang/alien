@@ -538,7 +538,7 @@
        "! /usr/bin/env -0 >/dev/null 2>&1; export OUT_DIR=\"$d/out\" ALIEN_NO_DERIVED_CACHE=1; "
        "make --no-print-directory -o build/alien-compiler -o build/alien -o build/alien-render -o build/alien-run "
        "HOST_OS=Darwin HOST_ARCH=arm64 BUILD_CACHE_DIR=\"$d/cache\" RENDER_JOBS=2 render-src; "
-       "[ -s \"$OUT_DIR/py/src/xa_air.py\" ]; [ \"$(stat -f %Mp%Lp \"$d/cache/render-stamps\")\" = 0700 ]"))
+       "[ -s \"$OUT_DIR/py/examples/hello_pure.py\" ]; [ \"$(stat -f %Mp%Lp \"$d/cache/render-stamps\")\" = 0700 ]"))
 
 ;; Exercise two full entropy chunks and a short tail, and reject non-lowercase or repeated output.
 (def- mh-rand-src () -> str

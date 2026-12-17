@@ -118,7 +118,7 @@ Each worker gets an isolated git worktree/branch, a disjoint file scope where po
   - **Do not repeat basic signatures** already visible on the definition line (never write "Takes x and y and returns bool" or restate parameter names/types).
   - Keep docblocks factually grounded in the implementation, preserve existing section banners, and **never hand-edit generated regions** (the template tables between the `BEGIN GENERATED` / `END GENERATED` markers in `src/xa_air_rt_x64_tmpl_*.aln`, or assembled `src/xa_compiler_all.aln`).
 - **Rendered Source Views (`docs/rendered/`)**:
-  - Never hand-edit generated files under `docs/rendered/`; regenerate changed sources incrementally via `make render-src` (`./tools/scripts/render-src.aln`) or `make all`.
+  - `docs/rendered/` tracks only the curated showcase under `examples/*.aln` (~1.13 MiB across 9 syntaxes; see `docs/rendered/README.md`). Never hand-edit generated files under `docs/rendered/`; regenerate changed examples via `make render-src` (`./tools/scripts/render-src.aln`) or `make all`, and use `build/alien-render` or `./tools/scripts/render-src.aln --all --out-dir /tmp/...` (required outside `docs/rendered/`) for on-demand rendering of other `.aln` files. If an older in-flight branch hits modify/delete conflicts under `docs/rendered/*/{src,tools,lib}` during rebase, resolve with `git rm -rf docs/rendered/*/{src,tools,lib}` and rerun `make render-src`.
 
 ### Recurring Doc-Sync & Hygiene Rules (2026-12-06)
 

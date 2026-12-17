@@ -293,7 +293,7 @@ Analytical databases fail in subtle, silent ways: an off-by-one zone-map check s
 
 Unit tests only check the few datasets someone thought to construct.
 
-AlienDW backs its query optimizer, pruning rules, and storage invariants with **machine-checked mathematical proofs** that hold for **every possible input**, checked by a small proof kernel with zero skipped steps and zero unproven gaps:
+AlienDW backs its query optimizer, pruning rules, and storage invariants with **machine-checked mathematical proofs** over formal models of the optimizer and storage invariants (within each theorem's stated model and assumptions), checked by Lean's proof kernel with `0 sorry` (zero skipped proof steps inside Lean):
 
 - **Machine-checked model theorems** in [`bench/verify/dw/DwOptProofs.lean`](../bench/verify/dw/DwOptProofs.lean) (Lean 4.36.0, 0 `sorryAx`; see the [proof inventory](verification-and-security.md#complete-lean-4-verification-inventory) for counts):
   - **GPU batch slab and CSR**: the natural-number model proves alignment, pairwise non-overlap, stride containment, the double-buffer budget inequality, and monotone offsets bounded by `nnz`. These are model properties, not a proof of the Alien implementation or CUDA ABI; the slab tests check those layout and encoding rules on the CPU.
