@@ -1,0 +1,74 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Regression test for adaptive parallel worker-pool spinning, zero-syscall wakeups,
+;; sticky 1:1 affinity, parallel par-run decode, L1/future wakeups, trap unwind, and large slab reuse.
+
+;; Builds a 5000-lane f64-vec (40 KiB) with deterministic lane values for parallel decode verification.
+(def- make-strip ((seed i64)) -> f64-vec
+  (let* ((v (f64-vec-make 5000 (f64 seed)))
+         (v1 (f64-vec-set v 0 (f64 (+ seed 1))))
+         (v2 (f64-vec-set v1 4999 (f64 (+ seed 7)))))
+    v2))
+
+;; Sums the endpoint lanes of an 8-element strip vector.
+(def- sum-strips ((vs (vec f64-vec)) (i i64) (acc i64)) -> i64
+  (if (>= i (len vs))
+    acc
+    (let ((v (vec-ref vs i)))
+      (sum-strips vs (+ i 1)
+        (+ acc (+ (int (f64-vec-ref v 0)) (int (f64-vec-ref v (- (f64-vec-len v) 1)))))))))
+
+;; Runs 100 consecutive 8-way pmap-vec waves to exercise adaptive spinning and sticky 1:1 dispatch.
+(def- pmap-waves ((k i64) (acc i64)) -> i64
+  (if (<= k 0)
+    acc
+    (let ((res (pmap-vec (lambda ((i i64)) -> f64-vec (make-strip (+ (* k 10) i)))
+                         (vec 0 1 2 3 4 5 6 7))))
+      (pmap-waves (- k 1) (+ acc (sum-strips res 0 0))))))
+
+;; Runs 100 consecutive 8-way par-let waves to exercise parallel decode in rt_b_par_run.
+(def- par-let-waves ((k i64) (acc i64)) -> i64
+  (if (<= k 0)
+    acc
+    (let ((res (par-let
+                 ((a (make-strip (+ k 0))) (b (make-strip (+ k 1)))
+                  (c (make-strip (+ k 2))) (d (make-strip (+ k 3)))
+                  (e (make-strip (+ k 4))) (f (make-strip (+ k 5)))
+                  (g (make-strip (+ k 6))) (h (make-strip (+ k 7))))
+                 (vec a b c d e f g h))))
+      (par-let-waves (- k 1) (+ acc (sum-strips res 0 0))))))
+
+;; Runs 6 waves of 8 x 1 MiB transient f64-vec leaves to exercise intrusive slab-pool reuse and eviction.
+(def- slab-waves ((k i64) (acc i64)) -> i64
+  (if (<= k 0)
+    acc
+    (let ((res (pmap-vec (lambda ((i i64)) -> f64-vec
+                           (let ((v (f64-vec-make 131072 (f64 (+ k i)))))
+                             (f64-vec-set v 131071 (f64 (+ (* k 3) i)))))
+                         (vec 0 1 2 3 4 5 6 7))))
+      (slab-waves (- k 1) (+ acc (sum-strips res 0 0))))))
+
+;; Exercises nested L1 par-let, future/force queue wakeups, and trap unwind under static 1:1 dispatch.
+(def- l1-fut-trap-check () -> (list bool) !try
+  (let* ((l1 (par-let
+               ((x (par-let ((p (+ 10 1)) (q (+ 20 2))) (+ p q)))
+                (y (par-let ((r (+ 30 3)) (s (+ 40 4))) (+ r s))))
+               (+ x y)))
+         (f1 (future (+ 100 1)))
+         (f2 (future (+ 200 2)))
+         (f3 (future (+ 300 3)))
+         (fsum (+ (force f1) (+ (force f2) (force f3))))
+         (tr (xa-try (lambda ()
+                       (par-let
+                         ((a (error "boom-0")) (b (+ 1 1)) (c (+ 2 2)) (d (+ 3 3))
+                          (e (+ 4 4)) (f (+ 5 5)) (g (+ 6 6)) (h (+ 7 7)))
+                         (+ b (+ c (+ d (+ e (+ f (+ g h))))))))))
+         (trap-ok (and (vecp tr) (= (len tr) 2) (eq (vec-ref tr 0) 'err))))
+    (list (= l1 110) (= fsum 606) trap-ok)))
+
+;; Entry point returning exact deterministic checksums and invariant flags.
+(def main () -> (list any) !try
+  (let ((w1 (pmap-waves 100 0))
+        (w2 (par-let-waves 100 0))
+        (w3 (slab-waves 6 0))
+        (w4 (l1-fut-trap-check)))
+    (list (= w1 820000) (= w2 92800) (= w3 1008) w4)))
