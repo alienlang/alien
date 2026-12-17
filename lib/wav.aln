@@ -203,11 +203,20 @@
              (t (res/Ok (with-data st body declared))))))
         (t (res/Ok st)))))
 
+  ;; True when s[p .. p+4) is a printable ASCII RIFF chunk FourCC (0x20..0x7E); caller checks p + 8 <= end.
+  (def- ascii-fourcc? ((s str) (p i64)) -> bool
+    (let ((b0 (byte s p)) (b1 (byte s (fx+ p 1))) (b2 (byte s (fx+ p 2))) (b3 (byte s (fx+ p 3))))
+      (and (fx>= b0 32) (fx<= b0 126) (fx>= b1 32) (fx<= b1 126)
+           (fx>= b2 32) (fx<= b2 126) (fx>= b3 32) (fx<= b3 126))))
+
   ;; Walks the chunks of s[p .. end) for at most budget more chunks; a data chunk reaching the end stops the walk.
-  ;; Only the first 64 chunk ids are recorded, and chunks other than fmt, ds64 and data allocate nothing.
-  (def- walk ((st WSt) (s str) (p i64) (end i64) (budget i64) (nids i64)) -> (res/Result WSt str)
+  ;; After an unfinalized RF64 data chunk (size=0xFFFFFFFF, ds64=0) once fmt has been seen, stop-non-ascii becomes true
+  ;; so any non-ASCII FourCC (raw PCM or silence) ends the walk while valid printable metadata chunks still parse and
+  ;; remain subject to the chunk budget.
+  (def- walk ((st WSt) (s str) (p i64) (end i64) (budget i64) (nids i64) (stop-non-ascii bool)) -> (res/Result WSt str)
     (cond
       ((fx> (fx+ p 8) end) (res/Ok st))
+      ((and stop-non-ascii (not (ascii-fourcc? s p))) (res/Ok st))
       ((fx<= budget 0) (res/Err "wav: too many chunks"))
       (t
        (let* ((size (bytes-u32-at s (fx+ p 4)))
@@ -216,14 +225,16 @@
               (st1 (if (or (fx>= nids 64) (and (equal id "ds64") (wst-rf64 st))) st (with-id st id (wst-ds64 st))))
               (eff-size (if (and (equal id "data") (fx= size 4294967295) (fx>= (wst-ds64 st) 0)) (wst-ds64 st) size))
               (next (fx+ (fx+ (fx+ p 8) eff-size) (fxand eff-size 1))))
-         (if (not known) (walk st1 s next end (fx- budget 1) (fx+ nids 1))
+         (if (not known) (walk st1 s next end (fx- budget 1) (fx+ nids 1) stop-non-ascii)
            (match (walk-chunk st1 s p id size end)
              ((res/Err e) (res/Err e))
              ((res/Ok st2)
-              (if (and (equal id "data")
-                       (fx>= (fx+ (wst-doff st2) (wst-dsize st2)) end))
+              (if (and (equal id "data") (fx>= (fx+ (wst-doff st2) (wst-dsize st2)) end))
                 (res/Ok st2)
-                (walk st2 s next end (fx- budget 1) (fx+ nids 1))))))))))
+                (let ((stop2 (or stop-non-ascii
+                                 (and (equal id "data") (fx= size 4294967295)
+                                      (fx= (wst-ds64 st) 0) (fx>= (wst-tag st2) 0)))))
+                  (walk st2 s next end (fx- budget 1) (fx+ nids 1) stop2))))))))))
 
   ;; Builds the WavInfo from a finished walk, checking the required chunks and the allocation limits.
   (def- finish-info ((st WSt) (lim pcm/AudioLimits)) -> (res/Result WavInfo str)
@@ -247,7 +258,7 @@
              (n (len s))
              (end (if (and (not rf64) (fx>= rsize 4) (fx<= (fx+ rsize 8) n)) (fx+ rsize 8) n))
              (st0 (make-wst -1 0 0 0 0 0 0 0 -1 0 -1 nil rf64)))
-        (match (walk st0 s 12 end 16384 0)
+        (match (walk st0 s 12 end 16384 0 nil)
           ((res/Err e) (res/Err e))
           ((res/Ok st) (finish-info st lim))))))
 
