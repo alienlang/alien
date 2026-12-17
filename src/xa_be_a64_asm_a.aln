@@ -1886,6 +1886,18 @@
         xs
         (xa-be-a64-peep-retblk-rw xs dup-m nil)))))
 
+;; Collect local labels targeted by an unconditional `b`/`b-far` immediately following a `bl`/`blr` (cold-path rejoins)
+;; onto `acc` so `xa-be-a64-peep-merge-epilogues-bp` does not alias them into `.Ltm_*` epilogue labels.
+(def- xa-be-a64-peep-cold-rejoin-lbls (xs prev-call acc)
+  (if (null xs)
+    acc
+    (let* ((ins (car xs))
+           (op (car ins))
+           (r1 (cdr xs)))
+      (if (and prev-call (or (eq op 'b) (eq op 'b-far)) (xa-be-x64-peep-local-lbl-p (nth 1 ins)))
+        (xa-be-a64-peep-cold-rejoin-lbls r1 nil (put acc (nth 1 ins) t))
+        (xa-be-a64-peep-cold-rejoin-lbls r1 (or (eq op 'bl) (eq op 'blr)) acc)))))
+
 ;; Tail-merge identical framed/MV return & tail-call epilogues, `rt_val_t` return tails,
 ;; and identical unreachable-by-fallthrough `ret` blocks inside functions (preserving `bp-lbls`).
 (def- xa-be-a64-peep-merge-epilogues-bp (xs bp-lbls)
@@ -1905,7 +1917,8 @@
                       xs
                       (let ((rw (xa-be-a64-peep-epi-rw xs plan-m (map) nil nil has-mv)))
                         (if (car rw)
-                          (xa-be-a64-peep-strip-dead-blks (xa-be-a64-peep-thread-jmps-bp (cdr rw) bp-lbls))
+                          (let ((keep-lbls (xa-be-a64-peep-cold-rejoin-lbls xs nil (if (null bp-lbls) (map) bp-lbls))))
+                            (xa-be-a64-peep-strip-dead-blks (xa-be-a64-peep-thread-jmps-bp (cdr rw) keep-lbls)))
                           xs)))))))
       (xa-be-a64-peep-dedup-ret-blks xs1 bp-lbls))))
 
