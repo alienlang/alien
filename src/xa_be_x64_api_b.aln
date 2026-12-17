@@ -1097,15 +1097,17 @@
 (def- xa-be-x64-r1w-ipra-tgt-p (tgt ipra-m)
   (and (stringp tgt) (not (null ipra-m)) (has ipra-m tgt)))
 
-;; Seed all leading `"val"` destinations `0..3` of a non-IPRA, non-`$f64` `mv-exact` direct user call into `ok-val`
-;; (`rax/rdx/rcx/r8` all receive `vkind = 1, nfx = 0` in `xav-amir-call-post-st` without `mov $7` / `cmovge`).
+;; Seed all `"val"` GPR destinations `0..3` of a non-IPRA, non-`$f64` `mv-exact` direct user call into `ok-val`
+;; (ignoring `f64`/`f32` lanes without advancing `idx`, skipping raw `i64` GPR lanes while advancing `idx`).
 (def- xa-be-x64-r1w-seed-mv-vals (ds idx ok-val)
   (if (or (null ds) (fx>= idx 4))
     ok-val
-    (let ((d (car ds)))
-      (if (equal (str (xa-air-v-param-type d)) "val")
-        (xa-be-x64-r1w-seed-mv-vals (cdr ds) (fx+ idx 1) (put ok-val (xa-air-v-dst-name d) t))
-        ok-val))))
+    (let* ((d (car ds))
+           (ty (str (xa-air-v-param-type d))))
+      (cond
+        ((or (equal ty "f64") (equal ty "f32")) (xa-be-x64-r1w-seed-mv-vals (cdr ds) idx ok-val))
+        ((equal ty "val") (xa-be-x64-r1w-seed-mv-vals (cdr ds) (fx+ idx 1) (put ok-val (xa-air-v-dst-name d) t)))
+        (t (xa-be-x64-r1w-seed-mv-vals (cdr ds) (fx+ idx 1) ok-val))))))
 
 ;; True when `ins` is a `call`/`call.u`/`call.clo`/`call.rt` whose `"val"` dst in `rax` unconditionally gets `vkind = 1, nfx = 0`.
 (def- xa-be-x64-r1w-call-vk1-p (op as ipra-m)

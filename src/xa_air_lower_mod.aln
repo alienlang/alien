@@ -2347,53 +2347,72 @@
     (xa-air-l-rcc-push-call-args (cdr args) (if (pairp ptys) (cdr ptys) nil) shad
       (cons (cons (car args) (cons (if (and (pairp ptys) (equal (car ptys) "f64")) 'f64 'none) shad)) stk))))
 
-;; Extends `shad` with every binder name introduced by `bs`, marking any rebinding of parameter `p` as `'rebound`.
-(def- xa-air-l-rcc-bind-shad (bs p shad)
+;; Extends `shad` with every binder name introduced by `bs`, marking each as `t` (clearing any outer `'watch` alias).
+(def- xa-air-l-rcc-bind-shad (bs shad)
   (cond
-    ((not (pairp bs))
-     (let ((n (xa-air-l-dual-binder-name bs)))
-       (if (stringp n) (xa-sb-put n (if (equal n p) 'rebound t) shad) shad)))
+    ((not (pairp bs)) (let ((n (xa-air-l-dual-binder-name bs))) (if (stringp n) (xa-sb-put n t shad) shad)))
     (t
      (let ((n (xa-air-l-dual-binder-name (car bs))))
-       (xa-air-l-rcc-bind-shad (cdr bs) p (if (stringp n) (xa-sb-put n (if (equal n p) 'rebound t) shad) shad))))))
+       (xa-air-l-rcc-bind-shad (cdr bs) (if (stringp n) (xa-sb-put n t shad) shad))))))
 
-;; Pushes `let`/`let*` binding initializers (sequentially updating `shad` when `star`) and body forms onto `stk`.
-(def- xa-air-l-rcc-push-let (bs star body tl p shad oshad stk)
-  (if (not (pairp bs))
-    (xa-air-l-rcc-push-body body tl shad stk)
-    (let* ((b (car bs))
-           (isch (if star shad oshad))
-           (s1 (if (and (pairp b) (pairp (cdr b))) (xa-air-l-rcc-push-none (cdr b) isch stk) stk))
-           (n (xa-air-l-dual-binder-name b))
-           (nshad (if (stringp n) (xa-sb-put n (if (equal n p) 'rebound t) shad) shad)))
-      (xa-air-l-rcc-push-let (cdr bs) star body tl p nshad oshad s1))))
+;; Push the last body form of each `cond`/`case` clause onto `stk` for watched-alias tail scanning.
+(def- xa-air-l-rcc-watch-cls (cls stk)
+  (if (not (pairp cls)) stk
+    (xa-air-l-rcc-watch-cls (cdr cls)
+      (if (and (pairp (car cls)) (pairp (cdr (car cls)))) (xa-air-l-rcc-push-last (cdr (car cls)) stk) stk))))
 
-;; Soundness & profitability check for a raw `f64` parameter `p`: true when every unshadowed occurrence in the body is
-;; consumed unboxed (an unshadowed f64 builtin operand, a raw-position argument of an unshadowed raw-convention call in
-;; `pm`, an unshadowed packed setter lane, or a tail result of a raw-return function when `rraw`, also through the arms
-;; of an `if`/`cond` and the tail of a `let` in such a position), so H->L lowering never re-boxes `p` and preserves `eq`
-;; object identity. Worklist items are `(expr ctx . shad)`.
-(def- xa-air-l-rcc-uses-ok-p (stk p rraw fpar pm fn-sigs)
-  (if (null stk)
-    t
-    (let* ((it (car stk))
-           (e (car it))
-           (tl (car (cdr it)))
-           (shad (cdr (cdr it)))
-           (rem (cdr stk)))
+;; True when any tail leaf of `stk` (direct symbol or `if`/`cond`/`case`/`progn` tail spine, never descending into nested
+;; `let`/calls) is `'watch` in `shad` (strictly O(tail-spine) per initializer, O(N) total across sequential or nested lets).
+(def- xa-air-l-rcc-tail-watch-p (stk shad)
+  (if (null stk) nil
+    (let ((e (car stk)))
       (cond
         ((symbolp e)
-         (if (and (equal (symbol-to-string e) p) (not (eq (xa-sb-get-val p shad) 'rebound))
+         (if (eq (xa-sb-get-val (symbol-to-string e) shad) 'watch) t (xa-air-l-rcc-tail-watch-p (cdr stk) shad)))
+        ((and (pairp e) (symbolp (car e)))
+         (let ((h (symbol-to-string (car e))) (as (cdr e)))
+           (cond
+             ((and (equal h "if") (pairp as))
+              (xa-air-l-rcc-tail-watch-p (if (pairp (cdr as)) (xa-append-fast (cdr as) (cdr stk)) (cdr stk)) shad))
+             ((or (equal h "cond") (equal h "case"))
+              (xa-air-l-rcc-tail-watch-p
+                (xa-air-l-rcc-watch-cls (if (equal h "case") (if (pairp as) (cdr as) nil) as) (cdr stk)) shad))
+             ((equal h "progn") (xa-air-l-rcc-tail-watch-p (xa-air-l-rcc-push-last as (cdr stk)) shad))
+             (t (xa-air-l-rcc-tail-watch-p (cdr stk) shad)))))
+        (t (xa-air-l-rcc-tail-watch-p (cdr stk) shad))))))
+
+;; Push `let`/`let*` binding initializers and body onto `stk` in one O(N) pass: any local `n` whose initializer `iv` can
+;; yield a `'watch` variable receives `'f64` context and marks `n -> 'watch` in the body scope, while non-aliasing binders
+;; mark `n -> t` (properly shadowing builtins and outer `'watch` names across all remaining `let`/`let*` bindings and body).
+(def- xa-air-l-rcc-push-let (bs star body tl shad oshad stk)
+  (if (not (pairp bs)) (xa-air-l-rcc-push-body body tl shad stk)
+    (let* ((b (car bs)) (isch (if star shad oshad)) (n (xa-air-l-dual-binder-name b))
+           (iv (if (and (pairp b) (pairp (cdr b)) (null (cdr (cdr b)))) (car (cdr b)) nil))
+           (watch-n (and (stringp n) (not (null iv)) (xa-air-l-rcc-tail-watch-p (list iv) isch)))
+           (nshad (if (stringp n) (xa-sb-put n (if watch-n 'watch t) shad) shad))
+           (s1 (if (and (pairp b) (pairp (cdr b)))
+                 (if watch-n (cons (cons iv (cons 'f64 isch)) stk) (xa-air-l-rcc-push-none (cdr b) isch stk))
+                 stk)))
+      (xa-air-l-rcc-push-let (cdr bs) star body tl nshad oshad s1))))
+
+;; Soundness & profitability check for a raw `f64` parameter (seeded as `'watch` in `shad`): true when every unshadowed
+;; occurrence of that parameter and its local `let`/`let*` aliases is consumed unboxed (an unshadowed f64 builtin operand,
+;; a raw-position argument of an unshadowed raw-convention call in `pm`, an unshadowed packed setter lane, or a tail result
+;; of a raw-return function when `rraw`, also through `if`/`cond`/`case`/`let`), so H->L lowering never re-boxes it and
+;; preserves `eq` object identity. Single-pass strictly O(N); worklist items are `(expr ctx . shad)`.
+(def- xa-air-l-rcc-uses-ok-p (stk rraw fpar pm fn-sigs)
+  (if (null stk) t
+    (let* ((it (car stk)) (e (car it)) (tl (car (cdr it))) (shad (cdr (cdr it))) (rem (cdr stk)))
+      (cond
+        ((symbolp e)
+         (if (and (eq (xa-sb-get-val (symbol-to-string e) shad) 'watch)
                   (not (eq tl 'f64)) (not (and rraw (eq tl 'tail))))
            nil
-           (xa-air-l-rcc-uses-ok-p rem p rraw fpar pm fn-sigs)))
-        ((not (pairp e)) (xa-air-l-rcc-uses-ok-p rem p rraw fpar pm fn-sigs))
-        ((not (symbolp (car e))) (xa-air-l-rcc-uses-ok-p (xa-air-l-rcc-push-none e shad rem) p rraw fpar pm fn-sigs))
+           (xa-air-l-rcc-uses-ok-p rem rraw fpar pm fn-sigs)))
+        ((not (pairp e)) (xa-air-l-rcc-uses-ok-p rem rraw fpar pm fn-sigs))
+        ((not (symbolp (car e))) (xa-air-l-rcc-uses-ok-p (xa-air-l-rcc-push-none e shad rem) rraw fpar pm fn-sigs))
         (t
-         (let* ((hn0 (symbol-to-string (car e)))
-                (hn (xa-bi-name hn0))
-                (args (cdr e))
-                (shd (xa-sb-has-p hn0 shad))
+         (let* ((hn0 (symbol-to-string (car e))) (hn (xa-bi-name hn0)) (args (cdr e)) (shd (xa-sb-has-p hn0 shad))
                 (cls (if shd 0 (xa-air-l-rcc-f64-op-class hn fn-sigs))))
            (xa-air-l-rcc-uses-ok-p
              (cond
@@ -2408,13 +2427,11 @@
                   (cons (cons (car args) (cons 'none shad)) (xa-air-l-rcc-push-clauses-ctx (cdr args) tl t shad rem))
                   rem))
                ((or (equal hn0 "let") (equal hn0 "let*"))
-                (if (pairp args)
-                  (xa-air-l-rcc-push-let (car args) (equal hn0 "let*") (cdr args) tl p shad shad rem)
-                  rem))
+                (if (pairp args) (xa-air-l-rcc-push-let (car args) (equal hn0 "let*") (cdr args) tl shad shad rem) rem))
                ((or (equal hn0 "bind") (equal hn0 "mv-let"))
                 (if (and (pairp args) (pairp (cdr args)))
                   (cons (cons (nth 1 args) (cons 'none shad))
-                    (xa-air-l-rcc-push-body (cdr (cdr args)) tl (xa-air-l-rcc-bind-shad (car args) p shad) rem))
+                    (xa-air-l-rcc-push-body (cdr (cdr args)) tl (xa-air-l-rcc-bind-shad (car args) shad) rem))
                   rem))
                ((equal hn0 "progn") (xa-air-l-rcc-push-body args tl shad rem))
                ((or (equal hn0 "and") (equal hn0 "or")) (xa-air-l-rcc-push-body args (if (eq tl 'f64) 'none tl) shad rem))
@@ -2423,13 +2440,13 @@
                   (let ((lbody (if (and (pairp (cdr args)) (symbolp (nth 1 args)) (equal (symbol-to-string (nth 1 args)) "->"))
                                  (cdr (cdr (cdr args)))
                                  (cdr args))))
-                    (xa-air-l-rcc-push-none lbody (xa-air-l-rcc-bind-shad (car args) p shad) rem))
+                    (xa-air-l-rcc-push-none lbody (xa-air-l-rcc-bind-shad (car args) shad) rem))
                   rem))
                ((fx> cls 0) (xa-air-l-rcc-push-f64-args args cls fpar fn-sigs shad rem))
                ((and (not shd) (xa-air-l-rcc-fset-p hn args fn-sigs)) (xa-air-l-rcc-push-set-args args shad rem))
                ((and (not shd) (xa-sb-has-p hn0 pm)) (xa-air-l-rcc-push-call-args args (xa-sb-get-val hn0 pm) shad rem))
                (t (xa-air-l-rcc-push-none args shad rem)))
-             p rraw fpar pm fn-sigs)))))))
+             rraw fpar pm fn-sigs)))))))
 
 ;; True for a 3-argument `f64-vec-set` / `f32-vec-set` builtin call, whose lane value H->L lowering stores unboxed
 ;; (the packed setter's cold path re-boxes it), so a raw `f64` parameter in that position needs no box.
@@ -2448,43 +2465,36 @@
 
 ;; Proven-f64 parameter names of a function: the source names at the `f64` positions of `ptys`.
 (def- xa-air-l-rcc-fpar (names ptys acc)
-  (if (or (null names) (null ptys))
-    acc
+  (if (or (null names) (null ptys)) acc
     (xa-air-l-rcc-fpar (cdr names) (cdr ptys)
       (if (and (equal (car ptys) "f64") (stringp (car names))) (xa-sb-put (car names) t acc) acc))))
 
 ;; Re-check each raw position of one function's representation list under parameter shadow map `shad0`; returns the new list.
 (def- xa-air-l-rcc-recheck (names ptys body rraw fpar pm fn-sigs shad0 acc)
-  (if (null ptys)
-    (reverse acc)
+  (if (null ptys) (reverse acc)
     (let ((ok (or (not (equal (car ptys) "f64"))
-                  (xa-air-l-rcc-uses-ok-p (xa-air-l-rcc-push-body body 'tail shad0 nil) (car names) rraw fpar pm fn-sigs))))
+                  (and (stringp (car names))
+                       (xa-air-l-rcc-uses-ok-p
+                         (xa-air-l-rcc-push-body body 'tail (xa-sb-put (car names) 'watch shad0) nil)
+                         rraw fpar pm fn-sigs)))))
       (xa-air-l-rcc-recheck (cdr names) (cdr ptys) body rraw fpar pm fn-sigs shad0 (cons (if ok (car ptys) "val") acc)))))
 
 ;; One pass of the raw-parameter profitability fixpoint over `defs`; returns `(pm . changed)`.
 (def- xa-air-l-rcc-param-pass (defs pm0 pm rset fpars fn-sigs changed)
-  (if (null defs)
-    (cons pm changed)
-    (let* ((d (car defs))
-           (nm (nth 0 d))
-           (ptys (if (stringp nm) (xa-sb-get-val nm pm) nil)))
-      (if (null ptys)
-        (xa-air-l-rcc-param-pass (cdr defs) pm0 pm rset fpars fn-sigs changed)
+  (if (null defs) (cons pm changed)
+    (let* ((d (car defs)) (nm (nth 0 d)) (ptys (if (stringp nm) (xa-sb-get-val nm pm) nil)))
+      (if (null ptys) (xa-air-l-rcc-param-pass (cdr defs) pm0 pm rset fpars fn-sigs changed)
         (let* ((np (xa-air-l-rcc-recheck (nth 9 d) ptys (nth 4 d) (xa-sb-has-p nm rset) (xa-sb-get-val nm fpars) pm
                      fn-sigs (xa-air-l-dual-bind-names (nth 9 d) (map)) nil))
                (same (equal np ptys)))
           (xa-air-l-rcc-param-pass (cdr defs) pm0
-            (cond
-              (same pm)
-              ((xa-air-l-rcc-any-f64-p np) (xa-sb-put nm np pm))
-              (t (del pm nm)))
+            (cond (same pm) ((xa-air-l-rcc-any-f64-p np) (xa-sb-put nm np pm)) (t (del pm nm)))
             rset fpars fn-sigs (or changed (not same))))))))
 
 ;; Greatest fixpoint of raw parameter positions (bounded; on exhaustion no parameter is raw).
 (def- xa-air-l-rcc-param-fix (defs pm rset fpars fn-sigs iters)
   (cond
-    ((fx= (map-len pm) 0) pm)
-    ((fx<= iters 0) (map))
+    ((fx= (map-len pm) 0) pm) ((fx<= iters 0) (map))
     (t
      (let ((r (xa-air-l-rcc-param-pass defs pm pm rset fpars fn-sigs nil)))
        (if (cdr r) (xa-air-l-rcc-param-fix defs (car r) rset fpars fn-sigs (fx- iters 1)) (car r))))))
@@ -2492,14 +2502,10 @@
 ;; Statically-f64 name sets of every function in `pm`: its proven-f64 parameters plus the let-bound names
 ;; xa-air-l-rcc-let-fpar finds through select chains up to 32 locals deep (a 4-way heap sift-down tournament is 6 deep).
 (def- xa-air-l-rcc-fpars (defs pm fn-sigs acc)
-  (if (null defs)
-    acc
-    (let* ((d (car defs))
-           (nm (nth 0 d))
-           (ptys (if (stringp nm) (xa-sb-get-val nm pm) nil)))
+  (if (null defs) acc
+    (let* ((d (car defs)) (nm (nth 0 d)) (ptys (if (stringp nm) (xa-sb-get-val nm pm) nil)))
       (xa-air-l-rcc-fpars (cdr defs) pm fn-sigs
-        (if (null ptys)
-          acc
+        (if (null ptys) acc
           (xa-sb-put nm (xa-air-l-rcc-let-fpar (nth 4 d) (xa-air-l-rcc-fpar (nth 9 d) ptys (map)) fn-sigs 32) acc))))))
 
 ;; `fpar` plus the `let` / `let*` names of `body` every binding of which is statically an f64 (an f64 builtin result, a
@@ -2514,17 +2520,14 @@
 ;; Adds the names of `ks` absent from `bad` to `fpar`.
 (def- xa-air-l-rcc-let-merge (ks bad fpar)
   (cond
-    ((null ks) fpar)
-    ((xa-sb-has-p (car ks) bad) (xa-air-l-rcc-let-merge (cdr ks) bad fpar))
+    ((null ks) fpar) ((xa-sb-has-p (car ks) bad) (xa-air-l-rcc-let-merge (cdr ks) bad fpar))
     (t (xa-air-l-rcc-let-merge (cdr ks) bad (xa-sb-put (car ks) t fpar)))))
 
 ;; Worklist walk over expressions `stk` classifying every `let` / `let*` binding name as statically f64 (`good`) or
 ;; not (`bad`); returns `(good . bad)`.
 (def- xa-air-l-rcc-let-scan (stk fpar fn-sigs good bad)
-  (if (null stk)
-    (cons good bad)
-    (let* ((e (car stk))
-           (hn (if (and (pairp e) (symbolp (car e))) (symbol-to-string (car e)) "")))
+  (if (null stk) (cons good bad)
+    (let* ((e (car stk)) (hn (if (and (pairp e) (symbolp (car e))) (symbol-to-string (car e)) "")))
       (cond
         ((not (pairp e)) (xa-air-l-rcc-let-scan (cdr stk) fpar fn-sigs good bad))
         ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (xa-air-l-rcc-let-scan (cdr stk) fpar fn-sigs good bad))
@@ -2536,12 +2539,10 @@
 ;; Classifies the bindings `bs` of one `let` (see xa-air-l-rcc-let-scan), pushing their inits and the body forms `body`
 ;; onto `stk`; returns `(good bad stk)`.
 (def- xa-air-l-rcc-let-binds (bs fpar fn-sigs good bad body stk)
-  (if (not (pairp bs))
-    (list good bad (xa-air-l-rcc-push-all body stk))
+  (if (not (pairp bs)) (list good bad (xa-air-l-rcc-push-all body stk))
     (let* ((b (car bs))
            (v (cond ((symbolp b) b) ((and (pairp b) (pairp (car b))) (car (car b))) ((pairp b) (car b)) (t nil)))
-           (nm (if (symbolp v) (symbol-to-string v) nil))
-           (init (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil))
+           (nm (if (symbolp v) (symbol-to-string v) nil)) (init (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil))
            (ok (and (not (null nm)) (pairp b) (pairp (cdr b)) (xa-air-l-rcc-known-f64-tails-p (list init) fpar fn-sigs))))
       (xa-air-l-rcc-let-binds (cdr bs) fpar fn-sigs
         (if (and ok (not (null nm))) (xa-sb-put nm t good) good)
@@ -2549,41 +2550,31 @@
         body (if (pairp b) (xa-air-l-rcc-push-all (cdr b) stk) stk)))))
 
 ;; Pushes every element of a (possibly improper) list onto `stk`.
-(def xa-air-l-rcc-push-all (xs stk)
-  (if (pairp xs) (xa-air-l-rcc-push-all (cdr xs) (cons (car xs) stk)) stk))
+(def xa-air-l-rcc-push-all (xs stk) (if (pairp xs) (xa-air-l-rcc-push-all (cdr xs) (cons (car xs) stk)) stk))
 
 ;; Choose the unboxed-f64 representations (original definitions `defs`, final closed-world context `ctx`, at most
 ;; `fcap` raw parameters per function) and return the updated signature table.
 (def xa-air-l-rcc-apply (defs ctx fcap fn-sigs)
-  (let* ((sr (xa-air-l-rcc-seed defs ctx (map) (map)))
-         (pmu (car sr))
-         (pm0 (xa-air-l-rcc-cap-map (map-keys pmu) pmu fcap (map)))
-         (rset0 (cdr sr))
-         (rset (if (fx= (map-len rset0) 0)
-                 rset0
+  (let* ((sr (xa-air-l-rcc-seed defs ctx (map) (map))) (pmu (car sr))
+         (pm0 (xa-air-l-rcc-cap-map (map-keys pmu) pmu fcap (map))) (rset0 (cdr sr))
+         (rset (if (fx= (map-len rset0) 0) rset0
                  (xa-air-l-rcc-ret-fix (xa-air-l-rcc-tail-map defs rset0 (xa-air-l-dual-skip ctx) (map)) rset0 (fx+ (map-len rset0) 2))))
-         (pm (if (fx= (map-len pm0) 0)
-               pm0
+         (pm (if (fx= (map-len pm0) 0) pm0
                (let ((pdefs (xa-air-l-rcc-filter-defs defs pmu nil)))
                  (xa-air-l-rcc-param-fix pdefs pm0 rset (xa-air-l-rcc-fpars pdefs pmu fn-sigs (map)) fn-sigs (fx+ (map-len pm0) 8)))))
          (names (xa-air-l-rcc-union (map-keys pm) rset)))
-    (if (null names)
-      fn-sigs
-      (xa-air-l-rcc-attach-direct names pm rset fn-sigs))))
+    (if (null names) fn-sigs (xa-air-l-rcc-attach-direct names pm rset fn-sigs))))
 
 ;; Names of `xs` plus the keys of `m` not already in `xs`.
-(def- xa-air-l-rcc-union (xs m)
-  (xa-air-l-rcc-union-loop (map-keys m) (xa-air-l-rcc-name-set xs (map)) xs))
+(def- xa-air-l-rcc-union (xs m) (xa-air-l-rcc-union-loop (map-keys m) (xa-air-l-rcc-name-set xs (map)) xs))
 
 ;; Set of names.
-(def xa-air-l-rcc-name-set (xs acc)
-  (if (null xs) acc (xa-air-l-rcc-name-set (cdr xs) (xa-sb-put (car xs) t acc))))
+(def xa-air-l-rcc-name-set (xs acc) (if (null xs) acc (xa-air-l-rcc-name-set (cdr xs) (xa-sb-put (car xs) t acc))))
 
 ;; Append the names not in `seen`.
 (def- xa-air-l-rcc-union-loop (ks seen acc)
   (cond
-    ((null ks) acc)
-    ((xa-sb-has-p (car ks) seen) (xa-air-l-rcc-union-loop (cdr ks) seen acc))
+    ((null ks) acc) ((xa-sb-has-p (car ks) seen) (xa-air-l-rcc-union-loop (cdr ks) seen acc))
     (t (xa-air-l-rcc-union-loop (cdr ks) (xa-sb-put (car ks) t seen) (cons (car ks) acc)))))
 
 ;; The `(ptys . rty)` representation of function `nm` in `fn-sigs`, or nil for the boxed convention.
@@ -2596,8 +2587,7 @@
   (cond
     ((null defs) nil)
     ((let ((d (car defs)))
-       (and (null (nth 5 d)) (not (equal (nth 0 d) tfn))
-            (equal (nth 2 d) 1) (pairp (nth 7 d)) (null (cdr (nth 7 d)))))
+       (and (null (nth 5 d)) (not (equal (nth 0 d) tfn)) (equal (nth 2 d) 1) (pairp (nth 7 d)) (null (cdr (nth 7 d)))))
      t)
     (t (xa-air-l-cw-any-retguard-p (cdr defs) tfn))))
 
@@ -2607,8 +2597,7 @@
         (defs (nth 1 sd)))
     (if (or (not (null (xa-cmod-trace-fn cmod))) (xa-cmod-no-typecheck-p cmod))
       (list fn-sigs (xa-vlin-sv-strip-defs defs cmod))
-      (let* ((locals (xa-cmod-xcmlocals cmod))
-             (exports (xa-air-l-cw-export-set (xa-cmod-xcmexports cmod) (map)))
+      (let* ((locals (xa-cmod-xcmlocals cmod)) (exports (xa-air-l-cw-export-set (xa-cmod-xcmexports cmod) (map)))
              (cands0 (xa-air-l-cw-cands defs locals exports tfn (map)))
              (dset (if (xa-air-l-dual-on-p cmod) (xa-air-l-dual-cands defs locals exports fn-sigs cmod tfn cands0 (map)) (map)))
              (cands (xa-air-l-dual-merge (map-keys dset) dset cands0)))
@@ -2616,8 +2605,7 @@
           (list fn-sigs (xa-vlin-sv-strip-defs defs cmod))
           (let* ((sqs (xa-air-l-cw-setq-sets defs nil))
                  (sr (xa-air-l-cwh-solve-fast defs sqs cands fn-sigs (xa-cwh-elig defs locals exports tfn (map))))
-                 (res (if (fx> (map-len dset) 0)
-                        (xa-air-l-dual-finish defs sqs sr dset fn-sigs cmod tfn)
+                 (res (if (fx> (map-len dset) 0) (xa-air-l-dual-finish defs sqs sr dset fn-sigs cmod tfn)
                         (list (xa-air-l-rcc-apply defs (car sr) (xa-air-l-rcc-fp-cap cmod) fn-sigs)
                           (xa-cwh-apply-defs (xa-air-l-cw-rewrite-defs defs (car sr) (cdr sr) cmod tfn nil) sqs
                             (vec-ref (car sr) 10) nil)))))
@@ -2634,11 +2622,7 @@
 ;; True for a single return guard descriptor the inline accessor can test without trapping: none, or one descriptor
 ;; `xa-air-l-sacc-gk-ok-p` accepts.
 (def- xa-air-l-sacc-rg-ok-p (rgs)
-  (cond
-    ((null rgs) t)
-    ((not (pairp rgs)) nil)
-    ((not (null (cdr rgs))) nil)
-    (t (xa-air-l-sacc-gk-ok-p (car rgs)))))
+  (cond ((null rgs) t) ((not (pairp rgs)) nil) ((not (null (cdr rgs))) nil) (t (xa-air-l-sacc-gk-ok-p (car rgs)))))
 
 ;; True for a field guard descriptor that the non-trapping test (`xa-air-l-emit-guard-test-br`) and the trapping guard
 ;; (`xa-air-l-emit-one-retguard-nonopt`) both lower to the accessor's own return check: an `h.is`-testable kind, `int`
@@ -2646,8 +2630,7 @@
 ;; nullable or union of such descriptors. An untestable kind name stays excluded (the two forms would disagree).
 (def- xa-air-l-sacc-gk-ok-p (gk)
   (cond
-    ((stringp gk) (or (xa-air-l-gk-int-p gk) (xa-air-l-kind-testable-p (xa-air-l-gk-expand gk))))
-    ((not (pairp gk)) nil)
+    ((stringp gk) (or (xa-air-l-gk-int-p gk) (xa-air-l-kind-testable-p (xa-air-l-gk-expand gk)))) ((not (pairp gk)) nil)
     ((xa-air-l-gk-or-p gk) (xa-air-l-sacc-gks-ok-p (cdr gk)))
     ((eq (car gk) 'opt) (xa-air-l-sacc-gk-ok-p (xa-air-l-gk-opt-inner gk)))
     (t (or (eq (car gk) 'struct) (eq (car gk) 'raw-f64-struct) (eq (car gk) 'raw-i64-struct) (eq (car gk) 'adt)
@@ -2656,16 +2639,12 @@
 ;; True when every member of a union guard's (proper) member list passes `xa-air-l-sacc-gk-ok-p`.
 (def- xa-air-l-sacc-gks-ok-p (ms)
   (cond
-    ((null ms) t)
-    ((not (pairp ms)) nil)
-    ((xa-air-l-sacc-gk-ok-p (car ms)) (xa-air-l-sacc-gks-ok-p (cdr ms)))
-    (t nil)))
+    ((null ms) t) ((not (pairp ms)) nil) ((xa-air-l-sacc-gk-ok-p (car ms)) (xa-air-l-sacc-gks-ok-p (cdr ms))) (t nil)))
 
 ;; Field slot `k` when the single-form body `body` of a one-parameter definition is `(vec-ref p k)` on its parameter
 ;; `p` (the builtin, unshadowed by a definition or the parameter of that name) with a fixnum literal `k`, else nil.
 (def- xa-air-l-sacc-body-slot (params body fn-sigs)
-  (if (or (not (pairp params)) (not (null (cdr params))) (not (pairp body)) (not (null (cdr body))))
-    nil
+  (if (or (not (pairp params)) (not (null (cdr params))) (not (pairp body)) (not (null (cdr body)))) nil
     (let ((e (car body)))
       (if (and (xa-air-proper-list-p e) (fx= (xa-list-len e) 3) (symbolp (car e)) (symbolp (nth 1 e))
                (eq (nth 1 e) (car params)) (not (eq (car e) (car params))) (numberp (nth 2 e))
@@ -2680,11 +2659,8 @@
 ;; Accessor descriptor `(k nf tag rguards)` of scanned definition `d`, or nil when it is not an inlinable boxed struct
 ;; field accessor (one struct parameter, `(vec-ref p k)` body with `1 <= k <= nf`, one pure return, no raw convention).
 (def xa-air-l-sacc-entry (d fn-sigs cmod)
-  (let* ((fname (nth 0 d))
-         (fhit (xa-sb-get fname (xa-cmod-xcmfuns cmod)))
-         (ftypes (car (xa-cmod-typtbl cmod)))
-         (thit (if (null ftypes) nil (xa-sb-get fname ftypes)))
-         (sig (xa-sb-get-val fname fn-sigs))
+  (let* ((fname (nth 0 d)) (fhit (xa-sb-get fname (xa-cmod-xcmfuns cmod))) (ftypes (car (xa-cmod-typtbl cmod)))
+         (thit (if (null ftypes) nil (xa-sb-get fname ftypes))) (sig (xa-sb-get-val fname fn-sigs))
          (k (if (null fhit) nil (xa-air-l-sacc-body-slot (nth 2 (cdr fhit)) (nth 3 (cdr fhit)) fn-sigs)))
          (pts (if (null thit) nil (car (cdr thit))))
          (desc (if (and (pairp pts) (null (cdr pts))) (xa-air-l-cmod-struct-ret-guard (car pts) cmod) nil)))
@@ -2697,14 +2673,11 @@
 
 ;; Mark the signature of every inlinable boxed struct field accessor among `defs` with its descriptor.
 (def- xa-air-l-sacc-sigs (defs fn-sigs cmod)
-  (if (null defs)
-    fn-sigs
-    (let* ((e (xa-air-l-sacc-entry (car defs) fn-sigs cmod))
-           (nm (nth 0 (car defs)))
+  (if (null defs) fn-sigs
+    (let* ((e (xa-air-l-sacc-entry (car defs) fn-sigs cmod)) (nm (nth 0 (car defs)))
            (sig (if (null e) nil (xa-sb-get-val nm fn-sigs))))
       (xa-air-l-sacc-sigs (cdr defs)
-        (if (null e)
-          fn-sigs
+        (if (null e) fn-sigs
           (xa-sb-put nm (list (nth 0 sig) (nth 1 sig) (nth 2 sig) (nth 3 sig) (xa-air-l-nth-or-nil sig 4) nil 'sacc e) fn-sigs))
         cmod))))
 
@@ -2727,10 +2700,8 @@
 
 ;; Rebuild every definition record that has a `bcetbl` entry.
 (def- xa-air-l-bce-defs (defs bt acc)
-  (if (null defs)
-    (reverse acc)
-    (let* ((d (car defs))
-           (ent (if (and (pairp d) (stringp (nth 0 d))) (xa-sb-get-val (nth 0 d) bt) nil)))
+  (if (null defs) (reverse acc)
+    (let* ((d (car defs)) (ent (if (and (pairp d) (stringp (nth 0 d))) (xa-sb-get-val (nth 0 d) bt) nil)))
       (xa-air-l-bce-defs (cdr defs) bt (cons (if (pairp ent) (xa-air-l-bce-def d ent) d) acc)))))
 
 ;; One definition record with its parameter specs (slot 1) extended by entry `(ge0s lelens eqls lenks)`.
@@ -2740,24 +2711,19 @@
 
 ;; Group the parameter names linked by equal-length pairs `prs` into disjoint, transitively closed classes.
 (def- xa-air-l-bce-classes (prs groups)
-  (if (null prs)
-    groups
-    (xa-air-l-bce-classes (cdr prs) (xa-air-l-bce-link (car (car prs)) (cdr (car prs)) groups))))
+  (if (null prs) groups (xa-air-l-bce-classes (cdr prs) (xa-air-l-bce-link (car (car prs)) (cdr (car prs)) groups))))
 
 ;; Merge the classes of names `a` and `b`.
 (def- xa-air-l-bce-link (a b groups)
-  (let ((ga (xa-air-l-bce-group-of a groups))
-        (gb (xa-air-l-bce-group-of b groups)))
-    (if (and (not (null ga)) (equal ga gb))
-      groups
+  (let ((ga (xa-air-l-bce-group-of a groups)) (gb (xa-air-l-bce-group-of b groups)))
+    (if (and (not (null ga)) (equal ga gb)) groups
       (cons (xa-air-h2l-bce-union (if (null ga) (list a) ga) (if (null gb) (list b) gb))
         (xa-air-l-bce-drop-groups groups ga gb nil)))))
 
 ;; The class containing `nm`, else nil.
 (def- xa-air-l-bce-group-of (nm groups)
   (cond
-    ((null groups) nil)
-    ((xa-air-h2l-bce-mem-p nm (car groups)) (car groups))
+    ((null groups) nil) ((xa-air-h2l-bce-mem-p nm (car groups)) (car groups))
     (t (xa-air-l-bce-group-of nm (cdr groups)))))
 
 ;; `groups` without classes `ga` and `gb`.
@@ -2770,23 +2736,17 @@
 ;; Index of the class containing `nm` in `groups`, else nil.
 (def- xa-air-l-bce-group-idx (nm groups i)
   (cond
-    ((null groups) nil)
-    ((xa-air-h2l-bce-mem-p nm (car groups)) i)
+    ((null groups) nil) ((xa-air-h2l-bce-mem-p nm (car groups)) i)
     (t (xa-air-l-bce-group-idx nm (cdr groups) (fx+ i 1)))))
 
 ;; Value paired with name `nm` in an association list of `(name . value)` cells, else nil.
 (def xa-air-l-bce-assoc (nm al)
-  (cond
-    ((null al) nil)
-    ((equal (car (car al)) nm) (cdr (car al)))
-    (t (xa-air-l-bce-assoc nm (cdr al)))))
+  (cond ((null al) nil) ((equal (car (car al)) nm) (cdr (car al))) (t (xa-air-l-bce-assoc nm (cdr al)))))
 
 ;; Parameter specs `(name type facts)` with the facts of each name added.
 (def- xa-air-l-bce-params (ps ge0s lenks groups acc)
-  (if (null ps)
-    (reverse acc)
-    (let* ((p (car ps))
-           (pn (if (pairp p) (xa-air-ident-str (nth 0 p)) nil))
+  (if (null ps) (reverse acc)
+    (let* ((p (car ps)) (pn (if (pairp p) (xa-air-ident-str (nth 0 p)) nil))
            (f0 (if (and (pairp p) (pairp (cdr p)) (pairp (cdr (cdr p)))) (nth 2 p) nil))
            (lk (if (stringp pn) (xa-air-l-bce-assoc pn lenks) nil))
            (gi (if (stringp pn) (xa-air-l-bce-group-idx pn groups 0) nil))
@@ -2801,30 +2761,20 @@
 (def xa-air-l-scan-cmod (cmod0 top-fn ext-sigs)
   (let* ((cmod (xa-bor-cmod-with-ext (xa-rec-cmod-add-preds (xa-rstl-lower-cmod cmod0))))
          (tfn (cond
-                ((null top-fn) "xa_main")
-                ((and (stringp top-fn) (fx> (len top-fn) 0)) top-fn)
-                (t
-                 (let ((ts (xa-air-ident-str top-fn)))
-                   (if (stringp ts) ts "xa_main")))))
-         (tt (xa-cmod-typtbl cmod))
-         (ftypes (if (null tt) nil (car tt)))
-         (ffi (xa-cmod-ffi cmod))
+                ((null top-fn) "xa_main") ((and (stringp top-fn) (fx> (len top-fn) 0)) top-fn)
+                (t (let ((ts (xa-air-ident-str top-fn))) (if (stringp ts) ts "xa_main")))))
+         (tt (xa-cmod-typtbl cmod)) (ftypes (if (null tt) nil (car tt))) (ffi (xa-cmod-ffi cmod))
          (exts (if (pairp ffi) (car ffi) nil))
          (sigs-seed (xa-air-l-cmod-add-externs exts (if (null ext-sigs) (map) ext-sigs)))
          (dr (xa-air-l-cmod-scan-defs-loop
                (xa-cmod-xcmfunord cmod) (xa-cmod-xcmfuns cmod) cmod
                ftypes (xa-cmod-fncaps cmod) (xa-cmod-trace-fn cmod)
                sigs-seed nil)))
-    (if (xa-air-err-p dr)
-      dr
-      (let* ((fn-sigs0 (car (cdr dr)))
-             (defs-rev (cdr (cdr dr)))
-             (tops (xa-cmod-xcmtops cmod))
-             (sr (if (null tops)
-                   (xa-air-ok (xa-air-l-resolve-retcnts (reverse defs-rev) fn-sigs0))
+    (if (xa-air-err-p dr) dr
+      (let* ((fn-sigs0 (car (cdr dr))) (defs-rev (cdr (cdr dr))) (tops (xa-cmod-xcmtops cmod))
+             (sr (if (null tops) (xa-air-ok (xa-air-l-resolve-retcnts (reverse defs-rev) fn-sigs0))
                    (xa-air-l-scan-top-loop tops fn-sigs0 defs-rev nil tfn))))
-        (if (xa-air-err-p sr)
-          sr
+        (if (xa-air-err-p sr) sr
           (xa-air-ok (xa-air-l-loop-opt-apply (xa-air-l-std-getor-apply (xa-air-l-sacc-apply (xa-air-l-bce-apply (xa-air-l-cw-apply (cdr sr) cmod tfn) cmod) cmod) cmod) cmod)))))))
 
 ;; Marks every definition of an `-O2` module for the AIR-L loop pass (field 14: `'acr-preempt` under preemptive ACR,
@@ -2839,8 +2789,7 @@
 
 ;; Tail-recursive definition loop of xa-air-l-loop-opt-apply.
 (def- xa-air-l-loop-opt-defs (defs tag acc)
-  (if (null defs)
-    (reverse acc)
+  (if (null defs) (reverse acc)
     (let ((d (car defs)))
       (xa-air-l-loop-opt-defs (cdr defs) tag
         (cons (append (xa-dws-pad13 d 0 (if (fx> (xa-list-len d) 13) (nth 13 d) nil) nil) (list tag)) acc)))))
@@ -2849,39 +2798,27 @@
 ;; checker (`xa-check-fn-caps-mod`) already validated per-function `!dyn` requirements, so the
 ;; per-function declared-caps test in `xa-air-l-pure-clo-ok-p` is authoritative even when the
 ;; module has escaping effectful closures (`" ?xe " = 1`).
-(def xa-air-l-cmod-pure-clo-p (cmod pure-clo-verified)
-  (not (null pure-clo-verified)))
+(def xa-air-l-cmod-pure-clo-p (cmod pure-clo-verified) (not (null pure-clo-verified)))
 
 ;; Lower an entire compiler module (`cmod`) into a target-independent AIR-H module with converged
 ;; interprocedural effects.
 (def xa-air-l-lower-mod-cmod-opts (cmod top-fn opts)
-  (let* ((op (xa-air-l-cmod-parse-opts opts))
-         (mod-name (nth 0 op))
-         (pure-clo-verified (xa-air-l-cmod-pure-clo-p cmod (nth 1 op)))
-         (ext-sigs (nth 2 op))
-         (mn (let ((s (xa-air-ident-str mod-name)))
-               (if (stringp s) s "module")))
+  (let* ((op (xa-air-l-cmod-parse-opts opts)) (mod-name (nth 0 op))
+         (pure-clo-verified (xa-air-l-cmod-pure-clo-p cmod (nth 1 op))) (ext-sigs (nth 2 op))
+         (mn (let ((s (xa-air-ident-str mod-name))) (if (stringp s) s "module")))
          (tfn (cond
-                ((null top-fn) "xa_main")
-                ((and (stringp top-fn) (fx> (len top-fn) 0)) top-fn)
-                (t
-                 (let ((ts (xa-air-ident-str top-fn)))
-                   (if (stringp ts) ts "xa_main")))))
+                ((null top-fn) "xa_main") ((and (stringp top-fn) (fx> (len top-fn) 0)) top-fn)
+                (t (let ((ts (xa-air-ident-str top-fn))) (if (stringp ts) ts "xa_main")))))
          (sr (xa-air-l-scan-cmod cmod tfn ext-sigs)))
-    (if (xa-air-err-p sr)
-      sr
-      (let* ((fn-sigs (nth 0 (cdr sr)))
-             (defs (nth 1 (cdr sr)))
-             (cb-map (xa-ffi-collect-callback-map cmod))
+    (if (xa-air-err-p sr) sr
+      (let* ((fn-sigs (nth 0 (cdr sr))) (defs (nth 1 (cdr sr))) (cb-map (xa-ffi-collect-callback-map cmod))
              (has-cb (and (not (null cb-map)) (fx> (map-len cb-map) 0)))
              (has-ext (or (xa-air-l-has-extern-c-sigs-p fn-sigs) has-cb))
              (st0 (xa-air-l-mk-st fn-sigs (xa-air-l-cb-data-tbl cb-map) nil 0))
              (st0a (xa-air-l-st-set-opts st0 pure-clo-verified nil nil tfn))
              (lr (xa-air-l-lower-defs-loop defs st0a nil)))
-        (if (xa-air-err-p lr)
-          lr
-          (let* ((fns0 (car (cdr lr)))
-                 (data (cdr (cdr lr)))
+        (if (xa-air-err-p lr) lr
+          (let* ((fns0 (car (cdr lr))) (data (cdr (cdr lr)))
                  (fns (xa-air-l-tag-mod-locals (xa-air-l-fix-effects-opts fns0 nil) cmod tfn cb-map))
                  (mattrs (list "target-independent")))
             (xa-air-ok (xa-air-mk-mod mn data fns mattrs))))))))
@@ -2891,28 +2828,20 @@
   (xa-air-lower-mod-forms-ext mod-name forms top-fn-name pure-clo-verified nil))
 
 ;; Public API: lower module forms to AIR-H with a custom entry function name.
-(def xa-air-lower-mod-forms (mod-name forms top-fn-name)
-  (xa-air-lower-mod-forms-opts mod-name forms top-fn-name nil))
+(def xa-air-lower-mod-forms (mod-name forms top-fn-name) (xa-air-lower-mod-forms-opts mod-name forms top-fn-name nil))
 
 ;; Public API: lower module forms to AIR-H using the default `xa_main` entry function name.
-(def- xa-air-lower-forms (mod-name forms)
-  (xa-air-lower-mod-forms mod-name forms "xa_main"))
+(def- xa-air-lower-forms (mod-name forms) (xa-air-lower-mod-forms mod-name forms "xa_main"))
 
 ;; Public API: parse an ALIEN source string and lower it into an AIR-H module.
 (def xa-air-lower-str (mod-name src)
-  (if (not (stringp src))
-    (xa-air-err "air-lower: expected string source")
-    (let ((forms (xa-std-parse-lisp src)))
-      (xa-air-lower-forms mod-name forms))))
+  (if (not (stringp src)) (xa-air-err "air-lower: expected string source")
+    (let ((forms (xa-std-parse-lisp src))) (xa-air-lower-forms mod-name forms))))
 
 ;; Public API: parse, lower to AIR-H, verify, and pretty-print the module as AIR text.
 (def xa-air-lower-to-text (mod-name src)
   (let ((lr (xa-air-lower-str mod-name src)))
-    (if (xa-air-err-p lr)
-      lr
-      (let* ((mod (cdr lr))
-             (priv-p (xa-air-v-has-attr-p (xa-air-mod-attrs mod) "privileged"))
+    (if (xa-air-err-p lr) lr
+      (let* ((mod (cdr lr)) (priv-p (xa-air-v-has-attr-p (xa-air-mod-attrs mod) "privileged"))
              (vr (xa-air-verify-mod-opts mod priv-p)))
-        (if (null (car vr))
-          (xa-air-err (xa-air-l-join-errs (nth 1 vr) ""))
-          (xa-air-ok (xa-air-print-mod mod)))))))
+        (if (null (car vr)) (xa-air-err (xa-air-l-join-errs (nth 1 vr) "")) (xa-air-ok (xa-air-print-mod mod)))))))
