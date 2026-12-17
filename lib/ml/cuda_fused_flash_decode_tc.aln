@@ -376,9 +376,12 @@
            (slot-b (fx* npairs 4096))
            (smem-kv (fx* 3 slot-b))
            (smem-s (fx* npairs 256))
-           (nm (if (fx= npairs 1)
-                 (if fast-only (ffd-tc2w-fast-name dt paged) (ffd-tc2w-name dt paged))
-                 (if fast-only (ffd-tc-fast-name dt paged) (ffd-tc-name dt paged)))))
+           (nm
+             (cond
+               ((fx= npairs 1)
+                (if fast-only (ffd-tc2w-fast-name dt paged) (ffd-tc2w-name dt paged)))
+               (fast-only (ffd-tc-fast-name dt paged))
+               (t (ffd-tc-name dt paged)))))
       (append
         (ptx-hdr arch)
         (list
@@ -861,5 +864,4 @@
             "  mov.b32 {%h0, %h1}, %rb0; mov.b32 {%h2, %h3}, %rb1;"
             "  st.global.b16 [%rd13], %h0; st.global.b16 [%rd13+2], %h1; st.global.b16 [%rd13+4], %h2; st.global.b16 [%rd13+6], %h3;"
             "L_RT_RET:"
-            "  ret; }")))))
-)
+            "  ret; }"))))))

@@ -236,7 +236,6 @@
              (r (alias-dfs-push nbrs rep comp (cdr stk))))
         (alias-dfs-loop adj rep (car r) (cdr r)))))
 
-  ;; Assigns each slice in ks its connected-component representative in comp.
   ;; Precomputes slice-name -> connected-component representative map over :alias pairs in strict O(V + E)
   ;; using unordered map-fold (avoiding O(V log V) map-keys sorting).
   (def- build-alias-comp ((aliases (list (pair str str)))) -> any
