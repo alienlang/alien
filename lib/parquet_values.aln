@@ -11,7 +11,9 @@
   (export Vals Ints Floats Bytes Dict Prep prep-page prep-present prep-aux prep-end
           validate-page decode-dict fill-ints fill-floats fill-index byte-segs
           float-nans nan-map f64-at f32-at count-present vals-count dict-nan-map
-          dense32-from-u8 canon-f64-from-u8 all-dense-plain? concat-plain-8)
+          dense32-from-u8 canon-f64-from-u8 all-dense-plain? concat-plain-8
+          str-to-i64-into! str-to-i32-into! str-to-f64-into!
+          u8-to-i64-into! u8-to-i32-into! u8-to-f64-into!)
 
   ;; Decoded values by level entry. Ints hold BOOLEAN (0/1), INT32 and INT64 (full 64-bit lanes); Floats hold FLOAT
   ;; and DOUBLE widened to f64 with canonical NaNs, plus (entry . exact bits) for every non-canonical NaN; Bytes are
@@ -148,6 +150,81 @@
   ;; Widens n little-endian INT32 values directly from u8-vec b[0..4*n) into a fresh i64-vec.
   (def dense32-from-u8 ((b u8-vec) (n i64)) -> i64-vec
     (dense32-u8-loop b (i64-vec-make n 0) 0 (fx- n 7) n))
+
+  ;; Scalar tail for widening INT32 values from u8-vec b[0..4*cnt) into out[base..base+cnt).
+  (def- u8-to-i32-tail ((b &u8-vec) (out !i64-vec) (base i64) (k i64) (cnt i64)) -> !i64-vec
+    (if (fx>= k cnt) out
+      (u8-to-i32-tail b (i64-vec-set out (fx+ base k) (u64->i64 (u64-sar (u64-shl (u64 (u8-vec-u32-at b (fxshl k 2))) 32) 32)))
+                      base (fx+ k 1) cnt)))
+
+  ;; 8x-unrolled INT32 widening from borrowed &u8-vec b[0..4*cnt) directly into out[base..base+cnt) (zero alloc!).
+  (def- u8-to-i32-loop ((b &u8-vec) (out !i64-vec) (base i64) (k i64) (cnt8 i64) (cnt i64)) -> !i64-vec
+    (if (fx>= k cnt8) (u8-to-i32-tail b out base k cnt)
+      (let* ((p (fxshl k 2)) (o (fx+ base k))
+             ((v0 !i64-vec) (i64-vec-set out o (u64->i64 (u64-sar (u64-shl (u64 (u8-vec-u32-at b p)) 32) 32))))
+             ((v1 !i64-vec) (i64-vec-set v0 (fx+ o 1) (u64->i64 (u64-sar (u64-shl (u64 (u8-vec-u32-at b (fx+ p 4))) 32) 32))))
+             ((v2 !i64-vec) (i64-vec-set v1 (fx+ o 2) (u64->i64 (u64-sar (u64-shl (u64 (u8-vec-u32-at b (fx+ p 8))) 32) 32))))
+             ((v3 !i64-vec) (i64-vec-set v2 (fx+ o 3) (u64->i64 (u64-sar (u64-shl (u64 (u8-vec-u32-at b (fx+ p 12))) 32) 32))))
+             ((v4 !i64-vec) (i64-vec-set v3 (fx+ o 4) (u64->i64 (u64-sar (u64-shl (u64 (u8-vec-u32-at b (fx+ p 16))) 32) 32))))
+             ((v5 !i64-vec) (i64-vec-set v4 (fx+ o 5) (u64->i64 (u64-sar (u64-shl (u64 (u8-vec-u32-at b (fx+ p 20))) 32) 32))))
+             ((v6 !i64-vec) (i64-vec-set v5 (fx+ o 6) (u64->i64 (u64-sar (u64-shl (u64 (u8-vec-u32-at b (fx+ p 24))) 32) 32)))))
+        (u8-to-i32-loop b (i64-vec-set v6 (fx+ o 7) (u64->i64 (u64-sar (u64-shl (u64 (u8-vec-u32-at b (fx+ p 28))) 32) 32)))
+                        base (fx+ k 8) cnt8 cnt))))
+
+  ;; Widens cnt little-endian INT32 values from borrowed &u8-vec b[0..4*cnt) directly into out[base..base+cnt).
+  (def u8-to-i32-into! ((b &u8-vec) (out !i64-vec) (base i64) (cnt i64)) -> !i64-vec
+    (u8-to-i32-loop b out base 0 (fx- cnt 7) cnt))
+
+  ;; Loads one signed 64-bit little-endian lane from borrowed &u8-vec b at offset p without BigInt boxing.
+  (defmacro u8-i64-at (b p)
+    `(u64->i64 (u64-or (u64 (u8-vec-u32-at ,b ,p)) (u64-shl (u64 (u8-vec-u32-at ,b (fx+ ,p 4))) 32))))
+
+  ;; Scalar tail for copying INT64 values from borrowed &u8-vec b[0..8*cnt) into out[base..base+cnt).
+  (def- u8-to-i64-tail ((b &u8-vec) (out !i64-vec) (base i64) (k i64) (cnt i64)) -> !i64-vec
+    (if (fx>= k cnt) out
+      (u8-to-i64-tail b (i64-vec-set out (fx+ base k) (u8-i64-at b (fxshl k 3))) base (fx+ k 1) cnt)))
+
+  ;; 4x-unrolled INT64 fill from borrowed &u8-vec b[0..8*cnt) directly into out[base..base+cnt) (zero alloc!).
+  (def- u8-to-i64-loop ((b &u8-vec) (out !i64-vec) (base i64) (k i64) (cnt4 i64) (cnt i64)) -> !i64-vec
+    (if (fx>= k cnt4) (u8-to-i64-tail b out base k cnt)
+      (let* ((p (fxshl k 3)) (o (fx+ base k))
+             ((v0 !i64-vec) (i64-vec-set out o (u8-i64-at b p)))
+             ((v1 !i64-vec) (i64-vec-set v0 (fx+ o 1) (u8-i64-at b (fx+ p 8))))
+             ((v2 !i64-vec) (i64-vec-set v1 (fx+ o 2) (u8-i64-at b (fx+ p 16)))))
+        (u8-to-i64-loop b (i64-vec-set v2 (fx+ o 3) (u8-i64-at b (fx+ p 24))) base (fx+ k 4) cnt4 cnt))))
+
+  ;; Copies cnt little-endian INT64 values from borrowed &u8-vec b[0..8*cnt) directly into out[base..base+cnt).
+  (def u8-to-i64-into! ((b &u8-vec) (out !i64-vec) (base i64) (cnt i64)) -> !i64-vec
+    (u8-to-i64-loop b out base 0 (fx- cnt 3) cnt))
+
+  ;; 4x-unrolled copy from f64-vec src[0..cnt) into out[base..base+cnt) (#505 loop-BCE on out).
+  (def- copy-f64-into ((src f64-vec) (out !f64-vec) (base i64) (k i64) (cnt4 i64) (cnt i64)) -> !f64-vec
+    (if (fx>= k cnt4)
+      (if (fx>= k cnt) out
+        (copy-f64-into src (put out (fx+ base k) (f64-vec-ref src k)) base (fx+ k 1) cnt4 cnt))
+      (let* ((o (fx+ base k))
+             ((v0 !f64-vec) (put out o (f64-vec-ref src k)))
+             ((v1 !f64-vec) (put v0 (fx+ o 1) (f64-vec-ref src (fx+ k 1))))
+             ((v2 !f64-vec) (put v1 (fx+ o 2) (f64-vec-ref src (fx+ k 2)))))
+        (copy-f64-into src (put v2 (fx+ o 3) (f64-vec-ref src (fx+ k 3))) base (fx+ k 4) cnt4 cnt))))
+
+  ;; Copies cnt little-endian DOUBLE values from u8-vec b[0..8*cnt) into out[base..base+cnt) via AVX2 bytes-to-f64-vec.
+  (def u8-to-f64-into! ((b u8-vec) (out !f64-vec) (base i64) (cnt i64)) -> !f64-vec
+    (if (fx= cnt 0) out
+      (let ((tmp (bytes-to-f64-vec b 0 cnt)))
+        (copy-f64-into tmp out base 0 (fx- cnt 3) cnt))))
+
+  ;; Fills cnt dense INT64 values from str s at q directly into chunk-wide !i64-vec out[base..base+cnt).
+  (def str-to-i64-into! ((s str) (q i64) (out !i64-vec) (base i64) (cnt i64)) -> !i64-vec
+    (dense64-loop s q out base 0 (fx- cnt 7) cnt))
+
+  ;; Fills cnt dense INT32 values from str s at q directly into chunk-wide !i64-vec out[base..base+cnt).
+  (def str-to-i32-into! ((s str) (q i64) (out !i64-vec) (base i64) (cnt i64)) -> !i64-vec
+    (dense32-loop s q out base 0 (fx- cnt 7) cnt))
+
+  ;; Fills cnt dense DOUBLE values from str s at q directly into chunk-wide !f64-vec out[base..base+cnt).
+  (def str-to-f64-into! ((s str) (q i64) (out !f64-vec) (base i64) (cnt i64)) -> !f64-vec
+    (dense-double-loop s q out base 0 (fx- cnt 7) cnt))
 
   ;; Sign-extends an unboxed little-endian INT32 into the public i64 lanes.
   (defmacro int32-at (s q)

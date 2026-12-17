@@ -2,7 +2,8 @@
 (module zstd_seq
   (export Entropy make-entropy entropy-huff empty-entropy Cursor AtBlock AtSequence Finish
           StreamEmit SDecoded SInvalid SStopped
-          start-sequences start-sequences-budget expand expand-frame expand-budget expand-stream-budget prepare-table)
+          start-sequences start-sequences-budget expand expand-frame
+          expand-budget expand-stream-budget prepare-table)
   (import compress_bytes :as b)
   (import compress_output :as out)
   (import zstd_fse :as f)
@@ -121,12 +122,13 @@
   (struct RunCtx (fr Frame) (cursor Cursor) (sb (? SeqBlock))
                  (end i64) (floor i64) (lend i64) (cap i64) (win i64) (dn i64))
 
-  ;; Appends l literal bytes from lit[lp .. lp+l), inlining common short lengths 0, 1, 2, 4, 8.
+  ;; Appends l literal bytes from lit[lp .. lp+l), inlining common short lengths 0, 1, 2, 3, 4, 8.
   (defmacro push-lits (buf lit lp l)
     `(cond ((fx= ,l 0) ,buf)
            ((fx= ,l 1) (strbuf-push-byte! ,buf (byte ,lit ,lp)))
            ((fx= ,l 4) (strbuf-push-u32! ,buf (bytes-u32-at ,lit ,lp)))
            ((fx= ,l 2) (strbuf-push-u16! ,buf (bytes-u16-at ,lit ,lp)))
+           ((fx= ,l 3) (strbuf-push-byte! (strbuf-push-u16! ,buf (bytes-u16-at ,lit ,lp)) (byte ,lit (fx+ ,lp 2))))
            ((fx= ,l 8) (strbuf-push-u64! ,buf (bytes-u64-at ,lit ,lp)))
            (t (strbuf-push-slice! ,buf ,lit ,lp (fx+ ,lp ,l)))))
 
@@ -330,14 +332,154 @@
       ((SInvalid err) (out/BInvalid err))
       ((SStopped fault) (out/Stopped fault))))
 
-  ;; Clamps a caller-supplied strbuf capacity hint to [0, 64 MiB] so forged hints never crash strbuf-new.
+  ;; Clamps a caller-supplied capacity hint to [0, 64 MiB] so forged hints never crash allocation.
   (def- clamp-hint ((hint i64)) -> i64
     (cond ((fx< hint 0) 0) ((fx> hint 67108864) 67108864) (t hint)))
 
-  ;; Starts one frame with an affine builder sized from the input-bounded header hint.
+  ;; Zero-call inline u64-to-fixnum conversion when mask < 2^60 proves the value fits in a 61-bit fixnum.
+  (defmacro u64-fx (x mask)
+    `(let ((m# (u64-and ,x ,mask))) (if (fixnump m#) m# 0)))
+
+  ;; Copies entries [0..n) of v into packed table out[off..off+n).
+  (def- copy-fse-into ((out (!i64-vec 1280)) (off i64) (v i64-vec) (i i64) (n i64)) -> (!i64-vec 1280)
+    (if (fx>= i n) out
+      (copy-fse-into (i64-vec-set out (fx+ off i) (i64-vec-ref v i)) off v (fx+ i 1) n)))
+
+  ;; Packs LL [0..512), OF [512..768), and ML [768..1280) into ONE L1d-contiguous 10 KiB (i64-vec 1280),
+  ;; freeing 2 hot-loop params/pointers so seq-sb-fast keeps zero table spills and zero bounds checks.
+  (def- pack-fse-1280 ((lt i64-vec) (ot i64-vec) (mt i64-vec)) -> (? (i64-vec 1280))
+    (let* ((nl (i64-vec-len lt)) (no (i64-vec-len ot)) (nm (i64-vec-len mt))
+           ((v0 (!i64-vec 1280)) (copy-fse-into (i64-vec-make 1280 0) 0 lt 0 (if (fx< nl 512) nl 512)))
+           ((v1 (!i64-vec 1280)) (copy-fse-into v0 512 ot 0 (if (fx< no 256) no 256)))
+           ((v2 (!i64-vec 1280)) (copy-fse-into v1 768 mt 0 (if (fx< nm 512) nm 512)))
+           ((done (i64-vec 1280)) v2))
+      done))
+
+  ;; Builds the 6-slot loop-invariant (i32-vec 6) bounds vector [floor, end8, lend, ocap, win, depth] for seq-sb-fast.
+  (def- make-sb-lims ((floor i64) (end8 i64) (lend i64) (ocap i64) (win i64) (depth i64)) -> (? (i32-vec 6))
+    (let* (((v0 (!i32-vec 6)) (i32-vec-make 6 0))
+           ((v1 (!i32-vec 6)) (i32-vec-set (i32-vec-set (i32-vec-set v0 0 floor) 1 end8) 2 lend))
+           ((v2 (!i32-vec 6)) (i32-vec-set (i32-vec-set (i32-vec-set v1 3 ocap) 4 win) 5 depth))
+           ((done (i32-vec 6)) v2))
+      done))
+
+  ;; Runs decode-seq-slow reading the unpadded FSE tables from ctx's SeqBlock so seq-sb-fast keeps fixed-size
+  ;; (i64-vec 1280)/(i32-vec 6) types strictly loop-invariant and unescaped for zero-BCE table loads.
+  (def- decode-seq-ctx ((s str) (ctx RunCtx) (bit i64) (lp i64) (states i64) (a i64) (c i64) (d i64) (o i64) (final? bool))
+    -> (values i64 i64 i64 i64 i64 i64 i64)
+    (let ((sb (runctx-sb ctx)))
+      (if (null sb) (values 1 0 0 0 0 bit states)
+        (decode-seq-slow s (f/fse-tab (seqblock-ll sb)) (f/fse-tab (seqblock-of sb)) (f/fse-tab (seqblock-ml sb))
+                         ctx bit lp states a c d o final?))))
+
+  ;; Tight 14-param loop-invariant !strbuf Zstd sequence decoder over ONE packed L1d (i64-vec 1280) FSE table
+  ;; ([0..512) LL, [512..768) OF, [768..1280) ML) + (i32-vec 6) lims, untagged bytes-u64-at + u64-fx (zero rt_w1d_u64_to_val),
+  ;; and depth <= 32 bounded handoff (strict O(1) Wasm32 stack even on 100k tiny adversarial blocks).
+  (def- seq-sb-fast ((s str) (lit str) (tab (i64-vec 1280)) (lims (i32-vec 6)) (ctx RunCtx)
+                     (bit i64) (count i64) (lp i64) (states i64)
+                     (a i64) (c i64) (d i64) (o i64) (buf !strbuf)) -> StreamEmit
+    (if (fx> count 1)
+      (let* ((ll (u64 (i64-vec-ref tab (fxand states 511))))
+             (of (u64 (i64-vec-ref tab (fx+ 512 (fxand (fxshr states 9) 255)))))
+             (ml (u64 (i64-vec-ref tab (fx+ 768 (fxand (fxshr states 18) 511)))))
+             (need (u64-fx (u64+ (u64+ (u64-and (u64-shr of 5) 15) (u64+ (u64-and ml 15) (u64-and ll 15)))
+                                 (u64+ (u64-and of 31) (u64+ (u64-and (u64-shr ll 13) 31) (u64-and (u64-shr ml 13) 31)))) 127))
+             (q (fx- bit need)) (bp (fxshr q 3)) (sh (fxand q 7)))
+        (if (and (fx>= q (i32-vec-ref lims 0)) (fx<= (fx+ need sh) 64) (fx<= bp (i32-vec-ref lims 1)))
+          (let* ((word (u64-shr (bytes-u64-at s bp) (u64 sh)))
+                 (nw-of (u64-and (u64-shr of 5) 15))
+                 (wom (u64+ nw-of (u64-and ml 15)))
+                 (width (u64+ wom (u64-and ll 15)))
+                 (os1 (u64+ (u64-and (u64-shr of 9) 511) (u64-and word (u64-shr of 50))))
+                 (ms1 (u64+ (u64-and (u64-shr ml 4) 511) (u64-and (u64-shr word nw-of) (u64-shr ml 51))))
+                 (ls1 (u64+ (u64-and (u64-shr ll 4) 511) (u64-and (u64-shr word wom) (u64-shr ll 51))))
+                 (st1 (u64-fx (u64-or ls1 (u64-or (u64-shl os1 9) (u64-shl ms1 18))) 134217727))
+                 (ew (u64-shr word width))
+                 (l (u64-fx (u64+ (u64-and (u64-shr ll 18) 131071) (u64-and ew (u64-and (u64-shr ll 35) 65535))) 262143))
+                 (ew1 (u64-shr ew (u64-and (u64-shr ll 13) 31)))
+                 (m (u64-fx (u64+ (u64-and (u64-shr ml 18) 131071) (u64-and ew1 (u64-and (u64-shr ml 35) 65535))) 262143))
+                 (ew2 (u64-shr ew1 (u64-and (u64-shr ml 13) 31)))
+                 (ob (u64-and (u64-shr of 18) 4294967295))
+                 (v (u64-fx (u64+ ob (u64-and ew2 (u64- ob 1))) 4294967295))
+                 (dst (fx+ o l)) (total (fx+ dst m)))
+            (if (fx> v 3)
+              (let ((dist (fx- v 3)))
+                (cond ((fx> (fx+ lp l) (i32-vec-ref lims 2)) (SInvalid "zstd: sequence overruns literals"))
+                      ((fx> (fx+ (fx- o lp) m) (i32-vec-ref lims 3)) (seq-err 4 (runctx-sb ctx)))
+                      ((or (fx> dist dst) (fx> dist (i32-vec-ref lims 4)))
+                       (SInvalid "zstd: offset exceeds window or available history"))
+                      (t (let* (((b1 !strbuf) (push-lits buf lit lp l))
+                                ((b2 !strbuf) (strbuf-push-backref! b1 dist m)))
+                           (seq-sb-fast s lit tab lims ctx q (fx- count 1) (fx+ lp l) st1 dist a c total b2)))))
+              (let* ((rep (fx+ v (if (fx= l 0) 1 0)))
+                     (dist (cond ((fx= rep 1) a) ((fx= rep 2) c) ((fx= rep 3) d) (t (fx- a 1)))))
+                (cond ((fx> (fx+ lp l) (i32-vec-ref lims 2)) (SInvalid "zstd: sequence overruns literals"))
+                      ((fx> (fx+ (fx- o lp) m) (i32-vec-ref lims 3)) (seq-err 4 (runctx-sb ctx)))
+                      ((or (fx<= dist 0) (fx> dist dst) (fx> dist (i32-vec-ref lims 4)))
+                       (SInvalid "zstd: offset exceeds window or available history"))
+                      (t (let* (((b1 !strbuf) (push-lits buf lit lp l))
+                                ((b2 !strbuf) (strbuf-push-backref! b1 dist m)))
+                           (seq-sb-fast s lit tab lims ctx q (fx- count 1) (fx+ lp l) st1
+                                        dist (if (fx= rep 1) c a) (if (fx<= rep 2) d c) total b2)))))))
+          (bind ((err i64) (l i64) (m i64) (dist i64) (rep i64) (nq i64) (st1 i64))
+                (decode-seq-ctx s ctx bit lp states a c d o nil)
+            (if (not (fx= err 0)) (seq-err err (runctx-sb ctx))
+              (let (((b2 !strbuf) (push-slow-seq! buf lit ctx lp l dist m o nil)))
+                (seq-sb-fast s lit tab lims ctx nq (fx- count 1) (fx+ lp l) st1
+                             dist (if (fx= rep 1) c a) (if (fx<= rep 2) d c) (fx+ (fx+ o l) m) b2))))))
+      (bind ((err i64) (l i64) (m i64) (dist i64) (rep i64) (_nq i64) (_st1 i64))
+            (decode-seq-ctx s ctx bit lp states a c d o t)
+        (if (not (fx= err 0)) (seq-err err (runctx-sb ctx))
+          (let ((sb (runctx-sb ctx)))
+            (if (null sb) (SInvalid "zstd: missing sequence block")
+              (let* (((b3 !strbuf) (push-slow-seq! buf lit ctx lp l dist m o t))
+                     (lp2 (fx+ lp l)) (lend (runctx-lend ctx))
+                     (ent (make-entropy (seqblock-tree sb) (seqblock-ll sb) (seqblock-of sb) (seqblock-ml sb)
+                                        dist (if (fx= rep 1) c a) (if (fx<= rep 2) d c)))
+                     (ncur (after-block (runctx-end ctx) (seqblock-stop sb) ent (seqblock-budget sb)))
+                     (no (fx+ (fx+ (fx+ o l) m) (fx- lend lp2)))
+                     (dp (i32-vec-ref lims 5)))
+                (if (fx< dp 32)
+                  (emit-sb-block (runctx-fr ctx) ncur no (fx+ dp 1) b3)
+                  (emit-block (runctx-fr ctx) ncur no b3)))))))))
+
+  ;; Block-level frame driver over !strbuf: dispatches dict-free blocks >= 8 sequences to 14-param zero-BCE seq-sb-fast
+  ;; (bounded to depth <= 32 for strict O(1) Wasm32 stack), falling back to O(1)-stack emit-block for tiny/dict/deep frames.
+  (def- emit-sb-block ((fr Frame) (cursor Cursor) (o i64) (depth i64) (buf !strbuf)) -> StreamEmit
+    (match cursor
+      ((Finish p rem)
+       (let* ((w (frame-work fr)) (emp (if (null w) 0 (framework-empty-left w))))
+         (finish-decoded buf p rem emp)))
+      ((AtBlock p entropy budget)
+       (match (funcall (frame-open fr) p entropy o budget)
+         ((out/Fail msg) (SInvalid msg))
+         ((out/Stop fault) (SStopped fault))
+         ((out/Done next) (finish-decoded buf next 0 0))
+         ((out/Sequence next src sp n dist k)
+          (bind ((ok bool) (fr1 Frame)) (charge-block-work fr (frame-work fr) next p n k)
+            (if (not ok) (SStopped (out/WorkLimit))
+              (let (((b1 !strbuf) (if (and (fx= n 0) (fx= k 0)) buf
+                                    (out/write-sequence buf (frame-dict fr1) src sp n dist k o))))
+                (emit-sb-block fr1 next (fx+ o (fx+ n k)) depth b1)))))))
+      ((AtSequence sb b0 cnt lp0 ls os ms r1 r2 r3)
+       (let ((dn (len (frame-dict fr))))
+         (if (or (fx< cnt 32) (fx> dn 0))
+           (emit-block fr cursor o buf)
+           (let* ((s (frame-src fr)) (win (frame-window fr))
+                  (tab (pack-fse-1280 (f/fse-tab (seqblock-ll sb)) (f/fse-tab (seqblock-of sb)) (f/fse-tab (seqblock-ml sb))))
+                  (cap (seqblock-cap sb)) (lend (seqblock-lit-end sb))
+                  (lims (make-sb-lims (seqblock-floor sb) (fx- (seqblock-end sb) 8) lend (fx- cap lend) win depth))
+                  (ctx (make-runctx fr cursor sb (seqblock-end sb) (seqblock-floor sb) lend cap win 0))
+                  (st0 (fxor ls (fxor (fxshl os 9) (fxshl ms 18)))))
+             (if (and (not (null tab)) (not (null lims)))
+               (seq-sb-fast s (seqblock-lit sb) tab lims ctx b0 cnt lp0 st0 r1 r2 r3 o buf)
+               (emit-block fr cursor o buf))))))))
+
+  ;; Starts one frame with an affine !strbuf sized from the input-bounded header hint, running zero-BCE seq-sb-fast.
   (def expand-frame ((s str) (dict str) (win i64) (open (fn (i64 Entropy i64 i64) (out/Step Cursor)))
                      (p i64) (entropy Entropy) (hint i64) (budget i64)) -> out/BudgetEmit
-    (to-budget-emit (emit-block (make-frame s dict win open nil) (AtBlock p entropy budget) 0 (strbuf-new (clamp-hint hint)))))
+    (to-budget-emit (emit-sb-block (make-frame s dict win open nil) (AtBlock p entropy budget) 0 0
+                                   (strbuf-new (clamp-hint hint)))))
 
   ;; Keep the existing two-arm result shape for legacy sequence callers.
   (def expand ((s str) (dict str) (win i64) (open (fn (i64 Entropy i64 i64) (out/Step Cursor)))
