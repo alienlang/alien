@@ -2934,3 +2934,55 @@
       (xa-air-mk-inst dsts (xa-air-inst-op ins) args (xa-air-inst-facts ins) (xa-air-inst-src ins)
         (cons (list "fxuse" t) (xa-air-inst-attrs ins)))
       ins)))
+
+;; True when any block in `blocks[b..nb)` contains a `call.rt rt_b_u8_vec_make`.
+(def- xa-air-opt-h-u8f-has-p (blocks (b i64) (nb i64))
+  (if (fx>= b nb) nil
+    (let* ((iv (xa-air-blk-insts (vec-ref blocks b))) (n (vec-len iv)))
+      (if (xa-air-opt-h-u8f-has-iv iv 0 n) t (xa-air-opt-h-u8f-has-p blocks (fx+ b 1) nb)))))
+
+;; Instruction scan for `xa-air-opt-h-u8f-has-p` (zero string allocation per instruction).
+(def- xa-air-opt-h-u8f-has-iv (iv (i i64) (n i64))
+  (if (fx>= i n) nil
+    (let* ((ins (vec-ref iv i)) (op (xa-air-inst-op ins)) (as (xa-air-inst-args ins)))
+      (if (and (or (eq op 'call.rt) (equal op "call.rt")) (pairp as)
+               (eq (xa-air-v-op-tag (car as)) 'imm-sym)
+               (let ((rn (xa-air-v-op-arg1 (car as)))) (or (eq rn 'rt_b_u8_vec_make) (equal rn "rt_b_u8_vec_make"))))
+        t (xa-air-opt-h-u8f-has-iv iv (fx+ i 1) n)))))
+
+;; Rewrites provably dead zero-fills in block `iv` in O(N) via `ovw-m`, returning `(list new-iv changed m7)`.
+(def- xa-air-opt-h-u8f-iv (blocks iv (i i64) (n i64) uses ci-m slen-m sp1-m dm ovw-m m7 acc chg)
+  (if (fx>= i n) (list (if chg (apply vec (reverse acc)) iv) chg m7)
+    (let* ((ins (vec-ref iv i)) (op (xa-air-inst-op ins)) (as (xa-air-inst-args ins)) (ds (xa-air-inst-dsts ins))
+           (d0 (if (and (pairp ds) (null (cdr ds))) (xa-air-v-dst-name (car ds)) nil))
+           (cand (and (stringp d0) (equal (get uses d0) 1)
+                      (or (equal op "call.rt") (eq op 'call.rt)) (fx= (xa-list-len as) 3)
+                      (eq (xa-air-v-op-tag (car as)) 'imm-sym)
+                      (let ((rn (xa-air-v-op-arg1 (car as)))) (or (equal rn "rt_b_u8_vec_make") (eq rn 'rt_b_u8_vec_make)))
+                      (let ((z (xa-air-opt-h-u8f-ci (nth 2 as) ci-m))) (and (numberp z) (fx= z 0)))))
+           (hr (if cand (xa-air-opt-h-u8f-ovw-hit blocks dm ovw-m i d0 (nth 1 as) ci-m slen-m sp1-m m7) (cons nil m7)))
+           (hit (car hr)) (m7n (cdr hr))
+           (ni (if hit (xa-air-mk-inst ds "call.rt" (list '(imm-sym "rt_w1d_u8_vec_make_uninit") (nth 1 as))
+                         (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)) ins)))
+      (xa-air-opt-h-u8f-iv blocks iv (fx+ i 1) n uses ci-m slen-m sp1-m dm ovw-m m7n (cons ni acc) (or chg hit)))))
+
+;; Rewrites dead zero-fills across all blocks of a function in O(M), returning `(cons new-blks changed)`.
+(def- xa-air-opt-h-u8f-blks (blocks (b i64) (nb i64) uses m7 acc chg)
+  (if (fx>= b nb) (cons (if chg (apply vec (reverse acc)) blocks) chg)
+    (let* ((blk (vec-ref blocks b)) (iv (xa-air-blk-insts blk)) (n (vec-len iv)))
+      (if (not (xa-air-opt-h-u8f-has-iv iv 0 n))
+        (xa-air-opt-h-u8f-blks blocks (fx+ b 1) nb uses m7 (cons blk acc) chg)
+        (let* ((mt (xa-air-opt-h-u8f-meta iv 0 n (map) (map) (map) (map) (map)))
+               (ir (xa-air-opt-h-u8f-iv blocks iv 0 n uses (nth 0 mt) (nth 1 mt) (nth 2 mt) (nth 3 mt) (nth 4 mt) m7 nil nil))
+               (nb1 (if (nth 1 ir) (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk)
+                                     (nth 0 ir) (xa-air-blk-term blk) (xa-air-blk-attrs blk)) blk)))
+          (xa-air-opt-h-u8f-blks blocks (fx+ b 1) nb uses (nth 2 ir) (cons nb1 acc) (or chg (nth 1 ir))))))))
+
+;; Dead-zero-fill elision pass: rewrites single-use `(u8-vec-make n 0)` to `rt_w1d_u8_vec_make_uninit`
+;; when immediately and totally overwritten from offset 0 in the same basic block.
+(def xa-air-opt-h-elide-u8-fill-fn (fn)
+  (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)))
+    (if (not (xa-air-opt-h-u8f-has-p blocks 0 nb)) fn
+      (let* ((uses (xa-air-opt-count-uses-blks blocks 0 nb (map)))
+             (r (xa-air-opt-h-u8f-blks blocks 0 nb uses nil nil nil)))
+        (if (cdr r) (xa-air-opt-rebuild-fn-bi fn (car r) (xa-air-fn-blkidx fn)) fn)))))

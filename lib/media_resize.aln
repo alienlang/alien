@@ -604,7 +604,7 @@
                    ((b1 !u8-vec) (u8-vec-set-u32 b0 (fx+ d0 (fx+ dx 4)) q1)))
               (bilin32-row-one! src o0 o1 w0 w1 b1 d0 (fx+ j 1) pairs)))))))
 
-  ;; Exact 3:2 Bilinear downscale across output rows [y, y1) for ch=4 (fused SIMD flt=12 bpp=6 when strides <= 16 MiB).
+  ;; Exact 3:2 Bilinear downscale across output rows [y, y1) for ch=4 (multi-row fused SIMD flt=12 bpp=6 when strides <= 16 MiB).
   (def- bilin32-rows! ((src &u8-vec) (src-off i64) (src-stride i64) (sy0 i64)
                        (dst !u8-vec) (dst-off i64) (dst-stride i64)
                        (y0 i64) (y i64) (y1 i64) (pairs i64)) -> !u8-vec
@@ -612,12 +612,13 @@
       ((fx>= y y1) dst)
       ((and (fx= (fxand y 1) 0) (fx< (fx+ y 1) y1)
             (fx<= src-stride 16777215) (fx<= dst-stride 16777215))
-       (let* ((r0 (fx- (fx* (fxshr y 1) 3) sy0))
+       (let* ((npairs (let ((m (fxshr (fx- y1 y) 1))) (if (fx> m 4096) 4096 m)))
+              (r0 (fx- (fx* (fxshr y 1) 3) sy0))
               (o0 (mg/plane-row-offset src-off src-stride r0))
               (d0 (mg/plane-row-offset dst-off dst-stride (fx- y y0)))
-              (strides (fxor src-stride (fxshl dst-stride 24)))
+              (strides (fxor src-stride (fxor (fxshl dst-stride 24) (fxshl (fx- npairs 1) 48))))
               ((d1 !u8-vec) (u8-vec-png-unfilter-row 12 6 dst d0 src o0 src strides pairs)))
-         (bilin32-rows! src src-off src-stride sy0 d1 dst-off dst-stride y0 (fx+ y 2) y1 pairs)))
+         (bilin32-rows! src src-off src-stride sy0 d1 dst-off dst-stride y0 (fx+ y (fxshl npairs 1)) y1 pairs)))
       (t
        (let* ((odd? (fx= (fxand y 1) 1))
               (r0 (fx- (fx+ (fx* (fxshr y 1) 3) (if odd? 1 0)) sy0))
@@ -809,6 +810,18 @@
                                               dst dst-band-off dstride)))
         (resize-bands-go! plan src soff sstride bands (fx+ b 1) d1 dstride))))
 
+  ;; Direct zero-plan dispatch for SWAR fast-path frames (skips unused tap-table allocation).
+  (def- resize-swar-frame! ((mode ResizeMode) (src-w i64) (dst-w i64) (dst-h i64)
+                            (src &u8-vec) (soff i64) (sstride i64)
+                            (dst !u8-vec) (dstride i64)) -> !u8-vec
+    (cond
+      ((not (mode-is-area? mode))
+       (bilin32-rows! src soff sstride 0 dst 0 dstride 0 0 dst-h (fxshr dst-w 1)))
+      ((fx= src-w (fxshl dst-w 2))
+       (box4x4-rows! src soff sstride 0 dst 0 dstride 0 0 dst-h dst-w))
+      (t
+       (area32-rows! src soff sstride 0 dst 0 dstride 0 0 dst-h (fxshr dst-w 1)))))
+
   ;; Resizes a straight-alpha packed Frame (rgba8, bgra8, rgb8, gray8) with explicit serial band count.
   (def resize-frame-bands ((src mf/Frame) (dst-w i64) (dst-h i64) (mode ResizeMode) (bands i64)
                            (flim mf/FrameLimits) (plim mf/PipelineLimits)) -> (res/Result mf/Frame str)
@@ -832,14 +845,17 @@
                       (t ""))))
               (if (fx> (len err) 0)
                 (res/Err err)
-                (let* ((plan (resize-build-plan src-w src-h dst-w dst-h ch mode))
-                       (p0 (mf/frame-plane src 0))
+                (let* ((p0 (mf/frame-plane src 0))
                        (sbuf (mf/frame-buffer src (mf/plane-slot p0)))
+                       (soff (mf/plane-offset p0))
+                       (sstride (mf/plane-row-stride p0))
                        (dstride (fx* dst-w ch))
                        (nbytes (fx* dst-h dstride))
-                       ((out !u8-vec) (resize-bands-go! plan sbuf (mf/plane-offset p0)
-                                                        (mf/plane-row-stride p0) bands 0
-                                                        (u8-vec-make nbytes 0) dstride)))
+                       ((out !u8-vec)
+                        (if (swar-fast-path? mode src-w src-h dst-w dst-h ch)
+                          (resize-swar-frame! mode src-w dst-w dst-h sbuf soff sstride (u8-vec-make nbytes 0) dstride)
+                          (let ((plan (resize-build-plan src-w src-h dst-w dst-h ch mode)))
+                            (resize-bands-go! plan sbuf soff sstride bands 0 (u8-vec-make nbytes 0) dstride)))))
                   (mf/frame-make-packed dst-w dst-h fmt out flim)))))))))
 
   ;; Resizes a straight-alpha packed Frame (rgba8, bgra8, rgb8, gray8) with serial B = 1.
