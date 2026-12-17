@@ -936,7 +936,8 @@
                    (let* ((lp (xa-be-a64-new-data-lbl (if (xa-air-raw-data-ro-p a1) "xba_dr_" "xba_dm_") st))
                           (lbl (car lp))
                           (st1 (cdr lp))
-                          (bs (xa-be-a64-vec-to-list payload))
+                          (bs0 (xa-be-a64-vec-to-list payload))
+                          (bs (if (null bs0) '(0) bs0))
                           (cm1 (xa-be-a64-emit-byte-list-data bs
                                  (xa-cmod-emit-data (list 0 lbl) (xa-cmod-emit-data (list 50) (nth 2 st1))))))
                      (xa-be-a64-emit (list 'adr-lbl reg lbl) (list (nth 0 st1) (nth 1 st1) cm1))))
