@@ -1,0 +1,260 @@
+;; regress: modes=o1,o2,gc64k,eval,a64,notc
+;; Parity for 64-bit i64-vec AVX2 v.mul/v.sub/v.and auto-vectorization (3-vpmuludq carry, same-ab squaring,
+;; scalar broadcast, odd tail lengths 0..17, aliasing dst == src) and EVEX vpmullq/vprolq counted u64 loops.
+;; Phase 23 runs o1, o2, gc64k, eval, a64, and notc; ALIEN_NO_AVX512=1, ALIEN_NO_AVX2=1, --verify-ir, and wasm32-wasi
+;; are also verified directly against this same single-line checksum.
+
+;; 16 corner 64-bit bit patterns covering 32-bit carry boundaries, unsigned max, INT64_MIN/MAX, and hash constants.
+(def- u64-corners () -> (list int)
+  (list 0 1 4294967295 4294967296 18446744069414584320 18446744073709551615
+        9223372036854775808 9223372036854775807 9223372036854775809 18446744069414584321
+        8589934591 13787848793156543929 10723151780598845931 11400714819323198485
+        18446744073709551614 9223372036854775809))
+
+;; Fill an i64-vec of length `n` from corner list `cs` starting at index `k` with stride `st`.
+(def- fill-corners ((v !i64-vec) (cs (list int)) (nc i64) (i i64) (n i64) (k i64) (st i64)) -> !i64-vec
+  (if (fx>= i n) v
+    (fill-corners (i64-vec-set v i (u64->i64 (nth (fxmod k nc) cs))) cs nc (fx+ i 1) n (fx+ k st) st)))
+
+;; Build a fresh i64-vec of length `n` seeded from u64-corners.
+(def- mk-u64-vec ((n i64) (k i64) (st i64)) -> i64-vec
+  (let ((cs (u64-corners))) (fill-corners (i64-vec-make n 0) cs (len cs) 0 n k st)))
+
+;; Fold all `n` lanes of `v` into a single 64-bit mixing checksum for exact parity checks.
+(def- hash-i64-vec ((v i64-vec) (i i64) (n i64) (h int)) -> int
+  (if (fx>= i n) h
+    (let ((x (u64 (i64-vec-ref v i))))
+      (hash-i64-vec v (fx+ i 1) n (u64+ (u64* (u64-xor h x) 11400714819323198485) (u64 (fx+ i 1)))))))
+
+;; Elementwise i64-vec wrapping 64-bit multiply (`v.mul` on `(vec i64 4)` via 3-vpmuludq AVX2).
+(def- vec-mul-loop ((a i64-vec) (b i64-vec) (dst !i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n) dst
+    (vec-mul-loop a b (i64-vec-set dst i (u64->i64 (u64* (i64-vec-ref a i) (i64-vec-ref b i)))) (fx+ i 1) n)))
+
+;; Scalar-broadcast i64-vec wrapping 64-bit multiply (`a[i] * k`).
+(def- vec-mul-sc-loop ((a i64-vec) (k int) (dst !i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n) dst
+    (vec-mul-sc-loop a k (i64-vec-set dst i (u64->i64 (u64* (i64-vec-ref a i) k))) (fx+ i 1) n)))
+
+;; Raw i64 scalar-broadcast i64-vec wrapping 64-bit multiply (`a[i] * k`, exercising `vbroadcastsd` + `3-vpmuludq`).
+(def- vec-mul-sc-i64-loop ((a i64-vec) (k i64) (dst !i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n) dst
+    (vec-mul-sc-i64-loop a k (i64-vec-set dst i (u64->i64 (u64* (i64-vec-ref a i) k))) (fx+ i 1) n)))
+
+;; Multi-op i64-vec multiply-add (`dst[i] = a[i] * b[i] + c[i]`, gated out of SLP to avoid 128-bit emulation).
+(def- vec-mul-add-loop ((a i64-vec) (b i64-vec) (c i64-vec) (dst !i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n) dst
+    (vec-mul-add-loop a b c
+      (i64-vec-set dst i (u64->i64 (u64+ (u64* (i64-vec-ref a i) (i64-vec-ref b i)) (i64-vec-ref c i))))
+      (fx+ i 1) n)))
+
+;; Self-square i64-vec wrapping 64-bit multiply (`a[i] * a[i]`, exercising same-ab `vpsllq 33` path).
+(def- vec-sq-loop ((a i64-vec) (dst !i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n) dst
+    (let ((x (i64-vec-ref a i)))
+      (vec-sq-loop a (i64-vec-set dst i (u64->i64 (u64* x x))) (fx+ i 1) n))))
+
+;; Elementwise i64-vec wrapping 64-bit subtract (`vpsubq` on `(vec i64 4)`).
+(def- vec-sub-loop ((a i64-vec) (b i64-vec) (dst !i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n) dst
+    (vec-sub-loop a b (i64-vec-set dst i (u64->i64 (u64- (i64-vec-ref a i) (i64-vec-ref b i)))) (fx+ i 1) n)))
+
+;; Elementwise i64-vec 64-bit bitwise AND (`vpand` on `(vec i64 4)`).
+(def- vec-and-loop ((a i64-vec) (b i64-vec) (dst !i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n) dst
+    (vec-and-loop a b (i64-vec-set dst i (u64->i64 (u64-and (i64-vec-ref a i) (i64-vec-ref b i)))) (fx+ i 1) n)))
+
+;; In-place aliased (`dst == src`) i64-vec wrapping 64-bit multiply (`v[i] = v[i] * b[i]`).
+(def- vec-mul-inpl ((v !i64-vec) (b i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n) v
+    (vec-mul-inpl (i64-vec-set v i (u64->i64 (u64* (i64-vec-ref v i) (i64-vec-ref b i)))) b (fx+ i 1) n)))
+
+;; In-place aliased (`dst == src`) scalar-broadcast i64-vec wrapping 64-bit multiply (`v[i] = v[i] * k`).
+(def- vec-mul-sc-inpl ((v !i64-vec) (k int) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n) v
+    (vec-mul-sc-inpl (i64-vec-set v i (u64->i64 (u64* (i64-vec-ref v i) k))) k (fx+ i 1) n)))
+
+;; In-place aliased (`dst == src`) self-square i64-vec wrapping 64-bit multiply (`v[i] = v[i] * v[i]`).
+(def- vec-sq-inpl ((v !i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n) v
+    (let ((x (i64-vec-ref v i)))
+      (vec-sq-inpl (i64-vec-set v i (u64->i64 (u64* x x))) (fx+ i 1) n))))
+
+;; Scalar list-based reference checking every element of `got` against `a[i] op b[i]` for `i in [s, n)` and untouched prefix.
+(def- check-bin-ref ((mode i64) (a i64-vec) (b i64-vec) (k int) (init i64-vec) (got i64-vec) (i i64) (s i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let* ((av (u64 (i64-vec-ref a i)))
+           (bv (u64 (i64-vec-ref b i)))
+           (exp (cond ((fx< i s) (u64 (i64-vec-ref init i)))
+                      ((fx= mode 0) (u64* av bv))
+                      ((fx= mode 1) (u64* av k))
+                      ((fx= mode 2) (u64* av av))
+                      ((fx= mode 3) (u64- av bv))
+                      (t (u64-and av bv)))))
+      (if (equal (u64 (i64-vec-ref got i)) exp)
+        (check-bin-ref mode a b k init got (fx+ i 1) s n)
+        nil))))
+
+;; Sweep lengths `n = 0..17` (plus `33`) at start offset `s` for disjoint and aliased (`dst == src`) i64-vec maps.
+(def- sweep-vec-maps ((n i64) (lim i64) (s i64) (ok bool) (h0 int) (h1 int) (h2 int) (h3 int) (h4 int)) -> (list any)
+  (if (fx> n lim) (list ok h0 h1 h2 h3 h4)
+    (let* ((nn (if (fx= n 18) 33 n))
+           (s0 (if (fx> s nn) nn s))
+           (a (mk-u64-vec nn (fx+ n 1) 1))
+           (b (mk-u64-vec nn (fx+ n 5) 3))
+           (k (nth (fxmod n (len (u64-corners))) (u64-corners)))
+           (kr (cond ((fx= (fxmod n 4) 0) 0)
+                     ((fx= (fxmod n 4) 1) -1)
+                     ((fx= (fxmod n 4) 2) 4294967297)
+                     (t (fx+ (fx* n 4294967297) 137878487931))))
+           (init (mk-u64-vec nn 7 5))
+           (d0 (vec-mul-loop a b (fill-corners (i64-vec-make nn 0) (u64-corners) (len (u64-corners)) 0 nn 7 5) s0 nn))
+           (d1 (vec-mul-sc-loop a k (fill-corners (i64-vec-make nn 0) (u64-corners) (len (u64-corners)) 0 nn 7 5) s0 nn))
+           (d1r (vec-mul-sc-i64-loop a kr (fill-corners (i64-vec-make nn 0) (u64-corners) (len (u64-corners)) 0 nn 7 5) s0 nn))
+           (d2 (vec-sq-loop a (fill-corners (i64-vec-make nn 0) (u64-corners) (len (u64-corners)) 0 nn 7 5) s0 nn))
+           (d3 (vec-sub-loop a b (fill-corners (i64-vec-make nn 0) (u64-corners) (len (u64-corners)) 0 nn 7 5) s0 nn))
+           (d4 (vec-and-loop a b (fill-corners (i64-vec-make nn 0) (u64-corners) (len (u64-corners)) 0 nn 7 5) s0 nn))
+           (d5 (vec-mul-add-loop a b init (fill-corners (i64-vec-make nn 0) (u64-corners) (len (u64-corners)) 0 nn 7 5) s0 nn))
+           (al0 (vec-mul-inpl (fill-corners (i64-vec-make nn 0) (u64-corners) (len (u64-corners)) 0 nn (fx+ n 1) 1) b s0 nn))
+           (al1 (vec-mul-sc-inpl (fill-corners (i64-vec-make nn 0) (u64-corners) (len (u64-corners)) 0 nn (fx+ n 1) 1) k s0 nn))
+           (al2 (vec-sq-inpl (fill-corners (i64-vec-make nn 0) (u64-corners) (len (u64-corners)) 0 nn (fx+ n 1) 1) s0 nn))
+           (ok1 (and ok
+                  (check-bin-ref 0 a b k init d0 0 s0 nn)
+                  (check-bin-ref 1 a b k init d1 0 s0 nn)
+                  (check-bin-ref 1 a b (u64 kr) init d1r 0 s0 nn)
+                  (check-bin-ref 2 a b k init d2 0 s0 nn)
+                  (check-bin-ref 3 a b k init d3 0 s0 nn)
+                  (check-bin-ref 4 a b k init d4 0 s0 nn)
+                  (check-bin-ref 0 a b k a al0 0 s0 nn)
+                  (check-bin-ref 1 a b k a al1 0 s0 nn)
+                  (check-bin-ref 2 a b k a al2 0 s0 nn))))
+      (sweep-vec-maps (fx+ n 1) lim s ok1
+        (hash-i64-vec d0 0 nn h0)
+        (u64-xor (hash-i64-vec d1 0 nn h1) (hash-i64-vec d1r 0 nn (u64 0)))
+        (u64-xor (hash-i64-vec d2 0 nn h2) (hash-i64-vec d5 0 nn (u64 0)))
+        (u64-xor (hash-i64-vec al0 0 nn h3) (u64-xor (hash-i64-vec al1 0 nn (u64 0)) (hash-i64-vec al2 0 nn (u64 0))))
+        (u64-xor (hash-i64-vec d3 0 nn h4) (hash-i64-vec d4 0 nn (u64 0)))))))
+
+;; Counted SplitMix64 loop exercising EVEX vpmullq / AVX2 3-vpmuludq / scalar fallback across variable trip counts.
+(def- sm64-loop ((i i64) (n i64) (s int) (acc int)) -> int
+  (if (fx>= i n) acc
+    (let* ((ns (u64+ s 11400714819323198485))
+           (z1 (u64* (u64-xor ns (u64-shr ns 30)) 13787848793156543929))
+           (z2 (u64* (u64-xor z1 (u64-shr z1 27)) 10723151780598845931))
+           (r (u64-xor z2 (u64-shr z2 31))))
+      (sm64-loop (fx+ i 1) n ns (u64-xor acc r)))))
+
+;; Counted pairwise rotl31+xor loop exercising EVEX vprolq / AVX2 / scalar fallback and exit `(list lo hi)`.
+(def- pair-loop ((i i64) (n i64) (lo int) (hi int)) -> (list int)
+  (if (fx>= i n) (list lo hi)
+    (let* ((nlo (u64+ lo 11400714819323198485))
+           (nhi (u64-xor hi (u64-rotl nlo 31))))
+      (pair-loop (fx+ i 1) n nlo nhi))))
+
+;; Counted mixed mul + rotr23 + not loop exercising EVEX vpmullq + vprolq + vpcmpeqb masks together.
+(def- mix-loop ((i i64) (n i64) (s int) (acc int)) -> int
+  (if (fx>= i n) acc
+    (let* ((ns (u64+ s 11400714819323198485))
+           (m (u64* (u64-not ns) 13787848793156543929))
+           (r (u64-rotr m 23)))
+      (mix-loop (fx+ i 1) n ns (u64+ acc r)))))
+
+;; Non-vectorized reference for sm64/pair/mix using an extra branch on `i` to stay scalar.
+(def- scalar-ref-check ((n i64) (i i64) (s int) (a0 int) (a1 int) (a2 int)) -> (list int)
+  (if (fx>= i n) (list s a0 a1 a2)
+    (let* ((ns (u64+ s 11400714819323198485))
+           (z1 (u64* (u64-xor ns (u64-shr ns 30)) 13787848793156543929))
+           (z2 (u64* (u64-xor z1 (u64-shr z1 27)) 10723151780598845931))
+           (r0 (u64-xor z2 (u64-shr z2 31)))
+           (r1 (u64-rotl ns 31))
+           (r2 (u64-rotr (u64* (u64-not ns) 13787848793156543929) 23))
+           (step (if (fx< i 0) 2 1)))
+      (scalar-ref-check n (fx+ i step) ns (u64-xor a0 r0) (u64-xor a1 r1) (u64+ a2 r2)))))
+
+;; Verify sm64-loop, pair-loop, and mix-loop against scalar-ref-check across boundary trip counts `ns`.
+(def- sweep-counted ((ns (list i64)) (ok bool) (h0 int) (h1 int) (h2 int)) -> (list any)
+  (if (null ns) (list ok h0 h1 h2)
+    (let* ((n (car ns))
+           (r-sm (sm64-loop 0 n (u64 1) (u64 0)))
+           (r-pr (pair-loop 0 n (u64 1) (u64 2)))
+           (r-mx (mix-loop 0 n (u64 1) (u64 0)))
+           (ref (scalar-ref-check n 0 (u64 1) (u64 0) (u64 2) (u64 0)))
+           (ok1 (and ok
+                  (equal r-sm (nth 1 ref))
+                  (equal (car r-pr) (nth 0 ref))
+                  (equal (cadr r-pr) (nth 2 ref))
+                  (equal r-mx (nth 3 ref)))))
+      (sweep-counted (cdr ns) ok1
+        (u64-xor (u64-rotl h0 7) r-sm)
+        (u64-xor (u64-rotl h1 5) (u64-xor (car r-pr) (cadr r-pr)))
+        (u64-xor (u64-rotl h2 3) r-mx)))))
+
+;; Mix a list of f64 values' exact IEEE-754 bit patterns into one 64-bit checksum.
+(def- mix-f64-list ((xs (list f64)) (acc int)) -> int
+  (if (null xs) acc
+    (mix-f64-list (cdr xs) (u64+ (u64* (u64-xor acc (u64 (f64->bits (car xs)))) 11400714819323198485) 1))))
+
+;; Mix exact IEEE-754 bit patterns of 15 f64 values into one 64-bit checksum for bit-exact preservation checks.
+(def- mix-f64-bits ((f0 f64) (f1 f64) (f2 f64) (f3 f64) (f4 f64) (f5 f64) (f6 f64) (f7 f64)
+                    (f8 f64) (f9 f64) (f10 f64) (f11 f64) (f12 f64) (f13 f64) (f14 f64)) -> int
+  (mix-f64-list (list f14 f13 f12 f11 f10 f9 f8 f7 f6 f5 f4 f3 f2 f1 f0) (u64 13787848793156543929)))
+
+;; Keep 15 distinct f64 values live across a 256-bit AVX2 i64 v.mul loop (forcing xmm8..xmm14 live, including
+;; xmm14 saved/restored around vpmuludq) and verify bit-exact IEEE-754 preservation plus the i64-vec product.
+(def- high-xmm-live-mul-loop ((a i64-vec) (b i64-vec) (dst !i64-vec) (i i64) (n i64)
+                              (f0 f64) (f1 f64) (f2 f64) (f3 f64) (f4 f64) (f5 f64) (f6 f64) (f7 f64)
+                              (f8 f64) (f9 f64) (f10 f64) (f11 f64) (f12 f64) (f13 f64) (f14 f64)) -> (list any)
+  (if (fx>= i n)
+    (let* ((s14 (f64+ f14 0.25))
+           (s13 (f64+ f13 s14))
+           (s12 (f64+ f12 s13)))
+      (list dst
+        (u64-xor (u64 (f64->bits s12))
+          (mix-f64-bits f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14))))
+    (high-xmm-live-mul-loop a b
+      (i64-vec-set dst i (u64->i64 (u64* (i64-vec-ref a i) (i64-vec-ref b i))))
+      (fx+ i 1) n f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14)))
+
+;; Verify high-XMM live preservation across 256-bit i64 v.mul against expected bit patterns and scalar multiply ref.
+(def- check-high-xmm-live () -> (list any)
+  (let* ((nn 33)
+         (a (mk-u64-vec nn 2 1))
+         (b (mk-u64-vec nn 5 3))
+         (init (mk-u64-vec nn 9 5))
+         (f0 (bits->f64 4614256656552045848))
+         (f1 (bits->f64 4613303445314885481))
+         (f2 (bits->f64 4609047870845172685))
+         (f3 (bits->f64 4611686018427387904))
+         (f4 (bits->f64 4607182418800017408))
+         (f5 (bits->f64 4617315517961601024))
+         (f6 (bits->f64 4619567317775286272))
+         (f7 (bits->f64 4622382067542392832))
+         (f8 (bits->f64 4623507967449235456))
+         (f9 (bits->f64 4625196817309499392))
+         (f10 (bits->f64 4626041242239631360))
+         (f11 (bits->f64 4627167142146473984))
+         (f12 (bits->f64 4628293042053316608))
+         (f13 (bits->f64 4629418941960159232))
+         (f14 (bits->f64 4630544841867001856))
+         (exp-f (u64-xor (u64 (f64->bits (f64+ f12 (f64+ f13 (f64+ f14 0.25)))))
+                  (mix-f64-bits f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14)))
+         (res (high-xmm-live-mul-loop a b
+                (fill-corners (i64-vec-make nn 0) (u64-corners) (len (u64-corners)) 0 nn 9 5)
+                0 nn f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14))
+         (got-v (nth 0 res))
+         (got-f (nth 1 res))
+         (ok (and (equal got-f exp-f) (check-bin-ref 0 a b (u64 0) init got-v 0 0 nn))))
+    (list ok got-f (hash-i64-vec got-v 0 nn (u64 0)))))
+
+;; Entry point printing a single deterministic summary line verified across all targets and ISA guards.
+(def main () -> (list any)
+  (let* ((v0 (sweep-vec-maps 0 18 0 t (u64 0) (u64 0) (u64 0) (u64 0) (u64 0)))
+         (v1 (sweep-vec-maps 0 18 1 (nth 0 v0) (nth 1 v0) (nth 2 v0) (nth 3 v0) (nth 4 v0) (nth 5 v0)))
+         (v3 (sweep-vec-maps 0 18 3 (nth 0 v1) (nth 1 v1) (nth 2 v1) (nth 3 v1) (nth 4 v1) (nth 5 v1)))
+         (hx (check-high-xmm-live))
+         (cs (sweep-counted (list 0 1 2 3 4 7 8 15 16 17 31 32 33 63 64 65 95 96 97 127 128 129 257 300)
+               t (u64 0) (u64 0) (u64 0))))
+    (list (and (nth 0 v3) (nth 0 hx) (nth 0 cs))
+          (nth 1 v3) (nth 2 v3) (nth 3 v3) (nth 4 v3) (nth 5 v3)
+          (nth 1 hx) (nth 2 hx)
+          (nth 1 cs) (nth 2 cs) (nth 3 cs))))
