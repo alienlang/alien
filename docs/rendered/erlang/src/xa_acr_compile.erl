@@ -848,7 +848,16 @@ xa_acr_c_stage2_rt(URefs, Cmod0b, BcloRefs0) ->
     RtRforms = al_nth(1, Raw),
     RtFnLblMap = al_nth(3, Raw),
     CliMainP = xa_air_m4b_main_export_p(Cmod0b),
-    Tramp = xa_acr_c_gc_run_gate_x64(xa_air_m4b_trampoline_ir_opts(CliMainP), nil, nil),
+    Tramp = xa_acr_c_gc_run_gate_x64(
+        xa_air_m4b_trampoline_ir_mask(
+            (case al_truthy(CliMainP) of
+                true -> 15359;
+                false -> 15358
+            end bor (xa_air_m4b_tramp_mask_from_kept(CliMainP, al_nth(4, Raw), URefs, BcloRefs0) band 32768))
+        ),
+        nil,
+        nil
+    ),
     Sst1a = xa_stream_add_ir(Tramp, 4194304, xa_stream_new(xa_elf_code_off(), nil)),
     Stubs = xa_air_m4b_nonjit_stubs_ir(al_nth(4, Raw)),
     Sst1 = case (Stubs =:= nil orelse Stubs =:= []) of
@@ -2177,10 +2186,16 @@ xa_acr_x64_shani_tramp_ir(T2, RtMod, OptFns, UserLfuncs) ->
         true -> xa_rt_x64_detect_avx2_onto(T2b);
         false -> T2b
     end,
+    T2c1 = case ((not al_null(xa_air_rt_in_list_p("rt_x64_u8_copy_avx512", Refs))) orelse
+        (not al_null(xa_air_rt_in_list_p("rt_x64_u8_copy_fast", Refs))) orelse
+        (not al_null(xa_air_rt_in_list_p("rt_w1f_u8_copy_fast", Refs)))) of
+        true -> xa_rt_x64_u8_copy_avx512_onto(T2c0);
+        false -> T2c0
+    end,
     T2c = case ((not al_null(xa_air_rt_in_list_p("rt_x64_detect_sse41", Refs))) orelse
         (not al_null(xa_air_rt_in_list_p("rt_x64_detect_sha_ni", Refs)))) of
-        true -> xa_rt_x64_detect_sse41_onto(T2c0);
-        false -> T2c0
+        true -> xa_rt_x64_detect_sse41_onto(T2c1);
+        false -> T2c1
     end,
     case ((not al_null(xa_air_rt_in_list_p("rt_sha256_blocks_shani", Refs))) orelse
         (not al_null(xa_air_rt_in_list_p("rt_sha1_blocks_shani", Refs)))) of

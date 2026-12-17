@@ -1707,7 +1707,10 @@ fn xa_air_ipa_svnm_cand_p(fn_: Val) -> Val {
     let blks = xa_air_fn_blocks(fn_);
     if al_truthy(&(al_or(
             xa_air_v_has_attr_p(attrs, "mod-local"),
-            || (!((xa_air_v_get_attr(attrs, "ipa-owner")).is_none()))
+            || al_or(
+                xa_air_v_has_attr_p(attrs, "closed-world"),
+                || (!((xa_air_v_get_attr(attrs, "ipa-owner")).is_none()))
+            )
         ))) {
         if (!(al_truthy(&(xa_air_v_has_attr_p(attrs, "entry"))))) {
             if (!(al_truthy(&(xa_air_v_has_attr_p(attrs, "ffi-export"))))) {

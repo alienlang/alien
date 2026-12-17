@@ -2655,7 +2655,10 @@ func xaAirVCheckInstTyping(_ inst: Any?, _ valtbl: Any?, _ blocks: Any?, _ dataM
             errs
         )
     } else if xaAirVExtraTypingOpP(opstr) != nil {
-        if (xaAirVExtraTypingP(opstr, xaAirInstArgs(inst), xaAirInstDsts(inst), valtbl, dataMap, fnMap)) != nil {
+        if ((xaAirVExtraTypingP(opstr, xaAirInstArgs(inst), xaAirInstDsts(inst), valtbl, dataMap, fnMap)) != nil &&
+            (!(opstr == "call.clo") ||
+                !((xaAirVHasAttrP(xaAirInstAttrs(inst), "raw-direct")) != nil) ||
+                (privP != nil && xaListLen(xaAirInstArgs(inst).1) <= 6 && xaListLen(xaAirInstDsts(inst)) <= 1))) {
             if xaAirVAnyCallOpP(opstr) != nil {
                 return xaAirVCheckInstTypingSys(inst, valtbl, blocks, dataMap, fnMap, privP, fnName, blkName, errs)
             } else {

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 174 fns, 0 structs | 10 effectful]
+// [Alien pure view (cpp) | 175 fns, 0 structs | 10 effectful]
 
 #include <any>
 #include <cstddef>
@@ -415,6 +415,7 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
 }
 template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
 template <typename C, typename I> inline auto al_vec_ref(const C& c, const I& i) { return al_at(c, i); }
+inline std::vector<int64_t> al_i64_vec_make(int64_t n, int64_t v) { return std::vector<int64_t>(static_cast<std::size_t>(n > 0 ? n : 0), v); }
 template <typename C, typename I, typename V> inline C al_vec_set(C c, const I& idx, const V& v) {
   if constexpr (requires { c.size(); c[std::size_t{0}]; typename C::value_type; }) {
     using E = typename C::value_type;
@@ -1437,83 +1438,86 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   );
 }
 
-/// Collect `#XX` pool piece indices referenced in one template record `[i, end)` into `need` (or `'all` on malformed token).
+/// Record `#XX` pool piece indices in `[i, end)` into 129-word `!i64-vec` `bm` (0..127 = 32-bit masks, 128 = max idx or -2 for `'all`).
 // local
-[[nodiscard]] AlVal xa_comp_tmpl_scan_rec_pieces(auto lut, auto s, auto i, auto end, auto need) {
-  if (al_eq(need, al_sym("all")) || (i >= end)) {
-    return need;
+// !unique: bm: !i64-vec, -> !i64-vec
+[[nodiscard]] std::vector<int64_t> xa_comp_tmpl_scan_rec_pieces(auto lut, auto s, auto i, auto end, std::vector<int64_t> bm) {
+  if ((i >= end) || (al_vec_ref(bm, int64_t{128}) == int64_t{-2})) {
+    return bm;
   } else {
     const auto p = al_string_find(s, " #", i);
     if ((p < int64_t{0}) || (p >= end)) {
-      return need;
+      return bm;
     } else {
       const auto j = al_fx_add(p, int64_t{4});
       if ((j <= end) && ((j == end) || (al_at(s, j) == int64_t{32}))) {
         const auto a = al_at(lut, al_at(s, al_fx_add(p, int64_t{2})));
         const auto b = al_at(lut, al_at(s, al_fx_add(p, int64_t{3})));
         if ((a | b) > int64_t{63}) {
-          return al_sym("all");
+          return al_vec_set(bm, int64_t{128}, int64_t{-2});
         } else {
           const auto k = (a | al_shl(b, int64_t{6}));
-          return xa_comp_tmpl_scan_rec_pieces(
-            lut,
-            s,
-            j,
-            end,
-            al_if(al_has(need, k), [&]() { return need; }, [&]() { return al_put(need, k, true); })
-          );
+          const auto wi = al_shr(k, int64_t{5});
+          const auto bit = al_shl(int64_t{1}, (k & int64_t{31}));
+          const auto w = al_vec_ref(bm, wi);
+          const std::vector<int64_t> bm1 = al_if(((w & bit) == int64_t{0}), [&]() { return al_vec_set(bm, wi, (w | bit)); }, [&]() { return bm; }); // !unique
+          const std::vector<int64_t> bm2 = al_if((k > al_vec_ref(bm1, int64_t{128})), [&]() { return al_vec_set(bm1, int64_t{128}, k); }, [&]() { return bm1; }); // !unique
+          return xa_comp_tmpl_scan_rec_pieces(lut, s, j, end, bm2);
         }
       } else {
-        return al_sym("all");
+        return al_vec_set(bm, int64_t{128}, int64_t{-2});
       }
     }
   }
 }
 
-/// Scan all selected routine starts to build `shard -> piece-idx-set` of pool pieces actually referenced by this link.
+/// Scan all record offsets `offs` in one shard `s`, setting referenced pool bits and max index in `bm`.
 // local
-[[nodiscard]] AlVal xa_comp_tmpl_scan_starts_pieces(auto starts, auto subs, auto lut, auto need_m) {
+// !unique: bm: !i64-vec, -> !i64-vec
+[[nodiscard]] std::vector<int64_t> xa_comp_tmpl_scan_offs(auto offs, auto s, auto lut, std::vector<int64_t> bm) {
+  if (al_is_null(offs) || (al_vec_ref(bm, int64_t{128}) == int64_t{-2})) {
+    return bm;
+  } else {
+    const auto off = al_head(offs);
+    return xa_comp_tmpl_scan_offs(
+      al_tail(offs),
+      s,
+      lut,
+      xa_comp_tmpl_scan_rec_pieces(lut, s, off, al_string_find(s, "\n", off), bm)
+    );
+  }
+}
+
+/// Bucket deferred routine starts by shard index into `bks` (one offset list per shard, zero HAMT overhead).
+// local
+// !unique: bks: !vec, -> !vec
+[[nodiscard]] std::vector<AlVal> xa_comp_tmpl_bucket_starts(auto starts, auto subs, std::vector<AlVal> bks) {
   if (al_is_null(starts)) {
-    return need_m;
+    return bks;
   } else {
     const auto st = al_head(starts);
     const auto sh = (st & int64_t{15});
-    const auto sb = al_at(subs, sh);
-    const auto pcs = al_at_c<2>(sb);
-    if (al_is_vec(pcs)) {
-      return xa_comp_tmpl_scan_starts_pieces(al_tail(starts), subs, lut, need_m);
+    if (al_is_vec(al_at_c<2>(al_at(subs, sh)))) {
+      return xa_comp_tmpl_bucket_starts(al_tail(starts), subs, bks);
     } else {
-      const auto s = al_at_c<0>(sb);
-      const auto off = al_shr(st, int64_t{4});
-      const auto end = al_string_find(s, "\n", off);
-      const auto rec = al_sub(s, off, end);
-      const auto cur0 = al_get(need_m, sh);
-      const auto cur = al_if(al_is_null(cur0), [&]() { return AlMap{}; }, [&]() { return cur0; });
-      const auto nxt = xa_comp_tmpl_scan_rec_pieces(lut, rec, int64_t{0}, al_len(rec), cur);
-      return xa_comp_tmpl_scan_starts_pieces(al_tail(starts), subs, lut, al_put(need_m, sh, nxt));
+      return xa_comp_tmpl_bucket_starts(
+        al_tail(starts),
+        subs,
+        al_vec_set(bks, sh, al_cons(al_shr(st, int64_t{4}), al_at(bks, sh)))
+      );
     }
   }
 }
 
-/// Decode only pool pieces whose indices appear in `need` (or all when `need` is `'all`), stopping as soon as all
-/// `rem` needed pieces have been found and using SIMD `string-find` to skip unused pool entries.
+/// Decode only pool pieces `0..mx` whose bit is set in `bm` into `pv`, skipping unused tokens via SIMD `string-find`.
 // local
-[[nodiscard]] AlVal xa_comp_tmpl_pieces_sel(auto lut, auto s, auto i, auto end, auto need, auto idx, auto rem, auto acc) {
-  if ((i >= end) || ((!(al_eq(need, al_sym("all")))) && (rem <= int64_t{0}))) {
-    return xa_air_list_to_vec(al_reverse(acc));
-  } else if (al_eq(need, al_sym("all")) || al_has(need, idx)) {
-    const auto r = xa_comp_tmpl_run_direct(lut, s, i, end, int64_t{0}, nullptr);
-    return xa_comp_tmpl_pieces_sel(
-      lut,
-      s,
-      al_nth(int64_t{0}, r),
-      end,
-      need,
-      al_fx_add(idx, int64_t{1}),
-      al_fx_sub(rem, int64_t{1}),
-      al_cons(al_cons(al_nth(int64_t{1}, r), al_reverse(al_nth(int64_t{2}, r))), acc)
-    );
-  } else {
+// !unique: pv: !vec
+[[nodiscard]] AlVal xa_comp_tmpl_pieces_sel(auto lut, auto s, auto i, auto end, auto bm, auto mx, auto idx, std::vector<AlVal> pv) {
+  if (idx > mx) {
+    return pv;
+  } else if (i >= end) {
+    return xa_air_m4b_tmpl_corrupt();
+  } else if ((al_vec_ref(bm, al_shr(idx, int64_t{5})) & al_shl(int64_t{1}, (idx & int64_t{31}))) == int64_t{0}) {
     const auto sp = al_string_find(s, " ", i);
     const auto j = al_if(((sp < int64_t{0}) || (sp > end)), [&]() { return end; }, [&]() { return sp; });
     return xa_comp_tmpl_pieces_sel(
@@ -1521,40 +1525,67 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       s,
       al_fx_add(j, int64_t{1}),
       end,
-      need,
+      bm,
+      mx,
       al_fx_add(idx, int64_t{1}),
-      rem,
-      al_cons(nullptr, acc)
+      pv
+    );
+  } else {
+    const auto r = xa_comp_tmpl_run_direct(lut, s, i, end, int64_t{0}, nullptr);
+    return xa_comp_tmpl_pieces_sel(
+      lut,
+      s,
+      al_nth(int64_t{0}, r),
+      end,
+      bm,
+      mx,
+      al_fx_add(idx, int64_t{1}),
+      al_vec_set(pv, idx, al_cons(al_nth(int64_t{1}, r), al_reverse(al_nth(int64_t{2}, r))))
     );
   }
 }
 
-/// Materialize deferred pool vectors across shards `k..n-1`, decoding only pieces needed by `need-m` (or all pieces when `need-m` is `'all`).
+/// Materialize deferred pool vectors across shards `k..n-1`, decoding only pieces needed by bucketed offsets `bks` (or `'all`).
 // local
-[[nodiscard]] AlVal xa_comp_tmpl_mat_subs(auto subs, auto k, auto n, auto lut, auto need_m, auto acc) {
+[[nodiscard]] AlVal xa_comp_tmpl_mat_subs(auto subs, auto k, auto n, auto lut, auto bks, auto acc) {
   if (k >= n) {
     return xa_air_list_to_vec(al_reverse(acc));
   } else {
     const auto sub = al_at(subs, k);
     const auto pcs = al_at_c<2>(sub);
     if (al_is_vec(pcs)) {
-      return xa_comp_tmpl_mat_subs(subs, al_fx_add(k, int64_t{1}), n, lut, need_m, al_cons(sub, acc));
+      return xa_comp_tmpl_mat_subs(subs, al_fx_add(k, int64_t{1}), n, lut, bks, al_cons(sub, acc));
     } else {
-      const auto need = al_if(al_eq(need_m, al_sym("all")), [&]() { return al_sym("all"); }, [&]() { return al_get(need_m, k); });
+      const auto s = al_at_c<0>(sub);
       const auto pv = [&]() -> AlVal {
-        if (al_is_null(need) || ((!(al_eq(need, al_sym("all")))) && (al_len(need) == int64_t{0}))) {
+        if (al_eq(bks, al_sym("all"))) {
+          return xa_comp_tmpl_pieces(lut, s, al_head(pcs), al_tail(pcs), nullptr);
+        } else if (al_is_null(al_at(bks, k))) {
           return std::vector<AlVal>{};
         } else {
-          return xa_comp_tmpl_pieces_sel(
+          const auto bm = xa_comp_tmpl_scan_offs(
+            al_at(bks, k),
+            s,
             lut,
-            al_at_c<0>(sub),
-            al_head(pcs),
-            al_tail(pcs),
-            need,
-            int64_t{0},
-            al_if(al_eq(need, al_sym("all")), [&]() { return int64_t{1}; }, [&]() { return al_len(need); }),
-            nullptr
+            al_vec_set(al_i64_vec_make(int64_t{129}, int64_t{0}), int64_t{128}, int64_t{-1})
           );
+          const auto mx = al_vec_ref(bm, int64_t{128});
+          if (mx == int64_t{-2}) {
+            return xa_comp_tmpl_pieces(lut, s, al_head(pcs), al_tail(pcs), nullptr);
+          } else if (mx < int64_t{0}) {
+            return std::vector<AlVal>{};
+          } else {
+            return xa_comp_tmpl_pieces_sel(
+              lut,
+              s,
+              al_head(pcs),
+              al_tail(pcs),
+              bm,
+              mx,
+              int64_t{0},
+              xa_air_mk_vec_fill(al_fx_add(mx, int64_t{1}), nullptr)
+            );
+          }
         }
       }();
       return xa_comp_tmpl_mat_subs(
@@ -1562,8 +1593,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         al_fx_add(k, int64_t{1}),
         n,
         lut,
-        need_m,
-        al_cons(std::vector<AlVal>{al_at_c<0>(sub), al_at_c<1>(sub), pv, al_at_c<3>(sub)}, acc)
+        bks,
+        al_cons(std::vector<AlVal>{s, al_at_c<1>(sub), pv, al_at_c<3>(sub)}, acc)
       );
     }
   }
@@ -1595,24 +1626,18 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto subs = al_at_c<0>(index);
   const auto n = al_len(subs);
   const auto lut = al_at_c<4>(index);
-  const auto need_m = xa_comp_tmpl_scan_starts_pieces(starts, subs, lut, AlMap{});
-  if (al_len(need_m) == int64_t{0}) {
-    if ((n > int64_t{0}) && al_is_vec(al_at_c<2>(al_at_c<0>(subs)))) {
-      return index;
-    } else {
-      return std::vector<AlVal>{
-        xa_comp_tmpl_mat_subs(subs, int64_t{0}, n, lut, need_m, nullptr),
-        al_at_c<1>(index),
-        al_at_c<2>(index),
-        al_at_c<3>(index),
-        lut,
-        al_at_c<5>(index),
-        al_at_c<6>(index),
-      };
-    }
+  if ((n > int64_t{0}) && al_is_vec(al_at_c<2>(al_at_c<0>(subs)))) {
+    return index;
   } else {
     return std::vector<AlVal>{
-      xa_comp_tmpl_mat_subs(subs, int64_t{0}, n, lut, need_m, nullptr),
+      xa_comp_tmpl_mat_subs(
+        subs,
+        int64_t{0},
+        n,
+        lut,
+        xa_comp_tmpl_bucket_starts(starts, subs, xa_air_mk_vec_fill(n, nullptr)),
+        nullptr
+      ),
       al_at_c<1>(index),
       al_at_c<2>(index),
       al_at_c<3>(index),
@@ -3867,7 +3892,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   [[maybe_unused]] const auto _x_th_3 = xa_rt_data_q("rt_has_f16c", int64_t{0}, _x_th_2);
   [[maybe_unused]] const auto _x_th_4 = xa_rt_data_q("rt_has_sse41", int64_t{0}, _x_th_3);
   [[maybe_unused]] const auto _x_th_5 = xa_rt_data_q("rt_has_avx512vl_dq", int64_t{0}, _x_th_4);
-  return xa_rt_data_q("rt_bss_str_cache", int64_t{0}, _x_th_5);
+  [[maybe_unused]] const auto _x_th_6 = xa_rt_data_q("rt_vdso_clock_fn", int64_t{0}, _x_th_5);
+  return xa_rt_data_q("rt_bss_str_cache", int64_t{0}, _x_th_6);
 }
 
 /// Emit `m4b_detect_avx512vl_dq()`: sets `rt_has_avx512vl_dq` to 1 when `rt_has_avx2_fma != 0`, OSXSAVE+XGETBV(0)
@@ -5909,10 +5935,12 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto m9 = al_if(al_is_int(xa_lbl_get_val("rt_crc32c_hw", tbl)), [&]() { return (m8 | int64_t{512}); }, [&]() { return m8; });
   const auto m10 = al_if(al_is_int(xa_lbl_get_val("rt_x64_wr_slow", tbl)), [&]() { return (m9 | int64_t{2048}); }, [&]() { return m9; });
   const auto m11 = al_if(al_is_int(xa_lbl_get_val("m4b_detect_sse41", tbl)), [&]() { return (m10 | int64_t{4096}); }, [&]() { return m10; });
-  if (al_is_int(xa_lbl_get_val("m4b_detect_avx512vl_dq", tbl))) {
-    return (m11 | int64_t{8192});
+  const auto m12 = al_if(al_is_int(xa_lbl_get_val("m4b_detect_avx512vl_dq", tbl)), [&]() { return (m11 | int64_t{8192}); }, [&]() { return m11; });
+  const auto m13 = al_if(al_is_int(xa_lbl_get_val("rt_x64_sys_time_ns", tbl)), [&]() { return (m12 | int64_t{16384}); }, [&]() { return m12; });
+  if (al_is_int(xa_lbl_get_val("rt_x64_u8_copy_fast", tbl))) {
+    return (m13 | int64_t{32768});
   } else {
-    return m11;
+    return m13;
   }
 }
 

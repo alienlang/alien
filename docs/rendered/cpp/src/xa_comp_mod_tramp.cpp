@@ -2623,12 +2623,14 @@ inline std::string al_string_downcase(std::string s) {
     }
   }();
   const auto a9 = al_if(al_truthy(crc_p), [&]() { return xa_rt_crc32c_hw_onto(a8); }, [&]() { return xa_rt_crc32c_detect_onto(a8); });
-  return al_reverse(a9);
+  const auto a10 = al_if((!((mask & int64_t{16384}) == int64_t{0})), [&]() { return xa_rt_x64_sys_time_ns_onto(a9); }, [&]() { return a9; });
+  const auto a11 = al_if((!((mask & int64_t{32768}) == int64_t{0})), [&]() { return xa_rt_x64_u8_copy_avx512_onto(a10); }, [&]() { return a10; });
+  return al_reverse(a11);
 }
 
 /// Assemble the startup path, leaving out the generic dispatcher only for a proven custom CLI export.
 [[nodiscard]] AlVal xa_air_m4b_trampoline_ir_opts(auto cli_main_p) {
-  return xa_air_m4b_trampoline_ir_mask((al_truthy(cli_main_p) ? int64_t{7167} : int64_t{7166}));
+  return xa_air_m4b_trampoline_ir_mask((al_truthy(cli_main_p) ? int64_t{64511} : int64_t{64510}));
 }
 
 /// General-purpose trampoline layout used by JIT hosts and by template/self-test tooling.

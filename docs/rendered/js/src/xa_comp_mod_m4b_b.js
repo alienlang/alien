@@ -288,11 +288,7 @@ function xaAirM4bStage2RtPrepTbl(uRefs, cmod0b, usesJitP, bcloRefs0, hasQuosP, j
   const rtFnLblMap = nth(3n, raw);
   const rtKept = (al_truthy(usesJitP) ? null : nth(4n, raw));
   const cliMainP = ((!al_truthy(usesJitP)) ? xaAirM4bMainExportP(cmod0b) : null);
-  const trampIr = (
-    (al_truthy(compactP) && (!al_truthy(usesJitP)))
-      ? xaAirM4bTrampolineIrMask((xaAirM4bTrampMaskFromKept(cliMainP, rtKept, uRefs, bcloRefs0) | (al_truthy(xaCmodO2P(cmod0b)) ? 8192n : 0n)))
-      : xaAirM4bTrampolineIrOpts(cliMainP)
-  );
+  const trampIr = ((al_truthy(compactP) && (!al_truthy(usesJitP))) ? xaAirM4bTrampolineIrMask((xaAirM4bTrampMaskFromKept(cliMainP, rtKept, uRefs, bcloRefs0) | (al_truthy(xaCmodO2P(cmod0b)) ? 8192n : 0n))) : (al_truthy(usesJitP) ? xaAirM4bTrampolineIrOpts(cliMainP) : xaAirM4bTrampolineIrMask(((al_truthy(cliMainP) ? 15359n : 15358n) | (xaAirM4bTrampMaskFromKept(cliMainP, rtKept, uRefs, bcloRefs0) & 49152n)))));
   const sst1a = xaStreamAddIr(
     trampIr,
     4194304n,

@@ -266,11 +266,7 @@ def xa_air_m4b_stage2_rt_prep_tbl(u_refs, cmod0b, uses_jit_p, bclo_refs0, has_qu
     rt_fn_lbl_map = nth(3, raw)
     rt_kept = (None if al_truthy(uses_jit_p) else nth(4, raw))
     cli_main_p = (xa_air_m4b_main_export_p(cmod0b) if (not al_truthy(uses_jit_p)) else None)
-    tramp_ir = (
-        xa_air_m4b_trampoline_ir_mask((xa_air_m4b_tramp_mask_from_kept(cli_main_p, rt_kept, u_refs, bclo_refs0) | (8192 if al_truthy(xa_cmod_o2_p(cmod0b)) else 0)))
-        if (al_truthy(compact_p) and (not al_truthy(uses_jit_p)))
-        else xa_air_m4b_trampoline_ir_opts(cli_main_p)
-    )
+    tramp_ir = (xa_air_m4b_trampoline_ir_mask((xa_air_m4b_tramp_mask_from_kept(cli_main_p, rt_kept, u_refs, bclo_refs0) | (8192 if al_truthy(xa_cmod_o2_p(cmod0b)) else 0))) if (al_truthy(compact_p) and (not al_truthy(uses_jit_p))) else (xa_air_m4b_trampoline_ir_opts(cli_main_p) if al_truthy(uses_jit_p) else xa_air_m4b_trampoline_ir_mask(((15359 if al_truthy(cli_main_p) else 15358) | (xa_air_m4b_tramp_mask_from_kept(cli_main_p, rt_kept, u_refs, bclo_refs0) & 49152)))))
     sst1a = xa_stream_add_ir(
         tramp_ir,
         4194304,

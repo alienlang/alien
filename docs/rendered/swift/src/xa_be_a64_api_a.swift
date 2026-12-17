@@ -1772,7 +1772,9 @@ private func xaAirIpaSvnmInstsOkP(_ insts: Any?, _ i: Int64, _ n: Int64) -> Any?
 private func xaAirIpaSvnmCandP(_ fn: Any?) -> Any? {
     let attrs = xaAirFnAttrs(fn)
     let blks = xaAirFnBlocks(fn)
-    return (((xaAirVHasAttrP(attrs, "mod-local")) != nil || (xaAirVGetAttr(attrs, "ipa-owner")) != nil) &&
+    return (((xaAirVHasAttrP(attrs, "mod-local")) != nil ||
+            (xaAirVHasAttrP(attrs, "closed-world")) != nil ||
+            (xaAirVGetAttr(attrs, "ipa-owner")) != nil) &&
         !((xaAirVHasAttrP(attrs, "entry")) != nil) &&
         !((xaAirVHasAttrP(attrs, "ffi-export")) != nil) &&
         !((xaAirVHasAttrP(attrs, "no-tc")) != nil) &&

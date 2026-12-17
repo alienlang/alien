@@ -2040,10 +2040,15 @@ fun xaBeX64LowerCallOp(ins: Any?, ctx: Any?, st: Any?, opstr: Any?, args: Any?, 
             }
         }
         opstr == "call.rt" -> {
+            val td = if (ctx.size > 13L) ctx[13] else null
+            val flm = ctx[0]
+            val acrMode = ((xaCmodAcrPreemptP(nth(2L, st))) != null ||
+                (mapp(flm) && (flm.containsKey("__acr_b_self") || flm.containsKey("rt_acr_gc_run"))))
+            val a1 = if (td == null && !(acrMode != null) && xaAirVCalleeName(args) == "rt_b_sys_time_ns") Pair(listOf("imm-sym", "rt_x64_sys_time_ns"), args.second) else args
             return xaBeX64MvPostClear(
                 dsts,
                 rdsts,
-                xaBeX64EmitCallRt(rdsts, args, locMap, vmap, fr, valtbl, dataMap, st)
+                xaBeX64EmitCallRt(rdsts, a1, locMap, vmap, fr, valtbl, dataMap, st)
             )
         }
         opstr == "call.ext" -> {
@@ -2058,7 +2063,7 @@ fun xaBeX64LowerCallOp(ins: Any?, ctx: Any?, st: Any?, opstr: Any?, args: Any?, 
             return xaBeX64MvPostClear(
                 dsts,
                 rdsts,
-                xaBeX64EmitCallClo(rdsts, args, locMap, vmap, fr, valtbl, dataMap, st)
+                if ((xaAirVHasAttrP(xaAirInstAttrs(ins), "raw-direct")) != null) xaBeX64EmitCallCloRaw(rdsts, args, locMap, vmap, fr, valtbl, dataMap, st) else xaBeX64EmitCallClo(rdsts, args, locMap, vmap, fr, valtbl, dataMap, st)
             )
         }
         else -> {

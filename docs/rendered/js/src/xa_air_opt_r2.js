@@ -4762,12 +4762,12 @@ function xaAirR2u64MustTrapInt(wl, blocks, blkidx, trapNm, fuel) {
   }
 }
 
-/** Sub-pass 1 reverse-RPO loop redirecting proven-trapping `i64-vec-ref` overflow edges to `(trap int)`. */
+/** Sub-pass 1 reverse-RPO loop collecting rewritten blocks in sparse `rep-m` (O(n) single merge at end). */
 // local
 /** @param {readonly unknown[]} blocks */
-function xaAirR2u64TfLoop(revRpo, blocks, blkidx, instTgts, factM, chg) {
+function xaAirR2u64TfLoop(revRpo, blocks, blkidx, instTgts, factM, repM) {
   if ((revRpo === null)) {
-    return cons(blocks, chg);
+    return repM;
   } else {
     const b = head(revRpo);
     const dm = xaAirR2u64MatchDiamond(blocks, b, blkidx, instTgts, factM);
@@ -4780,7 +4780,7 @@ function xaAirR2u64TfLoop(revRpo, blocks, blkidx, instTgts, factM, chg) {
         })()
     );
     if ((tnm === null)) {
-      return xaAirR2u64TfLoop(tail(revRpo), blocks, blkidx, instTgts, factM, chg);
+      return xaAirR2u64TfLoop(tail(revRpo), blocks, blkidx, instTgts, factM, repM);
     } else {
       const blk = al_vec_ref(blocks, b);
       const tm = xaAirBlkTerm(blk);
@@ -4798,7 +4798,7 @@ function xaAirR2u64TfLoop(revRpo, blocks, blkidx, instTgts, factM, chg) {
         ),
         xaAirBlkAttrs(blk)
       );
-      return xaAirR2u64TfLoop(tail(revRpo), xaAirOptHMergeBlks(blocks, 0n, al_len(blocks), mapPut(new Map(), b, nblk), null), blkidx, instTgts, factM, true);
+      return xaAirR2u64TfLoop(tail(revRpo), blocks, blkidx, instTgts, factM, mapPut(repM, b, nblk));
     }
   }
 }
@@ -4813,11 +4813,11 @@ function xaAirR2u64TrapFoldFn(fn) {
   } else {
     const blkidx = xaAirFnBlkidx(fn);
     const pri = xaAirOptBlksPri(blocks, blkidx);
-    const r = xaAirR2u64TfLoop(reverse(nth(1n, pri)), blocks, blkidx, xaAirDbpInstTgtsBlks(blocks, 0n, nb, new Map()), xaAirUivFactRefs(fn, blocks, 0n, nb, xaAirDbpMarkPfacts(xaAirFnParams(fn), new Map())), null);
-    if ((!al_truthy(tail(r)))) {
+    const repM = xaAirR2u64TfLoop(reverse(nth(1n, pri)), blocks, blkidx, xaAirDbpInstTgtsBlks(blocks, 0n, nb, new Map()), xaAirUivFactRefs(fn, blocks, 0n, nb, xaAirDbpMarkPfacts(xaAirFnParams(fn), new Map())), new Map());
+    if ((al_len(repM) === 0n)) {
       return fn;
     } else {
-      return xaAirOptDropDeadBpFn(xaAirOptLFnCore(xaAirOptRebuildFn(fn, head(r))));
+      return xaAirOptDropDeadBpFn(xaAirOptLFnCore(xaAirOptRebuildFn(fn, xaAirOptHMergeBlks(blocks, 0n, nb, repM, null))));
     }
   }
 }

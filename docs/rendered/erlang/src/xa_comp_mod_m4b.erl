@@ -1267,9 +1267,39 @@ xa_air_m4b_tramp_mask_from_kept(CliMainP, RtKept, URefs, BcloRefs0) ->
         true -> (M9 bor 4096);
         false -> M9
     end,
-    case al_truthy(xa_air_rt_in_list_p("rt_has_avx512vl_dq", URefs)) of
+    CpP = case xa_air_rt_in_list_p("rt_w1f_u8_copy_fast", URefs) of
+        AlOr_16 when AlOr_16 =/= nil, AlOr_16 =/= false -> AlOr_16;
+        _ ->
+            case xa_sb_has_p("rt_w1f_u8_copy_fast", RtKept) of
+                AlOr_17 when AlOr_17 =/= nil, AlOr_17 =/= false -> AlOr_17;
+                _ ->
+                    case xa_sb_has_p("rt_w1f_u8_copy_avx", RtKept) of
+                        AlOr_18 when AlOr_18 =/= nil, AlOr_18 =/= false -> AlOr_18;
+                        _ ->
+                            case xa_sb_has_p("rt_w1f_u8_copy_avx_ret", RtKept) of
+                                AlOr_19 when AlOr_19 =/= nil, AlOr_19 =/= false -> AlOr_19;
+                                _ ->
+                                    case xa_sb_has_p("rt_x64_u8_copy_avx512", RtKept) of
+                                        AlOr_20 when AlOr_20 =/= nil, AlOr_20 =/= false -> AlOr_20;
+                                        _ ->
+                                            xa_sb_has_p("rt_x64_u8_copy_fast", RtKept)
+                                    end
+                            end
+                    end
+            end
+    end,
+    M11 = case (al_truthy(CpP) orelse al_truthy(xa_air_rt_in_list_p("rt_has_avx512vl_dq", URefs))) of
         true -> (M10 bor 8192);
         false -> M10
+    end,
+    M12 = case (al_truthy(xa_sb_has_p("rt_b_sys_time_ns", RtKept)) orelse
+        al_truthy(xa_air_rt_in_list_p("rt_b_sys_time_ns", URefs))) of
+        true -> (M11 bor 16384);
+        false -> M11
+    end,
+    case al_truthy(CpP) of
+        true -> (M12 bor 32768);
+        false -> M12
     end.
 
 %% Prove the startup lookup for export name `nm` succeeds using the exact export rules of `xa-build-user-data`.

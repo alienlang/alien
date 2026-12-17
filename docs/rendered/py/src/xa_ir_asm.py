@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 226 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 233 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -712,6 +712,118 @@ def xa_rt_crc32c_detect_onto(acc):
 # and AVX-512F+DQ+VL for C-hosted `--out-obj`/`--lib`/ACR/Win64 binaries. Preserves rbx, rsi, rdi (SysV & Win64 safe).
 def xa_rt_x64_detect_avx2_onto(acc):
     return xa_asm(acc, label("rt_x64_detect_avx2_fma"), push(3), xor_rr(0, 0), mov_ripr("rt_has_avx512vl_dq", 0), cpuid(), mov_rr(8, 0), cmp_ri(8, 1), jcc("b", ".Lrt_det_avx2_done"), mov_ri(0, 1), cpuid(), mov_rr(9, 1), mov_rr(10, 9), and_ri(10, 939524096), cmp_ri(10, 939524096), jcc("ne", ".Lrt_det_chk_avx2"), xor_rr(1, 1), xgetbv(), and_ri(0, 6), cmp_ri(0, 6), jcc("ne", ".Lrt_det_avx2_done"), mov_ri(0, 1), mov_ripr("rt_has_f16c", 0), label(".Lrt_det_chk_avx2"), cmp_ri(8, 7), jcc("b", ".Lrt_det_avx2_done"), mov_rr(10, 9), and_ri(10, 402657280), cmp_ri(10, 402657280), jcc("ne", ".Lrt_det_avx2_done"), xor_rr(1, 1), xgetbv(), and_ri(0, 6), cmp_ri(0, 6), jcc("ne", ".Lrt_det_avx2_done"), mov_ri(0, 7), xor_rr(1, 1), cpuid(), test_ri(3, 32), jcc("e", ".Lrt_det_avx2_done"), mov_ri(0, 1), mov_ripr("rt_has_avx2_fma", 0), label(".Lrt_det_avx2_done"), pop(3), ret(), label("rt_x64_detect_avx512vl_dq"), push(3), mov_rrip(0, "rt_has_avx2_fma"), cmp_ri(0, 0), jcc("e", ".Lrt_det_a512_done"), mov_ri(0, 7), xor_rr(1, 1), cpuid(), shr_ri(3, 16), and_ri(3, 32771), cmp_ri(3, 32771), jcc("ne", ".Lrt_det_a512_done"), xor_rr(1, 1), xgetbv(), and_ri(0, 230), cmp_ri(0, 230), jcc("ne", ".Lrt_det_a512_done"), mov_ri(0, 1), mov_ripr("rt_has_avx512vl_dq", 0), label(".Lrt_det_a512_done"), pop(3), ret())
+
+# Emit EVEX `vmovdqu64` load (opc=111) or store (opc=127) for `zmm16..24` at `[base + disp]` (`disp` in 0/64/128/192).
+# local
+def xa_rt_zmm_m(opc, z, base, disp, acc):
+    if (al_num_eq(base, 4) or al_num_eq(base, 5) or al_num_eq(base, 12) or al_num_eq(base, 13)):
+        raise RuntimeError("xa-rt-zmm-m: base reg requires SIB or disp8 encoding")
+    else:
+        p0 = ((128 if al_num_eq((z & 8), 0) else 0) + 64 + (32 if (base < 8) else 0) + (16 if (z < 16) else 0) + 1)
+        m = ((0 if al_num_eq(disp, 0) else 64) + ((z & 7) * 8) + (base & 7))
+        bs = [bytes_byte(98), bytes_byte(p0), bytes_byte(254), bytes_byte(72), bytes_byte(opc), bytes_byte(m)]
+        return xa_asm(acc, ascii(bytes_concat((bs if al_num_eq(disp, 0) else append(bs, [bytes_byte((disp >> 6))])))))
+
+# Emit four contiguous 64-byte `vmovdqu64` ops (`+0/+64/+128/+192`) on `base` with `z0..z3`.
+# local
+def xa_rt_zmm_4(opc, z0, z1, z2, z3, base, acc):
+    __th_1 = acc
+    __th_2 = xa_rt_zmm_m(opc, z0, base, 0, __th_1)
+    __th_3 = xa_rt_zmm_m(opc, z1, base, 64, __th_2)
+    __th_4 = xa_rt_zmm_m(opc, z2, base, 128, __th_3)
+    return xa_rt_zmm_m(opc, z3, base, 192, __th_4)
+
+# Emit `lea disp(base, idx, 1), dst` (opcode 148) onto accumulator `acc`.
+# local
+def xa_rt_lea(dst, base, idx, disp, acc):
+    return cons([148, dst, base, idx, 0, disp], acc)
+
+# Emit frameless self-contained x86-64 fast byte copy `rt_x64_u8_copy_fast(rdi=dst, rsi=src, rdx=len)` for `len >= 1`.
+# local
+def xa_rt_x64_u8_copy_fast_head(acc):
+    return xa_asm(acc, label("rt_x64_u8_copy_fast"), cmp_ri(2, 64), jcc("ne", ".Lrcf_ne64"), movdqu_xm(0, 6, 0), movdqu_xm(1, 6, 16), movdqu_xm(2, 6, 32), movdqu_xm(3, 6, 48), movdqu_mx(7, 0, 0), movdqu_mx(7, 16, 1), movdqu_mx(7, 32, 2), movdqu_mx(7, 48, 3), ret(), label(".Lrcf_ne64"), jcc("b", ".Lrcf_lt64"), mov_rrip(0, "rt_has_avx512vl_dq"), test_rr(0, 0), jcc("e", ".Lrcf_sse_lp"))
+
+# Emit cold `1..63 B` and non-AVX-512 `>64 B` SSE2 fallback tails of `rt_x64_u8_copy_fast`.
+# local
+def xa_rt_x64_u8_copy_fast_tail(acc):
+    return xa_asm(acc, label(".Lrcf_lt64"), cmp_ri(2, 32), jcc("a", ".Lrcf_33_63"), cmp_ri(2, 16), jcc("a", ".Lrcf_17_32"), jcc("e", ".Lrcf_16"), cmp_ri(2, 8), jcc("ae", ".Lrcf_8_15"), cmp_ri(2, 4), jcc("ae", ".Lrcf_4_7"), cmp_ri(2, 2), jcc("ae", ".Lrcf_2_3"), movzx_rm8(0, 6, 0), mov_mr8(7, 0, 0), ret(), label(".Lrcf_2_3"), movzx_rm16(0, 6, 0), xa_rt_lea(8, 6, 2, -2), movzx_rm16(1, 8, 0), mov_mr16(7, 0, 0), xa_rt_lea(9, 7, 2, -2), mov_mr16(9, 0, 1), ret(), label(".Lrcf_4_7"), mov_rm32(0, 6, 0), xa_rt_lea(8, 6, 2, -4), mov_rm32(1, 8, 0), mov_mr32(7, 0, 0), xa_rt_lea(9, 7, 2, -4), mov_mr32(9, 0, 1), ret(), label(".Lrcf_8_15"), mov_rm(0, 6, 0), xa_rt_lea(8, 6, 2, -8), mov_rm(1, 8, 0), mov_mr(7, 0, 0), xa_rt_lea(9, 7, 2, -8), mov_mr(9, 0, 1), ret(), label(".Lrcf_16"), movdqu_xm(0, 6, 0), movdqu_mx(7, 0, 0), ret(), label(".Lrcf_17_32"), xa_rt_lea(8, 6, 2, -16), xa_rt_lea(9, 7, 2, -16), movdqu_xm(0, 6, 0), movdqu_xm(1, 8, 0), movdqu_mx(7, 0, 0), movdqu_mx(9, 0, 1), ret(), label(".Lrcf_33_63"), xa_rt_lea(8, 6, 2, -32), xa_rt_lea(9, 7, 2, -32), movdqu_xm(0, 6, 0), movdqu_xm(1, 6, 16), movdqu_xm(2, 8, 0), movdqu_xm(3, 8, 16), movdqu_mx(7, 0, 0), movdqu_mx(7, 16, 1), movdqu_mx(9, 0, 2), movdqu_mx(9, 16, 3), ret(), label(".Lrcf_sse_lp"), movdqu_xm(0, 6, 0), movdqu_xm(1, 6, 16), movdqu_xm(2, 6, 32), movdqu_xm(3, 6, 48), movdqu_mx(7, 0, 0), movdqu_mx(7, 16, 1), movdqu_mx(7, 32, 2), movdqu_mx(7, 48, 3), add_ri(6, 64), add_ri(7, 64), sub_ri(2, 64), cmp_ri(2, 64), jcc("a", ".Lrcf_sse_lp"), xa_rt_lea(8, 6, 2, -64), xa_rt_lea(9, 7, 2, -64), movdqu_xm(0, 8, 0), movdqu_xm(1, 8, 16), movdqu_xm(2, 8, 32), movdqu_xm(3, 8, 48), movdqu_mx(9, 0, 0), movdqu_mx(9, 16, 1), movdqu_mx(9, 32, 2), movdqu_mx(9, 48, 3), ret())
+
+# Emit frameless copy bundle (`rt_x64_u8_copy_fast` for `len >= 1` non-overlapping + `rt_x64_u8_copy_avx512` for
+# `len >= 64`, zero vzeroupper, zmm16..24 only; preserves rbx/rbp/r12..r15; `rt_x64_u8_copy_avx512` also preserves
+# rax and is overlap-safe for `len <= 512` or forward overlap `dp < sp` with `sp - dp >= 64`).
+def xa_rt_x64_u8_copy_avx512_onto(acc):
+    a1 = (
+        lambda __th_1:
+            xa_rt_zmm_4(111, 24, 23, 22, 21, 9, __th_1)
+    )(xa_asm(xa_rt_x64_u8_copy_fast_head(acc), label(".Lrc5_gt64"), cmp_ri(2, 512), jcc("be", ".Lrc5_65_512"), xa_rt_lea(9, 6, 2, -256), xa_rt_lea(8, 7, 2, -256)))
+    a2 = (
+        lambda __th_1:
+            xa_rt_zmm_4(111, 17, 18, 19, 20, 6, __th_1)
+    )(xa_asm(a1, test_ri(7, 63), jcc("ne", ".Lrc5_big_un"), align16(), label(".Lrc5_lp")))
+    a3 = (lambda __th_1: xa_rt_zmm_4(127, 17, 18, 19, 20, 7, __th_1))(xa_asm(a2, add_ri(6, 256)))
+    a4 = (
+        lambda __th_1:
+            xa_rt_zmm_4(127, 24, 23, 22, 21, 8, __th_1)
+    )(xa_asm(a3, add_ri(7, 256), cmp_rr(8, 7), jcc("a", ".Lrc5_lp")))
+    a5 = (
+        lambda __th_1:
+            (lambda __th_2: xa_rt_zmm_m(127, 16, 7, 0, __th_2))(xa_rt_zmm_m(111, 16, 6, 0, __th_1))
+    )(xa_asm(a4, ret(), label(".Lrc5_big_un")))
+    a6 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (lambda __th_4: xa_rt_zmm_m(127, 17, 9, 0, __th_4))(xa_rt_zmm_m(127, 16, 7, 0, __th_3))
+                    )(xa_rt_zmm_m(111, 17, 8, 0, __th_2))
+            )(xa_rt_zmm_m(111, 16, 6, 0, __th_1))
+    )(xa_asm(a5, mov_rr(1, 7), or_ri(7, 63), add_ri(7, 1), sub_rr(6, 1), add_rr(6, 7), jmp(".Lrc5_lp"), label(".Lrc5_65_512"), cmp_ri(2, 128), jcc("a", ".Lrc5_gt128"), xa_rt_lea(8, 6, 2, -64), xa_rt_lea(9, 7, 2, -64)))
+    a7 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    (
+                                        lambda __th_5:
+                                            (
+                                                lambda __th_6:
+                                                    (
+                                                        lambda __th_7:
+                                                            (lambda __th_8: xa_rt_zmm_m(127, 19, 9, 64, __th_8))(xa_rt_zmm_m(127, 18, 9, 0, __th_7))
+                                                    )(xa_rt_zmm_m(127, 17, 7, 64, __th_6))
+                                            )(xa_rt_zmm_m(127, 16, 7, 0, __th_5))
+                                    )(xa_rt_zmm_m(111, 19, 8, 64, __th_4))
+                            )(xa_rt_zmm_m(111, 18, 8, 0, __th_3))
+                    )(xa_rt_zmm_m(111, 17, 6, 64, __th_2))
+            )(xa_rt_zmm_m(111, 16, 6, 0, __th_1))
+    )(xa_asm(a6, ret(), label(".Lrc5_gt128"), cmp_ri(2, 256), jcc("a", ".Lrc5_gt256"), xa_rt_lea(8, 6, 2, -128), xa_rt_lea(9, 7, 2, -128)))
+    a8 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    xa_rt_zmm_4(127, 20, 21, 22, 23, 9, __th_4)
+                            )(xa_rt_zmm_4(127, 16, 17, 18, 19, 7, __th_3))
+                    )(xa_rt_zmm_4(111, 20, 21, 22, 23, 8, __th_2))
+            )(xa_rt_zmm_4(111, 16, 17, 18, 19, 6, __th_1))
+    )(xa_asm(a7, ret(), label(".Lrc5_gt256"), xa_rt_lea(8, 6, 2, -256), xa_rt_lea(9, 7, 2, -256)))
+    a9 = (
+        lambda __th_1:
+            (lambda __th_2: xa_rt_zmm_m(127, 16, 7, 0, __th_2))(xa_rt_zmm_m(111, 16, 6, 0, __th_1))
+    )(xa_asm(xa_rt_x64_u8_copy_fast_tail(xa_asm(a8, ret())), label("rt_x64_u8_copy_avx512"), cmp_ri(2, 64), jcc("ne", ".Lrc5_gt64")))
+    return xa_asm(a9, ret())
+
+# Emit frameless direct-vDSO `rt_x64_sys_time_ns() -> rax (tagged fixnum ns)` for standalone static Linux x86-64 ELF.
+# Falls back to `rt_b_sys_time_ns` on sandbox==2, unprobed/missing vDSO, vDSO error, or uptime >= 36.55 years.
+def xa_rt_x64_sys_time_ns_onto(acc):
+    return xa_asm(acc, label("rt_x64_sys_time_ns"), mov_rgs(0, 320), cmp_ri(0, 2), jcc("e", "rt_b_sys_time_ns"), mov_rrip(11, "rt_vdso_clock_fn"), test_rr(11, 11), jcc("le", "rt_b_sys_time_ns"), sub_ri(4, 24), mov_ri(7, 1), mov_rr(6, 4), call_r(11), mov_rm(2, 4, 0), mov_rm(1, 4, 8), ascii(bytes_concat([bytes_byte(133), bytes_byte(192)])), jcc("ne", ".Lrt_ts_pop"), add_ri(4, 24), cmp_ri(2, 1152921504), jcc("ae", "rt_b_sys_time_ns"), imul_rri(0, 2, 1000000000), cmp_ri(1, 1000000000), jcc("ae", "rt_b_sys_time_ns"), add_rr(0, 1), shl_ri(0, 3), ret(), label(".Lrt_ts_pop"), add_ri(4, 24), jmp("rt_b_sys_time_ns"))
 
 # Compare two equal-length strings right-to-left so label suffixes (e.g. .L123) diverge immediately.
 def xa_str_cmp_rev(s1: str, s2: str, idx: int) -> int:

@@ -2255,10 +2255,19 @@ func xaBeX64LowerCallOp(ins any, ctx any, st any, opstr any, args any, dsts any,
 			return xaBeX64MvPostClear(dsts, rdsts, xaBeX64EmitRecvResults(rdsts, locMap, vmap, fr, st1))
 		}
 	} else if alEqual(opstr, "call.rt") {
+		td := func() any { if (alLen(ctx) > 13) { return alVecRef(ctx, 13) }; return nil }()
+		flm := alVecRef(ctx, 0)
+		acrMode := alOr(
+			xaCmodAcrPreemptP(nth(2, st)),
+			func() any {
+				return (mapp(flm) && (alHas(flm, "__acr_b_self") || alHas(flm, "rt_acr_gc_run")))
+			},
+		)
+		a1 := func() any { if ((td == nil) && (!alTruthy(acrMode)) && alEqual(xaAirVCalleeName(args), "rt_b_sys_time_ns")) { return alCons([]any{alSym("imm-sym"), "rt_x64_sys_time_ns"}, alTail(args)) }; return args }()
 		return xaBeX64MvPostClear(
 			dsts,
 			rdsts,
-			xaBeX64EmitCallRt(rdsts, args, locMap, vmap, fr, valtbl, dataMap, st),
+			xaBeX64EmitCallRt(rdsts, a1, locMap, vmap, fr, valtbl, dataMap, st),
 		)
 	} else if alEqual(opstr, "call.ext") {
 		td := func() any { if (alLen(ctx) > 13) { return alVecRef(ctx, 13) }; return nil }()
@@ -2270,7 +2279,7 @@ func xaBeX64LowerCallOp(ins any, ctx any, st any, opstr any, args any, dsts any,
 		return xaBeX64MvPostClear(
 			dsts,
 			rdsts,
-			xaBeX64EmitCallClo(rdsts, args, locMap, vmap, fr, valtbl, dataMap, st),
+			func() any { if alTruthy(xaAirVHasAttrP(xaAirInstAttrs(ins), "raw-direct")) { return xaBeX64EmitCallCloRaw(rdsts, args, locMap, vmap, fr, valtbl, dataMap, st) }; return xaBeX64EmitCallClo(rdsts, args, locMap, vmap, fr, valtbl, dataMap, st) }(),
 		)
 	} else {
 		panic(alCat("Unsupported AIR-L instruction in xa_be_x64: ", opstr))

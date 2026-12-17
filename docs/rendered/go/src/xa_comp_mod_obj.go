@@ -2004,13 +2004,23 @@ func xaObjX64TrampsShaken(tcR15P any, androidP any, win64P any, ffiP any, usesJi
 			return t2b
 		}
 	}()
+	t2c1 := func() any {
+		if (alTruthy(usesJitP) ||
+			alTruthy(xaSbHasP("rt_x64_u8_copy_avx512", refM)) ||
+			alTruthy(xaSbHasP("rt_x64_u8_copy_fast", refM)) ||
+			alTruthy(xaSbHasP("rt_w1f_u8_copy_fast", refM))) {
+			return xaRtX64U8CopyAvx512Onto(t2c0)
+		} else {
+			return t2c0
+		}
+	}()
 	t2c := func() any {
 		if (alTruthy(usesJitP) ||
 			alTruthy(xaSbHasP("rt_x64_detect_sse41", refM)) ||
 			alTruthy(xaSbHasP("rt_x64_detect_sha_ni", refM))) {
-			return xaRtX64DetectSse41Onto(t2c0)
+			return xaRtX64DetectSse41Onto(t2c1)
 		} else {
-			return t2c0
+			return t2c1
 		}
 	}()
 	t3 := func() any {

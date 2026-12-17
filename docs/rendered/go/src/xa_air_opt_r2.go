@@ -5950,11 +5950,11 @@ func xaAirR2u64MustTrapInt(wl any, blocks []any, blkidx any, trapNm any, fuel in
 	}
 }
 
-// Sub-pass 1 reverse-RPO loop redirecting proven-trapping `i64-vec-ref` overflow edges to `(trap int)`.
+// Sub-pass 1 reverse-RPO loop collecting rewritten blocks in sparse `rep-m` (O(n) single merge at end).
 // local
-func xaAirR2u64TfLoop(revRpo any, blocks []any, blkidx any, instTgts any, factM any, chg any) any {
+func xaAirR2u64TfLoop(revRpo any, blocks []any, blkidx any, instTgts any, factM any, repM any) any {
 	if (revRpo == nil) {
-		return alCons(blocks, chg)
+		return repM
 	} else {
 		b := alHead(revRpo)
 		dm := xaAirR2u64MatchDiamond(blocks, b, blkidx, instTgts, factM)
@@ -5973,7 +5973,7 @@ func xaAirR2u64TfLoop(revRpo any, blocks []any, blkidx any, instTgts any, factM 
 			}
 		}()
 		if (tnm == nil) {
-			return xaAirR2u64TfLoop(alTail(revRpo), blocks, blkidx, instTgts, factM, chg)
+			return xaAirR2u64TfLoop(alTail(revRpo), blocks, blkidx, instTgts, factM, repM)
 		} else {
 			blk := alVecRef(blocks, b)
 			tm := xaAirBlkTerm(blk)
@@ -5991,14 +5991,7 @@ func xaAirR2u64TfLoop(revRpo any, blocks []any, blkidx any, instTgts any, factM 
 				),
 				xaAirBlkAttrs(blk),
 			)
-			return xaAirR2u64TfLoop(
-				alTail(revRpo),
-				xaAirOptHMergeBlks(blocks, 0, alLen(blocks), alPut(map[any]any{}, b, nblk), nil),
-				blkidx,
-				instTgts,
-				factM,
-				true,
-			)
+			return xaAirR2u64TfLoop(alTail(revRpo), blocks, blkidx, instTgts, factM, alPut(repM, b, nblk))
 		}
 	}
 }
@@ -6013,18 +6006,18 @@ func xaAirR2u64TrapFoldFn(fn any) any {
 	} else {
 		blkidx := xaAirFnBlkidx(fn)
 		pri := xaAirOptBlksPri(blocks, blkidx)
-		r := xaAirR2u64TfLoop(
+		repM := xaAirR2u64TfLoop(
 			reverse(nth(1, pri)),
 			blocks,
 			blkidx,
 			xaAirDbpInstTgtsBlks(blocks, 0, nb, map[any]any{}),
 			xaAirUivFactRefs(fn, blocks, 0, nb, xaAirDbpMarkPfacts(xaAirFnParams(fn), map[any]any{})),
-			nil,
+			map[any]any{},
 		)
-		if (!alTruthy(alTail(r))) {
+		if (alLen(repM) == 0) {
 			return fn
 		} else {
-			return xaAirOptDropDeadBpFn(xaAirOptLFnCore(xaAirOptRebuildFn(fn, alHead(r))))
+			return xaAirOptDropDeadBpFn(xaAirOptLFnCore(xaAirOptRebuildFn(fn, xaAirOptHMergeBlks(blocks, 0, nb, repM, nil))))
 		}
 	}
 }

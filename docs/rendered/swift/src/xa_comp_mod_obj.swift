@@ -1604,13 +1604,23 @@ private func xaObjX64TrampsShaken(_ tcR15P: Any?, _ androidP: Any?, _ win64P: An
             return t2b
         }
     }())
+    let t2c1 = ({
+        if (usesJitP != nil ||
+            (xaSbHasP("rt_x64_u8_copy_avx512", refM)) != nil ||
+            (xaSbHasP("rt_x64_u8_copy_fast", refM)) != nil ||
+            (xaSbHasP("rt_w1f_u8_copy_fast", refM)) != nil) {
+            return xaRtX64U8CopyAvx512Onto(t2c0)
+        } else {
+            return t2c0
+        }
+    }())
     let t2c = ({
         if (usesJitP != nil ||
             (xaSbHasP("rt_x64_detect_sse41", refM)) != nil ||
             (xaSbHasP("rt_x64_detect_sha_ni", refM)) != nil) {
-            return xaRtX64DetectSse41Onto(t2c0)
+            return xaRtX64DetectSse41Onto(t2c1)
         } else {
-            return t2c0
+            return t2c1
         }
     }())
     let t3 = ({

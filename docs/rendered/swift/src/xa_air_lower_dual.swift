@@ -532,7 +532,11 @@ private func xaAirLDualCandP(_ d: Any?, _ locals: Any?, _ exports: Any?, _ fnSig
         (!((xaSbGetVal(nm, locals)) != nil) || (xaSbHasP(nm, exports)) != nil) &&
         !(xaAirLCwHookNameP(nm) != nil) &&
         ((xaAirLDualF64P(nth(6, d))) != nil ||
-            (nth(2, d) == 1 && pairp(rg) && rg.1 == nil && rg.0 == "f64")) &&
+            (nth(2, d) == 1 && pairp(rg) && rg.1 == nil && rg.0 == "f64") ||
+            (xaCmodO2P(cmod) != nil &&
+                !(xaCmodOptSizeP(cmod) != nil) &&
+                (xaAirLDualTvecP(nth(6, d), 0, nil)) != nil &&
+                !((xaAirLDualSelfRecP(nm, [nth(4, d)])) != nil))) &&
         (xaAirLDualNamesP(nth(9, d), xaListLen(nth(1, d)))) != nil &&
         !((xaSbHasP(xaAirLDualWname(nm), fnSigs)) != nil) &&
         !((xaSbHasP(
@@ -813,7 +817,7 @@ private func xaAirW13bMarkWorkerSig(_ sig: Any?, _ kind: Any?) -> Any? {
         nth(2, sig),
         nth(3, sig),
         nth(4, sig),
-        nth(5, sig),
+        xaAirLNthOrNil(sig, 5),
         "w13b-worker",
         kind
     ]
@@ -929,7 +933,14 @@ func xaAirLDualFinish(_ defs: Any?, _ sqs: Any?, _ sr: Any?, _ dset: Any?, _ fnS
         fnSigs
     )
     let fs = xaAirLDualDemoteT2Tails(defs, fs0, xaAirLDualT1Cap(cmod))
-    let duals = xaAirLDualChosen(mapKeys(live), fs, [:])
+    let duals = xaAirLDualChosen(
+        mapKeys(live),
+        fs,
+        ctx,
+        ((xaCmodO2P(cmod) != nil && !(xaCmodOptSizeP(cmod) != nil)) ? xaAirLDualGuardsMap(defs, [:]) : nil),
+        cmod,
+        [:]
+    )
     let wctx = xaAirLDualCtx(ctx, xaAirLDualFilter(mapKeys(eu), duals, nil, [:]), [:], [:])
     let rdefs = xaCwhApplyDefs(xaAirLCwRewriteDefs(defs, wctx, sr.1, cmod, tfn, nil), sqs, ctx[10], nil)
     let win64P = xaTgtWin64AbiP(xaCmodTargetDesc(cmod))
@@ -973,12 +984,30 @@ private func xaAirLDualTailReach(_ ks: Any?, _ tm: Any?, _ seen: Any?) -> Any? {
     }
 }
 
-/// The names among `ks` that the representation table `fs` gives a raw parameter or return, as a set.
-private func xaAirLDualChosen(_ ks: Any?, _ fs: Any?, _ acc: Any?) -> Any? {
+/// The names among `ks` given a raw position in `fs`, or (under `-O2` non-`-Os`) >=2 proven guarded parameters in `ctx`.
+private func xaAirLDualChosen(_ ks: Any?, _ fs: Any?, _ ctx: Any?, _ gmap: Any?, _ cmod: Any?, _ acc: Any?) -> Any? {
     if ks == nil {
         return acc
     } else {
-        return xaAirLDualChosen(ks.1, fs, ((xaAirLRccOf(ks.0, fs)) == nil ? acc : xaSbPut(ks.0, true, acc)))
+        let nm = ks.0
+        return xaAirLDualChosen(
+            ks.1,
+            fs,
+            ctx,
+            gmap,
+            cmod,
+            ({
+                if ((xaAirLRccOf(nm, fs)) != nil ||
+                    (xaCmodO2P(cmod) != nil &&
+                        !(xaCmodOptSizeP(cmod) != nil) &&
+                        gmap != nil &&
+                        (xaAirLDualNprovenP(xaSbGetVal(nm, gmap), xaSbGetVal(nm, ctx[2]), 0)) != nil)) {
+                    return xaSbPut(nm, true, acc)
+                } else {
+                    return acc
+                }
+            }())
+        )
     }
 }
 

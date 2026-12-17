@@ -852,6 +852,34 @@
     (routine "rt_fbip_u8_vec_set_u56" 1 7 1)
   ))
 
+;; Portable/AArch64 fast non-overlapping byte copy (`rt_w1f_u8_copy_fast`), split from part-05 for <=150 LOC cap.
+(def- xa-air-rt-w1f-u8-copy-fast-part ()
+  '(
+    ;; Unchecked non-overlapping byte copy for `n > 0`: x86-64 tailcalls `rt_x64_u8_copy_fast`; AArch64 NEON tiers.
+    (routine "rt_w1f_u8_copy_fast" ((d i64) (s i64) (n i64)) -> nil
+      (attrs noguard noinline)
+      (impl
+        (x86-64 (tailcall "rt_x64_u8_copy_fast" d s n))
+        (aarch64
+          (let ((dptr ptr (i64->ptr d)) (sptr ptr (i64->ptr s)))
+            (if (u> n 128) (tailcall "rt_w1f_u8_copy_avx" d s n))
+            (if (u> n 64)
+              (let* ((de ptr (i64->ptr (+ d (- n 64)))) (se ptr (i64->ptr (+ s (- n 64))))
+                     ($x1 24 ((v0 sptr 0) (v1 sptr 16) (v2 sptr 32) (v3 sptr 48) (v4 se 0) (v5 se 16) (v6 se 32) (v7 se 48))))
+                ($x1 25 ((dptr 0 v0) (dptr 16 v1) (dptr 32 v2) (dptr 48 v3) (de 0 v4) (de 16 v5) (de 32 v6) (de 48 v7))) (ret)))
+            (if (u> n 32)
+              (let* ((de ptr (i64->ptr (+ d (- n 32)))) (se ptr (i64->ptr (+ s (- n 32)))) ($x1 24 ((v0 sptr 0) (v1 sptr 16) (v2 se 0) (v3 se 16))))
+                ($x1 25 ((dptr 0 v0) (dptr 16 v1) (de 0 v2) (de 16 v3))) (ret)))
+            (if (u> n 16)
+              (let* ((de ptr (i64->ptr (+ d (- n 16)))) (se ptr (i64->ptr (+ s (- n 16)))) ($x1 24 ((v0 sptr 0) (v1 se 0))))
+                ($x1 25 ((dptr 0 v0) (de 0 v1))) (ret)))
+            (if (== n 16) (progn (vstore (vec i32 4) dptr 0 (vload (vec i32 4) sptr 0)) (ret)))
+            (if (u>= n 8) (let ((t1 i64 (- n 8))) (store i64 dptr 0 (load i64 sptr 0)) (store i64 dptr t1 (load i64 sptr t1)) (ret)))
+            (if (u>= n 4) (let ((t1 i64 (- n 4))) (store i32 dptr 0 (load i32 sptr 0)) (store i32 dptr t1 (load i32 sptr t1)) (ret)))
+            (if (u>= n 2) (let ((t1 i64 (- n 2))) (store i16 dptr 0 (load i16 sptr 0)) (store i16 dptr t1 (load i16 sptr t1)) (ret)))
+            (store i8 dptr 0 (load i8 sptr 0))))
+        (portable (memcpy (i64->ptr d) (i64->ptr s) n))))))
+
 ;; Wave 1 fd/media/u8-vec AIR routine bundle part 5.
 (def- xa-air-rt-w1f-part-05 ()
   '(
@@ -859,6 +887,8 @@
       (attrs noguard noinline)
       (impl
         (x86-64
+          (if (and (u>= n 64) (!= (load i64 (i64->ptr (sym-addr "rt_has_avx512vl_dq")) 0) 0))
+            (tailcall "rt_x64_u8_copy_avx512" d s n))
           (if (== (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0) 0)
             (memcpy (i64->ptr d) (i64->ptr s) n)
             (progn
@@ -882,6 +912,11 @@
         (portable (memcpy (i64->ptr d) (i64->ptr s) n))))
     (routine "rt_w1f_u8_copy_avx_ret" ((dst val) (d i64) (s i64) (n i64)) -> (val)
       (attrs noguard noinline)
+      (impl
+        (x86-64
+          (if (and (u>= n 64) (!= (load i64 (i64->ptr (sym-addr "rt_has_avx512vl_dq")) 0) 0))
+            (progn (call-void "rt_x64_u8_copy_avx512" d s n) (ret dst))))
+        (portable (progn)))
       (call-void "rt_w1f_u8_copy_avx" d s n)
       (ret dst))
     ;; Overlap-safe short byte copy (caller precondition: 1 <= n <= 64).
@@ -994,7 +1029,7 @@
       (impl
         (x86-64
           (if
-            (and (u< dp sp) (u>= (- sp dp) 128) (u>= cnt 32)
+            (and (u< dp sp) (u>= (- sp dp) 256) (u>= cnt 32)
               (!= (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0) 0))
             (tailcall "rt_w1f_u8_copy_avx_ret" dst dp sp cnt)))
         (aarch64
@@ -1046,60 +1081,8 @@
           (if (== dw sw)
             (if (if (u< doff soff) (u< (- soff doff) cnt) (u< (- doff soff) cnt))
               (tailcall "rt_w1f_u8_copy_overlap" (i64->val dw) dp sp cnt)))
-          (if (u> cnt 192) (tailcall "rt_w1f_u8_copy_avx_ret" (i64->val dw) dp sp cnt))
-          (let ((dptr ptr (i64->ptr dp)) (sptr ptr (i64->ptr sp)))
-            (if (u>= cnt 16)
-              (impl
-                (x86-64
-                  (if (u>= cnt 128)
-                    (let* ((de ptr (i64->ptr (+ dp (- cnt 64)))) (se ptr (i64->ptr (+ sp (- cnt 64))))
-                           ($x1 24 ((v0 sptr 0) (v1 sptr 16) (v2 sptr 32) (v3 sptr 48) (v4 sptr 64) (v5 sptr 80) (v6 sptr 96) (v7 sptr 112))))
-                      ($x1 25 ((dptr 0 v0) (dptr 16 v1) (dptr 32 v2) (dptr 48 v3) (dptr 64 v4) (dptr 80 v5)
-                        (dptr 96 v6) (dptr 112 v7)))
-                      (let* (($x1 24 ((t0 se 0) (t1 se 16) (t2 se 32) (t3 se 48))))
-                        ($x1 25 ((de 0 t0) (de 16 t1) (de 32 t2) (de 48 t3)))))
-                    (if (u>= cnt 64)
-                      (let* ((de ptr (i64->ptr (+ dp (- cnt 64)))) (se ptr (i64->ptr (+ sp (- cnt 64))))
-                             ($x1 24 ((v0 sptr 0) (v1 sptr 16) (v2 sptr 32) (v3 sptr 48) (v4 se 0) (v5 se 16) (v6 se 32) (v7 se 48))))
-                        ($x1 25 ((dptr 0 v0) (dptr 16 v1) (dptr 32 v2) (dptr 48 v3) (de 0 v4) (de 16 v5) (de 32 v6)
-                          (de 48 v7))))
-                      (if (u>= cnt 32)
-                        (let* ((de ptr (i64->ptr (+ dp (- cnt 32)))) (se ptr (i64->ptr (+ sp (- cnt 32))))
-                               ($x1 24 ((v0 sptr 0) (v1 sptr 16) (v2 se 0) (v3 se 16))))
-                          ($x1 25 ((dptr 0 v0) (dptr 16 v1) (de 0 v2) (de 16 v3))))
-                        (let* ((de ptr (i64->ptr (+ dp (- cnt 16)))) (se ptr (i64->ptr (+ sp (- cnt 16))))
-                               ($x1 24 ((v0 sptr 0) (v1 se 0))))
-                          ($x1 25 ((dptr 0 v0) (de 0 v1))))))))
-                (aarch64
-                  (if (u>= cnt 128)
-                    (let* ((de ptr (i64->ptr (+ dp (- cnt 64)))) (se ptr (i64->ptr (+ sp (- cnt 64))))
-                           ($x1 24 ((v0 sptr 0) (v1 sptr 16) (v2 sptr 32) (v3 sptr 48) (v4 sptr 64) (v5 sptr 80) (v6 sptr 96) (v7 sptr 112))))
-                      ($x1 25 ((dptr 0 v0) (dptr 16 v1) (dptr 32 v2) (dptr 48 v3) (dptr 64 v4) (dptr 80 v5)
-                        (dptr 96 v6) (dptr 112 v7)))
-                      (let* (($x1 24 ((t0 se 0) (t1 se 16) (t2 se 32) (t3 se 48))))
-                        ($x1 25 ((de 0 t0) (de 16 t1) (de 32 t2) (de 48 t3)))))
-                    (if (u>= cnt 64)
-                      (let* ((de ptr (i64->ptr (+ dp (- cnt 64)))) (se ptr (i64->ptr (+ sp (- cnt 64))))
-                             ($x1 24 ((v0 sptr 0) (v1 sptr 16) (v2 sptr 32) (v3 sptr 48) (v4 se 0) (v5 se 16) (v6 se 32) (v7 se 48))))
-                        ($x1 25 ((dptr 0 v0) (dptr 16 v1) (dptr 32 v2) (dptr 48 v3) (de 0 v4) (de 16 v5) (de 32 v6)
-                          (de 48 v7))))
-                      (if (u>= cnt 32)
-                        (let* ((de ptr (i64->ptr (+ dp (- cnt 32)))) (se ptr (i64->ptr (+ sp (- cnt 32))))
-                               ($x1 24 ((v0 sptr 0) (v1 sptr 16) (v2 se 0) (v3 se 16))))
-                          ($x1 25 ((dptr 0 v0) (dptr 16 v1) (de 0 v2) (de 16 v3))))
-                        (let* ((de ptr (i64->ptr (+ dp (- cnt 16)))) (se ptr (i64->ptr (+ sp (- cnt 16))))
-                               ($x1 24 ((v0 sptr 0) (v1 se 0))))
-                          ($x1 25 ((dptr 0 v0) (de 0 v1))))))))
-                (portable (memcpy dptr sptr cnt)))
-              (if (u>= cnt 8)
-                (let ((t1 i64 (- cnt 8))) (store i64 dptr 0 (load i64 sptr 0)) (store i64 dptr t1 (load i64 sptr t1)))
-                (if (u>= cnt 4)
-                  (let ((t1 i64 (- cnt 4)))
-                    (store i32 dptr 0 (load i32 sptr 0)) (store i32 dptr t1 (load i32 sptr t1)))
-                  (if (u>= cnt 2)
-                    (let ((t1 i64 (- cnt 2)))
-                      (store i16 dptr 0 (load i16 sptr 0)) (store i16 dptr t1 (load i16 sptr t1)))
-                    (store i8 dptr 0 (load i8 sptr 0)))))))
+          (impl (x86-64 (call-void "rt_x64_u8_copy_fast" dp sp cnt))
+                (portable (call-void "rt_w1f_u8_copy_fast" dp sp cnt)))
           (ret (i64->val dw)))))
   ))
 
@@ -2291,7 +2274,7 @@
 (def- xa-air-rt-w1f-parts ()
   (list
     (xa-air-rt-w1f-part-01) (xa-air-rt-w1f-part-02) (xa-air-rt-w1f-part-03) (xa-air-rt-w1f-part-04)
-    (xa-air-rt-w1f-part-05) (xa-air-rt-w1f-part-06) (xa-air-rt-w1f-part-07) (xa-air-rt-w1f-part-08)
+    (xa-air-rt-w1f-u8-copy-fast-part) (xa-air-rt-w1f-part-05) (xa-air-rt-w1f-part-06) (xa-air-rt-w1f-part-07) (xa-air-rt-w1f-part-08)
     (xa-air-rt-w1f-part-09) (xa-air-rt-w1f-part-10) (xa-air-rt-w1f-part-11) (xa-air-rt-w1f-part-12)
     (xa-air-rt-w1f-part-13) (xa-air-rt-w1f-part-14) (xa-air-rt-w1f-part-15) (xa-air-rt-w1f-part-16)))
 

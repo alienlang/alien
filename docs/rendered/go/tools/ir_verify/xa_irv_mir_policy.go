@@ -811,9 +811,12 @@ func xavAmirRtCoreAllowP(lbl string) bool {
 				alEqual(lbl, "rt_w1d_hash_seed") ||
 				alEqual(lbl, "rt_w1d_u64_to_val") ||
 				alEqual(lbl, "rt_w1d_i64_to_val") ||
-				alEqual(lbl, "rt_w1d_val_to_low_u64"))
+				alEqual(lbl, "rt_w1d_val_to_low_u64") ||
+				alEqual(lbl, "rt_w1f_u8_copy_fast"))
 		case 120:
-			return alEqual(lbl, "rt_x64_wr_slow")
+			return (alEqual(lbl, "rt_x64_wr_slow") ||
+				alEqual(lbl, "rt_x64_u8_copy_fast") ||
+				alEqual(lbl, "rt_x64_sys_time_ns"))
 		default:
 			return nil
 		}
@@ -2435,6 +2438,7 @@ func xavAmirRtArity(tgt string) int64 {
 		alEqual(tgt, "rt_freeze_const_globals") ||
 		alEqual(tgt, "rt_gc_entry") ||
 		alEqual(tgt, "rt_x64_wr_slow") ||
+		alEqual(tgt, "rt_x64_sys_time_ns") ||
 		alEqual(tgt, "rt_prim_oob") ||
 		alEqual(tgt, "rt_prim_oob_val") ||
 		alEqual(tgt, "rt_fma_soft_f64") ||
@@ -2509,7 +2513,9 @@ func xavAmirRtArity(tgt string) int64 {
 		alEqual(tgt, "rt_str_range_to_sym") ||
 		alEqual(tgt, "rt_crc32c_hw") ||
 		alEqual(tgt, "rt_sha256_blocks_shani") ||
-		alEqual(tgt, "rt_sha1_blocks_shani")) {
+		alEqual(tgt, "rt_sha1_blocks_shani") ||
+		alEqual(tgt, "rt_w1f_u8_copy_fast") ||
+		alEqual(tgt, "rt_x64_u8_copy_fast")) {
 		return 3
 	} else if (alEqual(tgt, "rt_map_get_str_range") ||
 		alEqual(tgt, "rt_str_range_eq") ||

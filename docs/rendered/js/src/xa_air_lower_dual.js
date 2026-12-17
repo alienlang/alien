@@ -635,8 +635,21 @@ function xaAirLDualCandP(d, locals, exports, fnSigs, cmod, tfn) {
                         al_truthy(al_or(
                           xaAirLDualF64P(nth(6n, d)),
                           () => (
-                            al_equal(nth(2n, d), 1n) &&
-                            (pairp(rg) && (al_bool((tail(rg) === null)) && al_equal(head(rg), "f64")))
+                            (al_equal(nth(2n, d), 1n) && pairp(rg) && (tail(rg) === null) && al_equal(head(rg), "f64"))
+                              ? true
+                              : (
+                                al_truthy(xaCmodO2P(cmod))
+                                  ? (
+                                    (!al_truthy(xaCmodOptSizeP(cmod)))
+                                      ? (
+                                        al_truthy(xaAirLDualTvecP(nth(6n, d), 0n, null))
+                                          ? al_bool((!(al_truthy(xaAirLDualSelfRecP(nm, [nth(4n, d)])))))
+                                          : null
+                                      )
+                                      : null
+                                  )
+                                  : null
+                              )
                           )
                         ))
                           ? (
@@ -941,7 +954,7 @@ function xaAirW13bMarkWorkerSig(sig, kind) {
     nth(2n, sig),
     nth(3n, sig),
     nth(4n, sig),
-    nth(5n, sig),
+    xaAirLNthOrNil(sig, 5n),
     sym("w13b-worker"),
     kind
   ];
@@ -1040,7 +1053,11 @@ function xaAirLDualFinish(defs, sqs, sr, dset, fnSigs, cmod, tfn) {
     fnSigs
   );
   const fs = xaAirLDualDemoteT2Tails(defs, fs0, xaAirLDualT1Cap(cmod));
-  const duals = xaAirLDualChosen(mapKeys(live), fs, new Map());
+  const duals = xaAirLDualChosen(mapKeys(live), fs, ctx, (
+    (al_truthy(xaCmodO2P(cmod)) && (!al_truthy(xaCmodOptSizeP(cmod))))
+      ? xaAirLDualGuardsMap(defs, new Map())
+      : null
+  ), cmod, new Map());
   const wctx = xaAirLDualCtx(ctx, xaAirLDualFilter(mapKeys(eu), duals, null, new Map()), new Map(), new Map());
   const rdefs = xaCwhApplyDefs(
     xaAirLCwRewriteDefs(defs, wctx, tail(sr), cmod, tfn, null),
@@ -1093,13 +1110,22 @@ function xaAirLDualTailReach(ks, tm, seen) {
   }
 }
 
-/** The names among `ks` that the representation table `fs` gives a raw parameter or return, as a set. */
+/** The names among `ks` given a raw position in `fs`, or (under `-O2` non-`-Os`) >=2 proven guarded parameters in `ctx`. */
 // local
-function xaAirLDualChosen(ks, fs, acc) {
+function xaAirLDualChosen(ks, fs, ctx, gmap, cmod, acc) {
   if ((ks === null)) {
     return acc;
   } else {
-    return xaAirLDualChosen(tail(ks), fs, ((xaAirLRccOf(head(ks), fs) === null) ? acc : xaSbPut(head(ks), true, acc)));
+    const nm = head(ks);
+    return xaAirLDualChosen(tail(ks), fs, ctx, gmap, cmod, (
+      ((!(xaAirLRccOf(nm, fs) === null)) ||
+        (al_truthy(xaCmodO2P(cmod)) &&
+          (!al_truthy(xaCmodOptSizeP(cmod))) &&
+          (!(gmap === null)) &&
+          al_truthy(xaAirLDualNprovenP(xaSbGetVal(nm, gmap), xaSbGetVal(nm, al_vec_ref(ctx, 2n)), 0n))))
+        ? xaSbPut(nm, true, acc)
+        : acc
+    ));
   }
 }
 

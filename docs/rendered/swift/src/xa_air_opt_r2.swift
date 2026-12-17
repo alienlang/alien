@@ -4757,10 +4757,10 @@ private func xaAirR2u64MustTrapInt(_ wl: Any?, _ blocks: [Any], _ blkidx: Any?, 
     }
 }
 
-/// Sub-pass 1 reverse-RPO loop redirecting proven-trapping `i64-vec-ref` overflow edges to `(trap int)`.
-private func xaAirR2u64TfLoop(_ revRpo: Any?, _ blocks: [Any], _ blkidx: Any?, _ instTgts: Any?, _ factM: Any?, _ chg: Any?) -> Any? {
+/// Sub-pass 1 reverse-RPO loop collecting rewritten blocks in sparse `rep-m` (O(n) single merge at end).
+private func xaAirR2u64TfLoop(_ revRpo: Any?, _ blocks: [Any], _ blkidx: Any?, _ instTgts: Any?, _ factM: Any?, _ repM: Any?) -> Any? {
     if revRpo == nil {
-        return (blocks, chg)
+        return repM
     } else {
         let b = revRpo.0
         let dm = xaAirR2u64MatchDiamond(blocks, b, blkidx, instTgts, factM)
@@ -4779,7 +4779,7 @@ private func xaAirR2u64TfLoop(_ revRpo: Any?, _ blocks: [Any], _ blkidx: Any?, _
             }
         }())
         if tnm == nil {
-            return xaAirR2u64TfLoop(revRpo.1, blocks, blkidx, instTgts, factM, chg)
+            return xaAirR2u64TfLoop(revRpo.1, blocks, blkidx, instTgts, factM, repM)
         } else {
             let blk = blocks[Int(b)]
             let tm = xaAirBlkTerm(blk)
@@ -4799,17 +4799,11 @@ private func xaAirR2u64TfLoop(_ revRpo: Any?, _ blocks: [Any], _ blkidx: Any?, _
             )
             return xaAirR2u64TfLoop(
                 revRpo.1,
-                xaAirOptHMergeBlks(
-                    blocks,
-                    0,
-                    Int64(blocks.count),
-                    [:].merging([b: nblk]) { _, new in new },
-                    nil
-                ),
+                blocks,
                 blkidx,
                 instTgts,
                 factM,
-                true
+                repM.merging([b: nblk]) { _, new in new }
             )
         }
     }
@@ -4824,18 +4818,18 @@ private func xaAirR2u64TrapFoldFn(_ fn: Any?) -> Any? {
     } else {
         let blkidx = xaAirFnBlkidx(fn)
         let pri = xaAirOptBlksPri(blocks, blkidx)
-        let r = xaAirR2u64TfLoop(
+        let repM = xaAirR2u64TfLoop(
             reverse(nth(1, pri)),
             blocks,
             blkidx,
             xaAirDbpInstTgtsBlks(blocks, 0, nb, [:]),
             xaAirUivFactRefs(fn, blocks, 0, nb, xaAirDbpMarkPfacts(xaAirFnParams(fn), [:])),
-            nil
+            [:]
         )
-        if !(r.1 != nil) {
+        if Int64(repM.count) == 0 {
             return fn
         } else {
-            return xaAirOptDropDeadBpFn(xaAirOptLFnCore(xaAirOptRebuildFn(fn, r.0)))
+            return xaAirOptDropDeadBpFn(xaAirOptLFnCore(xaAirOptRebuildFn(fn, xaAirOptHMergeBlks(blocks, 0, nb, repM, nil))))
         }
     }
 }

@@ -1979,10 +1979,45 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       return m9;
     }
   }();
-  if (al_truthy(xa_air_rt_in_list_p("rt_has_avx512vl_dq", u_refs))) {
-    return (m10 | int64_t{8192});
+  const auto cp_p = al_or(
+    xa_air_rt_in_list_p("rt_w1f_u8_copy_fast", u_refs),
+    [&]() -> AlVal {
+      return al_or(
+        xa_sb_has_p("rt_w1f_u8_copy_fast", rt_kept),
+        [&]() -> AlVal {
+          return al_or(
+            xa_sb_has_p("rt_w1f_u8_copy_avx", rt_kept),
+            [&]() -> AlVal {
+              return al_or(
+                xa_sb_has_p("rt_w1f_u8_copy_avx_ret", rt_kept),
+                [&]() -> AlVal {
+                  return al_or(
+                    xa_sb_has_p("rt_x64_u8_copy_avx512", rt_kept),
+                    [&]() -> AlVal {
+                      return xa_sb_has_p("rt_x64_u8_copy_fast", rt_kept);
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
+  const auto m11 = al_if((al_truthy(cp_p) || al_truthy(xa_air_rt_in_list_p("rt_has_avx512vl_dq", u_refs))), [&]() { return (m10 | int64_t{8192}); }, [&]() { return m10; });
+  const auto m12 = [&]() -> AlVal {
+    if (al_truthy(xa_sb_has_p("rt_b_sys_time_ns", rt_kept)) ||
+      al_truthy(xa_air_rt_in_list_p("rt_b_sys_time_ns", u_refs))) {
+      return (m11 | int64_t{16384});
+    } else {
+      return m11;
+    }
+  }();
+  if (al_truthy(cp_p)) {
+    return (m12 | int64_t{32768});
   } else {
-    return m10;
+    return m12;
   }
 }
 

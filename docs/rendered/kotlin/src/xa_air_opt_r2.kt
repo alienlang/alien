@@ -5318,10 +5318,10 @@ private fun xaAirR2u64MustTrapInt(wl: Any?, blocks: List<Any?>, blkidx: Any?, tr
     }
 }
 
-// Sub-pass 1 reverse-RPO loop redirecting proven-trapping `i64-vec-ref` overflow edges to `(trap int)`.
-private fun xaAirR2u64TfLoop(revRpo: Any?, blocks: List<Any?>, blkidx: Any?, instTgts: Any?, factM: Any?, chg: Any?): Any? {
+// Sub-pass 1 reverse-RPO loop collecting rewritten blocks in sparse `rep-m` (O(n) single merge at end).
+private fun xaAirR2u64TfLoop(revRpo: Any?, blocks: List<Any?>, blkidx: Any?, instTgts: Any?, factM: Any?, repM: Any?): Any? {
     if (revRpo == null) {
-        return Pair(blocks, chg)
+        return repM
     } else {
         val b = revRpo.first
         val dm = xaAirR2u64MatchDiamond(blocks, b, blkidx, instTgts, factM)
@@ -5340,7 +5340,7 @@ private fun xaAirR2u64TfLoop(revRpo: Any?, blocks: List<Any?>, blkidx: Any?, ins
             }
         }
         if (tnm == null) {
-            return xaAirR2u64TfLoop(revRpo.second, blocks, blkidx, instTgts, factM, chg)
+            return xaAirR2u64TfLoop(revRpo.second, blocks, blkidx, instTgts, factM, repM)
         } else {
             val blk = blocks[b.toInt()]
             val tm = xaAirBlkTerm(blk)
@@ -5358,14 +5358,7 @@ private fun xaAirR2u64TfLoop(revRpo: Any?, blocks: List<Any?>, blkidx: Any?, ins
                 ),
                 xaAirBlkAttrs(blk)
             )
-            return xaAirR2u64TfLoop(
-                revRpo.second,
-                xaAirOptHMergeBlks(blocks, 0L, blocks.size, (emptyMap() + (b to nblk)), null),
-                blkidx,
-                instTgts,
-                factM,
-                true
-            )
+            return xaAirR2u64TfLoop(revRpo.second, blocks, blkidx, instTgts, factM, (repM + (b to nblk)))
         }
     }
 }
@@ -5379,18 +5372,18 @@ private fun xaAirR2u64TrapFoldFn(fn: Any?): Any? {
     } else {
         val blkidx = xaAirFnBlkidx(fn)
         val pri = xaAirOptBlksPri(blocks, blkidx)
-        val r = xaAirR2u64TfLoop(
+        val repM = xaAirR2u64TfLoop(
             reverse(nth(1L, pri)),
             blocks,
             blkidx,
             xaAirDbpInstTgtsBlks(blocks, 0L, nb, emptyMap()),
             xaAirUivFactRefs(fn, blocks, 0L, nb, xaAirDbpMarkPfacts(xaAirFnParams(fn), emptyMap())),
-            null
+            emptyMap()
         )
-        if (!(r.second != null)) {
+        if (repM.size == 0L) {
             return fn
         } else {
-            return xaAirOptDropDeadBpFn(xaAirOptLFnCore(xaAirOptRebuildFn(fn, r.first)))
+            return xaAirOptDropDeadBpFn(xaAirOptLFnCore(xaAirOptRebuildFn(fn, xaAirOptHMergeBlks(blocks, 0L, nb, repM, null))))
         }
     }
 }

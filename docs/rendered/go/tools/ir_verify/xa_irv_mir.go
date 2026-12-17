@@ -2341,6 +2341,9 @@ func xavAmirRtNhrSafeP(tgt string, strictNoalloc XaiStrSet) bool {
 		(!(alEqual(tgt, "rt_w1d_vec_writable"))) &&
 		(!(alEqual(tgt, "rt_w1d_strbuf_writable"))) &&
 		(!(alEqual(tgt, "rt_x64_wr_slow"))) &&
+		(!(alEqual(tgt, "rt_w1f_u8_copy_fast"))) &&
+		(!(alEqual(tgt, "rt_x64_u8_copy_fast"))) &&
+		(!(alEqual(tgt, "rt_x64_u8_copy_avx512"))) &&
 		(!(alEqual(tgt, "rt_w1d_hash_seed"))) &&
 		(!(alEqual(tgt, "rt_b_fx_sub_v"))) &&
 		(!(alEqual(tgt, "rt_b_equal"))) &&

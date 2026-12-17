@@ -1152,10 +1152,34 @@ export function xaAirM4bTrampMaskFromKept(cliMainP: unknown, rtKept: unknown, uR
       ? (m9 | 4096n)
       : m9
   );
-  if (al_truthy(xaAirRtInListP("rt_has_avx512vl_dq", uRefs))) {
-    return (m10 | 8192n);
+  const cpP = al_or(
+    xaAirRtInListP("rt_w1f_u8_copy_fast", uRefs),
+    () => al_or(
+      xaSbHasP("rt_w1f_u8_copy_fast", rtKept),
+      () => al_or(
+        xaSbHasP("rt_w1f_u8_copy_avx", rtKept),
+        () => al_or(
+          xaSbHasP("rt_w1f_u8_copy_avx_ret", rtKept),
+          () => al_or(xaSbHasP("rt_x64_u8_copy_avx512", rtKept), () => xaSbHasP("rt_x64_u8_copy_fast", rtKept))
+        )
+      )
+    )
+  );
+  const m11 = (
+    (al_truthy(cpP) || al_truthy(xaAirRtInListP("rt_has_avx512vl_dq", uRefs)))
+      ? (m10 | 8192n)
+      : m10
+  );
+  const m12 = (
+    (al_truthy(xaSbHasP("rt_b_sys_time_ns", rtKept)) ||
+      al_truthy(xaAirRtInListP("rt_b_sys_time_ns", uRefs)))
+      ? (m11 | 16384n)
+      : m11
+  );
+  if (al_truthy(cpP)) {
+    return (m12 | 32768n);
   } else {
-    return m10;
+    return m12;
   }
 }
 

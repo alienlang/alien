@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 202 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 214 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -915,7 +915,7 @@ func xaWordRtArityCode(rtn any) int64 {
 	if (stringp(rtn) && (alLen(rtn) >= 11)) {
 		return xaKvCode(
 			rtn,
-			" rt_b_i64_bit_raw:1 rt_b_bytes_ascii_upcase:1 rt_b_bytes_ascii_downcase:1 rt_b_list_to_vec:1 rt_w1d_strbuf_writable:1 rt_w1d_vec_writable:1 rt_w1d_in_nursery:1 rt_aead_hw_probe:1 rt_aead_aes128_ecb_hw:1 rt_aead_aes256_ecb_hw:1 rt_aead_aes_ecb_hw:1 rt_aead_aes128_cbcmac_hw:1 rt_aead_aes128_ctr_hw:1 rt_aead_chacha20_block_hw:1 rt_aead_chacha20_xor_hw:1 rt_aead_aes128_gcm_hw:1 rt_aead_aes256_gcm_hw:1 rt_aead_aes128_gcm_fast_hw:1 rt_aead_aes256_gcm_fast_hw:1 rt_aead_chacha20_avx2:1 rt_aead_chacha20_avx512:1 rt_aead_aes256_gcm_siv_hw:1 rt_b_bytes_keccak_f1600:1 rt_b_bytes_sha512:1 rt_b_bytes_sha384:1 rt_b_bytes_sha1:1 rt_b_bytes_hmac_sha256_init:1 rt_b_bytes_hmac_sha384_init:1 rt_b_bytes_sha256_midstate:1 rt_sha512_hw_probe:1 rt_b_bytes_keccak_f1600_4x:1 rt_pqc_hw_probe:1 rt_media_hw_probe:1 rt_ext_bytes_from_str:1 rt_ext_bytes_len:1 rt_ffi_ext_bytes_wrap:1 rt_mut_bytes_p:1 rt_mut_bytes_len:1 rt_b_secret_slot_from_bytes:1 rt_b_secret_slot_random:1 rt_b_secret_slot_len:1 rt_b_secret_slot_live_p:1 rt_b_secret_slot_wipe:1 rt_ffi_zc_aes128_ecb_ctx_wipe:1 rt_ffi_zc_aes256_ecb_ctx_wipe:1 rt_ffi_zc_aes128_gcm_ctx_wipe:1 rt_ffi_zc_aes256_gcm_ctx_wipe:1 rt_w1d_val_to_low_u64:1 rt_w1d_u64_to_val:1 rt_w1d_i64_to_val:1 rt_b_f64_vec_make:2 rt_b_vec_make:2 rt_b_bytes_aes128_ecb_block:2 rt_b_bytes_aes256_ecb_block:2 rt_b_bytes_aes128_ecb_decrypt_block:2 rt_b_bytes_aes256_ecb_decrypt_block:2 rt_b_bytes_hmac_sha1:2 rt_b_bytes_hmac_sha256_mac:2 rt_b_bytes_hmac_sha384_mac:2 rt_b_secret_slot_aes128_ecb:2 rt_b_secret_slot_aes256_ecb:2 rt_b_secret_slot_ct_eq:2 rt_b_secret_slot_concat:2 rt_b_secret_slot_from_ffi:2 rt_ext_bytes_u8_at:2 rt_ext_bytes_u16_at:2 rt_ext_bytes_u32_at:2 rt_ext_bytes_i64_at:2 rt_ext_bytes_u64_at:2 rt_ext_bytes_eq:2 rt_mut_bytes_u8_at:2 rt_mut_bytes_u16_at:2 rt_mut_bytes_u32_at:2 rt_mut_bytes_i64_at:2 rt_keccak4x_hw:2 rt_keccak1x_hw:2 rt_keccak1x_avx512:2 rt_b_bytes_keccak_absorb:3 rt_b_bytes_blake2b:3 rt_b_bytes_modexp_ct:3 rt_b_adler32_combine:3 rt_b_bytes_aes128_cbc_mac:3 rt_b_bytes_aes128_ctr32be:3 rt_b_bytes_chacha20_block:3 rt_b_bytes_hkdf_sha256_expand:3 rt_b_secret_slot_hmac_into:3 rt_b_secret_slot_hkdf_iv12:3 rt_b_secret_slot_slice:3 rt_b_secret_slot_aes128_ecb_u64:3 rt_b_secret_slot_aes128_hp_mask5:3 rt_b_u8_vec_set_u16:3 rt_fbip_u8_vec_set_u16:3 rt_b_u8_vec_set_u32:3 rt_fbip_u8_vec_set_u32:3 rt_b_u8_vec_set_u56:3 rt_fbip_u8_vec_set_u56:3 rt_ext_bytes_slice:3 rt_ext_bytes_to_str:3 rt_ext_bytes_eq_str_at:3 rt_mut_bytes_set_u8:3 rt_mut_bytes_set_u16:3 rt_mut_bytes_set_u32:3 rt_mut_bytes_set_i64:3 rt_ffi_zc_aes128_ecb_ctx_init:3 rt_ffi_zc_aes256_ecb_ctx_init:3 rt_ffi_zc_aes128_gcm_ctx_init:3 rt_ffi_zc_aes256_gcm_ctx_init:3 rt_b_bytes_xxh32:4 rt_b_bytes_xxh64:4 rt_b_bytes_xxh64_low:4 rt_b_bytes_aes128_gcm_seal:4 rt_b_bytes_aes128_gcm_open:4 rt_b_bytes_aes256_gcm_seal:4 rt_b_bytes_aes256_gcm_open:4 rt_b_bytes_aes128_gcm_seal_iv:4 rt_b_bytes_aes128_gcm_open_iv:4 rt_b_bytes_aes256_gcm_seal_iv:4 rt_b_bytes_aes256_gcm_open_iv:4 rt_b_bytes_chacha20_poly1305_seal:4 rt_b_bytes_chacha20_poly1305_open:4 rt_b_bytes_chacha20_xor:4 rt_b_bytes_aes256_gcm_siv_seal:4 rt_b_bytes_aes256_gcm_siv_open:4 rt_b_bytes_hkdf_sha256_expand_label:4 rt_b_secret_slot_aes128_ecb_into:4 rt_fbip_secret_slot_aes128_ecb_into:4 rt_b_secret_slot_aes256_ecb_into:4 rt_fbip_secret_slot_aes256_ecb_into:4 rt_ext_bytes_crc32c:4 rt_ext_bytes_cmp_str_range:4 rt_ext_bytes_f32_dot_at:4 rt_ext_bytes_f32_l2_at:4 rt_ext_bytes_f32_dot_at_u:4 rt_ext_bytes_f32_l2_at_u:4 rt_b_secret_slot_hkdf_expand:4 rt_b_secret_slot_tls13_open:4 rt_b_bytes_keccak_sponge:4 rt_b_i64_vec_ntt:4 rt_fbip_i64_vec_ntt:4 rt_sha512_blocks_hw:4 rt_sha512_blocks_avx512:4 rt_argon2_fill_block_avx512:4 rt_argon2_fill_block_avx2:4 rt_b_bytes_keccak_xof4x:4 rt_b_bytes_sha256_slice:4 rt_ntt_avx2:4 rt_b_i64_vec_pqmul:4 rt_fbip_i64_vec_pqmul:4 rt_b_i64_vec_ecc:4 rt_fbip_i64_vec_ecc:4 rt_b_crc32_ieee_str:4 rt_b_crc32_ieee_u8_vec:4 rt_crc32_ieee_hw:4 rt_b_adler32_update:4 rt_adler32_hw:4 rt_b_u8_vec_fill:4 rt_fbip_u8_vec_fill:4 rt_mut_bytes_fill:4 rt_r5_vp8l_xform_hw:4 rt_r5_idct8x8_hw:4 rt_r5_vp8_lpf_hw:4 rt_b_i32_vec_cms3_sum:4 rt_ffi_zc_sha256:4 rt_b_bytes_blake2b_param:5 rt_b_bytes_sha256_from_midstate:5 rt_b_bytes_aes128_ccm_star_seal:5 rt_b_bytes_aes128_ccm_star_open:5 rt_b_secret_slot_aead_seal:5 rt_b_secret_slot_aead_open:5 rt_b_secret_slot_tls13_seal:5 rt_b_u8_vec_copy:5 rt_fbip_u8_vec_copy:5 rt_b_u8_vec_eq_range:5 rt_keccak1x_absorb_avx512:5 rt_r4_swizzle4_hw:5 rt_r4_macc_u8_hw:5 rt_r5_png_unfilter_hw:5 rt_r5_media_ext_hw:5 rt_r5_inflate_hw:5 rt_r5_color_hw:5 rt_r5_jdec_hw:5 rt_r5_jenc_hw:5 rt_b_i32_vec_jpeg_idct8x8:5 rt_fbip_i32_vec_jpeg_idct8x8:5 rt_b_i32_vec_simd_batch:5 rt_fbip_i32_vec_simd_batch:5 rt_b_i32_vec_cms3_add:5 rt_fbip_i32_vec_cms3_add:5 rt_mut_bytes_copy_from:5 rt_ffi_zc_aes128_ecb_ctx_encrypt_block:5 rt_ffi_zc_aes128_ecb_ctx_hp_mask:5 rt_ffi_zc_aes256_ecb_ctx_encrypt_block:5 rt_ffi_zc_aes256_ecb_ctx_hp_mask:5 rt_b_u8_vec_lut256:6 rt_fbip_u8_vec_lut256:6 rt_b_u8_vec_swizzle4:6 rt_fbip_u8_vec_swizzle4:6 rt_r4_byte_op_hw:6 rt_r4_deinterleave_hw:6 rt_r4_interleave_hw:6 rt_r4_resample_h_hw:6 rt_r4_resample_v16_hw:6 rt_r5_fdct8x8_hw:6 rt_simd_batch_hw:6 rt_b_i32_vec_vp8l_xform:6 rt_fbip_i32_vec_vp8l_xform:6 rt_b_u8_vec_vp8_lpf:6 rt_fbip_u8_vec_vp8_lpf:6 rt_mut_bytes_swizzle4:6 rt_ffi_zc_hmac_sha256:6 rt_ffi_zc_hmac_sha256_trunc:6 rt_ffi_zc_aes128_ecb_block:6 rt_ffi_zc_aes256_ecb_block:6 rt_ffi_zc_chacha20_hp_mask:6 rt_ffi_zc_hkdf_sha256_extract:6 rt_ffi_zc_hkdf_sha256_expand:6 rt_b_u8_vec_deinterleave:7 rt_fbip_u8_vec_deinterleave:7 rt_b_u8_vec_interleave:7 rt_fbip_u8_vec_interleave:7 rt_b_secret_slot_quic_1rtt_open_into:7 rt_fbip_secret_slot_quic_1rtt_open_into:7 rt_b_i32_vec_argon2_fill_block:7 rt_fbip_i32_vec_argon2_fill_block:7 rt_b_i64_vec_jpeg_fdct8x8:7 rt_fbip_i64_vec_jpeg_fdct8x8:7 rt_ffi_zc_chacha20_block:7 rt_b_u8_vec_byte_op:8 rt_fbip_u8_vec_byte_op:8 rt_b_u8_vec_macc_u8:8 rt_fbip_u8_vec_macc_u8:8 rt_b_u8_vec_resample_h:8 rt_fbip_u8_vec_resample_h:8 rt_b_u8_vec_resample_v16:8 rt_fbip_u8_vec_resample_v16:8 rt_b_secret_slot_quic_1rtt_seal_into:8 rt_fbip_secret_slot_quic_1rtt_seal_into:8 rt_ffi_zc_hkdf_sha256_expand_label:8 ",
+			" rt_b_i64_bit_raw:1 rt_b_bytes_ascii_upcase:1 rt_b_bytes_ascii_downcase:1 rt_b_list_to_vec:1 rt_w1d_strbuf_writable:1 rt_w1d_vec_writable:1 rt_w1d_in_nursery:1 rt_aead_hw_probe:1 rt_aead_aes128_ecb_hw:1 rt_aead_aes256_ecb_hw:1 rt_aead_aes_ecb_hw:1 rt_aead_aes128_cbcmac_hw:1 rt_aead_aes128_ctr_hw:1 rt_aead_chacha20_block_hw:1 rt_aead_chacha20_xor_hw:1 rt_aead_aes128_gcm_hw:1 rt_aead_aes256_gcm_hw:1 rt_aead_aes128_gcm_fast_hw:1 rt_aead_aes256_gcm_fast_hw:1 rt_aead_chacha20_avx2:1 rt_aead_chacha20_avx512:1 rt_aead_aes256_gcm_siv_hw:1 rt_b_bytes_keccak_f1600:1 rt_b_bytes_sha512:1 rt_b_bytes_sha384:1 rt_b_bytes_sha1:1 rt_b_bytes_hmac_sha256_init:1 rt_b_bytes_hmac_sha384_init:1 rt_b_bytes_sha256_midstate:1 rt_sha512_hw_probe:1 rt_b_bytes_keccak_f1600_4x:1 rt_pqc_hw_probe:1 rt_media_hw_probe:1 rt_ext_bytes_from_str:1 rt_ext_bytes_len:1 rt_ffi_ext_bytes_wrap:1 rt_mut_bytes_p:1 rt_mut_bytes_len:1 rt_b_secret_slot_from_bytes:1 rt_b_secret_slot_random:1 rt_b_secret_slot_len:1 rt_b_secret_slot_live_p:1 rt_b_secret_slot_wipe:1 rt_ffi_zc_aes128_ecb_ctx_wipe:1 rt_ffi_zc_aes256_ecb_ctx_wipe:1 rt_ffi_zc_aes128_gcm_ctx_wipe:1 rt_ffi_zc_aes256_gcm_ctx_wipe:1 rt_w1d_val_to_low_u64:1 rt_w1d_u64_to_val:1 rt_w1d_i64_to_val:1 rt_b_f64_vec_make:2 rt_b_vec_make:2 rt_b_bytes_aes128_ecb_block:2 rt_b_bytes_aes256_ecb_block:2 rt_b_bytes_aes128_ecb_decrypt_block:2 rt_b_bytes_aes256_ecb_decrypt_block:2 rt_b_bytes_hmac_sha1:2 rt_b_bytes_hmac_sha256_mac:2 rt_b_bytes_hmac_sha384_mac:2 rt_b_secret_slot_aes128_ecb:2 rt_b_secret_slot_aes256_ecb:2 rt_b_secret_slot_ct_eq:2 rt_b_secret_slot_concat:2 rt_b_secret_slot_from_ffi:2 rt_ext_bytes_u8_at:2 rt_ext_bytes_u16_at:2 rt_ext_bytes_u32_at:2 rt_ext_bytes_i64_at:2 rt_ext_bytes_u64_at:2 rt_ext_bytes_eq:2 rt_mut_bytes_u8_at:2 rt_mut_bytes_u16_at:2 rt_mut_bytes_u32_at:2 rt_mut_bytes_i64_at:2 rt_keccak4x_hw:2 rt_keccak1x_hw:2 rt_keccak1x_avx512:2 rt_b_bytes_keccak_absorb:3 rt_w1f_u8_copy_fast:3 rt_b_bytes_blake2b:3 rt_b_bytes_modexp_ct:3 rt_b_adler32_combine:3 rt_b_bytes_aes128_cbc_mac:3 rt_b_bytes_aes128_ctr32be:3 rt_b_bytes_chacha20_block:3 rt_b_bytes_hkdf_sha256_expand:3 rt_b_secret_slot_hmac_into:3 rt_b_secret_slot_hkdf_iv12:3 rt_b_secret_slot_slice:3 rt_b_secret_slot_aes128_ecb_u64:3 rt_b_secret_slot_aes128_hp_mask5:3 rt_b_u8_vec_set_u16:3 rt_fbip_u8_vec_set_u16:3 rt_b_u8_vec_set_u32:3 rt_fbip_u8_vec_set_u32:3 rt_b_u8_vec_set_u56:3 rt_fbip_u8_vec_set_u56:3 rt_ext_bytes_slice:3 rt_ext_bytes_to_str:3 rt_ext_bytes_eq_str_at:3 rt_mut_bytes_set_u8:3 rt_mut_bytes_set_u16:3 rt_mut_bytes_set_u32:3 rt_mut_bytes_set_i64:3 rt_ffi_zc_aes128_ecb_ctx_init:3 rt_ffi_zc_aes256_ecb_ctx_init:3 rt_ffi_zc_aes128_gcm_ctx_init:3 rt_ffi_zc_aes256_gcm_ctx_init:3 rt_b_bytes_xxh32:4 rt_b_bytes_xxh64:4 rt_b_bytes_xxh64_low:4 rt_b_bytes_aes128_gcm_seal:4 rt_b_bytes_aes128_gcm_open:4 rt_b_bytes_aes256_gcm_seal:4 rt_b_bytes_aes256_gcm_open:4 rt_b_bytes_aes128_gcm_seal_iv:4 rt_b_bytes_aes128_gcm_open_iv:4 rt_b_bytes_aes256_gcm_seal_iv:4 rt_b_bytes_aes256_gcm_open_iv:4 rt_b_bytes_chacha20_poly1305_seal:4 rt_b_bytes_chacha20_poly1305_open:4 rt_b_bytes_chacha20_xor:4 rt_b_bytes_aes256_gcm_siv_seal:4 rt_b_bytes_aes256_gcm_siv_open:4 rt_b_bytes_hkdf_sha256_expand_label:4 rt_b_secret_slot_aes128_ecb_into:4 rt_fbip_secret_slot_aes128_ecb_into:4 rt_b_secret_slot_aes256_ecb_into:4 rt_fbip_secret_slot_aes256_ecb_into:4 rt_ext_bytes_crc32c:4 rt_ext_bytes_cmp_str_range:4 rt_ext_bytes_f32_dot_at:4 rt_ext_bytes_f32_l2_at:4 rt_ext_bytes_f32_dot_at_u:4 rt_ext_bytes_f32_l2_at_u:4 rt_b_secret_slot_hkdf_expand:4 rt_b_secret_slot_tls13_open:4 rt_b_bytes_keccak_sponge:4 rt_b_i64_vec_ntt:4 rt_fbip_i64_vec_ntt:4 rt_sha512_blocks_hw:4 rt_sha512_blocks_avx512:4 rt_argon2_fill_block_avx512:4 rt_argon2_fill_block_avx2:4 rt_b_bytes_keccak_xof4x:4 rt_b_bytes_sha256_slice:4 rt_ntt_avx2:4 rt_b_i64_vec_pqmul:4 rt_fbip_i64_vec_pqmul:4 rt_b_i64_vec_ecc:4 rt_fbip_i64_vec_ecc:4 rt_b_crc32_ieee_str:4 rt_b_crc32_ieee_u8_vec:4 rt_crc32_ieee_hw:4 rt_b_adler32_update:4 rt_adler32_hw:4 rt_b_u8_vec_fill:4 rt_fbip_u8_vec_fill:4 rt_mut_bytes_fill:4 rt_r5_vp8l_xform_hw:4 rt_r5_idct8x8_hw:4 rt_r5_vp8_lpf_hw:4 rt_b_i32_vec_cms3_sum:4 rt_ffi_zc_sha256:4 rt_b_bytes_blake2b_param:5 rt_b_bytes_sha256_from_midstate:5 rt_b_bytes_aes128_ccm_star_seal:5 rt_b_bytes_aes128_ccm_star_open:5 rt_b_secret_slot_aead_seal:5 rt_b_secret_slot_aead_open:5 rt_b_secret_slot_tls13_seal:5 rt_b_u8_vec_copy:5 rt_fbip_u8_vec_copy:5 rt_b_u8_vec_eq_range:5 rt_keccak1x_absorb_avx512:5 rt_r4_swizzle4_hw:5 rt_r4_macc_u8_hw:5 rt_r5_png_unfilter_hw:5 rt_r5_media_ext_hw:5 rt_r5_inflate_hw:5 rt_r5_color_hw:5 rt_r5_jdec_hw:5 rt_r5_jenc_hw:5 rt_b_i32_vec_jpeg_idct8x8:5 rt_fbip_i32_vec_jpeg_idct8x8:5 rt_b_i32_vec_simd_batch:5 rt_fbip_i32_vec_simd_batch:5 rt_b_i32_vec_cms3_add:5 rt_fbip_i32_vec_cms3_add:5 rt_mut_bytes_copy_from:5 rt_ffi_zc_aes128_ecb_ctx_encrypt_block:5 rt_ffi_zc_aes128_ecb_ctx_hp_mask:5 rt_ffi_zc_aes256_ecb_ctx_encrypt_block:5 rt_ffi_zc_aes256_ecb_ctx_hp_mask:5 rt_b_u8_vec_lut256:6 rt_fbip_u8_vec_lut256:6 rt_b_u8_vec_swizzle4:6 rt_fbip_u8_vec_swizzle4:6 rt_r4_byte_op_hw:6 rt_r4_deinterleave_hw:6 rt_r4_interleave_hw:6 rt_r4_resample_h_hw:6 rt_r4_resample_v16_hw:6 rt_r5_fdct8x8_hw:6 rt_simd_batch_hw:6 rt_b_i32_vec_vp8l_xform:6 rt_fbip_i32_vec_vp8l_xform:6 rt_b_u8_vec_vp8_lpf:6 rt_fbip_u8_vec_vp8_lpf:6 rt_mut_bytes_swizzle4:6 rt_ffi_zc_hmac_sha256:6 rt_ffi_zc_hmac_sha256_trunc:6 rt_ffi_zc_aes128_ecb_block:6 rt_ffi_zc_aes256_ecb_block:6 rt_ffi_zc_chacha20_hp_mask:6 rt_ffi_zc_hkdf_sha256_extract:6 rt_ffi_zc_hkdf_sha256_expand:6 rt_b_u8_vec_deinterleave:7 rt_fbip_u8_vec_deinterleave:7 rt_b_u8_vec_interleave:7 rt_fbip_u8_vec_interleave:7 rt_b_secret_slot_quic_1rtt_open_into:7 rt_fbip_secret_slot_quic_1rtt_open_into:7 rt_b_i32_vec_argon2_fill_block:7 rt_fbip_i32_vec_argon2_fill_block:7 rt_b_i64_vec_jpeg_fdct8x8:7 rt_fbip_i64_vec_jpeg_fdct8x8:7 rt_ffi_zc_chacha20_block:7 rt_b_u8_vec_byte_op:8 rt_fbip_u8_vec_byte_op:8 rt_b_u8_vec_macc_u8:8 rt_fbip_u8_vec_macc_u8:8 rt_b_u8_vec_resample_h:8 rt_fbip_u8_vec_resample_h:8 rt_b_u8_vec_resample_v16:8 rt_fbip_u8_vec_resample_v16:8 rt_b_secret_slot_quic_1rtt_seal_into:8 rt_fbip_secret_slot_quic_1rtt_seal_into:8 rt_ffi_zc_hkdf_sha256_expand_label:8 ",
 		)
 	} else {
 		return 0
@@ -3127,6 +3127,399 @@ func xaAirH2lWordEmitU8set(width any, args any, knownV any, knownI any, knownX a
 	ret := xaAirH2lEmitFresh("val", "call.rt", args, s9)
 	s10 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(alHead(join), []any{alHead(ret)}, src), alTail(ret))
 	return xaAirH2lOpenBlk(alHead(join), []any{[]any{dst, "val", nil}}, nil, s10)
+}
+
+// Validate offset and count bounds against vector `v`'s byte length (`l.ule` catches negatives); returns `(off-op . st)`.
+// local
+func xaAirH2lU8copyBound(v any, offOp any, knownOff any, constOff any, cntOp any, fail any, src any, st any) any {
+	lenr := xaAirH2lEmitFresh(
+		"i64",
+		"l.load",
+		[]any{[]any{alSym("imm-type"), "i64"}, v, []any{alSym("imm-i"), 3}},
+		st,
+	)
+	if alEqual(constOff, 0) {
+		return alCons(nil, xaAirH2lGuard("l.ule", []any{cntOp, []any{alSym("var"), alHead(lenr)}}, fail, src, alTail(lenr)))
+	} else {
+		opSt := func() any {
+			if (!(constOff == nil)) {
+				return alCons([]any{alSym("imm-i"), constOff}, alTail(lenr))
+			} else {
+				s0 := func() any { if alTruthy(knownOff) { return alTail(lenr) }; return xaAirH2lEmitFixGuard(offOp, fail, src, alTail(lenr)) }()
+				ow := xaAirH2lEmitFresh("i64", "l.val.bits", []any{offOp}, s0)
+				uo := xaAirH2lEmitFresh(
+					"i64",
+					"l.sar",
+					[]any{[]any{alSym("var"), alHead(ow)}, []any{alSym("imm-i"), 3}},
+					alTail(ow),
+				)
+				return alCons([]any{alSym("var"), alHead(uo)}, alTail(uo))
+			}
+		}()
+		s1 := xaAirH2lGuard(
+			"l.ule",
+			[]any{alHead(opSt), []any{alSym("var"), alHead(lenr)}},
+			fail,
+			src,
+			alTail(opSt),
+		)
+		rem := xaAirH2lEmitFresh("i64", "l.sub", []any{[]any{alSym("var"), alHead(lenr)}, alHead(opSt)}, s1)
+		return alCons(alHead(opSt), xaAirH2lGuard("l.ule", []any{cntOp, []any{alSym("var"), alHead(rem)}}, fail, src, alTail(rem)))
+	}
+}
+
+// Emit the non-overlapping fast copy tail of `u8-vec-copy` (`dst != src`, `cnt > 0`), jumping to `join` with `dv`.
+// local
+func xaAirH2lU8copyFast(dv any, sv any, doOp any, soOp any, cntOp any, fail any, jblk any, src any, st any) any {
+	db := xaAirH2lEmitFresh("i64", "l.val.bits", []any{dv}, st)
+	sb := xaAirH2lEmitFresh("i64", "l.val.bits", []any{sv}, alTail(db))
+	s0 := xaAirH2lGuard(
+		"l.ne",
+		[]any{[]any{alSym("var"), alHead(db)}, []any{alSym("var"), alHead(sb)}},
+		fail,
+		src,
+		alTail(sb),
+	)
+	dp0 := xaAirH2lEmitFresh(
+		"i64",
+		"l.add",
+		[]any{[]any{alSym("var"), alHead(db)}, []any{alSym("imm-i"), 11}},
+		s0,
+	)
+	dp := func() any { if (doOp == nil) { return dp0 }; return xaAirH2lEmitFresh("i64", "l.add", []any{[]any{alSym("var"), alHead(dp0)}, doOp}, alTail(dp0)) }()
+	sp0 := xaAirH2lEmitFresh(
+		"i64",
+		"l.add",
+		[]any{[]any{alSym("var"), alHead(sb)}, []any{alSym("imm-i"), 11}},
+		alTail(dp),
+	)
+	sp := func() any { if (soOp == nil) { return sp0 }; return xaAirH2lEmitFresh("i64", "l.add", []any{[]any{alSym("var"), alHead(sp0)}, soOp}, alTail(sp0)) }()
+	s1 := xaAirH2lEmitInst(
+		xaAirMkInst(
+			nil,
+			"call.rt",
+			[]any{
+				[]any{alSym("imm-sym"), "rt_w1f_u8_copy_fast"},
+				[]any{alSym("var"), alHead(dp)},
+				[]any{alSym("var"), alHead(sp)},
+				cntOp,
+			},
+			nil,
+			src,
+			nil,
+		),
+		alTail(sp),
+	)
+	return xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{xaAirVOpArg1(dv)}, src), s1)
+}
+
+// Branch straight to `jblk` with `dv` when runtime `cnt-op == 0`, opening the non-zero continuation block.
+// local
+func xaAirH2lU8copyNz(dv any, cntOp any, jblk any, src any, st any) any {
+	nz := xaAirH2lFreshBlk(st)
+	zr := xaAirH2lEmitFresh("b1", "l.eq", []any{cntOp, []any{alSym("imm-i"), 0}}, alTail(nz))
+	return xaAirH2lOpenBlk(
+		alHead(nz),
+		nil,
+		nil,
+		xaAirH2lCloseBlk(
+			xaAirH2lBrTerm(alHead(zr), jblk, []any{xaAirVOpArg1(dv)}, alHead(nz), nil, src),
+			alTail(zr),
+		),
+	)
+}
+
+// Lower certified-affine `rt_fbip_u8_vec_copy` inline with PWF writable-flag threading, exact OOB/overlap fallback,
+// and zero-check `rt_w1f_u8_copy_fast` leaf copy on proven disjoint in-bounds spans.
+func xaAirH2lWordEmitU8copy(args any, kd any, ks any, kdoff any, ksoff any, kcnt any, cdoff any, csoff any, ccnt any, dst any, st any) any {
+	dv := nth(1, args)
+	doff := nth(2, args)
+	sv := nth(3, args)
+	soff := nth(4, args)
+	cnt := nth(5, args)
+	src := xaAirH2lStSrc(st)
+	slow := xaAirH2lFreshBlk(st)
+	fail := alHead(slow)
+	join := xaAirH2lFreshBlk(alTail(slow))
+	jblk := alHead(join)
+	sbm := xaAirH2lEmitFresh(
+		"i64",
+		"l.tc.load",
+		[]any{[]any{alSym("imm-type"), "i64"}, []any{alSym("imm-sym"), "sandbox"}},
+		alTail(join),
+	)
+	s0 := xaAirH2lGuard(
+		"l.ne",
+		[]any{[]any{alSym("var"), alHead(sbm)}, []any{alSym("imm-i"), 2}},
+		fail,
+		src,
+		alTail(sbm),
+	)
+	s1 := func() any { if alTruthy(kd) { return s0 }; return xaAirH2lEmitSubtagGuard(dv, 248, fail, src, s0) }()
+	s2 := xaAirH2lWordOwnerGuard(dv, fail, src, s1)
+	s3 := func() any { if alTruthy(ks) { return s2 }; return xaAirH2lEmitSubtagGuard(sv, 248, fail, src, s2) }()
+	cr := func() any {
+		if (!(ccnt == nil)) {
+			return alCons([]any{alSym("imm-i"), ccnt}, s3)
+		} else {
+			cw := xaAirH2lEmitFresh(
+				"i64",
+				"l.val.bits",
+				[]any{cnt},
+				func() any { if alTruthy(kcnt) { return s3 }; return xaAirH2lEmitFixGuard(cnt, fail, src, s3) }(),
+			)
+			uc := xaAirH2lEmitFresh(
+				"i64",
+				"l.sar",
+				[]any{[]any{alSym("var"), alHead(cw)}, []any{alSym("imm-i"), 3}},
+				alTail(cw),
+			)
+			return alCons([]any{alSym("var"), alHead(uc)}, alTail(uc))
+		}
+	}()
+	cntOp := alHead(cr)
+	z0P := (alEqual(cdoff, 0) && alEqual(csoff, 0))
+	s6 := func() any {
+		if (alTruthy(z0P) && alEqual(ccnt, 0)) {
+			return xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{xaAirVOpArg1(dv)}, src), alTail(cr))
+		} else if alTruthy(z0P) {
+			s4 := func() any { if (!(ccnt == nil)) { return alTail(cr) }; return xaAirH2lU8copyNz(dv, cntOp, jblk, src, alTail(cr)) }()
+			cm1 := func() any {
+				if (!(ccnt == nil)) {
+					return alCons([]any{alSym("imm-i"), alWrap((ccnt - 1))}, s4)
+				} else {
+					r := xaAirH2lEmitFresh("i64", "l.sub", []any{cntOp, []any{alSym("imm-i"), 1}}, s4)
+					return alCons([]any{alSym("var"), alHead(r)}, alTail(r))
+				}
+			}()
+			dl := xaAirH2lEmitFresh(
+				"i64",
+				"l.load",
+				[]any{[]any{alSym("imm-type"), "i64"}, dv, []any{alSym("imm-i"), 3}},
+				alTail(cm1),
+			)
+			sl := xaAirH2lEmitFresh(
+				"i64",
+				"l.load",
+				[]any{[]any{alSym("imm-type"), "i64"}, sv, []any{alSym("imm-i"), 3}},
+				xaAirH2lGuard(
+					"l.ult",
+					[]any{alHead(cm1), []any{alSym("var"), alHead(dl)}},
+					fail,
+					src,
+					alTail(dl),
+				),
+			)
+			return xaAirH2lU8copyFast(
+				dv,
+				sv,
+				nil,
+				nil,
+				cntOp,
+				fail,
+				jblk,
+				src,
+				xaAirH2lGuard(
+					"l.ult",
+					[]any{alHead(cm1), []any{alSym("var"), alHead(sl)}},
+					fail,
+					src,
+					alTail(sl),
+				),
+			)
+		} else {
+			db := xaAirH2lU8copyBound(dv, doff, kdoff, cdoff, cntOp, fail, src, alTail(cr))
+			sb := xaAirH2lU8copyBound(sv, soff, ksoff, csoff, cntOp, fail, src, alTail(db))
+			if alEqual(ccnt, 0) {
+				return xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{xaAirVOpArg1(dv)}, src), alTail(sb))
+			} else if (!(ccnt == nil)) {
+				return xaAirH2lU8copyFast(dv, sv, alHead(db), alHead(sb), cntOp, fail, jblk, src, alTail(sb))
+			} else {
+				return xaAirH2lU8copyFast(
+					dv,
+					sv,
+					alHead(db),
+					alHead(sb),
+					cntOp,
+					fail,
+					jblk,
+					src,
+					xaAirH2lU8copyNz(dv, cntOp, jblk, src, alTail(sb)),
+				)
+			}
+		}
+	}()
+	ret := xaAirH2lEmitFresh("val", "call.rt", args, xaAirH2lOpenBlk(fail, nil, []any{"cold"}, s6))
+	return xaAirH2lOpenBlk(
+		jblk,
+		[]any{[]any{dst, "val", nil}},
+		nil,
+		xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(ret)}, src), alTail(ret)),
+	)
+}
+
+// True when every operand in `xs` has AIR type `"val"` in `valtbl`.
+// local
+func xaAirH2lAllValP(xs any, valtbl any) any {
+	if (xs == nil) {
+		return true
+	} else if alEqual(xaAirVOpType(alHead(xs), valtbl), "val") {
+		return xaAirH2lAllValP(alTail(xs), valtbl)
+	} else {
+		return nil
+	}
+}
+
+// True when `call.rt cname` is an inlinable certified-affine u8-vec mutator (`u8-vec-set-u*` or `u8-vec-copy`).
+func xaAirH2lWordU8mutP(cname any, args any, valtbl any, dst any, st any) any {
+	return alAnd(
+		(!alTruthy(xaAirH2lStSzP(st))),
+		func() any {
+			return alAnd(
+				(!(dst == nil)),
+				func() any {
+					return alAnd(
+						alEq(xaAirVOpTag(nth(1, args)), alSym("var")),
+						func() any {
+							return alAnd(
+								xaAirH2lAllValP(alTail(args), valtbl),
+								func() any {
+									return (((xaWordU8setWidth(cname) > 0) && (xaListLen(args) == 4)) ||
+										(alEqual(cname, "rt_fbip_u8_vec_copy") &&
+											(xaListLen(args) == 6) &&
+											alEq(xaAirVOpTag(nth(3, args)), alSym("var"))))
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Extract a non-negative constant fixnum index `<= 268435450` from AIR operand `op`, or nil.
+// local
+func xaAirH2lU8Cidx(op any, valtbl any, blocks any) any {
+	return xaAirH2lConstNonnegIdx(op, nil, xaAirH2lConstFixnum(op, valtbl, blocks), 268435450)
+}
+
+// Dispatch certified-affine `u8-vec-set-u*` and `u8-vec-copy` inline AIR-L lowering.
+func xaAirH2lWordEmitU8mut(cname any, args any, origArgs any, ak1 any, ak2 any, kmap any, valtbl any, blocks any, dst any, st any) any {
+	w := xaWordU8setWidth(cname)
+	if (w > 0) {
+		ck := xaAirH2lU8Cidx(nth(2, args), valtbl, blocks)
+		return xaAirH2lWordEmitU8set(
+			w,
+			args,
+			xaAirH2lArgKindP(1, ak1, origArgs, args, kmap, "u8-vec"),
+			alOr(
+				(!(ck == nil)),
+				func() any {
+					return xaAirH2lArgFixP(2, ak2, origArgs, args, kmap, valtbl, blocks)
+				},
+			),
+			xaAirH2lArgFixP(3, nil, origArgs, args, kmap, valtbl, blocks),
+			ck,
+			dst,
+			st,
+		)
+	} else {
+		cdo := xaAirH2lU8Cidx(nth(2, args), valtbl, blocks)
+		cso := xaAirH2lU8Cidx(nth(4, args), valtbl, blocks)
+		ccn := xaAirH2lU8Cidx(nth(5, args), valtbl, blocks)
+		return xaAirH2lWordEmitU8copy(
+			args,
+			xaAirH2lArgKindP(1, ak1, origArgs, args, kmap, "u8-vec"),
+			xaAirH2lArgKindP(3, nil, origArgs, args, kmap, "u8-vec"),
+			alOr(
+				(!(cdo == nil)),
+				func() any {
+					return xaAirH2lArgFixP(2, ak2, origArgs, args, kmap, valtbl, blocks)
+				},
+			),
+			alOr(
+				(!(cso == nil)),
+				func() any {
+					return xaAirH2lArgFixP(4, nil, origArgs, args, kmap, valtbl, blocks)
+				},
+			),
+			alOr(
+				(!(ccn == nil)),
+				func() any {
+					return xaAirH2lArgFixP(5, nil, origArgs, args, kmap, valtbl, blocks)
+				},
+			),
+			cdo,
+			cso,
+			ccn,
+			dst,
+			st,
+		)
+	}
+}
+
+// True when parameter guard list `gs` carries at least one packed-vector guard and at least three non-nil guards total.
+func xaAirLDualTvecP(gs any, n any, hasV any) any {
+	if (!pairp(gs)) {
+		return alAnd(hasV, func() any { return (n >= 3) })
+	} else {
+		return xaAirLDualTvecP(
+			alTail(gs),
+			func() any { if (alHead(gs) == nil) { return n }; return alWrap((n + 1)) }(),
+			alOr(
+				hasV,
+				func() any {
+					return alAnd(
+						stringp(alHead(gs)),
+						func() any {
+							return xaSetHas(alHead(gs), " i64-vec u8-vec f64-vec i32-vec f32-vec ")
+						},
+					)
+				},
+			),
+		)
+	}
+}
+
+// Map each definition name in `defs` to its parameter guard list `(nth 6 d)` for dual-entry proof filtering.
+func xaAirLDualGuardsMap(defs any, acc any) any {
+	if (defs == nil) {
+		return acc
+	} else {
+		return xaAirLDualGuardsMap(
+			alTail(defs),
+			func() any { if stringp(nth(0, alHead(defs))) { return xaSbPut(nth(0, alHead(defs)), nth(6, alHead(defs)), acc) }; return acc }(),
+		)
+	}
+}
+
+// True when AST worklist `stk` contains a direct call to `nm` (self-recursive loops keep their single checked entry).
+func xaAirLDualSelfRecP(nm any, stk any) any {
+	if (stk == nil) {
+		return nil
+	} else if (!pairp(alHead(stk))) {
+		return xaAirLDualSelfRecP(nm, alTail(stk))
+	} else if (symbolp(alHead(alHead(stk))) && alEqual(alStr(alHead(alHead(stk))), nm)) {
+		return true
+	} else {
+		return xaAirLDualSelfRecP(nm, xaAppendFast(alHead(stk), alTail(stk)))
+	}
+}
+
+// True when closed-world proof list `pf` proves at least two non-nil parameter guards in `gs` across all direct calls.
+func xaAirLDualNprovenP(gs any, pf any, n any) any {
+	if (n >= 2) {
+		return true
+	} else if ((!pairp(gs)) || (!pairp(pf))) {
+		return nil
+	} else {
+		return xaAirLDualNprovenP(
+			alTail(gs),
+			alTail(pf),
+			func() any { if ((!(alHead(gs) == nil)) && alTruthy(alHead(pf))) { return alWrap((n + 1)) }; return n }(),
+		)
+	}
 }
 
 // Closed-world result kind of runtime label `rtn`: AIR-H proven fact, else `"int"` for exact-int u64/word ops.

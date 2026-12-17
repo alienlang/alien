@@ -1986,11 +1986,13 @@ def xa_air_m4b_trampoline_ir_mask(mask):
             (xa_air_m4b_tramp_sblj_raw_ir(b0, None) if al_truthy(sblj_p) else b0)
     )((xa_air_m4b_tramp_clone_only_ir(a7) if al_truthy(clone_p) else a7)))
     a9 = (xa_rt_crc32c_hw_onto(a8) if al_truthy(crc_p) else xa_rt_crc32c_detect_onto(a8))
-    return reverse(a9)
+    a10 = (xa_rt_x64_sys_time_ns_onto(a9) if (not al_num_eq((mask & 16384), 0)) else a9)
+    a11 = (xa_rt_x64_u8_copy_avx512_onto(a10) if (not al_num_eq((mask & 32768), 0)) else a10)
+    return reverse(a11)
 
 # Assemble the startup path, leaving out the generic dispatcher only for a proven custom CLI export.
 def xa_air_m4b_trampoline_ir_opts(cli_main_p):
-    return xa_air_m4b_trampoline_ir_mask((7167 if al_truthy(cli_main_p) else 7166))
+    return xa_air_m4b_trampoline_ir_mask((64511 if al_truthy(cli_main_p) else 64510))
 
 # General-purpose trampoline layout used by JIT hosts and by template/self-test tooling.
 def xa_air_m4b_trampoline_ir():

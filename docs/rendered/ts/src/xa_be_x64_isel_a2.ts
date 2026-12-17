@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 86 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 87 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1857,6 +1857,31 @@ export function xaBeX64ArgsAllGprP(args: unknown, valtbl: unknown): unknown {
   }
 }
 
+/** Lower privileged `call.clo` with `raw-direct` attr: bypass tag/arity checks and rt_call_clo slow stub (vDSO fast path). */
+export function xaBeX64EmitCallCloRaw(dsts: unknown, args: unknown, locMap: unknown, vmap: unknown, fr: unknown, valtbl: unknown, dataMap: unknown, st: unknown): unknown {
+  const opClo = head(args);
+  const cargs = tail(args);
+  if (((xaListLen(cargs) <= 6n) &&
+    (xaListLen(dsts) <= 1n) &&
+    al_truthy(xaBeX64ArgsAllGprP(cargs, valtbl)))) {
+    const varP = al_eq(xaAirVOpTag(opClo), sym("var"));
+    const cp = (
+      al_truthy(varP)
+        ? [cons("r10", (locMap.get(xaAirRaVmapGet(vmap, xaAirVOpArg1(opClo))) ?? null))]
+        : null
+    );
+    const s2 = xaBeX64EmitFixedArgsSetup(cargs, cp, valtbl, locMap, vmap, fr, dataMap, st);
+    const s3 = (al_truthy(varP) ? s2 : xaBeX64LoadOpGpr(opClo, 10n, locMap, vmap, fr, null, dataMap, s2));
+    return xaBeX64EmitRecvResults(dsts, locMap, vmap, fr, (() => {
+      const __th_1 = s3;
+      const __th_2 = xaBeX64Emit([2n, 11n, 10n, 4n], __th_1);
+      return xaBeX64Emit([59n, 11n], __th_2);
+    })());
+  } else {
+    throw new Error("xa-be-x64: raw-direct call.clo requires <=6 GPR args and <=1 result");
+  }
+}
+
 /**
  * Lower call.clo / h.mv.call: inline tag-4 + arity check with direct indirect call for <=6 GPR args,
  * falling back to GC-staged argv + rt_call_clo for variadic, mismatched, or multi-value calls.
@@ -1928,8 +1953,7 @@ export function xaBeX64EmitCallClo(dsts: unknown, args: unknown, locMap: unknown
 
 /**
  * Nursery-window half of the inline TC-window probes: `ro >=u gs:[16]` (nursery-start) and `ro >=u gs:[65488]`
- * (arena-base) else jump to `lmiss`, then `cmp ro, r13` (the pinned nursery end) taking `j<last-cc> last-lbl`. Reads
- * only clean TC slots and clobbers r10 and RFLAGS.
+ * (arena-base) else jump to `lmiss`, then `cmp ro, r13` (pinned nursery end) taking `j<last-cc> last-lbl`.
  */
 // local
 function xaBeX64EmitNurseryWin(ro: unknown, lmiss: unknown, lastCc: unknown, lastLbl: unknown, st: unknown): unknown {
@@ -2086,7 +2110,10 @@ export function xaBeX64EmitCallRt(dsts: unknown, args: unknown, locMap: unknown,
     const st1 = (() => {
       const __th_1 = st0;
       const __th_2 = xaBeX64EmitFixedArgsSetup(cargs, null, valtbl, locMap, vmap, fr, dataMap, __th_1);
-      return xaBeX64Emit([9n, rtName], __th_2);
+      return xaBeX64Emit(
+        [9n, (al_equal(rtName, "rt_w1f_u8_copy_fast") ? "rt_x64_u8_copy_fast" : rtName)],
+        __th_2
+      );
     })();
     return xaBeX64EmitRecvResults(dsts, locMap, vmap, fr, st1);
   }

@@ -3332,6 +3332,9 @@ template <typename V = AlVal>
     (!(al_equal(tgt, "rt_w1d_vec_writable"))) &&
     (!(al_equal(tgt, "rt_w1d_strbuf_writable"))) &&
     (!(al_equal(tgt, "rt_x64_wr_slow"))) &&
+    (!(al_equal(tgt, "rt_w1f_u8_copy_fast"))) &&
+    (!(al_equal(tgt, "rt_x64_u8_copy_fast"))) &&
+    (!(al_equal(tgt, "rt_x64_u8_copy_avx512"))) &&
     (!(al_equal(tgt, "rt_w1d_hash_seed"))) &&
     (!(al_equal(tgt, "rt_b_fx_sub_v"))) &&
     (!(al_equal(tgt, "rt_b_equal"))) &&
