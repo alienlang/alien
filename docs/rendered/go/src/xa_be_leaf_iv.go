@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 279 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 278 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -279,28 +279,6 @@ func xaBeLeafIvZ(v any) any {
 // The top word `(top_s, top_u, Z = false)`.
 func xaBeLeafIvTop() any {
 	return []any{xaBeLeafIvSmin(), xaBeLeafIvSmax(), 0, xaBeLeafIvUmax(), nil}
-}
-
-// One bridging + Z-rounding pass: `lo >= 0 -> U := U intersect S`, `uhi <= 2^63 - 1 -> S := S intersect U` (the ONLY
-// cross-view inference), and `Z` rounds both views inward to multiples of 8.
-func xaBeLeafIvBridge(lo any, hi any, ulo any, uhi any, z any) any {
-	p0 := (lo >= 0)
-	u1lo := func() any { if alTruthy(p0) { return func() any { if (ulo < lo) { return lo }; return ulo }() }; return ulo }()
-	u1hi := func() any { if alTruthy(p0) { return func() any { if (uhi < hi) { return uhi }; return hi }() }; return uhi }()
-	smax := xaBeLeafIvSmax()
-	p1 := (u1hi <= smax)
-	s1lo := func() any { if alTruthy(p1) { return func() any { if (lo < u1lo) { return u1lo }; return lo }() }; return lo }()
-	s1hi := func() any { if alTruthy(p1) { return func() any { if (hi < u1hi) { return hi }; return u1hi }() }; return hi }()
-	if alTruthy(z) {
-		return []any{
-			xaBeLeafIvCeil8(s1lo),
-			xaBeLeafIvFloor8(s1hi),
-			xaBeLeafIvCeil8(u1lo),
-			xaBeLeafIvFloor8(u1hi),
-		}
-	} else {
-		return []any{s1lo, s1hi, u1lo, u1hi}
-	}
 }
 
 // Zero-cons helper for `xa-be-leaf-iv-norm`: runs 1 or 2 bridging+Z passes (skipping pass 2 when pass 1 is a fixed point).

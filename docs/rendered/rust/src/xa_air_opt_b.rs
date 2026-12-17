@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 201 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 200 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -6353,16 +6353,6 @@ pub fn xa_air_opt_l_lut_emit_conds(gs: Val, am: Val, ms: Val, acc_ok: Val, fx: V
             let cb = xa_air_opt_loop_emit(tail(ad), "lut_c", "b1", "l.ne", vec![head(ad), vec![sym("imm-i"), 0]], fx);
             xa_air_opt_l_lut_emit_conds(tail(gs), am, tail(cb), head(cb), fx)
         }
-    }
-}
-
-/// Clears `lb1` across GC/arena barriers in `xa-air-opt-gvn-insts`, otherwise returns `lb1` unchanged.
-pub fn xa_air_opt_gvn_lb1_next(op: Val, attrs: Val, lb1: Val) -> Val {
-    if ((lb1.len() == 0) ||
-        ((!(op == "h.arena.exit")) && (!(al_truthy(&(xa_air_opt_gvn_barrier_p(op, attrs))))))) {
-        lb1
-    } else {
-        HashMap::new()
     }
 }
 
