@@ -2557,6 +2557,29 @@
                        (and (not (null tm)) (equal (str (xa-air-term-op tm)) "tailcall") (pairp as)
                             (eq (xa-air-v-op-tag (car as)) 'imm-sym)
                             (equal (str (xa-air-v-op-arg1 (car as))) (cat (str (xa-air-fn-name fn)) "__pwf"))))))))))
+;; Matches `len-op` as an immutable length word of a loop-invariant string (`'str6`), packed vec (`'pvec3`), or shifted `'pvec3s`.
+(def xa-air-opt-l-lut-len-spec (len-op (h i64) body largs fx)
+  (let ((direct (xa-air-opt-l-lut-load-spec len-op h body largs fx)))
+    (cond
+      ((not (null direct)) direct)
+      ((not (eq (xa-air-v-op-tag len-op) 'var)) nil)
+      (t
+       (let* ((ins (xa-air-opt-loop-def (xa-air-v-op-arg1 len-op) fx))
+              (op (if (null ins) "" (xa-air-opt-licm-opstr (xa-air-inst-op ins))))
+              (as (if (null ins) nil (xa-air-inst-args ins))))
+         (if (and (equal op "l.shl") (fx= (xa-list-len as) 2) (equal (nth 1 as) '(imm-i 3)))
+           (let ((sub (xa-air-opt-l-lut-load-spec (nth 0 as) h body largs fx)))
+             (if (and (not (null sub)) (eq (cdr sub) 'pvec3)) (cons (car sub) 'pvec3s) nil))
+           nil))))))
+
+;; Rewrite `(l.sext (type i64) x32)` -> `(l.zext (type i64) x32)` when upper 32 bits of `d0` are dead (`not in need64`).
+(def xa-air-lo32-sext32-zext (ins dsts op args valtbl need64 d0)
+  (if (and (equal op "l.sext") (not (has need64 d0)) (pairp args) (pairp (cdr args)) (null (cddr args))
+           (eq (xa-air-v-op-tag (cadr args)) 'var)
+           (equal (str (xa-air-v-op-type (cadr args) valtbl)) "i32"))
+    (xa-air-mk-inst dsts "l.zext" args nil (xa-air-inst-src ins) (xa-air-inst-attrs ins))
+    nil))
+
 (def- xa-air-opt-l-pwf-reopt (fn)
   (let* ((nm (xa-air-fn-name fn)) (nl (string-length nm)))
     (cond
@@ -2564,8 +2587,10 @@
       ((and (fx> nl 5) (equal (substring nm (fx- nl 5) nl) "__pwf") (xa-air-opt-loop-enabled-p fn))
        (let* ((f0 (xa-air-opt-l-fn-core (xa-air-opt-br-select-fn fn))) (f1 (xa-air-opt-licm-fn f0))
               (f1b (if (eq f1 f0) f1 (xa-air-opt-licm-fn (xa-air-opt-l-fn-core f1))))
-              (f2 (xa-air-opt-bw-fn (xa-air-opt-loop-fn f1b))) (f3 (xa-air-opt-br-select-fn f2))
-              (f4a (if (and (eq f2 f1b) (eq f3 f2)) f3 (xa-air-opt-l-fn-core f3)))
+              (f1c (if (xa-air-v-has-attr-p (xa-air-fn-attrs f1b) "opt-size") f1b
+                     (xa-air-opt-l-lut-bce-fn (xa-air-opt-l-ubnd-fuse-fn f1b))))
+              (f2 (xa-air-opt-bw-fn (xa-air-opt-loop-fn f1c))) (f3 (xa-air-opt-br-select-fn f2))
+              (f4a (if (and (eq f2 f1c) (eq f3 f2)) f3 (xa-air-opt-l-fn-core f3)))
               (f4 (if (eq f4a f3) f3 (xa-air-opt-licm-fn (xa-air-opt-l-fn-core f4a)))))
          (xa-air-opt-l-o2-post f4)))
       ((xa-air-opt-loop-enabled-p fn)

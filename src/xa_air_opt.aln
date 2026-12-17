@@ -2957,3 +2957,32 @@
     (let* ((sc (xa-air-opt-ffi-base-scan-blks cblks (map) (map)))
            (r (xa-air-opt-ffi-base-rw-blks cblks (car sc) (cdr sc) fcks fx fn (map) (reverse d1-insts) taken nil)))
       r)))
+
+;; True when `iv[i..n)` contains no op capable of overwriting a fixed-length vector/string length header word.
+(def- xa-air-opt-l-lut-iv-safe-p ((iv vec) (i i64) (n i64) body fx av-m) -> bool
+  (if (fx>= i n) t
+    (let* ((ins (vec-ref iv i)) (op (xa-air-opt-licm-opstr (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
+           (rem (if (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-type)) (cdr as) as))
+           (bad (cond
+                  ((or (equal op "call.ext") (equal op "call.ext.raw") (equal op "syscall") (equal op "l.isa")
+                       (equal op "l.xchg") (equal op "l.cas") (equal op "l.xadd") (equal op "v.store")
+                       (equal op "l.memcpy") (equal op "l.memset") (equal op "l.tc.store")
+                       (equal op "l.store.vol") (equal op "l.store.rel") (equal op "l.store.sc")) t)
+                  ((or (equal op "l.store") (equal op "l.store.wb"))
+                   (not (xa-air-opt-l-lut-store-safe-p nil rem body fx av-m)))
+                  ((equal op "l.storex")
+                   (not (xa-air-opt-l-lut-store-safe-p t rem body fx av-m)))
+                  (t nil))))
+      (if bad nil (xa-air-opt-l-lut-iv-safe-p iv (fx+ i 1) n body fx av-m)))))
+
+;; True when every block in `bids` is free of vector/string header-clobbering writes or unsafe FFI/atomic ops.
+(def xa-air-opt-l-lut-body-safe-p (bids (blocks vec) body fx av-m) -> bool
+  (if (null bids) t
+    (let ((iv (xa-air-blk-insts (vec-ref blocks (car bids)))))
+      (if (xa-air-opt-l-lut-iv-safe-p iv 0 (vec-len iv) body fx av-m)
+        (xa-air-opt-l-lut-body-safe-p (cdr bids) blocks body fx av-m) nil))))
+
+;; True when total instructions across loop blocks `bids` do not exceed `lim`.
+(def xa-air-opt-l-lut-small-p (bids (blocks vec) (acc i64) (lim i64)) -> bool
+  (cond ((fx> acc lim) nil) ((null bids) t)
+        (t (xa-air-opt-l-lut-small-p (cdr bids) blocks (fx+ acc (vec-len (xa-air-blk-insts (vec-ref blocks (car bids))))) lim))))
