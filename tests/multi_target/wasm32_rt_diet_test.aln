@@ -1177,6 +1177,11 @@
     "(def- sweep-ns ((h str) (ns (list str)) (bad i64)) -> i64\n"
     "  (if (null ns) bad\n"
     "    (sweep-ns h (cdr ns) (sweep h (car ns) -1 (fx+ (len h) 1) bad))))\n"
+    "(def- per-hay ((jk str) (pat str) (ell i64) (per i64) (mid str) (bad str)) -> str\n"
+    "  (let* ((nl (len pat)) (half (fxshr nl 1))\n"
+    "         (mut (cat (sub pat 0 half) mid (sub pat (fx+ half 1) nl)))\n"
+    "         (trap (cat (rep bad ell \"\") (sub pat ell per) pat)))\n"
+    "    (cat jk (rep mut 6 \"\") trap)))\n"
     "(def xa-cli-main () -> i64 !io\n"
     "  (let* ((b0 (bytes-byte 0)) (b1 (bytes-byte 1)) (b7f (bytes-byte 127))\n"
     "         (b80 (bytes-byte 128)) (bfe (bytes-byte 254)) (bff (bytes-byte 255))\n"
@@ -1198,18 +1203,25 @@
     "         ;; 1 MiB geometric window doubling & SWAR<->Two-Way alternating burst (0 stack overflows)\n"
     "         (n256 (cat (rep \"a\" 254 \"\") \"ba\"))\n"
     "         (h1m (cat (rep (cat (rep \"a\" 512 \"\") (rep \"c\" 512 \"\")) 1024 \"\") n256))\n"
+    "         ;; Periodic Two-Way shift/nmem/eq_bytes killer (junk prefix + 6 mid-mutated copies + trap + match at pos+per)\n"
+    "         (jk \"!@#$%^&*()-+=~?/\")\n"
+    "         (np1 (rep \"bcda\" 10 \"\")) (hp1 (per-hay jk np1 3 4 \"Z\" \"X\"))\n"
+    "         (np2 (rep \"cdabefgh\" 10 \"\")) (hp2 (per-hay jk np2 7 8 \"Z\" \"X\"))\n"
+    "         (np3 (rep (cat b80 bfe bff b0 b1) 10 \"\")) (hp3 (per-hay jk np3 3 5 b7f b7f))\n"
     "         (r1 (string-find hq n300 0)) (r2 (string-find hq n300 852))\n"
     "         (r3 (string-find bh bn 0)) (r4 (string-find hp0 np0 0))\n"
     "         (r5 (string-find hper nper 0)) (r6 (string-find h1m n256 0))\n"
-    "         (r7 (string-find (rep \"a\" 1048576 \"\") n256 0)))\n"
-    "    (print bad0 r1 r2 r3 r4 r5 r6 r7))\n"
+    "         (r7 (string-find (rep \"a\" 1048576 \"\") n256 0))\n"
+    "         (r8 (string-find hp1 np1 0)) (r9 (string-find hp2 np2 0))\n"
+    "         (r10 (string-find hp3 np3 0)))\n"
+    "    (print bad0 r1 r2 r3 r4 r5 r6 r7 r8 r9 r10))\n"
     "  0)\n"))
 
 ;; Build and execute Wasm32 `string-find` differential parity across std, compact, no-tail-call, and embedded builds.
 (def- wd-run-sfind-wasm-checks ((dir str) (runner str) (engines (list str))) -> i64 (!io !exec !fs)
   (let ((src (cat dir "/r_sfind.aln"))
         (nat (cat dir "/r_sfind_nat"))
-        (want "0 851 -1 2644 300 4800 1048576 -1\n"))
+        (want "0 851 -1 2644 300 4800 1048576 -1 260 504 321\n"))
     (write-file src (wd-sfind-wasm-src))
     (wd-exec-ok "nat-sfind" (list "./build/alien" "-O2" "--file" src "--out-elf" nat))
     (wd-exec-ok "w-sfind-std" (list "./build/alien" "--target" "wasm32-web" "-O2" "--verify-ir" "--file" src "--out-obj" (cat dir "/r_sfind_std.wasm")))
