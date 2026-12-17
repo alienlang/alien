@@ -356,7 +356,7 @@
            (equal (string-downcase (str (car texpr))) "?")
            (pairp (cdr texpr)) (null (cddr texpr)))
     (let ((inner (xae-t12-preds-for (cadr texpr) smap tpset to)))
-      (if (null inner) nil (list (list 'if (list 'null to) t (xae-t12-conj inner)))))
+      (if (null inner) nil (list (list 'if (list '__xae_b_null to) t (xae-t12-conj inner)))))
     (let ((r (xae-t12-refine-of texpr smap tpset)))
       (if (null r)
         (let ((rp (xae-t15-rec-refine-preds texpr smap tpset to)))

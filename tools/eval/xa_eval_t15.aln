@@ -415,12 +415,12 @@
            (ksym (sym (at f 0)))
            (optp (at f 1))
            (ft (at f 2))
-           (get-e (list 'map-get to (list 'quote ksym)))
+           (get-e (list '__xae_b_map-get to (list 'quote ksym)))
            (fps (xae-t12-preds-for ft smap tpset get-e)))
       (cond
         ((null fps) (xae-t15-rec-field-preds (cdr fields) smap tpset to acc))
         (optp
-         (let ((guarded (list 'or (list 'not (list 'map-has to (list 'quote ksym))) (xae-t12-conj fps))))
+         (let ((guarded (list 'or (list '__xae_b_not (list '__xae_b_map-has to (list 'quote ksym))) (xae-t12-conj fps))))
            (xae-t15-rec-field-preds (cdr fields) smap tpset to (cons guarded acc))))
         (t
          (xae-t15-rec-field-preds (cdr fields) smap tpset to (xae-rev-append fps acc)))))))
@@ -452,7 +452,7 @@
         ((and (xae-t12-opt-type-p et) (xae-t15-record-form-p (xae-t12-unwrap-opt et)))
          (let* ((rec (xae-t15-parse-record (xae-t12-unwrap-opt et)))
                 (fps (xae-t15-rec-field-preds (at rec 1) smap tpset to nil)))
-           (if (null fps) nil (list (list 'if (list 'null to) t (xae-t12-conj fps))))))
+           (if (null fps) nil (list (list 'if (list '__xae_b_null to) t (xae-t12-conj fps))))))
         (t nil)))))
 
 ;;; ============================================================================
