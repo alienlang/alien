@@ -11,12 +11,19 @@
 **Our mission is to unlock unparalleled performance and efficiency across the software ecosystem while improving verifiability and trust.**
 
 Alien is one pure, native, formally verifiable language across systems, databases, web, mobile, games, browser, ML, analytics, and operating systems.
-Its simple syntax lets AI agents write succinct, fast-compiling code without sacrificing readability for human reviewers, who can read Alien code rendered in their favorite syntax (see [examples](docs/rendered)).
-Its immutable defaults enable automatic extraction of [Lean](https://lean-lang.org/)-style contracts to machine-check memory safety, races, overflow, injection, and invariants across **every input** with zero unproven gaps.
+Its simple syntax lets AI agents write succinct, fast-compiling code without sacrificing readability for human reviewers, who can browse curated examples rendered in 9 popular syntaxes ([`docs/rendered/`](docs/rendered/README.md)) or render any `.aln` file on demand with `build/alien-render`.
+Its immutable defaults pair **compiler-extracted [Lean 4](https://lean-lang.org/) contracts** directly from pure `.aln` code (`alien --verify` / `alien-lean`) with **hand-written Lean 4 abstract protocol and state-machine models** (`0 sorry`, zero skipped proof steps inside Lean; abstract models verify design invariants rather than emitted machine code).
 
 > Learn **[Why Formal Verification?](docs/verification-and-security.md#why-formal-verification-and-why-lean-4)** and inspect **[real bugs caught in this repo](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)**.
 
 For updates follow [@yarivs](http://x.com/yarivs).
+
+### How This Was Built & Status
+
+- **Authorship & workflow:** Alien is architected and directed by Yariv Sadan using a swarm of AI coding agents paired with independent cross-model adversarial code reviews (Claude, Gemini, and GPT) and automated compiler, differential-fuzz, and Lean 4 gates, which explains the high daily commit pace.
+- **Experimental / rapid-development status:** The stack is under active daily development with rapid API and compiler evolution. Evaluate it inside a sandbox or container before considering production use. Built-in cryptography is not externally audited or FIPS 140-3 validated ([Audit Scope](docs/CRYPTO-AUDIT-SCOPE.md)).
+- **Building from source:** A cold Stage-0 C bootstrap (`stage0_vm --bootstrap`) runs single-threaded (~24 minutes on an x86-64 host; `make -j` parallelizes the subsequent native tools build, and passing a prebuilt `BOOTSTRAP_BIN` skips Stage-0 altogether; see [Quickstart](docs/language-intro.md#quickstart)).
+- **Rendered views ([`docs/rendered/`](docs/rendered/README.md)):** Auto-generated read-only views for a small curated set of 10 flagship examples (`1.13 MiB` across 90 files); render any `.aln` file in the repo on demand via `build/alien-render`.
 
 ### The 9 Pillars at a Glance
 
@@ -30,8 +37,8 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     </td>
     <td valign="middle">
       <strong><a href="#1-language">1. Language</a></strong> (<a href="docs/language-intro.md">Intro</a> · <a href="docs/language-guide.md">Guide</a> · <a href="docs/WHY-ALIEN-IS-FAST.md">Why It's Fast</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
-      • A pure, zero-libc native language for fast, provably correct code across 10 targets.<br>
-      • <strong>72.0 ms</strong> compiles (<strong>12.3x</strong> C, <strong>37.9x</strong> Rust), <strong>1.46x</strong> C / <strong>1.86x</strong> Rust on AWFY, <strong>1.39x-2.39x</strong> stdlib vs C/Rust/OpenSSL/Go, <strong>0</strong> static hazards (<strong>5.1x</strong> less Lean LOC).
+      • A pure, zero-libc native language for fast, formally verified code across 10 targets.<br>
+      • <strong>72.0 ms</strong> compiles (<strong>12.3x</strong> C, <strong>37.9x</strong> Rust), <strong>1.41x-1.46x</strong> Clang / <strong>1.21x-1.32x</strong> GCC on 11/14 AWFY, <strong>1.39x-2.39x</strong> stdlib vs C/Rust/OpenSSL/Go, <strong>0</strong> static hazards (<strong>5.1x</strong> less Lean LOC).
     </td>
   </tr>
   <tr>
@@ -136,7 +143,10 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
 - **Fast Compilation & Native Speed:**
   - **72.0 ms** cold `-O1` compile (**12.3x** faster than C `-O2`, **37.9x** Rust `-O`; vs Go `67.1 ms`, Active WIP); **192.0 ms** `-O2` (**4.6x** C `-O2`, **14.2x** Rust `-O`)
   - Leads C, Rust, Node.js, Erlang, and Python on [Mini-Alien](docs/benchmarks.md#3-runtime-comparison) steady-state runtime (**1.09x-1.72x** C `-O2`, **2.14x-3.68x** Rust `-O`, **1.98x-2.50x** Go on `parallel-batch`/`eval-symbolic` with `parse-audit` at a `+2.0%` near-tie vs Go, Active WIP) and leads all 7 languages on `live-codegen` JIT (**47.1 ms**, **1.07x** Node V8)
-  - Leads every kernel across all 8 runtimes on [Are We Fast Yet](bench/awfy/README.md): **1.46x** C (`clang 23.1 -O3`), **1.53x** C++, **1.86x** Rust, **2.21x** Go, **2.54x** OCaml 5.5 Flambda, **3.11x** V8, and **3.39x** Bun
+  - **11 of 14 [Are We Fast Yet](bench/awfy/README.md) kernels:** On the checked-in 8-runtime Clang matrix, Alien `-O2` leads all 8 runtimes at **1.46x** C (`clang 23.1 -O3`), **1.53x** C++, **1.86x** Rust, **2.21x** Go, **2.54x** OCaml 5.5 Flambda, **3.11x** V8, and **3.39x** Bun. On fresh Genoa comparison across C compilers (`9a218085`), Alien `-O2` is **1.41x** `clang 23 -O3` (9/11), **1.21x** `gcc 11 -O3` (7/11), and **1.32x** `gcc 15 -O3` across 10 kernels excluding GCC 15's IPA-CP compile-time folding of `Permute(6)` to `0.039 ms` (`0.77x` including folded `Permute`). The remaining 3 kernels (`CD`, `Havlak`, `Json`) are checked in under `bench/awfy/aln/` and currently trail matched flat-arena C by **1.7x**, **4.0x**, and **1.9x-2.4x** (`Active WIP` before promoting to 14/14).
+  - **Allocator transparency & where hand-tuned C still wins:**
+    - **AWFY `Storage`:** Alien's **2.90x-3.00x** speedup is against upstream `smarr/are-we-fast-yet` C using `malloc`/`calloc`/`free` (`83.25` vs `27.75 ms` fresh Genoa); against a custom C bump-arena allocator (`14.90-18.46 ms`), arena C is currently **1.50x-1.86x** faster than Alien (`Active WIP`).
+    - **Tight unchecked loops & scalar auto-vec:** Idiomatic tight integer loops using Alien's default arbitrary-precision checked `+`/`*` run **1.35x-1.50x** slower than unchecked C (**1.04x-1.16x** with explicit `fx+`/`fx*`), and simple auto-vectorizable `i32` array loops where Clang emits SSE2/AVX2 and Alien emits scalar loops run **4.8x-14.5x** slower than vectorized C (see [Honest Ceilings](docs/WHY-ALIEN-IS-FAST.md#6-honest-ceilings-and-where-rivals-still-lead)).
 - **Zero Syntax Overhead & Lowest Token Cost:**
   - **1.5x–1.8x fewer LLM tokens** (**12.2k** vs 18.3k–22.5k) than Go, Rust, and C
   - **2.0x–2.5x fewer LOC** than Go, Rust, and C
@@ -339,7 +349,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
   - **3.01x** faster MiniGPT training and **2.79x** faster GPT-2 decode on CPU than PyTorch
 - **Direct GPU Backends & Machine-Checked Safety:**
   - Pure `nn`, higher-order `autograd`, `.safetensors`, LoRA/QLoRA, DDP/FSDP/TP, Metal/Vulkan compute, and **1,380** zero-spill direct PTX kernels with zero `torch.compile` warmup overhead
-  - **600** machine-checked Lean 4 GPU/ML proofs (**209** extracted + **391** hand-modeled, zero unproven gaps; [Verification](docs/ML-GUIDE.md#full-stack-verifiability-and-turnkey-proof-certificates))
+  - **625** Lean 4 GPU/ML proofs (`0 sorry`, zero skipped proof steps inside Lean: **209** compiler-extracted from `.aln` + **416** hand-written abstract models under `bench/verify/ml/`; [Verification](docs/ML-GUIDE.md#full-stack-verifiability-and-turnkey-proof-certificates))
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/ml-a100-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/ml-a100-1-light.svg"><img src="docs/assets/bench/ml-a100-1-light.svg" alt="Alien-ML A100-80GB: Decode B=1 (ms/tok)" width="390"></picture>
@@ -436,7 +446,7 @@ def loss_and_grads(params, x, target):
   - [Clean AOT benchmarks](bench/touch/README.md) report object emission separately from executable and APK builds, alongside stripped sizes without demo assets.
     - **AlienPic iOS:** **6.26 ms** to emit a relocatable ARM64 object. Emitting and linking against a prebuilt UIKit engine takes **109.8 ms** p50, producing a **409.6 KiB** stripped executable.
     - **PulseFeed iOS & Android:** The Alien linked iOS build takes **108.7 ms** vs **747.7 ms** for handwritten SwiftUI at `-Osize`, but its stripped executable is **3.19x larger raw** (**9.95x `.text`**, **6.13x gzip-9**; iOS size reduction is `Active WIP`). On Android SDK 35 Compose R8, generated `PulseFeed` ships at **818.2 KiB** APK (**1.08x** handwritten `754.2 KiB`) and **1.31 MiB** `classes.dex` (**1.09x** handwritten `1.20 MiB`, `Active WIP`) via whole-program `MirFeatures` dead-UI tree-shaking.
-  - **510** public machine-checked Lean 4 UI proofs (**475** core/host + **35** compiler-extracted, verified via `make verify-touch`) with zero unproven gaps ([Quickstart](docs/TOUCH-QUICKSTART.md) · [Guide](docs/TOUCH.md) · [Direct ARM64 AOT](docs/TOUCH-WAVE3.md))
+  - **510** public Lean 4 UI proofs (`0 sorry`, zero skipped proof steps inside Lean: **35** compiler-extracted from `.aln` + **475** hand-written core/host abstract models, verified via `make verify-touch`; [Quickstart](docs/TOUCH-QUICKSTART.md) · [Guide](docs/TOUCH.md) · [Direct ARM64 AOT](docs/TOUCH-WAVE3.md))
 
 ![AlienPic vs Native iOS & Android: Combined 1:1 Real-Time Capture](docs/assets/touch-iteration-combined.gif)
 
@@ -776,10 +786,10 @@ It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW,
   - **1.41x** faster `SIGKILL`-safe unbuffered KV WAL (`1.847` vs `2.612 ms`) and **1.09x** faster `fdatasync` WAL (`5,242.6` vs `5,729.8 ms`) than LevelDB `1.23` (opt-in `FastBuffered` `0.295 ms` = `8.85x`)
   - **3.38x-3.56x** faster 100-row Wasm WAL commit persist than a `sql.js` export (`4.24` / `1.84 ms`), with **4x** faster single-buffer `ADBW` v3 checkpoint codec (`4.89 ms`)
 - **Machine-checked safety & crash resilience:**
-  - **434 public machine-checked proofs** (zero unproven gaps):
-    - **356** sealed Lean 4.36.0 model theorems ([`AlienDbSafety.lean`](bench/verify/db/AlienDbSafety.lean))
-    - **68** theorems over real `alien-lean`-extracted library code across 11 shipped modules, with a zero-drift extraction gate ([`AlienDbExtractedProof.lean`](bench/verify/db/AlienDbExtractedProof.lean))
-    - **10** `--verify` contracts
+  - **434 public Lean 4 proofs** (`0 sorry`, zero skipped proof steps inside Lean; separating extracted code contracts from abstract models):
+    - **68** hand-written Lean 4 theorems proved over `alien-lean`-extracted definitions from 11 shipped `.aln` modules behind a zero-drift gate ([`AlienDbExtractedProof.lean`](bench/verify/db/AlienDbExtractedProof.lean))
+    - **10** compiler-extracted `--verify` contracts directly from `.aln` (78 code-tied proofs total)
+    - **356** hand-written Lean 4.36.0 abstract protocol/state-machine model theorems ([`AlienDbSafety.lean`](bench/verify/db/AlienDbSafety.lean); models verify design invariants, not emitted machine code)
   - Covers MVCC/SI, WAL, 2PC, Cahill SSI, PITR, shard splits, group commit, quorum, optimizer, branch merges, Wasm WAL, live HTAP deltas, online vacuum, distributed joins, change streams, and encrypted backups.
   - **12,100** chaos-swarm trials (zero lingering processes, real `strace` `EIO`/`ENOSPC`/`kill` faults, plus live `kill -9` Raft/2PC/Jepsen runs)
   - **4,000+** fuzz seeds
@@ -1030,7 +1040,7 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
     - Leads matched C11 `-O3` and Rust `-O3` across every decision kernel (**1.02-1.65 ns**) and zero-alloc packet codec (WPA3, BLE **1.83x** C / **2.65x** Rust, 6LoWPAN, WWAN), plus **1.20x-4.14x** faster constant-time wireless crypto than OpenSSL `3.5.9`
     - **47.6 KiB** gz9 zero-import Wasm32 wireless lab and **203** public (**294** total) Lean 4 proofs
 - **Formally verified & hardened:**
-  - **3,239 public (4,006 total)** machine-checked Lean 4.36.0 AlienOS proofs with zero unproven gaps (plus **201** public / **387** total composed Whole-OS proofs)
+  - **3,239 public (4,006 total)** Lean 4.36.0 AlienOS proofs (`0 sorry`, zero skipped proof steps inside Lean; combining compiler-extracted `.aln` proofs below with hand-written abstract protocol/state-machine models, plus **201** public / **387** total composed Whole-OS proofs)
   - **215** public (**389** total) Layer-0 microkernel proofs ([Formal Proofs](docs/ALIEN-OS-FORMAL.md))
   - **231** public (**262** total) extracted S1, unified_x64, and SMP proofs ([Extracted & SMP Proofs](docs/ALIEN-OS-FORMAL-EXTRACT.md))
   - **100** public (**120** total) Capstone bridge proofs
@@ -1152,7 +1162,7 @@ It runs across **AlienOS**, native CLI/desktop hosts, **AlienTouch** shared UI, 
   - Crash-atomic AlienFS OPFS storage, 4-peer Merkle sync, BM25 Omnibox, CORS/SRI/CSP3, and IP-pinned TLS 1.3 / HTTP/2 / HTTP/3
   - Zero-import in-tab Wasm32 sandbox (`CAP_WASM`) and native zero-WebView iOS/Android app (`14.1 KiB` gz9 ARM64 Mach-O, **20%** smaller than Clang `-O2`)
 - **Formally verified, fuzz-hardened & live zero-import Wasm32 browser:**
-  - **850** public (**871** total) machine-checked Lean 4.36.0 security proofs with zero unproven gaps ([security proofs](lib/browser/verify_sec_theorems.lean))
+  - **850** public (**871** total) Lean 4.36.0 security proofs (`0 sorry`, zero skipped proof steps inside Lean; combining extracted pure guards and hand-written abstract security models in [`verify_sec_theorems.lean`](lib/browser/verify_sec_theorems.lean))
   - **25.0M** differential fuzz trials across a **180-page** corpus plus **86** WPT, html5lib, Acid2, and layout-snapshot checks
   - **1,686** adversarial security assertions
   - **308.7 KiB** gz9 (`851.9 KiB` raw, **0** polymorphic runtime fns) cold boot for the [Live Retina Wasm32 Browser](https://alienlang.github.io/alien/browser/) (**73.7%** smaller than Full)
@@ -1248,7 +1258,7 @@ make check        # Full gate: test + examples + formal proof verification
 - [`ext/`](ext/): Native and web host runtime adapters for Alien-ML (`ext/ml/`, `ext/ml_mobile/`), AlienTouch (`ext/touch/`), AlienDB Mobile (`ext/db_mobile/`), Mobile Media (`ext/media_mobile/`), real-time audio (`ext/audio_rt/`, [`ext/audio_rt/web/`](ext/audio_rt/web/README.md)), and AlienGames (`ext/game/`).
 - [`examples/`](examples/): 6 core demos (`make examples`), 18 Alien-ML, 11 AlienTouch, AlienWeb, AlienOS (`examples/alien_os/`), real-time audio ([`examples/audio_rt/`](examples/audio_rt/README.md)), and AlienGames (`examples/games/`).
   - Plus AlienBrowser ([`examples/alien_browser/`](examples/alien_browser/README.md)) and [`AlienPic`](examples/alienpic/README.md) (`examples/alienpic/`).
-- [`docs/`](docs/): Stack guides, references, architecture specs, benchmark SVG/GIF assets ([`docs/assets/`](docs/assets/)), and rendered views ([`docs/rendered/`](docs/rendered/)).
+- [`docs/`](docs/): Stack guides, references, architecture specs, benchmark SVG/GIF assets ([`docs/assets/`](docs/assets/)), and curated rendered example views ([`docs/rendered/`](docs/rendered/README.md)).
 - [`bench/`](bench/): 7-language Mini-Alien (`make bench`), 6-language ACR concurrency (`bench/acr/`), and proof suites (`bench/verify/`).
   - Stack suites: `bench/db/`, `bench/db_mobile/`, `bench/web/`, `bench/touch/`, `bench/media/`, `bench/ml/`, `bench/ml_mobile/`, `bench/dw/`, `bench/alien_os/`, [`bench/browser/`](bench/browser/README.md), [`bench/audio_rt/`](bench/audio_rt/README.md), `bench/games/`.
 - [`tests/`](tests/): 24-phase compiler/runtime suite (`tests/regress/`) and per-pillar test, fuzz, and chaos suites.

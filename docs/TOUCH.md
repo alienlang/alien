@@ -30,7 +30,7 @@ Modern React Native (Fabric) solves edit-loop speed with Fast Refresh and moves 
      - One step call plus one non-failing commit call on iOS.
      - 2 batched JNI calls per steady-state frame on Android (plus `nativeProvideMeasures` on text-cache miss and `nativeReadEffects`/`nativeAckEffects` only when effects were emitted).
 2. **Three Execution Modes Over One Checked Pure-Alien Profile (`MIR-Mob`)**:
-   - **Native Alien Reference (`build/alien`, x86-64 and AArch64 via `qemu-aarch64`)**: Runs the `fe.aln`-normalized checked Alien module against pure Alien `lib/touch/{ui,layout,reconcile,codec,app}.aln` for headless testing, differential fuzzing, `--verify-native`, and Lean 4 (zero unproven gaps) verification.
+   - **Native Alien Reference (`build/alien`, x86-64 and AArch64 via `qemu-aarch64`)**: Runs the `fe.aln`-normalized checked Alien module against pure Alien `lib/touch/{ui,layout,reconcile,codec,app}.aln` for headless testing, differential fuzzing, `--verify-native`, and Lean 4 (`0 sorry`, zero skipped proof steps inside Lean) verification.
    - **Dev Hot-Reload Bytecode VM (`bc_emit.aln` -> `ext/touch/core/am_vm.c`)**: Compiles `MIR-Mob` to verified **AMBC v1** fixed-frame register bytecode (zero W^X JIT) and hot-swaps code into a live host without rebuilding the host shell.
      - App logic runs in `am_vm.c`, calling the shared native C11 kernels (`am_layout.c`, `am_reconcile.c`, `am_codec.c`).
    - **Release Native AOT (`aot_c11.aln` -> freestanding C11)**: Lowers `MIR-Mob` to freestanding C11 (including only `am_aot_rt.h`, zero libc stdio/malloc inside frame loops, with mandatory function-entry + loop-backedge fuel/depth metering).
@@ -55,7 +55,7 @@ Verification gates are split across four distinct tiers:
    - Cross-object compilation of `am_vm.c`, `am_runtime.c`, `am_jni_bridge.c` (`-DALIEN_TOUCH_ANDROID_SHIM` when no NDK sysroot is present), and generated AOT C11 with `clang --target=aarch64-linux-android29 -fPIC` to `ELF 64-bit ARM aarch64` `.o` files.
    - Live Linux JVM (`javac` + `java -Xcheck:jni`) execution of `AlienTouchHost.java` + `AlienViewReconciler.java` + `HeadlessAndroidBackend.java` (including `AndroidWave3Test.java`) calling real compiled Linux `libalien_touch_jni.so`.
      - `AndroidPlatformBackend.java` requires `android.jar` and reports `[SKIP]` when absent.
-   - Mechanized Lean 4 (`4.36.0`, zero unproven gaps) and `build/alien --verify-native` proofs on `verify_touch.aln` with named-theorem audits and negative mutation tests.
+   - Mechanized Lean 4 (`4.36.0`, `0 sorry` inside Lean) and `build/alien --verify-native` proofs on `verify_touch.aln` with named-theorem audits and negative mutation tests.
 2. **SDK Link Certification (Verified on Apple Silicon macOS & Android SDK 35; see §10)**:
    - Real Apple `UIKit.framework` + SwiftUI builds in Xcode (`examples/alienpic/ios/`) and real Android NDK bionic + `android.jar` APK builds (`ext/touch/android/sdk/`, `examples/touch/touch_cli.aln build --target android-apk`) are live and verified.
 3. **Simulator / Emulator Live Certification (Verified; see §10)**:
@@ -787,7 +787,7 @@ Contiguous sections from offset `48` (checked non-overflowing offsets):
 
 ## 6. Formal Verification (`lib/touch/verify_touch.aln`)
 
-Pure `--caps none` scalar integer kernels (zero floats, zero string ops), checked with both `build/alien --verify-native` and kernel-checked **Lean 4.36.0 (zero unproven gaps)**.
+Pure `--caps none` scalar integer kernels (zero floats, zero string ops), checked with both `build/alien --verify-native` and kernel-checked **Lean 4.36.0 (`0 sorry`, zero skipped proof steps inside Lean)**.
 
 An AST-equality check ties verified helpers to runtime counterparts in `layout.aln`/`reconcile.aln`, and a negative mutation test proves broken guards are rejected:
 
@@ -811,7 +811,7 @@ An AST-equality check ties verified helpers to runtime counterparts in `layout.a
   - **Discharge Target**: `--verify-native` + Lean 4 (`omega`)
   - **Theorem Statement**: Accepted record (`op_len >= 1`, `pos + op_len <= total`) implies `pos < pos + op_len <= total`; `CREATE` (+1) / guarded `DESTROY` (-1, `live >= 1`) preserves `live >= 0`
 
-Verification gate asserts all named theorem symbols exist, inspects `#print axioms` (zero unproven gaps), and keeps C11 equivalence explicitly as a differential-fuzzing claim.
+Verification gate asserts all named theorem symbols exist, inspects `#print axioms` (`0 sorry`, zero skipped proof steps inside Lean), and keeps C11 equivalence explicitly as a differential-fuzzing claim.
 
 ---
 

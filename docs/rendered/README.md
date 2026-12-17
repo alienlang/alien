@@ -1,59 +1,54 @@
-# Rendered Alien Source Views (`docs/rendered/`)
+# Rendered Alien Example Views (`docs/rendered/`)
 
-This directory contains **auto-generated, human-readable views** of Alien's own modular `.aln` source files, rendered directly by `build/alien-render` with `;;` docblocks preserved. Developers can browse or review the compiler, tools, standard macro library, and examples in their preferred language while the repository stays 100% pure S-expression Alien.
+This directory holds **auto-generated, read-only views** of a small curated set of **10 representative Alien examples** (`examples/*.aln`), rendered across all 9 human-readable target syntaxes by `build/alien-render` (`1.13 MiB` total across 90 files).
 
-> **Do not edit files in `docs/rendered/` by hand.** Edit the canonical `.aln` sources (`src/`, `tools/`, `lib/`, `examples/`) and regenerate incrementally.
+> **Do not edit files in `docs/rendered/` by hand.** Edit the canonical `.aln` sources under `examples/` and regenerate with `make render-src`.
 
-## Directory Layout
+## Why Only Curated Examples Are Checked In
 
-Each language subdirectory mirrors the modular source layout (`src/` excluding assembled `src/xa_compiler_all.aln`, plus `tools/`, `lib/`, and `examples/`):
+Rendering the entire compiler, tools, and standard library into 9 languages previously inflated the repository with over 5,000 generated files (~747 MB). Checking in only a focused showcase keeps working trees and shallow Git clones fast and lean (note: full-history clones still fetch historical blobs prior to pruning) while still letting reviewers browse idiomatic rendered Alien code directly on GitHub. You can render **any** `.aln` file in the repository on demand in milliseconds.
 
-- **`py/`:**
-  - **Language:** Python 3 (PEP 484)
-  - **Extension:** `.py`
-  - **Notes:** `#` docblocks, `dataclass` structs/ADTs, `match`, `ast.parse`-validated
-- **`js/`:**
-  - **Language:** JavaScript (JSDoc)
-  - **Extension:** `.js`
-  - **Notes:** `/** ... */` docblocks, `node --check`-validated
-- **`ts/`:**
-  - **Language:** TypeScript
-  - **Extension:** `.ts`
-  - **Notes:** `/** ... */` docblocks, typed interfaces & namespaces
-- **`rust/`:**
-  - **Language:** Rust-style
-  - **Extension:** `.rs`
-  - **Notes:** `///` rustdoc comments, `pub enum` / `pub struct` / `match`
-- **`go/`:**
-  - **Language:** Go
-  - **Extension:** `.go`
-  - **Notes:** `//` godoc comments, generic structs & sealed interfaces, `gofmt`-validated
-- **`erlang/`:**
-  - **Language:** Erlang
-  - **Extension:** `.erl`
-  - **Notes:** `%%` doc comments, `-module`/`-export`/`-record`, tagged-tuple ADTs, native `spawn`/`!`/`receive`
-- **`cpp/`:**
-  - **Language:** C++20
-  - **Extension:** `.cpp`
-  - **Notes:** `///` docblocks, `namespace`, `struct`/`std::variant` ADTs, `std::optional`, `g++ -std=c++20`-validated
-- **`swift/`:**
-  - **Language:** Swift
-  - **Extension:** `.swift`
-  - **Notes:** `///` docblocks, structs/enums/switch
-- **`kotlin/`:**
-  - **Language:** Kotlin
-  - **Extension:** `.kt`
-  - **Notes:** `/** ... */` KDoc, data classes/sealed interfaces/when
+## Curated Showcase Examples (10 Files)
 
-## Incremental Regeneration
+- **`examples/hello_pure.aln`:** Pure typed functions and zero-capability entrypoints.
+- **`examples/crypto_ct_verified.aln`:** Constant-time verified cryptography (`--ct-leaf` and Lean contracts).
+- **`examples/linear_vecn_par_demo.aln`:** Affine `!vec` ownership, SIMD vectors, and fork-join parallelism.
+- **`examples/macros_demo.aln`:** Hygienic `defmacro` syntax extensions.
+- **`examples/multicore_actors.aln`:** Erlang-style multicore actors and message passing.
+- **`examples/newtypes_demo.aln`:** Zero-cost nominal `newtype` wrappers and type safety.
+- **`examples/remote_jit_tcp.aln`:** Live JIT code evaluation over TCP.
+- **`examples/tcp_actors.aln`:** Concurrent TCP server using actors.
+- **`examples/traits_demo.aln`:** Static monomorphized traits and trait bounds.
+- **`examples/traits_fs_demo.aln`:** Traits paired with explicit `!fs` capability annotations.
 
-`make all` automatically re-renders any changed `.aln` source files via `./tools/scripts/render-src.aln` (pass `NO_RENDER=1` to skip). You can also invoke it directly:
+## Supported Target Syntax Directories
+
+- **`py/`:** Python 3 (PEP 484, `.py`, `dataclass` structs/ADTs, `match`, `ast.parse`-validated).
+- **`js/`:** JavaScript (JSDoc, `.js`, `node --check`-validated).
+- **`ts/`:** TypeScript (JSDoc, `.ts`, typed interfaces and namespaces).
+- **`rust/`:** Rust-style (`.rs`, `///` rustdoc comments, `pub enum` / `pub struct` / `match`).
+- **`go/`:** Go (`.go`, `//` godoc comments, generics and sealed interfaces, `gofmt`-validated).
+- **`erlang/`:** Erlang (`.erl`, `%%` comments, `-module`/`-export`/`-record`, native `spawn`/`!`/`receive`).
+- **`cpp/`:** C++20 (`.cpp`, `namespace`, `struct`/`std::variant`, `std::optional`, `g++ -std=c++20`-validated).
+- **`swift/`:** Swift (`.swift`, `///` docblocks, structs/enums/switch).
+- **`kotlin/`:** Kotlin (`.kt`, `/** ... */` KDoc, data classes/sealed interfaces/when).
+
+## Rendering Any `.aln` File On Demand
+
+Render a single file to stdout (or a file) in any supported language without touching the repository:
 
 ```bash
-make render-src                                    # incremental update (changed files only, -j 4)
-RENDER_LANGS="py go" make render-src               # render selected languages via $RENDER_LANGS
-./tools/scripts/render-src.aln --force -j 8        # force full regeneration
-./tools/scripts/render-src.aln --langs "py go"     # render selected languages directly
+./build/alien-render --lang py --file src/xa_air.aln
+./build/alien-render --lang rust --file lib/db/aql.aln
+./build/alien-render --lang ts --file examples/alienpic/alienpic.aln
 ```
 
-See [CLI & Tooling: Human Code-Review Rendering](../cli-and-tooling.md#7-human-code-review-rendering--git-diffs-alien-render) for details.
+Regenerate the curated `docs/rendered/` example views (or optionally render the full modular source tree locally into an untracked directory):
+
+```bash
+make render-src                                            # update curated examples/*.aln (9 langs, default)
+RENDER_LANGS="py rust go" make render-src                  # update selected languages only
+PATH="$PWD/build:$PATH" ./build/alien-run --lib-dir lib tools/scripts/render-src.aln --all --out-dir /tmp/views  # render legacy modular src/tools/lib/examples selection locally (must target an --out-dir outside docs/rendered)
+```
+
+See [CLI & Tooling: Human Code-Review Rendering](../cli-and-tooling.md#7-human-code-review-rendering--git-diffs-alien-render) for full `alien-render` options and `git diff` integration.
