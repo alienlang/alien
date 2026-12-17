@@ -961,7 +961,8 @@
 ;; store or `pwf`-guarded FBIP loop) whose single store runs on every iteration: returns `#(ety kind sc lanes dst-op
 ;; dst-idx pwf-idx expr)` or nil.
 (def xa-air-opt-lv-match-map (lp iv fx)
-  (let* ((blocks (vec-ref fx 0)) (bids (vec-ref lp 2)) (st (xa-air-opt-lv-find-storex bids blocks nil)))
+  (let* ((blocks (vec-ref fx 0)) (bids (vec-ref lp 2)) (st0 (xa-air-opt-lv-find-storex bids blocks nil))
+         (st (if (null st0) (xa-air-opt-lv-find-hot-storex bids blocks nil) st0)))
     (if (null st) nil
       (let* ((sins (cdr st)) (sargs (xa-air-inst-args sins))
              (ety (if (and (fx= (xa-list-len sargs) 6) (pairp (nth 0 sargs)) (eq (car (nth 0 sargs)) 'imm-type))
@@ -984,10 +985,12 @@
                  (pwf-idx (xa-air-opt-lv-find-pwf-idx hps 0 (xa-air-blk-attrs (vec-ref blocks (vec-ref lp 0)))))
                  (ok-idxs (cond ((and (fx>= didx 0) (fx>= pwf-idx 0)) (list didx pwf-idx)) ((fx>= didx 0) (list didx))
                             (t nil)))
-                 (dead (if (fx>= didx 0) (xa-air-opt-lv-slow-blks bids st lp fx (map)) (map)))
+                 (dead (if (fx>= didx 0) (xa-air-opt-lv-slow-blks bids st lp fx (map))
+                         (xa-air-opt-lv-cold-slow-blks bids st lp fx (map) (xa-list-len bids))))
+                 (blk-ok (xa-air-opt-lv-cold-map-ok-p bids (vec-ref lp 0) (vec-ref lp 1) (car st) dead blocks (vec-ref fx 1)))
                  ;; Every family 3 / 6 map needs its one store on every iteration (a conditional store stays scalar).
-                 (each (xa-air-opt-lv-store-each-iter-p (car st) dead lp fx))
-                 (inv-ok (and each (xa-air-opt-loop-inv-p dstop lp fx) (xa-air-opt-lv-body-safe-map-p bids blocks (map))))
+                 (each (and blk-ok (xa-air-opt-lv-store-each-iter-p (car st) dead lp fx)))
+                 (inv-ok (and each (xa-air-opt-loop-inv-p dstop lp fx) (xa-air-opt-lv-body-safe-map-p bids blocks dead)))
                  (pwf-ok (and each (fx>= didx 0)
                               (xa-air-opt-lv-pwf-store-ok-p (car st) (nth 1 dstop) didx dead lp fx)))
                  (oinv (and each (xa-air-opt-lv-other-inv-p hps 0 (vec-ref iv 0) ok-idxs lp fx)))
@@ -1000,8 +1003,8 @@
                  (e3 (if (and (null e3b) (equal ety "i32") oinv (or pwf-ok (and inv-ok (fx= (xa-list-len bids) 2))))
                        (xa-air-opt-lv-match-i32t (nth 5 sargs) dstop lp iv fx)
                        e3b))
-                 ;; Family 6 diamonds add blocks: an invariant dst then needs its one store in the latch block.
-                 (expr (if (and (null e3) oinv (or pwf-ok (and inv-ok (fx= (car st) (vec-ref lp 3)))))
+                 ;; Family 6 diamonds add blocks: an invariant dst then needs its one store in or jumping to the latch.
+                 (expr (if (and (null e3) oinv (or pwf-ok (and inv-ok (xa-air-opt-lv-jumps-to-latch-p (car st) (vec-ref lp 3) blocks))))
                          (xa-air-opt-lv-mmt-expr (nth 5 sargs) ety kind sc lp iv fx)
                          e3)))
             (if (or (null expr) (xa-air-opt-list-has-eq-p (xa-air-opt-lv-expr-vecs expr) dstop)) nil
@@ -1093,7 +1096,7 @@
          (equal (xa-air-opt-licm-opstr (xa-air-term-op term)) "jump")
          (equal (xa-air-opt-licm-opstr (xa-air-term-op sterm)) "jump")
          (equal (nth 1 (car (xa-air-term-args term))) (nth 1 (car (xa-air-term-args sterm))))
-         (xa-air-opt-lv-guarded-preds-p (get (vec-ref fx 3) b) (xa-air-blk-name blk) st lp fx))))
+         (xa-air-opt-lv-guarded-preds-p (get (vec-ref fx 3) b) (xa-air-blk-name blk) st lp fx t))))
 
 ;; True when runtime routine name `cn` is a packed-vector setter (`rt_fbip_<k>_vec_set` or `rt_b_<k>_vec_set`).
 (def xa-air-opt-lv-setter-rt-p (cn)
@@ -1113,22 +1116,22 @@
 
 ;; True when every predecessor (ids `ps`) of the block named `bn` is a loop block ending in `(br c T bn)` with `bn`
 ;; only on the failure arm (passing no values) of a guard `c` the vector loop proves for map store `st`.
-(def xa-air-opt-lv-guarded-preds-p (ps bn st lp fx)
+(def xa-air-opt-lv-guarded-preds-p (ps bn st lp fx wr-ok)
   (if (null ps) t
     (let* ((pt (xa-air-blk-term (vec-ref (vec-ref fx 0) (car ps)))) (pa (if (null pt) nil (xa-air-term-args pt))))
       (if (and (has (vec-ref lp 1) (car ps)) (not (null pt)) (equal (xa-air-opt-licm-opstr (xa-air-term-op pt)) "br")
                (fx= (xa-list-len pa) 3) (xa-air-opt-loop-ref-p (nth 1 pa)) (xa-air-opt-loop-ref-p (nth 2 pa))
                (not (equal (nth 1 (nth 1 pa)) bn)) (equal (nth 1 (nth 2 pa)) bn) (null (nth 2 (nth 2 pa)))
-               (xa-air-opt-lv-slow-guard-p (nth 0 pa) st fx))
-        (xa-air-opt-lv-guarded-preds-p (cdr ps) bn st lp fx)
+               (xa-air-opt-lv-slow-guard-p (nth 0 pa) st fx wr-ok))
+        (xa-air-opt-lv-guarded-preds-p (cdr ps) bn st lp fx wr-ok)
         nil))))
 
 ;; True when branch condition `c` is a setter guard the vector map loop proves for store `st` on every vector
-;; iteration: `sandbox != 2` and the stored container's `rt_w1d_vec_writable` probe (checked by the preheader, no call
-;; in between), `index <u len(dst)` on the store index (the preheader's length check), or the stored value's byte
-;; (`<=u 255`) or `i32` range test (byte xor/and/or is closed; `i32` maps replay the scalar loop on overflow and range
-;; check their scalars in the preheader).
-(def xa-air-opt-lv-slow-guard-p (c st fx)
+;; iteration: when `wr-ok` is true (`didx >= 0`), `sandbox != 2` and the stored container's `rt_w1d_vec_writable`
+;; probe (checked by the preheader, no call in between); always `index <u len(dst)` on the store index (the
+;; preheader's length check), or the stored value's byte (`<=u 255`) or `i32` range test (byte xor/and/or is closed;
+;; `i32` maps replay the scalar loop on overflow and range check their scalars in the preheader).
+(def xa-air-opt-lv-slow-guard-p (c st fx wr-ok)
   (let* ((sargs (xa-air-inst-args (cdr st))) (dst (nth 1 sargs))
          (ety (str (nth 1 (nth 0 sargs)))) (op (xa-air-opt-loop-def-op c fx))
          (ca (xa-air-opt-loop-def-args c fx)) (k (if (fx= (xa-list-len ca) 2) (xa-air-opt-loop-imm (nth 1 ca)) nil))
@@ -1138,8 +1141,8 @@
          (w (if (fx= (xa-list-len ca) 2) (nth 0 ca) nil)) (wa (xa-air-opt-loop-def-args w fx)))
     (cond
       ((null w) nil)
-      ((and (equal op "l.ne") (equal k 2)) (xa-air-opt-licm-sandbox-tc-p (xa-air-opt-loop-def-op w fx) wa))
-      ((and (equal op "l.ne") (equal k 0)) (xa-air-opt-lv-probe-of-p w dst fx))
+      ((and wr-ok (equal op "l.ne") (equal k 2)) (xa-air-opt-licm-sandbox-tc-p (xa-air-opt-loop-def-op w fx) wa))
+      ((and wr-ok (equal op "l.ne") (equal k 0)) (xa-air-opt-lv-probe-of-p w dst fx))
       ((equal op "l.ult")
        (and (equal w (nth 2 sargs)) (equal (xa-air-opt-loop-def-op (nth 1 ca) fx) "l.load")
             (equal (nth 1 (xa-air-opt-loop-def-args (nth 1 ca) fx)) dst)
@@ -2616,7 +2619,7 @@
                                    (let ((s6b (if closed (xa-air-opt-lv-try-f64-red fn fx lp iv) nil)))
                                      (if (not (null s6b))
                                        s6b
-                                       (let ((s7 (if (and closed (not no-map)) (xa-air-opt-lv-match-map lp iv fx) nil)))
+                                       (let ((s7 (if (not no-map) (xa-air-opt-lv-match-map lp iv fx) nil)))
                                          (cond
                                            ((not (null s7)) (xa-air-opt-lv-emit-map fn fx lp iv s7))
                                            (no-map nil)

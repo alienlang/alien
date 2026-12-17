@@ -3634,6 +3634,54 @@
                (cat "Wasm non-trampoline mutation probe MUST fail with thunk-body diagnostic, got: " diag) t)
           csk)))
 
+;; Negative variadic Wasm thunk-prologue forgery probe: compile `src` (`case_variadic.aln`) to stripped + named Wasm,
+;; verify unmodified pair passes `--audit-wasm-pair`, locate the unique `i32.const 0; i32.const 1024; call` sequence
+;; (`41 00 41 80 08 10`) in BOTH files, and verify forging either `rb=0 -> 4` or `n=1024 -> 1025` fails with the
+;; thunk-body diagnostic.
+(def- test-wasm-var-thunk-forgery-probe ((root str) (tmp str) (src str)) -> (pair bool i64) (!io !fs-ro !fs !exec !try)
+  (let* ((alien-bin (sh/path-join root "build/alien"))
+         (runner (sh/path-join root "build/alien-run"))
+         (lib-dir (sh/path-join root "lib"))
+         (script (sh/path-join root "examples/alien_os/embedded/build_embedded.aln"))
+         (we (sh/path-join tmp "vt_emb.wasm"))
+         (wn (sh/path-join tmp "vt_nam.wasm"))
+         (r1 (sh/exec-cmd (list alien-bin "--target" "wasm32-web" "--wasm-embedded"
+                                "--caps" "none" "--no-macro-cache" "-O1" "--lib-dir" lib-dir "--file" src "--out-obj" we) ""))
+         (r2 (sh/exec-cmd (list alien-bin "--target" "wasm32-web" "--wasm-min-pages" "1"
+                                "--wasm-no-eh" "--wasm-no-simd" "--wasm-no-tail-call" "--wasm-compact"
+                                "--caps" "none" "--no-macro-cache" "-O1" "--lib-dir" lib-dir "--file" src "--out-obj" wn) ""))
+         (r-ok (if (and (fx= (at r1 0) 0) (fx= (at r2 0) 0))
+                 (sh/exec-cmd (list runner "--lib-dir" lib-dir script "--audit-wasm-pair" we wn) "")
+                 (vec 1 "" "")))
+         (be (read-file we))
+         (bn (read-file wn))
+         (pat (s/hex-to-bytes "410041800810"))
+         (off (if (and (not (null be)) (not (null bn))) (string-find be pat 0) -1))
+         (off2 (if (fx>= off 0) (string-find be pat (fx+ off 1)) -1))
+         (ok-pos (and (fx= (at r-ok 0) 0) (fx>= off 8) (fx< off2 0)
+                      (fx< (fx+ off 6) (len bn)) (equal (sub bn off (fx+ off 6)) pat)))
+         (p-rb (s/hex-to-bytes "410441800810"))
+         (p-n (s/hex-to-bytes "410041810810"))
+         (we-rb (sh/path-join tmp "vt_emb_bad_rb.wasm"))
+         (wn-rb (sh/path-join tmp "vt_nam_bad_rb.wasm"))
+         (we-n (sh/path-join tmp "vt_emb_bad_n.wasm"))
+         (wn-n (sh/path-join tmp "vt_nam_bad_n.wasm"))
+         (w-ok (and ok-pos
+                    (sh/write-atomic we-rb (cat (sub be 0 off) p-rb (sub be (fx+ off 6) (len be))) 420)
+                    (sh/write-atomic wn-rb (cat (sub bn 0 off) p-rb (sub bn (fx+ off 6) (len bn))) 420)
+                    (sh/write-atomic we-n (cat (sub be 0 off) p-n (sub be (fx+ off 6) (len be))) 420)
+                    (sh/write-atomic wn-n (cat (sub bn 0 off) p-n (sub bn (fx+ off 6) (len bn))) 420)))
+         (r-rb (if w-ok (sh/exec-cmd (list runner "--lib-dir" lib-dir script "--audit-wasm-pair" we-rb wn-rb) "") (vec 0 "" "")))
+         (r-n (if w-ok (sh/exec-cmd (list runner "--lib-dir" lib-dir script "--audit-wasm-pair" we-n wn-n) "") (vec 0 "" "")))
+         (csk (propagate-skips (s/split-lines (at r-ok 1)) 0))
+         (drb (cat (at r-rb 1) (at r-rb 2)))
+         (dn (cat (at r-n 1) (at r-n 2))))
+    (cons (chk (and ok-pos w-ok (not (fx= (at r-rb 0) 0)) (not (fx= (at r-n 0) 0))
+                    (s/contains drb "wasm function-name/thunk-body audit failed")
+                    (s/contains dn "wasm function-name/thunk-body audit failed"))
+               (cat "Wasm variadic thunk forgery probe (rb=4, n=1025) MUST fail: off=" (str off) " drb=" drb " dn=" dn) t)
+          csk)))
+
 ;; Helper: build a synthetic T1-Enc metric line with explicit status & GCM-SIV counts for `check-t1-enc-metrics-core`.
 (def- mk-enc-line ((tst str) (gst str) (tas i64) (tao i64) (toc i64) (was i64) (wao i64) (woc i64)) -> str
   (cat "target=t1_enc run_rc=0 elf_delta=3000000 text_status=" tst " text_os_bytes=1600000 text_user_bytes=1900000"
@@ -3743,10 +3791,11 @@
                (r5 (if (and (car r4) w6 w7) (run-audit-probe-case runner lib-dir script f5 nil nil "linked-probe-case-variadic" (car r4)) (cons nil 0)))
                (r6 (if (car r5) (run-audit-probe-case runner lib-dir script f6 nil nil "linked-probe-case-mv3" (car r5)) (cons nil 0)))
                (r-nt (if (car r6) (test-wasm-nontrampoline-probe root tmp f7) (cons nil 0)))
-               (r-eb (if (car r-nt) (test-wasm-empty-body-probe root tmp) (cons nil 0)))
+               (r-vt (if (car r-nt) (test-wasm-var-thunk-forgery-probe root tmp f5) (cons nil 0)))
+               (r-eb (if (car r-vt) (test-wasm-empty-body-probe root tmp) (cons nil 0)))
                (r-nn (if (car r-eb) (test-json-no-node-probe root tmp) (cons nil 0)))
                (r-ae (if (car r-nn) (test-t1-enc-aead-gate-probe runner lib-dir script tmp) (cons nil 0))))
-          (cons (car r-ae) (fx+ (cdr r0) (fx+ (cdr r1) (fx+ (cdr r2) (fx+ (cdr r3) (fx+ (cdr r4) (fx+ (cdr r5) (fx+ (cdr r6) (fx+ (cdr r-nt) (fx+ (cdr r-eb) (fx+ (cdr r-nn) (cdr r-ae)))))))))))))))))
+          (cons (car r-ae) (fx+ (cdr r0) (fx+ (cdr r1) (fx+ (cdr r2) (fx+ (cdr r3) (fx+ (cdr r4) (fx+ (cdr r5) (fx+ (cdr r6) (fx+ (cdr r-nt) (fx+ (cdr r-vt) (fx+ (cdr r-eb) (fx+ (cdr r-nn) (cdr r-ae))))))))))))))))))
 
 ;; Run `build_embedded.aln` (default text mode) and verify linked native ELF and Wasm deltas, zero-crypto, and T1-Enc bounds.
 (def- test-linked-deltas ((root str)) -> (vec any) (!io !fs-ro !fs !exec !try)
