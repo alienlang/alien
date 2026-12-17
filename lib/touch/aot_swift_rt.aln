@@ -7,7 +7,7 @@
 ;;; 100% pure (--caps none), --strict-types, 0 !dyn.
 
 (module touch.aot_swift_rt
-  (export emit-swift-rt-core)
+  (export emit-swift-rt-core emit-swift-rt-core-for)
 
   ;; Emit Swift 6 header imports and namespaced AmStatus/AlienTrap types.
   (def- swift-rt-constants ((app-name str)) -> str
@@ -1313,8 +1313,8 @@ extension " app-name "Runtime {
 }
 "))
 
-  ;; Emit the complete Swift 6 core runtime section for app-name.
-  (def emit-swift-rt-core ((app-name str)) -> str
+  ;; Emit the Swift 6 core runtime section with optional flexResolve inclusion.
+  (def emit-swift-rt-core-for ((app-name str) (include-flex bool)) -> str
     (bytes-concat
      (list (swift-rt-constants app-name)
            (swift-rt-drainer app-name)
@@ -1327,4 +1327,8 @@ extension " app-name "Runtime {
            (swift-rt-mkvnode app-name)
            (swift-rt-turn-validators app-name)
            (swift-rt-validate-view app-name)
-           (swift-rt-flex app-name)))))
+           (if include-flex (swift-rt-flex app-name) "}\n"))))
+
+  ;; Emit the complete Swift 6 core runtime section for app-name.
+  (def emit-swift-rt-core ((app-name str)) -> str
+    (emit-swift-rt-core-for app-name t)))
