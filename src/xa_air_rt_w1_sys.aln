@@ -291,50 +291,25 @@
 ;; Part 4 of the xa-air-rt-w1s-hof-routines Alien-S routine bundle: 3 routines.
 (def- xa-air-rt-w1s-hof-routines-part-04 ()
   '(
-    (routine "rt_fbip_reverse" ((lst val))
-      val
-      ($x9 (c0 (val->i64 lst))
-        ($x12 (and (- c0 1) 7) (ret (nil)))
-        ($x16 (== (tc-load sandbox) 2) "rt_b_reverse" lst)
-        ($x9
-          (c1 (val->i64 (load val (i64->ptr c0) 15)))
-          ($x14 (== c1 7) lst)
-          ($x8
-            (ns (tc-load nursery-start)
-              ne
-              (tc-load nursery-end)
-              ab
-              (tc-load arena-base)
-              lo
-              (select (u<= ab ns) ns ab))
-            ($x16 (u>= lo ne) "rt_w1s_rev_copy" lst (nil))
-            ($x9 (lo1 (+ lo 1) span (- ne lo))
-              ($x16 (u>= (- c0 lo1) span) "rt_w1s_rev_copy" lst (nil))
-              (store ptr (i64->ptr c0) 15 (i64->ptr 7))
-              ($x9 (d1 (- c1 lo1))
-                ($x12 (and d1 7) (ret lst))
-                ($x16 (u>= d1 span) "rt_w1s_rev_copy" (i64->val c1) lst)
-                ($x9
-                  (c2 (val->i64 (load val (i64->ptr c1) 15)))
-                  (store ptr (i64->ptr c1) 15 (i64->ptr c0))
-                  ($x14 (== c2 7) (i64->val c1))
-                  ($x9 (d2 (- c2 lo1))
-                    ($x12 (and d2 7) (ret (i64->val c1)))
-                    ($x16 (u>= d2 span) "rt_w1s_rev_copy" (i64->val c2) (i64->val c1))
-                    (let ((c3 ptr (load ptr (i64->ptr c2) 15)))
-                      (store ptr (i64->ptr c2) 15 (i64->ptr c1))
-                      ($x14 (== (ptr->i64 c3) 7) (i64->val c2))
-                      (let ((cur ptr c3) (acc ptr (i64->ptr c2)))
-                        (while (== 1 1)
-                        ($x9 (da (- (ptr->i64 cur) lo1))
-                        ($x12 (and da 7) (ret (i64->val (ptr->i64 acc))))
-                        ($x16 (u>= da span) "rt_w1s_rev_copy" (i64->val (ptr->i64 cur)) (i64->val (ptr->i64 acc)))
-                        (let ((ca ptr (load ptr cur 15)))
-                        (store ptr cur 15 acc)
-                        ($x9 (db (- (ptr->i64 ca) lo1))
-                        ($x12 (and db 7) (ret (i64->val (ptr->i64 cur))))
-                        ($x16 (u>= db span) "rt_w1s_rev_copy" (i64->val (ptr->i64 ca)) (i64->val (ptr->i64 cur)))
-                        (let ((cb ptr (load ptr ca 15))) (store ptr ca 15 cur) ($x10 acc ca cur cb))))))))))))))))
+    (parse-s "rt_fbip_reverse" ((lst val)) (val) (attrs noguard)
+      "(routine \"rt_fbip_reverse\" ((lst val)) -> (val) (attrs noguard) ($x9 (c0 (val->i64 lst))
+      ($x12 (and (- c0 1) 7) (ret (nil))) ($x16 (== (tc-load sandbox) 2) \"rt_b_reverse\" lst) ($x9
+      (c1 (val->i64 (load val (i64->ptr c0) 15))) ($x14 (== c1 7) lst) ($x8
+      (ns (tc-load nursery-start) ne (tc-load nursery-end) ab (tc-load arena-base) lo (select (u<= ab ns) ns ab))
+      ($x16 (u>= lo ne) \"rt_w1s_rev_copy\" lst (nil)) ($x9 (lo1 (+ lo 1) span (- ne lo))
+      ($x16 (u>= (- c0 lo1) span) \"rt_w1s_rev_copy\" lst (nil)) (store ptr (i64->ptr c0) 15 (i64->ptr 7))
+      ($x9 (d1 (- c1 lo1)) ($x12 (and d1 7) (ret lst)) ($x16 (u>= d1 span) \"rt_w1s_rev_copy\" (i64->val c1) lst)
+      ($x9 (c2 (val->i64 (load val (i64->ptr c1) 15))) (store ptr (i64->ptr c1) 15 (i64->ptr c0))
+      ($x14 (== c2 7) (i64->val c1)) ($x9 (d2 (- c2 lo1)) ($x12 (and d2 7) (ret (i64->val c1)))
+      ($x16 (u>= d2 span) \"rt_w1s_rev_copy\" (i64->val c2) (i64->val c1)) (let ((c3 ptr (load ptr (i64->ptr c2) 15)))
+      (store ptr (i64->ptr c2) 15 (i64->ptr c1)) ($x14 (== (ptr->i64 c3) 7) (i64->val c2)) (let
+      ((cur ptr c3) (acc ptr (i64->ptr c2))) (while (== 1 1) ($x9 (da (- (ptr->i64 cur) lo1))
+      ($x12 (and da 7) (ret (i64->val (ptr->i64 acc))))
+      ($x16 (u>= da span) \"rt_w1s_rev_copy\" (i64->val (ptr->i64 cur)) (i64->val (ptr->i64 acc))) (let
+      ((ca ptr (load ptr cur 15))) (store ptr cur 15 acc) ($x9 (db (- (ptr->i64 ca) lo1))
+      ($x12 (and db 7) (ret (i64->val (ptr->i64 cur))))
+      ($x16 (u>= db span) \"rt_w1s_rev_copy\" (i64->val (ptr->i64 ca)) (i64->val (ptr->i64 cur)))
+      (let ((cb ptr (load ptr ca 15))) (store ptr ca 15 cur) ($x10 acc ca cur cb))))))))))))))))")
     (routine "rt_fbip_vec_set" ((v val) (idx val) (val_v val))
       val
       ($x16 (== (tc-load sandbox) 2) "rt_b_vec_set" v idx val_v)
@@ -788,29 +763,19 @@
       (let*
         ((p val (call "rt_w1s_str_from_cstr" path_cstr)) (src val (call "rt_b_read_file" p)))
         (tailcall "rt_parse_lisp" src)))
-    (routine "rt_cli_aln_manifest_val" ((path val))
-      ->
-      (val)
-      (let*
-        ((content val (call "rt_b_read_file" path)) ($x2 slen ($x6 (- (val->i64 content) 2) 8) pos 0) (acc val (nil)))
-        (while (< pos slen)
-          (let*
-            ((base i64 (+ (- (val->i64 content) 2) 16)) (bp ptr (i64->ptr base)) (eol i64 pos))
-            (while (and (< eol slen) (!= ($x5 bp eol) 10)) ($x23 eol 1))
-            ($x9 (ls pos le eol)
-              (set! pos (if (< eol slen) (+ eol 1) eol))
-              (while (< ls le) ($x9 (c ($x5 bp ls)) (if (or (== c 32) (== c 9) (== c 13)) ($x23 ls 1) (break))))
-              (while (> le ls) ($x9 (c ($x5 bp (- le 1))) (if (or (== c 32) (== c 9) (== c 13)) ($x24 le 1) (break))))
-              (if (and (< ls le) (!= ($x5 bp ls) 35))
-                (let*
-                  ((fname val (call "rt_w1s_str_slice_copy" content ls le)) (fsrc val (call "rt_b_read_file" fname))
-                    (forms val (call "rt_parse_lisp" fsrc)))
-                  (while (== (and (val->i64 forms) 7) 1)
-                    (let*
-                      ((pobj i64 (- (val->i64 forms) 1)) (hd val (load val (i64->ptr pobj) 8))
-                        (tl val (load val (i64->ptr pobj) 16)))
-                      ($x10 forms tl acc (call "rt_b_cons" hd acc)))))))))
-        (tailcall "rt_b_reverse" acc)))
+    (parse-s "rt_cli_aln_manifest_val" ((path val)) (val) nil
+      "(routine \"rt_cli_aln_manifest_val\" ((path val)) -> (val) (let*
+      ((content val (call \"rt_b_read_file\" path)) ($x2 slen ($x6 (- (val->i64 content) 2) 8) pos 0) (acc val (nil)))
+      (while (< pos slen) (let* ((base i64 (+ (- (val->i64 content) 2) 16)) (bp ptr (i64->ptr base)) (eol i64 pos))
+      (while (and (< eol slen) (!= ($x5 bp eol) 10)) ($x23 eol 1)) ($x9 (ls pos le eol)
+      (set! pos (if (< eol slen) (+ eol 1) eol))
+      (while (< ls le) ($x9 (c ($x5 bp ls)) (if (or (== c 32) (== c 9) (== c 13)) ($x23 ls 1) (break))))
+      (while (> le ls) ($x9 (c ($x5 bp (- le 1))) (if (or (== c 32) (== c 9) (== c 13)) ($x24 le 1) (break))))
+      (if (and (< ls le) (!= ($x5 bp ls) 35)) (let* ((fname val (call \"rt_w1s_str_slice_copy\" content ls le))
+      (fsrc val (call \"rt_b_read_file\" fname)) (forms val (call \"rt_parse_lisp\" fsrc))) (while
+      (== (and (val->i64 forms) 7) 1) (let*
+      ((pobj i64 (- (val->i64 forms) 1)) (hd val (load val (i64->ptr pobj) 8)) (tl val (load val (i64->ptr pobj) 16)))
+      ($x10 forms tl acc (call \"rt_b_cons\" hd acc))))))))) (tailcall \"rt_b_reverse\" acc)))")
     (routine "rt_cli_aln_manifest" ((path_cstr i64))
       ->
       (val)
@@ -983,30 +948,15 @@
 ;; Part 3 of the xa-air-rt-w1s-cli-routines Alien-S routine bundle: 1 routines.
 (def- xa-air-rt-w1s-cli-routines-part-03 ()
   '(
-    (routine "rt_cli_repl_readline" (($x7 fd line_buf in_buf st_ptr))
-      i64
-      (let
-        ((lp ptr (i64->ptr line_buf)) (ip ptr (i64->ptr in_buf)) (sp ptr (i64->ptr st_ptr)) ($x2 n 0 got 0))
-        (while (== 1 1)
-          ($x9
-            (pos (load i64 sp 0) end_i (load i64 sp 8) ch -1)
-            (if (< pos end_i)
-              (progn (set! ch ($x5 ip pos)) (store i64 sp 0 (+ pos 1)))
-              (while (== 1 1)
-                ($x9 (rc (sys read fd in_buf 65536))
-                  (if (== rc -4) (continue))
-                  (if (<= rc 0) (break))
-                  (store i64 sp 8 rc)
-                  (set! ch ($x5 ip 0))
-                  (store i64 sp 0 1)
-                  (break))))
-            (if (< ch 0) (if (== got 0) (ret -1) (break)))
-            (set! got 1)
-            (if (== ch 10) (break))
-            ($x11 (< n 65534) ($x4 lp n ch) (set! n (+ n 1)))))
-        ($x15 (and (> n 0) (== ($x5 lp (- n 1)) 13)) n (- n 1))
-        ($x4 lp n 0)
-        (ret n)))))
+    (parse-s "rt_cli_repl_readline" (($x7 fd line_buf in_buf st_ptr)) (i64) (attrs noguard)
+      "(routine \"rt_cli_repl_readline\" (($x7 fd line_buf in_buf st_ptr)) -> (i64) (attrs noguard) (let
+      ((lp ptr (i64->ptr line_buf)) (ip ptr (i64->ptr in_buf)) (sp ptr (i64->ptr st_ptr)) ($x2 n 0 got 0))
+      (while (== 1 1) ($x9 (pos (load i64 sp 0) end_i (load i64 sp 8) ch -1) (if (< pos end_i)
+      (progn (set! ch ($x5 ip pos)) (store i64 sp 0 (+ pos 1))) (while (== 1 1) ($x9 (rc (sys read fd in_buf 65536))
+      (if (== rc -4) (continue)) (if (<= rc 0) (break)) (store i64 sp 8 rc) (set! ch ($x5 ip 0)) (store i64 sp 0 1)
+      (break)))) (if (< ch 0) (if (== got 0) (ret -1) (break))) (set! got 1) (if (== ch 10) (break))
+      ($x11 (< n 65534) ($x4 lp n ch) (set! n (+ n 1))))) ($x15 (and (> n 0) (== ($x5 lp (- n 1)) 13)) n (- n 1))
+      ($x4 lp n 0) (ret n)))")))
 
 ;; Part 4 of the xa-air-rt-w1s-cli-routines Alien-S routine bundle: 1 routines.
 (def- xa-air-rt-w1s-cli-routines-part-04 ()
@@ -1120,73 +1070,34 @@
 (def- xa-air-rt-w1s-cli-routines-part-05 ()
   '(
     (routine "rt_cli_no_comp_daemon" () -> () (call-void "rt_fatal_str" (data "rt_d_w1s_bad_call")) (ret))
-    (routine "rt_cli_run_comp_daemon" ()
-      ->
-      ()
-      (let*
-        ((etab i64 (sym-addr "xa_exports_table"))
-          (pfx_clo val (call "rt_find_export" etab (+ (- (val->i64 (data "rt_d_w1s_dmn_pfx")) 2) 16)))
-          (comp_clo val (call "rt_find_export" etab (+ (- (val->i64 (data "rt_d_w1s_dmn_comp")) 2) 16))))
-        ($x11
-          (or (== (val->i64 pfx_clo) 0) (== (val->i64 comp_clo) 0))
-          (call-void "rt_fatal_str" (data "rt_d_w1s_bad_call"))
-          (ret))
-        (let
-          ((pfx val (call "rt_apply_list" pfx_clo (nil))))
-          (call-void "rt_w1s_helper_reap" 100)
-          (while (== 1 1)
-            (let ((line val (call "rt_b_read_line")))
-              (call-void "rt_w1s_helper_reap" 0)
-              (if (== (val->i64 line) 7) (break))
-              ($x8
-                (lobj (- (val->i64 line) 2) slen (load i64 (i64->ptr lobj) 8))
-                (if (<= slen 0) (continue))
-                (let*
-                  ((lp ptr (i64->ptr (+ lobj 16))) (b0 i64 ($x5 lp 0)))
-                  (if (== b0 113) (break))
-                  ($x9 (is_man (if (== b0 109) 1 0) p1 0)
-                    (while (< p1 slen) ($x9 (c ($x5 lp p1)) (if (or (== c 9) (== c 32)) (break)) ($x23 p1 1)))
-                    (if (>= p1 slen) (continue))
-                    ($x9 (p2 (+ p1 1))
-                      (while (< p2 slen) ($x9 (c ($x5 lp p2)) (if (or (== c 9) (== c 32)) (break)) ($x23 p2 1)))
-                      (if (>= p2 slen) (continue))
-                      (let*
-                        ((src_path val (call "rt_b_substring" line (fix-word (shl (+ p1 1) 3)) (fix-word (shl p2 3))))
-                        (out_path val
-                        (call "rt_b_substring" line (fix-word (shl (+ p2 1) 3)) (fix-word (shl slen 3))))
-                        (forms val
-                        ($x12 is_man
-                        (call "rt_cli_aln_manifest_val" src_path)
-                        (call "rt_parse_lisp" (call "rt_b_read_file" src_path))))
-                        (a1 val (call "rt_b_cons" pfx (nil)))
-                        (a2 val (call "rt_b_cons" forms a1))
-                        (packed val (call "rt_apply_list" comp_clo a2))
-                        (_w val (call "rt_b_write_elf_raw" out_path packed)))
-                        (call-void "rt_write_cstr" 1 (data "rt_d_w1s_ok_pfx"))
-                        (call-void "rt_write_cstr" 1 out_path)
-                        (call-void "rt_write_cstr" 1 (data "rt_d_nl"))))))))))))
-    (routine "rt_w1s_hex_decode_chunk" ((hp ptr) (nbytes i64) (dp ptr))
-      i64
-      (let ((i i64 0))
-        (while (< i nbytes)
-          ($x8
-            (j (shl i 1)
-              c0
-              ($x5 hp j)
-              c1
-              ($x5 hp (+ j 1))
-              l0
-              (or c0 32)
-              l1
-              (or c1 32)
-              h0
-              (if (and (>= c0 48) (<= c0 57)) (- c0 48) (if (and (>= l0 97) (<= l0 102)) (- l0 87) -1))
-              h1
-              (if (and (>= c1 48) (<= c1 57)) (- c1 48) (if (and (>= l1 97) (<= l1 102)) (- l1 87) -1)))
-            (if (or (< h0 0) (< h1 0)) (ret 0))
-            ($x4 dp i ($x28 h0 4 h1))
-            (set! i (+ i 1))))
-        (ret 1)))
+    (parse-s "rt_cli_run_comp_daemon" nil nil nil
+      "(routine \"rt_cli_run_comp_daemon\" () -> () (let* ((etab i64 (sym-addr \"xa_exports_table\"))
+      (pfx_clo val (call \"rt_find_export\" etab (+ (- (val->i64 (data \"rt_d_w1s_dmn_pfx\")) 2) 16)))
+      (comp_clo val (call \"rt_find_export\" etab (+ (- (val->i64 (data \"rt_d_w1s_dmn_comp\")) 2) 16)))) ($x11
+      (or (== (val->i64 pfx_clo) 0) (== (val->i64 comp_clo) 0))
+      (call-void \"rt_fatal_str\" (data \"rt_d_w1s_bad_call\")) (ret)) (let
+      ((pfx val (call \"rt_apply_list\" pfx_clo (nil)))) (call-void \"rt_w1s_helper_reap\" 100) (while (== 1 1)
+      (let ((line val (call \"rt_b_read_line\"))) (call-void \"rt_w1s_helper_reap\" 0)
+      (if (== (val->i64 line) 7) (break)) ($x8 (lobj (- (val->i64 line) 2) slen (load i64 (i64->ptr lobj) 8))
+      (if (<= slen 0) (continue)) (let* ((lp ptr (i64->ptr (+ lobj 16))) (b0 i64 ($x5 lp 0))) (if (== b0 113) (break))
+      ($x9 (is_man (if (== b0 109) 1 0) p1 0)
+      (while (< p1 slen) ($x9 (c ($x5 lp p1)) (if (or (== c 9) (== c 32)) (break)) ($x23 p1 1)))
+      (if (>= p1 slen) (continue)) ($x9 (p2 (+ p1 1))
+      (while (< p2 slen) ($x9 (c ($x5 lp p2)) (if (or (== c 9) (== c 32)) (break)) ($x23 p2 1)))
+      (if (>= p2 slen) (continue)) (let*
+      ((src_path val (call \"rt_b_substring\" line (fix-word (shl (+ p1 1) 3)) (fix-word (shl p2 3))))
+      (out_path val (call \"rt_b_substring\" line (fix-word (shl (+ p2 1) 3)) (fix-word (shl slen 3)))) (forms val
+      ($x12 is_man (call \"rt_cli_aln_manifest_val\" src_path)
+      (call \"rt_parse_lisp\" (call \"rt_b_read_file\" src_path)))) (a1 val (call \"rt_b_cons\" pfx (nil)))
+      (a2 val (call \"rt_b_cons\" forms a1)) (packed val (call \"rt_apply_list\" comp_clo a2))
+      (_w val (call \"rt_b_write_elf_raw\" out_path packed))) (call-void \"rt_write_cstr\" 1 (data \"rt_d_w1s_ok_pfx\"))
+      (call-void \"rt_write_cstr\" 1 out_path) (call-void \"rt_write_cstr\" 1 (data \"rt_d_nl\"))))))))))))")
+    (parse-s "rt_w1s_hex_decode_chunk" ((hp ptr) (nbytes i64) (dp ptr)) (i64) (attrs noguard)
+      "(routine \"rt_w1s_hex_decode_chunk\" ((hp ptr) (nbytes i64) (dp ptr)) -> (i64) (attrs noguard) (let ((i i64 0))
+      (while (< i nbytes) ($x8 (j (shl i 1) c0 ($x5 hp j) c1 ($x5 hp (+ j 1)) l0 (or c0 32) l1 (or c1 32)
+      h0 (if (and (>= c0 48) (<= c0 57)) (- c0 48) (if (and (>= l0 97) (<= l0 102)) (- l0 87) -1))
+      h1 (if (and (>= c1 48) (<= c1 57)) (- c1 48) (if (and (>= l1 97) (<= l1 102)) (- l1 87) -1)))
+      (if (or (< h0 0) (< h1 0)) (ret 0)) ($x4 dp i ($x28 h0 4 h1)) (set! i (+ i 1)))) (ret 1)))")
     (routine "rt_cli_write_elf_hex" ((path val) (hex_str val))
       ->
       ()
@@ -1755,7 +1666,7 @@
           (xa-air-rt-w1s-proc-routines)
           (xa-air-rt-w1s-lisp-io-routines)
           (xa-air-rt-w1s-cli-routines)
-          (xa-air-rt-w1s-nursery-routines)))
+          (xa-air-rt-w1n-expand-list (xa-air-rt-w1s-nursery-routines) nil (xa-air-rt-w1n-stmpl) nil)))
 
 ;; Lazy Wave 1 System routines keeping compacted HOF, GC arena, OS I/O, Unix, proc, and CLI bodies unexpanded until reachable.
 (def xa-air-rt-w1s-routines-lazy ()
@@ -1765,6 +1676,6 @@
           (xa-air-rt-w1s-entropy-routines)
           (xa-air-rt-w1s-unix-routines-lazy)
           (xa-air-rt-w1n-lazy-list (xa-air-rt-w1s-proc-raw) 'w2p nil nil)
-          (xa-air-rt-w1s-lisp-io-routines)
+          (xa-air-rt-w1s-lisp-io-routines-lazy)
           (xa-air-rt-w1n-lazy-list (xa-air-rt-w1s-cli-raw) 'w2p nil nil)
-          (xa-air-rt-w1s-nursery-routines)))
+          (xa-air-rt-w1n-lazy-list (xa-air-rt-w1s-nursery-routines) 'w2p nil nil)))

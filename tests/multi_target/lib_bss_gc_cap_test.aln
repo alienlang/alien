@@ -522,14 +522,17 @@
         nil))
     nil))
 
-;; Locate `(routine name ...)` in a list of production Alien-S routine forms.
-(def- find-routine ((rs any) (name str)) -> any
-  (cond
-    ((not (pairp rs)) nil)
-    ((and (pairp (car rs)) (eq (car (car rs)) 'routine) (pairp (cdr (car rs)))
-          (equal (car (cdr (car rs))) name))
-     (car rs))
-    (t (find-routine (cdr rs) name))))
+;; Locate `(routine name ...)` or `(parse-s name ...)` in a list of production Alien-S routine forms.
+(def- find-routine ((rs any) (name str)) -> any !try
+  (if (not (pairp rs))
+    nil
+    (let ((f (car rs)))
+      (cond
+        ((and (pairp f) (eq (car f) 'routine) (pairp (cdr f)) (equal (car (cdr f)) name)) f)
+        ((and (pairp f) (eq (car f) 'parse-s) (pairp (cdr f)) (equal (car (cdr f)) name)
+              (pairp (cdr (cdr (cdr (cdr (cdr f)))))) (stringp (nth 5 f)))
+         (car (parse-lisp (nth 5 f))))
+        (t (find-routine (cdr rs) name))))))
 
 ;; Unsigned less-than over non-negative signed-i64-representable inputs (< 2^60).
 (def- nonneg-lt ((a i64) (b i64)) -> bool (< a b))

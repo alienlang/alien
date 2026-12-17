@@ -506,27 +506,17 @@
         (apple (if (< tid 0) (xadd i64 (i64->ptr (sym-addr "rt_lib_thr_live")) 0 -1)) (ret))
         (android (if (< tid 0) (xadd i64 (i64->ptr (sym-addr "rt_lib_thr_live")) 0 -1)) (ret))
         (portable (ret))))
-    (routine "rt_w2p_tid_dead_p" ((tid i64))
-      i64
-      ($x13 tid (ret 0))
-      (impl (static (progn)) (linux (ret (call "rt_pal_thread_tryjoin" tid))))
-      (let
-        ((pbuf ptr (alloca 64)) (pfx ptr (i64->ptr (val->i64 (data "rt_d_w2p_proc_task")))))
-        (memcpy pbuf pfx 16)
-        (let
-          ((tmp ptr (alloca 32)) ($x2 u tid len_d 0))
-          (while (> u 0) ($x4 tmp len_d (+ (urem u 10) 48)) (set! u (udiv u 10)) ($x23 len_d 1))
-          (let ((i i64 0))
-            (while (< i len_d) (store i8 pbuf (+ 16 i) (load i8 tmp (- (- len_d 1) i))) (set! i (+ i 1))))
-          ($x4 pbuf (+ 16 len_d) 0)
-          ($x9
-            (fd (sys openat -100 (ptr->i64 pbuf) 0 0))
-            (if (>= fd 0) (progn (sys-void close fd) (ret 0)))
-            (if (== fd -2)
-              ($x9
-                (dfd (sys openat -100 (val->i64 (data "rt_d_w2p_proc_task")) 0 0))
-                ($x11 (>= dfd 0) (sys-void close dfd) (ret 1))))
-            (ret 0)))))))
+    (parse-s "rt_w2p_tid_dead_p" ((tid i64)) (i64) (attrs noguard)
+      "(routine \"rt_w2p_tid_dead_p\" ((tid i64)) -> (i64) (attrs noguard) ($x13 tid (ret 0))
+      (impl (static (progn)) (linux (ret (call \"rt_pal_thread_tryjoin\" tid)))) (let
+      ((pbuf ptr (alloca 64)) (pfx ptr (i64->ptr (val->i64 (data \"rt_d_w2p_proc_task\"))))) (memcpy pbuf pfx 16)
+      (let ((tmp ptr (alloca 32)) ($x2 u tid len_d 0))
+      (while (> u 0) ($x4 tmp len_d (+ (urem u 10) 48)) (set! u (udiv u 10)) ($x23 len_d 1))
+      (let ((i i64 0)) (while (< i len_d) (store i8 pbuf (+ 16 i) (load i8 tmp (- (- len_d 1) i))) (set! i (+ i 1))))
+      ($x4 pbuf (+ 16 len_d) 0) ($x9 (fd (sys openat -100 (ptr->i64 pbuf) 0 0))
+      (if (>= fd 0) (progn (sys-void close fd) (ret 0))) (if (== fd -2) ($x9
+      (dfd (sys openat -100 (val->i64 (data \"rt_d_w2p_proc_task\")) 0 0))
+      ($x11 (>= dfd 0) (sys-void close dfd) (ret 1)))) (ret 0)))))")))
 
 ;; Compact Wave 2 parallel lock, channel, and codec routines (part 6).
 (def- xa-air-rt-w2p-lock-g-6 ()
@@ -712,60 +702,30 @@
               (set! i (+ i 1)))
             (ret c)))
         (ret 0)))
-    (routine "rt_w2p_msg_free" ((msg i64))
-      ->
-      nil
-      (attrs noguard)
-      (if (== msg 0) (ret))
-      (let*
-        ((mp ptr (i64->ptr msg)) ($x2 fl (load i64 mp 16) ab (load i64 mp 8)))
-        ($x12 (and fl 3746994889972252672)
-          (progn
-            (if (!= (and (shr fl 58) 1) 0)
-              (call-void "rt_w2p_xf_release_refs" (+ (+ msg 48) (load i64 mp 32)) (load i64 mp 40)))
-            (if
-              (and (== (and (shr fl 62) 1) 0) (!= (and (shr fl 60) 1) 0))
-              (let ((plen i64 (and fl 4294967295)))
-                (if (> plen 0) (call "rt_w2p_msg_free_sbins" (+ msg 24) (+ (+ msg 24) plen) 0))))
-            ($x12 (and (shr fl 61) 1)
-              ($x9
-                (tok (and (shr fl 32) 2097151) gen 0 idx 0)
-                (xadd i64 (i64->ptr (sym-addr "rt_remote_pend")) 0 (- 0 ab))
-                ($x10 gen (shr tok 8) idx (and tok 255))
-                (let
-                  ((slot_p ptr (i64->ptr (+ (sym-addr "rt_conn_pend") (shl idx 3)))))
-                  (while (== 1 1)
-                    ($x8
-                      (cur (load-acq i64 slot_p 0) cgen (and (shr cur 48) 8191) cnt (and cur 1099511627775))
-                      (if (or (!= cgen gen) (u< cnt ab)) (break))
-                      (let-mv ((old i64) (ok b1)) (cas i64 slot_p 0 cur (- cur ab)) (if ok (break))))))))))
-        ($x16 (== ab 1) "rt_w2p_poa_unref" (load i64 mp 0))
-        (if (== ab 256)
-          ($x9
-            (sc (load-acq i64 (i64->ptr (sym-addr "rt_pool_l0_scratch")) 0))
-            ($x12 sc
-              (let*
-                ((slk i64 (+ sc 2128)) (slkp ptr (i64->ptr slk)) (shd_a ptr (i64->ptr (+ sc 2136))))
-                ($x12 (xchg i64 slkp 0 1) (call-void "rt_spin_lock" slk))
-                (store i64 mp 0 (load i64 shd_a 0))
-                (store i64 shd_a 0 msg)
-                (store-rel i64 slkp 0 0)
-                (ret)))))
-        (if (== ab (if (== (arch-id) 1) 16384 4096))
-          (let*
-            ((lk i64 (sym-addr "rt_msg_slab_lock")) (lkp ptr (i64->ptr lk))
-              (hd_a ptr (i64->ptr (sym-addr "rt_msg_slab_head")))
-              (cnt_a ptr (i64->ptr (sym-addr "rt_msg_slab_cnt"))))
-            ($x12 (xchg i64 lkp 0 1) (call-void "rt_spin_lock" lk))
-            ($x9 (cnt (load i64 cnt_a 0))
-              ($x11 (< cnt (if (== (arch-id) 1) 64 256))
-                (store i64 mp 0 (load i64 hd_a 0))
-                (store i64 hd_a 0 msg)
-                (store i64 cnt_a 0 (+ cnt 1))
-                (store-rel i64 lkp 0 0)
-                (ret)))
-            (store-rel i64 lkp 0 0)))
-        (tailcall "rt_w2p_xf_blk_release" msg ab)))))
+    (parse-s "rt_w2p_msg_free" ((msg i64)) nil (attrs noguard)
+      "(routine \"rt_w2p_msg_free\" ((msg i64)) -> () (attrs noguard) (if (== msg 0) (ret)) (let*
+      ((mp ptr (i64->ptr msg)) ($x2 fl (load i64 mp 16) ab (load i64 mp 8))) ($x12 (and fl 3746994889972252672)
+      (progn (if (!= (and (shr fl 58) 1) 0)
+      (call-void \"rt_w2p_xf_release_refs\" (+ (+ msg 48) (load i64 mp 32)) (load i64 mp 40))) (if
+      (and (== (and (shr fl 62) 1) 0) (!= (and (shr fl 60) 1) 0)) (let ((plen i64 (and fl 4294967295)))
+      (if (> plen 0) (call \"rt_w2p_msg_free_sbins\" (+ msg 24) (+ (+ msg 24) plen) 0)))) ($x12 (and (shr fl 61) 1)
+      ($x9 (tok (and (shr fl 32) 2097151) gen 0 idx 0) (xadd i64 (i64->ptr (sym-addr \"rt_remote_pend\")) 0 (- 0 ab))
+      ($x10 gen (shr tok 8) idx (and tok 255)) (let
+      ((slot_p ptr (i64->ptr (+ (sym-addr \"rt_conn_pend\") (shl idx 3))))) (while (== 1 1) ($x8
+      (cur (load-acq i64 slot_p 0) cgen (and (shr cur 48) 8191) cnt (and cur 1099511627775))
+      (if (or (!= cgen gen) (u< cnt ab)) (break))
+      (let-mv ((old i64) (ok b1)) (cas i64 slot_p 0 cur (- cur ab)) (if ok (break))))))))))
+      ($x16 (== ab 1) \"rt_w2p_poa_unref\" (load i64 mp 0)) (if (== ab 256) ($x9
+      (sc (load-acq i64 (i64->ptr (sym-addr \"rt_pool_l0_scratch\")) 0)) ($x12 sc (let*
+      ((slk i64 (+ sc 2128)) (slkp ptr (i64->ptr slk)) (shd_a ptr (i64->ptr (+ sc 2136))))
+      ($x12 (xchg i64 slkp 0 1) (call-void \"rt_spin_lock\" slk)) (store i64 mp 0 (load i64 shd_a 0))
+      (store i64 shd_a 0 msg) (store-rel i64 slkp 0 0) (ret))))) (if (== ab (if (== (arch-id) 1) 16384 4096))
+      (let* ((lk i64 (sym-addr \"rt_msg_slab_lock\")) (lkp ptr (i64->ptr lk))
+      (hd_a ptr (i64->ptr (sym-addr \"rt_msg_slab_head\"))) (cnt_a ptr (i64->ptr (sym-addr \"rt_msg_slab_cnt\"))))
+      ($x12 (xchg i64 lkp 0 1) (call-void \"rt_spin_lock\" lk)) ($x9 (cnt (load i64 cnt_a 0)) ($x11
+      (< cnt (if (== (arch-id) 1) 64 256)) (store i64 mp 0 (load i64 hd_a 0)) (store i64 hd_a 0 msg)
+      (store i64 cnt_a 0 (+ cnt 1)) (store-rel i64 lkp 0 0) (ret))) (store-rel i64 lkp 0 0)))
+      (tailcall \"rt_w2p_xf_blk_release\" msg ab)))")))
 
 ;; Compact Wave 2 parallel lock, channel, and codec routines (part 8).
 (def- xa-air-rt-w2p-lock-g-8 ()
@@ -1767,28 +1727,14 @@
 ;; Compact Wave 2 parallel lock, channel, and codec routines (part 15).
 (def- xa-air-rt-w2p-lock-g-15 ()
   '(
-    (routine "rt_wire_decode" ((msg i64))
-      ->
-      (val i64)
-      (let*
-        ((mp ptr (i64->ptr msg))
-          ($x2 fl (load i64 mp 16)
-            is_rem
-            (and (shr fl 62) 1)
-            plen
-            (and fl 4294967295)
-            beg
-            (+ msg 24)
-            end
-            (+ beg plen)
-            cst
-            (ptr->i64 (alloca 32))))
-        (if (and (== is_rem 0) (!= (and fl (shl 1 60)) 0)) (call-void "rt_w2p_hold_gc_pressure"))
-        (let ((cp ptr (i64->ptr cst))) ($x3 cp 0 beg 8 end 16 1 24 is_rem))
-        (let*
-          ((v val (call "rt_w2p_dec_val" cst 0)) (cp2 ptr (i64->ptr cst)) (ok i64 (load i64 cp2 16)))
-          (if (and (!= ok 0) (!= is_rem 0) (!= (load i64 cp2 0) (load i64 cp2 8))) (set! ok 0))
-          (ret (if (!= ok 0) v (nil)) ok))))
+    (parse-s "rt_wire_decode" ((msg i64)) (val i64) nil
+      "(routine \"rt_wire_decode\" ((msg i64)) -> (val i64) (let* ((mp ptr (i64->ptr msg)) ($x2 fl (load i64 mp 16)
+      is_rem (and (shr fl 62) 1) plen (and fl 4294967295) beg (+ msg 24) end (+ beg plen) cst (ptr->i64 (alloca 32))))
+      (if (and (== is_rem 0) (!= (and fl (shl 1 60)) 0)) (call-void \"rt_w2p_hold_gc_pressure\"))
+      (let ((cp ptr (i64->ptr cst))) ($x3 cp 0 beg 8 end 16 1 24 is_rem)) (let*
+      ((v val (call \"rt_w2p_dec_val\" cst 0)) (cp2 ptr (i64->ptr cst)) (ok i64 (load i64 cp2 16)))
+      (if (and (!= ok 0) (!= is_rem 0) (!= (load i64 cp2 0) (load i64 cp2 8))) (set! ok 0))
+      (ret (if (!= ok 0) v (nil)) ok))))")
     (routine "rt_xheap_copy" ((v val))
       ->
       (val)
