@@ -946,7 +946,11 @@
       ((os-fs-store-quarantined-p st) (cons (os-fs-err-clean st "ERR_STATE: store quarantined") nil))
       ((fsstore-repair-pending st) (cons (os-fs-err-clean st "ERR_STATE: repair_pending blocks writes") nil))
       ((not (fsstore-promoted-rw st)) (cons (os-fs-err-clean st "ERR_RO: store not promoted read-write") nil))
-      ((not (os-fs-pub-counters-ok-p-fast (superblock-sb-seq (fsstore-sb st)) (fsstore-next-seq st) (fx+ (len blob-recs) (len meta-recs)) new-nsid new-spaces (fsstore-spaces st)))
+      ((not (let* ((d-sid (if (and (not (null meta-recs)) (null (cdr meta-recs))) (logrecord-space-id (car meta-recs)) 0))
+                   (d-wc (if (fx> d-sid 0) (get-or (fsstore-wire-cache st) d-sid nil) nil))
+                   (d-sp (if (and (not (null d-wc)) (fx>= (len d-wc) 6)) (get-or new-spaces d-sid nil) nil))
+                   (d-oids (if (and (not (null d-wc)) (not (null d-sp)) (fx>= (len d-wc) 6) (eq (at d-wc 0) (spacestate-entries d-sp)) (eq (at d-wc 4) (spacestate-policy-floors d-sp))) (at d-wc 5) nil)))
+              (os-fs-pub-counters-ok-p-delta (superblock-sb-seq (fsstore-sb st)) (fsstore-next-seq st) (fx+ (len blob-recs) (len meta-recs)) new-nsid new-spaces (fsstore-spaces st) d-sid d-oids)))
        (cons (os-fs-err-clean st "ERR_LIMIT: persisted 52-bit counter ceiling exhausted") nil))
       (t
        (let* ((rwc (os-fs-check-live-pub-budgets-fast new-spaces (fsstore-spaces st) (fsstore-wire-cache st) (fsstore-wiped-spaces st) (fsstore-tier st)))

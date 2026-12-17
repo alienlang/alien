@@ -236,13 +236,17 @@
           ((null (cdr runs)) (car runs))
           (t (sort-i64-runs (merge-i64-runs runs nil)))))
 
-  ;; Index InitSvc list by dom_id into a !map in O(V).
+  ;; Index InitSvc list by dom_id into a !map in O(V) (first-wins, matching init-svc-of).
   (def- build-svc-map ((svcs (list InitSvc)) (m (!map i64 InitSvc))) -> (map i64 InitSvc)
-    (if (null svcs) m (build-svc-map (cdr svcs) (put m (initsvc-dom-id (car svcs)) (car svcs)))))
+    (if (null svcs) m
+      (let* ((sv (car svcs)) (d (initsvc-dom-id sv)))
+        (build-svc-map (cdr svcs) (if (has m d) m (put m d sv))))))
 
-  ;; Index SvcRt list by dom_id into a !map in O(V).
+  ;; Index SvcRt list by dom_id into a !map in O(V) (first-wins, matching rt-find and rt-put).
   (def- build-rt-map ((rts (list SvcRt)) (m (!map i64 SvcRt))) -> (map i64 SvcRt)
-    (if (null rts) m (build-rt-map (cdr rts) (put m (svcrt-dom-id (car rts)) (car rts)))))
+    (if (null rts) m
+      (let* ((rt (car rts)) (d (svcrt-dom-id rt)))
+        (build-rt-map (cdr rts) (if (has m d) m (put m d rt))))))
 
   ;; Rebuild SvcRt list in original order from updated map rm in O(V).
   (def- rebuild-rts ((rts (list SvcRt)) (rm (map i64 SvcRt)) (acc (list SvcRt))) -> (list SvcRt)
