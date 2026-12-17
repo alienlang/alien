@@ -7,14 +7,14 @@
 ;;; ============================================================================
 
 ;; Read-only presence check for `r` in copy alist to avoid allocating when absent.
-(def xa-be-a64-peep-al-has-copy-p ((r i64) (al xa-be-a64-reg-pair-list)) -> bool
+(def- xa-be-a64-peep-al-has-copy-p ((r i64) (al xa-be-a64-reg-pair-list)) -> bool
   (cond
     ((null al) nil)
     ((or (fx= (car (car al)) r) (fx= (cdr (car al)) r)) t)
     (t (xa-be-a64-peep-al-has-copy-p r (cdr al)))))
 
 ;; Remove all register-copy entries mentioning `r`, relinking any remaining peers `(p2 . r)` to the first peer `p1`.
-(def xa-be-a64-peep-al-del-copy-loop ((r i64) (al xa-be-a64-reg-pair-list) (peer i64) (acc xa-be-a64-reg-pair-list)) -> xa-be-a64-reg-pair-list
+(def- xa-be-a64-peep-al-del-copy-loop ((r i64) (al xa-be-a64-reg-pair-list) (peer i64) (acc xa-be-a64-reg-pair-list)) -> xa-be-a64-reg-pair-list
   (if (null al)
     acc
     (let ((p (car al)))
@@ -34,7 +34,7 @@
     (xa-be-a64-peep-al-del-copy-loop r al -1 acc)))
 
 ;; Read-only presence check for `r` in CSE alist (including 2-reg `orr-r` entries) to avoid allocating when absent.
-(def xa-be-a64-peep-al-has-and-p ((r i64) al) -> bool
+(def- xa-be-a64-peep-al-has-and-p ((r i64) al) -> bool
   (cond
     ((null al) nil)
     ((let ((p (car al)))
@@ -44,7 +44,7 @@
     (t (xa-be-a64-peep-al-has-and-p r (cdr al)))))
 
 ;; Tail-recursive filter removing CSE entries mentioning `r` (including 2-reg `orr-r` entries).
-(def xa-be-a64-peep-al-del-and-loop ((r i64) al acc)
+(def- xa-be-a64-peep-al-del-and-loop ((r i64) al acc)
   (if (null al)
     acc
     (let ((p (car al)))
@@ -60,14 +60,14 @@
     (xa-be-a64-peep-al-del-and-loop r al acc)))
 
 ;; Read-only presence check for register `r` in slot cache alist.
-(def xa-be-a64-peep-al-has-slot-reg-p ((r i64) (al xa-be-a64-reg-pair-list)) -> bool
+(def- xa-be-a64-peep-al-has-slot-reg-p ((r i64) (al xa-be-a64-reg-pair-list)) -> bool
   (cond
     ((null al) nil)
     ((fx= (cdr (car al)) r) t)
     (t (xa-be-a64-peep-al-has-slot-reg-p r (cdr al)))))
 
 ;; Tail-recursive filter removing slot-cache entries holding register `r`.
-(def xa-be-a64-peep-al-del-slot-reg-loop ((r i64) (al xa-be-a64-reg-pair-list) (acc xa-be-a64-reg-pair-list)) -> xa-be-a64-reg-pair-list
+(def- xa-be-a64-peep-al-del-slot-reg-loop ((r i64) (al xa-be-a64-reg-pair-list) (acc xa-be-a64-reg-pair-list)) -> xa-be-a64-reg-pair-list
   (if (null al)
     acc
     (let ((p (car al)))
@@ -183,7 +183,7 @@
         (t (xa-be-a64-peep-build-jmp-map-ex r1 jmp-m cond-m has-ft))))))
 
 ;; Follow a local jump-threading chain up to `fuel` hops, stopping on cycles or non-threaded targets.
-(def xa-be-a64-peep-resolve-jmp (lbl jmp-m fuel)
+(def- xa-be-a64-peep-resolve-jmp (lbl jmp-m fuel)
   (if (fx<= fuel 0)
     lbl
     (let ((nxt (get jmp-m lbl)))
@@ -261,7 +261,7 @@
       ir-list)))
 
 ;; Remove unreferenced local `(lbl L)` definitions so adjacent instructions across fallthrough boundaries fuse.
-(def xa-be-a64-peep-strip-unref-lbls-loop (xs ref-m acc)
+(def- xa-be-a64-peep-strip-unref-lbls-loop (xs ref-m acc)
   (if (null xs)
     (reverse acc)
     (let ((ins (car xs)))
@@ -272,7 +272,7 @@
         (xa-be-a64-peep-strip-unref-lbls-loop (cdr xs) ref-m (cons ins acc))))))
 
 ;; Check whether `xs` contains any unreferenced local `(lbl L)` entry.
-(def xa-be-a64-peep-has-unref-lbl-p (xs ref-m)
+(def- xa-be-a64-peep-has-unref-lbl-p (xs ref-m)
   (cond
     ((or (null xs) (null ref-m)) nil)
     ((and (eq (car (car xs)) 'lbl)
@@ -409,7 +409,7 @@
 
 ;; Return true when a straight-line label body reaches single-GPR `ret` (`str-x 31 28 224` + epilogue + `ret`)
 ;; without reading any caller-saved GPR `x1..x17`.
-(def xa-be-a64-peep-ret1-body-p (xs seen-clr fuel)
+(def- xa-be-a64-peep-ret1-body-p (xs seen-clr fuel)
   (cond
     ((or (null xs) (fx<= fuel 0)) nil)
     (t
@@ -780,7 +780,7 @@
         nil))))
 
 ;; True when `ins` unconditionally overwrites scalar FP register `d` without reading it.
-(def xa-be-a64-peep-kills-fpr-p (ins d)
+(def- xa-be-a64-peep-kills-fpr-p (ins d)
   (let ((op (car ins)))
     (case op
       ((fmov-di fmov-dx fmov-sx scvtf-dx ldr-d ldur-d ldr-s ldur-s) (equal (nth 1 ins) d))
@@ -864,14 +864,14 @@
     (else nil)))
 
 ;; Map unshifted 2-reg compare/test op + shift kind (`lsl`/`lsr`/`asr`) to shifted-register mnemonic.
-(def xa-be-a64-peep-sh-cmp-op (op1 sk)
+(def- xa-be-a64-peep-sh-cmp-op (op1 sk)
   (case op1
     (cmp-r (case sk (lsl 'cmp-r-lsl) (lsr 'cmp-r-lsr) (else 'cmp-r-asr)))
     (tst-r (case sk (lsl 'tst-r-lsl) (lsr 'tst-r-lsr) (else 'tst-r-asr)))
     (else nil)))
 
 ;; Core shift + ALU/compare fusion when `d-dead-p` proves the shifted temp `d` is dead after `ins1` (or overwritten).
-(def xa-be-a64-peep-fold-shift-alu-core (ins ins1 d-dead-p)
+(def- xa-be-a64-peep-fold-shift-alu-core (ins ins1 d-dead-p)
   (let* ((op0 (car ins))
          (d (nth 1 ins))
          (rn (nth 2 ins))
@@ -2064,17 +2064,17 @@
 ;; Pointers at a constant offset below `safe-slot-min` (the `l.alloca` area) are excluded exactly like those slots.
 
 ;; Sets (when `derived-p`) or clears GPR `d` in the mask `fpd` (x29, x30, SP and XZR are never tracked).
-(def xa-be-a64-peep-fpd-set (d derived-p fpd)
+(def- xa-be-a64-peep-fpd-set (d derived-p fpd)
   (let ((bit (xa-be-a64-peep-gbit d)))
     (if derived-p (fxor fpd bit) (fxxor fpd (fxand fpd bit)))))
 
 ;; True when GPR operand `r` is x29 itself or may hold an x29-derived frame address per `fpd`.
-(def xa-be-a64-peep-fpd-src-p (r fpd)
+(def- xa-be-a64-peep-fpd-src-p (r fpd)
   (or (fx= r 29) (not (fx= (fxand fpd (xa-be-a64-peep-gbit r)) 0))))
 
 ;; True when the single-source ALU result of `ins` may be a frame address: its source is derived, or it is x29 and
 ;; the result is not provably `x29 + k` with `k < ssm` (an `l.alloca` buffer, outside the forwarded slot range).
-(def xa-be-a64-peep-fpd-alu1-p (ins op fpd ssm)
+(def- xa-be-a64-peep-fpd-alu1-p (ins op fpd ssm)
   (let ((s (nth 2 ins)))
     (cond
       ((not (fx= s 29)) (not (fx= (fxand fpd (xa-be-a64-peep-gbit s)) 0)))
@@ -2087,7 +2087,7 @@
 
 ;; Mask entering label `l` per tracker env `(vec in-m gbr gcall addr-m entry esc)`: direct-branch sources, `br` sources
 ;; at non-entry non-local or address-taken labels, and call sources (catch-handler entries) at address-taken labels.
-(def xa-be-a64-peep-fpd-lbl-in (env l)
+(def- xa-be-a64-peep-fpd-lbl-in (env l)
   (let* ((in0 (get (vec-ref env 0) l))
          (in (if (null in0) 0 in0))
          (addr-p (has (vec-ref env 3) l))
@@ -2176,7 +2176,7 @@
 
 ;; True when storing data register `r` through base `b` may let a frame address escape: a derived register anywhere, or
 ;; x29 itself into this frame (via x29, SP or a derived base). The runtime alone reloads x29 kept in TC/catch records.
-(def xa-be-a64-peep-fpd-esc-data-p (r b fpd)
+(def- xa-be-a64-peep-fpd-esc-data-p (r b fpd)
   (cond
     ((not (fx= (fxand fpd (xa-be-a64-peep-gbit r)) 0)) t)
     ((not (fx= r 29)) nil)
@@ -2184,7 +2184,7 @@
 
 ;; True when `ins` lets a frame address escape to memory, FP/SIMD or TPIDR where a later load could return it; the
 ;; `stp x29, x30, [sp]` frame-record save is exempt (it holds the caller's frame pointer).
-(def xa-be-a64-peep-fpd-escape-p (ins fpd)
+(def- xa-be-a64-peep-fpd-escape-p (ins fpd)
   (case (car ins)
     ((str-x stur-x str-w stur-w str-h stur-h str-b stur-b stlr-x stlr-w stlr-h stlr-b str-rx str-rw str-rh str-rb)
      (xa-be-a64-peep-fpd-esc-data-p (nth 1 ins) (nth 2 ins) fpd))
@@ -2203,7 +2203,7 @@
     (else nil)))
 
 ;; Collects the labels whose address is taken (`adr-lbl`, `adr-lbl-add`, `u64-lbl`, `addr`): indirect-entry points.
-(def xa-be-a64-peep-fpd-addr-lbls (xs acc)
+(def- xa-be-a64-peep-fpd-addr-lbls (xs acc)
   (if (null xs)
     acc
     (let ((ins (car xs)))
@@ -2214,7 +2214,7 @@
           (else acc))))))
 
 ;; Joins `fpd` into the entry mask of label `l` in `r` = `(vec in-m gbr gcall changed)`, flagging growth.
-(def xa-be-a64-peep-fpd-join (r l fpd)
+(def- xa-be-a64-peep-fpd-join (r l fpd)
   (let* ((in-m (vec-ref r 0))
          (old0 (get in-m l))
          (old (if (null old0) 0 old0))
@@ -2223,7 +2223,7 @@
 
 ;; One linear pass of the tracker over `xs` under `env`: joins the mask at every branch into its target label (`br`
 ;; and calls into the indirect-entry masks); returns `(vec in-m gbr gcall changed)`, or nil when an address escapes.
-(def xa-be-a64-peep-fpd-scan (xs fpd env ssm r)
+(def- xa-be-a64-peep-fpd-scan (xs fpd env ssm r)
   (if (null xs)
     r
     (let ((ins (car xs)))
@@ -2244,7 +2244,7 @@
 
 ;; Iterates the pre-scan until every label's entry mask is stable (masks only grow over 29 bits), returning the env
 ;; for `xa-be-a64-peep-run-loop`; an escape or the bound yields the escape env, where every register counts as derived.
-(def xa-be-a64-peep-fpd-fix (xs env ssm iters)
+(def- xa-be-a64-peep-fpd-fix (xs env ssm iters)
   (let ((r (xa-be-a64-peep-fpd-scan xs 0 env ssm (vec (vec-ref env 0) (vec-ref env 1) (vec-ref env 2) nil))))
     (cond
       ((or (null r) (and (vec-ref r 3) (fx<= iters 0)))

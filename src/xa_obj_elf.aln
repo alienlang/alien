@@ -14,9 +14,9 @@
 ;; Return the object format string ("elf64" or "macho64") of an ObjBundle.
 (def xa-obj-b-fmt (b) (nth 2 b))
 ;; Return non-nil when the ObjBundle targets library mode (--lib).
-(def xa-obj-b-lib-p (b) (nth 3 b))
+(def- xa-obj-b-lib-p (b) (nth 3 b))
 ;; Return the --lib-prefix string for lifecycle symbol exports.
-(def xa-obj-b-lib-pfx (b) (nth 4 b))
+(def- xa-obj-b-lib-pfx (b) (nth 4 b))
 ;; Return the packed Apple minos version (major<<16 | minor<<8 | patch) or 0.
 (def xa-obj-b-minos (b) (nth 5 b))
 ;; Return the packed Apple sdk version (major<<16 | minor<<8 | patch) or 0.
@@ -89,12 +89,12 @@
   (if (stringp lbl) lbl (cat ".Lxa_blk_" (str lbl))))
 
 ;; Return the section offset recorded for lbl in a label map whose values are offsets or (offset . extra) pairs.
-(def xa-obj-lbl-off (m lbl)
+(def- xa-obj-lbl-off (m lbl)
   (let ((info (get m lbl)))
     (if (pairp info) (car info) info)))
 
 ;; Add one local def for numeric block label nm (text if text-m holds it, else data) unless seen already.
-(def xa-obj-num-lbl-def (nm text-m data-m seen defs)
+(def- xa-obj-num-lbl-def (nm text-m data-m seen defs)
   (cond
     ((has seen nm) defs)
     ((has text-m nm) (cons (xa-obj-mk-sym (xa-obj-lbl-name nm) 'text (xa-obj-lbl-off text-m nm) 0 'func) defs))
@@ -142,7 +142,7 @@
     (cons (fxand (fxshr v 24) 255))))
 
 ;; Emit little-endian 64-bit integer (signed or unsigned, including negative addends) onto reversed byte accumulator.
-(def xa-obj-elf-push-u64 (v acc)
+(def- xa-obj-elf-push-u64 (v acc)
   (if (and (>= v 0) (<= v 1152921504606846975))
     (let* ((lo (fxand v 4294967295))
            (hi (fxshr v 32)))
@@ -153,7 +153,7 @@
       (xa-obj-elf-push-u32 hi (xa-obj-elf-push-u32 lo acc)))))
 
 ;; Push string bytes with a trailing NUL byte onto reversed byte accumulator.
-(def xa-obj-elf-push-cstr (s acc)
+(def- xa-obj-elf-push-cstr (s acc)
   (cons 0 (xa-obj-unpack-str s 0 (len s) acc)))
 
 ;; Close a reversed block of small byte strings into one string pushed onto the reversed done list (no-op when empty).
@@ -161,11 +161,11 @@
   (if (null blk) done (cons (bytes-concat (reverse blk)) done)))
 
 ;; Join a reversed list of finished chunk strings into one flat string ("" when empty).
-(def xa-obj-elf-join-done (done)
+(def- xa-obj-elf-join-done (done)
   (if (null done) "" (bytes-concat (reverse done))))
 
 ;; Encode a 64-bit signed or unsigned integer as an 8-byte little-endian string.
-(def xa-obj-elf-u64-str (v)
+(def- xa-obj-elf-u64-str (v)
   (if (and (>= v -1152921504606846976) (<= v 1152921504606846975))
     (bytes-u64 v)
     (let ((r (mod v 18446744073709551616)))
@@ -185,7 +185,7 @@
     (t (xa-obj-elf-blist-str-loop (cdr bs) (cons (bytes-byte (fxand (car bs) 255)) blk) (fx+ nblk 1) done))))
 
 ;; Stream a byte-integer vector directly into a flat string in bounded 4 KiB blocks without building a byte list.
-(def xa-obj-elf-vec-str-loop (v i n blk nblk done)
+(def- xa-obj-elf-vec-str-loop (v i n blk nblk done)
   (cond
     ((fx>= i n) (xa-obj-elf-join-done (xa-obj-elf-close-blk blk done)))
     ((fx>= nblk 1024) (xa-obj-elf-vec-str-loop v i n nil 0 (xa-obj-elf-close-blk blk done)))
@@ -242,7 +242,7 @@
     (fxand (fx+ n mask) (fx- 0 align))))
 
 ;; Map logical section symbol (text, data, bss, rodata) to its ELF64 section header index (1, 2, 3, 4).
-(def xa-obj-elf-sec-shndx (sec)
+(def- xa-obj-elf-sec-shndx (sec)
   (cond
     ((or (eq sec 'text) (equal sec "text")) 1)
     ((or (eq sec 'data) (equal sec "data")) 2)
@@ -284,7 +284,7 @@
     (t (xa-obj-elf-sort-str-runs (xa-obj-elf-merge-str-runs runs nil)))))
 
 ;; Deduplicate and sort external symbol name strings deterministically in O(N log N) time.
-(def xa-obj-elf-sort-unique-strs (xs acc)
+(def- xa-obj-elf-sort-unique-strs (xs acc)
   (let ((s (xa-obj-elf-sort-str-runs (xa-obj-elf-singletons xs nil))))
     (if (null acc) s (xa-obj-elf-merge-strs s acc nil))))
 
@@ -300,7 +300,7 @@
   (and (stringp nm) (fx> (len nm) 0) (xa-obj-sym-no-nul-loop nm 0 (len nm))))
 
 ;; Verify no external symbol collides with a defined global symbol or carries an invalid name.
-(def xa-obj-elf-check-exts (exts gseen)
+(def- xa-obj-elf-check-exts (exts gseen)
   (cond
     ((null exts) t)
     ((null (xa-obj-sym-name-valid-p (car exts)))
@@ -310,7 +310,7 @@
     (t (xa-obj-elf-check-exts (cdr exts) gseen))))
 
 ;; Encode one 24-byte Elf64_Rela entry onto reversed byte accumulator.
-(def xa-obj-elf-push-rela (r-off sym-idx r-type r-addend acc)
+(def- xa-obj-elf-push-rela (r-off sym-idx r-type r-addend acc)
   (let ((r-info (+ (* sym-idx 4294967296) r-type)))
     (->> acc
       (xa-obj-elf-push-u64 r-off)
@@ -318,7 +318,7 @@
       (xa-obj-elf-push-u64 r-addend))))
 
 ;; Fail-closed check that addend fits within small PIC signed 32-bit range (±2 GiB).
-(def xa-obj-elf-chk-pic-addend (a ctx)
+(def- xa-obj-elf-chk-pic-addend (a ctx)
   (if (or (< a -2147483648) (> a 2147483647))
     (error (cat "xa-obj-elf-emit: small-PIC addend overflow in " (cat ctx (cat ": " (str a)))))
     a))
@@ -334,7 +334,7 @@
           (cons (xa-obj-elf-sec-shndx skind) (xa-obj-sym-off ldef)))))))
 
 ;; Resolve an external relocation symbol against the undefined symbol index map.
-(def xa-obj-elf-resolve-ext (sname ext-idx-m)
+(def- xa-obj-elf-resolve-ext (sname ext-idx-m)
   (let ((idx (get ext-idx-m sname)))
     (if (null idx)
       (error (cat "xa-obj-elf-emit: unresolved external symbol: " sname))
@@ -380,7 +380,7 @@
     (xa-obj-elf-push-rela (nth 0 d) (nth 1 d) (nth 2 d) (nth 3 d) acc)))
 
 ;; Encode the 64-byte Elf64_Ehdr for ET_REL onto reversed byte accumulator.
-(def xa-obj-elf-push-ehdr (e-machine shoff shnum shstrndx acc)
+(def- xa-obj-elf-push-ehdr (e-machine shoff shnum shstrndx acc)
   (->> acc
     (cons 127) (cons 69) (cons 76) (cons 70) ;; \x7fELF
     (cons 2) (cons 1) (cons 1) (cons 0)      ;; ELFCLASS64, ELFDATA2LSB, EV_CURRENT, ELFOSABI_NONE
@@ -415,14 +415,14 @@
 
 ;; Return true if symbol name nm is a private assembler label (.L*) that should be omitted from .symtab
 ;; (keeping .Lxa_blk_* catch-return block symbols visible).
-(def xa-obj-elf-private-lbl-p (nm)
+(def- xa-obj-elf-private-lbl-p (nm)
   (and (fx>= (len nm) 2)
        (fx= (char-code-at nm 0) 46)
        (fx= (char-code-at nm 1) 76)
        (not (and (fx>= (len nm) 9) (equal (sub nm 0 9) ".Lxa_blk_")))))
 
 ;; Merge two ascending integer lists, dropping duplicates.
-(def xa-obj-elf-merge-ints (a b acc)
+(def- xa-obj-elf-merge-ints (a b acc)
   (cond
     ((null a) (xa-rev-prepend acc b))
     ((null b) (xa-rev-prepend acc a))
@@ -431,14 +431,14 @@
     (t (xa-obj-elf-merge-ints (cdr a) (cdr b) (cons (car a) acc)))))
 
 ;; One pairwise merge pass over a list of ascending runs.
-(def xa-obj-elf-merge-runs (runs acc)
+(def- xa-obj-elf-merge-runs (runs acc)
   (cond
     ((null runs) (reverse acc))
     ((null (cdr runs)) (reverse (cons (car runs) acc)))
     (t (xa-obj-elf-merge-runs (cdr (cdr runs)) (cons (xa-obj-elf-merge-ints (car runs) (car (cdr runs)) nil) acc)))))
 
 ;; Bottom-up merge sort of a run list down to one ascending run.
-(def xa-obj-elf-sort-runs (runs)
+(def- xa-obj-elf-sort-runs (runs)
   (cond
     ((null runs) nil)
     ((null (cdr runs)) (car runs))
@@ -453,7 +453,7 @@
   (if (null xs) acc (xa-obj-elf-singletons (cdr xs) (cons (list (car xs)) acc))))
 
 ;; Map each offset of ascending list `starts` to the next one, the last to `end`.
-(def xa-obj-elf-next-map (starts end m)
+(def- xa-obj-elf-next-map (starts end m)
   (cond
     ((null starts) m)
     ((null (cdr starts)) (put m (car starts) end))

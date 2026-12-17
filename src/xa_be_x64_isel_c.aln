@@ -15,21 +15,21 @@
     (t (xa-be-x64-wide-ops-p (cdr ops) valtbl))))
 
 ;; Whether any parameter entry has a 256-bit vector type.
-(def xa-be-x64-wide-params-p (ps)
+(def- xa-be-x64-wide-params-p (ps)
   (cond
     ((not (pairp ps)) nil)
     ((xa-be-x64-wide-ty-p (xa-air-v-param-type (car ps))) t)
     (t (xa-be-x64-wide-params-p (cdr ps)))))
 
 ;; Whether any type of a list is a 256-bit vector.
-(def xa-be-x64-wide-tys-p (ts)
+(def- xa-be-x64-wide-tys-p (ts)
   (cond
     ((not (pairp ts)) nil)
     ((xa-be-x64-wide-ty-p (car ts)) t)
     (t (xa-be-x64-wide-tys-p (cdr ts)))))
 
 ;; Whether an AIR-L instruction op transfers values through the call ABI (arguments in registers or gs:[512..]).
-(def xa-be-x64-call-op-p (opstr)
+(def- xa-be-x64-call-op-p (opstr)
   (or (equal opstr "call") (equal opstr "call.u") (equal opstr "call.rt") (equal opstr "call.clo")
       (equal opstr "call.ext") (equal opstr "call.ext.raw") (equal opstr "h.mv.call")))
 
@@ -46,7 +46,7 @@
       (t (xa-be-x64-wide-abi-blks blks 0 (xa-air-v-nblks blks) valtbl)))))
 
 ;; Scans blocks b..nb-1 for a call, tail-call or return that would carry a 256-bit vector; returns its description.
-(def xa-be-x64-wide-abi-blks (blks b nb valtbl)
+(def- xa-be-x64-wide-abi-blks (blks b nb valtbl)
   (if (fx>= b nb)
     nil
     (let* ((blk (xa-air-v-blk-at blks b))
@@ -62,7 +62,7 @@
         (t (xa-be-x64-wide-abi-blks blks (fx+ b 1) nb valtbl))))))
 
 ;; Scans instructions i..n-1 for a call whose argument or result is a 256-bit vector; returns its description.
-(def xa-be-x64-wide-abi-insts (insts i n valtbl)
+(def- xa-be-x64-wide-abi-insts (insts i n valtbl)
   (if (fx>= i n)
     nil
     (let* ((ins (xa-air-v-inst-at insts i))
@@ -208,7 +208,7 @@
     (if (fx< n 0) nil n)))
 
 ;; `l.r*` dispatch arm extracted from `xa-be-x64-lower-inst-op` so each sub-helper fits the 150-LOC fn cap.
-(def xa-be-x64-lower-inst-op-lr (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
+(def- xa-be-x64-lower-inst-op-lr (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
   (if (equal opstr "l.rotr32")
     (let* ((dg (xa-be-x64-op-gpr-id d0-xloc))
            (r-d (if (and (fx>= dg 0) (not (fx= dg 1))) dg 11))
@@ -259,7 +259,7 @@
 )
 
 ;; `l.b*` dispatch arm extracted from `xa-be-x64-lower-inst-op` so each sub-helper fits the 150-LOC fn cap.
-(def xa-be-x64-lower-inst-op-lb (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
+(def- xa-be-x64-lower-inst-op-lb (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
   (cond
     ((equal opstr "l.bitcast")
      (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
@@ -323,7 +323,7 @@
 )
 
 ;; `l.c*` dispatch arm extracted from `xa-be-x64-lower-inst-op` so each sub-helper fits the 150-LOC fn cap.
-(def xa-be-x64-lower-inst-op-lc (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
+(def- xa-be-x64-lower-inst-op-lc (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
   (cond
     ((equal opstr "l.clo.self") st)
     ((equal opstr "l.ctz")
@@ -450,7 +450,7 @@
 )
 
 ;; `l.f*` dispatch arm extracted from `xa-be-x64-lower-inst-op` so each sub-helper fits the 150-LOC fn cap.
-(def xa-be-x64-lower-inst-op-lf (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
+(def- xa-be-x64-lower-inst-op-lf (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
   (cond
     ((equal opstr "l.fix.word")
      (if (or (xa-be-x64-attr-flag-p (xa-air-inst-attrs ins) "tag0")
@@ -516,7 +516,7 @@
 )
 
 ;; `l.m*` dispatch arm extracted from `xa-be-x64-lower-inst-op` so each sub-helper fits the 150-LOC fn cap.
-(def xa-be-x64-lower-inst-op-lm (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
+(def- xa-be-x64-lower-inst-op-lm (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
   (cond
     ((equal opstr "l.mul")
      (xa-be-x64-emit-alu-gpr 37 77 d0-xloc (nth 0 args) (nth 1 args) (str d0-ty) loc-map vmap fr data-map st))
@@ -631,7 +631,7 @@
 )
 
 ;; `l.x*` dispatch arm extracted from `xa-be-x64-lower-inst-op` so each sub-helper fits the 150-LOC fn cap.
-(def xa-be-x64-lower-inst-op-lx (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
+(def- xa-be-x64-lower-inst-op-lx (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
   (cond
     ((equal opstr "l.xor")
      (xa-be-x64-emit-alu-gpr 27 33 d0-xloc (nth 0 args) (nth 1 args) (str d0-ty) loc-map vmap fr data-map st))
@@ -659,7 +659,7 @@
 )
 
 ;; `l.z*` dispatch arm extracted from `xa-be-x64-lower-inst-op` so each sub-helper fits the 150-LOC fn cap.
-(def xa-be-x64-lower-inst-op-lz (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
+(def- xa-be-x64-lower-inst-op-lz (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
   (if (equal opstr "l.zext")
     (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
            (src-op (if has-ty (nth 1 args) (car args)))
@@ -677,7 +677,7 @@
 )
 
 ;; `l.u*` dispatch arm extracted from `xa-be-x64-lower-inst-op` so each sub-helper fits the 150-LOC fn cap.
-(def xa-be-x64-lower-inst-op-lu (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
+(def- xa-be-x64-lower-inst-op-lu (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
   (cond
     ((equal opstr "l.ult")
      (xa-be-x64-emit-cmp-b1 "b" d0-xloc (nth 0 args) (nth 1 args) loc-map vmap fr data-map st))
@@ -727,7 +727,7 @@
     (xa-be-x64-store-gpr dst-xloc res-r st2)))
 
 ;; `l.p*` dispatch arm extracted from `xa-be-x64-lower-inst-op` so each sub-helper fits the 150-LOC fn cap.
-(def xa-be-x64-lower-inst-op-lp (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
+(def- xa-be-x64-lower-inst-op-lp (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
   (cond
     ((equal opstr "l.ptr.add")
      (xa-be-x64-emit-alu-gpr 23 11 d0-xloc (nth 0 args) (nth 1 args) "i64" loc-map vmap fr data-map st))
@@ -757,7 +757,7 @@
 )
 
 ;; `l.n*` dispatch arm extracted from `xa-be-x64-lower-inst-op` so each sub-helper fits the 150-LOC fn cap.
-(def xa-be-x64-lower-inst-op-ln (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
+(def- xa-be-x64-lower-inst-op-ln (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
   (cond
     ((equal opstr "l.ne")
      (xa-be-x64-emit-cmp-b1 "ne" d0-xloc (nth 0 args) (nth 1 args) loc-map vmap fr data-map st))
@@ -777,7 +777,7 @@
 )
 
 ;; `l.t*` dispatch arm extracted from `xa-be-x64-lower-inst-op` so each sub-helper fits the 150-LOC fn cap.
-(def xa-be-x64-lower-inst-op-lt (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
+(def- xa-be-x64-lower-inst-op-lt (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
   (cond
     ((equal opstr "l.tag")
      (let* ((op-a (nth 0 args))
@@ -819,7 +819,7 @@
 )
 
 ;; `l.s*` dispatch arm extracted from `xa-be-x64-lower-inst-op` so each sub-helper fits the 150-LOC fn cap.
-(def xa-be-x64-lower-inst-op-ls (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
+(def- xa-be-x64-lower-inst-op-ls (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
   (cond
     ((or (equal opstr "l.store") (equal opstr "l.store.vol"))
      (xa-be-x64-emit-store args nil loc-map vmap fr data-map st))
@@ -904,7 +904,7 @@
 )
 
 ;; `l.a*` dispatch arm extracted from `xa-be-x64-lower-inst-op` so each sub-helper fits the 150-LOC fn cap.
-(def xa-be-x64-lower-inst-op-la (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
+(def- xa-be-x64-lower-inst-op-la (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
   (cond
     ((equal opstr "l.add")
      (xa-be-x64-emit-alu-gpr 23 11 d0-xloc (nth 0 args) (nth 1 args) (str d0-ty) loc-map vmap fr data-map st))
@@ -943,7 +943,7 @@
 )
 
 ;; `l.l*` dispatch arm extracted from `xa-be-x64-lower-inst-op` so each sub-helper fits the 150-LOC fn cap.
-(def xa-be-x64-lower-inst-op-ll (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
+(def- xa-be-x64-lower-inst-op-ll (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
   (cond
     ((or (equal opstr "l.load") (equal opstr "l.load.imm"))
      (xa-be-x64-emit-load d0-xloc args d0-ty nil loc-map vmap fr data-map st))
@@ -961,7 +961,7 @@
 )
 
 ;; `v` dispatch arm extracted from `xa-be-x64-lower-inst-op` to keep the main dispatcher under the 150-LOC fn cap.
-(def xa-be-x64-lower-inst-op-v (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
+(def- xa-be-x64-lower-inst-op-v (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
   ;; 'v': SIMD (register-resident fast path first; memory-staged 128-bit lowering otherwise)
   (let ((fast (xa-be-x64-emit-v-fast opstr args d0-xloc d0-ty valtbl loc-map vmap fr st)))
     (cond
@@ -1069,7 +1069,7 @@
 )
 
 ;; `h` dispatch arm extracted from `xa-be-x64-lower-inst-op` to keep the main dispatcher under the 150-LOC fn cap.
-(def xa-be-x64-lower-inst-op-h (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
+(def- xa-be-x64-lower-inst-op-h (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
   ;; 'h': h.const, h.refine, h.clo.new, h.mv.call, h.arena.*, h.catch.*
   (cond
     ((equal opstr "h.const")
@@ -1718,7 +1718,7 @@
           (xa-be-x64-emit-trap-call "rt_b_error" fr))))))
 
 ;; Build static Alien string object IR `(align8; label lbl; quad-data hdr; quad-data n; ascii s; zero-bytes pad)` for JIT stubs.
-(def- xa-be-x64-jit-boot-str-ir (lbl s)
+(def xa-be-x64-jit-boot-str-ir (lbl s)
   (let* ((n (len s)) (raw (+ 17 n)) (p8 (xa-align8-pad raw)) (hdr (+ (* (+ raw p8) 256) 16)))
     (xa-norm-insts (list (list 'align8) (list 'label lbl) (list 'quad-data hdr) (list 'quad-data n)
                          (list 'ascii s) (list 'zero-bytes (+ 1 p8))))))

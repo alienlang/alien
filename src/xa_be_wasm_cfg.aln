@@ -334,7 +334,7 @@
       (t (xa-be-wasm-lower-term tm mid fx mc acc)))))
 
 ;; Emit block `bi` together with its inlined 1-arm or 2-arm diamond (`select` when pure 1-param, else `if 64`).
-(def xa-be-wasm-scfg-emit-inlif (blks bi il fx mc acc)
+(def- xa-be-wasm-scfg-emit-inlif (blks bi il fx mc acc)
   (if (pairp (cdr (cdr (cdr (cdr il))))) (xa-be-wasm-scfg-emit-inlif2 blks bi il fx mc acc)
     (let* ((mid (nth 0 il)) (join (nth 1 il)) (ej (nth 2 il)) (inv-p (nth 3 il))
            (b0 (xa-air-v-blk-at blks bi)) (i0 (xa-air-blk-insts b0))
@@ -422,13 +422,13 @@
     (t (xa-be-wasm-scfg-depth kind target (fx+ d 1) (cdr lstack)))))
 
 ;; Open `(block 64)` for each target in `ts` (already descending), pushing `(cons 'blk t)` onto `lstack`.
-(def xa-be-wasm-scfg-open-blks (ts lstack acc)
+(def- xa-be-wasm-scfg-open-blks (ts lstack acc)
   (if (null ts)
     (cons lstack acc)
     (xa-be-wasm-scfg-open-blks (cdr ts) (cons (cons 'blk (car ts)) lstack) (xa-obj-wasm-block 64 acc))))
 
 ;; Close any loops on top of `lstack` whose `lend` equals `bi`.
-(def xa-be-wasm-scfg-close-loops (bi lend lstack acc)
+(def- xa-be-wasm-scfg-close-loops (bi lend lstack acc)
   (if (and (pairp lstack) (eq (car (car lstack)) 'loop) (fx= (get lend (cdr (car lstack))) bi))
     (xa-be-wasm-scfg-close-loops bi lend (cdr lstack) (xa-obj-wasm-end acc))
     (cons lstack acc)))
@@ -694,7 +694,7 @@
       (cons r0 k1))))
 
 ;; Extract `(list key eff-off width is-load raw-off)` for a fixed-offset or indexed `l.load*`/`l.store*`, or `nil`.
-(def- xa-be-wasm-mchk-access (ins valtbl aff baff)
+(def xa-be-wasm-mchk-access (ins valtbl aff baff)
   (let ((op (str (xa-air-inst-op ins))))
     (cond
       ((xa-set-has op " l.load l.load.imm l.load.acq l.load.sc l.store l.store.rel l.store.sc ")
@@ -971,7 +971,7 @@
       (if (and (pairp ds) (equal (str (xa-air-v-dst-name (car ds))) nm)) ins (xa-be-wasm-lh-find-def insts (fx+ ii 1) n nm)))))
 
 ;; True when `st` is a power-of-two positive loop induction step (`1..256`) supporting exact `iv_max`/`iv_min`.
-(def xa-be-wasm-lh-step-ok-p (st)
+(def- xa-be-wasm-lh-step-ok-p (st)
   (or (= st 1) (= st 2) (= st 4) (= st 8) (= st 16) (= st 32) (= st 64) (= st 128) (= st 256)))
 
 ;; Return `log2(st)` for power-of-two `st` in `1..256`.
@@ -1011,7 +1011,7 @@
       (xa-be-wasm-lh-sar3-blks blks (fx+ bi 1) nb aff (car r) (cdr r)))))
 
 ;; Keep only zero pre-shift delta `sar3` entries (sound for Mode 1 `lhoist` over all signed 64-bit `iv`).
-(def xa-be-wasm-lh-sar3-zero (ks sar3 acc)
+(def- xa-be-wasm-lh-sar3-zero (ks sar3 acc)
   (if (null ks) acc
     (let* ((k (car ks)) (v (get sar3 k)))
       (xa-be-wasm-lh-sar3-zero (cdr ks) sar3 (if (and (pairp v) (= (cdr v) 0)) (put acc k v) acc)))))
@@ -1169,7 +1169,7 @@
         (list bsym qsym qs sc sh (if (< k (nth 5 prev)) k (nth 5 prev)) (if (> e (nth 6 prev)) e (nth 6 prev)) (cons key (nth 7 prev)))))))
 
 ;; Follow unconditional strictly-forward `(jump nxt ...)` chain from `cur` inside `[lh+1, le]` collecting hoistable accesses.
-(def xa-be-wasm-lh-collect-chain (blks cur lh le bidx iv-nm defs hpm inv-map valtbl aff sar3 vadd vp-pos cands)
+(def- xa-be-wasm-lh-collect-chain (blks cur lh le bidx iv-nm defs hpm inv-map valtbl aff sar3 vadd vp-pos cands)
   (let* ((b (xa-air-v-blk-at blks cur)) (insts (xa-air-blk-insts b))
          (c2 (xa-be-wasm-lh-collect-insts insts 0 (xa-air-v-ninsts insts) cur t iv-nm defs hpm inv-map valtbl aff sar3 vadd vp-pos cands))
          (tm (xa-air-blk-term b)))
@@ -1200,7 +1200,7 @@
                   (fx+ (fx* bi 4294967296) ii) is-body nil nil)))))))))
 
 ;; Scan instructions `ii..n-1` of block `bi` collecting hoistable `(base, iv-nm, scale, sh)` indexed, `vadd`-mem & `vpair` accesses.
-(def xa-be-wasm-lh-collect-insts (insts ii n bi is-body iv-nm defs hpm inv-map valtbl aff sar3 vadd vp-pos cands)
+(def- xa-be-wasm-lh-collect-insts (insts ii n bi is-body iv-nm defs hpm inv-map valtbl aff sar3 vadd vp-pos cands)
   (car (xa-be-wasm-lh-collect-ext-insts insts ii n bi iv-nm defs hpm inv-map valtbl aff sar3 vadd vp-pos nil (cons cands (map)) is-body)))
 
 ;; Scan instructions `ii..n-1` of block `bi` collecting primary and secondary-IV (`aux`) candidates into `(cands . aux-cands)`.
@@ -1361,7 +1361,7 @@
   (if (fx>= bi nb) m (xa-be-wasm-lh-bidx blks (fx+ bi 1) nb (put m (str (xa-air-blk-name (xa-air-v-blk-at blks bi))) bi))))
 
 ;; Apply optional arithmetic shift right by 3 (`sh = 3`) and power-of-two stride `sc` (`1`, `2`, `4`, or `8`) to `i64`.
-(def xa-be-wasm-lhoist-scale (sc sh acc)
+(def- xa-be-wasm-lhoist-scale (sc sh acc)
   (let ((a0 (if (= sh 3) (xa-obj-wasm-op 135 (xa-obj-wasm-i64-const 3 acc)) acc)))
     (cond ((= sc 1) a0) ((= sc 2) (xa-obj-wasm-op 134 (xa-obj-wasm-i64-const 1 a0)))
           ((= sc 4) (xa-obj-wasm-op 134 (xa-obj-wasm-i64-const 2 a0))) (t (xa-obj-wasm-op 134 (xa-obj-wasm-i64-const 3 a0))))))
@@ -1436,7 +1436,7 @@
       (xa-be-wasm-gh2-rng-aux (cdr xs) fx (cdr r) (car r)))))
 
 ;; Emit extended Mode-2 non-trapping boolean guard (`i32` 1 = safe fast loop, 0 = slow fallback) for `gh2`.
-(def xa-be-wasm-gh2-emit-guard (hlst meta fx mc acc)
+(def- xa-be-wasm-gh2-emit-guard (hlst meta fx mc acc)
   (let* ((up-p (eq (nth 0 meta) 'up)) (shl3-p (nth 1 meta)) (aux-hlst (nth 3 meta))
          (iv-op (list 'var (nth 4 meta))) (lim-op (nth 5 meta)) (step (nth 6 meta)) (incl-p (nth 7 meta))
          (is-imm (eq (xa-air-v-op-tag lim-op) 'imm-i))
@@ -1614,7 +1614,7 @@
       (t (xa-be-wasm-chk-limit nb (xa-be-wasm-g-lim nb) acc)))))
 
 ;; Emit inline biased bounds-check tail for top-of-stack i64 `base` + `k` (`k - 4096`), leaving biased i32.
-(def- xa-be-wasm-chk-bias-tail (k nb fx acc)
+(def xa-be-wasm-chk-bias-tail (k nb fx acc)
   (->> acc (xa-obj-wasm-i64-const (- k 4096)) (xa-obj-wasm-op 124) (xa-obj-wasm-local-tee (get fx "ta"))
     (xa-be-wasm-chk-limit-fx nb fx) (xa-be-wasm-oob-br) (xa-obj-wasm-local-get (get fx "ta")) (xa-obj-wasm-op 167)))
 
@@ -1642,7 +1642,7 @@
   (let ((r0 (xa-be-wasm-op base 126 nil fx mc acc))) (xa-be-wasm-chk-off-tail off nb fx (cdr r0) (car r0))))
 
 ;; Inline indexed address check (`base + idx*scale + off`) using `$tlim8` when hoisted and biased memarg offset.
-(def xa-be-wasm-addrx-inline (base idx scale off nb fx mc acc)
+(def- xa-be-wasm-addrx-inline (base idx scale off nb fx mc acc)
   (let ((r0 (xa-be-wasm-push-bidx base idx scale fx mc acc))) (xa-be-wasm-chk-off-tail off nb fx (cdr r0) (car r0))))
 
 ;; Push an already-proven-safe i32 address; when `0 <= k <= 4096`, `k` folds into the Wasm memarg offset (0 extra ops).
@@ -2225,7 +2225,7 @@
 ;;; ============================================================================
 
 ;; Scan NUL-separated `/proc/self/environ` buffer `buf` for `key` (including `=`) and return its value or nil.
-(def- xa-be-wasm-env-find (buf pos n key klen)
+(def xa-be-wasm-env-find (buf pos n key klen)
   (if (fx>= pos n)
     nil
     (let* ((z (string-find buf (bytes-byte 0) pos))
@@ -2235,7 +2235,7 @@
         (xa-be-wasm-env-find buf (fx+ end 1) n key klen)))))
 
 ;; Overflow-safe decimal integer parser returning -1 on empty/non-digit, saturating above 64 to 65.
-(def- xa-be-wasm-parse-u64-pos (s i n acc)
+(def xa-be-wasm-parse-u64-pos (s i n acc)
   (if (fx>= i n)
     (if (fx= n 0) -1 acc)
     (let ((c (byte s i)))
@@ -2252,7 +2252,7 @@
       s)))
 
 ;; Detect host CPU count on Darwin via `sysctl -n hw.ncpu` when `/proc/cpuinfo` is absent (0 on Linux/failure).
-(def xa-be-wasm-detect-darwin-cpus () (!fs-ro !exec !try)
+(def- xa-be-wasm-detect-darwin-cpus () (!fs-ro !exec !try)
   (let ((ci (xa-try (lambda () (read-file "/proc/cpuinfo")))))
     (if (and (eq (at ci 0) 'ok) (stringp (at ci 1)))
       0
@@ -2353,7 +2353,7 @@
         (cons (cons (car it) (if (eq (cdr r) mc) (car r) nil)) acc)))))
 
 ;; `pmap-vec` worker compiling one LPT chunk of AIR functions into Wasm records.
-(def xa-be-wasm-par-compile-chunk (task)
+(def- xa-be-wasm-par-compile-chunk (task)
   (let ((sh (cdr task)))
     (xa-be-wasm-par-compile-loop (car task) (nth 0 sh) (nth 1 sh) (nth 2 sh) (nth 3 sh) nil)))
 
@@ -2476,7 +2476,7 @@
           nil)))))
 
 ;; Split body after `if <bt>` into `(list A-fwd B-fwd after-end)` if a depth-0 `else` exists, else `nil`.
-(def- xa-be-wasm-peep-split-if (xs d has-else a-rev cur)
+(def xa-be-wasm-peep-split-if (xs d has-else a-rev cur)
   (cond
     ((null xs) nil)
     ((pairp (car xs)) (xa-be-wasm-peep-split-if (cdr xs) d has-else a-rev (cons (car xs) cur)))
@@ -2832,7 +2832,7 @@
         (cons (cons (nth 0 it) (xa-be-wasm-finish-one (nth 2 it) (nth 1 it) amap thunks trap-fn stub-m promo-m compact-p fast-fns o2-p)) acc)))))
 
 ;; `pmap-vec` worker finishing one LPT chunk of live Wasm functions.
-(def xa-be-wasm-finish-chunk (task)
+(def- xa-be-wasm-finish-chunk (task)
   (let ((sh (cdr task)))
     (xa-be-wasm-finish-loop (car task) (nth 0 sh) (nth 1 sh) (nth 2 sh) (nth 3 sh) (nth 4 sh) (nth 5 sh) (nth 6 sh) (nth 7 sh) nil)))
 

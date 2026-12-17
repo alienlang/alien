@@ -7,7 +7,7 @@
 ;;; Every leaf preserves all SysV callee-saved GPRs, maintains 16-byte stack alignment, and runs vzeroupper on ymm use.
 
 ;; Emit raw x86-64 machine-code bytes onto an xa-asm accumulator.
-(def- xa-r5x-raw (acc bs)
+(def xa-r5x-raw (acc bs)
   (xa-asm acc (ascii (xa-md-bytes-loop bs nil))))
 
 ;; Emit legacy `66 [REX] 0F opc dst, src` (reg-reg).

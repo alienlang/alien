@@ -6,18 +6,6 @@
 ;;;   (xa-air-rt-w1d-bytes-routines)        -> Group E bytes, typed-vector, and SIMD routine bundle
 ;;; Uses shared tail-recursive template expander (xa-air-rt-w1n-expand-list) and symbol table (xa-air-rt-w1n-stmpl).
 
-;; Statement setting dst to the f64 total of one row's two 8-lane f32 accumulators (lanes 0..7 and 8..15) in the
-;; canonical order (x86-64 form), emitting `vzeroupper` before 128-bit SSE `vadd`/`fadd` to avoid AVX-SSE stalls.
-(def xa-air-rt-w1d-f32-red-x64 (lo hi dst)
-  (list 'let* (list (list 'sv '(vec f32 8) (list 'vadd lo hi))
-                    '(wv (vec f64 4) (vadd (vwiden (vec f64 4) (vget (vec f32 4) sv 0))
-                                           (vwiden (vec f64 4) (vget (vec f32 4) sv 1))))
-                    '(lo2 (vec f64 2) (vget (vec f64 2) wv 0))
-                    '(hi2 (vec f64 2) (vget (vec f64 2) wv 1)))
-    '(vzeroupper)
-    (list 'let '((hv (vec f64 2) (vadd lo2 hi2)))
-      (list 'set! dst '(fadd (vget f64 hv 0) (vget f64 hv 1))))))
-
 ;; Numeric AIR routine/sub-form templates for w1_data_bytes (part 1).
 (def- xa-air-rt-w1d-bntmpl-1 ()
   '(

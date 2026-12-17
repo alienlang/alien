@@ -475,11 +475,11 @@
     (xa-append-fast (xa-air-rt-core-io-err-part-1))))
 
 ;; Public export assembling core IO/error routines (eagerly expanded).
-(def xa-air-rt-core-io-err-routines ()
+(def- xa-air-rt-core-io-err-routines ()
   (xa-air-rt-w1n-expand-list (xa-air-rt-core-io-err-raw) nil (xa-air-rt-w1n-stmpl) nil))
 
 ;; Lazy core IO/error routines keeping compacted bodies unexpanded until reachable.
-(def xa-air-rt-core-io-err-routines-lazy ()
+(def- xa-air-rt-core-io-err-routines-lazy ()
   (xa-air-rt-w1n-lazy-list (xa-air-rt-core-io-err-raw) 'w2p nil nil))
 
 ;; Core allocator and copying-GC routines rt_alloc through rt_gc_sweep_syms (part 1 of 2 of xa-air-rt-core-gc-routines).
@@ -700,12 +700,12 @@
 
 ;; Returns M4a core noguard copying-GC routines (rt_alloc, rt_alloc_slow, copy, scan, sweep, run, grow_for).
 ;; Public export assembling core allocator/GC routines (eagerly expanded).
-(def xa-air-rt-core-gc-routines ()
+(def- xa-air-rt-core-gc-routines ()
   (->> (xa-air-rt-core-gc-part-2)
     (xa-append-fast (xa-air-rt-w1n-expand-list (xa-air-rt-core-gc-part-1) nil (xa-air-rt-w1n-stmpl) nil))))
 
 ;; Lazy core allocator/GC routines keeping compacted part-1 unexpanded until reachable.
-(def xa-air-rt-core-gc-routines-lazy ()
+(def- xa-air-rt-core-gc-routines-lazy ()
   (->> (xa-air-rt-core-gc-part-2)
     (xa-append-fast (xa-air-rt-w1n-lazy-list (xa-air-rt-core-gc-part-1) 'w2p nil nil))))
 
@@ -971,7 +971,7 @@
       nil)))
 
 ;; Returns M4a core fixnum/variadic arithmetic, bitwise fx* ops, 64-bit bitops, comparisons, eq, and type predicates.
-(def xa-air-rt-core-num-routines ()
+(def- xa-air-rt-core-num-routines ()
   (->> (xa-air-rt-core-bitop-routines)
     (xa-append-fast (xa-air-rt-core-num-part-3))
     (xa-append-fast (xa-air-rt-core-num-part-2))
@@ -1691,11 +1691,11 @@
     (xa-append-fast (xa-air-rt-core-list-part-1))))
 
 ;; Public export assembling core list routines (eagerly expanded).
-(def xa-air-rt-core-list-routines ()
+(def- xa-air-rt-core-list-routines ()
   (xa-air-rt-w1n-expand-list (xa-air-rt-core-list-raw) nil (xa-air-rt-w1n-stmpl) nil))
 
 ;; Lazy core list routines keeping compacted bodies unexpanded until reachable.
-(def xa-air-rt-core-list-routines-lazy ()
+(def- xa-air-rt-core-list-routines-lazy ()
   (xa-air-rt-w1n-lazy-list (xa-air-rt-core-list-raw) 'w2p nil nil))
 
 ;; Concatenates all six M4a core portable runtime routine groups in canonical order (eagerly expanded).

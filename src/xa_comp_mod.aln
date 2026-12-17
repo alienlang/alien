@@ -29,13 +29,13 @@
   (xa-std-jx-loop s 0 (len s) nil))
 
 ;; Generate synthetic `__xa_tr_pN` parameter names so `--trace` instrumentation never collides with user parameter names.
-(def xa-trace-fresh-params (params idx acc)
+(def- xa-trace-fresh-params (params idx acc)
   (if (null params)
     (reverse acc)
     (xa-trace-fresh-params (cdr params) (+ idx 1) (cons (sym (cat "__xa_tr_p" (str idx))) acc))))
 
 ;; Run AIR's return-arity fixed-point analysis across the module so `--trace` wrappers preserve multi-value returns.
-(def xa-trace-retcounts (mod)
+(def- xa-trace-retcounts (mod)
   (let* ((funs (xa-cmod-xcmfuns mod))
          (declarations (xa-nth-safe 5 (xa-cmod-cflags mod)))
          (defs (xa-contract-retcnt-defs (if (null funs) nil (map-keys funs)) funs declarations nil))
@@ -106,7 +106,7 @@
       (xa-cflags-keep11 (xa-cflags-tc-core cflags no-tc strict-tc pend mt acr) cflags))))
 
 ;; Slots 0..10 of `cflags` with `no-tc`/`strict-tc` applied (xa-cflags-with-tc re-attaches slot 11 afterwards).
-(def xa-cflags-tc-core (cflags no-tc strict-tc pend mt acr)
+(def- xa-cflags-tc-core (cflags no-tc strict-tc pend mt acr)
   (cond
     ((not (null acr))
      (list (xa-nth-safe 0 cflags)
@@ -210,7 +210,7 @@
     (if (and (pairp mo) (stringp (nth 3 mo))) (nth 3 mo) "")))
 
 ;; Return `mt-opts` with slot 7 (`strict-c-abi`) set when `strict-p` is non-nil, preserving slots 0..6; else `mo` unchanged.
-(def xa-mt-opts-with-strict-c-abi (mo strict-p)
+(def- xa-mt-opts-with-strict-c-abi (mo strict-p)
   (if (null strict-p)
     mo
     (list (if (pairp mo) (xa-nth-safe 0 mo) nil)
@@ -303,7 +303,7 @@
           cf)))))
 
 ;; Query the number of return value lanes a traced function can produce (1 for scalar, or inferred MV capacity).
-(def xa-trace-retcnt (name params body mod)
+(def- xa-trace-retcnt (name params body mod)
   (if (equal (xa-cmod-declared-retcnt name mod) 1)
     1
     (let* ((cached (xa-nth-safe 4 (xa-cmod-cflags mod)))
@@ -312,13 +312,13 @@
         (xa-air-l-infer-fn-retcnt body (xa-be-leaf-sp-ty-list params nil) counts)))))
 
 ;; Generate synthetic `__xa_tr_rN` local variable names to capture all return lanes of a traced function.
-(def xa-trace-result-names (n idx acc)
+(def- xa-trace-result-names (n idx acc)
   (if (fx>= idx n)
     (reverse acc)
     (xa-trace-result-names n (fx+ idx 1) (cons (sym (cat "__xa_tr_r" (str idx))) acc))))
 
 ;; Rewrite a function body into a `--trace` wrapper that times execution and logs JSON `TRACE {...}` to stderr while preserving MV returns.
-(def xa-wrap-trace-body (fname params tparams body retcnt)
+(def- xa-wrap-trace-body (fname params tparams body retcnt)
   (let* ((pbnds (xa-air-l-ap-binds params tparams nil))
          (body-expr
            (cond
@@ -369,7 +369,7 @@
       (xa-cat3 op pfx (str id)))))
 
 ;; Check whether a function name is module-private (`defun-local`/`def-`) in the current compilation unit.
-(def xa-is-local-fn-p (fname mod)
+(def- xa-is-local-fn-p (fname mod)
   (let ((hit (xa-sb-get fname (xa-cmod-xcmlocals mod)))) (if (null hit) nil (cdr hit))))
 
 ;; Resolve the assembly/link label for a function entry point in standalone or XAO object-module mode.
@@ -389,7 +389,7 @@
       (t (cat "xclo:" fname)))))
 
 ;; Reserve one stack spill slot in the function context and advance the high-water max-slot watermark.
-(def xa-ctx-alloc-slot (ctx)
+(def- xa-ctx-alloc-slot (ctx)
   (let* ((s (xa-fnctx-xfcslot ctx))
          (ns (+ s 1))
          (mx (xa-max2 (xa-fnctx-xfcmaxslot ctx) ns))
@@ -397,7 +397,7 @@
     (cons s nctx)))
 
 ;; Reserve a contiguous run of stack spill slots in the function context and update the max-slot watermark.
-(def xa-ctx-alloc-slots (cnt ctx)
+(def- xa-ctx-alloc-slots (cnt ctx)
   (let* ((s (xa-fnctx-xfcslot ctx))
          (ns (+ s cnt))
          (mx (xa-max2 (xa-fnctx-xfcmaxslot ctx) ns))
@@ -405,11 +405,11 @@
     (cons s nctx)))
 
 ;; Rewind the active stack-slot cursor after a scoped subexpression while preserving the max-slot watermark.
-(def xa-ctx-restore-slot (saved ctx)
+(def- xa-ctx-restore-slot (saved ctx)
   (xa-fnctx-upd ctx :slot saved))
 
 ;; Materialize an integer literal into a target register, using a tagged fixnum immediate or an interned bignum load.
-(def xa-cg-int-into (n reg mod)
+(def- xa-cg-int-into (n reg mod)
   (if (xa-fixnum-fits n)
     (xa-cg-int-fix-into n reg mod)
     (let* ((pair (xa-cmod-intern-big (str n) mod))
@@ -419,14 +419,14 @@
       (xa-emit mod2 (mov-rrip reg lbl)))))
 
 ;; Load a small integer literal as a shifted tagged fixnum (n * 8) directly into a register.
-(def xa-cg-int-fix-into (n reg mod)
+(def- xa-cg-int-fix-into (n reg mod)
   (let ((n8 (* n 8))) (xa-emit mod (mov-ri reg n8))))
 
 ;; Materialize an integer literal into the primary result register rax.
-(def xa-cg-int (n mod) (xa-cg-int-into n 0 mod))
+(def- xa-cg-int (n mod) (xa-cg-int-into n 0 mod))
 
 ;; Materialize a string literal into a register, loading the static empty-string singleton or an interned tagged string pointer.
-(def xa-cg-str-into (s reg mod)
+(def- xa-cg-str-into (s reg mod)
   (if (equal (len s) 0)
     (xa-emit mod (mov-rrip reg "rt_val_empty_str"))
     (let* ((pair (xa-cmod-intern-str s mod))
@@ -437,10 +437,10 @@
       (xa-emit mod3 (add-ri reg 2)))))
 
 ;; Materialize a string literal into rax.
-(def xa-cg-str (s mod) (xa-cg-str-into s 0 mod))
+(def- xa-cg-str (s mod) (xa-cg-str-into s 0 mod))
 
 ;; Materialize a case-folded symbol literal into a register from the interned symbol table or rt_val_t.
-(def xa-cg-sym-lit-into (sname reg mod)
+(def- xa-cg-sym-lit-into (sname reg mod)
   (let ((low (string-downcase sname)))
     (if (equal low "t")
       (xa-emit mod (mov-rrip reg "rt_val_t"))
@@ -451,7 +451,7 @@
         (xa-emit mod2 (mov-rrip reg lbl))))))
 
 ;; Materialize a symbol literal into rax.
-(def xa-cg-sym-lit (sname mod) (xa-cg-sym-lit-into sname 0 mod))
+(def- xa-cg-sym-lit (sname mod) (xa-cg-sym-lit-into sname 0 mod))
 
 ;; True when every symbol name in `symord` fits a 1-byte length prefix (`<= 255` bytes) for O(1)-length startup interning.
 (def- xa-init-syms-len-ok-p (symord) -> bool
@@ -543,13 +543,13 @@
     (xa-cat3 objpfx pfx (str id))))
 
 ;; Prepends reversed list `rxs` onto worklist `stk` as `(elem . slot)` entries so elements visit in forward order.
-(def xa-init-preintern-push-rev (rxs slot stk)
+(def- xa-init-preintern-push-rev (rxs slot stk)
   (if (null rxs)
     stk
     (xa-init-preintern-push-rev (cdr rxs) slot (cons (cons (car rxs) slot) stk))))
 
 ;; Explicit-stack pre-interner walking quoted datums in exact emission order without recursing on the compiler stack.
-(def xa-init-preintern-loop (stk maxs w mod)
+(def- xa-init-preintern-loop (stk maxs w mod)
   (if (null stk)
     (list maxs w mod)
     (let* ((it (car stk))
@@ -592,7 +592,7 @@
            (xa-init-preintern-loop stk1 max1 (fx+ w 1) mod)))))))
 
 ;; Pre-intern every symbol, string, and bignum inside a quoted datum and return `(maxs weight mod)` without emitting IR.
-(def xa-init-preintern-qval (qv slot maxs w mod)
+(def- xa-init-preintern-qval (qv slot maxs w mod)
   (xa-init-preintern-loop (list (cons qv slot)) maxs w mod))
 
 ;; Pre-intern all module quotes in emission order, returning `(maxs total-weight weighted-quos mod)`.
@@ -607,21 +607,21 @@
       (xa-init-preintern-quotes (cdr quos) slot nmax (fx+ totw qw) (cons (cons qw ent) wacc) nmod))))
 
 ;; Emit a pre-interned string literal load into register `reg` as pre-normalized numeric IR onto a reverse accumulator.
-(def xa-init-emit-str-buf (s reg qenv acc)
+(def- xa-init-emit-str-buf (s reg qenv acc)
   (if (fx= (len s) 0)
     (cons (list 16 reg "rt_val_empty_str") acc)
     (let ((lbl (xa-init-qenv-lbl "xstr_" (get (at qenv 1) s) (at qenv 3))))
       (cons (list 11 reg 2) (cons (list 15 reg lbl) acc)))))
 
 ;; Test whether a quoted datum can load directly into any GPR without runtime calls, GC, or clobbering rax/rsi.
-(def xa-init-qval-atom-p (qv)
+(def- xa-init-qval-atom-p (qv)
   (or (null qv)
       (and (numberp qv) (not (f64p qv)))
       (stringp qv)
       (symbolp qv)))
 
 ;; Emit a pre-interned atom (nil, int, str, sym) directly into GPR `dst` onto a reverse IR accumulator.
-(def xa-init-emit-qatom-dst (qv dst qenv acc)
+(def- xa-init-emit-qatom-dst (qv dst qenv acc)
   (cond
     ((null qv) (cons (list 4 dst 7) acc))
     ((and (numberp qv) (not (f64p qv)))
@@ -638,7 +638,7 @@
            (cons (list 16 dst lbl) acc)))))))
 
 ;; Tail-recursively emit remaining reversed list elements onto the running tail in `rax`, spilling only before compound cars.
-(def xa-init-emit-qlist-step (revs toff slot1 qenv acc kstk)
+(def- xa-init-emit-qlist-step (revs toff slot1 qenv acc kstk)
   (if (null revs)
     (xa-init-emit-qval-cont kstk qenv acc)
     (let ((el (car revs)))
@@ -651,7 +651,7 @@
           (cons (list 'list-r (cdr revs) toff slot1) kstk))))))
 
 ;; Continuation dispatcher for `xa-init-emit-qval-eval` keeping deep nested quoted datums in O(1) compiler stack.
-(def xa-init-emit-qval-cont (kstk qenv acc)
+(def- xa-init-emit-qval-cont (kstk qenv acc)
   (if (null kstk)
     acc
     (let* ((fr (car kstk))
@@ -695,7 +695,7 @@
            (xa-init-emit-qlist-step (nth 1 fr) (nth 2 fr) (nth 3 fr) qenv a1 rem)))))))
 
 ;; Explicit-stack evaluator emitting pre-normalized numeric IR for any quoted datum into GPR `dst`.
-(def xa-init-emit-qval-eval (qv dst slot qenv acc kstk)
+(def- xa-init-emit-qval-eval (qv dst slot qenv acc kstk)
   (cond
     ((xa-init-qval-atom-p qv)
      (xa-init-emit-qval-cont kstk qenv (xa-init-emit-qatom-dst qv dst qenv acc)))
@@ -738,7 +738,7 @@
          (xa-init-emit-qval-eval tail 0 slot1 qenv acc (cons (list 'list-c el0 (cdr revs) toff slot1) k0)))))))
 
 ;; Emit pre-normalized numeric IR materializing a pre-interned quoted datum into GPR `dst` (0=rax, 6=rsi, 7=rdi).
-(def xa-init-emit-qval-dst (qv dst slot qenv acc)
+(def- xa-init-emit-qval-dst (qv dst slot qenv acc)
   (xa-init-emit-qval-eval qv dst slot qenv acc nil))
 
 ;; Emit IR materializing a pre-interned quoted datum into `rax` directly onto a reverse IR accumulator.
@@ -746,7 +746,7 @@
   (xa-init-emit-qval-dst qv 0 slot qenv acc))
 
 ;; Stream-compile a slice of quotes one quote at a time directly from pre-normalized label-free IR into `csst`.
-(def xa-init-par-quotes-loop (quos slot o2p qenv csst)
+(def- xa-init-par-quotes-loop (quos slot o2p qenv csst)
   (if (null quos)
     csst
     (let* ((ent (car quos))
@@ -760,7 +760,7 @@
       (xa-init-par-quotes-loop (cdr quos) slot o2p qenv nsst))))
 
 ;; `pmap-vec` worker compiling one contiguous weight-balanced quote chunk into packed `(cpos plen pvec rels)` bytes.
-(def xa-init-par-quote-chunk (task)
+(def- xa-init-par-quote-chunk (task)
   (let* ((quos (nth 0 task))
          (slot (nth 1 task))
          (o2p (nth 2 task))
@@ -771,7 +771,7 @@
     (list cpos (nth 0 packed) (nth 1 packed) (nth 2 packed))))
 
 ;; Partition weighted quotes into up to `remk` contiguous order-preserving chunks balanced by node weight.
-(def xa-init-split-wquos (wquos remk target cur curw acc)
+(def- xa-init-split-wquos (wquos remk target cur curw acc)
   (cond
     ((null wquos)
      (reverse (if (null cur) acc (cons (reverse cur) acc))))
@@ -787,7 +787,7 @@
          (xa-init-split-wquos (cdr wquos) remk target (cons ent cur) nw acc))))))
 
 ;; Append packed quote chunks onto streaming assembler state `sst` in exact order without unpacking into cons cells.
-(def xa-init-merge-qchunks (res-vec idx n vbase pos gtbl acc)
+(def- xa-init-merge-qchunks (res-vec idx n vbase pos gtbl acc)
   (if (fx>= idx n)
     (list pos gtbl acc)
     (let* ((ch (at res-vec idx))
@@ -800,7 +800,7 @@
       (xa-init-merge-qchunks res-vec (fx+ idx 1) n vbase (fx+ pos cpos) gtbl nacc))))
 
 ;; Stream pre-interned quotes sequentially on the main thread when total quote weight is small (avoids a pmap-vec barrier).
-(def xa-init-stream-seq-quotes (quos slot qenv vbase sst)
+(def- xa-init-stream-seq-quotes (quos slot qenv vbase sst)
   (if (null quos)
     sst
     (let* ((ent (car quos))
@@ -829,7 +829,7 @@
         (xa-init-merge-qchunks res-vec 0 (vec-len res-vec) vbase (car sst) (nth 1 sst) (nth 2 sst))))))
 
 ;; Continuation dispatcher for `xa-init-build-qval-eval` keeping nested quoted datums in O(1) compiler stack.
-(def xa-init-build-qval-cont (ctx mod kstk)
+(def- xa-init-build-qval-cont (ctx mod kstk)
   (if (null kstk)
     (cons ctx mod)
     (let* ((fr (car kstk))
@@ -891,7 +891,7 @@
                  (cons (list 'qlist-c saved-out saved-el stail (cdr rest)) rem))))))))))
 
 ;; Explicit-stack startup code emitter materializing any quoted datum (atoms, f64, vectors, maps, and lists) into rax.
-(def xa-init-build-qval-eval (qv ctx mod kstk)
+(def- xa-init-build-qval-eval (qv ctx mod kstk)
   (cond
     ((null qv) (xa-init-build-qval-cont ctx (xa-emit mod (mov-ri 0 7)) kstk))
     ((numberp qv) (xa-init-build-qval-cont ctx (xa-cg-int qv mod) kstk))
@@ -1102,7 +1102,7 @@
   (xa-emit-data-fnclos-sel names mod nil nil acc))
 
 ;; Filter the module's function order down to names present in the explicit `(export ...)` set.
-(def xa-filter-export-names (names eset acc)
+(def- xa-filter-export-names (names eset acc)
   (if (null names)
     (reverse acc)
     (let ((nm (car names)))
@@ -1124,7 +1124,7 @@
 ;; Drop imported-module functions (qualified `mod/name`) that take unique parameters: they are library kit
 ;; internals (for example `crypto_mlkem_ntt/ntt-at`) that other modules call, never host entry points, so the
 ;; host-resolvable export table leaves them out instead of rejecting the whole program.
-(def xa-host-export-filter (names utbl acc)
+(def- xa-host-export-filter (names utbl acc)
   (if (null names)
     (reverse acc)
     (let ((nm (car names)))
@@ -1249,13 +1249,13 @@
         (t nil)))))
 
 ;; Advance `i` past contiguous ASCII decimal digits in `s` up to `n`.
-(def xa-skip-digits (s i n)
+(def- xa-skip-digits (s i n)
   (if (and (fx< i n) (let ((c (char-code-at s i))) (and (fx>= c 48) (fx<= c 57))))
     (xa-skip-digits s (fx+ i 1) n)
     i))
 
 ;; Skip an optional parallel-chunk prefix `_c<digits>_` starting at `pos` in `lbl`, returning the index after it.
-(def xa-skip-chunk-pfx (lbl pos n)
+(def- xa-skip-chunk-pfx (lbl pos n)
   (if (and (fx>= (fx- n pos) 4) (string-eq-at lbl pos "_c"))
     (let ((p (xa-skip-digits lbl (fx+ pos 2) n)))
       (if (and (fx> p (fx+ pos 2)) (fx< p n) (fx= (char-code-at lbl p) 95))
@@ -1275,33 +1275,8 @@
           nil))
       nil)))
 
-;; Emit `BTBL` entries mapping lifted-lambda closure labels to their owning function's name symbol,
-;; plus a `name = 0` barrier entry before trailing top-level lambdas in non-XAO builds.
-(def xa-emit-data-lam-btbl-loop (items mod acc)
-  (if (null items)
-    acc
-    (let ((it (car items)))
-      (if (and (pairp it) (equal (car it) 0) (pairp (cdr it)) (stringp (nth 1 it)))
-        (let ((clbl (nth 1 it)))
-          (if (equal clbl "xa_bt_top_bar_mark")
-            (xa-asm acc
-              (quad-data 1)
-              (quad-data 0)
-              (quad-label "xa_bt_top_bar")
-              (xa-emit-data-lam-btbl-loop (cdr items) mod))
-            (let ((fid (xa-parse-lam-btbl-fid clbl (xa-cmod-xcmobjpfx mod))))
-              (if (null fid)
-                (xa-emit-data-lam-btbl-loop (cdr items) mod acc)
-                (let ((elbl (xa-obj-sym "xen_" fid mod)))
-                  (xa-asm acc
-                    (quad-label elbl)
-                    (quad-label clbl)
-                    (quad-data 0)
-                    (xa-emit-data-lam-btbl-loop (cdr items) mod)))))))
-        (xa-emit-data-lam-btbl-loop (cdr items) mod acc)))))
-
 ;; Emit `(name-ptr, call-count, cycle-total)` profiling table entries (`xpc_*_c`/`xpc_*_t`) for every module function.
-(def xa-emit-data-prof-loop (names mod acc)
+(def- xa-emit-data-prof-loop (names mod acc)
   (if (null names)
     (xa-emit-exports-term-onto acc)
     (let* ((fname (car names))
@@ -1327,13 +1302,13 @@
       (xa-emit-data-prof-loop (xa-cmod-xcmfunord mod) mod b1))))
 
 ;; Read whole literal qword records; a relocation or any other directive ends the run.
-(def xa-air-pool-qwords (xs words)
+(def- xa-air-pool-qwords (xs words)
   (if (and (pairp xs) (eq (caar xs) 46) (numberp (cadr (car xs))))
     (xa-air-pool-qwords (cdr xs) (cons (cadr (car xs)) words))
     (cons words xs)))
 
 ;; Compare full payloads after the first-word lookup: distinct tables can share the same first word.
-(def xa-air-pool-qwords-find (words bucket)
+(def- xa-air-pool-qwords-find (words bucket)
   (cond
     ((null bucket) nil)
     ((equal words (caar bucket)) (cdar bucket))
@@ -1350,7 +1325,7 @@
 
 ;; Pool immutable backend-generated numeric constants (large `xb*_dr_` tables and 1..2-qword FP/SIMD pool slots),
 ;; leaving addresses, strings, boxed data and mutable globals alone.
-(def xa-air-pool-raw-data-loop (xs table aliases acc)
+(def- xa-air-pool-raw-data-loop (xs table aliases acc)
   (if (null xs)
     (cons aliases acc)
     (let* ((f (car xs)) (lab (cadr xs)) (nm (if (and (pairp lab) (eq (car lab) 0)) (cadr lab) nil)) (body (cddr xs))
@@ -1376,7 +1351,7 @@
 
 ;; Bind every original relocation target at its canonical payload. Put aliases before the canonical label so the
 ;; canonical symbol still spans the full record in object symbol tables.
-(def xa-air-pool-raw-data-aliases (xs aliases acc)
+(def- xa-air-pool-raw-data-aliases (xs aliases acc)
   (if (null xs)
     acc
     (let* ((f (car xs))
@@ -1418,11 +1393,11 @@
     (->> d12 (xa-emit-data-prof-table mod) (xa-emit-user-data-globals mod) reverse)))
 
 ;; Build user `.data` with optional constant pooling and `BTBL2` backtrace table (retains all closures for JIT/legacy).
-(def xa-build-user-data-opts (mod pool-p btbl-p)
+(def- xa-build-user-data-opts (mod pool-p btbl-p)
   (xa-build-user-data-opts-live mod pool-p btbl-p nil))
 
 ;; Append compact 16-byte `BTBL2` metadata (`1112817987`) symbolizing native return addresses without requiring `xclo_*`.
-(def xa-emit-data-btbl (mod acc)
+(def- xa-emit-data-btbl (mod acc)
   (->> acc
     xa-emit-exports-btbl2-term-onto
     (xa-emit-data-btbl2-body (xa-cmod-xcmfunord mod) mod)
@@ -1479,26 +1454,6 @@
     (let* ((frec (cdr (xa-sb-get (car names) (xa-cmod-xcmfuns mod))))
            (elbl (xa-obj-sym "xen_" (car frec) mod)))
       (xa-build-xen-set (cdr names) mod (xa-sb-put elbl t m)))))
-
-;; Emit lifted-lambda `BTBL` entries strictly when their owning `xen_<fid>` symbol exists in `xen-set`.
-(def- xa-emit-data-lam-btbl-live (items mod xen-set acc)
-  (if (null items)
-    acc
-    (let ((it (car items)))
-      (if (and (pairp it) (equal (car it) 0) (pairp (cdr it)) (stringp (nth 1 it)))
-        (let ((clbl (nth 1 it)))
-          (if (equal clbl "xa_bt_top_bar_mark")
-            (xa-asm acc (quad-data 1) (quad-data 0) (quad-label "xa_bt_top_bar")
-              (xa-emit-data-lam-btbl-live (cdr items) mod xen-set))
-            (let ((fid (xa-parse-lam-btbl-fid clbl (xa-cmod-xcmobjpfx mod))))
-              (if (null fid)
-                (xa-emit-data-lam-btbl-live (cdr items) mod xen-set acc)
-                (let ((elbl (xa-obj-sym "xen_" fid mod)))
-                  (if (not (xa-sb-has-p elbl xen-set))
-                    (xa-emit-data-lam-btbl-live (cdr items) mod xen-set acc)
-                    (xa-asm acc (quad-label elbl) (quad-label clbl) (quad-data 0)
-                      (xa-emit-data-lam-btbl-live (cdr items) mod xen-set))))))))
-        (xa-emit-data-lam-btbl-live (cdr items) mod xen-set acc)))))
 
 ;; Drop dead 7-item `xa-rt-data-bclo` static closure records (`align8, label, qdata 10272, qlabel flbl, ...`)
 ;; from forward `xcmdata` whose `flbl` was shaken out of `kept-flbls`.
@@ -1560,7 +1515,7 @@
          (reverse (xa-emit-user-data-globals mod2 (if (xa-sb-has-p "xa_prof_table" live-m) (xa-emit-data-prof-table mod2 d12) d12))))))))
 
 ;; Build function-shaken user `.data` keeping `BTBL2` backtrace metadata enabled.
-(def xa-build-user-data-shaken-fns (mod live-m kept-fns kept-flbls)
+(def- xa-build-user-data-shaken-fns (mod live-m kept-fns kept-flbls)
   (xa-build-user-data-shaken-fns-opts mod live-m kept-fns kept-flbls t))
 
 ;; Pooled user data shaking dead `xa_exports_table`, `btbl`, `xen_*`, `xclo_*`, and `xa_prof_table` when unreferenced.
@@ -1625,7 +1580,7 @@
             (cons (list (car lay) g1 a1) (xa-par-add-event-defs evts g1 sdefs))))))))
 
 ;; Export only named labels, in reverse definition order matching the worker's original IR walk.
-(def xa-par-add-event-defs (evts tbl acc)
+(def- xa-par-add-event-defs (evts tbl acc)
   (if (null evts)
     acc
     (let ((ev (car evts)))
@@ -1637,13 +1592,13 @@
         (xa-par-add-event-defs (cdr evts) tbl acc)))))
 
 ;; Pack bytes `[lo, hi)` (`1 <= hi - lo <= 6`) of `s` little-endian into a fixnum code chunk (`len` in bits 56..63).
-(def- xa-par-pack-str-word (s lo hi shift acc)
+(def xa-par-pack-str-word (s lo hi shift acc)
   (if (fx>= lo hi)
     acc
     (xa-par-pack-str-word s (fx+ lo 1) hi (fx+ shift 8) (fxor acc (fxshl (char-code-at s lo) shift)))))
 
 ;; Count total packed `i64-vec` words in reversed code accumulator `cacc` with zero allocations.
-(def- xa-par-count-cacc (cacc (acc i64)) -> i64
+(def xa-par-count-cacc (cacc (acc i64)) -> i64
   (if (null cacc)
     acc
     (let ((el (car cacc)))
@@ -1659,7 +1614,7 @@
       (xa-par-fill-str s lo cacc (fx+ rev-idx 1) (fx- dst 1) (i64-vec-set out dst w) rels-fwd))))
 
 ;; Fill `!i64-vec` `out` in place from `dst` downward while collecting indexed relocations in `rels-fwd`.
-(def- xa-par-fill-cacc (cacc (rev-idx i64) (dst i64) (out !i64-vec) rels-fwd)
+(def xa-par-fill-cacc (cacc (rev-idx i64) (dst i64) (out !i64-vec) rels-fwd)
   (if (null cacc)
     (list rev-idx out rels-fwd)
     (let ((el (car cacc)))

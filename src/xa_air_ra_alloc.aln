@@ -617,7 +617,7 @@
 
 ;; Returns nil for no conflict, the only conflicting occupancy record, or 'many. Eviction can never
 ;; take a second conflicting occupant, so stop there instead of materializing and traversing a list.
-(def- xa-air-ra-lx-conflict (occ rs s first)
+(def xa-air-ra-lx-conflict (occ rs s first)
   (cond
     ((null occ) first)
     ((and (fx>= (car (car occ)) s) (xa-air-ra-ranges-meet-p (car (cdr (car occ))) rs))
@@ -1186,17 +1186,6 @@
     -1
     (let ((i (get idx-m r)))
       (if (and (not (null i)) (not (fx= (fxand cmask (fxshl 1 i)) 0))) i -1))))
-
-;; Copies `src[i..n)` (`i64-vec` or `vec`) into `!i64-vec` `dst`.
-(def- xa-air-ra-copy-ui64v (src (i i64) (n i64) (dst !i64-vec)) -> !i64-vec
-  (if (fx>= i n)
-    dst
-    (xa-air-ra-copy-ui64v src (fx+ i 1) n (i64-vec-set dst i (if (i64-vecp src) (i64-vec-ref src i) (vec-ref src i))))))
-
-(def- xa-air-ra-ls-step (iv cx st)
-  (let* ((p0 (vec-ref st 5)) (pn (if (i64-vecp p0) (i64-vec-len p0) (vec-len p0))))
-    (xa-air-ra-ls-loop-u (list iv) cx (vec-ref st 0) (vec-ref st 1) (vec-ref st 2) (vec-ref st 3) (vec-ref st 4)
-      (if (i64-vecp p0) p0 (xa-air-ra-copy-ui64v p0 0 pn (i64-vec-make pn -1))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Scratch register pressure. Where a function has safepoints, a raw (non-`val`) integer may only use the caller-saved

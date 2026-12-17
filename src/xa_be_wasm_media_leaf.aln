@@ -603,7 +603,7 @@
         (if (null tm) m (xa-be-wasm-gd-pred-ops (xa-air-term-args tm) m))))))
 
 ;; Match a 0-param 1-inst non-handler jump block `(= (r val) (l.load (type val) v (i off))) ; (jump j r)` with `uc[r]==1`.
-(def xa-be-wasm-dm-load-jump (blk uc)
+(def- xa-be-wasm-dm-load-jump (blk uc)
   (if (or (null blk) (pairp (xa-air-blk-params blk)) (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler")
           (not (fx= (xa-air-v-ninsts (xa-air-blk-insts blk)) 1)))
     nil
@@ -623,7 +623,7 @@
 
 ;; Match a 0-param non-handler jump block `(= (r val) (call.rt (sym rnm) args...)) ; (jump j r [(i 0)])` with `uc[r]==1`,
 ;; allowing a cold-sunk single-use `(= (kv val) (h.const (i 1)))` prefix feeding `rt_b_vec_ref` (dropped by `rt_wasm_vref1`).
-(def xa-be-wasm-dm-rt-jump (blk uc)
+(def- xa-be-wasm-dm-rt-jump (blk uc)
   (let* ((is (if (null blk) nil (xa-air-blk-insts blk)))
          (ni (if (null is) 0 (xa-air-v-ninsts is)))
          (h1 (if (fx= ni 2) (xa-be-wasm-gd-hconst-i (xa-air-v-inst-at is 0) 1 uc) nil)))
@@ -1602,7 +1602,7 @@
 ;;; ============================================================================
 
 ;; Peek next non-`dbg` item in forward post-coloring stream `xs`, returning `(cons rest-from-item dbg-rev)` or nil.
-(def- xa-be-wasm-pcp-next (xs drev)
+(def xa-be-wasm-pcp-next (xs drev)
   (cond
     ((null xs) nil)
     ((and (pairp (car xs)) (eq (car (car xs)) 'dbg)) (xa-be-wasm-pcp-next (cdr xs) (cons (car xs) drev)))

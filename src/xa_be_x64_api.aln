@@ -5,7 +5,7 @@
 ;; Classify a hoistable stub move as `(list kind dst read-key)`: kind 'reg (GPR destination) or 'slot (8-byte
 ;; `[rbp + off]` destination below the GC count header), read-key the GPR id or slot offset it reads (nil for an
 ;; immediate). Only non-faulting, flag-free moves qualify; anything else is nil.
-(def xa-be-x64-sh-mov-info (ins)
+(def- xa-be-x64-sh-mov-info (ins)
   (let ((op (car ins)))
     (case op
       (1
@@ -39,7 +39,7 @@
 
 ;; Return `(cons moves lt)` when the instructions from index `i` are 1..2 hoistable moves then `(7 lt)` to a local
 ;; label, else nil.
-(def xa-be-x64-sh-stub (iv i n k acc)
+(def- xa-be-x64-sh-stub (iv i n k acc)
   (if (fx>= i n)
     nil
     (let* ((ins (vec-ref iv i))
@@ -55,7 +55,7 @@
         (t (xa-be-x64-sh-stub iv (fx+ i 1) n (fx+ k 1) (cons ins acc)))))))
 
 ;; True when the access `[disp, disp + w)` overlaps the 8-byte slot at `off`.
-(def xa-be-x64-sh-overlap-p (disp w off)
+(def- xa-be-x64-sh-overlap-p (disp w off)
   (and (fx< disp (fx+ off 8)) (fx> (fx+ disp w) off)))
 
 ;; Classify how `ins` touches the 8-byte frame slot `[rbp + off]`: 'kill (exact full overwrite, or the frame teardown
@@ -98,14 +98,14 @@
 
 ;; True when the `pause` at index `i` is the unreachable tail of a noreturn trap call (any other `pause`, such as a
 ;; spin-wait hint, falls through like an ordinary instruction).
-(def xa-be-x64-sh-pause-exit-p (iv i)
+(def- xa-be-x64-sh-pause-exit-p (iv i)
   (and (fx> i 0)
        (let ((p (vec-ref iv (fx- i 1))))
          (and (fx= (car p) 9) (xa-be-x64-gcd-noreturn-lbl-p (nth 1 p))))))
 
 ;; At a function exit or noreturn transfer reading GPR mask `mask`, a raw slot is dead and a register is dead unless
 ;; read; a counted GC-root slot ('groot) is not, since the frame may still be scanned (only the teardown kills it).
-(def xa-be-x64-sh-exit-ok-p (kind dst mask)
+(def- xa-be-x64-sh-exit-ok-p (kind dst mask)
   (cond
     ((eq kind 'slot) t)
     ((eq kind 'groot) nil)
@@ -122,7 +122,7 @@
 
 ;; First instruction index of a path starting at `s`: a path start at a label (already marked covered) begins at the
 ;; instruction after it.
-(def xa-be-x64-sh-path-body (iv n s)
+(def- xa-be-x64-sh-path-body (iv n s)
   (if (and (fx< s n) (fx= (car (vec-ref iv s)) 0)) (fx+ s 1) s))
 
 ;; Forward walk from index `i` proving that location `dst` ('reg GPR id or 'slot rbp offset) is overwritten before any
@@ -187,7 +187,7 @@
 
 ;; True when every destination of `moves` is dead at instruction index `start`; slot destinations at or above `gc-lo`
 ;; (the counted GC-root region) are walked as 'groot.
-(def xa-be-x64-sh-moves-dead-p (moves iv n lbl-pos start call-arity-m gc-lo)
+(def- xa-be-x64-sh-moves-dead-p (moves iv n lbl-pos start call-arity-m gc-lo)
   (if (null moves)
     t
     (let* ((mi (xa-be-x64-sh-mov-info (car moves)))
@@ -199,7 +199,7 @@
 ;; Lowest offset of the counted GC-root slot region `[rbp - 8 * (count + 1), rbp - 16]` of a framed function, read from
 ;; its prologue `push rbp; mov rbp, rsp; push count`; fail-closed (every slot counted) when no such prologue is found or
 ;; the count header `[rbp - 8]` is ever written.
-(def xa-be-x64-sh-gc-lo (iv n)
+(def- xa-be-x64-sh-gc-lo (iv n)
   (let ((pidx (xa-be-x64-sh-find-push iv 0 (if (fx< n 16) n 16))))
     (if (or (fx< pidx 0) (fx>= (fx+ pidx 2) n)
             (not (xa-be-x64-rtc-ins3-p (vec-ref iv (fx+ pidx 1)) 1 5 4))
@@ -211,14 +211,14 @@
       (fx- -8 (fx* 8 (nth 1 (vec-ref iv (fx+ pidx 2))))))))
 
 ;; Index of the first frame push `push rbp` in `iv` before index `lim`, or -1.
-(def xa-be-x64-sh-find-push (iv i lim)
+(def- xa-be-x64-sh-find-push (iv i lim)
   (cond
     ((fx>= i lim) -1)
     ((xa-be-x64-gs-push-rbp-p (vec-ref iv i)) i)
     (t (xa-be-x64-sh-find-push iv (fx+ i 1) lim))))
 
 ;; True when some instruction from index `i` stores to (any byte of) the count header `[rbp - 8]`.
-(def xa-be-x64-sh-hdr-written-p (iv i n)
+(def- xa-be-x64-sh-hdr-written-p (iv i n)
   (cond
     ((fx>= i n) nil)
     ((let ((ins (vec-ref iv i)))
@@ -230,7 +230,7 @@
     (t (xa-be-x64-sh-hdr-written-p iv (fx+ i 1) n))))
 
 ;; GPR read mask of a cmp/test flag setter (ops 10/13 read one register, 22/28 two), or -1 for any other op.
-(def xa-be-x64-sh-flag-src-mask (ins)
+(def- xa-be-x64-sh-flag-src-mask (ins)
   (case (car ins)
     ((10 13) (fxshl 1 (nth 1 ins)))
     ((22 28) (fxor (fxshl 1 (nth 1 ins)) (fxshl 1 (nth 2 ins))))
@@ -240,7 +240,7 @@
 ;; constant (`cmp-ri`) or zero (`test r, r`), equality is predicted false (`ne` taken) and signed orderings taken; a
 ;; tag/bit-mask test is predicted clean (`e` taken, `ne` not); sign/overflow traps are predicted clear. Register
 ;; pair equality/ordering and unsigned range checks have no prior and are never hoisted.
-(def xa-be-x64-sh-hot-arm-p (fs cc)
+(def- xa-be-x64-sh-hot-arm-p (fs cc)
   (let* ((op (car fs))
          (zero-test (and (fx= op 28) (fx= (nth 1 fs) (nth 2 fs))))
          (mask-test (or (fx= op 13) (and (fx= op 28) (not zero-test))))
@@ -254,7 +254,7 @@
 
 ;; Classify a condition-code string by its bytes: 1 `e`, 2 `ne`, 3 signed ordering (`g`/`ge`/`l`/`le`), 4 `ns`/`no`,
 ;; 0 anything else.
-(def xa-be-x64-sh-cc-class (cc)
+(def- xa-be-x64-sh-cc-class (cc)
   (let ((n (len cc)))
     (cond
       ((fx= n 1)
@@ -274,14 +274,14 @@
       (t 0))))
 
 ;; GPR write mask of hoistable `moves`.
-(def xa-be-x64-sh-moves-wmask (moves acc)
+(def- xa-be-x64-sh-moves-wmask (moves acc)
   (if (null moves)
     acc
     (let ((mi (xa-be-x64-sh-mov-info (car moves))))
       (xa-be-x64-sh-moves-wmask (cdr moves) (if (eq (car mi) 'reg) (fxor acc (fxshl 1 (nth 1 mi))) acc)))))
 
 ;; Location keys (GPR ids 0..15 and negative slot offsets) that `moves` read or write, prepended onto `acc`.
-(def xa-be-x64-sh-locs (moves acc)
+(def- xa-be-x64-sh-locs (moves acc)
   (if (null moves)
     acc
     (let* ((mi (xa-be-x64-sh-mov-info (car moves)))
@@ -305,7 +305,7 @@
       (xa-be-x64-sh-body-lbl-pos iv (fx+ i 1) n (if (fx= (car ins) 0) (put m (nth 1 ins) i) m)))))
 
 ;; True when `iv` from index `i` contains `(140 "e" _)` (`sete`), the idiom that can seed fixnum-flag implications.
-(def xa-be-x64-sh-has-sete-p (iv i n)
+(def- xa-be-x64-sh-has-sete-p (iv i n)
   (cond
     ((fx>= i n) nil)
     ((let ((ins (vec-ref iv i))) (and (fx= (car ins) 140) (equal (nth 1 ins) "e"))) t)
@@ -314,7 +314,7 @@
 ;; True when any move in `moves` stores a register into a frame slot (`mov [rbp + off], r`): alien-ir-verify carries
 ;; fixnum provenance ('fx) through every aligned rbp slot, counted GC root or raw area alike, and a reload restores
 ;; it, so such a store must stay below the fixnum-proving `test r, 7`.
-(def xa-be-x64-sh-moves-reg-store-p (moves)
+(def- xa-be-x64-sh-moves-reg-store-p (moves)
   (cond
     ((null moves) nil)
     ((let ((ins (car moves))) (and (fx= (car ins) 3) (fx= (nth 1 ins) 5))) t)
@@ -322,7 +322,7 @@
 
 ;; True when any move in `moves` copies or stores a register (`mov-rr` / `mov-mr`): only those can read the witness
 ;; register an implied `test f, f` guard proves, since a slot load or an immediate never reads a register.
-(def xa-be-x64-sh-moves-read-reg-p (moves)
+(def- xa-be-x64-sh-moves-read-reg-p (moves)
   (cond
     ((null moves) nil)
     ((let ((op (car (car moves)))) (or (fx= op 1) (fx= op 3))) t)
@@ -333,7 +333,7 @@
 ;; idiom for flag `f`: alien-ir-verify kills an implication `(f . w)` on every write of `f` or `w` and on every call,
 ;; so with `r` = `f`, or `r` = a would-be witness `w`, no implied proof through it reaches the following `test f, f`.
 ;; A label, a transfer or `(141 f)` ends the scan with nil (an implication may reach the test).
-(def xa-be-x64-sh-reg-killed-p (iv i r f)
+(def- xa-be-x64-sh-reg-killed-p (iv i r f)
   (if (fx< i 0)
     nil
     (let* ((ins (vec-ref iv i))
@@ -356,7 +356,7 @@
 
 ;; True when every register a `mov-rr` / `mov-mr` in `moves` reads is killed before the flag test at `fi`
 ;; (xa-be-x64-sh-reg-killed-p), so none of them can be the witness of an implied proof on flag `f`.
-(def xa-be-x64-sh-srcs-killed-p (moves iv fi f)
+(def- xa-be-x64-sh-srcs-killed-p (moves iv fi f)
   (cond
     ((null moves) t)
     ((let* ((ins (car moves))
@@ -372,7 +372,7 @@
 ;; may reach it through a register the move reads: only the `ne` edge carries one (alien-ir-verify
 ;; xav-impl-guard-edge; `je` is never a hot arm of `test f, f`), and none survives an in-block write of `f` or of the
 ;; witness (xa-be-x64-sh-reg-killed-p).
-(def xa-be-x64-sh-guard-hazard-p (iv fi moves has-sete-p)
+(def- xa-be-x64-sh-guard-hazard-p (iv fi moves has-sete-p)
   (let* ((fs (vec-ref iv fi))
          (op (car fs))
          (prev (if (fx> fi 0) (vec-ref iv (fx- fi 1)) nil))
@@ -392,7 +392,7 @@
       (t nil))))
 
 ;; Index of the first local label after the entry label (the end of the straight-line entry prefix), or `n`.
-(def xa-be-x64-sh-first-lbl (iv i n)
+(def- xa-be-x64-sh-first-lbl (iv i n)
   (cond
     ((fx>= i n) n)
     ((and (fx= (car (vec-ref iv i)) 0) (xa-be-x64-peep-local-lbl-p (nth 1 (vec-ref iv i)))) i)
@@ -401,7 +401,7 @@
 ;; Collect rewrites `(list flag-idx jcc-idx moves lt)` for every `cmp/test; (5 cc Ls)` past the entry prefix whose
 ;; stub moves leave the flag setter's inputs intact, preserve fixnum-guard R1 patterns, and are dead on fall-through.
 ;; A candidate touching a location an earlier accepted candidate touches is skipped, so rewrites stay independent.
-(def xa-be-x64-sh-collect (iv i n lbl-pos call-arity-m safe-min gc-lo has-sete-p touched acc)
+(def- xa-be-x64-sh-collect (iv i n lbl-pos call-arity-m safe-min gc-lo has-sete-p touched acc)
   (if (fx>= i n)
     (reverse acc)
     (let ((ins (vec-ref iv i)))
@@ -426,7 +426,7 @@
         (xa-be-x64-sh-collect iv (fx+ i 1) n lbl-pos call-arity-m safe-min gc-lo has-sete-p touched acc)))))
 
 ;; Rebuild the IR inserting each candidate's moves before its flag setter (`ins-m`) and retargeting its branch (`tgt-m`).
-(def xa-be-x64-sh-apply (iv i n ins-m tgt-m acc)
+(def- xa-be-x64-sh-apply (iv i n ins-m tgt-m acc)
   (if (fx>= i n)
     (reverse acc)
     (let* ((ins (vec-ref iv i))
@@ -437,21 +437,21 @@
         (cons (if (null nt) ins (list 5 (nth 1 ins) nt)) acc1)))))
 
 ;; Index candidate rewrites as `(cons flag-idx -> moves, jcc-idx -> lt)` maps.
-(def xa-be-x64-sh-maps (cands ins-m tgt-m)
+(def- xa-be-x64-sh-maps (cands ins-m tgt-m)
   (if (null cands)
     (cons ins-m tgt-m)
     (let ((c (car cands)))
       (xa-be-x64-sh-maps (cdr cands) (put ins-m (nth 0 c) (nth 2 c)) (put tgt-m (nth 1 c) (nth 3 c))))))
 
 ;; True when every slot destination among `moves` lies at or above `safe-min` (slots below it may be aliased).
-(def xa-be-x64-sh-moves-safe-p (moves safe-min)
+(def- xa-be-x64-sh-moves-safe-p (moves safe-min)
   (cond
     ((null moves) t)
     ((let ((mi (xa-be-x64-sh-mov-info (car moves)))) (and (eq (car mi) 'slot) (fx< (nth 1 mi) safe-min))) nil)
     (t (xa-be-x64-sh-moves-safe-p (cdr moves) safe-min))))
 
 ;; True when the stub starting after a label at `xs` is 1..2 hoistable moves then a jump to a local label.
-(def xa-be-x64-sh-stub-list-p (xs k)
+(def- xa-be-x64-sh-stub-list-p (xs k)
   (cond
     ((null xs) nil)
     ((fx= (car (car xs)) 7) (and (fx> k 0) (xa-be-x64-peep-local-lbl-p (nth 1 (car xs)))))
@@ -469,7 +469,7 @@
 
 ;; Stub-hoisting machinery for a function whose prechecks passed: label map, candidate collection, rewrite and
 ;; join-reload forwarding.
-(def xa-be-x64-stub-hoist-run (ir call-arity-m safe-min)
+(def- xa-be-x64-stub-hoist-run (ir call-arity-m safe-min)
   (if (null ir)
     ir
     (let* ((iv (xa-air-list-to-vec ir))
@@ -492,7 +492,7 @@
 
 ;; The register `r` with `[rbp + off] == r` guaranteed on the edge leaving index `j` (a store at `j`, or a store at
 ;; `j - 1` followed by a register-only cmp/test at `j`), or nil.
-(def xa-be-x64-jrf-fact (iv j off)
+(def- xa-be-x64-jrf-fact (iv j off)
   (if (fx< j 0)
     nil
     (let ((ins (vec-ref iv j)))
@@ -536,7 +536,7 @@
 
 ;; Rewrite pass: for each label run starting a reload `(2 d 5 off)`, forward the agreed register when the fall-through
 ;; predecessor (if any) and every jump predecessor store the same register to the slot.
-(def xa-be-x64-jrf-rw (iv i n pm acc)
+(def- xa-be-x64-jrf-rw (iv i n pm acc)
   (if (fx>= i n)
     (reverse acc)
     (let ((ins (vec-ref iv i)))
@@ -560,20 +560,20 @@
         (xa-be-x64-jrf-rw iv (fx+ i 1) n pm (cons ins acc))))))
 
 ;; Labels of the run of consecutive label instructions ending at index `j` (scanning backwards).
-(def xa-be-x64-jrf-run-lbls (iv j acc)
+(def- xa-be-x64-jrf-run-lbls (iv j acc)
   (if (and (fx>= j 0) (fx= (car (vec-ref iv j)) 0))
     (xa-be-x64-jrf-run-lbls iv (fx- j 1) (cons (nth 1 (vec-ref iv j)) acc))
     acc))
 
 ;; True when `ins` never falls through (unconditional jump, return or indirect jump). A `pause` is treated as
 ;; falling through, which only forgoes forwarding after an unreachable trap tail.
-(def xa-be-x64-jrf-term-p (ins)
+(def- xa-be-x64-jrf-term-p (ins)
   (case (car ins)
     ((7 8 21 60) t)
     (else nil)))
 
 ;; Concatenate the jump-predecessor facts of labels `ls`; 'bad when any label is non-local or has a bad fact.
-(def xa-be-x64-jrf-label-facts (ls pm acc)
+(def- xa-be-x64-jrf-label-facts (ls pm acc)
   (cond
     ((null ls) acc)
     ((not (xa-be-x64-peep-local-lbl-p (car ls))) 'bad)
@@ -584,7 +584,7 @@
          (xa-be-x64-jrf-label-facts (cdr ls) pm (xa-append-fast fs acc)))))))
 
 ;; True when the fact list `fs` contains 'bad.
-(def xa-be-x64-jrf-any-bad-p (fs)
+(def- xa-be-x64-jrf-any-bad-p (fs)
   (cond
     ((null fs) nil)
     ((eq (car fs) 'bad) t)
@@ -604,11 +604,11 @@
 ;; `rt_X` enters with the same stack alignment, and its result returns straight to the caller.
 
 ;; True when `ins` is the 3-field instruction `(op a b)` over fixnum operands (no generic list equality).
-(def xa-be-x64-rtc-ins3-p (ins op a b)
+(def- xa-be-x64-rtc-ins3-p (ins op a b)
   (and (fx= (car ins) op) (fx= (nth 1 ins) a) (fx= (nth 2 ins) b)))
 
 ;; True for the MV-marker clear `mov qword gs:[224], 0`.
-(def xa-be-x64-rtc-mv-clear-p (ins)
+(def- xa-be-x64-rtc-mv-clear-p (ins)
   (and (fx= (car ins) 150) (fx= (nth 1 ins) 224) (equal (nth 2 ins) 0)))
 
 ;; Return the epilogue instructions starting `xs` (callee-saved restores from rbp slots, `mov rsp, rbp; pop rbp`)
@@ -702,7 +702,7 @@
 
 ;; True when `xa-be-x64-rt-tailcall` would rewrite some call of `xs` (its first rewrite site is the first position
 ;; passing the same test), so a list without one is kept as is.
-(def xa-be-x64-rt-tailcall-any-p (xs)
+(def- xa-be-x64-rt-tailcall-any-p (xs)
   (cond
     ((null xs) nil)
     ((let ((ins (car xs)))
@@ -791,7 +791,7 @@
 
 ;; Collect the indices of every frame push `(18 5)` in `iv`, requiring each to be followed by `mov rbp, rsp`;
 ;; returns -1 on a malformed frame push.
-(def xa-be-x64-gs-pushes (iv i n acc)
+(def- xa-be-x64-gs-pushes (iv i n acc)
   (cond
     ((fx>= i n) acc)
     ((xa-be-x64-gs-push-rbp-p (vec-ref iv i))
@@ -840,7 +840,7 @@
              (t (xa-be-x64-gs-flags-walk iv n lbl-pos (fx+ i 1) wl seen b1)))))))))
 
 ;; True when r11 and RFLAGS are dead at every frame-push index in `ps`.
-(def xa-be-x64-gs-clobber-ok-p (ps iv n lbl-pos)
+(def- xa-be-x64-gs-clobber-ok-p (ps iv n lbl-pos)
   (if (null ps)
     t
     (let ((lc (xa-be-x64-gs-local-clobber iv (car ps) n nil nil 24)))
@@ -852,7 +852,7 @@
 
 ;; Straight-line r11/RFLAGS check from frame push index `i`: 'dead once both are written before any read, 'live on a
 ;; read first, 'unknown at control flow, a label or after `k` instructions (the caller then runs the CFG walks).
-(def xa-be-x64-gs-local-clobber (iv i n r11-done fl-done k)
+(def- xa-be-x64-gs-local-clobber (iv i n r11-done fl-done k)
   (if (or (fx>= i n) (fx<= k 0))
     'unknown
     (let* ((ins (vec-ref iv i))
@@ -881,7 +881,7 @@
 
 ;; Cheap list precheck for guard sinking: the entry labels are followed by the fast guard, something other than the
 ;; frame push comes next, and some frame push exists later.
-(def xa-be-x64-gs-precheck (xs)
+(def- xa-be-x64-gs-precheck (xs)
   (cond
     ((null xs) nil)
     ((fx= (car (car xs)) 0) (xa-be-x64-gs-precheck (cdr xs)))
@@ -892,23 +892,23 @@
           (xa-be-x64-gs-has-push-p (cdr (cdr (cdr xs))))))))
 
 ;; True when `xs` contains a frame push `(18 5)`.
-(def xa-be-x64-gs-has-push-p (xs)
+(def- xa-be-x64-gs-has-push-p (xs)
   (cond
     ((null xs) nil)
     ((xa-be-x64-gs-push-rbp-p (car xs)) t)
     (t (xa-be-x64-gs-has-push-p (cdr xs)))))
 
 ;; True for a frame push `push rbp` `(18 5)`.
-(def xa-be-x64-gs-push-rbp-p (ins)
+(def- xa-be-x64-gs-push-rbp-p (ins)
   (and (fx= (car ins) 18) (fx= (nth 1 ins) 5)))
 
 ;; True when `a b c` are the 3-instruction fast stack guard `mov r11, gs:[504]; cmp rsp, r11; jbe rt_sb_stack_err`.
-(def xa-be-x64-gs-fast-guard-p (a b c)
+(def- xa-be-x64-gs-fast-guard-p (a b c)
   (and (xa-be-x64-rtc-ins3-p a 70 11 504) (xa-be-x64-rtc-ins3-p b 22 4 11)
        (fx= (car c) 5) (equal (nth 2 c) "rt_sb_stack_err") (equal (nth 1 c) "be")))
 
 ;; Index of the first non-label instruction of `iv` from `i`.
-(def xa-be-x64-gs-skip-lbls (iv i n)
+(def- xa-be-x64-gs-skip-lbls (iv i n)
   (if (and (fx< i n) (fx= (car (vec-ref iv i)) 0)) (xa-be-x64-gs-skip-lbls iv (fx+ i 1) n) i))
 
 ;; Sink a function's entry fast guard onto its frame pushes when that leaves some path guard-free (outside sandbox
@@ -922,7 +922,7 @@
 ;; True when every stack-growing instruction of `xs` sits inside a trap frame `push rbp; mov rbp, rsp; call trap;
 ;; pause` (a frameless function whose only growth is its noreturn trap paths): there r11 and RFLAGS are dead at the
 ;; frame push (the trap call clobbers both and never returns), so the guard moves without any CFG walk.
-(def xa-be-x64-gs-traps-only-p (xs)
+(def- xa-be-x64-gs-traps-only-p (xs)
   (cond
     ((null xs) t)
     ((xa-be-x64-gs-push-rbp-p (car xs))
@@ -931,14 +931,14 @@
     (t (xa-be-x64-gs-traps-only-p (cdr xs)))))
 
 ;; True when `xs` starts with a trap frame `(18 5) (1 5 4) (9 trap) (75)` calling a noreturn runtime trap.
-(def xa-be-x64-fgs-trap-frame-p (xs)
+(def- xa-be-x64-fgs-trap-frame-p (xs)
   (and (pairp (cdr xs)) (xa-be-x64-rtc-ins3-p (nth 1 xs) 1 5 4)
        (pairp (cdr (cdr xs))) (fx= (car (nth 2 xs)) 9) (xa-be-x64-gcd-noreturn-lbl-p (nth 1 (nth 2 xs)))
        (pairp (cdr (cdr (cdr xs)))) (fx= (car (nth 3 xs)) 75)))
 
 ;; Rebuild list `xs` without its entry guard (the first one seen, after the entry labels) and with the fast guard in
 ;; front of every frame push, onto reversed `acc`.
-(def xa-be-x64-gs-sink-list (xs dropped acc)
+(def- xa-be-x64-gs-sink-list (xs dropped acc)
   (cond
     ((null xs) (reverse acc))
     ((and (not dropped) (fx= (car (car xs)) 70))
@@ -950,7 +950,7 @@
 
 ;; Guard sinking for functions with framed regions: CFG walks prove that no stack growth is reachable before a frame
 ;; push and that r11 and RFLAGS are dead at every frame push.
-(def xa-be-x64-guard-sink-cfg (ir)
+(def- xa-be-x64-guard-sink-cfg (ir)
   (if (null ir)
     ir
     (let* ((iv (xa-air-list-to-vec ir))
@@ -1288,22 +1288,22 @@
         (xa-be-x64-emit (list 190 (nth 0 e) (nth 1 e) 11 0 (nth 3 e)))))))
 
 ;; Map each block id to the ids of its distinct CFG predecessors (terminator and `h.catch.enter` successors).
-(def xa-be-x64-pred-sets (blks b nb bmap (acc !map)) -> !map
+(def- xa-be-x64-pred-sets (blks b nb bmap (acc !map)) -> !map
   (if (fx>= b nb) acc (xa-be-x64-pred-sets blks (fx+ b 1) nb bmap (xa-be-x64-pred-add b (xa-air-opt-blk-succs (xa-air-v-blk-at blks b) bmap) acc))))
 
 ;; Record block `b` as a predecessor of every successor id in `ss`.
-(def xa-be-x64-pred-add (b ss (acc !map)) -> !map
+(def- xa-be-x64-pred-add (b ss (acc !map)) -> !map
   (if (null ss) acc (xa-be-x64-pred-add b (cdr ss) (put acc (car ss) (cons b (get acc (car ss)))))))
 
 ;; Layout align map with fallthrough-only blocks marked `'ft`; skipped when no non-entry block is a loop header.
-(def xa-be-x64-ft-align-m (ord blks bmap align-m)
+(def- xa-be-x64-ft-align-m (ord blks bmap align-m)
   (let ((nb (xa-air-v-nblks blks)))
     (if (or (fx<= nb 1) (not (xa-be-x64-blks-has-lh-p blks 1 nb)))
       align-m
       (xa-be-x64-ft-align-loop ord nil (xa-be-x64-pred-sets blks 0 nb bmap (map)) align-m))))
 
 ;; Walk the layout order `ord` (previous block id `prev`) marking fallthrough-only blocks with no align record.
-(def xa-be-x64-ft-align-loop (ord prev pc align-m)
+(def- xa-be-x64-ft-align-loop (ord prev pc align-m)
   (if (null ord)
     align-m
     (let* ((bid (car ord))
@@ -1413,7 +1413,7 @@
 ;; Split a counted frame's IR at the end of its prologue: entry labels, optional stack guard, push rbp,
 ;; mov rbp, rsp, push-i N-TOT, the saved-root pushes ROOTS, exactly N-TOT - |ROOTS| nil pushes, then an optional
 ;; sub rsp. Returns (reversed-prefix-with-push-i-of-|ROOTS| raw-sub rest), or nil for any other shape.
-(def xa-be-x64-gcd-split (xs n-tot roots k phase acc)
+(def- xa-be-x64-gcd-split (xs n-tot roots k phase acc)
   (if (null xs)
     nil
     (let ((ins (car xs)))
@@ -1436,7 +1436,7 @@
         (else nil)))))
 
 ;; Drop exactly n nil pushes (push-i 7) and an optional following sub rsp (see xa-be-x64-gcd-split).
-(def xa-be-x64-gcd-skip-nils (xs n acc)
+(def- xa-be-x64-gcd-skip-nils (xs n acc)
   (cond
     ((fx> n 0)
      (if (and (not (null xs)) (equal (car xs) (list 20 7))) (xa-be-x64-gcd-skip-nils (cdr xs) (fx- n 1) acc) nil))
@@ -1456,7 +1456,7 @@
 ;; Produce a 1-to-1 same-index shadow instruction list for `xa-gcd-run` where any `(75)` (`pause`) immediately after
 ;; a fatal trap call becomes `(46 0)` (an unreachable exit event in `xa-gcd-fwd`), preventing GC-slot liveness from
 ;; bleeding backward from unrelated cold blocks through `pause` to function entry.
-(def xa-be-x64-gcd-mark-traps (xs prev-trap-p acc)
+(def- xa-be-x64-gcd-mark-traps (xs prev-trap-p acc)
   (if (null xs)
     (reverse acc)
     (let* ((ins (car xs))
@@ -1468,7 +1468,7 @@
           (cons ins acc))))))
 
 ;; True when any planned dynamic GC count store falls inside hot code (`idx < cold-idx`).
-(def xa-be-x64-gcd-has-hot-plan-p (plan cold-idx)
+(def- xa-be-x64-gcd-has-hot-plan-p (plan cold-idx)
   (cond
     ((null plan) nil)
     ((fx< (car (car plan)) cold-idx) t)
@@ -1476,7 +1476,7 @@
 
 ;; Split the hot prefix `0 .. cold-idx - 1` into basic blocks `(vec bid max-plan succs ft-p has-ind)`
 ;; and `lbl -> bid` map, recording the largest planned GC count store inside each hot block.
-(def xa-be-x64-gcd-hot-blks (xs i cold-idx plan bid cur-mp cur-succ cur-ind has-ins lbl-m acc)
+(def- xa-be-x64-gcd-hot-blks (xs i cold-idx plan bid cur-mp cur-succ cur-ind has-ins lbl-m acc)
   (cond
     ((or (null xs) (fx>= i cold-idx))
      (let ((acc1 (if has-ins (cons (vec bid cur-mp cur-succ nil cur-ind) acc) acc)))
@@ -1512,14 +1512,14 @@
           (xa-be-x64-gcd-hot-blks (cdr xs) (fx+ i 1) cold-idx plan1 bid mp1 cur-succ cur-ind t lbl-m acc)))))))
 
 ;; Return true if any label in `succs` resolves in `lbl-m` to a hot block id `<= bid` (a hot back-edge).
-(def xa-be-x64-gcd-has-back-p (succs bid lbl-m)
+(def- xa-be-x64-gcd-has-back-p (succs bid lbl-m)
   (cond
     ((null succs) nil)
     ((let ((tbid (get lbl-m (car succs)))) (and (not (null tbid)) (fx<= tbid bid))) t)
     (t (xa-be-x64-gcd-has-back-p (cdr succs) bid lbl-m))))
 
 ;; Seed `in-loop` with every hot block containing a direct hot back-edge (`tbid <= bid`).
-(def xa-be-x64-gcd-seed-back (blks i nb lbl-m m)
+(def- xa-be-x64-gcd-seed-back (blks i nb lbl-m m)
   (if (fx>= i nb)
     m
     (let ((b (vec-ref blks i)))
@@ -1527,7 +1527,7 @@
         (if (xa-be-x64-gcd-has-back-p (at b 2) i lbl-m) (put m i t) m)))))
 
 ;; Return true if any label in `succs` targets a block marked in `in-loop`.
-(def xa-be-x64-gcd-succ-in-loop-p (succs lbl-m in-loop)
+(def- xa-be-x64-gcd-succ-in-loop-p (succs lbl-m in-loop)
   (cond
     ((null succs) nil)
     ((let ((tbid (get lbl-m (car succs)))) (and (not (null tbid)) (has in-loop tbid))) t)
@@ -1535,7 +1535,7 @@
 
 ;; One backward sweep marking every hot block that can reach a hot back-edge (excluding indirect jump-table
 ;; dispatch targets whose arms exit without looping).
-(def xa-be-x64-gcd-loop-sweep (blks i nb lbl-m in-loop chg)
+(def- xa-be-x64-gcd-loop-sweep (blks i nb lbl-m in-loop chg)
   (cond
     ((fx< i 0) (cons in-loop chg))
     ((has in-loop i)
@@ -1549,7 +1549,7 @@
          (xa-be-x64-gcd-loop-sweep blks (fx- i 1) nb lbl-m in-loop chg))))))
 
 ;; Iterate backward hot-loop reachability to a fixed point (capped at 24 sweeps; returns nil on non-convergence).
-(def xa-be-x64-gcd-loop-fix (blks nb lbl-m in-loop iter)
+(def- xa-be-x64-gcd-loop-fix (blks nb lbl-m in-loop iter)
   (if (fx>= iter 24)
     nil
     (let ((r (xa-be-x64-gcd-loop-sweep blks (fx- nb 1) nb lbl-m in-loop nil)))
@@ -1558,7 +1558,7 @@
         (car r)))))
 
 ;; Raise floor `fl` to cover every planned GC count store that sits in a block reaching a hot loop back-edge.
-(def xa-be-x64-gcd-max-loop-plan (blks i nb in-loop fl)
+(def- xa-be-x64-gcd-max-loop-plan (blks i nb in-loop fl)
   (if (fx>= i nb)
     fl
     (let* ((b (vec-ref blks i))
@@ -1567,7 +1567,7 @@
         (if (and (fx> mp fl) (has in-loop i)) mp fl)))))
 
 ;; Compute a loop-safe prologue GC count floor so hot loops never execute per-iteration `[rbp-8]` count stores.
-(def xa-be-x64-gcd-safe-floor (body-gcd cold-idx plan fl n-tot)
+(def- xa-be-x64-gcd-safe-floor (body-gcd cold-idx plan fl n-tot)
   (if (not (xa-be-x64-gcd-has-hot-plan-p plan cold-idx))
     fl
     (let* ((hb (xa-be-x64-gcd-hot-blks body-gcd 0 cold-idx plan 0 0 nil nil nil (map) nil))
@@ -1584,7 +1584,7 @@
 
 ;; Filter a dynamic GC count plan for a raised prologue floor `fl2`, dropping entries already covered by `fl2`
 ;; and clearing fill bits for slots `< fl2` already nil-filled in the prologue.
-(def xa-be-x64-gcd-filter-plan (plan fl2 clear-m acc)
+(def- xa-be-x64-gcd-filter-plan (plan fl2 clear-m acc)
   (if (null plan)
     (reverse acc)
     (let* ((p (car plan))
@@ -1597,7 +1597,7 @@
 ;; Running GC slot counts for a counted -O2/-Os frame (see xa-gcd-run): the prologue pushes the saved-root count instead
 ;; of n-tot and reserves the remaining GC slots without nil-filling them; count stores and nil fills precede the
 ;; safepoints that need them. Declines under `-Os` (`sz-p`) whenever keeping 2-byte `push $7` is smaller or equal.
-(def xa-be-x64-gcd-opts (ir fr cmod-in cmod-out cold-first sz-p)
+(def- xa-be-x64-gcd-opts (ir fr cmod-in cmod-out cold-first sz-p)
   (if (or (not (xa-be-x64-fr-counted-p fr)) (xa-be-x64-fr-frameless-p fr) (not (xa-cmod-o2-p cmod-out)))
     ir
     (let* ((n-tot (xa-be-x64-fr-n-tot fr))
@@ -1632,13 +1632,9 @@
                    (cand (reverse (xa-gcd-rewrite (nth 2 sp) nil 0 plan (xa-gcd-emit-fills initm 0 acc)))))
               (if (and sz-p (not (xa-be-x64-gcd-cand-smaller-p ir cand))) ir cand))))))))
 
-;; Default `-O2` entry point for `xa-be-x64-gcd-opts` (speed mode, `sz-p = nil`).
-(def xa-be-x64-gcd (ir fr cmod-in cmod-out cold-first)
-  (xa-be-x64-gcd-opts ir fr cmod-in cmod-out cold-first nil))
-
 ;; Index in XS of the first label instruction matching COLD-SPEC (a single `(0 lbl)` instruction or a map of cold
 ;; label names -> t) that starts the out-of-line cold code, or a huge index when absent.
-(def xa-be-x64-gcd-cold-idx (xs cold-spec i)
+(def- xa-be-x64-gcd-cold-idx (xs cold-spec i)
   (cond
     ((or (null xs) (null cold-spec)) 1073741824)
     ((pairp cold-spec)
@@ -1652,7 +1648,7 @@
 
 ;; Replace the prologue header push-i of the split prefix (a reversed list holding exactly one (20 k)) by the count
 ;; xa-gcd-run chose (k in running mode, the largest needed count in static mode).
-(def xa-be-x64-gcd-set-count (xs k c acc)
+(def- xa-be-x64-gcd-set-count (xs k c acc)
   (cond
     ((fx= k c) xs)
     ((null xs) (reverse acc))
@@ -1771,7 +1767,7 @@
              (seed (if (null nlbl) 0 (xa-be-x64-lv-tgt-in nlbl lbl-to-bid live-in-m))))
         (if (fx< seed 0) -1 (xa-be-x64-pp-hbm-step-rev rev seed lbl-to-bid live-in-m ret-mask))))))
 
-(def- xa-be-x64-pp-hbm-reg-dead-p ((r i64) xs lbl-to-bid live-in-m (ret-mask i64)) -> bool
+(def xa-be-x64-pp-hbm-reg-dead-p ((r i64) xs lbl-to-bid live-in-m (ret-mask i64)) -> bool
   (let ((lv (xa-be-x64-pp-hbm-live-at xs lbl-to-bid live-in-m ret-mask)))
     (and (fx>= lv 0) (fx= (fxand lv (fxshl 1 r)) 0))))
 

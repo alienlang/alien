@@ -37,7 +37,7 @@
       (if (= rex 0) (list 102 15 56 opc3 m) (list 102 rex 15 56 opc3 m)))))
 
 ;; Emit `66 [REX] 0F 3A opc3 ModRM imm8` (aeskeygenassist=0xDF, pclmulqdq=0x44).
-(def xa-aead-sse3a-imm (acc opc3 dst src imm)
+(def- xa-aead-sse3a-imm (acc opc3 dst src imm)
   (let ((rex (xa-md-rex dst src))
         (m (xa-md-modrm dst src)))
     (xa-aead-emit-bytes acc
@@ -88,7 +88,7 @@
 
 
 ;; Emit `vpor dst, src1, src2` (256-bit AVX2).
-(def- xa-aead-vpor (acc dst src1 src2) (xa-aead-vex256 acc 1 src1 235 dst src2 -1))
+(def xa-aead-vpor (acc dst src1 src2) (xa-aead-vex256 acc 1 src1 235 dst src2 -1))
 
 
 ;; Little-endian bytes of the displacement `v` as disp8 (`n` = 1) or disp32 (`n` = 4).
@@ -119,10 +119,10 @@
       (append opcs (append (xa-aead-memop reg base disp) tail)))))
 
 ;; Emit `mov r64, [base + disp]`.
-(def- xa-aead-ldq (acc r base disp) (xa-aead-gm acc '(139) r base disp nil))
+(def xa-aead-ldq (acc r base disp) (xa-aead-gm acc '(139) r base disp nil))
 
 ;; Emit `mov [base + disp], r64`.
-(def- xa-aead-stq (acc base disp r) (xa-aead-gm acc '(137) r base disp nil))
+(def xa-aead-stq (acc base disp r) (xa-aead-gm acc '(137) r base disp nil))
 
 ;; Emit `add r64, [base + disp]`.
 (def- xa-aead-addq-m (acc r base disp) (xa-aead-gm acc '(3) r base disp nil))
@@ -136,30 +136,30 @@
 
 ;; Emit a 3-byte VEX instruction: `l` = 0 (xmm) or 1 (ymm), `pp` (1 = 66, 2 = F3), map `mm` (1 = 0F, 2 = 0F38,
 ;; 3 = 0F3A), second source `v` (register 0 when unused), ModRM.reg `reg` and register `rm`; `imm` < 0 omits imm8.
-(def- xa-aead-vx (acc l pp mm v opc reg rm imm)
+(def xa-aead-vx (acc l pp mm v opc reg rm imm)
   (let ((b1 (+ (if (>= reg 8) 0 128) 64 (if (>= rm 8) 0 32) mm))
         (b2 (+ (* (- 15 v) 8) (* l 4) pp))
         (m (xa-md-modrm reg rm)))
     (xa-aead-emit-bytes acc (if (< imm 0) (list 196 b1 b2 opc m) (list 196 b1 b2 opc m imm)))))
 
 ;; As `xa-aead-vx` with a `[base + disp]` memory operand in place of the register `rm`.
-(def- xa-aead-vxm (acc l pp mm v opc reg base disp imm)
+(def xa-aead-vxm (acc l pp mm v opc reg base disp imm)
   (let ((b1 (+ (if (>= reg 8) 0 128) 64 (if (>= base 8) 0 32) mm))
         (b2 (+ (* (- 15 v) 8) (* l 4) pp)))
     (xa-aead-emit-bytes acc
       (cons 196 (cons b1 (cons b2 (cons opc (append (xa-aead-memop reg base disp) (if (< imm 0) nil (list imm))))))))))
 
 ;; Emit `vmovdqu ymm, [base + disp]`.
-(def- xa-aead-yld (acc y base disp) (xa-aead-vxm acc 1 2 1 0 111 y base disp -1))
+(def xa-aead-yld (acc y base disp) (xa-aead-vxm acc 1 2 1 0 111 y base disp -1))
 
 ;; Emit `vmovdqu [base + disp], ymm`.
-(def- xa-aead-yst (acc base disp y) (xa-aead-vxm acc 1 2 1 0 127 y base disp -1))
+(def xa-aead-yst (acc base disp y) (xa-aead-vxm acc 1 2 1 0 127 y base disp -1))
 
 ;; Emit `vpaddd ymm_dst, ymm_src, [base + disp]`.
-(def- xa-aead-ypaddd-m (acc dst src base disp) (xa-aead-vxm acc 1 1 1 src 254 dst base disp -1))
+(def xa-aead-ypaddd-m (acc dst src base disp) (xa-aead-vxm acc 1 1 1 src 254 dst base disp -1))
 
 ;; Emit `vpxor ymm_dst, ymm_src, [base + disp]`.
-(def- xa-aead-ypxor-m (acc dst src base disp) (xa-aead-vxm acc 1 1 1 src 239 dst base disp -1))
+(def xa-aead-ypxor-m (acc dst src base disp) (xa-aead-vxm acc 1 1 1 src 239 dst base disp -1))
 
 ;; Emit `vpshufb ymm_dst, ymm_src, [base + disp]`.
 (def- xa-aead-ypshufb-m (acc dst src base disp) (xa-aead-vxm acc 1 1 2 src 0 dst base disp -1))
@@ -1043,9 +1043,6 @@
                (jcc "e" (cat p "_aad_done")))))
     (xa-asm (xa-aead-ghash-partial a9 (cat p "_aad") t) (label (cat p "_aad_done")) (mov-rm 8 4 272))))
 
-;; Zero the 1472-byte GCM frame and xmm0..xmm15 (used on SSE/AVX2 paths).
-(def- xa-aead-gcm-wipe (acc) (xa-aead-zero-xmms (xa-aead-wipe16 (xa-asm acc (pxor-xx 1 1)) 0 92) 0))
-
 ;; Zero the first 1472 frame bytes with 23 512-bit stores, then every zmm0..zmm15 (`vzeroall`), when flags bit 6 is set
 ;; (r8 = ctx), else run `xa-aead-gcm-wipe`; label prefix `p`.
 (def- xa-aead-gcm-wipe-any (acc p)
@@ -1237,7 +1234,7 @@
 ;; Emit a padded Poly1305 pass over `rsi` bytes at `rcx` (16-byte blocks, then a zero-padded final block built at
 ;; `[rsp + 896]` through the up-counting index rdi < rsi, so every stack store has a provable 16-byte bound);
 ;; label prefix `p` (advances rcx, clobbers rsi, rdi, rax, rdx, r8..r10).
-(def- xa-aead-poly-buf (acc p)
+(def xa-aead-poly-buf (acc p)
   (let* ((a0 (xa-asm acc
                (label (cat p "_16"))
                (cmp-ri 6 16)
@@ -1302,7 +1299,7 @@
 
 ;; Emit one ChaCha20 double round on all 8 blocks; with `poly`, also hash 3 ciphertext blocks at `[rcx + 0..47]`.
 ;; `fast` selects the AVX-512VL rotates and the BMI2 multiplies.
-(def- xa-aead-cc8-dround (acc poly fast)
+(def xa-aead-cc8-dround (acc poly fast)
   (let* ((a0 (xa-aead-cc8-maybe-poly (xa-aead-cc8-cb (xa-aead-cc8-ad acc 224 fast) 12 fast) poly 0 fast))
          (a1 (xa-aead-cc8-maybe-poly (xa-aead-cc8-cb (xa-aead-cc8-ad a0 256 fast) 7 fast) poly 16 fast))
          (a2 (xa-aead-cc8-cb (xa-aead-cc8-ad (xa-aead-cc8-shuf a1 57 78 147) 224 fast) 12 fast))
@@ -1334,7 +1331,7 @@
 
 ;; Emit one 512-byte ChaCha20 batch with label prefix `p`: 10 double rounds (hashing the 32 ciphertext blocks at
 ;; `[rcx]` when `poly`, advancing rcx by 512), output per `ks`, and the 4 row-3 counters advanced by 8 blocks.
-(def- xa-aead-cc8-batch (acc p poly ks fast)
+(def xa-aead-cc8-batch (acc p poly ks fast)
   (let* ((a4 (xa-aead-cc8-dround (xa-asm (xa-aead-stq (xa-asm (xa-aead-cc8-ld acc) (mov-ri 0 10)) 4 960 0) (label (cat p "_rnd")))
                poly fast))
          (a5 (xa-aead-stq (xa-asm (xa-aead-ldq (if poly (xa-asm a4 (add-ri 1 48)) a4) 0 4 960) (sub-ri 0 1)) 4 960 0))
@@ -1342,20 +1339,20 @@
     (xa-aead-cc8-fin (if poly (xa-asm (xa-aead-poly-blk (xa-aead-poly-blk a6 1 0 fast) 1 16 fast) (add-ri 1 32)) a6) ks)))
 
 ;; Emit the batch state load (rows 0..2 shared, row 3 per group) into ymm0..15.
-(def- xa-aead-cc8-ld (acc)
+(def xa-aead-cc8-ld (acc)
   (let* ((a0 (xa-aead-yld (xa-aead-yld (xa-aead-yld (xa-aead-yld acc 0 4 0) 1 4 32) 2 4 64) 3 4 96))
          (a1 (xa-aead-yld (xa-aead-yld (xa-aead-yld (xa-aead-yld a0 4 4 0) 5 4 32) 6 4 64) 7 4 128))
          (a2 (xa-aead-yld (xa-aead-yld (xa-aead-yld (xa-aead-yld a1 8 4 0) 9 4 32) 10 4 64) 11 4 160)))
     (xa-aead-yld (xa-aead-yld (xa-aead-yld (xa-aead-yld a2 12 4 0) 13 4 32) 14 4 64) 15 4 192)))
 
 ;; Emit the feed-forward and output of all 4 groups (per `ks`) and step the counters by 8 blocks.
-(def- xa-aead-cc8-fin (acc ks)
+(def xa-aead-cc8-fin (acc ks)
   (let ((a8 (xa-aead-cc8-out (xa-aead-cc8-out (xa-aead-cc8-out (xa-aead-yst acc 4 320 15) 0 15 ks) 1 15 ks) 2 15 ks)))
     (xa-aead-cc8-step-ctrs (xa-aead-cc8-out (xa-aead-yld a8 15 4 320) 3 0 ks) 96)))
 
 ;; Emit the Poly1305 key setup from the OTK r || s at `[rsp + off]`: clamped r0 in r11, r1 and s1 at `[rsp + 920/928]`,
 ;; pad s at `[rsp + 936..951]`, and h = 0.
-(def- xa-aead-cc8-poly-key (acc off)
+(def xa-aead-cc8-poly-key (acc off)
   (let* ((a0 (xa-aead-ldq acc 11 4 off))
          (a1 (xa-aead-ldq (xa-asm a0 (mov-ri 8 1152921487695413247) (and-rr 11 8)) 9 4 (+ off 8)))
          (a2 (xa-aead-stq (xa-asm a1 (mov-ri 8 1152921487695413244) (and-rr 9 8)) 4 920 9))
@@ -1397,7 +1394,7 @@
       (cmp-ri 0 0) (jcc "e" ".Lcc_hrest") (jmp ".Lcc_tgo"))))
 
 ;; Emit the CTR state only (rsi, rdi, rcx, `[rsp + 952]`, `[rsp + 968]` as above).
-(def- xa-aead-cc8-io (acc)
+(def xa-aead-cc8-io (acc)
   (let* ((a2 (xa-aead-ldq (xa-aead-ldq (xa-aead-ldq (xa-aead-ldq acc 0 4 912) 6 0 32) 7 0 48) 8 0 40))
          (a3 (xa-aead-ldq (xa-asm (xa-aead-stq a2 4 952 8) (mov-rr 1 7)) 8 0 64)))
     (xa-aead-stq (xa-asm a3 (test-rr 8 8) (cmovcc "ne" 1 6)) 4 968 1)))
@@ -2110,10 +2107,6 @@
 ;;; ----------------------------------------------------------------------------
 ;;; 8. Top-level emitter (pure instructions only; zero inline data in .text)
 ;;; ----------------------------------------------------------------------------
-
-;; True when any runtime symbol name in `names` is present in `rt-names`.
-(def xa-aead-any-rt-p (names rt-names)
-  (cond ((null names) nil) ((not (null (xa-sb-has-p (car names) rt-names))) t) (t (xa-aead-any-rt-p (cdr names) rt-names))))
 
 ;; True when any AEAD runtime entry is present in the shaken runtime routine set `rt-names`.
 (def xa-rt-aead-needed-p (rt-names)

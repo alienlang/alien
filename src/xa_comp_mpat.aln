@@ -394,7 +394,7 @@
 
 ;; Header test of a nominal named `nm` (data type: any variant; struct: its header, including raw unboxed
 ;; structs), or nil when `nm` names neither.
-(def- xa-mpat-tt-nominal (nm v stbl gid)
+(def xa-mpat-tt-nominal (nm v stbl gid)
   (let ((drec (xa-sb-get-val (cat "__data_type:" nm) stbl))
         (shit (xa-avl-get nm stbl)))
     (cond
