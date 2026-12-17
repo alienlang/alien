@@ -447,7 +447,7 @@ def loss_and_grads(params, x, target):
   - One pure `--strict-types --caps none` codebase across iOS UIKit, Android Views, and Web/PWA (`wasm32`)
   - Built-in 120 Hz animations, flexbox/RTL, 10K `LazyList`, gestures, embedded `AlienDB Mobile` search/sync, and live DevTools with deterministic gesture replay
   - Opt-in on-device LLM (`ml_mobile`), vector search (`db_mobile`), and real-time audio DSP (`audio_rt`) with **0 B** core UI bloat
-  - Pure zero-dependency Mobile Media codecs & 3D LUT camera pipeline ([Mobile Media Guide](docs/MEDIA-GUIDE.md) · [Live Media Studio](https://alienlang.github.io/alien/media/)) backed by **82** public (**169** total) machine-checked Lean 4 proofs
+  - Pure zero-dependency Mobile Media codecs & 3D LUT camera pipeline ([Mobile Media Guide](docs/MEDIA-GUIDE.md) · [Live Media Studio](https://alienlang.github.io/alien/media/)) backed by **104** public (**206** total) machine-checked Lean 4 proofs
   - Standalone zero-Alien-runtime **Swift 6 + SwiftUI** (`--target swiftui`) and **Kotlin + Jetpack Compose Material 3** (`--target compose`) source codegen & atomic eject backends (`0 B` core bloat, byte-exact 4-engine `ATOB v2` parity; [Native Codegen Guide](docs/TOUCH-NATIVE-CODEGEN.md))
   - [Clean AOT benchmarks](bench/touch/README.md) report object emission separately from executable and APK builds, alongside stripped sizes without demo assets.
     - **AlienPic iOS:** **6.26 ms** to emit a relocatable ARM64 object. Emitting and linking against a prebuilt UIKit engine takes **109.8 ms** p50, producing a **409.6 KiB** stripped executable.
