@@ -20,61 +20,49 @@
       (make-rand-u8-loop (fx+ i 1) n ns (u8-vec-set v i (fxand ns 255))))))
 
 ;; Allocate a deterministic pseudo-random u8-vec.
-(def- make-rand-u8 ((n i64) (seed i64)) -> u8-vec
-  (make-rand-u8-loop 0 n seed (u8-vec-make n 0)))
+(def- make-rand-u8 ((n i64) (seed i64)) -> u8-vec (make-rand-u8-loop 0 n seed (u8-vec-make n 0)))
 
 ;; Fill an i32-vec with deterministic pseudo-random signed 32-bit pixels.
 (def- make-rand-i32-loop ((i i64) (n i64) (s i64) (v !i32-vec)) -> !i32-vec
   (if (fx>= i n) v
-    (let* ((ns (rng-next s))
-           (u (fxand ns 4294967295))
-           (s32 (fx- (fxxor u 2147483648) 2147483648)))
-      (make-rand-i32-loop (fx+ i 1) n ns (i32-vec-set v i s32)))))
+    (let* ((ns (rng-next s)) (u (fxand ns 4294967295)))
+      (make-rand-i32-loop (fx+ i 1) n ns (i32-vec-set v i (fx- (fxxor u 2147483648) 2147483648))))))
 
 ;; Allocate a deterministic pseudo-random i32-vec.
-(def- make-rand-i32 ((n i64) (seed i64)) -> i32-vec
-  (make-rand-i32-loop 0 n seed (i32-vec-make n 0)))
+(def- make-rand-i32 ((n i64) (seed i64)) -> i32-vec (make-rand-i32-loop 0 n seed (i32-vec-make n 0)))
 
 ;; Convert u8-vec to str for sha256 digesting and str-source tests.
 (def- u8->str-loop ((v u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
-  (if (fx>= i n) (strbuf-to-str sb)
-    (u8->str-loop v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
+  (if (fx>= i n) (strbuf-to-str sb) (u8->str-loop v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
 
 ;; Convert u8-vec to str.
-(def- u8->str ((v u8-vec)) -> str
-  (let ((n (u8-vec-len v))) (u8->str-loop v 0 n (strbuf-new n))))
+(def- u8->str ((v u8-vec)) -> str (let ((n (u8-vec-len v))) (u8->str-loop v 0 n (strbuf-new n))))
+
+;; Clone a u8-vec into a fresh unique !u8-vec.
+(def- dup-u8 ((v u8-vec)) -> !u8-vec (let ((n (u8-vec-len v))) (u8-vec-copy (u8-vec-make n 0) 0 v 0 n)))
 
 ;; Convert i32-vec to str (4 LE bytes per element) for digesting.
 (def- i32->str-loop ((v i32-vec) (i i64) (n i64) (sb !strbuf)) -> str
-  (if (fx>= i n) (strbuf-to-str sb)
-    (let ((w (fxand (i32-vec-ref v i) 4294967295)))
-      (i32->str-loop v (fx+ i 1) n (strbuf-push-u32! sb w)))))
+  (if (fx>= i n) (strbuf-to-str sb) (i32->str-loop v (fx+ i 1) n (strbuf-push-u32! sb (fxand (i32-vec-ref v i) 4294967295)))))
 
 ;; Convert i32-vec to str.
-(def- i32->str ((v i32-vec)) -> str
-  (let ((n (i32-vec-len v))) (i32->str-loop v 0 n (strbuf-new (fxshl n 2)))))
+(def- i32->str ((v i32-vec)) -> str (let ((n (i32-vec-len v))) (i32->str-loop v 0 n (strbuf-new (fxshl n 2)))))
 
 ;; Convert i64-vec to str (8 LE bytes per element) for whole-ws hash parity.
 (def- i64->str-loop ((v i64-vec) (i i64) (n i64) (sb !strbuf)) -> str
   (if (fx>= i n) (strbuf-to-str sb)
-    (let* ((w (i64-vec-ref v i))
-           (lo (fxand w 4294967295))
-           (hi (fxand (fxshr w 32) 4294967295))
-           ((sb1 !strbuf) (strbuf-push-u32! sb lo)))
-      (i64->str-loop v (fx+ i 1) n (strbuf-push-u32! sb1 hi)))))
+    (let* ((w (i64-vec-ref v i)) ((sb1 !strbuf) (strbuf-push-u32! sb (fxand w 4294967295))))
+      (i64->str-loop v (fx+ i 1) n (strbuf-push-u32! sb1 (fxand (fxshr w 32) 4294967295))))))
 
 ;; Convert i64-vec to str.
-(def- i64->str ((v i64-vec)) -> str
-  (let ((n (i64-vec-len v))) (i64->str-loop v 0 n (strbuf-new (fxshl n 3)))))
+(def- i64->str ((v i64-vec)) -> str (let ((n (i64-vec-len v))) (i64->str-loop v 0 n (strbuf-new (fxshl n 3)))))
 
 ;; Assert condition holds, else raise error.
-(def- chk ((ok bool) (msg str)) -> i64
-  (if ok 0 (error (cat "r5_simd_test FAIL: " msg))))
+(def- chk ((ok bool) (msg str)) -> i64 (if ok 0 (error (cat "r5_simd_test FAIL: " msg))))
 
 ;; Assert thunk raises a catchable runtime error.
 (def- (chk-err a) ((th (fn () a)) (msg str)) -> i64 (!try)
-  (let ((r (xa-try th)))
-    (if (eq (at r 0) 'err) 0 (error (cat "r5_simd_test expected error: " msg)))))
+  (if (eq (at (xa-try th) 0) 'err) 0 (error (cat "r5_simd_test expected error: " msg))))
 
 ;; Branchless absolute value.
 (def- iabs ((x i64)) -> i64 (if (fx< x 0) (fx- 0 x) x))
@@ -1159,9 +1147,7 @@
          (cy-y (u8-vec-make 48 128))
          (cy-uv (u8-vec-set (u8-vec-make 480 128) 25 200))
          (cy-out (u8-vec-png-unfilter-row 10 15 (u8-vec-make 192 0) 0 cy-y (fxor (fxshl 1 8) (fxor 262144 (fxshl 48 24))) cy-uv 24 48))
-         (al-src (make-rand-u8 60 41))
-         (al-dst0 (make-rand-u8 256 73))
-         ;; Nonzero offsets (doff=8, roff=5, rb=20) + self-overlap (dw==rw) + short dst/src OOB + rejected i32-vec source!
+         (al-src (make-rand-u8 60 41)) (al-dst0 (make-rand-u8 256 73))
          (al-off (u8-vec-png-unfilter-row 12 4 al-dst0 8 al-src 5 al-src 0 20))
          (al-ov (u8-vec-png-unfilter-row 12 4 al-dst0 0 al-dst0 0 al-dst0 0 16))
          (al-z (u8-vec-png-unfilter-row 12 4 al-dst0 0 al-src 0 al-src 0 0))
@@ -1170,34 +1156,22 @@
          (_al-oob3 (chk-err (lambda () (u8-vec-png-unfilter-row 12 5 (u8-vec-make 64 0) 0 al-src 0 al-src 0 4)) "flt12 bpp5 OOB"))
          (_al-oob4 (chk-err (lambda () (u8-vec-png-unfilter-row 12 4 (u8-vec-make 64 0) 0 al-src 0 al-src 0 576460752303423488)) "flt12 rb 2^59 OOB"))
          (_al-ty (chk-err (lambda () (u8-vec-png-unfilter-row 12 4 (u8-vec-make 64 0) 0 (i32-vec-make 16 0) 0 al-src 0 4)) "flt12 bpp4 i32-vec reject")))
-    (if (not (fx= dc-st 0))
-      (chk (and (fx= dc-st 1) (fx= (u8-vec-u16-at dcb 0) 400) (fx= (u8-vec-u32-at dcb 24) 18)) "flt19 m3 11b slow DC")
-      0)
-    (if (not (fx= (u8-vec-ref pl-m2 0) 128))
-      (chk (and (fx= (u8-vec-ref pl-p 0) 255) (fx= (u8-vec-ref pl-n 0) 0)) "flt20 m3 extreme IDCT saturation")
-      0)
-    (chk (equal (u8->str o126) (u8->str r126)) "flt20 m7 lvl=126 blim>=256 mask parity")
-    (chk (equal (u8->str o128) (u8->str r128)) "flt20 m7 lvl=128 blim>=256 mask parity")
-    (chk (and (fx= (u8-vec-ref cy-out 2) 130) (fx= (u8-vec-ref cy-out 10) 255)
-              (fx= (u8-vec-ref al-off 11) (u8-vec-ref al-src 5))
-              (fx= (u8-vec-ref al-off 87) (u8-vec-ref al-src 24))
-              (fx= (u8-vec-ref al-off 7) (u8-vec-ref al-dst0 7))
-              (fx= (u8-vec-ref al-off 88) (u8-vec-ref al-dst0 88))
-              (fx= (u8-vec-ref al-ov 3) (u8-vec-ref al-dst0 0))
-              (fx= (u8-vec-ref al-ov 63) (u8-vec-ref al-dst0 15))
-              (equal (u8->str al-z) (u8->str al-dst0))) "flt10 bpp15 no_fancy chroma-idx + flt12 bpp4 alpha splice")
-    (chk (equal (u8->str c-m7) (u8->str c-ref)) "flt20 m7 whole-plane LPF parity")))
+    (if (not (fx= dc-st 0)) (chk (and (fx= dc-st 1) (fx= (u8-vec-u16-at dcb 0) 400) (fx= (u8-vec-u32-at dcb 24) 18)) "flt19 m3 11b slow DC") 0)
+    (if (not (fx= (u8-vec-ref pl-m2 0) 128)) (chk (and (fx= (u8-vec-ref pl-p 0) 255) (fx= (u8-vec-ref pl-n 0) 0)) "flt20 m3 extreme IDCT sat") 0)
+    (chk (and (equal (u8->str o126) (u8->str r126)) (equal (u8->str o128) (u8->str r128))
+              (equal (u8->str c-m7) (u8->str c-ref))
+              (fx= (u8-vec-ref cy-out 2) 130) (fx= (u8-vec-ref cy-out 10) 255)
+              (fx= (u8-vec-ref al-off 11) (u8-vec-ref al-src 5)) (fx= (u8-vec-ref al-off 87) (u8-vec-ref al-src 24))
+              (fx= (u8-vec-ref al-off 7) (u8-vec-ref al-dst0 7)) (fx= (u8-vec-ref al-off 88) (u8-vec-ref al-dst0 88))
+              (fx= (u8-vec-ref al-ov 3) (u8-vec-ref al-dst0 0)) (fx= (u8-vec-ref al-ov 63) (u8-vec-ref al-dst0 15))
+              (equal (u8->str al-z) (u8->str al-dst0))) "flt20/flt10/flt12 audit fixes")))
 
 ;; Test 6: Wave 18 extended R5 ops (flt 7/8 pal8 bulk+str+low/high alpha, flt 9/10/11 scalar-verified, flt 12, fdct OOB).
 (def- test-w18-ext () -> str (!try)
   (let* ((pt-rgb (mk-pal8-lut 200 nil 0 (u8-vec-make 1024 255)))
          (pt-rgba (mk-pal8-lut 256 t 0 (u8-vec-make 1024 0)))
-         ;; Bulk n=64 u8-vec & str cases (Opus M1 + M6 + L6): OOB at 0, 31, 32, 63 + exact 192B no-overshoot + low/high alpha.
-         (idx64 (u8-vec-set (u8-vec-set (u8-vec-make 64 10) 31 199) 63 198))
-         (idx64-s (u8->str idx64))
-         (idx-oob31 (u8-vec-set idx64 31 200))
-         (idx-oob32 (u8-vec-set idx64 32 255))
-         (idx-oob63 (u8-vec-set idx64 63 200))
+         (idx64 (u8-vec-set (u8-vec-set (u8-vec-make 64 10) 31 199) 63 198)) (idx64-s (u8->str idx64))
+         (idx-oob31 (u8-vec-set idx64 31 200)) (idx-oob32 (u8-vec-set idx64 32 255)) (idx-oob63 (u8-vec-set idx64 63 200))
          (p7-64 (u8-vec-png-unfilter-row 7 3 (u8-vec-make 195 77) 0 idx64 0 pt-rgb 0 64))
          (p7-64s (u8-vec-png-unfilter-row 7 3 (u8-vec-make 192 77) 0 idx64-s 0 pt-rgb 0 64))
          (p7-o31 (u8-vec-png-unfilter-row 7 3 (u8-vec-make 192 77) 0 idx-oob31 0 pt-rgb 0 64))
@@ -1207,23 +1181,17 @@
          (p8-u8 (u8-vec-png-unfilter-row 8 4 (u8-vec-make 256 77) 0 idx-a 0 pt-rgba 0 64))
          (p8-str (u8-vec-png-unfilter-row 8 4 (u8-vec-make 256 77) 0 (u8->str idx-a) 0 pt-rgba 0 64))
          (u12 (fx+ (fx+ (chk-i32u8-n 0 1) (chk-i32u8-n 1 2))
-                   (fx+ (fx+ (chk-i32u8-n 7 3) (chk-i32u8-n 8 4))
-                        (fx+ (chk-i32u8-n 15 5) (chk-i32u8-n 33 6)))))
-         (c1 (chk-color-w 1 11)) (c2 (chk-color-w 7 12)) (c3 (chk-color-w 8 13))
-         (c4 (chk-color-w 10 14)) (c5 (chk-color-w 17 15)) (c6 (chk-color-w 33 16))
-         (c7 (chk-color-w 64 17))
-         (ws0 (i64-vec-make 128 42))
-         (src0 (u8-vec-make 128 100))
-         (q-bad0 (i64-vec-set (i64-vec-make 64 16) 63 0))
-         (q-bad1 (i64-vec-set (i64-vec-make 64 16) 0 256))
+                   (fx+ (fx+ (chk-i32u8-n 7 3) (chk-i32u8-n 8 4)) (fx+ (chk-i32u8-n 15 5) (chk-i32u8-n 33 6)))))
+         (c1 (chk-color-w 1 11)) (c2 (chk-color-w 7 12)) (c3 (chk-color-w 8 13)) (c4 (chk-color-w 10 14))
+         (c5 (chk-color-w 17 15)) (c6 (chk-color-w 33 16)) (c7 (chk-color-w 64 17))
+         (ws0 (i64-vec-make 128 42)) (src0 (u8-vec-make 128 100))
+         (q-bad0 (i64-vec-set (i64-vec-make 64 16) 63 0)) (q-bad1 (i64-vec-set (i64-vec-make 64 16) 0 256))
          (q-bad2 (i64-vec-set (i64-vec-make 64 16) 31 -1))
          (q-bad3 (i64-vec-set (i64-vec-make 64 16) 17 -576460752303423488)))
-    (chk (and (fx= (u8-vec-len p7-64) 195) (fx= (u8-vec-ref p7-64 192) 77)) "flt7 bulk overshoot!")
-    (chk (u8-vec-eq-range p7-64 0 p7-64s 0 192) "flt7 str vs u8-vec mismatch!")
-    (chk (and (fx= (u8-vec-len p7-o31) 0) (fx= (u8-vec-len p7-o32) 0) (fx= (u8-vec-len p7-o63) 0)) "flt7 bulk OOB!")
-    ;; idx 1 -> alpha 17 (<128), idx 8 -> alpha 136 (>=128): verify both halves and str vs u8-vec parity.
-    (chk (and (fx= (u8-vec-ref p8-u8 3) 17) (fx= (u8-vec-ref p8-u8 7) 136)
-              (u8-vec-eq-range p8-u8 0 p8-str 0 256)) "flt8 alpha/str mismatch!")
+    (chk (and (fx= (u8-vec-len p7-64) 195) (fx= (u8-vec-ref p7-64 192) 77) (u8-vec-eq-range p7-64 0 p7-64s 0 192)
+              (fx= (u8-vec-len p7-o31) 0) (fx= (u8-vec-len p7-o32) 0) (fx= (u8-vec-len p7-o63) 0)
+              (fx= (u8-vec-ref p8-u8 3) 17) (fx= (u8-vec-ref p8-u8 7) 136) (u8-vec-eq-range p8-u8 0 p8-str 0 256))
+         "flt7/8 pal8 bulk/OOB/alpha/str!")
     (chk-err (lambda () (i64-vec-jpeg-fdct8x8 ws0 64 src0 0 16 q-bad0 0)) "fdct q=0")
     (chk-err (lambda () (i64-vec-jpeg-fdct8x8 ws0 64 src0 0 16 q-bad1 0)) "fdct q=256")
     (chk-err (lambda () (i64-vec-jpeg-fdct8x8 ws0 64 src0 0 16 q-bad2 0)) "fdct q=-1")
@@ -1233,7 +1201,6 @@
     (chk-err (lambda () (u8-vec-png-unfilter-row 9 6 (u8-vec-make 64 0) 0 idx64 0 pt-rgb 0 4)) "flt9 bad bpp")
     (chk-err (lambda () (u8-vec-png-unfilter-row 10 6 (u8-vec-make 64 0) 0 idx64 0 pt-rgb 0 4)) "flt10 bad bpp")
     (chk-err (lambda () (u8-vec-png-unfilter-row 12 3 (u8-vec-make 64 0) 0 (i32-vec-make 16 0) 0 pt-rgb 0 4)) "flt12 bad bpp")
-    ;; Wave 19 audit regressions (Opus C1/H1 wrap-free nmcu, M2 htab hl>16, flt 13/14/15/16 OOB guards).
     (let ((d4k (u8-vec-make 4096 0)) (s4k (u8-vec-make 4096 0))
           (t6k (u8-vec-make 6144 0)) (t19k (u8-vec-make 18944 0)))
       (chk-err (lambda () (u8-vec-png-unfilter-row 15 1 d4k 16 s4k 0 t6k 0 576460752303423488)) "flt15 nmcu=2^59")
@@ -1244,95 +1211,69 @@
       (chk-err (lambda () (u8-vec-png-unfilter-row 16 0 d4k 16 s4k 16 t19k 384 1152921504606846975)) "flt16 nmcu=2^60-1")
       (chk-err (lambda () (u8-vec-png-unfilter-row 13 0 (u8-vec-make 32 0) 0 "hello" 5 (u8-vec-make 16384 0) 0 0)) "flt13 small dst")
       (chk-err (lambda () (u8-vec-png-unfilter-row 14 0 (u8-vec-make 32 0) 0 (i32-vec-make 4 0) 0 d4k 0 4)) "flt14 small dst")
-      ;; Wave 20 audit regressions (Codex H1 wrap-free y0 in flt=17, H2 negative nblks in flt=19, M3 byte-unit overlap in flt=12, flt=20 bounds).
       (let* (((ov0 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-make 16 0) 0 305419896) 4 2271560481))
-             (ov1 (u8-vec-png-unfilter-row 12 0 ov0 4 ov0 0 d4k 0 2)))
-        (chk (and (fx= (u8-vec-u32-at ov1 4) 305419896) (fx= (u8-vec-u32-at ov1 8) 2271560481)) "flt12 u8-vec overlap clone"))
-      (let* ((v17 (u8-vec-make 20616 0))
+             (ov1 (u8-vec-png-unfilter-row 12 0 ov0 4 ov0 0 d4k 0 2))
              ((vh !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-make 20616 0) 120 1) 124 136))
-             ((st17 !u8-vec) (u8-vec-make 8272 0))
-             ;; y0 = 2^60 would wrap y0*w0 if not checked via udiv first; status at +72 must remain 0!
-             ((st17b !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 st17 8220 268435456) 8224 2048))
-             ((st17c !u8-vec) (u8-vec-set-u32 st17b 8240 16384))
-             (r17 (u8-vec-png-unfilter-row 17 0 st17c 8192 "0123456789abcdef0123456789abcdef" 32 vh 136 0)))
-        (chk (fx= (u8-vec-u32-at r17 8264) 0) "flt17 y0 wrap rejected"))
-      (let* (((p19 !u8-vec) (u8-vec-make 256 0))
-             ;; nblks = -1023 (0xFFFFFC01) with cbw=1024 would wrap (+ nblks (- cbw 1)) to 0; status must remain 0!
-             ((p19b !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 p19 224 4294966273) 228 4294967295))
+             ((st17b !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-make 8272 0) 8220 268435456) 8224 2048))
+             (r17 (u8-vec-png-unfilter-row 17 0 (u8-vec-set-u32 st17b 8240 16384) 8192 "0123456789abcdef0123456789abcdef" 32 vh 136 0))
+             ((p19b !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-make 256 0) 224 4294966273) 228 4294967295))
              (r19 (u8-vec-png-unfilter-row 19 0 p19b 192 "0123456789abcdef" 16 (u8-vec-make 4608 0) 0 0)))
-        (chk (fx= (u8-vec-u32-at r19 248) 0) "flt19 neg nblks rejected"))
+        (chk (and (fx= (u8-vec-u32-at ov1 4) 305419896) (fx= (u8-vec-u32-at ov1 8) 2271560481)
+                  (fx= (u8-vec-u32-at r17 8264) 0) (fx= (u8-vec-u32-at r19 248) 0)) "flt12/17/19 audit reg"))
       (chk-err (lambda () (u8-vec-png-unfilter-row 20 2 d4k 0 d4k 16 d4k 0 24)) "flt20 m2 bad blk")
       (chk-err (lambda () (u8-vec-png-unfilter-row 20 3 d4k 0 d4k 16 d4k 0 24)) "flt20 m3 bad blk")
       (chk-err (lambda () (u8-vec-png-unfilter-row 20 9 d4k 0 d4k 16 d4k 0 0)) "flt20 bad mode")
-      ;; Wave 22 regressions: flt=19 mode=5 wrap-free safe/unsafe checker (256*256=65536 trap!), flt=7 bpp=11, flt=10 bpp=5, flt=15 m11/15, flt=20 m7/m8.
       (let* ((cb-ok (u8-vec-set-u16 (u8-vec-set-u16 (u8-vec-make 128 0) 0 100) 2 3))
              (cb-wr (u8-vec-set-u16 (u8-vec-make 128 0) 2 256))
              (q-wr (u8-vec-set-u16 (u8-vec-set-u16 (u8-vec-make 192 0) 0 10) 2 256))
              (r-ok (u8-vec-png-unfilter-row 19 5 (u8-vec-make 8 0) 0 cb-ok 0 q-wr 0 1))
              (r-wr (u8-vec-png-unfilter-row 19 5 (u8-vec-make 8 0) 0 cb-wr 0 q-wr 0 1)))
-        (chk (or (fx= (u8-vec-ref r-ok 0) 0) (fx= (u8-vec-ref r-ok 0) 1)) "flt19 m5 ok status")
-        (chk (or (fx= (u8-vec-ref r-wr 0) 0) (fx= (u8-vec-ref r-wr 0) 2)) "flt19 m5 65536 wrap trap"))
+        (chk (and (or (fx= (u8-vec-ref r-ok 0) 0) (fx= (u8-vec-ref r-ok 0) 1))
+                  (or (fx= (u8-vec-ref r-wr 0) 0) (fx= (u8-vec-ref r-wr 0) 2))) "flt19 m5 safe/wrap"))
       (chk-err (lambda () (u8-vec-png-unfilter-row 15 11 d4k 48 s4k 0 t6k 0 2)) "flt15 m11 nmcu>stride/48")
       (chk-err (lambda () (u8-vec-png-unfilter-row 20 8 (u8-vec-make 1000 0) 1456 "hello" 5 d4k 0 0)) "flt20 m8 small dst")
-      ;; flt=20 mode=7 whole-plane LPF HW==SW==AArch64 deterministic check on 2x2 MBs (32x32) + flt=10 bpp=5 extreme saturation (Y=U=V=255/0)!
       (let* ((yp (make-rand-u8 1024 777))
              (lm (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 16 0)
                    0 20) 1 10) 4 24) 5 12) 8 18) 9 8) 12 22) 13 11))
              (yl (u8-vec-png-unfilter-row 20 7 yp 1 lm 2 lm 2 0))
-             (y32 (make-rand-u8 32 801)) (uv64 (make-rand-u8 64 802))
-             (rf (u8-vec-png-unfilter-row 10 5 (u8-vec-make 128 0) 0 y32 0 uv64 0 32))
+             (rf (u8-vec-png-unfilter-row 10 5 (u8-vec-make 128 0) 0 (make-rand-u8 32 801) 0 (make-rand-u8 64 802) 0 32))
              (rf-hi (u8-vec-png-unfilter-row 10 5 (u8-vec-make 128 0) 0 (u8-vec-make 32 255) 0 (u8-vec-make 64 255) 0 32))
              (rf-lo (u8-vec-png-unfilter-row 10 5 (u8-vec-make 128 0) 0 (u8-vec-make 32 0) 0 (u8-vec-make 64 0) 0 32)))
-        (chk (and (fx= (u8-vec-len yl) 1024) (fx= (u8-vec-len rf) 128)
-                  (fx= (u8-vec-ref rf 3) 255) (fx= (u8-vec-ref rf 127) 255)
-                  (fx= (u8-vec-ref rf-hi 8) 255) (fx= (u8-vec-ref rf-hi 10) 255)
-                  (fx= (u8-vec-ref rf-lo 8) 0) (fx= (u8-vec-ref rf-lo 10) 0)) "flt20 m7 2x2 & flt10 b5 sat"))
-      ;; Wave 23/25 regressions: flt=16 requires 19456B & rejects odd/OOB bo; flt=15 fast requires 18432B, rejects nb>10, tot_len>26, bad poff.
-      (let* ((t19b (u8-vec-set-u32 (u8-vec-make 19456 0) 16384 127))
-             (d16 (u8-vec-png-unfilter-row 16 0 (u8-vec-make 4096 0) 16 s4k 16 t19b 384 1))
-             (t18a (u8-vec-set-u32 (u8-vec-make 18432 0) 6144 (fxshl 11 16)))
-             (t18b (u8-vec-set-u32 (u8-vec-make 18432 0) 14340 27))
-             ((o15 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-make 4096 0) 0 64) 4 4096))
-             (r15a (u8-vec-png-unfilter-row 15 0 o15 16 s4k 0 t18a 0 1))
-             ((o15b !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-make 4096 0) 0 64) 4 4096))
-             (r15b (u8-vec-png-unfilter-row 15 0 o15b 16 s4k 0 t18b 1 1)))
-        (chk (and (fx= (u8-vec-u32-at d16 432) 0) (fx= (u8-vec-u32-at r15a 56) 0) (fx= (u8-vec-u32-at r15b 60) 0))
-             "w25 flt16 odd-bo & flt15 nb>10/tot>26"))
+        (chk (and (fx= (u8-vec-len yl) 1024) (fx= (u8-vec-len rf) 128) (fx= (u8-vec-ref rf 3) 255) (fx= (u8-vec-ref rf 127) 255)
+                  (fx= (u8-vec-ref rf-hi 8) 255) (fx= (u8-vec-ref rf-hi 10) 255) (fx= (u8-vec-ref rf-lo 8) 0) (fx= (u8-vec-ref rf-lo 10) 0))
+             "flt20 m7 2x2 & flt10 b5 sat"))
+      (let* ((d16 (u8-vec-png-unfilter-row 16 0 (u8-vec-make 4096 0) 16 s4k 16 (u8-vec-set-u32 (u8-vec-make 19456 0) 16384 127) 384 1))
+             (r15a (u8-vec-png-unfilter-row 15 0 (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-make 4096 0) 0 64) 4 4096) 16 s4k 0
+                     (u8-vec-set-u32 (u8-vec-make 18432 0) 6144 (fxshl 11 16)) 0 1))
+             (r15b (u8-vec-png-unfilter-row 15 0 (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-make 4096 0) 0 64) 4 4096) 16 s4k 0
+                     (u8-vec-set-u32 (u8-vec-make 18432 0) 14340 27) 1 1)))
+        (chk (and (fx= (u8-vec-u32-at d16 432) 0) (fx= (u8-vec-u32-at r15a 56) 0) (fx= (u8-vec-u32-at r15b 60) 0)) "w25 flt16/15"))
       (chk-err (lambda () (u8-vec-png-unfilter-row 15 0 d4k 16 s4k 0 t6k 4097 1)) "w25 flt15 poff>4096")
       (chk-err (lambda () (u8-vec-png-unfilter-row 15 1 d4k 16 s4k 0 t6k 2 1)) "w25 flt15 m1 poff>0")
       (chk-err (lambda () (u8-vec-png-unfilter-row 15 0 d4k 16 (u8-vec-make 128 0) 0 t6k 2 1)) "w25 flt15 batch short src")
-      ;; Wave 24 regressions: flt=20 mode=7 1-row sliding rb=1/rb=2 (3-slot streaming LPF) HW==SW==AArch64 parity!
       (let* ((y3s (make-rand-u8 1536 901))
              (lm1 (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 8 0) 0 22) 1 11) 4 19) 5 9))
              (ys1 (u8-vec-png-unfilter-row 20 7 y3s 1 lm1 2 lm1 1 1))
-             (ys2 (u8-vec-png-unfilter-row 20 7 ys1 1 lm1 2 lm1 1 2)))
-        (chk (and (fx= (u8-vec-len ys2) 1536) (fx= (u8-vec-ref ys1 0) (u8-vec-ref y3s 0))) "w24 flt20 m7 slide rb=1/2"))
+             (ys2 (u8-vec-png-unfilter-row 20 7 ys1 1 lm1 2 lm1 1 2))
+             (r15v (u8-vec-png-unfilter-row 10 15 (u8-vec-make 2048 0) 0 (make-rand-u8 512 911)
+                     (fxor 0 (fxor (fxshl 16 8) (fxor 65536 (fxor 131072 (fxshl 32 24))))) (make-rand-u8 320 912) 16 32)))
+        (chk (and (fx= (u8-vec-len ys2) 1536) (fx= (u8-vec-ref ys1 0) (u8-vec-ref y3s 0))
+                  (fx= (u8-vec-len r15v) 2048) (fx= (u8-vec-ref r15v 3) 255) (fx= (u8-vec-ref r15v 2047) 255)) "w24/26 flt20/10"))
       (chk-err (lambda () (u8-vec-png-unfilter-row 20 7 d4k 1 s4k 2 s4k 1 3)) "w24 flt20 m7 rb=3 OOB")
-      ;; Wave 26 regressions: flt=10 bpp=15 direct 16-row VP8 fancy strip HW==SW==AArch64 parity + bounds.
-      (let* ((y16s (make-rand-u8 512 911))
-             (uv20 (make-rand-u8 320 912))
-             (m15 (fxor 0 (fxor (fxshl 16 8) (fxor 65536 (fxor 131072 (fxshl 32 24))))))
-             (r15v (u8-vec-png-unfilter-row 10 15 (u8-vec-make 2048 0) 0 y16s m15 uv20 16 32)))
-        (chk (and (fx= (u8-vec-len r15v) 2048) (fx= (u8-vec-ref r15v 3) 255) (fx= (u8-vec-ref r15v 2047) 255)) "w26 flt10 b15"))
       (chk-err (lambda () (u8-vec-png-unfilter-row 10 15 d4k 0 s4k (fxor 0 (fxor (fxshl 17 8) (fxshl 32 24))) s4k 16 32)) "w26 flt10 b15 rend>16")
       (chk-err (lambda () (u8-vec-png-unfilter-row 10 15 d4k 0 s4k (fxor 2 (fxor (fxshl 16 8) (fxshl 32 24))) s4k 16 32)) "w26 flt10 b15 slot>1")
       (chk-err (lambda () (u8-vec-png-unfilter-row 16 0 d4k 16 s4k 16 t19k 384 1)) "flt16 short 18944B tab")
-      ;; Wave 21 regressions: flt=10/11 bpp=11 direct strip, flt=19 mode=3/4 wrap-free DC + scatter, flt=20 mode=5/6/7 bounds.
       (chk-err (lambda () (u8-vec-png-unfilter-row 10 11 d4k 0 s4k (fxor 0 (fxor (fxshl 17 8) (fxshl 32 24))) s4k 16 32)) "flt10 b11 r1>16")
       (chk-err (lambda () (u8-vec-png-unfilter-row 11 11 (u8-vec-make 512 0) 32 s4k 0 s4k 96 32)) "flt11 b11 short dst")
       (chk-err (lambda () (u8-vec-png-unfilter-row 19 4 d4k 0 s4k 0 s4k 0 33)) "flt19 m4 dst OOB")
       (chk-err (lambda () (u8-vec-png-unfilter-row 20 5 d4k 0 s4k 16 d4k (fxor 0 (fxshl 1 4)) 2)) "flt20 m5 dn>mbw")
       (chk-err (lambda () (u8-vec-png-unfilter-row 20 7 d4k 1 s4k 1025 s4k 1 0)) "flt20 m7 mbw>1024")
-      ;; flt=19 mode=4 scatter store + OR-refine exact check!
-      (let* (((src4 !u8-vec) (u8-vec-set-u16 (u8-vec-set-u16 (u8-vec-make 16 0) 0 42) 2 100))
-             ((dst4 !u8-vec) (u8-vec-png-unfilter-row 19 4 (u8-vec-make 256 0) 0 src4 0 src4 0 2))
-             ((src4b !u8-vec) (u8-vec-set-u16 (u8-vec-set-u16 (u8-vec-make 16 0) 0 1) 2 0))
-             (dst4b (u8-vec-png-unfilter-row 19 4 dst4 0 src4b 0 src4b 1 2)))
-        (chk (and (fx= (u8-vec-u16-at dst4b 0) 43) (fx= (u8-vec-u16-at dst4b 128) 100)) "flt19 m4 scatter/refine"))
-      ;; w=16 direct-strip flt=10 bpp=11 fallback parity (cnt16 < 16 must return 0 -> exact SW, never enter 8px cpack path!).
-      (let* ((cs16 (u8-vec-make 384 128))
+      (let* (((dst4 !u8-vec) (u8-vec-png-unfilter-row 19 4 (u8-vec-make 256 0) 0 (u8-vec-set-u16 (u8-vec-set-u16 (u8-vec-make 16 0) 0 42) 2 100) 0 s4k 0 2))
+             (dst4b (u8-vec-png-unfilter-row 19 4 dst4 0 (u8-vec-set-u16 (u8-vec-set-u16 (u8-vec-make 16 0) 0 1) 2 0) 0 s4k 1 2))
+             (cs16 (u8-vec-make 384 128))
              (o16 (u8-vec-png-unfilter-row 10 11 (u8-vec-make 768 0) 0 cs16 (fxor 0 (fxor (fxshl 16 8) (fxshl 16 24))) cs16 8 16)))
-        (chk (and (fx= (u8-vec-ref o16 0) 128) (fx= (u8-vec-ref o16 6) 128) (fx= (u8-vec-ref o16 767) 128)) "flt10 b11 w=16 parity"))
+        (chk (and (fx= (u8-vec-u16-at dst4b 0) 43) (fx= (u8-vec-u16-at dst4b 128) 100)
+                  (fx= (u8-vec-ref o16 0) 128) (fx= (u8-vec-ref o16 6) 128) (fx= (u8-vec-ref o16 767) 128)) "flt19 m4 & flt10 b11"))
       (test-w21-audit-fixes))
     (sha256 (cat (u8->str p7-64s) (u8->str p8-u8) (str u12) c1 c2 c3 c4 c5 c6 c7))))
 
@@ -1946,7 +1887,86 @@
       (print "R5_M1F_JPEG hw=0 (portable fallback)"))
     (sha256 (cat (u8->str r9a) (u8->str r9b)))))
 
-;; Entry point: runs all R5 suites + Wave 18 extended ops + Wave 39/40/M2D/M1F NEON regressions + GC clone stress and returns hex digest.
+;; Exact scalar reference for flt=12 bpp=5 (4x4 RGBA box downscale) across output pixels [x, w).
+(def- ref-m4b-box ((src u8-vec) (roff i64) (ss i64) (dst !u8-vec) (doff i64) (x i64) (w i64)) -> !u8-vec
+  (if (fx>= x w) dst
+    (let* ((rc (lambda ((c i64))
+                 (let ((sum (lambda ((r i64))
+                              (let ((p (fx+ roff (fx+ (fx* r ss) (fx+ (fxshl x 4) c)))))
+                                (fx+ (fx+ (u8-vec-ref src p) (u8-vec-ref src (fx+ p 4)))
+                                     (fx+ (u8-vec-ref src (fx+ p 8)) (u8-vec-ref src (fx+ p 12))))))))
+                   (fxshr (fx+ (fx+ (fx+ (funcall sum 0) (funcall sum 1)) (fx+ (funcall sum 2) (funcall sum 3))) 8) 4))))
+           (px (fxor (funcall rc 0) (fxor (fxshl (funcall rc 1) 8) (fxor (fxshl (funcall rc 2) 16) (fxshl (funcall rc 3) 24))))))
+      (ref-m4b-box src roff ss (u8-vec-set-u32 dst (fx+ doff (fxshl x 2)) px) doff (fx+ x 1) w))))
+
+;; Exact scalar reference for flt=12 bpp=6 (3:2 RGBA bilinear) across pairs [j, pairs) and channels [c, 4).
+(def- ref-m4b-bil ((src u8-vec) (roff i64) (ss i64) (dst !u8-vec) (d0 i64) (ds i64) (j i64) (c i64) (pairs i64)) -> !u8-vec
+  (cond
+    ((fx>= j pairs) dst)
+    ((fx>= c 4) (ref-m4b-bil src roff ss dst d0 ds (fx+ j 1) 0 pairs))
+    (t (let* ((o0 (fx+ roff (fx+ (fx* j 12) c))) (o1 (fx+ o0 ss)) (o2 (fx+ o1 ss))
+              (h0a (fx+ (fx* 3 (u8-vec-ref src o0)) (u8-vec-ref src (fx+ o0 4))))
+              (h0b (fx+ (u8-vec-ref src (fx+ o0 4)) (fx* 3 (u8-vec-ref src (fx+ o0 8)))))
+              (h1a (fx+ (fx* 3 (u8-vec-ref src o1)) (u8-vec-ref src (fx+ o1 4))))
+              (h1b (fx+ (u8-vec-ref src (fx+ o1 4)) (fx* 3 (u8-vec-ref src (fx+ o1 8)))))
+              (h2a (fx+ (fx* 3 (u8-vec-ref src o2)) (u8-vec-ref src (fx+ o2 4))))
+              (h2b (fx+ (u8-vec-ref src (fx+ o2 4)) (fx* 3 (u8-vec-ref src (fx+ o2 8)))))
+              (dx (fxshl j 3)) (d1 (fx+ d0 ds))
+              ((b0 !u8-vec) (u8-vec-set dst (fx+ d0 (fx+ dx c)) (fxshr (fx+ (fx+ (fx* 3 h0a) h1a) 8) 4)))
+              ((b1 !u8-vec) (u8-vec-set b0 (fx+ d0 (fx+ dx (fx+ 4 c))) (fxshr (fx+ (fx+ (fx* 3 h0b) h1b) 8) 4)))
+              ((b2 !u8-vec) (u8-vec-set b1 (fx+ d1 (fx+ dx c)) (fxshr (fx+ (fx+ h1a (fx* 3 h2a)) 8) 4)))
+              ((b3 !u8-vec) (u8-vec-set b2 (fx+ d1 (fx+ dx (fx+ 4 c))) (fxshr (fx+ (fx+ h1b (fx* 3 h2b)) 8) 4))))
+         (ref-m4b-bil src roff ss b3 d0 ds j (fx+ c 1) pairs)))))
+
+;; Checks exact parity for flt=12 bpp=5/6 across widths/pair counts (tight & padded strides) and folds SHA-256.
+(def- chk-m4b-widths ((ws (list i64)) (k i64) (acc str)) -> str
+  (if (null ws) acc
+    (let* ((w (car ws)) (odd (fx= (fxand k 1) 1))
+           (ss5 (fx+ (fxshl w 4) (if odd 19 0))) (ro5 (if odd 7 0)) (do5 (if odd 5 0))
+           (s5 (make-rand-u8 (fx+ ro5 (fx+ (fx* 3 ss5) (fxshl w 4))) (fx+ 600 k)))
+           (d5 (make-rand-u8 (fx+ do5 (fxshl w 2)) (fx+ 700 k)))
+           (g5 (u8-vec-png-unfilter-row 12 5 (dup-u8 d5) do5 s5 ro5 s5 ss5 w))
+           (e5 (ref-m4b-box s5 ro5 ss5 (dup-u8 d5) do5 0 w))
+           (ss6 (fx+ (fx* w 12) (if odd 17 0))) (ds6 (fx+ (fxshl w 3) (if odd 13 0)))
+           (ro6 (if odd 11 0)) (do6 (if odd 9 0))
+           (s6 (make-rand-u8 (fx+ ro6 (fx+ (fxshl ss6 1) (fx* w 12))) (fx+ 800 k)))
+           (d6 (make-rand-u8 (fx+ do6 (fx+ ds6 (fxshl w 3))) (fx+ 900 k)))
+           (g6 (u8-vec-png-unfilter-row 12 6 (dup-u8 d6) do6 s6 ro6 s6 (fxor ss6 (fxshl ds6 24)) w))
+           (e6 (ref-m4b-bil s6 ro6 ss6 (dup-u8 d6) do6 ds6 0 0 w)))
+      (chk (and (equal (u8->str g5) (u8->str e5)) (equal (u8->str g6) (u8->str e6))) (cat "m4b w=" (str w)))
+      (chk-m4b-widths (cdr ws) (fx+ k 1) (sha256 (cat acc (u8->str g5) (u8->str g6)))))))
+
+;; Verifies Wave M4B flt=12 bpp=5 (box4x4) and bpp=6 (bilin32) bit-exactness, overlap safety, and bounds traps.
+(def- test-m4b-resize-simd () -> str !try
+  (let* ((d0 (chk-m4b-widths '(1 2 3 4 5 7 8 9 15 16 17 480) 0 ""))
+         (ov (make-rand-u8 512 977))
+         (e5 (ref-m4b-box ov 0 112 (dup-u8 ov) 16 0 7)) ((s5 !u8-vec) (dup-u8 ov))
+         (g5 (u8-vec-png-unfilter-row 12 5 s5 16 s5 0 s5 112 7))
+         (e6 (ref-m4b-bil ov 0 84 (dup-u8 ov) 12 60 0 0 7)) ((s6 !u8-vec) (dup-u8 ov))
+         (g6 (u8-vec-png-unfilter-row 12 6 s6 12 s6 0 s6 (fxor 84 (fxshl 60 24)) 7))
+         (z5 (u8-vec-png-unfilter-row 12 5 ov 0 ov 0 ov 16 0))
+         (z6 (u8-vec-png-unfilter-row 12 6 ov 0 ov 0 ov (fxor 16 (fxshl 8 24)) 0))
+         (d64 (u8-vec-make 64 0)) (s256 (u8-vec-make 256 0)) (iv (i32-vec-make 64 0))
+         (p6 (fxor 48 (fxshl 32 24))))
+    (chk (and (equal (u8->str g5) (u8->str e5)) (equal (u8->str g6) (u8->str e6))
+              (equal (u8->str z5) (u8->str ov)) (equal (u8->str z6) (u8->str ov))) "m4b overlap/rb=0")
+    (chk-err (lambda () (u8-vec-png-unfilter-row 12 5 (u8-vec-make 15 0) 0 s256 0 s256 64 4)) "m4b bpp5 dst OOB")
+    (chk-err (lambda () (u8-vec-png-unfilter-row 12 5 d64 0 (u8-vec-make 255 0) 0 s256 64 4)) "m4b bpp5 src OOB")
+    (chk-err (lambda () (u8-vec-png-unfilter-row 12 5 d64 0 s256 0 s256 -1 4)) "m4b bpp5 neg stride")
+    (chk-err (lambda () (u8-vec-png-unfilter-row 12 5 d64 0 s256 0 s256 16777216 0)) "m4b bpp5 huge stride")
+    (chk-err (lambda () (u8-vec-png-unfilter-row 12 5 d64 0 s256 0 s256 (fxshl 1 59) 0)) "m4b bpp5 ovf stride")
+    (chk-err (lambda () (u8-vec-png-unfilter-row 12 5 d64 0 s256 0 s256 64 288230376151711744)) "m4b bpp5 huge rb")
+    (chk-err (lambda () (u8-vec-png-unfilter-row 12 5 d64 0 iv 0 s256 64 4)) "m4b bpp5 i32-vec")
+    (chk-err (lambda () (u8-vec-png-unfilter-row 12 6 (u8-vec-make 63 0) 0 s256 0 s256 p6 4)) "m4b bpp6 dst OOB")
+    (chk-err (lambda () (u8-vec-png-unfilter-row 12 6 d64 0 (u8-vec-make 143 0) 0 s256 p6 4)) "m4b bpp6 src OOB")
+    (chk-err (lambda () (u8-vec-png-unfilter-row 12 6 d64 0 s256 0 s256 (fxor 48 (fxshl 31 24)) 4)) "m4b bpp6 ds<8*rb")
+    (chk-err (lambda () (u8-vec-png-unfilter-row 12 6 d64 0 s256 0 s256 -1 4)) "m4b bpp6 neg poff")
+    (chk-err (lambda () (u8-vec-png-unfilter-row 12 6 d64 0 s256 0 s256 (fxshl 1 48) 0)) "m4b bpp6 huge ds")
+    (chk-err (lambda () (u8-vec-png-unfilter-row 12 6 d64 0 iv 0 s256 p6 4)) "m4b bpp6 i32-vec")
+    (chk-err (lambda () (u8-vec-png-unfilter-row 12 7 d64 0 s256 0 s256 64 4)) "m4b bpp7 bad")
+    (sha256 (cat d0 (u8->str g5) (u8->str g6)))))
+
+;; Entry point: runs all R5 suites + Wave 18 extended ops + Wave 39/40/M2D/M1F/M4B regressions + GC clone stress and returns hex digest.
 (def main () -> str (!io !try)
   (test-flt16-scaled-oob)
   (test-flt15-opt-modes)
@@ -1964,8 +1984,9 @@
          (d10 (test-flt19-scaled-parity))
          (d11 (test-m2d-vp8-pred-yuv-parity))
          (d12 (test-m1f-jpeg-neon-parity))
+         (d13 (test-m4b-resize-simd))
          (gcs (test-gc-clone-loop 0 (make-rand-u8 4096 501) (make-rand-i32 1024 502)
                                   (i64-vec-make 160 12) (i64-vec-make 64 4) 0))
-         (tr (sha256 (cat d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 (str gcs))))
+         (tr (sha256 (cat d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 (str gcs))))
          (hex (to-hex-loop tr 0 (len tr) (strbuf-new 64))))
     (cat "MEDIA_R5_SIMD_OK " hex)))

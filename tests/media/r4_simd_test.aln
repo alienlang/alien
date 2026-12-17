@@ -443,7 +443,103 @@
            ((sb1 !strbuf) (strbuf-push-byte! sb c1)))
       (to-hex-loop s (fx+ i 1) n (strbuf-push-byte! sb1 c2)))))
 
-;; Main entrypoint: runs all 8 R4 builtin tests and returns deterministic hex transcript digest.
+;; Verify one NV12/NV21 libyuv BT.601 multi-row result against exact scalar formula.
+(def- chk-nv12-libyuv-px ((dst u8-vec) (doff i64) (ybuf u8-vec) (yoff i64) (uvbuf u8-vec) (uvoff i64)
+                          (w i64) (nr i64) (swap bool) (r i64) (x i64)) -> i64
+  (cond
+    ((fx>= r nr) 0)
+    ((fx>= x w) (chk-nv12-libyuv-px dst doff ybuf yoff uvbuf uvoff w nr swap (fx+ r 1) 0))
+    (t
+     (let* ((cw2 (fxand (fx+ w 1) -2))
+            (yv (u8-vec-ref ybuf (fx+ yoff (fx+ (fx* r w) x))))
+            (co (fx+ uvoff (fx+ (fx* (fxshr r 1) cw2) (fxand x -2))))
+            (b0 (u8-vec-ref uvbuf co))
+            (b1 (u8-vec-ref uvbuf (fx+ co 1)))
+            (u (if swap b1 b0))
+            (vv (if swap b0 b1))
+            (y1 (fx- (fxshr (fx* (fx* yv 257) 18997) 16) 1160))
+            (ui (fx- u 128))
+            (vi (fx- vv 128))
+            (r0 (fxshr (fx+ y1 (fx* vi 102)) 6))
+            (g0 (fxshr (fx- y1 (fx+ (fx* ui 25) (fx* vi 52))) 6))
+            (b0c (fxshr (fx+ y1 (fxshl ui 7)) 6))
+            (rc (cond ((fx< r0 0) 0) ((fx> r0 255) 255) (t r0)))
+            (gc (cond ((fx< g0 0) 0) ((fx> g0 255) 255) (t g0)))
+            (bc (cond ((fx< b0c 0) 0) ((fx> b0c 255) 255) (t b0c)))
+            (exp (fxor rc (fxor (fxshl gc 8) (fxor (fxshl bc 16) 4278190080))))
+            (got (u8-vec-u32-at dst (fx+ doff (fxshl (fx+ (fx* r w) x) 2)))))
+       (chk (fx= got exp) (cat "nv12 libyuv r=" (str r) " x=" (str x)))
+       (chk-nv12-libyuv-px dst doff ybuf yoff uvbuf uvoff w nr swap r (fx+ x 1))))))
+
+;; Check 32 px/iter RGBA/BGRA narrow non-negative blend across widths and edge coeffs (both exact-end and padded input).
+(def- chk-rgba32-widths ((ws (list i64)) (acc str)) -> str
+  (if (null ws)
+    acc
+    (let* ((w (car ws))
+           (s0 (make-rand-u8 (fxshl w 2) (fx+ 2100 w)))
+           (src (if (fx>= w 2) (u8-vec-set-u32 (u8-vec-set-u32 s0 0 4278190080) 4 4294967295) s0))
+           (sp0 (make-rand-u8 (fx+ (fxshl w 2) 4) (fx+ 2300 w)))
+           (srcp (if (fx>= w 2) (u8-vec-set-u32 (u8-vec-set-u32 sp0 0 4278190080) 4 4294967295) sp0))
+           (o-rgb (i64-vec-from-list (list 0 1 2 0)))
+           (o-bgr (i64-vec-from-list (list 2 1 0 0)))
+           (g601 (u8-vec-macc-u8 (u8-vec-make w 0) 0 src src src src o-rgb
+                                 (i64-vec-from-list (list 3 w 77 150 29 0 4 4 4 1 128 8))))
+           (g601p (u8-vec-macc-u8 (u8-vec-make w 0) 0 srcp srcp srcp srcp o-rgb
+                                  (i64-vec-from-list (list 3 w 77 150 29 0 4 4 4 1 128 8))))
+           (g709 (u8-vec-macc-u8 (u8-vec-make w 0) 0 src src src src o-rgb
+                                 (i64-vec-from-list (list 3 w 54 183 19 0 4 4 4 1 128 8))))
+           (g2020 (u8-vec-macc-u8 (u8-vec-make w 0) 0 src src src src o-bgr
+                                  (i64-vec-from-list (list 3 w 67 174 15 0 4 4 4 1 128 8))))
+           (g2020p (u8-vec-macc-u8 (u8-vec-make w 0) 0 srcp srcp srcp srcp o-bgr
+                                   (i64-vec-from-list (list 3 w 67 174 15 0 4 4 4 1 128 8))))
+           (gmax (u8-vec-macc-u8 (u8-vec-make w 0) 0 src src src src o-rgb
+                                 (i64-vec-from-list (list 3 w 128 127 0 0 4 4 4 1 255 1))))
+           (gfb1 (u8-vec-macc-u8 (u8-vec-make w 0) 0 src src src src o-rgb
+                                 (i64-vec-from-list (list 3 w 130 130 0 0 4 4 4 1 0 8))))
+           (gfb2 (u8-vec-macc-u8 (u8-vec-make w 0) 0 src src src src o-rgb
+                                 (i64-vec-from-list (list 3 w 77 150 29 0 4 4 4 1 0 0)))))
+      (chk-macc-rgb 0 w 4 0 1 2 77 150 29 128 8 src g601)
+      (chk-macc-rgb 0 w 4 0 1 2 77 150 29 128 8 srcp g601p)
+      (chk-macc-rgb 0 w 4 0 1 2 54 183 19 128 8 src g709)
+      (chk-macc-rgb 0 w 4 2 1 0 67 174 15 128 8 src g2020)
+      (chk-macc-rgb 0 w 4 2 1 0 67 174 15 128 8 srcp g2020p)
+      (chk-macc-rgb 0 w 4 0 1 2 128 127 0 255 1 src gmax)
+      (chk-macc-rgb 0 w 4 0 1 2 130 130 0 0 8 src gfb1)
+      (chk-macc-rgb 0 w 4 0 1 2 77 150 29 0 0 src gfb2)
+      (chk-rgba32-widths (cdr ws)
+        (sha256 (cat acc (u8->str g601) (u8->str g601p) (u8->str g709) (u8->str g2020) (u8->str g2020p)
+                     (u8->str gmax) (u8->str gfb1) (u8->str gfb2)))))))
+
+;; Test 9: Wave M4A 32 px/iter RGBA-gray AVX2 fast path + flt=10 bpp=13 NV12/NV21 YuvLibyuvBt601 single/multi-row + traps.
+(def- test-m4a-rgba32-nv12 () -> str (!try)
+  (let* ((gdig (chk-rgba32-widths (list 1 15 16 17 31 32 33 47 48 49 64 65 97) ""))
+         (y64 (make-rand-u8 256 2201))
+         (uv64 (make-rand-u8 128 2202))
+         (o-nv12-1 (u8-vec-png-unfilter-row 10 13 (u8-vec-make 264 0) 4 y64 3 uv64 2 (fxor 64 (fxshl 4 16))))
+         (o-nv21-4 (u8-vec-png-unfilter-row 10 13 (u8-vec-make 1024 0) 0 y64 0 uv64 0
+                                            (fxor 64 (fxor (fxshl 6 16) (fxshl 4 19)))))
+         (o-nv12-3 (u8-vec-png-unfilter-row 10 13 (u8-vec-make 400 0) 4 y64 1 uv64 1
+                                            (fxor 32 (fxor (fxshl 4 16) (fxshl 3 19)))))
+         (o-nv21-odd (u8-vec-png-unfilter-row 10 13 (u8-vec-make 400 0) 0 y64 0 uv64 0
+                                              (fxor 33 (fxor (fxshl 6 16) (fxshl 3 19)))))
+         ;; Shared/aliasing immutability: dst == raw must clone and leave original untouched.
+         (sh-buf (make-rand-u8 256 2203))
+         (sh-orig (u8->str sh-buf))
+         (sh-out (u8-vec-png-unfilter-row 10 13 sh-buf 0 sh-buf 0 uv64 0 (fxor 32 (fxshl 4 16)))))
+    (chk-nv12-libyuv-px o-nv12-1 4 y64 3 uv64 2 64 1 nil 0 0)
+    (chk-nv12-libyuv-px o-nv21-4 0 y64 0 uv64 0 64 4 t 0 0)
+    (chk-nv12-libyuv-px o-nv12-3 4 y64 1 uv64 1 32 3 nil 0 0)
+    (chk-nv12-libyuv-px o-nv21-odd 0 y64 0 uv64 0 33 3 t 0 0)
+    (chk-nv12-libyuv-px sh-out 0 sh-buf 0 uv64 0 32 1 nil 0 0)
+    (chk (equal (u8->str sh-buf) sh-orig) "nv12 alias immutability")
+    (chk-err (lambda () (u8-vec-png-unfilter-row 10 13 (u8-vec-make 128 0) 0 y64 0 uv64 0 (fxor 32 (fxshl 5 16)))) "nv12 subm=5")
+    (chk-err (lambda () (u8-vec-png-unfilter-row 10 13 (u8-vec-make 128 0) 0 y64 0 uv64 0 (fxor 32 (fxshl 7 16)))) "nv12 subm=7")
+    (chk-err (lambda () (u8-vec-png-unfilter-row 10 13 (u8-vec-make 128 0) 0 y64 0 uv64 0 (fxor 32 (fxshl 0 16)))) "nv12 subm=0")
+    (chk-err (lambda () (u8-vec-png-unfilter-row 10 13 (u8-vec-make 127 0) 0 y64 0 uv64 0 (fxor 32 (fxshl 4 16)))) "nv12 short dst")
+    (chk-err (lambda () (u8-vec-png-unfilter-row 10 13 (u8-vec-make 128 0) 0 y64 0 (u8-vec-make 31 0) 0 (fxor 32 (fxshl 4 16)))) "nv12 short uv")
+    (sha256 (cat gdig (u8->str o-nv12-1) (u8->str o-nv21-4) (u8->str o-nv12-3) (u8->str o-nv21-odd) (u8->str sh-out)))))
+
+;; Main entrypoint: runs all 9 R4 builtin tests and returns deterministic hex transcript digest.
 (def main () -> str (!io !try)
   (let* ((d1 (test-byte-op))
          (d2 (test-lut256))
@@ -451,6 +547,7 @@
          (d4 (test-interleave))
          (d5 (test-macc-u8))
          (d6 (test-resample))
-         (raw (sha256 (cat d1 d2 d3 d4 d5 d6)))
+         (d7 (test-m4a-rgba32-nv12))
+         (raw (sha256 (cat d1 d2 d3 d4 d5 d6 d7)))
          (hex (to-hex-loop raw 0 (len raw) (strbuf-new 64))))
     (cat "MEDIA_R4_SIMD_OK " hex)))

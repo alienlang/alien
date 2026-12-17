@@ -1233,6 +1233,7 @@
                      (equal nm "rt_b_i32_vec_mask_range") (equal nm "rt_b_i64_vec_count_distinct_sel")
                      (equal nm "rt_b_i64_vec_hash_sum") (equal nm "rt_b_sys_fd_read_bytes")
                      (equal nm "rt_ffi_read_bytes")
+                     (equal nm "rt_b_r4_nv12_row") (equal nm "rt_fbip_r4_nv12_row")
                      (string-eq-at nm 0 "rt_b_r5_") (string-eq-at nm 0 "rt_fbip_r5_"))
                (fxor b5 64) b5)))
     (if (xa-air-rt-diet-has-sub-p nm "slice") (fxor b6 128) b6)))
@@ -1389,30 +1390,33 @@
       (xa-air-r5sp-collect-edges blocks (fx+ i 1) nb
         (xa-air-r5sp-term-edges (xa-air-term-args tm) edges-m)))))
 
-;; Return `(cons all-in06? common-cfix-or-nil)` across every incoming edge at param index `pidx`.
-(def- xa-air-r5sp-edge-join (edges pidx cfix in06 all06 seen-cf cf-ok cf-val)
+;; Join one parameter position across `edges` in O(E), returning `(list all06 common-cfix-or-nil next-edges)`.
+(def- xa-air-r5sp-edge-step (edges cfix in06 all06 seen-cf cf-ok cf-val next-edges)
   (if (null edges)
-    (cons all06 (if (and seen-cf cf-ok) cf-val nil))
+    (list all06 (if (and seen-cf cf-ok) cf-val nil) next-edges)
     (let* ((ea (car edges))
-           (opnd (if (fx< pidx (xa-list-len ea)) (nth pidx ea) nil))
+           (opnd (if (pairp ea) (car ea) nil))
+           (nnext (cons (if (pairp ea) (cdr ea) nil) next-edges))
            (ok06 (and all06 (xa-air-r5sp-in06-p opnd in06)))
            (fv (if cf-ok (xa-air-r5sp-cfix opnd cfix) nil)))
       (cond
-        ((null fv) (xa-air-r5sp-edge-join (cdr edges) pidx cfix in06 ok06 seen-cf nil nil))
-        ((not seen-cf) (xa-air-r5sp-edge-join (cdr edges) pidx cfix in06 ok06 t t fv))
-        ((= (cdr fv) (cdr cf-val)) (xa-air-r5sp-edge-join (cdr edges) pidx cfix in06 ok06 t t cf-val))
-        (t (xa-air-r5sp-edge-join (cdr edges) pidx cfix in06 ok06 t nil nil))))))
+        ((null fv) (xa-air-r5sp-edge-step (cdr edges) cfix in06 ok06 seen-cf nil nil nnext))
+        ((not seen-cf) (xa-air-r5sp-edge-step (cdr edges) cfix in06 ok06 t t fv nnext))
+        ((= (cdr fv) (cdr cf-val)) (xa-air-r5sp-edge-step (cdr edges) cfix in06 ok06 t t cf-val nnext))
+        (t (xa-air-r5sp-edge-step (cdr edges) cfix in06 ok06 t nil nil nnext))))))
 
-;; Propagate `cfix` and `in06` into one non-entry, non-handler block's parameters.
-(def- xa-air-r5sp-prop-params (ps pidx edges cfix in06 chg)
+;; Propagate `cfix` and `in06` into one non-entry, non-handler block's parameters in O(E * P).
+(def- xa-air-r5sp-prop-params (ps edges cfix in06 chg)
   (if (null ps)
     (list cfix in06 chg)
     (let* ((pn (car (car ps)))
-           (jr (xa-air-r5sp-edge-join edges pidx cfix in06 t nil t nil))
-           (c3 (and (car jr) (null (get in06 pn))))
-           (c2 (and (not (null (cdr jr))) (null (get cfix pn)))))
-      (xa-air-r5sp-prop-params (cdr ps) (fx+ pidx 1) edges
-        (if c2 (put cfix pn (cdr jr)) cfix)
+           (jr (xa-air-r5sp-edge-step edges cfix in06 t nil t nil nil))
+           (j06 (nth 0 jr))
+           (jcf (nth 1 jr))
+           (c3 (and j06 (null (get in06 pn))))
+           (c2 (and (not (null jcf)) (null (get cfix pn)))))
+      (xa-air-r5sp-prop-params (cdr ps) (nth 2 jr)
+        (if c2 (put cfix pn jcf) cfix)
         (if c3 (put in06 pn t) in06)
         (or chg c2 c3)))))
 
@@ -1427,7 +1431,7 @@
                     (get edges-m bn) nil)))
       (if (null edges)
         (xa-air-r5sp-prop-blks blocks (fx+ i 1) nb edges-m cfix in06 chg)
-        (let ((r (xa-air-r5sp-prop-params ps 0 edges cfix in06 chg)))
+        (let ((r (xa-air-r5sp-prop-params ps edges cfix in06 chg)))
           (xa-air-r5sp-prop-blks blocks (fx+ i 1) nb edges-m (nth 0 r) (nth 1 r) (nth 2 r)))))))
 
 ;; Run bounded fixpoint (up to 4 rounds) computing `(cons cfix-m in06-m)` for function `fn`.
@@ -1494,9 +1498,11 @@
              ((and (= k 7) has-b) "media_row")
              ((= k 7) "media_ext")
              ((and (= k 12) has-b (= b 4)) "alpha_splice")
+             ((and (= k 12) has-b (or (= b 5) (= b 6))) "resize_row")
              ((or (= k 8) (and (= k 12) has-b)) "media_row")
              ((= k 12) "media_ext")
              ((and (= k 10) has-b (= b 11)) "color_strip420")
+             ((and (= k 10) has-b (= b 13)) "r4_nv12_row")
              ((and (= k 10) has-b (= b 15)) "vp8_fancy_strip")
              ((and (= k 11) has-b (= b 11)) "color_strip_rgb420")
              ((and (or (= k 9) (= k 10) (= k 11)) has-b) "color_row")
@@ -1511,6 +1517,13 @@
              ((= k 20) "vp8_ext")
              (t nil))))))))
 
+;; Format specialized runtime callee name for `(cn, sfx)` (`r4_nv12_row` stays in R4 namespace for YUV tree-shaking).
+(def- xa-air-r5sp-callee (cn sfx)
+  (let ((fb (equal cn "rt_fbip_u8_vec_png_unfilter_row")))
+    (if (equal sfx "r4_nv12_row")
+      (if fb "rt_fbip_r4_nv12_row" "rt_b_r4_nv12_row")
+      (cat (if fb "rt_fbip_r5_" "rt_b_r5_") sfx))))
+
 ;; Rewrite matching `call.rt` instructions in one block to per-codec R5 entrypoints.
 (def- xa-air-r5sp-rw-insts (insts i n cfix in06 acc chg)
   (if (fx>= i n)
@@ -1523,8 +1536,7 @@
            (sfx (if (xa-air-r5sp-target-p cn) (xa-air-r5sp-pick-sfx args cfix in06) nil)))
       (if (null sfx)
         (xa-air-r5sp-rw-insts insts (fx+ i 1) n cfix in06 (cons ins acc) chg)
-        (let* ((pfx (if (equal cn "rt_fbip_u8_vec_png_unfilter_row") "rt_fbip_r5_" "rt_b_r5_"))
-               (nargs (cons (list 'imm-sym (cat pfx sfx)) (cdr args)))
+        (let* ((nargs (cons (list 'imm-sym (xa-air-r5sp-callee cn sfx)) (cdr args)))
                (nins (xa-air-mk-inst (xa-air-inst-dsts ins) op0 nargs
                        (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))))
           (xa-air-r5sp-rw-insts insts (fx+ i 1) n cfix in06 (cons nins acc) t))))))
@@ -1543,9 +1555,8 @@
            (cn (if (and (equal top "tailcall.rt") (pairp targs)) (xa-air-v-callee-name targs) ""))
            (sfx (if (xa-air-r5sp-target-p cn) (xa-air-r5sp-pick-sfx targs cfix in06) nil))
            (ntm (if (null sfx) tm
-                  (let ((pfx (if (equal cn "rt_fbip_u8_vec_png_unfilter_row") "rt_fbip_r5_" "rt_b_r5_")))
-                    (xa-air-mk-term top0 (cons (list 'imm-sym (cat pfx sfx)) (cdr targs))
-                      (xa-air-term-src tm) (xa-air-term-attrs tm)))))
+                  (xa-air-mk-term top0 (cons (list 'imm-sym (xa-air-r5sp-callee cn sfx)) (cdr targs))
+                    (xa-air-term-src tm) (xa-air-term-attrs tm))))
            (bchg (or (cdr ir) (not (null sfx))))
            (nblk (if bchg
                    (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
@@ -1578,3 +1589,18 @@
   (if (not (xa-air-r5sp-mod-has-p fns))
     fns
     (xa-air-r5sp-rw-fns fns (xa-air-r5sp-collect-ret06 fns (map)) nil)))
+
+;; Specialize `rt_{b,fbip}_u8_vec_png_unfilter_row` calls inside a single lowered AIR-L function (zero-alloc when absent).
+(def xa-air-rt-r5-split-fn (fn)
+  (let* ((blocks (xa-air-fn-blocks fn))
+         (nb (vec-len blocks)))
+    (if (not (xa-air-r5sp-blks-has-p blocks 0 nb))
+      fn
+      (let* ((ar (xa-air-r5sp-analyze-fn fn (map)))
+             (rr (xa-air-r5sp-rw-blks blocks 0 nb (car ar) (cdr ar) nil nil)))
+        (if (cdr rr)
+          (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
+            (xa-air-fn-effects fn) (xa-air-fn-caps fn) (car rr)
+            (xa-air-fn-valtbl fn) (xa-air-fn-valord fn)
+            (xa-air-fn-blkidx fn) (xa-air-fn-attrs fn))
+          fn)))))
