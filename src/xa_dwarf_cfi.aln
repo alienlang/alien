@@ -895,12 +895,23 @@
 ;; True for a register a prologue push may save: rbx (3) or r12-r15.
 (def xa-dwc-cs-reg-p (r) (or (fx= r 3) (and (fx>= r 12) (fx<= r 15))))
 
-;; True when `evs` contains any rbp-frame instruction (`push rbp`, `mov rbp, rsp`, `lea rbp, [rsp+d]`).
+;; True when `evs` contains any returning/non-trap rbp-frame instruction (`lea rbp, [rsp+d]`, `mov rsp, rbp`, `leave`,
+;; `pop rbp`, or `push rbp` / `mov rbp, rsp` not forming an adjacent cold noreturn trap mini-frame `push rbp; mov rbp, rsp; call`).
 (def xa-dwc-evs-has-rbp-p (evs)
   (if (null evs) nil
-    (let* ((pk (cdr (car evs))) (k (xa-dwc-pk-kind pk)))
-      (if (or (and (fx= k 1) (fx= (xa-dwc-pk-arg pk) 5)) (fx= k 5) (fx= k 17))
-        t (xa-dwc-evs-has-rbp-p (cdr evs))))))
+    (let* ((ev (car evs)) (r1 (cdr evs)) (pk (cdr ev)) (k (xa-dwc-pk-kind pk)))
+      (cond
+        ((and (fx= k 1) (fx= (xa-dwc-pk-arg pk) 5) (pairp r1)
+              (fx= (xa-dwc-pk-kind (cdr (car r1))) 5)
+              (fx= (car (car r1)) (fx+ (car ev) (xa-dwc-pk-len pk)))
+              (pairp (cdr r1))
+              (fx= (xa-dwc-pk-kind (cdr (car (cdr r1)))) 18)
+              (fx= (car (car (cdr r1))) (fx+ (car (car r1)) (xa-dwc-pk-len (cdr (car r1))))))
+         (xa-dwc-evs-has-rbp-p (cdr (cdr r1))))
+        ((or (and (fx= k 1) (fx= (xa-dwc-pk-arg pk) 5)) (fx= k 5) (fx= k 6) (fx= k 7) (fx= k 17)
+             (and (fx= k 2) (fx= (xa-dwc-pk-arg pk) 5)))
+         t)
+        (t (xa-dwc-evs-has-rbp-p r1))))))
 
 ;; Tag returned by `xa-dwc-cs-scan-acc` for completed `phase`: `'rsp` for frameless rsp push/pop (`phase == 6`),
 ;; `t` for raw-frame `mov [rbp-d], reg` saves (`phase` 4..5), `nil` for rbp push saves (`phase` 3).
