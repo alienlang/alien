@@ -301,14 +301,23 @@ def run_colls(comm: CommBackend, rank: int, world: int, out_metrics: Dict[str, A
         (16384, 20, 200),
         (65536, 20, 200),
         (262144, 20, 200),
+        (524288, 20, 200),
         (1048576, 10, 100),
         (16777216, 5, 40),
         (67108864, 3, 20),
     ]
     ag_rs_sizes = [
+        (65536, 20, 200),
+        (262144, 20, 200),
         (1048576, 10, 100),
         (16777216, 5, 40),
         (67108864, 3, 20),
+    ]
+    ar_rn_shapes = [
+        (1, 4096, 20, 200),
+        (8, 4096, 20, 200),
+        (32, 4096, 20, 200),
+        (16, 8192, 20, 200),
     ]
 
     for nbytes, warmup, iters in ar_sizes:
@@ -430,6 +439,41 @@ def run_colls(comm: CommBackend, rank: int, world: int, out_metrics: Dict[str, A
                     flush=True,
                 )
             del g, inp, out
+
+    for rows, cols, warmup, iters in ar_rn_shapes:
+        nbytes = rows * cols * 2
+        inp = torch.full((rows, cols), 0.25, dtype=torch.bfloat16, device=dev)
+        res = torch.full((rows, cols), 0.5, dtype=torch.bfloat16, device=dev)
+        w = torch.full((cols,), 1.0, dtype=torch.bfloat16, device=dev)
+        tmp = torch.empty_like(inp)
+        out = torch.empty_like(inp)
+        def _step_ar_rn():
+            tmp.copy_(inp)
+            comm.all_reduce_bf16(tmp)
+            out.copy_(F.rms_norm(tmp + res, (cols,), w, 1e-5))
+        for _ in range(5):
+            _step_ar_rn()
+        comm.barrier()
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            _step_ar_rn()
+        comm.barrier()
+        for _ in range(warmup):
+            g.replay()
+        comm.barrier()
+        t0 = time.perf_counter()
+        for _ in range(iters):
+            g.replay()
+        comm.barrier()
+        us = (time.perf_counter() - t0) * 1e6 / iters
+        busbw = (nbytes / (us * 1e3)) * 2.0 * (world - 1) / world
+        if rank == 0:
+            out_metrics[f"ar_rmsnorm_w{world}_{rows}x{cols}"] = {"us": round(us, 4), "busbw_gbs": round(busbw, 4)}
+            print(
+                f"METRIC pt coll ar_rmsnorm w={world} shape={rows}x{cols} bytes={nbytes} path=nccl_plus_rmsnorm us={us:.4f} busbw_gbs={busbw:.4f}",
+                flush=True,
+            )
+        del g, inp, res, w, tmp, out
 
 
 def run_tp_8b(

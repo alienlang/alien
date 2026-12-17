@@ -2363,7 +2363,12 @@ typedef struct {
     CUfunction fn_zc_ag;
     CUfunction fn_zc_red_bf16;
     CUfunction fn_zc_red_f32;
+    CUfunction fn_zc_ar_rmsnorm_bf16;
+    CUfunction fn_rmsnorm_bf16;
 } RtDmaCap;
+
+static CUmodule g_dma_rmsnorm_fb_mod = NULL;
+static CUfunction g_dma_rmsnorm_fb_fn = NULL;
 
 _Static_assert(RT_MAX_DIST_GROUPS <= 16, "RtCudaGraph.dma_gen capacity");
 
@@ -2993,10 +2998,8 @@ static const char RT_DMA_CAP_PTX[] =
     "  ld.param.u32 %r2, [p_rank];\n"
     "  ld.param.u32 %r3, [p_world];\n"
     "  ld.param.u64 %rd7, [p_tmo];\n"
-    /* seq_ptr = p_seq + bid * 8; g = *seq_ptr + 1; ps = g & 1 */
+    /* Rank-wide zc_seq at [p_seq]; g = *p_seq + 1; ps = g & 1 (safe across adaptive nctaid.x). */
     "  cvt.u64.u32 %rd8, %r1;\n"
-    "  shl.b64 %rd9, %rd8, 3;\n"
-    "  add.u64 %rd4, %rd4, %rd9;\n"
     "  ld.global.u64 %rd10, [%rd4];\n"
     "  add.u64 %rd10, %rd10, 1;\n"
     "  and.b64 %rd11, %rd10, 1;\n"
@@ -3084,9 +3087,8 @@ static const char RT_DMA_CAP_PTX[] =
     "  add.u64 %rd18, %rd18, 256;\n"
     "  bra L_wr;\n"
     "L_wr_done:\n"
-    "  membar.sys;\n"
     "  bar.sync 0;\n"
-    /* Thread 0 signals zc_up[bid][rank] = g, then waits for peers zc_up[bid][q] >= g */
+    /* Thread 0 signals zc_up[bid][rank] = g (st.release.sys emits MEMBAR.ALL.SYS), then waits for peers */
     "  setp.ne.u32 %p0, %r0, 0;\n"
     "  @%p0 bra L_p2_bar;\n"
     "  shl.b32 %r4, %r1, 3;\n"
@@ -3191,11 +3193,9 @@ static const char RT_DMA_CAP_PTX[] =
     "  add.u32 %r9, %r9, 1;\n"
     "  bra L_rd_step;\n"
     "L_rd_done:\n"
-    "  membar.sys;\n"
     "  bar.sync 0;\n"
     "  setp.ne.u32 %p0, %r0, 0;\n"
     "  @%p0 bra L_abort_ret;\n"
-    "  st.global.u64 [%rd4], %rd10;\n"
     "  ld.param.u64 %rd17, [p_seq];\n"
     "  add.u64 %rd17, %rd17, 256;\n"
     "  shl.b64 %rd18, %rd11, 2;\n"
@@ -3206,7 +3206,7 @@ static const char RT_DMA_CAP_PTX[] =
     "  setp.ne.u32 %p0, %r7, %r8;\n"
     "  @%p0 bra L_abort_ret;\n"
     "  st.global.u32 [%rd17], 0;\n"
-    "  fence.acq_rel.sys;\n"
+    "  st.global.u64 [%rd4], %rd10;\n"
     "  cvt.u64.u32 %rd19, %r2;\n"
     "  shl.b64 %rd19, %rd19, 6;\n"
     "  add.u64 %rd19, %rd19, 20544;\n"
@@ -3256,8 +3256,6 @@ static const char RT_DMA_CAP_PTX[] =
     "  ld.param.u32 %r13, [p_is_rs];\n"
     "  ld.param.u64 %rd7, [p_tmo];\n"
     "  cvt.u64.u32 %rd8, %r1;\n"
-    "  shl.b64 %rd9, %rd8, 3;\n"
-    "  add.u64 %rd4, %rd4, %rd9;\n"
     "  ld.global.u64 %rd10, [%rd4];\n"
     "  add.u64 %rd10, %rd10, 1;\n"
     "  and.b64 %rd11, %rd10, 1;\n"
@@ -3380,9 +3378,8 @@ static const char RT_DMA_CAP_PTX[] =
     "  add.u32 %r9, %r9, 1;\n"
     "  bra L_wr_rs_step;\n"
     "L_wr_done:\n"
-    "  membar.sys;\n"
     "  bar.sync 0;\n"
-    /* Phase 2: signal zc_up[bid][rank] = g and wait for peers zc_up[bid][q] >= g */
+    /* Phase 2: signal zc_up[bid][rank] = g (st.release.sys emits MEMBAR.ALL.SYS) and wait for peers */
     "  setp.ne.u32 %p0, %r0, 0;\n"
     "  @%p0 bra L_p2_bar;\n"
     "  shl.b32 %r4, %r1, 3;\n"
@@ -3512,11 +3509,9 @@ static const char RT_DMA_CAP_PTX[] =
     "  add.u64 %rd18, %rd18, 256;\n"
     "  bra L_red_vec;\n"
     "L_red_done:\n"
-    "  membar.sys;\n"
     "  bar.sync 0;\n"
     "  setp.ne.u32 %p0, %r0, 0;\n"
     "  @%p0 bra L_abort_ret;\n"
-    "  st.global.u64 [%rd4], %rd10;\n"
     "  ld.param.u64 %rd17, [p_seq];\n"
     "  add.u64 %rd17, %rd17, 256;\n"
     "  shl.b64 %rd18, %rd11, 2;\n"
@@ -3527,7 +3522,7 @@ static const char RT_DMA_CAP_PTX[] =
     "  setp.ne.u32 %p0, %r7, %r8;\n"
     "  @%p0 bra L_abort_ret;\n"
     "  st.global.u32 [%rd17], 0;\n"
-    "  fence.acq_rel.sys;\n"
+    "  st.global.u64 [%rd4], %rd10;\n"
     "  cvt.u64.u32 %rd19, %r2;\n"
     "  shl.b64 %rd19, %rd19, 6;\n"
     "  add.u64 %rd19, %rd19, 20544;\n"
@@ -3577,8 +3572,6 @@ static const char RT_DMA_CAP_PTX[] =
     "  ld.param.u32 %r13, [p_is_rs];\n"
     "  ld.param.u64 %rd7, [p_tmo];\n"
     "  cvt.u64.u32 %rd8, %r1;\n"
-    "  shl.b64 %rd9, %rd8, 3;\n"
-    "  add.u64 %rd4, %rd4, %rd9;\n"
     "  ld.global.u64 %rd10, [%rd4];\n"
     "  add.u64 %rd10, %rd10, 1;\n"
     "  and.b64 %rd11, %rd10, 1;\n"
@@ -3697,7 +3690,6 @@ static const char RT_DMA_CAP_PTX[] =
     "  add.u32 %r9, %r9, 1;\n"
     "  bra L_wr_rs_step;\n"
     "L_wr_done:\n"
-    "  membar.sys;\n"
     "  bar.sync 0;\n"
     "  setp.ne.u32 %p0, %r0, 0;\n"
     "  @%p0 bra L_p2_bar;\n"
@@ -3809,11 +3801,9 @@ static const char RT_DMA_CAP_PTX[] =
     "  add.u64 %rd18, %rd18, 256;\n"
     "  bra L_red_vec;\n"
     "L_red_done:\n"
-    "  membar.sys;\n"
     "  bar.sync 0;\n"
     "  setp.ne.u32 %p0, %r0, 0;\n"
     "  @%p0 bra L_abort_ret;\n"
-    "  st.global.u64 [%rd4], %rd10;\n"
     "  ld.param.u64 %rd17, [p_seq];\n"
     "  add.u64 %rd17, %rd17, 256;\n"
     "  shl.b64 %rd18, %rd11, 2;\n"
@@ -3824,7 +3814,7 @@ static const char RT_DMA_CAP_PTX[] =
     "  setp.ne.u32 %p0, %r7, %r8;\n"
     "  @%p0 bra L_abort_ret;\n"
     "  st.global.u32 [%rd17], 0;\n"
-    "  fence.acq_rel.sys;\n"
+    "  st.global.u64 [%rd4], %rd10;\n"
     "  cvt.u64.u32 %rd19, %r2;\n"
     "  shl.b64 %rd19, %rd19, 6;\n"
     "  add.u64 %rd19, %rd19, 20544;\n"
@@ -3869,6 +3859,509 @@ static const char RT_DMA_CAP_PTX[] =
     "  add.u64 %rd5, %rd5, %rd6;\n"
     "  bra L_cp_loop;\n"
     "L_done:\n"
+    "  ret;\n"
+    "}\n\n"
+
+    /* Single-launch Zero-Copy Direct-SHM Fused AllReduce_sum + optional Residual + RMSNorm (BF16).
+     * y = RMSNorm(AllReduce_sum(in) + residual, weight, eps).
+     * Single-pass FP32 via s_row[32768] for cols <= 8192; 2-pass L2-cached out for cols > 8192. */
+    ".visible .entry alien_dma_zc_ar_rmsnorm_bf16(\n"
+    "  .param .u64 p_in,\n"
+    "  .param .u64 p_res,\n"
+    "  .param .u64 p_w,\n"
+    "  .param .u64 p_out,\n"
+    "  .param .u64 p_ctl,\n"
+    "  .param .u64 p_zbase,\n"
+    "  .param .u64 p_seq,\n"
+    "  .param .u64 p_rows,\n"
+    "  .param .u64 p_cols,\n"
+    "  .param .u32 p_rank,\n"
+    "  .param .u32 p_world,\n"
+    "  .param .f32 p_eps,\n"
+    "  .param .u64 p_tmo\n"
+    ") {\n"
+    "  .shared .align 4 .u32 s_abort;\n"
+    "  .shared .align 4 .f32 s_warp[8];\n"
+    "  .shared .align 4 .f32 s_inv;\n"
+    "  .shared .align 16 .b8 s_row[32768];\n"
+    "  .reg .pred %p<9>;\n"
+    "  .reg .u32 %r<20>;\n"
+    "  .reg .b32 %w<8>;\n"
+    "  .reg .f32 %a<8>, %b<8>, %ss, %inv, %eps, %ft<4>;\n"
+    "  .reg .u64 %rd<32>;\n"
+    "  mov.u32 %r0, %tid.x;\n"
+    "  mov.u32 %r1, %ctaid.x;\n"
+    "  ld.param.u64 %rd0, [p_in];\n"
+    "  ld.param.u64 %rd25, [p_res];\n"
+    "  ld.param.u64 %rd26, [p_w];\n"
+    "  ld.param.u64 %rd1, [p_out];\n"
+    "  ld.param.u64 %rd2, [p_ctl];\n"
+    "  ld.param.u64 %rd3, [p_zbase];\n"
+    "  ld.param.u64 %rd4, [p_seq];\n"
+    "  ld.param.u64 %rd5, [p_rows];\n"
+    "  ld.param.u64 %rd6, [p_cols];\n"
+    "  ld.param.u32 %r2, [p_rank];\n"
+    "  ld.param.u32 %r3, [p_world];\n"
+    "  ld.param.f32 %eps, [p_eps];\n"
+    "  ld.param.u64 %rd7, [p_tmo];\n"
+    "  ld.global.u64 %rd10, [%rd4];\n"
+    "  add.u64 %rd10, %rd10, 1;\n"
+    "  and.b64 %rd11, %rd10, 1;\n"
+    /* Phase 0: check GPU-local dev_abort (p_seq + 264) and wait for zc_rank_dn[q] >= g - 2 */
+    "  setp.ne.u32 %p0, %r0, 0;\n"
+    "  @%p0 bra L_p0_bar;\n"
+    "  st.shared.u32 [s_abort], 0;\n"
+    "  add.u64 %rd16, %rd4, 264;\n"
+    "  ld.acquire.gpu.global.u32 %r7, [%rd16];\n"
+    "  setp.ne.u32 %p4, %r7, 0;\n"
+    "  @%p4 bra L_p0_ab;\n"
+    "  setp.le.u64 %p0, %rd10, 2;\n"
+    "  @%p0 bra L_p0_bar;\n"
+    "  sub.u64 %rd14, %rd10, 2;\n"
+    "  mov.u64 %rd15, %globaltimer;\n"
+    "  add.u64 %rd16, %rd2, 4096;\n"
+    "  mov.u32 %r5, 0;\n"
+    "L_p0_peer:\n"
+    "  setp.ge.u32 %p1, %r5, %r3;\n"
+    "  @%p1 bra L_p0_bar;\n"
+    "  setp.eq.u32 %p2, %r5, %r2;\n"
+    "  @%p2 bra L_p0_next;\n"
+    "  cvt.u64.u32 %rd17, %r5;\n"
+    "  shl.b64 %rd17, %rd17, 6;\n"
+    "  add.u64 %rd17, %rd17, 20544;\n"
+    "  add.u64 %rd17, %rd2, %rd17;\n"
+    "L_p0_spin:\n"
+    "  ld.acquire.sys.global.u64 %rd18, [%rd17];\n"
+    "  setp.ge.u64 %p3, %rd18, %rd14;\n"
+    "  @%p3 bra L_p0_next;\n"
+    "  ld.acquire.sys.global.u32 %r7, [%rd16];\n"
+    "  setp.ne.u32 %p4, %r7, 0;\n"
+    "  @%p4 bra L_p0_ab;\n"
+    "  setp.eq.u64 %p5, %rd7, 0;\n"
+    "  @%p5 bra L_p0_slp;\n"
+    "  mov.u64 %rd19, %globaltimer;\n"
+    "  sub.u64 %rd20, %rd19, %rd15;\n"
+    "  setp.lt.u64 %p5, %rd20, %rd7;\n"
+    "  @%p5 bra L_p0_slp;\n"
+    "  mov.u32 %r8, 1;\n"
+    "  st.release.sys.global.u32 [%rd16], %r8;\n"
+    "L_p0_ab:\n"
+    "  mov.u32 %r8, 1;\n"
+    "  add.u64 %rd16, %rd4, 264;\n"
+    "  st.release.gpu.global.u32 [%rd16], %r8;\n"
+    "  st.shared.u32 [s_abort], %r8;\n"
+    "  bra L_p0_bar;\n"
+    "L_p0_slp:\n"
+    "  nanosleep.u32 64;\n"
+    "  bra L_p0_spin;\n"
+    "L_p0_next:\n"
+    "  add.u32 %r5, %r5, 1;\n"
+    "  bra L_p0_peer;\n"
+    "L_p0_bar:\n"
+    "  bar.sync 0;\n"
+    "  ld.shared.u32 %r7, [s_abort];\n"
+    "  setp.ne.u32 %p0, %r7, 0;\n"
+    "  @%p0 bra L_abort_ret;\n"
+    /* Phase 1: push this CTA's assigned rows r = bid, bid + nctas, ... into zc_buf[rank][ps] */
+    "  cvt.u64.u32 %rd14, %r2;\n"
+    "  shl.b64 %rd15, %rd14, 1;\n"
+    "  add.u64 %rd15, %rd15, %rd11;\n"
+    "  shl.b64 %rd15, %rd15, 20;\n"
+    "  add.u64 %rd15, %rd3, %rd15;\n"
+    "  shr.b64 %rd27, %rd6, 3;\n" /* nv_row = cols / 8 */
+    "  shl.b64 %rd28, %rd6, 1;\n" /* row_bytes = cols * 2 */
+    "  mov.u32 %r14, %nctaid.x;\n"
+    "  cvt.u64.u32 %rd23, %r14;\n"
+    "  cvt.u64.u32 %rd24, %r1;\n" /* r = bid */
+    "L_wr_row:\n"
+    "  setp.ge.u64 %p0, %rd24, %rd5;\n"
+    "  @%p0 bra L_wr_done;\n"
+    "  mul.lo.u64 %rd29, %rd24, %rd28;\n"
+    "  cvt.u64.u32 %rd18, %r0;\n"
+    "L_wr_vec:\n"
+    "  setp.ge.u64 %p1, %rd18, %rd27;\n"
+    "  @%p1 bra L_wr_rnxt;\n"
+    "  shl.b64 %rd19, %rd18, 4;\n"
+    "  add.u64 %rd19, %rd19, %rd29;\n"
+    "  add.u64 %rd20, %rd0, %rd19;\n"
+    "  ld.global.v4.b32 {%w0, %w1, %w2, %w3}, [%rd20];\n"
+    "  add.u64 %rd21, %rd15, %rd19;\n"
+    "  st.global.v4.b32 [%rd21], {%w0, %w1, %w2, %w3};\n"
+    "  add.u64 %rd18, %rd18, 256;\n"
+    "  bra L_wr_vec;\n"
+    "L_wr_rnxt:\n"
+    "  add.u64 %rd24, %rd24, %rd23;\n"
+    "  bra L_wr_row;\n"
+    "L_wr_done:\n"
+    "  bar.sync 0;\n"
+    /* Phase 2: signal zc_up[bid][rank] = g and wait for peers zc_up[bid][q] >= g */
+    "  setp.ne.u32 %p0, %r0, 0;\n"
+    "  @%p0 bra L_p2_bar;\n"
+    "  shl.b32 %r4, %r1, 3;\n"
+    "  add.u32 %r6, %r4, %r2;\n"
+    "  cvt.u64.u32 %rd17, %r6;\n"
+    "  shl.b64 %rd17, %rd17, 6;\n"
+    "  add.u64 %rd17, %rd17, 4160;\n"
+    "  add.u64 %rd17, %rd2, %rd17;\n"
+    "  st.release.sys.global.u64 [%rd17], %rd10;\n"
+    "  mov.u64 %rd15, %globaltimer;\n"
+    "  add.u64 %rd16, %rd2, 4096;\n"
+    "  mov.u32 %r5, 0;\n"
+    "L_p2_peer:\n"
+    "  setp.ge.u32 %p1, %r5, %r3;\n"
+    "  @%p1 bra L_p2_bar;\n"
+    "  setp.eq.u32 %p2, %r5, %r2;\n"
+    "  @%p2 bra L_p2_next;\n"
+    "  add.u32 %r6, %r4, %r5;\n"
+    "  cvt.u64.u32 %rd17, %r6;\n"
+    "  shl.b64 %rd17, %rd17, 6;\n"
+    "  add.u64 %rd17, %rd17, 4160;\n"
+    "  add.u64 %rd17, %rd2, %rd17;\n"
+    "L_p2_spin:\n"
+    "  ld.acquire.sys.global.u64 %rd18, [%rd17];\n"
+    "  setp.ge.u64 %p3, %rd18, %rd10;\n"
+    "  @%p3 bra L_p2_next;\n"
+    "  ld.acquire.sys.global.u32 %r7, [%rd16];\n"
+    "  setp.ne.u32 %p4, %r7, 0;\n"
+    "  @%p4 bra L_p2_ab;\n"
+    "  setp.eq.u64 %p5, %rd7, 0;\n"
+    "  @%p5 bra L_p2_slp;\n"
+    "  mov.u64 %rd19, %globaltimer;\n"
+    "  sub.u64 %rd20, %rd19, %rd15;\n"
+    "  setp.lt.u64 %p5, %rd20, %rd7;\n"
+    "  @%p5 bra L_p2_slp;\n"
+    "  mov.u32 %r8, 1;\n"
+    "  st.release.sys.global.u32 [%rd16], %r8;\n"
+    "L_p2_ab:\n"
+    "  mov.u32 %r8, 1;\n"
+    "  add.u64 %rd16, %rd4, 264;\n"
+    "  st.release.gpu.global.u32 [%rd16], %r8;\n"
+    "  st.shared.u32 [s_abort], %r8;\n"
+    "  bra L_p2_bar;\n"
+    "L_p2_slp:\n"
+    "  nanosleep.u32 64;\n"
+    "  bra L_p2_spin;\n"
+    "L_p2_next:\n"
+    "  add.u32 %r5, %r5, 1;\n"
+    "  bra L_p2_peer;\n"
+    "L_p2_bar:\n"
+    "  bar.sync 0;\n"
+    "  ld.shared.u32 %r7, [s_abort];\n"
+    "  setp.ne.u32 %p0, %r7, 0;\n"
+    "  @%p0 bra L_abort_ret;\n"
+    /* Phase 3: Fused deterministic rank 0..W-1 AllReduce + optional Residual + RMSNorm */
+    "  setp.ne.u64 %p7, %rd25, 0;\n" /* has_res */
+    "  setp.le.u64 %p8, %rd6, 8192;\n" /* use_smem (exact FP32 single-pass!) */
+    "  cvt.u64.u32 %rd24, %r1;\n"
+    "L_rn_row:\n"
+    "  setp.ge.u64 %p0, %rd24, %rd5;\n"
+    "  @%p0 bra L_rn_done;\n"
+    "  mul.lo.u64 %rd29, %rd24, %rd28;\n"
+    "  mov.f32 %ss, 0f00000000;\n"
+    "  cvt.u64.u32 %rd18, %r0;\n"
+    "L_rn_p1:\n"
+    "  setp.ge.u64 %p1, %rd18, %rd27;\n"
+    "  @%p1 bra L_rn_red;\n"
+    "  shl.b64 %rd19, %rd18, 4;\n"
+    "  add.u64 %rd19, %rd19, %rd29;\n"
+    "  mov.u32 %r9, 0;\n"
+    "L_rn_q:\n"
+    "  setp.ge.u32 %p2, %r9, %r3;\n"
+    "  @%p2 bra L_rn_qend;\n"
+    "  setp.eq.u32 %p3, %r9, %r2;\n"
+    "  @%p3 add.u64 %rd20, %rd0, %rd19;\n"
+    "  @%p3 bra L_rn_qld;\n"
+    "  cvt.u64.u32 %rd20, %r9;\n"
+    "  shl.b64 %rd20, %rd20, 1;\n"
+    "  add.u64 %rd20, %rd20, %rd11;\n"
+    "  shl.b64 %rd20, %rd20, 20;\n"
+    "  add.u64 %rd20, %rd3, %rd20;\n"
+    "  add.u64 %rd20, %rd20, %rd19;\n"
+    "L_rn_qld:\n"
+    "  ld.global.v4.b32 {%w4, %w5, %w6, %w7}, [%rd20];\n"
+    "  shl.b32 %r14, %w4, 16; mov.b32 %b0, %r14; and.b32 %r15, %w4, 0xffff0000; mov.b32 %b1, %r15;\n"
+    "  shl.b32 %r14, %w5, 16; mov.b32 %b2, %r14; and.b32 %r15, %w5, 0xffff0000; mov.b32 %b3, %r15;\n"
+    "  shl.b32 %r14, %w6, 16; mov.b32 %b4, %r14; and.b32 %r15, %w6, 0xffff0000; mov.b32 %b5, %r15;\n"
+    "  shl.b32 %r14, %w7, 16; mov.b32 %b6, %r14; and.b32 %r15, %w7, 0xffff0000; mov.b32 %b7, %r15;\n"
+    "  setp.eq.u32 %p4, %r9, 0;\n"
+    "  @%p4 mov.f32 %a0, %b0; @%p4 mov.f32 %a1, %b1; @%p4 mov.f32 %a2, %b2; @%p4 mov.f32 %a3, %b3;\n"
+    "  @%p4 mov.f32 %a4, %b4; @%p4 mov.f32 %a5, %b5; @%p4 mov.f32 %a6, %b6; @%p4 mov.f32 %a7, %b7;\n"
+    "  @%p4 bra L_rn_qnxt;\n"
+    "  add.f32 %a0, %a0, %b0; add.f32 %a1, %a1, %b1; add.f32 %a2, %a2, %b2; add.f32 %a3, %a3, %b3;\n"
+    "  add.f32 %a4, %a4, %b4; add.f32 %a5, %a5, %b5; add.f32 %a6, %a6, %b6; add.f32 %a7, %a7, %b7;\n"
+    "L_rn_qnxt:\n"
+    "  add.u32 %r9, %r9, 1;\n"
+    "  bra L_rn_q;\n"
+    "L_rn_qend:\n"
+    "  @!%p7 bra L_rn_nores;\n"
+    "  add.u64 %rd20, %rd25, %rd19;\n"
+    "  ld.global.v4.b32 {%w4, %w5, %w6, %w7}, [%rd20];\n"
+    "  shl.b32 %r14, %w4, 16; mov.b32 %b0, %r14; and.b32 %r15, %w4, 0xffff0000; mov.b32 %b1, %r15;\n"
+    "  shl.b32 %r14, %w5, 16; mov.b32 %b2, %r14; and.b32 %r15, %w5, 0xffff0000; mov.b32 %b3, %r15;\n"
+    "  shl.b32 %r14, %w6, 16; mov.b32 %b4, %r14; and.b32 %r15, %w6, 0xffff0000; mov.b32 %b5, %r15;\n"
+    "  shl.b32 %r14, %w7, 16; mov.b32 %b6, %r14; and.b32 %r15, %w7, 0xffff0000; mov.b32 %b7, %r15;\n"
+    "  add.f32 %a0, %a0, %b0; add.f32 %a1, %a1, %b1; add.f32 %a2, %a2, %b2; add.f32 %a3, %a3, %b3;\n"
+    "  add.f32 %a4, %a4, %b4; add.f32 %a5, %a5, %b5; add.f32 %a6, %a6, %b6; add.f32 %a7, %a7, %b7;\n"
+    "L_rn_nores:\n"
+    "  fma.rn.f32 %ss, %a0, %a0, %ss; fma.rn.f32 %ss, %a1, %a1, %ss;\n"
+    "  fma.rn.f32 %ss, %a2, %a2, %ss; fma.rn.f32 %ss, %a3, %a3, %ss;\n"
+    "  fma.rn.f32 %ss, %a4, %a4, %ss; fma.rn.f32 %ss, %a5, %a5, %ss;\n"
+    "  fma.rn.f32 %ss, %a6, %a6, %ss; fma.rn.f32 %ss, %a7, %a7, %ss;\n"
+    "  @!%p8 bra L_rn_sp_out;\n"
+    "  cvt.u32.u64 %r16, %rd18;\n"
+    "  shl.b32 %r16, %r16, 5;\n"
+    "  mov.u32 %r17, s_row;\n"
+    "  add.u32 %r16, %r16, %r17;\n"
+    "  st.shared.v4.f32 [%r16], {%a0, %a1, %a2, %a3};\n"
+    "  st.shared.v4.f32 [%r16+16], {%a4, %a5, %a6, %a7};\n"
+    "  bra L_rn_p1n;\n"
+    "L_rn_sp_out:\n"
+    "  cvt.rn.bf16x2.f32 %w0, %a1, %a0; cvt.rn.bf16x2.f32 %w1, %a3, %a2;\n"
+    "  cvt.rn.bf16x2.f32 %w2, %a5, %a4; cvt.rn.bf16x2.f32 %w3, %a7, %a6;\n"
+    "  add.u64 %rd22, %rd1, %rd19;\n"
+    "  st.global.v4.b32 [%rd22], {%w0, %w1, %w2, %w3};\n"
+    "L_rn_p1n:\n"
+    "  add.u64 %rd18, %rd18, 256;\n"
+    "  bra L_rn_p1;\n"
+    /* Intra-CTA 256-thread RMS reduction: warp butterfly -> s_warp[8] -> rsqrt + 1 Newton step */
+    "L_rn_red:\n"
+    "  shfl.sync.bfly.b32 %ft0, %ss, 16, 31, 0xffffffff; add.f32 %ss, %ss, %ft0;\n"
+    "  shfl.sync.bfly.b32 %ft0, %ss, 8, 31, 0xffffffff; add.f32 %ss, %ss, %ft0;\n"
+    "  shfl.sync.bfly.b32 %ft0, %ss, 4, 31, 0xffffffff; add.f32 %ss, %ss, %ft0;\n"
+    "  shfl.sync.bfly.b32 %ft0, %ss, 2, 31, 0xffffffff; add.f32 %ss, %ss, %ft0;\n"
+    "  shfl.sync.bfly.b32 %ft0, %ss, 1, 31, 0xffffffff; add.f32 %ss, %ss, %ft0;\n"
+    "  and.b32 %r14, %r0, 31;\n"
+    "  shr.u32 %r15, %r0, 5;\n"
+    "  setp.eq.u32 %p1, %r14, 0;\n"
+    "  @!%p1 bra L_rn_wb;\n"
+    "  shl.b32 %r16, %r15, 2;\n"
+    "  mov.u32 %r17, s_warp;\n"
+    "  add.u32 %r16, %r16, %r17;\n"
+    "  st.shared.f32 [%r16], %ss;\n"
+    "L_rn_wb:\n"
+    "  bar.sync 0;\n"
+    "  setp.ne.u32 %p1, %r0, 0;\n"
+    "  @%p1 bra L_rn_ib;\n"
+    "  mov.u32 %r17, s_warp;\n"
+    "  ld.shared.f32 %ss, [%r17];\n"
+    "  ld.shared.f32 %ft0, [%r17+4]; add.f32 %ss, %ss, %ft0;\n"
+    "  ld.shared.f32 %ft0, [%r17+8]; add.f32 %ss, %ss, %ft0;\n"
+    "  ld.shared.f32 %ft0, [%r17+12]; add.f32 %ss, %ss, %ft0;\n"
+    "  ld.shared.f32 %ft0, [%r17+16]; add.f32 %ss, %ss, %ft0;\n"
+    "  ld.shared.f32 %ft0, [%r17+20]; add.f32 %ss, %ss, %ft0;\n"
+    "  ld.shared.f32 %ft0, [%r17+24]; add.f32 %ss, %ss, %ft0;\n"
+    "  ld.shared.f32 %ft0, [%r17+28]; add.f32 %ss, %ss, %ft0;\n"
+    "  cvt.rn.f32.u64 %ft0, %rd6;\n"
+    "  div.rn.f32 %ss, %ss, %ft0;\n"
+    "  add.f32 %ss, %ss, %eps;\n"
+    "  rsqrt.approx.f32 %inv, %ss;\n"
+    "  mul.f32 %ft0, %ss, 0f3F000000;\n"
+    "  mul.f32 %ft1, %inv, %inv;\n"
+    "  neg.f32 %ft0, %ft0;\n"
+    "  fma.rn.f32 %ft1, %ft0, %ft1, 0f3FC00000;\n"
+    "  mul.f32 %inv, %inv, %ft1;\n"
+    "  st.shared.f32 [s_inv], %inv;\n"
+    "L_rn_ib:\n"
+    "  bar.sync 0;\n"
+    "  ld.shared.f32 %inv, [s_inv];\n"
+    /* Pass 2: normalize * weight -> BF16 store */
+    "  cvt.u64.u32 %rd18, %r0;\n"
+    "L_rn_p2:\n"
+    "  setp.ge.u64 %p1, %rd18, %rd27;\n"
+    "  @%p1 bra L_rn_rnxt;\n"
+    "  shl.b64 %rd21, %rd18, 4;\n"
+    "  add.u64 %rd19, %rd21, %rd29;\n"
+    "  @!%p8 bra L_rn_ld_out;\n"
+    "  cvt.u32.u64 %r16, %rd18;\n"
+    "  shl.b32 %r16, %r16, 5;\n"
+    "  mov.u32 %r17, s_row;\n"
+    "  add.u32 %r16, %r16, %r17;\n"
+    "  ld.shared.v4.f32 {%a0, %a1, %a2, %a3}, [%r16];\n"
+    "  ld.shared.v4.f32 {%a4, %a5, %a6, %a7}, [%r16+16];\n"
+    "  bra L_rn_w;\n"
+    "L_rn_ld_out:\n"
+    "  add.u64 %rd20, %rd1, %rd19;\n"
+    "  ld.global.v4.b32 {%w4, %w5, %w6, %w7}, [%rd20];\n"
+    "  shl.b32 %r14, %w4, 16; mov.b32 %a0, %r14; and.b32 %r15, %w4, 0xffff0000; mov.b32 %a1, %r15;\n"
+    "  shl.b32 %r14, %w5, 16; mov.b32 %a2, %r14; and.b32 %r15, %w5, 0xffff0000; mov.b32 %a3, %r15;\n"
+    "  shl.b32 %r14, %w6, 16; mov.b32 %a4, %r14; and.b32 %r15, %w6, 0xffff0000; mov.b32 %a5, %r15;\n"
+    "  shl.b32 %r14, %w7, 16; mov.b32 %a6, %r14; and.b32 %r15, %w7, 0xffff0000; mov.b32 %a7, %r15;\n"
+    "L_rn_w:\n"
+    "  add.u64 %rd20, %rd26, %rd21;\n"
+    "  ld.global.nc.v4.b32 {%w4, %w5, %w6, %w7}, [%rd20];\n"
+    "  shl.b32 %r14, %w4, 16; mov.b32 %b0, %r14; and.b32 %r15, %w4, 0xffff0000; mov.b32 %b1, %r15;\n"
+    "  shl.b32 %r14, %w5, 16; mov.b32 %b2, %r14; and.b32 %r15, %w5, 0xffff0000; mov.b32 %b3, %r15;\n"
+    "  shl.b32 %r14, %w6, 16; mov.b32 %b4, %r14; and.b32 %r15, %w6, 0xffff0000; mov.b32 %b5, %r15;\n"
+    "  shl.b32 %r14, %w7, 16; mov.b32 %b6, %r14; and.b32 %r15, %w7, 0xffff0000; mov.b32 %b7, %r15;\n"
+    "  mul.f32 %a0, %a0, %inv; mul.f32 %a0, %a0, %b0; mul.f32 %a1, %a1, %inv; mul.f32 %a1, %a1, %b1;\n"
+    "  mul.f32 %a2, %a2, %inv; mul.f32 %a2, %a2, %b2; mul.f32 %a3, %a3, %inv; mul.f32 %a3, %a3, %b3;\n"
+    "  mul.f32 %a4, %a4, %inv; mul.f32 %a4, %a4, %b4; mul.f32 %a5, %a5, %inv; mul.f32 %a5, %a5, %b5;\n"
+    "  mul.f32 %a6, %a6, %inv; mul.f32 %a6, %a6, %b6; mul.f32 %a7, %a7, %inv; mul.f32 %a7, %a7, %b7;\n"
+    "  cvt.rn.bf16x2.f32 %w0, %a1, %a0; cvt.rn.bf16x2.f32 %w1, %a3, %a2;\n"
+    "  cvt.rn.bf16x2.f32 %w2, %a5, %a4; cvt.rn.bf16x2.f32 %w3, %a7, %a6;\n"
+    "  add.u64 %rd22, %rd1, %rd19;\n"
+    "  st.global.v4.b32 [%rd22], {%w0, %w1, %w2, %w3};\n"
+    "  add.u64 %rd18, %rd18, 256;\n"
+    "  bra L_rn_p2;\n"
+    "L_rn_rnxt:\n"
+    "  bar.sync 0;\n"
+    "  add.u64 %rd24, %rd24, %rd23;\n"
+    "  bra L_rn_row;\n"
+    /* Phase 4: Last-CTA rank-wide zc_seq advance & zc_rank_dn publish */
+    "L_rn_done:\n"
+    "  bar.sync 0;\n"
+    "  setp.ne.u32 %p0, %r0, 0;\n"
+    "  @%p0 bra L_abort_ret;\n"
+    "  add.u64 %rd17, %rd4, 256;\n"
+    "  shl.b64 %rd18, %rd11, 2;\n"
+    "  add.u64 %rd17, %rd17, %rd18;\n"
+    "  atom.acq_rel.gpu.global.add.u32 %r7, [%rd17], 1;\n"
+    "  mov.u32 %r8, %nctaid.x;\n"
+    "  sub.u32 %r8, %r8, 1;\n"
+    "  setp.ne.u32 %p0, %r7, %r8;\n"
+    "  @%p0 bra L_abort_ret;\n"
+    "  st.global.u32 [%rd17], 0;\n"
+    "  st.global.u64 [%rd4], %rd10;\n"
+    "  cvt.u64.u32 %rd19, %r2;\n"
+    "  shl.b64 %rd19, %rd19, 6;\n"
+    "  add.u64 %rd19, %rd19, 20544;\n"
+    "  add.u64 %rd19, %rd2, %rd19;\n"
+    "  st.release.sys.global.u64 [%rd19], %rd10;\n"
+    "L_abort_ret:\n"
+    "  ret;\n"
+    "}\n\n"
+
+    /* Standalone single-GPU BF16 optional-Residual + RMSNorm fallback (for > RT_DMA_ZC_MAX or cap disabled). */
+    ".visible .entry alien_dma_rmsnorm_bf16(\n"
+    "  .param .u64 p_in,\n"
+    "  .param .u64 p_res,\n"
+    "  .param .u64 p_w,\n"
+    "  .param .u64 p_out,\n"
+    "  .param .u64 p_rows,\n"
+    "  .param .u64 p_cols,\n"
+    "  .param .f32 p_eps\n"
+    ") {\n"
+    "  .shared .align 4 .f32 s_warp[8];\n"
+    "  .shared .align 4 .f32 s_inv;\n"
+    "  .shared .align 16 .b8 s_row[32768];\n"
+    "  .reg .pred %p<6>;\n"
+    "  .reg .u32 %r<16>;\n"
+    "  .reg .b32 %w<8>;\n"
+    "  .reg .f32 %a<8>, %b<8>, %ss, %inv, %eps, %ft<4>;\n"
+    "  .reg .u64 %rd<24>;\n"
+    "  mov.u32 %r0, %tid.x;\n"
+    "  mov.u32 %r1, %ctaid.x;\n"
+    "  mov.u32 %r2, %nctaid.x;\n"
+    "  ld.param.u64 %rd0, [p_in];\n"
+    "  ld.param.u64 %rd1, [p_res];\n"
+    "  ld.param.u64 %rd2, [p_w];\n"
+    "  ld.param.u64 %rd3, [p_out];\n"
+    "  ld.param.u64 %rd4, [p_rows];\n"
+    "  ld.param.u64 %rd5, [p_cols];\n"
+    "  ld.param.f32 %eps, [p_eps];\n"
+    "  shr.b64 %rd6, %rd5, 3;\n"
+    "  shl.b64 %rd7, %rd5, 1;\n"
+    "  setp.ne.u64 %p4, %rd1, 0;\n"
+    "  setp.le.u64 %p5, %rd5, 8192;\n"
+    "  cvt.u64.u32 %rd8, %r1;\n"
+    "  cvt.u64.u32 %rd9, %r2;\n"
+    "L_fb_row:\n"
+    "  setp.ge.u64 %p0, %rd8, %rd4;\n"
+    "  @%p0 bra L_fb_done;\n"
+    "  mul.lo.u64 %rd10, %rd8, %rd7;\n"
+    "  mov.f32 %ss, 0f00000000;\n"
+    "  cvt.u64.u32 %rd11, %r0;\n"
+    "L_fb_p1:\n"
+    "  setp.ge.u64 %p1, %rd11, %rd6;\n"
+    "  @%p1 bra L_fb_red;\n"
+    "  shl.b64 %rd12, %rd11, 4;\n"
+    "  add.u64 %rd12, %rd12, %rd10;\n"
+    "  add.u64 %rd13, %rd0, %rd12;\n"
+    "  ld.global.v4.b32 {%w0, %w1, %w2, %w3}, [%rd13];\n"
+    "  shl.b32 %r4, %w0, 16; mov.b32 %a0, %r4; and.b32 %r5, %w0, 0xffff0000; mov.b32 %a1, %r5;\n"
+    "  shl.b32 %r4, %w1, 16; mov.b32 %a2, %r4; and.b32 %r5, %w1, 0xffff0000; mov.b32 %a3, %r5;\n"
+    "  shl.b32 %r4, %w2, 16; mov.b32 %a4, %r4; and.b32 %r5, %w2, 0xffff0000; mov.b32 %a5, %r5;\n"
+    "  shl.b32 %r4, %w3, 16; mov.b32 %a6, %r4; and.b32 %r5, %w3, 0xffff0000; mov.b32 %a7, %r5;\n"
+    "  @!%p4 bra L_fb_nr;\n"
+    "  add.u64 %rd13, %rd1, %rd12;\n"
+    "  ld.global.v4.b32 {%w4, %w5, %w6, %w7}, [%rd13];\n"
+    "  shl.b32 %r4, %w4, 16; mov.b32 %b0, %r4; and.b32 %r5, %w4, 0xffff0000; mov.b32 %b1, %r5;\n"
+    "  shl.b32 %r4, %w5, 16; mov.b32 %b2, %r4; and.b32 %r5, %w5, 0xffff0000; mov.b32 %b3, %r5;\n"
+    "  shl.b32 %r4, %w6, 16; mov.b32 %b4, %r4; and.b32 %r5, %w6, 0xffff0000; mov.b32 %b5, %r5;\n"
+    "  shl.b32 %r4, %w7, 16; mov.b32 %b6, %r4; and.b32 %r5, %w7, 0xffff0000; mov.b32 %b7, %r5;\n"
+    "  add.f32 %a0, %a0, %b0; add.f32 %a1, %a1, %b1; add.f32 %a2, %a2, %b2; add.f32 %a3, %a3, %b3;\n"
+    "  add.f32 %a4, %a4, %b4; add.f32 %a5, %a5, %b5; add.f32 %a6, %a6, %b6; add.f32 %a7, %a7, %b7;\n"
+    "L_fb_nr:\n"
+    "  fma.rn.f32 %ss, %a0, %a0, %ss; fma.rn.f32 %ss, %a1, %a1, %ss;\n"
+    "  fma.rn.f32 %ss, %a2, %a2, %ss; fma.rn.f32 %ss, %a3, %a3, %ss;\n"
+    "  fma.rn.f32 %ss, %a4, %a4, %ss; fma.rn.f32 %ss, %a5, %a5, %ss;\n"
+    "  fma.rn.f32 %ss, %a6, %a6, %ss; fma.rn.f32 %ss, %a7, %a7, %ss;\n"
+    "  @!%p5 bra L_fb_sp;\n"
+    "  cvt.u32.u64 %r6, %rd11; shl.b32 %r6, %r6, 5; mov.u32 %r7, s_row; add.u32 %r6, %r6, %r7;\n"
+    "  st.shared.v4.f32 [%r6], {%a0, %a1, %a2, %a3}; st.shared.v4.f32 [%r6+16], {%a4, %a5, %a6, %a7};\n"
+    "  bra L_fb_p1n;\n"
+    "L_fb_sp:\n"
+    "  cvt.rn.bf16x2.f32 %w0, %a1, %a0; cvt.rn.bf16x2.f32 %w1, %a3, %a2;\n"
+    "  cvt.rn.bf16x2.f32 %w2, %a5, %a4; cvt.rn.bf16x2.f32 %w3, %a7, %a6;\n"
+    "  add.u64 %rd14, %rd3, %rd12; st.global.v4.b32 [%rd14], {%w0, %w1, %w2, %w3};\n"
+    "L_fb_p1n:\n"
+    "  add.u64 %rd11, %rd11, 256; bra L_fb_p1;\n"
+    "L_fb_red:\n"
+    "  shfl.sync.bfly.b32 %ft0, %ss, 16, 31, 0xffffffff; add.f32 %ss, %ss, %ft0;\n"
+    "  shfl.sync.bfly.b32 %ft0, %ss, 8, 31, 0xffffffff; add.f32 %ss, %ss, %ft0;\n"
+    "  shfl.sync.bfly.b32 %ft0, %ss, 4, 31, 0xffffffff; add.f32 %ss, %ss, %ft0;\n"
+    "  shfl.sync.bfly.b32 %ft0, %ss, 2, 31, 0xffffffff; add.f32 %ss, %ss, %ft0;\n"
+    "  shfl.sync.bfly.b32 %ft0, %ss, 1, 31, 0xffffffff; add.f32 %ss, %ss, %ft0;\n"
+    "  and.b32 %r4, %r0, 31; shr.u32 %r5, %r0, 5; setp.eq.u32 %p1, %r4, 0; @!%p1 bra L_fb_wb;\n"
+    "  shl.b32 %r6, %r5, 2; mov.u32 %r7, s_warp; add.u32 %r6, %r6, %r7; st.shared.f32 [%r6], %ss;\n"
+    "L_fb_wb:\n"
+    "  bar.sync 0; setp.ne.u32 %p1, %r0, 0; @%p1 bra L_fb_ib;\n"
+    "  mov.u32 %r7, s_warp; ld.shared.f32 %ss, [%r7];\n"
+    "  ld.shared.f32 %ft0, [%r7+4]; add.f32 %ss, %ss, %ft0;\n"
+    "  ld.shared.f32 %ft0, [%r7+8]; add.f32 %ss, %ss, %ft0;\n"
+    "  ld.shared.f32 %ft0, [%r7+12]; add.f32 %ss, %ss, %ft0;\n"
+    "  ld.shared.f32 %ft0, [%r7+16]; add.f32 %ss, %ss, %ft0;\n"
+    "  ld.shared.f32 %ft0, [%r7+20]; add.f32 %ss, %ss, %ft0;\n"
+    "  ld.shared.f32 %ft0, [%r7+24]; add.f32 %ss, %ss, %ft0;\n"
+    "  ld.shared.f32 %ft0, [%r7+28]; add.f32 %ss, %ss, %ft0;\n"
+    "  cvt.rn.f32.u64 %ft0, %rd5; div.rn.f32 %ss, %ss, %ft0; add.f32 %ss, %ss, %eps;\n"
+    "  rsqrt.approx.f32 %inv, %ss;\n"
+    "  mul.f32 %ft0, %ss, 0f3F000000; mul.f32 %ft1, %inv, %inv; neg.f32 %ft0, %ft0;\n"
+    "  fma.rn.f32 %ft1, %ft0, %ft1, 0f3FC00000; mul.f32 %inv, %inv, %ft1;\n"
+    "  st.shared.f32 [s_inv], %inv;\n"
+    "L_fb_ib:\n"
+    "  bar.sync 0; ld.shared.f32 %inv, [s_inv];\n"
+    "  cvt.u64.u32 %rd11, %r0;\n"
+    "L_fb_p2:\n"
+    "  setp.ge.u64 %p1, %rd11, %rd6; @%p1 bra L_fb_rnxt;\n"
+    "  shl.b64 %rd15, %rd11, 4; add.u64 %rd12, %rd15, %rd10;\n"
+    "  @!%p5 bra L_fb_ldo;\n"
+    "  cvt.u32.u64 %r6, %rd11; shl.b32 %r6, %r6, 5; mov.u32 %r7, s_row; add.u32 %r6, %r6, %r7;\n"
+    "  ld.shared.v4.f32 {%a0, %a1, %a2, %a3}, [%r6]; ld.shared.v4.f32 {%a4, %a5, %a6, %a7}, [%r6+16];\n"
+    "  bra L_fb_w;\n"
+    "L_fb_ldo:\n"
+    "  add.u64 %rd13, %rd3, %rd12; ld.global.v4.b32 {%w4, %w5, %w6, %w7}, [%rd13];\n"
+    "  shl.b32 %r4, %w4, 16; mov.b32 %a0, %r4; and.b32 %r5, %w4, 0xffff0000; mov.b32 %a1, %r5;\n"
+    "  shl.b32 %r4, %w5, 16; mov.b32 %a2, %r4; and.b32 %r5, %w5, 0xffff0000; mov.b32 %a3, %r5;\n"
+    "  shl.b32 %r4, %w6, 16; mov.b32 %a4, %r4; and.b32 %r5, %w6, 0xffff0000; mov.b32 %a5, %r5;\n"
+    "  shl.b32 %r4, %w7, 16; mov.b32 %a6, %r4; and.b32 %r5, %w7, 0xffff0000; mov.b32 %a7, %r5;\n"
+    "L_fb_w:\n"
+    "  add.u64 %rd13, %rd2, %rd15; ld.global.nc.v4.b32 {%w4, %w5, %w6, %w7}, [%rd13];\n"
+    "  shl.b32 %r4, %w4, 16; mov.b32 %b0, %r4; and.b32 %r5, %w4, 0xffff0000; mov.b32 %b1, %r5;\n"
+    "  shl.b32 %r4, %w5, 16; mov.b32 %b2, %r4; and.b32 %r5, %w5, 0xffff0000; mov.b32 %b3, %r5;\n"
+    "  shl.b32 %r4, %w6, 16; mov.b32 %b4, %r4; and.b32 %r5, %w6, 0xffff0000; mov.b32 %b5, %r5;\n"
+    "  shl.b32 %r4, %w7, 16; mov.b32 %b6, %r4; and.b32 %r5, %w7, 0xffff0000; mov.b32 %b7, %r5;\n"
+    "  mul.f32 %a0, %a0, %inv; mul.f32 %a0, %a0, %b0; mul.f32 %a1, %a1, %inv; mul.f32 %a1, %a1, %b1;\n"
+    "  mul.f32 %a2, %a2, %inv; mul.f32 %a2, %a2, %b2; mul.f32 %a3, %a3, %inv; mul.f32 %a3, %a3, %b3;\n"
+    "  mul.f32 %a4, %a4, %inv; mul.f32 %a4, %a4, %b4; mul.f32 %a5, %a5, %inv; mul.f32 %a5, %a5, %b5;\n"
+    "  mul.f32 %a6, %a6, %inv; mul.f32 %a6, %a6, %b6; mul.f32 %a7, %a7, %inv; mul.f32 %a7, %a7, %b7;\n"
+    "  cvt.rn.bf16x2.f32 %w0, %a1, %a0; cvt.rn.bf16x2.f32 %w1, %a3, %a2;\n"
+    "  cvt.rn.bf16x2.f32 %w2, %a5, %a4; cvt.rn.bf16x2.f32 %w3, %a7, %a6;\n"
+    "  add.u64 %rd14, %rd3, %rd12; st.global.v4.b32 [%rd14], {%w0, %w1, %w2, %w3};\n"
+    "  add.u64 %rd11, %rd11, 256; bra L_fb_p2;\n"
+    "L_fb_rnxt:\n"
+    "  bar.sync 0; add.u64 %rd8, %rd8, %rd9; bra L_fb_row;\n"
+    "L_fb_done:\n"
     "  ret;\n"
     "}\n";
 
@@ -4436,7 +4929,9 @@ static bool rt_dma_cap_setup(RtState *st, RtDistGroup *pg, RtDmaCap *c,
           st->cu.cuModuleGetFunction(&c->fn_copy_v4, c->mod, "alien_dma_copy_v4") == CUDA_SUCCESS &&
           st->cu.cuModuleGetFunction(&c->fn_zc_ag, c->mod, "alien_dma_zc_ag_v4") == CUDA_SUCCESS &&
           st->cu.cuModuleGetFunction(&c->fn_zc_red_bf16, c->mod, "alien_dma_zc_red_bf16_v8") == CUDA_SUCCESS &&
-          st->cu.cuModuleGetFunction(&c->fn_zc_red_f32, c->mod, "alien_dma_zc_red_f32_v4") == CUDA_SUCCESS;
+          st->cu.cuModuleGetFunction(&c->fn_zc_red_f32, c->mod, "alien_dma_zc_red_f32_v4") == CUDA_SUCCESS &&
+          st->cu.cuModuleGetFunction(&c->fn_zc_ar_rmsnorm_bf16, c->mod, "alien_dma_zc_ar_rmsnorm_bf16") == CUDA_SUCCESS &&
+          st->cu.cuModuleGetFunction(&c->fn_rmsnorm_bf16, c->mod, "alien_dma_rmsnorm_bf16") == CUDA_SUCCESS;
 
     rec.phase = 3;
     rec.ok = lok ? 1u : 0u;
@@ -4511,6 +5006,17 @@ static bool rt_dma_cap_fork(CudaApi *cu, RtDmaCap *c, CUstream stream) {
     return true;
 }
 
+/* Rank-invariant adaptive CTA count (1..16, clamped to collectively agreed cfg_zc_ctas). */
+static unsigned int rt_dma_cap_zc_nctas(const RtDmaCap *c, size_t xfer_b) {
+    unsigned int n = 16u;
+    if (xfer_b <= (16u << 10)) n = 2u;
+    else if (xfer_b <= (64u << 10)) n = 4u;
+    else if (xfer_b <= (256u << 10)) n = 8u;
+    if (n > c->cfg_zc_ctas) n = c->cfg_zc_ctas;
+    if (n < 1u) n = 1u;
+    return n;
+}
+
 static bool rt_dma_cap_launch_zc_ag(RtState *st, RtDmaCap *c, CUdeviceptr in_ptr, CUdeviceptr out_ptr,
                                     size_t sh_b, uint64_t tmo_ns, CUstream stream) {
     CUdeviceptr ctl_p = c->dev;
@@ -4518,8 +5024,9 @@ static bool rt_dma_cap_launch_zc_ag(RtState *st, RtDmaCap *c, CUdeviceptr in_ptr
     CUdeviceptr seq_p = c->dev_seq + 8u * sizeof(uint64_t);
     uint64_t sh64 = (uint64_t)sh_b, nv = (uint64_t)(sh_b / 16u);
     uint32_t rk = (uint32_t)c->rank, wd = (uint32_t)c->W;
+    unsigned int nctas = rt_dma_cap_zc_nctas(c, sh_b);
     void *params[10] = { &in_ptr, &out_ptr, &ctl_p, &zbase, &seq_p, &sh64, &nv, &rk, &wd, &tmo_ns };
-    return st->cu.cuLaunchKernel(c->fn_zc_ag, c->cfg_zc_ctas, 1u, 1u, 256u, 1u, 1u, 0u, stream, params, NULL) == CUDA_SUCCESS;
+    return st->cu.cuLaunchKernel(c->fn_zc_ag, nctas, 1u, 1u, 256u, 1u, 1u, 0u, stream, params, NULL) == CUDA_SUCCESS;
 }
 
 static bool rt_dma_cap_launch_zc_red(RtState *st, RtDmaCap *c, CUdeviceptr in_ptr, CUdeviceptr out_ptr,
@@ -4531,11 +5038,53 @@ static bool rt_dma_cap_launch_zc_red(RtState *st, RtDmaCap *c, CUdeviceptr in_pt
     uint64_t sh64 = (uint64_t)sh_b, nv = (uint64_t)(sh_b / 16u);
     uint32_t rk = (uint32_t)c->rank, wd = (uint32_t)c->W, op = (uint32_t)op_code;
     float sc = (op_code == 1) ? (1.0f / (float)c->W) : 1.0f;
+    unsigned int nctas = rt_dma_cap_zc_nctas(c, is_rs ? (sh_b * (size_t)(c->W - 1)) : sh_b);
     void *params[13] = {
         &in_ptr, &out_ptr, &ctl_p, &zbase, &seq_p, &sh64, &nv, &rk, &wd, &op, &sc, &is_rs, &tmo_ns
     };
     CUfunction fn = bf16 ? c->fn_zc_red_bf16 : c->fn_zc_red_f32;
-    return st->cu.cuLaunchKernel(fn, c->cfg_zc_ctas, 1u, 1u, 256u, 1u, 1u, 0u, stream, params, NULL) == CUDA_SUCCESS;
+    return st->cu.cuLaunchKernel(fn, nctas, 1u, 1u, 256u, 1u, 1u, 0u, stream, params, NULL) == CUDA_SUCCESS;
+}
+
+static bool rt_dma_cap_launch_zc_ar_rmsnorm(RtState *st, RtDmaCap *c, CUdeviceptr in_ptr, CUdeviceptr res_ptr,
+                                            CUdeviceptr w_ptr, CUdeviceptr out_ptr, uint64_t rows, uint64_t cols,
+                                            float eps, uint64_t tmo_ns, CUstream stream) {
+    CUdeviceptr ctl_p = c->dev;
+    CUdeviceptr zbase = c->dev + rt_dma_cap_zc_base(c->W);
+    CUdeviceptr seq_p = c->dev_seq + 8u * sizeof(uint64_t);
+    uint32_t rk = (uint32_t)c->rank, wd = (uint32_t)c->W;
+    unsigned int nctas = (rows < (uint64_t)c->cfg_zc_ctas) ? (unsigned int)rows : c->cfg_zc_ctas;
+    if (nctas < 1u) nctas = 1u;
+    void *params[13] = {
+        &in_ptr, &res_ptr, &w_ptr, &out_ptr, &ctl_p, &zbase, &seq_p,
+        &rows, &cols, &rk, &wd, &eps, &tmo_ns
+    };
+    return st->cu.cuLaunchKernel(c->fn_zc_ar_rmsnorm_bf16, nctas, 1u, 1u, 256u, 1u, 1u, 0u, stream, params, NULL) == CUDA_SUCCESS;
+}
+
+static bool rt_dma_cap_launch_rmsnorm_fb(RtState *st, int pg_id, CUdeviceptr in_ptr, CUdeviceptr res_ptr,
+                                         CUdeviceptr w_ptr, CUdeviceptr out_ptr, uint64_t rows, uint64_t cols,
+                                         float eps, CUstream stream) {
+    RtDmaCap *c = (pg_id >= 0 && pg_id < RT_MAX_DIST_GROUPS) ? &g_dma_cap[pg_id] : NULL;
+    CUfunction fn = (c && c->state == RT_DMA_READY && c->fn_rmsnorm_bf16) ? c->fn_rmsnorm_bf16 : g_dma_rmsnorm_fb_fn;
+    if (!fn) {
+        if (!st->cu.cuModuleLoadDataEx || !st->cu.cuModuleGetFunction) return false;
+        if (!g_dma_rmsnorm_fb_mod) {
+            if (st->cu.cuModuleLoadDataEx(&g_dma_rmsnorm_fb_mod, RT_DMA_CAP_PTX, 0u, NULL, NULL) != CUDA_SUCCESS) {
+                g_dma_rmsnorm_fb_mod = NULL;
+                return false;
+            }
+        }
+        if (st->cu.cuModuleGetFunction(&g_dma_rmsnorm_fb_fn, g_dma_rmsnorm_fb_mod, "alien_dma_rmsnorm_bf16") != CUDA_SUCCESS) {
+            g_dma_rmsnorm_fb_fn = NULL;
+            return false;
+        }
+        fn = g_dma_rmsnorm_fb_fn;
+    }
+    unsigned int nctas = (rows > 108u) ? 108u : (unsigned int)rows;
+    if (nctas < 1u) nctas = 1u;
+    void *params[7] = { &in_ptr, &res_ptr, &w_ptr, &out_ptr, &rows, &cols, &eps };
+    return st->cu.cuLaunchKernel(fn, nctas, 1u, 1u, 256u, 1u, 1u, 0u, stream, params, NULL) == CUDA_SUCCESS;
 }
 
 static bool rt_dma_cap_launch_wait_slot(RtState *st, RtDmaCap *c, uint32_t slot, uint64_t tmo_ns) {
@@ -4745,7 +5294,7 @@ static int rt_dma_cap_coll(RtState *st, RtDistGroup *pg, int kind, const RtSlot 
 
     int W = pg->world_size;
     size_t total_b = (kind == 2) ? out->nbytes : in->nbytes;
-    size_t min_b = c->cfg_has_min_bytes ? c->cfg_min_bytes : ((kind == 1) ? (512u << 10) + 1u : (512u << 10));
+    size_t min_b = c->cfg_has_min_bytes ? c->cfg_min_bytes : ((kind == 1) ? ((512u << 10) + 1u) : (64u << 10));
     if (total_b < min_b) return 0;
 
     bool bf16 = (in->dtype == DT_BF16);
@@ -4823,6 +5372,82 @@ static int rt_dma_cap_coll(RtState *st, RtDistGroup *pg, int kind, const RtSlot 
         __atomic_store_n(&rt_dma_cap_ctl(c)->abort_flag, 1u, __ATOMIC_RELEASE);
         strcpy(errcode, "ERR_CUDA");
         snprintf(errbuf, errsz, "SHM DMA cap collective kind=%d failed", kind);
+        return -1;
+    }
+    if (st->cu.is_capturing) {
+        if (c->ev_cap_order) {
+            if (st->cu.cuEventRecord(c->ev_cap_order, stream) != CUDA_SUCCESS) {
+                strcpy(errcode, "ERR_CUDA");
+                snprintf(errbuf, errsz, "SHM DMA cap ev_cap_order event record failed");
+                return -1;
+            }
+            c->cap_has_prev = true;
+        }
+        rt_dma_cap_graph_note(st, pg->pg_id, c->dma_gen);
+    } else if (c->ev_done) {
+        if (st->cu.cuEventRecord(c->ev_done, stream) != CUDA_SUCCESS) {
+            st->poisoned = true;
+            strcpy(errcode, "ERR_SESSION_POISONED");
+            snprintf(errbuf, errsz, "SHM DMA cap ev_done event record failed");
+            return -1;
+        }
+        c->has_ev_done = true;
+    }
+    return 1;
+}
+
+/* Capture-safe & eager Zero-Copy Fused AllReduce_sum + optional Residual + RMSNorm (BF16).
+ * Returns: 1 = executed via fused ZC kernel, 0 = ineligible (caller falls back to AR + RMSNorm), -1 = error. */
+static int rt_dma_cap_ar_rmsnorm(RtState *st, RtDistGroup *pg, const RtSlot *in, const RtSlot *res,
+                                 const RtSlot *weight, RtSlot *out, uint64_t rows, uint64_t cols, float eps,
+                                 CUstream stream, char *errcode, char *errbuf, size_t errsz) {
+    if (!st || !pg || !in || !weight || !out || pg->world_size < 2 || pg->world_size > RT_DMA_MAX_W) return 0;
+    if (pg->owner && pg->owner != st) return 0;
+    RtDmaCap *c = &g_dma_cap[pg->pg_id];
+    uint64_t close_gen = g_dist_close_gen[pg->pg_id];
+    if (c->state != RT_DMA_NONE && c->gen == close_gen && c->st && c->st != st) return 0;
+    if (!c->tried || c->gen != close_gen) {
+        if (st->cu.is_capturing) return 0;
+        if (!rt_dma_cap_setup(st, pg, c, errcode, errbuf, errsz)) return -1;
+    }
+    if (c->state != RT_DMA_READY || c->gen != close_gen) return 0;
+    if (in->dtype != DT_BF16 || weight->dtype != DT_BF16 || out->dtype != DT_BF16) return 0;
+    if (res && res->dtype != DT_BF16) return 0;
+    if (rows == 0ull || cols < 8ull || (cols & 7ull) != 0ull) return 0;
+    if (in->nbytes > RT_DMA_ZC_MAX) return 0;
+    CUdeviceptr align_mask = in->dev_ptr | weight->dev_ptr | out->dev_ptr | (res ? res->dev_ptr : 0u);
+    if ((align_mask & 15u) != 0u) return 0;
+
+    if (__atomic_load_n(&rt_dma_cap_ctl(c)->abort_flag, __ATOMIC_ACQUIRE) != 0u) {
+        if (!st->cu.is_capturing) rt_dist_abort_group(pg);
+        strcpy(errcode, "ERR_DIST_TIMEOUT");
+        snprintf(errbuf, errsz, "SHM DMA cap channel faulted on prior collective");
+        return -1;
+    }
+    if (st->cu.is_capturing) {
+        if (c->cap_has_prev && c->ev_cap_order) {
+            if (st->cu.cuStreamWaitEvent(stream, c->ev_cap_order, 0u) != CUDA_SUCCESS) {
+                strcpy(errcode, "ERR_CUDA");
+                snprintf(errbuf, errsz, "SHM DMA cap ev_cap_order stream wait failed");
+                return -1;
+            }
+        }
+    } else if (c->has_ev_done && c->ev_done) {
+        if (st->cu.cuStreamWaitEvent(stream, c->ev_done, 0u) != CUDA_SUCCESS) {
+            strcpy(errcode, "ERR_CUDA");
+            snprintf(errbuf, errsz, "SHM DMA cap ev_done stream wait failed");
+            return -1;
+        }
+    }
+
+    int64_t tmo_ms = (pg->timeout_ms > 0) ? (int64_t)pg->timeout_ms : 60000;
+    uint64_t tmo_ns = (uint64_t)tmo_ms * 1000000ull;
+    CUdeviceptr res_p = res ? res->dev_ptr : 0u;
+    if (!rt_dma_cap_launch_zc_ar_rmsnorm(st, c, in->dev_ptr, res_p, weight->dev_ptr, out->dev_ptr,
+                                         rows, cols, eps, tmo_ns, stream)) {
+        __atomic_store_n(&rt_dma_cap_ctl(c)->abort_flag, 1u, __ATOMIC_RELEASE);
+        strcpy(errcode, "ERR_CUDA");
+        snprintf(errbuf, errsz, "SHM DMA cap fused AllReduce+RMSNorm launch failed");
         return -1;
     }
     if (st->cu.is_capturing) {
