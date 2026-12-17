@@ -133,7 +133,7 @@
         "  mov.u32 %r47, %tid.x; shr.u32 %r47, %r47, 6; shl.b32 %r47, %r47, 12; mov.u32 %r46, sm_kv; add.u32 %r47, %r47, %r46;"
         (cat "  add.u32 %r44, %r44, %r47; add.u32 %r44, %r44, " slotreg ";")
         "  cp.async.cg.shared.global [%r44], [%rd27], 16, %r45;"
-        "  add.u64 %rd25, %rd25, 1024; add.u32 %r35, %r35, 1; setp.lt.u32 %p1, %r35, 4; @%p1 bra " l0 ";")))
+        (cat "  add.u64 %rd25, %rd25, 1024; add.u32 %r35, %r35, 1; setp.lt.u32 %p1, %r35, 4; @%p1 bra " l0 ";"))))
 
   ;; Emit fast-path or partial-tail cp.async tile load into ring slot offset slotreg for L_GEN.
   (def- emit-cp-slot ((tag str) (slotreg str) (treg str) (gptr str)) -> (list str)
