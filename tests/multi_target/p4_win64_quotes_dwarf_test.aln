@@ -422,7 +422,7 @@
                       (c-ok (and (fx= (at cs 0) 0) (not (s/contains (at cs 1) "Name: rt_b_cons"))
                                  (s/contains (at cs 1) "Name: xa_qs_fix")))
                       (a-ok (and (fx= (at as 0) 0) (not (s/contains (at as 1) "Name: rt_b_cons"))
-                                 (s/contains (at as 1) "Name: rt_b_f64")
+                                 (s/contains (at as 1) "Name: rt_f64_box")
                                  (s/contains (at as 1) "Name: rt_cstr_to_num")
                                  (s/contains (at as 1) "Name: rt_intern_buf"))))
                  (add-res

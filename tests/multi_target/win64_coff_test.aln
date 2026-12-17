@@ -137,14 +137,15 @@
         ((fx= c 41) (if (fx= depth 1) (fx+ i 1) (w4-form-end s (fx+ i 1) n (fx- depth 1) nil nil)))
         (t (w4-form-end s (fx+ i 1) n depth nil nil))))))
 
-;; Lower routine rname from runtime source file path for target through xa-air-rt-lower-routine; (rc out err), or
-;; (1 "" msg) when the routine is not in the file.
-(def w4-lower-rt-routine ((path str) (rname str) (target str)) -> (list any) (!fs-ro !exec)
-  (let* ((src (read-file path))
+;; Lower expanded PAL routine rname for target through xa-air-rt-lower-routine; (rc out err), or
+;; (1 "" msg) when the routine is not in xa-air-rt-pal-core-routines.
+(def w4-lower-rt-routine ((_path str) (rname str) (target str)) -> (list any) (!fs-ro !exec)
+  (let* ((rc (w4-compiler-call "xa-air-rt-pal-core-routines" "()"))
+         (src (if (fx= (nth 0 rc) 0) (nth 1 rc) ""))
          (at (string-find src (cat "(routine \"" rname "\"") 0))
          (e (if (fx< at 0) -1 (w4-form-end src at (len src) 0 nil nil))))
     (if (fx< e 0)
-      (list 1 "" (cat "routine " rname " not found in " path))
+      (list 1 "" (cat "routine " rname " not found in xa-air-rt-pal-core-routines"))
       (w4-compiler-call "xa-air-rt-lower-routine" (cat "(" (sub src at e) " \"" target "\")")))))
 
 ;; AIR-level PAL bridge checks that need no host tools: on Windows, (sys madvise ...) lowers to a call to
