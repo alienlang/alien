@@ -16,7 +16,7 @@
     acr-tcp6-listen-reuseport acr-tcp6-listen-reuseport-opt
     acr-udp-bind-opt acr-udp-send-to-opt acr-udp-recv-from-opt
     udp-recv-batch udp-send-batch acr-udp-set-gro acr-udp-send-gso acr-udp-recv-gro
-    acr-dns-query-server acr-dns-resolve acr-monotonic-ns acr-tcp-owner-cas)
+    acr-dns-query-server acr-dns-resolve acr-monotonic-ns acr-tcp-owner-cas acr-ipv6-lit-range-p acr-ipv6-literal-p)
 
   ;; Bound socket descriptor and port pair returned by TCP/UDP listen and bind calls.
   (type FdPort (pair i64 i64))
@@ -452,7 +452,7 @@
            ((and (fx< npos end) (fx= (byte s npos) 46))
             (and (or (fx> ng 0) has-dc)
                  (fx<= ng 6)
-                 (ipv4-lit-range-p s pos end)
+                 (ipv4-lit-range-p s pos end) (ipv4-canonical-p s pos end t)
                  (if has-dc (fx< (fx+ ng 2) 8) (fx= (fx+ ng 2) 8))))
            ((fx= npos end)
             (if has-dc (fx< (fx+ ng 1) 8) (fx= (fx+ ng 1) 8)))
@@ -1173,4 +1173,12 @@
   ;; Count active io_uring shards without initializing the reactor (0 = inactive or all epoll).
   (def acr-net-uring-shards () -> i64 !io
     (let ((r (__acr_rt_tcp_write 0 (vec 4 "" 0 0 "") 0)))
-      (if (null r) 0 r))))
+      (if (null r) 0 r)))
+
+  ;; Exported strict RFC 3986/4291 IPv6 literal check over slice s[start..end) (zero allocation).
+  (def acr-ipv6-lit-range-p ((s str) (start i64) (end i64)) -> bool
+    (if (or (fx< start 0) (fx> end (len s))) nil (ipv6-lit-range-p s start end)))
+
+  ;; Exported strict RFC 3986/4291 IPv6 literal check over full string s (no brackets or zone IDs).
+  (def acr-ipv6-literal-p ((s str)) -> bool
+    (ipv6-lit-range-p s 0 (len s))))
