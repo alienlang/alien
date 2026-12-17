@@ -1,0 +1,135 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Regression: header-dominating constant-index LICM bounds hoisting (0-trip no-trap, 1-trip trap,
+;; impure-header preservation) and multi-predecessor shl0 shift-factoring (sar r<3/r>3 fit61 guard,
+;; s<=60 and/sar shift ceiling, var-shift, self-negating fit60 loop param, header shl sinking, BigInt).
+
+;; Guarded constant-index i32-vec access inside a loop body: 0-trip must not trap, 1-trip must trap.
+(def- walk-guarded-i32 ((v i32-vec) (n i64) (i i64) (acc i64)) -> i64
+  (if (>= i n)
+    acc
+    (walk-guarded-i32 v n (fx+ i 1) (fx+ acc (i32-vec-ref v 9215)))))
+
+;; Guarded constant-index i64-vec access inside a loop body: 0-trip must not trap, 1-trip must trap.
+(def- walk-guarded-i64 ((v i64-vec) (n i64) (i i64) (acc i64)) -> i64
+  (if (>= i n)
+    acc
+    (walk-guarded-i64 v n (fx+ i 1) (fx+ acc (i64-vec-ref v 128)))))
+
+;; Guarded constant-index f64-vec access inside a loop body: 0-trip must not trap, 1-trip must trap.
+(def- walk-guarded-f64 ((v f64-vec) (n i64) (i i64) (acc f64)) -> f64
+  (if (>= i n)
+    acc
+    (walk-guarded-f64 v n (fx+ i 1) (f64+ acc (f64-vec-ref v 64)))))
+
+;; Guarded constant-index u8-vec access inside a loop body: 0-trip must not trap, 1-trip must trap.
+(def- walk-guarded-u8 ((v u8-vec) (n i64) (i i64) (acc i64)) -> i64
+  (if (>= i n)
+    acc
+    (walk-guarded-u8 v n (fx+ i 1) (fx+ acc (u8-vec-ref v 500)))))
+
+;; Unconditional header-dominating constant-index access: hoists into preheader, still traps on short vec.
+(def- walk-uncond-i32 ((v i32-vec) (e i64) (last i64) (acc i64)) -> i64
+  (let ((tag (i32-vec-ref v 9215)))
+    (if (> e last)
+      acc
+      (walk-uncond-i32 v (fx+ e 1) last (fx+ acc (fx+ tag (i32-vec-ref v e)))))))
+
+;; Trapping read BEFORE invariant header guard: header purity check must NOT hoist guard past earlier trap.
+(def- hdr-impure-guard ((v i32-vec) (n i64) (q i64) (i i64) (acc i64)) -> i64
+  (let ((w (i32-vec-ref v i)))
+    (cond
+      ((> q 5) (error "guard-trap"))
+      ((>= i n) (fx+ acc w))
+      (t (hdr-impure-guard v n q (fx+ i 1) (fx+ acc w))))))
+
+;; Multi-pred shl0 merge: sar17+mask8184, var-shift, r<3 (>>1, >>2), r>3 (>>57), self-negation, header shl sink.
+(def- mp-shl0-merge ((m i32-vec) (e i64) (last i64) (fl i64) (acc i64)) -> i64
+  (let ((guard (i32-vec-ref m 1024)))
+    (if (> e last)
+      (fx+ acc (fx+ guard (if (= (fxand fl 1) 0) (fx- 0 fl) (fx+ fl 3))))
+      (let* ((w0 (i32-vec-ref m e))
+             (oth (fxand (fxxor (fxxor w0 (fxshr w0 10)) fl) 1023))
+             (r12 (fx+ (fxshr (fx+ oth 5) 1) (fxshr (fxxor oth fl) 2)))
+             (c2 (fxand (fxshr w0 20) 1023))
+             (d (fxxor fl c2))
+             (sh (fxand (fxshr (fx- 0 (fxxor (fxand w0 1023) fl)) 57) 10))
+             (nw (fxand (fxxor (fxxor w0 (fxshl d 20)) (fxshl d sh)) 2147483647))
+             (nfl (cond
+                    ((= (fxand oth 3) 0) (fx- 0 fl))
+                    ((= (fxand oth 3) 1) (fxxor (fxand w0 1023) 1))
+                    ((= (fxand oth 3) 2) (fx- 0 (fxxor (fxand w0 1023) 1)))
+                    (t fl))))
+        (mp-shl0-merge m (fx+ e 1) last nfl (fx+ acc (fx+ r12 (fx+ oth nw))))))))
+
+;; Pins fit61 guard on sar r>3, s<=60 ceiling on and/sar, and exact 61-bit signed wraparound + BigInt promotion.
+(def- fix61-wrap-edge ((v i32-vec) (idx i64) (x i64) (y i64))
+  (let* ((w (i32-vec-ref v idx))
+         (a (fx+ x y))
+         (b (fx- 0 x))
+         (c (fxand (fxxor (fxshl x 2) (fxshl y 2)) 1023))
+         (d (fxshr (fxshl x 2) 2))
+         (r4 (fxshr (fxshl x 2) 4))
+         (r60 (fxshr (fxshl x 3) 60))
+         (s57 (fxand (fxshr x 57) 1023))
+         (s58 (fxand (fxshr x 58) 1023))
+         (s59 (fxand (fxshr x 59) 1023))
+         (s60 (fxand (fxshr x 60) 1023))
+         (big (+ x y))
+         (bigm (- x y)))
+    (list w a b c d r4 r60 s57 s58 s59 s60 big bigm)))
+
+;; Fill helper initializing deterministic signed i32 test pattern (including negative and INT32_MIN words).
+(def- fill-i32 ((v !i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (>= i n)
+    v
+    (let ((val (cond
+                 ((= i 0) -2147483648)
+                 ((= i 1) 2147483647)
+                 ((= i 2) -1)
+                 ((= i 3) 0)
+                 ((= i 1024) 7)
+                 (t (fx- (fxand (fx* i 1103515245) 65535) 32768)))))
+      (fill-i32 (i32-vec-set v i val) (fx+ i 1) n))))
+
+;; Non-empty header instructions followed by pinned `h.refine` in single-pred in-arm must preserve AIR Rule A1.
+(def- loop-hrefine-a1-boom (x (i i64) (n i64) (acc i64)) -> i64
+  (let ((k (fx* i acc)))
+    (if (i32-vecp x)
+      (if (>= i n)
+        (fx+ acc k)
+        (loop-hrefine-a1-boom x (fx+ i 1) n (fx+ k (i32-vec-ref x 0))))
+      (error "not-iv"))))
+
+;; Exercise all constant-index LICM OOB edges and multi-pred shl0 / 61-bit wraparound invariants.
+(def main () !try
+  (let* ((s32 (i32-vec-make 16 0))
+         (s64 (i64-vec-make 16 0))
+         (sf64 (f64-vec-make 16 0.0))
+         (su8 (u8-vec-make 16 0))
+         (l32 (i32-vec-set (fill-i32 (i32-vec-make 9216 0) 0 9216) 9215 42))
+         (g0-i32 (walk-guarded-i32 s32 0 0 77))
+         (g1-i32 (vec-ref (xa-try (lambda () (walk-guarded-i32 s32 1 0 77))) 0))
+         (gl-i32 (walk-guarded-i32 l32 5 0 77))
+         (g0-i64 (walk-guarded-i64 s64 0 0 11))
+         (g1-i64 (vec-ref (xa-try (lambda () (walk-guarded-i64 s64 1 0 11))) 0))
+         (g0-f64 (walk-guarded-f64 sf64 0 0 3.5))
+         (g1-f64 (vec-ref (xa-try (lambda () (walk-guarded-f64 sf64 1 0 3.5))) 0))
+         (g0-u8 (walk-guarded-u8 su8 0 0 9))
+         (g1-u8 (vec-ref (xa-try (lambda () (walk-guarded-u8 su8 1 0 9))) 0))
+         (u0-trap (vec-ref (xa-try (lambda () (walk-uncond-i32 s32 1 0 0))) 0))
+         (u-ok (walk-uncond-i32 l32 0 4 0))
+         (imp-oob (let ((r (xa-try (lambda () (hdr-impure-guard s32 3 10 999 0)))))
+                    (list (vec-ref r 0) (not (equal (vec-ref r 1) "guard-trap")))))
+         (imp-gd (let ((r (xa-try (lambda () (hdr-impure-guard s32 3 10 0 0)))))
+                   (list (vec-ref r 0) (equal (vec-ref r 1) "guard-trap"))))
+         (a1-ok (loop-hrefine-a1-boom (i32-vec-make 4 7) 0 4 1))
+         (a1-err (vec-ref (xa-try (lambda () (loop-hrefine-a1-boom 99 0 0 1))) 0))
+         (mp-pos (mp-shl0-merge l32 0 15 37 0))
+         (mp-neg (mp-shl0-merge l32 0 15 -513 0))
+         (mp-zero (mp-shl0-merge l32 0 15 0 0))
+         (max61 1152921504606846975)
+         (min61 -1152921504606846976)
+         (w1 (fix61-wrap-edge l32 2 max61 1))
+         (w2 (fix61-wrap-edge l32 0 min61 -1))
+         (w3 (fix61-wrap-edge l32 1 576460752303423487 -576460752303423488)))
+    (list g0-i32 g1-i32 gl-i32 g0-i64 g1-i64 g0-f64 g1-f64 g0-u8 g1-u8 u0-trap u-ok imp-oob imp-gd a1-ok a1-err mp-pos mp-neg mp-zero w1 w2 w3)))
