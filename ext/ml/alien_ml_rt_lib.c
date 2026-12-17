@@ -6321,9 +6321,12 @@ static void st_cuda_mock(void) {
                          "R167 malformed smem token rejected with ERR_PARSE");
             }
             /* Static smem (32768) + dynamic smem: 134145 > 166912 rejected, 134144 <= 166912 accepted. */
+            static const char MOCK_STATIC32K_PTX[] =
+                ".version 8.0\n.target sm_80\n.address_size 64\n"
+                ".visible .entry r167_static32k_k(.param .u64 p0, .param .s64 n0) { ret; }\n";
             setenv("ALIEN_ML_MOCK_STATIC_SMEM", "32768", 1);
-            st_check(alien_ml_dlpack_load_ptx(st, "r167_smem_k", 32, 1, 1, 32768,
-                                              MOCK_SMEM_PTX, sizeof(MOCK_SMEM_PTX) - 1, &kid1) == RT_FFI_OK &&
+            st_check(alien_ml_dlpack_load_ptx(st, "r167_static32k_k", 32, 1, 1, 0,
+                                              MOCK_STATIC32K_PTX, sizeof(MOCK_STATIC32K_PTX) - 1, &kid1) == RT_FFI_OK &&
                          kid1 > 0,
                      "R167 load PTX kernel with 32768 static smem");
             unsetenv("ALIEN_ML_MOCK_STATIC_SMEM");
@@ -6336,6 +6339,164 @@ static void st_cuda_mock(void) {
                      "V1 1 KERNEL_LAUNCH %d 1 1 1 32 1 1 0 1 r:f32:%" PRIu64 " smem=134144", kid1, ha);
             st_check(st_rpc(st, kcmd, kresp, sizeof(kresp), &kn) == RT_FFI_OK && strncmp(kresp, "OK ", 3) == 0,
                      "R167 static+dynamic smem == optin accepted");
+            /* Pre-configured load-time dynamic SMEM (>48 KiB): <= optin caches attribute; > optin fails closed. */
+            static const char MOCK_DYN_PTX[] =
+                ".version 8.0\n.target sm_80\n.address_size 64\n"
+                ".visible .entry r167_dyn_k(.param .u64 p0, .param .s64 n0) { ret; }\n";
+            int kid_dyn = -1, kid_ovf = -1;
+            st_check(alien_ml_dlpack_load_ptx(st, "r167_dyn_k", 32, 1, 1, 65536,
+                                              MOCK_DYN_PTX, sizeof(MOCK_DYN_PTX) - 1, &kid_dyn) == RT_FFI_OK &&
+                         kid_dyn > 0,
+                     "load-time dyn smem=65536 succeeds under mock optin");
+            ffi_lock();
+            uint32_t cfg_dyn = (rt_st && kid_dyn > 0) ? rt_st->kernels[kid_dyn].configured_max_dyn_smem : 0u;
+            ffi_unlock();
+            st_check(cfg_dyn == 65536u, "load-time dyn smem=65536 caches configured_max_dyn_smem");
+            st_check(alien_ml_dlpack_load_ptx(st, "r167_dyn_k", 32, 1, 1, 200000,
+                                              MOCK_DYN_PTX, sizeof(MOCK_DYN_PTX) - 1, &kid_ovf) != RT_FFI_OK,
+                     "load-time dyn smem=200000 (> optin) fails closed");
+            /* Combined 32 KiB static + 32 KiB dynamic (> 48 KiB base): opts in at load time and captures cleanly. */
+            static const char MOCK_COMBO_PTX[] =
+                ".version 8.0\n.target sm_80\n.address_size 64\n"
+                ".visible .entry r167_combo_k(.param .u64 p0, .param .s64 n0) { ret; }\n";
+            int kid_combo = -1, kid_combo_ovf = -1;
+            setenv("ALIEN_ML_MOCK_STATIC_SMEM", "32768", 1);
+            st_check(alien_ml_dlpack_load_ptx(st, "r167_combo_k", 32, 1, 1, 32768,
+                                              MOCK_COMBO_PTX, sizeof(MOCK_COMBO_PTX) - 1, &kid_combo) == RT_FFI_OK &&
+                         kid_combo > 0,
+                     "load-time 32K static + 32K dynamic opts in cleanly");
+            st_check(alien_ml_dlpack_load_ptx(st, "r167_combo_k", 32, 1, 1, 134145,
+                                              MOCK_COMBO_PTX, sizeof(MOCK_COMBO_PTX) - 1, &kid_combo_ovf) != RT_FFI_OK,
+                     "load-time 32K static + 134145 dynamic (> optin) fails closed");
+            unsetenv("ALIEN_ML_MOCK_STATIC_SMEM");
+            ffi_lock();
+            uint32_t cfg_combo = (rt_st && kid_combo > 0) ? rt_st->kernels[kid_combo].configured_max_dyn_smem : 0u;
+            uint32_t st_combo = (rt_st && kid_combo > 0) ? rt_st->kernels[kid_combo].static_smem_bytes : 0u;
+            ffi_unlock();
+            st_check(st_combo == 32768u && cfg_combo == 32768u,
+                     "32K static + 32K dynamic caches configured_max_dyn_smem=32768 at load time");
+            st_check(st_rpc(st, "V1 1 CGRAPH_BEGIN", kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                         strncmp(kresp, "OK", 2) == 0,
+                     "32K+32K CGRAPH_BEGIN succeeds");
+            snprintf(kcmd, sizeof(kcmd),
+                     "V1 1 KERNEL_LAUNCH %d 1 1 1 32 1 1 0 1 r:f32:%" PRIu64 " smem=32768", kid_combo, ha);
+            st_check(st_rpc(st, kcmd, kresp, sizeof(kresp), &kn) == RT_FFI_OK && strncmp(kresp, "OK ", 3) == 0,
+                     "32K static + 32K dynamic captures inside CUDA Graph with zero ERR_CAPTURE");
+            st_check(st_rpc(st, "V1 1 CGRAPH_END", kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                         strncmp(kresp, "OK ", 3) == 0,
+                     "32K+32K CGRAPH_END succeeds");
+            int combo_gid = -1;
+            st_check(sscanf(kresp, "OK %*s %d", &combo_gid) == 1 && combo_gid >= 0,
+                     "32K+32K CGRAPH_END returns valid graph id");
+            snprintf(kcmd, sizeof(kcmd), "V1 1 CGRAPH_FREE %d", combo_gid);
+            st_check(st_rpc(st, kcmd, kresp, sizeof(kresp), &kn) == RT_FFI_OK && strncmp(kresp, "OK", 2) == 0,
+                     "32K+32K CGRAPH_FREE succeeds");
+            /* Sol M1: legacy KERNEL_LOAD static GIR smem hint (32768, no DYN_SMEM) must NOT double-count
+             * even under a 48 KiB opt-in limit; explicit DYN_SMEM=32768 opts in; bad DYN_SMEM fails closed. */
+            static const char MOCK_LEG_GIR_PTX[] =
+                ".version 8.0\n.target sm_80\n.address_size 64\n"
+                ".visible .entry r167_leg_gir_k(.param .u64 p0, .param .s64 n0) { ret; }\n";
+            static const char MOCK_WIRE_DYN_PTX[] =
+                ".version 8.0\n.target sm_80\n.address_size 64\n"
+                ".visible .entry r167_wire_dyn_k(.param .u64 p0, .param .s64 n0) { ret; }\n";
+            int saved_optin = rt_st ? rt_st->cu.max_smem_per_block_optin : 0;
+            setenv("ALIEN_ML_MOCK_STATIC_SMEM", "32768", 1);
+            ffi_lock();
+            if (rt_st) rt_st->cu.max_smem_per_block_optin = 49152;
+            ffi_unlock();
+            char bpath[256] = {0};
+            uint64_t bid_leg = 0, bid_wdyn = 0;
+            st_check(st_rpc(st, "V1 1 BLOB_ALLOC 512", kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                         sscanf(kresp, "OK %*s %" SCNu64 " %255s", &bid_leg, bpath) == 2,
+                     "Sol M1 BLOB_ALLOC for legacy GIR KERNEL_LOAD");
+            {
+                FILE *bf = fopen(bpath, "wb");
+                st_check(bf != NULL && fwrite(MOCK_LEG_GIR_PTX, 1, sizeof(MOCK_LEG_GIR_PTX) - 1, bf) ==
+                                           sizeof(MOCK_LEG_GIR_PTX) - 1,
+                         "Sol M1 write legacy GIR PTX blob");
+                if (bf) fclose(bf);
+            }
+            snprintf(kcmd, sizeof(kcmd), "V1 1 KERNEL_LOAD ptx r167_leg_gir_k 32 1 1 32768 0 %" PRIu64, bid_leg);
+            int kid_leg = -1;
+            st_check(st_rpc(st, kcmd, kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                         sscanf(kresp, "OK %*s %d", &kid_leg) == 1 && kid_leg > 0,
+                     "Sol M1 legacy 32K static GIR KERNEL_LOAD succeeds under 48K optin (no double-count)");
+            ffi_lock();
+            uint32_t leg_dyn = (rt_st && kid_leg > 0) ? rt_st->kernels[kid_leg].configured_max_dyn_smem : 999u;
+            if (rt_st) rt_st->cu.max_smem_per_block_optin = saved_optin;
+            ffi_unlock();
+            st_check(leg_dyn == 0u, "Sol M1 legacy GIR KERNEL_LOAD keeps configured_max_dyn_smem == 0");
+            st_check(st_rpc(st, "V1 1 BLOB_ALLOC 512", kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                         sscanf(kresp, "OK %*s %" SCNu64 " %255s", &bid_wdyn, bpath) == 2,
+                     "Sol M1 BLOB_ALLOC for wire DYN_SMEM KERNEL_LOAD");
+            {
+                FILE *bf = fopen(bpath, "wb");
+                st_check(bf != NULL && fwrite(MOCK_WIRE_DYN_PTX, 1, sizeof(MOCK_WIRE_DYN_PTX) - 1, bf) ==
+                                           sizeof(MOCK_WIRE_DYN_PTX) - 1,
+                         "Sol M1 write wire DYN_SMEM PTX blob");
+                if (bf) fclose(bf);
+            }
+            snprintf(kcmd, sizeof(kcmd),
+                     "V1 1 KERNEL_LOAD ptx r167_wire_dyn_k 32 1 1 0 0 %" PRIu64 " DYN_SMEM=abc", bid_wdyn);
+            st_check(st_rpc(st, kcmd, kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                         strncmp(kresp, "ERR ", 4) == 0 && strstr(kresp, "ERR_PARSE") != NULL,
+                     "Sol M1 bad DYN_SMEM token rejected with ERR_PARSE without unlinking blob");
+            snprintf(kcmd, sizeof(kcmd),
+                     "V1 1 KERNEL_LOAD ptx r167_wire_dyn_k 32 1 1 0 0 %" PRIu64 " DYN_SMEM=4294967296", bid_wdyn);
+            st_check(st_rpc(st, kcmd, kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                         strncmp(kresp, "ERR ", 4) == 0 && strstr(kresp, "ERR_INVALID_ARG") != NULL,
+                     "Sol M1 DYN_SMEM > u32_max rejected with ERR_INVALID_ARG without unlinking blob");
+            snprintf(kcmd, sizeof(kcmd),
+                     "V1 1 KERNEL_LOAD ptx r167_wire_dyn_k 32 1 1 0 0 %" PRIu64 " DYN_SMEM=32768", bid_wdyn);
+            int kid_wdyn = -1;
+            st_check(st_rpc(st, kcmd, kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                         sscanf(kresp, "OK %*s %d", &kid_wdyn) == 1 && kid_wdyn > 0,
+                     "Sol M1 wire KERNEL_LOAD with DYN_SMEM=32768 opts in cleanly");
+            unsetenv("ALIEN_ML_MOCK_STATIC_SMEM");
+            ffi_lock();
+            uint32_t wdyn_cfg = (rt_st && kid_wdyn > 0) ? rt_st->kernels[kid_wdyn].configured_max_dyn_smem : 0u;
+            uint32_t wdyn_st = (rt_st && kid_wdyn > 0) ? rt_st->kernels[kid_wdyn].static_smem_bytes : 0u;
+            ffi_unlock();
+            st_check(wdyn_st == 32768u && wdyn_cfg == 32768u,
+                     "Sol M1 wire DYN_SMEM=32768 records 32K static and caches 32K dynamic");
+            /* Sol M2: unknown static_smem (cuFuncGetAttribute absent) must fail closed on dyn_smem > 0
+             * with zero leaked slots while dyn_smem == 0 still loads cleanly. */
+            static const char MOCK_UNK_DYN_PTX[] =
+                ".version 8.0\n.target sm_80\n.address_size 64\n"
+                ".visible .entry r167_unk_dyn_k(.param .u64 p0, .param .s64 n0) { ret; }\n";
+            static const char MOCK_UNK_ZERO_PTX[] =
+                ".version 8.0\n.target sm_80\n.address_size 64\n"
+                ".visible .entry r167_unk_zero_k(.param .u64 p0, .param .s64 n0) { ret; }\n";
+            CUresult (*saved_get_attr)(int *, int, CUfunction) = rt_st ? rt_st->cu.cuFuncGetAttribute : NULL;
+            int live_before_unk = 0, live_after_unk = 0;
+            ffi_lock();
+            if (rt_st) {
+                for (int ki = 1; ki < RT_MAX_KERNELS; ++ki) live_before_unk += rt_st->kernels[ki].in_use ? 1 : 0;
+                rt_st->cu.cuFuncGetAttribute = NULL;
+            }
+            ffi_unlock();
+            int kid_unk_dyn = -1, kid_unk_zero = -1;
+            st_check(alien_ml_dlpack_load_ptx(st, "r167_unk_dyn_k", 32, 1, 1, 51200,
+                                              MOCK_UNK_DYN_PTX, sizeof(MOCK_UNK_DYN_PTX) - 1, &kid_unk_dyn) != RT_FFI_OK,
+                     "Sol M2 dyn_smem > 0 fails closed when cuFuncGetAttribute unavailable");
+            ffi_lock();
+            if (rt_st) {
+                for (int ki = 1; ki < RT_MAX_KERNELS; ++ki) live_after_unk += rt_st->kernels[ki].in_use ? 1 : 0;
+            }
+            ffi_unlock();
+            st_check(live_after_unk == live_before_unk, "Sol M2 failed unknown-static load leaks zero kernel slots");
+            st_check(alien_ml_dlpack_load_ptx(st, "r167_unk_zero_k", 32, 1, 1, 0,
+                                              MOCK_UNK_ZERO_PTX, sizeof(MOCK_UNK_ZERO_PTX) - 1, &kid_unk_zero) == RT_FFI_OK &&
+                         kid_unk_zero > 0,
+                     "Sol M2 dyn_smem == 0 succeeds when cuFuncGetAttribute unavailable");
+            snprintf(kcmd, sizeof(kcmd),
+                     "V1 1 KERNEL_LAUNCH %d 1 1 1 32 1 1 0 1 r:f32:%" PRIu64 " smem=1024", kid_unk_zero, ha);
+            st_check(st_rpc(st, kcmd, kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                         strncmp(kresp, "ERR ", 4) == 0 && strstr(kresp, "ERR_CUDA") != NULL,
+                     "Sol M2 launch with smem > 0 on unknown-static kernel fails closed with ERR_CUDA");
+            ffi_lock();
+            if (rt_st) rt_st->cu.cuFuncGetAttribute = saved_get_attr;
+            ffi_unlock();
         }
         /* Verify real PLAN_RUN + real DLPack plan_run_ptrs capture/free maintain live_plan_cgraph_count
          * without manually touching counters: pid already captured via PLAN_RUN (count==1), pid_dlp

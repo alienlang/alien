@@ -32,7 +32,7 @@
           rt-upload-i32 rt-download-i32
           rt-upload-i64 rt-download-i64
           rt-upload-bytes rt-download-bytes
-          rt-kernel-load rt-kernel-load-arch rt-kernel-load-ptx rt-kernel-list rt-kernel-list-payload rt-kernel-launch rt-batch-run
+          rt-kernel-load rt-kernel-load-arch rt-kernel-load-ptx rt-kernel-load-ptx-smem rt-kernel-list rt-kernel-list-payload rt-kernel-launch rt-kernel-launch-smem rt-batch-run
           rt-plan-create rt-plan-run rt-plan-run-async rt-plan-free rt-plan-info
           rt-fill rt-arange rt-ew-unary rt-ew-binary rt-ew-ternary
           rt-cast rt-copy-strided rt-gemm rt-bmm
@@ -1065,17 +1065,20 @@
                           rk)
                         rk)))))))))))
 
+  ;; Loads a raw PTX kernel module with explicit dynamic SMEM opt-in bytes (configured before CG capture).
+  (def rt-kernel-load-ptx-smem ((sess RtSession) (name str) (ptx str) (bx i64) (smem-bytes i64)) -> (pair sym any) (!io !fs !net !try)
+    (if (fx< smem-bytes 0)
+      (cons 'err "rt-kernel-load-ptx-smem: smem-bytes must be >= 0")
+      (let ((rb (alloc-and-write-blob sess ptx)))
+        (if (eq (car rb) 'err) rb
+          (let* ((bid (cdr rb))
+                 (tail (if (fx> smem-bytes 0) (cat " DYN_SMEM=" (str smem-bytes)) ""))
+                 (rk (rt-rpc-i64 sess (cat "KERNEL_LOAD ptx " name " " (str bx) " 1 1 0 0 " bid tail) "rt-kernel-load-ptx-smem")))
+            (if (eq (car rk) 'err) (let ((_ack (rt-rpc sess (cat "BLOB_ACK " bid)))) rk) rk))))))
+
   ;; Loads a raw PTX kernel module (entry name, block bx x 1 x 1) via BLOB_ALLOC + KERNEL_LOAD ptx.
   (def rt-kernel-load-ptx ((sess RtSession) (name str) (ptx str) (bx i64)) -> (pair sym any) (!io !fs !net !try)
-    (let ((rb (alloc-and-write-blob sess ptx)))
-      (if (eq (car rb) 'err)
-        rb
-        (let* ((bid (cdr rb))
-               (rk (rt-rpc-i64 sess (cat "KERNEL_LOAD ptx " name " " (str bx) " 1 1 0 0 " bid) "rt-kernel-load-ptx")))
-          (if (eq (car rk) 'err)
-            (let ((_ack (rt-rpc sess (cat "BLOB_ACK " bid))))
-              rk)
-            rk)))))
+    (rt-kernel-load-ptx-smem sess name ptx bx 0))
 
   ;; Parses space-separated "name=kid" tokens from KERNEL_LIST into a (map str i64).
   (def- parse-kernel-list-loop ((toks (list str)) (m (map str i64))) -> (map str i64)
@@ -1177,37 +1180,26 @@
           r
           (format-launch-args-loop (cdr args) (cons (cdr r) acc))))))
 
+  ;; Launches a loaded kernel with explicit dynamic shared memory bytes (0 = static SMEM only).
+  (def rt-kernel-launch-smem ((sess RtSession) (kid i64) (grid-dims (list i64)) (block-dims (list i64))
+                              (smem-bytes i64) (checked-p bool) (args (list any))) -> (pair sym any) (!io !net !try)
+    (if (fx< smem-bytes 0) (cons 'err "rt-kernel-launch-smem: smem-bytes must be >= 0")
+      (let ((rg (normalize-dims3 grid-dims "grid-dims")))
+        (if (eq (car rg) 'err) rg
+          (let ((rb (normalize-dims3 block-dims "block-dims")))
+            (if (eq (car rb) 'err) rb
+              (let ((ra (format-launch-args-loop args nil)))
+                (if (eq (car ra) 'err) ra
+                  (let* ((gd (cdr rg)) (bd (cdr rb)) (arg-toks (cdr ra))
+                         (head-toks (list "KERNEL_LAUNCH" (str kid) (str (nth 0 gd)) (str (nth 1 gd)) (str (nth 2 gd))
+                                          (str (nth 0 bd)) (str (nth 1 bd)) (str (nth 2 bd)) (bool-flag checked-p) (str (len arg-toks))))
+                         (tail-toks (if (fx> smem-bytes 0) (append arg-toks (list (cat "smem=" (str smem-bytes)))) arg-toks)))
+                    (rt-rpc-i64 sess (string-join (append head-toks tail-toks) " ") "rt-kernel-launch"))))))))))
+
   ;; Launches a loaded kernel with grid/block dims, checked flag, and arg specs, returning err-flag.
-  (def rt-kernel-launch ((sess RtSession)
-                         (kid i64)
-                         (grid-dims (list i64))
-                         (block-dims (list i64))
-                         (checked-p bool)
-                         (args (list any))) -> (pair sym any) (!io !net !try)
-    (let ((rg (normalize-dims3 grid-dims "grid-dims")))
-      (if (eq (car rg) 'err)
-        rg
-        (let ((rb (normalize-dims3 block-dims "block-dims")))
-          (if (eq (car rb) 'err)
-            rb
-            (let ((ra (format-launch-args-loop args nil)))
-              (if (eq (car ra) 'err)
-                ra
-                (let* ((gd (cdr rg))
-                       (bd (cdr rb))
-                       (arg-toks (cdr ra))
-                       (head-toks (list "KERNEL_LAUNCH"
-                                        (str kid)
-                                        (str (nth 0 gd))
-                                        (str (nth 1 gd))
-                                        (str (nth 2 gd))
-                                        (str (nth 0 bd))
-                                        (str (nth 1 bd))
-                                        (str (nth 2 bd))
-                                        (bool-flag checked-p)
-                                        (str (len arg-toks))))
-                       (all-toks (append head-toks arg-toks)))
-                  (rt-rpc-i64 sess (string-join all-toks " ") "rt-kernel-launch")))))))))
+  (def rt-kernel-launch ((sess RtSession) (kid i64) (grid-dims (list i64)) (block-dims (list i64))
+                         (checked-p bool) (args (list any))) -> (pair sym any) (!io !net !try)
+    (rt-kernel-launch-smem sess kid grid-dims block-dims 0 checked-p args))
 
   ;; Counts ops, their separator-inclusive byte size and whether any holds a semicolon (one native
   ;; scan per line). Framing bytes are checked separately: see inline-wire and ops-have-framing-p.

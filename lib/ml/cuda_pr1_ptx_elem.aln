@@ -478,8 +478,8 @@
             (lp "st.global.f32 [%rd9], %f2")
             "L_done:" (lp "ret") "}")))))
 
-  ;; 8. 32x32 SMEM-tiled coalesced 1D im2col BF16: x[B, Ci, L] -> col[B*Lo, K, Ci] (stride <= 2, K <= 8, Ci%2==0).
-  ;;    Coalesced 32-bit (2xBF16) stores along Ci + L2::evict_last reads. Grid: (ceil(Lo/32), ceil(Ci/32), B), Bx=256.
+  ;; 8. 32x64 SMEM-tiled 128-bit vectorized 1D im2col BF16: x[B, Ci, L] -> col[B*Lo, K, Ci] (stride <= 2, K <= 8, Ci%2==0).
+  ;;    Grid: (ceil(Lo/32), ceil(Ci/64), B), Bx=256. 128-bit ld.global.v4.u32 (aligned-down) + st.shared.v4.u32 + st.global.v4.u32!
   (def pr1-im2col1d-bf16-ptx () -> str
     (let ((lp pr1-ptx-lp))
       (pr1-ptx-join
@@ -490,10 +490,10 @@
             "  .param .u64 p_x, .param .u64 p_xl, .param .u64 p_col, .param .u64 p_cl,"
             "  .param .u32 p_Ci, .param .u32 p_L, .param .u32 p_K, .param .u32 p_st, .param .u32 p_pad, .param .u32 p_Lo"
             ") .maxntid 256, 1, 1 {"
-            "  .shared .align 16 .b16 sm[2336];"
-            "  .reg .pred %p<6>;"
-            "  .reg .b16 %h<4>;"
-            "  .reg .b32 %r<28>;"
+            "  .shared .align 16 .b16 sm[5200];"
+            "  .reg .pred %p<7>;"
+            "  .reg .b16 %h<8>;"
+            "  .reg .b32 %r<32>, %v<4>;"
             "  .reg .b64 %rd<12>;"
             (lp "ld.param.u64 %rd1, [p_x]") (lp "ld.param.u64 %rd2, [p_col]")
             (lp "ld.param.u32 %r1, [p_Ci]") (lp "ld.param.u32 %r2, [p_L]")
@@ -501,15 +501,49 @@
             (lp "ld.param.u32 %r5, [p_pad]") (lp "ld.param.u32 %r6, [p_Lo]")
             (lp "createpolicy.fractional.L2::evict_last.b64 %rd9, 1.0")
             (lp "mov.u32 %r7, %ctaid.x") (lp "shl.b32 %r7, %r7, 5")
-            (lp "mov.u32 %r8, %ctaid.y") (lp "shl.b32 %r8, %r8, 5")
+            (lp "mov.u32 %r8, %ctaid.y") (lp "shl.b32 %r8, %r8, 6")
             (lp "mov.u32 %r9, %ctaid.z")
-            (lp "mov.u32 %r10, %tid.x") (lp "and.b32 %r11, %r10, 31") (lp "shr.u32 %r12, %r10, 5")
+            (lp "mov.u32 %r10, %tid.x")
             (lp "mov.u32 %r25, sm")
             (lp "mul.lo.u32 %r13, %r7, %r4") (lp "sub.s32 %r13, %r13, %r5")
             (lp "shl.b32 %r14, %r4, 5") (lp "add.u32 %r14, %r14, %r3") (lp "sub.u32 %r14, %r14, 1")
+            ;; Fast 128-bit load when L%8==0, l_start>=0, L>=80, and l_aligned<=L-80 (overflow-free unsigned check!)
+            (lp "and.b32 %r26, %r13, 7") (lp "sub.s32 %r27, %r13, %r26")
+            (lp "and.b32 %r29, %r2, 7") (lp "setp.eq.u32 %p5, %r29, 0")
+            (lp "setp.ge.s32 %p6, %r13, 0") (lp "and.pred %p5, %p5, %p6")
+            (lp "setp.ge.u32 %p6, %r2, 80") (lp "and.pred %p5, %p5, %p6")
+            (lp "sub.u32 %r28, %r2, 80")
+            (lp "setp.le.u32 %p6, %r27, %r28") (lp "and.pred %p5, %p5, %p6")
+            (lp "@!%p5 bra L_ld_slow")
+            ;; Coalesced 128-bit load: 8 threads along l (128B full sector/row!) x 32 Ci rows x 2 passes (ZERO div/rem!)
+            (lp "and.b32 %r11, %r10, 7") (lp "shr.u32 %r12, %r10, 3")
+            (lp "setp.lt.u32 %p4, %r11, 2")
+            (lp "mov.u32 %r15, 0")
+            "L_vld:"
+            (lp "setp.ge.u32 %p1, %r15, 64") (lp "@%p1 bra L_ld_d")
+            (lp "add.u32 %r16, %r12, %r15") (lp "add.u32 %r17, %r8, %r16")
+            (lp "setp.lt.u32 %p2, %r17, %r1") (lp "@!%p2 bra L_vld_n")
+            (lp "mad.lo.u32 %r18, %r9, %r1, %r17")
+            (lp "mul.wide.u32 %rd3, %r18, %r2")
+            (lp "shl.b32 %r20, %r11, 3") (lp "add.u32 %r19, %r27, %r20")
+            (lp "cvt.u64.u32 %rd4, %r19") (lp "add.u64 %rd3, %rd3, %rd4")
+            (lp "shl.b64 %rd3, %rd3, 1") (lp "add.u64 %rd3, %rd1, %rd3")
+            (lp "ld.global.nc.v4.u32 {%v0, %v1, %v2, %v3}, [%rd3]")
+            (lp "mad.lo.u32 %r21, %r16, 80, %r20") (lp "and.b32 %r28, %r16, 56") (lp "add.u32 %r21, %r21, %r28")
+            (lp "shl.b32 %r21, %r21, 1") (lp "add.u32 %r21, %r21, %r25")
+            (lp "st.shared.v4.u32 [%r21], {%v0, %v1, %v2, %v3}")
+            (lp "@!%p4 bra L_vld_n")
+            (lp "ld.global.nc.v4.u32 {%v0, %v1, %v2, %v3}, [%rd3 + 128]")
+            (lp "st.shared.v4.u32 [%r21 + 128], {%v0, %v1, %v2, %v3}")
+            "L_vld_n:"
+            (lp "add.u32 %r15, %r15, 32") (lp "bra L_vld")
+            ;; General boundary load path (stores starting at col 0, so delta %r26 = 0)
+            "L_ld_slow:"
+            (lp "mov.u32 %r26, 0")
+            (lp "and.b32 %r11, %r10, 31") (lp "shr.u32 %r12, %r10, 5")
             (lp "mov.u32 %r15, 0")
             "L_cr:"
-            (lp "setp.ge.u32 %p1, %r15, 32") (lp "@%p1 bra L_ld_d")
+            (lp "setp.ge.u32 %p1, %r15, 64") (lp "@%p1 bra L_ld_d")
             (lp "add.u32 %r16, %r12, %r15") (lp "add.u32 %r17, %r8, %r16")
             (lp "setp.lt.u32 %p2, %r17, %r1")
             (lp "mad.lo.u32 %r18, %r9, %r1, %r17")
@@ -523,17 +557,41 @@
             (lp "mul.wide.u32 %rd4, %r20, 2") (lp "add.u64 %rd4, %rd3, %rd4")
             (lp "ld.global.L1::evict_last.L2::cache_hint.u16 %h0, [%rd4], %rd9")
             "L_l0:"
-            (lp "mad.lo.u32 %r21, %r16, 73, %r19") (lp "shl.b32 %r21, %r21, 1") (lp "add.u32 %r21, %r21, %r25")
+            (lp "mad.lo.u32 %r21, %r16, 80, %r19") (lp "and.b32 %r28, %r16, 56") (lp "add.u32 %r21, %r21, %r28")
+            (lp "shl.b32 %r21, %r21, 1") (lp "add.u32 %r21, %r21, %r25")
             (lp "st.shared.b16 [%r21], %h0")
             (lp "add.u32 %r19, %r19, 32") (lp "bra L_cc")
             "L_cc_d:"
             (lp "add.u32 %r15, %r15, 8") (lp "bra L_cr")
             "L_ld_d:" (lp "bar.sync 0")
-            ;; Store phase: 16 threads along Ci (each writes 2 contiguous BF16 via st.global.b32!) x 16 Lo rows (2 iters)!
-            (lp "and.b32 %r11, %r10, 15") (lp "shl.b32 %r11, %r11, 1") (lp "shr.u32 %r12, %r10, 4")
+            ;; Fast 128-bit store when Ci%8==0: 8 threads x 8 BF16 (v4.u32 = 16B) = 128B cacheline x 32 Lo rows (1 pass!)
+            (lp "and.b32 %r27, %r1, 7") (lp "setp.eq.u32 %p5, %r27, 0")
+            (lp "@!%p5 bra L_st_slow")
+            (lp "and.b32 %r11, %r10, 7") (lp "shl.b32 %r11, %r11, 3") (lp "shr.u32 %r12, %r10, 3")
             (lp "add.u32 %r22, %r8, %r11") (lp "setp.lt.u32 %p2, %r22, %r1") (lp "@!%p2 bra L_done")
-            (lp "mul.lo.u32 %r23, %r1, %r3")
-            (lp "mul.wide.u32 %rd7, %r1, 2")
+            (lp "add.u32 %r17, %r7, %r12") (lp "setp.ge.u32 %p3, %r17, %r6") (lp "@%p3 bra L_done")
+            (lp "mul.lo.u32 %r23, %r1, %r3") (lp "mul.wide.u32 %rd7, %r1, 2")
+            (lp "mad.lo.u32 %r18, %r9, %r6, %r17")
+            (lp "mul.wide.u32 %rd5, %r18, %r23") (lp "cvt.u64.u32 %rd6, %r22")
+            (lp "add.u64 %rd5, %rd5, %rd6") (lp "shl.b64 %rd5, %rd5, 1") (lp "add.u64 %rd5, %rd2, %rd5")
+            (lp "mad.lo.u32 %r19, %r12, %r4, %r26") (lp "mad.lo.u32 %r20, %r11, 80, %r19") (lp "add.u32 %r20, %r20, %r11")
+            (lp "mov.u32 %r24, 0")
+            "L_vsk:"
+            (lp "setp.ge.u32 %p4, %r24, %r3") (lp "@%p4 bra L_done")
+            (lp "add.u32 %r21, %r20, %r24") (lp "shl.b32 %r21, %r21, 1") (lp "add.u32 %r21, %r21, %r25")
+            (lp "ld.shared.b16 %h0, [%r21 + 0]")    (lp "ld.shared.b16 %h1, [%r21 + 160]")
+            (lp "ld.shared.b16 %h2, [%r21 + 320]")  (lp "ld.shared.b16 %h3, [%r21 + 480]")
+            (lp "ld.shared.b16 %h4, [%r21 + 640]")  (lp "ld.shared.b16 %h5, [%r21 + 800]")
+            (lp "ld.shared.b16 %h6, [%r21 + 960]")  (lp "ld.shared.b16 %h7, [%r21 + 1120]")
+            (lp "mov.b32 %v0, {%h0, %h1}") (lp "mov.b32 %v1, {%h2, %h3}")
+            (lp "mov.b32 %v2, {%h4, %h5}") (lp "mov.b32 %v3, {%h6, %h7}")
+            (lp "st.global.cs.v4.u32 [%rd5], {%v0, %v1, %v2, %v3}")
+            (lp "add.u64 %rd5, %rd5, %rd7")
+            (lp "add.u32 %r24, %r24, 1") (lp "bra L_vsk")
+            "L_st_slow:"
+            (lp "and.b32 %r11, %r10, 31") (lp "shl.b32 %r11, %r11, 1") (lp "shr.u32 %r12, %r10, 5")
+            (lp "add.u32 %r22, %r8, %r11") (lp "setp.lt.u32 %p2, %r22, %r1") (lp "@!%p2 bra L_done")
+            (lp "mul.lo.u32 %r23, %r1, %r3") (lp "mul.wide.u32 %rd7, %r1, 2")
             (lp "mov.u32 %r15, 0")
             "L_so:"
             (lp "setp.ge.u32 %p1, %r15, 32") (lp "@%p1 bra L_done")
@@ -542,19 +600,18 @@
             (lp "mad.lo.u32 %r18, %r9, %r6, %r17")
             (lp "mul.wide.u32 %rd5, %r18, %r23") (lp "cvt.u64.u32 %rd6, %r22")
             (lp "add.u64 %rd5, %rd5, %rd6") (lp "shl.b64 %rd5, %rd5, 1") (lp "add.u64 %rd5, %rd2, %rd5")
-            (lp "mul.lo.u32 %r19, %r16, %r4") (lp "mad.lo.u32 %r20, %r11, 73, %r19")
+            (lp "mad.lo.u32 %r19, %r16, %r4, %r26") (lp "mad.lo.u32 %r20, %r11, 80, %r19")
+            (lp "and.b32 %r28, %r11, 56") (lp "add.u32 %r20, %r20, %r28")
             (lp "mov.u32 %r24, 0")
             "L_sk:"
             (lp "setp.ge.u32 %p4, %r24, %r3") (lp "@%p4 bra L_so_n")
             (lp "add.u32 %r21, %r20, %r24") (lp "shl.b32 %r21, %r21, 1") (lp "add.u32 %r21, %r21, %r25")
-            (lp "ld.shared.b16 %h0, [%r21]")
-            (lp "ld.shared.b16 %h1, [%r21 + 146]")
-            (lp "mov.b32 %r26, {%h0, %h1}")
-            (lp "st.global.b32 [%rd5], %r26")
+            (lp "ld.shared.b16 %h0, [%r21]") (lp "ld.shared.b16 %h1, [%r21 + 160]")
+            (lp "mov.b32 %v0, {%h0, %h1}") (lp "st.global.b32 [%rd5], %v0")
             (lp "add.u64 %rd5, %rd5, %rd7")
             (lp "add.u32 %r24, %r24, 1") (lp "bra L_sk")
             "L_so_n:"
-            (lp "add.u32 %r15, %r15, 16") (lp "bra L_so")
+            (lp "add.u32 %r15, %r15, 8") (lp "bra L_so")
             "L_done:" (lp "ret") "}")))))
 
   ;; 9. 32x32 SMEM-tiled coalesced 1D im2col FP32: x[B, Ci, L] -> col[B*Lo, K, Ci] (stride <= 2, K <= 8).
@@ -762,8 +819,8 @@
             (lp "st.global.b16 [%rd5], %h0")
             "L_done:" (lp "ret") "}")))))
 
-  ;; 12a. Tiled 32x32 SMEM transpose [B, S, Co] -> [B, Co, S] + fused bias add (BF16).
-  ;;      Grid: (ceil(S/32), ceil(Co/32), B), Block: 256 (32 x 8 -> 4 iterations of 8 rows).
+  ;; 12a. Tiled 32x64 SMEM transpose [B, S, Co] -> [B, Co, S] + fused bias add (BF16).
+  ;;      Grid: (ceil(S/32), ceil(Co/64), B), Block: 256. Vectorized 64-bit reads & 32-bit writes on fast path!
   (def pr1-nhwc-to-nchw-bias-bf16-ptx () -> str
     (let ((lp pr1-ptx-lp))
       (pr1-ptx-join
@@ -774,58 +831,95 @@
             "  .param .u64 p_x, .param .u64 p_xl, .param .u64 p_b, .param .u64 p_bl,"
             "  .param .u64 p_y, .param .u64 p_yl, .param .u32 p_S, .param .u32 p_Co"
             ") .maxntid 256, 1, 1 {"
-            "  .shared .align 16 .b16 tile[1056];"
-            "  .shared .align 16 .f32 sb[32];"
-            "  .reg .pred %p<6>;"
+            "  .shared .align 16 .b16 tile[2112];"
+            "  .shared .align 16 .f32 sb[64];"
+            "  .reg .pred %p<7>;"
             "  .reg .b16 %h<4>;"
-            "  .reg .b32 %r<24>;"
+            "  .reg .b32 %r<26>;"
             "  .reg .f32 %f<6>;"
             "  .reg .b64 %rd<12>;"
             (lp "ld.param.u64 %rd1, [p_x]") (lp "ld.param.u64 %rd2, [p_b]") (lp "ld.param.u64 %rd3, [p_y]")
             (lp "ld.param.u32 %r1, [p_S]") (lp "ld.param.u32 %r2, [p_Co]")
             (lp "mov.u32 %r3, %ctaid.x") (lp "shl.b32 %r3, %r3, 5")
-            (lp "mov.u32 %r4, %ctaid.y") (lp "shl.b32 %r4, %r4, 5")
+            (lp "mov.u32 %r4, %ctaid.y") (lp "shl.b32 %r4, %r4, 6")
             (lp "mov.u32 %r5, %ctaid.z")
             (lp "mov.u32 %r20, tile") (lp "mov.u32 %r21, sb")
-            (lp "mov.u32 %r6, %tid.x") (lp "and.b32 %r7, %r6, 31") (lp "shr.u32 %r8, %r6, 5")
-            (lp "setp.lt.u32 %p1, %r6, 32") (lp "@!%p1 bra L_b0")
+            (lp "mov.u32 %r6, %tid.x")
+            (lp "setp.lt.u32 %p1, %r6, 64") (lp "@!%p1 bra L_b0")
             (lp "add.u32 %r9, %r4, %r6") (lp "mov.f32 %f0, 0f00000000")
             (lp "setp.lt.u32 %p2, %r9, %r2") (lp "@!%p2 bra L_b1")
             (lp "mul.wide.u32 %rd4, %r9, 2") (lp "add.u64 %rd4, %rd2, %rd4")
-            (lp "ld.global.nc.b16 %h0, [%rd4]")
-            (lp "cvt.u32.u16 %r10, %h0") (lp "shl.b32 %r10, %r10, 16") (lp "mov.b32 %f0, %r10")
+            (lp "ld.global.nc.u16 %r10, [%rd4]") (lp "shl.b32 %r10, %r10, 16") (lp "mov.b32 %f0, %r10")
             "L_b1:" (lp "shl.b32 %r11, %r6, 2") (lp "add.u32 %r11, %r11, %r21") (lp "st.shared.f32 [%r11], %f0")
             "L_b0:"
             (lp "mul.wide.u32 %rd5, %r5, %r1") (lp "mul.wide.u32 %rd6, %r2, 2") (lp "mul.lo.u64 %rd5, %rd5, %rd6")
             (lp "add.u64 %rd1, %rd1, %rd5") (lp "add.u64 %rd3, %rd3, %rd5")
+            (lp "and.b32 %r22, %r2, 3") (lp "setp.eq.u32 %p6, %r22, 0") (lp "@!%p6 bra L_ld_s")
+            (lp "and.b32 %r7, %r6, 15") (lp "shl.b32 %r7, %r7, 2") (lp "shr.u32 %r8, %r6, 4")
+            (lp "add.u32 %r15, %r4, %r7") (lp "setp.lt.u32 %p5, %r15, %r2")
+            (lp "mov.u32 %r12, 0")
+            "L_vld:"
+            (lp "setp.ge.u32 %p3, %r12, 32") (lp "@%p3 bra L_ld_done")
+            (lp "add.u32 %r13, %r8, %r12") (lp "add.u32 %r14, %r3, %r13")
+            (lp "setp.lt.u32 %p4, %r14, %r1") (lp "and.pred %p4, %p4, %p5")
+            (lp "@!%p4 bra L_vld_n")
+            (lp "mul.wide.u32 %rd7, %r14, %r2") (lp "cvt.u64.u32 %rd8, %r15")
+            (lp "add.u64 %rd7, %rd7, %rd8") (lp "shl.b64 %rd7, %rd7, 1") (lp "add.u64 %rd7, %rd1, %rd7")
+            (lp "ld.global.nc.v2.u32 {%r23, %r24}, [%rd7]")
+            (lp "mov.b32 {%h0, %h1}, %r23") (lp "mov.b32 {%h2, %h3}, %r24")
+            (lp "mul.lo.u32 %r16, %r13, 66") (lp "add.u32 %r16, %r16, %r7") (lp "shl.b32 %r16, %r16, 1")
+            (lp "add.u32 %r16, %r16, %r20")
+            (lp "st.shared.b16 [%r16 + 0], %h0") (lp "st.shared.b16 [%r16 + 2], %h1")
+            (lp "st.shared.b16 [%r16 + 4], %h2") (lp "st.shared.b16 [%r16 + 6], %h3")
+            "L_vld_n:" (lp "add.u32 %r12, %r12, 16") (lp "bra L_vld")
+            "L_ld_s:"
+            (lp "and.b32 %r7, %r6, 63") (lp "shr.u32 %r8, %r6, 6")
             (lp "mov.u32 %r12, 0")
             "L_ld:"
             (lp "setp.ge.u32 %p3, %r12, 32") (lp "@%p3 bra L_ld_done")
-            (lp "add.u32 %r13, %r8, %r12")
-            (lp "add.u32 %r14, %r3, %r13") (lp "add.u32 %r15, %r4, %r7")
+            (lp "add.u32 %r13, %r8, %r12") (lp "add.u32 %r14, %r3, %r13") (lp "add.u32 %r15, %r4, %r7")
             (lp "setp.lt.u32 %p4, %r14, %r1") (lp "setp.lt.u32 %p5, %r15, %r2") (lp "and.pred %p4, %p4, %p5")
             (lp "mov.b16 %h1, 0") (lp "@!%p4 bra L_ld0")
             (lp "mul.wide.u32 %rd7, %r14, %r2") (lp "cvt.u64.u32 %rd8, %r15")
             (lp "add.u64 %rd7, %rd7, %rd8") (lp "shl.b64 %rd7, %rd7, 1") (lp "add.u64 %rd7, %rd1, %rd7")
             (lp "ld.global.nc.b16 %h1, [%rd7]")
             "L_ld0:"
-            (lp "mul.lo.u32 %r16, %r13, 33") (lp "add.u32 %r16, %r16, %r7") (lp "shl.b32 %r16, %r16, 1")
+            (lp "mul.lo.u32 %r16, %r13, 66") (lp "add.u32 %r16, %r16, %r7") (lp "shl.b32 %r16, %r16, 1")
             (lp "add.u32 %r16, %r16, %r20") (lp "st.shared.b16 [%r16], %h1")
-            (lp "add.u32 %r12, %r12, 8") (lp "bra L_ld")
+            (lp "add.u32 %r12, %r12, 4") (lp "bra L_ld")
             "L_ld_done:" (lp "bar.sync 0")
+            (lp "and.b32 %r22, %r1, 1") (lp "setp.eq.u32 %p6, %r22, 0") (lp "@!%p6 bra L_st_s")
+            (lp "and.b32 %r7, %r6, 15") (lp "shl.b32 %r7, %r7, 1") (lp "shr.u32 %r8, %r6, 4")
+            (lp "add.u32 %r15, %r3, %r7") (lp "setp.lt.u32 %p5, %r15, %r1") (lp "@!%p5 bra L_done")
+            (lp "mov.u32 %r12, 0")
+            "L_vst:"
+            (lp "setp.ge.u32 %p3, %r12, 64") (lp "@%p3 bra L_done")
+            (lp "add.u32 %r13, %r8, %r12") (lp "add.u32 %r14, %r4, %r13")
+            (lp "setp.lt.u32 %p4, %r14, %r2") (lp "@!%p4 bra L_vst_n")
+            (lp "mul.lo.u32 %r16, %r7, 66") (lp "add.u32 %r16, %r16, %r13") (lp "shl.b32 %r16, %r16, 1")
+            (lp "add.u32 %r16, %r16, %r20")
+            (lp "ld.shared.u16 %r17, [%r16 + 0]") (lp "shl.b32 %r17, %r17, 16") (lp "mov.b32 %f1, %r17")
+            (lp "ld.shared.u16 %r17, [%r16 + 132]") (lp "shl.b32 %r17, %r17, 16") (lp "mov.b32 %f3, %r17")
+            (lp "shl.b32 %r18, %r13, 2") (lp "add.u32 %r18, %r18, %r21") (lp "ld.shared.f32 %f2, [%r18]")
+            (lp "add.f32 %f1, %f1, %f2") (lp "add.f32 %f3, %f3, %f2")
+            (lp "cvt.rn.bf16x2.f32 %r23, %f3, %f1")
+            (lp "mul.wide.u32 %rd9, %r14, %r1") (lp "cvt.u64.u32 %rd10, %r15")
+            (lp "add.u64 %rd9, %rd9, %rd10") (lp "shl.b64 %rd9, %rd9, 1") (lp "add.u64 %rd9, %rd3, %rd9")
+            (lp "st.global.u32 [%rd9], %r23")
+            "L_vst_n:" (lp "add.u32 %r12, %r12, 16") (lp "bra L_vst")
+            "L_st_s:"
+            (lp "and.b32 %r7, %r6, 31") (lp "shr.u32 %r8, %r6, 5")
             (lp "mov.u32 %r12, 0")
             "L_st:"
-            (lp "setp.ge.u32 %p3, %r12, 32") (lp "@%p3 bra L_done")
-            (lp "add.u32 %r13, %r8, %r12")
-            (lp "add.u32 %r14, %r4, %r13") (lp "add.u32 %r15, %r3, %r7")
+            (lp "setp.ge.u32 %p3, %r12, 64") (lp "@%p3 bra L_done")
+            (lp "add.u32 %r13, %r8, %r12") (lp "add.u32 %r14, %r4, %r13") (lp "add.u32 %r15, %r3, %r7")
             (lp "setp.lt.u32 %p4, %r14, %r2") (lp "setp.lt.u32 %p5, %r15, %r1") (lp "and.pred %p4, %p4, %p5")
             (lp "@!%p4 bra L_st0")
-            (lp "mul.lo.u32 %r16, %r7, 33") (lp "add.u32 %r16, %r16, %r13") (lp "shl.b32 %r16, %r16, 1")
-            (lp "add.u32 %r16, %r16, %r20") (lp "ld.shared.b16 %h2, [%r16]")
-            (lp "cvt.u32.u16 %r17, %h2") (lp "shl.b32 %r17, %r17, 16") (lp "mov.b32 %f1, %r17")
+            (lp "mul.lo.u32 %r16, %r7, 66") (lp "add.u32 %r16, %r16, %r13") (lp "shl.b32 %r16, %r16, 1")
+            (lp "add.u32 %r16, %r16, %r20") (lp "ld.shared.u16 %r17, [%r16]")
+            (lp "shl.b32 %r17, %r17, 16") (lp "mov.b32 %f1, %r17")
             (lp "shl.b32 %r18, %r13, 2") (lp "add.u32 %r18, %r18, %r21") (lp "ld.shared.f32 %f2, [%r18]")
-            (lp "add.f32 %f1, %f1, %f2")
-            (lp "cvt.rn.bf16.f32 %h3, %f1")
+            (lp "add.f32 %f1, %f1, %f2") (lp "cvt.rn.bf16x2.f32 %r23, %f1, %f1") (lp "cvt.u16.u32 %h3, %r23")
             (lp "mul.wide.u32 %rd9, %r14, %r1") (lp "cvt.u64.u32 %rd10, %r15")
             (lp "add.u64 %rd9, %rd9, %rd10") (lp "shl.b64 %rd9, %rd9, 1") (lp "add.u64 %rd9, %rd3, %rd9")
             (lp "st.global.b16 [%rd9], %h3")

@@ -2265,8 +2265,15 @@ static void rt_c11_cache_key(const RtIsaFingerprint *fp, bool use_fma,
     rt_sha256_hex(&ctx, out_hex);
 }
 
+static bool rt_cuda_kernel_prepare_smem(RtState *st, RtKernel *k, uint32_t smem_bytes,
+                                        char *errcode, char *errbuf, size_t errsz);
+
+static bool rt_cuda_kernel_prepare_smem(RtState *st, RtKernel *k, uint32_t smem_bytes,
+                                        char *errcode, char *errbuf, size_t errsz);
+
 static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
                           uint32_t bx, uint32_t by, uint32_t bz, uint32_t smem_bytes,
+                          uint32_t dyn_smem_bytes,
                           int naliases, const RtAlias *aliases,
                           const uint8_t *code, size_t code_len,
                           char *errcode, char *errbuf, size_t errsz) {
@@ -2275,6 +2282,11 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
         naliases < 0 || naliases > RT_MAX_ALIASES) {
         if (errcode) strcpy(errcode, "ERR_INVALID");
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "invalid kernel_load args");
+        return -1;
+    }
+    if (!is_ptx && dyn_smem_bytes > 0u) {
+        if (errcode) strcpy(errcode, "ERR_UNSUPPORTED");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "DYN_SMEM opt-in requires a PTX kernel");
         return -1;
     }
 
@@ -2288,7 +2300,7 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
 
     /* Deduplicate identical kernels before allocating a slot or compiling */
     for (int i = 1; i < RT_MAX_KERNELS; ++i) {
-        const RtKernel *ek = &st->kernels[i];
+        RtKernel *ek = &st->kernels[i];
         if (!ek->in_use) continue;
         if (ek->is_ptx != is_ptx ||
             ek->bx != bx || ek->by != by || ek->bz != bz ||
@@ -2308,6 +2320,11 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
             }
         }
         if (aliases_match) {
+            if (is_ptx && dyn_smem_bytes > 0u) {
+                if (!rt_cuda_kernel_prepare_smem(st, ek, dyn_smem_bytes, errcode, errbuf, errsz)) {
+                    return -1;
+                }
+            }
             return i;
         }
     }
@@ -2375,21 +2392,37 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
         k->cu_fn = fn;
         k->ptx_nparams = ptx_nparams;
         k->cpu_nargs = -1;
-        k->static_smem_bytes = smem_bytes;
+        k->static_smem_bytes = 0u;
+        k->static_smem_known = false;
         k->configured_max_dyn_smem = 0u;
         if (st->cu.cuFuncGetAttribute) {
             int st_smem = 0;
             if (st->cu.cuFuncGetAttribute(&st_smem, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, fn) == CUDA_SUCCESS &&
                 st_smem >= 0) {
                 k->static_smem_bytes = (uint32_t)st_smem;
+                k->static_smem_known = true;
             }
         }
         /* Kernels with >= RT_CU_CARVEOUT_MIN_SMEM_BYTES (48,640 B, e.g. 2-CTA/SM Tensor Core
          * FlashAttention/Conv3x3) need the 100% SMEM carveout hint so SM80+ allocates >= 100 KiB
          * SMEM per SM instead of capping occupancy at 1 CTA/SM; smaller kernels keep the default split. */
 #define RT_CU_CARVEOUT_MIN_SMEM_BYTES 48640u
-        if (k->static_smem_bytes >= RT_CU_CARVEOUT_MIN_SMEM_BYTES && st->cu.cuFuncSetAttribute) {
+        if (k->static_smem_known && k->static_smem_bytes >= RT_CU_CARVEOUT_MIN_SMEM_BYTES &&
+            st->cu.cuFuncSetAttribute) {
             (void)st->cu.cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100);
+        }
+        /* Validate combined static+dynamic SMEM against opt-in ceiling and pre-configure dynamic opt-in
+         * at PTX load time (before CUDA Graph capture) only when caller explicitly requests dyn_smem_bytes > 0.
+         * Legacy smem_bytes remains a static GIR hint with zero dynamic opt-in. */
+        k->is_ptx = true;
+        if (dyn_smem_bytes > 0u) {
+            if (!rt_cuda_kernel_prepare_smem(st, k, dyn_smem_bytes, errcode, errbuf, errsz)) {
+                st->cu.cuModuleUnload(mod);
+                k->cu_mod = NULL;
+                k->cu_fn = NULL;
+                k->is_ptx = false;
+                return -1;
+            }
         }
         /* CR5-W1: only a byte-exact generated axis sum reroutes to the tiled kernel, which is
          * loaded now (never mid-capture). A user kernel sharing the name runs as loaded. */
@@ -2676,6 +2709,13 @@ static bool rt_cuda_kernel_validate_smem(const RtState *st, const RtKernel *k, u
     if (!st->is_cuda || !st->cu.loaded) {
         if (errcode) strcpy(errcode, "ERR_NO_CUDA");
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA not initialized");
+        return false;
+    }
+    if (!k->static_smem_known) {
+        if (errcode) strcpy(errcode, "ERR_CUDA");
+        if (errbuf && errsz > 0) {
+            snprintf(errbuf, errsz, "cannot verify static shared memory size for dynamic SMEM opt-in");
+        }
         return false;
     }
     uint32_t base_max = st->cu.max_smem_per_block > 0 ? (uint32_t)st->cu.max_smem_per_block : 49152u;
