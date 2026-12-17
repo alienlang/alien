@@ -2090,6 +2090,8 @@
       (xrt-aln-script repo "tests/fuzz_opt_parity.aln" (list "--per-area" "2" "--batch" "2")) env-s wd 300)
     (xrt-cmd-job "with_arena_vec_make_pin_test" ""
       (xrt-aln-script repo "tests/multi_target/with_arena_vec_make_pin_test.aln" nil) env-s wd 120)
+    (xrt-cmd-job "dom_prop_ovf_range_pin_test" ""
+      (xrt-aln-script repo "tests/multi_target/dom_prop_ovf_range_pin_test.aln" nil) env-s wd 120)
     (xrt-cmd-job "check-test-hygiene" "" (xrt-aln-script repo "tools/scripts/check-test-hygiene.aln" nil) env-s wd nil)
     (xrt-cmd-job "render_iteration_gif --check" ""
       (xrt-aln-script repo "bench/touch/render_iteration_gif.aln" (list "--check")) env-s wd nil)
