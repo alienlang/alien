@@ -753,6 +753,60 @@
            (_ nil))
          (r/err-p (a/read-ipc-limited mixed-ipc lim-tight)))))
 
+;; Builds a multi-block uncompressed LZ4 frame (2 blocks of p1 and p2) for testing raw-packed-loop buckets.
+(def- mk-raw2-lz4 ((p1 str) (p2 str)) -> str
+  (let* ((tot (fx+ (len p1) (len p2)))
+         (hdr (cat (bytes-byte 72) (bytes-byte 64) (bytes-u64 tot)))
+         (hc (fxand (fxshr (bytes-xxh32 hdr 0 (len hdr) 0) 8) 255)))
+    (cat (bytes-u32 407708164) hdr (bytes-byte hc)
+         (bytes-u32 (fxor 2147483648 (len p1))) p1
+         (bytes-u32 (fxor 2147483648 (len p2))) p2
+         (bytes-u32 0))))
+
+;; Builds raw little-endian int64 bytes of n entries equal to i >> 8 (highly compressible >64x LZ4 ratio).
+(def- mk-sparse-i64-bytes ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (mk-sparse-i64-bytes (fx+ i 1) n (strbuf-push-u64! sb (fxshr i 8)))))
+
+;; Builds k identical int64 columns for an end-to-end >= 12-buffer Arrow LZ4 table test.
+(def- mk-cols-k ((k i64) (arr m/Array) (fs (list m/Field)) (cs (list m/Array)))
+  -> (pair (vec m/Field) (vec m/Array))
+  (if (fx<= k 0) (cons (apply vec (reverse fs)) (apply vec (reverse cs)))
+    (mk-cols-k (fx- k 1) arr
+               (cons (m/make-field (cat "c" (str k)) nil (m/TInt 64 t) nil (vec) nil) fs)
+               (cons arr cs))))
+
+;; Regression (Opus C1 + M2): decompress-bucket-packed when cap==0 && rcap==0 (>64x high-ratio LZ4 frames must not OOB),
+;; end-to-end 16-column 150k-row high-ratio LZ4 Arrow IPC round trip, and multi-block uncompressed LZ4 worker bucket.
+(def- high-ratio-lz4-bucket-and-raw-blocks? () -> bool
+  (let* ((zeros (bytes-from-tvec (u8-vec-make 1048576 0) 0 1048576))
+         (zfr (match (z4/frame zeros) ((r/Ok x) x) (_ "")))
+         (pk1 (z4/decompress-bucket-packed (list (z4/make-decspec zfr 0 (len zfr) 1048576)
+                                                 (z4/make-decspec zfr 0 (len zfr) 1048576))))
+         (t1-ok (and (equal (car pk1) "")
+                     (match (at (car (cdr pk1)) 2) ((r/Ok y) (equal y zeros)) (_ nil))
+                     (match (at (car (cdr (cdr pk1))) 2) ((r/Ok y) (equal y zeros)) (_ nil))))
+         (i64-bytes (mk-sparse-i64-bytes 0 150000 (strbuf-new 1200000)))
+         (arr (m/make-array (m/TInt 64 t) 150000 0 (m/empty-buf)
+                            (m/make-buf i64-bytes 0 (len i64-bytes)) (m/empty-buf) (vec) nil))
+         (pr (mk-cols-k 16 arr nil nil))
+         (sc (m/make-schema (car pr) nil))
+         (bt (m/make-batch 150000 (cdr pr) (vec-make 16 0)))
+         (ipc (match (w/write-file sc (list bt) (w/make-options 0 64 nil 67108864)) ((r/Ok b) b) (_ "")))
+         (t2-ok (match (a/read-ipc ipc)
+                  ((r/Ok t2)
+                   (and (fx= (len (a/table-batches t2)) 1)
+                        (= (a/int-at (at (m/batch-columns (car (a/table-batches t2))) 15) 149999) (fxshr 149999 8))))
+                  (_ nil)))
+         (r1 (mk-raw2-lz4 "alpha-block-1" "beta-block-2"))
+         (r2 (mk-raw2-lz4 "gamma-1" "delta-2"))
+         (pkr (z4/decompress-bucket-packed (list (z4/make-decspec r1 0 (len r1) 25)
+                                                 (z4/make-decspec r2 0 (len r2) 14))))
+         (raw-ok (and (equal (car pkr) "alpha-block-1beta-block-2gamma-1delta-2")
+                      (fx= (at (car (cdr pkr)) 0) 0) (fx= (at (car (cdr pkr)) 1) 25)
+                      (fx= (at (car (cdr (cdr pkr))) 0) 25) (fx= (at (car (cdr (cdr pkr))) 1) 14))))
+    (and t1-ok t2-ok raw-ok)))
+
 ;; Entry point.
 (def main () -> str (!io !try)
   (let* ((pure (run-all (list (cons "H2a nested dictionary replacement" (lambda () (nested-replacement?)))
@@ -779,7 +833,8 @@
                               (cons "LZ4 long-match mstate & 32-bucket EncSpec/DecSpec" (lambda () (lz4-long-match-and-32-buckets-check?)))
                               (cons "LZ4 reference acceleration and e-2 table fill ratio" (lambda () (lz4-ratio-parity-check?)))
                               (cons "61-bit fixnum wraparound in Arrow Buf/Array accessors" (lambda () (arrow-61bit-wrap-guards?)))
-                              (cons "multi-block linked/indep LZ4 frames and 16x/4x offsets" (lambda () (swing234-lz4-and-offsets-check?))))
+                              (cons "multi-block linked/indep LZ4 frames and 16x/4x offsets" (lambda () (swing234-lz4-and-offsets-check?)))
+                              (cons "high-ratio >64x LZ4 bucket (Opus C1) and raw-blocks bucket" (lambda () (high-ratio-lz4-bucket-and-raw-blocks?))))
                         t))
          (h6 (report "H6 builder raises" (builder-raises?))) (h7 (report "H7 vector shapes" (vector-shapes?)))
          (m2 (report "M2 decimal precision" (decimal-precision?))) (m3 (report "M3 list offsets" (list-offsets?))))

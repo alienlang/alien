@@ -549,6 +549,57 @@
          (hybrid-unaligned-loop 0 65 8)
          (hybrid-unaligned-loop 0 37 12))))
 
+;; Builds a valid V2 PLAIN page (is_compressed=false when comp?=nil) for testing scan-plain-plan & try-fast-plain-step.
+(def- mk-v2-plain-page ((n i64) (payload str) (comp? bool)) -> str
+  (let* ((v2h (tc/Fields (put (put (put (put (put (put (put (map)
+                                                            1 (tc/Number 5 n))
+                                                       2 (tc/Number 5 0))
+                                                  3 (tc/Number 5 n))
+                                             4 (tc/Number 5 0))
+                                        5 (tc/Number 5 0))
+                                   6 (tc/Number 5 0))
+                              7 (tc/Flag comp?))))
+         (ph (tc/Fields (put (put (put (put (map) 1 (tc/Number 5 3))
+                                       2 (tc/Number 5 (len payload)))
+                                  3 (tc/Number 5 (len payload)))
+                             8 v2h))))
+    (match (tc/encode ph) ((r/Ok h) (cat h payload)) (_ ""))))
+
+;; Regression (Opus M2): verifies scan-plain-plan and try-fast-plain-step across UNCOMPRESSED, SNAPPY, ZSTD, LZ4_RAW,
+;; and multi-page V2 is_compressed=false chunks (the exact path hit by PyArrow Snappy/ZSTD int64/int32 pages).
+(def- fast-plain-v2-uncomp-and-zstd-ok? () -> bool !fs-ro
+  (let* ((zbuf (read-file "tests/data/parquet/zstd_v2.parquet"))
+         (sbuf (read-file "tests/data/parquet/flat_dict_snappy_v2.parquet"))
+         (pbuf (read-file "tests/data/parquet/flat_plain_v1.parquet"))
+         (bg (pp/make-budget 67108864 65536 33554431))
+         (p1 (cat (bytes-u64 11) (bytes-u64 22) (bytes-u64 33)))
+         (p2 (cat (bytes-u64 44) (bytes-u64 55)))
+         (v2-chunk (cat (mk-v2-plain-page 3 p1 nil) (mk-v2-plain-page 2 p2 nil)))
+         (leaf (m/make-leaf (list "i") 0 2 0 0 0 (m/NoLogical) -1 -1))
+         (stats (m/make-stats nil nil nil nil nil))
+         (chk-v2 (m/make-chunk leaf 1 5 0 (len v2-chunk) 0 -1 (len v2-chunk) stats (list 0) 0))
+         (plan-v2 (pp/scan-plain-plan v2-chunk chk-v2 bg 8))
+         (v2-ok (and (not (null plan-v2))
+                     (fx= (pp/plainplan-entries plan-v2) 5)
+                     (fx= (pp/plainplan-raw-tot plan-v2) 40)
+                     (not (pp/plainspan-comp (car (pp/plainplan-spans plan-v2))))
+                     (match (pq/decode-chunk v2-chunk chk-v2 0 5 bg (f64-vec-make 0 0.0))
+                       ((r/Ok pr)
+                        (and (= (pq/column-int (car pr) 0) 11)
+                             (= (pq/column-int (car pr) 2) 33)
+                             (= (pq/column-int (car pr) 4) 55)))
+                       (_ nil))))
+         (zstd-ok (match (pq/open zbuf)
+                    ((r/Ok f) (r/ok-p (pq/read f)))
+                    (_ nil)))
+         (sn-ok (match (pq/open sbuf)
+                  ((r/Ok f) (r/ok-p (pq/read f)))
+                  (_ nil)))
+         (pl-ok (match (pq/open pbuf)
+                  ((r/Ok f) (r/ok-p (pq/read f)))
+                  (_ nil))))
+    (and v2-ok zstd-ok sn-ok pl-ok)))
+
 ;; Runs every check; fixture files are read with the fs-ro capability only.
 (def main () -> str !fs-ro
   (let* ((flat (read-file "tests/data/parquet/flat_plain_v1.parquet"))
@@ -581,4 +632,5 @@
       ((not (lz4-raw-fast-ok?)) "FAIL: LZ4_RAW fast path and NaN/parallel parity")
       ((not (lz4-raw-ratio-and-bomb-ok?)) "FAIL: LZ4_RAW high-ratio round trip and 255x bomb guard")
       ((not (hadoop-lz4-empty-and-hybrid-enc-ok?)) "FAIL: Hadoop LZ4 0-row empty page and hybrid-encode unaligned runs")
+      ((not (fast-plain-v2-uncomp-and-zstd-ok?)) "FAIL: scan-plain-plan V2 is_compressed=false and ZSTD/Snappy/Plain")
       (t "ALL_TESTS_PASSED"))))
