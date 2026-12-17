@@ -1669,7 +1669,8 @@
          (stw (p2b-w65-strict-object tmp stc alien nm))
          (dd (p2b-llvm-tool (list "llvm-dwarfdump" "llvm-dwarfdump-19" "llvm-dwarfdump-18" "llvm-dwarfdump-17")
                (list "dwarfdump") macos))
-         (sta (p2b-audit tmp stw alien comp od nm dd)))
+         (sta0 (p2b-audit tmp stw alien comp od nm dd))
+         (sta (p2b-fused-a64-obj-check tmp sta0 comp nm od)))
     (print (cat "=== phase2b_apple_test: PASS=" (str (nth 0 sta)) " FAIL=" (str (nth 1 sta))
                 " SKIP=" (str (nth 2 sta)) " ==="))
     (cond
@@ -1677,6 +1678,127 @@
       ((and (fx> (nth 2 sta) 0) (p2b-no-skip-p))
        (progn (print "  [FAIL] SKIP > 0 with --no-skip / ALIEN_NO_SKIP / CI=1") 1))
       (t 0))))
+
+;; Emit `n` functions (`pf_0..pf_{n-1}`) chaining calls across all 8 fused chunks plus a static quote for fused AArch64 `.o` testing.
+(def- p2b-fused-src-loop ((i i64) (n i64) acc)
+  (if (fx>= i n)
+    (bytes-concat
+      (reverse
+        (cons "(def xa-cli-main () !io (let ((q '(10 20 30))) (print (cat \"FUSED_OK:\" (str (+ (pf_0 0) (car q) (car (cdr q)) (car (cdr (cdr q))))))) 0))\n"
+          acc)))
+    (let ((body (cond
+                  ((fx= i 0) "(pf_257 (+ x 1))")
+                  ((fx= i 257) "(pf_514 (+ x 2))")
+                  ((fx= i 514) "(pf_771 (+ x 3))")
+                  ((fx= i 771) "(pf_1028 (+ x 4))")
+                  ((fx= i 1028) "(pf_1285 (+ x 5))")
+                  ((fx= i 1285) "(pf_1542 (+ x 6))")
+                  ((fx= i 1542) "(pf_1799 (+ x 7))")
+                  ((fx= i 1799) "(pf_2055 (+ x 8))")
+                  (t (cat "(+ x " (str (fxmod i 7)) ")")))))
+      (p2b-fused-src-loop (fx+ i 1) n (cons (cat "(def pf_" (str i) " ((x i64)) -> i64 " body ")\n") acc)))))
+
+;; Return the integer offset of symbol `sym` in `llvm-nm -n` lines `ls`, or -1 if absent.
+(def- p2b-nm-sym-off ((ls (list str)) (sym str)) -> i64
+  (if (null ls)
+    -1
+    (let* ((l (car ls))
+           (suf (cat " t " sym)))
+      (if (s/ends-with l suf)
+        (p2b-hex-at l 0 0)
+        (p2b-nm-sym-off (cdr ls) sym)))))
+
+;; Return the target symbol name of the `ARM64_RELOC_BRANCH26` relocation at hex address `addr` in `llvm-objdump -r` lines `ls`.
+(def- p2b-od-b26-tgt ((ls (list str)) (addr str)) -> str
+  (if (null ls)
+    ""
+    (let ((l (car ls)))
+      (if (and (s/starts-with l addr) (p2b-has-p l "ARM64_RELOC_BRANCH26"))
+        (let ((p (string-find l "l_xa_" 0)))
+          (if (fx>= p 0) (s/trim (sub l p (len l))) ""))
+        (p2b-od-b26-tgt (cdr ls) addr)))))
+
+;; Verify the >= 2048-def fused parallel AArch64 object path (`xa-be-a64-obj-try-fused`): cross-chunk calls across all 8
+;; chunks, static quote, structural fused-vs-legacy layout proof on BOTH Darwin Mach-O and Linux ELF, Darwin Mach-O
+;; determinism/zero-svc/BRANCH26/PAGE21/zero-.Lxa_, and live qemu-aarch64 parity against the legacy -O0 path.
+(def- p2b-fused-a64-obj-check (tmp st comp nm od) (!io !fs !exec)
+  (let* ((src (cat tmp "/fused_2056.aln"))
+         (dar1 (cat tmp "/fused_dar1.o"))
+         (dar2 (cat tmp "/fused_dar2.o"))
+         (dar0 (cat tmp "/fused_dar0.o"))
+         (elf-f (cat tmp "/fused_a64_o2.o"))
+         (elf-0 (cat tmp "/fused_a64_o0.o"))
+         (_w (write-file src (p2b-fused-src-loop 0 2056 nil)))
+         (r1 (p2b-run (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" "aarch64-apple-darwin" "--minos" "14.0" "-O2" "--file" src "--out-obj" dar1)))
+         (r2 (p2b-run (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" "aarch64-apple-darwin" "--minos" "14.0" "-O2" "--file" src "--out-obj" dar2)))
+         (r20 (p2b-run (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" "aarch64-apple-darwin" "--minos" "14.0" "-O0" "--file" src "--out-obj" dar0)))
+         (r3 (p2b-run (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" "aarch64-linux" "-O2" "--file" src "--out-obj" elf-f)))
+         (r4 (p2b-run (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" "aarch64-linux" "-O0" "--file" src "--out-obj" elf-0)))
+         (b-ok (and (fx= (nth 0 r1) 0) (fx= (nth 0 r2) 0) (fx= (nth 0 r20) 0) (fx= (nth 0 r3) 0) (fx= (nth 0 r4) 0)
+                    (p2b-file-p dar1) (p2b-file-p dar2) (p2b-file-p dar0) (p2b-file-p elf-f) (p2b-file-p elf-0)))
+         (st0 (p2b-check st "fused AArch64 object build (>= 2048 defs, 8-chunk chain + static quote) succeeds and is bit-for-bit deterministic"
+                (and b-ok (equal (read-file dar1) (read-file dar2)))))
+         (st1 (if (or (not (p2b-file-p nm)) (not (p2b-file-p od)))
+                (p2b-skip st0 "fused AArch64 Mach-O/ELF layout & reloc audit" "llvm-nm/llvm-objdump")
+                (let* ((nm-dar (if b-ok (nth 1 (p2b-run (list nm dar1))) ""))
+                       (nm-dar-ls (s/split-lines nm-dar))
+                       (nm-dar0-ls (if b-ok (s/split-lines (nth 1 (p2b-run (list nm dar0)))) nil))
+                       (nm-f (if b-ok (s/split-lines (nth 1 (p2b-run (list nm "-n" elf-f)))) nil))
+                       (nm-0 (if b-ok (s/split-lines (nth 1 (p2b-run (list nm "-n" elf-0)))) nil))
+                       (init-f (p2b-nm-sym-off nm-f "xa_init_program"))
+                       (u1-f (p2b-nm-sym-off nm-f "xfn_1"))
+                       (init-0 (p2b-nm-sym-off nm-0 "xa_init_program"))
+                       (u1-0 (p2b-nm-sym-off nm-0 "xfn_1"))
+                       (od-r (if b-ok (nth 1 (p2b-run (list od "-r" dar1))) ""))
+                       (od-r0 (if b-ok (nth 1 (p2b-run (list od "-r" dar0))) ""))
+                       (od-r-ls (s/split-lines od-r))
+                       (od-r0-ls (s/split-lines od-r0))
+                       ;; In `_main`, `bl` at 0xc4 calls `xa_init_program` and `bl` at 0xcc calls `xa-cli-main`:
+                       ;; fused emits RT+init before packed user chunks (off(0xc4) < off(0xcc)), legacy emits user before init.
+                       (d-init-f (p2b-nm-sym-off nm-dar-ls (p2b-od-b26-tgt od-r-ls "00000000000000c4")))
+                       (d-usr-f (p2b-nm-sym-off nm-dar-ls (p2b-od-b26-tgt od-r-ls "00000000000000cc")))
+                       (d-init-0 (p2b-nm-sym-off nm-dar0-ls (p2b-od-b26-tgt od-r0-ls "00000000000000c4")))
+                       (d-usr-0 (p2b-nm-sym-off nm-dar0-ls (p2b-od-b26-tgt od-r0-ls "00000000000000cc")))
+                       (path-ok (and (fx>= init-f 0) (fx>= u1-f 0) (fx< init-f u1-f)
+                                     (fx>= init-0 0) (fx>= u1-0 0) (fx< u1-0 init-0)
+                                     (fx>= d-init-f 0) (fx>= d-usr-f 0) (fx< d-init-f d-usr-f)
+                                     (fx>= d-init-0 0) (fx>= d-usr-0 0) (fx< d-usr-0 d-init-0)))
+                       (od-d (if b-ok (nth 1 (p2b-run (list od "-d" "--no-show-raw-insn" dar1))) "")))
+                  (p2b-check st0 "fused AArch64 path engaged on BOTH Darwin & Linux (init<user vs legacy user<init) + Darwin Mach-O (T _main, 0 undef, 0 svc, BRANCH26+PAGE21, 0 .Lxa_)"
+                    (and b-ok path-ok (p2b-has-p nm-dar " T _main\n") (null (p2b-undef-bad nm (list dar1 elf-f) nil))
+                         (not (p2b-has-p nm-dar ".Lxa_")) (not (p2b-svc-p od-d))
+                         (p2b-has-p od-r "ARM64_RELOC_BRANCH26") (p2b-has-p od-r "ARM64_RELOC_PAGE21"))))))
+         (clang (p2b-tool (list "clang")))
+         (lld (p2b-tool (list "ld.lld")))
+         (qemu (p2b-tool (list "qemu-aarch64"))))
+    (if (not (and (p2b-file-p clang) (p2b-file-p lld) (p2b-file-p qemu)))
+      (p2b-skip st1 "fused AArch64 -O2 .o live qemu-aarch64 parity vs legacy -O0 .o" "clang/ld.lld/qemu-aarch64")
+      (let* ((crt-c (cat tmp "/fused_crt0.c"))
+             (crt-o (cat tmp "/fused_crt0.o"))
+             (bin-f (cat tmp "/fused_bin_o2"))
+             (bin-0 (cat tmp "/fused_bin_o0"))
+             (_wc (write-file crt-c
+                    (cat "#include <stdint.h>\n#include <stddef.h>\nextern int main(int,char**,char**);\n"
+                         "__attribute__((naked)) void _start(void){__asm__ volatile(\"ldr x0,[sp]\\nadd x1,sp,#8\\nadd x2,x1,x0,lsl #3\\nadd x2,x2,#8\\nbl main\\nmov x8,#94\\nsvc #0\\n\");}\n"
+                         "unsigned long getauxval(unsigned long t){(void)t;return 0;} char *getenv(const char *n){(void)n;return 0;}\n"
+                         "int clock_gettime(int i,void *ts){(void)i;((uint64_t*)ts)[0]=0;((uint64_t*)ts)[1]=0;return 0;}\n"
+                         "int pthread_attr_init(void*a){(void)a;return 0;} int pthread_attr_destroy(void*a){(void)a;return 0;}\n"
+                         "int pthread_attr_setstack(void*a,void*b,size_t s){(void)a;(void)b;(void)s;return 0;}\n"
+                         "int pthread_attr_getstack(const void*a,void**b,size_t*s){(void)a;*b=0;*s=0;return -1;}\n"
+                         "int pthread_getattr_np(unsigned long t,void*a){(void)t;(void)a;return -1;}\n"
+                         "int pthread_create(void*t,const void*a,void*(*f)(void*),void*g){(void)t;(void)a;(void)f;(void)g;return -1;}\n"
+                         "unsigned long pthread_self(void){return 1;} void*pthread_getspecific(unsigned k){(void)k;return 0;}\n"
+                         "int pthread_setspecific(unsigned k,const void*v){(void)k;(void)v;return 0;}\n"
+                         "int pthread_tryjoin_np(unsigned long t,void**r){(void)t;(void)r;return -1;}\n")))
+             (rc (if b-ok (p2b-run (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" "-nostdlib" "-O2" "-c" crt-c "-o" crt-o)) (list 1 "" "")))
+             (rlf (if (fx= (nth 0 rc) 0) (p2b-run (list lld "-static" "-o" bin-f crt-o elf-f)) (list 1 "" "")))
+             (rl0 (if (fx= (nth 0 rc) 0) (p2b-run (list lld "-static" "-o" bin-0 crt-o elf-0)) (list 1 "" "")))
+             (ef (if (fx= (nth 0 rlf) 0) (p2b-run (list qemu bin-f)) (list 1 "" "")))
+             (e0 (if (fx= (nth 0 rl0) 0) (p2b-run (list qemu bin-0)) (list 1 "" ""))))
+        (p2b-check st1 "fused AArch64 -O2 .o matches legacy -O0 .o live under qemu-aarch64 (FUSED_OK:100)"
+          (and b-ok (fx= (nth 0 ef) 0) (fx= (nth 0 e0) 0)
+               (equal (s/trim (nth 1 ef)) "FUSED_OK:100")
+               (equal (nth 1 ef) (nth 1 e0))))))))
 
 ;; Entry point: run the suite in a private temp directory (kept when ALIEN_KEEP_TMP is set) and exit non-zero on failure.
 (def xa-cli-main () (!io !fs !exec)
