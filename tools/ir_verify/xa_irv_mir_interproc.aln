@@ -2869,11 +2869,11 @@
         (values ng (fxor f0 (fxshl dep (fx* d 10))) f1)
         (values ng f0 (fxor f1 (fxshl dep (fx* (fx- d 4) 10))))))))
 
-;; Union of all 12-bit provenances written to TC slots in `tc` (`nil` or `(cons tc-map tc-unk)`).
+;; Union of all 12-bit provenances written to TC slots in `tc` (`nil` or `(cons tc-map tc-unk)`), excluding untouched-edge bit 12.
 (def xav-a64-sa-tc-out (tc) -> i64
   (if (null tc)
     0
-    (map-fold (lambda ((acc i64) _k (v i64)) -> i64 (fxor acc v)) (cdr tc) (car tc))))
+    (map-fold (lambda ((acc i64) _k (v i64)) -> i64 (fxor acc (fxand v 4095))) (cdr tc) (car tc))))
 
 ;; Convert TC read `[lo, lo + w)` to a 33-bit read mask (bits 0..31 = exact 8B slots `[512..768)`, bit 32 = any other);
 ;; `[216, 224)` (`mv-count`) is tracked lazily via provenance bit 11 (`2048`) and promotes to bit 32 only if it reaches
@@ -2885,88 +2885,6 @@
     ((and (fx= w 8) (fx>= lo 512) (fx< lo 768) (fx= (fxand lo 7) 0)) (xav-bit (fxshr (fx- lo 512) 3)))
     ((and (fx= w 8) (fx>= lo 768) (fx< lo 2808) (fx= (fxand lo 7) 0)) (fxshl (fx- (fxshr (fx- lo 512) 3) 31) 51))
     (t 4294967296)))
-
-;; Fold high TC extra-arg slots `k` in `[k, end)` (`lo = 512 + 8*k >= 768`) against caller TC state `tc`.
-(def- xav-a64-sa-tc-arg-hi (tc (k i64) (end i64) (acc-v i64) (acc-r i64)) -> (values i64 i64)
-  (if (fx>= k end)
-    (values acc-v acc-r)
-    (let ((lo (fx+ 512 (fx* k 8))))
-      (if (and (not (null tc)) (has (car tc) lo))
-        (xav-a64-sa-tc-arg-hi tc (fx+ k 1) end (fxor acc-v (fxor (get (car tc) lo) (cdr tc))) acc-r)
-        (xav-a64-sa-tc-arg-hi tc (fx+ k 1) end (fxor acc-v (fxor 512 (if (null tc) 0 (cdr tc))))
-          (xav-a64-sa-tr-or acc-r (fxshl (fx- k 31) 51)))))))
-
-;; Compute `(values atc pass-tcrd)` for a callee reading TC slot mask `tcrd` under caller TC state `tc`: slots
-;; overwritten in `tc` pass their stored provenance (not `tc-in`), while unwritten slots pass `512` (or exact slot bit
-;; `1 << k` when `tc-probe` is set for `k < 8`) and propagate upward.
-(def xav-a64-sa-tc-arg-for (tc (tcrd i64) (acc-v i64) (acc-r i64) (tc-probe i64)) -> (values i64 i64)
-  (let ((hn (fxand (fxshr tcrd 51) 255)))
-    (cond
-      ((fx= tcrd 0) (values acc-v acc-r))
-      ((not (fx= (fxand tcrd 4294967296) 0))
-       (values (fxor acc-v (fxor 512 (xav-a64-sa-tc-out tc))) (xav-a64-sa-tr-or acc-r 4294967296)))
-      ((fx> hn 0)
-       (bind (av1 ar1) (xav-a64-sa-tc-arg-hi tc 32 (fx+ 32 hn) acc-v acc-r)
-         (xav-a64-sa-tc-arg-for tc (fxand tcrd 4294967295) av1 ar1 tc-probe)))
-      (t
-       (let* ((k (xav-a64-first-bit tcrd 0))
-              (lo (fx+ 512 (fx* k 8)))
-              (rest (fxand tcrd (fx- tcrd 1)))
-              (ib (cond
-                    ((and (fx= tc-probe 1) (fx< k 8)) (xav-bit k))
-                    ((and (fx= tc-probe 2) (fx>= k 8) (fx< k 16)) (xav-bit (fx- k 8)))
-                    (t 512))))
-         (if (and (not (null tc)) (has (car tc) lo))
-           (xav-a64-sa-tc-arg-for tc rest (fxor acc-v (fxor (get (car tc) lo) (cdr tc))) acc-r tc-probe)
-           (xav-a64-sa-tc-arg-for tc rest (fxor acc-v (fxor ib (if (null tc) 0 (cdr tc)))) (xav-a64-sa-tr-or acc-r (xav-bit k)) tc-probe)))))))
-
-;; Read `(values prov rd-bit)` for TC bytes `[lo, lo + w)` under `tc`: overwritten exact slots yield their stored
-;; provenance and `rd-bit = 0`, `[216, 224)` yields lazy bit 11 (`2048`), and other untouched writable slots yield `512`
-;; (or exact slot bit `1 << (k - 8*(tc-probe - 1))` when `tc-probe` is `1` for `0..7` or `2` for `8..15`).
-(def xav-a64-sa-tc-read-info (tc (lo i64) (w i64) (tc-probe i64)) -> (values i64 i64)
-  (let* ((is-mv (and (fx= lo 216) (fx= w 8)))
-         (in-ea (xav-a64-tc-wr-overlap-p lo (fx+ lo w)))
-         (in-bit (cond
-                   (is-mv 2048)
-                   ((and (fx= tc-probe 1) (fx= w 8) (fx>= lo 512) (fx< lo 576) (fx= (fxand lo 7) 0))
-                    (xav-bit (fxshr (fx- lo 512) 3)))
-                   ((and (fx= tc-probe 2) (fx= w 8) (fx>= lo 576) (fx< lo 640) (fx= (fxand lo 7) 0))
-                    (xav-bit (fx- (fxshr (fx- lo 512) 3) 8)))
-                   (in-ea 512)
-                   (t 0))))
-    (cond
-      ((null tc) (if (fx= in-bit 0) (values 0 0) (values in-bit (xav-a64-sa-tc-rd-bit lo w))))
-      ((and (fx= w 8) (has (car tc) lo)) (values (fxor (get (car tc) lo) (cdr tc)) 0))
-      (t (values (fxor in-bit (cdr tc)) (if (fx= in-bit 0) 0 (xav-a64-sa-tc-rd-bit lo w)))))))
-
-;; Record an exact 8-byte TC extra-arg store at `lo` with provenance `v` (preserving 0 to clear `tc-in` at `lo`).
-(def xav-a64-sa-tc-put (tc (lo i64) (v i64))
-  (if (null tc) (cons (put (map) lo v) 0) (cons (put (car tc) lo v) (cdr tc))))
-
-;; Record an unknown-offset or callee-returned TC taint `v` into `tc`.
-(def xav-a64-sa-tc-or-unk (tc (v i64))
-  (cond
-    ((fx= v 0) tc)
-    ((null tc) (cons (map) v))
-    (t (cons (car tc) (fxor (cdr tc) v)))))
-
-;; Sound join of two TC state representations `a` and `b` (an extra-arg slot overwritten on only one edge keeps `512`).
-(def xav-a64-sa-tc-join (a b)
-  (cond
-    ((eq a b) a)
-    ((null a)
-     (cons (map-fold (lambda ((m map) (k i64) (v i64)) -> map (put m k (fxor v 512))) (map) (car b)) (cdr b)))
-    ((null b)
-     (cons (map-fold (lambda ((m map) (k i64) (v i64)) -> map (put m k (fxor v 512))) (map) (car a)) (cdr a)))
-    (t
-     (let* ((ma (car a)) (mb (car b))
-            (m1 (map-fold (lambda ((m map) (k i64) (va i64)) -> map
-                            (put m k (fxor va (if (has mb k) (get mb k) 512))))
-                  (map) ma))
-            (m2 (map-fold (lambda ((m map) (k i64) (vb i64)) -> map
-                            (if (has m k) m (put m k (fxor vb 512))))
-                  m1 mb)))
-       (cons m2 (fxor (cdr a) (cdr b)))))))
 
 ;; Exact equality of two TC state representations `a` and `b`.
 (def xav-a64-sa-tc-eq-p (a b) -> bool
