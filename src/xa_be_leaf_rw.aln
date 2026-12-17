@@ -170,10 +170,14 @@
              (rb (get r1a "ro-err-blks")) (r2 (if (and (mapp rb) (has rb bn)) (put r1a "ro-err-blks" (del rb bn)) r1a))
              (ex (get r2 "r8ncro-excl"))) (if (and (mapp ex) (get ex bn)) (put r2 "excl-del" t) r2)))))
 
+;; Clear only non-nil keys from `ks` on `ref` (zero HAMT allocations for keys already `nil`).
+(def- xa-be-leaf-rw-clr-if (ref ks)
+  (if (null ks) ref (xa-be-leaf-rw-clr-if (if (null (get ref (car ks))) ref (put ref (car ks) nil)) (cdr ks))))
+
 ;; Mark ref dirty (its cached analysis, `touched`/`wr-touched`, `w2m`, `r6-*`, and `r9g-pre` maps must be recomputed).
 (def xa-be-leaf-rw-dirty (ref)
-  (xa-be-leaf-iv-puts ref
-    (list "dirty" t "an" nil "w2m" nil "r9g-pre" nil "r6-an" nil "r6-tch" nil "r6-w2m" nil "tch" nil "wr-tch" nil "tch-stale" nil)))
+  (xa-be-leaf-rw-clr-if (if (get ref "dirty") ref (put ref "dirty" t))
+    '("an" "w2m" "r9g-pre" "r6-an" "r6-tch" "r6-w2m" "tch" "wr-tch" "tch-stale")))
 ;; Advance `"round"` to `rnd` while preserving `(blk, order, params, ro)`-keyed `"tch"`/`"wr-tch"` caches on an
 ;; unchanged CFG (`"tch"` is still cleared if `"tch-stale"` was latched by a prior non-terminal `R8`/`R8nc` step;
 ;; any rewrite that mutates `"blk"`, `"order"`, `"params"`, or `"ro"` automatically invalidates the keyed cache).
@@ -985,7 +989,9 @@
 ;; `(pbn slot args)` with `pbn != bn` (so `pbn` strictly dominates `bn` and every `args[j]` dominates all uses of `ps[j]`).
 (def xa-be-leaf-rw-r10s (ref bn)
   (let* ((b (xa-be-leaf-rw-blk ref bn)) (ps (if b (xa-be-leaf-rb-params b) nil))
-         (rs (if (and ps (not (equal bn (car (get ref "order"))))) (xa-be-leaf-rw-refs-to ref bn) nil)))
+         (pc (get ref "pc"))
+         (rs (if (and ps (not (equal bn (car (get ref "order")))) (has pc bn) (fx= (get pc bn) 1))
+               (xa-be-leaf-rw-refs-to ref bn) nil)))
     (if (not (and (pairp rs) (null (cdr rs)) (not (equal (nth 0 (car rs)) bn))
                   (fx= (xa-list-len (nth 2 (car rs))) (xa-list-len ps)))) 'fail (let* ((pbn (nth 0 (car rs)))
              (as (nth 2 (car rs))) (r1 (xa-be-leaf-rw-r10s-subst ref ps as))
