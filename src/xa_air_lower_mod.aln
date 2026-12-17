@@ -2841,3 +2841,147 @@
       (let* ((mod (cdr lr)) (priv-p (xa-air-v-has-attr-p (xa-air-mod-attrs mod) "privileged"))
              (vr (xa-air-verify-mod-opts mod priv-p)))
         (if (null (car vr)) (xa-air-err (xa-air-l-join-errs (nth 1 vr) "")) (xa-air-ok (xa-air-print-mod mod)))))))
+
+;; Zero-alloc string view for an AIR opcode or symbol operand (passes strings through directly).
+(def- xa-air-opt-h-u8f-s (x) (if (stringp x) x (str x)))
+
+;; True when `ins` is `(h.fx.and _ mask)` with constant integer `mask`.
+(def xa-air-opt-h-u8f-mask-p (ins (mask i64) ci-m)
+  (and (not (null ins)) (equal (xa-air-opt-h-u8f-s (xa-air-inst-op ins)) "h.fx.and")
+       (let* ((as (xa-air-inst-args ins))
+              (c1 (if (fx= (xa-list-len as) 2) (xa-air-opt-h-u8f-ci (nth 1 as) ci-m) nil)))
+         (and (numberp c1) (fx= c1 mask)))))
+
+;; True when `facts` carries `(range lo hi)` proving `0 <= val <= mask`.
+(def- xa-air-opt-h-u8f-rng-p (facts (mask i64))
+  (cond ((null facts) nil)
+        ((and (pairp (car facts)) (eq (car (car facts)) 'range) (pairp (cdr (car facts))) (pairp (cdr (cdr (car facts)))))
+         (let ((lo (nth 1 (car facts))) (hi (nth 2 (car facts))))
+           (and (numberp lo) (numberp hi) (fx>= lo 0) (fx<= hi mask))))
+        (t (xa-air-opt-h-u8f-rng-p (cdr facts) mask))))
+
+;; True when defining instruction `ins` proves its result lies in `[0, mask]` via mask, range fact, or `h.const`.
+(def- xa-air-opt-h-u8f-in-mask-p (ins (mask i64) ci-m)
+  (and (not (null ins))
+       (or (xa-air-opt-h-u8f-mask-p ins mask ci-m) (xa-air-opt-h-u8f-rng-p (xa-air-inst-facts ins) mask)
+           (let ((as (xa-air-inst-args ins)))
+             (and (equal (xa-air-opt-h-u8f-s (xa-air-inst-op ins)) "h.const") (pairp as)
+                  (eq (xa-air-v-op-tag (car as)) 'imm-i)
+                  (fx>= (xa-air-v-op-arg1 (car as)) 0) (fx<= (xa-air-v-op-arg1 (car as)) mask))))))
+
+;; Scans `iv[i..n)` collecting either `h.const` ints into `m` (`gci == nil`) or `[0, 7]` proved vars into `m` (`gci != nil`).
+(def- xa-air-opt-h-u8f-m7-iv (iv (i i64) (n i64) gci m)
+  (if (fx>= i n) m
+    (let* ((ins (vec-ref iv i)) (ds (xa-air-inst-dsts ins))
+           (d0 (if (and (pairp ds) (null (cdr ds))) (xa-air-v-dst-name (car ds)) nil)) (as (xa-air-inst-args ins))
+           (m1 (cond ((not (stringp d0)) m)
+                     ((null gci) (if (and (equal (xa-air-opt-h-u8f-s (xa-air-inst-op ins)) "h.const")
+                                          (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-i))
+                                   (put m d0 (xa-air-v-op-arg1 (car as))) m))
+                     ((xa-air-opt-h-u8f-in-mask-p ins 7 gci) (put m d0 t)) (t m))))
+      (xa-air-opt-h-u8f-m7-iv iv (fx+ i 1) n gci m1))))
+
+;; Scans `blocks[b..nb)` in a single O(M) pass for `gci` (`gci == nil`) or function-wide `[0, 7]` vars (`gci != nil`).
+(def- xa-air-opt-h-u8f-m7-blks (blocks (b i64) (nb i64) gci m)
+  (if (fx>= b nb) m
+    (let ((iv (xa-air-blk-insts (vec-ref blocks b))))
+      (xa-air-opt-h-u8f-m7-blks blocks (fx+ b 1) nb gci (xa-air-opt-h-u8f-m7-iv iv 0 (vec-len iv) gci m)))))
+
+;; Verifies `rt_fbip_u8_vec_png_unfilter_row 10 13 v 0 ... wsubm` totally overwrites `v` of length `n-op` in O(1),
+;; lazily building the function-wide `[0, 7]` map `m7` at most once per function; returns `(cons ok m7)`.
+(def xa-air-opt-h-u8f-nv12-p (blocks dm ra n-op ci-m m7)
+  (let* ((f0 (xa-air-opt-h-u8f-ci (nth 0 ra) ci-m)) (b0 (xa-air-opt-h-u8f-ci (nth 1 ra) ci-m))
+         (d0 (xa-air-opt-h-u8f-ci (nth 3 ra) ci-m)) (ws (nth 8 ra)))
+    (if (not (and (numberp f0) (fx= f0 10) (numberp b0) (fx= b0 13) (numberp d0) (fx= d0 0)
+                  (eq (xa-air-v-op-tag n-op) 'var) (eq (xa-air-v-op-tag ws) 'var))) (cons nil m7)
+      (let* ((ni (get dm (xa-air-v-op-arg1 n-op))) (wi (get dm (xa-air-v-op-arg1 ws))))
+        (if (or (null ni) (null wi)) (cons nil m7)
+          (let* ((na (xa-air-inst-args ni)) (wa (xa-air-inst-args wi))
+                 (nc (if (and (equal (xa-air-opt-h-u8f-s (xa-air-inst-op ni)) "h.fx.shl") (fx= (xa-list-len na) 2))
+                       (xa-air-opt-h-u8f-ci (nth 1 na) ci-m) nil)))
+            (if (not (and (numberp nc) (fx= nc 2) (eq (xa-air-v-op-tag (car na)) 'var)
+                          (equal (xa-air-opt-h-u8f-s (xa-air-inst-op wi)) "h.fx.or") (fx= (xa-list-len wa) 2)
+                          (eq (xa-air-v-op-tag (nth 0 wa)) 'var) (eq (xa-air-v-op-tag (nth 1 wa)) 'var))) (cons nil m7)
+              (let* ((mi (get dm (xa-air-v-op-arg1 (car na)))) (oi (get dm (xa-air-v-op-arg1 (nth 1 wa))))
+                     (w0i (get dm (xa-air-v-op-arg1 (nth 0 wa)))))
+                (if (or (null mi) (null oi) (null w0i) (not (equal (xa-air-opt-h-u8f-s (xa-air-inst-op mi)) "h.fx.mul"))
+                        (not (equal (xa-air-opt-h-u8f-s (xa-air-inst-op oi)) "h.fx.or"))) (cons nil m7)
+                  (let* ((ma (xa-air-inst-args mi)) (oa (xa-air-inst-args oi))
+                         (s1i (if (eq (xa-air-v-op-tag (nth 0 oa)) 'var) (get dm (xa-air-v-op-arg1 (nth 0 oa))) nil))
+                         (h1i (if (eq (xa-air-v-op-tag (nth 1 oa)) 'var) (get dm (xa-air-v-op-arg1 (nth 1 oa))) nil)))
+                    (if (or (null s1i) (null h1i) (not (equal (xa-air-opt-h-u8f-s (xa-air-inst-op s1i)) "h.fx.shl"))
+                            (not (equal (xa-air-opt-h-u8f-s (xa-air-inst-op h1i)) "h.fx.shl"))) (cons nil m7)
+                      (let* ((sa (xa-air-inst-args s1i)) (ha (xa-air-inst-args h1i))
+                             (sc (xa-air-opt-h-u8f-ci (nth 1 sa) ci-m)) (hc (xa-air-opt-h-u8f-ci (nth 1 ha) ci-m))
+                             (h0v (if (eq (xa-air-v-op-tag (car ha)) 'var) (xa-air-v-op-arg1 (car ha)) nil))
+                             (s0v (if (eq (xa-air-v-op-tag (car sa)) 'var) (xa-air-v-op-arg1 (car sa)) nil)))
+                        (if (not (and (numberp sc) (fx= sc 16) (numberp hc) (fx= hc 19) (stringp h0v) (stringp s0v)
+                                      (xa-air-opt-h-u8f-mask-p w0i 65535 ci-m) (xa-air-opt-h-u8f-mask-p (get dm h0v) 16383 ci-m)
+                                      (or (and (equal (nth 0 ma) (nth 0 wa)) (equal (nth 1 ma) (car ha)))
+                                          (and (equal (nth 1 ma) (nth 0 wa)) (equal (nth 0 ma) (car ha))))))
+                          (cons nil m7)
+                          (if (xa-air-opt-h-u8f-in-mask-p (get dm s0v) 7 ci-m) (cons t m7)
+                            (let ((m7a (if (null m7)
+                                         (let ((nb (vec-len blocks)))
+                                           (xa-air-opt-h-u8f-m7-blks blocks 0 nb
+                                             (xa-air-opt-h-u8f-m7-blks blocks 0 nb nil (map)) (map))) m7)))
+                              (cons (has m7a s0v) m7a))))))))))))))))
+
+;; Resolves operand `op` to a constant integer via `imm-i` or `ci-m`, else nil.
+(def xa-air-opt-h-u8f-ci (op ci-m)
+  (cond ((eq (xa-air-v-op-tag op) 'imm-i) (xa-air-v-op-arg1 op))
+        ((and (eq (xa-air-v-op-tag op) 'var) (has ci-m (xa-air-v-op-arg1 op))) (get ci-m (xa-air-v-op-arg1 op)))
+        (t nil)))
+
+;; Single-pass O(N) block summary collecting `(ci-m slen-m sp1-m dm ovw-m)` with zero opcode string allocations.
+(def xa-air-opt-h-u8f-meta (iv (i i64) (n i64) ci-m slen-m sp1-m dm ovw-m)
+  (if (fx>= i n) (list ci-m slen-m sp1-m dm ovw-m)
+    (let* ((ins (vec-ref iv i)) (op (xa-air-opt-h-u8f-s (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
+           (ds (xa-air-inst-dsts ins)) (d0 (if (and (pairp ds) (null (cdr ds))) (xa-air-v-dst-name (car ds)) nil))
+           (dm1 (if (stringp d0) (put dm d0 ins) dm)))
+      (cond
+        ((and (equal op "call.rt") (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-sym))
+         (let* ((rn (xa-air-opt-h-u8f-s (xa-air-v-op-arg1 (car as)))) (ra (cdr as))
+                (tv (cond
+                      ((and (equal rn "rt_fbip_u8_vec_png_unfilter_row") (fx= (xa-list-len ra) 9)
+                            (eq (xa-air-v-op-tag (nth 2 ra)) 'var)) (xa-air-v-op-arg1 (nth 2 ra)))
+                      ((and (pairp ra) (eq (xa-air-v-op-tag (car ra)) 'var)
+                            (or (equal rn "rt_fbip_u8_vec_copy") (equal rn "rt_fbip_u8_vec_fill")
+                                (equal rn "rt_fbip_u8_vec_lut256") (equal rn "rt_fbip_u8_vec_copy_str")
+                                (equal rn "rt_fbip_u8_vec_macc_u8"))) (xa-air-v-op-arg1 (car ra)))
+                      (t nil)))
+                (ov1 (if (and (stringp tv) (not (has ovw-m tv))) (put ovw-m tv (list rn ra i)) ovw-m)))
+           (cond
+             ((null d0) (xa-air-opt-h-u8f-meta iv (fx+ i 1) n ci-m slen-m sp1-m dm1 ov1))
+             ((and (or (equal rn "rt_b_string_length") (equal rn "rt_b_len")) (pairp ra))
+              (xa-air-opt-h-u8f-meta iv (fx+ i 1) n ci-m (put slen-m d0 (car ra)) sp1-m dm1 ov1))
+             ((and (or (equal rn "rt_fbip_i64_vec_set") (equal rn "rt_b_i64_vec_set")) (fx= (xa-list-len ra) 3))
+              (let ((k (xa-air-opt-h-u8f-ci (nth 1 ra) ci-m)) (base (car ra)))
+                (xa-air-opt-h-u8f-meta iv (fx+ i 1) n ci-m slen-m
+                  (cond ((and (numberp k) (fx= k 1)) (put sp1-m d0 (nth 2 ra)))
+                        ((and (numberp k) (eq (xa-air-v-op-tag base) 'var) (has sp1-m (xa-air-v-op-arg1 base)))
+                         (put sp1-m d0 (get sp1-m (xa-air-v-op-arg1 base)))) (t sp1-m)) dm1 ov1)))
+             (t (xa-air-opt-h-u8f-meta iv (fx+ i 1) n ci-m slen-m sp1-m dm1 ov1)))))
+        ((and (stringp d0) (equal op "h.const") (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-i))
+         (xa-air-opt-h-u8f-meta iv (fx+ i 1) n (put ci-m d0 (xa-air-v-op-arg1 (car as))) slen-m sp1-m dm1 ovw-m))
+        ((and (stringp d0) (equal op "h.str.len") (pairp as))
+         (xa-air-opt-h-u8f-meta iv (fx+ i 1) n ci-m (put slen-m d0 (car as)) sp1-m dm1 ovw-m))
+        (t (xa-air-opt-h-u8f-meta iv (fx+ i 1) n ci-m slen-m sp1-m dm1 ovw-m))))))
+
+;; O(1) overwrite proof for single-use u8-vec `v` defined at index `i` with length `n-op`; returns `(cons ok m7)`.
+(def xa-air-opt-h-u8f-ovw-hit (blocks dm ovw-m (i i64) v n-op ci-m slen-m sp1-m m7)
+  (let ((e (get ovw-m v)))
+    (if (or (null e) (fx<= (nth 2 e) i)) (cons nil m7)
+      (let ((rn (nth 0 e)) (ra (nth 1 e)))
+        (if (equal rn "rt_fbip_u8_vec_png_unfilter_row") (xa-air-opt-h-u8f-nv12-p blocks dm ra n-op ci-m m7)
+          (let ((z (if (pairp (cdr ra)) (xa-air-opt-h-u8f-ci (nth 1 ra) ci-m) nil)))
+            (cons (and (numberp z) (fx= z 0)
+                    (cond
+                      ((and (equal rn "rt_fbip_u8_vec_copy") (fx= (xa-list-len ra) 5)) (equal (nth 4 ra) n-op))
+                      ((and (equal rn "rt_fbip_u8_vec_fill") (fx= (xa-list-len ra) 4)) (equal (nth 2 ra) n-op))
+                      ((and (equal rn "rt_fbip_u8_vec_lut256") (fx= (xa-list-len ra) 6)) (equal (nth 5 ra) n-op))
+                      ((and (equal rn "rt_fbip_u8_vec_copy_str") (fx= (xa-list-len ra) 3) (eq (xa-air-v-op-tag n-op) 'var))
+                       (equal (get slen-m (xa-air-v-op-arg1 n-op)) (nth 2 ra)))
+                      ((and (equal rn "rt_fbip_u8_vec_macc_u8") (fx= (xa-list-len ra) 8) (eq (xa-air-v-op-tag (nth 7 ra)) 'var))
+                       (equal (get sp1-m (xa-air-v-op-arg1 (nth 7 ra))) n-op))
+                      (t nil))) m7)))))))
