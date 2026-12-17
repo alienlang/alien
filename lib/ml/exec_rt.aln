@@ -32,7 +32,7 @@
   (export ml-upload-tensor! ml-to-host-list! ml-run! ml-run-fused! ml-grad-scaler-adamw-step!
           ml-run-with-cpu-fusion! cpu-fused-line cpu-fused-verbs-enabled
           RtPlan rtplan-p rtplan-plan-id rtplan-n-inputs rtplan-n-casts rtplan-fused-ops rtplan-wire-ops
-          colsum-pk-alloc-ops
+          colsum-pk-alloc-ops lower-colsum-pk-wire
           ml-plan-compile! ml-plan-compile-fused! ml-plan-compile-opts! ml-train-plan-compile!
           ml-plan-run! ml-plan-free! cuda-hstu-fwd-decompose
           ml-upload-via! ml-to-host-list-via! ml-run-cpu-via!
@@ -826,6 +826,21 @@
     (cons (cat "ALLOC f32 " (str (prw/colsum-1k-part-elems m)) " ZERO_ONCE")
           (cat "ALLOC f32 " (str (prw/colsummatch-cols m)) " UNINIT")))
 
+  ;; Emits the exact wire sequence for a matched 16-bit column sum (ALLOC ZERO_ONCE + ALLOC UNINIT + pk-cs-1k launch + optional CAST).
+  (def lower-colsum-pk-wire ((m prw/ColsumMatch) (kid i64) (xref str) (st erl/LowerState) (key (pair i64 i64)))
+    -> (pair sym any)
+    (let* ((blk (prw/colsum-1k-block))
+           (aops (colsum-pk-alloc-ops m))
+           (ep (erl/emit-op st (car aops)))
+           (eo (erl/emit-op (cdr ep) (cdr aops)))
+           (l1 (erc/fmt-cuda-launch kid (prw/colsum-1k-grid m) blk
+                                    (prw/colsum-1k-args m xref (car ep) (car eo))))
+           (st2 (cdr (erl/emit-op (cdr eo) l1))))
+      (if (eq (prw/colsummatch-out-dt m) 'f32)
+        (cons 'ok (cons (car eo) (erl/memo-put st2 key (car eo))))
+        (let ((ec (erl/emit-op st2 (cat "CAST " (str (prw/colsummatch-out-dt m)) " " (car eo)))))
+          (cons 'ok (cons (car ec) (erl/memo-put (cdr ec) key (car ec))))))))
+
   ;; Lowers a 16-bit column sum as ONE single-kernel Last-CTA 128-bit PTX launch (pk-cs-1k) with a
   ;; ZERO_ONCE plan-owned f32 workspace (zero per-replay memset inside CUDA Graphs; + CAST when 16-bit out).
   (def- lower-colsum-pk! ((sess rt/RtSession) (m prw/ColsumMatch) (st erl/LowerState) (key (pair i64 i64)))
@@ -837,16 +852,7 @@
         (let ((rx (lower-node! sess (prw/colsummatch-x m) (cdr (cdr rk)))))
           (if (eq (car rx) 'err)
             rx
-            (let* ((aops (colsum-pk-alloc-ops m))
-                   (ep (erl/emit-op (cdr (cdr rx)) (car aops)))
-                   (eo (erl/emit-op (cdr ep) (cdr aops)))
-                   (l1 (erc/fmt-cuda-launch (car (cdr rk)) (prw/colsum-1k-grid m) blk
-                                            (prw/colsum-1k-args m (car (cdr rx)) (car ep) (car eo))))
-                   (st2 (cdr (erl/emit-op (cdr eo) l1))))
-              (if (eq (prw/colsummatch-out-dt m) 'f32)
-                (cons 'ok (cons (car eo) (erl/memo-put st2 key (car eo))))
-                (let ((ec (erl/emit-op st2 (cat "CAST " (str (prw/colsummatch-out-dt m)) " " (car eo)))))
-                  (cons 'ok (cons (car ec) (erl/memo-put (cdr ec) key (car ec))))))))))))
+            (lower-colsum-pk-wire m (car (cdr rk)) (car (cdr rx)) (cdr (cdr rx)) key))))))
 
   ;; Lowers one LayerNorm dw (+ optional paired db) match as Stage 1 + Stage 2 128-bit split-row PTX launches.
   (def- lower-dwdb-one! ((sess rt/RtSession) (m prw/DwdbMatch) (st erl/LowerState)) -> (pair sym any)
