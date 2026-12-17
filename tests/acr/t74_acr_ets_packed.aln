@@ -999,11 +999,17 @@
     (check "wheel 61-bit delta overflow survives & expires at fx-max"
       (and (fx= ec2 0) (fx= lv2 1)
            (fx= (wh/wheel-exp-cnt w3) 1) (fx= (wh/wheel-live w3) 0))))
-  ;; 4. ets-pow2-cap terminates cleanly at 2^59 and clamps max-cap < 16 without infinite shift-wrap loop
-  (check "ets-pow2-cap avoids 61-bit shift-wrap infinite loop"
+  ;; 4. ets-pow2-cap terminates cleanly at 2^59, respects non-power-of-two max-cap, and clamps max-cap < 16
+  (check "ets-pow2-cap avoids 61-bit shift-wrap and stays within [16, min(max-cap, 2^59)]"
     (and (fx= (core/ets-pow2-cap (core/ets-fx-max) (core/ets-fx-max)) 576460752303423488)
          (fx= (core/ets-pow2-cap 100 0) 16)
-         (fx= (core/ets-pow2-cap 0 -5) 16)))
+         (fx= (core/ets-pow2-cap 0 -5) 16)
+         (fx= (core/ets-pow2-cap 30 20) 16)
+         (fx= (core/ets-pow2-cap 100 50) 32)
+         (fx= (core/ets-pow2-cap 1000 1000) 512)
+         (fx= (core/ets-pow2-cap 512 1000) 512)
+         (fx= (core/ets-pow2-cap 1024 1024) 1024)
+         (fx= (core/ets-pow2-cap 576460752303423487 576460752303423487) 288230376151711744)))
   1)
 
 ;; Hammer ets-put / ets-get while another actor drops the table concurrently to verify mid-RPC fast-fail.
