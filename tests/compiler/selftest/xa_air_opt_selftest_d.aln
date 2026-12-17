@@ -1862,3 +1862,27 @@
                    (xa-air-r1-sar3-map (xa-air-mod-funcs m) nil) (xa-air-mod-attrs m))))
         (xa-air-print-mod m1)))))
 
+;; Tag every function in `fns` other than `"main"` with `"mod-local"` for closed-world AIR-H unit tests.
+(def- xa-air-cwclo-tag-nonmain (fns acc)
+  (if (null fns) (reverse acc)
+    (let* ((fn (car fns))
+           (at (xa-air-fn-attrs fn))
+           (at1 (if (or (equal (xa-air-fn-name fn) "main") (xa-air-v-has-attr-p at "mod-local")) at (cons "mod-local" at))))
+      (xa-air-cwclo-tag-nonmain (cdr fns)
+        (cons (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
+                (xa-air-fn-effects fn) (xa-air-fn-caps fn) (xa-air-fn-blocks fn)
+                (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn) at1)
+              acc)))))
+
+;; Direct AIR-H text wrapper running `xa-air-cwclo-mod` and failing closed if `xa-air-verify-mod` rejects the output.
+(def xa-air-cwclo-mod-text ((txt str)) -> str
+  (let ((pr (xa-air-parse-str txt)))
+    (if (null (car pr)) (error (cdr pr))
+      (let* ((m0 (cdr pr))
+             (m0l (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0)
+                    (xa-air-cwclo-tag-nonmain (xa-air-mod-funcs m0) nil) (xa-air-mod-attrs m0)))
+             (m1 (xa-air-cwclo-mod m0l))
+             (vr (xa-air-verify-mod m1)))
+        (if (null (car vr)) (error (cat "cwclo verify failed: " (str (cdr vr))))
+          (xa-air-print-mod m1))))))
+

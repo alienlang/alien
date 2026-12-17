@@ -376,6 +376,202 @@
         (fx+ (ck neg-ok "AIR-L: xa-air-r1-sole-entries excludes (attrs handler) block from br-only < facts" (cat on (at rn 2)))
              (ck pos-ok "AIR-L: xa-air-r1-sole-entries still folds non-handler sole-entry loop header" (cat op (at rp 2))))))))
 
+;; End-to-end Alien source testing escaped fresh-f64 returns (direct + diamond join), pure fresh-f64 return, and catch-return.
+(def- cwclo-e2e-src () -> str
+  (cat
+    "(def- invoke-dir ((n i64) f (x f64)) (!ffi !dyn)\n"
+    "  (if (fx<= n 0) (let ((r (f x))) (if (null r) 0.0 r)) (let ((r (invoke-dir (fx- n 1) f x))) r)))\n"
+    "(def- make-esc-dir (h) (!ffi !dyn)\n"
+    "  (lambda ((x f64)) (let* ((z (f64+ x 1.25)) (_ (ffi-handle-set h z))) z)))\n"
+    "(def- invoke-join ((n i64) f (x f64)) (!ffi !dyn)\n"
+    "  (if (fx<= n 0) (let ((r (f x))) (if (null r) 0.0 r)) (let ((r (invoke-join (fx- n 1) f x))) r)))\n"
+    "(def- make-esc-join (h) (!ffi !dyn)\n"
+    "  (lambda ((x f64)) (let* ((z (f64+ x 1.25)) (_ (ffi-handle-set h z))) (if (f64> x 0.0) z (f64+ x 2.0)))))\n"
+    "(def- invoke-pure ((n i64) (f (fn (f64) f64)) (x f64)) -> f64\n"
+    "  (if (fx<= n 0) (let ((r (f x))) (f64+ r 0.0)) (let ((r (invoke-pure (fx- n 1) f x))) r)))\n"
+    "(def- invoke-cr ((n i64) f (x f64)) !dyn\n"
+    "  (if (fx<= n 0) (let ((r (f x))) (if (null r) 0.0 r)) (let ((r (invoke-cr (fx- n 1) f x))) r)))\n"
+    "(def- run-cr ((x f64)) !dyn\n"
+    "  (let ((f (lambda ((v f64)) (if (f64< v 0.0) (return-val 99.5) (f64+ v 1.5)))))\n"
+    "    (catch-return (return-val (invoke-cr 1 f x)) 0.0)))\n"
+    "(def main () (!io !ffi !dyn)\n"
+    "  (let* ((h1 (ffi-handle-new nil)) (f1 (make-esc-dir h1))\n"
+    "         (r1 (invoke-dir 1 f1 2.5)) (s1 (ffi-handle-get h1))\n"
+    "         (h2 (ffi-handle-new nil)) (f2 (make-esc-join h2))\n"
+    "         (r2 (invoke-join 1 f2 2.5)) (s2 (ffi-handle-get h2))\n"
+    "         (p1 (invoke-pure 1 (lambda ((x f64)) -> f64 (f64+ x 1.25)) 2.5))\n"
+    "         (c1 (run-cr -1.0)) (c2 (run-cr 2.0)))\n"
+    "    (print (list (eq r1 s1) (eq r2 s2) p1 c1 c2)) 0))\n"))
+
+;; Runs a direct AIR-H module string through `xa-air-cwclo-mod-text` via selftest compiler `st`.
+(def- run-cwclo-air ((st str) (ir str)) -> (pair bool str) !exec
+  (let ((r (sh/exec-cmd (list st "--call" "xa-air-cwclo-mod-text" "--args" (cat "(\"" ir "\")")) "")))
+    (cons (fx= (at r 0) 0) (if (fx= (at r 0) 0) (at r 1) (cat (at r 1) (at r 2))))))
+
+;; Helper building an AIR-H module for fresh-f64 return tests with custom lambda body `lam-blks`.
+(def- cwclo-fresh-ir ((lam-blks str)) -> str
+  (let ((eff "(effects read write alloc move hp trap div noreturn)"))
+    (cat "(air-module module "
+         "(func sink ((f val) (x val ((kind f64)))) -> (val) (attrs " eff " loop-opt) "
+         "(block entry ((f val) (x val ((kind f64)))) (= (r val) (call.clo f x)) (ret r))) "
+         "(func esc ((v val)) -> (val) (attrs " eff ") (block entry ((v val)) (ret v))) "
+         "(func lam ((x val)) -> (val) (attrs " eff ") " lam-blks ") "
+         "(func main ((x val ((kind f64)))) -> (val) (attrs " eff " loop-opt) "
+         "(block entry ((x val ((kind f64)))) (= (c val) (h.clo.new (sym lam))) (= (r val) (call (sym sink) c x)) (ret r))))")))
+
+;; Direct AIR-H unit checks for `xa-air-cwclo-fresh-f64-wl` single-use and terminator allowlist.
+(def- check-cwclo-fresh-air ((st str)) -> i64 (!io !exec)
+  (let* ((esc-d (run-cwclo-air st (cwclo-fresh-ir
+                  "(block entry ((x val)) (= (u f64) (h.f64.unbox x)) (= (z val) (h.f64.box u)) (= (e val) (call (sym esc) z)) (ret z))")))
+         (esc-j (run-cwclo-air st (cwclo-fresh-ir
+                  (cat "(block entry ((x val)) (= (u f64) (h.f64.unbox x)) (= (z val) (h.f64.box u)) (= (e val) (call (sym esc) z)) "
+                       "(= (c b1) (l.eq (i 1) (i 1))) (br c (j z) (b2))) "
+                       "(block b2 () (= (z2 val) (h.f64.box u)) (jump j z2)) (block j ((m val)) (ret m))"))))
+         (cr-t (run-cwclo-air st (cwclo-fresh-ir
+                 (cat "(block entry ((x val)) (= (c b1) (l.eq (i 1) (i 0))) (br c b1 b2)) "
+                      "(block b1 () (h.catch-ret x)) (block b2 () (= (u f64) (h.f64.unbox x)) (= (z val) (h.f64.box u)) (ret z))"))))
+         (tc-t (run-cwclo-air st (cwclo-fresh-ir
+                 (cat "(block entry ((x val)) (= (c b1) (l.eq (i 1) (i 0))) (br c b1 b2)) "
+                      "(block b1 () (tailcall (sym esc) x)) "
+                      "(block b2 () (= (u f64) (h.f64.unbox x)) (= (z val) (h.f64.box u)) (ret z))"))))
+         (ok-br (run-cwclo-air st (cwclo-fresh-ir
+                  (cat "(block entry ((x val)) (= (c b1) (l.eq (i 1) (i 1))) (br c b1 b2)) "
+                       "(block b1 () (= (u f64) (h.f64.unbox x)) (= (z val) (h.f64.box u)) (ret z)) "
+                       "(block b2 () (= (u2 f64) (h.f64.unbox x)) (= (z2 val) (h.f64.box u2)) (ret z2))"))))
+         (ok-jmp (run-cwclo-air st (cwclo-fresh-ir
+                   (cat "(block entry ((x val)) (= (u f64) (h.f64.unbox x)) (jump b1 u)) "
+                        "(block b1 ((u2 f64)) (= (z val) (h.f64.box u2)) (ret z))"))))
+         (ok-sw (run-cwclo-air st (cwclo-fresh-ir
+                  (cat "(block entry ((x val)) (switch (i 0) ((i 0) b1) (default b2))) "
+                       "(block b1 () (= (u f64) (h.f64.unbox x)) (= (z val) (h.f64.box u)) (ret z)) "
+                       "(block b2 () (trap (sym user) x))"))))
+         (ok-un (run-cwclo-air st (cwclo-fresh-ir
+                  (cat "(block entry ((x val)) (= (c b1) (l.eq (i 1) (i 1))) (br c b1 b2)) "
+                       "(block b1 () (= (u f64) (h.f64.unbox x)) (= (z val) (h.f64.box u)) (ret z)) "
+                       "(block b2 () (unreachable))")))))
+    (fx+ (ck (and (car esc-d) (s/contains (cdr esc-d) "__ipa_cwclo_0") (not (s/contains (cdr esc-d) ") -> (f64)")))
+           "AIR-H cwclo: escaped fresh-f64 box (use-cnt>1) stays -> (val)" (cdr esc-d))
+         (fx+ (ck (and (car esc-j) (s/contains (cdr esc-j) "__ipa_cwclo_0") (not (s/contains (cdr esc-j) ") -> (f64)")))
+                "AIR-H cwclo: upstream escaped fresh-f64 through join stays -> (val)" (cdr esc-j))
+              (fx+ (ck (and (car cr-t) (s/contains (cdr cr-t) "__ipa_cwclo_0") (not (s/contains (cdr cr-t) ") -> (f64)")))
+                     "AIR-H cwclo: h.catch-ret terminator blocks f64 return unboxing" (cdr cr-t))
+                   (fx+ (ck (and (car tc-t) (s/contains (cdr tc-t) "__ipa_cwclo_0") (not (s/contains (cdr tc-t) ") -> (f64)")))
+                          "AIR-H cwclo: tailcall terminator blocks f64 return unboxing" (cdr tc-t))
+                        (fx+ (ck (and (car ok-br) (s/contains (cdr ok-br) ") -> (f64)"))
+                               "AIR-H cwclo: single-use fresh-f64 with br unboxes -> (f64)" (cdr ok-br))
+                             (fx+ (ck (and (car ok-jmp) (s/contains (cdr ok-jmp) ") -> (f64)"))
+                                    "AIR-H cwclo: single-use fresh-f64 with jump unboxes -> (f64)" (cdr ok-jmp))
+                                  (fx+ (ck (and (car ok-sw) (s/contains (cdr ok-sw) ") -> (f64)"))
+                                         "AIR-H cwclo: single-use fresh-f64 with switch+trap unboxes -> (f64)" (cdr ok-sw))
+                                       (ck (and (car ok-un) (s/contains (cdr ok-un) ") -> (f64)"))
+                                         "AIR-H cwclo: single-use fresh-f64 with unreachable unboxes -> (f64)" (cdr ok-un)))))))))))
+
+;; Direct AIR-H unit checks for entry-pred param-unbox guard and saturated reachable `h.clo.new` cap-fm poisoning.
+(def- cwclo-sat-ir ((sat-first bool)) -> str
+  (let* ((eff "(effects read write alloc move hp trap div noreturn)")
+         (f-sat (cat "(func fn_sat ((a0 val) (a1 val) (a2 val) (a3 val) (a4 val) (a5 val) (a6 val) (a7 val) (a8 val) (a9 val)) -> (val) "
+                     "(attrs " eff " loop-opt) "
+                     "(block entry ((a0 val) (a1 val) (a2 val) (a3 val) (a4 val) (a5 val) (a6 val) (a7 val) (a8 val) (a9 val)) "
+                     "(= (c b1) (l.eq (i 1) (i 0))) (br c b_mk b_hop)) "
+                     "(block b_mk () (= (z val) (h.const (i 7))) (= (cl val) (h.clo.new (sym lam2) a0 a1)) "
+                     "(= (r val) (call (sym sink) cl z)) (ret r)) "
+                     "(block b_hop () (= (r2 val) (call (sym fn_hop) a0 a1 a2 a3 a4 a5 a6 a7 a8 a9)) (ret r2))) "))
+         (f-hop (cat "(func fn_hop ((a0 val) (a1 val) (a2 val) (a3 val) (a4 val) (a5 val) (a6 val) (a7 val) (a8 val) (a9 val)) -> (val) "
+                     "(attrs " eff " loop-opt) "
+                     "(block entry ((a0 val) (a1 val) (a2 val) (a3 val) (a4 val) (a5 val) (a6 val) (a7 val) (a8 val) (a9 val)) "
+                     "(= (r val) (call (sym fn_sat) a0 a0 a1 a2 a3 a4 a5 a6 a7 a8)) (ret r))) "))
+         (f-good (cat "(func fn_good ((g0 val ((kind f64))) (g1 val ((kind f64)))) -> (val) (attrs " eff " loop-opt) "
+                      "(block entry ((g0 val ((kind f64))) (g1 val ((kind f64)))) (= (cl val) (h.clo.new (sym lam2) g0 g1)) "
+                      "(= (z val) (h.const (i 1))) (= (r val) (call (sym sink) cl z)) (ret r))) "))
+         (f-core (cat "(func sink ((f val) (x val)) -> (val) (attrs " eff " loop-opt) "
+                      "(block entry ((f val) (x val)) (= (r val) (call.clo f x)) (ret r))) "
+                      "(func lam2 ((x val)) -> (val) (attrs " eff ") "
+                      "(block entry ((x val)) (= (s val) (l.clo.self)) (= (c0 val) (l.load (type val) s (i 36))) "
+                      "(= (c1 val) (l.load (type val) s (i 44))) (ret c0))) "
+                      "(func c0_lam ((z val)) -> (val) (attrs " eff ") (block entry ((z val)) (ret z))) "
+                      "(func main ((g0 val ((kind f64))) (g1 val ((kind f64)))) -> (val) (attrs " eff " loop-opt) "
+                      "(block entry ((g0 val ((kind f64))) (g1 val ((kind f64)))) (= (st val) (h.const (sym __struct_s1))) "
+                      "(= (s1 val) (h.vec.new st g0)) (= (cl0 val) (h.clo.new (sym c0_lam))) "
+                      "(= (r1 val) (call (sym fn_sat) cl0 s1 s1 s1 s1 s1 s1 s1 s1 s1)) "
+                      "(= (r2 val) (call (sym fn_good) g0 g1)) (ret r2)))")))
+    (cat "(air-module module " (if sat-first (cat f-sat f-hop f-good f-core) (cat f-good f-sat f-hop f-core)) ")")))
+
+;; Direct AIR-H unit checks for entry-predecessor param guard and saturated cap-fm poisoning (both orders + unreachable).
+(def- check-cwclo-params-and-sat-air ((st str)) -> i64 (!io !exec)
+  (let* ((eff "(effects read write alloc move hp trap div noreturn)")
+         (ep-neg (run-cwclo-air st
+                   (cat "(air-module module "
+                        "(func sink ((f val) (x val ((kind f64))) (n val (fix))) -> (val) (attrs " eff " loop-opt) "
+                        "(block entry ((f val) (x val ((kind f64))) (n val (fix))) (= (r val) (call.clo f x n)) (ret r))) "
+                        "(func lp ((x val) (n val)) -> (val) (attrs " eff ") "
+                        "(block entry ((x val) (n val)) (= (u f64) (h.f64.unbox x)) (= (u2 f64) (l.fadd u u)) (= (nx val) (h.f64.box u2)) "
+                        "(= (z0 val) (h.const (i 0))) (= (c b1) (h.fx.gt n z0)) (br c (entry nx z0) (ex nx))) "
+                        "(block ex ((rv val)) (ret rv))) "
+                        "(func main ((x val ((kind f64))) (n val (fix))) -> (val) (attrs " eff " loop-opt) "
+                        "(block entry ((x val ((kind f64))) (n val (fix))) (= (c val) (h.clo.new (sym lp))) "
+                        "(= (r val) (call (sym sink) c x n)) (ret r))))")))
+         (ep-pos (run-cwclo-air st
+                   (cat "(air-module module "
+                        "(func sink ((f val) (x val ((kind f64)))) -> (val) (attrs " eff " loop-opt) "
+                        "(block entry ((f val) (x val ((kind f64)))) (= (r val) (call.clo f x)) (ret r))) "
+                        "(func lam ((x val)) -> (val) (attrs " eff ") "
+                        "(block entry ((x val)) (= (u f64) (h.f64.unbox x)) (= (nx val) (h.f64.box u)) (ret nx))) "
+                        "(func main ((x val ((kind f64)))) -> (val) (attrs " eff " loop-opt) "
+                        "(block entry ((x val ((kind f64)))) (= (c val) (h.clo.new (sym lam))) "
+                        "(= (r val) (call (sym sink) c x)) (ret r))))")))
+         (sat1 (run-cwclo-air st (cwclo-sat-ir t)))
+         (sat2 (run-cwclo-air st (cwclo-sat-ir nil)))
+         (unr (run-cwclo-air st
+                (cat "(air-module module "
+                     "(func fn_dead ((u0 val) (u1 val)) -> (val) (attrs " eff ") "
+                     "(block entry ((u0 val) (u1 val)) (= (cl val) (h.clo.new (sym lam2) u0 u1)) (ret cl))) "
+                     "(func sink ((f val) (x val)) -> (val) (attrs " eff " loop-opt) "
+                     "(block entry ((f val) (x val)) (= (r val) (call.clo f x)) (ret r))) "
+                     "(func lam2 ((x val)) -> (val) (attrs " eff ") "
+                     "(block entry ((x val)) (= (s val) (l.clo.self)) (= (c0 val) (l.load (type val) s (i 36))) "
+                     "(= (c1 val) (l.load (type val) s (i 44))) (ret c0))) "
+                     "(func main ((g0 val ((kind f64))) (g1 val ((kind f64)))) -> (val) (attrs " eff " loop-opt) "
+                     "(block entry ((g0 val ((kind f64))) (g1 val ((kind f64)))) (= (cl val) (h.clo.new (sym lam2) g0 g1)) "
+                     "(= (z val) (h.const (i 1))) (= (r val) (call (sym sink) cl z)) (ret r))))"))))
+    (fx+ (ck (and (car ep-neg) (s/contains (cdr ep-neg) "(func __ipa_cwclo_0 ((x val ((kind f64)))"))
+           "AIR-H cwclo: entry-pred self-loop keeps (x val) and passes verifier" (cdr ep-neg))
+         (fx+ (ck (and (car ep-pos) (s/contains (cdr ep-pos) "(func __ipa_cwclo_0 ((x f64))"))
+                "AIR-H cwclo: non-looping lambda still unboxes f64 param (x f64)" (cdr ep-pos))
+              (fx+ (ck (and (car sat1) (s/contains (cdr sat1) "(func __ipa_cwclo_0 ((sroa_cap0 val) (sroa_cap1 val)"))
+                     "AIR-H cwclo: saturated reachable fn poisons both capture slots (sat-first)" (cdr sat1))
+                   (fx+ (ck (and (car sat2) (s/contains (cdr sat2) "(func __ipa_cwclo_0 ((sroa_cap0 val) (sroa_cap1 val)"))
+                          "AIR-H cwclo: saturated reachable fn poisons both capture slots (good-first)" (cdr sat2))
+                        (ck (and (car unr) (s/contains (cdr unr) "(func __ipa_cwclo_0 ((sroa_cap0 val ((kind f64))) (sroa_cap1 val ((kind f64)))"))
+                          "AIR-H cwclo: unreachable dead fn does not poison reachable capture facts" (cdr unr))))))))
+
+;; End-to-end and direct AIR-H soundness gate for closed-world closure devirtualization (`xa-air-cwclo-*`).
+(def- check-cwclo-soundness ((alien str) (comp str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((src-p (join-path dir "cwclo_e2e.aln"))
+         (b0 (join-path dir "cw_o0")) (b1 (join-path dir "cw_o1"))
+         (b2 (join-path dir "cw_o2")) (ba (join-path dir "cw_a64"))
+         (_ (write-file src-p (cwclo-e2e-src)))
+         (c0 (sh/exec-cmd (list alien "--compiler" comp "--file" src-p "-O0" "--bin" b0) ""))
+         (c1 (sh/exec-cmd (list alien "--compiler" comp "--file" src-p "-O1" "--bin" b1) ""))
+         (c2 (sh/exec-cmd (list alien "--compiler" comp "--file" src-p "-O2" "--verify-ir" "--bin" b2) ""))
+         (exp "(t t 3.75 99.5 3.5)")
+         (r0 (if (fx= (at c0 0) 0) (run-bin (list b0 "--call" "main")) (cons nil (cat (at c0 1) (at c0 2)))))
+         (r1 (if (fx= (at c1 0) 0) (run-bin (list b1 "--call" "main")) (cons nil (cat (at c1 1) (at c1 2)))))
+         (r2 (if (fx= (at c2 0) 0) (run-bin (list b2 "--call" "main")) (cons nil (cat (at c2 1) (at c2 2)))))
+         (fa (let ((qa (sh/which "qemu-aarch64")))
+               (if (or (null qa) (fx= (len qa) 0))
+                 (progn (print "[SKIP] cwclo e2e AArch64: qemu-aarch64 not found") 0)
+                 (let* ((ca (sh/exec-cmd (list alien "--compiler" comp "--target" "aarch64-linux" "--file" src-p "-O2" "--bin" ba) ""))
+                        (ra (if (fx= (at ca 0) 0) (run-bin (list qa ba "--call" "main")) (cons nil (cat (at ca 1) (at ca 2))))))
+                   (ck (and (car ra) (s/contains (cdr ra) exp)) "cwclo e2e AArch64 -O2 eq-escape/catch-return parity" (cdr ra))))))
+         (st (env-or "SELFTEST_COMPILER" "build/alien-compiler-selftest"))
+         (fst (if (not (sh/exec-p st))
+                (progn (print (cat "[SKIP] cwclo AIR-H unit checks: " (cat st " not found"))) 0)
+                (fx+ (check-cwclo-fresh-air st) (check-cwclo-params-and-sat-air st)))))
+    (fx+ (ck (and (car r0) (s/contains (cdr r0) exp)) "cwclo e2e x86-64 -O0 eq-escape/catch-return parity" (cdr r0))
+         (fx+ (ck (and (car r1) (s/contains (cdr r1) exp)) "cwclo e2e x86-64 -O1 eq-escape/catch-return parity" (cdr r1))
+              (fx+ (ck (and (car r2) (s/contains (cdr r2) exp)) "cwclo e2e x86-64 -O2 --verify-ir eq-escape/catch-return parity" (cdr r2))
+                   (fx+ fa fst))))))
+
 ;; CLI entrypoint.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((args (cli-args))
@@ -392,7 +588,8 @@
     (let* ((r1 (check-x64 alien comp irv dir full-p pure-p))
            (f2 (check-other alien comp ev dir full-p pure-p (cdr r1)))
            (f3 (check-r1-sole-handler))
-           (fails (fx+ (fx+ (car r1) f2) f3)))
+           (f4 (check-cwclo-soundness alien comp dir))
+           (fails (fx+ (fx+ (car r1) f2) (fx+ f3 f4))))
       (if own (sh/rm-rf dir) nil)
       (if (fx= fails 0)
         (progn (print "[OK] o2_air_rel_bce_uiv_test: ALL PASSED") 0)
