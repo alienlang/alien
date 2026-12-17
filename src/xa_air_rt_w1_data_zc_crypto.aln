@@ -8,29 +8,59 @@
 ;;;   (xa-air-rt-w1d-aead-apple-stubs)   -> Apple arm64 AEAD HW leaf stubs + portable non-baseline stubs
 ;;; ============================================================================
 
-;; Build an Alien-S condition expression testing whether C env var `dlbl` equals single ASCII char `ch`.
-(def- xa-air-rt-w1d-zc-env-ch (pv ch)
-  (list 'and (list '!= pv 0) (list '== (list 'zext 'i64 (list 'load 'i8 (list 'i64->ptr pv) 0)) ch)
-    (list '== (list 'zext 'i64 (list 'load 'i8 (list 'i64->ptr pv) 1)) 0)))
-
-;; Build an Alien-S `getenv` pointer expression for data label `dlbl` (string payload at +14).
-(def- xa-air-rt-w1d-zc-getenv (dlbl)
-  (list 'call-ext-raw "getenv" 0 (list '+ (list 'val->i64 (list 'data dlbl)) 14)))
-
 ;; Lazy thread-safe no-TC hardware capability probes for AEAD (`rt_w1d_aead_hw_flags`) and SHA (`rt_w1d_sha256_hw_flag`).
 (def- xa-air-rt-w1d-zc-hw-probes ()
-  (let* ((env-no-aead (xa-air-rt-w1d-zc-getenv "rt_d_aead_no_hw"))
-         (env-no-sha (xa-air-rt-w1d-zc-getenv "rt_d_pal_no_sha_ni"))
-         (env-a64-s2 (xa-air-rt-w1d-zc-getenv "rt_d_a64_sha2"))
-         (sha-off-binds (list (list 'p_ns 'i64 env-no-sha) (list 'p_s2 'i64 env-a64-s2)
-                              (list 'off1 'i64 (list 'if (xa-air-rt-w1d-zc-env-ch 'p_ns 49) 1 0))
-                              (list 'off2 'i64 (list 'if (xa-air-rt-w1d-zc-env-ch 'p_s2 48) 1 0)))))
-    (xa-air-rt-tmpl-p
-      "((routine \"rt_w1d_aead_hw_flags\" () -> (i64) (attrs noguard no-tc) (let* ((p ptr (i64->ptr (val->i64 (data \"rt_d_aead_hw_flags\")))) (f i64 (load-acq i64 p 0))) (if (!= f 0) (ret f)) (let ((v i64 1)) (impl (wasm32 (set! v 1)) (windows (set! v 1)) (x86-64-none (set! v (call \"rt_aead_hw_probe\" 0))) (freestanding (set! v 1)) (static (set! v (call \"rt_aead_hw_probe\" 0))) (apple (let ((p_no i64 $ea)) (if $c49 (set! v 1) (set! v (if (== (arch-id) 1) 67 1))))) (aarch64 (let ((envp i64 (load i64 (i64->ptr (sym-addr \"rt_cli_envp\")) 0))) (if (!= envp 0) (set! v (call \"rt_aead_hw_probe\" 0)) (let ((p_no i64 $ea)) (if $c49 (set! v 1) (let ((hw i64 (call-ext-raw \"getauxval\" 0 16))) (set! v (call \"rt_aead_hw_probe\" (or (shl hw 1) 1))))))))) (x86-64 (let ((envp i64 (load i64 (i64->ptr (sym-addr \"rt_cli_envp\")) 0))) (if (!= envp 0) (set! v (call \"rt_aead_hw_probe\" 0)) (let* ((p_no i64 $ea) (c0 i64 (if (!= p_no 0) (zext i64 (load i8 (i64->ptr p_no) 0)) 0)) (c1 i64 (if (and (>= c0 49) (<= c0 52)) (zext i64 (load i8 (i64->ptr p_no) 1)) 1))) (if (and (== c0 49) (== c1 0)) (set! v 1) (let ((hw i64 (call \"rt_aead_hw_probe\" 0))) (if (and (== c0 50) (== c1 0)) (set! v (and hw -217)) (if (and (== c0 51) (== c1 0)) (set! v (and hw -193)) (if (and (== c0 52) (== c1 0)) (set! v (and hw -129)) (set! v hw)))))))))) (portable (set! v (call \"rt_aead_hw_probe\" 0)))) (store-rel i64 p 0 v) (ret v)))) (routine \"rt_w1d_sha256_hw_flag\" () -> (i64) (attrs noguard no-tc) (impl (static (ret (load i64 (i64->ptr (sym-addr \"rt_has_sha_ni\")) 0))) (wasm32 (ret 0)) (windows (ret 0)) (freestanding (ret 0)) (apple (let ((pp ptr (i64->ptr (val->i64 (data \"rt_d_sha_hw_probed\")))) (sp ptr (i64->ptr (sym-addr \"rt_has_sha_ni\")))) (if (!= (load-acq i64 pp 0) 0) (ret (load-acq i64 sp 0))) (let* $ba (store-rel i64 sp 0 v) (store-rel i64 pp 0 1) (ret v)))) (aarch64 (let ((pp ptr (i64->ptr (val->i64 (data \"rt_d_sha_hw_probed\")))) (sp ptr (i64->ptr (sym-addr \"rt_has_sha_ni\")))) (if (!= (load-acq i64 pp 0) 0) (ret (load-acq i64 sp 0))) (let ((envp i64 (load i64 (i64->ptr (sym-addr \"rt_cli_envp\")) 0))) (if (!= envp 0) (let ((cur i64 (load-acq i64 sp 0))) (store-rel i64 pp 0 1) (ret cur))) (let* $b6 (if (and (== off1 0) (== off2 0)) (let ((hw i64 (call-ext-raw \"getauxval\" 0 16))) (if (!= (and hw 64) 0) (set! v (if (!= (and hw 32) 0) 1 2))))) (store-rel i64 sp 0 v) (store-rel i64 pp 0 1) (ret v))))) (portable (ret (load-acq i64 (i64->ptr (sym-addr \"rt_has_sha_ni\")) 0))))))"
-      "$ea $c49 $ba $b6"
-      (list env-no-aead (xa-air-rt-w1d-zc-env-ch 'p_no 49)
-            (xa-append-fast sha-off-binds (xa-std-parse-lisp "(v i64 (if (or (!= off1 0) (!= off2 0)) 0 1))"))
-            (xa-append-fast sha-off-binds (xa-std-parse-lisp "(v i64 0)"))))))
+  '(
+    (parse-s "rt_w1d_aead_hw_flags" () (i64) (attrs noguard no-tc)
+      "(routine \"rt_w1d_aead_hw_flags\" () -> (i64) (attrs noguard no-tc) (let*
+      ((p ptr (i64->ptr (val->i64 (data \"rt_d_aead_hw_flags\")))) (f i64 (load-acq i64 p 0))) (if (!= f 0) (ret f))
+      (let ((v i64 1)) (impl (wasm32 (set! v 1)) (windows (set! v 1))
+      (x86-64-none (set! v (call \"rt_aead_hw_probe\" 0))) (freestanding (set! v 1))
+      (static (set! v (call \"rt_aead_hw_probe\" 0))) (apple (let
+      ((p_no i64 (call-ext-raw \"getenv\" 0 (+ (val->i64 (data \"rt_d_aead_no_hw\")) 14)))) (if
+      (and (!= p_no 0) (== (zext i64 (load i8 (i64->ptr p_no) 0)) 49) (== (zext i64 (load i8 (i64->ptr p_no) 1)) 0))
+      (set! v 1) (set! v (if (== (arch-id) 1) 67 1))))) (aarch64 (let
+      ((envp i64 (load i64 (i64->ptr (sym-addr \"rt_cli_envp\")) 0))) (if (!= envp 0)
+      (set! v (call \"rt_aead_hw_probe\" 0)) (let
+      ((p_no i64 (call-ext-raw \"getenv\" 0 (+ (val->i64 (data \"rt_d_aead_no_hw\")) 14)))) (if
+      (and (!= p_no 0) (== (zext i64 (load i8 (i64->ptr p_no) 0)) 49) (== (zext i64 (load i8 (i64->ptr p_no) 1)) 0))
+      (set! v 1)
+      (let ((hw i64 (call-ext-raw \"getauxval\" 0 16))) (set! v (call \"rt_aead_hw_probe\" (or (shl hw 1) 1)))))))))
+      (x86-64 (let ((envp i64 (load i64 (i64->ptr (sym-addr \"rt_cli_envp\")) 0))) (if (!= envp 0)
+      (set! v (call \"rt_aead_hw_probe\" 0)) (let*
+      ((p_no i64 (call-ext-raw \"getenv\" 0 (+ (val->i64 (data \"rt_d_aead_no_hw\")) 14)))
+      (c0 i64 (if (!= p_no 0) (zext i64 (load i8 (i64->ptr p_no) 0)) 0))
+      (c1 i64 (if (and (>= c0 49) (<= c0 52)) (zext i64 (load i8 (i64->ptr p_no) 1)) 1))) (if (and (== c0 49) (== c1 0))
+      (set! v 1) (let ((hw i64 (call \"rt_aead_hw_probe\" 0))) (if (and (== c0 50) (== c1 0)) (set! v (and hw -217))
+      (if (and (== c0 51) (== c1 0)) (set! v (and hw -193))
+      (if (and (== c0 52) (== c1 0)) (set! v (and hw -129)) (set! v hw))))))))))
+      (portable (set! v (call \"rt_aead_hw_probe\" 0)))) (store-rel i64 p 0 v) (ret v))))")
+    (parse-s "rt_w1d_sha256_hw_flag" () (i64) (attrs noguard no-tc)
+      "(routine \"rt_w1d_sha256_hw_flag\" () -> (i64) (attrs noguard no-tc) (impl
+      (static (ret (load i64 (i64->ptr (sym-addr \"rt_has_sha_ni\")) 0))) (wasm32 (ret 0)) (windows (ret 0))
+      (freestanding (ret 0)) (apple (let
+      ((pp ptr (i64->ptr (val->i64 (data \"rt_d_sha_hw_probed\")))) (sp ptr (i64->ptr (sym-addr \"rt_has_sha_ni\"))))
+      (if (!= (load-acq i64 pp 0) 0) (ret (load-acq i64 sp 0))) (let*
+      ((p_ns i64 (call-ext-raw \"getenv\" 0 (+ (val->i64 (data \"rt_d_pal_no_sha_ni\")) 14)))
+      (p_s2 i64 (call-ext-raw \"getenv\" 0 (+ (val->i64 (data \"rt_d_a64_sha2\")) 14))) (off1 i64 (if
+      (and (!= p_ns 0) (== (zext i64 (load i8 (i64->ptr p_ns) 0)) 49) (== (zext i64 (load i8 (i64->ptr p_ns) 1)) 0)) 1
+      0)) (off2 i64 (if
+      (and (!= p_s2 0) (== (zext i64 (load i8 (i64->ptr p_s2) 0)) 48) (== (zext i64 (load i8 (i64->ptr p_s2) 1)) 0)) 1
+      0)) (v i64 (if (or (!= off1 0) (!= off2 0)) 0 1))) (store-rel i64 sp 0 v) (store-rel i64 pp 0 1) (ret v))))
+      (aarch64 (let
+      ((pp ptr (i64->ptr (val->i64 (data \"rt_d_sha_hw_probed\")))) (sp ptr (i64->ptr (sym-addr \"rt_has_sha_ni\"))))
+      (if (!= (load-acq i64 pp 0) 0) (ret (load-acq i64 sp 0))) (let
+      ((envp i64 (load i64 (i64->ptr (sym-addr \"rt_cli_envp\")) 0)))
+      (if (!= envp 0) (let ((cur i64 (load-acq i64 sp 0))) (store-rel i64 pp 0 1) (ret cur))) (let*
+      ((p_ns i64 (call-ext-raw \"getenv\" 0 (+ (val->i64 (data \"rt_d_pal_no_sha_ni\")) 14)))
+      (p_s2 i64 (call-ext-raw \"getenv\" 0 (+ (val->i64 (data \"rt_d_a64_sha2\")) 14))) (off1 i64 (if
+      (and (!= p_ns 0) (== (zext i64 (load i8 (i64->ptr p_ns) 0)) 49) (== (zext i64 (load i8 (i64->ptr p_ns) 1)) 0)) 1
+      0)) (off2 i64 (if
+      (and (!= p_s2 0) (== (zext i64 (load i8 (i64->ptr p_s2) 0)) 48) (== (zext i64 (load i8 (i64->ptr p_s2) 1)) 0)) 1
+      0)) (v i64 0)) (if (and (== off1 0) (== off2 0))
+      (let ((hw i64 (call-ext-raw \"getauxval\" 0 16))) (if (!= (and hw 64) 0) (set! v (if (!= (and hw 32) 0) 1 2)))))
+      (store-rel i64 sp 0 v) (store-rel i64 pp 0 1) (ret v)))))
+      (portable (ret (load-acq i64 (i64->ptr (sym-addr \"rt_has_sha_ni\")) 0)))))")))
 
 ;; Apple arm64 AEAD HW leaf stubs: mandatory ARMv8.0-Crypto AES/PMULL/NEON leaves use `a64-aead-hw` replacement.
 (def xa-air-rt-w1d-aead-apple-stubs () (xa-air-rt-w1d-aead-stubs-for 'apple))

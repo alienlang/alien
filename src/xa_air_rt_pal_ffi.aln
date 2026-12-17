@@ -1594,70 +1594,32 @@
       (ret))
 
     ;; Allocate one zero-initialized slot of size class ceil_pow2(max(16, n)) for 1 <= n <= 1024; returns 0 on OOM.
-    (routine "rt_ffi_slab_alloc" ((n i64)) -> (i64)
-      (attrs noguard)
-      (let* ((c i64 0) (csz i64 16) (st i64 (call "rt_ffi_slab_state"))
-             (heads i64 (+ st 8)) (empties i64 (+ st 64)) (lp ptr (i64->ptr st)))
-        (while (< csz n) (set! csz (shl csz 1)) (set! c (+ c 1)))
-        (let ((coff i64 (shl c 3)) (sh i64 (+ c 4)) (res i64 0) (need_z i64 0))
-          (call-void "rt_ffi_slab_lock_acq" st)
-          (let ((slab i64 (load i64 (i64->ptr (+ heads coff)) 0)))
-            (if (== slab 0)
-              (let ((es i64 (load i64 (i64->ptr (+ empties coff)) 0)))
-                (if (!= es 0)
-                  (progn
-                    (store i64 (i64->ptr (+ empties coff)) 0 0)
-                    (store i64 (i64->ptr (+ es 32)) 0 0)
-                    (store i64 (i64->ptr (+ es 40)) 0 0)
-                    (store i64 (i64->ptr (+ es 56)) 0 1)
-                    (store i64 (i64->ptr (+ heads coff)) 0 es)
-                    (set! slab es)))))
-            (if (!= slab 0)
-              (let* ((sp ptr (i64->ptr slab)) (fh i64 (load i64 sp 24)) (bo i64 (load i64 sp 48)))
-                (if (!= fh 0)
-                  (progn
-                    (set! res fh) (set! need_z 1)
-                    (set! fh (load i64 (i64->ptr fh) 0))
-                    (store i64 sp 24 fh))
-                  (progn
-                    (set! res (+ slab bo))
-                    (set! bo (+ bo csz))
-                    (store i64 sp 48 bo)))
-                (let* ((idx i64 (shr (- (- res slab) 96) sh))
-                       (bptr ptr (i64->ptr (+ slab 64 (shl (shr idx 6) 3))))
-                       (bit i64 (shl 1 (and idx 63))))
-                  (store i64 bptr 0 (or (load i64 bptr 0) bit)))
-                (store i64 sp 16 (+ (load i64 sp 16) 1))
-                (if (and (== fh 0) (> (+ bo csz) 4096))
-                  (let ((nx i64 (load i64 sp 40)))
-                    (store i64 (i64->ptr (+ heads coff)) 0 nx)
-                    (if (!= nx 0) (store i64 (i64->ptr (+ nx 32)) 0 0))
-                    (store i64 sp 32 0) (store i64 sp 40 0) (store i64 sp 56 0))))))
-          (store-rel i64 lp 0 0)
-          (if (!= res 0)
-            (progn
-              (if (!= need_z 0)
-                (let ((i i64 0))
-                  (while (< i csz) (store i64 (i64->ptr (+ res i)) 0 0) (set! i (+ i 8)))))
-              (ret res)))
-          ;; Slow path: allocate a fresh 4 KiB OS page outside the spinlock and claim slot 0 at slab+96.
-          (let ((ns i64 (call "rt_pal_mmap_anon" 4096)))
-            (if (or (<= ns 0) (u> ns -4096)) (ret 0))
-            (let ((nsp ptr (i64->ptr ns)) (bo1 i64 (+ 96 csz)))
-              (store i64 nsp 0 5063812098665367113) (store i64 nsp 8 c)
-              (store i64 nsp 16 1) (store i64 nsp 24 0)
-              (store i64 nsp 32 0) (store i64 nsp 40 0) (store i64 nsp 48 bo1)
-              (store i64 nsp 64 1)
-              (if (<= (+ bo1 csz) 4096)
-                (progn
-                  (call-void "rt_ffi_slab_lock_acq" st)
-                  (let ((oh i64 (load i64 (i64->ptr (+ heads coff)) 0)))
-                    (store i64 nsp 40 oh) (store i64 nsp 56 1)
-                    (if (!= oh 0) (store i64 (i64->ptr (+ oh 32)) 0 ns))
-                    (store i64 (i64->ptr (+ heads coff)) 0 ns))
-                  (store-rel i64 lp 0 0))
-                (store i64 nsp 56 0))
-              (ret (+ ns 96)))))))
+    (parse-s "rt_ffi_slab_alloc" ((n i64)) (i64) (attrs noguard)
+      "(routine \"rt_ffi_slab_alloc\" ((n i64)) -> (i64) (attrs noguard) (let* ((c i64 0) (csz i64 16)
+      (st i64 (call \"rt_ffi_slab_state\")) (heads i64 (+ st 8)) (empties i64 (+ st 64)) (lp ptr (i64->ptr st)))
+      (while (< csz n) (set! csz (shl csz 1)) (set! c (+ c 1))) (let
+      ((coff i64 (shl c 3)) (sh i64 (+ c 4)) (res i64 0) (need_z i64 0)) (call-void \"rt_ffi_slab_lock_acq\" st)
+      (let ((slab i64 (load i64 (i64->ptr (+ heads coff)) 0))) (if (== slab 0) (let
+      ((es i64 (load i64 (i64->ptr (+ empties coff)) 0))) (if (!= es 0) (progn
+      (store i64 (i64->ptr (+ empties coff)) 0 0) (store i64 (i64->ptr (+ es 32)) 0 0)
+      (store i64 (i64->ptr (+ es 40)) 0 0) (store i64 (i64->ptr (+ es 56)) 0 1)
+      (store i64 (i64->ptr (+ heads coff)) 0 es) (set! slab es))))) (if (!= slab 0) (let*
+      ((sp ptr (i64->ptr slab)) (fh i64 (load i64 sp 24)) (bo i64 (load i64 sp 48))) (if (!= fh 0)
+      (progn (set! res fh) (set! need_z 1) (set! fh (load i64 (i64->ptr fh) 0)) (store i64 sp 24 fh))
+      (progn (set! res (+ slab bo)) (set! bo (+ bo csz)) (store i64 sp 48 bo))) (let*
+      ((idx i64 (shr (- (- res slab) 96) sh)) (bptr ptr (i64->ptr (+ slab 64 (shl (shr idx 6) 3))))
+      (bit i64 (shl 1 (and idx 63)))) (store i64 bptr 0 (or (load i64 bptr 0) bit)))
+      (store i64 sp 16 (+ (load i64 sp 16) 1)) (if (and (== fh 0) (> (+ bo csz) 4096)) (let ((nx i64 (load i64 sp 40)))
+      (store i64 (i64->ptr (+ heads coff)) 0 nx) (if (!= nx 0) (store i64 (i64->ptr (+ nx 32)) 0 0)) (store i64 sp 32 0)
+      (store i64 sp 40 0) (store i64 sp 56 0)))))) (store-rel i64 lp 0 0) (if (!= res 0) (progn
+      (if (!= need_z 0) (let ((i i64 0)) (while (< i csz) (store i64 (i64->ptr (+ res i)) 0 0) (set! i (+ i 8)))))
+      (ret res))) (let ((ns i64 (call \"rt_pal_mmap_anon\" 4096))) (if (or (<= ns 0) (u> ns -4096)) (ret 0))
+      (let ((nsp ptr (i64->ptr ns)) (bo1 i64 (+ 96 csz))) (store i64 nsp 0 5063812098665367113) (store i64 nsp 8 c)
+      (store i64 nsp 16 1) (store i64 nsp 24 0) (store i64 nsp 32 0) (store i64 nsp 40 0) (store i64 nsp 48 bo1)
+      (store i64 nsp 64 1) (if (<= (+ bo1 csz) 4096) (progn (call-void \"rt_ffi_slab_lock_acq\" st) (let
+      ((oh i64 (load i64 (i64->ptr (+ heads coff)) 0))) (store i64 nsp 40 oh) (store i64 nsp 56 1)
+      (if (!= oh 0) (store i64 (i64->ptr (+ oh 32)) 0 ns)) (store i64 (i64->ptr (+ heads coff)) 0 ns))
+      (store-rel i64 lp 0 0)) (store i64 nsp 56 0)) (ret (+ ns 96)))))))")
 
     ;; No-op fallback for `rt_ffi_slab_free` when `rt_ffi_alloc_buf` is shaken out (non-page-aligned free traps OOB).
     (routine "rt_ffi_slab_free_none" ((p i64) (n i64)) -> (i64)
@@ -1666,43 +1628,27 @@
 
     ;; Free a sub-page slab slot `p` of requested size `n` (1 <= n <= 1024); returns 1 on success, 0 on invalid or
     ;; double free of a still-mapped (live or cached empty) slab. Freeing an already-unmapped pointer is caller UB.
-    (routine "rt_ffi_slab_free" ((p i64) (n i64)) -> (i64)
-      (attrs noguard)
-      (let* ((c i64 0) (csz i64 16) (slab i64 (and p -4096)) (off i64 (- p slab)))
-        (while (< csz n) (set! csz (shl csz 1)) (set! c (+ c 1)))
-        (if (or (< off 96) (!= (and (- off 96) (- csz 1)) 0) (> (+ off csz) 4096)) (ret 0))
-        (let* ((coff i64 (shl c 3)) (sh i64 (+ c 4)) (idx i64 (shr (- off 96) sh))
-               (bptr ptr (i64->ptr (+ slab 64 (shl (shr idx 6) 3)))) (bit i64 (shl 1 (and idx 63)))
-               (st i64 (call "rt_ffi_slab_state")) (heads i64 (+ st 8)) (empties i64 (+ st 64))
-               (lp ptr (i64->ptr st)) (sp ptr (i64->ptr slab)) (to_unmap i64 0) (ok i64 0))
-          (call-void "rt_ffi_slab_lock_acq" st)
-          (let ((live i64 (load i64 sp 16)) (bw i64 (load i64 bptr 0)))
-            (if (and (== (load i64 sp 0) 5063812098665367113) (== (load i64 sp 8) c) (> live 0) (!= (and bw bit) 0))
-              (progn
-                (set! ok 1)
-                (store i64 bptr 0 (xor bw bit))
-                (store i64 (i64->ptr p) 0 (load i64 sp 24))
-                (store i64 sp 24 p)
-                (set! live (- live 1))
-                (store i64 sp 16 live)
-                (if (== live 0)
-                  (progn
-                    (if (!= (load i64 sp 56) 0)
-                      (let ((pv i64 (load i64 sp 32)) (nx i64 (load i64 sp 40)))
-                        (if (!= pv 0) (store i64 (i64->ptr (+ pv 40)) 0 nx) (store i64 (i64->ptr (+ heads coff)) 0 nx))
-                        (if (!= nx 0) (store i64 (i64->ptr (+ nx 32)) 0 pv))
-                        (store i64 sp 32 0) (store i64 sp 40 0) (store i64 sp 56 0)))
-                    (if (== (load i64 (i64->ptr (+ empties coff)) 0) 0)
-                      (store i64 (i64->ptr (+ empties coff)) 0 slab)
-                      (progn (store i64 sp 0 0) (set! to_unmap slab))))
-                  (if (== (load i64 sp 56) 0)
-                    (let ((oh i64 (load i64 (i64->ptr (+ heads coff)) 0)))
-                      (store i64 sp 32 0) (store i64 sp 40 oh) (store i64 sp 56 1)
-                      (if (!= oh 0) (store i64 (i64->ptr (+ oh 32)) 0 slab))
-                      (store i64 (i64->ptr (+ heads coff)) 0 slab)))))))
-          (store-rel i64 lp 0 0)
-          (if (!= to_unmap 0) (call-void "rt_pal_munmap_raw" to_unmap 4096))
-          (ret ok))))
+    (parse-s "rt_ffi_slab_free" ((p i64) (n i64)) (i64) (attrs noguard)
+      "(routine \"rt_ffi_slab_free\" ((p i64) (n i64)) -> (i64) (attrs noguard) (let*
+      ((c i64 0) (csz i64 16) (slab i64 (and p -4096)) (off i64 (- p slab)))
+      (while (< csz n) (set! csz (shl csz 1)) (set! c (+ c 1)))
+      (if (or (< off 96) (!= (and (- off 96) (- csz 1)) 0) (> (+ off csz) 4096)) (ret 0)) (let*
+      ((coff i64 (shl c 3)) (sh i64 (+ c 4)) (idx i64 (shr (- off 96) sh))
+      (bptr ptr (i64->ptr (+ slab 64 (shl (shr idx 6) 3)))) (bit i64 (shl 1 (and idx 63)))
+      (st i64 (call \"rt_ffi_slab_state\")) (heads i64 (+ st 8)) (empties i64 (+ st 64)) (lp ptr (i64->ptr st))
+      (sp ptr (i64->ptr slab)) (to_unmap i64 0) (ok i64 0)) (call-void \"rt_ffi_slab_lock_acq\" st) (let
+      ((live i64 (load i64 sp 16)) (bw i64 (load i64 bptr 0))) (if
+      (and (== (load i64 sp 0) 5063812098665367113) (== (load i64 sp 8) c) (> live 0) (!= (and bw bit) 0))
+      (progn (set! ok 1) (store i64 bptr 0 (xor bw bit)) (store i64 (i64->ptr p) 0 (load i64 sp 24)) (store i64 sp 24 p)
+      (set! live (- live 1)) (store i64 sp 16 live) (if (== live 0) (progn (if (!= (load i64 sp 56) 0) (let
+      ((pv i64 (load i64 sp 32)) (nx i64 (load i64 sp 40)))
+      (if (!= pv 0) (store i64 (i64->ptr (+ pv 40)) 0 nx) (store i64 (i64->ptr (+ heads coff)) 0 nx))
+      (if (!= nx 0) (store i64 (i64->ptr (+ nx 32)) 0 pv)) (store i64 sp 32 0) (store i64 sp 40 0) (store i64 sp 56 0)))
+      (if (== (load i64 (i64->ptr (+ empties coff)) 0) 0) (store i64 (i64->ptr (+ empties coff)) 0 slab)
+      (progn (store i64 sp 0 0) (set! to_unmap slab)))) (if (== (load i64 sp 56) 0) (let
+      ((oh i64 (load i64 (i64->ptr (+ heads coff)) 0))) (store i64 sp 32 0) (store i64 sp 40 oh) (store i64 sp 56 1)
+      (if (!= oh 0) (store i64 (i64->ptr (+ oh 32)) 0 slab)) (store i64 (i64->ptr (+ heads coff)) 0 slab)))))))
+      (store-rel i64 lp 0 0) (if (!= to_unmap 0) (call-void \"rt_pal_munmap_raw\" to_unmap 4096)) (ret ok))))")
 
     ;; Drain and unmap all cached empty sub-page slabs on `--lib` shutdown (zero leaked pages).
     (routine "rt_ffi_slab_shutdown" () -> ()
@@ -1741,9 +1687,19 @@
     (xa-append-fast (xa-air-rt-pal-ffi-strings-and-cleanup))
     (xa-append-fast (xa-air-rt-pal-ffi-scalars))))
 
+;; Unwrap `(parse-s ...)` entries into raw routine forms for eager FFI expansion.
+(def- xa-air-rt-pal-ffi-unparse (xs acc)
+  (if (null xs)
+    (reverse acc)
+    (let ((it (car xs)))
+      (xa-air-rt-pal-ffi-unparse (cdr xs)
+        (cons (if (and (pairp it) (eq (car it) 'parse-s)) (xa-air-rt-parse-s-eval it) it) acc)))))
+
 ;; Public export assembling all FFI routines (eagerly expanded).
 (def xa-air-rt-pal-ffi-routines ()
-  (xa-air-rt-w1n-expand-list (xa-air-rt-pal-ffi-expand (xa-air-rt-pal-ffi-raw-unexp)) nil (xa-air-rt-w1n-stmpl) nil))
+  (xa-air-rt-w1n-expand-list
+    (xa-air-rt-pal-ffi-expand (xa-air-rt-pal-ffi-unparse (xa-air-rt-pal-ffi-raw-unexp) nil))
+    nil (xa-air-rt-w1n-stmpl) nil))
 
 ;; Lazy FFI routines deferring both pal-ffi-expand and $x* expansion until actually reachable.
 (def xa-air-rt-pal-ffi-routines-lazy ()
@@ -1810,69 +1766,30 @@
 ;; Emit the gated JSON scan-copy entry and its cold checked BigInt path.
 (def- xa-air-rt-pal-ffi-json-entry ()
   '(
-    (routine "rt_ffi_scan_copy_json_str"
-      ((dpv val) (dov val) (dcv val) (spv val) (sov val) (sev val))
-      val
-      __SB__
-      ($x9
-        (wd (val->i64 dpv) wo (val->i64 dov) wc (val->i64 dcv) ws (val->i64 spv) wl (val->i64 sov) we (val->i64 sev))
-        ($x16
-          (or
-            (!= (and (or (or (or wd wo) wc) (or (or ws wl) we)) 7) 0)
-            (< (or (or (- wd 8) wd) (or (- ws 8) ws)) 0)
-            (u> wo wc)
-            (u>= (or wc we) 2147483648)
-            (u> wl we))
-          "rt_ffi_scan_copy_json_str_slow"
-          dpv
-          dov
-          dcv
-          spv
-          sov
-          sev)
-        ($x14 (== wl we) (fix-word -16))
-        (let*
-          ((s_cur i64 (shr (+ ws wl) 3)) (sp ptr (i64->ptr s_cur)))
-          ($x14 (!= ($x5 sp 0) 34) (fix-word -16))
-          ($x9
-            (d (shr (+ wd wo) 3) room (shr (- wc wo) 3))
-            (impl
-              (x86-64
-                (if (>= (- we wl) 136)
-                  (let*
-                    ((w (vec i8 16) (vload (vec i8 16) sp 1))
-                      (v32 (vec i8 16) (vbcast (vec i8 16) 32))
-                      (q (vec i8 16) (vbcast (vec i8 16) 34))
-                      (b (vec i8 16) (vbcast (vec i8 16) 92))
-                      (hit i64 (vmask (vor (vgt v32 w) (vor (veq w q) (veq w b))))))
-                    ($x13 hit
-                      ($x9 (s (shr ws 3) start (+ (shr wl 3) 1))
-                        (tailcall "rt_ffi_scan_copy_json_str_long" d room s start (shr we 3) (+ start 16))))
-                    ($x9 (n (ctz hit))
-                      ($x14 (!= ($x5 sp (+ n 1)) 34) (fix-word -8))
-                      ($x14 (u> n room) (fix-word -32))
-                      (if (> n 0)
-                        (let
-                        ((dp ptr (i64->ptr d)) (p ptr (ptr+ sp 1)))
-                        (if (== n 1)
-                        (store i8 dp 0 (load i8 p 0))
-                        (if (< n 4)
-                        (let
-                        ((a i16 (load i16 p 0)) (z i16 (load i16 p (- n 2))))
-                        (store i16 dp 0 a)
-                        (store i16 dp (- n 2) z))
-                        (if (< n 8)
-                        (let
-                        ((a i32 (load i32 p 0)) (z i32 (load i32 p (- n 4))))
-                        (store i32 dp 0 a)
-                        (store i32 dp (- n 4) z))
-                        ($x9 (a (load i64 p 0) z (load i64 p (- n 8))) ($x3 dp 0 a (- n 8) z)))))))
-                      (ret (fix-word (+ wl (shl (+ n 2) 3)))))))
-                ($x9 (s (shr ws 3) start (+ (shr wl 3) 1))
-                  (tailcall "rt_ffi_scan_copy_json_str_long" d room s start (shr we 3) start)))
-              (portable
-                ($x9 (s (shr ws 3) start (+ (shr wl 3) 1))
-                  (tailcall "rt_ffi_scan_copy_json_str_long" d room s start (shr we 3) start))))))))
+    (parse-s "rt_ffi_scan_copy_json_str"
+      ((dpv val) (dov val) (dcv val) (spv val) (sov val) (sev val)) (val) (attrs noguard)
+      "(routine \"rt_ffi_scan_copy_json_str\" ((dpv val) (dov val) (dcv val) (spv val) (sov val) (sev val)) -> (val)
+      (attrs noguard) __SB__ ($x9
+      (wd (val->i64 dpv) wo (val->i64 dov) wc (val->i64 dcv) ws (val->i64 spv) wl (val->i64 sov) we (val->i64 sev))
+      ($x16 (or (!= (and (or (or (or wd wo) wc) (or (or ws wl) we)) 7) 0) (< (or (or (- wd 8) wd) (or (- ws 8) ws)) 0)
+      (u> wo wc) (u>= (or wc we) 2147483648) (u> wl we)) \"rt_ffi_scan_copy_json_str_slow\" dpv dov dcv spv sov sev)
+      ($x14 (== wl we) (fix-word -16)) (let* ((s_cur i64 (shr (+ ws wl) 3)) (sp ptr (i64->ptr s_cur)))
+      ($x14 (!= ($x5 sp 0) 34) (fix-word -16)) ($x9 (d (shr (+ wd wo) 3) room (shr (- wc wo) 3)) (impl (x86-64
+      (if (>= (- we wl) 136) (let* ((w (vec i8 16) (vload (vec i8 16) sp 1)) (v32 (vec i8 16) (vbcast (vec i8 16) 32))
+      (q (vec i8 16) (vbcast (vec i8 16) 34)) (b (vec i8 16) (vbcast (vec i8 16) 92))
+      (hit i64 (vmask (vor (vgt v32 w) (vor (veq w q) (veq w b)))))) ($x13 hit ($x9
+      (s (shr ws 3) start (+ (shr wl 3) 1))
+      (tailcall \"rt_ffi_scan_copy_json_str_long\" d room s start (shr we 3) (+ start 16)))) ($x9 (n (ctz hit))
+      ($x14 (!= ($x5 sp (+ n 1)) 34) (fix-word -8)) ($x14 (u> n room) (fix-word -32)) (if (> n 0) (let
+      ((dp ptr (i64->ptr d)) (p ptr (ptr+ sp 1))) (if (== n 1) (store i8 dp 0 (load i8 p 0)) (if (< n 4)
+      (let ((a i16 (load i16 p 0)) (z i16 (load i16 p (- n 2)))) (store i16 dp 0 a) (store i16 dp (- n 2) z))
+      (if (< n 8)
+      (let ((a i32 (load i32 p 0)) (z i32 (load i32 p (- n 4)))) (store i32 dp 0 a) (store i32 dp (- n 4) z))
+      ($x9 (a (load i64 p 0) z (load i64 p (- n 8))) ($x3 dp 0 a (- n 8) z)))))))
+      (ret (fix-word (+ wl (shl (+ n 2) 3))))))) ($x9 (s (shr ws 3) start (+ (shr wl 3) 1))
+      (tailcall \"rt_ffi_scan_copy_json_str_long\" d room s start (shr we 3) start))) (portable ($x9
+      (s (shr ws 3) start (+ (shr wl 3) 1))
+      (tailcall \"rt_ffi_scan_copy_json_str_long\" d room s start (shr we 3) start))))))))")
     (routine "rt_ffi_scan_copy_json_str_slow"
       ((dpv val) (dov val) (dcv val) (spv val) (sov val) (sev val))
       val
@@ -2230,65 +2147,23 @@
           ($x11 (> n 0) (call "rt_ffi_ptr_add_raw" a1 n) (call "rt_ffi_ptr_add_raw" a2 n))
           (if (== n 0) (ret (true)))
           (tailcall "rt_w1d_eq_bytes_val" a1 n a2 n))))
-    (routine "rt_ffi_memeq"
-      ((p1v val) (o1v val) (p2v val) (o2v val) (nv val))
-      val
-      __SB__
-      ($x9
-        (wp1 (val->i64 p1v) wo1 (val->i64 o1v) wp2 (val->i64 p2v) wo2 (val->i64 o2v) wn (val->i64 nv))
-        ($x16
-          (or
-            (!= (and (or (or wp1 wo1) (or wp2 (or wo2 wn))) 7) 0)
-            (<= wp1 0)
-            (<= wp2 0)
-            (<= wo1 (- 0 wp1))
-            (<= wo2 (- 0 wp2))
-            (u> wn 2147483648))
-          "rt_ffi_memeq_slow"
-          p1v
-          o1v
-          p2v
-          o2v
-          nv)
-        ($x9
-          (n (shr wn 3) a1 (+ (shr wp1 3) (sar wo1 3)) a2 (+ (shr wp2 3) (sar wo2 3)))
-          (if (== n 0) (ret (true)))
-          ($x14 (== n 4) (if (== ($x29 (i64->ptr a1) 0) ($x29 (i64->ptr a2) 0)) (true) (nil)))
-          ($x11 (u<= n 8)
-            ($x14 (u>= n 4)
-              (if
-                (and
-                  (== ($x29 (i64->ptr a1) 0) ($x29 (i64->ptr a2) 0))
-                  (== ($x29 (i64->ptr a1) (- n 4)) ($x29 (i64->ptr a2) (- n 4))))
-                (true)
-                (nil)))
-            ($x14 (u>= n 2)
-              (if
-                (and
-                  (== (zext i64 (load i16 (i64->ptr a1) 0)) (zext i64 (load i16 (i64->ptr a2) 0)))
-                  (== (zext i64 (load i16 (i64->ptr a1) (- n 2))) (zext i64 (load i16 (i64->ptr a2) (- n 2)))))
-                (true)
-                (nil)))
-            (ret (if (== ($x5 (i64->ptr a1) 0) ($x5 (i64->ptr a2) 0)) (true) (nil))))
-          (if (u<= n 32)
-            (let
-              ((p1 ptr (i64->ptr a1)) (p2 ptr (i64->ptr a2)))
-              (if (u<= n 16)
-                (ret
-                  ($x13
-                    (or (xor (load i64 p1 0) (load i64 p2 0)) (xor (load i64 p1 (- n 8)) (load i64 p2 (- n 8))))
-                    (true)
-                    (nil)))
-                (ret
-                  ($x13
-                    (or
-                      (or (xor (load i64 p1 0) (load i64 p2 0)) (xor (load i64 p1 8) (load i64 p2 8)))
-                      (or
-                        (xor (load i64 p1 (- n 16)) (load i64 p2 (- n 16)))
-                        (xor (load i64 p1 (- n 8)) (load i64 p2 (- n 8)))))
-                    (true)
-                    (nil))))))
-          (tailcall "rt_w1d_eq_bytes_val" a1 n a2 n))))))
+    (parse-s "rt_ffi_memeq" ((p1v val) (o1v val) (p2v val) (o2v val) (nv val)) (val) (attrs noguard)
+      "(routine \"rt_ffi_memeq\" ((p1v val) (o1v val) (p2v val) (o2v val) (nv val)) -> (val) (attrs noguard) __SB__
+      ($x9 (wp1 (val->i64 p1v) wo1 (val->i64 o1v) wp2 (val->i64 p2v) wo2 (val->i64 o2v) wn (val->i64 nv)) ($x16
+      (or (!= (and (or (or wp1 wo1) (or wp2 (or wo2 wn))) 7) 0) (<= wp1 0) (<= wp2 0) (<= wo1 (- 0 wp1))
+      (<= wo2 (- 0 wp2)) (u> wn 2147483648)) \"rt_ffi_memeq_slow\" p1v o1v p2v o2v nv) ($x9
+      (n (shr wn 3) a1 (+ (shr wp1 3) (sar wo1 3)) a2 (+ (shr wp2 3) (sar wo2 3))) (if (== n 0) (ret (true)))
+      ($x14 (== n 4) (if (== ($x29 (i64->ptr a1) 0) ($x29 (i64->ptr a2) 0)) (true) (nil))) ($x11 (u<= n 8)
+      ($x14 (u>= n 4) (if (and (== ($x29 (i64->ptr a1) 0) ($x29 (i64->ptr a2) 0))
+      (== ($x29 (i64->ptr a1) (- n 4)) ($x29 (i64->ptr a2) (- n 4)))) (true) (nil))) ($x14 (u>= n 2) (if (and
+      (== (zext i64 (load i16 (i64->ptr a1) 0)) (zext i64 (load i16 (i64->ptr a2) 0)))
+      (== (zext i64 (load i16 (i64->ptr a1) (- n 2))) (zext i64 (load i16 (i64->ptr a2) (- n 2))))) (true) (nil)))
+      (ret (if (== ($x5 (i64->ptr a1) 0) ($x5 (i64->ptr a2) 0)) (true) (nil)))) (if (u<= n 32) (let
+      ((p1 ptr (i64->ptr a1)) (p2 ptr (i64->ptr a2))) (if (u<= n 16) (ret
+      ($x13 (or (xor (load i64 p1 0) (load i64 p2 0)) (xor (load i64 p1 (- n 8)) (load i64 p2 (- n 8)))) (true) (nil)))
+      (ret ($x13 (or (or (xor (load i64 p1 0) (load i64 p2 0)) (xor (load i64 p1 8) (load i64 p2 8)))
+      (or (xor (load i64 p1 (- n 16)) (load i64 p2 (- n 16))) (xor (load i64 p1 (- n 8)) (load i64 p2 (- n 8))))) (true)
+      (nil)))))) (tailcall \"rt_w1d_eq_bytes_val\" a1 n a2 n))))")))
 
 ;; Portable stubs for the x86-64 BMI1/BMI2 LEB128/ZigZag hardware leaves on non-x86-64-SysV targets.
 (def xa-air-rt-pal-ffi-bmi2-nonx64-stubs ()
@@ -2957,38 +2832,30 @@
               (tailcall "rt_ffi_span_eq_slow" pv offv litv))
             (tailcall "rt_w1d_eq_bytes_val" (+ (shr wp 3) (shr wo 3)) n (+ lobj 16) n))))
       ;; (ffi-copy-at dst-p dst-off src-p src-off n): frameless non-overlapping copy between offset foreign buffers.
-      (routine "rt_ffi_copy_at" ((dpv val) (dov val) (spv val) (sov val) (nv val)) -> (val)
-        (attrs noguard)
-        __SB__
-        (let ((wdp i64 (val->i64 dpv)) (wdo i64 (val->i64 dov)) (wsp i64 (val->i64 spv)) (wso i64 (val->i64 sov)) (wn i64 (val->i64 nv)))
-          (if (or (!= (and (or (or (or wdp wdo) (or wsp wso)) wn) 7) 0)
-                  (< (or (or (- wdp 8) wdp) (or (- wsp 8) wsp)) 0) (u> wn 2147483648))
-            (tailcall "rt_ffi_copy_at_slow" dpv dov spv sov nv))
-          (let ((d i64 (+ (shr wdp 3) (sar wdo 3)))
-                (s i64 (+ (shr wsp 3) (sar wso 3))))
-            (if (or (<= d 0) (<= s 0)) (tailcall "rt_ffi_copy_at_slow" dpv dov spv sov nv))
-            (let ((n i64 (shr wn 3)))
-              (if (== n 0) (ret (fix-word 0)))
-              (if (u<= n 16)
-                (let ((dp ptr (i64->ptr d)) (sp ptr (i64->ptr s)))
-                  (if (u<= n 8)
-                    (if (u>= n 4)
-                      (let ((a0 i32 (load i32 sp 0)) (a1 i32 (load i32 sp (- n 4))))
-                        (store i32 dp 0 a0) (store i32 dp (- n 4) a1) (ret (fix-word (shl n 3))))
-                      (if (u>= n 2)
-                        (let ((a0 i16 (load i16 sp 0)) (a1 i16 (load i16 sp (- n 2))))
-                          (store i16 dp 0 a0) (store i16 dp (- n 2) a1) (ret (fix-word (shl n 3))))
-                        (progn (store i8 dp 0 (load i8 sp 0)) (ret (fix-word 8))))))
-                  (let ((b0 i64 (load i64 sp 0)) (b1 i64 (load i64 sp (- n 8))))
-                    (store i64 dp 0 b0) (store i64 dp (- n 8) b1) (ret (fix-word (shl n 3))))))
-              (tailcall "rt_ffi_memcpy_raw" d s n)))))
+      (parse-s "rt_ffi_copy_at" ((dpv val) (dov val) (spv val) (sov val) (nv val)) (val) (attrs noguard)
+        "(routine \"rt_ffi_copy_at\" ((dpv val) (dov val) (spv val) (sov val) (nv val)) -> (val) (attrs noguard) __SB__
+        (let ((wdp i64 (val->i64 dpv)) (wdo i64 (val->i64 dov)) (wsp i64 (val->i64 spv)) (wso i64 (val->i64 sov))
+        (wn i64 (val->i64 nv))) (if (or (!= (and (or (or (or wdp wdo) (or wsp wso)) wn) 7) 0)
+        (< (or (or (- wdp 8) wdp) (or (- wsp 8) wsp)) 0) (u> wn 2147483648))
+        (tailcall \"rt_ffi_copy_at_slow\" dpv dov spv sov nv)) (let
+        ((d i64 (+ (shr wdp 3) (sar wdo 3))) (s i64 (+ (shr wsp 3) (sar wso 3))))
+        (if (or (<= d 0) (<= s 0)) (tailcall \"rt_ffi_copy_at_slow\" dpv dov spv sov nv)) (let ((n i64 (shr wn 3)))
+        (if (== n 0) (ret (fix-word 0))) (if (u<= n 16) (let ((dp ptr (i64->ptr d)) (sp ptr (i64->ptr s))) (if (u<= n 8)
+        (if (u>= n 4) (let ((a0 i32 (load i32 sp 0)) (a1 i32 (load i32 sp (- n 4)))) (store i32 dp 0 a0)
+        (store i32 dp (- n 4) a1) (ret (fix-word (shl n 3)))) (if (u>= n 2) (let
+        ((a0 i16 (load i16 sp 0)) (a1 i16 (load i16 sp (- n 2)))) (store i16 dp 0 a0) (store i16 dp (- n 2) a1)
+        (ret (fix-word (shl n 3)))) (progn (store i8 dp 0 (load i8 sp 0)) (ret (fix-word 8)))))) (let
+        ((b0 i64 (load i64 sp 0)) (b1 i64 (load i64 sp (- n 8)))) (store i64 dp 0 b0) (store i64 dp (- n 8) b1)
+        (ret (fix-word (shl n 3)))))) (tailcall \"rt_ffi_memcpy_raw\" d s n)))))")
      ))
 
 ;; Public export assembling FFI scan routines (eagerly expanded).
 (def xa-air-rt-pal-ffi-scan-routines ()
   (xa-air-rt-pal-ffi-scan-with
-    (xa-air-rt-pal-ffi-expand (xa-air-rt-pal-ffi-scan-head-raw))
-    (xa-air-rt-w1n-expand-list (xa-air-rt-pal-ffi-expand (xa-air-rt-pal-ffi-scan-tail-raw)) nil (xa-air-rt-w1n-stmpl) nil)))
+    (xa-air-rt-pal-ffi-expand (xa-air-rt-pal-ffi-unparse (xa-air-rt-pal-ffi-scan-head-raw) nil))
+    (xa-air-rt-w1n-expand-list
+      (xa-air-rt-pal-ffi-expand (xa-air-rt-pal-ffi-unparse (xa-air-rt-pal-ffi-scan-tail-raw) nil))
+      nil (xa-air-rt-w1n-stmpl) nil)))
 
 ;; Lazy FFI scan routines deferring both pal-ffi-expand and $x* expansion until reachable.
 (def xa-air-rt-pal-ffi-scan-routines-lazy ()

@@ -203,7 +203,120 @@
                               (r13-contains (nth 2 r-fake) "unresolved symbol 'fake_in_str'")
                               (r13-contains (nth 2 r-fake) "unresolved symbol 'fake_in_bar'"))
                "sync-doc-links ignores symbols inside multi-line strings and |...| bar quotes"
-               (cat (nth 1 r-fake) (nth 2 r-fake)))))
+               (cat (nth 1 r-fake) (nth 2 r-fake))))
+         ;; Verify (parse-s ...) runtime-shell indexing: split headers, comments, escapes, bare `|` and `|...|`,
+         ;; proper 6-element shape, vector/dangling-quote/dotted-vector/multiline-bar/unclosed-string rejections.
+         (_w7 (write-file (cat repo "/src/rt_ps.aln")
+                (cat "(def- rt-ps-shells ()\n"
+                     "  '(\n"
+                     "    (parse-s \"rt_ps_plain\" ((x i64)) (i64) (attrs noguard)\n"
+                     "      \"(routine \\\"rt_ps_plain\\\" ((x i64)) -> (i64)\n"
+                     "      (attrs noguard) (ret x))\")\n"
+                     "    (  parse-s\t \"rt_ps_ws\" nil () nil \"(routine \\\"rt_ps_ws\\\" () -> () (ret))\")\n"
+                     "    (\n"
+                     "      parse-s\n"
+                     "      \"rt_split\" () () nil \"(routine \\\"rt_split\\\" () -> () (ret))\")\n"
+                     "    (parse-s \"rt_ps_one_arg\")\n"
+                     "    (parse-s \"rt_no_payload\" ())\n"
+                     "    (parse-sexp \"rt_ps_prefix\" () () nil \"(ret)\")\n"
+                     "    (parse-s \"rt_ps_esc\\\"q\" () () nil \"(ret)\")\n"
+                     "    (parse-s; comment\n"
+                     "      \"rt_cmt\" () () nil; cmt\n"
+                     "      \"(ret)\")\n"
+                     "    (parse-s \"rt_bar_p\" ((pa|ram i64)) () nil \"(ret)\")\n"
+                     "    (parse-s \"rt_bar_q\" ((|a(b;c\"d\\|e\\\\| i64)) () nil \"(ret)\")\n"
+                     "    (\n"
+                     "      ; cmt\n"
+                     "      parse-s\n"
+                     "      ; cmt\n"
+                     "      \"rt_cmt_hdr\" () () nil \"(ret)\")\n"
+                     "    (parse-s \"rt_dot\" () () . \"(ret)\")\n"
+                     "    (parse-s \"rt_dot_mid\" () . () nil \"(ret)\")\n"
+                     "    (parse-s \"rt_7\" () () nil \"(ret)\" extra)\n"
+                     "    (parse-s \"rt_bad\" () () nil 123)\n"
+                     "    #(parse-s \"rt_vec\" () () nil \"(ret)\")\n"
+                     "    (parse-s \"rt_dquote\" (') () nil \"(ret)\")\n"
+                     "    (parse-s \"rt_dvec\" #(a . b) () nil \"(ret)\")\n"
+                     "    |foo\n"
+                     "    (parse-s \"rt_mbar\" () () nil \"(ret)\")\n"
+                     "    bar|\n"
+                     "    (parse-s \"rt_after_bad\" () () nil \"(ret)\")))\n")))
+         (_w7b (write-file (cat repo "/src/rt_ps_bad.aln")
+                 "(def- rt-ps-bad () '((parse-s \"rt_bar_unclosed\" ((|oops)) () nil \"(ret)\")))\n"))
+         (_w7c (write-file (cat repo "/src/rt_ps_bad_str.aln")
+                 "(def- rt-ps-bad-str () '((parse-s \"rt_dquote_str\" (\"oops) () nil \"(ret)\")))\n"))
+         (_w7d (write-file (cat repo "/src/rt_ps_upper.aln")
+                 (cat "(def- rt-ps-up ()\n"
+                      "  '((PARSE-S \"rt_ps_upper\" () () nil \"(ret)\")\n"
+                      "    (PaRsE-s \"rt_ps_mixed\" () () nil \"(ret)\")))\n")))
+         (_w7e (write-file (cat repo "/src/rt_ps_bar_head.aln")
+                 (cat "(def- rt-ps-bh ()\n"
+                      "  '((|parse\\-s| \"rt_ps_bar_head\" () () nil \"(ret)\")\n"
+                      "    (|PARSE\\-S| \"rt_ps_bar_upper\" () () nil \"(ret)\")))\n")))
+         (_w8 (write-file (cat repo "/README.md")
+                (cat "# Demo\n"
+                     "[`rt_ps_plain`](src/rt_ps.aln#L99)\n"
+                     "[`rt_ps_ws`](src/rt_ps.aln#L99)\n"
+                     "[`rt_split`](src/rt_ps.aln#L99)\n"
+                     "[`rt_ps_esc\"q`](src/rt_ps.aln#L99)\n"
+                     "[`rt_cmt`](src/rt_ps.aln#L99)\n"
+                     "[`rt_bar_p`](src/rt_ps.aln#L99)\n"
+                     "[`rt_bar_q`](src/rt_ps.aln#L99)\n"
+                     "[`rt_cmt_hdr`](src/rt_ps.aln#L99)\n"
+                     "[`rt_after_bad`](src/rt_ps.aln#L99)\n"
+                     "[`rt_ps_upper`](src/rt_ps_upper.aln#L99)\n"
+                     "[`rt_ps_mixed`](src/rt_ps_upper.aln#L99)\n"
+                     "[`rt_ps_bar_head`](src/rt_ps_bar_head.aln#L99)\n"
+                     "[`rt_ps_bar_upper`](src/rt_ps_bar_head.aln#L99)\n")))
+         (r-ps-sync (r13-exec (list runner script "--root" repo)))
+         (_7 (r13-assert (and (fx= (nth 0 r-ps-sync) 0)
+                              (r13-contains (read-file (cat repo "/README.md")) "[`rt_ps_plain`](src/rt_ps.aln#L3)")
+                              (r13-contains (read-file (cat repo "/README.md")) "[`rt_ps_ws`](src/rt_ps.aln#L6)")
+                              (r13-contains (read-file (cat repo "/README.md")) "[`rt_split`](src/rt_ps.aln#L7)")
+                              (r13-contains (read-file (cat repo "/README.md")) "[`rt_ps_esc\"q`](src/rt_ps.aln#L13)")
+                              (r13-contains (read-file (cat repo "/README.md")) "[`rt_cmt`](src/rt_ps.aln#L14)")
+                              (r13-contains (read-file (cat repo "/README.md")) "[`rt_bar_p`](src/rt_ps.aln#L17)")
+                              (r13-contains (read-file (cat repo "/README.md")) "[`rt_bar_q`](src/rt_ps.aln#L18)")
+                              (r13-contains (read-file (cat repo "/README.md")) "[`rt_cmt_hdr`](src/rt_ps.aln#L19)")
+                              (r13-contains (read-file (cat repo "/README.md")) "[`rt_after_bad`](src/rt_ps.aln#L34)")
+                              (r13-contains (read-file (cat repo "/README.md")) "[`rt_ps_upper`](src/rt_ps_upper.aln#L2)")
+                              (r13-contains (read-file (cat repo "/README.md")) "[`rt_ps_mixed`](src/rt_ps_upper.aln#L3)")
+                              (r13-contains (read-file (cat repo "/README.md")) "[`rt_ps_bar_head`](src/rt_ps_bar_head.aln#L2)")
+                              (r13-contains (read-file (cat repo "/README.md")) "[`rt_ps_bar_upper`](src/rt_ps_bar_head.aln#L3)"))
+               "sync-doc-links resolves (parse-s ...) shells with split/comment headers, uppercase/mixed-case and bar-escaped heads, `;`-delimited atoms, bare `|`, `|...|` escapes, and multi-line payloads"
+               (cat (nth 1 r-ps-sync) (nth 2 r-ps-sync) (read-file (cat repo "/README.md")))))
+         (_w9 (write-file (cat repo "/README.md")
+                (cat "# Demo\n"
+                     "[`rt_ps_one_arg`](src/rt_ps.aln#L10)\n"
+                     "[`rt_no_payload`](src/rt_ps.aln#L11)\n"
+                     "[`rt_ps_prefix`](src/rt_ps.aln#L12)\n"
+                     "[`rt_dot`](src/rt_ps.aln#L24)\n"
+                     "[`rt_dot_mid`](src/rt_ps.aln#L25)\n"
+                     "[`rt_7`](src/rt_ps.aln#L26)\n"
+                     "[`rt_bad`](src/rt_ps.aln#L27)\n"
+                     "[`rt_vec`](src/rt_ps.aln#L28)\n"
+                     "[`rt_dquote`](src/rt_ps.aln#L29)\n"
+                     "[`rt_dvec`](src/rt_ps.aln#L30)\n"
+                     "[`rt_mbar`](src/rt_ps.aln#L32)\n"
+                     "[`rt_bar_unclosed`](src/rt_ps_bad.aln#L1)\n"
+                     "[`rt_dquote_str`](src/rt_ps_bad_str.aln#L1)\n")))
+         (r-ps-neg (r13-exec (list runner script "--root" repo "--check")))
+         (_8 (r13-assert (and (fx= (nth 0 r-ps-neg) 1)
+                              (r13-contains (nth 2 r-ps-neg) "unresolved symbol 'rt_ps_one_arg'")
+                              (r13-contains (nth 2 r-ps-neg) "unresolved symbol 'rt_no_payload'")
+                              (r13-contains (nth 2 r-ps-neg) "unresolved symbol 'rt_ps_prefix'")
+                              (r13-contains (nth 2 r-ps-neg) "unresolved symbol 'rt_dot'")
+                              (r13-contains (nth 2 r-ps-neg) "unresolved symbol 'rt_dot_mid'")
+                              (r13-contains (nth 2 r-ps-neg) "unresolved symbol 'rt_7'")
+                              (r13-contains (nth 2 r-ps-neg) "unresolved symbol 'rt_bad'")
+                              (r13-contains (nth 2 r-ps-neg) "unresolved symbol 'rt_vec'")
+                              (r13-contains (nth 2 r-ps-neg) "unresolved symbol 'rt_dquote'")
+                              (r13-contains (nth 2 r-ps-neg) "unresolved symbol 'rt_dvec'")
+                              (r13-contains (nth 2 r-ps-neg) "unresolved symbol 'rt_mbar'")
+                              (r13-contains (nth 2 r-ps-neg) "unresolved symbol 'rt_bar_unclosed'")
+                              (r13-contains (nth 2 r-ps-neg) "unresolved symbol 'rt_dquote_str'"))
+               "sync-doc-links rejects incomplete, dotted, 7-arg, non-string-5th-arg, vector, dangling-quote, dotted-vector, multiline-bar, unterminated-bar, unclosed-string, and prefix forms"
+               (cat (nth 1 r-ps-neg) (nth 2 r-ps-neg)))))
     t))
 
 ;; Stage a clean synthetic repository exercising expanded doc discovery, No-Table Policy compliance, migration bullet exemptions, and skipped dirs.

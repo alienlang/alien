@@ -647,15 +647,12 @@
       (ret (fix-word (shl (and (zext i64 (bswap32 (load i32 (i64->ptr (+ ws o)) 12))) 65535) 3))))
     (routine "rt_b_bytes_u32be_at" 0 4
       (ret (fix-word (shl (zext i64 (bswap32 (load i32 (i64->ptr (+ ws o)) 14))) 3))))
-    (routine "rt_w1d_strbuf_word_commit" ((out val) ($x7 v k n)) val
-      (let ((p ptr (i64->ptr (val->i64 out))))
-        (if (== k 8)
-          (store i64 p (+ n 19) v)
-          (if (== k 7)
-            (progn (store i32 p (+ n 19) (trunc i32 v)) (store i32 p (+ n 22) (trunc i32 (shr v 24))))
-            (if (== k 4) (store i32 p (+ n 19) (trunc i32 v)) (store i16 p (+ n 19) (trunc i16 v)))))
-        (store i64 p 3 (+ n k))
-        (ret out)))
+    (parse-s "rt_w1d_strbuf_word_commit" ((out val) ($x7 v k n)) (val) (attrs noguard)
+      "(routine \"rt_w1d_strbuf_word_commit\" ((out val) ($x7 v k n)) -> (val) (attrs noguard) (let
+      ((p ptr (i64->ptr (val->i64 out)))) (if (== k 8) (store i64 p (+ n 19) v) (if (== k 7)
+      (progn (store i32 p (+ n 19) (trunc i32 v)) (store i32 p (+ n 22) (trunc i32 (shr v 24))))
+      (if (== k 4) (store i32 p (+ n 19) (trunc i32 v)) (store i16 p (+ n 19) (trunc i16 v))))) (store i64 p 3 (+ n k))
+      (ret out)))")
     (routine "rt_w1d_strbuf_push_word" ((sb val) (x val) ($x7 k unique)) val
       ($x9 (v (call "rt_w1d_val_to_low_u64" x))
         (let-mv ((out val) (n i64)) (call "rt_w1d_strbuf_reserve" sb k unique)
@@ -804,46 +801,34 @@
     (routine "rt_b_bytes_xxh32" 7 0)
     (routine "rt_b_bytes_xxh64" 7 1)
     (routine "rt_b_bytes_xxh64_low" 7 2)
-    (routine "rt_w1d_xxh32_core" ((p ptr) ($x7 n k)) i64
-      (let ((h i64 (+ k 374761393)) (q ptr p) (m i64 n))
-        (if (>= n 16)
-          ($x9 (v1 (+ k 606290984) v2 (+ k 2246822519) v3 k v4 (+ k 1640531535) c (shr n 4))
-            (while (> c 0) (-51 v1 0 v2 4 v3 8 v4 12) (set! q (ptr+ q 16)) ($x24 c 1))
-            ($x10 h ($x40 (rotr32 v1 31) (rotr32 v2 25) (+ (rotr32 v3 20) (rotr32 v4 14))) m (and n 15))))
-        ($x23 h n)
-        (while (>= m 4) ($x10 h (* (rotr32 (+ h (* ($x29 q 0) -1028477379)) 15) 668265263) q (ptr+ q 4)) ($x24 m 4))
-        (while (> m 0)
-          ($x10 h (* (rotr32 (+ h (* ($x5 q 0) 374761393)) 21) -1640531535) q (ptr+ q 1))
-          (set! m (- m 1)))
-        ($x10 h (and h 4294967295) h
-          (and (* (xor h (shr h 15)) -2048144777) 4294967295) h (and (* (xor h (shr h 13)) -1028477379) 4294967295))
-        (ret (xor h (shr h 16)))))))
+    (parse-s "rt_w1d_xxh32_core" ((p ptr) ($x7 n k)) (i64) (attrs noguard)
+      "(routine \"rt_w1d_xxh32_core\" ((p ptr) ($x7 n k)) -> (i64) (attrs noguard) (let
+      ((h i64 (+ k 374761393)) (q ptr p) (m i64 n)) (if (>= n 16) ($x9
+      (v1 (+ k 606290984) v2 (+ k 2246822519) v3 k v4 (+ k 1640531535) c (shr n 4))
+      (while (> c 0) (-51 v1 0 v2 4 v3 8 v4 12) (set! q (ptr+ q 16)) ($x24 c 1))
+      ($x10 h ($x40 (rotr32 v1 31) (rotr32 v2 25) (+ (rotr32 v3 20) (rotr32 v4 14))) m (and n 15)))) ($x23 h n)
+      (while (>= m 4) ($x10 h (* (rotr32 (+ h (* ($x29 q 0) -1028477379)) 15) 668265263) q (ptr+ q 4)) ($x24 m 4))
+      (while (> m 0) ($x10 h (* (rotr32 (+ h (* ($x5 q 0) 374761393)) 21) -1640531535) q (ptr+ q 1)) (set! m (- m 1)))
+      ($x10 h (and h 4294967295) h (and (* (xor h (shr h 15)) -2048144777) 4294967295) h
+      (and (* (xor h (shr h 13)) -1028477379) 4294967295)) (ret (xor h (shr h 16)))))")))
 
 ;; Compact Group E bytes, vector, and SIMD routines (part 5).
 (def- xa-air-rt-w1d-bgrp-5 ()
   '(
-    (routine "rt_w1d_xxh64_core" ((p ptr) ($x7 n k p1 p2)) i64
-      (let ((h i64 (+ k 2870177450012600261)) (q ptr p) (m i64 n))
-        (if (>= n 32)
-          ($x9 (v1 ($x40 k p1 p2) v2 (+ k p2) v3 k v4 (- k p1) c (shr n 6))
-            (while (> c 0) (-49 v1 0 v2 8 v3 16 v4 24 v1 32 v2 40 v3 48 v4 56) (set! q (ptr+ q 64)) ($x24 c 1))
-            ($x12 (and n 32) (progn (-49 v1 0 v2 8 v3 16 v4 24) (set! q (ptr+ q 32))))
-            (set! h ($x40 (79 v1 1 63) (79 v2 7 57) (+ (79 v3 12 52) (79 v4 18 46))))
-            (-50 v1 v2 v3 v4)
-            (set! m (and n 31))))
-        ($x23 h n)
-        (while (>= m 8)
-          ($x9 (w (* (load i64 q 0) p2))
-            ($x10 h (xor h (* (79 w 31 33) p1)) h ($x22 (79 h 27 37) p1 -8796714831421723037)))
-          (set! q (ptr+ q 8))
-          ($x24 m 8))
-        ($x11 (>= m 4) ($x10 h (xor h (* ($x29 q 0) p1)) h ($x22 (79 h 23 41) p2 1609587929392839161) q (ptr+ q 4))
-          ($x24 m 4))
-        (while (> m 0)
-          ($x10 h (xor h (* ($x5 q 0) 2870177450012600261)) h (* (79 h 11 53) p1) q (ptr+ q 1))
-          (set! m (- m 1)))
-        ($x10 h (* (xor h (shr h 33)) p2) h (* (xor h (shr h 29)) 1609587929392839161))
-        (ret (xor h (shr h 32)))))
+    (parse-s "rt_w1d_xxh64_core" ((p ptr) ($x7 n k p1 p2)) (i64) (attrs noguard)
+      "(routine \"rt_w1d_xxh64_core\" ((p ptr) ($x7 n k p1 p2)) -> (i64) (attrs noguard) (let
+      ((h i64 (+ k 2870177450012600261)) (q ptr p) (m i64 n)) (if (>= n 32) ($x9
+      (v1 ($x40 k p1 p2) v2 (+ k p2) v3 k v4 (- k p1) c (shr n 6))
+      (while (> c 0) (-49 v1 0 v2 8 v3 16 v4 24 v1 32 v2 40 v3 48 v4 56) (set! q (ptr+ q 64)) ($x24 c 1))
+      ($x12 (and n 32) (progn (-49 v1 0 v2 8 v3 16 v4 24) (set! q (ptr+ q 32))))
+      (set! h ($x40 (79 v1 1 63) (79 v2 7 57) (+ (79 v3 12 52) (79 v4 18 46)))) (-50 v1 v2 v3 v4) (set! m (and n 31))))
+      ($x23 h n) (while (>= m 8)
+      ($x9 (w (* (load i64 q 0) p2)) ($x10 h (xor h (* (79 w 31 33) p1)) h ($x22 (79 h 27 37) p1 -8796714831421723037)))
+      (set! q (ptr+ q 8)) ($x24 m 8)) ($x11 (>= m 4)
+      ($x10 h (xor h (* ($x29 q 0) p1)) h ($x22 (79 h 23 41) p2 1609587929392839161) q (ptr+ q 4)) ($x24 m 4))
+      (while (> m 0) ($x10 h (xor h (* ($x5 q 0) 2870177450012600261)) h (* (79 h 11 53) p1) q (ptr+ q 1))
+      (set! m (- m 1))) ($x10 h (* (xor h (shr h 33)) p2) h (* (xor h (shr h 29)) 1609587929392839161))
+      (ret (xor h (shr h 32)))))")
     (routine "rt_w1d_strbuf_push_raw" ((sb val) ($x7 v k unique)) val
       (let-mv ((out val) (n i64)) (call "rt_w1d_strbuf_reserve" sb k unique)
         (tailcall "rt_w1d_strbuf_word_commit" out v k n)))

@@ -637,27 +637,16 @@
               (store i64 (i64->ptr (+ tc 73720)) 0 1))
             (let ((ent ptr (i64->ptr ($x40 tc 98304 off)))) ($x3 ent 0 q0 8 q1 16 n) (store val ent 24 res))))
         (ret res)))
-    (routine "rt_w2p_sym_c3_miss" (($x7 buf n q0 q1 q2 q3))
-      ->
-      (val)
-      (let
-        ((res val (call "rt_w2p_intern_xlong_core" buf n)))
-        (if
-          (and (== (and (val->i64 res) 7) 3)
-            (!= (tc-load sandbox) 2)
-            (!= (tc-load non-main) 1)
-            (!= (load i64 (i64->ptr (sym-addr "rt_const_frozen")) 0) 0))
-          ($x8
-            (tc (tc-load base) cur_ep ($x6 (+ tc 73720) 0))
-            ($x11 (!= cur_ep 1)
-              ($x12 cur_ep (memset (i64->ptr (+ tc 98304)) (trunc i8 0) 16384))
-              (store i64 (i64->ptr (+ tc 73720)) 0 1))
-            (let*
-              (($x2 h (* (xor (xor q0 (shl q1 5)) (xor (shl q2 11) (xor (shl q3 17) n))) -7046029254386353131) off ($x21 h 51 8128))
-                (ent ptr (i64->ptr ($x40 tc 106496 off))))
-              ($x3 ent 0 q0 8 q1 16 q2 24 q3 32 n)
-              (store val ent 40 res))))
-        (ret res)))
+    (parse-s "rt_w2p_sym_c3_miss" (($x7 buf n q0 q1 q2 q3)) (val) nil
+      "(routine \"rt_w2p_sym_c3_miss\" (($x7 buf n q0 q1 q2 q3)) -> (val) (let
+      ((res val (call \"rt_w2p_intern_xlong_core\" buf n))) (if (and (== (and (val->i64 res) 7) 3)
+      (!= (tc-load sandbox) 2) (!= (tc-load non-main) 1) (!= (load i64 (i64->ptr (sym-addr \"rt_const_frozen\")) 0) 0))
+      ($x8 (tc (tc-load base) cur_ep ($x6 (+ tc 73720) 0)) ($x11 (!= cur_ep 1)
+      ($x12 cur_ep (memset (i64->ptr (+ tc 98304)) (trunc i8 0) 16384)) (store i64 (i64->ptr (+ tc 73720)) 0 1))
+      (let*
+      (($x2 h (* (xor (xor q0 (shl q1 5)) (xor (shl q2 11) (xor (shl q3 17) n))) -7046029254386353131) off
+      ($x21 h 51 8128)) (ent ptr (i64->ptr ($x40 tc 106496 off)))) ($x3 ent 0 q0 8 q1 16 q2 24 q3 32 n)
+      (store val ent 40 res)))) (ret res)))")
     (routine "rt_intern_buf_long" (($x7 buf n))
       val
       ($x11 (u> n 16)
@@ -1725,60 +1714,24 @@
         ($x12 bkts
           (impl (wasm32 (memset (i64->ptr (+ bkts 131072)) (trunc i8 0) 2048))
             (portable (memset (i64->ptr (+ bkts 524288)) (trunc i8 0) 8192))))))
-    (routine "rt_w2p_sym_sweep_chain" (($x7 bp ns nsz os osz))
-      i64
-      ($x9
-        (scur (load i64 (i64->ptr bp) 0) pa bp any_surv 0)
-        (while (!= scur 0)
-          (let
-            ((snxt i64 (load i64 (i64->ptr (+ scur 24)) 0)))
-            (if
-              (or (u< (- scur ns) nsz) (u< (- scur os) osz))
-              (let ((hdr i64 (load i64 (i64->ptr scur) 0)))
-                (if (!= (and hdr 1) 0)
-                  (let ((moved i64 (- hdr 1)))
-                    (store i64 (i64->ptr pa) 0 moved)
-                    (store i64 (i64->ptr (+ moved 24)) 0 snxt)
-                    (set! pa (+ moved 24))
-                    (set! any_surv 1))
-                  (let
-                    ((wsp ptr (i64->ptr (sym-addr "rt_weak_swept"))))
-                    (store i64 (i64->ptr pa) 0 snxt)
-                    (store i64 wsp 0 (+ (load i64 wsp 0) 1)))))
-              (set! pa (+ scur 24)))
-            (set! scur snxt)))
-        (ret any_surv)))
-    (routine "rt_w2p_sym_sweep_table" (($x7 ns nsz os osz is_maj))
-      i64
-      ($x8
-        (bkts
-          (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0)
-          bm
-          (+ bkts 524288)
-          nbw
-          1024
-          keep
-          (if (== (tc-load old-start) 0) 1 0)
-          any_surv
-          0
-          w
-          0)
-        (impl (wasm32 ($x10 bm (+ bkts 131072) nbw 256)) (portable (progn)))
-        ($x11 (!= is_maj 0) (memset (i64->ptr bm) (trunc i8 0) (shl nbw 3)) (ret 0))
-        (while (< w nbw)
-          ($x8
-            (wa (+ bm (shl w 3)) bits ($x6 wa 0) left 0)
-            ($x12 bits
-              (progn
-                (while (!= bits 0)
-                  ($x9 (b (ctz bits))
-                    ($x12
-                      (call "rt_w2p_sym_sweep_chain" (+ bkts (shl (+ (shl w 6) b) 3)) ns nsz os osz)
-                      (progn (set! any_surv 1) ($x12 keep (set! left ($x20 left 1 b)))))
-                    (set! bits (and bits (- bits 1)))))
-                (store i64 (i64->ptr wa) 0 left))))
-          (set! w (+ w 1)))
-        (ret any_surv)))))
+    (parse-s "rt_w2p_sym_sweep_chain" (($x7 bp ns nsz os osz)) (i64) (attrs noguard)
+      "(routine \"rt_w2p_sym_sweep_chain\" (($x7 bp ns nsz os osz)) -> (i64) (attrs noguard) ($x9
+      (scur (load i64 (i64->ptr bp) 0) pa bp any_surv 0) (while (!= scur 0) (let
+      ((snxt i64 (load i64 (i64->ptr (+ scur 24)) 0))) (if (or (u< (- scur ns) nsz) (u< (- scur os) osz)) (let
+      ((hdr i64 (load i64 (i64->ptr scur) 0))) (if (!= (and hdr 1) 0) (let ((moved i64 (- hdr 1)))
+      (store i64 (i64->ptr pa) 0 moved) (store i64 (i64->ptr (+ moved 24)) 0 snxt) (set! pa (+ moved 24))
+      (set! any_surv 1)) (let ((wsp ptr (i64->ptr (sym-addr \"rt_weak_swept\")))) (store i64 (i64->ptr pa) 0 snxt)
+      (store i64 wsp 0 (+ (load i64 wsp 0) 1))))) (set! pa (+ scur 24))) (set! scur snxt))) (ret any_surv)))")
+    (parse-s "rt_w2p_sym_sweep_table" (($x7 ns nsz os osz is_maj)) (i64) (attrs noguard)
+      "(routine \"rt_w2p_sym_sweep_table\" (($x7 ns nsz os osz is_maj)) -> (i64) (attrs noguard) ($x8 (
+      bkts (load i64 (i64->ptr (sym-addr \"rt_sym_buckets\")) 0) bm (+ bkts 524288) nbw 1024
+      keep (if (== (tc-load old-start) 0) 1 0) any_surv 0 w 0)
+      (impl (wasm32 ($x10 bm (+ bkts 131072) nbw 256)) (portable (progn)))
+      ($x11 (!= is_maj 0) (memset (i64->ptr bm) (trunc i8 0) (shl nbw 3)) (ret 0)) (while (< w nbw) ($x8
+      (wa (+ bm (shl w 3)) bits ($x6 wa 0) left 0) ($x12 bits (progn (while (!= bits 0) ($x9 (b (ctz bits))
+      ($x12 (call \"rt_w2p_sym_sweep_chain\" (+ bkts (shl (+ (shl w 6) b) 3)) ns nsz os osz)
+      (progn (set! any_surv 1) ($x12 keep (set! left ($x20 left 1 b))))) (set! bits (and bits (- bits 1)))))
+      (store i64 (i64->ptr wa) 0 left)))) (set! w (+ w 1))) (ret any_surv)))")))
 
 ;; Lazy parse-one Alien-S v2 specs for single-threaded symbol interner helpers.
 (def- xa-air-rt-w2p-stsym-specs ()

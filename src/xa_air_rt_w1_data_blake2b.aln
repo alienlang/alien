@@ -120,12 +120,11 @@
 (def- xa-air-rt-w1d-blake2b-drivers ()
   '(
     ;; Zero a 128-byte aligned scratch block using 16 unrolled 64-bit stores without register clobbers.
-    (routine "rt_w1d_blake2b_zero128" ((p ptr)) -> ()
-      (attrs noguard)
-      (store i64 p 0 0) (store i64 p 8 0) (store i64 p 16 0) (store i64 p 24 0)
-      (store i64 p 32 0) (store i64 p 40 0) (store i64 p 48 0) (store i64 p 56 0)
-      (store i64 p 64 0) (store i64 p 72 0) (store i64 p 80 0) (store i64 p 88 0)
-      (store i64 p 96 0) (store i64 p 104 0) (store i64 p 112 0) (store i64 p 120 0))
+    (parse-s "rt_w1d_blake2b_zero128" ((p ptr)) nil (attrs noguard)
+      "(routine \"rt_w1d_blake2b_zero128\" ((p ptr)) -> () (attrs noguard) (store i64 p 0 0) (store i64 p 8 0)
+      (store i64 p 16 0) (store i64 p 24 0) (store i64 p 32 0) (store i64 p 40 0) (store i64 p 48 0) (store i64 p 56 0)
+      (store i64 p 64 0) (store i64 p 72 0) (store i64 p 80 0) (store i64 p 88 0) (store i64 p 96 0) (store i64 p 104 0)
+      (store i64 p 112 0) (store i64 p 120 0))")
 
     ;; Hash untagged string objects (od=data, ok=key, os=salt, op=personal) into oo (pre-allocated output string).
     ;; Wipes the 192-byte scratch buffer holding h and the padded block via rt_w1d_aead_zero_buf and runs one
@@ -283,34 +282,17 @@
 (def- xa-air-rt-w1d-argon2-drivers ()
   '(
     ;; Portable constant-time 64-bit Argon2 G(prev, ref) -> dst (XORing dst when xorp != 0; 0 ptr = all-zero block).
-    (routine "rt_w1d_argon2_fill_block_sw" ((dstp i64) (prevp i64) (refp i64) (xorp i64)) -> ()
-      (attrs noguard)
-      (let* ((scr ptr (alloca 2048))
-             (rbuf ptr scr)
-             (zbuf ptr (ptr+ scr 1024))
-             (i i64 0))
-        (while (< i 1024)
-          (let ((w i64 0))
-            (if (!= prevp 0) (set! w (load i64 (i64->ptr (+ prevp i)) 0)))
-            (if (!= refp 0) (set! w (xor w (load i64 (i64->ptr (+ refp i)) 0))))
-            (store i64 rbuf i w)
-            (store i64 zbuf i w))
-          (set! i (+ i 8)))
-        (let ((r i64 0))
-          (while (< r 8)
-            (call-void "rt_w1d_argon2_p_row" (ptr+ zbuf (shl r 7)))
-            (set! r (+ r 1))))
-        (let ((c i64 0))
-          (while (< c 8)
-            (call-void "rt_w1d_argon2_p_col" (ptr+ zbuf (shl c 4)))
-            (set! c (+ c 1))))
-        (set! i 0)
-        (while (< i 1024)
-          (let ((o i64 (xor (load i64 rbuf i) (load i64 zbuf i))))
-            (if (!= xorp 0) (set! o (xor o (load i64 (i64->ptr (+ dstp i)) 0))))
-            (store i64 (i64->ptr (+ dstp i)) 0 o))
-          (set! i (+ i 8)))
-        (call-void "rt_w1d_aead_zero_buf" scr 2048)))
+    (parse-s "rt_w1d_argon2_fill_block_sw" ((dstp i64) (prevp i64) (refp i64) (xorp i64)) nil (attrs noguard)
+      "(routine \"rt_w1d_argon2_fill_block_sw\" ((dstp i64) (prevp i64) (refp i64) (xorp i64)) -> () (attrs noguard)
+      (let* ((scr ptr (alloca 2048)) (rbuf ptr scr) (zbuf ptr (ptr+ scr 1024)) (i i64 0)) (while (< i 1024)
+      (let ((w i64 0)) (if (!= prevp 0) (set! w (load i64 (i64->ptr (+ prevp i)) 0)))
+      (if (!= refp 0) (set! w (xor w (load i64 (i64->ptr (+ refp i)) 0)))) (store i64 rbuf i w) (store i64 zbuf i w))
+      (set! i (+ i 8)))
+      (let ((r i64 0)) (while (< r 8) (call-void \"rt_w1d_argon2_p_row\" (ptr+ zbuf (shl r 7))) (set! r (+ r 1))))
+      (let ((c i64 0)) (while (< c 8) (call-void \"rt_w1d_argon2_p_col\" (ptr+ zbuf (shl c 4))) (set! c (+ c 1))))
+      (set! i 0) (while (< i 1024) (let ((o i64 (xor (load i64 rbuf i) (load i64 zbuf i))))
+      (if (!= xorp 0) (set! o (xor o (load i64 (i64->ptr (+ dstp i)) 0)))) (store i64 (i64->ptr (+ dstp i)) 0 o))
+      (set! i (+ i 8))) (call-void \"rt_w1d_aead_zero_buf\" scr 2048)))")
 
     ;; Dispatch Argon2 block fill to AVX-512F, else AVX2, else portable 64-bit Alien-S leaf.
     (routine "rt_w1d_argon2_fill_block_raw" ((dstp i64) (prevp i64) (refp i64) (xorp i64)) -> ()
@@ -384,10 +366,18 @@
       (tailcall "rt_w1d_argon2_fill_block" 1 dst doff prev poff ref roff xorp))
   ))
 
-;; Complete BLAKE2b and Argon2 routine list merged into `xa-air-rt-w1d-routines`.
-(def xa-air-rt-w1d-blake2b-routines ()
+;; Raw BLAKE2b and Argon2 routine list.
+(def- xa-air-rt-w1d-blake2b-raw ()
   (cons (xa-air-rt-w1d-blake2b-compress-routine)
     (xa-append-fast (xa-air-rt-w1d-blake2b-drivers)
       (cons (xa-air-rt-w1d-a2-p-routine "rt_w1d_argon2_p_row" 16)
         (cons (xa-air-rt-w1d-a2-p-routine "rt_w1d_argon2_p_col" 128)
           (xa-air-rt-w1d-argon2-drivers))))))
+
+;; Complete BLAKE2b and Argon2 routine list (eagerly expanded).
+(def xa-air-rt-w1d-blake2b-routines ()
+  (xa-air-rt-w1n-expand-list (xa-air-rt-w1d-blake2b-raw) nil (xa-air-rt-w1n-stmpl) nil))
+
+;; Lazy BLAKE2b and Argon2 routines deferring parse-s strictly to reachable routines.
+(def xa-air-rt-w1d-blake2b-routines-lazy ()
+  (xa-air-rt-w1n-lazy-list (xa-air-rt-w1d-blake2b-raw) 'w2p nil nil))

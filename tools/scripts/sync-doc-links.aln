@@ -1026,8 +1026,8 @@
 
 ;; Scans all occurrences of backtick-quoted stdlib forms (`defun-local, `defun, `def-, `def) in buf[pos..end).
 (def- index-embed-forms-loop ((buf str) (pos i64) (end i64) (ln i64) (idx SymIndex)) -> SymIndex
-  (let ((hit (bytes-find-byte buf pos 96)))
-    (if (or (fx< hit 0) (fx>= hit end))
+  (let ((hit (bytes-find-byte-in buf pos end 96)))
+    (if (fx< hit 0)
       idx
       (let* ((next (fx+ hit 1))
              (rem (fx- end next))
@@ -1049,29 +1049,29 @@
 
 ;; Extracts a double-quoted name starting at qstart inside buf[qstart..end) and adds prefix+name to idx.
 (def- index-quoted-at ((buf str) (qstart i64) (end i64) (prefix str) (ln i64) (idx SymIndex)) -> SymIndex
-  (let ((qend (bytes-find-byte buf qstart 34)))
-    (if (or (fx< qend 0) (fx>= qend end) (fx<= qend qstart))
+  (let ((qend (bytes-find-byte-in buf qstart end 34)))
+    (if (fx<= qend qstart)
       idx
       (let ((name (sub buf qstart qend)))
         (idx-add idx (if (fx> (len prefix) 0) (cat prefix name) name) ln)))))
 
 ;; Indexes one (xa-rt-data-* "<lbl>" ["<str>"]) form starting at lp inside buf[lp..end).
 (def- index-rt-data-at ((buf str) (lp i64) (end i64) (ln i64) (idx SymIndex)) -> SymIndex
-  (let ((sp (bytes-find-byte buf (fx+ lp 12) 32)))
-    (if (or (fx< sp 0) (fx>= sp end))
+  (let ((sp (bytes-find-byte-in buf (fx+ lp 12) end 32)))
+    (if (fx< sp 0)
       idx
-      (let ((q1 (bytes-find-byte buf (fx+ sp 1) 34)))
-        (if (or (fx< q1 0) (fx>= q1 end))
+      (let ((q1 (bytes-find-byte-in buf (fx+ sp 1) end 34)))
+        (if (fx< q1 0)
           idx
-          (let ((q1e (bytes-find-byte buf (fx+ q1 1) 34)))
-            (if (or (fx< q1e 0) (fx>= q1e end))
+          (let ((q1e (bytes-find-byte-in buf (fx+ q1 1) end 34)))
+            (if (fx< q1e 0)
               idx
               (let* ((lbl (sub buf (fx+ q1 1) q1e))
                      (idx1 (idx-add idx lbl ln))
                      (after (skip-ws buf (fx+ q1e 1) end)))
                 (if (and (fx< after end) (fx= (byte buf after) 34))
-                  (let ((q2e (bytes-find-byte buf (fx+ after 1) 34)))
-                    (if (and (fx> q2e (fx+ after 1)) (fx< q2e end))
+                  (let ((q2e (bytes-find-byte-in buf (fx+ after 1) end 34)))
+                    (if (fx> q2e (fx+ after 1))
                       (let ((cstr (sub buf (fx+ after 1) q2e)))
                         (idx-add (idx-add idx1 cstr ln) (underscored cstr) ln))
                       idx1))
@@ -1128,58 +1128,53 @@
              ((and (fx>= rem 12) (string-eq-at buf lp "(xa-rt-data-"))
               (index-rt-data-at buf lp end ln idx))
              ((and (fx>= rem 30) (string-eq-at buf lp "(xa-be-a64-parse-rt-data-str \""))
-              (let ((qend (string-find buf "\"" (fx+ lp 30))))
-                (if (and (fx> qend 0) (fx<= qend end))
+              (let ((qend (bytes-find-byte-in buf (fx+ lp 30) end 34)))
+                (if (fx> qend 0)
                   (index-flat-rt-lbls-loop buf (fx+ lp 30) qend ln idx)
                   idx)))
              ((and (fx>= rem 29) (string-eq-at buf lp "(xa-be-wasm-parse-stubs-str \""))
-              (let ((qend (string-find buf "\"" (fx+ lp 29))))
-                (if (and (fx> qend 0) (fx<= qend end))
+              (let ((qend (bytes-find-byte-in buf (fx+ lp 29) end 34)))
+                (if (fx> qend 0)
                   (index-flat-rt-lbls-loop buf (fx+ lp 29) qend ln idx)
                   idx)))
              (t idx)))
           (t idx))))))
 
-;; Single-pass scanner over buf[pos..end) for all quoted forms outside strings and token-start bar-quoted symbols.
+;; Single-pass strictly O(N) scanner over buf[pos..end) for all quoted forms outside strings and bar-quoted symbols.
 (def- index-aln-quoted-loop ((buf str) (pos i64) (end i64) (tok-start i64) (has-bar bool)
                              (next-dq i64) (next-bar i64) (ln i64) (idx SymIndex)) -> SymIndex
   (if (or (fx>= pos end) (fx< next-dq 0))
     idx
-    (let ((lp0 (bytes-find-byte buf pos 40)))
+    (let* ((lim (if (and (fx>= next-bar 0) (fx< next-bar next-dq)) next-bar next-dq))
+           (lp0 (if (fx< pos lim) (bytes-find-byte-in buf pos lim 40) -1)))
       (cond
-        ((or (fx< lp0 0) (fx>= lp0 end)) idx)
-        ((and (fx>= next-bar 0) (fx< next-bar lp0) (fx< next-bar next-dq))
-         (if (bar-open-p buf next-bar tok-start)
-           (let* ((nxt (scan-bar-sym-end buf (fx+ next-bar 1) end))
-                  (nb0 (if (and has-bar (fx< nxt end)) (bytes-find-byte buf nxt 124) -1))
-                  (nb2 (if (and (fx>= nb0 0) (fx< nb0 end)) nb0 -1))
-                  (nd2 (if (fx< next-dq nxt)
-                         (let ((q0 (if (fx< nxt end) (bytes-find-byte buf nxt 34) -1)))
-                           (if (and (fx>= q0 0) (fx< q0 end)) q0 -1))
-                         next-dq)))
-             (index-aln-quoted-loop buf nxt end nxt has-bar nd2 nb2 ln idx))
-           (let* ((nb0 (if (and has-bar (fx< (fx+ next-bar 1) end)) (bytes-find-byte buf (fx+ next-bar 1) 124) -1))
-                  (nb2 (if (and (fx>= nb0 0) (fx< nb0 end)) nb0 -1)))
-             (index-aln-quoted-loop buf pos end tok-start has-bar next-dq nb2 ln idx))))
-        ((fx< next-dq lp0)
-         (let ((q1 (scan-str-lit-end buf (fx+ next-dq 1) end)))
-           (if (fx< q1 0)
-             idx
-             (let* ((nxt (fx+ q1 1))
-                    (q0 (if (fx< nxt end) (bytes-find-byte buf nxt 34) -1))
-                    (nd2 (if (and (fx>= q0 0) (fx< q0 end)) q0 -1))
-                    (nb2 (if (and (fx>= next-bar 0) (fx< next-bar nxt))
-                           (let ((b0 (if (fx< nxt end) (bytes-find-byte buf nxt 124) -1)))
-                             (if (and (fx>= b0 0) (fx< b0 end)) b0 -1))
-                           next-bar)))
-               (index-aln-quoted-loop buf nxt end nxt has-bar nd2 nb2 ln idx)))))
-        (t
+        ((fx>= lp0 0)
          (let ((idx2 (if (and (fx<= (fx+ lp0 8) end)
                               (let ((b1 (byte buf (fx+ lp0 1))))
                                 (or (fx= b1 114) (fx= b1 101) (fx= b1 108) (fx= b1 120))))
                        (index-lp-quoted-form buf lp0 end ln idx)
                        idx)))
-           (index-aln-quoted-loop buf (fx+ lp0 1) end tok-start has-bar next-dq next-bar ln idx2)))))))
+           (index-aln-quoted-loop buf (fx+ lp0 1) end tok-start has-bar next-dq next-bar ln idx2)))
+        ((and (fx>= next-bar 0) (fx< next-bar next-dq))
+         (if (bar-open-p buf next-bar tok-start)
+           (let* ((nxt (scan-bar-sym-end buf (fx+ next-bar 1) end))
+                  (nb2 (if (and has-bar (fx< nxt end)) (bytes-find-byte-in buf nxt end 124) -1))
+                  (nd2 (if (fx< next-dq nxt)
+                         (if (fx< nxt end) (bytes-find-byte-in buf nxt end 34) -1)
+                         next-dq)))
+             (index-aln-quoted-loop buf nxt end nxt has-bar nd2 nb2 ln idx))
+           (let ((nb2 (if (and has-bar (fx< (fx+ next-bar 1) end)) (bytes-find-byte-in buf (fx+ next-bar 1) end 124) -1)))
+             (index-aln-quoted-loop buf (fx+ next-bar 1) end tok-start has-bar next-dq nb2 ln idx))))
+        (t
+         (let ((q1 (scan-str-lit-end buf (fx+ next-dq 1) end)))
+           (if (fx< q1 0)
+             idx
+             (let* ((nxt (fx+ q1 1))
+                    (nd2 (if (fx< nxt end) (bytes-find-byte-in buf nxt end 34) -1))
+                    (nb2 (if (and (fx>= next-bar 0) (fx< next-bar nxt))
+                           (if (fx< nxt end) (bytes-find-byte-in buf nxt end 124) -1)
+                           next-bar)))
+               (index-aln-quoted-loop buf nxt end nxt has-bar nd2 nb2 ln idx)))))))))
 
 ;; Scans a line for a Lean Invariant <N>: header (may appear inside -- or /- ... -/ comments).
 (def- index-lean-invariant ((txt str) (ln i64) (idx SymIndex)) -> SymIndex
@@ -1255,13 +1250,13 @@
     (count-backslashes-before buf (fx- i 1) lo (fx+ cnt 1))
     cnt))
 
-;; Finds the closing unescaped double-quote of an Alien string literal in buf[i..end) using SIMD bytes-find-byte.
+;; Finds the closing unescaped double-quote of an Alien string literal in buf[i..end) using bounded SIMD bytes-find-byte-in.
 (def- scan-str-lit-end-loop ((buf str) (pos i64) (lo i64) (end i64)) -> i64
   (if (fx>= pos end)
     -1
-    (let ((q (bytes-find-byte buf pos 34)))
+    (let ((q (bytes-find-byte-in buf pos end 34)))
       (cond
-        ((or (fx< q 0) (fx>= q end)) -1)
+        ((fx< q 0) -1)
         ((or (fx= q lo) (not (fx= (byte buf (fx- q 1)) 92))) q)
         ((fx= (fxand (count-backslashes-before buf q lo 0) 1) 0) q)
         (t (scan-str-lit-end-loop buf (fx+ q 1) lo end))))))
@@ -1277,8 +1272,8 @@
 
 ;; Extracts double-quoted strings in generator files (xa_lean/xa_opt/xa_render) within buf[pos..end) to index template decls.
 (def- index-quoted-templates-loop ((buf str) (pos i64) (end i64) (ln i64) (tmpl-mode sym) (idx SymIndex)) -> SymIndex
-  (let ((q0 (bytes-find-byte buf pos 34)))
-    (if (or (fx< q0 0) (fx>= q0 end))
+  (let ((q0 (bytes-find-byte-in buf pos end 34)))
+    (if (fx< q0 0)
       idx
       (let ((q1 (scan-str-lit-end buf (fx+ q0 1) end)))
         (if (fx< q1 0)
@@ -1298,7 +1293,7 @@
                                  (i1 (if (and (fx<= (fx+ t0 3) q1) (lean-tmpl-start-p (byte buf t0)))
                                        (index-lean-decl-at buf t0 q1 ln idx)
                                        idx))
-                                 (inv-hit (if (fx>= slen 11) (bytes-find-byte buf s0 73) -1)))
+                                 (inv-hit (if (fx>= slen 11) (bytes-find-byte-in buf s0 q1 73) -1)))
                             (if (and (fx>= inv-hit 0) (fx<= (fx+ inv-hit 11) q1))
                               (index-lean-invariant (sub buf inv-hit q1) ln i1)
                               i1)))
@@ -1366,8 +1361,8 @@
   (let ((q1 (scan-str-lit-end buf (fx+ q0 1) end)))
     (if (fx< q1 0)
       t
-      (let ((nq (bytes-find-byte buf (fx+ q1 1) 34)))
-        (if (or (fx< nq 0) (fx>= nq end))
+      (let ((nq (bytes-find-byte-in buf (fx+ q1 1) end 34)))
+        (if (fx< nq 0)
           nil
           (quote-parity-loop buf nq end))))))
 
@@ -1375,8 +1370,8 @@
 (def- index-aln-q-nosemi ((buf str) (pos i64) (end i64) (next-dq i64) (ln i64) (idx SymIndex)) -> (pair bool SymIndex)
   (if (fx< next-dq 0)
     (cons nil idx)
-    (let ((lp0 (bytes-find-byte buf pos 40)))
-      (if (and (fx>= lp0 0) (fx< lp0 next-dq))
+    (let ((lp0 (bytes-find-byte-in buf pos next-dq 40)))
+      (if (fx>= lp0 0)
         (let ((idx2 (if (and (fx<= (fx+ lp0 8) end)
                              (let ((b1 (byte buf (fx+ lp0 1))))
                                (or (fx= b1 114) (fx= b1 101) (fx= b1 108) (fx= b1 120))))
@@ -1387,8 +1382,8 @@
           (if (fx< q1 0)
             (cons t idx)
             (let* ((nxt (fx+ q1 1))
-                   (q0 (if (fx< nxt end) (bytes-find-byte buf nxt 34) -1)))
-              (if (or (fx< q0 0) (fx>= q0 end))
+                   (q0 (if (fx< nxt end) (bytes-find-byte-in buf nxt end 34) -1)))
+              (if (fx< q0 0)
                 (cons nil idx)
                 (index-aln-q-nosemi buf nxt end q0 ln idx)))))))))
 
@@ -1439,18 +1434,17 @@
                             idx)))
                        (t idx)))
                (idx2 (if (and (fx>= nb 0) (fx< nb cend))
-                       (let ((bpos (if (fx< nb i0) (bytes-find-byte buf i0 96) nb)))
-                         (if (and (fx>= bpos 0) (fx< bpos cend))
+                       (let ((bpos (if (fx< nb i0) (bytes-find-byte-in buf i0 cend 96) nb)))
+                         (if (fx>= bpos 0)
                            (index-embed-forms-loop buf bpos cend ln idx1)
                            idx1))
                        idx1)))
           (if (and (fx>= nq 0) (fx< nq cend))
-            (let ((q0 (if (fx< nq i0) (bytes-find-byte buf i0 34) nq)))
-              (if (or (fx< q0 0) (fx>= q0 cend))
+            (let ((q0 (if (fx< nq i0) (bytes-find-byte-in buf i0 cend 34) nq)))
+              (if (fx< q0 0)
                 idx2
                 (let* ((bar0 (if (and (fx>= nbar 0) (fx< nbar cend))
-                               (let ((bp (if (fx< nbar i0) (bytes-find-byte buf i0 124) nbar)))
-                                 (if (and (fx>= bp 0) (fx< bp cend)) bp -1))
+                               (if (fx< nbar i0) (bytes-find-byte-in buf i0 cend 124) nbar)
                                -1))
                        (idx3 (index-aln-quoted-loop buf i0 cend i0 (fx>= bar0 0) q0 bar0 ln idx2)))
                   (if (or (eq tmpl-mode 'none) (eq tmpl-mode 'embed))
@@ -1491,7 +1485,7 @@
                     (idx1 (index-aln-line-range buf cstart cend t ln tmpl-mode nb1 nq1 nbar1 idx)))
                (index-aln-file-loop buf nxt n (fx+ ln 1) tmpl-mode has-cr (cdr st) nq1 ns nb1 nsq nbar1 idx1)))))
         ((not has-q)
-         ;; Quote-free line: cannot change in-str or contain quoted forms.
+         ;; Quote-free line: cannot change in-str; fast-skip lines indented >= 3 spaces without backticks or quotes.
          (let ((nb1 (next-byte-cached buf pos nb 96)))
            (if (or (fx>= pos end) (fx= (byte buf pos) 59))
              (index-aln-file-loop buf nxt n (fx+ ln 1) tmpl-mode has-cr nil nq1 ns nb1 nsq nbar idx)
@@ -1614,8 +1608,11 @@
              (ns (bytes-find-byte content 0 59))
              (nb (bytes-find-byte content 0 96))
              (nsq (bytes-find-byte content 0 39))
-             (nbar (bytes-find-byte content 0 124)))
-        (index-aln-file-loop content 0 n 1 tmpl-mode has-cr nil nq ns nb nsq nbar (map)))
+             (nbar (bytes-find-byte content 0 124))
+             (res (index-aln-file-loop content 0 n 1 tmpl-mode has-cr nil nq ns nb nsq nbar (map))))
+        (if (sde/sde-has-parse-s-ci-p content n)
+          (cons (sde/sde-index-parse-s-file content n (car res)) (cdr res))
+          res))
       (let ((init-state (if (eq kind 'lean) 0 nil)))
         (index-source-loop (s/split-lines content) 1 kind init-state (map))))))
 

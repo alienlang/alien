@@ -395,12 +395,16 @@
       (cons 'routine (cons (car (cdr r)) (cons (car (cdr (cdr r)))
         (cons '-> (cons (list (car r3)) (cons '(attrs noguard) (cdr r3))))))))))
 
+;; Evaluate a `(parse-s nm ps rets attrs src)` spec (or bare routine string) into an AIR `(routine ...)` form.
+(def xa-air-rt-parse-s-eval (it)
+  (car (xa-std-parse-lisp (if (stringp it) it (nth 5 it)))))
+
 ;; Expand one compact routine entry (full, numeric-template, or compact noguard) into full AIR.
 (def- xa-air-rt-w1n-expand-one (it nvec smap)
   (let* ((a2 (car (cdr (cdr it))))
          (a3 (cdr (cdr (cdr it))))
          (r (cond
-              ((eq (car it) 'parse-s) (xa-air-rt-w1n-norm-hdr (car (xa-std-parse-lisp (nth 5 it)))))
+              ((eq (car it) 'parse-s) (xa-air-rt-w1n-norm-hdr (xa-air-rt-parse-s-eval it)))
               ((and (pairp a3) (eq (car a3) '->)) it)
               ((numberp a2)
                (let ((e (xa-air-rt-w1n-num-lookup a2 nvec)))
@@ -540,8 +544,8 @@
   (let* ((s0 (get cm "smap"))
          (smap1 (if (null s0) (xa-air-rt-w1n-make-smap (xa-air-rt-w1n-stmpl)) s0))
          (cm1 (if (null s0) (put cm "smap" smap1) cm))
-         (src (if (eq kind 'ffi) (xa-air-rt-pal-ffi-expand it)
-                (if (stringp it) (car (xa-std-parse-lisp it)) it))))
+         (it1 (if (or (stringp it) (and (pairp it) (eq (car it) 'parse-s))) (xa-air-rt-parse-s-eval it) it))
+         (src (if (eq kind 'ffi) (xa-air-rt-pal-ffi-expand it1) it1)))
     (cond
       ((eq kind 'w1n)
        (let ((v0 (get cm1 "w1n")))
@@ -905,34 +909,24 @@
   '(
     (routine "rt_w1n_f64_vec_scale_u_slow" 10 ((v val) (sc f64) (n i64)) n ()
       (((call-void "rt_w1d_f64_scale_lanes" (+ p 16) (+ (val->i64 v) 11) n sc)) ((ret (i64->val (or p 5))))))
-    (routine "rt_w1n_fmt_u64_d8" (($x7 u neg)) val
-      (if (u< u 1000000)
-        ($x8
-          (tbl_i (+ (val->i64 (data "rt_d_digits100")) 14)
-           q ($x19 u 109951163 40) r ($x18 u q 10000)
-           rhi ($x19 r 5243 19) rlo ($x18 r rhi 100)
-           lo4 ($x20 (zext i64 ($x30 rhi)) (zext i64 ($x30 rlo)) 16) out_d 0 slen 0)
-          (if (u< q 10)
-            (progn ($x10 out_d ($x20 (+ q 48) lo4 8) slen 5))
-            (progn ($x10 out_d ($x20 (zext i64 (load i16 (i64->ptr (+ tbl_i (shl q 1))) 0)) lo4 16) slen 6)))
-          ($x12 neg (progn (set! out_d ($x28 out_d 8 45)) ($x23 slen 1)))
-          ($x8 (hp (hp-get) end (+ hp 24))
-            ($x1 55 (((tailcall "rt_w1n_fmt_short_slow" out_d slen) 6160 slen (((store i64 p 16 out_d))))))))
-        (let* (($x1 27 ((u sw_o))))
-          (if (u< u 10000000)
-            ($x9 (digits (shr sw_o 8) hp (hp-get))
-              ($x13 neg
-                (let ((end i64 (+ hp 24)))
-                  ($x1 55 (((tailcall "rt_w1n_fmt_short_slow" digits 7) 6160 7 (((store i64 p 16 digits)))))))
-                ($x9 (out_d (or (shl digits 8) 45) end (+ hp 32))
-                  ($x1 55 (((tailcall "rt_w1n_fmt_short_slow" out_d 8) 8208 8
-                             (((store i64 p 16 out_d)) ((store i64 p 24 0)))))))))
-            ($x8 (hp (hp-get) end (+ hp 32))
-              ($x13 neg
-                (progn ($x1 55 (((tailcall "rt_w1n_fmt_short_slow" sw_o 8) 8208 8
-                                  (((store i64 p 16 sw_o)) ((store i64 p 24 0)))))))
-                (progn ($x1 55 (((tailcall "rt_w1n_fmt_neg8_slow" sw_o) 8208 9
-                                  (((store i64 p 24 0)) ((store i8 p 16 (trunc i8 45))) ((store i64 p 17 sw_o)))))))))))))
+    (parse-s "rt_w1n_fmt_u64_d8" (($x7 u neg)) (val) (attrs noguard)
+      "(routine \"rt_w1n_fmt_u64_d8\" (($x7 u neg)) -> (val) (attrs noguard) (if (u< u 1000000) ($x8 (
+      tbl_i (+ (val->i64 (data \"rt_d_digits100\")) 14) q ($x19 u 109951163 40) r ($x18 u q 10000) rhi ($x19 r 5243 19)
+      rlo ($x18 r rhi 100) lo4 ($x20 (zext i64 ($x30 rhi)) (zext i64 ($x30 rlo)) 16) out_d 0 slen 0) (if (u< q 10)
+      (progn ($x10 out_d ($x20 (+ q 48) lo4 8) slen 5))
+      (progn ($x10 out_d ($x20 (zext i64 (load i16 (i64->ptr (+ tbl_i (shl q 1))) 0)) lo4 16) slen 6)))
+      ($x12 neg (progn (set! out_d ($x28 out_d 8 45)) ($x23 slen 1))) ($x8 (hp (hp-get) end (+ hp 24))
+      ($x1 55 (((tailcall \"rt_w1n_fmt_short_slow\" out_d slen) 6160 slen (((store i64 p 16 out_d))))))))
+      (let* (($x1 27 ((u sw_o)))) (if (u< u 10000000) ($x9 (digits (shr sw_o 8) hp (hp-get)) ($x13 neg
+      (let ((end i64 (+ hp 24)))
+      ($x1 55 (((tailcall \"rt_w1n_fmt_short_slow\" digits 7) 6160 7 (((store i64 p 16 digits))))))) ($x9
+      (out_d (or (shl digits 8) 45) end (+ hp 32)) ($x1 55
+      (((tailcall \"rt_w1n_fmt_short_slow\" out_d 8) 8208 8 (((store i64 p 16 out_d)) ((store i64 p 24 0)))))))))
+      ($x8 (hp (hp-get) end (+ hp 32)) ($x13 neg (progn
+      ($x1 55 (((tailcall \"rt_w1n_fmt_short_slow\" sw_o 8) 8208 8 (((store i64 p 16 sw_o)) ((store i64 p 24 0)))))))
+      (progn ($x1 55
+      (((tailcall \"rt_w1n_fmt_neg8_slow\" sw_o) 8208 9
+      (((store i64 p 24 0)) ((store i8 p 16 (trunc i8 45))) ((store i64 p 17 sw_o)))))))))))))")
     (routine "rt_w1n_fmt_u64_long" (($x7 u neg)) val
       ($x8 (q1 ($x17 u -6067343680855748867 26) r0 (- u (* q1 100000000)))
         (if (u>= q1 10000)
@@ -947,22 +941,16 @@
             ($x32 q1 p0)
             ($x31 r0 dst 0)
             (ret (i64->val (or hp 2)))))))
-    (routine "rt_w1n_fmt_u64_d16" (($x7 q1 r0 neg)) val
-      ($x8
-        (qa ($x19 q1 109951163 40) qb ($x18 q1 qa 10000) qal ($x34 qa)
-         tot_len ($x40 qal 12 neg) totb (select (u<= tot_len 15) 32 40) hp (hp-get) end (+ hp totb))
-        ($x16 (or (u< end hp) (u> end (hl-get))) "rt_w1n_fmt_u64_long_diet" (+ (* q1 100000000) r0) neg)
-        (hp-set end)
-        (let* ((p ptr (i64->ptr hp)) (p0 ptr (ptr+ p (+ 16 neg)))
-               (pb ptr (ptr+ p0 qal)) (tbl_i i64 (+ (val->i64 (data "rt_d_digits100")) 14)))
-          ($x3 p 0 (or (shl totb 8) 16) 8 tot_len (- totb 8) 0)
-          (if (!= neg 0) (store i8 p 16 (trunc i8 45)))
-          ($x32 qa p0)
-          ($x8 (qbh ($x19 qb 5243 19) qbl ($x18 qb qbh 100))
-            (store i16 pb 0 ($x30 qbh))
-            (store i16 pb 2 ($x30 qbl)))
-          ($x31 r0 pb 4)
-          (ret (i64->val (or hp 2))))))))
+    (parse-s "rt_w1n_fmt_u64_d16" (($x7 q1 r0 neg)) (val) (attrs noguard)
+      "(routine \"rt_w1n_fmt_u64_d16\" (($x7 q1 r0 neg)) -> (val) (attrs noguard) ($x8 (qa ($x19 q1 109951163 40)
+      qb ($x18 q1 qa 10000) qal ($x34 qa) tot_len ($x40 qal 12 neg) totb (select (u<= tot_len 15) 32 40) hp (hp-get)
+      end (+ hp totb))
+      ($x16 (or (u< end hp) (u> end (hl-get))) \"rt_w1n_fmt_u64_long_diet\" (+ (* q1 100000000) r0) neg) (hp-set end)
+      (let* ((p ptr (i64->ptr hp)) (p0 ptr (ptr+ p (+ 16 neg))) (pb ptr (ptr+ p0 qal))
+      (tbl_i i64 (+ (val->i64 (data \"rt_d_digits100\")) 14))) ($x3 p 0 (or (shl totb 8) 16) 8 tot_len (- totb 8) 0)
+      (if (!= neg 0) (store i8 p 16 (trunc i8 45))) ($x32 qa p0)
+      ($x8 (qbh ($x19 qb 5243 19) qbl ($x18 qb qbh 100)) (store i16 pb 0 ($x30 qbh)) (store i16 pb 2 ($x30 qbl)))
+      ($x31 r0 pb 4) (ret (i64->val (or hp 2))))))")))
 
 ;; Compact f64 ops and u64 format routines (part 3).
 (def- xa-air-rt-w1n-grpa-3 ()
@@ -981,177 +969,107 @@
 ;; Compact Ryu formatting routines (part 1).
 (def- xa-air-rt-w1n-grpb-1 ()
   '(
-    (routine "rt_ryu_format" (($x7 abs_bits sign) (buf ptr)) i64
-      ($x9 (ieee_exp (shr abs_bits 52))
-        ($x16 (u>= (- ieee_exp 872) 421) "rt_ryu" abs_bits sign buf)
-        ($x8
-          (ieee_mant (and abs_bits 4503599627370495) m2 (or ieee_mant 4503599627370496)
-           e2 (- ieee_exp 1077) mm_shift (select (!= ieee_mant 0) 1 0)
-           even (xor (and ieee_mant 1) 1) mv (shl m2 2) ix 0 tbl 0
-           jf ($x28 sign 8 ($x20 (shl even 9) mm_shift 13)))
-          (if (>= e2 0)
-            ($x9 (q (- ($x19 e2 78913 18) (select (> e2 3) 1 0)))
-              ($x10 ix q tbl (val->i64 (data "rt_d_w1n_ryu_hot_inv"))
-                jf (or jf ($x20 (+ (- (+ ($x19 q 1217359 19) q) e2) 61) q 16)))
-              (if (<= q 21)
-                (let* ((dp ptr (ptr+ (i64->ptr (val->i64 (data "rt_d_w1n_p5div"))) (shl q 4)))
-                       ($x2 inv (load i64 dp 0) lim (load i64 dp 8)))
-                  (if (u<= (* mv -3689348814741910323) 3689348814741910323)
-                    ($x15 (u<= (* mv inv) lim) jf (or jf 1024))
-                    ($x12 even
-                      ($x15 (u<= (* (- mv (+ 1 mm_shift)) inv) lim) jf (or jf 2048))
-                      ($x15 (u<= (* (+ mv 2) inv) lim) jf (or jf 4096)))))))
-            ($x8 (ae2 (- 0 e2) q (- ($x19 ae2 732923 20) (select (> ae2 1) 1 0)) ii (- ae2 q))
-              ($x10 ix ii tbl (val->i64 (data "rt_d_w1n_ryu_hot_pos"))
-                jf (or jf ($x20 (+ (- q ($x19 ii 1217359 19)) 60) (+ q e2) 16)))
-              (if (<= q 1)
-                (set! jf (or jf (select (!= even 0) 3072 5120)))
-                (if (< q 63) ($x13 (and mv (- (shl 1 q) 1)) (set! jf (or jf 1024)))))))
-          (let* ((ep ptr (ptr+ (i64->ptr tbl) (shl ix 4)))
-                 ($x2 elo (load i64 ep 0) ehi (load i64 ep 8) jj (and jf 63) sh (- 64 jj))
-                 ($x1 36 ((mv rl rh rm)))
-                 ($x2 vr ($x35 rm rh rl) mp (+ mv 2))
-                 ($x1 36 ((mp pl ph pm)))
-                 ($x2 vp (- ($x35 pm ph pl) ($x21 jf 12 1)) mn (- mv (+ 1 ($x21 jf 13 1))))
-                 ($x1 36 ((mn nl nh nm))))
-            (tailcall "rt_w1n_ryu_shorten" vr vp ($x35 nm nh nl) jf buf)))))
-    (routine "rt_ryu" (($x7 abs_bits sign) (buf ptr)) i64
-      ($x8
-        (ieee_exp (shr abs_bits 52) ieee_mant (and abs_bits 4503599627370495)
-         m2 (select (== ieee_exp 0) ieee_mant (or ieee_mant 4503599627370496))
-         e2 (- (select (== ieee_exp 0) 1 ieee_exp) 1077)
-         mm_shift (select (or (!= ieee_mant 0) (u<= ieee_exp 1)) 1 0)
-         even (xor (and ieee_mant 1) 1) mv (shl m2 2) ix 0
-         jf ($x28 sign 8 ($x20 (shl even 9) mm_shift 13)))
-        (if (>= e2 0)
-          ($x9 (q (- ($x19 e2 78913 18) (select (> e2 3) 1 0)))
-            ($x10 ix q jf (or jf ($x20 (+ (- (+ ($x19 q 1217359 19) q) e2) 61) q 16)))
-            (if (<= q 21)
-              (let* ((dp ptr (ptr+ (i64->ptr (val->i64 (data "rt_d_w1n_p5div"))) (shl q 4)))
-                     ($x2 inv (load i64 dp 0) lim (load i64 dp 8)))
-                (if (u<= (* mv -3689348814741910323) 3689348814741910323)
-                  ($x15 (u<= (* mv inv) lim) jf (or jf 1024))
-                  ($x12 even
-                    ($x15 (u<= (* (- mv (+ 1 mm_shift)) inv) lim) jf (or jf 2048))
-                    ($x15 (u<= (* (+ mv 2) inv) lim) jf (or jf 4096)))))))
-          ($x8 (ae2 (- 0 e2) q (- ($x19 ae2 732923 20) (select (> ae2 1) 1 0)) ii (- ae2 q))
-            ($x10 ix ii jf (or jf ($x20 (+ (- q ($x19 ii 1217359 19)) 60) (+ q e2) 16)))
-            (if (<= q 1)
-              (set! jf (or jf (select (!= even 0) 3072 5120)))
-              (if (< q 63) ($x13 (and mv (- (shl 1 q) 1)) (set! jf (or jf 1024)))))))
-        (let-mv ((elo i64) (ehi i64))
-          (call "rt_ryu_ent_mv" ix (select (>= e2 0) 1 0))
-          (let* (($x2 jj (and jf 63) sh (- 64 jj)) ($x1 36 ((mv rl rh rm)))
-                 ($x2 vr ($x35 rm rh rl) mp (+ mv 2)) ($x1 36 ((mp pl ph pm)))
-                 ($x2 vp (- ($x35 pm ph pl) ($x21 jf 12 1)) mn (- mv (+ 1 ($x21 jf 13 1))))
-                 ($x1 36 ((mn nl nh nm))))
-            (tailcall "rt_w1n_ryu_shorten" vr vp ($x35 nm nh nl) jf buf)))))))
+    (parse-s "rt_ryu_format" (($x7 abs_bits sign) (buf ptr)) (i64) (attrs noguard)
+      "(routine \"rt_ryu_format\" (($x7 abs_bits sign) (buf ptr)) -> (i64) (attrs noguard) ($x9
+      (ieee_exp (shr abs_bits 52)) ($x16 (u>= (- ieee_exp 872) 421) \"rt_ryu\" abs_bits sign buf) ($x8 (
+      ieee_mant (and abs_bits 4503599627370495) m2 (or ieee_mant 4503599627370496) e2 (- ieee_exp 1077)
+      mm_shift (select (!= ieee_mant 0) 1 0) even (xor (and ieee_mant 1) 1) mv (shl m2 2) ix 0 tbl 0
+      jf ($x28 sign 8 ($x20 (shl even 9) mm_shift 13))) (if (>= e2 0) ($x9
+      (q (- ($x19 e2 78913 18) (select (> e2 3) 1 0))) ($x10 ix q tbl (val->i64 (data \"rt_d_w1n_ryu_hot_inv\")) jf
+      (or jf ($x20 (+ (- (+ ($x19 q 1217359 19) q) e2) 61) q 16))) (if (<= q 21) (let*
+      ((dp ptr (ptr+ (i64->ptr (val->i64 (data \"rt_d_w1n_p5div\"))) (shl q 4)))
+      ($x2 inv (load i64 dp 0) lim (load i64 dp 8))) (if (u<= (* mv -3689348814741910323) 3689348814741910323)
+      ($x15 (u<= (* mv inv) lim) jf (or jf 1024)) ($x12 even
+      ($x15 (u<= (* (- mv (+ 1 mm_shift)) inv) lim) jf (or jf 2048))
+      ($x15 (u<= (* (+ mv 2) inv) lim) jf (or jf 4096))))))) ($x8
+      (ae2 (- 0 e2) q (- ($x19 ae2 732923 20) (select (> ae2 1) 1 0)) ii (- ae2 q)) ($x10 ix ii tbl
+      (val->i64 (data \"rt_d_w1n_ryu_hot_pos\")) jf (or jf ($x20 (+ (- q ($x19 ii 1217359 19)) 60) (+ q e2) 16)))
+      (if (<= q 1) (set! jf (or jf (select (!= even 0) 3072 5120)))
+      (if (< q 63) ($x13 (and mv (- (shl 1 q) 1)) (set! jf (or jf 1024))))))) (let*
+      ((ep ptr (ptr+ (i64->ptr tbl) (shl ix 4)))
+      ($x2 elo (load i64 ep 0) ehi (load i64 ep 8) jj (and jf 63) sh (- 64 jj)) ($x1 36 ((mv rl rh rm)))
+      ($x2 vr ($x35 rm rh rl) mp (+ mv 2)) ($x1 36 ((mp pl ph pm)))
+      ($x2 vp (- ($x35 pm ph pl) ($x21 jf 12 1)) mn (- mv (+ 1 ($x21 jf 13 1)))) ($x1 36 ((mn nl nh nm))))
+      (tailcall \"rt_w1n_ryu_shorten\" vr vp ($x35 nm nh nl) jf buf)))))")
+    (parse-s "rt_ryu" (($x7 abs_bits sign) (buf ptr)) (i64) (attrs noguard)
+      "(routine \"rt_ryu\" (($x7 abs_bits sign) (buf ptr)) -> (i64) (attrs noguard) ($x8 (ieee_exp (shr abs_bits 52)
+      ieee_mant (and abs_bits 4503599627370495) m2 (select (== ieee_exp 0) ieee_mant (or ieee_mant 4503599627370496))
+      e2 (- (select (== ieee_exp 0) 1 ieee_exp) 1077) mm_shift (select (or (!= ieee_mant 0) (u<= ieee_exp 1)) 1 0)
+      even (xor (and ieee_mant 1) 1) mv (shl m2 2) ix 0 jf ($x28 sign 8 ($x20 (shl even 9) mm_shift 13))) (if (>= e2 0)
+      ($x9 (q (- ($x19 e2 78913 18) (select (> e2 3) 1 0)))
+      ($x10 ix q jf (or jf ($x20 (+ (- (+ ($x19 q 1217359 19) q) e2) 61) q 16))) (if (<= q 21) (let*
+      ((dp ptr (ptr+ (i64->ptr (val->i64 (data \"rt_d_w1n_p5div\"))) (shl q 4)))
+      ($x2 inv (load i64 dp 0) lim (load i64 dp 8))) (if (u<= (* mv -3689348814741910323) 3689348814741910323)
+      ($x15 (u<= (* mv inv) lim) jf (or jf 1024)) ($x12 even
+      ($x15 (u<= (* (- mv (+ 1 mm_shift)) inv) lim) jf (or jf 2048))
+      ($x15 (u<= (* (+ mv 2) inv) lim) jf (or jf 4096))))))) ($x8
+      (ae2 (- 0 e2) q (- ($x19 ae2 732923 20) (select (> ae2 1) 1 0)) ii (- ae2 q))
+      ($x10 ix ii jf (or jf ($x20 (+ (- q ($x19 ii 1217359 19)) 60) (+ q e2) 16))) (if (<= q 1)
+      (set! jf (or jf (select (!= even 0) 3072 5120)))
+      (if (< q 63) ($x13 (and mv (- (shl 1 q) 1)) (set! jf (or jf 1024))))))) (let-mv ((elo i64) (ehi i64))
+      (call \"rt_ryu_ent_mv\" ix (select (>= e2 0) 1 0)) (let*
+      (($x2 jj (and jf 63) sh (- 64 jj)) ($x1 36 ((mv rl rh rm))) ($x2 vr ($x35 rm rh rl) mp (+ mv 2))
+      ($x1 36 ((mp pl ph pm))) ($x2 vp (- ($x35 pm ph pl) ($x21 jf 12 1)) mn (- mv (+ 1 ($x21 jf 13 1))))
+      ($x1 36 ((mn nl nh nm)))) (tailcall \"rt_w1n_ryu_shorten\" vr vp ($x35 nm nh nl) jf buf)))))")))
 
 ;; Compact Ryu formatting routines (part 2).
 (def- xa-air-rt-w1n-grpb-2 ()
   '(
-    (routine "rt_ryu_emit_digits" (($x7 vr e10_tot sign) (buf ptr)) i64
-      ($x16 (u>= vr 100000000) "rt_w1n_ryu_emit_long" vr e10_tot sign buf)
-      ($x8 (olen ($x33 vr select) exp (- (+ e10_tot olen) 1))
-        ($x16 (u>= (+ exp 4) 19) "rt_w1n_ryu_emit_sci" vr olen exp sign buf)
-        (let* ((p ptr (ptr+ buf sign)) ($x1 27 ((vr sw_o))))
-          (if (u< exp 15)
-            ($x9 (int_d (+ exp 1))
-              (if (u<= olen int_d)
-                (progn ($x3 p (- olen 8) sw_o olen 3472328296227680304 (+ olen 8) 3472328296227680304)
-                  (store i16 p int_d (trunc i16 12334))
-                  ($x12 sign (store i8 buf 0 (trunc i8 45)))
-                  (ret ($x40 sign int_d 2)))
-                ($x9 (d0 (shr sw_o (shl (- 8 olen) 3)))
-                  ($x3 p 0 d0 (+ int_d 1) (shr d0 (shl int_d 3)))
-                  ($x4 p int_d 46)
-                  ($x12 sign (store i8 buf 0 (trunc i8 45)))
-                  (ret ($x40 sign olen 1)))))
-            (progn ($x3 p 0 3472328296227680304 (- (- (+ olen 1) exp) 8) sw_o)
-              (store i16 p 0 (trunc i16 11824))
-              ($x12 sign (store i8 buf 0 (trunc i8 45)))
-              (ret (- ($x40 sign olen 1) exp)))))))
-    (routine "rt_w1n_ryu_emit_sci" (($x7 vr olen exp sign) (buf ptr)) i64
-      (let*
-        ((p ptr (ptr+ buf sign))
-         ($x2 kk (select (== olen 1) 2 olen) xx
-           (select (== olen 1) (* vr 10) vr) aexp (select (< exp 0) (- 0 exp) exp) ew
-           ($x20 101 (select (< exp 0) 45 43) 8) el 3))
-        (if (u< aexp 10)
-          (set! ew ($x20 ew (+ aexp 48) 16))
-          (if (u< aexp 100)
-            ($x9 (t ($x19 aexp 103 10)) ($x10 ew (or ew ($x20 (shl (+ t 48) 16) (+ ($x18 aexp t 10) 48) 24)) el 4))
-            ($x8 (h ($x19 aexp 5243 19) r ($x18 aexp h 100) t ($x19 r 103 10))
-              ($x10 ew (or ew ($x28 (+ h 48) 16 ($x20 (shl (+ t 48) 24) (+ ($x18 r t 10) 48) 32))) el 5))))
-        (let (($x2 rx xx rk kk) (re ptr (ptr+ p (+ kk 1))))
-          (while (> rk 0)
-            (let* (($x2 q ($x17 rx -6067343680855748867 26) rr ($x18 rx q 100000000)) ($x1 27 ((rr dw))))
-              (store i64 re -8 dw)
-              ($x10 rx q re (ptr+ re -8))
-              ($x24 rk 8))))
-        (store i16 p 0 (trunc i16 (or (zext i64 (load i8 p 1)) 11776)))
-        (store i64 p (+ kk 1) ew)
-        ($x12 sign (store i8 buf 0 (trunc i8 45)))
-        (ret ($x40 (+ sign kk) 1 el))))
-    (routine "rt_w1n_ryu_emit_long" (($x7 vr e10_tot sign) (buf ptr)) i64
-      ($x8 (hi ($x17 vr -6067343680855748867 26) lo (- vr (* hi 100000000)))
-        ($x16 (u>= hi 100000000) "rt_w1n_ryu_emit_d17" vr hi lo e10_tot sign buf)
-        ($x8 (hi_len ($x33 hi select) olen (+ hi_len 8) exp (- (+ e10_tot olen) 1))
-          ($x16 (u>= (+ exp 4) 19) "rt_w1n_ryu_emit_sci" vr olen exp sign buf)
-          (let*
-            ((p ptr (ptr+ buf sign))
-             ($x1 26 ((hi h1 hv ht hw hd sw_hi)))
-             (d_hi i64 (shr sw_hi (shl (- 8 hi_len) 3)))
-             ($x1 26 ((lo l1 lv lt lw ld sw_lo))))
-            (if (u< exp 15)
-              ($x9 (int_d (+ exp 1))
-                (if (u<= olen int_d)
-                  (progn ($x3 p 0 d_hi hi_len sw_lo olen 3472328296227680304)
-                    (store i16 p int_d (trunc i16 12334))
-                    ($x12 sign (store i8 buf 0 (trunc i8 45)))
-                    (ret ($x40 sign int_d 2)))
-                  (progn (store i64 p 0 d_hi)
-                    (if (u<= int_d hi_len)
-                      (progn (if (u< int_d hi_len) (store i64 p (+ int_d 1) (shr d_hi (shl int_d 3))))
-                        (store i64 p (+ hi_len 1) sw_lo))
-                      (progn ($x3 p hi_len sw_lo (+ int_d 1) (shr sw_lo (shl (- int_d hi_len) 3)))))
-                    ($x4 p int_d 46)
-                    ($x12 sign (store i8 buf 0 (trunc i8 45)))
-                    (ret ($x40 sign olen 1)))))
-              (progn ($x3 p 0 3472328296227680304 (- 1 exp) d_hi (+ (- 1 exp) hi_len) sw_lo)
-                (store i16 p 0 (trunc i16 11824))
-                ($x12 sign (store i8 buf 0 (trunc i8 45)))
-                (ret (- ($x40 sign olen 1) exp))))))))))
+    (parse-s "rt_ryu_emit_digits" (($x7 vr e10_tot sign) (buf ptr)) (i64) (attrs noguard)
+      "(routine \"rt_ryu_emit_digits\" (($x7 vr e10_tot sign) (buf ptr)) -> (i64) (attrs noguard)
+      ($x16 (u>= vr 100000000) \"rt_w1n_ryu_emit_long\" vr e10_tot sign buf) ($x8
+      (olen ($x33 vr select) exp (- (+ e10_tot olen) 1))
+      ($x16 (u>= (+ exp 4) 19) \"rt_w1n_ryu_emit_sci\" vr olen exp sign buf) (let*
+      ((p ptr (ptr+ buf sign)) ($x1 27 ((vr sw_o)))) (if (u< exp 15) ($x9 (int_d (+ exp 1)) (if (u<= olen int_d)
+      (progn ($x3 p (- olen 8) sw_o olen 3472328296227680304 (+ olen 8) 3472328296227680304)
+      (store i16 p int_d (trunc i16 12334)) ($x12 sign (store i8 buf 0 (trunc i8 45))) (ret ($x40 sign int_d 2)))
+      ($x9 (d0 (shr sw_o (shl (- 8 olen) 3))) ($x3 p 0 d0 (+ int_d 1) (shr d0 (shl int_d 3))) ($x4 p int_d 46)
+      ($x12 sign (store i8 buf 0 (trunc i8 45))) (ret ($x40 sign olen 1))))) (progn
+      ($x3 p 0 3472328296227680304 (- (- (+ olen 1) exp) 8) sw_o) (store i16 p 0 (trunc i16 11824))
+      ($x12 sign (store i8 buf 0 (trunc i8 45))) (ret (- ($x40 sign olen 1) exp)))))))")
+    (parse-s "rt_w1n_ryu_emit_sci" (($x7 vr olen exp sign) (buf ptr)) (i64) (attrs noguard)
+      "(routine \"rt_w1n_ryu_emit_sci\" (($x7 vr olen exp sign) (buf ptr)) -> (i64) (attrs noguard) (let*
+      ((p ptr (ptr+ buf sign)) ($x2 kk (select (== olen 1) 2 olen) xx (select (== olen 1) (* vr 10) vr) aexp
+      (select (< exp 0) (- 0 exp) exp) ew ($x20 101 (select (< exp 0) 45 43) 8) el 3)) (if (u< aexp 10)
+      (set! ew ($x20 ew (+ aexp 48) 16)) (if (u< aexp 100)
+      ($x9 (t ($x19 aexp 103 10)) ($x10 ew (or ew ($x20 (shl (+ t 48) 16) (+ ($x18 aexp t 10) 48) 24)) el 4))
+      ($x8 (h ($x19 aexp 5243 19) r ($x18 aexp h 100) t ($x19 r 103 10))
+      ($x10 ew (or ew ($x28 (+ h 48) 16 ($x20 (shl (+ t 48) 24) (+ ($x18 r t 10) 48) 32))) el 5)))) (let
+      (($x2 rx xx rk kk) (re ptr (ptr+ p (+ kk 1)))) (while (> rk 0) (let*
+      (($x2 q ($x17 rx -6067343680855748867 26) rr ($x18 rx q 100000000)) ($x1 27 ((rr dw)))) (store i64 re -8 dw)
+      ($x10 rx q re (ptr+ re -8)) ($x24 rk 8)))) (store i16 p 0 (trunc i16 (or (zext i64 (load i8 p 1)) 11776)))
+      (store i64 p (+ kk 1) ew) ($x12 sign (store i8 buf 0 (trunc i8 45))) (ret ($x40 (+ sign kk) 1 el))))")
+    (parse-s "rt_w1n_ryu_emit_long" (($x7 vr e10_tot sign) (buf ptr)) (i64) (attrs noguard)
+      "(routine \"rt_w1n_ryu_emit_long\" (($x7 vr e10_tot sign) (buf ptr)) -> (i64) (attrs noguard) ($x8
+      (hi ($x17 vr -6067343680855748867 26) lo (- vr (* hi 100000000)))
+      ($x16 (u>= hi 100000000) \"rt_w1n_ryu_emit_d17\" vr hi lo e10_tot sign buf) ($x8
+      (hi_len ($x33 hi select) olen (+ hi_len 8) exp (- (+ e10_tot olen) 1))
+      ($x16 (u>= (+ exp 4) 19) \"rt_w1n_ryu_emit_sci\" vr olen exp sign buf) (let* ((p ptr (ptr+ buf sign))
+      ($x1 26 ((hi h1 hv ht hw hd sw_hi))) (d_hi i64 (shr sw_hi (shl (- 8 hi_len) 3)))
+      ($x1 26 ((lo l1 lv lt lw ld sw_lo)))) (if (u< exp 15) ($x9 (int_d (+ exp 1)) (if (u<= olen int_d) (progn
+      ($x3 p 0 d_hi hi_len sw_lo olen 3472328296227680304) (store i16 p int_d (trunc i16 12334))
+      ($x12 sign (store i8 buf 0 (trunc i8 45))) (ret ($x40 sign int_d 2))) (progn (store i64 p 0 d_hi)
+      (if (u<= int_d hi_len)
+      (progn (if (u< int_d hi_len) (store i64 p (+ int_d 1) (shr d_hi (shl int_d 3)))) (store i64 p (+ hi_len 1) sw_lo))
+      (progn ($x3 p hi_len sw_lo (+ int_d 1) (shr sw_lo (shl (- int_d hi_len) 3))))) ($x4 p int_d 46)
+      ($x12 sign (store i8 buf 0 (trunc i8 45))) (ret ($x40 sign olen 1))))) (progn
+      ($x3 p 0 3472328296227680304 (- 1 exp) d_hi (+ (- 1 exp) hi_len) sw_lo) (store i16 p 0 (trunc i16 11824))
+      ($x12 sign (store i8 buf 0 (trunc i8 45))) (ret (- ($x40 sign olen 1) exp))))))))")))
 
 ;; Compact Ryu formatting routines (part 3).
 (def- xa-air-rt-w1n-grpb-3 ()
   '(
-    (routine "rt_w1n_ryu_emit_d17" (($x7 vr q1 r0 e10_tot sign) (buf ptr)) i64
-      ($x9 (exp (+ e10_tot 16))
-        ($x16 (u>= (+ exp 4) 19) "rt_w1n_ryu_emit_sci" vr 17 exp sign buf)
-        (let*
-          ((p ptr (ptr+ buf sign))
-           ($x2 d0 (shr (umulh q1 -6067343680855748867) 26) r1 ($x18 q1 d0 100000000))
-           ($x1 26 ((r1 m1 mv mt mw md sw_mid)))
-           ($x1 26 ((r0 l1 lv lt lw ld sw_lo))))
-          (if (u< exp 15)
-            ($x9 (int_d (+ exp 1))
-              ($x4 p 0 (+ d0 48))
-              (store i64 p 1 sw_mid)
-              (if (u<= int_d 9)
-                ($x9 (mid_k (- int_d 1))
-                  (if (u< mid_k 8) (store i64 p (+ int_d 1) (shr sw_mid (shl mid_k 3))))
-                  (store i64 p 10 sw_lo))
-                (progn ($x3 p 9 sw_lo (+ int_d 1) (shr sw_lo (shl (- int_d 9) 3)))))
-              ($x4 p int_d 46)
-              ($x12 sign (store i8 buf 0 (trunc i8 45)))
-              (ret (+ sign 18)))
-            (progn (store i64 p 0 3472328296227680304)
-              ($x4 p (- 1 exp) (+ d0 48))
-              ($x3 p (- 2 exp) sw_mid (- 10 exp) sw_lo)
-              (store i16 p 0 (trunc i16 11824))
-              ($x12 sign (store i8 buf 0 (trunc i8 45)))
-              (ret (- (+ sign 18) exp)))))))))
+    (parse-s "rt_w1n_ryu_emit_d17" (($x7 vr q1 r0 e10_tot sign) (buf ptr)) (i64) (attrs noguard)
+      "(routine \"rt_w1n_ryu_emit_d17\" (($x7 vr q1 r0 e10_tot sign) (buf ptr)) -> (i64) (attrs noguard)
+      ($x9 (exp (+ e10_tot 16)) ($x16 (u>= (+ exp 4) 19) \"rt_w1n_ryu_emit_sci\" vr 17 exp sign buf) (let*
+      ((p ptr (ptr+ buf sign)) ($x2 d0 (shr (umulh q1 -6067343680855748867) 26) r1 ($x18 q1 d0 100000000))
+      ($x1 26 ((r1 m1 mv mt mw md sw_mid))) ($x1 26 ((r0 l1 lv lt lw ld sw_lo)))) (if (u< exp 15) ($x9 (int_d (+ exp 1))
+      ($x4 p 0 (+ d0 48)) (store i64 p 1 sw_mid) (if (u<= int_d 9) ($x9 (mid_k (- int_d 1))
+      (if (u< mid_k 8) (store i64 p (+ int_d 1) (shr sw_mid (shl mid_k 3)))) (store i64 p 10 sw_lo))
+      (progn ($x3 p 9 sw_lo (+ int_d 1) (shr sw_lo (shl (- int_d 9) 3))))) ($x4 p int_d 46)
+      ($x12 sign (store i8 buf 0 (trunc i8 45))) (ret (+ sign 18))) (progn (store i64 p 0 3472328296227680304)
+      ($x4 p (- 1 exp) (+ d0 48)) ($x3 p (- 2 exp) sw_mid (- 10 exp) sw_lo) (store i16 p 0 (trunc i16 11824))
+      ($x12 sign (store i8 buf 0 (trunc i8 45))) (ret (- (+ sign 18) exp)))))))")))
 
 ;; Compact float, vector reduction, BLAS, and diet routines (part 1).
 (def- xa-air-rt-w1n-grpc-1 ()
@@ -1246,105 +1164,76 @@
 ;; Compact float, vector reduction, BLAS, and diet routines (part 2).
 (def- xa-air-rt-w1n-grpc-2 ()
   '(
-    (routine "rt_w1n_ryu_ent_cold" (($x7 q is_inv)) -> (i64 i64) (attrs noguard)
-      ($x9 (rem 0 blo 0 bhi 0 delta 0 corr 0)
-        ($x13 is_inv
-          (let*
-            ((bsp_a i64 (val->i64 (data "rt_d_ryu_bsp")))
-             (bsp_p ptr (i64->ptr bsp_a))
-             ($x2 bi ($x19 q 2521 16) bq (* bi 26)))
-            ($x10 rem (- q bq) blo (load i64 bsp_p (* bi 16)) bhi (load i64 bsp_p ($x22 bi 16 8)))
-            (if (== rem 0) (ret blo bhi))
-            (set! delta (- ($x19 q 1217359 19) ($x19 bq 1217359 19)))
-            ($x8 (csp_a (val->i64 (data "rt_d_ryu_csp")) cw ($x6 csp_a (* (shr q 5) 8)) sh (shl (and q 31) 1))
-              (set! corr ($x21 cw sh 3))))
-          (let*
-            ((binv_a i64 (val->i64 (data "rt_d_ryu_binv")))
-             (binv_p ptr (i64->ptr binv_a))
-             ($x2 bi ($x19 (+ q 25) 2521 16) bq (* bi 26)))
-            ($x10 rem (- bq q) blo (load i64 binv_p (* bi 16)) bhi (load i64 binv_p ($x22 bi 16 8)))
-            (if (== rem 0) (ret blo bhi))
-            (set! delta (- ($x19 bq 1217359 19) ($x19 q 1217359 19)))
-            ($x13 blo ($x24 bhi 1))
-            ($x24 blo 1)
-            ($x8 (cinv_a (val->i64 (data "rt_d_ryu_cinv")) cw ($x6 cinv_a (* (shr q 5) 8)) sh (shl (and q 31) 1))
-              (set! corr (+ ($x21 cw sh 3) 1)))))
-        (let*
-          ((p5_p ptr (i64->ptr (val->i64 (data "rt_d_ryu_p5"))))
-           ($x2 p5 (loadx i64 p5_p rem 8 0) p0_lo
-             (* blo p5) p0_hi (umulh blo p5) p1_lo (* bhi p5) p1_hi (umulh bhi p5) mid (+ p0_hi p1_lo) carry
-             (if (u< mid p0_hi) 1 0) top (+ p1_hi carry) sh_inv (- 64 delta) r_lo ($x20 (shr p0_lo delta) mid sh_inv)
-             r_hi ($x20 (shr mid delta) top sh_inv) f_lo (+ r_lo corr) f_hi (+ r_hi (if (u< f_lo r_lo) 1 0))))
-          (ret f_lo f_hi))))
-    (routine "rt_w1n_ryu_shorten" (($x7 vr vp vm jf) (buf ptr)) i64
-      ($x12 (and jf 3072) (tailcall "rt_ryu_shorten_slow" vr vp vm jf buf))
-      ($x9 (qvp0 ($x17 vp -3689348814741910323 3) qvm0 ($x17 vm -3689348814741910323 3))
-        ($x16 (u<= qvp0 qvm0) "rt_ryu_emit_digits" (+ vr (select (== vr vm) 1 0)) (sar jf 16) ($x21 jf 8 1) buf)
-        ($x9 (qvp1 ($x17 qvp0 -3689348814741910323 3) qvm1 ($x17 qvm0 -3689348814741910323 3))
-          (if (u<= qvp1 qvm1)
-            ($x8 (qvr0 ($x17 vr -3689348814741910323 3) ru0 ($x25 (u>= ($x18 vr qvr0 10) 5)))
-              (tailcall "rt_ryu_emit_digits" (+ qvr0 (select (== qvr0 qvm0) 1 ru0)) (+ (sar jf 16) 1)
-                ($x21 jf 8 1) buf)))
-          ($x9 (qvp2 ($x17 qvp1 -3689348814741910323 3) qvm2 ($x17 qvm1 -3689348814741910323 3))
-            (if (u<= qvp2 qvm2)
-              ($x8 (qvr1 ($x17 (shr vr 2) 2951479051793528259 2) ru1 ($x25 (u>= ($x18 vr qvr1 100) 50)))
-                (tailcall "rt_ryu_emit_digits" (+ qvr1 (select (== qvr1 qvm1) 1 ru1)) (+ (sar jf 16) 2)
-                  ($x21 jf 8 1) buf)))
-            (tailcall "rt_w1n_ryu_shorten_long" vr qvp2 qvm2 (+ (and jf -16) 196608) buf)))))
-    (routine "rt_w1n_ryu_shorten_long" (($x7 vr_in vp_in vm_in jf_in) (buf ptr)) i64
-      ($x9 (vp vp_in vm vm_in jf jf_in)
-        ($x1 52
-          ((($x17 vp -6067343680855748867 26) ($x17 vm -6067343680855748867 26) 524296)
-           (($x17 vp 3777893186295716171 11) ($x17 vm 3777893186295716171 11) 262148)
-           (($x17 (shr vp 2) 2951479051793528259 2) ($x17 (shr vm 2) 2951479051793528259 2) 131074)
-           (($x17 vp -3689348814741910323 3) ($x17 vm -3689348814741910323 3) 65537)))
-        ($x9 (vr ($x17 (shr vr_in 3) 2361183241434822607 4) rem (and jf 15))
-          ($x12 (and rem 8) (set! vr ($x17 vr -6067343680855748867 26)))
-          ($x12 (and rem 4) (set! vr ($x17 vr 3777893186295716171 11)))
-          ($x12 (and rem 2) (set! vr ($x17 (shr vr 2) 2951479051793528259 2)))
-          ($x12 (and rem 1) (set! vr ($x17 vr -3689348814741910323 3)))
-          (let ((p10 i64 1000) (t i64 0))
-            (while (< t rem) (set! p10 (* p10 10)) (set! t (+ t 1)))
-            (let ((ru i64 ($x25 (u>= ($x18 vr_in vr p10) (shr p10 1)))))
-              (tailcall "rt_ryu_emit_digits" (+ vr (select (== vr vm) 1 ru)) (sar jf 16) ($x21 jf 8 1) buf))))))))
+    (parse-s "rt_w1n_ryu_ent_cold" (($x7 q is_inv)) (i64 i64) (attrs noguard)
+      "(routine \"rt_w1n_ryu_ent_cold\" (($x7 q is_inv)) -> (i64 i64) (attrs noguard) ($x9
+      (rem 0 blo 0 bhi 0 delta 0 corr 0) ($x13 is_inv (let* ((bsp_a i64 (val->i64 (data \"rt_d_ryu_bsp\")))
+      (bsp_p ptr (i64->ptr bsp_a)) ($x2 bi ($x19 q 2521 16) bq (* bi 26)))
+      ($x10 rem (- q bq) blo (load i64 bsp_p (* bi 16)) bhi (load i64 bsp_p ($x22 bi 16 8)))
+      (if (== rem 0) (ret blo bhi)) (set! delta (- ($x19 q 1217359 19) ($x19 bq 1217359 19))) ($x8
+      (csp_a (val->i64 (data \"rt_d_ryu_csp\")) cw ($x6 csp_a (* (shr q 5) 8)) sh (shl (and q 31) 1))
+      (set! corr ($x21 cw sh 3)))) (let* ((binv_a i64 (val->i64 (data \"rt_d_ryu_binv\")))
+      (binv_p ptr (i64->ptr binv_a)) ($x2 bi ($x19 (+ q 25) 2521 16) bq (* bi 26)))
+      ($x10 rem (- bq q) blo (load i64 binv_p (* bi 16)) bhi (load i64 binv_p ($x22 bi 16 8)))
+      (if (== rem 0) (ret blo bhi)) (set! delta (- ($x19 bq 1217359 19) ($x19 q 1217359 19))) ($x13 blo ($x24 bhi 1))
+      ($x24 blo 1) ($x8
+      (cinv_a (val->i64 (data \"rt_d_ryu_cinv\")) cw ($x6 cinv_a (* (shr q 5) 8)) sh (shl (and q 31) 1))
+      (set! corr (+ ($x21 cw sh 3) 1))))) (let* ((p5_p ptr (i64->ptr (val->i64 (data \"rt_d_ryu_p5\")))) ($x2 p5
+      (loadx i64 p5_p rem 8 0) p0_lo (* blo p5) p0_hi (umulh blo p5) p1_lo (* bhi p5) p1_hi (umulh bhi p5) mid
+      (+ p0_hi p1_lo) carry (if (u< mid p0_hi) 1 0) top (+ p1_hi carry) sh_inv (- 64 delta) r_lo
+      ($x20 (shr p0_lo delta) mid sh_inv) r_hi ($x20 (shr mid delta) top sh_inv) f_lo (+ r_lo corr) f_hi
+      (+ r_hi (if (u< f_lo r_lo) 1 0)))) (ret f_lo f_hi))))")
+    (parse-s "rt_w1n_ryu_shorten" (($x7 vr vp vm jf) (buf ptr)) (i64) (attrs noguard)
+      "(routine \"rt_w1n_ryu_shorten\" (($x7 vr vp vm jf) (buf ptr)) -> (i64) (attrs noguard)
+      ($x12 (and jf 3072) (tailcall \"rt_ryu_shorten_slow\" vr vp vm jf buf)) ($x9
+      (qvp0 ($x17 vp -3689348814741910323 3) qvm0 ($x17 vm -3689348814741910323 3))
+      ($x16 (u<= qvp0 qvm0) \"rt_ryu_emit_digits\" (+ vr (select (== vr vm) 1 0)) (sar jf 16) ($x21 jf 8 1) buf)
+      ($x9 (qvp1 ($x17 qvp0 -3689348814741910323 3) qvm1 ($x17 qvm0 -3689348814741910323 3)) (if (u<= qvp1 qvm1)
+      ($x8 (qvr0 ($x17 vr -3689348814741910323 3) ru0 ($x25 (u>= ($x18 vr qvr0 10) 5)))
+      (tailcall \"rt_ryu_emit_digits\" (+ qvr0 (select (== qvr0 qvm0) 1 ru0)) (+ (sar jf 16) 1) ($x21 jf 8 1) buf)))
+      ($x9 (qvp2 ($x17 qvp1 -3689348814741910323 3) qvm2 ($x17 qvm1 -3689348814741910323 3)) (if (u<= qvp2 qvm2)
+      ($x8 (qvr1 ($x17 (shr vr 2) 2951479051793528259 2) ru1 ($x25 (u>= ($x18 vr qvr1 100) 50)))
+      (tailcall \"rt_ryu_emit_digits\" (+ qvr1 (select (== qvr1 qvm1) 1 ru1)) (+ (sar jf 16) 2) ($x21 jf 8 1) buf)))
+      (tailcall \"rt_w1n_ryu_shorten_long\" vr qvp2 qvm2 (+ (and jf -16) 196608) buf)))))")
+    (parse-s "rt_w1n_ryu_shorten_long" (($x7 vr_in vp_in vm_in jf_in) (buf ptr)) (i64) (attrs noguard)
+      "(routine \"rt_w1n_ryu_shorten_long\" (($x7 vr_in vp_in vm_in jf_in) (buf ptr)) -> (i64) (attrs noguard)
+      ($x9 (vp vp_in vm vm_in jf jf_in) ($x1 52
+      ((($x17 vp -6067343680855748867 26) ($x17 vm -6067343680855748867 26) 524296)
+      (($x17 vp 3777893186295716171 11) ($x17 vm 3777893186295716171 11) 262148)
+      (($x17 (shr vp 2) 2951479051793528259 2) ($x17 (shr vm 2) 2951479051793528259 2) 131074)
+      (($x17 vp -3689348814741910323 3) ($x17 vm -3689348814741910323 3) 65537))) ($x9
+      (vr ($x17 (shr vr_in 3) 2361183241434822607 4) rem (and jf 15))
+      ($x12 (and rem 8) (set! vr ($x17 vr -6067343680855748867 26)))
+      ($x12 (and rem 4) (set! vr ($x17 vr 3777893186295716171 11)))
+      ($x12 (and rem 2) (set! vr ($x17 (shr vr 2) 2951479051793528259 2)))
+      ($x12 (and rem 1) (set! vr ($x17 vr -3689348814741910323 3))) (let ((p10 i64 1000) (t i64 0))
+      (while (< t rem) (set! p10 (* p10 10)) (set! t (+ t 1))) (let
+      ((ru i64 ($x25 (u>= ($x18 vr_in vr p10) (shr p10 1)))))
+      (tailcall \"rt_ryu_emit_digits\" (+ vr (select (== vr vm) 1 ru)) (sar jf 16) ($x21 jf 8 1) buf))))))")))
 
 ;; Compact float, vector reduction, BLAS, and diet routines (part 3).
 (def- xa-air-rt-w1n-grpc-3 ()
   '(
-    (routine "rt_ryu_shorten_slow" (($x7 vr_in vp_in vm_in jf) (buf ptr)) i64
-      ($x9 (vr vr_in vp vp_in vm vm_in even ($x21 jf 9 1) vr_tz ($x21 jf 10 1) vm_tz ($x21 jf 11 1) removed 0
-           last_rem 0 m10 -3689348814741910323)
-        (while (== 1 1)
-          ($x9 (qvp ($x17 vp -6067343680855748867 26) qvm ($x17 vm -6067343680855748867 26))
-            (if (u<= qvp qvm) (break))
-            ($x8 (qvr ($x17 vr -6067343680855748867 26) rvr ($x18 vr qvr 100000000) top ($x19 rvr 112589991 50))
-              ($x10 vm_tz (select (== vm (* qvm 100000000)) vm_tz 0) vr_tz
-                (select (and (== last_rem 0) (== rvr (* top 10000000))) vr_tz 0) last_rem top vr qvr vp qvp vm qvm)
-              ($x23 removed 8))))
-        ($x9 (qvp4 ($x17 vp 3777893186295716171 11) qvm4 ($x17 vm 3777893186295716171 11))
-          (if (u> qvp4 qvm4)
-            ($x8 (qvr4 ($x17 vr 3777893186295716171 11) rvr4 ($x18 vr qvr4 10000) top4 ($x19 rvr4 67109 26))
-              ($x10 vm_tz (select (== vm (* qvm4 10000)) vm_tz 0) vr_tz
-                (select (and (== last_rem 0) (== rvr4 (* top4 1000))) vr_tz 0) last_rem top4 vr qvr4 vp qvp4 vm qvm4)
-              ($x23 removed 4))))
-        (while (== 1 1)
-          ($x9 (qvp ($x17 vp m10 3) qvm ($x17 vm m10 3))
-            (if (u<= qvp qvm) (break))
-            ($x8 (vm_rem ($x18 vm qvm 10) qvr ($x17 vr m10 3) vr_rem ($x18 vr qvr 10))
-              ($x10 vm_tz (select (== vm_rem 0) vm_tz 0) vr_tz
-                (select (== last_rem 0) vr_tz 0) last_rem vr_rem vr qvr vp qvp vm qvm)
-              (set! removed (+ removed 1)))))
-        ($x12 vm_tz
-          (while (== 1 1)
-            ($x8 (qvm ($x17 vm m10 3) vm_rem ($x18 vm qvm 10))
-              ($x12 vm_rem (break))
-              (set! vr_tz (select (== last_rem 0) vr_tz 0))
-              ($x8 (qvr ($x17 vr m10 3) vr_rem ($x18 vr qvr 10) qvp ($x17 vp m10 3))
-                ($x10 last_rem vr_rem vr qvr vp qvp vm qvm)
-                (set! removed (+ removed 1))))))
-        ($x15 (and (!= vr_tz 0) (== last_rem 5) (== (and vr 1) 0)) last_rem 4)
-        ($x15 (or (and (== vr vm) (or (== even 0) (== vm_tz 0))) (u>= last_rem 5)) vr (+ vr 1))
-        (tailcall "rt_ryu_emit_digits" vr (+ (sar jf 16) removed) ($x21 jf 8 1) buf)))
+    (parse-s "rt_ryu_shorten_slow" (($x7 vr_in vp_in vm_in jf) (buf ptr)) (i64) (attrs noguard)
+      "(routine \"rt_ryu_shorten_slow\" (($x7 vr_in vp_in vm_in jf) (buf ptr)) -> (i64) (attrs noguard) ($x9 (vr vr_in
+      vp vp_in vm vm_in even ($x21 jf 9 1) vr_tz ($x21 jf 10 1) vm_tz ($x21 jf 11 1) removed 0 last_rem 0
+      m10 -3689348814741910323) (while (== 1 1) ($x9
+      (qvp ($x17 vp -6067343680855748867 26) qvm ($x17 vm -6067343680855748867 26)) (if (u<= qvp qvm) (break))
+      ($x8 (qvr ($x17 vr -6067343680855748867 26) rvr ($x18 vr qvr 100000000) top ($x19 rvr 112589991 50)) ($x10 vm_tz
+      (select (== vm (* qvm 100000000)) vm_tz 0) vr_tz (select (and (== last_rem 0) (== rvr (* top 10000000))) vr_tz 0)
+      last_rem top vr qvr vp qvp vm qvm) ($x23 removed 8)))) ($x9
+      (qvp4 ($x17 vp 3777893186295716171 11) qvm4 ($x17 vm 3777893186295716171 11)) (if (u> qvp4 qvm4) ($x8
+      (qvr4 ($x17 vr 3777893186295716171 11) rvr4 ($x18 vr qvr4 10000) top4 ($x19 rvr4 67109 26)) ($x10 vm_tz
+      (select (== vm (* qvm4 10000)) vm_tz 0) vr_tz (select (and (== last_rem 0) (== rvr4 (* top4 1000))) vr_tz 0)
+      last_rem top4 vr qvr4 vp qvp4 vm qvm4) ($x23 removed 4)))) (while (== 1 1) ($x9
+      (qvp ($x17 vp m10 3) qvm ($x17 vm m10 3)) (if (u<= qvp qvm) (break)) ($x8
+      (vm_rem ($x18 vm qvm 10) qvr ($x17 vr m10 3) vr_rem ($x18 vr qvr 10)) ($x10 vm_tz (select (== vm_rem 0) vm_tz 0)
+      vr_tz (select (== last_rem 0) vr_tz 0) last_rem vr_rem vr qvr vp qvp vm qvm) (set! removed (+ removed 1)))))
+      ($x12 vm_tz (while (== 1 1) ($x8 (qvm ($x17 vm m10 3) vm_rem ($x18 vm qvm 10)) ($x12 vm_rem (break))
+      (set! vr_tz (select (== last_rem 0) vr_tz 0)) ($x8
+      (qvr ($x17 vr m10 3) vr_rem ($x18 vr qvr 10) qvp ($x17 vp m10 3)) ($x10 last_rem vr_rem vr qvr vp qvp vm qvm)
+      (set! removed (+ removed 1)))))) ($x15 (and (!= vr_tz 0) (== last_rem 5) (== (and vr 1) 0)) last_rem 4)
+      ($x15 (or (and (== vr vm) (or (== even 0) (== vm_tz 0))) (u>= last_rem 5)) vr (+ vr 1))
+      (tailcall \"rt_ryu_emit_digits\" vr (+ (sar jf 16) removed) ($x21 jf 8 1) buf)))")
     (routine "rt_f64_to_str_raw" ((f f64)) val
       ($x8 (bits (f64->bits f) sign (shr bits 63) abs_bits (and bits 9223372036854775807))
         ($x16 (u>= (- abs_bits 1) 9218868437227405311) "rt_w1n_f64_str_special" abs_bits sign)
@@ -1437,27 +1326,16 @@
             ($x9 (top (zext i64 (load i32 lp (* (- nl 1) 4))))
               (if (!= top 0) (ret (+ (shl (- nl 1) 5) (- 64 (clz top)))) (set! nl (- nl 1)))))
           (ret 0))))
-    (routine "rt_big_shl" ((x val) (shift i64)) -> (val)
-      (if (or (<= shift 0) (== (val->i64 x) 0)) (ret x))
-      (let*
-        ((bx val (call "rt_to_big" x))
-         ($x2 ob0 (- (val->i64 bx) 6) nx
-           (load i64 (i64->ptr ob0) 16) sx (load i64 (i64->ptr ob0) 8) ws (shr shift 5) bs (and shift 31) out_n
-           (+ nx (+ ws 1)))
-         (out val (call "rt_alloc_big" out_n sx))
-         (lx ptr (i64->ptr (+ (- (val->i64 bx) 6) 24)))
-         (lo ptr (i64->ptr (+ (- (val->i64 out) 6) 24)))
-         ($x2 i 0 carry 0))
-        ($x13 bs
-          (while (u< i nx) (store i32 lo (* (+ i ws) 4) (load i32 lx (* i 4))) (set! i (+ i 1)))
-          (progn
-            (while (u< i nx)
-              ($x8 (v ($x29 lx (* i 4)) nv ($x28 v bs carry))
-                (store i32 lo (* (+ i ws) 4) (trunc i32 nv))
-                (set! carry (shr v (- 32 bs)))
-                (set! i (+ i 1))))
-            (store i32 lo (* (+ nx ws) 4) (trunc i32 carry))))
-        (tailcall "rt_big_norm" out)))))
+    (parse-s "rt_big_shl" ((x val) (shift i64)) (val) nil
+      "(routine \"rt_big_shl\" ((x val) (shift i64)) -> (val) (if (or (<= shift 0) (== (val->i64 x) 0)) (ret x))
+      (let* ((bx val (call \"rt_to_big\" x)) ($x2 ob0 (- (val->i64 bx) 6) nx (load i64 (i64->ptr ob0) 16) sx
+      (load i64 (i64->ptr ob0) 8) ws (shr shift 5) bs (and shift 31) out_n (+ nx (+ ws 1)))
+      (out val (call \"rt_alloc_big\" out_n sx)) (lx ptr (i64->ptr (+ (- (val->i64 bx) 6) 24)))
+      (lo ptr (i64->ptr (+ (- (val->i64 out) 6) 24))) ($x2 i 0 carry 0)) ($x13 bs
+      (while (u< i nx) (store i32 lo (* (+ i ws) 4) (load i32 lx (* i 4))) (set! i (+ i 1))) (progn (while (u< i nx)
+      ($x8 (v ($x29 lx (* i 4)) nv ($x28 v bs carry)) (store i32 lo (* (+ i ws) 4) (trunc i32 nv))
+      (set! carry (shr v (- 32 bs))) (set! i (+ i 1)))) (store i32 lo (* (+ nx ws) 4) (trunc i32 carry))))
+      (tailcall \"rt_big_norm\" out)))")))
 
 ;; Compact float, vector reduction, BLAS, and diet routines (part 5).
 (def- xa-air-rt-w1n-grpc-5 ()
@@ -1478,110 +1356,59 @@
       ($x8 (ae (- 0 q) k (+ ($x19 ae 1217359 19) 1))
         (set! exp2_base (- (- (- 11 lz) ae) k))
         (let-mv ((rlo i64) (rhi i64)) (call "rt_w1n_ryu_ent_cold" ae 1) ($x10 elo rlo ehi rhi))))
-    (routine "rt_f64_ldexp" ((x_in f64) (k_in i64)) f64
-      (let
-        ((x f64 x_in)
-         (k i64 k_in)
-         (two64 f64 (bits->f64 4895412794951729152))
-         (two f64 (bits->f64 4611686018427387904)))
-        ($x1 80 ((>= 64 fdiv two64 -) (>= 1 fdiv two -)))
-        (while (<= k -64) (set! x (fmul x two64)) (set! k (+ k 64)))
-        (while (<= k -1) (set! x (fmul x two)) (set! k (+ k 1)))
-        (ret x)))))
+    (parse-s "rt_f64_ldexp" ((x_in f64) (k_in i64)) (f64) (attrs noguard)
+      "(routine \"rt_f64_ldexp\" ((x_in f64) (k_in i64)) -> (f64) (attrs noguard) (let
+      ((x f64 x_in) (k i64 k_in) (two64 f64 (bits->f64 4895412794951729152)) (two f64 (bits->f64 4611686018427387904)))
+      ($x1 80 ((>= 64 fdiv two64 -) (>= 1 fdiv two -))) (while (<= k -64) (set! x (fmul x two64)) (set! k (+ k 64)))
+      (while (<= k -1) (set! x (fmul x two)) (set! k (+ k 1))) (ret x)))")))
 
 ;; Compact float, vector reduction, BLAS, and diet routines (part 6).
 (def- xa-air-rt-w1n-grpc-6 ()
   '(
-    (routine "rt_f64_parse_exact" ((s val)) -> (val)
+    (parse-s "rt_f64_parse_exact" ((s val)) (val) nil
+      "(routine \"rt_f64_parse_exact\" ((s val)) -> (val) (let*
+      (($x2 os0 (- (val->i64 s) 2) slen (load i64 (i64->ptr os0) 8)) (sp0 ptr (i64->ptr (+ os0 16))) ($x2 i 0 neg 0))
+      (while (< i slen) ($x9 (c ($x5 sp0 i)) (if (or (== c 32) (== c 10) (== c 9) (== c 13)) (set! i (+ i 1)) (break))))
+      (if (< i slen)
+      ($x9 (c0 ($x5 sp0 i)) (if (== c0 45) (progn (set! neg 1) (set! i (+ i 1))) (if (== c0 43) (set! i (+ i 1))))))
+      ($x9 (sig 0 frac_len 0 saw_nz 0 saw_digit 0 sticky_800 0 j i) (while (< j slen) ($x9 (d (- ($x5 sp0 j) 48))
+      (if (or (< d 0) (> d 9)) (break)) (set! saw_digit 1) ($x11 (or (!= saw_nz 0) (!= d 0)) (set! saw_nz 1)
+      (if (>= sig 800) ($x15 (!= d 0) sticky_800 1)) (set! sig (+ sig 1))) (set! j (+ j 1)))) ($x11
+      (and (< j slen) (== ($x5 sp0 j) 46)) (set! j (+ j 1)) (while (< j slen) ($x9 (d (- ($x5 sp0 j) 48))
+      (if (or (< d 0) (> d 9)) (break)) (set! saw_digit 1) ($x23 frac_len 1) ($x11 (or (!= saw_nz 0) (!= d 0))
+      (set! saw_nz 1) (if (>= sig 800) ($x15 (!= d 0) sticky_800 1)) (set! sig (+ sig 1))) (set! j (+ j 1)))))
+      ($x9 (e_val (call \"rt_w1n_scan_dec_exp\" (+ os0 16) slen j)) ($x13 saw_nz
+      ($x9 (z_neg (if (and (!= neg 0) (!= saw_digit 0)) 1 0)) ($x27 (bits->f64 ($x12 z_neg -9223372036854775808 0)))))
+      ($x8 (keep_sig (if (> sig 800) 801 sig) e (- e_val frac_len) e_adj (if (> sig 800) (+ e (- sig 801)) e))
+      ($x16 (>= (+ (- keep_sig 1) e_adj) 309) \"rt_f64_box\"
+      (bits->f64 (if (!= neg 0) (xor 9218868437227405312 -9223372036854775808) 9218868437227405312)))
+      ($x16 (<= (+ keep_sig e_adj) -326) \"rt_f64_box\" (bits->f64 (if (!= neg 0) -9223372036854775808 0)))
+      (let* ((digbuf val (call \"rt_str_alloc\" keep_sig)) (sp ptr (i64->ptr (+ (- (val->i64 s) 2) 16)))
+      (dp ptr (i64->ptr (+ (- (val->i64 digbuf) 2) 16))) ($x2 k i wp 0 nz2 0 max_fill (if (> sig 800) 800 sig)))
+      (while (and (< k slen) (< wp max_fill)) ($x9 (d (- ($x5 sp k) 48)) (if (or (< d 0) (> d 9)) (break))
+      ($x11 (or (!= nz2 0) (!= d 0)) (set! nz2 1) ($x4 dp wp (+ d 48)) (set! wp (+ wp 1))) (set! k (+ k 1))))
+      ($x11 (and (< k slen) (== ($x5 sp k) 46) (< wp max_fill)) (set! k (+ k 1)) (while (and (< k slen) (< wp max_fill))
+      ($x9 (d (- ($x5 sp k) 48)) (if (or (< d 0) (> d 9)) (break))
+      ($x11 (or (!= nz2 0) (!= d 0)) (set! nz2 1) ($x4 dp wp (+ d 48)) (set! wp (+ wp 1))) (set! k (+ k 1)))))
+      (if (> sig 800) ($x4 dp 800 ($x12 sticky_800 49 48))) (let*
+      ((dval val (call \"rt_b_string_to_number\" digbuf)) (num val dval) (den val (i64->val 8))) (if (>= e_adj 0)
+      (let ((p10 val (call \"rt_big_pow\" 10 e_adj))) (set! num (call \"rt_mul2\" dval p10)))
+      (set! den (call \"rt_big_pow\" 10 (- 0 e_adj)))) (let*
+      (($x2 bl_n (call \"rt_big_bitlen\" num) bl_d (call \"rt_big_bitlen\" den) k0 (- 52 (- bl_n bl_d))) (nn val num)
+      (dd val den)) (if (>= k0 0) ($x10 nn (call \"rt_big_shl\" num k0) dd (call \"rt_big_shl\" den (- 0 k0))))
       (let*
-        (($x2 os0 (- (val->i64 s) 2) slen (load i64 (i64->ptr os0) 8))
-         (sp0 ptr (i64->ptr (+ os0 16)))
-         ($x2 i 0 neg 0))
-        (while (< i slen)
-          ($x9 (c ($x5 sp0 i)) (if (or (== c 32) (== c 10) (== c 9) (== c 13)) (set! i (+ i 1)) (break))))
-        (if (< i slen)
-          ($x9 (c0 ($x5 sp0 i))
-            (if (== c0 45) (progn (set! neg 1) (set! i (+ i 1))) (if (== c0 43) (set! i (+ i 1))))))
-        ($x9 (sig 0 frac_len 0 saw_nz 0 saw_digit 0 sticky_800 0 j i)
-          (while (< j slen)
-            ($x9 (d (- ($x5 sp0 j) 48))
-              (if (or (< d 0) (> d 9)) (break))
-              (set! saw_digit 1)
-              ($x11 (or (!= saw_nz 0) (!= d 0)) (set! saw_nz 1) (if (>= sig 800) ($x15 (!= d 0) sticky_800 1))
-                (set! sig (+ sig 1)))
-              (set! j (+ j 1))))
-          ($x11 (and (< j slen) (== ($x5 sp0 j) 46)) (set! j (+ j 1))
-            (while (< j slen)
-              ($x9 (d (- ($x5 sp0 j) 48))
-                (if (or (< d 0) (> d 9)) (break))
-                (set! saw_digit 1)
-                ($x23 frac_len 1)
-                ($x11 (or (!= saw_nz 0) (!= d 0)) (set! saw_nz 1) (if (>= sig 800) ($x15 (!= d 0) sticky_800 1))
-                  (set! sig (+ sig 1)))
-                (set! j (+ j 1)))))
-          ($x9 (e_val (call "rt_w1n_scan_dec_exp" (+ os0 16) slen j))
-            ($x13 saw_nz
-              ($x9 (z_neg (if (and (!= neg 0) (!= saw_digit 0)) 1 0))
-                ($x27 (bits->f64 ($x12 z_neg -9223372036854775808 0)))))
-            ($x8 (keep_sig (if (> sig 800) 801 sig) e (- e_val frac_len) e_adj (if (> sig 800) (+ e (- sig 801)) e))
-              ($x16 (>= (+ (- keep_sig 1) e_adj) 309)
-                "rt_f64_box"
-                (bits->f64 (if (!= neg 0) (xor 9218868437227405312 -9223372036854775808) 9218868437227405312)))
-              ($x16 (<= (+ keep_sig e_adj) -326) "rt_f64_box" (bits->f64 (if (!= neg 0) -9223372036854775808 0)))
-              (let*
-                ((digbuf val (call "rt_str_alloc" keep_sig))
-                 (sp ptr (i64->ptr (+ (- (val->i64 s) 2) 16)))
-                 (dp ptr (i64->ptr (+ (- (val->i64 digbuf) 2) 16)))
-                 ($x2 k i wp 0 nz2 0 max_fill (if (> sig 800) 800 sig)))
-                (while (and (< k slen) (< wp max_fill))
-                  ($x9 (d (- ($x5 sp k) 48))
-                    (if (or (< d 0) (> d 9)) (break))
-                    ($x11 (or (!= nz2 0) (!= d 0)) (set! nz2 1) ($x4 dp wp (+ d 48)) (set! wp (+ wp 1)))
-                    (set! k (+ k 1))))
-                ($x11 (and (< k slen) (== ($x5 sp k) 46) (< wp max_fill)) (set! k (+ k 1))
-                  (while (and (< k slen) (< wp max_fill))
-                    ($x9 (d (- ($x5 sp k) 48))
-                      (if (or (< d 0) (> d 9)) (break))
-                      ($x11 (or (!= nz2 0) (!= d 0)) (set! nz2 1) ($x4 dp wp (+ d 48)) (set! wp (+ wp 1)))
-                      (set! k (+ k 1)))))
-                (if (> sig 800) ($x4 dp 800 ($x12 sticky_800 49 48)))
-                (let* ((dval val (call "rt_b_string_to_number" digbuf)) (num val dval) (den val (i64->val 8)))
-                  (if (>= e_adj 0)
-                    (let ((p10 val (call "rt_big_pow" 10 e_adj))) (set! num (call "rt_mul2" dval p10)))
-                    (set! den (call "rt_big_pow" 10 (- 0 e_adj))))
-                  (let*
-                    (($x2 bl_n (call "rt_big_bitlen" num) bl_d (call "rt_big_bitlen" den) k0 (- 52 (- bl_n bl_d)))
-                     (nn val num)
-                     (dd val den))
-                    (if (>= k0 0) ($x10 nn (call "rt_big_shl" num k0) dd (call "rt_big_shl" den (- 0 k0))))
-                    (let*
-                      (($x2 k1 (if (< (call "rt_cmp" nn (call "rt_big_shl" dd 52)) 0) (+ k0 1) k0) kf
-                         (if (> k1 1074) 1074 k1))
-                       (nn2 val num)
-                       (dd2 val den))
-                      (if (>= kf 0) ($x10 nn2 (call "rt_big_shl" num kf) dd2 (call "rt_big_shl" den (- 0 kf))))
-                      (let*
-                        (($x2 bl2_n (call "rt_big_bitlen" nn2) bl2_d
-                           (call "rt_big_bitlen" dd2) nb (if (> bl2_n bl2_d) (- bl2_n bl2_d) 0))
-                         (d_sh val (call "rt_big_shl" dd2 nb))
-                         (r val nn2)
-                         ($x2 qi 0 bi nb))
-                        (while (>= bi 0)
-                          (set! qi (shl qi 1))
-                          ($x11 (>= (call "rt_cmp" r d_sh) 0) ($x10 r (call "rt_sub2" r d_sh) qi (or qi 1)))
-                          ($x15 (> bi 0) r (call "rt_add2" r r))
-                          ($x24 bi 1))
-                        ($x9 (c (call "rt_cmp" (call "rt_add2" r r) d_sh))
-                          ($x15 (or (> c 0) (and (== c 0) (!= (and qi 1) 0))) qi (+ qi 1)))
-                        (let*
-                          ((bl_q i64 (- 64 (clz qi)))
-                           (res f64
-                             (if (> (- bl_q kf) 1024)
-                               (bits->f64 9218868437227405312)
-                               (call "rt_f64_ldexp" (i64->f64 qi) kf)))
-                           (rbits i64 (f64->bits res)))
-                          ($x15 (!= neg 0) rbits (xor rbits -9223372036854775808))
-                          ($x27 (bits->f64 rbits)))))))))))))))
+      (($x2 k1 (if (< (call \"rt_cmp\" nn (call \"rt_big_shl\" dd 52)) 0) (+ k0 1) k0) kf (if (> k1 1074) 1074 k1))
+      (nn2 val num) (dd2 val den))
+      (if (>= kf 0) ($x10 nn2 (call \"rt_big_shl\" num kf) dd2 (call \"rt_big_shl\" den (- 0 kf)))) (let*
+      (($x2 bl2_n (call \"rt_big_bitlen\" nn2) bl2_d (call \"rt_big_bitlen\" dd2) nb
+      (if (> bl2_n bl2_d) (- bl2_n bl2_d) 0)) (d_sh val (call \"rt_big_shl\" dd2 nb)) (r val nn2) ($x2 qi 0 bi nb))
+      (while (>= bi 0) (set! qi (shl qi 1))
+      ($x11 (>= (call \"rt_cmp\" r d_sh) 0) ($x10 r (call \"rt_sub2\" r d_sh) qi (or qi 1)))
+      ($x15 (> bi 0) r (call \"rt_add2\" r r)) ($x24 bi 1)) ($x9 (c (call \"rt_cmp\" (call \"rt_add2\" r r) d_sh))
+      ($x15 (or (> c 0) (and (== c 0) (!= (and qi 1) 0))) qi (+ qi 1))) (let* ((bl_q i64 (- 64 (clz qi)))
+      (res f64 (if (> (- bl_q kf) 1024) (bits->f64 9218868437227405312) (call \"rt_f64_ldexp\" (i64->f64 qi) kf)))
+      (rbits i64 (f64->bits res))) ($x15 (!= neg 0) rbits (xor rbits -9223372036854775808))
+      ($x27 (bits->f64 rbits)))))))))))))")))
 
 ;; Compact float, vector reduction, BLAS, and diet routines (part 7).
 (def- xa-air-rt-w1n-grpc-7 ()
@@ -1791,24 +1618,21 @@
         ($x8 (lo (if (>= nl 1) (zext i64 (load i32 lp 0)) 0) hi (if (>= nl 2) (zext i64 (load i32 lp 4)) 0))
           ($x27 (bits->f64 (or lo (shl hi 32)))))))
     (routine "rt_w1n_err_bits_f64" 9 nil val (call-void "rt_fatal_str" (data "rt_d_msg_bits_f64")) (nil))
-    (routine "rt_f16_widen_bits" ((bits i64)) i64
-      ($x8 (sign (shl (and bits 32768) 16) exp ($x21 bits 10 31) frac (and bits 1023))
-        ($x13 exp
-          (progn ($x13 frac (ret sign))
-            ($x9 (shift (- (clz frac) 53))
-              (ret (or sign ($x20 (shl (- 113 shift) 23) (and (shl frac shift) 1023) 13))))))
-        ($x14 (== exp 31) (or sign (or 2139095040 ($x13 frac 0 ($x28 frac 13 4194304)))))
-        (ret (or sign ($x20 (shl (+ exp 112) 23) frac 13)))))
-    (routine "rt_f16_narrow_bits" ((bits i64)) i64
-      ($x8 (sign (and (shr bits 16) 32768) exp ($x21 bits 23 255) frac (and bits 8388607))
-        ($x14 (and (== exp 255) (!= frac 0)) 32256)
-        ($x14 (>= exp 143) (or sign 31744))
-        (if (< exp 102) (ret sign))
-        ($x8 (he (- exp 112) shift (if (> he 0) 13 (- 14 he)) sig (or frac 8388608) q (shr sig shift)
-             half (shl 1 (- shift 1)) rem (and sig (- (shl half 1) 1))
-             inc (select (or (> rem half) (and (== rem half) (!= (and q 1) 0))) 1 0)
-             base (if (> he 0) (shl (- he 1) 10) 0))
-          (ret (or sign (+ base (+ q inc)))))))
+    (parse-s "rt_f16_widen_bits" ((bits i64)) (i64) (attrs noguard)
+      "(routine \"rt_f16_widen_bits\" ((bits i64)) -> (i64) (attrs noguard) ($x8
+      (sign (shl (and bits 32768) 16) exp ($x21 bits 10 31) frac (and bits 1023)) ($x13 exp
+      (progn ($x13 frac (ret sign))
+      ($x9 (shift (- (clz frac) 53)) (ret (or sign ($x20 (shl (- 113 shift) 23) (and (shl frac shift) 1023) 13))))))
+      ($x14 (== exp 31) (or sign (or 2139095040 ($x13 frac 0 ($x28 frac 13 4194304)))))
+      (ret (or sign ($x20 (shl (+ exp 112) 23) frac 13)))))")
+    (parse-s "rt_f16_narrow_bits" ((bits i64)) (i64) (attrs noguard)
+      "(routine \"rt_f16_narrow_bits\" ((bits i64)) -> (i64) (attrs noguard) ($x8
+      (sign (and (shr bits 16) 32768) exp ($x21 bits 23 255) frac (and bits 8388607))
+      ($x14 (and (== exp 255) (!= frac 0)) 32256) ($x14 (>= exp 143) (or sign 31744)) (if (< exp 102) (ret sign))
+      ($x8 (he (- exp 112) shift (if (> he 0) 13 (- 14 he)) sig (or frac 8388608) q (shr sig shift)
+      half (shl 1 (- shift 1)) rem (and sig (- (shl half 1) 1))
+      inc (select (or (> rem half) (and (== rem half) (!= (and q 1) 0))) 1 0) base (if (> he 0) (shl (- he 1) 10) 0))
+      (ret (or sign (+ base (+ q inc)))))))")
     (routine "rt_f16_to_f32" ((bits i64)) f32 (ret (bits->f32 (trunc i32 (call "rt_f16_widen_bits" bits)))))
     (routine "rt_f32_to_f16" ((x f32)) i64 (tailcall "rt_f16_narrow_bits" (zext i64 (f32->bits x))))
     (routine "rt_f16_widen_v" (($x7 buf half)) i64
@@ -1831,90 +1655,65 @@
 ;; Compact float, vector reduction, BLAS, and diet routines (part 10).
 (def- xa-air-rt-w1n-grpc-10 ()
   '(
-    (routine "rt_fmx_align" ((dst ptr) ($x7 lo hi shift)) -> nil (attrs noguard)
-      ($x8 (words (sar shift 6) bits (and shift 63) i 0)
-        (while (< i 3)
-          ($x8 (k (- i words) here (shl (call "rt_fmx_src_word" lo hi k) bits)
-               prev (if (== bits 0) 0 (shr (call "rt_fmx_src_word" lo hi (- k 1)) (- 64 bits))))
-            (store i64 dst (shl i 3) (or here prev))
-            (set! i (+ i 1)))))
-      (if (< shift 0)
-        ($x8 (d (- 0 shift)
-             lost (if (>= d 128) (or lo hi) (if (> d 64) ($x20 lo hi (- 128 d)) (if (== d 64) lo (shl lo (- 64 d))))))
-          ($x12 lost (store i64 dst 0 (or (load i64 dst 0) 1)))))
-      (ret))
-    (routine "rt_fmx_combine" ((x ptr) (y ptr) (sub i64)) -> nil (attrs noguard)
-      (let (($x2 i 0 carry 0))
-        (while (< i 24)
-          ($x8 (a (load i64 x i) b (load i64 y i) mid ($x13 sub (+ a b) (- a b))
-               out ($x13 sub (+ mid carry) (- mid carry))
-               wrap ($x13 sub (select (or (u< mid a) (u< out mid)) 1 0) (select (or (u< a b) (u< mid carry)) 1 0)))
-            (store i64 x i out)
-            (set! carry wrap)
-            (set! i (+ i 8)))))
-      (ret))
-    (routine "rt_fmx_round" ((x ptr) ($x7 top_exp frac bias sign)) i64
-      ($x8 (lo (load i64 x 0) mid (load i64 x 8) hi (load i64 x 16)
-           lead ($x12 hi (- 191 (clz hi)) (if (!= mid 0) (- 127 (clz mid)) (- 63 (clz lo))))
-           exp (+ top_exp (- lead 190)) emin (- 1 bias) e (if (< exp emin) emin exp)
-           shift (- (+ 190 (- e top_exp)) frac) hidden (shl 1 frac))
-        ($x14 (> exp bias) ($x20 sign ($x22 bias 2 1) frac))
-        (if (> shift 192) (ret sign))
-        ($x8 (gidx (- shift 1) word (sar gidx 6) k (and gidx 63) cur (load i64 x (shl word 3))
-             above (if (< word 2) (load i64 x (shl (+ word 1) 3)) 0)
-             q (if (== k 63) above ($x20 (shr cur (+ k 1)) above (- 63 k))) guard ($x21 cur k 1)
-             sticky (or (and cur (- (shl 1 k) 1)) (if (== word 2) (or lo mid) (if (== word 1) lo 0)))
-             r (+ q (and guard (select (or (!= sticky 0) (!= (and q 1) 0)) 1 0))))
-          ($x11 (u>= r (shl hidden 1)) (set! r (shr r 1)) (set! e (+ e 1)))
-          ($x14 (> e bias) ($x20 sign ($x22 bias 2 1) frac))
-          (ret (or sign (if (u< r hidden) r ($x28 (+ e bias) frac (and r (- hidden 1)))))))))
-    (routine "rt_fmx_nan" (($x7 a b c inf quiet mode)) i64
-      ($x14 (== mode 2) (or inf quiet))
+    (parse-s "rt_fmx_align" ((dst ptr) ($x7 lo hi shift)) nil (attrs noguard)
+      "(routine \"rt_fmx_align\" ((dst ptr) ($x7 lo hi shift)) -> () (attrs noguard) ($x8
+      (words (sar shift 6) bits (and shift 63) i 0) (while (< i 3) ($x8 (k (- i words)
+      here (shl (call \"rt_fmx_src_word\" lo hi k) bits)
+      prev (if (== bits 0) 0 (shr (call \"rt_fmx_src_word\" lo hi (- k 1)) (- 64 bits))))
+      (store i64 dst (shl i 3) (or here prev)) (set! i (+ i 1))))) (if (< shift 0) ($x8 (d (- 0 shift)
+      lost (if (>= d 128) (or lo hi) (if (> d 64) ($x20 lo hi (- 128 d)) (if (== d 64) lo (shl lo (- 64 d))))))
+      ($x12 lost (store i64 dst 0 (or (load i64 dst 0) 1))))) (ret))")
+    (parse-s "rt_fmx_combine" ((x ptr) (y ptr) (sub i64)) nil (attrs noguard)
+      "(routine \"rt_fmx_combine\" ((x ptr) (y ptr) (sub i64)) -> () (attrs noguard) (let (($x2 i 0 carry 0))
+      (while (< i 24) ($x8 (a (load i64 x i) b (load i64 y i) mid ($x13 sub (+ a b) (- a b))
+      out ($x13 sub (+ mid carry) (- mid carry))
+      wrap ($x13 sub (select (or (u< mid a) (u< out mid)) 1 0) (select (or (u< a b) (u< mid carry)) 1 0)))
+      (store i64 x i out) (set! carry wrap) (set! i (+ i 8))))) (ret))")
+    (parse-s "rt_fmx_round" ((x ptr) ($x7 top_exp frac bias sign)) (i64) (attrs noguard)
+      "(routine \"rt_fmx_round\" ((x ptr) ($x7 top_exp frac bias sign)) -> (i64) (attrs noguard) ($x8 (lo (load i64 x 0)
+      mid (load i64 x 8) hi (load i64 x 16)
+      lead ($x12 hi (- 191 (clz hi)) (if (!= mid 0) (- 127 (clz mid)) (- 63 (clz lo)))) exp (+ top_exp (- lead 190))
+      emin (- 1 bias) e (if (< exp emin) emin exp) shift (- (+ 190 (- e top_exp)) frac) hidden (shl 1 frac))
+      ($x14 (> exp bias) ($x20 sign ($x22 bias 2 1) frac)) (if (> shift 192) (ret sign)) ($x8 (gidx (- shift 1)
+      word (sar gidx 6) k (and gidx 63) cur (load i64 x (shl word 3))
+      above (if (< word 2) (load i64 x (shl (+ word 1) 3)) 0)
+      q (if (== k 63) above ($x20 (shr cur (+ k 1)) above (- 63 k))) guard ($x21 cur k 1)
+      sticky (or (and cur (- (shl 1 k) 1)) (if (== word 2) (or lo mid) (if (== word 1) lo 0)))
+      r (+ q (and guard (select (or (!= sticky 0) (!= (and q 1) 0)) 1 0))))
+      ($x11 (u>= r (shl hidden 1)) (set! r (shr r 1)) (set! e (+ e 1)))
+      ($x14 (> e bias) ($x20 sign ($x22 bias 2 1) frac))
+      (ret (or sign (if (u< r hidden) r ($x28 (+ e bias) frac (and r (- hidden 1)))))))))")
+    (parse-s "rt_fmx_nan" (($x7 a b c inf quiet mode)) (i64) (attrs noguard)
+      "(routine \"rt_fmx_nan\" (($x7 a b c inf quiet mode)) -> (i64) (attrs noguard) ($x14 (== mode 2) (or inf quiet))
       ($x8 (sign (+ inf (shl quiet 1)) abs (- sign 1) aa (and a abs) bb (and b abs) cc (and c abs))
-        ($x13 mode (progn ($x1 65 ((aa a) (bb b) (cc c))) (ret (or sign (or inf quiet)))))
-        ($x1 66 ((cc c) (aa a) (bb b)))
-        ($x14 (or (and (== aa inf) (== bb 0)) (and (== aa 0) (== bb inf))) (or inf quiet))
-        ($x1 67 ((cc c) (aa a) (bb b)))
-        (ret (or inf quiet))))))
+      ($x13 mode (progn ($x1 65 ((aa a) (bb b) (cc c))) (ret (or sign (or inf quiet))))) ($x1 66 ((cc c) (aa a) (bb b)))
+      ($x14 (or (and (== aa inf) (== bb 0)) (and (== aa 0) (== bb inf))) (or inf quiet)) ($x1 67 ((cc c) (aa a) (bb b)))
+      (ret (or inf quiet))))")))
 
 ;; Compact float, vector reduction, BLAS, and diet routines (part 11).
 (def- xa-air-rt-w1n-grpc-11 ()
   '(
-    (routine "rt_fmx_soft_core" (($x7 a b c frac neg mode)) i64
-      ($x8 (bias (if (== frac 52) 1023 127) expmask ($x22 bias 2 1) one (shl 1 frac) fm (- one 1)
-           inf (shl expmask frac) signbit (+ inf one) aa (and a (- signbit 1)) bb (and b (- signbit 1))
-           cc (and c (- signbit 1)) ps (xor (and (xor a b) signbit) ($x13 neg 0 signbit)) cs (and c signbit))
-        ($x16 (or (u> aa inf) (u> bb inf) (u> cc inf))
-          "rt_fmx_nan"
-          (if (and (== mode 1) (!= neg 0)) (xor a signbit) a)
-          b
-          c
-          inf
-          (shr one 1)
-          mode)
-        ($x11 (or (== aa inf) (== bb inf))
-          ($x16 (or (== aa 0) (== bb 0) (and (== cc inf) (!= ps cs))) "rt_fmx_nan" a b c inf (shr one 1) mode)
-          (ret (or ps inf)))
-        (if (== cc inf) (ret c))
-        ($x14 (or (== aa 0) (== bb 0)) ($x13 cc (and ps cs) c))
-        (let*
-          (($x2 ae (shr aa frac) be
-             (shr bb frac) ce (shr cc frac) as ($x13 ae aa (or one (and aa fm))) bs ($x13 be bb (or one (and bb fm)))
-             cm (if (== ce 0) cc (or one (and cc fm))) plo (* as bs) phi (if (== frac 52) (umulh as bs) 0) pbit
-             ($x13 phi (- 63 (clz plo)) (- 127 (clz phi))) cbit ($x13 cm 0 (- 63 (clz cm))) pe
-             ($x18 (+ ($x13 ae 1 ae) ($x13 be 1 be)) 2 (+ bias frac)) qe (- (if (== ce 0) 1 ce) (+ bias frac)) pt
-             (+ pe pbit) ct (+ qe cbit) top_exp (if (or (== cm 0) (>= pt ct)) pt ct))
-           (x ptr (alloca 24))
-           (y ptr (alloca 24)))
-          (call-void "rt_fmx_align" x plo phi (+ 190 (- pe top_exp)))
-          (call-void "rt_fmx_align" y cm 0 (+ 190 (- qe top_exp)))
-          ($x8 (xh (load i64 x 16) yh (load i64 y 16) xm (load i64 x 8) ym (load i64 y 8) xl (load i64 x 0)
-               yl (load i64 y 0) other (select (!= ps cs) 1 0))
-            (if (and (!= other 0) (== xh yh) (== xm ym) (== xl yl)) (ret 0))
-            ($x11 (and (!= other 0) (or (u< xh yh) (and (== xh yh) (or (u< xm ym) (and (== xm ym) (u< xl yl))))))
-              (call-void "rt_fmx_combine" y x 1) (ret (call "rt_fmx_round" y top_exp frac bias cs)))
-            (call-void "rt_fmx_combine" x y other)
-            (ret (call "rt_fmx_round" x top_exp frac bias ps))))))
+    (parse-s "rt_fmx_soft_core" (($x7 a b c frac neg mode)) (i64) (attrs noguard)
+      "(routine \"rt_fmx_soft_core\" (($x7 a b c frac neg mode)) -> (i64) (attrs noguard) ($x8 (
+      bias (if (== frac 52) 1023 127) expmask ($x22 bias 2 1) one (shl 1 frac) fm (- one 1) inf (shl expmask frac)
+      signbit (+ inf one) aa (and a (- signbit 1)) bb (and b (- signbit 1)) cc (and c (- signbit 1))
+      ps (xor (and (xor a b) signbit) ($x13 neg 0 signbit)) cs (and c signbit)) ($x16
+      (or (u> aa inf) (u> bb inf) (u> cc inf)) \"rt_fmx_nan\" (if (and (== mode 1) (!= neg 0)) (xor a signbit) a) b c
+      inf (shr one 1) mode) ($x11 (or (== aa inf) (== bb inf))
+      ($x16 (or (== aa 0) (== bb 0) (and (== cc inf) (!= ps cs))) \"rt_fmx_nan\" a b c inf (shr one 1) mode)
+      (ret (or ps inf))) (if (== cc inf) (ret c)) ($x14 (or (== aa 0) (== bb 0)) ($x13 cc (and ps cs) c)) (let*
+      (($x2 ae (shr aa frac) be (shr bb frac) ce (shr cc frac) as ($x13 ae aa (or one (and aa fm))) bs
+      ($x13 be bb (or one (and bb fm))) cm (if (== ce 0) cc (or one (and cc fm))) plo (* as bs) phi
+      (if (== frac 52) (umulh as bs) 0) pbit ($x13 phi (- 63 (clz plo)) (- 127 (clz phi))) cbit
+      ($x13 cm 0 (- 63 (clz cm))) pe ($x18 (+ ($x13 ae 1 ae) ($x13 be 1 be)) 2 (+ bias frac)) qe
+      (- (if (== ce 0) 1 ce) (+ bias frac)) pt (+ pe pbit) ct (+ qe cbit) top_exp (if (or (== cm 0) (>= pt ct)) pt ct))
+      (x ptr (alloca 24)) (y ptr (alloca 24))) (call-void \"rt_fmx_align\" x plo phi (+ 190 (- pe top_exp)))
+      (call-void \"rt_fmx_align\" y cm 0 (+ 190 (- qe top_exp))) ($x8 (xh (load i64 x 16) yh (load i64 y 16)
+      xm (load i64 x 8) ym (load i64 y 8) xl (load i64 x 0) yl (load i64 y 0) other (select (!= ps cs) 1 0))
+      (if (and (!= other 0) (== xh yh) (== xm ym) (== xl yl)) (ret 0)) ($x11
+      (and (!= other 0) (or (u< xh yh) (and (== xh yh) (or (u< xm ym) (and (== xm ym) (u< xl yl))))))
+      (call-void \"rt_fmx_combine\" y x 1) (ret (call \"rt_fmx_round\" y top_exp frac bias cs)))
+      (call-void \"rt_fmx_combine\" x y other) (ret (call \"rt_fmx_round\" x top_exp frac bias ps))))))")
     (routine "rt_fma_soft_f64" 4 f64 0 23)
     (routine "rt_fma_soft_f32" 4 f32 0 24)
     (routine "rt_fmsub_soft_f64" 4 f64 1 23)
@@ -1932,17 +1731,15 @@
         ($x27 (f32->f64 (f32-fma x y z)))))
     (routine "rt_b_f16_bits_to_f32" ((h val)) val
       ($x9 (bits (call "rt_val_to_i64" h)) ($x27 (f32->f64 (call "rt_f16_to_f32" bits)))))
-    (routine "rt_soft_f64_round" ((x f64) (mode i64)) f64
-      ($x8 (bx (f64->bits x) exp ($x21 bx 52 2047) frac (and bx 4503599627370495))
-        ($x14 (== exp 2047) (if (!= frac 0) (bits->f64 (or bx 2251799813685248)) x))
-        (if (or (>= exp 1075) (and (== exp 0) (== frac 0))) (ret x))
-        (let*
-          ((sgn i64 (and bx (shl 1 63)))
-           (m f64 (bits->f64 ($x20 sgn 1075 52)))
-           (r f64 (fsub (fadd x m) m))
-           (down b1 (or (== mode 0) (and (== mode 2) (== sgn 0))))
-           (res f64 (if down (if (f> r x) (fsub r (f 1.0)) r) (if (f< r x) (fadd r (f 1.0)) r))))
-          (ret (bits->f64 (or (f64->bits res) sgn))))))
+    (parse-s "rt_soft_f64_round" ((x f64) (mode i64)) (f64) (attrs noguard)
+      "(routine \"rt_soft_f64_round\" ((x f64) (mode i64)) -> (f64) (attrs noguard) ($x8
+      (bx (f64->bits x) exp ($x21 bx 52 2047) frac (and bx 4503599627370495))
+      ($x14 (== exp 2047) (if (!= frac 0) (bits->f64 (or bx 2251799813685248)) x))
+      (if (or (>= exp 1075) (and (== exp 0) (== frac 0))) (ret x)) (let* ((sgn i64 (and bx (shl 1 63)))
+      (m f64 (bits->f64 ($x20 sgn 1075 52))) (r f64 (fsub (fadd x m) m))
+      (down b1 (or (== mode 0) (and (== mode 2) (== sgn 0))))
+      (res f64 (if down (if (f> r x) (fsub r (f 1.0)) r) (if (f< r x) (fadd r (f 1.0)) r))))
+      (ret (bits->f64 (or (f64->bits res) sgn))))))")
     (routine "rt_soft_f64_floor" 3 0)
     (routine "rt_soft_f64_ceil" 3 1)
     (routine "rt_soft_f64_trunc" 3 2)
@@ -1952,23 +1749,15 @@
 ;; Compact float, vector reduction, BLAS, and diet routines (part 12).
 (def- xa-air-rt-w1n-grpc-12 ()
   '(
-    (routine "rt_w1n_fmt_u64_long_diet" (($x7 u neg)) val
-      (let ((tmp ptr (alloca 24)) ($x2 wp 24 v u) (m25 i64 2951479051793528259))
-        (while (u>= v 10)
-          ($x8 (q ($x17 (shr v 2) m25 2) r (- v (* q 100)) d0 (shr (* r 205) 11))
-            (set! wp (- wp 2))
-            (store i16 tmp wp (trunc i16 (or (+ d0 48) (shl (+ (- r (* d0 10)) 48) 8))))
-            (set! v q)))
-        (if (or (!= v 0) (== wp 24)) (progn (set! wp (- wp 1)) ($x4 tmp wp (+ v 48))))
-        ($x11 (!= neg 0) (set! wp (- wp 1)) (store i8 tmp wp (trunc i8 45)))
-        (let*
-          ((len i64 (- 24 wp))
-           (tmp_i i64 (ptr->i64 tmp))
-           (s val (call "rt_str_alloc" len))
-           (dp ptr (i64->ptr (+ (val->i64 s) 14)))
-           (i i64 0))
-          (while (u< i len) (store i8 dp i (load i8 (i64->ptr (+ tmp_i wp)) i)) (set! i (+ i 1)))
-          (ret s))))
+    (parse-s "rt_w1n_fmt_u64_long_diet" (($x7 u neg)) (val) (attrs noguard)
+      "(routine \"rt_w1n_fmt_u64_long_diet\" (($x7 u neg)) -> (val) (attrs noguard) (let
+      ((tmp ptr (alloca 24)) ($x2 wp 24 v u) (m25 i64 2951479051793528259)) (while (u>= v 10) ($x8
+      (q ($x17 (shr v 2) m25 2) r (- v (* q 100)) d0 (shr (* r 205) 11)) (set! wp (- wp 2))
+      (store i16 tmp wp (trunc i16 (or (+ d0 48) (shl (+ (- r (* d0 10)) 48) 8)))) (set! v q)))
+      (if (or (!= v 0) (== wp 24)) (progn (set! wp (- wp 1)) ($x4 tmp wp (+ v 48))))
+      ($x11 (!= neg 0) (set! wp (- wp 1)) (store i8 tmp wp (trunc i8 45))) (let* ((len i64 (- 24 wp))
+      (tmp_i i64 (ptr->i64 tmp)) (s val (call \"rt_str_alloc\" len)) (dp ptr (i64->ptr (+ (val->i64 s) 14))) (i i64 0))
+      (while (u< i len) (store i8 dp i (load i8 (i64->ptr (+ tmp_i wp)) i)) (set! i (+ i 1))) (ret s))))")
     (routine "rt_f64_parse_str_diet" ((s val)) val
       (let*
         (($x2 os (- (val->i64 s) 2) slen (load i64 (i64->ptr os) 8)) (sp ptr (i64->ptr (+ os 16))) ($x2 i 0 neg 0))
@@ -1985,86 +1774,54 @@
               "rt_f64_box"
               (bits->f64 (if (!= neg 0) (xor 9218868437227405312 -9223372036854775808) 9218868437227405312)))))
         (tailcall "rt_f64_parse_exact" s)))
-    (routine "rt_w1n_div5_pow_p" (($x7 x q)) i64
-      ($x9 (t x k 0 m5 -3689348814741910323)
-        (while (< k q) ($x9 (qt ($x17 t m5 2)) (if (!= t (* qt 5)) (ret 0)) (set! t qt) (set! k (+ k 1))))
-        (ret 1)))
-    (routine "rt_w1n_ryu_diet_emit" (($x7 vr e10_tot sign) (buf ptr)) i64
-      (let ((digs ptr (alloca 24)) ($x2 wp 24 v vr m10 -3689348814741910323 out 0))
-        ($x37 v wp)
-        ($x8 (olen (- 24 wp) exp (- (+ e10_tot olen) 1) di 0)
-          ($x12 sign (progn (store i8 buf 0 (trunc i8 45)) (set! out 1)))
-          ($x11 (u>= (+ exp 4) 19) (store i8 buf out (load i8 digs wp)) ($x4 buf (+ out 1) 46)
-            ($x23 out 2)
-            (if (== olen 1)
-              (progn ($x1 63 (((trunc i8 48)))))
-              (let ((k i64 1)) (while (< k olen) ($x1 63 (((load i8 digs (+ wp k))))) (set! k (+ k 1)))))
-            ($x4 buf out 101) ($x4 buf (+ out 1) (if (< exp 0) 45 43)) ($x23 out 2)
-            ($x9 (ae (if (< exp 0) (- 0 exp) exp) ew 24)
-              ($x37 ae ew)
-              (while (< ew 24) ($x1 63 (((load i8 digs ew)))) ($x23 ew 1))
-              (ret out)))
-          ($x11 (< exp 0) ($x4 buf out 48) ($x4 buf (+ out 1) 46)
-            ($x23 out 2) ($x9 (z (- -1 exp)) (while (> z 0) ($x1 63 (((trunc i8 48)))) ($x24 z 1))))
-          ($x9 (int_d (+ exp 1))
-            (while (< di olen)
-              ($x11 (and (>= exp 0) (== di int_d)) ($x1 63 (((trunc i8 46)))))
-              ($x1 63 (((load i8 digs (+ wp di)))))
-              (set! di (+ di 1)))
-            ($x11 (and (>= exp 0) (<= olen int_d)) (while (< di int_d) ($x1 63 (((trunc i8 48)))) (set! di (+ di 1)))
-              ($x4 buf out 46) ($x4 buf (+ out 1) 48) ($x23 out 2)))
-          (ret out))))))
+    (parse-s "rt_w1n_div5_pow_p" (($x7 x q)) (i64) (attrs noguard)
+      "(routine \"rt_w1n_div5_pow_p\" (($x7 x q)) -> (i64) (attrs noguard) ($x9 (t x k 0 m5 -3689348814741910323)
+      (while (< k q) ($x9 (qt ($x17 t m5 2)) (if (!= t (* qt 5)) (ret 0)) (set! t qt) (set! k (+ k 1)))) (ret 1)))")
+    (parse-s "rt_w1n_ryu_diet_emit" (($x7 vr e10_tot sign) (buf ptr)) (i64) (attrs noguard)
+      "(routine \"rt_w1n_ryu_diet_emit\" (($x7 vr e10_tot sign) (buf ptr)) -> (i64) (attrs noguard) (let
+      ((digs ptr (alloca 24)) ($x2 wp 24 v vr m10 -3689348814741910323 out 0)) ($x37 v wp) ($x8
+      (olen (- 24 wp) exp (- (+ e10_tot olen) 1) di 0) ($x12 sign (progn (store i8 buf 0 (trunc i8 45)) (set! out 1)))
+      ($x11 (u>= (+ exp 4) 19) (store i8 buf out (load i8 digs wp)) ($x4 buf (+ out 1) 46) ($x23 out 2) (if (== olen 1)
+      (progn ($x1 63 (((trunc i8 48)))))
+      (let ((k i64 1)) (while (< k olen) ($x1 63 (((load i8 digs (+ wp k))))) (set! k (+ k 1))))) ($x4 buf out 101)
+      ($x4 buf (+ out 1) (if (< exp 0) 45 43)) ($x23 out 2) ($x9 (ae (if (< exp 0) (- 0 exp) exp) ew 24) ($x37 ae ew)
+      (while (< ew 24) ($x1 63 (((load i8 digs ew)))) ($x23 ew 1)) (ret out))) ($x11 (< exp 0) ($x4 buf out 48)
+      ($x4 buf (+ out 1) 46) ($x23 out 2) ($x9 (z (- -1 exp)) (while (> z 0) ($x1 63 (((trunc i8 48)))) ($x24 z 1))))
+      ($x9 (int_d (+ exp 1)) (while (< di olen) ($x11 (and (>= exp 0) (== di int_d)) ($x1 63 (((trunc i8 46)))))
+      ($x1 63 (((load i8 digs (+ wp di))))) (set! di (+ di 1))) ($x11 (and (>= exp 0) (<= olen int_d))
+      (while (< di int_d) ($x1 63 (((trunc i8 48)))) (set! di (+ di 1))) ($x4 buf out 46) ($x4 buf (+ out 1) 48)
+      ($x23 out 2))) (ret out))))")))
 
 ;; Compact float, vector reduction, BLAS, and diet routines (part 13).
 (def- xa-air-rt-w1n-grpc-13 ()
   '(
-    (routine "rt_w1n_ryu_diet" (($x7 abs_bits sign) (buf ptr)) i64
-      ($x8
-        (ieee_exp (shr abs_bits 52) ieee_mant (and abs_bits 4503599627370495)
-         m2 (select (== ieee_exp 0) ieee_mant (or ieee_mant 4503599627370496))
-         e2 (- (select (== ieee_exp 0) 1 ieee_exp) 1077)
-         mm_shift (select (or (!= ieee_mant 0) (u<= ieee_exp 1)) 1 0)
-         even (xor (and ieee_mant 1) 1) mv (shl m2 2)
-         ix 0 jj 0 e10 0 vr_tz 0 vm_tz 0 vp_adj 0)
-        (if (>= e2 0)
-          ($x9 (q (- ($x19 e2 78913 18) (select (> e2 3) 1 0)))
-            ($x10 ix q jj (+ (- (+ ($x19 q 1217359 19) q) e2) 61) e10 q)
-            (if (<= q 21)
-              ($x12 (call "rt_w1n_div5_pow_p" mv 1)
-                (set! vr_tz (call "rt_w1n_div5_pow_p" mv q))
-                (if (!= even 0)
-                  ($x10 vm_tz (call "rt_w1n_div5_pow_p" (- mv (+ 1 mm_shift)) q)
-                    vp_adj (call "rt_w1n_div5_pow_p" (+ mv 2) q))))))
-          ($x8 (ae2 (- 0 e2) q (- ($x19 ae2 732923 20) (select (> ae2 1) 1 0)) ii (- ae2 q))
-            ($x10 ix ii jj (+ (- q ($x19 ii 1217359 19)) 60) e10 (+ q e2))
-            (if (<= q 1)
-              (progn (set! vr_tz 1) (if (!= even 0) ($x10 vm_tz 1 vp_adj 1)))
-              (if (< q 63) ($x13 (and mv (- (shl 1 q) 1)) (set! vr_tz 1))))))
-        (let-mv ((elo i64) (ehi i64))
-          (call "rt_w1n_ryu_ent_cold" ix (select (>= e2 0) 1 0))
-          (let* ((sh i64 (- 64 jj)) ($x1 36 ((mv rl rh rm)))
-                 ($x2 vr ($x35 rm rh rl) mp (+ mv 2)) ($x1 36 ((mp pl ph pm)))
-                 ($x2 vp (- ($x35 pm ph pl) vp_adj) mn (- mv (+ 1 mm_shift)))
-                 ($x1 36 ((mn nl nh nm)))
-                 ($x2 vm ($x35 nm nh nl) removed 0 last_rem 0 m10 -3689348814741910323))
-            (while (== 1 1)
-              ($x9 (qvp ($x17 vp m10 3) qvm ($x17 vm m10 3))
-                (if (u<= qvp qvm) (break))
-                ($x8 (vm_rem ($x18 vm qvm 10) qvr ($x17 vr m10 3) vr_rem ($x18 vr qvr 10))
-                  ($x10 vm_tz (select (== vm_rem 0) vm_tz 0) vr_tz (select (== last_rem 0) vr_tz 0)
-                    last_rem vr_rem vr qvr vp qvp vm qvm)
-                  (set! removed (+ removed 1)))))
-            ($x12 vm_tz
-              (while (== 1 1)
-                ($x8 (qvm ($x17 vm m10 3) vm_rem ($x18 vm qvm 10))
-                  ($x12 vm_rem (break))
-                  (set! vr_tz (select (== last_rem 0) vr_tz 0))
-                  ($x8 (qvr ($x17 vr m10 3) vr_rem ($x18 vr qvr 10) qvp ($x17 vp m10 3))
-                    ($x10 last_rem vr_rem vr qvr vp qvp vm qvm)
-                    (set! removed (+ removed 1))))))
-            ($x15 (and (!= vr_tz 0) (== last_rem 5) (== (and vr 1) 0)) last_rem 4)
-            ($x15 (or (and (== vr vm) (or (== even 0) (== vm_tz 0))) (u>= last_rem 5)) vr (+ vr 1))
-            (tailcall "rt_w1n_ryu_diet_emit" vr (+ e10 removed) sign buf)))))))
+    (parse-s "rt_w1n_ryu_diet" (($x7 abs_bits sign) (buf ptr)) (i64) (attrs noguard)
+      "(routine \"rt_w1n_ryu_diet\" (($x7 abs_bits sign) (buf ptr)) -> (i64) (attrs noguard) ($x8 (
+      ieee_exp (shr abs_bits 52) ieee_mant (and abs_bits 4503599627370495)
+      m2 (select (== ieee_exp 0) ieee_mant (or ieee_mant 4503599627370496))
+      e2 (- (select (== ieee_exp 0) 1 ieee_exp) 1077) mm_shift (select (or (!= ieee_mant 0) (u<= ieee_exp 1)) 1 0)
+      even (xor (and ieee_mant 1) 1) mv (shl m2 2) ix 0 jj 0 e10 0 vr_tz 0 vm_tz 0 vp_adj 0) (if (>= e2 0) ($x9
+      (q (- ($x19 e2 78913 18) (select (> e2 3) 1 0))) ($x10 ix q jj (+ (- (+ ($x19 q 1217359 19) q) e2) 61) e10 q)
+      (if (<= q 21) ($x12 (call \"rt_w1n_div5_pow_p\" mv 1) (set! vr_tz (call \"rt_w1n_div5_pow_p\" mv q))
+      (if (!= even 0) ($x10 vm_tz (call \"rt_w1n_div5_pow_p\" (- mv (+ 1 mm_shift)) q) vp_adj
+      (call \"rt_w1n_div5_pow_p\" (+ mv 2) q)))))) ($x8
+      (ae2 (- 0 e2) q (- ($x19 ae2 732923 20) (select (> ae2 1) 1 0)) ii (- ae2 q))
+      ($x10 ix ii jj (+ (- q ($x19 ii 1217359 19)) 60) e10 (+ q e2)) (if (<= q 1)
+      (progn (set! vr_tz 1) (if (!= even 0) ($x10 vm_tz 1 vp_adj 1)))
+      (if (< q 63) ($x13 (and mv (- (shl 1 q) 1)) (set! vr_tz 1)))))) (let-mv ((elo i64) (ehi i64))
+      (call \"rt_w1n_ryu_ent_cold\" ix (select (>= e2 0) 1 0)) (let* ((sh i64 (- 64 jj)) ($x1 36 ((mv rl rh rm)))
+      ($x2 vr ($x35 rm rh rl) mp (+ mv 2)) ($x1 36 ((mp pl ph pm)))
+      ($x2 vp (- ($x35 pm ph pl) vp_adj) mn (- mv (+ 1 mm_shift))) ($x1 36 ((mn nl nh nm)))
+      ($x2 vm ($x35 nm nh nl) removed 0 last_rem 0 m10 -3689348814741910323)) (while (== 1 1) ($x9
+      (qvp ($x17 vp m10 3) qvm ($x17 vm m10 3)) (if (u<= qvp qvm) (break)) ($x8
+      (vm_rem ($x18 vm qvm 10) qvr ($x17 vr m10 3) vr_rem ($x18 vr qvr 10)) ($x10 vm_tz (select (== vm_rem 0) vm_tz 0)
+      vr_tz (select (== last_rem 0) vr_tz 0) last_rem vr_rem vr qvr vp qvp vm qvm) (set! removed (+ removed 1)))))
+      ($x12 vm_tz (while (== 1 1) ($x8 (qvm ($x17 vm m10 3) vm_rem ($x18 vm qvm 10)) ($x12 vm_rem (break))
+      (set! vr_tz (select (== last_rem 0) vr_tz 0)) ($x8
+      (qvr ($x17 vr m10 3) vr_rem ($x18 vr qvr 10) qvp ($x17 vp m10 3)) ($x10 last_rem vr_rem vr qvr vp qvp vm qvm)
+      (set! removed (+ removed 1)))))) ($x15 (and (!= vr_tz 0) (== last_rem 5) (== (and vr 1) 0)) last_rem 4)
+      ($x15 (or (and (== vr vm) (or (== even 0) (== vm_tz 0))) (u>= last_rem 5)) vr (+ vr 1))
+      (tailcall \"rt_w1n_ryu_diet_emit\" vr (+ e10 removed) sign buf)))))")))
 
 ;; Combined numeric template table for w1_num routines (shared with lazy on-demand expansion).
 (def- xa-air-rt-w1n-ntbl ()
@@ -2121,5 +1878,5 @@
       (cons (xa-air-rt-w1n-parse-fixnum-fast-routine)
         (cons (xa-air-rt-w1n-scan-dec-exp-routine)
           (append (xa-air-rt-w1n-lazy-loop (xa-air-rt-w1n-grpb-all) 'w1n nvec nil)
-            (append (xa-air-rt-w1n-big-routines)
+            (append (xa-air-rt-w1n-big-routines-lazy)
               (xa-air-rt-w1n-lazy-loop (xa-air-rt-w1n-grpc-all) 'w1n nvec nil))))))))

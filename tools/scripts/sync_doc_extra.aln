@@ -17,7 +17,8 @@
           sde-extract-bench-core-total sde-extract-recsys-svg-count sde-extract-audio-rt-svg-count
           sde-check-bench-output-doc
           sde-extract-browser-bench sde-check-browser-bench-doc
-          sde-extract-native-tool-count sde-check-tool-count-doc)
+          sde-extract-native-tool-count sde-check-tool-count-doc
+          sde-has-parse-s-ci-p sde-index-parse-s-file)
 
   ;; ===========================================================================
   ;; Shared Pure Scanning Helpers
@@ -1174,4 +1175,206 @@
 
   ;; Verifies explicit `<N> [self-hosted] [native] tool(s)` counts in doc-rel match live Makefile `tools:` count.
   (def sde-check-tool-count-doc ((doc-rel str) (lines (list str)) (live-n i64)) -> (list str)
-    (sde-check-tool-count-loop doc-rel lines 1 nil live-n nil)))
+    (sde-check-tool-count-loop doc-rel lines 1 nil live-n nil))
+
+  ;; ===========================================================================
+  ;; Single-Pass Strictly O(N) Alien S-Expression `(parse-s ...)` Scanner
+  ;; ===========================================================================
+
+  ;; Saved enclosing list or vector frame for explicit-stack tail-recursive scanning.
+  ;; `flags` bit layout:
+  ;;   bits 0..1 (3):   kind (0 = top-level, 1 = list `(`, 2 = vector `#(`)
+  ;;   bit  2    (4):   most recent element was bare unprefixed `.`
+  ;;   bit  3    (8):   penultimate element was bare unprefixed `.`
+  ;;   bit  4    (16):  frame is syntactically valid (propagates child errors upward)
+  ;;   bit  5    (32):  pending quote/quasiquote/unquote prefix before next datum
+  ;;   bit  6    (64):  element 0 of list was unprefixed `parse-s` symbol
+  ;;   bit  7    (128): element 5 of list was unprefixed string literal
+  (struct SdePsFrame (flags i64) (start-ln i64) (cnt i64) (name str))
+
+  ;; Counts LF (10) bytes in buf[pos..end) via SIMD bytes-find-byte-in.
+  (def- sde-count-nl ((buf str) (pos i64) (end i64) (ln i64)) -> i64
+    (if (fx>= pos end)
+      ln
+      (let ((nl (bytes-find-byte-in buf pos end 10)))
+        (if (fx< nl 0) ln (sde-count-nl buf (fx+ nl 1) end (fx+ ln 1))))))
+
+  ;; Counts consecutive backslashes immediately preceding index i down to floor lo.
+  (def- sde-count-bs ((buf str) (i i64) (lo i64) (cnt i64)) -> i64
+    (if (and (fx> i lo) (fx= (byte buf (fx- i 1)) 92))
+      (sde-count-bs buf (fx- i 1) lo (fx+ cnt 1))
+      cnt))
+
+  ;; Finds the closing unescaped delimiter byte (`"` or `|`) in buf[pos..end), or -1 if unterminated.
+  (def- sde-scan-delim-end ((buf str) (pos i64) (lo i64) (end i64) (delim i64)) -> i64
+    (if (fx>= pos end)
+      -1
+      (let ((q (bytes-find-byte-in buf pos end delim)))
+        (cond
+          ((fx< q 0) -1)
+          ((fx= (fxand (sde-count-bs buf q lo 0) 1) 0) q)
+          (t (sde-scan-delim-end buf (fx+ q 1) lo end delim))))))
+
+  ;; Unescapes Alien string/bar-symbol escapes (`\n`, `\t`, `\r`, `\"`, `\\`, `\x` -> `x`) in buf[pos..end).
+  (def- sde-unescape-quoted ((buf str) (pos i64) (end i64) (parts (list str))) -> str
+    (if (fx>= pos end)
+      (string-join (reverse parts) "")
+      (let ((bs (bytes-find-byte-in buf pos end 92)))
+        (if (fx< bs 0)
+          (string-join (reverse (cons (sub buf pos end) parts)) "")
+          (let* ((p1 (if (fx> bs pos) (cons (sub buf pos bs) parts) parts))
+                 (nxt (fx+ bs 1)))
+            (if (fx>= nxt end)
+              (string-join (reverse (cons "\\" p1)) "")
+              (let* ((ch (byte buf nxt))
+                     (rep (cond
+                            ((fx= ch 110) "\n")
+                            ((fx= ch 116) "\t")
+                            ((fx= ch 114) "\r")
+                            ((fx= ch 34) "\"")
+                            ((fx= ch 92) "\\")
+                            (t (sub buf nxt (fx+ nxt 1))))))
+                (sde-unescape-quoted buf (fx+ nxt 1) end (cons rep p1)))))))))
+
+  ;; Extracts and unescapes buf[start..end), skipping unescape work when no backslash is present.
+  (def- sde-extract-quoted ((buf str) (start i64) (end i64)) -> str
+    (if (fx< (bytes-find-byte-in buf start end 92) 0)
+      (sub buf start end)
+      (sde-unescape-quoted buf start end nil)))
+
+  ;; Records a 1-based line number under key in idx in O(1), skipping empty keys and immediate duplicate lines.
+  (def- sde-idx-add ((idx (map str (list i64))) (key str) (ln i64)) -> (map str (list i64))
+    (if (fx= (len key) 0)
+      idx
+      (let ((prev (map-get-or idx key nil)))
+        (if (and (pairp prev) (fx= (car prev) ln))
+          idx
+          (put idx key (cons ln prev))))))
+
+  ;; Advances active frame flags by one attached datum, clearing pending quote prefix and shifting dot history.
+  (def- sde-ps-step-flags ((flags i64) (is-dot bool) (set-head-ps bool) (set-fifth bool) (child-ok bool)) -> i64
+    (let* ((keep (fxand flags (if child-ok 211 195)))
+           (f1 (fxor keep (fxshl (fxand flags 4) 1)))
+           (f2 (if is-dot (fxor f1 4) f1))
+           (f3 (if set-head-ps (fxor f2 64) f2)))
+      (if set-fifth (fxor f3 128) f3)))
+
+  ;; Single-pass explicit-stack tail-recursive Alien reader scanner indexing proper 6-element `(parse-s ...)` shells.
+  ;; Advances `pos` strictly monotonically from 0 to `flen` so every byte is read at most once on valid or malformed input.
+  (def- sde-ps-scan ((buf str) (pos i64) (flen i64) (ln i64) (flags i64) (start-ln i64) (cnt i64)
+                     (name str) (frames (list SdePsFrame)) (idx (map str (list i64)))) -> (map str (list i64))
+    (if (fx>= pos flen)
+      idx
+      (let ((b (byte buf pos)))
+        (cond
+          ((fx= b 10)
+           (sde-ps-scan buf (fx+ pos 1) flen (fx+ ln 1) flags start-ln cnt name frames idx))
+          ((or (fx= b 32) (fx= b 9) (fx= b 13))
+           (let* ((j0 (bytes-skip-ws buf pos))
+                  (j (if (fx> j0 flen) flen j0))
+                  (ln1 (sde-count-nl buf pos j ln)))
+             (sde-ps-scan buf j flen ln1 flags start-ln cnt name frames idx)))
+          ((fx= b 59)
+           (let ((nl (bytes-find-byte-in buf (fx+ pos 1) flen 10)))
+             (if (fx< nl 0)
+               idx
+               (sde-ps-scan buf (fx+ nl 1) flen (fx+ ln 1) flags start-ln cnt name frames idx))))
+          ((fx= b 40)
+           (sde-ps-scan buf (fx+ pos 1) flen ln 17 ln 0 ""
+             (cons (make-sdepsframe flags start-ln cnt name) frames) idx))
+          ((and (fx= b 35) (fx< (fx+ pos 1) flen) (fx= (byte buf (fx+ pos 1)) 40))
+           (sde-ps-scan buf (fx+ pos 2) flen ln 18 ln 0 ""
+             (cons (make-sdepsframe flags start-ln cnt name) frames) idx))
+          ((fx= b 41)
+           (if (null frames)
+             (sde-ps-scan buf (fx+ pos 1) flen ln (fxand flags 223) start-ln cnt name frames idx)
+             (let* ((kind (fxand flags 3))
+                    (has-dot (and (fx>= cnt 3) (not (fx= (fxand flags 8) 0))))
+                    (close-ok (and (not (fx= (fxand flags 16) 0))
+                                   (fx= (fxand flags 32) 0)
+                                   (not (and (fx= kind 2) has-dot))))
+                    (match-ps (and close-ok
+                                   (fx= kind 1)
+                                   (not has-dot)
+                                   (fx= cnt 6)
+                                   (not (fx= (fxand flags 64) 0))
+                                   (fx> (len name) 0)
+                                   (not (fx= (fxand flags 128) 0))))
+                    (idx2 (if match-ps (sde-idx-add idx name start-ln) idx))
+                    (p (car frames))
+                    (pflags (sde-ps-step-flags (sdepsframe-flags p) nil nil nil close-ok)))
+               (sde-ps-scan buf (fx+ pos 1) flen ln pflags (sdepsframe-start-ln p)
+                 (fx+ (sdepsframe-cnt p) 1) (sdepsframe-name p) (cdr frames) idx2))))
+          ((or (fx= b 39) (fx= b 96))
+           (sde-ps-scan buf (fx+ pos 1) flen ln (fxor flags 32) start-ln cnt name frames idx))
+          ((fx= b 44)
+           (let ((nxt (if (and (fx< (fx+ pos 1) flen) (fx= (byte buf (fx+ pos 1)) 64)) (fx+ pos 2) (fx+ pos 1))))
+             (sde-ps-scan buf nxt flen ln (fxor flags 32) start-ln cnt name frames idx)))
+          ((fx= b 34)
+           (let ((q1 (sde-scan-delim-end buf (fx+ pos 1) (fx+ pos 1) flen 34)))
+             (if (fx< q1 0)
+               idx
+               (let* ((ln2 (sde-count-nl buf (fx+ pos 1) q1 ln))
+                      (ps-unpfx (and (fx= (fxand flags 3) 1)
+                                     (fx= (fxand flags 32) 0)
+                                     (not (fx= (fxand flags 64) 0))))
+                      (name2 (if (and ps-unpfx (fx= cnt 1)) (sde-extract-quoted buf (fx+ pos 1) q1) name))
+                      (fifth2 (and ps-unpfx (fx= cnt 5)))
+                      (nflags (sde-ps-step-flags flags nil nil fifth2 t)))
+                 (sde-ps-scan buf (fx+ q1 1) flen ln2 nflags start-ln (fx+ cnt 1) name2 frames idx)))))
+          ((fx= b 124)
+           (let ((q1 (sde-scan-delim-end buf (fx+ pos 1) (fx+ pos 1) flen 124)))
+             (if (fx< q1 0)
+               idx
+               (let* ((ln2 (sde-count-nl buf (fx+ pos 1) q1 ln))
+                      (is-ps (and (fx= (fxand flags 3) 1)
+                                  (fx= cnt 0)
+                                  (fx= (fxand flags 32) 0)
+                                  (equal (sde-ascii-lower (sde-extract-quoted buf (fx+ pos 1) q1)) "parse-s")))
+                      (nflags (sde-ps-step-flags flags nil is-ps nil t)))
+                 (sde-ps-scan buf (fx+ q1 1) flen ln2 nflags start-ln (fx+ cnt 1) name frames idx)))))
+          (t
+           (let* ((end0 (bytes-scan-atom buf (fx+ pos 1)))
+                  (end (if (fx> end0 flen) flen end0))
+                  (unpfx (fx= (fxand flags 32) 0))
+                  (is-dot (and unpfx (fx= b 46) (fx= end (fx+ pos 1))))
+                  (is-ps (and (fx= (fxand flags 3) 1)
+                              (fx= cnt 0)
+                              unpfx
+                              (fx= (fx- end pos) 7)
+                              (or (fx= b 112) (fx= b 80))
+                              (or (string-eq-at buf pos "parse-s")
+                                  (equal (sde-ascii-lower (sub buf pos end)) "parse-s"))))
+                  (nflags (sde-ps-step-flags flags is-dot is-ps nil t)))
+             (sde-ps-scan buf end flen ln nflags start-ln (fx+ cnt 1) name frames idx)))))))
+
+  ;; Tail-recursive zero-allocation O(N) scan for ASCII case-insensitive `"parse-s"` anchored on `'-'` in buf[pos..end).
+  (def- sde-has-parse-s-dash-loop ((buf str) (pos i64) (end i64)) -> bool
+    (if (fx>= pos end)
+      nil
+      (let ((d (bytes-find-byte-in buf pos end 45)))
+        (cond
+          ((fx< d 0) nil)
+          ((and (fx= (fxor (byte buf (fx+ d 1)) 32) 115)
+                (fx= (fxor (byte buf (fx- d 1)) 32) 101)
+                (fx= (fxor (byte buf (fx- d 2)) 32) 115)
+                (fx= (fxor (byte buf (fx- d 3)) 32) 114)
+                (fx= (fxor (byte buf (fx- d 4)) 32) 97)
+                (fx= (fxor (byte buf (fx- d 5)) 32) 112))
+           t)
+          (t (sde-has-parse-s-dash-loop buf (fx+ d 1) end))))))
+
+  ;; Zero-allocation O(N) prefilter: returns t iff buf[0..flen) contains ASCII case-insensitive `"parse-s"` or `"|"`.
+  (def sde-has-parse-s-ci-p ((buf str) (flen i64)) -> bool
+    (cond
+      ((fx<= flen 0) nil)
+      ((fx>= (bytes-find-byte-in buf 0 flen 124) 0) t)
+      ((fx< flen 7) nil)
+      (t (sde-has-parse-s-dash-loop buf 5 (fx- flen 1)))))
+
+  ;; Indexes all valid proper 6-element `(parse-s "<name>" <params> <rets> <attrs> "<payload>")` shells in buf[0..flen).
+  (def sde-index-parse-s-file ((buf str) (flen i64) (idx (map str (list i64)))) -> (map str (list i64))
+    (if (and (fx>= flen 2) (fx= (byte buf 0) 35) (fx= (byte buf 1) 33))
+      (let ((nl (bytes-find-byte-in buf 2 flen 10)))
+        (if (fx< nl 0) idx (sde-ps-scan buf (fx+ nl 1) flen 2 16 0 0 "" nil idx)))
+      (sde-ps-scan buf 0 flen 1 16 0 0 "" nil idx))))
