@@ -1650,6 +1650,65 @@
     (list (car plan) (xa-obj-wasm-pp-type-recs imports t (cdr plan) nil)
       (xa-obj-wasm-pp-type-recs funcs nil (cdr plan) nil))))
 
+;; Mark global indices referenced by `global.get` (35) and `global.set` (36) in a decoded forward Wasm body.
+(def- xa-obj-wasm-pp-guse-body (xs m)
+  (if (null xs)
+    m
+    (let ((op (car xs)))
+      (if (or (fx= op 35) (fx= op 36))
+        (let ((r (xa-obj-wasm-pp-uleb (cdr xs) 0 1)))
+          (xa-obj-wasm-pp-guse-body (cdr r) (put m (car r) t)))
+        (xa-obj-wasm-pp-guse-body (car (xa-obj-wasm-pp-copy-imm op (cdr xs) nil)) m)))))
+
+;; Mark global indices referenced across all surviving function bodies.
+(def- xa-obj-wasm-pp-guse-funcs (fs m)
+  (if (null fs) m (xa-obj-wasm-pp-guse-funcs (cdr fs) (xa-obj-wasm-pp-guse-body (nth 2 (car fs)) m))))
+
+;; Mark global indices referenced by global exports (`kind == 3`).
+(def- xa-obj-wasm-pp-guse-exps (exps m)
+  (if (null exps)
+    m
+    (let ((e (car exps)))
+      (xa-obj-wasm-pp-guse-exps (cdr exps) (if (fx= (nth 1 e) 3) (put m (nth 2 e) t) m)))))
+
+;; Rewrite `global.get`/`global.set` immediates in forward Wasm body `xs` using old->new global map `gm`.
+(def- xa-obj-wasm-pp-grew-body (xs gm acc)
+  (if (null xs)
+    (reverse acc)
+    (let ((op (car xs)))
+      (if (or (fx= op 35) (fx= op 36))
+        (let ((r (xa-obj-wasm-pp-uleb (cdr xs) 0 1)))
+          (xa-obj-wasm-pp-grew-body (cdr r) gm (xa-obj-wasm-uleb (get gm (car r)) (cons op acc))))
+        (let ((r (xa-obj-wasm-pp-copy-imm op (cdr xs) (cons op acc))))
+          (xa-obj-wasm-pp-grew-body (car r) gm (cdr r)))))))
+
+;; Rewrite global indices across all surviving function records.
+(def- xa-obj-wasm-pp-grew-funcs (fs gm acc)
+  (if (null fs)
+    (reverse acc)
+    (let ((f (car fs)))
+      (xa-obj-wasm-pp-grew-funcs (cdr fs) gm
+        (cons (list (nth 0 f) (nth 1 f) (xa-obj-wasm-pp-grew-body (nth 2 f) gm nil)) acc)))))
+
+;; Rewrite global export indices (`kind == 3`) using old->new global map `gm`.
+(def- xa-obj-wasm-pp-grew-exps (exps gm acc)
+  (if (null exps)
+    (reverse acc)
+    (let ((e (car exps)))
+      (xa-obj-wasm-pp-grew-exps (cdr exps) gm
+        (cons (if (fx= (nth 1 e) 3) (list (nth 0 e) 3 (get gm (nth 2 e))) e) acc)))))
+
+;; Drop unreferenced Wasm globals after function shaking, compacting indices in surviving bodies and exports.
+(def xa-obj-wasm-pp-globals (globals funcs exports)
+  (let* ((uses (xa-obj-wasm-pp-guse-exps exports (xa-obj-wasm-pp-guse-funcs funcs (map))))
+         (ng (xa-obj-wasm-len globals)))
+    (if (fx= (map-len uses) ng)
+      (list globals funcs exports)
+      (let ((plan (xa-obj-wasm-pp-type-plan globals uses 0 0 (map) nil)))
+        (list (car plan)
+              (xa-obj-wasm-pp-grew-funcs funcs (cdr plan) nil)
+              (xa-obj-wasm-pp-grew-exps exports (cdr plan) nil))))))
+
 ;;; ============================================================================
 ;;; 6. Self-test fixture
 ;;; ============================================================================
