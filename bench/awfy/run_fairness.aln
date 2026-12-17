@@ -1,0 +1,321 @@
+#!/usr/bin/env alien-run
+;;; bench/awfy/run_fairness.aln -- Reproducible 14/14 AWFY GCC-vs-Clang, Storage-Arena,
+;;; and overflow/auto-vectorization microbenchmark fairness audit runner.
+;;; Usage: ./build/alien-run bench/awfy/run_fairness.aln [--rounds N] [--pin CPU] [--gcc PATH] [--clang PATH]
+
+(import sh :as sh)
+(import str :as s)
+
+(def- parse-args ((args (list str)) (r i64) (pin str) (gcc-p str) (clang-p str)) -> (list any)
+  (cond
+    ((null args) (list r pin gcc-p clang-p))
+    ((and (equal (car args) "--rounds") (pairp (cdr args)))
+     (parse-args (cdr (cdr args)) (int (car (cdr args))) pin gcc-p clang-p))
+    ((and (equal (car args) "--pin") (pairp (cdr args)))
+     (parse-args (cdr (cdr args)) r (car (cdr args)) gcc-p clang-p))
+    ((and (equal (car args) "--gcc") (pairp (cdr args)))
+     (parse-args (cdr (cdr args)) r pin (car (cdr args)) clang-p))
+    ((and (equal (car args) "--clang") (pairp (cdr args)))
+     (parse-args (cdr (cdr args)) r pin gcc-p (car (cdr args))))
+    (t (parse-args (cdr args) r pin gcc-p clang-p))))
+
+(def- first-line ((x str)) -> str
+  (let ((i (string-find x "\n" 0)))
+    (s/trim (if (fx< i 0) x (sub x 0 i)))))
+
+(def- cmd-ver ((cmd (list str))) -> str (!io !exec)
+  (let ((r (sh/exec-cmd cmd "")))
+    (if (fx= (at r 0) 0)
+      (first-line (if (fx> (len (at r 1)) 0) (at r 1) (at r 2)))
+      "unknown")))
+
+(def- parse-field ((out str) (key str)) -> str
+  (let* ((k (cat key "="))
+         (p (string-find out k 0)))
+    (if (fx< p 0)
+      (error (cat "missing " key " in: " out))
+      (let* ((st (fx+ p (len k)))
+             (sp (string-find out " " st))
+             (nl (string-find out "\n" st))
+             (en (cond
+                   ((and (fx>= sp 0) (fx>= nl 0)) (if (fx< sp nl) sp nl))
+                   ((fx>= sp 0) sp)
+                   ((fx>= nl 0) nl)
+                   (t (len out)))))
+        (s/trim (sub out st en))))))
+
+(def- run-arm ((cmd (list str)) (pin str)) -> f64 (!io !exec)
+  (let* ((full (if (equal pin "") cmd (cons "taskset" (cons "-c" (cons pin cmd)))))
+         (r (sh/exec-cmd full "")))
+    (if (not (fx= (at r 0) 0))
+      (error (cat "bench failed rc=" (str (at r 0)) ": " (at r 1) (at r 2)))
+      (let* ((out (at r 1))
+             (ver (parse-field out "verify"))
+             (med (int (parse-field out "median_us"))))
+        (if (not (equal ver "OK"))
+          (error (cat "checksum verify failed: " out))
+          (f64/ (f64 med) 1000.0))))))
+
+(def- fmt3 ((v f64)) -> str
+  (let* ((n (int (f64+ (f64* v 1000.0) 0.5)))
+         (w (fx/ n 1000))
+         (f (fxmod n 1000)))
+    (cat (str w) "." (cond ((fx< f 10) (cat "00" (str f))) ((fx< f 100) (cat "0" (str f))) (t (str f))))))
+
+(def- build-aln ((src str) (bin str)) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd (list "build/alien" "--file" src "-O2" "--out-elf" bin) "")))
+    (if (not (fx= (at r 0) 0))
+      (error (cat "alien build failed for " src ": " (at r 1) (at r 2)))
+      0)))
+
+(def- build-aln-list ((ks (list any)) (dir str) (pfx str) (work str)) -> i64 (!io !exec)
+  (if (null ks) 0
+    (let* ((nm (nth 0 (car ks)))
+           (_ (build-aln (cat dir "/" nm ".aln") (cat work "/" pfx nm))))
+      (build-aln-list (cdr ks) dir pfx work))))
+
+(def- pow-int ((x f64) (n i64) (acc f64)) -> f64
+  (if (fx<= n 0) acc (pow-int x (fx- n 1) (f64* acc x))))
+
+(def- nth-root-bisect ((p f64) (n i64) (lo f64) (hi f64) (left i64)) -> f64
+  (if (fx<= left 0)
+    (f64* 0.5 (f64+ lo hi))
+    (let* ((mid (f64* 0.5 (f64+ lo hi)))
+           (mp (pow-int mid n 1.0)))
+      (if (f64> mp p)
+        (nth-root-bisect p n lo mid (fx- left 1))
+        (nth-root-bisect p n mid hi (fx- left 1))))))
+
+(def- geomean-prod ((p f64) (n i64)) -> f64
+  (nth-root-bisect p n 0.001 1000.0 64))
+
+(def- run-rotated ((arms (vec any)) (rot i64) (i i64) (n i64) (pin str) (m (map str f64))) -> (map str f64) (!io !exec)
+  (if (fx>= i n) m
+    (let* ((slot (fxmod (fx+ rot i) n))
+           (a (at arms slot))
+           (ms (run-arm (nth 1 a) pin)))
+      (run-rotated arms rot (fx+ i 1) n pin (put m (nth 0 a) ms)))))
+
+(def- join-lines ((xs (list str)) (sep str) (acc str)) -> str
+  (cond
+    ((null xs) acc)
+    ((equal acc "") (join-lines (cdr xs) sep (car xs)))
+    (t (join-lines (cdr xs) sep (cat acc sep (car xs))))))
+
+(def- json-esc ((x str)) -> str
+  (s/replace-all (s/replace-all x "\\" "\\\\") "\"" "\\\""))
+
+(def- in-set-p ((nm str) (xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal nm (car xs)) t)
+    (t (in-set-p nm (cdr xs)))))
+
+(def- run-14-kernels ((ks (list any)) (work str) (rounds i64) (pin str) (idx i64)
+                      (rows (list str)) (res-map (map str (map str f64)))) -> (list any) (!io !exec)
+  (if (null ks)
+    (list (reverse rows) res-map)
+    (let* ((k (car ks))
+           (nm (nth 0 k))
+           (inner (nth 1 k))
+           (rs (str rounds))
+           (ins (str inner))
+           (arms (vec
+                   (list "alien"      (list (cat work "/aln_" nm) rs ins))
+                   (list "clang"      (list (cat work "/awfy_clang") nm rs ins))
+                   (list "gcc"        (list (cat work "/awfy_gcc") nm rs ins))
+                   (list "clang_nat"  (list (cat work "/awfy_clang_nat") nm rs ins))
+                   (list "gcc_nat"    (list (cat work "/awfy_gcc_nat") nm rs ins))))
+           (rm (run-rotated arms idx 0 5 pin (map)))
+           (ta (get rm "alien")) (tc (get rm "clang")) (tg (get rm "gcc"))
+           (tcn (get rm "clang_nat")) (tgn (get rm "gcc_nat"))
+           (row (cat "    {\"id\":\"" nm "\",\"inner\":" ins
+                     ",\"alien_ms\":" (fmt3 ta)
+                     ",\"clang_ms\":" (fmt3 tc)
+                     ",\"gcc_ms\":" (fmt3 tg)
+                     ",\"clang_native_ms\":" (fmt3 tcn)
+                     ",\"gcc_native_ms\":" (fmt3 tgn)
+                     ",\"vs_clang\":" (fmt3 (f64/ tc ta))
+                     ",\"vs_gcc\":" (fmt3 (f64/ tg ta))
+                     ",\"vs_clang_native\":" (fmt3 (f64/ tcn ta))
+                     ",\"vs_gcc_native\":" (fmt3 (f64/ tgn ta)) "}"))
+           (_ (print (cat "  " nm ": Alien=" (fmt3 ta) "ms Clang=" (fmt3 tc) "ms (" (fmt3 (f64/ tc ta))
+                          "x) GCC=" (fmt3 tg) "ms (" (fmt3 (f64/ tg ta)) "x) GCC-nat=" (fmt3 tgn) "ms"))))
+      (run-14-kernels (cdr ks) work rounds pin (fx+ idx 1) (cons row rows) (put res-map nm rm)))))
+
+(def- subset-geomean ((ks (list str)) (rm (map str (map str f64))) (col str)
+                      (override-nm str) (override-v f64) (prod f64) (cnt i64) (wins i64)) -> (list any)
+  (if (null ks)
+    (list (geomean-prod prod cnt) wins cnt)
+    (let* ((nm (car ks))
+           (m (get rm nm))
+           (ta (get m "alien"))
+           (tv (if (equal nm override-nm) override-v (get m col)))
+           (r (f64/ tv ta))
+           (w (if (f64< ta tv) (fx+ wins 1) wins)))
+      (subset-geomean (cdr ks) rm col override-nm override-v (f64* prod r) (fx+ cnt 1) w))))
+
+(def- fmt-gm ((label str) (g (list any))) -> str
+  (cat "\"" label "\":{\"geomean\":" (fmt3 (nth 0 g)) ",\"alien_wins\":" (str (nth 1 g)) ",\"total\":" (str (nth 2 g)) "}"))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((pa (parse-args (cdr (sys-argv)) 9 "" "" ""))
+         (rounds (nth 0 pa))
+         (pin (nth 1 pa))
+         (gcc-arg (nth 2 pa))
+         (clang-arg (nth 3 pa))
+         (clang-bin (if (equal clang-arg "")
+                      (let ((c (sh/which "clang"))) (if (null c) (error "clang not found") c))
+                      clang-arg))
+         (gcc-bin (if (equal gcc-arg "")
+                    (let ((g (sh/which "gcc"))) (if (null g) (error "gcc not found") g))
+                    gcc-arg))
+         (work (sh/mktemp-dir "alien-awfy-fair-"))
+         (ks14 (list
+                 (list "Richards" 10)
+                 (list "DeltaBlue" 12000)
+                 (list "NBody" 250000)
+                 (list "Mandelbrot" 500)
+                 (list "Sieve" 3000)
+                 (list "Queens" 1000)
+                 (list "Permute" 1000)
+                 (list "Towers" 600)
+                 (list "Bounce" 1500)
+                 (list "List" 1500)
+                 (list "Storage" 1000)
+                 (list "CD" 250)
+                 (list "Havlak" 1500)
+                 (list "Json" 100)))
+         (ks-diag (list
+                    (list "StorageArena" 1000)
+                    (list "MicroIntChecked" 50000000)
+                    (list "MicroIntFx" 50000000)
+                    (list "MicroArrXform" 100)))
+         (_ (print "[build] compiling 14 AWFY + 4 fairness Alien binaries (-O2)..."))
+         (_ (build-aln-list ks14 "bench/awfy/aln" "aln_" work))
+         (_ (build-aln-list ks-diag "bench/awfy/fairness" "diag_" work))
+         (_ (print "[build] compiling C11 baselines (clang/gcc -O3 and -O3 -march=native)..."))
+         (r1 (sh/exec-cmd (list clang-bin "-O3" "-ffp-contract=off" "-std=c11" "bench/awfy/c/awfy.c" "-lm" "-o" (cat work "/awfy_clang")) ""))
+         (_ (if (not (fx= (at r1 0) 0)) (error (cat "clang build failed: " (at r1 2))) 0))
+         (r2 (sh/exec-cmd (list gcc-bin "-O3" "-ffp-contract=off" "-std=c11" "bench/awfy/c/awfy.c" "-lm" "-o" (cat work "/awfy_gcc")) ""))
+         (_ (if (not (fx= (at r2 0) 0)) (error (cat "gcc build failed: " (at r2 2))) 0))
+         (r3 (sh/exec-cmd (list clang-bin "-O3" "-march=native" "-ffp-contract=off" "-std=c11" "bench/awfy/c/awfy.c" "-lm" "-o" (cat work "/awfy_clang_nat")) ""))
+         (_ (if (not (fx= (at r3 0) 0)) (error (cat "clang native build failed: " (at r3 2))) 0))
+         (r4 (sh/exec-cmd (list gcc-bin "-O3" "-march=native" "-ffp-contract=off" "-std=c11" "bench/awfy/c/awfy.c" "-lm" "-o" (cat work "/awfy_gcc_nat")) ""))
+         (_ (if (not (fx= (at r4 0) 0)) (error (cat "gcc native build failed: " (at r4 2))) 0))
+         (_ (print "[run] 14/14 AWFY kernels..."))
+         (res14 (run-14-kernels ks14 work rounds pin 0 nil (map)))
+         (rows14 (nth 0 res14))
+         (rm14 (nth 1 res14))
+         (rs (str rounds))
+         (_ (print "[run] Storage allocator fairness + PermuteNoFold + microbenchmarks..."))
+         (st-aln-nurs (get (get rm14 "Storage") "alien"))
+         (st-c-malloc-clang (get (get rm14 "Storage") "clang"))
+         (st-c-malloc-gcc (get (get rm14 "Storage") "gcc"))
+         (st-aln-arena (run-arm (list (cat work "/diag_StorageArena") rs "1000") pin))
+         (st-c-az-clang (run-arm (list (cat work "/awfy_clang") "StorageArena" rs "1000") pin))
+         (st-c-az-gcc (run-arm (list (cat work "/awfy_gcc") "StorageArena" rs "1000") pin))
+         (st-c-au-clang (run-arm (list (cat work "/awfy_clang") "StorageArenaUnzero" rs "1000") pin))
+         (st-c-au-gcc (run-arm (list (cat work "/awfy_gcc") "StorageArenaUnzero" rs "1000") pin))
+         (pnf-clang (run-arm (list (cat work "/awfy_clang") "PermuteNoFold" rs "1000") pin))
+         (pnf-gcc (run-arm (list (cat work "/awfy_gcc") "PermuteNoFold" rs "1000") pin))
+         (m1-chk (run-arm (list (cat work "/diag_MicroIntChecked") rs "50000000") pin))
+         (m1-fx (run-arm (list (cat work "/diag_MicroIntFx") rs "50000000") pin))
+         (m1-clang (run-arm (list (cat work "/awfy_clang") "MicroIntLoop" rs "50000000") pin))
+         (m1-gcc (run-arm (list (cat work "/awfy_gcc") "MicroIntLoop" rs "50000000") pin))
+         (m2-aln (run-arm (list (cat work "/diag_MicroArrXform") rs "100") pin))
+         (m2-clang (run-arm (list (cat work "/awfy_clang") "MicroArrXform" rs "100") pin))
+         (m2-gcc (run-arm (list (cat work "/awfy_gcc") "MicroArrXform" rs "100") pin))
+         (m2-clang-nat (run-arm (list (cat work "/awfy_clang_nat") "MicroArrXform" rs "100") pin))
+         (m2-gcc-nat (run-arm (list (cat work "/awfy_gcc_nat") "MicroArrXform" rs "100") pin))
+         (names11 (list "Richards" "DeltaBlue" "NBody" "Mandelbrot" "Sieve" "Queens" "Permute" "Towers" "Bounce" "List" "Storage"))
+         (names10 (list "Richards" "DeltaBlue" "NBody" "Mandelbrot" "Sieve" "Queens" "Towers" "Bounce" "List" "Storage"))
+         (names7  (list "Richards" "DeltaBlue" "Sieve" "Queens" "Towers" "Bounce" "List"))
+         (names14 (list "Richards" "DeltaBlue" "NBody" "Mandelbrot" "Sieve" "Queens" "Permute" "Towers" "Bounce" "List" "Storage" "CD" "Havlak" "Json"))
+         (names13 (list "Richards" "DeltaBlue" "NBody" "Mandelbrot" "Sieve" "Queens" "Towers" "Bounce" "List" "Storage" "CD" "Havlak" "Json"))
+         (g11-c (subset-geomean names11 rm14 "clang" "" 0.0 1.0 0 0))
+         (g11-g (subset-geomean names11 rm14 "gcc" "" 0.0 1.0 0 0))
+         (g10-c (subset-geomean names10 rm14 "clang" "" 0.0 1.0 0 0))
+         (g10-g (subset-geomean names10 rm14 "gcc" "" 0.0 1.0 0 0))
+         (g7-c  (subset-geomean names7  rm14 "clang" "" 0.0 1.0 0 0))
+         (g7-g  (subset-geomean names7  rm14 "gcc" "" 0.0 1.0 0 0))
+         (g14-c (subset-geomean names14 rm14 "clang" "" 0.0 1.0 0 0))
+         (g14-g (subset-geomean names14 rm14 "gcc" "" 0.0 1.0 0 0))
+         (g13-c (subset-geomean names13 rm14 "clang" "" 0.0 1.0 0 0))
+         (g13-g (subset-geomean names13 rm14 "gcc" "" 0.0 1.0 0 0))
+         (g13-ca (subset-geomean names13 rm14 "clang" "Storage" st-c-az-clang 1.0 0 0))
+         (g13-ga (subset-geomean names13 rm14 "gcc" "Storage" st-c-az-clang 1.0 0 0))
+         (sha (cmd-ver (list "git" "rev-parse" "--short" "HEAD")))
+         (arch (cmd-ver (list "uname" "-m")))
+         (v-clang (cmd-ver (list clang-bin "--version")))
+         (v-gcc (cmd-ver (list gcc-bin "--version")))
+         (pin-js (if (equal pin "") "null" (cat "\"" (json-esc pin) "\"")))
+         (js (cat
+               "{\n"
+               "  \"schema\": \"alien-awfy-fairness/1\",\n"
+               "  \"commit\": \"" (json-esc sha) "\",\n"
+               "  \"arch\": \"" (json-esc arch) "\",\n"
+               "  \"pin_cpu\": " pin-js ",\n"
+               "  \"execution_order\": \"rotated\",\n"
+               "  \"rounds\": " rs ",\n"
+               "  \"warmup\": 3,\n"
+               "  \"toolchains\": {\n"
+               "    \"clang\": \"" (json-esc v-clang) "\",\n"
+               "    \"gcc\": \"" (json-esc v-gcc) "\"\n"
+               "  },\n"
+               "  \"geomeans\": {\n"
+               "    " (fmt-gm "awfy11_vs_clang" g11-c) ",\n"
+               "    " (fmt-gm "awfy11_vs_gcc" g11-g) ",\n"
+               "    " (fmt-gm "awfy10_no_permute_vs_clang" g10-c) ",\n"
+               "    " (fmt-gm "awfy10_no_permute_vs_gcc" g10-g) ",\n"
+               "    " (fmt-gm "scalar7_vs_clang" g7-c) ",\n"
+               "    " (fmt-gm "scalar7_vs_gcc" g7-g) ",\n"
+               "    " (fmt-gm "awfy14_vs_clang" g14-c) ",\n"
+               "    " (fmt-gm "awfy14_vs_gcc" g14-g) ",\n"
+               "    " (fmt-gm "awfy13_no_permute_vs_clang" g13-c) ",\n"
+               "    " (fmt-gm "awfy13_no_permute_vs_gcc" g13-g) ",\n"
+               "    " (fmt-gm "awfy13_arena_storage_vs_clang" g13-ca) ",\n"
+               "    " (fmt-gm "awfy13_arena_storage_vs_gcc" g13-ga) "\n"
+               "  },\n"
+               "  \"storage_allocator_fairness\": {\n"
+               "    \"inner\": 1000,\n"
+               "    \"alien_nursery_ms\": " (fmt3 st-aln-nurs) ",\n"
+               "    \"alien_with_arena_ms\": " (fmt3 st-aln-arena) ",\n"
+               "    \"c_malloc_clang_ms\": " (fmt3 st-c-malloc-clang) ",\n"
+               "    \"c_malloc_gcc_ms\": " (fmt3 st-c-malloc-gcc) ",\n"
+               "    \"c_arena_zero_clang_ms\": " (fmt3 st-c-az-clang) ",\n"
+               "    \"c_arena_zero_gcc_ms\": " (fmt3 st-c-az-gcc) ",\n"
+               "    \"c_arena_unzero_clang_ms\": " (fmt3 st-c-au-clang) ",\n"
+               "    \"c_arena_unzero_gcc_ms\": " (fmt3 st-c-au-gcc) "\n"
+               "  },\n"
+               "  \"permute_nofold_diagnostic\": {\n"
+               "    \"inner\": 1000,\n"
+               "    \"alien_ms\": " (fmt3 (get (get rm14 "Permute") "alien")) ",\n"
+               "    \"clang_nofold_ms\": " (fmt3 pnf-clang) ",\n"
+               "    \"gcc_nofold_ms\": " (fmt3 pnf-gcc) "\n"
+               "  },\n"
+               "  \"microbenchmarks\": {\n"
+               "    \"int_loop_50m\": {\n"
+               "      \"alien_checked_ms\": " (fmt3 m1-chk) ",\n"
+               "      \"alien_fx_ms\": " (fmt3 m1-fx) ",\n"
+               "      \"clang_ms\": " (fmt3 m1-clang) ",\n"
+               "      \"gcc_ms\": " (fmt3 m1-gcc) "\n"
+               "    },\n"
+               "    \"arr_xform_1m_x100\": {\n"
+               "      \"alien_scalar_i32_vec_ms\": " (fmt3 m2-aln) ",\n"
+               "      \"clang_ms\": " (fmt3 m2-clang) ",\n"
+               "      \"gcc_ms\": " (fmt3 m2-gcc) ",\n"
+               "      \"clang_native_ms\": " (fmt3 m2-clang-nat) ",\n"
+               "      \"gcc_native_ms\": " (fmt3 m2-gcc-nat) "\n"
+               "    }\n"
+               "  },\n"
+               "  \"benchmarks_14\": [\n"
+               (join-lines rows14 ",\n" "") "\n"
+               "  ]\n"
+               "}\n"))
+         (_ (write-file "bench/awfy/fairness_results.json" js))
+         (_ (sh/rm-rf work)))
+    (print (cat "[OK] wrote bench/awfy/fairness_results.json (11/14 vs Clang=" (fmt3 (nth 0 g11-c))
+                "x, 10/14 no-Permute vs GCC=" (fmt3 (nth 0 g10-g))
+                "x, 14/14 vs Clang=" (fmt3 (nth 0 g14-c)) "x)"))
+    0))

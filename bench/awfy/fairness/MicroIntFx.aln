@@ -1,0 +1,43 @@
+;; Fairness Microbenchmark 1B: Tight integer loop with explicit 61-bit fixnum (fx+, fx*).
+;; Verifies exact checksum 26842625133000448 for inner=50000000.
+
+(def- loop-fx ((i i64) (n i64) (x i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((x1 (fxand (fx+ (fx* x 48271) 12345) 1073741823)))
+      (loop-fx (fx+ i 1) n x1 (fx+ acc (fxxor x1 (fx* i 3)))))))
+
+(def- verify-chk ((chk i64) (n i64)) -> bool
+  (if (fx= n 50000000) (fx= chk 26842625133000448) (not (fx= chk 0))))
+
+(def- sort-shift ((v i64-vec) (j i64) (key i64)) -> (values i64-vec i64)
+  (if (and (fx>= j 0) (fx> (i64-vec-ref v j) key))
+    (sort-shift (i64-vec-set v (fx+ j 1) (i64-vec-ref v j)) (fx- j 1) key)
+    (values v j)))
+
+(def- sort-vec ((v i64-vec) (i i64) (n i64)) -> i64-vec
+  (if (fx>= i n) v
+    (let ((key (i64-vec-ref v i)))
+      (bind (v1 j) (sort-shift v (fx- i 1) key)
+        (sort-vec (i64-vec-set v1 (fx+ j 1) key) (fx+ i 1) n)))))
+
+(def- do-measure ((i i64) (outer i64) (inner i64) (ts i64-vec) (ok bool)) -> (values i64-vec bool) !io
+  (if (fx>= i outer) (values ts ok)
+    (let* ((t0 (sys-time-ns))
+           (c (loop-fx 0 inner 1234567 0))
+           (t1 (sys-time-ns)))
+      (do-measure (fx+ i 1) outer inner (i64-vec-set ts i (fx/ (fx- t1 t0) 1000)) (and ok (verify-chk c inner))))))
+
+(def xa-cli-main () -> i64 !io
+  (let* ((args (sys-argv))
+         (outer (if (fx> (len args) 1) (int (at args 1)) 9))
+         (inner (if (fx> (len args) 2) (int (at args 2)) 50000000))
+         (_w1 (loop-fx 0 inner 1234567 0))
+         (_w2 (loop-fx 0 inner 1234567 0))
+         (_w3 (loop-fx 0 inner 1234567 0)))
+    (bind (ts ok) (do-measure 0 outer inner (i64-vec-make outer 0) t)
+      (let* ((s (sort-vec ts 1 outer))
+             (med (i64-vec-ref s (fx/ outer 2)))
+             (mn (i64-vec-ref s 0)))
+        (print (cat "RESULT MicroIntFx median_us=" (str med) " min_us=" (str mn) " verify=" (if ok "OK" "FAIL")))
+        (if ok 0 1)))))
