@@ -1355,7 +1355,7 @@
                                       (_cu/ins (cat "cvt.rn." (str dt) "x2.f32 " (_cu/rg "w" (fx+ 64 q)) ", %f21, %f20"))))))
                     (list (_cu/ins (cat "add.u64 %rd51, " rowa ", %rd50"))
                           (_cu/ins "add.u64 %rd51, %rd51, %rd5")
-                          (_cu/ins (cat "@" (_cu/rg "p" (fx+ 20 s)) " st.global.cs.v4.b32 [%rd51], " (lr4 "w" 64))))))))))
+                          (_cu/ins (cat "@" (_cu/rg "p" (fx+ 20 s)) " st.global.v4.b32 [%rd51], " (lr4 "w" 64))))))))))
 
   ;; Per-lane column vectors k: index li + k G in %r(30 + k) and column predicate %p(10 + k).
   (def- ln-pk-cols ((v i64)) -> (list str)
@@ -1524,11 +1524,11 @@
       (lfor nv4 (lambda ((k i64)) -> (list str)
                   (list (_cu/ins (cat "add.u64 %rd50, %rd20, " (_cu/rg "rd" (fx+ 10 k))))
                         (_cu/ins "add.u64 %rd50, %rd50, %rd5")
-                        (_cu/ins (cat "@%p1 st.global.cs.v4.b32 [%rd50], " (lr4 "w" (fx+ wb (fx* 4 k))))))))
+                        (_cu/ins (cat "@%p1 st.global.v4.b32 [%rd50], " (lr4 "w" (fx+ wb (fx* 4 k))))))))
       (if (fx= nv2 1)
         (list (_cu/ins (cat "add.u64 %rd50, %rd20, " (_cu/rg "rd" (fx+ 10 nv4))))
               (_cu/ins "add.u64 %rd50, %rd50, %rd5")
-              (_cu/ins (cat "@%p1 st.global.cs.v2.b32 [%rd50], " (lr2 "w" (fx+ wb (fx* 4 nv4))))))
+              (_cu/ins (cat "@%p1 st.global.v2.b32 [%rd50], " (lr2 "w" (fx+ wb (fx* 4 nv4))))))
         nil)))
 
   ;; Single-pass statistics + affine + pack over nw words (%w0..nw-1) with hoisted w (%w16..), b (%w32..) and
@@ -1564,6 +1564,15 @@
                            (_cu/ins (cat "fma.rn.f32 " x1 ", " x1 ", %f23, %f25"))
                            (_cu/ins (cat "cvt.rn." (str dt) "x2.f32 " (_cu/rg "w" (fx+ 64 q)) ", " x1 ", " x0)))))))))
 
+  ;; Exact IEEE-754 f32 reciprocal literal 1.0f / cols for cols in {128, 256, 384, 512}, avoiding ptxas's
+  ;; rcp.rn.f32 slowpath call (which otherwise reserves ABI registers and inflates register usage from 40 to 48).
+  (def- ln-pk-warp-inv-cols-hex ((cols i64)) -> str
+    (cond ((fx= cols 128) "0f3C000000")
+          ((fx= cols 256) "0f3B800000")
+          ((fx= cols 384) "0f3B2AAAAB")
+          ((fx= cols 512) "0f3B000000")
+          (t (error (cat "ln-pk-warp-inv-cols-hex: unsupported cols " (str cols))))))
+
   ;; Warp-per-row (G=32) PTX (Swish-)LayerNorm entry for 16-bit dt and cols in {128, 256, 384, 512}.
   (def- ln-pk-warp-ptx ((dt sym) (cols i64) (pre-silu bool)) -> (list str)
     (let* ((m (fx/ cols 128)) (nv4 (fx/ m 2)) (nv2 (fxmod m 2)) (nw (fx* 2 m))
@@ -1574,7 +1583,7 @@
         (ln-pk-warp-guard cols)
         (list (_cu/ins "mov.u32 %r0, %tid.x") (_cu/ins "and.b32 %r1, %r0, 31") (_cu/ins "shr.u32 %r2, %r0, 5")
               (_cu/ins "mov.u32 %r3, %r1") (_cu/ins "mov.u32 %r4, 0") (_cu/ins "mov.u32 %r11, %r2")
-              (_cu/ins "cvt.rn.f32.u32 %f101, %r101") (_cu/ins "rcp.rn.f32 %f102, %f101")
+              (_cu/ins (cat "mov.f32 %f102, " (ln-pk-warp-inv-cols-hex cols)))
               (_cu/ins "mov.u32 %r6, %ctaid.x") (_cu/ins "mov.u32 %r7, %nctaid.x")
               (_cu/ins "shl.b32 %r8, %r6, 3") (_cu/ins "shl.b32 %r9, %r7, 3")
               (_cu/ins "shl.b32 %r10, %r101, 1") (_cu/ins "sub.u64 %rd5, %rd4, %rd1")
