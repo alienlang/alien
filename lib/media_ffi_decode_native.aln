@@ -184,7 +184,7 @@
 
 (export-c "amm_profile_level" amm-profile-level () -> i64)
 (export-c "amm_native_exif_orient" amm-native-exif-orient
-          ((in-ptr c-ptr) (in-len i64) (err-ptr c-ptr) (err-cap i64)) -> i64)
+          ((in-ptr c-ptr) (in-len i64) (err-ptr c-ptr) (err-cap i64)) -> i64 :on-error 0)
 (export-c "amm_native_decode" amm-native-decode
           ((in-ptr c-ptr) (in-len i64) (limits-ptr c-ptr)
-           (alloc-ctx c-ptr) (meta-ptr c-ptr) (err-ptr c-ptr) (err-cap i64)) -> i64)
+           (alloc-ctx c-ptr) (meta-ptr c-ptr) (err-ptr c-ptr) (err-cap i64)) -> i64 :on-error 0)
