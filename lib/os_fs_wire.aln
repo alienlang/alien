@@ -1640,14 +1640,14 @@
   ;; 5. Multi-0:PAD prog_unit Planner & Exact Wire-Size check-snap-budgets
   ;; ---------------------------------------------------------------------------
 
-  ;; Superblock physical stride: ceil(100 / prog_unit) * prog_unit.
+  ;; Superblock physical stride: ceil(100 / prog_unit) * prog_unit (zero-idiv bitmask for power-of-2 prog_unit).
   (def os-fs-slot-stride ((prog-unit i64)) -> i64
-    (fx* (fx/ (fx+ 99 prog-unit) prog-unit) prog-unit))
+    (if (os-fs-pow2-p prog-unit) (fxand (fx+ 99 prog-unit) (fx- 0 prog-unit)) (fx* (fx/ (fx+ 99 prog-unit) prog-unit) prog-unit)))
 
   (def os-fs-backend-geom-ok-p ((be FsBackend)) -> bool
     (let ((eb (fsbackend-erase-block-size be)) (pu (fsbackend-prog-unit be)) (us (fsbackend-usable-bytes be)))
       (and (os-fs-pow2-p eb) (fx>= eb 4096) (fx<= eb 2147483648) (os-fs-pow2-p pu) (fx>= pu 1) (fx<= pu eb)
-           (fx>= (os-fs-slots-per-block eb pu) 2) (fx>= us 0) (fx<= us 4503599627370495) (fx>= (fx/ us 20) eb))))
+           (fx>= eb (fxshl (os-fs-slot-stride pu) 1)) (fx>= us 0) (fx<= us 4503599627370495) (fx>= us (fx* 20 eb)))))
 
   (def os-fs-slots-per-block ((erase-blk i64) (prog-unit i64)) -> i64
     (fx/ erase-blk (os-fs-slot-stride prog-unit)))
@@ -1657,81 +1657,80 @@
     (cond
       ((fx<= rem 0) (reverse acc))
       ((fx<= rem m) (reverse (cons rem acc)))
-      (t
-       (let ((r (fxmod rem m)))
-         (if (and (fx> r 0) (fx< r 32) (fx<= rem (fx* 2 m)))
-           (let ((s1 (fx- rem 32))) (reverse (cons 32 (cons s1 acc))))
-           (split-pad-loop (fx- rem m) m (cons m acc)))))))
-
+      (t (let ((r (fxmod rem m)))
+           (if (and (fx> r 0) (fx< r 32) (fx<= rem (fxshl m 1))) (reverse (cons 32 (cons (fx- rem 32) acc)))
+             (split-pad-loop (fx- rem m) m (cons m acc)))))))
   ;; Compute exact list of 0:PAD frame sizes needed to align cur-off to prog-unit (or wrap cleanly at log-end).
-  ;; Guarantees rem == 0 or rem >= 32 at log-end, and every pad frame >= 32 and <= 32 + max-pad.
   (def os-fs-plan-pad-sizes ((cur-off i64) (log-end i64) (prog-unit i64) (max-pad i64)) -> (list i64)
     (let* ((raw-gap (fxmod (fx- prog-unit (fxmod cur-off prog-unit)) prog-unit))
-           (g0 (if (fx= raw-gap 0)
-                 0
-                 (let ((k (fx/ (fx+ (fx- 32 raw-gap) (fx- prog-unit 1)) prog-unit)))
-                   (fx+ raw-gap (fx* (if (fx< k 0) 0 k) prog-unit)))))
+           (g0 (if (fx= raw-gap 0) 0 (let ((k (fx/ (fx+ (fx- 32 raw-gap) (fx- prog-unit 1)) prog-unit))) (fx+ raw-gap (fx* (if (fx< k 0) 0 k) prog-unit)))))
            (rem-after (fx- log-end (fx+ cur-off g0)))
-           (g (cond
-                ((fx= g0 0) (if (and (fx> (fx- log-end cur-off) 0) (fx< (fx- log-end cur-off) 32))
-                              (fx- log-end cur-off) 0))
-                ((or (fx< rem-after 0) (and (fx> rem-after 0) (fx< rem-after 32))) (fx- log-end cur-off))
-                (t g0))))
+           (g (cond ((fx= g0 0) (if (and (fx> (fx- log-end cur-off) 0) (fx< (fx- log-end cur-off) 32)) (fx- log-end cur-off) 0))
+                    ((or (fx< rem-after 0) (and (fx> rem-after 0) (fx< rem-after 32))) (fx- log-end cur-off)) (t g0))))
       (if (fx= g 0) nil (split-pad-loop g (fx+ 32 max-pad) nil))))
-
   ;; Physical aligned size of a single frame of raw byte size r under prog_unit (e.g., 229 @ pu=16 -> 272).
   (def os-fs-planned-aligned-size ((r i64) (prog-unit i64)) -> i64
     (let ((raw-gap (fxmod (fx- prog-unit (fxmod r prog-unit)) prog-unit)))
-      (if (fx= raw-gap 0)
-        r
-        (let ((k (fx/ (fx+ (fx- 32 raw-gap) (fx- prog-unit 1)) prog-unit)))
-          (fx+ r (fx+ raw-gap (fx* (if (fx< k 0) 0 k) prog-unit)))))))
-
+      (if (fx= raw-gap 0) r
+        (let ((k (fx/ (fx+ (fx- 32 raw-gap) (fx- prog-unit 1)) prog-unit))) (fx+ r (fx+ raw-gap (fx* (if (fx< k 0) 0 k) prog-unit)))))))
   ;; Reachable emergency security reserve E_sec (section 5.2).
   (def os-fs-emergency-sec-reserve ((erase-blk i64) (prog-unit i64)) -> i64
-    (let ((a (fx* 2 erase-blk))
-          (b (fx+ (fx* 8 (os-fs-planned-aligned-size 229 prog-unit)) erase-blk)))
-      (if (fx> a b) a b)))
-
+    (let ((a (fxshl erase-blk 1)) (b (fx+ (fxshl (os-fs-planned-aligned-size 229 prog-unit) 3) erase-blk))) (if (fx> a b) a b)))
   ;; Encode list of 0:PAD frame sizes into contiguous AOSLOG1 0:PAD frames.
   (def- encode-pad-list ((sizes (list i64)) (sb !strbuf)) -> !strbuf
-    (if (null sizes)
-      sb
-      (let* ((sz (car sizes))
-             (pl (s/repeat (strbuf-to-str (push-u8 (strbuf-new 1) 0)) (fx- sz 32)))
-             (fr (os-fs-encode-record (make-logrecord 0 0 0 0 pl))))
+    (if (null sizes) sb
+      (let* ((sz (car sizes)) (pl (fx- sz 32))
+             (fr (if (and (fx>= pl 0) (fx<= pl 15)) (append-pad0-fast "" pl)
+                   (os-fs-encode-record (make-logrecord 0 0 0 0 (s/repeat (strbuf-to-str (push-u8 (strbuf-new 1) 0)) pl))))))
         (encode-pad-list (cdr sizes) (strbuf-push-str! sb fr)))))
-
   ;; Exact wrap-to-log_end 0:PAD planner matching place-frames-loop (even when prog_unit == 1!).
   (def os-fs-plan-wrap-pad-sizes ((cur-off i64) (log-end i64) (max-pad i64)) -> (list i64)
     (if (fx>= cur-off log-end) nil (split-pad-loop (fx- log-end cur-off) (fx+ 32 max-pad) nil)))
-
+  ;; Encode list of 0:PAD frame sizes into a single byte string.
   (def os-fs-encode-pad-frames ((sizes (list i64))) -> str
     (if (null sizes) "" (strbuf-to-str (encode-pad-list sizes (strbuf-new 64)))))
-
   ;; Place each pre-encoded frame individually with canonical look-ahead wrap (rem==0 || rem>=32) & phase-end alignment.
-  ;; Returns (pair next-off wire-bytes) placed starting at cur-off.
   (def- place-frames-loop ((frs (list str)) (cur i64) (ls i64) (le i64) (max-pad i64) (acc str)) -> (pair i64 str)
-    (if (null frs)
-      (cons cur acc)
-      (let* ((fr (car frs))
-             (rlen (len fr))
-             (rem (fx- le (fx+ cur rlen)))
-             (wrap (or (fx< rem 0) (and (fx> rem 0) (fx< rem 32)))))
+    (if (null frs) (cons cur acc)
+      (let* ((fr (car frs)) (rlen (len fr)) (rem (fx- le (fx+ cur rlen))) (wrap (or (fx< rem 0) (and (fx> rem 0) (fx< rem 32)))))
         (if wrap
           (let ((wpad (os-fs-encode-pad-frames (split-pad-loop (fx- le cur) (fx+ 32 max-pad) nil))))
             (place-frames-loop (cdr frs) (fx+ ls rlen) ls le max-pad (if (fx= (len acc) 0) (cat wpad fr) (cat acc (cat wpad fr)))))
-          (let ((nxt (if (fx= rem 0) ls (fx+ cur rlen))))
-            (place-frames-loop (cdr frs) nxt ls le max-pad (if (fx= (len acc) 0) fr (cat acc fr))))))))
+          (place-frames-loop (cdr frs) (if (fx= rem 0) ls (fx+ cur rlen)) ls le max-pad (if (fx= (len acc) 0) fr (cat acc fr)))))))
 
+  ;; Append `rem` zero bytes to `!strbuf` using word pushes (zero string allocations).
+  (def- push-zeros ((sb !strbuf) (rem i64)) -> !strbuf
+    (cond ((fx>= rem 8) (push-zeros (strbuf-push-u64! sb 0) (fx- rem 8))) ((fx>= rem 4) (push-zeros (strbuf-push-u32! sb 0) (fx- rem 4))) ((fx> rem 0) (push-zeros (strbuf-push-byte! sb 0) (fx- rem 1))) (t sb)))
+
+  ;; Canonical Castagnoli CRC-32C for 0:PAD AOSLOG1 frames with 0..15 zero payload bytes (exact match to os-fs-encode-record).
+  (def- pad0-crc ((pl i64)) -> i64
+    (case pl (0 3628769057) (1 3093461951) (2 2323624989) (3 2508360593) (4 3362958282) (5 249887054) (6 3882282797) (7 1518207090) (8 3669226058) (9 1223486786) (10 243019069) (11 3124156191) (12 3379974869) (13 3950120171) (14 966009857) (t 420743313)))
+
+  ;; Append one canonical 0:PAD frame (plen in 0..15) after `fr0` into a single pre-sized `!strbuf` (zero intermediate allocs).
+  (def- append-pad0-fast ((fr0 str) (plen i64)) -> str
+    (let* (((sb !strbuf) (strbuf-new (fx+ (len fr0) (fx+ 32 plen))))
+           ((sb !strbuf) (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-str! (strbuf-push-str! sb fr0) "AOSL") 1) 0) 0) plen)))
+      (strbuf-to-str (strbuf-push-u32! (push-zeros sb plen) (pad0-crc plen)))))
+
+  ;; Slow multi-frame / wrap path for os-fs-plan-records-bytes.
+  (def- plan-records-slow ((frs (list str)) (cur-off i64) (log-start i64) (log-end i64) (prog-unit i64) (max-pad i64)) -> (pair i64 str)
+    (let* ((p1 (place-frames-loop frs cur-off log-start log-end max-pad "")) (c1 (car p1))
+           (apads (if (fx= c1 log-start) "" (os-fs-encode-pad-frames (os-fs-plan-pad-sizes c1 log-end prog-unit max-pad))))
+           (c2 (fx+ c1 (len apads))))
+      (cons (if (fx= c2 log-end) log-start c2) (if (fx= (len apads) 0) (cdr p1) (cat (cdr p1) apads)))))
+
+  ;; Plan ring-aligned wire bytes for frames `frs` (zero-alloc single-frame fast path for aligned or pu<=16 0:PAD).
   (def os-fs-plan-records-bytes ((frs (list str)) (cur-off i64) (log-start i64) (log-end i64) (prog-unit i64) (max-pad i64)) -> (pair i64 str)
-    (let* ((fr0 (if (and (not (null frs)) (null (cdr frs))) (car frs) "")) (rl0 (len fr0)) (end0 (fx+ cur-off rl0)) (rem0 (fx- log-end end0)))
-      (if (and (fx> rl0 0) (fx>= rem0 0) (or (fx= rem0 0) (and (fx>= rem0 32) (os-fs-pow2-p prog-unit) (fx= (fxand end0 (fx- prog-unit 1)) 0))))
-        (cons (if (fx= rem0 0) log-start end0) fr0)
-        (let* ((p1 (place-frames-loop frs cur-off log-start log-end max-pad "")) (c1 (car p1))
-               (apads (if (fx= c1 log-start) "" (os-fs-encode-pad-frames (os-fs-plan-pad-sizes c1 log-end prog-unit max-pad))))
-               (c2 (fx+ c1 (len apads))))
-          (cons (if (fx= c2 log-end) log-start c2) (if (fx= (len apads) 0) (cdr p1) (cat (cdr p1) apads)))))))
+    (let* ((fr0 (if (and (not (null frs)) (null (cdr frs))) (car frs) "")) (rl0 (len fr0)) (end0 (fx+ cur-off rl0)) (rem0 (fx- log-end end0)) (p2 (os-fs-pow2-p prog-unit)) (pum (fx- prog-unit 1)))
+      (cond
+        ((and (fx> rl0 0) (fx>= rem0 0) (or (fx= rem0 0) (and (fx>= rem0 32) p2 (fx= (fxand end0 pum) 0))))
+         (cons (if (fx= rem0 0) log-start end0) fr0))
+        ((and (fx> rl0 0) p2 (fx>= rem0 32) (fx<= prog-unit 16))
+         (let* ((pl (fx- prog-unit (fxand end0 pum))) (g0 (fx+ 32 pl)) (r2 (fx- rem0 g0)))
+           (if (and (fx<= pl max-pad) (or (fx= r2 0) (fx>= r2 32)))
+             (cons (if (fx= r2 0) log-start (fx+ end0 g0)) (append-pad0-fast fr0 pl))
+             (plan-records-slow frs cur-off log-start log-end prog-unit max-pad))))
+        (t (plan-records-slow frs cur-off log-start log-end prog-unit max-pad)))))
 
   ;; Align an already-concatenated batch of records placed at cur-off against prog-unit & log-end.
   ;; Returns (pair (pair start-off next-off) full-bytes-including-wrap-and-align-pads).
@@ -1832,36 +1831,33 @@
                           ((or (eq es live-es) (and flrs-eq (not (null prev-snps)) (has prev-snps k) (eq sr (get prev-snps k)))) r)
                           ((not (map-fold (lambda ((ok bool) (oid i64) (om ObjectMeta)) -> bool (and ok (has flrs oid))) t es)) (res/Err "ERR_CORRUPT: invalid"))
                           (t r))))) (res/Ok t) snps))
-  ;; Shared Space budget validator (reuses prev-spaces pointer identity & updates wcache entries-wire-len).
+  ;; Shared Space budget validator (reuses prev-spaces pointer identity, single get-or lookups & updates wcache).
   (def- check-spaces-budgets-ex ((sids (list i64)) (spaces (map i64 SpaceState)) (prev-spaces (? (map i64 SpaceState)))
                                  (wcache (map i64 (vec any))) (tier i64) (sum-mc i64) (full-utf8 bool)) -> (res/Result (pair i64 (map i64 (vec any))) str)
     (if (null sids) (res/Ok (cons sum-mc wcache))
       (let* ((sid (car sids)) (sp (get spaces sid))
-             (psp (if (and (not full-utf8) (not (null prev-spaces)) (has prev-spaces sid)) (get prev-spaces sid) nil)))
+             (psp (if (or full-utf8 (null prev-spaces)) nil (get-or prev-spaces sid nil))))
         (if (and (not (null psp)) (eq sp psp))
           (check-spaces-budgets-ex (cdr sids) spaces prev-spaces wcache tier (fx+ sum-mc (spacestate-max-ckpt-bytes sp)) full-utf8)
           (let* ((csz (spacestate-chunk-size sp)) (es (spacestate-entries sp)) (flrs (spacestate-policy-floors sp))
-                 (wc-v (if (and (not full-utf8) (has wcache sid)) (get wcache sid) nil))
+                 (wc-v (if full-utf8 nil (get-or wcache sid nil)))
                  (hit (and (not (null wc-v)) (eq (at wc-v 0) es)))
-                 (el (if hit (at wc-v 1) (os-fs-entries-wire-len es)))
+                 (el (if (and (not (null wc-v)) (eq (at wc-v 0) es)) (at wc-v 1) (os-fs-entries-wire-len es)))
                  (wc1 (if (or full-utf8 hit) wcache (put wcache sid (vec es el))))
                  (ord (os-fs-space-ordinary-bytes-with sp el))
                  (max-sn (os-fs-profile-max-snapshots tier)) (sec-res (os-fs-security-reserve-min (os-fs-profile-max-spaces tier)))
                  (n-en (len es)) (n-sn (len (spacestate-snapshots sp)))
                  (flrs-eq (and (not (null psp)) (eq flrs (spacestate-policy-floors psp))))
-                 (live-same (and flrs-eq (eq es (spacestate-entries psp)) (fx= (spacestate-min-cls sp) (spacestate-min-cls psp)))))
+                 (live-same (and (not (null psp)) flrs-eq (eq es (spacestate-entries psp)) (fx= (spacestate-min-cls sp) (spacestate-min-cls psp)))))
             (cond
               ((or (fx< csz 64) (fx> csz (os-fs-profile-max-chunk tier)) (not (os-fs-pow2-p csz))) (res/Err "ERR_CORRUPT: invalid Space chunk_size for tier"))
-              ((and (spacestate-sync-enabled sp) (not (spacestate-sync-ceiling sp))) (res/Err "ERR_CORRUPT: invalid"))
-              ((and (spacestate-sync-enabled sp) (not (spacestate-ever-synced sp))) (res/Err "ERR_CORRUPT: invalid"))
+              ((and (spacestate-sync-enabled sp) (or (not (spacestate-sync-ceiling sp)) (not (spacestate-ever-synced sp)))) (res/Err "ERR_CORRUPT: invalid"))
               ((and (spacestate-encrypted sp) (or (spacestate-sync-enabled sp) (spacestate-sync-ceiling sp))) (res/Err "ERR_CORRUPT: encrypted Space cannot enable sync"))
-              ((or (fx> (spacestate-max-snapshots sp) max-sn) (fx> n-sn (spacestate-max-snapshots sp))) (res/Err "ERR_QUOTA: exceeded"))
-              ((and (fx= tier 1) (or (fx> (spacestate-max-objs sp) 240) (fx> n-en 240))) (res/Err "ERR_QUOTA: exceeded"))
-              ((fx> n-en (spacestate-max-objs sp)) (res/Err "ERR_QUOTA: exceeded"))
-              ((fx> ord (spacestate-max-ckpt-bytes sp)) (res/Err "ERR_QUOTA: exceeded"))
-              ((and (fx= tier 1) (spacestate-encrypted sp) (fx> (fx+ (spacestate-max-ckpt-bytes sp) (fx+ sec-res 28)) 4224)) (res/Err "ERR_QUOTA: exceeded"))
-              ((fx> (spacestate-used-bytes sp) (spacestate-max-bytes sp)) (res/Err "ERR_QUOTA: exceeded"))
-              ((fx> (spacestate-snap-bytes sp) (spacestate-max-snap-bytes sp)) (res/Err "ERR_QUOTA: exceeded"))
+              ((or (fx> (spacestate-max-snapshots sp) max-sn) (fx> n-sn (spacestate-max-snapshots sp)) (fx> n-en (spacestate-max-objs sp))
+                   (and (fx= tier 1) (or (fx> (spacestate-max-objs sp) 240) (fx> n-en 240)))
+                   (fx> ord (spacestate-max-ckpt-bytes sp)) (fx> (spacestate-used-bytes sp) (spacestate-max-bytes sp))
+                   (fx> (spacestate-snap-bytes sp) (spacestate-max-snap-bytes sp))
+                   (and (fx= tier 1) (spacestate-encrypted sp) (fx> (fx+ (spacestate-max-ckpt-bytes sp) (fx+ sec-res 28)) 4224))) (res/Err "ERR_QUOTA: exceeded"))
               (full-utf8
                (let ((rf (check-live-floors (map-keys es) es flrs (spacestate-min-cls sp) tier))
                      (rs (check-snaps-loop (map-keys (spacestate-snapshots sp)) (spacestate-snapshots sp) flrs tier)))
@@ -1875,13 +1871,14 @@
   ;; Shared budget gate core across live publish (full-utf8=nil) and replay/checkpoint (full-utf8=t).
   (def- check-budgets-core ((spaces (map i64 SpaceState)) (prev-spaces (? (map i64 SpaceState)))
                             (wcache (map i64 (vec any))) (wiped-spaces (list i64)) (tier i64) (full-utf8 bool)) -> (res/Result (map i64 (vec any)) str)
-    (let* ((max-sp (os-fs-profile-max-spaces tier)) (sec-res (os-fs-security-reserve-min max-sp)) (gsec (os-fs-global-security-bytes wiped-spaces spaces)))
+    (let* ((max-sp (os-fs-profile-max-spaces tier)) (sec-res (os-fs-security-reserve-min max-sp))
+           (sids0 (map-keys spaces)) (gsec (fx+ 16 (fx+ (fx* 8 (len wiped-spaces)) (sum-sec-fences sids0 spaces 0)))))
       (cond
         ((fx> (len wiped-spaces) 31) (res/Err "ERR_QUOTA: exceeded"))
         ((wiped-active-overlap-p wiped-spaces spaces) (res/Err "ERR_CORRUPT: invalid"))
         ((fx> (len spaces) max-sp) (res/Err "ERR_LIMIT: exceeded"))
         ((fx> gsec sec-res) (res/Err "ERR_QUOTA: exceeded"))
-        (t (let ((rs (check-spaces-budgets-ex (if full-utf8 (sort-i64 (map-keys spaces)) (map-keys spaces)) spaces prev-spaces wcache tier 0 full-utf8)))
+        (t (let ((rs (check-spaces-budgets-ex (if full-utf8 (sort-i64 sids0) sids0) spaces prev-spaces wcache tier 0 full-utf8)))
              (cond ((res/err-p rs) (res/Err (res/err-err rs)))
                    ((fx> (fx+ (car (res/ok-val rs)) sec-res) (os-fs-profile-max-ckpt tier)) (res/Err "ERR_QUOTA: exceeded"))
                    (t (res/Ok (cdr (res/ok-val rs))))))))))
