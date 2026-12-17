@@ -14237,12 +14237,12 @@
           (bh (car b)))
       (cond
         ((eq ah bh)
-         (let ((at (cdr a))
-               (bt (cdr b)))
+         (let ((ta (cdr a))
+               (tb (cdr b)))
            (cond
-             ((eq at bt) 0)
-             ((and (stringp at) (stringp bt)) (xa-std-cmp-str at bt))
-             (t (xa-std-kcmp-loop (cons (cons at bt) nil))))))
+             ((eq ta tb) 0)
+             ((and (stringp ta) (stringp tb)) (xa-std-cmp-str ta tb))
+             (t (xa-std-kcmp-loop (cons (cons ta tb) nil))))))
         ((and (stringp ah) (stringp bh))
          (let ((c (xa-std-cmp-str ah bh)))
            (if (fx= c 0) (xa-std-kcmp-loop (cons (cons (cdr a) (cdr b)) nil)) c)))
@@ -14540,7 +14540,7 @@
   "(defun-local xa-std-sms-loop(runs asc)(if(null(cdr runs))(if asc(car runs)(reverse(car runs)))(if asc(xa-std-sms-loop(xa-std-sms-pass-asc runs nil)nil)(xa-std-sms-loop(xa-std-sms-pass-desc runs nil)t))))
 (defun-local xa-std-sms-runs4(ks acc)(if(null ks)acc(let((a(car ks))(t1(cdr ks)))(if(null t1)(cons ks acc)(let((b(car t1))(t2(cdr t1)))(if(null t2)(cons(if(fx<=(xa-std-cmp-str a b)0)ks(cons b(cons a nil)))acc)(let((c(car t2))(t3(cdr t2)))(if(null t3)(cons(xa-std-sort3-str a b c ks)acc)(xa-std-sms-runs4(cdr t3)(cons(xa-std-sort4-str a b c(car t3))acc))))))))))
 (defun-local xa-std-sort-str-keys(a b c d r4)(let((e(car r4))(t5(cdr r4)))(if(null t5)(xa-std-sms-merge-desc(xa-std-sort4-str-desc a b c d)r4 nil)(let((f(car t5))(t6(cdr t5)))(if(null t6)(xa-std-sms-merge-desc(xa-std-sort4-str-desc a b c d)(if(fx>=(xa-std-cmp-str e f)0)r4(cons f(cons e nil)))nil)(let((g(car t6))(t7(cdr t6)))(if(null t7)(xa-std-sms-merge-desc(xa-std-sort4-str-desc a b c d)(xa-std-sort3-str-desc e f g)nil)(if(null(cdr t7))(xa-std-sms-merge-desc(xa-std-sort4-str-desc a b c d)(xa-std-sort4-str-desc e f g(car t7))nil)(xa-std-sms-loop(xa-std-sms-runs4 r4(cons(xa-std-sort4-str a b c d)nil))t)))))))))
-(defun-local xa-std-cmp-pair(a b)-> i64(if(eq a b)0(let((ah(car a))(bh(car b)))(if(eq ah bh)(let((at(cdr a))(bt(cdr b)))(cond((eq at bt)0)((and(stringp at)(stringp bt))(xa-std-cmp-str at bt))(t(xa-kcmp-next at bt nil))))(if(and(stringp ah)(stringp bh))(let((c(xa-std-cmp-str ah bh)))(if(fx= c 0)(xa-kcmp-next(cdr a)(cdr b)nil)c))(xa-kcmp-next ah bh(cons(cons(cdr a)(cdr b))nil)))))))
+(defun-local xa-std-cmp-pair(a b)-> i64(if(eq a b)0(let((ah(car a))(bh(car b)))(if(eq ah bh)(let((ta(cdr a))(tb(cdr b)))(cond((eq ta tb)0)((and(stringp ta)(stringp tb))(xa-std-cmp-str ta tb))(t(xa-kcmp-next ta tb nil))))(if(and(stringp ah)(stringp bh))(let((c(xa-std-cmp-str ah bh)))(if(fx= c 0)(xa-kcmp-next(cdr a)(cdr b)nil)c))(xa-kcmp-next ah bh(cons(cons(cdr a)(cdr b))nil)))))))
 (defun-local xa-std-cmp-vec-at(a b(i i64)(n i64))-> i64(if(fx>= i n)0(let((av(vec-ref a i))(bv(vec-ref b i))(next(fx+ i 1)))(cond((eq av bv)(xa-std-cmp-vec-at a b next n))((and(stringp av)(stringp bv))(let((c(xa-std-cmp-str av bv)))(if(fx= c 0)(xa-std-cmp-vec-at a b next n)c)))(t(xa-kcmp-next av bv(if(fx= next n)nil(cons(vec a b next n)nil))))))))
 (defun-local xa-std-cmp-vec((a vec)(b vec))-> i64(if(eq a b)0(let((la(vec-len a))(lb(vec-len b)))(cond((fx< la lb)-1)((fx> la lb)1)((fx= la 2)(let((a0(vec-ref a 0))(b0(vec-ref b 0)))(if(eq a0 b0)(let((a1(vec-ref a 1))(b1(vec-ref b 1)))(cond((eq a1 b1)0)((and(stringp a1)(stringp b1))(xa-std-cmp-str a1 b1))(t(xa-kcmp-next a1 b1 nil))))(if(and(stringp a0)(stringp b0))(let((c(xa-std-cmp-str a0 b0)))(if(fx= c 0)(xa-kcmp-next(vec-ref a 1)(vec-ref b 1)nil)c))(xa-kcmp-next a0 b0(cons(cons(vec-ref a 1)(vec-ref b 1))nil))))))(t(xa-std-cmp-vec-at a b 0 la))))))
 (defun-local xa-std-rms-merge((r i64)a b acc(dir i64))(cond((null a)(xa-std-ms-rev-onto b acc))((null b)(xa-std-ms-rev-onto a acc))((let((c(cond((fx= r 5)(xa-std-cmp-pair(car a)(car b)))((fx= r 6)(xa-std-cmp-vec(car a)(car b)))((fx= r 0)(xa-std-cmp-num(car a)(car b)))(t(xa-std-cmp-f64(car a)(car b))))))(if(fx= dir 1)(fx<= c 0)(fx>= c 0)))(xa-std-rms-merge r(cdr a)b(cons(car a)acc)dir))(t(xa-std-rms-merge r a(cdr b)(cons(car b)acc)dir))))
@@ -348989,11 +348989,10 @@ AJ U2 ^ !AJ0 xA8w
         (xa-prep-shadow-names (cdr forms) acc)))))
 
 ;; Tests whether the byte following a candidate builtin name in stdlib source text is a Lisp token delimiter.
-(def- xa-prep-delim-p (txt e)
+(def xa-prep-delim-p (txt e)
   (if (>= e (len txt))
     t
-    (let ((c (char-code-at txt e)))
-      (or (equal c 32) (equal c 10) (equal c 41) (equal c 9)))))
+    (xa-std-is-delim (char-code-at txt e))))
 
 ;; Rewrites all call-position occurrences of `(<builtin>` in embedded-stdlib source text to `(__xa_b_<builtin>`.
 (def- xa-prep-rename-loop (txt pat pos acc)
@@ -349027,13 +349026,15 @@ AJ U2 ^ !AJ0 xA8w
 (def xa-extern-c-p (nm st)
   (and (not (null st)) (xa-sb-has-p " ?has_extern_c" st) (xa-sb-has-p (cat " ?extern_c:" nm) st)))
 
-;; Literal substring replacement loop used to rewrite `(apply vec ` to `(apply __xa_b_vec ` in embedded stdlib text.
-(def- xa-prep-rename-sub-loop (txt pat rep pos acc)
+;; Delimiter-checked substring replacement loop used to rewrite `(apply vec` (space or `(`) to `(apply __xa_b_vec` in embedded stdlib text.
+(def xa-prep-rename-sub-loop (txt pat rep pos acc)
   (let ((p (string-find txt pat pos)))
     (if (< p 0)
       (xa-join-rev (cons (sub txt pos (len txt)) acc))
       (let ((e (+ p (len pat))))
-        (xa-prep-rename-sub-loop txt pat rep e (cons rep (cons (sub txt pos p) acc)))))))
+        (if (xa-prep-delim-p txt e)
+          (xa-prep-rename-sub-loop txt pat rep e (cons rep (cons (sub txt pos p) acc)))
+          (xa-prep-rename-sub-loop txt pat rep e (cons (sub txt pos e) acc)))))))
 
 ;; Returns parsed embedded-stdlib forms, reparsing with `__xa_b_` aliases only when user code shadows a builtin.
 (def xa-prep-std-forms (expanded)
@@ -349046,7 +349047,7 @@ AJ U2 ^ !AJ0 xA8w
              (xa-std-embedded-forms)
              (let* ((txt0 (xa-std-embedded-text))
                     (txt1 (if (xa-str-in-list-p "vec" names)
-                            (xa-prep-rename-sub-loop txt0 "(apply vec " "(apply __xa_b_vec " 0 nil)
+                            (xa-prep-rename-sub-loop txt0 "(apply vec" "(apply __xa_b_vec" 0 nil)
                             txt0)))
                (xa-std-parse-lisp (xa-prep-rename-all txt1 names))))))
     (cons (list '__xa_std_begin) (xa-append-fast std0 (list (list '__xa_std_end))))))
