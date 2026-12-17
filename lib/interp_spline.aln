@@ -239,7 +239,7 @@
   (def interp-scaled ((v f64-vec) (e int)) -> f64-vec
     (if (and (fixnump e) (fx>= e -1152) (fx<= e 1152)) (scaled v (fx+ e 0)) (f64-vec-make 0 0.0)))
 
-  ;; Verifies a Spline1D in O(1) via its unforgeable closure seal; forged or seal-transplanted structs fail closed.
+  ;; Verifies a Spline1D in O(1) via its closure seal (raw proof slot reads); forged or fabricated seals fail closed.
   (def- (spline-valid? a) ((sp a)) -> bool
     (if (and (vecp sp) (fx= (len sp) 9) (eq (slot sp 0) '__struct_interp_spline/spline1d))
       (let ((sl (slot sp 8)) (x (slot sp 1)) (c (slot sp 2)) (m (slot sp 3))
@@ -248,14 +248,9 @@
                  (interplimits-p l) (f64-vecp y) (fixnump ex) (fixnump ey))
           (let ((pr (funcall sl spline-key x c m l y ex ey)))
             (and (splineproof-p pr)
-                 (eq (splineproof-ok pr) spline-ok)
-                 (eq (splineproof-knots pr) x)
-                 (eq (splineproof-coefs pr) c)
-                 (eq (splineproof-mode pr) m)
-                 (eq (splineproof-limits pr) l)
-                 (eq (splineproof-samples pr) y)
-                 (eq (splineproof-xexp pr) ex)
-                 (eq (splineproof-yexp pr) ey)))
+                 (eq (slot pr 1) spline-ok)
+                 (eq (slot pr 2) x) (eq (slot pr 3) c) (eq (slot pr 4) m)
+                 (eq (slot pr 5) l) (eq (slot pr 6) y) (eq (slot pr 7) ex) (eq (slot pr 8) ey)))
           nil))
       nil))
 
