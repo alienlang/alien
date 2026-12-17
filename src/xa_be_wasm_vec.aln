@@ -2235,17 +2235,19 @@
 (def- xa-be-wasm-pure-op-p (op)
   (xa-set-has op " l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.neg l.not l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select l.zext l.sext l.trunc l.copy l.val.bits l.fix.word h.refine "))
 
+;; True when every instruction in `insts[i..n-1]` is a pure scalar op or 61-bit fixnum/nil `h.const` (zero memory/init).
 (def- xa-be-wasm-blk-rt-free-p (insts i n)
   (if (fx>= i n)
     t
-    (let* ((ins (vec-ref insts i))
-           (op (str (xa-air-inst-op ins)))
-           (args (xa-air-inst-args ins))
-           (ok (or (and (xa-be-wasm-pure-op-p op) (xa-be-wasm-pure-args-p args))
-                   (and (equal op "h.const") (fx= (xa-list-len args) 1)
-                        (eq (xa-air-v-op-tag (car args)) 'imm-i)
-                        (xa-air-opt-l-af-s60-p (xa-air-v-op-arg1 (car args)))))))
-      (if ok (xa-be-wasm-blk-rt-free-p insts (fx+ i 1) n) nil))))
+    (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins)))
+      (if (or (and (xa-be-wasm-pure-op-p op) (xa-be-wasm-pure-args-p as))
+              (and (equal op "h.const") (fx= (xa-list-len as) 1)
+                   (let ((tg (xa-air-v-op-tag (car as))))
+                     (or (eq tg 'imm-nil)
+                         (and (eq tg 'imm-i) (numberp (xa-air-v-op-arg1 (car as)))
+                              (xa-be-x64-fixnum-fits (xa-air-v-op-arg1 (car as))))))))
+        (xa-be-wasm-blk-rt-free-p insts (fx+ i 1) n)
+        nil))))
 
 ;; True when every block in `fn` is a pure total scalar function reading zero memory/globals/rt_val_t/calls (safe pre-init).
 (def- xa-be-wasm-fn-rt-free-p (blks b nb)
