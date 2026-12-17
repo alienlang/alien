@@ -2205,9 +2205,17 @@
 (def xa-obj-wasm-compact-p (td)
   (let ((wo (nth 8 td))) (and (not (null wo)) (xa-tgt-wasm-p td) (not (null (get wo "compact"))))))
 
-;; True when a wasm32 descriptor carries the --wasm-embedded preset in its slot-8 option map.
-(def xa-obj-wasm-embedded-p (td)
-  (let ((wo (nth 8 td))) (and (not (null wo)) (xa-tgt-wasm-p td) (not (null (get wo "embedded"))))))
+;; True when wasm option map `wo` sets `--wasm-embedded` or its exact unstripped 5-flag preset
+;; (`--wasm-no-eh --wasm-no-simd --wasm-no-tail-call --wasm-compact --wasm-min-pages 1`).
+(def xa-obj-wasm-embedded-wo-p (wo)
+  (and (not (null wo))
+       (or (not (null (get wo "embedded")))
+           (and (not (null (get wo "no-eh"))) (not (null (get wo "no-simd")))
+                (not (null (get wo "no-tail-call"))) (not (null (get wo "compact")))
+                (equal (get wo "min-pages") 1)))))
+
+;; True when a wasm32 descriptor carries the --wasm-embedded preset (stripped or unstripped) in slot 8.
+(def xa-obj-wasm-embedded-p (td) (and (xa-tgt-wasm-p td) (xa-obj-wasm-embedded-wo-p (nth 8 td))))
 
 ;; Prepend function attribute `attr` onto every user function of `hmod` (preserving order).
 (def xa-obj-add-fn-attr-mod (hmod attr)
@@ -2610,7 +2618,7 @@
          (tc-mode (get opts "tc"))
          ;; --wasm-embedded defaults to a 16 KiB nursery (fits static + 16K nursery + 16K old-from + 36K old-to in 2 pages = 128 KiB);
          ;; --wasm-compact defaults to 64 KiB; an explicit --gc-size always wins.
-         (emb-def-nur (and (null (get opts "gc-size")) (not (null wo)) (get wo "embedded")))
+         (emb-def-nur (and (null (get opts "gc-size")) (xa-obj-wasm-embedded-wo-p wo)))
          (gcsz (if (and (null (get opts "gc-size")) (not (null wo)) (get wo "compact")) "65536" (get opts "gc-size")))
          (nursery-bytes (if emb-def-nur 16384 (xa-obj-main-nursery-bytes-td gcsz td)))
          (mc-dir (get opts "mod-cache"))

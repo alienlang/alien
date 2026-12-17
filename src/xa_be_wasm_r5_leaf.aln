@@ -2593,8 +2593,10 @@
     (t (xa-be-wasm-icf-call-counts (cdr fs) (fx+ i 1) seen2 icf-m
          (xa-be-wasm-icf-add-calls (nth 3 (car fs)) icf-m m)))))
 
-;; Compact Wasm32 shaker with safe 2-pass Identical Code Folding (ICF) on non-exported functions (`--wasm-compact --wasm-strip`).
-(def xa-be-wasm-shake-compact-icf (fs nimp roots exp-fidxs all-nms)
+;; Compact Wasm32 shaker with safe 2-pass Identical Code Folding (ICF) on non-exported functions (`--wasm-compact`).
+;; Pins exported functions (`exp-fidxs`), folds identical non-exported functions and closure thunks, and returns
+;; `(list funcs remap dbg-rows dbg-lmaps canon-remap)` for canonical `"name"` / `-g` DWARF attribution.
+(def xa-be-wasm-shake-compact-icf (fs nimp roots exp-fidxs all-nms dbg-p)
   (let* ((seen (xa-obj-wasm-pp-reach roots (xa-obj-wasm-pp-callmap fs nimp (map)) (map)))
          (imp-m (xa-obj-wasm-pp-imp-map 0 nimp (map)))
          (exp-m (xa-obj-x64-str-set exp-fidxs (map)))
@@ -2610,16 +2612,20 @@
     (if (fx<= (fx+ nimp (map-len seen2)) 128)
       (let* ((remap0 (xa-obj-wasm-pp-renum fs nimp nimp seen2 imp-m))
              (remap (xa-be-wasm-icf-final-remap (map-keys icf-m) icf-m remap0 remap0)))
-        (cons (xa-obj-wasm-pp-keep fs nimp seen2 remap nil) remap))
+        (if dbg-p
+          (let ((kr (xa-obj-wasm-pp-keep-dbg fs nimp seen2 remap nil nil nil)))
+            (list (nth 0 kr) remap (nth 1 kr) (nth 2 kr) remap0))
+          (list (xa-obj-wasm-pp-keep fs nimp seen2 remap nil) remap nil nil remap0)))
       (let* ((cnts (xa-be-wasm-icf-call-counts fs nimp seen2 icf-m (map)))
-             (sorted (xa-obj-wasm-pp-sort-hot (xa-obj-wasm-pp-hot-ents fs nimp seen2 cnts nil)))
              (nm-m (xa-be-wasm-nm-map all-nms 0 (map)))
-             (part (xa-be-wasm-split-named sorted nm-m nil nil))
-             (sp (xa-obj-wasm-pp-split (car part) (fx- 128 nimp) nil))
+             (part (xa-be-wasm-split-named (xa-obj-wasm-pp-hot-ents fs nimp seen2 cnts nil) nm-m nil nil))
+             (sp (xa-obj-wasm-pp-split (xa-obj-wasm-pp-sort-hot (car part)) (fx- 128 nimp) nil))
              (hot (car sp))
              (cold (xa-be-wasm-nm-fold (xa-obj-elf-singletons (xa-be-wasm-rekey-nm (cdr sp) nm-m nil) nil)))
-             (thunks (xa-be-wasm-nm-fold (xa-obj-elf-singletons (cdr part) nil)))
-             (ordered (xa-append-fast hot (xa-append-fast cold thunks)))
+             (ordered (xa-append-fast hot (xa-append-fast cold (cdr part))))
              (remap0 (xa-obj-wasm-pp-hot-renum ordered nimp imp-m))
              (remap (xa-be-wasm-icf-final-remap (map-keys icf-m) icf-m remap0 remap0)))
-        (cons (xa-obj-wasm-pp-hot-keep ordered remap nil) remap)))))
+        (if dbg-p
+          (let ((kr (xa-obj-wasm-pp-hot-keep-dbg ordered remap nil nil nil)))
+            (list (nth 0 kr) remap (nth 1 kr) (nth 2 kr) remap0))
+          (list (xa-obj-wasm-pp-hot-keep ordered remap nil) remap nil nil remap0))))))

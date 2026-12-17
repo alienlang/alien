@@ -2005,7 +2005,7 @@
          (caps-in (if ffi-fix-p (xa-be-wasm-analyze-caps lmod dm nil exts bclo-flbls) caps0))
          (mcu-p (and allow-mcu (xa-be-wasm-mcu-cand-p td lib-p caps-in exps exts bclo-flbls ufns)))
          (ctc-p (or mcu-p (and allow-ctc (xa-be-wasm-compact-tc-cand-p td caps-in ufns))))
-         (wo (nth 8 td)) (emb-p (and (not (null wo)) (not (null (get wo "embedded")))))
+         (wo (nth 8 td)) (emb-p (xa-obj-wasm-embedded-wo-p wo))
          (seed-rt (if mcu-p '("rt_init_main_tc") '("rt_init_main_tc" "rt_wasm_ffi_alloc" "rt_wasm_ffi_free")))
          (r0 (xa-be-wasm-root-fns ufns dm (xa-append-fast bclo-flbls seed-rt)))
          (r1 (if (pairp bclo-flbls) (cons "rt_err_arity_clo" r0) r0))

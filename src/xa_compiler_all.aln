@@ -302025,7 +302025,7 @@ BJ U2 ^ !BJ0 xA8w
 ;; Initial extent of the non-moving host FFI exchange arena after static data (0 lazy under MCU/--wasm-embedded, 64 KiB compact, 4 MiB default).
 (def xa-be-wasm-ffi-size (mc)
   (cond
-    ((or (get mc "mcu-nogc") (xa-be-wasm-o mc "embedded")) 0)
+    ((or (get mc "mcu-nogc") (xa-be-wasm-embedded-p mc)) 0)
     ((xa-be-wasm-o mc "compact") 65536)
     (t 4194304)))
 
@@ -304209,6 +304209,9 @@ BJ U2 ^ !BJ0 xA8w
 ;; ("no-eh", "no-simd", "no-tail-call", "compact", "strip", "min-pages", "max-pages", "import-memory"); nil when unset.
 (def xa-be-wasm-o (mc k) (let ((o (get mc "wo"))) (if (null o) nil (get o k))))
 
+;; True when module context `mc` carries `--wasm-embedded` or its exact unstripped 5-flag preset.
+(def xa-be-wasm-embedded-p (mc) (xa-obj-wasm-embedded-wo-p (get mc "wo")))
+
 ;; Wrap a host helper body under the activation protocol of export-c wrappers: recover a trapped previous activation,
 ;; save the state into the six locals from sv, run the reversed fragment body (leaving a bt-typed value) inside try,
 ;; yield the reversed fragment dflt on the exit tag, and restore the state on every exit. Under --wasm-no-eh the body
@@ -304653,15 +304656,18 @@ BJ U2 ^ !BJ0 xA8w
               lmod)))
     (if shake-p (xa-be-wasm-shake-user-lmod l0 cmod top-fn fn-lbl-map lib-p exps) l0)))
 
-;; Dispatch Wasm32 function shaking, compact ordering, and `--wasm-compact --wasm-strip` 2-pass ICF.
+;; Dispatch Wasm32 function shaking, compact ordering, and `--wasm-compact` 2-pass ICF (with exact `-g` rows when `dbg` is set).
+;; Returns `(list funcs remap dbg-rows dbg-lmaps name-remap)` so `--wasm-strip` only omits the custom `"name"` section.
 (def- xa-be-wasm-shake-dispatch (fs nimp shk-roots exp-fidxs all-nms dbg mc)
   (cond
-    ((and (not (null dbg)) (xa-be-wasm-o mc "compact")) (xa-be-wasm-shake-compact-dbg fs nimp shk-roots all-nms))
-    ((not (null dbg)) (xa-obj-wasm-pp-shake-dbg fs nimp shk-roots))
-    ((and (xa-be-wasm-o mc "compact") (xa-be-wasm-o mc "strip"))
-     (xa-be-wasm-shake-compact-icf fs nimp shk-roots exp-fidxs all-nms))
-    ((xa-be-wasm-o mc "compact") (xa-be-wasm-shake-compact fs nimp shk-roots all-nms))
-    (t (xa-obj-wasm-pp-shake fs nimp shk-roots))))
+    ((xa-be-wasm-o mc "compact")
+     (xa-be-wasm-shake-compact-icf fs nimp shk-roots exp-fidxs all-nms (not (null dbg))))
+    ((not (null dbg))
+     (let ((r (xa-obj-wasm-pp-shake-dbg fs nimp shk-roots)))
+       (list (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) (nth 1 r))))
+    (t
+     (let ((r (xa-obj-wasm-pp-shake fs nimp shk-roots)))
+       (list (car r) (cdr r) nil nil (cdr r))))))
 
 ;; Shake unreferenced globals when `shake-p` is set, unless DWARF debug rows need stable >128-global ULEB widths.
 (def- xa-be-wasm-shake-globals (memlim ffi-base ffi-limit mc funcs exports dbg shake-p)
@@ -304800,10 +304806,8 @@ BJ U2 ^ !BJ0 xA8w
          (shk-roots (xa-append-fast tslots root-fidxs))
          (all-nms (xa-append-fast (xa-be-wasm-import-names imports nil) (nth 2 fin)))
          (shk (xa-be-wasm-shake-dispatch (nth 0 fin) nimp shk-roots exp-fidxs all-nms dbg mc6))
-         (shk-fns (car shk))
-         (remap (if (null dbg) (cdr shk) (nth 1 shk)))
-         (dbg-rows (if (null dbg) nil (nth 2 shk)))
-         (dbg-lmaps (if (null dbg) nil (nth 3 shk)))
+         (shk-fns (nth 0 shk)) (remap (nth 1 shk))
+         (dbg-rows (nth 2 shk)) (dbg-lmaps (nth 3 shk)) (name-remap (nth 4 shk))
          (types (xa-obj-wasm-pp-types (reverse (get mc6 "typelist")) (car imp-r) shk-fns))
          (gcomp (xa-be-wasm-shake-globals (- (* init-pages 65536) 4096) ffi-base ffi-limit mc6
                   (nth 2 types) (xa-be-wasm-remap-exports exports0 remap nil) dbg shake-p))
@@ -304816,9 +304820,9 @@ BJ U2 ^ !BJ0 xA8w
                      (cons 'exports (nth 2 gcomp)) (cons 'start nil)
                      (cons 'elems (if (fx= nthunk 0) nil (list (list 1 (xa-be-wasm-remap-idxs tslots remap nil)))))
                      (cons 'datas segs)
-                     (cons 'names (if (xa-be-wasm-o mc6 "strip") nil (xa-be-wasm-keep-names all-nms 0 remap nil)))
+                     (cons 'names (if (xa-be-wasm-o mc6 "strip") nil (xa-be-wasm-keep-names all-nms 0 name-remap nil)))
                      (cons 'customs (xa-obj-wasm-dwarf-customs (nth 1 gcomp) all-nms dbg-rows dbg-lmaps nimp
-                                      (cdr r0) (cdr r1) remap dbg cmod (get mc6 "dbg-vmaps")))))
+                                      (cdr r0) (cdr r1) name-remap dbg cmod (get mc6 "dbg-vmaps")))))
          (out-bytes (xa-obj-wasm-emit spec)))
     (if check-p (xa-be-wasm-verify-ir-mod ufns out-bytes mc6) nil)
     out-bytes))
@@ -309489,53 +309493,16 @@ BJ U2 ^ !BJ0 xA8w
            (k (cat (xa-be-wasm-kind-pfx nm (xa-be-wasm-nodbg-len rev-body 0)) nm)))
       (xa-be-wasm-rekey-nm (cdr es) nm-m (cons (cons k (cdr e)) acc)))))
 
-;; Partition hot-entries `es` into `(cons named unnamed)` using `nm-m`, keeping unnamed thunks for the contiguous tail.
+;; Partition hot-entries `es` into `(cons named unnamed)` using `nm-m`, preserving input ascending old-index order
+;; so unnamed closure thunks stay in ascending index order at the tail without a second sort.
 (def- xa-be-wasm-split-named (es nm-m named unnamed)
   (if (null es)
     (cons (reverse named) (reverse unnamed))
     (let* ((e (car es))
            (idx (car (cdr e))))
       (if (null (xa-be-wasm-debug-name (get nm-m idx)))
-        (xa-be-wasm-split-named (cdr es) nm-m named (cons (cons "" (cdr e)) unnamed))
+        (xa-be-wasm-split-named (cdr es) nm-m named (cons e unnamed))
         (xa-be-wasm-split-named (cdr es) nm-m (cons e named) unnamed)))))
-
-;; Order surviving functions for `--wasm-compact`: top `128 - nimp` hottest named callees in 1-byte ULEB128 indices,
-;; remaining named functions clustered by `(kind, name)` for Gzip LZ77 matches, and unnamed thunks at the tail.
-(def- xa-be-wasm-compact-order (fs nimp seen all-nms)
-  (let* ((cnts (xa-obj-wasm-pp-call-counts fs nimp seen (map)))
-         (sorted (xa-obj-wasm-pp-sort-hot (xa-obj-wasm-pp-hot-ents fs nimp seen cnts nil)))
-         (nm-m (xa-be-wasm-nm-map all-nms 0 (map)))
-         (part (xa-be-wasm-split-named sorted nm-m nil nil))
-         (sp (xa-obj-wasm-pp-split (car part) (fx- 128 nimp) nil))
-         (hot (car sp))
-         (cold (xa-be-wasm-nm-fold (xa-obj-elf-singletons (xa-be-wasm-rekey-nm (cdr sp) nm-m nil) nil)))
-         (thunks (xa-be-wasm-nm-fold (xa-obj-elf-singletons (cdr part) nil))))
-    (xa-append-fast hot (xa-append-fast cold thunks))))
-
-;; Compact Wasm32 shaker: places the top `128 - nimp` hottest named callees in 1-byte ULEB128 indices `nimp..127`,
-;; clusters remaining named functions by `(kind, name)` for Gzip LZ77 matches, and keeps unnamed thunks at the tail.
-(def xa-be-wasm-shake-compact (fs nimp roots all-nms)
-  (let* ((seen (xa-obj-wasm-pp-reach roots (xa-obj-wasm-pp-callmap fs nimp (map)) (map)))
-         (imp-m (xa-obj-wasm-pp-imp-map 0 nimp (map))))
-    (if (fx<= (fx+ nimp (map-len seen)) 128)
-      (let ((remap (xa-obj-wasm-pp-renum fs nimp nimp seen imp-m)))
-        (cons (xa-obj-wasm-pp-keep fs nimp seen remap nil) remap))
-      (let* ((ordered (xa-be-wasm-compact-order fs nimp seen all-nms))
-             (remap (xa-obj-wasm-pp-hot-renum ordered nimp imp-m)))
-        (cons (xa-obj-wasm-pp-hot-keep ordered remap nil) remap)))))
-
-;; Like `xa-be-wasm-shake-compact`, returning `(list funcs remap exact-dbg-rows lmaps)` so `-g` preserves exact Code bytes.
-(def xa-be-wasm-shake-compact-dbg (fs nimp roots all-nms)
-  (let* ((seen (xa-obj-wasm-pp-reach roots (xa-obj-wasm-pp-callmap fs nimp (map)) (map)))
-         (imp-m (xa-obj-wasm-pp-imp-map 0 nimp (map))))
-    (if (fx<= (fx+ nimp (map-len seen)) 128)
-      (let* ((remap (xa-obj-wasm-pp-renum fs nimp nimp seen imp-m))
-             (kr (xa-obj-wasm-pp-keep-dbg fs nimp seen remap nil nil nil)))
-        (list (nth 0 kr) remap (nth 1 kr) (nth 2 kr)))
-      (let* ((ordered (xa-be-wasm-compact-order fs nimp seen all-nms))
-             (remap (xa-obj-wasm-pp-hot-renum ordered nimp imp-m))
-             (kr (xa-obj-wasm-pp-hot-keep-dbg ordered remap nil nil nil)))
-        (list (nth 0 kr) remap (nth 1 kr) (nth 2 kr))))))
 
 ;; True when operand `opnd` is a non-heap-pointer immediate (`imm-i` within 61-bit fixnum range, or `imm-nil`/`imm-true`/`imm-bool`).
 ;; Rejects wide BigInt `imm-i` constants (which lower to heap BigInt objects via `xbig_*` and MUST stay GC-rooted).
@@ -310772,7 +310739,7 @@ BJ U2 ^ !BJ0 xA8w
          (use-s (or (null caps) (not (null (get caps "uses-syms")))))
          (nb (xa-be-wasm-mg mc "nursery"))
          (h-b (if use-h (if (numberp nb) nb 4194304) 0))
-         (s-b (if use-s (if (xa-be-wasm-o mc "embedded") 4096 135168) 0))
+         (s-b (if use-s (if (xa-be-wasm-embedded-p mc) 4096 135168) 0))
          (cm (get mc "cmod"))
          (syms
            (cond
@@ -312328,10 +312295,8 @@ BJ U2 ^ !BJ0 xA8w
 ;; with zero heap/syms/arena/ffi-cleanup/imports and scalar-only exports.
 (def xa-be-wasm-mcu-cand-p (td lib-p caps exps exts bclo-flbls ufns)
   (let ((wo (nth 8 td)))
-    (and lib-p (pairp exps) (not (null wo))
-         (not (null (get wo "compact"))) (not (null (get wo "no-eh")))
-         (not (null (get wo "no-simd"))) (not (null (get wo "no-tail-call")))
-         (not (null (get wo "strip"))) (equal (get wo "min-pages") 1)
+    (and lib-p (pairp exps) (xa-obj-wasm-embedded-wo-p wo)
+         (equal (get wo "min-pages") 1)
          (null (get wo "stack-kib"))
          (null (get caps "uses-heap")) (null (get caps "uses-syms"))
          (null (get caps "uses-arena")) (null (get caps "uses-ffi-cleanup"))
@@ -313222,7 +313187,7 @@ BJ U2 ^ !BJ0 xA8w
 ;; Pre-RT compact-TC candidate gate for `--wasm-embedded` modules without explicit `--wasm-stack-size`, arenas, or FFI cleanup.
 (def xa-be-wasm-compact-tc-cand-p (td caps ufns)
   (let ((wo (nth 8 td)))
-    (and (not (null wo)) (not (null (get wo "embedded"))) (null (get wo "stack-kib"))
+    (and (xa-obj-wasm-embedded-wo-p wo) (null (get wo "stack-kib"))
          (null (get caps "uses-arena")) (null (get caps "uses-ffi-cleanup"))
          (null (get caps "has-ext-bytes")) (null (get caps "has-mut-bytes"))
          (xa-be-wasm-fns-compact-tc-ok-p ufns))))
@@ -318288,7 +318253,7 @@ BJ U2 ^ !BJ0 xA8w
          (caps-in (if ffi-fix-p (xa-be-wasm-analyze-caps lmod dm nil exts bclo-flbls) caps0))
          (mcu-p (and allow-mcu (xa-be-wasm-mcu-cand-p td lib-p caps-in exps exts bclo-flbls ufns)))
          (ctc-p (or mcu-p (and allow-ctc (xa-be-wasm-compact-tc-cand-p td caps-in ufns))))
-         (wo (nth 8 td)) (emb-p (and (not (null wo)) (not (null (get wo "embedded")))))
+         (wo (nth 8 td)) (emb-p (xa-obj-wasm-embedded-wo-p wo))
          (seed-rt (if mcu-p '("rt_init_main_tc") '("rt_init_main_tc" "rt_wasm_ffi_alloc" "rt_wasm_ffi_free")))
          (r0 (xa-be-wasm-root-fns ufns dm (xa-append-fast bclo-flbls seed-rt)))
          (r1 (if (pairp bclo-flbls) (cons "rt_err_arity_clo" r0) r0))
@@ -327487,8 +327452,10 @@ BJ U2 ^ !BJ0 xA8w
     (t (xa-be-wasm-icf-call-counts (cdr fs) (fx+ i 1) seen2 icf-m
          (xa-be-wasm-icf-add-calls (nth 3 (car fs)) icf-m m)))))
 
-;; Compact Wasm32 shaker with safe 2-pass Identical Code Folding (ICF) on non-exported functions (`--wasm-compact --wasm-strip`).
-(def xa-be-wasm-shake-compact-icf (fs nimp roots exp-fidxs all-nms)
+;; Compact Wasm32 shaker with safe 2-pass Identical Code Folding (ICF) on non-exported functions (`--wasm-compact`).
+;; Pins exported functions (`exp-fidxs`), folds identical non-exported functions and closure thunks, and returns
+;; `(list funcs remap dbg-rows dbg-lmaps canon-remap)` for canonical `"name"` / `-g` DWARF attribution.
+(def xa-be-wasm-shake-compact-icf (fs nimp roots exp-fidxs all-nms dbg-p)
   (let* ((seen (xa-obj-wasm-pp-reach roots (xa-obj-wasm-pp-callmap fs nimp (map)) (map)))
          (imp-m (xa-obj-wasm-pp-imp-map 0 nimp (map)))
          (exp-m (xa-obj-x64-str-set exp-fidxs (map)))
@@ -327504,19 +327471,23 @@ BJ U2 ^ !BJ0 xA8w
     (if (fx<= (fx+ nimp (map-len seen2)) 128)
       (let* ((remap0 (xa-obj-wasm-pp-renum fs nimp nimp seen2 imp-m))
              (remap (xa-be-wasm-icf-final-remap (map-keys icf-m) icf-m remap0 remap0)))
-        (cons (xa-obj-wasm-pp-keep fs nimp seen2 remap nil) remap))
+        (if dbg-p
+          (let ((kr (xa-obj-wasm-pp-keep-dbg fs nimp seen2 remap nil nil nil)))
+            (list (nth 0 kr) remap (nth 1 kr) (nth 2 kr) remap0))
+          (list (xa-obj-wasm-pp-keep fs nimp seen2 remap nil) remap nil nil remap0)))
       (let* ((cnts (xa-be-wasm-icf-call-counts fs nimp seen2 icf-m (map)))
-             (sorted (xa-obj-wasm-pp-sort-hot (xa-obj-wasm-pp-hot-ents fs nimp seen2 cnts nil)))
              (nm-m (xa-be-wasm-nm-map all-nms 0 (map)))
-             (part (xa-be-wasm-split-named sorted nm-m nil nil))
-             (sp (xa-obj-wasm-pp-split (car part) (fx- 128 nimp) nil))
+             (part (xa-be-wasm-split-named (xa-obj-wasm-pp-hot-ents fs nimp seen2 cnts nil) nm-m nil nil))
+             (sp (xa-obj-wasm-pp-split (xa-obj-wasm-pp-sort-hot (car part)) (fx- 128 nimp) nil))
              (hot (car sp))
              (cold (xa-be-wasm-nm-fold (xa-obj-elf-singletons (xa-be-wasm-rekey-nm (cdr sp) nm-m nil) nil)))
-             (thunks (xa-be-wasm-nm-fold (xa-obj-elf-singletons (cdr part) nil)))
-             (ordered (xa-append-fast hot (xa-append-fast cold thunks)))
+             (ordered (xa-append-fast hot (xa-append-fast cold (cdr part))))
              (remap0 (xa-obj-wasm-pp-hot-renum ordered nimp imp-m))
              (remap (xa-be-wasm-icf-final-remap (map-keys icf-m) icf-m remap0 remap0)))
-        (cons (xa-obj-wasm-pp-hot-keep ordered remap nil) remap)))))
+        (if dbg-p
+          (let ((kr (xa-obj-wasm-pp-hot-keep-dbg ordered remap nil nil nil)))
+            (list (nth 0 kr) remap (nth 1 kr) (nth 2 kr) remap0))
+          (list (xa-obj-wasm-pp-hot-keep ordered remap nil) remap nil nil remap0))))))
 
 ;;; xa_comp_mac.aln -- Compiler module/ctx structs, builtin table and arity ranges, gradual type representation
 ;;; and builtin signatures (macro expansion lives in the xa_comp_mac_*.aln sub-shards)
@@ -464018,9 +463989,17 @@ BJ U2 ^ !BJ0 xA8w
 (def xa-obj-wasm-compact-p (td)
   (let ((wo (nth 8 td))) (and (not (null wo)) (xa-tgt-wasm-p td) (not (null (get wo "compact"))))))
 
-;; True when a wasm32 descriptor carries the --wasm-embedded preset in its slot-8 option map.
-(def xa-obj-wasm-embedded-p (td)
-  (let ((wo (nth 8 td))) (and (not (null wo)) (xa-tgt-wasm-p td) (not (null (get wo "embedded"))))))
+;; True when wasm option map `wo` sets `--wasm-embedded` or its exact unstripped 5-flag preset
+;; (`--wasm-no-eh --wasm-no-simd --wasm-no-tail-call --wasm-compact --wasm-min-pages 1`).
+(def xa-obj-wasm-embedded-wo-p (wo)
+  (and (not (null wo))
+       (or (not (null (get wo "embedded")))
+           (and (not (null (get wo "no-eh"))) (not (null (get wo "no-simd")))
+                (not (null (get wo "no-tail-call"))) (not (null (get wo "compact")))
+                (equal (get wo "min-pages") 1)))))
+
+;; True when a wasm32 descriptor carries the --wasm-embedded preset (stripped or unstripped) in slot 8.
+(def xa-obj-wasm-embedded-p (td) (and (xa-tgt-wasm-p td) (xa-obj-wasm-embedded-wo-p (nth 8 td))))
 
 ;; Prepend function attribute `attr` onto every user function of `hmod` (preserving order).
 (def xa-obj-add-fn-attr-mod (hmod attr)
@@ -464423,7 +464402,7 @@ BJ U2 ^ !BJ0 xA8w
          (tc-mode (get opts "tc"))
          ;; --wasm-embedded defaults to a 16 KiB nursery (fits static + 16K nursery + 16K old-from + 36K old-to in 2 pages = 128 KiB);
          ;; --wasm-compact defaults to 64 KiB; an explicit --gc-size always wins.
-         (emb-def-nur (and (null (get opts "gc-size")) (not (null wo)) (get wo "embedded")))
+         (emb-def-nur (and (null (get opts "gc-size")) (xa-obj-wasm-embedded-wo-p wo)))
          (gcsz (if (and (null (get opts "gc-size")) (not (null wo)) (get wo "compact")) "65536" (get opts "gc-size")))
          (nursery-bytes (if emb-def-nur 16384 (xa-obj-main-nursery-bytes-td gcsz td)))
          (mc-dir (get opts "mod-cache"))
