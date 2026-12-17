@@ -1734,17 +1734,34 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
         goto unknown_verb;
     }
     if (strcmp(verb, "ALLOC") == 0) {
-        if ((ntoks != 3 && ntoks != 4) || (ntoks == 4 && strcmp(toks[3], "UNINIT") != 0)) {
-            strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "ALLOC expects <dtype> <numel> [UNINIT]"); return false;
+        bool zero_init = true;
+        if (ntoks != 3 && ntoks != 4) {
+            strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "ALLOC expects <dtype> <numel> [UNINIT|ZERO_ONCE]"); return false;
+        }
+        if (ntoks == 4) {
+            if (strcmp(toks[3], "UNINIT") == 0) zero_init = false;
+            else if (strcmp(toks[3], "ZERO_ONCE") == 0) zero_init = true;
+            else {
+                strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "ALLOC expects <dtype> <numel> [UNINIT|ZERO_ONCE]"); return false;
+            }
         }
         RtDtype dt;
         int64_t numel = 0;
         if (!rt_parse_dtype(toks[1], &dt) || !rt_parse_i64(toks[2], &numel) || numel < 0) {
             strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad ALLOC args"); return false;
         }
-        int slot = rt_alloc_slot_ex(st, dt, numel, false, out_h, errbuf, errsz);
+        int slot = rt_alloc_slot_ex(st, dt, numel, zero_init, out_h, errbuf, errsz);
         if (slot < 0) {
             strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
+            return false;
+        }
+        RtSlot *s = &st->slots[slot];
+        if (zero_init && st->is_cuda && s->nbytes > 0 &&
+            st->cu.cuMemsetD8Async(s->dev_ptr, 0, s->nbytes, st->cu.stream) != CUDA_SUCCESS) {
+            rt_free_slot_idx(st, slot);
+            *out_h = 0;
+            strcpy(errcode, "ERR_CUDA");
+            snprintf(errbuf, errsz, "ALLOC zero fill failed");
             return false;
         }
         return true;
