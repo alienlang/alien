@@ -132,7 +132,7 @@
     "  (let* ((w0 (sys-fd-write-bytes 1 \"HDR:\" 0 4))\n"
     "         (tot (drain-loop 0))\n"
     "         (e1 (xa-try (lambda () (ffi-alloc-buf 0))))\n"
-    "         (e2 (xa-try (lambda () (ffi-alloc-buf 300000000))))\n"
+    "         (e2 (xa-try (lambda () (ffi-alloc-buf 1073741825))))\n"
     "         (e3 (xa-try (lambda () (ffi-free-buf 0 64))))\n"
     "         (e4 (xa-try (lambda () (sys-fd-read-ptr 0 0 4))))\n"
     "         (ok (and (fx= w0 4)\n"
