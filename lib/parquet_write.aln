@@ -422,10 +422,11 @@
   (def- pack ((body str) (codec i64)) -> (r/Result str str)
     (case codec
       ((1) (snappy/compress body))
-      ((5) (match (lz4/block-compress body)
-             ((r/Ok z) (if (fx> (fx+ 8 (len z)) (w/string-limit)) (r/Err (w/string-limit-error))
-                         (r/Ok (cat (be32 (len body)) (be32 (len z)) z))))
-             ((r/Err e) (r/Err e))))
+      ((5) (if (fx= (len body) 0) (r/Ok "")
+             (match (lz4/block-compress body)
+               ((r/Ok z) (if (fx> (fx+ 8 (len z)) (w/string-limit)) (r/Err (w/string-limit-error))
+                           (r/Ok (cat (be32 (len body)) (be32 (len z)) z))))
+               ((r/Err e) (r/Err e)))))
       ((7) (lz4/block-compress body))
       (else (r/Ok body))))
 
