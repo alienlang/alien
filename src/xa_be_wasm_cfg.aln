@@ -2105,8 +2105,8 @@
   (let ((hit (get (at st 1) lbl)))
     (if (null hit)
       (let ((idx (at st 3)))
-        (if (fx>= idx 536870912)
-          (error "xa-be-wasm-qs: source table exceeds 29-bit index limit")
+        (if (fx>= idx 2097152)
+          (error "xa-be-wasm-qs: source table exceeds 21-bit index limit")
           (let ((st1 (put (put (put st 1 (put (at st 1) lbl idx)) 2 (cons lbl (at st 2))) 3 (fx+ idx 1))))
             (cons (fxor (fxshl idx 3) tag) st1))))
       (cons (fxor (fxshl hit 3) tag) st))))
@@ -2139,9 +2139,9 @@
     ((f64p x) (xa-be-wasm-qs-f64-word x st))
     ((numberp x)
      (cond
-       ((and (>= x -268435456) (<= x 268435455))
+       ((and (>= x -1048576) (<= x 1048575))
         (let ((w0 (fx* x 8)))
-          (cons (if (fx< w0 0) (+ w0 4294967296) w0) st)))
+          (cons (if (fx< w0 0) (+ w0 16777216) w0) st)))
        ((xa-be-a64-fixnum-fits x) (xa-be-wasm-qs-wide-word x st))
        (t
         (let ((pr (xa-cmod-intern-big (number-to-string x) (at st 0))))
@@ -2158,11 +2158,11 @@
          (let ((pr (xa-cmod-intern-sym low (at st 0))))
            (xa-be-wasm-qs-src-word (xa-obj-sym "xsym_" (car pr) (cdr pr)) 2 (put st 0 (cdr pr)))))))))
 
-;; Append packed 8-byte little-endian `[car-w LE32][cdr-w LE32]` onto reversed chunk list `acc`.
+;; Append packed 6-byte little-endian `[car-w LE24][cdr-w LE24]` onto reversed chunk list `acc`.
 (def xa-be-wasm-qs-push-cell (car-w cdr-w acc)
-  (if (fx< cdr-w 268435456)
-    (cons (bytes-u64 (fxor car-w (fxshl cdr-w 32))) acc)
-    (cons (bytes-u32 cdr-w) (cons (bytes-u32 car-w) acc))))
+  (cons (bytes-byte (fxand (fxshr cdr-w 16) 255))
+    (cons (bytes-byte (fxand (fxshr cdr-w 8) 255))
+      (cons (bytes-u32 (fxor car-w (fxshl (fxand cdr-w 255) 24))) acc))))
 
 ;; Hash-cons one pair `(car-w, cdr-w)` into the Wasm32 global DAG in `st`, returning `(cell-field-word . st2)`.
 (def- xa-be-wasm-qs-intern-pair (car-w cdr-w st)
@@ -2174,8 +2174,8 @@
     (if (not (null hit))
       (cons (fxor (fxshl hit 3) 1) st)
       (let ((idx (at st 13)))
-        (if (fx>= idx 536870912)
-          (error "xa-be-wasm-qs: static DAG exceeds 29-bit cell limit")
+        (if (fx>= idx 2097152)
+          (error "xa-be-wasm-qs: static DAG exceeds 21-bit cell limit")
           (let* ((b1 (xa-be-wasm-qs-push-cell car-w cdr-w (at st 12)))
                  (st1 (put (put (put st slot (put tbl k idx)) 12 b1) 13 (fx+ idx 1))))
             (cons (fxor (fxshl idx 3) 1) st1)))))))
@@ -2244,7 +2244,7 @@
              (ncells (at st 13))
              (nroots (xa-list-len roots))
              (bss-bytes (fxand (fx+ (fx* ncells 24) 15) -16))
-             (packed (bytes-concat (reverse (at st 12))))
+             (packed (bytes-concat (list (bytes-concat (reverse (at st 12))) (bytes-byte 0) (bytes-byte 0))))
              (qbss (list (list 49 bss-bytes) (list 0 "xa_qs_cells") (list 51)))
              (qdata (->> (list (list 50))
                       (xa-be-wasm-qs-wide-items (reverse (at st 5)))
@@ -2258,12 +2258,14 @@
                       (cons (list 48 packed)))))
         (list equos qbss qdata ncells nroots (put mc "cmod" mod))))))
 
-;; Emit one field decode of `rt_wasm_qs_unpack`: load u32 `[xqp+src-off]`, decode tag 1/2/4/5/0/7, store at `[dst+dst-off]`.
+;; Emit one field decode of `rt_wasm_qs_unpack`: load u24 `[xqp+src-off]` (masked from u32, with 2 pad bytes at tail),
+;; decode tag 1/2/4/5/0/7, store at `[dst+dst-off]`.
 ;; Params: 0=cells_p, 1=xqp_p, 2=ncells, 3=src_p, 4=roots_p, 5=nroots. Locals: 6=dst, 7=w, 8=tag, 9=k.
 (def- xa-be-wasm-qs-unpack-field (src-off dst-off acc)
   (->> acc
     (xa-obj-wasm-local-get 6)
-    (xa-obj-wasm-local-get 1) (xa-obj-wasm-mem 40 2 src-off) (xa-obj-wasm-local-tee 7)
+    (xa-obj-wasm-local-get 1) (xa-obj-wasm-mem 40 0 src-off)
+    (xa-obj-wasm-i32-const 16777215) (xa-obj-wasm-op 113) (xa-obj-wasm-local-tee 7)
     (xa-obj-wasm-i32-const 7) (xa-obj-wasm-op 113) (xa-obj-wasm-local-tee 8)
     (xa-obj-wasm-i32-const 1) (xa-obj-wasm-op 70) (xa-obj-wasm-if 126)
       (xa-obj-wasm-local-get 0) (xa-obj-wasm-local-get 7) (xa-obj-wasm-i32-const 3) (xa-obj-wasm-op 118)
@@ -2282,7 +2284,8 @@
             (xa-obj-wasm-local-get 3) (xa-obj-wasm-local-get 7) (xa-obj-wasm-i32-const -8) (xa-obj-wasm-op 113)
             (xa-obj-wasm-op 106) (xa-obj-wasm-mem 40 2 0) (xa-obj-wasm-op 173) (xa-obj-wasm-i64-const 5) (xa-obj-wasm-op 132)
           (xa-obj-wasm-else)
-            (xa-obj-wasm-local-get 7) (xa-obj-wasm-op 172)
+            (xa-obj-wasm-local-get 7) (xa-obj-wasm-i32-const 8) (xa-obj-wasm-op 116)
+            (xa-obj-wasm-i32-const 8) (xa-obj-wasm-op 117) (xa-obj-wasm-op 172)
           (xa-obj-wasm-end)
         (xa-obj-wasm-end)
       (xa-obj-wasm-end)
@@ -2297,9 +2300,9 @@
                (xa-obj-wasm-block 64) (xa-obj-wasm-loop 64)
                (xa-obj-wasm-local-get 9) (xa-obj-wasm-op 69) (xa-obj-wasm-br-if 1)
                (xa-obj-wasm-local-get 6) (xa-obj-wasm-i64-const 6152) (xa-obj-wasm-mem 55 3 0)))
-         (a1 (xa-be-wasm-qs-unpack-field 4 16 (xa-be-wasm-qs-unpack-field 0 8 a0)))
+         (a1 (xa-be-wasm-qs-unpack-field 3 16 (xa-be-wasm-qs-unpack-field 0 8 a0)))
          (a2 (->> a1
-               (xa-obj-wasm-local-get 1) (xa-obj-wasm-i32-const 8) (xa-obj-wasm-op 106) (xa-obj-wasm-local-set 1)
+               (xa-obj-wasm-local-get 1) (xa-obj-wasm-i32-const 6) (xa-obj-wasm-op 106) (xa-obj-wasm-local-set 1)
                (xa-obj-wasm-local-get 6) (xa-obj-wasm-i32-const 24) (xa-obj-wasm-op 106) (xa-obj-wasm-local-set 6)
                (xa-obj-wasm-local-get 9) (xa-obj-wasm-i32-const 1) (xa-obj-wasm-op 107) (xa-obj-wasm-local-set 9)
                (xa-obj-wasm-br 0)

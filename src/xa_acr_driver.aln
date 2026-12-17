@@ -29,6 +29,39 @@
 ;; Return the manifest's declared handwritten ASM root entries: ((label param-types ret-types) ...).
 (def xa-acr-man-asm-roots (m) (nth 5 m))
 
+;; Decode compact type-code characters (i=i64, v=val, p=ptr) in s[i..e) backwards; fail-closed on unknown tags.
+(def- xa-acr-sig-types (s i e acc)
+  (if (fx<= e i)
+    acc
+    (let* ((j (fx- e 1))
+           (c (char-code-at s j))
+           (ty (case c
+                 (105 "i64")
+                 (118 "val")
+                 (112 "ptr")
+                 (else (error (cat "xa-acr-parse-sigs: unknown type code in " s))))))
+      (xa-acr-sig-types s i j (cons ty acc)))))
+
+;; Tail-recursively parse space-delimited "name:params:rets" signature tokens; fail-closed on malformed tokens.
+(def- xa-acr-parse-sigs-loop (s i n acc)
+  (cond
+    ((fx>= i n) (reverse acc))
+    ((fx= (char-code-at s i) 32) (xa-acr-parse-sigs-loop s (fx+ i 1) n acc))
+    (t (let* ((sp (string-find s " " i))
+              (end (if (fx< sp 0) n sp))
+              (c1 (string-find s ":" i))
+              (c2 (if (or (fx< c1 0) (fx>= c1 end)) -1 (string-find s ":" (fx+ c1 1)))))
+         (if (or (fx<= c1 i) (fx< c2 0) (fx>= c2 end))
+           (error (cat "xa-acr-parse-sigs: malformed token " (substring s i end)))
+           (let ((nm (substring s i c1))
+                 (ps (xa-acr-sig-types s (fx+ c1 1) c2 nil))
+                 (rs (xa-acr-sig-types s (fx+ c2 1) end nil)))
+             (xa-acr-parse-sigs-loop s end n (cons (list nm ps rs) acc))))))))
+
+;; Decode a compact space-delimited signature string ("name:ii:i ...") into manifest expected-sig triples.
+(def xa-acr-parse-sigs (s)
+  (xa-acr-parse-sigs-loop s 0 (len s) nil))
+
 ;; Return the manifest's forward x86-64 static .data IR list.
 (def xa-acr-man-extra-data-ir (m) (nth 6 m))
 
