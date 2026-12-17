@@ -243,4 +243,4 @@
           ((in-ptr c-ptr) (in-len i64) (limits-ptr c-ptr)
            (out-ptr c-ptr) (out-cap i64) (meta-ptr c-ptr)) -> i64 :on-error 0)
 (export-c "amm_wasm_last_error_len" amm-wasm-last-error-len () -> i64)
-(export-c "amm_wasm_last_error_copy" amm-wasm-last-error-copy ((dst-ptr c-ptr) (dst-cap i64)) -> i64 :on-error 0)
+(export-c "amm_wasm_last_error_copy" amm-wasm-last-error-copy ((dst-ptr c-ptr) (dst-cap i64)) -> i64 :on-error -8)
