@@ -561,33 +561,7 @@
             (and area? is-32? (fx= (fxand src-w 1) 0) (fx= (fxand src-h 1) 0))
             (and (not area?) is-32?)))))
 
-  ;; Accumulates 4 RGBA pixels from src[o..o+16) into (rb, ga) 16-bit SWAR lanes (shared across all 4 rows).
-  (def- box4x4-sum-row ((src &u8-vec) (o i64) (rb i64) (ga i64)) -> (values i64 i64)
-    (let* ((p0 (u8-vec-u32-at src o))
-           (p1 (u8-vec-u32-at src (fx+ o 4)))
-           (p2 (u8-vec-u32-at src (fx+ o 8)))
-           (p3 (u8-vec-u32-at src (fx+ o 12))))
-      (values (fx+ rb (fx+ (fx+ (fxand p0 16711935) (fxand p1 16711935))
-                           (fx+ (fxand p2 16711935) (fxand p3 16711935))))
-              (fx+ ga (fx+ (fx+ (fxand (fxshr p0 8) 16711935) (fxand (fxshr p1 8) 16711935))
-                           (fx+ (fxand (fxshr p2 8) 16711935) (fxand (fxshr p3 8) 16711935)))))))
-
-  ;; Exact 4x4 Area downscale row kernel for ch=4 using SWAR (zero hbuf, zero div).
-  (def- box4x4-row! ((src &u8-vec) (o0 i64) (o1 i64) (o2 i64) (o3 i64)
-                     (dst !u8-vec) (drow i64) (x i64) (dst-w i64)) -> !u8-vec
-    (if (fx>= x dst-w)
-      dst
-      (let ((sx (fxshl x 4)))
-        (bind ((rb0 i64) (ga0 i64)) (box4x4-sum-row src (fx+ o0 sx) 0 0)
-          (bind ((rb1 i64) (ga1 i64)) (box4x4-sum-row src (fx+ o1 sx) rb0 ga0)
-            (bind ((rb2 i64) (ga2 i64)) (box4x4-sum-row src (fx+ o2 sx) rb1 ga1)
-              (bind ((rb3 i64) (ga3 i64)) (box4x4-sum-row src (fx+ o3 sx) rb2 ga2)
-                (let* ((rbo (fxand (fxshr (fx+ rb3 524296) 4) 16711935))
-                       (gao (fxand (fxshl (fx+ ga3 524296) 4) 4278255360))
-                       ((d1 !u8-vec) (u8-vec-set-u32 dst (fx+ drow (fxshl x 2)) (fxor rbo gao))))
-                  (box4x4-row! src o0 o1 o2 o3 d1 drow (fx+ x 1) dst-w)))))))))
-
-  ;; Exact 4x4 Area downscale across output rows [y, y1) for ch=4.
+  ;; Exact 4x4 Area downscale across output rows [y, y1) for ch=4 using fused SIMD kernel flt=12 bpp=5.
   (def- box4x4-rows! ((src &u8-vec) (src-off i64) (src-stride i64) (sy0 i64)
                       (dst !u8-vec) (dst-off i64) (dst-stride i64)
                       (y0 i64) (y i64) (y1 i64) (dst-w i64)) -> !u8-vec
@@ -595,11 +569,8 @@
       dst
       (let* ((r0 (fx- (fxshl y 2) sy0))
              (o0 (mg/plane-row-offset src-off src-stride r0))
-             (o1 (fx+ o0 src-stride))
-             (o2 (fx+ o1 src-stride))
-             (o3 (fx+ o2 src-stride))
              (drow (mg/plane-row-offset dst-off dst-stride (fx- y y0)))
-             ((d1 !u8-vec) (box4x4-row! src o0 o1 o2 o3 dst drow 0 dst-w)))
+             ((d1 !u8-vec) (u8-vec-png-unfilter-row 12 5 dst drow src o0 src src-stride dst-w)))
         (box4x4-rows! src src-off src-stride sy0 d1 dst-off dst-stride y0 (fx+ y 1) y1 dst-w))))
 
   ;; Packs two SWAR 16-bit lane sums (rb, ga) into one RGBA u32 with +8 rounding and >>4 shift.
@@ -618,26 +589,6 @@
       (values (fx+ (fx+ r0 (fxshl r0 1)) r1) (fx+ (fx+ g0 (fxshl g0 1)) g1)
               (fx+ r1 (fx+ r2 (fxshl r2 1))) (fx+ g1 (fx+ g2 (fxshl g2 1))))))
 
-  ;; Exact 3:2 Bilinear 2-row fused SWAR kernel (reads 3 source rows, writes 2 output rows).
-  (def- bilin32-row-pair! ((src &u8-vec) (o0 i64) (o1 i64) (o2 i64)
-                           (dst !u8-vec) (d0 i64) (d1 i64) (j i64) (pairs i64)) -> !u8-vec
-    (if (fx>= j pairs)
-      dst
-      (let ((sx (fx* j 12))
-            (dx (fxshl j 3)))
-        (bind ((ra1 i64) (ga1 i64) (rb1 i64) (gb1 i64)) (bilin32-h3 src (fx+ o1 sx))
-          (bind ((ra0 i64) (ga0 i64) (rb0 i64) (gb0 i64)) (bilin32-h3 src (fx+ o0 sx))
-            (let ((q00 (bilin32-pack (fx+ (fx+ ra0 (fxshl ra0 1)) ra1) (fx+ (fx+ ga0 (fxshl ga0 1)) ga1)))
-                  (q01 (bilin32-pack (fx+ (fx+ rb0 (fxshl rb0 1)) rb1) (fx+ (fx+ gb0 (fxshl gb0 1)) gb1))))
-              (bind ((ra2 i64) (ga2 i64) (rb2 i64) (gb2 i64)) (bilin32-h3 src (fx+ o2 sx))
-                (let* ((q10 (bilin32-pack (fx+ ra1 (fx+ ra2 (fxshl ra2 1))) (fx+ ga1 (fx+ ga2 (fxshl ga2 1)))))
-                       (q11 (bilin32-pack (fx+ rb1 (fx+ rb2 (fxshl rb2 1))) (fx+ gb1 (fx+ gb2 (fxshl gb2 1)))))
-                       ((b0 !u8-vec) (u8-vec-set-u32 dst (fx+ d0 dx) q00))
-                       ((b1 !u8-vec) (u8-vec-set-u32 b0 (fx+ d0 (fx+ dx 4)) q01))
-                       ((b2 !u8-vec) (u8-vec-set-u32 b1 (fx+ d1 dx) q10))
-                       ((b3 !u8-vec) (u8-vec-set-u32 b2 (fx+ d1 (fx+ dx 4)) q11)))
-                  (bilin32-row-pair! src o0 o1 o2 b3 d0 d1 (fx+ j 1) pairs)))))))))
-
   ;; Exact 3:2 Bilinear 1-row SWAR kernel for an odd boundary row (w0*row0 + w1*row1, w0/w1 in {1,3}).
   (def- bilin32-row-one! ((src &u8-vec) (o0 i64) (o1 i64) (w0 i64) (w1 i64)
                           (dst !u8-vec) (d0 i64) (j i64) (pairs i64)) -> !u8-vec
@@ -653,19 +604,19 @@
                    ((b1 !u8-vec) (u8-vec-set-u32 b0 (fx+ d0 (fx+ dx 4)) q1)))
               (bilin32-row-one! src o0 o1 w0 w1 b1 d0 (fx+ j 1) pairs)))))))
 
-  ;; Exact 3:2 Bilinear downscale across output rows [y, y1) for ch=4 (handles any even/odd band).
+  ;; Exact 3:2 Bilinear downscale across output rows [y, y1) for ch=4 (fused SIMD flt=12 bpp=6 when strides <= 16 MiB).
   (def- bilin32-rows! ((src &u8-vec) (src-off i64) (src-stride i64) (sy0 i64)
                        (dst !u8-vec) (dst-off i64) (dst-stride i64)
                        (y0 i64) (y i64) (y1 i64) (pairs i64)) -> !u8-vec
     (cond
       ((fx>= y y1) dst)
-      ((and (fx= (fxand y 1) 0) (fx< (fx+ y 1) y1))
+      ((and (fx= (fxand y 1) 0) (fx< (fx+ y 1) y1)
+            (fx<= src-stride 16777215) (fx<= dst-stride 16777215))
        (let* ((r0 (fx- (fx* (fxshr y 1) 3) sy0))
               (o0 (mg/plane-row-offset src-off src-stride r0))
-              (o1 (fx+ o0 src-stride))
-              (o2 (fx+ o1 src-stride))
               (d0 (mg/plane-row-offset dst-off dst-stride (fx- y y0)))
-              ((d1 !u8-vec) (bilin32-row-pair! src o0 o1 o2 dst d0 (fx+ d0 dst-stride) 0 pairs)))
+              (strides (fxor src-stride (fxshl dst-stride 24)))
+              ((d1 !u8-vec) (u8-vec-png-unfilter-row 12 6 dst d0 src o0 src strides pairs)))
          (bilin32-rows! src src-off src-stride sy0 d1 dst-off dst-stride y0 (fx+ y 2) y1 pairs)))
       (t
        (let* ((odd? (fx= (fxand y 1) 1))

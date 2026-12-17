@@ -78,11 +78,11 @@
 ;; Emit 8-pixel IJG YCbCr->RGB24/RGBA32 AVX2 body (ymm0=Y, ymm1=Cb, ymm2=Cr, r9=bpp, rsi=dp; advances rsi).
 (def- xa-r5x-ijg-ycc-body (acc lbl-a lbl-d)
   (let* ((a0 (xa-r5x-vex (xa-r5x-vex acc 1 0 1 1 250 1 8 -1) 1 0 1 2 250 2 8 -1))
-         (a1 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a0 2 0 1 2 64 3 10 -1) 1 0 1 3 254 3 9 -1) 1 0 1 3 114 4 3 16) 1 0 1 3 254 3 0 -1))
-         (a2 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a1 2 0 1 1 64 4 11 -1) 2 0 1 2 64 5 12 -1) 1 0 1 4 254 4 5 -1) 1 0 1 4 254 4 9 -1) 1 0 1 4 114 4 4 16) 1 0 1 4 254 4 0 -1))
-         (a3 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a2 2 0 1 1 64 5 13 -1) 1 0 1 5 254 5 9 -1) 1 0 1 5 114 4 5 16) 1 0 1 5 254 5 0 -1))
-         (a4 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a3 1 0 1 6 239 6 6 -1) 2 0 1 3 61 3 6 -1) 2 0 1 3 57 3 14 -1) 2 0 1 4 61 4 6 -1) 2 0 1 4 57 4 14 -1) 2 0 1 5 61 5 6 -1) 2 0 1 5 57 5 14 -1))
-         (a5 (xa-asm (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a4 1 0 1 4 114 6 4 8) 1 0 1 5 114 6 5 16) 1 0 1 3 235 3 4 -1) 1 0 1 3 235 3 5 -1) (cmp-ri 9 4) (jcc "e" lbl-a)))
+         (a1 (xa-r5x-vexs a0 "2 0 1 2 64 3 10 -1;1 0 1 3 254 3 9 -1;1 0 1 3 114 4 3 16;1 0 1 3 254 3 0 -1"))
+         (a2 (xa-r5x-vexs a1 "2 0 1 1 64 4 11 -1;2 0 1 2 64 5 12 -1;1 0 1 4 254 4 5 -1;1 0 1 4 254 4 9 -1;1 0 1 4 114 4 4 16;1 0 1 4 254 4 0 -1"))
+         (a3 (xa-r5x-vexs a2 "2 0 1 1 64 5 13 -1;1 0 1 5 254 5 9 -1;1 0 1 5 114 4 5 16;1 0 1 5 254 5 0 -1"))
+         (a4 (xa-r5x-vexs a3 "1 0 1 6 239 6 6 -1;2 0 1 3 61 3 6 -1;2 0 1 3 57 3 14 -1;2 0 1 4 61 4 6 -1;2 0 1 4 57 4 14 -1;2 0 1 5 61 5 6 -1;2 0 1 5 57 5 14 -1"))
+         (a5 (xa-asm (xa-r5x-vexs a4 "1 0 1 4 114 6 4 8;1 0 1 5 114 6 5 16;1 0 1 3 235 3 4 -1;1 0 1 3 235 3 5 -1") (cmp-ri 9 4) (jcc "e" lbl-a)))
          (a6 (xa-r5x-vmem (xa-r5x-vex (xa-r5x-vmem (xa-r5x-vex a5 2 0 1 3 0 3 15 -1) 1 0 2 127 3 6 0) 3 0 1 0 57 3 4 1) 1 0 2 127 4 6 12))
          (a7 (xa-asm a6 (add-ri 6 24) (jmp lbl-d) (label lbl-a)))
          (a8 (xa-r5x-vex a7 1 0 1 3 235 3 15 -1)))
@@ -92,11 +92,9 @@
 ;; Uses 4 loads + vpslldq/vpalignr to derive s_cur from s_prev/s_next (0 mid loads!), only xmm3..xmm7 scratch.
 (def- xa-r5x-up420-16 (acc dst b0 b1)
   (let* ((a0 (xa-r5x-vmem (xa-r5x-vmem acc 2 0 1 48 3 b0 -1) 2 0 1 48 6 b1 -1))
-         (a1 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a0 1 0 0 3 253 7 3 -1) 1 0 0 7 253 7 3 -1) 1 0 0 7 253 3 6 -1))
+         (a1 (xa-r5x-vexs a0 "1 0 0 3 253 7 3 -1;1 0 0 7 253 7 3 -1;1 0 0 7 253 3 6 -1"))
          (a4 (xa-r5x-vmem (xa-r5x-vmem a1 2 0 1 48 5 b0 1) 2 0 1 48 6 b1 1))
-         (a5 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a4
-               1 0 0 5 253 7 5 -1) 1 0 0 7 253 7 5 -1) 1 0 0 7 253 5 6 -1)
-               1 0 0 4 115 7 3 12) 3 0 0 5 15 4 4 14))
+         (a5 (xa-r5x-vexs a4 "1 0 0 5 253 7 5 -1;1 0 0 7 253 7 5 -1;1 0 0 7 253 5 6 -1;1 0 0 4 115 7 3 12;3 0 0 5 15 4 4 14"))
          (a6 (xa-r5x-vex (xa-r5x-vex a5 1 0 0 4 253 6 4 -1) 1 0 0 6 253 6 4 -1))
          (a7 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vmem (xa-r5x-vex a6 1 0 0 6 253 7 3 -1)
                1 0 2 111 4 4 0) 1 0 0 7 253 7 4 -1) 1 0 0 7 113 2 7 4))
@@ -112,27 +110,24 @@
   (let* (;; dCb = Cb - 128, dCr = Cr - 128 (16x i16).
          (a0 (xa-r5x-vex (xa-r5x-vex acc 1 0 1 1 249 1 8 -1) 1 0 1 2 249 2 8 -1))
          ;; R (16x i16) = Y + dCr + vpmulhrsw(dCr, 13173) -> ymm3.
-         (a1 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a0 2 0 1 2 11 3 10 -1) 1 0 1 3 253 3 2 -1) 1 0 1 3 253 3 0 -1))
+         (a1 (xa-r5x-vexs a0 "2 0 1 2 11 3 10 -1;1 0 1 3 253 3 2 -1;1 0 1 3 253 3 0 -1"))
          ;; B (16x i16) = Y + dCb + vpmulhrsw(dCb, 25297) -> ymm5.
-         (a2 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a1 2 0 1 1 11 5 11 -1) 1 0 1 5 253 5 1 -1) 1 0 1 5 253 5 0 -1))
+         (a2 (xa-r5x-vexs a1 "2 0 1 1 11 5 11 -1;1 0 1 5 253 5 1 -1;1 0 1 5 253 5 0 -1"))
          ;; G (16x i16): interleave (dCb,dCr) lo/hi -> vpmaddwd(-11277,-23401) + 16384 >> 15 -> vpackssdw -> + Y -> ymm4!
-         (a3 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a2
-               1 0 1 1 97 6 2 -1) 1 0 1 1 105 7 2 -1) 1 0 1 6 245 6 12 -1) 1 0 1 7 245 7 12 -1))
-         (a4 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a3
-               1 0 1 6 254 6 9 -1) 1 0 1 7 254 7 9 -1) 1 0 1 6 114 4 6 15) 1 0 1 7 114 4 7 15)
-               1 0 1 6 107 4 7 -1) 1 0 1 4 253 4 0 -1))
+         (a3 (xa-r5x-vexs a2 "1 0 1 1 97 6 2 -1;1 0 1 1 105 7 2 -1;1 0 1 6 245 6 12 -1;1 0 1 7 245 7 12 -1"))
+         (a4 (xa-r5x-vexs a3 "1 0 1 6 254 6 9 -1;1 0 1 7 254 7 9 -1;1 0 1 6 114 4 6 15;1 0 1 7 114 4 7 15;1 0 1 6 107 4 7 -1;1 0 1 4 253 4 0 -1"))
          ;; Pack R/G -> ymm3 ([R0..7,G0..7 | R8..15,G8..15]), B -> ymm5 ([B0..7,B0..7 | B8..15,B8..15]) with auto [0,255] clamp!
          (a5 (xa-r5x-vex (xa-r5x-vex a4 1 0 1 3 103 3 4 -1) 1 0 1 5 103 5 5 -1))
          ;; 256-bit vpshufb RGB24 interleave: ymm6=[bytes 0..15 | bytes 24..39], ymm3=[bytes 16..23 | bytes 40..47]!
-         (a6 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a5 2 0 1 3 0 6 13 -1) 2 0 1 5 0 7 14 -1) 1 0 1 6 235 6 7 -1))
-         (a7 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-asm a6 (vmovdqu-ym 4 4 64) (vmovdqu-ym 7 4 96)) 2 0 1 3 0 3 4 -1) 2 0 1 5 0 5 7 -1) 1 0 1 3 235 3 5 -1))
+         (a6 (xa-r5x-vexs a5 "2 0 1 3 0 6 13 -1;2 0 1 5 0 7 14 -1;1 0 1 6 235 6 7 -1"))
+         (a7 (xa-r5x-vexs (xa-asm a6 (vmovdqu-ym 4 4 64) (vmovdqu-ym 7 4 96)) "2 0 1 3 0 3 4 -1;2 0 1 5 0 5 7 -1;1 0 1 3 235 3 5 -1"))
          (a8 (xa-r5x-vmem (xa-r5x-vex (xa-r5x-vmem (xa-r5x-vex (xa-r5x-vmem (xa-r5x-vmem a7 1 0 2 127 6 6 0) 1 0 1 214 3 6 16) 3 0 1 0 57 6 4 1) 1 0 2 127 4 6 24) 3 0 1 0 57 3 7 1) 1 0 1 214 7 6 40)))
     (xa-asm a8 (add-ri 6 48))))
 
 ;; Emit 4-pair fancy h2v2 (9:3:3:1) chroma upsample from [b0-1] and [b1-1] into 8x i32 in `ymm dst`.
 (def- xa-r5x-up420-8 (acc dst b0 b1)
   (let* ((a0 (xa-r5x-vmem (xa-r5x-vmem acc 2 0 1 48 3 b0 -1) 2 0 1 48 4 b1 -1))
-         (a1 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a0 1 0 0 3 253 5 3 -1) 1 0 0 5 253 5 3 -1) 1 0 0 5 253 3 4 -1) 1 0 0 4 115 3 3 2) 1 0 0 5 115 3 3 4) 1 0 0 4 253 6 4 -1) 1 0 0 6 253 6 4 -1))
+         (a1 (xa-r5x-vexs a0 "1 0 0 3 253 5 3 -1;1 0 0 5 253 5 3 -1;1 0 0 5 253 3 4 -1;1 0 0 4 115 3 3 2;1 0 0 5 115 3 3 4;1 0 0 4 253 6 4 -1;1 0 0 6 253 6 4 -1"))
          (a2 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vmem (xa-r5x-vex a1 1 0 0 6 253 7 3 -1) 1 0 2 111 4 4 0) 1 0 0 7 253 7 4 -1) 1 0 0 7 113 2 7 4))
          (a3 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vmem (xa-r5x-vex a2 1 0 0 6 253 6 5 -1) 1 0 2 111 4 4 16) 1 0 0 6 253 6 4 -1) 1 0 0 6 113 2 6 4)))
     (xa-r5x-vex (xa-r5x-vex a3 1 0 0 7 97 7 6 -1) 2 0 1 0 51 dst 7 -1)))
@@ -141,20 +136,18 @@
 (def- xa-r5x-up420-uv16 (acc)
   (let* ((a0 (xa-r5x-vex (xa-r5x-vmem (xa-r5x-vmem acc 2 0 1 48 3 1 -1) 2 0 1 48 6 12 -1) 3 0 1 3 56 3 6 1))
          (a1 (xa-r5x-vex (xa-r5x-vmem (xa-r5x-vmem a0 2 0 1 48 4 10 -1) 2 0 1 48 6 13 -1) 3 0 1 4 56 4 6 1))
-         (a2 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a1 1 0 1 3 253 7 3 -1) 1 0 1 7 253 7 3 -1) 1 0 1 7 253 3 4 -1))
+         (a2 (xa-r5x-vexs a1 "1 0 1 3 253 7 3 -1;1 0 1 7 253 7 3 -1;1 0 1 7 253 3 4 -1"))
          (a3 (xa-r5x-vex (xa-r5x-vmem (xa-r5x-vmem a2 2 0 1 48 5 1 1) 2 0 1 48 6 12 1) 3 0 1 5 56 5 6 1))
          (a4 (xa-r5x-vex (xa-r5x-vmem (xa-r5x-vmem a3 2 0 1 48 4 10 1) 2 0 1 48 6 13 1) 3 0 1 4 56 4 6 1))
-         (a5 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a4 1 0 1 5 253 7 5 -1) 1 0 1 7 253 7 5 -1) 1 0 1 7 253 5 4 -1) 1 0 1 4 115 7 3 12) 3 0 1 5 15 4 4 14))
+         (a5 (xa-r5x-vexs a4 "1 0 1 5 253 7 5 -1;1 0 1 7 253 7 5 -1;1 0 1 7 253 5 4 -1;1 0 1 4 115 7 3 12;3 0 1 5 15 4 4 14"))
          (a6 (xa-asm (xa-r5x-vex (xa-r5x-vex a5 1 0 1 4 253 6 4 -1) 1 0 1 6 253 6 4 -1) (vmovdqu-ym 4 4 0)))
-         (a7 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a6 1 0 1 6 253 7 3 -1) 1 0 1 7 253 7 4 -1) 1 0 1 7 113 2 7 4))
-         (a8 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a7 1 0 1 6 253 6 5 -1) 1 0 1 6 253 6 4 -1) 1 0 1 6 113 2 6 4)))
-    (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a8 1 0 1 7 97 3 6 -1) 1 0 1 7 105 4 6 -1) 3 0 1 3 70 1 4 32) 3 0 1 3 70 2 4 49)))
+         (a7 (xa-r5x-vexs a6 "1 0 1 6 253 7 3 -1;1 0 1 7 253 7 4 -1;1 0 1 7 113 2 7 4"))
+         (a8 (xa-r5x-vexs a7 "1 0 1 6 253 6 5 -1;1 0 1 6 253 6 4 -1;1 0 1 6 113 2 6 4")))
+    (xa-r5x-vexs a8 "1 0 1 7 97 3 6 -1;1 0 1 7 105 4 6 -1;3 0 1 3 70 1 4 32;3 0 1 3 70 2 4 49")))
 
 ;; Pack 16x i16 (ymm3=R, ymm4=G, ymm5=B, ymm14=255) into 64B RGBA32 and store at [rsi].
 (def xa-r5x-rgba16-st (acc)
-  (xa-asm (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex acc
-    1 0 1 3 103 3 5 -1) 1 0 1 4 103 4 14 -1) 1 0 1 3 96 6 4 -1) 1 0 1 3 104 7 4 -1)
-    1 0 1 6 97 1 7 -1) 1 0 1 6 105 2 7 -1) 3 0 1 1 70 3 2 32) 3 0 1 1 70 4 2 49)
+  (xa-asm (xa-r5x-vexs acc "1 0 1 3 103 3 5 -1;1 0 1 4 103 4 14 -1;1 0 1 3 96 6 4 -1;1 0 1 3 104 7 4 -1;1 0 1 6 97 1 7 -1;1 0 1 6 105 2 7 -1;3 0 1 1 70 3 2 32;3 0 1 1 70 4 2 49")
     (vmovdqu-my 6 0 3) (vmovdqu-my 6 32 4)))
 
 ;; Emit flt 10 bpp=5 (Fused 1-pass 16-pixel 16-bit AVX2 vpmulhuw VP8 Fancy 4:2:0 Upsampling + exact libwebp VP8YuvToRgb_C -> RGBA8!).
@@ -185,22 +178,18 @@
                 (label "Lr5c_vf_lp")))
          ;; Simultaneous 256-bit U|V fancy upsample (1 pass!) or 2x nearest (dmode==3), then 16px YUV->RGBA8!
          (vf2b (xa-asm (xa-r5x-up420-uv16 vf2) (jmp "Lr5c_vf_cv") (label "Lr5c_vf_nr")))
-         (vf2n (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vmem
-                 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vmem vf2b 2 0 1 48 3 1 0) 1 0 0 3 105 4 3 -1) 1 0 0 3 97 3 3 -1) 3 0 1 3 56 1 4 1)
-                 2 0 1 48 3 12 0) 1 0 0 3 105 4 3 -1) 1 0 0 3 97 3 3 -1) 3 0 1 3 56 2 4 1))
+         (vf2n (xa-r5x-vexs (xa-r5x-vmem
+                 (xa-r5x-vexs (xa-r5x-vmem vf2b 2 0 1 48 3 1 0) "1 0 0 3 105 4 3 -1;1 0 0 3 97 3 3 -1;3 0 1 3 56 1 4 1")
+                 2 0 1 48 3 12 0) "1 0 0 3 105 4 3 -1;1 0 0 3 97 3 3 -1;3 0 1 3 56 2 4 1"))
          (vf3 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
                 (xa-r5x-vmem (xa-asm vf2n (label "Lr5c_vf_cv")) 2 1 1 48 0 2 0)
                 1 0 1 0 113 6 0 8) 1 0 1 1 113 6 1 8) 1 0 1 2 113 6 2 8))
          ;; y0 = vpmulhuw(Y<<8, 19077) -> ymm0; vr = vpmulhuw(V<<8, 26149) -> ymm3; R = ((y0 - 14234 + vr) >> 6) -> ymm3.
-         (vf4 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex vf3
-                1 0 1 0 228 0 8 -1) 1 0 1 2 228 3 9 -1) 1 0 1 0 253 4 10 -1) 1 0 1 3 253 3 4 -1) 1 0 1 3 113 4 3 6))
+         (vf4 (xa-r5x-vexs vf3 "1 0 1 0 228 0 8 -1;1 0 1 2 228 3 9 -1;1 0 1 0 253 4 10 -1;1 0 1 3 253 3 4 -1;1 0 1 3 113 4 3 6"))
          ;; G = ((y0 + 8708 - vpmulhuw(U<<8, 6419) - vpmulhuw(V<<8, 13320)) >> 6) -> ymm4.
-         (vf5 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex vf4
-                1 0 1 1 228 4 11 -1) 1 0 1 2 228 5 12 -1) 1 0 1 0 253 6 13 -1)
-                1 0 1 6 249 6 4 -1) 1 0 1 6 249 4 5 -1) 1 0 1 4 113 4 4 6))
+         (vf5 (xa-r5x-vexs vf4 "1 0 1 1 228 4 11 -1;1 0 1 2 228 5 12 -1;1 0 1 0 253 6 13 -1;1 0 1 6 249 6 4 -1;1 0 1 6 249 4 5 -1;1 0 1 4 113 4 4 6"))
          ;; B = (vpaddsw(y0, vpmulhuw(U<<8, ymm15=33050) - 17685) >> 6) -> ymm5 (only 1 stack load!).
-         (vf6 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-asm vf5 (vmovdqu-ym 7 4 64))
-                1 0 1 1 228 5 15 -1) 1 0 1 5 249 5 7 -1) 1 0 1 0 237 5 5 -1) 1 0 1 5 113 4 5 6))
+         (vf6 (xa-r5x-vexs (xa-asm vf5 (vmovdqu-ym 7 4 64)) "1 0 1 1 228 5 15 -1;1 0 1 5 249 5 7 -1;1 0 1 0 237 5 5 -1;1 0 1 5 113 4 5 6"))
          ;; 256-bit AVX2 pack+interleave+2x32B store -> 64B in 10 ops!
          (vf7 (xa-r5x-rgba16-st vf6)))
     (xa-asm vf7
@@ -233,33 +222,24 @@
          (v3 (xa-r5x-vmem (xa-r5x-vmem (xa-r5x-vmem v2 2 1 1 49 0 2 0) 2 1 1 49 1 1 0) 2 1 1 49 2 10 0))
          ;; ymm0 = (19077*Y)>>8; ymm3=R, ymm4=G, ymm5=B.
          (v4 (xa-r5x-vex (xa-r5x-vex v3 2 0 1 0 64 0 8 -1) 1 0 1 0 114 2 0 8))
-         (v5 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex v4
-               2 0 1 2 64 3 9 -1) 1 0 1 3 114 2 3 8) 1 0 1 3 254 3 0 -1)
-               1 0 1 3 254 3 10 -1) 1 0 1 3 114 4 3 6))
-         (v6 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex v5
-               2 0 1 1 64 4 11 -1) 1 0 1 4 114 2 4 8) 2 0 1 2 64 5 12 -1) 1 0 1 5 114 2 5 8)
-               1 0 1 0 250 4 4 -1) 1 0 1 4 250 4 5 -1) 1 0 1 4 254 4 13 -1) 1 0 1 4 114 4 4 6))
-         (v7 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex v6
-               2 0 1 1 64 5 14 -1) 1 0 1 5 114 2 5 8) 1 0 1 5 254 5 0 -1)
-               1 0 1 5 254 5 15 -1) 1 0 1 5 114 4 5 6))
-         (v8 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-asm (xa-r5x-vex v7
-               1 0 1 6 239 6 6 -1) (vmovdqu-ym 7 4 0))
-               2 0 1 3 61 3 6 -1) 2 0 1 3 57 3 7 -1) 2 0 1 4 61 4 6 -1) 2 0 1 4 57 4 7 -1)
-               2 0 1 5 61 5 6 -1) 2 0 1 5 57 5 7 -1))
-         (v9 (xa-r5x-vex (xa-asm (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex v8
-               1 0 1 4 114 6 4 8) 1 0 1 5 114 6 5 16) 1 0 1 3 235 3 4 -1) 1 0 1 3 235 3 5 -1)
+         (v5 (xa-r5x-vexs v4 "2 0 1 2 64 3 9 -1;1 0 1 3 114 2 3 8;1 0 1 3 254 3 0 -1;1 0 1 3 254 3 10 -1;1 0 1 3 114 4 3 6"))
+         (v6 (xa-r5x-vexs v5 "2 0 1 1 64 4 11 -1;1 0 1 4 114 2 4 8;2 0 1 2 64 5 12 -1;1 0 1 5 114 2 5 8;1 0 1 0 250 4 4 -1;1 0 1 4 250 4 5 -1;1 0 1 4 254 4 13 -1;1 0 1 4 114 4 4 6"))
+         (v7 (xa-r5x-vexs v6 "2 0 1 1 64 5 14 -1;1 0 1 5 114 2 5 8;1 0 1 5 254 5 0 -1;1 0 1 5 254 5 15 -1;1 0 1 5 114 4 5 6"))
+         (v8 (xa-r5x-vexs (xa-asm (xa-r5x-vex v7
+               1 0 1 6 239 6 6 -1) (vmovdqu-ym 7 4 0)) "2 0 1 3 61 3 6 -1;2 0 1 3 57 3 7 -1;2 0 1 4 61 4 6 -1;2 0 1 4 57 4 7 -1;2 0 1 5 61 5 6 -1;2 0 1 5 57 5 7 -1"))
+         (v9 (xa-r5x-vex (xa-asm (xa-r5x-vexs v8 "1 0 1 4 114 6 4 8;1 0 1 5 114 6 5 16;1 0 1 3 235 3 4 -1;1 0 1 3 235 3 5 -1")
                (vmovdqu-ym 7 4 32)) 1 0 1 3 235 3 7 -1))
          (v10 (xa-asm v9 (vmovdqu-my 6 0 3) (add-ri 2 8) (add-ri 1 8) (add-ri 10 8) (add-ri 6 32)
                 (sub-ri 11 8) (jcc "ne" "Lr5c_vp8_lp")
                 (mov-rm 0 4 64) (add-ri 4 72) (vzeroupper) (jmp 29)))
-         (vf7 (xa-r5x-nv12-onto (xa-r5x-vp8-fancy-onto v10)))
-         ;; --- flt 9 (bpp 3/4) & flt 10 (bpp 3/4/5/11/12/13/14/15): IJG YCbCr, VP8 Fancy & NV12/NV21->RGBA32 ---
+         (vf7 (xa-r5x-vp8-fancy-onto v10))
+         ;; --- flt 9 (bpp 3/4) & flt 10 (bpp 3/4/5/11/12/14/15): IJG YCbCr & VP8 Fancy -> RGB24/RGBA32 ---
          (c0 (xa-asm vf7 (label "Lr5c_ycc")
                ;; Defense-in-depth: require AVX2 (mode == 2 in low 4 bits of r11) and valid bpp before touching YMM.
                (mov-rr 0 11) (and-ri 0 15) (cmp-ri 0 2) (jcc "ne" 28)
                (cmp-ri 7 9) (jcc "ne" "Lr5c_ycc_chk")
                (cmp-ri 9 5) (jcc "e" "Lr5c_vp8_yuv")
-               (label "Lr5c_ycc_chk") (cmp-ri 9 13) (jcc "e" "Lr5c_nv12")
+               (label "Lr5c_ycc_chk")
                (cmp-ri 9 5) (jcc "e" "Lr5c_vp8_fancy") (cmp-ri 9 14) (jcc "e" "Lr5c_vp8_fancy") (cmp-ri 9 15) (jcc "e" "Lr5c_vp8_fancy")
                (cmp-ri 9 3) (jcc "e" "Lr5c_ycc_ok") (cmp-ri 9 4) (jcc "e" "Lr5c_ycc_ok") (cmp-ri 9 11) (jcc "e" "Lr5c_ycc_ok") (cmp-ri 9 12) (jcc "ne" 28)
                (label "Lr5c_ycc_ok")
@@ -372,28 +352,18 @@
 ;; Emit 8-pixel RGB24 -> (Y in [ydst], Cb in ymm6, Cr in ymm7) using 4x 16-bit AVX2 vpmaddwd (masks at [rsp+mbase..mbase+95]).
 (def- xa-r5x-rgb8-to-ycc (acc src ydst mbase)
   (let* ((a0 (xa-r5x-vmem (xa-r5x-vmem acc 1 0 2 111 0 src 0) 1 0 2 126 1 src 16))
-         (a1 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vmem (xa-r5x-vex (xa-r5x-vmem a0
-               1 0 2 111 2 4 mbase) 2 0 0 0 0 3 2 -1) 1 0 2 111 2 4 (+ mbase 16)) 2 0 0 1 0 4 2 -1)
-               1 0 0 3 235 3 4 -1) 2 0 0 0 48 3 3 -1))
-         (a2 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vmem (xa-r5x-vex (xa-r5x-vmem a1
-               1 0 2 111 2 4 (+ mbase 32)) 2 0 0 0 0 4 2 -1) 1 0 2 111 2 4 (+ mbase 48)) 2 0 0 1 0 5 2 -1)
-               1 0 0 4 235 4 5 -1) 2 0 0 0 48 4 4 -1))
-         (a3 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vmem (xa-r5x-vex (xa-r5x-vmem a2
-               1 0 2 111 2 4 (+ mbase 64)) 2 0 0 0 0 5 2 -1) 1 0 2 111 2 4 (+ mbase 80)) 2 0 0 1 0 6 2 -1)
-               1 0 0 5 235 5 6 -1) 2 0 0 0 48 5 5 -1))
+         (a1 (xa-r5x-vexs (xa-r5x-vmem (xa-r5x-vex (xa-r5x-vmem a0
+               1 0 2 111 2 4 mbase) 2 0 0 0 0 3 2 -1) 1 0 2 111 2 4 (+ mbase 16)) "2 0 0 1 0 4 2 -1;1 0 0 3 235 3 4 -1;2 0 0 0 48 3 3 -1"))
+         (a2 (xa-r5x-vexs (xa-r5x-vmem (xa-r5x-vex (xa-r5x-vmem a1
+               1 0 2 111 2 4 (+ mbase 32)) 2 0 0 0 0 4 2 -1) 1 0 2 111 2 4 (+ mbase 48)) "2 0 0 1 0 5 2 -1;1 0 0 4 235 4 5 -1;2 0 0 0 48 4 4 -1"))
+         (a3 (xa-r5x-vexs (xa-r5x-vmem (xa-r5x-vex (xa-r5x-vmem a2
+               1 0 2 111 2 4 (+ mbase 64)) 2 0 0 0 0 5 2 -1) 1 0 2 111 2 4 (+ mbase 80)) "2 0 0 1 0 6 2 -1;1 0 0 5 235 5 6 -1;2 0 0 0 48 5 5 -1"))
          ;; Use ymm6 (not ymm15) for BG pair so ymm15 stays 100% live across rgb8-to-ycc (zero Cb0/Cr0 stack spills!).
          (ap (xa-r5x-vpair8 (xa-r5x-vpair8 (xa-r5x-vpair8 a3 14 3 4 0) 6 5 4 0) 2 4 5 0))
-         (a4 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex ap
-               1 0 1 14 245 0 8 -1) 1 0 1 6 245 1 9 -1)
-               1 0 1 0 254 0 1 -1) 1 0 1 0 254 0 12 -1) 1 0 1 0 114 2 0 16))
-         (a5 (xa-r5x-vmem (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a4
-               2 0 1 0 43 0 0 -1) 3 1 1 0 0 0 0 216) 1 0 0 0 103 0 0 -1) 1 0 1 214 0 ydst 0))
-         (a6 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a5
-               1 0 1 14 245 6 10 -1) 2 0 1 0 51 1 5 -1) 1 0 1 1 114 6 1 15)
-               1 0 1 6 254 6 1 -1) 1 0 1 6 254 6 13 -1) 1 0 1 6 114 2 6 16))
-         (a7 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a6
-               1 0 1 2 245 7 11 -1) 2 0 1 0 51 1 3 -1) 1 0 1 1 114 6 1 15)
-               1 0 1 7 254 7 1 -1) 1 0 1 7 254 7 13 -1) 1 0 1 7 114 2 7 16)))
+         (a4 (xa-r5x-vexs ap "1 0 1 14 245 0 8 -1;1 0 1 6 245 1 9 -1;1 0 1 0 254 0 1 -1;1 0 1 0 254 0 12 -1;1 0 1 0 114 2 0 16"))
+         (a5 (xa-r5x-vmem (xa-r5x-vexs a4 "2 0 1 0 43 0 0 -1;3 1 1 0 0 0 0 216;1 0 0 0 103 0 0 -1") 1 0 1 214 0 ydst 0))
+         (a6 (xa-r5x-vexs a5 "1 0 1 14 245 6 10 -1;2 0 1 0 51 1 5 -1;1 0 1 1 114 6 1 15;1 0 1 6 254 6 1 -1;1 0 1 6 254 6 13 -1;1 0 1 6 114 2 6 16"))
+         (a7 (xa-r5x-vexs a6 "1 0 1 2 245 7 11 -1;2 0 1 0 51 1 3 -1;1 0 1 1 114 6 1 15;1 0 1 7 254 7 1 -1;1 0 1 7 254 7 13 -1;1 0 1 7 114 2 7 16")))
     a7))
 
 ;; Emit fused AVX2 flt 11 (RGB24 pair -> Y0, Y1, h2v2 Cb, h2v2 Cr with IJG +1/+2 bias).
@@ -440,15 +410,10 @@
          (a4 (xa-asm (xa-r5x-rgb8-to-ycc a3 2 6 0) (vmovdqu-my 4 112 6) (vmovdqu-my 4 144 7)))
          (a5 (xa-asm (xa-r5x-rgb8-to-ycc a4 1 10 0) (vmovdqu-ym 0 4 112) (vmovdqu-ym 1 4 144)))
          ;; Horizontal 2x2 sum + [1,2,1,2] bias >> 2 -> 4 bytes Cb to [r12], 4 bytes Cr to [r13].
-         (a6 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a5
-               1 0 1 0 254 0 6 -1) 1 0 1 1 254 1 7 -1)
-               2 0 1 0 2 0 0 -1) 2 0 1 1 2 1 1 -1) 3 1 1 0 0 0 0 216) 3 1 1 0 0 1 1 216))
-         (a7 (xa-r5x-vmem (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vmem a6
-               1 0 2 111 2 4 96) 1 0 0 0 254 0 2 -1) 1 0 0 0 114 2 0 2)
-               2 0 0 0 43 0 0 -1) 1 0 0 0 103 0 0 -1) 1 0 1 126 0 12 0))
-         (a8 (xa-r5x-vmem (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a7
-               1 0 0 1 254 1 2 -1) 1 0 0 1 114 2 1 2)
-               2 0 0 1 43 1 1 -1) 1 0 0 1 103 1 1 -1) 1 0 1 126 1 13 0)))
+         (a6 (xa-r5x-vexs a5 "1 0 1 0 254 0 6 -1;1 0 1 1 254 1 7 -1;2 0 1 0 2 0 0 -1;2 0 1 1 2 1 1 -1;3 1 1 0 0 0 0 216;3 1 1 0 0 1 1 216"))
+         (a7 (xa-r5x-vmem (xa-r5x-vexs (xa-r5x-vmem a6
+               1 0 2 111 2 4 96) "1 0 0 0 254 0 2 -1;1 0 0 0 114 2 0 2;2 0 0 0 43 0 0 -1;1 0 0 0 103 0 0 -1") 1 0 1 126 0 12 0))
+         (a8 (xa-r5x-vmem (xa-r5x-vexs a7 "1 0 0 1 254 1 2 -1;1 0 0 1 114 2 1 2;2 0 0 1 43 1 1 -1;1 0 0 1 103 1 1 -1") 1 0 1 126 1 13 0)))
     (xa-asm a8 (add-ri 2 24) (add-ri 1 24) (add-ri 6 8) (add-ri 10 8) (add-ri 12 4) (add-ri 13 4)
       (sub-ri 11 8) (jcc "ne" "Lr5c_rgb420_lp")
       (mov-rr 0 14) (vzeroupper) (add-ri 4 216) (pop 14) (pop 13) (pop 12) (pop 3) (jmp 29))))
@@ -460,6 +425,29 @@
          (b2 (+ (* w 128) (* (- 15 vvvv) 8) (* l 4) 1))
          (m (xa-md-modrm reg rm)))
     (xa-r5x-raw acc (if (< imm 0) (list 196 b1 b2 opc m) (list 196 b1 b2 opc m imm)))))
+
+;; Parse one signed decimal integer starting at index `i` in `s`, returning `(val . next-i)` after skipping trailing spaces.
+(def- xa-r5x-pnum (s n i neg acc)
+  (if (>= i n) (cons (if neg (- 0 acc) acc) i)
+    (let ((b (byte s i)))
+      (cond
+        ((and (= b 45) (= acc 0) (not neg)) (xa-r5x-pnum s n (+ i 1) t 0))
+        ((and (>= b 48) (<= b 57)) (xa-r5x-pnum s n (+ i 1) neg (+ (* acc 10) (- b 48))))
+        (t (cons (if neg (- 0 acc) acc) (+ i 1)))))))
+
+;; Emit a `;`-separated string of 8-int VEX reg-reg ops (`mmmmm w l vvvv opc reg rm imm`) via `xa-r5x-vex`.
+(def- xa-r5x-vexs-lp (acc s n i)
+  (if (>= i n) acc
+    (let* ((p0 (xa-r5x-pnum s n i nil 0)) (p1 (xa-r5x-pnum s n (cdr p0) nil 0))
+           (p2 (xa-r5x-pnum s n (cdr p1) nil 0)) (p3 (xa-r5x-pnum s n (cdr p2) nil 0))
+           (p4 (xa-r5x-pnum s n (cdr p3) nil 0)) (p5 (xa-r5x-pnum s n (cdr p4) nil 0))
+           (p6 (xa-r5x-pnum s n (cdr p5) nil 0)) (p7 (xa-r5x-pnum s n (cdr p6) nil 0)))
+      (xa-r5x-vexs-lp
+        (xa-r5x-vex acc (car p0) (car p1) (car p2) (car p3) (car p4) (car p5) (car p6) (car p7))
+        s n (cdr p7)))))
+
+;; Apply a compact `;`-separated string of 8-int VEX reg-reg ops via `xa-r5x-vex` (zero `.bss` cons-cell overhead).
+(def xa-r5x-vexs (acc s) (xa-r5x-vexs-lp acc s (len s) 0))
 
 ;; Store a list of 32-bit words to [rsp + off] using scratch GPR tmp and load into xmm.
 (def xa-r5x-st32s (acc tmp off ws)
@@ -549,21 +537,17 @@
          (a7 (xa-r5x-sse2 (xa-asm (xa-r5x-sse2 a6 252 2 6) (movdqa-xx 0 2) (movdqa-xx 1 3)) 103 2 2))
          (a8 (xa-asm (xa-r5x-png-store-d4 a7 2) (jcc "be" 18) (mov-rr 0 10) (jmp 29)))
          ;; VEX 128-bit AVX2 Paeth loop (zero movdqa copies on pa/pb/pc/ab/pr, 2x vpblendvb, zero YMM upper dirty).
-         (v0 (xa-asm (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-asm a8 (label "Lr5p_paeth_avx"))
-                       1 0 0 0 239 0 0 -1) 1 0 0 1 239 1 1 -1) 1 0 0 7 239 7 7 -1)
+         (v0 (xa-asm (xa-r5x-vexs (xa-asm a8 (label "Lr5p_paeth_avx")) "1 0 0 0 239 0 0 -1;1 0 0 1 239 1 1 -1;1 0 0 7 239 7 7 -1")
                (xor-rr 10 10) (label "Lr5p_paeth_avx_lp")))
          ;; vmovd xmm2,[rdx]; vpunpcklbw xmm2,xmm2,xmm7; vmovd xmm3,[rcx]; vpunpcklbw xmm3,xmm3,xmm7.
          (v1 (xa-r5x-vex (xa-r5x-raw (xa-r5x-vex (xa-r5x-raw v0 '(197 249 110 18)) 1 0 0 2 96 2 7 -1)
                '(197 249 110 25)) 1 0 0 3 96 3 7 -1))
          ;; vpsubw xmm4,xmm3,xmm1; vpsubw xmm5,xmm0,xmm1; vpaddw xmm6,xmm4,xmm5; 3x vpabsw.
-         (v2 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex v1
-               1 0 0 3 249 4 1 -1) 1 0 0 0 249 5 1 -1) 1 0 0 4 253 6 5 -1)
-               2 0 0 0 29 4 4 -1) 2 0 0 0 29 5 5 -1) 2 0 0 0 29 6 6 -1))
+         (v2 (xa-r5x-vexs v1 "1 0 0 3 249 4 1 -1;1 0 0 0 249 5 1 -1;1 0 0 4 253 6 5 -1;2 0 0 0 29 4 4 -1;2 0 0 0 29 5 5 -1;2 0 0 0 29 6 6 -1"))
          ;; vpminsw xmm8,xmm4,xmm5; vpcmpgtw xmm4,xmm4,xmm5; vpcmpgtw xmm8,xmm8,xmm6.
-         (v3 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex v2 1 0 0 4 234 8 5 -1) 1 0 0 4 101 4 5 -1) 1 0 0 8 101 8 6 -1))
+         (v3 (xa-r5x-vexs v2 "1 0 0 4 234 8 5 -1;1 0 0 4 101 4 5 -1;1 0 0 8 101 8 6 -1"))
          ;; vpblendvb xmm9,xmm0,xmm3,xmm4; vpblendvb xmm6,xmm9,xmm1,xmm8; vpaddb xmm0,xmm2,xmm6; vmovdqa xmm1,xmm3.
-         (v4 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex v3
-               3 0 0 0 76 9 3 64) 3 0 0 9 76 6 1 128) 1 0 0 2 252 0 6 -1) 1 0 0 0 111 1 3 -1))
+         (v4 (xa-r5x-vexs v3 "3 0 0 0 76 9 3 64;3 0 0 9 76 6 1 128;1 0 0 2 252 0 6 -1;1 0 0 0 111 1 3 -1"))
          ;; vpackuswb xmm2,xmm0,xmm0; vmovd [rsi],xmm2; advance ptrs.
          (v5 (xa-r5x-raw (xa-r5x-vex v4 1 0 0 0 103 2 0 -1) '(197 249 126 22))))
     (xa-asm v5 (add-rr 6 9) (add-rr 2 9) (add-rr 1 9) (add-rr 10 9)
@@ -646,8 +630,9 @@
                (movzx-rm8 11 2 0) (shl-ri 11 2) (add-rr 11 1) (mov-rm32 0 11 0) (mov-mr32 6 0 0)
                (add-ri 2 1) (add-ri 6 4) (sub-ri 9 1) (jmp "Lr5p_pal8_rgba_t")
                (label "Lr5p_pal8_rgba_end") (mov-rr 0 8) (jmp 29)))
-         ;; flt 12 (i32-vec -> u8-vec): r9=bpp (0=copy, 1=BGRA->RGBA, 2=Green+BGRA->RGBA, 3=copy + 2-lit pack [2047..0]).
+         ;; flt 12 (i32-vec -> u8-vec): r9=bpp (0=copy, 1=BGRA->RGBA, 2=Green+BGRA->RGBA, 3=copy + 2-lit pack, 5=box4x4, 6=bilin32).
          (u0 (xa-asm p1 (label "Lr5p_i32u8")
+               (cmp-ri 9 5) (jcc "e" "Lr5p_box4x4") (cmp-ri 9 6) (jcc "e" "Lr5p_bilin32")
                (cmp-ri 9 0) (jcc "e" "Lr5p_i32c_go")
                (cmp-ri 9 3) (jcc "ne" "Lr5p_i32u8_swz")
                (label "Lr5p_i32c_go")
@@ -691,7 +676,7 @@
                (label "Lr5p_i32g_avx")
                (cmp-ri 10 8) (jcc "b" "Lr5p_i32s_avxd")
                (vmovdqu-ym 0 2 0)))
-         (u5 (xa-asm (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex u4 2 0 1 0 0 1 3 -1) 1 0 1 0 252 0 1 -1) 2 0 1 0 0 0 2 -1)
+         (u5 (xa-asm (xa-r5x-vexs u4 "2 0 1 0 0 1 3 -1;1 0 1 0 252 0 1 -1;2 0 1 0 0 0 2 -1")
                (vmovdqu-my 6 0 0) (add-ri 2 32) (add-ri 6 32) (sub-ri 10 8) (jmp "Lr5p_i32g_avx")
                (label "Lr5p_i32s_avxd") (vzeroupper)
                ;; SSSE3 4px/iter + scalar tail.
@@ -920,38 +905,23 @@
   (let* (;; Rotate rows 0..7 in 4x 256-bit vpshufb -> 16-op 256-bit transpose -> 4x vpshufb rev_id -> 4x vextracti128!
          (r0 (xa-r5x-vex-m (xa-r5x-vex-m (xa-r5x-vex-m (xa-r5x-vex-m acc
                2 1 1 8 0 4 4 128) 2 1 1 9 0 5 4 160) 2 1 1 10 0 6 4 192) 2 1 1 11 0 7 4 224))
-         (tr (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
-               (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex r0
-                 3 0 1 4 70 0 6 32) 3 0 1 4 70 1 6 49) 3 0 1 5 70 2 7 32) 3 0 1 5 70 3 7 49)
-               1 0 1 0 97 4 1 -1) 1 0 1 0 105 5 1 -1) 1 0 1 2 97 6 3 -1) 1 0 1 2 105 7 3 -1)
-               1 0 1 4 98 0 6 -1) 1 0 1 4 106 1 6 -1) 1 0 1 5 98 2 7 -1) 1 0 1 5 106 3 7 -1)
-               3 1 1 0 0 0 0 216) 3 1 1 0 0 1 1 216) 3 1 1 0 0 2 2 216) 3 1 1 0 0 3 3 216))
-         (rv (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
+         (tr (xa-r5x-vexs (xa-r5x-vex
+               (xa-r5x-vexs r0 "3 0 1 4 70 0 6 32;3 0 1 4 70 1 6 49;3 0 1 5 70 2 7 32;3 0 1 5 70 3 7 49;1 0 1 0 97 4 1 -1;1 0 1 0 105 5 1 -1;1 0 1 2 97 6 3 -1;1 0 1 2 105 7 3 -1")
+               1 0 1 4 98 0 6 -1) "1 0 1 4 106 1 6 -1;1 0 1 5 98 2 7 -1;1 0 1 5 106 3 7 -1;3 1 1 0 0 0 0 216;3 1 1 0 0 1 1 216;3 1 1 0 0 2 2 216;3 1 1 0 0 3 3 216"))
+         (rv (xa-r5x-vexs (xa-r5x-vex
                (xa-r5x-vex-m (xa-r5x-vex-m (xa-r5x-vex-m (xa-r5x-vex-m tr
                  2 1 1 0 0 0 4 256) 2 1 1 1 0 1 4 256) 2 1 1 2 0 2 4 256) 2 1 1 3 0 3 4 256)
-               3 0 1 0 57 0 8 1) 3 0 1 0 57 1 9 1) 3 0 1 0 57 2 10 1) 3 0 1 0 57 3 11 1))
+               3 0 1 0 57 0 8 1) "3 0 1 0 57 1 9 1;3 0 1 0 57 2 10 1;3 0 1 0 57 3 11 1"))
          ;; Assemble aligned z0..z7 into 4 YMMs (ymm12=z0|z1, ymm14=z2|z3, ymm4=z4|z5, ymm5=z6|z7)!
          ;; d0=0, d1=8, d2=1, d3=9, d4=2, d5=10, d6=3, d7=11; free: 4,5,6,7,12,13,14,15.
-         (z01 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex rv
-                3 0 0 8 15 12 0 14) 3 0 0 9 15 13 1 10) 1 0 0 12 115 7 12 10) 3 0 0 13 15 12 12 10)
-                3 0 0 10 15 14 2 6) 1 0 0 13 115 7 13 2) 3 0 0 14 15 13 13 12) 3 0 1 12 56 12 13 1))
-         (z23 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex z01
-                3 0 0 11 15 14 3 2) 1 0 0 15 115 7 10 4) 3 0 0 14 15 14 15 6)
-                3 0 0 11 15 15 3 8) 3 0 1 14 56 14 15 1))
-         (z45 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex z23
-                3 0 0 0 15 4 11 8) 1 0 0 6 115 3 8 4) 1 0 0 7 115 7 0 2)
-                3 0 0 6 15 6 7 10) 3 0 1 4 56 4 6 1))
-         (z67 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex z45
-                3 0 0 1 15 5 8 14) 1 0 0 7 115 3 9 8) 1 0 0 5 115 7 5 4) 3 0 0 7 15 5 5 4)
-                3 0 0 2 15 7 9 12) 3 0 0 3 15 15 10 12) 1 0 0 7 115 7 7 6) 3 0 0 15 15 7 7 6)
-                3 0 1 5 56 5 7 1))
+         (z01 (xa-r5x-vexs rv "3 0 0 8 15 12 0 14;3 0 0 9 15 13 1 10;1 0 0 12 115 7 12 10;3 0 0 13 15 12 12 10;3 0 0 10 15 14 2 6;1 0 0 13 115 7 13 2;3 0 0 14 15 13 13 12;3 0 1 12 56 12 13 1"))
+         (z23 (xa-r5x-vexs z01 "3 0 0 11 15 14 3 2;1 0 0 15 115 7 10 4;3 0 0 14 15 14 15 6;3 0 0 11 15 15 3 8;3 0 1 14 56 14 15 1"))
+         (z45 (xa-r5x-vexs z23 "3 0 0 0 15 4 11 8;1 0 0 6 115 3 8 4;1 0 0 7 115 7 0 2;3 0 0 6 15 6 7 10;3 0 1 4 56 4 6 1"))
+         (z67 (xa-r5x-vexs z45 "3 0 0 1 15 5 8 14;1 0 0 7 115 3 9 8;1 0 0 5 115 7 5 4;3 0 0 7 15 5 5 4;3 0 0 2 15 7 9 12;3 0 0 3 15 15 10 12;1 0 0 7 115 7 7 6;3 0 0 15 15 7 7 6;3 0 1 5 56 5 7 1"))
          (st (xa-asm z67 (vmovdqu-my 4 0 12) (vmovdqu-my 4 32 14) (vmovdqu-my 4 64 4) (vmovdqu-my 4 96 5)))
-         (mk (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
-               (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex st
-               1 0 1 0 239 0 0 -1) 1 0 1 12 117 2 0 -1) 1 0 1 14 117 3 0 -1)
-               1 0 1 2 99 2 3 -1) 3 1 1 0 0 2 2 216) 1 0 1 0 215 0 2 -1)
-               1 0 1 4 117 6 0 -1) 1 0 1 5 117 7 0 -1)
-               1 0 1 6 99 6 7 -1) 3 1 1 0 0 6 6 216) 1 0 1 0 215 5 6 -1)))
+         (mk (xa-r5x-vexs (xa-r5x-vex
+               (xa-r5x-vexs st "1 0 1 0 239 0 0 -1;1 0 1 12 117 2 0 -1;1 0 1 14 117 3 0 -1")
+               1 0 1 2 99 2 3 -1) "3 1 1 0 0 2 2 216;1 0 1 0 215 0 2 -1;1 0 1 4 117 6 0 -1;1 0 1 5 117 7 0 -1;1 0 1 6 99 6 7 -1;3 1 1 0 0 6 6 216;1 0 1 0 215 5 6 -1")))
     (xa-asm mk (shl-ri 5 32) (or-rr 5 0) (xor-ri 5 -1))))
 
 ;; Append (rax=bits, rcx=nb) into MSB-aligned (r12=bb, r13=64-bc) without flushing (4 insns, zero mov 64!).
@@ -999,31 +969,23 @@
 
 ;; Shared AVX2 YCbCr 16-pixel dot helper: computes Cb_lo->ymm1, Y_lo->ymm0, Y_hi->ymm2 from (R=3,G=4,B=5,zero=7).
 (def- xa-r5x-rgb-ycb-lo (acc)
-  (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
-    (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
+  (xa-r5x-vexs (xa-r5x-vex
+    (xa-r5x-vexs (xa-r5x-vex
       (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex acc
         1 0 1 3 97 0 4 -1) 1 0 1 0 245 1 10 -1) 1 0 1 5 97 2 7 -1) 1 0 1 2 114 6 2 15)
         1 0 1 1 254 1 2 -1) 1 0 1 1 254 1 13 -1) 1 0 1 1 114 2 1 16) 1 0 1 5 97 2 4 -1)
-      1 0 1 0 245 0 8 -1) 1 0 1 2 245 2 9 -1) 1 0 1 0 254 0 2 -1) 1 0 1 0 254 0 12 -1) 1 0 1 0 114 2 0 16)
-    1 0 1 3 105 2 4 -1) 1 0 1 5 105 6 4 -1) 1 0 1 2 245 2 8 -1) 1 0 1 6 245 6 9 -1)
-    1 0 1 2 254 2 6 -1) 1 0 1 2 254 2 12 -1) 1 0 1 2 114 2 2 16))
+      1 0 1 0 245 0 8 -1) "1 0 1 2 245 2 9 -1;1 0 1 0 254 0 2 -1;1 0 1 0 254 0 12 -1;1 0 1 0 114 2 0 16")
+    1 0 1 3 105 2 4 -1) "1 0 1 5 105 6 4 -1;1 0 1 2 245 2 8 -1;1 0 1 6 245 6 9 -1;1 0 1 2 254 2 6 -1;1 0 1 2 254 2 12 -1;1 0 1 2 114 2 2 16"))
 
 ;; Emit 16-px RGB24 -> 16B Y at [ydst] + packed 16x u16 Cb in `cdst` & Cr in `rdst` (zero slow vphaddd!).
 (def- xa-r5x-rgb16-row (acc src ydst cdst rdst)
   (let* ((a3 (xa-r5x-rgb-deint (xa-r5x-vex (xa-r5x-vex (xa-r5x-vmem (xa-r5x-vmem
                (xa-r5x-raw (xa-r5x-vex-m (xa-r5x-vmem acc 1 0 2 111 0 src 0) 3 1 1 0 56 0 src 24) '(1))
                1 0 2 126 1 src 16) 1 0 2 126 2 src 40) 3 0 1 1 56 1 2 1) 1 0 1 7 239 7 7 -1)))
-         (ay2 (xa-r5x-vmem (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-rgb-ycb-lo a3)
-                2 0 1 0 43 0 2 -1) 1 0 1 0 103 0 0 -1) 3 1 1 0 0 0 0 216) 1 0 2 127 0 ydst 0))
-         (ac1 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex ay2
-                1 0 1 3 105 0 4 -1) 1 0 1 0 245 0 10 -1) 1 0 1 5 105 2 7 -1) 1 0 1 2 114 6 2 15)
-                1 0 1 0 254 0 2 -1) 1 0 1 0 254 0 13 -1) 1 0 1 0 114 2 0 16) 2 0 1 1 43 cdst 0 -1))
-         (ar0 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex ac1
-                1 0 1 4 97 0 5 -1) 1 0 1 0 245 0 11 -1) 1 0 1 3 97 2 7 -1) 1 0 1 2 114 6 2 15)
-                1 0 1 0 254 0 2 -1) 1 0 1 0 254 0 13 -1) 1 0 1 0 114 2 0 16)))
-    (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex ar0
-      1 0 1 4 105 1 5 -1) 1 0 1 1 245 1 11 -1) 1 0 1 3 105 2 7 -1) 1 0 1 2 114 6 2 15)
-      1 0 1 1 254 1 2 -1) 1 0 1 1 254 1 13 -1) 1 0 1 1 114 2 1 16) 2 0 1 0 43 rdst 1 -1)))
+         (ay2 (xa-r5x-vmem (xa-r5x-vexs (xa-r5x-rgb-ycb-lo a3) "2 0 1 0 43 0 2 -1;1 0 1 0 103 0 0 -1;3 1 1 0 0 0 0 216") 1 0 2 127 0 ydst 0))
+         (ac1 (xa-r5x-vex (xa-r5x-vexs ay2 "1 0 1 3 105 0 4 -1;1 0 1 0 245 0 10 -1;1 0 1 5 105 2 7 -1;1 0 1 2 114 6 2 15;1 0 1 0 254 0 2 -1;1 0 1 0 254 0 13 -1;1 0 1 0 114 2 0 16") 2 0 1 1 43 cdst 0 -1))
+         (ar0 (xa-r5x-vexs ac1 "1 0 1 4 97 0 5 -1;1 0 1 0 245 0 11 -1;1 0 1 3 97 2 7 -1;1 0 1 2 114 6 2 15;1 0 1 0 254 0 2 -1;1 0 1 0 254 0 13 -1;1 0 1 0 114 2 0 16")))
+    (xa-r5x-vex (xa-r5x-vexs ar0 "1 0 1 4 105 1 5 -1;1 0 1 1 245 1 11 -1;1 0 1 3 105 2 7 -1;1 0 1 2 114 6 2 15;1 0 1 1 254 1 2 -1;1 0 1 1 254 1 13 -1;1 0 1 1 114 2 1 16") 2 0 1 0 43 rdst 1 -1)))
 
 ;; Helper: pack (ymm_lo, ymm_hi) 32-bit values -> 16B [row 2r (8B) | row 2r+1 (8B)] and store to [dst+0].
 (def- xa-r5x-rgb8-st16 (acc lo hi dst)
@@ -1045,16 +1007,11 @@
                1 0 2 126 1 2 16) 1 0 2 126 2 1 16) 3 0 1 1 56 1 2 1) 1 0 1 7 239 7 7 -1)))
          (ay (xa-r5x-rgb8-st16 (xa-r5x-rgb-ycb-lo a4) 0 2 6))
          (ac (xa-r5x-rgb8-st16
-               (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex ay
-                 1 0 1 3 105 0 4 -1) 1 0 1 0 245 0 10 -1) 1 0 1 5 105 2 7 -1) 1 0 1 2 114 6 2 15)
-                 1 0 1 0 254 0 2 -1) 1 0 1 0 254 0 13 -1) 1 0 1 0 114 2 0 16) 1 0 7))
+               (xa-r5x-vexs ay "1 0 1 3 105 0 4 -1;1 0 1 0 245 0 10 -1;1 0 1 5 105 2 7 -1;1 0 1 2 114 6 2 15;1 0 1 0 254 0 2 -1;1 0 1 0 254 0 13 -1;1 0 1 0 114 2 0 16") 1 0 7))
          (ar (xa-r5x-rgb8-st16
-               (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
-                 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex ac
-                   1 0 1 4 97 0 5 -1) 1 0 1 0 245 0 11 -1) 1 0 1 3 97 2 7 -1) 1 0 1 2 114 6 2 15)
-                   1 0 1 0 254 0 2 -1) 1 0 1 0 254 0 13 -1) 1 0 1 0 114 2 0 16)
-                 1 0 1 4 105 1 5 -1) 1 0 1 1 245 1 11 -1) 1 0 1 3 105 2 7 -1) 1 0 1 2 114 6 2 15)
-                 1 0 1 1 254 1 2 -1) 1 0 1 1 254 1 13 -1) 1 0 1 1 114 2 1 16) 0 1 9)))
+               (xa-r5x-vexs (xa-r5x-vex
+                 (xa-r5x-vexs ac "1 0 1 4 97 0 5 -1;1 0 1 0 245 0 11 -1;1 0 1 3 97 2 7 -1;1 0 1 2 114 6 2 15;1 0 1 0 254 0 2 -1;1 0 1 0 254 0 13 -1;1 0 1 0 114 2 0 16")
+                 1 0 1 4 105 1 5 -1) "1 0 1 1 245 1 11 -1;1 0 1 3 105 2 7 -1;1 0 1 2 114 6 2 15;1 0 1 1 254 1 2 -1;1 0 1 1 254 1 13 -1;1 0 1 1 114 2 1 16") 0 1 9)))
     (xa-asm ar
       (add-rr 2 11) (add-rr 1 11) (add-ri 6 16) (add-ri 7 16) (add-ri 9 16)
       (sub-ri 3 1) (jcc "ne" "Lr5j_r8_lp") (jmp "Lr5j_r16_dn"))))
@@ -1075,8 +1032,7 @@
                1 1 1 6 245 6 4 512) 1 1 1 6 254 6 4 1216) 1 0 1 6 114 2 6 2))
          (a3 (xa-r5x-vex (xa-r5x-vex-m (xa-r5x-vex-m (xa-r5x-vex a2 1 0 1 7 253 7 15 -1)
                1 1 1 7 245 7 4 512) 1 1 1 7 254 7 4 1216) 1 0 1 7 114 2 7 2))
-         (a4 (xa-r5x-vmem (xa-r5x-vmem (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a3
-               2 0 1 6 43 6 7 -1) 1 0 1 6 103 6 6 -1) 3 1 1 0 0 6 6 8) 1 0 0 0 112 6 6 216)
+         (a4 (xa-r5x-vmem (xa-r5x-vmem (xa-r5x-vexs a3 "2 0 1 6 43 6 7 -1;1 0 1 6 103 6 6 -1;3 1 1 0 0 6 6 8;1 0 0 0 112 6 6 216")
                1 0 1 214 6 7 0) 1 0 0 23 6 9 0)))
     (xa-asm a4
       (add-rr 2 11) (add-rr 1 11)
@@ -1144,18 +1100,15 @@
 
 ;; Pure-VEX 128-bit AVX2 8x8 i16 transpose IN REGISTERS: xmm0..7 -> transposed rows in xmm0,2,4,6,8,9,10,11 (zero stack!).
 (def- xa-r5x-tr8x8-reg (acc)
-  (let* ((a1 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
-               (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex acc
-                 1 0 0 0 105 8 1 -1) 1 0 0 0 97 0 1 -1) 1 0 0 2 105 9 3 -1) 1 0 0 2 97 2 3 -1)
-               1 0 0 4 105 10 5 -1) 1 0 0 4 97 4 5 -1) 1 0 0 6 105 11 7 -1) 1 0 0 6 97 6 7 -1))
-         (a2 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
-               (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a1
-                 1 0 0 0 98 1 2 -1) 1 0 0 0 106 3 2 -1) 1 0 0 8 98 5 9 -1) 1 0 0 8 106 7 9 -1)
-               1 0 0 4 98 12 6 -1) 1 0 0 4 106 13 6 -1) 1 0 0 10 98 14 11 -1) 1 0 0 10 106 15 11 -1)))
-    (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
-      (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a2
-        1 0 0 1 108 0 12 -1) 1 0 0 1 109 2 12 -1) 1 0 0 3 108 4 13 -1) 1 0 0 3 109 6 13 -1)
-      1 0 0 5 108 8 14 -1) 1 0 0 5 109 9 14 -1) 1 0 0 7 108 10 15 -1) 1 0 0 7 109 11 15 -1)))
+  (let* ((a1 (xa-r5x-vexs (xa-r5x-vex
+               (xa-r5x-vexs acc "1 0 0 0 105 8 1 -1;1 0 0 0 97 0 1 -1;1 0 0 2 105 9 3 -1;1 0 0 2 97 2 3 -1")
+               1 0 0 4 105 10 5 -1) "1 0 0 4 97 4 5 -1;1 0 0 6 105 11 7 -1;1 0 0 6 97 6 7 -1"))
+         (a2 (xa-r5x-vexs (xa-r5x-vex
+               (xa-r5x-vexs a1 "1 0 0 0 98 1 2 -1;1 0 0 0 106 3 2 -1;1 0 0 8 98 5 9 -1;1 0 0 8 106 7 9 -1")
+               1 0 0 4 98 12 6 -1) "1 0 0 4 106 13 6 -1;1 0 0 10 98 14 11 -1;1 0 0 10 106 15 11 -1")))
+    (xa-r5x-vexs (xa-r5x-vex
+      (xa-r5x-vexs a2 "1 0 0 1 108 0 12 -1;1 0 0 1 109 2 12 -1;1 0 0 3 108 4 13 -1;1 0 0 3 109 6 13 -1")
+      1 0 0 5 108 8 14 -1) "1 0 0 5 109 9 14 -1;1 0 0 7 108 10 15 -1;1 0 0 7 109 11 15 -1")))
 
 ;; Pack 8x i32 in ymm `src` into 8x i16 in low 128b of ymm `dst` (`vpackssdw` + `vpermq 0xD8`, zero stack!).
 (def- xa-r5x-pack1-i16 (acc dst src)
@@ -1169,18 +1122,15 @@
                  1 0 2 111 2 4 (+ src-off 32)) 1 0 2 111 3 4 (+ src-off 48))
                  1 0 2 111 4 4 (+ src-off 64)) 1 0 2 111 5 4 (+ src-off 80))
                  1 0 2 111 6 4 (+ src-off 96)) 1 0 2 111 7 4 (+ src-off 112)))
-         (a1 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
-               (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a0
-                 1 0 0 0 105 8 1 -1) 1 0 0 0 97 0 1 -1) 1 0 0 2 105 9 3 -1) 1 0 0 2 97 2 3 -1)
-               1 0 0 4 105 10 5 -1) 1 0 0 4 97 4 5 -1) 1 0 0 6 105 11 7 -1) 1 0 0 6 97 6 7 -1))
-         (a2 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
-               (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a1
-                 1 0 0 0 98 1 2 -1) 1 0 0 0 106 3 2 -1) 1 0 0 8 98 5 9 -1) 1 0 0 8 106 7 9 -1)
-               1 0 0 4 98 12 6 -1) 1 0 0 4 106 13 6 -1) 1 0 0 10 98 14 11 -1) 1 0 0 10 106 15 11 -1))
-         (a3 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
-               (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a2
-                 1 0 0 1 108 0 12 -1) 1 0 0 1 109 2 12 -1) 1 0 0 3 108 4 13 -1) 1 0 0 3 109 6 13 -1)
-               1 0 0 5 108 8 14 -1) 1 0 0 5 109 9 14 -1) 1 0 0 7 108 10 15 -1) 1 0 0 7 109 11 15 -1)))
+         (a1 (xa-r5x-vexs (xa-r5x-vex
+               (xa-r5x-vexs a0 "1 0 0 0 105 8 1 -1;1 0 0 0 97 0 1 -1;1 0 0 2 105 9 3 -1;1 0 0 2 97 2 3 -1")
+               1 0 0 4 105 10 5 -1) "1 0 0 4 97 4 5 -1;1 0 0 6 105 11 7 -1;1 0 0 6 97 6 7 -1"))
+         (a2 (xa-r5x-vexs (xa-r5x-vex
+               (xa-r5x-vexs a1 "1 0 0 0 98 1 2 -1;1 0 0 0 106 3 2 -1;1 0 0 8 98 5 9 -1;1 0 0 8 106 7 9 -1")
+               1 0 0 4 98 12 6 -1) "1 0 0 4 106 13 6 -1;1 0 0 10 98 14 11 -1;1 0 0 10 106 15 11 -1"))
+         (a3 (xa-r5x-vexs (xa-r5x-vex
+               (xa-r5x-vexs a2 "1 0 0 1 108 0 12 -1;1 0 0 1 109 2 12 -1;1 0 0 3 108 4 13 -1;1 0 0 3 109 6 13 -1")
+               1 0 0 5 108 8 14 -1) "1 0 0 5 109 9 14 -1;1 0 0 7 108 10 15 -1;1 0 0 7 109 11 15 -1")))
     (xa-r5x-vmem (xa-r5x-vmem (xa-r5x-vmem (xa-r5x-vmem
       (xa-r5x-vmem (xa-r5x-vmem (xa-r5x-vmem (xa-r5x-vmem a3
         1 0 2 127 0 4 dst-off) 1 0 2 127 2 4 (+ dst-off 16))
@@ -1233,23 +1183,17 @@
          (sh (if p2 15 11)) (breg (if p2 13 12))
          (a1 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex acc
                1 0 1 0 249 r-od r-in -1) 1 0 1 0 253 5 r-in -1) 1 0 1 1 253 6 2 -1) 1 0 1 1 249 7 2 -1))
-         (a2 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a1
-               3 0 1 5 70 5 5 1) 1 0 1 5 253 0 6 -1) 1 0 1 5 249 5 6 -1)
-               3 0 1 0 70 6 0 1) 2 0 1 0 9 0 14 -1) 1 0 1 6 253 6 0 -1)
-               1 0 1 0 113 6 6 2) 3 0 1 5 70 6 5 1))
+         (a2 (xa-r5x-vexs a1 "3 0 1 5 70 5 5 1;1 0 1 5 253 0 6 -1;1 0 1 5 249 5 6 -1;3 0 1 0 70 6 0 1;2 0 1 0 9 0 14 -1;1 0 1 6 253 6 0 -1;1 0 1 0 113 6 6 2;3 0 1 5 70 6 5 1"))
          (a2b (if p2
-                (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex-m (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a1
-                  3 0 1 5 70 5 5 1) 1 0 1 5 253 0 6 -1) 1 0 1 5 249 5 6 -1)
-                  3 0 1 0 70 6 0 1) 2 0 1 0 9 0 14 -1) 1 0 1 6 253 6 0 -1) 1 1 1 6 253 6 4 1440)
+                (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex-m (xa-r5x-vexs a1 "3 0 1 5 70 5 5 1;1 0 1 5 253 0 6 -1;1 0 1 5 249 5 6 -1;3 0 1 0 70 6 0 1;2 0 1 0 9 0 14 -1;1 0 1 6 253 6 0 -1") 1 1 1 6 253 6 4 1440)
                   1 0 1 0 113 4 6 2) 3 0 1 5 70 6 5 1)
                 a2))
          (a3 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
                (xa-r5x-vex (xa-r5x-vex a2b 1 0 1 5 97 1 6 -1) 1 0 1 5 105 5 6 -1)
                1 0 1 1 245 1 8 -1) 1 0 1 5 245 5 8 -1) 1 0 1 1 254 1 breg -1) 1 0 1 5 254 5 breg -1)
                1 0 1 1 114 4 1 sh) 1 0 1 5 114 4 5 sh) 1 0 1 1 107 2 5 -1))
-         (a4 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a3
-               1 0 1 7 253 6 r-od -1) 3 0 1 6 70 1 6 1) 1 0 1 6 97 5 1 -1) 1 0 1 6 105 6 1 -1)
-               1 0 1 5 245 5 9 -1) 1 0 1 6 245 6 9 -1))
+         (a4 (xa-r5x-vexs (xa-r5x-vex a3
+               1 0 1 7 253 6 r-od -1) "3 0 1 6 70 1 6 1;1 0 1 6 97 5 1 -1;1 0 1 6 105 6 1 -1;1 0 1 5 245 5 9 -1;1 0 1 6 245 6 9 -1"))
          (a5 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
                (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a4
                3 0 1 r-od 70 r-o1 r-od 1) 1 0 1 7 97 1 r-o1 -1) 1 0 1 7 105 r-o1 r-o1 -1)
@@ -1287,23 +1231,15 @@
                (vmovdqu-ym 11 4 1344) (vmovdqu-ym 12 4 1376) (vmovdqu-ym 13 4 1408) (vmovdqu-ym 14 4 1472)))
          (a1 (xa-r5x-ld2-y (xa-r5x-ld2-y (xa-r5x-ld2-y (xa-r5x-ld2-y a0 4 0 t) 5 1 t) 6 2 t) 7 3 nil))
          ;; Transpose 1: ymm4..7 -> ymm0..3 (16 insns).
-         (t1 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
-               (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a1
-                 3 0 1 4 70 0 6 32) 3 0 1 4 70 1 6 49) 3 0 1 5 70 2 7 32) 3 0 1 5 70 3 7 49)
-               1 0 1 0 97 4 1 -1) 1 0 1 0 105 5 1 -1) 1 0 1 2 97 6 3 -1) 1 0 1 2 105 7 3 -1)
-               1 0 1 4 98 0 6 -1) 1 0 1 4 106 1 6 -1) 1 0 1 5 98 2 7 -1) 1 0 1 5 106 3 7 -1)
-               3 1 1 0 0 0 0 141) 3 1 1 0 0 1 1 141) 3 1 1 0 0 2 2 216) 3 1 1 0 0 3 3 216))
+         (t1 (xa-r5x-vexs (xa-r5x-vex
+               (xa-r5x-vexs a1 "3 0 1 4 70 0 6 32;3 0 1 4 70 1 6 49;3 0 1 5 70 2 7 32;3 0 1 5 70 3 7 49;1 0 1 0 97 4 1 -1;1 0 1 0 105 5 1 -1;1 0 1 2 97 6 3 -1;1 0 1 2 105 7 3 -1")
+               1 0 1 4 98 0 6 -1) "1 0 1 4 106 1 6 -1;1 0 1 5 98 2 7 -1;1 0 1 5 106 3 7 -1;3 1 1 0 0 0 0 141;3 1 1 0 0 1 1 141;3 1 1 0 0 2 2 216;3 1 1 0 0 3 3 216"))
          (p1 (xa-r5x-fdct4-1d t1 nil))
          ;; Transpose 2: ymm0,1,2,3 -> ymm0,1,2,4 (14 insns).
-         (t2 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
-               (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex p1
-                 3 0 1 1 70 4 3 32) 3 0 1 1 70 1 3 49)
-               1 0 1 0 97 3 1 -1) 1 0 1 0 105 5 1 -1) 1 0 1 2 97 6 4 -1) 1 0 1 2 105 7 4 -1)
-               1 0 1 3 98 0 6 -1) 1 0 1 3 106 1 6 -1) 1 0 1 5 98 2 7 -1) 1 0 1 5 106 4 7 -1)
-               3 1 1 0 0 0 0 141) 3 1 1 0 0 1 1 141) 3 1 1 0 0 2 2 216) 3 1 1 0 0 4 4 216))
+         (t2 (xa-r5x-vexs (xa-r5x-vex
+               (xa-r5x-vexs p1 "3 0 1 1 70 4 3 32;3 0 1 1 70 1 3 49;1 0 1 0 97 3 1 -1;1 0 1 0 105 5 1 -1;1 0 1 2 97 6 4 -1;1 0 1 2 105 7 4 -1;1 0 1 3 98 0 6 -1") 1 0 1 3 106 1 6 -1) "1 0 1 5 98 2 7 -1;1 0 1 5 106 4 7 -1;3 1 1 0 0 0 0 141;3 1 1 0 0 1 1 141;3 1 1 0 0 2 2 216;3 1 1 0 0 4 4 216"))
          ;; Pass 2 -> assemble row pairs into ymm3(r01), ymm5(r23), ymm6(r45), ymm7(r67) -> quantize into ymm8..11!
-         (p2 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-fdct4-1d t2 t)
-               3 0 1 0 70 3 1 48) 3 0 1 2 70 5 1 32) 3 0 1 0 70 6 4 49) 3 0 1 2 70 7 4 33))
+         (p2 (xa-r5x-vexs (xa-r5x-fdct4-1d t2 t) "3 0 1 0 70 3 1 48;3 0 1 2 70 5 1 32;3 0 1 0 70 6 4 49;3 0 1 2 70 7 4 33"))
          (aq (xa-r5x-q16-y (xa-r5x-q16-y (xa-r5x-q16-y (xa-r5x-q16-y p2 3 0 8) 5 1 9) 6 2 10) 7 3 11))
          ;; 2-insn range check: vptest ymm15, [rsp+1504](0xFC00) -> ZF=1 iff ALL 64 |q| <= 1023! Cold check out-of-line.
          (ar (xa-asm (xa-r5x-vex-m aq 2 1 1 0 23 15 4 1504) (jcc "ne" "Lr5j_rng_slow") (label "Lr5j_rng_ok"))))
@@ -1537,7 +1473,7 @@
          (a1 (xa-r5x-jpeg-enc-tok-blk (xa-asm a1d (jmp "Lr5j_blk_done"))))
          ;; Cold out-of-line exact range verifier (< 0.01%: |DC| in 1024..2047 or hostile etab; catches -32768 too!).
          (a1r (xa-asm (xa-r5x-vex-m (xa-r5x-vex (xa-asm (xa-r5x-vex-m (xa-r5x-vex (xa-asm
-                (xa-r5x-vex (xa-r5x-vex (xa-asm (xa-r5x-vex-m (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
+                (xa-r5x-vex (xa-r5x-vex (xa-asm (xa-r5x-vex-m (xa-r5x-vexs (xa-r5x-vex
                   (xa-asm a1 (label "Lr5j_blk_done")
                     (mov-rm 6 4 416) (mov-ri 0 3) (cmp-ri 6 12) (jcc "e" "Lr5j_bd_c") (cmp-ri 6 13) (jcc "e" "Lr5j_bd_c")
                     (cmp-ri 6 0) (jcc "e" "Lr5j_mcu_next") (cmp-ri 6 4) (jcc "e" "Lr5j_mcu_next") (mov-ri 0 6)
@@ -1546,7 +1482,7 @@
                     (label "Lr5j_mcu_next")
                     (mov-rm 0 4 432) (add-ri 0 1) (mov-mr 4 432 0) (jmp "Lr5j_mcu_lp")
                     (label "Lr5j_rng_slow"))
-                  2 0 1 0 29 0 9 -1) 2 0 1 0 29 1 10 -1) 1 0 1 0 235 0 1 -1) 2 0 1 0 29 1 11 -1) 1 0 1 0 235 0 1 -1)
+                  2 0 1 0 29 0 9 -1) "2 0 1 0 29 1 10 -1;1 0 1 0 235 0 1 -1;2 0 1 0 29 1 11 -1;1 0 1 0 235 0 1 -1")
                   2 1 1 0 23 0 4 1504) (jcc "ne" "Lr5j_enc_err"))
                 2 0 1 0 29 0 8 -1) 1 0 0 0 126 0 0 -1)
                 (and-ri 0 65535) (cmp-ri 0 2047) (jcc "a" "Lr5j_enc_err"))
@@ -1593,27 +1529,22 @@
          (a3 (xa-r5x-vex (xa-r5x-vbcast-rsp a2 5 (+ cbase 4)) 1 0 1 0 245 5 5 -1))
          (a4 (xa-r5x-vex (xa-r5x-vbcast-rsp a3 6 (+ cbase 8)) 1 0 1 1 245 6 6 -1))
          (a5 (xa-r5x-vex (xa-r5x-vbcast-rsp a4 7 (+ cbase 12)) 1 0 1 1 245 7 7 -1))
-         (a6 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a5 1 0 1 4 254 8 7 -1)
-               1 0 1 4 250 9 7 -1) 1 0 1 5 254 10 6 -1) 1 0 1 5 250 11 6 -1))
+         (a6 (xa-r5x-vexs a5 "1 0 1 4 254 8 7 -1;1 0 1 4 250 9 7 -1;1 0 1 5 254 10 6 -1;1 0 1 5 250 11 6 -1"))
          (a7 (xa-r5x-vdot8-rsp a6 4 2 (+ cbase 16) 3 (+ cbase 20)))
          (a8 (xa-r5x-vdot8-rsp a7 5 2 (+ cbase 24) 3 (+ cbase 28)))
          (a9 (xa-r5x-vdot8-rsp a8 6 2 (+ cbase 32) 3 (+ cbase 36)))
          (a10 (xa-r5x-vdot8-rsp a9 7 2 (+ cbase 40) 3 (+ cbase 44)))
          (a11 (xa-r5x-vbcast-rsp a10 12 boff))
-         (a12 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a11 1 0 1 8 254 8 12 -1)
-                1 0 1 9 254 9 12 -1) 1 0 1 10 254 10 12 -1) 1 0 1 11 254 11 12 -1))
+         (a12 (xa-r5x-vexs a11 "1 0 1 8 254 8 12 -1;1 0 1 9 254 9 12 -1;1 0 1 10 254 10 12 -1;1 0 1 11 254 11 12 -1"))
          (a13 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
-                (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a12
-                  1 0 1 8 254 0 7 -1) 1 0 1 8 250 1 7 -1) 1 0 1 10 254 2 6 -1) 1 0 1 10 250 3 6 -1)
+                (xa-r5x-vexs a12 "1 0 1 8 254 0 7 -1;1 0 1 8 250 1 7 -1;1 0 1 10 254 2 6 -1;1 0 1 10 250 3 6 -1")
                 1 0 1 0 114 4 0 shift) 1 0 1 1 114 4 1 shift) 1 0 1 2 114 4 2 shift) 1 0 1 3 114 4 3 shift))
          (c0 (xa-r5x-pack1-i16 (xa-r5x-pack1-i16 (xa-r5x-pack1-i16 (xa-r5x-pack1-i16 a13 12 0) 13 2) 14 3) 15 1))
          (c1 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
-               (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex c0
-                 1 0 1 11 254 0 5 -1) 1 0 1 11 250 1 5 -1) 1 0 1 9 254 2 4 -1) 1 0 1 9 250 3 4 -1)
+               (xa-r5x-vexs c0 "1 0 1 11 254 0 5 -1;1 0 1 11 250 1 5 -1;1 0 1 9 254 2 4 -1;1 0 1 9 250 3 4 -1")
                1 0 1 0 114 4 0 shift) 1 0 1 1 114 4 1 shift) 1 0 1 2 114 4 2 shift) 1 0 1 3 114 4 3 shift))
          (c2 (xa-r5x-pack1-i16 (xa-r5x-pack1-i16 (xa-r5x-pack1-i16 (xa-r5x-pack1-i16 c1 5 1) 4 3) 3 2) 2 0)))
-    (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex c2
-      1 0 0 0 111 0 12 -1) 1 0 0 0 111 1 13 -1) 1 0 0 0 111 6 14 -1) 1 0 0 0 111 7 15 -1)))
+    (xa-r5x-vexs c2 "1 0 0 0 111 0 12 -1;1 0 0 0 111 1 13 -1;1 0 0 0 111 6 14 -1;1 0 0 0 111 7 15 -1")))
 
 ;; Emit +128, vpackuswb, vmovq [base], xmm_src and advance base += st_reg.
 (def- xa-r5x-idct-st-u8 (acc src c128 base st-reg advance)
@@ -1653,15 +1584,13 @@
                (xa-r5x-vpair8 (xa-r5x-vpair8 (xa-r5x-vpair8 acc 13 i2 i6 15) 10 i7 i5 15) 11 i3 i1 15)
                2 0 1 0 35 12 i0 -1) 1 0 1 12 114 6 12 14))
          ;; e2 = pmaddwd(13, [15137,-6270]) -> 13; tmp10=12+13+bias (8), tmp12=12-13+bias (9).
-         (a2 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vbcast-rsp
-               (xa-r5x-vex (xa-r5x-vbcast-rsp a1 14 cbase) 1 0 1 13 245 13 14 -1) 14 boff)
-               1 0 1 12 254 8 13 -1) 1 0 1 12 250 9 13 -1) 1 0 1 8 254 8 14 -1) 1 0 1 9 254 9 14 -1))
+         (a2 (xa-r5x-vexs (xa-r5x-vbcast-rsp
+               (xa-r5x-vex (xa-r5x-vbcast-rsp a1 14 cbase) 1 0 1 13 245 13 14 -1) 14 boff) "1 0 1 12 254 8 13 -1;1 0 1 12 250 9 13 -1;1 0 1 8 254 8 14 -1;1 0 1 9 254 9 14 -1"))
          ;; o0 -> 12, o2 -> 13; r0..r3 = (tmp10+o2, tmp12+o0, tmp12-o0, tmp10-o2) >> sh -> pack to xmm0..3.
          (a3 (xa-r5x-vdot8-rsp (xa-r5x-vdot8-rsp a2 12 10 (+ cbase 4) 11 (+ cbase 8))
                13 10 (+ cbase 12) 11 (+ cbase 16)))
          (a4 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
-               (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a3
-                 1 0 1 8 254 0 13 -1) 1 0 1 9 254 1 12 -1) 1 0 1 9 250 2 12 -1) 1 0 1 8 250 3 13 -1)
+               (xa-r5x-vexs a3 "1 0 1 8 254 0 13 -1;1 0 1 9 254 1 12 -1;1 0 1 9 250 2 12 -1;1 0 1 8 250 3 13 -1")
                1 0 1 0 114 4 0 sh) 1 0 1 1 114 4 1 sh) 1 0 1 2 114 4 2 sh) 1 0 1 3 114 4 3 sh)))
     (xa-r5x-pack1-i16 (xa-r5x-pack1-i16 (xa-r5x-pack1-i16 (xa-r5x-pack1-i16 a4 3 3) 2 2) 1 1) 0 0)))
 
@@ -1672,16 +1601,15 @@
                  1 0 2 111 0 4 0) 1 0 2 111 1 4 16) 1 0 2 111 2 4 32) 1 0 2 111 3 4 48)
                1 0 2 111 5 4 80) 1 0 2 111 6 4 96) 1 0 2 111 7 4 112))
          (a1 (xa-r5x-tr8x8-reg
-               (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
+               (xa-r5x-vexs (xa-r5x-vex
                  (xa-r5x-idct4-1d a0 nil cbase 0 1 2 3 5 6 7)
-                 1 0 0 4 239 4 4 -1) 1 0 0 5 239 5 5 -1) 1 0 0 6 239 6 6 -1) 1 0 0 7 239 7 7 -1)))
+                 1 0 0 4 239 4 4 -1) "1 0 0 5 239 5 5 -1;1 0 0 6 239 6 6 -1;1 0 0 7 239 7 7 -1")))
          (a2 (xa-r5x-idct4-1d a1 t cbase 0 2 4 6 9 10 11))
          ;; Transpose 4x4 i16 (xmm0..3) -> row0|row1 in xmm0, row2|row3 in xmm1; +128 -> vpackuswb -> 16B in xmm0!
-         (a3 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
+         (a3 (xa-r5x-vexs (xa-r5x-vex
                (xa-r5x-vex (xa-r5x-vex (xa-asm a2 (mov-ri 0 8388736)) 1 0 0 0 110 12 0 -1) 1 0 0 0 112 12 12 0)
-               1 0 0 0 97 4 1 -1) 1 0 0 2 97 5 3 -1) 1 0 0 4 98 0 5 -1) 1 0 0 4 106 1 5 -1))
-         (a4 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a3
-               1 0 0 0 253 0 12 -1) 1 0 0 1 253 1 12 -1) 1 0 0 0 103 0 1 -1)))
+               1 0 0 0 97 4 1 -1) "1 0 0 2 97 5 3 -1;1 0 0 4 98 0 5 -1;1 0 0 4 106 1 5 -1"))
+         (a4 (xa-r5x-vexs a3 "1 0 0 0 253 0 12 -1;1 0 0 1 253 1 12 -1;1 0 0 0 103 0 1 -1")))
     (xa-r5x-vmem (xa-r5x-vex (xa-asm (xa-r5x-vmem (xa-r5x-vex (xa-asm
       (xa-r5x-vmem (xa-r5x-vex (xa-asm (xa-r5x-vmem a4 1 0 1 126 0 dst 0) (add-rr dst st))
         1 0 0 0 115 3 0 4) 1 0 1 126 0 dst 0) (add-rr dst st))
@@ -1705,14 +1633,12 @@
                1 0 2 111 0 4 0) 1 0 2 111 1 4 16) 1 0 2 111 3 4 48) 1 0 2 111 5 4 80) 1 0 2 111 7 4 112))
          (a1 (xa-r5x-idct2-1d a0 nil cbase 0 1 3 5 7))
          ;; Transpose 2x8 (xmm0, xmm1) -> cols 0,1,3,5,7 in low 32b of xmm0,1,3,5,7.
-         (a2 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a1
-               1 0 0 0 97 2 1 -1) 1 0 0 0 105 4 1 -1) 1 0 0 0 111 0 2 -1)
-               1 0 0 1 115 3 2 4) 1 0 0 3 115 3 2 12) 1 0 0 5 115 3 4 4) 1 0 0 7 115 3 4 12))
+         (a2 (xa-r5x-vexs a1 "1 0 0 0 97 2 1 -1;1 0 0 0 105 4 1 -1;1 0 0 0 111 0 2 -1;1 0 0 1 115 3 2 4;1 0 0 3 115 3 2 12;1 0 0 5 115 3 4 4;1 0 0 7 115 3 4 12"))
          (a3 (xa-r5x-idct2-1d a2 t cbase 0 1 3 5 7))
          ;; Pack [p00,p01,p10,p11] -> +128 -> vpackuswb -> eax -> 2x 16-bit stores!
-         (a4 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
+         (a4 (xa-r5x-vexs (xa-r5x-vex
                (xa-r5x-vex (xa-r5x-vex (xa-asm a3 (mov-ri 0 8388736)) 1 0 0 0 110 12 0 -1) 1 0 0 0 112 12 12 0)
-               1 0 0 0 97 0 1 -1) 1 0 0 0 253 0 12 -1) 1 0 0 0 103 0 0 -1) 1 0 0 0 126 0 0 -1)))
+               1 0 0 0 97 0 1 -1) "1 0 0 0 253 0 12 -1;1 0 0 0 103 0 0 -1;1 0 0 0 126 0 0 -1")))
     (xa-r5x-st16 (xa-asm (xa-r5x-st16 a4 dst 0 0) (add-rr dst st) (shr-ri 0 16)) dst 0 0)))
 
 ;; Emit complete ZERO-INTERMEDIATE-STACK BIT-EXACT IJG 2D AVX2 IDCT loading [rsp+0..127] -> xmm0..xmm7!
@@ -1736,25 +1662,21 @@
          (a3 (xa-r5x-vex (xa-r5x-vsplat32 a2 5 0 (xa-r5x-p16 8192 -8192)) 1 0 1 0 245 5 5 -1))
          (a4 (xa-r5x-vex (xa-r5x-vsplat32 a3 6 0 (xa-r5x-p16 4433 -10704)) 1 0 1 1 245 6 6 -1))
          (a5 (xa-r5x-vex (xa-r5x-vsplat32 a4 7 0 (xa-r5x-p16 10703 4433)) 1 0 1 1 245 7 7 -1))
-         (a6 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a5 1 0 1 4 254 8 7 -1)
-               1 0 1 4 250 9 7 -1) 1 0 1 5 254 10 6 -1) 1 0 1 5 250 11 6 -1))
+         (a6 (xa-r5x-vexs a5 "1 0 1 4 254 8 7 -1;1 0 1 4 250 9 7 -1;1 0 1 5 254 10 6 -1;1 0 1 5 250 11 6 -1"))
          (a7 (xa-r5x-vdot8 a6 4 2 (xa-r5x-p16 -11363 9633) 3 (xa-r5x-p16 -6436 2260)))
          (a8 (xa-r5x-vdot8 a7 5 2 (xa-r5x-p16 9633 2261) 3 (xa-r5x-p16 -11362 6437)))
          (a9 (xa-r5x-vdot8 a8 6 2 (xa-r5x-p16 -6436 -11362) 3 (xa-r5x-p16 -2259 9633)))
          (a10 (xa-r5x-vdot8 a9 7 2 (xa-r5x-p16 2260 6437) 3 (xa-r5x-p16 9633 11363)))
          (a11 (xa-r5x-vsplat32 a10 12 0 bias))
-         (a12 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a11 1 0 1 8 254 8 12 -1)
-                1 0 1 9 254 9 12 -1) 1 0 1 10 254 10 12 -1) 1 0 1 11 254 11 12 -1))
+         (a12 (xa-r5x-vexs a11 "1 0 1 8 254 8 12 -1;1 0 1 9 254 9 12 -1;1 0 1 10 254 10 12 -1;1 0 1 11 254 11 12 -1"))
          (a13 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
-                (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a12
-                  1 0 1 8 254 0 7 -1) 1 0 1 8 250 1 7 -1) 1 0 1 10 254 2 6 -1) 1 0 1 10 250 3 6 -1)
+                (xa-r5x-vexs a12 "1 0 1 8 254 0 7 -1;1 0 1 8 250 1 7 -1;1 0 1 10 254 2 6 -1;1 0 1 10 250 3 6 -1")
                 1 0 1 0 114 4 0 shift) 1 0 1 1 114 4 1 shift) 1 0 1 2 114 4 2 shift) 1 0 1 3 114 4 3 shift))
          (a14 (xa-asm a13
                 (vmovdqu-my 4 out-off 0) (vmovdqu-my 4 (+ out-off 224) 1)
                 (vmovdqu-my 4 (+ out-off 32) 2) (vmovdqu-my 4 (+ out-off 192) 3)))
          (a15 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
-                (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a14
-                  1 0 1 11 254 0 5 -1) 1 0 1 11 250 1 5 -1) 1 0 1 9 254 2 4 -1) 1 0 1 9 250 3 4 -1)
+                (xa-r5x-vexs a14 "1 0 1 11 254 0 5 -1;1 0 1 11 250 1 5 -1;1 0 1 9 254 2 4 -1;1 0 1 9 250 3 4 -1")
                 1 0 1 0 114 4 0 shift) 1 0 1 1 114 4 1 shift) 1 0 1 2 114 4 2 shift) 1 0 1 3 114 4 3 shift)))
     (xa-asm a15
       (vmovdqu-my 4 (+ out-off 64) 0) (vmovdqu-my 4 (+ out-off 160) 1)
@@ -2079,12 +2001,9 @@
          (a6 (xa-r5x-vmem (xa-r5x-vex (xa-r5x-vmem (xa-r5x-vmem a5 1 0 2 111 6 4 (+ base 42)) 1 0 2 111 8 4 (+ base 112)) 3 0 0 6 15 6 8 14) 1 0 2 111 7 4 (+ base 56)))
          ;; Reverse even diagonals (0, 2, 4, 6) via rev16 in xmm15 -> transpose -> rows 0..7 in xmm 0,2,4,6,8,9,10,11!
          (a7 (xa-r5x-tr8x8-reg
-               (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vmem a6 1 0 2 111 15 4 rev-off)
-                 2 0 0 0 0 0 15 -1) 2 0 0 2 0 2 15 -1) 2 0 0 4 0 4 15 -1) 2 0 0 6 0 6 15 -1))))
+               (xa-r5x-vexs (xa-r5x-vmem a6 1 0 2 111 15 4 rev-off) "2 0 0 0 0 0 15 -1;2 0 0 2 0 2 15 -1;2 0 0 4 0 4 15 -1;2 0 0 6 0 6 15 -1"))))
     ;; Cyclic LEFT-rotate row r (r=1..7) by r words (`vpalignr x_r, x_r, x_r, 2*r`) into xmm0..xmm7!
-    (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a7
-      3 0 0 2 15 1 2 2) 3 0 0 4 15 2 4 4) 3 0 0 6 15 3 6 6)
-      3 0 0 8 15 4 8 8) 3 0 0 9 15 5 9 10) 3 0 0 10 15 6 10 12) 3 0 0 11 15 7 11 14)))
+    (xa-r5x-vexs a7 "3 0 0 2 15 1 2 2;3 0 0 4 15 2 4 4;3 0 0 6 15 3 6 6;3 0 0 8 15 4 8 8;3 0 0 9 15 5 9 10;3 0 0 10 15 6 10 12;3 0 0 11 15 7 11 14")))
 
 ;; Emit flt 15 bpp=8 (Batched Progressive Strip Dequant + 15-diag In-Reg Inverse Zigzag + Pure-VEX AVX2 IDCT).
 ;; Entry: r11=bw, rsi=dp(strip u8), rdx=rp(coef u8 at by0), rcx=pp(qzz: [0..127]=s16 q[64], [128..191]=u8 zz[64]), r8=nblk_rows.
@@ -2115,9 +2034,7 @@
                (vmovdqu-ym 0 3 0) (vmovdqu-ym 1 3 32) (vmovdqu-ym 2 3 64) (vmovdqu-ym 3 3 96)))
          ;; Zero lane 0 (DC) in ymm0 via vpxor/vpinsrw or check [r3+2..127]: simpler — mask low 16b of ymm0!
          ;; vpor ymm4=ymm1|ymm2|ymm3; check ymm4==0 && (ymm0 with low 16b masked)==0 via scalar/VEX!
-         (a2 (xa-asm (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a1
-               1 0 1 1 235 4 2 -1) 1 0 1 4 235 4 3 -1) 1 0 1 5 239 5 5 -1)
-               1 0 1 4 117 4 5 -1) 1 0 1 0 215 0 4 -1) 1 0 1 0 117 6 5 -1)
+         (a2 (xa-asm (xa-r5x-vexs a1 "1 0 1 1 235 4 2 -1;1 0 1 4 235 4 3 -1;1 0 1 5 239 5 5 -1;1 0 1 4 117 4 5 -1;1 0 1 0 215 0 4 -1;1 0 1 0 117 6 5 -1")
                (movsx-rr 32 0 0) (cmp-ri 0 -1) (jcc "ne" "Lr5jpi_full")))
          (a3 (xa-asm (xa-r5x-vex a2 1 0 1 0 215 0 6 -1)
                (or-ri 0 3) (movsx-rr 32 0 0) (cmp-ri 0 -1) (jcc "ne" "Lr5jpi_full")
@@ -2139,8 +2056,7 @@
                ;; Full dequant + 15-diagonal in-register inverse zigzag + pure-VEX AVX2 2D IDCT (ZERO scalar scatter, ZERO stall!).
                (label "Lr5jpi_full")
                (vmovdqu-ym 4 15 0) (vmovdqu-ym 5 15 32) (vmovdqu-ym 6 15 64) (vmovdqu-ym 7 15 96)))
-         (a6 (xa-asm (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a5
-               1 0 1 0 213 0 4 -1) 1 0 1 1 213 1 5 -1) 1 0 1 2 213 2 6 -1) 1 0 1 3 213 3 7 -1)
+         (a6 (xa-asm (xa-r5x-vexs a5 "1 0 1 0 213 0 4 -1;1 0 1 1 213 1 5 -1;1 0 1 2 213 2 6 -1;1 0 1 3 213 3 7 -1")
                (vmovdqu-my 4 128 0) (vmovdqu-my 4 160 1) (vmovdqu-my 4 192 2) (vmovdqu-my 4 224 3)))
          ;; In-register 15-diagonal inverse zigzag -> xmm0..xmm7 -> zero-stack 2D AVX2 IDCT directly into [r14 + r*stride(r6)]!
          (a14 (xa-asm (xa-r5x-idct-2d-inreg-regs (xa-asm (xa-r5x-izz16-load a6 128 544) (mov-rm 6 4 416)) 576 14 6)
@@ -2194,7 +2110,8 @@
                (label 16)
                (cmp-ri 9 2) (jcc "e" 25) (cmp-ri 9 4) (jcc "e" 7)
                (mov-rr 0 11) (and-ri 0 16) (cmp-ri 0 0) (jcc "e" 28) (jmp 5)))
-         (a1 (xa-r5x-jpeg-prog-safe-onto
+         (a1 (xa-r5x-resize-onto
+               (xa-r5x-jpeg-prog-safe-onto
                (xa-r5x-jpeg-prog-idct-onto
                  (xa-r5x-jpeg-prog-dc-onto
                  (xa-r5x-jpeg-prog-ac-onto
@@ -2209,7 +2126,7 @@
                                  (xa-r5x-png-bpp12-onto
                                    (xa-r5x-png-paeth-onto
                                      (xa-r5x-png-sub-avg-onto
-                                       (xa-r5x-png-up-onto a0))))))))))))))))))
+                                       (xa-r5x-png-up-onto a0)))))))))))))))))))
     (reverse (xa-asm a1 (label 28) (xor-rr 0 0) (label 29) (ret)))))
 
 ;; ---------------------------------------------------------------------------
@@ -2318,19 +2235,13 @@
          (a1 (xa-asm a0 (cmp-ri 8 2) (jcc "ne" "Lr5v_cc_sse") (cmp-ri 1 8) (jcc "b" "Lr5v_cc_sse")
                (mov-rr 9 1) (and-ri 9 -8) (mov-rr 0 9)))
          ;; Broadcast xmm3..7 -> ymm3..7 via vinserti128.
-         (a2 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a1
-               3 0 1 3 56 3 3 1) 3 0 1 4 56 4 4 1) 3 0 1 5 56 5 5 1) 3 0 1 6 56 6 6 1) 3 0 1 7 56 7 7 1))
+         (a2 (xa-r5x-vexs a1 "3 0 1 3 56 3 3 1;3 0 1 4 56 4 4 1;3 0 1 5 56 5 5 1;3 0 1 6 56 6 6 1;3 0 1 7 56 7 7 1"))
          ;; AVX2 8px/iter loop.
-         (a3 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
+         (a3 (xa-r5x-vexs (xa-r5x-vex
                (xa-asm a2 (label "Lr5v_cc_avx") (vmovdqu-ym 0 6 0))
-               1 0 1 1 113 4 0 8) 1 0 1 1 213 2 3 -1) 1 0 1 2 113 4 2 5)
-               1 0 1 2 114 6 2 16) 1 0 1 2 219 2 6 -1) 1 0 1 0 252 0 2 -1))
-         (a4 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
-               (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a3
-               1 0 1 1 213 1 4 -1) 1 0 1 1 113 4 1 5)
-               1 0 1 2 113 6 0 8) 1 0 1 2 113 4 2 8) 1 0 1 2 114 2 2 16)
-               1 0 1 2 213 2 5 -1) 1 0 1 2 113 4 2 5)
-               1 0 1 1 253 1 2 -1) 1 0 1 1 219 1 7 -1) 1 0 1 0 252 0 1 -1))
+               1 0 1 1 113 4 0 8) "1 0 1 1 213 2 3 -1;1 0 1 2 113 4 2 5;1 0 1 2 114 6 2 16;1 0 1 2 219 2 6 -1;1 0 1 0 252 0 2 -1"))
+         (a4 (xa-r5x-vexs (xa-r5x-vex
+               (xa-r5x-vexs a3 "1 0 1 1 213 1 4 -1;1 0 1 1 113 4 1 5;1 0 1 2 113 6 0 8;1 0 1 2 113 4 2 8") 1 0 1 2 114 2 2 16) "1 0 1 2 213 2 5 -1;1 0 1 2 113 4 2 5;1 0 1 1 253 1 2 -1;1 0 1 1 219 1 7 -1;1 0 1 0 252 0 1 -1"))
          (a5 (xa-asm a4 (vmovdqu-my 6 0 0) (add-ri 6 32) (sub-ri 9 8) (jcc "ne" "Lr5v_cc_avx")
                (vzeroupper) (jmp 29)
                ;; SSE2 4px/iter loop.
@@ -2586,19 +2497,16 @@
                (movdqu-xm 2 4 (+ in-off 32)) (movdqu-xm 3 4 (+ in-off 48))
                (movdqu-xm 4 4 (+ in-off 64)) (movdqu-xm 5 4 (+ in-off 80))
                (movdqu-xm 6 4 (+ in-off 96)) (movdqu-xm 7 4 (+ in-off 112))))
-         (a1 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
-               (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a0
-                 1 0 0 0 253 8 7 -1) 1 0 0 1 253 9 6 -1) 1 0 0 2 253 10 5 -1) 1 0 0 3 253 11 4 -1)
-               1 0 0 0 249 0 7 -1) 1 0 0 1 249 1 6 -1) 1 0 0 2 249 2 5 -1) 1 0 0 3 249 3 4 -1))
-         (a2 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a1
-               1 0 0 8 253 4 11 -1) 1 0 0 8 249 5 11 -1) 1 0 0 9 253 6 10 -1) 1 0 0 9 249 7 10 -1))
+         (a1 (xa-r5x-vexs (xa-r5x-vex
+               (xa-r5x-vexs a0 "1 0 0 0 253 8 7 -1;1 0 0 1 253 9 6 -1;1 0 0 2 253 10 5 -1;1 0 0 3 253 11 4 -1")
+               1 0 0 0 249 0 7 -1) "1 0 0 1 249 1 6 -1;1 0 0 2 249 2 5 -1;1 0 0 3 249 3 4 -1"))
+         (a2 (xa-r5x-vexs a1 "1 0 0 8 253 4 11 -1;1 0 0 8 249 5 11 -1;1 0 0 9 253 6 10 -1;1 0 0 9 249 7 10 -1"))
          (a3 (xa-r5x-vpair8 (xa-r5x-vpair8 (xa-r5x-vpair8 (xa-r5x-vpair8 a2 8 4 6 15) 9 7 5 15) 10 3 2 15) 11 1 0 15))
          (a4 (xa-r5x-vex (xa-r5x-vsplat32 a3 0 0 (xa-r5x-p16 1 1)) 1 0 1 8 245 0 0 -1))
          (a5 (xa-r5x-vex (xa-r5x-vsplat32 a4 1 0 (xa-r5x-p16 1 -1)) 1 0 1 8 245 1 1 -1))
          (a6 (if p2
                (let ((b0 (xa-r5x-vsplat32 a5 12 0 2)))
-                 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex b0 1 0 1 0 254 0 12 -1) 1 0 1 1 254 1 12 -1)
-                   1 0 1 0 114 4 0 2) 1 0 1 1 114 4 1 2))
+                 (xa-r5x-vexs b0 "1 0 1 0 254 0 12 -1;1 0 1 1 254 1 12 -1;1 0 1 0 114 4 0 2;1 0 1 1 114 4 1 2"))
                (xa-r5x-vex (xa-r5x-vex a5 1 0 1 0 114 6 0 2) 1 0 1 1 114 6 1 2)))
          (a7 (xa-r5x-vsplat32 (xa-asm a6 (vmovdqu-my 4 out-off 0) (vmovdqu-my 4 (+ out-off 128) 1)) 12 0 bias))
          (a8 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vsplat32 a7 2 0 (xa-r5x-p16 4433 10703))
@@ -2651,12 +2559,10 @@
 
 ;; Emit AVX2 64-entry i64 range check (1 <= qp[0..63] <= 255) before mutating wsp; jumps to label 11 on OOB.
 (def- xa-r5x-fdct-chkq-avx (acc)
-  (let* ((a0 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-asm acc (mov-ri 0 1)) 1 0 0 0 110 1 0 -1)
-               2 0 1 0 89 1 1 -1) 1 0 1 0 239 0 0 -1))
+  (let* ((a0 (xa-r5x-vexs (xa-asm acc (mov-ri 0 1)) "1 0 0 0 110 1 0 -1;2 0 1 0 89 1 1 -1;1 0 1 0 239 0 0 -1"))
          (a1 (xa-r5x-vex (xa-r5x-vex (xa-asm a0 (mov-ri 0 255)) 1 0 0 0 110 2 0 -1) 2 0 1 0 89 2 2 -1))
          (a2 (xa-asm a1 (mov-rr 10 8) (mov-ri 9 16) (label "Lr5f_chkq_lp") (vmovdqu-ym 3 10 0)))
-         (a3 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a2
-               1 0 1 3 251 4 1 -1) 1 0 1 2 251 5 3 -1) 1 0 1 4 235 4 5 -1) 1 0 1 0 235 0 4 -1))
+         (a3 (xa-r5x-vexs a2 "1 0 1 3 251 4 1 -1;1 0 1 2 251 5 3 -1;1 0 1 4 235 4 5 -1;1 0 1 0 235 0 4 -1"))
          (a4 (xa-asm a3 (add-ri 10 32) (sub-ri 9 1) (jcc "ne" "Lr5f_chkq_lp"))))
     ;; vmovmskpd eax, ymm0 (`C5 FD 50 C0`): non-zero iff any (q - 1) | (255 - q) has sign bit set.
     (xa-asm (xa-r5x-raw a4 '(197 253 80 192)) (cmp-ri 0 0) (jcc "ne" 11))))
@@ -2669,21 +2575,18 @@
          (a1 (xa-asm (xa-r5x-zero-64q-avx a0 0) (label 8)
                (vmovdqu-ym 1 12 0) (vmovdqu-ym 3 8 0) (vmovdqu-ym 4 8 32)))
          ;; ymm2 = |v0..v7|; ymm3 = q[0..7] (i32); ymm5 = 4*q[0..7]; ymm4 = (4*q > |v|).
-         (a2 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
+         (a2 (xa-r5x-vexs (xa-r5x-vex
                (xa-r5x-vex (xa-r5x-vex a1 2 0 1 0 30 2 1 -1) 1 0 1 0 112 3 3 8)
-               1 0 1 0 112 4 4 8) 3 1 1 0 0 3 3 216) 3 1 1 0 0 4 4 216)
-               3 0 1 3 56 3 4 1) 1 0 1 5 114 6 3 2) 1 0 1 5 102 4 2 -1))
+               1 0 1 0 112 4 4 8) "3 1 1 0 0 3 3 216;3 1 1 0 0 4 4 216;3 0 1 3 56 3 4 1;1 0 1 5 114 6 3 2;1 0 1 5 102 4 2 -1"))
          ;; vmovmskps eax, ymm4 (`C5 FC 50 C4`), invert -> nonzero mask; skip chunk if 0.
          (a3 (xa-asm (xa-r5x-raw a2 '(197 252 80 196)) (xor-ri 0 255) (cmp-ri 0 0) (jcc "e" 10)))
          ;; Vectorized 8-wide quant: ymm2 = (|v| + 4*q) >> 3; ymm7 = all-ones; vpgatherdd ymm6, [rbx + ymm3*4], ymm7.
-         (a4 (xa-r5x-raw (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a3
-               1 0 1 2 254 2 5 -1) 1 0 1 2 114 2 2 3) 1 0 1 7 118 7 7 -1)
+         (a4 (xa-r5x-raw (xa-r5x-vexs a3 "1 0 1 2 254 2 5 -1;1 0 1 2 114 2 2 3;1 0 1 7 118 7 7 -1")
                '(196 226 69 144 52 155)))
          ;; Even lanes: ymm5 = (u_e * r_e) >> 24; odd lanes: shift right 4B, mul, >> 24, shift left 4B; combine + vpsignd.
-         (a5 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex
+         (a5 (xa-r5x-vexs (xa-r5x-vex
                (xa-r5x-vex (xa-r5x-vex a4 1 0 1 2 244 5 6 -1) 1 0 1 5 115 2 5 24)
-               1 0 1 2 115 3 2 4) 1 0 1 6 115 3 6 4) 1 0 1 2 244 2 6 -1)
-               1 0 1 2 115 2 2 24) 1 0 1 2 115 7 2 4) 1 0 1 5 235 2 2 -1) 2 0 1 2 10 2 1 -1))
+               1 0 1 2 115 3 2 4) "1 0 1 6 115 3 6 4;1 0 1 2 244 2 6 -1;1 0 1 2 115 2 2 24;1 0 1 2 115 7 2 4;1 0 1 5 235 2 2 -1;2 0 1 2 10 2 1 -1"))
          (a6 (xa-asm a5 (vmovdqu-my 4 16 2) (label 9)))
          ;; bsf rdx, rax (`48 0F BC D0`): scatter guaranteed-nonzero quantized value to wsp[coff + zz] and update last_nz.
          (a7 (xa-asm (xa-r5x-raw a6 '(72 15 188 208))
