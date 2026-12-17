@@ -306,10 +306,11 @@
 ;; Compile x86-64 user functions with optional backend IR checks.
 (def xa-obj-x64-compile-fns-td-ir (funcs fn-lbl-map data-map cmod ra-tgt td check-p acc)
   (let* ((flm (xa-be-x64-fpx-label-map fn-lbl-map))
+         (tfuncs (xa-air-ipa-svnm-tag-fns-x64 funcs flm))
          (qs-p (and (not (null td)) (xa-tgt-coff-p td) (not (xa-cmod-sandbox-p cmod)))))
-    (xa-obj-x64-compile-fns-td-loop funcs flm data-map cmod ra-tgt td check-p
-      (xa-be-x64-compute-sv-lbls funcs flm)
-      (xa-be-x64-compute-nogc-fns funcs) (xa-be-x64-mk-nhr-ctx funcs ra-tgt) nil qs-p acc)))
+    (xa-obj-x64-compile-fns-td-loop tfuncs flm data-map cmod ra-tgt td check-p
+      (xa-be-x64-compute-sv-lbls tfuncs flm)
+      (xa-be-x64-compute-nogc-fns tfuncs) (xa-be-x64-mk-nhr-ctx tfuncs ra-tgt) nil qs-p acc)))
 
 ;; Runtime object bodies inherit checked whole-runtime FP feature preconditions from the template shards.
 (def xa-obj-x64-compile-rt-td (funcs fn-lbl-map data-map cmod ra-tgt td)
