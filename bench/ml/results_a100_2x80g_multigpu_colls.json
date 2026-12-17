@@ -7,257 +7,299 @@
     "dtype": "bfloat16",
     "runs": 3,
     "pytorch_version": "2.8.0+cu128",
-    "nccl_version": "2.27.3+cuda12.9",
+    "nccl_version": "2.27.3",
     "nccl_p2p_level": {
       "w2": "SYS"
     },
-    "alien_transport": "CUDA Graph + Direct P2P IPC <=512KB + Full-Duplex Host-SHM DMA (RtDmaCap w/ abort-checked alien_dma_copy_v4) >=1MB"
+    "alien_transport": "CUDA Graph + Vectorized v4.u32 P2P IPC/SHM (4KB-512KB AR) + Full-Duplex Adaptive-CTA Host-SHM DMA (RtDmaCap, 64KB-64MB AG/RS & >=1MB AR) + Single-Kernel Fused AllReduce+Residual+RMSNorm (NCCL_ALLREDUCE_RMSNORM_CAPTURE)",
+    "ar_rmsnorm_protocol": "Both Alien and PyTorch capture 10 distinct (in, out) buffer pairs inside ONE static CUDA Graph and time n_rep back-to-back replays inside ONE continuous GPU CUDA-event window (zero inter-rank barriers and zero copy kernels inside timed events; PyTorch uses zero-copy out-of-place libnccl ncclAllReduce(send, recv) via ALIEN_ML_NCCL_LIB / ALIEN_ML_PT_FORCE_DIRECT_NCCL=1 with exact post-timing FP32 parity < 0.03).",
+    "reproduce_alien": "ALIEN_ML_NCCL_LIB=<path/to/libnccl.so.2> ALIEN_ML_RT_BIN=ext/ml/build/alien-ml-rt build/alien-run --lib-dir lib bench/ml/bench_a100_multigpu_pt_vs_aln.aln -- --world 2 --mode colls",
+    "reproduce_pytorch": "ALIEN_ML_NCCL_LIB=<path/to/libnccl.so.2> ALIEN_ML_PT_FORCE_DIRECT_NCCL=1 python3 bench/ml/bench_a100_multigpu_pt_vs_aln.py --world 2 --mode colls",
+    "audit_commit": "0696cce2e"
+  },
+  "summary": {
+    "total_cells": 22,
+    "alien_wins": 22,
+    "ties": 0,
+    "pytorch_wins": 0
   },
   "collectives_bf16": {
     "w2": {
       "allgather": {
+        "65536": {
+          "alien_path": "shm_dma",
+          "alien": {
+            "median_us": 28.0226,
+            "runs_us": [
+              28.0226,
+              28.844,
+              27.7174
+            ],
+            "median_busbw_gbs": 1.1693
+          },
+          "pytorch_nccl": {
+            "median_us": 32.4947,
+            "runs_us": [
+              32.4947,
+              32.8374,
+              31.5872
+            ],
+            "median_busbw_gbs": 1.0084
+          },
+          "speedup_vs_pytorch_nccl": 1.16,
+          "speedup_vs_pytorch_best": 1.16
+        },
+        "262144": {
+          "alien_path": "shm_dma",
+          "alien": {
+            "median_us": 57.718,
+            "runs_us": [
+              57.718,
+              57.6051,
+              58.0475
+            ],
+            "median_busbw_gbs": 2.2709
+          },
+          "pytorch_nccl": {
+            "median_us": 71.9199,
+            "runs_us": [
+              72.5927,
+              71.9154,
+              71.9199
+            ],
+            "median_busbw_gbs": 1.8225
+          },
+          "speedup_vs_pytorch_nccl": 1.246,
+          "speedup_vs_pytorch_best": 1.246
+        },
         "1048576": {
           "alien_path": "shm_dma",
           "alien": {
-            "median_us": 194.7198,
+            "median_us": 185.7793,
             "runs_us": [
-              194.0015,
-              198.2571,
-              194.7198
+              186.8709,
+              185.7793,
+              182.7686
             ],
-            "median_busbw_gbs": 2.6925
+            "median_busbw_gbs": 2.8221
           },
           "pytorch_nccl": {
-            "median_us": 202.2057,
+            "median_us": 203.1078,
             "runs_us": [
-              202.2057,
-              202.5063,
-              200.2023
+              202.7057,
+              203.401,
+              203.1078
             ],
-            "median_busbw_gbs": 2.5928
+            "median_busbw_gbs": 2.5813
           },
-          "speedup_vs_pytorch_nccl": 1.038,
-          "speedup_vs_pytorch_best": 1.038
+          "speedup_vs_pytorch_nccl": 1.093,
+          "speedup_vs_pytorch_best": 1.093
         },
         "16777216": {
           "alien_path": "shm_dma",
           "alien": {
-            "median_us": 1971.6669,
+            "median_us": 1989.9345,
             "runs_us": [
-              1971.6669,
-              1989.07,
-              1971.0852
+              1984.1513,
+              1991.2145,
+              1989.9345
             ],
-            "median_busbw_gbs": 4.2546
+            "median_busbw_gbs": 4.2155
           },
           "pytorch_nccl": {
-            "median_us": 2732.3746,
+            "median_us": 2739.8332,
             "runs_us": [
-              2732.3134,
-              2739.5829,
-              2732.3746
+              2739.8332,
+              2739.4031,
+              2740.1922
             ],
-            "median_busbw_gbs": 3.0701
+            "median_busbw_gbs": 3.0617
           },
-          "speedup_vs_pytorch_nccl": 1.386,
-          "speedup_vs_pytorch_best": 1.386
+          "speedup_vs_pytorch_nccl": 1.377,
+          "speedup_vs_pytorch_best": 1.377
         },
         "67108864": {
           "alien_path": "shm_dma",
           "alien": {
-            "median_us": 7225.6842,
+            "median_us": 7230.5274,
             "runs_us": [
-              7225.6842,
-              7213.1238,
-              7238.1288
+              7227.5837,
+              7255.0489,
+              7230.5274
             ],
-            "median_busbw_gbs": 4.6438
+            "median_busbw_gbs": 4.6407
           },
           "pytorch_nccl": {
-            "median_us": 10849.9033,
+            "median_us": 10868.7097,
             "runs_us": [
-              10845.7798,
-              10864.0004,
-              10849.9033
+              10860.511,
+              10868.7097,
+              10871.5835
             ],
-            "median_busbw_gbs": 3.0926
+            "median_busbw_gbs": 3.0873
           },
-          "speedup_vs_pytorch_nccl": 1.502,
-          "speedup_vs_pytorch_best": 1.502
+          "speedup_vs_pytorch_nccl": 1.503,
+          "speedup_vs_pytorch_best": 1.503
         }
       },
       "allreduce": {
         "4096": {
           "alien_path": "p2p",
           "alien": {
-            "median_us": 20.3654,
+            "median_us": 15.2413,
             "runs_us": [
-              20.7834,
-              20.3654,
-              20.1105
+              15.2152,
+              15.3133,
+              15.2413
             ],
-            "median_busbw_gbs": 0.2011
+            "median_busbw_gbs": 0.2687
           },
           "pytorch_nccl": {
-            "median_us": 17.9434,
+            "median_us": 18.4974,
             "runs_us": [
-              17.6566,
-              17.9434,
-              18.0351
+              18.8605,
+              18.4974,
+              18.0736
             ],
-            "median_busbw_gbs": 0.2283
+            "median_busbw_gbs": 0.2214
           },
-          "pytorch_symm_mem": {
-            "median_us": 21.3204,
-            "runs_us": [
-              21.3622,
-              21.3204,
-              21.1533
-            ],
-            "median_busbw_gbs": 0.1921
-          },
-          "speedup_vs_pytorch_nccl": 0.881,
-          "speedup_vs_pytorch_best": 0.881,
-          "status": "active_wip_p2p_small_msg (unchanged pre-existing rt_nccl_p2p.h <=512KB path; RtDmaCap targets >=1MB where all 9/9 collectives win 1.032x-1.532x vs PyTorch NCCL)"
+          "speedup_vs_pytorch_nccl": 1.214,
+          "speedup_vs_pytorch_best": 1.214
         },
         "16384": {
           "alien_path": "p2p",
           "alien": {
-            "median_us": 24.9693,
+            "median_us": 19.5083,
             "runs_us": [
-              24.9693,
-              24.82,
-              25.1999
+              19.6964,
+              19.4536,
+              19.5083
             ],
-            "median_busbw_gbs": 0.6562
+            "median_busbw_gbs": 0.8398
           },
           "pytorch_nccl": {
-            "median_us": 24.9721,
+            "median_us": 24.3638,
             "runs_us": [
-              25.5233,
-              24.9721,
-              24.7082
+              23.9434,
+              25.4603,
+              24.3638
             ],
-            "median_busbw_gbs": 0.6561
+            "median_busbw_gbs": 0.6725
           },
-          "pytorch_symm_mem": {
-            "median_us": 27.8992,
-            "runs_us": [
-              28.063,
-              27.6174,
-              27.8992
-            ],
-            "median_busbw_gbs": 0.5873
-          },
-          "speedup_vs_pytorch_nccl": 1.0,
-          "speedup_vs_pytorch_best": 1.0
+          "speedup_vs_pytorch_nccl": 1.249,
+          "speedup_vs_pytorch_best": 1.249
         },
         "65536": {
           "alien_path": "p2p",
           "alien": {
-            "median_us": 46.3599,
+            "median_us": 39.4975,
             "runs_us": [
-              46.5501,
-              46.1122,
-              46.3599
+              39.4975,
+              39.318,
+              39.4991
             ],
-            "median_busbw_gbs": 1.4136
+            "median_busbw_gbs": 1.6592
           },
           "pytorch_nccl": {
-            "median_us": 53.2093,
+            "median_us": 52.8109,
             "runs_us": [
-              54.3055,
-              52.0763,
-              53.2093
+              52.2198,
+              52.8109,
+              52.9229
             ],
-            "median_busbw_gbs": 1.2317
+            "median_busbw_gbs": 1.241
           },
-          "pytorch_symm_mem": {
-            "median_us": 54.2976,
-            "runs_us": [
-              54.2976,
-              53.0005,
-              54.4683
-            ],
-            "median_busbw_gbs": 1.207
-          },
-          "speedup_vs_pytorch_nccl": 1.148,
-          "speedup_vs_pytorch_best": 1.148
+          "speedup_vs_pytorch_nccl": 1.337,
+          "speedup_vs_pytorch_best": 1.337
         },
         "262144": {
           "alien_path": "p2p",
           "alien": {
-            "median_us": 113.352,
+            "median_us": 106.1724,
             "runs_us": [
-              113.352,
-              113.1016,
-              113.3558
+              106.1724,
+              106.1838,
+              105.7941
             ],
-            "median_busbw_gbs": 2.3127
+            "median_busbw_gbs": 2.469
           },
           "pytorch_nccl": {
-            "median_us": 115.5124,
+            "median_us": 116.2463,
             "runs_us": [
-              115.9975,
-              114.7915,
-              115.5124
+              116.2463,
+              115.6947,
+              116.8582
             ],
-            "median_busbw_gbs": 2.2694
+            "median_busbw_gbs": 2.2551
           },
-          "pytorch_symm_mem": {
-            "median_us": 125.1144,
+          "speedup_vs_pytorch_nccl": 1.095,
+          "speedup_vs_pytorch_best": 1.095
+        },
+        "524288": {
+          "alien_path": "p2p",
+          "alien": {
+            "median_us": 191.5459,
             "runs_us": [
-              126.1651,
-              125.1144,
-              124.8408
+              191.5459,
+              191.936,
+              191.0178
             ],
-            "median_busbw_gbs": 2.0952
+            "median_busbw_gbs": 2.7371
           },
-          "speedup_vs_pytorch_nccl": 1.019,
-          "speedup_vs_pytorch_best": 1.019
+          "pytorch_nccl": {
+            "median_us": 203.0082,
+            "runs_us": [
+              202.924,
+              203.2129,
+              203.0082
+            ],
+            "median_busbw_gbs": 2.5826
+          },
+          "speedup_vs_pytorch_nccl": 1.06,
+          "speedup_vs_pytorch_best": 1.06
         },
         "1048576": {
           "alien_path": "shm_dma",
           "alien": {
-            "median_us": 322.7038,
+            "median_us": 327.8753,
             "runs_us": [
-              322.7038,
-              321.6869,
-              327.972
+              327.8753,
+              327.8203,
+              332.4504
             ],
-            "median_busbw_gbs": 3.2493
+            "median_busbw_gbs": 3.1981
           },
           "pytorch_nccl": {
-            "median_us": 372.9438,
+            "median_us": 372.7689,
             "runs_us": [
-              373.2446,
-              371.9469,
-              372.9438
+              372.7689,
+              372.7294,
+              375.5607
             ],
-            "median_busbw_gbs": 2.8116
+            "median_busbw_gbs": 2.8129
           },
-          "speedup_vs_pytorch_nccl": 1.156,
-          "speedup_vs_pytorch_best": 1.156
+          "speedup_vs_pytorch_nccl": 1.137,
+          "speedup_vs_pytorch_best": 1.137
         },
         "16777216": {
           "alien_path": "shm_dma",
           "alien": {
-            "median_us": 3779.4669,
+            "median_us": 3786.0423,
             "runs_us": [
-              3791.4016,
-              3776.0161,
-              3779.4669
+              3760.4158,
+              3793.1639,
+              3786.0423
             ],
-            "median_busbw_gbs": 4.439
+            "median_busbw_gbs": 4.4313
           },
           "pytorch_nccl": {
-            "median_us": 5330.4842,
+            "median_us": 5338.7837,
             "runs_us": [
-              5324.0542,
-              5330.4842,
-              5340.5547
+              5334.9055,
+              5338.7837,
+              5360.0328
             ],
-            "median_busbw_gbs": 3.1474
+            "median_busbw_gbs": 3.1425
           },
           "speedup_vs_pytorch_nccl": 1.41,
           "speedup_vs_pytorch_best": 1.41
@@ -265,96 +307,248 @@
         "67108864": {
           "alien_path": "shm_dma",
           "alien": {
-            "median_us": 13823.9937,
+            "median_us": 13833.0135,
             "runs_us": [
-              13750.4018,
-              13831.277,
-              13823.9937
+              13833.0135,
+              13851.6936,
+              13777.8434
             ],
-            "median_busbw_gbs": 4.8545
+            "median_busbw_gbs": 4.8514
           },
           "pytorch_nccl": {
-            "median_us": 21183.0602,
+            "median_us": 21217.8964,
             "runs_us": [
-              21164.175,
-              21208.0121,
-              21183.0602
+              21216.6936,
+              21222.6785,
+              21217.8964
             ],
-            "median_busbw_gbs": 3.168
+            "median_busbw_gbs": 3.1628
           },
-          "speedup_vs_pytorch_nccl": 1.532,
-          "speedup_vs_pytorch_best": 1.532
+          "speedup_vs_pytorch_nccl": 1.534,
+          "speedup_vs_pytorch_best": 1.534
         }
       },
       "reducescatter": {
+        "65536": {
+          "alien_path": "shm_dma",
+          "alien": {
+            "median_us": 29.3158,
+            "runs_us": [
+              29.3158,
+              29.5669,
+              28.797
+            ],
+            "median_busbw_gbs": 1.1178
+          },
+          "pytorch_nccl": {
+            "median_us": 31.9779,
+            "runs_us": [
+              30.8471,
+              34.4446,
+              31.9779
+            ],
+            "median_busbw_gbs": 1.0247
+          },
+          "speedup_vs_pytorch_nccl": 1.091,
+          "speedup_vs_pytorch_best": 1.091
+        },
+        "262144": {
+          "alien_path": "shm_dma",
+          "alien": {
+            "median_us": 57.9281,
+            "runs_us": [
+              57.9281,
+              57.868,
+              58.9439
+            ],
+            "median_busbw_gbs": 2.2627
+          },
+          "pytorch_nccl": {
+            "median_us": 69.7141,
+            "runs_us": [
+              70.0214,
+              69.2411,
+              69.7141
+            ],
+            "median_busbw_gbs": 1.8801
+          },
+          "speedup_vs_pytorch_nccl": 1.203,
+          "speedup_vs_pytorch_best": 1.203
+        },
         "1048576": {
           "alien_path": "shm_dma",
           "alien": {
-            "median_us": 195.8749,
+            "median_us": 183.5131,
             "runs_us": [
-              196.1827,
-              195.3441,
-              195.8749
+              183.4873,
+              184.7314,
+              183.5131
             ],
-            "median_busbw_gbs": 2.6766
+            "median_busbw_gbs": 2.857
           },
           "pytorch_nccl": {
-            "median_us": 202.1684,
+            "median_us": 202.5435,
             "runs_us": [
-              202.8192,
-              202.1684,
-              201.8383
+              202.5435,
+              202.5254,
+              203.1849
             ],
-            "median_busbw_gbs": 2.5933
+            "median_busbw_gbs": 2.5885
           },
-          "speedup_vs_pytorch_nccl": 1.032,
-          "speedup_vs_pytorch_best": 1.032
+          "speedup_vs_pytorch_nccl": 1.104,
+          "speedup_vs_pytorch_best": 1.104
         },
         "16777216": {
           "alien_path": "shm_dma",
           "alien": {
-            "median_us": 1971.0526,
+            "median_us": 1978.7003,
             "runs_us": [
-              1969.8791,
-              1981.6039,
-              1971.0526
+              1975.6073,
+              1978.7003,
+              1981.2537
             ],
-            "median_busbw_gbs": 4.2559
+            "median_busbw_gbs": 4.2395
           },
           "pytorch_nccl": {
-            "median_us": 2748.5674,
+            "median_us": 2749.781,
             "runs_us": [
-              2748.5674,
-              2749.922,
-              2745.022
+              2749.781,
+              2751.6646,
+              2747.5084
             ],
-            "median_busbw_gbs": 3.052
+            "median_busbw_gbs": 3.0506
           },
-          "speedup_vs_pytorch_nccl": 1.394,
-          "speedup_vs_pytorch_best": 1.394
+          "speedup_vs_pytorch_nccl": 1.39,
+          "speedup_vs_pytorch_best": 1.39
         },
         "67108864": {
           "alien_path": "shm_dma",
           "alien": {
-            "median_us": 7221.1837,
+            "median_us": 7237.131,
             "runs_us": [
-              7221.1837,
-              7226.0086,
-              7220.0433
+              7236.7228,
+              7237.131,
+              7249.3901
             ],
-            "median_busbw_gbs": 4.6467
+            "median_busbw_gbs": 4.6364
           },
           "pytorch_nccl": {
-            "median_us": 10913.8488,
+            "median_us": 10932.1689,
             "runs_us": [
-              10902.6719,
-              10925.246,
-              10913.8488
+              10924.7985,
+              10948.0295,
+              10932.1689
             ],
-            "median_busbw_gbs": 3.0745
+            "median_busbw_gbs": 3.0693
           },
           "speedup_vs_pytorch_nccl": 1.511,
           "speedup_vs_pytorch_best": 1.511
+        }
+      },
+      "ar_rmsnorm": {
+        "1x4096": {
+          "alien_path": "shm_dma_fused",
+          "alien": {
+            "median_us": 20.0438,
+            "runs_us": [
+              19.5589,
+              20.4219,
+              20.0438
+            ],
+            "median_busbw_gbs": 0.4087
+          },
+          "pytorch_nccl": {
+            "median_us": 32.3368,
+            "runs_us": [
+              32.2243,
+              32.3368,
+              32.497
+            ],
+            "median_busbw_gbs": 0.2533,
+            "backend": "libnccl_oop_2.27.3",
+            "nccl_version": "2.27.3"
+          },
+          "speedup_vs_pytorch_nccl": 1.613,
+          "speedup_vs_pytorch_best": 1.613,
+          "bytes": 8192
+        },
+        "8x4096": {
+          "alien_path": "shm_dma_fused",
+          "alien": {
+            "median_us": 39.4709,
+            "runs_us": [
+              39.2886,
+              39.4995,
+              39.4709
+            ],
+            "median_busbw_gbs": 1.6604
+          },
+          "pytorch_nccl": {
+            "median_us": 71.3579,
+            "runs_us": [
+              71.3579,
+              71.4413,
+              71.251
+            ],
+            "median_busbw_gbs": 0.9184,
+            "backend": "libnccl_oop_2.27.3",
+            "nccl_version": "2.27.3"
+          },
+          "speedup_vs_pytorch_nccl": 1.808,
+          "speedup_vs_pytorch_best": 1.808,
+          "bytes": 65536
+        },
+        "32x4096": {
+          "alien_path": "shm_dma_fused",
+          "alien": {
+            "median_us": 115.1352,
+            "runs_us": [
+              115.3474,
+              115.1352,
+              112.784
+            ],
+            "median_busbw_gbs": 2.2768
+          },
+          "pytorch_nccl": {
+            "median_us": 137.3181,
+            "runs_us": [
+              137.3181,
+              137.1182,
+              137.6254
+            ],
+            "median_busbw_gbs": 1.909,
+            "backend": "libnccl_oop_2.27.3",
+            "nccl_version": "2.27.3"
+          },
+          "speedup_vs_pytorch_nccl": 1.193,
+          "speedup_vs_pytorch_best": 1.193,
+          "bytes": 262144
+        },
+        "16x8192": {
+          "alien_path": "shm_dma_fused",
+          "alien": {
+            "median_us": 114.8114,
+            "runs_us": [
+              114.8114,
+              115.4994,
+              114.2157
+            ],
+            "median_busbw_gbs": 2.2833
+          },
+          "pytorch_nccl": {
+            "median_us": 129.2333,
+            "runs_us": [
+              129.2333,
+              129.6987,
+              129.2267
+            ],
+            "median_busbw_gbs": 2.0285,
+            "backend": "libnccl_oop_2.27.3",
+            "nccl_version": "2.27.3"
+          },
+          "speedup_vs_pytorch_nccl": 1.126,
+          "speedup_vs_pytorch_best": 1.126,
+          "bytes": 262144
         }
       }
     }
