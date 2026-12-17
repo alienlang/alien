@@ -303647,11 +303647,11 @@ BJ U2 ^ !BJ0 xA8w
                        (xa-air-v-has-fact-p (nth 2 e) "nogc-imm")))))))
 
 ;; Runtime routines proven not to collect (wasm intrinsics, sys emulation, and the AArch64 kit's nogc list).
+;; Excludes allocating `rt_wasm_*` helpers (`retguard*`, `f64_from_num`, `vref1`, `fbip_f64_vec_set_slow`).
 (def xa-be-wasm-rt-nogc-p (nm)
   (or (and (fx>= (len nm) 8) (equal (sub nm 0 8) "rt_wasm_")
-           (not (equal nm "rt_wasm_retguard"))
-           (not (equal nm "rt_wasm_retguard_state"))
-           (not (equal nm "rt_wasm_f64_from_num")))
+           (not (xa-set-has nm
+                  " rt_wasm_retguard rt_wasm_retguard_state rt_wasm_f64_from_num rt_wasm_vref1 rt_wasm_fbip_f64_vec_set_slow ")))
       (equal nm "rt_rem_slot")
       (xa-be-a64-rt-nogc-p nm)))
 
@@ -312599,7 +312599,7 @@ BJ U2 ^ !BJ0 xA8w
                    ("has-u8v" ("u8_vec") " rt_b_bytes_from_tvec rt_b_fd_pread_u8 ")
                    ("has-slice" ("slice") nil) ("has-ext-bytes" ("ext_bytes") nil) ("has-mut-bytes" ("mut_bytes") nil)
                    ("has-map" ("_map" "parse_lisp" "wire_dec") " rt_b_make_map ")
-                   ("has-vec" ("_vec" "vecx" "parse_lisp" "wire_dec") " rt_b_xa_try ")
+                   ("has-vec" ("_vec" "vecx" "parse_lisp" "wire_dec") " rt_b_xa_try rt_wasm_vref1 ")
                    ("uses-try" nil " rt_b_xa_try ")
                    ("has-pid" nil " rt_b_spawn rt_b_self rt_b_make_pid ")
                    ("has-big" ("big" "rt_b_u64" "parse_lisp" "wire_dec" "i64_vec")

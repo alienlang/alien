@@ -1,0 +1,113 @@
+;; regress: modes=o1,o2
+;; Wasm32 GC-safepoint soundness regression for `rt_wasm_vref1` under `--wasm-compact` / `--wasm-embedded`:
+;; `rt_wasm_vref1` tail-calls `rt_b_vec_ref` -> `rt_vec_ref_raw`, which allocates via `rt_f64_box` (raw f64 structs)
+;; or `rt_i64_to_val` (raw i64 structs with >60-bit values). Callers and transitive callers must spill/reload live
+;; nursery pointers across `rt_wasm_vref1` under both normal GC (`stress=0`) and `alien_wasm_gc_stress(1)`.
+
+;; Trim trailing CR/LF characters from a string.
+(def- wvr-trim ((s str)) -> str
+  (let ((n (len s)))
+    (if (and (fx> n 0) (or (fx= (byte s (fx- n 1)) 10) (fx= (byte s (fx- n 1)) 13)))
+      (wvr-trim (sub s 0 (fx- n 1)))
+      s)))
+
+;; Run a subprocess and require exit code 0, returning stdout.
+(def- wvr-exec-ok ((lbl str) (cmd (list str))) -> str !exec
+  (let* ((r (sys-exec cmd ""))
+         (rc (at r 0))
+         (out (at r 1))
+         (err (at r 2)))
+    (if (fx= rc 0)
+      out
+      (error (cat "wasm32_vref1_gc_safepoint: " lbl " failed (rc=" (str rc) "): " err "\n" out)))))
+
+;; Discover an optional host executable via PATH.
+(def- wvr-find-bin ((name str)) -> str !exec
+  (let ((r (sys-exec (list "/bin/sh" "-c" (cat "command -v " name " 2>/dev/null || true")) "")))
+    (wvr-trim (at r 1))))
+
+;; Pure user-level fixture triggering `rt_wasm_vref1` on both raw f64 (`vec2f`) and raw i64 (`pair64`) structs.
+(def- wvr-fixture-src () -> str
+  (cat
+    "(defstruct vec2f (a f64) (b f64))\n"
+    "(defstruct pair64 (a i64) (b i64))\n"
+    "(def probe (s keep depth)\n"
+    "  (if (fx> depth 0)\n"
+    "    (probe s keep (fx- depth 1))\n"
+    "    (let* ((x1 (vec-ref s 1))\n"
+    "           (x2 (vec-ref s 1))\n"
+    "           (x3 (vec-ref s 1))\n"
+    "           (x4 (vec-ref s 1)))\n"
+    "      (if (eq x1 x4)\n"
+    "        (fx+ (car keep) (cdr keep))\n"
+    "        (fx+ (car keep) (fx+ (cdr keep) 1))))))\n"
+    "(def make-keep (a b)\n"
+    "  (if (fx> a 999999)\n"
+    "    (cons 0 0)\n"
+    "    (cons (fx+ a 100) (fx+ b 200))))\n"
+    "(def loop-test (s v i n)\n"
+    "  (if (fx>= i n)\n"
+    "    'all-ok\n"
+    "    (let* ((arg (if (fx= i 0) v s))\n"
+    "           (k (make-keep i (fx* i 2)))\n"
+    "           (r (probe arg k 0))\n"
+    "           (exp (fx+ (fx+ i 100) (fx+ (fx* i 2) (if (fx= i 0) 200 201)))))\n"
+    "      (if (fx= r exp)\n"
+    "        (loop-test s v (fx+ i 1) n)\n"
+    "        (list 'corrupted i r exp)))))\n"
+    "(def xa-cli-main () !io\n"
+    "  (let* ((sf (make-vec2f 1.25 2.5))\n"
+    "         (si (make-pair64 2000000000000000007 2000000000000000007))\n"
+    "         (v (vec 10 20)))\n"
+    "    (print (list (loop-test sf v 0 3000) (loop-test si v 0 3000)))\n"
+    "    0))\n"))
+
+;; Node.js runner verifying both normal GC (`stress=0`) and `alien_wasm_gc_stress(1)`.
+(def- wvr-node-script ((wpath str)) -> str
+  (cat
+    "const fs=require('fs');"
+    "const bytes=fs.readFileSync(" (format-sexp wpath) ");"
+    "if(!WebAssembly.validate(bytes)){console.error('invalid wasm');process.exit(2);}"
+    "const mod=new WebAssembly.Module(bytes);"
+    "for(const stress of [0,1]){"
+    "const inst=new WebAssembly.Instance(mod,{});"
+    "if(stress&&inst.exports.alien_wasm_gc_stress)inst.exports.alien_wasm_gc_stress(1);"
+    "const rc=inst.exports.main();"
+    "const ptr=inst.exports.alien_out_ptr?inst.exports.alien_out_ptr():0;"
+    "const len=inst.exports.alien_out_len?inst.exports.alien_out_len():0;"
+    "const txt=len>0?Buffer.from(new Uint8Array(inst.exports.memory.buffer,ptr,len)).toString('utf8').trim():'';"
+    "if(rc!==0||txt!=='(all-ok all-ok)'){console.error('stress='+stress+' rc='+rc+' out='+txt);process.exit(3);}"
+    "}"
+    "process.stdout.write('(all-ok all-ok)\\n');"))
+
+;; Compile and run the fixture under one Wasm32 flag set, checking exact parity with native output.
+(def- wvr-check-wasm ((node str) (src str) (wpath str) (want str) (flags (list str)) (lbl str)) -> i64 (!fs !exec)
+  (let* ((_c (wvr-exec-ok (cat "compile " lbl)
+               (append (list "./build/alien" "--target" "wasm32-unknown-unknown")
+                 (append flags (list "--verify-ir" "--file" src "--out-obj" wpath)))))
+         (got (wvr-trim (wvr-exec-ok (cat "run " lbl) (list node "-e" (wvr-node-script wpath))))))
+    (if (equal got want)
+      0
+      (error (cat "wasm32_vref1_gc_safepoint: " lbl " mismatch: got " got " want " want)))))
+
+;; Main entrypoint: verify native output and 5 Wasm32 modes (compact, embedded, O2 compact, no-eh, no-tail-call).
+(def main () -> i64 (!io !fs !exec)
+  (let* ((td (wvr-trim (wvr-exec-ok "mktemp" (list "mktemp" "-d" "/tmp/alien-wvr-XXXXXX"))))
+         (src (cat td "/vref1.aln"))
+         (nat (cat td "/vref1_nat"))
+         (_w (write-file src (wvr-fixture-src)))
+         (_cn (wvr-exec-ok "compile-nat" (list "./build/alien" "-O1" "--file" src "--out-elf" nat)))
+         (want (wvr-trim (wvr-exec-ok "run-nat" (list nat))))
+         (node (wvr-find-bin "node")))
+    (if (fx> (len node) 0)
+      (progn
+        (wvr-check-wasm node src (cat td "/cmp.wasm") want (list "--wasm-compact") "compact")
+        (wvr-check-wasm node src (cat td "/emb.wasm") want (list "--wasm-embedded") "embedded")
+        (wvr-check-wasm node src (cat td "/o2c.wasm") want (list "-O2" "--wasm-compact") "o2-compact")
+        (wvr-check-wasm node src (cat td "/neh.wasm") want (list "--wasm-compact" "--wasm-no-eh") "compact-no-eh")
+        (wvr-check-wasm node src (cat td "/ntc.wasm") want (list "--wasm-compact" "--wasm-no-tail-call") "compact-no-tail-call"))
+      0)
+    (let ((_rm (sys-exec (list "rm" "-rf" td) "")))
+      (if (equal want "(all-ok all-ok)")
+        (progn (print 42) 0)
+        (error (cat "wasm32_vref1_gc_safepoint: unexpected native output " want))))))
