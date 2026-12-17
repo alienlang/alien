@@ -704,11 +704,356 @@
          (semi-mis-ok (res/err-p (sj/dw-mp-ix-filter-item sc (pvec-empty) (pvec-push (pvec-empty) 0) ch nil))))
     (and cd-gc-ok cd-div-ok semi-span-ok semi-empty-ok semi-mis-ok)))
 
+;; Build a k-deep PlanSort chain for O(D) sql_render rope and column-propagation regression testing.
+(def- nest-sort-plan ((k i64) (cur p/DwPlan) (sk (pvec p/DwSortKey))) -> p/DwPlan
+  (if (fx<= k 0) cur (nest-sort-plan (fx- k 1) (p/PlanSort cur sk) sk)))
+
+;; Build a k-deep nested PlanWindow chain adding one alias per level for O(D) ucols propagation testing.
+(def- nest-win-plan ((k i64) (cur p/DwPlan)) -> p/DwPlan
+  (if (fx<= k 0) cur
+    (let ((ws (pvec-push (pvec-empty)
+                (p/make-dwwinspec (p/WinRowNumber) -1 (pvec-empty)
+                                  (pvec-push (pvec-empty) (p/make-dwsortkey 0 nil nil))
+                                  -1 0 1 (s/DwValNull) (cat "w" (str k))))))
+      (nest-win-plan (fx- k 1) (p/PlanWindow cur ws)))))
+
+;; Unsatisfiable WHERE (PlanEmpty) schema/arity preservation, PG fail-closed, and AQL keep-schema regressions.
+(def sql-render-empty-and-chain-regress () -> bool
+  (let* ((sc (match (s/dw-make-schema "orders"
+                      (s/dw-pvec-from-list (list (s/make-dwcoldef "id" (s/DwI64) nil)
+                                                 (s/make-dwcoldef "amt" (s/DwF64) t)))
+                      (pvec-empty))
+               ((res/Ok x) x) ((res/Err _) (error "orders sc"))))
+         (tbl (c/dw-table-from-stripes sc (pvec-empty)))
+         (tabs (map-put (make-map) "orders" tbl))
+         (scan (p/PlanScan "orders" (s/dw-pvec-from-list (list 0 1)) nil))
+         (unsat (p/PlanFilter scan (p/PredFalse)))
+         (sk0 (pvec-push (pvec-empty) (p/make-dwsortkey 0 nil nil)))
+         (agg-unsat (p/PlanHashAgg unsat (pvec-empty) (pvec-push (pvec-empty) (p/make-dwaggspec (p/AggSum) 1 nil "total"))))
+         (sort-unsat (p/PlanSort unsat sk0))
+         (proj-unsat (p/PlanProject unsat (pvec-push (pvec-empty) (p/ExprCol 0)) (pvec-push (pvec-empty) "id_out")))
+         (union-unsat (p/PlanSetOp (p/SetUnionAll) scan unsat))
+         (emp2 (p/PlanEmpty 2))
+         (sort-emp2 (p/PlanSort emp2 sk0))
+         (union-emp2 (p/PlanSetOp (p/SetUnionAll) scan emp2))
+         (agg-emp2 (p/PlanHashAgg emp2 (pvec-empty) (pvec-push (pvec-empty) (p/make-dwaggspec (p/AggSum) 1 nil "total"))))
+         (aql-agg-ok (match (aql/dw-aql-parse-plan-keep-schema tabs "(query :from orders :where (= 1 2) :select ((as (sum amt) total)))")
+                       ((res/Ok b) (match (sr/dw-render-query (sr/DialectPostgres) tabs (aql/dwaqlbound-plan b))
+                                     ((res/Ok rs) (equal (sr/renderedsql-sql rs)
+                                                         "SELECT SUM(amt) AS total FROM (SELECT id, amt FROM orders WHERE ($1 = $2)) AS _a"))
+                                     ((res/Err _) nil)))
+                       ((res/Err _) nil)))
+         (aql-ord-ok (match (aql/dw-aql-parse-plan-keep-schema tabs "(query :from orders :where (= 1 2) :select (id amt) :order ((asc id)))")
+                       ((res/Ok b) (match (sr/dw-render-query (sr/DialectPostgres) tabs (aql/dwaqlbound-plan b))
+                                     ((res/Ok rs) (and (fx>= (string-find (sr/renderedsql-sql rs) "FROM orders WHERE ($1 = $2)" 0) 0)
+                                                       (fx>= (string-find (sr/renderedsql-sql rs) "ORDER BY id ASC" 0) 0)))
+                                     ((res/Err _) nil)))
+                       ((res/Err _) nil)))
+         (aql-cte-ok (match (aql/dw-aql-parse-plan-keep-schema tabs "(with ((e (query :from orders :where (= 1 2)))) (query :from e :select (id)))")
+                       ((res/Ok b) (match (sr/dw-render-query (sr/DialectPostgres) tabs (aql/dwaqlbound-plan b))
+                                     ((res/Ok rs) (equal (sr/renderedsql-sql rs)
+                                                         "WITH e AS (SELECT id, amt FROM orders WHERE ($1 = $2)) SELECT id AS id FROM (SELECT id, amt FROM e) AS _p"))
+                                     ((res/Err _) nil)))
+                       ((res/Err _) nil)))
+         (cte-ren-ok (match (sr/dw-render-query (sr/DialectDuckDb) tabs
+                              (p/PlanWith "e" (s/dw-pvec-from-list (list "x" "y")) emp2
+                                          (p/PlanScan "e" (pvec-push (pvec-empty) 0) nil)))
+                       ((res/Ok rs) (equal (sr/renderedsql-sql rs)
+                                           "WITH e (x, y) AS (SELECT NULL AS _e0, NULL AS _e1 WHERE FALSE) SELECT x FROM e"))
+                       ((res/Err _) nil)))
+         (pg-emp-err (and (match (sr/dw-render-query (sr/DialectPostgres) tabs emp2)
+                            ((res/Err (s/DwErrUnsupported _)) t) (_ nil))
+                          (match (sr/dw-render-query (sr/DialectPostgres) tabs agg-emp2)
+                            ((res/Err (s/DwErrUnsupported _)) t) (_ nil))
+                          (match (sr/dw-render-query (sr/DialectPostgres) tabs union-emp2)
+                            ((res/Err (s/DwErrUnsupported _)) t) (_ nil))
+                          (match (sr/dw-render-query (sr/DialectPostgres) tabs (p/PlanEmpty 0))
+                            ((res/Err (s/DwErrUnsupported _)) t) (_ nil))))
+         (cap-4096-ok (and (match (sr/dw-render-query (sr/DialectDuckDb) tabs (p/PlanEmpty 4096))
+                             ((res/Ok rs) (fx>= (string-find (sr/renderedsql-sql rs) "NULL AS _e4095 WHERE FALSE" 0) 0))
+                             ((res/Err _) nil))
+                           (match (sr/dw-render-query (sr/DialectDuckDb) tabs (p/PlanEmpty 4097))
+                             ((res/Err (s/DwErrCorrupt _)) t) (_ nil))
+                           (match (sr/dw-render-query (sr/DialectPostgres) tabs (p/PlanEmpty 4097))
+                             ((res/Err (s/DwErrCorrupt _)) t) (_ nil))))
+         (opt-still-empty (match (p/dw-optimize-plan unsat) ((p/PlanEmpty 2) t) (_ nil)))
+         (keep-schema-ok (match (p/dw-optimize-plan-keep-schema unsat) ((p/PlanScan "orders" _ _) t) (_ nil)))
+         (deep512 (nest-sort-plan 512 (p/PlanScan "orders" (pvec-empty) nil) sk0))
+         (win64 (nest-win-plan 64 (p/PlanScan "orders" (pvec-empty) nil))))
+    (and opt-still-empty keep-schema-ok aql-agg-ok aql-ord-ok aql-cte-ok cte-ren-ok pg-emp-err cap-4096-ok
+         (match (sr/dw-render-query (sr/DialectPostgres) tabs agg-unsat)
+           ((res/Ok rs) (equal (sr/renderedsql-sql rs)
+                               "SELECT SUM(amt) AS total FROM (SELECT id, amt FROM orders WHERE FALSE) AS _a"))
+           ((res/Err _) nil))
+         (match (sr/dw-render-query (sr/DialectPostgres) tabs sort-unsat)
+           ((res/Ok rs) (equal (sr/renderedsql-sql rs)
+                               "SELECT * FROM (SELECT id, amt FROM orders WHERE FALSE) AS _s ORDER BY id ASC NULLS LAST"))
+           ((res/Err _) nil))
+         (match (sr/dw-render-query (sr/DialectPostgres) tabs proj-unsat)
+           ((res/Ok rs) (equal (sr/renderedsql-sql rs)
+                               "SELECT id AS id_out FROM (SELECT id, amt FROM orders WHERE FALSE) AS _p"))
+           ((res/Err _) nil))
+         (match (sr/dw-render-query (sr/DialectPostgres) tabs union-unsat)
+           ((res/Ok rs) (and (fx>= (string-find (sr/renderedsql-sql rs) "SELECT id, amt FROM orders WHERE FALSE" 0) 0)
+                             (fx< (string-find (sr/renderedsql-sql rs) "SELECT 1 WHERE FALSE" 0) 0)))
+           ((res/Err _) nil))
+         (match (sr/dw-render-query (sr/DialectDuckDb) tabs sort-emp2)
+           ((res/Ok rs) (equal (sr/renderedsql-sql rs)
+                               "SELECT * FROM (SELECT NULL AS _e0, NULL AS _e1 WHERE FALSE) AS _s ORDER BY _e0 ASC NULLS LAST"))
+           ((res/Err _) nil))
+         (match (sr/dw-render-query (sr/DialectSqlite) tabs union-emp2)
+           ((res/Ok rs) (fx>= (string-find (sr/renderedsql-sql rs) "SELECT NULL AS _e0, NULL AS _e1 WHERE FALSE" 0) 0))
+           ((res/Err _) nil))
+         (match (sr/dw-render-query (sr/DialectDuckDb) tabs agg-emp2)
+           ((res/Ok rs) (equal (sr/renderedsql-sql rs)
+                               "SELECT SUM(_e1) AS total FROM (SELECT NULL AS _e0, NULL AS _e1 WHERE FALSE) AS _a"))
+           ((res/Err _) nil))
+         (match (sr/dw-render-query (sr/DialectSqlite) tabs (p/PlanEmpty 0))
+           ((res/Ok rs) (equal (sr/renderedsql-sql rs) "SELECT 1 WHERE FALSE"))
+           ((res/Err _) nil))
+         (match (sr/dw-render-query (sr/DialectPostgres) tabs deep512)
+           ((res/Ok rs) (fx> (len (sr/renderedsql-sql rs)) 25000))
+           ((res/Err _) nil))
+         (match (sr/dw-render-query (sr/DialectPostgres) tabs win64)
+           ((res/Ok rs) (fx>= (string-find (sr/renderedsql-sql rs) "AS w1" 0) 0))
+           ((res/Err _) nil)))))
+
+;; Pin PlanOut output columns, join residual placeholder indexing, multi-CTE ordering, and keep-schema transitions.
+(def sql-render-cols-and-keep-schema-regress () -> bool
+  (let* ((sc1 (match (s/dw-make-schema "t1"
+                       (s/dw-pvec-from-list (list (s/make-dwcoldef "a" (s/DwI64) nil)
+                                                  (s/make-dwcoldef "b" (s/DwI64) nil)))
+                       (pvec-empty))
+                ((res/Ok x) x) ((res/Err _) (error "t1 sc"))))
+         (sc2 (match (s/dw-make-schema "t2"
+                       (s/dw-pvec-from-list (list (s/make-dwcoldef "x" (s/DwI64) nil)
+                                                  (s/make-dwcoldef "y" (s/DwI64) nil)))
+                       (pvec-empty))
+                ((res/Ok x) x) ((res/Err _) (error "t2 sc"))))
+         (tabs (map-put (map-put (make-map) "t1" (c/dw-table-from-stripes sc1 (pvec-empty)))
+                        "t2" (c/dw-table-from-stripes sc2 (pvec-empty))))
+         (s1 (p/PlanScan "t1" (s/dw-pvec-from-list (list 0 1)) nil))
+         (s2 (p/PlanScan "t2" (s/dw-pvec-from-list (list 0 1)) nil))
+         (k0 (pvec-push (pvec-empty) 0))
+         (sk0 (pvec-push (pvec-empty) (p/make-dwsortkey 0 nil nil)))
+         (sk01 (s/dw-pvec-from-list (list (p/make-dwsortkey 0 nil nil) (p/make-dwsortkey 1 nil nil))))
+         ;; 1. HashAgg output cols propagated to parent Sort (col 0 = b, col 1 = tot).
+         (agg-cols-ok
+           (match (sr/dw-render-query (sr/DialectPostgres) tabs
+                    (p/PlanSort (p/PlanHashAgg s1 (pvec-push (pvec-empty) 1)
+                                               (pvec-push (pvec-empty) (p/make-dwaggspec (p/AggSum) 0 nil "tot"))) sk01))
+             ((res/Ok rs) (equal (sr/renderedsql-sql rs)
+                                 "SELECT * FROM (SELECT b, SUM(a) AS tot FROM (SELECT a, b FROM t1) AS _a GROUP BY b) AS _s ORDER BY b ASC NULLS LAST, tot ASC NULLS LAST"))
+             ((res/Err _) nil)))
+         ;; 2. SetOp output cols come from LEFT child (a, b), not RIGHT child (x, y).
+         (setop-cols-ok
+           (match (sr/dw-render-query (sr/DialectPostgres) tabs
+                    (p/PlanSort (p/PlanSetOp (p/SetUnionAll) s1 s2) sk01))
+             ((res/Ok rs) (fx>= (string-find (sr/renderedsql-sql rs) "ORDER BY a ASC NULLS LAST, b ASC NULLS LAST" 0) 0))
+             ((res/Err _) nil)))
+         ;; 3. Projected PlanScan output col 0 is b (index 1 of t1), not a.
+         (scan-proj-ok
+           (match (sr/dw-render-query (sr/DialectPostgres) tabs
+                    (p/PlanSort (p/PlanScan "t1" (pvec-push (pvec-empty) 1) nil) sk0))
+             ((res/Ok rs) (equal (sr/renderedsql-sql rs) "SELECT * FROM (SELECT b FROM t1) AS _s ORDER BY b ASC NULLS LAST"))
+             ((res/Err _) nil)))
+         ;; 4. PlanWith output cols come from body (y2, x2) and propagate to parent Sort.
+         (with-cols-ok
+           (match (sr/dw-render-query (sr/DialectPostgres) tabs
+                    (p/PlanSort
+                      (p/PlanWith "c" (s/dw-pvec-from-list (list "a" "b")) s1
+                                  (p/PlanProject (p/PlanScan "c" (s/dw-pvec-from-list (list 0 1)) nil)
+                                                 (s/dw-pvec-from-list (list (p/ExprCol 1) (p/ExprCol 0)))
+                                                 (s/dw-pvec-from-list (list "b_out" "a_out"))))
+                      sk0))
+             ((res/Ok rs) (fx>= (string-find (sr/renderedsql-sql rs) "ORDER BY b_out ASC NULLS LAST" 0) 0))
+             ((res/Err _) nil)))
+         ;; 5. Semi and Anti join output cols equal left child cols (a, b) only; col 2 fails OOB.
+         (semi-pl (p/PlanHashJoin (p/JoinSemi) s1 s2 k0 k0 nil t))
+         (anti-pl (p/PlanHashJoin (p/JoinAnti) s1 s2 k0 k0 nil nil))
+         (semi-cols-ok
+           (and (match (sr/dw-render-query (sr/DialectPostgres) tabs (p/PlanSort semi-pl sk01))
+                  ((res/Ok rs) (fx>= (string-find (sr/renderedsql-sql rs) "ORDER BY a ASC NULLS LAST, b ASC NULLS LAST" 0) 0))
+                  ((res/Err _) nil))
+                (res/err-p (sr/dw-render-query (sr/DialectPostgres) tabs
+                             (p/PlanProject semi-pl (pvec-push (pvec-empty) (p/ExprCol 2)) (pvec-push (pvec-empty) "bad"))))
+                (match (sr/dw-render-query (sr/DialectPostgres) tabs (p/PlanSort anti-pl sk01))
+                  ((res/Ok rs) (fx>= (string-find (sr/renderedsql-sql rs) "ORDER BY a ASC NULLS LAST, b ASC NULLS LAST" 0) 0))
+                  ((res/Err _) nil))
+                (res/err-p (sr/dw-render-query (sr/DialectPostgres) tabs
+                             (p/PlanProject anti-pl (pvec-push (pvec-empty) (p/ExprCol 2)) (pvec-push (pvec-empty) "bad"))))))
+         ;; 6. Join residual uses right child's next-idx ($1 left, $2 right, $3 residual) and params [10, 20, 30].
+         (jresid-ok
+           (match (sr/dw-render-query (sr/DialectPostgres) tabs
+                    (p/PlanHashJoin (p/JoinInner)
+                      (p/PlanFilter s1 (p/PredCmp (p/CmpGt) (p/ExprCol 0) (p/ExprLit (s/DwValI64 10))))
+                      (p/PlanFilter s2 (p/PredCmp (p/CmpGt) (p/ExprCol 0) (p/ExprLit (s/DwValI64 20))))
+                      k0 k0
+                      (p/PredCmp (p/CmpLt) (p/ExprCol 1) (p/ExprLit (s/DwValI64 30))) t))
+             ((res/Ok rs)
+              (let ((sql (sr/renderedsql-sql rs)) (ps (sr/renderedsql-params rs)))
+                (and (fx>= (string-find sql "WHERE (a > $1)" 0) 0)
+                     (fx>= (string-find sql "WHERE (x > $2)" 0) 0)
+                     (fx>= (string-find sql "AND (_l.b < $3))" 0) 0)
+                     (equal ps (list (s/DwValI64 10) (s/DwValI64 20) (s/DwValI64 30))))))
+             ((res/Err _) nil)))
+         ;; 7. Multi-CTE (3 CTEs) order and separator exact pin.
+         (cte3-ok
+           (match (sr/dw-render-query (sr/DialectPostgres) tabs
+                    (p/PlanWith "c1" (pvec-push (pvec-empty) "a") (p/PlanScan "t1" k0 nil)
+                      (p/PlanWith "c2" (pvec-push (pvec-empty) "a") (p/PlanScan "c1" k0 nil)
+                        (p/PlanWith "c3" (pvec-push (pvec-empty) "a") (p/PlanScan "c2" k0 nil)
+                          (p/PlanScan "c3" k0 nil)))))
+             ((res/Ok rs) (equal (sr/renderedsql-sql rs)
+                                 "WITH c1 AS (SELECT a FROM t1), c2 AS (SELECT a FROM c1), c3 AS (SELECT a FROM c2) SELECT a FROM c3"))
+             ((res/Err _) nil)))
+         ;; 8. Keep-schema flag preserved through OfJoinR, OfWithB, OfSetOpR, filter-merge, and join-pushdown.
+         (ks-joinr-ok
+           (match (sr/dw-render-query (sr/DialectPostgres) tabs
+                    (p/PlanHashJoin (p/JoinInner) s1 (p/PlanFilter s2 (p/PredFalse)) k0 k0 nil t))
+             ((res/Ok rs) (fx>= (string-find (sr/renderedsql-sql rs) "SELECT x, y FROM t2 WHERE FALSE" 0) 0))
+             ((res/Err _) nil)))
+         (ks-withb-ok
+           (match (sr/dw-render-query (sr/DialectPostgres) tabs
+                    (p/PlanWith "c" (s/dw-pvec-from-list (list "a" "b")) s1
+                                (p/PlanFilter (p/PlanScan "c" (s/dw-pvec-from-list (list 0 1)) nil) (p/PredFalse))))
+             ((res/Ok rs) (fx>= (string-find (sr/renderedsql-sql rs) "SELECT a, b FROM c WHERE FALSE" 0) 0))
+             ((res/Err _) nil)))
+         (ks-setopr-ok
+           (match (sr/dw-render-query (sr/DialectPostgres) tabs
+                    (p/PlanSetOp (p/SetUnionAll) s1 (p/PlanFilter s2 (p/PredFalse))))
+             ((res/Ok rs) (fx>= (string-find (sr/renderedsql-sql rs) "SELECT x, y FROM t2 WHERE FALSE" 0) 0))
+             ((res/Err _) nil)))
+         (ks-fmerge-ok
+           (let ((fm (p/PlanFilter
+                       (p/PlanFilter (p/PlanDistinct s1)
+                                     (p/PredCmp (p/CmpGt) (p/ExprCol 0) (p/ExprLit (s/DwValI64 0))))
+                       (p/PredFalse))))
+             (and (match (p/dw-optimize-plan-keep-schema fm) ((p/PlanFilter (p/PlanDistinct _) _) t) (_ nil))
+                  (match (sr/dw-render-query (sr/DialectPostgres) tabs fm)
+                    ((res/Ok rs) (fx>= (string-find (sr/renderedsql-sql rs) "WHERE ((a > $1) AND FALSE)" 0) 0))
+                    ((res/Err _) nil)))))
+         (ks-jpush-ok
+           (let* ((j0 (p/PlanHashJoin (p/JoinInner) s1 s2 k0 k0 nil t))
+                  (pl-l (p/PlanFilter j0 (p/PredAnd (p/PredCmp (p/CmpEq) (p/ExprLit (s/DwValI64 1)) (p/ExprLit (s/DwValI64 2)))
+                                                    (p/PredCmp (p/CmpGt) (p/ExprCol 0) (p/ExprLit (s/DwValI64 5))))))
+                  (pl-r (p/PlanFilter j0 (p/PredAnd (p/PredCmp (p/CmpEq) (p/ExprLit (s/DwValI64 1)) (p/ExprLit (s/DwValI64 2)))
+                                                    (p/PredCmp (p/CmpGt) (p/ExprCol 2) (p/ExprLit (s/DwValI64 5)))))))
+             (and (match (sr/dw-render-query (sr/DialectPostgres) tabs pl-l)
+                    ((res/Ok rs) (fx>= (string-find (sr/renderedsql-sql rs) "FROM t1 WHERE" 0) 0))
+                    ((res/Err _) nil))
+                  (match (sr/dw-render-query (sr/DialectPostgres) tabs pl-r)
+                    ((res/Ok rs) (fx>= (string-find (sr/renderedsql-sql rs) "FROM t2 WHERE" 0) 0))
+                    ((res/Err _) nil)))))
+         ;; 9. Duplicate-name join disambiguation exactness with pre-existing suffix collision.
+         (sc-dup (match (s/dw-make-schema "d"
+                          (s/dw-pvec-from-list (list (s/make-dwcoldef "x" (s/DwI64) nil)
+                                                     (s/make-dwcoldef "x_1" (s/DwI64) nil)
+                                                     (s/make-dwcoldef "X" (s/DwI64) nil)))
+                          (pvec-empty))
+                   ((res/Ok x) x) ((res/Err _) (error "dup sc"))))
+         (td (map-put (make-map) "d" (c/dw-table-from-stripes sc-dup (pvec-empty))))
+         (sd (p/PlanScan "d" (pvec-empty) nil))
+         (dup-join-ok
+           (match (sr/dw-render-query (sr/DialectPostgres) td
+                    (p/PlanHashJoin (p/JoinInner) sd sd k0 k0 nil t))
+             ((res/Ok rs)
+              (fx>= (string-find (sr/renderedsql-sql rs)
+                                 "_l.x AS x, _l.x_1 AS x_1, _l.\"X\" AS \"X_2\", _r.x AS x_3, _r.x_1 AS x_1_1, _r.\"X\" AS \"X_4\"" 0) 0))
+             ((res/Err _) nil))))
+    (and agg-cols-ok setop-cols-ok scan-proj-ok with-cols-ok semi-cols-ok
+         jresid-ok cte3-ok ks-joinr-ok ks-withb-ok ks-setopr-ok ks-fmerge-ok ks-jpush-ok dup-join-ok)))
+
+;; Pin CTE column-name deduplication on joins, case-only CTE renames, HAVING keep-schema, and scan error order.
+(def sql-render-cte-dedup-and-pins-regress () -> bool
+  (let* ((sc1 (match (s/dw-make-schema "t1"
+                       (s/dw-pvec-from-list (list (s/make-dwcoldef "a" (s/DwI64) nil)
+                                                  (s/make-dwcoldef "b" (s/DwI64) nil)
+                                                  (s/make-dwcoldef "s" (s/DwStrView) nil)))
+                       (pvec-empty))
+                ((res/Ok x) x) ((res/Err _) (error "t1 sc"))))
+         (sc2 (match (s/dw-make-schema "t2"
+                       (s/dw-pvec-from-list (list (s/make-dwcoldef "a" (s/DwI64) nil)
+                                                  (s/make-dwcoldef "x" (s/DwI64) nil)
+                                                  (s/make-dwcoldef "s" (s/DwStrView) nil)))
+                       (pvec-empty))
+                ((res/Ok x) x) ((res/Err _) (error "t2 sc"))))
+         (tabs (map-put (map-put (make-map) "t1" (c/dw-table-from-stripes sc1 (pvec-empty)))
+                        "t2" (c/dw-table-from-stripes sc2 (pvec-empty))))
+         (s1 (p/PlanScan "t1" (s/dw-pvec-from-list (list 0 1)) nil))
+         (s2 (p/PlanScan "t2" (s/dw-pvec-from-list (list 0 1)) nil))
+         ;; 1. Join CTE without :select deduplicates duplicate join column names (PostgreSQL-safe).
+         (join-cte-cnt-ok
+           (match (aql/dw-aql-parse-plan-keep-schema tabs
+                    "(with ((e (query :from t1 :join ((inner t2 :on (= t1.a t2.a)))))) (query :from e :select ((count *))))")
+             ((res/Ok b)
+              (match (sr/dw-render-query (sr/DialectPostgres) tabs (aql/dwaqlbound-plan b))
+                ((res/Ok rs)
+                 (let ((sql (sr/renderedsql-sql rs)))
+                   (and (fx>= (string-find sql "WITH e AS (" 0) 0)
+                        (fx< (string-find sql "WITH e (a, b, s, a," 0) 0)
+                        (fx>= (string-find sql "SELECT a, b, s, a_1, x, s_1 FROM e" 0) 0))))
+                ((res/Err _) nil)))
+             ((res/Err _) nil)))
+         (join-cte-all-ok
+           (match (aql/dw-aql-parse-plan-keep-schema tabs
+                    "(with ((e (query :from t1 :join ((inner t2 :on (= t1.a t2.a)))))) (query :from e))")
+             ((res/Ok b)
+              (match (sr/dw-render-query (sr/DialectPostgres) tabs (aql/dwaqlbound-plan b))
+                ((res/Ok rs)
+                 (let ((sql (sr/renderedsql-sql rs)))
+                   (and (fx>= (string-find sql "WITH e AS (" 0) 0)
+                        (fx>= (string-find sql "SELECT a, b, s, a_1, x, s_1 FROM e" 0) 0))))
+                ((res/Err _) nil)))
+             ((res/Err _) nil)))
+         ;; 2. Explicit PlanWith with duplicate declared names deduplicates both column list and CTE scan.
+         (dup-cte-list-ok
+           (match (sr/dw-render-query (sr/DialectPostgres) tabs
+                    (p/PlanWith "e" (s/dw-pvec-from-list (list "a" "a")) s2
+                                (p/PlanScan "e" (s/dw-pvec-from-list (list 0 1)) nil)))
+             ((res/Ok rs)
+              (equal (sr/renderedsql-sql rs)
+                     "WITH e (a, a_1) AS (SELECT a, x FROM t2) SELECT a, a_1 FROM e"))
+             ((res/Err _) nil)))
+         ;; 3. Case-only CTE column rename ("A" vs body column "a") retains explicit quoted column list.
+         (case-cte-ok
+           (match (sr/dw-render-query (sr/DialectPostgres) tabs
+                    (p/PlanWith "e" (s/dw-pvec-from-list (list "A" "b")) s1
+                                (p/PlanScan "e" (pvec-push (pvec-empty) 0) nil)))
+             ((res/Ok rs)
+              (equal (sr/renderedsql-sql rs)
+                     "WITH e (\"A\", b) AS (SELECT a, b FROM t1) SELECT \"A\" FROM e"))
+             ((res/Err _) nil)))
+         ;; 4. HAVING over non-aggregate projection retains schema through final bind-sexp-lp pass.
+         (having-nonagg-ok
+           (match (aql/dw-aql-parse-plan-keep-schema tabs "(query :from t1 :select (a b) :having (= 1 2))")
+             ((res/Ok b)
+              (match (sr/dw-render-query (sr/DialectPostgres) tabs (aql/dwaqlbound-plan b))
+                ((res/Ok rs)
+                 (equal (sr/renderedsql-sql rs)
+                        "SELECT * FROM (SELECT a AS a, b AS b FROM (SELECT a, b, s FROM t1) AS _p) AS _f WHERE ($1 = $2)"))
+                ((res/Err _) nil)))
+             ((res/Err _) nil)))
+         ;; 5. Scan projection checks identifier validity before later OOB index bounds.
+         (bad-tbl (c/dw-table-from-stripes
+                    (s/make-dwschema "bad" (pvec-push (pvec-empty) (s/make-dwcoldef "" (s/DwI64) nil)) (pvec-empty) 0)
+                    (pvec-empty)))
+         (bad-tabs (map-put (make-map) "bad" bad-tbl))
+         (scan-err-prec-ok
+           (match (sr/dw-render-query (sr/DialectPostgres) bad-tabs
+                    (p/PlanScan "bad" (s/dw-pvec-from-list (list 0 9)) nil))
+             ((res/Err (s/DwErrCorrupt msg)) (fx>= (string-find msg "empty SQL identifier" 0) 0))
+             (_ nil))))
+    (and join-cte-cnt-ok join-cte-all-ok dup-cte-list-ok case-cte-ok having-nonagg-ok scan-err-prec-ok)))
+
 ;; Runs every group; any failure raises with its label.
 (def main () -> str
   (if (and (zone-differential) (zone-prunes) (between-dec64) (fixed-f32-zone)
            (join-scope) (offset-and-neg-limit) (topn-fallible-proj)
-           (sql-render-regress) (sql-render-security-regress) (cd-and-semi-hardening-regress)
+           (sql-render-regress) (sql-render-security-regress)
+           (sql-render-empty-and-chain-regress) (sql-render-cols-and-keep-schema-regress)
+           (sql-render-cte-dedup-and-pins-regress)
+           (cd-and-semi-hardening-regress)
            (exec-helper-smoke) (p2-multijoin-regress)
            (aql-wire-regress))
     "DW_R56_OK ALL_TESTS_PASSED"

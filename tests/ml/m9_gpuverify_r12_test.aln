@@ -905,6 +905,236 @@
                        "races with a pending cp-async")
     (emit-both "w4_alias_chain_ok" k-chain-ok)))
 
+;; Build a depth-k nested expression-position let chain with an outer mutable increment.
+(def- mk-nested-expr-let (k acc)
+  (if (fx<= k 0)
+    acc
+    (mk-nested-expr-let (fx- k 1) (list 'let (list (list 'v 'i32 acc)) '(+ v 1)))))
+
+;; Build a depth-k nested expression-position let* chain.
+(def- mk-nested-expr-letstar (k acc)
+  (if (fx<= k 0)
+    acc
+    (mk-nested-expr-letstar (fx- k 1) (list 'let* (list (list 'v 'i32 acc)) '(+ v 1)))))
+
+;; Build a depth-k nested statement-position let chain accumulating into mutable s.
+(def- mk-nested-stmt-let (k body)
+  (if (fx<= k 0)
+    body
+    (mk-nested-stmt-let (fx- k 1) (list 'let '((d i32 1)) '(set! s (+ s d)) body))))
+
+;; Build a flat statement list of k mutable increments followed by tail.
+(def- mk-flat-stmt-list (k tail)
+  (if (fx<= k 0)
+    tail
+    (mk-flat-stmt-list (fx- k 1) (cons '(set! s (+ s 1)) tail))))
+
+;; Build a depth-k nested statement-position progn chain accumulating into mutable s.
+(def- mk-nested-stmt-progn (k body)
+  (if (fx<= k 0)
+    body
+    (mk-nested-stmt-progn (fx- k 1) (list 'progn '(set! s (+ s 1)) body))))
+
+;; Extract leading GIR statement tag symbols from a lowered statement list.
+(def- gir-stmt-tags (stmts acc)
+  (if (null stmts) (reverse acc) (gir-stmt-tags (cdr stmts) (cons (ir/stmt-tag (car stmts)) acc))))
+
+;; Verify GIR statement order and runtime semantics across if/set!/let/while/expr-body/mma/cp-async ropes.
+(def- test-w4-rope-order-pins () -> bool !io
+  (let ((mk-out (lambda () (list (sim/sim-arg-slice 'i32 (buf-zeros 'i32 32 0))))))
+    ;; 1. 2-arg and 3-arg statement `if` condition prelude precedes `s-if`.
+    (let* ((k-if2 (parse-and-verify "w4-if2-ord"
+                    '(def-kernel w4_if2_ord ((out (slice i32 global mut))) (:block (32 1 1))
+                       (if (let ((c bool (= (tid-x) 0))) c) (put! out 0 11)))))
+           (k-if3 (parse-and-verify "w4-if3-ord"
+                    '(def-kernel w4_if3_ord ((out (slice i32 global mut))) (:block (32 1 1))
+                       (if (let ((c bool (= (tid-x) 0))) c) (put! out 0 11) (put! out 0 22))))))
+      (assert-eq "if2 prelude precedes s-if" '(s-let s-if) (gir-stmt-tags (ir/girkernel-body k-if2) nil))
+      (assert-eq "if3 prelude precedes s-if" '(s-let s-if) (gir-stmt-tags (ir/girkernel-body k-if3) nil)))
+    ;; 2. `set!` RHS prelude precedes `s-set` and computes expected value.
+    (let* ((k-set (parse-and-verify "w4-set-ord"
+                    '(def-kernel w4_set_ord ((out (slice i32 global mut))) (:block (32 1 1))
+                       (let ((x i32 0))
+                         (set! x (let ((tmp i32 7)) (+ tmp 1)))
+                         (put! out (cast i64 (tid-x)) x)))))
+           (sim-set (assert-ok "w4-set-ord sim" (sim/sim-launch k-set (list 1 1 1) (funcall mk-out) 10000)))
+           (b-set (get (cadr sim-set) "out")))
+      (assert-eq "set! prelude precedes s-set" '(s-let s-let s-set s-store-global)
+                 (gir-stmt-tags (ir/girkernel-body k-set) nil))
+      (assert-eq "set! result == 8" 8 (pvec-ref (sim/simbuf-data b-set) 0)))
+    ;; 3. Parallel `let` accumulates binding preludes/lets in left-to-right order.
+    (let* ((k-plet (parse-and-verify "w4-plet-ord"
+                     '(def-kernel w4_plet_ord ((out (slice i32 global mut))) (:block (32 1 1))
+                        (let ((s i32 0))
+                          (let ((a i32 (let ((t1 i32 10)) (set! s (+ s 1)) (+ t1 s)))
+                                (b i32 (let ((t2 i32 20)) (set! s (* s 3)) (+ t2 s))))
+                            (put! out (cast i64 (tid-x)) (+ (* a 100) b)))))))
+           (sim-pl (assert-ok "w4-plet-ord sim" (sim/sim-launch k-plet (list 1 1 1) (funcall mk-out) 10000)))
+           (b-pl (get (cadr sim-pl) "out")))
+      (assert-eq "parallel let tags" '(s-let s-let s-set s-let s-let s-set s-let s-store-global)
+                 (gir-stmt-tags (ir/girkernel-body k-plet) nil))
+      (assert-eq "parallel let order result == 1123" 1123 (pvec-ref (sim/simbuf-data b-pl) 0)))
+    ;; 4. Impure-condition `while` places `s-let` before `s-while` and body before condition recompute prelude.
+    (let* ((k-wh (parse-and-verify "w4-while-ord"
+                   '(def-kernel w4_while_ord ((out (slice i32 global mut))) (:block (32 1 1))
+                      (let ((i i32 0) (acc i32 0))
+                        (while (let ((c bool (< i 3))) c)
+                          (set! i (+ i 1))
+                          (set! acc (+ acc i)))
+                        (put! out (cast i64 (tid-x)) acc)))))
+           (wbody (ir/girkernel-body k-wh))
+           (loop-stmts (nth 2 (nth 4 wbody)))
+           (sim-wh (assert-ok "w4-while-ord sim" (sim/sim-launch k-wh (list 1 1 1) (funcall mk-out) 10000)))
+           (b-wh (get (cadr sim-wh) "out")))
+      (assert-eq "while outer tags" '(s-let s-let s-let s-let s-while s-store-global)
+                 (gir-stmt-tags wbody nil))
+      (assert-eq "while loop body tags" '(s-set s-set s-let s-set)
+                 (gir-stmt-tags loop-stmts nil))
+      (assert-eq "while acc == 6" 6 (pvec-ref (sim/simbuf-data b-wh) 0)))
+    ;; 5. Expression-body statements execute in left-to-right order.
+    (let* ((k-eb (parse-and-verify "w4-ebody-ord"
+                   '(def-kernel w4_ebody_ord ((out (slice i32 global mut))) (:block (32 1 1))
+                      (let ((s i32 1))
+                        (let ((r i32 (let ((k i32 2))
+                                       (set! s (+ s k))
+                                       (set! s (* s 5))
+                                       s)))
+                          (put! out (cast i64 (tid-x)) r))))))
+           (sim-eb (assert-ok "w4-ebody-ord sim" (sim/sim-launch k-eb (list 1 1 1) (funcall mk-out) 10000)))
+           (b-eb (get (cadr sim-eb) "out")))
+      (assert-eq "expr-body tags" '(s-let s-let s-set s-set s-let s-store-global)
+                 (gir-stmt-tags (ir/girkernel-body k-eb) nil))
+      (assert-eq "expr-body order result == 15" 15 (pvec-ref (sim/simbuf-data b-eb) 0)))
+    ;; 6. MMA input prelude precedes `s-mma-m16n8k16`.
+    (let ((k-mma (parse-and-verify "w4-mma-ord"
+                   '(def-kernel w4_mma_ord ((out (slice f32 global mut))) (:block (32 1 1))
+                      (let ((d0 f32 0.0) (d1 f32 0.0) (d2 f32 0.0) (d3 f32 0.0))
+                        (mma-bf16-m16n8k16! (let ((a0 u32 0)) a0) 0 0 0 0 0 0.0 0.0 0.0 0.0 d0 d1 d2 d3)
+                        (put! out (cast i64 (tid-x)) d0))))))
+      (assert-eq "mma prelude precedes s-mma"
+                 '(s-let s-let s-let s-let s-let s-mma-m16n8k16 s-store-global)
+                 (gir-stmt-tags (ir/girkernel-body k-mma) nil)))
+    ;; 7. `cp-async` prelude precedes `s-cp-async` with exact statement count (no extra statements).
+    (let ((k-cpa (parse-and-verify "w4-cpasync-ord"
+                   '(def-kernel w4_cpasync_ord ((inp (slice f32 global)) (out (slice f32 global mut)))
+                      (:block (32 1 1) :smem ((sm f32 32)))
+                      (cp-async sm (let ((si i32 (tid-x))) si) inp (let ((gi i64 (cast i64 (tid-x)))) gi))
+                      (cp-async-commit)
+                      (cp-async-wait 0)
+                      (sync-threads)
+                      (put! out (cast i64 (tid-x)) (shared-at sm (tid-x)))))))
+      (assert-eq "cp-async exact tags"
+                 '(s-let s-let s-let s-cp-async s-cp-async-commit s-cp-async-wait s-sync s-store-global)
+                 (gir-stmt-tags (ir/girkernel-body k-cpa) nil)))
+    ;; 8. Linear scaling pin: depth-3072 nested stmt-let lowers linearly vs depth-384.
+    (let* ((f384 (list 'def-kernel 'w4_scale_384 '((out (slice i32 global mut))) '(:block (32 1 1))
+                       (list 'let '((tx i32 (tid-x)) (s i32 0))
+                             (mk-nested-stmt-let 384 '(put! out (cast i64 tx) (+ tx s))))))
+           (f3072 (list 'def-kernel 'w4_scale_3072 '((out (slice i32 global mut))) '(:block (32 1 1))
+                        (list 'let '((tx i32 (tid-x)) (s i32 0))
+                              (mk-nested-stmt-let 3072 '(put! out (cast i64 tx) (+ tx s))))))
+           (t0 (sys-time-ns))
+           (r384 (assert-ok "scale 384 parse" (fe/parse-kernel f384)))
+           (t1 (sys-time-ns))
+           (r3072 (assert-ok "scale 3072 parse" (fe/parse-kernel f3072)))
+           (t2 (sys-time-ns))
+           (d384 (fx- t1 t0))
+           (d3072 (fx- t2 t1))
+           (cap (if (fx> (fx* d384 26) 40000000) (fx* d384 26) 40000000)))
+      (assert-true "scale 384 non-empty body" (not (null (ir/girkernel-body r384))))
+      (assert-true "scale 3072 non-empty body" (not (null (ir/girkernel-body r3072))))
+      (assert-true (cat "gpu_fe stmt-let linear scaling (d3072=" (str d3072) " d384=" (str d384) ")")
+                   (fx<= d3072 cap)))
+    ;; 9. Linear scaling pin: flat 8192-statement list lowers linearly vs 512 statements.
+    (let* ((fl512 (list 'def-kernel 'w4_flat_512 '((out (slice i32 global mut))) '(:block (32 1 1))
+                        (cons 'let (cons '((tx i32 (tid-x)) (s i32 0))
+                                         (mk-flat-stmt-list 512 '((put! out (cast i64 tx) (+ tx s))))))))
+           (fl8192 (list 'def-kernel 'w4_flat_8192 '((out (slice i32 global mut))) '(:block (32 1 1))
+                         (cons 'let (cons '((tx i32 (tid-x)) (s i32 0))
+                                          (mk-flat-stmt-list 8192 '((put! out (cast i64 tx) (+ tx s))))))))
+           (ft0 (sys-time-ns))
+           (fr512 (assert-ok "flat 512 parse" (fe/parse-kernel fl512)))
+           (ft1 (sys-time-ns))
+           (fr8192 (assert-ok "flat 8192 parse" (fe/parse-kernel fl8192)))
+           (ft2 (sys-time-ns))
+           (fd512 (fx- ft1 ft0))
+           (fd8192 (fx- ft2 ft1))
+           (fcap (if (fx> (fx* fd512 48) 100000000) (fx* fd512 48) 100000000)))
+      (assert-true "flat 512 body len" (fx= (length (ir/girkernel-body fr512)) 515))
+      (assert-true "flat 8192 body len" (fx= (length (ir/girkernel-body fr8192)) 8195))
+      (assert-true (cat "gpu_fe flat stmt-list linear scaling (fd8192=" (str fd8192) " fd512=" (str fd512) ")")
+                   (fx<= fd8192 fcap)))
+    t))
+
+;; Verify dotted improper lists are rejected fail-closed and deep let/let*/progn trees lower cleanly in O(n).
+(def- test-w4-dotted-and-deep-rope () -> bool
+  (let ((mk-out (lambda () (list (sim/sim-arg-slice 'i32 (buf-zeros 'i32 32 0))))))
+    (assert-err-substr "dotted value-if rejected"
+      (fe/parse-kernel
+        (list 'def-kernel 'w4_dot_if '((out (slice i32 global mut))) '(:block (32 1 1))
+              (list 'let (list (list 'r 'i32 (cons 'if (cons 'true (cons 1 (cons 2 99))))))
+                    '(put! out 0 r))))
+      "requires 3 arguments")
+    (assert-err-substr "dotted cast rejected"
+      (fe/parse-kernel
+        (list 'def-kernel 'w4_dot_cast '((out (slice i32 global mut))) '(:block (32 1 1))
+              (list 'let (list (list 'r 'i64 (cons 'cast (cons 'i64 (cons 1 99)))))
+                    '(put! out 0 (cast i32 r)))))
+      "requires 2 arguments")
+    (assert-err-substr "dotted fma rejected"
+      (fe/parse-kernel
+        (list 'def-kernel 'w4_dot_fma '((out (slice f32 global mut))) '(:block (32 1 1))
+              (list 'let (list (list 'r 'f32 (cons 'fma (cons 1.0 (cons 2.0 (cons 3.0 99))))))
+                    '(put! out 0 r))))
+      "requires 3 arguments")
+    (assert-err-substr "dotted warp-shfl-down rejected"
+      (fe/parse-kernel
+        (list 'def-kernel 'w4_dot_shfl '((out (slice i32 global mut))) '(:block (32 1 1))
+              (list 'let (list (list 'r 'i32 (cons 'warp-shfl-down (cons 1 (cons 2 99)))))
+                    '(put! out 0 r))))
+      "requires 2 arguments")
+    (assert-err-substr "dotted atomic-add rejected"
+      (fe/parse-kernel
+        (list 'def-kernel 'w4_dot_atom '((out (slice i32 global mut))) '(:block (32 1 1))
+              (list 'let (list (list 'r 'i32 (cons 'atomic-add (cons 'out (cons 0 (cons 1 99))))))
+                    '(put! out 0 r))))
+      "requires 3 arguments")
+    (let* ((k-el (parse-and-verify "w4-deep-expr-let-512"
+                   (list 'def-kernel 'w4_deep_expr_let_512
+                         '((out (slice i32 global mut))) '(:block (32 1 1))
+                         (list 'let '((tx i32 (tid-x)))
+                               (list 'let (list (list 'r 'i32 (mk-nested-expr-let 512 'tx)))
+                                     '(put! out (cast i64 tx) r))))))
+           (sim-el (assert-ok "deep expr-let sim" (sim/sim-launch k-el (list 1 1 1) (funcall mk-out) 200000)))
+           (b-el (get (cadr sim-el) "out"))
+           (k-els (parse-and-verify "w4-deep-expr-letstar-512"
+                    (list 'def-kernel 'w4_deep_expr_letstar_512
+                          '((out (slice i32 global mut))) '(:block (32 1 1))
+                          (list 'let '((tx i32 (tid-x)))
+                                (list 'let (list (list 'r 'i32 (mk-nested-expr-letstar 512 'tx)))
+                                      '(put! out (cast i64 tx) r))))))
+           (sim-els (assert-ok "deep expr-let* sim" (sim/sim-launch k-els (list 1 1 1) (funcall mk-out) 200000)))
+           (b-els (get (cadr sim-els) "out"))
+           (k-sl (parse-and-verify "w4-deep-stmt-let-512"
+                   (list 'def-kernel 'w4_deep_stmt_let_512
+                         '((out (slice i32 global mut))) '(:block (32 1 1))
+                         (list 'let '((tx i32 (tid-x)) (s i32 0))
+                               (mk-nested-stmt-let 512 '(put! out (cast i64 tx) (+ tx s)))))))
+           (sim-sl (assert-ok "deep stmt-let sim" (sim/sim-launch k-sl (list 1 1 1) (funcall mk-out) 200000)))
+           (b-sl (get (cadr sim-sl) "out"))
+           (k-sp (parse-and-verify "w4-deep-stmt-progn-512"
+                   (list 'def-kernel 'w4_deep_stmt_progn_512
+                         '((out (slice i32 global mut))) '(:block (32 1 1))
+                         (list 'let '((tx i32 (tid-x)) (s i32 0))
+                               (mk-nested-stmt-progn 512 '(put! out (cast i64 tx) (+ tx s)))))))
+           (sim-sp (assert-ok "deep stmt-progn sim" (sim/sim-launch k-sp (list 1 1 1) (funcall mk-out) 200000)))
+           (b-sp (get (cadr sim-sp) "out")))
+      (assert-eq "deep expr-let lane 5 == 517" 517 (pvec-ref (sim/simbuf-data b-el) 5))
+      (assert-eq "deep expr-let* lane 7 == 519" 519 (pvec-ref (sim/simbuf-data b-els) 7))
+      (assert-eq "deep stmt-let lane 3 == 515" 515 (pvec-ref (sim/simbuf-data b-sl) 3))
+      (assert-eq "deep stmt-progn lane 9 == 521" 521 (pvec-ref (sim/simbuf-data b-sp) 9)))
+    t))
+
 ;; Build a depth-k impure alternating (and (if acc (= (at x gi) tx) b0) b0) expression.
 (def- mk-imp-alt-and-if ((k i64) (acc any)) -> any
   (if (fx<= k 0)
@@ -1034,6 +1264,7 @@
            (b-ialt (get (cadr sim-ialt) "out")))
       (assert-eq "imp alt and/if depth 256 lane 0 == 1" 1 (pvec-ref (sim/simbuf-data b-ialt) 0))
       (assert-eq "imp alt and/if depth 256 lane 20 == 0" 0 (pvec-ref (sim/simbuf-data b-ialt) 20)))
+    (test-w4-dotted-and-deep-rope)
     (list sp-wid1-pure sp-wid1 sp-chain)))
 
 ;; Verify transitive :alias cp.async WAR rejection, 3D warp-id, and strict PTX label validation.
@@ -1069,6 +1300,7 @@
          (sp-war (emit-both "w4_war_ok" k-war-ok))
          (sp-chain (test-w4-alias-chain))
          (sp-extra (test-w4-warp-id-1d-and-chains)))
+    (test-w4-rope-order-pins)
     (assert-err-substr "transitive alias cp.async WAR rejected"
                        (gv/verify-kernel k-war-bad)
                        "races with a pending cp-async")
