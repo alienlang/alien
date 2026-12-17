@@ -3583,6 +3583,69 @@
       (and (fx= (os-fs-slot-stride pu) (fx* (fx/ (fx+ 99 pu) pu) pu))
            (check-slot-stride-parity (cdr pus))))))
 
+;; Build n copies of frame fr into a list.
+(def- mk-frame-batch ((i i64) (n i64) (fr str) (acc (list str))) -> (list str)
+  (if (fx>= i n) acc (mk-frame-batch (fx+ i 1) n fr (cons fr acc))))
+
+;; Decode every concatenated AOSLOG1 frame across bytes[off..end), counting data vs 0:PAD frames.
+(def- count-decoded-frames ((bs str) (off i64) (end i64) (data-n i64) (pad-n i64)) -> (pair i64 i64)
+  (if (fx>= off end) (cons data-n pad-n)
+    (let ((r (os-fs-decode-record bs off end 16384)))
+      (if (res/err-p r) (cons -1 -1)
+        (let* ((rec (car (res/ok-val r))) (nxt (cdr (res/ok-val r))) (is-pad (fx= (logrecord-rec-type rec) 0)))
+          (count-decoded-frames bs nxt end (if is-pad data-n (fx+ data-n 1)) (if is-pad (fx+ pad-n 1) pad-n)))))))
+
+;; Build descending integer range [lo..hi-1] for os-fs-union-i64 scale & order tests.
+(def- mk-i64-range ((i i64) (hi i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i hi) acc (mk-i64-range (fx+ i 1) hi (cons i acc))))
+
+;; Verify O(N) place-frames-loop (multi-frame + wraparound + empty), O(|a|+|b|) os-fs-union-i64, and multi-part 4:CKPT_PART replay.
+(def- check-bigo-wire-log-parity () -> bool
+  (let* ((fr (os-fs-encode-record (make-logrecord 6 0 1 1 "payload-13-by")))
+         (r-wrap (os-fs-plan-records-bytes (mk-frame-batch 0 128 fr nil) 32000 16384 32768 16 4096))
+         (cnts (count-decoded-frames (cdr r-wrap) 0 (len (cdr r-wrap)) 0 0))
+         (r-empty (os-fs-plan-records-bytes nil 16387 16384 32768 16 4096))
+         (empty-ok (and (fx= (car r-empty) 16432) (fx= (len (cdr r-empty)) 45)))
+         (u-ord (os-fs-union-i64 (list 5 2 5 3 4) (list 1 2 3)))
+         (u-emp (os-fs-union-i64 nil (list 9 8)))
+         (u-big (os-fs-union-i64 (mk-i64-range 0 1024 nil) (mk-i64-range 512 1536 nil)))
+         ;; Multi-frame ending with apads landing EXACTLY at log-end (c2 == le) must wrap next-off to log-start!
+         (r-exact (os-fs-plan-records-bytes (list fr fr) (fx- 32768 (fx+ (fx* 2 (len fr)) 38)) 16384 32768 16 4096))
+         (exact-wrap-ok (and (fx= (car r-exact) 16384) (fx= (len (cdr r-exact)) (fx+ (fx* 2 (len fr)) 38))))
+         ;; Multi-part 4:CKPT_PART (4 slices) replay reassembly check via os-fs-mount!
+         (be (os-fs-make-ram-backend 4096 1 131072))
+         (st0 (os-fs-register-domain (res/ok-val (os-fs-format be (os-fs-make-sim-media 131072) 1 (mk-uuid16) "mp-ckpt")) 1 "kernel" nil))
+         (st1 (fsoutcome-store (os-fs-create-space st0 1 "cksp" 1 0 nil nil 65536 0 16 4 4096 4096)))
+         (ck-bytes (os-fs-encode-checkpoint (fsstore-next-space-id st1) nil (fsstore-spaces st1) (map)))
+         (ck-len (len ck-bytes))
+         (q1 (fx/ ck-len 4)) (q2 (fx/ ck-len 2)) (q3 (fx/ (fx* 3 ck-len) 4))
+         (p0 (os-fs-encode-record (make-logrecord 4 0 1 0 (os-fs-encode-ckpt-part-payload 7 0 4 (sub ck-bytes 0 q1)))))
+         (p1 (os-fs-encode-record (make-logrecord 4 0 2 0 (os-fs-encode-ckpt-part-payload 7 1 4 (sub ck-bytes q1 q2)))))
+         (p2 (os-fs-encode-record (make-logrecord 4 0 3 0 (os-fs-encode-ckpt-part-payload 7 2 4 (sub ck-bytes q2 q3)))))
+         (p3 (os-fs-encode-record (make-logrecord 4 2 4 0 (os-fs-encode-ckpt-part-payload 7 3 4 (sub ck-bytes q3 ck-len)))))
+         (pl (os-fs-plan-records-bytes (list p0 p1 p2 p3) 16384 16384 131072 1 16384))
+         (wr ((fsbackend-write-slice be) (mk-promoted-media be 131072) 16384 (cdr pl)))
+         (sb (make-superblock 1 1 1 4 4 16384 114688 16384 (car pl) 4096 1 (mk-uuid16) 16384 1))
+         (pub (os-fs-publish-aosb be (car wr) sb))
+         (mnt (os-fs-mount be (car pub) 1 nil 0 "mp-boot" (fsstore-domains st1) nil nil nil 4096))
+         ;; Cumulative multi-part 4:CKPT_PART budget overflow (3 x 12000B non-final parts = 36000B > T1 max-ckpt 32768B) must fail ERR_CORRUPT: invalid BEFORE EOF!
+         (ov-sl (s/repeat "Z" 12000))
+         (ov0 (os-fs-encode-record (make-logrecord 4 0 1 0 (os-fs-encode-ckpt-part-payload 8 0 4 ov-sl))))
+         (ov1 (os-fs-encode-record (make-logrecord 4 0 2 0 (os-fs-encode-ckpt-part-payload 8 1 4 ov-sl))))
+         (ov2 (os-fs-encode-record (make-logrecord 4 0 3 0 (os-fs-encode-ckpt-part-payload 8 2 4 ov-sl))))
+         (om0 (car ((fsbackend-write-slice be) (mk-promoted-media be 131072) 16384 ov0)))
+         (om1 (car ((fsbackend-write-slice be) om0 (fx+ 16384 (len ov0)) ov1)))
+         (om2 (car ((fsbackend-write-slice be) om1 (fx+ 16384 (fx+ (len ov0) (len ov1))) ov2)))
+         (ov-end (fx+ 16384 (fx+ (len ov0) (fx+ (len ov1) (len ov2)))))
+         (ov-sb (make-superblock 1 1 1 4 4 16384 114688 16384 ov-end 4096 1 (mk-uuid16) 16384 1))
+         (ov-pub (os-fs-publish-aosb be om2 ov-sb))
+         (ov-mnt (os-fs-mount be (car ov-pub) 1 nil 0 "ov-boot" (fsstore-domains st1) nil nil nil 4096)))
+    (and (fx= (car cnts) 128) (fx>= (cdr cnts) 1) (fx= (fxmod (car r-wrap) 16) 0) empty-ok exact-wrap-ok
+         (equal u-ord (list 4 5 1 2 3)) (equal u-emp (list 9 8)) (fx= (len u-big) 1536)
+         (res/ok-p mnt) (has (fsstore-spaces (res/ok-val mnt)) 1)
+         (equal (spacestate-name (get (fsstore-spaces (res/ok-val mnt)) 1)) "cksp")
+         (res/err-p ov-mnt) (equal (res/err-err ov-mnt) "ERR_CORRUPT: invalid"))))
+
 (def xa-cli-main () -> i64 (!io !actors !try)
   (let* ((ok1 (test-golden-vectors))
          (ok2 (test-hal-nor-crash-recovery))
@@ -3596,8 +3659,9 @@
          (ok10 (test-wire-len-parity))
          (ok11 (test-r1-perf-regressions))
          (ok12 (chk (and (check-pad0-fast-parity (list 1 2 4 8 16 32 64))
-                         (check-slot-stride-parity (list 1 2 4 8 16 32 64 128 256 100 12)))
-                    "0:PAD fast-path bit-exact parity (plen=0..15, pu=1..64) & pow2 slot-stride parity" t)))
+                         (check-slot-stride-parity (list 1 2 4 8 16 32 64 128 256 100 12))
+                         (check-bigo-wire-log-parity))
+                    "0:PAD fast-path, slot-stride, O(N) place-frames-loop/union-i64 & 4-part CKPT_PART replay parity" t)))
     (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 ok10 ok11 ok12)
       (progn
         (print "[PASS] run_alienfs_test: Golden vectors, HAL D1/D2(i..l), NOR crash/rollover, CoW/PolicyFloor/GC, Broker Sink-16, Fast Logs, Stage-2 Compaction & AlienPic T1 Demo OK")

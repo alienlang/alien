@@ -1357,6 +1357,10 @@
               (res/Err "ERR_CORRUPT: invalid")
               (verify-ckpt-spaces (cdr sids) spaces))))))))
 
+  ;; Concatenate ordered string chunks into a single pre-sized !strbuf in O(total_bytes).
+  (def- push-str-parts ((xs (list str)) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb) (push-str-parts (cdr xs) (strbuf-push-str! sb (car xs)))))
+
   (def- replay-step-rec ((rec LogRecord) (rec-off i64) (be FsBackend) (media any)
                          (ckpt-seq i64) (tier i64) (enc-mode bool) (st (vec any)))
       -> (res/Result (vec any) str)
@@ -1398,14 +1402,16 @@
                   (res/Err "ERR_CORRUPT: invalid"))
                  ((not (eq is-fin (fx= (fx+ pi 1) pt)))
                   (res/Err "ERR_CORRUPT: invalid"))
-                 ((fx> (fx+ (len ckpt-buf) (len sl)) (os-fs-profile-max-ckpt tier))
+                 ((fx> (fx+ (car ckpt-buf) (len sl)) (os-fs-profile-max-ckpt tier))
                   (res/Err "ERR_CORRUPT: invalid"))
                  ((not is-fin)
-                  (res/Ok (put (put (put (put st 0 cid) 1 (fx+ pi 1)) 2 pt) 3 (cat ckpt-buf sl))))
+                  (res/Ok (put (put (put (put st 0 cid) 1 (fx+ pi 1)) 2 pt) 3 (cons (fx+ (car ckpt-buf) (len sl)) (cons sl (cdr ckpt-buf))))))
                  ((not (fx= sq ckpt-seq))
                   (res/Err "ERR_CORRUPT: 4:CKPT_PART group does not terminate at sb.ckpt_seq"))
                  (t
-                  (let ((dc (os-fs-decode-checkpoint (cat ckpt-buf sl) tier)))
+                  (let* ((full (if (null (cdr ckpt-buf)) sl
+                                 (push-str-parts (reverse (cons sl (cdr ckpt-buf))) (strbuf-new (fx+ (car ckpt-buf) (len sl))))))
+                         (dc (os-fs-decode-checkpoint full tier)))
                     (if (res/err-p dc) (res/Err (res/err-err dc))
                       (let* ((a (car (res/ok-val dc))) (b (cdr (res/ok-val dc)))
                              (sp-m (car b)) (ls-m (cdr b)) (enc-here (not (null (map-keys ls-m))))
@@ -1427,7 +1433,7 @@
                            (if (or (s/starts-with (res/err-err rc) "ERR_ECC") (s/starts-with (res/err-err rc) "ERR_IO"))
                              (res/Err (res/err-err rc))
                              (res/Err (cat "ERR_CORRUPT: Checkpoint CID validation failed: " (res/err-err rc)))))
-                          (t (res/Ok (vec 0 0 0 "" t (car a) (cdr a) sp-m blobs locked-recs ls-m locked-blobs
+                          (t (res/Ok (vec 0 0 0 (cons 0 nil) t (car a) (cdr a) sp-m blobs locked-recs ls-m locked-blobs
                                           (max-snap-in-spaces (map-keys sp-m) sp-m max-snap) (or has-enc enc-here) locs cbytes lcnt (map))))))))))))))
         ((fx<= sq ckpt-seq)
          (let ((pre-ok
@@ -1564,7 +1570,7 @@
              (let* ((ls (superblock-log-start sb)) (le (fx+ ls (superblock-ring-cap sb)))
                     (rh (superblock-ring-head sb)) (rt (superblock-ring-tail sb))
                     (mpl (superblock-max-rec-payload sb)) (cseq (superblock-ckpt-seq sb))
-                    (init (vec 0 0 0 "" nil 1 nil (map) (map) nil (map) (map) 0 nil (map) 0 0 (map)))
+                    (init (vec 0 0 0 (cons 0 nil) nil 1 nil (map) (map) nil (map) (map) 0 nil (map) 0 0 (map)))
                     (rs1 (if (fx< rh rt)
                            (stream-replay-seg be st rh rt mpl cseq tier enc-mode 0 init)
                            (let ((ra (stream-replay-seg be st rh le mpl cseq tier enc-mode 0 init)))
@@ -1770,10 +1776,16 @@
                      (spacestate-policy-floors sp) (spacestate-labels sp)
                      (spacestate-snapshots sp) (spacestate-fences sp) (spacestate-sync-peers sp)))
 
-  (def os-fs-union-i64 ((a (list i64)) (b (list i64))) -> (list i64)
+  ;; Build an O(1)-lookup membership map from i64 list xs.
+  (def- i64-set-from ((xs (list i64)) (m (!map i64 bool))) -> (!map i64 bool)
+    (if (null xs) m (i64-set-from (cdr xs) (put m (car xs) t))))
+  ;; Prepend elements of a not yet in seen onto b in O(|a|), preserving exact os-fs-union-i64 order.
+  (def- union-i64-loop ((a (list i64)) (b (list i64)) (seen (!map i64 bool))) -> (list i64)
     (cond ((null a) b)
-          ((not (null (member (car a) b))) (os-fs-union-i64 (cdr a) b))
-          (t (os-fs-union-i64 (cdr a) (cons (car a) b)))))
+          ((has seen (car a)) (union-i64-loop (cdr a) b seen))
+          (t (union-i64-loop (cdr a) (cons (car a) b) (put seen (car a) t)))))
+  (def os-fs-union-i64 ((a (list i64)) (b (list i64))) -> (list i64)
+    (if (null a) b (union-i64-loop a b (i64-set-from b (map)))))
 
   (def os-fs-entries-to-put-ops ((ids (list i64)) (ents (map i64 ObjectMeta)) (acc (list CommitOp))) -> (list CommitOp)
     (if (null ids) (reverse acc)
