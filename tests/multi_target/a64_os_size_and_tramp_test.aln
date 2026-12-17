@@ -950,6 +950,174 @@
                  (fx> (len os-nest) 0) (s/contains os-nest "cmp\tx16, x26"))))
         (progn (print "  [SKIP] Wave B2 objdump alloc disassembly check (no objdump)") t)))))
 
+;; Source program for Section 7 (`R1c` `-Os` leaf C-ABI parity across `<`, `<=`, `>`, `>=`, `=`, const-on-left, nonzero consts).
+(def- os-r1c-aln-src () -> str
+  (cat "(def my-gt ((p int)) -> int (if (> p 0) 1 0))\n"
+       "(def my-lt ((p int) (q int)) -> int (if (< p q) 1 0))\n"
+       "(def my-le ((p int) (q int)) -> int (if (<= p q) 1 0))\n"
+       "(def my-gt2 ((p int) (q int)) -> int (if (> p q) 1 0))\n"
+       "(def my-ge ((p int) (q int)) -> int (if (>= p q) 1 0))\n"
+       "(def my-eq ((p int) (q int)) -> int (if (= p q) 1 0))\n"
+       "(def lt-m5 ((p int)) -> int (if (< p -5) 1 0))\n"
+       "(def le-1 ((p int)) -> int (if (<= p 1) 1 0))\n"
+       "(def gt-7 ((p int)) -> int (if (> p 7) 1 0))\n"
+       "(def ge-1k ((p int)) -> int (if (>= p 1000) 1 0))\n"
+       "(def eq-7 ((p int)) -> int (if (= p 7) 1 0))\n"
+       "(def kl-le-m5 ((p int)) -> int (if (<= -5 p) 1 0))\n"
+       "(def kl-lt-1 ((p int)) -> int (if (< 1 p) 1 0))\n"
+       "(def kl-ge-7 ((p int)) -> int (if (>= 7 p) 1 0))\n"
+       "(def kl-gt-1k ((p int)) -> int (if (> 1000 p) 1 0))\n"
+       "(def kl-eq-m5 ((p int)) -> int (if (= -5 p) 1 0))\n"
+       "(export-c \"my_gt_i64\" my-gt ((p i64)) -> i64)\n"
+       "(export-c \"my_gt_cptr\" my-gt ((p c-ptr)) -> i64)\n"
+       "(export-c \"my_gt_u64\" my-gt ((p u64)) -> i64)\n"
+       "(export-c \"my_gt_int\" my-gt ((p int)) -> int)\n"
+       "(export-c \"my_lt_i64\" my-lt ((p i64) (q i64)) -> i64)\n"
+       "(export-c \"my_le_i64\" my-le ((p i64) (q i64)) -> i64)\n"
+       "(export-c \"my_gt2_i64\" my-gt2 ((p i64) (q i64)) -> i64)\n"
+       "(export-c \"my_ge_i64\" my-ge ((p i64) (q i64)) -> i64)\n"
+       "(export-c \"my_eq_i64\" my-eq ((p i64) (q i64)) -> i64)\n"
+       "(export-c \"lt_m5\" lt-m5 ((p i64)) -> i64)\n"
+       "(export-c \"le_1\" le-1 ((p i64)) -> i64)\n"
+       "(export-c \"gt_7\" gt-7 ((p i64)) -> i64)\n"
+       "(export-c \"ge_1k\" ge-1k ((p i64)) -> i64)\n"
+       "(export-c \"eq_7\" eq-7 ((p i64)) -> i64)\n"
+       "(export-c \"kl_le_m5\" kl-le-m5 ((p i64)) -> i64)\n"
+       "(export-c \"kl_lt_1\" kl-lt-1 ((p i64)) -> i64)\n"
+       "(export-c \"kl_ge_7\" kl-ge-7 ((p i64)) -> i64)\n"
+       "(export-c \"kl_gt_1k\" kl-gt-1k ((p i64)) -> i64)\n"
+       "(export-c \"kl_eq_m5\" kl-eq-m5 ((p i64)) -> i64)\n"))
+
+;; Shared C boundary check body for x86-64 and freestanding AArch64 hosts (`i64`/`u64` typedefs supplied by caller).
+(def- os-r1c-c-checks () -> str
+  (cat "extern int alien_lib_init(void);\n"
+       "extern i64 my_gt_i64(i64), my_gt_cptr(void*), my_gt_u64(u64), my_gt_int(i64);\n"
+       "extern i64 my_lt_i64(i64, i64), my_le_i64(i64, i64), my_gt2_i64(i64, i64), my_ge_i64(i64, i64), my_eq_i64(i64, i64);\n"
+       "extern i64 lt_m5(i64), le_1(i64), gt_7(i64), ge_1k(i64), eq_7(i64);\n"
+       "extern i64 kl_le_m5(i64), kl_lt_1(i64), kl_ge_7(i64), kl_gt_1k(i64), kl_eq_m5(i64);\n"
+       "static int run_checks(void) {\n"
+       "  alien_lib_init();\n"
+       "  i64 mn = (i64)(1ULL << 63), mx = (i64)((1ULL << 63) - 1ULL);\n"
+       "  i64 vs[] = { mn, -(1LL<<60)-1, -(1LL<<60), -6, -5, -4, -1, 0, 1, 2, 6, 7, 8, 999, 1000, 1001, (1LL<<60)-1, (1LL<<60), mx };\n"
+       "  int nv = (int)(sizeof(vs)/sizeof(vs[0]));\n"
+       "  for (int i = 0; i < nv; i++) {\n"
+       "    i64 v = vs[i];\n"
+       "    if (my_gt_i64(v) != (v > 0)) return 1;\n"
+       "    if (my_gt_int(v) != (v > 0)) return 2;\n"
+       "    if (lt_m5(v) != (v < -5)) return 3;\n"
+       "    if (le_1(v) != (v <= 1)) return 4;\n"
+       "    if (gt_7(v) != (v > 7)) return 5;\n"
+       "    if (ge_1k(v) != (v >= 1000)) return 6;\n"
+       "    if (eq_7(v) != (v == 7)) return 7;\n"
+       "    if (kl_le_m5(v) != (-5 <= v)) return 8;\n"
+       "    if (kl_lt_1(v) != (1 < v)) return 9;\n"
+       "    if (kl_ge_7(v) != (7 >= v)) return 10;\n"
+       "    if (kl_gt_1k(v) != (1000 > v)) return 11;\n"
+       "    if (kl_eq_m5(v) != (-5 == v)) return 12;\n"
+       "    for (int j = 0; j < nv; j++) {\n"
+       "      i64 q = vs[j];\n"
+       "      if (my_lt_i64(v, q) != (v < q)) return 13;\n"
+       "      if (my_le_i64(v, q) != (v <= q)) return 14;\n"
+       "      if (my_gt2_i64(v, q) != (v > q)) return 15;\n"
+       "      if (my_ge_i64(v, q) != (v >= q)) return 16;\n"
+       "      if (my_eq_i64(v, q) != (v == q)) return 17;\n"
+       "    }\n"
+       "  }\n"
+       "  u64 us[] = { 0, 1, (1ULL<<56)-1, (1ULL<<56), (1ULL<<60)-1, (1ULL<<60), ~0ULL };\n"
+       "  for (int i = 0; i < 7; i++) {\n"
+       "    if (my_gt_u64(us[i]) != (us[i] > 0)) return 18;\n"
+       "    if (my_gt_cptr((void*)(u64)us[i]) != (us[i] > 0)) return 19;\n"
+       "  }\n"
+       "  return 0;\n}\n"))
+
+;; Freestanding AArch64 static host preamble + entry point for live qemu-aarch64 R1c execution.
+(def- os-r1c-a64-host () -> str
+  (cat "typedef long i64; typedef unsigned long u64;\n"
+       "u64 entry_sp; static void *tls;\n"
+       "__asm__(\".text\\n.global _start\\n_start:\\n mov x0,sp\\n adrp x1,entry_sp\\n str x0,[x1,:lo12:entry_sp]\\n bl main\\n mov x8,#94\\n svc #0\\n\");\n"
+       "u64 pthread_self(void) { return 1; }\n"
+       "int pthread_getattr_np(u64 t,void *a) { return 0; }\n"
+       "int pthread_attr_getstack(void *a,void **b,u64 *n) { *n=4ul<<20; *b=(void*)((entry_sp&~4095ul)-*n); return 0; }\n"
+       "int pthread_attr_destroy(void *a) { return 0; }\n"
+       "int pthread_key_create(unsigned *k,void(*d)(void*)) { *k=0; return 0; }\n"
+       "int pthread_key_delete(unsigned k) { tls=0; return 0; }\n"
+       "void *pthread_getspecific(unsigned k) { return tls; }\n"
+       "int pthread_setspecific(unsigned k,const void *p) { tls=(void*)p; return 0; }\n"
+       "int pthread_join(u64 t,void **r) { if(r)*r=0; return 0; }\n"
+       "static void wr_str(const char *s, u64 n) {\n"
+       "  register u64 x0 __asm__(\"x0\")=1, x1 __asm__(\"x1\")=(u64)s, x2 __asm__(\"x2\")=n, x8 __asm__(\"x8\")=64;\n"
+       "  __asm__ volatile(\"svc #0\" : \"+r\"(x0) : \"r\"(x1), \"r\"(x2), \"r\"(x8) : \"memory\");\n}\n"
+       (os-r1c-c-checks)
+       "int main(void) { int rc = run_checks(); if (rc == 0) wr_str(\"R1C_A64_OK\\n\", 11); return rc; }\n"))
+
+;; True when `nm` output `ns` contains `xa_lf_fast_<sym>` for every symbol in `syms`.
+(def- os-has-all-fast-p ((ns str) (syms (list str))) -> bool
+  (cond ((null syms) t)
+        ((s/contains ns (cat "xa_lf_fast_" (car syms))) (os-has-all-fast-p ns (cdr syms)))
+        (t nil)))
+
+;; Optional live AArch64 freestanding C-host run under qemu-aarch64 (uses `A64_CLANG` / `clang` + `ld.lld` or `-fuse-ld=lld`).
+(def- os-check-r1c-a64-live ((dir str) (o-a64-s str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((env-c (sh/getenv "A64_CLANG"))
+         (a64-cc (if (and (stringp env-c) (fx> (len env-c) 0)) env-c (os-tool '("clang") '("/usr/bin/clang"))))
+         (lld (os-tool '("ld.lld") '("/usr/bin/ld.lld" "/opt/llvm/bin/ld.lld")))
+         (qemu (sh/find-qemu-aarch64)))
+    (if (or (null a64-cc) (null qemu))
+      (progn (print "  [SKIP] AArch64 --lib -Os live qemu C-host (no clang/qemu-aarch64)") t)
+      (let ((hc (cat dir "/r1c_a64_host.c"))
+            (ho (cat dir "/r1c_a64_host.o"))
+            (hb (cat dir "/r1c_a64_host")))
+        (write-file hc (os-r1c-a64-host))
+        (let ((r (if (not (null lld))
+                   (progn
+                     (os-run (list a64-cc "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" "-nostdlib" "-O2" "-c" hc "-o" ho))
+                     (os-run (list lld "-static" "-o" hb ho o-a64-s))
+                     (vec 0 "" ""))
+                   (sh/exec-cmd (list a64-cc "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector"
+                                      "-nostdlib" "-nostartfiles" "-no-pie" "-fuse-ld=lld" "-Wl,--no-dynamic-linker"
+                                      "-O2" hc o-a64-s "-o" hb) ""))))
+          (if (not (fx= (at r 0) 0))
+            (progn (print "  [SKIP] AArch64 --lib -Os live qemu C-host (lld unavailable)") t)
+            (os-chk "AArch64 --lib -Os live qemu-aarch64 C-host boundary parity (<,<=,>,>=,=, const-left, nonzero)"
+              (equal (s/trim (os-run (list qemu hb))) "R1C_A64_OK"))))))))
+
+;; Section 7: `-Os` vs `-O2` TC-free leaf C-ABI parity across `<`, `<=`, `>`, `>=`, `=`, const-on-left, nonzero consts,
+;; and `i64`/`c-ptr`/`u64`/`int` signatures (x86-64 + AArch64 `--verify-ir` + live x86-64 & qemu-aarch64 C hosts).
+(def- os-check-r1c-leaf-os ((dir str) (alien str) (nm (or str nil))) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((src (cat dir "/r1c_leaf.aln"))
+        (cc (os-tool '("cc" "clang" "gcc") '("/usr/bin/cc" "/usr/bin/gcc")))
+        (o-x64-s (cat dir "/r1c_x64_os.o"))
+        (o-x64-2 (cat dir "/r1c_x64_o2.o"))
+        (o-a64-s (cat dir "/r1c_a64_os.o"))
+        (o-a64-2 (cat dir "/r1c_a64_o2.o"))
+        (syms '("my_gt_i64" "my_gt_cptr" "my_gt_u64" "my_gt_int" "my_lt_i64" "my_le_i64" "my_gt2_i64" "my_ge_i64"
+                "my_eq_i64" "lt_m5" "le_1" "gt_7" "ge_1k" "eq_7" "kl_le_m5" "kl_lt_1" "kl_ge_7" "kl_gt_1k" "kl_eq_m5")))
+    (write-file src (os-r1c-aln-src))
+    (os-run (list alien "--lib" "-O2" "--verify-ir" "--target" "x86-64-linux" "--file" src "--out-obj" o-x64-2))
+    (os-run (list alien "--lib" "-Os" "--verify-ir" "--target" "x86-64-linux" "--file" src "--out-obj" o-x64-s))
+    (os-run (list alien "--lib" "-O2" "--verify-ir" "--target" "aarch64-linux" "--file" src "--out-obj" o-a64-2))
+    (os-run (list alien "--lib" "-Os" "--verify-ir" "--target" "aarch64-linux" "--file" src "--out-obj" o-a64-s))
+    (if (not (null nm))
+      (progn
+        (os-chk "x86-64 --lib -Os emits TC-free xa_lf_fast_* for all 19 R1c comparison exports"
+          (os-has-all-fast-p (os-run (list nm o-x64-s)) syms))
+        (os-chk "AArch64 --lib -Os emits TC-free xa_lf_fast_* for all 19 R1c comparison exports"
+          (os-has-all-fast-p (os-run (list nm o-a64-s)) syms)))
+      (progn (print "  [SKIP] r1c nm check (no nm)") t))
+    (if (not (null cc))
+      (let ((hc (cat dir "/r1c_host.c"))
+            (hb (cat dir "/r1c_host")))
+        (write-file hc
+          (cat "#include <stdint.h>\n#include <stdio.h>\n"
+               "typedef int64_t i64; typedef uint64_t u64;\n"
+               (os-r1c-c-checks)
+               "int main(void) { int rc = run_checks(); if (rc == 0) puts(\"R1C_HOST_OK\"); return rc; }\n"))
+        (os-run (list cc hc o-x64-s "-o" hb "-lpthread" "-lm"))
+        (os-chk "x86-64 --lib -Os live C-host boundary parity (<,<=,>,>=,=, const-left, nonzero)"
+          (equal (s/trim (os-run (list hb))) "R1C_HOST_OK")))
+      (progn (print "  [SKIP] r1c live x86-64 C-host check (no cc)") t))
+    (os-check-r1c-a64-live dir o-a64-s)))
+
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((env-b (sh/getenv "BUILD"))
          (build (if (and (stringp env-b) (fx> (len env-b) 0)) env-b "build"))
@@ -967,6 +1135,7 @@
     (os-check-wave-b1-flag-guards comp)
     (os-check-wave-b2-exports dir alien nm)
     (os-check-wave-b2-a64-body dir alien comp)
+    (os-check-r1c-leaf-os dir alien nm)
     (sh/rm-rf dir)
     (print "=== a64_os_size_and_tramp_test: ALL PASSED ===")
     0))
