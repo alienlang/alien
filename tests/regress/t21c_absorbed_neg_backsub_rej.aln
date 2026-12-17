@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k
+;; Linear vector-length solver rejects negative roots derived by Gaussian elimination + back-substitution.
+(def (pair-lin n m) ((a (i64-vec n)) (d (i64-vec m)) (b (i64-vec (+ n m))) (c (i64-vec (+ n (* 2 m))))) -> i64
+  (i64-vec-len b))
+
+(def caller (u)
+  (pair-lin u u (i64-vec-make 3 0) (i64-vec-make 7 0)))
+
+(def main () -> i64
+  (caller (i64-vec-make 1 0)))

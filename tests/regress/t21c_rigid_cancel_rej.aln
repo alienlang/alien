@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k
+;; Linear vector-length elimination catches caller-symbolic rigid cancellation (n+m = r and n+m = r+1).
+
+;; Helper with two equal multi-variable vector lengths n+m.
+(def (pair-sum n m) ((u1 (i64-vec n)) (u2 (i64-vec m)) (a (i64-vec (+ n m))) (b (i64-vec (+ n m)))) -> i64
+  (+ (i64-vec-len a) (i64-vec-len b)))
+
+;; Caller passing symbolic r and r+1 into pair-sum with gradual u1 and u2.
+(def (caller r) (u1 u2 (v1 (i64-vec r)) (v2 (i64-vec (+ r 1)))) -> i64
+  (pair-sum u1 u2 v1 v2))
+
+;; Entry point invoking caller.
+(def main () -> i64
+  (caller (i64-vec-make 1 0) (i64-vec-make 1 0) (i64-vec-make 2 0) (i64-vec-make 3 0)))

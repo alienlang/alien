@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k
+;; A 2-deep list-building map-fold must never starve accumulator closure on a sibling bad fold.
+
+;; Runs a 2-deep list-building map-fold before an unsound string-length map-fold.
+(def run ((m (map sym i64))) -> i64
+  (let ((_ok (map-fold (lambda (a1 k1 v1) (cons (map-fold (lambda (a2 k2 v2) (cons v2 a2)) nil m) a1)) nil m)))
+    (map-fold (lambda (acc k v) (string-length acc)) "abc" m)))
+
+;; Entry point invoking run on a two-element map.
+(def main () -> i64
+  (run (map ':a 1 ':b 2)))
