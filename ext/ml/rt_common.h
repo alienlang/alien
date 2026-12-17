@@ -1290,6 +1290,7 @@ typedef struct {
     CUmodule cu_mod;
     CUfunction cu_fn;
     uint32_t static_smem_bytes;
+    bool static_smem_known;
     uint32_t configured_max_dyn_smem;
     /* CR5-W1: nonzero when this PTX kernel is a generated axis-sum kernel that
      * rt_kernel_launch reroutes to the block-tiled column reduction (rt_cuda_colred.h). */

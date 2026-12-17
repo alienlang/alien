@@ -5634,9 +5634,31 @@ static bool handle_line(RtState *st, int fd, char *line) {
         int64_t bx = 0, by = 0, bz = 0, smem = 0, naliases = 0;
         if (!rt_parse_i64(toks[5], &bx) || !rt_parse_i64(toks[6], &by) || !rt_parse_i64(toks[7], &bz) ||
             !rt_parse_i64(toks[8], &smem) || !rt_parse_i64(toks[9], &naliases) ||
-            naliases < 0 || naliases > RT_MAX_ALIASES || ntoks != 11 + (int)naliases) {
+            naliases < 0 || naliases > RT_MAX_ALIASES ||
+            (ntoks != 11 + (int)naliases && ntoks != 12 + (int)naliases)) {
             send_err(fd, req_id, 0, "ERR_PARSE", "bad KERNEL_LOAD header");
             return true;
+        }
+        uint32_t dyn_smem = 0u;
+        if (ntoks == 12 + (int)naliases) {
+            const char *dtok = toks[11 + (int)naliases];
+            if (strncmp(dtok, "DYN_SMEM=", 9) != 0 || dtok[9] == '\0') {
+                send_err(fd, req_id, 0, "ERR_PARSE", "bad KERNEL_LOAD DYN_SMEM token");
+                return true;
+            }
+            const char *ds = dtok + 9;
+            for (const char *p = ds; *p; ++p) {
+                if (*p < '0' || *p > '9') {
+                    send_err(fd, req_id, 0, "ERR_PARSE", "bad KERNEL_LOAD DYN_SMEM value");
+                    return true;
+                }
+            }
+            uint64_t dv = 0;
+            if (!rt_parse_u64(ds, &dv) || dv > (uint64_t)UINT32_MAX) {
+                send_err(fd, req_id, 0, "ERR_INVALID_ARG", "KERNEL_LOAD DYN_SMEM out of u32 range");
+                return true;
+            }
+            dyn_smem = (uint32_t)dv;
         }
         RtAlias aliases[RT_MAX_ALIASES];
         for (int i = 0; i < (int)naliases; ++i) {
@@ -5681,7 +5703,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
         }
         char errcode[64] = {0}, errbuf[256] = {0};
         int kid = rt_kernel_load(st, is_ptx, kname, (uint32_t)bx, (uint32_t)by, (uint32_t)bz,
-                                 (uint32_t)smem, (int)naliases, aliases, code, code_len,
+                                 (uint32_t)smem, dyn_smem, (int)naliases, aliases, code, code_len,
                                  errcode, errbuf, sizeof(errbuf));
         free(code);
         if (kid < 0) {
