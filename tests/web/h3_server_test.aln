@@ -10,6 +10,7 @@
 (import acr_quic :as q)
 (import acr_h3 :as h3)
 (import acr_h3_qpack :as qp)
+(import acr_huff :as huff)
 (import web.html :as html)
 (import web.types :as wt)
 (import web.router :as wr)
@@ -933,6 +934,76 @@
     (check "qpack hoisted eviction-check U=200 within 4x of U=1" (and (fx> tm1 0) (fx<= tm200 (fx* tm1 4))))
     3))
 
+;; Repeat byte b n times into a fresh strbuf.
+(def- rep-byte-str ((b i64) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (rep-byte-str b (fx+ i 1) n (strbuf-push-byte! sb b))))
+
+;; Encode integer v >= (2^n - 1) as a 9-byte overlong RFC 7541/9204 prefix integer under flags.
+(def- qpack-encode-int-overlong9 ((flags i64) (n i64) (v i64)) -> str
+  (let* ((maxp (fx- (fxshl 1 n) 1))
+         (rem (fx- v maxp)))
+    (qpack-overlong9-loop rem 0 (strbuf-push-byte! (strbuf-new 9) (fxor flags maxp)))))
+
+;; Emit 8 base-128 continuation bytes (shifts 0..49) into sb for an overlong 9-byte QPACK prefix integer.
+(def- qpack-overlong9-loop ((rem i64) (k i64) (sb !strbuf)) -> str
+  (let ((lo (fxand (fxshr rem (fx* k 7)) 127)))
+    (if (fx= k 7)
+      (strbuf-to-str (strbuf-push-byte! sb lo))
+      (qpack-overlong9-loop rem (fx+ k 1) (strbuf-push-byte! sb (fxor 128 lo))))))
+
+;; Split string s into a list of 1-byte chunks from index i..n in order.
+(def- split-1b-chunks ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse acc)
+    (split-1b-chunks s (fx+ i 1) n (cons (sub s i (fx+ i 1)) acc))))
+
+;; Regressions: (1) valid RFC 9204 Huffman-encoded QPACK encoder instructions whose wire length exceeds cap+32
+;; (up to worst-case 30-bit Huffman codes in both name and value plus 9-byte overlong length prefixes) must
+;; succeed when split across QUIC chunks (while over-cap entries still fail with 513), and (2) strict
+;; RFC 3986 IPv6 :authority validation rejects malformed bracketed literals like [:::::] and [::1::1].
+(def- test-qpack-huff-split-and-ipv6 () -> i64
+  (let* ((ht (huff/acr-huff-build-table))
+         (set1k (qp/qpack-enc-set-cap 1024))
+         (v988 (rep-byte-str 92 0 988 (strbuf-new 988)))
+         (hv988 (huff/acr-huff-encode-with ht v988))
+         (inst-ok (cat (qp/qpack-encode-int 64 5 4) "x-bs" (qp/qpack-encode-int 128 7 (len hv988)) hv988))
+         (ilen (len inst-ok))
+         (r1 (h3/h3-qpack-enc-check 1024 (list (cat set1k inst-ok))))
+         (r2 (h3/h3-qpack-enc-check 1024 (list (cat set1k (sub inst-ok 0 1200)) (sub inst-ok 1200 ilen))))
+         (r3 (h3/h3-qpack-enc-check 1024 (list set1k (sub inst-ok 0 100) (sub inst-ok 100 1200) (sub inst-ok 1200 ilen))))
+         ;; Worst-case 30-bit Huffman name (496x 0x0D) + value (496x 0x16) with 9-byte overlong length prefixes:
+         ;; 496 + 496 + 32 = 1024 decoded cap; wire length = 9 + 1860 + 9 + 1860 = 3738 B <= enc-cap(1024) = 3753 B.
+         (hn496 (huff/acr-huff-encode-with ht (rep-byte-str 13 0 496 (strbuf-new 496))))
+         (hv496 (huff/acr-huff-encode-with ht (rep-byte-str 22 0 496 (strbuf-new 496))))
+         (inst-30 (cat (qpack-encode-int-overlong9 96 5 (len hn496)) hn496
+                       (qpack-encode-int-overlong9 128 7 (len hv496)) hv496))
+         (r30-1 (h3/h3-qpack-enc-check 1024 (list (cat set1k inst-30))))
+         (r30-1b (h3/h3-qpack-enc-check 1024 (cons set1k (split-1b-chunks inst-30 0 (len inst-30) nil))))
+         (v989 (rep-byte-str 92 0 989 (strbuf-new 989)))
+         (hv989 (huff/acr-huff-encode-with ht v989))
+         (inst-over (cat (qp/qpack-encode-int 64 5 4) "x-bs" (qp/qpack-encode-int 128 7 (len hv989)) hv989))
+         (rover (h3/h3-qpack-enc-check 1024 (list (cat set1k (sub inst-over 0 1200)) (sub inst-over 1200 (len inst-over)))))
+         (mk-auth-fs (lambda ((au str)) -> (list (pair str str))
+                       (list (cons ":method" "GET") (cons ":scheme" "https") (cons ":authority" au) (cons ":path" "/")))))
+    (check "qpack huff split 1-chunk ok" (and (fx= (car r1) 0) (fx= (car (cdr r1)) 1)))
+    (check "qpack huff split 2-chunk ok" (and (fx= (car r2) 0) (fx= (car (cdr r2)) 1)))
+    (check "qpack huff split 3-chunk ok" (and (fx= (car r3) 0) (fx= (car (cdr r3)) 1)))
+    (check "qpack huff 30-bit wire length 3738" (fx= (len inst-30) 3738))
+    (check "qpack huff 30-bit 1-chunk ok" (and (fx= (car r30-1) 0) (fx= (car (cdr r30-1)) 1)))
+    (check "qpack huff 30-bit 1-byte chunks ok" (and (fx= (car r30-1b) 0) (fx= (car (cdr r30-1b)) 1)))
+    (check "qpack huff over-cap rejected with 513" (fx= (car rover) 513))
+    (check "h3 ipv6 [::1] accepted" (res/ok-p (h3s/h3-validate-fields (funcall mk-auth-fs "[::1]") t)))
+    (check "h3 ipv6 [::1]:8443 accepted" (res/ok-p (h3s/h3-validate-fields (funcall mk-auth-fs "[::1]:8443") t)))
+    (check "h3 ipv6 [2001:db8::1] accepted" (res/ok-p (h3s/h3-validate-fields (funcall mk-auth-fs "[2001:db8::1]") t)))
+    (check "h3 ipv6 [::ffff:192.0.2.128] accepted" (res/ok-p (h3s/h3-validate-fields (funcall mk-auth-fs "[::ffff:192.0.2.128]") t)))
+    (check "h3 ipv6 [:::::] rejected" (is-err (h3s/h3-validate-fields (funcall mk-auth-fs "[:::::]") t)))
+    (check "h3 ipv6 [::1::1] rejected" (is-err (h3s/h3-validate-fields (funcall mk-auth-fs "[::1::1]") t)))
+    (check "h3 ipv6 [12345::1] rejected" (is-err (h3s/h3-validate-fields (funcall mk-auth-fs "[12345::1]") t)))
+    (check "h3 ipv6 [1.2.3.4:5.6] rejected" (is-err (h3s/h3-validate-fields (funcall mk-auth-fs "[1.2.3.4:5.6]") t)))
+    (check "h3 ipv6 [::ffff:256.0.0.1] rejected" (is-err (h3s/h3-validate-fields (funcall mk-auth-fs "[::ffff:256.0.0.1]") t)))
+    (check "h3 ipv6 [::ffff:01.0.0.1] rejected" (is-err (h3s/h3-validate-fields (funcall mk-auth-fs "[::ffff:01.0.0.1]") t)))
+    17))
+
 ;; Run every phase and print the PASS summary.
 (def xa-cli-main () -> i64 (!io !actors !fs-ro !try)
   (let* ((units (fx+ (test-alt-svc) (fx+ (test-early-data) (fx+ (test-fields) (fx+ (test-h3-pseudo-and-resp-te) (fx+ (test-status-host-cfg) (fx+ (test-admit-finalize) (test-w4-framing))))))))
@@ -941,6 +1012,7 @@
                 (str (fx+ units (fx+ (test-small-data) (fx+ (test-frame-budget) (fx+ (test-interim-ctl-dyn-trailers)
                                                                                      (fx+ (test-qpack-enc-cap-and-trickle)
                                                                                           (fx+ (test-qpack-interim-deadline)
-                                                                                               (test-qpack-evict-scaling))))))))
+                                                                                               (fx+ (test-qpack-evict-scaling)
+                                                                                                    (test-qpack-huff-split-and-ipv6)))))))))
                 " live-requests=" (str reqs)))
     0))
