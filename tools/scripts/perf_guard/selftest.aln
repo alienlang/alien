@@ -1318,7 +1318,7 @@
     (let* ((fw (pgc/frozen-workloads))
            (fw-set (str-set-of fw (make-map)))
            (req (list "examples/hello_pure.aln"
-                      "bench/mini_alien.aln"
+                      "bench/perf_guard/mini_alien.aln"
                       "tests/multi_target/fixtures/leaf_cabi/pc.aln"
                       "bench/perf_guard/awfy/Bounce.aln"
                       "bench/perf_guard/awfy/DeltaBlue.aln"
@@ -1349,7 +1349,7 @@
            (db "bench/perf_guard/awfy/DeltaBlue.aln")
            (pc "tests/multi_target/fixtures/leaf_cabi/pc.aln")
            (hl "examples/hello_pure.aln")
-           (mn "bench/mini_alien.aln")
+           (mn "bench/perf_guard/mini_alien.aln")
            (cc-ok (slot-map-matches-p cc-m
                     (list (cons "deltablue_o2_x64" db) (cons "deltablue_o2_a64" db) (cons "deltablue_o2_wasm32" db)
                           (cons "deltablue_o1_a64" db) (cons "deltablue_os_a64" db) (cons "deltablue_o0_x64" db)

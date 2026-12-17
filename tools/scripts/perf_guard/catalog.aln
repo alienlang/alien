@@ -57,7 +57,7 @@
   (def- compile-catalog-v1 () -> (list any)
     (let ((pc "tests/multi_target/fixtures/leaf_cabi/pc.aln")
           (db "bench/perf_guard/awfy/DeltaBlue.aln")
-          (mini "bench/mini_alien.aln"))
+          (mini "bench/perf_guard/mini_alien.aln"))
       (list (vec "hello_o1_x64" "quick" "examples/hello_pure.aln" "-O1" "x86-64-linux" "elf" nil)
             (vec "mini_o1_x64" "quick" mini "-O1" "x86-64-linux" "elf" nil)
             (vec "mini_o2_x64" "quick" mini "-O2" "x86-64-linux" "elf" nil)
@@ -80,7 +80,7 @@
       (list (vec "pc_lib_o1_a64" "full1" pc "-O1" "aarch64-linux" "obj" (lib-flags))
             (vec "pc_lib_o2_a64" "full1" pc "-O2" "aarch64-linux" "obj" (lib-flags))
             (vec "pc_lib_os_a64" "full1" pc "-Os" "aarch64-linux" "obj" (lib-flags))
-            (vec "mini_os_a64" "full1" "bench/mini_alien.aln" "-Os" "aarch64-linux" "elf" nil)
+            (vec "mini_os_a64" "full1" "bench/perf_guard/mini_alien.aln" "-Os" "aarch64-linux" "elf" nil)
             (vec "deltablue_o1_a64" "full1" "bench/perf_guard/awfy/DeltaBlue.aln" "-O1" "aarch64-linux" "elf" nil)
             (vec "deltablue_os_a64" "full1" "bench/perf_guard/awfy/DeltaBlue.aln" "-Os" "aarch64-linux" "elf" nil)
             (vec "media_os_a64" "full1" media "-Os" "aarch64-linux" "obj" (media-flags))
@@ -292,7 +292,7 @@
   (def frozen-workloads () -> (list str)
     (list "tools/scripts/perf_guard/catalog.aln"
           "examples/hello_pure.aln"
-          "bench/mini_alien.aln"
+          "bench/perf_guard/mini_alien.aln"
           "tests/multi_target/fixtures/leaf_cabi/pc.aln"
           "bench/perf_guard/awfy/Bounce.aln"
           "bench/perf_guard/awfy/DeltaBlue.aln"
