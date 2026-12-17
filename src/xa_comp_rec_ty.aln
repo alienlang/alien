@@ -1205,27 +1205,6 @@
     (let ((pr (xa-air-ptw-ext-tc-step (map-keys cands) cands ro-fns ext-tc nil)))
       (if (cdr pr) (xa-air-ptw-ext-tc-set cands ro-fns (car pr) (fx- rounds 1)) (car pr)))))
 
-;; Collect all parameter and instruction destination names in `blocks` into map `taken` for fresh SSA naming.
-(def- xa-air-brs-taken-insts (insts (i i64) (n i64) taken)
-  (if (fx>= i n) taken
-    (let ((ds (xa-air-inst-dsts (xa-air-v-inst-at insts i))))
-      (xa-air-brs-taken-insts insts (fx+ i 1) n
-        (if (pairp ds) (xa-air-pwf-gc-def-dsts ds taken) taken)))))
-
-;; Collect all block parameter and instruction destination names across `blocks[i..nb-1]`.
-(def- xa-air-brs-taken-blks (blocks (i i64) (nb i64) taken)
-  (if (fx>= i nb) taken
-    (let* ((blk (vec-ref blocks i))
-           (t1 (xa-air-pwf-gc-def-dsts (xa-air-blk-params blk) taken))
-           (insts (xa-air-blk-insts blk)))
-      (xa-air-brs-taken-blks blocks (fx+ i 1) nb (xa-air-brs-taken-insts insts 0 (xa-air-v-ninsts insts) t1)))))
-
-;; Build a map from block name to block vector for `blocks[i..nb-1]`.
-(def- xa-air-brs-blk-map (blocks (i i64) (nb i64) m)
-  (if (fx>= i nb) m
-    (let ((blk (vec-ref blocks i)))
-      (xa-air-brs-blk-map blocks (fx+ i 1) nb (put m (xa-air-blk-name blk) blk)))))
-
 ;; Pick a fresh SSA name `brc_<k>` not in `taken`: returns `(name k1 taken1)`.
 (def- xa-air-brs-fresh ((k i64) taken)
   (let ((nm (cat "brc_" (number-to-string k))))
@@ -1294,10 +1273,12 @@
 ;; Resolve branch target `bref` through at most one 0-param non-handler empty or 1-const `(jump J ...)` block,
 ;; refusing to bypass any 1-const block whose defined SSA value is referenced outside its own jump args.
 ;; Returns `(target-name hoisted-insts jump-args k1 taken1)`.
-(def- xa-air-brs-resolve-arm (bref blk-name bmap uses-m (k i64) taken)
+(def- xa-air-brs-resolve-arm (bref blk-name blocks blkidx uses-m (k i64) taken)
   (let* ((tgt (nth 1 bref))
          (args (nth 2 bref))
-         (b (if (and (null args) (not (equal tgt blk-name))) (get bmap tgt) nil))
+         (bi (if (and (null args) (not (equal tgt blk-name))) (get blkidx tgt) nil))
+         (b0 (if (null bi) nil (vec-ref blocks bi)))
+         (b (if (and (not (null b0)) (equal (xa-air-blk-name b0) tgt)) b0 nil))
          (tm (if (null b) nil (xa-air-blk-term b)))
          (tas (if (null tm) nil (xa-air-term-args tm))))
     (if (and (not (null b))
@@ -1391,7 +1372,7 @@
 
 ;; Rewrite same-target and 1-const-diamond `(br c T E)` blocks in `blocks[i..nb-1]` to `l.select` + `(jump (J r...))`.
 ;; Same-target `(br c T T)` folds directly to `T` without bypassing `T` (preserving SSA defs inside `T`).
-(def- xa-air-brs-rewrite-blks (blocks (i i64) (nb i64) bmap uses-m (k i64) taken acc changed)
+(def- xa-air-brs-rewrite-blks (blocks (i i64) (nb i64) blkidx uses-m (k i64) taken acc changed)
   (if (fx>= i nb)
     (cons changed (xa-air-list-to-vec (reverse acc)))
     (let* ((blk (vec-ref blocks i))
@@ -1407,37 +1388,37 @@
            (r1 (cond
                  ((not is-br) nil)
                  (raw-same (list (nth 1 (nth 1 targs)) nil (nth 2 (nth 1 targs)) k taken))
-                 (t (xa-air-brs-resolve-arm (nth 1 targs) bnm bmap uses-m k taken))))
+                 (t (xa-air-brs-resolve-arm (nth 1 targs) bnm blocks blkidx uses-m k taken))))
            (r2 (cond
                  ((not is-br) nil)
                  (raw-same (list (nth 1 (nth 2 targs)) nil (nth 2 (nth 2 targs)) k taken))
-                 (t (xa-air-brs-resolve-arm (nth 2 targs) bnm bmap uses-m (nth 3 r1) (nth 4 r1)))))
+                 (t (xa-air-brs-resolve-arm (nth 2 targs) bnm blocks blkidx uses-m (nth 3 r1) (nth 4 r1)))))
            (same-j (and is-br (equal (nth 0 r1) (nth 0 r2)) (not (equal (nth 0 r1) bnm))))
-           (tblk (if same-j (get bmap (nth 0 r1)) nil))
+           (tbi (if same-j (get blkidx (nth 0 r1)) nil))
+           (tblk (if (null tbi) nil (vec-ref blocks tbi)))
            (tblk-ok (and (not (null tblk)) (not (xa-air-opt-tags-has-p (xa-air-blk-attrs tblk) "handler"))))
            (fix-m (if (not tblk-ok) (map) (xa-air-brs-mark-fix (nth 1 r2) (xa-air-brs-mark-fix (nth 1 r1) (map)))))
            (m (if (not tblk-ok) nil
                 (xa-air-brs-match (nth 0 targs) (xa-air-blk-params tblk)
                   (nth 2 r1) (nth 2 r2) 0 (nth 3 r2) (nth 4 r2) fix-m nil nil))))
       (if (null m)
-        (xa-air-brs-rewrite-blks blocks (fx+ i 1) nb bmap uses-m k taken (cons blk acc) changed)
+        (xa-air-brs-rewrite-blks blocks (fx+ i 1) nb blkidx uses-m k taken (cons blk acc) changed)
         (let* ((extra (xa-append-fast (nth 1 r1) (xa-append-fast (nth 1 r2) (nth 0 m))))
                (ninsts (xa-air-brs-append-insts (xa-air-blk-insts blk) extra))
                (nterm (xa-air-mk-term "jump" (list (list 'blk-ref (nth 0 r1) (nth 1 m))) (xa-air-term-src term) nil))
                (nblk (xa-air-mk-blk (xa-air-blk-id blk) bnm (xa-air-blk-params blk)
                        ninsts nterm (xa-air-blk-attrs blk))))
-          (xa-air-brs-rewrite-blks blocks (fx+ i 1) nb bmap uses-m (nth 2 m) (nth 3 m) (cons nblk acc) t))))))
+          (xa-air-brs-rewrite-blks blocks (fx+ i 1) nb blkidx uses-m (nth 2 m) (nth 3 m) (cons nblk acc) t))))))
 
 ;; Bounded fixpoint driver collapsing cascading same-target and 1-const-diamond branches to `l.select` + `jump`.
 (def- xa-air-opt-br-select-loop (fn (rem i64) any-chg)
   (let* ((blocks (xa-air-fn-blocks fn))
-         (nb (vec-len blocks)))
-    (if (or (fx<= rem 0) (fx< nb 2) (not (xa-air-brs-has-cand-p blocks (xa-air-fn-blkidx fn) 0 nb)))
+         (nb (vec-len blocks))
+         (blkidx (xa-air-fn-blkidx fn)))
+    (if (or (fx<= rem 0) (fx< nb 2) (not (xa-air-brs-has-cand-p blocks blkidx 0 nb)))
       (cons any-chg fn)
-      (let* ((bmap (xa-air-brs-blk-map blocks 0 nb (map)))
-             (uses-m (xa-air-brs-count-uses-blks blocks 0 nb (map)))
-             (taken (xa-air-brs-taken-blks blocks 0 nb (xa-air-pwf-gc-def-dsts (xa-air-fn-params fn) (map))))
-             (res (xa-air-brs-rewrite-blks blocks 0 nb bmap uses-m 0 taken nil nil)))
+      (let* ((uses-m (xa-air-brs-count-uses-blks blocks 0 nb (map)))
+             (res (xa-air-brs-rewrite-blks blocks 0 nb blkidx uses-m 0 (xa-air-fn-valtbl fn) nil nil)))
         (if (car res)
           (xa-air-opt-br-select-loop (xa-air-opt-l-cfg-dce (xa-air-opt-rebuild-fn fn (cdr res))) (fx- rem 1) t)
           (cons any-chg fn))))))
@@ -1446,8 +1427,11 @@
 (def xa-air-opt-br-select-fn (fn)
   (let ((r1 (xa-air-opt-br-select-loop fn 8 nil)))
     (if (not (car r1)) (cdr r1)
-      (let* ((f2 (xa-air-opt-r12-unbox-fix-sel-fn (cdr r1)))
-             (f3 (cond ((or (xa-air-opt-loop-enabled-p f2) (xa-air-opt-wasm-div-p f2)) (xa-air-opt-l-fn-core f2)) ((eq f2 (cdr r1)) (xa-air-opt-l-gvn-tidy f2)) (t (xa-air-opt-l-fn-core-light f2))))
+      (let* ((f1 (cdr r1)) (f2 (xa-air-opt-r12-unbox-fix-sel-fn f1))
+             (f3 (cond
+                   ((not (eq f2 f1)) f2)
+                   ((or (xa-air-opt-loop-enabled-p f2) (xa-air-opt-wasm-div-p f2)) (xa-air-opt-l-fn-core f2))
+                   (t (xa-air-opt-l-gvn-tidy f2))))
              (r2 (xa-air-opt-br-select-loop f3 2 nil)))
         (if (car r2) (xa-air-opt-r12-unbox-fix-sel-fn (cdr r2)) (cdr r2))))))
 

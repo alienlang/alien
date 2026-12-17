@@ -34742,11 +34742,7 @@
 ;; call), where `log` is nil or, while a fixpoint walk records its escape and call events, `('log . events-newest-first)`,
 ;; and `bi-kinds` memoizes the builtin result kinds that depend on the builtin's name alone (xa-air-l-cw-bi-memo).
 (def xa-air-l-cw-ctx-set (ctx i v)
-  (vec (if (fx= i 0) v (vec-ref ctx 0)) (if (fx= i 1) v (vec-ref ctx 1)) (if (fx= i 2) v (vec-ref ctx 2))
-       (if (fx= i 3) v (vec-ref ctx 3)) (if (fx= i 4) v (vec-ref ctx 4)) (if (fx= i 5) v (vec-ref ctx 5))
-       (if (fx= i 6) v (vec-ref ctx 6)) (if (fx= i 7) v (vec-ref ctx 7)) (if (fx= i 8) v (vec-ref ctx 8))
-       (if (fx= i 9) v (vec-ref ctx 9)) (if (fx= i 10) v (vec-ref ctx 10)) (if (fx= i 11) v (vec-ref ctx 11))
-       (if (fx= i 12) v (vec-ref ctx 12))))
+  (vec-set ctx i v))
 
 ;; Mark candidate (or hypothesis-eligible helper) `nm` as escaped (used as a value, shadowed, or called with a
 ;; mismatched arity). While logging inside `xa-air-l-cw-fix`, only records the event since `ctx[3]` is discarded.
@@ -138413,6 +138409,58 @@ BJ U2 ^ !BJ0 xA8w
       (xa-air-opt-rebuild-fn-bi fn (car cr) (nth 1 pr))
       fn)))
 
+;; Collect tested `val` names from `m` (plus optional `vb-m` base for `gt0-m`) into `tv`; returns `nil` on duplicate.
+(def- xa-air-opt-l-sbpos-fix-tvars (ks m vb-m tv)
+  (if (null ks)
+    tv
+    (let ((v (get m (car ks))))
+      (if (has tv v)
+        nil
+        (let* ((tv1 (put tv v t))
+               (p (if (null vb-m) nil (get vb-m v))))
+          (cond
+            ((null p) (xa-air-opt-l-sbpos-fix-tvars (cdr ks) m vb-m tv1))
+            ((has tv1 p) nil)
+            (t (xa-air-opt-l-sbpos-fix-tvars (cdr ks) m vb-m (put tv1 p t)))))))))
+
+;; True when any block param or fix/int-producing instruction in `rpo` defines a variable in `tv`.
+(def- xa-air-opt-l-sbpos-fix-hit-p (rpo (blocks vec) ps insts (i i64) (ni i64) tv)
+  (cond
+    ((pairp ps)
+     (if (has tv (xa-air-v-param-name (car ps))) t (xa-air-opt-l-sbpos-fix-hit-p rpo blocks (cdr ps) insts i ni tv)))
+    ((fx< i ni)
+     (let* ((ins (vec-ref insts i))
+            (ds (xa-air-inst-dsts ins))
+            (d0 (if (and (pairp ds) (null (cdr ds))) (xa-air-v-dst-name (car ds)) nil)))
+       (if (and (not (null d0)) (has tv d0)
+                (let* ((op0 (xa-air-inst-op ins)) (op (if (stringp op0) op0 (str op0))))
+                  (or (xa-air-v-has-fact-p (xa-air-inst-facts ins) "fix")
+                      (equal op "l.fix.word") (equal op "h.const") (equal op "h.refine")
+                      (equal op "h.copy") (equal op "l.copy") (equal op "l.select")
+                      (and (equal op "call.rt")
+                           (let ((as (xa-air-inst-args ins)))
+                             (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-sym)
+                                  (let ((rn (str (xa-air-v-op-arg1 (car as)))))
+                                    (or (xa-air-opt-l-sbpos-rt-fix-ret-p rn)
+                                        (equal rn "rt_add2") (equal rn "rt_sub2") (equal rn "rt_mul2")))))))))
+         t
+         (xa-air-opt-l-sbpos-fix-hit-p rpo blocks nil insts (fx+ i 1) ni tv))))
+    ((null rpo) nil)
+    (t
+     (let* ((blk (vec-ref blocks (car rpo))) (iv (xa-air-blk-insts blk)))
+       (xa-air-opt-l-sbpos-fix-hit-p (cdr rpo) blocks (xa-air-blk-params blk) iv 0 (vec-len iv) tv)))))
+
+;; Exact zero-fold early exit for `xa-air-opt-l-sb-pos-core` when `has-sb` is false and all tested vars are unique
+;; and never defined by block params or fix/int producers.
+(def xa-air-opt-l-sbpos-skip-fix-p (rpo blocks info)
+  (if (or (not (nth 0 info)) (nth 6 info))
+    nil
+    (let* ((tv1 (xa-air-opt-l-sbpos-fix-tvars (map-keys (nth 3 info)) (nth 3 info) nil (map)))
+           (tv2 (if (null tv1) nil (xa-air-opt-l-sbpos-fix-tvars (map-keys (nth 4 info)) (nth 4 info) nil tv1)))
+           (tv3 (if (null tv2) nil (xa-air-opt-l-sbpos-fix-tvars (map-keys (nth 7 info)) (nth 7 info) nil tv2)))
+           (tv4 (if (null tv3) nil (xa-air-opt-l-sbpos-fix-tvars (map-keys (nth 5 info)) (nth 5 info) (nth 2 info) tv3))))
+      (and (not (null tv4)) (not (xa-air-opt-l-sbpos-fix-hit-p rpo blocks nil nil 0 0 tv4))))))
+
 ;;; xa_air_opt_sroa.aln -- -O2 AIR-H scalar replacement of aggregates (SROA) for fresh, non-escaping records
 ;;; Replaces fresh raw i64/f64 structs (`l.alloc` + `l.store` + `l.tag`), boxed structs, tuples and ADT payloads
 ;;; (`h.vec.new`) and pairs (`h.cons`) whose value never escapes by the SSA values stored into them. It runs on
@@ -151643,7 +151691,7 @@ BJ U2 ^ !BJ0 xA8w
       (let* ((rr (if (null rr-opt) (xa-air-opt-blks-rpo-opt blocks blkidx has-hnd) rr-opt))
              (rpo (car rr))
              (info (xa-air-opt-l-sbpos-prescan-rpo rpo blocks nil nil nil nil nil nil nil)))
-        (if (not (nth 0 info))
+        (if (or (not (nth 0 info)) (xa-air-opt-l-sbpos-skip-fix-p rpo blocks info))
           (cons blocks nil)
           (let ((preds (xa-air-opt-gvn-preds-opt rpo blocks blkidx (map) (or has-hnd has-hcase))))
             (if (null preds)
@@ -172001,7 +172049,7 @@ BJ U2 ^ !BJ0 xA8w
 
 ;; Records one forward edge `bref` (a `blk-ref`) leaving the block of RPO rank r: the target's pend-m entry gains the
 ;; edge's argument values. Back edges (to a rank at or before r) add nothing; their targets' parameters are unknown.
-(def xa-air-opt-kb-edge (bref r rn blkidx av-m valtbl pend-m)
+(def- xa-air-opt-kb-edge (bref r rn blkidx av-m valtbl (pend-m !map)) -> !map
   (let ((s (if (and (pairp bref) (eq (car bref) 'blk-ref)) (get blkidx (xa-air-v-op-arg1 bref)) nil)))
     (if (null s)
       pend-m
@@ -172012,7 +172060,7 @@ BJ U2 ^ !BJ0 xA8w
             (put pend-m s (cons (if (null args) nil (xa-air-opt-kb-arg-avs args av-m valtbl nil nil)) (get pend-m s)))))))))
 
 ;; Records every `blk-ref` and `sw-arm` target among terminator operands as a live edge.
-(def xa-air-opt-kb-edges-all (args r rn blkidx av-m valtbl pend-m)
+(def- xa-air-opt-kb-edges-all (args r rn blkidx av-m valtbl (pend-m !map)) -> !map
   (if (null args)
     pend-m
     (let* ((a (car args))
@@ -172022,7 +172070,7 @@ BJ U2 ^ !BJ0 xA8w
         (if (null bref) pend-m (xa-air-opt-kb-edge bref r rn blkidx av-m valtbl pend-m))))))
 
 ;; Records the live out-edges of a terminator: a `br` on a decided condition keeps only its taken edge.
-(def xa-air-opt-kb-edges (term r rn blkidx av-m fold-m valtbl pend-m)
+(def- xa-air-opt-kb-edges (term r rn blkidx av-m fold-m valtbl (pend-m !map)) -> !map
   (let* ((args (if (null term) nil (xa-air-term-args term)))
          (cv (if (and (not (null term)) (equal (str (xa-air-term-op term)) "br")
                       (eq (xa-air-v-op-tag (car args)) 'var))
@@ -172082,7 +172130,7 @@ BJ U2 ^ !BJ0 xA8w
 
 ;; Marks every target of a terminator operand (`blk-ref` or `sw-arm`) at or before RPO rank r as a back-edge
 ;; target in back-m.
-(def xa-air-opt-kb-back-args (args r rn blkidx back-m)
+(def xa-air-opt-kb-back-args (args r rn blkidx (back-m !map)) -> !map
   (if (null args)
     back-m
     (let* ((a (car args))
@@ -172108,7 +172156,7 @@ BJ U2 ^ !BJ0 xA8w
       (xa-air-opt-kb-spec-scan (cdr rpo) blocks blkidx (xa-air-opt-kb-spec-insts insts 0 (vec-len insts) blkidx spec-m)))))
 
 ;; Back-edge targets (loop headers) of the reachable blocks rpo.
-(def xa-air-opt-kb-back (rpo blocks rn blkidx back-m)
+(def xa-air-opt-kb-back (rpo blocks rn blkidx (back-m !map)) -> !map
   (if (null rpo)
     back-m
     (let* ((b (car rpo))
@@ -172119,7 +172167,7 @@ BJ U2 ^ !BJ0 xA8w
 ;; Forward walk over the blocks rpo. A block is live when it is the entry, a handler, a special target (pre-scanned
 ;; into spec-m), a back-edge target (its back edge may come from a live block visited later) or has a live forward
 ;; incoming edge; other blocks are dead and skipped. Returns (av-m fold-m live-m cand).
-(def xa-air-opt-kb-walk (rpo blocks blkidx rn valtbl av-m fold-m slen-m spec-m pend-m back-m live-m cand)
+(def xa-air-opt-kb-walk (rpo blocks blkidx rn valtbl av-m fold-m slen-m spec-m (pend-m !map) back-m (live-m !map) cand)
   (if (null rpo)
     (list av-m fold-m live-m cand)
     (let* ((b (car rpo))
@@ -172135,7 +172183,7 @@ BJ U2 ^ !BJ0 xA8w
                (ir (xa-air-opt-kb-insts insts 0 (vec-len insts) blocks blkidx valtbl av1 fold-m slen-m spec-m cand))
                (av2 (car ir))
                (fold2 (nth 1 ir))
-               (pend2 (xa-air-opt-kb-edges (xa-air-blk-term blk) (xa-air-opt-rn-get rn b) rn blkidx av2 fold2 valtbl pend-m)))
+               ((pend2 !map) (xa-air-opt-kb-edges (xa-air-blk-term blk) (xa-air-opt-rn-get rn b) rn blkidx av2 fold2 valtbl pend-m)))
           (xa-air-opt-kb-walk (cdr rpo) blocks blkidx rn valtbl av2 fold2 (nth 2 ir) (nth 3 ir) pend2 back-m
             (put live-m b t) (car (cdr (cdr (cdr (cdr ir)))))))))))
 
@@ -178435,14 +178483,14 @@ BJ U2 ^ !BJ0 xA8w
           blocks exit-m tests cst hi valtbl acc)))))
 
 ;; Maps a block's parameter and destination names to its id.
-(def- xa-air-opt-jt-blk-defs (insts i n b m)
+(def- xa-air-opt-jt-blk-defs (insts i n b (m !map)) -> !map
   (if (fx>= i n)
     m
     (xa-air-opt-jt-blk-defs insts (fx+ i 1) n b
       (xa-air-opt-jt-dsts-put (xa-air-inst-dsts (vec-ref insts i)) b m))))
 
 ;; Maps each destination name to block id `b`.
-(def- xa-air-opt-jt-dsts-put (dsts b m)
+(def- xa-air-opt-jt-dsts-put (dsts b (m !map)) -> !map
   (if (null dsts)
     m
     (xa-air-opt-jt-dsts-put (cdr dsts) b (put m (xa-air-v-dst-name (car dsts)) b))))
@@ -178454,7 +178502,7 @@ BJ U2 ^ !BJ0 xA8w
     (xa-air-opt-jt-params-put (cdr params) b (put m (xa-air-v-param-name (car params)) b))))
 
 ;; Maps every name defined by a decided join (parameters and instruction results) to the join's id.
-(def- xa-air-opt-jt-defs-map (decs blocks m)
+(def- xa-air-opt-jt-defs-map (decs blocks (m !map)) -> !map
   (if (null decs)
     m
     (let* ((b (nth 1 (car decs)))
@@ -178462,10 +178510,10 @@ BJ U2 ^ !BJ0 xA8w
            (insts (xa-air-blk-insts blk)))
       (xa-air-opt-jt-defs-map (cdr decs) blocks
         (xa-air-opt-jt-blk-defs insts 0 (vec-len insts) b
-          (xa-air-opt-jt-params-put (xa-air-blk-params blk) b m))))))
+          (xa-air-opt-jt-dsts-put (xa-air-blk-params blk) b m))))))
 
 ;; Records block `b` as a use site of the decided join defining SSA name `nm` (other than the join itself).
-(def- xa-air-opt-jt-use-name (nm b defs-m acc)
+(def- xa-air-opt-jt-use-name (nm b defs-m (acc !map)) -> !map
   (let ((d (get defs-m nm)))
     (if (or (null d) (fx= d b))
       acc
@@ -178473,7 +178521,7 @@ BJ U2 ^ !BJ0 xA8w
         (if (and (pairp prev) (fx= (car prev) b)) acc (put acc d (cons b prev)))))))
 
 ;; Records use sites for the SSA names among a blk-ref's edge arguments.
-(def- xa-air-opt-jt-use-args (args b defs-m acc)
+(def- xa-air-opt-jt-use-args (args b defs-m (acc !map)) -> !map
   (cond
     ((null args) acc)
     ((eq (xa-air-v-op-tag (car args)) 'var)
@@ -178481,7 +178529,7 @@ BJ U2 ^ !BJ0 xA8w
     (t (xa-air-opt-jt-use-args (cdr args) b defs-m acc))))
 
 ;; Records use sites for every SSA name in an operand list, including blk-ref and sw-arm edge arguments.
-(def- xa-air-opt-jt-use-ops (ops b defs-m acc)
+(def- xa-air-opt-jt-use-ops (ops b defs-m (acc !map)) -> !map
   (if (null ops)
     acc
     (let* ((op (car ops))
@@ -178495,29 +178543,29 @@ BJ U2 ^ !BJ0 xA8w
           (t acc))))))
 
 ;; Records the use sites in one block's instructions.
-(def- xa-air-opt-jt-use-insts (insts i n b defs-m acc)
+(def- xa-air-opt-jt-use-insts (insts i n b defs-m (acc !map)) -> !map
   (if (fx>= i n)
     acc
     (xa-air-opt-jt-use-insts insts (fx+ i 1) n b defs-m
       (xa-air-opt-jt-use-ops (xa-air-inst-args (vec-ref insts i)) b defs-m acc))))
 
 ;; Records the use sites in one block's instructions and terminator.
-(def- xa-air-opt-jt-use-blk (blocks b defs-m acc)
+(def- xa-air-opt-jt-use-blk (blocks b defs-m (acc !map)) -> !map
   (let* ((blk (vec-ref blocks b))
          (insts (xa-air-blk-insts blk))
-         (a1 (xa-air-opt-jt-use-insts insts 0 (vec-len insts) b defs-m acc))
+         ((a1 !map) (xa-air-opt-jt-use-insts insts 0 (vec-len insts) b defs-m acc))
          (term (xa-air-blk-term blk)))
     (if (null term) a1 (xa-air-opt-jt-use-ops (xa-air-term-args term) b defs-m a1))))
 
 ;; Maps each decided join id to the other blocks that use one of its names, scanning every block.
-(def- xa-air-opt-jt-use-blocks (blocks b nb defs-m acc)
+(def- xa-air-opt-jt-use-blocks (blocks b nb defs-m (acc !map)) -> !map
   (if (fx>= b nb)
     acc
     (xa-air-opt-jt-use-blocks blocks (fx+ b 1) nb defs-m (xa-air-opt-jt-use-blk blocks b defs-m acc))))
 
 ;; Same map, scanning only the RPO suffix after the earliest decided join: every reachable use of a join's names
 ;; is dominated by that join and so follows it in RPO, and unreachable blocks stay unreachable after threading.
-(def- xa-air-opt-jt-use-rpo (rpo (skip i64) blocks defs-m acc)
+(def- xa-air-opt-jt-use-rpo (rpo (skip i64) blocks defs-m (acc !map)) -> !map
   (cond
     ((null rpo) acc)
     ((fx> skip 0) (xa-air-opt-jt-use-rpo (cdr rpo) (fx- skip 1) blocks defs-m acc))
@@ -178622,7 +178670,7 @@ BJ U2 ^ !BJ0 xA8w
          (xa-air-opt-jt-all-dom-p us o idom fuel))))
 
 ;; Maps only instruction-defined names (excluding block parameters) of decided joins to their join id.
-(def- xa-air-opt-jt-inst-defs-map (decs blocks m)
+(def- xa-air-opt-jt-inst-defs-map (decs blocks (m !map)) -> !map
   (if (null decs)
     m
     (let* ((b (nth 1 (car decs)))
@@ -179922,10 +179970,9 @@ BJ U2 ^ !BJ0 xA8w
 ;; strength reduction (xa-air-opt-kb-f64-fn) and the known-bits pass (xa-air-opt-kb-fn) run first, so strength
 ;; reduction folds the branches they decide.
 (def xa-air-opt-l-fn-core (fn0)
-  (let* ((fn (xa-word-l-cse-addc-fn (xa-air-opt-l-dom-prop-fn (xa-air-opt-kd-fn (xa-air-opt-kb-fn (xa-air-opt-kb-f64-fn (xa-air-opt-l-kind-guard-fold (xa-dws-airl-unbox-locals fn0))))))))
-         (blocks0 (xa-air-fn-blocks fn))
-         (valtbl0 (xa-air-fn-valtbl fn))
-         (blkidx0 (xa-air-fn-blkidx fn))
+  (let* ((f0k (xa-air-opt-kb-fn (xa-air-opt-kb-f64-fn (xa-air-opt-l-kind-guard-fold (xa-dws-airl-unbox-locals fn0)))))
+         (fn (xa-word-l-cse-addc-fn (xa-air-opt-l-dom-prop-fn (if (xa-air-opt-loop-enabled-p fn0) (xa-air-opt-kd-fn f0k) f0k))))
+         (blocks0 (xa-air-fn-blocks fn)) (valtbl0 (xa-air-fn-valtbl fn)) (blkidx0 (xa-air-fn-blkidx fn))
          (nb (vec-len blocks0))
          (has-hnd (if (fx<= nb 1) nil (xa-air-opt-has-handler-p blocks0 0 nb)))
          (wasm-p (xa-air-opt-wasm-div-p fn))
@@ -187575,7 +187622,7 @@ BJ U2 ^ !BJ0 xA8w
 ;; safepoints, soft fixed-operand uses, the defined vregs (parameters included) for copy-class def counting and, for
 ;; x86-64 (`x64-p`), two-address hints (secondary ties in `tied2-ev`).
 (def- xa-air-ra-iv-walk-blks (ord blks live-in live-out id-map arena-in cur-pos st-p spans fixed-ev tied-ev arena-m cand
-                             fr-acc sp-acc call-acc clob-acc ae-acc fclob-acc blk-spans csp-acc soft-acc dlist cand-l
+                             fr-acc sp-acc call-acc clob-acc ae-acc fclob-acc (blk-spans !map) csp-acc soft-acc dlist cand-l
                              x64-p tied2-ev)
   (if (null ord)
     (vec spans fixed-ev tied-ev arena-m
@@ -187600,7 +187647,7 @@ BJ U2 ^ !BJ0 xA8w
                    csp-acc soft-acc (xa-rev-prepend params dlist) cand-l x64-p (vec-ref blk 2) tied2-ev))
            (blk-end (vec-ref wres 0))
            (sp2 (if st-p (xa-air-ra-iv-note-start-vids (vec-ref live-out bid) blk-end (vec-ref wres 1)) (vec-ref wres 1)))
-           (bs1 (put blk-spans bid (cons blk-start blk-end))))
+           ((bs1 !map) (put blk-spans bid (cons blk-start blk-end))))
       (xa-air-ra-iv-walk-blks
         (cdr ord) blks live-in live-out id-map arena-in blk-end
         st-p sp2 (vec-ref wres 2) (vec-ref wres 3) (vec-ref wres 4) (vec-ref wres 11)
@@ -187608,17 +187655,17 @@ BJ U2 ^ !BJ0 xA8w
         (vec-ref wres 12) (vec-ref wres 13) (vec-ref wres 14) (vec-ref wres 15) x64-p (vec-ref wres 16)))))
 
 ;; Records a vreg's final `(start . end)` span at its first sighting in the reverse walk (= its last forward position).
-(def- xa-air-ra-iv-note-end (vid pos starts spans)
+(def- xa-air-ra-iv-note-end (vid pos starts (spans !map)) -> !map
   (if (has spans vid) spans (put spans vid (cons (get starts vid) pos))))
 
 ;; Reverse-walk span ends for every vreg ID in a list at `pos`.
-(def- xa-air-ra-iv-note-end-vids (vids pos starts spans)
+(def- xa-air-ra-iv-note-end-vids (vids pos starts (spans !map)) -> !map
   (if (null vids)
     spans
     (xa-air-ra-iv-note-end-vids (cdr vids) pos starts (xa-air-ra-iv-note-end (car vids) pos starts spans))))
 
 ;; Reverse-walk span ends for MIR operands sitting at `pos` (instruction uses).
-(def- xa-air-ra-iv-note-end-uses (uses pos starts spans)
+(def- xa-air-ra-iv-note-end-uses (uses pos starts (spans !map)) -> !map
   (if (null uses)
     spans
     (xa-air-ra-iv-note-end-uses (cdr uses) pos starts
@@ -187626,7 +187673,7 @@ BJ U2 ^ !BJ0 xA8w
 
 ;; Reverse-walk end update for a normal def at `ipos+1`: the only event that can sit above an already-recorded end,
 ;; namely an early-clobber def (`ipos`) of the same vreg listed earlier in the same instruction; keeps the maximum.
-(def- xa-air-ra-iv-note-end-max (vid pos starts spans)
+(def- xa-air-ra-iv-note-end-max (vid pos starts (spans !map)) -> !map
   (let ((cur (get spans vid)))
     (cond
       ((null cur) (put spans vid (cons (get starts vid) pos)))
@@ -187634,7 +187681,7 @@ BJ U2 ^ !BJ0 xA8w
       (t spans))))
 
 ;; Reverse-walk span ends for def operands (`ipos` for early-clobber, `ipos+1` otherwise).
-(def- xa-air-ra-iv-note-end-defs (defs ipos starts spans)
+(def- xa-air-ra-iv-note-end-defs (defs ipos starts (spans !map)) -> !map
   (if (null defs)
     spans
     (let ((d (car defs)))
@@ -187644,18 +187691,18 @@ BJ U2 ^ !BJ0 xA8w
           (xa-air-ra-iv-note-end-max (vec-ref d 1) (fx+ ipos 1) starts spans))))))
 
 ;; Visits one block's instructions last-to-first (defs before uses) recording span ends.
-(def- xa-air-ra-iv-rev-insts (minsts i blk-start starts spans)
+(def- xa-air-ra-iv-rev-insts (minsts i blk-start starts (spans !map)) -> !map
   (if (fx< i 0)
     spans
     (let* ((ipos (fx+ blk-start (fx* 2 (fx+ i 1))))
            (mi (vec-ref minsts i))
-           (s1 (xa-air-ra-iv-note-end-defs (vec-ref mi 2) ipos starts spans)))
+           ((s1 !map) (xa-air-ra-iv-note-end-defs (vec-ref mi 2) ipos starts spans)))
       (xa-air-ra-iv-rev-insts minsts (fx- i 1) blk-start starts
         (xa-air-ra-iv-note-end-uses (vec-ref mi 1) ipos starts s1)))))
 
 ;; Reverse of the forward interval walk over `rord` (reversed block order): live-out, instructions, params
 ;; (`blk-start+1`), live-in; yields each vreg's `(min . max)` position span with one map insert per vreg.
-(def- xa-air-ra-iv-rev-blks (rord blks live-in live-out blk-spans starts spans)
+(def- xa-air-ra-iv-rev-blks (rord blks live-in live-out blk-spans starts (spans !map)) -> !map
   (if (null rord)
     spans
     (let* ((bid (car rord))
@@ -187663,9 +187710,9 @@ BJ U2 ^ !BJ0 xA8w
            (bs (get blk-spans bid))
            (blk-start (car bs))
            (minsts (vec-ref blk 4))
-           (s1 (xa-air-ra-iv-note-end-vids (vec-ref live-out bid) (cdr bs) starts spans))
-           (s2 (xa-air-ra-iv-rev-insts minsts (fx- (vec-len minsts) 1) blk-start starts s1))
-           (s3 (xa-air-ra-iv-note-end-vids (vec-ref blk 3) (fx+ blk-start 1) starts s2)))
+           ((s1 !map) (xa-air-ra-iv-note-end-vids (vec-ref live-out bid) (cdr bs) starts spans))
+           ((s2 !map) (xa-air-ra-iv-rev-insts minsts (fx- (vec-len minsts) 1) blk-start starts s1))
+           ((s3 !map) (xa-air-ra-iv-note-end-vids (vec-ref blk 3) (fx+ blk-start 1) starts s2)))
       (xa-air-ra-iv-rev-blks (cdr rord) blks live-in live-out blk-spans starts
         (xa-air-ra-iv-note-end-vids (vec-ref live-in bid) blk-start starts s3)))))
 
@@ -208150,8 +208197,11 @@ BJ U2 ^ !BJ0 xA8w
   (let* ((rg (if (fx= (map-len seen) 0) (xa-be-x64-peep-def-lbl-span xs 0 0 nil) nil))
          (res (if (or (null rg) (fx> (fx- (cdr rg) (car rg)) 65535))
                 (xa-be-x64-peep-label-info-m xs ref-m flag-m seen back-m pred-m prev-ins 0 0)
-                (xa-be-x64-peep-label-info-bs xs ref-m flag-m (i64-vec-make (fx+ (fx- (cdr rg) (car rg)) 1) 0) (car rg) (cdr rg)
-                  seen back-m pred-m prev-ins 0 0))))
+                (let* (((rm0 !map) (if (fx= (map-len ref-m) 0) (map) (xa-air-copy-to-umap (map-keys ref-m) ref-m (map))))
+                       ((fm0 !map) (if (fx= (map-len flag-m) 0) (map) (xa-air-copy-to-umap (map-keys flag-m) flag-m (map))))
+                       ((bm0 !map) (if (fx= (map-len back-m) 0) (map) (xa-air-copy-to-umap (map-keys back-m) back-m (map)))))
+                  (xa-be-x64-peep-label-info-bs xs rm0 fm0 (i64-vec-make (fx+ (fx- (cdr rg) (car rg)) 1) 0) (car rg) (cdr rg)
+                    (map) bm0 pred-m prev-ins 0 0)))))
     (list (nth 0 res) (nth 1 res) (nth 2 res) (xa-be-x64-peep-cold-clobs xs ref-m (nth 3 res)) (nth 4 res))))
 
 ;; `(lo . hi)` of the fixnum labels that label instructions of `xs` define, or nil when there are none.
@@ -208168,7 +208218,7 @@ BJ U2 ^ !BJ0 xA8w
 
 ;; xa-be-x64-peep-label-info-m with the passed fixnum labels `lo..hi` marked in slot `l - lo` of `sb`, filled in place
 ;; (other labels go to the `seen` map).
-(def- xa-be-x64-peep-label-info-bs (xs ref-m flag-m (sb !i64-vec) (lo i64) (hi i64) seen back-m pred-m prev-ins stk11 stk-allow)
+(def- xa-be-x64-peep-label-info-bs (xs (ref-m !map) (flag-m !map) (sb !i64-vec) (lo i64) (hi i64) (seen !map) (back-m !map) pred-m prev-ins stk11 stk-allow)
   (if (null xs)
     (list ref-m flag-m back-m pred-m stk-allow)
     (let* ((ins (car xs))
@@ -209609,15 +209659,15 @@ BJ U2 ^ !BJ0 xA8w
     (t nil)))
 
 ;; Collect referenced label keys across `ir` so `pp-try-r2` can safely skip unreferenced `(0 lbl)` labels between `jcc` and `jmp`.
-(def- xa-be-x64-pp-ref-lbls (xs m)
+(def- xa-be-x64-pp-ref-lbls (xs (m !map)) -> !map
   (if (null xs) m
     (let* ((ins (car xs)) (op (car ins))
-           (m1 (cond
-                 ((or (fx= op 5) (fx= op 6)) (put m (nth 2 ins) t))
-                 ((or (fx= op 7) (fx= op 8) (fx= op 9) (fx= op 47)) (put m (nth 1 ins) t))
-                 ((or (fx= op 15) (fx= op 16) (fx= op 180)) (put m (nth 2 ins) t))
-                 ((fx= op 17) (put m (nth 1 ins) t))
-                 (t m))))
+           ((m1 !map) (cond
+                        ((or (fx= op 5) (fx= op 6)) (put m (nth 2 ins) t))
+                        ((or (fx= op 7) (fx= op 8) (fx= op 9) (fx= op 47)) (put m (nth 1 ins) t))
+                        ((or (fx= op 15) (fx= op 16) (fx= op 180)) (put m (nth 2 ins) t))
+                        ((fx= op 17) (put m (nth 1 ins) t))
+                        (t m))))
       (xa-be-x64-pp-ref-lbls (cdr xs) m1))))
 
 ;; Bail out of unref-label skipping whenever `ir` contains any jump table (47), RIP-relative/address-taken label
@@ -209643,17 +209693,30 @@ BJ U2 ^ !BJ0 xA8w
 ;; Rule (14) is restricted strictly to scalar `op 94` (`movsd`, never `152` `movapd`) so upper 64-bit lanes are never disturbed.
 ;; `no-mv-ret-p` ONLY marks `rcx/r8` dead at `ret` inside `xa-be-x64-pp-r2-dead-wl` (`rax` and `rdx` stay live at `ret`);
 ;; legacy helpers (`dead-at-lbl-p` / `overwrites-soon-sr-p`) always receive `nil`.
-;; Collect local label positions `lbl -> idx` and set of loop-header labels targeted by any backward jump
-;; so Rule 26 inverts `(5|6 cc L_out) (7|8 L_back)` whenever `L_back` is a backward loop edge (`pos(L_back) < cur`)
-;; and `L_out` is either forward (`pos(L_out) > cur`), an outer loop (`pos(L_out) < pos(L_back)`), or NOT a loop header!
-(def- xa-be-x64-pp-lbl-pos (xs (i i64) m)
-  (if (null xs) m
-    (let ((ins (car xs)))
-      (xa-be-x64-pp-lbl-pos (cdr xs) (fx+ i 1)
-        (if (and (fx= (car ins) 0) (xa-be-x64-peep-local-lbl-p (nth 1 ins)) (not (has m (nth 1 ins))))
-          (put m (nth 1 ins) i) m)))))
+;; Single-pass `!map` R2 metadata collector: builds `(list lt-m ref-m-or-nil st32-m-or-has-vol lpos-m)` in one IR walk.
+(def- xa-be-x64-pp-r2-scan (xs (i i64) unref-ok-p has-vol-p (lt !map) (rf !map) (st !map) (pm !map) ind-p)
+  (if (null xs)
+    (list lt (if (or (not unref-ok-p) ind-p) nil rf) (if has-vol-p 'has-vol st) pm)
+    (let* ((ins (car xs)) (r1 (cdr xs)) (op (car ins)) (i1 (fx+ i 1)))
+      (case op
+        (0
+         (let ((l (nth 1 ins)))
+           (xa-be-x64-pp-r2-scan r1 i1 unref-ok-p has-vol-p (put lt l r1) rf st
+             (if (and (xa-be-x64-peep-local-lbl-p l) (not (has pm l))) (put pm l i) pm) ind-p)))
+        ((5 6)
+         (xa-be-x64-pp-r2-scan r1 i1 unref-ok-p has-vol-p lt (if (and unref-ok-p (not ind-p)) (put rf (nth 2 ins) t) rf) st pm ind-p))
+        ((7 8 9)
+         (xa-be-x64-pp-r2-scan r1 i1 unref-ok-p has-vol-p lt (if (and unref-ok-p (not ind-p)) (put rf (nth 1 ins) t) rf) st pm ind-p))
+        ((15 16 17 47 50 180)
+         (xa-be-x64-pp-r2-scan r1 i1 unref-ok-p has-vol-p lt rf st pm t))
+        (136
+         (xa-be-x64-pp-r2-scan r1 i1 unref-ok-p has-vol-p lt rf (if has-vol-p st (put st (nth 2 ins) t)) pm ind-p))
+        (43
+         (xa-be-x64-pp-r2-scan r1 i1 unref-ok-p has-vol-p lt rf (if has-vol-p st (put st (xa-idx-disp ins) t)) pm ind-p))
+        (else (xa-be-x64-pp-r2-scan r1 i1 unref-ok-p has-vol-p lt rf st pm ind-p))))))
 
-(def- xa-be-x64-pp-bk-hdrs (xs (i i64) lpos-m bm)
+;; Collect set of local loop-header labels targeted by any backward branch using `lpos-m`.
+(def- xa-be-x64-pp-bk-hdrs (xs (i i64) lpos-m (bm !map)) -> !map
   (if (null xs) bm
     (let* ((ins (car xs)) (op (car ins))
            (tgt (cond ((or (fx= op 5) (fx= op 6)) (nth 2 ins)) ((or (fx= op 7) (fx= op 8)) (nth 1 ins)) (t nil)))
@@ -209747,17 +209810,6 @@ BJ U2 ^ !BJ0 xA8w
   (let* ((ord (nth 1 spec)) (bm (nth 2 spec))
          (rr (xa-be-x64-sw-leaf-rmap (cdr ord) cmod (put (map) (car ord) slbl))))
     (cons (xa-be-x64-sw-leaf-emit-loop ord bm (car rr) stubs-acc) (cdr rr))))
-
-;; Collect 32-bit store displacements `(136 base disp val)` and `(43 base idx val [disp])` so Rule 24 skips
-;; `movsxd-rm32` (`op 261`) on fields written in the same function (preventing Zen 4 STLF replay stalls on
-;; sign-extending loads forwarding from 32-bit stores while preserving `op 261` on read-only fields).
-(def- xa-be-x64-pp-st32-disps (xs m)
-  (if (null xs) m
-    (let* ((ins (car xs)) (op (car ins)))
-      (xa-be-x64-pp-st32-disps (cdr xs)
-        (cond ((fx= op 136) (put m (nth 2 ins) t))
-              ((fx= op 43) (put m (xa-idx-disp ins) t))
-              (t m))))))
 
 ;; Rule 24 helper: fuse `(135 t base disp)` + `(145 32 d t)` -> `(261 d base disp)` (`movsxd r64, dword [base+disp]`)
 ;; when `disp` is not written by a 32-bit store in the function (avoids store-to-load forwarding replay stalls) and
@@ -210696,17 +210748,16 @@ BJ U2 ^ !BJ0 xA8w
 ;; Run R2 x86-64 MIR peephole passes (with `has-vol-p` disabling 32-bit store-to-load forwarding in MMIO functions).
 (def xa-be-x64-pp-r2-pass-ex5 (ir no-mv-ret-p unref-ok-p hb-lbl-ok-p has-vol-p)
   (if (or (null ir) (xa-be-x64-lv-has-lcall-p ir nil nil)) ir
-    (let* ((lt1 (xa-be-x64-pp-lbl-tails ir (map)))
-           (rf1 (if (or (not unref-ok-p) (xa-be-x64-pp-has-indirect-lbl-p ir)) nil (xa-be-x64-pp-ref-lbls ir (map))))
-           (st1 (if has-vol-p 'has-vol (xa-be-x64-pp-st32-disps ir (map)))) (pm1 (xa-be-x64-pp-lbl-pos ir 0 (map)))
+    (let* ((sc1 (xa-be-x64-pp-r2-scan ir 0 unref-ok-p has-vol-p (map) (map) (map) (map) nil))
+           (pm1 (nth 3 sc1))
            (lp1 (cons pm1 (xa-be-x64-pp-bk-hdrs ir 0 pm1 (map))))
-           (r1 (xa-be-x64-pp-r2-loop-ex3 ir lt1 rf1 st1 lp1 0 no-mv-ret-p nil nil))
+           (r1 (xa-be-x64-pp-r2-loop-ex3 ir (nth 0 sc1) (nth 1 sc1) (nth 2 sc1) lp1 0 no-mv-ret-p nil nil))
            (ir-mid (if (not (cdr r1)) ir
                      (let* ((ir1 (car r1))
-                            (rf2 (if (or (not unref-ok-p) (xa-be-x64-pp-has-indirect-lbl-p ir1)) nil (xa-be-x64-pp-ref-lbls ir1 (map))))
-                            (st2 (if has-vol-p 'has-vol (xa-be-x64-pp-st32-disps ir1 (map)))) (pm2 (xa-be-x64-pp-lbl-pos ir1 0 (map)))
+                            (sc2 (xa-be-x64-pp-r2-scan ir1 0 unref-ok-p has-vol-p (map) (map) (map) (map) nil))
+                            (pm2 (nth 3 sc2))
                             (lp2 (cons pm2 (xa-be-x64-pp-bk-hdrs ir1 0 pm2 (map))))
-                            (r2 (xa-be-x64-pp-r2-loop-ex3 ir1 (xa-be-x64-pp-lbl-tails ir1 (map)) rf2 st2 lp2 0 no-mv-ret-p nil nil)))
+                            (r2 (xa-be-x64-pp-r2-loop-ex3 ir1 (nth 0 sc2) (nth 1 sc2) (nth 2 sc2) lp2 0 no-mv-ret-p nil nil)))
                        (if (cdr r2) (car r2) ir1))))
            (ir-hb (xa-be-x64-pp-r2-hdr-bounce-loop ir-mid no-mv-ret-p hb-lbl-ok-p (map) 4))
            (ir-hc (xa-be-x64-pp-hoist-cmov-consts ir-hb no-mv-ret-p)))
@@ -218022,7 +218073,7 @@ BJ U2 ^ !BJ0 xA8w
         (t (xa-be-x64-dup-ret-jumps (cdr xs) rets cold-first cold1 (cons ins acc)))))))
 
 ;; Collect local jump/address references for liveness label stripping. Global labels are never stripped.
-(def xa-be-x64-collect-ref-lbls (xs m)
+(def xa-be-x64-collect-ref-lbls (xs (m !map)) -> !map
   (if (null xs)
     m
     (let* ((ins (car xs))
@@ -218037,7 +218088,7 @@ BJ U2 ^ !BJ0 xA8w
         (else (xa-be-x64-collect-ref-lbls (cdr xs) m))))))
 
 ;; Collect the labels targeted by an unconditional `(7 L)` into map `m`.
-(def xa-be-x64-jmp-tgts (xs m)
+(def xa-be-x64-jmp-tgts (xs (m !map)) -> !map
   (cond
     ((null xs) m)
     ((fx= (car (car xs)) 7) (xa-be-x64-jmp-tgts (cdr xs) (put m (nth 1 (car xs)) t)))
@@ -220154,7 +220205,7 @@ BJ U2 ^ !BJ0 xA8w
            (rot (xa-be-x64-loop-layout lc (car ref-m) cold-first (nth 0 pre) (nth 2 pre)))
            ;; Re-collect the referenced labels: the forward pass or duplication can leave a former join label with no
            ;; jump at all, and the liveness pass then drops it so its folds see across.
-           (ref2 (xa-be-x64-collect-ref-lbls (car rot) ref0))
+           (ref2 (xa-be-x64-collect-ref-lbls (car rot) (if (fx= (map-len ref0) 0) (map) (xa-air-copy-to-umap (map-keys ref0) ref0 (map)))))
            (p2 (xa-be-x64-liveness-opt-r3 (car rot) ref2 cold-first call-arity-m
                  (if has-fp-get-p nil safe-slot-min) mv-ret-p))
            (p2o (xa-be-x64-ovf-undo p2 call-arity-m mv-ret-p))
@@ -222489,7 +222540,7 @@ BJ U2 ^ !BJ0 xA8w
     (t (xa-be-x64-crf-rewrite (cdr xs) saves pro-rev epi-rev pad-traps tail-opt done-pro (cons (car xs) acc)))))
 
 ;; Build a map from label -> remaining instruction tail for O(1) dead-register checks at branch targets.
-(def xa-be-x64-pp-lbl-tails (xs m)
+(def xa-be-x64-pp-lbl-tails (xs (m !map)) -> !map
   (cond
     ((null xs) m)
     ((fx= (car (car xs)) 0) (xa-be-x64-pp-lbl-tails (cdr xs) (put m (nth 1 (car xs)) (cdr xs))))
@@ -227274,37 +227325,45 @@ BJ U2 ^ !BJ0 xA8w
         (or chg (not (null ni)))))))
 
 ;; Propagate `val`-param taint through `val` select/refine/copy/tag0-fixword and `i64` ops in `insts[j..n)` into
-;; `(vtm . tm)`. Skips memory loads (`l.load`/`l.loadx`, which never propagate index low-bits) and `aux.fx`-proving ops.
+;; `(vtm . tm)` (marking sentinel key `0` in `vtm` iff any `tag0` `l.fix.word` consumes a tainted `i64`).
+;; Skips memory loads (`l.load`/`l.loadx`, which never propagate index low-bits) and `aux.fx`-proving ops.
 (def xa-be-x64-r1w-pt-insts (insts j n vtm tm)
   (if (fx>= j n)
     (cons vtm tm)
     (let* ((ins (vec-ref insts j))
-           (ds (xa-air-inst-dsts ins))
-           (op (str (xa-air-inst-op ins)))
-           (as (xa-air-inst-args ins))
-           (d0 (if (pairp ds) (xa-air-v-dst-name (car ds)) nil))
-           (dty (if (pairp ds) (str (xa-air-v-param-type (car ds))) ""))
-           (vtaint-p
-             (and (not (null d0)) (equal dty "val")
-                  (cond
-                    ((and (equal op "l.select") (fx>= (xa-list-len as) 3))
-                     (or (xa-air-l-r1w-tainted-op-p (nth 1 as) vtm) (xa-air-l-r1w-tainted-op-p (nth 2 as) vtm)))
-                    ((or (equal op "h.refine") (equal op "l.copy"))
-                     (and (pairp as) (xa-air-l-r1w-tainted-op-p (car as) vtm)))
-                    ((and (equal op "l.fix.word") (xa-air-v-has-attr-p (xa-air-inst-attrs ins) "tag0"))
-                     (and (pairp as) (xa-air-l-r1w-tainted-op-p (car as) tm)))
-                    (t nil))))
-           (vtm1 (if vtaint-p (put vtm d0 t) vtm))
-           (taint-p
-             (and (not (null d0)) (equal dty "i64")
-                  (cond
-                    ((equal op "l.val.bits")
-                     (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'var) (has vtm1 (xa-air-v-op-arg1 (car as)))))
-                    ((xa-be-x64-r1w-clears-x64-p ins) nil)
-                    ((or (equal op "l.load") (equal op "l.loadx")) nil)
-                    ((string-eq-at op 0 "l.") (xa-air-l-r1w-any-tainted-p as tm))
-                    (t nil)))))
-      (xa-be-x64-r1w-pt-insts insts (fx+ j 1) n vtm1 (if taint-p (put tm d0 t) tm)))))
+           (op0 (xa-air-inst-op ins))
+           (op (if (stringp op0) op0 (str op0)))
+           (c0 (if (fx>= (len op) 2) (byte op 0) 0)))
+      (if (and (not (fx= c0 108)) (not (fx= c0 104)))
+        (xa-be-x64-r1w-pt-insts insts (fx+ j 1) n vtm tm)
+        (let* ((ds (xa-air-inst-dsts ins))
+               (as (xa-air-inst-args ins))
+               (d0 (if (pairp ds) (xa-air-v-dst-name (car ds)) nil))
+               (dty0 (if (pairp ds) (xa-air-v-param-type (car ds)) ""))
+               (dty (if (stringp dty0) dty0 (str dty0)))
+               (fw-hit (and (equal op "l.fix.word") (xa-air-v-has-attr-p (xa-air-inst-attrs ins) "tag0")
+                            (pairp as) (xa-air-l-r1w-tainted-op-p (car as) tm)))
+               (vtaint-p
+                 (and (not (null d0)) (equal dty "val")
+                      (cond
+                        (fw-hit t)
+                        ((and (equal op "l.select") (fx>= (xa-list-len as) 3))
+                         (or (xa-air-l-r1w-tainted-op-p (nth 1 as) vtm) (xa-air-l-r1w-tainted-op-p (nth 2 as) vtm)))
+                        ((or (equal op "h.refine") (equal op "l.copy"))
+                         (and (pairp as) (xa-air-l-r1w-tainted-op-p (car as) vtm)))
+                        (t nil))))
+               (vtm0 (if fw-hit (put vtm 0 t) vtm))
+               (vtm1 (if vtaint-p (put vtm0 d0 t) vtm0))
+               (taint-p
+                 (and (not (null d0)) (equal dty "i64")
+                      (cond
+                        ((equal op "l.val.bits")
+                         (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'var) (has vtm1 (xa-air-v-op-arg1 (car as)))))
+                        ((xa-be-x64-r1w-clears-x64-p ins) nil)
+                        ((or (equal op "l.load") (equal op "l.loadx")) nil)
+                        ((fx= c0 108) (xa-air-l-r1w-any-tainted-p as tm))
+                        (t nil)))))
+          (xa-be-x64-r1w-pt-insts insts (fx+ j 1) n vtm1 (if taint-p (put tm d0 t) tm)))))))
 
 ;; Propagate `val` and `i64` param taint along one edge `(params, vals)`.
 (def xa-be-x64-r1w-pt-params (params vals vtm tm)
@@ -227345,11 +227404,11 @@ BJ U2 ^ !BJ0 xA8w
           (xa-be-x64-r1w-pt-blks blocks (fx+ b 1) nb fn (car r) (cdr r)))
         (xa-be-x64-r1w-pt-blks blocks (fx+ b 1) nb fn vtm1 tm1)))))
 
-;; Fixpoint of `val`-param taint returning the candidate tainted `i64` map.
+;; Fixpoint of `val`-param taint returning the candidate tainted `i64` map (empty when no `tag0` `l.fix.word` consumes it).
 (def xa-be-x64-r1w-pt-fix (blocks nb fn vtm tm)
   (let ((r (xa-be-x64-r1w-pt-blks blocks 0 nb fn vtm tm)))
     (if (and (fx= (map-len (car r)) (map-len vtm)) (fx= (map-len (cdr r)) (map-len tm)))
-      (cdr r)
+      (if (has (car r) 0) (cdr r) (map))
       (xa-be-x64-r1w-pt-fix blocks nb fn (car r) (cdr r)))))
 
 ;; Post-RA R1 legalization for `val`-param-derived `l.fix.word (attr tag0 t)` sites: collects ALL `val`-param
@@ -227435,14 +227494,14 @@ BJ U2 ^ !BJ0 xA8w
          (xa-be-x64-r1w-post-ra-fix (nth 0 r) (nth 1 r) (nth 2 r) fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map
            (fx- rem 1)))))))
 
-;; xa-be-x64-ra-remat-ipra without the AVX2 retry: product tags are legalized for GC-root rule R1 first
-;; (xa-air-l-r1w-fn), vector offsets fold into SIB displacements (xa-be-x64-vsib-fold-fn), RA runs, and post-RA
-;; unguarded-param R1 legalization fires only if an unguarded-param `i64` actually lost `vkind = 1` via raw spill.
+;; xa-be-x64-ra-remat-ipra without the AVX2 retry: vector offsets fold into SIB displacements (xa-be-x64-vsib-fold-fn)
+;; first so newly adjacent `mul`/`mulh` pairs are legalized for GC-root rule R1 (xa-air-l-r1w-fn-ex), RA runs, and
+;; post-RA unguarded-param R1 legalization fires only if an unguarded-param `i64` actually lost `vkind = 1` via raw spill.
 (def xa-be-x64-ra-remat-core (air-fn00 fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map)
-  (let* ((air-fn0a (xa-air-l-r1w-fn-ex air-fn00 (not fast-ra-p)))
-         (air-fn0 (xa-be-x64-vsib-fold-fn air-fn0a))
+  (let* ((air-fn0a (xa-be-x64-vsib-fold-fn air-fn00))
+         (air-fn0 (xa-air-l-r1w-fn-ex air-fn0a (not fast-ra-p)))
          (air-fn1 (if fast-ra-p air-fn0 (xa-air-ra-remat-presplit air-fn0 target)))
-         (air-fn (if (eq air-fn1 air-fn0a) air-fn1 (xa-air-l-r1w-fn-ex air-fn1 (not fast-ra-p))))
+         (air-fn (if (eq air-fn1 air-fn0) air-fn1 (xa-air-l-r1w-fn-ex air-fn1 (not fast-ra-p))))
          (r0 (xa-be-x64-ra-remat-once air-fn fast-ra-p check-p target nogc-fns ipra-m)))
     (xa-be-x64-r1w-post-ra-fix (nth 0 r0) (nth 1 r0) (nth 2 r0) fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map 3)))
 
@@ -430924,27 +430983,6 @@ BJ U2 ^ !BJ0 xA8w
     (let ((pr (xa-air-ptw-ext-tc-step (map-keys cands) cands ro-fns ext-tc nil)))
       (if (cdr pr) (xa-air-ptw-ext-tc-set cands ro-fns (car pr) (fx- rounds 1)) (car pr)))))
 
-;; Collect all parameter and instruction destination names in `blocks` into map `taken` for fresh SSA naming.
-(def- xa-air-brs-taken-insts (insts (i i64) (n i64) taken)
-  (if (fx>= i n) taken
-    (let ((ds (xa-air-inst-dsts (xa-air-v-inst-at insts i))))
-      (xa-air-brs-taken-insts insts (fx+ i 1) n
-        (if (pairp ds) (xa-air-pwf-gc-def-dsts ds taken) taken)))))
-
-;; Collect all block parameter and instruction destination names across `blocks[i..nb-1]`.
-(def- xa-air-brs-taken-blks (blocks (i i64) (nb i64) taken)
-  (if (fx>= i nb) taken
-    (let* ((blk (vec-ref blocks i))
-           (t1 (xa-air-pwf-gc-def-dsts (xa-air-blk-params blk) taken))
-           (insts (xa-air-blk-insts blk)))
-      (xa-air-brs-taken-blks blocks (fx+ i 1) nb (xa-air-brs-taken-insts insts 0 (xa-air-v-ninsts insts) t1)))))
-
-;; Build a map from block name to block vector for `blocks[i..nb-1]`.
-(def- xa-air-brs-blk-map (blocks (i i64) (nb i64) m)
-  (if (fx>= i nb) m
-    (let ((blk (vec-ref blocks i)))
-      (xa-air-brs-blk-map blocks (fx+ i 1) nb (put m (xa-air-blk-name blk) blk)))))
-
 ;; Pick a fresh SSA name `brc_<k>` not in `taken`: returns `(name k1 taken1)`.
 (def- xa-air-brs-fresh ((k i64) taken)
   (let ((nm (cat "brc_" (number-to-string k))))
@@ -431013,10 +431051,12 @@ BJ U2 ^ !BJ0 xA8w
 ;; Resolve branch target `bref` through at most one 0-param non-handler empty or 1-const `(jump J ...)` block,
 ;; refusing to bypass any 1-const block whose defined SSA value is referenced outside its own jump args.
 ;; Returns `(target-name hoisted-insts jump-args k1 taken1)`.
-(def- xa-air-brs-resolve-arm (bref blk-name bmap uses-m (k i64) taken)
+(def- xa-air-brs-resolve-arm (bref blk-name blocks blkidx uses-m (k i64) taken)
   (let* ((tgt (nth 1 bref))
          (args (nth 2 bref))
-         (b (if (and (null args) (not (equal tgt blk-name))) (get bmap tgt) nil))
+         (bi (if (and (null args) (not (equal tgt blk-name))) (get blkidx tgt) nil))
+         (b0 (if (null bi) nil (vec-ref blocks bi)))
+         (b (if (and (not (null b0)) (equal (xa-air-blk-name b0) tgt)) b0 nil))
          (tm (if (null b) nil (xa-air-blk-term b)))
          (tas (if (null tm) nil (xa-air-term-args tm))))
     (if (and (not (null b))
@@ -431110,7 +431150,7 @@ BJ U2 ^ !BJ0 xA8w
 
 ;; Rewrite same-target and 1-const-diamond `(br c T E)` blocks in `blocks[i..nb-1]` to `l.select` + `(jump (J r...))`.
 ;; Same-target `(br c T T)` folds directly to `T` without bypassing `T` (preserving SSA defs inside `T`).
-(def- xa-air-brs-rewrite-blks (blocks (i i64) (nb i64) bmap uses-m (k i64) taken acc changed)
+(def- xa-air-brs-rewrite-blks (blocks (i i64) (nb i64) blkidx uses-m (k i64) taken acc changed)
   (if (fx>= i nb)
     (cons changed (xa-air-list-to-vec (reverse acc)))
     (let* ((blk (vec-ref blocks i))
@@ -431126,37 +431166,37 @@ BJ U2 ^ !BJ0 xA8w
            (r1 (cond
                  ((not is-br) nil)
                  (raw-same (list (nth 1 (nth 1 targs)) nil (nth 2 (nth 1 targs)) k taken))
-                 (t (xa-air-brs-resolve-arm (nth 1 targs) bnm bmap uses-m k taken))))
+                 (t (xa-air-brs-resolve-arm (nth 1 targs) bnm blocks blkidx uses-m k taken))))
            (r2 (cond
                  ((not is-br) nil)
                  (raw-same (list (nth 1 (nth 2 targs)) nil (nth 2 (nth 2 targs)) k taken))
-                 (t (xa-air-brs-resolve-arm (nth 2 targs) bnm bmap uses-m (nth 3 r1) (nth 4 r1)))))
+                 (t (xa-air-brs-resolve-arm (nth 2 targs) bnm blocks blkidx uses-m (nth 3 r1) (nth 4 r1)))))
            (same-j (and is-br (equal (nth 0 r1) (nth 0 r2)) (not (equal (nth 0 r1) bnm))))
-           (tblk (if same-j (get bmap (nth 0 r1)) nil))
+           (tbi (if same-j (get blkidx (nth 0 r1)) nil))
+           (tblk (if (null tbi) nil (vec-ref blocks tbi)))
            (tblk-ok (and (not (null tblk)) (not (xa-air-opt-tags-has-p (xa-air-blk-attrs tblk) "handler"))))
            (fix-m (if (not tblk-ok) (map) (xa-air-brs-mark-fix (nth 1 r2) (xa-air-brs-mark-fix (nth 1 r1) (map)))))
            (m (if (not tblk-ok) nil
                 (xa-air-brs-match (nth 0 targs) (xa-air-blk-params tblk)
                   (nth 2 r1) (nth 2 r2) 0 (nth 3 r2) (nth 4 r2) fix-m nil nil))))
       (if (null m)
-        (xa-air-brs-rewrite-blks blocks (fx+ i 1) nb bmap uses-m k taken (cons blk acc) changed)
+        (xa-air-brs-rewrite-blks blocks (fx+ i 1) nb blkidx uses-m k taken (cons blk acc) changed)
         (let* ((extra (xa-append-fast (nth 1 r1) (xa-append-fast (nth 1 r2) (nth 0 m))))
                (ninsts (xa-air-brs-append-insts (xa-air-blk-insts blk) extra))
                (nterm (xa-air-mk-term "jump" (list (list 'blk-ref (nth 0 r1) (nth 1 m))) (xa-air-term-src term) nil))
                (nblk (xa-air-mk-blk (xa-air-blk-id blk) bnm (xa-air-blk-params blk)
                        ninsts nterm (xa-air-blk-attrs blk))))
-          (xa-air-brs-rewrite-blks blocks (fx+ i 1) nb bmap uses-m (nth 2 m) (nth 3 m) (cons nblk acc) t))))))
+          (xa-air-brs-rewrite-blks blocks (fx+ i 1) nb blkidx uses-m (nth 2 m) (nth 3 m) (cons nblk acc) t))))))
 
 ;; Bounded fixpoint driver collapsing cascading same-target and 1-const-diamond branches to `l.select` + `jump`.
 (def- xa-air-opt-br-select-loop (fn (rem i64) any-chg)
   (let* ((blocks (xa-air-fn-blocks fn))
-         (nb (vec-len blocks)))
-    (if (or (fx<= rem 0) (fx< nb 2) (not (xa-air-brs-has-cand-p blocks (xa-air-fn-blkidx fn) 0 nb)))
+         (nb (vec-len blocks))
+         (blkidx (xa-air-fn-blkidx fn)))
+    (if (or (fx<= rem 0) (fx< nb 2) (not (xa-air-brs-has-cand-p blocks blkidx 0 nb)))
       (cons any-chg fn)
-      (let* ((bmap (xa-air-brs-blk-map blocks 0 nb (map)))
-             (uses-m (xa-air-brs-count-uses-blks blocks 0 nb (map)))
-             (taken (xa-air-brs-taken-blks blocks 0 nb (xa-air-pwf-gc-def-dsts (xa-air-fn-params fn) (map))))
-             (res (xa-air-brs-rewrite-blks blocks 0 nb bmap uses-m 0 taken nil nil)))
+      (let* ((uses-m (xa-air-brs-count-uses-blks blocks 0 nb (map)))
+             (res (xa-air-brs-rewrite-blks blocks 0 nb blkidx uses-m 0 (xa-air-fn-valtbl fn) nil nil)))
         (if (car res)
           (xa-air-opt-br-select-loop (xa-air-opt-l-cfg-dce (xa-air-opt-rebuild-fn fn (cdr res))) (fx- rem 1) t)
           (cons any-chg fn))))))
@@ -431165,8 +431205,11 @@ BJ U2 ^ !BJ0 xA8w
 (def xa-air-opt-br-select-fn (fn)
   (let ((r1 (xa-air-opt-br-select-loop fn 8 nil)))
     (if (not (car r1)) (cdr r1)
-      (let* ((f2 (xa-air-opt-r12-unbox-fix-sel-fn (cdr r1)))
-             (f3 (cond ((or (xa-air-opt-loop-enabled-p f2) (xa-air-opt-wasm-div-p f2)) (xa-air-opt-l-fn-core f2)) ((eq f2 (cdr r1)) (xa-air-opt-l-gvn-tidy f2)) (t (xa-air-opt-l-fn-core-light f2))))
+      (let* ((f1 (cdr r1)) (f2 (xa-air-opt-r12-unbox-fix-sel-fn f1))
+             (f3 (cond
+                   ((not (eq f2 f1)) f2)
+                   ((or (xa-air-opt-loop-enabled-p f2) (xa-air-opt-wasm-div-p f2)) (xa-air-opt-l-fn-core f2))
+                   (t (xa-air-opt-l-gvn-tidy f2))))
              (r2 (xa-air-opt-br-select-loop f3 2 nil)))
         (if (car r2) (xa-air-opt-r12-unbox-fix-sel-fn (cdr r2)) (cdr r2))))))
 
@@ -456476,8 +456519,7 @@ BJ U2 ^ !BJ0 xA8w
   (cond
     ((and unified-jit-p (fx>= n 4096)) 64)
     ((fx>= n 256) 16)
-    ((fx>= n 160) (if unified-jit-p 11 12))
-    ((fx>= n 48) (if unified-jit-p 11 6))
+    ((fx>= n 48) (if unified-jit-p 11 12))
     (unified-jit-p 7)
     (t 6)))
 
@@ -457105,8 +457147,8 @@ BJ U2 ^ !BJ0 xA8w
               acc)))))
 
 ;; Run closed-world in-place `_rmv` `f64` slot unboxing followed by `xa-air-w13b-promote-mod`.
-;; When `allow` is non-nil (chunk-0 parallel `-O1`), only workers in `allow` keep `"closed-world"` so non-co-located
-;; workers (such as `raw-f64-v2` helpers called from other chunks) keep their legacy ABI.
+;; When `allow` is non-nil (per-chunk connected-component parallel `-O1`), only workers in `allow` keep `"closed-world"`
+;; so non-co-located workers (such as `raw-f64-v2` helpers called from other chunks) keep their legacy ABI.
 (def xa-air-m4b-o1-unbox-rmv-fns-allow (fns data-kinds allow)
   (let ((fns0 (if (null allow) fns (xa-air-m4b-rmv-keep-cw fns allow nil))))
     (if (not (xa-air-m4b-rmv-any-p fns0)) (if (null allow) (xa-air-w13b-promote-mod fns0 data-kinds) fns0)
@@ -457247,50 +457289,107 @@ BJ U2 ^ !BJ0 xA8w
           (put (put (put (put acc k w) (string-downcase k) w) w w) (string-downcase w) w))
         (xa-air-m4b-rmv-owner-map (cdr keys) sigs rmv-w acc)))))
 
-;; Collect every worker name in `omap` referenced by any symbol in S-expression worklist `stk`.
-(def- xa-air-m4b-sexp-hit-omap (stk omap acc)
-  (if (null stk) acc
+;; Collect every worker name in `omap` referenced by any symbol in S-expression worklist `stk` as `(seen-map . ordered-list)`.
+(def- xa-air-m4b-sexp-hit-omap-ord (stk omap seen ord)
+  (if (null stk) (cons seen ord)
     (let ((x (car stk)) (rem (cdr stk)))
       (cond
         ((symbolp x)
          (let* ((s (str x)) (w0 (get omap s)) (w (if (null w0) (get omap (string-downcase s)) w0)))
-           (xa-air-m4b-sexp-hit-omap rem omap (if (null w) acc (put acc w t)))))
-        ((pairp x) (xa-air-m4b-sexp-hit-omap (cons (car x) (cons (cdr x) rem)) omap acc))
-        (t (xa-air-m4b-sexp-hit-omap rem omap acc))))))
+           (if (or (null w) (has seen w))
+             (xa-air-m4b-sexp-hit-omap-ord rem omap seen ord)
+             (xa-air-m4b-sexp-hit-omap-ord rem omap (put seen w t) (cons w ord)))))
+        ((pairp x) (xa-air-m4b-sexp-hit-omap-ord (cons (car x) (cons (cdr x) rem)) omap seen ord))
+        (t (xa-air-m4b-sexp-hit-omap-ord rem omap seen ord))))))
 
-;; True when S-expression worklist `stk` contains any symbol present in `omap`.
-(def- xa-air-m4b-sexp-any-omap-p (stk omap)
-  (if (null stk) nil
-    (let ((x (car stk)) (rem (cdr stk)))
-      (cond
-        ((symbolp x)
-         (let ((s (str x)))
-           (if (or (has omap s) (has omap (string-downcase s))) t (xa-air-m4b-sexp-any-omap-p rem omap))))
-        ((pairp x) (xa-air-m4b-sexp-any-omap-p (cons (car x) (cons (cdr x) rem)) omap))
-        (t (xa-air-m4b-sexp-any-omap-p rem omap))))))
+;; Union-find root lookup over worker parent map `par` (height bounded by `log2(W)` via union-by-size).
+(def- xa-air-m4b-rmv-uf-find (x par)
+  (let ((p (get par x)))
+    (if (or (null p) (equal p x)) x (xa-air-m4b-rmv-uf-find p par))))
 
-;; Partition `defs` into `(rmv-defs . rest-defs)`: any def naming or mentioning an `_rmv` worker/owner joins `rmv-defs`.
-(def- xa-air-m4b-split-rmv-defs (defs omap r-acc o-acc)
-  (if (null defs) (cons (reverse r-acc) (reverse o-acc))
-    (let* ((d (car defs)) (nm (nth 0 d))
-           (hit (or (has omap nm) (has omap (string-downcase nm)) (xa-air-m4b-sexp-any-omap-p (list (nth 4 d)) omap))))
-      (xa-air-m4b-split-rmv-defs (cdr defs) omap (if hit (cons d r-acc) r-acc) (if hit o-acc (cons d o-acc))))))
+;; Union worker `r0` with every worker in `ws` using union-by-size over `(par . sz)`.
+(def- xa-air-m4b-rmv-uf-union (r0 ws par sz)
+  (if (null ws) (cons par sz)
+    (let* ((a (xa-air-m4b-rmv-uf-find r0 par))
+           (b (xa-air-m4b-rmv-uf-find (car ws) par)))
+      (if (equal a b)
+        (xa-air-m4b-rmv-uf-union a (cdr ws) par sz)
+        (let* ((sa0 (get sz a)) (sa (if (null sa0) 1 sa0))
+               (sb0 (get sz b)) (sb (if (null sb0) 1 sb0)))
+          (if (fx>= sa sb)
+            (xa-air-m4b-rmv-uf-union a (cdr ws) (put par b a) (put sz a (fx+ sa sb)))
+            (xa-air-m4b-rmv-uf-union b (cdr ws) (put par a b) (put sz b (fx+ sa sb)))))))))
 
-;; Collect any `_rmv` worker names mentioned by `top-defs` into `acc` (excluded from chunk-0 `_rmv` promotion).
+;; Single pass over `defs`: records each def's hit `_rmv` workers from `omap-ok`, unions co-referenced workers,
+;; and separates non-`_rmv` defs into weighted LPT items. Returns `(list rmv-entries plain-items par)`.
+(def- xa-air-m4b-rmv-comp-scan (defs omap-ok par sz r-acc p-acc)
+  (if (null defs) (list (reverse r-acc) (reverse p-acc) par)
+    (let* ((d (car defs)) (nm (nth 0 d)) (w0 (get omap-ok nm))
+           (w1 (if (null w0) (get omap-ok (string-downcase nm)) w0))
+           (s0 (if (null w1) (map) (put (map) w1 t)))
+           (o0 (if (null w1) nil (list w1)))
+           (hr (xa-air-m4b-sexp-hit-omap-ord (list (nth 4 d)) omap-ok s0 o0))
+           (hord (cdr hr)) (wt (xa-air-def-weight d)))
+      (if (null hord)
+        (xa-air-m4b-rmv-comp-scan (cdr defs) omap-ok par sz r-acc (cons (cons wt (cons (list d) nil)) p-acc))
+        (let ((ur (xa-air-m4b-rmv-uf-union (car hord) (cdr hord) par sz)))
+          (xa-air-m4b-rmv-comp-scan (cdr defs) omap-ok (car ur) (cdr ur)
+            (cons (list d wt hord) r-acc) p-acc))))))
+
+;; Group `rmv-entries` by union-find root into `gmap` (`root -> (list wt cnt rev-defs allow)`) and deterministic `roots`.
+(def- xa-air-m4b-rmv-comp-acc (ents par gmap roots)
+  (if (null ents) (cons gmap (reverse roots))
+    (let* ((e (car ents)) (d (nth 0 e)) (wt (nth 1 e)) (hord (nth 2 e))
+           (rt (xa-air-m4b-rmv-uf-find (car hord) par))
+           (prev (get gmap rt))
+           (al1 (xa-obj-x64-str-set hord (if (null prev) (map) (nth 3 prev))))
+           (ng (if (null prev) (list wt 1 (list d) al1)
+                 (list (fx+ (nth 0 prev) wt) (fx+ (nth 1 prev) 1) (cons d (nth 2 prev)) al1))))
+      (xa-air-m4b-rmv-comp-acc (cdr ents) par (put gmap rt ng) (if (null prev) (cons rt roots) roots)))))
+
+;; Emit weighted LPT items for each connected component (splitting any `> 128`-def component into plain non-rmv items).
+(def- xa-air-m4b-rmv-comp-emit (roots gmap acc has-rmv)
+  (if (null roots) (cons (reverse acc) has-rmv)
+    (let* ((g (get gmap (car roots))) (wt (nth 0 g)) (cnt (nth 1 g)) (ds (reverse (nth 2 g))))
+      (if (fx<= cnt 128)
+        (xa-air-m4b-rmv-comp-emit (cdr roots) gmap (cons (cons wt (cons ds (nth 3 g))) acc) t)
+        (xa-air-m4b-rmv-comp-emit (cdr roots) gmap
+          (xa-air-m4b-rmv-push-plain ds acc) has-rmv)))))
+
+;; Push individual defs `ds` as plain non-`_rmv` weighted LPT items onto `acc`.
+(def- xa-air-m4b-rmv-push-plain (ds acc)
+  (if (null ds) acc
+    (let ((d (car ds)))
+      (xa-air-m4b-rmv-push-plain (cdr ds) (cons (cons (xa-air-def-weight d) (cons (list d) nil)) acc)))))
+
+;; Flatten one LPT bucket of `(defs . allow-or-nil)` items into `(chunk-defs . merged-allow-or-nil)`.
+(def- xa-air-m4b-rmv-flat-one (items d-acc al)
+  (if (null items) (cons (reverse d-acc) al)
+    (let* ((it (car items)) (ial (cdr it))
+           (nal (cond ((null ial) al) ((null al) ial) (t (xa-obj-x64-str-set (map-keys ial) al)))))
+      (xa-air-m4b-rmv-flat-one (cdr items) (xa-rev-prepend (car it) d-acc) nal))))
+
+;; Flatten LPT buckets into `(chunks . allows)` parallel lists.
+(def- xa-air-m4b-rmv-flat-bks (bks c-acc a-acc)
+  (if (null bks) (cons (reverse c-acc) (reverse a-acc))
+    (let ((f (xa-air-m4b-rmv-flat-one (car bks) nil nil)))
+      (xa-air-m4b-rmv-flat-bks (cdr bks) (cons (car f) c-acc) (cons (cdr f) a-acc)))))
+
+;; Collect any `_rmv` worker names mentioned by `top-defs` into `acc` (excluded from chunk `_rmv` promotion).
 (def- xa-air-m4b-top-rmv-excl (top-defs omap acc)
   (if (null top-defs) acc
-    (xa-air-m4b-top-rmv-excl (cdr top-defs) omap (xa-air-m4b-sexp-hit-omap (list (nth 4 (car top-defs))) omap acc))))
+    (xa-air-m4b-top-rmv-excl (cdr top-defs) omap (car (xa-air-m4b-sexp-hit-omap-ord (list (nth 4 (car top-defs))) omap acc nil)))))
 
-;; Collect `_rmv` / `_rmv6` worker names present in `omap` and not excluded by `rmv-excl` (safe to promote in chunk 0).
-(def- xa-air-m4b-rmv-allow-set (keys omap rmv-excl acc)
+;; Filter `omap` down to entries whose target worker is not in `rmv-excl`.
+(def- xa-air-m4b-rmv-allow-omap (keys omap rmv-excl acc)
   (if (null keys) acc
-    (let ((w (get omap (car keys))))
-      (xa-air-m4b-rmv-allow-set (cdr keys) omap rmv-excl
-        (if (and (stringp w) (not (has rmv-excl w))) (put acc w t) acc)))))
+    (let* ((k (car keys)) (w (get omap k)))
+      (xa-air-m4b-rmv-allow-omap (cdr keys) omap rmv-excl
+        (if (and (stringp w) (not (has rmv-excl w))) (put acc k w) acc)))))
 
 ;; Prepare `-O1` parallel fused-chunk metadata on the parent: lower only tiny trap-free leaf defs (with `base-did = 0`)
-;; and co-locate any `_rmv` workers with all of their referencing defs in chunk 0.
-;; Returns `(list u-chunks has-rmv-chunk o1-leaves o1-micro leaf-data rmv-allow)`.
+;; and co-locate each independent `_rmv` connected component across balanced LPT buckets with its own `allow` set.
+;; Returns `(list u-chunks has-rmv-chunks o1-leaves o1-micro leaf-data u-allows)`.
 (def xa-air-m4b-o1-par-prep (cmod0 fn-sigs defs top-defs top-fn pure-clo nchunks)
   (let* ((plan0 (xa-air-m4b-o1-inline-plan cmod0))
          (plan (if (fx= (map-len plan0) 0) plan0 (xa-air-m4b-inline-plan-duals (map-keys plan0) fn-sigs plan0)))
@@ -457307,18 +457406,19 @@ BJ U2 ^ !BJ0 xA8w
          (rmv-w (xa-air-m4b-rmv-def-workers defs (map)))
          (omap (if (fx= (map-len rmv-w) 0) (map) (xa-air-m4b-rmv-owner-map (map-keys fn-sigs) fn-sigs rmv-w (map))))
          (rmv-excl (if (fx= (map-len omap) 0) (map) (xa-air-m4b-top-rmv-excl top-defs omap (map))))
-         (rmv-allow (if (fx= (map-len omap) 0) (map) (xa-air-m4b-rmv-allow-set (map-keys omap) omap rmv-excl (map))))
-         (sp (if (fx= (map-len rmv-allow) 0) nil (xa-air-m4b-split-rmv-defs defs omap nil nil)))
-         (use-rc (and (not (null sp)) (not (null (car sp))) (fx<= (xa-list-len (car sp)) 128)))
-         (chunks (if use-rc
-                   (let ((rc (if (null (cdr sp)) nil
-                               (xa-air-lpt-partition (xa-air-weight-defs-loop (cdr sp) nil)
-                                 (if (fx> nchunks 1) (fx- nchunks 1) 1)))))
-                     (cons (car sp) rc))
-                   (xa-air-lpt-partition (xa-air-weight-defs-loop defs nil) nchunks))))
-    (list chunks use-rc (nth 0 lres) (nth 1 lres) (nth 2 lres) rmv-allow)))
+         (omap-ok (cond ((fx= (map-len omap) 0) (map)) ((fx= (map-len rmv-excl) 0) omap)
+                        (t (xa-air-m4b-rmv-allow-omap (map-keys omap) omap rmv-excl (map)))))
+         (cr (if (fx= (map-len omap-ok) 0) nil
+               (let* ((sc (xa-air-m4b-rmv-comp-scan defs omap-ok (map) (map) nil nil))
+                      (ga (xa-air-m4b-rmv-comp-acc (nth 0 sc) (nth 2 sc) (map) nil))
+                      (em (xa-air-m4b-rmv-comp-emit (cdr ga) (car ga) nil nil)))
+                 (if (not (cdr em)) nil
+                   (xa-air-m4b-rmv-flat-bks (xa-air-lpt-partition (xa-append-fast (car em) (nth 1 sc)) nchunks) nil nil)))))
+         (use-rc (not (null cr)))
+         (chunks (if use-rc (car cr) (xa-air-lpt-partition (xa-air-weight-defs-loop defs nil) nchunks))))
+    (list chunks use-rc (nth 0 lres) (nth 1 lres) (nth 2 lres) (if use-rc (cdr cr) nil))))
 
-;; Run per-chunk `-O1` bounded trap-free tiny leaf inlining and (on chunk 0) closed-world `_rmv` unboxing in parallel.
+;; Run per-chunk `-O1` bounded trap-free tiny leaf inlining and connected-component closed-world `_rmv` unboxing in parallel.
 (def xa-air-m4b-o1-chunk-opt (hfuncs o1-ctx data-kinds)
   (let* ((leaves (nth 0 o1-ctx)) (micro (nth 1 o1-ctx)) (rmv-p (nth 3 o1-ctx)) (rmv-allow (nth 4 o1-ctx))
          (h1 (if (fx= (map-len leaves) 0) hfuncs
@@ -457729,9 +457829,13 @@ BJ U2 ^ !BJ0 xA8w
 ;; `xa-air-m4b-stage2-rt-prep` reusing a hoisted `bclo-tbl0` and lazily indexing only the needed template variant/pieces.
 (def- xa-air-m4b-stage2-rt-prep-tbl (u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p jit-note-p prep compact-p bclo-tbl0)
   (let* ((bclo-tbl (if (null bclo-tbl0) (xa-air-rt-bclo-table) bclo-tbl0))
+         (idx-only (and (pairp prep) (eq (car prep) 'idx)))
+         (prep1 (if idx-only nil prep))
          ;; Routines are lowered inside the codegen workers; the shaken runtime's kept-name set feeds the non-JIT stubs.
-         (index (if (null prep) (xa-comp-tmpl-index-fast (xa-air-m4b-tmpl-texts) (xa-cmod-o2-p cmod0b)) (at prep 5)))
-         (raw (xa-air-m4b-select-rt-raw-prep u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p bclo-tbl index prep compact-p))
+         (index (cond (idx-only (cdr prep))
+                      ((null prep) (xa-comp-tmpl-index-fast (xa-air-m4b-tmpl-texts) (xa-cmod-o2-p cmod0b)))
+                      (t (at prep 5))))
+         (raw (xa-air-m4b-select-rt-raw-prep u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p bclo-tbl index prep1 compact-p))
          (rt-data (nth 0 raw))
          (rt-rforms (nth 1 raw))
          (rt-fn-lbl-map (nth 3 raw))
@@ -458263,14 +458367,22 @@ BJ U2 ^ !BJ0 xA8w
       ((eq tag 'hfn) (car (xa-air-m4b-par-fused-hfunc-chunk (cdr task))))
       (t (car (xa-air-m4b-par-fused-chunk (cdr task)))))))
 
-;; Pack LPT def chunks into a list of `xa-air-m4b-par-fused-chunk` tasks (tagged with `tag` when non-nil).
+;; Pack LPT def chunks into a list of `xa-air-m4b-par-fused-chunk` tasks; `tag` is `nil`, `'def`, or `('o1 o1-base allows)`.
 (def xa-air-m4b-mk-def-tasks (chunks k id0 cmodw fn-sigs fn-lbl-map0 top-fn wopts tag acc)
   (if (null chunks)
     (reverse acc)
-    (let* ((raw (list k (+ id0 (* (+ k 1) 10000000)) (* (+ k 1) 1000000)
-                      (car chunks) cmodw fn-sigs fn-lbl-map0 top-fn wopts))
-           (item (if (null tag) raw (cons tag raw))))
-      (xa-air-m4b-mk-def-tasks (cdr chunks) (fx+ k 1) id0 cmodw fn-sigs fn-lbl-map0 top-fn wopts tag (cons item acc)))))
+    (let* ((is-o1 (and (pairp tag) (eq (car tag) 'o1)))
+           (al (if is-o1 (car (nth 2 tag)) nil))
+           (o1-base (if is-o1 (nth 1 tag) nil))
+           (wo (if (or (not is-o1) (null al))
+                 wopts
+                 (list (nth 0 wopts) (nth 1 wopts) (nth 2 wopts) (nth 3 wopts) (nth 4 wopts) (nth 5 wopts)
+                       (list (nth 0 o1-base) (nth 1 o1-base) (nth 2 o1-base) t al))))
+           (raw (list k (+ id0 (* (+ k 1) 10000000)) (* (+ k 1) 1000000)
+                      (car chunks) cmodw fn-sigs fn-lbl-map0 top-fn wo))
+           (item (if (or (null tag) is-o1) raw (cons tag raw)))
+           (nt (if is-o1 (list 'o1 o1-base (cdr (nth 2 tag))) tag)))
+      (xa-air-m4b-mk-def-tasks (cdr chunks) (fx+ k 1) id0 cmodw fn-sigs fn-lbl-map0 top-fn wopts nt (cons item acc)))))
 
 ;; Pack LPT AIR-H function chunks into a list of `xa-air-m4b-par-fused-hfunc-chunk` tasks (tagged with `tag` when non-nil).
 (def xa-air-m4b-mk-hfn-tasks (chunks k id0 cmodw data-kinds fn-lbl-map data-map top-fn wopts tag acc)
@@ -458287,7 +458399,10 @@ BJ U2 ^ !BJ0 xA8w
     (cond
       ((eq tag 'tychk) (xa-air-run-deferred-chk (cdr task)))
       ((eq tag 'rtprep) (xa-air-m4b-rt-prep (cdr task)))
-      ((eq tag 'bclotbl) (xa-air-rt-bclo-table))
+      ((eq tag 'bclotbl)
+       (if (null (cdr task))
+         (xa-air-rt-bclo-table)
+         (cons (xa-air-rt-bclo-table) (xa-comp-tmpl-index-fast (xa-air-m4b-tmpl-texts) (eq (cdr task) 'o2)))))
       ((eq tag 'hrel) (xa-air-ipa-hrel-mod (car (cdr task)) (cdr (cdr task))))
       ((eq tag 'kdseeds) (xa-air-opt-kd-collect-seeds (car (cdr task)) (cdr (cdr task))))
       ((eq tag 'kdscan) (xa-air-m4b-kd-scan-only (car (cdr task)) (cdr (cdr task))))
@@ -458992,12 +459107,9 @@ BJ U2 ^ !BJ0 xA8w
                   (has-rc (and (not (null o1-prep)) (nth 1 o1-prep)))
                   (o1-std-ctx (if (and (not (null o1-prep)) (fx> (map-len (nth 2 o1-prep)) 0))
                                 (list (nth 2 o1-prep) (nth 3 o1-prep) (nth 4 o1-prep) nil nil) nil))
-                  (o1-rmv-ctx (if has-rc (list (nth 2 o1-prep) (nth 3 o1-prep) (nth 4 o1-prep) t (nth 5 o1-prep)) nil))
                   (wopts (if (null o1-std-ctx)
                            (list pre-jit-p prof inline-p pure-clo bclo-arg target)
                            (list pre-jit-p prof inline-p pure-clo bclo-arg target o1-std-ctx)))
-                  (wopts-rc (if (null o1-rmv-ctx) wopts
-                              (list pre-jit-p prof inline-p pure-clo bclo-arg target o1-rmv-ctx)))
                   (k-user (xa-list-len u-chunks)))
              (if pre-jit-p
                (let* ((u-tasks (xa-air-m4b-mk-def-tasks u-chunks 0 id0 cmodw fn-sigs fn-lbl-map0 top-fn wopts 'def nil))
@@ -459006,10 +459118,11 @@ BJ U2 ^ !BJ0 xA8w
                                   (cons 'def (list k-user (+ id0 (* (+ k-user 1) 10000000)) (* (+ k-user 1) 1000000)
                                                    top-defs cmodw fn-sigs fn-lbl-map0 top-fn wopts)))))
                  (xa-air-m4b-finish-unified-jit cmodp top-fn u-tasks top-task k-user id0 chk))
-               (let* ((u-tasks (if has-rc
-                                 (cons (list 0 (+ id0 10000000) 1000000 (car u-chunks) cmodw fn-sigs fn-lbl-map0 top-fn wopts-rc)
-                                       (xa-air-m4b-mk-def-tasks (cdr u-chunks) 1 id0 cmodw fn-sigs fn-lbl-map0 top-fn wopts nil nil))
-                                 (xa-air-m4b-mk-def-tasks u-chunks 0 id0 cmodw fn-sigs fn-lbl-map0 top-fn wopts nil nil)))
+               (let* ((u-tasks (xa-air-m4b-mk-def-tasks u-chunks 0 id0 cmodw fn-sigs fn-lbl-map0 top-fn wopts
+                                 (if has-rc
+                                   (list 'o1 (list (nth 2 o1-prep) (nth 3 o1-prep) (nth 4 o1-prep)) (nth 5 o1-prep))
+                                   nil)
+                                 nil))
                       (has-top (not (null top-defs)))
                       (all-tasks (xa-air-list-to-vec
                                    (if has-top
@@ -459017,9 +459130,11 @@ BJ U2 ^ !BJ0 xA8w
                                        (list (list k-user (+ id0 (* (+ k-user 1) 10000000)) (* (+ k-user 1) 1000000)
                                                    top-defs cmodw fn-sigs fn-lbl-map0 top-fn wopts)))
                                      u-tasks)))
-                      (wave (xa-air-m4b-pmap-def-bclo all-tasks chk))
+                      (wave (xa-air-m4b-pmap-def-bclo all-tasks chk (xa-cmod-o2-p cmod0)))
                       (raw-vec (car wave))
-                      (bclo-tbl (cdr wave))
+                      (bt-idx (cdr wave))
+                      (bclo-tbl (car bt-idx))
+                      (tmpl-idx (cdr bt-idx))
                       (top-raw (if has-top (at raw-vec k-user) nil))
                       (unp0 (xa-air-m4b-unpack-fused-loop raw-vec 0 k-user nil pre-jit-p (map) nil (map) nil 0))
                       (unp (if (null top-raw)
@@ -459042,7 +459157,8 @@ BJ U2 ^ !BJ0 xA8w
                       (jit-note-p (xa-air-m4b-jit-note-p uses-jit-p cmodp))
                       ;; Keep RT label IDs strictly disjoint from all user + top worker IDs
                       (cmod-rt0 (xa-cmod-upd cmodp :id (+ id0 (* (+ k-user 3) 10000000))))
-                      (s2 (xa-air-m4b-stage2-rt-prep-tbl u-refs cmod-rt0 uses-jit-p bclo-refs0 qs-roots jit-note-p nil t bclo-tbl))
+                      (s2 (xa-air-m4b-stage2-rt-prep-tbl u-refs cmod-rt0 uses-jit-p bclo-refs0 qs-roots jit-note-p
+                            (if (null tmpl-idx) nil (cons 'idx tmpl-idx)) t bclo-tbl))
                       (cmod0d (nth 0 s2))
                       (sst2 (nth 1 s2))
                       (bclo-refs (nth 2 s2))
@@ -460287,10 +460403,10 @@ BJ U2 ^ !BJ0 xA8w
 (def xa-air-m4b-kd-scan-only (fns data)
   (xa-air-m4b-kds-fns fns (xa-air-opt-kd-scan-data-stk data (map)) (map)))
 
-;; Run fused `'def` tasks in parallel with `'bclotbl` and optional deferred type check `'tychk`, returning `(raw-vec . bclo-tbl)`.
-(def- xa-air-m4b-pmap-def-bclo (tasks chk)
+;; Run fused `'def` tasks in parallel with `'bclotbl` (+ lazy template index) and optional `'tychk`, returning `(raw-vec . (bclo-tbl . tmpl-idx))`.
+(def- xa-air-m4b-pmap-def-bclo (tasks chk o2-p)
   (let* ((n (vec-len tasks))
-         (tail (cons (cons 'bclotbl nil) (if (null chk) nil (list (cons 'tychk chk)))))
+         (tail (cons (cons 'bclotbl (if o2-p 'o2 'o1)) (if (null chk) nil (list (cons 'tychk chk)))))
          (rv (pmap-vec xa-air-m4b-chk-wave-worker
                (xa-air-list-to-vec (xa-air-m4b-tag-tasks-loop tasks 'def (fx- n 1) tail)))))
     (cons (xa-air-vec-from-loop rv 0 n nil) (at rv n))))

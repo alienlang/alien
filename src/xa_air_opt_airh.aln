@@ -2937,3 +2937,55 @@
     (if (or (nth 1 gv) (cdr tr) (nth 2 pr) (cdr dr) (cdr cr))
       (xa-air-opt-rebuild-fn-bi fn (car cr) (nth 1 pr))
       fn)))
+
+;; Collect tested `val` names from `m` (plus optional `vb-m` base for `gt0-m`) into `tv`; returns `nil` on duplicate.
+(def- xa-air-opt-l-sbpos-fix-tvars (ks m vb-m tv)
+  (if (null ks)
+    tv
+    (let ((v (get m (car ks))))
+      (if (has tv v)
+        nil
+        (let* ((tv1 (put tv v t))
+               (p (if (null vb-m) nil (get vb-m v))))
+          (cond
+            ((null p) (xa-air-opt-l-sbpos-fix-tvars (cdr ks) m vb-m tv1))
+            ((has tv1 p) nil)
+            (t (xa-air-opt-l-sbpos-fix-tvars (cdr ks) m vb-m (put tv1 p t)))))))))
+
+;; True when any block param or fix/int-producing instruction in `rpo` defines a variable in `tv`.
+(def- xa-air-opt-l-sbpos-fix-hit-p (rpo (blocks vec) ps insts (i i64) (ni i64) tv)
+  (cond
+    ((pairp ps)
+     (if (has tv (xa-air-v-param-name (car ps))) t (xa-air-opt-l-sbpos-fix-hit-p rpo blocks (cdr ps) insts i ni tv)))
+    ((fx< i ni)
+     (let* ((ins (vec-ref insts i))
+            (ds (xa-air-inst-dsts ins))
+            (d0 (if (and (pairp ds) (null (cdr ds))) (xa-air-v-dst-name (car ds)) nil)))
+       (if (and (not (null d0)) (has tv d0)
+                (let* ((op0 (xa-air-inst-op ins)) (op (if (stringp op0) op0 (str op0))))
+                  (or (xa-air-v-has-fact-p (xa-air-inst-facts ins) "fix")
+                      (equal op "l.fix.word") (equal op "h.const") (equal op "h.refine")
+                      (equal op "h.copy") (equal op "l.copy") (equal op "l.select")
+                      (and (equal op "call.rt")
+                           (let ((as (xa-air-inst-args ins)))
+                             (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-sym)
+                                  (let ((rn (str (xa-air-v-op-arg1 (car as)))))
+                                    (or (xa-air-opt-l-sbpos-rt-fix-ret-p rn)
+                                        (equal rn "rt_add2") (equal rn "rt_sub2") (equal rn "rt_mul2")))))))))
+         t
+         (xa-air-opt-l-sbpos-fix-hit-p rpo blocks nil insts (fx+ i 1) ni tv))))
+    ((null rpo) nil)
+    (t
+     (let* ((blk (vec-ref blocks (car rpo))) (iv (xa-air-blk-insts blk)))
+       (xa-air-opt-l-sbpos-fix-hit-p (cdr rpo) blocks (xa-air-blk-params blk) iv 0 (vec-len iv) tv)))))
+
+;; Exact zero-fold early exit for `xa-air-opt-l-sb-pos-core` when `has-sb` is false and all tested vars are unique
+;; and never defined by block params or fix/int producers.
+(def xa-air-opt-l-sbpos-skip-fix-p (rpo blocks info)
+  (if (or (not (nth 0 info)) (nth 6 info))
+    nil
+    (let* ((tv1 (xa-air-opt-l-sbpos-fix-tvars (map-keys (nth 3 info)) (nth 3 info) nil (map)))
+           (tv2 (if (null tv1) nil (xa-air-opt-l-sbpos-fix-tvars (map-keys (nth 4 info)) (nth 4 info) nil tv1)))
+           (tv3 (if (null tv2) nil (xa-air-opt-l-sbpos-fix-tvars (map-keys (nth 7 info)) (nth 7 info) nil tv2)))
+           (tv4 (if (null tv3) nil (xa-air-opt-l-sbpos-fix-tvars (map-keys (nth 5 info)) (nth 5 info) (nth 2 info) tv3))))
+      (and (not (null tv4)) (not (xa-air-opt-l-sbpos-fix-hit-p rpo blocks nil nil 0 0 tv4))))))

@@ -137,9 +137,13 @@
 ;; `xa-air-m4b-stage2-rt-prep` reusing a hoisted `bclo-tbl0` and lazily indexing only the needed template variant/pieces.
 (def- xa-air-m4b-stage2-rt-prep-tbl (u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p jit-note-p prep compact-p bclo-tbl0)
   (let* ((bclo-tbl (if (null bclo-tbl0) (xa-air-rt-bclo-table) bclo-tbl0))
+         (idx-only (and (pairp prep) (eq (car prep) 'idx)))
+         (prep1 (if idx-only nil prep))
          ;; Routines are lowered inside the codegen workers; the shaken runtime's kept-name set feeds the non-JIT stubs.
-         (index (if (null prep) (xa-comp-tmpl-index-fast (xa-air-m4b-tmpl-texts) (xa-cmod-o2-p cmod0b)) (at prep 5)))
-         (raw (xa-air-m4b-select-rt-raw-prep u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p bclo-tbl index prep compact-p))
+         (index (cond (idx-only (cdr prep))
+                      ((null prep) (xa-comp-tmpl-index-fast (xa-air-m4b-tmpl-texts) (xa-cmod-o2-p cmod0b)))
+                      (t (at prep 5))))
+         (raw (xa-air-m4b-select-rt-raw-prep u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p bclo-tbl index prep1 compact-p))
          (rt-data (nth 0 raw))
          (rt-rforms (nth 1 raw))
          (rt-fn-lbl-map (nth 3 raw))
@@ -671,14 +675,22 @@
       ((eq tag 'hfn) (car (xa-air-m4b-par-fused-hfunc-chunk (cdr task))))
       (t (car (xa-air-m4b-par-fused-chunk (cdr task)))))))
 
-;; Pack LPT def chunks into a list of `xa-air-m4b-par-fused-chunk` tasks (tagged with `tag` when non-nil).
+;; Pack LPT def chunks into a list of `xa-air-m4b-par-fused-chunk` tasks; `tag` is `nil`, `'def`, or `('o1 o1-base allows)`.
 (def xa-air-m4b-mk-def-tasks (chunks k id0 cmodw fn-sigs fn-lbl-map0 top-fn wopts tag acc)
   (if (null chunks)
     (reverse acc)
-    (let* ((raw (list k (+ id0 (* (+ k 1) 10000000)) (* (+ k 1) 1000000)
-                      (car chunks) cmodw fn-sigs fn-lbl-map0 top-fn wopts))
-           (item (if (null tag) raw (cons tag raw))))
-      (xa-air-m4b-mk-def-tasks (cdr chunks) (fx+ k 1) id0 cmodw fn-sigs fn-lbl-map0 top-fn wopts tag (cons item acc)))))
+    (let* ((is-o1 (and (pairp tag) (eq (car tag) 'o1)))
+           (al (if is-o1 (car (nth 2 tag)) nil))
+           (o1-base (if is-o1 (nth 1 tag) nil))
+           (wo (if (or (not is-o1) (null al))
+                 wopts
+                 (list (nth 0 wopts) (nth 1 wopts) (nth 2 wopts) (nth 3 wopts) (nth 4 wopts) (nth 5 wopts)
+                       (list (nth 0 o1-base) (nth 1 o1-base) (nth 2 o1-base) t al))))
+           (raw (list k (+ id0 (* (+ k 1) 10000000)) (* (+ k 1) 1000000)
+                      (car chunks) cmodw fn-sigs fn-lbl-map0 top-fn wo))
+           (item (if (or (null tag) is-o1) raw (cons tag raw)))
+           (nt (if is-o1 (list 'o1 o1-base (cdr (nth 2 tag))) tag)))
+      (xa-air-m4b-mk-def-tasks (cdr chunks) (fx+ k 1) id0 cmodw fn-sigs fn-lbl-map0 top-fn wopts nt (cons item acc)))))
 
 ;; Pack LPT AIR-H function chunks into a list of `xa-air-m4b-par-fused-hfunc-chunk` tasks (tagged with `tag` when non-nil).
 (def xa-air-m4b-mk-hfn-tasks (chunks k id0 cmodw data-kinds fn-lbl-map data-map top-fn wopts tag acc)
@@ -695,7 +707,10 @@
     (cond
       ((eq tag 'tychk) (xa-air-run-deferred-chk (cdr task)))
       ((eq tag 'rtprep) (xa-air-m4b-rt-prep (cdr task)))
-      ((eq tag 'bclotbl) (xa-air-rt-bclo-table))
+      ((eq tag 'bclotbl)
+       (if (null (cdr task))
+         (xa-air-rt-bclo-table)
+         (cons (xa-air-rt-bclo-table) (xa-comp-tmpl-index-fast (xa-air-m4b-tmpl-texts) (eq (cdr task) 'o2)))))
       ((eq tag 'hrel) (xa-air-ipa-hrel-mod (car (cdr task)) (cdr (cdr task))))
       ((eq tag 'kdseeds) (xa-air-opt-kd-collect-seeds (car (cdr task)) (cdr (cdr task))))
       ((eq tag 'kdscan) (xa-air-m4b-kd-scan-only (car (cdr task)) (cdr (cdr task))))
@@ -1400,12 +1415,9 @@
                   (has-rc (and (not (null o1-prep)) (nth 1 o1-prep)))
                   (o1-std-ctx (if (and (not (null o1-prep)) (fx> (map-len (nth 2 o1-prep)) 0))
                                 (list (nth 2 o1-prep) (nth 3 o1-prep) (nth 4 o1-prep) nil nil) nil))
-                  (o1-rmv-ctx (if has-rc (list (nth 2 o1-prep) (nth 3 o1-prep) (nth 4 o1-prep) t (nth 5 o1-prep)) nil))
                   (wopts (if (null o1-std-ctx)
                            (list pre-jit-p prof inline-p pure-clo bclo-arg target)
                            (list pre-jit-p prof inline-p pure-clo bclo-arg target o1-std-ctx)))
-                  (wopts-rc (if (null o1-rmv-ctx) wopts
-                              (list pre-jit-p prof inline-p pure-clo bclo-arg target o1-rmv-ctx)))
                   (k-user (xa-list-len u-chunks)))
              (if pre-jit-p
                (let* ((u-tasks (xa-air-m4b-mk-def-tasks u-chunks 0 id0 cmodw fn-sigs fn-lbl-map0 top-fn wopts 'def nil))
@@ -1414,10 +1426,11 @@
                                   (cons 'def (list k-user (+ id0 (* (+ k-user 1) 10000000)) (* (+ k-user 1) 1000000)
                                                    top-defs cmodw fn-sigs fn-lbl-map0 top-fn wopts)))))
                  (xa-air-m4b-finish-unified-jit cmodp top-fn u-tasks top-task k-user id0 chk))
-               (let* ((u-tasks (if has-rc
-                                 (cons (list 0 (+ id0 10000000) 1000000 (car u-chunks) cmodw fn-sigs fn-lbl-map0 top-fn wopts-rc)
-                                       (xa-air-m4b-mk-def-tasks (cdr u-chunks) 1 id0 cmodw fn-sigs fn-lbl-map0 top-fn wopts nil nil))
-                                 (xa-air-m4b-mk-def-tasks u-chunks 0 id0 cmodw fn-sigs fn-lbl-map0 top-fn wopts nil nil)))
+               (let* ((u-tasks (xa-air-m4b-mk-def-tasks u-chunks 0 id0 cmodw fn-sigs fn-lbl-map0 top-fn wopts
+                                 (if has-rc
+                                   (list 'o1 (list (nth 2 o1-prep) (nth 3 o1-prep) (nth 4 o1-prep)) (nth 5 o1-prep))
+                                   nil)
+                                 nil))
                       (has-top (not (null top-defs)))
                       (all-tasks (xa-air-list-to-vec
                                    (if has-top
@@ -1425,9 +1438,11 @@
                                        (list (list k-user (+ id0 (* (+ k-user 1) 10000000)) (* (+ k-user 1) 1000000)
                                                    top-defs cmodw fn-sigs fn-lbl-map0 top-fn wopts)))
                                      u-tasks)))
-                      (wave (xa-air-m4b-pmap-def-bclo all-tasks chk))
+                      (wave (xa-air-m4b-pmap-def-bclo all-tasks chk (xa-cmod-o2-p cmod0)))
                       (raw-vec (car wave))
-                      (bclo-tbl (cdr wave))
+                      (bt-idx (cdr wave))
+                      (bclo-tbl (car bt-idx))
+                      (tmpl-idx (cdr bt-idx))
                       (top-raw (if has-top (at raw-vec k-user) nil))
                       (unp0 (xa-air-m4b-unpack-fused-loop raw-vec 0 k-user nil pre-jit-p (map) nil (map) nil 0))
                       (unp (if (null top-raw)
@@ -1450,7 +1465,8 @@
                       (jit-note-p (xa-air-m4b-jit-note-p uses-jit-p cmodp))
                       ;; Keep RT label IDs strictly disjoint from all user + top worker IDs
                       (cmod-rt0 (xa-cmod-upd cmodp :id (+ id0 (* (+ k-user 3) 10000000))))
-                      (s2 (xa-air-m4b-stage2-rt-prep-tbl u-refs cmod-rt0 uses-jit-p bclo-refs0 qs-roots jit-note-p nil t bclo-tbl))
+                      (s2 (xa-air-m4b-stage2-rt-prep-tbl u-refs cmod-rt0 uses-jit-p bclo-refs0 qs-roots jit-note-p
+                            (if (null tmpl-idx) nil (cons 'idx tmpl-idx)) t bclo-tbl))
                       (cmod0d (nth 0 s2))
                       (sst2 (nth 1 s2))
                       (bclo-refs (nth 2 s2))
@@ -2695,10 +2711,10 @@
 (def xa-air-m4b-kd-scan-only (fns data)
   (xa-air-m4b-kds-fns fns (xa-air-opt-kd-scan-data-stk data (map)) (map)))
 
-;; Run fused `'def` tasks in parallel with `'bclotbl` and optional deferred type check `'tychk`, returning `(raw-vec . bclo-tbl)`.
-(def- xa-air-m4b-pmap-def-bclo (tasks chk)
+;; Run fused `'def` tasks in parallel with `'bclotbl` (+ lazy template index) and optional `'tychk`, returning `(raw-vec . (bclo-tbl . tmpl-idx))`.
+(def- xa-air-m4b-pmap-def-bclo (tasks chk o2-p)
   (let* ((n (vec-len tasks))
-         (tail (cons (cons 'bclotbl nil) (if (null chk) nil (list (cons 'tychk chk)))))
+         (tail (cons (cons 'bclotbl (if o2-p 'o2 'o1)) (if (null chk) nil (list (cons 'tychk chk)))))
          (rv (pmap-vec xa-air-m4b-chk-wave-worker
                (xa-air-list-to-vec (xa-air-m4b-tag-tasks-loop tasks 'def (fx- n 1) tail)))))
     (cons (xa-air-vec-from-loop rv 0 n nil) (at rv n))))

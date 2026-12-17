@@ -1401,37 +1401,45 @@
         (or chg (not (null ni)))))))
 
 ;; Propagate `val`-param taint through `val` select/refine/copy/tag0-fixword and `i64` ops in `insts[j..n)` into
-;; `(vtm . tm)`. Skips memory loads (`l.load`/`l.loadx`, which never propagate index low-bits) and `aux.fx`-proving ops.
+;; `(vtm . tm)` (marking sentinel key `0` in `vtm` iff any `tag0` `l.fix.word` consumes a tainted `i64`).
+;; Skips memory loads (`l.load`/`l.loadx`, which never propagate index low-bits) and `aux.fx`-proving ops.
 (def xa-be-x64-r1w-pt-insts (insts j n vtm tm)
   (if (fx>= j n)
     (cons vtm tm)
     (let* ((ins (vec-ref insts j))
-           (ds (xa-air-inst-dsts ins))
-           (op (str (xa-air-inst-op ins)))
-           (as (xa-air-inst-args ins))
-           (d0 (if (pairp ds) (xa-air-v-dst-name (car ds)) nil))
-           (dty (if (pairp ds) (str (xa-air-v-param-type (car ds))) ""))
-           (vtaint-p
-             (and (not (null d0)) (equal dty "val")
-                  (cond
-                    ((and (equal op "l.select") (fx>= (xa-list-len as) 3))
-                     (or (xa-air-l-r1w-tainted-op-p (nth 1 as) vtm) (xa-air-l-r1w-tainted-op-p (nth 2 as) vtm)))
-                    ((or (equal op "h.refine") (equal op "l.copy"))
-                     (and (pairp as) (xa-air-l-r1w-tainted-op-p (car as) vtm)))
-                    ((and (equal op "l.fix.word") (xa-air-v-has-attr-p (xa-air-inst-attrs ins) "tag0"))
-                     (and (pairp as) (xa-air-l-r1w-tainted-op-p (car as) tm)))
-                    (t nil))))
-           (vtm1 (if vtaint-p (put vtm d0 t) vtm))
-           (taint-p
-             (and (not (null d0)) (equal dty "i64")
-                  (cond
-                    ((equal op "l.val.bits")
-                     (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'var) (has vtm1 (xa-air-v-op-arg1 (car as)))))
-                    ((xa-be-x64-r1w-clears-x64-p ins) nil)
-                    ((or (equal op "l.load") (equal op "l.loadx")) nil)
-                    ((string-eq-at op 0 "l.") (xa-air-l-r1w-any-tainted-p as tm))
-                    (t nil)))))
-      (xa-be-x64-r1w-pt-insts insts (fx+ j 1) n vtm1 (if taint-p (put tm d0 t) tm)))))
+           (op0 (xa-air-inst-op ins))
+           (op (if (stringp op0) op0 (str op0)))
+           (c0 (if (fx>= (len op) 2) (byte op 0) 0)))
+      (if (and (not (fx= c0 108)) (not (fx= c0 104)))
+        (xa-be-x64-r1w-pt-insts insts (fx+ j 1) n vtm tm)
+        (let* ((ds (xa-air-inst-dsts ins))
+               (as (xa-air-inst-args ins))
+               (d0 (if (pairp ds) (xa-air-v-dst-name (car ds)) nil))
+               (dty0 (if (pairp ds) (xa-air-v-param-type (car ds)) ""))
+               (dty (if (stringp dty0) dty0 (str dty0)))
+               (fw-hit (and (equal op "l.fix.word") (xa-air-v-has-attr-p (xa-air-inst-attrs ins) "tag0")
+                            (pairp as) (xa-air-l-r1w-tainted-op-p (car as) tm)))
+               (vtaint-p
+                 (and (not (null d0)) (equal dty "val")
+                      (cond
+                        (fw-hit t)
+                        ((and (equal op "l.select") (fx>= (xa-list-len as) 3))
+                         (or (xa-air-l-r1w-tainted-op-p (nth 1 as) vtm) (xa-air-l-r1w-tainted-op-p (nth 2 as) vtm)))
+                        ((or (equal op "h.refine") (equal op "l.copy"))
+                         (and (pairp as) (xa-air-l-r1w-tainted-op-p (car as) vtm)))
+                        (t nil))))
+               (vtm0 (if fw-hit (put vtm 0 t) vtm))
+               (vtm1 (if vtaint-p (put vtm0 d0 t) vtm0))
+               (taint-p
+                 (and (not (null d0)) (equal dty "i64")
+                      (cond
+                        ((equal op "l.val.bits")
+                         (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'var) (has vtm1 (xa-air-v-op-arg1 (car as)))))
+                        ((xa-be-x64-r1w-clears-x64-p ins) nil)
+                        ((or (equal op "l.load") (equal op "l.loadx")) nil)
+                        ((fx= c0 108) (xa-air-l-r1w-any-tainted-p as tm))
+                        (t nil)))))
+          (xa-be-x64-r1w-pt-insts insts (fx+ j 1) n vtm1 (if taint-p (put tm d0 t) tm)))))))
 
 ;; Propagate `val` and `i64` param taint along one edge `(params, vals)`.
 (def xa-be-x64-r1w-pt-params (params vals vtm tm)
@@ -1472,11 +1480,11 @@
           (xa-be-x64-r1w-pt-blks blocks (fx+ b 1) nb fn (car r) (cdr r)))
         (xa-be-x64-r1w-pt-blks blocks (fx+ b 1) nb fn vtm1 tm1)))))
 
-;; Fixpoint of `val`-param taint returning the candidate tainted `i64` map.
+;; Fixpoint of `val`-param taint returning the candidate tainted `i64` map (empty when no `tag0` `l.fix.word` consumes it).
 (def xa-be-x64-r1w-pt-fix (blocks nb fn vtm tm)
   (let ((r (xa-be-x64-r1w-pt-blks blocks 0 nb fn vtm tm)))
     (if (and (fx= (map-len (car r)) (map-len vtm)) (fx= (map-len (cdr r)) (map-len tm)))
-      (cdr r)
+      (if (has (car r) 0) (cdr r) (map))
       (xa-be-x64-r1w-pt-fix blocks nb fn (car r) (cdr r)))))
 
 ;; Post-RA R1 legalization for `val`-param-derived `l.fix.word (attr tag0 t)` sites: collects ALL `val`-param
@@ -1562,14 +1570,14 @@
          (xa-be-x64-r1w-post-ra-fix (nth 0 r) (nth 1 r) (nth 2 r) fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map
            (fx- rem 1)))))))
 
-;; xa-be-x64-ra-remat-ipra without the AVX2 retry: product tags are legalized for GC-root rule R1 first
-;; (xa-air-l-r1w-fn), vector offsets fold into SIB displacements (xa-be-x64-vsib-fold-fn), RA runs, and post-RA
-;; unguarded-param R1 legalization fires only if an unguarded-param `i64` actually lost `vkind = 1` via raw spill.
+;; xa-be-x64-ra-remat-ipra without the AVX2 retry: vector offsets fold into SIB displacements (xa-be-x64-vsib-fold-fn)
+;; first so newly adjacent `mul`/`mulh` pairs are legalized for GC-root rule R1 (xa-air-l-r1w-fn-ex), RA runs, and
+;; post-RA unguarded-param R1 legalization fires only if an unguarded-param `i64` actually lost `vkind = 1` via raw spill.
 (def xa-be-x64-ra-remat-core (air-fn00 fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map)
-  (let* ((air-fn0a (xa-air-l-r1w-fn-ex air-fn00 (not fast-ra-p)))
-         (air-fn0 (xa-be-x64-vsib-fold-fn air-fn0a))
+  (let* ((air-fn0a (xa-be-x64-vsib-fold-fn air-fn00))
+         (air-fn0 (xa-air-l-r1w-fn-ex air-fn0a (not fast-ra-p)))
          (air-fn1 (if fast-ra-p air-fn0 (xa-air-ra-remat-presplit air-fn0 target)))
-         (air-fn (if (eq air-fn1 air-fn0a) air-fn1 (xa-air-l-r1w-fn-ex air-fn1 (not fast-ra-p))))
+         (air-fn (if (eq air-fn1 air-fn0) air-fn1 (xa-air-l-r1w-fn-ex air-fn1 (not fast-ra-p))))
          (r0 (xa-be-x64-ra-remat-once air-fn fast-ra-p check-p target nogc-fns ipra-m)))
     (xa-be-x64-r1w-post-ra-fix (nth 0 r0) (nth 1 r0) (nth 2 r0) fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map 3)))
 
