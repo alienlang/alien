@@ -9,6 +9,7 @@
           filterpreflight-w-px filterpreflight-b-vig-tabs filterpreflight-b-lut-tabs
           filterpreflight-rem-work filter-row-scratch-bytes
           FilterPlan filterplan-p filter-pop-leading-1d-lut filter-pop-leading-vignette
+          vig-gtab-r2-start vig-row-xi vig-step-r2
           mul32 filter-preflight filter-build-plan filter-plan-from-preflight filter-apply-band! filter-frame)
 
   (import result :as res)
@@ -286,20 +287,45 @@
            (isqrt-u64 n (fxshl (fx+ g2 1) 1))
            g2)))))
 
-  ;; Returns smallest r2 in 0..256 where gtab[r2] < 256, or 257 if every bin is identity (gv == 256).
-  (def- find-vig-r2-start ((gtab i32-vec) (r2 i64)) -> i64
-    (cond
-      ((fx> r2 256) 257)
-      ((fx< (i32-vec-ref gtab r2) 256) r2)
-      (t (find-vig-r2-start gtab (fx+ r2 1)))))
+  ;; Scans all 257 vignette gain entries: returns -1 if any entry is outside [0, 256], else smallest r2 with gtab[r2] < 256 (or 257 for identity).
+  (def- vig-gtab-scan-go ((gtab i32-vec) (i i64) (first i64)) -> i64
+    (if (fx> i 256)
+      first
+      (let ((g (i32-vec-ref gtab i)))
+        (if (or (fx< g 0) (fx> g 256))
+          -1
+          (vig-gtab-scan-go gtab (fx+ i 1) (if (and (fx> first 256) (fx< g 256)) i first))))))
 
-  ;; Updates vignette (r2, lo-th, gv) when num < lo-th (cold ~8% branch; handles arbitrary multi-bin drops on steep rows).
-  (def- vig-step-r2 ((r2 i64) (lo-th i64) (num i64) (max-r2 i64) (gtab i32-vec)) -> (values i64 i64 i64)
+  ;; Validates a 257-entry vignette gain table (entries in [0, 256]), returning -1 if invalid, 257 if identity (all 256), else first active r2.
+  (def vig-gtab-r2-start ((gtab i32-vec)) -> i64
+    (if (not (fx= (i32-vec-len gtab) 257))
+      -1
+      (vig-gtab-scan-go gtab 0 257)))
+
+  ;; Computes mirror-symmetric outer vignette pixel count xi in [0, floor(w/2)] with O(1) short-circuit outside active band.
+  (def vig-row-xi ((w i64) (dy2-sq i64) (vig-lim i64) (r2-vig i64)) -> i64
+    (let ((half-w (fxshr w 1)))
+      (cond
+        ((or (fx<= half-w 0) (fx> w 1048576) (fx> r2-vig 256)) 0)
+        ((fx<= r2-vig 0) half-w)
+        (t
+         (let ((d (fx- vig-lim dy2-sq))
+               (dx0 (fx- 1 w)))
+           (cond
+             ((fx<= d 0) half-w)
+             ((fx> d (fx* dx0 dx0)) 0)
+             (t
+              (let ((nx (fxshr (fx- w (isqrt-u64 (fx- d 1) w)) 1)))
+                (cond ((fx<= nx 0) 0) ((fx>= nx half-w) half-w) (t nx))))))))))
+
+  ;; Updates vignette (r2, lo-th, gv) when num < lo-th (cold branch; totality-guarded for r2 in 1..256).
+  (def vig-step-r2 ((r2 i64) (lo-th i64) (num i64) (max-r2 i64) (gtab i32-vec)) -> (values i64 i64 i64)
     (let ((r1 (fx- r2 1))
           (l1 (fx- lo-th max-r2)))
-      (if (and (fx> r1 0) (fx< num l1))
-        (vig-step-r2 r1 l1 num max-r2 gtab)
-        (values r1 l1 (i32-vec-ref gtab r1)))))
+      (cond
+        ((or (fx< r1 0) (fx> r1 255) (fx>= r1 (i32-vec-len gtab))) (values 0 lo-th 256))
+        ((and (fx> r1 0) (fx< num l1)) (vig-step-r2 r1 l1 num max-r2 gtab))
+        (t (values r1 l1 (i32-vec-ref gtab r1))))))
 
   ;; Mirror-symmetric delta-stepped vignette across [pl, pl-end) and mirror pr of an rgb8 row (gv < 256 guaranteed).
   (def- vig-row3-sym! ((buf !u8-vec) (pl i64) (pl-end i64) (pr i64) (gtab i32-vec) (max-r2 i64)
@@ -308,7 +334,11 @@
       buf
       (bind ((nr2 i64) (nlo i64) (ngv i64))
             (if (and (fx> r2 0) (fx< num lo-th))
-              (vig-step-r2 r2 lo-th num max-r2 gtab)
+              (let ((r1 (fx- r2 1))
+                    (l1 (fx- lo-th max-r2)))
+                (if (and (fx> r1 0) (fx< num l1))
+                  (vig-step-r2 r1 l1 num max-r2 gtab)
+                  (values r1 l1 (i32-vec-ref gtab r1))))
               (values r2 lo-th gv))
         (let* (((b0 !u8-vec) (vig-scale-rgb! buf pl ngv))
                ((b1 !u8-vec) (vig-scale-rgb! b0 pr ngv)))
@@ -322,7 +352,11 @@
       buf
       (bind ((nr2 i64) (nlo i64) (ngv i64))
             (if (and (fx> r2 0) (fx< num lo-th))
-              (vig-step-r2 r2 lo-th num max-r2 gtab)
+              (let ((r1 (fx- r2 1))
+                    (l1 (fx- lo-th max-r2)))
+                (if (and (fx> r1 0) (fx< num l1))
+                  (vig-step-r2 r1 l1 num max-r2 gtab)
+                  (values r1 l1 (i32-vec-ref gtab r1))))
               (values r2 lo-th gv))
         (let* ((p0 (u8-vec-u32-at buf pl))
                (p1 (u8-vec-u32-at buf pr))
@@ -337,14 +371,7 @@
     (if (fx> r2-vig 256)
       buf
       (let* ((half-w (fxshr w 1))
-             (xi (cond
-                   ((fx= r2-vig 0) half-w)
-                   (t
-                    (let ((d (fx- vig-lim dy2-sq)))
-                      (if (fx<= d 0)
-                        half-w
-                        (let ((nx (fxshr (fx- w (isqrt-u64 (fx- d 1) w)) 1)))
-                          (cond ((fx<= nx 0) 0) ((fx>= nx half-w) half-w) (t nx))))))))
+             (xi (vig-row-xi w dy2-sq vig-lim r2-vig))
              ((b1 !u8-vec)
               (if (fx<= xi 0)
                 buf
@@ -476,10 +503,10 @@
              ((b1 !u8-vec) (u8-vec-interleave buf roff op3 0 w ch w)))
         (mat-stage-rows! m b1 ip op3 offs s11 off stride w (fx+ r 1) rows ch))))
 
-  ;; Runs FilterVignette across band rows with precomputed max-r2, half-r2, dx0, and inner-circle threshold.
+  ;; Runs FilterVignette across band rows with precomputed max-r2, half-r2, dx0, and inner-circle threshold (O(1) skip on identity).
   (def- vig-stage-rows! ((gtab i32-vec) (max-r2 i64) (half-r2 i64) (dx0 i64) (vig-lim i64) (r2-vig i64)
                          (buf !u8-vec) (off i64) (stride i64) (w i64) (full-h i64) (y0 i64) (r i64) (rows i64) (ch i64)) -> !u8-vec
-    (if (fx>= r rows)
+    (if (or (fx> r2-vig 256) (fx>= r rows))
       buf
       (let* ((roff (mg/plane-row-offset off stride r))
              (dy2 (fx- (fx+ (fxshl (fx+ y0 r) 1) 1) full-h))
@@ -541,17 +568,19 @@
                                                  o2 (init-planar-spec! (i64-vec-make 12 0) w 3)
                                                  off stride w 0 rows ch)))
              (apply-stages-go! rest vtabs ltabs b1 off stride w full-h y0 rows ch)))
-          ((FilterVignette _ _ _)
+          ((FilterVignette str-q8 _ _)
            (let* ((gtab (car vtabs))
-                  (mr2-raw (fx+ (fx* (fx- w 1) (fx- w 1)) (fx* (fx- full-h 1) (fx- full-h 1))))
-                  (max-r2 (if (fx< mr2-raw 1) 1 mr2-raw))
-                  (half-r2 (fxshr max-r2 1))
-                  (r2-vig (find-vig-r2-start gtab 0))
-                  (rhs (fx- (fx* r2-vig max-r2) half-r2))
-                  (vig-lim (if (fx<= rhs 0) 0 (fxshr (fx+ rhs 255) 8)))
-                  ((b1 !u8-vec) (vig-stage-rows! gtab max-r2 half-r2 (fx- 1 w) vig-lim r2-vig
-                                                 buf off stride w full-h y0 0 rows ch)))
-             (apply-stages-go! rest (cdr vtabs) ltabs b1 off stride w full-h y0 rows ch)))
+                  (r2-vig (if (fx= str-q8 0) 257 (vig-gtab-r2-start gtab))))
+             (if (or (fx< r2-vig 0) (fx> r2-vig 256))
+               (apply-stages-go! rest (cdr vtabs) ltabs buf off stride w full-h y0 rows ch)
+               (let* ((mr2-raw (fx+ (fx* (fx- w 1) (fx- w 1)) (fx* (fx- full-h 1) (fx- full-h 1))))
+                      (max-r2 (if (fx< mr2-raw 1) 1 mr2-raw))
+                      (half-r2 (fxshr max-r2 1))
+                      (rhs (fx- (fx* r2-vig max-r2) half-r2))
+                      (vig-lim (if (fx<= rhs 0) 0 (fxshr (fx+ rhs 255) 8)))
+                      ((b1 !u8-vec) (vig-stage-rows! gtab max-r2 half-r2 (fx- 1 w) vig-lim r2-vig
+                                                     buf off stride w full-h y0 0 rows ch)))
+                 (apply-stages-go! rest (cdr vtabs) ltabs b1 off stride w full-h y0 rows ch)))))
           ((FilterGrain amt seed)
            (let (((b1 !u8-vec) (grain-stage-rows! amt seed buf off stride w y0 0 rows ch)))
              (apply-stages-go! rest vtabs ltabs b1 off stride w full-h y0 rows ch)))))))
