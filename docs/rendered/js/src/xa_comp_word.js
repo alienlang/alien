@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 200 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 202 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2680,14 +2680,13 @@ function xaWordU64ConstCanon(opnd, valtbl, blocks, dkmap) {
 
 /**
  * Record raw `i64` SSA vreg `rvar` in `u64-unbox-map` under `dst`: bare string for canonical `[0, 2^64 - 1]`
- * producers (`signed-p` = nil), or `(rvar . 'signed)` for signed `[-2^63, 2^63 - 1]` producers (`u64->i64`,
- * `bytes-i64-at`, `i64-vec-ref`). An unboxed consumer may skip only the domain checks guaranteed by its kind.
+ * producers (`signed-p` = nil), `(rvar . 'fix)` for fixnum-safe `[0, 2^60 - 1]` producers (both canonical unsigned
+ * and signed fixnum), or `(rvar . 'signed)` for signed `[-2^63, 2^63 - 1]` producers (`u64->i64`, `bytes-i64-at`,
+ * `i64-vec-ref`). An unboxed consumer may skip only the domain checks guaranteed by its kind.
  */
 function xaWordU64PutMap(dst, rvar, signedP, st) {
-  return xaAirH2lStSetU64map(
-    st,
-    xaSbPut(dst, (al_truthy(signedP) ? cons(rvar, sym("signed")) : rvar), xaAirH2lStU64map(st))
-  );
+  const ent = (al_eq(signedP, sym("fix")) ? cons(rvar, sym("fix")) : (al_truthy(signedP) ? cons(rvar, sym("signed")) : rvar));
+  return xaAirH2lStSetU64map(st, xaSbPut(dst, ent, xaAirH2lStU64map(st)));
 }
 
 /** Look up an already-live raw `i64` SSA vreg for `val` operand `x-op` in `u64-unbox-map` (any domain kind), else nil. */
@@ -2712,6 +2711,8 @@ function xaWordU64LookupCanon(xOp, st) {
     const e = xaSbGetVal(xaAirVOpArg1(xOp), xaAirH2lStU64map(st));
     if (stringp(e)) {
       return e;
+    } else if ((pairp(e) && al_eq(tail(e), sym("fix")))) {
+      return head(e);
     } else {
       return null;
     }
@@ -2729,6 +2730,16 @@ function xaWordU64LookupSigned(xOp, st) {
     } else {
       return null;
     }
+  } else {
+    return null;
+  }
+}
+
+/** True when `x-op` is recorded in `u64-unbox-map` as provably inside fixnum-safe `[0, 2^60 - 1]`. */
+function xaWordU64LookupFixP(xOp, st) {
+  if (al_eq(xaAirVOpTag(xOp), sym("var"))) {
+    const e = xaSbGetVal(xaAirVOpArg1(xOp), xaAirH2lStU64map(st));
+    return (pairp(e) && al_eq(tail(e), sym("fix")));
   } else {
     return null;
   }
@@ -4280,7 +4291,7 @@ function xaWordU64AsVar(opnd, st) {
  * fixnum (when `fix-safe-p` guarantees `< 2^60`), signed `rt_w1d_i64_to_val`, or unsigned `rt_w1d_u64_to_val`.
  */
 function xaWordU64BoxTo(rvar, dst, fixSafeP, signedP, st) {
-  const st1 = xaWordU64PutMap(dst, rvar, signedP, st);
+  const st1 = xaWordU64PutMap(dst, rvar, (al_truthy(fixSafeP) ? sym("fix") : signedP), st);
   if (al_truthy(xaSbHasP(dst, xaAirH2lStElideu64(st1)))) {
     return st1;
   } else if (al_truthy(fixSafeP)) {
@@ -4292,17 +4303,29 @@ function xaWordU64BoxTo(rvar, dst, fixSafeP, signedP, st) {
   }
 }
 
-/** True when `rt_b_u64_*` binary op `lop` on raw operands `oa`, `ob` provably yields a result in `[0, 2^60 - 1]`. */
-function xaWordU64BinFixsafeP(lop, oa, ob) {
-  if ((al_equal(lop, "l.and") && al_eq(xaAirVOpTag(ob), sym("imm-i")))) {
-    const m = xaAirVOpArg1(ob);
-    return (al_bool((m >= 0n)) && al_bool((m < 1152921504606846976n)));
-  } else if ((al_equal(lop, "l.and") && al_eq(xaAirVOpTag(oa), sym("imm-i")))) {
-    const m = xaAirVOpArg1(oa);
-    return (al_bool((m >= 0n)) && al_bool((m < 1152921504606846976n)));
-  } else if ((al_equal(lop, "l.shr") && al_eq(xaAirVOpTag(ob), sym("imm-i")))) {
-    const k = al_mod(xaAirVOpArg1(ob), 64n);
-    return al_bool((k >= 4n));
+/** True when `x-op` is provably inside `[0, 2^60 - 1]`: either recorded as `'fix` in `u64-unbox-map` or an `imm-i` in `[0, 2^60 - 1]`. */
+function xaWordU64OpFixP(origOp, rawOp, st) {
+  return al_or(
+    xaWordU64LookupFixP(origOp, st),
+    () => (
+      al_eq(xaAirVOpTag(rawOp), sym("imm-i")) &&
+      (al_bool((xaAirVOpArg1(rawOp) >= 0n)) && al_bool((xaAirVOpArg1(rawOp) < 1152921504606846976n)))
+    )
+  );
+}
+
+/** True when `rt_b_u64_*` binary op `lop` on raw operands `oa`, `ob` (with `[0, 2^60-1]` flags `fa`, `fb`) yields `[0, 2^60 - 1]`. */
+function xaWordU64BinFixsafeP(lop, oa, ob, fa, fb) {
+  if (al_equal(lop, "l.and")) {
+    return (al_truthy(fa) ? fa : fb);
+  } else if ((al_equal(lop, "l.or") || al_equal(lop, "l.xor"))) {
+    return (al_truthy(fa) ? fb : null);
+  } else if (al_equal(lop, "l.shr")) {
+    return (
+      al_truthy(fa)
+        ? fa
+        : (al_eq(xaAirVOpTag(ob), sym("imm-i")) && al_bool((al_mod(xaAirVOpArg1(ob), 64n) >= 4n)))
+    );
   } else {
     return null;
   }
@@ -4399,6 +4422,7 @@ function xaWordU64CallP(cname, args, dst, valtbl) {
 /** Lower any inline `u64` builtin (`u64`, `u64->i64`, `u64+`..`u64>=`) directly to native AIR-L `i64` ops. */
 function xaWordU64Emit(cname, args, origArgs, kmap, valtbl, blocks, dst, st) {
   if (al_truthy(xaWordU64Rt1P(cname))) {
+    const fixInP = xaWordU64LookupFixP(nth(1n, args), st);
     const ra = xaWordU64UnboxOp(nth(1n, args), nth(1n, origArgs), kmap, valtbl, blocks, st);
     const oa = head(ra);
     const st1 = tail(ra);
@@ -4410,7 +4434,7 @@ function xaWordU64Emit(cname, args, origArgs, kmap, valtbl, blocks, dst, st) {
         return xaAirH2lEmitDst(dst, "val", "h.const", [oa], null, st1);
       } else {
         const vr = xaWordU64AsVar(oa, st1);
-        return xaWordU64BoxTo(head(vr), dst, null, null, tail(vr));
+        return xaWordU64BoxTo(head(vr), dst, fixInP, null, tail(vr));
       }
     } else if (al_equal(cname, "rt_b_u64_to_i64")) {
       if ((al_eq(xaAirVOpTag(oa), sym("imm-i")) &&
@@ -4419,7 +4443,7 @@ function xaWordU64Emit(cname, args, origArgs, kmap, valtbl, blocks, dst, st) {
         return xaAirH2lEmitDst(dst, "val", "h.const", [oa], null, st1);
       } else {
         const vr = xaWordU64AsVar(oa, st1);
-        return xaWordU64BoxTo(head(vr), dst, null, true, tail(vr));
+        return xaWordU64BoxTo(head(vr), dst, fixInP, true, tail(vr));
       }
     } else if (al_equal(cname, "rt_b_u64_not")) {
       const rr = xaAirH2lEmitFresh("i64", "l.not", [oa], st1);
@@ -4437,6 +4461,8 @@ function xaWordU64Emit(cname, args, origArgs, kmap, valtbl, blocks, dst, st) {
     const blop = xaWordU64BinLop(cname);
     const clop = xaWordU64CmpLop(cname);
     if ((!(blop === null))) {
+      const fa0 = xaWordU64OpFixP(nth(1n, args), oa0, st);
+      const fb0 = xaWordU64OpFixP(nth(2n, args), ob0, st);
       const comm = xaStrIn(blop, "l.add", "l.mul", "l.umulh", "l.and", "l.or", "l.xor");
       const sw = (
         al_truthy(comm)
@@ -4445,8 +4471,10 @@ function xaWordU64Emit(cname, args, origArgs, kmap, valtbl, blocks, dst, st) {
       );
       const oa = (al_truthy(sw) ? ob0 : oa0);
       const ob = (al_truthy(sw) ? oa0 : ob0);
+      const fa = (al_truthy(sw) ? fb0 : fa0);
+      const fb = (al_truthy(sw) ? fa0 : fb0);
       const rr = xaAirH2lEmitFresh("i64", blop, [oa, ob], st2);
-      return xaWordU64BoxTo(head(rr), dst, xaWordU64BinFixsafeP(blop, oa, ob), null, tail(rr));
+      return xaWordU64BoxTo(head(rr), dst, xaWordU64BinFixsafeP(blop, oa, ob, fa, fb), null, tail(rr));
     } else if ((!(clop === null))) {
       const cr = xaAirH2lEmitFresh("b1", clop, [oa0, ob0], st2);
       const tv = xaAirH2lEmitFresh("val", "h.const", [[sym("imm-t")]], tail(cr));

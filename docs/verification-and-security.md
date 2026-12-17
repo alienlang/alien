@@ -211,7 +211,7 @@ Verification in Alien is not theoretical: the repo's verification passes have ca
   - **Resolution & Locked Regression:** Added odd SMEM row-stride padding (`head-dim + 1` when even) in [`lib/ml/flash_attn.aln`](../lib/ml/flash_attn.aln), verified down to **1-way conflict-free, 0 OOB** in [`tests/ml/m8_formal_proofs_test.aln`](../tests/ml/m8_formal_proofs_test.aln).
 - **x86-64 IR & GC-Root Verification ([`tools/xa_ir_verify.aln`](../tools/xa_ir_verify.aln), post-RA checkers):**
   - **Real Issue Caught:** During x86-64 hot-cold codegen optimization, GC-root verification surfaced an **uninitialized GC-root slot** on hot paths entering `.Lhc_` bridges, where a major GC could scan garbage as a tagged pointer.
-  - **Resolution & Locked Regression:** Added forward must-def/may-def analysis ([`xa-be-x64-ccw-def-fix`](../src/xa_be_x64_opts_b.aln#L2034)) ensuring every bridge nil-initializes non-definitely-defined GC slots, locked with [`tests/regress/r4_x64_ccw_undef_root_gc.aln`](../tests/regress/r4_x64_ccw_undef_root_gc.aln).
+  - **Resolution & Locked Regression:** Added forward must-def/may-def analysis ([`xa-be-x64-ccw-def-fix`](../src/xa_be_x64_opts_b.aln#L2053)) ensuring every bridge nil-initializes non-definitely-defined GC slots, locked with [`tests/regress/r4_x64_ccw_undef_root_gc.aln`](../tests/regress/r4_x64_ccw_undef_root_gc.aln).
 - **AIR-L Optimization & Dynamic GC Liveness ([`tools/xa_ir_verify.aln`](../tools/xa_ir_verify.aln)):**
   - **Real Issue Caught:** Caught unsafe diamond-fusion edges across `ptr` / `unique` / `young` / `arena` / pinned `h.refine` prefixes, unmodeled below-window float/SIMD stack slots under dynamic `-O2` GC slot-count liveness, and dead kind-contradicted guards rejected by ACR post-RA checks.
   - **Resolution & Locked Regression:** Forced **17 verifier-backed safety gates** in [`xa-air-opt-l-fuse-diamonds-core`](../src/xa_air_opt_airl_b.aln#L2467) (`xa-air-opt-st-w8-fd-gates-p`) and exact below-window slot tracking in [`tools/xa_ir_verify.aln`](../tools/xa_ir_verify.aln).
@@ -471,7 +471,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
     - [`Poly1305ExtractedProof.lean`](../bench/verify/crypto/Poly1305ExtractedProof.lean) proves Poly1305 clamp, multiply-reduce, and freeze limbs ([`lib/crypto.aln`](../lib/crypto.aln)) exact modulo `2^130 - 5`.
   - **Parity scripts, counts & audit scope:**
     - `make crypto-extract` regenerates extracted modules; [`check-crypto-extraction.aln`](../bench/verify/crypto/check-crypto-extraction.aln), [`check-aes-poly-extraction.aln`](../bench/verify/crypto/check-aes-poly-extraction.aln), [`check-mldsa-extraction.aln`](../bench/verify/crypto/check-mldsa-extraction.aln), [`check-p256-extraction.aln`](../bench/verify/crypto/check-p256-extraction.aln), [`check-chacha-ghash-extraction.aln`](../bench/verify/crypto/check-chacha-ghash-extraction.aln), [`check-tls-quic-extraction.aln`](../bench/verify/crypto/check-tls-quic-extraction.aln), [`check-tls-sansio-extraction.aln`](../bench/verify/crypto/check-tls-sansio-extraction.aln), and [`check-noise-extraction.aln`](../bench/verify/crypto/check-noise-extraction.aln) verify standalone parity and fail on tampered bridges.
-    - The [crypto proof inventory](CRYPTO-AUDIT-SCOPE.md#4-lean-4-proof-inventory-extraction-vs-reference-model) covers `AlienPrelude.lean` + 31 crypto files (**1,339** crypto public / **1,667** total theorems; **1,440** deduplicated public with prelude), plus OpenSSL 3.5.9 / reference-oracle checks, CT-taint checks, and the machine-code leaf audit (see [Crypto Audit Scope](CRYPTO-AUDIT-SCOPE.md); not third-party audited or FIPS 140-3 validated).
+    - The [crypto proof inventory](CRYPTO-AUDIT-SCOPE.md#4-lean-4-proof-inventory-extraction-vs-reference-model) covers `AlienPrelude.lean` + 31 crypto files (**1,339** crypto public / **1,667** total theorems; **1,446** deduplicated public with prelude), plus OpenSSL 3.5.9 / reference-oracle checks, CT-taint checks, and the machine-code leaf audit (see [Crypto Audit Scope](CRYPTO-AUDIT-SCOPE.md); not third-party audited or FIPS 140-3 validated).
 - **ChaCha20, GHASH, Noise and QUIC/TLS models**:
   - [`ChaChaGhashExtractedProof.lean`](../bench/verify/crypto/ChaChaGhashExtractedProof.lean) proves the extracted ChaCha20 quarter round matches RFC 8439 (bijective on 32-bit words) and proves Karatsuba carry-less multiplication and polynomial reduction equal `GF(2^128)` multiplication modulo `x^128 + x^7 + x^2 + x + 1` in NIST bit order (`check-chacha-ghash-extraction.aln` supports `--check` and `--generate`).
   - [`TlsQuicKeyScheduleExtractedProof.lean`](../bench/verify/crypto/TlsQuicKeyScheduleExtractedProof.lean) proves extracted TLS suite widths, record sequence/limit guards, QUIC replay/header guards, nonce boundaries, and AEAD counter updates.
@@ -495,7 +495,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **216** Lean 4 proof files prove **10,502 public / 13,416 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **216** Lean 4 proof files prove **10,306 public / 13,169 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto & MVC:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`
@@ -517,7 +517,7 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **Shared Extracted Prelude:**
   - **Directory / Files:** [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean)
   - **Files:** 1
-  - **Public Theorems:** 101
+  - **Public Theorems:** 107
   - **Total Theorems:** 110
   - **Make Target / Notes:** Shared `alien-lean` prelude imported by extracted crypto, DB, AlienFS, and privacy proof modules
 - **Core Security, Opt, Macro, Compiler, GC & Actor Suites:**
@@ -529,9 +529,9 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **Core Extracted Targets & C Model:**
   - **Directory / Files:** [`bench/verify/`](../bench/verify/) (`contracts_demo.lean`, `c_model_proofs.lean`, `alien_extracted.lean`, `alien_proofs.lean`)
   - **Files:** 4
-  - **Public Theorems:** 240
-  - **Total Theorems:** 258
-  - **Make Target / Notes:** `make verify` (Workload 5: 101+17+8) & `make verify-contracts` (114, via `verify-domains`)
+  - **Public Theorems:** 38
+  - **Total Theorems:** 38
+  - **Make Target / Notes:** `make verify` (Workload 5: 0+17+8, prelude deduplicated in `AlienPrelude.lean`) & `make verify-contracts` (13, via `verify-domains`)
 - **ACR Green-Actor Runtime:**
   - **Directory / Files:** [`bench/verify/acr/`](../bench/verify/acr/) (18 modules: `A64PreemptSafe`, `AcrProtocols`, `AdaptiveNurseryEpollH3Safety`, `ChaseLevDequeSafety`, `CrdtSec`, `DirectHandoff`, `DirtyIoOffloadSafety`, `GcSemiSpaceSafety`, `PreemptSafe`, `QuicH2Safety`, `RaftSafety`, `RaftWalMembershipSafety`, `SessionSafety`, `SlabDetachment`, `TemplateDeltaLaneSafety`, `TreeShakePoolSafety`, `UringPbufSafety`, `UringSendZcSafety`)
   - **Files:** 18
@@ -543,7 +543,7 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Files:** 31
   - **Public Theorems:** 1,339
   - **Total Theorems:** 1,667
-  - **Make Target / Notes:** `make verify-crypto` / `make verify-crypto-lean` (also run by `make verify`; imports `AlienPrelude.lean` for 1,440 deduplicated public theorems; breakdown in [Crypto Audit Scope](CRYPTO-AUDIT-SCOPE.md#4-lean-4-proof-inventory-extraction-vs-reference-model) and [Cryptography](CRYPTOGRAPHY.md))
+  - **Make Target / Notes:** `make verify-crypto` / `make verify-crypto-lean` (also run by `make verify`; imports `AlienPrelude.lean` for 1,446 deduplicated public theorems; breakdown in [Crypto Audit Scope](CRYPTO-AUDIT-SCOPE.md#4-lean-4-proof-inventory-extraction-vs-reference-model) and [Cryptography](CRYPTOGRAPHY.md))
 - **AlienWeb Safety:**
   - **Directory / Files:** [`bench/verify/web/`](../bench/verify/web/) (`AlienWebSafety.lean`, `AlienWebWave6Safety.lean`, `AlienWebWave7Safety.lean`, `AlienWebWave75Safety.lean`, `AlienWebWave8Safety.lean`)
   - **Files:** 5
@@ -675,7 +675,7 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Directory / Files:** [`bench/verify/ml_mobile/`](../bench/verify/ml_mobile/) (`MlMobileQuantContracts`, `MlMobileLayoutContracts`, `MlMobilePlanContracts`, `MlMobileQuantProofs`, `MlMobileLayoutProofs`, `MlMobilePlanProofs`)
   - **Files:** 6
   - **Public Theorems:** 62
-  - **Total Theorems:** 146
+  - **Total Theorems:** 119
   - **Make Target / Notes:** `make verify-ml-mobile` (also run by `make verify` and `make check`; see [Alien-ML Mobile Design](ALIEN-ML-MOBILE-DESIGN.md#101-proofs)):
     - 8 mechanically extracted `[E]` contracts from `lib/ml_mobile/verify_{quant,layout,plan}.aln` (including B35 `encoder_kv_index_bound` for Whisper `ENCODER_KV`, with byte-exact freshness checks, inlining the shared `alien-lean` prelude deduplicated in `AlienPrelude.lean`).
     - 54 Init-only `[M]` mathematical-model proofs (+ 57 private helpers) covering block quantization bounds (Q8_0, Q4_0, Q4_K, Q6_K, A8 group sum & clamp bounds, `smmla` 4-step lane bounds, zero-`c32` Q6_K `bsum16 * 32` algebraic equivalence and superblock non-overflow, WebAssembly SIMD128 `i32x4.dot_i16x8_s` exactness, Q4_K/Q6_K vectorized lane-accumulation linearity, branchless 3x`uint32` Q4_K scale-unpack equivalence, `K_TILE=32` parity and even/odd split-sum exactness, and WebAssembly relaxed-SIMD `relaxed_dot_correction` / 7-bit domain / XOR-0x88 involution), layouts 0..3 size formulas, interleaving bijection/extent, A8_256 16-byte `bsum` slice disjointness and little-endian signed-16-bit byte-pair round-trip (`a8_256_bsum_slice_disjoint_and_inbounds`, `le16_u8_pair_reinterpret_exact`), batched row-group output injectivity/chunk cover/Layout-0+3 weight bounds, static 1..64-thread row-group partition cover, 16 KiB-aligned Metal no-copy weight-span uniqueness and offset cover (`span_cover`, B20), buffer/interval non-aliasing, latest-writer init coverage, view/tensor bounds across layouts 0..3, attention tile cover, 1D/2D op-ordered role write completeness, non-vacuous STEP prefill/append row equivalence, CONV1D `<= 2048`-channel scratch overflow freedom, static threadpool `slice_for` disjoint-complete partition, 4-token prefill tiling bounds, acyclic I8MM call-DAG (including external DotProd fallbacks) mutual exclusion and `<= 8,192 B` call-chain stack ceiling (`i8mm_dag_core_and_dotprod_exclusive`, `i8mm_dag_call_chain_stack_bound`), saturating `matmul_probe_sp` monotonicity, and masked single-pass greedy argmax optimality/tiebreak, masked finiteness rejection, and 4-wide block-vs-scalar argmax equivalence (`greedy_chunk4_equiv_scalar`), pinned by kernel-elaborated SHA-256 obligation closures in `theorems.txt` via `check_manifest.aln`.
@@ -718,8 +718,8 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **216**
-  - **Public Theorems:** **10,502**
-  - **Total Theorems:** **13,416**
+  - **Public Theorems:** **10,306**
+  - **Total Theorems:** **13,169**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 200 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 202 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -4179,17 +4179,20 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Record raw `i64` SSA vreg `rvar` in `u64-unbox-map` under `dst`: bare string for canonical `[0, 2^64 - 1]`
-/// producers (`signed-p` = nil), or `(rvar . 'signed)` for signed `[-2^63, 2^63 - 1]` producers (`u64->i64`,
-/// `bytes-i64-at`, `i64-vec-ref`). An unboxed consumer may skip only the domain checks guaranteed by its kind.
+/// producers (`signed-p` = nil), `(rvar . 'fix)` for fixnum-safe `[0, 2^60 - 1]` producers (both canonical unsigned
+/// and signed fixnum), or `(rvar . 'signed)` for signed `[-2^63, 2^63 - 1]` producers (`u64->i64`, `bytes-i64-at`,
+/// `i64-vec-ref`). An unboxed consumer may skip only the domain checks guaranteed by its kind.
 [[nodiscard]] AlVal xa_word_u64_put_map(auto dst, auto rvar, auto signed_p, auto st) {
-  return xa_air_h2l_st_set_u64map(
-    st,
-    xa_sb_put(
-      dst,
-      al_if(al_truthy(signed_p), [&]() { return al_cons(rvar, al_sym("signed")); }, [&]() { return rvar; }),
-      xa_air_h2l_st_u64map(st)
-    )
-  );
+  const auto ent = [&]() -> AlVal {
+    if (al_eq(signed_p, al_sym("fix"))) {
+      return al_cons(rvar, al_sym("fix"));
+    } else if (al_truthy(signed_p)) {
+      return al_cons(rvar, al_sym("signed"));
+    } else {
+      return rvar;
+    }
+  }();
+  return xa_air_h2l_st_set_u64map(st, xa_sb_put(dst, ent, xa_air_h2l_st_u64map(st)));
 }
 
 /// Look up an already-live raw `i64` SSA vreg for `val` operand `x-op` in `u64-unbox-map` (any domain kind), else nil.
@@ -4214,6 +4217,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto e = xa_sb_get_val(xa_air_v_op_arg1(x_op), xa_air_h2l_st_u64map(st));
     if (al_is_str(e)) {
       return e;
+    } else if (al_is_pair(e) && al_eq(al_tail(e), al_sym("fix"))) {
+      return al_head(e);
     } else {
       return nullptr;
     }
@@ -4231,6 +4236,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     } else {
       return nullptr;
     }
+  } else {
+    return nullptr;
+  }
+}
+
+/// True when `x-op` is recorded in `u64-unbox-map` as provably inside fixnum-safe `[0, 2^60 - 1]`.
+[[nodiscard]] AlVal xa_word_u64_lookup_fix_p(auto x_op, auto st) {
+  if (al_eq(xa_air_v_op_tag(x_op), al_sym("var"))) {
+    const auto e = xa_sb_get_val(xa_air_v_op_arg1(x_op), xa_air_h2l_st_u64map(st));
+    return (al_is_pair(e) && al_eq(al_tail(e), al_sym("fix")));
   } else {
     return nullptr;
   }
@@ -6805,7 +6820,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Record raw `i64` `rvar` in `u64map` under `dst` and skip boxing when `dst` is in `elide-u64`; else box to
 /// fixnum (when `fix-safe-p` guarantees `< 2^60`), signed `rt_w1d_i64_to_val`, or unsigned `rt_w1d_u64_to_val`.
 [[nodiscard]] AlVal xa_word_u64_box_to(auto rvar, auto dst, auto fix_safe_p, auto signed_p, auto st) {
-  const auto st1 = xa_word_u64_put_map(dst, rvar, signed_p, st);
+  const auto st1 = xa_word_u64_put_map(
+    dst,
+    rvar,
+    al_if(al_truthy(fix_safe_p), [&]() { return al_sym("fix"); }, [&]() { return signed_p; }),
+    st
+  );
   if (al_truthy(xa_sb_has_p(dst, xa_air_h2l_st_elideu64(st1)))) {
     return st1;
   } else if (al_truthy(fix_safe_p)) {
@@ -6836,17 +6856,32 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// True when `rt_b_u64_*` binary op `lop` on raw operands `oa`, `ob` provably yields a result in `[0, 2^60 - 1]`.
-[[nodiscard]] AlVal xa_word_u64_bin_fixsafe_p(auto lop, auto oa, auto ob) {
-  if (al_equal(lop, "l.and") && al_eq(xa_air_v_op_tag(ob), al_sym("imm-i"))) {
-    const auto m = xa_air_v_op_arg1(ob);
-    return ((m >= int64_t{0}) && (m < int64_t{1152921504606846976LL}));
-  } else if (al_equal(lop, "l.and") && al_eq(xa_air_v_op_tag(oa), al_sym("imm-i"))) {
-    const auto m = xa_air_v_op_arg1(oa);
-    return ((m >= int64_t{0}) && (m < int64_t{1152921504606846976LL}));
-  } else if (al_equal(lop, "l.shr") && al_eq(xa_air_v_op_tag(ob), al_sym("imm-i"))) {
-    const auto k = al_mod(xa_air_v_op_arg1(ob), int64_t{64});
-    return (k >= int64_t{4});
+/// True when `x-op` is provably inside `[0, 2^60 - 1]`: either recorded as `'fix` in `u64-unbox-map` or an `imm-i` in `[0, 2^60 - 1]`.
+[[nodiscard]] AlVal xa_word_u64_op_fix_p(auto orig_op, auto raw_op, auto st) {
+  return al_or(
+    xa_word_u64_lookup_fix_p(orig_op, st),
+    [&]() -> AlVal {
+      return (al_eq(xa_air_v_op_tag(raw_op), al_sym("imm-i")) &&
+        (xa_air_v_op_arg1(raw_op) >= int64_t{0}) &&
+        (xa_air_v_op_arg1(raw_op) < int64_t{1152921504606846976LL}));
+    }
+  );
+}
+
+/// True when `rt_b_u64_*` binary op `lop` on raw operands `oa`, `ob` (with `[0, 2^60-1]` flags `fa`, `fb`) yields `[0, 2^60 - 1]`.
+[[nodiscard]] AlVal xa_word_u64_bin_fixsafe_p(auto lop, [[maybe_unused]] auto oa, auto ob, auto fa, auto fb) {
+  if (al_equal(lop, "l.and")) {
+    return al_or(fa, [&]() -> AlVal { return fb; });
+  } else if (al_equal(lop, "l.or") || al_equal(lop, "l.xor")) {
+    return al_and(fa, [&]() -> AlVal { return fb; });
+  } else if (al_equal(lop, "l.shr")) {
+    return al_or(
+      fa,
+      [&]() -> AlVal {
+        return (al_eq(xa_air_v_op_tag(ob), al_sym("imm-i")) &&
+          (al_mod(xa_air_v_op_arg1(ob), int64_t{64}) >= int64_t{4}));
+      }
+    );
   } else {
     return nullptr;
   }
@@ -6981,6 +7016,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Lower any inline `u64` builtin (`u64`, `u64->i64`, `u64+`..`u64>=`) directly to native AIR-L `i64` ops.
 [[nodiscard]] AlVal xa_word_u64_emit(auto cname, auto args, auto orig_args, auto kmap, auto valtbl, auto blocks, auto dst, auto st) {
   if (al_truthy(xa_word_u64_rt1_p(cname))) {
+    const auto fix_in_p = xa_word_u64_lookup_fix_p(al_nth(int64_t{1}, args), st);
     const auto ra = xa_word_u64_unbox_op(
       al_nth(int64_t{1}, args),
       al_nth(int64_t{1}, orig_args),
@@ -6999,7 +7035,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         return xa_air_h2l_emit_dst(dst, "val", "h.const", al_list(oa), nullptr, st1);
       } else {
         const auto vr = xa_word_u64_as_var(oa, st1);
-        return xa_word_u64_box_to(al_head(vr), dst, nullptr, nullptr, al_tail(vr));
+        return xa_word_u64_box_to(al_head(vr), dst, fix_in_p, nullptr, al_tail(vr));
       }
     } else if (al_equal(cname, "rt_b_u64_to_i64")) {
       if (al_eq(xa_air_v_op_tag(oa), al_sym("imm-i")) &&
@@ -7008,7 +7044,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         return xa_air_h2l_emit_dst(dst, "val", "h.const", al_list(oa), nullptr, st1);
       } else {
         const auto vr = xa_word_u64_as_var(oa, st1);
-        return xa_word_u64_box_to(al_head(vr), dst, nullptr, true, al_tail(vr));
+        return xa_word_u64_box_to(al_head(vr), dst, fix_in_p, true, al_tail(vr));
       }
     } else if (al_equal(cname, "rt_b_u64_not")) {
       const auto rr = xa_air_h2l_emit_fresh("i64", "l.not", al_list(oa), st1);
@@ -7040,6 +7076,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto blop = xa_word_u64_bin_lop(cname);
     const auto clop = xa_word_u64_cmp_lop(cname);
     if (!al_is_null(blop)) {
+      const auto fa0 = xa_word_u64_op_fix_p(al_nth(int64_t{1}, args), oa0, st);
+      const auto fb0 = xa_word_u64_op_fix_p(al_nth(int64_t{2}, args), ob0, st);
       const auto comm = xa_str_in(blop, "l.add", "l.mul", "l.umulh", "l.and", "l.or", "l.xor");
       const auto sw = al_and(
         comm,
@@ -7050,11 +7088,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       );
       const auto oa = al_if(al_truthy(sw), [&]() { return ob0; }, [&]() { return oa0; });
       const auto ob = al_if(al_truthy(sw), [&]() { return oa0; }, [&]() { return ob0; });
+      const auto fa = al_if(al_truthy(sw), [&]() { return fb0; }, [&]() { return fa0; });
+      const auto fb = al_if(al_truthy(sw), [&]() { return fa0; }, [&]() { return fb0; });
       const auto rr = xa_air_h2l_emit_fresh("i64", blop, al_list(oa, ob), st2);
       return xa_word_u64_box_to(
         al_head(rr),
         dst,
-        xa_word_u64_bin_fixsafe_p(blop, oa, ob),
+        xa_word_u64_bin_fixsafe_p(blop, oa, ob, fa, fb),
         nullptr,
         al_tail(rr)
       );

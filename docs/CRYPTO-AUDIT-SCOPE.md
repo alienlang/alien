@@ -37,7 +37,7 @@ This document is the self-contained scoping package for an **independent third-p
 Runtime evidence below comes from a baseline `VERIFY_CRYPTO_STRICT=1 make verify-crypto` run on x86-64 with Lean 4.36.0, OpenSSL 3.5.9 and `qemu-aarch64`. The current proof inventory is in [Section 4](#4-lean-4-proof-inventory-extraction-vs-reference-model).
 
 - **Lean 4.36.0 proof gate:**
-  - **Measured value:** `AlienPrelude.lean` (101) + **31** crypto files (**32** files / **1,440** public theorems total, including `NoiseExtractedProof.lean` with 28 Noise rev 34 proofs, `TlsSansIoExtractedProof.lean` with 32 TLS/QUIC sans-I/O proofs, `SlhDsaProofs.lean` with 20 FIPS 205 proofs, `P256ExtractedProof.lean` with 53 incl. SafeGCD `divsteps_26_invariants`, and `TlsQuicKeyScheduleExtractedProof.lean` with 33); 0 `sorry` / `axiom` / `opaque` / `native_decide` / `macro`, `-DwarningAsError=true`, all public theorems axiom-audited
+  - **Measured value:** `AlienPrelude.lean` (107) + **31** crypto files (**32** files / **1,446** public theorems total, including `NoiseExtractedProof.lean` with 28 Noise rev 34 proofs, `TlsSansIoExtractedProof.lean` with 32 TLS/QUIC sans-I/O proofs, `SlhDsaProofs.lean` with 20 FIPS 205 proofs, `P256ExtractedProof.lean` with 53 incl. SafeGCD `divsteps_26_invariants`, and `TlsQuicKeyScheduleExtractedProof.lean` with 33); 0 `sorry` / `axiom` / `opaque` / `native_decide` / `macro`, `-DwarningAsError=true`, all public theorems axiom-audited
   - **Source:** [Section 4](#4-lean-4-proof-inventory-extraction-vs-reference-model), [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln)
 - **Extraction drift checks:**
   - **Measured value:** `AlienPrelude` + all **11** bridges re-extracted on every gate run; **8/8** live drift checks; **7/7** negative checks (hand-edited Field25519, ML-DSA, P-256, ChaCha20/GHASH, TLS/QUIC key-schedule, TLS/QUIC sans-I/O, and Noise rev 34 bridges must be rejected)
@@ -409,10 +409,10 @@ The proof gate runs `./bench/verify/run_verify.aln --verify-acr-file <file>` on 
   - **Public theorems:** 20
   - **Kind:** Reference model
   - **What it covers:** FIPS 205 SLH-DSA parameter invariants, WOTS+ chain bounds, FORS tree height/index bounds, and hypertree address encoding (`0 sorry`, `0 axiom`)
-- **Total (`AlienPrelude.lean` + 31 crypto files = 32 files, 1,440 public theorems):**
-  - **Audit gate:** `AlienPrelude.lean` (101 theorems) + all 31 files in `bench/verify/crypto/` pass `run_verify.aln --verify-acr-file` (`0 sorry`, `0 axiom`, `0 opaque`, `0 native_decide`, `0 macro`, `-DwarningAsError=true`, 100% `#print axioms` audited)
+- **Total (`AlienPrelude.lean` + 31 crypto files = 32 files, 1,446 public theorems):**
+  - **Audit gate:** `AlienPrelude.lean` (107 theorems) + all 31 files in `bench/verify/crypto/` pass `run_verify.aln --verify-acr-file` (`0 sorry`, `0 axiom`, `0 opaque`, `0 native_decide`, `0 macro`, `-DwarningAsError=true`, 100% `#print axioms` audited)
 
-**Extraction-grounded total**: 645 public theorems (`101` shared `AlienPrelude` + `544` across 11 extraction-proof files) are stated over `alien-lean` output of shipped source; 795 public theorems across 9 files prove reference-model invariants (`1,440` public theorems total).
+**Extraction-grounded total**: 651 public theorems (`107` shared `AlienPrelude` + `544` across 11 extraction-proof files) are stated over `alien-lean` output of shipped source; 795 public theorems across 9 files prove reference-model invariants (`1,446` public theorems total).
 
 **NTT scaling and scope**: The shipped inverse transforms return `R * f mod q` after the forward transform, with `R = 2^32` for ML-DSA and `R = 2^16` for ML-KEM. One additional Montgomery reduction recovers `f mod q`. The proofs compose extracted scalar arithmetic over the portable coefficient schedules and bound the intermediate arithmetic. They do not extract the `i64-vec-ntt` builtin, vector mutation, offsets, or architecture-specific leaves.
 
@@ -461,7 +461,7 @@ mkdir -p /tmp/crypto-bench && ./bench/crypto/run.aln /tmp/crypto-bench 7 5
 ```
 
 Gate steps (implemented in [`tests/crypto/run_verify_crypto.aln`](../tests/crypto/run_verify_crypto.aln)):
-- (1) `bench/verify/AlienPrelude.lean` + all 31 required crypto Lean files verified in parallel via `sh/run-parallel` (32 files, 1,440 public theorems) + 7 hand-edit rejections + 8 extraction drift checks.
+- (1) `bench/verify/AlienPrelude.lean` + all 31 required crypto Lean files verified in parallel via `sh/run-parallel` (32 files, 1,446 public theorems) + 7 hand-edit rejections + 8 extraction drift checks.
 - (2) `tests/run_pkg_test.aln crypto` (17 standalone pure-module compiles, functional/Wycheproof/ACVP/P-256/SLH-DSA/SHA/BLAKE2b/SHA-1 suites) and `tests/run_pkg_test.aln cryptoproto` (4 pure-module compiles + 326 Noise/age/Argon2/Bech32 checks incl. all 6 Noise AESGCM OpenSSL-pinned suites + 8,000 hostile inputs across `-O1`/`-O2`/GC64K/AArch64).
 - (3) Hostile-input CVE red-team suite (`adversarial_cve_suite.aln`), bitsliced AES, CSPRNG/`SecretBuf`, HW AEAD v2 (`hw_aead_v2_driver.aln`), AArch64 SIMD parity (`a64_simd_crypto_test.aln`), ML-DSA X.509, live OpenSSL 3.5.9 `libssl` TLS 1.3 sans-I/O interop (`tls_sansio_openssl_test.aln`), multi-threaded `SecretSlot` + `--lib` regression (`secret_slot_mt_lib_test.aln`), WebAssembly crypto parity (`wasm32_crypto_test.aln`), user CT ergonomics (`user_ct_ergonomics_test.aln`), and `crypto_safe` static misuse rejection + GCM-SIV CT audit.
 - (4) `dudect` positive control; (5) 8 required OpenSSL / reference-oracle differential drivers (`diff_aes_gcm_any_iv_openssl.py`, `diff_gcm_siv_openssl.py`, `diff_hpke_xwing.py`, `diff_mldsa_openssl.py`, `diff_openssl_fuzz.py`, `diff_pqc_openssl.py`, `diff_slhdsa_openssl.py`, `diff_webauth_jwks_openssl.py`).

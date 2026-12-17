@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 200 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 202 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3396,17 +3396,20 @@ func xaWordU64ConstCanon(opnd any, valtbl any, blocks any, dkmap any) any {
 }
 
 // Record raw `i64` SSA vreg `rvar` in `u64-unbox-map` under `dst`: bare string for canonical `[0, 2^64 - 1]`
-// producers (`signed-p` = nil), or `(rvar . 'signed)` for signed `[-2^63, 2^63 - 1]` producers (`u64->i64`,
-// `bytes-i64-at`, `i64-vec-ref`). An unboxed consumer may skip only the domain checks guaranteed by its kind.
+// producers (`signed-p` = nil), `(rvar . 'fix)` for fixnum-safe `[0, 2^60 - 1]` producers (both canonical unsigned
+// and signed fixnum), or `(rvar . 'signed)` for signed `[-2^63, 2^63 - 1]` producers (`u64->i64`, `bytes-i64-at`,
+// `i64-vec-ref`). An unboxed consumer may skip only the domain checks guaranteed by its kind.
 func xaWordU64PutMap(dst any, rvar any, signedP any, st any) any {
-	return xaAirH2lStSetU64map(
-		st,
-		xaSbPut(
-			dst,
-			func() any { if alTruthy(signedP) { return alCons(rvar, alSym("signed")) }; return rvar }(),
-			xaAirH2lStU64map(st),
-		),
-	)
+	ent := func() any {
+		if alEq(signedP, alSym("fix")) {
+			return alCons(rvar, alSym("fix"))
+		} else if alTruthy(signedP) {
+			return alCons(rvar, alSym("signed"))
+		} else {
+			return rvar
+		}
+	}()
+	return xaAirH2lStSetU64map(st, xaSbPut(dst, ent, xaAirH2lStU64map(st)))
 }
 
 // Look up an already-live raw `i64` SSA vreg for `val` operand `x-op` in `u64-unbox-map` (any domain kind), else nil.
@@ -3431,6 +3434,8 @@ func xaWordU64LookupCanon(xOp any, st any) any {
 		e := xaSbGetVal(xaAirVOpArg1(xOp), xaAirH2lStU64map(st))
 		if stringp(e) {
 			return e
+		} else if (pairp(e) && alEq(alTail(e), alSym("fix"))) {
+			return alHead(e)
 		} else {
 			return nil
 		}
@@ -3448,6 +3453,16 @@ func xaWordU64LookupSigned(xOp any, st any) any {
 		} else {
 			return nil
 		}
+	} else {
+		return nil
+	}
+}
+
+// True when `x-op` is recorded in `u64-unbox-map` as provably inside fixnum-safe `[0, 2^60 - 1]`.
+func xaWordU64LookupFixP(xOp any, st any) any {
+	if alEq(xaAirVOpTag(xOp), alSym("var")) {
+		e := xaSbGetVal(xaAirVOpArg1(xOp), xaAirH2lStU64map(st))
+		return (pairp(e) && alEq(alTail(e), alSym("fix")))
 	} else {
 		return nil
 	}
@@ -5598,7 +5613,12 @@ func xaWordU64AsVar(opnd any, st any) any {
 // Record raw `i64` `rvar` in `u64map` under `dst` and skip boxing when `dst` is in `elide-u64`; else box to
 // fixnum (when `fix-safe-p` guarantees `< 2^60`), signed `rt_w1d_i64_to_val`, or unsigned `rt_w1d_u64_to_val`.
 func xaWordU64BoxTo(rvar any, dst any, fixSafeP any, signedP any, st any) any {
-	st1 := xaWordU64PutMap(dst, rvar, signedP, st)
+	st1 := xaWordU64PutMap(
+		dst,
+		rvar,
+		func() any { if alTruthy(fixSafeP) { return alSym("fix") }; return signedP }(),
+		st,
+	)
 	if alTruthy(xaSbHasP(dst, xaAirH2lStElideu64(st1))) {
 		return st1
 	} else if alTruthy(fixSafeP) {
@@ -5629,17 +5649,31 @@ func xaWordU64BoxTo(rvar any, dst any, fixSafeP any, signedP any, st any) any {
 	}
 }
 
-// True when `rt_b_u64_*` binary op `lop` on raw operands `oa`, `ob` provably yields a result in `[0, 2^60 - 1]`.
-func xaWordU64BinFixsafeP(lop any, oa any, ob any) any {
-	if (alEqual(lop, "l.and") && alEq(xaAirVOpTag(ob), alSym("imm-i"))) {
-		m := xaAirVOpArg1(ob)
-		return ((m >= 0) && (m < 1152921504606846976))
-	} else if (alEqual(lop, "l.and") && alEq(xaAirVOpTag(oa), alSym("imm-i"))) {
-		m := xaAirVOpArg1(oa)
-		return ((m >= 0) && (m < 1152921504606846976))
-	} else if (alEqual(lop, "l.shr") && alEq(xaAirVOpTag(ob), alSym("imm-i"))) {
-		k := alMod(xaAirVOpArg1(ob), 64)
-		return (k >= 4)
+// True when `x-op` is provably inside `[0, 2^60 - 1]`: either recorded as `'fix` in `u64-unbox-map` or an `imm-i` in `[0, 2^60 - 1]`.
+func xaWordU64OpFixP(origOp any, rawOp any, st any) any {
+	return alOr(
+		xaWordU64LookupFixP(origOp, st),
+		func() any {
+			return (alEq(xaAirVOpTag(rawOp), alSym("imm-i")) &&
+				(xaAirVOpArg1(rawOp) >= 0) &&
+				(xaAirVOpArg1(rawOp) < 1152921504606846976))
+		},
+	)
+}
+
+// True when `rt_b_u64_*` binary op `lop` on raw operands `oa`, `ob` (with `[0, 2^60-1]` flags `fa`, `fb`) yields `[0, 2^60 - 1]`.
+func xaWordU64BinFixsafeP(lop any, oa any, ob any, fa any, fb any) any {
+	if alEqual(lop, "l.and") {
+		return alOr(fa, func() any { return fb })
+	} else if (alEqual(lop, "l.or") || alEqual(lop, "l.xor")) {
+		return alAnd(fa, func() any { return fb })
+	} else if alEqual(lop, "l.shr") {
+		return alOr(
+			fa,
+			func() any {
+				return (alEq(xaAirVOpTag(ob), alSym("imm-i")) && (alMod(xaAirVOpArg1(ob), 64) >= 4))
+			},
+		)
 	} else {
 		return nil
 	}
@@ -5755,6 +5789,7 @@ func xaWordU64CallP(cname any, args any, dst any, valtbl any) any {
 // Lower any inline `u64` builtin (`u64`, `u64->i64`, `u64+`..`u64>=`) directly to native AIR-L `i64` ops.
 func xaWordU64Emit(cname any, args any, origArgs any, kmap any, valtbl any, blocks any, dst any, st any) any {
 	if alTruthy(xaWordU64Rt1P(cname)) {
+		fixInP := xaWordU64LookupFixP(nth(1, args), st)
 		ra := xaWordU64UnboxOp(nth(1, args), nth(1, origArgs), kmap, valtbl, blocks, st)
 		oa := alHead(ra)
 		st1 := alTail(ra)
@@ -5766,7 +5801,7 @@ func xaWordU64Emit(cname any, args any, origArgs any, kmap any, valtbl any, bloc
 				return xaAirH2lEmitDst(dst, "val", "h.const", []any{oa}, nil, st1)
 			} else {
 				vr := xaWordU64AsVar(oa, st1)
-				return xaWordU64BoxTo(alHead(vr), dst, nil, nil, alTail(vr))
+				return xaWordU64BoxTo(alHead(vr), dst, fixInP, nil, alTail(vr))
 			}
 		} else if alEqual(cname, "rt_b_u64_to_i64") {
 			if (alEq(xaAirVOpTag(oa), alSym("imm-i")) &&
@@ -5775,7 +5810,7 @@ func xaWordU64Emit(cname any, args any, origArgs any, kmap any, valtbl any, bloc
 				return xaAirH2lEmitDst(dst, "val", "h.const", []any{oa}, nil, st1)
 			} else {
 				vr := xaWordU64AsVar(oa, st1)
-				return xaWordU64BoxTo(alHead(vr), dst, nil, true, alTail(vr))
+				return xaWordU64BoxTo(alHead(vr), dst, fixInP, true, alTail(vr))
 			}
 		} else if alEqual(cname, "rt_b_u64_not") {
 			rr := xaAirH2lEmitFresh("i64", "l.not", []any{oa}, st1)
@@ -5793,6 +5828,8 @@ func xaWordU64Emit(cname any, args any, origArgs any, kmap any, valtbl any, bloc
 		blop := xaWordU64BinLop(cname)
 		clop := xaWordU64CmpLop(cname)
 		if (!(blop == nil)) {
+			fa0 := xaWordU64OpFixP(nth(1, args), oa0, st)
+			fb0 := xaWordU64OpFixP(nth(2, args), ob0, st)
 			comm := xaStrIn(blop, "l.add", "l.mul", "l.umulh", "l.and", "l.or", "l.xor")
 			sw := alAnd(
 				comm,
@@ -5802,8 +5839,10 @@ func xaWordU64Emit(cname any, args any, origArgs any, kmap any, valtbl any, bloc
 			)
 			oa := func() any { if alTruthy(sw) { return ob0 }; return oa0 }()
 			ob := func() any { if alTruthy(sw) { return oa0 }; return ob0 }()
+			fa := func() any { if alTruthy(sw) { return fb0 }; return fa0 }()
+			fb := func() any { if alTruthy(sw) { return fa0 }; return fb0 }()
 			rr := xaAirH2lEmitFresh("i64", blop, []any{oa, ob}, st2)
-			return xaWordU64BoxTo(alHead(rr), dst, xaWordU64BinFixsafeP(blop, oa, ob), nil, alTail(rr))
+			return xaWordU64BoxTo(alHead(rr), dst, xaWordU64BinFixsafeP(blop, oa, ob, fa, fb), nil, alTail(rr))
 		} else if (!(clop == nil)) {
 			cr := xaAirH2lEmitFresh("b1", clop, []any{oa0, ob0}, st2)
 			tv := xaAirH2lEmitFresh("val", "h.const", []any{[]any{alSym("imm-t")}}, alTail(cr))

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 223 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 220 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_r5_uc_blks/4, xa_air_r5ca_def_blks/4, xa_air_opt_r5_cast_addr_fn/1, xa_air_r5ua_param_alias_of/7, xa_air_r5ua_i32f_facts/3, xa_air_r5ua_scan_rpo/7, xa_air_r5ua_hoist_insts/3, xa_air_r5ua_prefix_end/3, xa_air_opt_r5_untag_affine_fn/1, xa_air_opt_r5_i32_range_fuse_fn/1, xa_air_opt_r5_stride_bce_fn/1, xa_air_r5ub_drop_idx/5, xa_air_opt_r5_unbox_bits_lh_fn/1, xa_air_opt_r5_unbox_affine_iv_fn/1, xa_air_opt_r5_sink_cold_use_fn/1, xa_air_opt_r6_vec_len_opt_fn_ex/2, xa_air_opt_r6_vec_len_opt_fn/1, xa_air_opt_r6_untag_shl_fn/1, xa_air_opt_r5_post_fn/1, xa_air_r6m_kind_fact/1, xa_air_r6_r3lp_add_mod8_hi/5, xa_air_r3lp_pvk_of/2, xa_air_r3lp_nn_edge/8, xa_air_r3lp_nn_add_ps/11, xa_air_r6_r3lp_l1_in_base_p/3, xa_air_r6_r3lp_collect_m8/4, xa_air_r6_r3lp_storex_off_ok/7, xa_air_r6_r3lp_sole_pred_ult/6, xa_air_r6_r3lp_add_const_param/11, xa_air_r6_r3lp_add_wg_ult/5, xa_air_r6_r3lp_add_const_ult/9, xa_air_r6_r3lp_add_key/2, xa_air_r6_r3lp_ult_min_len/3, xa_air_r7m_ref_fns/2, xa_air_r7m_ptw_wrappers/3, xa_air_r7m_dead_wrappers/4, xa_air_r6m_rounds_data/6, xa_air_opt_nonuser_trap_p/2, xa_air_opt_lv_int_mm_sel/4]).
 
@@ -4898,8 +4898,8 @@ xa_air_r5ai_eb_fix_ps(Ps, M) ->
     end.
 
 % local
-% -spec xa_air_r5ai_eb_scan_iv(list(), integer(), integer(), integer(), any(), any(), list(), any(), any(), any(), any()) -> any().
-xa_air_r5ai_eb_scan_iv(Iv, I, N, B, FpM, Fn, Blks, B0M, SubM, DropM, NeedM) ->
+% -spec xa_air_r5ai_eb_scan_iv(list(), integer(), integer(), integer(), any(), any(), any(), any(), any(), any()) -> any().
+xa_air_r5ai_eb_scan_iv(Iv, I, N, B, FpM, Frefs, B0M, SubM, DropM, NeedM) ->
     case (I >= N) of
         true -> [B0M, SubM, DropM, NeedM];
         false ->
@@ -4923,66 +4923,60 @@ xa_air_r5ai_eb_scan_iv(Iv, I, N, B, FpM, Fn, Blks, B0M, SubM, DropM, NeedM) ->
                             N,
                             B,
                             FpM,
-                            Fn,
-                            Blks,
+                            Frefs,
                             al_put(B0M, Pnm, D),
                             SubM,
                             DropM,
                             NeedM
                         );
-                        false -> case ((not (B0d =:= nil orelse B0d =:= [])) andalso
-                            al_truthy(xa_air_r2u_facts_clean_p(Fn, Blks, al_put(#{}, D, true)))) of
+                        false -> case ((not (B0d =:= nil orelse B0d =:= [])) andalso (not maps:is_key(D, Frefs))) of
                             true -> xa_air_r5ai_eb_scan_iv(
                                 Iv,
                                 al_wrap((I + 1)),
                                 N,
                                 B,
                                 FpM,
-                                Fn,
-                                Blks,
+                                Frefs,
                                 B0M,
                                 al_put(SubM, D, [var, B0d]),
                                 al_put(DropM, D, true),
                                 NeedM
                             );
-                            false -> case ((B0d =:= nil orelse B0d =:= []) andalso
-                                (B > 0) andalso
-                                al_truthy(xa_air_r2u_facts_clean_p(Fn, Blks, al_put(#{}, D, true)))) of
+                            false -> case ((B0d =:= nil orelse B0d =:= []) andalso (B > 0) andalso (not maps:is_key(D, Frefs))) of
                                 true -> xa_air_r5ai_eb_scan_iv(
                                     Iv,
                                     al_wrap((I + 1)),
                                     N,
                                     B,
                                     FpM,
-                                    Fn,
-                                    Blks,
+                                    Frefs,
                                     B0M,
                                     SubM,
                                     DropM,
                                     al_put(NeedM, Pnm, al_cons(D, maps:get(Pnm, NeedM, nil)))
                                 );
-                                false -> xa_air_r5ai_eb_scan_iv(Iv, al_wrap((I + 1)), N, B, FpM, Fn, Blks, B0M, SubM, DropM, NeedM)
+                                false -> xa_air_r5ai_eb_scan_iv(Iv, al_wrap((I + 1)), N, B, FpM, Frefs, B0M, SubM, DropM, NeedM)
                             end
                         end
                     end;
-                false -> xa_air_r5ai_eb_scan_iv(Iv, al_wrap((I + 1)), N, B, FpM, Fn, Blks, B0M, SubM, DropM, NeedM)
+                false -> xa_air_r5ai_eb_scan_iv(Iv, al_wrap((I + 1)), N, B, FpM, Frefs, B0M, SubM, DropM, NeedM)
             end
     end.
 
 % local
 % -spec xa_air_r5ai_eb_scan_blks(list(), integer(), integer(), any(), any(), any(), any(), any(), any()) -> any().
-xa_air_r5ai_eb_scan_blks(Blks, B, Nb, FpM, Fn, B0M, SubM, DropM, NeedM) ->
+xa_air_r5ai_eb_scan_blks(Blks, B, Nb, FpM, Frefs, B0M, SubM, DropM, NeedM) ->
     case (B >= Nb) of
         true -> [SubM, DropM, NeedM];
         false ->
             Iv = xa_air_blk_insts(al_at(Blks, B)),
-            R = xa_air_r5ai_eb_scan_iv(Iv, 0, al_len(Iv), B, FpM, Fn, Blks, B0M, SubM, DropM, NeedM),
+            R = xa_air_r5ai_eb_scan_iv(Iv, 0, al_len(Iv), B, FpM, Frefs, B0M, SubM, DropM, NeedM),
             xa_air_r5ai_eb_scan_blks(
                 Blks,
                 al_wrap((B + 1)),
                 Nb,
                 FpM,
-                Fn,
+                Frefs,
                 al_nth(0, R),
                 al_nth(1, R),
                 al_nth(2, R),
@@ -5028,129 +5022,7 @@ xa_air_r5ai_eb_add_need(Ks, NeedM, Vt, Tk, SubM, DropM, HIs) ->
             end
     end.
 
-%% Hoist any pure `(l.sar v 3)` in non-cold, non-handler blocks whose source `v` is already defined in `b0`,
-%% such as `_r2s_*` untags left behind after `xa-air-r5ai-hoist-eb-fn` hoists `(l.val.bits param)` to `b0`.
-% local
-% -spec xa_air_r5ai_eb_sar_iv(list(), integer(), integer(), any(), any(), any(), any(), any()) -> any().
-xa_air_r5ai_eb_sar_iv(Iv, I, N, B0Defs, SeenSar, SubM, DropM, HIs) ->
-    case (I >= N) of
-        true -> [SeenSar, SubM, DropM, HIs];
-        false ->
-            Ins = al_at(Iv, I),
-            Op = al_str(xa_air_inst_op(Ins)),
-            Ds = xa_air_inst_dsts(Ins),
-            As = xa_air_inst_args(Ins),
-            Ok = ((Op =:= "l.sar") andalso
-                (is_list(Ds) andalso Ds =/= []) andalso
-                al_null(al_cdr(Ds)) andalso
-                (al_str(xa_air_v_param_type(al_car(Ds))) =:= "i64") andalso
-                al_null(xa_air_inst_facts(Ins)) andalso
-                al_null(xa_air_inst_attrs(Ins)) andalso
-                (xa_list_len(As) =:= 2) andalso
-                (xa_air_v_op_tag(al_nth(0, As)) =:= var) andalso
-                (al_nth(1, As) =:= ['imm-i', 3]) andalso
-                maps:is_key(xa_air_v_op_arg1(al_nth(0, As)), B0Defs)),
-            case (not al_truthy(Ok)) of
-                true -> xa_air_r5ai_eb_sar_iv(Iv, al_wrap((I + 1)), N, B0Defs, SeenSar, SubM, DropM, HIs);
-                false ->
-                    Srcv = xa_air_v_op_arg1(al_nth(0, As)),
-                    Dn = xa_air_v_dst_name(al_car(Ds)),
-                    Prev = maps:get(Srcv, SeenSar, nil),
-                    case (not (Prev =:= nil orelse Prev =:= [])) of
-                        true ->
-                            xa_air_r5ai_eb_sar_iv(
-                                Iv,
-                                al_wrap((I + 1)),
-                                N,
-                                B0Defs,
-                                SeenSar,
-                                al_put(SubM, Dn, [var, Prev]),
-                                al_put(DropM, Dn, true),
-                                HIs
-                            );
-                        false ->
-                            xa_air_r5ai_eb_sar_iv(
-                                Iv,
-                                al_wrap((I + 1)),
-                                N,
-                                B0Defs,
-                                al_put(SeenSar, Srcv, Dn),
-                                SubM,
-                                al_put(DropM, Dn, true),
-                                al_cons(Ins, HIs)
-                            )
-                    end
-            end
-    end.
-
-%% Walk non-entry hot blocks `b..nb-1` (skipping `cold`, `pwf-cold`, and `handler`) collecting hoistable `(l.sar b0_var 3)`.
-% local
-% -spec xa_air_r5ai_eb_sar_blks(list(), integer(), integer(), any(), any(), any(), any(), any()) -> any().
-xa_air_r5ai_eb_sar_blks(Blks, B, Nb, B0Defs, SeenSar, SubM, DropM, HIs) ->
-    case (B >= Nb) of
-        true -> [SubM, DropM, lists:reverse(HIs)];
-        false ->
-            Blk = al_at(Blks, B),
-            At = xa_air_blk_attrs(Blk),
-            Skip = case xa_air_v_has_attr_p(At, "cold") of
-                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                _ ->
-                    case xa_air_v_has_attr_p(At, "pwf-cold") of
-                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                        _ ->
-                            xa_air_v_has_attr_p(At, "handler")
-                    end
-            end,
-            case al_truthy(Skip) of
-                true -> xa_air_r5ai_eb_sar_blks(Blks, al_wrap((B + 1)), Nb, B0Defs, SeenSar, SubM, DropM, HIs);
-                false ->
-                    Iv = xa_air_blk_insts(Blk),
-                    R = xa_air_r5ai_eb_sar_iv(Iv, 0, al_len(Iv), B0Defs, SeenSar, SubM, DropM, HIs),
-                    xa_air_r5ai_eb_sar_blks(
-                        Blks,
-                        al_wrap((B + 1)),
-                        Nb,
-                        B0Defs,
-                        al_nth(0, R),
-                        al_nth(1, R),
-                        al_nth(2, R),
-                        al_nth(3, R)
-                    )
-            end
-    end.
-
-%% Collect `b0` `i64` def names and any existing `(l.sar v 3)` already present in `b0`.
-% local
-% -spec xa_air_r5ai_eb_b0_info(list(), integer(), integer(), any(), any()) -> any().
-xa_air_r5ai_eb_b0_info(Iv, I, N, Defs, Sars) ->
-    case (I >= N) of
-        true -> al_cons(Defs, Sars);
-        false ->
-            Ins = al_at(Iv, I),
-            Ds = xa_air_inst_dsts(Ins),
-            As = xa_air_inst_args(Ins),
-            Dn = case ((is_list(Ds) andalso Ds =/= []) andalso
-                al_null(al_cdr(Ds)) andalso
-                (al_str(xa_air_v_param_type(al_car(Ds))) =:= "i64")) of
-                true -> xa_air_v_dst_name(al_car(Ds));
-                false -> nil
-            end,
-            D1 = case (Dn =:= nil orelse Dn =:= []) of
-                true -> Defs;
-                false -> al_put(Defs, Dn, true)
-            end,
-            S1 = case ((not (Dn =:= nil orelse Dn =:= [])) andalso
-                (al_str(xa_air_inst_op(Ins)) =:= "l.sar") andalso
-                (xa_list_len(As) =:= 2) andalso
-                (xa_air_v_op_tag(al_nth(0, As)) =:= var) andalso
-                (al_nth(1, As) =:= ['imm-i', 3])) of
-                true -> al_put(Sars, xa_air_v_op_arg1(al_nth(0, As)), Dn);
-                false -> Sars
-            end,
-            xa_air_r5ai_eb_b0_info(Iv, al_wrap((I + 1)), N, D1, S1)
-    end.
-
-%% Hoist repeated `(l.val.bits fix_param)` and entry-sourced `(l.sar v 3)` untags into entry block `b0`.
+%% Hoist repeated `(l.val.bits fix_param)` and `(fix)`-param `(l.sar v 3)` untags into entry block `b0`.
 % local
 xa_air_r5ai_hoist_eb_fn(Fn) ->
     Blks = xa_air_fn_blocks(Fn),
@@ -5174,7 +5046,8 @@ xa_air_r5ai_hoist_eb_fn(Fn) ->
             case (al_len(FpM) =:= 0) of
                 true -> Fn;
                 false ->
-                    Sc = xa_air_r5ai_eb_scan_blks(Blks, 0, Nb, FpM, Fn, #{}, #{}, #{}, #{}),
+                    Frefs = xa_air_uiv_fact_refs(Fn, Blks, 0, Nb, xa_air_dbp_mark_pfacts(xa_air_fn_params(Fn), #{})),
+                    Sc = xa_air_r5ai_eb_scan_blks(Blks, 0, Nb, FpM, Frefs, #{}, #{}, #{}, #{}),
                     Ad = xa_air_r5ai_eb_add_need(
                         maps:keys(al_nth(2, Sc)),
                         al_nth(2, Sc),
@@ -5221,8 +5094,8 @@ xa_air_r5ai_hoist_eb_fn(Fn) ->
                     Nb2 = al_len(Blks2),
                     B02 = al_at(Blks2, 0),
                     Iv02 = xa_air_blk_insts(B02),
-                    B0i = xa_air_r5ai_eb_b0_info(Iv02, 0, al_len(Iv02), #{}, #{}),
-                    Sr = xa_air_r5ai_eb_sar_blks(Blks2, 1, Nb2, al_car(B0i), al_cdr(B0i), #{}, #{}, nil),
+                    B0i = xa_air_r5ai_eb_b0_info(Iv02, 0, al_len(Iv02), FpM, #{}, #{}),
+                    Sr = xa_air_r5ai_eb_sar_blks(Blks2, 1, Nb2, al_car(B0i), al_cdr(B0i), #{}, #{}, #{}),
                     case ((al_len(al_nth(1, Sr)) =:= 0) orelse
                         (not al_truthy(xa_air_r2u_facts_clean_p(F1, Blks2, al_nth(0, Sr))))) of
                         true -> F1;
@@ -5230,11 +5103,12 @@ xa_air_r5ai_hoist_eb_fn(Fn) ->
                             B3 = xa_air_r6vl_rw_blks(Blks2, 0, Nb2, al_nth(0, Sr), al_nth(1, Sr), nil),
                             Nb03 = al_at(B3, 0),
                             Iv03 = xa_air_blk_insts(Nb03),
-                            Niv03 = case al_null(al_nth(2, Sr)) of
+                            Hm = al_nth(2, Sr),
+                            Niv03 = case (al_len(Hm) =:= 0) of
                                 true -> Iv03;
-                                false -> xa_air_list_to_vec(xa_append_fast(lists:reverse(xa_air_opt_gvn_prefix(Iv03, 0, al_len(Iv03), nil)), al_nth(2, Sr)))
+                                false -> xa_air_r5ai_eb_ins_sars(Iv03, 0, al_len(Iv03), Hm, nil)
                             end,
-                            B4 = case al_null(al_nth(2, Sr)) of
+                            B4 = case (al_len(Hm) =:= 0) of
                                 true -> B3;
                                 false ->
                                     xa_air_r2_apply_edits(

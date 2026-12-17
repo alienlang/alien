@@ -2791,9 +2791,33 @@ function xacPreludeThmP(tname) {
                                                                   : (
                                                                     al_equal(tname, "aF32VecLenTyped_scale")
                                                                       ? true
-                                                                      : al_or(
-                                                                        xacStrStartsWithP(tname, "__xal_inv_"),
-                                                                        () => al_or(xacPreludeT18AP(tname), () => al_or(xacPreludeT18BP(tname), () => xacPreludeT21cP(tname)))
+                                                                      : (
+                                                                        al_equal(tname, "aFxWrap_of_bounds")
+                                                                          ? true
+                                                                          : (
+                                                                            al_equal(tname, "aFxWrap_aFxAddInt")
+                                                                              ? true
+                                                                              : (
+                                                                                al_equal(tname, "aFxWrap_aFxSubInt")
+                                                                                  ? true
+                                                                                  : (
+                                                                                    al_equal(tname, "aFxWrap_aFxMulInt")
+                                                                                      ? true
+                                                                                      : (
+                                                                                        al_equal(tname, "aFxWrap_aFxDivInt")
+                                                                                          ? true
+                                                                                          : (
+                                                                                            al_equal(tname, "aFxMulInt_of_small")
+                                                                                              ? true
+                                                                                              : al_or(
+                                                                                                xacStrStartsWithP(tname, "__xal_inv_"),
+                                                                                                () => al_or(xacPreludeT18AP(tname), () => al_or(xacPreludeT18BP(tname), () => xacPreludeT21cP(tname)))
+                                                                                              )
+                                                                                          )
+                                                                                      )
+                                                                                  )
+                                                                              )
+                                                                          )
                                                                       )
                                                                   )
                                                               )

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 161 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 162 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -401,31 +401,71 @@ def xa_be_x64_peephole_sv_ex2(ir_list, fr, has_jtbl_p, has_fp_get_p, cmod_in, cm
         p4n = xa_be_x64_drop_noop_tmpsave(p4x, fr, safe_slot_min, has_fp_get_p)
         return xa_be_x64_dead_slot_stores(p4n, fr, safe_slot_min, has_fp_get_p)
 
-# Check whether any instruction in `ir` addresses `[rbp + disp]` with `disp < limit` (O(1) jump-table dispatch).
-def xa_be_x64_ins_rbp_below_p(ins, limit):
+# Track the lowest negative `[rbp + disp]` offset referenced by `ins` (starting from `cur <= limit0`),
+# returning `'bail` if `ins` computes an address below `limit0` (`lea`), has a non-numeric `rbp` disp, or uses `[rbp + idx]`.
+def xa_be_x64_ins_rbp_min_off(ins, cur, limit0):
     if (not pairp(ins)):
-        return None
+        return cur
     else:
         __xar_case_k = head(ins)
-        if al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 81) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 106) or al_equal(__xar_case_k, 111) or al_equal(__xar_case_k, 114) or al_equal(__xar_case_k, 121) or al_equal(__xar_case_k, 126) or al_equal(__xar_case_k, 127) or al_equal(__xar_case_k, 134) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 245) or al_equal(__xar_case_k, 261) or al_equal(__xar_case_k, 171):
-            return (al_equal(nth(2, ins), 5) and (numberp(nth(3, ins)) and al_bool((nth(3, ins) < limit))))
+        if al_equal(__xar_case_k, 14):
+            if al_equal(nth(2, ins), 5):
+                if (numberp(nth(3, ins)) and (nth(3, ins) >= limit0)):
+                    return cur
+                else:
+                    return sym("bail")
+            else:
+                return cur
+        elif al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 81) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 106) or al_equal(__xar_case_k, 111) or al_equal(__xar_case_k, 114) or al_equal(__xar_case_k, 121) or al_equal(__xar_case_k, 126) or al_equal(__xar_case_k, 127) or al_equal(__xar_case_k, 134) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 245) or al_equal(__xar_case_k, 261) or al_equal(__xar_case_k, 171):
+            if al_equal(nth(2, ins), 5):
+                d = nth(3, ins)
+                if (not numberp(d)):
+                    return sym("bail")
+                elif (d < cur):
+                    return d
+                else:
+                    return cur
+            else:
+                return cur
         elif al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 39) or al_equal(__xar_case_k, 72) or al_equal(__xar_case_k, 73) or al_equal(__xar_case_k, 74) or al_equal(__xar_case_k, 96) or al_equal(__xar_case_k, 98) or al_equal(__xar_case_k, 107) or al_equal(__xar_case_k, 115) or al_equal(__xar_case_k, 122) or al_equal(__xar_case_k, 128) or al_equal(__xar_case_k, 136) or al_equal(__xar_case_k, 142) or al_equal(__xar_case_k, 144) or al_equal(__xar_case_k, 151):
-            return (al_equal(nth(1, ins), 5) and (numberp(nth(2, ins)) and al_bool((nth(2, ins) < limit))))
+            if al_equal(nth(1, ins), 5):
+                d = nth(2, ins)
+                if (not numberp(d)):
+                    return sym("bail")
+                elif (d < cur):
+                    return d
+                else:
+                    return cur
+            else:
+                return cur
         elif al_equal(__xar_case_k, 148) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 187) or al_equal(__xar_case_k, 196) or al_equal(__xar_case_k, 197) or al_equal(__xar_case_k, 210) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 246) or al_equal(__xar_case_k, 247):
-            return (al_equal(nth(2, ins), 5) or al_equal(nth(3, ins), 5))
+            if (al_equal(nth(2, ins), 5) or al_equal(nth(3, ins), 5)):
+                return sym("bail")
+            else:
+                return cur
         elif al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45) or al_equal(__xar_case_k, 188) or al_equal(__xar_case_k, 190) or al_equal(__xar_case_k, 211) or al_equal(__xar_case_k, 248):
-            return (al_equal(nth(1, ins), 5) or al_equal(nth(2, ins), 5))
+            if (al_equal(nth(1, ins), 5) or al_equal(nth(2, ins), 5)):
+                return sym("bail")
+            else:
+                return cur
         else:
-            return None
+            return cur
 
-# Return true if any instruction in an x86-64 IR list accesses `[rbp + disp]` below `limit`.
-def xa_be_x64_ir_uses_rbp_below_p(ir, limit):
+# Check whether an x86-64 IR instruction accesses `[rbp + disp]` below `limit` (or computes dynamic/unknown `rbp` offsets).
+def xa_be_x64_ins_rbp_below_p(ins, limit):
+    r = xa_be_x64_ins_rbp_min_off(ins, limit, limit)
+    return (al_eq(r, sym("bail")) or al_bool((r < limit)))
+
+# Single-pass O(n) scan returning the lowest `[rbp + disp]` offset referenced in `ir` (capped at `cur`), or `'bail`.
+def xa_be_x64_ir_min_rbp_off(ir, cur, limit0):
     if (ir is None):
-        return None
-    elif al_truthy(xa_be_x64_ins_rbp_below_p(head(ir), limit)):
-        return True
+        return cur
     else:
-        return xa_be_x64_ir_uses_rbp_below_p(tail(ir), limit)
+        nx = xa_be_x64_ins_rbp_min_off(head(ir), cur, limit0)
+        if al_eq(nx, sym("bail")):
+            return sym("bail")
+        else:
+            return xa_be_x64_ir_min_rbp_off(tail(ir), nx, limit0)
 
 # Rewrite (or drop when 0) the prologue `sub rsp, old-sub` instruction before the first body block label.
 def xa_be_x64_patch_prologue_sub(xs, old_sub, new_sub, seen_pro, acc):
@@ -454,7 +494,8 @@ def xa_be_x64_patch_prologue_sub(xs, old_sub, new_sub, seen_pro, acc):
                 )
             ), cons(ins, acc))
 
-# Shrink a framed function's prologue `sub rsp` when scratch slots below `pos-after-prof` were never referenced.
+# Shrink a framed function's prologue `sub rsp` to the deepest referenced scratch slot (trims unused `tmp0..tmp3`
+# regions individually by 16/32/48/64 B in one O(n) pass when `alloca` and Tier-2 outgoing args are absent).
 def xa_be_x64_trim_frame(ir_list, fr):
     pos_prof = xa_be_x64_fr_pos_after_prof(fr)
     top_used = xa_be_x64_fr_top_used(fr)
@@ -466,14 +507,17 @@ def xa_be_x64_trim_frame(ir_list, fr):
         return ir_list
     else:
         old_raw_sub = xa_be_x64_fr_raw_sub(fr)
-        new_tot = xa_be_x64_align_up(pos_prof, 16)
-        new_raw_sub = al_wrap((new_tot - top_used))
-        if ((new_raw_sub >= 0) and
-            (new_raw_sub < old_raw_sub) and
-            (not al_truthy(xa_be_x64_ir_uses_rbp_below_p(ir_list, al_wrap((0 - pos_prof)))))):
-            return xa_be_x64_patch_prologue_sub(ir_list, old_raw_sub, new_raw_sub, None, None)
-        else:
+        limit0 = al_wrap((0 - pos_prof))
+        min_off = xa_be_x64_ir_min_rbp_off(ir_list, limit0, limit0)
+        if al_eq(min_off, sym("bail")):
             return ir_list
+        else:
+            new_tot = xa_be_x64_align_up(al_wrap((0 - min_off)), 16)
+            new_raw_sub = al_wrap((new_tot - top_used))
+            if ((new_raw_sub >= 0) and (new_raw_sub < old_raw_sub)):
+                return xa_be_x64_patch_prologue_sub(ir_list, old_raw_sub, new_raw_sub, None, None)
+            else:
+                return ir_list
 
 # Build `(list cs-pairs cs-off-m cs-mask)` from `saved-raw-offs` (`((reg-name . off) ...)`).
 def xa_be_x64_rcs_build_saved(raw_offs, pairs, off_m, mask):

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 200 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 202 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3061,17 +3061,12 @@ pub fn xa_word_u64_const_canon(opnd: Val, valtbl: Val, blocks: Val, dkmap: Val) 
 }
 
 /// Record raw `i64` SSA vreg `rvar` in `u64-unbox-map` under `dst`: bare string for canonical `[0, 2^64 - 1]`
-/// producers (`signed-p` = nil), or `(rvar . 'signed)` for signed `[-2^63, 2^63 - 1]` producers (`u64->i64`,
-/// `bytes-i64-at`, `i64-vec-ref`). An unboxed consumer may skip only the domain checks guaranteed by its kind.
+/// producers (`signed-p` = nil), `(rvar . 'fix)` for fixnum-safe `[0, 2^60 - 1]` producers (both canonical unsigned
+/// and signed fixnum), or `(rvar . 'signed)` for signed `[-2^63, 2^63 - 1]` producers (`u64->i64`, `bytes-i64-at`,
+/// `i64-vec-ref`). An unboxed consumer may skip only the domain checks guaranteed by its kind.
 pub fn xa_word_u64_put_map(dst: Val, rvar: Val, signed_p: Val, st: Val) -> Val {
-    xa_air_h2l_st_set_u64map(
-        st,
-        xa_sb_put(
-            dst,
-            (if al_truthy(&(signed_p)) { cons(rvar, sym("signed")) } else { rvar }),
-            xa_air_h2l_st_u64map(st)
-        )
-    )
+    let ent = (if al_eq(signed_p, sym("fix")) { cons(rvar, sym("fix")) } else { (if al_truthy(&(signed_p)) { cons(rvar, sym("signed")) } else { rvar }) });
+    xa_air_h2l_st_set_u64map(st, xa_sb_put(dst, ent, xa_air_h2l_st_u64map(st)))
 }
 
 /// Look up an already-live raw `i64` SSA vreg for `val` operand `x-op` in `u64-unbox-map` (any domain kind), else nil.
@@ -3096,6 +3091,8 @@ pub fn xa_word_u64_lookup_canon(x_op: Val, st: Val) -> Val {
         let e = xa_sb_get_val(xa_air_v_op_arg1(x_op), xa_air_h2l_st_u64map(st));
         if stringp(e) {
             e
+        } else if (pairp(e) && al_eq(tail(e), sym("fix"))) {
+            head(e)
         } else {
             None
         }
@@ -3113,6 +3110,16 @@ pub fn xa_word_u64_lookup_signed(x_op: Val, st: Val) -> Val {
         } else {
             None
         }
+    } else {
+        None
+    }
+}
+
+/// True when `x-op` is recorded in `u64-unbox-map` as provably inside fixnum-safe `[0, 2^60 - 1]`.
+pub fn xa_word_u64_lookup_fix_p(x_op: Val, st: Val) -> Val {
+    if al_eq(xa_air_v_op_tag(x_op), sym("var")) {
+        let e = xa_sb_get_val(xa_air_v_op_arg1(x_op), xa_air_h2l_st_u64map(st));
+        (pairp(e) && al_eq(tail(e), sym("fix")))
     } else {
         None
     }
@@ -4744,7 +4751,7 @@ pub fn xa_word_u64_as_var(opnd: Val, st: Val) -> Val {
 /// Record raw `i64` `rvar` in `u64map` under `dst` and skip boxing when `dst` is in `elide-u64`; else box to
 /// fixnum (when `fix-safe-p` guarantees `< 2^60`), signed `rt_w1d_i64_to_val`, or unsigned `rt_w1d_u64_to_val`.
 pub fn xa_word_u64_box_to(rvar: Val, dst: Val, fix_safe_p: Val, signed_p: Val, st: Val) -> Val {
-    let st1 = xa_word_u64_put_map(dst, rvar, signed_p, st);
+    let st1 = xa_word_u64_put_map(dst, rvar, (if al_truthy(&(fix_safe_p)) { sym("fix") } else { signed_p }), st);
     if al_truthy(&(xa_sb_has_p(dst, xa_air_h2l_st_elideu64(st1)))) {
         st1
     } else if al_truthy(&(fix_safe_p)) {
@@ -4770,17 +4777,29 @@ pub fn xa_word_u64_box_to(rvar: Val, dst: Val, fix_safe_p: Val, signed_p: Val, s
     }
 }
 
-/// True when `rt_b_u64_*` binary op `lop` on raw operands `oa`, `ob` provably yields a result in `[0, 2^60 - 1]`.
-pub fn xa_word_u64_bin_fixsafe_p(lop: Val, oa: Val, ob: Val) -> Val {
-    if ((lop == "l.and") && al_eq(xa_air_v_op_tag(ob), sym("imm-i"))) {
-        let m = xa_air_v_op_arg1(ob);
-        ((m >= 0) && (m < 1152921504606846976))
-    } else if ((lop == "l.and") && al_eq(xa_air_v_op_tag(oa), sym("imm-i"))) {
-        let m = xa_air_v_op_arg1(oa);
-        ((m >= 0) && (m < 1152921504606846976))
-    } else if ((lop == "l.shr") && al_eq(xa_air_v_op_tag(ob), sym("imm-i"))) {
-        let k = al_mod(xa_air_v_op_arg1(ob), 64);
-        (k >= 4)
+/// True when `x-op` is provably inside `[0, 2^60 - 1]`: either recorded as `'fix` in `u64-unbox-map` or an `imm-i` in `[0, 2^60 - 1]`.
+pub fn xa_word_u64_op_fix_p(orig_op: Val, raw_op: Val, st: Val) -> Val {
+    al_or(
+        xa_word_u64_lookup_fix_p(orig_op, st),
+        || (
+            al_eq(xa_air_v_op_tag(raw_op), sym("imm-i")) &&
+            ((xa_air_v_op_arg1(raw_op) >= 0) && (xa_air_v_op_arg1(raw_op) < 1152921504606846976))
+        )
+    )
+}
+
+/// True when `rt_b_u64_*` binary op `lop` on raw operands `oa`, `ob` (with `[0, 2^60-1]` flags `fa`, `fb`) yields `[0, 2^60 - 1]`.
+pub fn xa_word_u64_bin_fixsafe_p(lop: Val, oa: Val, ob: Val, fa: Val, fb: Val) -> Val {
+    if (lop == "l.and") {
+        (if al_truthy(&(fa)) { fa } else { fb })
+    } else if ((lop == "l.or") || (lop == "l.xor")) {
+        (if al_truthy(&(fa)) { fb } else { None })
+    } else if (lop == "l.shr") {
+        if al_truthy(&(fa)) {
+            fa
+        } else {
+            (al_eq(xa_air_v_op_tag(ob), sym("imm-i")) && (al_mod(xa_air_v_op_arg1(ob), 64) >= 4))
+        }
     } else {
         None
     }
@@ -4890,6 +4909,7 @@ pub fn xa_word_u64_call_p(cname: Val, args: Val, dst: Val, valtbl: Val) -> Val {
 /// Lower any inline `u64` builtin (`u64`, `u64->i64`, `u64+`..`u64>=`) directly to native AIR-L `i64` ops.
 pub fn xa_word_u64_emit(cname: Val, args: Val, orig_args: Val, kmap: Val, valtbl: Val, blocks: Val, dst: Val, st: Val) -> Val {
     if al_truthy(&(xa_word_u64_rt1_p(cname))) {
+        let fix_in_p = xa_word_u64_lookup_fix_p(nth(1, args), st);
         let ra = xa_word_u64_unbox_op(nth(1, args), nth(1, orig_args), kmap, valtbl, blocks, st);
         let oa = head(ra);
         let st1 = tail(ra);
@@ -4901,7 +4921,7 @@ pub fn xa_word_u64_emit(cname: Val, args: Val, orig_args: Val, kmap: Val, valtbl
                 xa_air_h2l_emit_dst(dst, "val", "h.const", vec![oa], None, st1)
             } else {
                 let vr = xa_word_u64_as_var(oa, st1);
-                xa_word_u64_box_to(head(vr), dst, None, None, tail(vr))
+                xa_word_u64_box_to(head(vr), dst, fix_in_p, None, tail(vr))
             }
         } else if (cname == "rt_b_u64_to_i64") {
             if (al_eq(xa_air_v_op_tag(oa), sym("imm-i")) &&
@@ -4910,7 +4930,7 @@ pub fn xa_word_u64_emit(cname: Val, args: Val, orig_args: Val, kmap: Val, valtbl
                 xa_air_h2l_emit_dst(dst, "val", "h.const", vec![oa], None, st1)
             } else {
                 let vr = xa_word_u64_as_var(oa, st1);
-                xa_word_u64_box_to(head(vr), dst, None, true, tail(vr))
+                xa_word_u64_box_to(head(vr), dst, fix_in_p, true, tail(vr))
             }
         } else if (cname == "rt_b_u64_not") {
             let rr = xa_air_h2l_emit_fresh("i64", "l.not", vec![oa], st1);
@@ -4928,6 +4948,8 @@ pub fn xa_word_u64_emit(cname: Val, args: Val, orig_args: Val, kmap: Val, valtbl
         let blop = xa_word_u64_bin_lop(cname);
         let clop = xa_word_u64_cmp_lop(cname);
         if (!blop.is_none()) {
+            let fa0 = xa_word_u64_op_fix_p(nth(1, args), oa0, st);
+            let fb0 = xa_word_u64_op_fix_p(nth(2, args), ob0, st);
             let comm = xa_str_in(blop, "l.add", "l.mul", "l.umulh", "l.and", "l.or", "l.xor");
             let sw = if al_truthy(&(comm)) {
                 (al_eq(xa_air_v_op_tag(oa0), sym("imm-i")) && (!(al_eq(xa_air_v_op_tag(ob0), sym("imm-i")))))
@@ -4936,8 +4958,10 @@ pub fn xa_word_u64_emit(cname: Val, args: Val, orig_args: Val, kmap: Val, valtbl
             };
             let oa = (if al_truthy(&(sw)) { ob0 } else { oa0 });
             let ob = (if al_truthy(&(sw)) { oa0 } else { ob0 });
+            let fa = (if al_truthy(&(sw)) { fb0 } else { fa0 });
+            let fb = (if al_truthy(&(sw)) { fa0 } else { fb0 });
             let rr = xa_air_h2l_emit_fresh("i64", blop, vec![oa, ob], st2);
-            xa_word_u64_box_to(head(rr), dst, xa_word_u64_bin_fixsafe_p(blop, oa, ob), None, tail(rr))
+            xa_word_u64_box_to(head(rr), dst, xa_word_u64_bin_fixsafe_p(blop, oa, ob, fa, fb), None, tail(rr))
         } else if (!clop.is_none()) {
             let cr = xa_air_h2l_emit_fresh("b1", clop, vec![oa0, ob0], st2);
             let tv = xa_air_h2l_emit_fresh("val", "h.const", vec![vec![sym("imm-t")]], tail(cr));

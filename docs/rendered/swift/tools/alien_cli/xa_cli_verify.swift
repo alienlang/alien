@@ -2140,6 +2140,12 @@ func xacPreludeThmP(_ tname: String) -> Bool {
         tname == "aU8VecLenTyped_set" ||
         tname == "aF32VecLenTyped_set" ||
         tname == "aF32VecLenTyped_scale" ||
+        tname == "aFxWrap_of_bounds" ||
+        tname == "aFxWrap_aFxAddInt" ||
+        tname == "aFxWrap_aFxSubInt" ||
+        tname == "aFxWrap_aFxMulInt" ||
+        tname == "aFxWrap_aFxDivInt" ||
+        tname == "aFxMulInt_of_small" ||
         xacStrStartsWithP(tname, "__xal_inv_") ||
         xacPreludeT18AP(tname) ||
         xacPreludeT18BP(tname) ||

@@ -44,7 +44,7 @@ build/alien-ir-verify --file examples/crypto_ct_verified.aln --ct-check insecure
 
 ## 3. Zero-Drift Lean 4.36.0 Extraction Proofs
 
-Across [`bench/verify/crypto/`](../bench/verify/crypto/), `AlienPrelude.lean` + **31** crypto Lean 4.36.0 files (**32** files / **1,440** public theorems total) prove **0 sorry**, **0 axiom**, **0 opaque**, **0 native_decide**, **0 macro**, `-DwarningAsError=true`, and 100% `#print axioms` auditing (`Init`/`Std` only, zero Mathlib):
+Across [`bench/verify/crypto/`](../bench/verify/crypto/), `AlienPrelude.lean` + **31** crypto Lean 4.36.0 files (**32** files / **1,446** public theorems total) prove **0 sorry**, **0 axiom**, **0 opaque**, **0 native_decide**, **0 macro**, `-DwarningAsError=true`, and 100% `#print axioms` auditing (`Init`/`Std` only, zero Mathlib):
 
 - **11 directly extracted bridge modules (`alien-lean`):** `Field25519` (72 theorems), `Scalar25519` (23), `MlKemNtt` (57), `MlDsaNtt` (87), `P256` (53 incl. SafeGCD `divsteps_26_invariants`), `AesCt` (67), `Poly1305` (37), `ChaChaGhash` (55), `TlsQuicKeySchedule` (33), `TlsSansIo` (32: RFC 8446 HRR/mTLS/record/suite guards + QUIC RFC 9001 `bswap32` involution/injectivity), and `Noise` (28: Noise rev 34 64-bit `inc_nonce_pair` monotonicity/exhaustion, `bswap32` involution and 64-bit AESGCM word-pair injectivity, XX/IK/NK wire overheads).
 - **Zero silent drift:** `make verify-crypto-lean` runs all 32 proof files in parallel (`sh/run-parallel`), runs **8/8** live extraction drift checks (`check-*-extraction.aln --check`), and runs **7/7** negative tamper checks confirming that hand-editing a single literal in an extracted Lean bridge fails the gate.
@@ -86,7 +86,7 @@ build/alien-run --lib-dir lib tests/crypto/crypto_footgun_audit.aln --caps
 ```bash
 # Run all 8 verification steps (0 skips allowed in strict mode):
 VERIFY_CRYPTO_STRICT=1 VERIFY_JOBS=16 make verify-crypto
-# Verifies 32 Lean 4.36.0 files / 1,440 public theorems, 8 OpenSSL diff drivers, 2,548 CT-taint + 174 CT-leaf checks,
+# Verifies 32 Lean 4.36.0 files / 1,446 public theorems, 8 OpenSSL diff drivers, 2,548 CT-taint + 174 CT-leaf checks,
 # 7/7 live OpenSSL 3.5.9 libssl interop cases, Wasm32 parity, and 34 pure --caps none modules.
 ```
 

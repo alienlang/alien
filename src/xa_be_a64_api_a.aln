@@ -6,40 +6,59 @@
 ;;; 8. Public Compilation API (compile-fn & compile-mod)
 ;;; ============================================================================
 
-;; Check whether an AArch64 IR instruction accesses frame-pointer (`x29`) offsets below `limit` (or computes dynamic `x29` offsets).
-(def xa-be-a64-ins-fp-below-p (ins limit)
+;; Track the lowest negative `[x29, #off]` offset referenced by `ins` (starting from `cur <= limit0`),
+;; returning `'bail` if `ins` computes an address below `limit0` (`sub-i`/`sub-i12`), has a non-numeric `x29` disp,
+;; or uses dynamic/extended `x29` offsets.
+(def xa-be-a64-ins-fp-min-off (ins cur limit0)
   (if (not (pairp ins))
-    nil
+    cur
     (let ((op (car ins)))
       (cond
         ((or (eq op 'ldur-x) (eq op 'stur-x) (eq op 'ldur-w) (eq op 'stur-w) (eq op 'ldursw-x)
              (eq op 'ldur-h) (eq op 'stur-h) (eq op 'ldursh-x) (eq op 'ldur-b) (eq op 'stur-b)
              (eq op 'ldursb-x) (eq op 'ldur-d) (eq op 'stur-d) (eq op 'ldur-s) (eq op 'stur-s)
              (eq op 'ldur-q) (eq op 'stur-q))
-         (and (equal (nth 2 ins) 29) (xa-be-a64-chk-fx-p (nth 3 ins)) (fx< (nth 3 ins) limit)))
+         (if (equal (nth 2 ins) 29)
+           (let ((d (nth 3 ins)))
+             (cond ((not (xa-be-a64-chk-fx-p d)) 'bail) ((fx< d cur) d) (t cur)))
+           cur))
         ((or (eq op 'stp-off) (eq op 'ldp-off) (eq op 'stp-d-off) (eq op 'ldp-d-off))
-         (and (equal (nth 3 ins) 29) (xa-be-a64-chk-fx-p (nth 4 ins)) (fx< (fx* (nth 4 ins) 8) limit)))
+         (if (equal (nth 3 ins) 29)
+           (let ((d (nth 4 ins)))
+             (cond ((not (xa-be-a64-chk-fx-p d)) 'bail) ((fx< (fx* d 8) cur) (fx* d 8)) (t cur)))
+           cur))
         ((or (eq op 'stp-q-off) (eq op 'ldp-q-off))
-         (and (equal (nth 3 ins) 29) (xa-be-a64-chk-fx-p (nth 4 ins)) (fx< (fx* (nth 4 ins) 16) limit)))
-        ((eq op 'sub-i)
-         (and (equal (nth 2 ins) 29) (xa-be-a64-chk-fx-p (nth 3 ins)) (fx< (fx- 0 (nth 3 ins)) limit)))
-        ((eq op 'sub-i12)
-         (equal (nth 2 ins) 29))
-        ((or (eq op 'sub-r) (eq op 'add-r)
+         (if (equal (nth 3 ins) 29)
+           (let ((d (nth 4 ins)))
+             (cond ((not (xa-be-a64-chk-fx-p d)) 'bail) ((fx< (fx* d 16) cur) (fx* d 16)) (t cur)))
+           cur))
+        ((or (eq op 'sub-i) (eq op 'subs-i))
+         (if (equal (nth 2 ins) 29)
+           (if (and (xa-be-a64-chk-fx-p (nth 3 ins)) (fx>= (fx- 0 (nth 3 ins)) limit0)) cur 'bail)
+           cur))
+        ((or (eq op 'sub-i12) (eq op 'subs-i12))
+         (if (equal (nth 2 ins) 29) 'bail cur))
+        ((or (eq op 'sub-r) (eq op 'add-r) (eq op 'adds-r) (eq op 'subs-r)
+             (eq op 'add-ext) (eq op 'sub-ext)
              (eq op 'add-r-lsl) (eq op 'add-r-lsr) (eq op 'add-r-asr)
              (eq op 'sub-r-lsl) (eq op 'sub-r-lsr) (eq op 'sub-r-asr)
              (eq op 'ldr-rx) (eq op 'ldr-rw) (eq op 'ldrsw-rx) (eq op 'ldr-rh) (eq op 'ldrsh-rx) (eq op 'ldr-rb) (eq op 'ldrsb-rx)
              (eq op 'str-rx) (eq op 'str-rw) (eq op 'str-rh) (eq op 'str-rb)
              (eq op 'ldr-rd) (eq op 'ldr-rs) (eq op 'ldr-rq) (eq op 'str-rd) (eq op 'str-rs) (eq op 'str-rq))
-         (or (equal (nth 2 ins) 29) (equal (nth 3 ins) 29)))
-        (t nil)))))
+         (if (or (equal (nth 2 ins) 29) (equal (nth 3 ins) 29)) 'bail cur))
+        (t cur)))))
 
-;; Return true if any instruction in an AArch64 IR list accesses frame-pointer (`x29`) offsets below `limit`.
-(def xa-be-a64-ir-uses-fp-below-p (ir limit)
-  (cond
-    ((null ir) nil)
-    ((xa-be-a64-ins-fp-below-p (car ir) limit) t)
-    (t (xa-be-a64-ir-uses-fp-below-p (cdr ir) limit))))
+;; Check whether an AArch64 IR instruction accesses frame-pointer (`x29`) offsets below `limit` (or computes dynamic/unknown `x29` offsets).
+(def xa-be-a64-ins-fp-below-p (ins limit)
+  (let ((r (xa-be-a64-ins-fp-min-off ins limit limit)))
+    (or (eq r 'bail) (fx< r limit))))
+
+;; Single-pass O(n) scan returning the lowest `[x29, #off]` offset referenced in `ir` (capped at `cur`), or `'bail`.
+(def xa-be-a64-ir-min-fp-off (ir cur limit0)
+  (if (null ir)
+    cur
+    (let ((nx (xa-be-a64-ins-fp-min-off (car ir) cur limit0)))
+      (if (eq nx 'bail) 'bail (xa-be-a64-ir-min-fp-off (cdr ir) nx limit0)))))
 
 ;; Rewrite (or drop when 0) the prologue `sub sp, sp, old-tot` instruction before the first body block label.
 (def xa-be-a64-patch-prologue-sub-sp (xs old-tot new-tot seen-fp acc)
@@ -59,7 +78,8 @@
            (or seen-fp (and (eq op 'mov-rr) (equal (nth 1 ins) 29) (equal (nth 2 ins) 31)))
            (cons ins acc)))))))
 
-;; Shrink a framed function's prologue `sub sp` when scratch slots below `pos-after-prof` were never referenced.
+;; Shrink a framed function's prologue `sub sp` to the deepest referenced scratch slot (trims unused `tmp0..tmp3`
+;; regions individually by 16/32/48/64 B in one O(n) pass when `alloca` and Tier-2 outgoing args are absent).
 (def xa-be-a64-trim-frame (ir-list fr)
   (let ((pos-prof (xa-be-a64-fr-pos-after-prof fr))
         (old-tot (xa-be-a64-fr-tot-below fr)))
@@ -67,12 +87,14 @@
             (fx< (xa-be-a64-fr-alloca-base fr) 0) (fx> (xa-be-a64-fr-tier2-out-bytes fr) 0)
             (null pos-prof) (fx> old-tot 4095))
       ir-list
-      (let ((new-tot (xa-be-a64-align-up pos-prof 16)))
-        (if (and (fx>= new-tot 16)
-                 (fx< new-tot old-tot)
-                 (not (xa-be-a64-ir-uses-fp-below-p ir-list (fx- 0 pos-prof))))
-          (xa-be-a64-patch-prologue-sub-sp ir-list old-tot new-tot nil nil)
-          ir-list)))))
+      (let* ((limit0 (fx- 0 pos-prof))
+             (min-off (xa-be-a64-ir-min-fp-off ir-list limit0 limit0)))
+        (if (eq min-off 'bail)
+          ir-list
+          (let ((new-tot (xa-be-a64-align-up (fx- 0 min-off) 16)))
+            (if (and (fx>= new-tot 16) (fx< new-tot old-tot))
+              (xa-be-a64-patch-prologue-sub-sp ir-list old-tot new-tot nil nil)
+              ir-list)))))))
 
 ;; Merge a callee's 8-bit GPR argument mask into `call-use-m` via bitwise OR.
 (def xa-be-a64-call-use-put (cm lbl mask)
