@@ -1840,11 +1840,29 @@
        "verifyNonCustomIdentical(bS, bU);\n"
        "const names = readNames(bU), reach = walkReachable(bS);\n"
        "const reachNames = new Set(); for (const fi of reach) { const nm = names.get(fi); if (nm) reachNames.add(nm); }\n"
+       "function checkStoredEof(bW) {\n"
+       "  const ex = new WebAssembly.Instance(new WebAssembly.Module(bW), {}).exports; ex.alien_lib_init();\n"
+       "  const ip = Number(ex.alien_wasm_alloc(128)) >>> 0, lp = Number(ex.alien_wasm_alloc(56)) >>> 0;\n"
+       "  const op = Number(ex.alien_wasm_alloc(128)) >>> 0, mp = Number(ex.alien_wasm_alloc(24)) >>> 0, ep = Number(ex.alien_wasm_alloc(128)) >>> 0;\n"
+       "  const dv = new DataView(ex.memory.buffer, lp, 56);\n"
+       "  [4096n, 4096n, 8388608n, 33554432n, 2048n, 8388608n, (8388608n << 32n) | 1n].forEach((v, i) => dv.setBigUint64(i * 8, v, true));\n"
+       "  const run = (hx, rcWant, msgWant) => {\n"
+       "    const p = Buffer.from(hx, 'hex'); new Uint8Array(ex.memory.buffer, ip, p.length).set(p);\n"
+       "    const rc = ex.amm_wasm_decode(ip, BigInt(p.length), lp, op, 128n, mp);\n"
+       "    const el = Number(ex.amm_wasm_last_error_copy(ep, 128n));\n"
+       "    const msg = Buffer.from(ex.memory.buffer, ep, el).toString('utf8');\n"
+       "    if (rc !== rcWant || msg !== msgWant) throw new Error('stored-eof mismatch: rc=' + rc + ' msg=' + msg);\n"
+       "  };\n"
+       "  run('89504e470d0a1a0a0000000d49484452000000010000000108000000003a7e9b5500000007494441547801010300fcffe75351af0000000049454e44ae426082', -4n, 'png: deflate: unexpected end of stream');\n"
+       "  run('89504e470d0a1a0a0000000d49484452000000010000000108000000003a7e9b550000000a494441547801010300fcff0000007ca7aff30000000049454e44ae426082', -3n, 'png: deflate: output exceeds limit');\n"
+       "}\n"
        "if (mode === 'forbid') {\n"
        "  for (const t of targets) { if (reachNames.has(t)) { console.error('FORBIDDEN_REACHABLE: ' + t); process.exit(1); } }\n"
+       "  if (targets.length > 1) checkStoredEof(bS);\n"
        "  console.log('REACH_FORBID_OK reachable=' + reach.size + ' checked=' + targets.length);\n"
        "} else if (mode === 'require') {\n"
        "  for (const t of targets) { if (!reachNames.has(t)) { console.error('REQUIRED_MISSING: ' + t); process.exit(1); } }\n"
+       "  checkStoredEof(bS);\n"
        "  console.log('REACH_REQUIRE_OK reachable=' + reach.size + ' checked=' + targets.length);\n"
        "} else { console.error('bad mode ' + mode); process.exit(2); }\n"))
 
@@ -1866,30 +1884,19 @@
                    (t ""))))
     (if (fx= (len eng) 0)
       (progn (print "[SKIP] wasm32 reachability audit: no node/bun runtime found") 0)
-      (let* ((js (sh/path-join tmp "wasm_reach_audit.js"))
-             (_ (write-file js (wasm-reach-audit-js-src)))
-             (dec-s (sh/path-join dist "alien_media_decode.wasm"))
-             (full-s (sh/path-join dist "alien_media_full.wasm"))
-             (dec-u (sh/path-join tmp "alien_media_decode_unstripped.wasm"))
-             (full-u (sh/path-join tmp "alien_media_full_unstripped.wasm"))
-             (neg-src (sh/path-join tmp "neg1_enc_leak.aln"))
-             (neg-s (sh/path-join tmp "neg1_enc_leak.wasm"))
-             (neg-u (sh/path-join tmp "neg1_enc_leak_unstripped.wasm"))
+      (let* ((js (sh/path-join tmp "wasm_reach_audit.js")) (_ (write-file js (wasm-reach-audit-js-src)))
+             (dec-s (sh/path-join dist "alien_media_decode.wasm")) (full-s (sh/path-join dist "alien_media_full.wasm"))
+             (dec-u (sh/path-join tmp "alien_media_decode_unstripped.wasm")) (full-u (sh/path-join tmp "alien_media_full_unstripped.wasm"))
+             (neg-src (sh/path-join tmp "neg1_enc_leak.aln")) (neg-s (sh/path-join tmp "neg1_enc_leak.wasm")) (neg-u (sh/path-join tmp "neg1_enc_leak_unstripped.wasm"))
              (_ (write-file neg-src
                   (cat "(import result :as res)\n(import image :as img)\n(import jpeg_enc :as je)\n"
                        "(def leak-call () -> i64\n"
-                       "  (match (img/image-make 8 8 3 8 (u8-vec-make 192 128))\n"
-                       "    ((res/Err _) -1)\n"
-                       "    ((res/Ok im) (match (je/jpeg-encode-opts im (je/jpeg-enc-opts 75 'y420 nil 0 65536))\n"
-                       "                   ((res/Err _) -2) ((res/Ok s) (len s))))))\n"
+                       "  (match (img/image-make 8 8 3 8 (u8-vec-make 192 128)) ((res/Err _) -1)\n"
+                       "    ((res/Ok im) (match (je/jpeg-encode-opts im (je/jpeg-enc-opts 75 'y420 nil 0 65536)) ((res/Err _) -2) ((res/Ok s) (len s))))))\n"
                        "(export-c \"leak_call\" leak-call () -> i64)\n")))
-             (b1 (build-sdk-wasm-opt alien "lib/media_ffi_decode_wasm.aln" dec-u nil))
-             (b2 (build-sdk-wasm-opt alien "lib/media_ffi_full_wasm.aln" full-u nil))
-             (b3 (build-sdk-wasm-opt alien neg-src neg-s t))
-             (b4 (build-sdk-wasm-opt alien neg-src neg-u nil))
-             (targets (list "rt_r5_fdct8x8_hw" "rt_w1r5_fdct8x8" "jpeg_enc/jpeg-encode-opts"
-                            "media_tile/media-decode-region" "media_meta/media-extract-meta"
-                            "webp_vp8_tile/vp8-decode-yuv-prefix")))
+             (b1 (build-sdk-wasm-opt alien "lib/media_ffi_decode_wasm.aln" dec-u nil)) (b2 (build-sdk-wasm-opt alien "lib/media_ffi_full_wasm.aln" full-u nil))
+             (b3 (build-sdk-wasm-opt alien neg-src neg-s t)) (b4 (build-sdk-wasm-opt alien neg-src neg-u nil))
+             (targets (list "rt_r5_fdct8x8_hw" "rt_w1r5_fdct8x8" "jpeg_enc/jpeg-encode-opts" "media_tile/media-decode-region" "media_meta/media-extract-meta" "webp_vp8_tile/vp8-decode-yuv-prefix")))
         (if (or (not (= b1 0)) (not (= b2 0)) (not (= b3 0)) (not (= b4 0)))
           (progn (print "[FAIL] wasm32 reachability audit: unstripped/neg1 build failed") 1)
           (let* ((r-dec (sh/exec-cmd (append (list eng js "forbid" dec-s dec-u) targets) ""))
@@ -1897,27 +1904,20 @@
                  (r-neg1 (sh/exec-cmd (list eng js "forbid" neg-s neg-u "jpeg_enc/jpeg-encode-opts") ""))
                  (r-neg2 (sh/exec-cmd (list eng js "mutate-export-test" dec-s dec-u) "")))
             (cond
-              ((not (= (at r-dec 0) 0))
-               (progn (print (cat "[FAIL] wasm32 reachability audit (decode forbid): " (s/trim (cat (at r-dec 2) (at r-dec 1))))) 1))
-              ((not (= (at r-full 0) 0))
-               (progn (print (cat "[FAIL] wasm32 reachability audit (full require): " (s/trim (cat (at r-full 2) (at r-full 1))))) 1))
+              ((not (= (at r-dec 0) 0)) (progn (print (cat "[FAIL] wasm32 reachability audit (decode forbid): " (s/trim (cat (at r-dec 2) (at r-dec 1))))) 1))
+              ((not (= (at r-full 0) 0)) (progn (print (cat "[FAIL] wasm32 reachability audit (full require): " (s/trim (cat (at r-full 2) (at r-full 1))))) 1))
               ((or (= (at r-neg1 0) 0) (not (s/contains (at r-neg1 2) "FORBIDDEN_REACHABLE: jpeg_enc/jpeg-encode-opts")))
                (progn (print (cat "[FAIL] wasm32 reachability audit (neg1 leak did not fail closed): " (s/trim (cat (at r-neg1 2) (at r-neg1 1))))) 1))
-              ((not (= (at r-neg2 0) 0))
-               (progn (print (cat "[FAIL] wasm32 reachability audit (neg2 export mutation): " (s/trim (cat (at r-neg2 2) (at r-neg2 1))))) 1))
-              (t (progn (print "[PASS] wasm32 §6.2 emitted-Wasm non-custom-section identity + reachability audit (decode forbid 6 + full require 6 + 2 neg self-tests)") 0)))))))))
+              ((not (= (at r-neg2 0) 0)) (progn (print (cat "[FAIL] wasm32 reachability audit (neg2 export mutation): " (s/trim (cat (at r-neg2 2) (at r-neg2 1))))) 1))
+              (t (progn (print "[PASS] wasm32 §6.2 emitted-Wasm non-custom-section identity + reachability + stored-eof ABI audit") 0)))))))))
 
 ;; Builds Studio v2 via build_studio.aln (8192-page heap) into tmp and runs examples/media/studio/e2e_test.mjs.
 (def- run-studio-e2e-check ((alien str) (tmp str) (node-st (pair str str)) (bun-st (pair str str))) -> i64 (!io !fs !fs-ro !exec)
-  (let ((eng (cond ((equal (car node-st) "ok") (cdr node-st))
-                   ((equal (car bun-st) "ok") (cdr bun-st))
-                   (t ""))))
+  (let ((eng (cond ((equal (car node-st) "ok") (cdr node-st)) ((equal (car bun-st) "ok") (cdr bun-st)) (t ""))))
     (if (fx= (len eng) 0)
       (progn (print "[SKIP] studio e2e_test.mjs: no node/bun runtime found") 0)
-      (let* ((sdist (sh/path-join tmp "studio_e2e_dist"))
-             (_ (sh/mkdir-p sdist))
-             (sb (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib"
-                                    "examples/media/studio/build_studio.aln" sdist alien) "")))
+      (let* ((sdist (sh/path-join tmp "studio_e2e_dist")) (_ (sh/mkdir-p sdist))
+             (sb (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "examples/media/studio/build_studio.aln" sdist alien) "")))
         (if (not (= (at sb 0) 0))
           (progn (print (cat "[FAIL] studio build_studio.aln: " (s/trim (cat (at sb 2) (at sb 1))))) 1)
           (let ((r (sh/exec-cmd (list eng "examples/media/studio/e2e_test.mjs" sdist) "")))
@@ -1928,8 +1928,7 @@
 ;; Builds zero-import Wasm32 SDK modules and runs ext/media_mobile/web/test_web_sdk.mjs on available engines.
 ;; Returns (list fail-count status-tag) where status-tag is "ok", "build-only", or "fail".
 (def- run-web-sdk-check ((alien str) (tmp str) (node-st (pair str str)) (bun-st (pair str str))) -> (list i64) (!io !fs !fs-ro !exec)
-  (let* ((dist (sh/path-join tmp "web_sdk_dist"))
-         (_ (sh/mkdir-p dist))
+  (let* ((dist (sh/path-join tmp "web_sdk_dist")) (_ (sh/mkdir-p dist))
          (b (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/media_mobile/web/build_web.aln" dist alien) "")))
     (if (not (= (at b 0) 0))
       (progn (print (cat "[FAIL] web sdk build_web.aln: " (s/trim (at b 2)))) (list 1 0))
@@ -1941,15 +1940,12 @@
           ((and (not (equal (car node-st) "ok")) (not (equal (car bun-st) "ok")))
            (progn (print "[SKIP] web sdk test_web_sdk.mjs: no node/bun runtime found (build-only verified)") (list 0 0)))
           (t
-           (let* ((has-node (equal (car node-st) "ok"))
-                  (has-bun (equal (car bun-st) "ok"))
+           (let* ((has-node (equal (car node-st) "ok")) (has-bun (equal (car bun-st) "ok"))
                   (run1 (lambda ((eng (pair str str)) (nm str))
                           (if (not (equal (car eng) "ok"))
                             (progn (print (cat "[SKIP] web sdk " nm ": runtime unavailable")) 0)
                             (let ((r (sh/exec-cmd (list (cdr eng) "ext/media_mobile/web/test_web_sdk.mjs" dist) "")))
-                              (if (= (at r 0) 0)
-                                0
-                                (progn (print (cat "[FAIL] web sdk " nm ": " (s/trim (at r 2)))) 1))))))
+                              (if (= (at r 0) 0) 0 (progn (print (cat "[FAIL] web sdk " nm ": " (s/trim (at r 2)))) 1))))))
                   (f-e2e (run-studio-e2e-check alien tmp node-st bun-st))
                   (f (+ (+ (run1 node-st "node") (run1 bun-st "bun")) f-e2e))
                   (eng-label (cond ((and has-node has-bun) "node+bun") (has-node "node") (t "bun"))))
