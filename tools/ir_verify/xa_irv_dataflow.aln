@@ -458,7 +458,7 @@
      (if (has fpm 41) (del fpm 41) fpm))
     (t (put fpm 41 hp))))
 
-;; Look up register `r` in ascending `hp-pre` alist `pre`, returning its non-negative byte delta above `r12` or -1.
+;; Look up register `r` in ascending `hp-pre` alist `pre`, returning its delta/marker (`>=0`, `-4`, `-2`) or `-1` if absent.
 (def- xav-hp-pre-get (pre (r i64)) -> i64
   (cond
     ((null pre) -1)
@@ -538,7 +538,7 @@
   (if r12-borrowed-p
     (if (and (eq fpm-out fpm) (null (xav-fpm-hp fpm))) fpm-out (xav-fpm-hp-put fpm-out nil))
     (let ((hp (xav-fpm-hp fpm)))
-      (if (and (null hp) (not (or (fx= op 4) (fx= op 14) (fx= op 1))))
+      (if (and (null hp) (not (or (fx= op 4) (fx= op 14) (fx= op 1) (fx= op 148))))
         (if (eq fpm-out fpm) fpm-out (xav-fpm-hp-put fpm-out nil))
         (let* ((rem (if (null hp) 0 (nth 0 hp)))
                (grant (if (null hp) 0 (nth 1 hp)))
@@ -577,6 +577,10 @@
                             ((and (fx= op 11) (not (fx= (xav-i1 ins) 12)) (fixnump (xav-i2 ins)) (fx> (xav-i2 ins) 0) (fx= (fxand (xav-i2 ins) 7) 0)
                                   (fx>= (xav-hp-pre-get pre (xav-i1 ins)) 0))
                              (xav-hp-pre-put pre0 (xav-i1 ins) (fx+ (xav-hp-pre-get pre (xav-i1 ins)) (xav-i2 ins)) nil))
+                            ((and (fx= op 148) (not (fx= (xav-i1 ins) 12)) (fx= (xav-i4 ins) 3)
+                                  (fixnump (xav-i5 ins)) (fx= (fxand (xav-i5 ins) 7) 0)
+                                  (let ((b (xav-i2 ins))) (or (fx= b 12) (fx>= (xav-hp-pre-get pre b) 0))))
+                             (xav-hp-pre-put pre0 (xav-i1 ins) -4 nil))
                             ((and (fx= op 1) (not (fx= (xav-i1 ins) 12)))
                              (let ((s (xav-i2 ins)))
                                (cond
@@ -624,24 +628,38 @@
               ((fx= r2 13)
                (let ((d (xav-hp-pre-get pre r1)))
                  (cond
-                   ((fx<= d 0) (values -1 -1 0))
+                   ((and (not (fx> d 0)) (not (fx= d -2))) (values -1 -1 0))
                    ((and (equal cc "a") (or (xav-trap-label-p tgt) (and (fx>= tb 0) (not (fx= tb fall-blk)))))
-                    (values fall-blk r1 d))
+                    (values fall-blk r1 (if (fx> d 0) d -3)))
                    ((and (equal cc "be") (fx>= tb 0) (not (fx= tb fall-blk)))
-                    (values tb r1 d))
+                    (values tb r1 (if (fx> d 0) d -3)))
                    (t (values -1 -1 0)))))
               ((fx= r1 13)
                (let ((d (xav-hp-pre-get pre r2)))
                  (cond
-                   ((fx<= d 0) (values -1 -1 0))
+                   ((and (not (fx> d 0)) (not (fx= d -2))) (values -1 -1 0))
                    ((and (equal cc "b") (or (xav-trap-label-p tgt) (and (fx>= tb 0) (not (fx= tb fall-blk)))))
-                    (values fall-blk r2 d))
+                    (values fall-blk r2 (if (fx> d 0) d -3)))
                    ((and (equal cc "ae") (fx>= tb 0) (not (fx= tb fall-blk)))
-                    (values tb r2 d))
+                    (values tb r2 (if (fx> d 0) d -3)))
                    (t (values -1 -1 0)))))
+              ((and (fx= r2 12) (fx= (xav-hp-pre-get pre r1) -4))
+               (cond
+                 ((and (equal cc "be") (or (xav-trap-label-p tgt) (and (fx>= tb 0) (not (fx= tb fall-blk)))))
+                  (values fall-blk r1 -2))
+                 ((and (equal cc "a") (fx>= tb 0) (not (fx= tb fall-blk)))
+                  (values tb r1 -2))
+                 (t (values -1 -1 0))))
+              ((and (fx= r1 12) (fx= (xav-hp-pre-get pre r2) -4))
+               (cond
+                 ((and (equal cc "ae") (or (xav-trap-label-p tgt) (and (fx>= tb 0) (not (fx= tb fall-blk)))))
+                  (values fall-blk r2 -2))
+                 ((and (equal cc "b") (fx>= tb 0) (not (fx= tb fall-blk)))
+                  (values tb r2 -2))
+                 (t (values -1 -1 0))))
               (t (values -1 -1 0)))))))))
 
-;; Lift `hp-rem` and set `hp-cand` bit for `reg` inside `fpm[41]` on edges entering `hp-blk`.
+;; Lift `hp-rem` / `hp-cand` (`hp-d > 0`), mark variable bump non-wrap (`hp-d == -2`), or commit variable bump (`hp-d == -3`).
 (def xav-amir-mark-hp-edges ((edges xai-edge-list) (hp-blk i64) (hp-reg i64) (hp-d i64) (acc xai-edge-list)) -> xai-edge-list
   (if (null edges)
     (reverse acc)
@@ -657,10 +675,12 @@
                (hc (if (null hp) 0 (nth 3 hp)))
                (pre (if (null hp) nil (nth 4 hp)))
                (rem1 (if (fx> hp-d rem) hp-d rem))
-               (hc1 (fxor hc (xav-bit hp-reg)))
-               (nfpm (xav-fpm-hp-put fpm (list rem1 grant rk hc1 pre)))
+               (hc1 (if (fx= hp-d -2) hc (fxor hc (xav-bit hp-reg))))
+               (pre1 (if (fx= hp-d -2) (xav-hp-pre-put pre hp-reg -2 nil) pre))
+               (r12b1 (if (fx= hp-d -3) (fxor (at st 4) (xav-bit hp-reg)) (at st 4)))
+               (nfpm (xav-fpm-hp-put fpm (list rem1 grant rk hc1 pre1)))
                (nst (xav-amir-st-cfi-of
-                      (xav-amir-mk-st (at st 0) (at st 1) (at st 2) (at st 3) (at st 4) (at st 5) (at st 6)
+                      (xav-amir-mk-st (at st 0) (at st 1) (at st 2) (at st 3) r12b1 (at st 5) (at st 6)
                         (at st 7) (at st 8) (at st 9) nfpm (at st 11) (at st 12) (at st 13))
                       st)))
           (xav-amir-mark-hp-edges (cdr edges) hp-blk hp-reg hp-d (cons (cons (car ed) nst) acc)))))))
