@@ -13,6 +13,7 @@
   (import media_geom :as mg)
   (import media_frame :as mf)
   (import media_row :as mr)
+  (import media_filter :as mfilt)
 
   ;; Validated 3D LUT with grid size N in 2..65, 3*N^3 Q8 i32-vec entries, and exact fast tables (1D/2D or packed 3D).
   (struct Lut3D
@@ -909,39 +910,6 @@
             (gn# (fxand (fx+ (fx* gg# g#) 128) 65280)))
        (fxor rb# (fxor gn# (fxand p# -16777216)))))
 
-  ;; Exact floor(sqrt(n)) for n >= 0 via pure integer Newton iteration (zero heap boxing).
-  (def- lv-isqrt-go ((n i64) (g i64)) -> i64
-    (let ((g1 (fxshr (fx+ g (fx/ n g)) 1)))
-      (if (fx< g1 g) (lv-isqrt-go n g1) g)))
-
-  ;; Exact floor(sqrt(n)) for n >= 0 using warm upper-bound hint h.
-  (def- lv-isqrt ((n i64) (h i64)) -> i64
-    (cond
-      ((fx<= n 0) 0)
-      ((fx<= h 0) (lv-isqrt-go n n))
-      (t
-       (let* ((g0 (if (fx> h n) n h))
-              (g1 (fxshr (fx+ g0 (fx/ n g0)) 1))
-              (g2 (if (fx< g1 g0) (lv-isqrt-go n g1) g0)))
-         (if (fx<= (fx* (fx+ g2 1) (fx+ g2 1)) n)
-           (lv-isqrt n (fxshl (fx+ g2 1) 1))
-           g2)))))
-
-  ;; Returns smallest r2 in 0..256 where gtab[r2] < 256, or 257 if every bin is identity (gv == 256).
-  (def- lv-find-r2-start ((gtab i32-vec) (r2 i64)) -> i64
-    (cond
-      ((fx> r2 256) 257)
-      ((fx< (i32-vec-ref gtab r2) 256) r2)
-      (t (lv-find-r2-start gtab (fx+ r2 1)))))
-
-  ;; Updates vignette (r2, lo-th, gv) when num < lo-th (cold ~8% branch; handles arbitrary multi-bin drops on steep rows).
-  (def- lv-step-r2 ((r2 i64) (lo-th i64) (num i64) (max-r2 i64) (gtab i32-vec)) -> (values i64 i64 i64)
-    (let ((r1 (fx- r2 1))
-          (l1 (fx- lo-th max-r2)))
-      (if (and (fx> r1 0) (fx< num l1))
-        (lv-step-r2 r1 l1 num max-r2 gtab)
-        (values r1 l1 (i32-vec-ref gtab r1)))))
-
   ;; Fused mirror-symmetric (RG, GB, B) LUT + Vignette across outer [pl, pl-end) and mirror pr (single exit -> LUT-BCE hoisted).
   (def- lut-vig-row4! ((tr u8-vec) (tg u8-vec) (tb u8-vec) (gtab i32-vec) (max-r2 i64)
                        (buf !u8-vec) (pl i64) (pl-end i64) (pr i64)
@@ -950,7 +918,11 @@
       buf
       (bind ((nr2 i64) (nlo i64) (ngv i64))
             (if (and (fx> r2 0) (fx< num lo-th))
-              (lv-step-r2 r2 lo-th num max-r2 gtab)
+              (let ((r1 (fx- r2 1))
+                    (l1 (fx- lo-th max-r2)))
+                (if (and (fx> r1 0) (fx< num l1))
+                  (mfilt/vig-step-r2 r1 l1 num max-r2 gtab)
+                  (values r1 l1 (i32-vec-ref gtab r1))))
               (values r2 lo-th gv))
         (let* ((p0 (u8-vec-u32-at buf pl))
                (p1 (u8-vec-u32-at buf pr))
@@ -970,15 +942,7 @@
              (dy2 (fx- (fx+ (fxshl (fx+ y0 r) 1) 1) full-h))
              (dy2-sq (fx* dy2 dy2))
              (half-w (fxshr w 1))
-             (xi (cond
-                   ((fx> r2-vig 256) 0)
-                   ((fx= r2-vig 0) half-w)
-                   (t
-                    (let ((d (fx- vig-lim dy2-sq)))
-                      (if (fx<= d 0)
-                        half-w
-                        (let ((nx (fxshr (fx- w (lv-isqrt (fx- d 1) w)) 1)))
-                          (cond ((fx<= nx 0) 0) ((fx>= nx half-w) half-w) (t nx))))))))
+             (xi (mfilt/vig-row-xi w dy2-sq vig-lim r2-vig))
              ((b1 !u8-vec)
               (if (fx<= xi 0)
                 buf
@@ -1008,22 +972,25 @@
   (def lut-apply-plan-vig! ((plan LutPlan) (gtab i32-vec) (buf !u8-vec) (off i64) (stride i64)
                             (w i64) (full-h i64) (y0 i64) (rows i64)) -> !u8-vec
     (if (or (not (lut-plan-can-fuse-vig? plan))
-            (not (fx= (i32-vec-len gtab) 257))
             (fx< w 1) (fx> w 1048576) (fx< full-h 1) (fx> full-h 1048576)
             (fx< y0 0) (fx> y0 full-h) (fx< rows 1) (fx> rows (fx- full-h y0))
             (not (mg/plane-in-bounds? (u8-vec-len buf) off rows stride (fxshl w 2) 8589934592)))
       buf
-      (let* ((lut (lutplan-lut plan))
-             (mr2-raw (fx+ (fx* (fx- w 1) (fx- w 1)) (fx* (fx- full-h 1) (fx- full-h 1))))
-             (max-r2 (if (fx< mr2-raw 1) 1 mr2-raw))
-             (half-r2 (fxshr max-r2 1))
-             (r2-vig (lv-find-r2-start gtab 0))
-             (rhs (fx- (fx* r2-vig max-r2) half-r2))
-             (vig-lim (if (fx<= rhs 0) 0 (fxshr (fx+ rhs 255) 8)))
-             (dx0 (fx- 1 w)))
-        (lut-vig-rows! (lut3d-tab-r lut) (lut3d-tab-g lut) (lut3d-tab-b lut) gtab
-                       max-r2 half-r2 dx0 (fxshl (fx+ dx0 1) 10) vig-lim r2-vig
-                       buf off stride w full-h y0 0 rows))))
+      (let ((r2-vig (mfilt/vig-gtab-r2-start gtab)))
+        (cond
+          ((fx< r2-vig 0) buf)
+          ((fx> r2-vig 256) (lut-apply-plan! plan buf off stride w rows 4))
+          (t
+           (let* ((lut (lutplan-lut plan))
+                  (mr2-raw (fx+ (fx* (fx- w 1) (fx- w 1)) (fx* (fx- full-h 1) (fx- full-h 1))))
+                  (max-r2 (if (fx< mr2-raw 1) 1 mr2-raw))
+                  (half-r2 (fxshr max-r2 1))
+                  (rhs (fx- (fx* r2-vig max-r2) half-r2))
+                  (vig-lim (if (fx<= rhs 0) 0 (fxshr (fx+ rhs 255) 8)))
+                  (dx0 (fx- 1 w)))
+             (lut-vig-rows! (lut3d-tab-r lut) (lut3d-tab-g lut) (lut3d-tab-b lut) gtab
+                            max-r2 half-r2 dx0 (fxshl (fx+ dx0 1) 10) vig-lim r2-vig
+                            buf off stride w full-h y0 0 rows)))))))
 
   ;; Mutates packed rgb8 (ch=3) or straight rgba8 (ch=4) affine buffer in place through a LutPlan (totality-guarded).
   (def lut-apply-plan! ((plan LutPlan) (buf !u8-vec) (off i64) (stride i64) (w i64) (h i64) (ch i64)) -> !u8-vec
