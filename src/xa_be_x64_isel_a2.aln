@@ -207,7 +207,7 @@
     (xa-be-x64-emit-csp-restores-in nil saves fr
       (if (and (or (equal opstr "call") (equal opstr "call.u")) (not (null (xa-air-int-abi-attr ins))))
         (xa-be-x64-lower-abi-call ins ctx st0 args dsts data-map loc-map vmap fr valtbl)
-        (xa-be-x64-lower-call-op ins ctx st0 opstr args dsts data-map loc-map vmap fr valtbl)))))
+        (xa-be-x64-lower-call-op ins air-fn ctx st0 opstr args dsts data-map loc-map vmap fr valtbl)))))
 
 ;; True when `nm` is one of the x86-64 software vector-scratch helpers returning its caller-supplied frame pointer in rax.
 (def- xa-be-x64-fpx-vec-scratch-rt-p (nm)
@@ -1393,7 +1393,97 @@
                 (xa-be-x64-emit-nursery-win ro nlbl "ae" nlbl (cdr lold-r)))))
     (if w-fall-p st1 (xa-be-x64-emit (list 7 wlbl) st1))))
 
-(def xa-be-x64-emit-call-rt (dsts args loc-map vmap fr valtbl data-map st)
+;; True when AIR-L fact list `fs` proves a non-pointer immediate (`fix`, `(tag 0)`, or `(tag 7)` when `allow-tag7`).
+(def- xa-be-x64-facts-imm-p (fs allow-tag7)
+  (cond
+    ((null fs) nil)
+    ((let ((f (car fs)))
+       (or (eq f 'fix) (equal f '(tag 0)) (and allow-tag7 (equal f '(tag 7)))))
+     t)
+    (t (xa-be-x64-facts-imm-p (cdr fs) allow-tag7))))
+
+;; True when `op` is statically proven to be a tagged fixnum (`tag == 0`).
+(def- xa-be-x64-vec-make-fix-p (op valtbl)
+  (let ((tg (xa-air-v-op-tag op)))
+    (cond
+      ((eq tg 'imm-i) (xa-be-x64-fixnum-fits (xa-air-v-op-arg1 op)))
+      ((eq tg 'var) (xa-be-x64-facts-imm-p (xa-air-v-val-facts (xa-air-v-op-arg1 op) valtbl) nil))
+      (t nil))))
+
+;; True when `op` is statically proven to be a non-pointer immediate (`tag == 0` or `tag == 7`: fixnum, nil, bool).
+(def- xa-be-x64-vec-make-imm-p (op valtbl)
+  (let ((tg (xa-air-v-op-tag op)))
+    (cond
+      ((or (eq tg 'imm-nil) (eq tg 'imm-t)) t)
+      ((eq tg 'imm-i) (xa-be-x64-fixnum-fits (xa-air-v-op-arg1 op)))
+      ((eq tg 'var) (xa-be-x64-facts-imm-p (xa-air-v-val-facts (xa-air-v-op-arg1 op) valtbl) t))
+      (t nil))))
+
+;; Inline small-n (0..24) immediate-init bump-alloc fast path for `call.rt rt_b_vec_make(n_v, init)` on x86-64.
+;; Any bad tag, n < 0 or n > 24, heap-pointer init, wrap, or hp+totb > hl falls back to cold `call rt_b_vec_make`.
+;; Preserves rdi (n_v) and rsi (init) across all checks so the cold slow path needs zero argument reloading.
+(def- xa-be-x64-emit-vec-make-fast (dsts cargs loc-map vmap fr valtbl data-map st)
+  (let* ((n-fix-p (xa-be-x64-vec-make-fix-p (nth 0 cargs) valtbl))
+         (init-imm-p (xa-be-x64-vec-make-imm-p (nth 1 cargs) valtbl))
+         (st1 (xa-be-x64-emit-fixed-args-setup cargs nil valtbl loc-map vmap fr data-map st))
+         (lslow-r (xa-be-x64-new-lbl ".Lvmkslow_" st1)) (lslow (car lslow-r))
+         (lloop-r (xa-be-x64-new-lbl ".Lvmklp_" (cdr lslow-r))) (lloop (car lloop-r))
+         (ldone-r (xa-be-x64-new-lbl ".Lvmkdn_" (cdr lloop-r))) (ldone (car ldone-r))
+         (lret-r (xa-be-x64-new-lbl ".Lvmkret_" (cdr ldone-r))) (lret (car lret-r))
+         (st1b (if n-fix-p
+                 (cdr lret-r)
+                 (->> (cdr lret-r)
+                   (xa-be-x64-emit (list 13 7 7))
+                   (xa-be-x64-emit (list 5 "ne" lslow)))))
+         (st1c (->> st1b
+                 (xa-be-x64-emit (list 10 7 192))
+                 (xa-be-x64-emit (list 5 "a" lslow))))
+         (st1d (if init-imm-p
+                 st1c
+                 (->> st1c
+                   (xa-be-x64-emit (list 1 1 6))
+                   (xa-be-x64-emit (list 31 1 7))
+                   (xa-be-x64-emit (list 12 1 1))
+                   (xa-be-x64-emit (list 10 1 6))
+                   (xa-be-x64-emit (list 5 "b" lslow)))))
+         (st2 (->> st1d
+                ;; totb = 16 + n_v (since n_v = n << 3); nxt = r12 + totb; check wrap and nxt <= r13.
+                (xa-be-x64-emit (list 14 1 7 16))
+                (xa-be-x64-emit (list 1 11 12))
+                (xa-be-x64-emit (list 23 11 1))
+                (xa-be-x64-emit (list 22 11 12))
+                (xa-be-x64-emit (list 5 "b" lslow))
+                (xa-be-x64-emit (list 22 11 13))
+                (xa-be-x64-emit (list 5 "a" lslow))
+                ;; Commit bump: rax = old hp, r12 = nxt; write header (totb<<8)|104 and length n = n_v>>3.
+                (xa-be-x64-emit (list 1 0 12))
+                (xa-be-x64-emit (list 1 12 11))
+                (xa-be-x64-emit (list 34 1 8))
+                (xa-be-x64-emit (list 32 1 104))
+                (xa-be-x64-emit (list 3 0 0 1))
+                (xa-be-x64-emit (list 1 2 7))
+                (xa-be-x64-emit (list 35 2 3))
+                (xa-be-x64-emit (list 3 0 8 2))
+                ;; Fill [rax+16 .. r11) with init (rsi) when n > 0.
+                (xa-be-x64-emit (list 28 7 7))
+                (xa-be-x64-emit (list 5 "e" ldone))
+                (xa-be-x64-emit (list 14 8 0 16))
+                (xa-be-x64-emit (list 0 lloop))
+                (xa-be-x64-emit (list 3 8 0 6))
+                (xa-be-x64-emit (list 11 8 8))
+                (xa-be-x64-emit (list 22 8 11))
+                (xa-be-x64-emit (list 5 "b" lloop))
+                (xa-be-x64-emit (list 0 ldone))
+                (xa-be-x64-emit (list 32 0 5))
+                ;; Cold slow path: rdi/rsi untouched, call rt_b_vec_make and rejoin.
+                (xa-be-x64-emit-cold (list 0 lslow))
+                (xa-be-x64-emit-cold (list 9 "rt_b_vec_make"))
+                (xa-be-x64-emit-cold (list 7 lret))
+                (xa-be-x64-emit (list 0 lret)))))
+    (xa-be-x64-emit-recv-results dsts loc-map vmap fr st2)))
+
+;; Lower call.rt with inline fast paths for hot runtime queries/vec-make (when `fast-p` is true), variadic staging, or fixed-arity call.
+(def xa-be-x64-emit-call-rt-opts (dsts args loc-map vmap fr valtbl data-map fast-p st)
   (let* ((rt-name (xa-air-v-callee-name args))
          (cargs (cdr args))
          (var-p (xa-be-x64-rt-variadic-p rt-name))
@@ -1401,6 +1491,9 @@
                 (xa-be-x64-emit (list 150 224 0) st)
                 st)))
     (cond
+      ((and fast-p (equal rt-name "rt_b_vec_make") (fx= (xa-list-len cargs) 2) (fx= (xa-list-len dsts) 1)
+            (not (xa-cmod-sandbox-p (nth 2 st))))
+       (xa-be-x64-emit-vec-make-fast dsts cargs loc-map vmap fr valtbl data-map st0))
       ((and (equal rt-name "rt_w1d_in_nursery") (fx= (xa-list-len cargs) 1) (fx= (xa-list-len dsts) 1))
        (xa-be-x64-emit-in-nursery (car dsts) (car cargs) loc-map vmap fr data-map st0))
       ((and (equal rt-name "rt_w1d_vec_writable") (fx= (xa-list-len cargs) 1) (fx= (xa-list-len dsts) 1))
@@ -1428,6 +1521,10 @@
                     (xa-be-x64-emit-fixed-args-setup cargs nil valtbl loc-map vmap fr data-map)
                     (xa-be-x64-emit (list 9 (if (equal rt-name "rt_w1f_u8_copy_fast") "rt_x64_u8_copy_fast" rt-name))))))
          (xa-be-x64-emit-recv-results dsts loc-map vmap fr st1))))))
+
+;; Default call.rt lowering with inline fast paths enabled.
+(def xa-be-x64-emit-call-rt (dsts args loc-map vmap fr valtbl data-map st)
+  (xa-be-x64-emit-call-rt-opts dsts args loc-map vmap fr valtbl data-map t st))
 
 ;; Count GPR and FP arguments for C-ABI call.ext / call.ext.raw, returning (cons ngpr nfp).
 (def xa-be-x64-count-c-args (cargs valtbl ng nf)

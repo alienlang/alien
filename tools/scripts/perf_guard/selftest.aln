@@ -1330,6 +1330,7 @@
                       "bench/perf_guard/awfy/Richards.aln"
                       "bench/perf_guard/awfy/Sieve.aln"
                       "bench/perf_guard/awfy/Storage.aln"
+                      "bench/perf_guard/awfy/StorageArena.aln"
                       "bench/perf_guard/awfy/Towers.aln"))
            (neg-ctrl (and (any-entry-uses-live-awfy-p (list (vec "x" "q" "bench/awfy/aln/Richards.aln")) 2 nil)
                           (any-entry-uses-live-awfy-p (list (vec "x" "q" "t" (list "--file" "@ROOT@/bench/awfy/aln/Richards.aln"))) 3 t)))
@@ -1372,6 +1373,7 @@
                           (cons "Richards" "bench/perf_guard/awfy/Richards.aln")
                           (cons "Sieve" "bench/perf_guard/awfy/Sieve.aln")
                           (cons "Storage" "bench/perf_guard/awfy/Storage.aln")
+                          (cons "StorageArena" "bench/perf_guard/awfy/StorageArena.aln")
                           (cons "Towers" "bench/perf_guard/awfy/Towers.aln")
                           (cons "hello_elf" hl))))
            (dl-ok (slot-map-matches-p dl-m (list (cons "deltablue_o2_x64_par" db) (cons "deltablue_o2_x64_warm" db))))
