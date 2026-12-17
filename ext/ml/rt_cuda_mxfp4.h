@@ -3074,8 +3074,13 @@ static bool rt_mx_parse_f64(const char *s, double *out) {
 static void rt_cuda_mxfp4_shutdown(RtState *st) {
     if (!st || !st->mxfp4_state) return;
     RtMxfp4State *ms = (RtMxfp4State *)st->mxfp4_state;
-    if (ms->mod && st->cu.loaded && st->cu.cuModuleUnload) {
-        (void)st->cu.cuModuleUnload(ms->mod);
+    bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
+    if (ms->mod) {
+        if (st->cu.loaded && !st->poisoned && !cap_blocked && st->cu.cuModuleUnload) {
+            (void)st->cu.cuModuleUnload(ms->mod);
+        } else if (cap_blocked) {
+            (void)rt_cublas_defer_stuck_handle((void *)ms->mod);
+        }
     }
     free(ms);
     st->mxfp4_state = NULL;

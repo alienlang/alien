@@ -8815,7 +8815,12 @@ static int rt_cuda_mw_try_dispatch(RtState *st, const char *verb, char **toks, i
 }
 
 static void rt_mw_cleanup(RtState *st) {
-    if (g_mw.mod && st && st->cu.cuModuleUnload && !st->poisoned) (void)st->cu.cuModuleUnload(g_mw.mod);
+    if (g_mw.mod && st && st->cu.cuModuleUnload && !st->poisoned &&
+        !st->cu.is_capturing && !st->cu.capture_stuck) {
+        (void)st->cu.cuModuleUnload(g_mw.mod);
+    } else if (g_mw.mod && st && (st->cu.is_capturing || st->cu.capture_stuck)) {
+        (void)rt_cublas_defer_stuck_handle((void *)g_mw.mod);
+    }
     memset(&g_mw, 0, sizeof(g_mw));
 }
 

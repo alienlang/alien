@@ -13928,7 +13928,9 @@ typedef struct {
 } RtSkinnyCtx;
 
 static void rt_sk_free_buf(RtState *st, CUdeviceptr p) {
-    if (p && st->cu.loaded && st->cu.cuMemFree_v2) (void)st->cu.cuMemFree_v2(p);
+    if (p && st->cu.loaded && !st->cu.is_capturing && !st->cu.capture_stuck && st->cu.cuMemFree_v2) {
+        (void)st->cu.cuMemFree_v2(p);
+    }
 }
 
 /* Runs after every CUDA graph is destroyed and every stream drained (chained from the late
@@ -13945,12 +13947,17 @@ static void rt_sk_teardown(void *opaque) {
         for (int i = 0; i < cx->n_spare; ++i) rt_sk_free_buf(st, cx->spare[i]);
         for (int i = 0; i < cx->n_km; ++i) rt_sk_free_buf(st, cx->km[i].wt);
         rt_sk_free_buf(st, cx->flush);
-        if (st->cu.loaded) {
+        bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
+        if (st->cu.loaded && !cap_blocked) {
             if (cx->ev0 && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(cx->ev0);
             if (cx->ev1 && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(cx->ev1);
-            if (cx->mod_swiglu) (void)st->cu.cuModuleUnload(cx->mod_swiglu);
-            if (cx->mod_f32) (void)st->cu.cuModuleUnload(cx->mod_f32);
-            if (cx->mod) (void)st->cu.cuModuleUnload(cx->mod);
+            if (cx->mod_swiglu && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(cx->mod_swiglu);
+            if (cx->mod_f32 && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(cx->mod_f32);
+            if (cx->mod && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(cx->mod);
+        } else if (cap_blocked) {
+            if (cx->mod_swiglu) (void)rt_cublas_defer_stuck_handle((void *)cx->mod_swiglu);
+            if (cx->mod_f32) (void)rt_cublas_defer_stuck_handle((void *)cx->mod_f32);
+            if (cx->mod) (void)rt_cublas_defer_stuck_handle((void *)cx->mod);
         }
         free(cx);
         st->cu.skinny = NULL;

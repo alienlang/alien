@@ -688,7 +688,8 @@ static void rt_free_slot_idx(RtState *st, int slot) {
         s->host_ptr = NULL;
         s->dev_ptr = 0;
         if (ext_fn) {
-            if (was_cuda && st->is_cuda && st->cu.loaded && !st->cu.is_capturing && st->cu.cuStreamSynchronize) {
+            if (was_cuda && st->is_cuda && st->cu.loaded && !st->cu.is_capturing && !st->cu.capture_stuck &&
+                st->cu.cuStreamSynchronize) {
                 if (st->cu.cuStreamSynchronize(st->cu.stream) != CUDA_SUCCESS) st->poisoned = true;
             }
             if (st->is_inproc) {
@@ -983,8 +984,15 @@ static void rt_serving_teardown(void *opaque) {
     st->cu.sampling_teardown = st->cu.serve_prior_teardown;
     st->cu.serve_prior_teardown = NULL;
     rt_safetensors_teardown(st);
-    if (st->cu.sv_mod) st->cu.cuModuleUnload(st->cu.sv_mod);
-    if (st->cu.l3_mod) st->cu.cuModuleUnload(st->cu.l3_mod);
+    bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
+    if (st->cu.sv_mod) {
+        if (!st->poisoned && !cap_blocked && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(st->cu.sv_mod);
+        else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)st->cu.sv_mod);
+    }
+    if (st->cu.l3_mod) {
+        if (!st->poisoned && !cap_blocked && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(st->cu.l3_mod);
+        else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)st->cu.l3_mod);
+    }
     st->cu.sv_mod = st->cu.l3_mod = NULL;
     if (st->cu.sampling_teardown) st->cu.sampling_teardown(st);
 }
@@ -1027,13 +1035,19 @@ static void rt_cleanup_all_ex(RtState *st, int srv_fd, int cli_fd, bool release_
     rt_shm_cleanup(st);
     if (cli_fd >= 0) close(cli_fd);
     if (srv_fd >= 0) close(srv_fd);
-    /* Drain (or abort) async collectives before any slot is freed: a pool-full free would
-     * otherwise wait out the comm timeout or release a block a hung NCCL kernel still uses. */
-    rt_cuda_streams_sync_comm(st);
-    if (st->cu.is_capturing) (void)rt_cgraph_abort_capture(st);
     if (st->is_cuda && st->cu.loaded) {
         rt_cgraph_shutdown_all_prepare(st);
-        if (st->cu.stream) (void)rt_cuda_sync(st);
+    } else if (st->cu.is_capturing) {
+        (void)rt_cgraph_abort_capture(st);
+    }
+    /* Drain (or abort) async collectives before any slot is freed: a pool-full free would
+     * otherwise wait out the comm timeout or release a block a hung NCCL kernel still uses.
+     * Never synchronize streams while a CUDA Graph capture is active or stuck. */
+    if (!st->cu.is_capturing && !st->cu.capture_stuck) {
+        rt_cuda_streams_sync_comm(st);
+    }
+    if (st->is_cuda && st->cu.loaded) {
+        if (st->cu.stream && !st->cu.is_capturing && !st->cu.capture_stuck) (void)rt_cuda_sync(st);
         /* Destroy live CUDA Graphs before releasing plans, slots, scratch, or unloading PTX
          * modules (rt_moe_shutdown, rt_cuda_mxfp4_shutdown, etc.) in both daemon and FFI paths. */
         rt_cgraph_shutdown_all(st);
@@ -5829,8 +5843,8 @@ static bool handle_line(RtState *st, int fd, char *line) {
             send_err(fd, req_id, 0, "ERR_INVALID_ARG", "unknown plan_id");
             return true;
         }
-        if (st->cu.is_capturing && rt_plan_owns_cg(pl)) {
-            /* Releasing the plan's own CUDA Graph buffers would cuMemFree mid-capture. */
+        if ((st->cu.is_capturing || st->cu.capture_stuck) && rt_plan_holds_cuda(pl)) {
+            /* Releasing the plan's own CUDA Graph resources would free or destroy them mid-capture. */
             send_err(fd, req_id, 0, "ERR_CAPTURE",
                      "PLAN_FREE of a plan that owns a CUDA Graph is not allowed during CUDA Graph capture");
             return true;

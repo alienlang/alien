@@ -3893,7 +3893,9 @@ static void rt_ep8t_release_idle_comm_caches(RtState *st) {
 }
 
 static void rt_ep8t_shutdown(RtState *st) {
-    if (st && st->is_cuda && st->cu.loaded) {
+    bool cap_blocked = st && (st->cu.is_capturing || st->cu.capture_stuck);
+    bool cu_ok = st && st->is_cuda && st->cu.loaded && !st->poisoned && !cap_blocked;
+    if (cu_ok) {
         rt_ep8t_drain_a2a_events(st);
         if (st->cu.cuEventDestroy_v2) {
             for (int i = 0; i < RT_EP8T_MAX_EV; ++i) {
@@ -3901,14 +3903,16 @@ static void rt_ep8t_shutdown(RtState *st) {
                 if (g_ep8t.ev_end[i]) (void)st->cu.cuEventDestroy_v2(g_ep8t.ev_end[i]);
             }
         }
-    }
-    for (int i = 0; i < RT_EP8T_SCR_COUNT; ++i) rt_ep8t_buf_free(st, &g_ep8t.scr[i]);
-    for (int i = 0; i < RT_EP8T_MAX_PLANS; ++i) {
-        rt_ep8t_free_plan_cache(st, &g_ep8t.plans[i]);
-        g_ep8t.plans[i].valid = false;
-    }
-    if (g_ep8t.mod && st && st->is_cuda && st->cu.loaded && st->cu.cuModuleUnload) {
-        (void)st->cu.cuModuleUnload(g_ep8t.mod);
+        for (int i = 0; i < RT_EP8T_SCR_COUNT; ++i) rt_ep8t_buf_free(st, &g_ep8t.scr[i]);
+        for (int i = 0; i < RT_EP8T_MAX_PLANS; ++i) {
+            rt_ep8t_free_plan_cache(st, &g_ep8t.plans[i]);
+            g_ep8t.plans[i].valid = false;
+        }
+        if (g_ep8t.mod && st->cu.cuModuleUnload) {
+            (void)st->cu.cuModuleUnload(g_ep8t.mod);
+        }
+    } else if (cap_blocked && g_ep8t.mod) {
+        (void)rt_cublas_defer_stuck_handle((void *)g_ep8t.mod);
     }
     memset(&g_ep8t, 0, sizeof(g_ep8t));
 }

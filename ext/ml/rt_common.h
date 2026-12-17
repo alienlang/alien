@@ -690,6 +690,15 @@ typedef void (*AlienKernelGridFn)(uint32_t bx_start, uint32_t bx_end,
 #define RT_FLASH_DET_MAX_FNS 9
 #define RT_VIT_MAX_FNS 48
 
+/* Owned chunk of graph-private capture workspaces: spliced in strict O(1) without heap allocation
+ * or copying when a graph is freed during another graph's capture or on restore-mode poison. */
+typedef struct RtDeferredWsChunk {
+    struct RtDeferredWsChunk *next;
+    int count;
+    int cap;
+    CUdeviceptr ptrs[];
+} RtDeferredWsChunk;
+
 typedef struct {
     void *dl_handle;
     bool loaded;
@@ -765,6 +774,7 @@ typedef struct {
     CUstream aux_saved_stream;
     bool aux_forked;
     bool is_capturing;
+    bool capture_stuck;
     CUstream cap_origin_stream;
     int cap_origin_sid;
     uint64_t cap_origin_id;
@@ -772,6 +782,11 @@ typedef struct {
     bool is_mock;
     int capturing_gid;  /* slot index in [1, RT_MAX_CGRAPHS-1] while capturing */
     int cgraph_serial;  /* monotonic serial counter for non-reusable graph IDs */
+    /* Graph-private capture workspaces deferred while another graph capture is active (O(1) splice queue). */
+    RtDeferredWsChunk *deferred_private_ws_head;
+    RtDeferredWsChunk *deferred_private_ws_tail;
+    /* Pre-reserved 1-element chunk for allocation-free quarantine on capture-mode restore failure. */
+    RtDeferredWsChunk *restore_quarantine_slot;
     /* Built-in PTX 7.0 half-precision (bf16/f16) cast & strided-copy kernels */
     CUmodule half_mod;
     CUfunction fn_f32_to_bf16;
@@ -1095,6 +1110,17 @@ typedef struct {
     uint64_t first, last;
 } RtGraphUses;
 
+#define RT_CG_MAX_CAP_STREAMS 20 /* RT_MAX_STREAMS (16) + 4 (default/comm/aux/extra) */
+typedef struct {
+    CUstream stream;
+    CudaPoolEntry ws;
+} RtCgStreamWs;
+
+typedef struct {
+    RtCgStreamWs entries[RT_CG_MAX_CAP_STREAMS];
+    int count;
+} RtCgStreamWsTable;
+
 typedef struct {
     bool in_use;
     bool failed_capture;
@@ -1107,6 +1133,9 @@ typedef struct {
     int n_pinned_pool;
     int cap_pinned_pool;
     CudaPoolEntry *pinned_pool;
+    /* Graph-private capture workspaces (PA, KVQ, LoRA): never referenced by other graphs,
+     * released directly via cuMemFree_v2 in O(count) or spliced onto deferred_private_ws in O(1). */
+    RtDeferredWsChunk *private_ws;
     /* Device blocks handed out during this graph's capture: freeing one while the graph
      * lives parks it in pinned_pool rather than cu_pool, so replays never alias it. */
     int n_owned;
@@ -1121,8 +1150,10 @@ typedef struct {
     int ref_active_handles;
     uint64_t ref_allocations;
     uint64_t cap_seq; /* capture order: later graphs may reference blocks owned by earlier ones */
-    /* Non-overlapping engine workspaces pinned for the lifetime of this graph. */
-    CudaPoolEntry kv_quant_ws, lora_ws, paged_attn_ws;
+    /* Non-overlapping engine workspaces pinned for the lifetime of this graph.
+     * PA, KVQ, and LoRA are keyed by (graph, capture_stream) so parallel STREAM_CAP_SET
+     * branches inside the same graph never alias scratch. */
+    RtCgStreamWsTable kv_quant_ws, paged_attn_ws, lora_ws;
     /* Captured lazy embedding history pushes for fail-closed overflow checks on replay. */
     uint64_t emb_hist_handle, emb_tstate_handle;
     int emb_hist_cap, emb_hist_pushes;
@@ -1307,6 +1338,7 @@ typedef struct {
      * supplied. */
     int cpu_nargs;
     int ptx_nparams;
+    uint16_t ht_pos_plus1; /* 0 = absent from kernel_ht; pos + 1 = exact bucket for O(1) removal */
 } RtKernel;
 
 typedef struct RtCompiledPlan RtCompiledPlan;
@@ -1420,7 +1452,10 @@ typedef struct {
     RtKernel kernels[RT_MAX_KERNELS];
     int16_t kernel_ht[RT_KERNEL_HASH_SIZE]; /* O(1) dedup table: 0=empty, -1=tombstone, 1..4095=slot */
     int kernel_ht_used;                     /* live + tombstone entries in kernel_ht */
-    int kernel_next_free;                   /* cyclic free-slot cursor in [1, RT_MAX_KERNELS) */
+    uint16_t kernel_free_stack[RT_MAX_KERNELS]; /* O(1) LIFO recycled slot IDs in [1, RT_MAX_KERNELS) */
+    int kernel_free_top;                    /* number of recycled IDs on kernel_free_stack */
+    int kernel_bump;                        /* high-water bump allocator in [0, RT_MAX_KERNELS - 1] */
+    int kernel_count;                       /* exact number of live kernels in [0, RT_MAX_KERNELS - 1] */
     RtCudaGraph cgraphs[RT_MAX_CGRAPHS];
     int live_cgraph_count;
     int live_plan_cgraph_count;
@@ -1624,7 +1659,7 @@ RT_MAYBE_UNUSED static RtDistSyncCommFn g_rt_dist_sync_comm_fn = NULL;
  * Maps CUDA_ERROR_STREAM_CAPTURE_IMPLICIT (906) to capturing (1) so legacy stream 0 is not poisoned. */
 static inline int rt_cuda_capture_state(const RtState *st) {
     if (!st || !st->is_cuda) return 0;
-    if (st->cu.is_capturing) return 1;
+    if (st->cu.is_capturing || st->cu.capture_stuck) return 1;
     if (st->cu.cuStreamIsCapturing) {
         int cap_status = 0;
         CUresult cr = st->cu.cuStreamIsCapturing(st->cu.stream, &cap_status);
@@ -1686,6 +1721,9 @@ static inline const char *rt_cuda_sync_errcode(const RtState *st, CUresult r) {
 }
 
 static inline CUresult rt_cuda_free_quiesced(RtState *st, CUdeviceptr p) {
+    if (!st || !st->cu.loaded || st->cu.is_capturing || st->cu.capture_stuck || !st->cu.cuMemFree_v2) {
+        return CUDA_SUCCESS;
+    }
     return st->cu.cuMemFree_v2(p);
 }
 

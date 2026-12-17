@@ -16532,11 +16532,20 @@ static void rt_cuda_w8a8_teardown(void *st_ptr) {
             if (ws->lt_cache[i].used) rt_w8a8_lt_entry_destroy(st->cublaslt, &ws->lt_cache[i]);
         }
     }
+    bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
     for (int i = 0; i < ws->n_sw; ++i) {
-        if (ws->sw[i].i32_buf) (void)rt_cuda_free_quiesced(st, ws->sw[i].i32_buf);
-        if (ws->sw[i].sem_buf) (void)rt_cuda_free_quiesced(st, ws->sw[i].sem_buf);
+        if (!cap_blocked) {
+            if (ws->sw[i].i32_buf) (void)rt_cuda_free_quiesced(st, ws->sw[i].i32_buf);
+            if (ws->sw[i].sem_buf) (void)rt_cuda_free_quiesced(st, ws->sw[i].sem_buf);
+        }
     }
-    if (ws->mod && st->cu.cuModuleUnload) st->cu.cuModuleUnload(ws->mod);
+    if (ws->mod) {
+        if (st->cu.loaded && !st->poisoned && !cap_blocked && st->cu.cuModuleUnload) {
+            (void)st->cu.cuModuleUnload(ws->mod);
+        } else if (cap_blocked) {
+            (void)rt_cublas_defer_stuck_handle((void *)ws->mod);
+        }
+    }
     free(ws);
     st->cu.w8a8 = NULL;
     st->cu.w8a8_teardown = NULL;

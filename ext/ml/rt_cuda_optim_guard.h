@@ -273,17 +273,22 @@ static RtOgCtx *rt_og_ctx(RtState *st, bool create) {
 
 /* Releases a context's driver resources (only while the driver is still loaded) and its entry. */
 static void rt_og_release(RtState *st, RtOgCtx *cx) {
-    bool live = st->cu.loaded;
+    bool cap_blocked = st && (st->cu.is_capturing || st->cu.capture_stuck);
+    bool live = st && st->cu.loaded && !st->poisoned && !cap_blocked;
     for (int i = 0; i < RT_OG_RING; ++i)
         if (cx->ev[i] && live && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(cx->ev[i]);
     if (cx->ring) {
         if (cx->ring_pinned) {
             if (live && cx->host_free) (void)cx->host_free(cx->ring);
+            else if (cap_blocked) (void)rt_cublas_defer_stuck_handle(cx->ring);
         } else {
             free(cx->ring);
         }
     }
-    if (cx->mod && live) (void)st->cu.cuModuleUnload(cx->mod);
+    if (cx->mod) {
+        if (live && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(cx->mod);
+        else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)cx->mod);
+    }
     pthread_mutex_lock(&g_og_mu);
     memset(cx, 0, sizeof(*cx));
     pthread_mutex_unlock(&g_og_mu);

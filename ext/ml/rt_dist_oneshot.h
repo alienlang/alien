@@ -1011,7 +1011,8 @@ static volatile uint32_t *rt_os_hwords(const RtOsChan *c) {
 
 /* Releases every resource of c (the caller made sure nothing can still run on it). */
 static void rt_os_free(RtState *st, RtOsChan *c) {
-    bool cuda_ok = st && st->is_cuda && st->cu.loaded && !st->poisoned;
+    bool cap_blocked = st && (st->cu.is_capturing || st->cu.capture_stuck);
+    bool cuda_ok = st && st->is_cuda && st->cu.loaded && !st->poisoned && !cap_blocked;
     for (int q = 0; q < RT_OS_MAX_WORLD; ++q) {
         if (c->peer[q] && cuda_ok && g_osg.cuIpcCloseMemHandle) (void)g_osg.cuIpcCloseMemHandle(c->peer[q]);
         c->peer[q] = 0;
@@ -1038,21 +1039,25 @@ static void rt_os_free(RtState *st, RtOsChan *c) {
     if (c->mc_h && cuda_ok && g_osg.cuMemRelease) (void)g_osg.cuMemRelease(c->mc_h);
     c->mc_h = 0;
     if (c->shm_reg && cuda_ok && g_osg.cuMemHostUnregister) (void)g_osg.cuMemHostUnregister(c->shm_map);
+    /* Keep still-CUDA-registered host mappings mapped under stuck capture to avoid GPU DMA page faults. */
+    if (c->shm_map && (!c->shm_reg || !cap_blocked)) munmap(c->shm_map, c->shm_bytes);
     c->shm_reg = false;
-    if (c->shm_map) munmap(c->shm_map, c->shm_bytes);
     c->shm_map = NULL;
     if (c->shm_linked) shm_unlink(c->shm_name);
     c->shm_linked = false;
     if (c->ctl && cuda_ok && st->cu.cuMemFree_v2) (void)st->cu.cuMemFree_v2(c->ctl);
     c->ctl = 0;
-    if (c->hctl && g_osg.cuMemFreeHost && cuda_ok) (void)g_osg.cuMemFreeHost(c->hctl);
+    if (c->hctl) {
+        if (g_osg.cuMemFreeHost && cuda_ok) (void)g_osg.cuMemFreeHost(c->hctl);
+        else if (cap_blocked) (void)rt_cublas_defer_stuck_handle(c->hctl);
+    }
     c->hctl = NULL;
     c->hctl_dev = 0;
 }
 
 static bool rt_os_quiet(RtState *st) {
     if (!st || !st->is_cuda || !st->cu.loaded || st->poisoned) return false;
-    if (st->cu.is_capturing) return false; /* querying the capturing stream would invalidate the capture (LOW-4) */
+    if (st->cu.is_capturing || st->cu.capture_stuck) return false; /* querying the capturing stream would invalidate the capture (LOW-4) */
     rt_nccl_p2p_resolve(st); /* before the comm-lane probe, which needs cuStreamQuery */
     if (rt_streams_comm_wedged() || !rt_streams_comm_idle(st)) return false;
     if (g_nccl_p2p.cuStreamQuery && g_nccl_p2p.cuStreamQuery(st->cu.stream) != CUDA_SUCCESS) return false;
@@ -1081,8 +1086,11 @@ static void rt_os_park_or_free(RtState *st, RtOsChan *c) {
         g_os_parked[g_os_n_parked++] = *c;
         g_osg.n_parked++;
     } else {
+        bool cap_blocked = st && (st->cu.is_capturing || st->cu.capture_stuck);
         if (c->shm_linked) shm_unlink(c->shm_name);
-        if (c->shm_map) munmap(c->shm_map, c->shm_bytes); /* host mapping only: device-side registration leaks */
+        /* Keep still-CUDA-registered host mappings mapped under stuck capture to avoid GPU DMA page faults. */
+        if (c->shm_map && (!c->shm_reg || !cap_blocked)) munmap(c->shm_map, c->shm_bytes);
+        if (c->hctl && cap_blocked) (void)rt_cublas_defer_stuck_handle(c->hctl);
         g_osg.n_leaked++;
     }
     memset(c, 0, sizeof(*c));
@@ -1111,10 +1119,15 @@ static void rt_os_group_closing(int pg_id) {
 static void rt_os_cleanup_all(RtState *st) {
     for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) rt_os_close_chan(st, &g_os[i]);
     rt_os_reap(st);
+    bool cap_blocked = st && (st->cu.is_capturing || st->cu.capture_stuck);
     if (g_os_n_parked > 0) {
         for (int i = 0; i < g_os_n_parked; ++i) {
             if (g_os_parked[i].shm_linked) shm_unlink(g_os_parked[i].shm_name);
-            if (g_os_parked[i].shm_map) munmap(g_os_parked[i].shm_map, g_os_parked[i].shm_bytes);
+            /* Keep still-CUDA-registered host mappings mapped under stuck capture to avoid GPU DMA page faults. */
+            if (g_os_parked[i].shm_map && (!g_os_parked[i].shm_reg || !cap_blocked))
+                munmap(g_os_parked[i].shm_map, g_os_parked[i].shm_bytes);
+            if (g_os_parked[i].hctl && cap_blocked)
+                (void)rt_cublas_defer_stuck_handle(g_os_parked[i].hctl);
         }
         g_osg.n_leaked += (uint64_t)g_os_n_parked;
         g_os_n_parked = 0;
@@ -1122,11 +1135,23 @@ static void rt_os_cleanup_all(RtState *st) {
     bool q = rt_os_quiet(st);
     if (g_osg.gscratch && q && st->cu.cuMemFree_v2) (void)st->cu.cuMemFree_v2(g_osg.gscratch);
     g_osg.gscratch = 0;
-    if (g_osg.gstage && q && g_osg.cuMemFreeHost) (void)g_osg.cuMemFreeHost(g_osg.gstage);
+    if (g_osg.gstage) {
+        if (q && g_osg.cuMemFreeHost) (void)g_osg.cuMemFreeHost(g_osg.gstage);
+        else if (cap_blocked) (void)rt_cublas_defer_stuck_handle(g_osg.gstage);
+    }
     g_osg.gstage = NULL;
-    if (g_osg.mod && st && st->cu.cuModuleUnload && q) (void)st->cu.cuModuleUnload(g_osg.mod);
-    if (g_osg.ts_mod && st && st->cu.cuModuleUnload && q) (void)st->cu.cuModuleUnload(g_osg.ts_mod);
-    if (g_osg.mm_mod && st && st->cu.cuModuleUnload && q) (void)st->cu.cuModuleUnload(g_osg.mm_mod);
+    if (g_osg.mod) {
+        if (st && st->cu.cuModuleUnload && q) (void)st->cu.cuModuleUnload(g_osg.mod);
+        else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)g_osg.mod);
+    }
+    if (g_osg.ts_mod) {
+        if (st && st->cu.cuModuleUnload && q) (void)st->cu.cuModuleUnload(g_osg.ts_mod);
+        else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)g_osg.ts_mod);
+    }
+    if (g_osg.mm_mod) {
+        if (st && st->cu.cuModuleUnload && q) (void)st->cu.cuModuleUnload(g_osg.mm_mod);
+        else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)g_osg.mm_mod);
+    }
     g_osg.mod = NULL;
     g_osg.ts_mod = NULL;
     g_osg.mm_mod = NULL;

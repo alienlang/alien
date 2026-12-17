@@ -1084,16 +1084,25 @@ failed:
 }
 
 static void rt_cuda_lora_teardown(RtState *st) {
+    bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
     if (st->cu.loaded) {
-        if (st->cu.lora_scratch) st->cu.cuMemFree_v2(st->cu.lora_scratch);
-        if (st->cu.lora_scratch_done) st->cu.cuEventDestroy_v2(st->cu.lora_scratch_done);
+        if (st->cu.lora_scratch && st->cu.cuMemFree_v2 && !cap_blocked) {
+            st->cu.cuMemFree_v2(st->cu.lora_scratch);
+        }
+        if (st->cu.lora_scratch_done) {
+            if (!cap_blocked && st->cu.cuEventDestroy_v2) st->cu.cuEventDestroy_v2(st->cu.lora_scratch_done);
+            else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)st->cu.lora_scratch_done);
+        }
     }
     st->cu.lora_scratch = 0;
     st->cu.lora_scratch_bytes = 0;
     st->cu.lora_scratch_done = NULL;
     st->cu.lora_scratch_stream = NULL;
     for (size_t i = 0; i < sizeof(st->cu.lora_mod) / sizeof(st->cu.lora_mod[0]); ++i) {
-        if (st->cu.loaded && st->cu.lora_mod[i]) st->cu.cuModuleUnload(st->cu.lora_mod[i]);
+        if (st->cu.loaded && st->cu.lora_mod[i]) {
+            if (!cap_blocked && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(st->cu.lora_mod[i]);
+            else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)st->cu.lora_mod[i]);
+        }
         st->cu.lora_mod[i] = NULL;
     }
     memset(st->cu.lora_fn, 0, sizeof(st->cu.lora_fn));
@@ -1407,7 +1416,14 @@ static int rt_lora_qlora(RtState *st, char **arg, int nargs, bool reverse,
             if (cb->loaded && cb->handle && cb->cublasGemmEx && need <= RT_LORA_SCRATCH_MAX &&
                 gid > 0 && gid < RT_MAX_CGRAPHS) {
                 graph_ws = rt_cublaslt_classic_graph_workspace(st);
-                if (graph_ws) scratch = rt_ml_capture_ws(st, gid, &st->cgraphs[gid].lora_ws, (size_t)need);
+                if (graph_ws) {
+                    scratch = rt_cg_capture_stream_ws(st, gid, &st->cgraphs[gid].lora_ws, st->cu.stream, (size_t)need);
+                    if (st->poisoned) {
+                        strcpy(code, "ERR_SESSION_POISONED");
+                        snprintf(error, size, "LoRA capture workspace allocation poisoned session");
+                        return -1;
+                    }
+                }
             }
         } else {
             int ready = rt_lora_reserve(st, need, code, error, size);

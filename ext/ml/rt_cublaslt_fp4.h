@@ -8990,12 +8990,16 @@ static inline void rt_fp4_lt_shutdown(void *vst) {
         if (fs->pref) { st->cublaslt->pref_destroy(fs->pref); fs->pref = NULL; }
         if (fs->no_ws_pref) { st->cublaslt->pref_destroy(fs->no_ws_pref); fs->no_ws_pref = NULL; }
     }
-    if (st->cu.loaded) {
+    bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
+    if (st->cu.loaded && !st->poisoned && !cap_blocked) {
         if (fs->ws_eager && st->cu.cuMemFree_v2) { (void)st->cu.cuMemFree_v2(fs->ws_eager); fs->ws_eager = 0; }
         if (fs->ws_graph && st->cu.cuMemFree_v2) { (void)st->cu.cuMemFree_v2(fs->ws_graph); fs->ws_graph = 0; }
         if (fs->ev_start && st->cu.cuEventDestroy_v2) { (void)st->cu.cuEventDestroy_v2(fs->ev_start); fs->ev_start = NULL; }
         if (fs->ev_stop && st->cu.cuEventDestroy_v2) { (void)st->cu.cuEventDestroy_v2(fs->ev_stop); fs->ev_stop = NULL; }
         if (fs->mod && st->cu.cuModuleUnload) { (void)st->cu.cuModuleUnload(fs->mod); fs->mod = NULL; }
+    } else if (cap_blocked && fs->mod) {
+        (void)rt_cublas_defer_stuck_handle((void *)fs->mod);
+        fs->mod = NULL;
     }
     free(fs);
     st->fp4_lt_state = NULL;

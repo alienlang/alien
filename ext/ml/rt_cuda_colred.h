@@ -381,15 +381,22 @@ static bool rt_cuda_ensure_colred_mod(RtState *st) {
 /* Releases the session partial buffer, its event and the module at CUDA shutdown (after every
  * graph that may reference the module is gone; no graph ever references the session buffer). */
 static void rt_cuda_colred_teardown(RtState *st) {
-    if (st->colred_ev_pending && st->colred_ev && st->cu.cuEventSynchronize)
+    bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
+    if (!cap_blocked && st->colred_ev_pending && st->colred_ev && st->cu.cuEventSynchronize)
         (void)st->cu.cuEventSynchronize(st->colred_ev);
     st->colred_ev_pending = false;
-    if (st->colred_eager_ws && st->cu.cuMemFree_v2) (void)st->cu.cuMemFree_v2(st->colred_eager_ws);
+    if (!cap_blocked && st->colred_eager_ws && st->cu.cuMemFree_v2) (void)st->cu.cuMemFree_v2(st->colred_eager_ws);
     st->colred_eager_ws = 0;
     st->colred_eager_bytes = st->colred_eager_alloc = 0;
-    if (st->colred_ev && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(st->colred_ev);
+    if (st->colred_ev) {
+        if (!cap_blocked && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(st->colred_ev);
+        else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)st->colred_ev);
+    }
     st->colred_ev = NULL;
-    if (st->cu.colred_mod && st->cu.cuModuleUnload) st->cu.cuModuleUnload(st->cu.colred_mod);
+    if (st->cu.colred_mod) {
+        if (!cap_blocked && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(st->cu.colred_mod);
+        else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)st->cu.colred_mod);
+    }
     st->cu.colred_mod = NULL;
     for (int i = 0; i < RT_COLRED_NFN; ++i) st->cu.fn_colred[i] = NULL;
 }

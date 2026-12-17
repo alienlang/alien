@@ -313,6 +313,7 @@ static void rt_p2p_ar_on_stream_sync(CUstream stream);
 static bool rt_p2p_ar_order_before_graph(RtState *st, CUstream stream, char *errcode, char *errbuf, size_t errsz);
 static void rt_p2p_ar_unload_mod(RtState *st);
 static void rt_nccl_comm_free_group(RtState *st, RtDistGroup *pg);
+static ncclResult_t (*rt_nccl_p2p_abort_fn(bool resolve))(ncclComm_t);
 static bool rt_nccl_comm_order_sync_op(RtState *st, RtDistGroup *pg,
                                        char *errcode, char *errbuf, size_t errsz);
 
@@ -1182,7 +1183,7 @@ static bool dist_host_to_slot(RtState *st, RtSlot *s, const void *src, size_t nb
  * Process Group Lifecycle: INIT / DESTROY / CLEANUP
  * ------------------------------------------------------------------------- */
 
-static void rt_dist_close_group(RtDistGroup *pg) {
+static void rt_dist_close_group_ex(RtDistGroup *pg, bool cap_blocked) {
     if (!pg->active) return;
     pg->owner = NULL;
     if (pg->is_nccl) rt_os_group_closing((int)(pg - g_dist_groups));
@@ -1191,10 +1192,21 @@ static void rt_dist_close_group(RtDistGroup *pg) {
     if (pg->send_fd >= 0) { close(pg->send_fd); pg->send_fd = -1; }
     if (pg->recv_fd >= 0) { close(pg->recv_fd); pg->recv_fd = -1; }
     if (pg->is_nccl && pg->nccl_comm && g_nccl.loaded) {
-        /* ncclCommDestroy waits for in-flight device work; an aborted group may have a
-         * collective that will never complete, so tear it down with ncclCommAbort. */
-        if (pg->aborted && g_nccl.ncclCommAbort) (void)g_nccl.ncclCommAbort(pg->nccl_comm);
-        else if (g_nccl.ncclCommDestroy) (void)g_nccl.ncclCommDestroy(pg->nccl_comm);
+        /* ncclCommDestroy waits for in-flight device work and calls cudaDeviceSynchronize;
+         * under stuck capture or an already-aborted group, use ncclCommAbort or quarantine the
+         * communicator in the process-lifetime deferred owner rather than blocking/syncing. */
+        bool must_abort = cap_blocked || pg->aborted;
+        ncclResult_t (*fn_abort)(ncclComm_t) =
+            g_nccl.ncclCommAbort ? g_nccl.ncclCommAbort : rt_nccl_p2p_abort_fn(must_abort);
+        if (must_abort) {
+            if (fn_abort) {
+                (void)fn_abort(pg->nccl_comm);
+            } else {
+                (void)rt_cublas_defer_stuck_handle((void *)pg->nccl_comm);
+            }
+        } else if (g_nccl.ncclCommDestroy) {
+            (void)g_nccl.ncclCommDestroy(pg->nccl_comm);
+        }
         pg->nccl_comm = NULL;
     }
     pg->active = false;
@@ -1203,14 +1215,19 @@ static void rt_dist_close_group(RtDistGroup *pg) {
     if (idx >= 0 && idx < RT_MAX_DIST_GROUPS) g_dist_close_gen[idx]++;
 }
 
+static void rt_dist_close_group(RtDistGroup *pg) {
+    rt_dist_close_group_ex(pg, false);
+}
+
 static void rt_dist_cleanup_all(RtState *st) {
+    bool cap_blocked = st && (st->cu.is_capturing || st->cu.capture_stuck);
     rt_fx_shutdown(st);
     for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
         if (g_dist_groups[i].active) {
             char ec[64] = {0}, eb[256] = {0};
             (void)rt_p2p_ar_free_group(st, &g_dist_groups[i], true, 2000, ec, eb, sizeof(eb));
             rt_nccl_comm_free_group(st, &g_dist_groups[i]);
-            rt_dist_close_group(&g_dist_groups[i]);
+            rt_dist_close_group_ex(&g_dist_groups[i], cap_blocked);
         }
     }
     rt_p2p_ar_unload_mod(st);
@@ -1218,13 +1235,14 @@ static void rt_dist_cleanup_all(RtState *st) {
 
 /* Releases the process groups one in-process context created (its destroy while other contexts stay live). */
 static void rt_dist_cleanup_owner(RtState *st) {
+    bool cap_blocked = st && (st->cu.is_capturing || st->cu.capture_stuck);
     for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
         if (g_dist_groups[i].active && g_dist_groups[i].owner == (const void *)st) {
             char ec[64] = {0}, eb[256] = {0};
             (void)rt_p2p_ar_free_group(st, &g_dist_groups[i], true, 2000, ec, eb, sizeof(eb));
             /* Same teardown as rt_dist_cleanup_all: drain the comm stream and release its wire buffers and events. */
             rt_nccl_comm_free_group(st, &g_dist_groups[i]);
-            rt_dist_close_group(&g_dist_groups[i]);
+            rt_dist_close_group_ex(&g_dist_groups[i], cap_blocked);
             /* Like rt_dist_destroy: a latched P2P watchdog / stale-replay flag must not fail a surviving context
              * once the slot reads inactive (the control block itself outlives the group until cleanup_all). */
             rt_p2p_ar_clear_ctrl(i);

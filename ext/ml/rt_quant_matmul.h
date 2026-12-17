@@ -185,12 +185,21 @@ static void rt_quant_matmul_teardown(void *st_ptr) {
             if (qs->lt_cache[i].used) rt_qm_lt_entry_destroy(st->cublaslt, &qs->lt_cache[i]);
         }
     }
+    bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
     for (int i = 0; i < qs->n_sw; ++i) {
-        if (qs->sw[i].aq_buf) (void)rt_cuda_free_quiesced(st, qs->sw[i].aq_buf);
-        if (qs->sw[i].as_buf) (void)rt_cuda_free_quiesced(st, qs->sw[i].as_buf);
-        if (qs->sw[i].i32_buf) (void)rt_cuda_free_quiesced(st, qs->sw[i].i32_buf);
+        if (!cap_blocked) {
+            if (qs->sw[i].aq_buf) (void)rt_cuda_free_quiesced(st, qs->sw[i].aq_buf);
+            if (qs->sw[i].as_buf) (void)rt_cuda_free_quiesced(st, qs->sw[i].as_buf);
+            if (qs->sw[i].i32_buf) (void)rt_cuda_free_quiesced(st, qs->sw[i].i32_buf);
+        }
     }
-    if (qs->mod && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(qs->mod);
+    if (qs->mod) {
+        if (st->cu.loaded && !st->poisoned && !cap_blocked && st->cu.cuModuleUnload) {
+            (void)st->cu.cuModuleUnload(qs->mod);
+        } else if (cap_blocked) {
+            (void)rt_cublas_defer_stuck_handle((void *)qs->mod);
+        }
+    }
     free(qs);
     st->cu.qm_state = NULL;
     st->cu.qm_teardown = NULL;

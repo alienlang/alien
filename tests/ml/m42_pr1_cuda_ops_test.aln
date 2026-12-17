@@ -4,9 +4,11 @@
 ;;;   * All 31 PTX kernels emitted by ml.cuda_pr1_ptx_elem and ml.cuda_pr1_ptx_tc carry .version 7.0/7.4,
 ;;;     .target sm_80, .address_size 64, valid .visible .entry headers, and zero used_bytes_mask pragmas.
 ;;;   * Strict IEEE FP32 guarantee: zero manual .approx, .ftz, or .tf32 instructions on every FP32 kernel.
-;;;   * Softmax sentinel safety: all SDPA kernels use -FLT_MAX (0fFF7FFFFF) with zero -1000.0f sentinel,
-;;;     minimax degree-6 subnormal (-150/+24/2^-24) + NaN propagation (setp.neu.f32) in strict-IEEE FP32 SDPA.
-;;;   * Host minimax degree-6 exp2 accuracy, IEEE FP32 subnormal preservation (8.1941e-40), and NaN propagation.
+;;;   * Softmax sentinel safety: all SDPA kernels use -FLT_MAX (0fFF7FFFFF) or -inf (0fFF800000) with zero -1000.0f sentinel,
+;;;     shared c0=1.0f degree-5 minimax subnormal (-150/+24/2^-24) + NaN propagation (setp.neu.f32) in strict-IEEE FP32 SDPA.
+;;;   * Host shared c0=1.0f degree-5 minimax exp2 accuracy (exp2(0)==1.0, exp2(x)<=1.0), subnormals (8.1941e-40), and NaN.
+;;;   * Exact PTX structural pins: both emit-ieee-exp2 & emit-ieee-exp2-pair Horner chains, 52224 B dyn SMEM,
+;;;     diagonal causal mask setp.gt.u32, bar.sync / cp.async.wait_group placement, and sP stride 72.
 ;;;   * Exact PTX FastDiv math for d in {1, 2, 3, 7, 15, 30, 120, 528, 1056, 2^31-1} and u32 boundary n values.
 ;;;   * Fail-closed positive and negative guard coverage across all 16 validators in ml.cuda_pr1_ops.
 
@@ -83,8 +85,8 @@
 (def- max-f64 ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
 (def- round-f64 ((x f64)) -> f64 (f64 (int (if (f64< x 0.0) (f64- x 0.5) (f64+ x 0.5)))))
 
-;; Evaluates the degree-6 Chebyshev minimax polynomial of emit-ieee-exp2 on host f64 and verifies
-;; accuracy across normal + subnormal [-149, 0], underflow < -150, and NaN propagation.
+;; Evaluates the shipped shared c0=1.0f degree-5 minimax polynomial (0x3AAC2730..0x3F800000) of
+;; emit-ieee-exp2 and emit-ieee-exp2-pair with exact +24 / 2^-24 subnormal scaling and NaN propagation.
 (def- sim-minimax-exp2 ((x f64)) -> f64
   (cond
     ((not (f64= x x)) x)
@@ -92,36 +94,48 @@
     (t
      (let* ((sub (f64< x -126.0))
             (z (if sub (f64+ x 24.0) x))
-            (n (round-f64 z))
-            (f (f64- z n))
-            (p (f64+ 0.0013400428 (f64* f 0.0001546144485)))
-            (p (f64+ 0.009618056938 (f64* f p)))
-            (p (f64+ 0.05550327152 (f64* f p)))
-            (p (f64+ 0.2402265072 (f64* f p)))
-            (p (f64+ 0.6931471825 (f64* f p)))
+            (zc (if (f64< z -126.0) -126.0 z))
+            (n (round-f64 zc))
+            (f (f64- zc n))
+            (p (f64+ 0.0096721434965729713 (f64* f 0.0013134237378835678)))
+            (p (f64+ 0.05551200732588768 (f64* f p)))
+            (p (f64+ 0.24022230505943298 (f64* f p)))
+            (p (f64+ 0.69314658641815186 (f64* f p)))
             (p (f64+ 1.0 (f64* f p)))
             (out (f64* p (mp/exp2 n))))
        (if sub (f64* out (f64/ 1.0 16777216.0)) out)))))
+
+;; Checks accuracy, non-negativity, and exp2(x) <= 1.0 monotonicity bound at one x <= 0.0.
+(def- check-exp2-point ((x f64)) -> i64
+  (let* ((got (sim-minimax-exp2 x))
+         (ref (mp/exp2 x))
+         (rel (f64/ (abs-f64 (f64- got ref)) (max-f64 ref 1e-45))))
+    (assert-true (and (f64= got got) (not (f64< got 0.0)) (not (f64> got 1.0)))
+                 (cat "exp2 out of [0,1] at x=" (f64->str x) " got=" (f64->str got)))
+    (assert-true (f64< rel 2.5e-7) (cat "exp2 rel err too large at x=" (f64->str x) " rel=" (f64->str rel)))
+    0))
 
 ;; Dense fractional-offset minimax verification across [-149, 0] (step 0.05 = 2981 points).
 (def- check-exp2-loop ((i i64) (imax i64)) -> i64
   (if (fx> i imax)
     0
-    (let* ((x (f64- 0.0 (f64* (f64 i) 0.05)))
-           (got (sim-minimax-exp2 x))
-           (ref (mp/exp2 x))
-           (rel (f64/ (abs-f64 (f64- got ref)) (max-f64 ref 1e-45))))
-      (assert-true (f64< rel 5e-7) (cat "exp2 rel err too large at x=" (f64->str x) " rel=" (f64->str rel)))
+    (progn
+      (check-exp2-point (f64- 0.0 (f64* (f64 i) 0.05)))
       (check-exp2-loop (fx+ i 1) imax))))
 
 (def- check-ieee-exp2 () -> i64
+  (assert-true (f64= (sim-minimax-exp2 0.0) 1.0) "exp2(+0.0) must be bit-exact 1.0")
+  (assert-true (f64= (sim-minimax-exp2 -0.0) 1.0) "exp2(-0.0) must be bit-exact 1.0")
   (check-exp2-loop 0 2980)
+  (check-exp2-point -1e-7) (check-exp2-point -1e-6) (check-exp2-point -0.001)
+  (check-exp2-point -0.4999) (check-exp2-point -0.5) (check-exp2-point -126.0)
+  (check-exp2-point -126.0001) (check-exp2-point -149.0) (check-exp2-point -150.0)
   (let* ((sol-x -129.8400357)
          (sol-got (sim-minimax-exp2 sol-x))
          (sol-ref (mp/exp2 sol-x))
          (sol-rel (f64/ (abs-f64 (f64- sol-got sol-ref)) sol-ref)))
     (assert-true (f64> sol-got 1e-41) "subnormal must not flush to zero")
-    (assert-true (f64< sol-rel 5e-7) "subnormal 8.1941e-40 accuracy"))
+    (assert-true (f64< sol-rel 2.5e-7) "subnormal 8.1941e-40 accuracy"))
   (assert-true (f64= (sim-minimax-exp2 -151.0) 0.0) "underflow below -150 -> 0.0")
   (let ((nan-out (sim-minimax-exp2 (f64/ 0.0 0.0))))
     (assert-true (not (f64= nan-out nan-out)) "NaN must propagate as NaN"))
@@ -334,8 +348,59 @@
                      (s/ends-with op (cat ", %fsc, " bias-reg ";")))))
       (count-fma-bias (cdr lines) dst-pfx bias-reg (if hit (fx+ acc 1) acc)))))
 
-;; Verifies all 31 Pure-Alien PR #1 PTX kernels, minimax subnormal/NaN exp2, FastDiv math, and fail-closed guards.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+;; Counts non-overlapping occurrences of substring needle in haystack starting at pos.
+(def- count-substr-from ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((idx (string-find hay needle pos)))
+    (if (fx< idx 0)
+      acc
+      (count-substr-from hay needle (fx+ idx (len needle)) (fx+ acc 1)))))
+
+;; Counts non-overlapping occurrences of substring needle in haystack.
+(def- count-substr ((hay str) (needle str)) -> i64
+  (count-substr-from hay needle 0 0))
+
+;; Counts trimmed PTX lines matching both leading prefix and trailing suffix.
+(def- count-lines-pfx-sfx ((lines (list str)) (pfx str) (sfx str) (acc i64)) -> i64
+  (if (null lines)
+    acc
+    (let ((op (s/trim (car lines))))
+      (count-lines-pfx-sfx (cdr lines) pfx sfx
+                           (if (and (s/starts-with op pfx) (s/ends-with op sfx)) (fx+ acc 1) acc)))))
+
+;; Counts exact adjacent underflow-clamp pairs: `setp.lt.f32 %p5, ..., 0fC3160000;` followed
+;; immediately by `selp.f32 <dst>, 0f00000000, <dst>, %p5;` (pins exact +0.0 flush at all 72 sites).
+(def- count-adj-underflow-flush ((lines (list str)) (acc i64)) -> i64
+  (if (or (null lines) (null (cdr lines)))
+    acc
+    (let* ((a (s/trim (car lines)))
+           (b (s/trim (cadr lines)))
+           (hit (and (s/starts-with a "setp.lt.f32 %p5, ")
+                     (s/ends-with a ", 0fC3160000;")
+                     (or (equal b "selp.f32 %fal, 0f00000000, %fal, %p5;")
+                         (equal b "selp.f32 %ft1, 0f00000000, %ft1, %p5;")))))
+      (count-adj-underflow-flush (cdr lines) (if hit (fx+ acc 1) acc)))))
+
+;; Counts exact 3-line underflow+NaN tails for destination register `dst`:
+;; `selp.f32 <dst>, 0f00000000, <dst>, %p5;` -> `setp.neu.f32 %p5, <src>, <src>;` -> `selp.f32 <dst>, <src>, <dst>, %p5;`.
+(def- count-adj-nan-prop ((lines (list str)) (dst str) (acc i64)) -> i64
+  (if (or (null lines) (null (cdr lines)) (null (cddr lines)))
+    acc
+    (let* ((a (s/trim (car lines)))
+           (b (s/trim (cadr lines)))
+           (c (s/trim (car (cddr lines))))
+           (hit (if (and (equal a (cat "selp.f32 " dst ", 0f00000000, " dst ", %p5;"))
+                         (s/starts-with b "setp.neu.f32 %p5, "))
+                  (let ((comma (string-find b ", " 18)))
+                    (if (fx> comma 18)
+                      (let ((src (sub b 18 comma)))
+                        (and (equal b (cat "setp.neu.f32 %p5, " src ", " src ";"))
+                             (equal c (cat "selp.f32 " dst ", " src ", " dst ", %p5;"))))
+                      nil))
+                  nil)))
+      (count-adj-nan-prop (cdr lines) dst (if hit (fx+ acc 1) acc)))))
+
+;; Verifies the 27 non-SDPA elementwise, padding, conv, and Winograd PTX kernels.
+(def- check-elem-tc-ptx () -> i64
   (check-ptx "pr1_rope_il_bf16" (pe/pr1-rope-il-bf16-ptx) nil)
   (check-ptx "pr1_rope_il_f32" (pe/pr1-rope-il-f32-ptx) t)
   (let ((p1b (pe/pr1-pad1d-const-bf16-ptx))
@@ -381,80 +446,143 @@
   (check-ptx "pr1_wino1d4_in_f32" (ptc/pr1-wino1d4-in-f32-ptx) t)
   (check-ptx "pr1_wino1d4_out_f32" (ptc/pr1-wino1d4-out-f32-ptx) t)
   (check-ptx "pr1_conv2d_3x3_bf16" (ptc/pr1-conv2d-3x3-bf16-ptx) nil)
-  (let ((sb (ptc/pr1-sdpa-bias-bf16-d64-ptx))
-        (sf (ptc/pr1-sdpa-full-bf16-d128-ptx))
-        (sc (ptc/pr1-sdpa-causal-f32-d64-ptx))
-        (scb (ptc/pr1-sdpa-causal-bf16-d64-ptx)))
+  0)
+
+;; Verifies the 3 BF16 SDPA PTX kernels (sentinels, SMEM alignment, FMA guards, and post-ex2 masks).
+(def- check-sdpa-bf16-ptx () -> i64
+  (let* ((sb (ptc/pr1-sdpa-bias-bf16-d64-ptx))
+         (sf (ptc/pr1-sdpa-full-bf16-d128-ptx))
+         (scb (ptc/pr1-sdpa-causal-bf16-d64-ptx))
+         (sb-lines (s/split-lines sb))
+         (sf-lines (s/split-lines sf))
+         (scb-lines (s/split-lines scb)))
     (check-ptx "pr1_sdpa_bias_bf16_d64" sb nil)
     (check-ptx "pr1_sdpa_full_bf16_d128" sf nil)
-    (check-ptx "pr1_sdpa_causal_f32_d64" sc t)
     (check-ptx "pr1_sdpa_causal_bf16_d64" scb nil)
-    (let ((sb-lines (s/split-lines sb))
-          (sf-lines (s/split-lines sf))
-          (scb-lines (s/split-lines scb))
-          (sc-lines (s/split-lines sc)))
-      (assert-true (and (s/contains sb "0fFF7FFFFF") (null (s/contains sb "0fC47A0000"))
-                        (not (has-premax-score-mul sb-lines "0f3FB8AA3B"))
-                        (fx= (count-adj-sub-mul sb-lines "%ft0" "0f3FB8AA3B" nil 0) 9)
-                        (fx= (count-adj-sub-mul sb-lines "%ft1" "0f3FB8AA3B" nil 0) 9)
-                        (fx= (count-adj-sub-mul sb-lines "%ft2" "0f3FB8AA3B" nil 0) 8)
-                        (fx= (count-adj-sub-mul sb-lines "%ft3" "0f3FB8AA3B" nil 0) 8))
-                   "sdpa bias -FLT_MAX + all 34 log2(e) muls immediately follow matching sub.f32")
-      (assert-true (and (s/contains sf "0fFF7FFFFF") (null (s/contains sf "0fC47A0000"))
-                        (s/contains sf ".shared .align 256 .b8 sK0[16384];")
-                        (s/contains sf ".shared .align 256 .b8 sK1[16384];")
-                        (s/contains sf ".shared .align 256 .b8 sV[16384];")
-                        (not (has-premax-score-mul sf-lines "%fsc"))
-                        (has-ordered-fma-guard sf "L_sm_safe")
-                        (fx= (count-fma-bias sf-lines "%ft0," "%al0" 0) 8)
-                        (fx= (count-fma-bias sf-lines "%ft1," "%al0" 0) 8)
-                        (fx= (count-fma-bias sf-lines "%ft0," "%al1" 0) 8)
-                        (fx= (count-fma-bias sf-lines "%ft1," "%al1" 0) 8)
-                        (fx= (count-adj-sub-mul sf-lines "%ft0" "%fsc" nil 0) 17)
-                        (fx= (count-adj-sub-mul sf-lines "%ft1" "%fsc" nil 0) 17))
-                   "sdpa full128 .align 256 + -FLT_MAX + ordered <256.0f FMA guard + 32 FMA al0/al1 + 34 safe post-max muls")
-      (assert-true (and (s/contains scb "0fFF7FFFFF") (null (s/contains scb "0fC47A0000"))
-                        (s/contains scb ".shared .align 128 .b8 sK0[8192];")
-                        (s/contains scb ".shared .align 128 .b8 sK1[8192];")
-                        (s/contains scb ".shared .align 128 .b8 sV0[8192];")
-                        (s/contains scb ".shared .align 128 .b8 sV1[8192];")
-                        (not (has-premax-score-mul scb-lines "%fsc"))
-                        (has-ordered-fma-guard scb "L_sm_diag_p")
-                        (fx= (count-fma-bias scb-lines "%ft0," "%al0" 0) 8)
-                        (fx= (count-fma-bias scb-lines "%ft1," "%al0" 0) 8)
-                        (fx= (count-fma-bias scb-lines "%ft2," "%al1" 0) 8)
-                        (fx= (count-fma-bias scb-lines "%ft3," "%al1" 0) 8)
-                        (fx= (count-adj-sub-mul scb-lines "%ft0" "%fsc" nil 0) 9)
-                        (fx= (count-adj-sub-mul scb-lines "%ft1" "%fsc" nil 0) 9)
-                        (fx= (count-adj-sub-mul scb-lines "%ft2" "%fsc" nil 0) 8)
-                        (fx= (count-adj-sub-mul scb-lines "%ft3" "%fsc" nil 0) 8)
-                        (fx= (count-causal-mask-reg scb-lines "%ft0" "%r21" "%r27" nil 0) 8)
-                        (fx= (count-causal-mask-reg scb-lines "%ft1" "%r22" "%r27" nil 0) 8)
-                        (fx= (count-causal-mask-reg scb-lines "%ft2" "%r21" "%r28" nil 0) 8)
-                        (fx= (count-causal-mask-reg scb-lines "%ft3" "%r22" "%r28" nil 0) 8))
-                   "sdpa causal bf16 4x .align 128 + ordered <256.0f FMA guard + 32 FMA al0/al1 + 34 post-max muls + 4x8 exact col/row post-ex2 masks")
-      (assert-true (and (equal sc (pf32/pr1-sdpa-causal-f32-d64-ptx))
-                        (s/contains sc "0fFF800000")
-                        (null (s/contains sc "0f3F800001"))
-                        (not (has-premax-score-mul sc-lines "%fsc"))
-                        (fx= (count-fma-bias sc-lines "%qa" "%fal" 0) 0)
-                        (fx= (count-adj-sub-mul sc-lines "%ft0" "%fsc" nil 0) 8)
-                        (fx= (count-adj-sub-mul sc-lines "%qa0" "%fsc" nil 0) 8)
-                        (fx= (count-adj-sub-mul sc-lines "%qa7" "%fsc" nil 0) 8)
-                        (s/contains sc "setp.ge.f32 %p4, %qa0, 0fC2FC0000;")
-                        (s/contains sc "setp.ge.and.f32 %p4, %qa7, 0fC2FC0000, %p4;")
-                        (s/contains sc "0f3AAC2730") (s/contains sc "0f3C1E77E9")
-                        (s/contains sc "0f3D63608F") (s/contains sc "0f3E75FCD6")
-                        (s/contains sc "0f3F31720E") (s/contains sc "0f3F800000")
-                        (s/contains sc "0f33800000") (s/contains sc "0fC3160000")
-                        (s/contains sc "setp.neu.f32")
-                        (s/contains sc "L_dpv_m:")
-                        (s/contains sc "setp.le.u32 %p0, %r13, %r6;")
-                        (s/contains sc "@%p0 fma.rn.f32 %o0,")
-                        (s/contains sc "@%p1 fma.rn.f32 %o8,")
-                        (s/contains sc "@%p2 fma.rn.f32 %o16,")
-                        (s/contains sc "@%p3 fma.rn.f32 %o24,"))
-                   "sdpa causal f32 exact (s-m)*fsc centering + shared c0=1.0f deg-5 minimax + predicated L_dpv_m causal V mask + subnormals + NaN")))
+    (assert-true (and (s/contains sb "0fFF7FFFFF") (null (s/contains sb "0fC47A0000"))
+                      (not (has-premax-score-mul sb-lines "0f3FB8AA3B"))
+                      (fx= (count-adj-sub-mul sb-lines "%ft0" "0f3FB8AA3B" nil 0) 9)
+                      (fx= (count-adj-sub-mul sb-lines "%ft1" "0f3FB8AA3B" nil 0) 9)
+                      (fx= (count-adj-sub-mul sb-lines "%ft2" "0f3FB8AA3B" nil 0) 8)
+                      (fx= (count-adj-sub-mul sb-lines "%ft3" "0f3FB8AA3B" nil 0) 8))
+                 "sdpa bias -FLT_MAX + all 34 log2(e) muls immediately follow matching sub.f32")
+    (assert-true (and (s/contains sf "0fFF7FFFFF") (null (s/contains sf "0fC47A0000"))
+                      (s/contains sf ".shared .align 256 .b8 sK0[16384];")
+                      (s/contains sf ".shared .align 256 .b8 sK1[16384];")
+                      (s/contains sf ".shared .align 256 .b8 sV[16384];")
+                      (not (has-premax-score-mul sf-lines "%fsc"))
+                      (has-ordered-fma-guard sf "L_sm_safe")
+                      (fx= (count-fma-bias sf-lines "%ft0," "%al0" 0) 8)
+                      (fx= (count-fma-bias sf-lines "%ft1," "%al0" 0) 8)
+                      (fx= (count-fma-bias sf-lines "%ft0," "%al1" 0) 8)
+                      (fx= (count-fma-bias sf-lines "%ft1," "%al1" 0) 8)
+                      (fx= (count-adj-sub-mul sf-lines "%ft0" "%fsc" nil 0) 17)
+                      (fx= (count-adj-sub-mul sf-lines "%ft1" "%fsc" nil 0) 17))
+                 "sdpa full128 .align 256 + -FLT_MAX + ordered <256.0f FMA guard + 32 FMA al0/al1 + 34 safe post-max muls")
+    (assert-true (and (s/contains scb "0fFF7FFFFF") (null (s/contains scb "0fC47A0000"))
+                      (s/contains scb ".shared .align 128 .b8 sK0[8192];")
+                      (s/contains scb ".shared .align 128 .b8 sK1[8192];")
+                      (s/contains scb ".shared .align 128 .b8 sV0[8192];")
+                      (s/contains scb ".shared .align 128 .b8 sV1[8192];")
+                      (not (has-premax-score-mul scb-lines "%fsc"))
+                      (has-ordered-fma-guard scb "L_sm_diag_p")
+                      (fx= (count-fma-bias scb-lines "%ft0," "%al0" 0) 8)
+                      (fx= (count-fma-bias scb-lines "%ft1," "%al0" 0) 8)
+                      (fx= (count-fma-bias scb-lines "%ft2," "%al1" 0) 8)
+                      (fx= (count-fma-bias scb-lines "%ft3," "%al1" 0) 8)
+                      (fx= (count-adj-sub-mul scb-lines "%ft0" "%fsc" nil 0) 9)
+                      (fx= (count-adj-sub-mul scb-lines "%ft1" "%fsc" nil 0) 9)
+                      (fx= (count-adj-sub-mul scb-lines "%ft2" "%fsc" nil 0) 8)
+                      (fx= (count-adj-sub-mul scb-lines "%ft3" "%fsc" nil 0) 8)
+                      (fx= (count-causal-mask-reg scb-lines "%ft0" "%r21" "%r27" nil 0) 8)
+                      (fx= (count-causal-mask-reg scb-lines "%ft1" "%r22" "%r27" nil 0) 8)
+                      (fx= (count-causal-mask-reg scb-lines "%ft2" "%r21" "%r28" nil 0) 8)
+                      (fx= (count-causal-mask-reg scb-lines "%ft3" "%r22" "%r28" nil 0) 8))
+                 "sdpa causal bf16 4x .align 128 + ordered <256.0f FMA guard + 32 FMA al0/al1 + 34 post-max muls + 4x8 exact col/row post-ex2 masks")
+    0))
+
+;; Verifies strict-IEEE FP32 causal SDPA PTX (Horner minimax exp2, subnormal/NaN tails, SMEM, and barriers).
+(def- check-sdpa-f32-ptx () -> i64 (!fs-ro)
+  (let* ((sc (ptc/pr1-sdpa-causal-f32-d64-ptx))
+         (sc-lines (s/split-lines sc))
+         (slow-horner (string-join
+                        (list "  fma.rn.f32 %ft7, 0f3AAC2730, %ft6, 0f3C1E77E9;"
+                              "  fma.rn.f32 %ft7, %ft7, %ft6, 0f3D63608F;"
+                              "  fma.rn.f32 %ft7, %ft7, %ft6, 0f3E75FCD6;"
+                              "  fma.rn.f32 %ft7, %ft7, %ft6, 0f3F31720E;"
+                              "  fma.rn.f32 %ft7, %ft7, %ft6, 0f3F800000;")
+                        "\n"))
+         (pair-horner (string-join
+                        (list "  fma.rn.f32 %ka0, 0f3AAC2730, %ft6, 0f3C1E77E9;"
+                              "  fma.rn.f32 %ka1, 0f3AAC2730, %ft7, 0f3C1E77E9;"
+                              "  fma.rn.f32 %ka0, %ka0, %ft6, 0f3D63608F;"
+                              "  fma.rn.f32 %ka1, %ka1, %ft7, 0f3D63608F;"
+                              "  fma.rn.f32 %ka0, %ka0, %ft6, 0f3E75FCD6;"
+                              "  fma.rn.f32 %ka1, %ka1, %ft7, 0f3E75FCD6;"
+                              "  fma.rn.f32 %ka0, %ka0, %ft6, 0f3F31720E;"
+                              "  fma.rn.f32 %ka1, %ka1, %ft7, 0f3F31720E;"
+                              "  fma.rn.f32 %ka0, %ka0, %ft6, 0f3F800000;"
+                              "  fma.rn.f32 %ka1, %ka1, %ft7, 0f3F800000;")
+                        "\n"))
+         (ops-src (read-file "lib/ml/cuda_pr1_ops.aln")))
+    (check-ptx "pr1_sdpa_causal_f32_d64" sc t)
+    (assert-true (and (equal sc (pf32/pr1-sdpa-causal-f32-d64-ptx))
+                      (s/contains sc "0fFF800000")
+                      (null (s/contains sc "0f3F800001"))
+                      (null (s/contains sc "0f3F800002"))
+                      (not (has-premax-score-mul sc-lines "%fsc"))
+                      (fx= (count-fma-bias sc-lines "%qa" "%fal" 0) 0)
+                      (fx= (count-adj-sub-mul sc-lines "%ft0" "%fsc" nil 0) 8)
+                      (fx= (count-adj-sub-mul sc-lines "%qa0" "%fsc" nil 0) 8)
+                      (fx= (count-adj-sub-mul sc-lines "%qa7" "%fsc" nil 0) 8)
+                      (s/contains sc "setp.ge.f32 %p4, %qa0, 0fC2FC0000;")
+                      (s/contains sc "setp.ge.and.f32 %p4, %qa7, 0fC2FC0000, %p4;")
+                      (fx= (count-substr sc slow-horner) 72)
+                      (fx= (count-substr sc pair-horner) 32))
+                 "sdpa causal f32 exact (s-m)*fsc + both c0=1.0f deg-5 Horner paths (72 slow + 32 pair)")
+    (assert-true (and (fx= (count-substr sc "  add.s32 %r30, %r30, 127;") 104)
+                      (fx= (count-substr sc "  shl.b32 %r30, %r30, 23;") 104)
+                      (fx= (count-substr sc "  add.s32 %r24, %r24, 127;") 32)
+                      (fx= (count-substr sc "  shl.b32 %r24, %r24, 23;") 32)
+                      (fx= (count-lines-pfx-sfx sc-lines "add.f32 %ft4, " ", 0f41C00000;" 0) 72)
+                      (fx= (count-lines-pfx-sfx sc-lines "mul.f32 %ft5, " ", 0f33800000;" 0) 72)
+                      (fx= (fx+ (count-substr sc "  selp.f32 %fal, %ft5, %fal, %p5;")
+                                (count-substr sc "  selp.f32 %ft1, %ft5, %ft1, %p5;")) 72)
+                      (fx= (count-adj-underflow-flush sc-lines 0) 72)
+                      (fx= (count-adj-nan-prop sc-lines "%fal" 0) 8)
+                      (fx= (count-adj-nan-prop sc-lines "%ft1" 0) 64)
+                      (fx= (count-lines-pfx-sfx sc-lines "setp.lt.f32 %p5, " ", 0fC2FC0000;" 0) 72)
+                      (fx= (count-lines-pfx-sfx sc-lines "setp.lt.f32 %p5, " ", 0fC3160000;" 0) 72)
+                      (s/contains sc "setp.neu.f32")
+                      (s/contains sc "L_dpv_m:")
+                      (s/contains sc "setp.le.u32 %p0, %r13, %r6;")
+                      (s/contains sc "@%p0 fma.rn.f32 %o0,")
+                      (s/contains sc "@%p1 fma.rn.f32 %o8,")
+                      (s/contains sc "@%p2 fma.rn.f32 %o16,")
+                      (s/contains sc "@%p3 fma.rn.f32 %o24,"))
+                 "sdpa causal f32 exp2 bias 127 + subnormal +24/2^-24 + selp order + exact +0.0 flush + 8 %fal / 64 %ft1 NaN tails + predicated L_dpv_m")
+    (assert-true (and (s/contains sc ".extern .shared .align 16 .b8 sdpa_f32_smem[];")
+                      (s/contains sc ") .maxntid 128, 1, 1 .minnctapersm 3 {")
+                      (s/contains sc "  add.u32 %r15, %r14, 17408;\n  add.u32 %r18, %r14, 35840;")
+                      (s/contains ops-src "(list \"pr1_sdpa_causal_f32_d64\" (ptc/pr1-sdpa-causal-f32-d64-ptx) 128 52224)")
+                      (s/contains ops-src "(list (fx* b h) (fx/ s 64) 1) '(128 1 1) 52224 nil")
+                      (fx= (count-substr sc "  setp.gt.u32 %p4, %r22, %r21;") 32)
+                      (fx= (count-substr sc "  setp.gt.u32 %p5, %r22, %r21;") 96)
+                      (fx= (count-substr sc "  cp.async.wait_group 0;\n  bar.sync 0;") 4)
+                      (s/contains sc "L_qk_d:\n  bar.sync 0;")
+                      (s/contains sc "L_pv_d:\n  bar.sync 0;")
+                      (s/contains sc "L_dqk_d:\n  bar.sync 0;")
+                      (fx= (count-substr sc "  bar.sync 0;") 7)
+                      (fx= (count-substr sc "  mad.lo.u32 %r19, %r6, 72, %r7;") 1)
+                      (fx= (count-substr sc "  mul.lo.u32 %r21, %r6, 288;") 2))
+                 "sdpa causal f32 structural pins: 52224 B dyn SMEM, 32+96 diag setp.gt.u32, 4x wait_group+bar.sync (7 total), sP stride 72")
+    0))
+
+;; Verifies all 31 Pure-Alien PR #1 PTX kernels, minimax subnormal/NaN exp2, FastDiv math, and fail-closed guards.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (check-elem-tc-ptx)
+  (check-sdpa-bf16-ptx)
+  (check-sdpa-f32-ptx)
   (check-fdiv 1) (check-fdiv 2) (check-fdiv 3) (check-fdiv 7) (check-fdiv 15)
   (check-fdiv 30) (check-fdiv 120) (check-fdiv 528) (check-fdiv 1056) (check-fdiv 2147483647)
   (check-ieee-exp2)

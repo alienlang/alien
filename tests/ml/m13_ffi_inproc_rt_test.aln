@@ -17,7 +17,8 @@
 ;;;      context and primary-context retains) CUDA context binding for calls from any thread and around
 ;;;      create (also a failed one) and destroy, plus device-buffer pins. The -O3 self-test also dlopens
 ;;;      the built library, faults, destroys and dlcloses it, then checks that a host SIGBUS still
-;;;      reaches the host's own handler.
+;;;      reaches the host's own handler; a second dlopen run on the CUDA mock keeps a live graph through
+;;;      a stuck-capture destroy and checks the dlclosed library stays pinned.
 ;;;   2. An Alien driver (lib/ml/runtime_ffi.aln over `extern-c`, linked with --link-exe) runs the
 ;;;      same tensor/op/batch/plan/decode workload on the SHM daemon and in-process: every output must be
 ;;;      byte-identical, error replies must match byte for byte, and both sessions end at
@@ -1164,9 +1165,14 @@ CUresult cuMemFreeHost(void *p) {
          (shim (build-cuda-shim cc tmp))
          (cenv (if (equal shim "") nil (cuda-env shim)))
          (st-bad (fx+ (fx+ (if (equal shim "") 1 0) (run-selftest "selftest -O3" (sh/path-join tmp "selftest_o3") cenv))
-                      (fx+ (run-selftest-argv "selftest -O3 --dlopen (SIGBUS chaining, uninstall, dlclose)"
-                                              (list (sh/path-join tmp "selftest_o3") "--dlopen" lib) nil
-                                              "[PASS] rt_ffi dlopen host")
+                      (fx+ (fx+ (run-selftest-argv "selftest -O3 --dlopen (SIGBUS chaining, uninstall, dlclose)"
+                                                   (list (sh/path-join tmp "selftest_o3") "--dlopen" lib) nil
+                                                   "[PASS] rt_ffi dlopen host")
+                                (if (null cenv)
+                                  0
+                                  (run-selftest-argv "selftest -O3 --dlopen mock CUDA (stuck-capture DSO pin)"
+                                                     (list (sh/path-join tmp "selftest_o3") "--dlopen" lib) cenv
+                                                     "[PASS] dlopen host: live Graph A + stuck-capture CGRAPH_END 908")))
                            (if (equal san-cc "")
                              0
                              (fx+ (run-selftest "selftest ASan+UBSan" (sh/path-join tmp "selftest_asan")
