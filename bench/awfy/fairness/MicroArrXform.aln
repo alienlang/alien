@@ -1,0 +1,59 @@
+;; Fairness Microbenchmark 2: Idiomatic scalar FBIP array transform over 1,000,000 !i32-vec elements.
+;; Verifies exact checksum 536238367997536 for inner=100 reps.
+
+(def- init-arr ((a !i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n) a
+    (init-arr (i32-vec-set a i (fxand i 1023)) (fx+ i 1) n)))
+
+(def- xform-pass ((a !i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n) a
+    (let* ((v (i32-vec-ref a i))
+           (nv (fxand (fxxor (fx+ (fx* v 3) 7) (fx* i 13)) 1073741823)))
+      (xform-pass (i32-vec-set a i nv) (fx+ i 1) n))))
+
+(def- xform-reps ((a !i32-vec) (r i64) (reps i64) (n i64)) -> !i32-vec
+  (if (fx>= r reps) a
+    (xform-reps (xform-pass a 0 n) (fx+ r 1) reps n)))
+
+(def- sum-arr ((a &i32-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (sum-arr a (fx+ i 1) n (fx+ acc (i32-vec-ref a i)))))
+
+(def- run-once ((reps i64)) -> bool
+  (let* ((n 1000000)
+         ((a0 !i32-vec) (init-arr (i32-vec-make n 0) 0 n))
+         ((a1 !i32-vec) (xform-reps a0 0 reps n))
+         (chk (sum-arr a1 0 n 0)))
+    (if (fx= reps 100) (fx= chk 536238367997536) (not (fx= chk 0)))))
+
+(def- sort-shift ((v i64-vec) (j i64) (key i64)) -> (values i64-vec i64)
+  (if (and (fx>= j 0) (fx> (i64-vec-ref v j) key))
+    (sort-shift (i64-vec-set v (fx+ j 1) (i64-vec-ref v j)) (fx- j 1) key)
+    (values v j)))
+
+(def- sort-vec ((v i64-vec) (i i64) (n i64)) -> i64-vec
+  (if (fx>= i n) v
+    (let ((key (i64-vec-ref v i)))
+      (bind (v1 j) (sort-shift v (fx- i 1) key)
+        (sort-vec (i64-vec-set v1 (fx+ j 1) key) (fx+ i 1) n)))))
+
+(def- do-measure ((i i64) (outer i64) (inner i64) (ts i64-vec) (ok bool)) -> (values i64-vec bool) !io
+  (if (fx>= i outer) (values ts ok)
+    (let* ((t0 (sys-time-ns))
+           (r (run-once inner))
+           (t1 (sys-time-ns)))
+      (do-measure (fx+ i 1) outer inner (i64-vec-set ts i (fx/ (fx- t1 t0) 1000)) (and ok r)))))
+
+(def xa-cli-main () -> i64 !io
+  (let* ((args (sys-argv))
+         (outer (if (fx> (len args) 1) (int (at args 1)) 9))
+         (inner (if (fx> (len args) 2) (int (at args 2)) 100))
+         (_w1 (run-once inner))
+         (_w2 (run-once inner))
+         (_w3 (run-once inner)))
+    (bind (ts ok) (do-measure 0 outer inner (i64-vec-make outer 0) t)
+      (let* ((s (sort-vec ts 1 outer))
+             (med (i64-vec-ref s (fx/ outer 2)))
+             (mn (i64-vec-ref s 0)))
+        (print (cat "RESULT MicroArrXform median_us=" (str med) " min_us=" (str mn) " verify=" (if ok "OK" "FAIL")))
+        (if ok 0 1)))))

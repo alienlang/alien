@@ -23,11 +23,29 @@ Measured across 3 warmup + 9 measured rounds per benchmark pinned to quiet idle 
 - **Alien (`-O2`) vs C++ (`clang++ 23.1.3 -O3`):** **1.53x faster** overall geometric mean (`1.527x`) against hand-devirtualized unchecked C++, sweeping **11 of 11** benchmarks with every margin `>= 1.04x` (`Storage` **5.39x**, `Mandelbrot` **3.37x**, `NBody` **1.63x**, `Permute` **1.30x**, `Queens` **1.24x**, `DeltaBlue` **1.22x**, `Towers` **1.19x**, `Sieve` **1.15x**, `List` **1.14x**, `Bounce` **1.12x**, `Richards` **1.04x**).
 - **Alien (`-O2`) vs C (`clang 23.1.3 -O3`):** **1.46x faster** overall geometric mean (`1.459x`) against portable unchecked C11, leading all **11 of 11** checked-in `clang 23.1 -O3` rows (`Mandelbrot` **3.33x**, `Storage` **2.90x**, `Sieve` **1.80x**, `NBody` **1.64x**, `Permute` **1.28x**, `Towers` **1.19x**, `List` **1.13x**, `Bounce` **1.12x**, `Queens` **1.09x**, `DeltaBlue` **1.04x**, `Richards` **1.02x**).
 
-### Compiler-Flag & ISA Fairness Disclosure
+### Compiler-Flag, Allocator & 14/14 Fairness Audit (`bench/awfy/fairness_results.json`)
 
-- **Portable x86-64 binaries vs `-march=native`:** Every AOT baseline in `run.aln` (`Alien -O2`, `clang -O3`, `clang++ -O3`, `rustc -O`, `ocamlopt -O3`, `go build`) emits a portable x86-64 executable; Alien uses runtime CPUID-gated AVX2 dispatch on `Mandelbrot` and `NBody` while keeping a single portable binary. Compiling `awfy.c`/`awfy.cpp`/`awfy.rs` with host-specific `-march=native` / `-C target-cpu=native` speeds up `C` `Sieve` (`32.2 -> ~19.0 ms`, vs Alien `17.9 ms`) and `NBody` (`19.6 -> ~17.7 ms`, vs Alien `11.9 ms`), while regressing `Bounce` (`13.8 -> ~34.1 ms`), `C` `Queens` (`6.65 -> ~10.9 ms`), and `C` `DeltaBlue` (`6.37 -> ~6.58 ms`, slower than Alien `6.12 ms`), leaving Alien even faster overall in geometric mean against `-march=native` C/C++/Rust.
-- **Allocator disclosure (`Storage`):** Following upstream `smarr/are-we-fast-yet`, the C `Storage` baseline allocates quadtree nodes via `malloc`/`calloc`/`free` (`bench/awfy/c/awfy.c`), where Alien is **2.90x-3.00x** faster (`27.75` vs `83.25 ms` on fresh Genoa `9a218085`). Against a custom C bump-arena allocator (`14.90-18.46 ms`), arena C is currently **1.50x-1.86x** faster than Alien (`Active WIP`). More broadly, tight unchecked C integer loops run **1.35x-1.50x** faster than Alien's default arbitrary-precision checked `+`/`*` (**1.04x-1.16x** with explicit `fx+`/`fx*`), and auto-vectorized tight `i32` array loops where Clang emits SSE2/AVX2 and Alien emits scalar loops run **4.8x-14.5x** faster in C.
-- **Alternative C compilers (`gcc 11 -O3` & `gcc 15 -O3`):** On fresh Genoa (`9a218085`), Alien `-O2` measures **1.41x** vs `clang 23 -O3` (9/11), **1.21x** vs `gcc 11 -O3` (7/11, where `gcc` leads on `Permute` and `Richards`), and **1.32x** vs `gcc 15 -O3` across 10 kernels excluding GCC 15's IPA-CP compile-time constant folding of `Permute(6)` to `0.039 ms` (`0.77x` including folded `Permute`).
+Reproducible via `./build/alien-run bench/awfy/run_fairness.aln --rounds 9 --pin <CPU> --gcc <GCC>` (`bench/awfy/c/awfy.c` + `bench/awfy/fairness/*.aln`), measured across 3 warmup + 9 measured rounds pinned to a quiet physical x86-64 AMD EPYC-Genoa core (CPU 180, commit `70fb1325`, rotated execution order, 100% checksum verified) with `clang 23.1.3 -O3` and `gcc 15.2.1 -O3` (`-ffp-contract=off -std=c11`, plus `-march=native`):
+
+- **Portable x86-64 binaries vs `-march=native`:** Every AOT baseline in `run.aln` (`Alien -O2`, `clang -O3`, `clang++ -O3`, `rustc -O`, `ocamlopt -O3`, `go build`) emits a portable x86-64 executable; Alien uses runtime CPUID-gated AVX2 dispatch on `Mandelbrot` and `NBody` while keeping a single portable binary. On Genoa, `clang 23 -O3 -march=native` speeds up `NBody` (`16.54 -> 15.05 ms`) while regressing `Bounce` (`8.37 -> 24.35 ms`); `gcc 15 -O3 -march=native` auto-vectorizes `Bounce` to **`4.868 ms`** (**2.18x** faster than Alien `10.598 ms`, Active WIP).
+- **Alternative C compilers (`gcc 11 -O3` & `gcc 15 -O3`):**
+  - On the reproducible 14/14 harness (`70fb1325`, where `PermuteNoFold` provides a non-constant caller to `permute_rec`), Alien `-O2` achieves **1.385x** vs `clang 23.1.3 -O3` (`9/11` wins on Genoa) and **1.286x** vs `gcc 15.2.1 -O3` (`7/11` wins; **1.294x** on 10 kernels excluding `Permute`, and **0.995x** virtual tie on the 7 scalar non-SIMD non-allocating kernels `Richards`, `DeltaBlue`, `Sieve`, `Queens`, `Towers`, `Bounce`, `List`).
+  - In standalone 11-kernel `awfy.c` without a non-constant caller to `permute_rec` (`9a218085`), GCC 15's IPA-CP specializes `permute_rec(6)` (`permute_rec.constprop.3`) and constant-folds depths 3/4/5 into `0.039 ms` (`0.773x` all-11 geomean; `1.322x` on the remaining 10 kernels; `1.206x` vs `gcc 11.5 -O3`).
+- **Allocator fairness (`Storage`, `inner=1000`, depth-7 quadtree, verifies `5461` nodes):**
+  - **C (`clang 23 -O3`, upstream `malloc`/`calloc` + `free`):** **81.961 ms** (`gcc 15`: **83.299 ms**).
+  - **Alien (`-O2`, default bump-pointer nursery):** **27.098 ms** (**3.03x** faster than `malloc` C).
+  - **C (`clang 23 -O3`, bump-pointer arena with zeroed leaves matching `calloc`):** **18.355 ms** (**1.48x faster** than Alien default nursery; `gcc 15` emits a PLT `memset` per small leaf at `43.387 ms`).
+  - **C (`clang 23 -O3`, bump-pointer arena without leaf zeroing):** **14.672 ms** (`gcc 15`: **15.147 ms**; **1.85x faster** than Alien default nursery).
+  - **Alien (`-O2`, scoped `with-arena` via `bench/awfy/fairness/StorageArena.aln`):** **35.910 ms** (**32.5% slower** than Alien default nursery, Active WIP: `rt_b_vec_make` in `src/xa_air_rt_w1_data_str.aln` currently bails out to `rt_w1d_vec_make_slow` whenever `arena-depth != 0` even for non-pointer `nil` init, plus `(vec-make n nil)` lacks inline AIR-L lowering and mixed `(values any i64 i64)` keeps `build-tree` recursion tagged; 16-byte GC headers add `+23%` memory traffic as the true language-design floor).
+- **Full 14/14 AWFY Baseline (`CD`, `Havlak`, `Json` vs Matched Flat-Arena C11, Active WIP):**
+  - All 14 canonical AWFY programs are checked into `bench/awfy/aln/` and `bench/awfy/c/awfy.c` with 100% checksum verification (expanding C++/Rust/Go/OCaml/JS to 14/14 and closing Alien's trailing compiler gaps are Active WIP):
+    - **`CD`** (`inner=250`, 200 frames, verifies `10830` collisions): Alien **28.010 ms** vs Clang 23 **17.199 ms** (`0.614x`) and GCC 15 **15.895 ms** (`0.567x`).
+    - **`Havlak`** (`inner=1500`, 5,213-node CFG, verifies `6102` loops and `chk=80100`): Alien **17.681 ms** vs Clang 23 **4.739 ms** (`0.268x`) and GCC 15 **5.362 ms** (`0.303x`).
+    - **`Json`** (`inner=100`, 25,820-byte RAP payload, full DOM + 32-slot `HashIndexTable`, verifies `156` ops): Alien **10.580 ms** vs Clang 23 **5.422 ms** (`0.512x`) and GCC 15 **4.852 ms** (`0.459x`).
+  - **14/14 geomean sensitivity:** **1.083x** vs Clang 23 (`9/14` wins) and **1.016x** vs GCC 15 (`7/14`) with upstream `malloc` `Storage`; **1.056x** / **1.003x** on 13/14 excluding `Permute`; **0.941x** (`7/13`) vs Clang 23 and **0.893x** (`5/13`) vs GCC 15 on 13/14 with zeroed bump-arena C `Storage`.
+- **Idiomatic Microbenchmarks (`bench/awfy/fairness/Micro*.aln` vs `bench/awfy/c/awfy.c`):**
+  - **Tight integer loop (`50M` steps, checksum `26842625133000448`):** Alien default arbitrary-precision checked `+`/`*` runs **104.306 ms** (**1.37x slower** than Clang 23 `76.170 ms`, **1.24x slower** than GCC 15 `84.423 ms`); explicit 61-bit `fx+`/`fx*` closes to **84.254 ms** (matching GCC 15 `84.423 ms` at `1.002x`, `1.11x` behind Clang 23).
+  - **Array transform (`1M` `i32` elements x `100` reps, checksum `536238367997536`):** Alien scalar FBIP `!i32-vec` loop runs **85.377 ms**, vs auto-vectorized portable SSE2 C (`17.243 ms` Clang 23 [`4.95x`], `21.764 ms` GCC 15 [`3.92x`]) and `-march=native` C (`5.705 ms` Clang 23 [`14.97x`], `5.153 ms` GCC 15 [`16.57x`]).
 
 ## Per-Benchmark Breakdown (Lower Is Better)
 
@@ -56,8 +74,10 @@ Measured across 3 warmup + 9 measured rounds per benchmark pinned to quiet idle 
 
 ## Reproduce
 
-- Run all 11 benchmarks across all 8 runtimes pinned to an idle physical core (requires `ocamlopt` 5.5+ with Flambda on `PATH`, or pass `--allow-no-flambda`) and regenerate `bench/awfy/results.json` and the four Light/Dark SVGs:
+- Run the 11-of-14 8-runtime benchmark suite pinned to an idle physical core (requires `ocamlopt` 5.5+ with Flambda on `PATH`, or pass `--allow-no-flambda`) and regenerate `bench/awfy/results.json` and the four Light/Dark SVGs:
   `./build/alien-run bench/awfy/run.aln --rounds 9 --pin 44`
+- Run the full **14-of-14 GCC-vs-Clang, `Storage`-arena, and microbenchmark fairness audit** and regenerate `bench/awfy/fairness_results.json`:
+  `./build/alien-run bench/awfy/run_fairness.aln --rounds 9 --pin 12 --gcc gcc`
 - Verify the four SVG cards match `bench/awfy/results.json` with zero drift:
   `./build/alien-run bench/awfy/gen_charts.aln --root . --check`
 - Verify all repository benchmark SVGs including the AWFY cards:
