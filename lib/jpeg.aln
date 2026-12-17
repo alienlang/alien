@@ -180,15 +180,17 @@
                  (jpegst-qts st) (jpegst-qt-def st) (jpegst-dc-tabs st) (jpegst-dc-def st)
                  (jpegst-ac-tabs st) (jpegst-ac-def st) sc pl cf cb (jpegst-latched-qts st) (jpegst-qt-latched st)))
 
-  ;; Updates restart interval DRI on JpegSt.
-  (def- set-dri ((st JpegSt) (d i64)) -> JpegSt
-    (upd-jpegst-meta st d (jpegst-saw-jfif st) (jpegst-saw-adobe st) (jpegst-adobe-transform st)
-                     (jpegst-orientation st) (jpegst-seen-exif-app1 st) (jpegst-pre-sos-segs st)))
+  ;; Updates restart interval DRI on JpegSt without an extra function descriptor.
+  (defmacro set-dri (st d)
+    `(let ((sd-st ,st))
+       (upd-jpegst-meta sd-st ,d (jpegst-saw-jfif sd-st) (jpegst-saw-adobe sd-st) (jpegst-adobe-transform sd-st)
+                        (jpegst-orientation sd-st) (jpegst-seen-exif-app1 sd-st) (jpegst-pre-sos-segs sd-st))))
 
-  ;; Increments pre-SOS segment counter on JpegSt.
-  (def- inc-pre-sos ((st JpegSt)) -> JpegSt
-    (upd-jpegst-meta st (jpegst-dri st) (jpegst-saw-jfif st) (jpegst-saw-adobe st) (jpegst-adobe-transform st)
-                     (jpegst-orientation st) (jpegst-seen-exif-app1 st) (fx+ (jpegst-pre-sos-segs st) 1)))
+  ;; Increments pre-SOS segment counter on JpegSt without an extra function descriptor.
+  (defmacro inc-pre-sos (st)
+    `(let ((ip-st ,st))
+       (upd-jpegst-meta ip-st (jpegst-dri ip-st) (jpegst-saw-jfif ip-st) (jpegst-saw-adobe ip-st) (jpegst-adobe-transform ip-st)
+                        (jpegst-orientation ip-st) (jpegst-seen-exif-app1 ip-st) (fx+ (jpegst-pre-sos-segs ip-st) 1))))
 
   ;; Installs one decoded DC (tc=0) or AC (tc=1) Huffman table at slot th on JpegSt.
   (def- set-dht ((st JpegSt) (tc i64) (th i64) (tab i64-vec)) -> JpegSt
@@ -405,10 +407,9 @@
                                                   (jpegst-coef-bits st) (jpegst-latched-qts st)
                                                   (jpegst-qt-latched st)))))))))))))))))
 
-  ;; Parses SOF0/SOF1/SOF2 frame header, validating precision, dimensions, ImageLimits, and real working memory budget.
-  (def- parse-sof ((data str) (off i64) (end i64) (prog bool) (st JpegSt)
-                   (lim img/ImageLimits)) -> (res/Result JpegSt str)
-    (parse-sof-core data off end prog st t lim 0 0 -1))
+  ;; Parses SOF0/SOF1/SOF2 under standard ImageLimits via parse-sof-core without an extra function descriptor.
+  (defmacro parse-sof (data off end prog st lim)
+    `(parse-sof-core ,data ,off ,end ,prog ,st t ,lim 0 0 -1))
 
   ;; ---------------------------------------------------------------------------
   ;; SOS header validation, progressive state tracking (M7/L2), and zero-clone scan dispatch (H3/M5)
@@ -1052,19 +1053,18 @@
       (prep-other-1comp prog st1 ci first c)))
 
   ;; Reads (pos, mk, err) from the 4-slot status trailer of the active component buffer q_{ci0}.
-  (def- read-1comp-status ((ci0 i64) (q0 &i32-vec) (q1 &i32-vec) (q2 &i32-vec) (q3 &i32-vec)) -> (values i64 i64 i64)
-    (cond
-      ((fx= ci0 0) (let ((tl (fx- (i32-vec-len q0) 4))) (values (i32-vec-ref q0 tl) (i32-vec-ref q0 (fx+ tl 1)) (i32-vec-ref q0 (fx+ tl 2)))))
-      ((fx= ci0 1) (let ((tl (fx- (i32-vec-len q1) 4))) (values (i32-vec-ref q1 tl) (i32-vec-ref q1 (fx+ tl 1)) (i32-vec-ref q1 (fx+ tl 2)))))
-      ((fx= ci0 2) (let ((tl (fx- (i32-vec-len q2) 4))) (values (i32-vec-ref q2 tl) (i32-vec-ref q2 (fx+ tl 1)) (i32-vec-ref q2 (fx+ tl 2)))))
-      (t (let ((tl (fx- (i32-vec-len q3) 4))) (values (i32-vec-ref q3 tl) (i32-vec-ref q3 (fx+ tl 1)) (i32-vec-ref q3 (fx+ tl 2)))))))
+  (defmacro read-1comp-status (ci0 q0 q1 q2 q3)
+    `(cond
+       ((fx= ,ci0 0) (let ((tl (fx- (i32-vec-len ,q0) 4))) (values (i32-vec-ref ,q0 tl) (i32-vec-ref ,q0 (fx+ tl 1)) (i32-vec-ref ,q0 (fx+ tl 2)))))
+       ((fx= ,ci0 1) (let ((tl (fx- (i32-vec-len ,q1) 4))) (values (i32-vec-ref ,q1 tl) (i32-vec-ref ,q1 (fx+ tl 1)) (i32-vec-ref ,q1 (fx+ tl 2)))))
+       ((fx= ,ci0 2) (let ((tl (fx- (i32-vec-len ,q2) 4))) (values (i32-vec-ref ,q2 tl) (i32-vec-ref ,q2 (fx+ tl 1)) (i32-vec-ref ,q2 (fx+ tl 2)))))
+       (t (let ((tl (fx- (i32-vec-len ,q3) 4))) (values (i32-vec-ref ,q3 tl) (i32-vec-ref ,q3 (fx+ tl 1)) (i32-vec-ref ,q3 (fx+ tl 2)))))))
 
   ;; True iff a truncated/invalid non-table/non-SOF/non-SOS trailing segment may finish leniently after full decode.
-  (def- lenient-seg-ok? ((lenient bool) (mk i64) (st JpegSt)
-                         (c0 &i32-vec) (c1 &i32-vec) (c2 &i32-vec) (c3 &i32-vec)) -> bool
-    (and lenient (not (fx= mk 218)) (not (fx= mk 196)) (not (fx= mk 219)) (not (fx= mk 221))
-         (not (fx= mk 192)) (not (fx= mk 193)) (not (fx= mk 194))
-         (all-comps-decoded? st c0 c1 c2 c3)))
+  (defmacro lenient-seg-ok? (lenient mk st c0 c1 c2 c3)
+    `(and ,lenient (not (fx= ,mk 218)) (not (fx= ,mk 196)) (not (fx= ,mk 219)) (not (fx= ,mk 221))
+          (not (fx= ,mk 192)) (not (fx= ,mk 193)) (not (fx= ,mk 194))
+          (all-comps-decoded? ,st ,c0 ,c1 ,c2 ,c3)))
 
   ;; Handles all terminal EOI, EOF, bad-prefix, and truncated-segment exits for marker-loop (single finish-eoi site).
   ;; kind: 0=EOF, 1=bad-0xFF, 2=EOI, 3=lenient-mk, 4=trunc-len, 5=bad-seg.
@@ -1294,49 +1294,48 @@
               (jpegst-saw-adobe st) (jpegst-adobe-transform st)) 'ycbcr))))))
 
   ;; Only effective 1x1 IDCT components discard AC: 4:2:0 chroma still requires mode-7 coefficients.
-  (def- prog-dc-only? ((st JpegSt) (ci i64)) -> bool
-    (fx= (i64-vec-ref (jpegst-comp-h st) ci) (jpegst-max-h st)))
+  (defmacro prog-dc-only? (st ci)
+    `(fx= (i64-vec-ref (jpegst-comp-h ,st) ,ci) (jpegst-max-h ,st)))
 
   ;; Runs one R5 progressive AC scan on component slot when slot == ci0, returning untouched plane u otherwise.
-  (def- prog-r5-ac-slot! ((ctx jscan/ScanCtx) (n i64) (end i64) (st0 JpegSt) (slot i64) (ci0 i64)
-                          (eff-s i64) (u !u8-vec)) -> !u8-vec
-    (if (fx= slot ci0)
-      (jscan/decode-prog-ac-u8 ctx end (prog-r5-plane u st0 slot eff-s)
-                               (or (fx= eff-s 8) (fx< (jscan/scanctx-end ctx) n)))
-      u))
+  (defmacro prog-r5-ac-slot! (ctx n end st0 slot ci0 eff-s u)
+    `(if (fx= ,slot ,ci0)
+       (jscan/decode-prog-ac-u8 ,ctx ,end (prog-r5-plane ,u ,st0 ,slot ,eff-s)
+                                (or (fx= ,eff-s 8) (fx< (jscan/scanctx-end ,ctx) ,n)))
+       ,u))
 
   ;; Reads LE 64-bit integer from borrowed &u8-vec v at byte offset o.
-  (def- get-i64-jpg ((v &u8-vec) (o i64)) -> i64
-    (fxor (u8-vec-u32-at v o) (fxshl (u8-vec-u32-at v (fx+ o 4)) 32)))
+  (defmacro get-i64-jpg (v o)
+    `(let ((go ,o)) (fxor (u8-vec-u32-at ,v go) (fxshl (u8-vec-u32-at ,v (fx+ go 4)) 32))))
 
-  ;; Reads (status, next-pos) from the 64-byte trailer of the active component plane v0/v1/v2 after prog-r5-ac-step!.
-  (def- prog-r5-ac-status ((ci i64) (v0 &u8-vec) (v1 &u8-vec) (v2 &u8-vec)) -> (values i64 i64)
-    (let* ((so (cond ((fx= ci 0) (fx- (u8-vec-len v0) 64))
-                     ((fx= ci 1) (fx- (u8-vec-len v1) 64))
-                     (t (fx- (u8-vec-len v2) 64))))
-           (sv (cond ((fx= ci 0) (get-i64-jpg v0 (fx+ so 56)))
-                     ((fx= ci 1) (get-i64-jpg v1 (fx+ so 56)))
-                     (t (get-i64-jpg v2 (fx+ so 56)))))
-           (pn (cond ((fx= ci 0) (get-i64-jpg v0 so))
-                     ((fx= ci 1) (get-i64-jpg v1 so))
-                     (t (get-i64-jpg v2 so)))))
-      (values sv pn)))
+  ;; Reads (status, next-pos) from the 64-byte trailer of the active component plane v0/v1/v2 after prog-r5-ac-slot!.
+  (defmacro prog-r5-ac-status (ci v0 v1 v2)
+    `(let* ((aci ,ci)
+            (so (cond ((fx= aci 0) (fx- (u8-vec-len ,v0) 64))
+                      ((fx= aci 1) (fx- (u8-vec-len ,v1) 64))
+                      (t (fx- (u8-vec-len ,v2) 64))))
+            (sv (cond ((fx= aci 0) (get-i64-jpg ,v0 (fx+ so 56)))
+                      ((fx= aci 1) (get-i64-jpg ,v1 (fx+ so 56)))
+                      (t (get-i64-jpg ,v2 (fx+ so 56)))))
+            (pn (cond ((fx= aci 0) (get-i64-jpg ,v0 so))
+                      ((fx= aci 1) (get-i64-jpg ,v1 so))
+                      (t (get-i64-jpg ,v2 so)))))
+       (values sv pn)))
 
   ;; Scatters flat progressive DC coefficients into component ci's plane u when ci appears in sc-idx[0..ns).
-  (def- prog-r5-dc-slot! ((st0 JpegSt) (dcs (vec i32-vec)) (sc-idx i64-vec) (ns i64) (ci i64)
-                          (nb i64) (ref bool) (eff-s i64) (u !u8-vec)) -> !u8-vec
-    (if (comp-in-scan? sc-idx ns ci 0)
-      (jcol/prog-scatter-dc! (vec-ref dcs ci) (prog-r5-plane u st0 ci eff-s) 0 nb ref
-                             (if (and (fx= eff-s 8) (prog-dc-only? st0 ci)) 2 128))
-      u))
+  (defmacro prog-r5-dc-slot! (st0 dcs sc-idx ns ci nb ref eff-s u)
+    `(if (comp-in-scan? ,sc-idx ,ns ,ci 0)
+       (jcol/prog-scatter-dc! (vec-ref ,dcs ,ci) (prog-r5-plane ,u ,st0 ,ci ,eff-s) 0 ,nb ,ref
+                              (if (and (fx= ,eff-s 8) (prog-dc-only? ,st0 ,ci)) 2 128))
+       ,u))
 
   ;; Preserves work-budget errors on R5 fast-path aborts while mapping other errors to "" for clean fallback.
-  (def- r5-err ((e str)) -> (res/Result ProgLoopOut str)
-    (res/Err (if (equal e "jpeg: work budget exceeded") e "")))
+  (defmacro r5-err (e)
+    `(let ((re ,e)) (res/Err (if (equal re "jpeg: work budget exceeded") re ""))))
 
   ;; True iff marker code mk is an unsupported SOF frame type rejected by marker-loop.
-  (def- prog-r5-bad-marker? ((mk i64)) -> bool
-    (not (equal (marker-bad-err mk) "")))
+  (defmacro prog-r5-bad-marker? (mk)
+    `(not (equal (marker-bad-err ,mk) "")))
 
   ;; Lazily allocates component ci's !u8-vec coefficient plane on first use so truncated SOF2 headers never pre-allocate.
   (def- prog-r5-plane ((u !u8-vec) (st JpegSt) (ci i64) (eff-s i64)) -> !u8-vec
@@ -1471,9 +1470,8 @@
                   (t (prog-r5-loop data n end 0 st0 lim eff-s rw1 u0 u1 u2)))))))))))
 
   ;; Enters prog-r5-loop right after SOF2 with empty planes (coefficient planes allocate lazily on the first valid SOS).
-  (def- prog-r5-start ((data str) (n i64) (pos i64) (st JpegSt) (lim img/ImageLimits)
-                       (eff-s i64) (rw i64)) -> (res/Result ProgLoopOut str)
-    (prog-r5-loop data n pos 0 st lim eff-s rw (u8-vec-make 0 0) (u8-vec-make 0 0) (u8-vec-make 0 0)))
+  (defmacro prog-r5-start (data n pos st lim eff-s rw)
+    `(prog-r5-loop ,data ,n ,pos 0 ,st ,lim ,eff-s ,rw (u8-vec-make 0 0) (u8-vec-make 0 0) (u8-vec-make 0 0)))
 
   ;; Assembles the final Image from direct R5 RGB24 fast path, decoded baseline planes, or streaming progressive IDCT->color.
   (def- build-image-from-st ((st JpegSt) (opts JpegOpts) (rgb-fast u8-vec)) -> (res/Result JpegDecoded str)
@@ -1688,9 +1686,9 @@
 
   ;; Decodes JPEG bytes under explicit options and returns the Image directly.
   (def jpeg-decode-image-opts ((data str) (opts JpegOpts)) -> (res/Result img/Image str)
-    (match (jpeg-decode-opts data opts)
+    (match (decode-opts-work data opts -1)
       ((res/Err e) (res/Err e))
-      ((res/Ok d) (res/Ok (jpegdecoded-image d)))))
+      ((res/Ok pr) (res/Ok (jpegdecoded-image (car pr))))))
 
   ;; Decodes JPEG bytes under explicit options and explicit work budget, returning (Image . rem-work).
   (def jpeg-decode-image-opts-work ((data str) (opts JpegOpts) (max-work i64)) -> (res/Result (pair img/Image i64) str)
