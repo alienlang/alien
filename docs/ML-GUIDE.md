@@ -2452,11 +2452,16 @@ Run `./tests/ml/run_ml_tests.aln m14` (also included in `./tests/ml/run_ml_tests
       - **Kernels:** 31 Pure-Alien PTX kernels covering Conv1D, Conv2D, ConvTranspose2D, interleaved RoPE, Pad-1D/2D, fused additive-bias SDPA, zero-LSE BF16 SDPA, and strict-IEEE FP32 causal SDPA.
       - **Safety:** Fail-closed host-side `SLOT_INFO` bounds, cross-stage aliasing, and shape validation (zero GPU syncs, CUDA Graph capture-safe).
       - **A100 scorecard:** [`bench/ml/results_a100_pr1_ops.json`](../bench/ml/results_a100_pr1_ops.json) under matched `K=10` CUDA Graphs vs PyTorch `2.8.0+cu128` (`torch.compile max-autotune-no-cudagraphs` + auto-SDPA).
-      - **Geomean speedup:** `1.224x` vs PyTorch best (`1.648x` vs PyTorch eager CUDA Graphs; up to `4.920x` on `conv2d_patch_bf16`).
-      - **Verdict (3% tie rule):** `14` wins, `6` ties, `4` active WIP (`conv1d_whisper2_bf16`, `sdpa_causal_bf16`, `sdpa_full_bf16`, `sdpa_causal_f32`; `18/24` raw faster).
+      - **Geomean vs PyTorch best:** `1.266x`.
+      - **Geomean vs PyTorch eager CG:** `1.710x`.
+      - **Peak speedup:** `5.145x` on `conv2d_patch_bf16`.
+      - **Verdict (3% tie rule):** `17` wins, `6` ties, `1` active WIP.
+      - **Raw latency wins:** `21/24` cells faster than PyTorch best.
+      - **Sole active WIP:** `sdpa_causal_f32` at `0.966x` (strict IEEE FP32).
       - **Parity:** `24/24` strict float64 parity (`active_handles == 0`).
       - **5-arch PTX hygiene:** `155/155` `ptxas -v` (`0` spills/`0` stack/`0` warnings).
-      - **Sanitizers & edges:** `3/3` `compute-sanitizer` (`0/0/0`) and `11/11` live GPU 0 edge repros.
+      - **Sanitizers:** `3/3` `compute-sanitizer` (`0/0/0`).
+      - **Edge repros:** `25/25` live GPU 0 edge repros.
     - CUDA runtime & planning: `cuda_sampling.aln`, `cuda_optim.aln`, `cuda_optim_ffi.aln`, `cuda_recsys_adamw_fused.aln` (multi-tensor fused AdamW), `cuda_graph.aln`, `cuda_streams.aln`, `cuda_mem_plan.aln`, `cuda_mem_slots.aln`, `cuda_checkpoint.aln`, `cuda_fuse_lower.aln`.
     - CUDA fused RecSys core: `cuda_fuse_recsys.aln`, `cuda_dcn_tc_gemm.aln`, `cuda_dcn_tc_dyn.aln`, `cuda_dcn_quant.aln` (W8A16/W4A16 quantized DCN-V2 serving), `cuda_dlrm_fused.aln`, `cuda_mmoe_fused.aln`, `cuda_optim_guard_fused.aln`, `cuda_recsys_v2.aln`.
     - CUDA RecSys cross, norm & Hopper: `cuda_recsys_cross.aln` (Low-Rank DCN-V2 & Bilinear-FM), `cuda_bfm_tc.aln` (TensorCore `mma.sync` Bilinear-FM), `cuda_recsys_fused_ln.aln` (fused Residual+Bias+LayerNorm/RMSNorm+Act), `cuda_fused_swiglu.aln` (fused SwiGLU/GEGLU/ReGLU), `cuda_fused_qkv_rope.aln` (fused QKV-split + QK-Norm + RoPE), `cuda_recsys_sm90a_pipe.aln` (Hopper `sm_90a` 4-stage `wgmma` + `mbarrier` pipeline).
