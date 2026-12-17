@@ -1,23 +1,90 @@
 {
   "meta": {
+    "date": "2026-12-17",
     "host_cpu": "AMD EPYC-Genoa Processor",
-    "cpu_pin": 163,
+    "cpu_pin": 7,
     "rounds": 11,
-    "host_note": "quiet pinned core (CPU 163, sibling 162 at 98.7% idle, host load about 11)",
+    "host_note": "pinned core 7 (100.0% idle at start, 1 thread/core, 11 interleaved rounds)",
     "openssl_version": "OpenSSL 3.5.9",
-    "notes": "All 11/11 TLS 1.3 SansIO, QUIC 1-RTT, and Noise_XX_25519_AESGCM_SHA256 workloads are #1 vs OpenSSL 3.5.9 (1.02x-2.09x). Combines lock-free 16-shard SecretSlot MADV_DONTDUMP|MADV_WIPEONFORK AES-GCM/TLS1.3/ECB caches (zero global spinlock, single-threaded fast hit path, linear MT scaling), AVX-512 VAES+VPCLMULQDQ 16-block bulk with fused 11/8/4-block tails and stitched seal flush, and cached zero-frame AES-128-ECB header protection."
+    "notes": "Pinned quiet core 7, 11 interleaved rounds (setup, certgen, handshake for record rows, warmup, and teardown strictly outside t0..t1 on both arms, OpenSSL record loop swaps two plaintext buffer pointers with zero extra memcpy, and linked OpenSSL version queried dynamically at runtime via tls-openssl version). Verify mode checks matching smoke-test counts across all 11 rows and asserts byte-for-byte identical decrypted plaintext SHA-256 digests across both arms on all 4 TLS record rows and Noise. TLS 1.3 handshake rows pair Alien's production SansIO client (lib/acr_tls_sansio_core.aln) against a minimal bench server responder (bench/crypto/tls_arm.aln) executing all server crypto, cookie-only RFC 8446 Section 4.1.4 stateless HMAC-SHA256 HRR cookie verification + CH1-hash transcript reconstruction, strict RFC 8446 Section 4.4.2/4.4.3 mTLS framing (ctx_len==0, empty per-entry extensions, leaf+intermediates X.509 chain + clientAuth EKU, exact 68-byte Ed25519 CertificateVerify), and CT Finished HMAC, without generic ClientHello suite/group negotiation, vs OpenSSL full libssl over BIO pair; TLS record, QUIC 1-RTT, and Noise rows time steady-state encrypt+decrypt throughput on both arms."
   },
   "workloads": {
-    "tls13_hs_x25519_aes128": {"unit": "ops/s", "iters": 200, "alien": 3377.6, "openssl": 1720.3, "ratio": 1.96},
-    "tls13_hs_pq_aes256": {"unit": "ops/s", "iters": 200, "alien": 1939.6, "openssl": 1183.0, "ratio": 1.64},
-    "tls13_hs_hrr_cookie": {"unit": "ops/s", "iters": 200, "alien": 2822.8, "openssl": 1593.8, "ratio": 1.77},
-    "tls13_hs_mtls_pq": {"unit": "ops/s", "iters": 200, "alien": 1783.7, "openssl": 854.6, "ratio": 2.09},
-    "tls13_rec_aes128gcm_16k": {"unit": "MB/s", "iters": 20000, "alien": 4414.9, "openssl": 2721.6, "ratio": 1.62},
-    "tls13_rec_aes128gcm_1200b": {"unit": "MB/s", "iters": 50000, "alien": 1767.8, "openssl": 901.5, "ratio": 1.96},
-    "tls13_rec_aes256gcm_16k": {"unit": "MB/s", "iters": 20000, "alien": 3869.1, "openssl": 2500.3, "ratio": 1.55},
-    "tls13_rec_chacha20_16k": {"unit": "MB/s", "iters": 10000, "alien": 1439.3, "openssl": 1149.1, "ratio": 1.25},
-    "quic_1rtt_1200b": {"unit": "MB/s", "iters": 50000, "alien": 2161.0, "openssl": 1910.3, "ratio": 1.13},
-    "quic_1rtt_16k": {"unit": "MB/s", "iters": 20000, "alien": 4270.6, "openssl": 4195.8, "ratio": 1.02},
-    "noise_xx_aesgcm_10m": {"unit": "MB/s", "iters": 20, "alien": 4231.1, "openssl": 3939.0, "ratio": 1.07}
+    "tls13_hs_x25519_aes128": {
+      "unit": "ops/s",
+      "iters": 200,
+      "alien": 4499.9,
+      "openssl": 2148.5,
+      "ratio": 2.09
+    },
+    "tls13_hs_pq_aes256": {
+      "unit": "ops/s",
+      "iters": 200,
+      "alien": 2221.8,
+      "openssl": 1367.9,
+      "ratio": 1.62
+    },
+    "tls13_hs_hrr_cookie": {
+      "unit": "ops/s",
+      "iters": 200,
+      "alien": 4026.7,
+      "openssl": 1966.0,
+      "ratio": 2.05
+    },
+    "tls13_hs_mtls_pq": {
+      "unit": "ops/s",
+      "iters": 200,
+      "alien": 1924.3,
+      "openssl": 1032.7,
+      "ratio": 1.86
+    },
+    "tls13_rec_aes128gcm_16k": {
+      "unit": "MB/s",
+      "iters": 20000,
+      "alien": 6807.5,
+      "openssl": 4369.9,
+      "ratio": 1.56
+    },
+    "tls13_rec_aes128gcm_1200b": {
+      "unit": "MB/s",
+      "iters": 50000,
+      "alien": 2040.6,
+      "openssl": 965.0,
+      "ratio": 2.11
+    },
+    "tls13_rec_aes256gcm_16k": {
+      "unit": "MB/s",
+      "iters": 20000,
+      "alien": 5577.7,
+      "openssl": 3969.1,
+      "ratio": 1.41
+    },
+    "tls13_rec_chacha20_16k": {
+      "unit": "MB/s",
+      "iters": 10000,
+      "alien": 1810.3,
+      "openssl": 1344.8,
+      "ratio": 1.35
+    },
+    "quic_1rtt_1200b": {
+      "unit": "MB/s",
+      "iters": 50000,
+      "alien": 2682.9,
+      "openssl": 2244.0,
+      "ratio": 1.2
+    },
+    "quic_1rtt_16k": {
+      "unit": "MB/s",
+      "iters": 20000,
+      "alien": 7858.4,
+      "openssl": 6484.6,
+      "ratio": 1.21
+    },
+    "noise_xx_aesgcm_10m": {
+      "unit": "MB/s",
+      "iters": 20,
+      "alien": 6611.3,
+      "openssl": 6406.8,
+      "ratio": 1.03
+    }
   }
 }

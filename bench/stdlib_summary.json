@@ -93,8 +93,8 @@
       "workloads": 23
     },
     "openssl_3_5": {
-      "faster": 27,
-      "geomean": 1.541,
+      "faster": 26,
+      "geomean": 1.5604,
       "label": "OpenSSL 3.5.9 (Crypto & TLS 1.3)",
       "workloads": 27
     }
