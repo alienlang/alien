@@ -1109,7 +1109,23 @@
                          (cat (vec-ref r1 1) "|" (vec-ref r2 1)))))))
     (fx+ f0 (fx+ f1 f2))))
 
-;; Fixture exercising Wave 5 zero-frame + unframed-leaf fast-path export-c wrappers alongside heap alloc + host imports.
+;; Generate `n` live bindings `(v_i ...)` calling `callee` (or pure arithmetic when `callee` is "") and their combined sum.
+(def- big-leaf-binds ((i i64) (n i64) (callee str) (acc str)) -> str
+  (if (fx>= i n) acc
+    (let* ((prev (if (fx= i 0) "x" (cat "v" (str (fx- i 1)))))
+           (rhs (cond
+                  ((equal callee "") (cat "(fx+ " prev " (fx* x " (str (fx+ i 1)) "))"))
+                  ((equal callee "hloop") (cat "(fx+ " prev " (hloop 2 (fx+ x " (str i) ")))"))
+                  (t (cat "(fx+ " prev " (" callee " (fx+ x " (str i) ")))")))))
+      (big-leaf-binds (fx+ i 1) n callee
+        (cat acc "(v" (str i) " (fxand " rhs " 1048575)) ")))))
+
+(def- big-leaf-sum ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc
+    (big-leaf-sum (fx+ i 1) n (cat "(fxand (fx+ " acc " v" (str i) ") 1048575)"))))
+
+;; Fixture exercising Wave 5 zero-frame + unframed-leaf fast-path export-c wrappers alongside heap alloc, host imports,
+;; framed `nat0 > 2048` leaves (`big_leaf`), backward closure (`wrap_big1 -> big1`), `print` (`pr_leaf`), and no-call `big0x`.
 (def- exp-fast-src () -> str
   (cat "(extern-c host-cb \"host_cb\" ((x i64)) -> i64)\n"
        "(def empty () -> i64 0)\n"
@@ -1125,6 +1141,13 @@
        "(def framed-sum ((n i64)) -> i64 (if (fx<= n 0) 0 (fx+ (car (cons n nil)) (framed-sum (fx- n 1)))))\n"
        "(def alloc-sum ((x i64)) -> i64 (car (cons (fx+ x 1) nil)))\n"
        "(def call-cb ((x i64)) -> i64 !ffi (host-cb x))\n"
+       "(def- hloop ((n i64) (acc i64)) -> i64 (if (fx<= n 0) acc (hloop (fx- n 1) (fx+ acc (fx* n 3)))))\n"
+       "(def- hleaf ((x i64)) -> i64 (let ((a (hloop (fx+ (fxand x 7) 1) x))) (if (fx> a 100) (hloop 3 a) (hloop 2 (fx+ a 1)))))\n"
+       "(def big-leaf ((x i64)) -> i64 (let* (" (big-leaf-binds 0 230 "hleaf" "") ") " (big-leaf-sum 1 230 "v0") "))\n"
+       "(def- big1 ((x i64)) -> i64 (let* (" (big-leaf-binds 0 230 "hloop" "") ") " (big-leaf-sum 1 230 "v0") "))\n"
+       "(def wrap-big1 ((x i64)) -> i64 (fx+ (big1 x) 1))\n"
+       "(def big0x ((x i64)) -> i64 (let* (" (big-leaf-binds 0 300 "" "") ") " (big-leaf-sum 1 300 "v0") "))\n"
+       "(def pr-leaf ((x i64)) -> i64 !io (progn (print \"p\") (fx+ x 1)))\n"
        "(export-c \"empty\" empty () -> i64)\n"
        "(export-c \"add_i32\" add-i32 ((a i32) (b i32)) -> i32)\n"
        "(export-c \"add_u32\" add-u32 ((a u32) (b u32)) -> u32)\n"
@@ -1137,9 +1160,121 @@
        "(export-c \"boom2\" boom2 ((x i32)) -> i32)\n"
        "(export-c \"framed_sum\" framed-sum ((n i32)) -> i32)\n"
        "(export-c \"alloc_sum\" alloc-sum ((x i64)) -> i64)\n"
-       "(export-c \"call_cb\" call-cb ((x i64)) -> i64)\n"))
+       "(export-c \"call_cb\" call-cb ((x i64)) -> i64)\n"
+       "(export-c \"big_leaf\" big-leaf ((x i32)) -> i32)\n"
+       "(export-c \"wrap_big1\" wrap-big1 ((x i32)) -> i32)\n"
+       "(export-c \"big0x\" big0x ((x i32)) -> i32)\n"
+       "(export-c \"pr_leaf\" pr-leaf ((x i32)) -> i32)\n"))
 
-;; JS harness verifying Wave 5 export-c fast paths, repeated error reset (0 shadow-stack leak), BigInt edges, grow, and re-entrancy.
+;; JS snippet pinning exact per-export Wave 5 fast-bypass bytecode (including `$g_act = 1` entry guard in EH and no-EH)
+;; and verifying exclusion of framed/closure/print exports (`big_leaf`, `wrap_big1`, `pr_leaf`) and admission of `big0x`.
+(def- exp-fast-pin-js () -> str
+  (cat "const rleb = (b, i) => { let r = 0, s = 0; while (true) { const c = b[i++]; r |= (c & 127) << s; if (!(c & 128)) return [r, i]; s += 7; } };\n"
+       "let si = 8, nimp = 0; const expMap = {}, bodies = [];\n"
+       "while (si < bytes.length) {\n"
+       "  const sid = bytes[si++]; let slen; [slen, si] = rleb(bytes, si); const se = si + slen;\n"
+       "  if (sid === 2) { let cnt, p = si; [cnt, p] = rleb(bytes, p); for (let k = 0; k < cnt; k++) { let l; [l, p] = rleb(bytes, p); p += l; [l, p] = rleb(bytes, p); p += l; const kd = bytes[p++]; if (kd === 0) { [, p] = rleb(bytes, p); nimp++; } else break; } }\n"
+       "  else if (sid === 7) { let cnt, p = si; [cnt, p] = rleb(bytes, p); for (let k = 0; k < cnt; k++) { let l; [l, p] = rleb(bytes, p); const nm = Buffer.from(bytes.subarray(p, p + l)).toString(); p += l; const kd = bytes[p++]; let idx; [idx, p] = rleb(bytes, p); if (kd === 0) expMap[nm] = idx; } }\n"
+       "  else if (sid === 10) { let cnt, p = si; [cnt, p] = rleb(bytes, p); for (let k = 0; k < cnt; k++) { let sz; [sz, p] = rleb(bytes, p); bodies.push(bytes.subarray(p, p + sz)); p += sz; } }\n"
+       "  si = se;\n"
+       "}\n"
+       "const fastBypassInfo = (nm) => {\n"
+       "  const b = bodies[expMap[nm] - nimp]; if (!b) return null;\n"
+       "  let p = 0, nl, actIdx; [nl, p] = rleb(b, p); for (let k = 0; k < nl; k++) { [, p] = rleb(b, p); p++; }\n"
+       "  if (b[p] !== 0x3f || b[p + 1] !== 0x00 || b[p + 2] !== 0x23) return null;\n"
+       "  [, p] = rleb(b, p + 3); if (b[p] !== 0x47 || b[p + 1] !== 0x23) return null;\n"
+       "  [actIdx, p] = rleb(b, p + 2); if (b[p] !== 0x72 || b[p + 1] !== 0x23) return null;\n"
+       "  [, p] = rleb(b, p + 2);\n"
+       "  if (!(b[p] === 0x41 && b[p + 1] === 0x02 && b[p + 2] === 0x73 && b[p + 3] === 0x72 && b[p + 4] === 0x45 && b[p + 5] === 0x04 && b[p + 6] === 0x40)) return null;\n"
+       "  p += 7;\n"
+       "  let setIdx = -1, setsAct = false;\n"
+       "  if (b[p] === 0x41 && b[p + 1] === 0x01 && b[p + 2] === 0x24) { [setIdx, p] = rleb(b, p + 3); setsAct = (setIdx === actIdx); }\n"
+       "  return { setsAct };\n"
+       "};\n"
+       "for (const nm of (noeh ? ['empty', 'noop_void', 'boom'] : ['empty', 'add_i32', 'add_u32', 'noop_void', 'boom', 'big0x'])) { const fi = fastBypassInfo(nm); ok = ok && !!fi && fi.setsAct; }\n"
+       "for (const nm of ['boom2', 'framed_sum', 'alloc_sum', 'call_cb', 'big_leaf', 'wrap_big1', 'pr_leaf']) ok = ok && !fastBypassInfo(nm);\n"))
+
+;; JS snippet binary-patching exports for the renumbered `$g_ssp`/`$g_act` globals (derived from `rt_wasm_reset_state`),
+;; inducing real native stack-overflow `RangeError` traps inside fast EH error/conversion paths (`add_i32` overflow,
+;; `add_u32` overflow, `boom`, `pr_leaf`), verifying 0 B `$g_ssp` leak per trapped call plus 1,100+ consecutive trapped
+;; `add_i32` calls followed by `framed_sum(1000) === 500500` with 0 B `$g_ssp` loss.
+(def- exp-fast-trap-js () -> str
+  (cat "if (!noeh) {\n"
+       "  const wleb = (v) => { const o = []; do { let c = v & 127; v >>>= 7; if (v) c |= 128; o.push(c); } while (v); return o; };\n"
+       "  const rsleb = (b, i) => { let r = 0n, s = 0n; while (true) { const c = b[i++]; r |= BigInt(c & 127) << s; s += 7n; if (!(c & 128)) { if (c & 64) r |= -(1n << s); return [r, i]; } } };\n"
+       "  let ti = 8, tnimp = 0, resetIdx = -1, tbodies = [], es0 = -1, es1 = -1, ep0 = -1;\n"
+       "  while (ti < bytes.length) {\n"
+       "    const ss = ti, sid = bytes[ti++]; let sl; [sl, ti] = rleb(bytes, ti); const se = ti + sl;\n"
+       "    if (sid === 2) { let c, p = ti; [c, p] = rleb(bytes, p); for (let k = 0; k < c; k++) { let l; [l, p] = rleb(bytes, p); p += l; [l, p] = rleb(bytes, p); p += l; const kd = bytes[p++]; if (kd === 0) { [, p] = rleb(bytes, p); tnimp++; } else break; } }\n"
+       "    else if (sid === 7) { es0 = ss; ep0 = ti; es1 = se; }\n"
+       "    else if (sid === 10) { let c, p = ti; [c, p] = rleb(bytes, p); for (let k = 0; k < c; k++) { let sz; [sz, p] = rleb(bytes, p); tbodies.push(bytes.subarray(p, p + sz)); p += sz; } }\n"
+       "    else if (sid === 0) {\n"
+       "      let l, p = ti; [l, p] = rleb(bytes, p); const cn = Buffer.from(bytes.subarray(p, p + l)).toString(); p += l;\n"
+       "      if (cn === 'name') while (p < se) { const sb = bytes[p++]; let sbl; [sbl, p] = rleb(bytes, p); const sbe = p + sbl; if (sb === 1) { let c, q = p; [c, q] = rleb(bytes, q); for (let k = 0; k < c; k++) { let fi, fl; [fi, q] = rleb(bytes, q); [fl, q] = rleb(bytes, q); if (Buffer.from(bytes.subarray(q, q + fl)).toString() === 'rt_wasm_reset_state') resetIdx = fi; q += fl; } } p = sbe; }\n"
+       "    }\n"
+       "    ti = se;\n"
+       "  }\n"
+       "  const rb = tbodies[resetIdx - tnimp];\n"
+       "  let rp = 0, rnl; [rnl, rp] = rleb(rb, rp); for (let k = 0; k < rnl; k++) { [, rp] = rleb(rb, rp); rp++; }\n"
+       "  let sspG = -1, actG = -1, sawI64 = false;\n"
+       "  for (let i = rp; i < rb.length; i++) {\n"
+       "    if (rb[i] === 0x42) { [, i] = rsleb(rb, i + 1); i--; sawI64 = true; continue; }\n"
+       "    if (rb[i] === 0x24) { let g; [g, i] = rleb(rb, i + 1); i--; if (sawI64 && sspG < 0) sspG = g; actG = g; sawI64 = false; } else sawI64 = false;\n"
+       "  }\n"
+       "  let [ecnt, ep] = rleb(bytes, ep0);\n"
+       "  const mkExp = (nm, idx) => Buffer.concat([Buffer.from(wleb(nm.length)), Buffer.from(nm), Buffer.from([3]), Buffer.from(wleb(idx))]);\n"
+       "  const npay = Buffer.concat([Buffer.from(wleb(ecnt + 2)), bytes.subarray(ep, es1), mkExp('_gssp', sspG), mkExp('_gact', actG)]);\n"
+       "  const pbytes = Buffer.concat([bytes.subarray(0, es0), Buffer.from([7]), Buffer.from(wleb(npay.length)), npay, bytes.subarray(es1)]);\n"
+       "  let pinst = null;\n"
+       "  pinst = new WebAssembly.Instance(new WebAssembly.Module(pbytes), { env: { host_cb: (x) => x + pinst.exports.empty() + BigInt(pinst.exports.add_i32(10, 20)) }, wasi_snapshot_preview1: { fd_write: (fd, iovs, n, np) => { const dv = new DataView(pinst.exports.memory.buffer); let tot = 0; for (let i = 0; i < n; i++) tot += dv.getUint32(iovs + i * 8 + 4, true); dv.setUint32(np, tot, true); return 0; } } });\n"
+       "  const pe = pinst.exports;\n"
+       "  const pcstr = (p) => { if (!p) return ''; const u = new Uint8Array(pe.memory.buffer); let q = p; while (u[q]) q++; return Buffer.from(u.subarray(p, q)).toString(); };\n"
+       "  pe.empty(); const baseSsp = pe._gssp.value;\n"
+       "  pe.empty(); ok = ok && (pe._gact.value === 0); pe.add_i32(1, 2); ok = ok && (pe._gact.value === 0);\n"
+       "  const dv1 = (n, fn, a) => (n <= 0 ? fn() : (dv1(n - 1, fn, a + 1), a));\n"
+       "  const dv2 = (n, fn, a, b) => (n <= 0 ? fn() : (dv2(n - 1, fn, a + 1, b + 1), a + b));\n"
+       "  const dv3 = (n, fn, a, b, c) => (n <= 0 ? fn() : (dv3(n - 1, fn, a + 1, b + 1, c + 1), a + b + c));\n"
+       "  const dv4 = (n, fn, a, b, c, d) => (n <= 0 ? fn() : (dv4(n - 1, fn, a + 1, b + 1, c + 1, d + 1), a + b + c + d));\n"
+       "  const runners = [(d, fn) => { try { dv1(d, fn, 0); return true; } catch (_) { return false; } }, (d, fn) => { try { dv2(d, fn, 0, 0); return true; } catch (_) { return false; } }, (d, fn) => { try { dv3(d, fn, 0, 0, 0); return true; } catch (_) { return false; } }, (d, fn) => { try { dv4(d, fn, 0, 0, 0, 0); return true; } catch (_) { return false; } }];\n"
+       "  for (const r of runners) for (let w = 0; w < 200; w++) r(200, () => pe.empty());\n"
+       "  const verifyTrap = (fn, repN) => {\n"
+       "    const probe = (r, d) => { pe.alien_wasm_reset(); pe.empty(); return r(d, fn); };\n"
+       "    const findD0 = (r) => { let lo = 1, hi = 131072; while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (probe(r, mid)) lo = mid; else hi = mid - 1; } while (probe(r, lo + 1024)) lo += 1024; while (probe(r, lo + 64)) lo += 64; while (probe(r, lo + 1)) lo++; return lo; };\n"
+       "    let sawInner = false, dHit = -1, hitR = null, leaks = 0;\n"
+       "    for (const r of runners) {\n"
+       "      for (let pass = 0; pass < 3 && !sawInner; pass++) {\n"
+       "        const d0 = findD0(r);\n"
+       "        for (let off = -4; off <= 40; off++) {\n"
+       "          const d = Math.max(1, d0 + off);\n"
+       "          if (!probe(r, d)) {\n"
+       "            if (baseSsp - pe._gssp.value > 0n) { sawInner = true; if (dHit < 0) { dHit = d; hitR = r; } }\n"
+       "            const p0 = pe.alien_wasm_alloc(8); if (p0) pe.alien_wasm_free(p0);\n"
+       "            if (baseSsp - pe._gssp.value !== 0n) leaks++;\n"
+       "          }\n"
+       "        }\n"
+       "      }\n"
+       "      if (sawInner) break;\n"
+       "    }\n"
+       "    if (!sawInner || leaks !== 0) return false;\n"
+       "    if (repN > 0) {\n"
+       "      pe.alien_wasm_reset(); pe.empty();\n"
+       "      let curD = dHit, traps = 0;\n"
+       "      for (let i = 0; i < repN; i++) {\n"
+       "        if (!hitR(curD, fn)) traps++;\n"
+       "        else { curD = Math.max(curD + 1, findD0(hitR) + 4); if (!hitR(curD, fn)) traps++; }\n"
+       "      }\n"
+       "      const fs = pe.framed_sum(1000);\n"
+       "      if (traps < Math.floor(repN * 0.9) || fs !== 500500 || pcstr(pe.alien_last_error()) !== '' || pe._gssp.value !== baseSsp) return false;\n"
+       "    }\n"
+       "    return true;\n"
+       "  };\n"
+       "  ok = ok && verifyTrap(() => pe.add_i32(2147483647, 1), 1100);\n"
+       "  ok = ok && verifyTrap(() => pe.add_u32(4000000000, 4000000000), 0);\n"
+       "  ok = ok && verifyTrap(() => pe.boom(), 0);\n"
+       "  ok = ok && verifyTrap(() => pe.pr_leaf(1), 0);\n"
+       "}\n"))
+
+;; JS harness verifying Wave 5 export-c fast paths, bytecode pins, real EH trap recovery, BigInt edges, grow, and re-entrancy.
 (def- exp-fast-js () -> str
   (cat "const fs = require('fs');\n"
        "const bytes = fs.readFileSync(process.argv[2]);\n"
@@ -1150,6 +1285,10 @@
        "  const a = inst.exports.empty();\n"
        "  const b = inst.exports.add_i32(10, 20);\n"
        "  return x + a + BigInt(b);\n"
+       "} }, wasi_snapshot_preview1: { fd_write: (fd, iovs, n, np) => {\n"
+       "  const dv = new DataView(inst.exports.memory.buffer); let tot = 0;\n"
+       "  for (let i = 0; i < n; i++) tot += dv.getUint32(iovs + i * 8 + 4, true);\n"
+       "  dv.setUint32(np, tot, true); return 0;\n"
        "} } });\n"
        "const e = inst.exports;\n"
        "const cstr = (p) => { if (!p) return ''; const u = new Uint8Array(e.memory.buffer); let q = p; while (u[q]) q++; return Buffer.from(u.subarray(p, q)).toString(); };\n"
@@ -1164,7 +1303,7 @@
        "}\n"
        "ok = ok && (e.is_pos(5n) === 1 && e.is_pos(0n) === 0 && e.is_pos(-1n) === 0);\n"
        "e.noop_void();\n"
-       "ok = ok && (e.alloc_sum(41n) === 42n && e.framed_sum(20) === 210);\n"
+       "ok = ok && (e.alloc_sum(41n) === 42n && e.framed_sum(20) === 210 && e.big_leaf(1) > 0 && e.wrap_big1(1) > 0 && e.big0x(1) >= 0 && e.pr_leaf(41) === 42);\n"
        "ok = ok && (e.call_cb(12n) === 42n);\n"
        "e.memory.grow(2);\n"
        "ok = ok && (e.empty() === 0n && e.alloc_sum(99n) === 100n);\n"
@@ -1176,37 +1315,43 @@
        "  if (!trig(() => e.boom2(-1))) { ok = false; break; }\n"
        "}\n"
        "ok = ok && (e.framed_sum(30) === 465) && (e.empty() === 0n) && (cstr(e.alien_last_error()) === '');\n"
-       "let hasMsize = 0; for (let i = 0; i + 1 < bytes.length; i++) if (bytes[i] === 0x3f && bytes[i + 1] === 0x00) hasMsize++;\n"
-       "ok = ok && (hasMsize >= 4);\n"
+       (exp-fast-pin-js)
+       (exp-fast-trap-js)
        "console.log(ok ? 'EXPFAST_OK' : 'EXPFAST_FAIL');\n"))
 
-;; Verify Wave 5 fast export-c wrappers under both `--wasm-embedded` and default EH `--lib` on Node and Bun.
+;; Verify Wave 5 fast export-c wrappers under `--wasm-embedded`, default EH `--lib`, and `--wasm-no-tail-call` EH `--lib` on Node and Bun.
 (def- run-export-fast-suite ((alien str) (tdir str) node bun) -> i64 (!io !fs !exec)
   (let* ((src (sh/path-join tdir "exp_fast.aln"))
          (rjs (sh/path-join tdir "exp_fast.js"))
          (wemb (sh/path-join tdir "exp_fast_emb.wasm"))
          (wdef (sh/path-join tdir "exp_fast_def.wasm"))
+         (wntc (sh/path-join tdir "exp_fast_ntc.wasm"))
          (_w1 (write-file src (exp-fast-src)))
          (_w2 (write-file rjs (exp-fast-js)))
          (c1 (sh/exec-cmd (list alien "-O2" "--target" "wasm32-web" "--lib" "--wasm-embedded" "--file" src "--out-obj" wemb) ""))
          (c2 (sh/exec-cmd (list alien "-O2" "--target" "wasm32-web" "--lib" "--file" src "--out-obj" wdef) ""))
-         (f0 (report (and (fx= (vec-ref c1 0) 0) (fx= (vec-ref c2 0) 0))
-                     "wave5 export-c fast bypass + inline scalar marshal compile (emb + fast)"
-                     (cat (vec-ref c1 2) "|" (vec-ref c2 2))))
+         (c3 (sh/exec-cmd (list alien "-O2" "--target" "wasm32-web" "--lib" "--wasm-no-tail-call" "--file" src "--out-obj" wntc) ""))
+         (f0 (report (and (fx= (vec-ref c1 0) 0) (fx= (vec-ref c2 0) 0) (fx= (vec-ref c3 0) 0))
+                     "wave5 export-c fast bypass + inline scalar marshal compile (emb + fast + no-tail-call)"
+                     (cat (vec-ref c1 2) "|" (vec-ref c2 2) "|" (vec-ref c3 2))))
          (f1 (if (or (not (fx= f0 0)) (null node)) 0
                (let* ((r1 (sh/exec-cmd (list node rjs wemb "noeh") ""))
-                      (r2 (sh/exec-cmd (list node rjs wdef "eh") "")))
+                      (r2 (sh/exec-cmd (list node rjs wdef "eh") ""))
+                      (r3 (sh/exec-cmd (list node rjs wntc "eh") "")))
                  (report (and (fx= (vec-ref r1 0) 0) (equal (s/trim (vec-ref r1 1)) "EXPFAST_OK")
-                              (fx= (vec-ref r2 0) 0) (equal (s/trim (vec-ref r2 1)) "EXPFAST_OK"))
-                         "wave5 export-c fast bypass + error/grow/reenter recovery node parity"
-                         (cat (vec-ref r1 1) (vec-ref r1 2) "|" (vec-ref r2 1) (vec-ref r2 2))))))
+                              (fx= (vec-ref r2 0) 0) (equal (s/trim (vec-ref r2 1)) "EXPFAST_OK")
+                              (fx= (vec-ref r3 0) 0) (equal (s/trim (vec-ref r3 1)) "EXPFAST_OK"))
+                         "wave5 export-c fast bypass + trap/error/grow/reenter recovery node parity"
+                         (cat (vec-ref r1 1) (vec-ref r1 2) "|" (vec-ref r2 1) (vec-ref r2 2) "|" (vec-ref r3 1) (vec-ref r3 2))))))
          (f2 (if (or (not (fx= f0 0)) (null bun)) 0
                (let* ((r1 (sh/exec-cmd (list bun rjs wemb "noeh") ""))
-                      (r2 (sh/exec-cmd (list bun rjs wdef "eh") "")))
+                      (r2 (sh/exec-cmd (list bun rjs wdef "eh") ""))
+                      (r3 (sh/exec-cmd (list bun rjs wntc "eh") "")))
                  (report (and (fx= (vec-ref r1 0) 0) (equal (s/trim (vec-ref r1 1)) "EXPFAST_OK")
-                              (fx= (vec-ref r2 0) 0) (equal (s/trim (vec-ref r2 1)) "EXPFAST_OK"))
-                         "wave5 export-c fast bypass + error/grow/reenter recovery bun parity"
-                         (cat (vec-ref r1 1) (vec-ref r1 2) "|" (vec-ref r2 1) (vec-ref r2 2)))))))
+                              (fx= (vec-ref r2 0) 0) (equal (s/trim (vec-ref r2 1)) "EXPFAST_OK")
+                              (fx= (vec-ref r3 0) 0) (equal (s/trim (vec-ref r3 1)) "EXPFAST_OK"))
+                         "wave5 export-c fast bypass + trap/error/grow/reenter recovery bun parity"
+                         (cat (vec-ref r1 1) (vec-ref r1 2) "|" (vec-ref r2 1) (vec-ref r2 2) "|" (vec-ref r3 1) (vec-ref r3 2)))))))
     (fx+ f0 (fx+ f1 f2))))
 
 ;; Verify Wave 6 pure-0GC `--wasm-embedded` `$g_pages`/inline-i32 export wrappers and standalone non-export `extern-c` host-grow resync.
@@ -1275,6 +1420,42 @@
                          (cat (vec-ref r1 1) (vec-ref r1 2)))))))
     (fx+ f0 (fx+ f1 f2))))
 
+;; Build a static-quote u24 DAG alignment regression fixture for `n` cells (`n` in `4..7`, covering all `ncells % 4`),
+;; verifying static strings (inside & outside quotes), static closures, symbols, nil, and 21-bit fixnum boundaries.
+(def- u24-xqp-align-src ((n i64)) -> str
+  (let ((q (cond
+             ((fx= n 4) "'(-1048576 1048575 \"qs4\" a)")
+             ((fx= n 5) "'(-1048577 -1048576 1048575 1048576 \"qs5\")")
+             ((fx= n 6) "'(a b nil \"qs6\" -1048576 1048575)")
+             (t "'(a b nil \"qs7\" -1048577 1048576 -1)"))))
+    (cat "(def- apply1 ((f (fn (i64) i64)) (x i64)) -> i64 (funcall f x))\n"
+         "(def- run () !io\n"
+         "  (let ((q " q ")\n"
+         "        (f (lambda ((x i64)) -> i64 (fx+ x 42))))\n"
+         "    (print (cat (cat \"ok_\" \"str\") \":\" (str (len (cat \"ab\" \"cd\"))) \":\" (str (apply1 f " (str n) ")) \":\" (str q)))))\n"
+         "(run)\n")))
+
+;; Verify Wasm32 u24 `xqp_all` leaves post-`qdata` `.data` 8-byte aligned across all 4 `ncells % 4` residues (`4..7`).
+(def- run-u24-xqp-align-one ((alien str) (js str) (tdir str) (n i64) (node (? str)) (bun (? str))) -> i64 (!io !fs !exec !try)
+  (let* ((src (sh/path-join tdir (cat "u24_n" (str n) ".aln")))
+         (nbin (sh/path-join tdir (cat "u24_n" (str n) "_nat")))
+         (_w (write-file src (u24-xqp-align-src n)))
+         (nc (sh/exec-cmd (list alien "-O2" "--file" src "--bin" nbin) ""))
+         (nr (if (fx= (vec-ref nc 0) 0) (sh/exec-cmd (list nbin) "") (vec 1 "" (vec-ref nc 2))))
+         (expect (s/trim (vec-ref nr 1)))
+         (f0 (report (and (fx= (vec-ref nr 0) 0) (s/starts-with expect "ok_str:4:"))
+                     (cat "u24 xqp_all align native n=" (str n)) (vec-ref nr 2)))
+         (f1 (run-wasi-variant alien src js tdir (cat "u24_O2_n" (str n)) (list "-O2") expect node bun))
+         (f2 (run-wasi-variant alien src js tdir (cat "u24_emb_n" (str n)) (list "-O2" "--wasm-embedded") expect node bun)))
+    (fx+ f0 (fx+ f1 f2))))
+
+;; Run `run-u24-xqp-align-one` across `n = 4, 5, 6, 7`.
+(def- run-u24-xqp-align-suite ((alien str) (js str) (tdir str) (node (? str)) (bun (? str))) -> i64 (!io !fs !exec !try)
+  (fx+ (run-u24-xqp-align-one alien js tdir 4 node bun)
+    (fx+ (run-u24-xqp-align-one alien js tdir 5 node bun)
+      (fx+ (run-u24-xqp-align-one alien js tdir 6 node bun)
+        (run-u24-xqp-align-one alien js tdir 7 node bun)))))
+
 ;; Entry point: compile native x86-64 baseline and all Wasm32 flag variants, verify parity and bytecode properties.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((alien "build/alien")
@@ -1310,7 +1491,8 @@
          (f15 (run-swp-across-and-ssp-suite alien js tdir node bun))
          (f16 (run-export-fast-suite alien tdir node bun))
          (f17 (run-wave6-suite alien tdir node bun))
-         (fails (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 (fx+ f7 (fx+ f8 (fx+ f9 (fx+ f10 (fx+ f11 (fx+ f12 (fx+ f13 (fx+ f14 (fx+ f15 (fx+ f16 f17))))))))))))))))))
+         (f18 (run-u24-xqp-align-suite alien js tdir node bun))
+         (fails (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 (fx+ f7 (fx+ f8 (fx+ f9 (fx+ f10 (fx+ f11 (fx+ f12 (fx+ f13 (fx+ f14 (fx+ f15 (fx+ f16 (fx+ f17 f18)))))))))))))))))))
          (_rm (sh/rm-rf tdir)))
     (print (cat "=== wasm32_codegen_opt_test: " (if (fx= fails 0) "ALL PASS" (cat "FAIL=" (str fails))) " ==="))
     (if (fx= fails 0) 0 1)))
