@@ -1887,7 +1887,7 @@
          (hmod1 (if (xa-obj-wasm-no-simd-p td) (xa-obj-no-loop-vec-mod hmod0) hmod0))
          (hmod2 (if (xa-obj-wasm-compact-p td)
                   (if (eq o2-real t)
-                    (xa-obj-wasm-compact-o2-mod hmod1)
+                    (xa-obj-wasm-compact-o2-mod-cap hmod1 (if (xa-obj-wasm-embedded-p td) 12000 2500))
                     (xa-obj-add-fn-attr-mod hmod1 "wasm-compact"))
                   hmod1))
          (hmod2b (cond ((xa-tgt-wasm-p td) (xa-obj-add-fn-attr-mod hmod2 "tgt-wasm"))
@@ -2104,13 +2104,14 @@
                   fn)))
       (xa-obj-wc-stamp-cold (cdr fns) ninst-m maxb-m lr-m peeled hot all-cold-p (cons nfn acc)))))
 
-;; Code-size-budgeted `-O2 --wasm-compact` / `--wasm-embedded` gate: compact modules (`<= 2500` AIR-H insts) and
-;; medium modules (`<= 12000` total with `0 < hot-insts <= 2500`) keep hot call-graph kernels on full `-O2` while
-;; stamping `"opt-size"` on cold/setup functions; larger modules keep `"wasm-compact"` to hold size and stack budgets.
-(def xa-obj-wasm-compact-o2-mod (mod)
+;; Code-size-budgeted `-O2 --wasm-compact` / `--wasm-embedded` gate with explicit module-inst cap `max-tot`:
+;; compact modules (`<= 2500` AIR-H insts) and medium `--wasm-embedded` modules (`<= max-tot` total with
+;; `0 < hot-insts <= 2500`) keep hot call-graph kernels on full `-O2` while stamping `"opt-size"` on cold/setup
+;; functions; larger modules (and medium plain `--wasm-compact` modules) keep `"wasm-compact"` to hold size budgets.
+(def xa-obj-wasm-compact-o2-mod-cap (mod max-tot)
   (let* ((fns (xa-air-mod-funcs mod))
-         (tot (xa-obj-wc-mod-insts fns 12000 0)))
-    (if (fx> tot 12000)
+         (tot (xa-obj-wc-mod-insts fns max-tot 0)))
+    (if (fx> tot max-tot)
       (xa-obj-add-fn-attr-mod mod "wasm-compact")
       (let* ((fn-set (xa-obj-wc-fn-set fns (map)))
              (cg (xa-obj-wc-build-cg fns fn-set (map) (map) (map) (map) (map) (map) (map)))
@@ -2123,6 +2124,9 @@
             (xa-obj-wc-stamp-cold fns (nth 0 cg) (nth 1 cg) (nth 4 cg) peeled hot (fx> tot 2500) nil)
             (xa-air-mod-attrs mod))
           (xa-obj-add-fn-attr-mod mod "wasm-compact"))))))
+
+;; Default `--wasm-embedded` entry point for `xa-obj-wasm-compact-o2-mod-cap` (medium-module cap 12000 insts).
+(def xa-obj-wasm-compact-o2-mod (mod) (xa-obj-wasm-compact-o2-mod-cap mod 12000))
 
 ;; Rewrite `rt_b_print_str` / `rt_b_print_err_str` calls back to `rt_b_print` / `rt_b_print_err` for wasm32
 ;; so `xa-be-wasm-spec-print-mod` applies its inline Wasm string-print specialization.
@@ -2194,6 +2198,10 @@
 ;; True when a wasm32 descriptor carries --wasm-compact in its slot-8 option map.
 (def xa-obj-wasm-compact-p (td)
   (let ((wo (nth 8 td))) (and (not (null wo)) (xa-tgt-wasm-p td) (not (null (get wo "compact"))))))
+
+;; True when a wasm32 descriptor carries the --wasm-embedded preset in its slot-8 option map.
+(def xa-obj-wasm-embedded-p (td)
+  (let ((wo (nth 8 td))) (and (not (null wo)) (xa-tgt-wasm-p td) (not (null (get wo "embedded"))))))
 
 ;; Prepend function attribute `attr` onto every user function of `hmod` (preserving order).
 (def xa-obj-add-fn-attr-mod (hmod attr)
