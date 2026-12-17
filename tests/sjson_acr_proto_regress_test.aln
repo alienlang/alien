@@ -1,0 +1,140 @@
+;;; tests/sjson_acr_proto_regress_test.aln -- Strict-types sjson deep-path and acr_proto tag-bound regressions.
+;;; Compile with: build/alien --lib-dir lib --caps io,try --strict-types --file tests/sjson_acr_proto_regress_test.aln ...
+
+(import result)
+(import sjson :as sj)
+(import acr_proto :as pb)
+
+;; Records one boolean check, aborting with a clear message on failure.
+(def- check ((label str) (ok bool)) -> i64
+  (if ok 1 (error (cat "FAIL: " label))))
+
+;; Repeats s k times into a single string.
+(def- rep ((s str) (k i64) (acc str)) -> str
+  (if (fx<= k 0) acc (rep s (fx- k 1) (cat acc s))))
+
+;; Builds a nested JSON array wrapping inner at exact container depth d.
+(def- wrap-arr ((d i64) (inner str)) -> str
+  (cat (rep "[" d "") inner (rep "]" d "")))
+
+;; Builds a nested JSON object wrapping inner at exact container depth d.
+(def- wrap-obj ((d i64) (inner str)) -> str
+  (cat (rep "{\"a\":" d "") inner (rep "}" d "")))
+
+;; Verifies sjson decode -> encode -> decode -> encode-pretty -> decode roundtrip on text.
+(def- check-sjson-rt ((label str) (text str) (want-compact str)) -> i64
+  (let ((r1 (sj/decode text)))
+    (if (not (eq (car r1) 'ok))
+      (error (cat "FAIL " label " decode: " (str (cdr r1))))
+      (let* ((c1 (sj/encode (cdr r1)))
+             (p1 (sj/encode-pretty (cdr r1)))
+             (r2 (sj/decode p1)))
+        (cond
+          ((not (equal c1 want-compact))
+           (error (cat "FAIL " label " compact mismatch: got " c1)))
+          ((not (eq (car r2) 'ok))
+           (error (cat "FAIL " label " pretty re-decode: " (str (cdr r2)))))
+          ((not (equal (sj/encode (cdr r2)) want-compact))
+           (error (cat "FAIL " label " pretty roundtrip mismatch")))
+          (t 1))))))
+
+;; Verifies sjson decode rejects malformed input.
+(def- check-sjson-err ((label str) (text str)) -> i64
+  (let ((r (sj/decode text)))
+    (if (eq (car r) 'err) 1 (error (cat "FAIL " label ": expected err")))))
+
+;; Verifies thunk raises an sjson/encode depth-128 error.
+(def- check-sjson-enc-depth-err ((label str) (thunk (fn () str))) -> i64 !try
+  (let ((r (xa-try thunk)))
+    (if (and (eq (at r 0) 'err) (equal (at r 1) "sjson/encode: nesting depth exceeds 128"))
+      1
+      (error (cat "FAIL " label ": expected depth-128 err, got " (str (at r 0)) ":" (str (at r 1)))))))
+
+;; Exercises sjson under --strict-types across shallow, deep (depth 17..128), and boundary cases.
+(def- run-sjson-tests () -> i64 !try
+  (let* ((deep-arr-24 (wrap-arr 24 "{\"k\":[1,true,false,null,\"hi\\n\"]}"))
+         (deep-obj-24 (wrap-obj 24 "[1,2,\"x\"]"))
+         (deep-arr-128 (wrap-arr 128 "42"))
+         (deep-obj-128 (wrap-obj 128 "true"))
+         (deep-arr-129 (wrap-arr 129 "42"))
+         (deep-obj-129 (wrap-obj 129 "1"))
+         (deep-dup-20 (wrap-arr 20 "{\"k\":1,\"k\":2}"))
+         (deep-bad-20 (wrap-arr 20 "[1,]"))
+         (deep-empty-24 (wrap-arr 24 "{\"e\":[],\"o\":{}}"))
+         (enc-arr-129 (vec (cdr (sj/decode deep-arr-128))))
+         (enc-obj-129 (put (map) "a" (cdr (sj/decode deep-obj-128)))))
+    (fx+ (check-sjson-rt "sjson deep arr 24" deep-arr-24 deep-arr-24)
+      (fx+ (check-sjson-rt "sjson deep obj 24" deep-obj-24 deep-obj-24)
+        (fx+ (check-sjson-rt "sjson deep empty 24" deep-empty-24 deep-empty-24)
+          (fx+ (check-sjson-rt "sjson depth 128 arr" deep-arr-128 deep-arr-128)
+            (fx+ (check-sjson-rt "sjson depth 128 obj" deep-obj-128 deep-obj-128)
+              (fx+ (check-sjson-err "sjson depth 129 arr" deep-arr-129)
+                (fx+ (check-sjson-err "sjson depth 129 obj" deep-obj-129)
+                  (fx+ (check-sjson-err "sjson deep dup key" deep-dup-20)
+                    (fx+ (check-sjson-err "sjson deep trailing comma" deep-bad-20)
+                      (fx+ (check "sjson deep pretty key separator"
+                             (fx>= (string-find (sj/encode-pretty (cdr (sj/decode deep-arr-24))) "\"k\": [\n" 0) 0))
+                        (fx+ (check-sjson-enc-depth-err "sjson encode depth 129 arr" (lambda () (sj/encode enc-arr-129)))
+                          (fx+ (check-sjson-enc-depth-err "sjson encode depth 129 obj" (lambda () (sj/encode enc-obj-129)))
+                            (fx+ (check-sjson-enc-depth-err "sjson encode-pretty depth 129 arr"
+                                   (lambda () (sj/encode-pretty enc-arr-129)))
+                              (check-sjson-enc-depth-err "sjson encode-pretty depth 129 obj"
+                                (lambda () (sj/encode-pretty enc-obj-129))))))))))))))))))
+
+;; Verifies proto-decode-tag accepts wire at off with exact (num, wt, next).
+(def- check-tag-ok ((label str) (wire str) (off i64) (want-num i64) (want-wt i64) (want-next i64)) -> i64
+  (match (pb/proto-decode-tag wire off)
+    ((Err e) (error (cat "FAIL " label ": unexpected err: " e)))
+    ((Ok p)
+     (let ((num (car (car p))) (wt (cdr (car p))) (nxt (cdr p)))
+       (if (and (fx= num want-num) (fx= wt want-wt) (fx= nxt want-next))
+         1
+         (error (cat "FAIL " label ": got (" (str num) "," (str wt) "," (str nxt) ")")))))))
+
+;; Verifies proto-decode-tag rejects wire at off.
+(def- check-tag-err ((label str) (wire str) (off i64)) -> i64
+  (match (pb/proto-decode-tag wire off)
+    ((Err _) 1)
+    ((Ok _) (error (cat "FAIL " label ": expected Err")))))
+
+;; Verifies proto-decode-message rejects wire.
+(def- check-msg-err ((label str) (wire str)) -> i64
+  (match (pb/proto-decode-message wire)
+    ((Err _) 1)
+    ((Ok _) (error (cat "FAIL " label ": expected Err")))))
+
+;; Exercises acr_proto tag decoding on valid 1..5 byte tags and overlong 6..10 byte tags.
+(def- run-acr-proto-tests () -> i64
+  (let* ((max-tag5 (cat (bytes-byte 253) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 15)))
+         (min-tag5 (cat (bytes-byte 136) (bytes-byte 128) (bytes-byte 128) (bytes-byte 128) (bytes-byte 0)))
+         (over-tag6 (cat (bytes-byte 136) (bytes-byte 128) (bytes-byte 128) (bytes-byte 128) (bytes-byte 128) (bytes-byte 0)))
+         (over-tag10 (cat (bytes-byte 136) (bytes-byte 128) (bytes-byte 128) (bytes-byte 128) (bytes-byte 128)
+                          (bytes-byte 128) (bytes-byte 128) (bytes-byte 128) (bytes-byte 128) (bytes-byte 0)))
+         (hi-overflow5 (cat (bytes-byte 136) (bytes-byte 128) (bytes-byte 128) (bytes-byte 128) (bytes-byte 16)))
+         (prefixed-over6 (cat "AB" over-tag6))
+         (prefixed-valid5 (cat "AB" max-tag5)))
+    (fx+ (check-tag-ok "valid 1-byte tag" (bytes-byte 8) 0 1 0 1)
+      (fx+ (check-tag-ok "valid 5-byte max tag" max-tag5 0 536870911 5 5)
+        (fx+ (check-tag-ok "valid 5-byte padded tag" min-tag5 0 1 0 5)
+          (fx+ (check-tag-ok "valid 5-byte tag at offset 2" prefixed-valid5 2 536870911 5 7)
+            (fx+ (check-tag-err "reject 6-byte overlong tag" over-tag6 0)
+              (fx+ (check-tag-err "reject 10-byte overlong tag" over-tag10 0)
+                (fx+ (check-tag-err "reject 6-byte overlong tag at offset 2" prefixed-over6 2)
+                  (fx+ (check-tag-err "reject 5-byte tag overflowing 32 bits" hi-overflow5 0)
+                    (fx+ (check-msg-err "reject message with 6-byte overlong tag" (cat over-tag6 (bytes-byte 1)))
+                      (fx+ (check-msg-err "reject message with 10-byte overlong tag" (cat over-tag10 (bytes-byte 1)))
+                        (check "valid 5-byte tag message decodes"
+                               (match (pb/proto-decode-message (cat max-tag5 (bytes-u32 42)))
+                                 ((Ok fs)
+                                  (and (fx= (len fs) 1)
+                                       (fx= (pb/protofield-num (car fs)) 536870911)
+                                       (fx= (pb/protofield-wire-type (car fs)) 5)))
+                                 ((Err _) nil)))))))))))))))
+
+;; Runs all regression checks and prints summary.
+(def main () -> i64 (!io !try)
+  (let* ((n1 (run-sjson-tests))
+         (n2 (run-acr-proto-tests))
+         (tot (fx+ n1 n2)))
+    (print (cat "sjson_acr_proto_regress_test: PASS (" (str tot) " checks)\n"))
+    0))
