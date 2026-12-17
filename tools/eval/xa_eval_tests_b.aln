@@ -2218,10 +2218,130 @@
       (eq (at (funcall parse (list "--eval" "1" "--raw" "--check-contracts")) 0) 'eval-expr)
       (eq (at (funcall parse (list "--eval-file" "a.aln" "--call" "main" "--args" "()" "--" "--extra")) 0) 'eval-file))))
 
+;; Pins all four (nvc > 0) guards against old-value NaN rescans plus nvc decrement on all four paths.
+(def- xae-parity-ext-map-nvc-guards () -> bool
+  (let* ((nan (f64/ 0.0 0.0))
+         (nk (list (cons nan 1)))
+         (k-comp (list 1 2))
+         (pm-sc (put (map) 1 nan))
+         (wm-sc (xae-make-ext-map pm-sc nk 0 nil))
+         (pm-cp (put (map) k-comp nan))
+         (wm-cp (xae-make-ext-map pm-cp nk 0 nil))
+         (p1u (xae-map-put-eq pm-sc 1 42 t))
+         (p1w (xae-map-put-eq wm-sc 1 42 nil))
+         (d1u (xae-map-del-eq pm-sc 1 t))
+         (d1w (xae-map-del-eq wm-sc 1 nil))
+         (p2u (xae-map-put-eq pm-cp k-comp 42 nil))
+         (p2w (xae-map-put-eq wm-cp k-comp 42 nil))
+         (d2u (xae-map-del-eq pm-cp k-comp nil))
+         (d2w (xae-map-del-eq wm-cp k-comp nil))
+         (live-sc (xae-map-put-eq (map) 1 nan t))
+         (live-cp (xae-map-put-eq (map) k-comp nan nil))
+         (ridx-only (xae-make-ext-map (put (map) 1 2) nil 0 (put (map) 1 (list 1)))))
+    (and
+      (not (xae-nan-map-p p1u))
+      (fx= (xae-nan-map-nvc p1w) 0)
+      (not (xae-nan-map-p d1u))
+      (fx= (xae-nan-map-nvc d1w) 0)
+      (not (xae-nan-map-p p2u))
+      (fx= (xae-nan-map-nvc p2w) 0)
+      (not (xae-nan-map-p d2u))
+      (fx= (xae-nan-map-nvc d2w) 0)
+      (not (xae-has-nan-p ridx-only))
+      (xae-nan-map-p live-sc)
+      (not (xae-nan-map-p (xae-map-put-eq live-sc 1 7 t)))
+      (not (xae-nan-map-p (xae-map-del-eq live-sc 1 t)))
+      (xae-nan-map-p live-cp)
+      (not (xae-nan-map-p (xae-map-put-eq live-cp k-comp 7 nil)))
+      (not (xae-nan-map-p (xae-map-del-eq live-cp k-comp nil))))))
+
+;; Verifies O(1) nan-val-cnt tracking, raw-struct key canonical indexing, unwrapping, and actor wire round-trips.
+(def- xae-parity-ext-map-index-and-nan () -> bool (!io !fs !net !exec !actors !jit !try)
+  (and
+    (xae-parity-ext-map-nvc-guards)
+    (xae-check-eval "ext-map-nan-val-cnt-and-scale"
+      (cat "(def fill ((i i64) (n i64) m) (if (>= i n) m (fill (+ i 1) n (map-put m i i))))\n"
+           "(let* ((nan (f64/ 0.0 0.0))\n"
+           "       (m0 (map-put (make-map) -1 nan))\n"
+           "       (m1 (map-put m0 -1 nan))\n"
+           "       (m2 (fill 0 400 m1))\n"
+           "       (m3 (map-put m2 -1 7))\n"
+           "       (m4 (map-del m2 -1)))\n"
+           "  (list (equal m0 m0) (equal m1 m1) (equal m2 m2) (equal m3 m3) (equal m4 m4)\n"
+           "        (map-len m2) (map-len m3) (map-len m4) (map-get m3 -1) (map-has m4 -1)))")
+      (list nil nil nil t t 401 401 400 7 nil))
+    (xae-check-eval "ext-map-raw-struct-ridx-and-wire"
+      (cat "(struct pt (x i64) (y i64))\n"
+           "(def fill-p ((i i64) (n i64) m) (if (>= i n) m (fill-p (+ i 1) n (map-put m (list i 0) i))))\n"
+           "(def fill-r ((i i64) (n i64) m) (if (>= i n) m (fill-r (+ i 1) n (map-put m (list (make-pt i 0)) i))))\n"
+           "(def churn ((i i64) (n i64) m)\n"
+           "  (if (>= i n) m (churn (+ i 1) n (map-del (map-put m (make-pt i 7) i) (make-pt i 7)))))\n"
+           "(def worker (dst mm msn vq) !actors\n"
+           "  (send dst (list (f64p (map-get mm vq))\n"
+           "                  (equal mm mm)\n"
+           "                  (equal msn msn)\n"
+           "                  (equal (map-put mm vq 5) (map-put (make-map) vq 5)))))\n"
+           "(def go () !actors\n"
+           "  (let* ((nan (f64/ 0.0 0.0))\n"
+           "         (p (make-pt 1 2))\n"
+           "         (p2 (make-pt 1 2))\n"
+           "         (veq (vec (vec-ref p 0) 1 2))\n"
+           "         (m1 (map-put (make-map) p nan))\n"
+           "         (m2 (map-put m1 p nan))\n"
+           "         (m3 (map-put m2 veq 42))\n"
+           "         (m4 (map-del m1 veq))\n"
+           "         (m5 (map-put (make-map) p 10))\n"
+           "         (m6 (map-put (make-map) veq 10))\n"
+           "         (md-fresh (map-del m5 p2))\n"
+           "         (ma (map-put (make-map) veq nil))\n"
+           "         (mb (map-put md-fresh 9 nil))\n"
+           "         (mrep (map-del (map-put m5 veq 20) veq))\n"
+           "         (mc1 (map-put (make-map) (list p veq) 1))\n"
+           "         (mc2 (map-del (map-put mc1 (list veq p) 2) (list veq p)))\n"
+           "         (m-plain-raw (map-put m6 p 20))\n"
+           "         (m-nest-pr (map-put (map-put (make-map) (list veq) 10) (list p) 20))\n"
+           "         (box (list m5 1))\n"
+           "         (v-lo (vec '__struct_a 1 2))\n"
+           "         (v-hi (vec '__struct_z 1 2))\n"
+           "         (m-ord (map-put (map-put (map-put (make-map) v-hi 3) p 2) v-lo 1))\n"
+           "         (m-ch (churn 0 40 (make-map)))\n"
+           "         (msn (map-put (make-map) 1 nan))\n"
+           "         (mp (fill-p 0 250 (make-map)))\n"
+           "         (mr (fill-r 0 250 (make-map)))\n"
+           "         (me (self))\n"
+           "         (_w (spawn worker (list me m1 msn veq)))\n"
+           "         (wr (recv-timeout 2000)))\n"
+           "    (list (equal m1 m1) (equal m2 m2) (equal m3 m3) (equal m3 (map-put (make-map) veq 42))\n"
+           "          (equal m4 (make-map)) (map-has m4 veq) (map-get-or m4 veq 'dflt)\n"
+           "          (map-has md-fresh veq) (map-has md-fresh p2) (map-get-or md-fresh veq 'dflt)\n"
+           "          (equal ma mb) (equal mb ma)\n"
+           "          (map-has mrep veq) (map-get-or mrep veq 'dflt) (map-has mc2 (list p veq))\n"
+           "          (map-len m-plain-raw) (map-get m-plain-raw veq) (map-len m-nest-pr) (map-get m-nest-pr (list veq))\n"
+           "          (equal box box) (map-get (map-put (make-map) box 99) box)\n"
+           "          (equal (map-keys m-ord) (list v-lo p v-hi))\n"
+           "          (map-len m-ch) (map-has m-ch (vec (vec-ref p 0) 0 7)) (equal m-ch (make-map))\n"
+           "          (equal m5 m6) (equal m5 (vec 1 2 3 4 5))\n"
+           "          (map-len mp) (map-len mr) (map-get mr (list (vec (vec-ref p 0) 99 0)))\n"
+           "          wr)))\n"
+           "(go)")
+      (list nil nil t t
+            t nil 'dflt
+            nil nil 'dflt
+            nil nil
+            nil 'dflt nil
+            1 20 1 20
+            t 99
+            t
+            0 nil t
+            t nil
+            250 250 99
+            (list 'ok t nil nil t)))))
+
 ;; Verifies T7 typing & effect parity: (? T), (tuple ...), (future T)/future, (values ...), (fn ... [eff]), effect-poly defs,
 ;; typed lambda/bind, plus the Wave-T9A and Wave-T9B surface types layered on top.
 (def xae-parity-t7-types () (!io !fs !net !exec !actors !jit !try)
   (and
+    (xae-parity-ext-map-index-and-nan)
     (xae-parity-cli-mode-conflicts)
     (xae-parity-cli-eval-file-hardening)
     (xae-parity-shift-shadow-and-u64)

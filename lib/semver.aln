@@ -1086,55 +1086,127 @@
       (let ((d (car ds)))
         (add-reqs (put m (depreq-target d) (cons d (get-or m (depreq-target d) nil))) (cdr ds)))))
 
-  ;; Unselected required packages in byte order, their membership, and list cells walked since the last charge.
-  (struct Pend (names (list str)) (set (map str bool)) (cost i64))
+  ;; Persistent AVL set over pending packages: by name (forced, k<=1) or by (k, name) (multi, k>=2).
+  (data PAvl (AEmpty) (ANode (h i64) (k i64) (nm str) (l PAvl) (r PAvl)))
 
-  ;; Inserts nm into the sorted list, stopping if the walk exceeds the remaining step budget.
-  (def- insert-name ((nm str) (xs (list str)) (pre (list str)) (cost i64) (set (map str bool)) (limit i64)) -> Pend
+  ;; Result of removing the minimum entry from a non-empty persistent AVL set.
+  (struct AvlMin (k i64) (nm str) (rest PAvl))
+
+  ;; Height of an AVL node.
+  (def- pavl-h ((tr PAvl)) -> i64
+    (match tr ((AEmpty) 0) ((ANode h _ _ _ _) h)))
+
+  ;; Builds an AVL node with recomputed height.
+  (def- pavl-mk ((k i64) (nm str) (l PAvl) (r PAvl)) -> PAvl
+    (let ((hl (pavl-h l)) (hr (pavl-h r)))
+      (ANode (fx+ 1 (if (fx> hl hr) hl hr)) k nm l r)))
+
+  ;; Compares two AVL keys: by (k, name) when by-k is true, else by name byte order alone.
+  (def- pavl-cmp ((k1 i64) (nm1 str) (k2 i64) (nm2 str) (by-k bool)) -> i64
     (cond
-      ((fx> cost limit) (make-pend nil set cost))
-      ((or (null xs) (fx< (cmp-bytes nm (car xs) 0) 0)) (make-pend (append (reverse pre) (cons nm xs)) (put set nm t) cost))
-      (t (insert-name nm (cdr xs) (cons (car xs) pre) (fx+ cost 1) set limit))))
+      ((and by-k (fx< k1 k2)) -1)
+      ((and by-k (fx> k1 k2)) 1)
+      (t (cmp-bytes nm1 nm2 0))))
 
-  ;; Marks dependency targets that are neither selected nor pending as pending.
-  (def- add-pending ((p Pend) (ds (list DepReq)) (sel (map str CVer)) (limit i64)) -> Pend
+  ;; Rebalances an AVL node whose child heights differ by at most 2.
+  (def- pavl-bal ((k i64) (nm str) (l PAvl) (r PAvl)) -> PAvl
+    (let ((bf (fx- (pavl-h l) (pavl-h r))))
+      (cond
+        ((fx> bf 1)
+         (match l
+           ((AEmpty) (pavl-mk k nm l r))
+           ((ANode _ lk lnm ll lr)
+            (if (fx>= (pavl-h ll) (pavl-h lr))
+              (pavl-mk lk lnm ll (pavl-mk k nm lr r))
+              (match lr
+                ((AEmpty) (pavl-mk lk lnm ll (pavl-mk k nm lr r)))
+                ((ANode _ lrk lrnm lrl lrr)
+                 (pavl-mk lrk lrnm (pavl-mk lk lnm ll lrl) (pavl-mk k nm lrr r))))))))
+        ((fx< bf -1)
+         (match r
+           ((AEmpty) (pavl-mk k nm l r))
+           ((ANode _ rk rnm rl rr)
+            (if (fx>= (pavl-h rr) (pavl-h rl))
+              (pavl-mk rk rnm (pavl-mk k nm l rl) rr)
+              (match rl
+                ((AEmpty) (pavl-mk rk rnm (pavl-mk k nm l rl) rr))
+                ((ANode _ rlk rlnm rll rlr)
+                 (pavl-mk rlk rlnm (pavl-mk k nm l rll) (pavl-mk rk rnm rlr rr))))))))
+        (t (pavl-mk k nm l r)))))
+
+  ;; Inserts (k, nm) into an AVL set in O(log N) time and stack depth.
+  (def- pavl-ins ((tr PAvl) (k i64) (nm str) (by-k bool)) -> PAvl
+    (match tr
+      ((AEmpty) (ANode 1 k nm (AEmpty) (AEmpty)))
+      ((ANode h tk tnm l r)
+       (let ((c (pavl-cmp k nm tk tnm by-k)))
+         (cond
+           ((fx< c 0) (pavl-bal tk tnm (pavl-ins l k nm by-k) r))
+           ((fx> c 0) (pavl-bal tk tnm l (pavl-ins r k nm by-k)))
+           (t (ANode h k nm l r)))))))
+
+  ;; Removes and returns the minimum element of a non-empty AVL set in O(log N).
+  (def- pavl-pop-min ((tr PAvl)) -> AvlMin
+    (match tr
+      ((AEmpty) (make-avlmin 0 "" (AEmpty)))
+      ((ANode _ tk tnm l r)
+       (match l
+         ((AEmpty) (make-avlmin tk tnm r))
+         ((ANode _ _ _ _ _)
+          (let ((m (pavl-pop-min l)))
+            (make-avlmin (avlmin-k m) (avlmin-nm m) (pavl-bal tk tnm (avlmin-rest m) r))))))))
+
+  ;; Deletes the entry with key (k, nm) from an AVL set in O(log N) (no-op if absent).
+  (def- pavl-del ((tr PAvl) (k i64) (nm str) (by-k bool)) -> PAvl
+    (match tr
+      ((AEmpty) (AEmpty))
+      ((ANode _ tk tnm l r)
+       (let ((c (pavl-cmp k nm tk tnm by-k)))
+         (cond
+           ((fx< c 0) (pavl-bal tk tnm (pavl-del l k nm by-k) r))
+           ((fx> c 0) (pavl-bal tk tnm l (pavl-del r k nm by-k)))
+           (t (match r
+                ((AEmpty) l)
+                ((ANode _ _ _ _ _)
+                 (let ((m (pavl-pop-min r)))
+                   (pavl-bal (avlmin-k m) (avlmin-nm m) l (avlmin-rest m)))))))))))
+
+  ;; Unselected required packages indexed by two exact persistent AVL sets (forced k<=1, multi k>=2) plus counts.
+  (struct Pend (forced PAvl) (multi PAvl) (counts (map str i64)) (cost i64))
+
+  ;; Inserts or updates a pending package's candidate count in O(log N), eagerly unlinking any prior entry.
+  ;; Only newly pending packages charge +1 step; count refreshes are amortized against narrow's charge.
+  (def- pend-put ((p Pend) (nm str) (k i64)) -> Pend
+    (let* ((cs (pend-counts p))
+           (seen (has cs nm))
+           (old-k (if seen (get cs nm) -1)))
+      (if (and seen (fx= old-k k))
+        p
+        (let* ((f0 (pend-forced p))
+               (m0 (pend-multi p))
+               (f1 (if (and seen (fx<= old-k 1) (fx> k 1)) (pavl-del f0 old-k nm nil) f0))
+               (m1 (if (and seen (fx> old-k 1)) (pavl-del m0 old-k nm t) m0))
+               (f2 (if (and (fx<= k 1) (not (and seen (fx<= old-k 1)))) (pavl-ins f1 k nm nil) f1))
+               (m2 (if (fx> k 1) (pavl-ins m1 k nm t) m1)))
+          (make-pend f2 m2 (put cs nm k) (if seen (pend-cost p) (fx+ (pend-cost p) 1)))))))
+
+  ;; Adds or refreshes all unselected targets of ds in pend using their narrowed candidate counts in cm.
+  (def- pend-sync ((p Pend) (ds (list DepReq)) (sel (map str CVer)) (cm (map str Cand)) (limit i64)) -> Pend
     (cond
       ((or (null ds) (fx> (pend-cost p) limit)) p)
-      ((or (has sel (depreq-target (car ds))) (has (pend-set p) (depreq-target (car ds)))) (add-pending p (cdr ds) sel limit))
-      (t (add-pending (insert-name (depreq-target (car ds)) (pend-names p) nil (fx+ (pend-cost p) 1) (pend-set p) limit)
-                     (cdr ds) sel limit))))
+      ((has sel (depreq-target (car ds))) (pend-sync p (cdr ds) sel cm limit))
+      (t (let ((q (depreq-target (car ds))))
+           (pend-sync (pend-put p q (cand-n (get cm q))) (cdr ds) sel cm limit)))))
 
-  ;; Removes a selected name (usually near the front, since forced packages are taken first).
-  (def- remove-name ((nm str) (xs (list str)) (pre (list str)) (cost i64) (set (map str bool)) (limit i64)) -> Pend
-    (cond
-      ((null xs) (make-pend (reverse pre) set cost))
-      ((fx>= cost limit) (make-pend nil set (fx+ cost 1)))
-      ((equal (car xs) nm) (make-pend (append (reverse pre) (cdr xs)) (del set nm) (fx+ cost 1)))
-      (t (remove-name nm (cdr xs) (cons (car xs) pre) (fx+ cost 1) set limit))))
+  ;; Initial pending structure from root requirements and their narrowed candidate map.
+  (def- pend-init-loop ((rs (list DepReq)) (cm (map str Cand)) (p Pend)) -> Pend
+    (if (null rs) (make-pend (pend-forced p) (pend-multi p) (pend-counts p) 0)
+      (let ((q (depreq-target (car rs))))
+        (pend-init-loop (cdr rs) cm (pend-put p q (cand-n (get cm q)))))))
 
-  ;; Merges two sorted name lists.
-  (def- merge-names ((xs (list str)) (ys (list str)) (acc (list str))) -> (list str)
-    (merge-body merge-names (fx> (cmp-bytes (car xs) (car ys) 0) 0)))
-
-  ;; O(n log n) sort of names in byte order.
-  (def- sort-names ((xs (list str)) (n i64)) -> (list str)
-    (msort-body sort-names merge-names))
-
-  ;; Drops adjacent duplicates of a sorted list.
-  (def- uniq-names ((xs (list str)) (acc (list str))) -> (list str)
-    (cond
-      ((null xs) (reverse acc))
-      ((and (pairp acc) (equal (car acc) (car xs))) (uniq-names (cdr xs) acc))
-      (t (uniq-names (cdr xs) (cons (car xs) acc)))))
-
-  ;; Builds the membership map of a name list.
-  (def- name-set ((xs (list str)) (m (map str bool))) -> (map str bool)
-    (if (null xs) m (name-set (cdr xs) (put m (car xs) t))))
-
-  ;; Initial pending set: the distinct root targets, sorted once.
-  (def- pend-init ((rs (list DepReq))) -> Pend
-    (let ((xs (uniq-names (sort-names (targets rs nil) (length rs)) nil)))
-      (make-pend xs (name-set xs (map)) 0)))
+  ;; Builds the initial pending sets for root requirements in O(R log R).
+  (def- pend-init ((rs (list DepReq)) (cm (map str Cand))) -> Pend
+    (pend-init-loop rs cm (make-pend (AEmpty) (AEmpty) (map) 0)))
 
   ;; Remaining candidates of a required package, highest first, and how many there are.
   (struct Cand (xs (list CVer)) (n i64))
@@ -1175,18 +1247,30 @@
   ;; Requirement text cut to 200 bytes for explanations.
   (def- clip ((s str)) -> str (if (fx> (len s) 200) (cat (sub s 0 200) "...") s))
 
-  ;; The most constrained pending package and its candidates; status 1 when nothing is pending, 2 on budget exhaustion.
-  (struct Choice (name str) (xs (list CVer)) (n i64) (steps i64) (status i64))
+  ;; The most constrained pending package, its candidates, and updated sets; status 1=solved, 2=budget.
+  (struct Choice (name str) (xs (list CVer)) (n i64) (steps i64) (status i64) (pend Pend))
 
-  ;; Picks the first pending package (by name) with at most one candidate, else the one with the fewest.
-  (def- choose ((names (list str)) (cm (map str Cand)) (best str) (bc (list CVer)) (bn i64) (steps i64) (limit i64)) -> Choice
-    (cond
-      ((fx> steps limit) (make-choice best bc bn steps 2))
-      ((or (null names) (and (fx>= bn 0) (fx<= bn 1))) (make-choice best bc bn steps (if (fx< bn 0) 1 0)))
-      (t (let* ((nm (car names)) (c (get cm nm)) (k (cand-n c)))
-           (if (or (fx< bn 0) (fx< k bn))
-             (choose (cdr names) cm nm (cand-xs c) k (fx+ steps 1) limit)
-             (choose (cdr names) cm best bc bn (fx+ steps 1) limit))))))
+  ;; Picks the next pending package in O(log N) worst-case (forced k<=1 by byte order, else multi by (k, byte order)).
+  (def- choose ((pend Pend) (cm (map str Cand)) (steps i64) (limit i64)) -> Choice
+    (if (fx> steps limit)
+      (make-choice "" nil -1 steps 2 pend)
+      (let ((f (pend-forced pend)) (m (pend-multi pend)) (cs (pend-counts pend)))
+        (match f
+          ((ANode _ _ _ _ _)
+           (let* ((mn (pavl-pop-min f))
+                  (nm (avlmin-nm mn))
+                  (c (get cm nm)))
+             (make-choice nm (cand-xs c) (cand-n c) (fx+ steps 1) 0
+                          (make-pend (avlmin-rest mn) m (del cs nm) 0))))
+          ((AEmpty)
+           (match m
+             ((AEmpty) (make-choice "" nil -1 steps 1 (make-pend (AEmpty) (AEmpty) cs 0)))
+             ((ANode _ _ _ _ _)
+              (let* ((mn (pavl-pop-min m))
+                     (nm (avlmin-nm mn))
+                     (c (get cm nm)))
+                (make-choice nm (cand-xs c) (cand-n c) (fx+ steps 1) 0
+                             (make-pend (AEmpty) (avlmin-rest mn) (del cs nm) 0))))))))))
 
   ;; First dependency of a release that is missing or contradicts the selection, as an explanation.
   (def- dep-conflict ((ds (list DepReq)) (ctx (map str CPkg)) (sel (map str CVer)) (reqs (map str (list DepReq)))) -> str
@@ -1214,21 +1298,29 @@
              ((or (has seen q) (not (has sel q))) (reaches (cdr ds) stack goal sel seen p2 limit))
              (t (reaches (cver-deps (get sel q)) (cons (cdr ds) stack) goal sel (put seen q t) p2 limit)))))))
 
+  ;; True when ds contains a direct self-dependency on goal.
+  (def- self-dep? ((ds (list DepReq)) (goal str)) -> bool
+    (cond ((null ds) nil) ((equal (depreq-target (car ds)) goal) t) (t (self-dep? (cdr ds) goal))))
+
+  ;; Records every dependency target of a newly selected release as having an incoming selected edge.
+  (def- mark-in ((ds (list DepReq)) (m (map str bool))) -> (map str bool)
+    (if (null ds) m (mark-in (cdr ds) (put m (depreq-target (car ds)) t))))
+
   ;; Dependency names pushed onto a stack.
   (def- targets ((ds (list DepReq)) (acc (list str))) -> (list str)
     (if (null ds) acc (targets (cdr ds) (cons (depreq-target (car ds)) acc))))
 
   ;; Saved choice point for O(1)-stack iterative backtracking in dep-resolve.
   (struct BackFrame (sel (map str CVer)) (reqs (map str (list DepReq))) (pend Pend)
-                    (cm (map str Cand)) (ap (map str bool)) (name str) (xs (list CVer)))
+                    (cm (map str Cand)) (ap (map str bool)) (has-in (map str bool)) (name str) (xs (list CVer)))
 
   ;; Unified self-tail-recursive backtracking search (pick?=t picks next package, nil tries xs for name; O(1) Wasm32 stack).
   (def- resolve-loop ((ctx (map str CPkg)) (pick? bool) (sel (map str CVer)) (reqs (map str (list DepReq)))
-                      (pend Pend) (cm (map str Cand)) (ap (map str bool)) (name str) (xs (list CVer))
+                      (pend Pend) (cm (map str Cand)) (ap (map str bool)) (has-in (map str bool)) (name str) (xs (list CVer))
                       (bt (list BackFrame)) (steps i64) (why str) (limit i64)) -> Out
     (cond
       (pick?
-       (let ((ch (choose (pend-names pend) cm "" nil -1 steps limit)))
+       (let ((ch (choose pend cm steps limit)))
          (cond
            ((fx= (choice-status ch) 2) (make-out 2 sel (choice-steps ch) why))
            ((fx= (choice-status ch) 1) (make-out 1 sel (choice-steps ch) why))
@@ -1239,19 +1331,23 @@
               (if (null bt) (make-out 0 sel (choice-steps ch) why2)
                 (let ((f (car bt)))
                   (resolve-loop ctx nil (backframe-sel f) (backframe-reqs f) (backframe-pend f) (backframe-cm f)
-                                (backframe-ap f) (backframe-name f) (backframe-xs f) (cdr bt) (choice-steps ch) why2 limit)))))
-           (t (resolve-loop ctx nil sel reqs pend cm ap (choice-name ch) (choice-xs ch) bt (choice-steps ch) why limit)))))
+                                (backframe-ap f) (backframe-has-in f) (backframe-name f) (backframe-xs f) (cdr bt) (choice-steps ch) why2 limit)))))
+           (t (resolve-loop ctx nil sel reqs (choice-pend ch) cm ap has-in (choice-name ch) (choice-xs ch) bt (choice-steps ch) why limit)))))
       ((fx> steps limit) (make-out 2 sel steps why))
       ((null xs)
        (if (null bt) (make-out 0 sel steps why)
          (let ((f (car bt)))
            (resolve-loop ctx nil (backframe-sel f) (backframe-reqs f) (backframe-pend f) (backframe-cm f)
-                         (backframe-ap f) (backframe-name f) (backframe-xs f) (cdr bt) steps why limit))))
+                         (backframe-ap f) (backframe-has-in f) (backframe-name f) (backframe-xs f) (cdr bt) steps why limit))))
       ((fx= steps limit) (make-out 2 sel steps why))
       (t (let* ((c (car xs)) (rest (cdr xs)) (ds (cver-deps c)) (base (fx+ steps (fx+ 1 (length ds)))))
            (if (fx> base limit) (make-out 2 sel base why)
              (let* ((bad (dep-conflict ds ctx sel reqs))
-                    (rc (if (fx= (len bad) 0) (reaches ds nil name sel (map) 0 (fx- limit base)) (make-reach nil 0)))
+                    (rc (cond
+                          ((fx> (len bad) 0) (make-reach nil 0))
+                          ((self-dep? ds name) (make-reach t 1))
+                          ((not (has has-in name)) (make-reach nil 0))
+                          (t (reaches ds nil name sel (map) 0 (fx- limit base)))))
                     (cyc (reach-hit rc))
                     (why2 (cond
                             ((fx> (len why) 0) why)
@@ -1262,21 +1358,23 @@
                (cond
                  ((fx> steps2 limit) (make-out 2 sel steps2 why))
                  ((or (fx> (len bad) 0) cyc)
-                  (resolve-loop ctx nil sel reqs pend cm ap name rest bt steps2 why2 limit))
-                 (t (let* ((remaining (fx- limit steps2))
-                           (p2 (add-pending (remove-name name (pend-names pend) nil 0 (pend-set pend) remaining) ds sel remaining))
-                           (steps3 (fx+ steps2 (pend-cost p2)))
-                           (nw (narrow cm ap ds ctx sel 0 (fx- limit steps3)))
-                           (next (fx+ steps3 (narrowed-cost nw))))
+                  (resolve-loop ctx nil sel reqs pend cm ap has-in name rest bt steps2 why2 limit))
+                 (t (let* ((sel2 (put sel name c))
+                           (nw (narrow cm ap ds ctx sel2 0 (fx- limit steps2)))
+                           (steps3 (fx+ steps2 (narrowed-cost nw)))
+                           (p2 (if (fx> steps3 limit) pend
+                                 (pend-sync pend ds sel2 (narrowed-cm nw) (fx- limit steps3))))
+                           (next (fx+ steps3 (pend-cost p2))))
                       (if (fx> next limit) (make-out 2 sel next why)
-                        (let ((bt2 (if (null rest) bt (cons (make-backframe sel reqs pend cm ap name rest) bt))))
-                          (resolve-loop ctx t (put sel name c) (add-reqs reqs ds) (make-pend (pend-names p2) (pend-set p2) 0)
-                                        (narrowed-cm nw) (narrowed-ap nw) "" nil bt2 next why2 limit))))))))))))
+                        (let ((bt2 (if (null rest) bt (cons (make-backframe sel reqs pend cm ap has-in name rest) bt))))
+                          (resolve-loop ctx t sel2 (add-reqs reqs ds)
+                                        (make-pend (pend-forced p2) (pend-multi p2) (pend-counts p2) 0)
+                                        (narrowed-cm nw) (narrowed-ap nw) (mark-in ds has-in) "" nil bt2 next why2 limit))))))))))))
 
   ;; Backtracking search: pick the most constrained pending package and try its releases highest first (O(1) stack).
   (def- search ((ctx (map str CPkg)) (sel (map str CVer)) (reqs (map str (list DepReq))) (pend Pend) (cm (map str Cand))
                  (ap (map str bool)) (bt (list BackFrame)) (steps i64) (why str) (limit i64)) -> Out
-    (resolve-loop ctx t sel reqs pend cm ap "" nil bt steps why limit))
+    (resolve-loop ctx t sel reqs pend cm ap (map) "" nil bt steps why limit))
 
   ;; Parses root requirements (at most 10000), which must name registry packages.
   (def- compile-roots ((roots (list (pair str str))) (index (map str CPkg)) (cargo bool)) -> (r/Result (list DepReq) str)
@@ -1309,7 +1407,7 @@
                      (nw0 (narrow (map) (map) rs (reg-index reg) (map) 0 limit))
                      (steps (narrowed-cost nw0))
                      (o (if (fx> steps limit) (make-out 2 (map) steps "")
-                          (search (reg-index reg) (map) (add-reqs (map) rs) (pend-init rs) (narrowed-cm nw0) (narrowed-ap nw0)
+                          (search (reg-index reg) (map) (add-reqs (map) rs) (pend-init rs (narrowed-cm nw0)) (narrowed-cm nw0) (narrowed-ap nw0)
                                   nil steps "" limit))))
                 (cond
                   ((fx= (out-status o) 1) (r/Ok (lock-of (map-keys (out-sel o)) (out-sel o) (map))))
