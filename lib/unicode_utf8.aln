@@ -5,7 +5,7 @@
 ;;; of an ill-formed sequence with U+FFFD (Unicode 16.0 section 3.9, the WHATWG Encoding Standard practice).
 
 (module unicode_utf8
-  (export max-bytes limit-error dec bad-len cp-len push-cp push-cp3 push-cp3! flush-prefix flush-gap! valid-to count-cps sanitize scalar? cp2 cp3 ok3 quick?
+  (export max-bytes limit-error dec bad-len cp-len push-cp push-cp3 flush-prefix valid-to count-cps sanitize scalar? cp2 cp3 ok3 quick?
           prev-start ascii-step ascii-step7 w2? w3? w3x2? w4?)
   (import result :as res)
 
@@ -21,85 +21,63 @@
   (def scalar? ((cp i64)) -> bool
     (and (fx>= cp 0) (fx<= cp 1114111) (not (and (fx>= cp 55296) (fx<= cp 57343)))))
 
-  ;; Scalar of the well-formed two-byte sequence b c (inline).
-  (defmacro cp2 (b c)
-    `(fxor (fxshl (fxand ,b 31) 6) (fxand ,c 63)))
+  ;; Scalar of the well-formed two-byte sequence b c.
+  (def cp2 ((b i64) (c i64)) -> i64
+    (fxor (fxshl (fxand b 31) 6) (fxand c 63)))
 
-  ;; Scalar of the well-formed three-byte sequence b c1 c2 (inline).
-  (defmacro cp3 (b c1 c2)
-    `(fxor (fxor (fxshl (fxand ,b 15) 12) (fxshl (fxand ,c1 63) 6)) (fxand ,c2 63)))
+  ;; Scalar of the well-formed three-byte sequence b c1 c2.
+  (def cp3 ((b i64) (c1 i64) (c2 i64)) -> i64
+    (fxor (fxor (fxshl (fxand b 15) 12) (fxshl (fxand c1 63) 6)) (fxand c2 63)))
 
   ;; True when c1 may follow the three-byte lead b (no overlongs after E0, no surrogates after ED); the third byte
   ;; still needs its own continuation check.
-  (defmacro ok3 (b c1)
-    `(and (fx>= ,c1 (if (fx= ,b 224) 160 128)) (fx<= ,c1 (if (fx= ,b 237) 159 191))))
+  (def ok3 ((b i64) (c1 i64)) -> bool
+    (and (fx>= c1 (if (fx= b 224) 160 128)) (fx<= c1 (if (fx= b 237) 159 191))))
 
   ;; True when bit is set in the quick block digit of the BMP scalar cp (digits below 57 decode as code - 35).
-  (defmacro quick? (qt cp bit)
-    `(fx> (fxand (fx- (byte ,qt (fxshr ,cp 5)) 35) ,bit) 0))
+  (def quick? ((qt str) (cp i64) (bit i64)) -> bool
+    (fx> (fxand (fx- (byte qt (fxshr cp 5)) 35) bit) 0))
 
   ;; Word loops: a hot loop reads the little-endian word w = (bytes-u32-at s i) while i + 4 <= n and decides the
   ;; character at i from it, which costs one bounds check for up to four bytes.
 
   ;; True when word w starts with the bit pattern of a two-byte sequence (110xxxxx 10xxxxxx).
-  (defmacro w2? (w)
-    `(fx= (fxand ,w 49376) 32960))
+  (def w2? ((w i64)) -> bool
+    (fx= (fxand w 49376) 32960))
 
   ;; True when word w starts with the bit pattern of a three-byte sequence (1110xxxx 10xxxxxx 10xxxxxx).
-  (defmacro w3? (w)
-    `(fx= (fxand ,w 12632304) 8421600))
+  (def w3? ((w i64)) -> bool
+    (fx= (fxand w 12632304) 8421600))
 
   ;; True when word w starts with two consecutive three-byte sequences (1110xxxx 10xxxxxx 10xxxxxx x2).
-  (defmacro w3x2? (w)
-    `(fx= (fxand ,w 211934905417968) 141291010687200))
+  (def w3x2? ((w i64)) -> bool
+    (fx= (fxand w 211934905417968) 141291010687200))
 
   ;; True when word w has the bit pattern of a four-byte sequence (11110xxx 10xxxxxx 10xxxxxx 10xxxxxx).
-  (defmacro w4? (w)
-    `(fx= (fxand ,w 3233857784) 2155905264))
+  (def w4? ((w i64)) -> bool
+    (fx= (fxand w 3233857784) 2155905264))
 
   ;; Offset just past the ASCII bytes at the start of word w, read at byte i with i + 4 <= n and an ASCII first
   ;; byte: four at once, the SIMD scanner once two whole words are ASCII, else up to the first non-ASCII byte of w.
-  (defmacro ascii-step (s n i w)
-    `(let ((s# ,s) (n# ,n) (i# ,i) (w# ,w))
-       (cond
-         ((fx= (fxand w# 2155905152) 0)
-          (if (and (fx<= (fx+ i# 8) n#) (fx= (fxand (bytes-u32-at s# (fx+ i# 4)) 2155905152) 0))
-            (bytes-find-non-ascii s# (fx+ i# 8))
-            (fx+ i# 4)))
-         ((fx> (fxand w# 32768) 0) (fx+ i# 1))
-         ((fx> (fxand w# 8388608) 0) (fx+ i# 2))
-         (t (fx+ i# 3)))))
+  (def ascii-step ((s str) (n i64) (i i64) (w i64)) -> i64
+    (cond
+      ((fx= (fxand w 2155905152) 0)
+       (if (and (fx<= (fx+ i 8) n) (fx= (fxand (bytes-u32-at s (fx+ i 4)) 2155905152) 0))
+         (bytes-find-non-ascii s (fx+ i 8))
+         (fx+ i 4)))
+      ((fx> (fxand w 32768) 0) (fx+ i 1))
+      ((fx> (fxand w 8388608) 0) (fx+ i 2))
+      (t (fx+ i 3))))
 
   ;; Offset just past the ASCII prefix of 7-byte word w at byte i (requires i + 7 <= n, n == (len s), byte 0 ASCII):
   ;; hardware i64-ctz locates any non-ASCII byte in 1..6, and sustained runs (>= 14 B) enter AVX2 bytes-find-non-ascii.
-  (defmacro ascii-step7 (s n i w)
-    `(let* ((s# ,s) (n# ,n) (i# ,i) (m# (fxand ,w 36170086419038336)))
-       (if (fx= m# 0)
-         (if (and (fx<= (fx+ i# 14) n#) (fx= (fxand (bytes-u56-at s# (fx+ i# 7)) 36170086419038336) 0))
-           (bytes-find-non-ascii s# (fx+ i# 14))
-           (fx+ i# 7))
-         (fx+ i# (fxshr (i64-ctz m#) 3)))))
-
-  ;; Inline 3-byte UTF-8 push for BMP scalar cp (2048..65535) avoiding cross-module call overhead.
-  (defmacro push-cp3! (out cp)
-    `(let ((cp# ,cp))
-       (strbuf-push-byte!
-         (strbuf-push-u16! ,out (fxor (fxor 224 (fxshr cp# 12)) (fxshl (fxor 128 (fxand (fxshr cp# 6) 63)) 8)))
-         (fxor 128 (fxand cp# 63)))))
-
-  ;; Inline prefix flush with fast paths for 0..4 byte unchanged gaps (eliminating short rt_fbip_strbuf_push_slice calls).
-  (defmacro flush-gap! (s n pos copied sh out)
-    `(let ((s# ,s) (n# ,n) (pos# ,pos) (cop# ,copied) ((out# !strbuf) ,out))
-       (if (fx= cop# 0)
-         (strbuf-push-slice! (strbuf-new (fx+ n# (fxshr n# ,sh))) s# 0 pos#)
-         (let ((gap# (fx- pos# cop#)))
-           (cond
-             ((fx= gap# 0) out#)
-             ((fx= gap# 1) (strbuf-push-byte! out# (byte s# cop#)))
-             ((fx= gap# 2) (strbuf-push-u16! out# (bytes-u16-at s# cop#)))
-             ((fx= gap# 3) (strbuf-push-byte! (strbuf-push-u16! out# (bytes-u16-at s# cop#)) (byte s# (fx+ cop# 2))))
-             ((fx= gap# 4) (strbuf-push-u32! out# (bytes-u32-at s# cop#)))
-             (t (strbuf-push-slice! out# s# cop# pos#)))))))
+  (def ascii-step7 ((s str) (n i64) (i i64) (w i64)) -> i64
+    (let ((m (fxand w 36170086419038336)))
+      (if (fx= m 0)
+        (if (and (fx<= (fx+ i 14) n) (fx= (fxand (bytes-u56-at s (fx+ i 7)) 36170086419038336) 0))
+          (bytes-find-non-ascii s (fx+ i 14))
+          (fx+ i 7))
+        (fx+ i (fxshr (i64-ctz m) 3)))))
 
   ;; Start of the code point that ends just before byte j > 0 of well-formed text.
   (def prev-start ((s str) (j i64)) -> i64
@@ -175,12 +153,19 @@
       (strbuf-push-u16! out (fxor (fxor 224 (fxshr cp 12)) (fxshl (fxor 128 (fxand (fxshr cp 6) 63)) 8)))
       (fxor 128 (fxand cp 63))))
 
-  ;; Initializes out (capacity n + (n >> sh)) on first write (copied == 0) and appends unchanged slice s[copied..pos).
+  ;; Initializes out (capacity n + (n >> sh)) on first write (copied == 0) and appends unchanged slice s[copied..pos),
+  ;; fast-pathing 0..4 byte unchanged gaps with direct word stores.
   (def flush-prefix ((s str) (n i64) (pos i64) (copied i64) (sh i64) (out !strbuf)) -> !strbuf
-    (cond
-      ((fx= copied 0) (strbuf-push-slice! (strbuf-new (fx+ n (fxshr n sh))) s 0 pos))
-      ((fx> pos copied) (strbuf-push-slice! out s copied pos))
-      (t out)))
+    (if (fx= copied 0)
+      (strbuf-push-slice! (strbuf-new (fx+ n (fxshr n sh))) s 0 pos)
+      (let ((gap (fx- pos copied)))
+        (cond
+          ((fx<= gap 0) out)
+          ((fx= gap 1) (strbuf-push-byte! out (byte s copied)))
+          ((fx= gap 2) (strbuf-push-u16! out (bytes-u16-at s copied)))
+          ((fx= gap 3) (strbuf-push-byte! (strbuf-push-u16! out (bytes-u16-at s copied)) (byte s (fx+ copied 2))))
+          ((fx= gap 4) (strbuf-push-u32! out (bytes-u32-at s copied)))
+          (t (strbuf-push-slice! out s copied pos))))))
 
   ;; Appends the UTF-8 encoding of scalar cp using multi-byte word writes when possible.
   (def push-cp ((out !strbuf) (cp i64)) -> !strbuf
@@ -198,7 +183,7 @@
     (fx+ i (valid-word (sub s i n) 0 (fx- n i))))
 
   ;; End of the well-formed prefix of s[i..n): n, or the offset of the first ill-formed sequence.
-  ;; Uses 7-byte SWAR ASCII + hardware i64-ctz + AVX2 bytes-find-non-ascii, and word-at-a-time 2/3-byte validation;
+  ;; Uses 4-byte word ASCII + AVX2 bytes-find-non-ascii and word-at-a-time 2/3-byte validation;
   ;; bounded slices (0 <= i < n < len s) delegate to valid-slice so whole-string calls stay tail-call fast.
   (def valid-to ((s str) (i i64) (n i64)) -> i64
     (if (and (fx< n (len s)) (fx>= i 0) (fx< i n))
@@ -211,7 +196,17 @@
       (valid-tail s i n)
       (let ((w (bytes-u32-at s i)))
         (cond
-          ((fx= (fxand w 128) 0) (valid-word s (ascii-step s n i w) n))
+          ((fx= (fxand w 128) 0)
+           (valid-word s
+             (cond
+               ((fx= (fxand w 2155905152) 0)
+                (if (and (fx<= (fx+ i 8) n) (fx= (fxand (bytes-u32-at s (fx+ i 4)) 2155905152) 0))
+                  (bytes-find-non-ascii s (fx+ i 8))
+                  (fx+ i 4)))
+               ((fx> (fxand w 32768) 0) (fx+ i 1))
+               ((fx> (fxand w 8388608) 0) (fx+ i 2))
+               (t (fx+ i 3)))
+             n))
           ((and (w2? w) (fx> (fxand w 30) 0))
            (let ((h1 (fxshr w 16)))
              (if (and (w2? h1) (fx> (fxand h1 30) 0))
@@ -234,8 +229,12 @@
           ((and (fx>= b 194) (fx< b 224))
            (if (and (fx< (fx+ i 1) n) (fx= (fxand (byte s (fx+ i 1)) 192) 128)) (valid-tail s (fx+ i 2) n) i))
           ((and (fx>= b 224) (fx< b 240))
-           (if (and (fx< (fx+ i 2) n) (ok3 b (byte s (fx+ i 1))) (fx= (fxand (byte s (fx+ i 2)) 192) 128))
-             (valid-tail s (fx+ i 3) n)
+           (if (fx< (fx+ i 2) n)
+             (let ((c1 (byte s (fx+ i 1))))
+               (if (and (fx>= c1 (if (fx= b 224) 160 128)) (fx<= c1 (if (fx= b 237) 159 191))
+                        (fx= (fxand (byte s (fx+ i 2)) 192) 128))
+                 (valid-tail s (fx+ i 3) n)
+                 i))
              i))
           (t (let ((d (dec s i n))) (if (fx< d 0) i (valid-tail s (fx+ i (fxand d 7)) n))))))))
 
