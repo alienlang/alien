@@ -46,7 +46,7 @@ Alien gives you four concurrency tiers over one immutable language. Pick the sim
   - **Entrypoint / Primitives:** Core actor ops + `node-listen`/`node-connect` + strictly typed `lib/acr_supervisor.aln` & `lib/acr_net.aln` + `lib/acr_http.aln` + pure-Alien TLS 1.3 `lib/acr_tls.aln` + non-blocking sockets, files and subprocess I/O
   - **Capabilities:** `!actors` (plus `!io`/`!net`/`!fs` as needed)
   - **Execution Backing:** M:N preemptive green actors (`build/alien --acr`, x86-64 & AArch64)
-  - **Typical Footprint / Scale:** `16 KiB` initial nursery + `256 KiB` guarded stack (`0.69 KiB/actor` peak RSS at 50k in the [fan-out benchmark](../bench/acr/conc_bench/README.md), `0.63 KiB/actor` at 500k in the [scale scorecard](../bench/acr/proto_bench/README.md))
+  - **Typical Footprint / Scale:** `16 KiB` initial nursery + `256 KiB` guarded stack (`0.69 KiB/actor` peak RSS at 50k in the [fan-out benchmark](../bench/acr/conc_bench/README.md), `0.56 KiB/actor` at 500k in the [scale scorecard](../bench/acr/proto_bench/README.md))
   - **Best For:** Hundreds to 500k+ concurrent actors, high-fanout HTTP/HTTPS/TCP/UDP/Unix servers, distributed nodes, fault-tolerant supervision trees, preemptive fairness, rapid actor churn
 
 Default stock builds (`build/alien` without `--acr`) never invoke ACR codegen or runtime code and pay **zero runtime overhead**.
@@ -802,10 +802,10 @@ Summary of the [six-language harness](../bench/acr/conc_bench/README.md) above:
 
 The [protocol and scale scorecard](../bench/acr/proto_bench/README.md) verifies ten workloads, including fresh and resumed TLS 1.3, gRPC, Raft, actor scale, and an unranked Alien-only HTTP/3 showcase.
 
-- **HTTPS keep-alive:** **299,816.92 req/s** (**1.71x** Go), **13,292 KiB** peak RSS (**-17.5%** lower than Go).
-- **Raft, three in-process replicas (Active WIP):** **79,113.35 commits/s** at **4,780 KiB** peak RSS (**3.04x** less than Go; throughput trailing Go `97,515.95` / Erlang `86,875.20`).
-- **500,000 live actors:** **383.64 ms** total (**2.13x** faster than Node.js, **2.18x** Go).
-- **500,000 live actors, peak memory:** **0.63 KiB/actor** (**2.21x** less than Node.js, **4.54x** Go).
+- **HTTPS keep-alive:** **317,271.57 req/s** (**1.65x** Go), **13,332 KiB** peak RSS (**-17.3%** lower than Go).
+- **Raft, three in-process replicas:** **139,874.03 commits/s** (**1.49x** Go `94,048.57`, **1.57x** Erlang `88,857.46`) at **4,848 KiB** peak RSS (**3.02x** less than Go).
+- **500,000 live actors:** **382.74 ms** total (**2.16x** faster than Node.js, **2.31x** Go).
+- **500,000 live actors, peak memory:** **0.56 KiB/actor** (**2.46x** less than Node.js, **5.05x** Go).
 
 See the [ACR reference](ACR.md#5-verification-results-and-head-to-head-benchmarks) for stock OS-thread and Linux `io_uring` comparisons.
 
