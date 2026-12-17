@@ -660,6 +660,182 @@
        ((r/Err _) nil)))
     ((r/Err _) nil)))
 
+;; Formats a 4-digit zero-padded package name for deterministic acyclic chain scaling tests.
+(def- pad4-pkg ((i i64)) -> str
+  (let ((s (str i)))
+    (cond
+      ((fx< i 10) (cat "p000" s))
+      ((fx< i 100) (cat "p00" s))
+      ((fx< i 1000) (cat "p0" s))
+      (t (cat "p" s)))))
+
+;; Builds an n-package acyclic chain p000 <- p001 <- ... <- p{n-1}, two compatible versions each.
+(def- mk-chain-reg ((i i64) (n i64) (acc (list sv/DepPackage))) -> (list sv/DepPackage)
+  (if (fx>= i n) acc
+    (let* ((nm (pad4-pkg i))
+           (deps (if (fx= i 0) nil (list (cons (pad4-pkg (fx- i 1)) "^1.0.0")))))
+      (mk-chain-reg (fx+ i 1) n
+        (cons (pkg nm (list (rel "1.0.0" deps) (rel "1.1.0" deps))) acc)))))
+
+;; Requests every package in the n-package chain as a root requirement.
+(def- mk-chain-roots ((i i64) (n i64) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (fx>= i n) acc
+    (mk-chain-roots (fx+ i 1) n (cons (cons (pad4-pkg i) "^1.0.0") acc))))
+
+;; Verifies O(N log N) resolver scaling: a 650-package acyclic chain resolves under default max-steps (200k) and verifies.
+(def- test-acyclic-chain-scale () -> bool
+  (let ((reg (mk-chain-reg 0 650 nil))
+        (roots (mk-chain-roots 0 650 nil)))
+    (match (sv/dep-resolve reg roots)
+      ((r/Ok lock)
+       (and (fx= (map-len lock) 650)
+            (equal (get-or lock "p0649" "") "1.1.0")
+            (match (sv/dep-verify-solution reg roots lock)
+              ((r/Ok ok) ok)
+              ((r/Err _) nil))))
+      ((r/Err _) nil))))
+
+;; Builds v releases 1.0.0 .. 1.(v-1).0 for a package with no dependencies.
+(def- mk-many-rels ((i i64) (v i64) (acc (list sv/DepVersion))) -> (list sv/DepVersion)
+  (if (fx>= i v) acc
+    (mk-many-rels (fx+ i 1) v (cons (rel (cat "1." (str i) ".0") nil) acc))))
+
+;; Builds a narrowing storm: pkg z has v versions, and chain a0000..a{k-1} each narrows z by one version.
+(def- mk-storm-chain ((i i64) (k i64) (v i64) (acc (list sv/DepPackage))) -> (list sv/DepPackage)
+  (if (fx>= i k) acc
+    (let* ((nm (cat "a" (sub (pad4-pkg i) 1 5)))
+           (zreq (cons "z" (cat "<1." (str (fx- (fx- v 1) i)) ".0")))
+           (deps (if (fx< (fx+ i 1) k)
+                   (list (cons (cat "a" (sub (pad4-pkg (fx+ i 1)) 1 5)) "^1.0.0") zreq)
+                   (list zreq))))
+      (mk-storm-chain (fx+ i 1) k v (cons (pkg nm (list (rel "1.0.0" deps))) acc)))))
+
+;; Verifies monotone step accounting: narrowing storm resolves within 199,400 steps (no refresh/stale charge) and default 200k.
+(def- test-narrow-storm-budget () -> bool
+  (let* ((v 622) (k 582)
+         (reg (cons (pkg "z" (mk-many-rels 0 v nil)) (mk-storm-chain 0 k v nil)))
+         (roots (list (cons "a0000" "*") (cons "z" "*")))
+         (tight (sv/dep-resolve-opts reg roots (sv/make-depopts 199400 10000 100000 nil)))
+         (dflt (sv/dep-resolve reg roots)))
+    (match tight
+      ((r/Ok lock)
+       (match dflt
+         ((r/Ok lock2)
+          (and (fx= (map-len lock) (fx+ k 1))
+               (equal lock lock2)
+               (equal (get-or lock "z" "") (cat "1." (str (fx- (fx- v 1) k)) ".0"))
+               (match (sv/dep-verify-solution reg roots lock)
+                 ((r/Ok ok) ok)
+                 ((r/Err _) nil))))
+         ((r/Err _) nil)))
+      ((r/Err _) nil))))
+
+;; Verifies cycle detection across selection orders, forced-heap byte-order tie-breaking (k<=1), and stale-heap draining.
+(def- test-cycle-and-heap-invariants () -> bool
+  (let* ((cyc-rev (list (pkg "z0" (list (rel "1.0.0" (list (cons "z2" "*")))))
+                        (pkg "z1" (list (rel "1.0.0" (list (cons "z0" "*")))))
+                        (pkg "z2" (list (rel "1.0.0" (list (cons "z1" "*")))))))
+         (cyc-fwd (list (pkg "a0" (list (rel "1.0.0" (list (cons "a1" "*")))))
+                        (pkg "a1" (list (rel "1.0.0" (list (cons "a2" "*")))))
+                        (pkg "a2" (list (rel "1.0.0" (list (cons "a0" "*")))))))
+         (cyc-bt (list (pkg "a" (list (rel "2.0.0" (list (cons "b" "^1.0.0")))
+                                      (rel "1.0.0" (list (cons "c" "^1.0.0")))))
+                       (pkg "b" (list (rel "1.0.0" (list (cons "a" "^2.0.0")))))
+                       (pkg "c" (list (rel "1.0.0" nil)))))
+         (narrow-drain
+           (list (pkg "a" (list (rel "2.0.0" (list (cons "d" ">=1.0.0 <3.0.0")))
+                                (rel "1.0.0" (list (cons "d" ">=1.0.0 <2.0.0")))))
+                 (pkg "b" (list (rel "1.0.0" (list (cons "d" ">=2.0.0 <3.0.0")))))
+                 (pkg "d" (list (rel "3.0.0" nil) (rel "2.0.0" nil) (rel "1.0.0" nil)))))
+         (mrv-reg
+           (list (pkg "a" (list (rel "5.0.0" nil) (rel "4.0.0" nil) (rel "3.0.0" nil) (rel "2.0.0" nil) (rel "1.0.0" nil)))
+                 (pkg "b" (list (rel "2.0.0" (list (cons "c" "^9.0.0"))) (rel "1.0.0" (list (cons "c" "^9.0.0")))))
+                 (pkg "c" (list (rel "2.0.0" nil) (rel "1.0.0" nil)))))
+         (mrv-got (solve-opts mrv-reg (list (cons "a" "*") (cons "b" "*") (cons "c" "*")) (sv/make-depopts 35 10 10 nil)))
+         ;; Forced k<=1 packages break ties strictly by byte order across both push and pop-merge:
+         ;; k=1 "a0" selects first, then pop-merge must keep k=1 "a1" ahead of k=0 "b"/"c".
+         (forced-tie-reg
+           (list (pkg "a0" (list (rel "1.0.0" nil)))
+                 (pkg "a1" (list (rel "1.0.0" (list (cons "missing" "^1.0.0")))))
+                 (pkg "b" (list (rel "1.0.0" nil)))
+                 (pkg "c" (list (rel "1.0.0" nil)))))
+         (forced-tie-got
+           (solve-opts forced-tie-reg (list (cons "a0" "*") (cons "b" "^2.0.0") (cons "a1" "*") (cons "c" "^2.0.0"))
+                       (sv/make-depopts 100 10 10 nil))))
+    (and
+      (equal (len (fails "3-cycle reverse" cyc-rev (list (cons "z0" "*") (cons "z1" "*") (cons "z2" "*")) "cycle")) 0)
+      (equal (len (fails "3-cycle forward" cyc-fwd (list (cons "a0" "*") (cons "a1" "*") (cons "a2" "*")) "cycle")) 0)
+      (equal (len (solves "cycle backtrack restores has-in" cyc-bt (list (cons "a" "*")) "a=1.0.0,c=1.0.0")) 0)
+      (equal (len (solves "narrow drains stale multi heap" narrow-drain (list (cons "a" "*") (cons "b" "*") (cons "d" "*")) "a=2.0.0,b=1.0.0,d=2.0.0")) 0)
+      (fx>= (string-find mrv-got "no version of \"c\" satisfies" 0) 0)
+      (fx>= (string-find forced-tie-got "package \"missing\" not found" 0) 0))))
+
+;; Builds s packages x0000..x{s-1} with two versions each for the backtrack stale-entry witness.
+(def- mk-bt-xs ((i i64) (s i64) (acc (list sv/DepPackage))) -> (list sv/DepPackage)
+  (if (fx>= i s) acc
+    (mk-bt-xs (fx+ i 1) s
+      (cons (pkg (cat "x" (sub (pad4-pkg i) 1 5)) (list (rel "2.0.0" nil) (rel "1.0.0" nil))) acc))))
+
+;; Builds dependencies x0000..x{s-1} = 1.0.0 so selecting s moves all s packages from multi to forced.
+(def- mk-bt-xdeps ((i i64) (s i64) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (fx>= i s) acc
+    (mk-bt-xdeps (fx+ i 1) s (cons (cons (cat "x" (sub (pad4-pkg i) 1 5)) "1.0.0") acc))))
+
+;; Builds m independent two-version choice-point packages a0000..a{m-1}.
+(def- mk-bt-as ((i i64) (m i64) (acc (list sv/DepPackage))) -> (list sv/DepPackage)
+  (if (fx>= i m) acc
+    (mk-bt-as (fx+ i 1) m
+      (cons (pkg (cat "a" (sub (pad4-pkg i) 1 5)) (list (rel "2.0.0" nil) (rel "1.0.0" nil))) acc))))
+
+;; Builds wildcard root requirements for pfx + 0000..{n-1}.
+(def- mk-bt-roots ((i i64) (n i64) (pfx str) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (fx>= i n) acc
+    (mk-bt-roots (fx+ i 1) n pfx (cons (cons (cat pfx (sub (pad4-pkg i) 1 5)) "*") acc))))
+
+;; Pins the backtrack stale-entry witness: s narrows 400 x-packages from k=2 to k=1 above 2^10 backtracking
+;; leaves ending in zz -> missing nope. Eager AVL deletion keeps work strictly bounded by max-steps.
+(def- test-backtrack-stale-witness () -> bool
+  (let* ((s 400) (m 10)
+         (spkg (pkg "s" (list (rel "1.0.0" (mk-bt-xdeps 0 s nil)))))
+         (zzpkg (pkg "zz" (list (rel "2.0.0" (list (cons "nope" "*")))
+                                (rel "1.0.0" (list (cons "nope" "*"))))))
+         (reg (cons spkg (cons zzpkg (append (mk-bt-as 0 m nil) (mk-bt-xs 0 s nil)))))
+         (roots (cons (cons "s" "*")
+                      (cons (cons "zz" "*")
+                            (append (mk-bt-roots 0 m "a" nil) (mk-bt-roots 0 s "x" nil)))))
+         (at-ok (solve-opts reg roots (sv/make-depopts 11826 10000 100000 nil)))
+         (at-lo (solve-opts reg roots (sv/make-depopts 11825 10000 100000 nil))))
+    (and (fx>= (string-find at-ok "package \"nope\" not found" 0) 0)
+         (fx>= (string-find at-lo "exceeded max-steps" 0) 0))))
+
+;; Builds an n-package chain alternating 1-release (forced) and 2-release (multi) packages.
+(def- mk-alt-chain ((i i64) (n i64) (acc (list sv/DepPackage))) -> (list sv/DepPackage)
+  (if (fx>= i n) acc
+    (let* ((nm (cat "c" (sub (pad4-pkg i) 1 5)))
+           (deps (if (fx< (fx+ i 1) n)
+                   (list (cons (cat "c" (sub (pad4-pkg (fx+ i 1)) 1 5)) "^1.0.0"))
+                   nil))
+           (vers (if (fx= (mod i 2) 0)
+                   (list (rel "1.0.0" deps))
+                   (list (rel "1.1.0" deps) (rel "1.0.0" deps)))))
+      (mk-alt-chain (fx+ i 1) n (cons (pkg nm vers) acc)))))
+
+;; Pins step accounting from both below and above across forced and multi pending pushes:
+;; the 40-package alternating chain needs exactly 296 steps (fails at 295, resolves and verifies at 296).
+(def- test-step-accounting-lower-bound () -> bool
+  (let* ((reg (mk-alt-chain 0 40 nil))
+         (roots (list (cons "c0000" "*")))
+         (lo (solve-opts reg roots (sv/make-depopts 295 10000 100000 nil)))
+         (ok (sv/dep-resolve-opts reg roots (sv/make-depopts 296 10000 100000 nil))))
+    (and (fx>= (string-find lo "exceeded max-steps" 0) 0)
+         (match ok
+           ((r/Ok lock)
+            (and (fx= (map-len lock) 40)
+                 (match (sv/dep-verify-solution reg roots lock)
+                   ((r/Ok v) v)
+                   ((r/Err _) nil))))
+           ((r/Err _) nil)))))
+
 ;; Exercises every public surface without capabilities.
 (def main () -> str
   (let* ((checks (append (vector-tests) (order-tests) (desugar-tests) (reject-tests) (match-tests) (cargo-tests)
@@ -669,6 +845,11 @@
                                (test (test-final-candidate-budget) "final candidate respects step budget")
                                (test (test-t12-refined-comps) "Wave-T12 SemVerComp field invariants")
                                (test (test-norm-sets-shrunk) "norm-sets uses shrunk merged length")
-                               (test (test-wasm-stack) "Wasm32 3000-candidate resolver stack safety"))))
+                               (test (test-wasm-stack) "Wasm32 3000-candidate resolver stack safety")
+                               (test (test-acyclic-chain-scale) "650-package acyclic chain resolves under default budget")
+                               (test (test-narrow-storm-budget) "narrowing storm resolves within default 200k step budget")
+                               (test (test-cycle-and-heap-invariants) "cycle orders, forced byte-order tie-break, and stale heap drain")
+                               (test (test-backtrack-stale-witness) "backtrack stale-entry witness stays strictly step-bounded")
+                               (test (test-step-accounting-lower-bound) "step accounting lower and upper bound pin"))))
          (fail (failures checks nil)))
     (if (null fail) (cat "ALL_TESTS_PASSED " (str (length checks)) " checks") (cat "FAIL: " (format-sexp fail)))))
