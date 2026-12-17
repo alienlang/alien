@@ -1850,7 +1850,7 @@
                  hmod4))
          (mod-data (xa-air-mod-data hmod))
          (data-map (xa-air-build-data-map-loop mod-data (map)))
-         (lmod0 (xa-air-opt-compile-hmod o0-p hmod))
+         (lmod0 (xa-air-opt-compile-hmod-cw o0-p hmod nil nil))
          (lmod (if (xa-tgt-wasm-p td) (xa-obj-wasm-unspec-print-mod lmod0) lmod0))
          (lfuncs (xa-air-mod-funcs lmod))
          (fn-lbl-map (xa-air-reg-lifted-lams-loop lfuncs fn-lbl-map0 0))

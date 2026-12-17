@@ -1222,8 +1222,9 @@
 
 ;; Pre-win stages of `xa-air-opt-h-inline-m4b-fns` using parallel local inlining: runs through `ipa-ret-sroa`,
 ;; deferring `_rmv` unboxing, `w13b-promote-mod`, `mv-stamp`, `hfx-cse`, and `ipa-plist-mod` to run once on the winning branch.
-(def- xa-air-m4b-opt-h-pre-plist (funcs data-kinds)
-  (let* ((pre0 (xa-air-ipa-spec-hof (xa-air-sroa-clo-fns (xa-air-opt-h-known-clo-local funcs) data-kinds) data-kinds))
+(def- xa-air-m4b-opt-h-pre-plist (funcs data-kinds mod-data cw-ok)
+  (let* ((pre0a (xa-air-ipa-spec-hof (xa-air-sroa-clo-fns (xa-air-opt-h-known-clo-local funcs) data-kinds) data-kinds))
+         (pre0 (if cw-ok (xa-air-cwclo-fns pre0a data-kinds mod-data) pre0a))
          (pre (xa-air-pcall-opt-fns pre0 data-kinds))
          (loc (xa-air-m4b-inline-local-par pre data-kinds)))
     (xa-air-ipa-ret-sroa
@@ -1242,16 +1243,16 @@
 
 ;; Rewrite `fns` with the private candidates `pc` (at most 3 sites per caller), drop unreferenced `shk` names, and run
 ;; the generic AIR-H inliner up through `mv-stamp` (deferring count-invariant `xa-air-ipa-plist-mod` to the winning branch).
-(def- xa-air-m4b-inline-apply-pre-plist (cmod fns pc shk kinds)
+(def- xa-air-m4b-inline-apply-pre-plist (cmod fns pc shk kinds mod-data cw-ok)
   (let* ((rw (if (fx= (map-len pc) 0) fns (xa-air-m4b-inline-air-fns-par fns pc (map))))
          (shaken (xa-air-m4b-inline-shake-fns rw shk (xa-air-m4b-inline-live-fns rw shk (map)) (map) nil)))
     (cons (xa-cmod-upd cmod :funord (xa-air-m4b-inline-keep-ord (xa-cmod-xcmfunord cmod) (cdr shaken) nil))
-          (xa-air-m4b-opt-h-pre-plist (car shaken) kinds))))
+          (xa-air-m4b-opt-h-pre-plist (car shaken) kinds mod-data cw-ok))))
 
 ;; Inline the candidates of `ct` `(cands . thin)` into `fns`: budgeted thin phase first, then private picks under the
 ;; exact 1% AIR-H size guard; `xa-air-ipa-plist-mod` (which only stamps `(kind list)` facts and never alters instruction
 ;; counts) runs once on the winning branch instead of redundantly on a rejected private-pick attempt. Returns `(cmod . fns)`.
-(def- xa-air-m4b-inline-phases (cmod fns ct plan kinds)
+(def- xa-air-m4b-inline-phases (cmod fns ct plan kinds mod-data cw-ok)
   (let* ((cands (car ct))
          (thin (cdr ct))
          (rt-est (if (xa-air-m4b-hfuncs-jit-p fns) 18000 6000))
@@ -1262,12 +1263,12 @@
          (tshk (if thin-ok (xa-air-m4b-inline-shakeable (map-keys thin) plan (map)) (map)))
          (shk (xa-air-m4b-inline-shakeable (map-keys pc) plan tshk))
          (base (xa-air-m4b-count-fns-insts fns1 0))
-         (r (if (fx= (map-len pc) 0) nil (xa-air-m4b-inline-apply-pre-plist cmod fns1 pc shk kinds)))
+         (r (if (fx= (map-len pc) 0) nil (xa-air-m4b-inline-apply-pre-plist cmod fns1 pc shk kinds mod-data cw-ok)))
          (delta (if (null r) 0 (fx- (xa-air-m4b-count-fns-insts (cdr r) 0) base)))
          (win (cond
                 ((and (not (null r)) (or (fx<= delta 0) (<= (* delta 100) (fx+ base rt-est)))) r)
-                (thin-ok (xa-air-m4b-inline-apply-pre-plist cmod fns-t (map) tshk kinds))
-                (t (cons cmod (xa-air-m4b-opt-h-pre-plist fns kinds))))))
+                (thin-ok (xa-air-m4b-inline-apply-pre-plist cmod fns-t (map) tshk kinds mod-data cw-ok))
+                (t (cons cmod (xa-air-m4b-opt-h-pre-plist fns kinds mod-data cw-ok))))))
     (cons (car win) (xa-air-m4b-opt-h-post-win (cdr win) kinds))))
 
 ;; Single-pass `-O2` inlining driver: lowers once, applies AIR-H private inlining + 1% AIR-H size guard, and compiles once
@@ -1295,11 +1296,12 @@
          (fns (xa-air-l-tag-mod-locals (car hd) cmod top-fn nil))
          (data (cdr hd))
          (kinds (xa-air-opt-h-inline-build-data-kinds data (map)))
+         (cw-ok (xa-air-cwclo-cmod-ok-p cmod))
          (ct (xa-air-m4b-inline-final-cands
                (xa-air-m4b-inline-air-candidates fns plan sigs kinds (xa-air-l-build-fn-map fns (map)) (map)) plan))
          (picked (if (fx= (map-len (car ct)) 0)
-                   (cons cmod (xa-air-m4b-opt-h-post-win (xa-air-m4b-opt-h-pre-plist fns kinds) kinds))
-                   (xa-air-m4b-inline-phases cmod fns ct plan kinds))))
+                   (cons cmod (xa-air-m4b-opt-h-post-win (xa-air-m4b-opt-h-pre-plist fns kinds data cw-ok) kinds))
+                   (xa-air-m4b-inline-phases cmod fns ct plan kinds data cw-ok))))
     (list (car picked) (cdr picked) data)))
 
 ;; Back end of `xa-compile-air-m4b-elf-full-prof` on an already prepared module `cmod0` (the warm compile daemon prepares
@@ -1509,17 +1511,20 @@
          (mod-data (xa-air-mod-data hmod))
          (data-map (xa-air-build-data-map-loop mod-data (map)))
          (hfuncs1 (if inline-p
-                    (xa-air-opt-h-inline-m4b-fns hfuncs0 (xa-air-opt-h-inline-build-data-kinds mod-data (map)))
+                    (let* ((dk0 (xa-air-opt-h-inline-build-data-kinds mod-data (map)))
+                           (hf0 (if (xa-air-cwclo-cmod-ok-p cmod0) (xa-air-cwclo-fns hfuncs0 dk0 mod-data) hfuncs0)))
+                      (xa-air-opt-h-inline-m4b-fns hf0 dk0))
                     hfuncs0))
          (hmod1 (if inline-p
                   (xa-air-mk-mod (xa-air-mod-name hmod) mod-data hfuncs1 (xa-air-mod-attrs hmod))
                   hmod))
          (o0-p (eq no-inl 'o0))
+         (cw-ok (xa-air-cwclo-cmod-ok-p cmod0))
          (par-small (and (not o0-p) (null verify-ir) (null (xa-cmod-sandbox-p cmod0)) (fx>= (xa-list-len hfuncs1) 4)))
          (opt-res (if par-small
-                    (xa-air-m4b-opt-hmod-par-small hmod1 (or inline-p no-inl) (xa-cmod-o2-p cmod0) chk)
+                    (xa-air-m4b-opt-hmod-par-small hmod1 (or inline-p no-inl) (xa-cmod-o2-p cmod0) cw-ok chk)
                     (let ((_c (xa-air-run-deferred-chk chk)))
-                      (cons (xa-air-opt-compile-hmod-opts o0-p hmod1 (or inline-p no-inl)) nil))))
+                      (cons (xa-air-opt-compile-hmod-cw o0-p hmod1 (or inline-p no-inl) cw-ok) nil))))
          (lmod0 (car opt-res))
          (lfuncs0 (xa-air-mod-funcs lmod0))
          (fn-lbl-map (xa-air-reg-lifted-lams-loop lfuncs0 fn-lbl-map0 0))
@@ -2853,8 +2858,9 @@
 ;; Order-preserving parallel small-module optimizer replacing sequential `xa-air-opt-compile-hmod-opts` on `< 64`-fn
 ;; builds (`bench/u64/u64_bench.aln` etc.): uses 1 fused wave at `-O1` (zero `ipa-hrel`, sequential `lpost`), and compact
 ;; `k <= 4` waves at `-O2` while preserving 100% identical function order and ELF bytes. Returns `(lmod . bclo-tbl)`.
-(def- xa-air-m4b-opt-hmod-par-small (hmod no-inline-p o2-p chk)
-  (let* ((hmod1 (if no-inline-p hmod (xa-air-opt-h-inline-mod hmod)))
+(def- xa-air-m4b-opt-hmod-par-small (hmod no-inline-p o2-p cw-ok chk)
+  (let* ((hmod0 (if (and (not no-inline-p) o2-p cw-ok) (xa-air-cwclo-mod hmod) hmod))
+         (hmod1 (if no-inline-p hmod0 (xa-air-opt-h-inline-mod hmod0)))
          (mod-data (xa-air-mod-data hmod1))
          (dk0 (xa-air-h2l-build-data-kinds mod-data (map)))
          (wcr (xa-air-wproof-certify-fns-opt (xa-air-mod-funcs hmod1) dk0))
