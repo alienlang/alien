@@ -141624,6 +141624,36 @@ BJ U2 ^ !BJ0 xA8w
                   (xa-air-opt-l-cfg-dce (xa-air-opt-l-dom-prop-fn
                     (xa-air-opt-rebuild-fn fn (xa-air-opt-apply-subst-blks (nth 0 dr) 0 nb sm nil)))))))))))))
 
+;; Find the unique non-cold `l.storex` in `bids` when `xa-air-opt-lv-find-storex` saw a cold recheck store.
+(def xa-air-opt-lv-find-hot-storex (bids blocks found)
+  (if (null bids) found
+    (let ((blk (vec-ref blocks (car bids))))
+      (if (xa-air-opt-licm-tag-p (xa-air-blk-attrs blk) "cold")
+        (xa-air-opt-lv-find-hot-storex (cdr bids) blocks found)
+        (let ((r (xa-air-opt-lv-find-storex-insts (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) (car bids) found)))
+          (if (eq r 'many) nil (xa-air-opt-lv-find-hot-storex (cdr bids) blocks r)))))))
+
+;; True when every non-header exit of `bids` leaves only from `dead` to a cold `trap`/`unreachable` block, and `st`
+;; is the unique `l.storex` outside `dead`.
+(def xa-air-opt-lv-cold-map-ok-p (bids h body sbid dead blocks blkidx)
+  (if (null bids) t
+    (let* ((b (car bids)) (blk (vec-ref blocks b)) (in-d (has dead b))
+           (st-ok (or in-d (fx= b sbid)
+                      (null (xa-air-opt-lv-find-storex-insts (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) b nil))))
+           (ex-ok (or (fx= b h) (xa-air-opt-lv-cold-refs-ok-p (xa-air-opt-loop-blk-refs blk) in-d body blocks blkidx))))
+      (if (and st-ok ex-ok) (xa-air-opt-lv-cold-map-ok-p (cdr bids) h body sbid dead blocks blkidx) nil))))
+
+;; Helper: verify targets of block refs (`in-d = nil` requires in-body; `in-d = t` allows cold `trap`/`unreachable`).
+(def- xa-air-opt-lv-cold-refs-ok-p (refs in-d body blocks blkidx)
+  (if (null refs) t
+    (let* ((tid (get blkidx (nth 1 (car refs)))) (tblk (if (numberp tid) (vec-ref blocks tid) nil))
+           (top (if (and tblk (xa-air-blk-term tblk)) (xa-air-opt-licm-opstr (xa-air-term-op (xa-air-blk-term tblk))) "")))
+      (if (and (numberp tid)
+               (or (has body tid)
+                   (and in-d (xa-air-opt-licm-tag-p (xa-air-blk-attrs tblk) "cold")
+                        (or (equal top "trap") (equal top "unreachable")))))
+        (xa-air-opt-lv-cold-refs-ok-p (cdr refs) in-d body blocks blkidx) nil))))
+
 ;;; xa_air_opt_ipa.aln -- -O2 interprocedural HOF specialization, shared AIR-H inliner paths & f64 box forwarding
 ;;; Pass A (xa-air-ipa-spec-hof): clones eligible higher-order functions (including looping
 ;;;   and self-recursive helpers) for known non-escaping closures (0..4 captures) at -O2
@@ -160547,7 +160577,8 @@ BJ U2 ^ !BJ0 xA8w
 ;; store or `pwf`-guarded FBIP loop) whose single store runs on every iteration: returns `#(ety kind sc lanes dst-op
 ;; dst-idx pwf-idx expr)` or nil.
 (def xa-air-opt-lv-match-map (lp iv fx)
-  (let* ((blocks (vec-ref fx 0)) (bids (vec-ref lp 2)) (st (xa-air-opt-lv-find-storex bids blocks nil)))
+  (let* ((blocks (vec-ref fx 0)) (bids (vec-ref lp 2)) (st0 (xa-air-opt-lv-find-storex bids blocks nil))
+         (st (if (null st0) (xa-air-opt-lv-find-hot-storex bids blocks nil) st0)))
     (if (null st) nil
       (let* ((sins (cdr st)) (sargs (xa-air-inst-args sins))
              (ety (if (and (fx= (xa-list-len sargs) 6) (pairp (nth 0 sargs)) (eq (car (nth 0 sargs)) 'imm-type))
@@ -160570,10 +160601,12 @@ BJ U2 ^ !BJ0 xA8w
                  (pwf-idx (xa-air-opt-lv-find-pwf-idx hps 0 (xa-air-blk-attrs (vec-ref blocks (vec-ref lp 0)))))
                  (ok-idxs (cond ((and (fx>= didx 0) (fx>= pwf-idx 0)) (list didx pwf-idx)) ((fx>= didx 0) (list didx))
                             (t nil)))
-                 (dead (if (fx>= didx 0) (xa-air-opt-lv-slow-blks bids st lp fx (map)) (map)))
+                 (dead (if (fx>= didx 0) (xa-air-opt-lv-slow-blks bids st lp fx (map))
+                         (xa-air-opt-lv-cold-slow-blks bids st lp fx (map) (xa-list-len bids))))
+                 (blk-ok (xa-air-opt-lv-cold-map-ok-p bids (vec-ref lp 0) (vec-ref lp 1) (car st) dead blocks (vec-ref fx 1)))
                  ;; Every family 3 / 6 map needs its one store on every iteration (a conditional store stays scalar).
-                 (each (xa-air-opt-lv-store-each-iter-p (car st) dead lp fx))
-                 (inv-ok (and each (xa-air-opt-loop-inv-p dstop lp fx) (xa-air-opt-lv-body-safe-map-p bids blocks (map))))
+                 (each (and blk-ok (xa-air-opt-lv-store-each-iter-p (car st) dead lp fx)))
+                 (inv-ok (and each (xa-air-opt-loop-inv-p dstop lp fx) (xa-air-opt-lv-body-safe-map-p bids blocks dead)))
                  (pwf-ok (and each (fx>= didx 0)
                               (xa-air-opt-lv-pwf-store-ok-p (car st) (nth 1 dstop) didx dead lp fx)))
                  (oinv (and each (xa-air-opt-lv-other-inv-p hps 0 (vec-ref iv 0) ok-idxs lp fx)))
@@ -160586,8 +160619,8 @@ BJ U2 ^ !BJ0 xA8w
                  (e3 (if (and (null e3b) (equal ety "i32") oinv (or pwf-ok (and inv-ok (fx= (xa-list-len bids) 2))))
                        (xa-air-opt-lv-match-i32t (nth 5 sargs) dstop lp iv fx)
                        e3b))
-                 ;; Family 6 diamonds add blocks: an invariant dst then needs its one store in the latch block.
-                 (expr (if (and (null e3) oinv (or pwf-ok (and inv-ok (fx= (car st) (vec-ref lp 3)))))
+                 ;; Family 6 diamonds add blocks: an invariant dst then needs its one store in or jumping to the latch.
+                 (expr (if (and (null e3) oinv (or pwf-ok (and inv-ok (xa-air-opt-lv-jumps-to-latch-p (car st) (vec-ref lp 3) blocks))))
                          (xa-air-opt-lv-mmt-expr (nth 5 sargs) ety kind sc lp iv fx)
                          e3)))
             (if (or (null expr) (xa-air-opt-list-has-eq-p (xa-air-opt-lv-expr-vecs expr) dstop)) nil
@@ -160679,7 +160712,7 @@ BJ U2 ^ !BJ0 xA8w
          (equal (xa-air-opt-licm-opstr (xa-air-term-op term)) "jump")
          (equal (xa-air-opt-licm-opstr (xa-air-term-op sterm)) "jump")
          (equal (nth 1 (car (xa-air-term-args term))) (nth 1 (car (xa-air-term-args sterm))))
-         (xa-air-opt-lv-guarded-preds-p (get (vec-ref fx 3) b) (xa-air-blk-name blk) st lp fx))))
+         (xa-air-opt-lv-guarded-preds-p (get (vec-ref fx 3) b) (xa-air-blk-name blk) st lp fx t))))
 
 ;; True when runtime routine name `cn` is a packed-vector setter (`rt_fbip_<k>_vec_set` or `rt_b_<k>_vec_set`).
 (def xa-air-opt-lv-setter-rt-p (cn)
@@ -160699,22 +160732,22 @@ BJ U2 ^ !BJ0 xA8w
 
 ;; True when every predecessor (ids `ps`) of the block named `bn` is a loop block ending in `(br c T bn)` with `bn`
 ;; only on the failure arm (passing no values) of a guard `c` the vector loop proves for map store `st`.
-(def xa-air-opt-lv-guarded-preds-p (ps bn st lp fx)
+(def xa-air-opt-lv-guarded-preds-p (ps bn st lp fx wr-ok)
   (if (null ps) t
     (let* ((pt (xa-air-blk-term (vec-ref (vec-ref fx 0) (car ps)))) (pa (if (null pt) nil (xa-air-term-args pt))))
       (if (and (has (vec-ref lp 1) (car ps)) (not (null pt)) (equal (xa-air-opt-licm-opstr (xa-air-term-op pt)) "br")
                (fx= (xa-list-len pa) 3) (xa-air-opt-loop-ref-p (nth 1 pa)) (xa-air-opt-loop-ref-p (nth 2 pa))
                (not (equal (nth 1 (nth 1 pa)) bn)) (equal (nth 1 (nth 2 pa)) bn) (null (nth 2 (nth 2 pa)))
-               (xa-air-opt-lv-slow-guard-p (nth 0 pa) st fx))
-        (xa-air-opt-lv-guarded-preds-p (cdr ps) bn st lp fx)
+               (xa-air-opt-lv-slow-guard-p (nth 0 pa) st fx wr-ok))
+        (xa-air-opt-lv-guarded-preds-p (cdr ps) bn st lp fx wr-ok)
         nil))))
 
 ;; True when branch condition `c` is a setter guard the vector map loop proves for store `st` on every vector
-;; iteration: `sandbox != 2` and the stored container's `rt_w1d_vec_writable` probe (checked by the preheader, no call
-;; in between), `index <u len(dst)` on the store index (the preheader's length check), or the stored value's byte
-;; (`<=u 255`) or `i32` range test (byte xor/and/or is closed; `i32` maps replay the scalar loop on overflow and range
-;; check their scalars in the preheader).
-(def xa-air-opt-lv-slow-guard-p (c st fx)
+;; iteration: when `wr-ok` is true (`didx >= 0`), `sandbox != 2` and the stored container's `rt_w1d_vec_writable`
+;; probe (checked by the preheader, no call in between); always `index <u len(dst)` on the store index (the
+;; preheader's length check), or the stored value's byte (`<=u 255`) or `i32` range test (byte xor/and/or is closed;
+;; `i32` maps replay the scalar loop on overflow and range check their scalars in the preheader).
+(def xa-air-opt-lv-slow-guard-p (c st fx wr-ok)
   (let* ((sargs (xa-air-inst-args (cdr st))) (dst (nth 1 sargs))
          (ety (str (nth 1 (nth 0 sargs)))) (op (xa-air-opt-loop-def-op c fx))
          (ca (xa-air-opt-loop-def-args c fx)) (k (if (fx= (xa-list-len ca) 2) (xa-air-opt-loop-imm (nth 1 ca)) nil))
@@ -160724,8 +160757,8 @@ BJ U2 ^ !BJ0 xA8w
          (w (if (fx= (xa-list-len ca) 2) (nth 0 ca) nil)) (wa (xa-air-opt-loop-def-args w fx)))
     (cond
       ((null w) nil)
-      ((and (equal op "l.ne") (equal k 2)) (xa-air-opt-licm-sandbox-tc-p (xa-air-opt-loop-def-op w fx) wa))
-      ((and (equal op "l.ne") (equal k 0)) (xa-air-opt-lv-probe-of-p w dst fx))
+      ((and wr-ok (equal op "l.ne") (equal k 2)) (xa-air-opt-licm-sandbox-tc-p (xa-air-opt-loop-def-op w fx) wa))
+      ((and wr-ok (equal op "l.ne") (equal k 0)) (xa-air-opt-lv-probe-of-p w dst fx))
       ((equal op "l.ult")
        (and (equal w (nth 2 sargs)) (equal (xa-air-opt-loop-def-op (nth 1 ca) fx) "l.load")
             (equal (nth 1 (xa-air-opt-loop-def-args (nth 1 ca) fx)) dst)
@@ -162202,7 +162235,7 @@ BJ U2 ^ !BJ0 xA8w
                                    (let ((s6b (if closed (xa-air-opt-lv-try-f64-red fn fx lp iv) nil)))
                                      (if (not (null s6b))
                                        s6b
-                                       (let ((s7 (if (and closed (not no-map)) (xa-air-opt-lv-match-map lp iv fx) nil)))
+                                       (let ((s7 (if (not no-map) (xa-air-opt-lv-match-map lp iv fx) nil)))
                                          (cond
                                            ((not (null s7)) (xa-air-opt-lv-emit-map fn fx lp iv s7))
                                            (no-map nil)
@@ -324266,47 +324299,117 @@ BJ U2 ^ !BJ0 xA8w
          (if (!= (and (or (val->i64 doff_v) (or (val->i64 roff_v) (or (val->i64 poff_v) (val->i64 rb_v)))) 7) 0)
            (tailcall "rt_prim_oob_val"))
          (let* ((flt i64 (sar (val->i64 flt_v) 3))
-                (rhdr i64 (if (== rtg 5) (and (load i64 (i64->ptr rw) -5) 248) 0))
+                (bpp i64 (sar (val->i64 bpp_v) 3))
                 (doff i64 (sar (val->i64 doff_v) 3))
+                (roff i64 (sar (val->i64 roff_v) 3))
                 (poff i64 (sar (val->i64 poff_v) 3))
+                (rb i64 (sar (val->i64 rb_v) 3))
+                (rhdr i64 (if (== rtg 5) (and (load i64 (i64->ptr rw) -5) 248) 0))
+                (rstr i64 (if (and (== rtg 2) (== (and (load i64 (i64->ptr rw) -2) 248) 16)) 1 0))
                 (dlen i64 (load i64 (i64->ptr dw) 3))
+                (plen i64 (load i64 (i64->ptr pw) 3))
                 (sb i64 (tc-load sandbox)))
            (if (== flt 15)
-             (if (!= rhdr 248) (tailcall "rt_w1d_err_not_u8v_val" rw))
+             (if (and (== rstr 0) (!= rhdr 248)) (tailcall "rt_w1d_err_not_u8v_val" rw))
              (if (== flt 14)
                (if (and (!= rhdr 248) (!= rhdr 184)) (tailcall "rt_err_type_val"))
                (if (== flt 17)
                  (if (!= rtg 2) (tailcall "rt_err_type_val"))
-                 (if (and (!= rtg 2) (!= rhdr 248)) (tailcall "rt_err_type_val")))))
-           (if (== flt 13)
-             (if (or (u> doff dlen) (u< (- dlen doff) 40)) (tailcall "rt_prim_oob_val"))
-             (if (or (== flt 14) (== flt 15))
-               (if (< dlen 64) (tailcall "rt_prim_oob_val"))
-               (if (== flt 16)
-                 (if (or (u> poff dlen) (u< (- dlen poff) 64)) (tailcall "rt_prim_oob_val"))
-                 (if (or (u> doff dlen) (u< (- dlen doff) 80)) (tailcall "rt_prim_oob_val")))))
-           (if (== sb 2) (call-void "rt_w1d_sb_charge" 1))
-           (let* ((in_p i64 (if (and (!= affine 0) (!= sb 2) (!= dw pw) (or (!= rtg 5) (!= dw rw))
-                                     (== (call "rt_w1d_vec_writable" (- dw 5)) 1)) 1 0))
-                  (out val (if (!= in_p 0) dst (call "rt_w1f_clone_u8v" dst dlen sb)))
-                  (dp i64 (+ (val->i64 out) 11)))
+                 (if (and (or (== flt 13) (== flt 16)) (or (== rtg 2) (== rhdr 248)))
+                   (progn)
+                   (if (or (< flt 13) (> flt 17)) (tailcall "rt_prim_oob_val") (tailcall "rt_err_type_val"))))))
+           (let ((rlen i64 (if (== rtg 2) (load i64 (i64->ptr rw) 6)
+                             (if (and (== flt 14) (== rhdr 248))
+                               (shr (load i64 (i64->ptr rw) 3) 2)
+                               (load i64 (i64->ptr rw) 3))))
+                 (fuel i64 1))
              (if (== flt 13)
-               (store i64 (i64->ptr dp) (+ doff 32) 0)
+               (progn
+                 (if (or (!= bpp 0) (!= rb 0) (u> doff dlen) (u< (- dlen doff) 40)
+                         (u> roff rlen) (u> poff plen) (u< (- plen poff) 16384))
+                   (tailcall "rt_prim_oob_val"))
+                 (set! fuel (+ 1 (shr doff 5))))
                (if (== flt 14)
-                 (store i32 (i64->ptr dp) 56 (trunc i32 0))
+                 (progn
+                   (if (or (!= bpp 0) (!= doff 0) (< dlen 64) (< rb 0) (u> roff rlen) (u> rb (- rlen roff))
+                           (u> poff plen) (u< (- plen poff) 4096))
+                     (tailcall "rt_prim_oob_val"))
+                   (set! fuel (+ 1 (shr rb 4))))
                  (if (== flt 15)
-                   (progn (store i32 (i64->ptr dp) 56 (trunc i32 0)) (store i32 (i64->ptr dp) 60 (trunc i32 0)))
+                   (progn
+                     (if (or (and (!= bpp 0) (!= bpp 1) (!= bpp 4) (!= bpp 5) (!= bpp 11) (!= bpp 12) (!= bpp 13) (!= bpp 14) (!= bpp 15))
+                             (< dlen 64) (< rb 0) (< doff 8) (> doff 1048576)
+                             (< roff 0) (u> roff rlen) (< poff 0) (> poff 4096)
+                             (and (> poff 0) (!= bpp 0) (!= bpp 11) (!= bpp 13)) (< plen 6144))
+                       (tailcall "rt_prim_oob_val"))
+                     (let ((nrows i64 (if (> poff 0) poff 1)))
+                       (if (== bpp 13)
+                         (if (or (u> rb (udiv doff 24)) (< (- rlen roff) (* nrows (shl doff 3))))
+                           (tailcall "rt_prim_oob_val"))
+                         (if (== bpp 12)
+                           (if (or (u> rb (shr doff 3)) (< (- rlen roff) (* doff 24)))
+                             (tailcall "rt_prim_oob_val"))
+                           (if (or (== bpp 11) (== bpp 15))
+                             (if (or (u> rb (udiv doff 48)) (< (- rlen roff) (* nrows (shl doff 4))))
+                               (tailcall "rt_prim_oob_val"))
+                             (if (or (== bpp 0) (== bpp 4))
+                               (if (or (u> rb (shr doff 3)) (< (- rlen roff) (* nrows (shl doff 3))))
+                                 (tailcall "rt_prim_oob_val"))
+                               (if (or (!= (and doff 1) 0) (u> rb (shr doff 4)) (< (- rlen roff) (* doff 24)))
+                                 (tailcall "rt_prim_oob_val"))))))
+                       (set! fuel (+ 1 (* nrows (* rb (if (or (== bpp 12) (== bpp 13)) 6 (if (or (== bpp 0) (== bpp 4)) 2 12))))))))
                    (if (== flt 16)
-                     (progn (store i64 (i64->ptr dp) (+ poff 48) 0) (store i64 (i64->ptr dp) (+ poff 56) 0))
-                     (store i64 (i64->ptr dp) (+ doff 72) 0)))))
-             (ret out)))))))
+                     (progn
+                       (if (u> bpp 9) (tailcall "rt_prim_oob_val"))
+                       (let* ((sh i64 (if (u<= bpp 3) (- 4 bpp) (if (>= bpp 7) (- 9 bpp) (if (== bpp 5) 4 3))))
+                              (ms i64 (shl 1 sh))
+                              (min_st i64 (if (== bpp 0) (* doff 24)
+                                            (if (== bpp 5) (* doff 16) (if (== bpp 6) (* doff 8) (* doff (* 3 ms)))))))
+                         (if (or (< doff ms) (> doff 1048576) (!= (and doff (- ms 1)) 0)
+                                 (< rb 0) (u> rb (shr doff sh)) (u> roff rlen)
+                                 (u> poff dlen) (u< (- dlen poff) 64) (< poff min_st) (< plen 19456))
+                           (tailcall "rt_prim_oob_val"))
+                         (set! fuel (+ 1 (* rb 12)))))
+                     (progn
+                       (if (or (< dlen 80) (u> doff (- dlen 80))
+                               (< roff 16) (u> roff rlen) (u> roff 134217728) (< plen 128) (u> poff plen))
+                         (tailcall "rt_prim_oob_val"))
+                       (set! fuel 32))))))
+             (if (== sb 2) (call-void "rt_w1d_sb_charge" fuel))
+             (let* ((in_p i64 (if (and (!= affine 0) (!= sb 2) (or (== flt 17) (!= dw pw))
+                                       (or (!= rtg 5) (!= dw rw))
+                                       (== (call "rt_w1d_vec_writable" (- dw 5)) 1)) 1 0))
+                    (out val (if (!= in_p 0) dst (call "rt_w1f_clone_u8v" dst dlen sb)))
+                    (dp i64 (+ (val->i64 out) 11)))
+               (if (== flt 13)
+                 (store i64 (i64->ptr dp) (+ doff 32) 0)
+                 (if (== flt 14)
+                   (store i32 (i64->ptr dp) 56 (trunc i32 0))
+                   (if (== flt 15)
+                     (progn (store i32 (i64->ptr dp) 56 (trunc i32 0)) (store i32 (i64->ptr dp) 60 (trunc i32 0)))
+                     (if (== flt 16)
+                       (progn (store i64 (i64->ptr dp) (+ poff 48) 0) (store i64 (i64->ptr dp) (+ poff 56) 0))
+                       (store i64 (i64->ptr dp) (+ doff 72) 0)))))
+               (ret out))))))))
 
-;; Wasm32 override for `rt_w1r5_png_unfilter` routing x86-64-only modes 13..17 to `rt_w1r5_wasm_noop_ext` so decode-only
-;; Wasm32 builds never retain `rt_w1r5_jpeg_enc_row_ext` or other dead x86-64-only AVX2/SWAR helpers.
+;; Build Wasm32 `rt_{b,fbip}_r5_<sfx>` overrides routing x86-64-only split modes 13..17 directly to `rt_w1r5_wasm_noop_ext`.
+(def- xa-be-wasm-r5-noop-splits (sfxs acc)
+  (if (null sfxs) acc
+    (let ((sfx (car sfxs))
+          (ps '((flt val) (bpp val) (dst val) (doff val) (raw val) (roff val) (prev val) (poff val) (rb val))))
+      (xa-be-wasm-r5-noop-splits (cdr sfxs)
+        (cons (list 'routine (cat "rt_b_r5_" sfx) ps '-> '(val) '(attrs noguard)
+                '(tailcall "rt_w1r5_wasm_noop_ext" flt bpp dst doff raw roff prev poff rb 0))
+          (cons (list 'routine (cat "rt_fbip_r5_" sfx) ps '-> '(val) '(attrs noguard)
+                  '(tailcall "rt_w1r5_wasm_noop_ext" flt bpp dst doff raw roff prev poff rb 1))
+            acc))))))
+
+;; Wasm32 overrides for `rt_w1r5_png_unfilter` and per-codec split modes 13..17 routing x86-64-only modes to
+;; `rt_w1r5_wasm_noop_ext` so Wasm32 builds never retain `rt_w1r5_jpeg_enc_row_ext` or other dead x86-64-only helpers.
 (def xa-be-wasm-r5-png-overrides ()
-  (list
-    (xa-be-wasm-r5-noop-ext-routine)
-    '(routine "rt_w1r5_png_unfilter"
+  (cons (xa-be-wasm-r5-noop-ext-routine)
+    (cons
+      '(routine "rt_w1r5_png_unfilter"
        ((flt_v val) (bpp_v val) (dst val) (doff_v val) (raw val) (roff_v val)
         (prev val) (poff_v val) (rb_v val) (affine i64)) -> (val)
        (if (and (== (and (val->i64 flt_v) 7) 0) (u> (sar (val->i64 flt_v) 3) 6))
@@ -324376,7 +324479,9 @@ BJ U2 ^ !BJ0 xA8w
                        (if (> hd 0) (set! done hd))))))
                (if (< done rb)
                  (call-void "rt_w1r5_png_unfilter_sw" flt bpp dp rp pp rb done))
-               (ret out))))))))
+               (ret out))))))
+      (xa-be-wasm-r5-noop-splits
+        '("inflate_ext" "jpeg_emit_ext" "jpeg_enc_row_ext" "jpeg_dec_ext" "vp8l_dec_ext") nil))))
 
 ;;; ============================================================================
 ;;; Swing 101 Wave-2 Wasm32 Codegen Optimizations (Track A)
@@ -408989,6 +409094,39 @@ BJ U2 ^ !BJ0 xA8w
           (xa-air-kd-stamp-hdr-rngs (cdr hdrs) blocks seen-m
             (if (cdr pr) (put blks-m h (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (car pr)
                                          (xa-air-blk-insts blk) (xa-air-blk-term blk) (xa-air-blk-attrs blk))) blks-m)))))))
+
+;; True when every predecessor `p` in `ps` of cold block `bn` is already in `dead` or a proven bounds/range guard failure.
+(def- xa-air-opt-lv-csb-preds-ok-p (ps bn st dead lp fx)
+  (if (null ps) t
+    (let ((p (car ps)))
+      (cond
+        ((has dead p) (xa-air-opt-lv-csb-preds-ok-p (cdr ps) bn st dead lp fx))
+        ((xa-air-opt-lv-guarded-preds-p (list p) bn st lp fx nil) (xa-air-opt-lv-csb-preds-ok-p (cdr ps) bn st dead lp fx))
+        (t nil)))))
+
+;; Fixed-point pass collecting cold blocks in `bids` reachable solely via proven bounds/range slow-guard failures.
+(def- xa-air-opt-lv-csb-step (bids sbid st dead chg lp fx)
+  (if (null bids) (cons dead chg)
+    (let* ((b (car bids)) (blk (vec-ref (vec-ref fx 0) b)) (ps (get (vec-ref fx 3) b)))
+      (if (and (not (has dead b)) (not (fx= b sbid)) (xa-air-opt-licm-tag-p (xa-air-blk-attrs blk) "cold")
+               (pairp ps) (xa-air-opt-lv-csb-preds-ok-p ps (xa-air-blk-name blk) st dead lp fx))
+        (xa-air-opt-lv-csb-step (cdr bids) sbid st (put dead b t) t lp fx)
+        (xa-air-opt-lv-csb-step (cdr bids) sbid st dead chg lp fx)))))
+
+;; Collect cold expanded-FBIP slow-path blocks (`lvw0_*`) in `bids` strictly guarded by bounds/range checks.
+(def xa-air-opt-lv-cold-slow-blks (bids st lp fx dead (rem i64))
+  (if (fx<= rem 0) dead
+    (let ((r (xa-air-opt-lv-csb-step bids (car st) st dead nil lp fx)))
+      (if (cdr r) (xa-air-opt-lv-cold-slow-blks bids st lp fx (car r) (fx- rem 1)) (car r)))))
+
+;; True when store block `sbid` is the latch `lbid` or jumps unconditionally (0 args) to param-free latch `lbid`.
+(def xa-air-opt-lv-jumps-to-latch-p ((sbid i64) (lbid i64) blocks)
+  (if (fx= sbid lbid) t
+    (let* ((sterm (xa-air-blk-term (vec-ref blocks sbid))) (sargs (if sterm (xa-air-term-args sterm) nil))
+           (lblk (vec-ref blocks lbid)))
+      (and (not (null sterm)) (equal (xa-air-opt-licm-opstr (xa-air-term-op sterm)) "jump")
+           (fx= (xa-list-len sargs) 1) (equal (nth 1 (car sargs)) (xa-air-blk-name lblk))
+           (null (nth 2 (car sargs))) (null (xa-air-blk-params lblk))))))
 
 ;;; xa_comp_o2_noalloc.aln -- -O2 inter-procedural non-allocating / total-trap-free / def- loop-range BCE analyses (split from xa_comp_o2.aln)
 ;;; Pure vanilla Stage-0 English32 Lisp (100 0x0p+0il-recursive, en_lisp_bijection certified)

@@ -2955,3 +2955,33 @@
                 (if (or (not (nth 2 dr)) (not (xa-air-r2u-facts-clean-p fn blks sm))) fn
                   (xa-air-opt-l-cfg-dce (xa-air-opt-l-dom-prop-fn
                     (xa-air-opt-rebuild-fn fn (xa-air-opt-apply-subst-blks (nth 0 dr) 0 nb sm nil)))))))))))))
+
+;; Find the unique non-cold `l.storex` in `bids` when `xa-air-opt-lv-find-storex` saw a cold recheck store.
+(def xa-air-opt-lv-find-hot-storex (bids blocks found)
+  (if (null bids) found
+    (let ((blk (vec-ref blocks (car bids))))
+      (if (xa-air-opt-licm-tag-p (xa-air-blk-attrs blk) "cold")
+        (xa-air-opt-lv-find-hot-storex (cdr bids) blocks found)
+        (let ((r (xa-air-opt-lv-find-storex-insts (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) (car bids) found)))
+          (if (eq r 'many) nil (xa-air-opt-lv-find-hot-storex (cdr bids) blocks r)))))))
+
+;; True when every non-header exit of `bids` leaves only from `dead` to a cold `trap`/`unreachable` block, and `st`
+;; is the unique `l.storex` outside `dead`.
+(def xa-air-opt-lv-cold-map-ok-p (bids h body sbid dead blocks blkidx)
+  (if (null bids) t
+    (let* ((b (car bids)) (blk (vec-ref blocks b)) (in-d (has dead b))
+           (st-ok (or in-d (fx= b sbid)
+                      (null (xa-air-opt-lv-find-storex-insts (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) b nil))))
+           (ex-ok (or (fx= b h) (xa-air-opt-lv-cold-refs-ok-p (xa-air-opt-loop-blk-refs blk) in-d body blocks blkidx))))
+      (if (and st-ok ex-ok) (xa-air-opt-lv-cold-map-ok-p (cdr bids) h body sbid dead blocks blkidx) nil))))
+
+;; Helper: verify targets of block refs (`in-d = nil` requires in-body; `in-d = t` allows cold `trap`/`unreachable`).
+(def- xa-air-opt-lv-cold-refs-ok-p (refs in-d body blocks blkidx)
+  (if (null refs) t
+    (let* ((tid (get blkidx (nth 1 (car refs)))) (tblk (if (numberp tid) (vec-ref blocks tid) nil))
+           (top (if (and tblk (xa-air-blk-term tblk)) (xa-air-opt-licm-opstr (xa-air-term-op (xa-air-blk-term tblk))) "")))
+      (if (and (numberp tid)
+               (or (has body tid)
+                   (and in-d (xa-air-opt-licm-tag-p (xa-air-blk-attrs tblk) "cold")
+                        (or (equal top "trap") (equal top "unreachable")))))
+        (xa-air-opt-lv-cold-refs-ok-p (cdr refs) in-d body blocks blkidx) nil))))
