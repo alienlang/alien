@@ -136,12 +136,29 @@ Build the compiler and runtime once (`make build/alien ext/ml/build/alien-ml-rt`
   - **Stage C (Calibrated embedding quantization):** INT8 AUC delta `4.5e-5` (`2.83x` compression); INT4 AUC delta `8.1e-6` (`3.78x` compression).
   - **Stage D (2,048-req 16-worker live HTTP soak + zero-downtime `v1 -> v2` hot reload):** `2,048/2,048` OK, `0` failed, `1,028` v1 / `1,020` v2 responses, max logit drift `1.9e-6`, `p50 3.89 ms`, `p99 4.81 ms`, **3,999 req/s** (`serving_backend = cpu`).
 - **43-Cell Core A100 RecSys Scorecard ([`results_a100_recsys.json`](../bench/ml/results_a100_recsys.json)):**
-  - Up to **13.37x** faster (**40 Alien wins, 3 timing ties, 0 PyTorch wins**, `3.0%` tie rule; faster in raw latency on all `43/43` cells, `43/43` live parity PASS; `33` fused/seq cells on `A100-80GB` vs PyTorch `2.8.0+cu128`, `10` interleaved retained from `A100-40GB` / PyTorch `2.17.0a0`).
-  - Fused model sweeps (`23/23` wins: DLRM `1.23x-2.96x`, DCN-V2 `1.08x-1.26x`, MMoE `1.04x-1.13x`, Jagged HSTU `1.10x-1.24x`, Sparse MoE `1.23x-1.35x`) and interleaved DLRM/HSTU (`10/10`: `1.21x-13.37x`).
-    - Sequence ops (`7/10` wins): `ln_dwdb` `1.46x-1.48x`, `seq_colsum` `1.03x-1.07x`, `seq_ln_fwd` `1.03x-1.06x`, and `seq_bar_silu_bf16` `1.03x`.
+  - Headline (`43` cells, `3.0%` tie rule): up to **13.37x** faster (**39 Alien wins, 4 timing ties, 0 PyTorch wins**; `43/43` faster in raw latency).
+  - Scope & parity: **43/43** live GPU parity PASS (`33` fused/seq cells on `A100-80GB` vs PyTorch `2.8.0+cu128`; `10` interleaved retained from `A100-40GB` / `39 GiB` measured, PyTorch `2.17.0a0`).
+  - Fused model sweeps (`23/23` wins) & interleaved `PLAN_RUN` (`10/10` wins):
+    - DLRM (`6/6`): **1.23x-2.97x**.
+    - DCN-V2 (`6/6`): **1.08x-1.27x**.
+    - MMoE (`6/6`): **1.04x-1.13x**.
+    - Jagged HSTU (`2/2`): **1.04x-1.24x**.
+    - Sparse MoE v2 (`3/3`): **1.23x-1.35x**.
+    - Interleaved DLRM/HSTU (`10/10`): **1.21x-13.37x**.
+  - 16-bit sequence ops (`6/10` wins, `4` timing ties):
+    - `seq_ln_dwdb_bf16`: **1.47x**.
+    - `seq_ln_dwdb_f16`: **1.50x**.
+    - `seq_colsum_bf16` (direct kernel): **1.03x** (`36.57 us` vs `37.78 us`).
+    - `CR16_PLAN colsum` (`ml-plan-compile!` with `ALLOC ZERO_ONCE`): **37.56 us** (`3.64%` lower latency vs `38.98 us` with per-replay `FILL`).
+    - `seq_colsum_f16`: **1.07x**.
+    - `seq_ln_fwd_bf16`: **1.03x**.
+    - `seq_bar_silu_bf16`: **1.03x**.
+    - `seq_ln_fwd_f16` (`1.03x` tie): `+0.79%` above bare `host1x50` 1R+1W floor (standalone `ln_w32`: `+0.68%` / `+0.58%`).
+    - `seq_bar_silu_f16` (`1.01x` tie): `+0.25%` above bare `host1x50` 2R+1W floor (standalone `bar_silu`: `+0.11%` / `+0.08%`).
+    - `seq_ams_silu_bf16` (`1.02x` tie): `+0.43%` above bare `host1x50` 3R+1W floor (standalone `ams_silu`: `+0.36%` / `+0.32%`).
+    - `seq_ams_silu_f16` (`1.03x` tie): `+0.37%` above bare `host1x50` 3R+1W floor.
   - Live PyTorch parity for `seq_ln_dwdb_{bf16,f16}` checks `dw`; full `dw`+`db` FP64 parity is verified in `tests/ml/m13_cr13_seq_peak_test.aln`.
-  - Timing ties (`3` cells, `1.01x-1.02x`: `seq_bar_silu_f16`, `seq_ams_silu_{bf16,f16}`): `+0.03%` to `+0.47%` above bare `host1x50` HBM2e floors (standalone `bar_silu`: `+0.08%`/`+0.01%`; `ams_silu`: `+0.40%`/`+0.31%` for `dev50`/`host1x50`).
-  - Attribution: isolated same-host 3-pass A/B shows `ml-plan-compile!` single-kernel 512-thread `pk-cs-1k` colsum lowering (`40.15 -> 39.15 us`, `+2.49%`, including workspace `FILL` vs `36.50 us` direct); the `37W/6T -> 40W/3T` shift on the 3 borderline `~1.03x` sequence cells reflects run-to-run capture variance around the `3.0%` tie band.
+  - Attribution: isolated 3-pass hermetic A/B confirms `ALLOC ZERO_ONCE` (0-memset CUDA Graph replay) reduces `CR16_PLAN colsum` from `38.98 us` to **37.56 us** (`3.64%` lower latency, `1.04x` faster), matching PyTorch's single-op median (`37.78 us`, within the `3.0%` tie band; different protocols: `K=32` best-of-10 plan vs single-op median).
   - Full-stack pipelines: **145.4 us** 6-kernel (`605k req/s`, **1.73x-1.98x** serve / **2.72x-4.23x** train; [`results_a100_recsys_fullstack.json`](../bench/ml/results_a100_recsys_fullstack.json)) and **218.0 us** 9-module HSTU+SwiGLU+AdamW (**1.82x-2.13x** serve / **1.35x-1.43x** train; [`results_a100_recsys_fullstack_v2.json`](../bench/ml/results_a100_recsys_fullstack_v2.json)).
 - **Low-Rank DCN-V2 Cross & TensorCore Bilinear-FM (5-run quiet-GPU A100 medians vs PyTorch `2.17.0a0` CG; [`results_a100_recsys_cross.json`](../bench/ml/results_a100_recsys_cross.json)):**
   - **0 PyTorch wins across all 7 cells**: DCN-V2 `D=1024` fwd **108.6 us** (**1.64x** CG), train **368.4 us** (**1.17x** CG), SiLU train **372.2 us** (**1.57x** CG), `D=2048, R=256` train **657.3 us** (**1.44x** CG); Bilinear-FM `BF16` fwd **27.2 us** (**1.46x** CG, **3.18x** eager), `BF16` train **95.0 us** (**1.80x** CG), `FP32` train **253.9 us** (**1.37x** CG).
