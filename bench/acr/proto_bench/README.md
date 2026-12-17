@@ -48,136 +48,136 @@ WORKERS=4 CLIENT_WORKERS=8 SERVER_CPUS="$SERVER_CPUS" CLIENT_CPUS="$CLIENT_CPUS"
 
 The scorecard records **155 checksum-verified samples across 31 implemented cells**, no skips or failures, and five samples for each Alien-only QUIC subtest group. Unimplemented arms are `n/a`, not skipped runs. All 15 resumption samples report `psk_resumed=256`, `checksum=32896`, and `tls_cipher=4865`.
 
-Linux 6.16.1 x86-64, AMD EPYC Genoa (166 logical CPUs), Go 1.27.3, Node.js 24.19.0, and Erlang/OTP 26. The two masks (`120,122,124,126` and `128,130,132,134,136,138,140,142`) use 12 distinct physical cores (all 30 non-QUIC timed arms and all 6 QUIC subtests measured `med/min <= 1.122`). Alien uses the default epoll backend; the [`io_uring` bakeoff](../../../docs/ACR.md#linux-completion-io-bakeoff-w4) is separate.
+Linux 6.16.1 x86-64, AMD EPYC Genoa (166 logical CPUs), Go 1.27.3, Node.js 24.19.0, and Erlang/OTP 26. The two masks (`120,122,124,126` and `128,130,132,134,136,138,140,142`) use 12 distinct physical cores (all 9 Alien non-QUIC arms measured `med/min <= 1.076`, all 6 QUIC subtests `<= 1.087`, and 29 of 30 non-QUIC arms across all languages `<= 1.093`; only Go `grpc-tls` had `med/min = 1.164`, rank unaffected at `1.95x`). Alien leads **9 of 9 ranked workloads (#1 clean sweep)** using the default epoll backend; the [`io_uring` bakeoff](../../../docs/ACR.md#linux-completion-io-bakeoff-w4) is separate.
 
-- **HTTPS keep-alive:** **299,816.92 req/s** (**1.71x** Go), p99 **409.18 us** (**3.99x** lower than Go), and **13,292 KiB** peak server RSS (**-17.5%** lower than Go's **16,116 KiB**).
-- **Fresh TLS:** **3,542.10 req/s** (**1.09x** Go), **10,916 KiB** peak RSS (**-26.1%** lower than Go).
-- **Resumed TLS (Active WIP):** **4,079.44 req/s** (**4.17x** Node.js, trailing Go `4,994.86 req/s` by `-18.3%`, while using less peak RSS `13,040` vs `14,428 KiB`).
-- **gRPC over TLS:** **172,262.14 calls/s** (**1.88x** Go), **11,028 KiB** peak RSS (**-29.7%** lower than Go).
-- **gRPC over h2c:** **200,303.87 calls/s** (**2.14x** Go), **11,264 KiB** peak RSS (**-25.8%** lower than Go).
-- **Raft (Active WIP):** **79,113.35 commits/s** at **4,780 KiB** peak RSS (**3.04x** less than Go `14,528 KiB`, **13.4x** less than Erlang `64,168 KiB`; trailing Go `97,515.95` and Erlang `86,875.20 commits/s`).
-- **500,000 live actors:** **383.64 ms** total wall time (**2.13x** faster than Node.js, **2.18x** Go).
-- **500,000 live actors, peak RAM:** **0.63 KiB/actor** (**2.21x** less than Node.js, **4.54x** Go). Go is faster in the release-to-sum subphase at all three sizes, and Node.js is faster at 250k and 500k.
+- **HTTPS keep-alive:** **317,271.57 req/s** (**1.65x** Go), p99 **373.57 us** (**4.15x** lower than Go), and **13,332 KiB** peak server RSS (**-17.3%** lower than Go's **16,116 KiB**).
+- **Fresh TLS:** **5,788.03 req/s** (**1.34x** Go), **11,312 KiB** peak RSS (**-23.4%** lower than Go).
+- **Resumed TLS (`https-psk`):** **8,055.98 req/s** (**1.58x** Go `5,085.47 req/s`, **7.49x** Node.js), p99 **742.74 us** (**1.96x** lower than Go), and **11,188 KiB** peak RSS (**-22.8%** lower than Go `14,500 KiB`).
+- **gRPC over TLS:** **162,203.14 calls/s** (**1.95x** Go), **11,184 KiB** peak RSS (**-30.0%** lower than Go).
+- **gRPC over h2c:** **186,968.88 calls/s** (**2.13x** Go), **11,380 KiB** peak RSS (**-24.9%** lower than Go).
+- **Raft:** **139,874.03 commits/s** (**1.49x** Go `94,048.57`, **1.57x** Erlang `88,857.46`) at **4,848 KiB** peak RSS (**3.02x** less than Go `14,656 KiB`, **13.1x** less than Erlang `63,652 KiB`).
+- **500,000 live actors:** **382.74 ms** total wall time (**2.16x** faster than Node.js, **2.31x** Go).
+- **500,000 live actors, peak RAM:** **0.56 KiB/actor** (**2.46x** less than Node.js, **5.05x** Go). Go is faster in the release-to-sum subphase at 100k and 250k, and Node.js is faster at 250k and 500k.
 
 <details>
 <summary>Per-language medians</summary>
 
 - **`https`:**
   - **Metrics:** req/s; p50 / p99 (µs); server CPU (ms); server peak RSS (KiB)
-  - **Alien:** 299,816.92; 187.84 / 409.18; 264.41; 13,292
-  - **Go:** 175,530.98; 261.81 / 1,632.98; 470.25; 16,116
-  - **Node.js:** 29,710.76; 2,035.82 / 3,173.60; 1,098.18; 97,628
+  - **Alien:** 317,271.57; 176.46 / 373.57; 246.64; 13,332
+  - **Go:** 191,970.69; 245.48 / 1,549.59; 457.60; 16,116
+  - **Node.js:** 30,512.68; 1,964.82 / 3,497.61; 1,029.29; 97,416
 - **`https-fresh`:**
   - **Metrics:** req/s; p50 / p99 (µs); server CPU (ms); server peak RSS (KiB)
-  - **Alien:** 3,542.10; 1,055.03 / 1,605.79; 121.66; 10,916
-  - **Go:** 3,253.93; 1,146.67 / 1,794.16; 120.69; 14,780
-  - **Node.js:** 1,246.84; 3,120.43 / 4,287.20; 220.15; 75,224
+  - **Alien:** 5,788.03; 661.99 / 1,012.67; 78.58; 11,312
+  - **Go:** 4,313.70; 860.50 / 1,389.83; 115.19; 14,764
+  - **Node.js:** 1,258.74; 3,033.06 / 4,801.39; 216.24; 74,820
 - **`https-psk`:**
   - **Metrics:** req/s; p50 / p99 (µs); server CPU (ms); server peak RSS (KiB)
-  - **Alien:** 4,079.44; 899.96 / 1,541.15; 99.30; 13,040
-  - **Go:** 4,994.86; 743.07 / 1,415.84; 80.69; 14,428
-  - **Node.js:** 977.78; 3,672.78 / 5,550.14; 193.07; 74,780
+  - **Alien:** 8,055.98; 458.18 / 742.74; 53.21; 11,188
+  - **Go:** 5,085.47; 727.79 / 1,458.32; 80.52; 14,500
+  - **Node.js:** 1,075.25; 3,534.47 / 5,235.97; 185.71; 74,644
 - **`grpc-tls`:**
   - **Metrics:** calls/s; p50 / p99 (µs); server CPU (ms); server peak RSS (KiB)
-  - **Alien:** 172,262.14; 354.97 / 680.64; 128.06; 11,028
-  - **Go:** 91,518.17; 618.30 / 1,607.69; 232.60; 15,692
-  - **Node.js:** 26,233.94; 2,084.96 / 4,832.03; 307.44; 120,516
+  - **Alien:** 162,203.14; 361.76 / 665.75; 132.22; 11,184
+  - **Go:** 83,240.96; 631.84 / 4,145.05; 232.49; 15,980
+  - **Node.js:** 26,546.29; 2,045.22 / 5,024.64; 306.22; 121,152
 - **`grpc-h2c`:**
   - **Metrics:** calls/s; p50 / p99 (µs); server CPU (ms); server peak RSS (KiB)
-  - **Alien:** 200,303.87; 296.20 / 573.39; 107.57; 11,264
-  - **Go:** 93,738.63; 641.58 / 1,407.67; 229.87; 15,188
-  - **Node.js:** 32,307.11; 1,848.45 / 4,343.55; 269.16; 116,148
+  - **Alien:** 186,968.88; 296.28 / 699.26; 107.90; 11,380
+  - **Go:** 87,676.95; 681.89 / 1,643.82; 240.24; 15,156
+  - **Node.js:** 31,001.87; 1,894.53 / 4,425.06; 276.24; 116,256
 - **`raft`:**
   - **Metrics:** commits/s; commit wall / election (ms); CPU (ms); peak RSS (KiB)
-  - **Alien:** 79,113.35; 12.94 / 152.39; 20.60; 4,780
-  - **Go:** 97,515.95; 10.50 / 153.68; 15.15; 14,528
-  - **Erlang:** 86,875.20; 11.79 / 164.60; 21.76; 64,168
+  - **Alien:** 139,874.03; 7.32 / 152.32; 13.64; 4,848
+  - **Go:** 94,048.57; 10.89 / 153.74; 16.08; 14,656
+  - **Erlang:** 88,857.46; 11.52 / 164.33; 21.54; 63,652
 - **`scale-100k`:**
   - **Metrics:** total wall (ms); spawn / sum (ms); CPU (ms); peak RSS (KiB); KiB/actor
-  - **Alien:** 88.70; 58.49 / 30.44; 235.41; 71,292; 0.71
-  - **Go:** 159.00; 135.51 / 23.72; 357.90; 291,516; 2.92
-  - **Node.js:** 167.47; 133.91 / 33.89; 389.26; 223,168; 2.23
-  - **Erlang:** 350.29; 240.47 / 109.82; 795.99; 348,164; 3.48
+  - **Alien:** 89.88; 66.23 / 27.41; 230.85; 64,844; 0.65
+  - **Go:** 162.12; 138.63 / 23.50; 368.61; 291,680; 2.92
+  - **Node.js:** 175.00; 140.76 / 34.73; 396.67; 223,184; 2.23
+  - **Erlang:** 349.90; 243.08 / 106.05; 789.26; 348,160; 3.48
 - **`scale-250k`:**
   - **Metrics:** total wall (ms); spawn / sum (ms); CPU (ms); peak RSS (KiB); KiB/actor
-  - **Alien:** 205.97; 124.05 / 77.87; 611.70; 169,864; 0.68
-  - **Go:** 429.98; 342.18 / 67.86; 987.37; 716,880; 2.87
-  - **Node.js:** 394.76; 327.21 / 68.06; 873.54; 442,152; 1.77
-  - **Erlang:** 962.55; 662.72 / 289.87; 2,135.05; 771,788; 3.09
+  - **Alien:** 203.22; 117.13 / 79.93; 614.25; 154,092; 0.62
+  - **Go:** 413.84; 355.18 / 63.03; 930.67; 716,672; 2.87
+  - **Node.js:** 397.17; 328.45 / 67.93; 850.82; 442,152; 1.77
+  - **Erlang:** 935.00; 651.54 / 280.85; 2,092.58; 774,404; 3.10
 - **`scale-500k`:**
   - **Metrics:** total wall (ms); spawn / sum (ms); CPU (ms); peak RSS (KiB); KiB/actor
-  - **Alien:** 383.64; 223.12 / 160.52; 1,210.84; 313,672; 0.63
-  - **Go:** 836.88; 690.94 / 125.08; 1,948.72; 1,425,040; 2.85
-  - **Node.js:** 816.19; 678.14 / 129.73; 2,046.93; 694,120; 1.39
-  - **Erlang:** 2,017.80; 1,448.78 / 557.16; 4,302.64; 1,463,452; 2.93
+  - **Alien:** 382.74; 222.78 / 162.21; 1,216.11; 282,356; 0.56
+  - **Go:** 883.36; 719.91 / 168.42; 2,185.24; 1,426,144; 2.85
+  - **Node.js:** 827.42; 705.73 / 121.69; 2,051.69; 694,144; 1.39
+  - **Erlang:** 2,007.60; 1,442.81 / 557.06; 4,294.91; 1,458,228; 2.92
 - **HTTP/3 showcase (no matched rival):**
-  - **GET:** 30,881.56 req/s (126.19 / 222.72 µs p50 / p99)
-  - **8 KiB POST echo:** 9,211.39 req/s (415.93 / 721.54 µs p50 / p99)
+  - **GET:** 30,850.18 req/s (126.76 / 212.91 µs p50 / p99)
+  - **8 KiB POST echo:** 8,997.70 req/s (426.15 / 744.66 µs p50 / p99)
 
 </details>
 
 ### Before and after: Alien medians
 
-The [prior scorecard](https://github.com/alienlang/alien/blob/ee37cf0cf8/bench/acr/proto_bench/results.json) uses base revision `a3bc8eee5f`. This run uses `0bfd71769f` on 12 distinct physical cores. These are descriptive comparisons, not causal estimates. Percent changes use unrounded measurements.
+The [prior scorecard](https://github.com/alienlang/alien/blob/ee37cf0cf8/bench/acr/proto_bench/results.json) uses base revision `a3bc8eee5f`. This run uses `2a0a6f86c6` on 12 distinct physical cores. These are descriptive comparisons, not causal estimates. Percent changes use unrounded measurements.
 
 <details>
 <summary>Comparison with the prior scorecard</summary>
 
 - **`https`:**
-  - **req/s:** 237,954.43 to 299,816.92 (+26.00%).
-  - **p99 (µs):** 509.48 to 409.18 (-19.69%).
-  - **Server CPU (ms):** 382.86 to 264.41 (-30.94%).
-  - **Server peak RSS (KiB):** 24,136 to 13,292 (-44.93%).
+  - **req/s:** 237,954.43 to 317,271.57 (+33.33%).
+  - **p99 (µs):** 509.48 to 373.57 (-26.68%).
+  - **Server CPU (ms):** 382.86 to 246.64 (-35.58%).
+  - **Server peak RSS (KiB):** 24,136 to 13,332 (-44.76%).
 - **`https-fresh`:**
-  - **req/s:** 4,032.86 to 3,542.10 (-12.17%).
-  - **p99 (µs):** 1,560.61 to 1,605.79 (+2.89%).
-  - **Server CPU (ms):** 110.14 to 121.66 (+10.46%).
-  - **Server peak RSS (KiB):** 12,776 to 10,916 (-14.56%).
+  - **req/s:** 4,032.86 to 5,788.03 (+43.52%).
+  - **p99 (µs):** 1,560.61 to 1,012.67 (-35.11%).
+  - **Server CPU (ms):** 110.14 to 78.58 (-28.65%).
+  - **Server peak RSS (KiB):** 12,776 to 11,312 (-11.46%).
 - **`https-psk`:**
-  - **req/s:** 5,816.82 to 4,079.44 (-29.87%, Active WIP).
-  - **p99 (µs):** 1,031.83 to 1,541.15 (+49.36%).
-  - **Server CPU (ms):** 75.76 to 99.30 (+31.06%).
-  - **Server peak RSS (KiB):** 13,116 to 13,040 (-0.58%).
+  - **req/s:** 5,816.82 to 8,055.98 (+38.49%).
+  - **p99 (µs):** 1,031.83 to 742.74 (-28.02%).
+  - **Server CPU (ms):** 75.76 to 53.21 (-29.77%).
+  - **Server peak RSS (KiB):** 13,116 to 11,188 (-14.70%).
 - **`grpc-tls`:**
-  - **calls/s:** 113,420.00 to 172,262.14 (+51.88%).
-  - **p99 (µs):** 2,157.60 to 680.64 (-68.45%).
-  - **Server CPU (ms):** 178.70 to 128.06 (-28.34%).
-  - **Server peak RSS (KiB):** 14,604 to 11,028 (-24.49%).
+  - **calls/s:** 113,420.00 to 162,203.14 (+43.01%).
+  - **p99 (µs):** 2,157.60 to 665.75 (-69.14%).
+  - **Server CPU (ms):** 178.70 to 132.22 (-26.01%).
+  - **Server peak RSS (KiB):** 14,604 to 11,184 (-23.42%).
 - **`grpc-h2c`:**
-  - **calls/s:** 162,094.98 to 200,303.87 (+23.57%).
-  - **p99 (µs):** 798.21 to 573.39 (-28.17%).
-  - **Server CPU (ms):** 132.94 to 107.57 (-19.08%).
-  - **Server peak RSS (KiB):** 12,692 to 11,264 (-11.25%).
+  - **calls/s:** 162,094.98 to 186,968.88 (+15.35%).
+  - **p99 (µs):** 798.21 to 699.26 (-12.40%).
+  - **Server CPU (ms):** 132.94 to 107.90 (-18.83%).
+  - **Server peak RSS (KiB):** 12,692 to 11,380 (-10.34%).
 - **`raft`:**
-  - **commits/s:** 83,076.82 to 79,113.35 (-4.77%, Active WIP).
-  - **Commit wall (ms):** 12.33 to 12.94 (+5.01%).
-  - **Election (ms):** 154.82 to 152.39 (-1.57%).
-  - **CPU (ms):** 25.97 to 20.60 (-20.69%).
-  - **Peak RSS (KiB):** 5,748 to 4,780 (-16.84%).
+  - **commits/s:** 83,076.82 to 139,874.03 (+68.37%).
+  - **Commit wall (ms):** 12.33 to 7.32 (-40.61%).
+  - **Election (ms):** 154.82 to 152.32 (-1.61%).
+  - **CPU (ms):** 25.97 to 13.64 (-47.48%).
+  - **Peak RSS (KiB):** 5,748 to 4,848 (-15.66%).
 - **`scale-100k`:**
-  - **Total wall (ms):** 147.23 to 88.70 (-39.75%).
-  - **Spawn to ready (ms):** 96.22 to 58.49 (-39.21%).
-  - **Release to sum (ms):** 45.34 to 30.44 (-32.86%).
-  - **CPU (ms):** 434.06 to 235.41 (-45.77%).
-  - **Peak KiB/actor:** 0.73 to 0.71 (-1.84%).
+  - **Total wall (ms):** 147.23 to 89.88 (-38.95%).
+  - **Spawn to ready (ms):** 96.22 to 66.23 (-31.17%).
+  - **Release to sum (ms):** 45.34 to 27.41 (-39.54%).
+  - **CPU (ms):** 434.06 to 230.85 (-46.82%).
+  - **Peak KiB/actor:** 0.73 to 0.65 (-10.72%).
 - **`scale-250k`:**
-  - **Total wall (ms):** 325.52 to 205.97 (-36.73%).
-  - **Spawn to ready (ms):** 206.38 to 124.05 (-39.89%).
-  - **Release to sum (ms):** 116.61 to 77.87 (-33.23%).
-  - **CPU (ms):** 1,097.00 to 611.70 (-44.24%).
-  - **Peak KiB/actor:** 0.67 to 0.68 (+0.91%).
+  - **Total wall (ms):** 325.52 to 203.22 (-37.57%).
+  - **Spawn to ready (ms):** 206.38 to 117.13 (-43.25%).
+  - **Release to sum (ms):** 116.61 to 79.93 (-31.45%).
+  - **CPU (ms):** 1,097.00 to 614.25 (-44.01%).
+  - **Peak KiB/actor:** 0.67 to 0.62 (-8.46%).
 - **`scale-500k`:**
-  - **Total wall (ms):** 663.38 to 383.64 (-42.17%).
-  - **Spawn to ready (ms):** 418.90 to 223.12 (-46.74%).
-  - **Release to sum (ms):** 242.34 to 160.52 (-33.76%).
-  - **CPU (ms):** 2,326.67 to 1,210.84 (-47.96%).
-  - **Peak KiB/actor:** 0.63 to 0.63 (+0.18%).
+  - **Total wall (ms):** 663.38 to 382.74 (-42.30%).
+  - **Spawn to ready (ms):** 418.90 to 222.78 (-46.82%).
+  - **Release to sum (ms):** 242.34 to 162.21 (-33.06%).
+  - **CPU (ms):** 2,326.67 to 1,216.11 (-47.73%).
+  - **Peak KiB/actor:** 0.63 to 0.56 (-9.82%).
 - **`quic`:**
-  - **HTTP/3 GET req/s:** 21,453.84 to 30,881.56 (+43.94%).
-  - **HTTP/3 8 KiB echo req/s:** 7,493.88 to 9,211.39 (+22.92%).
-  - **SentTree construction + ACK depth 128 (ms):** 0.13 to 0.11 (-14.52%).
-  - **SentTree construction + ACK depth 512 (ms):** 0.17 to 0.16 (-3.67%).
-  - **SentTree construction + ACK depth 2,048 (ms):** 1.00 to 0.85 (-15.15%).
-  - **SentTree construction + ACK depth 8,192 (ms):** 7.96 to 4.27 (-46.39%).
+  - **HTTP/3 GET req/s:** 21,453.84 to 30,850.18 (+43.80%).
+  - **HTTP/3 8 KiB echo req/s:** 7,493.88 to 8,997.70 (+20.07%).
+  - **SentTree construction + ACK depth 128 (ms):** 0.13 to 0.10 (-20.49%).
+  - **SentTree construction + ACK depth 512 (ms):** 0.17 to 0.16 (-2.63%).
+  - **SentTree construction + ACK depth 2,048 (ms):** 1.00 to 0.85 (-15.00%).
+  - **SentTree construction + ACK depth 8,192 (ms):** 7.96 to 4.37 (-45.13%).
 
 </details>

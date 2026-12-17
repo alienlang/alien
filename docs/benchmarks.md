@@ -91,57 +91,57 @@ Steady-state runtime across all 7 languages on the Mini-Alien workloads. The tab
 </p>
 
 <!-- BENCH:STEADY_SUMMARY:START -->
-- **Compiled rivals (4.46M-node corpus):** Alien `-O2` beats `rustc -O` by **2.1x–3.7x** (**46.7 ms** vs 172.1 ms on `parallel-batch`) and `gcc -O2` by **1.1x–1.7x**; wins **2/3** workloads vs Go (up to **2.5x**).
-- **Managed & dynamic rivals:** Beats Node.js by **1.7x–9.4x**, Erlang/BEAM by **6.8x–16.3x**, and Python by **19.5x–67.3x** across steady-state workloads.
-- **Cold compile speed:** Compiles **4.6x–37.9x faster** than C `-O2` / Rust `-O` and **4.9x–13.1x faster** than Erlang `erlc`.
+- **Compiled rivals (4.50M-node corpus):** Alien `-O2` beats `rustc -O` by **2.2x–3.5x** (**45.6 ms** vs 161.9 ms on `parallel-batch`) and `gcc -O2` by **1.1x–1.7x**; wins **2/3** workloads vs Go (up to **2.5x**).
+- **Managed & dynamic rivals:** Beats Node.js by **1.7x–9.2x**, Erlang/BEAM by **6.5x–16.7x**, and Python by **19.9x–68.6x** across steady-state workloads.
+- **Cold compile speed:** Compiles **4.2x–35.3x faster** than C `-O2` / Rust `-O` and **4.8x–12.9x faster** than Erlang `erlc`.
 <!-- BENCH:STEADY_SUMMARY:END -->
 
 <details>
 <summary>Full 7-language steady-state runtime table</summary>
 
 <!-- BENCH:STEADY_TABLE:START -->
-- **`parse-audit` (`4,460,571` nodes):**
-  - **Alien `-O2`:** **320.76 ms**
-  - **Alien `-O1`:** 586.86 ms
-  - **C `-O2`:** 350.99 ms
-  - **Go (`go1.27.3`):** 314.39 ms
-  - **Rust `-O`:** 706.07 ms
-  - **Node.js (v24):** 547.80 ms
-  - **Erlang (BEAM OTP 26):** 2,186.51 ms
-  - **Python (CPython 3.9):** 6,257.09 ms
-  - **C `-O0` / Rust `-O0`:** 793.1 / 2,975.0 ms
+- **`parse-audit` (`4,496,278` nodes):**
+  - **Alien `-O2`:** **326.93 ms**
+  - **Alien `-O1`:** 581.98 ms
+  - **C `-O2`:** 343.48 ms
+  - **Go (`go1.27.3`):** 318.97 ms
+  - **Rust `-O`:** 725.21 ms
+  - **Node.js (v24):** 547.92 ms
+  - **Erlang (BEAM OTP 26):** 2,140.41 ms
+  - **Python (CPython 3.9):** 6,490.88 ms
+  - **C `-O0` / Rust `-O0`:** 793.6 / 2,958.9 ms
 - **`eval-symbolic` (`50k` TCO + HAMT):**
-  - **Alien `-O2`:** **10.90 ms**
-  - **Alien `-O1`:** 11.94 ms
-  - **C `-O2`:** 16.78 ms
-  - **Go (`go1.27.3`):** 27.27 ms
-  - **Rust `-O`:** 23.30 ms
-  - **Node.js (v24):** 102.45 ms
-  - **Erlang (BEAM OTP 26):** 177.71 ms
-  - **Python (CPython 3.9):** 734.11 ms
-  - **C `-O0` / Rust `-O0`:** 29.2 / 85.4 ms
+  - **Alien `-O2`:** **10.44 ms**
+  - **Alien `-O1`:** 11.36 ms
+  - **C `-O2`:** 17.08 ms
+  - **Go (`go1.27.3`):** 26.51 ms
+  - **Rust `-O`:** 23.14 ms
+  - **Node.js (v24):** 95.78 ms
+  - **Erlang (BEAM OTP 26):** 174.47 ms
+  - **Python (CPython 3.9):** 716.20 ms
+  - **C `-O0` / Rust `-O0`:** 28.2 / 85.3 ms
 - **`parallel-batch` (`72` files, `6,126,716` nodes, 4c):**
-  - **Alien `-O2`:** **46.70 ms**
-  - **Alien `-O1`:** 59.28 ms
-  - **C `-O2`:** 80.35 ms
-  - **Go (`go1.27.3`):** 92.61 ms
-  - **Rust `-O`:** 172.08 ms
-  - **Node.js (v24):** 258.94 ms
-  - **Erlang (BEAM OTP 26):** 482.98 ms
-  - **Python (CPython 3.9):** 1,464.11 ms
-  - **C `-O0` / Rust `-O0`:** 228.2 / 597.8 ms
+  - **Alien `-O2`:** **45.64 ms**
+  - **Alien `-O1`:** 59.55 ms
+  - **C `-O2`:** 77.11 ms
+  - **Go (`go1.27.3`):** 91.03 ms
+  - **Rust `-O`:** 161.88 ms
+  - **Node.js (v24):** 262.58 ms
+  - **Erlang (BEAM OTP 26):** 484.11 ms
+  - **Python (CPython 3.9):** 1,448.81 ms
+  - **C `-O0` / Rust `-O0`:** 226.3 / 582.4 ms
 - **`live-codegen` (`20` fns x `50k`)<sup>1</sup>:**
-  - **Alien `-O1`:** **47.09 ms** *(1-shot 60.91)*
-  - **C `-O2`:** 726.53 ms
-  - **Go (`go1.27.3`):** 7,048.53 ms
-  - **Rust `-O`:** 3,390.83 ms
-  - **Node.js (v24):** 50.42 ms
-  - **Erlang (BEAM OTP 26):** 309.36 ms
-  - **Python (CPython 3.9):** 161.84 ms
-  - **C `-O0` / Rust `-O0`:** 722.9 / 3,402.6 ms
+  - **Alien `-O1`:** **44.49 ms** *(1-shot 60.53)*
+  - **C `-O2`:** 729.31 ms
+  - **Go (`go1.27.3`):** 7,095.38 ms
+  - **Rust `-O`:** 3,431.59 ms
+  - **Node.js (v24):** 48.23 ms
+  - **Erlang (BEAM OTP 26):** 306.89 ms
+  - **Python (CPython 3.9):** 161.02 ms
+  - **C `-O0` / Rust `-O0`:** 728.3 / 3,539.0 ms
 
 Verified bit-for-bit identical stdout across all 10 execution arms (7 languages):
-- `parse-audit`: `AUDIT defuns=31978 forms=32081 nodes=4460571 issues=83222`
+- `parse-audit`: `AUDIT defuns=32267 forms=32370 nodes=4496278 issues=85088`
 - `eval-symbolic`: `EVAL (420999161 1700250 (1500 31497000) 156500)`
 - `parallel-batch`: `PAR files=72 defuns=47828 forms=48888 nodes=6126716`
 - `live-codegen`: `CODEGEN n=20 checksum=13525010`
@@ -306,11 +306,11 @@ Verified bit-for-bit identical checksums across all 6 languages (`W=4` workers, 
 
 The separate [protocol and scale scorecard](../bench/acr/proto_bench/README.md) records **155 checksum-verified samples** across ten workloads. The HTTP/3 showcase is Alien-only and has no rank.
 
-- **HTTPS keep-alive:** **299,816.92 req/s** (**1.71x** Go), **13,292 KiB** peak RSS (**-17.5%** lower than Go `16,116 KiB`).
-- **gRPC (TLS / h2c):** **172,262.14 calls/s** (**1.88x** Go) / **200,303.87 calls/s** (**2.14x** Go).
-- **Resumed TLS 1.3 / Raft (Active WIP):** **4,079.44 req/s** (vs Go `4,994.86`, beating Go RSS) and **79,113.35 commits/s** at `4,780 KiB` RSS (vs Go `97,515.95` / Erlang `86,875.20`).
-- **500,000 live actors:** **383.64 ms** total wall time (**2.13x** faster than Node.js, **2.18x** Go).
-- **500,000 live actors, peak memory:** **0.63 KiB/actor** (**2.21x** less than Node.js, **4.54x** Go).
+- **HTTPS keep-alive:** **317,271.57 req/s** (**1.65x** Go), **13,332 KiB** peak RSS (**-17.3%** lower than Go `16,116 KiB`).
+- **gRPC (TLS / h2c):** **162,203.14 calls/s** (**1.95x** Go) / **186,968.88 calls/s** (**2.13x** Go).
+- **Resumed TLS 1.3 / Raft (#1 clean sweep):** **8,055.98 req/s** (**1.58x** Go `5,085.47`, **11,188** vs `14,500 KiB` RSS) and **139,874.03 commits/s** (**1.49x** Go `94,048.57`, **1.57x** Erlang `88,857.46`) at `4,848 KiB` RSS.
+- **500,000 live actors:** **382.74 ms** total wall time (**2.16x** faster than Node.js, **2.31x** Go).
+- **500,000 live actors, peak memory:** **0.56 KiB/actor** (**2.46x** less than Node.js, **5.05x** Go).
 
 ---
 
@@ -1297,7 +1297,7 @@ Generated by [`bench/gen_stdlib_verif_charts.aln`](../bench/gen_stdlib_verif_cha
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/lang-verif-lean-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/lang-verif-lean-light.svg"><img src="assets/bench/lang-verif-lean-light.svg" alt="Lean 4 Proof Effort: Alien vs. C11 Machine Model" width="390"></picture>
 </p>
 
-- **Language baselines (equal-suite geomean · median):** **1.39x** (`1.32x` med) faster than the fastest native rival per workload (`min(C, Rust, Go)`, `139` suites / `485` workloads), **1.50x** C `-O3` (`139` suites), **1.56x** Rust `-O` (`124` suites), **2.39x** Go (`138` suites), **4.97x** Node V8 (`137` suites), and **23.3x** Python / NumPy / SciPy (`142` suites).
+- **Language baselines (equal-suite geomean · median):** **1.39x** (`1.32x` med) faster than the fastest native rival per workload (`min(C, Rust, Go)`, `139` suites / `485` workloads), **1.50x** C `-O3` (`139` suites), **1.56x** Rust `-O` (`124` suites), **2.40x** Go (`138` suites), **4.98x** Node V8 (`137` suites), and **23.3x** Python / NumPy / SciPy (`142` suites).
 - **Production library baselines:** **1.54x** **OpenSSL `3.5.9`** (`27` crypto & TLS 1.3 workloads), **1.43x** fastest of **`libjpeg-turbo 3.1` / `libpng 1.6` / `libwebp 1.6` / `Wuffs`** (`23` rows), **1.73x** **`JUCE 8.0.6`** (`4` M4 Pro audio DSP graphs), and **2.35x** C **`libicu`** (`6` Unicode 16.0 ops).
 
 #### Built-in Cryptography (`crypto`, PQC & Classical vs OpenSSL 3.5.9 & Go 1.27.3)
@@ -1592,7 +1592,7 @@ Pure S-expressions, 1-token polymorphic defaults, GC (eliminating ownership/life
 
 ### 7.2 Code & Compiled Binary Footprint
 
-Alien compiles to compact, standalone static zero-libc native ELF64 executables (`303.0-315.8 KB`): `18.6x` smaller than Go (`5.65 MB`) and `35.6x` smaller than Rust (`10.78 MB`), behind only dynamically linked C (`65.7 KB`).
+Alien compiles to compact, standalone static zero-libc native ELF64 executables (`302.9-315.6 KB`): `18.7x` smaller than Go (`5.65 MB`) and `35.6x` smaller than Rust (`10.78 MB`), behind only dynamically linked C (`65.7 KB`).
 
 Erlang's `38 KB` `.beam` artifact is bytecode requiring the full BEAM VM rather than a standalone native binary.
 
@@ -1606,64 +1606,64 @@ Erlang's `38 KB` `.beam` artifact is bytecode requiring the full BEAM VM rather 
 
 <!-- BENCH:CODE_TABLE:START -->
 - **Alien (`-O1`):**
-  - **Compile (med):** **72.04 ms**
-  - **Compile (min):** 70.91 ms
-  - **Binary / Bytecode:** **303.0 KB**
+  - **Compile (med):** **74.36 ms**
+  - **Compile (min):** 72.55 ms
+  - **Binary / Bytecode:** **302.9 KB**
   - **Deps / Runtime:** **static (0 libc)**
   - **Source LOC:** **1,334**
   - **Source Bytes:** **52.7 KB**
   - **Est. LLM Tokens:** **~13,184**
 - **Alien (`-O2`):**
-  - **Compile (med):** **192.00 ms**
-  - **Compile (min):** 191.56 ms
-  - **Binary / Bytecode:** **315.8 KB**
+  - **Compile (med):** **200.16 ms**
+  - **Compile (min):** 194.06 ms
+  - **Binary / Bytecode:** **315.6 KB**
   - **Deps / Runtime:** **static (0 libc)**
   - **Source LOC:** **1,334**
   - **Source Bytes:** **52.7 KB**
   - **Est. LLM Tokens:** **~13,184**
 - **Go (`go1.27.3`):**
-  - **Compile (med):** 67.09 ms
-  - **Compile (min):** 64.34 ms
+  - **Compile (med):** 65.98 ms
+  - **Compile (min):** 61.95 ms
   - **Binary / Bytecode:** 5.65 MB
   - **Deps / Runtime:** dynamic (1 libs)
   - **Source LOC:** 3,182
   - **Source Bytes:** 76.1 KB
   - **Est. LLM Tokens:** ~19,025
 - **Erlang (`erlc`, BEAM OTP 26):**
-  - **Compile (med):** 941.27 ms
-  - **Compile (min):** 929.30 ms
+  - **Compile (med):** 959.18 ms
+  - **Compile (min):** 954.26 ms
   - **Binary / Bytecode:** 38.0 KB (.beam)
   - **Deps / Runtime:** BEAM OTP 26 (VM required)
   - **Source LOC:** 1,642
   - **Source Bytes:** 65.3 KB
   - **Est. LLM Tokens:** ~16,336
 - **C11 (`gcc -O0`):**
-  - **Compile (med):** 182.31 ms
-  - **Compile (min):** 180.92 ms
+  - **Compile (med):** 177.18 ms
+  - **Compile (min):** 176.46 ms
   - **Binary / Bytecode:** 71.9 KB
   - **Deps / Runtime:** dynamic (1 libs)
   - **Source LOC:** 2,839
   - **Source Bytes:** 94.2 KB
   - **Est. LLM Tokens:** ~23,562
 - **C11 (`gcc -O2`):**
-  - **Compile (med):** 885.63 ms
-  - **Compile (min):** 866.73 ms
+  - **Compile (med):** 849.60 ms
+  - **Compile (min):** 835.87 ms
   - **Binary / Bytecode:** 65.7 KB
   - **Deps / Runtime:** dynamic (1 libs)
   - **Source LOC:** 2,839
   - **Source Bytes:** 94.2 KB
   - **Est. LLM Tokens:** ~23,562
 - **Rust (`rustc -O0`):**
-  - **Compile (med):** 634.20 ms
-  - **Compile (min):** 602.35 ms
+  - **Compile (med):** 587.54 ms
+  - **Compile (min):** 582.41 ms
   - **Binary / Bytecode:** 11.22 MB
   - **Deps / Runtime:** dynamic (2 libs)
   - **Source LOC:** 2,458
   - **Source Bytes:** 90.3 KB
   - **Est. LLM Tokens:** ~22,587
 - **Rust (`rustc -O`):**
-  - **Compile (med):** 2,732.29 ms
-  - **Compile (min):** 2,606.60 ms
+  - **Compile (med):** 2,624.18 ms
+  - **Compile (min):** 2,566.99 ms
   - **Binary / Bytecode:** 10.78 MB
   - **Deps / Runtime:** dynamic (2 libs)
   - **Source LOC:** 2,458
