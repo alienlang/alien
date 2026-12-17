@@ -310,26 +310,42 @@
            (a3 (collect-live-let-rhss binds flags a2)))
       (cons a3 flags)))
 
-  ;; Single-accumulator O(N) liveness for sequential let* into outer acc; returns (updated-acc . forward-flags).
-  (def- letstar-liveness-into ((binds (list any)) (body (list any))
-                               (acc (map str bool))) -> (pair (map str bool) (list bool))
+  ;; Tail-recursive pass 1 of letstar-liveness-into: saves (lhs rhs had) onto rev-saved while deleting lhs from acc.
+  (def- letstar-save-loop ((binds (list any)) (acc (map str bool))
+                           (rev-saved (list any))) -> (pair (map str bool) (list any))
     (if (null binds)
-      (cons (collect-live-vars-seq body acc) nil)
+      (cons acc rev-saved)
       (let* ((b (car binds))
              (lhs (if (pairp b) (bind-name (car b)) "_"))
              (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil))
              (had (and (not (equal lhs "_")) (has acc lhs)))
-             (a0 (if (equal lhs "_") acc (del acc lhs)))
-             (r (letstar-liveness-into (cdr binds) body a0))
-             (a1 (car r))
-             (is-live (and (not (equal lhs "_")) (has a1 lhs)))
-             (a2
+             (a0 (if (equal lhs "_") acc (del acc lhs))))
+        (letstar-save-loop (cdr binds) a0 (cons (list lhs rhs had) rev-saved)))))
+
+  ;; Tail-recursive pass 2 of letstar-liveness-into: unwinds rev-saved backward, restoring acc and walking live RHSs.
+  (def- letstar-unwind-loop ((rev-saved (list any)) (acc (map str bool))
+                             (flags (list bool))) -> (pair (map str bool) (list bool))
+    (if (null rev-saved)
+      (cons acc flags)
+      (let* ((entry (car rev-saved))
+             (lhs (nth 0 entry))
+             (rhs (nth 1 entry))
+             (had (nth 2 entry))
+             (is-live (and (not (equal lhs "_")) (has acc lhs)))
+             (a1
                (cond
-                 ((equal lhs "_") a1)
-                 (had (put a1 lhs t))
-                 (t (del a1 lhs))))
-             (a3 (if is-live (collect-live-vars-expr rhs a2) a2)))
-        (cons a3 (cons is-live (cdr r))))))
+                 ((equal lhs "_") acc)
+                 (had (put acc lhs t))
+                 (t (del acc lhs))))
+             (a2 (if is-live (collect-live-vars-expr rhs a1) a1)))
+        (letstar-unwind-loop (cdr rev-saved) a2 (cons is-live flags)))))
+
+  ;; Tail-recursive single-accumulator O(N) liveness for sequential let* into outer acc (O(1) stack in |binds|).
+  (def- letstar-liveness-into ((binds (list any)) (body (list any))
+                               (acc (map str bool))) -> (pair (map str bool) (list bool))
+    (let* ((saved (letstar-save-loop binds acc nil))
+           (a1 (collect-live-vars-seq body (car saved))))
+      (letstar-unwind-loop (cdr saved) a1 nil)))
 
   ;; Computes (outer-live-map . forward-binding-liveness-flags) in single-accumulator O(N) for a let or let* form.
   (def binds-liveness ((binds (list any)) (body (list any)) (is-star bool)) -> (pair (map str bool) (list bool))
@@ -1109,11 +1125,51 @@
   (def exact-guard-branch? ((e any) (pat any)) -> bool
     (exact-guard-unshadowed? e pat nil 'none))
 
+  ;; Universal post-provenance guard dominance: every reachable branch must return Err or pass the exact pat -> Err guard.
+  (def- exact-guard-dom? ((e any) (pat any) (prot (list str)) (req-err sym)) -> bool
+    (cond
+      ((err-expr? e) t)
+      ((not (pairp e)) nil)
+      (t (let ((hd (car e)) (tl (cdr e)))
+           (cond
+             ((and (stringp hd) (equal hd "if") (fx>= (len tl) 3))
+              (let ((test (nth 0 tl)) (t-br (nth 1 tl)) (e-br (nth 2 tl)))
+                (cond
+                  ((and (eq req-err 'neg-then) (equal test (list "not" pat)) (err-expr? t-br) (not (err-expr? e-br))) t)
+                  ((and (eq req-err 'then) (equal test pat) (err-expr? t-br) (not (err-expr? e-br))) t)
+                  (t (let* ((ct (const-truth test))
+                            (w1 (and (not (eq ct 'false)) (exact-guard-dom? t-br pat prot req-err)))
+                            (w2 (and (not (eq ct 'true)) (exact-guard-dom? e-br pat prot req-err)))
+                            (ok1 (or (eq ct 'false) (err-expr? t-br) w1))
+                            (ok2 (or (eq ct 'true) (err-expr? e-br) w2)))
+                       (and ok1 ok2 (or w1 w2)))))))
+             ((and (stringp hd) (equal hd "cond")) (exact-guard-dom-cond? tl pat prot req-err nil))
+             ((and (stringp hd) (or (equal hd "let") (equal hd "let*")))
+              (and (not (binds-shadow-prot? (car tl) prot)) (exact-guard-dom? (last-elem (cdr tl)) pat prot req-err)))
+             ((and (stringp hd) (equal hd "progn")) (if (null tl) nil (exact-guard-dom? (last-elem tl) pat prot req-err)))
+             (t nil))))))
+
+  ;; Universal cond helper for exact-guard-dom?.
+  (def- exact-guard-dom-cond? ((clauses (list any)) (pat any) (prot (list str)) (req-err sym) (seen bool)) -> bool
+    (if (null clauses)
+      seen
+      (let* ((cl (car clauses)) (test (if (pairp cl) (car cl) nil))
+             (body (if (pairp cl) (cdr cl) nil)) (last-b (last-elem body)) (ct (const-truth test)))
+        (cond
+          ((eq ct 'false) (exact-guard-dom-cond? (cdr clauses) pat prot req-err seen))
+          ((and (eq req-err 'neg-then) (equal test (list "not" pat)) (err-expr? last-b)) t)
+          ((and (eq req-err 'then) (equal test pat) (err-expr? last-b)) t)
+          ((eq ct 'true) (let ((w (exact-guard-dom? last-b pat prot req-err))) (and (or (err-expr? last-b) w) (or seen w))))
+          (t (let ((w (exact-guard-dom? last-b pat prot req-err)))
+               (and (or (err-expr? last-b) w) (exact-guard-dom-cond? (cdr clauses) pat prot req-err (or seen w)))))))))
+
   ;; True iff exact predicate guard pat holds (with req-err polarity) after every (var rhs) in prov is bound verbatim
   ;; in enclosing let* without shadowing any variable in prot (verified prov vars are added to prot).
   (def exact-guard-prov? ((e any) (pat any) (prot (list str)) (prov (list any)) (req-err sym)) -> bool
     (cond
-      ((null prov) (exact-guard-unshadowed? e pat prot req-err))
+      ((null prov)
+       (and (exact-guard-unshadowed? e pat prot req-err)
+            (or (eq req-err 'none) (exact-guard-dom? e pat prot req-err))))
       ((not (pairp e)) nil)
       (t (let ((hd (car e)) (tl (cdr e)))
            (cond

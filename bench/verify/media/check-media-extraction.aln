@@ -2,7 +2,7 @@
 ;;; bench/verify/media/check-media-extraction.aln -- Verify MediaExtracted.lean extraction freshness,
 ;;; MediaProofs.lean static/contract/import audit (reusing run_verify.aln's single manifest), structural
 ;;; S-expression caller drift checks (Addendum Section 8, not a formal proof of caller semantics), and
-;;; automated 94-case negative self-tests (--self-test).
+;;; automated 97-case negative self-tests (--self-test).
 (import sh :as sh)
 (import str :as s)
 
@@ -631,13 +631,18 @@
 (def- vp8-prefix-lf-list? ((xs (list any))) -> bool
   (cond ((null xs) nil) ((vp8-prefix-lf-ok? (car xs)) t) (t (vp8-prefix-lf-list? (cdr xs)))))
 
-;; True iff arm is an exhaustive ((res/Err <var>) (res/Err <var>)) forwarding arm (rejects literal patterns and drops).
+;; True iff s is a valid Alien pattern variable binder (starts with ASCII letter, not nil/t/_ or literal).
+(def- ident-var? ((s any)) -> bool
+  (and (stringp s) (fx> (len s) 0) (not (equal s "nil")) (not (equal s "t")) (not (equal s "_"))
+       (let ((b (byte s 0)))
+         (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90))))))
+
+;; True iff arm is an exhaustive ((res/Err <var>) (res/Err <var>)) forwarding arm (rejects literals, nil/t/nums, drops).
 (def- err-arm-forwards? ((arm any)) -> bool
   (and (pairp arm) (pairp (car arm)) (fx= (len (car arm)) 2)
        (equal (car (car arm)) "res/Err")
        (let ((ev (nth 1 (car arm))))
-         (and (stringp ev) (fx> (len ev) 0) (not (string-eq-at ev 0 "\"")) (not (equal ev "_"))
-              (equal (ast/last-elem (cdr arm)) (list "res/Err" ev))))))
+         (and (ident-var? ev) (equal (ast/last-elem (cdr arm)) (list "res/Err" ev))))))
 
 ;; True iff match expression is an exact 2-arm (match vname ((res/Err e) (res/Err e)) ((res/Ok x) ...)).
 (def- match-propagates-err? ((e any) (vname str)) -> bool
@@ -674,16 +679,20 @@
          (parse-sof-core-prog-guard-ok? (ast/def-body-expr e) prog-pat prot))
         ((and (stringp hd) (equal hd "progn")) (parse-sof-core-prog-seq? tl prog-pat prot))
         ((and (stringp hd) (equal hd "if") (fx>= (len tl) 3))
-         (let ((ct (ast/const-truth (nth 0 tl))))
-           (or (and (not (eq ct 'false)) (parse-sof-core-prog-guard-ok? (nth 1 tl) prog-pat prot))
-               (and (not (eq ct 'true)) (parse-sof-core-prog-guard-ok? (nth 2 tl) prog-pat prot)))))
-        ((and (stringp hd) (equal hd "cond")) (parse-sof-core-prog-cond? tl prog-pat prot))
+         (let* ((ct (ast/const-truth (nth 0 tl)))
+                (b1 (nth 1 tl)) (b2 (nth 2 tl))
+                (w1 (and (not (eq ct 'false)) (parse-sof-core-prog-guard-ok? b1 prog-pat prot)))
+                (w2 (and (not (eq ct 'true)) (parse-sof-core-prog-guard-ok? b2 prog-pat prot)))
+                (ok1 (or (eq ct 'false) (ast/err-expr? b1) w1))
+                (ok2 (or (eq ct 'true) (ast/err-expr? b2) w2)))
+           (and ok1 ok2 (or w1 w2))))
+        ((and (stringp hd) (equal hd "cond")) (parse-sof-core-prog-cond? tl prog-pat prot nil))
         ((and (stringp hd) (equal hd "let"))
          (and (not (ast/binds-shadow-prot? (car tl) prot)) (parse-sof-core-prog-seq? (cdr tl) prog-pat prot)))
         ((and (stringp hd) (equal hd "let*"))
          (parse-sof-core-prog-binds? (car tl) (cdr tl) prog-pat prot))
         ((and (stringp hd) (equal hd "match") (pairp tl))
-         (parse-sof-core-prog-match? (cdr tl) prog-pat prot))
+         (parse-sof-core-prog-match? (cdr tl) prog-pat prot nil))
         (t nil)))))
 
 ;; Sequence helper for parse-sof-core-prog-guard-ok?.
@@ -708,26 +717,31 @@
         ((ast/str-in-list? vname prot) nil)
         (t (parse-sof-core-prog-binds? (cdr binds) body prog-pat prot))))))
 
-;; Cond helper for parse-sof-core-prog-guard-ok?.
-(def- parse-sof-core-prog-cond? ((clauses (list any)) (prog-pat any) (prot (list str))) -> bool
+;; Universal cond helper for parse-sof-core-prog-guard-ok?: every reachable clause must return Err or pass the guard.
+(def- parse-sof-core-prog-cond? ((clauses (list any)) (prog-pat any) (prot (list str)) (seen bool)) -> bool
   (if (null clauses)
-    nil
+    seen
     (let* ((c0 (car clauses)) (test (if (pairp c0) (car c0) nil))
-           (br0 (if (and (pairp c0) (pairp (cdr c0))) (cdr c0) nil)) (ct (ast/const-truth test)))
+           (br0 (if (and (pairp c0) (pairp (cdr c0))) (cdr c0) nil))
+           (last0 (ast/last-elem br0)) (ct (ast/const-truth test)))
       (cond
-        ((eq ct 'false) (parse-sof-core-prog-cond? (cdr clauses) prog-pat prot))
-        ((eq ct 'true) (parse-sof-core-prog-seq? br0 prog-pat prot))
-        (t (or (parse-sof-core-prog-seq? br0 prog-pat prot)
-               (parse-sof-core-prog-cond? (cdr clauses) prog-pat prot)))))))
+        ((eq ct 'false) (parse-sof-core-prog-cond? (cdr clauses) prog-pat prot seen))
+        ((eq ct 'true)
+         (let ((w (parse-sof-core-prog-seq? br0 prog-pat prot)))
+           (and (or (ast/err-expr? last0) w) (or seen w))))
+        (t (let ((w (parse-sof-core-prog-seq? br0 prog-pat prot)))
+             (and (or (ast/err-expr? last0) w)
+                  (parse-sof-core-prog-cond? (cdr clauses) prog-pat prot (or seen w)))))))))
 
-;; Match helper for parse-sof-core-prog-guard-ok?.
-(def- parse-sof-core-prog-match? ((arms (list any)) (prog-pat any) (prot (list str))) -> bool
+;; Universal match helper for parse-sof-core-prog-guard-ok?: every arm must return Err or pass the guard.
+(def- parse-sof-core-prog-match? ((arms (list any)) (prog-pat any) (prot (list str)) (seen bool)) -> bool
   (if (null arms)
-    nil
-    (let* ((arm (car arms)) (p0 (if (pairp arm) (car arm) nil)) (b0 (if (pairp arm) (cdr arm) nil)))
-      (if (and (not (ast/pat-shadows-prot? p0 prot)) (parse-sof-core-prog-seq? b0 prog-pat prot))
-        t
-        (parse-sof-core-prog-match? (cdr arms) prog-pat prot)))))
+    seen
+    (let* ((arm (car arms)) (p0 (if (pairp arm) (car arm) nil))
+           (b0 (if (pairp arm) (cdr arm) nil)) (last0 (ast/last-elem b0))
+           (w (and (not (ast/pat-shadows-prot? p0 prot)) (parse-sof-core-prog-seq? b0 prog-pat prot))))
+      (and (or (ast/err-expr? last0) w)
+           (parse-sof-core-prog-match? (cdr arms) prog-pat prot (or seen w))))))
 
 ;; Verifies Wave 13 P20..P21 production call sites via S-expression AST dominance & exact-argument checks.
 (def- check-w13-caller-links ((jp-src str) (jt-src str) (mt-src str) (vp8-src str)) -> (list str)
@@ -1198,7 +1212,31 @@
                  (cons (ast/str-in-list? "bmp_decode:layout:pixel-span-ok" miss92) " 92: BMP layout outer early uncompressed Ok branch was accepted")
                  (cons par320-ok " 93: 320-deep nested parallel let distinct-FV liveness check failed")
                  (cons (ast/str-in-list? "gif_decode:read-header:screen-dims-ok" miss94) " 94: GIF read-header outer early Ok branch was accepted")))))
-    (if (fx= rc 0) (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=94") 0) rc)))
+    (if (fx= rc 0) (run-self-test-r1-final gl gd br bd jp jt mt vp8) rc)))
+
+;; Runs final R1 seal negative self-tests (cases 95..97): JPEG outer cond early Ok, non-ident Err binders (5/nil/t),
+;; and GIF post-w/h early Ok before screen-dims guard.
+(def- run-self-test-r1-final ((gl str) (gd str) (br str) (bd str) (jp str) (jt str) (mt str) (vp8 str)) -> i64 !io
+  (let* (;; 95) JPEG parse-sof-core early Ok clause inserted in enclosing cond before g-res
+         (jp95 (replace-once jp "((not (fx= (fx- end off) (fx+ 6 (fx* 3 nf)))) (res/Err \"jpeg: invalid SOF segment length\"))"
+                             "((not (fx= (fx- end off) (fx+ 6 (fx* 3 nf)))) (res/Err \"jpeg: invalid SOF segment length\"))\n             ((and (not use-lim) prog (fx= mwb 0)) (res/Ok st))"))
+         (miss95 (check-w13-caller-links jp95 jt mt vp8))
+         ;; 96) err-arm-forwards? rejects non-ident literal binders 5, nil, t
+         (lit-rej (and (not (err-arm-forwards? (list (list "res/Err" "5") (list "res/Err" "5"))))
+                       (not (err-arm-forwards? (list (list "res/Err" "nil") (list "res/Err" "nil"))))
+                       (not (err-arm-forwards? (list (list "res/Err" "t") (list "res/Err" "t"))))
+                       (err-arm-forwards? (list (list "res/Err" "e") (list "res/Err" "e")))))
+         ;; 97) GIF read-header early Ok inserted after w/h are bound but before screen-dims guard
+         (gd97 (replace-once gd "(if (not (gg/gif-screen-dims-ok? w h (c/codeclimits-max-width lim) (c/codeclimits-max-height lim)\n                                           (c/codeclimits-max-pixels lim) (c/codeclimits-max-bytes lim)))"
+                             "(if (fx= n 99) (res/Ok (make-header s n 1 1 0 (i64-vec-make 0 0) (u8-vec-make 0 0) 0 -1 13 0 lim))\n            (if (not (gg/gif-screen-dims-ok? w h (c/codeclimits-max-width lim) (c/codeclimits-max-height lim) (c/codeclimits-max-pixels lim) (c/codeclimits-max-bytes lim)))"))
+         (gd97b (replace-once gd97 "bg-idx first (compute-fold-budget n lim) lim))))))))))" "bg-idx first (compute-fold-budget n lim) lim)))))))))))"))
+         (miss97 (check-gif-bmp-caller-links gl gd97b br bd))
+         (rc (first-fail
+               (list
+                 (cons (ast/str-in-list? "jpeg:parse-sof-region-scaled:prog-work-ok" miss95) " 95: JPEG parse-sof-core outer cond early Ok was accepted")
+                 (cons lit-rej " 96: err-arm-forwards? accepted non-ident literal binder (5/nil/t)")
+                 (cons (ast/str-in-list? "gif_decode:read-header:screen-dims-ok" miss97) " 97: GIF read-header post-w/h early Ok before dims guard was accepted")))))
+    (if (fx= rc 0) (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=97") 0) rc)))
 
 ;; Runs P22 (GIF) and P23 (BMP) negative self-tests (cases 59..64), then R1 audit tests (cases 65..80).
 (def- run-self-test-gif-bmp ((gl str) (gd str) (br str) (bd str) (jp str) (jt str) (mt str) (vp8 str)

@@ -741,9 +741,10 @@
            (long (if (string-eq-at (car fs) (fx- (len (car fs)) 4) ".aln") (longest-def ls 0 -1 -1 "" 0 "") "")))
       (cap-loop (cdr fs) (cond ((fx> (length ls) 2000) (cat (car fs) " has " (str (length ls)) " lines")) ((fx> (len long) 0) (cat (car fs) ": " long)) (t ""))))))
 
-;; True iff trimmed line tr begins a definition form (def, def-, defun, defmacro).
+;; True iff trimmed line tr begins a definition form (def, def-, defun, defun-local, defmacro).
 (def- def-start? ((tr str)) -> bool
-  (or (string-eq-at tr 0 "(def ") (string-eq-at tr 0 "(def- ") (string-eq-at tr 0 "(defun ") (string-eq-at tr 0 "(defmacro ")))
+  (or (string-eq-at tr 0 "(def ") (string-eq-at tr 0 "(def- ") (string-eq-at tr 0 "(defun ")
+      (string-eq-at tr 0 "(defun-local ") (string-eq-at tr 0 "(defmacro ")))
 
 ;; "" when every top-level or module-level definition of the lines is at most 150 lines long, else which one is longer.
 ;; start is the current definition's first line (-1 outside one), def-ind is its column indent (0 top-level, 2 module).
@@ -753,10 +754,12 @@
         (t (let* ((l (car ls)) (tr (s-trim-start l)) (ind (fx- (len l) (len tr)))
                   (non-empty (fx> (len tr) 0))
                   (starts-def (and (fx<= ind 2) (def-start? tr)))
+                  (own-close (and non-empty (fx>= start 0) (fx= ind def-ind) (string-eq-at tr 0 ")")))
                   (sibling (and non-empty (fx>= start 0) (fx<= ind def-ind)
                                 (or (string-eq-at tr 0 "(") (string-eq-at tr 0 ";;") (string-eq-at tr 0 ")"))))
-                  (over (and sibling (fx> (fx- last start) 149))))
-             (cond (over (cat name " spans " (str (fx+ 1 (fx- last start))) " lines"))
+                  (end-line (if own-close i last))
+                  (over (and sibling (fx> (fx- end-line start) 149))))
+             (cond (over (cat name " spans " (str (fx+ 1 (fx- end-line start))) " lines"))
                    (starts-def (longest-def (cdr ls) (fx+ i 1) i ind (sub tr 0 (if (fx< (len tr) 40) (len tr) 40)) i ""))
                    (sibling (longest-def (cdr ls) (fx+ i 1) -1 -1 "" i ""))
                    (non-empty (longest-def (cdr ls) (fx+ i 1) start def-ind name i ""))
@@ -839,7 +842,7 @@
       (cond
         ((not (and (= (at r 0) 0) (equal rec "MEDIA_EXTRACTION_OK theorems=104")))
          (progn (print "[FAIL] bench/verify/media/check-media-extraction.aln --check") (show (at r 1) (at r 2)) (list 1 0)))
-        ((not (and (= (at st 0) 0) (equal st-rec "MEDIA_EXTRACTION_SELFTEST_OK cases=94")))
+        ((not (and (= (at st 0) 0) (equal st-rec "MEDIA_EXTRACTION_SELFTEST_OK cases=97")))
          (progn (print "[FAIL] bench/verify/media/check-media-extraction.aln --self-test") (show (at st 1) (at st 2)) (list 1 0)))
         (t (let ((k (+ (child-skips r) (child-skips st))))
              (progn (print (cat "[PASS] " rec " (" st-rec ")")) (list 0 k))))))))
