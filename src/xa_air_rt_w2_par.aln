@@ -52,7 +52,7 @@
 ;;;   Multicore & Symbol Table:
 ;;;     rt_multicore_active   (8B, init 0)
 ;;;     rt_sym_lock           (8B, init 0)
-;;;     rt_sym_buckets        (address of the 131072B = 16384-qword table, then its 4 KiB young-symbol bitmap page)
+;;;     rt_sym_buckets        (address of the 524288B = 65536-qword native / 131072B = 16384-qword wasm32 table, then its 8 KiB / 4 KiB young-symbol bitmap)
 ;;;     rt_semi_size          (8B, init 33554432; 0 falls back to 33554432)
 ;;;   Actors, Monitors & Message Slab:
 ;;;     rt_node_id            (8B, init 0)
@@ -203,6 +203,24 @@
       (cons (list 'w 'i64 raw-expr) (xa-air-rt-w2p-lc-binds 'w 't1 'lw))
       (list (list 'lw 'i64 raw-expr)))))
 
+;; Shared Alien-S statement loading the symbol-table bucket head for hash `h` into `cur` (16384 buckets on Wasm32, 65536 native).
+(def- xa-air-rt-w2p-bkt-load ()
+  '(impl
+     (wasm32 (set! cur (load-acq i64 (i64->ptr (+ (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0)
+                                                  (shl (and h 16383) 3)))
+                         0)))
+     (x86-64 (set! cur (loadx i64 (i64->ptr (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0))
+                         (and h 65535) 8 0)))
+     (portable (set! cur (load-acq i64 (i64->ptr (+ (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0)
+                                                    (shl (and h 65535) 3)))
+                           0)))))
+
+;; Shared Alien-S tailcall to `rt_intern_buf_miss` with target-appropriate bucket mask (16383 on Wasm32, 65535 native).
+(def- xa-air-rt-w2p-miss-tc (buf-e n-e)
+  (list 'impl
+    (list 'wasm32 (list 'tailcall "rt_intern_buf_miss" buf-e n-e '(and h 16383) 'h))
+    (list 'portable (list 'tailcall "rt_intern_buf_miss" buf-e n-e '(and h 65535) 'h))))
+
 ;; Alien-S statements probing the symbol table with hash h bound by the enclosing let*: load the bucket head (plain
 ;; indexed load on x86-64, whose loads already have acquire order; load-acq elsewhere), filter each node by its
 ;; inline 64-bit hash [cur+16] == h before chasing nvp = [cur+8] (eliminating name-string cache misses on collisions).
@@ -213,11 +231,7 @@
                    (list 'if match '(ret (i64->val (+ cur 3)))))))
         (next '(set! cur (load-acq i64 (i64->ptr cur) 24))))
     (list
-      '(impl (x86-64 (set! cur (loadx i64 (i64->ptr (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0))
-                                 (and h 16383) 8 0)))
-         (portable (set! cur (load-acq i64 (i64->ptr (+ (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0)
-                                                        (shl (and h 16383) 3)))
-                               0))))
+      (xa-air-rt-w2p-bkt-load)
       (if peel
         (list 'if '(!= cur 0)
           (list 'progn probe next
@@ -241,7 +255,7 @@
 ;; tailcall compact cold helpers (rt_w2p_short_miss / rt_w2p_long_miss) that check ASCII A-Z once instead of
 ;; duplicating SWAR uppercase checks into every length arm, keeping hot lookup routines compact for I-cache and ELF diet.
 (def xa-air-rt-w2p-cls-miss (fold nlen twin up-kind)
-  (let ((ins (list 'tailcall "rt_intern_buf_miss" '(ptr->i64 bp) nlen '(and h 16383) 'h))
+  (let ((ins (xa-air-rt-w2p-miss-tc '(ptr->i64 bp) nlen))
         (retry (list 'tailcall twin '(ptr->i64 bp) 'n)))
     (cond
       (fold ins)
@@ -376,9 +390,8 @@
                   (mask i64 (loadx i64 (i64->ptr (val->i64 (data "rt_d_w2p_mask8"))) n 8 0))
                   (key i64 (or (and raw mask) (shl n 56)))
                   (off i64 (and (shr (* key -7046029254386353131) 50) 16368))
-                  (tc i64 (tc-load base))
-                  (ep i64 (+ (+ (tc-load gc-minor-cnt) (tc-load gc-major-cnt)) 1)))
-             (if (!= (load i64 (i64->ptr (+ tc 73712)) 0) ep)
+                  (tc i64 (tc-load base)))
+             (if (!= (load i64 (i64->ptr (+ tc 73712)) 0) 1)
                (tailcall "rt_w2p_sym_c1_miss" buf n key off))
              (let ((ent ptr (i64->ptr (+ (+ tc 81920) off))))
                (if (!= (load i64 ent 0) key)
@@ -488,31 +501,26 @@
 ;; Compact cold raw-miss helpers shared across 2..7B, 8..16B, and 17..32B symbol lookups: skip the redundant
 ;; case-folding bucket walk whenever the input bytes contain zero ASCII A-Z characters.
 (def xa-air-rt-w2p-raw-miss-routines ()
-  (list
-    (list 'routine "rt_w2p_short_miss" '((buf i64) (n i64) (lw i64) (h i64)) '-> '(val)
-      '(attrs noguard)
-      (list 'let* (xa-air-rt-w2p-up-binds 'lw 'tu1 'up1)
-        '(if (== up1 0)
-           (tailcall "rt_intern_buf_miss" buf n (and h 16383) h)
-           (tailcall "rt_w2p_intern_fold" buf n))))
-    (list 'routine "rt_w2p_long_miss" '((buf i64) (n i64) (lw i64) (b i64) (h i64)) '-> '(val)
-      '(attrs noguard)
-      (list 'let* (xa-air-rt-w2p-append (xa-air-rt-w2p-up-binds 'lw 'tu1 'up1)
-                    (xa-air-rt-w2p-up-binds 'b 'tu2 'up2))
-        '(if (== (or up1 up2) 0)
-           (tailcall "rt_intern_buf_miss" buf n (and h 16383) h)
-           (tailcall "rt_w2p_intern_long_fold" buf n))))
-    (list 'routine "rt_w2p_xlong_miss" '((buf i64) (n i64) (h i64)) '-> '(val)
-      '(attrs noguard)
-      (list 'let '((p i64 buf) (e i64 (+ buf (- n 8))))
-        (list 'while '(u< p e)
-          (list 'let* (cons '(w i64 (load i64 (i64->ptr p) 0)) (xa-air-rt-w2p-up-binds 'w 'tu 'u))
-            '(if (!= u 0) (tailcall "rt_w2p_intern_xlong_fold" buf n)))
-          '(set! p (+ p 8)))
-        (list 'let* (cons '(w i64 (load i64 (i64->ptr e) 0)) (xa-air-rt-w2p-up-binds 'w 'tu 'u))
-          '(if (== u 0)
-             (tailcall "rt_intern_buf_miss" buf n (and h 16383) h)
-             (tailcall "rt_w2p_intern_xlong_fold" buf n)))))))
+  (let ((mtc (xa-air-rt-w2p-miss-tc 'buf 'n)))
+    (list
+      (list 'routine "rt_w2p_short_miss" '((buf i64) (n i64) (lw i64) (h i64)) '-> '(val)
+        '(attrs noguard)
+        (list 'let* (xa-air-rt-w2p-up-binds 'lw 'tu1 'up1)
+          (list 'if '(== up1 0) mtc '(tailcall "rt_w2p_intern_fold" buf n))))
+      (list 'routine "rt_w2p_long_miss" '((buf i64) (n i64) (lw i64) (b i64) (h i64)) '-> '(val)
+        '(attrs noguard)
+        (list 'let* (xa-air-rt-w2p-append (xa-air-rt-w2p-up-binds 'lw 'tu1 'up1)
+                      (xa-air-rt-w2p-up-binds 'b 'tu2 'up2))
+          (list 'if '(== (or up1 up2) 0) mtc '(tailcall "rt_w2p_intern_long_fold" buf n))))
+      (list 'routine "rt_w2p_xlong_miss" '((buf i64) (n i64) (h i64)) '-> '(val)
+        '(attrs noguard)
+        (list 'let '((p i64 buf) (e i64 (+ buf (- n 8))))
+          (list 'while '(u< p e)
+            (list 'let* (cons '(w i64 (load i64 (i64->ptr p) 0)) (xa-air-rt-w2p-up-binds 'w 'tu 'u))
+              '(if (!= u 0) (tailcall "rt_w2p_intern_xlong_fold" buf n)))
+            '(set! p (+ p 8)))
+          (list 'let* (cons '(w i64 (load i64 (i64->ptr e) 0)) (xa-air-rt-w2p-up-binds 'w 'tu 'u))
+            (list 'if '(== u 0) mtc '(tailcall "rt_w2p_intern_xlong_fold" buf n))))))))
 
 ;; rt_w2p_intern_xlong, the frameless n >= 17 lookup: 17..32B tailcalls loop-free hash-filtered rt_w2p_intern_xlong_core.
 (def xa-air-rt-w2p-intern-xlong-routine ()
@@ -524,28 +532,24 @@
        (if (== (tc-load sandbox) 2)
          (tailcall "rt_w2p_sb_sym_cap")))
     (xa-air-rt-w2p-sym-hash-let nil
-      '((let ((bp ptr (i64->ptr buf))
-              (cur i64 0))
-          (impl (x86-64 (set! cur (loadx i64 (i64->ptr (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0))
-                                    (and h 16383) 8 0)))
-            (portable (set! cur (load-acq i64 (i64->ptr (+ (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0)
-                                                           (shl (and h 16383) 3)))
-                                  0))))
-          (while (!= cur 0)
-            (if (== (load i64 (i64->ptr cur) 16) h)
-              (let ((nvp ptr (i64->ptr (load i64 (i64->ptr cur) 8))))
-                (if (== (load i64 nvp 6) n)
-                  (if (and (== (load i64 (ptr+ nvp n) -2) la) (== (load i64 (ptr+ nvp n) 6) lb))
-                    (let ((j i64 0)
-                          (jn i64 (shr (- n 9) 3)))
-                      (while (< j jn)
-                        (if (!= (loadx i64 bp j 8 0) (loadx i64 nvp j 8 14))
-                          (tailcall "rt_w2p_intern_xlong_fold" (ptr->i64 bp) n))
-                        (set! j (+ j 1)))
-                      (ret (i64->val (+ cur 3))))
-                    (tailcall "rt_w2p_intern_xlong_fold" (ptr->i64 bp) n)))))
-            (set! cur (load-acq i64 (i64->ptr cur) 24)))
-          (tailcall "rt_w2p_intern_xlong_fold" (ptr->i64 bp) n))))))
+      (list (list 'let '((bp ptr (i64->ptr buf))
+                         (cur i64 0))
+              (xa-air-rt-w2p-bkt-load)
+              '(while (!= cur 0)
+                 (if (== (load i64 (i64->ptr cur) 16) h)
+                   (let ((nvp ptr (i64->ptr (load i64 (i64->ptr cur) 8))))
+                     (if (== (load i64 nvp 6) n)
+                       (if (and (== (load i64 (ptr+ nvp n) -2) la) (== (load i64 (ptr+ nvp n) 6) lb))
+                         (let ((j i64 0)
+                               (jn i64 (shr (- n 9) 3)))
+                           (while (< j jn)
+                             (if (!= (loadx i64 bp j 8 0) (loadx i64 nvp j 8 14))
+                               (tailcall "rt_w2p_intern_xlong_fold" (ptr->i64 bp) n))
+                             (set! j (+ j 1)))
+                           (ret (i64->val (+ cur 3))))
+                         (tailcall "rt_w2p_intern_xlong_fold" (ptr->i64 bp) n)))))
+                 (set! cur (load-acq i64 (i64->ptr cur) 24)))
+              '(tailcall "rt_w2p_intern_xlong_fold" (ptr->i64 bp) n))))))
 
 ;; Case-folding n >= 17 lookup (rt_w2p_intern_xlong's retry): hashes via rt_w2p_sym_hash, then compares each
 ;; qword SWAR-lowercased so mixed-case long symbols hit directly without deferring to rt_w2p_intern_ci.
@@ -555,11 +559,7 @@
     (list 'let* '((h i64 (call "rt_w2p_sym_hash" buf n))
                   (bp ptr (i64->ptr buf))
                   (cur i64 0))
-      '(impl (x86-64 (set! cur (loadx i64 (i64->ptr (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0))
-                                 (and h 16383) 8 0)))
-         (portable (set! cur (load-acq i64 (i64->ptr (+ (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0)
-                                                        (shl (and h 16383) 3)))
-                               0))))
+      (xa-air-rt-w2p-bkt-load)
       (list 'while '(!= cur 0)
         (list 'if '(== (load i64 (i64->ptr cur) 16) h)
           (list 'let '((nvp ptr (i64->ptr (load i64 (i64->ptr cur) 8))))
@@ -577,7 +577,7 @@
                      (ret (i64->val (+ cur 3))))
                   '(tailcall "rt_w2p_intern_ci" (ptr->i64 bp) n h))))))
         '(set! cur (load-acq i64 (i64->ptr cur) 24)))
-      '(tailcall "rt_intern_buf_miss" (ptr->i64 bp) n (and h 16383) h))))
+      (xa-air-rt-w2p-miss-tc '(ptr->i64 bp) 'n))))
 
 ;; Returns the symbol interning fast paths: rt_intern_buf_ptr, rt_w2p_intern_str_short, rt_intern_buf_long,
 ;; rt_w2p_intern_xlong with case-folding twins, rt_w2p_intern_empty, rt_intern_buf, string->symbol, and
@@ -598,13 +598,11 @@
             (!= (load i64 (i64->ptr (sym-addr "rt_const_frozen")) 0) 0))
           ($x8
             (tc (tc-load base)
-              ep
-              (+ (+ (tc-load gc-minor-cnt) (tc-load gc-major-cnt)) 1)
               cur_ep
               (load i64 (i64->ptr (+ tc 73712)) 0))
-            ($x11 (!= cur_ep ep)
+            ($x11 (!= cur_ep 1)
               ($x12 cur_ep (memset (i64->ptr (+ tc 81920)) (trunc i8 0) 16384))
-              (store i64 (i64->ptr (+ tc 73712)) 0 ep))
+              (store i64 (i64->ptr (+ tc 73712)) 0 1))
             (let ((ent ptr (i64->ptr (+ (+ tc 81920) off)))) (store i64 ent 0 key) (store val ent 8 res))))
         (ret res)))
     (routine "rt_w2p_sym_c1_ptr_miss" (($x7 buf n key off))
@@ -619,13 +617,11 @@
             (!= (load i64 (i64->ptr (sym-addr "rt_const_frozen")) 0) 0))
           ($x8
             (tc (tc-load base)
-              ep
-              (+ (+ (tc-load gc-minor-cnt) (tc-load gc-major-cnt)) 1)
               cur_ep
               (load i64 (i64->ptr (+ tc 73712)) 0))
-            ($x11 (!= cur_ep ep)
+            ($x11 (!= cur_ep 1)
               ($x12 cur_ep (memset (i64->ptr (+ tc 81920)) (trunc i8 0) 16384))
-              (store i64 (i64->ptr (+ tc 73712)) 0 ep))
+              (store i64 (i64->ptr (+ tc 73712)) 0 1))
             (let ((ent ptr (i64->ptr (+ (+ tc 81920) off)))) (store i64 ent 0 key) (store val ent 8 res))))
         (ret res)))
     (routine "rt_w2p_sym_c2_miss" (($x7 buf n q0 q1 off))
@@ -639,10 +635,10 @@
             (!= (tc-load non-main) 1)
             (!= (load i64 (i64->ptr (sym-addr "rt_const_frozen")) 0) 0))
           ($x8
-            (tc (tc-load base) ep (+ (+ (tc-load gc-minor-cnt) (tc-load gc-major-cnt)) 1) cur_ep ($x6 (+ tc 73720) 0))
-            ($x11 (!= cur_ep ep)
+            (tc (tc-load base) cur_ep ($x6 (+ tc 73720) 0))
+            ($x11 (!= cur_ep 1)
               ($x12 cur_ep (memset (i64->ptr (+ tc 98304)) (trunc i8 0) 16384))
-              (store i64 (i64->ptr (+ tc 73720)) 0 ep))
+              (store i64 (i64->ptr (+ tc 73720)) 0 1))
             (let ((ent ptr (i64->ptr ($x40 tc 98304 off)))) ($x3 ent 0 q0 8 q1 16 n) (store val ent 24 res))))
         (ret res)))
     (routine "rt_w2p_sym_c3_miss" (($x7 buf n q0 q1 q2 q3))
@@ -656,10 +652,10 @@
             (!= (tc-load non-main) 1)
             (!= (load i64 (i64->ptr (sym-addr "rt_const_frozen")) 0) 0))
           ($x8
-            (tc (tc-load base) ep (+ (+ (tc-load gc-minor-cnt) (tc-load gc-major-cnt)) 1) cur_ep ($x6 (+ tc 73720) 0))
-            ($x11 (!= cur_ep ep)
+            (tc (tc-load base) cur_ep ($x6 (+ tc 73720) 0))
+            ($x11 (!= cur_ep 1)
               ($x12 cur_ep (memset (i64->ptr (+ tc 98304)) (trunc i8 0) 16384))
-              (store i64 (i64->ptr (+ tc 73720)) 0 ep))
+              (store i64 (i64->ptr (+ tc 73720)) 0 1))
             (let*
               (($x2 h (* (xor (xor q0 (shl q1 5)) (xor (shl q2 11) (xor (shl q3 17) n))) -7046029254386353131) off ($x21 h 51 8128))
                 (ent ptr (i64->ptr ($x40 tc 106496 off))))
@@ -682,10 +678,8 @@
               off
               ($x21 (* (xor (xor q0 (shl q1 5)) (xor (shl q2 11) (xor (shl q3 17) n))) -7046029254386353131) 51 8128)
               tc
-              (tc-load base)
-              ep
-              (+ (+ (tc-load gc-minor-cnt) (tc-load gc-major-cnt)) 1)))
-          ($x16 (!= ($x6 (+ tc 73720) 0) ep) "rt_w2p_sym_c3_miss" buf n q0 q1 q2 q3)
+              (tc-load base)))
+          ($x16 (!= ($x6 (+ tc 73720) 0) 1) "rt_w2p_sym_c3_miss" buf n q0 q1 q2 q3)
           (let
             ((ent ptr (i64->ptr ($x40 tc 106496 off))))
             ($x14
@@ -704,10 +698,8 @@
             off
             ($x21 (* (xor (xor q0 (shl q1 5)) n) -7046029254386353131) 51 8160)
             tc
-            (tc-load base)
-            ep
-            (+ (+ (tc-load gc-minor-cnt) (tc-load gc-major-cnt)) 1)))
-        ($x16 (!= ($x6 (+ tc 73720) 0) ep) "rt_w2p_sym_c2_miss" buf n q0 q1 off)
+            (tc-load base)))
+        ($x16 (!= ($x6 (+ tc 73720) 0) 1) "rt_w2p_sym_c2_miss" buf n q0 q1 off)
         (let
           ((ent ptr (i64->ptr ($x40 tc 98304 off))))
           ($x14 (and (== (load i64 ent 16) n) (== (load i64 ent 0) q0) (== (load i64 ent 8) q1)) (load val ent 24))
@@ -734,11 +726,9 @@
             off
             (and (shr (* key -7046029254386353131) 50) 16368)
             tc
-            (tc-load base)
-            ep
-            (+ (+ (tc-load gc-minor-cnt) (tc-load gc-major-cnt)) 1))
+            (tc-load base))
           (if
-            (== (load i64 (i64->ptr (+ tc 73712)) 0) ep)
+            (== (load i64 (i64->ptr (+ tc 73712)) 0) 1)
             (let ((ent ptr (i64->ptr (+ (+ tc 81920) off)))) (if (== (load i64 ent 0) key) (ret (load val ent 8)))))
           (tailcall "rt_w2p_sym_c1_ptr_miss" buf n key off))))
     (routine "rt_intern_buf" (($x7 buf n)) -> (val) (tailcall "rt_intern_buf_ptr" buf n))
@@ -763,23 +753,24 @@
       (val)
       (if (u> slen 1024) (if (== (tc-load sandbox) 2) (tailcall "rt_w2p_sb_sym_cap")))
       (let*
-        (($x2 h (call "rt_w2p_sym_hash" (+ (val->i64 s) 14) slen) bkt (and h 16383))
-          (found val (call "rt_w2p_sym_find_bucket" bkt (+ (val->i64 s) 14) slen h 1)))
-        (if (!= (val->i64 found) 7) (ret found))
-        (let*
-          ((nm val (call "rt_b_string_downcase" s)) (p i64 (call "rt_alloc" 32))
-            (pp ptr (i64->ptr p))
-            ($x2 slot_a
-              (+ (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0) (shl bkt 3))
-              head
-              (load i64 (i64->ptr slot_a) 0)))
-          (store i64 pp 0 8216)
-          (store val pp 8 nm)
-          ($x3 pp 16 h 24 head)
-          (call-void "rt_rem_slot" (+ p 8) (val->i64 nm))
-          (store-rel i64 (i64->ptr slot_a) 0 p)
-          (call-void "rt_w2p_sym_young" bkt)
-          (ret (i64->val (or p 3))))))
+        (($x2 h (call "rt_w2p_sym_hash" (+ (val->i64 s) 14) slen) bkt (and h 65535)))
+        ($x52 bkt (and h 16383))
+        (let ((found val (call "rt_w2p_sym_find_bucket" bkt (+ (val->i64 s) 14) slen h 1)))
+          (if (!= (val->i64 found) 7) (ret found))
+          (let*
+            ((nm val (call "rt_b_string_downcase" s)) (p i64 (call "rt_alloc" 32))
+              (pp ptr (i64->ptr p))
+              ($x2 slot_a
+                (+ (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0) (shl bkt 3))
+                head
+                (load i64 (i64->ptr slot_a) 0)))
+            (store i64 pp 0 8216)
+            (store val pp 8 nm)
+            ($x3 pp 16 h 24 head)
+            (call-void "rt_rem_slot" (+ p 8) (val->i64 nm))
+            (store-rel i64 (i64->ptr slot_a) 0 p)
+            (call-void "rt_w2p_sym_young" bkt)
+            (ret (i64->val (or p 3)))))))
     (routine "rt_w2p_srsym_slow" ((s val) (i val) (j val))
       ->
       (val)
@@ -824,9 +815,11 @@
         ;; Case-folding slow path of rt_w2p_intern_xlong_fold (full 64-bit hash collision): full
         ;; rt_w2p_sym_find_bucket walk, then the insertion path on a miss.
         '(routine "rt_w2p_intern_ci" ((buf i64) (n i64) (h i64)) -> (val)
-           (let ((found val (call "rt_w2p_sym_find_bucket" (and h 16383) buf n h 1)))
-             (if (!= (val->i64 found) 7) (ret found))
-             (tailcall "rt_intern_buf_miss" buf n (and h 16383) h)))
+           (let ((bkt i64 (and h 65535)))
+             (impl (wasm32 (set! bkt (and h 16383))) (portable (progn)))
+             (let ((found val (call "rt_w2p_sym_find_bucket" bkt buf n h 1)))
+               (if (!= (val->i64 found) 7) (ret found))
+               (tailcall "rt_intern_buf_miss" buf n bkt h))))
         (xa-air-rt-w2p-intern-xlong-fold-routine))
       (cons
         (list 'routine "rt_w2p_intern_empty" '((buf i64)) '-> '(val)
@@ -1715,15 +1708,19 @@
       nil
       (attrs noguard)
       ($x9
-        (wa ($x40 (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0) 131072 (shl (shr bkt 6) 3)))
-        (store i64 (i64->ptr wa) 0 ($x20 ($x6 wa 0) 1 (and bkt 63)))
-        (tc-store weak-sym-dirty (or (tc-load weak-sym-dirty) 1))))
+        (boff 524288)
+        ($x52 boff 131072)
+        ($x9 (wa ($x40 (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0) boff (shl (shr bkt 6) 3)))
+          (store i64 (i64->ptr wa) 0 ($x20 ($x6 wa 0) 1 (and bkt 63)))
+          (tc-store weak-sym-dirty (or (tc-load weak-sym-dirty) 1)))))
     (routine "rt_w2p_sym_young_clear" nil -> nil
       (attrs noguard)
       (tc-store weak-sym-dirty 0)
       (let
         ((bkts i64 (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0)))
-        ($x12 bkts (memset (i64->ptr (+ bkts 131072)) (trunc i8 0) 2048))))
+        ($x12 bkts
+          (impl (wasm32 (memset (i64->ptr (+ bkts 131072)) (trunc i8 0) 2048))
+            (portable (memset (i64->ptr (+ bkts 524288)) (trunc i8 0) 8192))))))
     (routine "rt_w2p_sym_sweep_chain" (($x7 bp ns nsz os osz))
       i64
       ($x9
@@ -1753,15 +1750,18 @@
         (bkts
           (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0)
           bm
-          (+ bkts 131072)
+          (+ bkts 524288)
+          nbw
+          1024
           keep
           (if (== (tc-load old-start) 0) 1 0)
           any_surv
           0
           w
           0)
-        ($x11 (!= is_maj 0) (memset (i64->ptr bm) (trunc i8 0) 2048) (ret 0))
-        (while (< w 256)
+        (impl (wasm32 ($x10 bm (+ bkts 131072) nbw 256)) (portable (progn)))
+        ($x11 (!= is_maj 0) (memset (i64->ptr bm) (trunc i8 0) (shl nbw 3)) (ret 0))
+        (while (< w nbw)
           ($x8
             (wa (+ bm (shl w 3)) bits ($x6 wa 0) left 0)
             ($x12 bits
@@ -1778,121 +1778,8 @@
 
 ;; Compact Wave 2 single-threaded symbol routines (part 1).
 (def- xa-air-rt-w2p-stsym-g-1 ()
-  '(
-    (routine "rt_st_sym_hash" (($x7 buf n))
-      i64
-      (let
-        ((h i64 (load i64 (i64->ptr (sym-addr "rt_hash_seed")) 0)) (i i64 0))
-        (while (< i n)
-          (let*
-            ((c0 i64 (zext i64 (load i8 (i64->ptr buf) i))) (c i64 (if (and (>= c0 65) (<= c0 90)) (+ c0 32) c0)))
-            (set! h (* (xor h c) 1099511628211))
-            (set! i (+ i 1))))
-        (ret (xor h (shr h 33)))))
-    (routine "rt_st_intern_probe" (($x7 cur_in buf n h ci))
-      val
-      ($x9 (cur cur_in)
-        (while (!= cur 0)
-          (if (== (load i64 (i64->ptr cur) 16) h)
-            ($x8
-              (nm (- (load i64 (i64->ptr cur) 8) 2) nlen (load i64 (i64->ptr nm) 8))
-              (if (== nlen n)
-                ($x9 (k 0 eqp 1)
-                  (while (< k n)
-                    ($x8
-                      (c0 (zext i64 (load i8 (i64->ptr buf) k))
-                        c
-                        (if (and (!= ci 0) (>= c0 65) (<= c0 90)) (+ c0 32) c0))
-                      (if (!= c (zext i64 (load i8 (i64->ptr (+ nm 16)) k))) (progn (set! eqp 0) (break))))
-                    (set! k (+ k 1)))
-                  (if (!= eqp 0) (ret (i64->val (or cur 3))))))))
-          (set! cur (load i64 (i64->ptr cur) 24)))
-        (ret (nil))))
-    (routine "rt_st_intern_str" ((n i64))
-      ->
-      (val)
-      (if (== (tc-load arena-depth) 0) (tailcall "rt_str_alloc" n))
-      (let*
-        (($x2 sz (and (+ (+ n 16) 8) -8) p (call "rt_old_alloc" sz)) (pp ptr (i64->ptr p)))
-        ($x3 pp 0 (or (shl sz 8) 16) 8 n (- sz 8) 0)
-        (ret (i64->val (or p 2)))))
-    (routine "rt_st_intern_link" ((nm val) (h i64))
-      ->
-      (val)
-      (let*
-        (($x2 in_ar (if (!= (tc-load arena-depth) 0) 1 0) p (if (!= in_ar 0) (call "rt_old_alloc" 32) (call "rt_alloc" 32)))
-          (pp ptr (i64->ptr p))
-          ($x2 bkt (and h 16383)
-            slot_a
-            (+ (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0) (shl bkt 3))
-            head
-            (load i64 (i64->ptr slot_a) 0)))
-        (store i64 pp 0 8216)
-        (store val pp 8 nm)
-        ($x3 pp 16 h 24 head)
-        (store i64 (i64->ptr slot_a) 0 p)
-        (if (!= in_ar 0) (tc-store weak-sym-dirty (or (tc-load weak-sym-dirty) 2)) (call-void "rt_w2p_sym_young" bkt))
-        (ret (i64->val (or p 3)))))
-    (routine "rt_st_intern_buf_ptr" (($x7 buf n))
-      ->
-      (val)
-      (if (<= n 512)
-        ($x9
-          (tmp_i (ptr->i64 (alloca 512)) h (load i64 (i64->ptr (sym-addr "rt_hash_seed")) 0) i 0)
-          (while (< i n)
-            ($x8
-              (c0 (zext i64 (load i8 (i64->ptr buf) i)) c (if (and (>= c0 65) (<= c0 90)) (+ c0 32) c0))
-              ($x4 (i64->ptr tmp_i) i c)
-              (set! h (* (xor h c) 1099511628211))
-              (set! i (+ i 1))))
-          (set! h (xor h (shr h 33)))
-          ($x8
-            (bkts
-              (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0)
-              bkt
-              (and h 16383)
-              slot_a
-              (+ bkts (shl bkt 3))
-              head
-              (load i64 (i64->ptr slot_a) 0))
-            (if (!= head 0)
-              (let ((hit val (call "rt_st_intern_probe" head tmp_i n h 0))) (if (!= (val->i64 hit) 7) (ret hit))))
-            ($x16 (== n 0) "rt_st_intern_link" (load val (i64->ptr (sym-addr "rt_val_empty_str")) 0) h)
-            ($x13 (tc-load arena-depth)
-              ($x8
-                (ssz (and (+ n 24) -8) hp (hp-get) end ($x40 hp ssz 32))
-                (if (and (u>= end hp) (u<= end (hl-get)))
-                  (let*
-                    ((sp ptr (i64->ptr hp)) (yp i64 (+ hp ssz))
-                      (ypp ptr (i64->ptr yp))
-                      (wa i64 (+ (+ bkts 131072) (shl (shr bkt 6) 3))))
-                    (hp-set end)
-                    ($x3 sp 0 ($x28 ssz 8 16) 8 n (- ssz 8) 0)
-                    (memcpy (ptr+ sp 16) (i64->ptr tmp_i) n)
-                    ($x3 ypp 0 8216 8 (or hp 2) 16 h 24 head)
-                    (store i64 (i64->ptr slot_a) 0 yp)
-                    (store i64 (i64->ptr wa) 0 ($x20 ($x6 wa 0) 1 (and bkt 63)))
-                    (tc-store weak-sym-dirty (or (tc-load weak-sym-dirty) 1))
-                    (ret (i64->val (or yp 3)))))))
-            (let ((nm val (call "rt_st_intern_str" n)))
-              (memcpy (i64->ptr (+ (- (val->i64 nm) 2) 16)) (i64->ptr tmp_i) n)
-              (tailcall "rt_st_intern_link" nm h)))))
-      ($x8
-        (h (call "rt_st_sym_hash" buf n)
-          bkts
-          (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0)
-          head
-          (load i64 (i64->ptr (+ bkts (shl (and h 16383) 3))) 0))
-        (if (!= head 0)
-          (let ((hit val (call "rt_st_intern_probe" head buf n h 1))) (if (!= (val->i64 hit) 7) (ret hit))))
-        (let
-          ((nm val (call "rt_st_intern_str" n)) (i i64 0))
-          (while (< i n)
-            (let*
-              ((c0 i64 (zext i64 (load i8 (i64->ptr buf) i))) (c i64 (if (and (>= c0 65) (<= c0 90)) (+ c0 32) c0)))
-              (store i8 (i64->ptr (+ (- (val->i64 nm) 2) 16)) i (trunc i8 c))
-              (set! i (+ i 1))))
-          (tailcall "rt_st_intern_link" nm h))))))
+  (xa-std-parse-lisp
+    "(routine \"rt_st_sym_hash\" (($x7 buf n)) i64 (let ((h i64 (load i64 (i64->ptr (sym-addr \"rt_hash_seed\")) 0)) (i i64 0)) (while (< i n) (let* ((c0 i64 (zext i64 (load i8 (i64->ptr buf) i))) (c i64 (if (and (>= c0 65) (<= c0 90)) (+ c0 32) c0))) (set! h (* (xor h c) 1099511628211)) (set! i (+ i 1)))) (ret (xor h (shr h 33))))) (routine \"rt_st_intern_probe\" (($x7 cur_in buf n h ci)) val ($x9 (cur cur_in) (while (!= cur 0) (if (== (load i64 (i64->ptr cur) 16) h) ($x8 (nm (- (load i64 (i64->ptr cur) 8) 2) nlen (load i64 (i64->ptr nm) 8)) (if (== nlen n) ($x9 (k 0 eqp 1) (while (< k n) ($x8 (c0 (zext i64 (load i8 (i64->ptr buf) k)) c (if (and (!= ci 0) (>= c0 65) (<= c0 90)) (+ c0 32) c0)) (if (!= c (zext i64 (load i8 (i64->ptr (+ nm 16)) k))) (progn (set! eqp 0) (break)))) (set! k (+ k 1))) (if (!= eqp 0) (ret (i64->val (or cur 3)))))))) (set! cur (load i64 (i64->ptr cur) 24))) (ret (nil)))) (routine \"rt_st_intern_str\" ((n i64)) -> (val) (if (== (tc-load arena-depth) 0) (tailcall \"rt_str_alloc\" n)) (let* (($x2 sz (and (+ (+ n 16) 8) -8) p (call \"rt_old_alloc\" sz)) (pp ptr (i64->ptr p))) ($x3 pp 0 (or (shl sz 8) 16) 8 n (- sz 8) 0) (ret (i64->val (or p 2))))) (routine \"rt_st_intern_link\" ((nm val) (h i64)) -> (val) (let* (($x2 in_ar (if (!= (tc-load arena-depth) 0) 1 0) p (if (!= in_ar 0) (call \"rt_old_alloc\" 32) (call \"rt_alloc\" 32))) (pp ptr (i64->ptr p)) ($x2 bkt (and h 65535))) ($x52 bkt (and h 16383)) ($x8 (slot_a (+ (load i64 (i64->ptr (sym-addr \"rt_sym_buckets\")) 0) (shl bkt 3)) head (load i64 (i64->ptr slot_a) 0)) (store i64 pp 0 8216) (store val pp 8 nm) ($x3 pp 16 h 24 head) (store i64 (i64->ptr slot_a) 0 p) (if (!= in_ar 0) (tc-store weak-sym-dirty (or (tc-load weak-sym-dirty) 2)) (call-void \"rt_w2p_sym_young\" bkt)) (ret (i64->val (or p 3)))))) (routine \"rt_st_intern_buf_ptr\" (($x7 buf n)) -> (val) (if (<= n 512) ($x9 (tmp_i (ptr->i64 (alloca 512)) h (load i64 (i64->ptr (sym-addr \"rt_hash_seed\")) 0) i 0) (while (< i n) ($x8 (c0 (zext i64 (load i8 (i64->ptr buf) i)) c (if (and (>= c0 65) (<= c0 90)) (+ c0 32) c0)) ($x4 (i64->ptr tmp_i) i c) (set! h (* (xor h c) 1099511628211)) (set! i (+ i 1)))) (set! h (xor h (shr h 33))) ($x8 (bkts (load i64 (i64->ptr (sym-addr \"rt_sym_buckets\")) 0) bkt (and h 65535) boff 524288) (impl (wasm32 ($x10 bkt (and h 16383) boff 131072)) (portable (progn))) ($x8 (slot_a (+ bkts (shl bkt 3)) head (load i64 (i64->ptr slot_a) 0)) (if (!= head 0) (let ((hit val (call \"rt_st_intern_probe\" head tmp_i n h 0))) (if (!= (val->i64 hit) 7) (ret hit)))) ($x16 (== n 0) \"rt_st_intern_link\" (load val (i64->ptr (sym-addr \"rt_val_empty_str\")) 0) h) ($x13 (tc-load arena-depth) ($x8 (ssz (and (+ n 24) -8) hp (hp-get) end ($x40 hp ssz 32)) (if (and (u>= end hp) (u<= end (hl-get))) (let* ((sp ptr (i64->ptr hp)) (yp i64 (+ hp ssz)) (ypp ptr (i64->ptr yp)) (wa i64 (+ (+ bkts boff) (shl (shr bkt 6) 3)))) (hp-set end) ($x3 sp 0 ($x28 ssz 8 16) 8 n (- ssz 8) 0) (memcpy (ptr+ sp 16) (i64->ptr tmp_i) n) ($x3 ypp 0 8216 8 (or hp 2) 16 h 24 head) (store i64 (i64->ptr slot_a) 0 yp) (store i64 (i64->ptr wa) 0 ($x20 ($x6 wa 0) 1 (and bkt 63))) (tc-store weak-sym-dirty (or (tc-load weak-sym-dirty) 1)) (ret (i64->val (or yp 3))))))) (let ((nm val (call \"rt_st_intern_str\" n))) (memcpy (i64->ptr (+ (- (val->i64 nm) 2) 16)) (i64->ptr tmp_i) n) (tailcall \"rt_st_intern_link\" nm h)))))) ($x8 (h (call \"rt_st_sym_hash\" buf n) bkts (load i64 (i64->ptr (sym-addr \"rt_sym_buckets\")) 0) bkt2 (and h 65535)) ($x52 bkt2 (and h 16383)) ($x8 (head (load i64 (i64->ptr (+ bkts (shl bkt2 3))) 0)) (if (!= head 0) (let ((hit val (call \"rt_st_intern_probe\" head buf n h 1))) (if (!= (val->i64 hit) 7) (ret hit)))) (let ((nm val (call \"rt_st_intern_str\" n)) (i i64 0)) (while (< i n) (let* ((c0 i64 (zext i64 (load i8 (i64->ptr buf) i))) (c i64 (if (and (>= c0 65) (<= c0 90)) (+ c0 32) c0))) (store i8 (i64->ptr (+ (- (val->i64 nm) 2) 16)) i (trunc i8 c)) (set! i (+ i 1)))) (tailcall \"rt_st_intern_link\" nm h)))))"))
 
 ;; Compact Wave 2 single-threaded symbol routines (part 2).
 (def- xa-air-rt-w2p-stsym-g-2 ()
@@ -1910,8 +1797,10 @@
               (call "rt_st_sym_hash" (+ (- ws 2) 16) slen)
               bkts
               (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0)
-              head
-              (load i64 (i64->ptr (+ bkts (shl (and h 16383) 3))) 0))
+              bkt3
+              (and h 65535))
+            ($x52 bkt3 (and h 16383))
+            ($x8 (head (load i64 (i64->ptr (+ bkts (shl bkt3 3))) 0))
             (if (!= head 0)
               (let
                 ((hit val (call "rt_st_intern_probe" head (+ (- ws 2) 16) slen h 1)))
@@ -1926,7 +1815,7 @@
                       (c i64 (if (and (>= c0 65) (<= c0 90)) (+ c0 32) c0)))
                     (store i8 (i64->ptr dst) i (trunc i8 c))
                     (set! i (+ i 1)))))
-              (tailcall "rt_st_intern_link" nm h))))))))
+              (tailcall "rt_st_intern_link" nm h)))))))))
 
 ;; Raw compact actor routine group for w2_par.
 (def- xa-air-rt-w2p-actor-raw ()

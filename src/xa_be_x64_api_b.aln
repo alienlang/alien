@@ -50,7 +50,8 @@
 
 ;; Compute the exact set of module function labels guaranteed to return with `gs:[224] == 0` in O(V+E).
 (def xa-be-x64-compute-sv-lbls (funcs fn-lbl-map)
-  (let ((ir (xa-be-x64-sv-init-loop funcs fn-lbl-map (map) nil)))
+  (let* ((tfuncs (xa-air-ipa-svnm-tag-fns-x64 funcs fn-lbl-map))
+         (ir (xa-be-x64-sv-init-loop tfuncs fn-lbl-map (map) nil)))
     (xa-be-x64-sv-fixpoint (cdr ir) (car ir))))
 
 ;; Classify a call for transitive GC analysis. Only explicit, audited runtime
@@ -488,7 +489,7 @@
     (let* ((ins (vec-ref insts i)) (ds (xa-air-inst-dsts ins))
            (op (str (xa-air-inst-op ins))) (args (xa-air-inst-args ins)))
       (cond
-        ((and (pairp ds) (pairp (cdr ds))) nil)
+        ((and (pairp ds) (pairp (cdr ds)) (not (and (or (equal op "call") (equal op "call.u")) (xa-air-int-call-raw-mv-p ins)))) nil)
         ((or (equal op "call") (equal op "call.u"))
          (let ((cnm (if (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
                       (str (xa-air-v-op-arg1 (car args))) "")))
@@ -572,6 +573,15 @@
         (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn)
         (cons "sv-clean-x64" at))
       fn)))
+
+;; Pre-tag AIR-L functions `funcs` with `"sv-clean-x64"` when `fn-lbl-map` carries `'xa-mv-excl-map`.
+(def- xa-air-ipa-svnm-tag-fns-loop (funcs mv-ctx acc)
+  (if (null funcs) (reverse acc)
+    (xa-air-ipa-svnm-tag-fns-loop (cdr funcs) mv-ctx (cons (xa-air-ipa-svnm-tag-one-x64 (car funcs) mv-ctx) acc))))
+
+(def xa-air-ipa-svnm-tag-fns-x64 (funcs fn-lbl-map)
+  (let ((mv-m (if (and (not (null fn-lbl-map)) (has fn-lbl-map 'xa-mv-excl-map)) (get fn-lbl-map 'xa-mv-excl-map) nil)))
+    (if (null mv-m) funcs (xa-air-ipa-svnm-tag-fns-loop funcs mv-m nil))))
 
 ;; True when any instruction in `insts[i..n)` invokes `rt_ffi_f64_dot_norm_ptr` or has >1 destinations.
 (def- xa-air-ipa-svnm-insts-mv-p (insts (i i64) (n i64)) -> bool
@@ -670,10 +680,8 @@
   (xa-be-x64-compile-fn-with-facts-ipra air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nogc-fns nhr-ctx nil))
 
 ;; As xa-be-x64-compile-fn-with-facts-nhr, also narrowing the clobbers of raw leaf calls to the callee masks in `ipra-m`.
-(def xa-be-x64-compile-fn-with-facts-ipra (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nogc-fns nhr-ctx ipra-m)
-  (let* ((mv-m (if (and (not (null fn-lbl-map)) (has fn-lbl-map 'xa-mv-excl-map)) (get fn-lbl-map 'xa-mv-excl-map) nil))
-         (air-l-fn (if (not (null mv-m)) (xa-air-ipa-svnm-tag-one-x64 air-l-fn0 mv-m) air-l-fn0))
-         (wide-site (xa-be-x64-wide-abi-site air-l-fn)))
+(def xa-be-x64-compile-fn-with-facts-ipra (air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nogc-fns nhr-ctx ipra-m)
+  (let ((wide-site (xa-be-x64-wide-abi-site air-l-fn)))
     (if (null wide-site)
       (xa-be-x64-compile-fn-ra-sv-td-ipra air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nil nogc-fns nhr-ctx ipra-m)
       (xa-air-err (cat "x64 SIMD: 256-bit vector crosses a function boundary as "
@@ -1576,8 +1584,10 @@
     (if (has m 'xa-fpx-preconditions) m (put m 'xa-fpx-preconditions (xa-be-x64-fpx-user-table)))))
 
 ;; Legalize before RA. Only the private full-runtime XAO label map carries the trusted proof key.
-(def xa-be-x64-compile-fn-ra-sv-td-ipra (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target0 sv-m td nogc-fns nhr-ctx ipra-m)
-  (let* ((rt (and fn-lbl-map (get fn-lbl-map 'xa-fpx-runtime-preconditions)))
+(def xa-be-x64-compile-fn-ra-sv-td-ipra (air-l-fn00 fn-lbl-map data-map cmod fast-ra-p check-p target0 sv-m td nogc-fns nhr-ctx ipra-m)
+  (let* ((mv-m (if (and (not (null fn-lbl-map)) (has fn-lbl-map 'xa-mv-excl-map)) (get fn-lbl-map 'xa-mv-excl-map) nil))
+         (air-l-fn0 (if (not (null mv-m)) (xa-air-ipa-svnm-tag-one-x64 air-l-fn00 mv-m) air-l-fn00))
+         (rt (and fn-lbl-map (get fn-lbl-map 'xa-fpx-runtime-preconditions)))
          (p (or rt (and fn-lbl-map (get fn-lbl-map 'xa-fpx-preconditions)))))
     (xa-be-x64-compile-fn-legalized (xa-be-x64-legalize-fpx air-l-fn0 p (not (null rt)))
       fn-lbl-map data-map cmod fast-ra-p check-p target0 sv-m td nogc-fns nhr-ctx ipra-m)))
@@ -1918,8 +1928,9 @@
 
 ;; Compile every function in an AIR-L module sequentially while threading updated cmod intern tables.
 (def xa-be-x64-compile-mod-loop-opts (funcs fn-lbl-map data-map cmod fast-ra-p check-p acc)
-  (xa-be-x64-compile-mod-loop-tgt-sv funcs fn-lbl-map data-map cmod fast-ra-p check-p (xa-air-ra-target-x64)
-    (xa-be-x64-compute-sv-lbls funcs fn-lbl-map) acc))
+  (let ((tfuncs (xa-air-ipa-svnm-tag-fns-x64 funcs fn-lbl-map)))
+    (xa-be-x64-compile-mod-loop-tgt-sv tfuncs fn-lbl-map data-map cmod fast-ra-p check-p (xa-air-ra-target-x64)
+      (xa-be-x64-compute-sv-lbls tfuncs fn-lbl-map) acc)))
 
 ;; Verify and compile an entire AIR-L module to x86-64 IR lists with explicit privilege, check, and `keep-call-trap-p` flags.
 (def xa-be-x64-compile-mod-full-opts-ex (air-l-mod fn-lbl-map cmod fast-ra-p allow-priv-p verify-p check-p keep-call-trap-p)
@@ -1927,7 +1938,7 @@
     (if (null (nth 0 vres))
       (xa-air-err (cat "AIR module verification failed: " (xa-be-x64-join-errs (nth 1 vres))))
       (let* ((dm (xa-be-x64-build-data-map-loop (xa-air-mod-data air-l-mod) (map)))
-             (funcs (xa-air-mod-funcs air-l-mod))
+             (funcs (xa-air-ipa-svnm-tag-fns-x64 (xa-air-mod-funcs air-l-mod) fn-lbl-map))
              (target (xa-air-ra-target-x64))
              (sv-m (xa-be-x64-compute-sv-lbls funcs fn-lbl-map))
              (nhr-ctx (xa-be-x64-mk-nhr-ctx funcs target)))

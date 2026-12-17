@@ -1445,10 +1445,10 @@
 ;; Same-target and 1-const-diamond `br` -> `l.select` + `jump` if-conversion so `cmp + l.select` fuses to `cmovcc`/`csel`/`select`.
 (def xa-air-opt-br-select-fn (fn)
   (let ((r1 (xa-air-opt-br-select-loop fn 8 nil)))
-    (if (not (car r1))
-      (cdr r1)
+    (if (not (car r1)) (cdr r1)
       (let* ((f2 (xa-air-opt-r12-unbox-fix-sel-fn (cdr r1)))
-             (r2 (xa-air-opt-br-select-loop (xa-air-opt-l-fn-core f2) 2 nil)))
+             (f3 (cond ((or (xa-air-opt-loop-enabled-p f2) (xa-air-opt-wasm-div-p f2)) (xa-air-opt-l-fn-core f2)) ((eq f2 (cdr r1)) (xa-air-opt-l-gvn-tidy f2)) (t (xa-air-opt-l-fn-core-light f2))))
+             (r2 (xa-air-opt-br-select-loop f3 2 nil)))
         (if (car r2) (xa-air-opt-r12-unbox-fix-sel-fn (cdr r2)) (cdr r2))))))
 
 ;; Stage-0 predicate: true when `x` is a 61-bit signed fixnum safe for `fx*` operations.

@@ -692,11 +692,13 @@
         (xa-be-x64-rt-tailcall ir1 nil)
         ir1))))
 
-;; Runtime helpers `xa-be-x64-rt-tailcall` may tail-jump to: single-value allocators whose only failure, out of
-;; memory, is a fatal exit (shared with AArch64 TCO). Raising helpers (`rt_b_vec_ref`, `rt_add2`, ...)
-;; stay calls so runtime backtraces preserve the calling frame.
+;; Runtime helpers `xa-be-x64-rt-tailcall` may tail-jump to: every allowlisted helper must be strictly single-value
+;; and never raise a catchable Lisp error at its emitted call sites (including the known-symbol precondition for
+;; `rt_b_map_get_sym_raw` and `rt_b_map_has_sym_raw`; failures are limited to fatal OOM or sandbox fuel exit).
+;; Raising helpers (`rt_b_vec_ref`, `rt_add2`, ...) stay calls so runtime backtraces preserve the calling frame.
 (def xa-be-x64-tco-rt-ok-p (lbl)
-  (and (stringp lbl) (or (equal lbl "rt_alloc") (equal lbl "rt_alloc_slow") (equal lbl "rt_b_cons") (equal lbl "rt_b_vec2"))))
+  (and (stringp lbl)
+       (xa-set-has lbl " rt_alloc rt_alloc_slow rt_b_cons rt_b_vec2 rt_b_map_get_id_sub rt_b_map_get_sym_raw rt_b_map_get_str_sub rt_b_map_has_sym_raw rt_fbip_reverse ")))
 
 ;; True when `xa-be-x64-rt-tailcall` would rewrite some call of `xs` (its first rewrite site is the first position
 ;; passing the same test), so a list without one is kept as is.
