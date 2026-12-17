@@ -953,6 +953,7 @@ typedef struct {
     /* Per-RtState fallback RMSNorm module/function (rt_dist_shm_dma.h; unloaded at ctx teardown). */
     CUmodule dma_rmsnorm_mod;
     CUfunction dma_rmsnorm_fn;
+    bool dma_rmsnorm_failed;
     /* Native W8A8 SmoothQuant INT8 Tensor Core state (rt_cuda_w8a8.h): opaque ctx + teardown hook */
     void *w8a8;
     void (*w8a8_teardown)(void *st);
