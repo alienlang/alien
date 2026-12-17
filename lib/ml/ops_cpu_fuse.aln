@@ -12,9 +12,13 @@
           sdpa-general-fuse-spec conv1d-fuse-spec conv2d-fuse-spec conv-transpose2d-fuse-spec
           istft-f64-prep rt-cpu-args-p reflect-pad-indices conv1d-stride-ids)
 
-  ;; Appends two i64 lists preserving order.
+  ;; Prepends elements of rev-xs onto ys in O(1) stack.
+  (def- rev-append-i64 ((rxs (list i64)) (ys (list i64))) -> (list i64)
+    (if (null rxs) ys (rev-append-i64 (cdr rxs) (cons (car rxs) ys))))
+
+  ;; Appends two i64 lists preserving order in O(1) stack.
   (def- append-i64-ocf ((xs (list i64)) (ys (list i64))) -> (list i64)
-    (if (null xs) ys (cons (car xs) (append-i64-ocf (cdr xs) ys))))
+    (rev-append-i64 (reverse xs) ys))
 
   ;; Builds a descending i64 index list [start, start-1, ..., start-count+1] onto acc.
   (def- rev-range-i64 ((start i64) (count i64) (acc (list i64))) -> (list i64)
@@ -45,9 +49,13 @@
   (def- prod-i64 ((xs (list i64)) (acc i64)) -> i64
     (if (null xs) acc (prod-i64 (cdr xs) (fx* acc (car xs)))))
 
-  ;; Returns the first n elements of xs.
+  ;; Tail-recursively collects the first n elements of xs onto acc.
+  (def- take-i64-go ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
+    (if (or (fx<= n 0) (null xs)) (reverse acc) (take-i64-go (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Returns the first n elements of xs in O(1) stack.
   (def- take-i64 ((xs (list i64)) (n i64)) -> (list i64)
-    (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (take-i64 (cdr xs) (fx- n 1)))))
+    (take-i64-go xs n nil))
 
   ;; Drops the first n elements of xs.
   (def- drop-i64 ((xs (list i64)) (n i64)) -> (list i64)
