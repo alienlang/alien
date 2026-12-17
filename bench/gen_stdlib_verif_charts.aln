@@ -198,7 +198,7 @@
     (cat (svg-head
            "Lean 4 Proof Effort (7 Theorems)"
            "Handwritten Lean 4 proof LOC and manual hypotheses comparing mechanically extracted Alien against a C11 machine model."
-           "Same Mini-Alien targets · Zero unproven gaps"
+           "Same Mini-Alien targets · 0 sorry in Lean"
            "Linear per group · Lower is better"
            pal)
          "  <text x=\"16.0\" y=\"88.0\" font-size=\"13.0\" font-weight=\"700\" fill=\"" (nth 3 pal) "\">HANDWRITTEN LEAN 4 PROOF LOC</text>\n"

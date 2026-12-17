@@ -34,8 +34,8 @@ Alien compiles pure S-expression ASTs through one portable SSA compiler (**AIR**
   - Offers zero-copy fork-join (`par-let`/`pmap`/`pfold`), distributed actors, and opt-in ACR networking (TLS 1.3, HTTP/1.1/2/3, QUIC, WebSocket, gRPC, Raft, CRDTs).
   - See the [Concurrency Guide](concurrency-guide.md), [six-language actor and HTTP/1.1 results](../bench/acr/conc_bench/README.md), and [four-language protocol and scale results](../bench/acr/proto_bench/README.md).
 - **Built-In Formal Verification (Effortless Bug-Class Prevention)**:
-  - Pure, immutable defaults deliver machine-checked prevention for broad bug classes (use-after-free, data races, integer overflow, out-of-bounds access, broken business invariants) across every possible input.
-  - Ships with `0` static verification hazards, zero-dependency `--verify-native`, proof-carrying E-graph `--opt`, and automatic Lean 4 extraction with zero unproven assumptions.
+  - Pure, immutable defaults deliver machine-checked prevention for broad bug classes (use-after-free, data races, integer overflow, out-of-bounds access, broken business invariants) within each theorem's stated formal model and contracts.
+  - Ships with `0` static verification hazards, zero-dependency `--verify-native`, proof-carrying E-graph `--opt`, and automatic Lean 4 extraction with `0 sorry` (zero skipped proof steps inside Lean).
   - See the [plain-English overview](#formal-verification-in-plain-english) and [real bugs caught by verification](verification-and-security.md#empirical-proof-real-bugs-caught-by-verification).
 - **One Portable Compiler, 10 Targets, Zero External Assembler**:
   - Lowers user code and the runtime through **AIR** to **10 targets** across **x86-64**, **AArch64**, and **WebAssembly (`wasm32`)** (`0 libc` static Linux ELF64 executables, plus relocatable ELF64 / Mach-O 64 / COFF64 objects for Linux, macOS, iOS, Android, Windows, and `.wasm`/WASI modules).
@@ -150,7 +150,7 @@ You do not need to know theorem provers, Lean, or formal-methods jargon to benef
 - **Fast local checks with zero dependencies (`--verify-native`)**: Alien's built-in verifier checks your contracts mathematically inside your normal edit-compile loop without installing Lean or Python.
 - **Independent mathematical proof kernel (`--verify`)**:
   - Translates pure functions and contracts mechanically into Lean 4 and checks every step with Lean's small, independently audited proof kernel.
-  - **`0 sorry`** means zero skipped steps and zero unproven assumptions: every branch and edge case was checked completely by the proof kernel.
+  - **`0 sorry`** means zero skipped proof steps inside Lean (within each theorem's stated model and assumptions): every branch and edge case was checked completely by the proof kernel.
 - **Proven in practice, not just theory**: Alien's verifiers have already caught real shared-memory bank conflicts, uninitialized GC-root slots, unsafe IR optimizations, and KV-pager overflow bugs during active development.
 
 Further reading:
@@ -595,7 +595,7 @@ build/alien --daemon-stop
 
 ### Build & Test
 
-On a machine with a prebuilt `build/alien-compiler` (or `BOOTSTRAP_BIN=/path/to/compiler`):
+On a machine with a prebuilt `build/alien-compiler` (or `BOOTSTRAP_BIN=/path/to/compiler`, skipping Stage-0). A cold Stage-0 C bootstrap (`stage0_vm --bootstrap`) runs single-threaded (~24 minutes on x86-64); `make -j` parallelizes the subsequent native tools build:
 
 ```bash
 make all          # Build self-hosted alien-compiler (Stage-2 == Stage-3 fixed point) + all 16 native tools

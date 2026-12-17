@@ -1,7 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; tools/scripts/render-src.aln -- Incremental native source renderer for Alien
-;;; Renders modular Alien sources (src/xa_*.aln except src/xa_compiler_all.aln,
-;;; tools/xa_*.aln, tools/{render,air_eval,run,opt,verify,lean,fmt}/xa_*.aln, lib/*.aln, examples/*.aln) into
+;;; By default (--examples-only), renders the curated showcase examples/*.aln into docs/rendered/.
+;;; Pass --all --out-dir <dir> (outside docs/rendered/) to render the legacy modular source selection
+;;; (src/xa_*.aln except xa_compiler_all.aln, tools/xa_*.aln, registered tool shards, lib/{acr_*,macros*,result*}, examples/*.aln) into
 ;;; <out-dir>/<lang>/<rel>.<ext> using pure Alien SHA-256 and a bounded LPT worker pool.
 ;;; Rendered outputs are also published to a shared content-addressed derived cache keyed
 ;;; by renderer fingerprint, source content and language, so a fresh worktree, branch
@@ -42,6 +43,8 @@
           "                         $ALIEN_SCRIPT_NO_CACHE=1 control it from the environment;"
           "                         the default root is <git-common-dir>/alien-derived-cache,"
           "                         falling back to .build_cache/derived outside a git checkout)"
+          "  --examples-only        Render only curated examples/*.aln into docs/rendered/ (default)"
+          "  --all                  Render legacy modular src/, tools/, lib/, and examples/ selection (requires --out-dir outside docs/rendered)"
           "  --prune                Remove stale rendered files for deleted .aln sources (default)"
           "  --no-prune             Do not remove stale rendered files"
           "  -q, --quiet            Suppress summary output (errors still go to stderr)"
@@ -174,6 +177,8 @@
              (rs-parse-args-loop (at d 2) (put opts (at d 0) (at d 1))))))
         ((or (equal tok "-h") (equal tok "--help")) (cli/ok (put opts "help" t)))
         ((or (equal tok "-f") (equal tok "--force")) (rs-parse-args-loop rest (put opts "force" t)))
+        ((equal tok "--all") (rs-parse-args-loop rest (put opts "all" t)))
+        ((equal tok "--examples-only") (rs-parse-args-loop rest (put opts "all" nil)))
         ((equal tok "--prune") (rs-parse-args-loop rest (put opts "prune" t)))
         ((equal tok "--no-prune") (rs-parse-args-loop rest (put opts "prune" nil)))
         ((or (equal tok "-q") (equal tok "--quiet")) (rs-parse-args-loop rest (put opts "quiet" t)))
@@ -197,6 +202,7 @@
          "out-dir" (rs-env-or env-map "OUT_DIR" "docs/rendered")
          "stamp-dir" (rs-env-or env-map "STAMP_DIR" ".build_cache/render-stamps")
          "render-bin" (rs-env-or env-map "RENDER_BIN" "build/alien-render")
+         "all" nil
          "force" nil
          "prune" t
          "quiet" nil
@@ -769,9 +775,11 @@
   (list "tools/render" "tools/air_eval" "tools/run" "tools/opt" "tools/verify" "tools/lean" "tools/fmt" "tools/ir_verify" "tools/eval" "tools/link" "tools/alien_cli" "tools/xao_linker" "tools/self_test"))
 
 ;; Returns the ordered output subdirectories created and pruned under each <out-dir>/<lang>.
-(def- rs-output-subdirs ()
-  (append (list "src" "tools")
-          (append (rs-tool-shard-dirs) (list "lib" "examples"))))
+(def- rs-output-subdirs (all-p)
+  (if all-p
+    (append (list "src" "tools")
+            (append (rs-tool-shard-dirs) (list "lib" "examples")))
+    (list "examples")))
 
 ;; Builds source-discovery specs for each registered tool shard subdirectory.
 (def- rs-tool-shard-specs (dirs)
@@ -780,17 +788,17 @@
     (cons (vec (car dirs) "xa_" nil) (rs-tool-shard-specs (cdr dirs)))))
 
 ;; Pre-creates and symlink-validates <out-dir>/<lang> and its output subdir tree for all langs.
-(def rs-ensure-lang-dirs-loop (out-dir langs) (!fs !try)
+(def rs-ensure-lang-dirs-loop (out-dir langs all-p) (!fs !try)
   (if (null langs)
     (cli/ok t)
     (let* ((ldir (sh/path-join out-dir (car langs)))
            (r1 (rs-ensure-child-dir ldir "language directory")))
       (if (not (cli/ok-p r1))
         r1
-        (let ((r2 (rs-ensure-subdirs-loop ldir (rs-output-subdirs))))
+        (let ((r2 (rs-ensure-subdirs-loop ldir (rs-output-subdirs all-p))))
           (if (not (cli/ok-p r2))
             r2
-            (rs-ensure-lang-dirs-loop out-dir (cdr langs))))))))
+            (rs-ensure-lang-dirs-loop out-dir (cdr langs) all-p)))))))
 
 ;; Collects regular non-symlink .aln source entries matching prefix/exclusion rules from one directory.
 (def rs-discover-dir-loop (dir prefix exclude entries acc) (!fs-ro !try)
@@ -821,15 +829,17 @@
       (rs-discover-specs-loop (cdr specs)
         (rs-discover-dir-loop dir prefix exclude entries acc)))))
 
-;; Discovers and deterministically sorts all regular non-symlink modular Alien .aln sources.
-(def rs-discover-sources () (!fs-ro !try)
-  (let* ((specs (append (list (vec "src" "xa_" "xa_compiler_all.aln")
-                              (vec "tools" "xa_" nil))
-                        (append (rs-tool-shard-specs (rs-tool-shard-dirs))
-                                (list (vec "lib" "acr_" nil)
-                                      (vec "lib" "macros" nil)
-                                      (vec "lib" "result" nil)
-                                      (vec "examples" "" nil)))))
+;; Discovers and deterministically sorts regular non-symlink Alien .aln sources (examples/*.aln by default, or legacy modular selection with --all).
+(def rs-discover-sources (all-p) (!fs-ro !try)
+  (let* ((specs (if all-p
+                  (append (list (vec "src" "xa_" "xa_compiler_all.aln")
+                                (vec "tools" "xa_" nil))
+                          (append (rs-tool-shard-specs (rs-tool-shard-dirs))
+                                  (list (vec "lib" "acr_" nil)
+                                        (vec "lib" "macros" nil)
+                                        (vec "lib" "result" nil)
+                                        (vec "examples" "" nil))))
+                  (list (vec "examples" "" nil))))
          (raw (rs-discover-specs-loop specs nil)))
     (s/uniq-sorted (s/sort-strings raw))))
 
@@ -1063,7 +1073,7 @@
                (dirty2 (at info 4))
                (snap2 (at info 5))
                (stamp-path (sh/path-join stamp-dir (cat (s/replace-all src "/" "__") ".sha256")))
-               (expected (cat "render-src-v1 " render-sha " " src-sha " " langs-canon))
+               (expected (cat "render-src-v2 " render-sha " " src-sha " " langs-canon " " (path/normalize-lexical out-dir)))
                (rel (sub src 0 (fx- (len src) 4))))
           (if (rs-up-to-date-p force stamp-path expected out-dir rel langs)
             (rs-partition-sources-loop (cdr sources) render-sha langs langs-canon out-dir stamp-dir force
@@ -1427,7 +1437,7 @@
         (rs-prune-lang-subdirs-loop ldir suffix nsuf (cdr subs) sources-set)))))
 
 ;; Prunes stale rendered outputs across every selected target language without touching <out-dir> root files.
-(def rs-prune-langs-loop (out-dir langs sources-set) (!fs !try)
+(def rs-prune-langs-loop (out-dir langs all-p sources-set) (!fs !try)
   (if (null langs)
     nil
     (let* ((lang (car langs))
@@ -1435,9 +1445,9 @@
            (ldir (sh/path-join out-dir lang)))
       (progn
         (if (rs-lstat-dir-p ldir)
-          (rs-prune-lang-subdirs-loop ldir suffix (len suffix) (rs-output-subdirs) sources-set)
+          (rs-prune-lang-subdirs-loop ldir suffix (len suffix) (rs-output-subdirs t) sources-set)
           nil)
-        (rs-prune-langs-loop out-dir (cdr langs) sources-set)))))
+        (rs-prune-langs-loop out-dir (cdr langs) all-p sources-set)))))
 
 ;; Unlinks stale regular non-symlink *.sha256 files in <stamp-dir> whose key is no longer active.
 (def rs-prune-stamps-loop (stamp-dir entries keys-set) (!fs !try)
@@ -1458,9 +1468,9 @@
         (rs-prune-stamps-loop stamp-dir (cdr entries) keys-set)))))
 
 ;; Removes stale rendered files inside known subdirs and stale stamp files after a clean run.
-(def rs-prune-stale (out-dir stamp-dir langs sources-set keys-set) (!fs !try)
+(def rs-prune-stale (out-dir stamp-dir langs all-p sources-set keys-set) (!fs !try)
   (progn
-    (rs-prune-langs-loop out-dir langs sources-set)
+    (rs-prune-langs-loop out-dir langs all-p sources-set)
     (if (rs-lstat-dir-p stamp-dir)
       (rs-prune-stamps-loop stamp-dir (sys-readdir stamp-dir) keys-set)
       nil)
@@ -1471,7 +1481,7 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Executes the validated render pipeline: directory setup, racy-git-safe stat hashing, bounded LPT rendering, pruning, and summary.
-(def rs-run-pipeline (jobs langs sources out-dir-raw stamp-dir-raw render-bin force prune quiet derived-root) (!io !fs !exec !actors !try)
+(def rs-run-pipeline (jobs langs sources out-dir-raw stamp-dir-raw render-bin force prune quiet derived-root all-p) (!io !fs !exec !actors !try)
   (let* ((out-dir (path/strip-trailing-slash out-dir-raw))
          (stamp-dir (path/strip-trailing-slash stamp-dir-raw))
          (langs-canon (string-join langs " "))
@@ -1485,7 +1495,7 @@
        (let ((r-out (rs-ensure-dir out-dir-raw out-dir "output directory")))
          (if (not (cli/ok-p r-out))
            (rs-die (cdr r-out))
-           (let ((r-ld (rs-ensure-lang-dirs-loop out-dir langs)))
+           (let ((r-ld (rs-ensure-lang-dirs-loop out-dir langs all-p)))
              (if (not (cli/ok-p r-ld))
                (rs-die (cdr r-ld))
                (let* ((stat-cache (if force nil (rs-load-stat-cache stamp-dir)))
@@ -1537,7 +1547,7 @@
                              1)
                            (progn
                              (if prune
-                               (rs-prune-stale out-dir stamp-dir langs sources-set keys-set)
+                               (rs-prune-stale out-dir stamp-dir langs all-p sources-set keys-set)
                                nil)
                              (if (null gen-dir)
                                nil
@@ -1591,11 +1601,23 @@
                (rs-die (cat "alien-render binary not found or not executable: " render-bin)))
               ((not (cli/ok-p langs-res))
                (rs-die (cdr langs-res)))
+              ((and (get opts "all")
+                    (equal (path/normalize-lexical out-dir-raw) (path/normalize-lexical "docs/rendered")))
+               (rs-die "refusing --all into docs/rendered (pass --out-dir /tmp/... to keep docs/rendered lean)"))
               (t
-               (let ((sources (rs-discover-sources))
+               (let ((sources (rs-discover-sources (get opts "all")))
                      (derived-root (if (get opts "no-derived-cache") nil (rs-derived-cache-root env-map))))
                  (if (null sources)
-                   (rs-die "no renderable sources found; run from the repository root")
+                   (if (and (get opts "prune") (rs-lstat-dir-p (path/strip-trailing-slash out-dir-raw)))
+                     (progn
+                       (rs-prune-stale (path/strip-trailing-slash out-dir-raw) (path/strip-trailing-slash stamp-dir-raw)
+                                       (cdr langs-res) (get opts "all") (map) (map))
+                       (if (not (get opts "quiet"))
+                         (print (cat "[RENDER-SRC] updated=0 skipped=0 total=0 (" (str (length (cdr langs-res)))
+                                     (if (fx= (length (cdr langs-res)) 1) " lang)" " langs)")))
+                         nil)
+                       0)
+                     (rs-die "no renderable sources found; run from the repository root"))
                    (rs-run-pipeline jobs (cdr langs-res) sources out-dir-raw stamp-dir-raw render-bin
                                     (get opts "force") (get opts "prune") (get opts "quiet")
-                                    derived-root)))))))))))
+                                    derived-root (get opts "all"))))))))))))

@@ -36,7 +36,7 @@ In plain terms, Alien's built-in verification provides machine-checked preventio
 
 You do not need to know Lean or formal-methods theory to use it: write ordinary pure functions with short one-line contracts, and Alien's verifiers prove them automatically.
 
-When you see **"zero `sorry`"** in Alien's docs or output, every proof step was checked by a small mathematical kernel with zero unproven assumptions or skipped cases.
+When you see **"zero `sorry`"** in Alien's docs or output, every proof step was checked by a small mathematical kernel with zero skipped proof steps inside Lean (each theorem holds within its stated formal model and assumptions).
 
 Most software engineers are used to catching bugs with **unit tests**, **fuzzing**, and **type checkers**. Formal verification solves a different problem: proving that a rule holds for **every possible input**, not just the inputs you tested.
 
@@ -54,7 +54,7 @@ Most software engineers are used to catching bugs with **unit tests**, **fuzzing
 
 **Lean 4** is an open-source theorem prover and programming language. When Alien runs `alien --verify`, it translates your pure Alien functions and contracts into Lean 4 definitions and theorems.
 
-Lean's small, independently audited type-checking kernel then checks every step of the proof. If any branch is missing, any assumption is unjustified, or any edge case can violate a postcondition, the kernel rejects it. A result with **`0 sorry`** means the proof has zero skipped steps and zero unproven holes.
+Lean's small, independently audited type-checking kernel then checks every step of the proof. If any branch is missing, any assumption is unjustified, or any edge case can violate a postcondition, the kernel rejects it. A result with **`0 sorry`** means the proof has zero skipped proof steps inside Lean (standard axioms only, within each theorem's stated formal model).
 
 ### Why It Matters in Practice (Especially for AI Agents)
 
