@@ -2376,7 +2376,8 @@ static bool rt_bulk_fused_sync_cg_direct(RtState *st, int fd, uint64_t id, RtBul
         nptoks != 2 + (int)ni)
         return false;
     if (pl->has_paged_append || !pl->cgraph_enable || st->plan_cgraph_mode < 0 || pl->cg_disabled ||
-        !pl->cg_captured || pl->cg_bind_pending || pl->cg_n_out <= 0 || (unsigned)pl->cg_n_out > RT_BULK_COUNT)
+        !pl->cg_captured || pl->cg_bind_pending || pl->cg_n_out <= 0 || (unsigned)pl->cg_n_out > RT_BULK_COUNT ||
+        rt_plan_has_dirty_zero_once(pl))
         return false;
     static RtSlot *in_slots[RT_PLAN_MAX_IO];
     for (uint64_t i = 0; i < ni; ++i) {

@@ -31,7 +31,8 @@
   (import ml.plan_dcn_fuse :as pdf)
   (export ml-upload-tensor! ml-to-host-list! ml-run! ml-run-fused! ml-grad-scaler-adamw-step!
           ml-run-with-cpu-fusion! cpu-fused-line cpu-fused-verbs-enabled
-          RtPlan rtplan-p rtplan-plan-id rtplan-n-inputs rtplan-n-casts rtplan-fused-ops
+          RtPlan rtplan-p rtplan-plan-id rtplan-n-inputs rtplan-n-casts rtplan-fused-ops rtplan-wire-ops
+          colsum-pk-alloc-ops
           ml-plan-compile! ml-plan-compile-fused! ml-plan-compile-opts! ml-train-plan-compile!
           ml-plan-run! ml-plan-free! cuda-hstu-fwd-decompose
           ml-upload-via! ml-to-host-list-via! ml-run-cpu-via!
@@ -820,8 +821,13 @@
                    (st2 (cdr (erl/emit-op (cdr em) line))))
               (cons 'ok (cons (car em) (erl/memo-put st2 key (car em))))))))))
 
+  ;; Pure wire-op pair (scratch-op . out-op) for lower-colsum-pk! using ALLOC ZERO_ONCE (0 per-replay memset).
+  (def colsum-pk-alloc-ops ((m prw/ColsumMatch)) -> (pair str str)
+    (cons (cat "ALLOC f32 " (str (prw/colsum-1k-part-elems m)) " ZERO_ONCE")
+          (cat "ALLOC f32 " (str (prw/colsummatch-cols m)) " UNINIT")))
+
   ;; Lowers a 16-bit column sum as ONE single-kernel Last-CTA 128-bit PTX launch (pk-cs-1k) with a
-  ;; zero-initialized f32 workspace (+ CAST when 16-bit out), capturing cleanly in CUDA Graphs.
+  ;; ZERO_ONCE plan-owned f32 workspace (zero per-replay memset inside CUDA Graphs; + CAST when 16-bit out).
   (def- lower-colsum-pk! ((sess rt/RtSession) (m prw/ColsumMatch) (st erl/LowerState) (key (pair i64 i64)))
     -> (pair sym any) (!io !fs !net !try)
     (let* ((blk (prw/colsum-1k-block))
@@ -831,10 +837,9 @@
         (let ((rx (lower-node! sess (prw/colsummatch-x m) (cdr (cdr rk)))))
           (if (eq (car rx) 'err)
             rx
-            (let* ((cols (prw/colsummatch-cols m))
-                   (ep (erl/emit-op (cdr (cdr rx))
-                                    (cat "FILL f32 " (str (prw/colsum-1k-part-elems m)) " 0.0")))
-                   (eo (erl/emit-op (cdr ep) (cat "ALLOC f32 " (str cols) " UNINIT")))
+            (let* ((aops (colsum-pk-alloc-ops m))
+                   (ep (erl/emit-op (cdr (cdr rx)) (car aops)))
+                   (eo (erl/emit-op (cdr ep) (cdr aops)))
                    (l1 (erc/fmt-cuda-launch (car (cdr rk)) (prw/colsum-1k-grid m) blk
                                             (prw/colsum-1k-args m (car (cdr rx)) (car ep) (car eo))))
                    (st2 (cdr (erl/emit-op (cdr eo) l1))))
@@ -1278,7 +1283,7 @@
          (if (eq (car r) 'err)
            r
            (let ((p (cdr r)))
-             (cons 'ok (make-rtplan (at p 0) (at p 1) (at p 2) (at p 3) (at p 4) owner 0 (list 0 0 0)))))))))
+             (cons 'ok (make-rtplan (at p 0) (at p 1) (at p 2) (at p 3) (at p 4) owner 0 (list 0 0 0) nil))))))))
 
   ;; Validates a plan run (owner session, input count) and collects its handles as (ok . (in-hs . donate-hs)).
   ;; Plan ids are per runtime, so a plan compiled for another owner session is refused, never run as a foreign plan.
@@ -1430,7 +1435,8 @@
     (temp-hs (list i64))
     (owner str)
     (n-casts i64)
-    (fused-ops (list i64)))
+    (fused-ops (list i64))
+    (wire-ops (list str)))
 
   ;; (LT_GEMM_ACC, LT_GEMM bgradb, DCN cross launch) line counts; dcn-kids are the fused cross kernel ids.
   (def- count-fused-ops ((ops (list str)) (dcn-kids (list str)) (a i64) (b i64) (d i64)) -> (list i64)
@@ -1670,7 +1676,8 @@
                                (erl/lowerstate-temp-hs st2) (daemon-owner sess)
                                (count-cast-ops (plf/ltfused-lines fl) 0)
                                (let ((kc (erl/lowerstate-kcache st2)))
-                                 (count-fused-ops (plf/ltfused-lines fl) (kcache-kids kc (map-keys kc) "pdf_dcn_fwd" nil) 0 0 0)))))))
+                                 (count-fused-ops (plf/ltfused-lines fl) (kcache-kids kc (map-keys kc) "pdf_dcn_fwd" nil) 0 0 0))
+                               (plf/ltfused-lines fl))))))
 
   ;; ml-plan-compile-fused! with an explicit CR10-W1 LT_GEMM epilogue fusion mode lt: t, nil or 'env
   ;; (ALIEN_ML_PLAN_LT_FUSE, default on). Only CUDA plans fuse; CPU plans keep their CPU fusion.
@@ -1781,7 +1788,8 @@
                                (erl/lowerstate-temp-hs st2) (daemon-owner sess)
                                (count-cast-ops final-lines 0)
                                (let ((kc (erl/lowerstate-kcache st2)))
-                                 (count-fused-ops final-lines (kcache-kids kc (map-keys kc) "pdf_dcn_fwd" nil) 0 0 0)))))))
+                                 (count-fused-ops final-lines (kcache-kids kc (map-keys kc) "pdf_dcn_fwd" nil) 0 0 0))
+                               final-lines)))))
 
   ;; Compiles fwd + bwd + fused multi-tensor ADAMW_MULTI_STEP into ONE CUDA-Graph-capturable RtPlan
   ;; returning only user-outputs (e.g. (list loss)). param-tuples is (list (list p-h g-tensor m-h v-h)).
@@ -1868,7 +1876,8 @@
                    rp
                    (cons 'ok (make-rtplan (cdr rp) n-in (pdf/dcnplan-out-dtypes pl) (pdf/dcnplan-out-shapes pl)
                                           nil (daemon-owner sess) 0
-                                          (count-fused-ops (pdf/dcnplan-lines pl) (list (str (car (cdr rk)))) 0 0 0)))))))))))
+                                          (count-fused-ops (pdf/dcnplan-lines pl) (list (str (car (cdr rk)))) 0 0 0)
+                                          (pdf/dcnplan-lines pl)))))))))))
 
   ;; CR13-W1: one-time inference weight prepack for DcnCfg w-kn: a contiguous [k, n] W^T copy of every f32 [n, k]
   ;; weight (the caller owns and frees the copies; recompile after a weight update, like frozen AOT weights).
