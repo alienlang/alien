@@ -231,6 +231,46 @@
           (progn (print "[PASS] wasm32 --wasm-embedded hostile BigInt boundary/trap/reset fuzz") 0)
           (progn (print-err (cat "[FAIL] hostile wasm fuzz: " (at rr 1) (at rr 2))) 1))))))
 
+;; Verify tight ALIEN_MAX_HEAP admission under 64-byte alignment padding (GPT M3), alien-ir-verify x86-64/aarch64
+;; allowlist for rt_w1d_u8_vec_make_uninit (Opus H1), and alien-air-eval on -O2 --emit-air-l (Opus M1).
+(def- check-u8-uninit-and-tight-cap ((work str) (os str) (arch str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((f-cap (cat work "/tight_cap.aln"))
+         (b-cap (cat work "/tight_cap"))
+         (f-ev (cat work "/u8_uninit_eval.aln"))
+         (f-air (cat work "/u8_uninit_eval.air"))
+         (_ (write-file f-cap "(def main () -> i64 (u8-vec-ref (u8-vec-make 131008 7) 131007))\n"))
+         (_ (write-file f-ev
+              (cat "(def fill-it ((n i64) (b i64)) -> u8-vec (u8-vec-fill (u8-vec-make n 0) 0 n b))\n"
+                   "(def main () -> i64 (u8-vec-sum (fill-it 64 42)))\n")))
+         (cc (sh/exec-cmd (list "build/alien" "-O2" "--file" f-cap "--out-elf" b-cap) ""))
+         (f1
+           (cond
+             ((not (and (equal os "Linux") (equal arch "x86_64")))
+              (progn (print "[SKIP] tight ALIEN_MAX_HEAP=131072 exec: requires Linux x86_64") 0))
+             ((not (fx= (at cc 0) 0))
+              (progn (print-err (cat "[FAIL] compile tight_cap: " (at cc 2))) 1))
+             (t
+              (let ((r (sh/exec-env (list (cons "ALIEN_MAX_HEAP" "131072"))
+                                    (list b-cap "--call" "main" "--gc-size" "65536") "")))
+                (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "7"))
+                  (progn (print "[PASS] tight ALIEN_MAX_HEAP=131072 u8-vec-make 131008 succeeds -> 7") 0)
+                  (progn (print-err (cat "[FAIL] tight ALIEN_MAX_HEAP=131072: rc=" (str (at r 0)) " " (at r 1) (at r 2))) 1))))))
+         (r-irx (sh/exec-cmd (list "build/alien-ir-verify" "--lib-dir" "lib" "--file" "lib/media_row.aln") ""))
+         (r-ira (sh/exec-cmd (list "build/alien-ir-verify" "--arch" "aarch64" "--lib-dir" "lib" "--file" "lib/media_row.aln") ""))
+         (f2 (if (and (fx= (at r-irx 0) 0) (fx= (at r-ira 0) 0))
+               (progn (print "[PASS] alien-ir-verify x86-64 + aarch64 accepts rt_w1d_u8_vec_make_uninit") 0)
+               (progn (print-err (cat "[FAIL] alien-ir-verify media_row: x64=" (at r-irx 1) (at r-irx 2)
+                                      " a64=" (at r-ira 1) (at r-ira 2))) 1)))
+         (ca (sh/exec-cmd (list "build/alien" "-O2" "--emit-air-l" "--file" f-ev) ""))
+         (f3 (if (not (fx= (at ca 0) 0))
+               (progn (print-err (cat "[FAIL] --emit-air-l u8_uninit_eval: " (at ca 2))) 1)
+               (let* ((_ (write-file f-air (at ca 1)))
+                      (re (sh/exec-cmd (list "build/alien-air-eval" "--file" f-air "--call" "main") "")))
+                 (if (and (fx= (at re 0) 0) (equal (s/trim (at re 1)) "2688"))
+                   (progn (print "[PASS] alien-air-eval executes rt_w1d_u8_vec_make_uninit -> 2688") 0)
+                   (progn (print-err (cat "[FAIL] alien-air-eval u8_uninit: rc=" (str (at re 0)) " " (at re 1) (at re 2))) 1))))))
+    (fx+ (fx+ f1 f2) f3)))
+
 ;; Entry point: runs Linux ELF heap-cap OOM checks, host native C-ABI hostile fuzzing, and Wasm32 hostile fuzzing.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
   (let* ((os (host-uname "-s"))
@@ -239,5 +279,6 @@
          (f1 (check-hard-heap-cap work os arch))
          (f2 (check-hostile-c-abi work os arch))
          (f3 (check-hostile-wasm work))
+         (f4 (check-u8-uninit-and-tight-cap work os arch))
          (_ (sh/rm-rf work)))
-    (if (fx= (fx+ (fx+ f1 f2) f3) 0) 0 1)))
+    (if (fx= (fx+ (fx+ f1 f2) (fx+ f3 f4)) 0) 0 1)))

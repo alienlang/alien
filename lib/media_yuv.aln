@@ -79,15 +79,19 @@
   (def- pack-rgba-px ((r i64) (g i64) (b i64)) -> i64
     (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) 4278190080))))
 
-  ;; Computes libyuv portable C BT.601 limited R, G, B and writes 4 RGBA bytes into dst[di..di+4) via u8-vec-set-u32.
-  (def- write-libyuv-px! ((dst !u8-vec) (di i64) (y i64) (u i64) (v i64)) -> !u8-vec
+  ;; Computes packed 0xFFBBGGRR for libyuv portable C BT.601 limited Y, U, V.
+  (def- libyuv-px-packed ((y i64) (u i64) (v i64)) -> i64
     (let* ((y1 (fx- (fxshr (fx* (fx* y 257) 18997) 16) 1160))
            (ui (fx- u 128))
            (vi (fx- v 128))
            (r (mg/clamp-u8 (fxshr (fx+ y1 (fx* vi 102)) 6)))
            (g (mg/clamp-u8 (fxshr (fx- y1 (fx+ (fx* ui 25) (fx* vi 52))) 6)))
            (b (mg/clamp-u8 (fxshr (fx+ y1 (fx* ui 128)) 6))))
-      (u8-vec-set-u32 dst di (pack-rgba-px r g b))))
+      (pack-rgba-px r g b)))
+
+  ;; Computes libyuv portable C BT.601 limited R, G, B and writes 4 RGBA bytes into dst[di..di+4) via u8-vec-set-u32.
+  (def- write-libyuv-px! ((dst !u8-vec) (di i64) (y i64) (u i64) (v i64)) -> !u8-vec
+    (u8-vec-set-u32 dst di (libyuv-px-packed y u v)))
 
   ;; Writes 4 RGBA bytes for Q14 reference mode mcode (0..3) via proved media_geom roots and u8-vec-set-u32.
   (def- write-ref-px! ((dst !u8-vec) (di i64) (y i64) (u i64) (v i64) (mcode i64)) -> !u8-vec
@@ -98,32 +102,27 @@
   (def yuv-pixel-ref ((y i64) (u i64) (v i64) (mode YuvRefMode)) -> (res/Result i64 str)
     (if (or (fx< y 0) (fx> y 255) (fx< u 0) (fx> u 255) (fx< v 0) (fx> v 255))
       (res/Err "media: YUV sample out of 0..255")
-      (let* ((mc (ref-mode-code mode))
-             (r (mg/yuv-ref-r y v mc))
-             (g (mg/yuv-ref-g y u v mc))
-             (b (mg/yuv-ref-b y u mc)))
-        (res/Ok (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl 255 24))))))))
+      (let ((mc (ref-mode-code mode)))
+        (res/Ok (pack-rgba-px (mg/yuv-ref-r y v mc) (mg/yuv-ref-g y u v mc) (mg/yuv-ref-b y u mc))))))
 
   ;; Validated 4:4:4 single-pixel libyuv BT.601 helper returning packed 0xFFBBGGRR.
   (def yuv-pixel-libyuv ((y i64) (u i64) (v i64)) -> (res/Result i64 str)
     (if (or (fx< y 0) (fx> y 255) (fx< u 0) (fx> u 255) (fx< v 0) (fx> v 255))
       (res/Err "media: YUV sample out of 0..255")
-      (let* ((y1 (fx- (fxshr (fx* (fx* y 257) 18997) 16) 1160))
-             (ui (fx- u 128))
-             (vi (fx- v 128))
-             (r (mg/clamp-u8 (fxshr (fx+ y1 (fx* vi 102)) 6)))
-             (g (mg/clamp-u8 (fxshr (fx- y1 (fx+ (fx* ui 25) (fx* vi 52))) 6)))
-             (b (mg/clamp-u8 (fxshr (fx+ y1 (fx* ui 128)) 6))))
-        (res/Ok (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl 255 24))))))))
+      (res/Ok (libyuv-px-packed y u v))))
 
   ;; ---------------------------------------------------------------------------
   ;; R4 SIMD planar row loops (libyuv BT.601 + Q14 ref) and exotic-stride fallback
   ;; ---------------------------------------------------------------------------
 
-  ;; Builds a 12-entry R4 macc spec vector.
-  (def- make-macc-spec ((nl i64) (cnt i64) (c0 i64) (c1 i64) (c2 i64) (c3 i64)
-                        (s0 i64) (s1 i64) (s2 i64) (s3 i64) (bias i64) (sh i64)) -> i64-vec
-    (let* (((v0 !i64-vec) (i64-vec-set (i64-vec-make 12 0) 0 nl))
+  ;; Builds a 12-entry R4 macc spec vector (8 params fit in registers; for nl==1, sh carries s0 and shift is 0).
+  (def- make-macc-spec ((nl i64) (cnt i64) (c0 i64) (c1 i64) (c2 i64) (c3 i64) (bias i64) (sh i64)) -> i64-vec
+    (let* ((s0 (if (fx= nl 1) sh 1))
+           (s1 (if (fx>= nl 2) 1 0))
+           (s2 (if (fx>= nl 3) 1 0))
+           (s3 (if (fx>= nl 4) 1 0))
+           (rsh (if (fx= nl 1) 0 sh))
+           ((v0 !i64-vec) (i64-vec-set (i64-vec-make 12 0) 0 nl))
            ((v1 !i64-vec) (i64-vec-set v0 1 cnt))
            ((v2 !i64-vec) (i64-vec-set v1 2 c0))
            ((v3 !i64-vec) (i64-vec-set v2 3 c1))
@@ -134,11 +133,11 @@
            ((v8 !i64-vec) (i64-vec-set v7 8 s2))
            ((v9 !i64-vec) (i64-vec-set v8 9 s3))
            ((v10 !i64-vec) (i64-vec-set v9 10 bias)))
-      (i64-vec-set v10 11 sh)))
+      (i64-vec-set v10 11 rsh)))
 
   ;; Builds one 2-lane or 3-lane stride-1 Q14 reference macc spec (shift=14).
   (def- mk-ref-spec ((nl i64) (w i64) (c0 i64) (c1 i64) (c2 i64) (bias i64)) -> i64-vec
-    (make-macc-spec nl w c0 c1 c2 0 1 1 (if (fx= nl 3) 1 0) 0 bias 14))
+    (make-macc-spec nl w c0 c1 c2 0 bias 14))
 
   ;; Selects the m-th (0..3) integer coefficient from a 4-mode Q14 reference tuple.
   (def- pick4 ((m i64) (a i64) (b i64) (c i64) (d i64)) -> i64
@@ -206,10 +205,11 @@
              (u (u8-vec-ref ubuf (fx+ uoff co)))
              (v (u8-vec-ref vbuf (fx+ voff co)))
              (di (fx+ doff (fxshl x 2)))
-             ((d1 !u8-vec)
-              (if (fx= mcode 4)
-                (write-libyuv-px! dst di ya u v)
-                (write-ref-px! dst di ya u v mcode))))
+             (px
+               (if (fx= mcode 4)
+                 (libyuv-px-packed ya u v)
+                 (pack-rgba-px (mg/yuv-ref-r ya v mcode) (mg/yuv-ref-g ya u v mcode) (mg/yuv-ref-b ya u mcode))))
+             ((d1 !u8-vec) (u8-vec-set-u32 dst di px)))
         (row-scalar! d1 doff ybuf yoff ubuf uoff vbuf voff cps mcode (fx+ x 1) w))))
 
   ;; Scalar fallback over rows for exotic chroma pixel-stride > 2.
@@ -240,7 +240,7 @@
       (convert-rows-scalar! dst doff dstride ybuf ybase ystride ubuf ubase ustride
                             vbuf vbase vstride cps mcode w y0 y0 y1)
       (let* ((st-c (if (fx= cps 1) -2 -4))
-             (su (make-macc-spec 1 w 1 0 0 0 st-c 0 0 0 0 0))
+             (su (make-macc-spec 1 w 1 0 0 0 0 st-c))
              (wlen (fx* (if (fx= mcode 4) 7 6) w))
              ((work0 !u8-vec) (u8-vec-make wlen 0))
              ((work !u8-vec) (u8-vec-fill work0 (fx* 3 w) w 255))
@@ -248,9 +248,9 @@
              (lut (if (and (fx= mcode 4) (fx< (u8-vec-len ylut) 256)) (yuv-build-libyuv-lut) ylut)))
         (bind ((sr i64-vec) (sg i64-vec) (sb i64-vec))
               (if (fx= mcode 4)
-                (values (make-macc-spec 3 w 74 1 102 0 1 1 1 0 -14216 6)
-                        (make-macc-spec 4 w 74 1 -25 -52 1 1 1 1 8696 6)
-                        (make-macc-spec 3 w 74 1 128 0 1 1 1 0 -17544 6))
+                (values (make-macc-spec 3 w 74 1 102 0 -14216 6)
+                        (make-macc-spec 4 w 74 1 -25 -52 8696 6)
+                        (make-macc-spec 3 w 74 1 128 0 -17544 6))
                 (make-ref-specs mcode w))
           (convert-r4! dst doff dstride ybuf ybase ystride ubuf ubase ustride
                        vbuf vbase vstride mcode lut work offs su sr sg sb w y0 -1 y0 y1)))))
@@ -268,17 +268,19 @@
         (convert-nv-libyuv-hw! d1 (fx+ doff dstride) dstride ybuf (fx+ yoff ystride) ystride
                                cbuf cbase cstride wsubm (fx+ y 1) y1))))
 
-  ;; Converts rows [y0, y1) of any validated 4:2:0 YUV Frame into affine dst, using direct NV12/NV21 HW fast path
-  ;; only when `hw-nv?` is true (canonical libyuv LUT); explicit custom LUT callers always honor `ylut`.
-  (def- convert-rows-core! ((src mf/Frame) (mode YuvMode) (ylut u8-vec) (hw-nv? bool)
+  ;; Converts rows [y0, y1) of any validated 4:2:0 YUV Frame into affine dst (hw-mode: 0=custom lut, 1=hw in-place,
+  ;; 2=hw fresh packed allocation so dead-zero-fill elision applies on packed NV12/NV21).
+  (def- convert-rows-core! ((src mf/Frame) (mode YuvMode) (ylut u8-vec) (hw-mode i64)
                             (y0 i64) (y1 i64) (dst !u8-vec) (dst-off i64) (dst-stride i64)) -> !u8-vec
     (let* ((fmt (mf/frame-format src))
            (w (mf/frame-width src))
            (h (mf/frame-height src))
-           (rows (fx- y1 y0)))
+           (rows (fx- y1 y0))
+           (fresh? (fx= hw-mode 2)))
       (if (or (not (mf/format-is-yuv? fmt))
               (fx< y0 0) (fx<= rows 0) (fx> y1 h)
-              (not (mg/plane-in-bounds? (u8-vec-len dst) dst-off rows dst-stride (fxshl w 2) 8589934592)))
+              (and (not fresh?)
+                   (not (mg/plane-in-bounds? (u8-vec-len dst) dst-off rows dst-stride (fxshl w 2) 8589934592))))
         dst
         (let* ((mc (mode-code mode))
                (py (mf/frame-plane src 0))
@@ -286,43 +288,58 @@
                (ybase (mf/plane-offset py))
                (ystride (mf/plane-row-stride py))
                (nv21? (eq fmt 'nv21)))
-          (if (or nv21? (eq fmt 'nv12))
-            (let* ((pc (mf/frame-plane src 1))
-                   (cbuf (mf/frame-buffer src (mf/plane-slot pc)))
-                   (cbase (mf/plane-offset pc))
-                   (cstride (mf/plane-row-stride pc))
-                   (subm (if nv21? 6 4)))
-              (if (and hw-nv? (fx= mc 4) (fx= (mf/plane-pixel-stride pc) 2) (fx<= w 65535))
-                (if (and (fx= dst-stride (fxshl w 2)) (fx= ystride w) (fx= cstride (fxand (fx+ w 1) -2))
-                         (fx= (fxand y0 1) 0) (fx<= rows 16384))
-                  (u8-vec-png-unfilter-row 10 13 dst dst-off
-                                           ybuf (mg/plane-row-offset ybase ystride y0)
-                                           cbuf (mg/plane-row-offset cbase cstride (fxshr y0 1))
-                                           (fxor w (fxor (fxshl subm 16) (fxshl rows 19))))
-                  (convert-nv-libyuv-hw! dst dst-off dst-stride
-                                         ybuf (mg/plane-row-offset ybase ystride y0) ystride
+          (cond
+            ((or nv21? (eq fmt 'nv12))
+             (let* ((pc (mf/frame-plane src 1))
+                    (cbuf (mf/frame-buffer src (mf/plane-slot pc)))
+                    (cbase (mf/plane-offset pc))
+                    (cstride (mf/plane-row-stride pc))
+                    (subm (if nv21? 6 4))
+                    (yro (mg/plane-row-offset ybase ystride y0))
+                    (hw-ok? (and (fx> hw-mode 0) (fx= mc 4) (fx= (mf/plane-pixel-stride pc) 2) (fx<= w 65535))))
+               (cond
+                 ((and hw-ok? (fx= dst-stride (fxshl w 2)) (fx= ystride w) (fx= cstride (fxand (fx+ w 1) -2))
+                       (fx= (fxand y0 1) 0) (fx<= rows 16383))
+                  (let ((cro (mg/plane-row-offset cbase cstride (fxshr y0 1))))
+                    (if fresh?
+                      (let* ((w0 (fxand w 65535))
+                             (h0 (fxand rows 16383))
+                             (s0 (fxand subm 7))
+                             (nb (fxshl (fx* w0 h0) 2))
+                             (wsubm (fxor w0 (fxor (fxshl s0 16) (fxshl h0 19)))))
+                        (u8-vec-png-unfilter-row 10 13 (u8-vec-make nb 0) 0 ybuf yro cbuf cro wsubm))
+                      (u8-vec-png-unfilter-row 10 13 dst dst-off ybuf yro cbuf cro
+                                               (fxor w (fxor (fxshl subm 16) (fxshl rows 19)))))))
+                 (fresh?
+                  (convert-rows-core! src mode ylut 1 y0 y1 (u8-vec-make (fx* rows dst-stride) 0) dst-off dst-stride))
+                 (hw-ok?
+                  (convert-nv-libyuv-hw! dst dst-off dst-stride ybuf yro ystride
                                          cbuf cbase cstride (fxor w (fxshl subm 16)) y0 y1))
-                (convert-rows-go! dst dst-off dst-stride ybuf ybase ystride
-                                  cbuf (if nv21? (fx+ cbase 1) cbase) cstride
-                                  cbuf (if nv21? cbase (fx+ cbase 1)) cstride 2 mc ylut w y0 y1)))
-            (let* ((pu (mf/frame-plane src 1))
-                   (pv (mf/frame-plane src 2))
-                   (ubuf (mf/frame-buffer src (mf/plane-slot pu)))
-                   (vbuf (mf/frame-buffer src (mf/plane-slot pv))))
-              (convert-rows-go! dst dst-off dst-stride ybuf ybase ystride
-                                ubuf (mf/plane-offset pu) (mf/plane-row-stride pu)
-                                vbuf (mf/plane-offset pv) (mf/plane-row-stride pv)
-                                (mf/plane-pixel-stride pu) mc ylut w y0 y1)))))))
+                 (t
+                  (convert-rows-go! dst dst-off dst-stride ybuf ybase ystride
+                                    cbuf (if nv21? (fx+ cbase 1) cbase) cstride
+                                    cbuf (if nv21? cbase (fx+ cbase 1)) cstride 2 mc ylut w y0 y1)))))
+            (fresh?
+             (convert-rows-core! src mode ylut 1 y0 y1 (u8-vec-make (fx* rows dst-stride) 0) dst-off dst-stride))
+            (t
+             (let* ((pu (mf/frame-plane src 1))
+                    (pv (mf/frame-plane src 2))
+                    (ubuf (mf/frame-buffer src (mf/plane-slot pu)))
+                    (vbuf (mf/frame-buffer src (mf/plane-slot pv))))
+               (convert-rows-go! dst dst-off dst-stride ybuf ybase ystride
+                                 ubuf (mf/plane-offset pu) (mf/plane-row-stride pu)
+                                 vbuf (mf/plane-offset pv) (mf/plane-row-stride pv)
+                                 (mf/plane-pixel-stride pu) mc ylut w y0 y1))))))))
 
   ;; Converts rows [y0, y1) of any validated 4:2:0 YUV Frame into affine dst honoring the caller-supplied libyuv LUT.
   (def yuv-convert-rows-with-lut! ((src mf/Frame) (mode YuvMode) (ylut u8-vec) (y0 i64) (y1 i64)
                                    (dst !u8-vec) (dst-off i64) (dst-stride i64)) -> !u8-vec
-    (convert-rows-core! src mode ylut nil y0 y1 dst dst-off dst-stride))
+    (convert-rows-core! src mode ylut 0 y0 y1 dst dst-off dst-stride))
 
   ;; Converts rows [y0, y1) of any validated 4:2:0 YUV Frame into affine dst[dst-off..] in place (totality-guarded).
   (def yuv-convert-rows-into! ((src mf/Frame) (mode YuvMode) (y0 i64) (y1 i64)
                                (dst !u8-vec) (dst-off i64) (dst-stride i64)) -> !u8-vec
-    (convert-rows-core! src mode (u8-vec-make 0 0) t y0 y1 dst dst-off dst-stride))
+    (convert-rows-core! src mode (u8-vec-make 0 0) 1 y0 y1 dst dst-off dst-stride))
 
   ;; ---------------------------------------------------------------------------
   ;; Public allocating and reused-destination YUV->RGBA8 entry points
@@ -341,18 +358,16 @@
           ((fx< nbytes 0) (res/Err "media: yuv-to-rgba output exceeds frame limits"))
           ((fx> nbytes 268435456) (res/Err "media: yuv-to-rgba output exceeds 256 MiB single-vector limit"))
           (t
-           (let ((wb (mf/sat-bytes-add (mf/cap-align nbytes)
-                       (mf/sat-bytes-add (mf/media-frame-meta-bytes)
-                         (mf/sat-bytes-add 320 (yuv-row-scratch-bytes w)))))
-                 (wk (mf/sat-work-add 272 (mf/sat-work-mul 16 (mf/sat-work-mul w h)))))
+           (let ((wb (fx+ (mf/cap-align nbytes) (fx+ (fx+ (mf/media-frame-meta-bytes) 320) (yuv-row-scratch-bytes w))))
+                 (wk (fx+ 272 (fxshl nbytes 2))))
              (cond
                ((fx> wb (mf/pipelinelimits-max-working-bytes plim))
                 (res/Err "media: yuv-to-rgba working bytes exceed limit"))
                ((fx> wk (mf/pipelinelimits-max-work plim))
                 (res/Err "media: yuv-to-rgba work exceeds limit"))
                (t
-                (let (((out !u8-vec) (convert-rows-core! src mode (u8-vec-make 0 0) t 0 h
-                                                         (u8-vec-make nbytes 0) 0 (fxshl w 2))))
+                (let (((out !u8-vec) (convert-rows-core! src mode (u8-vec-make 0 0) 2 0 h
+                                                         (u8-vec-make 0 0) 0 (fxshl w 2))))
                   (mf/frame-make-packed w h 'rgba8 out flim))))))))))
 
   ;; Validates reused-destination YUV->RGBA8 parameters without consuming caller's !u8-vec.
@@ -389,7 +404,7 @@
     (if (fx< (u8-vec-len dst) (yuvintoplan-min-len plan))
       dst
       (let ((src (yuvintoplan-src plan)))
-        (convert-rows-core! src (yuvintoplan-mode plan) (yuvintoplan-y-frac-lut plan) t
+        (convert-rows-core! src (yuvintoplan-mode plan) (yuvintoplan-y-frac-lut plan) 1
                             0 (mf/frame-height src)
                             dst (yuvintoplan-dst-off plan) (yuvintoplan-dst-stride plan)))))
 
